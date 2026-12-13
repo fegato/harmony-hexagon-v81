@@ -940,13 +940,29 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t      done_cnt __attribute__((aligned(64)));
 } dn_wave_pipe_t;
 
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+#define Q4_DN_WAVE_HEADS   6u /* v79 (6 HVX): 6-head waves -> 6 passes/layer instead of 8! */
+#define Q4_DN_N_WAVES      6u
+#define Q4_DN_COMMIT_HEADS 6u /* 960 / 6 = 160 exact zero-tail 384 KiB waves! */
+#else
+#define Q4_DN_WAVE_HEADS   8u /* v81 (8 HVX): 8-head waves -> 4 exact 512 KiB waves! */
+#define Q4_DN_N_WAVES      4u
+#define Q4_DN_COMMIT_HEADS 8u /* 960 / 8 = 120 exact 512 KiB waves! */
+#endif
+
+static inline uint32_t dn_wave_heads(uint32_t w) {
+    const uint32_t h0 = w * Q4_DN_WAVE_HEADS;
+    return (h0 + Q4_DN_WAVE_HEADS <= Q4_GDN_HEADS_V) ? Q4_DN_WAVE_HEADS : (Q4_GDN_HEADS_V - h0);
+}
+
 static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     dn_wave_pipe_t *p = (dn_wave_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
     const uint32_t wb = p->wave_bytes;
+    const uint32_t head_b = 128u * 128u * (uint32_t)sizeof(float);
     (void)dn_rec_wave_worker;
 
-    for (uint32_t w = 0u; w < 4u; w++) {
+    for (uint32_t w = 0u; w < Q4_DN_N_WAVES; w++) {
         const uint32_t seq = w + 1u;
         if (wid == 0u) {
             uint64_t dw0 = q4_read_pcycles();
@@ -954,24 +970,26 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             p->dma_wait_cyc += q4_read_pcycles() - dw0;
 
             const int do_wr = (w > 0u && !p->nomut);
-            const int do_rd = (w + 1u < 4u);
+            const int do_rd = (w + 1u < Q4_DN_N_WAVES);
+            const uint32_t wr_b = do_wr ? (dn_wave_heads(w - 1u) * head_b) : 0u;
+            const uint32_t rd_b = do_rd ? (dn_wave_heads(w + 1u) * head_b) : 0u;
             if (do_wr && do_rd) {
                 (void)q4_dma_copy_async_1d(p->dma, 0u,
                                            p->layer_s_ptr + (size_t)(w - 1u) * wb,
-                                           p->vslot[(w - 1u) % 3u], wb, 1);
+                                           p->vslot[(w - 1u) % 3u], wr_b, 1);
                 (void)q4_dma_link_1d(p->dma, 0u, 1u,
                                      p->vslot[(w + 1u) % 3u],
                                      p->layer_s_ptr + (size_t)(w + 1u) * wb,
-                                     wb, 1);
+                                     rd_b, 1);
             } else if (do_wr) {
                 (void)q4_dma_copy_async_1d(p->dma, 0u,
                                            p->layer_s_ptr + (size_t)(w - 1u) * wb,
-                                           p->vslot[(w - 1u) % 3u], wb, 1);
+                                           p->vslot[(w - 1u) % 3u], wr_b, 1);
             } else if (do_rd) {
                 (void)q4_dma_copy_async_1d(p->dma, 1u,
                                            p->vslot[(w + 1u) % 3u],
                                            p->layer_s_ptr + (size_t)(w + 1u) * wb,
-                                           wb, 1);
+                                           rd_b, 1);
             }
             if (n_other > 0u) {
                 __atomic_store_n(&p->go_seq, seq, __ATOMIC_RELEASE);
@@ -983,8 +1001,9 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
 
         float *s_wave = (float *)p->vslot[w % 3u];
-        const uint32_t h_base = w * 8u;
-        for (uint32_t hi = wid; hi < 8u; hi += nw) {
+        const uint32_t h_base = w * Q4_DN_WAVE_HEADS;
+        const uint32_t h_cnt  = dn_wave_heads(w);
+        for (uint32_t hi = wid; hi < h_cnt; hi += nw) {
             const uint32_t vh = h_base + hi;
             const uint32_t qh = p->grouped ? (vh >> 1) : (vh & 15u);
             float *S = s_wave + (size_t)hi * (128u * 128u);
@@ -1009,11 +1028,13 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     if (wid == 0u && !p->nomut) {
         uint64_t dw0 = q4_read_pcycles();
         (void)q4_dma_wait_all(p->dma);
+        const uint32_t last_w = Q4_DN_N_WAVES - 1u;
         int wrc = q4_dma_copy_async_1d(p->dma, 0u,
-                                       p->layer_s_ptr + 3u * (size_t)wb,
-                                       p->vslot[0], wb, 1);
+                                       p->layer_s_ptr + (size_t)last_w * wb,
+                                       p->vslot[last_w % 3u],
+                                       dn_wave_heads(last_w) * head_b, 1);
         if (wrc == Q4_OK && p->defer_wb3) {
-            /* Arm 21b (§3.1): Leave S-wave-3 512 KiB WB in flight across gnorm+sigglu+quant! */
+            /* Arm 21b (§3.1): Leave final S-wave WB in flight across gnorm+sigglu+quant! */
             p->wb3_inflight = 1;
         } else {
             (void)q4_dma_wait_all(p->dma);
@@ -1783,7 +1804,7 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             if (!want_wy_early && !ctx->dma_busy_moe && (loop_ro || ctx->state->gdn_state_dtype == 0u)) {
                 q4_vtcm_arena_t *vtcm_e = q4_session_vtcm(ctx->sess);
                 q4_dma_ctx_t    *dma_e  = q4_session_dma(ctx->sess);
-                const uint32_t wb_e = 8u * 128u * 128u * (uint32_t)sizeof(float);
+                const uint32_t wb_e = Q4_DN_WAVE_HEADS * 128u * 128u * (uint32_t)sizeof(float);
                 if (vtcm_e && dma_e && dma_e->udma_enabled && vtcm_e->gdn.s_tile &&
                     vtcm_e->gdn.s_tile_bytes >= 3u * wb_e &&
                     ((uintptr_t)vtcm_e->gdn.s_tile & 127u) == 0u &&
@@ -2054,7 +2075,7 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     if (!use_ref && !want_wy && (loop_ro || ctx->state->gdn_state_dtype == 0u)) {
         q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
         q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
-        const uint32_t wave_bytes = 8u * 128u * 128u * (uint32_t)sizeof(float); /* 512 KiB */
+        const uint32_t wave_bytes = Q4_DN_WAVE_HEADS * 128u * 128u * (uint32_t)sizeof(float);
         if (vtcm && dma && dma->udma_enabled && vtcm->gdn.s_tile &&
             vtcm->gdn.s_tile_bytes >= 3u * wave_bytes &&
             ((uintptr_t)vtcm->gdn.s_tile & 127u) == 0u &&
@@ -2433,14 +2454,15 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
 
-        const uint32_t gslot   = wi >> 2;
-        const uint32_t h_base  = (wi & 3u) << 3;
-        const size_t   kv_base = (size_t)gslot * p->max_k * 6144u;
-        const size_t   gb_base = (size_t)gslot * p->max_k * 64u;
+        const uint32_t gh_base = wi * Q4_DN_COMMIT_HEADS;
         float *s_wave = (float *)p->vslot[wi % 3u];
-        for (uint32_t hi = wid; hi < 8u; hi += nw) {
-            const uint32_t vh = h_base + hi;
-            const uint32_t qh = p->grouped ? (vh >> 1) : (vh & 15u);
+        for (uint32_t hi = wid; hi < Q4_DN_COMMIT_HEADS; hi += nw) {
+            const uint32_t gh      = gh_base + hi;
+            const uint32_t gslot   = gh >> 5;
+            const uint32_t vh      = gh & 31u;
+            const uint32_t qh      = p->grouped ? (vh >> 1) : (vh & 15u);
+            const size_t   kv_base = (size_t)gslot * p->max_k * 6144u;
+            const size_t   gb_base = (size_t)gslot * p->max_k * 64u;
             float *S = s_wave + (size_t)hi * (128u * 128u);
             dn_head_step_seq_f32(S, p->n_keep,
                                  p->kv_norm + kv_base, 6144u,
@@ -2485,7 +2507,7 @@ int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
         ctx->state->gdn_s_vaddr != 0ULL && ctx->shadow.gdn_kv_norm && ctx->shadow.gdn_gb) {
         q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
         q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
-        const uint32_t wave_bytes = 8u * 128u * 128u * (uint32_t)sizeof(float); /* 512 KiB */
+        const uint32_t wave_bytes = Q4_DN_COMMIT_HEADS * 128u * 128u * (uint32_t)sizeof(float);
         uint8_t *gdn_s_base = (uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr;
         if (vtcm && dma && dma->udma_enabled && vtcm->gdn.s_tile &&
             vtcm->gdn.s_tile_bytes >= 3u * wave_bytes &&
@@ -2515,7 +2537,7 @@ int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
                 cp.max_k      = ctx->shadow.max_k;
                 cp.n_keep     = n_keep;
                 cp.wave_bytes = wave_bytes;
-                cp.n_waves    = Q4_GDN_LAYERS * 4u; /* 120 waves */
+                cp.n_waves    = (Q4_GDN_LAYERS * Q4_GDN_HEADS_V) / Q4_DN_COMMIT_HEADS; /* 120 (v81) or 160 (v79) */
                 cp.grouped    = grouped;
                 cp.go_seq     = 0u;
                 cp.done_cnt   = 0u;

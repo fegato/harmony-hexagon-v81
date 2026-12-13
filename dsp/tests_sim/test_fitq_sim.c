@@ -477,7 +477,7 @@ int main(void) {
         }
     }
 
-    const uint32_t nts[3] = { 1u, 2u, 4u };
+    const uint32_t nts[4] = { 1u, 2u, 3u, 4u };
     struct { const char *tag; const uint8_t *ga; uint32_t gb; const uint8_t *ua; uint32_t ub; const uint8_t *da; uint32_t db; } e2e_cfgs[5] = {
         { "dn_t2",     g_gate,      gb,   g_up,    ub,  g_dn_t2,   d2  },
         { "dn_t2p5",   g_gate,      gb,   g_up,    ub,  g_dn_t2p5, d25 },
@@ -489,9 +489,12 @@ int main(void) {
         const uint8_t *ga = e2e_cfgs[cfg].ga; const uint32_t gsz = e2e_cfgs[cfg].gb;
         const uint8_t *ua = e2e_cfgs[cfg].ua; const uint32_t usz = e2e_cfgs[cfg].ub;
         const uint8_t *dn = e2e_cfgs[cfg].da; const uint32_t db  = e2e_cfgs[cfg].db;
-        for (uint32_t ni = 0u; ni < 3u; ++ni) {
+        for (uint32_t ni = 0u; ni < 4u; ++ni) {
             const uint32_t nt = nts[ni];
             float xsc[4]; int32_t xsum[4];
+            if (nt == 3u) {
+                for (uint32_t ci = 0u; ci < 32u; ++ci) g_y[3u * 2048u + ci] = 12345.5f;
+            }
             c0 = hexagon_sim_read_pcycles();
             for (uint32_t t = 0u; t < nt; ++t) {
                 memcpy(g_xrot, g_x + t * 2048u, 2048u * sizeof(float));
@@ -508,6 +511,11 @@ int main(void) {
                                           nt, 0, &g_fq_scratch, g_y);
             c1 = hexagon_sim_read_pcycles();
             if (rc != 0) fails++;
+            if (nt == 3u) {
+                for (uint32_t ci = 0u; ci < 32u; ++ci) {
+                    if (g_y[3u * 2048u + ci] != 12345.5f) fails++;
+                }
+            }
 
             /* Verify last token against independent FP64 ref (quant-act + fp32-act cosine) */
             const uint32_t tk = nt - 1u;

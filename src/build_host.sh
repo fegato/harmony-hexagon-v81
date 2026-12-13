@@ -150,11 +150,13 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/engram_ufs.c"
     "${SCRIPT_DIR}/tier2_neon.c"
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
+    "${SCRIPT_DIR}/tier2_gpu_vk.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/prefix_cache.c"
     "${SCRIPT_DIR}/spec_decode.c"
     "${SCRIPT_DIR}/vision_enc.c"
+    "${SCRIPT_DIR}/adpf_hint.c"
     "${SCRIPT_DIR}/fastrpc_bridge.c"
     "${SCRIPT_DIR}/http_server.c"
 )

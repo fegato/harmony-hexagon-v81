@@ -255,6 +255,69 @@ q4_hmx_pack_row_32xK_hf_v81:
 }
     .size q4_hmx_pack_row_32xK_hf_v81, .-q4_hmx_pack_row_32xK_hf_v81
 
+/* ---------------------------------------------------------------------------
+ * Wave-9 Pillar 2: Multi-thread sliceable act_crot packer (8T/6T parallel!).
+ * void q4_hmx_pack_row_32xK_hf_pairs_v81(const uint16_t *src_rp0,
+ *                                        void *dst_rp0,
+ *                                        uint32_t k_dim,
+ *                                        uint32_t n_row_pairs);
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hmx_pack_row_32xK_hf_pairs_v81
+    .type  q4_hmx_pack_row_32xK_hf_pairs_v81, @function
+q4_hmx_pack_row_32xK_hf_pairs_v81:
+{
+    p0 = cmp.gtu(r2, #63)
+    p1 = cmp.gtu(r3, #0)
+    r5 = lsr(r2, #6)
+}
+{
+    p0 = and(p0, p1)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    r4  = asl(r2, #1)
+    r11 = asl(r2, #2)
+    r6  = #-2
+    r7  = #2048
+}
+{
+    loop1(.Lpack_rowp_outer, r3)
+}
+    .falign
+.Lpack_rowp_outer:
+{
+    r8  = r0
+    r9  = add(r0, r4)
+    r10 = r1
+    loop0(.Lpack_rowp_inner, r5)
+}
+    .falign
+.Lpack_rowp_inner:
+{
+    v0 = vmem(r8++#1)
+}
+{
+    v1.cur = vmem(r9++#1)
+    v3:2 = vshuff(v1, v0, r6)
+}
+{
+    vmem(r10+#0) = v2
+    r10 = add(r10, r7)
+}
+{
+    vmem(r10+#0) = v3
+    r10 = add(r10, r7)
+}:endloop0
+{
+    r0 = add(r0, r11)
+    r1 = add(r1, #128)
+}:endloop1
+{
+    jumpr r31
+}
+    .size q4_hmx_pack_row_32xK_hf_pairs_v81, .-q4_hmx_pack_row_32xK_hf_pairs_v81
+
 
 /* ---------------------------------------------------------------------------
  * void q4_hmx_pack_col_Kx64_hf_v81(const uint16_t *src_rowmajor, void *dst_vtcm,

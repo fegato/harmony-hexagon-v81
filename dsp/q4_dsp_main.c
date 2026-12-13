@@ -19,6 +19,7 @@
 #include <qurt_hvx.h>
 #include <qurt_hmx.h>
 #include <HAP_power.h>
+#include <HAP_dcvs.h>
 #include <HAP_compute_res.h>
 #include <HAP_perf.h>
 #include <HAP_mem.h>
@@ -43,7 +44,11 @@ typedef struct {
 #define Q4_HMX_QUEUE_CAP      16u
 #define Q4_HMX_QUEUE_MASK     (Q4_HMX_QUEUE_CAP - 1u)
 #define Q4_HMX_QUEUE_STACK    32768u
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 79)
+#define HMX_QUEUE_POLL_COUNT  1u
+#else
 #define HMX_QUEUE_POLL_COUNT  2000u
+#endif
 
 typedef struct {
     q4_dsp_session_t *sess;
@@ -127,6 +132,14 @@ struct q4_dsp_session {
  *   NEVER call HAP_power_set_mips_bw without MIPS (drops core 2,112 -> 1,824 MHz per #25!). */
 static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
     HAP_power_request_t req;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (turbo_active) {
+        memset(&req, 0, sizeof(req));
+        req.type    = HAP_power_set_apptype;
+        req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+        (void)HAP_power_set(s->pwr_ctx, &req);
+    }
+#endif
     memset(&req, 0, sizeof(req));
     req.type = HAP_power_set_DCVS_v3;
     req.dcvs_v3.set_dcvs_enable = TRUE;
@@ -145,6 +158,10 @@ static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
     req.dcvs_v3.core_params.target_corner= corner;
     req.dcvs_v3.set_sleep_disable        = TRUE;
     req.dcvs_v3.sleep_disable            = turbo_active ? TRUE : FALSE;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    (void)HAP_set_dcvs_v3_protected_bus_corners(&req, turbo_active ? 1u : 0u);
+    (void)HAP_set_ddr_perf_mode(&req, turbo_active ? 1u : 0u);
+#endif
     int32_t rc = (int32_t)HAP_power_set(s->pwr_ctx, &req);
     s->dcvs_corner = (uint32_t)corner;
 
@@ -889,6 +906,12 @@ static int q4_ext_map_fd_va(q4_dsp_session_t *s, int32_t fd, uint64_t hint_len,
     *out_rc = -99;
     *out_va = 0ULL;
     *out_pa = 0ULL;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+    /* SM8750 (v79) CDSP MMU lacks 40-bit extended VA (HAP_MEM_FLAGS_EXTENDED_MAP). */
+    (void)s; (void)fd; (void)hint_len;
+    *out_rc = (int32_t)Q4_ERR_DMA_FAULT;
+    return (int)Q4_ERR_DMA_FAULT;
+#else
     if (!HAP_mem_request) return -99;
 
     HAP_mem_req_payload_t g;
@@ -947,6 +970,7 @@ static int q4_ext_map_fd_va(q4_dsp_session_t *s, int32_t fd, uint64_t hint_len,
     }
     *out_rc = (int32_t)mrc;
     return mrc;
+#endif
 }
 
 static void q4_ext_unmap_all(q4_dsp_session_t *s) {
@@ -1262,14 +1286,31 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 const float *xf = cmd->hidden_out_vaddr
                                 ? (const float *)(uintptr_t)cmd->hidden_out_vaddr
                                 : s->engine.buf_mixed;
-                st = q4_engine_lm_head(
+                uint32_t am_stk[Q4_MAX_BATCH_K];
+                float    am_vals[8];
+                uint32_t *am_ptr = cmd->out_tokens_vaddr
+                                 ? (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr
+                                 : (((cmd->flags & Q4_STEP_FLAG_GREEDY_ARGMAX) && nr <= Q4_MAX_BATCH_K) ? am_stk : NULL);
+                float    *am_vp  = (am_ptr && nr <= 8u) ? am_vals : NULL;
+                st = q4_engine_lm_head_ex2(
                     &s->engine, xf, nr, cmd->flags,
                     cmd->logits_out_vaddr ? (float *)(uintptr_t)cmd->logits_out_vaddr : NULL,
-                    cmd->out_tokens_vaddr ? (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr : NULL,
+                    am_ptr, am_vp,
                     cmd->top16_ids_vaddr  ? (uint32_t *)(uintptr_t)cmd->top16_ids_vaddr : NULL,
                     cmd->top16_vals_vaddr ? (float *)(uintptr_t)cmd->top16_vals_vaddr : NULL,
-                    &cpl->prof);
+                    &cpl->prof, 0);
                 if (st == Q4_OK) {
+                    if (am_ptr) {
+                        cpl->n_out      = nr;
+                        cpl->out_val[3] = am_ptr[nr - 1u];
+                        if ((cmd->flags & Q4_STEP_FLAG_GREEDY_ARGMAX) && nr <= 8u) {
+                            cpl->flags |= Q4_CPL_FLAG_GREEDY_INLINE;
+                            for (uint32_t r = 0u; r < nr; r++) {
+                                cpl->greedy_toks[r]     = am_ptr[r];
+                                cpl->greedy_top1_f16[r] = q4_f32_to_f16_bits(am_vals[r]);
+                            }
+                        }
+                    }
                     const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
                     if (cmd->logits_out_vaddr && V > 0u) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
@@ -1720,7 +1761,8 @@ int q4_dsp_map_fd_va(
     *dsp_pa = 0ULL;
 
     /* Check HAP_GET_FD_INFO first (no refcount change!) so 40-bit FASTRPC_MAP_FD_EXTENDED=17
-     * mappings are NEVER truncated by 32-bit HAP_mmap_get(void **). */
+     * mappings are NEVER truncated by 32-bit HAP_mmap_get(void **). (v81+ only!) */
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
     if (HAP_mem_request) {
         HAP_mem_req_payload_t g;
         memset(&g, 0, sizeof(g));
@@ -1734,6 +1776,7 @@ int q4_dsp_map_fd_va(
             return AEE_SUCCESS;
         }
     }
+#endif
 
     int rc32 = -98;
     if (HAP_mmap_get) {
@@ -1744,6 +1787,7 @@ int q4_dsp_map_fd_va(
             uint64_t full_va = (uint64)(uintptr_t)va;
             /* Check HAP_GET_FD_INFO in case HAP_mmap_get truncated a 40-bit VA
              * (e.g. 0x0100000000 has low 32 bits == 0!). */
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
             if (HAP_mem_request) {
                 HAP_mem_req_payload_t g2;
                 memset(&g2, 0, sizeof(g2));
@@ -1754,6 +1798,7 @@ int q4_dsp_map_fd_va(
                     if (pa == 0ULL) pa = g2.getfd.pa;
                 }
             }
+#endif
             if (full_va != 0ULL) {
                 *map_rc = 0;
                 *dsp_va = full_va;
@@ -1763,7 +1808,8 @@ int q4_dsp_map_fd_va(
         }
     }
 
-    /* Fallback for FASTRPC_MAP_FD_DELAYED_EXTENDED=18 (40-bit sid=13, WB|R then NS|R). */
+    /* Fallback for FASTRPC_MAP_FD_DELAYED_EXTENDED=18 (40-bit sid=13, WB|R then NS|R; v81+ only). */
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
     if (HAP_mem_request) {
         int32_t  erc = -1;
         uint64_t eva = 0ULL, epa = 0ULL;
@@ -1776,6 +1822,9 @@ int q4_dsp_map_fd_va(
         *map_rc = (int32)erc;
         return AEE_SUCCESS;
     }
+#else
+    (void)s;
+#endif
 
     *map_rc = (int32)rc32;
     return HAP_mmap_get ? AEE_SUCCESS : AEE_EUNSUPPORTED;

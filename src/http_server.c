@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "adpf_hint.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -973,6 +974,14 @@ static bool parse_chat_req(const char *body, size_t len,
             char *v = j_parse_string(&c);
             if (v) { (void)q4_spec_from_str(v, &r->gp.spec_mode); free(v); }
             else j_skip_value(&c, 1);
+        } else if (strcmp(key, "sam_skip_df2") == 0) {
+            bool b = true;
+            if (j_parse_bool(&c, &b)) {
+                r->gp.sam_skip_df2          = b;
+                r->gp.sam_skip_df2_explicit = true;
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "loop_mode") == 0) {
             char *v = j_parse_string(&c);
             if (v) {
@@ -1090,6 +1099,14 @@ static bool parse_chat_req(const char *body, size_t len,
     } else {
         r->gp.think_effort = eff_think;
     }
+
+    /* BS-A2 (#616): Default 100% lossless SAM suffix DFlash2-skip ON when DFlash2 is active
+     * (0 ms draft on repetitive code/JSON/tool loops, matching cli_main.c --sam-skip-df2). */
+    if (!r->gp.sam_skip_df2_explicit &&
+        (r->gp.spec_mode == Q4_SPEC_DFLASH2 || r->gp.spec_mode == Q4_SPEC_AUTO)) {
+        r->gp.sam_skip_df2          = true;
+        r->gp.sam_skip_df2_explicit = true;
+    }
     return r->n_msgs > 0;
 }
 
@@ -1181,6 +1198,7 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
 /* ---- Server state ---- */
 struct q4_http_server {
     q4_engine_t     *eng;
+    q4_adpf_hint_t  *adpf; /* BS-A1: optional Android 16 ADPF CPU+GPU session (non-owning) */
     q4_http_config_t cfg;
     char             host_copy[128];
     char             model_copy[128];
@@ -1205,6 +1223,7 @@ typedef struct sse_cb_ctx {
     bool                ok;
     bool                stream;
     q4_tool_detector_t *tool_det;
+    q4_adpf_hint_t     *adpf;
     const q4_turn_timings_t *cur_tm;
     sbuf_t              acc_reason;
     sbuf_t              acc_content;
@@ -1291,6 +1310,7 @@ static bool chat_token_cb(void *user, int32_t token_id, int kind,
                           const char *delta, size_t len,
                           const q4_turn_timings_t *tm) {
     sse_cb_ctx_t *sc = (sse_cb_ctx_t *)user;
+    if (sc->adpf) q4_adpf_hint_report_work(sc->adpf, 0);
     if (kind == 0 || len == 0) return true;
     sc->cur_tm = tm;
 
@@ -1648,6 +1668,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         pthread_mutex_lock(&srv->gen_mu);
         gen_locked = true;
         q4_engine_touch_activity(srv->eng);
+        q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
         if (prompt_ids && n_prompt > 0) {
             (void)q4_engine_prefetch_prompt_ple(srv->eng, prompt_ids, (uint32_t)n_prompt, 2u);
         }
@@ -1686,6 +1707,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
 
         if (!enc_ok || total_spans > Q4_VIS_MAX_TOTAL_SPANS) {
             q4_engine_ple_prefetch_clear(srv->eng);
+            q4_adpf_hint_end_work(srv->adpf);
             pthread_mutex_unlock(&srv->gen_mu);
             for (uint32_t r = 0u; r < n_dec_img; r++) q4_vis_image_free(&dec_imgs[r]);
             for (uint32_t r = 0u; r < n_dec_vid; r++) { q4_vis_video_frames_free(&dec_vids[r]); free(vid_ts[r]); }
@@ -1735,6 +1757,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
     if (n_prompt <= 0 || !prompt_ids) {
         if (gen_locked) {
             q4_engine_ple_prefetch_clear(srv->eng);
+            q4_adpf_hint_end_work(srv->adpf);
             pthread_mutex_unlock(&srv->gen_mu);
         }
         free(vis_spans);
@@ -1751,6 +1774,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         pthread_mutex_lock(&srv->gen_mu);
         /* Tandem wake (#72/#83): restore MAX turbo DCVS corner before active generation */
         q4_engine_touch_activity(srv->eng);
+        q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
     }
     const q4_hw_info_t *hw = q4_engine_hw_info(srv->eng);
 
@@ -1786,6 +1810,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
     sc.created = (long)time(NULL);
     sc.ok      = true;
     sc.stream  = req.stream;
+    sc.adpf    = srv->adpf;
     uint64_t seq = atomic_fetch_add_explicit(&srv->req_seq, 1, memory_order_relaxed) + 1;
     sc.req_seq = seq;
     snprintf(sc.id, sizeof(sc.id), "chatcmpl-q4-%llu", (unsigned long long)seq);
@@ -1936,6 +1961,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
     }
 
     q4_engine_touch_activity(srv->eng);
+    q4_adpf_hint_end_work(srv->adpf);
     pthread_mutex_unlock(&srv->gen_mu);
     q4_tool_detector_destroy(det);
     free(forced_pt);
@@ -2209,6 +2235,7 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     out->has_vision_max_pixels = req.has_vision_max_pixels;
     out->vision_max_pixels     = req.vision_max_pixels;
     out->stream                = req.stream;
+    out->sam_skip_df2          = req.gp.sam_skip_df2;
     out->parse_error           = (!ok || req.img_error);
     chat_req_free(&req);
     return ok ? 0 : -1;
@@ -2289,6 +2316,14 @@ uint16_t q4_http_port(const q4_http_server_t *srv) {
     return srv ? srv->bound_port : 0;
 }
 
+void q4_http_set_adpf(q4_http_server_t *srv, struct q4_adpf_hint *adpf) {
+    if (srv) srv->adpf = adpf;
+}
+
+struct q4_adpf_hint *q4_http_get_adpf(const q4_http_server_t *srv) {
+    return srv ? srv->adpf : NULL;
+}
+
 int q4_http_serve_blocking(q4_http_server_t *srv) {
     if (!srv || srv->listen_fd < 0) return -1;
     while (!atomic_load_explicit(&srv->stop, memory_order_acquire) && !q4_signal_stop_requested()) {
@@ -2301,7 +2336,9 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
             if (sr < 0 && errno != EINTR) break;
             /* Tandem idle DCVS release (#72/#83): drop power corner when idle past timeout */
             if (srv->cfg.idle_power_ms > 0 && pthread_mutex_trylock(&srv->gen_mu) == 0) {
-                (void)q4_engine_check_idle_power(srv->eng, srv->cfg.idle_power_ms);
+                if (q4_engine_check_idle_power(srv->eng, srv->cfg.idle_power_ms)) {
+                    q4_adpf_hint_end_work(srv->adpf);
+                }
                 pthread_mutex_unlock(&srv->gen_mu);
             }
             continue;
@@ -2394,7 +2431,7 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
     const char *bind_host   = ls.bind_host[0] ? ls.bind_host : "127.0.0.1";
     const double dma_buf_mb = hw ? ((double)hw->dma_buf_total_bytes / (1024.0 * 1024.0)) : 0.0;
     const bool has_vision   = (eng && q4_engine_vision_path(eng) != NULL);
-    const bool dsp_avail    = hw ? (strcmp(hw->backend, "hexagon-v81") == 0) : q4_fastrpc_dl_available();
+    const bool dsp_avail    = hw ? (strncmp(hw->backend, "hexagon-", 8) == 0) : q4_fastrpc_dl_available();
     const char *err_s       = error_msg ? error_msg : "";
     const char *status_s    = running ? "ok" : (err_s[0] ? "error" : "stopped");
 

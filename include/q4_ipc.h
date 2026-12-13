@@ -225,6 +225,7 @@ typedef enum q4_region_kind_e {
 #define Q4_ACCEL_GPU_LM_HEAD           (1u << 1) /* Skip lm_head on DSP; host runs on Adreno 840v2 */
 #define Q4_ACCEL_GPU_DF_CODEBOOK       (1u << 2) /* Host runs DFlash2 selector on GPU/CPU */
 #define Q4_ACCEL_CPU_SME_COLD_EXP      (1u << 3) /* Host CPU SME computes miss experts while DSP runs hits */
+#define Q4_ACCEL_GPU_PREFILL_MOE       (1u << 4) /* Wave-10 V5: Peel prefill (K>=16) T2 dma40 FITQ experts to Adreno GPU || NPU */
 
 /* KV cache quantization format (q4_state_desc_t.kv_format) */
 #define Q4_KV_FMT_FP16                 0u
@@ -340,6 +341,44 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_exp_cache_hdr_t) == 128, "q4_exp_cache_hdr_t must
  *      incrementally (no barrier waiting for all misses!) until all n_misses
  *      complete or host_err_count > 0.
  * ========================================================================= */
+
+/* Miss mailbox req_flags bits (q4_miss_mailbox_t.req_flags) */
+#define Q4_MB_FLAG_MTP_LAYER   (1u << 0)
+#define Q4_MB_FLAG_CPU_SME     (1u << 1)
+#define Q4_MB_FLAG_KV_EVICT    (1u << 2) /* Wave-9 1M KV: evict 64-tok ring page to host spill */
+#define Q4_MB_FLAG_KV_FETCH    (1u << 3) /* Wave-9 1M KV: gather cold R=4 blocks into Gather Arena */
+#define Q4_MB_FLAG_PREFILL_GPU (1u << 4) /* Wave-10 V5: entries include peeled T2 dma40 FITQ experts for Adreno GPU (K=1..64 via cw[]) */
+
+/* Wave-9 1M QSA KV Paging Descriptor (128 B, stored inside Q4_RGN_KV_CACHE;
+ * DSP VA placed in q4_state_desc_t.qsa_k_idx_pending @72 when max_ctx > 16384) */
+#define Q4_KV_PAGING_MAGIC     0x50564B34u /* "4KVP" */
+#define Q4_KV_PAGING_VER       1u
+#define Q4_KVP_FLAG_EXT40_IDX  (1u << 0) /* idx_ext40_vaddr backs ix_pooled via uDMA desc_type=10 */
+#define Q4_KVP_FLAG_IDX_INT8   (1u << 1) /* Optional 130 B/blk INT8+FP16 indexer */
+#define Q4_KV_GATHER_TAG       0x80000000u /* Tagged cell ID inside Shared Gather Arena */
+
+typedef struct q4_kv_paging_desc_s {
+    uint32_t magic;                /* @0   Q4_KV_PAGING_MAGIC ("4KVP") */
+    uint32_t version;              /* @4   1 */
+    uint32_t logical_max_ctx;      /* @8   Up to 1,048,576 (1M) */
+    uint32_t ring_cap_toks;        /* @12  14,336 (multiple of 64; >= 256) */
+    uint32_t verify_runway_toks;   /* @16  64 (reserved uncommitted slots for 0-diff VERIFY_NOMUT) */
+    uint32_t gather_cap_blocks;    /* @20  4,096 (16,384 tokens) */
+    uint32_t flags;                /* @24  Q4_KVP_FLAG_* */
+    uint32_t kv_slab_region_id;    /* @28  Q4_RGN_KV_CACHE slot in ring->regions[] */
+    uint64_t gather_k_vaddr;       /* @32  DSP VA of Shared Gather Arena K plane (128B aligned) */
+    uint64_t gather_v_vaddr;       /* @40  DSP VA of Shared Gather Arena V plane (128B aligned) */
+    uint64_t gather_s_vaddr;       /* @48  DSP VA of Shared Gather Arena Scales plane (128B aligned) */
+    uint64_t idx_ext40_vaddr;      /* @56  Optional 40-bit EXT_VA40 indexer slab (0 = DSP heap) */
+    uint64_t idx_layer_stride_b;   /* @64  Byte stride between QSA slots inside idx_ext40_vaddr */
+    uint32_t idx_cap_blocks;       /* @72  Committed block capacity per layer in idx_ext40_vaddr */
+    uint32_t reserved[13];         /* @76..127 */
+} q4_kv_paging_desc_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t must be 128 bytes");
+
+/* Completion flags (q4_cpl_t.flags) */
+#define Q4_CPL_FLAG_GREEDY_INLINE (1u << 0) /* greedy_toks[0..7] & greedy_top1_f16[0..7] populated inline */
 
 typedef struct q4_miss_entry_s {
     uint16_t layer_id;         /* Written by DSP */
@@ -536,7 +575,8 @@ typedef struct q4_cmd_s {
     uint8_t  moe_top_k;            /* offset 244: 0 => model default (8); 1..16 => active test-time r */
     uint8_t  moe_norm_cal;         /* offset 245: Q4_MOE_CAL_OFF (0) | Q4_MOE_CAL_TOKEN_ALPHA (1) */
     uint8_t  moe_k_train;          /* offset 246: 0 => model default (8); 1..16 => training k_train */
-    uint8_t  reserved[9];          /* offset 247..255: must be zero */
+    uint8_t  prefill_gpu_pct;      /* offset 247: Wave-10 V5: 0=off, 1..80 => % of K>=16 T2 dma40 FITQ experts peeled to GPU */
+    uint8_t  reserved[8];          /* offset 248..255: must be zero */
 } q4_cmd_t;
 
 Q4_IPC_STATIC_ASSERT(sizeof(q4_cmd_t) == 256, "q4_cmd_t must be 256 bytes");
@@ -553,8 +593,9 @@ typedef struct q4_cpl_s {
     uint32_t out_seq_len;          /* Resulting committed seq_len */
     uint32_t out_mtp_seq_len;
     uint32_t out_df_ctx_len;
-    uint32_t flags;
-    uint8_t  reserved[128 - 80];
+    uint32_t flags;                /* Q4_CPL_FLAG_* */
+    uint32_t greedy_toks[8];       /* @80..111: inline argmax token IDs (Q4_CPL_FLAG_GREEDY_INLINE) */
+    uint16_t greedy_top1_f16[8];   /* @112..127: inline top-1 FP16 logits (Q4_CPL_FLAG_GREEDY_INLINE) */
 
     /* [128..383] Embedded hardware profiling counters (256 B) */
     q4_prof_t prof;

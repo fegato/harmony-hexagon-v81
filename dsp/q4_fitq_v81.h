@@ -190,7 +190,7 @@ void q4_hvx_swiglu_fwht512_quant_i8_sum_v81(const float *gate_512,
 /* 128B-aligned heap workspace for FITQ forward (keeps all caller stack frames < 1 KiB
  * on the FastRPC ring thread and keeps all VTCM-copied headers/tables 128B-aligned). */
 typedef struct __attribute__((aligned(128))) q4_fitq_scratch_s {
-    int32_t  acc[8u * 4u * 512u]; /* 65,536 B split-K partial accumulator */
+    int32_t  acc[12u * 4u * 512u];/* 98,304 B split-K partial accumulator (up to 12 splits for v79 6T Down) */
     float    xrot[2048u];         /*  8,192 B FWHT rotation buffer */
     uint16_t srow[2048u];         /*  4,096 B down_proj row scales (or gate+up) */
     int8_t   xq[4u * 512u];       /*  2,048 B down_proj quantized batch (step <= 4) */

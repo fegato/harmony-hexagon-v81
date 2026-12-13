@@ -1,0 +1,67 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Stage-3f: vk_fitq_down_epilogue.comp — grid = {1, n_pairs, 4}, local = {128, 1, 1} (2xWave64)
+// Unified ALL-4-CODE Down epilogue: unswizzle HPM d_fdown_i32 -> int64 b256 + srow
+// -> subgroup+LDS FWHT -> optional out_signs -> router_w -> coalesced vec4 store to HPM d_fypair.
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_fitq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float lw[512];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint pair  = gl_WorkGroupID.y;
+    const uint band  = gl_WorkGroupID.z;
+    const uint lane  = gl_SubgroupInvocationID;
+
+    QvkPairMetaBuf pms = QvkPairMetaBuf(pc.meta_bda);
+    QvkPairMeta pm     = pms.v[pair];
+
+    QvkF32Ro hsc_buf  = QvkF32Ro(pc.aux0_bda);
+    QvkI32Ro hsum_buf = QvkI32Ro(pc.aux1_bda);
+
+    const int64_t b256 = int64_t(hsum_buf.v[pair]) * int64_t(pm.d_c256_eff);
+    const int     br_i = int(b256 & int64_t(255));
+    const int     bq   = int((b256 - int64_t(br_i)) >> 8);
+    const float   br   = float(br_i) * (1.0 / 256.0);
+    const float   sm   = hsc_buf.v[pair] * pm.d_unit;
+    const float   rw   = pm.router_w;
+
+    QvkI32Ro src  = QvkI32Ro(pc.buf0_bda + (uint64_t(pair) * uint64_t(4u) + uint64_t(band)) * uint64_t(512u * 4u));
+    QvkU32Ro srow = QvkU32Ro(pm.d_srow_bda + uint64_t(band) * uint64_t(1024u));
+
+    for (uint k = 0u; k < 4u; k++) {
+        const uint sw  = k * 128u + tid;
+        const uint row = ((sw & 31u) << 4u) | (sw >> 5u);
+        lw[row] = ((float(src.v[sw] - bq) - br) * sm) * fq_load_srow_f32(srow, row);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    const uint rot_out = (pm.rot_packed1 >> 16u) & 0xFFFFu;
+    QVK_FWHT_F32(lw, 512u, rot_out, tid, lane);
+
+    const uint base = tid * 4u;
+    float o0 = lw[base + 0u];
+    float o1 = lw[base + 1u];
+    float o2 = lw[base + 2u];
+    float o3 = lw[base + 3u];
+
+    if (pm.d_os_bda != uint64_t(0)) {
+        QvkU32Ro os_u32 = QvkU32Ro(pm.d_os_bda + uint64_t(band) * uint64_t(64u));
+        const uint ob = os_u32.v[base >> 5u] >> (base & 31u);
+        if ((ob & 1u) != 0u) o0 = -o0;
+        if ((ob & 2u) != 0u) o1 = -o1;
+        if ((ob & 4u) != 0u) o2 = -o2;
+        if ((ob & 8u) != 0u) o3 = -o3;
+    }
+
+    QvkVec4Wo dst = QvkVec4Wo(pc.buf1_bda + (uint64_t(pair) * uint64_t(2048u) + uint64_t(band) * uint64_t(512u)) * uint64_t(4u));
+    dst.v[tid] = vec4(o0 * rw, o1 * rw, o2 * rw, o3 * rw);
+}

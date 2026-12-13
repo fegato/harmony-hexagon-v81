@@ -2898,6 +2898,150 @@ q4_hvx_hc_mix4_tile32_batch_f32_v81:
     .size q4_hvx_hc_mix4_tile32_batch_f32_v81, .-q4_hvx_hc_mix4_tile32_batch_f32_v81
 
 /* =========================================================================
+ * Wave-9 Pillar 2 (Step 2C): Anti-Aliased Sequential Contiguous mHC Collapse
+ *   void q4_hvx_hc_mix4_contig32_batch_f32_v81(float *dst_t0,
+ *                                              const float *hn_contig_t0,
+ *                                              const float *u_t0,
+ *                                              uint32_t n_tok)
+ *   Reads hn_contig_t0[t, c=0..3, 0..31] sequentially via vmem(r1++#1) from
+ *   anti-aliased hn_t32 layout (0% L1D 32 KiB set conflict misses!).
+ *   0-ULP bit-exact vs q4_hvx_hc_mix4_tile32_batch_f32_v81, 0 B stack, 0 spills.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_hc_mix4_contig32_batch_f32_v81
+    .type  q4_hvx_hc_mix4_contig32_batch_f32_v81, @function
+q4_hvx_hc_mix4_contig32_batch_f32_v81:
+{
+    p0 = cmp.gtu(r3, #0)
+    if (!p0.new) jumpr:nt r31
+    r12 = r3                    /* n_tok */
+    r4 = #8192                  /* dst token stride = 2048 * 4 B */
+}
+{
+    r13 = ##0x3E800000          /* 0.25f */
+}
+{
+    v21 = vsplat(r13)
+}
+    Q4_HVX_LOAD_SIGMOID_CONSTS
+{
+    loop0(.Lhcmix4_c32b_loop, r12)
+}
+    .falign
+.Lhcmix4_c32b_loop:
+{
+    v0 = vmem(r2++#1)           /* u0[0..31] */
+}
+{
+    v13 = vmem(r2++#1)          /* u1[0..31] */
+}
+{
+    v15 = vmem(r1++#1)          /* hn0[t, 0..31] sequential! */
+}
+{
+    v16 = vmem(r1++#1)          /* hn1[t, 0..31] sequential! */
+}
+    Q4_HVX_SIGMOID_2V v0, v13
+{
+    v2.qf32 = vmpy(v2.sf, v15.sf)
+    v0 = vmem(r2++#1)           /* u2[0..31] */
+}
+{
+    v8.qf32 = vmpy(v8.sf, v16.sf)
+    v2.sf = v2.qf32
+    v13 = vmem(r2++#1)          /* u3[0..31] */
+}
+{
+    v8.sf = v8.qf32
+    v2 = vmux(q1, v31, v2)
+}
+{
+    v2 = vmux(q0, v15, v2)
+    v8 = vmux(q3, v31, v8)
+    v15 = vmem(r1++#1)          /* hn2[t, 0..31] sequential! */
+}
+{
+    v8 = vmux(q2, v16, v8)
+    v16 = vmem(r1++#1)          /* hn3[t, 0..31] sequential! */
+}
+{
+    v14.qf32 = vadd(v2.sf, v8.sf)
+}
+{
+    v14.sf = v14.qf32
+}
+    Q4_HVX_SIGMOID_2V v0, v13
+{
+    v2.qf32 = vmpy(v2.sf, v15.sf)
+}
+{
+    v8.qf32 = vmpy(v8.sf, v16.sf)
+    v2.sf = v2.qf32
+}
+{
+    v8.sf = v8.qf32
+    v2 = vmux(q1, v31, v2)
+}
+{
+    v2 = vmux(q0, v15, v2)
+    v8 = vmux(q3, v31, v8)
+}
+{
+    v8 = vmux(q2, v16, v8)
+}
+{
+    v0.qf32 = vadd(v2.sf, v8.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vadd(v14.sf, v0.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vmpy(v0.sf, v21.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmem(r0+#0) = v0
+    r0 = add(r0, r4)
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_hc_mix4_contig32_batch_f32_v81, .-q4_hvx_hc_mix4_contig32_batch_f32_v81
+
+/* Wave-9: Pure-HVX 128B vector copy (zero scalar VTCM loads!). */
+    .p2align 5
+    .globl q4_hvx_memcpy_128b_v81
+    .type  q4_hvx_memcpy_128b_v81, @function
+q4_hvx_memcpy_128b_v81:
+{
+    p0 = cmp.gtu(r2, #0)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    loop0(.Lhvxcpy_128b_loop, r2)
+}
+    .falign
+.Lhvxcpy_128b_loop:
+{
+    v0 = vmem(r1++#1)
+}
+{
+    vmem(r0++#1) = v0
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_memcpy_128b_v81, .-q4_hvx_memcpy_128b_v81
+
+/* =========================================================================
  * void q4_hvx_sigmoid_f32_v81(float *out, const float *x, uint32_t n_elems)
  *   out[i] = 1.0f / (1.0f + exp(-x[i])), in-place safe (out == x).
  *   128B aligned, n_elems % 32 == 0. 2-vector VLIW loop + 1-vector tail.
@@ -12591,6 +12735,34 @@ q4_hvx_find_ge_f32_v81:
 }
 {
     r11 = #0
+}
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{
+    r13 = ##0x7FFFFFFF          /* abs mask (v79 vcmp.gt.sf orders NaN > finite) */
+    r14 = ##0x7F800000          /* +Inf */
+}
+{
+    v19 = vsplat(r13)
+    v20 = vsplat(r14)
+}
+{
+    v6 = vand(v16, v19)
+}
+{
+    q0 = vcmp.gt(v6.w, v20.w)   /* isnan(tau)? */
+}
+{
+    v4 = vmux(q0, v18, v17)
+}
+{
+    r5 = vextract(v4, r11)
+}
+{
+    p0 = cmp.eq(r5, #0)
+    if (!p0.new) jump:nt .Lfge_found /* tau is NaN -> !(tau > x) is true at idx 0 */
+}
+#endif
+{
     p1 = cmp.gtu(r4, #0)
     if (!p1.new) jump:nt .Lfge_tail32
 }
@@ -12599,6 +12771,62 @@ q4_hvx_find_ge_f32_v81:
 {
     v0 = vmemu(r0+#0)
 }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{
+    v1 = vmemu(r0+#1)
+    q0 = vcmp.gt(v16.sf, v0.sf)
+    v6 = vand(v0, v19)
+}
+{
+    v2 = vmemu(r0+#2)
+    q1 = vcmp.gt(v6.w, v20.w)   /* isnan(v0) */
+    v7 = vand(v1, v19)
+}
+{
+    v3 = vmemu(r0+#3)
+    q1 = not(q1)
+    v8 = vand(v2, v19)
+}
+{
+    q0 = and(q0, q1)            /* tau > v0 && !isnan(v0) */
+    q2 = vcmp.gt(v16.sf, v1.sf)
+    v9 = vand(v3, v19)
+}
+{
+    q3 = vcmp.gt(v7.w, v20.w)   /* isnan(v1) */
+}
+{
+    q3 = not(q3)
+}
+{
+    q2 = and(q2, q3)
+    q1 = vcmp.gt(v16.sf, v2.sf)
+}
+{
+    q0 = and(q0, q2)
+    q3 = vcmp.gt(v8.w, v20.w)   /* isnan(v2) */
+}
+{
+    q3 = not(q3)
+}
+{
+    q1 = and(q1, q3)
+    q2 = vcmp.gt(v16.sf, v3.sf)
+}
+{
+    q0 = and(q0, q1)
+    q3 = vcmp.gt(v9.w, v20.w)   /* isnan(v3) */
+}
+{
+    q3 = not(q3)
+}
+{
+    q2 = and(q2, q3)
+}
+{
+    q0 = and(q0, q2)
+}
+#else
 {
     v1 = vmemu(r0+#1)
     q0 = vcmp.gt(v16.sf, v0.sf)
@@ -12619,6 +12847,7 @@ q4_hvx_find_ge_f32_v81:
 {
     q0 = and(q0, q3)
 }
+#endif
 {
     v4 = vmux(q0, v17, v18)
 }
@@ -12676,9 +12905,25 @@ q4_hvx_find_ge_f32_v81:
 {
     v0 = vmemu(r0+#0)
 }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{
+    q0 = vcmp.gt(v16.sf, v0.sf)
+    v6 = vand(v0, v19)
+}
+{
+    q1 = vcmp.gt(v6.w, v20.w)
+}
+{
+    q1 = not(q1)
+}
+{
+    q0 = and(q0, q1)
+}
+#else
 {
     q0 = vcmp.gt(v16.sf, v0.sf)
 }
+#endif
 {
     v4 = vmux(q0, v17, v18)
 }
@@ -12764,6 +13009,38 @@ q4_hvx_find_ge_f32_v81:
     v1.sf = v1.qf32
     q0 = vcmp.gt(v0.sf, v19.sf)
 }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{
+    v2 = vand(v0, v30)
+    v3 = vand(v1, v30)
+}
+{
+    q1 = vcmp.gt(v2.w, v31.w)   /* isnan(v0) (preserve q2/q3!) */
+}
+{
+    q1 = not(q1)
+}
+{
+    q0 = and(q0, q1)
+}
+{
+    v0 = vmux(q0, v0, v19)
+    q1 = vcmp.gt(v1.sf, v19.sf)
+}
+{
+    q0 = vcmp.gt(v3.w, v31.w)   /* isnan(v1) */
+}
+{
+    q0 = not(q0)
+}
+{
+    q1 = and(q1, q0)
+}
+{
+    v1 = vmux(q1, v1, v19)
+    v2.qf32 = vadd(v0.sf, v20.sf)
+}
+#else
 {
     q1 = vcmp.gt(v1.sf, v19.sf)
     v0 = vmux(q0, v0, v19)
@@ -12772,6 +13049,7 @@ q4_hvx_find_ge_f32_v81:
     v1 = vmux(q1, v1, v19)
     v2.qf32 = vadd(v0.sf, v20.sf)
 }
+#endif
 {
     v3.qf32 = vadd(v1.sf, v20.sf)
     v2.sf = v2.qf32
@@ -12959,6 +13237,10 @@ q4_hvx_vit_softmax_8q_32k_v81:
 { v26 = vsplat(r8);    r9 = ##0xFF7FFFFF }     /* -FLT_MAX */
 { v28 = vsplat(r9);    r10 = ##0xEFA18DEF }    /* -1.0e29f */
 { v29 = vsplat(r10);   v27 = vxor(v27, v27) }  /* 0.0f */
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{ r8 = ##0x7FFFFFFF;   r9 = ##0x7F800000 }     /* v79 NaN guard constants */
+{ v30 = vsplat(r8);    v31 = vsplat(r9) }
+#endif
 {
     r6 = #64
     r7 = #32
@@ -12975,6 +13257,12 @@ q4_hvx_vit_softmax_8q_32k_v81:
 { v0 = vmem(r16+#0) }
 { v1 = vmem(r16+#1); v0 = vmux(q3, v0, v28) }
 { v1 = vmux(q3, v1, v28) }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{ v2 = vand(v0, v30); v3 = vand(v1, v30) }
+{ q0 = vcmp.gt(v2.w, v31.w) }
+{ q1 = vcmp.gt(v3.w, v31.w); v0 = vmux(q0, v28, v0) }
+{ v1 = vmux(q1, v28, v1) }
+#endif
     Q4_VIT_HMAX_2V v0, v1
 { r0 = vextract(v0, r11) }
 { r1 = vextract(v1, r11) }
@@ -12983,6 +13271,12 @@ q4_hvx_vit_softmax_8q_32k_v81:
 { v0 = vmem(r16+#2) }
 { v1 = vmem(r16+#3); v0 = vmux(q3, v0, v28) }
 { v1 = vmux(q3, v1, v28) }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{ v2 = vand(v0, v30); v3 = vand(v1, v30) }
+{ q0 = vcmp.gt(v2.w, v31.w) }
+{ q1 = vcmp.gt(v3.w, v31.w); v0 = vmux(q0, v28, v0) }
+{ v1 = vmux(q1, v28, v1) }
+#endif
     Q4_VIT_HMAX_2V v0, v1
 { r0 = vextract(v0, r11) }
 { r1 = vextract(v1, r11) }
@@ -12991,6 +13285,12 @@ q4_hvx_vit_softmax_8q_32k_v81:
 { v0 = vmem(r16+#4) }
 { v1 = vmem(r16+#5); v0 = vmux(q3, v0, v28) }
 { v1 = vmux(q3, v1, v28) }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{ v2 = vand(v0, v30); v3 = vand(v1, v30) }
+{ q0 = vcmp.gt(v2.w, v31.w) }
+{ q1 = vcmp.gt(v3.w, v31.w); v0 = vmux(q0, v28, v0) }
+{ v1 = vmux(q1, v28, v1) }
+#endif
     Q4_VIT_HMAX_2V v0, v1
 { r0 = vextract(v0, r11) }
 { r1 = vextract(v1, r11) }
@@ -12999,6 +13299,12 @@ q4_hvx_vit_softmax_8q_32k_v81:
 { v0 = vmem(r16+#6) }
 { v1 = vmem(r16+#7); v0 = vmux(q3, v0, v28) }
 { v1 = vmux(q3, v1, v28) }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{ v2 = vand(v0, v30); v3 = vand(v1, v30) }
+{ q0 = vcmp.gt(v2.w, v31.w) }
+{ q1 = vcmp.gt(v3.w, v31.w); v0 = vmux(q0, v28, v0) }
+{ v1 = vmux(q1, v28, v1) }
+#endif
     Q4_VIT_HMAX_2V v0, v1
 { r0 = vextract(v0, r11) }
 { r1 = vextract(v1, r11) }
@@ -13034,9 +13340,30 @@ q4_hvx_vit_softmax_8q_32k_v81:
     v9 = vmem(r22+#1)           /* m_old[0..7] */
     q2 = vsetq2(r12)            /* lanes 0..qv-1 */
 }
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{
+    v0 = vand(v9, v30)
+    v1 = vand(v8, v30)
+    q0 = vcmp.gt(v9.sf, v8.sf)
+}
+{
+    q1 = vcmp.gt(v0.w, v31.w)   /* isnan(m_old) */
+}
+{
+    q1 = not(q1)
+}
+{
+    q0 = and(q0, q1)
+    q1 = vcmp.gt(v1.w, v31.w)   /* isnan(m_blk) */
+}
+{
+    q0 = or(q0, q1)
+}
+#else
 {
     q0 = vcmp.gt(v9.sf, v8.sf)
 }
+#endif
 {
     v10 = vmux(q0, v9, v8)      /* m_new[0..7] */
 }
@@ -13939,6 +14266,10 @@ q4_hvx_qsa_gqa8_blk4_step_f32_v81:
 { v15.sf = v15.qf32; v14 = vmux(q2, v14, v19) }             /* invalid/NaN d_p -> -126 */
 { v15 = vmux(q3, v19, v15) }                                /* m_old==-FLT_MAX d_a -> -126 */
 
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+{ r14 = ##0x7FFFFFFF; r15 = ##0x7F800000 }
+{ v30 = vsplat(r14);  v31 = vsplat(r15)  }
+#endif
     /* ONE lockstep 2-vector exp: v14 = p[0..31], v15 = alpha[0..7] (preserves v9,v13,v27,q2,q3!) */
     Q4_VIT_EXP2_2V v14, v15, v14, v15
 

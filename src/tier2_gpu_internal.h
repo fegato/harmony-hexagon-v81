@@ -1,0 +1,65 @@
+/*
+ * tier2_gpu_internal.h - Internal vtable & shared helpers for Tier-2 GPU backends
+ *                        (Vulkan 1.4 primary + OpenCL 3.0 fallback behind q4_tier2_gpu_t)
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2026 Harmony Contributors
+ */
+#ifndef Q4_TIER2_GPU_INTERNAL_H
+#define Q4_TIER2_GPU_INTERNAL_H
+
+#include "q4_runtime.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct q4_tier2_gpu_ops {
+    const char *backend_name; /* "vulkan-1.4" | "opencl-3.0" */
+    void     (*destroy)(void *impl);
+    uint32_t (*register_chunks)(void *impl,
+                                const q4_rpc_chunk_desc_t *chunks,
+                                uint32_t num_chunks,
+                                bool verbose);
+    bool     (*is_iocoherent)(const void *impl);
+    bool     (*supports_expert)(const void *impl,
+                                const q4_expert_desc_t *ed,
+                                const uint8_t *weights_ptr,
+                                uint32_t inter_dim);
+    int      (*submit_async)(void *impl,
+                             const float *x_in,
+                             const float *weights_in,
+                             uint32_t batch_k,
+                             const q4_tier2_job_t *jobs,
+                             uint32_t n_jobs);
+    int      (*wait_and_accum)(void *impl, float *y_out, uint32_t batch_k);
+    void     (*set_idle)(void *impl);
+    void     (*get_stats)(const void *impl, q4_tier2_gpu_stats_t *out);
+} q4_tier2_gpu_ops_t;
+
+struct q4_tier2_gpu {
+    const q4_tier2_gpu_ops_t *ops;
+    void                     *impl;
+    bool                      auto_fallback_cl; /* HARMONY_GPU_BACKEND=auto selected Vulkan */
+    uint32_t                  inter_dim;
+    bool                      verbose;
+};
+
+/* OpenCL backend factory (implemented in src/tier2_gpu_cl.c) */
+void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim,
+                                  const char *opencl_so_path,
+                                  bool verbose,
+                                  const q4_tier2_gpu_ops_t **out_ops);
+
+/* Vulkan 1.4 backend factory (implemented in src/tier2_gpu_vk.c) */
+void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim,
+                                  bool verbose,
+                                  const q4_tier2_gpu_ops_t **out_ops);
+
+uint32_t q4_tier2_gpu_vk_max_chunks(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* Q4_TIER2_GPU_INTERNAL_H */

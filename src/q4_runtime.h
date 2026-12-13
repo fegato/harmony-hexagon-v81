@@ -786,11 +786,33 @@ typedef struct q4_expert_cache_stats {
     uint64_t t2_gpu_experts;           /* #196: Experts evaluated on Adreno 840v2 GPU */
     uint64_t t2_gpu_bytes;             /* #196: Weight bytes read on Adreno 840v2 GPU */
     uint64_t t2_gpu_ns;                /* #196: Wall ns across GPU submit..readback */
+    uint64_t t2_gpu_prep_ns;           /* Wave-10B: Host prep + non-blocking enqueue + flush ns */
+    uint64_t t2_gpu_exec_ns;           /* Wave-10B: GPU execution wall ns (flush -> clFinish) */
+    uint64_t t2_gpu_rb_ns;             /* Wave-10B: Readback + host accumulate ns */
+    uint64_t t2_gpu_xslots_total;      /* Wave-10B: Cumulative unique Stage-0 xslots */
+    uint64_t t2_gpu_gu_tasks_total;    /* Wave-10C: Total FITQ32 gate+up tasks dispatched */
+    uint64_t t2_gpu_gu_t2_tasks;       /* Wave-10C: Gate+up tasks hitting lean 2KB LDS t2 kernels */
     uint64_t t2_gpu_fallbacks;         /* #196: GPU init/runtime fallbacks to Oryon 6T CPU */
     uint64_t t2_gpu_rec_replays;       /* #245/#255: cl_qcom_recordable_queues replays */
     bool     t2_gpu_active;            /* #196: true if OpenCL GPU backend initialized */
     bool     t2_gpu_zero_copy;         /* #196: true if QCOM ION DMA-BUF zero-copy bound */
     bool     t2_gpu_recordable_q;      /* #245/#255: true if cl_qcom_recordable_queues active */
+    bool     t2_gpu_fitq_dp4a;         /* Wave-10B: true if prog_fitq built CL3.0+DP4A */
+    bool     t2_gpu_fitq_sg;           /* Wave-10B: true if prog_fitq built QCOM_SG("half") */
+    bool     t2_gpu_perf_hint;         /* Wave-10E: CL_CONTEXT_PERF_HINT_QCOM=HIGH */
+    bool     t2_gpu_prio_hint;         /* Wave-10E: CL_CONTEXT_PRIORITY_HINT_QCOM=HIGH */
+    char     t2_gpu_slab_policy[16];   /* Wave-10E: active slab cache policy */
+    uint64_t t2_gpu_exp_cache_hits;    /* Wave-10E: per-expert parsed metadata cache hits */
+    uint64_t t2_gpu_exp_cache_misses;  /* Wave-10E: per-expert parsed metadata cache misses */
+    bool     t2_gpu_prof_enabled;      /* Wave-10E: HARMONY_GPU_PROF=1 event profiler active */
+    uint32_t t2_gpu_max_strip;         /* Wave-10F: HARMONY_GPU_MAX_STRIP (1..4, default 4) */
+    uint64_t t2_gpu_prof_ns[17];       /* Wave-10F: per-stage GPU execution ns (END - START) */
+    uint64_t t2_gpu_prof_submit_ns;    /* Wave-10E: sum(first_START - first_QUEUED) ns */
+    uint64_t t2_gpu_prof_gap_ns;       /* Wave-10E: sum((last_END - first_START) - sum(stages)) ns */
+    char     t2_gpu_backend[24];       /* Wave-11A: "vulkan-1.4" | "opencl-3.0" */
+    bool     t2_gpu_hpm_active;        /* Wave-11A: VK_QCOM_tile_memory_heap active */
+    uint32_t t2_gpu_hpm_bytes;         /* Wave-11A: active HPM single-slab bytes */
+    bool     t2_gpu_sg_rotate;         /* Wave-11A: VK_KHR_shader_subgroup_rotate FWHT */
     uint64_t ufs_bytes_read;
     uint64_t ufs_read_ns;
     uint64_t miss_wait_ns;
@@ -866,6 +888,19 @@ int      q4_ecache_bind_gpu_offload(q4_expert_cache_t *ec,
                                     uint32_t num_t2_chunks,
                                     uint32_t gpu_share_pct,
                                     bool verbose);
+/* Wave-10 V5: bind Adreno 840 GPU zero-dup FITQ32 prefill offload in --tier2-mode dma40
+ * (0 CPU NEON threads spawned, 0 B extra weight RAM via ION DMA-BUF import; returns 0 on success) */
+int      q4_ecache_bind_prefill_gpu(q4_expert_cache_t *ec,
+                                    const q4_expert_desc_t *expert_dir,
+                                    uint32_t expert_inter_dim,
+                                    const float *cpu_x_moe_host,
+                                    float *cpu_y_out_host,
+                                    int32_t io_dmabuf_fd,
+                                    const q4_rpc_chunk_desc_t *t2_chunks,
+                                    uint32_t num_t2_chunks,
+                                    uint32_t prefill_gpu_share_pct,
+                                    bool verbose);
+void     q4_ecache_set_gpu_idle(q4_expert_cache_t *ec);
 
 /* ============================================================================
  * 4a. In-Place Oryon CPU 6T [2..7] NEON vdotq_s32 Tier-2 Engine (src/tier2_neon.c)
@@ -907,18 +942,79 @@ int                q4_tier2_fnti8_unpack_tile32_s8(uint32_t k, const uint8_t *ti
 /* Dynamic Adreno 840v2 OpenCL Tier-2 Engine (src/tier2_gpu_cl.c, #196) */
 typedef struct q4_tier2_gpu q4_tier2_gpu_t;
 
+/* Wave-10F: Opt-in OpenCL event profiler stages (HARMONY_GPU_PROF=1) */
+#define Q4_GPU_PROF_STAGES 17u
+enum {
+    Q4_GPU_PROF_WX     = 0,  /* EnqueueWriteBuffer(d_fxin) */
+    Q4_GPU_PROF_WM     = 1,  /* EnqueueWriteBuffer(d_fmeta) */
+    Q4_GPU_PROF_S0_QX  = 2,  /* Stage-0 t2_fitq_quant_x */
+    Q4_GPU_PROF_S1_GU1 = 3,  /* Stage-1a t2_fitq_gu_t2_nt1 (K_SPLIT=4 pure-INT32) */
+    Q4_GPU_PROF_S1_GU2 = 4,  /* Stage-1b t2_fitq_gu_t2_nt2 (K_SPLIT=4 pure-INT32) */
+    Q4_GPU_PROF_S1_GU3 = 5,  /* Stage-1c t2_fitq_gu_t2_nt3 (K_SPLIT=4 pure-INT32) */
+    Q4_GPU_PROF_S1_GU4 = 6,  /* Stage-1d t2_fitq_gu_t2_nt4 (K_SPLIT=4 pure-INT32) */
+    Q4_GPU_PROF_S1_GUG = 7,  /* Stage-1e t2_fitq_gu_gen (t2p5/t3/t4) */
+    Q4_GPU_PROF_S2_SWG = 8,  /* Stage-2  t2_fitq_swiglu_quant (+ fused t2 GU reduce/epilogue!) */
+    Q4_GPU_PROF_S3_DN1 = 9,  /* Stage-3a t2_fitq_down_t2_nt1 (pure-INT32) */
+    Q4_GPU_PROF_S3_DN2 = 10, /* Stage-3b t2_fitq_down_t2_nt2 (pure-INT32) */
+    Q4_GPU_PROF_S3_DN3 = 11, /* Stage-3c t2_fitq_down_t2_nt3 (pure-INT32) */
+    Q4_GPU_PROF_S3_DN4 = 12, /* Stage-3d t2_fitq_down_t2_nt4 (pure-INT32) */
+    Q4_GPU_PROF_S3_DNG = 13, /* Stage-3e t2_fitq_down_gen (t2p5/t3/t4) */
+    Q4_GPU_PROF_S3_EPI = 14, /* Stage-3f t2_fitq_down_epilogue (fused t2 Down epilogue) */
+    Q4_GPU_PROF_S4_RED = 15, /* Stage-4  t2_fitq_reduce_y */
+    Q4_GPU_PROF_RB     = 16  /* EnqueueReadBuffer(d_fyout, async) */
+};
+
 typedef struct q4_tier2_gpu_stats {
     uint64_t calls;
     uint64_t experts;
     uint64_t bytes;
     uint64_t time_ns;
+    uint64_t prep_ns;            /* Wave-10B: host prep + enqueue + flush ns */
+    uint64_t gpu_ns;             /* Wave-10B: GPU execution wall ns (flush -> clFinish) */
+    uint64_t rb_ns;              /* Wave-10B: readback + host accumulate ns */
+    uint64_t xslots_total;       /* Wave-10B: cumulative unique Stage-0 xslots */
+    uint64_t gu_tasks_total;     /* Wave-10C: total FITQ32 gate+up tasks */
+    uint64_t gu_t2_tasks;        /* Wave-10C: gate+up tasks hitting lean t2 kernels */
     uint64_t fallbacks;
     bool     zero_copy;
+    bool     iocoherent;         /* Wave-10C: all chunks bound via CL_MEM_HOST_IOCOHERENT_QCOM */
+    bool     fitq_dp4a;          /* Wave-10B: prog_fitq built with CL3.0 + DP4A */
+    bool     fitq_sg;            /* Wave-10B: prog_fitq built with QCOM_SG("half") */
+    bool     perf_hint_high;     /* Wave-10E: CL_CONTEXT_PERF_HINT_QCOM=HIGH active */
+    bool     prio_hint_high;     /* Wave-10E: CL_CONTEXT_PRIORITY_HINT_QCOM=HIGH active */
+    char     slab_policy[16];    /* Wave-10E: active slab policy ("iocoh"|"wb"|"uc"|"hostptr"|"mixed") */
+    uint64_t exp_cache_hits;     /* Wave-10E: per-expert parsed metadata cache hits */
+    uint64_t exp_cache_misses;   /* Wave-10E: per-expert parsed metadata cache misses */
+    bool     prof_enabled;       /* Wave-10E: HARMONY_GPU_PROF=1 active */
+    uint32_t max_strip;          /* Wave-10F: HARMONY_GPU_MAX_STRIP (1..4) */
+    uint64_t prof_ns[Q4_GPU_PROF_STAGES];
+    uint64_t prof_submit_ns;     /* Wave-10E: sum(first_START - first_QUEUED) */
+    uint64_t prof_gap_ns;        /* Wave-10E: sum((last_END - first_START) - sum(stages)) */
     uint32_t chunks_bound;
     char     device_name[128];
     bool     recordable_queues;  /* #245: cl_qcom_recordable_queues active on Adreno */
     uint64_t rec_replays;        /* #245: recorded 3-kernel graph replay count */
+    char     backend_name[24];   /* Wave-11A: "vulkan-1.4" | "opencl-3.0" */
+    bool     hpm_active;         /* Wave-11A: VK_QCOM_tile_memory_heap active */
+    uint32_t hpm_bytes;          /* Wave-11A: active HPM single-slab bytes */
+    bool     sg_rotate;          /* Wave-11A: VK_KHR_shader_subgroup_rotate FWHT */
 } q4_tier2_gpu_stats_t;
+
+typedef struct q4_vk_hpm_layout {
+    uint32_t cap_xs;
+    uint32_t cap_pairs;
+    uint32_t off_fxq,     sz_fxq;
+    uint32_t off_fxsc,    sz_fxsc;
+    uint32_t off_fxsum,   sz_fxsum;
+    uint32_t off_fhq,     sz_fhq;
+    uint32_t off_fhsc,    sz_fhsc;
+    uint32_t off_fhsum,   sz_fhsum;
+    uint32_t perm_end;
+    uint32_t off_fgu_i32, sz_fgu_i32;
+    uint32_t off_fdown_i32, sz_fdown_i32;
+    uint32_t off_fypair,  sz_fypair;
+    uint32_t total_bytes;
+} q4_vk_hpm_layout_t;
 
 q4_tier2_gpu_t *q4_tier2_gpu_create(uint32_t inter_dim, bool verbose);
 q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_so_path, bool verbose);
@@ -927,6 +1023,19 @@ uint32_t        q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
                                              const q4_rpc_chunk_desc_t *chunks,
                                              uint32_t num_chunks,
                                              bool verbose);
+bool            q4_tier2_gpu_is_iocoherent(const q4_tier2_gpu_t *gpu);
+void            q4_tier2_gpu_set_idle(q4_tier2_gpu_t *gpu);
+const char     *q4_tier2_gpu_parse_backend(const char *env_val);
+uint32_t        q4_parse_prefill_gpu_share_env(const char *env_val, uint32_t default_pct);
+int             q4_tier2_gpu_vk_plan_hpm_layout(uint32_t cap_xs, uint32_t cap_pairs,
+                                                q4_vk_hpm_layout_t *out);
+uint32_t        q4_tier2_gpu_vk_max_chunks(void);
+uint32_t        q4_tier2_gpu_vk_shader_count(void);
+int             q4_tier2_gpu_vk_verify_embedded_spirv(uint32_t *out_total_bytes);
+int             q4_tier2_gpu_vk_audit_abi_sizes(void);
+const char     *q4_tier2_gpu_parse_slab_policy(const char *env_val);
+uint32_t        q4_tier2_gpu_parse_max_strip(const char *env_val);
+void            q4_tier2_gpu_hash128(const uint8_t *data, size_t n, uint64_t *out_lo, uint64_t *out_hi);
 bool            q4_tier2_gpu_supports_desc(const q4_expert_desc_t *ed, uint32_t inter_dim);
 bool            q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
                                              const q4_expert_desc_t *ed,
@@ -935,6 +1044,15 @@ bool            q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
 uint32_t        q4_tier2_gpu_pick_count(uint32_t n_eligible, uint32_t batch_k, uint32_t share_pct);
 uint64_t        q4_tier2_gpu_select_fast_cores_mask(const uint32_t *caps, uint32_t n_cpus);
 const char     *q4_tier2_gpu_kernel_source(void);
+const char     *q4_tier2_gpu_fitq_kernel_source(void);
+/* Wave-10 V5 host-C reference matching the OpenCL FITQ_TILE32 (t2/t2p5/t3/t4) pipeline
+ * bit-for-bit across K=1..64 via cw[] (used for host unit parity tests vs fitq_ref.h!) */
+int             q4_tier2_gpu_fitq_eval_host_ref(const float *x_in,
+                                                const float *weights_in,
+                                                uint32_t batch_k,
+                                                const q4_tier2_job_t *jobs,
+                                                uint32_t n_jobs,
+                                                float *y_out);
 int             q4_tier2_gpu_submit_async(q4_tier2_gpu_t *gpu,
                                           const float *x_in,
                                           const float *weights_in,
@@ -996,8 +1114,9 @@ typedef struct q4_kv_stats {
     uint32_t seq_len;
     uint32_t kv_format;
     uint32_t page_toks;          /* 64 contiguous tokens per UFS O_DIRECT spill page */
+    uint32_t block_disk_bytes;   /* ceil_4k(4 * tok_bytes): 4,096 B K8V4 / 8,192 B INT8|FP16 */
     uint32_t page_payload_bytes; /* 64 * tok_bytes (e.g. 51,200 B in K8V4_G64) */
-    uint32_t page_disk_bytes;    /* ceil_4k(page_payload_bytes) (53,248 B in K8V4_G64) */
+    uint32_t page_disk_bytes;    /* 16 * block_disk_bytes (65,536 B K8V4 / 131,072 B INT8|FP16) */
     uint32_t resident_pages;
     uint32_t spilled_pages;
     uint64_t alloc_ram_bytes;
@@ -1010,9 +1129,35 @@ typedef struct q4_kv_stats {
     bool     o_direct_active;
 } q4_kv_stats_t;
 
+/* Wave-9 Pillar 1: host context for Q4_MB_FLAG_KV_EVICT / Q4_MB_FLAG_KV_FETCH mailbox service */
+typedef struct q4_kv_paging_host_ctx {
+    q4_kv_cache_t *kv;
+    uint8_t       *kv_slab_host;
+    int32_t        kv_slab_fd;
+    bool           no_dmabuf_sync;
+    bool           has_mtp;
+    uint32_t       kv_format;
+    uint32_t       ring_cap_toks;
+    uint32_t       gather_cap_blocks;
+    size_t         qsa_k_off;
+    size_t         qsa_v_off;
+    size_t         qsa_s_off;
+    size_t         mtp_k_off;
+    size_t         mtp_v_off;
+    size_t         mtp_s_off;
+    size_t         gather_k_off;
+    size_t         gather_v_off;
+    size_t         gather_s_off;
+    size_t         desc_off;
+    size_t         slab_bytes;
+    void         (*sync_cb)(int32_t fd, bool is_write);
+} q4_kv_paging_host_ctx_t;
+
 void           q4_rope_sincos_f64(uint32_t pos, uint32_t pair_idx, uint32_t rotary_dim,
                                   double theta, float *out_cos, float *out_sin);
+void           q4_kv_format_strides(uint32_t kv_fmt, uint64_t *k_bpt, uint64_t *v_bpt, uint64_t *s_bpt);
 uint32_t       q4_kv_bytes_per_tok_layer(uint32_t kv_fmt);
+uint32_t       q4_kv_block_disk_bytes(uint32_t kv_fmt);
 q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
                             uint32_t resident_toks, uint32_t kv_format,
                             const char *spill_path);
@@ -1022,9 +1167,16 @@ int            q4_kv_set_v_center(q4_kv_cache_t *kv, uint32_t layer, const float
 int            q4_kv_put_token(q4_kv_cache_t *kv, uint32_t layer, uint32_t pos, const void *tok_bytes_in);
 int            q4_kv_put_page(q4_kv_cache_t *kv, uint32_t layer, uint32_t page_idx,
                               const void *page_bytes_in, uint32_t valid_toks);
+int            q4_kv_put_page_planar(q4_kv_cache_t *kv, uint32_t layer, uint32_t page_idx,
+                                     const void *k_in, const void *v_in, const void *s_in,
+                                     uint32_t valid_toks, bool spill_immediately);
 int            q4_kv_gather_blocks(q4_kv_cache_t *kv, uint32_t layer,
                                    const uint32_t *block_ids, uint32_t n_blocks,
                                    void *out_buf);
+int            q4_kv_gather_blocks_planar(q4_kv_cache_t *kv, uint32_t layer,
+                                          const uint32_t *block_ids, uint32_t n_blocks,
+                                          void *out_k, void *out_v, void *out_s);
+int            q4_kv_serve_mailbox(q4_kv_paging_host_ctx_t *pctx, q4_miss_mailbox_t *mb);
 void           q4_kv_get_stats(const q4_kv_cache_t *kv, q4_kv_stats_t *out);
 uint32_t       q4_clamp_max_context(int32_t requested);
 char          *q4_build_sibling_kv_spill_path(const char *model_path);
@@ -1183,6 +1335,7 @@ typedef struct q4_engine_config {
     bool        tier2_mode_explicit; /* #245: true when caller explicitly set --tier2-mode */
     bool        dma40_wb;         /* #401 GATE-UMA-0 opt-in: DELAYED_EXTENDED=18 WB|R (def: false!) */
     uint32_t    gpu_t2_share;     /* #196: % of Tier-2 jobs sent to Adreno in trio mode (default 35) */
+    uint32_t    prefill_gpu_share;/* Wave-10 V5: % of K>=16 T2 dma40 FITQ experts peeled to GPU (0..80, def 0) */
     bool        no_dmabuf_sync;   /* #62 A/B flag: skip DMA_BUF_IOCTL_SYNC (coherent SM8850) */
     /* Stage-3b/v3.6 lossless cache & power controls (#72/#83/#281) */
     uint32_t    engram_cache_mb;  /* #281: bounded PLE/Engram LRU row cache MiB (def: 64; 0 = strict 0-RAM) */
@@ -1413,6 +1566,31 @@ int          q4_engine_forward_verify(q4_engine_t *eng,
                                       bool capture_taps,
                                       float *out_logits);
 
+/* Wave-9 A3: Inline DSP greedy argmax (logits_out_vaddr=0, reads cpl.greedy_toks[0..K-1]!) */
+bool         q4_cpl_extract_greedy_inline(const q4_cpl_t *cpl,
+                                          uint32_t out_rows,
+                                          uint32_t vocab,
+                                          int32_t *out_toks);
+int          q4_engine_forward_greedy(q4_engine_t *eng,
+                                      const int32_t *tokens,
+                                      uint32_t n_tok,
+                                      uint32_t start_pos,
+                                      const int32_t *hist_tokens,
+                                      size_t hist_len,
+                                      bool all_logits,
+                                      bool capture_taps,
+                                      int32_t *out_greedy_toks,
+                                      bool *out_used_inline);
+int          q4_engine_forward_verify_greedy(q4_engine_t *eng,
+                                             const int32_t *tokens,
+                                             uint32_t n_tok,
+                                             uint32_t start_pos,
+                                             const int32_t *hist_tokens,
+                                             size_t hist_len,
+                                             bool capture_taps,
+                                             int32_t *out_greedy_toks,
+                                             bool *out_used_inline);
+
 int          q4_engine_mtp_catchup(q4_engine_t *eng,
                                    const int32_t *next_tokens,
                                    uint32_t n_tok,
@@ -1546,6 +1724,27 @@ int          q4_ipc_ring_submit_and_pump_ex(q4_ipc_ring_t *ring,
                                             const _Atomic bool *loop_exited,
                                             const _Atomic int *loop_rc,
                                             uint64_t timeout_ms);
+/* Wave-9 Pillar 1: Ring submit + pump servicing both MoE expert misses and 1M KV EVICT/FETCH */
+int          q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
+                                            q4_expert_cache_t *ec,
+                                            q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                            const q4_cmd_t *cmd,
+                                            q4_cpl_t *out_cpl,
+                                            _Atomic bool *abort_flag,
+                                            const _Atomic bool *loop_exited,
+                                            const _Atomic int *loop_rc,
+                                            uint64_t timeout_ms);
+/* Wave-9 Pillar 1: Partition Q4_RGN_KV_CACHE into Hot Ring + Shared Gather Arena + 4KVP desc */
+size_t       q4_layout_kv_slab_paged(q4_state_desc_t *st,
+                                     uint64_t base_va,
+                                     uint32_t logical_max_ctx,
+                                     uint32_t ring_cap_toks,
+                                     uint32_t gather_cap_blocks,
+                                     uint32_t kv_fmt,
+                                     bool with_mtp,
+                                     uint32_t kv_slab_rgn_id,
+                                     q4_kv_paging_desc_t *out_desc,
+                                     q4_kv_paging_host_ctx_t *out_host_ctx);
 
 /* Run isolated DSP kernel benchmark (A/B C ref vs v81 VLIW .S) */
 int          q4_engine_bench_kernel(q4_engine_t *eng,
@@ -1759,6 +1958,40 @@ bool      q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_
 /* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
                                              bool has_trellis32);
+/* Wave-9 Pillar 2 (#549 P0-1): SM8750 (Hexagon v79) auto-detection & safe VA / Tier-2 guard */
+bool            q4_arch_is_v79(uint32_t arch_ver, uint32_t hvx_128b_units);
+q4_tier2_mode_t q4_select_default_tier2_mode_arch(bool explicit_mode, q4_tier2_mode_t requested,
+                                                  bool has_trellis32, bool is_v79);
+
+/* Wave-9 Pillar 3 (A3): inline greedy eligibility, K={2,4,8} quantization & MTP<->DFlash2 hysteresis */
+bool            q4_spec_can_use_greedy_inline(bool greedy,
+                                              const q4_sample_params_t *sp,
+                                              bool step_needs_logits,
+                                              bool want_full_logits,
+                                              uint32_t out_rows);
+uint32_t        q4_spec_quantize_df2_k(uint32_t raw_k,
+                                       double ema_accept_rate,
+                                       const q4_spec_cost_t *cost);
+
+typedef struct q4_spec_hybrid_hyst {
+    bool     prefer_mtp;      /* true when hysteresis switched DFlash2 -> native MTP */
+    double   ema_df_accept;   /* rolling DFlash2 accept rate [0..1] */
+    uint32_t df_samples;
+    uint32_t mtp_steps_since_df;
+    uint64_t switches_to_mtp;
+    uint64_t switches_to_df2;
+} q4_spec_hybrid_hyst_t;
+
+void            q4_spec_hybrid_hyst_init(q4_spec_hybrid_hyst_t *h);
+void            q4_spec_hybrid_hyst_record(q4_spec_hybrid_hyst_t *h,
+                                           q4_spec_mode_t mode,
+                                           uint32_t actual_dn,
+                                           uint32_t accepted);
+void            q4_spec_hybrid_hyst_apply(const q4_spec_hybrid_hyst_t *h,
+                                          const q4_hw_info_t *hw,
+                                          q4_loop_mode_t active_loop_mode,
+                                          q4_spec_mode_t *io_mode,
+                                          uint32_t *io_draft_n);
 
 /* ============================================================================
  * 7. OpenAI-Compatible HTTP / SSE Server (src/http_server.c)
@@ -1786,9 +2019,12 @@ typedef struct q4_http_live_stats {
     uint64_t total_requests;
 } q4_http_live_stats_t;
 
-q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg);
-uint16_t          q4_http_port(const q4_http_server_t *srv);
-int               q4_http_serve_blocking(q4_http_server_t *srv);
+struct q4_adpf_hint;
+q4_http_server_t    *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg);
+uint16_t             q4_http_port(const q4_http_server_t *srv);
+void                 q4_http_set_adpf(q4_http_server_t *srv, struct q4_adpf_hint *adpf);
+struct q4_adpf_hint *q4_http_get_adpf(const q4_http_server_t *srv);
+int                  q4_http_serve_blocking(q4_http_server_t *srv);
 void              q4_http_stop(q4_http_server_t *srv);
 void              q4_http_destroy(q4_http_server_t *srv);
 void              q4_http_get_live_stats(const q4_http_server_t *srv, q4_http_live_stats_t *out);
@@ -1810,6 +2046,7 @@ typedef struct q4_http_chat_controls {
     bool              has_vision_max_pixels;
     uint32_t          vision_max_pixels;
     bool              stream;
+    bool              sam_skip_df2;
     bool              parse_error;
 } q4_http_chat_controls_t;
 

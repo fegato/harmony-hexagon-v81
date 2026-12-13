@@ -1,0 +1,86 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Stage-0: vk_fitq_quant_x.comp — grid = {1, n_xs, 1}, local = {128, 1, 1} (2xWave64)
+// Reads persistent type[6] d_fxin + optional 256B in_signs -> subgroup+LDS FWHT
+// -> uniform butterfly amax -> RNE int8 packed u32 + uniform butterfly sum -> HPM d_fxq/sc/sum.
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_fitq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float sx[2048];
+shared float sg_f[2];
+shared int   sg_i[2];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint xs    = gl_WorkGroupID.y;
+    const uint sg_id = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+
+    QvkQuantXDescBuf qdescs = QvkQuantXDescBuf(pc.meta_bda);
+    QvkQuantXDesc d         = qdescs.v[xs];
+    const uint tok          = d.tok;
+    const uint rot_in       = d.rot_in;
+    const uint64_t ins_bda  = d.insign_bda;
+    const bool has_is       = (ins_bda != uint64_t(0));
+
+    QvkF32Ro x_in = QvkF32Ro(pc.buf0_bda + uint64_t(tok) * uint64_t(2048u * 4u));
+    if (has_is) {
+        QvkU32Ro ins_u32 = QvkU32Ro(ins_bda);
+        for (uint i = tid; i < 2048u; i += 128u) {
+            float v = x_in.v[i];
+            if (((ins_u32.v[i >> 5u] >> (i & 31u)) & 1u) != 0u) v = -v;
+            sx[i] = v;
+        }
+    } else {
+        for (uint i = tid; i < 2048u; i += 128u) {
+            sx[i] = x_in.v[i];
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    QVK_FWHT_F32(sx, 2048u, rot_in, tid, lane);
+
+    float mx = 0.0;
+    for (uint i = tid; i < 2048u; i += 128u) {
+        mx = max(mx, abs(sx[i]));
+    }
+    float amax;
+    QVK_WG_REDUCE_MAX_F32(mx, sg_id, lane, sg_f, amax);
+
+    const float sc  = (amax > 0.0) ? (amax * (1.0 / 127.0)) : 0.0;
+    const float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+    /* Pack 4 consecutive RNE int8 values per 32-bit coalesced HPM store (pure bitwise shifts) */
+    QvkU32Wo xq_u32 = QvkU32Wo(pc.buf1_bda + uint64_t(xs) * uint64_t(2048u));
+    int my_sum = 0;
+    for (uint widx = tid; widx < 512u; widx += 128u) {
+        const uint b = widx * 4u;
+        int q0 = (amax > 0.0) ? clamp(int(roundEven(clamp(sx[b + 0u] * inv, -127.0, 127.0))), -127, 127) : 0;
+        int q1 = (amax > 0.0) ? clamp(int(roundEven(clamp(sx[b + 1u] * inv, -127.0, 127.0))), -127, 127) : 0;
+        int q2 = (amax > 0.0) ? clamp(int(roundEven(clamp(sx[b + 2u] * inv, -127.0, 127.0))), -127, 127) : 0;
+        int q3 = (amax > 0.0) ? clamp(int(roundEven(clamp(sx[b + 3u] * inv, -127.0, 127.0))), -127, 127) : 0;
+        uint packed = (uint(q0) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        xq_u32.v[widx] = packed;
+        my_sum += (q0 + q1) + (q2 + q3);
+    }
+
+    int tot_sum;
+    QVK_WG_REDUCE_SUM_I32(my_sum, sg_id, lane, sg_i, tot_sum);
+
+    if (tid == 0u) {
+        QvkF32Wo xsc_out  = QvkF32Wo(pc.aux0_bda);
+        QvkI32Wo xsum_out = QvkI32Wo(pc.aux1_bda);
+        xsc_out.v[xs]  = sc;
+        xsum_out.v[xs] = tot_sum;
+    }
+}

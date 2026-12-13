@@ -1,0 +1,147 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Stage-2: vk_fitq_swiglu_quant.comp — grid = {1, n_pairs, 1}, local = {128, 1, 1} (2xWave64)
+// Unified ALL-4-CODE (t2, t2p5, t3, t4) K_SPLIT=4 Gate/Up HPM reduce + epilogue -> SiLU(gate)*up
+// -> optional Down in_signs -> subgroup+LDS FWHT -> uniform butterfly amax -> RNE int8 + sum.
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_fitq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float lw[512];
+shared float sh[512];
+shared float sg_f[2];
+shared int   sg_i[2];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint pair  = gl_WorkGroupID.y;
+    const uint sg_id = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+
+    QvkPairMetaBuf pms = QvkPairMetaBuf(pc.meta_bda);
+    QvkPairMeta pm     = pms.v[pair];
+
+    QvkF32Ro xsc_buf  = QvkF32Ro(pc.aux0_bda);
+    QvkI32Ro xsum_buf = QvkI32Ro(pc.aux1_bda);
+
+    /* ---- 1. Gate unswizzle + int64 b256 + srow + FWHT + out_signs -> SiLU into sh[] ---- */
+    {
+        const uint    xsm  = pm.g_xslot;
+        const int64_t b256 = int64_t(xsum_buf.v[xsm]) * int64_t(pm.g_c256_eff);
+        const int     br_i = int(b256 & int64_t(255));
+        const int     bq   = int((b256 - int64_t(br_i)) >> 8);
+        const float   br   = float(br_i) * (1.0 / 256.0);
+        const float   sm   = xsc_buf.v[xsm] * pm.g_unit;
+
+        QvkI32Ro gp_i = QvkI32Ro(pc.buf0_bda + uint64_t(pair) * uint64_t(4096u * 4u));
+        QvkU32Ro gsr  = QvkU32Ro(pm.g_srow_bda);
+        for (uint k = 0u; k < 4u; k++) {
+            const uint sw  = k * 128u + tid;
+            const int  acc = gp_i.v[sw] + gp_i.v[512u + sw] + gp_i.v[1024u + sw] + gp_i.v[1536u + sw];
+            const uint row = ((sw & 31u) << 4u) | (sw >> 5u);
+            lw[row] = ((float(acc - bq) - br) * sm) * fq_load_srow_f32(gsr, row);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        const uint g_rot = pm.rot_packed0 & 0xFFFFu;
+        QVK_FWHT_F32(lw, 512u, g_rot, tid, lane);
+
+        if (pm.g_os_bda != uint64_t(0)) {
+            QvkU32Ro gos = QvkU32Ro(pm.g_os_bda);
+            for (uint i = tid; i < 512u; i += 128u) {
+                float gv = lw[i];
+                if (((gos.v[i >> 5u] >> (i & 31u)) & 1u) != 0u) gv = -gv;
+                sh[i] = fq_silu(gv);
+            }
+        } else {
+            for (uint i = tid; i < 512u; i += 128u) {
+                sh[i] = fq_silu(lw[i]);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    /* ---- 2. Up unswizzle + int64 b256 + srow + FWHT + out_signs -> sh[] *= uv -> d_insign ---- */
+    {
+        const uint    xsm  = pm.u_xslot;
+        const int64_t b256 = int64_t(xsum_buf.v[xsm]) * int64_t(pm.u_c256_eff);
+        const int     br_i = int(b256 & int64_t(255));
+        const int     bq   = int((b256 - int64_t(br_i)) >> 8);
+        const float   br   = float(br_i) * (1.0 / 256.0);
+        const float   sm   = xsc_buf.v[xsm] * pm.u_unit;
+
+        QvkI32Ro up_i = QvkI32Ro(pc.buf0_bda + (uint64_t(pair) * uint64_t(4096u) + uint64_t(2048u)) * uint64_t(4u));
+        QvkU32Ro usr  = QvkU32Ro(pm.u_srow_bda);
+        for (uint k = 0u; k < 4u; k++) {
+            const uint sw  = k * 128u + tid;
+            const int  acc = up_i.v[sw] + up_i.v[512u + sw] + up_i.v[1024u + sw] + up_i.v[1536u + sw];
+            const uint row = ((sw & 31u) << 4u) | (sw >> 5u);
+            lw[row] = ((float(acc - bq) - br) * sm) * fq_load_srow_f32(usr, row);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        const uint u_rot = (pm.rot_packed0 >> 16u) & 0xFFFFu;
+        QVK_FWHT_F32(lw, 512u, u_rot, tid, lane);
+
+        const bool u_has_os = (pm.u_os_bda != uint64_t(0));
+        const bool d_has_is = (pm.d_insign_bda != uint64_t(0));
+        for (uint i = tid; i < 512u; i += 128u) {
+            float uv = lw[i];
+            if (u_has_os) {
+                QvkU32Ro uos = QvkU32Ro(pm.u_os_bda);
+                if (((uos.v[i >> 5u] >> (i & 31u)) & 1u) != 0u) uv = -uv;
+            }
+            float h = sh[i] * uv;
+            if (d_has_is) {
+                QvkU32Ro dis = QvkU32Ro(pm.d_insign_bda);
+                if (((dis.v[i >> 5u] >> (i & 31u)) & 1u) != 0u) h = -h;
+            }
+            sh[i] = h;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    /* ---- 3. Down input FWHT + amax + packed u32 RNE int8 + int32 sum -> HPM d_fhq/sc/sum ---- */
+    const uint d_rot = pm.rot_packed1 & 0xFFFFu;
+    QVK_FWHT_F32(sh, 512u, d_rot, tid, lane);
+
+    float mx = max(max(abs(sh[tid]), abs(sh[tid + 128u])),
+                   max(abs(sh[tid + 256u]), abs(sh[tid + 384u])));
+    float amax;
+    QVK_WG_REDUCE_MAX_F32(mx, sg_id, lane, sg_f, amax);
+
+    const float sc  = (amax > 0.0) ? (amax * (1.0 / 127.0)) : 0.0;
+    const float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+    /* 128 threads x 1 coalesced u32 store = 512 bytes exact */
+    const uint b = tid * 4u;
+    int q0 = (amax > 0.0) ? clamp(int(roundEven(clamp(sh[b + 0u] * inv, -127.0, 127.0))), -127, 127) : 0;
+    int q1 = (amax > 0.0) ? clamp(int(roundEven(clamp(sh[b + 1u] * inv, -127.0, 127.0))), -127, 127) : 0;
+    int q2 = (amax > 0.0) ? clamp(int(roundEven(clamp(sh[b + 2u] * inv, -127.0, 127.0))), -127, 127) : 0;
+    int q3 = (amax > 0.0) ? clamp(int(roundEven(clamp(sh[b + 3u] * inv, -127.0, 127.0))), -127, 127) : 0;
+    uint packed = (uint(q0) & 0xFFu)
+                | ((uint(q1) & 0xFFu) << 8u)
+                | ((uint(q2) & 0xFFu) << 16u)
+                | ((uint(q3) & 0xFFu) << 24u);
+    QvkU32Wo hq_u32 = QvkU32Wo(pc.buf1_bda + uint64_t(pair) * uint64_t(512u));
+    hq_u32.v[tid] = packed;
+
+    int tot_sum;
+    QVK_WG_REDUCE_SUM_I32((q0 + q1) + (q2 + q3), sg_id, lane, sg_i, tot_sum);
+
+    if (tid == 0u) {
+        QvkF32Wo hsc_out  = QvkF32Wo(pc.aux2_bda);
+        QvkI32Wo hsum_out = QvkI32Wo(pc.aux3_bda);
+        hsc_out.v[pair]  = sc;
+        hsum_out.v[pair] = tot_sum;
+    }
+}

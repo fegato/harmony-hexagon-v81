@@ -602,11 +602,12 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     int32_t *acc_heap = NULL;
     int32_t *acc_pool = scratch->acc;
     const uint32_t n_workers = sess ? q4_session_n_workers(sess) : 1u;
-    uint32_t splits = (n_bands < 8u && n_workers > n_bands) ? (8u / n_bands) : 1u;
+    uint32_t splits = (n_bands < n_workers && n_workers > 1u) ? (n_workers / n_bands) : 1u;
+    if (splits > 12u / n_bands) splits = 12u / n_bands;
     if (splits > n_kt) splits = n_kt;
     if (splits < 1u) splits = 1u;
-    if (n_bands * splits > 8u) splits = 1u;
-    if (n_bands * splits > 8u) {
+    if (n_bands * splits > 12u) splits = 1u;
+    if (n_bands * splits > 12u) {
         const size_t need_acc = (size_t)n_bands * splits * 4u * 512u * sizeof(int32_t);
         acc_heap = (int32_t *)fitq_alloc128(need_acc);
         if (!acc_heap) { free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
@@ -617,13 +618,14 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     int32_t sum_loc[4];
     float *xrot_heap = NULL;
     int8_t *xq_heap = NULL;
+    const int need_pad3_xq = (use_hvx && (nt & 3u) == 3u) ? 1 : 0;
     if (!preq_x && cols > 2048u) {
         xrot_heap = (float *)fitq_alloc128((size_t)cols * sizeof(float));
     }
-    if (!preq_x && cols > 512u) {
+    if ((!preq_x || need_pad3_xq) && cols > 512u) {
         xq_heap = (int8_t *)fitq_alloc128((size_t)4u * cols);
     }
-    if ((!preq_x && cols > 2048u && !xrot_heap) || (!preq_x && cols > 512u && !xq_heap)) {
+    if ((!preq_x && cols > 2048u && !xrot_heap) || ((!preq_x || need_pad3_xq) && cols > 512u && !xq_heap)) {
         free(xrot_heap); free(xq_heap); free(acc_heap); free(srow_heap); free(sc_heap);
         return Q4_ERR_INTERNAL;
     }
@@ -631,17 +633,36 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     int8_t *xq_buf = xq_heap   ? xq_heap   : scratch->xq;
 
     for (uint32_t t0 = 0u; t0 < nt; ) {
-        const uint32_t rem = nt - t0;
-        const uint32_t step = (rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u);
+        const uint32_t rem       = nt - t0;
+        /* Arm 27b: rem == 3 padded to single k4 pass (0-ULP exact, 33%-60% faster than k2+k1!). */
+        const uint32_t step_real = (rem >= 4u) ? 4u : ((rem == 3u && use_hvx) ? 3u : ((rem >= 2u) ? 2u : 1u));
+        const uint32_t step_run  = (step_real == 3u) ? 4u : step_real;
         const int8_t  *cur_xq;
         const float   *cur_sc;
         const int32_t *cur_sum;
         if (preq_x) {
-            cur_xq  = preq_x + (size_t)t0 * cols;
-            cur_sc  = preq_scale + t0;
-            cur_sum = preq_sum + t0;
+            if (step_real == 3u) {
+                const int8_t *src_xq = preq_x + (size_t)t0 * cols;
+                if (xq_buf != src_xq) {
+                    memcpy(xq_buf, src_xq, (size_t)3u * cols);
+                }
+                memset(xq_buf + (size_t)3u * cols, 0, cols);
+                for (uint32_t s = 0u; s < 3u; ++s) {
+                    sc_loc[s]  = preq_scale[t0 + s];
+                    sum_loc[s] = preq_sum[t0 + s];
+                }
+                sc_loc[3]  = 0.0f;
+                sum_loc[3] = 0;
+                cur_xq  = xq_buf;
+                cur_sc  = sc_loc;
+                cur_sum = sum_loc;
+            } else {
+                cur_xq  = preq_x + (size_t)t0 * cols;
+                cur_sc  = preq_scale + t0;
+                cur_sum = preq_sum + t0;
+            }
         } else {
-            for (uint32_t s = 0u; s < step; ++s) {
+            for (uint32_t s = 0u; s < step_real; ++s) {
                 const float *xs = x_f32 + (size_t)(t0 + s) * cols;
 #ifdef __hexagon__
                 if (use_hvx && hdr->rot_in == 512u && (cols & 511u) == 0u &&
@@ -656,6 +677,11 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
                 q4_fitq_rot_in_inplace(xrot, cols, hdr->rot_in, in_signs);
                 q4_hvx_quant_vec_i8_sum(xrot, cols, xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
             }
+            if (step_real == 3u) {
+                memset(xq_buf + (size_t)3u * cols, 0, cols);
+                sc_loc[3]  = 0.0f;
+                sum_loc[3] = 0;
+            }
             cur_xq  = xq_buf;
             cur_sc  = sc_loc;
             cur_sum = sum_loc;
@@ -669,7 +695,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
         job.nw       = nw;
         job.code_id  = hdr->code_id;
         job.a_stride = cols;
-        job.step     = step;
+        job.step     = step_run;
         job.splits   = splits;
         job.use_hvx  = use_hvx;
         job.acc_pool = acc_pool;
@@ -679,14 +705,14 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
             fitq_mat_worker(&job, 0u, 1u);
         }
 
-        for (uint32_t s = 0u; s < step; ++s) {
+        for (uint32_t s = 0u; s < step_real; ++s) {
             float *ys = y_out + (size_t)(t0 + s) * rows;
             const float sm = cur_sc[s] * hdr->unit_f32;
             const int32_t sa = cur_sum[s];
             for (uint32_t b = 0u; b < n_bands; ++b) {
-                int32_t *acc0 = acc_pool + ((size_t)(b * splits) * step + s) * 512u;
+                int32_t *acc0 = acc_pool + ((size_t)(b * splits) * step_run + s) * 512u;
                 for (uint32_t sp = 1u; sp < splits; ++sp) {
-                    q4_fitq_acc_add_512(acc0, acc_pool + ((size_t)(b * splits + sp) * step + s) * 512u);
+                    q4_fitq_acc_add_512(acc0, acc_pool + ((size_t)(b * splits + sp) * step_run + s) * 512u);
                 }
                 q4_hvx_fitq_epilogue_512_v81(acc0, srow_ddr + b * 512u, sm, sa, hdr->c256, ys + b * 512u);
             }
@@ -694,7 +720,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
                 q4_fitq_rot_out_inplace(ys, rows, hdr->rot_out, out_signs);
             }
         }
-        t0 += step;
+        t0 += step_real;
     }
 
     free(xrot_heap);
@@ -758,20 +784,39 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
                          ((((uintptr_t)(gate_base + hg->tiles_off) |
                             (uintptr_t)(up_base + hu->tiles_off)) & 127u) == 0u));
 
+    int8_t *xq_pad_heap = NULL;
+    int8_t *xq_pad = NULL;
+    if (use_hvx && (nt & 3u) == 3u) {
+        if (dim <= 512u) {
+            xq_pad = scratch->xq;
+        } else {
+            xq_pad_heap = (int8_t *)fitq_alloc128((size_t)4u * dim);
+            xq_pad = xq_pad_heap;
+        }
+    }
+
     for (uint32_t t0 = 0u; t0 < nt; ) {
-        const uint32_t rem  = nt - t0;
-        const uint32_t step = (rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u);
+        const uint32_t rem       = nt - t0;
+        /* Arm 27b: rem == 3 padded to single k4 pass (0-ULP exact, 33%-60% faster than k2+k1!). */
+        const uint32_t step_real = (rem >= 4u) ? 4u : ((rem == 3u && xq_pad != NULL) ? 3u : ((rem >= 2u) ? 2u : 1u));
+        const uint32_t step_run  = (step_real == 3u) ? 4u : step_real;
+        const int8_t  *cur_xq    = x_q + (size_t)t0 * dim;
+        if (step_real == 3u) {
+            if (xq_pad != cur_xq) memcpy(xq_pad, cur_xq, (size_t)3u * dim);
+            memset(xq_pad + (size_t)3u * dim, 0, dim);
+            cur_xq = xq_pad;
+        }
         fitq_gu_job_t job;
         job.g_tiles  = (const uint32_t *)(gate_base + hg->tiles_off);
         job.u_tiles  = (const uint32_t *)(up_base + hu->tiles_off);
-        job.x_q      = x_q + (size_t)t0 * dim;
+        job.x_q      = cur_xq;
         job.n_kt     = n_kt;
         job.g_nw     = fitq_tile_words((int)hg->code_id);
         job.u_nw     = fitq_tile_words((int)hu->code_id);
         job.g_code   = hg->code_id;
         job.u_code   = hu->code_id;
         job.a_stride = dim;
-        job.step     = step;
+        job.step     = step_run;
         job.splits   = splits;
         job.use_hvx  = use_hvx;
         job.acc_pool = scratch->acc;
@@ -780,12 +825,12 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
         } else {
             fitq_gu_worker(&job, 0u, 1u);
         }
-        for (uint32_t s = 0u; s < step; ++s) {
+        for (uint32_t s = 0u; s < step_real; ++s) {
             int32_t *ga = scratch->acc + (size_t)s * 512u;
-            int32_t *ua = scratch->acc + ((size_t)splits * step + s) * 512u;
+            int32_t *ua = scratch->acc + ((size_t)splits * step_run + s) * 512u;
             for (uint32_t sp = 1u; sp < splits; ++sp) {
-                q4_fitq_acc_add_512(ga, scratch->acc + ((size_t)sp * step + s) * 512u);
-                q4_fitq_acc_add_512(ua, scratch->acc + ((size_t)(splits + sp) * step + s) * 512u);
+                q4_fitq_acc_add_512(ga, scratch->acc + ((size_t)sp * step_run + s) * 512u);
+                q4_fitq_acc_add_512(ua, scratch->acc + ((size_t)(splits + sp) * step_run + s) * 512u);
             }
             float *gy = g_out + (size_t)(t0 + s) * 512u;
             float *uy = u_out + (size_t)(t0 + s) * 512u;
@@ -794,8 +839,9 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
             if (hg->rot_out > 1u || gos) q4_fitq_rot_out_inplace(gy, 512u, hg->rot_out, gos);
             if (hu->rot_out > 1u || uos) q4_fitq_rot_out_inplace(uy, 512u, hu->rot_out, uos);
         }
-        t0 += step;
+        t0 += step_real;
     }
+    free(xq_pad_heap);
     free(sc_heap);
     return Q4_OK;
 }

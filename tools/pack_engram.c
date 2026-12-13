@@ -309,7 +309,7 @@ static int verify_engram(const char* src_path, const char* dst_path, int n_sampl
 }
 
 int main(int argc, char** argv) {
-    const char* src_path = "D:\\AI\\Strata\\models\\Qwen4-35B-A3B\\Qwen4-35B-A3B-engram-BF16.gguf";
+    const char* src_path = "Qwen4-35B-A3B-engram-BF16.gguf";
     const char* dst_path = NULL;
     const char* mode = "bf16";
     const char* sha_hex = NULL;
@@ -338,13 +338,13 @@ int main(int argc, char** argv) {
     const char* mode_tag = "BF16";
     if (strcmp(mode, "bf16") == 0) {
         q4_qt = Q4_QT_BF16; dst_ggml = GGML_T_BF16; mode_tag = "BF16";
-        if (!dst_path) dst_path = "D:\\AI\\qwen4-rm11-npu\\models\\packed\\engram_bf16.q4e";
+        if (!dst_path) dst_path = "engram_bf16.q4e";
     } else if (strcmp(mode, "iq4nl") == 0) {
         q4_qt = Q4_QT_IQ4_NL; dst_ggml = GGML_T_IQ4_NL; mode_tag = "IQ4_NL";
-        if (!dst_path) dst_path = "D:\\AI\\qwen4-rm11-npu\\models\\packed\\engram_iq4nl.q4e";
+        if (!dst_path) dst_path = "engram_iq4nl.q4e";
     } else if (strcmp(mode, "q8_0") == 0) {
         q4_qt = Q4_QT_Q8_0; dst_ggml = GGML_T_Q8_0; mode_tag = "Q8_0";
-        if (!dst_path) dst_path = "D:\\AI\\qwen4-rm11-npu\\models\\packed\\engram_q8_0.q4e";
+        if (!dst_path) dst_path = "engram_q8_0.q4e";
     } else {
         fprintf(stderr, "Unknown mode: %s\n", mode);
         return 2;

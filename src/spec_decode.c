@@ -681,6 +681,118 @@ uint32_t q4_heterospec_choose_k(const float *draft_logits,
     return chosen_k;
 }
 
+bool q4_spec_can_use_greedy_inline(bool greedy,
+                                    const q4_sample_params_t *sp,
+                                    bool step_needs_logits,
+                                    bool want_full_logits,
+                                    uint32_t out_rows) {
+    if (!greedy || !sp || step_needs_logits || want_full_logits) return false;
+    if (out_rows == 0u || out_rows > 8u) return false;
+    if (sp->repetition_penalty != 1.0f || sp->presence_penalty != 0.0f) return false;
+    return true;
+}
+
+/* Wave-9 A3: Quantize DFlash2 verify K to HMX-tile-aligned {0,1,2,4,8} so MoE verification
+ * never falls off the K=5 (4+1 tile tail) cliff unless ema_accept >= 0.80 and empirical
+ * ema_ver_ms_by_k[5] demonstrably beats K=4 throughput! */
+uint32_t q4_spec_quantize_df2_k(uint32_t raw_k,
+                                double ema_accept_rate,
+                                const q4_spec_cost_t *cost) {
+    if (raw_k <= 2u) return raw_k;
+    if (raw_k == 3u) return 2u;
+    if (raw_k == 4u) return 4u;
+    if (raw_k == 5u && ema_accept_rate >= 0.80 && cost &&
+        cost->n_ver_by_k[5] > 0u && cost->n_ver_by_k[4] > 0u &&
+        cost->ema_ver_ms_by_k[5] > 0.0 && cost->ema_ver_ms_by_k[4] > 0.0) {
+        double a = ema_accept_rate;
+        if (a > 0.99) a = 0.99;
+        double al4 = (1.0 - pow(a, 4.0)) / (1.0 - a);
+        double al5 = (1.0 - pow(a, 5.0)) / (1.0 - a);
+        double td  = (cost->n_df > 0u && cost->ema_df_draft_ms > 0.0) ? cost->ema_df_draft_ms : 0.0;
+        if (al5 / (td + cost->ema_ver_ms_by_k[5]) > al4 / (td + cost->ema_ver_ms_by_k[4])) {
+            return 5u;
+        }
+    }
+    if (raw_k >= 8u && ema_accept_rate >= 0.80) return 8u;
+    return 4u;
+}
+
+void q4_spec_hybrid_hyst_init(q4_spec_hybrid_hyst_t *h) {
+    if (!h) return;
+    memset(h, 0, sizeof(*h));
+    h->prefer_mtp    = false;
+    h->ema_df_accept = 0.65;
+}
+
+void q4_spec_hybrid_hyst_record(q4_spec_hybrid_hyst_t *h,
+                                q4_spec_mode_t mode,
+                                uint32_t actual_dn,
+                                uint32_t accepted) {
+    if (!h || actual_dn == 0u) return;
+    double step_rate = (double)accepted / (double)actual_dn;
+    if (step_rate < 0.0) step_rate = 0.0;
+    if (step_rate > 1.0) step_rate = 1.0;
+
+    if (mode == Q4_SPEC_DFLASH2) {
+        h->ema_df_accept = (h->df_samples == 0u)
+                         ? step_rate
+                         : (0.70 * h->ema_df_accept + 0.30 * step_rate);
+        h->df_samples++;
+        h->mtp_steps_since_df = 0u;
+        if (!h->prefer_mtp && h->ema_df_accept < 0.45) {
+            h->prefer_mtp = true;
+            h->switches_to_mtp++;
+        } else if (h->prefer_mtp && h->ema_df_accept >= 0.55) {
+            h->prefer_mtp = false;
+            h->switches_to_df2++;
+        }
+    } else if (mode == Q4_SPEC_MTP && h->prefer_mtp) {
+        h->mtp_steps_since_df++;
+        if (step_rate >= 0.55) {
+            h->ema_df_accept = 0.85 * h->ema_df_accept + 0.15 * step_rate;
+            if (h->ema_df_accept >= 0.55) {
+                h->prefer_mtp = false;
+                h->switches_to_df2++;
+                h->mtp_steps_since_df = 0u;
+            }
+        }
+    }
+}
+
+void q4_spec_hybrid_hyst_apply(const q4_spec_hybrid_hyst_t *h,
+                               const q4_hw_info_t *hw,
+                               q4_loop_mode_t active_loop_mode,
+                               q4_spec_mode_t *io_mode,
+                               uint32_t *io_draft_n) {
+    if (!h || !hw || !io_mode || !io_draft_n) return;
+    if (!hw->has_mtp || !hw->has_dflash2) return;
+
+    if (active_loop_mode != Q4_LOOP_OFF) {
+        if (*io_mode == Q4_SPEC_DFLASH2) {
+            *io_mode = Q4_SPEC_MTP;
+            if (*io_draft_n == 0u || *io_draft_n > 2u) *io_draft_n = 2u;
+        }
+        return;
+    }
+
+    if (h->prefer_mtp && *io_mode == Q4_SPEC_DFLASH2) {
+        if (h->mtp_steps_since_df >= 24u) {
+            /* Gentle periodic re-probe at aligned K=4 (draft_n=3) to detect recovery */
+            *io_draft_n = 3u;
+        } else {
+            *io_mode    = Q4_SPEC_MTP;
+            *io_draft_n = 2u;
+        }
+        return;
+    }
+
+    if (!h->prefer_mtp && *io_mode == Q4_SPEC_DFLASH2) {
+        if (*io_draft_n > 3u && h->ema_df_accept < 0.80) {
+            *io_draft_n = 3u;
+        }
+    }
+}
+
 void q4_spec_auto_choose(const q4_hw_info_t *hw,
                          double cache_hit_pct,
                          double ema_accept_rate,
@@ -946,7 +1058,7 @@ void q4_spec_auto_choose_cost(const q4_hw_info_t *hw,
     if (base_mode == Q4_SPEC_DFLASH2 && df_avail && df_probe_due) {
         *out_mode = Q4_SPEC_DFLASH2;
         *out_draft_n = hybrid_spec ? q4_hybridspec_choose_m(ema_accept_rate, cache_hit_pct, 7u) : base_dn;
-        if (*out_draft_n > 4u && (cost->n_df == 0u || cost->df_need_reprobe)) *out_draft_n = 4u;
+        if (*out_draft_n > 3u && (cost->n_df == 0u || cost->df_need_reprobe)) *out_draft_n = 3u;
         return;
     }
     if (mtp_avail && mtp_probe_due && (base_mode == Q4_SPEC_MTP || !df_avail || (df_measured && !df_wins))) {
@@ -1221,6 +1333,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     double   ema_acc = 0.65; /* optimistic prior so AUTO tests speculation immediately */
     q4_spec_cost_t scost;
     memset(&scost, 0, sizeof(scost));
+    q4_spec_hybrid_hyst_t hybrid_hyst;
+    q4_spec_hybrid_hyst_init(&hybrid_hyst);
+    const bool k1_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, false, 1u);
+    bool prefill_got_inline_tok = false;
+    int32_t prefill_inline_tok = 0;
     q4_spec_mode_t cur_mode = gp.spec_mode;
 
     uint32_t eng_ck = q4_engine_prefill_chunk(eng);
@@ -1349,10 +1466,21 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                    next_pos, next_take, 2u);
             }
         }
-        if (q4_engine_forward(eng, prompt_ids + pos, take, pos,
-                              hist, (size_t)(pos + take),
-                              false, want_df_taps || need_mtp_chunk,
-                              is_last ? target_logits : NULL) != 0) {
+        if (is_last && k1_greedy_inline) {
+            if (q4_engine_forward_greedy(eng, prompt_ids + pos, take, pos,
+                                         hist, (size_t)(pos + take),
+                                         false, want_df_taps || need_mtp_chunk,
+                                         &prefill_inline_tok, NULL) != 0) {
+                prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
+                td0 = q4_now_ns();
+                reason = Q4_FINISH_ERROR;
+                goto cleanup;
+            }
+            prefill_got_inline_tok = true;
+        } else if (q4_engine_forward(eng, prompt_ids + pos, take, pos,
+                                     hist, (size_t)(pos + take),
+                                     false, want_df_taps || need_mtp_chunk,
+                                     is_last ? target_logits : NULL) != 0) {
             prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
             td0 = q4_now_ns();
             reason = Q4_FINISH_ERROR;
@@ -1401,8 +1529,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_sample_params_t draft_sample;
     q4_spec_make_draft_sample(&gp.sample, gp.draft_temp_scale, gp.draft_temp_scale_set, &draft_sample);
 
-    /* Sample first token directly from prefill logits */
-    int32_t cur_tok = q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
+    /* Sample first token directly from prefill (inline DSP greedy argmax when eligible!) */
+    int32_t cur_tok = prefill_got_inline_tok
+                    ? prefill_inline_tok
+                    : q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
     spec_steps = 1;
 
     populate_timings(eng, &tm, n_prompt, prompt_s, 0, 0.0, prefill_miss_wait_ns, cur_mode, 0, 0, 0, true);
@@ -1494,7 +1624,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             cur_mode = Q4_SPEC_DFLASH2;
             if (gp.draft_n > 0) dn = (uint32_t)gp.draft_n;
             else if (gp.hybrid_spec) dn = q4_hybridspec_choose_m(ema_acc, cur_hit_pct, 7u);
-            else dn = 7u;
+            else dn = 3u; /* Wave-9 A3: default K=4 (draft_n=3) matches 4-tok HMX tile on MoE */
             if (dn > 7u) dn = 7u;
         } else if (gp.spec_mode == Q4_SPEC_NGRAM) {
             cur_mode = Q4_SPEC_NGRAM;
@@ -1514,6 +1644,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     dn = (uint32_t)gp.draft_n;
                     uint32_t cap_m = (cur_mode == Q4_SPEC_DFLASH2) ? 7u : (Q4_MAX_DRAFT_K - 1u);
                     if (dn > cap_m) dn = cap_m;
+                } else {
+                    /* Wave-9 A3: rolling-accept MTP <-> DFlash2 hysteresis (<45% or Q4LP -> MTP; >=55% -> DF2 K=4) */
+                    q4_spec_hybrid_hyst_apply(&hybrid_hyst, hw, active_loop_mode, &cur_mode, &dn);
                 }
             }
             if (cur_mode == Q4_SPEC_OFF && scost.n_off > 0u && gp.ngram_first && greedy) {
@@ -1558,10 +1691,19 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
-            /* Plain K=1 decode */
+            /* Plain K=1 decode (Wave-9 A3: inline DSP greedy argmax when eligible -> 0 logits copy!) */
             uint64_t t_k1_0 = q4_now_ns();
-            if (q4_engine_forward(eng, &cur_tok, 1, pos,
-                                  hist, hist_len, false, may_model_spec, target_logits) != 0) {
+            int32_t k1_inline_tok = 0;
+            bool used_k1_inline = false;
+            if (k1_greedy_inline && !force_think_close && !force_post_think) {
+                if (q4_engine_forward_greedy(eng, &cur_tok, 1, pos,
+                                             hist, hist_len, false, may_model_spec,
+                                             &k1_inline_tok, NULL) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
+                used_k1_inline = true;
+            } else if (q4_engine_forward(eng, &cur_tok, 1, pos,
+                                         hist, hist_len, false, may_model_spec, target_logits) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
             double k1_ms = (double)(q4_now_ns() - t_k1_0) * 1e-6;
@@ -1577,6 +1719,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 cur_tok = think_close_id;
             } else if (force_post_think) {
                 cur_tok = gp.forced_post_think_ids[forced_pt_idx++];
+            } else if (used_k1_inline) {
+                cur_tok = k1_inline_tok;
             } else {
                 cur_tok = q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
             }
@@ -1747,12 +1891,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         dspark_trimmed_toks += (uint64_t)(dn - actual_dn);
                     }
                 }
-                /* HeteroSpec (#134): dynamic K in {0,2,4,8} under --spec auto (lossless verify!) */
+                /* HeteroSpec (#134) + Wave-9 A3 K in {2,4,8} HMX-tile quantization (lossless verify!) */
                 if (gp.spec_mode == Q4_SPEC_AUTO && !use_reach && !use_dspark && actual_dn > 0u) {
                     uint32_t hk = q4_heterospec_choose_k(greedy ? NULL : draft_logits, vocab,
                                                          actual_dn, last_hit_pct, ema_acc);
                     if (hk == 0u) actual_dn = 0u;
                     else if (hk - 1u < actual_dn) actual_dn = hk - 1u;
+                }
+                if (gp.draft_n == 0 && !use_reach && actual_dn > 0u) {
+                    uint32_t qk = q4_spec_quantize_df2_k(1u + actual_dn, ema_acc, &scost);
+                    if (qk >= 1u && (qk - 1u) < actual_dn) actual_dn = qk - 1u;
                 }
             }
             step_draft_ms = (double)(q4_now_ns() - t_dr0) * 1e-6;
@@ -1761,7 +1909,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (actual_dn == 0) {
             /* Fallback to K=1 if draft call declined (or n-gram miss) */
             uint64_t t_fb0 = q4_now_ns();
-            if (q4_engine_forward(eng, &cur_tok, 1, pos, hist, hist_len, false, may_model_spec, target_logits) != 0) {
+            int32_t fb_inline_tok = 0;
+            bool used_fb_inline = false;
+            if (k1_greedy_inline) {
+                if (q4_engine_forward_greedy(eng, &cur_tok, 1, pos, hist, hist_len, false, may_model_spec,
+                                             &fb_inline_tok, NULL) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
+                used_fb_inline = true;
+            } else if (q4_engine_forward(eng, &cur_tok, 1, pos, hist, hist_len, false, may_model_spec, target_logits) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
             double fb_ms = (double)(q4_now_ns() - t_fb0) * 1e-6;
@@ -1780,7 +1936,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             }
             pos += 1;
             spec_steps++;
-            cur_tok = q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
+            cur_tok = used_fb_inline
+                    ? fb_inline_tok
+                    : q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
             EMIT_VERIFIED_TOKEN(cur_tok);
             continue;
         }
@@ -1796,7 +1954,27 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         const bool use_nomut = q4_engine_supports_nomut_verify(eng);
-        if (use_nomut) {
+        const bool ver_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, false, K);
+        int32_t ver_greedy_toks[8];
+        memset(ver_greedy_toks, 0, sizeof(ver_greedy_toks));
+        if (ver_greedy_inline) {
+            if (use_nomut) {
+                if (q4_engine_forward_verify_greedy(eng, verify_in, K, pos,
+                                                    hist, hist_len + actual_dn,
+                                                    may_model_spec /* capture_taps */,
+                                                    ver_greedy_toks, NULL) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
+            } else {
+                q4_engine_state_checkpoint(eng, pos);
+                if (q4_engine_forward_greedy(eng, verify_in, K, pos,
+                                             hist, hist_len + actual_dn,
+                                             true /* all_logits */, may_model_spec /* capture_taps */,
+                                             ver_greedy_toks, NULL) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
+            }
+        } else if (use_nomut) {
             /* Non-mutating 0-byte-diff verify (saves 60 MiB DeltaNet DDR checkpoint!) */
             if (q4_engine_forward_verify(eng, verify_in, K, pos,
                                          hist, hist_len + actual_dn,
@@ -1821,8 +1999,17 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         bool rejected = false;
 
         for (uint32_t d = 0; d < actual_dn; d++) {
-            const float *trow = target_logits + (size_t)d * vocab;
-            if (greedy) {
+            if (ver_greedy_inline) {
+                int32_t targ = ver_greedy_toks[d];
+                if (targ == drafts[d]) {
+                    accepted++;
+                } else {
+                    next_tok = targ;
+                    rejected = true;
+                    break;
+                }
+            } else if (greedy) {
+                const float *trow = target_logits + (size_t)d * vocab;
                 int32_t targ = q4_sample_token(trow, vocab, &gp.sample, hist, hist_len + d, &rng);
                 if (targ == drafts[d]) {
                     accepted++;
@@ -1832,6 +2019,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     break;
                 }
             } else {
+                const float *trow = target_logits + (size_t)d * vocab;
                 const float *drow = draft_logits + (size_t)d * vocab;
                 q4_build_probs(trow, vocab, &gp.sample,    hist, hist_len + d, p_probs);
                 q4_build_probs(drow, vocab, &draft_sample, hist, hist_len + d, q_probs);
@@ -1862,8 +2050,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
         if (!rejected) {
             /* All `actual_dn` draft tokens accepted -> sample bonus token from slot `actual_dn`! */
-            const float *bonus_row = target_logits + (size_t)actual_dn * vocab;
-            next_tok = q4_sample_token(bonus_row, vocab, &gp.sample, hist, hist_len + actual_dn, &rng);
+            if (ver_greedy_inline) {
+                next_tok = ver_greedy_toks[actual_dn];
+            } else {
+                const float *bonus_row = target_logits + (size_t)actual_dn * vocab;
+                next_tok = q4_sample_token(bonus_row, vocab, &gp.sample, hist, hist_len + actual_dn, &rng);
+            }
         }
 
         /* #432 (strata#9255): Emit accepted draft tokens BEFORE committing GDN/QSA state so
@@ -1932,6 +2124,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             double step_ver_ms = (double)(q4_now_ns() - t_ver0) * 1e-6;
             if (gp.spec_mode == Q4_SPEC_AUTO) {
                 q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);
+                q4_spec_hybrid_hyst_record(&hybrid_hyst, cur_mode, actual_dn, accepted);
             }
             if (use_dspark && cur_mode == Q4_SPEC_DFLASH2) {
                 q4_dspark_record_timing(&scost, K, step_draft_ms, step_ver_ms);

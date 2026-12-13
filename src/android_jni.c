@@ -19,6 +19,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "adpf_hint.h"
 
 #include <jni.h>
 #include <android/log.h>
@@ -111,6 +112,7 @@ static void configure_dsp_library_paths(const char *dsp_lib_dir) {
 static pthread_mutex_t     g_jni_mu       = PTHREAD_MUTEX_INITIALIZER;
 static q4_engine_t        *g_eng          = NULL;
 static q4_http_server_t   *g_srv          = NULL;
+static q4_adpf_hint_t     *g_adpf         = NULL;
 static pthread_t           g_srv_thread;
 static bool                g_has_thread   = false;
 static bool                g_starting     = false;
@@ -125,16 +127,20 @@ static void set_error_locked(const char *msg) {
 
 static void *http_server_thread_fn(void *arg) {
     q4_http_server_t *srv = (q4_http_server_t *)arg;
+    q4_adpf_hint_t *adpf = q4_http_get_adpf(srv);
+    q4_adpf_hint_attach_base_tid(adpf, q4_adpf_current_tid());
     LOGI("HTTP server thread started on port %u", (unsigned)q4_http_port(srv));
     (void)q4_http_serve_blocking(srv);
+    q4_adpf_hint_close_session(adpf);
     atomic_store_explicit(&g_running, false, memory_order_release);
     LOGI("HTTP server thread exited cleanly");
     return NULL;
 }
 
 static void stop_server_internal(void) {
-    q4_http_server_t   *srv = NULL;
-    q4_engine_t        *eng = NULL;
+    q4_http_server_t   *srv  = NULL;
+    q4_engine_t        *eng  = NULL;
+    q4_adpf_hint_t     *adpf = NULL;
     pthread_t           th;
     bool                has_th = false;
     harmony_owned_cfg_t old_cfg;
@@ -143,11 +149,13 @@ static void stop_server_internal(void) {
     pthread_mutex_lock(&g_jni_mu);
     srv          = g_srv;
     eng          = g_eng;
+    adpf         = g_adpf;
     th           = g_srv_thread;
     has_th       = g_has_thread;
     old_cfg      = g_owned_cfg;
     g_srv        = NULL;
     g_eng        = NULL;
+    g_adpf       = NULL;
     g_has_thread = false;
     memset(&g_owned_cfg, 0, sizeof(g_owned_cfg));
     atomic_store_explicit(&g_running, false, memory_order_release);
@@ -156,6 +164,7 @@ static void stop_server_internal(void) {
     if (srv) q4_http_stop(srv);
     if (has_th) (void)pthread_join(th, NULL);
     if (srv) q4_http_destroy(srv);
+    if (adpf) q4_adpf_hint_destroy(adpf);
     if (eng) q4_engine_close(eng);
     harmony_owned_cfg_free(&old_cfg);
 }
@@ -246,6 +255,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.ram_budget_mb     = (ramBudgetMb > 0) ? (uint32_t)ramBudgetMb : 0u;
     ecfg.lm_head_shortlist = (enableShortlist != 0);
     ecfg.idle_power_ms     = 15000u;
+    /* Wave-11A-1b (#616): Enable Vulkan 1.4 prefill out-of-the-box in Play APK
+     * (graceful solo-NPU fallback if GPU unavailable; override via HARMONY_PREFILL_GPU_SHARE=0..80). */
+    ecfg.prefill_chunk     = 64u;
+    ecfg.prefill_gpu_share = q4_parse_prefill_gpu_share_env(getenv("HARMONY_PREFILL_GPU_SHARE"), 50u);
     if (ocfg.moe_tier2_mode && strcasecmp(ocfg.moe_tier2_mode, "auto") != 0) {
         q4_tier2_mode_t parsed_t2 = Q4_T2_HYBRID_CPU;
         if (q4_tier2_mode_from_str(ocfg.moe_tier2_mode, &parsed_t2)) {
@@ -254,11 +267,12 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, ram_budget=%u MiB, shortlist=%d, tier2=%s)",
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_chunk=%u, prefill_gpu_share=%u%%)",
          ecfg.max_context, ecfg.kv_resident_toks,
          ecfg.kv_spill_file ? "lazy" : "off",
          ecfg.ram_budget_mb, ecfg.lm_head_shortlist ? 1 : 0,
-         ecfg.tier2_mode_explicit ? q4_tier2_mode_to_str(ecfg.tier2_mode) : "auto");
+         ecfg.tier2_mode_explicit ? q4_tier2_mode_to_str(ecfg.tier2_mode) : "auto",
+         ecfg.prefill_chunk, ecfg.prefill_gpu_share);
 
     q4_engine_t *eng = q4_engine_open(&ecfg);
     if (!eng) {
@@ -299,10 +313,24 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         return -4;
     }
 
+    bool has_gpu = false;
+    if (q4_engine_ecache(eng)) {
+        q4_expert_cache_stats_t ecs;
+        q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
+        has_gpu = ecs.t2_gpu_active;
+    }
+
+    q4_adpf_hint_t *adpf = q4_adpf_hint_create(has_gpu);
+    if (adpf && cur_therm > 0) {
+        q4_adpf_hint_set_thermal(adpf, cur_therm);
+    }
+    q4_http_set_adpf(srv, adpf);
+
     pthread_t th;
     if (pthread_create(&th, NULL, http_server_thread_fn, srv) != 0) {
         LOGE("nativeStartServer: pthread_create failed");
         q4_http_destroy(srv);
+        q4_adpf_hint_destroy(adpf);
         q4_engine_close(eng);
         pthread_mutex_lock(&g_jni_mu);
         set_error_locked("Failed to launch native HTTP server thread");
@@ -315,6 +343,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     pthread_mutex_lock(&g_jni_mu);
     g_eng        = eng;
     g_srv        = srv;
+    g_adpf       = adpf;
     g_srv_thread = th;
     g_has_thread = true;
     g_owned_cfg  = ocfg;
@@ -323,11 +352,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     atomic_store_explicit(&g_running, true, memory_order_release);
     pthread_mutex_unlock(&g_jni_mu);
 
-    LOGI("Harmony server ready: backend=%s port=%u i8mm=%d cdsprpc=%d",
+    LOGI("Harmony server ready: backend=%s port=%u i8mm=%d cdsprpc=%d gpu=%d adpf=%d",
          hw ? hw->backend : "cpu-ref",
          (unsigned)q4_http_port(srv),
          q4_arm64_has_i8mm() ? 1 : 0,
-         q4_fastrpc_dl_available() ? 1 : 0);
+         q4_fastrpc_dl_available() ? 1 : 0,
+         has_gpu ? 1 : 0,
+         adpf ? 1 : 0);
     return 0;
 }
 
@@ -393,6 +424,9 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSetThermalStatus(
     if (g_eng) {
         q4_engine_set_thermal_status(g_eng, st);
     }
+    if (g_adpf) {
+        q4_adpf_hint_set_thermal(g_adpf, st);
+    }
     pthread_mutex_unlock(&g_jni_mu);
 }
 
@@ -429,7 +463,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeProbeNpuFastRpc(
     pthread_mutex_lock(&g_jni_mu);
     if (g_eng) {
         const q4_hw_info_t *hw = q4_engine_hw_info(g_eng);
-        if (hw && strcmp(hw->backend, "hexagon-v81") == 0) {
+        if (hw && strncmp(hw->backend, "hexagon-", 8) == 0) {
             q4_sys_info_t si;
             q4_read_sys_info(&si);
             q4_npu_probe_result_t pr;

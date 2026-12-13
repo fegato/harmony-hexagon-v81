@@ -137,10 +137,13 @@ static inline void q4_state_set_loop_bind_vaddr(q4_state_desc_t *st, uint64_t v)
     memcpy(((uint8_t *)st) + 248u, &v, sizeof(v));
 }
 static inline uint8_t q4_cmd_get_loop_mode(const q4_cmd_t *cmd) {
-    return cmd ? *(((const uint8_t *)cmd) + 247u) : 0u;
+    /* Offset 247 is mutually exclusive with Wave-10 prefill_gpu_pct via Q4_ACCEL_GPU_PREFILL_MOE. */
+    if (!cmd || (cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) != 0u) return Q4_LOOP_OFF;
+    return *(((const uint8_t *)cmd) + 247u);
 }
 static inline uint8_t q4_cmd_get_loop_flags(const q4_cmd_t *cmd) {
-    return cmd ? *(((const uint8_t *)cmd) + 248u) : 0u;
+    if (!cmd || (cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) != 0u) return 0u;
+    return *(((const uint8_t *)cmd) + 248u);
 }
 static inline void q4_cmd_set_loop_mode(q4_cmd_t *cmd, uint8_t mode, uint8_t flags) {
     if (!cmd) return;
@@ -461,6 +464,8 @@ int      q4_dma_copy_async_1d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtc
                                    uint64_t src_va64, uint32_t bytes, int bypass_l2);
 int      q4_dma_link_1d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
                              void *dst_vtcm, uint64_t src_va64, uint32_t bytes, int bypass_l2);
+int      q4_dma_store_async_1d_va64(q4_dma_ctx_t *d, uint32_t slot, uint64_t dst_va64,
+                                    const void *src_vtcm, uint32_t bytes, int bypass_l2);
 uint32_t q4_dma_poll(const q4_dma_ctx_t *d);
 uint32_t q4_dma_wait_all(q4_dma_ctx_t *d);
 void     q4_dma_l2fetch_1d(const void *ptr, uint32_t bytes);
@@ -506,6 +511,8 @@ typedef int (*q4_host_kv_store_fn)(void *user, uint32_t slot, uint32_t pos,
                                    const float *k_512, const float *v_512);
 typedef int (*q4_host_kv_load_fn)(void *user, uint32_t slot, uint32_t pos,
                                   uint32_t kh, float *k_256_out, float *v_256_out);
+/* Wave-9 Pillar 1: Optional synchronous KV mailbox handler for host-ref 1M paging tests. */
+typedef int (*q4_host_kv_mb_fn)(void *user, q4_miss_mailbox_t *mb);
 
 /* Per-layer QSA indexer runtime state (10 trunk + 1 MTP = 11 instances). */
 typedef struct {
@@ -524,6 +531,9 @@ typedef struct {
     uint32_t  snap_len;
     int       owns_pooled;
     int       pooled_is_fp16;     /* 1 if external qsa_k_idx_vaddr stores FP16 blocks */
+    /* Wave-9 Pillar 1: 4-block recent BF16 mirror for EXT_VA40 causal tail scoring */
+    uint32_t  ext40_rec_blk[4];
+    uint16_t  ext40_rec_bf16[4][Q4_QSA_IDX_DIM];
 } q4_qsa_idx_state_t;
 
 /* Non-mutating verify replay record (saves ~60 MiB DDR checkpoint writes!). */
@@ -735,6 +745,13 @@ typedef struct q4_engine_ctx_s {
     q4_host_kv_store_fn     host_kv_store_fn;
     q4_host_kv_load_fn      host_kv_load_fn;
     void                   *host_kv_user;
+    q4_host_kv_mb_fn        host_kv_mb_fn;
+    void                   *host_kv_mb_user;
+    /* Wave-9 Pillar 1: Per-slot count of 64-tok pages evicted from hot ring (ring_min_pos = *64) */
+    uint32_t                qsa_evicted_pages[Q4_QSA_LAYERS + 1u];
+    /* Wave-9 Pillar 2: Deferred FFN->next-Attn HC writeback fusion state */
+    float                   hc_pend_inj[Q4_MAX_BATCH_K * Q4_HC_STREAMS];
+    uint8_t                 hc_pend_write;
 
     /* DFlash2 ring KV state pointer aliases (from state descriptor) */
     uint64_t               *df_ring_tags; /* [2064] (epoch << 32) | pos */
@@ -748,6 +765,8 @@ typedef struct q4_engine_ctx_s {
     uint8_t                 moe_top_k_override;
     uint8_t                 moe_norm_cal;
     uint8_t                 moe_k_train_override;
+    uint8_t                 moe_prefill_gpu_pct;   /* Wave-10 V5: 0=off, 1..80% T2 dma40 FITQ GPU peel */
+    uint32_t                moe_accel_mask;        /* Wave-10 V5: cmd->accel_mask (Q4_ACCEL_GPU_PREFILL_MOE) */
     uint8_t                 shadow_was_ref;
     uint8_t                 df2_mid_vocab_seen;    /* Arm 22a: 1 if any token in [131072, 248044) */
     /* Wave-6 P1: Optional zero-LoRA Q4LP adaptive recurrent-depth runtime state (0 B when unbound). */
@@ -851,6 +870,10 @@ int  q4_engine_lm_head_ex(q4_engine_ctx_t *ctx, const float *x_final, uint32_t n
                           uint32_t flags, float *logits_out, uint32_t *argmax_out,
                           uint32_t *top16_ids_out, float *top16_vals_out, q4_prof_t *prof,
                           int use_df2_vband);
+int  q4_engine_lm_head_ex2(q4_engine_ctx_t *ctx, const float *x_final, uint32_t n_rows,
+                           uint32_t flags, float *logits_out, uint32_t *argmax_out,
+                           float *argmax_val_out, uint32_t *top16_ids_out,
+                           float *top16_vals_out, q4_prof_t *prof, int use_df2_vband);
 
 /* Reusable math primitives (q4_engine.c) */
 void q4_rms_norm_f32(float *out, const float *x, const float *w, uint32_t d,
@@ -881,6 +904,16 @@ void q4_hc_read_ex(q4_engine_ctx_t *ctx, const float *R, uint32_t batch_k,
                    const q4_tensor_view_t *w_up,
                    const q4_tensor_view_t *next_w, uint32_t next_rows,
                    uint32_t flags, float *mixed_out, float *inj_out);
+/* Wave-9 Pillar 2: Fused interior hc_write + hc_norm + w_inj + hn_t32 + scaled-FP16 HMX! */
+void q4_hc_write_read_fused_ex(q4_engine_ctx_t *ctx, float *R, uint32_t batch_k,
+                               const float *prev_bo, const float *prev_inj,
+                               const q4_tensor_view_t *w_norm,
+                               const q4_tensor_view_t *w_down_inj,
+                               const q4_tensor_view_t *w_down,
+                               const q4_tensor_view_t *w_inj,
+                               const q4_tensor_view_t *w_up,
+                               const q4_tensor_view_t *next_w, uint32_t next_rows,
+                               uint32_t flags, float *mixed_out, float *inj_out);
 void q4_extract_topk_batch(q4_engine_ctx_t *ctx, const float *rows,
                            uint32_t n_rows, uint32_t vocab,
                            uint32_t *argmax_out, uint32_t *top16_ids_out,
@@ -928,6 +961,15 @@ void q4_linear_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
 int  q4_linear_hc_up_mix4_hmx_i8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_up,
                                  const float *lo, const float *hn, uint32_t batch_k,
                                  uint32_t flags, float *mixed_out);
+/* Wave-9 Pillar 2: Chained Scaled-FP16 Deep-HMX for Q8_G64 HC w_down (K=2048) & w_up (K=256, sp=32). */
+int  q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_down,
+                                 const uint8_t *act_crot_all_4k0, const float *sx_all_4k0,
+                                 const float *hn_flat_if_null, int down_already_in_vtcm,
+                                 uint32_t batch_k, uint32_t step_flags, float *lo_out);
+int  q4_linear_hc_up_mix4_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_up,
+                                    float *lo_inout, int do_lo_silu,
+                                    const float *hn_buf, int hn_is_t32,
+                                    uint32_t batch_k, uint32_t step_flags, float *mixed_out);
 void q4_linear_vtcm_t32_prequant(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                                  const uint8_t *vtcm_base, uint32_t row_count,
                                  const int8_t *xq, const float *xd, const int32_t *xsum,
@@ -1000,6 +1042,10 @@ int  q4_lm_head_shortlist_batch_f32_ex(q4_engine_ctx_t *ctx, const q4_tensor_vie
                                        float *logits_out, uint32_t *top16_ids_out,
                                        float *top16_vals_out, uint32_t *argmax_out,
                                        uint32_t band_lo_end, uint32_t band_hi_start);
+/* Wave-9 Pillar 3: Zero-DDR-logits fused streaming W6_G64 TILE32 greedy argmax (n_rows <= 8). */
+int  q4_linear_t32_w6_argmax_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                                 const float *x_final, uint32_t n_rows, uint32_t step_flags,
+                                 uint32_t *argmax_out, float *argmax_val_out);
 
 /* Gated DeltaNet (deltanet_hmx.c) */
 int      q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
@@ -1496,6 +1542,19 @@ void     q4_hvx_rmsnorm_neox_rope_256_f32_v81(float *dst_256, const float *src_2
 void     q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(float *dst_256, const float *src_256,
                                                  const float *w_256, const float *cos32_128b,
                                                  const float *sin32_128b, float eps);
+/* Wave-9 Pillar 2: Fused scaled-FP16 Q8_G64 HMX + anti-aliased hn_t32 + 8T pack! */
+float    q4_hvx_t32_q8_g64_to_f16_scaled_v81(const int8_t *q_row_128b, const uint16_t *sr_row_ddr,
+                                             uint16_t *dst_f16_128b, uint32_t k_tile_mult128);
+void     q4_hvx_scale_dot_g64_k2048_4rows_nb_v81(const int32_t *dots_4xng_128b,
+                                                 const int32_t *xsum_ng_128b,
+                                                 const uint16_t *sr0_4xng_128b,
+                                                 const float *xd_ng_128b,
+                                                 uint32_t bias_and_nb2k, float *out4);
+void     q4_hvx_hc_mix4_contig32_batch_f32_v81(float *dst_t0, const float *hn_contig_t0,
+                                               const float *u_t0, uint32_t n_tok);
+void     q4_hvx_memcpy_128b_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
+void     q4_hmx_pack_row_32xK_hf_pairs_v81(const uint16_t *src_rp0, void *dst_rp0,
+                                           uint32_t k_dim, uint32_t n_row_pairs);
 /* Arm 23b (#468): Pure-HVX zero-scalar-VTCM scaled FP16 packers & epilogue for BF16/P12 HMX. */
 float    q4_hvx_f32_row_to_f16_scaled_v81(const float *src_128b, uint16_t *dst_f16_128b,
                                           uint32_t n_elems_mult64);

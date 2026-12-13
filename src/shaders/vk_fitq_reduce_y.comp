@@ -1,0 +1,38 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Stage-4: vk_fitq_reduce_y.comp — grid = {32, batch_k, 1}, local = {64, 1, 1} (1xWave64)
+// Deterministic ascending-expert CSR reduce: HPM d_fypair -> persistent type[6] d_fyout.
+// Supports param1=0 (store) and param1=1 (accumulate for multi-subbatch K>=128 / n_pairs>512).
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint d       = gl_GlobalInvocationID.x;
+    const uint tok     = gl_WorkGroupID.y;
+    const uint batch_k = pc.param0;
+
+    QvkU32Ro tok_csr = QvkU32Ro(pc.meta_bda);
+    const uint off   = tok_csr.v[tok];
+    const uint cnt   = tok_csr.v[batch_k + tok];
+
+    QvkF32Ro y_pair = QvkF32Ro(pc.buf0_bda);
+    float acc = 0.0;
+    const uint pids_base = 2u * batch_k + off;
+    for (uint k = 0u; k < cnt; k++) {
+        const uint p = tok_csr.v[pids_base + k];
+        acc += y_pair.v[p * 2048u + d];
+    }
+
+    QvkF32Rw y_out = QvkF32Rw(pc.buf1_bda);
+    const uint out_idx = tok * 2048u + d;
+    if (pc.param1 != 0u) {
+        y_out.v[out_idx] += acc;
+    } else {
+        y_out.v[out_idx] = acc;
+    }
+}

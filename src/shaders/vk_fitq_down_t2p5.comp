@@ -1,0 +1,71 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Stage-3 (t2p5): vk_fitq_down_t2p5.comp — grid = {n_tasks, 1, 4}, local = {32, 4, 1} (2xWave64)
+// Pure-INT32 4-band FITQ_TILE32 t2p5 Down (NT=1..4 via spec constant, 1 KiB double halo).
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#include "vk_fitq_common.glsl"
+#include "vk_fitq_gemm_macros.glsl"
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint NT = 1u;
+
+shared uint halo[2][4][32];
+
+void main() {
+    const uint lid  = gl_LocalInvocationID.x;
+    const uint ty   = gl_LocalInvocationID.y;
+    const uint r0   = ty * 4u;
+    const uint band = gl_WorkGroupID.z;
+
+    QvkDownTaskBuf tasks = QvkDownTaskBuf(pc.meta_bda);
+    QvkDownTask t        = tasks.v[gl_WorkGroupID.x];
+
+    /* 32 k-tiles * 20 words * 128 B = 81,920 B per band */
+    QvkU32Ro   tiles = QvkU32Ro(t.tiles_bda + uint64_t(band) * uint64_t(81920u));
+    QvkUVec4Ro hq_v4 = QvkUVec4Ro(pc.buf0_bda);
+    QvkI32Wo   out_i = QvkI32Wo(pc.buf1_bda);
+
+    const uint p0    = t.pair_base;
+    const uint xoff0 = (p0 + 0u) * 32u;
+    const uint xoff1 = (NT > 1u) ? ((p0 + 1u) * 32u) : 0u;
+    const uint xoff2 = (NT > 2u) ? ((p0 + 2u) * 32u) : 0u;
+    const uint xoff3 = (NT > 3u) ? ((p0 + 3u) * 32u) : 0u;
+
+    int acc0_0 = 0, acc1_0 = 0, acc2_0 = 0, acc3_0 = 0;
+    int acc0_1 = 0, acc1_1 = 0, acc2_1 = 0, acc3_1 = 0;
+    int acc0_2 = 0, acc1_2 = 0, acc2_2 = 0, acc3_2 = 0;
+    int acc0_3 = 0, acc1_3 = 0, acc2_3 = 0, acc3_3 = 0;
+
+    FQ_LOOP_T2P5(tiles, hq_v4, 32u);
+
+    const uint om0 = ((p0 + 0u) * 4u + band) * 512u;
+    out_i.v[om0 + (r0 + 0u) * 32u + lid] = acc0_0;
+    out_i.v[om0 + (r0 + 1u) * 32u + lid] = acc1_0;
+    out_i.v[om0 + (r0 + 2u) * 32u + lid] = acc2_0;
+    out_i.v[om0 + (r0 + 3u) * 32u + lid] = acc3_0;
+    if (NT > 1u) {
+        const uint om1 = ((p0 + 1u) * 4u + band) * 512u;
+        out_i.v[om1 + (r0 + 0u) * 32u + lid] = acc0_1;
+        out_i.v[om1 + (r0 + 1u) * 32u + lid] = acc1_1;
+        out_i.v[om1 + (r0 + 2u) * 32u + lid] = acc2_1;
+        out_i.v[om1 + (r0 + 3u) * 32u + lid] = acc3_1;
+    }
+    if (NT > 2u) {
+        const uint om2 = ((p0 + 2u) * 4u + band) * 512u;
+        out_i.v[om2 + (r0 + 0u) * 32u + lid] = acc0_2;
+        out_i.v[om2 + (r0 + 1u) * 32u + lid] = acc1_2;
+        out_i.v[om2 + (r0 + 2u) * 32u + lid] = acc2_2;
+        out_i.v[om2 + (r0 + 3u) * 32u + lid] = acc3_2;
+    }
+    if (NT > 3u) {
+        const uint om3 = ((p0 + 3u) * 4u + band) * 512u;
+        out_i.v[om3 + (r0 + 0u) * 32u + lid] = acc0_3;
+        out_i.v[om3 + (r0 + 1u) * 32u + lid] = acc1_3;
+        out_i.v[om3 + (r0 + 2u) * 32u + lid] = acc2_3;
+        out_i.v[om3 + (r0 + 3u) * 32u + lid] = acc3_3;
+    }
+}

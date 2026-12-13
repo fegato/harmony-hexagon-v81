@@ -564,7 +564,11 @@ def render_hf_readme(
     eval_metrics: Dict[str, Any],
     bench_doc: Optional[Dict[str, Any]],
     release_tag: str,
+    engine_tag: str = ENGINE_RELEASE_TAG,
+    android_tag: str = ANDROID_RELEASE_TAG,
 ) -> str:
+    engine_release_url = f"{GITHUB_REPO_URL}/releases/tag/{engine_tag}"
+    android_release_url = f"{ANDROID_REPO_URL}/releases/tag/{android_tag}"
     trunk_entry = next((f for f in manifest_files if f["role"] == "trunk"), None)
     engram_q4_entry = next(
         (f for f in manifest_files if f["role"] == "engram" and "q4" in f["filename"].lower() and "i8" not in f["filename"].lower()),
@@ -639,8 +643,8 @@ tags:
 Self-contained hardware-specific quantization pack of **`{BASE_MODEL_ID}`** engineered for **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850`, Hexagon v81 — Verified)** and **Snapdragon 8 Elite (`SM8750`, Hexagon v79 — Beta / Community-Tested)** on **16 GB Android 16 flagships** (tested on **Redmagic 11 Pro**, stock clocks, unrooted).
 
 ### Harmony 3-Pillar Open-Source Ecosystem
-- **Android 16 App (`Harmony: Chat with Qwen4`):** [`midhatn/harmony-android`]({ANDROID_REPO_URL}) · Release [`{ANDROID_RELEASE_TAG}`]({ANDROID_RELEASE_URL}) (Play `.aab` & sideload APK pinned to `{ENGINE_RELEASE_TAG}`, 1-tap `~21 GB` Compact Q4 vs `~32 GB` Max-Intelligence INT8 onboarding, Hermes localhost OpenAI API)
-- **Bare-Metal Hexagon Engine:** [`midhatn/harmony-hexagon-v81`]({GITHUB_REPO_URL}) · Release [`{ENGINE_RELEASE_TAG}`]({ENGINE_RELEASE_URL}) (Wave-7 4-code native HVX FITQ `{{t2, t2p5, t3, t4}}` with `0` scalar fallbacks on `v81`/`v79`, Deep-HMX ASM, 16 KB Play-aligned ARM64 C11/NEON runtime & quantization toolchain)
+- **Android 16 App (`Harmony: Chat with Qwen4`):** [`midhatn/harmony-android`]({ANDROID_REPO_URL}) · Release [`{android_tag}`]({android_release_url}) (Play `.aab` & sideload APK pinned to `{engine_tag}`, 1-tap `~21 GB` Compact Q4 vs `~32 GB` Max-Intelligence INT8 onboarding, Hermes localhost OpenAI API)
+- **Bare-Metal Hexagon Engine:** [`midhatn/harmony-hexagon-v81`]({GITHUB_REPO_URL}) · Release [`{engine_tag}`]({engine_release_url}) (Wave-7 4-code native HVX FITQ `{{t2, t2p5, t3, t4}}` with `0` scalar fallbacks on `v81`/`v79`, Deep-HMX ASM, 16 KB Play-aligned ARM64 C11/NEON runtime & quantization toolchain)
 - **Self-Contained Weights & Recipes (This Repo):** [`{HF_REPO_ID}`](https://huggingface.co/{HF_REPO_ID})
 
 > **Single Source of Truth for `Harmony: Chat with Qwen4`:** The Android app downloads exclusively from [`{HF_MANIFEST_URL}`]({HF_MANIFEST_URL}) (plus strictly allowlisted official GitHub release mirrors verifying the exact same SHA-256) with resumable transfer, streaming SHA-256 verification, and open-time `O_DIRECT` FUSE integrity guards. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full Apache-2.0 licensing and upstream attributions.
@@ -649,7 +653,7 @@ Self-contained hardware-specific quantization pack of **`{BASE_MODEL_ID}`** engi
 
 ## Hardware-Specific Architecture Summary
 
-- **100% RAM-Resident 4-Code Zero-LUT `FITQ v1.0.4` Trunk (`{trunk_fn}`):** Per-expert mixed `FTQ1` (`HVX_FITQ32`) spanning all 4 native HVX codes **`{{t2, t2p5, t3, t4}}`** (`0` scalar fallbacks in [`{ENGINE_RELEASE_TAG}`]({ENGINE_RELEASE_URL}); `t2p5`/`t3` `10.94 pcyc/128w` `k1` / `3.90` `k4` = `1.55×` faster than `t4`), locked to **`rot_in = 512`, `rot_out = 128`** for zero-`vgather` Hexagon v81 HVX ALU decode (`>320 GB/s` ALU ceiling vs `16.6–22.7 GB/s` for IQ codebook `vgather`), refined via `AlphaCentauri` post-quant KL micro-distillation (`radbrad86/fitq@{ALPHACENTAURI_COMMIT}` — exporting all 900 distilled dense/control/`lm_head` tensors), `W6_G64 TILE32` `lm_head` (`378.91 MiB`, `FWHT-64`, `fwht_seed=0x5134524D`), lossless 12-bit `HVX_P12_BF16` (`LLM-Fold12`, `0-ULP`, `ΔKL = 0.000000`) dense repacking, and `LookAtMyQuant v4` dense precision pins.
+- **100% RAM-Resident 4-Code Zero-LUT `FITQ v1.0.4` Trunk (`{trunk_fn}`):** Per-expert mixed `FTQ1` (`HVX_FITQ32`) spanning all 4 native HVX codes **`{{t2, t2p5, t3, t4}}`** (`0` scalar fallbacks in [`{engine_tag}`]({engine_release_url}); `t2p5`/`t3` `10.94 pcyc/128w` `k1` / `3.90` `k4` = `1.55×` faster than `t4`), locked to **`rot_in = 512`, `rot_out = 128`** for zero-`vgather` Hexagon v81 HVX ALU decode (`>320 GB/s` ALU ceiling vs `16.6–22.7 GB/s` for IQ codebook `vgather`), refined via `AlphaCentauri` post-quant KL micro-distillation (`radbrad86/fitq@{ALPHACENTAURI_COMMIT}` — exporting all 900 distilled dense/control/`lm_head` tensors), `W6_G64 TILE32` `lm_head` (`378.91 MiB`, `FWHT-64`, `fwht_seed=0x5134524D`), lossless 12-bit `HVX_P12_BF16` (`LLM-Fold12`, `0-ULP`, `ΔKL = 0.000000`) dense repacking, and `LookAtMyQuant v4` dense precision pins.
 - **Default Compact Zero-RAM `ENGRAM_PAGE4K_Q4` (`{engram_q4_fn}`, `Q4E2`, `10.57 GB`):** Recommended default cutting total phone download to **`~21 GB`**! Packed at exact **`62` rows × `64 B` empirical 16-level Lloyd-Max nibbles + `62 × 2 B` FP16 L2 norm-restored scales + `4 B` CRC32 = `4,096 B` UFS 4.1 `O_DIRECT` super-page** (`0%` page straddling, bare-metal AArch64 NEON `tbl` `0-ULP` decode, **`906,876` cached rows in `64 MiB` RAM = `1.87×` denser** than `INT8`).
 - **Optional Max-Intelligence `ENGRAM_PAGE4K_I8` (`{engram_i8_fn}`, `Q4E2`, `21.14 GB`):** Optional 8-bit tier (`31` rows/4 KiB super-page, `0%` straddle, `43.9 dB` SQNR / `96.02%` Top-1 on real 40-layer Qwen4 evaluation, `~32 GB` total bundle).
 - **Drop-In `OceanZ DFlash2` Speculative Drafter (`{dflash_fn}`):** 5-layer parallel block-diffusion drafter (`OceanZ/Qwen4-35B-A3B-DFlash2`, HVX `W4/Q8`, `~263 MiB`, flat `10.1 MiB` KV ring up to 1M context).
@@ -712,9 +716,9 @@ Measured with daily-driver contention normalization (`tools/q4_bench_norm.py`, i
 ## 1-Click Quickstart
 
 ### 1. `Harmony: Chat with Qwen4` (Android 16 APK — Recommended)
-1. Install **`Harmony: Chat with Qwen4`** (`com.harmony.qwen4`, Play Store or sideload APK from [`midhatn/harmony-android` `{ANDROID_RELEASE_TAG}`]({ANDROID_RELEASE_URL})).
+1. Install **`Harmony: Chat with Qwen4`** (`com.harmony.qwen4`, Play Store or sideload APK from [`midhatn/harmony-android` `{android_tag}`]({android_release_url})).
 2. Open the **Welcome** / **Models** tab — the app automatically fetches [`manifest.json`]({HF_MANIFEST_URL}) and lets you pick in 1 tap between **Compact (`~21 GB` default, `{engram_q4_fn}`)** or **Max Intelligence (`~32 GB`, `{engram_i8_fn}`)** directly into native F2FS storage (`noBackupFilesDir/models/`, zero FUSE `O_DIRECT` hazards).
-3. Tap **Start Engine** to launch the zero-overhead native Hexagon `{ENGINE_RELEASE_TAG}` engine on **`http://127.0.0.1:8080/v1`**.
+3. Tap **Start Engine** to launch the zero-overhead native Hexagon `{engine_tag}` engine on **`http://127.0.0.1:8080/v1`**.
 
 ### 2. Hermes APK / Any Local OpenAI-Compatible Client
 While **Harmony**'s background `:engine` service is running, point **Hermes** (or any OpenAI client on-device) at:
@@ -775,6 +779,8 @@ def assemble_hf_release_bundle(
     link_mode: str = "hardlink",
     trust_sha256_sidecar: bool = False,
     release_tag: str = "v4.2-arm24a",
+    engine_tag: str = ENGINE_RELEASE_TAG,
+    android_tag: str = ANDROID_RELEASE_TAG,
 ) -> Dict[str, Any]:
     """Assemble self-contained HF staging dir + APK `manifest.json` + `recipe/` + `README.md`."""
     if not artifacts:
@@ -852,6 +858,8 @@ def assemble_hf_release_bundle(
         "android_repo_url": ANDROID_REPO_URL,
         "base_model": BASE_MODEL_ID,
         "release_tag": release_tag,
+        "engine_release_tag": engine_tag,
+        "android_release_tag": android_tag,
         "generated_utc": now_utc,
         "license": "apache-2.0",
         "files": manifest_files,
@@ -928,6 +936,8 @@ def assemble_hf_release_bundle(
         eval_metrics=eval_metrics,
         bench_doc=bench_doc,
         release_tag=release_tag,
+        engine_tag=engine_tag,
+        android_tag=android_tag,
     )
     (out_dir / "README.md").write_text(readme_md, encoding="utf-8")
 
@@ -1243,9 +1253,38 @@ def run_selftest() -> None:
         assert scan_directory_hygiene(out_dir) == []
         # Also verify this builder script itself passes hygiene scan with 0 hits
         assert scan_text_hygiene(Path(__file__).read_text(encoding="utf-8"), "self") == []
+        # Also verify CLI tag & trunk-name override path (`--trunk-name`, `--engine-tag`, `--android-tag`)
+        import contextlib, io  # noqa: WPS433
+        out_dir_ov = td / "hf_stage_override"
+        with contextlib.redirect_stdout(io.StringIO()):
+            main([
+                "--trunk", str(src_dir / "V4_fitq_10g_base.q4rm"),
+                "--trunk-name", "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm",
+                "--tokenizer", str(src_dir / "tokenizer.q4t"),
+                "--engram-q4", str(src_dir / "engram_page4k_q4.q4e2"),
+                "--out-dir", str(out_dir_ov),
+                "--symlink",
+                "--release-tag", "v4.3-arm28a",
+                "--engine-tag", "v0.5.0-arm28a",
+                "--android-tag", "v0.2.0",
+                "--repo-root", str(repo_root),
+            ])
+        m_ov = json.loads((out_dir_ov / "manifest.json").read_text(encoding="utf-8"))
+        assert m_ov["release_tag"] == "v4.3-arm28a"
+        assert m_ov["engine_release_tag"] == "v0.5.0-arm28a"
+        assert m_ov["android_release_tag"] == "v0.2.0"
+        assert m_ov["files"][0]["filename"] == "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm"
+        rm_ov = (out_dir_ov / "README.md").read_text(encoding="utf-8")
+        assert f"{GITHUB_REPO_URL}/releases/tag/v0.5.0-arm28a" in rm_ov
+        assert f"{ANDROID_REPO_URL}/releases/tag/v0.2.0" in rm_ov
+        assert "Qwen4-35B-A3B-Harmony-V4_fitq_10g_ac.q4rm" in rm_ov
+        v_ov = verify_staged_bundle(out_dir_ov, repo_root=repo_root, check_sha256=True)
+        assert v_ov["passed"] and v_ov["hygiene_hits"] == 0
+
         print(
             f"  [PASS] Staged bundle verified: 6 binaries ({res['link_modes']}), "
-            f"{len(res['recipe_files'])} recipe files, README.md YAML + 3-repo links + Q4/I8 Engram + mirrors OK, hygiene=0 leaks"
+            f"{len(res['recipe_files'])} recipe files, README.md YAML + 3-repo links + Q4/I8 Engram + mirrors + "
+            f"CLI --trunk-name/--engine-tag/--android-tag override OK, hygiene=0 leaks"
         )
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -1288,6 +1327,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--copy", action="store_true", help="Copy binary artifacts instead of hardlinking/symlinking")
     p.add_argument("--trust-sha256-sidecar", action="store_true", help="Reuse sibling <file>.sha256 digest if present")
     p.add_argument("--release-tag", default="v4.2-arm24a", help="Release tag embedded in manifest.json and README.md")
+    p.add_argument("--engine-tag", default=ENGINE_RELEASE_TAG, help=f"Engine release tag embedded in manifest.json and README.md (default: {ENGINE_RELEASE_TAG})")
+    p.add_argument("--android-tag", default=ANDROID_RELEASE_TAG, help=f"Android app release tag embedded in manifest.json and README.md (default: {ANDROID_RELEASE_TAG})")
     p.add_argument("--android-catalog-kt", default=None, metavar="ModelCatalog.kt", help="Optional external ModelCatalog.kt path for --verify-only parity check")
     p.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent), help="Harmony repository root containing recipe scripts")
     return p
@@ -1459,6 +1500,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         link_mode=link_mode,
         trust_sha256_sidecar=args.trust_sha256_sidecar,
         release_tag=args.release_tag,
+        engine_tag=args.engine_tag,
+        android_tag=args.android_tag,
     )
     print(json.dumps(res, indent=2))
 

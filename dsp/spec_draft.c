@@ -337,15 +337,14 @@ static int sp_mtp_catchup_batch(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd,
                                   pos_3d ? (pos_3d + (size_t)t0 * 3u) : NULL,
                                   inner_flags, ctx->buf_out, NULL);
         if (rc != Q4_OK) break;
-        q4_hc_write_ctx(ctx, r_m, ctx->buf_out, inj_buf, cb, use_ref);
 
-        q4_hc_read(ctx, r_m, cb,
-                   &ctx->layer_t[L][Q4_TID_HC_FFN_NORM],
-                   &ctx->layer_t[L][Q4_TID_HC_FFN_DOWN_INJECT],
-                   &ctx->layer_t[L][Q4_TID_HC_FFN_DOWN],
-                   &ctx->layer_t[L][Q4_TID_HC_FFN_INJECT],
-                   &ctx->layer_t[L][Q4_TID_HC_FFN_UP],
-                   inner_flags, ctx->buf_mixed, inj_buf);
+        q4_hc_write_read_fused_ex(ctx, r_m, cb, ctx->buf_out, inj_buf,
+                                  &ctx->layer_t[L][Q4_TID_HC_FFN_NORM],
+                                  &ctx->layer_t[L][Q4_TID_HC_FFN_DOWN_INJECT],
+                                  &ctx->layer_t[L][Q4_TID_HC_FFN_DOWN],
+                                  &ctx->layer_t[L][Q4_TID_HC_FFN_INJECT],
+                                  &ctx->layer_t[L][Q4_TID_HC_FFN_UP],
+                                  NULL, 0u, inner_flags, ctx->buf_mixed, inj_buf);
 
         rc = q4_moe_layer_forward(ctx, L, ctx->buf_mixed, cb, inner_flags, ctx->buf_out, NULL);
         if (rc != Q4_OK) break;

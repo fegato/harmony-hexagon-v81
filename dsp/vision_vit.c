@@ -918,7 +918,11 @@ typedef struct {
 } vis_hmx_cb_arg_t;
 
 #define VIS_HMX_MAX_KCHUNKS 12u
-#define VIS_HMX_SUPER_PAIRS 4u         /* 4 pairs = 8 halves = exact 1:1 across 8 HVX workers! */
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+#define VIS_HMX_SUPER_PAIRS 3u         /* 3 pairs = 6 halves = exact 1:1 across 6 HVX workers on v79! */
+#else
+#define VIS_HMX_SUPER_PAIRS 4u         /* 4 pairs = 8 halves = exact 1:1 across 8 HVX workers on v81! */
+#endif
 
 struct __attribute__((aligned(64))) vis_hmx_pipe_s {
     q4_dsp_session_t *sess;

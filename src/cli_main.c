@@ -87,6 +87,7 @@ static void print_usage(const char *prog) {
         "  --tier2-mode hybrid-cpu|dma40|trio|copy Tier-2 RAM mode (auto: dma40 on TRELLIS32, else hybrid-cpu)\n"
         "  --dma40-wb                  GATE-UMA-0 opt-in: map dma40 slabs via DELAYED_EXTENDED=18 WB|R (def: off)\n"
         "  --gpu-t2-share <0..100>     %% of Tier-2 experts routed to Adreno OpenCL in trio mode (def: 35)\n"
+        "  --prefill-gpu-share <0..80> %% of K>=16 T2 dma40 FITQ32 experts peeled to Adreno GPU (def: 0)\n"
         "  --layer-slice <0..40>       Layers per FORWARD_TRUNK cmd (0=auto: 8 for K>=8, #134)\n"
         "  --prefill-chunk <1..64>     Tokens per prefill chunk (default: 32; 64 saves cold UFS on dma40/copy)\n"
         "  --fastrpc-qos disable|pm|adaptive|poll FastRPC latency QoS (default: poll 1000us)\n"
@@ -796,6 +797,12 @@ int main(int argc, char **argv) {
             unsigned long gs = strtoul(argv[++i], NULL, 10);
             if (gs > 100ul) { fprintf(stderr, "Invalid --gpu-t2-share (use 0..100)\n"); return 2; }
             ecfg.gpu_t2_share = (uint32_t)gs;
+        }
+        else if (strcmp(a, "--prefill-gpu-share") == 0) {
+            NEED_ARG();
+            unsigned long pgs = strtoul(argv[++i], NULL, 10);
+            if (pgs > 80ul) { fprintf(stderr, "Invalid --prefill-gpu-share (use 0..80)\n"); return 2; }
+            ecfg.prefill_gpu_share = (uint32_t)pgs;
         }
         else if (strcmp(a, "--layer-slice") == 0) {
             NEED_ARG();
