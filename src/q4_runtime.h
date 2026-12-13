@@ -59,11 +59,215 @@ typedef struct q4_sys_info {
     double vm_rss_mb;
     double mem_total_mb;
     double mem_avail_mb;
+    double swap_total_mb;
     double page_cache_mb;
     double thermal_c;
 } q4_sys_info_t;
 
 void q4_read_sys_info(q4_sys_info_t *out);
+int  q4_parse_meminfo_buf(const char *buf,
+                          double *out_mem_total_mb,
+                          double *out_mem_avail_mb,
+                          double *out_swap_total_mb,
+                          double *out_cached_mb);
+
+/* ---- Platform hardware capability, 16 KB page alignment & APK device probe ---- */
+bool        q4_arm64_has_i8mm(void);
+bool        q4_fastrpc_dl_available(void);
+size_t      q4_page_align_bytes(void);
+bool        q4_probe_dsp_device_paths(const char *const *paths, size_t n_paths);
+int         q4_probe_device_json(const char *dsp_lib_dir, char *out, size_t cap);
+const char *q4_fastrpc_err_reason(int rc);
+
+typedef struct q4_npu_probe_result {
+    bool   ok;
+    char   stage[32];
+    int    rc;
+    char   reason[192];
+    bool   has_cdsprpc;
+    bool   dsp_device_present;
+    bool   dsp_skel_found;
+    bool   unsigned_pd_ok;
+    bool   ping_ok;
+    double vtcm_mb;
+    bool   dma40_ok;
+    double mem_total_mb;
+    double mem_avail_mb;
+    double swap_total_mb;
+} q4_npu_probe_result_t;
+
+int  q4_format_npu_probe_json(const q4_npu_probe_result_t *r, char *out, size_t cap);
+int  q4_probe_npu_fastrpc(const char *dsp_lib_dir, char *out, size_t cap);
+
+/* ============================================================================
+ * Wave-6 Zero-Conflict ABI Compatibility Definitions (WAVE6_P12_AND_LOOPED_SPEC.md)
+ * Strictly guarded so host code compiles identically before and after include/ sync!
+ * ============================================================================ */
+#ifndef Q4_P12_MAT_MAGIC
+#define Q4_QT_HVX_P12_BF16          64u
+#define Q4_LAYOUT_HVX_P12           8u
+#define Q4_P12_MAT_MAGIC            0x42323150u /* "P12B" little-endian */
+#define Q4_P12_VERSION              1u
+#define Q4_P12_FLAG_ZERO_SM_ON_15   (1u << 0)
+#define Q4_P12_FLAG_GUARD_TAIL_128B (1u << 1)
+#define Q4_P12_FLAG_EX_SPLIT256     (1u << 2)
+#define Q4_P12_FLAG_HAS_CRC32       (1u << 3)
+
+typedef struct q4_p12_mat_hdr_s {
+    uint32_t magic;            /* @0   Q4_P12_MAT_MAGIC ("P12B") */
+    uint16_t version;          /* @4   Q4_P12_VERSION (1) */
+    uint16_t flags;            /* @6   Q4_P12_FLAG_* */
+    uint32_t n_rows;           /* @8   Output rows N (= desc.dims[1]) */
+    uint32_t k_cols;           /* @12  Inner cols K (= desc.dims[0]) */
+    uint32_t nnz_esc;          /* @16  Exact CSR escape count */
+    uint32_t sm_off;           /* @20  128B-aligned offset of sm[n_rows * k_cols] */
+    uint32_t ex_off;           /* @24  128B-aligned offset of ex[n_rows * (k_cols/2)] */
+    uint32_t rowptr_off;       /* @28  128B-aligned offset of rowptr[n_rows + 1] */
+    uint32_t ecol_off;         /* @32  128B-aligned offset of ecol[nnz_esc] */
+    uint32_t ev_off;           /* @36  128B-aligned offset of ev[nnz_esc] */
+    uint32_t total_bytes;      /* @40  Full blob bytes INCLUDING +128 B zero guard tail */
+    uint32_t crc32_payload;    /* @44  Optional IEEE CRC32 of [128 .. total_bytes) */
+    uint8_t  exp_lut[16];      /* @48  Top-15 BF16 exponents; exp_lut[15] MUST be 0x00 */
+    uint8_t  lut_hi_16[16];    /* @64  exp_lut[c] >> 1 */
+    uint8_t  lut_lo_16[16];    /* @80  (exp_lut[c] & 1u) << 7 */
+    uint8_t  reserved[32];     /* @96..127 Zero */
+} q4_p12_mat_hdr_t;
+_Static_assert(sizeof(q4_p12_mat_hdr_t) == 128, "q4_p12_mat_hdr_t must be 128 bytes");
+#endif /* Q4_P12_MAT_MAGIC */
+
+#ifndef Q4_MAGIC_LOOP
+#define Q4_MAGIC_LOOP               0x504C3451u /* "Q4LP" little-endian */
+#define Q4_LOOP_VERSION             1u
+#define Q4_LOOP_HDR_BYTES           256u
+#define Q4_LOOP_MAX_PASSES          4u
+#define Q4_LOOP_MAX_MIXERS          8u
+#define Q4_LOOP_MAX_RANK            256u
+
+#define Q4_LPFLAG_DELTA_RMS_MATCH   (1u << 0)
+#define Q4_LPFLAG_S_HAT_MUL_REF     (1u << 1)
+#define Q4_LPFLAG_COMMIT_P1         (1u << 2)
+#define Q4_LPFLAG_SYNDROME_AUTO     (1u << 3)
+#define Q4_LPFLAG_HARMONY_META      (1u << 4)
+#define Q4_LPFLAG_HAS_CRC32         (1u << 5)
+
+typedef enum q4_loop_mode_e {
+    Q4_LOOP_OFF  = 0,
+    Q4_LOOP_AUTO = 1,
+    Q4_LOOP_T2   = 2,
+    Q4_LOOP_T3   = 3
+} q4_loop_mode_t;
+
+typedef struct q4_loop_header_s {
+    uint32_t magic;                      /* @0   Q4_MAGIC_LOOP ("Q4LP") */
+    uint32_t version;                    /* @4   1 */
+    uint32_t core_start;                 /* @8   12 */
+    uint32_t core_end;                   /* @12  28 */
+    uint32_t hc_count;                   /* @16  4 */
+    uint32_t hidden_size;                /* @20  2048 */
+    uint32_t rank;                       /* @24  128 */
+    uint32_t num_passes;                 /* @28  3 */
+    uint32_t n_mixers;                   /* @32  4 */
+    uint32_t flags;                      /* @36  Q4_LPFLAG_* */
+    int32_t  mixer_layers[8];            /* @40  {15, 19, 23, 27, -1, -1, -1, -1} */
+    float    tau_p1;                     /* @72  2.536153f */
+    float    tau_p2;                     /* @76  2.607781f */
+    float    loop_cd_omega;              /* @80  0.0f */
+    uint32_t lora_b_param_count;         /* @84  FAIL-CLOSED: MUST BE 0 */
+    uint32_t payload_crc32;              /* @88  Optional IEEE CRC32 */
+    uint32_t mat_qtype;                  /* @92  0 or BF16(2) or HVX_P12_BF16(64) */
+    uint32_t header_crc32;               /* @96  Optional header CRC32 */
+    uint32_t reserved[39];               /* @100..255 Zero */
+} q4_loop_header_t;
+_Static_assert(sizeof(q4_loop_header_t) == 256, "q4_loop_header_t must be 256 bytes");
+#endif /* Q4_MAGIC_LOOP */
+
+#ifndef Q4_LOOP_BIND_MAGIC
+#define Q4_RGN_LOOP_SIDECAR         16u
+#define Q4_LOOP_BIND_MAGIC          0x42504C34u /* "4LPB" little-endian */
+#define Q4_LOOP_CMD_PROMPT_LAST_ONLY (1u << 0)
+#define Q4_LOOP_CMD_STRICT_LORA0     (1u << 1)
+
+typedef struct q4_loop_bind_desc_s {
+    uint32_t magic;                     /* @0   0x42504C34u ("4LPB") */
+    uint32_t version;                   /* @4   1 */
+    uint64_t q4lp_dsp_vaddr;            /* @8   Mapped .q4lp file base (128B aligned) */
+    uint64_t q4lp_bytes;                /* @16  Exact .q4lp payload length (+128B guard tail mapped) */
+    uint64_t core_gdn_snap_s_vaddr;     /* @24  [12, 32, 128, 128] FP32 (24.00 MiB) */
+    uint64_t core_gdn_snap_conv_vaddr;  /* @32  [12, 3, 8192] FP32 (1.125 MiB) */
+    float    tau_p1_override;           /* @40  0.0f = use .q4lp header tau_p1 */
+    float    tau_p2_override;           /* @44  0.0f = use .q4lp header tau_p2 */
+    float    omega_override;            /* @48  <0.0f = use .q4lp header loop_cd_omega */
+    uint32_t flags;                     /* @52  Reserved (0) */
+    uint8_t  reserved[72];              /* @56..127 Zero */
+} q4_loop_bind_desc_t;
+_Static_assert(sizeof(q4_loop_bind_desc_t) == 128, "q4_loop_bind_desc_t must be 128 bytes");
+#endif /* Q4_LOOP_BIND_MAGIC */
+
+#ifndef Q4_LOOP_CMD_PROMPT_LAST_ONLY
+#define Q4_LOOP_CMD_PROMPT_LAST_ONLY (1u << 0)
+#define Q4_LOOP_CMD_STRICT_LORA0     (1u << 1)
+#endif
+
+/* Exact Core GDN pre-step snapshot dimensions (12 Core GDN layers in [12..28)) */
+#define Q4_LOOP_CORE_GDN_LAYERS         12u
+#define Q4_LOOP_CORE_GDN_SNAP_S_BYTES   (12ULL * 32ULL * 128ULL * 128ULL * 4ULL) /* 24.00 MiB */
+#define Q4_LOOP_CORE_GDN_SNAP_CONV_BYTES (12ULL * 3ULL * 8192ULL * 4ULL)         /* 1.125 MiB */
+
+/* Zero-ABI-break reserved[] wire accessors (WAVE6_P12_AND_LOOPED_SPEC.md §2.4).
+ * Uses exact byte offsets verified against sizeof==256 so host compiles cleanly
+ * both before and after include/q4_ipc.h renames reserved[] bytes. */
+static inline void q4_host_state_set_loop_bind_vaddr(q4_state_desc_t *st, uint64_t vaddr) {
+    uint8_t *raw = (uint8_t *)st;
+    __builtin_memcpy(raw + 248, &vaddr, sizeof(vaddr));
+}
+static inline uint64_t q4_host_state_get_loop_bind_vaddr(const q4_state_desc_t *st) {
+    uint64_t v = 0ULL;
+    const uint8_t *raw = (const uint8_t *)st;
+    __builtin_memcpy(&v, raw + 248, sizeof(v));
+    return v;
+}
+static inline void q4_host_cmd_set_loop(q4_cmd_t *cmd, uint8_t loop_mode, uint8_t loop_flags) {
+    uint8_t *raw = (uint8_t *)cmd;
+    raw[247] = loop_mode;
+    raw[248] = loop_flags;
+}
+static inline void q4_host_cmd_get_loop(const q4_cmd_t *cmd, uint8_t *out_mode, uint8_t *out_flags) {
+    const uint8_t *raw = (const uint8_t *)cmd;
+    if (out_mode)  *out_mode  = raw[247];
+    if (out_flags) *out_flags = raw[248];
+}
+static inline void q4_host_prof_set_loop(q4_prof_t *p, uint32_t passes_total, uint32_t exits_p1, uint32_t exits_p2) {
+    uint8_t *raw = (uint8_t *)p;
+    uint32_t packed = ((exits_p1 & 0xFFFFu) << 16) | (exits_p2 & 0xFFFFu);
+    __builtin_memcpy(raw + 224, &passes_total, sizeof(passes_total));
+    __builtin_memcpy(raw + 228, &packed, sizeof(packed));
+}
+static inline void q4_host_prof_get_loop(const q4_prof_t *p, uint32_t *out_passes,
+                                         uint32_t *out_p1, uint32_t *out_p2) {
+    const uint8_t *raw = (const uint8_t *)p;
+    uint32_t passes = 0u, packed = 0u;
+    __builtin_memcpy(&passes, raw + 224, sizeof(passes));
+    __builtin_memcpy(&packed, raw + 228, sizeof(packed));
+    if (out_passes) *out_passes = passes;
+    if (out_p1)     *out_p1     = (packed >> 16) & 0xFFFFu;
+    if (out_p2)     *out_p2     = packed & 0xFFFFu;
+}
+
+typedef struct q4_loop_slab_layout {
+    uint64_t bind_off;
+    uint64_t q4lp_off;
+    uint64_t q4lp_alloc_bytes;
+    uint64_t snap_s_off;
+    uint64_t snap_conv_off;
+    uint64_t total_bytes;
+} q4_loop_slab_layout_t;
+
+const char *q4_loop_mode_to_str(q4_loop_mode_t m);
+bool        q4_loop_mode_from_str(const char *s, q4_loop_mode_t *out);
+int         q4_host_p12_validate_blob(const uint8_t *blob, size_t blob_bytes,
+                                      uint32_t expected_rows, uint32_t expected_cols);
+int         q4_loop_validate_header(const q4_loop_header_t *hdr, uint64_t file_bytes);
+void        q4_loop_compute_slab_layout(uint64_t q4lp_file_bytes, q4_loop_slab_layout_t *out);
 
 /* ---- Enums ---- */
 typedef enum q4_think_effort {
@@ -80,6 +284,12 @@ typedef enum q4_spec_mode {
     Q4_SPEC_AUTO    = 3,
     Q4_SPEC_NGRAM   = 4   /* #204: lossless greedy prompt/output suffix n-gram self-speculation */
 } q4_spec_mode_t;
+
+/* #407: Zero-training DSpark (arXiv:2607.05147 §3.2 + App. A) MoE-aware causal verify scheduler */
+typedef enum q4_spec_schedule {
+    Q4_SPEC_SCHED_OFF    = 0,
+    Q4_SPEC_SCHED_DSPARK = 1
+} q4_spec_schedule_t;
 
 typedef enum q4_tier2_mode {
     Q4_T2_HYBRID_CPU = 0, /* In-place Oryon 6T [2..7] NEON vdotq_s32 (1x DRAM!) */
@@ -148,6 +358,9 @@ bool     q4_spec_reject_sample(const float *p_target_probs,
 /* AArch64 NEON kernels (src/engram_neon.S, C fallback on non-arm64) */
 void     q4_bf16_to_fp32(const uint16_t *src, float *dst, size_t n);
 void     q4_bf16_to_fp16(const uint16_t *src, uint16_t *dst, size_t n);
+void     q4_engram_i8_row_to_fp32_neon(const int8_t *q128, uint16_t scale_f16, float *dst_f32);
+void     q4_engram_q4_lloyd_row_to_fp32_neon(const uint8_t *q64, uint16_t scale_f16,
+                                             const float *lut16, float *dst_f32);
 int32_t  q4_fp32_argmax_simd(const float *src, size_t n);
 
 /* ============================================================================
@@ -167,13 +380,188 @@ typedef struct q4_utf8_stream {
 } q4_utf8_stream_t;
 
 typedef struct q4_think_stream {
-    bool    in_think;
-    bool    seen_close;
-    int32_t tok_think_open;
-    int32_t tok_think_close;
+    bool     in_think;
+    bool     seen_close;
+    int32_t  tok_think_open;
+    int32_t  tok_think_close;
+    int32_t  tok_tool_open;
+    int32_t  tok_tool_close;
+    uint32_t tok_seen;
+    bool     emit_tool_tags;
     q4_utf8_stream_t utf8_think;
     q4_utf8_stream_t utf8_content;
 } q4_think_stream_t;
+
+/* ---- Extended v47 Multimodal & Native Tool-Calling Chat Encoder API ---- */
+typedef enum q4_part_kind {
+    Q4_PART_TEXT  = 0,
+    Q4_PART_IMAGE = 1,
+    Q4_PART_VIDEO = 2
+} q4_part_kind_t;
+
+typedef struct q4_content_part {
+    q4_part_kind_t kind;
+    const char    *text;       /* Q4_PART_TEXT: UTF-8 string (allow_special = false) */
+    uint32_t       media_idx;  /* Q4_PART_IMAGE/VIDEO: index into image/video metadata array */
+} q4_content_part_t;
+
+typedef struct q4_tool_call_msg {
+    const char *id;             /* Optional opaque call id ("call_1"), used for tool reordering */
+    const char *name;           /* Function name */
+    const char *arguments_json; /* JSON string (object or array-of-objects), NULL/"" -> empty */
+} q4_tool_call_msg_t;
+
+typedef struct q4_chat_msg_ex {
+    const char               *role;              /* "system"|"developer"|"user"|"assistant"|"tool" */
+    const char               *content;           /* Flat UTF-8 text (used when n_parts == 0) */
+    const q4_content_part_t  *parts;             /* Optional structured multimodal content parts */
+    size_t                    n_parts;
+    const char               *reasoning_content; /* Optional assistant reasoning */
+    const q4_tool_call_msg_t *tool_calls;        /* Optional historical assistant tool_calls */
+    size_t                    n_tool_calls;
+    const char               *tool_call_id;      /* Optional association id for role=="tool" */
+} q4_chat_msg_ex_t;
+
+typedef struct q4_tool_def {
+    const char *raw_schema_json; /* Normalized {"type": "function", "function": {...}} JSON string */
+    const char *name;            /* Function name (parsed for schema lookup & tool_choice) */
+} q4_tool_def_t;
+
+typedef enum q4_tool_choice_kind {
+    Q4_TOOL_CHOICE_AUTO     = 0, /* Default: model decides */
+    Q4_TOOL_CHOICE_NONE     = 1, /* Omit # Tools block from prompt */
+    Q4_TOOL_CHOICE_REQUIRED = 2, /* Model must emit >=1 tool call */
+    Q4_TOOL_CHOICE_FUNCTION = 3  /* Force specific function name */
+} q4_tool_choice_kind_t;
+
+typedef struct q4_vis_expand_desc {
+    bool          is_video;
+    uint32_t      grid_t;          /* 1 for still image; nt >= 1 for video */
+    uint32_t      frame_seqlen;    /* ny * nx merged tokens per frame-pair */
+    const double *timestamps;      /* Video only: length grid_t (seconds, midpoint anchor) */
+} q4_vis_expand_desc_t;
+
+typedef struct q4_chat_encode_opts {
+    bool                        has_enable_thinking;
+    bool                        enable_thinking;
+    bool                        has_reasoning_effort;
+    q4_think_effort_t           reasoning_effort;     /* Resolved via THINKING_MAPPING */
+    bool                        preserve_thinking;    /* Default: true */
+    bool                        add_generation_prompt;/* Default: true */
+    bool                        reorder_tool_results; /* Default: true */
+    const q4_tool_def_t        *tools;
+    size_t                      n_tools;
+    q4_tool_choice_kind_t       tool_choice;
+    const char                 *forced_tool_name;     /* Valid iff tool_choice == Q4_TOOL_CHOICE_FUNCTION */
+    const q4_vis_expand_desc_t *images;               /* Indexed by part.media_idx for Q4_PART_IMAGE */
+    size_t                      n_images;
+    const q4_vis_expand_desc_t *videos;               /* Indexed by part.media_idx for Q4_PART_VIDEO */
+    size_t                      n_videos;
+} q4_chat_encode_opts_t;
+
+void    q4_chat_encode_opts_default(q4_chat_encode_opts_t *opts);
+int     q4_resolve_thinking_controls(bool has_en, bool en,
+                                     bool has_ef, q4_think_effort_t ef,
+                                     q4_think_effort_t default_ef,
+                                     q4_think_effort_t *out_ef);
+int     q4_tok_reorder_tool_messages(q4_chat_msg_ex_t *msgs, size_t n_msgs);
+int32_t q4_tok_encode_chat_ex(const q4_tokenizer_t *tok,
+                              const q4_chat_msg_ex_t *msgs, size_t n_msgs,
+                              const q4_chat_encode_opts_t *opts,
+                              int32_t **out_ids);
+
+/* ---- Native Qwen4 Tool-Call Detector & Schema/JSON Helpers (src/tool_call.c) ---- */
+typedef enum q4_jschema_type {
+    Q4_JS_UNKNOWN = 0,
+    Q4_JS_STRING  = 1,
+    Q4_JS_INTEGER = 2,
+    Q4_JS_NUMBER  = 3,
+    Q4_JS_BOOLEAN = 4,
+    Q4_JS_OBJECT  = 5,
+    Q4_JS_ARRAY   = 6,
+    Q4_JS_NULL    = 7
+} q4_jschema_type_t;
+
+typedef struct q4_tool_call_item {
+    uint32_t tool_index;     /* 0-based sequential index across this response */
+    char    *name;           /* Heap-owned function name */
+    char    *arguments_json; /* Heap-owned canonical UTF-8 JSON object string */
+} q4_tool_call_item_t;
+
+typedef enum q4_tool_evt_kind {
+    Q4_TEVT_NORMAL_TEXT = 0, /* Safe normal assistant content text */
+    Q4_TEVT_CALL_OPEN   = 1, /* Function resolved; text holds initial "{" (or full args if buffered) */
+    Q4_TEVT_ARGS_DELTA  = 2, /* Incremental JSON fragment for arguments of call_index */
+    Q4_TEVT_CALL_DONE   = 3  /* Call call_index finished (recorded in detector calls[]) */
+} q4_tool_evt_kind_t;
+
+typedef struct q4_tool_evt {
+    q4_tool_evt_kind_t kind;
+    uint32_t           call_index;
+    const char        *name;
+    const char        *text;
+    size_t             text_len;
+} q4_tool_evt_t;
+
+typedef void (*q4_tool_evt_cb_t)(void *user, const q4_tool_evt_t *evt);
+
+typedef struct q4_tool_detector_cfg {
+    const q4_tool_def_t *tools;
+    size_t               n_tools;
+    bool                 stream_args;         /* true = incremental string-arg SSE; false = call-atomic */
+    bool                 token_id_anchored;   /* true = live 248058/248059; false = text-only parity */
+    bool                 parallel_tool_calls; /* default true; false = stop after 1st completed call */
+    int32_t              tok_tool_open;       /* default Q4_TOK_TOOL_CALL_START (248058) */
+    int32_t              tok_tool_close;      /* default Q4_TOK_TOOL_CALL_END (248059) */
+    q4_tool_evt_cb_t     on_evt;
+    void                *on_evt_user;
+} q4_tool_detector_cfg_t;
+
+typedef struct q4_tool_detector q4_tool_detector_t;
+
+void                 q4_tool_detector_cfg_default(q4_tool_detector_cfg_t *cfg);
+q4_tool_detector_t  *q4_tool_detector_create(const q4_tool_detector_cfg_t *cfg);
+void                 q4_tool_detector_destroy(q4_tool_detector_t *det);
+void                 q4_tool_detector_seed_prefill(q4_tool_detector_t *det,
+                                                   const char *forced_tool_name);
+bool                 q4_tool_detector_push_token(q4_tool_detector_t *det,
+                                                 int32_t token_id,
+                                                 int stream_kind,
+                                                 const char *utf8,
+                                                 size_t utf8_len);
+void                 q4_tool_detector_push_text(q4_tool_detector_t *det,
+                                                const char *chunk,
+                                                size_t chunk_len);
+void                 q4_tool_detector_finish(q4_tool_detector_t *det,
+                                             bool truncated_by_length);
+int                  q4_tool_detector_parse_full(const q4_tool_def_t *tools,
+                                                 size_t n_tools,
+                                                 const char *text,
+                                                 size_t text_len,
+                                                 char **out_normal_text,
+                                                 q4_tool_call_item_t **out_calls,
+                                                 size_t *out_n_calls);
+size_t               q4_tool_detector_call_count(const q4_tool_detector_t *det);
+const q4_tool_call_item_t *q4_tool_detector_call(const q4_tool_detector_t *det, size_t idx);
+const char          *q4_tool_detector_normal_text(const q4_tool_detector_t *det, size_t *out_len);
+bool                 q4_tool_detector_incomplete(const q4_tool_detector_t *det);
+bool                 q4_tool_detector_stopped_parallel(const q4_tool_detector_t *det);
+void                 q4_tool_calls_free(q4_tool_call_item_t *calls, size_t n_calls);
+
+int                  q4_tools_parse_json_array(const char *json, size_t len,
+                                               q4_tool_def_t **out_tools, size_t *out_n_tools);
+int                  q4_tools_load_json_file(const char *path,
+                                             q4_tool_def_t **out_tools, size_t *out_n_tools);
+void                 q4_tools_free(q4_tool_def_t *tools, size_t n_tools);
+char                *q4_tool_normalize_schema_json(const char *raw_json, size_t raw_len,
+                                                   char **out_name);
+char                *q4_tool_format_call_xml_body(const char *name,
+                                                  const char *arguments_json,
+                                                  size_t *out_len);
+char                *q4_json_quote_utf8(const char *s, size_t len, size_t *out_len);
+bool                 q4_tool_choice_parse_cli(const char *s,
+                                              q4_tool_choice_kind_t *out_kind,
+                                              const char **out_fn_name);
 
 q4_tokenizer_t *q4_tok_load(const char *path);
 q4_tokenizer_t *q4_tok_create_dummy(uint32_t vocab_size);
@@ -244,6 +632,7 @@ typedef struct q4_engram_stats {
     uint32_t num_threads;
     double   scratch_ram_mb;   /* tiny per-thread aligned scratch (< 0.25 MB) */
     double   cache_ram_mb;     /* 0.0 when --engram-cache-mb 0 (default strict 0-RAM) */
+    uint64_t page_dedup_saved; /* #442: 4 KiB Q4E2 preads saved by offset-sorted page dedup */
 } q4_engram_stats_t;
 
 /* Canonical default Qwen4 PLE primes & offsets (from QWEN4_MATH_SPEC.md §4.1) */
@@ -289,7 +678,19 @@ int              q4_engram_prefetch_async(q4_engram_ctx_t *ctx,
                                           size_t n_tok,
                                           float *out_fp32,
                                           uint8_t *out_raw);
+/* #401 Wave-4 §4.2: worker-capped async prefetch (max_workers=2 pins Q4E2 background I/O
+ * to Oryon [0..1] while leaving [2..7] idle) + exact work/wait timing for eng_ovl_saved_ms! */
+int              q4_engram_prefetch_async_ex(q4_engram_ctx_t *ctx,
+                                             const int32_t *hist_tokens,
+                                             size_t hist_len,
+                                             size_t start_idx,
+                                             size_t n_tok,
+                                             float *out_fp32,
+                                             uint8_t *out_raw,
+                                             uint32_t max_workers);
 int              q4_engram_wait(q4_engram_ctx_t *ctx, int job_id);
+int              q4_engram_wait_ex(q4_engram_ctx_t *ctx, int job_id,
+                                   uint64_t *out_work_ns, uint64_t *out_wait_ns);
 
 int              q4_engram_read_rows_sync(q4_engram_ctx_t *ctx,
                                           const uint64_t *row_ids,
@@ -305,7 +706,8 @@ int              q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
 
 void             q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out);
 void             q4_engram_reset_turn_stats(q4_engram_ctx_t *ctx);
-/* #281: 4 KiB mid-file O_DIRECT vs buffered memcmp self-test (1=O_DIRECT ok, 0=buffered fallback, -1=err/mismatch) */
+/* #281/#456: max(4096, pagesize) mid-file O_DIRECT vs buffered memcmp self-test */
+bool             q4_odirect_verify_fd(const char *path, int od_fd);
 int              q4_engram_verify_odirect_file(const char *path);
 
 void             q4_engram_set_hash_params(q4_engram_ctx_t *ctx,
@@ -436,6 +838,7 @@ void     q4_ecache_bind_shared_table(q4_expert_cache_t *ec,
 /* Path 3 (#62/#64): bind expert descriptors + shared IO_SCRATCH cpu_x_moe / cpu_y_out
  * buffers for in-place 6T [2..7] ARM64 NEON vdotq_s32 Tier-2 evaluation via host_offload_bitmap. */
 void     q4_ecache_set_tier2_mode(q4_expert_cache_t *ec, q4_tier2_mode_t mode);
+void     q4_ecache_set_tier2_max_threads(q4_expert_cache_t *ec, uint32_t max_threads);
 void     q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable);
 /* #281: O(1) multiplicative decayed frequency (H=8) & prefill (K>=32) cold-admission */
 void     q4_ecache_set_prefill_cold_admit(q4_expert_cache_t *ec, bool enable);
@@ -484,6 +887,8 @@ typedef struct q4_tier2_stats {
 
 q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads);
 void               q4_tier2_destroy(q4_tier2_engine_t *eng);
+void               q4_tier2_set_active_threads(q4_tier2_engine_t *eng, uint32_t max_threads);
+uint32_t           q4_tier2_get_active_threads(const q4_tier2_engine_t *eng);
 bool               q4_tier2_supports_expert(const q4_expert_desc_t *ed, uint32_t inter_dim);
 void               q4_tier2_get_stats(const q4_tier2_engine_t *eng, q4_tier2_stats_t *out);
 void               q4_tier2_reset_stats(q4_tier2_engine_t *eng);
@@ -569,6 +974,12 @@ int      q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
 void     q4_ecache_get_stats(const q4_expert_cache_t *ec, q4_expert_cache_stats_t *out);
 void     q4_ecache_reset_turn_stats(q4_expert_cache_t *ec);
 uint32_t q4_ecache_total_slots(const q4_expert_cache_t *ec);
+/* #417: Total slots exposed in Q4_RGN_EXP_SLOT_TABLE (t1_total + t2_dma40_slots when dma40 active) */
+uint32_t q4_ecache_shared_slot_count(const q4_expert_cache_t *ec);
+/* #417: True iff T1+T2 capacity holds 100% of num_experts_total across all size classes */
+bool     q4_ecache_can_fit_all(const q4_expert_cache_t *ec);
+/* #417: Auto-preload & pin 100% of experts across T1+T2 dma40 when full-fit (no-op on partial-fit) */
+int      q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec);
 double   q4_ecache_zero_miss_tps(uint64_t gen_tokens, double decode_s, uint64_t miss_wait_ns);
 
 /* ============================================================================
@@ -638,6 +1049,9 @@ typedef struct q4_prefix_state {
     int32_t  ngram_window[3];     /* [t_{n-3}, t_{n-2}, t_{n-1}], -1 if OOB */
     bool     has_rng;             /* B11: true if sampler xoshiro256** state persisted */
     uint64_t rng_state[4];        /* B11: snapshot of q4_rng_t.s[0..3] */
+    uint8_t  moe_top_k;           /* #379 Pillar 1: 0 => legacy 8, else 1..16 */
+    uint8_t  moe_k_train;         /* #379 Pillar 1: 0 => legacy 8, else 1..16 */
+    uint8_t  moe_norm_cal;        /* #379 Pillar 1: Q4_MOE_CAL_OFF (0) | TOKEN_ALPHA (1) */
     uint64_t kv_bytes;
     uint64_t gdn_s_bytes;
     uint64_t gdn_conv_bytes;
@@ -672,10 +1086,27 @@ uint32_t q4_prefix_collect_anchors(const int32_t *tokens, uint32_t n_tok,
                                    bool include_full_end,
                                    uint32_t *out_lens, uint8_t *out_kinds,
                                    uint32_t max_anchors);
+/* #432 (nefon PR #8): true if any token is <|image_pad|> (248056) or <|video_pad|> (248057) */
+bool     q4_prefix_tokens_have_visual_pad(const int32_t *tokens, uint32_t n_tokens);
 
 q4_prefix_cache_t *q4_prefix_cache_open(const char *dir_path,
                                         const uint8_t model_fp_sha256[32],
                                         uint32_t max_entries);
+q4_prefix_cache_t *q4_prefix_cache_open_ex(const char *dir_path,
+                                           const uint8_t model_fp_sha256[32],
+                                           uint32_t max_entries,
+                                           uint8_t moe_top_k,
+                                           uint8_t moe_k_train,
+                                           uint8_t moe_norm_cal);
+void               q4_prefix_cache_set_moe_routing(q4_prefix_cache_t *pc,
+                                                   uint8_t moe_top_k,
+                                                   uint8_t moe_k_train,
+                                                   uint8_t moe_norm_cal);
+void               q4_prefix_apply_moe_fp(const uint8_t base_fp_in[256],
+                                          uint8_t moe_top_k,
+                                          uint8_t moe_k_train,
+                                          uint8_t moe_norm_cal,
+                                          uint8_t out_sha256[32]);
 void               q4_prefix_cache_close(q4_prefix_cache_t *pc);
 
 int  q4_prefix_cache_save(q4_prefix_cache_t *pc,
@@ -746,6 +1177,7 @@ typedef struct q4_engine_config {
     uint32_t    shortlist_k;      /* Draft W1_SIGN rerank K in [256..4096] (def: 512, #250) */
     q4_tier2_mode_t tier2_mode;   /* Q4_T2_HYBRID_CPU on TILE32, auto Q4_T2_DMA40 on TRELLIS32 (#245) */
     bool        tier2_mode_explicit; /* #245: true when caller explicitly set --tier2-mode */
+    bool        dma40_wb;         /* #401 GATE-UMA-0 opt-in: DELAYED_EXTENDED=18 WB|R (def: false!) */
     uint32_t    gpu_t2_share;     /* #196: % of Tier-2 jobs sent to Adreno in trio mode (default 35) */
     bool        no_dmabuf_sync;   /* #62 A/B flag: skip DMA_BUF_IOCTL_SYNC (coherent SM8850) */
     /* Stage-3b/v3.6 lossless cache & power controls (#72/#83/#281) */
@@ -761,6 +1193,17 @@ typedef struct q4_engine_config {
     uint32_t    fastrpc_qos_mode; /* Q4_FASTRPC_QOS_* (default POLL=3, -40% RTT!) */
     uint32_t    fastrpc_qos_us;   /* poll latency us (default 1000, hard cap <= 5000, NG-HW-16!) */
     bool        diag_noplewait;   /* #150/#154: opt-in A/B diagnostic bypassing Engram UFS wait */
+    /* #379 Wave-3 Pillar 1 (sglang#57122 / Watch Your Norms Eq. 4) */
+    uint8_t     moe_top_k;               /* 0 = model default (8); 1..16 = active test-time r */
+    uint8_t     moe_norm_cal;            /* Q4_MOE_CAL_OFF (0) | Q4_MOE_CAL_TOKEN_ALPHA (1) */
+    bool        moe_norm_cal_explicit;   /* true iff caller explicitly passed --moe-norm-cal */
+    bool        allow_ufs_top_k_expand;  /* escape hatch allowing r>8 when experts spill to UFS */
+    /* Wave-6 Part 2: optional Q4LP zero-LoRA adaptive recurrent-depth sidecar */
+    const char *loop_path;               /* NULL = disabled (0 B RAM overhead) */
+    q4_loop_mode_t loop_mode;            /* default AUTO when loop_path given, else OFF */
+    bool        loop_mode_explicit;      /* true iff caller explicitly passed --loop-mode */
+    float       loop_tau1;               /* 0.0f = use .q4lp header tau_p1 (2.536153f) */
+    float       loop_tau2;               /* 0.0f = use .q4lp header tau_p2 (2.607781f) */
     bool        verbose;
 } q4_engine_config_t;
 
@@ -806,6 +1249,13 @@ typedef struct q4_hw_info {
     uint32_t n_experts;
     uint32_t n_expert_used;
     uint32_t max_expert_bytes;
+    uint8_t  moe_top_k;           /* #432: resolved active MoE top-k r (1..16) */
+    uint8_t  moe_norm_cal;        /* #432: resolved Q4_MOE_CAL_OFF | TOKEN_ALPHA */
+    /* Wave-6: HVX_P12_BF16 dense packing & optional Q4LP loop sidecar telemetry */
+    bool     has_p12_dense;
+    uint32_t p12_tensor_count;
+    bool     has_loop;
+    uint64_t loop_bytes;
 } q4_hw_info_t;
 
 typedef struct q4_turn_timings {
@@ -850,12 +1300,34 @@ typedef struct q4_turn_timings {
     char     kv_fmt[12];
     uint64_t dsp_pcycles;
     uint64_t dsp_miss_wait_pcycles;
+    /* #407: DSpark causal prefix truncation telemetry */
+    double   dspark_avg_k;
+    uint64_t dspark_trimmed;
+    uint64_t dspark_steps;
+    /* #432: v48 telemetry (lossless SAM DFlash2 skip, AdaptiveSpecController backoff, MoE routing) */
+    uint64_t sam_df2_skips;
+    uint64_t dspark_backoff_triggers;
+    uint64_t dspark_backoff_steps;
+    uint8_t  moe_top_k;
+    uint8_t  moe_norm_cal;
+    /* Wave-6: Q4LP recurrent-depth telemetry */
+    char     loop_mode[8];
+    double   loop_mean_t;
+    double   loop_p1_pct;
+    uint64_t loop_passes_total;
+    uint64_t loop_tokens_total;
 } q4_turn_timings_t;
 
 void         q4_install_signal_handlers(void);
 bool         q4_signal_stop_requested(void);
 void         q4_engine_config_default(q4_engine_config_t *cfg);
 uint64_t     q4_compute_safe_ram_budget(uint32_t requested_mb, uint64_t mem_total_b, uint64_t mem_avail_b);
+/* #379 Pillar 1 helpers: resolve effective (r, k_train, cal) & UFS-offload safety guard */
+int          q4_moe_resolve_routing(uint8_t req_top_k, uint8_t req_cal, bool cal_explicit,
+                                    uint32_t model_k_train,
+                                    uint8_t *out_r, uint8_t *out_k_train, uint8_t *out_cal);
+bool         q4_moe_ufs_guard_allows(uint8_t eff_top_k, uint64_t ram_expert_slots,
+                                     uint64_t total_model_experts, bool allow_ufs_expand);
 
 q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg);
 void         q4_engine_close(q4_engine_t *eng);
@@ -865,6 +1337,7 @@ q4_tokenizer_t      *q4_engine_tokenizer(q4_engine_t *eng);
 q4_expert_cache_t   *q4_engine_ecache(q4_engine_t *eng);
 q4_engram_ctx_t     *q4_engine_engram(q4_engine_t *eng);
 q4_prefix_cache_t   *q4_engine_prefix_cache(q4_engine_t *eng);
+bool                 q4_engine_is_verbose(const q4_engine_t *eng);
 
 /* Tandem idle DCVS_v3 power-vote control (#72/#83): 0=idle (~0.22W), 1=MAX turbo */
 int                  q4_engine_set_power_mode(q4_engine_t *eng, uint32_t mode);
@@ -872,6 +1345,22 @@ uint32_t             q4_engine_get_power_mode(const q4_engine_t *eng);
 uint64_t             q4_engine_power_transitions(const q4_engine_t *eng);
 void                 q4_engine_touch_activity(q4_engine_t *eng);
 bool                 q4_engine_check_idle_power(q4_engine_t *eng, uint32_t idle_ms);
+
+/* Android PowerManager thermal status shedding (ONLY >= 2 MODERATE, never LIGHT=1) */
+void                 q4_engine_set_thermal_status(q4_engine_t *eng, int android_thermal_status);
+int                  q4_engine_get_thermal_status(const q4_engine_t *eng);
+uint32_t             q4_engine_get_thermal_cpu_cap(const q4_engine_t *eng);
+
+/* Wave-6: optional Q4LP zero-LoRA loop sidecar runtime controls & turn counters */
+bool                 q4_engine_has_loop(const q4_engine_t *eng);
+q4_loop_mode_t       q4_engine_get_loop_mode(const q4_engine_t *eng);
+int                  q4_engine_set_loop_mode(q4_engine_t *eng, q4_loop_mode_t mode);
+void                 q4_engine_reset_loop_turn_stats(q4_engine_t *eng);
+void                 q4_engine_get_loop_turn_stats(const q4_engine_t *eng,
+                                                   uint64_t *out_passes,
+                                                   uint64_t *out_p1,
+                                                   uint64_t *out_p2,
+                                                   uint64_t *out_tokens);
 
 /* Whole-state snapshot export/import for prefix caching (0-byte-diff exact!) */
 int                  q4_engine_export_state(q4_engine_t *eng,
@@ -966,6 +1455,70 @@ void         q4_engine_set_vision_ctx(q4_engine_t *eng,
 void         q4_engine_clear_vision_ctx(q4_engine_t *eng);
 const char  *q4_engine_vision_path(const q4_engine_t *eng);
 void         q4_engine_vision_opts(const q4_engine_t *eng, q4_vis_encode_opts_t *out);
+
+/* #383 Wave-3 Step 4 (Pillar 5 B4): Hexagon v81 Mode D INT8 Deep-HMX 27L ViT
+ * (Q4_OP_VISION_VIT_ENCODE=24, transient Q4_RGN_VISION_WEIGHTS=15 -> 0 B text-only RAM!) */
+typedef struct q4_vis_npu_transport {
+    void *ctx;
+    int  (*map_vision)(void *ctx, const char *q4v_path, uint64_t file_bytes,
+                       const float *patches, size_t patches_bytes,
+                       size_t out_emb_bytes,
+                       uint32_t *out_rgn_id, uint64_t *out_weights_va,
+                       uint64_t *out_patches_va, uint64_t *out_emb_va);
+    int  (*submit_vit)(void *ctx, const q4_cmd_t *cmd, float *out_emb,
+                       size_t out_emb_bytes, q4_cpl_t *out_cpl);
+    void (*unmap_vision)(void *ctx);
+    /* v47: optional per-chunk patch upload (single-map multi-chunk video on NPU!) */
+    int  (*load_patches)(void *ctx, const float *patches, size_t patches_bytes);
+} q4_vis_npu_transport_t;
+
+bool         q4_vis_should_try_npu(q4_vis_backend_t backend, bool dsp_available,
+                                   uint32_t q4v_default_dtype);
+bool         q4_vis_status_allows_cpu_fallback(int32_t dsp_status);
+int          q4_vis_build_npu_cmd(uint64_t seq, uint32_t n_patches, uint32_t pw, uint32_t ph,
+                                  uint32_t enc_flags, uint64_t file_bytes,
+                                  uint64_t patches_dsp_va, uint64_t out_emb_dsp_va,
+                                  uint64_t weights_dsp_va, uint32_t weights_region_id,
+                                  bool ref_c_kernels, q4_cmd_t *out_cmd);
+int          q4_vis_encode_rgb_with_transport(const char *q4v_path,
+                                              const uint8_t *rgb, uint32_t w, uint32_t h,
+                                              const q4_vis_encode_opts_t *opts,
+                                              const q4_vis_npu_transport_t *transport,
+                                              q4_vis_emb_t *out);
+int          q4_vis_encode_video_frames_with_transport(const char *q4v_path,
+                                                       const q4_vis_image_t *frames,
+                                                       uint32_t n_frames,
+                                                       const q4_vis_encode_opts_t *opts,
+                                                       const q4_vis_npu_transport_t *transport,
+                                                       q4_vis_emb_t *out);
+int          q4_engine_encode_vision_rgb(q4_engine_t *eng, const char *q4v_path,
+                                         const uint8_t *rgb, uint32_t w, uint32_t h,
+                                         const q4_vis_encode_opts_t *opts, q4_vis_emb_t *out);
+int          q4_engine_encode_vision_file(q4_engine_t *eng, const char *q4v_path,
+                                          const char *img_path,
+                                          const q4_vis_encode_opts_t *opts, q4_vis_emb_t *out);
+int          q4_engine_encode_video_frames(q4_engine_t *eng, const char *q4v_path,
+                                           const q4_vis_image_t *frames, uint32_t n_frames,
+                                           const q4_vis_encode_opts_t *opts, q4_vis_emb_t *out);
+
+/* #401 Wave-4 §4.2: Disjoint-bus 2T Q4E2 Engram prefetch overlap (ViT || Prompt, double-buffered
+ * eng_buf[2] multi-chunk prefill, and K=1 rolling >120 us RTT guard) */
+bool         q4_ple_k1_should_overlap(double rolling_ple_wait_us);
+int          q4_vis_predict_image_tokens(const char *q4v_path, uint32_t img_w, uint32_t img_h,
+                                         const q4_vis_encode_opts_t *opts, uint32_t *out_n_tokens);
+int          q4_vis_predict_video_tokens(const char *q4v_path, uint32_t n_frames,
+                                         uint32_t img_w, uint32_t img_h,
+                                         const q4_vis_encode_opts_t *opts,
+                                         uint32_t *out_nt, uint32_t *out_ny, uint32_t *out_nx);
+int          q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prompt_ids,
+                                           uint32_t n_prompt, uint32_t max_workers);
+int          q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
+                                          size_t hist_len, uint32_t start_pos,
+                                          uint32_t n_tok, uint32_t max_workers);
+void         q4_engine_ple_prefetch_clear(q4_engine_t *eng);
+double       q4_engine_ple_ovl_saved_ms(const q4_engine_t *eng);
+uint64_t     q4_engine_ple_ovl_hits(const q4_engine_t *eng);
+
 void         q4_engine_set_layer_slice(q4_engine_t *eng, uint32_t layer_slice);
 uint32_t     q4_engine_prefill_chunk(const q4_engine_t *eng);
 
@@ -1024,12 +1577,24 @@ typedef struct q4_gen_params {
     float              draft_temp_scale;     /* #351: draft temp multiplier (def 1.0; <1 sharper q(x)^gamma, 0=greedy draft) */
     bool               draft_temp_scale_set; /* true when draft_temp_scale was explicitly set (allows 0.0 = greedy draft) */
     float              draft_reach_min;      /* #364: DFlash2 cumulative-reach cutoff [0.0..0.95] (def 0.0 = off) */
-    /* #260: optional encoded image spans matching <|image_pad|> runs in prompt_ids (NULL on text-only) */
+    q4_spec_schedule_t spec_schedule;        /* #407: DSpark MoE-aware causal verify truncation (def: off) */
+    /* #260 / v47: optional encoded image/video spans matching pad runs in prompt_ids */
     const q4_vis_span_t *vis_spans;
     uint32_t             n_vis_spans;
+    /* v47: optional forced token prefix emitted right after </think> for tool_choice required/function */
+    const int32_t       *forced_post_think_ids;
+    uint32_t             n_forced_post_think;
+    /* #432 (radbrad86 7afbfa4c): skip neural DFlash2 when SAM suffix match >= 8 (def ON for auto/ngram-first) */
+    bool                 sam_skip_df2;
+    bool                 sam_skip_df2_explicit;
+    /* Wave-6: optional per-request Q4LP loop mode override */
+    q4_loop_mode_t       loop_mode;
+    bool                 loop_mode_set;
 } q4_gen_params_t;
 
 void q4_gen_params_default(q4_gen_params_t *p);
+const char *q4_spec_schedule_to_str(q4_spec_schedule_t s);
+bool        q4_spec_schedule_from_str(const char *s, q4_spec_schedule_t *out);
 void q4_spec_make_draft_sample(const q4_sample_params_t *target,
                                float draft_temp_scale,
                                bool scale_set,
@@ -1094,6 +1659,42 @@ uint32_t  q4_sam_draft(const q4_sam_t *sam, const int32_t *hist, size_t hist_len
                        uint32_t max_draft, uint32_t min_n, int32_t *out_drafts);
 uint32_t  q4_sam_last_match_len(const q4_sam_t *sam);
 
+/* #432 (strata#9255): exact commit clamp guaranteeing n_keep never exceeds emitted tokens */
+uint32_t q4_spec_safe_commit_n_keep(uint32_t accepted,
+                                    uint32_t emitted_drafts,
+                                    uint32_t verify_k);
+
+/* #432 (radbrad86 7afbfa4c): lossless suffix copy-ahead (>= 8 tok) DFlash2 skip */
+#define Q4_SAM_SKIP_DF2_MIN_LEN 8u
+uint32_t q4_sam_try_skip_dflash2(const q4_sam_t *sam,
+                                 const int32_t *hist, size_t hist_len,
+                                 uint32_t max_draft, uint32_t min_match_len,
+                                 int32_t *out_drafts);
+
+/* #432 (nefon PR #9): AdaptiveSpecController hysteresis guard for DFlash2 + DSpark.
+ * After 3 consecutive 0-accept steps at K > 1, caps draft depth to M=1 (K=2) for 8 steps. */
+#define Q4_ADAPT_SPEC_ZERO_STREAK_TRIG 3u
+#define Q4_ADAPT_SPEC_BACKOFF_STEPS    8u
+
+typedef struct q4_adapt_spec_ctrl {
+    uint32_t consec_zero_accept;
+    uint32_t backoff_rem;
+    uint64_t backoff_triggers;
+    uint64_t backoff_steps;
+} q4_adapt_spec_ctrl_t;
+
+void     q4_adapt_spec_reset(q4_adapt_spec_ctrl_t *c);
+uint32_t q4_adapt_spec_cap_draft_n(const q4_adapt_spec_ctrl_t *c, uint32_t req_dn);
+void     q4_adapt_spec_record(q4_adapt_spec_ctrl_t *c, uint32_t actual_dn, uint32_t accepted);
+/* Wave-6 §2.3: Loop-Aware Strict margin draft gating (reach>=0.35, T3<=2/AUTO<=4, <0.65 backoff, <0.45 K=1) */
+void     q4_loop_apply_spec_gate(q4_loop_mode_t loop_mode,
+                                 double ema_accept_rate,
+                                 float base_reach_min,
+                                 uint32_t req_dn,
+                                 q4_adapt_spec_ctrl_t *adapt_ctrl,
+                                 float *out_eff_reach_min,
+                                 uint32_t *out_eff_dn);
+
 /* #245: HybridSpec (arXiv:2611.04055) adaptive draft depth m in {1,2,3,4,6,7} */
 uint32_t  q4_hybridspec_choose_m(double ema_accept_rate, double cache_hit_pct, uint32_t max_m);
 
@@ -1114,11 +1715,31 @@ typedef struct q4_spec_cost {
     uint32_t df_cooldown;         /* remaining steps before re-probing slow DFlash2 */
     uint32_t mtp_cooldown;        /* remaining steps before re-probing slow MTP */
     bool     df_disabled;         /* true if DFlash2 draft_ms alone > 1.8x off_ms */
+    bool     df_need_reprobe;     /* Wave-6 fix: forces fresh probe once df_cooldown hits 0 */
+    bool     mtp_need_reprobe;    /* Wave-6 fix: forces fresh probe once mtp_cooldown hits 0 */
+    /* #407: DSpark per-K (K=1..8) live verify latency EMA (ms) */
+    double   ema_ver_ms_by_k[9];
+    uint32_t n_ver_by_k[9];
 } q4_spec_cost_t;
 
 void      q4_spec_cost_record(q4_spec_cost_t *c, q4_spec_mode_t mode,
                               double draft_ms, double verify_ms,
                               uint32_t n_draft, uint32_t accepted);
+/* #407: Zero-training DSpark (arXiv:2607.05147 §3.2 + App. A) R=1 MoE-aware causal truncation */
+double    q4_dspark_moe_unique_experts(uint32_t k);
+void      q4_dspark_build_cost_curve(const q4_spec_cost_t *cost,
+                                     double cache_hit_pct,
+                                     double *out_t_draft_ms,
+                                     double out_t_verify_ms[9]);
+void      q4_dspark_record_timing(q4_spec_cost_t *cost,
+                                  uint32_t verify_k,
+                                  double draft_ms,
+                                  double verify_ms);
+uint32_t  q4_dspark_causal_prefix_cutoff(const float *conf_probs,
+                                         uint32_t n_draft,
+                                         double t_draft_ms,
+                                         const double t_verify_ms[9],
+                                         bool *out_trimmed);
 void      q4_spec_auto_choose_cost(const q4_hw_info_t *hw,
                                    double cache_hit_pct,
                                    double ema_accept_rate,
@@ -1149,18 +1770,48 @@ typedef struct q4_http_config {
     const char        *model_name;    /* default "qwen4-35b-a3b-iq3xxs" */
     uint32_t           idle_power_ms; /* Tandem idle DCVS release timeout (0 = off, default 15000 in --serve) */
     uint32_t           default_mtp_window; /* #150/#154: 0 = default 4096, >0 overrides */
+    const char        *api_key;       /* #442: optional Bearer token (--api-key); NULL/empty accepts any Bearer */
 } q4_http_config_t;
+
+typedef struct q4_http_live_stats {
+    bool     running;
+    bool     busy;
+    uint16_t port;
+    char     bind_host[128];
+    uint32_t active_requests;
+    uint64_t total_requests;
+} q4_http_live_stats_t;
 
 q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg);
 uint16_t          q4_http_port(const q4_http_server_t *srv);
 int               q4_http_serve_blocking(q4_http_server_t *srv);
 void              q4_http_stop(q4_http_server_t *srv);
 void              q4_http_destroy(q4_http_server_t *srv);
+void              q4_http_get_live_stats(const q4_http_server_t *srv, q4_http_live_stats_t *out);
+int               q4_http_format_telemetry_json(const q4_http_server_t *srv,
+                                                q4_engine_t *eng,
+                                                const char *error_msg,
+                                                char *out, size_t cap);
 
 /* #260: helper exposed for unit-testing OpenAI multimodal content[] JSON extraction */
 int q4_http_extract_image_uris(const char *json_body, size_t json_len,
                                char ***out_uris, size_t *out_count,
                                char **out_concat_text);
+
+/* #509: helper exposed for unit-testing per-request thinking/loop/vision control parsing */
+typedef struct q4_http_chat_controls {
+    q4_think_effort_t think_effort;
+    int32_t           thinking_budget;
+    uint32_t          loop_guard;
+    bool              has_vision_max_pixels;
+    uint32_t          vision_max_pixels;
+    bool              stream;
+    bool              parse_error;
+} q4_http_chat_controls_t;
+
+int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
+                                const q4_http_config_t *hcfg,
+                                q4_http_chat_controls_t *out);
 
 #ifdef __cplusplus
 }

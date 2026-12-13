@@ -54,10 +54,16 @@ typedef struct q4_pc_hdr {
     uint32_t has_rng;               /* B11 (#134): 1 if rng_state[0..3] valid */
     uint32_t rng_pad;
     uint64_t rng_state[4];          /* B11 (#134): xoshiro256** sampler PRNG snapshot */
-    uint8_t  reserved[4096 - 248];
+    uint8_t  moe_top_k;             /* @248 (#379): 0 => legacy 8, else 1..16 */
+    uint8_t  moe_k_train;           /* @249 (#379): 0 => legacy 8, else 1..16 */
+    uint8_t  moe_norm_cal;          /* @250 (#379): Q4_MOE_CAL_OFF (0) | TOKEN_ALPHA (1) */
+    uint8_t  reserved[4096 - 251];
 } q4_pc_hdr_t;
 
 _Static_assert(sizeof(q4_pc_hdr_t) == 4096, "q4_pc_hdr_t must be 4096 bytes");
+_Static_assert(offsetof(q4_pc_hdr_t, moe_top_k) == 248, "q4_pc_hdr_t moe_top_k offset must be 248");
+_Static_assert(offsetof(q4_pc_hdr_t, moe_k_train) == 249, "q4_pc_hdr_t moe_k_train offset must be 249");
+_Static_assert(offsetof(q4_pc_hdr_t, moe_norm_cal) == 250, "q4_pc_hdr_t moe_norm_cal offset must be 250");
 
 typedef struct pc_index_entry {
     char     path[640];
@@ -71,6 +77,9 @@ typedef struct pc_index_entry {
 struct q4_prefix_cache {
     char              dir[512];
     uint8_t           model_fp[32];
+    uint8_t           moe_top_k;
+    uint8_t           moe_k_train;
+    uint8_t           moe_norm_cal;
     uint32_t          max_entries;
     pc_index_entry_t *entries;
     uint32_t          n_entries;
@@ -121,6 +130,16 @@ uint32_t q4_prefix_collect_anchors(const int32_t *tokens, uint32_t n_tok,
         }
     }
     return cnt;
+}
+
+bool q4_prefix_tokens_have_visual_pad(const int32_t *tokens, uint32_t n_tokens) {
+    if (!tokens || n_tokens == 0u) return false;
+    for (uint32_t i = 0u; i < n_tokens; i++) {
+        if (tokens[i] == Q4_VIS_TOK_IMAGE_PAD || tokens[i] == Q4_VIS_TOK_VIDEO_PAD) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void compute_payload_digest(const int32_t *tokens, uint32_t n_tokens,
@@ -232,9 +251,60 @@ static bool has_suffix(const char *s, const char *suf) {
     return ls >= lf && strcmp(s + ls - lf, suf) == 0;
 }
 
-q4_prefix_cache_t *q4_prefix_cache_open(const char *dir_path,
-                                        const uint8_t model_fp_sha256[32],
-                                        uint32_t max_entries) {
+void q4_prefix_apply_moe_fp(const uint8_t base_fp_in[256],
+                            uint8_t moe_top_k,
+                            uint8_t moe_k_train,
+                            uint8_t moe_norm_cal,
+                            uint8_t out_sha256[32]) {
+    if (!base_fp_in || !out_sha256) return;
+    uint8_t r = moe_top_k ? moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+    uint8_t k = moe_k_train ? moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+    uint8_t c = moe_norm_cal;
+    if (r == (uint8_t)Q4_TOP_K_EXPERTS && k == (uint8_t)Q4_TOP_K_EXPERTS && c == Q4_MOE_CAL_OFF) {
+        /* Exact legacy hash for stock (8, 8, off) -> zero on-disk cache invalidation! */
+        q4_sha256(base_fp_in, 256u, out_sha256);
+        return;
+    }
+    uint8_t ext[256u + 16u];
+    memcpy(ext, base_fp_in, 256u);
+    ext[256u + 0u] = 'Q';
+    ext[256u + 1u] = '4';
+    ext[256u + 2u] = 'M';
+    ext[256u + 3u] = 'K';
+    uint32_t vr = (uint32_t)r;
+    uint32_t vk = (uint32_t)k;
+    uint32_t vc = (uint32_t)c;
+    memcpy(ext + 256u + 4u,  &vr, 4u);
+    memcpy(ext + 256u + 8u,  &vk, 4u);
+    memcpy(ext + 256u + 12u, &vc, 4u);
+    q4_sha256(ext, sizeof(ext), out_sha256);
+}
+
+static bool pc_hdr_matches_moe(const q4_pc_hdr_t *h, const q4_prefix_cache_t *pc) {
+    uint8_t hr = h->moe_top_k ? h->moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+    uint8_t hk = h->moe_k_train ? h->moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+    uint8_t hc = h->moe_norm_cal;
+    return (hr == pc->moe_top_k && hk == pc->moe_k_train && hc == pc->moe_norm_cal);
+}
+
+void q4_prefix_cache_set_moe_routing(q4_prefix_cache_t *pc,
+                                     uint8_t moe_top_k,
+                                     uint8_t moe_k_train,
+                                     uint8_t moe_norm_cal) {
+    if (!pc) return;
+    pthread_mutex_lock(&pc->mu);
+    pc->moe_top_k    = moe_top_k ? moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+    pc->moe_k_train  = moe_k_train ? moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+    pc->moe_norm_cal = moe_norm_cal;
+    pthread_mutex_unlock(&pc->mu);
+}
+
+q4_prefix_cache_t *q4_prefix_cache_open_ex(const char *dir_path,
+                                           const uint8_t model_fp_sha256[32],
+                                           uint32_t max_entries,
+                                           uint8_t moe_top_k,
+                                           uint8_t moe_k_train,
+                                           uint8_t moe_norm_cal) {
     if (!dir_path || !dir_path[0]) return NULL;
     if (ensure_dir_recursive(dir_path) != 0) return NULL;
 
@@ -244,6 +314,9 @@ q4_prefix_cache_t *q4_prefix_cache_open(const char *dir_path,
     size_t dl = strlen(pc->dir);
     while (dl > 1 && pc->dir[dl - 1] == '/') pc->dir[--dl] = '\0';
     if (model_fp_sha256) memcpy(pc->model_fp, model_fp_sha256, 32);
+    pc->moe_top_k    = moe_top_k ? moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+    pc->moe_k_train  = moe_k_train ? moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+    pc->moe_norm_cal = moe_norm_cal;
     pc->max_entries = max_entries ? max_entries : 32u;
     pthread_mutex_init(&pc->mu, NULL);
 
@@ -268,7 +341,8 @@ q4_prefix_cache_t *q4_prefix_cache_open(const char *dir_path,
                       h.version == Q4_PREFIX_CACHE_VER &&
                       h.header_bytes == sizeof(q4_pc_hdr_t) &&
                       h.n_tokens > 0 &&
-                      memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0;
+                      memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
+                      pc_hdr_matches_moe(&h, pc);
             close(fd);
             if (!ok) continue;
 
@@ -292,6 +366,13 @@ q4_prefix_cache_t *q4_prefix_cache_open(const char *dir_path,
     return pc;
 }
 
+q4_prefix_cache_t *q4_prefix_cache_open(const char *dir_path,
+                                        const uint8_t model_fp_sha256[32],
+                                        uint32_t max_entries) {
+    return q4_prefix_cache_open_ex(dir_path, model_fp_sha256, max_entries,
+                                   (uint8_t)Q4_TOP_K_EXPERTS, (uint8_t)Q4_TOP_K_EXPERTS, Q4_MOE_CAL_OFF);
+}
+
 void q4_prefix_cache_close(q4_prefix_cache_t *pc) {
     if (!pc) return;
     free(pc->entries);
@@ -304,6 +385,9 @@ int q4_prefix_cache_save(q4_prefix_cache_t *pc,
                          q4_pc_anchor_kind_t anchor_kind,
                          const q4_prefix_state_t *state) {
     if (!pc || !tokens || n_tokens == 0 || !state) return -1;
+    /* #432 (nefon PR #8): never persist prefixes containing visual pad IDs (248056/248057)
+     * because identical pad token IDs carry different pixel embeddings across turns. */
+    if (q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) return -1;
     if ((state->kv_bytes && !state->kv_data) ||
         (state->gdn_s_bytes && !state->gdn_s_data) ||
         (state->gdn_conv_bytes && !state->gdn_conv_data) ||
@@ -330,6 +414,16 @@ int q4_prefix_cache_save(q4_prefix_cache_t *pc,
     h.ngram_window[2] = tokens[n_tokens - 1u];
     h.has_rng         = state->has_rng ? 1u : 0u;
     if (state->has_rng) memcpy(h.rng_state, state->rng_state, sizeof(h.rng_state));
+    {
+        uint8_t sr = state->moe_top_k ? state->moe_top_k : pc->moe_top_k;
+        uint8_t sk = state->moe_k_train ? state->moe_k_train : pc->moe_k_train;
+        uint8_t sc = state->moe_top_k ? state->moe_norm_cal : pc->moe_norm_cal;
+        if (sr == (uint8_t)Q4_TOP_K_EXPERTS && sk == (uint8_t)Q4_TOP_K_EXPERTS && sc == Q4_MOE_CAL_OFF) {
+            h.moe_top_k = 0u; h.moe_k_train = 0u; h.moe_norm_cal = 0u;
+        } else {
+            h.moe_top_k = sr; h.moe_k_train = sk; h.moe_norm_cal = sc;
+        }
+    }
     h.kv_bytes        = state->kv_bytes;
     h.gdn_s_bytes     = state->gdn_s_bytes;
     h.gdn_conv_bytes  = state->gdn_conv_bytes;
@@ -350,8 +444,15 @@ int q4_prefix_cache_save(q4_prefix_cache_t *pc,
 
     char final_path[640], tmp_path[672];
     const char *tag = (anchor_kind == Q4_PC_ANCHOR_PRE_THINK) ? "prethink" : "exact";
-    int fn = snprintf(final_path, sizeof(final_path), "%s/%s_%u_%s.q4pc",
+    int fn;
+    if (h.moe_top_k == 0u && h.moe_k_train == 0u && h.moe_norm_cal == 0u) {
+        fn = snprintf(final_path, sizeof(final_path), "%s/%s_%u_%s.q4pc",
                       pc->dir, hex16, n_tokens, tag);
+    } else {
+        fn = snprintf(final_path, sizeof(final_path), "%s/%s_%u_%s_k%u_%u_c%u.q4pc",
+                      pc->dir, hex16, n_tokens, tag,
+                      (unsigned)h.moe_top_k, (unsigned)h.moe_k_train, (unsigned)h.moe_norm_cal);
+    }
     int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.%llu",
                       final_path, (int)getpid(), (unsigned long long)(h.created_ns & 0xFFFFu));
     if (fn <= 0 || (size_t)fn >= sizeof(final_path) || tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
@@ -428,6 +529,8 @@ int q4_prefix_cache_load_best(q4_prefix_cache_t *pc,
     if (!pc || !tokens || n_tokens == 0 || !out_state) return -1;
     memset(out_state, 0, sizeof(*out_state));
     out_state->ngram_window[0] = out_state->ngram_window[1] = out_state->ngram_window[2] = -1;
+    /* #432 (nefon PR #8): cleanly bypass prefix-cache lookup on visual prompts */
+    if (q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) return 0;
 
     uint32_t cap_len = (max_match_len > 0 && max_match_len < n_tokens) ? max_match_len : n_tokens;
 
@@ -497,7 +600,8 @@ int q4_prefix_cache_load_best(q4_prefix_cache_t *pc,
                   h.header_bytes == sizeof(q4_pc_hdr_t) &&
                   h.n_tokens == match_len &&
                   memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
-                  memcmp(h.prefix_sha256, match_hash, 32) == 0;
+                  memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
+                  pc_hdr_matches_moe(&h, pc);
     if (!hdr_ok) {
         close(fd);
         pthread_mutex_unlock(&pc->mu);
@@ -526,6 +630,9 @@ int q4_prefix_cache_load_best(q4_prefix_cache_t *pc,
     memcpy(tmp.ngram_window, h.ngram_window, sizeof(tmp.ngram_window));
     tmp.has_rng         = (h.has_rng != 0u);
     if (tmp.has_rng) memcpy(tmp.rng_state, h.rng_state, sizeof(tmp.rng_state));
+    tmp.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+    tmp.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+    tmp.moe_norm_cal    = h.moe_norm_cal;
     tmp.kv_bytes        = h.kv_bytes;
     tmp.gdn_s_bytes     = h.gdn_s_bytes;
     tmp.gdn_conv_bytes  = h.gdn_conv_bytes;

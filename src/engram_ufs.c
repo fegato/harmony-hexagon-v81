@@ -2,9 +2,14 @@
  * engram_ufs.c - 0-RAM O_DIRECT multi-threaded UFS reader aligned to include/q4_format.h
  *
  * Reads:
- *   1. Qwen4 20.48B Engram/PLE table (engram_*.q4e, canonical 4,096 B q4_engram_header_t):
- *      supports BF16 (256 B/row), FP16, F32, Q8_0 (136 B/row), IQ4_NL (72 B/row),
- *      Q4_0 (72 B/row), HVX_Q8_G64 (132 B/row), and HVX_FP8_E4M3 (128 B/row + global_scale).
+ *   1. Qwen4 20.48B Engram/PLE table:
+ *      - Legacy flat-row Q4E1 ("Q4EN", 4,096 B q4_engram_header_t):
+ *        BF16 (256 B/row), FP16, F32, Q8_0 (136 B/row), IQ4_NL (72 B/row),
+ *        Q4_0 (72 B/row), HVX_Q8_G64 (132 B/row), HVX_FP8_E4M3 (128 B/row + global_scale).
+ *      - Wave-3 4 KiB super-page Q4E2 ("Q4E2" v2.0, 4,096 B q4_engram_q4e2_header_t):
+ *        ENGRAM_P4K_I8 (70, 31 rows/4K, 0% straddle, 486K-row 64 MiB 4-way CLOCK LRU,
+ *        ARMv8.4 NEON q4_engram_i8_row_to_fp32_neon), plus ENGRAM_P4K_Q4_LLOYD (71)
+ *        and ENGRAM_P4K_Q4_SYM (72, 62 rows/4K, 906K-row 64 MiB CLOCK LRU).
  *   2. Qwen4 token_embd.weight inside .q4rm (970 MiB BF16, 4,096 B exact row!).
  *
  * Exact 64-bit Qwen4 PLE n-gram hashing (QWEN4_MATH_SPEC.md §4.1-4.2):
@@ -62,28 +67,180 @@ void q4_engram_default_params(uint64_t out_mult[3],
 }
 
 static inline float fp16_to_fp32_scalar(uint16_t h) {
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
+    /* Exact IEEE-754 binary16 -> binary32 (non-FTZ safe for normals, subnormals, zeros, Inf/NaN). */
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp5 = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
     uint32_t u;
-    if (exp == 0) {
-        if (mant == 0) {
+    if (exp5 == 0x1Fu) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else if (exp5 == 0u) {
+        if (mant == 0u) {
             u = sign;
         } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
-            mant &= 0x03FFu;
-            u = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+            const uint32_t two_m24_bits = 0x33800000u; /* 2^-24 exact */
+            float two_m24;
+            memcpy(&two_m24, &two_m24_bits, sizeof(two_m24));
+            float mag = (float)mant * two_m24;
+            return sign ? -mag : mag;
         }
-    } else if (exp == 31) {
-        u = sign | 0x7F800000u | (mant << 13);
     } else {
-        u = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+        u = sign | ((exp5 + 112u) << 23) | (mant << 13);
     }
     float f;
     memcpy(&f, &u, sizeof(f));
     return f;
 }
+
+#if !defined(__aarch64__) || defined(Q4_NO_ASM)
+void q4_engram_i8_row_to_fp32_neon(const int8_t *q128, uint16_t scale_f16, float *dst_f32) {
+    const float scale = fp16_to_fp32_scalar(scale_f16);
+    for (uint32_t i = 0; i < Q4_ENGRAM_P4K_ROW_DIM; i++) {
+        dst_f32[i] = (float)q128[i] * scale;
+    }
+}
+
+void q4_engram_q4_lloyd_row_to_fp32_neon(const uint8_t *q64, uint16_t scale_f16,
+                                         const float *lut16, float *dst_f32) {
+    const float scale = fp16_to_fp32_scalar(scale_f16);
+    for (uint32_t j = 0; j < Q4_ENGRAM_P4K_Q4_ROW_BYTES; j++) {
+        const uint8_t b = q64[j];
+        dst_f32[2u * j]      = lut16[b & 0x0Fu] * scale;
+        dst_f32[2u * j + 1u] = lut16[(b >> 4) & 0x0Fu] * scale;
+    }
+}
+#endif
+
+static inline uint16_t eng_rd_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t eng_rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t       g_eng_crc32_tab[256];
+static pthread_once_t g_eng_crc32_once = PTHREAD_ONCE_INIT;
+
+static void eng_crc32_init(void) {
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+        g_eng_crc32_tab[i] = c;
+    }
+}
+
+/* IEEE 802.3 CRC32 matching engram_page4k_crc32 / zlib.crc32. */
+static uint32_t eng_crc32(const void *data, size_t len) {
+    pthread_once(&g_eng_crc32_once, eng_crc32_init);
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        c = g_eng_crc32_tab[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void dequant_q4e2_row_to_fp32(const uint8_t *q_ptr, uint16_t scale_f16,
+                                     uint32_t qtype, const float *lut16, float *dst) {
+    if (qtype == Q4_QT_ENGRAM_P4K_I8) {
+        q4_engram_i8_row_to_fp32_neon((const int8_t *)q_ptr, scale_f16, dst);
+        return;
+    }
+    if (qtype == Q4_QT_ENGRAM_P4K_Q4_LLOYD && lut16) {
+        q4_engram_q4_lloyd_row_to_fp32_neon(q_ptr, scale_f16, lut16, dst);
+        return;
+    }
+    const float scale = fp16_to_fp32_scalar(scale_f16);
+    if (qtype == Q4_QT_ENGRAM_P4K_Q4_SYM) {
+        for (uint32_t j = 0; j < Q4_ENGRAM_P4K_Q4_ROW_BYTES; j++) {
+            const uint8_t b = q_ptr[j];
+            const int lo = (int)(b & 0x0Fu);
+            const int hi = (int)((b >> 4) & 0x0Fu);
+            dst[2u * j]      = (float)(2 * lo - 15) * scale;
+            dst[2u * j + 1u] = (float)(2 * hi - 15) * scale;
+        }
+        return;
+    }
+    memset(dst, 0, Q4_ENGRAM_P4K_ROW_DIM * sizeof(float));
+}
+
+static bool validate_q4e2_header(const q4_engram_q4e2_header_t *h, int fd) {
+    if (!h) return false;
+    if (h->magic != Q4_MAGIC_ENGRAM_P4K ||
+        h->version != Q4_ENGRAM_P4K_VERSION ||
+        h->header_bytes != sizeof(q4_engram_q4e2_header_t)) {
+        return false;
+    }
+    q4_engram_q4e2_header_t tmp;
+    memcpy(&tmp, h, sizeof(tmp));
+    tmp.header_crc32 = 0u;
+    if (eng_crc32(&tmp, sizeof(tmp)) != h->header_crc32) {
+        return false;
+    }
+    if (h->row_dim != Q4_ENGRAM_P4K_ROW_DIM ||
+        h->page_bytes != Q4_ENGRAM_P4K_PAGE_BYTES ||
+        (h->data_offset & 4095ULL) != 0ULL ||
+        h->data_offset < sizeof(q4_engram_q4e2_header_t) ||
+        h->n_rows_active == 0ULL) {
+        return false;
+    }
+    if (h->qtype == Q4_QT_ENGRAM_P4K_I8) {
+        if (h->rows_per_page       != Q4_ENGRAM_P4K_I8_ROWS ||
+            h->row_bytes           != Q4_ENGRAM_P4K_I8_ROW_BYTES ||
+            h->data_region_offset  != Q4_ENGRAM_P4K_I8_DATA_OFFSET ||
+            h->data_region_bytes   != Q4_ENGRAM_P4K_I8_DATA_BYTES ||
+            h->scale_region_offset != Q4_ENGRAM_P4K_I8_SCALE_OFFSET ||
+            h->scale_region_bytes  != Q4_ENGRAM_P4K_I8_SCALE_BYTES ||
+            h->trailer_offset      != Q4_ENGRAM_P4K_I8_TRAILER_OFFSET ||
+            h->trailer_bytes       != Q4_ENGRAM_P4K_I8_TRAILER_BYTES) {
+            return false;
+        }
+    } else if (h->qtype == Q4_QT_ENGRAM_P4K_Q4_LLOYD || h->qtype == Q4_QT_ENGRAM_P4K_Q4_SYM) {
+        if (h->rows_per_page       != Q4_ENGRAM_P4K_Q4_ROWS ||
+            h->row_bytes           != Q4_ENGRAM_P4K_Q4_ROW_BYTES ||
+            h->data_region_offset  != Q4_ENGRAM_P4K_Q4_DATA_OFFSET ||
+            h->data_region_bytes   != Q4_ENGRAM_P4K_Q4_DATA_BYTES ||
+            h->scale_region_offset != Q4_ENGRAM_P4K_Q4_SCALE_OFFSET ||
+            h->scale_region_bytes  != Q4_ENGRAM_P4K_Q4_SCALE_BYTES ||
+            h->trailer_offset      != Q4_ENGRAM_P4K_Q4_TRAILER_OFFSET ||
+            h->trailer_bytes       != Q4_ENGRAM_P4K_Q4_TRAILER_BYTES) {
+            return false;
+        }
+        if (h->qtype == Q4_QT_ENGRAM_P4K_Q4_LLOYD) {
+            for (int li = 0; li < 16; li++) {
+                if (!isfinite(h->lut16[li])) return false;
+            }
+        }
+    } else {
+        return false;
+    }
+    if (h->n_rows_active > UINT64_MAX - (uint64_t)(h->rows_per_page - 1u)) return false;
+    const uint64_t expected_pages = (h->n_rows_active + (uint64_t)h->rows_per_page - 1ULL) /
+                                    (uint64_t)h->rows_per_page;
+    if (h->n_pages != expected_pages ||
+        h->n_pages > UINT64_MAX / (uint64_t)Q4_ENGRAM_P4K_PAGE_BYTES ||
+        h->n_rows_padded != h->n_pages * (uint64_t)h->rows_per_page ||
+        h->payload_bytes != h->n_pages * (uint64_t)Q4_ENGRAM_P4K_PAGE_BYTES ||
+        h->data_offset > UINT64_MAX - h->payload_bytes ||
+        h->total_file_bytes != h->data_offset + h->payload_bytes) {
+        return false;
+    }
+    if (h->scale_audit_nan_inf != 0u) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size < h->total_file_bytes) {
+        return false;
+    }
+    return true;
+}
+
+_Static_assert(offsetof(q4_engram_q4e2_header_t, page_bytes) == 484u,
+               "Q4E2 common prefix size mismatch");
+_Static_assert(offsetof(q4_engram_header_t, reserved) == 484u,
+               "Q4E1 common prefix size mismatch");
 
 static inline float fp8_e4m3_to_fp32_scalar(uint8_t b) {
     /* OCP FP8 E4M3FN: bias=7, 0x7F/0xFF = NaN -> map NaN to 0 */
@@ -181,23 +338,36 @@ static void dequant_row_to_fp32(const uint8_t *src, uint32_t qtype,
     }
 }
 
-static bool verify_odirect_page(const char *path, int od_fd) {
+bool q4_odirect_verify_fd(const char *path, int od_fd) {
+    if (!path || !path[0] || od_fd < 0) return false;
+    const size_t align = q4_page_align_bytes();
     struct stat st;
-    if (fstat(od_fd, &st) != 0 || st.st_size < 4096) return true;
-    off_t off = (off_t)(((uint64_t)(st.st_size / 2)) & ~4095ULL);
+    if (fstat(od_fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
     int bfd = open(path, O_RDONLY);
-    if (bfd < 0) return true;
-    void *obuf = NULL;
-    uint8_t bbuf[4096];
-    bool ok = true;
-    if (posix_memalign(&obuf, 4096, 4096) == 0 && obuf) {
-        ssize_t r1 = pread(od_fd, obuf, 4096, off);
-        ssize_t r2 = pread(bfd, bbuf, 4096, off);
-        if (r1 != 4096 || r2 != 4096 || memcmp(obuf, bbuf, 4096) != 0) ok = false;
-        free(obuf);
+    if (bfd < 0) return false;
+    if (st.st_size < 4096) {
+        close(bfd);
+        return true;
     }
+    const size_t blk = ((uint64_t)st.st_size >= (uint64_t)align) ? align : 4096u;
+    const uint64_t mask = (uint64_t)(blk - 1u);
+    off_t off = (off_t)(((uint64_t)(st.st_size / 2)) & ~mask);
+    if ((uint64_t)off + (uint64_t)blk > (uint64_t)st.st_size) off = 0;
+
+    void *obuf = NULL;
+    uint8_t *bbuf = (uint8_t *)malloc(blk);
+    bool ok = false;
+    if (bbuf && posix_memalign(&obuf, align, blk) == 0 && obuf) {
+        ssize_t r1 = pread(od_fd, obuf, blk, off);
+        ssize_t r2 = pread(bfd, bbuf, blk, off);
+        if (r1 == (ssize_t)blk && r2 == (ssize_t)blk && memcmp(obuf, bbuf, blk) == 0) {
+            ok = true;
+        }
+    }
+    free(obuf);
+    free(bbuf);
 #if defined(POSIX_FADV_DONTNEED)
-    (void)posix_fadvise(bfd, off, 4096, POSIX_FADV_DONTNEED);
+    (void)posix_fadvise(bfd, off, (off_t)blk, POSIX_FADV_DONTNEED);
 #endif
     close(bfd);
     return ok;
@@ -208,11 +378,13 @@ static int open_odirect(const char *path, bool *out_odirect) {
 #if O_DIRECT != 0
     int fd = open(path, O_RDONLY | O_DIRECT);
     if (fd >= 0) {
-        if (verify_odirect_page(path, fd)) {
+        if (q4_odirect_verify_fd(path, fd)) {
             *out_odirect = true;
             return fd;
         }
-        fprintf(stderr, "[engram_ufs] WARNING: O_DIRECT 4 KiB self-test mismatch on '%s'; falling back to buffered+DONTNEED\n", path);
+        fprintf(stderr, "[engram_ufs] WARNING: O_DIRECT %zu-byte self-test mismatch on '%s' "
+                "(Android FUSE/MediaProvider hazard); falling back to buffered+DONTNEED\n",
+                q4_page_align_bytes(), path);
         close(fd);
         fd = open(path, O_RDONLY);
         if (fd >= 0) {
@@ -243,7 +415,7 @@ int q4_engram_verify_odirect_file(const char *path) {
 #if O_DIRECT != 0
     int fd = open(path, O_RDONLY | O_DIRECT);
     if (fd >= 0) {
-        bool ok = verify_odirect_page(path, fd);
+        bool ok = q4_odirect_verify_fd(path, fd);
         close(fd);
         return ok ? 1 : -1;
     }
@@ -290,6 +462,15 @@ static ssize_t pread_aligned(int fd, bool o_direct,
 #define Q4_ENG_MAX_JOBS 8
 #define Q4_ENG_LRU_NONE 0xFFFFFFFFu
 
+/* Wave-3 Q4E2 4-way set-associative CLOCK cache (138 B/slot I8 -> 486,296 rows in 64 MiB!) */
+#define Q4_ENG_CLK_WAYS     4u
+#define Q4_ENG_CLK_STRIPES  64u
+#define Q4_ENG_CLK_VALID    (1ULL << 63)
+#define Q4_ENG_CLK_REF      (1ULL << 62)
+#define Q4_ENG_CLK_HAND_SH  60u
+#define Q4_ENG_CLK_HAND_MSK (3ULL << Q4_ENG_CLK_HAND_SH)
+#define Q4_ENG_CLK_ID_MASK  ((1ULL << 60) - 1ULL)
+
 typedef struct eng_lru_entry {
     uint64_t row_id;
     uint32_t lru_prev;
@@ -299,16 +480,47 @@ typedef struct eng_lru_entry {
     uint8_t  pad[3];
 } eng_lru_entry_t;
 
+typedef struct eng_p4k_item {
+    uint64_t page_idx;
+    uint32_t slot_idx;
+    uint32_t out_idx;
+} eng_p4k_item_t;
+
+typedef struct eng_p4k_group {
+    uint64_t page_idx;
+    uint32_t start;
+    uint32_t count;
+} eng_p4k_group_t;
+
+static int cmp_eng_p4k_item(const void *a, const void *b) {
+    const eng_p4k_item_t *x = (const eng_p4k_item_t *)a;
+    const eng_p4k_item_t *y = (const eng_p4k_item_t *)b;
+    if (x->page_idx < y->page_idx) return -1;
+    if (x->page_idx > y->page_idx) return 1;
+    if (x->slot_idx < y->slot_idx) return -1;
+    if (x->slot_idx > y->slot_idx) return 1;
+    return 0;
+}
+
 typedef struct eng_job {
     bool            active;
     bool            done;
     int             err;
-    bool            use_cache;      /* true iff reading main Engram table w/ LRU enabled */
+    bool            use_cache;      /* true iff reading main Engram table w/ LRU/CLOCK enabled */
+    bool            is_q4e2;        /* true iff reading Q4E2 4 KiB super-page container */
+    bool            q4e2_page_crc32;/* verify trailing IEEE CRC32 on every 4K page read */
+    uint32_t        q4e2_rpp;       /* 31 (I8) or 62 (Q4) */
+    uint32_t        q4e2_scale_off; /* 3968 */
+    uint32_t        clk_n_sets;     /* snapshot of CLOCK cache set count for this job */
+    const float    *q4e2_lut16;     /* Q4_LLOYD codebook pointer (inside ctx->q4e2_hdr) */
     uint64_t       *row_ids;        /* normalized input row IDs [n_rows] */
     size_t         *unique_indices; /* canonical output indices to fetch [n_unique] */
     size_t         *dup_src;        /* SIZE_MAX if unique, else canonical first idx [n_rows] */
+    eng_p4k_item_t  *p4k_items;     /* #442: offset-sorted unique rows for Q4E2 prefill (K>=16) */
+    eng_p4k_group_t *p4k_groups;    /* #442: grouped unique 4 KiB page reads (ascending LBA) */
     size_t          n_rows;
     size_t          n_unique;
+    size_t          n_work;         /* total work items: n_p4k_groups if p4k_groups!=NULL else n_unique */
     _Atomic size_t  next_idx;
     _Atomic size_t  completed;
     float          *out_fp32;
@@ -323,12 +535,19 @@ typedef struct eng_job {
     uint32_t        row_stride;
     float           global_scale;
     size_t          img_pad_save_tok; /* #260: SIZE_MAX or token idx with (248056,248056,248056) */
+    size_t          vid_pad_save_tok; /* v47 F4: SIZE_MAX or token idx with (248057,248057,248057) */
+    uint32_t        max_workers;      /* #401: 0 = all workers, >0 = restrict to tid < max_workers */
+    uint64_t        submit_ns;        /* #401: submission timestamp for exact overlap accounting */
+    uint64_t        done_ns;          /* #401: completion timestamp for exact overlap accounting */
 } eng_job_t;
 
 struct q4_engram_ctx {
-    int                fd;
-    bool               o_direct;
-    q4_engram_header_t hdr;
+    int                     fd;
+    bool                    o_direct;
+    bool                    is_q4e2;
+    bool                    q4e2_page_crc32;
+    q4_engram_header_t      hdr;
+    q4_engram_q4e2_header_t q4e2_hdr;
 
     /* Optional attached token_embd.weight inside .q4rm (0-RAM O_DIRECT) */
     int                embd_fd;
@@ -349,7 +568,16 @@ struct q4_engram_ctx {
     bool               img_pad_val_valid;
     float              img_pad_val[Q4_PLE_TOTAL_DIM];
 
-    /* Optional bounded raw-row LRU cache (--engram-cache-mb, default 0 = strict 0-RAM!) */
+    /* v47 F4: 1-entry cache (8.1 KiB) for repeated (<|video_pad|>=248057)^3 interior PLE lookup */
+    bool               vid_pad_rids_valid;
+    uint64_t           vid_pad_rids[Q4_PLE_TOTAL_HEADS];
+    bool               vid_pad_val_valid;
+    float              vid_pad_val[Q4_PLE_TOTAL_DIM];
+
+    /* Optional bounded raw-row cache (--engram-cache-mb, default 0 = strict 0-RAM!):
+     *   - Q4E1 (!is_q4e2): exact doubly-linked LRU under cache_mu
+     *   - Q4E2 (is_q4e2):  4-way set-associative CLOCK cache with 64-stripe locks
+     *                      (138 B/slot I8 = 486,296 rows in 64 MiB; 74 B/slot Q4 = 906,876 rows) */
     pthread_mutex_t    cache_mu;
     eng_lru_entry_t   *lru_entries;
     uint8_t           *lru_data;
@@ -361,6 +589,16 @@ struct q4_engram_ctx {
     uint32_t           lru_tail;
     uint32_t           lru_row_bytes;
     size_t             lru_alloc_bytes;
+
+    pthread_mutex_t    clk_stripes[Q4_ENG_CLK_STRIPES];
+    uint8_t           *clk_data;       /* 128B-aligned: clk_cap * clk_row_bytes */
+    uint16_t          *clk_scales;     /* clk_cap * 2 B (IEEE FP16 per-row scales) */
+    uint64_t          *clk_tags;       /* clk_cap * 8 B (bit63=V, bit62=REF, way0[61:60]=hand, [59:0]=id) */
+    uint32_t           clk_n_sets;
+    uint32_t           clk_cap;
+    _Atomic uint32_t   clk_used;
+    uint32_t           clk_row_bytes;
+    size_t             clk_alloc_bytes;
 
     int                num_threads;
     pthread_t          threads[Q4_MAX_IO_THREADS];
@@ -379,6 +617,7 @@ struct q4_engram_ctx {
     _Atomic uint64_t   stat_ufs_bytes;
     _Atomic uint64_t   stat_wait_ns;
     _Atomic uint64_t   stat_dedup_saved;
+    _Atomic uint64_t   stat_page_dedup_saved;
     _Atomic uint64_t   stat_cache_hits;
     _Atomic uint64_t   stat_cache_misses;
 };
@@ -390,6 +629,95 @@ static inline uint64_t eng_hash_u64(uint64_t x) {
     x *= 0x94d049bb133111ebULL;
     x ^= x >> 31;
     return x;
+}
+
+/* Lemire fastrange64 -> [0, n): single umulh on AArch64/x86_64, zero division! */
+static inline uint32_t eng_fastrange32(uint64_t h, uint32_t n) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 eng_u128_t;
+    return (uint32_t)(((eng_u128_t)h * (eng_u128_t)n) >> 64);
+#else
+    return (uint32_t)(h % (uint64_t)n);
+#endif
+}
+
+static bool eng_clk_get(q4_engram_ctx_t *ctx, uint32_t n_sets,
+                        uint64_t row_id, uint8_t *dst_raw, uint16_t *dst_scale,
+                        uint32_t row_bytes) {
+    if (n_sets == 0u || row_id > Q4_ENG_CLK_ID_MASK) return false;
+    const uint32_t set = eng_fastrange32(eng_hash_u64(row_id), n_sets);
+    pthread_mutex_t *mu = &ctx->clk_stripes[set & (Q4_ENG_CLK_STRIPES - 1u)];
+    pthread_mutex_lock(mu);
+    if (ctx->clk_cap == 0u || ctx->clk_n_sets != n_sets || row_bytes != ctx->clk_row_bytes) {
+        pthread_mutex_unlock(mu);
+        return false;
+    }
+    const size_t base = (size_t)set * Q4_ENG_CLK_WAYS;
+    for (uint32_t w = 0; w < Q4_ENG_CLK_WAYS; w++) {
+        const uint64_t t = ctx->clk_tags[base + w];
+        if ((t & Q4_ENG_CLK_VALID) && ((t & Q4_ENG_CLK_ID_MASK) == row_id)) {
+            ctx->clk_tags[base + w] = t | Q4_ENG_CLK_REF; /* preserves way0 hand bits */
+            memcpy(dst_raw, ctx->clk_data + (base + w) * (size_t)row_bytes, row_bytes);
+            *dst_scale = ctx->clk_scales[base + w];
+            pthread_mutex_unlock(mu);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(mu);
+    return false;
+}
+
+static void eng_clk_put(q4_engram_ctx_t *ctx, uint32_t n_sets,
+                        uint64_t row_id, const uint8_t *src_raw, uint16_t scale_f16,
+                        uint32_t row_bytes) {
+    if (n_sets == 0u || row_id > Q4_ENG_CLK_ID_MASK) return;
+    const uint32_t set = eng_fastrange32(eng_hash_u64(row_id), n_sets);
+    pthread_mutex_t *mu = &ctx->clk_stripes[set & (Q4_ENG_CLK_STRIPES - 1u)];
+    pthread_mutex_lock(mu);
+    if (ctx->clk_cap == 0u || ctx->clk_n_sets != n_sets || row_bytes != ctx->clk_row_bytes) {
+        pthread_mutex_unlock(mu);
+        return;
+    }
+    const size_t base = (size_t)set * Q4_ENG_CLK_WAYS;
+    int empty_w = -1;
+    for (uint32_t w = 0; w < Q4_ENG_CLK_WAYS; w++) {
+        const uint64_t t = ctx->clk_tags[base + w];
+        if ((t & Q4_ENG_CLK_VALID) == 0ULL) {
+            if (empty_w < 0) empty_w = (int)w;
+        } else if ((t & Q4_ENG_CLK_ID_MASK) == row_id) {
+            ctx->clk_tags[base + w] = t | Q4_ENG_CLK_REF;
+            pthread_mutex_unlock(mu);
+            return;
+        }
+    }
+    uint32_t hand = (uint32_t)((ctx->clk_tags[base] & Q4_ENG_CLK_HAND_MSK) >> Q4_ENG_CLK_HAND_SH);
+    uint32_t vic;
+    bool was_empty = false;
+    if (empty_w >= 0) {
+        vic = (uint32_t)empty_w;
+        was_empty = true;
+    } else {
+        for (;;) {
+            const uint64_t tw = ctx->clk_tags[base + hand];
+            if ((tw & Q4_ENG_CLK_REF) == 0ULL) {
+                vic = hand;
+                hand = (hand + 1u) & 3u;
+                break;
+            }
+            ctx->clk_tags[base + hand] = tw & ~Q4_ENG_CLK_REF;
+            hand = (hand + 1u) & 3u;
+        }
+    }
+    memcpy(ctx->clk_data + (base + vic) * (size_t)row_bytes, src_raw, row_bytes);
+    ctx->clk_scales[base + vic] = scale_f16;
+    ctx->clk_tags[base + vic] = Q4_ENG_CLK_VALID | Q4_ENG_CLK_REF | row_id;
+    /* Restore/update 2-bit CLOCK hand in way 0 bits [61:60] (safe whether vic==0 or vic!=0). */
+    ctx->clk_tags[base] = (ctx->clk_tags[base] & ~Q4_ENG_CLK_HAND_MSK) |
+                          ((uint64_t)(hand & 3u) << Q4_ENG_CLK_HAND_SH);
+    if (was_empty) {
+        atomic_fetch_add_explicit(&ctx->clk_used, 1u, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(mu);
 }
 
 static inline void eng_lru_unlink(q4_engram_ctx_t *ctx, uint32_t id) {
@@ -492,6 +820,7 @@ typedef struct eng_worker_arg {
 static void *engram_worker_main(void *p) {
     eng_worker_arg_t *wa = (eng_worker_arg_t *)p;
     q4_engram_ctx_t *ctx = wa->ctx;
+    const uint32_t my_tid = (uint32_t)wa->tid;
     uint8_t *scratch = ctx->scratch[wa->tid];
     size_t scap = ctx->scratch_size;
     free(wa);
@@ -500,14 +829,20 @@ static void *engram_worker_main(void *p) {
         eng_job_t *job = NULL;
         pthread_mutex_lock(&ctx->mu);
         for (;;) {
+            eng_job_t *bg_job = NULL;
             for (int i = 0; i < Q4_ENG_MAX_JOBS; i++) {
                 eng_job_t *j = &ctx->jobs[i];
                 if (j->active && !j->done &&
-                    atomic_load_explicit(&j->next_idx, memory_order_relaxed) < j->n_unique) {
-                    job = j;
-                    break;
+                    (j->max_workers == 0u || my_tid < j->max_workers) &&
+                    atomic_load_explicit(&j->next_idx, memory_order_relaxed) < j->n_work) {
+                    if (j->max_workers == 0u) {
+                        job = j;
+                        break;
+                    }
+                    if (!bg_job) bg_job = j;
                 }
             }
+            if (!job) job = bg_job;
             if (job || ctx->stop) break;
             pthread_cond_wait(&ctx->cv_work, &ctx->mu);
         }
@@ -517,15 +852,138 @@ static void *engram_worker_main(void *p) {
 
         for (;;) {
             size_t uidx = atomic_fetch_add_explicit(&job->next_idx, 1, memory_order_relaxed);
-            if (uidx >= job->n_unique) break;
+            if (uidx >= job->n_work) break;
+
+            if (job->p4k_groups) {
+                /* #442 (q4elite MIT): Q4E2 prefill (K>=16) offset-sorted 4 KiB page-grouped path.
+                 * Each unique 4 KiB page is pread(O_DIRECT) AT MOST ONCE across all missed rows
+                 * sharing that page, in strictly ascending LBA order! */
+                const eng_p4k_group_t *g = &job->p4k_groups[uidx];
+                uint64_t hit_bits = 0ULL;
+                uint32_t n_hits = 0u, n_misses = 0u;
+                for (uint32_t m = 0u; m < g->count; m++) {
+                    const eng_p4k_item_t *it = &job->p4k_items[g->start + m];
+                    const size_t idx = (size_t)it->out_idx;
+                    uint16_t sc = 0u;
+                    if (job->use_cache && m < 64u &&
+                        eng_clk_get(ctx, job->clk_n_sets, job->row_ids[idx], scratch, &sc, job->row_bytes)) {
+                        hit_bits |= (1ULL << m);
+                        n_hits++;
+                        if (job->out_raw) memcpy(job->out_raw + idx * job->row_bytes, scratch, job->row_bytes);
+                        if (job->out_fp32) {
+                            dequant_q4e2_row_to_fp32(scratch, sc, job->qtype,
+                                                     job->q4e2_lut16, job->out_fp32 + idx * job->dim);
+                        }
+                    } else {
+                        n_misses++;
+                    }
+                }
+                if (n_hits > 0u) {
+                    atomic_fetch_add_explicit(&ctx->stat_cache_hits, (uint64_t)n_hits, memory_order_relaxed);
+                }
+                if (n_misses > 0u) {
+                    if (job->use_cache) {
+                        atomic_fetch_add_explicit(&ctx->stat_cache_misses, (uint64_t)n_misses, memory_order_relaxed);
+                    }
+                    const uint64_t page_off = job->data_offset + (g->page_idx << 12);
+                    ssize_t got = pread(job->fd, scratch, Q4_ENGRAM_P4K_PAGE_BYTES, (off_t)page_off);
+                    bool page_ok = (got == (ssize_t)Q4_ENGRAM_P4K_PAGE_BYTES);
+                    if (page_ok) {
+                        atomic_fetch_add_explicit(&ctx->stat_ufs_bytes, (uint64_t)got, memory_order_relaxed);
+#if defined(POSIX_FADV_DONTNEED)
+                        if (!job->o_direct) {
+                            (void)posix_fadvise(job->fd, (off_t)page_off,
+                                                (off_t)Q4_ENGRAM_P4K_PAGE_BYTES, POSIX_FADV_DONTNEED);
+                        }
+#endif
+                        if (job->q4e2_page_crc32) {
+                            const uint32_t stored = eng_rd_u32_le(scratch + (Q4_ENGRAM_P4K_PAGE_BYTES - 4u));
+                            const uint32_t calc   = eng_crc32(scratch, Q4_ENGRAM_P4K_PAGE_BYTES - 4u);
+                            if (stored != calc) page_ok = false;
+                        }
+                    }
+                    for (uint32_t m = 0u; m < g->count; m++) {
+                        if (m < 64u && (hit_bits & (1ULL << m))) continue;
+                        const eng_p4k_item_t *it = &job->p4k_items[g->start + m];
+                        const size_t idx = (size_t)it->out_idx;
+                        if (!page_ok) {
+                            job->err = -1;
+                            if (job->out_fp32) memset(job->out_fp32 + idx * job->dim, 0, job->dim * sizeof(float));
+                            if (job->out_raw)  memset(job->out_raw + idx * job->row_bytes, 0, job->row_bytes);
+                        } else {
+                            const uint8_t *slice = scratch + (size_t)it->slot_idx * (size_t)job->row_bytes;
+                            const uint16_t sc    = eng_rd_u16_le(scratch + job->q4e2_scale_off + ((size_t)it->slot_idx << 1));
+                            if (job->use_cache) {
+                                eng_clk_put(ctx, job->clk_n_sets, job->row_ids[idx], slice, sc, job->row_bytes);
+                            }
+                            if (job->out_raw) memcpy(job->out_raw + idx * job->row_bytes, slice, job->row_bytes);
+                            if (job->out_fp32) {
+                                dequant_q4e2_row_to_fp32(slice, sc, job->qtype,
+                                                         job->q4e2_lut16, job->out_fp32 + idx * job->dim);
+                            }
+                        }
+                    }
+                }
+                atomic_fetch_add_explicit(&ctx->stat_rows, (uint64_t)g->count, memory_order_relaxed);
+                size_t done_cnt = atomic_fetch_add_explicit(&job->completed, 1, memory_order_release) + 1;
+                if (done_cnt == job->n_work) {
+                    uint64_t t_done = q4_now_ns();
+                    pthread_mutex_lock(&ctx->mu);
+                    job->done_ns = t_done;
+                    job->done = true;
+                    pthread_cond_broadcast(&ctx->cv_done);
+                    pthread_mutex_unlock(&ctx->mu);
+                }
+                continue;
+            }
 
             size_t idx = job->unique_indices ? job->unique_indices[uidx] : uidx;
             uint64_t row = job->row_ids[idx];
             const uint8_t *slice = NULL;
+            uint16_t q4e2_scale = 0u;
             uint64_t rb = 0;
             bool ok = false;
 
-            if (job->use_cache && eng_lru_get(ctx, row, scratch, job->row_bytes)) {
+            if (job->is_q4e2) {
+                if (job->use_cache &&
+                    eng_clk_get(ctx, job->clk_n_sets, row, scratch, &q4e2_scale, job->row_bytes)) {
+                    slice = scratch;
+                    ok = true;
+                    atomic_fetch_add_explicit(&ctx->stat_cache_hits, 1u, memory_order_relaxed);
+                } else {
+                    if (job->use_cache) {
+                        atomic_fetch_add_explicit(&ctx->stat_cache_misses, 1u, memory_order_relaxed);
+                    }
+                    const uint64_t rpp      = (uint64_t)job->q4e2_rpp;
+                    const uint64_t page_idx = row / rpp;
+                    const uint32_t slot_idx = (uint32_t)(row - page_idx * rpp);
+                    const uint64_t page_off = job->data_offset + (page_idx << 12);
+                    ssize_t got = pread(job->fd, scratch, Q4_ENGRAM_P4K_PAGE_BYTES, (off_t)page_off);
+                    if (got == (ssize_t)Q4_ENGRAM_P4K_PAGE_BYTES) {
+                        rb = (uint64_t)got;
+#if defined(POSIX_FADV_DONTNEED)
+                        if (!job->o_direct) {
+                            (void)posix_fadvise(job->fd, (off_t)page_off,
+                                                (off_t)Q4_ENGRAM_P4K_PAGE_BYTES, POSIX_FADV_DONTNEED);
+                        }
+#endif
+                        bool page_ok = true;
+                        if (job->q4e2_page_crc32) {
+                            const uint32_t stored = eng_rd_u32_le(scratch + (Q4_ENGRAM_P4K_PAGE_BYTES - 4u));
+                            const uint32_t calc   = eng_crc32(scratch, Q4_ENGRAM_P4K_PAGE_BYTES - 4u);
+                            if (stored != calc) page_ok = false;
+                        }
+                        if (page_ok) {
+                            slice      = scratch + (size_t)slot_idx * (size_t)job->row_bytes;
+                            q4e2_scale = eng_rd_u16_le(scratch + job->q4e2_scale_off + ((size_t)slot_idx << 1));
+                            ok = true;
+                            if (job->use_cache) {
+                                eng_clk_put(ctx, job->clk_n_sets, row, slice, q4e2_scale, job->row_bytes);
+                            }
+                        }
+                    }
+                }
+            } else if (job->use_cache && eng_lru_get(ctx, row, scratch, job->row_bytes)) {
                 slice = scratch;
                 ok = true;
                 atomic_fetch_add_explicit(&ctx->stat_cache_hits, 1u, memory_order_relaxed);
@@ -549,16 +1007,23 @@ static void *engram_worker_main(void *p) {
             } else {
                 if (job->out_raw) memcpy(job->out_raw + idx * job->row_bytes, slice, job->row_bytes);
                 if (job->out_fp32) {
-                    dequant_row_to_fp32(slice, job->qtype, job->dim,
-                                        job->global_scale, job->out_fp32 + idx * job->dim);
+                    if (job->is_q4e2) {
+                        dequant_q4e2_row_to_fp32(slice, q4e2_scale, job->qtype,
+                                                 job->q4e2_lut16, job->out_fp32 + idx * job->dim);
+                    } else {
+                        dequant_row_to_fp32(slice, job->qtype, job->dim,
+                                            job->global_scale, job->out_fp32 + idx * job->dim);
+                    }
                 }
             }
             if (rb > 0) atomic_fetch_add_explicit(&ctx->stat_ufs_bytes, rb, memory_order_relaxed);
             atomic_fetch_add_explicit(&ctx->stat_rows, 1u, memory_order_relaxed);
 
             size_t done_cnt = atomic_fetch_add_explicit(&job->completed, 1, memory_order_release) + 1;
-            if (done_cnt == job->n_unique) {
+            if (done_cnt == job->n_work) {
+                uint64_t t_done = q4_now_ns();
                 pthread_mutex_lock(&ctx->mu);
+                job->done_ns = t_done;
                 job->done = true;
                 pthread_cond_broadcast(&ctx->cv_done);
                 pthread_mutex_unlock(&ctx->mu);
@@ -609,23 +1074,38 @@ q4_engram_ctx_t *q4_engram_open(const char *engram_path, int num_threads) {
         if (ctx->fd < 0) { free(ctx); return NULL; }
 
         void *hbuf = NULL;
-        if (posix_memalign(&hbuf, 4096, 4096) != 0) {
+        const size_t palign = q4_page_align_bytes();
+        if (posix_memalign(&hbuf, palign, palign) != 0) {
             close(ctx->fd); free(ctx); return NULL;
         }
         ssize_t r = pread(ctx->fd, hbuf, 4096, 0);
         if (r != 4096) {
             free(hbuf); close(ctx->fd); free(ctx); return NULL;
         }
-        memcpy(&ctx->hdr, hbuf, sizeof(ctx->hdr));
-        free(hbuf);
-
-        if (ctx->hdr.magic != Q4_MAGIC_ENGRAM ||
-            ctx->hdr.version != Q4_FORMAT_VERSION ||
-            ctx->hdr.header_bytes != sizeof(q4_engram_header_t) ||
-            ctx->hdr.row_dim == 0 ||
-            ctx->hdr.row_bytes == 0 ||
-            (ctx->hdr.data_offset & 4095ULL) != 0) {
-            close(ctx->fd); free(ctx); return NULL;
+        uint32_t magic = eng_rd_u32_le((const uint8_t *)hbuf);
+        if (magic == Q4_MAGIC_ENGRAM) {
+            memcpy(&ctx->hdr, hbuf, sizeof(ctx->hdr));
+            free(hbuf);
+            if (ctx->hdr.magic != Q4_MAGIC_ENGRAM ||
+                ctx->hdr.version != Q4_FORMAT_VERSION ||
+                ctx->hdr.header_bytes != sizeof(q4_engram_header_t) ||
+                ctx->hdr.row_dim == 0 ||
+                ctx->hdr.row_bytes == 0 ||
+                (ctx->hdr.data_offset & 4095ULL) != 0) {
+                close(ctx->fd); free(ctx); return NULL;
+            }
+        } else if (magic == Q4_MAGIC_ENGRAM_P4K) {
+            memcpy(&ctx->q4e2_hdr, hbuf, sizeof(ctx->q4e2_hdr));
+            free(hbuf);
+            if (!validate_q4e2_header(&ctx->q4e2_hdr, ctx->fd)) {
+                close(ctx->fd); free(ctx); return NULL;
+            }
+            ctx->is_q4e2         = true;
+            ctx->q4e2_page_crc32 = ((ctx->q4e2_hdr.flags & Q4_ENGRAM_Q4E2_FLAG_PAGE_CRC32) != 0u);
+            memset(&ctx->hdr, 0, sizeof(ctx->hdr));
+            memcpy(&ctx->hdr, &ctx->q4e2_hdr, offsetof(q4_engram_q4e2_header_t, page_bytes));
+        } else {
+            free(hbuf); close(ctx->fd); free(ctx); return NULL;
         }
         fill_missing_ple_defaults(&ctx->hdr);
         size_t need = ((size_t)ctx->hdr.row_bytes + 8191u) & ~4095u;
@@ -637,14 +1117,20 @@ q4_engram_ctx_t *q4_engram_open(const char *engram_path, int num_threads) {
     pthread_mutex_init(&ctx->mu, NULL);
     pthread_mutex_init(&ctx->cache_mu, NULL);
     pthread_mutex_init(&ctx->embd_mu, NULL);
+    for (uint32_t s = 0; s < Q4_ENG_CLK_STRIPES; s++) {
+        pthread_mutex_init(&ctx->clk_stripes[s], NULL);
+    }
+    atomic_store_explicit(&ctx->clk_used, 0u, memory_order_relaxed);
     ctx->lru_head = Q4_ENG_LRU_NONE;
     ctx->lru_tail = Q4_ENG_LRU_NONE;
     pthread_cond_init(&ctx->cv_work, NULL);
     pthread_cond_init(&ctx->cv_done, NULL);
 
+    const size_t palign = q4_page_align_bytes();
+    if (ctx->scratch_size < palign) ctx->scratch_size = palign;
     for (int t = 0; t < num_threads; t++) {
         void *sb = NULL;
-        if (posix_memalign(&sb, 4096, ctx->scratch_size) != 0) {
+        if (posix_memalign(&sb, palign, ctx->scratch_size) != 0) {
             ctx->num_threads = t;
             q4_engram_close(ctx);
             return NULL;
@@ -666,6 +1152,58 @@ q4_engram_ctx_t *q4_engram_open(const char *engram_path, int num_threads) {
 int q4_engram_set_cache_mb(q4_engram_ctx_t *ctx, uint32_t cache_mb) {
     if (!ctx) return -1;
     pthread_mutex_lock(&ctx->cache_mu);
+    if (ctx->is_q4e2) {
+        for (uint32_t s = 0; s < Q4_ENG_CLK_STRIPES; s++) {
+            pthread_mutex_lock(&ctx->clk_stripes[s]);
+        }
+        free(ctx->clk_data);   ctx->clk_data   = NULL;
+        free(ctx->clk_scales); ctx->clk_scales = NULL;
+        free(ctx->clk_tags);   ctx->clk_tags   = NULL;
+        ctx->clk_n_sets = ctx->clk_cap = ctx->clk_row_bytes = 0u;
+        ctx->clk_alloc_bytes = 0u;
+        atomic_store_explicit(&ctx->clk_used, 0u, memory_order_relaxed);
+
+        int rc = 0;
+        if (cache_mb > 0u && ctx->fd >= 0 && ctx->hdr.row_bytes > 0u) {
+            const uint32_t rb = ctx->hdr.row_bytes; /* 128 (I8) or 64 (Q4) */
+            const uint64_t budget = (uint64_t)cache_mb * 1024ULL * 1024ULL;
+            const uint64_t per_slot = (uint64_t)rb + sizeof(uint16_t) + sizeof(uint64_t); /* 138B I8, 74B Q4 */
+            const uint64_t per_set  = per_slot * (uint64_t)Q4_ENG_CLK_WAYS;               /* 552B I8, 296B Q4 */
+            uint64_t n_sets64 = budget / per_set;
+            if (n_sets64 < 16ULL) n_sets64 = 16ULL;
+            if (n_sets64 > (1ULL << 24)) n_sets64 = (1ULL << 24);
+            const uint32_t n_sets = (uint32_t)n_sets64;
+            const uint32_t cap    = n_sets * Q4_ENG_CLK_WAYS;
+            const size_t dat_b = (size_t)cap * (size_t)rb;
+            const size_t scl_b = (size_t)cap * sizeof(uint16_t);
+            const size_t tag_b = (size_t)cap * sizeof(uint64_t);
+
+            void     *dat = NULL;
+            uint16_t *scl = NULL;
+            uint64_t *tag = NULL;
+            if (posix_memalign(&dat, 128u, dat_b) != 0) dat = NULL;
+            if (dat) scl = (uint16_t *)calloc(cap, sizeof(uint16_t));
+            if (scl) tag = (uint64_t *)calloc(cap, sizeof(uint64_t));
+            if (!dat || !scl || !tag) {
+                free(dat); free(scl); free(tag);
+                rc = -1;
+            } else {
+                ctx->clk_data        = (uint8_t *)dat;
+                ctx->clk_scales      = scl;
+                ctx->clk_tags        = tag;
+                ctx->clk_n_sets      = n_sets;
+                ctx->clk_cap         = cap;
+                ctx->clk_row_bytes   = rb;
+                ctx->clk_alloc_bytes = dat_b + scl_b + tag_b;
+            }
+        }
+        for (int s = (int)Q4_ENG_CLK_STRIPES - 1; s >= 0; s--) {
+            pthread_mutex_unlock(&ctx->clk_stripes[s]);
+        }
+        pthread_mutex_unlock(&ctx->cache_mu);
+        return rc;
+    }
+
     free(ctx->lru_entries); ctx->lru_entries = NULL;
     free(ctx->lru_data);    ctx->lru_data    = NULL;
     free(ctx->lru_buckets); ctx->lru_buckets = NULL;
@@ -742,12 +1280,14 @@ int q4_engram_attach_token_embd(q4_engram_ctx_t *ctx,
     ctx->embd_qtype      = qtype;
     ctx->embd_row_bytes  = row_bytes;
     ctx->embd_row_stride = (row_stride >= row_bytes) ? row_stride : row_bytes;
-    /* Pre-allocate 1 reusable 4KB-aligned scratch page for n_tok==1 decode/draft (0 per-tok malloc!) */
+    /* Pre-allocate 1 reusable page-aligned scratch buffer for n_tok==1 decode/draft (0 per-tok malloc!) */
+    const size_t palign = q4_page_align_bytes();
     size_t need = ((size_t)row_bytes + 8191u) & ~4095u;
+    if (need < palign) need = palign;
     pthread_mutex_lock(&ctx->embd_mu);
     if (need > ctx->embd_scratch_size) {
         void *sb = NULL;
-        if (posix_memalign(&sb, 4096, need) == 0 && sb) {
+        if (posix_memalign(&sb, palign, need) == 0 && sb) {
             free(ctx->embd_scratch);
             ctx->embd_scratch = (uint8_t *)sb;
             ctx->embd_scratch_size = need;
@@ -775,7 +1315,13 @@ void q4_engram_close(q4_engram_ctx_t *ctx) {
     free(ctx->lru_entries);
     free(ctx->lru_data);
     free(ctx->lru_buckets);
+    free(ctx->clk_data);
+    free(ctx->clk_scales);
+    free(ctx->clk_tags);
     free(ctx->embd_scratch);
+    for (uint32_t s = 0; s < Q4_ENG_CLK_STRIPES; s++) {
+        pthread_mutex_destroy(&ctx->clk_stripes[s]);
+    }
     pthread_mutex_destroy(&ctx->embd_mu);
     pthread_mutex_destroy(&ctx->cache_mu);
     pthread_mutex_destroy(&ctx->mu);
@@ -804,6 +1350,10 @@ void q4_engram_set_hash_params(q4_engram_ctx_t *ctx,
     if (vocab)   memcpy(ctx->hdr.head_vocab, vocab, sizeof(ctx->hdr.head_vocab));
     if (offsets) memcpy(ctx->hdr.head_offsets, offsets, sizeof(ctx->hdr.head_offsets));
     if (eos_token_id != 0) ctx->hdr.eos_token_id = eos_token_id;
+    ctx->img_pad_rids_valid = false;
+    ctx->img_pad_val_valid  = false;
+    ctx->vid_pad_rids_valid = false;
+    ctx->vid_pad_val_valid  = false;
 }
 
 /*
@@ -854,7 +1404,8 @@ static int submit_rows_job(q4_engram_ctx_t *ctx,
                            uint32_t row_bytes, uint32_t row_stride,
                            float global_scale,
                            uint64_t *owned_row_ids, size_t n_rows,
-                           float *out_fp32, uint8_t *out_raw) {
+                           float *out_fp32, uint8_t *out_raw,
+                           uint32_t max_workers) {
     if (!ctx || fd < 0 || n_rows == 0 || (!out_fp32 && !out_raw)) {
         free(owned_row_ids);
         return -1;
@@ -914,10 +1465,63 @@ static int submit_rows_job(q4_engram_ctx_t *ctx,
         free(ht);
     }
 
-    bool use_cache = (fd == ctx->fd && ctx->fd >= 0);
+    bool is_main_engram = (fd == ctx->fd && ctx->fd >= 0);
+    bool is_q4e2 = (is_main_engram && ctx->is_q4e2);
+
+    /* #442 (q4elite MIT): For Q4E2 prefill chunks (K >= 16 tokens => n_rows >= 256),
+     * sort unique row lookups by ascending 4 KiB page offset and group co-located rows
+     * so each 4 KiB page is pread(O_DIRECT) at most ONCE in monotonic LBA order! */
+    eng_p4k_item_t  *p4k_items  = NULL;
+    eng_p4k_group_t *p4k_groups = NULL;
+    size_t           n_work     = n_unique;
+    if (is_q4e2 && ctx->q4e2_hdr.rows_per_page > 0u &&
+        n_rows >= (size_t)(16u * Q4_PLE_TOTAL_HEADS) && n_unique > 1u) {
+        const uint64_t rpp = (uint64_t)ctx->q4e2_hdr.rows_per_page;
+        eng_p4k_item_t  *items  = (eng_p4k_item_t  *)malloc(n_unique * sizeof(eng_p4k_item_t));
+        eng_p4k_group_t *groups = (eng_p4k_group_t *)malloc(n_unique * sizeof(eng_p4k_group_t));
+        if (items && groups) {
+            for (size_t u = 0u; u < n_unique; u++) {
+                size_t idx = unique_indices ? unique_indices[u] : u;
+                uint64_t r = owned_row_ids[idx];
+                uint64_t pg = r / rpp;
+                items[u].page_idx = pg;
+                items[u].slot_idx = (uint32_t)(r - pg * rpp);
+                items[u].out_idx  = (uint32_t)idx;
+            }
+            qsort(items, n_unique, sizeof(eng_p4k_item_t), cmp_eng_p4k_item);
+            size_t ng = 0u;
+            for (size_t u = 0u; u < n_unique; ) {
+                uint64_t pg = items[u].page_idx;
+                size_t st = u;
+                while (u < n_unique && items[u].page_idx == pg) u++;
+                groups[ng].page_idx = pg;
+                groups[ng].start    = (uint32_t)st;
+                groups[ng].count    = (uint32_t)(u - st);
+                ng++;
+            }
+            p4k_items  = items;
+            p4k_groups = groups;
+            n_work     = ng;
+            if (ng < n_unique) {
+                atomic_fetch_add_explicit(&ctx->stat_page_dedup_saved, (uint64_t)(n_unique - ng),
+                                          memory_order_relaxed);
+            }
+        } else {
+            free(items);
+            free(groups);
+        }
+    }
+
+    bool use_cache = is_main_engram;
+    uint32_t clk_n_sets = 0u;
     if (use_cache) {
         pthread_mutex_lock(&ctx->cache_mu);
-        use_cache = (ctx->lru_cap > 0 && row_bytes == ctx->lru_row_bytes);
+        if (is_q4e2) {
+            use_cache  = (ctx->clk_cap > 0u && ctx->clk_n_sets > 0u && row_bytes == ctx->clk_row_bytes);
+            clk_n_sets = use_cache ? ctx->clk_n_sets : 0u;
+        } else {
+            use_cache = (ctx->lru_cap > 0 && row_bytes == ctx->lru_row_bytes);
+        }
         pthread_mutex_unlock(&ctx->cache_mu);
     }
 
@@ -932,46 +1536,63 @@ static int submit_rows_job(q4_engram_ctx_t *ctx,
         free(owned_row_ids);
         free(unique_indices);
         free(dup_src);
+        free(p4k_items);
+        free(p4k_groups);
         return -1;
     }
     ctx->job_cursor = (uint32_t)((slot + 1) % Q4_ENG_MAX_JOBS);
 
     eng_job_t *j = &ctx->jobs[slot];
-    j->active         = true;
-    j->done           = false;
-    j->err            = 0;
-    j->use_cache      = use_cache;
-    j->row_ids        = owned_row_ids;
-    j->unique_indices = unique_indices;
-    j->dup_src        = dup_src;
-    j->n_rows         = n_rows;
-    j->n_unique       = n_unique;
+    j->active          = true;
+    j->done            = false;
+    j->err             = 0;
+    j->use_cache       = use_cache;
+    j->is_q4e2         = is_q4e2;
+    j->q4e2_page_crc32 = is_q4e2 ? ctx->q4e2_page_crc32 : false;
+    j->q4e2_rpp        = is_q4e2 ? ctx->q4e2_hdr.rows_per_page : 0u;
+    j->q4e2_scale_off  = is_q4e2 ? ctx->q4e2_hdr.scale_region_offset : 0u;
+    j->clk_n_sets      = clk_n_sets;
+    j->q4e2_lut16      = is_q4e2 ? ctx->q4e2_hdr.lut16 : NULL;
+    j->row_ids         = owned_row_ids;
+    j->unique_indices  = unique_indices;
+    j->dup_src         = dup_src;
+    j->p4k_items       = p4k_items;
+    j->p4k_groups      = p4k_groups;
+    j->n_rows          = n_rows;
+    j->n_unique        = n_unique;
+    j->n_work          = n_work;
     atomic_store_explicit(&j->next_idx, 0, memory_order_relaxed);
     atomic_store_explicit(&j->completed, 0, memory_order_relaxed);
-    j->out_fp32     = out_fp32;
-    j->out_raw      = out_raw;
-    j->fd           = fd;
-    j->o_direct     = o_direct;
-    j->data_offset  = data_offset;
-    j->num_rows_max = num_rows_max;
-    j->qtype        = qtype;
-    j->dim          = dim;
-    j->row_bytes    = row_bytes;
-    j->row_stride   = row_stride;
-    j->global_scale = global_scale;
+    j->out_fp32         = out_fp32;
+    j->out_raw          = out_raw;
+    j->fd               = fd;
+    j->o_direct         = o_direct;
+    j->data_offset      = data_offset;
+    j->num_rows_max     = num_rows_max;
+    j->qtype            = qtype;
+    j->dim              = dim;
+    j->row_bytes        = row_bytes;
+    j->row_stride       = row_stride;
+    j->global_scale     = global_scale;
+    j->img_pad_save_tok = SIZE_MAX;
+    j->vid_pad_save_tok = SIZE_MAX;
+    j->max_workers      = max_workers;
+    j->submit_ns        = q4_now_ns();
+    j->done_ns          = 0ULL;
 
     pthread_cond_broadcast(&ctx->cv_work);
     pthread_mutex_unlock(&ctx->mu);
     return slot;
 }
 
-int q4_engram_prefetch_async(q4_engram_ctx_t *ctx,
-                             const int32_t *hist_tokens,
-                             size_t hist_len,
-                             size_t start_idx,
-                             size_t n_tok,
-                             float *out_fp32,
-                             uint8_t *out_raw) {
+int q4_engram_prefetch_async_ex(q4_engram_ctx_t *ctx,
+                                const int32_t *hist_tokens,
+                                size_t hist_len,
+                                size_t start_idx,
+                                size_t n_tok,
+                                float *out_fp32,
+                                uint8_t *out_raw,
+                                uint32_t max_workers) {
     if (!ctx || ctx->fd < 0 || !hist_tokens || n_tok == 0) return -1;
     size_t n_rows = n_tok * Q4_PLE_TOTAL_HEADS;
     uint64_t *rids = (uint64_t *)malloc(n_rows * sizeof(uint64_t));
@@ -979,13 +1600,15 @@ int q4_engram_prefetch_async(q4_engram_ctx_t *ctx,
 
     size_t first_img3 = SIZE_MAX;
     size_t n_img3 = 0u;
+    size_t first_vid3 = SIZE_MAX;
+    size_t n_vid3 = 0u;
     for (size_t i = 0; i < n_tok; i++) {
         size_t pos = start_idx + i;
         int32_t t0  = (pos < hist_len) ? hist_tokens[pos] : -1;
         int32_t tm1 = (pos >= 1 && pos - 1 < hist_len) ? hist_tokens[pos - 1] : -1;
         int32_t tm2 = (pos >= 2 && pos - 2 < hist_len) ? hist_tokens[pos - 2] : -1;
-        /* #260: QWEN4_VISION_SPEC.md Section 5.3 - hash 248056 directly (NOT zeroed!),
-         * and cache repeated (248056,248056,248056) interior lookups for j>=2. */
+        /* #260 / v47 F4: hash 248056 & 248057 directly (NOT zeroed!), caching repeated
+         * (248056)^3 and (248057)^3 interior lookups for j>=2. */
         if (t0 == (int32_t)Q4_VIS_TOK_IMAGE_PAD &&
             tm1 == (int32_t)Q4_VIS_TOK_IMAGE_PAD &&
             tm2 == (int32_t)Q4_VIS_TOK_IMAGE_PAD) {
@@ -996,15 +1619,32 @@ int q4_engram_prefetch_async(q4_engram_ctx_t *ctx,
             memcpy(rids + i * Q4_PLE_TOTAL_HEADS, ctx->img_pad_rids, sizeof(ctx->img_pad_rids));
             if (first_img3 == SIZE_MAX) first_img3 = i;
             n_img3++;
+        } else if (t0 == (int32_t)Q4_VIS_TOK_VIDEO_PAD &&
+                   tm1 == (int32_t)Q4_VIS_TOK_VIDEO_PAD &&
+                   tm2 == (int32_t)Q4_VIS_TOK_VIDEO_PAD) {
+            if (!ctx->vid_pad_rids_valid) {
+                q4_engram_hash_token(ctx, tm2, tm1, t0, ctx->vid_pad_rids);
+                ctx->vid_pad_rids_valid = true;
+            }
+            memcpy(rids + i * Q4_PLE_TOTAL_HEADS, ctx->vid_pad_rids, sizeof(ctx->vid_pad_rids));
+            if (first_vid3 == SIZE_MAX) first_vid3 = i;
+            n_vid3++;
         } else {
             q4_engram_hash_token(ctx, tm2, tm1, t0, rids + i * Q4_PLE_TOTAL_HEADS);
         }
     }
     atomic_fetch_add_explicit(&ctx->stat_lookups, n_tok, memory_order_relaxed);
+    const float *cached_pad_vec = NULL;
     if (n_img3 == n_tok && ctx->img_pad_val_valid && out_fp32 && !out_raw) {
+        cached_pad_vec = ctx->img_pad_val;
+    } else if (n_vid3 == n_tok && ctx->vid_pad_val_valid && out_fp32 && !out_raw) {
+        cached_pad_vec = ctx->vid_pad_val;
+    }
+    if (cached_pad_vec != NULL) {
         free(rids);
         for (size_t i = 0; i < n_tok; i++) {
-            memcpy(out_fp32 + i * Q4_PLE_TOTAL_DIM, ctx->img_pad_val, sizeof(ctx->img_pad_val));
+            memcpy(out_fp32 + i * Q4_PLE_TOTAL_DIM, cached_pad_vec,
+                   Q4_PLE_TOTAL_DIM * sizeof(float));
         }
         pthread_mutex_lock(&ctx->mu);
         int slot = -1;
@@ -1013,29 +1653,49 @@ int q4_engram_prefetch_async(q4_engram_ctx_t *ctx,
         }
         if (slot >= 0) {
             eng_job_t *j = &ctx->jobs[slot];
+            uint64_t now = q4_now_ns();
             memset(j, 0, sizeof(*j));
             j->active = true; j->done = true; j->err = 0;
             j->img_pad_save_tok = SIZE_MAX;
+            j->vid_pad_save_tok = SIZE_MAX;
+            j->submit_ns = now;
+            j->done_ns   = now;
         }
         pthread_mutex_unlock(&ctx->mu);
         return slot;
     }
-    uint64_t max_r = ctx->hdr.n_rows_padded ? ctx->hdr.n_rows_padded : ctx->hdr.n_rows_active;
+    uint64_t max_r = ctx->is_q4e2 ? ctx->hdr.n_rows_active
+                                  : (ctx->hdr.n_rows_padded ? ctx->hdr.n_rows_padded : ctx->hdr.n_rows_active);
     int slot = submit_rows_job(ctx, ctx->fd, ctx->o_direct,
                                ctx->hdr.data_offset, max_r,
                                ctx->hdr.qtype, ctx->hdr.row_dim,
                                ctx->hdr.row_bytes, ctx->hdr.row_bytes,
                                ctx->hdr.global_scale,
-                               rids, n_rows, out_fp32, out_raw);
+                               rids, n_rows, out_fp32, out_raw, max_workers);
     if (slot >= 0) {
         pthread_mutex_lock(&ctx->mu);
         ctx->jobs[slot].img_pad_save_tok = (!ctx->img_pad_val_valid && out_fp32 && !out_raw) ? first_img3 : SIZE_MAX;
+        ctx->jobs[slot].vid_pad_save_tok = (!ctx->vid_pad_val_valid && out_fp32 && !out_raw) ? first_vid3 : SIZE_MAX;
         pthread_mutex_unlock(&ctx->mu);
     }
     return slot;
 }
 
-int q4_engram_wait(q4_engram_ctx_t *ctx, int job_id) {
+int q4_engram_prefetch_async(q4_engram_ctx_t *ctx,
+                             const int32_t *hist_tokens,
+                             size_t hist_len,
+                             size_t start_idx,
+                             size_t n_tok,
+                             float *out_fp32,
+                             uint8_t *out_raw) {
+    return q4_engram_prefetch_async_ex(ctx, hist_tokens, hist_len, start_idx, n_tok,
+                                       out_fp32, out_raw, 0u);
+}
+
+int q4_engram_wait_ex(q4_engram_ctx_t *ctx, int job_id,
+                      uint64_t *out_work_ns, uint64_t *out_wait_ns) {
+    if (out_work_ns) *out_work_ns = 0ULL;
+    if (out_wait_ns) *out_wait_ns = 0ULL;
     if (!ctx || job_id < 0 || job_id >= Q4_ENG_MAX_JOBS) return -1;
     uint64_t t0 = q4_now_ns();
     pthread_mutex_lock(&ctx->mu);
@@ -1043,6 +1703,7 @@ int q4_engram_wait(q4_engram_ctx_t *ctx, int job_id) {
     if (!j->active) { pthread_mutex_unlock(&ctx->mu); return -1; }
     while (!j->done) pthread_cond_wait(&ctx->cv_done, &ctx->mu);
     int err = j->err;
+    uint64_t work_ns = (j->done_ns > j->submit_ns) ? (j->done_ns - j->submit_ns) : 0ULL;
     if (j->dup_src) {
         /* Scatter-copy deduplicated duplicate rows byte-identically from canonical slot */
         for (size_t i = 0; i < j->n_rows; i++) {
@@ -1068,18 +1729,39 @@ int q4_engram_wait(q4_engram_ctx_t *ctx, int job_id) {
                sizeof(ctx->img_pad_val));
         ctx->img_pad_val_valid = true;
     }
+    if (err == 0 && j->out_fp32 && !ctx->vid_pad_val_valid &&
+        j->vid_pad_save_tok != SIZE_MAX &&
+        (j->vid_pad_save_tok + 1u) * Q4_PLE_TOTAL_HEADS <= j->n_rows &&
+        j->dim * Q4_PLE_TOTAL_HEADS == Q4_PLE_TOTAL_DIM) {
+        memcpy(ctx->vid_pad_val,
+               j->out_fp32 + j->vid_pad_save_tok * Q4_PLE_TOTAL_DIM,
+               sizeof(ctx->vid_pad_val));
+        ctx->vid_pad_val_valid = true;
+    }
     j->img_pad_save_tok = SIZE_MAX;
+    j->vid_pad_save_tok = SIZE_MAX;
     free(j->row_ids);
     free(j->unique_indices);
     free(j->dup_src);
+    free(j->p4k_items);
+    free(j->p4k_groups);
     j->row_ids        = NULL;
     j->unique_indices = NULL;
     j->dup_src        = NULL;
+    j->p4k_items      = NULL;
+    j->p4k_groups     = NULL;
     j->active = false;
     j->done = false;
     pthread_mutex_unlock(&ctx->mu);
-    atomic_fetch_add_explicit(&ctx->stat_wait_ns, q4_now_ns() - t0, memory_order_relaxed);
+    uint64_t wait_ns = q4_now_ns() - t0;
+    atomic_fetch_add_explicit(&ctx->stat_wait_ns, wait_ns, memory_order_relaxed);
+    if (out_work_ns) *out_work_ns = work_ns;
+    if (out_wait_ns) *out_wait_ns = wait_ns;
     return err;
+}
+
+int q4_engram_wait(q4_engram_ctx_t *ctx, int job_id) {
+    return q4_engram_wait_ex(ctx, job_id, NULL, NULL);
 }
 
 int q4_engram_read_rows_sync(q4_engram_ctx_t *ctx,
@@ -1091,13 +1773,14 @@ int q4_engram_read_rows_sync(q4_engram_ctx_t *ctx,
     uint64_t *cp = (uint64_t *)malloc(n_rows * sizeof(uint64_t));
     if (!cp) return -1;
     memcpy(cp, row_ids, n_rows * sizeof(uint64_t));
-    uint64_t max_r = ctx->hdr.n_rows_padded ? ctx->hdr.n_rows_padded : ctx->hdr.n_rows_active;
+    uint64_t max_r = ctx->is_q4e2 ? ctx->hdr.n_rows_active
+                                  : (ctx->hdr.n_rows_padded ? ctx->hdr.n_rows_padded : ctx->hdr.n_rows_active);
     int jid = submit_rows_job(ctx, ctx->fd, ctx->o_direct,
                               ctx->hdr.data_offset, max_r,
                               ctx->hdr.qtype, ctx->hdr.row_dim,
                               ctx->hdr.row_bytes, ctx->hdr.row_bytes,
                               ctx->hdr.global_scale,
-                              cp, n_rows, out_fp32, out_raw);
+                              cp, n_rows, out_fp32, out_raw, 0u);
     if (jid < 0) return -1;
     return q4_engram_wait(ctx, jid);
 }
@@ -1120,12 +1803,14 @@ int q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
         bool owned_sb = false;
         if (!sb || sb_sz < need) {
             void *tmp = NULL;
-            if (posix_memalign(&tmp, 4096, need) != 0 || !tmp) {
+            const size_t palign = q4_page_align_bytes();
+            size_t alloc_sz = (need < palign) ? palign : need;
+            if (posix_memalign(&tmp, palign, alloc_sz) != 0 || !tmp) {
                 pthread_mutex_unlock(&ctx->embd_mu);
                 return -1;
             }
             sb = (uint8_t *)tmp;
-            sb_sz = need;
+            sb_sz = alloc_sz;
             owned_sb = true;
         }
         const uint8_t *slice = NULL;
@@ -1154,7 +1839,7 @@ int q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
                               ctx->embd_offset, ctx->embd_vocab,
                               ctx->embd_qtype, ctx->embd_dim,
                               ctx->embd_row_bytes, ctx->embd_row_stride,
-                              1.0f, rids, n_tok, out_fp32, out_raw);
+                              1.0f, rids, n_tok, out_fp32, out_raw, 0u);
     if (jid < 0) return -1;
     return q4_engram_wait(ctx, jid);
 }
@@ -1168,13 +1853,20 @@ void q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out) {
     out->ufs_bytes_read       = atomic_load_explicit(&ctx->stat_ufs_bytes, memory_order_relaxed);
     out->total_wait_ns        = atomic_load_explicit(&ctx->stat_wait_ns, memory_order_relaxed);
     out->dedup_saved          = atomic_load_explicit(&ctx->stat_dedup_saved, memory_order_relaxed);
+    out->page_dedup_saved     = atomic_load_explicit(&ctx->stat_page_dedup_saved, memory_order_relaxed);
     out->cache_hits           = atomic_load_explicit(&ctx->stat_cache_hits, memory_order_relaxed);
     out->cache_misses         = atomic_load_explicit(&ctx->stat_cache_misses, memory_order_relaxed);
     q4_engram_ctx_t *m = (q4_engram_ctx_t *)ctx;
     pthread_mutex_lock(&m->cache_mu);
-    out->cache_entries        = ctx->lru_used;
-    out->cache_cap            = ctx->lru_cap;
-    out->cache_ram_mb         = (double)ctx->lru_alloc_bytes / (1024.0 * 1024.0);
+    if (ctx->is_q4e2) {
+        out->cache_entries    = atomic_load_explicit(&ctx->clk_used, memory_order_relaxed);
+        out->cache_cap        = ctx->clk_cap;
+        out->cache_ram_mb     = (double)ctx->clk_alloc_bytes / (1024.0 * 1024.0);
+    } else {
+        out->cache_entries    = ctx->lru_used;
+        out->cache_cap        = ctx->lru_cap;
+        out->cache_ram_mb     = (double)ctx->lru_alloc_bytes / (1024.0 * 1024.0);
+    }
     pthread_mutex_unlock(&m->cache_mu);
     out->o_direct_active      = ctx->o_direct;
     out->embd_o_direct_active = ctx->embd_o_direct;

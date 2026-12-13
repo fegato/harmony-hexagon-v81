@@ -5,13 +5,44 @@
 #   + static v81/G0/pic/libgcc.a libm.a => ZERO NEEDED shared libs (fixes 0x80000406!).
 #
 # Runs inside Docker: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
-# Usage: bash /work/dsp/build_dsp.sh [all|sim|host-ref|clean]
+# Usage: HEXAGON_ARCH=v81|v79 bash /work/dsp/build_dsp.sh [all|sim|host-ref|clean]
 set -euo pipefail
+
+HEXAGON_ARCH="${HEXAGON_ARCH:-v81}"
+case "${HEXAGON_ARCH}" in
+    v81)
+        ARCH_MFLAG="-mv81"
+        SIM_MFLAG="--mv81"
+        QURT_COMPUTE="computev81"
+        ELF_EFLAG="0x81"
+        ;;
+    v79)
+        ARCH_MFLAG="-mv79"
+        SIM_MFLAG="--mv79"
+        QURT_COMPUTE="computev79"
+        ELF_EFLAG="0x79"
+        ;;
+    *)
+        echo "ERROR: unsupported HEXAGON_ARCH=${HEXAGON_ARCH} (expected v81 or v79)" >&2
+        exit 1
+        ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 GEN_DIR="${BUILD_DIR}/gen"
+if [[ "${HEXAGON_ARCH}" == "v81" ]]; then
+    OBJ_DIR="${BUILD_DIR}"
+    SKEL_SO="${BUILD_DIR}/libq4_dsp_skel.so"
+    REPORT="${BUILD_DIR}/spill_report.txt"
+    SIM_ELF="${BUILD_DIR}/test_kernels_sim.elf"
+else
+    OBJ_DIR="${BUILD_DIR}/obj_${HEXAGON_ARCH}"
+    SKEL_SO="${BUILD_DIR}/libq4_dsp_skel_${HEXAGON_ARCH}.so"
+    REPORT="${BUILD_DIR}/spill_report_${HEXAGON_ARCH}.txt"
+    SIM_ELF="${BUILD_DIR}/test_kernels_sim_${HEXAGON_ARCH}.elf"
+fi
 
 HEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
 HEXAGON_TOOLS_ROOT="${HEXAGON_TOOLS_ROOT:-${HEXAGON_SDK_ROOT}/tools/HEXAGON_Tools/21.0.04}"
@@ -23,8 +54,8 @@ READELF="${TOOLS_BIN}/hexagon-llvm-readelf"
 SIM="${TOOLS_BIN}/hexagon-sim"
 QAIC="${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/bin/qaic"
 
-HEX_LIB_PIC="${HEXAGON_TOOLS_ROOT}/Tools/target/hexagon/lib/v81/G0/pic"
-QURT_LIB_PIC="${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/lib/pic/libqurt.a"
+HEX_LIB_PIC="${HEXAGON_TOOLS_ROOT}/Tools/target/hexagon/lib/${HEXAGON_ARCH}/G0/pic"
+QURT_LIB_PIC="${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/lib/pic/libqurt.a"
 
 MODE="${1:-all}"
 if [[ "${MODE}" == "clean" ]]; then
@@ -33,7 +64,7 @@ if [[ "${MODE}" == "clean" ]]; then
     exit 0
 fi
 
-mkdir -p "${BUILD_DIR}" "${GEN_DIR}"
+mkdir -p "${BUILD_DIR}" "${GEN_DIR}" "${OBJ_DIR}"
 
 if [[ "${MODE}" == "host-ref" ]]; then
     HOST_CC="${HOST_CC:-clang}"
@@ -48,6 +79,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/qsa_attn.c"
         "${SCRIPT_DIR}/moe_fused.c"
         "${SCRIPT_DIR}/spec_draft.c"
+        "${SCRIPT_DIR}/vision_vit.c"
     )
     "${HOST_CC}" -O3 -std=gnu11 -fPIC -shared -pthread \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
@@ -77,7 +109,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
 fi
 
 ARCH_FLAGS=(
-    -mv81
+    "${ARCH_MFLAG}"
     -mhvx
     -mhvx-length=128B
     -mhmx
@@ -90,9 +122,9 @@ INC_FLAGS=(
     "-I${HEXAGON_SDK_ROOT}/incs"
     "-I${HEXAGON_SDK_ROOT}/incs/stddef"
     "-I${HEXAGON_SDK_ROOT}/ipc/fastrpc/incs"
-    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/include"
-    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/include/qurt"
-    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/include/posix"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/include"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/include/qurt"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/include/posix"
     "-I${HEXAGON_SDK_ROOT}/libs/qhl_hmx/inc/qhblas_hmx"
 )
 
@@ -137,6 +169,7 @@ C_SRCS=(
     "${SCRIPT_DIR}/deltanet_hmx.c"
     "${SCRIPT_DIR}/qsa_attn.c"
     "${SCRIPT_DIR}/spec_draft.c"
+    "${SCRIPT_DIR}/vision_vit.c"
 )
 
 ASM_SRCS=(
@@ -147,10 +180,10 @@ ASM_SRCS=(
 )
 
 OBJS=()
-echo "[2/5] Compiling C sources (hexagon-clang -mv81 -mhvx-length=128B -mhmx -G0)..."
+echo "[2/5] Compiling C sources (hexagon-clang ${ARCH_MFLAG} -mhvx-length=128B -mhmx -G0)..."
 for src in "${C_SRCS[@]}"; do
     base="$(basename "${src}" .c)"
-    obj="${BUILD_DIR}/${base}.o"
+    obj="${OBJ_DIR}/${base}.o"
     "${CC}" "${CFLAGS[@]}" -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
 done
@@ -158,16 +191,15 @@ done
 echo "[3/5] Assembling hand-scheduled VLIW .S kernels..."
 for src in "${ASM_SRCS[@]}"; do
     base="$(basename "${src}" .S)"
-    obj="${BUILD_DIR}/${base}.o"
+    obj="${OBJ_DIR}/${base}.o"
     "${CC}" "${ASFLAGS[@]}" -c "${src}" -o "${obj}"
     OBJS+=("${obj}")
 done
 
-echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking libq4_dsp_skel.so (0 NEEDED libs)..."
-(cd "${BUILD_DIR}" && ar x "${QURT_LIB_PIC}" qurt_hmx_asm.o qurt_user_dma.o)
+echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking $(basename "${SKEL_SO}") (0 NEEDED libs)..."
+(cd "${OBJ_DIR}" && ar x "${QURT_LIB_PIC}" qurt_hmx_asm.o qurt_user_dma.o)
 
-SKEL_SO="${BUILD_DIR}/libq4_dsp_skel.so"
-"${CC}" -mv81 -G0 -fPIC -shared -nodefaultlibs \
+"${CC}" "${ARCH_MFLAG}" -G0 -fPIC -shared -nodefaultlibs \
     -Wl,-soname,libq4_dsp_skel.so \
     -Wl,-Bsymbolic \
     -Wl,--build-id \
@@ -176,28 +208,27 @@ SKEL_SO="${BUILD_DIR}/libq4_dsp_skel.so"
     -Wl,-L"${HEX_LIB_PIC}" \
     -o "${SKEL_SO}" \
     "${OBJS[@]}" \
-    "${BUILD_DIR}/qurt_hmx_asm.o" \
-    "${BUILD_DIR}/qurt_user_dma.o" \
+    "${OBJ_DIR}/qurt_hmx_asm.o" \
+    "${OBJ_DIR}/qurt_user_dma.o" \
     "${HEX_LIB_PIC}/libgcc.a" \
     "${HEX_LIB_PIC}/libm.a"
 
 echo "[5/5] Auditing ELF e_flags, NEEDED libs, inner-loop spills, calls & Tools 21.0.04 errata..."
-REPORT="${BUILD_DIR}/spill_report.txt"
-python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" \
-    "${BUILD_DIR}/hvx_dequant_iq.o" "${BUILD_DIR}/hmx_gemm_v81.o" "${BUILD_DIR}/hvx_elem_v81.o" "${BUILD_DIR}/hvx_fitq_v81.o" <<'PYEOF'
+python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" "${HEXAGON_ARCH}" "${ELF_EFLAG}" \
+    "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" "${OBJ_DIR}/hvx_fitq_v81.o" <<'PYEOF'
 import re, subprocess, sys
 
-objdump, readelf, skel_so, report_path, *objs = sys.argv[1:]
+objdump, readelf, skel_so, report_path, arch_name, elf_eflag, *objs = sys.argv[1:]
 lines_out = []
 errors = 0
 
 hdr = subprocess.check_output([readelf, "-h", skel_so], text=True)
 dyn = subprocess.check_output([readelf, "-d", skel_so], text=True)
 needed = [l.strip() for l in dyn.splitlines() if "(NEEDED)" in l]
-has_v81 = "0x81" in hdr
-lines_out.append(f"[ELF] v81_flag={has_v81}, needed_libs={len(needed)}")
-if not has_v81:
-    lines_out.append("ERROR: missing Hexagon v81 ELF e_flag 0x81")
+has_arch = elf_eflag in hdr
+lines_out.append(f"[ELF] {arch_name}_flag={has_arch}, needed_libs={len(needed)}")
+if not has_arch:
+    lines_out.append(f"ERROR: missing Hexagon {arch_name} ELF e_flag {elf_eflag}")
     errors += 1
 if needed:
     lines_out.append(f"ERROR: non-empty NEEDED breaks Android 16 Unsigned PD: {needed}")
@@ -266,7 +297,7 @@ PYEOF
 ls -lh "${SKEL_SO}" "${BUILD_DIR}/q4_dsp_stub.c" "${BUILD_DIR}/q4_dsp.h" "${REPORT}"
 
 if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_kernels_sim.c" ]]; then
-    echo "[sim] Building & running offline hexagon-sim --mv81 parity suite..."
+    echo "[sim] Building & running offline hexagon-sim ${SIM_MFLAG} parity suite..."
     "${CC}" "${ARCH_FLAGS[@]}" -O2 -std=gnu11 \
         "-I${SCRIPT_DIR}" \
         "-I${ROOT_DIR}/include" \
@@ -276,8 +307,8 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_kernels_sim.c" ]]; 
         "${SCRIPT_DIR}/asm/hvx_dequant_iq.S" \
         "${SCRIPT_DIR}/asm/hmx_gemm_v81.S" \
         "${SCRIPT_DIR}/asm/hvx_elem_v81.S" \
-        -lhexagon -lm -o "${BUILD_DIR}/test_kernels_sim.elf"
-    SIM_OUT="$("${SIM}" --mv81 "${BUILD_DIR}/test_kernels_sim.elf" 2>&1)"
+        -lhexagon -lm -o "${SIM_ELF}"
+    SIM_OUT="$("${SIM}" "${SIM_MFLAG}" "${SIM_ELF}" 2>&1)"
     echo "${SIM_OUT}"
     echo "${SIM_OUT}" | grep -q "SIM SUMMARY: fails=0 "
 fi

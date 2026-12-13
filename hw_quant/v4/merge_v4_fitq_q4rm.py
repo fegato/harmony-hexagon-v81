@@ -757,7 +757,11 @@ def _apply_sidecar_to_tdesc(td: list, new_fo: int, sc: dict, compute_crc: bool) 
         td[12 + p] = 0
     td[12] = nb  # plane_size[0]
     td[18] = int(sc.get("flags", td[18]))
-    td[19] = int(sc.get("fwht_seed", 0))
+    _fwht_seed = int(sc.get("fwht_seed", 0))
+    if (td[18] & (1 << 7)) and _fwht_seed == 0:
+        # Q4_TFLAG_FWHT_SIGNS with missing fwht_seed would silently skip Rademacher sign flips in DSP!
+        _fwht_seed = 0x5134524D  # Q4_FWHT_SEED_CANONICAL ("Q4RM")
+    td[19] = _fwht_seed
     td[20] = crc32_file(sc["path"], int(sc.get("offset", 0)), nb) if compute_crc else 0
     td[24] = int(sc["fmt_id"])
     td[25] = int(sc.get("fwht", 0 if int(sc["fmt_id"]) == Q4_QT_BF16 else td[25]))

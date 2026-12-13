@@ -244,8 +244,9 @@ q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
     kv->ram_bufs  = (uint8_t **)calloc(kv->max_ram_slots, sizeof(uint8_t *));
     kv->ram_owner = (uint32_t *)malloc(kv->max_ram_slots * sizeof(uint32_t));
     void *sc = NULL;
+    const size_t palign = q4_page_align_bytes();
     if (!kv->pages || !kv->ram_bufs || !kv->ram_owner ||
-        posix_memalign(&sc, 4096, kv->page_disk_bytes) != 0) {
+        posix_memalign(&sc, palign, kv->page_disk_bytes) != 0) {
         free(sc);
         q4_kv_destroy(kv);
         return NULL;
@@ -317,7 +318,7 @@ static int acquire_ram_slot_locked(q4_kv_cache_t *kv, uint32_t *out_slot) {
     /* 2. Lazy-grow a new 4KB-aligned RAM page up to max_ram_slots */
     if (kv->alloc_ram_slots < kv->max_ram_slots) {
         void *p = NULL;
-        if (posix_memalign(&p, 4096, kv->page_disk_bytes) != 0) return -1;
+        if (posix_memalign(&p, q4_page_align_bytes(), kv->page_disk_bytes) != 0) return -1;
         memset(p, 0, kv->page_disk_bytes);
         uint32_t s = kv->alloc_ram_slots++;
         kv->ram_bufs[s] = (uint8_t *)p;

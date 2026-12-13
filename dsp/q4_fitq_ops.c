@@ -134,14 +134,18 @@ void q4_fitq_copy_128b(void *dst, const void *src, uint32_t n_bytes) {
     memcpy(dst, src, n_bytes);
 }
 
-static inline void fitq_copy_section_safe(void *dst, const uint8_t *base,
-                                          uint32_t off, uint32_t n_bytes, uint32_t cap) {
+void q4_fitq_copy_section_safe(void *dst, const uint8_t *base,
+                               uint32_t off, uint32_t n_bytes, uint32_t cap) {
     const uint32_t padded = (n_bytes + 127u) & ~127u;
     if ((uint64_t)off + (uint64_t)padded <= (uint64_t)cap) {
         q4_fitq_copy_128b(dst, base + off, n_bytes);
     } else {
         memcpy(dst, base + off, n_bytes);
     }
+}
+
+uint32_t q4_fitq_tile_words_u32(uint32_t code_id) {
+    return fitq_tile_words((int)code_id);
 }
 
 #ifdef __hexagon__
@@ -330,9 +334,9 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
     *sum_a_out = sum;
 }
 
-static int fitq_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
-                                  uint32_t exp_rows, uint32_t exp_cols,
-                                  q4_fitq_mat_hdr_t *hdr) {
+int q4_fitq_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
+                              uint32_t exp_rows, uint32_t exp_cols,
+                              q4_fitq_mat_hdr_t *hdr) {
     if (!mat_base || mat_max_bytes < 128u || !hdr) return Q4_ERR_INVALID_ARG;
     q4_fitq_copy_128b(hdr, mat_base, 128u);
     if (hdr->magic != Q4_FITQ_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
@@ -366,7 +370,7 @@ static int fitq_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_byte
     return Q4_OK;
 }
 
-static void fitq_rot_in_inplace(float *x, uint32_t n_cols, uint16_t rot_in, const uint8_t *in_signs) {
+void q4_fitq_rot_in_inplace(float *x, uint32_t n_cols, uint16_t rot_in, const uint8_t *in_signs) {
     if (rot_in == 512u && (n_cols & 511u) == 0u) {
         q4_hvx_fwht512_presign_f32_v81(x, in_signs, n_cols >> 9);
     } else if (rot_in == 128u && (n_cols & 127u) == 0u) {
@@ -379,7 +383,7 @@ static void fitq_rot_in_inplace(float *x, uint32_t n_cols, uint16_t rot_in, cons
     }
 }
 
-static void fitq_rot_out_inplace(float *y, uint32_t n_rows, uint16_t rot_out, const uint8_t *out_signs) {
+void q4_fitq_rot_out_inplace(float *y, uint32_t n_rows, uint16_t rot_out, const uint8_t *out_signs) {
     if (rot_out == 128u && (n_rows & 127u) == 0u) {
         q4_hvx_fwht128_postsign_f32_v81(y, out_signs, n_rows >> 7);
     } else {
@@ -409,9 +413,9 @@ static void fitq_band_gemv_scalar(const uint32_t *band_tiles, uint32_t n_kt, uin
     }
 }
 
-static inline void fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
-                                  const int8_t *a_ptr, uint32_t a_stride,
-                                  int32_t *acc_dst, uint32_t kt_cnt, uint32_t step, int use_hvx) {
+void q4_fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
+                       const int8_t *a_ptr, uint32_t a_stride,
+                       int32_t *acc_dst, uint32_t kt_cnt, uint32_t step, int use_hvx) {
     if (kt_cnt == 0u) {
         memset(acc_dst, 0, (size_t)step * 512u * sizeof(int32_t));
         return;
@@ -423,7 +427,36 @@ static inline void fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
         } else if (step == 2u) {
             q4_hvx_fitq_t2_tile32_k2_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
         } else {
-            q4_hvx_fitq_t2_tile32_k1_v81(tiles_ptr, a_ptr, acc_dst, kt_cnt);
+            for (uint32_t s = 0u; s < step; ++s) {
+                q4_hvx_fitq_t2_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
+                                             acc_dst + (size_t)s * 512u, kt_cnt);
+            }
+        }
+        return;
+    }
+    if (use_hvx && code_id == FITQ_CODE_T2P5) {
+        if (step == 4u) {
+            q4_hvx_fitq_t2p5_tile32_k4_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else if (step == 2u) {
+            q4_hvx_fitq_t2p5_tile32_k2_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else {
+            for (uint32_t s = 0u; s < step; ++s) {
+                q4_hvx_fitq_t2p5_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
+                                               acc_dst + (size_t)s * 512u, kt_cnt);
+            }
+        }
+        return;
+    }
+    if (use_hvx && code_id == FITQ_CODE_T3) {
+        if (step == 4u) {
+            q4_hvx_fitq_t3_tile32_k4_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else if (step == 2u) {
+            q4_hvx_fitq_t3_tile32_k2_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else {
+            for (uint32_t s = 0u; s < step; ++s) {
+                q4_hvx_fitq_t3_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
+                                             acc_dst + (size_t)s * 512u, kt_cnt);
+            }
         }
         return;
     }
@@ -449,7 +482,7 @@ static inline void fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
     }
 }
 
-static inline void fitq_acc_add_512(int32_t *dst, const int32_t *src) {
+void q4_fitq_acc_add_512(int32_t *dst, const int32_t *src) {
 #ifdef __hexagon__
     HVX_Vector *d = (HVX_Vector *)dst;
     const HVX_Vector *s = (const HVX_Vector *)src;
@@ -485,7 +518,7 @@ static void fitq_mat_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
         const uint32_t *tp  = j->tiles + ((size_t)band * j->n_kt + kt0) * j->nw * 32u;
         const int8_t   *ap  = j->x_q + (size_t)kt0 * 16u;
         int32_t *dst = j->acc_pool + (size_t)tid * j->step * 512u;
-        fitq_run_slice(tp, j->code_id, ap, j->a_stride, dst, kt1 - kt0, j->step, j->use_hvx);
+        q4_fitq_run_slice(tp, j->code_id, ap, j->a_stride, dst, kt1 - kt0, j->step, j->use_hvx);
     }
 }
 
@@ -515,8 +548,8 @@ static void fitq_gu_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
         const uint32_t nw  = is_u ? j->u_nw : j->g_nw;
         const uint32_t *tp = (is_u ? j->u_tiles : j->g_tiles) + (size_t)kt0 * nw * 32u;
         int32_t *dst = j->acc_pool + (size_t)tid * j->step * 512u;
-        fitq_run_slice(tp, is_u ? j->u_code : j->g_code,
-                       j->x_q + (size_t)kt0 * 16u, j->a_stride, dst, kt1 - kt0, j->step, j->use_hvx);
+        q4_fitq_run_slice(tp, is_u ? j->u_code : j->g_code,
+                          j->x_q + (size_t)kt0 * 16u, j->a_stride, dst, kt1 - kt0, j->step, j->use_hvx);
     }
 }
 
@@ -535,7 +568,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
         scratch = sc_heap;
     }
     q4_fitq_mat_hdr_t *hdr = (q4_fitq_mat_hdr_t *)scratch->hdr0;
-    int rc = fitq_read_validate_hdr(mat_base, mat_max_bytes, exp_rows, exp_cols, hdr);
+    int rc = q4_fitq_read_validate_hdr(mat_base, mat_max_bytes, exp_rows, exp_cols, hdr);
     if (rc != Q4_OK) { free(sc_heap); return rc; }
 
     const uint32_t rows    = hdr->n_rows;
@@ -553,16 +586,16 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
         if (!srow_heap) { free(sc_heap); return Q4_ERR_INTERNAL; }
         srow_ddr = srow_heap;
     }
-    fitq_copy_section_safe(srow_ddr, mat_base, hdr->srow_off, rows * 2u, mat_max_bytes);
+    q4_fitq_copy_section_safe(srow_ddr, mat_base, hdr->srow_off, rows * 2u, mat_max_bytes);
 
     const uint8_t *in_signs = NULL;
     const uint8_t *out_signs = NULL;
     if ((hdr->flags & Q4_FITQ_FLAG_IN_SIGNS) && (cols >> 3) <= sizeof(scratch->insign0)) {
-        fitq_copy_section_safe(scratch->insign0, mat_base, hdr->insign_off, cols >> 3, mat_max_bytes);
+        q4_fitq_copy_section_safe(scratch->insign0, mat_base, hdr->insign_off, cols >> 3, mat_max_bytes);
         in_signs = scratch->insign0;
     }
     if ((hdr->flags & Q4_FITQ_FLAG_OUT_SIGNS) && (rows >> 3) <= sizeof(scratch->outsign0)) {
-        fitq_copy_section_safe(scratch->outsign0, mat_base, hdr->outsign_off, rows >> 3, mat_max_bytes);
+        q4_fitq_copy_section_safe(scratch->outsign0, mat_base, hdr->outsign_off, rows >> 3, mat_max_bytes);
         out_signs = scratch->outsign0;
     }
 
@@ -620,7 +653,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
                 }
 #endif
                 memcpy(xrot, xs, (size_t)cols * sizeof(float));
-                fitq_rot_in_inplace(xrot, cols, hdr->rot_in, in_signs);
+                q4_fitq_rot_in_inplace(xrot, cols, hdr->rot_in, in_signs);
                 q4_hvx_quant_vec_i8_sum(xrot, cols, xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
             }
             cur_xq  = xq_buf;
@@ -653,12 +686,12 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
             for (uint32_t b = 0u; b < n_bands; ++b) {
                 int32_t *acc0 = acc_pool + ((size_t)(b * splits) * step + s) * 512u;
                 for (uint32_t sp = 1u; sp < splits; ++sp) {
-                    fitq_acc_add_512(acc0, acc_pool + ((size_t)(b * splits + sp) * step + s) * 512u);
+                    q4_fitq_acc_add_512(acc0, acc_pool + ((size_t)(b * splits + sp) * step + s) * 512u);
                 }
                 q4_hvx_fitq_epilogue_512_v81(acc0, srow_ddr + b * 512u, sm, sa, hdr->c256, ys + b * 512u);
             }
             if (hdr->rot_out > 1u || out_signs != NULL) {
-                fitq_rot_out_inplace(ys, rows, hdr->rot_out, out_signs);
+                q4_fitq_rot_out_inplace(ys, rows, hdr->rot_out, out_signs);
             }
         }
         t0 += step;
@@ -689,8 +722,8 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
     }
     q4_fitq_mat_hdr_t *hg = (q4_fitq_mat_hdr_t *)scratch->hdr0;
     q4_fitq_mat_hdr_t *hu = (q4_fitq_mat_hdr_t *)scratch->hdr1;
-    int rc = fitq_read_validate_hdr(gate_base, gate_max_bytes, inter, dim, hg);
-    if (rc == Q4_OK) rc = fitq_read_validate_hdr(up_base, up_max_bytes, inter, dim, hu);
+    int rc = q4_fitq_read_validate_hdr(gate_base, gate_max_bytes, inter, dim, hg);
+    if (rc == Q4_OK) rc = q4_fitq_read_validate_hdr(up_base, up_max_bytes, inter, dim, hu);
     if (rc != Q4_OK) { free(sc_heap); return rc; }
     if (inter != 512u) {
         rc = q4_fitq_mat_forward_f32(sess, gate_base, gate_max_bytes, inter, dim,
@@ -705,15 +738,15 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
 
     uint16_t *gsrow = scratch->srow;
     uint16_t *usrow = scratch->srow + 512u;
-    fitq_copy_section_safe(gsrow, gate_base, hg->srow_off, 1024u, gate_max_bytes);
-    fitq_copy_section_safe(usrow, up_base,   hu->srow_off, 1024u, up_max_bytes);
+    q4_fitq_copy_section_safe(gsrow, gate_base, hg->srow_off, 1024u, gate_max_bytes);
+    q4_fitq_copy_section_safe(usrow, up_base,   hu->srow_off, 1024u, up_max_bytes);
     const uint8_t *gos = NULL, *uos = NULL;
     if (hg->flags & Q4_FITQ_FLAG_OUT_SIGNS) {
-        fitq_copy_section_safe(scratch->outsign0, gate_base, hg->outsign_off, 64u, gate_max_bytes);
+        q4_fitq_copy_section_safe(scratch->outsign0, gate_base, hg->outsign_off, 64u, gate_max_bytes);
         gos = scratch->outsign0;
     }
     if (hu->flags & Q4_FITQ_FLAG_OUT_SIGNS) {
-        fitq_copy_section_safe(scratch->outsign1, up_base, hu->outsign_off, 64u, up_max_bytes);
+        q4_fitq_copy_section_safe(scratch->outsign1, up_base, hu->outsign_off, 64u, up_max_bytes);
         uos = scratch->outsign1;
     }
 
@@ -751,15 +784,15 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
             int32_t *ga = scratch->acc + (size_t)s * 512u;
             int32_t *ua = scratch->acc + ((size_t)splits * step + s) * 512u;
             for (uint32_t sp = 1u; sp < splits; ++sp) {
-                fitq_acc_add_512(ga, scratch->acc + ((size_t)sp * step + s) * 512u);
-                fitq_acc_add_512(ua, scratch->acc + ((size_t)(splits + sp) * step + s) * 512u);
+                q4_fitq_acc_add_512(ga, scratch->acc + ((size_t)sp * step + s) * 512u);
+                q4_fitq_acc_add_512(ua, scratch->acc + ((size_t)(splits + sp) * step + s) * 512u);
             }
             float *gy = g_out + (size_t)(t0 + s) * 512u;
             float *uy = u_out + (size_t)(t0 + s) * 512u;
             q4_hvx_fitq_epilogue_512_v81(ga, gsrow, x_scale[t0 + s] * hg->unit_f32, x_sum[t0 + s], hg->c256, gy);
             q4_hvx_fitq_epilogue_512_v81(ua, usrow, x_scale[t0 + s] * hu->unit_f32, x_sum[t0 + s], hu->c256, uy);
-            if (hg->rot_out > 1u || gos) fitq_rot_out_inplace(gy, 512u, hg->rot_out, gos);
-            if (hu->rot_out > 1u || uos) fitq_rot_out_inplace(uy, 512u, hu->rot_out, uos);
+            if (hg->rot_out > 1u || gos) q4_fitq_rot_out_inplace(gy, 512u, hg->rot_out, gos);
+            if (hu->rot_out > 1u || uos) q4_fitq_rot_out_inplace(uy, 512u, hu->rot_out, uos);
         }
         t0 += step;
     }

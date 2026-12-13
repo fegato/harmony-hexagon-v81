@@ -7,6 +7,7 @@
 #   ./build_host.sh host-ref [--clean]     Native host parity binary linking dsp/build/libq4_host_ref.a
 #   ./build_host.sh android-cpu [--clean]  ARM64 Android 35 standalone CPU-ref binary (inside Docker)
 #   ./build_host.sh android [--clean]      ARM64 Android 35 Hexagon v81 binary (inside Docker)
+#   ./build_host.sh android-jni [--clean]  ARM64 Android 35 16KB-aligned Play-Store JNI libharmony_engine.so
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,9 +21,9 @@ CLEAN="${Q4_CLEAN:-0}"
 for arg in "$@"; do
     case "${arg}" in
         --clean) CLEAN=1 ;;
-        cpu|host-ref|android-cpu|android) MODE="${arg}" ;;
+        cpu|host-ref|android-cpu|android|android-jni) MODE="${arg}" ;;
         *)
-            echo "Usage: $0 [cpu|host-ref|android-cpu|android] [--clean]" >&2
+            echo "Usage: $0 [cpu|host-ref|android-cpu|android|android-jni] [--clean]" >&2
             exit 2
             ;;
     esac
@@ -145,6 +146,7 @@ link_needs_rebuild() {
 CORE_SRCS=(
     "${SCRIPT_DIR}/sampler.c"
     "${SCRIPT_DIR}/tokenizer.c"
+    "${SCRIPT_DIR}/tool_call.c"
     "${SCRIPT_DIR}/engram_ufs.c"
     "${SCRIPT_DIR}/tier2_neon.c"
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
@@ -255,6 +257,55 @@ case "${MODE}" in
             mv -f "${BUILD_DIR}/q4-npu.tmp.$$" "${BUILD_DIR}/q4-npu"
         fi
         ls -lh "${BUILD_DIR}/q4-npu"
+        ;;
+
+    android-jni)
+        NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
+        SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+        RPC_INC="-I${SDK}/incs -I${SDK}/incs/stddef -I${SDK}/ipc/fastrpc/incs"
+        OBJ_DIR="${BUILD_DIR}/obj_android_jni"
+        STUB_SRC=""
+        if [[ -f "${ROOT_DIR}/dsp/build/q4_dsp_stub.c" ]]; then
+            STUB_SRC="${ROOT_DIR}/dsp/build/q4_dsp_stub.c"
+            RPC_INC+=" -I${ROOT_DIR}/dsp/build"
+        else
+            echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling libharmony_engine.so in cpu-ref fallback"
+        fi
+        # Play-Store 2026 compliant build (#456):
+        # - Base ARMv8.2+fp16+dotprod (zero SIGILL on ARMv8.2; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
+        # - Runtime dlopen("libcdsprpc.so") via fastrpc_dl.c (ZERO libcdsprpc.so in DT_NEEDED, ZERO RUNPATH!)
+        # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 7 JNI symbols
+        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIC -DQ4_ANDROID_APK_DLOPEN"
+        STUB_CFLAGS="${CFLAGS} -Wno-unused-parameter -Wno-incompatible-pointer-types"
+        VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
+        echo "[build] ARM64 Android API 35 16KB-aligned Play-Store JNI shared library (${CC}, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}|${STUB_SRC}|${VERSION_MAP}"
+        OBJS=()
+        for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" \
+                 "${SCRIPT_DIR}/engram_neon.S" \
+                 "${SCRIPT_DIR}/fastrpc_dl.c" \
+                 "${SCRIPT_DIR}/android_jni.c"; do
+            compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${s}"
+            OBJS+=("${COMPILED_OBJ}")
+        done
+        if [[ -n "${STUB_SRC}" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${STUB_CFLAGS}" "${STUB_SRC}"
+            OBJS+=("${COMPILED_OBJ}")
+        fi
+        if link_needs_rebuild "${BUILD_DIR}/libharmony_engine.so" "${OBJS[@]}" "${VERSION_MAP}"; then
+            "${CC}" -shared -fPIC -O3 -march=armv8.2-a+fp16+dotprod \
+                -Wl,-z,max-page-size=16384 \
+                -Wl,--soname,libharmony_engine.so \
+                -Wl,--version-script="${VERSION_MAP}" \
+                -Wl,--exclude-libs,ALL \
+                "${OBJS[@]}" -lc -lm -ldl -llog -landroid \
+                -o "${BUILD_DIR}/libharmony_engine.so.tmp.$$"
+            "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+                "${BUILD_DIR}/libharmony_engine.so.tmp.$$" || true
+            mv -f "${BUILD_DIR}/libharmony_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_engine.so"
+        fi
+        ls -lh "${BUILD_DIR}/libharmony_engine.so"
         ;;
 
     host-ref)

@@ -214,6 +214,12 @@ struct q4_tokenizer {
     int32_t  im_end_id;
     int32_t  think_open_id;
     int32_t  think_close_id;
+    int32_t  vision_start_id;
+    int32_t  vision_end_id;
+    int32_t  image_pad_id;
+    int32_t  video_pad_id;
+    int32_t  tool_open_id;
+    int32_t  tool_close_id;
 
     uint8_t  *blob;       /* concatenated raw UTF-8/byte token pieces */
     size_t    blob_size;
@@ -511,6 +517,25 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
         fclose(f); q4_tok_free(tok); return NULL;
     }
 
+    tok->vision_start_id = q4_tok_special_id(tok, "<|vision_start|>");
+    if (tok->vision_start_id < 0 && tok->vocab_size > Q4_TOK_VISION_START)
+        tok->vision_start_id = (int32_t)Q4_TOK_VISION_START;
+    tok->vision_end_id = q4_tok_special_id(tok, "<|vision_end|>");
+    if (tok->vision_end_id < 0 && tok->vocab_size > Q4_TOK_VISION_END)
+        tok->vision_end_id = (int32_t)Q4_TOK_VISION_END;
+    tok->image_pad_id = q4_tok_special_id(tok, "<|image_pad|>");
+    if (tok->image_pad_id < 0 && tok->vocab_size > Q4_TOK_IMAGE_PAD)
+        tok->image_pad_id = (int32_t)Q4_TOK_IMAGE_PAD;
+    tok->video_pad_id = q4_tok_special_id(tok, "<|video_pad|>");
+    if (tok->video_pad_id < 0 && tok->vocab_size > Q4_TOK_VIDEO_PAD)
+        tok->video_pad_id = (int32_t)Q4_TOK_VIDEO_PAD;
+    tok->tool_open_id = q4_tok_special_id(tok, "<tool_call>");
+    if (tok->tool_open_id < 0 && tok->vocab_size > Q4_TOK_TOOL_CALL_START)
+        tok->tool_open_id = (int32_t)Q4_TOK_TOOL_CALL_START;
+    tok->tool_close_id = q4_tok_special_id(tok, "</tool_call>");
+    if (tok->tool_close_id < 0 && tok->vocab_size > Q4_TOK_TOOL_CALL_END)
+        tok->tool_close_id = (int32_t)Q4_TOK_TOOL_CALL_END;
+
     if (hdr.n_merges > 0 && hdr.merges_off != 0) {
         size_t mcap = next_pow2((size_t)hdr.n_merges * 2 + 16);
         tok->mtab = (merge_slot_t *)malloc(mcap * sizeof(merge_slot_t));
@@ -548,14 +573,20 @@ q4_tokenizer_t *q4_tok_create_dummy(uint32_t vocab_size) {
     if (!tok) return NULL;
 
     bool full = (vocab_size > Q4_TOK_THINK_CLOSE);
-    tok->vocab_size     = vocab_size;
-    tok->eot_id         = full ? Q4_TOK_ENDOFTEXT  : 256;
-    tok->bos_id         = tok->eot_id;
-    tok->im_start_id    = full ? Q4_TOK_IM_START   : 257;
-    tok->im_end_id      = full ? Q4_TOK_IM_END     : 258;
-    tok->eos_id         = tok->im_end_id;
-    tok->think_open_id  = full ? Q4_TOK_THINK_OPEN : 259;
-    tok->think_close_id = full ? Q4_TOK_THINK_CLOSE: 260;
+    tok->vocab_size      = vocab_size;
+    tok->eot_id          = full ? (int32_t)Q4_TOK_ENDOFTEXT       : 256;
+    tok->bos_id          = tok->eot_id;
+    tok->im_start_id     = full ? (int32_t)Q4_TOK_IM_START        : 257;
+    tok->im_end_id       = full ? (int32_t)Q4_TOK_IM_END          : 258;
+    tok->eos_id          = tok->im_end_id;
+    tok->think_open_id   = full ? (int32_t)Q4_TOK_THINK_OPEN      : 259;
+    tok->think_close_id  = full ? (int32_t)Q4_TOK_THINK_CLOSE     : 260;
+    tok->vision_start_id = full ? (int32_t)Q4_TOK_VISION_START    : 261;
+    tok->vision_end_id   = full ? (int32_t)Q4_TOK_VISION_END      : 262;
+    tok->image_pad_id    = full ? (int32_t)Q4_TOK_IMAGE_PAD       : 263;
+    tok->video_pad_id    = full ? (int32_t)Q4_TOK_VIDEO_PAD       : 264;
+    tok->tool_open_id    = full ? (int32_t)Q4_TOK_TOOL_CALL_START : 265;
+    tok->tool_close_id   = full ? (int32_t)Q4_TOK_TOOL_CALL_END   : 266;
 
     tok->piece_off  = (uint32_t *)calloc(vocab_size, sizeof(uint32_t));
     tok->piece_len  = (uint16_t *)calloc(vocab_size, sizeof(uint16_t));
@@ -572,11 +603,17 @@ q4_tokenizer_t *q4_tok_create_dummy(uint32_t vocab_size) {
         tok->blob[pos++] = 0;
     }
     struct { int32_t id; const char *s; } sps[] = {
-        { tok->eot_id,         "<|endoftext|>" },
-        { tok->im_start_id,    "<|im_start|>" },
-        { tok->im_end_id,      "<|im_end|>" },
-        { tok->think_open_id,  "<think>" },
-        { tok->think_close_id, "</think>" },
+        { tok->eot_id,          "<|endoftext|>" },
+        { tok->im_start_id,     "<|im_start|>" },
+        { tok->im_end_id,       "<|im_end|>" },
+        { tok->think_open_id,   "<think>" },
+        { tok->think_close_id,  "</think>" },
+        { tok->vision_start_id, "<|vision_start|>" },
+        { tok->vision_end_id,   "<|vision_end|>" },
+        { tok->image_pad_id,    "<|image_pad|>" },
+        { tok->video_pad_id,    "<|video_pad|>" },
+        { tok->tool_open_id,    "<tool_call>" },
+        { tok->tool_close_id,   "</tool_call>" },
     };
     for (size_t i = 0; i < sizeof(sps) / sizeof(sps[0]); i++) {
         size_t l = strlen(sps[i].s);
@@ -1109,6 +1146,484 @@ int32_t q4_tok_apply_chat_template(const q4_tokenizer_t *tok,
     return (int32_t)v.len;
 }
 
+/* ============================================================================
+ * Extended Qwen4 Segment-Based Chat Encoder (v47: Tools + Video + Anti-Injection)
+ * Byte-for-byte port of Qwen/Qwen4-35B-A3B encoding_qwen4.py & processing_qwen4.py
+ * ============================================================================ */
+
+static void trim_leading_utf8(const char *s, size_t len, const char **out_p, size_t *out_len) {
+    size_t a = 0;
+    while (a < len) {
+        uint32_t cp = 0;
+        size_t st = utf8_decode_one((const uint8_t *)(s + a), len - a, &cp);
+        if (!uc_is_space(cp)) break;
+        a += st;
+    }
+    *out_p = s + a;
+    *out_len = len - a;
+}
+
+static void trim_trailing_utf8(const char *s, size_t len, const char **out_p, size_t *out_len) {
+    /* Walk forward tracking end of last non-space codepoint (exact UTF-8 safe) */
+    size_t pos = 0, last_nonspace_end = 0;
+    while (pos < len) {
+        uint32_t cp = 0;
+        size_t st = utf8_decode_one((const uint8_t *)(s + pos), len - pos, &cp);
+        pos += st;
+        if (!uc_is_space(cp)) last_nonspace_end = pos;
+    }
+    *out_p = s;
+    *out_len = last_nonspace_end;
+}
+
+static void trim_span_utf8(const char *s, const char **out_p, size_t *out_len) {
+    if (!s) { *out_p = ""; *out_len = 0; return; }
+    const char *p = NULL;
+    size_t l = 0;
+    trim_leading_utf8(s, strlen(s), &p, &l);
+    trim_trailing_utf8(p, l, out_p, out_len);
+}
+
+static void id_vec_push_seg(id_vec_t *v, const q4_tokenizer_t *tok,
+                            const char *s, size_t len, bool allow_special) {
+    if (!s || len == 0 || v->oom) return;
+    int32_t need = q4_tok_encode(tok, s, len, allow_special, NULL, 0);
+    if (need <= 0) return;
+    id_vec_reserve(v, (size_t)need);
+    if (v->oom) return;
+    q4_tok_encode(tok, s, len, allow_special, v->data + v->len, need);
+    v->len += (size_t)need;
+}
+
+static void id_vec_push_repeat(id_vec_t *v, int32_t id, uint32_t count) {
+    if (count == 0 || v->oom) return;
+    id_vec_reserve(v, (size_t)count);
+    if (v->oom) return;
+    for (uint32_t i = 0; i < count; i++) v->data[v->len++] = id;
+}
+
+void q4_chat_encode_opts_default(q4_chat_encode_opts_t *opts) {
+    if (!opts) return;
+    memset(opts, 0, sizeof(*opts));
+    opts->reasoning_effort      = Q4_THINK_HIGH;
+    opts->preserve_thinking     = true;
+    opts->add_generation_prompt = true;
+    opts->reorder_tool_results  = true;
+    opts->tool_choice           = Q4_TOOL_CHOICE_AUTO;
+}
+
+int q4_resolve_thinking_controls(bool has_en, bool en,
+                                 bool has_ef, q4_think_effort_t ef,
+                                 q4_think_effort_t default_ef,
+                                 q4_think_effort_t *out_ef) {
+    if (!out_ef) return -1;
+    if ((int)default_ef < Q4_THINK_OFF || (int)default_ef > Q4_THINK_XHIGH) return -1;
+    if (has_ef && ((int)ef < Q4_THINK_OFF || (int)ef > Q4_THINK_XHIGH)) return -1;
+
+    if (!has_en) {
+        *out_ef = has_ef ? ef : default_ef;
+        return 0;
+    }
+    if (!en) {
+        if (!has_ef || ef == Q4_THINK_OFF) {
+            *out_ef = Q4_THINK_OFF;
+            return 0;
+        }
+        return -1; /* Conflict: enable_thinking=false with low/high/xhigh */
+    }
+    /* has_en && en == true */
+    if (!has_ef) {
+        *out_ef = Q4_THINK_HIGH; /* Official THINKING_MAPPING: (true, None) -> "high" */
+        return 0;
+    }
+    if (ef == Q4_THINK_OFF) {
+        return -1; /* Conflict: enable_thinking=true with off */
+    }
+    *out_ef = ef;
+    return 0;
+}
+
+/* Stable all-or-nothing tool result reordering (encoding_qwen4.py:485-561) */
+int q4_tok_reorder_tool_messages(q4_chat_msg_ex_t *msgs, size_t n_msgs) {
+    if (!msgs || n_msgs == 0) return 0;
+
+    const q4_tool_call_msg_t *last_tcs = NULL;
+    size_t last_n_tcs = 0;
+
+    size_t i = 0;
+    while (i < n_msgs) {
+        const char *role = msgs[i].role ? msgs[i].role : "";
+        if (strcmp(role, "assistant") == 0) {
+            last_tcs = msgs[i].tool_calls;
+            last_n_tcs = msgs[i].n_tool_calls;
+            i++;
+            continue;
+        }
+        if (strcmp(role, "tool") != 0) {
+            /* Non-assistant non-tool turns do NOT clear id_index */
+            i++;
+            continue;
+        }
+        size_t s = i;
+        while (i < n_msgs && msgs[i].role && strcmp(msgs[i].role, "tool") == 0) i++;
+        size_t run_len = i - s;
+        if (run_len <= 1 || !last_tcs || last_n_tcs == 0) continue;
+
+        size_t *pos_arr = (size_t *)malloc(run_len * sizeof(size_t));
+        if (!pos_arr) return -1;
+        bool all_resolved = true;
+        for (size_t k = 0; k < run_len; k++) {
+            const char *cid = msgs[s + k].tool_call_id;
+            size_t found = 0;
+            if (cid && cid[0]) {
+                for (size_t t = 0; t < last_n_tcs; t++) {
+                    if (last_tcs[t].id && strcmp(last_tcs[t].id, cid) == 0) {
+                        found = t + 1; /* 1-based; first occurrence wins */
+                        break;
+                    }
+                }
+            }
+            if (found == 0) { all_resolved = false; break; }
+            pos_arr[k] = found;
+        }
+        if (all_resolved) {
+            /* Stable insertion sort by (pos_arr[k], original_offset) */
+            for (size_t k = 1; k < run_len; k++) {
+                q4_chat_msg_ex_t key_msg = msgs[s + k];
+                size_t key_pos = pos_arr[k];
+                size_t j = k;
+                while (j > 0 && pos_arr[j - 1] > key_pos) {
+                    msgs[s + j] = msgs[s + j - 1];
+                    pos_arr[j] = pos_arr[j - 1];
+                    j--;
+                }
+                msgs[s + j] = key_msg;
+                pos_arr[j] = key_pos;
+            }
+        }
+        free(pos_arr);
+    }
+    return 0;
+}
+
+static bool emit_media_part(id_vec_t *v, const q4_tokenizer_t *tok,
+                            const q4_content_part_t *part,
+                            const q4_chat_encode_opts_t *opts) {
+    if (part->kind == Q4_PART_IMAGE) {
+        if (tok->vision_start_id < 0 || tok->vision_end_id < 0 || tok->image_pad_id < 0)
+            return false;
+        id_vec_push(v, tok->vision_start_id);
+        uint32_t m = 1u;
+        if (opts && opts->images) {
+            if (part->media_idx >= opts->n_images) return false;
+            m = opts->images[part->media_idx].frame_seqlen;
+            if (m == 0u) m = 1u;
+        }
+        id_vec_push_repeat(v, tok->image_pad_id, m);
+        id_vec_push(v, tok->vision_end_id);
+        return !v->oom;
+    }
+    if (part->kind == Q4_PART_VIDEO) {
+        if (tok->vision_start_id < 0 || tok->vision_end_id < 0 || tok->video_pad_id < 0)
+            return false;
+        /* Outer <|vision_start|> preserved per processing_qwen4.py:12-45, 591-617 */
+        id_vec_push(v, tok->vision_start_id);
+        if (opts && opts->videos) {
+            if (part->media_idx >= opts->n_videos) return false;
+            const q4_vis_expand_desc_t *vd = &opts->videos[part->media_idx];
+            uint32_t nt = vd->grid_t ? vd->grid_t : 1u;
+            uint32_t fsl = vd->frame_seqlen ? vd->frame_seqlen : 1u;
+            for (uint32_t f = 0; f < nt; f++) {
+                double ts = vd->timestamps ? vd->timestamps[f] : (double)f;
+                char tbuf[64];
+                int tn = snprintf(tbuf, sizeof(tbuf), "<%.1f seconds>", ts);
+                if (tn > 0) id_vec_push_seg(v, tok, tbuf, (size_t)tn, true);
+                id_vec_push(v, tok->vision_start_id);
+                id_vec_push_repeat(v, tok->video_pad_id, fsl);
+                id_vec_push(v, tok->vision_end_id);
+            }
+        } else {
+            id_vec_push(v, tok->video_pad_id);
+        }
+        id_vec_push(v, tok->vision_end_id);
+        return !v->oom;
+    }
+    return false;
+}
+
+static bool emit_msg_content_parts(id_vec_t *v, const q4_tokenizer_t *tok,
+                                   const q4_chat_msg_ex_t *m,
+                                   const q4_chat_encode_opts_t *opts,
+                                   bool trim_outer_text) {
+    if (m->n_parts == 0 || !m->parts) {
+        if (!m->content || !m->content[0]) return true;
+        if (trim_outer_text) {
+            const char *p = NULL;
+            size_t l = 0;
+            trim_span_utf8(m->content, &p, &l);
+            if (l > 0) id_vec_push_seg(v, tok, p, l, false);
+        } else {
+            id_vec_push_seg(v, tok, m->content, strlen(m->content), false);
+        }
+        return !v->oom;
+    }
+
+    /* When trimming outer whitespace on assistant parts (encoding_qwen4.py:410-431),
+     * precompute per-part text slices so leading/trailing trim stops at any non-text part. */
+    const char **ptrs = (const char **)calloc(m->n_parts, sizeof(const char *));
+    size_t *lens = (size_t *)calloc(m->n_parts, sizeof(size_t));
+    if (!ptrs || !lens) { free(ptrs); free(lens); return false; }
+
+    for (size_t k = 0; k < m->n_parts; k++) {
+        if (m->parts[k].kind == Q4_PART_TEXT && m->parts[k].text) {
+            ptrs[k] = m->parts[k].text;
+            lens[k] = strlen(m->parts[k].text);
+        }
+    }
+    if (trim_outer_text) {
+        for (size_t k = 0; k < m->n_parts; k++) {
+            if (m->parts[k].kind != Q4_PART_TEXT) break;
+            if (lens[k] == 0) continue;
+            trim_leading_utf8(ptrs[k], lens[k], &ptrs[k], &lens[k]);
+            if (lens[k] > 0) break;
+        }
+        for (size_t k = m->n_parts; k > 0; k--) {
+            size_t idx = k - 1;
+            if (m->parts[idx].kind != Q4_PART_TEXT) break;
+            if (lens[idx] == 0) continue;
+            trim_trailing_utf8(ptrs[idx], lens[idx], &ptrs[idx], &lens[idx]);
+            if (lens[idx] > 0) break;
+        }
+    }
+
+    bool ok = true;
+    for (size_t k = 0; k < m->n_parts; k++) {
+        if (m->parts[k].kind == Q4_PART_TEXT) {
+            if (lens[k] > 0) id_vec_push_seg(v, tok, ptrs[k], lens[k], false);
+        } else {
+            if (!emit_media_part(v, tok, &m->parts[k], opts)) { ok = false; break; }
+        }
+        if (v->oom) { ok = false; break; }
+    }
+    free(ptrs);
+    free(lens);
+    return ok && !v->oom;
+}
+
+int32_t q4_tok_encode_chat_ex(const q4_tokenizer_t *tok,
+                              const q4_chat_msg_ex_t *msgs, size_t n_msgs,
+                              const q4_chat_encode_opts_t *opts,
+                              int32_t **out_ids) {
+    if (!tok || !out_ids) return -1;
+    *out_ids = NULL;
+
+    q4_chat_encode_opts_t def_opts;
+    if (!opts) {
+        q4_chat_encode_opts_default(&def_opts);
+        opts = &def_opts;
+    }
+
+    /* Step 1: Exact THINKING_MAPPING resolution */
+    q4_think_effort_t eff = Q4_THINK_HIGH;
+    if (q4_resolve_thinking_controls(opts->has_enable_thinking, opts->enable_thinking,
+                                     opts->has_reasoning_effort, opts->reasoning_effort,
+                                     opts->reasoning_effort, &eff) != 0) {
+        return -1;
+    }
+
+    /* Validate forced tool choice if specified */
+    if (opts->tool_choice == Q4_TOOL_CHOICE_FUNCTION) {
+        if (!opts->forced_tool_name || !opts->forced_tool_name[0] || opts->n_tools == 0) {
+            return -1;
+        }
+    }
+
+    /* Step 2: Shallow copy + role normalization ("developer" -> "system", reject invalid) */
+    q4_chat_msg_ex_t *work = NULL;
+    if (n_msgs > 0) {
+        if (!msgs) return -1;
+        work = (q4_chat_msg_ex_t *)malloc(n_msgs * sizeof(q4_chat_msg_ex_t));
+        if (!work) return -1;
+        memcpy(work, msgs, n_msgs * sizeof(q4_chat_msg_ex_t));
+        for (size_t i = 0; i < n_msgs; i++) {
+            if (!work[i].role) { free(work); return -1; }
+            if (strcmp(work[i].role, "developer") == 0) {
+                work[i].role = "system";
+            } else if (strcmp(work[i].role, "system") != 0 &&
+                       strcmp(work[i].role, "user") != 0 &&
+                       strcmp(work[i].role, "assistant") != 0 &&
+                       strcmp(work[i].role, "tool") != 0) {
+                free(work);
+                return -1;
+            }
+        }
+        /* preserve_thinking == false: strip reasoning_content strictly for i < last_user */
+        if (!opts->preserve_thinking) {
+            ssize_t last_user = -1;
+            for (size_t i = 0; i < n_msgs; i++) {
+                if (strcmp(work[i].role, "user") == 0) last_user = (ssize_t)i;
+            }
+            for (size_t i = 0; i < n_msgs; i++) {
+                if ((ssize_t)i < last_user && strcmp(work[i].role, "assistant") == 0) {
+                    work[i].reasoning_content = NULL;
+                }
+            }
+        }
+        /* Step 3: Stable all-or-nothing tool result reordering */
+        if (opts->reorder_tool_results) {
+            if (q4_tok_reorder_tool_messages(work, n_msgs) != 0) {
+                free(work);
+                return -1;
+            }
+        }
+    }
+
+    id_vec_t v = { NULL, 0, 0, false };
+
+    /* Step 4: Leading effort system turn (index 0) + optional # Tools block */
+    id_vec_push(&v, tok->im_start_id);
+    id_vec_push_seg(&v, tok, "system\n", 7, false);
+    {
+        char eff_line[64];
+        int en = snprintf(eff_line, sizeof(eff_line),
+                          "Reasoning effort is set to %s.", q4_think_to_str(eff));
+        if (en > 0) id_vec_push_seg(&v, tok, eff_line, (size_t)en, false);
+    }
+
+    bool include_tools = (opts->n_tools > 0 && opts->tools != NULL &&
+                          opts->tool_choice != Q4_TOOL_CHOICE_NONE);
+    if (include_tools) {
+        static const char kToolsProse1[] =
+            "# Tools\n\n"
+            "You may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            "<tools>\n";
+        static const char kToolsProse2[] =
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+        static const char kToolsExampleBody[] =
+            "<function={function-name}>\n"
+            "<parameter={parameter-name}>\n"
+            "{parameter-value}\n"
+            "</parameter>\n"
+            "</function>\n";
+
+        id_vec_push_seg(&v, tok, "\n\n", 2, true);
+        id_vec_push_seg(&v, tok, kToolsProse1, sizeof(kToolsProse1) - 1, true);
+        for (size_t t = 0; t < opts->n_tools; t++) {
+            const char *raw = opts->tools[t].raw_schema_json;
+            if (!raw || !raw[0]) { free(work); free(v.data); return -1; }
+            char *norm = q4_tool_normalize_schema_json(raw, strlen(raw), NULL);
+            if (!norm) { free(work); free(v.data); return -1; }
+            id_vec_push_seg(&v, tok, norm, strlen(norm), false /* anti-injection! */);
+            free(norm);
+            id_vec_push_seg(&v, tok, "\n", 1, true);
+            if (v.oom) { free(work); free(v.data); return -1; }
+        }
+        id_vec_push_seg(&v, tok, kToolsProse2, sizeof(kToolsProse2) - 1, true);
+        if (tok->tool_open_id < 0 || tok->tool_close_id < 0) {
+            free(work); free(v.data); return -1;
+        }
+        id_vec_push(&v, tok->tool_open_id);
+        id_vec_push_seg(&v, tok, "\n", 1, false);
+        id_vec_push_seg(&v, tok, kToolsExampleBody, sizeof(kToolsExampleBody) - 1, false);
+        id_vec_push(&v, tok->tool_close_id);
+    }
+    id_vec_push(&v, tok->im_end_id);
+    id_vec_push_seg(&v, tok, "\n", 1, false);
+
+    /* Step 5: Per-role rendering with independent segment tokenization */
+    for (size_t i = 0; i < n_msgs; i++) {
+        const q4_chat_msg_ex_t *m = &work[i];
+        if (strcmp(m->role, "system") == 0 || strcmp(m->role, "user") == 0) {
+            id_vec_push(&v, tok->im_start_id);
+            char hdr[16];
+            int hn = snprintf(hdr, sizeof(hdr), "%s\n", m->role);
+            id_vec_push_seg(&v, tok, hdr, (size_t)hn, false);
+            if (!emit_msg_content_parts(&v, tok, m, opts, false)) {
+                free(work); free(v.data); return -1;
+            }
+            id_vec_push(&v, tok->im_end_id);
+            id_vec_push_seg(&v, tok, "\n", 1, false);
+        } else if (strcmp(m->role, "tool") == 0) {
+            /* Qwen4 exact tool turn: NO <tool_response>; mandatory \n before <|im_end|>\n */
+            id_vec_push(&v, tok->im_start_id);
+            id_vec_push_seg(&v, tok, "tool\n", 5, false);
+            if (!emit_msg_content_parts(&v, tok, m, opts, false)) {
+                free(work); free(v.data); return -1;
+            }
+            /* Separate segment for \n<|im_end|>\n -> zero cross-segment \n\n BPE merge (GT-1D)! */
+            id_vec_push_seg(&v, tok, "\n", 1, false);
+            id_vec_push(&v, tok->im_end_id);
+            id_vec_push_seg(&v, tok, "\n", 1, false);
+        } else if (strcmp(m->role, "assistant") == 0) {
+            const char *rp = "";
+            size_t rl = 0;
+            if (m->reasoning_content) trim_span_utf8(m->reasoning_content, &rp, &rl);
+
+            id_vec_push(&v, tok->im_start_id);
+            id_vec_push_seg(&v, tok, "assistant\n", 10, false);
+            id_vec_push(&v, tok->think_open_id);
+            if (rl > 0) id_vec_push_seg(&v, tok, rp, rl, false);
+            id_vec_push(&v, tok->think_close_id);
+
+            if (!emit_msg_content_parts(&v, tok, m, opts, true)) {
+                free(work); free(v.data); return -1;
+            }
+
+            if (m->n_tool_calls > 0 && m->tool_calls) {
+                if (tok->tool_open_id < 0 || tok->tool_close_id < 0) {
+                    free(work); free(v.data); return -1;
+                }
+                for (size_t t = 0; t < m->n_tool_calls; t++) {
+                    size_t body_len = 0;
+                    char *xml_body = q4_tool_format_call_xml_body(
+                        m->tool_calls[t].name, m->tool_calls[t].arguments_json, &body_len);
+                    if (!xml_body) { free(work); free(v.data); return -1; }
+                    id_vec_push(&v, tok->tool_open_id);
+                    id_vec_push_seg(&v, tok, "\n", 1, false);
+                    /* Single contiguous allow_special=false segment for <function=...>...</function>\n */
+                    id_vec_push_seg(&v, tok, xml_body, body_len, false);
+                    free(xml_body);
+                    id_vec_push(&v, tok->tool_close_id);
+                }
+            }
+            id_vec_push(&v, tok->im_end_id);
+            id_vec_push_seg(&v, tok, "\n", 1, false);
+        }
+        if (v.oom) { free(work); free(v.data); return -1; }
+    }
+
+    /* Generation prompt */
+    if (opts->add_generation_prompt) {
+        id_vec_push(&v, tok->im_start_id);
+        id_vec_push_seg(&v, tok, "assistant\n", 10, false);
+        id_vec_push(&v, tok->think_open_id);
+        if (eff == Q4_THINK_OFF) {
+            id_vec_push(&v, tok->think_close_id);
+            if (include_tools && opts->tool_choice == Q4_TOOL_CHOICE_FUNCTION &&
+                opts->forced_tool_name && opts->forced_tool_name[0] && tok->tool_open_id >= 0) {
+                id_vec_push(&v, tok->tool_open_id);
+                id_vec_push_seg(&v, tok, "\n", 1, false);
+                size_t fn_len = strlen(opts->forced_tool_name);
+                char *pref = (char *)malloc(fn_len + 16);
+                if (!pref) { free(work); free(v.data); return -1; }
+                int pn = snprintf(pref, fn_len + 16, "<function=%s>\n", opts->forced_tool_name);
+                id_vec_push_seg(&v, tok, pref, (size_t)pn, false);
+                free(pref);
+            } else if (include_tools && opts->tool_choice == Q4_TOOL_CHOICE_REQUIRED &&
+                       tok->tool_open_id >= 0) {
+                id_vec_push(&v, tok->tool_open_id);
+                id_vec_push_seg(&v, tok, "\n", 1, false);
+            }
+        }
+    }
+
+    free(work);
+    if (v.oom) { free(v.data); return -1; }
+    *out_ids = v.data;
+    return (int32_t)v.len;
+}
+
 /* ---- Stateful UTF-8 streaming decoder (zero broken glyphs over SSE) ---- */
 void q4_utf8_stream_init(q4_utf8_stream_t *st) {
     if (!st) return;
@@ -1200,7 +1715,7 @@ size_t q4_utf8_stream_flush(q4_utf8_stream_t *st, char *out, size_t out_cap) {
     return out_pos;
 }
 
-/* ---- Stateful <think> / </think> streaming splitter ---- */
+/* ---- Stateful <think> / </think> streaming splitter (v47: tool tags + sglang#57593 + vllm#58147) ---- */
 void q4_think_stream_init(q4_think_stream_t *st,
                           const q4_tokenizer_t *tok,
                           q4_think_effort_t effort) {
@@ -1210,6 +1725,10 @@ void q4_think_stream_init(q4_think_stream_t *st,
     st->seen_close      = (effort == Q4_THINK_OFF);
     st->tok_think_open  = tok ? tok->think_open_id  : Q4_TOK_THINK_OPEN;
     st->tok_think_close = tok ? tok->think_close_id : Q4_TOK_THINK_CLOSE;
+    st->tok_tool_open   = tok ? tok->tool_open_id   : (int32_t)Q4_TOK_TOOL_CALL_START;
+    st->tok_tool_close  = tok ? tok->tool_close_id  : (int32_t)Q4_TOK_TOOL_CALL_END;
+    st->tok_seen        = 0u;
+    st->emit_tool_tags  = true;
     q4_utf8_stream_init(&st->utf8_think);
     q4_utf8_stream_init(&st->utf8_content);
 }
@@ -1223,23 +1742,59 @@ int q4_think_stream_push(q4_think_stream_t *st,
     if (out && out_cap > 0) out[0] = '\0';
     if (!st || !tok) return 0;
 
-    if (token_id == st->tok_think_open) {
-        st->in_think = true;
+    uint32_t idx = st->tok_seen++;
+
+    /* sglang#57593: only honor <think> control token at stream position 0 before </think> */
+    if (st->tok_think_open >= 0 && token_id == st->tok_think_open) {
+        if (idx == 0u && !st->seen_close) {
+            st->in_think = true;
+            return 0;
+        }
+        /* Stray mid-stream control token: drop without re-entering reasoning */
         return 0;
     }
-    if (token_id == st->tok_think_close) {
-        size_t fl = q4_utf8_stream_flush(&st->utf8_think, out, out_cap);
-        st->in_think = false;
-        st->seen_close = true;
-        if (fl > 0) {
-            if (out_len) *out_len = fl;
-            return 1;
+    if (st->tok_think_close >= 0 && token_id == st->tok_think_close) {
+        if (st->in_think) {
+            size_t fl = q4_utf8_stream_flush(&st->utf8_think, out, out_cap);
+            st->in_think = false;
+            st->seen_close = true;
+            if (fl > 0) {
+                if (out_len) *out_len = fl;
+                return 1;
+            }
+            return 0;
         }
+        st->seen_close = true;
         return 0;
     }
     if (q4_tok_is_stop(tok, token_id)) return 0;
 
     if (token_id < 0 || (uint32_t)token_id >= tok->vocab_size) return 0;
+
+    /* Preserve Q4_TOK_TOOL_CALL_START (248058) and Q4_TOK_TOOL_CALL_END (248059)
+     * strictly OUTSIDE <think>; drop inside <think> to defeat vllm#58147! */
+    if (!st->in_think && st->emit_tool_tags &&
+        ((st->tok_tool_open >= 0 && token_id == st->tok_tool_open) ||
+         (st->tok_tool_close >= 0 && token_id == st->tok_tool_close))) {
+        size_t pos = 0;
+        if (st->utf8_content.len > 0) {
+            pos = q4_utf8_stream_flush(&st->utf8_content, out, out_cap);
+        }
+        const char *tag = (token_id == st->tok_tool_open) ? "<tool_call>" : "</tool_call>";
+        size_t tlen = strlen(tag);
+        if (out && out_cap > 0) {
+            size_t avail = (pos < out_cap - 1) ? (out_cap - 1 - pos) : 0;
+            size_t cp = (tlen < avail) ? tlen : avail;
+            if (cp > 0) memcpy(out + pos, tag, cp);
+            out[pos + cp] = '\0';
+            pos += cp;
+        } else {
+            pos += tlen;
+        }
+        if (out_len) *out_len = pos;
+        return (pos > 0) ? 2 : 0;
+    }
+
     if (tok->is_special[token_id]) return 0;
 
     const uint8_t *p = tok->blob + tok->piece_off[token_id];

@@ -25,8 +25,10 @@
 extern "C" {
 #endif
 
-#define Q4_FITQ_T2_KTILE_BYTES  2048u /* 16 u32[32] vectors */
-#define Q4_FITQ_T4_KTILE_BYTES  4096u /* 16 coarse + 16 fine u32[32] vectors */
+#define Q4_FITQ_T2_KTILE_BYTES   2048u /* 16 u32[32] vectors */
+#define Q4_FITQ_T2P5_KTILE_BYTES 2560u /* 20 u32[32] vectors */
+#define Q4_FITQ_T3_KTILE_BYTES   3072u /* 24 u32[32] vectors */
+#define Q4_FITQ_T4_KTILE_BYTES   4096u /* 16 coarse + 16 fine u32[32] vectors */
 #define Q4_FITQ_TILE32_ROWS     512u  /* 32 vertical 16x16 tiles */
 #define Q4_FITQ_TILE32_KSTEP    16u   /* 16 input cols per k-tile */
 
@@ -36,6 +38,8 @@ extern "C" {
 #define Q4_FITQ_T4_C_F32        28.5f         /*  7296 / 256, exact binary32 */
 
 #define Q4_FITQ_UNIT_T2_F32     0.018788149f  /* upstream FITQ 1.0 commit 06529180b5 */
+#define Q4_FITQ_UNIT_T2P5_F32   0.020539405f  /* 0x3CA84241 */
+#define Q4_FITQ_UNIT_T3_F32     0.020899745f  /* 0x3CAB35F1 */
 #define Q4_FITQ_UNIT_T4_F32     0.12019884f
 
 /* Single-token t2 (2.0 bpw SyAv) GEMV across n_ktiles (K = 16 * n_ktiles).
@@ -59,6 +63,38 @@ void q4_hvx_fitq_t2_tile32_k2_v81(const uint32_t *tiles,
  * 128w block once for 4 tokens. a_s8_4 token t is at a_s8_4 + t * a_stride.
  * acc_out_4 stores 4 contiguous 512-int32 slices (128B aligned, 8,192 B). */
 void q4_hvx_fitq_t2_tile32_k4_v81(const uint32_t *tiles,
+                                  const int8_t *a_s8_4,
+                                  uint32_t a_stride,
+                                  int32_t *acc_out_4,
+                                  uint32_t n_ktiles);
+
+/* Wave-7 (Arm 24a): t2p5 (2.5 bpw SyAv, kS=10, W=20 u32 = 2,560 B/FITQ32) k1/k2/k4. */
+void q4_hvx_fitq_t2p5_tile32_k1_v81(const uint32_t *tiles,
+                                    const int8_t *a_s8,
+                                    int32_t *acc_out,
+                                    uint32_t n_ktiles);
+void q4_hvx_fitq_t2p5_tile32_k2_v81(const uint32_t *tiles,
+                                    const int8_t *a_s8_2,
+                                    uint32_t a_stride,
+                                    int32_t *acc_out_2,
+                                    uint32_t n_ktiles);
+void q4_hvx_fitq_t2p5_tile32_k4_v81(const uint32_t *tiles,
+                                    const int8_t *a_s8_4,
+                                    uint32_t a_stride,
+                                    int32_t *acc_out_4,
+                                    uint32_t n_ktiles);
+
+/* Wave-7 (Arm 24a): t3 (3.0 bpw SyAv, kS=12, W=24 u32 = 3,072 B/FITQ32) k1/k2/k4. */
+void q4_hvx_fitq_t3_tile32_k1_v81(const uint32_t *tiles,
+                                  const int8_t *a_s8,
+                                  int32_t *acc_out,
+                                  uint32_t n_ktiles);
+void q4_hvx_fitq_t3_tile32_k2_v81(const uint32_t *tiles,
+                                  const int8_t *a_s8_2,
+                                  uint32_t a_stride,
+                                  int32_t *acc_out_2,
+                                  uint32_t n_ktiles);
+void q4_hvx_fitq_t3_tile32_k4_v81(const uint32_t *tiles,
                                   const int8_t *a_s8_4,
                                   uint32_t a_stride,
                                   int32_t *acc_out_4,
@@ -169,6 +205,21 @@ typedef struct __attribute__((aligned(128))) q4_fitq_scratch_s {
 /* 128B HVX vmem copy helper (zero scalar VTCM reads when reading FTQ1 headers/tables,
  * including < 128 B 128B-aligned padded payloads such as 64 B down_proj in_signs). */
 void q4_fitq_copy_128b(void *dst, const void *src, uint32_t n_bytes);
+
+/* Arm 21a (§1): Exported building blocks for Persistent Layer-MoE FITQ Sub-Megakernel. */
+struct q4_fitq_mat_hdr_s;
+uint32_t q4_fitq_tile_words_u32(uint32_t code_id);
+int  q4_fitq_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
+                               uint32_t exp_rows, uint32_t exp_cols,
+                               struct q4_fitq_mat_hdr_s *hdr);
+void q4_fitq_copy_section_safe(void *dst, const uint8_t *base,
+                               uint32_t off, uint32_t n_bytes, uint32_t cap);
+void q4_fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
+                       const int8_t *a_ptr, uint32_t a_stride,
+                       int32_t *acc_dst, uint32_t kt_cnt, uint32_t step, int use_hvx);
+void q4_fitq_acc_add_512(int32_t *dst, const int32_t *src);
+void q4_fitq_rot_in_inplace(float *x, uint32_t n_cols, uint16_t rot_in, const uint8_t *in_signs);
+void q4_fitq_rot_out_inplace(float *y, uint32_t n_rows, uint16_t rot_out, const uint8_t *out_signs);
 
 /* Single-token or batched (nt <= 64) FTQ1 matrix forward (q4_fitq_ops.c).
  * scratch may be NULL (falls back to lazy 128B-aligned heap alloc/free). */

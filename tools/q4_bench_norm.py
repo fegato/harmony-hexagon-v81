@@ -637,24 +637,34 @@ def extract_metric(
         return wall_ms, (metric_kind or "ms")
 
     patterns: list[tuple[str, str, str]] = [
-        ("zero_miss", r"zero-miss:\s*([0-9]+(?:\.[0-9]+)?)", "tps"),
-        ("write",     r"\bwrite:\s*([0-9]+(?:\.[0-9]+)?)\s*tok/s", "tps"),
-        ("read",      r"\bread:\s*([0-9]+(?:\.[0-9]+)?)\s*tok/s", "tps"),
+        ("zero_miss", r"(?:zero-miss:|\"zero_miss_tok_s\"\s*:)\s*([0-9]+(?:\.[0-9]+)?)", "tps"),
+        ("write",     r"(?:\bwrite:\s*([0-9]+(?:\.[0-9]+)?)\s*tok/s|\"write_tok_s\"\s*:\s*([0-9]+(?:\.[0-9]+)?))", "tps"),
+        ("read",      r"(?:\bread:\s*([0-9]+(?:\.[0-9]+)?)\s*tok/s|\"read_tok_s\"\s*:\s*([0-9]+(?:\.[0-9]+)?))", "tps"),
         ("vision_ms", r"vision:.*?\b([0-9]+(?:\.[0-9]+)?)\s*ms\b", "ms"),
     ]
+    def _last_num(pat: str) -> Optional[float]:
+        matches = re.findall(pat, stdout_text)
+        if not matches:
+            return None
+        last = matches[-1]
+        if isinstance(last, tuple):
+            vals = [x for x in last if x]
+            return float(vals[-1]) if vals else None
+        return float(last)
+
     if metric_field != "auto":
         for name, pat, kind in patterns:
             if name == metric_field:
-                matches = re.findall(pat, stdout_text)
-                if not matches:
+                val = _last_num(pat)
+                if val is None:
                     raise ValueError(f"Metric field '{metric_field}' not found in output")
-                return float(matches[-1]), (metric_kind or kind)
+                return val, (metric_kind or kind)
         raise ValueError(f"Unknown --metric-field: {metric_field}")
 
     for _name, pat, kind in patterns:
-        matches = re.findall(pat, stdout_text)
-        if matches:
-            return float(matches[-1]), (metric_kind or kind)
+        val = _last_num(pat)
+        if val is not None:
+            return val, (metric_kind or kind)
 
     return wall_ms, (metric_kind or "ms")
 

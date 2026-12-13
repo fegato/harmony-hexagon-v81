@@ -18,54 +18,83 @@ THIRD-PARTY ATTRIBUTIONS & PROVENANCE
 ================================================================================
 
 This release is a clean-room quantization and hardware-native binary repacking
-produced strictly from Apache-2.0 source assets and contains ZERO GPL, LGPL,
-AGPL, or CC-BY-NC code or weights.
+produced strictly from Apache-2.0 / MIT / CC-BY-4.0 (specification) source
+assets and contains ZERO GPL, LGPL, AGPL, or CC-BY-NC code or weights.
 
-1. Qwen/Qwen4-35B-A3B (Base Model & Tokenizer)
+1. Qwen/Qwen4-35B-A3B (Base Model, Tokenizer & Vision Encoder)
    - Source:   https://huggingface.co/Qwen/Qwen4-35B-A3B
    - Author:   Qwen Team, Alibaba Cloud
    - License:  Apache License, Version 2.0
-   - Notes:    All trunk quantized weights (40 layers + December 7, 2026 MTP
-               block blk.40), tokenizer vocabulary/merges, and the external
-               lossless BF16 Engram (Per-Layer Embedding) table are derived
-               directly from the official BF16 checkpoint (no double
+   - Notes:    All trunk quantized weights (40 layers + blk.40 MTP layer),
+               27-layer ViT vision encoder, 248,320-token BPE tokenizer, and
+               the external 0-RAM UFS Engram (Per-Layer Embedding) table are
+               derived directly from the official BF16 checkpoint (no double
                quantization from third-party quantized checkpoints).
 
-2. gostar77/qwen4-35b-a3b-hessians (Calibration Gram Matrices)
-   - Source:   https://huggingface.co/gostar77/qwen4-35b-a3b-hessians
-   - Author:   gostar77
-   - License:  Apache License, Version 2.0
-   - Notes:    Precomputed 2.44M-token self-generated BF16 full Gram matrices
-               (H = X^T X, captured with BF16 Engram active) used for GPTQ
-               Cholesky updates and full-correlated simultaneous scale refit.
+2. Morrowmake/fitq (FITQ 1.0 Trellis Quantizer, v1.0.4 commit 5c79229ec6)
+   - Source:   https://github.com/Morrowmake/fitq
+   - Author:   Morrowmake
+   - License:  Apache License, Version 2.0 (code) / CC-BY-4.0 (FORMAT.md)
+   - Notes:    Zero-LUT trellis quantization (t2 / t4, rot_in=512, rot_out=128)
+               and 2pt-fp32 sensitivity + 20.0x winsorized automap powering
+               the 100%-RAM Hexagon v81 V4 trunk (FTQ1 / HVX_FITQ32).
 
-3. RadixArk/Qwen4-35B-A3B-Dflash2 (Speculative Draft Model)
-   - Source:   https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
-   - Author:   RadixArk
+3. radbrad86/fitq — AlphaCentauri Post-Quant KL Micro-Distillation
+   (feat/v104-work commit c913cf2e22)
+   - Source:   https://github.com/radbrad86/fitq
+   - Author:   radbrad86 / AlphaCentauri contributors
    - License:  Apache License, Version 2.0
-   - Notes:    Source BF16 weights quantized into dflash2_hvx_w4q8.q4d
-               (HVX_W4_G64 transformer/projections + HVX_Q8_G64 codebooks).
+   - Notes:    Post-quantization forward+reverse KL micro-distillation
+               refining continuous FP16 row scales (s_row) and exact control
+               weights against BF16 teacher logits with 0 byte-size growth
+               and 0% Hexagon DSP runtime overhead.
 
-4. unsloth/Qwen4-35B-A3B-GGUF (Calibration imatrix Reference)
-   - Source:   https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
-   - Author:   Unsloth AI
+4. OceanZ/Qwen4-35B-A3B-DFlash2 & RadixArk/Qwen4-35B-A3B-Dflash2
+   (Speculative Draft Models)
+   - Sources:  https://huggingface.co/OceanZ/Qwen4-35B-A3B-DFlash2
+               https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+   - Authors:  OceanZ; RadixArk
    - License:  Apache License, Version 2.0
-   - Notes:    Aggregate activation counts (121.9M expert activations across
-               380,928 tokens) referenced to calibrate the 40 x 256 per-expert
-               routing frequency profile (expert_freq_40x256.q4p) and Pareto
-               bitwidth allocation.
+   - Notes:    5-layer parallel block-diffusion speculative drafters quantized
+               into Harmony HVX W4/Q8 .q4d containers.
 
-5. Harmony Bare-Metal Engine, Container Format & Quantizer
+5. 05yuki/LLM-Fold12 (Lossless 12-Bit BF16 Dense Repacking, p12)
+   - Source:   https://github.com/05yuki/LLM-Fold12
+   - Author:   05yuki
+   - License:  Apache License, Version 2.0
+   - Notes:    Bit-exact (0-ULP, ΔKL = 0.000000) 12-bit BF16 plane encoding
+               implemented in tools/pack_p12_q4rm.py (HVX_P12_BF16).
+
+6. ShinMegamiBoson/lookatmyquant (v4) & IST-DASLab/RCO
+   - Sources:  https://github.com/ShinMegamiBoson/lookatmyquant (MIT)
+               https://github.com/IST-DASLab/RCO (Apache-2.0)
+   - Notes:    Dense precision pinning reference (BF16 indexer/ple_proj, Q8
+               mixer & shared expert) and RCO budget optimization research.
+
+7. gostar77/qwen4-35b-a3b-hessians & unsloth/Qwen4-35B-A3B-GGUF
+   - Sources:  https://huggingface.co/gostar77/qwen4-35b-a3b-hessians
+               https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+   - License:  Apache License, Version 2.0
+   - Notes:    Precomputed 2.44M-token BF16 Gram matrices (H = X^T X) and
+               380,928-token routing statistics referenced for optional Pareto
+               TILE32 trunks and 40x256 expert frequency profiles.
+
+8. Harmony Bare-Metal Engine, Container Formats & Android 16 App
+   - Sources:  https://github.com/midhatn/harmony-hexagon-v81
+               https://github.com/midhatn/harmony-android
    - Author:   MidhatN / Harmony Project Contributors
    - License:  Apache License, Version 2.0
-   - Notes:    Original clean-room C11 ABI (q4_format.h v1.0, Q4RM/Q4EN/Q4DF/
-               Q4TK/Q4PR containers), Q4_LAYOUT_HVX_TILE32 planar codec,
-               FWHT-64 + GPTQ packing toolchain, and bare-metal Hexagon v81
-               inference kernels.
+   - Notes:    Original clean-room C11 ABI (q4_format.h v1.0, Q4RM / Q4E2 /
+               Q4EN / Q4V / Q4DF / Q4TK / Q4PR containers), HVX_FITQ32 /
+               HVX_TILE32 / ENGRAM_PAGE4K_Q4 / ENGRAM_PAGE4K_I8 codecs,
+               bare-metal Hexagon v81 HVX + Deep-HMX kernels, and Harmony
+               Android 16 application.
 
 Algorithmic References (clean-room re-implementations; no copied code):
 - GPTQ (Frantar et al., ICLR 2023, arXiv:2210.17323)
 - Fast Walsh-Hadamard incoherence processing (QuIP# / QuaRot)
+- 4-bit Normal/Lloyd-Max scalar quantization for per-layer embeddings
+  (ENGRAM_PAGE4K_Q4 / Q4_LLOYD)
 - Diamond v1-v3 bitplane layout, FP16 magic-bias unpacking, and subnormal
   exponent-bias auditing (https://github.com/midhatn/voltasm)
 - Snapdragon 8 Elite Gen 5 (SM8850) Hexagon v81 HVX / Deep-HMX public SDK

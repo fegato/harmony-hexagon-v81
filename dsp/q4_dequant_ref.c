@@ -420,6 +420,65 @@ int q4_dequant_row_ref(uint16_t qtype, uint8_t layout_mode, uint32_t qmode,
         for (uint32_t i = 0u; i < n_cols; i++) out[i] = q4_bf16_to_f32_bits(rd_u16(p + 2u * i)) * bias_mul;
         return Q4_OK;
     }
+    if (qtype == Q4_QT_HVX_P12_BF16) {
+        q4_p12_mat_hdr_t hdr;
+        int vrc = q4_p12_validate_blob(base, 0u, n_cols, 0ULL, &hdr);
+        if (vrc != Q4_OK) return vrc;
+        if (row_idx >= hdr.n_rows) return Q4_ERR_INVALID_ARG;
+        const uint8_t *sm_r = base + hdr.sm_off + (size_t)row_idx * n_cols;
+        const uint8_t *ex_r = base + hdr.ex_off + (size_t)row_idx * (n_cols >> 1);
+        if (hdr.flags & Q4_P12_FLAG_EX_SPLIT256) {
+            const uint32_t n_blk = n_cols >> 8;
+            for (uint32_t b = 0u; b < n_blk; b++) {
+                const uint8_t *smb = sm_r + (size_t)b * 256u;
+                const uint8_t *exb = ex_r + (size_t)b * 128u;
+                float *ob = out + (size_t)b * 256u;
+                for (uint32_t j = 0u; j < 128u; j++) {
+                    uint8_t eb = exb[j];
+                    uint8_t s0 = smb[j];
+                    uint8_t s1 = smb[128u + j];
+                    uint16_t bf0 = (uint16_t)(((uint32_t)(s0 & 0x80u) << 8) |
+                                              ((uint32_t)hdr.exp_lut[eb & 0x0Fu] << 7) |
+                                              (uint32_t)(s0 & 0x7Fu));
+                    uint16_t bf1 = (uint16_t)(((uint32_t)(s1 & 0x80u) << 8) |
+                                              ((uint32_t)hdr.exp_lut[eb >> 4] << 7) |
+                                              (uint32_t)(s1 & 0x7Fu));
+                    ob[j]        = q4_bf16_to_f32_bits(bf0);
+                    ob[128u + j] = q4_bf16_to_f32_bits(bf1);
+                }
+            }
+        } else {
+            const uint32_t half_k = n_cols >> 1;
+            for (uint32_t i = 0u; i < half_k; i++) {
+                uint8_t eb = ex_r[i];
+                uint8_t s0 = sm_r[2u * i];
+                uint8_t s1 = sm_r[2u * i + 1u];
+                uint16_t bf0 = (uint16_t)(((uint32_t)(s0 & 0x80u) << 8) |
+                                          ((uint32_t)hdr.exp_lut[eb & 0x0Fu] << 7) |
+                                          (uint32_t)(s0 & 0x7Fu));
+                uint16_t bf1 = (uint16_t)(((uint32_t)(s1 & 0x80u) << 8) |
+                                          ((uint32_t)hdr.exp_lut[eb >> 4] << 7) |
+                                          (uint32_t)(s1 & 0x7Fu));
+                out[2u * i]      = q4_bf16_to_f32_bits(bf0);
+                out[2u * i + 1u] = q4_bf16_to_f32_bits(bf1);
+            }
+        }
+        const uint32_t *rp = (const uint32_t *)(base + hdr.rowptr_off);
+        uint32_t ks = rp[row_idx];
+        uint32_t ke = rp[row_idx + 1u];
+        if (ks < ke) {
+            const uint32_t *ec = (const uint32_t *)(base + hdr.ecol_off);
+            const float    *ev = (const float    *)(base + hdr.ev_off);
+            for (uint32_t k = ks; k < ke && k < hdr.nnz_esc; k++) {
+                uint32_t col = ec[k];
+                if (col < n_cols) out[col] = ev[k];
+            }
+        }
+        if (bias_mul != 1.0f) {
+            for (uint32_t i = 0u; i < n_cols; i++) out[i] *= bias_mul;
+        }
+        return Q4_OK;
+    }
     if (qtype == Q4_QT_HVX_FP8_E4M3) {
         const uint8_t *p = base + (size_t)row_idx * n_cols;
         for (uint32_t i = 0u; i < n_cols; i++) out[i] = q4_fp8_e4m3_to_f32(p[i]) * bias_mul;
@@ -1074,4 +1133,153 @@ void q4_pack_w1_sign_f32(const float *x, uint32_t k, uint8_t *bits_out) {
         }
         bits_out[b] = byte;
     }
+}
+
+/* =========================================================================
+ * Wave-6 P0: HVX_P12_BF16 ("P12B") Fail-Closed Validator & Row Dot Helper
+ * ========================================================================= */
+
+int q4_p12_validate_blob(const uint8_t *base, uint32_t expected_rows,
+                         uint32_t expected_cols, uint64_t avail_bytes,
+                         q4_p12_mat_hdr_t *hdr_out) {
+    if (!base) return Q4_ERR_INVALID_ARG;
+    if (avail_bytes > 0ULL && avail_bytes < (uint64_t)sizeof(q4_p12_mat_hdr_t)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    q4_p12_mat_hdr_t h;
+    memcpy(&h, base, sizeof(h));
+    if (h.magic != Q4_P12_MAT_MAGIC || h.version != Q4_P12_VERSION) {
+        return Q4_ERR_BAD_MAGIC;
+    }
+    if ((h.flags & Q4_P12_FLAG_ZERO_SM_ON_15) == 0u) return Q4_ERR_INVALID_ARG;
+    if (h.exp_lut[15] != 0u || h.lut_hi_16[15] != 0u || h.lut_lo_16[15] != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (h.n_rows == 0u || h.k_cols == 0u) return Q4_ERR_INVALID_ARG;
+    if (expected_rows > 0u && h.n_rows != expected_rows) return Q4_ERR_INVALID_ARG;
+    if (expected_cols > 0u && h.k_cols != expected_cols) return Q4_ERR_INVALID_ARG;
+    if (h.flags & Q4_P12_FLAG_EX_SPLIT256) {
+        if ((h.k_cols & 255u) != 0u) return Q4_ERR_INVALID_ARG;
+    } else {
+        if ((h.k_cols & 127u) != 0u) return Q4_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < 16u; i++) {
+        if (h.lut_hi_16[i] != (uint8_t)(h.exp_lut[i] >> 1)) return Q4_ERR_INVALID_ARG;
+        if (h.lut_lo_16[i] != (uint8_t)((h.exp_lut[i] & 1u) << 7)) return Q4_ERR_INVALID_ARG;
+    }
+    const uint64_t sm_bytes = (uint64_t)h.n_rows * (uint64_t)h.k_cols;
+    const uint64_t ex_bytes = (uint64_t)h.n_rows * (uint64_t)(h.k_cols >> 1);
+    const uint64_t rp_bytes = ((uint64_t)h.n_rows + 1ULL) * 4ULL;
+    const uint64_t ec_bytes = (uint64_t)h.nnz_esc * 4ULL;
+    const uint64_t ev_bytes = (uint64_t)h.nnz_esc * 4ULL;
+    const uint64_t tot = (uint64_t)h.total_bytes;
+    if (h.sm_off < 384u || (h.sm_off & 127u) != 0u || (h.ex_off & 127u) != 0u ||
+        (h.rowptr_off & 3u) != 0u || (h.ecol_off & 3u) != 0u || (h.ev_off & 3u) != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (tot < 512ULL || (avail_bytes > 0ULL && tot > avail_bytes)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)h.sm_off + sm_bytes > tot ||
+        (uint64_t)h.ex_off + ex_bytes > tot ||
+        (uint64_t)h.rowptr_off + rp_bytes > tot ||
+        (uint64_t)h.ecol_off + ec_bytes > tot ||
+        (uint64_t)h.ev_off + ev_bytes > tot) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t *rp = (const uint32_t *)(base + h.rowptr_off);
+    if (rp[0] != 0u || rp[h.n_rows] != h.nnz_esc) return Q4_ERR_INVALID_ARG;
+    if (hdr_out) *hdr_out = h;
+    return Q4_OK;
+}
+
+float q4_p12_dot_row_f32(const uint8_t *base, uint32_t row_idx,
+                         uint32_t col_start, uint32_t col_count,
+                         const float *x_f32, int8_t scale_exp_bias, int use_ref) {
+    q4_p12_mat_hdr_t h;
+    memcpy(&h, base, sizeof(h));
+    if (h.magic != Q4_P12_MAT_MAGIC || row_idx >= h.n_rows ||
+        col_start + col_count > h.k_cols) {
+        return 0.0f;
+    }
+    const uint32_t K = h.k_cols;
+    const uint8_t *sm_r = base + h.sm_off + (size_t)row_idx * K + col_start;
+    const uint8_t *ex_r = base + h.ex_off + (size_t)row_idx * (K >> 1) + (col_start >> 1);
+    double acc = 0.0;
+#ifdef __hexagon__
+    if (!use_ref && (h.flags & Q4_P12_FLAG_EX_SPLIT256) &&
+        (col_start & 255u) == 0u && (col_count & 255u) == 0u &&
+        ((uintptr_t)base & 127u) == 0u && ((uintptr_t)x_f32 & 127u) == 0u) {
+        acc = (double)q4_hvx_dot_p12_f32_v81(sm_r, ex_r, base + 128u, x_f32, col_count);
+    } else
+#else
+    (void)use_ref;
+#endif
+    if ((h.flags & Q4_P12_FLAG_EX_SPLIT256) && (col_start & 255u) == 0u && (col_count & 255u) == 0u) {
+        const uint32_t n_blk = col_count >> 8;
+        double a0 = 0.0, a1 = 0.0;
+        for (uint32_t b = 0u; b < n_blk; b++) {
+            const uint8_t *smb = sm_r + (size_t)b * 256u;
+            const uint8_t *exb = ex_r + (size_t)b * 128u;
+            const float   *xb  = x_f32 + (size_t)b * 256u;
+            for (uint32_t j = 0u; j < 128u; j++) {
+                uint8_t eb = exb[j];
+                uint8_t s0 = smb[j];
+                uint8_t s1 = smb[128u + j];
+                uint16_t bf0 = (uint16_t)(((uint32_t)(s0 & 0x80u) << 8) |
+                                          ((uint32_t)h.exp_lut[eb & 0x0Fu] << 7) |
+                                          (uint32_t)(s0 & 0x7Fu));
+                uint16_t bf1 = (uint16_t)(((uint32_t)(s1 & 0x80u) << 8) |
+                                          ((uint32_t)h.exp_lut[eb >> 4] << 7) |
+                                          (uint32_t)(s1 & 0x7Fu));
+                a0 += (double)q4_bf16_to_f32_bits(bf0) * (double)xb[j];
+                a1 += (double)q4_bf16_to_f32_bits(bf1) * (double)xb[128u + j];
+            }
+        }
+        acc = a0 + a1;
+    } else if (h.flags & Q4_P12_FLAG_EX_SPLIT256) {
+        const uint8_t *sm_row0 = base + h.sm_off + (size_t)row_idx * K;
+        const uint8_t *ex_row0 = base + h.ex_off + (size_t)row_idx * (K >> 1);
+        for (uint32_t i = 0u; i < col_count; i++) {
+            uint32_t c = col_start + i;
+            uint32_t b = c >> 8;
+            uint32_t o = c & 255u;
+            uint8_t eb = ex_row0[b * 128u + (o & 127u)];
+            uint8_t code = (o < 128u) ? (eb & 0x0Fu) : (eb >> 4);
+            uint8_t s = sm_row0[c];
+            uint16_t bf = (uint16_t)(((uint32_t)(s & 0x80u) << 8) |
+                                     ((uint32_t)h.exp_lut[code] << 7) |
+                                     (uint32_t)(s & 0x7Fu));
+            acc += (double)q4_bf16_to_f32_bits(bf) * (double)x_f32[i];
+        }
+    } else {
+        const uint8_t *sm_row0 = base + h.sm_off + (size_t)row_idx * K;
+        const uint8_t *ex_row0 = base + h.ex_off + (size_t)row_idx * (K >> 1);
+        for (uint32_t i = 0u; i < col_count; i++) {
+            uint32_t c = col_start + i;
+            uint8_t eb = ex_row0[c >> 1];
+            uint8_t code = (c & 1u) ? (eb >> 4) : (eb & 0x0Fu);
+            uint8_t s = sm_row0[c];
+            uint16_t bf = (uint16_t)(((uint32_t)(s & 0x80u) << 8) |
+                                     ((uint32_t)h.exp_lut[code] << 7) |
+                                     (uint32_t)(s & 0x7Fu));
+            acc += (double)q4_bf16_to_f32_bits(bf) * (double)x_f32[i];
+        }
+    }
+
+    const uint32_t *rp = (const uint32_t *)(base + h.rowptr_off);
+    const uint32_t ks = rp[row_idx];
+    const uint32_t ke = rp[row_idx + 1u];
+    if (ks < ke) {
+        const uint32_t *ec = (const uint32_t *)(base + h.ecol_off);
+        const float    *ev = (const float    *)(base + h.ev_off);
+        const uint32_t col_end = col_start + col_count;
+        for (uint32_t k = ks; k < ke && k < h.nnz_esc; k++) {
+            uint32_t col = ec[k];
+            if (col >= col_start && col < col_end) {
+                acc += (double)ev[k] * (double)x_f32[col - col_start];
+            }
+        }
+    }
+    return (scale_exp_bias == 0) ? (float)acc : (float)(acc * (double)exp2_neg_bias(scale_exp_bias));
 }

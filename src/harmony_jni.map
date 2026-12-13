@@ -1,0 +1,8 @@
+{
+  global:
+    Java_com_harmony_qwen4_engine_HarmonyNative_*;
+    JNI_OnLoad;
+    JNI_OnUnload;
+  local:
+    *;
+};

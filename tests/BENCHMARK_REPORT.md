@@ -681,3 +681,81 @@ All runs at **stock Hexagon v81 clock `2.112 GHz`** (`--ram-budget-mb 7168`, `dm
 - **Multi-Stream Wi-Fi Pusher (`tools/q4_fastrecv.c` + `tools/q4_fastpush.py`):** Compiled with NDK r29 (`11,320 B`, `libc.so`-only `DT_NEEDED = 1`, `8 MiB` `SO_RCVBUF`/`SO_SNDBUF`, `1 MiB` batched `pwrite`, auto-USB with immediate wireless TCP fallback, `17 ms` `READY` handshake). Live 200 MiB incompressible `urandom` SHA-256-verified Wi-Fi transfer: wireless `adb push` `6.1 MB/s` → `4` streams `16.98 MB/s` → `8` streams `23.22 MB/s` → `12` streams **`25.05 MB/s` (`4.11×`)** → `16` streams **`25.44 MB/s` (`4.17×`)**.
 - **Daily-Driver Contention-Aware Normalizer (`tools/q4_bench_norm.py` + `tools/test_q4_bench_norm.py`):** `8/8` unit tests PASS (`0.054 s`); monitors unrooted Android 16 `mWakefulness`, Adreno `gpubusy`, isolated `other_cpu_pct`, per-cluster `cpufreq`, `ΔT`, `MemAvailable` (`lmkd` guard), and `pgmajfault`, classifies `IDLE` vs `CONTENDED`, and runs interleaved ABBA brackets. Live `SM8850` proof (`q4-npu-v42` 27L ViT while `Dozing`): raw clock-drift swing `3,001.5 → 2,606.6 ms` (`15.1%`, `0.71 → 0.85 GHz`) tightened to **`2.5%` normalized (`2,117.9` vs `2,227.1 ms·GHz`)** (`GPU = 0.0%`, `OtherCPU = 14.6%`, `MajFlt = 0`).
 - **Hardware-Specific Quantized Engram Ceiling (`hw_quant/engram/engram_page4k_ref.h`, `pack_engram_page4k_i8.py`):** Exact `4,096 B` `Q4E2` super-page (`31 × 128 B` `int8` + `31 × 2 B` FP16 scales = `21.141 GB`, `-48.4%` flash vs `40.96 GB` BF16, `0%` `O_DIRECT` straddle, `1.91×` LRU = `486,296` rows in `64 MiB`). Verified `C11 == Python` (`max_abs = 0.0`, `gcc -std=c11 -Wall -Wextra -Werror` PASS), and real-data ceiling on **100,000 actual `Qwen4-35B-A3B` BF16 Engram rows**: **`mean_cos = 0.99997925` (`min_cos = 0.99993202`), `rel_l2 = 0.6467%`, `SQNR = 43.785 dB`, `0` NaN/Inf, `0` subnormals** (`min_nz = 48×` above `2^-14`). Compact Q4 variant (`10.57 GB`, `3.57×` LRU): `mean_cos = 0.995594, SQNR = 20.549 dB`.
+
+---
+
+## 17. Addendum — Wave 6 Pure-Engine Release (`arm23b_p12_loop_{v81,v79}` + `v50` 16 KB Play JNI / NEON Q4 Engram + Live Android 16 `untrusted_app` APK + 4-Code FITQ & `AlphaCentauri`)
+
+### 17.1 Verified Artifact Manifest (`v0.3.0-arm23b`, Decoupled 3-Pillar Release)
+
+- **Pure Engine Repository (`https://github.com/midhatn/harmony-hexagon-v81`):** `android/` is explicitly excluded and lives in the standalone Jetpack Compose app repository **`https://github.com/midhatn/harmony-android`** (`8599b13`, `Apache-2.0`, `25/25` unit tests PASS, 16 KB `zipalign -c -P 16 4` PASS), decoupled via SHA-256-pinned `ENGINE_VERSION.json` (`v0.3.0-arm23b`). Companion weights hub: **`https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81`** *(upload held pending maintainer sign-off)*.
+
+| Artifact | Size | SHA-256 | Static / Unit Verification Gate |
+| :--- | ---: | :--- | :--- |
+| `dsp/build/arm23b_p12_loop_v81.so` | `869,664 B` | `87de7c8076898227c71c21636ccd7f9d7178b481f4b8033530b3380a7a4b6887` | `0 DT_NEEDED`, `0` inner spills (`538` funcs / `182` HW loops), `MAX_ALLOCFRAME = 3,744 B`, `q4_qsa_layer_forward = 416 B`, `PURE_HMX_AUDIT_6_OF_6 = PASS` |
+| `dsp/build/arm23b_p12_loop_v79.so` *(Beta)* | `869,824 B` | `89382cf4fd26837485b71f43abf20163cf37f30f57f13055daaf27a790016ffb` | `V79_ELF_FLAGS = 0x79`, `0 DT_NEEDED`, `0` inner spills; offline `hexagon-sim --mv79` `test_kernels_sim_v79` + `test_fitq_sim_v79` `fails = 0`; fixed `v79` `argmax` NaN bug in `vcmp.gt.sf` under `#if __HEXAGON_ARCH__ < 81` (`0`-byte / `0`-cycle `v81` impact — `v81` SHA-256 bit-identical) |
+| `src/build/libharmony_engine.so` (`v50` JNI + Sprint B) | `751,568 B` | `1461aee7a74008940aef990ecc0601c58725fffdf151849a832974e782edbc2b` | Play-compliant 16 KB `4/4 LOAD Align 0x4000`, ONLY 5 public NDK `DT_NEEDED` (`0` `libcdsprpc.so`, `0` `RUNPATH`), `EXPORTED_HARMONY_JNI_COUNT = 8` (incl. `nativeProbeNpuFastRpc`), `TOTAL_JNI_SMMLA = 160` isolated *(replaces `v50` pre-Sprint-B `2414b323...` verified in §17.3 APK run)* |
+| `src/build/q4-npu` (`v50` CLI + Sprint B) | `765,088 B` | `6ce2ad33f94b6d49911a1604e904f6b33d2b79bc1b86235e1e108cb77ede001b` | Exact `4 NEEDED`, `RUNPATH=[/vendor/lib64]`, **`705/705` host unit tests PASS** (incl. `/v1/chat/completions` `thinking_budget`, `enable_thinking`, `loop_guard`, `vision_max_pixels`/`vision_max_tokens`), `160` ARM64 `smmla` |
+
+### 17.2 Live `SM8850` Silicon (`2,112 MHz` Stock, `V4_fitq_10g_base`, `dma40`, `0` Fallbacks, OceanZ DFlash2)
+
+| Metric / Component | Baseline | Wave-6 Verified (`arm23b` / `arm23a` fix) | Speedup / Delta | Notes / Provenance |
+| :--- | ---: | ---: | ---: | :--- |
+| **`ple` (Deep-HMX `BF16` & `HVX_P12_BF16`)** | `16,541 ms` | **`481 ms`** | **`34.4×`** | Thread-9 scaled-FP16 Deep-HMX (`arm23b`); offline 1T sim `27.75×` / `22.89×`, `cos = 1.0000000 / 0.9999999` |
+| **`router`** | `3,078 ms` | **`722 ms`** | **`4.3×`** | Live `SM8850` (`arm23b`) |
+| **`hc` (32-ch L1D/VTCM-tiled fused mHC)** | `8,376 ms` | **`6,196 ms`** | **`−26.0%`** | Eliminates `320 MiB` DRAM bounce per 64-tok chunk (`arm23b`) |
+| **`moe_hit` (`V4` vs `V3`, `P=512+2000`)** | `14,966.7 ms` | **`7,813.8 ms`** | **`1.92×`** | `moe_fused.c` FITQ `dma40` / `ref_count` fix (`arm23a`/`arm23b`, `0` `rc=-8`) |
+| **`mtp` (`V4` vs `V3`, `P=512+2000`)** | `11,640.5 ms` | **`5,027.2 ms`** | **`2.32×`** | `V4_fitq_10g_base` vs `V3` (`0` `rc=-8`) |
+| **UFS Cold Reads (`V4` vs `V3`, `P=512+2000`)** | `25.7 GB` | **`7.4 GB`** | **`3.5×` less** | High RAM residency on `V4_fitq_10g_base` |
+| **Prefill `P=512` (OceanZ DFlash2, `arm23b`)** | — | **`66.0 tok/s`** | **`31.25 tok/s/GHz`** | Live `SM8850` stock `2,112 MHz` |
+| **Prefill `P=2000` (OceanZ DFlash2, `arm23b`)** | — | **`54.8 tok/s`** | **`25.95 tok/s/GHz`** | Live `SM8850` stock `2,112 MHz` |
+| **Negative Result (`NG-PERF-GDN-HMX-SERIAL`)** | `7,882.4 ms` (`arm22a` 8T `bt32_hvx`) | `10,713.1 ms` (`arm23a` 1T HMX queue) | **`+36%` slower (REVERTED)** | Won `1.36×` in 1T sim but regressed `7.88 s → 10.71 s` on live 8T `SM8850` (`V3_bal_11g`; `12,888.4 ms` on `V4`). `arm23b` restored lock-free 8T `bt32_hvx` default (gated HMX queue behind opt-in debug bit `1u << 30`). |
+
+### 17.3 Live Android 16 `untrusted_app` APK Verification (`midhatn/harmony-android` `8599b13`)
+
+- **Test Suite:** Live unrooted Android 16 `untrusted_app` APK instrumentation (`OK 2/2`, `11.6 s`) running `arm23b_p12_loop_v81.so` + `v50` `libharmony_engine.so` + `V4_fitq_10g_base` on `SM8850` (`2,112 MHz` stock):
+  - **Prefill (`read`):** **`29.58 tok/s`**
+  - **Zero-Miss Decode (`zero_miss`):** **`24.01 tok/s` (`11.37 tok/s/GHz`)**
+  - **Speculative Acceptance & Cache Hit:** **`88.9%` MTP accept**, **`90.15%` warm hit**
+  - **Physical Memory Guard:** **`mem_total = 15,235 MB`** cleanly isolated from **`12,288 MB`** OEM virtual swap (`SwapTotal`)
+
+### 17.4 Bare-Metal AArch64 NEON `ENGRAM_PAGE4K_Q4` (`src/engram_neon.S`)
+
+- **Format & Symbol:** `Q4_QT_ENGRAM_P4K_Q4_LLOYD = 71` (`10.57 GB`, `62` rows per `4,096 B` super-page, `0%` `O_DIRECT` straddle), `q4_engram_q4_lloyd_row_to_fp32_neon`:
+  - **Instruction Profile:** **`67` instructions**, `4` pre-scale `fmul`, **`0` inner `fmul`**, `8` 4-register `tbl`, **`0` stack spills**, `0` callee-save registers.
+  - **Accuracy & LRU Capacity:** **`0-ULP` bit-exact** (including non-FTZ subnormal FP16), **`906,876` cached Q4 rows in `64 MiB` (`1.865×` denser** than `486,296` `I8` rows).
+
+### 17.5 Offline GPU Quantization Champions (`A100` 4-Code `{t2, t2p5, t3, t4}` & Blackwell `G4` `AlphaCentauri`)
+
+*Measured strictly offline on real `Qwen4-35B-A3B` BF16 teacher checkpoints (not live silicon numbers):*
+
+| Evaluation | Configuration | Size / Delta | Equal-Domain Macro KL | Pooled KL | Top-1 Agree | Domain / Distillation Breakdown |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`A100` 4-Code Champion** *(pre-AlphaCentauri base)* | `FITQ32` `{t2: 16,141, t2p5: 3,476, t3: 840, t4: 637}` | `10.54 GiB` (`10.28 GiB` w/ `p12`) | **`0.11002`** | **`0.14998`** | **`89.81%`** | **`Code 94.3%`**, **`Agentic 94.4%`**, **`Parallel Tools 97.8%`**, `+1.95%` PPL; beats 3-code `{t2, t4}` base (`0.1152 / 0.1574`) across every metric *(Wave-7 `arm24a` `t2p5`/`t3` HVX ASM in progress)* |
+| **Blackwell `G4` `AlphaCentauri` Distillation** | `+0 B` RAM distillation on `V4` | `+0 B` RAM | **`−6.06%` `val_fwd`** | **`−6.78%` `val_rev`** | — | **`−21.6%` `hc_flips`** at zero runtime memory overhead |
+
+---
+
+## 18. Addendum — Wave 7 (`v0.4.0-arm24a` 4-Code FITQ `v81`/`v79` + Real-Data `A100` `16×2048` 40-Layer Engram Ceiling)
+
+### 18.1 Wave-7 4-Code DSP Skeletons (`arm24a_fitq4code_{v81,v79}.so`, Offline Simulator & Static Audit)
+
+- **Standalone Android Companion:** [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) updated to **`cb71425`** (green CI, `25/25` unit tests PASS, 1-tap `Compact (~21 GB)` Q4 vs `Max Intel (~32 GB)` INT8 Engram onboarding, moving `ENGINE_VERSION.json` to **`v0.4.0-arm24a`**).
+
+| Artifact | Size | SHA-256 | Static / Host-Ref / Offline `hexagon-sim` Gate (NOT Live Silicon) |
+| :--- | ---: | :--- | :--- |
+| `dsp/build/arm24a_fitq4code_v81.so` | `894,496 B` | `a74b864f695cd678a176bdf8d9feb2b290eeb3663bbc36ed0dc0ab149874df2e` | `0 DT_NEEDED`, `SONAME=[libq4_dsp_skel.so]`, ELF `0x81`, **`192` HW loops / `0` inner spills / `0` calls / `banned_ieee = 0`**, `MAX_ALLOCFRAME = 3,744 B`, `q4_qsa_layer_forward = 416 B`, `PURE_HMX_AUDIT_6_OF_6 = PASS`, `test_golden_host --unit-only`: `total_fails = 0` (`8T` & `1T`, `worst_cos = 1.0000000`, `max_abs = 0.0`), `hexagon-sim --mv81`: **`fails = 0`** |
+| `dsp/build/arm24a_fitq4code_v79.so` *(Beta)* | `894,656 B` | `39ca05a3982b85f4d33760477592782672abbd9abe2d4fe368239dad36f77737` | `0 DT_NEEDED`, ELF `0x79`, **`192` HW loops / `0` inner spills / `0` calls / `banned_ieee = 0`**, `MAX_ALLOCFRAME = 3,744 B`, `PURE_HMX_AUDIT_6_OF_6 = PASS`, `hexagon-sim --mv79`: **`fails = 0`** |
+
+- **Zero Scalar Fallbacks Across ALL 4 FITQ Codes `{t2, t2p5, t3, t4}` (Offline 1T `hexagon-sim`, `mism = 0`):**
+  - **`hexagon-sim --mv81`:** `t2p5` (`kS=10`, `2,560 B/FITQ32`): **`10.94 pcyc/128w` (`k1`) / `6.29` (`k2`) / `3.91` (`k4`)**; `t3` (`kS=12`, `3,072 B/FITQ32`): **`10.94` (`k1`) / `6.29` (`k2`) / `3.90` (`k4`)** — **`1.55×` faster than `t4` (`16.98`) at `k1` and `1.28×` faster at `k2/k4`** (ref same run: `t2` `7.94 / 3.15`, `t4` `16.98 / 8.07 / 5.01`; E2E 5 configs × `nt=1,2,4` `cos_fp32 = 0.99988..1.0000000`).
+  - **`hexagon-sim --mv79`:** `t2p5` & `t3`: **`14.59 pcyc/128w` (`k1`) / `8.38` (`k2`) / `5.21` (`k4`)**, `mism = 0` (ref same run: `t2` `10.59 / 4.21`, `t4` `22.65 / 10.76 / 6.68`).
+
+### 18.2 Real-Data `A100` `16×2048` 40-Layer Engram Ceiling (`18,809` Scored Tokens, `524K` Active Real Rows)
+
+*Measured offline on real `Qwen4-35B-A3B` BF16 40-layer logits (`16×2048` prompts, `18,809` scored tokens, `524K` active real Engram rows):*
+
+| Engram Format (`Q4E2` 4K Super-Page) | Exact Disk Size | Rel L2 | SQNR | Macro KL | Pooled KL | Top-1 Agree | HC Flips | `64 MiB` CLOCK Cache & Role |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`ENGRAM_PAGE4K_I8`** (`engram_page4k_i8.q4e2`) | `21.14 GB` | **`0.64%`** | **`43.9 dB`** | **`0.0104`** | **`0.0131`** | **`96.02%`** | `4 / 11,573` | `486,296` rows — **Max Intelligence** (`−0.0047` Macro / `−0.0061` Pooled KL, `+0.53 pp` Top-1 over Q4; `~32 GB` total app bundle) |
+| **`ENGRAM_PAGE4K_Q4`** (`engram_page4k_q4.q4e2`, empirical `Lloyd-4`) | `10.57 GB` (`10,570,530,816 B`) | `9.32%` | `20.6 dB` | **`0.0151`** | **`0.0192`** | **`95.49%`** | **`3 / 11,573`** | **`906,876` rows (`1.87×` denser)** — **Compact / 2× Faster Download** (`payload_sha256 5e228f88...`, `gcc:PASS max_abs = 0.0`, `~21 GB` total app bundle) |

@@ -10,7 +10,8 @@
  *                    supporting BOTH lossless repacked GGML GSQ-RCO (IQ & K-quants)
  *                    AND LUT-free planar Q4-RM11-HVX (W2/W3/W4/W6/Q8_G64 + FWHT)
  *                    with per-expert independent quant-type descriptors.
- *   .q4e  ("Q4EN") - 4KB-aligned O_DIRECT Engram / PLE n-gram embedding table.
+ *   .q4e  ("Q4EN" / "Q4E2") - 4KB-aligned O_DIRECT Engram / PLE n-gram embedding table
+ *                             (v1 flat-row Q4EN; v2 4 KiB self-contained super-page Q4E2).
  *   .q4d  ("Q4DF") - DFlash2 parallel block-diffusion drafter + codebooks.
  *   .q4m  ("Q4MT") - Optional standalone MTP (blk.40) container.
  *   .q4t  ("Q4TK") - Zero-dependency binary Qwen4 BPE tokenizer container.
@@ -41,12 +42,15 @@ extern "C" {
 #define Q4_FORMAT_VERSION       ((Q4_FORMAT_VERSION_MAJOR << 16) | Q4_FORMAT_VERSION_MINOR)
 
 /* Little-endian 4-byte magic values */
-#define Q4_MAGIC_RM      0x4D523451u /* "Q4RM" */
-#define Q4_MAGIC_ENGRAM  0x4E453451u /* "Q4EN" */
-#define Q4_MAGIC_DFLASH2 0x46443451u /* "Q4DF" */
-#define Q4_MAGIC_MTP     0x544D3451u /* "Q4MT" */
-#define Q4_MAGIC_TOK     0x4B543451u /* "Q4TK" */
-#define Q4_MAGIC_PROFILE 0x52503451u /* "Q4PR" */
+#define Q4_MAGIC_RM         0x4D523451u /* "Q4RM" */
+#define Q4_MAGIC_ENGRAM     0x4E453451u /* "Q4EN" (v1 flat-row .q4e) */
+#define Q4_MAGIC_ENGRAM_P4K 0x32453451u /* "Q4E2" (v2 4 KiB super-page .q4e, fail-closed vs Q4EN) */
+#define Q4_MAGIC_DFLASH2    0x46443451u /* "Q4DF" */
+#define Q4_MAGIC_MTP        0x544D3451u /* "Q4MT" */
+#define Q4_MAGIC_TOK        0x4B543451u /* "Q4TK" */
+#define Q4_MAGIC_PROFILE    0x52503451u /* "Q4PR" */
+
+#define Q4_ENGRAM_P4K_VERSION 0x00020000u /* Q4E2 v2.0 (matches ENGRAM_Q4E2_VERSION) */
 
 #define Q4_ALIGN_HVX     128u   /* 1 Hexagon v81 HVX vector (1024 bits) */
 #define Q4_ALIGN_BIAS    256u   /* HMX v73+/v81 bias=mxmem2 block */
@@ -218,6 +222,12 @@ typedef enum q4_qtype_e {
     Q4_QT_HVX_FITQ_T2P5      = 61, /* SyAv, kS=10,     W=20 u32 (80 B/tile,  2,560 B/FITQ32), 2.5 bpw */
     Q4_QT_HVX_FITQ_T3        = 62, /* SyAv, kS=12,     W=24 u32 (96 B/tile,  3,072 B/FITQ32), 3.0 bpw */
     Q4_QT_HVX_FITQ_T4        = 63, /* Q3,   kS=8c+8f,  W=32 u32 (128 B/tile, 4,096 B/FITQ32), 4.0 bpw */
+
+    /* Harmony Quant v5 — Q4E2 4 KiB-super-page Engram / PLE formats (0% page straddle;
+     * non-colliding IDs 70..72 matching ENGRAM_P4K_QT_* in hw_quant/engram/engram_page4k_ref.h) */
+    Q4_QT_ENGRAM_P4K_I8       = 70, /* 31 rows/4K: int8[128] + fp16 scale (0.65% rel L2, 21.14 GB) */
+    Q4_QT_ENGRAM_P4K_Q4_LLOYD = 71, /* 62 rows/4K: u4[128] Lloyd-Max + norm-restored fp16 scale (10.57 GB) */
+    Q4_QT_ENGRAM_P4K_Q4_SYM   = 72, /* 62 rows/4K: u4[128] mid-riser (2q-15) + norm-restored fp16 scale */
 
     Q4_QT_NONE               = 0xFFFF
 } q4_qtype_t;
@@ -672,6 +682,133 @@ typedef struct q4_engram_header_s {
 Q4_FMT_STATIC_ASSERT(sizeof(q4_engram_header_t) == 4096, "q4_engram_header_t must be 4096 bytes");
 
 /* =========================================================================
+ * Container 2b: .q4e ("Q4E2" v2.0) — 4 KiB Super-Page O_DIRECT Engram Table
+ *
+ * Self-contained 4,096 B UFS 4.1 O_DIRECT super-pages (0% page straddle,
+ * 1 IOPS fetches row data + FP16 scale together).
+ *   - Q4_QT_ENGRAM_P4K_I8       (70): 31 rows/page (128B-aligned int8[128] + fp16 scale)
+ *   - Q4_QT_ENGRAM_P4K_Q4_LLOYD (71): 62 rows/page (64B-aligned u4[128] + norm-restored fp16 scale)
+ *   - Q4_QT_ENGRAM_P4K_Q4_SYM   (72): 62 rows/page (64B-aligned u4[128] mid-riser + fp16 scale)
+ *
+ * Wire layout of q4_engram_q4e2_header_t matches q4_engram_page4k_header_t in
+ * hw_quant/engram/engram_page4k_ref.h byte-for-byte (distinct C tag/typedef avoids
+ * redefinition when both headers are included in either order). Bytes [0..483]
+ * match q4_engram_header_t (Q4EN) 1:1; distinct magic "Q4E2" + version 0x00020000
+ * ensure legacy Q4E1 flat-row readers fail closed.
+ * ========================================================================= */
+
+#define Q4_ENGRAM_P4K_PAGE_BYTES         4096u
+#define Q4_ENGRAM_P4K_ROW_DIM            128u
+#define Q4_ENGRAM_P4K_SCALE_FLOOR        6.103515625e-5f /* 2^-14: exact IEEE FP16 min normal */
+
+#define Q4_ENGRAM_P4K_I8_ROWS            31u
+#define Q4_ENGRAM_P4K_I8_ROW_BYTES       128u
+#define Q4_ENGRAM_P4K_I8_DATA_OFFSET     0u
+#define Q4_ENGRAM_P4K_I8_DATA_BYTES      3968u /* 31 * 128 */
+#define Q4_ENGRAM_P4K_I8_SCALE_OFFSET    3968u
+#define Q4_ENGRAM_P4K_I8_SCALE_BYTES     62u   /* 31 * 2 */
+#define Q4_ENGRAM_P4K_I8_TRAILER_OFFSET  4030u
+#define Q4_ENGRAM_P4K_I8_TRAILER_BYTES   66u   /* 3968 + 62 + 66 == 4096 */
+
+#define Q4_ENGRAM_P4K_Q4_ROWS            62u
+#define Q4_ENGRAM_P4K_Q4_ROW_BYTES       64u
+#define Q4_ENGRAM_P4K_Q4_DATA_OFFSET     0u
+#define Q4_ENGRAM_P4K_Q4_DATA_BYTES      3968u /* 62 * 64 */
+#define Q4_ENGRAM_P4K_Q4_SCALE_OFFSET    3968u
+#define Q4_ENGRAM_P4K_Q4_SCALE_BYTES     124u  /* 62 * 2 */
+#define Q4_ENGRAM_P4K_Q4_TRAILER_OFFSET  4092u
+#define Q4_ENGRAM_P4K_Q4_TRAILER_BYTES   4u    /* 3968 + 124 + 4 == 4096 */
+
+/* Header flags (q4_engram_q4e2_header_t.flags) */
+#define Q4_ENGRAM_Q4E2_FLAG_PAGE_CRC32   (1u << 0) /* Bytes [4092..4095] of each 4K page hold IEEE CRC32([0..4091]) */
+#define Q4_ENGRAM_Q4E2_FLAG_HAS_SHA256   (1u << 1) /* payload_sha256[32] populated and verified */
+
+/* Quantization audit flags (q4_engram_q4e2_header_t.quant_flags) */
+#define Q4_ENGRAM_P4K_QFLAG_NORM_RESTORE  (1u << 0) /* Per-row L2 norm restoration applied */
+#define Q4_ENGRAM_P4K_QFLAG_SCALE_FLOOR_N (1u << 1) /* Nonzero tiny scales clamped >= 2^-14 (0 subnormals) */
+#define Q4_ENGRAM_P4K_QFLAG_SUBNORMAL_OK  (1u << 2) /* Subnormal IEEE FP16 scales allowed (non-FTZ decode required) */
+
+typedef struct q4_engram_q4e2_header_s {
+    /* [0..31] Identification (32 B) */
+    uint32_t magic;                 /* Q4_MAGIC_ENGRAM_P4K ("Q4E2") */
+    uint32_t version;               /* Q4_ENGRAM_P4K_VERSION (0x00020000) */
+    uint32_t header_bytes;          /* 4096 */
+    uint32_t flags;                 /* Q4_ENGRAM_Q4E2_FLAG_* */
+    uint64_t total_file_bytes;      /* data_offset + payload_bytes (multiple of 4096) */
+    uint32_t header_crc32;          /* IEEE CRC32 over [0..4095] with this field zeroed */
+    uint32_t qtype;                 /* Q4_QT_ENGRAM_P4K_I8 (70), Q4_LLOYD (71), or Q4_SYM (72) */
+
+    /* [32..95] Table Layout (64 B) */
+    uint64_t data_offset;           /* 4096 (always multiple of 4096 for O_DIRECT) */
+    uint64_t payload_bytes;         /* n_pages * 4096 */
+    uint64_t n_rows_active;         /* e.g. 160003086 */
+    uint64_t n_rows_padded;         /* n_pages * rows_per_page */
+    uint32_t row_dim;               /* 128 */
+    uint32_t row_bytes;             /* 128 (I8) or 64 (Q4): packed data bytes/row (scale in page scale region) */
+    uint32_t rows_per_page;         /* 31 (I8) or 62 (Q4) */
+    uint32_t layer_id;              /* 1 */
+    uint32_t max_ngram;             /* 3 */
+    uint32_t heads_per_ngram;       /* 8 */
+    uint32_t eos_token_id;          /* 248044 */
+    uint32_t image_token_id;        /* 248056 */
+
+    /* [96..383] Exact 64-bit Hash Tables (288 B) */
+    uint64_t multipliers[4];        /* {23703573157769, 20109073645365, 8052911324071, 0} */
+    uint64_t head_vocab[16];        /* 16 consecutive primes >= 10,000,000 */
+    uint64_t head_offsets[16];      /* Prefix sum of head_vocab */
+
+    /* [384..479] Provenance (96 B) */
+    char     source_name[64];       /* Null-terminated source tag (no local paths) */
+    uint8_t  payload_sha256[32];    /* SHA-256 of raw payload bytes [data_offset .. total_file_bytes) */
+
+    /* [480..483] Legacy compatibility field (4 B) */
+    float    global_scale;          /* 0.0f = unused (per-row FP16 scales live in page scale region) */
+
+    /* [484..543] Q4E2 Super-Page Geometry & Scale Audit Extension (60 B, naturally aligned) */
+    uint32_t page_bytes;            /* 4096 */
+    uint64_t n_pages;               /* ceil(n_rows_active / rows_per_page) */
+    uint32_t data_region_offset;    /* 0 (128B aligned) */
+    uint32_t data_region_bytes;     /* 3968 */
+    uint32_t scale_region_offset;   /* 3968 */
+    uint32_t scale_region_bytes;    /* 62 (I8) or 124 (Q4) */
+    uint32_t trailer_offset;        /* 4030 (I8) or 4092 (Q4) */
+    uint32_t trailer_bytes;         /* 66 (I8) or 4 (Q4) */
+    uint32_t quant_flags;           /* Q4_ENGRAM_P4K_QFLAG_* */
+    uint32_t scale_audit_nan_inf;   /* MUST be 0 */
+    uint32_t scale_audit_subnormal; /* 0 when Q4_ENGRAM_P4K_QFLAG_SCALE_FLOOR_N is set */
+    uint32_t scale_audit_zero;      /* Count of exact-zero active rows */
+    float    scale_audit_min_nz;    /* Minimum nonzero FP16 scale value across active rows */
+    float    scale_audit_max;       /* Maximum FP16 scale value across active rows */
+
+    /* [544..607] Optional 16-Level Codebook (64 B; populated for Q4_LLOYD, zeroed otherwise) */
+    float    lut16[16];
+
+    /* [608..4095] Zero-filled reserved pad (3,488 B) */
+    uint8_t  reserved[4096 - 608];
+} q4_engram_q4e2_header_t;
+
+Q4_FMT_STATIC_ASSERT(sizeof(q4_engram_q4e2_header_t) == 4096, "q4_engram_q4e2_header_t must be 4096 bytes");
+
+/* Self-contained 4,096 B O_DIRECT super-page for Q4_QT_ENGRAM_P4K_I8 (70) */
+typedef struct q4_engram_page4k_i8_s {
+    int8_t   q[Q4_ENGRAM_P4K_I8_ROWS][Q4_ENGRAM_P4K_ROW_DIM]; /* [0 .. 3967]    3,968 B: slot s @ s * 128 B */
+    uint16_t scale_f16[Q4_ENGRAM_P4K_I8_ROWS];                /* [3968 .. 4029]    62 B: IEEE FP16 scale    */
+    uint8_t  pad[62];                                         /* [4030 .. 4091]    62 B: MUST be zero       */
+    uint32_t page_crc32;                                      /* [4092 .. 4095]     4 B: optional CRC32     */
+} q4_engram_page4k_i8_t;
+
+Q4_FMT_STATIC_ASSERT(sizeof(q4_engram_page4k_i8_t) == 4096, "q4_engram_page4k_i8_t must be 4096 bytes");
+
+/* Self-contained 4,096 B O_DIRECT super-page for Q4_QT_ENGRAM_P4K_Q4_LLOYD (71) / Q4_SYM (72) */
+typedef struct q4_engram_page4k_q4_s {
+    uint8_t  q[Q4_ENGRAM_P4K_Q4_ROWS][Q4_ENGRAM_P4K_Q4_ROW_BYTES]; /* [0 .. 3967]    3,968 B: slot s @ s * 64 B */
+    uint16_t scale_f16[Q4_ENGRAM_P4K_Q4_ROWS];                     /* [3968 .. 4091]   124 B: IEEE FP16 scale   */
+    uint32_t page_crc32;                                           /* [4092 .. 4095]     4 B: optional CRC32    */
+} q4_engram_page4k_q4_t;
+
+Q4_FMT_STATIC_ASSERT(sizeof(q4_engram_page4k_q4_t) == 4096, "q4_engram_page4k_q4_t must be 4096 bytes");
+
+/* =========================================================================
  * Container 3: .q4d ("Q4DF") — DFlash2 Parallel Block-Diffusion Drafter
  * ========================================================================= */
 
@@ -980,6 +1117,10 @@ static inline uint32_t q4_qtype_is_fnt_trellis(uint16_t qt) {
 
 static inline uint32_t q4_qtype_is_fnt_i8(uint16_t qt) {
     return (qt >= Q4_QT_HVX_FNTI8_4_512 && qt <= Q4_QT_HVX_FNTI8_8_512) ? 1u : 0u;
+}
+
+static inline uint32_t q4_qtype_is_engram_page4k(uint16_t qt) {
+    return (qt >= Q4_QT_ENGRAM_P4K_I8 && qt <= Q4_QT_ENGRAM_P4K_Q4_SYM) ? 1u : 0u;
 }
 
 /* Raw unpadded byte count for n_elems elements (requires n_elems % block_elems == 0) */

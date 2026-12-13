@@ -10,11 +10,14 @@
 #include "vision_enc.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,11 +25,13 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
+#include <sys/syscall.h>
 #endif
 #if defined(__ANDROID__)
 #include <sys/syscall.h>
@@ -50,8 +55,32 @@ static int64_t vis_now_ns(void) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #define Q4_VIS_HAVE_NEON 1
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+#define Q4_VIS_ARM64_I8MM        1
+#define Q4_VIS_HAVE_I8MM_KERNELS 1
+#define Q4_VIS_I8MM_FUNC_ATTR
+static inline bool vis_use_i8mm(void) { return true; }
+#elif defined(Q4_ANDROID_APK_DLOPEN) && defined(__ARM_FEATURE_DOTPROD)
+#include <sys/auxv.h>
+#define Q4_VIS_ARM64_I8MM_RT     1
+#define Q4_VIS_HAVE_I8MM_KERNELS 1
+#define Q4_VIS_I8MM_FUNC_ATTR    __attribute__((target("+i8mm"), noinline))
+static inline bool vis_use_i8mm(void) {
+    static _Atomic int s_i8mm = -1;
+    int v = atomic_load_explicit(&s_i8mm, memory_order_relaxed);
+    if (v < 0) {
+        unsigned long hw2 = getauxval(26 /* AT_HWCAP2 */);
+        v = ((hw2 & (1UL << 13 /* HWCAP2_I8MM */)) != 0UL) ? 1 : 0;
+        atomic_store_explicit(&s_i8mm, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+#else
+static inline bool vis_use_i8mm(void) { return false; }
+#endif
 #else
 #define Q4_VIS_HAVE_NEON 0
+static inline bool vis_use_i8mm(void) { return false; }
 #endif
 
 static double vis_now_ms(void) {
@@ -62,6 +91,7 @@ static double vis_now_ms(void) {
 
 const char *q4_vis_backend_to_str(q4_vis_backend_t b) {
     switch (b) {
+        case Q4_VIS_BACKEND_NPU: return "npu";
         case Q4_VIS_BACKEND_GPU: return "gpu";
         case Q4_VIS_BACKEND_CPU: return "cpu";
         default:                 return "auto";
@@ -71,6 +101,10 @@ const char *q4_vis_backend_to_str(q4_vis_backend_t b) {
 bool q4_vis_backend_from_str(const char *s, q4_vis_backend_t *out) {
     if (!s || !out) return false;
     if (strcasecmp(s, "auto") == 0) { *out = Q4_VIS_BACKEND_AUTO; return true; }
+    if (strcasecmp(s, "npu") == 0 || strcasecmp(s, "dsp") == 0 ||
+        strcasecmp(s, "hmx") == 0 || strcasecmp(s, "hexagon") == 0) {
+        *out = Q4_VIS_BACKEND_NPU; return true;
+    }
     if (strcasecmp(s, "gpu") == 0 || strcasecmp(s, "opencl") == 0) { *out = Q4_VIS_BACKEND_GPU; return true; }
     if (strcasecmp(s, "cpu") == 0 || strcasecmp(s, "neon") == 0)   { *out = Q4_VIS_BACKEND_CPU; return true; }
     return false;
@@ -100,6 +134,12 @@ void q4_vis_emb_free(q4_vis_emb_t *emb) {
     if (!emb) return;
     free(emb->data);
     memset(emb, 0, sizeof(*emb));
+}
+
+void q4_vis_patches_free(q4_vis_patches_t *p) {
+    if (!p) return;
+    free(p->patches);
+    memset(p, 0, sizeof(*p));
 }
 
 /* ============================================================================
@@ -2359,72 +2399,75 @@ static void vis_quant_mat_q8_0_worker(void *varg, uint32_t tid, uint32_t nw) {
     const uint32_t M = qt->M, K = qt->K, nblk = qt->nblk;
     const uint32_t nfull = K / 32u;
     const uint32_t tail  = K % 32u;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
-    /* B4 i8mm: pre-pack token pairs (2p, 2p+1) for M_main = M & ~3u into 2x8 SMMLA blocks
-     * (4 x int8x16_t per block) so the hot 4x4 kernel needs zero activation vzip ops! */
-    const uint32_t m_main = M & ~3u;
-    const uint32_t npairs = m_main >> 1;
-    for (uint32_t p = tid; p < npairs; p += nw) {
-        const float *xr0 = qt->X + (size_t)(p * 2u + 0u) * K;
-        const float *xr1 = qt->X + (size_t)(p * 2u + 1u) * K;
-        int8_t *qp = qt->xq + (size_t)p * nblk * 64u;
-        float  *dp = qt->xd + (size_t)p * nblk * 2u;
-        for (uint32_t b = 0u; b < nfull; b++) {
-            int8_t q0[32], q1[32];
-            float d0 = 0.0f, d1 = 0.0f;
-            vis_quant_blk32_q8_0(xr0 + (size_t)b * 32u, q0, &d0);
-            vis_quant_blk32_q8_0(xr1 + (size_t)b * 32u, q1, &d1);
-            int64x2_t a0 = vreinterpretq_s64_s8(vld1q_s8(q0 + 0));
-            int64x2_t a1 = vreinterpretq_s64_s8(vld1q_s8(q0 + 16));
-            int64x2_t b0 = vreinterpretq_s64_s8(vld1q_s8(q1 + 0));
-            int64x2_t b1 = vreinterpretq_s64_s8(vld1q_s8(q1 + 16));
-            int8_t *dst = qp + (size_t)b * 64u;
-            vst1q_s8(dst + 0,  vreinterpretq_s8_s64(vzip1q_s64(a0, b0)));
-            vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(a0, b0)));
-            vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(a1, b1)));
-            vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(a1, b1)));
-            dp[(size_t)b * 2u + 0u] = d0;
-            dp[(size_t)b * 2u + 1u] = d1;
-        }
-        if (tail > 0u) {
-            float t0[32], t1[32];
-            int8_t q0[32], q1[32];
-            float d0 = 0.0f, d1 = 0.0f;
-            memset(t0, 0, sizeof(t0)); memset(t1, 0, sizeof(t1));
-            memcpy(t0, xr0 + (size_t)nfull * 32u, (size_t)tail * sizeof(float));
-            memcpy(t1, xr1 + (size_t)nfull * 32u, (size_t)tail * sizeof(float));
-            vis_quant_blk32_q8_0(t0, q0, &d0);
-            vis_quant_blk32_q8_0(t1, q1, &d1);
-            int64x2_t a0 = vreinterpretq_s64_s8(vld1q_s8(q0 + 0));
-            int64x2_t a1 = vreinterpretq_s64_s8(vld1q_s8(q0 + 16));
-            int64x2_t b0 = vreinterpretq_s64_s8(vld1q_s8(q1 + 0));
-            int64x2_t b1 = vreinterpretq_s64_s8(vld1q_s8(q1 + 16));
-            int8_t *dst = qp + (size_t)nfull * 64u;
-            vst1q_s8(dst + 0,  vreinterpretq_s8_s64(vzip1q_s64(a0, b0)));
-            vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(a0, b0)));
-            vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(a1, b1)));
-            vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(a1, b1)));
-            dp[(size_t)nfull * 2u + 0u] = d0;
-            dp[(size_t)nfull * 2u + 1u] = d1;
-        }
-    }
-    if (tid == 0u) {
-        for (uint32_t t = m_main; t < M; t++) {
-            const float *xr = qt->X + (size_t)t * K;
-            int8_t *qr = qt->xq + (size_t)t * nblk * 32u;
-            float  *dr = qt->xd + (size_t)t * nblk;
+#if defined(Q4_VIS_HAVE_I8MM_KERNELS)
+    if (vis_use_i8mm()) {
+        /* B4 i8mm: pre-pack token pairs (2p, 2p+1) for M_main = M & ~3u into 2x8 SMMLA blocks
+         * (4 x int8x16_t per block) so the hot 4x4 kernel needs zero activation vzip ops! */
+        const uint32_t m_main = M & ~3u;
+        const uint32_t npairs = m_main >> 1;
+        for (uint32_t p = tid; p < npairs; p += nw) {
+            const float *xr0 = qt->X + (size_t)(p * 2u + 0u) * K;
+            const float *xr1 = qt->X + (size_t)(p * 2u + 1u) * K;
+            int8_t *qp = qt->xq + (size_t)p * nblk * 64u;
+            float  *dp = qt->xd + (size_t)p * nblk * 2u;
             for (uint32_t b = 0u; b < nfull; b++) {
-                vis_quant_blk32_q8_0(xr + (size_t)b * 32u, qr + (size_t)b * 32u, dr + b);
+                int8_t q0[32], q1[32];
+                float d0 = 0.0f, d1 = 0.0f;
+                vis_quant_blk32_q8_0(xr0 + (size_t)b * 32u, q0, &d0);
+                vis_quant_blk32_q8_0(xr1 + (size_t)b * 32u, q1, &d1);
+                int64x2_t a0 = vreinterpretq_s64_s8(vld1q_s8(q0 + 0));
+                int64x2_t a1 = vreinterpretq_s64_s8(vld1q_s8(q0 + 16));
+                int64x2_t b0 = vreinterpretq_s64_s8(vld1q_s8(q1 + 0));
+                int64x2_t b1 = vreinterpretq_s64_s8(vld1q_s8(q1 + 16));
+                int8_t *dst = qp + (size_t)b * 64u;
+                vst1q_s8(dst + 0,  vreinterpretq_s8_s64(vzip1q_s64(a0, b0)));
+                vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(a0, b0)));
+                vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(a1, b1)));
+                vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(a1, b1)));
+                dp[(size_t)b * 2u + 0u] = d0;
+                dp[(size_t)b * 2u + 1u] = d1;
             }
             if (tail > 0u) {
-                float tmp[32];
-                memset(tmp, 0, sizeof(tmp));
-                memcpy(tmp, xr + (size_t)nfull * 32u, (size_t)tail * sizeof(float));
-                vis_quant_blk32_q8_0(tmp, qr + (size_t)nfull * 32u, dr + nfull);
+                float t0[32], t1[32];
+                int8_t q0[32], q1[32];
+                float d0 = 0.0f, d1 = 0.0f;
+                memset(t0, 0, sizeof(t0)); memset(t1, 0, sizeof(t1));
+                memcpy(t0, xr0 + (size_t)nfull * 32u, (size_t)tail * sizeof(float));
+                memcpy(t1, xr1 + (size_t)nfull * 32u, (size_t)tail * sizeof(float));
+                vis_quant_blk32_q8_0(t0, q0, &d0);
+                vis_quant_blk32_q8_0(t1, q1, &d1);
+                int64x2_t a0 = vreinterpretq_s64_s8(vld1q_s8(q0 + 0));
+                int64x2_t a1 = vreinterpretq_s64_s8(vld1q_s8(q0 + 16));
+                int64x2_t b0 = vreinterpretq_s64_s8(vld1q_s8(q1 + 0));
+                int64x2_t b1 = vreinterpretq_s64_s8(vld1q_s8(q1 + 16));
+                int8_t *dst = qp + (size_t)nfull * 64u;
+                vst1q_s8(dst + 0,  vreinterpretq_s8_s64(vzip1q_s64(a0, b0)));
+                vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(a0, b0)));
+                vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(a1, b1)));
+                vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(a1, b1)));
+                dp[(size_t)nfull * 2u + 0u] = d0;
+                dp[(size_t)nfull * 2u + 1u] = d1;
             }
         }
+        if (tid == 0u) {
+            for (uint32_t t = m_main; t < M; t++) {
+                const float *xr = qt->X + (size_t)t * K;
+                int8_t *qr = qt->xq + (size_t)t * nblk * 32u;
+                float  *dr = qt->xd + (size_t)t * nblk;
+                for (uint32_t b = 0u; b < nfull; b++) {
+                    vis_quant_blk32_q8_0(xr + (size_t)b * 32u, qr + (size_t)b * 32u, dr + b);
+                }
+                if (tail > 0u) {
+                    float tmp[32];
+                    memset(tmp, 0, sizeof(tmp));
+                    memcpy(tmp, xr + (size_t)nfull * 32u, (size_t)tail * sizeof(float));
+                    vis_quant_blk32_q8_0(tmp, qr + (size_t)nfull * 32u, dr + nfull);
+                }
+            }
+        }
+        return;
     }
-#else
+#endif
     for (uint32_t t = tid; t < M; t += nw) {
         const float *xr = qt->X + (size_t)t * K;
         int8_t *qr = qt->xq + (size_t)t * nblk * 32u;
@@ -2439,13 +2482,13 @@ static void vis_quant_mat_q8_0_worker(void *varg, uint32_t tid, uint32_t nw) {
             vis_quant_blk32_q8_0(tmp, qr + (size_t)nfull * 32u, dr + nfull);
         }
     }
-#endif
 }
 
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_VIS_HAVE_I8MM_KERNELS)
 /* B4 ARMv8.4 i8mm SMMLA 4-row x 4-token micro-kernel:
  * 16x vmmlaq_s32 (512 int8 MACs/block, 2x SDOT MAC/insn), ZERO vaddvq_s32 reductions! */
-static void vis_dot_q8_0_i8mm_4x4(const uint8_t *w0, const uint8_t *w1,
+static Q4_VIS_I8MM_FUNC_ATTR void vis_dot_q8_0_i8mm_4x4(
+                                  const uint8_t *w0, const uint8_t *w1,
                                   const uint8_t *w2, const uint8_t *w3,
                                   const int8_t *xp01, const int8_t *xp23,
                                   const float *xd01, const float *xd23,
@@ -2526,7 +2569,8 @@ static void vis_dot_q8_0_i8mm_4x4(const uint8_t *w0, const uint8_t *w1,
     out[3][2] = vgetq_lane_f32(acc11, 2); out[3][3] = vgetq_lane_f32(acc11, 3);
 }
 
-static void vis_dot_q8_0_i8mm_1x4(const uint8_t *w0,
+static Q4_VIS_I8MM_FUNC_ATTR void vis_dot_q8_0_i8mm_1x4(
+                                  const uint8_t *w0,
                                   const int8_t *xp01, const int8_t *xp23,
                                   const float *xd01, const float *xd23,
                                   uint32_t nblk, float out4[4]) {
@@ -2558,7 +2602,8 @@ static void vis_dot_q8_0_i8mm_1x4(const uint8_t *w0,
     vst1_f32(out4 + 0, acc01);
     vst1_f32(out4 + 2, acc23);
 }
-#else
+#endif
+#if !defined(Q4_VIS_ARM64_I8MM)
 /* 4-row x 4-token ARMv8.2-A SDOT micro-kernel: 512 int8 MACs/iter, 21/32 vec regs (0 spills). */
 static void vis_dot_q8_0_sdot_4x4(const uint8_t *w0, const uint8_t *w1,
                                   const uint8_t *w2, const uint8_t *w3,
@@ -2686,7 +2731,7 @@ static void gemm_run_worker(void *varg, uint32_t tid, uint32_t nw) {
                 uint32_t t = 0u;
                 for (; t + 4u <= M; t += 4u) {
                     float r44[4][4];
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_VIS_ARM64_I8MM)
                     const uint32_t p0 = t >> 1;
                     vis_dot_q8_0_i8mm_4x4(w0, w1, w2, w3,
                                           tk->xq + (size_t)(p0 + 0u) * nblk * 64u,
@@ -2694,6 +2739,27 @@ static void gemm_run_worker(void *varg, uint32_t tid, uint32_t nw) {
                                           tk->xd + (size_t)(p0 + 0u) * nblk * 2u,
                                           tk->xd + (size_t)(p0 + 1u) * nblk * 2u,
                                           nblk, r44);
+#elif defined(Q4_VIS_ARM64_I8MM_RT)
+                    if (vis_use_i8mm()) {
+                        const uint32_t p0 = t >> 1;
+                        vis_dot_q8_0_i8mm_4x4(w0, w1, w2, w3,
+                                              tk->xq + (size_t)(p0 + 0u) * nblk * 64u,
+                                              tk->xq + (size_t)(p0 + 1u) * nblk * 64u,
+                                              tk->xd + (size_t)(p0 + 0u) * nblk * 2u,
+                                              tk->xd + (size_t)(p0 + 1u) * nblk * 2u,
+                                              nblk, r44);
+                    } else {
+                        vis_dot_q8_0_sdot_4x4(w0, w1, w2, w3,
+                                              tk->xq + (size_t)(t + 0u) * xq_rs,
+                                              tk->xq + (size_t)(t + 1u) * xq_rs,
+                                              tk->xq + (size_t)(t + 2u) * xq_rs,
+                                              tk->xq + (size_t)(t + 3u) * xq_rs,
+                                              tk->xd + (size_t)(t + 0u) * xd_rs,
+                                              tk->xd + (size_t)(t + 1u) * xd_rs,
+                                              tk->xd + (size_t)(t + 2u) * xd_rs,
+                                              tk->xd + (size_t)(t + 3u) * xd_rs,
+                                              nblk, r44);
+                    }
 #else
                     vis_dot_q8_0_sdot_4x4(w0, w1, w2, w3,
                                           tk->xq + (size_t)(t + 0u) * xq_rs,
@@ -2734,7 +2800,7 @@ static void gemm_run_worker(void *varg, uint32_t tid, uint32_t nw) {
                 uint32_t t = 0u;
                 for (; t + 4u <= M; t += 4u) {
                     float r4[4];
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_VIS_ARM64_I8MM)
                     const uint32_t p0 = t >> 1;
                     vis_dot_q8_0_i8mm_1x4(wr,
                                           tk->xq + (size_t)(p0 + 0u) * nblk * 64u,
@@ -2742,6 +2808,27 @@ static void gemm_run_worker(void *varg, uint32_t tid, uint32_t nw) {
                                           tk->xd + (size_t)(p0 + 0u) * nblk * 2u,
                                           tk->xd + (size_t)(p0 + 1u) * nblk * 2u,
                                           nblk, r4);
+#elif defined(Q4_VIS_ARM64_I8MM_RT)
+                    if (vis_use_i8mm()) {
+                        const uint32_t p0 = t >> 1;
+                        vis_dot_q8_0_i8mm_1x4(wr,
+                                              tk->xq + (size_t)(p0 + 0u) * nblk * 64u,
+                                              tk->xq + (size_t)(p0 + 1u) * nblk * 64u,
+                                              tk->xd + (size_t)(p0 + 0u) * nblk * 2u,
+                                              tk->xd + (size_t)(p0 + 1u) * nblk * 2u,
+                                              nblk, r4);
+                    } else {
+                        vis_dot_q8_0_sdot_1x4(wr,
+                                              tk->xq + (size_t)(t + 0u) * xq_rs,
+                                              tk->xq + (size_t)(t + 1u) * xq_rs,
+                                              tk->xq + (size_t)(t + 2u) * xq_rs,
+                                              tk->xq + (size_t)(t + 3u) * xq_rs,
+                                              tk->xd + (size_t)(t + 0u) * xd_rs,
+                                              tk->xd + (size_t)(t + 1u) * xd_rs,
+                                              tk->xd + (size_t)(t + 2u) * xd_rs,
+                                              tk->xd + (size_t)(t + 3u) * xd_rs,
+                                              nblk, r4);
+                    }
 #else
                     vis_dot_q8_0_sdot_1x4(wr,
                                           tk->xq + (size_t)(t + 0u) * xq_rs,
@@ -3200,8 +3287,88 @@ int q4_vis_validate_q4v(const char *q4v_path, bool verify_tensor_crc, q4_vis_hea
     close(fd);
     if (mp == MAP_FAILED) return -1;
     int rc = q4v_validate_mem((const uint8_t *)mp, fsz, true, verify_tensor_crc, out_hdr);
+#if defined(MADV_DONTNEED)
+    (void)madvise(mp, fsz, MADV_DONTNEED);
+#endif
     munmap(mp, fsz);
     return rc;
+}
+
+int q4_vis_prepare_still_patches(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint32_t h,
+                                 const q4_vis_encode_opts_t *opts, q4_vis_patches_t *out) {
+    if (!q4v_path || !rgb || !out || !vis_dims_valid(w, h)) return -1;
+    memset(out, 0, sizeof(*out));
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else q4_vis_encode_opts_default(&o);
+
+    q4_vis_header_t hdr;
+    if (q4_vis_validate_q4v(q4v_path, o.verify_tensor_crc, &hdr) != 0) {
+        return -1;
+    }
+    const uint32_t P     = hdr.patch_size;
+    const uint32_t align = P * hdr.spatial_merge_size;
+    uint32_t min_px = o.override_min_pixels ? o.min_pixels : hdr.img_min_pixels;
+    uint32_t max_px = o.max_pixels ? o.max_pixels : Q4_VIS_MOBILE_MAX_PIXELS;
+    if (hdr.img_max_pixels > 0u && max_px > hdr.img_max_pixels) max_px = hdr.img_max_pixels;
+
+    uint32_t rw = 0u, rh = 0u;
+    if (q4_vis_smart_resize(w, h, align, min_px, max_px, &rw, &rh) != 0) return -1;
+
+    const uint32_t pw      = rw / P;
+    const uint32_t ph      = rh / P;
+    const uint32_t nx      = pw / 2u;
+    const uint32_t ny      = ph / 2u;
+    const uint32_t N       = pw * ph;
+    const uint32_t M       = nx * ny;
+    const uint32_t K_still = 3u * P * P;
+
+    uint8_t *res_rgb = (uint8_t *)malloc((size_t)rw * rh * 3u);
+    float   *chw     = (float *)malloc((size_t)3u * rw * rh * sizeof(float));
+    float   *p_col   = (float *)malloc((size_t)N * K_still * sizeof(float));
+    if (!res_rgb || !chw || !p_col) {
+        free(res_rgb); free(chw); free(p_col);
+        return -1;
+    }
+    if (q4_vis_resize_bicubic_rgb(rgb, w, h, res_rgb, rw, rh) != 0) {
+        free(res_rgb); free(chw); free(p_col);
+        return -1;
+    }
+    q4_vis_normalize_chw(res_rgb, rw, rh, hdr.image_mean, hdr.image_std, chw);
+    free(res_rgb);
+
+    /* Exact 2x2 spatial-merge ordering + [C=3, ky=P, kx=P] patch gather (QWEN4_VISION_SPEC §4.1-4.2) */
+    const size_t plane = (size_t)rw * rh;
+    for (uint32_t t = 0; t < N; t++) {
+        uint32_t tx = 0u, ty = 0u;
+        q4_vis_patch_xy(t, nx, &tx, &ty);
+        float *pd = p_col + (size_t)t * K_still;
+        for (uint32_t c = 0; c < 3u; c++) {
+            const float *cp = chw + (size_t)c * plane;
+            for (uint32_t ky = 0; ky < P; ky++) {
+                memcpy(pd + (c * P + ky) * P,
+                       cp + (size_t)(ty * P + ky) * rw + (size_t)tx * P,
+                       (size_t)P * sizeof(float));
+            }
+        }
+    }
+    free(chw);
+
+    out->patches   = p_col;
+    out->n_patches = N;
+    out->patch_dim = K_still;
+    out->grid_t    = 1u;
+    out->pw        = pw;
+    out->ph        = ph;
+    out->nx        = nx;
+    out->ny        = ny;
+    out->n_tokens  = M;
+    out->src_w     = w;
+    out->src_h     = h;
+    out->resized_w = rw;
+    out->resized_h = rh;
+    out->hdr       = hdr;
+    return 0;
 }
 
 static bool check_mat2d(const q4_vis_tensor_desc_t *d, uint32_t rows, uint32_t cols, uint32_t *rstride_out) {
@@ -3749,4 +3916,1392 @@ int q4_vis_map_prompt_embs(const int32_t *tokens, uint32_t n_tok,
     }
     if (si != n_spans) return -1;
     return (int)matched;
+}
+
+/* ============================================================================
+ * 12. Native Video Encoding (Conv3D[2,16,16], 3D M-RoPE, libmediandk / ffmpeg)
+ * ========================================================================== */
+
+void q4_vis_video_frames_free(q4_vis_video_frames_t *vf) {
+    if (!vf) return;
+    if (vf->frames) {
+        for (uint32_t i = 0; i < vf->n_frames; i++) {
+            q4_vis_image_free(&vf->frames[i]);
+        }
+        free(vf->frames);
+    }
+    free(vf->indices);
+    memset(vf, 0, sizeof(*vf));
+}
+
+int q4_vis_sample_frame_indices(uint32_t total_num_frames, double src_fps,
+                                double target_fps, uint32_t target_num_frames,
+                                uint32_t min_frames, uint32_t max_frames,
+                                uint32_t *out_indices, uint32_t *out_count) {
+    if (total_num_frames == 0u || !out_indices || !out_count) return -1;
+    /* Reject conflicting explicit target_num_frames AND target_fps */
+    if (target_num_frames > 0u && target_fps > 0.0) return -1;
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
+    if (min_frames == 0u) min_frames = 1u;
+    if (src_fps <= 0.0) src_fps = 24.0;
+
+    uint32_t n_samp = 0u;
+    if (target_num_frames > 0u) {
+        n_samp = target_num_frames;
+    } else {
+        double tf = (target_fps > 0.0) ? target_fps : Q4_VIS_DEFAULT_VIDEO_FPS;
+        double est = ((double)total_num_frames / src_fps) * tf;
+        n_samp = (est > (double)Q4_VIS_HARD_MAX_FRAMES) ? Q4_VIS_HARD_MAX_FRAMES
+                                                        : (uint32_t)est;
+    }
+    if (n_samp < min_frames) n_samp = min_frames;
+    if (n_samp > max_frames) n_samp = max_frames;
+    if (n_samp > total_num_frames) n_samp = total_num_frames;
+    if (n_samp == 0u) n_samp = 1u;
+
+    if (n_samp == 1u) {
+        out_indices[0] = 0u;
+    } else {
+        double step = (double)(total_num_frames - 1u) / (double)(n_samp - 1u);
+        for (uint32_t k = 0; k < n_samp; k++) {
+            long long idx = llrint((double)k * step);
+            if (idx < 0) idx = 0;
+            if ((uint64_t)idx >= (uint64_t)total_num_frames) idx = (long long)(total_num_frames - 1u);
+            out_indices[k] = (uint32_t)idx;
+        }
+    }
+    *out_count = n_samp;
+    return 0;
+}
+
+int q4_vis_compute_timestamps(const uint32_t *indices, uint32_t n_frames,
+                              double meta_fps,
+                              double *out_timestamps, uint32_t *out_nt) {
+    if (!indices || n_frames == 0u || meta_fps <= 0.0 || !out_timestamps || !out_nt) return -1;
+    uint32_t t_pad = (n_frames & 1u) ? (n_frames + 1u) : n_frames;
+    uint32_t nt = t_pad / 2u;
+    for (uint32_t f = 0; f < nt; f++) {
+        uint32_t i0 = indices[2u * f];
+        uint32_t i1 = (2u * f + 1u < n_frames) ? indices[2u * f + 1u] : indices[n_frames - 1u];
+        double t0 = (double)i0 / meta_fps;
+        double t1 = (double)i1 / meta_fps;
+        out_timestamps[f] = 0.5 * (t0 + t1);
+    }
+    *out_nt = nt;
+    return 0;
+}
+
+int q4_vis_smart_resize_video(uint32_t n_frames, uint32_t w, uint32_t h,
+                              uint32_t align, uint32_t temporal_factor,
+                              uint64_t min_pixels, uint64_t max_pixels,
+                              uint32_t *out_w, uint32_t *out_h) {
+    if (n_frames == 0u || w == 0u || h == 0u || align == 0u || temporal_factor == 0u ||
+        !out_w || !out_h) {
+        return -1;
+    }
+    uint32_t t_bar = ((n_frames + temporal_factor - 1u) / temporal_factor) * temporal_factor;
+    double fh = (double)h, fw = (double)w;
+    if (h < align || w < align) {
+        double sc = ((double)align / fh > (double)align / fw)
+                  ? ((double)align / fh) : ((double)align / fw);
+        h = (uint32_t)(fh * sc);
+        w = (uint32_t)(fw * sc);
+        if (h == 0u) h = 1u;
+        if (w == 0u) w = 1u;
+        fh = (double)h;
+        fw = (double)w;
+    }
+    double aspect = (fh > fw) ? (fh / fw) : (fw / fh);
+    if (aspect > 200.0) return -1;
+
+    uint32_t hb = (uint32_t)llrint(fh / (double)align) * align;
+    uint32_t wb = (uint32_t)llrint(fw / (double)align) * align;
+    if (hb < align) hb = align;
+    if (wb < align) wb = align;
+
+    uint64_t vol = (uint64_t)t_bar * (uint64_t)hb * (uint64_t)wb;
+    if (max_pixels > 0ULL && vol > max_pixels) {
+        double beta = sqrt(((double)t_bar * fh * fw) / (double)max_pixels);
+        hb = (uint32_t)floor(fh / beta / (double)align) * align;
+        wb = (uint32_t)floor(fw / beta / (double)align) * align;
+        if (hb < align) hb = align;
+        if (wb < align) wb = align;
+    } else if (min_pixels > 0ULL && vol < min_pixels) {
+        double beta = sqrt((double)min_pixels / ((double)t_bar * fh * fw));
+        hb = (uint32_t)ceil(fh * beta / (double)align) * align;
+        wb = (uint32_t)ceil(fw * beta / (double)align) * align;
+    }
+    /* Guard: each single spatial frame must fit DSP per-call ceiling (pw*ph <= 4096) */
+    while (((uint64_t)(wb / 16u) * (uint64_t)(hb / 16u)) > 4096ULL && (wb > align || hb > align)) {
+        if (wb >= hb && wb > align) wb -= align;
+        else if (hb > align)        hb -= align;
+    }
+    *out_w = wb;
+    *out_h = hb;
+    return 0;
+}
+
+int q4_vis_expand_emb_to_spans(const q4_vis_emb_t *emb,
+                               q4_vis_span_t *out_spans, uint32_t out_cap) {
+    if (!emb || !emb->data || emb->grid_y == 0u || emb->grid_x == 0u || !out_spans) return -1;
+    uint32_t nt = emb->grid_t ? emb->grid_t : 1u;
+    if (nt > out_cap) return -1;
+    size_t per_pair = (size_t)emb->grid_y * (size_t)emb->grid_x;
+    if ((uint64_t)nt * (uint64_t)per_pair != (uint64_t)emb->n_tokens) return -1;
+    for (uint32_t f = 0; f < nt; f++) {
+        out_spans[f].grid_t = 1u;
+        out_spans[f].grid_y = emb->grid_y;
+        out_spans[f].grid_x = emb->grid_x;
+        out_spans[f].emb    = emb->data + (size_t)f * per_pair * Q4_VIS_OUT_HIDDEN_SIZE;
+    }
+    return (int)nt;
+}
+
+static uint64_t vis_effective_vid_max_pixels(const q4_vis_header_t *hdr,
+                                             const q4_vis_encode_opts_t *o) {
+    if (o->vid_max_pixels > 0ULL) {
+        return (o->vid_max_pixels > 469762048ULL) ? 469762048ULL : o->vid_max_pixels;
+    }
+    uint64_t max_px = Q4_VIS_MOBILE_VID_MAX_PIXELS;
+    if (hdr->vid_max_pixels > 0u && max_px > (uint64_t)hdr->vid_max_pixels) {
+        max_px = (uint64_t)hdr->vid_max_pixels;
+    }
+    return max_px;
+}
+
+int q4_vis_prepare_video_patches(const char *q4v_path,
+                                 const q4_vis_image_t *frames, uint32_t n_frames,
+                                 const q4_vis_encode_opts_t *opts,
+                                 q4_vis_patches_t *out) {
+    if (!q4v_path || !frames || n_frames == 0u || n_frames > Q4_VIS_HARD_MAX_FRAMES || !out) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < n_frames; i++) {
+        if (!frames[i].rgb || !vis_dims_valid(frames[i].w, frames[i].h)) return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else q4_vis_encode_opts_default(&o);
+
+    /* Validate header + verify full Conv3D dims[2] == 2 (reject still-only .q4v!) */
+    int fd = open(q4v_path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)Q4_VIS_HEADER_BYTES) { close(fd); return -1; }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *base = (uint8_t *)mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) return -1;
+
+    q4_vis_header_t hdr;
+    int vrc = q4v_validate_mem(base, fsz, o.verify_crc, o.verify_tensor_crc, &hdr);
+    bool conv3d_ok = false;
+    if (vrc == 0) {
+        const q4_vis_tensor_desc_t *dir = (const q4_vis_tensor_desc_t *)(base + hdr.tensor_dir_off);
+        const q4_vis_tensor_desc_t *d_pw = q4v_find_tensor(dir, hdr.tensor_count,
+                                                           Q4_VTID_PATCH_EMBED_W, Q4_VIS_LAYER_GLOBAL);
+        if ((hdr.flags & Q4_VFLAG_STILL_PRE_SUMMED) == 0u &&
+            hdr.temporal_patch_size == 2u &&
+            d_pw && d_pw->ndims == 5u && d_pw->dims[2] == 2u) {
+            conv3d_ok = true;
+        }
+    }
+#if defined(MADV_DONTNEED)
+    (void)madvise(base, fsz, MADV_DONTNEED);
+#endif
+    munmap(base, fsz);
+
+    if (vrc != 0) return -1;
+    if (!conv3d_ok) {
+        fprintf(stderr, "[q4-npu] vision: Vision archive is still-only (dims[2]!=2); "
+                        "video requires full Conv3D .q4v\n");
+        return -1;
+    }
+
+    const uint32_t P     = hdr.patch_size;
+    const uint32_t align = P * hdr.spatial_merge_size;
+    uint64_t min_px = o.override_min_pixels
+                    ? (uint64_t)o.min_pixels
+                    : (uint64_t)(hdr.vid_min_pixels ? hdr.vid_min_pixels : Q4_VIS_VID_MIN_PIXELS);
+    uint64_t max_px = vis_effective_vid_max_pixels(&hdr, &o);
+
+    uint32_t rw = 0u, rh = 0u;
+    if (q4_vis_smart_resize_video(n_frames, frames[0].w, frames[0].h, align, 2u,
+                                  min_px, max_px, &rw, &rh) != 0) {
+        return -1;
+    }
+
+    const uint32_t t_pad = (n_frames & 1u) ? (n_frames + 1u) : n_frames;
+    const uint32_t nt    = t_pad / 2u;
+    const uint32_t pw    = rw / P;
+    const uint32_t ph    = rh / P;
+    const uint32_t nx    = pw / 2u;
+    const uint32_t ny    = ph / 2u;
+    const uint32_t N_sp  = pw * ph;
+    const uint32_t N     = nt * N_sp;
+    const uint32_t M     = nt * nx * ny;
+    const uint32_t K_vid = 3u * 2u * P * P; /* 1536 */
+
+    /* Stream ONLY 2 resized frames at a time (< 4 MiB RGB+CHW scratch even for 64 frames!) */
+    uint8_t *res_rgb = (uint8_t *)malloc((size_t)rw * rh * 3u);
+    float   *chw0    = (float *)malloc((size_t)3u * rw * rh * sizeof(float));
+    float   *chw1    = (float *)malloc((size_t)3u * rw * rh * sizeof(float));
+    float   *p_col   = (float *)malloc((size_t)N * K_vid * sizeof(float));
+    if (!res_rgb || !chw0 || !chw1 || !p_col) {
+        free(res_rgb); free(chw0); free(chw1); free(p_col);
+        return -1;
+    }
+
+    const size_t plane = (size_t)rw * rh;
+    const uint32_t pp = P * P;
+    for (uint32_t ti = 0; ti < nt; ti++) {
+        uint32_t i0 = 2u * ti;
+        uint32_t i1 = (2u * ti + 1u < n_frames) ? (2u * ti + 1u) : (n_frames - 1u);
+
+        if (frames[i0].w == rw && frames[i0].h == rh) {
+            q4_vis_normalize_chw(frames[i0].rgb, rw, rh, hdr.image_mean, hdr.image_std, chw0);
+        } else {
+            if (q4_vis_resize_bicubic_rgb(frames[i0].rgb, frames[i0].w, frames[i0].h,
+                                          res_rgb, rw, rh) != 0) {
+                free(res_rgb); free(chw0); free(chw1); free(p_col);
+                return -1;
+            }
+            q4_vis_normalize_chw(res_rgb, rw, rh, hdr.image_mean, hdr.image_std, chw0);
+        }
+
+        const float *p_chw1 = chw0;
+        if (i1 != i0) {
+            if (frames[i1].w == rw && frames[i1].h == rh) {
+                q4_vis_normalize_chw(frames[i1].rgb, rw, rh, hdr.image_mean, hdr.image_std, chw1);
+            } else {
+                if (q4_vis_resize_bicubic_rgb(frames[i1].rgb, frames[i1].w, frames[i1].h,
+                                              res_rgb, rw, rh) != 0) {
+                    free(res_rgb); free(chw0); free(chw1); free(p_col);
+                    return -1;
+                }
+                q4_vis_normalize_chw(res_rgb, rw, rh, hdr.image_mean, hdr.image_std, chw1);
+            }
+            p_chw1 = chw1;
+        }
+
+        for (uint32_t t_sp = 0; t_sp < N_sp; t_sp++) {
+            uint32_t tx = 0u, ty = 0u;
+            q4_vis_patch_xy(t_sp, nx, &tx, &ty);
+            const size_t row = (size_t)ti * (size_t)N_sp + (size_t)t_sp;
+            float *pd = p_col + row * (size_t)K_vid;
+            for (uint32_t c = 0; c < 3u; c++) {
+                const float *cp0 = chw0   + (size_t)c * plane;
+                const float *cp1 = p_chw1 + (size_t)c * plane;
+                for (uint32_t ky = 0; ky < P; ky++) {
+                    const size_t src_off = (size_t)(ty * P + ky) * (size_t)rw + (size_t)tx * P;
+                    memcpy(pd + (size_t)(c * 2u + 0u) * pp + (size_t)ky * P,
+                           cp0 + src_off, (size_t)P * sizeof(float));
+                    memcpy(pd + (size_t)(c * 2u + 1u) * pp + (size_t)ky * P,
+                           cp1 + src_off, (size_t)P * sizeof(float));
+                }
+            }
+        }
+    }
+
+    free(res_rgb);
+    free(chw0);
+    free(chw1);
+
+    out->patches   = p_col;
+    out->n_patches = N;
+    out->patch_dim = K_vid;
+    out->grid_t    = nt;
+    out->pw        = pw;
+    out->ph        = ph;
+    out->nx        = nx;
+    out->ny        = ny;
+    out->n_tokens  = M;
+    out->src_w     = frames[0].w;
+    out->src_h     = frames[0].h;
+    out->resized_w = rw;
+    out->resized_h = rh;
+    out->hdr       = hdr;
+    return 0;
+}
+
+int q4_vis_encode_video_frames(const char *q4v_path,
+                               const q4_vis_image_t *frames, uint32_t n_frames,
+                               const q4_vis_encode_opts_t *opts,
+                               q4_vis_emb_t *out) {
+    if (!q4v_path || !frames || n_frames == 0u || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    double t0 = vis_now_ms();
+
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else q4_vis_encode_opts_default(&o);
+
+    q4_vis_patches_t vp;
+    if (q4_vis_prepare_video_patches(q4v_path, frames, n_frames, &o, &vp) != 0) {
+        return -1;
+    }
+
+    int fd = open(q4v_path, O_RDONLY);
+    if (fd < 0) { q4_vis_patches_free(&vp); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != vp.hdr.file_bytes) {
+        close(fd); q4_vis_patches_free(&vp); return -1;
+    }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *base = (uint8_t *)mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) { q4_vis_patches_free(&vp); return -1; }
+#if defined(MADV_SEQUENTIAL)
+    (void)madvise(base, fsz, MADV_SEQUENTIAL);
+#endif
+
+    const q4_vis_header_t hdr = vp.hdr;
+    const q4_vis_tensor_desc_t *dir = (const q4_vis_tensor_desc_t *)(base + hdr.tensor_dir_off);
+    const uint32_t D   = hdr.hidden_size;
+    const uint32_t H   = hdr.num_heads;
+    const uint32_t HD  = hdr.head_dim;
+    const uint32_t FFN = hdr.intermediate_size;
+    const uint32_t P   = hdr.patch_size;
+    const uint32_t G   = hdr.pos_grid_size;
+    const uint32_t MI  = hdr.merger_in_size;
+    const uint32_t MH  = hdr.merger_hidden_size;
+    const uint32_t DO  = hdr.out_hidden_size;
+
+    const uint32_t nt    = vp.grid_t;
+    const uint32_t pw    = vp.pw;
+    const uint32_t ph    = vp.ph;
+    const uint32_t nx    = vp.nx;
+    const uint32_t ny    = vp.ny;
+    const uint32_t N_sp  = pw * ph;
+    const uint32_t M_sp  = nx * ny;
+    const uint32_t M     = nt * M_sp;
+    const uint32_t K_vid = vp.patch_dim; /* 1536 */
+
+    /* Temporal chunk ceiling matching DSP <=4096 patches/call (0-ULP invariant!) */
+    uint32_t nt_chunk = (N_sp > 0u) ? (4096u / N_sp) : 1u;
+    if (nt_chunk == 0u) nt_chunk = 1u;
+    if (o.video_max_chunk_nt > 0u && o.video_max_chunk_nt < nt_chunk) {
+        nt_chunk = o.video_max_chunk_nt;
+    }
+    if (nt_chunk > nt) nt_chunk = nt;
+    const uint32_t N_max = nt_chunk * N_sp;
+    const uint32_t M_max = nt_chunk * M_sp;
+
+    uint32_t n_threads = o.n_threads;
+    if (n_threads == 0u) {
+        long nc = sysconf(_SC_NPROCESSORS_ONLN);
+        n_threads = (nc > 6) ? 6u : ((nc > 0) ? (uint32_t)nc : 1u);
+    }
+
+    vis_ocl_t ocl;
+    memset(&ocl, 0, sizeof(ocl));
+    if (o.backend == Q4_VIS_BACKEND_GPU) (void)vis_ocl_try_init(&ocl);
+
+    vis_pool_t pool;
+    vis_pool_init(&pool, ocl.ok ? 1u : n_threads, ocl.ok);
+
+    float    *x       = (float *)malloc((size_t)N_max * D * sizeof(float));
+    float    *hbuf    = (float *)malloc((size_t)N_max * D * sizeof(float));
+    float    *qkv     = (float *)malloc((size_t)N_max * 3u * D * sizeof(float));
+    float    *ffn_buf = (float *)malloc((size_t)N_max * FFN * sizeof(float));
+    uint32_t vmax_len = 3u * D;
+    if (FFN > vmax_len) vmax_len = FFN;
+    if (MH  > vmax_len) vmax_len = MH;
+    if (DO  > vmax_len) vmax_len = DO;
+    float    *vec_max = (float *)malloc((size_t)vmax_len * sizeof(float));
+    float    *nw_buf  = (float *)malloc((size_t)D * sizeof(float));
+    float    *nb_buf  = (float *)malloc((size_t)D * sizeof(float));
+    float    *m1      = (float *)malloc((size_t)M_max * MH * sizeof(float));
+    float    *y_out   = (float *)malloc((size_t)M * DO * sizeof(float));
+    float    *pos_sp  = (float *)malloc((size_t)N_sp * D * sizeof(float));
+    uint32_t *tx_arr  = (uint32_t *)malloc((size_t)N_sp * sizeof(uint32_t));
+    uint32_t *ty_arr  = (uint32_t *)malloc((size_t)N_sp * sizeof(uint32_t));
+    float    *rope_c  = (float *)malloc((size_t)N_sp * (HD / 2u) * sizeof(float));
+    float    *rope_s  = (float *)malloc((size_t)N_sp * (HD / 2u) * sizeof(float));
+
+    int rc = -1;
+    if (!x || !hbuf || !qkv || !ffn_buf || !vec_max || !nw_buf || !nb_buf ||
+        !m1 || !y_out || !pos_sp || !tx_arr || !ty_arr || !rope_c || !rope_s) {
+        goto done;
+    }
+
+    const q4_vis_tensor_desc_t *d_pw = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_PATCH_EMBED_W, Q4_VIS_LAYER_GLOBAL);
+    const q4_vis_tensor_desc_t *d_pb = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_PATCH_EMBED_B, Q4_VIS_LAYER_GLOBAL);
+    const q4_vis_tensor_desc_t *d_pe = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_POS_EMBED_W,   Q4_VIS_LAYER_GLOBAL);
+    if (!d_pw || !d_pb || !d_pe) goto done;
+    if (d_pw->ndims != 5u || d_pw->dims[0] != D || d_pw->dims[1] != 3u ||
+        d_pw->dims[2] != 2u || d_pw->dims[3] != P || d_pw->dims[4] != P) goto done;
+    uint32_t min_rs_pw = q4_vis_row_bytes(d_pw->dtype, K_vid);
+    uint32_t rs_pw = d_pw->row_stride_bytes ? d_pw->row_stride_bytes : min_rs_pw;
+    if (min_rs_pw == 0u || rs_pw < min_rs_pw || (uint64_t)D * rs_pw > d_pw->byte_size) goto done;
+
+    for (uint32_t s = 0; s < N_sp; s++) {
+        q4_vis_patch_xy(s, nx, &tx_arr[s], &ty_arr[s]);
+    }
+
+    /* Precompute shared spatial pos_embed [N_sp, D] once (identical for all temporal pairs ti) */
+    {
+        uint32_t pe_rs = 0u;
+        if (!check_mat2d(d_pe, G * G, D, &pe_rs)) goto done;
+        float *r00 = (float *)malloc((size_t)D * sizeof(float));
+        float *r01 = (float *)malloc((size_t)D * sizeof(float));
+        float *r10 = (float *)malloc((size_t)D * sizeof(float));
+        float *r11 = (float *)malloc((size_t)D * sizeof(float));
+        if (!r00 || !r01 || !r10 || !r11) { free(r00); free(r01); free(r10); free(r11); goto done; }
+        double sfx = (pw > 1u && G > 1u) ? ((double)(pw - 1u) / (double)(G - 1u)) : ((double)pw / (double)G);
+        double sfy = (ph > 1u && G > 1u) ? ((double)(ph - 1u) / (double)(G - 1u)) : ((double)ph / (double)G);
+        const uint8_t *pe_base = base + d_pe->file_offset;
+        for (uint32_t s = 0; s < N_sp; s++) {
+            double fy = (double)ty_arr[s] / sfy;
+            double fx = (double)tx_arr[s] / sfx;
+            int y0 = (int)floor(fy); if (y0 < 0) y0 = 0; if (y0 >= (int)G) y0 = (int)G - 1;
+            int x0 = (int)floor(fx); if (x0 < 0) x0 = 0; if (x0 >= (int)G) x0 = (int)G - 1;
+            int y1 = (y0 + 1 < (int)G) ? (y0 + 1) : ((int)G - 1);
+            int x1 = (x0 + 1 < (int)G) ? (x0 + 1) : ((int)G - 1);
+            double dy = fy - (double)y0; if (dy < 0.0) dy = 0.0; if (dy > 1.0) dy = 1.0;
+            double dx = fx - (double)x0; if (dx < 0.0) dx = 0.0; if (dx > 1.0) dx = 1.0;
+            float w00 = (float)((1.0 - dy) * (1.0 - dx));
+            float w01 = (float)((1.0 - dy) * dx);
+            float w10 = (float)(dy * (1.0 - dx));
+            float w11 = (float)(dy * dx);
+            vis_unpack_vec_f32(d_pe->dtype, pe_base + (size_t)((uint32_t)y0 * G + (uint32_t)x0) * pe_rs, D, r00);
+            vis_unpack_vec_f32(d_pe->dtype, pe_base + (size_t)((uint32_t)y0 * G + (uint32_t)x1) * pe_rs, D, r01);
+            vis_unpack_vec_f32(d_pe->dtype, pe_base + (size_t)((uint32_t)y1 * G + (uint32_t)x0) * pe_rs, D, r10);
+            vis_unpack_vec_f32(d_pe->dtype, pe_base + (size_t)((uint32_t)y1 * G + (uint32_t)x1) * pe_rs, D, r11);
+            float *ps = pos_sp + (size_t)s * D;
+            for (uint32_t d = 0; d < D; d++) {
+                ps[d] = w00 * r00[d] + w01 * r01[d] + w10 * r10[d] + w11 * r11[d];
+            }
+        }
+        free(r00); free(r01); free(r10); free(r11);
+    }
+
+    /* Precompute shared 2D ViT NeoX split-half RoPE tables [N_sp, HD/2] once */
+    {
+        const uint32_t half = HD / 2u, quarter = HD / 4u;
+        double theta = (hdr.rope_theta > 0.0f) ? (double)hdr.rope_theta : 10000.0;
+        double inv_f[128];
+        if (quarter > 128u) goto done;
+        for (uint32_t m = 0; m < quarter; m++) {
+            inv_f[m] = pow(theta, -2.0 * (double)m / (double)half);
+        }
+        for (uint32_t s = 0; s < N_sp; s++) {
+            float *cr = rope_c + (size_t)s * half;
+            float *sr = rope_s + (size_t)s * half;
+            for (uint32_t j = 0; j < half; j++) {
+                double p = (j < quarter) ? (double)ty_arr[s] : (double)tx_arr[s];
+                double ang = p * inv_f[j % quarter];
+                cr[j] = (float)cos(ang);
+                sr[j] = (float)sin(ang);
+            }
+        }
+    }
+
+    const q4_vis_tensor_desc_t *mnw  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_MERGER_NORM_W, Q4_VIS_LAYER_GLOBAL);
+    const q4_vis_tensor_desc_t *mnb  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_MERGER_NORM_B, Q4_VIS_LAYER_GLOBAL);
+    const q4_vis_tensor_desc_t *m1w  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_MERGER_FC1_W,  Q4_VIS_LAYER_GLOBAL);
+    const q4_vis_tensor_desc_t *m1b  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_MERGER_FC1_B,  Q4_VIS_LAYER_GLOBAL);
+    const q4_vis_tensor_desc_t *m2w  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_MERGER_FC2_W,  Q4_VIS_LAYER_GLOBAL);
+    const q4_vis_tensor_desc_t *m2b  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_MERGER_FC2_B,  Q4_VIS_LAYER_GLOBAL);
+    uint32_t rs_m1 = 0u, rs_m2 = 0u;
+    if (!check_mat2d(m1w, MH, MI, &rs_m1) || !check_mat2d(m2w, DO, MH, &rs_m2)) goto done;
+
+    /* Chunked forward pass across temporal pairs (0-ULP invariant vs single chunk!) */
+    for (uint32_t ti0 = 0; ti0 < nt; ti0 += nt_chunk) {
+        const uint32_t tc = (ti0 + nt_chunk <= nt) ? nt_chunk : (nt - ti0);
+        const uint32_t nc = tc * N_sp;
+        const uint32_t mc = tc * M_sp;
+        const float *p_chunk = vp.patches + (size_t)ti0 * (size_t)N_sp * (size_t)K_vid;
+
+        if (!load_vec1d(base, d_pb, D, vec_max)) goto done;
+        vis_linear(&ocl, &pool, n_threads, d_pw->dtype, p_chunk, base + d_pw->file_offset,
+                   (size_t)d_pw->byte_size, rs_pw, vec_max, x, nc, D, K_vid, false, false);
+
+        for (uint32_t ti = 0; ti < tc; ti++) {
+            float *x_ti = x + (size_t)ti * N_sp * D;
+            for (uint32_t s = 0; s < N_sp; s++) {
+                float *xt = x_ti + (size_t)s * D;
+                const float *ps = pos_sp + (size_t)s * D;
+                for (uint32_t d = 0; d < D; d++) xt[d] += ps[d];
+            }
+        }
+
+        const uint32_t half = HD / 2u;
+        for (uint32_t L = 0; L < hdr.depth; L++) {
+#if defined(__ANDROID__)
+            int64_t t_blk0 = vis_now_ns();
+#endif
+            uint16_t lid = (uint16_t)L;
+            const q4_vis_tensor_desc_t *n1w  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_NORM1_W,     lid);
+            const q4_vis_tensor_desc_t *n1b  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_NORM1_B,     lid);
+            const q4_vis_tensor_desc_t *qkvw = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_ATTN_QKV_W,  lid);
+            const q4_vis_tensor_desc_t *qkvb = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_ATTN_QKV_B,  lid);
+            const q4_vis_tensor_desc_t *prjw = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_ATTN_PROJ_W, lid);
+            const q4_vis_tensor_desc_t *prjb = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_ATTN_PROJ_B, lid);
+            const q4_vis_tensor_desc_t *n2w  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_NORM2_W,     lid);
+            const q4_vis_tensor_desc_t *n2b  = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_NORM2_B,     lid);
+            const q4_vis_tensor_desc_t *fc1w = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_MLP_FC1_W,   lid);
+            const q4_vis_tensor_desc_t *fc1b = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_MLP_FC1_B,   lid);
+            const q4_vis_tensor_desc_t *fc2w = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_MLP_FC2_W,   lid);
+            const q4_vis_tensor_desc_t *fc2b = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_BLK_MLP_FC2_B,   lid);
+            uint32_t rs_qkv = 0, rs_prj = 0, rs_fc1 = 0, rs_fc2 = 0;
+            if (!load_vec1d(base, n1w, D, nw_buf) || !load_vec1d(base, n1b, D, nb_buf) ||
+                !check_mat2d(qkvw, 3u * D, D, &rs_qkv) || !load_vec1d(base, qkvb, 3u * D, vec_max) ||
+                !check_mat2d(prjw, D, D, &rs_prj) ||
+                !check_mat2d(fc1w, FFN, D, &rs_fc1) || !check_mat2d(fc2w, D, FFN, &rs_fc2)) {
+                goto done;
+            }
+
+            vis_layernorm(x, nw_buf, nb_buf, hbuf, nc, D, hdr.norm_eps);
+            vis_linear(&ocl, &pool, n_threads, qkvw->dtype, hbuf, base + qkvw->file_offset,
+                       (size_t)qkvw->byte_size, rs_qkv, vec_max, qkv, nc, 3u * D, D, false, false);
+
+            /* Apply shared 2D NeoX RoPE per temporal pair */
+            for (uint32_t ti = 0; ti < tc; ti++) {
+                float *qkv_ti = qkv + (size_t)ti * N_sp * 3u * D;
+                for (uint32_t s = 0; s < N_sp; s++) {
+                    float *qr = qkv_ti + (size_t)s * 3u * D;
+                    float *kr = qr + D;
+                    const float *cr = rope_c + (size_t)s * half;
+                    const float *sr = rope_s + (size_t)s * half;
+                    for (uint32_t hi = 0; hi < H; hi++) {
+                        float *qh = qr + (size_t)hi * HD;
+                        float *kh = kr + (size_t)hi * HD;
+                        for (uint32_t j = 0; j < half; j++) {
+                            float c = cr[j], sv = sr[j];
+                            float q0 = qh[j], q1 = qh[j + half];
+                            qh[j] = q0 * c - q1 * sv; qh[j + half] = q1 * c + q0 * sv;
+                            float k0 = kh[j], k1 = kh[j + half];
+                            kh[j] = k0 * c - k1 * sv; kh[j + half] = k1 * c + k0 * sv;
+                        }
+                    }
+                }
+            }
+
+            /* Per-pair block-diagonal FlashAttention (cu_seqlens = N_sp per temporal pair!) */
+            for (uint32_t ti = 0; ti < tc; ti++) {
+                float *qkv_ti  = qkv  + (size_t)ti * N_sp * 3u * D;
+                float *hbuf_ti = hbuf + (size_t)ti * N_sp * D;
+                attn_task_t at = { qkv_ti, hbuf_ti, N_sp, D, H, HD, 1.0f / sqrtf((float)HD), 0 };
+                atomic_init(&at.next_h, 0u);
+                uint32_t anw = (n_threads > 1u && H >= 2u && N_sp >= 16u)
+                             ? ((n_threads < H) ? n_threads : H) : 1u;
+                if (anw > 8u) anw = 8u;
+                vis_pool_run(&pool, anw, attn_run_worker, &at);
+            }
+
+            if (!load_vec1d(base, prjb, D, vec_max)) goto done;
+            vis_linear(&ocl, &pool, n_threads, prjw->dtype, hbuf, base + prjw->file_offset,
+                       (size_t)prjw->byte_size, rs_prj, vec_max, x, nc, D, D, true, false);
+
+            if (!load_vec1d(base, n2w, D, nw_buf) || !load_vec1d(base, n2b, D, nb_buf) ||
+                !load_vec1d(base, fc1b, FFN, vec_max)) goto done;
+            vis_layernorm(x, nw_buf, nb_buf, hbuf, nc, D, hdr.norm_eps);
+            vis_linear(&ocl, &pool, n_threads, fc1w->dtype, hbuf, base + fc1w->file_offset,
+                       (size_t)fc1w->byte_size, rs_fc1, vec_max, ffn_buf, nc, FFN, D, false, true);
+
+            if (!load_vec1d(base, fc2b, D, vec_max)) goto done;
+            vis_linear(&ocl, &pool, n_threads, fc2w->dtype, ffn_buf, base + fc2w->file_offset,
+                       (size_t)fc2w->byte_size, rs_fc2, vec_max, x, nc, D, FFN, true, false);
+
+#if defined(__ANDROID__)
+            vis_adpf_report(&pool, vis_now_ns() - t_blk0);
+#endif
+        }
+
+        if (!load_vec1d(base, mnw, D, nw_buf) || !load_vec1d(base, mnb, D, nb_buf) ||
+            !load_vec1d(base, m1b, MH, vec_max)) goto done;
+        vis_layernorm(x, nw_buf, nb_buf, hbuf, nc, D, hdr.norm_eps);
+        vis_linear(&ocl, &pool, n_threads, m1w->dtype, hbuf, base + m1w->file_offset,
+                   (size_t)m1w->byte_size, rs_m1, vec_max, m1, mc, MH, MI, false, true);
+        if (!load_vec1d(base, m2b, DO, vec_max)) goto done;
+        vis_linear(&ocl, &pool, n_threads, m2w->dtype, m1, base + m2w->file_offset,
+                   (size_t)m2w->byte_size, rs_m2, vec_max,
+                   y_out + (size_t)ti0 * M_sp * DO, mc, DO, MH, false, false);
+    }
+
+    out->data      = y_out; y_out = NULL;
+    out->n_tokens  = M;
+    out->grid_t    = nt;
+    out->grid_y    = ny;
+    out->grid_x    = nx;
+    out->out_dim   = DO;
+    out->src_w     = vp.src_w;
+    out->src_h     = vp.src_h;
+    out->resized_w = vp.resized_w;
+    out->resized_h = vp.resized_h;
+    out->encode_ms = vis_now_ms() - t0;
+#if Q4_VIS_HAVE_NEON && defined(__ARM_FEATURE_MATMUL_INT8)
+    const char *cpu_tag = "neon-i8mm";
+#elif Q4_VIS_HAVE_NEON
+    const char *cpu_tag = "neon-cpu";
+#else
+    const char *cpu_tag = "cpu";
+#endif
+    snprintf(out->backend_used, sizeof(out->backend_used), "%s",
+             ocl.ok ? "opencl" : cpu_tag);
+    if (o.verbose) {
+        fprintf(stderr, "[q4-npu] video: %u frames (%ux%u -> %ux%u, grid %ux%ux%u, %u toks) backend=%s %.1f ms\n",
+                n_frames, vp.src_w, vp.src_h, vp.resized_w, vp.resized_h,
+                nt, ny, nx, M, out->backend_used, out->encode_ms);
+    }
+    rc = 0;
+
+done:
+    q4_vis_patches_free(&vp);
+    vis_pool_destroy(&pool);
+    vis_ocl_close(&ocl);
+    free(x); free(hbuf); free(qkv); free(ffn_buf);
+    free(vec_max); free(nw_buf); free(nb_buf); free(m1); free(y_out);
+    free(pos_sp); free(tx_arr); free(ty_arr); free(rope_c); free(rope_s);
+#if defined(MADV_DONTNEED)
+    (void)madvise(base, fsz, MADV_DONTNEED);
+#endif
+    munmap(base, fsz);
+    return rc;
+}
+
+/* ---- Natural-numeric string comparator for --video-dir sorting ---- */
+static int cmp_natural_str(const void *va, const void *vb) {
+    const char *a = *(const char *const *)va;
+    const char *b = *(const char *const *)vb;
+    while (*a && *b) {
+        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+            while (*a == '0' && isdigit((unsigned char)a[1])) a++;
+            while (*b == '0' && isdigit((unsigned char)b[1])) b++;
+            const char *ea = a, *eb = b;
+            while (isdigit((unsigned char)*ea)) ea++;
+            while (isdigit((unsigned char)*eb)) eb++;
+            size_t la = (size_t)(ea - a), lb = (size_t)(eb - b);
+            if (la != lb) return (la < lb) ? -1 : 1;
+            int c = memcmp(a, b, la);
+            if (c != 0) return c;
+            a = ea; b = eb;
+        } else {
+            unsigned char ca = (unsigned char)*a++;
+            unsigned char cb = (unsigned char)*b++;
+            if (ca != cb) return (ca < cb) ? -1 : 1;
+        }
+    }
+    if (*a == *b) return 0;
+    return (*a == '\0') ? -1 : 1;
+}
+
+static bool has_image_ext(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name) return false;
+    return (strcasecmp(dot, ".png")  == 0 || strcasecmp(dot, ".jpg") == 0 ||
+            strcasecmp(dot, ".jpeg") == 0 || strcasecmp(dot, ".bmp") == 0 ||
+            strcasecmp(dot, ".ppm")  == 0 || strcasecmp(dot, ".pgm") == 0);
+}
+
+int q4_vis_load_video_frame_list(const char *const *paths, uint32_t n_paths,
+                                 double fps, uint32_t max_frames,
+                                 q4_vis_video_frames_t *out) {
+    if (!paths || n_paths == 0u || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (fps <= 0.0) fps = Q4_VIS_DEFAULT_VIDEO_FPS;
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
+
+    uint32_t use_n = n_paths;
+    uint32_t *indices = (uint32_t *)malloc((size_t)((n_paths > max_frames) ? max_frames : n_paths) * sizeof(uint32_t));
+    if (!indices) return -1;
+
+    if (n_paths > max_frames) {
+        if (q4_vis_sample_frame_indices(n_paths, fps, 0.0, max_frames, 1u, max_frames,
+                                        indices, &use_n) != 0) {
+            free(indices);
+            return -1;
+        }
+    } else {
+        for (uint32_t i = 0; i < n_paths; i++) indices[i] = i;
+    }
+
+    q4_vis_image_t *frames = (q4_vis_image_t *)calloc(use_n, sizeof(q4_vis_image_t));
+    if (!frames) { free(indices); return -1; }
+
+    for (uint32_t k = 0; k < use_n; k++) {
+        if (q4_vis_decode_file(paths[indices[k]], &frames[k]) != 0) {
+            for (uint32_t j = 0; j < k; j++) q4_vis_image_free(&frames[j]);
+            free(frames);
+            free(indices);
+            return -1;
+        }
+    }
+
+    out->frames   = frames;
+    out->n_frames = use_n;
+    out->indices  = indices;
+    out->meta_fps = fps;
+    out->src_w    = frames[0].w;
+    out->src_h    = frames[0].h;
+    return 0;
+}
+
+int q4_vis_load_video_dir(const char *dir_path, double fps, uint32_t max_frames,
+                          q4_vis_video_frames_t *out) {
+    if (!dir_path || !out) return -1;
+    DIR *d = opendir(dir_path);
+    if (!d) return -1;
+
+    char **names = NULL;
+    size_t n_names = 0, cap = 0;
+    struct dirent *de = NULL;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (!has_image_ext(de->d_name)) continue;
+        if (n_names == cap) {
+            size_t nc = cap ? cap * 2 : 32;
+            char **nn = (char **)realloc(names, nc * sizeof(char *));
+            if (!nn) {
+                for (size_t i = 0; i < n_names; i++) free(names[i]);
+                free(names); closedir(d); return -1;
+            }
+            names = nn; cap = nc;
+        }
+        names[n_names] = strdup(de->d_name);
+        if (!names[n_names]) {
+            for (size_t i = 0; i < n_names; i++) free(names[i]);
+            free(names); closedir(d); return -1;
+        }
+        n_names++;
+    }
+    closedir(d);
+    if (n_names == 0) { free(names); return -1; }
+
+    qsort(names, n_names, sizeof(char *), cmp_natural_str);
+
+    size_t dlen = strlen(dir_path);
+    char **full_paths = (char **)calloc(n_names, sizeof(char *));
+    if (!full_paths) {
+        for (size_t i = 0; i < n_names; i++) free(names[i]);
+        free(names); return -1;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < n_names; i++) {
+        size_t nl = strlen(names[i]);
+        full_paths[i] = (char *)malloc(dlen + nl + 2);
+        if (!full_paths[i]) { ok = false; break; }
+        snprintf(full_paths[i], dlen + nl + 2, "%s/%s", dir_path, names[i]);
+    }
+    for (size_t i = 0; i < n_names; i++) free(names[i]);
+    free(names);
+
+    int rc = -1;
+    if (ok) {
+        rc = q4_vis_load_video_frame_list((const char *const *)full_paths,
+                                          (uint32_t)n_names, fps, max_frames, out);
+    }
+    for (size_t i = 0; i < n_names; i++) free(full_paths[i]);
+    free(full_paths);
+    return rc;
+}
+
+/* ---- Runtime dlopen("libmediandk.so") Android Video Decoder (0 extra DT_NEEDED!) ---- */
+typedef struct AMediaExtractor AMediaExtractor;
+typedef struct AMediaFormat    AMediaFormat;
+typedef struct AMediaCodec     AMediaCodec;
+typedef struct AMediaCodecBufferInfo_s {
+    int32_t  offset;
+    int32_t  size;
+    int64_t  presentationTimeUs;
+    uint32_t flags;
+} AMediaCodecBufferInfo_t;
+
+typedef struct vis_mndk_api {
+    void *lib;
+    AMediaExtractor *(*ex_new)(void);
+    int32_t          (*ex_del)(AMediaExtractor *);
+    int32_t          (*ex_set_fd)(AMediaExtractor *, int, int64_t, int64_t);
+    size_t           (*ex_track_count)(AMediaExtractor *);
+    AMediaFormat    *(*ex_track_fmt)(AMediaExtractor *, size_t);
+    int32_t          (*ex_sel_track)(AMediaExtractor *, size_t);
+    ssize_t          (*ex_read)(AMediaExtractor *, uint8_t *, size_t);
+    int64_t          (*ex_time)(AMediaExtractor *);
+    bool             (*ex_adv)(AMediaExtractor *);
+    int32_t          (*fmt_del)(AMediaFormat *);
+    bool             (*fmt_get_str)(AMediaFormat *, const char *, const char **);
+    bool             (*fmt_get_i32)(AMediaFormat *, const char *, int32_t *);
+    bool             (*fmt_get_i64)(AMediaFormat *, const char *, int64_t *);
+    bool             (*fmt_get_f32)(AMediaFormat *, const char *, float *);
+    AMediaCodec     *(*mc_create)(const char *);
+    int32_t          (*mc_del)(AMediaCodec *);
+    int32_t          (*mc_cfg)(AMediaCodec *, const AMediaFormat *, void *, void *, uint32_t);
+    int32_t          (*mc_start)(AMediaCodec *);
+    int32_t          (*mc_stop)(AMediaCodec *);
+    ssize_t          (*mc_deq_in)(AMediaCodec *, int64_t);
+    uint8_t         *(*mc_get_in)(AMediaCodec *, size_t, size_t *);
+    int32_t          (*mc_q_in)(AMediaCodec *, size_t, int64_t, size_t, uint64_t, uint32_t);
+    ssize_t          (*mc_deq_out)(AMediaCodec *, AMediaCodecBufferInfo_t *, int64_t);
+    uint8_t         *(*mc_get_out)(AMediaCodec *, size_t, size_t *);
+    AMediaFormat    *(*mc_out_fmt)(AMediaCodec *);
+    int32_t          (*mc_rel_out)(AMediaCodec *, size_t, bool);
+} vis_mndk_api_t;
+
+static bool vis_mndk_load(vis_mndk_api_t *a) {
+    memset(a, 0, sizeof(*a));
+    a->lib = dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
+    if (!a->lib) return false;
+#define MNDK_SYM(field, name) do { \
+    *(void **)(&a->field) = dlsym(a->lib, name); \
+    if (!a->field) { dlclose(a->lib); a->lib = NULL; return false; } \
+} while (0)
+    MNDK_SYM(ex_new,         "AMediaExtractor_new");
+    MNDK_SYM(ex_del,         "AMediaExtractor_delete");
+    MNDK_SYM(ex_set_fd,      "AMediaExtractor_setDataSourceFd");
+    MNDK_SYM(ex_track_count, "AMediaExtractor_getTrackCount");
+    MNDK_SYM(ex_track_fmt,   "AMediaExtractor_getTrackFormat");
+    MNDK_SYM(ex_sel_track,   "AMediaExtractor_selectTrack");
+    MNDK_SYM(ex_read,        "AMediaExtractor_readSampleData");
+    MNDK_SYM(ex_time,        "AMediaExtractor_getSampleTime");
+    MNDK_SYM(ex_adv,         "AMediaExtractor_advance");
+    MNDK_SYM(fmt_del,        "AMediaFormat_delete");
+    MNDK_SYM(fmt_get_str,    "AMediaFormat_getString");
+    MNDK_SYM(fmt_get_i32,    "AMediaFormat_getInt32");
+    MNDK_SYM(fmt_get_i64,    "AMediaFormat_getInt64");
+    MNDK_SYM(fmt_get_f32,    "AMediaFormat_getFloat");
+    MNDK_SYM(mc_create,      "AMediaCodec_createDecoderByType");
+    MNDK_SYM(mc_del,         "AMediaCodec_delete");
+    MNDK_SYM(mc_cfg,         "AMediaCodec_configure");
+    MNDK_SYM(mc_start,       "AMediaCodec_start");
+    MNDK_SYM(mc_stop,        "AMediaCodec_stop");
+    MNDK_SYM(mc_deq_in,      "AMediaCodec_dequeueInputBuffer");
+    MNDK_SYM(mc_get_in,      "AMediaCodec_getInputBuffer");
+    MNDK_SYM(mc_q_in,        "AMediaCodec_queueInputBuffer");
+    MNDK_SYM(mc_deq_out,     "AMediaCodec_dequeueOutputBuffer");
+    MNDK_SYM(mc_get_out,     "AMediaCodec_getOutputBuffer");
+    MNDK_SYM(mc_out_fmt,     "AMediaCodec_getOutputFormat");
+    MNDK_SYM(mc_rel_out,     "AMediaCodec_releaseOutputBuffer");
+#undef MNDK_SYM
+    return true;
+}
+
+static inline uint8_t clamp_u8_i32(int32_t v) {
+    return (v < 0) ? 0u : ((v > 255) ? 255u : (uint8_t)v);
+}
+
+/* Convert NV12 (semi-planar) or I420 (planar) YUV420 frame to RGB24 with crop/stride support */
+static void vis_yuv420_to_rgb24(const uint8_t *buf, size_t buf_sz,
+                                int32_t stride, int32_t slice_h,
+                                int32_t crop_l, int32_t crop_t,
+                                uint32_t w, uint32_t h,
+                                bool is_planar, uint8_t *dst_rgb) {
+    if (stride < (int32_t)w) stride = (int32_t)w;
+    if (slice_h < (int32_t)h) slice_h = (int32_t)h;
+    const size_t y_plane_sz = (size_t)stride * (size_t)slice_h;
+    const size_t uv_plane_sz = (size_t)(stride / 2) * (size_t)(slice_h / 2);
+
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t sy = (uint32_t)crop_t + y;
+        uint8_t *row_out = dst_rgb + (size_t)y * w * 3u;
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t sx = (uint32_t)crop_l + x;
+            size_t y_off = (size_t)sy * (size_t)stride + (size_t)sx;
+            int32_t Y = (y_off < buf_sz) ? (int32_t)buf[y_off] : 0;
+            int32_t U = 128, V = 128;
+            if (is_planar) {
+                size_t u_off = y_plane_sz + (size_t)(sy / 2u) * (size_t)(stride / 2) + (size_t)(sx / 2u);
+                size_t v_off = y_plane_sz + uv_plane_sz + (size_t)(sy / 2u) * (size_t)(stride / 2) + (size_t)(sx / 2u);
+                if (u_off < buf_sz) U = (int32_t)buf[u_off];
+                if (v_off < buf_sz) V = (int32_t)buf[v_off];
+            } else {
+                size_t uv_off = y_plane_sz + (size_t)(sy / 2u) * (size_t)stride + (size_t)(sx & ~1u);
+                if (uv_off + 1u < buf_sz) {
+                    U = (int32_t)buf[uv_off];
+                    V = (int32_t)buf[uv_off + 1u];
+                }
+            }
+            int32_t C = Y - 16;
+            int32_t D = U - 128;
+            int32_t E = V - 128;
+            row_out[x * 3u + 0u] = clamp_u8_i32((298 * C + 409 * E + 128) >> 8);
+            row_out[x * 3u + 1u] = clamp_u8_i32((298 * C - 100 * D - 208 * E + 128) >> 8);
+            row_out[x * 3u + 2u] = clamp_u8_i32((298 * C + 516 * D + 128) >> 8);
+        }
+    }
+}
+
+static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_fps,
+                                        uint32_t max_frames, uint64_t max_pixels,
+                                        q4_vis_video_frames_t *out) {
+    vis_mndk_api_t m;
+    if (!vis_mndk_load(&m)) return -2; /* libmediandk.so unavailable -> allow fallback */
+
+    int rc = -1;
+    AMediaExtractor *ex = m.ex_new();
+    AMediaFormat *vfmt = NULL;
+    AMediaCodec *mc = NULL;
+    uint32_t *indices = NULL;
+    q4_vis_image_t *frames = NULL;
+    uint8_t *tmp_rgb = NULL;
+    uint32_t collected = 0u;
+
+    if (!ex || m.ex_set_fd(ex, fd, 0, file_len) != 0) goto cleanup;
+
+    size_t n_tracks = m.ex_track_count(ex);
+    size_t v_track = SIZE_MAX;
+    const char *mime = NULL;
+    for (size_t t = 0; t < n_tracks; t++) {
+        AMediaFormat *f = m.ex_track_fmt(ex, t);
+        if (!f) continue;
+        const char *mm = NULL;
+        if (m.fmt_get_str(f, "mime", &mm) && mm && strncmp(mm, "video/", 6) == 0) {
+            vfmt = f;
+            v_track = t;
+            mime = mm;
+            break;
+        }
+        m.fmt_del(f);
+    }
+    if (v_track == SIZE_MAX || !vfmt || !mime) goto cleanup;
+
+    int32_t w32 = 0, h32 = 0, fps_i32 = 0;
+    int64_t dur_us = 0;
+    float fps_f32 = 0.0f;
+    if (!m.fmt_get_i32(vfmt, "width", &w32) || !m.fmt_get_i32(vfmt, "height", &h32) ||
+        w32 <= 0 || h32 <= 0 || !vis_dims_valid((uint32_t)w32, (uint32_t)h32)) {
+        goto cleanup;
+    }
+    (void)m.fmt_get_i64(vfmt, "durationUs", &dur_us);
+    double src_fps = 24.0;
+    if (m.fmt_get_f32(vfmt, "frame-rate", &fps_f32) && fps_f32 > 0.1f) src_fps = (double)fps_f32;
+    else if (m.fmt_get_i32(vfmt, "frame-rate", &fps_i32) && fps_i32 > 0) src_fps = (double)fps_i32;
+
+    uint32_t total_est = (dur_us > 0)
+                       ? (uint32_t)llrint(((double)dur_us * 1e-6) * src_fps)
+                       : max_frames;
+    if (total_est == 0u) total_est = 1u;
+
+    indices = (uint32_t *)malloc((size_t)max_frames * sizeof(uint32_t));
+    if (!indices) goto cleanup;
+    uint32_t n_samp = 0u;
+    if (q4_vis_sample_frame_indices(total_est, src_fps, target_fps, 0u,
+                                    (total_est < 4u) ? total_est : 4u, max_frames,
+                                    indices, &n_samp) != 0) {
+        goto cleanup;
+    }
+
+    /* Enforce pixel budget BEFORE allocating output frames (< 8 MiB RGB RAM!) */
+    uint32_t rw = 0u, rh = 0u;
+    if (q4_vis_smart_resize_video(n_samp, (uint32_t)w32, (uint32_t)h32, 32u, 2u,
+                                  Q4_VIS_VID_MIN_PIXELS,
+                                  max_pixels ? max_pixels : Q4_VIS_MOBILE_VID_MAX_PIXELS,
+                                  &rw, &rh) != 0) {
+        goto cleanup;
+    }
+
+    frames = (q4_vis_image_t *)calloc(n_samp, sizeof(q4_vis_image_t));
+    tmp_rgb = (uint8_t *)malloc((size_t)w32 * (size_t)h32 * 3u);
+    if (!frames || !tmp_rgb) goto cleanup;
+
+    if (m.ex_sel_track(ex, v_track) != 0) goto cleanup;
+    mc = m.mc_create(mime);
+    if (!mc) goto cleanup;
+    if (m.mc_cfg(mc, vfmt, NULL, NULL, 0u) != 0 || m.mc_start(mc) != 0) goto cleanup;
+
+    int32_t out_stride = w32, out_slice = h32, out_cf = 21;
+    int32_t crop_l = 0, crop_t = 0, crop_w = w32, crop_h = h32;
+    bool in_eos = false, out_eos = false;
+    uint32_t next_k = 0u;
+
+    while (!out_eos && next_k < n_samp) {
+        if (!in_eos) {
+            ssize_t in_idx = m.mc_deq_in(mc, 10000);
+            if (in_idx >= 0) {
+                size_t in_sz = 0;
+                uint8_t *in_buf = m.mc_get_in(mc, (size_t)in_idx, &in_sz);
+                ssize_t samp = in_buf ? m.ex_read(ex, in_buf, in_sz) : -1;
+                if (samp < 0) {
+                    (void)m.mc_q_in(mc, (size_t)in_idx, 0, 0, 0, 4u /* EOS */);
+                    in_eos = true;
+                } else {
+                    int64_t pts = m.ex_time(ex);
+                    if (pts < 0) pts = 0;
+                    (void)m.mc_q_in(mc, (size_t)in_idx, 0, (size_t)samp, (uint64_t)pts, 0u);
+                    (void)m.ex_adv(ex);
+                }
+            }
+        }
+
+        AMediaCodecBufferInfo_t info;
+        memset(&info, 0, sizeof(info));
+        ssize_t out_idx = m.mc_deq_out(mc, &info, 10000);
+        if (out_idx == -2 /* OUTPUT_FORMAT_CHANGED */) {
+            AMediaFormat *of = m.mc_out_fmt(mc);
+            if (of) {
+                int32_t cr = 0, cb = 0;
+                (void)m.fmt_get_i32(of, "stride", &out_stride);
+                (void)m.fmt_get_i32(of, "slice-height", &out_slice);
+                (void)m.fmt_get_i32(of, "color-format", &out_cf);
+                if (m.fmt_get_i32(of, "crop-left", &crop_l) &&
+                    m.fmt_get_i32(of, "crop-right", &cr) && cr >= crop_l) {
+                    crop_w = cr - crop_l + 1;
+                }
+                if (m.fmt_get_i32(of, "crop-top", &crop_t) &&
+                    m.fmt_get_i32(of, "crop-bottom", &cb) && cb >= crop_t) {
+                    crop_h = cb - crop_t + 1;
+                }
+                if (crop_w <= 0 || crop_w > w32) crop_w = w32;
+                if (crop_h <= 0 || crop_h > h32) crop_h = h32;
+                m.fmt_del(of);
+            }
+        } else if (out_idx >= 0) {
+            size_t ob_sz = 0;
+            uint8_t *ob = m.mc_get_out(mc, (size_t)out_idx, &ob_sz);
+            int64_t target_us = (int64_t)llrint(((double)indices[next_k] / src_fps) * 1.0e6);
+            if (ob && info.size > 0 && info.presentationTimeUs + 5000 >= target_us) {
+                bool planar = (out_cf == 19);
+                const uint8_t *base_yuv = ob + (size_t)(info.offset > 0 ? info.offset : 0);
+                size_t avail = (info.offset > 0 && (size_t)info.offset < ob_sz)
+                             ? (ob_sz - (size_t)info.offset) : ob_sz;
+                vis_yuv420_to_rgb24(base_yuv, avail, out_stride, out_slice,
+                                    crop_l, crop_t, (uint32_t)crop_w, (uint32_t)crop_h,
+                                    planar, tmp_rgb);
+                uint8_t *dst = (uint8_t *)malloc((size_t)rw * rh * 3u);
+                if (dst && q4_vis_resize_bicubic_rgb(tmp_rgb, (uint32_t)crop_w, (uint32_t)crop_h,
+                                                     dst, rw, rh) == 0) {
+                    frames[collected].rgb = dst;
+                    frames[collected].w   = rw;
+                    frames[collected].h   = rh;
+                    indices[collected]    = (uint32_t)llrint(((double)info.presentationTimeUs * 1e-6) * src_fps);
+                    collected++;
+                    next_k++;
+                } else {
+                    free(dst);
+                }
+            }
+            (void)m.mc_rel_out(mc, (size_t)out_idx, false);
+            if (info.flags & 4u) out_eos = true;
+        }
+    }
+
+    (void)m.mc_stop(mc);
+    if (collected > 0u) {
+        out->frames   = frames;   frames  = NULL;
+        out->n_frames = collected;
+        out->indices  = indices;  indices = NULL;
+        out->meta_fps = src_fps;
+        out->src_w    = (uint32_t)w32;
+        out->src_h    = (uint32_t)h32;
+        rc = 0;
+    }
+
+cleanup:
+    free(tmp_rgb);
+    if (frames) {
+        for (uint32_t i = 0; i < collected; i++) q4_vis_image_free(&frames[i]);
+        free(frames);
+    }
+    free(indices);
+    if (mc)   m.mc_del(mc);
+    if (vfmt) m.fmt_del(vfmt);
+    if (ex)   m.ex_del(ex);
+    if (m.lib) dlclose(m.lib);
+    return rc;
+}
+
+/* ---- Desktop / Fallback fork+execvp("ffprobe"/"ffmpeg") Pipe (ZERO shell, 15s timeout) ---- */
+static int vis_exec_read_pipe_timeout(char *const argv[], uint8_t **out_buf, size_t *out_len,
+                                      size_t max_bytes, int timeout_ms) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { (void)dup2(dn, STDERR_FILENO); close(dn); }
+        close(pfd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+
+    size_t cap = 4096, len = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) { close(pfd[0]); kill(pid, SIGKILL); (void)waitpid(pid, NULL, 0); return -1; }
+
+    double t_end = vis_now_ms() + (double)timeout_ms;
+    bool timed_out = false, too_big = false;
+    for (;;) {
+        double rem = t_end - vis_now_ms();
+        if (rem <= 0.0) { timed_out = true; break; }
+        struct pollfd pf;
+        pf.fd = pfd[0];
+        pf.events = POLLIN;
+        pf.revents = 0;
+        int pr = poll(&pf, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) { timed_out = true; break; }
+        if (len + 4096 > cap) {
+            size_t nc = cap * 2;
+            if (nc > max_bytes + 4096) nc = max_bytes + 4096;
+            uint8_t *nb = (uint8_t *)realloc(buf, nc);
+            if (!nb) { too_big = true; break; }
+            buf = nb; cap = nc;
+        }
+        ssize_t n = read(pfd[0], buf + len, cap - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+        if (len > max_bytes) { too_big = true; break; }
+    }
+    close(pfd[0]);
+
+    int status = 0;
+    if (timed_out || too_big) {
+        kill(pid, SIGKILL);
+        (void)waitpid(pid, &status, 0);
+        free(buf);
+        return -1;
+    }
+    (void)waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        free(buf);
+        return (WIFEXITED(status) && WEXITSTATUS(status) == 127) ? -2 : -1;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    return 0;
+}
+
+static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fps,
+                                        uint32_t max_frames, uint64_t max_pixels,
+                                        q4_vis_video_frames_t *out) {
+    char *probe_argv[] = {
+        (char *)"ffprobe", (char *)"-v", (char *)"error",
+        (char *)"-select_streams", (char *)"v:0",
+        (char *)"-show_entries", (char *)"stream=width,height,r_frame_rate,nb_frames,duration",
+        (char *)"-of", (char *)"default=noprint_wrappers=1",
+        (char *)video_path, NULL
+    };
+    uint8_t *pbuf = NULL;
+    size_t plen = 0;
+    int prc = vis_exec_read_pipe_timeout(probe_argv, &pbuf, &plen, 65536u, 5000);
+    if (prc != 0) return prc; /* -2 if ffprobe not on PATH */
+
+    uint32_t src_w = 0u, src_h = 0u, nb_frames = 0u;
+    double src_fps = 24.0, dur_s = 0.0;
+    char *txt = (char *)malloc(plen + 1);
+    if (!txt) { free(pbuf); return -1; }
+    memcpy(txt, pbuf, plen);
+    txt[plen] = '\0';
+    free(pbuf);
+
+    for (char *line = txt; line && *line; ) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(line, "width=", 6) == 0) src_w = (uint32_t)strtoul(line + 6, NULL, 10);
+        else if (strncmp(line, "height=", 7) == 0) src_h = (uint32_t)strtoul(line + 7, NULL, 10);
+        else if (strncmp(line, "nb_frames=", 10) == 0) nb_frames = (uint32_t)strtoul(line + 10, NULL, 10);
+        else if (strncmp(line, "duration=", 9) == 0) dur_s = strtod(line + 9, NULL);
+        else if (strncmp(line, "r_frame_rate=", 13) == 0) {
+            double num = 0.0, den = 1.0;
+            if (sscanf(line + 13, "%lf/%lf", &num, &den) == 2 && den > 0.0 && num > 0.0) {
+                src_fps = num / den;
+            }
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    free(txt);
+    if (!vis_dims_valid(src_w, src_h)) return -1;
+
+    uint32_t total_est = nb_frames ? nb_frames
+                       : ((dur_s > 0.0) ? (uint32_t)llrint(dur_s * src_fps) : max_frames);
+    if (total_est == 0u) total_est = 1u;
+    uint32_t est_samp = (uint32_t)((double)total_est / src_fps * target_fps);
+    if (est_samp < 1u) est_samp = 1u;
+    if (est_samp > max_frames) est_samp = max_frames;
+
+    uint32_t rw = 0u, rh = 0u;
+    if (q4_vis_smart_resize_video(est_samp, src_w, src_h, 32u, 2u, Q4_VIS_VID_MIN_PIXELS,
+                                  max_pixels ? max_pixels : Q4_VIS_MOBILE_VID_MAX_PIXELS,
+                                  &rw, &rh) != 0) {
+        return -1;
+    }
+
+    char vf_arg[128], maxf_arg[32];
+    snprintf(vf_arg, sizeof(vf_arg), "fps=%.6g,scale=%u:%u:flags=bicubic", target_fps, rw, rh);
+    snprintf(maxf_arg, sizeof(maxf_arg), "%u", max_frames);
+
+    char *ff_argv[] = {
+        (char *)"ffmpeg", (char *)"-nostdin", (char *)"-v", (char *)"error",
+        (char *)"-i", (char *)video_path,
+        (char *)"-vf", vf_arg,
+        (char *)"-frames:v", maxf_arg,
+        (char *)"-f", (char *)"rawvideo",
+        (char *)"-pix_fmt", (char *)"rgb24",
+        (char *)"pipe:1", NULL
+    };
+
+    const size_t frame_bytes = (size_t)rw * (size_t)rh * 3u;
+    const size_t max_raw = frame_bytes * (size_t)max_frames;
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    int frc = vis_exec_read_pipe_timeout(ff_argv, &raw, &raw_len, max_raw, 15000);
+    if (frc != 0) return frc;
+
+    uint32_t got = (uint32_t)(raw_len / frame_bytes);
+    if (got == 0u) { free(raw); return -1; }
+    if (got > max_frames) got = max_frames;
+
+    q4_vis_image_t *frames = (q4_vis_image_t *)calloc(got, sizeof(q4_vis_image_t));
+    uint32_t *indices = (uint32_t *)malloc((size_t)got * sizeof(uint32_t));
+    if (!frames || !indices) { free(raw); free(frames); free(indices); return -1; }
+
+    for (uint32_t k = 0; k < got; k++) {
+        frames[k].rgb = (uint8_t *)malloc(frame_bytes);
+        if (!frames[k].rgb) {
+            for (uint32_t j = 0; j < k; j++) q4_vis_image_free(&frames[j]);
+            free(frames); free(indices); free(raw);
+            return -1;
+        }
+        memcpy(frames[k].rgb, raw + (size_t)k * frame_bytes, frame_bytes);
+        frames[k].w = rw;
+        frames[k].h = rh;
+        indices[k]  = k;
+    }
+    free(raw);
+
+    out->frames   = frames;
+    out->n_frames = got;
+    out->indices  = indices;
+    out->meta_fps = target_fps;
+    out->src_w    = src_w;
+    out->src_h    = src_h;
+    return 0;
+}
+
+int q4_vis_decode_video_file(const char *video_path, double target_fps,
+                             uint32_t max_frames, uint64_t max_pixels,
+                             q4_vis_video_frames_t *out,
+                             char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!video_path || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (target_fps <= 0.0) target_fps = Q4_VIS_DEFAULT_VIDEO_FPS;
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
+
+    int fd = open(video_path, O_RDONLY);
+    if (fd < 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "cannot open video file: %s", video_path);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "empty or unreadable video file");
+        return -1;
+    }
+
+    int mrc = vis_decode_video_mediandk_fd(fd, (int64_t)st.st_size, target_fps,
+                                           max_frames, max_pixels, out);
+    close(fd);
+    if (mrc == 0) return 0;
+
+    int frc = vis_decode_video_ffmpeg_path(video_path, target_fps, max_frames, max_pixels, out);
+    if (frc == 0) return 0;
+
+    if (err_buf && err_cap > 0) {
+        if (mrc == -2 && frc == -2) {
+            snprintf(err_buf, err_cap,
+                     "--video requires Android libmediandk.so or 'ffmpeg' on PATH "
+                     "(or pass pre-extracted frames via --video-frames / --video-dir)");
+        } else {
+            snprintf(err_buf, err_cap, "failed to decode video stream from %s", video_path);
+        }
+    }
+    return -1;
+}
+
+int q4_vis_decode_video_mem(const uint8_t *data, size_t len, double target_fps,
+                            uint32_t max_frames, uint64_t max_pixels,
+                            q4_vis_video_frames_t *out,
+                            char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!data || len == 0u || len > Q4_VIS_MAX_VIDEO_FILE_BYTES || !out) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "video payload empty or exceeds 32 MiB limit");
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (target_fps <= 0.0) target_fps = Q4_VIS_DEFAULT_VIDEO_FPS;
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
+
+    /* 1. Try Android libmediandk.so over an anonymous memfd (zero disk writes!) */
+    int mfd = -1;
+#if defined(SYS_memfd_create)
+    mfd = (int)syscall(SYS_memfd_create, "q4vid", 1u /* MFD_CLOEXEC */);
+#endif
+    if (mfd >= 0) {
+        size_t off = 0;
+        bool wok = true;
+        while (off < len) {
+            ssize_t nw = write(mfd, data + off, len - off);
+            if (nw <= 0) { wok = false; break; }
+            off += (size_t)nw;
+        }
+        if (wok && lseek(mfd, 0, SEEK_SET) == 0) {
+            int mrc = vis_decode_video_mediandk_fd(mfd, (int64_t)len, target_fps,
+                                                   max_frames, max_pixels, out);
+            if (mrc == 0) { close(mfd); return 0; }
+        }
+        close(mfd);
+    }
+
+    /* 2. Fallback: unlinked-after-use temp file + ffmpeg pipe (15s timeout, zero shell) */
+    const char *tmp_dir = getenv("TMPDIR");
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
+    char tmpl[256];
+    snprintf(tmpl, sizeof(tmpl), "%s/q4vid_XXXXXX", tmp_dir);
+    int tfd = mkstemp(tmpl);
+    if (tfd < 0) {
+        snprintf(tmpl, sizeof(tmpl), "/data/local/tmp/q4vid_XXXXXX");
+        tfd = mkstemp(tmpl);
+    }
+    if (tfd < 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "cannot allocate temporary video buffer");
+        return -1;
+    }
+    size_t off = 0;
+    bool wok = true;
+    while (off < len) {
+        ssize_t nw = write(tfd, data + off, len - off);
+        if (nw <= 0) { wok = false; break; }
+        off += (size_t)nw;
+    }
+    if (wok) {
+        /* Try libmediandk on temp fd too (in case memfd_create was unavailable) */
+        if (lseek(tfd, 0, SEEK_SET) == 0 &&
+            vis_decode_video_mediandk_fd(tfd, (int64_t)len, target_fps,
+                                         max_frames, max_pixels, out) == 0) {
+            close(tfd);
+            unlink(tmpl);
+            return 0;
+        }
+    }
+    close(tfd);
+
+    int frc = wok ? vis_decode_video_ffmpeg_path(tmpl, target_fps, max_frames, max_pixels, out) : -1;
+    unlink(tmpl);
+    if (frc == 0) return 0;
+
+    if (err_buf && err_cap > 0) {
+        snprintf(err_buf, err_cap,
+                 "data:video/* decoding requires Android libmediandk.so or 'ffmpeg' on PATH; "
+                 "alternatively submit pre-sampled frames via "
+                 "{\"type\":\"video\",\"frames\":[\"data:image/jpeg;base64,...\"],\"fps\":2.0}");
+    }
+    return -1;
 }

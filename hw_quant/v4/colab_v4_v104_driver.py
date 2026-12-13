@@ -329,7 +329,7 @@ def verify_fitq_v104_winsorization(fitq_dir: Path) -> float:
     if not am_py.is_file():
         raise FileNotFoundError(f"Missing {am_py}")
     txt = am_py.read_text(encoding="utf-8")
-    m = re.search(r"_ROUTED_ENERGY_MAX_MEDIAN_MULT\s*=\s*([0-9.]+)", txt)
+    m = re.search(r"_ROUTED_ENERGY_MAX_MEDIAN_MULT(?:\s*:\s*[^=]+)?\s*=\s*([0-9.]+)", txt)
     if not m:
         raise RuntimeError(f"{am_py}: _ROUTED_ENERGY_MAX_MEDIAN_MULT not found (not v1.0.4?)")
     val = float(m.group(1))
@@ -374,8 +374,7 @@ def build_ingest_cmd(
         "pad_coverage_from_default": True,
         "trust_remote_code": False,
     }
-    if text_specs:
-        cfg["specs"] = list(text_specs)
+    cfg["specs"] = list(text_specs) if text_specs else ["default"]
     return [py_exe, "-m", "fitq.text.ingest", "--json-config", json.dumps(cfg, sort_keys=True)]
 
 
@@ -496,6 +495,7 @@ def build_convert_cmd(
     calib_n: Optional[int] = None,
     moe_router_power: Optional[float] = None,
     budget_min: Optional[float] = None,
+    low_disk: bool = False,
     expert_source: str = "mmap",
 ) -> List[str]:
     """Build exact `fitq.convert.driver` v1.0.4 argv with Hexagon v81 rotation lock."""
@@ -528,7 +528,7 @@ def build_convert_cmd(
         "--expert-source", str(expert_source),
         "--capture-spill",
         "--quality-rows", "0",
-        "--keep-work",
+        "--low-disk" if low_disk else "--keep-work",
     ]
     if width_map is not None:
         argv += ["--width-map", str(width_map), "--allow-split-groups"]
@@ -572,6 +572,8 @@ def build_eval_cmd(
     dtype: str = "bf16",
     device: str = "cuda",
     no_long: bool = True,
+    trust_remote_code: bool = True,
+    no_teacher_noise: bool = True,
 ) -> List[str]:
     argv = [
         py_exe, "-m", "fitq.eval",
@@ -585,6 +587,10 @@ def build_eval_cmd(
         "--device", str(device),
         "--out", str(report_out),
     ]
+    if trust_remote_code:
+        argv.append("--trust-remote-code")
+    if no_teacher_noise:
+        argv.append("--no-teacher-noise")
     if no_long:
         argv.append("--no-long")
     return argv
@@ -1380,6 +1386,7 @@ def build_lm_head_w6_sidecar(
         "layout_mode": Q4_LAYOUT_HVX_TILE32,
         "swizzle_id": Q4_SWZ_HVX_TILE32,
         "fwht_block": 64,
+        "fwht_seed": 0x5134524D,  # Q4_FWHT_SEED_CANONICAL ("Q4RM") — MUST match apply_fwht64_signed_np!
         "scale_exp_bias": Q4_W6_EXP_BIAS,
         "flags": Q4_TFLAG_FWHT_SIGNS,
         "mem_hint": Q4_MHINT_LM_HEAD,
@@ -1822,8 +1829,10 @@ def run_full_mode(args: argparse.Namespace) -> Dict[str, Any]:
                 lookatmyquant_dense_pins=args.lookatmyquant_dense_pins,
                 mtp_mode="omit" if args.no_mtp else "packed4",
                 effort=args.effort, device=args.device, threads=args.threads,
+                calib_n=args.calib_rows,
                 moe_router_power=2.0 if args.use_pr21_26 else None,
                 budget_min=args.budget_min,
+                low_disk=args.low_disk,
             ),
             env_extra=env_fitq, dry_run=args.dry_run, log_tag="full-5-convert",
         )
@@ -2127,6 +2136,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cuda", help="PyTorch execution device (default: cuda)")
     p.add_argument("--threads", type=int, default=8, help="CPU worker threads (default: 8)")
     p.add_argument("--budget-min", type=float, default=None, help="Optional fitq.convert.driver resumable wall-time budget (minutes)")
+    p.add_argument("--low-disk", action="store_true", help="Pass --low-disk to fitq.convert.driver (spill streams in /dev/shm)")
     p.add_argument("--eval-rows", type=int, default=2, help="fitq eval rows (default: 2 x 2048 = 4,096 tok)")
     p.add_argument("--eval-seq-len", type=int, default=2048, help="fitq eval sequence length (default: 2048)")
     p.add_argument("--eval-also-unmasked", action="store_true", help="Also run unmasked (--kl-mask off) 4K KLD eval")

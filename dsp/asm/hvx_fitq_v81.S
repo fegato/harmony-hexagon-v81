@@ -1864,3 +1864,1303 @@ q4_hvx_fitq_epilogue_512_asm_v81:
     jumpr r31
 }
     .size q4_hvx_fitq_epilogue_512_asm_v81, .-q4_hvx_fitq_epilogue_512_asm_v81
+
+/* =========================================================================
+ * Wave-7 (Arm 24a): Zero-spill HVX VLIW kernels for FITQ 1.0 4-code SyAv
+ * codecs t2p5 (kS=10, W=20 u32 = 2,560 B/FITQ32) and t3 (kS=12, W=24 u32 =
+ * 3,072 B/FITQ32) across k1, k2, and k4 (0 scalar fallbacks!).
+ *
+ * Exact circular MSB-first 32-bit window schedule per row (verified 64/64
+ * steps against fitq_ref.h):
+ *   - Only 2 live word registers (wa, wb = v5, v6) at all times.
+ *   - Parameter sw in {1,2,3,4}: steps p < sw extract (wa << sh) | (wb >> shr);
+ *     wa is overwritten with vmem(r0++#1) right after step sw-1 (when sw <= 3);
+ *     steps p >= sw extract (wb << sh) | (wa >> shr).
+ *   - When sh3 == 0 (bo == 0, zero shift): step p=3 uses wa (sw<=3) or wb (sw=4).
+ *   - ld_end: 0 = none, 1 = load wb = vmem(r0++#1), 2 = load wa = vmem(r0++#1).
+ *   - 0 inner-loop spills, 0 calls, 0 banned IEEE ops, max_abs_i32 == 0.
+ * ========================================================================= */
+
+.macro FITQ_SYA_K1_ROW vacc, vprev, wa, wb, sw, sh0, shr0, sh1, shr1, sh2, shr2, sh3, shr3, has_prev, ld_end
+{
+    r8  = #\shr0
+    r9  = #\sh0
+    r10 = #\shr1
+    r14 = #\sh1
+}
+{
+    v7.uw = vlsr(\wb\().uw, r8)
+.if \sw >= 2
+    v8.uw = vlsr(\wb\().uw, r10)
+.endif
+    r8  = #\shr2
+    r15 = #\sh2
+}
+{
+    v7.w += vasl(\wa\().w, r9)
+.if \sw >= 2
+    v8.w += vasl(\wa\().w, r14)
+.endif
+.if \sh3 != 0
+    r9  = #\shr3
+.endif
+}
+{
+    v10.w = vmpyieo(v7.h, v0.h)
+.if \sw <= 2
+    \wa = vmem(r0++#1)
+.else
+    v9.uw = vlsr(\wb\().uw, r8)
+.endif
+.if \has_prev
+    v13.w = vadd(v13.w, v14.w)
+.endif
+}
+{
+    v10.w += vmpyie(v7.w, v0.uh)
+.if \sw == 1
+    v8.uw = vlsr(\wa\().uw, r10)
+    v9.uw = vlsr(\wa\().uw, r8)
+.elseif \sw == 2
+    v9.uw = vlsr(\wa\().uw, r8)
+.else
+    v9.w += vasl(\wa\().w, r15)
+.endif
+}
+{
+    v14 = vand(v10, v4)
+.if \has_prev
+    \vprev\().w += vrmpy(v13.ub, r7.b)
+.endif
+.if \sw == 1
+    v8.w += vasl(\wb\().w, r14)
+.elseif \sw == 2
+    v9.w += vasl(\wb\().w, r15)
+.elseif \sw == 3
+    \wa = vmem(r0++#1)
+.elseif \ld_end == 2
+    \wa = vmem(r0++#1)
+.endif
+}
+{
+    v11.w = vmpyieo(v8.h, v1.h)
+    v10.w += vasl(v14.w, r11)
+.if \sw == 1
+    v9.w += vasl(\wb\().w, r15)
+.endif
+.if \sh3 != 0
+    r14 = #\sh3
+.endif
+}
+{
+    v11.w += vmpyie(v8.w, v1.uh)
+    v10.w = vadd(v10.w, v14.w)
+.if \sh3 != 0
+    v7.uw = vlsr(\wa\().uw, r9)
+.elseif \ld_end == 1
+    \wb = vmem(r0++#1)
+.endif
+}
+{
+    v12.w = vmpyieo(v9.h, v2.h)
+    v14 = vand(v11, v4)
+.if \sh3 != 0
+    v7.w += vasl(\wb\().w, r14)
+.endif
+}
+{
+    v12.w += vmpyie(v9.w, v2.uh)
+    v11.w += vasl(v14.w, r11)
+.if \sh3 != 0
+.if \ld_end == 1
+    \wb = vmem(r0++#1)
+.endif
+.endif
+}
+{
+.if \sh3 != 0
+    v13.w = vmpyieo(v7.h, v3.h)
+.elseif \sw <= 3
+    v13.w = vmpyieo(\wa\().h, v3.h)
+.else
+    v13.w = vmpyieo(\wb\().h, v3.h)
+.endif
+    v11.w = vadd(v11.w, v14.w)
+    v14 = vand(v12, v4)
+}
+{
+.if \sh3 != 0
+    v13.w += vmpyie(v7.w, v3.uh)
+.elseif \sw <= 3
+    v13.w += vmpyie(\wa\().w, v3.uh)
+.else
+    v13.w += vmpyie(\wb\().w, v3.uh)
+.endif
+    v12.w += vasl(v14.w, r11)
+.if \has_prev
+    \vprev\().w = vadd(\vprev\().w, v15.w)
+.endif
+}
+{
+    \vacc\().w += vrmpy(v10.ub, r4.b)
+    v15.w = vrmpy(v11.ub, r5.b)
+    v12.w = vadd(v12.w, v14.w)
+    v14 = vand(v13, v4)
+}
+{
+    \vacc\().w += vrmpy(v12.ub, r6.b)
+    v13.w += vasl(v14.w, r11)
+}
+.endm
+
+.macro FITQ_SYA_K2_ROW wa, wb, va0, va1, vp0, vp1, sw, sh0, shr0, sh1, shr1, sh2, shr2, sh3, shr3, has_prev, ld_end
+{
+    r8  = #\shr0
+    r9  = #\sh0
+    r10 = #\shr1
+    r14 = #\sh1
+}
+{
+    v7.uw = vlsr(\wb\().uw, r8)
+.if \sw >= 2
+    v8.uw = vlsr(\wb\().uw, r10)
+.endif
+    r8  = #\shr2
+    r15 = #\sh2
+}
+{
+    v7.w += vasl(\wa\().w, r9)
+.if \sw >= 2
+    v8.w += vasl(\wa\().w, r14)
+.endif
+.if \sh3 != 0
+    r9  = #\shr3
+.endif
+.if \has_prev
+    vmem(r24++#1) = \vp0
+.endif
+}
+{
+    v10.w = vmpyieo(v7.h, v0.h)
+.if \sw <= 2
+    \wa = vmem(r0++#1)
+.else
+    v9.uw = vlsr(\wb\().uw, r8)
+.endif
+.if \has_prev
+    vmem(r25++#1) = \vp1
+.endif
+}
+{
+    v10.w += vmpyie(v7.w, v0.uh)
+.if \sw == 1
+    v8.uw = vlsr(\wa\().uw, r10)
+    v9.uw = vlsr(\wa\().uw, r8)
+.elseif \sw == 2
+    v9.uw = vlsr(\wa\().uw, r8)
+.else
+    v9.w += vasl(\wa\().w, r15)
+.endif
+}
+{
+    v14 = vand(v10, v4)
+.if \sw == 1
+    v8.w += vasl(\wb\().w, r14)
+.elseif \sw == 2
+    v9.w += vasl(\wb\().w, r15)
+.elseif \sw == 3
+    \wa = vmem(r0++#1)
+.elseif \ld_end == 2
+    \wa = vmem(r0++#1)
+.endif
+}
+{
+    v11.w = vmpyieo(v8.h, v1.h)
+    v10.w += vasl(v14.w, r11)
+.if \sw == 1
+    v9.w += vasl(\wb\().w, r15)
+.endif
+.if \sh3 != 0
+    r14 = #\sh3
+.endif
+}
+{
+    v11.w += vmpyie(v8.w, v1.uh)
+    v10.w = vadd(v10.w, v14.w)
+.if \sh3 != 0
+    v7.uw = vlsr(\wa\().uw, r9)
+.elseif \ld_end == 1
+    \wb = vmem(r0++#1)
+.endif
+}
+{
+    v12.w = vmpyieo(v9.h, v2.h)
+    v14 = vand(v11, v4)
+.if \sh3 != 0
+    v7.w += vasl(\wb\().w, r14)
+.endif
+    \va0 = vmem(r2++#1)
+}
+{
+    v12.w += vmpyie(v9.w, v2.uh)
+    v11.w += vasl(v14.w, r11)
+.if \sh3 != 0
+.if \ld_end == 1
+    \wb = vmem(r0++#1)
+.endif
+.endif
+}
+{
+.if \sh3 != 0
+    v13.w = vmpyieo(v7.h, v3.h)
+.elseif \sw <= 3
+    v13.w = vmpyieo(\wa\().h, v3.h)
+.else
+    v13.w = vmpyieo(\wb\().h, v3.h)
+.endif
+    v11.w = vadd(v11.w, v14.w)
+    v14 = vand(v12, v4)
+    \va1 = vmem(r3++#1)
+}
+{
+.if \sh3 != 0
+    v13.w += vmpyie(v7.w, v3.uh)
+.elseif \sw <= 3
+    v13.w += vmpyie(\wa\().w, v3.uh)
+.else
+    v13.w += vmpyie(\wb\().w, v3.uh)
+.endif
+    v12.w += vasl(v14.w, r11)
+}
+{
+    \va0\().w += vrmpy(v10.ub, r4.b)
+    \va1\().w += vrmpy(v10.ub, r20.b)
+    v12.w = vadd(v12.w, v14.w)
+    v14 = vand(v13, v4)
+}
+{
+    \va0\().w += vrmpy(v11.ub, r5.b)
+    \va1\().w += vrmpy(v11.ub, r21.b)
+    v13.w += vasl(v14.w, r11)
+}
+{
+    \va0\().w += vrmpy(v12.ub, r6.b)
+    \va1\().w += vrmpy(v12.ub, r22.b)
+    v13.w = vadd(v13.w, v14.w)
+}
+{
+    \va0\().w += vrmpy(v13.ub, r7.b)
+    \va1\().w += vrmpy(v13.ub, r23.b)
+}
+.endm
+
+.macro FITQ_SYA_K4_ROW wa, wb, va0, va1, va2, va3, vp0, vp1, vp2, vp3, sw, sh0, shr0, sh1, shr1, sh2, shr2, sh3, shr3, has_prev, ld_end
+{
+    r8  = #\shr0
+    r9  = #\sh0
+    r10 = #\shr1
+    r4  = #\sh1
+}
+{
+    v7.uw = vlsr(\wb\().uw, r8)
+.if \sw >= 2
+    v8.uw = vlsr(\wb\().uw, r10)
+.endif
+    r8  = #\shr2
+    r5  = #\sh2
+}
+{
+    v7.w += vasl(\wa\().w, r9)
+.if \sw >= 2
+    v8.w += vasl(\wa\().w, r4)
+.endif
+.if \sh3 != 0
+    r9  = #\shr3
+.endif
+.if \has_prev
+    vmem(r20++#1) = \vp0
+.endif
+}
+{
+    v10.w = vmpyieo(v7.h, v0.h)
+.if \sw <= 2
+    \wa = vmem(r0++#1)
+.else
+    v9.uw = vlsr(\wb\().uw, r8)
+.endif
+.if \has_prev
+    vmem(r21++#1) = \vp1
+.endif
+}
+{
+    v10.w += vmpyie(v7.w, v0.uh)
+.if \sw == 1
+    v8.uw = vlsr(\wa\().uw, r10)
+    v9.uw = vlsr(\wa\().uw, r8)
+.elseif \sw == 2
+    v9.uw = vlsr(\wa\().uw, r8)
+.else
+    v9.w += vasl(\wa\().w, r5)
+.endif
+}
+{
+    v14 = vand(v10, v4)
+.if \sw == 1
+    v8.w += vasl(\wb\().w, r4)
+.elseif \sw == 2
+    v9.w += vasl(\wb\().w, r5)
+.elseif \sw == 3
+    \wa = vmem(r0++#1)
+.elseif \ld_end == 2
+    \wa = vmem(r0++#1)
+.endif
+.if \has_prev
+    vmem(r23++#1) = \vp3
+.endif
+}
+{
+    v11.w = vmpyieo(v8.h, v1.h)
+    v10.w += vasl(v14.w, r11)
+.if \sw == 1
+    v9.w += vasl(\wb\().w, r5)
+.endif
+.if \sh3 != 0
+    r6  = #\sh3
+.endif
+}
+{
+    v11.w += vmpyie(v8.w, v1.uh)
+    v10.w = vadd(v10.w, v14.w)
+.if \sh3 != 0
+    v7.uw = vlsr(\wa\().uw, r9)
+.elseif \ld_end == 1
+    \wb = vmem(r0++#1)
+.endif
+    r10 = memw(r17+#12)        /* preload a1[3] */
+}
+{
+    v12.w = vmpyieo(v9.h, v2.h)
+    v14 = vand(v11, v4)
+.if \sh3 != 0
+    v7.w += vasl(\wb\().w, r6)
+.endif
+    \va0 = vmem(r2++#1)
+}
+{
+    v12.w += vmpyie(v9.w, v2.uh)
+    v11.w += vasl(v14.w, r11)
+.if \sh3 != 0
+.if \ld_end == 1
+    \wb = vmem(r0++#1)
+.endif
+.endif
+    r4  = memw(r16+#4)         /* a0[1] */
+}
+{
+.if \sh3 != 0
+    v13.w = vmpyieo(v7.h, v3.h)
+.elseif \sw <= 3
+    v13.w = vmpyieo(\wa\().h, v3.h)
+.else
+    v13.w = vmpyieo(\wb\().h, v3.h)
+.endif
+    v11.w = vadd(v11.w, v14.w)
+    v14 = vand(v12, v4)
+    \va1 = vmem(r3++#1)
+}
+{
+.if \sh3 != 0
+    v13.w += vmpyie(v7.w, v3.uh)
+.elseif \sw <= 3
+    v13.w += vmpyie(\wa\().w, v3.uh)
+.else
+    v13.w += vmpyie(\wb\().w, v3.uh)
+.endif
+    v12.w += vasl(v14.w, r11)
+    \va2 = vmem(r14++#1)
+    r5  = memw(r17+#4)         /* a1[1] */
+}
+{
+    \va0\().w += vrmpy(v10.ub, r24.b)
+    \va1\().w += vrmpy(v10.ub, r25.b)
+    \va3 = vmem(r15++#1)
+    r6  = memw(r18+#4)         /* a2[1] */
+}
+{
+    \va2\().w += vrmpy(v10.ub, r26.b)
+    \va3\().w += vrmpy(v10.ub, r27.b)
+    v12.w = vadd(v12.w, v14.w)
+    r7  = memw(r19+#4)         /* a3[1] */
+}
+{
+    \va0\().w += vrmpy(v11.ub, r4.b)
+    \va1\().w += vrmpy(v11.ub, r5.b)
+    v14 = vand(v13, v4)
+    r4  = memw(r16+#8)         /* a0[2] */
+}
+{
+    \va2\().w += vrmpy(v11.ub, r6.b)
+    \va3\().w += vrmpy(v11.ub, r7.b)
+    v13.w += vasl(v14.w, r11)
+    r5  = memw(r17+#8)         /* a1[2] */
+}
+{
+    \va0\().w += vrmpy(v12.ub, r4.b)
+    \va1\().w += vrmpy(v12.ub, r5.b)
+    r6  = memw(r18+#8)         /* a2[2] */
+    r7  = memw(r19+#8)         /* a3[2] */
+}
+{
+    \va2\().w += vrmpy(v12.ub, r6.b)
+    \va3\().w += vrmpy(v12.ub, r7.b)
+    v13.w = vadd(v13.w, v14.w)
+    r4  = memw(r16+#12)        /* a0[3] */
+}
+{
+    \va0\().w += vrmpy(v13.ub, r4.b)
+    \va1\().w += vrmpy(v13.ub, r10.b)
+    r6  = memw(r18+#12)        /* a2[3] */
+    r7  = memw(r19+#12)        /* a3[3] */
+}
+{
+    \va2\().w += vrmpy(v13.ub, r6.b)
+    \va3\().w += vrmpy(v13.ub, r7.b)
+.if \has_prev
+    vmem(r22++#1) = \vp2
+.endif
+}
+.endm
+
+/* -------------------------------------------------------------------------
+ * 1. FITQ t2p5 (kS=10, W=20 u32 = 2,560 B/FITQ32): k1, k2, k4
+ * ------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hvx_fitq_t2p5_tile32_k1_v81
+    .type  q4_hvx_fitq_t2p5_tile32_k1_v81, @function
+q4_hvx_fitq_t2p5_tile32_k1_v81:
+{ r4 = ##0x229C08B7; v16 = #0; v17 = #0 }
+{ r5 = ##0x1721C301; v0 = vsplat(r4); v18 = #0 }
+{ r6 = ##0x1CBE79B1; v1 = vsplat(r5); v19 = #0 }
+{ r7 = ##0xEF93FDED; v2 = vsplat(r6); v20 = #0 }
+{ r8 = ##0x87878787; v3 = vsplat(r7); v21 = #0 }
+{ v4 = vsplat(r8); v22 = #0; v23 = #0; v24 = #0 }
+{ v25 = #0; v26 = #0; v27 = #0; v28 = #0 }
+{ v29 = #0; v30 = #0; v31 = #0; r11 = #4 }
+{ r13 = #2560; r12 = ##0x0A000001 }
+{
+    p0 = cmp.gtu(r3, #0)
+    if (!p0.new) jump:nt .Lt2p5_k1_store
+}
+{
+    loop0(.Lt2p5_k1_loop, r3)
+}
+    .falign
+.Lt2p5_k1_loop:
+{
+    r14 = add(r0, #2432)       /* &words[19] for circular tail-bite */
+    r3 = add(r3, #-1)
+    p1 = cmp.gtu(r3, #1)
+}
+{
+    v5 = vmem(r14+#0)          /* words[19] */
+    if (p1) r15 = add(r0, #2560)
+    if (!p1) r15 = r0
+}
+{
+    v6 = vmem(r0++#1)          /* words[0] */
+}
+{
+    l2fetch(r15, r13:12)
+}
+{
+    r4 = memw(r1+#0)
+    r5 = memw(r1+#4)
+}
+{
+    r6 = memw(r1+#8)
+    r7 = memw(r1+#12)
+    r1 = add(r1, #16)
+}
+    /* Group 0 (rows 0..3): start (v5, v6) -> exit (v6, v5) */
+    FITQ_SYA_K1_ROW v16, v16, v5, v6, 3, 10, 22, 20, 12, 30,  2,  8, 24, 0, 0
+    FITQ_SYA_K1_ROW v17, v16, v6, v5, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v18, v17, v5, v6, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K1_ROW v19, v18, v5, v6, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+    /* Group 1 (rows 4..7): start (v6, v5) -> exit (v5, v6) */
+    FITQ_SYA_K1_ROW v20, v19, v6, v5, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K1_ROW v21, v20, v5, v6, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v22, v21, v6, v5, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K1_ROW v23, v22, v6, v5, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+    /* Group 2 (rows 8..11): start (v5, v6) -> exit (v6, v5) */
+    FITQ_SYA_K1_ROW v24, v23, v5, v6, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K1_ROW v25, v24, v6, v5, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v26, v25, v5, v6, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K1_ROW v27, v26, v5, v6, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+    /* Group 3 (rows 12..15): start (v6, v5), ld_end=0 on row 15 */
+    FITQ_SYA_K1_ROW v28, v27, v6, v5, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K1_ROW v29, v28, v5, v6, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v30, v29, v6, v5, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K1_ROW v31, v30, v6, v5, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 0
+{
+    v13.w = vadd(v13.w, v14.w)
+    v31.w = vadd(v31.w, v15.w)
+}
+{
+    v31.w += vrmpy(v13.ub, r7.b)
+}:endloop0
+
+.Lt2p5_k1_store:
+{ vmem(r2++#1) = v16 }
+{ vmem(r2++#1) = v17 }
+{ vmem(r2++#1) = v18 }
+{ vmem(r2++#1) = v19 }
+{ vmem(r2++#1) = v20 }
+{ vmem(r2++#1) = v21 }
+{ vmem(r2++#1) = v22 }
+{ vmem(r2++#1) = v23 }
+{ vmem(r2++#1) = v24 }
+{ vmem(r2++#1) = v25 }
+{ vmem(r2++#1) = v26 }
+{ vmem(r2++#1) = v27 }
+{ vmem(r2++#1) = v28 }
+{ vmem(r2++#1) = v29 }
+{ vmem(r2++#1) = v30 }
+{ vmem(r2++#1) = v31; jumpr r31 }
+    .size q4_hvx_fitq_t2p5_tile32_k1_v81, .-q4_hvx_fitq_t2p5_tile32_k1_v81
+
+    .p2align 5
+    .globl q4_hvx_fitq_t2p5_tile32_k2_v81
+    .type  q4_hvx_fitq_t2p5_tile32_k2_v81, @function
+q4_hvx_fitq_t2p5_tile32_k2_v81:
+{
+    allocframe(#48)
+    r6 = r3
+    v0 = #0
+}
+{
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    memd(r29+#32) = r25:24
+}
+{
+    loop0(.Lt2p5_k2_zero, #32)
+}
+    .falign
+.Lt2p5_k2_zero:
+{
+    vmem(r6++#1) = v0
+}:endloop0
+{
+    r16 = r1
+    r17 = add(r1, r2)
+    r18 = r3
+    r19 = add(r3, #2048)
+}
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jump:nt .Lt2p5_k2_done
+    r1 = r4
+}
+{
+    r4 = ##0x229C08B7
+    r5 = ##0x1721C301
+}
+{
+    v0 = vsplat(r4)
+    r6 = ##0x1CBE79B1
+}
+{
+    v1 = vsplat(r5)
+    r7 = ##0xEF93FDED
+}
+{
+    v2 = vsplat(r6)
+    r8 = ##0x87878787
+}
+{
+    v3 = vsplat(r7)
+}
+{
+    v4 = vsplat(r8)
+    r11 = #4
+    r13 = #2560
+}
+{
+    r12 = ##0x0A000001
+    loop0(.Lt2p5_k2_loop, r1)
+}
+    .falign
+.Lt2p5_k2_loop:
+{
+    r14 = add(r0, #2432)
+    r1 = add(r1, #-1)
+    p1 = cmp.gtu(r1, #1)
+}
+{
+    v5 = vmem(r14+#0)
+    if (p1) r15 = add(r0, #2560)
+    if (!p1) r15 = r0
+}
+{
+    v6 = vmem(r0++#1)
+    r2 = r18
+    r3 = r19
+}
+{
+    l2fetch(r15, r13:12)
+    r24 = r18
+    r25 = r19
+}
+{
+    r4  = memw(r16+#0)
+    r5  = memw(r16+#4)
+}
+{
+    r6  = memw(r16+#8)
+    r7  = memw(r16+#12)
+    r16 = add(r16, #16)
+}
+{
+    r20 = memw(r17+#0)
+    r21 = memw(r17+#4)
+}
+{
+    r22 = memw(r17+#8)
+    r23 = memw(r17+#12)
+    r17 = add(r17, #16)
+}
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 3, 10, 22, 20, 12, 30,  2,  8, 24, 0, 0
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 0
+{
+    vmem(r24++#1) = v18
+}
+{
+    vmem(r25++#1) = v19
+}:endloop0
+
+.Lt2p5_k2_done:
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    r25:24 = memd(r29+#32)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_fitq_t2p5_tile32_k2_v81, .-q4_hvx_fitq_t2p5_tile32_k2_v81
+
+    .p2align 5
+    .globl q4_hvx_fitq_t2p5_tile32_k4_v81
+    .type  q4_hvx_fitq_t2p5_tile32_k4_v81, @function
+q4_hvx_fitq_t2p5_tile32_k4_v81:
+{
+    allocframe(#48)
+    r6 = r3
+    v0 = #0
+}
+{
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    memd(r29+#32) = r25:24
+    memd(r29+#40) = r27:26
+}
+{
+    loop0(.Lt2p5_k4_zero, #64)
+}
+    .falign
+.Lt2p5_k4_zero:
+{
+    vmem(r6++#1) = v0
+}:endloop0
+{
+    r16 = r1
+    r17 = add(r1, r2)
+    r20 = r3
+    r21 = add(r3, #2048)
+}
+{
+    r18 = add(r17, r2)
+    r22 = add(r21, #2048)
+}
+{
+    r19 = add(r18, r2)
+    r23 = add(r22, #2048)
+}
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jump:nt .Lt2p5_k4_done
+    r1 = r4
+}
+{
+    r4 = ##0x229C08B7
+    r5 = ##0x1721C301
+}
+{
+    v0 = vsplat(r4)
+    r6 = ##0x1CBE79B1
+}
+{
+    v1 = vsplat(r5)
+    r7 = ##0xEF93FDED
+}
+{
+    v2 = vsplat(r6)
+    r8 = ##0x87878787
+}
+{
+    v3 = vsplat(r7)
+}
+{
+    v4 = vsplat(r8)
+    r11 = #4
+    r13 = #2560
+}
+{
+    r12 = ##0x0A000001
+    loop0(.Lt2p5_k4_loop, r1)
+}
+    .falign
+.Lt2p5_k4_loop:
+{
+    r14 = add(r0, #2432)
+    r1 = add(r1, #-1)
+    p1 = cmp.gtu(r1, #1)
+}
+{
+    v5 = vmem(r14+#0)
+    if (p1) r15 = add(r0, #2560)
+    if (!p1) r15 = r0
+}
+{
+    v6 = vmem(r0++#1)
+    r2 = r20
+    r3 = r21
+}
+{
+    l2fetch(r15, r13:12)
+    r14 = r22
+    r15 = r23
+}
+{
+    r24 = memw(r16+#0)
+    r25 = memw(r17+#0)
+}
+{
+    r26 = memw(r18+#0)
+    r27 = memw(r19+#0)
+}
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 3, 10, 22, 20, 12, 30,  2,  8, 24, 0, 0
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 2
+
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 3, 10, 22, 20, 12, 30,  2,  8, 24, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 2, 18, 14, 28,  4,  6, 26, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 1, 26,  6,  4, 28, 14, 18, 24,  8, 1, 1
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 4,  2, 30, 12, 20, 22, 10,  0, 32, 1, 0
+{
+    vmem(r20+#0) = v20
+    r20 = add(r20, #-1920)
+    r16 = add(r16, #16)
+    r17 = add(r17, #16)
+}
+{
+    vmem(r21+#0) = v21
+    r21 = add(r21, #-1920)
+    r18 = add(r18, #16)
+    r19 = add(r19, #16)
+}
+{
+    vmem(r22+#0) = v22
+    r22 = add(r22, #-1920)
+}
+{
+    vmem(r23+#0) = v23
+    r23 = add(r23, #-1920)
+}:endloop0
+
+.Lt2p5_k4_done:
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    r25:24 = memd(r29+#32)
+    r27:26 = memd(r29+#40)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_fitq_t2p5_tile32_k4_v81, .-q4_hvx_fitq_t2p5_tile32_k4_v81
+
+/* -------------------------------------------------------------------------
+ * 2. FITQ t3 (kS=12, W=24 u32 = 3,072 B/FITQ32): k1, k2, k4
+ * ------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hvx_fitq_t3_tile32_k1_v81
+    .type  q4_hvx_fitq_t3_tile32_k1_v81, @function
+q4_hvx_fitq_t3_tile32_k1_v81:
+{ r4 = ##0x229C08B7; v16 = #0; v17 = #0 }
+{ r5 = ##0x1721C301; v0 = vsplat(r4); v18 = #0 }
+{ r6 = ##0x1CBE79B1; v1 = vsplat(r5); v19 = #0 }
+{ r7 = ##0xEF93FDED; v2 = vsplat(r6); v20 = #0 }
+{ r8 = ##0x87878787; v3 = vsplat(r7); v21 = #0 }
+{ v4 = vsplat(r8); v22 = #0; v23 = #0; v24 = #0 }
+{ v25 = #0; v26 = #0; v27 = #0; v28 = #0 }
+{ v29 = #0; v30 = #0; v31 = #0; r11 = #4 }
+{ r13 = #3072; r12 = ##0x0C000001 }
+{
+    p0 = cmp.gtu(r3, #0)
+    if (!p0.new) jump:nt .Lt3_k1_store
+}
+{
+    loop0(.Lt3_k1_loop, r3)
+}
+    .falign
+.Lt3_k1_loop:
+{
+    r14 = add(r0, #2944)       /* &words[23] for circular tail-bite (23*128) */
+    r3 = add(r3, #-1)
+    p1 = cmp.gtu(r3, #1)
+}
+{
+    v5 = vmem(r14+#0)          /* words[23] */
+    if (p1) r15 = add(r0, #3072)
+    if (!p1) r15 = r0
+}
+{
+    v6 = vmem(r0++#1)          /* words[0] */
+}
+{
+    l2fetch(r15, r13:12)
+}
+{
+    r4 = memw(r1+#0)
+    r5 = memw(r1+#4)
+}
+{
+    r6 = memw(r1+#8)
+    r7 = memw(r1+#12)
+    r1 = add(r1, #16)
+}
+    /* 8 Even/Odd pairs (rows 0..15): pair m swaps (v5,v6) <-> (v6,v5) */
+    FITQ_SYA_K1_ROW v16, v16, v5, v6, 2, 12, 20, 24,  8,  4, 28, 16, 16, 0, 0
+    FITQ_SYA_K1_ROW v17, v16, v6, v5, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K1_ROW v18, v17, v6, v5, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v19, v18, v5, v6, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K1_ROW v20, v19, v5, v6, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v21, v20, v6, v5, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K1_ROW v22, v21, v6, v5, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v23, v22, v5, v6, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K1_ROW v24, v23, v5, v6, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v25, v24, v6, v5, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K1_ROW v26, v25, v6, v5, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v27, v26, v5, v6, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K1_ROW v28, v27, v5, v6, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v29, v28, v6, v5, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K1_ROW v30, v29, v6, v5, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K1_ROW v31, v30, v5, v6, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 0
+{
+    v13.w = vadd(v13.w, v14.w)
+    v31.w = vadd(v31.w, v15.w)
+}
+{
+    v31.w += vrmpy(v13.ub, r7.b)
+}:endloop0
+
+.Lt3_k1_store:
+{ vmem(r2++#1) = v16 }
+{ vmem(r2++#1) = v17 }
+{ vmem(r2++#1) = v18 }
+{ vmem(r2++#1) = v19 }
+{ vmem(r2++#1) = v20 }
+{ vmem(r2++#1) = v21 }
+{ vmem(r2++#1) = v22 }
+{ vmem(r2++#1) = v23 }
+{ vmem(r2++#1) = v24 }
+{ vmem(r2++#1) = v25 }
+{ vmem(r2++#1) = v26 }
+{ vmem(r2++#1) = v27 }
+{ vmem(r2++#1) = v28 }
+{ vmem(r2++#1) = v29 }
+{ vmem(r2++#1) = v30 }
+{ vmem(r2++#1) = v31; jumpr r31 }
+    .size q4_hvx_fitq_t3_tile32_k1_v81, .-q4_hvx_fitq_t3_tile32_k1_v81
+
+    .p2align 5
+    .globl q4_hvx_fitq_t3_tile32_k2_v81
+    .type  q4_hvx_fitq_t3_tile32_k2_v81, @function
+q4_hvx_fitq_t3_tile32_k2_v81:
+{
+    allocframe(#48)
+    r6 = r3
+    v0 = #0
+}
+{
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    memd(r29+#32) = r25:24
+}
+{
+    loop0(.Lt3_k2_zero, #32)
+}
+    .falign
+.Lt3_k2_zero:
+{
+    vmem(r6++#1) = v0
+}:endloop0
+{
+    r16 = r1
+    r17 = add(r1, r2)
+    r18 = r3
+    r19 = add(r3, #2048)
+}
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jump:nt .Lt3_k2_done
+    r1 = r4
+}
+{
+    r4 = ##0x229C08B7
+    r5 = ##0x1721C301
+}
+{
+    v0 = vsplat(r4)
+    r6 = ##0x1CBE79B1
+}
+{
+    v1 = vsplat(r5)
+    r7 = ##0xEF93FDED
+}
+{
+    v2 = vsplat(r6)
+    r8 = ##0x87878787
+}
+{
+    v3 = vsplat(r7)
+}
+{
+    v4 = vsplat(r8)
+    r11 = #4
+    r13 = #3072
+}
+{
+    r12 = ##0x0C000001
+    loop0(.Lt3_k2_loop, r1)
+}
+    .falign
+.Lt3_k2_loop:
+{
+    r14 = add(r0, #2944)
+    r1 = add(r1, #-1)
+    p1 = cmp.gtu(r1, #1)
+}
+{
+    v5 = vmem(r14+#0)
+    if (p1) r15 = add(r0, #3072)
+    if (!p1) r15 = r0
+}
+{
+    v6 = vmem(r0++#1)
+    r2 = r18
+    r3 = r19
+}
+{
+    l2fetch(r15, r13:12)
+    r24 = r18
+    r25 = r19
+}
+{
+    r4  = memw(r16+#0)
+    r5  = memw(r16+#4)
+}
+{
+    r6  = memw(r16+#8)
+    r7  = memw(r16+#12)
+    r16 = add(r16, #16)
+}
+{
+    r20 = memw(r17+#0)
+    r21 = memw(r17+#4)
+}
+{
+    r22 = memw(r17+#8)
+    r23 = memw(r17+#12)
+    r17 = add(r17, #16)
+}
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 0, 0
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K2_ROW v5, v6, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v6, v5, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K2_ROW v6, v5, v16, v17, v18, v19, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K2_ROW v5, v6, v18, v19, v16, v17, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 0
+{
+    vmem(r24++#1) = v18
+}
+{
+    vmem(r25++#1) = v19
+}:endloop0
+
+.Lt3_k2_done:
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    r25:24 = memd(r29+#32)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_fitq_t3_tile32_k2_v81, .-q4_hvx_fitq_t3_tile32_k2_v81
+
+    .p2align 5
+    .globl q4_hvx_fitq_t3_tile32_k4_v81
+    .type  q4_hvx_fitq_t3_tile32_k4_v81, @function
+q4_hvx_fitq_t3_tile32_k4_v81:
+{
+    allocframe(#48)
+    r6 = r3
+    v0 = #0
+}
+{
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    memd(r29+#32) = r25:24
+    memd(r29+#40) = r27:26
+}
+{
+    loop0(.Lt3_k4_zero, #64)
+}
+    .falign
+.Lt3_k4_zero:
+{
+    vmem(r6++#1) = v0
+}:endloop0
+{
+    r16 = r1
+    r17 = add(r1, r2)
+    r20 = r3
+    r21 = add(r3, #2048)
+}
+{
+    r18 = add(r17, r2)
+    r22 = add(r21, #2048)
+}
+{
+    r19 = add(r18, r2)
+    r23 = add(r22, #2048)
+}
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jump:nt .Lt3_k4_done
+    r1 = r4
+}
+{
+    r4 = ##0x229C08B7
+    r5 = ##0x1721C301
+}
+{
+    v0 = vsplat(r4)
+    r6 = ##0x1CBE79B1
+}
+{
+    v1 = vsplat(r5)
+    r7 = ##0xEF93FDED
+}
+{
+    v2 = vsplat(r6)
+    r8 = ##0x87878787
+}
+{
+    v3 = vsplat(r7)
+}
+{
+    v4 = vsplat(r8)
+    r11 = #4
+    r13 = #3072
+}
+{
+    r12 = ##0x0C000001
+    loop0(.Lt3_k4_loop, r1)
+}
+    .falign
+.Lt3_k4_loop:
+{
+    r14 = add(r0, #2944)
+    r1 = add(r1, #-1)
+    p1 = cmp.gtu(r1, #1)
+}
+{
+    v5 = vmem(r14+#0)
+    if (p1) r15 = add(r0, #3072)
+    if (!p1) r15 = r0
+}
+{
+    v6 = vmem(r0++#1)
+    r2 = r20
+    r3 = r21
+}
+{
+    l2fetch(r15, r13:12)
+    r14 = r22
+    r15 = r23
+}
+{
+    r24 = memw(r16+#0)
+    r25 = memw(r17+#0)
+}
+{
+    r26 = memw(r18+#0)
+    r27 = memw(r19+#0)
+}
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 0, 0
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 1
+
+    FITQ_SYA_K4_ROW v6, v5, v16, v17, v18, v19, v20, v21, v22, v23, 2, 12, 20, 24,  8,  4, 28, 16, 16, 1, 0
+    FITQ_SYA_K4_ROW v5, v6, v20, v21, v22, v23, v16, v17, v18, v19, 1, 28,  4,  8, 24, 20, 12,  0, 32, 1, 0
+{
+    vmem(r20+#0) = v20
+    r20 = add(r20, #-1920)
+    r16 = add(r16, #16)
+    r17 = add(r17, #16)
+}
+{
+    vmem(r21+#0) = v21
+    r21 = add(r21, #-1920)
+    r18 = add(r18, #16)
+    r19 = add(r19, #16)
+}
+{
+    vmem(r22+#0) = v22
+    r22 = add(r22, #-1920)
+}
+{
+    vmem(r23+#0) = v23
+    r23 = add(r23, #-1920)
+}:endloop0
+
+.Lt3_k4_done:
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    r25:24 = memd(r29+#32)
+    r27:26 = memd(r29+#40)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_fitq_t3_tile32_k4_v81, .-q4_hvx_fitq_t3_tile32_k4_v81

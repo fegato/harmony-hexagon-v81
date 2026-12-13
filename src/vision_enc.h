@@ -27,13 +27,20 @@ extern "C" {
 #define Q4_VIS_MAX_FILE_BYTES     (32u * 1024u * 1024u) /* 32 MiB compressed cap */
 #define Q4_VIS_MAX_IMG_DIM        8192u                 /* max width or height */
 #define Q4_VIS_MAX_DECODED_PIXELS (32u * 1024u * 1024u) /* 32 MP (~96 MiB RGB) */
-#define Q4_VIS_MOBILE_MAX_PIXELS  1048576u              /* 1024 merged toks default mobile cap */
-#define Q4_VIS_MAX_IMAGES_PER_REQ 16u
+#define Q4_VIS_MOBILE_MAX_PIXELS       1048576u              /* 1024 merged toks default mobile cap */
+#define Q4_VIS_MOBILE_VID_MAX_PIXELS   4194304u              /* 4096 merged video toks mobile cap */
+#define Q4_VIS_MAX_IMAGES_PER_REQ      16u
+#define Q4_VIS_MAX_TOTAL_SPANS         1024u                 /* Dynamic cap across images + video pairs */
+#define Q4_VIS_DEFAULT_VIDEO_FPS       2.0
+#define Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES 64u
+#define Q4_VIS_HARD_MAX_FRAMES         768u
+#define Q4_VIS_MAX_VIDEO_FILE_BYTES    (32u * 1024u * 1024u) /* 32 MiB compressed video container cap */
 
 typedef enum q4_vis_backend_e {
-    Q4_VIS_BACKEND_AUTO = 0, /* Default Oryon NEON 6T (70.5x faster than untiled v1 OpenCL on SM8850) */
+    Q4_VIS_BACKEND_AUTO = 0, /* Auto: Hexagon v81 NPU on Q8_0 when DSP active, else Oryon NEON 6T */
     Q4_VIS_BACKEND_GPU  = 1, /* Explicit Adreno OpenCL dlopen, fallback to NEON 6T if absent */
-    Q4_VIS_BACKEND_CPU  = 2  /* Force Oryon NEON 6T / scalar C11 CPU path */
+    Q4_VIS_BACKEND_CPU  = 2, /* Force Oryon NEON 6T / scalar C11 CPU path */
+    Q4_VIS_BACKEND_NPU  = 3  /* Hexagon v81 Mode D INT8 Deep-HMX (Q4_OP_VISION_VIT_ENCODE=24), CPU fallback */
 } q4_vis_backend_t;
 
 const char *q4_vis_backend_to_str(q4_vis_backend_t b);
@@ -64,10 +71,15 @@ typedef struct q4_vis_encode_opts_s {
     q4_vis_backend_t backend;
     uint32_t         min_pixels;          /* used if override_min_pixels else header default */
     uint32_t         max_pixels;          /* 0 -> Q4_VIS_MOBILE_MAX_PIXELS (clamped <= header) */
+    uint64_t         vid_max_pixels;      /* v47: 0 -> Q4_VIS_MOBILE_VID_MAX_PIXELS */
+    uint32_t         video_max_chunk_nt;  /* v47: 0 -> auto floor(4096/N_sp), >0 explicit cap */
     uint32_t         n_threads;           /* 0 -> auto (6 big/prime cores on Android, <=6 host) */
     bool             override_min_pixels; /* true allows min_pixels=0 (e.g. 224x224 golden!) */
     bool             verify_crc;          /* verify header+dir CRC (default true via defaults) */
     bool             verify_tensor_crc;   /* additionally verify all 333 tensor CRCs */
+    bool             merger_gelu_tanh;    /* #383: set Q4_VIS_ENC_FLAG_GELU_TANH on NPU (default false = exact erf GELU) */
+    bool             dsp_ref_c;           /* #383: set Q4_STEP_FLAG_REF_C_KERNELS on NPU ViT */
+    bool             cpu_ref_mode;        /* #383: disable NPU dispatch (force CPU ref) */
     bool             verbose;
 } q4_vis_encode_opts_t;
 
@@ -99,8 +111,31 @@ void q4_vis_normalize_chw(const uint8_t *rgb, uint32_t w, uint32_t h,
 /* Low-level row dot product supporting F32/F16/BF16/Q8_0 (incl. K%32!=0 tail zpad)/Q8_ROW */
 float q4_vis_dot_row_f32(uint32_t dtype, const void *w_row, const float *x, uint32_t K);
 
-/* Q4V1 archive validator & lazy zero-retained-RAM encoders */
+/* Prepared normalized still-image patches in 2x2 spatial-merge order [N, 768] FP32
+ * matching docs/QWEN4_VISION_SPEC.md §4.1-4.2 and Q4_OP_VISION_VIT_ENCODE ABI. */
+typedef struct q4_vis_patches_s {
+    float          *patches;   /* [n_patches * patch_dim] FP32 (768 still / 1536 video) */
+    uint32_t        n_patches; /* N = grid_t * pw * ph */
+    uint32_t        patch_dim; /* 3 * P * P (768 still) or 3 * 2 * P * P (1536 video) */
+    uint32_t        grid_t;    /* 1 for still image; nt >= 1 for video */
+    uint32_t        pw;        /* resized_w / patch_size (even) */
+    uint32_t        ph;        /* resized_h / patch_size (even) */
+    uint32_t        nx;        /* pw / 2 */
+    uint32_t        ny;        /* ph / 2 */
+    uint32_t        n_tokens;  /* M = grid_t * nx * ny */
+    uint32_t        src_w;
+    uint32_t        src_h;
+    uint32_t        resized_w;
+    uint32_t        resized_h;
+    q4_vis_header_t hdr;       /* validated Q4V1 container header */
+} q4_vis_patches_t;
+
+void q4_vis_patches_free(q4_vis_patches_t *p);
+
+/* Q4V1 archive validator, patch preprocessor & lazy zero-retained-RAM encoders */
 int q4_vis_validate_q4v(const char *q4v_path, bool verify_tensor_crc, q4_vis_header_t *out_hdr);
+int q4_vis_prepare_still_patches(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint32_t h,
+                                 const q4_vis_encode_opts_t *opts, q4_vis_patches_t *out);
 int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint32_t h,
                       const q4_vis_encode_opts_t *opts, q4_vis_emb_t *out);
 int q4_vis_encode_file(const char *q4v_path, const char *img_path,
@@ -135,6 +170,62 @@ int q4_vis_build_pos3d(const int32_t *tokens, uint32_t n_tok,
 int q4_vis_map_prompt_embs(const int32_t *tokens, uint32_t n_tok,
                            const q4_vis_span_t *spans, uint32_t n_spans,
                            const float **out_row_ptrs);
+
+/* ============================================================================
+ * Native Video Encoding & Zero-DT_NEEDED Frame Extraction (v47)
+ * ============================================================================ */
+typedef struct q4_vis_video_frames_s {
+    q4_vis_image_t *frames;     /* [n_frames] RGB24 frames */
+    uint32_t        n_frames;
+    uint32_t       *indices;    /* [n_frames] 0-based source frame indices */
+    double          meta_fps;   /* source or effective FPS for midpoint timestamps */
+    uint32_t        src_w;
+    uint32_t        src_h;
+} q4_vis_video_frames_t;
+
+void q4_vis_video_frames_free(q4_vis_video_frames_t *vf);
+
+/* Exact Qwen3VLVideoProcessor.sample_frames + midpoint timestamps + video smart_resize */
+int  q4_vis_sample_frame_indices(uint32_t total_num_frames, double src_fps,
+                                 double target_fps, uint32_t target_num_frames,
+                                 uint32_t min_frames, uint32_t max_frames,
+                                 uint32_t *out_indices, uint32_t *out_count);
+int  q4_vis_compute_timestamps(const uint32_t *indices, uint32_t n_frames,
+                               double meta_fps,
+                               double *out_timestamps, uint32_t *out_nt);
+int  q4_vis_smart_resize_video(uint32_t n_frames, uint32_t w, uint32_t h,
+                               uint32_t align, uint32_t temporal_factor,
+                               uint64_t min_pixels, uint64_t max_pixels,
+                               uint32_t *out_w, uint32_t *out_h);
+
+/* Expand one image (grid_t=1) or video (grid_t=nt) into grid_t per-pair M-RoPE spans */
+int  q4_vis_expand_emb_to_spans(const q4_vis_emb_t *emb,
+                                q4_vis_span_t *out_spans, uint32_t out_cap);
+
+/* Streaming 2-frame Conv3D[2,16,16] patch packing & CPU i8mm/NEON video ViT encoder */
+int  q4_vis_prepare_video_patches(const char *q4v_path,
+                                  const q4_vis_image_t *frames, uint32_t n_frames,
+                                  const q4_vis_encode_opts_t *opts,
+                                  q4_vis_patches_t *out);
+int  q4_vis_encode_video_frames(const char *q4v_path,
+                                const q4_vis_image_t *frames, uint32_t n_frames,
+                                const q4_vis_encode_opts_t *opts,
+                                q4_vis_emb_t *out);
+
+/* Zero-DT_NEEDED video loaders: frame-list, directory, and Android libmediandk / ffmpeg pipe */
+int  q4_vis_load_video_frame_list(const char *const *paths, uint32_t n_paths,
+                                  double fps, uint32_t max_frames,
+                                  q4_vis_video_frames_t *out);
+int  q4_vis_load_video_dir(const char *dir_path, double fps, uint32_t max_frames,
+                           q4_vis_video_frames_t *out);
+int  q4_vis_decode_video_file(const char *video_path, double target_fps,
+                              uint32_t max_frames, uint64_t max_pixels,
+                              q4_vis_video_frames_t *out,
+                              char *err_buf, size_t err_cap);
+int  q4_vis_decode_video_mem(const uint8_t *data, size_t len, double target_fps,
+                             uint32_t max_frames, uint64_t max_pixels,
+                             q4_vis_video_frames_t *out,
+                             char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

@@ -59,6 +59,11 @@ extern "C" {
 #define Q4_SLOT_INVALID          0xFFFFFFFFu
 #define Q4_SM8850_DSP_VA_LIMIT   (3758096384ULL) /* Verified SM8850 max simultaneous DSP VA: 3.50 GiB */
 
+/* Test-time calibrated MoE top-k routing (Watch Your Norms Eq. 4 / sglang#57122) */
+#define Q4_MOE_MAX_TOP_K         16u  /* Hard upper bound for active test-time top-k (1..16) */
+#define Q4_MOE_CAL_OFF           0u   /* Legacy top-r renorm (0-ULP identical at r=8) */
+#define Q4_MOE_CAL_TOKEN_ALPHA   1u   /* Eq. 4 token_alpha: denom sums top-k_train probs */
+
 /* =========================================================================
  * Opcodes (stored in uint32_t opcode)
  * ========================================================================= */
@@ -84,6 +89,13 @@ typedef enum q4_op_e {
     /* Speculative decoding: DFlash2 (RadixArk) */
     Q4_OP_DFLASH2_CONTEXT   = 22, /* Ingest target block-input taps [K, 5, 2048] into DF2 ring */
     Q4_OP_DFLASH2_DRAFT     = 23, /* Parallel 8-token block (1 anchor + 7 masks) + top-16 sel */
+
+    /* Native multimodal vision encoder (27L Qwen4 ViT, Mode D INT8 Deep-HMX) */
+    Q4_OP_VISION_VIT_ENCODE = 24, /* Encode image/video patches -> [M, 2048] FP32 embeddings:
+                                   * arg[0]=n_patches(N), arg[1]=pw, arg[2]=ph, arg[3]=Q4_VIS_ENC_FLAG_*;
+                                   * embd_in_vaddr=[N,768] (or [N,1536] video) FP32 patches;
+                                   * hidden_out_vaddr=[M,2048] FP32 embeddings;
+                                   * aux_vaddr=Q4_RGN_VISION_WEIGHTS base (.q4v header+dir+data) */
 
     /* Diagnostics, verification & A/B benchmarking */
     Q4_OP_DEBUG_DUMP_TENSOR = 30, /* Copy named intermediate tensor buffer to host dump buf */
@@ -146,7 +158,8 @@ typedef enum q4_region_kind_e {
     Q4_RGN_IO_SCRATCH       = 11,/* Tokens, embd_in[K,2048], logits[K,248320], debug dump */
     Q4_RGN_EXP_SLOT_TABLE   = 12,/* q4_exp_cache_hdr_t + q4_exp_slot_t[max_slots] */
     Q4_RGN_CHECKPOINT       = 13,/* Optional state save/restore slot */
-    Q4_RGN_TIER1_STAGING    = 14 /* 64-128 MiB Tier-1 DSP VA ping-pong staging ring (from Tier-2 warm RAM / Tier-3 UFS) */
+    Q4_RGN_TIER1_STAGING    = 14,/* 64-128 MiB Tier-1 DSP VA ping-pong staging ring (from Tier-2 warm RAM / Tier-3 UFS) */
+    Q4_RGN_VISION_WEIGHTS   = 15 /* Transient .q4v (Q4V1) ViT weights mapped ONLY on multimodal turns (0 MB text-only RAM) */
 } q4_region_kind_t;
 
 /* FastRPC latency QoS modes (DSPRPC_CONTROL_LATENCY in SDK 6.7 remote.h) */
@@ -202,6 +215,11 @@ typedef enum q4_region_kind_e {
                                                   * and end_layer < n_layers, store ctx->buf_R float[batch_k, 8192] FP32
                                                   * verbatim to hidden_out_vaddr (@96) upon completing end_layer - 1. */
 
+/* Q4_OP_VISION_VIT_ENCODE arg[3] flags (cmd.flags still carries Q4_STEP_FLAG_USE_HMX / REF_C) */
+#define Q4_VIS_ENC_FLAG_STILL          0u        /* embd_in_vaddr holds [N, 768] still-image patches */
+#define Q4_VIS_ENC_FLAG_VIDEO          (1u << 0) /* embd_in_vaddr holds [N, 1536] temporal-2 video patches */
+#define Q4_VIS_ENC_FLAG_GELU_TANH      (1u << 1) /* Override merger activation to gelu_pytorch_tanh (default: exact erf GELU) */
+
 /* Heterogeneous offload bitmask (q4_cmd_t.accel_mask) */
 #define Q4_ACCEL_NPU_DEFAULT           (1u << 0)
 #define Q4_ACCEL_GPU_LM_HEAD           (1u << 1) /* Skip lm_head on DSP; host runs on Adreno 840v2 */
@@ -222,7 +240,7 @@ typedef enum q4_debug_point_e {
     Q4_DBG_POST_GDN         = 4, /* Token mixer output of GDN layer_id */
     Q4_DBG_POST_QSA         = 5, /* Token mixer output of QSA layer_id */
     Q4_DBG_QSA_IDX_TOPK     = 6, /* Selected top-512 block indices of QSA layer_id */
-    Q4_DBG_ROUTER_TOPK      = 7, /* (expert_id[8], weight[8]) of layer_id */
+    Q4_DBG_ROUTER_TOPK      = 7, /* (expert_id[r], weight[r]) of layer_id (r=moe_top_k, default 8, max 16) */
     Q4_DBG_POST_MOE         = 8, /* MoE output (routed + shared) of layer_id */
     Q4_DBG_POST_LAYER_H     = 9, /* Full 4-stream H[K, 4, 2048] after layer_id */
     Q4_DBG_GDN_STATE_HASH   = 10,/* FNV-1a / CRC64 hash of GDN S + conv_hist (rollback test) */
@@ -508,14 +526,17 @@ typedef struct q4_cmd_s {
     /* [160..223] Generic op arguments (8 x uint64_t = 64 B) */
     uint64_t arg[8];               /* e.g. BENCH_KERNEL: [qtype, M, N, K, iters, layout, fwht, flags] */
 
-    /* [224..255] Sampling / reserved (32 B) */
+    /* [224..255] Sampling / layer-slice / MoE top-k calibration / reserved (32 B) */
     float    temperature;
     float    top_p;
     uint32_t top_k;
     uint32_t rng_seed;
     uint16_t start_layer;          /* offset 240: half-open [start_layer, end_layer) when LAYER_RANGE set */
     uint16_t end_layer;            /* offset 242: exclusive end (0 -> n_layers; 1..n_layers) */
-    uint8_t  reserved[12];         /* offset 244..255: must be zero */
+    uint8_t  moe_top_k;            /* offset 244: 0 => model default (8); 1..16 => active test-time r */
+    uint8_t  moe_norm_cal;         /* offset 245: Q4_MOE_CAL_OFF (0) | Q4_MOE_CAL_TOKEN_ALPHA (1) */
+    uint8_t  moe_k_train;          /* offset 246: 0 => model default (8); 1..16 => training k_train */
+    uint8_t  reserved[9];          /* offset 247..255: must be zero */
 } q4_cmd_t;
 
 Q4_IPC_STATIC_ASSERT(sizeof(q4_cmd_t) == 256, "q4_cmd_t must be 256 bytes");

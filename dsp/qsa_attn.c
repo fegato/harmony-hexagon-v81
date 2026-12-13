@@ -23,6 +23,21 @@
 #include <math.h>
 #include <float.h>
 
+static inline void *qsa_alloc_128(size_t bytes) {
+#ifdef __hexagon__
+    size_t sz = (bytes + 127u) & ~(size_t)127u;
+    return memalign(128u, sz ? sz : 128u);
+#else
+    return malloc(bytes ? bytes : 1u);
+#endif
+}
+
+static inline void qsa_f32_to_bf16_128(uint16_t *dst, const float *src) {
+    for (uint32_t d = 0u; d < Q4_QSA_IDX_DIM; d++) {
+        dst[d] = q4_f32_to_bf16_bits(src[d]);
+    }
+}
+
 static inline float qsa_sigmoid(float x) {
     if (x >= 0.0f) {
         float e = expf(-x);
@@ -212,6 +227,14 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
                              uint32_t kh, const float *v_center,
                              float *k_out, float *v_out, int use_ref) {
     (void)use_ref;
+    if (ctx->loop_extra_pass && ctx->loop_qsa_k_tmp && ctx->loop_qsa_v_tmp &&
+        pos >= ctx->loop_qsa_pos0 && pos < ctx->loop_qsa_pos0 + ctx->loop_qsa_batch_k) {
+        const uint32_t dt   = pos - ctx->loop_qsa_pos0;
+        const uint32_t hoff = kh * 256u;
+        memcpy(k_out, ctx->loop_qsa_k_tmp + (size_t)dt * 512u + hoff, 256u * sizeof(float));
+        memcpy(v_out, ctx->loop_qsa_v_tmp + (size_t)dt * 512u + hoff, 256u * sizeof(float));
+        return;
+    }
     if (ctx->host_kv_load_fn) {
         (void)ctx->host_kv_load_fn(ctx->host_kv_user, slot, pos, kh, k_out, v_out);
         return;
@@ -320,23 +343,83 @@ static inline void qsa_kv_prefetch_head(const q4_engine_ctx_t *ctx, uint32_t slo
         q4_dma_l2fetch_1d((const void *)(uintptr_t)(vb + tok_idx * 512ULL + kh * 256ULL), 256u);
     }
 }
+
+/* Pillar 2 (ik_llama.cpp#3128): Contiguous 4-token R=4 block KV prefetch (1 pair vs 4). */
+static inline void qsa_kv_prefetch_blk4(const q4_engine_ctx_t *ctx, uint32_t slot,
+                                        uint32_t pos0) {
+    if (ctx->host_kv_load_fn) return;
+    const q4_state_desc_t *st = ctx->state;
+    if (pos0 >= st->max_ctx_len) return;
+    uint32_t n_rem = st->max_ctx_len - pos0;
+    if (n_rem > 4u) n_rem = 4u;
+    const uint64_t tok_idx = (uint64_t)slot * (uint64_t)st->max_ctx_len + (uint64_t)pos0;
+    const uint64_t kb = st->qsa_k_vaddr;
+    const uint64_t vb = st->qsa_v_vaddr;
+    if (!kb || !vb) return;
+    if (st->kv_format == Q4_KV_FMT_K8V4_G64) {
+        q4_dma_l2fetch_1d((const void *)(uintptr_t)(kb + tok_idx * 512ULL), n_rem * 512u);
+        q4_dma_l2fetch_1d((const void *)(uintptr_t)(vb + tok_idx * 256ULL), n_rem * 256u);
+    } else if (st->kv_format == Q4_KV_FMT_INT8_SYM) {
+        q4_dma_l2fetch_1d((const void *)(uintptr_t)(kb + tok_idx * 512ULL), n_rem * 512u);
+        q4_dma_l2fetch_1d((const void *)(uintptr_t)(vb + tok_idx * 512ULL), n_rem * 512u);
+    }
+}
 #endif
 
 /* =========================================================================
  * R=4 Block Indexer (lazy-growing pool up to 1M/4+1 = 262,145 blocks)
+ *   - FP32 ix_pooled preserved for --ref-c / debug emit / external vaddr
+ *   - 128B-aligned BF16 ix_pooled_bf16 (256 B/blk = 2x less DDR BW, 0 FTZ!)
  * ========================================================================= */
 
 static int qsa_idx_ensure_cap(q4_qsa_idx_state_t *ix, uint32_t need_blocks) {
-    if (need_blocks <= ix->ix_cap_blocks) return Q4_OK;
-    if (!ix->owns_pooled) return Q4_ERR_CTX_OVERFLOW;
-    uint32_t cap = ix->ix_cap_blocks ? ix->ix_cap_blocks : 64u;
-    while (cap < need_blocks) cap <<= 1;
-    float *np = (float *)realloc(ix->ix_pooled, (size_t)cap * Q4_QSA_IDX_DIM * sizeof(float));
-    if (!np) return Q4_ERR_INTERNAL;
-    memset(np + (size_t)ix->ix_cap_blocks * Q4_QSA_IDX_DIM, 0,
-           (size_t)(cap - ix->ix_cap_blocks) * Q4_QSA_IDX_DIM * sizeof(float));
-    ix->ix_pooled     = np;
-    ix->ix_cap_blocks = cap;
+    /* Arm 21b (§3.2): When owns_pooled == 1 and ix_pooled == NULL (default DSP heap pool),
+     * store ONLY BF16 ix_pooled_bf16 (256 B/blk -> -88 MiB @ 64K / -176 MiB @ 128K RAM!).
+     * Preserve FP32 ix_pooled strictly for external vaddr (!owns_pooled) or pre-populated tests. */
+    if (!ix->owns_pooled) {
+        if (need_blocks > ix->ix_cap_blocks) return Q4_ERR_CTX_OVERFLOW;
+    } else if (ix->ix_pooled && need_blocks > ix->ix_cap_blocks) {
+        uint32_t cap = ix->ix_cap_blocks ? ix->ix_cap_blocks : 64u;
+        while (cap < need_blocks) cap <<= 1;
+        float *np = (float *)realloc(ix->ix_pooled, (size_t)cap * Q4_QSA_IDX_DIM * sizeof(float));
+        if (!np) return Q4_ERR_INTERNAL;
+        memset(np + (size_t)ix->ix_cap_blocks * Q4_QSA_IDX_DIM, 0,
+               (size_t)(cap - ix->ix_cap_blocks) * Q4_QSA_IDX_DIM * sizeof(float));
+        ix->ix_pooled     = np;
+        ix->ix_cap_blocks = cap;
+    }
+    if (need_blocks > ix->ix_bf16_cap_blocks) {
+        const uint32_t old_bcap = ix->ix_bf16_cap_blocks;
+        uint32_t bcap = old_bcap ? old_bcap : 64u;
+        while (bcap < need_blocks) bcap <<= 1;
+        uint16_t *nb = (uint16_t *)qsa_alloc_128((size_t)bcap * Q4_QSA_IDX_DIM * sizeof(uint16_t));
+        if (!nb) {
+            if (!ix->ix_pooled) return Q4_ERR_INTERNAL;
+            return Q4_OK;
+        }
+        if (ix->ix_pooled_bf16 && old_bcap > 0u) {
+            memcpy(nb, ix->ix_pooled_bf16,
+                   (size_t)old_bcap * Q4_QSA_IDX_DIM * sizeof(uint16_t));
+            memset(nb + (size_t)old_bcap * Q4_QSA_IDX_DIM, 0,
+                   (size_t)(bcap - old_bcap) * Q4_QSA_IDX_DIM * sizeof(uint16_t));
+        } else {
+            memset(nb, 0, (size_t)bcap * Q4_QSA_IDX_DIM * sizeof(uint16_t));
+            /* Backfill any pre-existing FP32 blocks (e.g., restored from prefix cache!) */
+            if (ix->ix_pooled && ix->ix_len > 0u) {
+                uint32_t n_sync = (ix->ix_len >> 2) + 1u;
+                if (n_sync > ix->ix_cap_blocks) n_sync = ix->ix_cap_blocks;
+                if (n_sync > bcap) n_sync = bcap;
+                for (uint32_t b = 0u; b < n_sync; b++) {
+                    qsa_f32_to_bf16_128(nb + (size_t)b * Q4_QSA_IDX_DIM,
+                                        ix->ix_pooled + (size_t)b * Q4_QSA_IDX_DIM);
+                }
+                qsa_f32_to_bf16_128(ix->ix_dead_bf16, ix->ix_dead);
+            }
+        }
+        free(ix->ix_pooled_bf16);
+        ix->ix_pooled_bf16     = nb;
+        ix->ix_bf16_cap_blocks = bcap;
+    }
     return Q4_OK;
 }
 
@@ -357,29 +440,59 @@ static int qsa_idx_append(q4_qsa_idx_state_t *ix, uint32_t pos, const float *inc
         q4_rms_norm_f32(y, incoming_f16r, ik_norm, Q4_QSA_IDX_DIM, eps, np1, 1);
         q4_rope_neox_f32(y, Q4_QSA_ROTARY_DIM, inv_freq, pt, ph, pw, is_mr);
         memcpy(ix->ix_dead, y, sizeof(y));
-        memcpy(ix->ix_pooled, y, sizeof(y));
+        if (ix->ix_pooled && ix->ix_cap_blocks >= 1u) {
+            memcpy(ix->ix_pooled, y, sizeof(y));
+        }
+        qsa_f32_to_bf16_128(ix->ix_dead_bf16, y);
+        if (ix->ix_pooled_bf16 && ix->ix_bf16_cap_blocks >= 1u) {
+            memcpy(ix->ix_pooled_bf16, ix->ix_dead_bf16, Q4_QSA_IDX_DIM * sizeof(uint16_t));
+        }
     }
     if (rem == 3u) {
         float mean[Q4_QSA_IDX_DIM];
+        float blk_f32[Q4_QSA_IDX_DIM];
         const float *t0 = ix->ix_tail;
         const float *t1 = ix->ix_tail + Q4_QSA_IDX_DIM;
         const float *t2 = ix->ix_tail + 2u * Q4_QSA_IDX_DIM;
         for (uint32_t d = 0u; d < Q4_QSA_IDX_DIM; d++) {
             mean[d] = 0.25f * (((t0[d] + t1[d]) + t2[d]) + incoming_f16r[d]);
         }
-        float *dst = ix->ix_pooled + (size_t)blk * Q4_QSA_IDX_DIM;
-        q4_rms_norm_f32(dst, mean, ik_norm, Q4_QSA_IDX_DIM, eps, np1, 1);
+        q4_rms_norm_f32(blk_f32, mean, ik_norm, Q4_QSA_IDX_DIM, eps, np1, 1);
         /* Pooled block mean RoPE'd at 4 * b (for 1D text, pt - 3 == 4 * blk) */
         int32_t bpos = (int32_t)(4u * blk);
-        q4_rope_neox_f32(dst, Q4_QSA_ROTARY_DIM, inv_freq,
+        q4_rope_neox_f32(blk_f32, Q4_QSA_ROTARY_DIM, inv_freq,
                          is_mr ? (pt - 3) : bpos,
                          is_mr ? ph : bpos,
                          is_mr ? pw : bpos, is_mr);
-        memcpy(ix->ix_pooled + (size_t)(blk + 1u) * Q4_QSA_IDX_DIM,
-               ix->ix_dead, Q4_QSA_IDX_DIM * sizeof(float));
+        if (ix->ix_pooled && blk + 1u < ix->ix_cap_blocks) {
+            memcpy(ix->ix_pooled + (size_t)blk * Q4_QSA_IDX_DIM, blk_f32, sizeof(blk_f32));
+            memcpy(ix->ix_pooled + (size_t)(blk + 1u) * Q4_QSA_IDX_DIM,
+                   ix->ix_dead, Q4_QSA_IDX_DIM * sizeof(float));
+        }
+        if (ix->ix_pooled_bf16 && blk + 1u < ix->ix_bf16_cap_blocks) {
+            qsa_f32_to_bf16_128(ix->ix_pooled_bf16 + (size_t)blk * Q4_QSA_IDX_DIM, blk_f32);
+            memcpy(ix->ix_pooled_bf16 + (size_t)(blk + 1u) * Q4_QSA_IDX_DIM,
+                   ix->ix_dead_bf16, Q4_QSA_IDX_DIM * sizeof(uint16_t));
+        }
     }
     ix->ix_len = pos + 1u;
     return Q4_OK;
+}
+
+static __attribute__((noinline)) const float *qsa_idx_load_blk_f32(
+    const q4_qsa_idx_state_t *ix, uint32_t b, uint32_t n_bid, float *tmp_128) {
+    if (b == n_bid) return ix->ix_dead;
+    if (ix->ix_pooled && b < ix->ix_cap_blocks) {
+        return ix->ix_pooled + (size_t)b * Q4_QSA_IDX_DIM;
+    }
+    if (ix->ix_pooled_bf16 && b < ix->ix_bf16_cap_blocks) {
+        const uint16_t *src = ix->ix_pooled_bf16 + (size_t)b * Q4_QSA_IDX_DIM;
+        for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) {
+            tmp_128[k] = q4_bf16_to_f32_bits(src[k]);
+        }
+        return tmp_128;
+    }
+    return ix->ix_dead;
 }
 
 typedef struct {
@@ -437,6 +550,434 @@ static int qsa_cmp_u32_asc(const void *a, const void *b) {
     return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
 }
 
+/* Pillar 2 (ik_llama.cpp#3128 + llama.cpp#33007): Sort ONLY <= 516 selected block IDs
+ * ascending in-place inside heap_buf (0 stack, 0 malloc, 4.8x fewer compares vs 2051-elem
+ * token qsort!) and emit strictly ascending token indices sel_buf[0..out_n-1]. */
+static __attribute__((noinline)) uint32_t qsa_idx_finalize_sel_512(
+    qsa_bscore_t *heap_buf, uint32_t hsz, uint32_t n_bid, uint32_t tail,
+    uint32_t width, uint32_t *sel_buf) {
+    if (hsz == 0u || width == 0u) return 0u;
+    if (hsz > 1u) qsort(heap_buf, hsz, sizeof(qsa_bscore_t), qsa_cmp_bscore_desc);
+    uint32_t n_take = 0u, acc = 0u;
+    uint32_t last_blk = 0xFFFFFFFFu, last_cnt = 4u;
+    for (uint32_t bi = 0u; bi < hsz && acc < width; bi++) {
+        uint32_t b   = heap_buf[bi].blk;
+        uint32_t cnt = (b == n_bid) ? tail : 4u;
+        if (cnt == 0u) continue;
+        uint32_t rem = width - acc;
+        if (cnt > rem) {
+            last_blk = b;
+            last_cnt = rem;
+            acc += rem;
+        } else {
+            acc += cnt;
+        }
+        n_take = bi + 1u;
+    }
+    if (n_take == 0u) return 0u;
+    /* In-place compact blk IDs (4 B) over qsa_bscore_t (8 B): write idx 4*bi < read idx 8*bi+4! */
+    uint32_t *blk_ids = (uint32_t *)heap_buf;
+    for (uint32_t bi = 0u; bi < n_take; bi++) {
+        blk_ids[bi] = heap_buf[bi].blk;
+    }
+    if (n_take > 1u) qsort(blk_ids, n_take, sizeof(uint32_t), qsa_cmp_u32_asc);
+    uint32_t out_n = 0u;
+    for (uint32_t bi = 0u; bi < n_take && out_n < width; bi++) {
+        uint32_t b = blk_ids[bi];
+        uint32_t start = b * 4u;
+        uint32_t cnt = (b == last_blk) ? last_cnt : ((b == n_bid) ? tail : 4u);
+        for (uint32_t c = 0u; c < cnt && out_n < width; c++) {
+            sel_buf[out_n++] = start + c;
+        }
+    }
+    return out_n;
+}
+
+#ifndef __hexagon__
+/* Portable BF16 4-head block scorer fallback (used on host-ref parity tests). */
+static void qsa_idx_score_4h_bf16_scalar(const float *qi_4x128, const uint16_t *kb_bf16,
+                                         uint32_t nb, float *sc_out) {
+    for (uint32_t i = 0u; i < nb; i++) {
+        const uint16_t *kb = kb_bf16 + (size_t)i * Q4_QSA_IDX_DIM;
+        float sc = 0.0f;
+        for (uint32_t ih = 0u; ih < 4u; ih++) {
+            const float *qh = qi_4x128 + (size_t)ih * Q4_QSA_IDX_DIM;
+            float d = 0.0f;
+            for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) {
+                d += qh[k] * q4_bf16_to_f32_bits(kb[k]);
+            }
+            if (isfinite(d) && d > 0.0f) sc += d;
+        }
+        sc_out[i] = sc;
+    }
+}
+#endif
+
+/* Pillar 2: 8-thread parallel BF16 (256 B/blk) single-query indexer scan job.
+ * Per-worker scratch carved from 128B-aligned ctx->worker_dq[wid * 12288] (0 malloc, 0 stack!). */
+typedef struct {
+    const q4_engine_ctx_t *ctx;
+    const float           *qi;        /* [4, 128] FP32 */
+    const uint16_t        *kb_bf16;   /* [n_bid, 128] BF16 */
+    uint32_t               n_bid;
+    uint32_t               k_cap;
+    uint32_t               out_hsz[Q4_DSP_MAX_WORKERS];
+} qsa_idx_bf16_job_t;
+
+static void qsa_idx_bf16_worker(void *arg, uint32_t wid, uint32_t nw) {
+    qsa_idx_bf16_job_t *j = (qsa_idx_bf16_job_t *)arg;
+    const uint32_t bpw = (((j->n_bid + nw - 1u) / nw) + 3u) & ~3u;
+    const uint32_t b0  = wid * bpw;
+    if (b0 >= j->n_bid) { j->out_hsz[wid] = 0u; return; }
+    const uint32_t b1  = (b0 + bpw < j->n_bid) ? (b0 + bpw) : j->n_bid;
+
+    /* Per-worker 48 KiB scratch: [0..4127 B] wheap[516], [+4224 B] sc_chunk[64] (128B aligned). */
+    float *wbase = j->ctx->worker_dq + (size_t)wid * 12288u;
+    qsa_bscore_t *wheap = (qsa_bscore_t *)wbase;
+    float *sc_chunk     = wbase + 1056u;
+    uint32_t whsz = 0u;
+
+    for (uint32_t b = b0; b < b1; b += 64u) {
+        uint32_t nb = (b + 64u <= b1) ? 64u : (b1 - b);
+#ifdef __hexagon__
+        if (b + 64u < b1) {
+            uint32_t pnb = (b + 128u <= b1) ? 64u : (b1 - (b + 64u));
+            q4_dma_l2fetch_1d(j->kb_bf16 + (size_t)(b + 64u) * Q4_QSA_IDX_DIM,
+                              pnb * Q4_QSA_IDX_DIM * (uint32_t)sizeof(uint16_t));
+        }
+        q4_hvx_qsa_idx_score_4h_bf16_v81(j->qi, j->kb_bf16 + (size_t)b * Q4_QSA_IDX_DIM,
+                                         nb, sc_chunk);
+#else
+        qsa_idx_score_4h_bf16_scalar(j->qi, j->kb_bf16 + (size_t)b * Q4_QSA_IDX_DIM, nb, sc_chunk);
+#endif
+        for (uint32_t i = 0u; i < nb; i++) {
+            qsa_bscore_t cand = { sc_chunk[i], b + i };
+            qsa_heap_push_or_replace(wheap, &whsz, j->k_cap, cand);
+        }
+    }
+    j->out_hsz[wid] = whsz;
+}
+
+/* Pillar 2: 8-thread parallel 4-query lockstep BF16 indexer scan (4x less PP DDR BW!). */
+typedef struct {
+    const q4_engine_ctx_t *ctx;
+    const float           *qi4;       /* [4, 4, 128] FP32 (2 KiB) */
+    const uint16_t        *kb_bf16;   /* [n_bid_shared, 128] BF16 */
+    uint32_t               n_bid;
+    uint32_t               k_cap;
+    uint32_t               out_hsz[4][Q4_DSP_MAX_WORKERS];
+} qsa_idx_bf16_q4_job_t;
+
+static void qsa_idx_bf16_q4_worker(void *arg, uint32_t wid, uint32_t nw) {
+    qsa_idx_bf16_q4_job_t *j = (qsa_idx_bf16_q4_job_t *)arg;
+    const uint32_t bpw = (((j->n_bid + nw - 1u) / nw) + 3u) & ~3u;
+    const uint32_t b0  = wid * bpw;
+    if (b0 >= j->n_bid) {
+        for (uint32_t q = 0u; q < 4u; q++) j->out_hsz[q][wid] = 0u;
+        return;
+    }
+    const uint32_t b1 = (b0 + bpw < j->n_bid) ? (b0 + bpw) : j->n_bid;
+
+    /* Per-worker 48 KiB scratch: 4 x wheap[516] (16.5 KiB = 4128 f32) + sc4[4][64] (1 KiB). */
+    float *wbase = j->ctx->worker_dq + (size_t)wid * 12288u;
+    qsa_bscore_t *wheaps[4];
+    for (uint32_t q = 0u; q < 4u; q++) wheaps[q] = (qsa_bscore_t *)(wbase + (size_t)q * 1056u);
+    float *sc4 = wbase + 4224u;
+    uint32_t whsz[4] = { 0u, 0u, 0u, 0u };
+
+    for (uint32_t b = b0; b < b1; b += 64u) {
+        uint32_t nb = (b + 64u <= b1) ? 64u : (b1 - b);
+#ifdef __hexagon__
+        if (b + 64u < b1) {
+            uint32_t pnb = (b + 128u <= b1) ? 64u : (b1 - (b + 64u));
+            q4_dma_l2fetch_1d(j->kb_bf16 + (size_t)(b + 64u) * Q4_QSA_IDX_DIM,
+                              pnb * Q4_QSA_IDX_DIM * (uint32_t)sizeof(uint16_t));
+        }
+        q4_hvx_qsa_idx_score_4h_q4_bf16_v81(j->qi4, j->kb_bf16 + (size_t)b * Q4_QSA_IDX_DIM,
+                                            nb, sc4, 64u);
+#else
+        for (uint32_t q = 0u; q < 4u; q++) {
+            qsa_idx_score_4h_bf16_scalar(j->qi4 + (size_t)q * 512u,
+                                         j->kb_bf16 + (size_t)b * Q4_QSA_IDX_DIM,
+                                         nb, sc4 + (size_t)q * 64u);
+        }
+#endif
+        for (uint32_t q = 0u; q < 4u; q++) {
+            const float *scq = sc4 + (size_t)q * 64u;
+            for (uint32_t i = 0u; i < nb; i++) {
+                qsa_bscore_t cand = { scq[i], b + i };
+                qsa_heap_push_or_replace(wheaps[q], &whsz[q], j->k_cap, cand);
+            }
+        }
+    }
+    for (uint32_t q = 0u; q < 4u; q++) j->out_hsz[q][wid] = whsz[q];
+}
+
+/* Lazy sync if external prefix-cache populated FP32 ix_pooled without qsa_idx_append. */
+static __attribute__((noinline)) int qsa_idx_ready_bf16(q4_qsa_idx_state_t *ix, uint32_t n_bid) {
+    if (ix->ix_pooled_bf16 && ix->ix_bf16_cap_blocks >= n_bid + 1u) return 1;
+    if (!ix->ix_pooled) return 0;
+    if (qsa_idx_ensure_cap(ix, n_bid + 2u) != Q4_OK) return 0;
+    if (!ix->ix_pooled_bf16 || ix->ix_bf16_cap_blocks < n_bid + 1u) return 0;
+    for (uint32_t b = 0u; b < n_bid; b++) {
+        qsa_f32_to_bf16_128(ix->ix_pooled_bf16 + (size_t)b * Q4_QSA_IDX_DIM,
+                            ix->ix_pooled + (size_t)b * Q4_QSA_IDX_DIM);
+    }
+    qsa_f32_to_bf16_128(ix->ix_dead_bf16, ix->ix_dead);
+    return 1;
+}
+
+/* Single-query fast BF16 (8T parallel for n_bid >= 256, 1T HVX below) + 512-blk sort. */
+static __attribute__((noinline)) uint32_t qsa_idx_select_bf16_single(
+    const q4_engine_ctx_t *ctx, q4_qsa_idx_state_t *ix, const float *qi,
+    uint32_t n_bid, uint32_t tail, uint32_t width,
+    qsa_bscore_t *heap_buf, float *sc_chunk, uint32_t *sel_buf) {
+    uint32_t n_blks = n_bid + (tail ? 1u : 0u);
+    uint32_t k_cap = ((width + 3u) >> 2) + 1u;
+    if (k_cap > 516u) k_cap = 516u;
+    if (k_cap > n_blks) k_cap = n_blks;
+    uint32_t hsz = 0u;
+
+    const int use_bf16 = qsa_idx_ready_bf16(ix, n_bid);
+    const uint32_t nw  = q4_session_n_workers(ctx->sess);
+    if (use_bf16 && n_bid >= 256u && nw >= 2u && ctx->worker_dq != NULL) {
+        qsa_idx_bf16_job_t job;
+        job.ctx     = ctx;
+        job.qi      = qi;
+        job.kb_bf16 = ix->ix_pooled_bf16;
+        job.n_bid   = n_bid;
+        job.k_cap   = k_cap;
+        q4_pool_dispatch(ctx->sess, qsa_idx_bf16_worker, &job);
+        for (uint32_t w = 0u; w < nw; w++) {
+            const qsa_bscore_t *wheap = (const qsa_bscore_t *)(ctx->worker_dq + (size_t)w * 12288u);
+            uint32_t wh = job.out_hsz[w];
+            for (uint32_t i = 0u; i < wh; i++) {
+                qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, wheap[i]);
+            }
+        }
+    } else if (use_bf16 && n_bid > 0u) {
+        for (uint32_t b0 = 0u; b0 < n_bid; b0 += 64u) {
+            uint32_t nb = (b0 + 64u <= n_bid) ? 64u : (n_bid - b0);
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_bf16_v81(qi, ix->ix_pooled_bf16 + (size_t)b0 * Q4_QSA_IDX_DIM,
+                                             nb, sc_chunk);
+#else
+            qsa_idx_score_4h_bf16_scalar(qi, ix->ix_pooled_bf16 + (size_t)b0 * Q4_QSA_IDX_DIM,
+                                         nb, sc_chunk);
+#endif
+            for (uint32_t i = 0u; i < nb; i++) {
+                qsa_bscore_t cand = { sc_chunk[i], b0 + i };
+                qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
+            }
+        }
+    } else if (n_bid > 0u && ix->ix_pooled) {
+        for (uint32_t b0 = 0u; b0 < n_bid; b0 += 64u) {
+            uint32_t nb = (b0 + 64u <= n_bid) ? 64u : (n_bid - b0);
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_f32_v81(qi, ix->ix_pooled + (size_t)b0 * Q4_QSA_IDX_DIM,
+                                            nb, sc_chunk);
+#else
+            for (uint32_t i = 0u; i < nb; i++) {
+                const float *kb = ix->ix_pooled + (size_t)(b0 + i) * Q4_QSA_IDX_DIM;
+                float sc = 0.0f;
+                for (uint32_t ih = 0u; ih < 4u; ih++) {
+                    float d = 0.0f;
+                    for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) d += qi[ih * 128u + k] * kb[k];
+                    if (isfinite(d) && d > 0.0f) sc += d;
+                }
+                sc_chunk[i] = sc;
+            }
+#endif
+            for (uint32_t i = 0u; i < nb; i++) {
+                qsa_bscore_t cand = { sc_chunk[i], b0 + i };
+                qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
+            }
+        }
+    }
+    if (tail != 0u) {
+        float sc_dead = 0.0f;
+        if (use_bf16) {
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_bf16_v81(qi, ix->ix_dead_bf16, 1u, &sc_dead);
+#else
+            qsa_idx_score_4h_bf16_scalar(qi, ix->ix_dead_bf16, 1u, &sc_dead);
+#endif
+        } else {
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_f32_v81(qi, ix->ix_dead, 1u, &sc_dead);
+#else
+            for (uint32_t ih = 0u; ih < 4u; ih++) {
+                float d = 0.0f;
+                for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) d += qi[ih * 128u + k] * ix->ix_dead[k];
+                if (isfinite(d) && d > 0.0f) sc_dead += d;
+            }
+#endif
+        }
+        qsa_bscore_t cand = { sc_dead + 1e9f, n_bid };
+        qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
+    }
+    return qsa_idx_finalize_sel_512(heap_buf, hsz, n_bid, tail, width, sel_buf);
+}
+
+static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
+                                   const float *q_heads, const float *q_full,
+                                   const float *v_center, const uint32_t *sel_ids,
+                                   uint32_t n_sel, float scale, float *gated_out);
+
+/* 4-query lockstep sparse prefill helper (6 register args r0..r5 -> 0 stack args in caller!):
+ * scores [0..n_bid_shared) ONCE in 8T parallel BF16 and finishes each of the 4 queries causally. */
+static __attribute__((noinline)) int qsa_idx_prefill_q4_group(
+    q4_engine_ctx_t *ctx, uint32_t layer_id_bk, uint32_t pos_start,
+    uint32_t t0, const int32_t *pos_3d, q4_prof_t *prof) {
+    const uint32_t layer_id = layer_id_bk & 0xFFFFu;
+    const uint32_t batch_k  = layer_id_bk >> 16;
+    const uint32_t slot     = (uint32_t)ctx->qsa_slot[layer_id];
+    q4_qsa_idx_state_t *ix  = &ctx->qsa_idx[slot];
+    const float eps         = ctx->rm_hdr ? ctx->rm_hdr->rms_norm_eps : 1e-6f;
+    const float scale       = (ctx->rm_hdr && ctx->rm_hdr->qsa_attn_scale > 0.0f)
+                            ? ctx->rm_hdr->qsa_attn_scale : 0.0625f;
+    const uint32_t budget   = (ctx->rm_hdr && ctx->rm_hdr->qsa_top_k_tokens > 0u)
+                            ? ctx->rm_hdr->qsa_top_k_tokens : Q4_QSA_TOP_K_TOKENS;
+    const int is_mr         = (pos_3d != NULL);
+    const int iqnp1         = qsa_norm_p1(ctx, &ctx->layer_t[layer_id][Q4_TID_INDEXER_Q_NORM]);
+    const int iknp1         = qsa_norm_p1(ctx, &ctx->layer_t[layer_id][Q4_TID_INDEXER_K_NORM]);
+
+    float *qsa_scr          = ctx->buf_hc_u; /* >= 4 * 8192 f32 = 128 KiB (since batch_k >= 4!) */
+    const float *iqnw       = qsa_scr +  512u;
+    const float *iknw       = qsa_scr +  640u;
+    const float *v_center   = ctx->layer_t[layer_id][Q4_TID_KV_V_CENTER].data
+                            ? (qsa_scr + 768u) : NULL;
+    float *rope_c           = qsa_scr + 1856u;
+    float *rope_s           = qsa_scr + 1888u;
+    float *qi4_buf          = qsa_scr + 1920u; /* [4*512] */
+    float *mbase            = qsa_scr + 3968u; /* [4*1032] = 4 merged heaps */
+    qsa_bscore_t *heap_buf  = (qsa_bscore_t *)(qsa_scr + 8192u);  /* [516] */
+    uint32_t     *sel_buf   = (uint32_t     *)(qsa_scr + 9248u);  /* [2052] */
+
+    const float *q_full     = ctx->buf_qkvz;
+    const float *q_heads    = ctx->buf_tmp_b;
+    float       *gated_all  = ctx->buf_tmp_c;
+    const float *iq_raw     = ctx->buf_tmp_a + (size_t)batch_k * 1024u;
+    const float *ik_raw     = ctx->buf_tmp_a + (size_t)batch_k * 1536u;
+
+    uint64_t ic0 = q4_read_pcycles();
+    const uint32_t n_bid_shared = (pos_start + t0) >> 2;
+    if (!qsa_idx_ready_bf16(ix, n_bid_shared)) return Q4_ERR_INTERNAL;
+
+    /* Prepare qi4[0..3][4][128] (2 KiB, 128B-aligned in ctx->buf_hc_u) */
+    for (uint32_t q = 0u; q < 4u; q++) {
+        uint32_t t = t0 + q;
+        uint32_t pos = pos_start + t;
+        int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
+        int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
+        int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
+        float *qiq = qi4_buf + (size_t)q * 512u;
+        const float *iq_t = iq_raw + (size_t)t * 512u;
+        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr,
+                                rope_c, rope_s, 0);
+        for (uint32_t ih = 0u; ih < 4u; ih++) {
+            q4_rms_norm_f32(qiq + (size_t)ih * Q4_QSA_IDX_DIM,
+                            iq_t + (size_t)ih * Q4_QSA_IDX_DIM,
+                            iqnw, Q4_QSA_IDX_DIM, eps, iqnp1, 1);
+        }
+        q4_rope_neox_apply_f32(qiq, 4u, Q4_QSA_IDX_DIM, Q4_QSA_ROTARY_DIM, rope_c, rope_s, 0);
+    }
+
+    /* Single 8T parallel BF16 pass over [0 .. n_bid_shared) for all 4 queries! */
+    uint32_t k_cap_max = ((budget + 7u) >> 2) + 1u;
+    if (k_cap_max > 516u) k_cap_max = 516u;
+    qsa_idx_bf16_q4_job_t q4j;
+    q4j.ctx     = ctx;
+    q4j.qi4     = qi4_buf;
+    q4j.kb_bf16 = ix->ix_pooled_bf16;
+    q4j.n_bid   = n_bid_shared;
+    q4j.k_cap   = k_cap_max;
+    q4_pool_dispatch(ctx->sess, qsa_idx_bf16_q4_worker, &q4j);
+    const uint32_t nw = q4_session_n_workers(ctx->sess);
+    if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
+
+    uint32_t base_hsz[4] = { 0u, 0u, 0u, 0u };
+    qsa_bscore_t *mheaps[4];
+    for (uint32_t q = 0u; q < 4u; q++) {
+        mheaps[q] = (qsa_bscore_t *)(mbase + (size_t)q * 1032u);
+        uint32_t pos = pos_start + t0 + q;
+        uint32_t n_kv = pos + 1u;
+        uint32_t width = budget + (n_kv & 3u);
+        if (width > n_kv) width = n_kv;
+        if (width > 2052u) width = 2052u;
+        uint32_t k_cap = ((width + 3u) >> 2) + 1u;
+        if (k_cap > 516u) k_cap = 516u;
+        for (uint32_t w = 0u; w < nw; w++) {
+            const qsa_bscore_t *wheap = (const qsa_bscore_t *)(ctx->worker_dq + (size_t)w * 12288u
+                                                               + (size_t)q * 1056u);
+            uint32_t wh = q4j.out_hsz[q][w];
+            for (uint32_t i = 0u; i < wh; i++) {
+                qsa_heap_push_or_replace(mheaps[q], &base_hsz[q], k_cap, wheap[i]);
+            }
+        }
+    }
+
+    /* Now finish each token t = t0..t0+3 causally: append key, score <= 2 new blocks + tail, attn! */
+    for (uint32_t q = 0u; q < 4u; q++) {
+        uint32_t t     = t0 + q;
+        uint32_t pos   = pos_start + t;
+        uint32_t n_kv  = pos + 1u;
+        uint32_t width = budget + (n_kv & 3u);
+        if (width > n_kv) width = n_kv;
+        if (width > 2052u) width = 2052u;
+        int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
+        int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
+        int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
+
+        uint64_t ic1 = q4_read_pcycles();
+        int rc = qsa_idx_append(ix, pos, ik_raw + (size_t)t * Q4_QSA_IDX_DIM,
+                                iknw, eps, iknp1, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
+        if (rc != Q4_OK) return rc;
+
+        uint32_t n_bid = n_kv >> 2;
+        uint32_t tail  = n_kv & 3u;
+        uint32_t n_blks = n_bid + (tail ? 1u : 0u);
+        uint32_t k_cap = ((width + 3u) >> 2) + 1u;
+        if (k_cap > 516u) k_cap = 516u;
+        if (k_cap > n_blks) k_cap = n_blks;
+
+        uint32_t hsz = base_hsz[q];
+        memcpy(heap_buf, mheaps[q], (size_t)hsz * sizeof(qsa_bscore_t));
+        const float *qiq = qi4_buf + (size_t)q * 512u;
+        for (uint32_t b = n_bid_shared; b < n_bid; b++) {
+            float sc_b = 0.0f;
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_bf16_v81(qiq, ix->ix_pooled_bf16 + (size_t)b * Q4_QSA_IDX_DIM, 1u, &sc_b);
+#else
+            qsa_idx_score_4h_bf16_scalar(qiq, ix->ix_pooled_bf16 + (size_t)b * Q4_QSA_IDX_DIM, 1u, &sc_b);
+#endif
+            qsa_bscore_t cand = { sc_b, b };
+            qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
+        }
+        if (tail != 0u) {
+            float sc_dead = 0.0f;
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_bf16_v81(qiq, ix->ix_dead_bf16, 1u, &sc_dead);
+#else
+            qsa_idx_score_4h_bf16_scalar(qiq, ix->ix_dead_bf16, 1u, &sc_dead);
+#endif
+            qsa_bscore_t cand = { sc_dead + 1e9f, n_bid };
+            qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
+        }
+        uint32_t n_sel = qsa_idx_finalize_sel_512(heap_buf, hsz, n_bid, tail, width, sel_buf);
+        if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic1;
+
+        uint64_t ac0 = q4_read_pcycles();
+        qsa_attn_dispatch_fast(ctx, slot,
+                               q_heads + (size_t)t * 4096u,
+                               q_full  + (size_t)t * 8192u,
+                               v_center, (n_sel > 0u) ? sel_buf : NULL, n_sel, scale,
+                               gated_all + (size_t)t * 4096u);
+        if (prof) prof->qsa_attn_pcycles += q4_read_pcycles() - ac0;
+    }
+    return Q4_OK;
+}
+
 /* =========================================================================
  * Parallel 16-Head Sparse Flash Online Softmax Worker
  * ========================================================================= */
@@ -478,9 +1019,14 @@ static void qsa_gqa8_scan_slice(const q4_engine_ctx_t *ctx, uint32_t slot, uint3
     for (uint32_t m = m0; m < m1; m++) {
         uint32_t cell = sel_ids ? sel_ids[m] : m;
 #ifdef __hexagon__
-        if (m + 4u < m1) {
-            uint32_t pcell = sel_ids ? sel_ids[m + 4u] : (m + 4u);
-            qsa_kv_prefetch_head(ctx, slot, pcell, kh);
+        if (sel_ids) {
+            if (((m - m0) & 3u) == 0u && m + 7u < m1 && sel_ids[m + 7u] == sel_ids[m + 4u] + 3u) {
+                qsa_kv_prefetch_blk4(ctx, slot, sel_ids[m + 4u]);
+            } else if (m + 4u < m1 && (sel_ids[m + 4u] & 3u) != 0u) {
+                qsa_kv_prefetch_head(ctx, slot, sel_ids[m + 4u], kh);
+            }
+        } else if (m + 4u < m1) {
+            qsa_kv_prefetch_head(ctx, slot, m + 4u, kh);
         }
 #endif
         qsa_kv_load_head(ctx, slot, cell, kh, v_center, k_tmp, v_tmp, 0);
@@ -621,6 +1167,618 @@ static void qsa_attn_batch_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+/* =========================================================================
+ * Arm 22a (#431): 8-Query Union-Block Sparse QSA + 8-Query Tiled Dense Causal
+ * Prefill (catonooka/nefon PR #9; 100% lossless via per-cell 8-bit query masks).
+ * Streams & K8V4-dequantizes each R=4 KV block ONCE into L1D for up to 8 queries!
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t blk_id; /* R=4 block index (cells 4*blk_id .. 4*blk_id + 3) */
+    uint32_t mask4;  /* byte c (0..3) = 8-bit query mask for cell 4*blk_id + c */
+} qsa_ublk_t;
+
+/* Per-worker 128B-aligned union-8 accumulator slice (77,824 B = mult of 128 B). */
+typedef struct {
+    float acc[8][8][256]; /* [q=0..7][h=0..7][256] = 65,536 B */
+    float ml[8][128];     /* [q=0..7][128] (512 B/q) = 4,096 B */
+    float k4[4][256];     /* 4,096 B */
+    float v4[4][256];     /* 4,096 B */
+} qsa_u8_wslot_t;
+
+typedef struct {
+    qsa_u8_wslot_t w[Q4_DSP_MAX_WORKERS];               /* 622,592 B (128B aligned) */
+    float          qi8[8][512];                         /*  16,384 B (128B aligned) */
+    float          sc4[Q4_DSP_MAX_WORKERS][4][64];      /*   8,192 B (128B aligned) */
+    qsa_bscore_t   mheaps[8][516];                      /*  33,024 B */
+    qsa_bscore_t   wheaps[Q4_DSP_MAX_WORKERS][8][516];  /* 264,192 B */
+    uint32_t       sel_ids[8][2052];                    /*  65,664 B */
+    qsa_ublk_t     ublks[4128];                         /*  33,024 B (max 8 * 516) */
+    qsa_bscore_t   tmp_heap[516];                       /*   4,128 B */
+} qsa_u8_ws_t;
+
+static __attribute__((noinline)) qsa_u8_ws_t *qsa_ensure_u8_ws(q4_engine_ctx_t *ctx) {
+    if (ctx->qsa_u8_buf && ctx->qsa_u8_buf_bytes >= sizeof(qsa_u8_ws_t)) {
+        return (qsa_u8_ws_t *)ctx->qsa_u8_buf;
+    }
+    free(ctx->qsa_u8_buf);
+    ctx->qsa_u8_buf = qsa_alloc_128(sizeof(qsa_u8_ws_t));
+    ctx->qsa_u8_buf_bytes = ctx->qsa_u8_buf ? sizeof(qsa_u8_ws_t) : 0u;
+    return (qsa_u8_ws_t *)ctx->qsa_u8_buf;
+}
+
+static inline void qsa_gqa8_blk4_step(const float *q_8x256, const float (*k4)[256],
+                                      const float (*v4)[256], float scale,
+                                      uint32_t cmask_4bit, float *ml_buf, float *acc_8x256) {
+    if (cmask_4bit == 0u) return;
+#ifdef __hexagon__
+    if ((((uintptr_t)q_8x256 | (uintptr_t)acc_8x256 | (uintptr_t)ml_buf) & 127u) == 0u) {
+        q4_hvx_qsa_gqa8_blk4_step_f32_v81(q_8x256, &k4[0][0], &v4[0][0], scale,
+                                          cmask_4bit, ml_buf, acc_8x256);
+        return;
+    }
+#endif
+    for (uint32_t c = 0u; c < 4u; c++) {
+        if ((cmask_4bit & (1u << c)) == 0u) continue;
+        const float *kc = k4[c];
+        const float *vc = v4[c];
+        for (uint32_t h = 0u; h < 8u; h++) {
+            const float *qh = q_8x256 + (size_t)h * 256u;
+            float dot = 0.0f;
+            for (uint32_t d = 0u; d < 256u; d++) dot += qh[d] * kc[d];
+            float s = dot * scale;
+            if (isnan(s)) continue;
+            float *ac = acc_8x256 + (size_t)h * 256u;
+            float mm = ml_buf[h];
+            if (s > mm) {
+                float e_prev = (mm == -FLT_MAX) ? 0.0f : expf(mm - s);
+                ml_buf[8u + h] = ml_buf[8u + h] * e_prev + 1.0f;
+                for (uint32_t d = 0u; d < 256u; d++) ac[d] = ac[d] * e_prev + vc[d];
+                ml_buf[h] = s;
+            } else if (mm != -FLT_MAX) {
+                float p = expf(s - mm);
+                ml_buf[8u + h] += p;
+                for (uint32_t d = 0u; d < 256u; d++) ac[d] += p * vc[d];
+            }
+        }
+    }
+}
+
+static inline void qsa_u8_wslot_reset(qsa_u8_wslot_t *ws, uint32_t q_cnt) {
+    memset(ws->acc, 0, (size_t)q_cnt * 8u * 256u * sizeof(float));
+    memset(ws->ml,  0, (size_t)q_cnt * 128u * sizeof(float));
+    memset(ws->k4,  0, sizeof(ws->k4));
+    memset(ws->v4,  0, sizeof(ws->v4));
+    for (uint32_t q = 0u; q < q_cnt; q++) {
+        for (uint32_t h = 0u; h < 8u; h++) {
+            ws->ml[q][h]      = -FLT_MAX;
+            ws->ml[q][8u + h] = 0.0f;
+        }
+    }
+}
+
+/* Split-K union-block attention worker: handles BOTH sparse ublks[] AND dense causal
+ * (ublks == NULL, dense_pos_start + t0 + q causal mask), for ANY nw >= 1! */
+typedef struct {
+    const q4_engine_ctx_t *ctx;
+    qsa_u8_ws_t           *ws;
+    const float           *q_heads_t0;  /* &q_heads[t0 * 4096] */
+    const float           *v_center;
+    const qsa_ublk_t      *ublks;       /* NULL => dense causal [0..n_blks) */
+    uint32_t               slot;
+    uint32_t               q_cnt;       /* 1..8 */
+    uint32_t               n_blks;      /* number of union blocks or dense blocks */
+    uint32_t               dense_pos0;  /* pos_start + t0 (used when ublks == NULL) */
+    uint32_t               nw_per_kh;   /* 1..4 */
+    float                  scale;
+} qsa_u8_splitk_job_t;
+
+static void qsa_u8_splitk_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const qsa_u8_splitk_job_t *j = (const qsa_u8_splitk_job_t *)arg;
+    const uint32_t active = 2u * j->nw_per_kh;
+    for (uint32_t task = wid; task < active; task += nw) {
+        const uint32_t kh  = task / j->nw_per_kh;
+        const uint32_t sub = task % j->nw_per_kh;
+        const uint32_t per = (j->n_blks + j->nw_per_kh - 1u) / j->nw_per_kh;
+        const uint32_t u0  = sub * per;
+        const uint32_t u1  = (u0 < j->n_blks)
+                           ? ((u0 + per < j->n_blks) ? (u0 + per) : j->n_blks)
+                           : u0;
+        qsa_u8_wslot_t *sl = &j->ws->w[task];
+        qsa_u8_wslot_reset(sl, j->q_cnt);
+        if (u0 >= u1) continue;
+
+        if (j->ublks) {
+            for (uint32_t u = u0; u < u1; u++) {
+#ifdef __hexagon__
+                if (u + 2u < u1) {
+                    qsa_kv_prefetch_blk4(j->ctx, j->slot, j->ublks[u + 2u].blk_id * 4u);
+                }
+#endif
+                const uint32_t blk_id = j->ublks[u].blk_id;
+                const uint32_t mask4  = j->ublks[u].mask4;
+                const uint32_t m0 = (mask4      ) & 0xFFu;
+                const uint32_t m1 = (mask4 >>  8) & 0xFFu;
+                const uint32_t m2 = (mask4 >> 16) & 0xFFu;
+                const uint32_t m3 = (mask4 >> 24) & 0xFFu;
+                const uint32_t c_union = (m0 ? 1u : 0u) | (m1 ? 2u : 0u)
+                                       | (m2 ? 4u : 0u) | (m3 ? 8u : 0u);
+                const uint32_t cell0 = blk_id * 4u;
+                for (uint32_t c = 0u; c < 4u; c++) {
+                    if (c_union & (1u << c)) {
+                        qsa_kv_load_head(j->ctx, j->slot, cell0 + c, kh, j->v_center,
+                                         sl->k4[c], sl->v4[c], 0);
+                    }
+                }
+                for (uint32_t q = 0u; q < j->q_cnt; q++) {
+                    uint32_t cmask = ((m0 >> q) & 1u)
+                                   | (((m1 >> q) & 1u) << 1)
+                                   | (((m2 >> q) & 1u) << 2)
+                                   | (((m3 >> q) & 1u) << 3);
+                    if (cmask == 0u) continue;
+                    const float *qh = j->q_heads_t0 + (size_t)q * 4096u + (size_t)kh * 2048u;
+                    qsa_gqa8_blk4_step(qh, sl->k4, sl->v4, j->scale, cmask,
+                                       sl->ml[q], &sl->acc[q][0][0]);
+                }
+            }
+        } else {
+            const uint32_t max_n_kv = j->dense_pos0 + j->q_cnt;
+            for (uint32_t b = u0; b < u1; b++) {
+#ifdef __hexagon__
+                if (b + 2u < u1) {
+                    qsa_kv_prefetch_blk4(j->ctx, j->slot, (b + 2u) * 4u);
+                }
+#endif
+                const uint32_t cell0 = b * 4u;
+                uint32_t c_union = (cell0 + 4u <= max_n_kv)
+                                 ? 0xFu : ((1u << (max_n_kv - cell0)) - 1u);
+                for (uint32_t c = 0u; c < 4u; c++) {
+                    if (c_union & (1u << c)) {
+                        qsa_kv_load_head(j->ctx, j->slot, cell0 + c, kh, j->v_center,
+                                         sl->k4[c], sl->v4[c], 0);
+                    }
+                }
+                for (uint32_t q = 0u; q < j->q_cnt; q++) {
+                    uint32_t n_kv_q = j->dense_pos0 + q + 1u;
+                    if (cell0 >= n_kv_q) continue;
+                    uint32_t cmask = (cell0 + 4u <= n_kv_q)
+                                   ? 0xFu : ((1u << (n_kv_q - cell0)) - 1u);
+                    const float *qh = j->q_heads_t0 + (size_t)q * 4096u + (size_t)kh * 2048u;
+                    qsa_gqa8_blk4_step(qh, sl->k4, sl->v4, j->scale, cmask,
+                                       sl->ml[q], &sl->acc[q][0][0]);
+                }
+            }
+        }
+    }
+}
+
+/* Exact associative merge + sigmoid output gate across nw_per_kh split-K chunks for q_cnt queries. */
+static __attribute__((noinline)) void qsa_u8_merge_and_gate(
+    const qsa_u8_ws_t *ws, const float *q_full_t0, float *gated_t0,
+    uint32_t q_cnt, uint32_t nw_per_kh) {
+    float merged[256] __attribute__((aligned(128)));
+    for (uint32_t q = 0u; q < q_cnt; q++) {
+        const float *qfq = q_full_t0 + (size_t)q * 8192u;
+        float       *goq = gated_t0  + (size_t)q * 4096u;
+        for (uint32_t kh = 0u; kh < 2u; kh++) {
+            for (uint32_t h = 0u; h < 8u; h++) {
+                const uint32_t gh_idx = kh * 8u + h;
+                const float *gh = qfq + (size_t)gh_idx * 512u + 256u;
+                float *dst      = goq + (size_t)gh_idx * 256u;
+                if (nw_per_kh == 1u) {
+                    const qsa_u8_wslot_t *sl = &ws->w[kh];
+                    float ls = sl->ml[q][8u + h];
+                    float inv_l = (ls > 0.0f && isfinite(ls)) ? (1.0f / ls) : 0.0f;
+                    if (inv_l == 0.0f) {
+                        memset(dst, 0, 256u * sizeof(float));
+                    } else {
+                        qsa_apply_gate_256(dst, sl->acc[q][h], gh, inv_l);
+                    }
+                    continue;
+                }
+                float gm = -FLT_MAX;
+                for (uint32_t sub = 0u; sub < nw_per_kh; sub++) {
+                    const qsa_u8_wslot_t *sl = &ws->w[kh * nw_per_kh + sub];
+                    float mm = sl->ml[q][h];
+                    float ls = sl->ml[q][8u + h];
+                    if (ls > 0.0f && mm > gm) gm = mm;
+                }
+                if (gm == -FLT_MAX) {
+                    memset(dst, 0, 256u * sizeof(float));
+                    continue;
+                }
+                float gl = 0.0f;
+                memset(merged, 0, sizeof(merged));
+                for (uint32_t sub = 0u; sub < nw_per_kh; sub++) {
+                    const qsa_u8_wslot_t *sl = &ws->w[kh * nw_per_kh + sub];
+                    float mm = sl->ml[q][h];
+                    float ls = sl->ml[q][8u + h];
+                    if (ls <= 0.0f || mm == -FLT_MAX) continue;
+                    float w = (mm == gm) ? 1.0f : expf(mm - gm);
+                    gl += ls * w;
+#ifdef __hexagon__
+                    q4_hvx_vec_axpy_f32_v81(merged, sl->acc[q][h], w, 256u);
+#else
+                    for (uint32_t d = 0u; d < 256u; d++) merged[d] += w * sl->acc[q][h][d];
+#endif
+                }
+                float inv_l = (gl > 0.0f && isfinite(gl)) ? (1.0f / gl) : 0.0f;
+                if (inv_l == 0.0f) {
+                    memset(dst, 0, 256u * sizeof(float));
+                } else {
+                    qsa_apply_gate_256(dst, merged, gh, inv_l);
+                }
+            }
+        }
+    }
+}
+
+/* Direct (tile, kh) 8-query tiled dense causal prefill worker (when n_tiles*2 >= nw, 0 merge!). */
+typedef struct {
+    const q4_engine_ctx_t *ctx;
+    qsa_u8_ws_t           *ws;
+    const float           *q_heads;
+    const float           *q_full;
+    const float           *v_center;
+    float                 *gated_all;
+    uint32_t               slot;
+    uint32_t               pos_start;
+    uint32_t               batch_k;
+    float                  scale;
+} qsa_u8_dense_tile_job_t;
+
+static void qsa_u8_dense_tile_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const qsa_u8_dense_tile_job_t *j = (const qsa_u8_dense_tile_job_t *)arg;
+    const uint32_t n_tiles = (j->batch_k + 7u) >> 3;
+    const uint32_t total   = n_tiles * 2u;
+    qsa_u8_wslot_t *sl     = &j->ws->w[wid];
+
+    for (uint32_t task = wid; task < total; task += nw) {
+        const uint32_t tile  = task >> 1;
+        const uint32_t kh    = task & 1u;
+        const uint32_t t0    = tile * 8u;
+        const uint32_t q_cnt = (t0 + 8u <= j->batch_k) ? 8u : (j->batch_k - t0);
+        const uint32_t pos0  = j->pos_start + t0;
+        const uint32_t max_n_kv = pos0 + q_cnt;
+        const uint32_t n_blks   = (max_n_kv + 3u) >> 2;
+
+        qsa_u8_wslot_reset(sl, q_cnt);
+        for (uint32_t b = 0u; b < n_blks; b++) {
+#ifdef __hexagon__
+            if (b + 2u < n_blks) {
+                qsa_kv_prefetch_blk4(j->ctx, j->slot, (b + 2u) * 4u);
+            }
+#endif
+            const uint32_t cell0 = b * 4u;
+            uint32_t c_union = (cell0 + 4u <= max_n_kv)
+                             ? 0xFu : ((1u << (max_n_kv - cell0)) - 1u);
+            for (uint32_t c = 0u; c < 4u; c++) {
+                if (c_union & (1u << c)) {
+                    qsa_kv_load_head(j->ctx, j->slot, cell0 + c, kh, j->v_center,
+                                     sl->k4[c], sl->v4[c], 0);
+                }
+            }
+            for (uint32_t q = 0u; q < q_cnt; q++) {
+                uint32_t n_kv_q = pos0 + q + 1u;
+                if (cell0 >= n_kv_q) continue;
+                uint32_t cmask = (cell0 + 4u <= n_kv_q)
+                               ? 0xFu : ((1u << (n_kv_q - cell0)) - 1u);
+                const float *qh = j->q_heads + (size_t)(t0 + q) * 4096u + (size_t)kh * 2048u;
+                qsa_gqa8_blk4_step(qh, sl->k4, sl->v4, j->scale, cmask,
+                                   sl->ml[q], &sl->acc[q][0][0]);
+            }
+        }
+        for (uint32_t q = 0u; q < q_cnt; q++) {
+            const float *qft = j->q_full    + (size_t)(t0 + q) * 8192u + (size_t)kh * 8u * 512u;
+            float       *got = j->gated_all + (size_t)(t0 + q) * 4096u + (size_t)kh * 2048u;
+            for (uint32_t h = 0u; h < 8u; h++) {
+                float ls = sl->ml[q][8u + h];
+                float inv_l = (ls > 0.0f && isfinite(ls)) ? (1.0f / ls) : 0.0f;
+                float *dst = got + (size_t)h * 256u;
+                if (inv_l == 0.0f) {
+                    memset(dst, 0, 256u * sizeof(float));
+                } else {
+                    const float *gh = qft + (size_t)h * 512u + 256u;
+                    qsa_apply_gate_256(dst, sl->acc[q][h], gh, inv_l);
+                }
+            }
+        }
+    }
+}
+
+/* 5 register args (r0..r4) -> 0 stack args in q4_qsa_layer_forward! */
+static __attribute__((noinline)) int qsa_attn_batch_union8_run(
+    q4_engine_ctx_t *ctx, uint32_t slot_bk, uint32_t pos_start,
+    float scale, const float *v_center) {
+    qsa_u8_ws_t *ws = qsa_ensure_u8_ws(ctx);
+    if (!ws) return Q4_ERR_INTERNAL;
+    const uint32_t slot    = slot_bk & 0xFFFFu;
+    const uint32_t batch_k = slot_bk >> 16;
+    const uint32_t nw      = q4_session_n_workers(ctx->sess);
+    const uint32_t n_tiles = (batch_k + 7u) >> 3;
+
+    if (n_tiles * 2u >= nw) {
+        qsa_u8_dense_tile_job_t dj;
+        dj.ctx       = ctx;
+        dj.ws        = ws;
+        dj.q_heads   = ctx->buf_tmp_b;
+        dj.q_full    = ctx->buf_qkvz;
+        dj.v_center  = v_center;
+        dj.gated_all = ctx->buf_tmp_c;
+        dj.slot      = slot;
+        dj.pos_start = pos_start;
+        dj.batch_k   = batch_k;
+        dj.scale     = scale;
+        q4_pool_dispatch(ctx->sess, qsa_u8_dense_tile_worker, &dj);
+        return Q4_OK;
+    }
+    /* Small batch_k (8..24 on 8T): split-K across all 8 workers per 8-query tile! */
+    for (uint32_t tile = 0u; tile < n_tiles; tile++) {
+        const uint32_t t0       = tile * 8u;
+        const uint32_t q_cnt    = (t0 + 8u <= batch_k) ? 8u : (batch_k - t0);
+        const uint32_t pos0     = pos_start + t0;
+        const uint32_t n_blks   = (pos0 + q_cnt + 3u) >> 2;
+        uint32_t nw_per_kh = (nw >= 4u && n_blks >= 8u) ? (nw >> 1) : 1u;
+        if (nw_per_kh > 4u) nw_per_kh = 4u;
+
+        qsa_u8_splitk_job_t sj;
+        sj.ctx        = ctx;
+        sj.ws         = ws;
+        sj.q_heads_t0 = ctx->buf_tmp_b + (size_t)t0 * 4096u;
+        sj.v_center   = v_center;
+        sj.ublks      = NULL;
+        sj.slot       = slot;
+        sj.q_cnt      = q_cnt;
+        sj.n_blks     = n_blks;
+        sj.dense_pos0 = pos0;
+        sj.nw_per_kh  = nw_per_kh;
+        sj.scale      = scale;
+        q4_pool_dispatch(ctx->sess, qsa_u8_splitk_worker, &sj);
+        qsa_u8_merge_and_gate(ws,
+                              ctx->buf_qkvz  + (size_t)t0 * 8192u,
+                              ctx->buf_tmp_c + (size_t)t0 * 4096u,
+                              q_cnt, nw_per_kh);
+    }
+    return Q4_OK;
+}
+
+/* 8-query lockstep BF16 indexer scan worker: reads each 16 KiB BF16 tile ONCE for all 8 queries! */
+typedef struct {
+    qsa_u8_ws_t    *ws;
+    const uint16_t *kb_bf16;
+    uint32_t        n_bid;
+    uint32_t        k_cap;
+    uint32_t        out_hsz[8][Q4_DSP_MAX_WORKERS];
+} qsa_idx_bf16_q8_job_t;
+
+static void qsa_idx_bf16_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
+    qsa_idx_bf16_q8_job_t *j = (qsa_idx_bf16_q8_job_t *)arg;
+    const uint32_t bpw = (((j->n_bid + nw - 1u) / nw) + 3u) & ~3u;
+    const uint32_t b0  = wid * bpw;
+    if (b0 >= j->n_bid) {
+        for (uint32_t q = 0u; q < 8u; q++) j->out_hsz[q][wid] = 0u;
+        return;
+    }
+    const uint32_t b1 = (b0 + bpw < j->n_bid) ? (b0 + bpw) : j->n_bid;
+    float *sc4 = &j->ws->sc4[wid][0][0];
+    uint32_t whsz[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+
+    for (uint32_t b = b0; b < b1; b += 64u) {
+        uint32_t nb = (b + 64u <= b1) ? 64u : (b1 - b);
+        const uint16_t *kb_tile = j->kb_bf16 + (size_t)b * Q4_QSA_IDX_DIM;
+#ifdef __hexagon__
+        if (b + 64u < b1) {
+            uint32_t pnb = (b + 128u <= b1) ? 64u : (b1 - (b + 64u));
+            q4_dma_l2fetch_1d(j->kb_bf16 + (size_t)(b + 64u) * Q4_QSA_IDX_DIM,
+                              pnb * Q4_QSA_IDX_DIM * (uint32_t)sizeof(uint16_t));
+        }
+#endif
+        for (uint32_t half = 0u; half < 2u; half++) {
+            const uint32_t q_base = half * 4u;
+            const float *qi_half = j->ws->qi8[q_base];
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_q4_bf16_v81(qi_half, kb_tile, nb, sc4, 64u);
+#else
+            for (uint32_t q = 0u; q < 4u; q++) {
+                qsa_idx_score_4h_bf16_scalar(qi_half + (size_t)q * 512u, kb_tile, nb,
+                                             sc4 + (size_t)q * 64u);
+            }
+#endif
+            for (uint32_t q = 0u; q < 4u; q++) {
+                const float *scq = sc4 + (size_t)q * 64u;
+                qsa_bscore_t *wh = j->ws->wheaps[wid][q_base + q];
+                for (uint32_t i = 0u; i < nb; i++) {
+                    qsa_bscore_t cand = { scq[i], b + i };
+                    qsa_heap_push_or_replace(wh, &whsz[q_base + q], j->k_cap, cand);
+                }
+            }
+        }
+    }
+    for (uint32_t q = 0u; q < 8u; q++) j->out_hsz[q][wid] = whsz[q];
+}
+
+/* Exact 8-way sorted block union with per-cell 8-bit query bitmasks (100% lossless!). */
+static __attribute__((noinline)) uint32_t qsa_build_union8_blocks(
+    qsa_u8_ws_t *ws, const uint32_t n_sel[8]) {
+    uint32_t idx[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    uint32_t n_ublk = 0u;
+    for (;;) {
+        uint32_t min_blk = 0xFFFFFFFFu;
+        for (uint32_t q = 0u; q < 8u; q++) {
+            if (idx[q] < n_sel[q]) {
+                uint32_t b = ws->sel_ids[q][idx[q]] >> 2;
+                if (b < min_blk) min_blk = b;
+            }
+        }
+        if (min_blk == 0xFFFFFFFFu) break;
+        uint32_t mask4 = 0u;
+        for (uint32_t q = 0u; q < 8u; q++) {
+            while (idx[q] < n_sel[q] && (ws->sel_ids[q][idx[q]] >> 2) == min_blk) {
+                uint32_t c = ws->sel_ids[q][idx[q]] & 3u;
+                mask4 |= (1u << (c * 8u + q));
+                idx[q]++;
+            }
+        }
+        if (n_ublk < 4128u) {
+            ws->ublks[n_ublk].blk_id = min_blk;
+            ws->ublks[n_ublk].mask4  = mask4;
+            n_ublk++;
+        }
+    }
+    return n_ublk;
+}
+
+/* 8-Query Union-Block Sparse QSA Prefill (6 register args r0..r5 -> 0 stack args in caller!).
+ * 1) 8T BF16 indexer scans [0..n_bid_shared) ONCE for all 8 queries (2x less idx DDR vs q4).
+ * 2) Causal per-query append + exact top-512 finalize for q=0..7.
+ * 3) Exact deduplicated sorted union of R=4 KV blocks with per-cell 8-bit masks.
+ * 4) Single 8T split-K pass reading + K8V4-dequantizing each unique KV block ONCE! */
+static __attribute__((noinline)) int qsa_prefill_union8_group(
+    q4_engine_ctx_t *ctx, uint32_t layer_id_bk, uint32_t pos_start,
+    uint32_t t0, const int32_t *pos_3d, q4_prof_t *prof) {
+    qsa_u8_ws_t *ws = qsa_ensure_u8_ws(ctx);
+    if (!ws) return Q4_ERR_INTERNAL;
+
+    const uint32_t layer_id = layer_id_bk & 0xFFFFu;
+    const uint32_t batch_k  = layer_id_bk >> 16;
+    const uint32_t slot     = (uint32_t)ctx->qsa_slot[layer_id];
+    q4_qsa_idx_state_t *ix  = &ctx->qsa_idx[slot];
+    const float eps         = ctx->rm_hdr ? ctx->rm_hdr->rms_norm_eps : 1e-6f;
+    const float scale       = (ctx->rm_hdr && ctx->rm_hdr->qsa_attn_scale > 0.0f)
+                            ? ctx->rm_hdr->qsa_attn_scale : 0.0625f;
+    const uint32_t budget   = (ctx->rm_hdr && ctx->rm_hdr->qsa_top_k_tokens > 0u)
+                            ? ctx->rm_hdr->qsa_top_k_tokens : Q4_QSA_TOP_K_TOKENS;
+    const int is_mr         = (pos_3d != NULL);
+    const int iqnp1         = qsa_norm_p1(ctx, &ctx->layer_t[layer_id][Q4_TID_INDEXER_Q_NORM]);
+    const int iknp1         = qsa_norm_p1(ctx, &ctx->layer_t[layer_id][Q4_TID_INDEXER_K_NORM]);
+
+    float *qsa_scr          = ctx->buf_hc_u;
+    const float *iqnw       = qsa_scr +  512u;
+    const float *iknw       = qsa_scr +  640u;
+    const float *v_center   = ctx->layer_t[layer_id][Q4_TID_KV_V_CENTER].data
+                            ? (qsa_scr + 768u) : NULL;
+    float *rope_c           = qsa_scr + 1856u;
+    float *rope_s           = qsa_scr + 1888u;
+    const float *iq_raw     = ctx->buf_tmp_a + (size_t)batch_k * 1024u;
+    const float *ik_raw     = ctx->buf_tmp_a + (size_t)batch_k * 1536u;
+
+    uint64_t ic0 = q4_read_pcycles();
+    const uint32_t n_bid_shared = (pos_start + t0) >> 2;
+    if (!qsa_idx_ready_bf16(ix, n_bid_shared)) return Q4_ERR_INTERNAL;
+
+    /* 1. Prepare qi8[0..7][4][128] */
+    for (uint32_t q = 0u; q < 8u; q++) {
+        uint32_t t   = t0 + q;
+        uint32_t pos = pos_start + t;
+        int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
+        int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
+        int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
+        float *qiq = ws->qi8[q];
+        const float *iq_t = iq_raw + (size_t)t * 512u;
+        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr,
+                                rope_c, rope_s, 0);
+        for (uint32_t ih = 0u; ih < 4u; ih++) {
+            q4_rms_norm_f32(qiq + (size_t)ih * Q4_QSA_IDX_DIM,
+                            iq_t + (size_t)ih * Q4_QSA_IDX_DIM,
+                            iqnw, Q4_QSA_IDX_DIM, eps, iqnp1, 1);
+        }
+        q4_rope_neox_apply_f32(qiq, 4u, Q4_QSA_IDX_DIM, Q4_QSA_ROTARY_DIM, rope_c, rope_s, 0);
+    }
+
+    /* 2. Single 8T BF16 pass over [0 .. n_bid_shared) for all 8 queries */
+    uint32_t k_cap_max = ((budget + 7u) >> 2) + 1u;
+    if (k_cap_max > 516u) k_cap_max = 516u;
+    qsa_idx_bf16_q8_job_t q8j;
+    q8j.ws      = ws;
+    q8j.kb_bf16 = ix->ix_pooled_bf16;
+    q8j.n_bid   = n_bid_shared;
+    q8j.k_cap   = k_cap_max;
+    q4_pool_dispatch(ctx->sess, qsa_idx_bf16_q8_worker, &q8j);
+    const uint32_t nw = q4_session_n_workers(ctx->sess);
+
+    /* Merge worker heaps + finish causal append & top-512 selection for q = 0..7 */
+    uint32_t n_sel[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    for (uint32_t q = 0u; q < 8u; q++) {
+        uint32_t t     = t0 + q;
+        uint32_t pos   = pos_start + t;
+        uint32_t n_kv  = pos + 1u;
+        uint32_t width = budget + (n_kv & 3u);
+        if (width > n_kv) width = n_kv;
+        if (width > 2052u) width = 2052u;
+        int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
+        int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
+        int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
+
+        int rc = qsa_idx_append(ix, pos, ik_raw + (size_t)t * Q4_QSA_IDX_DIM,
+                                iknw, eps, iknp1, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
+        if (rc != Q4_OK) return rc;
+
+        uint32_t n_bid  = n_kv >> 2;
+        uint32_t tail   = n_kv & 3u;
+        uint32_t n_blks = n_bid + (tail ? 1u : 0u);
+        uint32_t k_cap  = ((width + 3u) >> 2) + 1u;
+        if (k_cap > 516u) k_cap = 516u;
+        if (k_cap > n_blks) k_cap = n_blks;
+
+        uint32_t hsz = 0u;
+        for (uint32_t w = 0u; w < nw; w++) {
+            const qsa_bscore_t *wheap = ws->wheaps[w][q];
+            uint32_t wh = q8j.out_hsz[q][w];
+            for (uint32_t i = 0u; i < wh; i++) {
+                qsa_heap_push_or_replace(ws->tmp_heap, &hsz, k_cap, wheap[i]);
+            }
+        }
+        const float *qiq = ws->qi8[q];
+        for (uint32_t b = n_bid_shared; b < n_bid; b++) {
+            float sc_b = 0.0f;
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_bf16_v81(qiq, ix->ix_pooled_bf16 + (size_t)b * Q4_QSA_IDX_DIM, 1u, &sc_b);
+#else
+            qsa_idx_score_4h_bf16_scalar(qiq, ix->ix_pooled_bf16 + (size_t)b * Q4_QSA_IDX_DIM, 1u, &sc_b);
+#endif
+            qsa_bscore_t cand = { sc_b, b };
+            qsa_heap_push_or_replace(ws->tmp_heap, &hsz, k_cap, cand);
+        }
+        if (tail != 0u) {
+            float sc_dead = 0.0f;
+#ifdef __hexagon__
+            q4_hvx_qsa_idx_score_4h_bf16_v81(qiq, ix->ix_dead_bf16, 1u, &sc_dead);
+#else
+            qsa_idx_score_4h_bf16_scalar(qiq, ix->ix_dead_bf16, 1u, &sc_dead);
+#endif
+            qsa_bscore_t cand = { sc_dead + 1e9f, n_bid };
+            qsa_heap_push_or_replace(ws->tmp_heap, &hsz, k_cap, cand);
+        }
+        n_sel[q] = qsa_idx_finalize_sel_512(ws->tmp_heap, hsz, n_bid, tail, width, ws->sel_ids[q]);
+    }
+    uint32_t n_ublk = qsa_build_union8_blocks(ws, n_sel);
+    if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
+
+    /* 3. Single 8T split-K attention pass over deduplicated union_blks[0..n_ublk-1]! */
+    uint64_t ac0 = q4_read_pcycles();
+    uint32_t nw_per_kh = (nw >= 4u && n_ublk >= 8u) ? (nw >> 1) : 1u;
+    if (nw_per_kh > 4u) nw_per_kh = 4u;
+    qsa_u8_splitk_job_t sj;
+    sj.ctx        = ctx;
+    sj.ws         = ws;
+    sj.q_heads_t0 = ctx->buf_tmp_b + (size_t)t0 * 4096u;
+    sj.v_center   = v_center;
+    sj.ublks      = ws->ublks;
+    sj.slot       = slot;
+    sj.q_cnt      = 8u;
+    sj.n_blks     = n_ublk;
+    sj.dense_pos0 = pos_start + t0;
+    sj.nw_per_kh  = nw_per_kh;
+    sj.scale      = scale;
+    q4_pool_dispatch(ctx->sess, qsa_u8_splitk_worker, &sj);
+    qsa_u8_merge_and_gate(ws,
+                          ctx->buf_qkvz  + (size_t)t0 * 8192u,
+                          ctx->buf_tmp_c + (size_t)t0 * 4096u,
+                          8u, nw_per_kh);
+    if (prof) prof->qsa_attn_pcycles += q4_read_pcycles() - ac0;
+    return Q4_OK;
+}
+
 static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
                                    const float *q_heads, const float *q_full,
                                    const float *v_center, const uint32_t *sel_ids,
@@ -756,6 +1914,108 @@ static void qsa_attn_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+/* Arm 21b (§3.2): 8-thread register-fused QSA Q/K RMSNorm-256 + NeoX RoPE-64 + KV store!
+ * Out-of-line helper keeps q4_qsa_layer_forward stack frame strictly <= 512 B. */
+typedef struct {
+    const float *q_full;
+    float       *q_heads;
+    float       *k_raw;
+    const float *qnw;
+    const float *knw;
+    const float *rope_cs; /* [batch_k, 64]: first 32 cos, next 32 sin */
+    uint32_t     batch_k;
+    float        eps;
+    int          qnp1;
+    int          knp1;
+    int          use_ref;
+} qsa_qk_norm_rope_job_t;
+
+static void qsa_qk_norm_rope_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const qsa_qk_norm_rope_job_t *j = (const qsa_qk_norm_rope_job_t *)arg;
+    const uint32_t total = j->batch_k * (Q4_QSA_HEADS_Q + Q4_QSA_HEADS_KV);
+    for (uint32_t task = wid; task < total; task += nw) {
+        const uint32_t t  = task / (Q4_QSA_HEADS_Q + Q4_QSA_HEADS_KV);
+        const uint32_t hi = task - t * (Q4_QSA_HEADS_Q + Q4_QSA_HEADS_KV);
+        const float *rc = j->rope_cs + (size_t)t * 64u;
+        const float *rs = rc + 32u;
+        if (hi < Q4_QSA_HEADS_Q) {
+            const float *src = j->q_full  + (size_t)t * 8192u + (size_t)hi * 512u;
+            float       *dst = j->q_heads + (size_t)t * 4096u + (size_t)hi * 256u;
+#ifdef __hexagon__
+            if (!j->use_ref) {
+                if (j->qnp1) q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(dst, src, j->qnw, rc, rs, j->eps);
+                else         q4_hvx_rmsnorm_neox_rope_256_f32_v81(dst, src, j->qnw, rc, rs, j->eps);
+                continue;
+            }
+#endif
+            q4_rms_norm_f32(dst, src, j->qnw, 256u, j->eps, j->qnp1, j->use_ref);
+            q4_rope_neox_apply_f32(dst, 1u, 256u, Q4_QSA_ROTARY_DIM, rc, rs, j->use_ref);
+        } else {
+            const uint32_t kh = hi - Q4_QSA_HEADS_Q;
+            float *dk = j->k_raw + (size_t)t * 512u + (size_t)kh * 256u;
+#ifdef __hexagon__
+            if (!j->use_ref) {
+                if (j->knp1) q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(dk, dk, j->knw, rc, rs, j->eps);
+                else         q4_hvx_rmsnorm_neox_rope_256_f32_v81(dk, dk, j->knw, rc, rs, j->eps);
+                continue;
+            }
+#endif
+            q4_rms_norm_f32(dk, dk, j->knw, 256u, j->eps, j->knp1, j->use_ref);
+            q4_rope_neox_apply_f32(dk, 1u, 256u, Q4_QSA_ROTARY_DIM, rc, rs, j->use_ref);
+        }
+    }
+}
+
+static __attribute__((noinline)) int qsa_qk_norm_rope_kv_run(
+    q4_engine_ctx_t *ctx, uint32_t slot, uint32_t batch_k,
+    uint32_t pos_start, const int32_t *pos_3d,
+    const float *q_full, float *q_heads, float *k_raw, const float *v_raw,
+    const float *qnw, const float *knw, const float *v_center,
+    float *rope_cs_buf, float eps, int qnp1, int knp1, int use_ref) {
+    const int is_mr = (pos_3d != NULL);
+    for (uint32_t t = 0u; t < batch_k; t++) {
+        uint32_t pos = pos_start + t;
+        int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
+        int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
+        int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
+        float *rc = rope_cs_buf + (size_t)t * 64u;
+        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr,
+                                rc, rc + 32u, use_ref);
+    }
+    qsa_qk_norm_rope_job_t qj;
+    qj.q_full  = q_full;
+    qj.q_heads = q_heads;
+    qj.k_raw   = k_raw;
+    qj.qnw     = qnw;
+    qj.knw     = knw;
+    qj.rope_cs = rope_cs_buf;
+    qj.batch_k = batch_k;
+    qj.eps     = eps;
+    qj.qnp1    = qnp1;
+    qj.knp1    = knp1;
+    qj.use_ref = use_ref;
+    if (!use_ref && q4_session_n_workers(ctx->sess) > 1u) {
+        q4_pool_dispatch(ctx->sess, qsa_qk_norm_rope_worker, &qj);
+    } else {
+        qsa_qk_norm_rope_worker(&qj, 0u, 1u);
+    }
+    if (ctx->loop_extra_pass) {
+        ctx->loop_qsa_k_tmp   = k_raw;
+        ctx->loop_qsa_v_tmp   = v_raw;
+        ctx->loop_qsa_pos0    = pos_start;
+        ctx->loop_qsa_batch_k = batch_k;
+        return Q4_OK;
+    }
+    for (uint32_t t = 0u; t < batch_k; t++) {
+        int rc = qsa_kv_store(ctx, slot, pos_start + t,
+                              k_raw + (size_t)t * 512u,
+                              v_raw + (size_t)t * 512u,
+                              v_center, use_ref);
+        if (rc != Q4_OK) return rc;
+    }
+    return Q4_OK;
+}
+
 /* =========================================================================
  * QSA Layer Forward (Trunk layers 3,7,..,39 & MTP layer 40)
  * ========================================================================= */
@@ -805,8 +2065,12 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     float *ik_raw = ctx->buf_tmp_a + (size_t)batch_k * 1536u; /* [K, 128] */
 
 #ifdef __hexagon__
-    /* Arm 6: Share FWHT+Q8(x_in) across w_q/w_k/w_v and overlap whole-tensor uDMA of w_k/w_v! */
+    /* Arm 21b (§3.2): Single FWHT+Q8(x_in) reused across ALL 5 projections (w_q/w_k/w_v/w_ik/w_iq),
+     * consuming any pre-kicked w_q uDMA AND overlapping whole-tensor uDMA of w_k/w_v! */
     int did_qkv_fast = 0;
+    const int8_t  *xq_shared = NULL;
+    const float   *xd_shared = NULL;
+    const int32_t *xs_shared = NULL;
     if (!use_ref && !ctx->dma_busy_moe && batch_k < 16u &&
         batch_k <= ctx->act_q8_cap_k && ctx->act_q8_buf &&
         w_q->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
@@ -814,6 +2078,7 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         w_v->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
         ((uintptr_t)w_k->data & 127u) == 0u &&
         ((uintptr_t)w_v->data & 127u) == 0u &&
+        w_q->k_cols == w_k->k_cols && w_q->k_cols == w_v->k_cols &&
         w_q->fwht_block_size == w_k->fwht_block_size &&
         w_q->fwht_block_size == w_v->fwht_block_size &&
         w_q->fwht_seed == w_k->fwht_seed && w_q->fwht_seed == w_v->fwht_seed &&
@@ -829,21 +2094,33 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             vtcm->moe.expert_buf[0] && vtcm->moe.expert_buf[1] &&
             kb > 0u && kb <= (size_t)vtcm->moe.expert_buf_bytes &&
             vb > 0u && vb <= (size_t)vtcm->moe.expert_buf_bytes) {
-            /* Arm 9: Stage xq/xd/xs in L1D-cached DDR (stage_vtcm=0 -> 0 scalar-VTCM stalls!). */
-            const int8_t *xq = NULL; const float *xd = NULL; const int32_t *xs = NULL;
-            q4_linear_f32(ctx, w_q, x_in, batch_k, 0u, 8192u, step_flags, q_full, 8192u);
-            /* Kick whole-tensor w_k uDMA into slot 0 while reusing/preparing x_in Q8 */
+            /* Quantize x_in ONCE (overlapping any pre-kicked w_q uDMA from q4_engine.c!) */
+            q4_prepare_act_t32_g64(ctx, w_q, x_in, batch_k, step_flags,
+                                   &xq_shared, &xd_shared, &xs_shared, 0);
+            q4_linear_t32_prequant_f32(ctx, w_q, 0u, 8192u,
+                                       xq_shared, xd_shared, xs_shared,
+                                       batch_k, step_flags, q_full, 8192u);
             if (q4_dma_copy_async_1d(dma, 0u, vtcm->moe.expert_buf[0], w_k->data, (uint32_t)kb, 1) == Q4_OK) {
-                q4_prepare_act_t32_g64(ctx, w_k, x_in, batch_k, step_flags, &xq, &xd, &xs, 0);
                 (void)q4_dma_wait_all(dma);
                 int v_ok = (q4_dma_copy_async_1d(dma, 1u, vtcm->moe.expert_buf[1], w_v->data, (uint32_t)vb, 1) == Q4_OK);
-                q4_linear_vtcm_t32_prequant(ctx, w_k, vtcm->moe.expert_buf[0], 512u, xq, xd, xs, batch_k, step_flags, k_raw, 512u);
+                q4_linear_vtcm_t32_prequant(ctx, w_k, vtcm->moe.expert_buf[0], 512u,
+                                            xq_shared, xd_shared, xs_shared, batch_k, step_flags, k_raw, 512u);
                 if (v_ok) {
                     (void)q4_dma_wait_all(dma);
-                    q4_linear_vtcm_t32_prequant(ctx, w_v, vtcm->moe.expert_buf[1], 512u, xq, xd, xs, batch_k, step_flags, v_raw, 512u);
+                    q4_linear_vtcm_t32_prequant(ctx, w_v, vtcm->moe.expert_buf[1], 512u,
+                                                xq_shared, xd_shared, xs_shared, batch_k, step_flags, v_raw, 512u);
                 } else {
-                    q4_linear_vtcm_t32_prequant(ctx, w_v, w_v->data, 512u, xq, xd, xs, batch_k, step_flags, v_raw, 512u);
+                    q4_linear_vtcm_t32_prequant(ctx, w_v, w_v->data, 512u,
+                                                xq_shared, xd_shared, xs_shared, batch_k, step_flags, v_raw, 512u);
                 }
+                did_qkv_fast = 1;
+            } else {
+                q4_linear_t32_prequant_f32(ctx, w_k, 0u, 512u,
+                                           xq_shared, xd_shared, xs_shared,
+                                           batch_k, step_flags, k_raw, 512u);
+                q4_linear_t32_prequant_f32(ctx, w_v, 0u, 512u,
+                                           xq_shared, xd_shared, xs_shared,
+                                           batch_k, step_flags, v_raw, 512u);
                 did_qkv_fast = 1;
             }
         }
@@ -856,9 +2133,8 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         q4_linear_f32(ctx, w_v, x_in, batch_k, 0u, 512u,  step_flags, v_raw,  512u);
     }
 
-    /* #363: Carve 128B-aligned scratch from dead ctx->buf_hc_u (>= 32 KiB, 128B-aligned)
-     * instead of allocating 7.7 KiB of local arrays on the FastRPC ring thread stack!
-     * Bonus: qnw[256] & knw[256] become 128B-aligned, unlocking fast HVX RMSNorm. */
+    /* #363: Carve 128B-aligned scratch from dead ctx->buf_hc_u (>= K * 32 KiB, 128B-aligned)
+     * instead of allocating local arrays on the FastRPC ring thread stack (<= 512 B frame!). */
     float *qsa_scr     = ctx->buf_hc_u;
     float *qnw         = qsa_scr +    0u; /* [256]   1024 B */
     float *knw         = qsa_scr +  256u; /* [256]   1024 B */
@@ -868,8 +2144,8 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     float *qi_buf      = qsa_scr + 1280u; /* [4*128] 2048 B */
     float *sc_chunk    = qsa_scr + 1792u; /* [64]     256 B */
     float *rope_c      = qsa_scr + 1856u; /* [32]     128 B */
-    float *rope_s      = qsa_scr + 1888u; /* [32]     128 B (total 1920 f32 = 7680 B <= 32768 B) */
-    (void)sc_chunk;
+    float *rope_s      = qsa_scr + 1888u; /* [32]     128 B */
+    float *rope_cs_all = qsa_scr + 1920u; /* [K*64] (also reused as 128-f32 BF16 decode tmp!) */
     const float *v_center = NULL;
     q4_tensor_load_f32(w_qn, qnw, 256u);
     q4_tensor_load_f32(w_kn, knw, 256u);
@@ -882,79 +2158,89 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     int knp1 = qsa_norm_p1(ctx, w_kn);
     float *q_heads = ctx->buf_tmp_b; /* [K, 4096] */
 
-    for (uint32_t t = 0u; t < batch_k; t++) {
-        uint32_t pos = pos_start + t;
-        int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
-        int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
-        int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
-
-        const float *qft = q_full + (size_t)t * 8192u;
-        float *qht = q_heads + (size_t)t * 4096u;
-        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr,
-                                rope_c, rope_s, use_ref);
-        for (uint32_t h = 0u; h < Q4_QSA_HEADS_Q; h++) {
-            float *dst = qht + (size_t)h * 256u;
-            q4_rms_norm_f32(dst, qft + (size_t)h * 512u, qnw, 256u, eps, qnp1, use_ref);
-        }
-        q4_rope_neox_apply_f32(qht, Q4_QSA_HEADS_Q, 256u, Q4_QSA_ROTARY_DIM, rope_c, rope_s, use_ref);
-        float *kt = k_raw + (size_t)t * 512u;
-        for (uint32_t kh = 0u; kh < Q4_QSA_HEADS_KV; kh++) {
-            float *dk = kt + (size_t)kh * 256u;
-            q4_rms_norm_f32(dk, dk, knw, 256u, eps, knp1, use_ref);
-        }
-        q4_rope_neox_apply_f32(kt, Q4_QSA_HEADS_KV, 256u, Q4_QSA_ROTARY_DIM, rope_c, rope_s, use_ref);
-        int rc = qsa_kv_store(ctx, slot, pos, kt, v_raw + (size_t)t * 512u, v_center, use_ref);
-        if (rc != Q4_OK) return rc;
+    {
+        int rc_qk = qsa_qk_norm_rope_kv_run(ctx, slot, batch_k, pos_start, pos_3d,
+                                            q_full, q_heads, k_raw, v_raw,
+                                            qnw, knw, v_center, rope_cs_all,
+                                            eps, qnp1, knp1, use_ref);
+        if (rc_qk != Q4_OK) return rc_qk;
     }
     if (prof) prof->qsa_proj_pcycles += q4_read_pcycles() - c0;
 
-    /* 2. R=4 Block Indexer append (+ snapshot if non-mutating verify) */
+    /* 2. R=4 Block Indexer append (+ snapshot if non-mutating verify).
+     * Arm 23a: Short-window (pos_end <= budget, i.e., <= 2048) completely bypasses
+     * w_iq projection, w_iqn load, qi norm/RoPE, and BF16 indexer block scoring,
+     * while STILL appending K_idx causally so later > 2048 turns stay 100% lossless! */
     c0 = q4_read_pcycles();
     q4_qsa_idx_state_t *ix = &ctx->qsa_idx[slot];
-    const int has_idx = (w_iq->data && w_ik->data && w_iqn->data && w_ikn->data);
+    const int has_idx_k = (w_ik->data && w_ikn->data);
+    const int has_idx   = (has_idx_k && w_iq->data && w_iqn->data);
     int iqnp1 = 0, iknp1 = 0;
     uint32_t max_n_kv = pos_start + batch_k;
     int need_scores = (max_n_kv > budget) || (ctx->dbg.on_tensor != NULL) ||
                       (ctx->dbg.buf && ctx->dbg.point == Q4_DBG_QSA_IDX_TOPK);
 
-    if (has_idx) {
-        q4_tensor_load_f32(w_iqn, iqnw, Q4_QSA_IDX_DIM);
-        q4_tensor_load_f32(w_ikn, iknw, Q4_QSA_IDX_DIM);
-        iqnp1 = qsa_norm_p1(ctx, w_iqn);
-        iknp1 = qsa_norm_p1(ctx, w_ikn);
+    if (has_idx_k) {
+        if (!ctx->loop_extra_pass) {
+            q4_tensor_load_f32(w_ikn, iknw, Q4_QSA_IDX_DIM);
+            iknp1 = qsa_norm_p1(ctx, w_ikn);
 #ifdef __hexagon__
-        if (did_qkv_fast && w_ik->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
-            w_ik->k_cols == w_k->k_cols &&
-            w_ik->fwht_block_size == w_k->fwht_block_size &&
-            w_ik->fwht_seed == w_k->fwht_seed &&
-            (w_ik->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) ==
-                (w_k->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) &&
-            ((uintptr_t)w_ik->data & 127u) == 0u && ctx->act_q8_buf) {
-            q4_linear_vtcm_t32_prequant(ctx, w_ik, w_ik->data, Q4_QSA_IDX_DIM,
-                                        ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf,
-                                        batch_k, step_flags, ik_raw, Q4_QSA_IDX_DIM);
-        } else
+            if (did_qkv_fast && xq_shared && w_ik->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
+                w_ik->k_cols == w_k->k_cols &&
+                w_ik->fwht_block_size == w_k->fwht_block_size &&
+                w_ik->fwht_seed == w_k->fwht_seed &&
+                (w_ik->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) ==
+                    (w_k->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) &&
+                ((uintptr_t)w_ik->data & 127u) == 0u) {
+                q4_linear_vtcm_t32_prequant(ctx, w_ik, w_ik->data, Q4_QSA_IDX_DIM,
+                                            xq_shared, xd_shared, xs_shared,
+                                            batch_k, step_flags, ik_raw, Q4_QSA_IDX_DIM);
+            } else
 #endif
-        {
-            q4_linear_f32(ctx, w_ik, x_in, batch_k, 0u, Q4_QSA_IDX_DIM, step_flags, ik_raw, Q4_QSA_IDX_DIM);
-        }
-        if (need_scores) {
-            q4_linear_f32(ctx, w_iq, x_in, batch_k, 0u, 512u, step_flags, iq_raw, 512u);
-        }
-        if (nomut) {
-            memcpy(ix->snap_tail, ix->ix_tail, sizeof(ix->ix_tail));
-            memcpy(ix->snap_dead, ix->ix_dead, sizeof(ix->ix_dead));
-            ix->snap_len = ix->ix_len;
-        }
-        for (uint32_t t = 0u; t < batch_k; t++) {
-            float *ki = ik_raw + (size_t)t * Q4_QSA_IDX_DIM;
-            for (uint32_t d = 0u; d < Q4_QSA_IDX_DIM; d++) {
-                ki[d] = q4_f16_to_f32_bits(q4_f32_to_f16_bits(ki[d]));
+            {
+                q4_linear_f32(ctx, w_ik, x_in, batch_k, 0u, Q4_QSA_IDX_DIM, step_flags, ik_raw, Q4_QSA_IDX_DIM);
+#ifdef __hexagon__
+                xq_shared = NULL; /* q4_linear_f32 may overwrite ctx->act_q8_buf */
+#endif
             }
-            if (nomut && ctx->shadow.qsa_ki) {
-                memcpy(ctx->shadow.qsa_ki
-                           + ((size_t)slot * ctx->shadow.max_k + t) * Q4_QSA_IDX_DIM,
-                       ki, Q4_QSA_IDX_DIM * sizeof(float));
+        }
+        if (need_scores && has_idx) {
+            q4_tensor_load_f32(w_iqn, iqnw, Q4_QSA_IDX_DIM);
+            iqnp1 = qsa_norm_p1(ctx, w_iqn);
+#ifdef __hexagon__
+            if (did_qkv_fast && xq_shared && w_iq->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
+                w_iq->k_cols == w_k->k_cols &&
+                w_iq->fwht_block_size == w_k->fwht_block_size &&
+                w_iq->fwht_seed == w_k->fwht_seed &&
+                (w_iq->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) ==
+                    (w_k->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) &&
+                ((uintptr_t)w_iq->data & 127u) == 0u) {
+                q4_linear_t32_prequant_f32(ctx, w_iq, 0u, 512u,
+                                           xq_shared, xd_shared, xs_shared,
+                                           batch_k, step_flags, iq_raw, 512u);
+            } else
+#endif
+            {
+                q4_linear_f32(ctx, w_iq, x_in, batch_k, 0u, 512u, step_flags, iq_raw, 512u);
+            }
+        }
+        if (!ctx->loop_extra_pass) {
+            if (nomut) {
+                memcpy(ix->snap_tail, ix->ix_tail, sizeof(ix->ix_tail));
+                memcpy(ix->snap_dead, ix->ix_dead, sizeof(ix->ix_dead));
+                memcpy(ix->snap_dead_bf16, ix->ix_dead_bf16, sizeof(ix->ix_dead_bf16));
+                ix->snap_len = ix->ix_len;
+            }
+            for (uint32_t t = 0u; t < batch_k; t++) {
+                float *ki = ik_raw + (size_t)t * Q4_QSA_IDX_DIM;
+                for (uint32_t d = 0u; d < Q4_QSA_IDX_DIM; d++) {
+                    ki[d] = q4_f16_to_f32_bits(q4_f32_to_f16_bits(ki[d]));
+                }
+                if (nomut && ctx->shadow.qsa_ki) {
+                    memcpy(ctx->shadow.qsa_ki
+                               + ((size_t)slot * ctx->shadow.max_k + t) * Q4_QSA_IDX_DIM,
+                           ki, Q4_QSA_IDX_DIM * sizeof(float));
+                }
             }
         }
     }
@@ -962,23 +2248,32 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
     /* 3. Per-token causal indexer append + sparse selection + 16-head Flash online softmax */
     float *gated_all = ctx->buf_tmp_c; /* [K, 4096] */
-    uint32_t *sel_buf = (has_idx && max_n_kv > budget)
-                      ? (uint32_t *)malloc(2052u * sizeof(uint32_t)) : NULL;
-    /* Reused fixed-size O(1) top-K min-heap (<= 514 blocks = 4,112 B, B7c #155: eliminates
-     * 2.00 MiB/tok malloc + O(n log n) full qsort at 1M ctx!). */
-    qsa_bscore_t *heap_buf = (has_idx && max_n_kv > budget)
-                           ? (qsa_bscore_t *)malloc(516u * sizeof(qsa_bscore_t)) : NULL;
-    if (has_idx && max_n_kv > budget && (!sel_buf || !heap_buf)) {
-        free(sel_buf);
-        free(heap_buf);
-        return Q4_ERR_INTERNAL;
+    int sel_owned = 0;
+    uint32_t     *sel_buf  = NULL;
+    qsa_bscore_t *heap_buf = NULL;
+    if (has_idx && max_n_kv > budget) {
+        if (ctx->qsa_sel_buf && ctx->qsa_heap_buf) {
+            sel_buf  = ctx->qsa_sel_buf;
+            heap_buf = (qsa_bscore_t *)ctx->qsa_heap_buf;
+        } else {
+            sel_buf  = (uint32_t *)malloc(2052u * sizeof(uint32_t));
+            heap_buf = (qsa_bscore_t *)malloc(516u * sizeof(qsa_bscore_t));
+            if (!sel_buf || !heap_buf) {
+                free(sel_buf);
+                free(heap_buf);
+                return Q4_ERR_INTERNAL;
+            }
+            sel_owned = 1;
+        }
     }
-    /* Arm 6: Single-dispatch batched GQA-8 dense causal attention during prefill (batch_k >= 4)! */
-    const int use_fast_batch_attn = (!use_ref && batch_k >= 4u && max_n_kv <= budget &&
-                                     !need_scores && ctx->worker_dq != NULL &&
-                                     q4_session_n_workers(ctx->sess) >= 2u);
+    /* Arm 6 + Arm 22a + Arm 23a: ALL short-window (pos_end <= budget, !need_scores) batches
+     * K = 1..64 bypass indexer scoring completely and route straight into Arm 22a's R=4 blk4
+     * 8-query tiled dense causal QSA while still causally appending K_idx! */
+    const int use_fast_batch_attn = (!use_ref && batch_k >= 1u && max_n_kv <= budget &&
+                                     !need_scores && ctx->worker_dq != NULL);
     if (use_fast_batch_attn) {
-        if (has_idx) {
+        if (has_idx_k && !ctx->loop_extra_pass) {
+            uint64_t ic0 = q4_read_pcycles();
             for (uint32_t t = 0u; t < batch_k; t++) {
                 uint32_t pos = pos_start + t;
                 int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
@@ -986,31 +2281,68 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
                 int rc = qsa_idx_append(ix, pos, ik_raw + (size_t)t * Q4_QSA_IDX_DIM,
                                         iknw, eps, iknp1, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
-                if (rc != Q4_OK) { free(sel_buf); free(heap_buf); return rc; }
+                if (rc != Q4_OK) { if (sel_owned) { free(sel_buf); free(heap_buf); } return rc; }
             }
+            if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
         }
         uint64_t ac0 = q4_read_pcycles();
-        qsa_attn_batch_job_t bjob;
-        bjob.ctx = ctx; bjob.slot = slot; bjob.q_heads = q_heads; bjob.q_full = q_full;
-        bjob.v_center = v_center; bjob.pos_start = pos_start; bjob.batch_k = batch_k;
-        bjob.scale = scale; bjob.gated_all = gated_all;
-        q4_pool_dispatch(ctx->sess, qsa_attn_batch_worker, &bjob);
+        if (qsa_attn_batch_union8_run(ctx, (batch_k << 16) | (slot & 0xFFFFu),
+                                      pos_start, scale, v_center) == Q4_OK) {
+            /* Completed via Arm 22a/23a tiled R=4 blk4 dense causal QSA! */
+        } else if (batch_k >= 4u) {
+            qsa_attn_batch_job_t bjob;
+            bjob.ctx = ctx; bjob.slot = slot; bjob.q_heads = q_heads; bjob.q_full = q_full;
+            bjob.v_center = v_center; bjob.pos_start = pos_start; bjob.batch_k = batch_k;
+            bjob.scale = scale; bjob.gated_all = gated_all;
+            q4_pool_dispatch(ctx->sess, qsa_attn_batch_worker, &bjob);
+        } else {
+            for (uint32_t t = 0u; t < batch_k; t++) {
+                qsa_attn_dispatch_fast(ctx, slot,
+                                       q_heads + (size_t)t * 4096u,
+                                       q_full  + (size_t)t * 8192u,
+                                       v_center, NULL, pos_start + t + 1u, scale,
+                                       gated_all + (size_t)t * 4096u);
+            }
+        }
         if (prof) prof->qsa_attn_pcycles += q4_read_pcycles() - ac0;
     } else
     for (uint32_t t = 0u; t < batch_k; t++) {
+        /* Arm 22a (#431): 8-Query Union-Block Sparse QSA Prefill (8x less KV DDR + K8V4 dequant!) */
+        if (!use_ref && has_idx && t + 8u <= batch_k && !ctx->dbg.on_tensor && !ctx->dbg.buf &&
+            (pos_start + t + 1u) > budget + ((pos_start + t + 1u) & 3u) &&
+            ((pos_start + t) >> 2) >= 256u) {
+            int rc_u8 = qsa_prefill_union8_group(
+                ctx, (batch_k << 16) | (layer_id & 0xFFFFu), pos_start, t, pos_3d, prof);
+            if (rc_u8 == Q4_OK) {
+                t += 7u;
+                continue;
+            }
+        }
+        /* Pillar 2 (ik_llama.cpp#3128): 4-query lockstep sparse prefill (8T BF16, 8x less PP BW!) */
+        if (!use_ref && has_idx && t + 4u <= batch_k && !ctx->dbg.on_tensor && !ctx->dbg.buf &&
+            ctx->worker_dq != NULL && q4_session_n_workers(ctx->sess) >= 2u &&
+            (pos_start + t + 1u) > budget + ((pos_start + t + 1u) & 3u) &&
+            ((pos_start + t) >> 2) >= 256u) {
+            int rc_q4 = qsa_idx_prefill_q4_group(
+                ctx, (batch_k << 16) | (layer_id & 0xFFFFu), pos_start, t, pos_3d, prof);
+            if (rc_q4 == Q4_OK) {
+                t += 3u;
+                continue;
+            }
+        }
         uint32_t pos   = pos_start + t;
         uint32_t n_kv  = pos + 1u;
         uint32_t width = budget + (n_kv & 3u);
         if (width > n_kv) width = n_kv;
         if (width > 2052u) width = 2052u;
 
-        if (has_idx) {
+        if (has_idx_k && !ctx->loop_extra_pass) {
             int32_t pt = is_mr ? pos_3d[t * 3u + 0u] : (int32_t)pos;
             int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
             int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
             int rc = qsa_idx_append(ix, pos, ik_raw + (size_t)t * Q4_QSA_IDX_DIM,
                                     iknw, eps, iknp1, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
-            if (rc != Q4_OK) { free(sel_buf); free(heap_buf); return rc; }
+            if (rc != Q4_OK) { if (sel_owned) { free(sel_buf); free(heap_buf); } return rc; }
         }
 
         const uint32_t *sel_ids = NULL;
@@ -1039,56 +2371,38 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 goto qsa_idx_done;
             }
             if (n_kv > width) {
-                /* O(n_blks) streaming fixed-K min-heap (K <= 514 blocks for width <= 2052). */
-                uint32_t k_cap = ((width + 3u) >> 2) + 1u;
-                if (k_cap > 516u) k_cap = 516u;
-                if (k_cap > n_blks) k_cap = n_blks;
-                uint32_t hsz = 0u;
-#ifdef __hexagon__
-                if (!use_ref && n_bid > 0u) {
-                    /* ROADMAP C3: 4-head register-resident HVX indexer (vmemu, 0 unaligned fallback!) */
-                    for (uint32_t b0 = 0u; b0 < n_bid; b0 += 64u) {
-                        uint32_t nb = (b0 + 64u <= n_bid) ? 64u : (n_bid - b0);
-                        q4_hvx_qsa_idx_score_4h_f32_v81(qi[0],
-                            ix->ix_pooled + (size_t)b0 * Q4_QSA_IDX_DIM, nb, sc_chunk);
-                        for (uint32_t i = 0u; i < nb; i++) {
-                            qsa_bscore_t cand = { sc_chunk[i], b0 + i };
-                            qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
+                uint32_t out_n = 0u;
+                uint32_t n_bid_avail = n_bid;
+                if (ctx->loop_extra_pass && (ix->ix_len >> 2) < n_bid_avail) {
+                    n_bid_avail = ix->ix_len >> 2;
+                }
+                if (!use_ref && n_bid_avail == n_bid) {
+                    /* Pillar 2 (ik_llama.cpp#3128): 8T BF16 (256 B/blk) + 512-blk ascending sort! */
+                    out_n = qsa_idx_select_bf16_single(ctx, ix, qi[0], n_bid, tail, width,
+                                                       heap_buf, sc_chunk, sel_buf);
+                } else {
+                    /* Exact FP32 scalar reference path (--ref-c) or read-only verify replay tail */
+                    uint32_t k_cap = ((width + 3u) >> 2) + 1u;
+                    if (k_cap > 516u) k_cap = 516u;
+                    if (k_cap > n_blks) k_cap = n_blks;
+                    uint32_t hsz = 0u;
+                    for (uint32_t b = 0u; b < n_blks; b++) {
+                        float sc = 0.0f;
+                        if (b >= n_bid_avail) {
+                            sc = 1e9f;
+                        } else {
+                            const float *kb = qsa_idx_load_blk_f32(ix, b, n_bid, rope_cs_all);
+                            for (uint32_t ih = 0u; ih < 4u; ih++) {
+                                float d = 0.0f;
+                                for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) d += qi[ih][k] * kb[k];
+                                if (isfinite(d) && d > 0.0f) sc += d; /* ReLU, NO 1/sqrt(128)! B4 NaN guard */
+                            }
+                            if (b == n_bid && tail != 0u) sc += 1e9f;
                         }
-                    }
-                    if (tail != 0u) {
-                        float sc_dead = 0.0f;
-                        q4_hvx_qsa_idx_score_4h_f32_v81(qi[0], ix->ix_dead, 1u, &sc_dead);
-                        qsa_bscore_t cand = { sc_dead + 1e9f, n_bid };
+                        qsa_bscore_t cand = { sc, b };
                         qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
                     }
-                } else
-#endif
-                for (uint32_t b = 0u; b < n_blks; b++) {
-                    const float *kb = (b == n_bid) ? ix->ix_dead
-                                    : (ix->ix_pooled + (size_t)b * Q4_QSA_IDX_DIM);
-                    float sc = 0.0f;
-                    for (uint32_t ih = 0u; ih < 4u; ih++) {
-                        float d = 0.0f;
-                        for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) d += qi[ih][k] * kb[k];
-                        if (isfinite(d) && d > 0.0f) sc += d; /* ReLU, NO 1/sqrt(128)! B4 NaN guard */
-                    }
-                    if (b == n_bid && tail != 0u) sc += 1e9f;
-                    qsa_bscore_t cand = { sc, b };
-                    qsa_heap_push_or_replace(heap_buf, &hsz, k_cap, cand);
-                }
-                qsort(heap_buf, hsz, sizeof(qsa_bscore_t), qsa_cmp_bscore_desc);
-                uint32_t out_n = 0u;
-                for (uint32_t bi = 0u; bi < hsz && out_n < width; bi++) {
-                    uint32_t b = heap_buf[bi].blk;
-                    uint32_t start = b * 4u;
-                    uint32_t cnt   = (b == n_bid) ? tail : 4u;
-                    for (uint32_t c = 0u; c < cnt && out_n < width; c++) {
-                        sel_buf[out_n++] = start + c;
-                    }
-                }
-                if (out_n > 1u) {
-                    qsort(sel_buf, out_n, sizeof(uint32_t), qsa_cmp_u32_asc);
+                    out_n = qsa_idx_finalize_sel_512(heap_buf, hsz, n_bid, tail, width, sel_buf);
                 }
                 sel_ids = (out_n > 0u) ? sel_buf : NULL;
                 n_sel   = out_n;
@@ -1098,8 +2412,7 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 int32_t *dbg_ix = (int32_t *)malloc((size_t)n_kv * sizeof(int32_t));
                 if (dbg_sc && dbg_ix) {
                     for (uint32_t b = 0u; b < n_blks; b++) {
-                        const float *kb = (b == n_bid) ? ix->ix_dead
-                                        : (ix->ix_pooled + (size_t)b * Q4_QSA_IDX_DIM);
+                        const float *kb = qsa_idx_load_blk_f32(ix, b, n_bid, rope_cs_all);
                         float sc = 0.0f;
                         for (uint32_t ih = 0u; ih < 4u; ih++) {
                             float d = 0.0f;
@@ -1149,13 +2462,22 @@ qsa_idx_done: ;
         }
         if (prof) prof->qsa_attn_pcycles += q4_read_pcycles() - ac0;
     }
-    free(heap_buf);
-    free(sel_buf);
+    if (sel_owned) {
+        free(heap_buf);
+        free(sel_buf);
+    }
+
+    if (ctx->loop_extra_pass) {
+        ctx->loop_qsa_k_tmp   = NULL;
+        ctx->loop_qsa_v_tmp   = NULL;
+        ctx->loop_qsa_batch_k = 0u;
+    }
 
     /* Restore indexer snapshot on non-mutating verify */
-    if (nomut && has_idx) {
+    if (nomut && !ctx->loop_extra_pass && has_idx_k) {
         memcpy(ix->ix_tail, ix->snap_tail, sizeof(ix->ix_tail));
         memcpy(ix->ix_dead, ix->snap_dead, sizeof(ix->ix_dead));
+        memcpy(ix->ix_dead_bf16, ix->snap_dead_bf16, sizeof(ix->ix_dead_bf16));
         ix->ix_len = ix->snap_len;
     }
 

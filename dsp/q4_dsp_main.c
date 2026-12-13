@@ -40,6 +40,10 @@ typedef struct {
 } q4_ext_map_entry_t;
 
 #define Q4_WORKER_STACK_BYTES 65536u
+#define Q4_HMX_QUEUE_CAP      16u
+#define Q4_HMX_QUEUE_MASK     (Q4_HMX_QUEUE_CAP - 1u)
+#define Q4_HMX_QUEUE_STACK    32768u
+#define HMX_QUEUE_POLL_COUNT  2000u
 
 typedef struct {
     q4_dsp_session_t *sess;
@@ -47,6 +51,31 @@ typedef struct {
     qurt_thread_t     tid;
     uint8_t          *stack;
 } q4_worker_t;
+
+typedef struct {
+    q4_hmx_job_fn_t fn;
+    void           *arg;
+} q4_hmx_slot_t;
+
+/* B1: Lazy-started, lock-checked SPSC async HMX worker queue.
+ * NEVER spawned on K=1..8 HVX decode (0 threads, 0 overhead).
+ * Locks BOTH HVX-128B and HMX before executing any callback, and unlocks BOTH
+ * before qurt_futex_wait / suspend / exit so all 8 HVX units + HMX stay free. */
+typedef struct {
+    q4_dsp_session_t *sess;
+    qurt_thread_t     tid;
+    uint8_t          *stack;
+    int               started;
+    q4_hmx_slot_t     slots[Q4_HMX_QUEUE_CAP];
+    _Atomic uint32_t  head        __attribute__((aligned(64)));
+    _Atomic uint32_t  tail        __attribute__((aligned(64)));
+    _Atomic uint32_t  inflight    __attribute__((aligned(64)));
+    _Atomic uint32_t  holding_hmx __attribute__((aligned(64)));
+    _Atomic uint32_t  sleeping;
+    _Atomic uint32_t  suspend_req;
+    _Atomic uint32_t  stop_req;
+    _Atomic int32_t   last_err;
+} q4_hmx_queue_t;
 
 struct q4_dsp_session {
     void            *pwr_ctx;
@@ -81,6 +110,9 @@ struct q4_dsp_session {
     void            *job_arg;
     _Atomic uint32_t job_done    __attribute__((aligned(64)));
     _Atomic uint32_t n_sleepers  __attribute__((aligned(64)));
+
+    /* B1: Lazy lock-checked async HMX worker queue (spawned ONLY on batch_k>=16 / ViT!) */
+    q4_hmx_queue_t   hmx_q;
 
     /* Zero-copy shared-memory atomic ring buffer (uncached RPCMEM, 64 KiB) */
     q4_ipc_ring_t   *ring;
@@ -195,29 +227,227 @@ int q4_session_abort_requested(const q4_dsp_session_t *s) {
 q4_vtcm_arena_t *q4_session_vtcm(q4_dsp_session_t *s) { return s ? &s->vtcm : NULL; }
 q4_dma_ctx_t    *q4_session_dma(q4_dsp_session_t *s)  { return s ? &s->dma  : NULL; }
 
+static inline int q4_raw_hmx_lock(q4_dsp_session_t *s) {
+    return s->hmx_lock_via_hap
+         ? HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id)
+         : qurt_hmx_lock();
+}
+
+static inline void q4_raw_hmx_unlock(q4_dsp_session_t *s) {
+    if (s->hmx_lock_via_hap) {
+        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
+    } else {
+        (void)qurt_hmx_unlock();
+    }
+}
+
+/* Pure-HMX async dispatch worker (thread 9 on 12-HW-thread SM8850).
+ * Locks ONLY HMX (NEVER HVX — workers[0..7] already hold all 8/8 hardware HVX units,
+ * and every submitted HMX callback executes zero HVX instructions!). */
+static void q4_session_hmx_thread_entry(void *arg) {
+    q4_hmx_queue_t *q = (q4_hmx_queue_t *)arg;
+    q4_dsp_session_t *s = q->sess;
+    int have_hmx = 0;
+    uint32_t tail = 0u;
+    uint32_t spins = 0u;
+
+    for (;;) {
+        if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) {
+            break;
+        }
+        if (atomic_load_explicit(&q->suspend_req, memory_order_acquire)) {
+            if (have_hmx) {
+                q4_raw_hmx_unlock(s);
+                have_hmx = 0;
+                atomic_store_explicit(&q->holding_hmx, 0u, memory_order_release);
+            }
+            __asm__ volatile("pause(#32)" ::: "memory");
+            spins = 0u;
+            continue;
+        }
+
+        uint32_t head = atomic_load_explicit(&q->head, memory_order_acquire);
+        if (tail != head) {
+            if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) {
+                break;
+            }
+            spins = 0u;
+            q4_hmx_slot_t slot = q->slots[tail & Q4_HMX_QUEUE_MASK];
+            if (!have_hmx) {
+                if (q4_raw_hmx_lock(s) != 0) {
+                    atomic_store_explicit(&q->last_err, Q4_ERR_HMX_LOCK, memory_order_release);
+                    tail++;
+                    atomic_store_explicit(&q->tail, tail, memory_order_release);
+                    atomic_fetch_sub_explicit(&q->inflight, 1u, memory_order_release);
+                    continue;
+                }
+                have_hmx = 1;
+                atomic_store_explicit(&q->holding_hmx, 1u, memory_order_release);
+            }
+            if (slot.fn) {
+                slot.fn(slot.arg);
+            }
+            tail++;
+            atomic_store_explicit(&q->tail, tail, memory_order_release);
+            atomic_fetch_sub_explicit(&q->inflight, 1u, memory_order_release);
+            continue;
+        }
+
+        if (++spins < HMX_QUEUE_POLL_COUNT) {
+            __asm__ volatile("pause(#32)" ::: "memory");
+            continue;
+        }
+
+        /* Idle timeout: MUST unlock HMX before sleeping on futex! */
+        if (have_hmx) {
+            q4_raw_hmx_unlock(s);
+            have_hmx = 0;
+            atomic_store_explicit(&q->holding_hmx, 0u, memory_order_release);
+        }
+        /* Dekker seq_cst sleep protocol on &q->head */
+        atomic_store_explicit(&q->sleeping, 1u, memory_order_seq_cst);
+        uint32_t cur_h = atomic_load_explicit(&q->head, memory_order_seq_cst);
+        if (cur_h == tail &&
+            !atomic_load_explicit(&q->stop_req, memory_order_seq_cst)) {
+            (void)qurt_futex_wait((void *)&q->head, cur_h);
+        }
+        atomic_store_explicit(&q->sleeping, 0u, memory_order_release);
+        if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) {
+            break;
+        }
+        spins = 0u;
+    }
+
+    if (have_hmx) {
+        q4_raw_hmx_unlock(s);
+        atomic_store_explicit(&q->holding_hmx, 0u, memory_order_release);
+    }
+}
+
+static int q4_hmx_queue_ensure_started(q4_dsp_session_t *s) {
+    if (!s || !s->hmx_available) return Q4_ERR_HMX_LOCK;
+    q4_hmx_queue_t *q = &s->hmx_q;
+    if (q->started) return Q4_OK;
+
+    q->sess = s;
+    atomic_store_explicit(&q->head,        0u, memory_order_relaxed);
+    atomic_store_explicit(&q->tail,        0u, memory_order_relaxed);
+    atomic_store_explicit(&q->inflight,    0u, memory_order_relaxed);
+    atomic_store_explicit(&q->holding_hmx, 0u, memory_order_relaxed);
+    atomic_store_explicit(&q->sleeping,    0u, memory_order_relaxed);
+    atomic_store_explicit(&q->suspend_req, 0u, memory_order_relaxed);
+    atomic_store_explicit(&q->stop_req,    0u, memory_order_relaxed);
+    atomic_store_explicit(&q->last_err,    Q4_OK, memory_order_relaxed);
+
+    q->stack = (uint8_t *)memalign(16u, Q4_HMX_QUEUE_STACK);
+    if (!q->stack) return Q4_ERR_HMX_LOCK;
+
+    qurt_thread_attr_t ta;
+    qurt_thread_attr_init(&ta);
+    qurt_thread_attr_set_stack_addr(&ta, q->stack);
+    qurt_thread_attr_set_stack_size(&ta, Q4_HMX_QUEUE_STACK);
+    qurt_thread_attr_set_priority(&ta, 100u);
+    if (qurt_thread_create(&q->tid, &ta, q4_session_hmx_thread_entry, q) != QURT_EOK) {
+        free(q->stack);
+        q->stack = NULL;
+        return Q4_ERR_HMX_LOCK;
+    }
+    q->started = 1;
+    return Q4_OK;
+}
+
+static void q4_hmx_queue_stop(q4_dsp_session_t *s) {
+    if (!s) return;
+    q4_hmx_queue_t *q = &s->hmx_q;
+    if (!q->started) return;
+    (void)q4_session_hmx_wait(s);
+    atomic_store_explicit(&q->suspend_req, 0u, memory_order_seq_cst);
+    atomic_store_explicit(&q->stop_req,    1u, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&q->head,    1u, memory_order_seq_cst);
+    (void)qurt_futex_wake((void *)&q->head, 2);
+    int st = 0;
+    (void)qurt_thread_join(q->tid, &st);
+    for (uint32_t i = 0u; i < Q4_HMX_QUEUE_CAP; i++) {
+        q->slots[i].fn  = NULL;
+        q->slots[i].arg = NULL;
+    }
+    free(q->stack);
+    q->stack   = NULL;
+    q->started = 0;
+    atomic_store_explicit(&q->inflight,    0u, memory_order_relaxed);
+    atomic_store_explicit(&q->holding_hmx, 0u, memory_order_relaxed);
+}
+
+int q4_session_hmx_available(const q4_dsp_session_t *s) {
+    return (s && s->hmx_available) ? 1 : 0;
+}
+
+int q4_session_hmx_submit(q4_dsp_session_t *s, q4_hmx_job_fn_t fn, void *arg) {
+    if (!s || !fn || !s->hmx_available) return Q4_ERR_HMX_LOCK;
+    if (s->hmx_lock_depth > 0) {
+        fn(arg);
+        return Q4_OK;
+    }
+    int rc = q4_hmx_queue_ensure_started(s);
+    if (rc != Q4_OK) return rc;
+
+    q4_hmx_queue_t *q = &s->hmx_q;
+    uint32_t h = atomic_load_explicit(&q->head, memory_order_relaxed);
+    while ((h - atomic_load_explicit(&q->tail, memory_order_acquire)) >= Q4_HMX_QUEUE_CAP) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    q->slots[h & Q4_HMX_QUEUE_MASK].fn  = fn;
+    q->slots[h & Q4_HMX_QUEUE_MASK].arg = arg;
+    atomic_fetch_add_explicit(&q->inflight, 1u, memory_order_release);
+    atomic_store_explicit(&q->head, h + 1u, memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&q->sleeping, memory_order_seq_cst) != 0u, 0)) {
+        (void)qurt_futex_wake((void *)&q->head, 1);
+    }
+    return Q4_OK;
+}
+
+int q4_session_hmx_wait(q4_dsp_session_t *s) {
+    if (!s) return Q4_OK;
+    q4_hmx_queue_t *q = &s->hmx_q;
+    if (!q->started) return Q4_OK;
+    while (atomic_load_explicit(&q->inflight, memory_order_acquire) != 0u) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    return atomic_exchange_explicit(&q->last_err, Q4_OK, memory_order_acq_rel);
+}
+
 int q4_session_lock_hmx(q4_dsp_session_t *s) {
     if (!s || !s->hmx_available) return Q4_ERR_HMX_LOCK;
     if (s->hmx_lock_depth > 0) {
         s->hmx_lock_depth++;
         return Q4_OK;
     }
-    int rc = s->hmx_lock_via_hap
-           ? HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id)
-           : qurt_hmx_lock();
+    /* B1 zero-syscall atomic fast-path when async HMX queue is idle / unspawned (K=1..8!). */
+    q4_hmx_queue_t *q = &s->hmx_q;
+    if (__builtin_expect(
+            atomic_load_explicit(&q->inflight,    memory_order_acquire) != 0u ||
+            atomic_load_explicit(&q->holding_hmx, memory_order_acquire) != 0u, 0)) {
+        atomic_store_explicit(&q->suspend_req, 1u, memory_order_seq_cst);
+        while (atomic_load_explicit(&q->inflight,    memory_order_acquire) != 0u ||
+               atomic_load_explicit(&q->holding_hmx, memory_order_acquire) != 0u) {
+            __asm__ volatile("pause(#16)" ::: "memory");
+        }
+    }
+    int rc = q4_raw_hmx_lock(s);
     if (rc == 0) {
         s->hmx_lock_depth = 1;
         return Q4_OK;
     }
+    atomic_store_explicit(&q->suspend_req, 0u, memory_order_release);
     return Q4_ERR_HMX_LOCK;
 }
 
 void q4_session_unlock_hmx(q4_dsp_session_t *s) {
     if (!s || !s->hmx_available || s->hmx_lock_depth <= 0) return;
     if (--s->hmx_lock_depth > 0) return;
-    if (s->hmx_lock_via_hap) {
-        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
-    } else {
-        (void)qurt_hmx_unlock();
+    q4_raw_hmx_unlock(s);
+    if (__builtin_expect(atomic_load_explicit(&s->hmx_q.suspend_req, memory_order_relaxed) != 0u, 0)) {
+        atomic_store_explicit(&s->hmx_q.suspend_req, 0u, memory_order_release);
     }
 }
 
@@ -260,8 +490,13 @@ static void q4_worker_entry(void *arg) {
             cur = atomic_load_explicit(&s->job_epoch, memory_order_acquire);
         }
         seen = cur;
-        if (s->job_fn) {
-            s->job_fn(s->job_arg, w->worker_id, s->n_workers);
+        if (atomic_load_explicit(&s->pool_stop, memory_order_acquire)) {
+            goto out;
+        }
+        q4_work_fn_t fn  = s->job_fn;
+        void        *arg = s->job_arg;
+        if (fn) {
+            fn(arg, w->worker_id, s->n_workers);
         }
         atomic_fetch_add_explicit(&s->job_done, 1u, memory_order_release);
     }
@@ -272,6 +507,8 @@ out:
 
 static void q4_pool_stop(q4_dsp_session_t *s) {
     if (!s->pool_started) return;
+    s->job_fn  = NULL;
+    s->job_arg = NULL;
     atomic_store_explicit(&s->pool_stop, 1u, memory_order_seq_cst);
     atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_seq_cst);
     (void)qurt_futex_wake((void *)&s->job_epoch, (int)s->n_workers);
@@ -289,6 +526,12 @@ static int q4_pool_start(q4_dsp_session_t *s, uint32_t n_workers) {
     q4_pool_stop(s);
     if (n_workers < 1u) n_workers = 1u;
     if (n_workers > Q4_DSP_MAX_WORKERS) n_workers = Q4_DSP_MAX_WORKERS;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+    {
+        uint32_t max_hvx = s->hvx_128b_units ? s->hvx_128b_units : 6u;
+        if (n_workers > max_hvx) n_workers = max_hvx;
+    }
+#endif
 
     atomic_store(&s->job_epoch, 0u);
     atomic_store(&s->job_done, 0u);
@@ -348,6 +591,8 @@ void q4_pool_dispatch(q4_dsp_session_t *s, q4_work_fn_t fn, void *arg) {
     while (atomic_load_explicit(&s->job_done, memory_order_acquire) < expect) {
         __asm__ volatile("pause(#8)" ::: "memory");
     }
+    s->job_fn  = NULL;
+    s->job_arg = NULL;
 }
 
 /* ---- Local A/B kernel microbench helper (C ref vs v81 VLIW .S) ---- */
@@ -601,6 +846,13 @@ static void q4_accum_prof(q4_prof_t *dst, const q4_prof_t *src) {
     dst->exp_unique_total        += src->exp_unique_total;
     dst->scalar_fallbacks        += src->scalar_fallbacks;
     dst->tile32_scalar_fallbacks += src->tile32_scalar_fallbacks;
+    {
+        uint32_t sp = q4_prof_get_loop_passes(src);
+        uint32_t se = q4_prof_get_loop_exits_p1_p2(src);
+        if (sp || se) {
+            q4_prof_add_loop_stats(dst, sp, (se >> 16) & 0xFFFFu, se & 0xFFFFu);
+        }
+    }
 }
 
 static void q4_ext_map_record(q4_dsp_session_t *s, int32_t fd, uint64_t va,
@@ -807,6 +1059,19 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                     size_t slt_b = (size_t)ch->max_slots * sizeof(q4_exp_slot_t);
                     if (lkp_b > 0u) q4_dcache_invalidate((const uint8_t *)ch + ch->lookup_table_off, lkp_b);
                     if (slt_b > 0u) q4_dcache_invalidate((const uint8_t *)ch + ch->slots_off, slt_b);
+                }
+            }
+            {
+                uint64_t lbind_va = q4_state_get_loop_bind_vaddr(&s->state);
+                if (lbind_va != 0ULL) {
+                    const q4_loop_bind_desc_t *lb = (const q4_loop_bind_desc_t *)(uintptr_t)lbind_va;
+                    q4_dcache_invalidate(lb, sizeof(*lb));
+                    if (lb->magic == Q4_LOOP_BIND_MAGIC && lb->q4lp_dsp_vaddr != 0ULL &&
+                        lb->q4lp_bytes >= Q4_LOOP_HDR_BYTES &&
+                        lb->q4lp_bytes <= 128ULL * 1024ULL * 1024ULL) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)lb->q4lp_dsp_vaddr,
+                                             (size_t)lb->q4lp_bytes);
+                    }
                 }
             }
             if (st == Q4_OK) {
@@ -1217,6 +1482,21 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 st = Q4_ERR_INVALID_ARG;
             }
             break;
+        case Q4_OP_VISION_VIT_ENCODE: {
+            const uint32_t n_patches = (uint32_t)cmd->arg[0];
+            const uint32_t enc_flags = (uint32_t)cmd->arg[3];
+            const uint32_t patch_dim = (enc_flags & Q4_VIS_ENC_FLAG_VIDEO) ? 1536u : 768u;
+            if (cmd->embd_in_vaddr && n_patches > 0u && n_patches <= 4096u) {
+                q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
+                                     (size_t)n_patches * patch_dim * sizeof(float));
+            }
+            st = q4_vision_vit_encode(s, cmd, cpl);
+            if (st == Q4_OK && cmd->hidden_out_vaddr && cpl->n_out > 0u) {
+                q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                (size_t)cpl->n_out * Q4_HIDDEN_SIZE * sizeof(float));
+            }
+            break;
+        }
         case Q4_OP_SHUTDOWN:
             atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
             break;
@@ -1293,6 +1573,7 @@ int q4_dsp_close(remote_handle64 h) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_SUCCESS;
     atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+    q4_hmx_queue_stop(s);
     q4_pool_stop(s);
     q4_engine_destroy(&s->engine);
     q4_ext_unmap_all(s);
@@ -1356,7 +1637,11 @@ int q4_dsp_init_session(
 
     atomic_store_explicit(&s->ring_stop, 0u, memory_order_release);
     if (n_workers == 0u) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+        n_workers = s->hvx_128b_units ? s->hvx_128b_units : 6u; /* 6x 128B HVX on SM8750 v79 */
+#else
         n_workers = s->hvx_128b_units ? s->hvx_128b_units : 8u; /* 8x 128B HVX on SM8850 */
+#endif
     }
     if (q4_pool_start(s, n_workers) != Q4_OK) {
         *active_workers = 0u;
@@ -1364,7 +1649,11 @@ int q4_dsp_init_session(
     }
 
     if (s->ring) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+        s->ring->dsp_arch_rev  = 0x79u;
+#else
         s->ring->dsp_arch_rev  = 0x81u;
+#endif
         s->ring->dsp_clk_mhz   = q4_get_clk_mhz(s);
         s->ring->vtcm_bytes    = s->vtcm.usable_size;
         s->ring->hvx_threads   = s->n_workers;
@@ -1384,7 +1673,10 @@ int q4_dsp_shutdown_session(remote_handle64 h) {
     if (s->ring) {
         __atomic_store_n(&s->ring->dsp_state, (uint32_t)Q4_DSP_SHUTDOWN, __ATOMIC_RELEASE);
         q4_dcache_clean(&s->ring->cmd_tail, Q4_IPC_CACHELINE);
+        s->ring       = NULL;
+        s->ring_bytes = 0u;
     }
+    q4_hmx_queue_stop(s);
     q4_pool_stop(s);
     q4_engine_destroy(&s->engine);
     memset(s->regions, 0, sizeof(s->regions));
@@ -1647,6 +1939,8 @@ int q4_dsp_run_ring_loop(
         q4_cmd_t cmd_local = r->cmds[cidx];
 
         uint64_t cmd_t0_us = HAP_perf_get_time_us();
+        const int commit_was_ref = (cmd_local.opcode == Q4_OP_COMMIT_STATE &&
+                                    s->engine.shadow_was_ref != 0u) ? 1 : 0;
         q4_cpl_t *cpl = &r->cpls[(uint32_t)(cpl_h & Q4_IPC_RING_MASK)];
         q4_dispatch_cmd(s, r, &cmd_local, cpl, hvx_locked);
         uint64_t cmd_t1_us = HAP_perf_get_time_us();
@@ -1668,7 +1962,7 @@ int q4_dsp_run_ring_loop(
 
         done++;
         if (max_cmds > 0u && done >= (uint64_t)max_cmds) break;
-        if ((cmd_local.flags & Q4_STEP_FLAG_REF_C_KERNELS) != 0u) break;
+        if ((cmd_local.flags & Q4_STEP_FLAG_REF_C_KERNELS) != 0u || commit_was_ref) break;
         if ((cmd_t1_us - cmd_t0_us) >= slow_cmd_us) break;
         if ((cmd_t1_us - loop_t0_us) >= slice_us) break;
     }

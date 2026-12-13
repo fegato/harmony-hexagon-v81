@@ -43,6 +43,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <sys/auxv.h>
+#endif
 
 #if defined(__linux__) && defined(__has_include)
 #  if __has_include(<linux/dma-buf.h>)
@@ -251,6 +254,10 @@ const char *q4_qtype_name(uint16_t qt) {
         case Q4_QT_HVX_FITQ_T2P5:      return "HVX_FITQ_T2P5";
         case Q4_QT_HVX_FITQ_T3:        return "HVX_FITQ_T3";
         case Q4_QT_HVX_FITQ_T4:        return "HVX_FITQ_T4";
+        case Q4_QT_HVX_P12_BF16:       return "HVX_P12_BF16";
+        case Q4_QT_ENGRAM_P4K_I8:       return "ENGRAM_P4K_I8";
+        case Q4_QT_ENGRAM_P4K_Q4_LLOYD: return "ENGRAM_P4K_Q4_LLOYD";
+        case Q4_QT_ENGRAM_P4K_Q4_SYM:   return "ENGRAM_P4K_Q4_SYM";
         default:                       return "UNKNOWN";
     }
 }
@@ -265,6 +272,7 @@ const char *q4_layout_name(uint8_t layout) {
         case Q4_LAYOUT_HVX_TILE32:    return "HVX_TILE32";
         case Q4_LAYOUT_HVX_TRELLIS32: return "HVX_TRELLIS32";
         case Q4_LAYOUT_HVX_FITQ32:    return "HVX_FITQ32";
+        case Q4_LAYOUT_HVX_P12:       return "HVX_P12";
         default:                      return "UNKNOWN";
     }
 }
@@ -395,14 +403,670 @@ static double read_thermal_c(void) {
     return best;
 }
 
+int q4_parse_meminfo_buf(const char *buf,
+                         double *out_mem_total_mb,
+                         double *out_mem_avail_mb,
+                         double *out_swap_total_mb,
+                         double *out_cached_mb) {
+    if (out_mem_total_mb)  *out_mem_total_mb  = 0.0;
+    if (out_mem_avail_mb)  *out_mem_avail_mb  = 0.0;
+    if (out_swap_total_mb) *out_swap_total_mb = 0.0;
+    if (out_cached_mb)     *out_cached_mb     = 0.0;
+    if (!buf) return -1;
+
+    int matched = 0;
+    bool got_mt = false, got_ma = false, got_st = false, got_ca = false;
+    const char *p = buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        double *dst = NULL;
+        size_t klen = 0u;
+        if (!got_mt && llen > 9u && strncmp(p, "MemTotal:", 9u) == 0) {
+            dst = out_mem_total_mb; klen = 9u; got_mt = true; matched++;
+        } else if (!got_ma && llen > 13u && strncmp(p, "MemAvailable:", 13u) == 0) {
+            dst = out_mem_avail_mb; klen = 13u; got_ma = true; matched++;
+        } else if (!got_st && llen > 10u && strncmp(p, "SwapTotal:", 10u) == 0) {
+            dst = out_swap_total_mb; klen = 10u; got_st = true; matched++;
+        } else if (!got_ca && llen > 7u && strncmp(p, "Cached:", 7u) == 0) {
+            dst = out_cached_mb; klen = 7u; got_ca = true; matched++;
+        }
+        if (klen > 0u && dst) {
+            const char *q = p + klen;
+            const char *end = p + llen;
+            while (q < end && !isdigit((unsigned char)*q)) q++;
+            if (q < end) {
+                *dst = strtod(q, NULL) / 1024.0;
+            }
+        }
+        if (got_mt && got_ma && got_st && got_ca) break;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return matched;
+}
+
 void q4_read_sys_info(q4_sys_info_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->vm_rss_mb     = read_proc_kb("/proc/self/status", "VmRSS:") / 1024.0;
-    out->mem_total_mb  = read_proc_kb("/proc/meminfo", "MemTotal:") / 1024.0;
-    out->mem_avail_mb  = read_proc_kb("/proc/meminfo", "MemAvailable:") / 1024.0;
-    out->page_cache_mb = read_proc_kb("/proc/meminfo", "Cached:") / 1024.0;
-    out->thermal_c     = read_thermal_c();
+    out->vm_rss_mb = read_proc_kb("/proc/self/status", "VmRSS:") / 1024.0;
+    FILE *mf = fopen("/proc/meminfo", "r");
+    if (mf) {
+        char mbuf[8192];
+        size_t nr = fread(mbuf, 1u, sizeof(mbuf) - 1u, mf);
+        fclose(mf);
+        mbuf[nr] = '\0';
+        (void)q4_parse_meminfo_buf(mbuf,
+                                   &out->mem_total_mb,
+                                   &out->mem_avail_mb,
+                                   &out->swap_total_mb,
+                                   &out->page_cache_mb);
+    }
+    out->thermal_c = read_thermal_c();
+}
+
+bool q4_arm64_has_i8mm(void) {
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+#  if defined(__ARM_FEATURE_MATMUL_INT8)
+    return true;
+#  elif defined(__linux__) || defined(__ANDROID__)
+    static _Atomic int s_has_i8mm = -1;
+    int v = atomic_load_explicit(&s_has_i8mm, memory_order_relaxed);
+    if (v < 0) {
+        unsigned long hw2 = getauxval(26 /* AT_HWCAP2 */);
+        v = ((hw2 & (1UL << 13 /* HWCAP2_I8MM */)) != 0UL) ? 1 : 0;
+        atomic_store_explicit(&s_has_i8mm, v, memory_order_relaxed);
+    }
+    return v != 0;
+#  else
+    return false;
+#  endif
+#else
+    return false;
+#endif
+}
+
+#if !defined(Q4_ANDROID_APK_DLOPEN)
+bool q4_fastrpc_dl_available(void) {
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    return true;
+#else
+    return false;
+#endif
+}
+#endif
+
+size_t q4_page_align_bytes(void) {
+    static _Atomic size_t s_align = 0u;
+    size_t a = atomic_load_explicit(&s_align, memory_order_relaxed);
+    if (a == 0u) {
+        long ps = sysconf(_SC_PAGESIZE);
+        a = (ps > 4096L && (ps & (ps - 1L)) == 0L) ? (size_t)ps : 4096u;
+        atomic_store_explicit(&s_align, a, memory_order_relaxed);
+    }
+    return a;
+}
+
+const char *q4_loop_mode_to_str(q4_loop_mode_t m) {
+    switch (m) {
+        case Q4_LOOP_AUTO: return "auto";
+        case Q4_LOOP_T2:   return "t2";
+        case Q4_LOOP_T3:   return "t3";
+        case Q4_LOOP_OFF:
+        default:           return "off";
+    }
+}
+
+bool q4_loop_mode_from_str(const char *s, q4_loop_mode_t *out) {
+    if (!s || !out) return false;
+    if (strcasecmp(s, "off") == 0 || strcasecmp(s, "none") == 0 || strcmp(s, "0") == 0) {
+        *out = Q4_LOOP_OFF; return true;
+    }
+    if (strcasecmp(s, "auto") == 0) { *out = Q4_LOOP_AUTO; return true; }
+    if (strcasecmp(s, "t2") == 0 || strcmp(s, "2") == 0) { *out = Q4_LOOP_T2; return true; }
+    if (strcasecmp(s, "t3") == 0 || strcmp(s, "3") == 0) { *out = Q4_LOOP_T3; return true; }
+    return false;
+}
+
+int q4_host_p12_validate_blob(const uint8_t *blob, size_t blob_bytes,
+                              uint32_t expected_rows, uint32_t expected_cols) {
+    if (!blob || blob_bytes < 512u) return Q4_ERR_BAD_MAGIC;
+    q4_p12_mat_hdr_t hdr;
+    memcpy(&hdr, blob, sizeof(hdr));
+    if (hdr.magic != Q4_P12_MAT_MAGIC || hdr.version != Q4_P12_VERSION) return Q4_ERR_BAD_MAGIC;
+    if ((hdr.flags & Q4_P12_FLAG_ZERO_SM_ON_15) == 0u ||
+        (hdr.flags & Q4_P12_FLAG_GUARD_TAIL_128B) == 0u) return Q4_ERR_INVALID_ARG;
+    if (hdr.exp_lut[15] != 0u || hdr.lut_hi_16[15] != 0u || hdr.lut_lo_16[15] != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    for (uint32_t c = 0u; c < 15u; c++) {
+        if (hdr.lut_hi_16[c] != (uint8_t)(hdr.exp_lut[c] >> 1) ||
+            hdr.lut_lo_16[c] != (uint8_t)((hdr.exp_lut[c] & 1u) << 7)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    if (hdr.n_rows == 0u || hdr.k_cols == 0u || (hdr.k_cols & 127u) != 0u) return Q4_ERR_INVALID_ARG;
+    if ((hdr.flags & Q4_P12_FLAG_EX_SPLIT256) != 0u && (hdr.k_cols & 255u) != 0u) return Q4_ERR_INVALID_ARG;
+    if (expected_rows > 0u && hdr.n_rows != expected_rows) return Q4_ERR_INVALID_ARG;
+    if (expected_cols > 0u && hdr.k_cols != expected_cols) return Q4_ERR_INVALID_ARG;
+    if (hdr.total_bytes < 512u || (size_t)hdr.total_bytes > blob_bytes) return Q4_ERR_INVALID_ARG;
+
+    const uint64_t payload_lim = (uint64_t)hdr.total_bytes - 128ULL;
+    const uint64_t sm_bytes = (uint64_t)hdr.n_rows * (uint64_t)hdr.k_cols;
+    const uint64_t ex_bytes = (uint64_t)hdr.n_rows * ((uint64_t)hdr.k_cols >> 1);
+    const uint64_t rp_bytes = ((uint64_t)hdr.n_rows + 1ULL) * 4ULL;
+    const uint64_t ec_bytes = (uint64_t)hdr.nnz_esc * 4ULL;
+    const uint64_t ev_bytes = (uint64_t)hdr.nnz_esc * 4ULL;
+    const uint32_t offs[5]  = { hdr.sm_off, hdr.ex_off, hdr.rowptr_off, hdr.ecol_off, hdr.ev_off };
+    const uint64_t szs[5]   = { sm_bytes, ex_bytes, rp_bytes, ec_bytes, ev_bytes };
+    for (int i = 0; i < 5; i++) {
+        if (szs[i] == 0ULL && offs[i] == 0u) continue;
+        if ((offs[i] & 127u) != 0u || offs[i] < 384u) return Q4_ERR_INVALID_ARG;
+        if ((uint64_t)offs[i] > payload_lim || szs[i] > payload_lim - (uint64_t)offs[i]) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    const uint32_t *rp = (const uint32_t *)(blob + hdr.rowptr_off);
+    if (rp[0] != 0u || rp[hdr.n_rows] != hdr.nnz_esc) return Q4_ERR_INVALID_ARG;
+    for (uint32_t r = 0u; r < hdr.n_rows; r++) {
+        if (rp[r] > rp[r + 1u]) return Q4_ERR_INVALID_ARG;
+    }
+    const uint8_t *tail = blob + payload_lim;
+    for (size_t i = 0u; i < 128u; i++) {
+        if (tail[i] != 0u) return Q4_ERR_INVALID_ARG;
+    }
+    return Q4_OK;
+}
+
+int q4_loop_validate_header(const q4_loop_header_t *hdr, uint64_t file_bytes) {
+    if (!hdr) return Q4_ERR_INVALID_ARG;
+    if (hdr->magic != Q4_MAGIC_LOOP || hdr->version != Q4_LOOP_VERSION) return Q4_ERR_BAD_MAGIC;
+    /* Fail-closed zero-LoRA guard (WAVE6_P12_AND_LOOPED_SPEC.md §2.1 & Invariant 4) */
+    if (hdr->lora_b_param_count != 0u) return Q4_ERR_INVALID_ARG;
+    if (hdr->core_start != 12u || hdr->core_end != 28u) return Q4_ERR_INVALID_ARG;
+    if (hdr->hc_count != Q4_HC_STREAMS || hdr->hidden_size != Q4_HIDDEN_SIZE) return Q4_ERR_INVALID_ARG;
+    if (hdr->rank == 0u || hdr->rank > Q4_LOOP_MAX_RANK) return Q4_ERR_INVALID_ARG;
+    if (hdr->num_passes < 2u || hdr->num_passes > Q4_LOOP_MAX_PASSES) return Q4_ERR_INVALID_ARG;
+    if (hdr->n_mixers > Q4_LOOP_MAX_MIXERS) return Q4_ERR_INVALID_ARG;
+    for (uint32_t mi = 0u; mi < hdr->n_mixers; mi++) {
+        if (hdr->mixer_layers[mi] < (int32_t)hdr->core_start ||
+            hdr->mixer_layers[mi] >= (int32_t)hdr->core_end) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    if (!isfinite(hdr->tau_p1) || !isfinite(hdr->tau_p2) || !isfinite(hdr->loop_cd_omega)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->mat_qtype != 0u && hdr->mat_qtype != Q4_QT_BF16 && hdr->mat_qtype != Q4_QT_HVX_P12_BF16) {
+        return Q4_ERR_UNSUPPORTED_QT;
+    }
+    const uint64_t cd = (uint64_t)hdr->hc_count * (uint64_t)hdr->hidden_size;
+    const uint64_t P  = (uint64_t)hdr->num_passes - 1ULL;
+    const uint64_t M  = (uint64_t)hdr->n_mixers;
+    const uint64_t R  = (uint64_t)hdr->rank;
+    const uint64_t vec_count = 2ULL + 2ULL * P + M * (1ULL + 2ULL * P);
+    const uint64_t vec_bytes = vec_count * cd * 4ULL;
+    uint64_t min_bytes = Q4_LOOP_HDR_BYTES + vec_bytes;
+    if (hdr->mat_qtype == 0u || hdr->mat_qtype == Q4_QT_BF16) {
+        const uint64_t mat_bytes = (3ULL + 2ULL * M) * R * cd * 2ULL;
+        min_bytes += mat_bytes;
+    } else {
+        /* 2 workspace + 2*M mixer P12B matrices (each >= 512 B) */
+        min_bytes += (2ULL + 2ULL * M) * 512ULL;
+    }
+    if (file_bytes < min_bytes) return Q4_ERR_INVALID_ARG;
+    return Q4_OK;
+}
+
+void q4_loop_compute_slab_layout(uint64_t q4lp_file_bytes, q4_loop_slab_layout_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->bind_off         = 0ULL;
+    out->q4lp_off         = 4096ULL;
+    /* Guarantee >= 128 B mapped zeroed guard tail past q4lp_file_bytes (HexPiston TLB invariant) */
+    out->q4lp_alloc_bytes = q4_align_up_u64(q4lp_file_bytes + 128ULL, 4096ULL);
+    out->snap_s_off       = out->q4lp_off + out->q4lp_alloc_bytes;
+    out->snap_conv_off    = out->snap_s_off + Q4_LOOP_CORE_GDN_SNAP_S_BYTES;
+    out->total_bytes      = q4_align_up_u64(out->snap_conv_off + Q4_LOOP_CORE_GDN_SNAP_CONV_BYTES, 4096ULL);
+}
+
+bool q4_probe_dsp_device_paths(const char *const *paths, size_t n_paths) {
+    if (!paths || n_paths == 0u) return false;
+    for (size_t i = 0u; i < n_paths; i++) {
+        /* Android 16 /dev/fastrpc-cdsp is crw-rw-r-- (0664 system:system); libcdsprpc.so
+         * opens it O_RDONLY + ioctl, so R_OK is the exact valid accessibility check. */
+        if (paths[i] && paths[i][0] && access(paths[i], R_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int q4_probe_device_json(const char *dsp_lib_dir, char *out, size_t cap) {
+    if (!out || cap < 64u) return -1;
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    const bool has_cdsprpc = q4_fastrpc_dl_available();
+    const bool has_i8mm    = q4_arm64_has_i8mm();
+    const size_t page_sz   = q4_page_align_bytes();
+    static const char *const kDspDevs[4] = {
+        "/dev/fastrpc-cdsp",
+        "/dev/adsprpc-smd",
+        "/dev/fastrpc-cdsp-secure",
+        "/dev/fastrpc-nsp1000"
+    };
+    const bool dsp_dev     = q4_probe_dsp_device_paths(kDspDevs, 4u);
+    bool skel_found = false;
+    if (dsp_lib_dir && dsp_lib_dir[0]) {
+        char pbuf[512];
+        int pn = snprintf(pbuf, sizeof(pbuf), "%s/libq4_dsp_skel.so", dsp_lib_dir);
+        if (pn > 0 && (size_t)pn < sizeof(pbuf) && access(pbuf, R_OK) == 0) {
+            skel_found = true;
+        }
+    }
+    int n = snprintf(out, cap,
+                     "{\"has_cdsprpc\":%s,\"has_i8mm\":%s,"
+                     "\"mem_total_mb\":%.1f,\"mem_avail_mb\":%.1f,\"swap_total_mb\":%.1f,"
+                     "\"page_size\":%zu,"
+                     "\"dsp_device_present\":%s,\"dsp_skel_found\":%s}",
+                     has_cdsprpc ? "true" : "false",
+                     has_i8mm ? "true" : "false",
+                     si.mem_total_mb,
+                     si.mem_avail_mb,
+                     si.swap_total_mb,
+                     page_sz,
+                     dsp_dev ? "true" : "false",
+                     skel_found ? "true" : "false");
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+static inline void q4_arm64_dsb_osh(void) {
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+    __asm__ volatile("dsb osh" ::: "memory");
+#endif
+}
+
+const char *q4_fastrpc_err_reason(int rc) {
+    if (rc == 0) return "OK";
+    if (rc == -EACCES || rc == -EPERM) {
+        return "EACCES: Permission denied accessing CDSP FastRPC device node (SELinux/OEM policy)";
+    }
+    if (rc == -ENOENT) {
+        return "ENOENT: CDSP FastRPC device node or library not found on this device";
+    }
+    if (rc == -ENODEV) {
+        return "ENODEV: Hexagon CDSP device unavailable on this SoC";
+    }
+    if (rc == -ENOMEM) {
+        return "ENOMEM: Insufficient memory for FastRPC probe allocation";
+    }
+    if (rc == -ETIMEDOUT) {
+        return "ETIMEDOUT: Hexagon CDSP probe timed out";
+    }
+    uint32_t u = (uint32_t)rc;
+    switch (u) {
+        case 0x80000414u:
+            return "AEE_EUNSUPPORTED: FastRPC operation unsupported on this SoC/firmware";
+        case 0x80000415u:
+            return "AEE_EPRIVLEVEL: Unsigned PD / CDSP privilege denied by OEM SELinux or firmware";
+        case 0x80000481u:
+            return "AEE_EUNSIGNEDMOD: Unsigned CDSP module loading blocked by OEM firmware";
+        case 0x80000600u:
+            return "AEE_ERPC: FastRPC transport failure (CDSP session rejected or crashed)";
+        case 0x8000040Du:
+            return "AEE_EBADSTATE: FastRPC CDSP session reset or bad state (watchdog/PD crash)";
+        case 0x80000406u:
+            return "AEE_ENOSUCHMOD: libq4_dsp_skel.so not found or incompatible ELF arch for CDSP";
+        case 0x80000402u:
+            return "AEE_ENOMEMORY: CDSP FastRPC session out of memory";
+        case 0x8000040Cu:
+            return "AEE_EBADPARM: Invalid FastRPC parameter";
+        case 0x80000413u:
+            return "AEE_ENOTALLOWED: FastRPC operation not allowed by OEM policy";
+        default:
+            return "FastRPC error (see rc_hex for Qualcomm AEEStdErr / errno code)";
+    }
+}
+
+static bool q4_json_append_raw(char *out, size_t cap, size_t *pos, const char *s) {
+    if (!out || !pos || !s) return false;
+    size_t slen = strlen(s);
+    if (*pos + slen >= cap) return false;
+    memcpy(out + *pos, s, slen);
+    *pos += slen;
+    out[*pos] = '\0';
+    return true;
+}
+
+static bool q4_json_append_escaped_str(char *out, size_t cap, size_t *pos, const char *s) {
+    if (!q4_json_append_raw(out, cap, pos, "\"")) return false;
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            char esc[8];
+            const char *rep = NULL;
+            switch (*p) {
+                case '"':  rep = "\\\""; break;
+                case '\\': rep = "\\\\"; break;
+                case '\b': rep = "\\b";  break;
+                case '\f': rep = "\\f";  break;
+                case '\n': rep = "\\n";  break;
+                case '\r': rep = "\\r";  break;
+                case '\t': rep = "\\t";  break;
+                default:
+                    if (*p < 0x20u) {
+                        snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
+                        rep = esc;
+                    } else {
+                        esc[0] = (char)*p;
+                        esc[1] = '\0';
+                        rep = esc;
+                    }
+                    break;
+            }
+            if (!q4_json_append_raw(out, cap, pos, rep)) return false;
+        }
+    }
+    return q4_json_append_raw(out, cap, pos, "\"");
+}
+
+int q4_format_npu_probe_json(const q4_npu_probe_result_t *r, char *out, size_t cap) {
+    if (!r || !out || cap < 128u) return -1;
+    size_t pos = 0u;
+    out[0] = '\0';
+    char tmp[384];
+
+    int n0 = snprintf(tmp, sizeof(tmp), "{\"ok\":%s,\"stage\":", r->ok ? "true" : "false");
+    if (n0 < 0 || (size_t)n0 >= sizeof(tmp) || !q4_json_append_raw(out, cap, &pos, tmp)) return -1;
+    if (!q4_json_append_escaped_str(out, cap, &pos, r->stage[0] ? r->stage : "unknown")) return -1;
+
+    int n1 = snprintf(tmp, sizeof(tmp), ",\"rc\":%d,\"rc_hex\":\"0x%08x\",\"reason\":",
+                      r->rc, (unsigned)(uint32_t)r->rc);
+    if (n1 < 0 || (size_t)n1 >= sizeof(tmp) || !q4_json_append_raw(out, cap, &pos, tmp)) return -1;
+    if (!q4_json_append_escaped_str(out, cap, &pos, r->reason[0] ? r->reason : q4_fastrpc_err_reason(r->rc))) {
+        return -1;
+    }
+
+    int n2 = snprintf(tmp, sizeof(tmp),
+                      ",\"has_cdsprpc\":%s,\"dsp_device_present\":%s,\"dsp_skel_found\":%s,"
+                      "\"unsigned_pd_ok\":%s,\"ping_ok\":%s,\"vtcm_mb\":%.2f,\"dma40_ok\":%s,"
+                      "\"mem_total_mb\":%.1f,\"mem_avail_mb\":%.1f,\"swap_total_mb\":%.1f}",
+                      r->has_cdsprpc ? "true" : "false",
+                      r->dsp_device_present ? "true" : "false",
+                      r->dsp_skel_found ? "true" : "false",
+                      r->unsigned_pd_ok ? "true" : "false",
+                      r->ping_ok ? "true" : "false",
+                      r->vtcm_mb,
+                      r->dma40_ok ? "true" : "false",
+                      r->mem_total_mb,
+                      r->mem_avail_mb,
+                      r->swap_total_mb);
+    if (n2 < 0 || (size_t)n2 >= sizeof(tmp) || !q4_json_append_raw(out, cap, &pos, tmp)) return -1;
+    return (int)pos;
+}
+
+int q4_probe_npu_fastrpc(const char *dsp_lib_dir, char *out, size_t cap) {
+    if (!out || cap < 128u) return -1;
+
+    q4_npu_probe_result_t r;
+    memset(&r, 0, sizeof(r));
+
+    /* Step 1: Parse physical RAM + SwapTotal from /proc/meminfo (ignores OEM virtual RAM) */
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    r.mem_total_mb  = si.mem_total_mb;
+    r.mem_avail_mb  = si.mem_avail_mb;
+    r.swap_total_mb = si.swap_total_mb;
+
+    /* Step 2: Check runtime dlopen("libcdsprpc.so") availability */
+    r.has_cdsprpc = q4_fastrpc_dl_available();
+
+    /* Step 3: Probe CDSP FastRPC device nodes (recording EACCES vs ENOENT accurately) */
+    static const char *const kDspDevs[4] = {
+        "/dev/fastrpc-cdsp",
+        "/dev/adsprpc-smd",
+        "/dev/fastrpc-cdsp-secure",
+        "/dev/fastrpc-nsp1000"
+    };
+    bool saw_eacces = false;
+    int last_dev_errno = ENOENT;
+    for (size_t i = 0u; i < 4u; i++) {
+        if (access(kDspDevs[i], R_OK) == 0) {
+            r.dsp_device_present = true;
+            break;
+        }
+        int e = errno;
+        if (e == EACCES || e == EPERM) saw_eacces = true;
+        if (e != 0) last_dev_errno = e;
+    }
+
+    /* Step 4: Configure ADSP_LIBRARY_PATH/CDSP_LIBRARY_PATH (never LD_LIBRARY_PATH!) & check skel */
+    if (dsp_lib_dir && dsp_lib_dir[0]) {
+        const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
+        char envbuf[1024];
+        snprintf(envbuf, sizeof(envbuf), "%s;%s", dsp_lib_dir, sys_paths);
+        (void)setenv("ADSP_LIBRARY_PATH", envbuf, 1);
+        (void)setenv("CDSP_LIBRARY_PATH", envbuf, 1);
+
+        char skel_path[512];
+        int pn = snprintf(skel_path, sizeof(skel_path), "%s/libq4_dsp_skel.so", dsp_lib_dir);
+        if (pn > 0 && (size_t)pn < sizeof(skel_path) && access(skel_path, R_OK) == 0) {
+            r.dsp_skel_found = true;
+        }
+    } else if (access("/vendor/dsp/cdsp/libq4_dsp_skel.so", R_OK) == 0) {
+        r.dsp_skel_found = true;
+    }
+
+    /* Fail closed on first failed prerequisite (in exact steps 2 -> 3 -> 4 order) */
+    if (!r.has_cdsprpc) {
+        snprintf(r.stage, sizeof(r.stage), "dlopen");
+        r.rc = -ENOENT;
+        snprintf(r.reason, sizeof(r.reason),
+                 "libcdsprpc.so unavailable via dlopen (non-Snapdragon SoC or blocked vendor lib)");
+        return q4_format_npu_probe_json(&r, out, cap);
+    }
+    if (!r.dsp_device_present) {
+        snprintf(r.stage, sizeof(r.stage), "dsp_device");
+        r.rc = saw_eacces ? -EACCES : -(last_dev_errno ? last_dev_errno : ENOENT);
+        snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(r.rc));
+        return q4_format_npu_probe_json(&r, out, cap);
+    }
+    if (!r.dsp_skel_found) {
+        snprintf(r.stage, sizeof(r.stage), "dsp_skel");
+        r.rc = (int)0x80000406u; /* AEE_ENOSUCHMOD */
+        snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(r.rc));
+        return q4_format_npu_probe_json(&r, out, cap);
+    }
+
+    /* Step 5: Live CDSP Unsigned PD open -> caps -> 64 KiB ring -> Q4_OP_PING -> 64 KiB dma40 -> zero-leak close */
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    {
+        remote_handle64 h = (remote_handle64)-1;
+        bool dsp_open = false;
+        void *rp = NULL;
+        int ring_fd = -1;
+        bool ring_dsp_mapped = false;
+        bool ring_va_mapped = false;
+        bool sess_inited = false;
+        void *d40_p = NULL;
+        int d40_fd = -1;
+        bool d40_dsp_mapped = false;
+        bool d40_va_mapped = false;
+
+        struct remote_rpc_control_unsigned_module um;
+        memset(&um, 0, sizeof(um));
+        um.domain = CDSP_DOMAIN_ID;
+        um.enable = 1;
+        int rc = remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
+        if (rc != 0) {
+            snprintf(r.stage, sizeof(r.stage), "unsigned_pd");
+            r.rc = rc;
+            snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(rc));
+            goto probe_cleanup;
+        }
+
+        rc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &h);
+        if (rc != 0) {
+            snprintf(r.stage, sizeof(r.stage), "dsp_open");
+            r.rc = rc;
+            snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(rc));
+            goto probe_cleanup;
+        }
+        dsp_open = true;
+        r.unsigned_pd_ok = true;
+
+        uint32_t abi = 0u, hwt = 0u, hvx = 0u, hmx = 0u, vtcm = 0u, clk = 0u;
+        int32_t pwr_rc = -1, hmx_rc = -1;
+        if (q4_dsp_get_caps(h, &abi, &hwt, &hvx, &hmx, &vtcm, &clk, &pwr_rc, &hmx_rc) == 0) {
+            r.vtcm_mb = (double)vtcm / (1024.0 * 1024.0);
+        }
+
+        rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, 65536u);
+        if (!rp) {
+            snprintf(r.stage, sizeof(r.stage), "ring_alloc");
+            r.rc = -ENOMEM;
+            snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(r.rc));
+            goto probe_cleanup;
+        }
+        memset(rp, 0, 65536u);
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)rp;
+        ring_fd = rpcmem_to_fd(rp);
+        ring->magic                   = Q4_IPC_MAGIC;
+        ring->abi_version             = Q4_IPC_ABI_VERSION;
+        ring->ring_bytes              = (uint32_t)sizeof(q4_ipc_ring_t);
+        ring->ring_cap                = Q4_IPC_RING_CAP;
+        ring->doorbell_mode           = Q4_DOORBELL_ADAPTIVE;
+        ring->spin_iters_before_yield = 50000u;
+        ring->requested_threads       = 1u;
+        ring->watchdog_max_pcycles    = (clk ? (uint64_t)clk : 2112ULL) * 1000000ULL;
+
+        rc = fastrpc_mmap(CDSP_DOMAIN_ID, ring_fd, rp, 0, 65536u, FASTRPC_MAP_FD);
+        if (rc != 0) {
+            snprintf(r.stage, sizeof(r.stage), "ring_mmap");
+            r.rc = rc;
+            snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(rc));
+            goto probe_cleanup;
+        }
+        ring_dsp_mapped = true;
+
+        int32_t mrc = -1;
+        uint64 r_dva = 0ULL, r_dpa = 0ULL;
+        rc = q4_dsp_map_fd_va(h, ring_fd, &mrc, &r_dva, &r_dpa);
+        if (rc == 0 && mrc == 0) {
+            ring_va_mapped = true;
+        }
+        if (rc != 0 || mrc != 0 || r_dva == 0ULL) {
+            snprintf(r.stage, sizeof(r.stage), "ring_map_va");
+            r.rc = (rc != 0) ? rc : ((mrc != 0) ? mrc : -EIO);
+            snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(r.rc));
+            goto probe_cleanup;
+        }
+
+        uint32_t act_w = 0u;
+        q4_arm64_dsb_osh();
+        rc = q4_dsp_init_session(h, r_dva, 65536u, 1u, 0u, &act_w);
+        if (rc != 0) {
+            snprintf(r.stage, sizeof(r.stage), "init_session");
+            r.rc = rc;
+            snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(rc));
+            goto probe_cleanup;
+        }
+        sess_inited = true;
+
+        q4_cmd_t pcmd;
+        memset(&pcmd, 0, sizeof(pcmd));
+        pcmd.seq    = 1ULL;
+        pcmd.opcode = Q4_OP_PING;
+        ring->cmds[0] = pcmd;
+        q4_arm64_dsb_osh();
+        __atomic_store_n(&ring->cmd_head, 1ULL, __ATOMIC_RELEASE);
+        q4_arm64_dsb_osh();
+
+        uint64 done = 0ULL, pcyc = 0ULL;
+        rc = q4_dsp_run_ring_loop(h, 0u, 1u, &done, &pcyc);
+        q4_arm64_dsb_osh();
+        uint64_t chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
+        if (rc != 0 || chead < 1ULL || ring->cpls[0].status != Q4_OK) {
+            snprintf(r.stage, sizeof(r.stage), "ping");
+            r.rc = (rc != 0) ? rc : ((chead >= 1ULL) ? ring->cpls[0].status : -EIO);
+            snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(r.rc));
+            goto probe_cleanup;
+        }
+        __atomic_store_n(&ring->cpl_tail, 1ULL, __ATOMIC_RELEASE);
+        q4_arm64_dsb_osh();
+        r.ping_ok = true;
+
+        /* 64 KiB cached rpcmem + 40-bit extended VA (dma40) verification */
+#ifndef FASTRPC_MAP_FD_EXTENDED
+#  define FASTRPC_MAP_FD_EXTENDED 17
+#endif
+#ifndef FASTRPC_MAP_FD_DELAYED_EXTENDED
+#  define FASTRPC_MAP_FD_DELAYED_EXTENDED 18
+#endif
+#ifdef RPCMEM_FLAG_CACHED
+        const uint32_t probe_rpc_flags = RPCMEM_FLAG_CACHED;
+#else
+        const uint32_t probe_rpc_flags = RPCMEM_DEFAULT_FLAGS;
+#endif
+        d40_p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, probe_rpc_flags, 65536u);
+        if (d40_p) {
+            d40_fd = rpcmem_to_fd(d40_p);
+            if (fastrpc_mmap(CDSP_DOMAIN_ID, d40_fd, d40_p, 0, 65536u,
+                             (enum fastrpc_map_flags)FASTRPC_MAP_FD_EXTENDED) == 0 ||
+                fastrpc_mmap(CDSP_DOMAIN_ID, d40_fd, d40_p, 0, 65536u,
+                             (enum fastrpc_map_flags)FASTRPC_MAP_FD_DELAYED_EXTENDED) == 0) {
+                d40_dsp_mapped = true;
+                int32_t dmrc = -1;
+                uint64 d40_va = 0ULL, d40_pa = 0ULL;
+                if (q4_dsp_map_fd_va(h, d40_fd, &dmrc, &d40_va, &d40_pa) == 0 && dmrc == 0) {
+                    d40_va_mapped = true;
+                    if (q4_va_is_ext40(d40_va)) {
+                        r.dma40_ok = true;
+                    }
+                }
+            }
+        }
+
+        r.ok = true;
+        r.rc = 0;
+        snprintf(r.stage, sizeof(r.stage), "%s", r.dma40_ok ? "ok" : "ok_no_dma40");
+        snprintf(r.reason, sizeof(r.reason), "%s",
+                 r.dma40_ok ? "OK" : "OK (40-bit extended VA unavailable; will use hybrid-cpu Tier-2)");
+
+probe_cleanup:
+        if (sess_inited && dsp_open) {
+            (void)q4_dsp_shutdown_session(h);
+        }
+        if (d40_va_mapped && dsp_open && d40_fd >= 0) {
+            int32_t urc = 0;
+            (void)q4_dsp_unmap_fd_va(h, d40_fd, &urc);
+        }
+        if (d40_dsp_mapped && d40_p && d40_fd >= 0) {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, d40_fd, d40_p, 65536u);
+        }
+        if (ring_va_mapped && dsp_open && ring_fd >= 0) {
+            int32_t urc = 0;
+            (void)q4_dsp_unmap_fd_va(h, ring_fd, &urc);
+        }
+        if (ring_dsp_mapped && rp && ring_fd >= 0) {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, ring_fd, rp, 65536u);
+        }
+        if (dsp_open) {
+            (void)q4_dsp_close(h);
+        }
+        if (d40_p) {
+            rpcmem_free(d40_p);
+        }
+        if (rp) {
+            rpcmem_free(rp);
+        }
+    }
+#else
+    snprintf(r.stage, sizeof(r.stage), "unsupported_build");
+    r.rc = (int)0x80000414u; /* AEE_EUNSUPPORTED */
+    snprintf(r.reason, sizeof(r.reason), "%s", q4_fastrpc_err_reason(r.rc));
+#endif
+    return q4_format_npu_probe_json(&r, out, cap);
 }
 
 /* ---- Signal handling ---- */
@@ -441,6 +1105,42 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->prefill_chunk     = 0u;                 /* 0 = auto (32) */
     cfg->fastrpc_qos_mode  = Q4_FASTRPC_QOS_POLL;/* Live SM8850 -40% RTT (93.7->56.0 us, #129!) */
     cfg->fastrpc_qos_us    = Q4_FASTRPC_QOS_DEF_US; /* 1000 us (hard cap <= 5000, NG-HW-16!) */
+    cfg->moe_top_k         = 0u;                 /* 0 => model default (8); #379 Pillar 1 */
+    cfg->moe_norm_cal      = Q4_MOE_CAL_OFF;
+    cfg->moe_norm_cal_explicit  = false;
+    cfg->allow_ufs_top_k_expand = false;
+}
+
+int q4_moe_resolve_routing(uint8_t req_top_k, uint8_t req_cal, bool cal_explicit,
+                           uint32_t model_k_train,
+                           uint8_t *out_r, uint8_t *out_k_train, uint8_t *out_cal) {
+    if (req_top_k > Q4_MOE_MAX_TOP_K || req_cal > Q4_MOE_CAL_TOKEN_ALPHA) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    uint32_t kt = (model_k_train >= 1u && model_k_train <= Q4_MOE_MAX_TOP_K)
+                ? model_k_train : Q4_TOP_K_EXPERTS;
+    uint8_t r = (req_top_k == 0u) ? (uint8_t)kt : req_top_k;
+    uint8_t cal;
+    if (cal_explicit) {
+        cal = req_cal;
+    } else if (r != (uint8_t)kt) {
+        /* ARM20_BEYOND_DDR_SPEC.md §1.4: auto-enable Watch Your Norms Eq. 4 when r != k_train */
+        cal = Q4_MOE_CAL_TOKEN_ALPHA;
+    } else {
+        cal = Q4_MOE_CAL_OFF;
+    }
+    if (out_r)       *out_r       = r;
+    if (out_k_train) *out_k_train = (uint8_t)kt;
+    if (out_cal)     *out_cal     = cal;
+    return Q4_OK;
+}
+
+bool q4_moe_ufs_guard_allows(uint8_t eff_top_k, uint64_t ram_expert_slots,
+                             uint64_t total_model_experts, bool allow_ufs_expand) {
+    if (eff_top_k <= (uint8_t)Q4_TOP_K_EXPERTS) return true;
+    if (total_model_experts == 0ULL) return true;
+    if (ram_expert_slots >= total_model_experts) return true;
+    return allow_ufs_expand;
 }
 
 uint64_t q4_compute_safe_ram_budget(uint32_t requested_mb, uint64_t mem_total_b, uint64_t mem_avail_b) {
@@ -476,29 +1176,176 @@ uint64_t q4_compute_safe_ram_budget(uint32_t requested_mb, uint64_t mem_total_b,
     return auto_b;
 }
 
-/* Streaming file loader w/ POSIX_FADV_DONTNEED + DMA_BUF_IOCTL_SYNC (zero page-cache bloat) */
-static int load_file_slice_clean(const char *path, uint64_t file_off,
-                                 uint8_t *dst, size_t nbytes, int32_t dmabuf_fd) {
-    if (nbytes == 0) return 0;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    const size_t CH = 4u * 1024u * 1024u;
-    size_t done = 0;
-    while (done < nbytes) {
-        size_t take = nbytes - done;
-        if (take > CH) take = CH;
-        ssize_t r = pread(fd, dst + done, take, (off_t)(file_off + done));
+#if defined(O_DIRECT)
+typedef struct od_slice_job {
+    int            fd;
+    uint64_t       file_off;
+    uint8_t       *dst;
+    size_t         aligned_bytes;
+    size_t         chunk_bytes;
+    _Atomic size_t next_off;
+    _Atomic int    err;
+} od_slice_job_t;
+
+static int od_pread_exact_chunk(int fd, uint8_t *bounce, size_t take, uint64_t foff) {
+    size_t got = 0u;
+    while (got < take) {
+        ssize_t r = pread(fd, bounce + got, take - got, (off_t)(foff + got));
         if (r < 0) {
             if (errno == EINTR) continue;
-            close(fd); return -1;
+            return -1;
         }
-        if (r == 0) { close(fd); return -1; }
-#if defined(POSIX_FADV_DONTNEED)
-        (void)posix_fadvise(fd, (off_t)(file_off + done), r, POSIX_FADV_DONTNEED);
-#endif
-        done += (size_t)r;
+        if (r == 0) return -1;
+        got += (size_t)r;
+        /* Partial non-4KB read breaks O_DIRECT alignment on retry; let buffered fallback handle */
+        if (got < take && (got & 4095u) != 0u) return -1;
     }
-    close(fd);
+    return 0;
+}
+
+static void od_slice_run_loop(od_slice_job_t *j, uint8_t *bounce) {
+    for (;;) {
+        if (atomic_load_explicit(&j->err, memory_order_relaxed)) break;
+        size_t off = atomic_fetch_add_explicit(&j->next_off, j->chunk_bytes, memory_order_relaxed);
+        if (off >= j->aligned_bytes) break;
+        size_t take = j->aligned_bytes - off;
+        if (take > j->chunk_bytes) take = j->chunk_bytes;
+        if (od_pread_exact_chunk(j->fd, bounce, take, j->file_off + (uint64_t)off) != 0) {
+            atomic_store_explicit(&j->err, 1, memory_order_relaxed);
+            break;
+        }
+        memcpy(j->dst + off, bounce, take);
+    }
+}
+
+static void *od_slice_worker_fn(void *arg) {
+    od_slice_job_t *j = (od_slice_job_t *)arg;
+    void *mem = NULL;
+    if (posix_memalign(&mem, q4_page_align_bytes(), j->chunk_bytes) != 0 || !mem) {
+        atomic_store_explicit(&j->err, 1, memory_order_relaxed);
+        return NULL;
+    }
+    od_slice_run_loop(j, (uint8_t *)mem);
+    free(mem);
+    return NULL;
+}
+#endif /* O_DIRECT */
+
+/* Streaming file loader w/ 4-thread O_DIRECT 2 MiB heap-bounce fast path (zero page-cache
+ * churn & zero Android 16 VM_PFNMAP EFAULT NG-ODIR-DMABUF #91!), automatic buffered pread +
+ * POSIX_FADV_DONTNEED fallback on tmpfs/unaligned offsets, and DMA_BUF_IOCTL_SYNC flush. */
+int q4_load_file_slice_clean_ex(const char *path, uint64_t file_off,
+                                uint8_t *dst, size_t nbytes, int32_t dmabuf_fd,
+                                bool *out_odirect) {
+    if (out_odirect) *out_odirect = false;
+    if (nbytes == 0u) return 0;
+    if (!path || !dst) return -1;
+
+    bool loaded = false;
+#if defined(O_DIRECT)
+    if (nbytes >= 4096u && (file_off & 4095ULL) == 0ULL) {
+        int fd_od = open(path, O_RDONLY | O_DIRECT);
+        if (fd_od >= 0 && !q4_odirect_verify_fd(path, fd_od)) {
+            fprintf(stderr, "[fastrpc_bridge] WARNING: O_DIRECT self-test failed on '%s' "
+                    "(FUSE/MediaProvider hazard); falling back to buffered+DONTNEED\n", path);
+            close(fd_od);
+            fd_od = -1;
+        }
+        if (fd_od >= 0) {
+            const size_t CH = 2u * 1024u * 1024u;
+            const size_t aligned_bytes = nbytes & ~((size_t)4095u);
+            const size_t take0 = (aligned_bytes < CH) ? aligned_bytes : CH;
+            void *b0 = NULL;
+            if (posix_memalign(&b0, q4_page_align_bytes(), CH) == 0 && b0) {
+                if (od_pread_exact_chunk(fd_od, (uint8_t *)b0, take0, file_off) == 0) {
+                    memcpy(dst, b0, take0);
+                    bool body_ok = true;
+                    if (aligned_bytes > take0) {
+                        od_slice_job_t job;
+                        job.fd            = fd_od;
+                        job.file_off      = file_off;
+                        job.dst           = dst;
+                        job.aligned_bytes = aligned_bytes;
+                        job.chunk_bytes   = CH;
+                        atomic_init(&job.next_off, take0);
+                        atomic_init(&job.err, 0);
+
+                        /* 4 threads total (3 spawned + caller) for >=16 MiB -> QD=4 UFS 4.1 + 4x fault parallelism */
+                        const int n_spawn = (aligned_bytes >= (16u * 1024u * 1024u)) ? 3 : 0;
+                        pthread_t th[3];
+                        int spawned = 0;
+                        for (int ti = 0; ti < n_spawn; ti++) {
+                            if (pthread_create(&th[ti], NULL, od_slice_worker_fn, &job) == 0) {
+                                spawned++;
+                            }
+                        }
+                        od_slice_run_loop(&job, (uint8_t *)b0);
+                        for (int ti = 0; ti < spawned; ti++) {
+                            pthread_join(th[ti], NULL);
+                        }
+                        if (atomic_load_explicit(&job.err, memory_order_relaxed) != 0) {
+                            body_ok = false;
+                        }
+                    }
+                    if (body_ok) {
+                        if (nbytes > aligned_bytes) {
+                            int fd_t = open(path, O_RDONLY);
+                            if (fd_t >= 0) {
+                                size_t rem = nbytes - aligned_bytes, tdone = 0u;
+                                while (tdone < rem) {
+                                    ssize_t tr = pread(fd_t, dst + aligned_bytes + tdone, rem - tdone,
+                                                       (off_t)(file_off + aligned_bytes + tdone));
+                                    if (tr < 0) {
+                                        if (errno == EINTR) continue;
+                                        body_ok = false; break;
+                                    }
+                                    if (tr == 0) { body_ok = false; break; }
+                                    tdone += (size_t)tr;
+                                }
+#if defined(POSIX_FADV_DONTNEED)
+                                (void)posix_fadvise(fd_t, (off_t)(file_off + aligned_bytes),
+                                                    (off_t)rem, POSIX_FADV_DONTNEED);
+#endif
+                                close(fd_t);
+                            } else {
+                                body_ok = false;
+                            }
+                        }
+                        if (body_ok) {
+                            loaded = true;
+                            if (out_odirect) *out_odirect = true;
+                        }
+                    }
+                }
+                free(b0);
+            }
+            close(fd_od);
+        }
+    }
+#endif /* O_DIRECT */
+
+    if (!loaded) {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return -1;
+        const size_t CH = 4u * 1024u * 1024u;
+        size_t done = 0u;
+        while (done < nbytes) {
+            size_t take = nbytes - done;
+            if (take > CH) take = CH;
+            ssize_t r = pread(fd, dst + done, take, (off_t)(file_off + done));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                close(fd); return -1;
+            }
+            if (r == 0) { close(fd); return -1; }
+#if defined(POSIX_FADV_DONTNEED)
+            (void)posix_fadvise(fd, (off_t)(file_off + done), r, POSIX_FADV_DONTNEED);
+#endif
+            done += (size_t)r;
+        }
+        close(fd);
+    }
+
 #ifdef Q4_HAVE_DMABUF_IOCTL
     if (dmabuf_fd >= 0) {
         struct dma_buf_sync s;
@@ -511,10 +1358,9 @@ static int load_file_slice_clean(const char *path, uint64_t file_off,
     return 0;
 }
 
-static inline void q4_arm64_dsb_osh(void) {
-#if defined(__aarch64__) && !defined(Q4_NO_ASM)
-    __asm__ volatile("dsb osh" ::: "memory");
-#endif
+static int load_file_slice_clean(const char *path, uint64_t file_off,
+                                 uint8_t *dst, size_t nbytes, int32_t dmabuf_fd) {
+    return q4_load_file_slice_clean_ex(path, file_off, dst, nbytes, dmabuf_fd, NULL);
 }
 
 /* ============================================================================
@@ -680,7 +1526,7 @@ typedef struct q4_io_layout {
     size_t total_bytes;
 } q4_io_layout_t;
 
-static void compute_io_layout(uint32_t vocab, q4_io_layout_t *lo) {
+__attribute__((unused)) static void compute_io_layout(uint32_t vocab, q4_io_layout_t *lo) {
     memset(lo, 0, sizeof(*lo));
     size_t off = 0;
     lo->tokens_off     = off; off = (size_t)q4_align_up_u64(off + Q4_LIVE_MAX_BATCH_K * sizeof(uint32_t), 128u);
@@ -784,6 +1630,18 @@ typedef struct q4_slab {
     bool     dsp_va_mapped;
 } q4_slab_t;
 
+/* #401 Wave-4 §4.2: Double-buffered chunk & ViT-overlapped prompt PLE prefetch slot */
+typedef struct q4_ple_prefill_slot {
+    float    *buf;          /* [cap_tok * Q4_PLE_TOTAL_DIM], freed on clear/close (0 B decode RAM!) */
+    uint32_t  cap_tok;
+    uint32_t  start_pos;    /* start index inside hist_tokens */
+    uint32_t  n_tok;        /* exact token count prefetched */
+    int       job_id;       /* >= 0 while async job in-flight, -1 otherwise */
+    bool      valid;        /* true while slot holds active/ready PLE */
+    bool      waited;       /* true once q4_engram_wait_ex has completed */
+    uint64_t  tok_hash;     /* mix64 prefix hash for 100% safety */
+} q4_ple_prefill_slot_t;
+
 struct q4_engine {
     q4_engine_config_t  cfg;
     q4_hw_info_t        hw;
@@ -802,6 +1660,17 @@ struct q4_engine {
 
     bool                has_mtp_file;
     q4_mtp_header_t     mtp_hdr;
+
+    /* Wave-6: optional Q4LP zero-LoRA loop sidecar */
+    bool                has_loop;
+    bool                has_loop_mapped;
+    q4_loop_header_t    loop_hdr;
+    uint64_t            loop_file_bytes;
+    q4_loop_mode_t      active_loop_mode;
+    uint64_t            turn_loop_passes;
+    uint64_t            turn_loop_p1;
+    uint64_t            turn_loop_p2;
+    uint64_t            turn_loop_tokens;
 
     q4_tokenizer_t     *tok;
     q4_engram_ctx_t    *engram;
@@ -866,6 +1735,7 @@ struct q4_engine {
     uint8_t            *href_gdn_state;
     uint8_t            *href_kv_buf;
     uint8_t            *href_ckpt_buf;
+    uint8_t            *href_loop_slab;
     size_t              href_ckpt_bytes;
     float               href_r_mtp[8192];
     int                 href_rm_fd;
@@ -905,6 +1775,19 @@ struct q4_engine {
     uint64_t            cum_prof_steps;
     uint64_t            ple_wait_ns;     /* #150/#154: cumulative wall ns blocked in q4_engram_wait */
     uint64_t            ple_wait_calls;
+    /* #401 Wave-4 §4.2: Disjoint-bus 2T Q4E2 Engram overlap state & telemetry */
+    q4_ple_prefill_slot_t ple_slots[2];  /* double-buffered eng_buf[2] for multi-chunk prefill */
+    q4_ple_prefill_slot_t ple_prompt;    /* full-prompt slot overlapped behind 27L ViT */
+    int32_t            *ple_prompt_ids;  /* exact prompt token copy for 0-collision verification */
+    uint32_t            ple_next_slot;
+    double              ple_k1_ema_us;   /* rolling K=1 Engram work latency EMA (guard >120 us) */
+    uint64_t            ple_k1_samples;
+    uint64_t            ple_k1_ovl_triggers;
+    uint64_t            ple_ovl_saved_ns;/* cumulative wall ns hidden via async Q4E2 overlap */
+    uint64_t            ple_ovl_hits;
+    uint8_t             moe_top_k;       /* #379 Pillar 1: resolved active r (1..16, def 8) */
+    uint8_t             moe_k_train;     /* #379 Pillar 1: resolved training k_train (def 8) */
+    uint8_t             moe_norm_cal;    /* #379 Pillar 1: Q4_MOE_CAL_OFF | TOKEN_ALPHA */
 
     pthread_mutex_t     stat_mu;
     q4_turn_timings_t   live_timings;
@@ -914,6 +1797,10 @@ struct q4_engine {
     _Atomic uint32_t    power_mode;
     _Atomic uint64_t    power_transitions;
     _Atomic uint64_t    last_activity_ns;
+    /* Android PowerManager thermal shedding (ONLY >= 2 MODERATE, never LIGHT=1) */
+    _Atomic int         thermal_status;
+    _Atomic uint32_t    thermal_cpu_cap;
+    _Atomic uint64_t    last_thermal_ns;
 };
 
 static int load_rm_metadata(q4_engine_t *eng, const char *path) {
@@ -946,8 +1833,91 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             fclose(f); return -1;
         }
     }
+    /* Wave-6: validate all Q4_QT_HVX_P12_BF16 dense tensors (P12B header + zeroed +128 B tail) */
+    uint32_t p12_cnt = 0u;
+    for (uint64_t i = 0; i < eng->rm_hdr.tensor_count; i++) {
+        const q4_tensor_desc_t *td = &eng->rm_tensors[i];
+        if (td->qtype != Q4_QT_HVX_P12_BF16) continue;
+        if (td->layout_mode != Q4_LAYOUT_HVX_P12 || td->n_dims != 2u || td->byte_size < 512ULL) {
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            fclose(f); return -1;
+        }
+        q4_p12_mat_hdr_t ph;
+        uint8_t tail128[128];
+        if (fseeko(f, (off_t)td->file_offset, SEEK_SET) != 0 ||
+            fread(&ph, sizeof(ph), 1, f) != 1 ||
+            fseeko(f, (off_t)(td->file_offset + td->byte_size - 128ULL), SEEK_SET) != 0 ||
+            fread(tail128, 1, sizeof(tail128), f) != sizeof(tail128)) {
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            fclose(f); return -1;
+        }
+        bool p12_ok = (ph.magic == Q4_P12_MAT_MAGIC &&
+                       ph.version == Q4_P12_VERSION &&
+                       (ph.flags & Q4_P12_FLAG_ZERO_SM_ON_15) != 0u &&
+                       (ph.flags & Q4_P12_FLAG_GUARD_TAIL_128B) != 0u &&
+                       ph.exp_lut[15] == 0u && ph.lut_hi_16[15] == 0u && ph.lut_lo_16[15] == 0u &&
+                       ph.k_cols == (uint32_t)td->dims[0] &&
+                       ph.n_rows == (uint32_t)td->dims[1] &&
+                       (ph.k_cols & 127u) == 0u &&
+                       ((ph.flags & Q4_P12_FLAG_EX_SPLIT256) == 0u || (ph.k_cols & 255u) == 0u) &&
+                       (uint64_t)ph.total_bytes == td->byte_size);
+        for (uint32_t c = 0u; p12_ok && c < 15u; c++) {
+            if (ph.lut_hi_16[c] != (uint8_t)(ph.exp_lut[c] >> 1) ||
+                ph.lut_lo_16[c] != (uint8_t)((ph.exp_lut[c] & 1u) << 7)) p12_ok = false;
+        }
+        if (p12_ok) {
+            uint64_t lim = td->byte_size - 128ULL;
+            uint64_t sm_b = (uint64_t)ph.n_rows * (uint64_t)ph.k_cols;
+            uint64_t ex_b = (uint64_t)ph.n_rows * ((uint64_t)ph.k_cols >> 1);
+            uint64_t rp_b = ((uint64_t)ph.n_rows + 1ULL) * 4ULL;
+            uint64_t ec_b = (uint64_t)ph.nnz_esc * 4ULL;
+            uint32_t offs[5] = { ph.sm_off, ph.ex_off, ph.rowptr_off, ph.ecol_off, ph.ev_off };
+            uint64_t szs[5]  = { sm_b, ex_b, rp_b, ec_b, ec_b };
+            for (int k = 0; k < 5 && p12_ok; k++) {
+                if (szs[k] == 0ULL && offs[k] == 0u) continue;
+                if ((offs[k] & 127u) != 0u || offs[k] < 384u ||
+                    (uint64_t)offs[k] > lim || szs[k] > lim - (uint64_t)offs[k]) p12_ok = false;
+            }
+            for (size_t k = 0u; k < 128u && p12_ok; k++) {
+                if (tail128[k] != 0u) p12_ok = false;
+            }
+        }
+        if (!p12_ok) {
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            fclose(f); return -1;
+        }
+        p12_cnt++;
+    }
     fclose(f);
     eng->has_rm = true;
+    eng->hw.has_p12_dense    = (p12_cnt > 0u);
+    eng->hw.p12_tensor_count = p12_cnt;
+    return 0;
+}
+
+static int load_loop_header(q4_engine_t *eng, const char *path) {
+    if (!eng || !path || !path[0]) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < (off_t)Q4_LOOP_HDR_BYTES) {
+        fclose(f); return -1;
+    }
+    q4_loop_header_t hdr;
+    if (fread(&hdr, sizeof(hdr), 1, f) != 1) {
+        fclose(f); return -1;
+    }
+    fclose(f);
+    uint64_t fbytes = (uint64_t)st.st_size;
+    if (q4_loop_validate_header(&hdr, fbytes) != Q4_OK) {
+        return -1;
+    }
+    eng->loop_hdr        = hdr;
+    eng->loop_file_bytes = fbytes;
+    eng->has_loop        = true;
     return 0;
 }
 
@@ -975,7 +1945,7 @@ static int load_dflash2_header(q4_engine_t *eng, const char *path) {
 }
 
 /* Compute exact blk.40 MTP DENSE span (excludes the 256 routed Q4_K experts = ~432 MiB!). */
-static bool compute_mtp_dense_span(const q4_engine_t *eng, uint64_t *out_off, uint64_t *out_bytes) {
+__attribute__((unused)) static bool compute_mtp_dense_span(const q4_engine_t *eng, uint64_t *out_off, uint64_t *out_bytes) {
     if (!eng || !eng->has_rm || !eng->rm_tensors || eng->rm_hdr.mtp_data_bytes == 0ULL) return false;
     uint64_t min_o = UINT64_MAX, max_e = 0ULL;
     for (uint64_t i = 0; i < eng->rm_hdr.tensor_count; i++) {
@@ -994,7 +1964,7 @@ static bool compute_mtp_dense_span(const q4_engine_t *eng, uint64_t *out_off, ui
 }
 
 /* Compute exact GDN + PLE + r_trunk_save (+ optional DFlash2 KV ring & taps) state bytes. */
-static size_t layout_state_slab(q4_state_desc_t *st, uint64_t base_va, bool with_df) {
+__attribute__((unused)) static size_t layout_state_slab(q4_state_desc_t *st, uint64_t base_va, bool with_df) {
     size_t off = 0;
     size_t gdn_s_b    = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * sizeof(float);
     size_t gdn_conv_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
@@ -1020,7 +1990,7 @@ static size_t layout_state_slab(q4_state_desc_t *st, uint64_t base_va, bool with
 }
 
 /* Compute exact flat resident KV slab matching dsp/qsa_attn.c (indexer grows lazily on demand). */
-static size_t layout_kv_slab(q4_state_desc_t *st, uint64_t base_va,
+__attribute__((unused)) static size_t layout_kv_slab(q4_state_desc_t *st, uint64_t base_va,
                              uint32_t res_ctx, uint32_t kv_fmt, bool with_mtp) {
     uint64_t kb = 0, vb = 0, sb = 0;
     kv_bpt_for_dsp(kv_fmt, &kb, &vb, &sb);
@@ -1215,8 +2185,9 @@ static int href_load_row_cb(void *user, uint32_t tensor_id,
 
 static uint8_t *href_alloc_zero(size_t bytes) {
     void *p = NULL;
-    size_t sz = (size_t)q4_align_up_u64((uint64_t)(bytes ? bytes : 4096u), 4096ULL);
-    if (posix_memalign(&p, 4096u, sz) != 0) return NULL;
+    size_t pa = q4_page_align_bytes();
+    size_t sz = (size_t)q4_align_up_u64((uint64_t)(bytes ? bytes : pa), (uint64_t)pa);
+    if (posix_memalign(&p, pa, sz) != 0) return NULL;
     memset(p, 0, sz);
     return (uint8_t *)p;
 }
@@ -1234,7 +2205,8 @@ static int init_host_ref_session(q4_engine_t *eng) {
     uint32_t ri = 0;
 
     if (eng->rm_hdr.dense_data_bytes > 0) {
-        eng->href_dense = href_alloc_zero((size_t)eng->rm_hdr.dense_data_bytes);
+        size_t dense_alloc = (size_t)q4_align_up_u64(eng->rm_hdr.dense_data_bytes + 128ULL, 4096ULL);
+        eng->href_dense = href_alloc_zero(dense_alloc);
         if (!eng->href_dense ||
             load_file_slice_clean(eng->cfg.model_path, eng->rm_hdr.dense_data_off,
                                   eng->href_dense, (size_t)eng->rm_hdr.dense_data_bytes, -1) != 0) {
@@ -1244,7 +2216,7 @@ static int init_host_ref_session(q4_engine_t *eng) {
         mr->region_id = ri++; mr->kind = Q4_RGN_DENSE_TRUNK;
         mr->flags = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_READONLY;
         mr->host_vaddr = mr->dsp_vaddr = (uint64_t)(uintptr_t)eng->href_dense;
-        mr->size_bytes = eng->rm_hdr.dense_data_bytes;
+        mr->size_bytes = dense_alloc;
         mr->file_base_off = eng->rm_hdr.dense_data_off;
     }
     if (eng->rm_hdr.lm_head_data_bytes > 0) {
@@ -1263,14 +2235,15 @@ static int init_host_ref_session(q4_engine_t *eng) {
     }
     uint64_t mtp_off = 0, mtp_b = 0;
     if (compute_mtp_dense_span(eng, &mtp_off, &mtp_b)) {
-        eng->href_mtp_dense = href_alloc_zero((size_t)mtp_b);
+        size_t mtp_alloc = (size_t)q4_align_up_u64(mtp_b + 128ULL, 4096ULL);
+        eng->href_mtp_dense = href_alloc_zero(mtp_alloc);
         if (eng->href_mtp_dense &&
             load_file_slice_clean(eng->cfg.model_path, mtp_off, eng->href_mtp_dense, (size_t)mtp_b, -1) == 0) {
             q4_mem_region_t *mr = &eng->href_regions[ri];
             mr->region_id = ri++; mr->kind = Q4_RGN_MTP_DENSE;
             mr->flags = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_READONLY;
             mr->host_vaddr = mr->dsp_vaddr = (uint64_t)(uintptr_t)eng->href_mtp_dense;
-            mr->size_bytes = mtp_b;
+            mr->size_bytes = mtp_alloc;
             mr->file_base_off = mtp_off;
             eng->has_mtp_mapped = true;
         }
@@ -1312,6 +2285,40 @@ static int init_host_ref_session(q4_engine_t *eng) {
     if (eng->has_df_mapped) {
         eng->href_state.df_header_vaddr     = (uint64_t)(uintptr_t)&eng->df_hdr;
         eng->href_state.df_tensor_dir_vaddr = (uint64_t)(uintptr_t)eng->df_tensors;
+    }
+    if (eng->has_loop && eng->cfg.loop_path && ri < Q4_MAX_MEM_REGIONS) {
+        q4_loop_slab_layout_t llo;
+        q4_loop_compute_slab_layout(eng->loop_file_bytes, &llo);
+        eng->href_loop_slab = href_alloc_zero((size_t)llo.total_bytes);
+        if (eng->href_loop_slab &&
+            load_file_slice_clean(eng->cfg.loop_path, 0ULL,
+                                  eng->href_loop_slab + llo.q4lp_off,
+                                  (size_t)eng->loop_file_bytes, -1) == 0) {
+            uint64_t base_va = (uint64_t)(uintptr_t)eng->href_loop_slab;
+            q4_loop_bind_desc_t bd;
+            memset(&bd, 0, sizeof(bd));
+            bd.magic                    = Q4_LOOP_BIND_MAGIC;
+            bd.version                  = 1u;
+            bd.q4lp_dsp_vaddr           = base_va + llo.q4lp_off;
+            bd.q4lp_bytes               = eng->loop_file_bytes;
+            bd.core_gdn_snap_s_vaddr    = base_va + llo.snap_s_off;
+            bd.core_gdn_snap_conv_vaddr = base_va + llo.snap_conv_off;
+            bd.tau_p1_override          = eng->cfg.loop_tau1;
+            bd.tau_p2_override          = eng->cfg.loop_tau2;
+            bd.omega_override           = -1.0f;
+            memcpy(eng->href_loop_slab + llo.bind_off, &bd, sizeof(bd));
+            q4_mem_region_t *mr = &eng->href_regions[ri];
+            mr->region_id     = ri++;
+            mr->kind          = Q4_RGN_LOOP_SIDECAR;
+            mr->flags         = Q4_RGN_FLAG_VALID;
+            mr->host_vaddr    = base_va;
+            mr->dsp_vaddr     = base_va;
+            mr->size_bytes    = llo.total_bytes;
+            mr->file_base_off = 0ULL;
+            q4_host_state_set_loop_bind_vaddr(&eng->href_state, base_va + llo.bind_off);
+            eng->has_loop_mapped = true;
+            eng->hw.loop_bytes   = llo.total_bytes;
+        }
     }
 
     int rc = q4_engine_init(&eng->href_ctx, NULL, eng->href_regions, &eng->href_state,
@@ -1490,10 +2497,17 @@ static int load_segment_into_t1(q4_engine_t *eng, const char *path, uint32_t kin
                                 const q4_tensor_desc_t *tdir, uint64_t tcnt,
                                 uint64_t *io_t1_used, uint64_t t1_cap, uint64_t *io_tot) {
     if (seg_bytes == 0ULL) return 0;
-    int si = alloc_t1_slab(eng, kind, (size_t)seg_bytes, seg_off,
+    const bool need_guard = (kind == Q4_RGN_DENSE_TRUNK || kind == Q4_RGN_MTP_DENSE);
+    uint64_t alloc_bytes = need_guard ? q4_align_up_u64(seg_bytes + 128ULL, 4096ULL)
+                                      : q4_align_up_u64(seg_bytes, 4096ULL);
+    int si = alloc_t1_slab(eng, kind, (size_t)alloc_bytes, seg_off,
                            RPCMEM_DEFAULT_FLAGS, Q4_RGN_FLAG_READONLY,
                            io_t1_used, t1_cap, io_tot);
     if (si >= 0) {
+        if (eng->slabs[si].size_bytes > (size_t)seg_bytes) {
+            memset(eng->slabs[si].host_ptr + seg_bytes, 0,
+                   eng->slabs[si].size_bytes - (size_t)seg_bytes);
+        }
         return load_file_slice_clean(path, seg_off, eng->slabs[si].host_ptr,
                                      (size_t)seg_bytes, eng->slabs[si].dmabuf_fd);
     }
@@ -1521,17 +2535,25 @@ static int load_segment_into_t1(q4_engine_t *eng, const char *path, uint32_t kin
         cur++;
         while (cur < ns) {
             uint64_t cand = (sp[cur].end > be) ? sp[cur].end : be;
-            if (q4_align_up_u64(cand - b0, 4096ULL) > Q4_MAX_SINGLE_SLAB_B) break;
+            uint64_t cand_alloc = need_guard ? q4_align_up_u64((cand - b0) + 128ULL, 4096ULL)
+                                             : q4_align_up_u64(cand - b0, 4096ULL);
+            if (cand_alloc > Q4_MAX_SINGLE_SLAB_B) break;
             be = cand;
             cur++;
         }
-        uint64_t csz = q4_align_up_u64(be - b0, 4096ULL);
+        uint64_t span = be - b0;
+        uint64_t csz = need_guard ? q4_align_up_u64(span + 128ULL, 4096ULL)
+                                  : q4_align_up_u64(span, 4096ULL);
         int sub = alloc_t1_slab(eng, kind, (size_t)csz, b0,
                                 RPCMEM_DEFAULT_FLAGS, Q4_RGN_FLAG_READONLY,
                                 io_t1_used, t1_cap, io_tot);
         if (sub < 0) { free(sp); return -1; }
+        if (eng->slabs[sub].size_bytes > (size_t)span) {
+            memset(eng->slabs[sub].host_ptr + span, 0,
+                   eng->slabs[sub].size_bytes - (size_t)span);
+        }
         if (load_file_slice_clean(path, b0, eng->slabs[sub].host_ptr,
-                                  (size_t)(be - b0), eng->slabs[sub].dmabuf_fd) != 0) {
+                                  (size_t)span, eng->slabs[sub].dmabuf_fd) != 0) {
             free(sp); return -1;
         }
     }
@@ -1540,6 +2562,14 @@ static int load_segment_into_t1(q4_engine_t *eng, const char *path, uint32_t kin
 }
 
 static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
+#if defined(Q4_ANDROID_APK_DLOPEN)
+    if (!q4_fastrpc_dl_available()) {
+        if (eng->cfg.verbose) {
+            fprintf(stderr, "[q4-npu] libcdsprpc.so unavailable via dlopen; falling back to ARM64 CPU\n");
+        }
+        return -1;
+    }
+#endif
     /* Verified Android 16 recipe (hw-gate #25): no rpcmem_init/deinit, &_dom=cdsp */
     struct remote_rpc_control_unsigned_module um;
     memset(&um, 0, sizeof(um));
@@ -1787,15 +2817,61 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
             eng->has_t1_staging = true;
             eng->hw.staging_bytes = eng->slabs[stg].size_bytes;
         }
+
+        /* 2j. Optional Wave-6 Q4LP Loop Sidecar + 25.125 MiB FP32 Core GDN snapshot (0 B if --loop unset!) */
+        if (eng->has_loop && eng->cfg.loop_path) {
+            q4_loop_slab_layout_t llo;
+            q4_loop_compute_slab_layout(eng->loop_file_bytes, &llo);
+            int slp = alloc_t1_slab(eng, Q4_RGN_LOOP_SIDECAR, (size_t)llo.total_bytes, 0ULL,
+                                    RPCMEM_DEFAULT_FLAGS, 0u, &t1_used, t1_cap, &tot_alloc);
+            if (slp < 0) {
+                if (eng->cfg.verbose) {
+                    fprintf(stderr, "[q4-npu] failed mapping Q4_RGN_LOOP_SIDECAR (%.2f MiB)\n",
+                            (double)llo.total_bytes / 1048576.0);
+                }
+                return -1;
+            }
+            uint8_t *lh = eng->slabs[slp].host_ptr;
+            uint64_t ld = eng->slabs[slp].dsp_va;
+            memset(lh, 0, (size_t)llo.q4lp_off);
+            if (llo.q4lp_alloc_bytes > eng->loop_file_bytes) {
+                memset(lh + llo.q4lp_off + eng->loop_file_bytes, 0,
+                       (size_t)(llo.q4lp_alloc_bytes - eng->loop_file_bytes));
+            }
+            memset(lh + llo.snap_s_off, 0, (size_t)(llo.total_bytes - llo.snap_s_off));
+            if (load_file_slice_clean(eng->cfg.loop_path, 0ULL,
+                                      lh + llo.q4lp_off, (size_t)eng->loop_file_bytes, -1) != 0) {
+                return -1;
+            }
+            q4_loop_bind_desc_t bd;
+            memset(&bd, 0, sizeof(bd));
+            bd.magic                    = Q4_LOOP_BIND_MAGIC;
+            bd.version                  = 1u;
+            bd.q4lp_dsp_vaddr           = ld + llo.q4lp_off;
+            bd.q4lp_bytes               = eng->loop_file_bytes;
+            bd.core_gdn_snap_s_vaddr    = ld + llo.snap_s_off;
+            bd.core_gdn_snap_conv_vaddr = ld + llo.snap_conv_off;
+            bd.tau_p1_override          = eng->cfg.loop_tau1;
+            bd.tau_p2_override          = eng->cfg.loop_tau2;
+            bd.omega_override           = -1.0f;
+            memcpy(lh + llo.bind_off, &bd, sizeof(bd));
+            dmabuf_sync_dir(eng->slabs[slp].dmabuf_fd, true);
+            q4_host_state_set_loop_bind_vaddr(&eng->ring->state, ld + llo.bind_off);
+            eng->has_loop_mapped = true;
+            eng->hw.loop_bytes   = llo.total_bytes;
+        }
     }
 
-    /* 3. Fill remaining Tier-1 3.50 GiB DSP VA with hot expert cache slabs (leave 4 MiB for slot table) */
+    /* 3. Fill remaining Tier-1 3.50 GiB DSP VA with hot expert cache slabs
+     *    (leave 4 MiB for slot table; #402 attached Vision reuses t1_staging_chunk for 32-bit vis_io
+     *    and maps .q4v in 40-bit extended VA, needing 0 extra 32-bit VA and only 1 spare region slot!) */
     const uint64_t sizes[3] = { 256ULL << 20, 128ULL << 20, 64ULL << 20 };
     const uint64_t reserve_tail = 4ULL << 20;
+    const uint32_t t1_rgn_limit = Q4_MAX_MEM_REGIONS - 2u;
     for (int sz_i = 0; sz_i < 3; sz_i++) {
         uint64_t csz = sizes[sz_i];
         while (t1_used + csz + reserve_tail <= t1_cap &&
-               eng->n_slabs < Q4_MAX_MEM_REGIONS - 2u &&
+               eng->n_slabs < t1_rgn_limit &&
                eng->n_t1_chunks < Q4_MAX_MEM_REGIONS) {
             int si = alloc_t1_slab(eng, Q4_RGN_EXPERT_CACHE, (size_t)csz, 0ULL,
                                    RPCMEM_DEFAULT_FLAGS, 0u, &t1_used, t1_cap, &tot_alloc);
@@ -1865,15 +2941,19 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
     }
     if (eng->cfg.tier2_mode == Q4_T2_DMA40) {
         const uint64_t ext_sizes[4] = { 512ULL << 20, 256ULL << 20, 128ULL << 20, 64ULL << 20 };
+        bool wb_ring_bound = false;
+        uint64_t wb_seq = 0ULL;
+        bool try_wb_delayed = eng->cfg.dma40_wb;
         for (int sz_i = 0; sz_i < 4; sz_i++) {
             uint64_t csz = ext_sizes[sz_i];
             while (tot_alloc + csz <= total_budget_b && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
                 void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, q4_t2_rpc_flags, (size_t)csz);
                 if (!p) break;
                 int fd = rpcmem_to_fd(p);
-                int mflags = FASTRPC_MAP_FD_EXTENDED;
+                int mflags = try_wb_delayed ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_EXTENDED;
+                int alt_mflags = try_wb_delayed ? FASTRPC_MAP_FD_EXTENDED : FASTRPC_MAP_FD_DELAYED_EXTENDED;
                 if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) != 0) {
-                    mflags = FASTRPC_MAP_FD_DELAYED_EXTENDED;
+                    mflags = alt_mflags;
                     if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) != 0) {
                         rpcmem_free(p);
                         break;
@@ -1881,8 +2961,81 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 }
                 int32_t dmrc = -1;
                 uint64 dva = 0ULL, dpa = 0ULL;
-                if (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) != 0 ||
-                    dmrc != 0 || !q4_va_is_ext40(dva)) {
+                bool mapped_ok = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 &&
+                                  dmrc == 0 && q4_va_is_ext40(dva));
+                /* #401 GATE-UMA-0 (--dma40-wb): if DELAYED_EXTENDED=18 needs explicit size_bytes
+                 * (g.getfd.len == 0 in HAP_GET_FD_INFO), resolve via Q4_OP_REGISTER_MEM which invokes
+                 * q4_ext_map_fd_va(s, fd, csz) -> HAP_MEM_MAP(WB|R, EXTENDED_MAP)! */
+                if (!mapped_ok && mflags == FASTRPC_MAP_FD_DELAYED_EXTENDED &&
+                    eng->ring && eng->n_slabs < Q4_MAX_MEM_REGIONS - 2u) {
+                    if (!wb_ring_bound) {
+                        uint32_t act_w = 0u;
+                        q4_arm64_dsb_osh();
+                        if (q4_dsp_init_session(eng->dsp_h, eng->ring_dsp_va, 65536u, 1u, 0u, &act_w) == 0) {
+                            wb_ring_bound = true;
+                        }
+                    }
+                    if (wb_ring_bound) {
+                        uint32_t rslot = eng->n_slabs;
+                        q4_mem_region_t *mr = &eng->ring->regions[rslot];
+                        memset(mr, 0, sizeof(*mr));
+                        mr->host_vaddr = (uint64_t)(uintptr_t)p;
+                        mr->dsp_vaddr  = 0ULL;
+                        mr->size_bytes = csz;
+                        mr->dmabuf_fd  = fd;
+                        mr->region_id  = rslot;
+                        mr->kind       = Q4_RGN_EXPERT_CACHE;
+                        mr->flags      = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_EXT_VA40;
+                        if (eng->ring->n_regions <= rslot) eng->ring->n_regions = rslot + 1u;
+                        q4_arm64_dsb_osh();
+
+                        q4_ipc_ring_t *rr = eng->ring;
+                        uint64_t head = __atomic_load_n(&rr->cmd_head, __ATOMIC_ACQUIRE);
+                        uint32_t cidx = (uint32_t)(head & Q4_IPC_RING_MASK);
+                        q4_cmd_t rcmd; memset(&rcmd, 0, sizeof(rcmd));
+                        rcmd.seq       = ++wb_seq;
+                        rcmd.opcode    = Q4_OP_REGISTER_MEM;
+                        rcmd.region_id = rslot;
+                        rr->cmds[cidx] = rcmd;
+                        q4_arm64_dsb_osh();
+                        __atomic_store_n(&rr->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
+                        q4_arm64_dsb_osh();
+
+                        uint64 done = 0ULL, pcyc = 0ULL;
+                        (void)q4_dsp_run_ring_loop(eng->dsp_h, 0u, 1u, &done, &pcyc);
+                        q4_arm64_dsb_osh();
+                        uint64_t cpl_h = __atomic_load_n(&rr->cpl_head, __ATOMIC_ACQUIRE);
+                        uint64_t cpl_t = __atomic_load_n(&rr->cpl_tail, __ATOMIC_ACQUIRE);
+                        if (cpl_h > cpl_t) {
+                            q4_cpl_t rcpl = rr->cpls[(uint32_t)(cpl_t & Q4_IPC_RING_MASK)];
+                            __atomic_store_n(&rr->cpl_tail, cpl_t + 1ULL, __ATOMIC_RELEASE);
+                            q4_arm64_dsb_osh();
+                            if (rcpl.status == Q4_OK && q4_va_is_ext40(rcpl.out_val[0])) {
+                                dva       = rcpl.out_val[0];
+                                dpa       = rcpl.out_val[1];
+                                dmrc      = 0;
+                                mapped_ok = true;
+                            }
+                        }
+                    }
+                }
+                if (!mapped_ok && try_wb_delayed && t2_dma40_cnt == 0u &&
+                    mflags == FASTRPC_MAP_FD_DELAYED_EXTENDED) {
+                    /* Safe fallback to EXTENDED=17 if DELAYED_EXTENDED=18 fails on slab 0 */
+                    if (eng->cfg.verbose) {
+                        fprintf(stderr, "[q4-npu] WARN: --dma40-wb DELAYED_EXTENDED=18 failed (mrc=%d); falling back to EXTENDED=17\n",
+                                dmrc);
+                    }
+                    (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz);
+                    try_wb_delayed = false;
+                    mflags = FASTRPC_MAP_FD_EXTENDED;
+                    if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) == 0 &&
+                        q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 &&
+                        dmrc == 0 && q4_va_is_ext40(dva)) {
+                        mapped_ok = true;
+                    }
+                }
+                if (!mapped_ok) {
                     if (eng->cfg.verbose) {
                         fprintf(stderr, "[q4-npu] dma40 map_fd_va(sz=%.0f MiB, flag=%d) mrc=%d dva=0x%llx\n",
                                 (double)csz / 1048576.0, mflags, dmrc, (unsigned long long)dva);
@@ -1892,10 +3045,14 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                     if (t2_dma40_cnt == 0u) goto dma40_fallback;
                     break;
                 }
+                if (eng->cfg.verbose && eng->cfg.dma40_wb) {
+                    fprintf(stderr, "[q4-npu] dma40_wb: slab=%u sz=%.0f MiB mflags=%d dva=0x%llx\n",
+                            t2_dma40_cnt, (double)csz / 1048576.0, mflags, (unsigned long long)dva);
+                }
                 uint32_t idx = eng->n_t2_chunks++;
                 uint32_t rgn_id = 100u + idx;
-                if (eng->ring && eng->n_slabs < Q4_MAX_MEM_REGIONS - 1u) {
-                    /* Leave 1 slab slot for EXP_SLOT_TABLE in finalize_hexagon_v81_ring */
+                /* Leave 1 slab slot for EXP_SLOT_TABLE + 1 slot for transient Q4_RGN_VISION_WEIGHTS */
+                if (eng->ring && eng->n_slabs < Q4_MAX_MEM_REGIONS - 2u) {
                     uint32_t rslot = eng->n_slabs++;
                     q4_mem_region_t *mr = &eng->ring->regions[rslot];
                     memset(mr, 0, sizeof(*mr));
@@ -1941,7 +3098,7 @@ dma40_fallback:
             while (tot_alloc + csz <= total_budget_b && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
                 void *p = NULL;
                 if (posix_memalign(&p, 2u * 1024u * 1024u, (size_t)csz) != 0 || !p) {
-                    if (posix_memalign(&p, 4096u, (size_t)csz) != 0 || !p) break;
+                    if (posix_memalign(&p, q4_page_align_bytes(), (size_t)csz) != 0 || !p) break;
                 }
 #ifdef MADV_HUGEPAGE
                 (void)madvise(p, (size_t)csz, MADV_HUGEPAGE);
@@ -1997,10 +3154,11 @@ dma40_fallback:
 static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     if (!eng || !eng->use_dsp || !eng->ring || !eng->ring_va_mapped) return -1;
 
-    /* 5. Allocate UN-CACHED coherent Q4_RGN_EXP_SLOT_TABLE after ecache is built! */
+    /* 5. Allocate UN-CACHED coherent Q4_RGN_EXP_SLOT_TABLE after ecache is built!
+     *    #417: Size for T1 + T2 dma40 shared slots so DSP accesses 40-bit T2 experts directly! */
     if (eng->ecache && eng->has_rm) {
         uint32_t n_exp_tot = (uint32_t)eng->rm_hdr.expert_count;
-        uint32_t max_slots = q4_ecache_total_slots(eng->ecache);
+        uint32_t max_slots = q4_ecache_shared_slot_count(eng->ecache);
         size_t off_lkp = (size_t)q4_align_up_u64(sizeof(q4_exp_cache_hdr_t), 128u);
         size_t off_slt = (size_t)q4_align_up_u64(off_lkp + (size_t)n_exp_tot * sizeof(uint32_t), 128u);
         size_t tbl_b   = (size_t)q4_align_up_u64(off_slt + (size_t)max_slots * sizeof(q4_exp_slot_t), 4096u);
@@ -2097,6 +3255,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     atomic_init(&eng->power_mode, 1u);
     atomic_init(&eng->power_transitions, 0ULL);
     atomic_init(&eng->last_activity_ns, q4_now_ns());
+    atomic_init(&eng->thermal_status, 0);
+    atomic_init(&eng->thermal_cpu_cap, 6u);
+    atomic_init(&eng->last_thermal_ns, 0ULL);
 
     q4_sys_info_t sys;
     q4_read_sys_info(&sys);
@@ -2122,6 +3283,27 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             fprintf(stderr, "[q4-npu] WARN: invalid .q4m '%s'\n", local.mtp_path);
         }
     }
+    if (local.loop_path && local.loop_path[0]) {
+        if (load_loop_header(eng, local.loop_path) != 0) {
+            fprintf(stderr,
+                    "[q4-npu] ERROR: invalid or rejected Q4LP sidecar '%s' "
+                    "(verify Q4LP v1 header, core=[12..28), and lora_b_param_count == 0)\n",
+                    local.loop_path);
+            q4_engine_close(eng);
+            return NULL;
+        }
+        eng->active_loop_mode = local.loop_mode_explicit ? local.loop_mode : Q4_LOOP_AUTO;
+        eng->hw.has_loop      = true;
+        eng->hw.loop_bytes    = eng->loop_file_bytes;
+    } else {
+        if (local.loop_mode_explicit && local.loop_mode != Q4_LOOP_OFF) {
+            fprintf(stderr, "[q4-npu] ERROR: --loop-mode %s requires --loop <path.q4lp>\n",
+                    q4_loop_mode_to_str(local.loop_mode));
+            q4_engine_close(eng);
+            return NULL;
+        }
+        eng->active_loop_mode = Q4_LOOP_OFF;
+    }
 
     if (local.tokenizer_path && local.tokenizer_path[0]) {
         eng->tok = q4_tok_load(local.tokenizer_path);
@@ -2139,7 +3321,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (local.engram_path && local.engram_path[0]) {
         eng->engram = q4_engram_open(local.engram_path, local.engram_threads);
         if (!eng->engram) {
-            fprintf(stderr, "[q4-npu] WARN: failed to open Q4EN Engram '%s'\n", local.engram_path);
+            fprintf(stderr, "[q4-npu] WARN: failed to open Q4EN/Q4E2 Engram '%s'\n", local.engram_path);
         } else if (local.engram_cache_mb > 0) {
             if (q4_engram_set_cache_mb(eng->engram, local.engram_cache_mb) != 0 && local.verbose) {
                 fprintf(stderr, "[q4-npu] WARN: failed to allocate %u MiB Engram LRU cache\n",
@@ -2337,6 +3519,74 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                             loaded, local.expert_profile_in);
                 }
             }
+            /* #417: Auto-preload & pin 100% of experts across T1+T2 dma40 when full-fit
+             * (e.g. V4_fitq_10g -> 100.0% warm from token 0, arm21a all_slots_pinned fast-path!) */
+            if (eng->ecache && q4_ecache_can_fit_all(eng->ecache)) {
+                int full_loaded = q4_ecache_preload_all_if_fits(eng->ecache);
+                if (local.verbose && full_loaded >= 0) {
+                    q4_expert_cache_stats_t fcs;
+                    q4_ecache_get_stats(eng->ecache, &fcs);
+                    fprintf(stderr,
+                            "[q4-npu] 100%%-RAM full-fit preload: loaded=%d pinned=%u/%u "
+                            "(T1=%u/%u T2=%u/%u sh_slots=%u)\n",
+                            full_loaded, fcs.pinned_slots,
+                            fcs.num_layers * fcs.experts_per_layer,
+                            fcs.used_slots, fcs.total_slots,
+                            fcs.t2_used_slots, fcs.t2_total_slots,
+                            q4_ecache_shared_slot_count(eng->ecache));
+                }
+            }
+        }
+    }
+
+    /* #379 Pillar 1: Resolve MoE top-k & Watch Your Norms Eq. 4 calibration + UFS-offload guard */
+    {
+        uint32_t model_kt = (eng->has_rm && eng->rm_hdr.n_experts_used)
+                          ? eng->rm_hdr.n_experts_used : Q4_TOP_K_EXPERTS;
+        if (q4_moe_resolve_routing(local.moe_top_k, local.moe_norm_cal, local.moe_norm_cal_explicit,
+                                   model_kt, &eng->moe_top_k, &eng->moe_k_train, &eng->moe_norm_cal) != Q4_OK) {
+            fprintf(stderr, "[q4-npu] ERROR: invalid MoE routing config (moe_top_k=%u, moe_norm_cal=%u)\n",
+                    (unsigned)local.moe_top_k, (unsigned)local.moe_norm_cal);
+            q4_engine_close(eng);
+            return NULL;
+        }
+        eng->hw.moe_top_k    = eng->moe_top_k;
+        eng->hw.moe_norm_cal = eng->moe_norm_cal;
+        if (local.moe_top_k != 0u && eng->moe_top_k != eng->moe_k_train && !local.moe_norm_cal_explicit) {
+            fprintf(stderr,
+                    "[q4-npu] info: --moe-top-k %u != %u auto-enabled --moe-norm-cal token-alpha "
+                    "(Watch Your Norms Eq. 4; pass --moe-norm-cal off to disable)\n",
+                    (unsigned)eng->moe_top_k, (unsigned)eng->moe_k_train);
+        }
+        if (eng->has_rm && eng->ecache && eng->moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
+            q4_expert_cache_stats_t ecs;
+            q4_ecache_get_stats(eng->ecache, &ecs);
+            uint64_t ram_slots = (uint64_t)ecs.total_slots + (uint64_t)ecs.t2_total_slots;
+            uint64_t total_exp = (uint64_t)eng->rm_hdr.expert_count;
+            if (!q4_moe_ufs_guard_allows(eng->moe_top_k, ram_slots, total_exp, local.allow_ufs_top_k_expand)) {
+                fprintf(stderr,
+                        "[q4-npu] ERROR: --moe-top-k %u (>8) refused on UFS-offloaded model "
+                        "(RAM slots %llu < %llu total experts): r>8 amplifies cold UFS miss traffic; "
+                        "use a 100%%-RAM-resident pack (e.g. FITQ v4) or pass --allow-ufs-top-k-expand\n",
+                        (unsigned)eng->moe_top_k, (unsigned long long)ram_slots,
+                        (unsigned long long)total_exp);
+                q4_engine_close(eng);
+                return NULL;
+            }
+            if (ram_slots < total_exp) {
+                fprintf(stderr,
+                        "[q4-npu] WARN: --moe-top-k %u (>8) allowed via --allow-ufs-top-k-expand "
+                        "on UFS-offloaded model (RAM slots %llu/%llu); expect elevated UFS traffic\n",
+                        (unsigned)eng->moe_top_k, (unsigned long long)ram_slots,
+                        (unsigned long long)total_exp);
+            }
+        }
+        if (local.verbose && eng->moe_top_k != eng->moe_k_train &&
+            (eng->hw.has_mtp || eng->hw.has_dflash2)) {
+            fprintf(stderr,
+                    "[q4-npu] info: --moe-top-k %u with MTP/DFlash2 (drafters trained at k=%u; "
+                    "target verification stays exact, acceptance length AL may shift)\n",
+                    (unsigned)eng->moe_top_k, (unsigned)eng->moe_k_train);
         }
     }
 
@@ -2368,8 +3618,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         memcpy(fp_in + 100, &f_vb, 4);
         if (eng->has_rm) memcpy(fp_in + 112, eng->rm_hdr.source_sha256, 32);
         uint8_t fp_sha[32];
-        q4_sha256(fp_in, sizeof(fp_in), fp_sha);
-        eng->prefix_cache = q4_prefix_cache_open(local.prefix_cache_dir, fp_sha, 32u);
+        q4_prefix_apply_moe_fp(fp_in, eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal, fp_sha);
+        eng->prefix_cache = q4_prefix_cache_open_ex(local.prefix_cache_dir, fp_sha, 32u,
+                                                    eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal);
         if (!eng->prefix_cache && local.verbose) {
             fprintf(stderr, "[q4-npu] WARN: failed to open prefix cache dir '%s'\n",
                     local.prefix_cache_dir);
@@ -2420,7 +3671,7 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             (double)hw->dma_buf_t1_bytes / 1048576.0,
             (double)hw->dma_buf_t2_bytes / 1048576.0,
             hw->has_engram ? "0-RAM O_DIRECT" : "none");
-    fprintf(f, "  features      : mtp=%s dflash2=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dmabuf_sync=%s\n",
+    fprintf(f, "  features      : mtp=%s dflash2=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u loop=%s\n",
             hw->has_mtp ? "yes" : "no",
             hw->has_dflash2 ? "yes" : "no",
             hw->has_1bit_lm_head ? "yes" : "no",
@@ -2428,22 +3679,30 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             hw->has_lm_head_rnorm ? "yes" : "no",
             hw->has_kv_v_center ? "yes" : "no",
             q4_tier2_mode_to_str(eng->cfg.tier2_mode),
-            eng->cfg.no_dmabuf_sync ? "off" : "on");
+            eng->cfg.dma40_wb ? "on" : "off",
+            eng->cfg.no_dmabuf_sync ? "off" : "on",
+            hw->p12_tensor_count,
+            hw->has_loop ? q4_loop_mode_to_str(eng->active_loop_mode) : "none");
     if (eng->cfg.engram_cache_mb || eng->cfg.prefetch_experts || eng->cfg.idle_power_ms || eng->prefix_cache) {
         fprintf(f, "  stage3b       : engram_cache_mb=%u prefetch_experts=%u idle_power_ms=%u prefix_cache=%s\n",
                 eng->cfg.engram_cache_mb, eng->cfg.prefetch_experts, eng->cfg.idle_power_ms,
                 eng->prefix_cache ? "on" : "off");
     }
+    fprintf(f, "  moe_routing   : moe_top_k=%u moe_norm_cal=%s (k_train=%u, allow_ufs_expand=%s)\n",
+            (unsigned)eng->moe_top_k,
+            (eng->moe_norm_cal == Q4_MOE_CAL_TOKEN_ALPHA) ? "token-alpha" : "off",
+            (unsigned)eng->moe_k_train,
+            eng->cfg.allow_ufs_top_k_expand ? "yes" : "no");
     if (eng->has_rm) {
         print_scale_audit(f, "rm_scale_audit", &hw->rm_scale_audit);
         if (eng->rm_experts && eng->rm_hdr.expert_count > 0) {
-            uint32_t g_cnt[64] = {0}, d_cnt[64] = {0};
+            uint32_t g_cnt[80] = {0}, d_cnt[80] = {0};
             uint32_t min_b = UINT32_MAX, max_b = 0, tile32 = 0, trellis32 = 0, fitq32 = 0, fwht = 0;
             uint64_t sum_b = 0;
             for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
                 const q4_expert_desc_t *ed = &eng->rm_experts[i];
-                if (ed->gate_qtype < 64) g_cnt[ed->gate_qtype]++;
-                if (ed->down_qtype < 64) d_cnt[ed->down_qtype]++;
+                if (ed->gate_qtype < 80) g_cnt[ed->gate_qtype]++;
+                if (ed->down_qtype < 80) d_cnt[ed->down_qtype]++;
                 if (ed->total_bytes < min_b) min_b = ed->total_bytes;
                 if (ed->total_bytes > max_b) max_b = ed->total_bytes;
                 sum_b += ed->total_bytes;
@@ -2458,9 +3717,9 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
                     ((double)sum_b / (double)eng->rm_hdr.expert_count) / 1024.0,
                     max_b / 1024u, tile32, trellis32, fitq32, fwht);
             fprintf(f, "  gate_qtypes   :");
-            for (uint16_t q = 0; q < 64; q++) if (g_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), g_cnt[q]);
+            for (uint16_t q = 0; q < 80; q++) if (g_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), g_cnt[q]);
             fprintf(f, "\n  down_qtypes   :");
-            for (uint16_t q = 0; q < 64; q++) if (d_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), d_cnt[q]);
+            for (uint16_t q = 0; q < 80; q++) if (d_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), d_cnt[q]);
             fputc('\n', f);
         }
     }
@@ -2483,6 +3742,42 @@ void q4_engine_set_step_flags(q4_engine_t *eng, bool ref_c_kernels, bool nop_per
 void q4_engine_set_layer_slice(q4_engine_t *eng, uint32_t layer_slice) {
     if (!eng) return;
     eng->cfg.layer_slice = layer_slice;
+}
+
+void q4_engine_set_thermal_status(q4_engine_t *eng, int android_thermal_status) {
+    if (!eng) return;
+    if (android_thermal_status < 0) android_thermal_status = 0;
+    int prev = atomic_load_explicit(&eng->thermal_status, memory_order_acquire);
+    uint64_t now = q4_now_ns();
+    uint64_t prev_ns = atomic_load_explicit(&eng->last_thermal_ns, memory_order_relaxed);
+    /* Rate-limit non-urgent unchanged/sub-threshold updates; apply immediately when
+     * crossing >= 2 (MODERATE) or recovering back to < 2. */
+    if (android_thermal_status == prev) return;
+    bool crossing = ((prev >= 2) != (android_thermal_status >= 2)) || (android_thermal_status >= 2);
+    if (!crossing && prev_ns != 0ULL && (now - prev_ns) < 500000000ULL) {
+        return;
+    }
+    /* Shed Oryon CPU worker threads ONLY at >= 2 (MODERATE), NEVER on 1 (LIGHT)! */
+    uint32_t cap = 6u;
+    if (android_thermal_status >= 4)      cap = 1u; /* CRITICAL / EMERGENCY / SHUTDOWN */
+    else if (android_thermal_status == 3) cap = 2u; /* SEVERE */
+    else if (android_thermal_status == 2) cap = 4u; /* MODERATE */
+    atomic_store_explicit(&eng->thermal_status, android_thermal_status, memory_order_release);
+    atomic_store_explicit(&eng->thermal_cpu_cap, cap, memory_order_release);
+    atomic_store_explicit(&eng->last_thermal_ns, now, memory_order_relaxed);
+    if (eng->ecache) {
+        q4_ecache_set_tier2_max_threads(eng->ecache, cap);
+    }
+}
+
+int q4_engine_get_thermal_status(const q4_engine_t *eng) {
+    if (!eng) return 0;
+    return atomic_load_explicit(&eng->thermal_status, memory_order_acquire);
+}
+
+uint32_t q4_engine_get_thermal_cpu_cap(const q4_engine_t *eng) {
+    if (!eng) return 6u;
+    return atomic_load_explicit(&eng->thermal_cpu_cap, memory_order_acquire);
 }
 
 uint32_t q4_engine_prefill_chunk(const q4_engine_t *eng) {
@@ -2522,7 +3817,51 @@ static void accum_dsp_prof(q4_engine_t *eng, const q4_prof_t *p) {
     c->exp_unique_total        += p->exp_unique_total;
     c->scalar_fallbacks        += p->scalar_fallbacks;
     c->tile32_scalar_fallbacks += p->tile32_scalar_fallbacks;
+    {
+        uint32_t lp = 0u, ep1 = 0u, ep2 = 0u;
+        q4_host_prof_get_loop(p, &lp, &ep1, &ep2);
+        if (lp > 0u || ep1 > 0u || ep2 > 0u) {
+            eng->turn_loop_passes += (uint64_t)lp;
+            eng->turn_loop_p1     += (uint64_t)ep1;
+            eng->turn_loop_p2     += (uint64_t)ep2;
+        }
+    }
     eng->cum_prof_steps++;
+}
+
+bool q4_engine_has_loop(const q4_engine_t *eng) {
+    return eng && eng->has_loop;
+}
+
+q4_loop_mode_t q4_engine_get_loop_mode(const q4_engine_t *eng) {
+    return (eng && eng->has_loop) ? eng->active_loop_mode : Q4_LOOP_OFF;
+}
+
+int q4_engine_set_loop_mode(q4_engine_t *eng, q4_loop_mode_t mode) {
+    if (!eng) return -1;
+    if (mode != Q4_LOOP_OFF && !eng->has_loop) return -1;
+    if (mode < Q4_LOOP_OFF || mode > Q4_LOOP_T3) return -1;
+    eng->active_loop_mode = mode;
+    return 0;
+}
+
+void q4_engine_reset_loop_turn_stats(q4_engine_t *eng) {
+    if (!eng) return;
+    eng->turn_loop_passes = 0ULL;
+    eng->turn_loop_p1     = 0ULL;
+    eng->turn_loop_p2     = 0ULL;
+    eng->turn_loop_tokens = 0ULL;
+}
+
+void q4_engine_get_loop_turn_stats(const q4_engine_t *eng,
+                                   uint64_t *out_passes,
+                                   uint64_t *out_p1,
+                                   uint64_t *out_p2,
+                                   uint64_t *out_tokens) {
+    if (out_passes) *out_passes = eng ? eng->turn_loop_passes : 0ULL;
+    if (out_p1)     *out_p1     = eng ? eng->turn_loop_p1     : 0ULL;
+    if (out_p2)     *out_p2     = eng ? eng->turn_loop_p2     : 0ULL;
+    if (out_tokens) *out_tokens = eng ? eng->turn_loop_tokens : 0ULL;
 }
 
 int q4_engine_bench_kernel(q4_engine_t *eng,
@@ -2563,11 +3902,16 @@ void q4_engine_close(q4_engine_t *eng) {
                 "unified=%.1f MB MemAvail=%.1f MB\n",
                 csys.vm_rss_mb, db_tot, db_t1, db_t2,
                 csys.vm_rss_mb + db_tot, csys.mem_avail_mb);
-        if (eng->ple_wait_calls > 0 || eng->cfg.diag_noplewait) {
+        if (eng->ple_wait_calls > 0 || eng->ple_ovl_hits > 0 || eng->cfg.diag_noplewait) {
             fprintf(stderr,
-                    "[q4-npu] ple_wait: calls=%llu wait=%.2f ms (diag_noplewait=%s)\n",
+                    "[q4-npu] ple_wait: calls=%llu wait=%.2f ms eng_ovl_saved_ms=%.2f "
+                    "(ovl_hits=%llu k1_ovl=%llu k1_ema_us=%.1f diag_noplewait=%s)\n",
                     (unsigned long long)eng->ple_wait_calls,
                     (double)eng->ple_wait_ns * 1e-6,
+                    (double)eng->ple_ovl_saved_ns * 1e-6,
+                    (unsigned long long)eng->ple_ovl_hits,
+                    (unsigned long long)eng->ple_k1_ovl_triggers,
+                    eng->ple_k1_ema_us,
                     eng->cfg.diag_noplewait ? "on" : "off");
         }
         if (eng->engram) {
@@ -2662,6 +4006,7 @@ void q4_engine_close(q4_engine_t *eng) {
     free(eng->href_gdn_state);
     free(eng->href_kv_buf);
     free(eng->href_ckpt_buf);
+    free(eng->href_loop_slab);
 #endif
 
     q4_prefix_cache_close(eng->prefix_cache);
@@ -2735,6 +4080,7 @@ void q4_engine_close(q4_engine_t *eng) {
                 (double)cp->hmx_pcycles * inv_ms,
                 cp->scalar_fallbacks, cp->tile32_scalar_fallbacks);
     }
+    q4_engine_ple_prefetch_clear(eng);
     q4_ecache_destroy(eng->ecache);
     q4_engram_close(eng->engram);
     q4_tok_free(eng->tok);
@@ -2768,6 +4114,7 @@ q4_tokenizer_t     *q4_engine_tokenizer(q4_engine_t *eng)     { return eng ? eng
 q4_expert_cache_t  *q4_engine_ecache(q4_engine_t *eng)        { return eng ? eng->ecache : NULL; }
 q4_engram_ctx_t    *q4_engine_engram(q4_engine_t *eng)        { return eng ? eng->engram : NULL; }
 q4_prefix_cache_t  *q4_engine_prefix_cache(q4_engine_t *eng)  { return eng ? eng->prefix_cache : NULL; }
+bool                q4_engine_is_verbose(const q4_engine_t *eng) { return eng ? eng->cfg.verbose : false; }
 
 static void log_dsp_cmd_fail(const q4_engine_t *eng, const char *name,
                              const q4_cmd_t *cmd, int rc, const q4_cpl_t *cpl) {
@@ -2885,6 +4232,9 @@ int q4_engine_export_state(q4_engine_t *eng,
     out_state->gdn_state_dtype = 0u;
     out_state->seq_len         = eng->kv_pos;
     out_state->df_ctx_len      = eng->dflash2_kv_pos;
+    out_state->moe_top_k       = eng->moe_top_k;
+    out_state->moe_k_train     = eng->moe_k_train;
+    out_state->moe_norm_cal    = eng->moe_norm_cal;
 
     if (eng->dsp_ring_active) {
         /* Live Hexagon v81 keeps flat KV slab in non-snooped L2 write-back cache;
@@ -3143,7 +4493,1407 @@ void q4_engine_vision_opts(const q4_engine_t *eng, q4_vis_encode_opts_t *out) {
     out->override_min_pixels = eng->cfg.vision_override_min_pixels;
     if (eng->cfg.vision_override_min_pixels) out->min_pixels = eng->cfg.vision_min_pixels;
     if (eng->cfg.vision_max_pixels > 0u)     out->max_pixels = eng->cfg.vision_max_pixels;
+    out->dsp_ref_c           = eng->cfg.dsp_ref_c_kernels;
+    out->cpu_ref_mode        = eng->cfg.cpu_ref_mode;
     out->verbose             = eng->cfg.verbose;
+}
+
+/* ============================================================================
+ * Wave-3 Step 4 (Pillar 5 B4): Hexagon v81 Mode D 27L ViT NPU Dispatch
+ *   - Q4_OP_VISION_VIT_ENCODE = 24, Q4_RGN_VISION_WEIGHTS = 15
+ *   - Strict 0 B text-only / post-encode RAM invariant (lazy map -> encode -> unmap!)
+ *   - Clean fallback to Oryon i8mm CPU on unsupported opcode/qtype/HMX-lock/OOM.
+ * ========================================================================== */
+
+bool q4_vis_should_try_npu(q4_vis_backend_t backend, bool dsp_available,
+                           uint32_t q4v_default_dtype) {
+    if (!dsp_available) return false;
+    if (backend == Q4_VIS_BACKEND_NPU) return true;
+    if (backend == Q4_VIS_BACKEND_AUTO) return (q4v_default_dtype == Q4_VDT_Q8_0);
+    return false;
+}
+
+bool q4_vis_status_allows_cpu_fallback(int32_t dsp_status) {
+    switch (dsp_status) {
+        case Q4_ERR_BAD_OPCODE:
+        case Q4_ERR_UNSUPPORTED_QT:
+        case Q4_ERR_HMX_LOCK:
+        case Q4_ERR_OOM_VTCM:
+        case Q4_ERR_NOT_INIT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int q4_vis_build_npu_cmd(uint64_t seq, uint32_t n_patches, uint32_t pw, uint32_t ph,
+                         uint32_t enc_flags, uint64_t file_bytes,
+                         uint64_t patches_dsp_va, uint64_t out_emb_dsp_va,
+                         uint64_t weights_dsp_va, uint32_t weights_region_id,
+                         bool ref_c_kernels, q4_cmd_t *out_cmd) {
+    if (!out_cmd || n_patches == 0u || pw < 2u || ph < 2u ||
+        (pw & 1u) != 0u || (ph & 1u) != 0u ||
+        patches_dsp_va == 0ULL || out_emb_dsp_va == 0ULL ||
+        weights_dsp_va == 0ULL || weights_region_id >= Q4_MAX_MEM_REGIONS) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint64_t n_sp = (uint64_t)pw * (uint64_t)ph;
+    if (n_sp == 0ULL) return Q4_ERR_INVALID_ARG;
+    if (enc_flags & Q4_VIS_ENC_FLAG_VIDEO) {
+        if (((uint64_t)n_patches % n_sp) != 0ULL) return Q4_ERR_INVALID_ARG;
+    } else {
+        if ((uint64_t)n_patches != n_sp) return Q4_ERR_INVALID_ARG;
+    }
+    memset(out_cmd, 0, sizeof(*out_cmd));
+    out_cmd->seq              = seq;
+    out_cmd->opcode           = Q4_OP_VISION_VIT_ENCODE;
+    out_cmd->flags            = Q4_STEP_FLAG_USE_HMX |
+                                (ref_c_kernels ? Q4_STEP_FLAG_REF_C_KERNELS : 0u);
+    out_cmd->region_id        = weights_region_id;
+    out_cmd->embd_in_vaddr    = patches_dsp_va;
+    out_cmd->hidden_out_vaddr = out_emb_dsp_va;
+    out_cmd->aux_vaddr        = weights_dsp_va;
+    out_cmd->arg[0]           = (uint64_t)n_patches;
+    out_cmd->arg[1]           = (uint64_t)pw;
+    out_cmd->arg[2]           = (uint64_t)ph;
+    out_cmd->arg[3]           = (uint64_t)enc_flags;
+    out_cmd->arg[4]           = file_bytes;
+    return Q4_OK;
+}
+
+int q4_vis_encode_rgb_with_transport(const char *q4v_path,
+                                     const uint8_t *rgb, uint32_t w, uint32_t h,
+                                     const q4_vis_encode_opts_t *opts,
+                                     const q4_vis_npu_transport_t *transport,
+                                     q4_vis_emb_t *out) {
+    if (!q4v_path || !rgb || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else q4_vis_encode_opts_default(&o);
+
+    const uint64_t t0_ns = q4_now_ns();
+    const bool tr_valid = (transport != NULL &&
+                           transport->map_vision != NULL &&
+                           transport->submit_vit != NULL &&
+                           transport->unmap_vision != NULL);
+
+    /* Lightweight 4 KiB header peek for AUTO dispatch avoids double full-file validation! */
+    uint32_t peek_dtype = Q4_VDT_Q8_0;
+    if (!o.cpu_ref_mode && tr_valid && o.backend == Q4_VIS_BACKEND_AUTO) {
+        int pfd = open(q4v_path, O_RDONLY);
+        if (pfd < 0) return -1;
+        q4_vis_header_t phdr;
+        ssize_t pr = pread(pfd, &phdr, sizeof(phdr), 0);
+        close(pfd);
+        if (pr != (ssize_t)sizeof(phdr) || phdr.magic != Q4_VIS_MAGIC) return -1;
+        peek_dtype = phdr.default_dtype;
+    }
+
+    const bool try_npu = !o.cpu_ref_mode &&
+                         q4_vis_should_try_npu(o.backend, tr_valid, peek_dtype);
+    if (!try_npu) {
+        if (o.backend == Q4_VIS_BACKEND_NPU && (o.verbose || !o.cpu_ref_mode)) {
+            fprintf(stderr, "[q4-npu] vision: NPU backend unavailable; falling back to Oryon cpu\n");
+        }
+        q4_vis_encode_opts_t fb = o;
+        if (fb.backend == Q4_VIS_BACKEND_NPU) fb.backend = Q4_VIS_BACKEND_CPU;
+        return q4_vis_encode_rgb(q4v_path, rgb, w, h, &fb, out);
+    }
+
+    q4_vis_patches_t vp;
+    if (q4_vis_prepare_still_patches(q4v_path, rgb, w, h, &o, &vp) != 0) {
+        return -1;
+    }
+    const size_t patches_bytes = (size_t)vp.n_patches * (size_t)vp.patch_dim * sizeof(float);
+    const size_t out_emb_bytes = (size_t)vp.n_tokens * (size_t)vp.hdr.out_hidden_size * sizeof(float);
+    float *y_out = (float *)malloc(out_emb_bytes);
+    if (!y_out) {
+        q4_vis_patches_free(&vp);
+        return -1;
+    }
+    const uint64_t t_prep1 = q4_now_ns();
+
+    uint32_t w_rgn = 0u;
+    uint64_t w_va = 0ULL, p_va = 0ULL, e_va = 0ULL;
+    q4_cpl_t cpl;
+    memset(&cpl, 0, sizeof(cpl));
+    const uint64_t t_map0 = t_prep1;
+    int32_t eff_st = (int32_t)transport->map_vision(transport->ctx, q4v_path, vp.hdr.file_bytes,
+                                                    vp.patches, patches_bytes, out_emb_bytes,
+                                                    &w_rgn, &w_va, &p_va, &e_va);
+    const uint64_t t_map1 = q4_now_ns();
+
+    uint64_t t_sub0 = t_map1, t_sub1 = t_map1;
+    if (eff_st == Q4_OK) {
+        const uint32_t enc_flags = o.merger_gelu_tanh ? Q4_VIS_ENC_FLAG_GELU_TANH
+                                                      : Q4_VIS_ENC_FLAG_STILL;
+        q4_cmd_t cmd;
+        eff_st = (int32_t)q4_vis_build_npu_cmd(1ULL, vp.n_patches, vp.pw, vp.ph, enc_flags,
+                                               vp.hdr.file_bytes, p_va, e_va, w_va, w_rgn,
+                                               o.dsp_ref_c, &cmd);
+        if (eff_st == Q4_OK) {
+            t_sub0 = q4_now_ns();
+            int src = transport->submit_vit(transport->ctx, &cmd, y_out, out_emb_bytes, &cpl);
+            t_sub1 = q4_now_ns();
+            eff_st = (src != Q4_OK) ? (int32_t)src : cpl.status;
+            if (eff_st == Q4_OK && cpl.n_out != 0u && cpl.n_out != vp.n_tokens) {
+                eff_st = Q4_ERR_INTERNAL;
+            }
+        }
+    }
+
+    /* STRICT 0 B RESIDUAL VISION RAM INVARIANT: ALWAYS unregister + unmap + free BEFORE exit/fallback! */
+    const uint64_t t_unmap0 = q4_now_ns();
+    transport->unmap_vision(transport->ctx);
+    const uint64_t t_unmap1 = q4_now_ns();
+    free(vp.patches);
+    vp.patches = NULL;
+
+    if (eff_st == Q4_OK) {
+        const double total_ms  = (double)(q4_now_ns() - t0_ns) * 1e-6;
+        const double prep_ms   = (double)(t_prep1 - t0_ns) * 1e-6;
+        const double map_ms    = (double)(t_map1 - t_map0) * 1e-6;
+        const double submit_ms = (double)(t_sub1 - t_sub0) * 1e-6;
+        const double dsp_ms    = (double)cpl.dsp_time_us * 1e-3;
+        const double unmap_ms  = (double)(t_unmap1 - t_unmap0) * 1e-6;
+        out->data      = y_out;
+        out->n_tokens  = vp.n_tokens;
+        out->grid_t    = 1u;
+        out->grid_y    = vp.ny;
+        out->grid_x    = vp.nx;
+        out->out_dim   = vp.hdr.out_hidden_size;
+        out->src_w     = w;
+        out->src_h     = h;
+        out->resized_w = vp.resized_w;
+        out->resized_h = vp.resized_h;
+        out->encode_ms = total_ms;
+        snprintf(out->backend_used, sizeof(out->backend_used), "%s",
+                 o.dsp_ref_c ? "npu-refc" : "npu-hmx");
+        if (o.verbose) {
+            fprintf(stderr,
+                    "[q4-npu] vision: %ux%u -> %ux%u (grid %ux%u, %u toks, %uD) "
+                    "backend=%s total=%.1f ms (prep=%.1f map=%.1f submit=%.1f dsp=%.1f unmap=%.1f ms)\n",
+                    w, h, vp.resized_w, vp.resized_h, vp.ny, vp.nx,
+                    vp.n_tokens, vp.hdr.out_hidden_size, out->backend_used,
+                    total_ms, prep_ms, map_ms, submit_ms, dsp_ms, unmap_ms);
+            if (cpl.out_val[1] != 0ULL) {
+                const uint32_t lin_us  = (uint32_t)(cpl.out_val[1] >> 32);
+                const uint32_t attn_us = (uint32_t)(cpl.out_val[1] & 0xFFFFFFFFULL);
+                const uint32_t pipe_us = (uint32_t)(cpl.out_val[2] >> 32);
+                const uint32_t act_us  = (uint32_t)(cpl.out_val[2] & 0xFFFFFFFFULL);
+                const uint32_t lgr_us  = (uint32_t)(cpl.out_val[3] >> 32);
+                const uint32_t pp_us   = (uint32_t)(cpl.out_val[3] & 0xFFFFFFFFULL);
+                fprintf(stderr,
+                        "[q4-npu] vision_dsp: [lin=%.1f ms, attn=%.1f ms, act=%.1f ms, "
+                        "pipe=%.1f ms, lgr=%.1f ms, pp=%.1f ms]\n",
+                        (double)lin_us * 1e-3, (double)attn_us * 1e-3,
+                        (double)act_us * 1e-3, (double)pipe_us * 1e-3,
+                        (double)lgr_us * 1e-3, (double)pp_us * 1e-3);
+            }
+        }
+        return 0;
+    }
+
+    free(y_out);
+    if (q4_vis_status_allows_cpu_fallback(eff_st)) {
+        if (o.verbose || o.backend == Q4_VIS_BACKEND_NPU) {
+            fprintf(stderr,
+                    "[q4-npu] vision: NPU Q4_OP_VISION_VIT_ENCODE status=%d; "
+                    "falling back cleanly to Oryon cpu\n",
+                    (int)eff_st);
+        }
+        q4_vis_encode_opts_t fb = o;
+        fb.backend = Q4_VIS_BACKEND_CPU;
+        return q4_vis_encode_rgb(q4v_path, rgb, w, h, &fb, out);
+    }
+    fprintf(stderr, "[q4-npu] ERROR: NPU Q4_OP_VISION_VIT_ENCODE failed (status=%d)\n", (int)eff_st);
+    return -1;
+}
+
+int q4_vis_encode_video_frames_with_transport(const char *q4v_path,
+                                              const q4_vis_image_t *frames,
+                                              uint32_t n_frames,
+                                              const q4_vis_encode_opts_t *opts,
+                                              const q4_vis_npu_transport_t *transport,
+                                              q4_vis_emb_t *out) {
+    if (!q4v_path || !frames || n_frames == 0u || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else q4_vis_encode_opts_default(&o);
+
+    const uint64_t t0_ns = q4_now_ns();
+    const bool tr_valid = (transport != NULL &&
+                           transport->map_vision != NULL &&
+                           transport->submit_vit != NULL &&
+                           transport->unmap_vision != NULL);
+
+    uint32_t peek_dtype = Q4_VDT_Q8_0;
+    if (!o.cpu_ref_mode && tr_valid && o.backend == Q4_VIS_BACKEND_AUTO) {
+        int pfd = open(q4v_path, O_RDONLY);
+        if (pfd < 0) return -1;
+        q4_vis_header_t phdr;
+        ssize_t pr = pread(pfd, &phdr, sizeof(phdr), 0);
+        close(pfd);
+        if (pr != (ssize_t)sizeof(phdr) || phdr.magic != Q4_VIS_MAGIC) return -1;
+        peek_dtype = phdr.default_dtype;
+    }
+
+    const bool try_npu = !o.cpu_ref_mode &&
+                         q4_vis_should_try_npu(o.backend, tr_valid, peek_dtype);
+    if (!try_npu) {
+        if (o.backend == Q4_VIS_BACKEND_NPU && (o.verbose || !o.cpu_ref_mode)) {
+            fprintf(stderr, "[q4-npu] video: NPU backend unavailable; falling back to Oryon cpu\n");
+        }
+        q4_vis_encode_opts_t fb = o;
+        if (fb.backend == Q4_VIS_BACKEND_NPU) fb.backend = Q4_VIS_BACKEND_CPU;
+        return q4_vis_encode_video_frames(q4v_path, frames, n_frames, &fb, out);
+    }
+
+    q4_vis_patches_t vp;
+    if (q4_vis_prepare_video_patches(q4v_path, frames, n_frames, &o, &vp) != 0) {
+        return -1;
+    }
+
+    const uint32_t N_sp = vp.pw * vp.ph;
+    const uint32_t M_sp = vp.nx * vp.ny;
+    const uint32_t nt   = vp.grid_t ? vp.grid_t : 1u;
+    uint32_t nt_chunk = (N_sp > 0u) ? (4096u / N_sp) : 1u;
+    if (nt_chunk == 0u) nt_chunk = 1u;
+    if (o.video_max_chunk_nt > 0u && o.video_max_chunk_nt < nt_chunk) {
+        nt_chunk = o.video_max_chunk_nt;
+    }
+    if (nt_chunk > nt) nt_chunk = nt;
+    const uint32_t n_chunks = (nt + nt_chunk - 1u) / nt_chunk;
+
+    const size_t total_emb_bytes = (size_t)vp.n_tokens * (size_t)vp.hdr.out_hidden_size * sizeof(float);
+    float *y_out = (float *)malloc(total_emb_bytes);
+    if (!y_out) {
+        q4_vis_patches_free(&vp);
+        return -1;
+    }
+
+    const size_t max_chunk_patches_bytes = (size_t)nt_chunk * (size_t)N_sp * (size_t)vp.patch_dim * sizeof(float);
+    const size_t max_chunk_emb_bytes     = (size_t)nt_chunk * (size_t)M_sp * (size_t)vp.hdr.out_hidden_size * sizeof(float);
+    const uint64_t t_prep1 = q4_now_ns();
+    const uint32_t enc_flags = Q4_VIS_ENC_FLAG_VIDEO |
+                               (o.merger_gelu_tanh ? Q4_VIS_ENC_FLAG_GELU_TANH : 0u);
+
+    uint64_t total_dsp_us = 0ULL;
+    int32_t eff_st = Q4_OK;
+
+    if (n_chunks == 1u || transport->load_patches != NULL) {
+        /* Single-map multi-chunk NPU execution: map .q4v ONCE, stream chunks via <=32 MiB vis_io! */
+        uint32_t w_rgn = 0u;
+        uint64_t w_va = 0ULL, p_va = 0ULL, e_va = 0ULL;
+        const float *init_patches = (n_chunks == 1u && transport->load_patches == NULL) ? vp.patches : NULL;
+        eff_st = (int32_t)transport->map_vision(transport->ctx, q4v_path, vp.hdr.file_bytes,
+                                                init_patches, max_chunk_patches_bytes,
+                                                max_chunk_emb_bytes,
+                                                &w_rgn, &w_va, &p_va, &e_va);
+        for (uint32_t c = 0u; c < n_chunks && eff_st == Q4_OK; c++) {
+            const uint32_t ti0 = c * nt_chunk;
+            const uint32_t tc  = (ti0 + nt_chunk <= nt) ? nt_chunk : (nt - ti0);
+            const uint32_t nc_patches = tc * N_sp;
+            const uint32_t nc_tokens  = tc * M_sp;
+            const size_t c_pbytes = (size_t)nc_patches * (size_t)vp.patch_dim * sizeof(float);
+            const size_t c_ebytes = (size_t)nc_tokens * (size_t)vp.hdr.out_hidden_size * sizeof(float);
+            const float *src_p = vp.patches + (size_t)ti0 * (size_t)N_sp * (size_t)vp.patch_dim;
+            float *dst_e = y_out + (size_t)ti0 * (size_t)M_sp * (size_t)vp.hdr.out_hidden_size;
+
+            if (transport->load_patches != NULL) {
+                eff_st = (int32_t)transport->load_patches(transport->ctx, src_p, c_pbytes);
+            }
+            if (eff_st == Q4_OK) {
+                q4_cmd_t cmd;
+                eff_st = (int32_t)q4_vis_build_npu_cmd((uint64_t)(c + 1u), nc_patches,
+                                                       vp.pw, vp.ph, enc_flags,
+                                                       vp.hdr.file_bytes, p_va, e_va,
+                                                       w_va, w_rgn, o.dsp_ref_c, &cmd);
+                if (eff_st == Q4_OK) {
+                    q4_cpl_t cpl;
+                    memset(&cpl, 0, sizeof(cpl));
+                    int src = transport->submit_vit(transport->ctx, &cmd, dst_e, c_ebytes, &cpl);
+                    eff_st = (src != Q4_OK) ? (int32_t)src : cpl.status;
+                    if (eff_st == Q4_OK && cpl.n_out != 0u && cpl.n_out != nc_tokens) {
+                        eff_st = Q4_ERR_INTERNAL;
+                    }
+                    total_dsp_us += cpl.dsp_time_us;
+                }
+            }
+        }
+        /* STRICT 0 B RESIDUAL VISION RAM INVARIANT */
+        transport->unmap_vision(transport->ctx);
+    } else {
+        /* Fallback for legacy 4-callback transports without load_patches */
+        for (uint32_t c = 0u; c < n_chunks && eff_st == Q4_OK; c++) {
+            const uint32_t ti0 = c * nt_chunk;
+            const uint32_t tc  = (ti0 + nt_chunk <= nt) ? nt_chunk : (nt - ti0);
+            const uint32_t nc_patches = tc * N_sp;
+            const uint32_t nc_tokens  = tc * M_sp;
+            const size_t c_pbytes = (size_t)nc_patches * (size_t)vp.patch_dim * sizeof(float);
+            const size_t c_ebytes = (size_t)nc_tokens * (size_t)vp.hdr.out_hidden_size * sizeof(float);
+            const float *src_p = vp.patches + (size_t)ti0 * (size_t)N_sp * (size_t)vp.patch_dim;
+            float *dst_e = y_out + (size_t)ti0 * (size_t)M_sp * (size_t)vp.hdr.out_hidden_size;
+
+            uint32_t w_rgn = 0u;
+            uint64_t w_va = 0ULL, p_va = 0ULL, e_va = 0ULL;
+            eff_st = (int32_t)transport->map_vision(transport->ctx, q4v_path, vp.hdr.file_bytes,
+                                                    src_p, c_pbytes, c_ebytes,
+                                                    &w_rgn, &w_va, &p_va, &e_va);
+            if (eff_st == Q4_OK) {
+                q4_cmd_t cmd;
+                eff_st = (int32_t)q4_vis_build_npu_cmd((uint64_t)(c + 1u), nc_patches,
+                                                       vp.pw, vp.ph, enc_flags,
+                                                       vp.hdr.file_bytes, p_va, e_va,
+                                                       w_va, w_rgn, o.dsp_ref_c, &cmd);
+                if (eff_st == Q4_OK) {
+                    q4_cpl_t cpl;
+                    memset(&cpl, 0, sizeof(cpl));
+                    int src = transport->submit_vit(transport->ctx, &cmd, dst_e, c_ebytes, &cpl);
+                    eff_st = (src != Q4_OK) ? (int32_t)src : cpl.status;
+                    if (eff_st == Q4_OK && cpl.n_out != 0u && cpl.n_out != nc_tokens) {
+                        eff_st = Q4_ERR_INTERNAL;
+                    }
+                    total_dsp_us += cpl.dsp_time_us;
+                }
+            }
+            transport->unmap_vision(transport->ctx);
+        }
+    }
+
+    free(vp.patches);
+    vp.patches = NULL;
+
+    if (eff_st == Q4_OK) {
+        const double total_ms = (double)(q4_now_ns() - t0_ns) * 1e-6;
+        const double prep_ms  = (double)(t_prep1 - t0_ns) * 1e-6;
+        out->data      = y_out;
+        out->n_tokens  = vp.n_tokens;
+        out->grid_t    = nt;
+        out->grid_y    = vp.ny;
+        out->grid_x    = vp.nx;
+        out->out_dim   = vp.hdr.out_hidden_size;
+        out->src_w     = vp.src_w;
+        out->src_h     = vp.src_h;
+        out->resized_w = vp.resized_w;
+        out->resized_h = vp.resized_h;
+        out->encode_ms = total_ms;
+        snprintf(out->backend_used, sizeof(out->backend_used), "%s",
+                 o.dsp_ref_c ? "npu-refc" : "npu-hmx");
+        if (o.verbose) {
+            fprintf(stderr,
+                    "[q4-npu] video: %u frames (%ux%u -> %ux%u, grid %ux%ux%u, %u toks, %u chunks) "
+                    "backend=%s total=%.1f ms (prep=%.1f dsp=%.1f ms)\n",
+                    n_frames, vp.src_w, vp.src_h, vp.resized_w, vp.resized_h,
+                    nt, vp.ny, vp.nx, vp.n_tokens, n_chunks,
+                    out->backend_used, total_ms, prep_ms, (double)total_dsp_us * 1e-3);
+        }
+        return 0;
+    }
+
+    free(y_out);
+    if (q4_vis_status_allows_cpu_fallback(eff_st)) {
+        if (o.verbose || o.backend == Q4_VIS_BACKEND_NPU) {
+            fprintf(stderr,
+                    "[q4-npu] video: NPU Q4_OP_VISION_VIT_ENCODE status=%d; "
+                    "falling back cleanly to Oryon cpu\n",
+                    (int)eff_st);
+        }
+        q4_vis_encode_opts_t fb = o;
+        fb.backend = Q4_VIS_BACKEND_CPU;
+        return q4_vis_encode_video_frames(q4v_path, frames, n_frames, &fb, out);
+    }
+    fprintf(stderr, "[q4-npu] ERROR: NPU video Q4_OP_VISION_VIT_ENCODE failed (status=%d)\n", (int)eff_st);
+    return -1;
+}
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+#ifndef FASTRPC_MAP_FD_EXTENDED
+#  define FASTRPC_MAP_FD_EXTENDED 17
+#endif
+#ifndef FASTRPC_MAP_FD_DELAYED_EXTENDED
+#  define FASTRPC_MAP_FD_DELAYED_EXTENDED 18
+#endif
+
+typedef struct and_vis_npu_ctx {
+    q4_engine_t    *eng;          /* NULL in standalone --vision-dump-emb mode */
+    bool            verbose;
+    bool            no_dmabuf_sync;
+
+    /* Minimal standalone DSP session (ONLY when eng == NULL) */
+    remote_handle64 dsp_h;
+    bool            dsp_open;
+    bool            sess_init;
+    q4_ipc_ring_t  *ring;
+    int32_t         ring_fd;
+    uint64_t        ring_dva;
+    bool            ring_mapped;
+    bool            ring_va_mapped;
+
+    /* Transient Q4_RGN_VISION_WEIGHTS (.q4v) DMA-BUF */
+    uint8_t        *w_ptr;
+    size_t          w_sz;
+    int32_t         w_fd;
+    uint64_t        w_dva;
+    bool            w_mapped;
+    bool            w_va_mapped;
+    bool            w_ext40;
+    bool            w_reg;
+    uint32_t        w_rgn;
+
+    /* Transient 32-bit vis_io (patches + out_emb) DMA-BUF */
+    uint8_t        *io_ptr;
+    size_t          io_sz;
+    size_t          out_off;
+    int32_t         io_fd;
+    uint64_t        io_dva;
+    bool            io_borrowed;  /* #402: reuses eng->t1_staging_chunk / io_scratch (0 extra 32b VA!) */
+    bool            io_mapped;
+    bool            io_va_mapped;
+    bool            io_reg;
+    uint32_t        io_rgn;
+
+    uint32_t        saved_n_regions;
+    bool            n_regions_modified;
+    uint64_t        standalone_seq;
+} and_vis_npu_ctx_t;
+
+static int and_vis_submit_cmd(and_vis_npu_ctx_t *c, const q4_cmd_t *cmd,
+                              q4_cpl_t *cpl, uint64_t timeout_ms) {
+    if (c->eng != NULL) {
+        return eng_ring_submit(c->eng, cmd, cpl, timeout_ms);
+    }
+    if (!c->dsp_open || !c->ring || !c->sess_init) {
+        if (cpl) { memset(cpl, 0, sizeof(*cpl)); cpl->status = Q4_ERR_NOT_INIT; }
+        return Q4_ERR_NOT_INIT;
+    }
+    /* Execute 1 command synchronously via q4_dsp_run_ring_loop(..., max_cmds=1) so
+     * cpl->status (e.g. Q4_ERR_BAD_OPCODE / HMX_LOCK / UNSUPPORTED_QT) is ALWAYS
+     * delivered verbatim in DMA-BUF memory even on non-zero DSP command status
+     * (unlike q4_dsp_submit_sync where FastRPC may skip rout copy on AEE_EFAILED). */
+    q4_ipc_ring_t *r = c->ring;
+    uint64_t head = __atomic_load_n(&r->cmd_head, __ATOMIC_ACQUIRE);
+    uint32_t cidx = (uint32_t)(head & Q4_IPC_RING_MASK);
+    q4_cmd_t local_cmd = *cmd;
+    local_cmd.seq = ++c->standalone_seq;
+    r->cmds[cidx] = local_cmd;
+    q4_arm64_dsb_osh();
+    __atomic_store_n(&r->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
+    q4_arm64_dsb_osh();
+
+    uint64 done = 0ULL, pcyc = 0ULL;
+    int rpc_rc = q4_dsp_run_ring_loop(c->dsp_h, 0u, 1u, &done, &pcyc);
+    q4_arm64_dsb_osh();
+    uint64_t cpl_h = __atomic_load_n(&r->cpl_head, __ATOMIC_ACQUIRE);
+    uint64_t cpl_t = __atomic_load_n(&r->cpl_tail, __ATOMIC_ACQUIRE);
+    if (cpl_h > cpl_t) {
+        q4_cpl_t got = r->cpls[(uint32_t)(cpl_t & Q4_IPC_RING_MASK)];
+        __atomic_store_n(&r->cpl_tail, cpl_t + 1ULL, __ATOMIC_RELEASE);
+        q4_arm64_dsb_osh();
+        if (cpl) *cpl = got;
+        return got.status;
+    }
+    if (cpl) {
+        memset(cpl, 0, sizeof(*cpl));
+        cpl->seq    = local_cmd.seq;
+        cpl->opcode = local_cmd.opcode;
+        cpl->status = (rpc_rc != 0) ? Q4_ERR_INTERNAL : Q4_ERR_TIMEOUT;
+    }
+    return (rpc_rc != 0) ? Q4_ERR_INTERNAL : Q4_ERR_TIMEOUT;
+}
+
+static void and_vis_unmap_cb(void *vctx) {
+    and_vis_npu_ctx_t *c = (and_vis_npu_ctx_t *)vctx;
+    if (!c) return;
+    const bool is_standalone = (c->eng == NULL);
+    remote_handle64 h = is_standalone ? c->dsp_h    : c->eng->dsp_h;
+    bool h_ok         = is_standalone ? c->dsp_open : c->eng->dsp_open;
+    q4_ipc_ring_t *r  = is_standalone ? c->ring     : c->eng->ring;
+
+    double shutdown_ms = 0.0, unreg_ms = 0.0;
+    double unmap_io_ms = 0.0, unmap_w_ms = 0.0, unmap_ring_ms = 0.0, close_ms = 0.0;
+    int sd_rc = 0, cl_rc = 0;
+    int io_va_rc = 0, io_mun_rc = 0, w_va_rc = 0, w_mun_rc = 0, r_va_rc = 0, r_mun_rc = 0;
+    int32_t io_va_urc = 0, w_va_urc = 0, r_va_urc = 0;
+
+    if (is_standalone) {
+        /* #389: Match battle-tested q4_engine_close ordering for standalone --vision-dump-emb:
+         * 1. q4_dsp_shutdown_session FIRST (stops worker pool + HMX queue & wipes s->regions,
+         *    avoiding 2 redundant Q4_OP_REGISTER_MEM clear ring-loops);
+         * 2. unmap_fd_va + fastrpc_munmap + rpcmem_free for io, w, and ring;
+         * 3. q4_dsp_close last! */
+        if (c->sess_init && c->dsp_open) {
+            const uint64_t ts0 = q4_now_ns();
+            if (c->ring) {
+                __atomic_store_n(&c->ring->shutdown_req, 1u, __ATOMIC_RELEASE);
+                q4_arm64_dsb_osh();
+            }
+            sd_rc = q4_dsp_shutdown_session(c->dsp_h);
+            c->sess_init = false;
+            shutdown_ms = (double)(q4_now_ns() - ts0) * 1e-6;
+        }
+        c->w_reg = false;
+        c->io_reg = false;
+        c->n_regions_modified = false;
+    } else {
+        /* Live attached LLM session: unregister transient vision regions while keeping engine alive */
+        const uint64_t tu0 = q4_now_ns();
+        if (c->w_reg && h_ok) {
+            if (r && c->w_rgn < Q4_MAX_MEM_REGIONS) {
+                memset(&r->regions[c->w_rgn], 0, sizeof(r->regions[c->w_rgn]));
+                r->regions[c->w_rgn].dmabuf_fd = -1;
+                q4_arm64_dsb_osh();
+                q4_cmd_t rc_cmd; q4_cpl_t rc_cpl;
+                memset(&rc_cmd, 0, sizeof(rc_cmd)); memset(&rc_cpl, 0, sizeof(rc_cpl));
+                rc_cmd.opcode    = Q4_OP_REGISTER_MEM;
+                rc_cmd.region_id = c->w_rgn;
+                (void)and_vis_submit_cmd(c, &rc_cmd, &rc_cpl, 2000u);
+            }
+            (void)q4_dsp_unregister_slab(h, c->w_rgn);
+            c->w_reg = false;
+        }
+        if (c->io_reg && h_ok) {
+            if (r && c->io_rgn < Q4_MAX_MEM_REGIONS) {
+                memset(&r->regions[c->io_rgn], 0, sizeof(r->regions[c->io_rgn]));
+                r->regions[c->io_rgn].dmabuf_fd = -1;
+                q4_arm64_dsb_osh();
+                q4_cmd_t rc_cmd; q4_cpl_t rc_cpl;
+                memset(&rc_cmd, 0, sizeof(rc_cmd)); memset(&rc_cpl, 0, sizeof(rc_cpl));
+                rc_cmd.opcode    = Q4_OP_REGISTER_MEM;
+                rc_cmd.region_id = c->io_rgn;
+                (void)and_vis_submit_cmd(c, &rc_cmd, &rc_cpl, 2000u);
+            }
+            (void)q4_dsp_unregister_slab(h, c->io_rgn);
+            c->io_reg = false;
+        }
+        if (c->n_regions_modified && r) {
+            r->n_regions = c->saved_n_regions;
+            q4_arm64_dsb_osh();
+            c->n_regions_modified = false;
+        }
+        unreg_ms = (double)(q4_now_ns() - tu0) * 1e-6;
+    }
+
+    {
+        const uint64_t tio0 = q4_now_ns();
+        if (c->io_borrowed) {
+            c->io_ptr      = NULL;
+            c->io_fd       = -1;
+            c->io_sz       = 0u;
+            c->io_dva      = 0ULL;
+            c->io_borrowed = false;
+        } else {
+            if (c->io_va_mapped && h_ok && c->io_fd >= 0) {
+                io_va_rc = q4_dsp_unmap_fd_va(h, c->io_fd, &io_va_urc);
+                c->io_va_mapped = false;
+            }
+            if (c->io_mapped && c->io_ptr && c->io_fd >= 0) {
+                io_mun_rc = fastrpc_munmap(CDSP_DOMAIN_ID, c->io_fd, c->io_ptr, c->io_sz);
+                c->io_mapped = false;
+            }
+            if (c->io_ptr) { rpcmem_free(c->io_ptr); c->io_ptr = NULL; }
+            c->io_fd = -1; c->io_sz = 0u; c->io_dva = 0ULL;
+        }
+        unmap_io_ms = (double)(q4_now_ns() - tio0) * 1e-6;
+    }
+
+    {
+        const uint64_t tw0 = q4_now_ns();
+        if (c->w_va_mapped && h_ok && c->w_fd >= 0) {
+            w_va_rc = q4_dsp_unmap_fd_va(h, c->w_fd, &w_va_urc);
+            c->w_va_mapped = false;
+        }
+        if (c->w_mapped && c->w_ptr && c->w_fd >= 0) {
+            w_mun_rc = fastrpc_munmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, c->w_sz);
+            c->w_mapped = false;
+        }
+        if (c->w_ptr) { rpcmem_free(c->w_ptr); c->w_ptr = NULL; }
+        c->w_fd = -1; c->w_sz = 0u; c->w_dva = 0ULL;
+        unmap_w_ms = (double)(q4_now_ns() - tw0) * 1e-6;
+    }
+
+    if (is_standalone) {
+        {
+            const uint64_t tr0 = q4_now_ns();
+            if (c->ring_va_mapped && c->dsp_open && c->ring_fd >= 0) {
+                r_va_rc = q4_dsp_unmap_fd_va(c->dsp_h, c->ring_fd, &r_va_urc);
+                c->ring_va_mapped = false;
+            }
+            if (c->ring_mapped && c->ring && c->ring_fd >= 0) {
+                r_mun_rc = fastrpc_munmap(CDSP_DOMAIN_ID, c->ring_fd, c->ring, 65536u);
+                c->ring_mapped = false;
+            }
+            if (c->ring) { rpcmem_free(c->ring); c->ring = NULL; }
+            c->ring_fd = -1; c->ring_dva = 0ULL;
+            unmap_ring_ms = (double)(q4_now_ns() - tr0) * 1e-6;
+        }
+        if (c->dsp_open) {
+            const uint64_t tc0 = q4_now_ns();
+            cl_rc = q4_dsp_close(c->dsp_h);
+            c->dsp_open = false;
+            close_ms = (double)(q4_now_ns() - tc0) * 1e-6;
+        }
+    }
+
+    const bool slow_teardown = (shutdown_ms > 100.0 || unreg_ms > 100.0 ||
+                                unmap_io_ms > 100.0 || unmap_w_ms > 100.0 ||
+                                unmap_ring_ms > 100.0 || close_ms > 100.0);
+    if (c->verbose || slow_teardown) {
+        fprintf(stderr,
+                "[q4-npu] vision_unmap(%s): shutdown=%.1f ms(rc=0x%x) unreg=%.1f ms "
+                "unmap_io=%.1f ms(va=0x%x/%d mun=0x%x) unmap_w=%.1f ms(va=0x%x/%d mun=0x%x) "
+                "unmap_ring=%.1f ms(va=0x%x/%d mun=0x%x) close=%.1f ms(rc=0x%x)\n",
+                is_standalone ? "standalone" : "attached",
+                shutdown_ms, (unsigned)sd_rc, unreg_ms,
+                unmap_io_ms, (unsigned)io_va_rc, (int)io_va_urc, (unsigned)io_mun_rc,
+                unmap_w_ms, (unsigned)w_va_rc, (int)w_va_urc, (unsigned)w_mun_rc,
+                unmap_ring_ms, (unsigned)r_va_rc, (int)r_va_urc, (unsigned)r_mun_rc,
+                close_ms, (unsigned)cl_rc);
+    }
+}
+
+static int and_vis_open_standalone(and_vis_npu_ctx_t *c) {
+#if defined(Q4_ANDROID_APK_DLOPEN)
+    if (!q4_fastrpc_dl_available()) return Q4_ERR_NOT_INIT;
+#endif
+    struct remote_rpc_control_unsigned_module um;
+    memset(&um, 0, sizeof(um));
+    um.domain = CDSP_DOMAIN_ID;
+    um.enable = 1;
+    (void)remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
+
+    const char *uri = q4_dsp_URI "&_dom=cdsp";
+    if (q4_dsp_open(uri, &c->dsp_h) != 0) return Q4_ERR_NOT_INIT;
+    c->dsp_open = true;
+
+    uint32_t abi = 0, hwt = 0, hvx = 0, hmx = 0, vtcm = 0, clk = 0;
+    int32_t pwr_rc = -1, hmx_rc = -1;
+    (void)q4_dsp_get_caps(c->dsp_h, &abi, &hwt, &hvx, &hmx, &vtcm, &clk, &pwr_rc, &hmx_rc);
+
+    void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, 65536u);
+    if (!rp) return Q4_ERR_OOM_VTCM;
+    memset(rp, 0, 65536u);
+    c->ring    = (q4_ipc_ring_t *)rp;
+    c->ring_fd = rpcmem_to_fd(rp);
+    c->ring->magic             = Q4_IPC_MAGIC;
+    c->ring->abi_version       = Q4_IPC_ABI_VERSION;
+    c->ring->ring_bytes        = (uint32_t)sizeof(q4_ipc_ring_t);
+    c->ring->ring_cap                = Q4_IPC_RING_CAP;
+    c->ring->doorbell_mode           = Q4_DOORBELL_ADAPTIVE;
+    c->ring->spin_iters_before_yield = 50000u;
+    c->ring->requested_threads       = hvx ? hvx : 8u;
+
+    if (fastrpc_mmap(CDSP_DOMAIN_ID, c->ring_fd, rp, 0, 65536u, FASTRPC_MAP_FD) != 0) {
+        return Q4_ERR_NOT_INIT;
+    }
+    c->ring_mapped = true;
+
+    int32_t mrc = -1; uint64 r_dva = 0ULL, r_dpa = 0ULL;
+    if (q4_dsp_map_fd_va(c->dsp_h, c->ring_fd, &mrc, &r_dva, &r_dpa) != 0 || mrc != 0 || r_dva == 0ULL) {
+        return Q4_ERR_NOT_INIT;
+    }
+    c->ring_dva       = r_dva;
+    c->ring_va_mapped = true;
+    q4_arm64_dsb_osh();
+
+    uint32_t act_w = 0u;
+    if (q4_dsp_init_session(c->dsp_h, c->ring_dva, 65536u, c->ring->requested_threads, 0u, &act_w) != 0) {
+        return Q4_ERR_NOT_INIT;
+    }
+    c->sess_init = true;
+    return Q4_OK;
+}
+
+static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
+                          const float *patches, size_t patches_bytes,
+                          size_t out_emb_bytes,
+                          uint32_t *out_rgn_id, uint64_t *out_weights_va,
+                          uint64_t *out_patches_va, uint64_t *out_emb_va) {
+    and_vis_npu_ctx_t *c = (and_vis_npu_ctx_t *)vctx;
+    if (!c || !q4v_path || file_bytes == 0ULL || patches_bytes == 0u) return Q4_ERR_INVALID_ARG;
+
+    const uint64_t t_open0 = q4_now_ns();
+    c->out_off = (size_t)q4_align_up_u64((uint64_t)patches_bytes, 128ULL);
+    c->io_sz   = (size_t)q4_align_up_u64((uint64_t)c->out_off + (uint64_t)out_emb_bytes, 4096ULL);
+    const char *io_src_tag = "rpcmem";
+    if (c->eng != NULL) {
+        if (!c->eng->dsp_ring_active || !c->eng->dsp_open || !c->eng->ring) return Q4_ERR_NOT_INIT;
+        if (atomic_load_explicit(&c->eng->power_mode, memory_order_acquire) == 0u) {
+            (void)q4_engine_set_power_mode(c->eng, 1u);
+        }
+        /* #402: Reuse eng's ALREADY-mapped 32-bit T1 staging slab (96 MiB, idle before prefill!)
+         * or io_scratch so attached multimodal ViT uses 0 extra 32-bit VA and only 1 region slot! */
+        if (c->eng->has_t1_staging && c->eng->t1_staging_chunk.host_ptr &&
+            c->eng->t1_staging_chunk.dsp_addr != 0ULL &&
+            !q4_va_is_ext40(c->eng->t1_staging_chunk.dsp_addr) &&
+            c->io_sz <= c->eng->t1_staging_chunk.size_bytes) {
+            c->io_ptr      = c->eng->t1_staging_chunk.host_ptr;
+            c->io_dva      = c->eng->t1_staging_chunk.dsp_addr;
+            c->io_fd       = c->eng->t1_staging_chunk.dmabuf_fd;
+            c->io_borrowed = true;
+            io_src_tag     = "t1_staging";
+        } else if (c->eng->io_scratch_host && c->eng->io_scratch_dsp != 0ULL &&
+                   !q4_va_is_ext40(c->eng->io_scratch_dsp) &&
+                   c->io_sz <= c->eng->io_lo.total_bytes) {
+            c->io_ptr      = c->eng->io_scratch_host;
+            c->io_dva      = c->eng->io_scratch_dsp;
+            c->io_fd       = c->eng->io_scratch_fd;
+            c->io_borrowed = true;
+            io_src_tag     = "io_scratch";
+        }
+        const uint32_t need_rgns = c->io_borrowed ? 1u : 2u;
+        if (c->eng->n_slabs + need_rgns > Q4_MAX_MEM_REGIONS) return Q4_ERR_OOM_VTCM;
+        c->w_rgn  = c->eng->n_slabs;
+        c->io_rgn = c->io_borrowed ? c->w_rgn : (c->eng->n_slabs + 1u);
+    } else {
+        int orc = and_vis_open_standalone(c);
+        if (orc != Q4_OK) return orc;
+        c->w_rgn  = 0u;
+        c->io_rgn = 1u;
+    }
+    const uint64_t t_open1 = q4_now_ns();
+
+    remote_handle64 h = c->eng ? c->eng->dsp_h : c->dsp_h;
+    q4_ipc_ring_t  *r = c->eng ? c->eng->ring  : c->ring;
+    c->saved_n_regions = r->n_regions;
+
+#ifdef RPCMEM_FLAG_CACHED
+    const uint32_t vis_rpc_flags = RPCMEM_FLAG_CACHED;
+#else
+    const uint32_t vis_rpc_flags = RPCMEM_DEFAULT_FLAGS;
+#endif
+
+    /* 1. Lazily allocate & load transient .q4v weights (Q4_RGN_VISION_WEIGHTS = 15)
+     *    #411: Align 40-bit extended SMMU slab to 16 MiB (464 MiB exact for 458.1 MiB .q4v,
+     *    matching dma40_qos_probe's verified 16 MiB floor) & zero-fill tail cleanly! */
+    const uint64_t t_alloc0 = t_open1;
+    c->w_sz = (size_t)q4_align_up_u64(file_bytes, 16ULL << 20);
+    void *wp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, vis_rpc_flags, c->w_sz);
+    if (!wp) return Q4_ERR_OOM_VTCM;
+    c->w_ptr = (uint8_t *)wp;
+    c->w_fd  = rpcmem_to_fd(wp);
+    if (c->w_fd < 0) return Q4_ERR_OOM_VTCM;
+    const uint64_t t_alloc1 = q4_now_ns();
+
+    bool w_odirect = false;
+    if (q4_load_file_slice_clean_ex(q4v_path, 0ULL, c->w_ptr, (size_t)file_bytes,
+                                    c->no_dmabuf_sync ? -1 : c->w_fd, &w_odirect) != 0) {
+        return Q4_ERR_MISS_IO_FAIL;
+    }
+    if (c->w_sz > (size_t)file_bytes) {
+        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->w_fd, false);
+        memset(c->w_ptr + (size_t)file_bytes, 0, c->w_sz - (size_t)file_bytes);
+        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->w_fd, true);
+    }
+    const uint64_t t_read1 = q4_now_ns();
+
+    /* Standalone uses fast 32-bit FASTRPC_MAP_FD first; attached LLM goes straight to 40-bit
+     * extended VA (0 B 32-bit VA pressure when T1 is full!) honoring --dma40-wb when set. */
+    const bool try_va32_first = (c->eng == NULL);
+    if (try_va32_first &&
+        fastrpc_mmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, 0, c->w_sz, FASTRPC_MAP_FD) == 0) {
+        int32_t mrc = -1; uint64 dva = 0ULL, dpa = 0ULL;
+        if (q4_dsp_map_fd_va(h, c->w_fd, &mrc, &dva, &dpa) == 0 && mrc == 0 && dva != 0ULL) {
+            c->w_mapped    = true;
+            c->w_va_mapped = true;
+            c->w_dva       = dva;
+            c->w_ext40     = (q4_va_is_ext40(dva) != 0u);
+        } else {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, c->w_sz);
+        }
+    }
+    if (!c->w_va_mapped) {
+        const bool pref_delayed = (c->eng != NULL && c->eng->cfg.dma40_wb);
+        const int mflags1 = pref_delayed ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_EXTENDED;
+        const int mflags2 = pref_delayed ? FASTRPC_MAP_FD_EXTENDED : FASTRPC_MAP_FD_DELAYED_EXTENDED;
+        const int fmrc1 = fastrpc_mmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, 0, c->w_sz, mflags1);
+        if (fmrc1 != 0) {
+            const int fmrc2 = fastrpc_mmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, 0, c->w_sz, mflags2);
+            if (fmrc2 != 0) {
+                if (c->verbose) {
+                    fprintf(stderr,
+                            "[q4-npu] vision_map: 40-bit fastrpc_mmap failed "
+                            "(sz=%zu fd=%d fmrc1=0x%x[fl=%d] fmrc2=0x%x[fl=%d])\n",
+                            c->w_sz, c->w_fd, (unsigned)fmrc1, mflags1, (unsigned)fmrc2, mflags2);
+                }
+                return Q4_ERR_OOM_VTCM;
+            }
+        }
+        c->w_mapped = true;
+        int32_t mrc = -1; uint64 dva = 0ULL, dpa = 0ULL;
+        if (q4_dsp_map_fd_va(h, c->w_fd, &mrc, &dva, &dpa) == 0 && mrc == 0 && dva != 0ULL) {
+            c->w_va_mapped = true;
+            c->w_dva       = dva;
+            c->w_ext40     = (q4_va_is_ext40(dva) != 0u);
+        } else {
+            /* Allow Q4_OP_REGISTER_MEM to map DELAYED_EXTENDED with explicit size_bytes */
+            c->w_ext40 = true;
+            c->w_dva   = 0ULL;
+        }
+    }
+
+    const uint32_t w_flags = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_READONLY |
+                             (c->w_ext40 ? Q4_RGN_FLAG_EXT_VA40 : 0u);
+    q4_mem_region_t *wmr = &r->regions[c->w_rgn];
+    memset(wmr, 0, sizeof(*wmr));
+    wmr->host_vaddr = (uint64_t)(uintptr_t)c->w_ptr;
+    wmr->dsp_vaddr  = c->w_dva;
+    wmr->size_bytes = (uint64_t)c->w_sz;
+    wmr->dmabuf_fd  = c->w_fd;
+    wmr->region_id  = c->w_rgn;
+    wmr->kind       = Q4_RGN_VISION_WEIGHTS;
+    wmr->flags      = w_flags;
+    const uint32_t max_rgn = c->io_borrowed ? c->w_rgn : c->io_rgn;
+    if (r->n_regions <= max_rgn) {
+        r->n_regions = max_rgn + 1u;
+        c->n_regions_modified = true;
+    }
+    q4_arm64_dsb_osh();
+
+    q4_cmd_t rcmd; q4_cpl_t rcpl;
+    memset(&rcmd, 0, sizeof(rcmd)); memset(&rcpl, 0, sizeof(rcpl));
+    rcmd.opcode    = Q4_OP_REGISTER_MEM;
+    rcmd.region_id = c->w_rgn;
+    int reg_st = and_vis_submit_cmd(c, &rcmd, &rcpl, 5000u);
+    if (reg_st != Q4_OK) return reg_st;
+    if (c->w_dva == 0ULL && rcpl.out_val[0] != 0ULL) {
+        c->w_dva       = rcpl.out_val[0];
+        c->w_va_mapped = true;
+        c->w_ext40     = (q4_va_is_ext40(c->w_dva) != 0u);
+    }
+    if (c->w_dva == 0ULL) return Q4_ERR_DMA_FAULT;
+    (void)q4_dsp_register_slab(h, c->w_rgn, c->w_dva, (uint64_t)c->w_sz, w_flags);
+    c->w_reg = true;
+    const uint64_t t_wmmap1 = q4_now_ns();
+
+    /* 2. Transient 32-bit vis_io holding patches [N, K_patch] + out_emb [M, 2048] */
+    if (c->io_borrowed) {
+        if (patches) memcpy(c->io_ptr, patches, patches_bytes);
+        memset(c->io_ptr + c->out_off, 0, out_emb_bytes);
+        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, true);
+    } else {
+        void *iop = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, c->io_sz);
+        if (!iop) return Q4_ERR_OOM_VTCM;
+        c->io_ptr = (uint8_t *)iop;
+        c->io_fd  = rpcmem_to_fd(iop);
+        if (c->io_fd < 0) return Q4_ERR_OOM_VTCM;
+        if (patches) memcpy(c->io_ptr, patches, patches_bytes);
+        memset(c->io_ptr + c->out_off, 0, out_emb_bytes);
+        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, true);
+
+        if (fastrpc_mmap(CDSP_DOMAIN_ID, c->io_fd, c->io_ptr, 0, c->io_sz, FASTRPC_MAP_FD) != 0) {
+            return Q4_ERR_OOM_VTCM;
+        }
+        c->io_mapped = true;
+        int32_t imrc = -1; uint64 idva = 0ULL, idpa = 0ULL;
+        if (q4_dsp_map_fd_va(h, c->io_fd, &imrc, &idva, &idpa) != 0 ||
+            imrc != 0 || idva == 0ULL || q4_va_is_ext40(idva)) {
+            return Q4_ERR_OOM_VTCM;
+        }
+        c->io_dva       = idva;
+        c->io_va_mapped = true;
+
+        q4_mem_region_t *imr = &r->regions[c->io_rgn];
+        memset(imr, 0, sizeof(*imr));
+        imr->host_vaddr = (uint64_t)(uintptr_t)c->io_ptr;
+        imr->dsp_vaddr  = c->io_dva;
+        imr->size_bytes = (uint64_t)c->io_sz;
+        imr->dmabuf_fd  = c->io_fd;
+        imr->region_id  = c->io_rgn;
+        imr->kind       = Q4_RGN_IO_SCRATCH;
+        imr->flags      = Q4_RGN_FLAG_VALID;
+        q4_arm64_dsb_osh();
+
+        memset(&rcmd, 0, sizeof(rcmd)); memset(&rcpl, 0, sizeof(rcpl));
+        rcmd.opcode    = Q4_OP_REGISTER_MEM;
+        rcmd.region_id = c->io_rgn;
+        reg_st = and_vis_submit_cmd(c, &rcmd, &rcpl, 5000u);
+        if (reg_st != Q4_OK) return reg_st;
+        (void)q4_dsp_register_slab(h, c->io_rgn, c->io_dva, (uint64_t)c->io_sz, Q4_RGN_FLAG_VALID);
+        c->io_reg = true;
+    }
+    const uint64_t t_io1 = q4_now_ns();
+
+    if (c->verbose) {
+        fprintf(stderr,
+                "[q4-npu] vision_map: rgn=%u %.1f MiB va40=%s o_direct=%s + vis_io %.1f MiB(%s) "
+                "(open=%.1f alloc=%.1f read=%.1f mmap=%.1f io=%.1f ms)\n",
+                c->w_rgn, (double)c->w_sz / 1048576.0, c->w_ext40 ? "yes" : "no",
+                w_odirect ? "on" : "off", (double)c->io_sz / 1048576.0, io_src_tag,
+                (double)(t_open1 - t_open0) * 1e-6,
+                (double)(t_alloc1 - t_alloc0) * 1e-6,
+                (double)(t_read1 - t_alloc1) * 1e-6,
+                (double)(t_wmmap1 - t_read1) * 1e-6,
+                (double)(t_io1 - t_wmmap1) * 1e-6);
+    }
+    *out_rgn_id     = c->w_rgn;
+    *out_weights_va = c->w_dva;
+    *out_patches_va = c->io_dva;
+    *out_emb_va     = c->io_dva + (uint64_t)c->out_off;
+    return Q4_OK;
+}
+
+static int and_vis_load_patches_cb(void *vctx, const float *patches, size_t patches_bytes) {
+    and_vis_npu_ctx_t *c = (and_vis_npu_ctx_t *)vctx;
+    if (!c || !c->io_ptr || !patches || patches_bytes == 0u || patches_bytes > c->out_off) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    memcpy(c->io_ptr, patches, patches_bytes);
+    if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, true);
+    return Q4_OK;
+}
+
+static int and_vis_submit_cb(void *vctx, const q4_cmd_t *cmd, float *out_emb,
+                             size_t out_emb_bytes, q4_cpl_t *out_cpl) {
+    and_vis_npu_ctx_t *c = (and_vis_npu_ctx_t *)vctx;
+    int st = and_vis_submit_cmd(c, cmd, out_cpl, 15000u);
+    if (st == Q4_OK && out_cpl->status == Q4_OK) {
+        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, false);
+        memcpy(out_emb, c->io_ptr + c->out_off, out_emb_bytes);
+    }
+    return st;
+}
+#endif /* Android live FastRPC */
+
+#if defined(Q4_USE_DSP_HOST_REF)
+extern int q4_vision_vit_encode_ref(const void *q4v_base, size_t q4v_bytes,
+                                    const float *patches_in, uint32_t n_patches,
+                                    uint32_t pw, uint32_t ph,
+                                    uint32_t enc_flags, uint32_t step_flags,
+                                    float *emb_out, uint32_t *out_n_tokens)
+    __attribute__((weak));
+
+typedef struct href_vis_npu_ctx {
+    uint8_t     *w_base;
+    size_t       w_bytes;
+    const float *patches;
+} href_vis_npu_ctx_t;
+
+static int href_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
+                           const float *patches, size_t patches_bytes,
+                           size_t out_emb_bytes,
+                           uint32_t *out_rgn_id, uint64_t *out_weights_va,
+                           uint64_t *out_patches_va, uint64_t *out_emb_va) {
+    (void)patches_bytes; (void)out_emb_bytes;
+    href_vis_npu_ctx_t *c = (href_vis_npu_ctx_t *)vctx;
+    if (!q4_vision_vit_encode_ref) return Q4_ERR_BAD_OPCODE;
+    int fd = open(q4v_path, O_RDONLY);
+    if (fd < 0) return Q4_ERR_MISS_IO_FAIL;
+    void *mp = mmap(NULL, (size_t)file_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mp == MAP_FAILED) return Q4_ERR_OOM_VTCM;
+    c->w_base       = (uint8_t *)mp;
+    c->w_bytes      = (size_t)file_bytes;
+    c->patches      = patches;
+    *out_rgn_id     = 0u;
+    *out_weights_va = (uint64_t)(uintptr_t)c->w_base;
+    *out_patches_va = (uint64_t)(uintptr_t)patches;
+    *out_emb_va     = 0x1000ULL;
+    return Q4_OK;
+}
+
+static int href_vis_submit_cb(void *vctx, const q4_cmd_t *cmd, float *out_emb,
+                              size_t out_emb_bytes, q4_cpl_t *out_cpl) {
+    (void)out_emb_bytes;
+    href_vis_npu_ctx_t *c = (href_vis_npu_ctx_t *)vctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    if (!q4_vision_vit_encode_ref) {
+        out_cpl->status = Q4_ERR_BAD_OPCODE;
+        return Q4_ERR_BAD_OPCODE;
+    }
+    uint32_t out_m = 0u;
+    const uint64_t t0 = q4_now_ns();
+    int rc = q4_vision_vit_encode_ref(c->w_base, c->w_bytes, c->patches,
+                                      (uint32_t)cmd->arg[0], (uint32_t)cmd->arg[1],
+                                      (uint32_t)cmd->arg[2], (uint32_t)cmd->arg[3],
+                                      cmd->flags, out_emb, &out_m);
+    out_cpl->status      = rc;
+    out_cpl->n_out       = out_m;
+    out_cpl->dsp_time_us = (q4_now_ns() - t0) / 1000ULL;
+    return rc;
+}
+
+static int href_vis_load_patches_cb(void *vctx, const float *patches, size_t patches_bytes) {
+    (void)patches_bytes;
+    href_vis_npu_ctx_t *c = (href_vis_npu_ctx_t *)vctx;
+    if (!c || !patches) return Q4_ERR_INVALID_ARG;
+    c->patches = patches;
+    return Q4_OK;
+}
+
+static void href_vis_unmap_cb(void *vctx) {
+    href_vis_npu_ctx_t *c = (href_vis_npu_ctx_t *)vctx;
+    if (c && c->w_base) {
+#if defined(MADV_DONTNEED)
+        (void)madvise(c->w_base, c->w_bytes, MADV_DONTNEED);
+#endif
+        munmap(c->w_base, c->w_bytes);
+        c->w_base  = NULL;
+        c->w_bytes = 0u;
+    }
+}
+#endif /* Q4_USE_DSP_HOST_REF */
+
+int q4_engine_encode_vision_rgb(q4_engine_t *eng, const char *q4v_path,
+                                const uint8_t *rgb, uint32_t w, uint32_t h,
+                                const q4_vis_encode_opts_t *opts, q4_vis_emb_t *out) {
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else if (eng) q4_engine_vision_opts(eng, &o);
+    else q4_vis_encode_opts_default(&o);
+
+    if (eng && eng->cfg.cpu_ref_mode) o.cpu_ref_mode = true;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (!o.cpu_ref_mode && (eng == NULL || eng->dsp_ring_active)) {
+        and_vis_npu_ctx_t actx;
+        memset(&actx, 0, sizeof(actx));
+        actx.eng            = eng;
+        actx.verbose        = o.verbose;
+        actx.no_dmabuf_sync = eng ? eng->cfg.no_dmabuf_sync : false;
+        actx.ring_fd = actx.w_fd = actx.io_fd = -1;
+        q4_vis_npu_transport_t tr = { &actx, and_vis_map_cb, and_vis_submit_cb, and_vis_unmap_cb, and_vis_load_patches_cb };
+        return q4_vis_encode_rgb_with_transport(q4v_path, rgb, w, h, &o, &tr, out);
+    }
+#elif defined(Q4_USE_DSP_HOST_REF)
+    if (!o.cpu_ref_mode && q4_vision_vit_encode_ref != NULL) {
+        href_vis_npu_ctx_t hctx;
+        memset(&hctx, 0, sizeof(hctx));
+        q4_vis_npu_transport_t tr = { &hctx, href_vis_map_cb, href_vis_submit_cb, href_vis_unmap_cb, href_vis_load_patches_cb };
+        return q4_vis_encode_rgb_with_transport(q4v_path, rgb, w, h, &o, &tr, out);
+    }
+#else
+    (void)eng;
+#endif
+    return q4_vis_encode_rgb_with_transport(q4v_path, rgb, w, h, &o, NULL, out);
+}
+
+int q4_engine_encode_video_frames(q4_engine_t *eng, const char *q4v_path,
+                                  const q4_vis_image_t *frames, uint32_t n_frames,
+                                  const q4_vis_encode_opts_t *opts, q4_vis_emb_t *out) {
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else if (eng) q4_engine_vision_opts(eng, &o);
+    else q4_vis_encode_opts_default(&o);
+
+    if (eng && eng->cfg.cpu_ref_mode) o.cpu_ref_mode = true;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (!o.cpu_ref_mode && (eng == NULL || eng->dsp_ring_active)) {
+        and_vis_npu_ctx_t actx;
+        memset(&actx, 0, sizeof(actx));
+        actx.eng            = eng;
+        actx.verbose        = o.verbose;
+        actx.no_dmabuf_sync = eng ? eng->cfg.no_dmabuf_sync : false;
+        actx.ring_fd = actx.w_fd = actx.io_fd = -1;
+        q4_vis_npu_transport_t tr = { &actx, and_vis_map_cb, and_vis_submit_cb, and_vis_unmap_cb, and_vis_load_patches_cb };
+        return q4_vis_encode_video_frames_with_transport(q4v_path, frames, n_frames, &o, &tr, out);
+    }
+#elif defined(Q4_USE_DSP_HOST_REF)
+    if (!o.cpu_ref_mode && q4_vision_vit_encode_ref != NULL) {
+        href_vis_npu_ctx_t hctx;
+        memset(&hctx, 0, sizeof(hctx));
+        q4_vis_npu_transport_t tr = { &hctx, href_vis_map_cb, href_vis_submit_cb, href_vis_unmap_cb, href_vis_load_patches_cb };
+        return q4_vis_encode_video_frames_with_transport(q4v_path, frames, n_frames, &o, &tr, out);
+    }
+#else
+    (void)eng;
+#endif
+    return q4_vis_encode_video_frames_with_transport(q4v_path, frames, n_frames, &o, NULL, out);
+}
+
+int q4_engine_encode_vision_file(q4_engine_t *eng, const char *q4v_path,
+                                 const char *img_path,
+                                 const q4_vis_encode_opts_t *opts, q4_vis_emb_t *out) {
+    q4_vis_image_t img;
+    if (q4_vis_decode_file(img_path, &img) != 0) return -1;
+    int rc = q4_engine_encode_vision_rgb(eng, q4v_path, img.rgb, img.w, img.h, opts, out);
+    q4_vis_image_free(&img);
+    return rc;
+}
+
+/* ---- #401 Wave-4 §4.2: Disjoint-Bus 2T Q4E2 Engram Overlap Helpers ---- */
+bool q4_ple_k1_should_overlap(double rolling_ple_wait_us) {
+    return rolling_ple_wait_us > 120.0;
+}
+
+int q4_vis_predict_image_tokens(const char *q4v_path, uint32_t img_w, uint32_t img_h,
+                                const q4_vis_encode_opts_t *opts, uint32_t *out_n_tokens) {
+    if (!q4v_path || !out_n_tokens || img_w == 0u || img_h == 0u) return -1;
+    int fd = open(q4v_path, O_RDONLY);
+    if (fd < 0) return -1;
+    q4_vis_header_t hdr;
+    ssize_t r = pread(fd, &hdr, sizeof(hdr), 0);
+    close(fd);
+    if (r != (ssize_t)sizeof(hdr) || hdr.magic != Q4_VIS_MAGIC ||
+        hdr.patch_size == 0u || hdr.spatial_merge_size != 2u) {
+        return -1;
+    }
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else q4_vis_encode_opts_default(&o);
+
+    const uint32_t P     = hdr.patch_size;
+    const uint32_t align = P * hdr.spatial_merge_size;
+    uint32_t min_px = o.override_min_pixels ? o.min_pixels : hdr.img_min_pixels;
+    uint32_t max_px = o.max_pixels ? o.max_pixels : Q4_VIS_MOBILE_MAX_PIXELS;
+    if (hdr.img_max_pixels > 0u && max_px > hdr.img_max_pixels) max_px = hdr.img_max_pixels;
+
+    uint32_t rw = 0u, rh = 0u;
+    if (q4_vis_smart_resize(img_w, img_h, align, min_px, max_px, &rw, &rh) != 0) return -1;
+    const uint32_t nx = (rw / P) / 2u;
+    const uint32_t ny = (rh / P) / 2u;
+    if (nx == 0u || ny == 0u) return -1;
+    *out_n_tokens = nx * ny;
+    return 0;
+}
+
+int q4_vis_predict_video_tokens(const char *q4v_path, uint32_t n_frames,
+                                uint32_t img_w, uint32_t img_h,
+                                const q4_vis_encode_opts_t *opts,
+                                uint32_t *out_nt, uint32_t *out_ny, uint32_t *out_nx) {
+    if (!q4v_path || n_frames == 0u || img_w == 0u || img_h == 0u ||
+        !out_nt || !out_ny || !out_nx) {
+        return -1;
+    }
+    int fd = open(q4v_path, O_RDONLY);
+    if (fd < 0) return -1;
+    q4_vis_header_t hdr;
+    ssize_t r = pread(fd, &hdr, sizeof(hdr), 0);
+    close(fd);
+    if (r != (ssize_t)sizeof(hdr) || hdr.magic != Q4_VIS_MAGIC ||
+        hdr.patch_size == 0u || hdr.spatial_merge_size != 2u ||
+        (hdr.flags & Q4_VFLAG_STILL_PRE_SUMMED) != 0u || hdr.temporal_patch_size != 2u) {
+        return -1;
+    }
+    q4_vis_encode_opts_t o;
+    if (opts) o = *opts;
+    else q4_vis_encode_opts_default(&o);
+
+    const uint32_t P     = hdr.patch_size;
+    const uint32_t align = P * hdr.spatial_merge_size;
+    uint64_t min_px = o.override_min_pixels
+                    ? (uint64_t)o.min_pixels
+                    : (uint64_t)(hdr.vid_min_pixels ? hdr.vid_min_pixels : Q4_VIS_VID_MIN_PIXELS);
+    uint64_t max_px = o.vid_max_pixels
+                    ? ((o.vid_max_pixels > 469762048ULL) ? 469762048ULL : o.vid_max_pixels)
+                    : (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+    if (o.vid_max_pixels == 0ULL && hdr.vid_max_pixels > 0u && max_px > (uint64_t)hdr.vid_max_pixels) {
+        max_px = (uint64_t)hdr.vid_max_pixels;
+    }
+
+    uint32_t rw = 0u, rh = 0u;
+    if (q4_vis_smart_resize_video(n_frames, img_w, img_h, align, 2u, min_px, max_px, &rw, &rh) != 0) {
+        return -1;
+    }
+    const uint32_t t_pad = (n_frames & 1u) ? (n_frames + 1u) : n_frames;
+    const uint32_t nt = t_pad / 2u;
+    const uint32_t nx = (rw / P) / 2u;
+    const uint32_t ny = (rh / P) / 2u;
+    if (nt == 0u || nx == 0u || ny == 0u) return -1;
+    *out_nt = nt;
+    *out_ny = ny;
+    *out_nx = nx;
+    return 0;
+}
+
+static uint64_t ple_hash_prefix(const int32_t *tokens, size_t n) {
+    uint64_t h = 0xCBF29CE484222325ULL ^ (uint64_t)n;
+    for (size_t i = 0; i < n; i++) {
+        h = mix64(h ^ ((uint64_t)(uint32_t)tokens[i] + 0x9E3779B97F4A7C15ULL * (i + 1ULL)));
+    }
+    return h;
+}
+
+static void ple_slot_drain(q4_engine_t *eng, q4_ple_prefill_slot_t *s, bool free_buf) {
+    if (!s) return;
+    if (eng && eng->engram && s->valid && !s->waited && s->job_id >= 0) {
+        (void)q4_engram_wait(eng->engram, s->job_id);
+    }
+    s->job_id    = -1;
+    s->valid     = false;
+    s->waited    = false;
+    s->start_pos = 0u;
+    s->n_tok     = 0u;
+    s->tok_hash  = 0ULL;
+    if (free_buf) {
+        free(s->buf);
+        s->buf     = NULL;
+        s->cap_tok = 0u;
+    }
+}
+
+void q4_engine_ple_prefetch_clear(q4_engine_t *eng) {
+    if (!eng) return;
+    ple_slot_drain(eng, &eng->ple_prompt, true);
+    free(eng->ple_prompt_ids);
+    eng->ple_prompt_ids = NULL;
+    for (int i = 0; i < 2; i++) {
+        ple_slot_drain(eng, &eng->ple_slots[i], true);
+    }
+    eng->ple_next_slot = 0u;
+}
+
+int q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prompt_ids,
+                                  uint32_t n_prompt, uint32_t max_workers) {
+    if (!eng || !prompt_ids || n_prompt == 0u) return -1;
+    if (eng->cfg.diag_noplewait || !eng->engram || !q4_engram_header(eng->engram)) return 0;
+
+    ple_slot_drain(eng, &eng->ple_prompt, true);
+    free(eng->ple_prompt_ids);
+    eng->ple_prompt_ids = NULL;
+
+    int32_t *ids_cp = (int32_t *)malloc((size_t)n_prompt * sizeof(int32_t));
+    float   *pbuf   = (float *)malloc((size_t)n_prompt * Q4_PLE_TOTAL_DIM * sizeof(float));
+    if (!ids_cp || !pbuf) {
+        free(ids_cp); free(pbuf);
+        return -1;
+    }
+    memcpy(ids_cp, prompt_ids, (size_t)n_prompt * sizeof(int32_t));
+    const uint32_t nw = max_workers ? max_workers : 2u;
+    int jid = q4_engram_prefetch_async_ex(eng->engram, ids_cp, (size_t)n_prompt,
+                                          0u, (size_t)n_prompt, pbuf, NULL, nw);
+    if (jid < 0) {
+        free(ids_cp); free(pbuf);
+        return -1;
+    }
+    eng->ple_prompt_ids        = ids_cp;
+    eng->ple_prompt.buf        = pbuf;
+    eng->ple_prompt.cap_tok    = n_prompt;
+    eng->ple_prompt.start_pos  = 0u;
+    eng->ple_prompt.n_tok      = n_prompt;
+    eng->ple_prompt.job_id     = jid;
+    eng->ple_prompt.valid      = true;
+    eng->ple_prompt.waited     = false;
+    eng->ple_prompt.tok_hash   = ple_hash_prefix(ids_cp, (size_t)n_prompt);
+    return 0;
+}
+
+int q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
+                                 size_t hist_len, uint32_t start_pos,
+                                 uint32_t n_tok, uint32_t max_workers) {
+    if (!eng || !hist_tokens || n_tok == 0u || hist_len < (size_t)(start_pos + n_tok)) return -1;
+    if (eng->cfg.diag_noplewait || !eng->engram || !q4_engram_header(eng->engram)) return 0;
+
+    /* Skip if full-prompt ViT prefetch already covers [start_pos, start_pos + n_tok) */
+    if (eng->ple_prompt.valid && eng->ple_prompt_ids &&
+        start_pos + n_tok <= eng->ple_prompt.n_tok &&
+        memcmp(eng->ple_prompt_ids, hist_tokens, (size_t)(start_pos + n_tok) * sizeof(int32_t)) == 0) {
+        return 0;
+    }
+    const uint64_t h = ple_hash_prefix(hist_tokens, (size_t)(start_pos + n_tok));
+    for (int i = 0; i < 2; i++) {
+        if (eng->ple_slots[i].valid && eng->ple_slots[i].start_pos == start_pos &&
+            eng->ple_slots[i].n_tok == n_tok && eng->ple_slots[i].tok_hash == h) {
+            return 0; /* already queued/ready */
+        }
+    }
+
+    int pick = -1;
+    for (int k = 0; k < 2; k++) {
+        int idx = (int)((eng->ple_next_slot + (uint32_t)k) & 1u);
+        if (!eng->ple_slots[idx].valid) { pick = idx; break; }
+    }
+    if (pick < 0) {
+        pick = (int)(eng->ple_next_slot & 1u);
+        ple_slot_drain(eng, &eng->ple_slots[pick], false);
+    }
+    eng->ple_next_slot = (uint32_t)((pick + 1) & 1);
+    q4_ple_prefill_slot_t *s = &eng->ple_slots[pick];
+    if (s->cap_tok < n_tok || !s->buf) {
+        float *nb = (float *)realloc(s->buf, (size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
+        if (!nb) return -1;
+        s->buf     = nb;
+        s->cap_tok = n_tok;
+    }
+    const uint32_t nw = max_workers ? max_workers : 2u;
+    int jid = q4_engram_prefetch_async_ex(eng->engram, hist_tokens, hist_len,
+                                          (size_t)start_pos, (size_t)n_tok,
+                                          s->buf, NULL, nw);
+    if (jid < 0) return -1;
+    s->start_pos = start_pos;
+    s->n_tok     = n_tok;
+    s->job_id    = jid;
+    s->valid     = true;
+    s->waited    = false;
+    s->tok_hash  = h;
+    return 0;
+}
+
+double q4_engine_ple_ovl_saved_ms(const q4_engine_t *eng) {
+    return eng ? ((double)eng->ple_ovl_saved_ns * 1e-6) : 0.0;
+}
+
+uint64_t q4_engine_ple_ovl_hits(const q4_engine_t *eng) {
+    return eng ? eng->ple_ovl_hits : 0ULL;
+}
+
+/* Consume a matching pre-fetched PLE buffer (full-prompt ViT slot or double-buffered chunk slot).
+ * Returns borrowed float* (do NOT free) and sets *out_slot_kind (1=prompt, 2=chunk0, 3=chunk1). */
+static float *ple_try_consume_prefetched(q4_engine_t *eng, uint32_t start_pos, uint32_t n_tok,
+                                         const int32_t *hist_tokens, size_t hist_len,
+                                         int *out_slot_kind) {
+    if (out_slot_kind) *out_slot_kind = 0;
+    if (!eng || !hist_tokens || hist_len != (size_t)(start_pos + n_tok)) return NULL;
+
+    /* 1. Check full-prompt multimodal ViT-overlapped slot */
+    if (eng->ple_prompt.valid && eng->ple_prompt.buf && eng->ple_prompt_ids &&
+        start_pos + n_tok <= eng->ple_prompt.n_tok &&
+        memcmp(eng->ple_prompt_ids, hist_tokens, hist_len * sizeof(int32_t)) == 0) {
+        if (!eng->ple_prompt.waited && eng->ple_prompt.job_id >= 0) {
+            uint64_t work_ns = 0ULL, wait_ns = 0ULL;
+            (void)q4_engram_wait_ex(eng->engram, eng->ple_prompt.job_id, &work_ns, &wait_ns);
+            eng->ple_wait_ns += wait_ns;
+            eng->ple_wait_calls++;
+            if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+            eng->ple_prompt.job_id = -1;
+            eng->ple_prompt.waited = true;
+        }
+        eng->ple_ovl_hits++;
+        if (out_slot_kind) *out_slot_kind = 1;
+        return eng->ple_prompt.buf + (size_t)start_pos * Q4_PLE_TOTAL_DIM;
+    }
+
+    /* 2. Check double-buffered chunk slots ple_slots[0..1] */
+    if (eng->ple_slots[0].valid || eng->ple_slots[1].valid) {
+        const uint64_t h = ple_hash_prefix(hist_tokens, hist_len);
+        for (int i = 0; i < 2; i++) {
+            q4_ple_prefill_slot_t *s = &eng->ple_slots[i];
+            if (s->valid && s->buf && s->start_pos == start_pos &&
+                s->n_tok == n_tok && s->tok_hash == h) {
+                if (!s->waited && s->job_id >= 0) {
+                    uint64_t work_ns = 0ULL, wait_ns = 0ULL;
+                    (void)q4_engram_wait_ex(eng->engram, s->job_id, &work_ns, &wait_ns);
+                    eng->ple_wait_ns += wait_ns;
+                    eng->ple_wait_calls++;
+                    if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+                    s->job_id = -1;
+                    s->waited = true;
+                }
+                eng->ple_ovl_hits++;
+                if (out_slot_kind) *out_slot_kind = 2 + i;
+                return s->buf;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void ple_finish_consumed_slot(q4_engine_t *eng, int slot_kind, uint32_t end_pos) {
+    if (!eng || slot_kind == 0) return;
+    if (slot_kind == 1) {
+        if (end_pos >= eng->ple_prompt.n_tok) {
+            ple_slot_drain(eng, &eng->ple_prompt, true);
+            free(eng->ple_prompt_ids);
+            eng->ple_prompt_ids = NULL;
+        }
+    } else if (slot_kind == 2 || slot_kind == 3) {
+        ple_slot_drain(eng, &eng->ple_slots[slot_kind - 2], false);
+    }
 }
 
 int q4_engine_reset_kv(q4_engine_t *eng) {
@@ -3281,13 +6031,19 @@ static int engine_forward_impl(q4_engine_t *eng,
 
     float *eng_buf = NULL;
     int eng_job = -1;
+    int ple_slot_kind = 0;
+    bool eng_buf_owned = false;
     if (!eng->cfg.diag_noplewait &&
         eng->engram && q4_engram_header(eng->engram) && hist_tokens && hist_len >= n_tok) {
-        size_t start_idx = hist_len - n_tok;
-        eng_buf = (float *)malloc((size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
-        if (eng_buf) {
-            eng_job = q4_engram_prefetch_async(eng->engram, hist_tokens, hist_len,
-                                               start_idx, n_tok, eng_buf, NULL);
+        eng_buf = ple_try_consume_prefetched(eng, start_pos, n_tok, hist_tokens, hist_len, &ple_slot_kind);
+        if (!eng_buf) {
+            size_t start_idx = hist_len - n_tok;
+            eng_buf = (float *)malloc((size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
+            if (eng_buf) {
+                eng_buf_owned = true;
+                eng_job = q4_engram_prefetch_async(eng->engram, hist_tokens, hist_len,
+                                                   start_idx, n_tok, eng_buf, NULL);
+            }
         }
     }
 
@@ -3295,7 +6051,8 @@ static int engine_forward_impl(q4_engine_t *eng,
         uint32_t out_rows = out_logits ? (all_logits ? n_tok : 1u) : 0u;
         if (out_rows > Q4_MAX_VERIFY_K) {
             if (eng_job >= 0) (void)q4_engram_wait(eng->engram, eng_job);
-            free(eng_buf);
+            if (eng_buf_owned) free(eng_buf);
+            ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
             return -1;
         }
 
@@ -3349,11 +6106,15 @@ static int engine_forward_impl(q4_engine_t *eng,
         const uint32_t n_layers = eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS;
         /* Stage-4 (#133/#134/#135): auto-slice FORWARD_TRUNK (8 layers/cmd for K>=8, or
          * explicit --layer-slice N) so NO single RPC ever hits SM8850 10.0s watchdog!
-         * SlackTier (#111/#134): when sliced and Engram prefetch is active, run blk.0 [0,1)
-         * FIRST while Engram O_DIRECT reads complete, then await right before blk.1! */
+         * Wave-4 §4.2 (#401): on K=1 (lslice==0), keep synchronous when rolling ple_k1_ema_us
+         * <= 120 us (CLOCK LRU hit ~1 us vs 56 us RTT!); trigger 2-slice [0,1)+[1,n_layers)
+         * overlap ONLY when rolling ple_k1_ema_us > 120 us! */
         uint32_t lslice = eng->cfg.layer_slice;
         if (lslice == 0u && n_tok >= 8u) lslice = 8u;
-        const bool use_slices = (lslice > 0u && lslice < n_layers);
+        const bool k1_ovl_slice = (lslice == 0u && n_tok == 1u && !eng->cfg.diag_noplewait &&
+                                   eng_buf != NULL && eng_job >= 0 && n_layers > Q4_PLE_LAYER_ID &&
+                                   q4_ple_k1_should_overlap(eng->ple_k1_ema_us));
+        const bool use_slices = (lslice > 0u && lslice < n_layers) || k1_ovl_slice;
         bool ple_synced = false;
 
         if (eng->cfg.diag_noplewait && eng->hw.has_engram) {
@@ -3361,12 +6122,18 @@ static int engine_forward_impl(q4_engine_t *eng,
             memset(eng->io_scratch_host + eng->io_lo.ple_emb_off, 0,
                    (size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
             ple_synced = true;
-        } else if (!use_slices) {
+        } else if (!use_slices || (eng_buf != NULL && eng_job < 0)) {
             if (eng_job >= 0) {
-                uint64_t pw0 = q4_now_ns();
-                (void)q4_engram_wait(eng->engram, eng_job);
-                eng->ple_wait_ns += q4_now_ns() - pw0;
+                uint64_t work_ns = 0ULL, wait_ns = 0ULL;
+                (void)q4_engram_wait_ex(eng->engram, eng_job, &work_ns, &wait_ns);
+                eng->ple_wait_ns += wait_ns;
                 eng->ple_wait_calls++;
+                if (n_tok == 1u) {
+                    const double s_us = (double)work_ns * 1e-3;
+                    eng->ple_k1_ema_us = (eng->ple_k1_samples == 0u)
+                                       ? s_us : (0.75 * eng->ple_k1_ema_us + 0.25 * s_us);
+                    eng->ple_k1_samples++;
+                }
                 eng_job = -1;
             }
             if (eng_buf) {
@@ -3384,7 +6151,9 @@ static int engine_forward_impl(q4_engine_t *eng,
         while (s0 < n_layers) {
             uint32_t s1 = n_layers;
             if (use_slices) {
-                if (s0 == 0u && eng_buf && eng_job >= 0 && lslice > 1u && n_layers > Q4_PLE_LAYER_ID) {
+                if (k1_ovl_slice) {
+                    s1 = (s0 == 0u) ? Q4_PLE_LAYER_ID : n_layers;
+                } else if (s0 == 0u && eng_buf && eng_job >= 0 && lslice > 1u && n_layers > Q4_PLE_LAYER_ID) {
                     s1 = Q4_PLE_LAYER_ID; /* [0, 1): blk.0 overlaps async Engram O_DIRECT! */
                 } else if (s0 == Q4_PLE_LAYER_ID && lslice > Q4_PLE_LAYER_ID) {
                     s1 = lslice;
@@ -3399,10 +6168,18 @@ static int engine_forward_impl(q4_engine_t *eng,
 
             if (has_ple_layer && !ple_synced && eng_buf) {
                 if (eng_job >= 0) {
-                    uint64_t pw0 = q4_now_ns();
-                    (void)q4_engram_wait(eng->engram, eng_job);
-                    eng->ple_wait_ns += q4_now_ns() - pw0;
+                    uint64_t work_ns = 0ULL, wait_ns = 0ULL;
+                    (void)q4_engram_wait_ex(eng->engram, eng_job, &work_ns, &wait_ns);
+                    eng->ple_wait_ns += wait_ns;
                     eng->ple_wait_calls++;
+                    if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+                    if (n_tok == 1u) {
+                        const double s_us = (double)work_ns * 1e-3;
+                        eng->ple_k1_ema_us = (eng->ple_k1_samples == 0u)
+                                           ? s_us : (0.75 * eng->ple_k1_ema_us + 0.25 * s_us);
+                        eng->ple_k1_samples++;
+                        if (k1_ovl_slice) eng->ple_k1_ovl_triggers++;
+                    }
                     eng_job = -1;
                 }
                 memcpy(eng->io_scratch_host + eng->io_lo.ple_emb_off,
@@ -3443,6 +6220,17 @@ static int engine_forward_impl(q4_engine_t *eng,
             if (has_ple_layer && ple_synced)  cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
             if (eng->cfg.dsp_ref_c_kernels)   cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
             if (eng->cfg.nop_perturb)         cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+            if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
+                eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
+                cmd.moe_top_k    = eng->moe_top_k;
+                cmd.moe_norm_cal = eng->moe_norm_cal;
+                cmd.moe_k_train  = eng->moe_k_train;
+            }
+            if (eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
+                uint8_t lflags = Q4_LOOP_CMD_STRICT_LORA0;
+                if (n_tok > 1u && !verify_nomut) lflags |= Q4_LOOP_CMD_PROMPT_LAST_ONLY;
+                q4_host_cmd_set_loop(&cmd, (uint8_t)eng->active_loop_mode, lflags);
+            }
             /* Never set Q4_STEP_FLAG_LM_HEAD_SHORTLIST on target FORWARD_TRUNK (#124: lossless verify!) */
 
             q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
@@ -3451,6 +6239,9 @@ static int engine_forward_impl(q4_engine_t *eng,
             sum_pcyc  += cpl.prof.total_pcycles;
             sum_mwait += cpl.prof.moe_miss_wait_pcycles;
             accum_dsp_prof(eng, &cpl.prof);
+            if (rc == Q4_OK && is_last && eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
+                eng->turn_loop_tokens += (verify_nomut ? (uint64_t)n_tok : 1ULL);
+            }
             if (rc != Q4_OK) {
                 log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK", &cmd, rc, &cpl);
                 break;
@@ -3461,7 +6252,8 @@ static int engine_forward_impl(q4_engine_t *eng,
         eng->last_dsp_pcycles      = sum_pcyc;
         eng->last_dsp_miss_pcycles = sum_mwait;
         if (eng_job >= 0) { (void)q4_engram_wait(eng->engram, eng_job); eng_job = -1; }
-        free(eng_buf);
+        if (eng_buf_owned) free(eng_buf);
+        ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
         if (rc != Q4_OK) return -1;
         if (out_logits && out_rows > 0) {
             if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
@@ -3488,6 +6280,7 @@ static int engine_forward_impl(q4_engine_t *eng,
         uint32_t s0 = 0u;
         if (eng->cfg.diag_noplewait && eng->hw.has_engram && !eng_buf) {
             eng_buf = (float *)calloc((size_t)n_tok * Q4_PLE_TOTAL_DIM, sizeof(float));
+            if (eng_buf) eng_buf_owned = true;
         }
         while (s0 < n_layers) {
             uint32_t s1 = n_layers;
@@ -3504,10 +6297,11 @@ static int engine_forward_impl(q4_engine_t *eng,
             const bool is_last = (s1 == n_layers);
             const bool has_ple_layer = (s0 <= Q4_PLE_LAYER_ID && s1 > Q4_PLE_LAYER_ID);
             if ((has_ple_layer || !use_slices) && eng_job >= 0) {
-                uint64_t pw0 = q4_now_ns();
-                (void)q4_engram_wait(eng->engram, eng_job);
-                eng->ple_wait_ns += q4_now_ns() - pw0;
+                uint64_t work_ns = 0ULL, wait_ns = 0ULL;
+                (void)q4_engram_wait_ex(eng->engram, eng_job, &work_ns, &wait_ns);
+                eng->ple_wait_ns += wait_ns;
                 eng->ple_wait_calls++;
+                if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
                 eng_job = -1;
             }
             q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
@@ -3532,9 +6326,23 @@ static int engine_forward_impl(q4_engine_t *eng,
             if (has_ple_layer && eng_buf)   cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
             if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
             if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+            if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
+                eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
+                cmd.moe_top_k    = eng->moe_top_k;
+                cmd.moe_norm_cal = eng->moe_norm_cal;
+                cmd.moe_k_train  = eng->moe_k_train;
+            }
+            if (eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
+                uint8_t lflags = Q4_LOOP_CMD_STRICT_LORA0;
+                if (n_tok > 1u && !verify_nomut) lflags |= Q4_LOOP_CMD_PROMPT_LAST_ONLY;
+                q4_host_cmd_set_loop(&cmd, (uint8_t)eng->active_loop_mode, lflags);
+            }
             q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
             rc = q4_engine_forward_trunk(&eng->href_ctx, &cmd, &cpl);
             accum_dsp_prof(eng, &cpl.prof);
+            if (rc == Q4_OK && is_last && eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
+                eng->turn_loop_tokens += (verify_nomut ? (uint64_t)n_tok : 1ULL);
+            }
             if (rc != Q4_OK) {
                 log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK", &cmd, rc, &cpl);
                 break;
@@ -3542,7 +6350,8 @@ static int engine_forward_impl(q4_engine_t *eng,
             s0 = s1;
         }
         if (eng_job >= 0) { (void)q4_engram_wait(eng->engram, eng_job); eng_job = -1; }
-        free(eng_buf);
+        if (eng_buf_owned) free(eng_buf);
+        ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
         if (rc != Q4_OK) return -1;
         if (!verify_nomut) {
             eng->kv_pos = eng->href_state.seq_len;
@@ -3569,10 +6378,27 @@ static int engine_forward_impl(q4_engine_t *eng,
     }
     eng->cur_state_hash = st;
     eng->kv_pos = start_pos + n_tok;
+    if (eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
+        uint32_t ltoks = verify_nomut ? n_tok : 1u;
+        for (uint32_t li = 0u; li < ltoks; li++) {
+            uint32_t passes = 1u;
+            if (eng->active_loop_mode == Q4_LOOP_T2) passes = 2u;
+            else if (eng->active_loop_mode == Q4_LOOP_T3) passes = 3u;
+            else if (eng->active_loop_mode == Q4_LOOP_AUTO) {
+                uint64_t h = mix64(st ^ (uint64_t)(start_pos + li));
+                passes = ((h & 3ULL) == 0ULL) ? 1u : (((h & 3ULL) == 3ULL) ? 3u : 2u);
+            }
+            eng->turn_loop_passes += passes;
+            if (passes == 1u) eng->turn_loop_p1++;
+            else if (passes == 2u) eng->turn_loop_p2++;
+            eng->turn_loop_tokens++;
+        }
+    }
     if (capture_taps) eng->taps_valid_pos = eng->kv_pos;
 
     if (eng_job >= 0) (void)q4_engram_wait(eng->engram, eng_job);
-    free(eng_buf);
+    if (eng_buf_owned) free(eng_buf);
+    ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
     return 0;
 }
 
@@ -3747,6 +6573,16 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
             if (ple_ready)                 cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
             if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
             if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+            if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
+                eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
+                cmd.moe_top_k    = eng->moe_top_k;
+                cmd.moe_norm_cal = eng->moe_norm_cal;
+                cmd.moe_k_train  = eng->moe_k_train;
+            }
+            if (is_last_chunk && eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
+                q4_host_cmd_set_loop(&cmd, (uint8_t)eng->active_loop_mode,
+                                     (uint8_t)(Q4_LOOP_CMD_PROMPT_LAST_ONLY | Q4_LOOP_CMD_STRICT_LORA0));
+            }
 
             q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
             rc = eng_ring_submit(eng, &cmd, &cpl, 120000u);
@@ -3754,6 +6590,10 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
             sum_pcyc  += cpl.prof.total_pcycles;
             sum_mwait += cpl.prof.moe_miss_wait_pcycles;
             accum_dsp_prof(eng, &cpl.prof);
+            if (rc == Q4_OK && is_last && is_last_chunk &&
+                eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
+                eng->turn_loop_tokens += 1ULL;
+            }
             if (rc != Q4_OK) {
                 log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK_LM", &cmd, rc, &cpl);
                 break;

@@ -30,6 +30,10 @@ static void print_usage(const char *prog) {
         "  --tokenizer <path.q4t>      Binary BPE tokenizer\n"
         "  --dflash2 <path.q4d>        Optional RadixArk DFlash2 draft model\n"
         "  --mtp <path.q4m>            Optional standalone MTP sidecar\n"
+        "  --loop <path.q4lp>          Optional Q4LP zero-LoRA recurrent-depth sidecar\n"
+        "  --loop-mode off|auto|t2|t3  Q4LP recurrent-depth mode (default: auto w/ --loop, else off)\n"
+        "  --loop-tau1 <f>             Optional Q4LP Pass 0->1 HC syndrome threshold override\n"
+        "  --loop-tau2 <f>             Optional Q4LP Pass 1->2 HC syndrome threshold override\n"
         "  --expert-profile <path>     Load & preload warm expert frequency profile\n"
         "  --save-profile <path>       Save updated expert frequency profile on exit\n"
         "  --ram-budget-mb <N>         RPCMEM RAM budget in MiB (0 = auto w/ lmkd guard)\n"
@@ -51,21 +55,37 @@ static void print_usage(const char *prog) {
         "  --shortlist                 Enable opt-in 1-bit FWHT lm_head draft shortlist (MTP/DF2 only)\n"
         "  --shortlist-k <256..4096>   Draft W1_SIGN shortlist rerank K (default: 512; target lossless)\n"
         "  --no-shortlist              Disable 1-bit FWHT lm_head draft shortlist (default)\n"
+        "  --moe-top-k <1..16>         Test-time active MoE routed experts r (default: model 8)\n"
+        "  --moe-norm-cal off|token-alpha  Watch Your Norms Eq. 4 renorm (auto token-alpha if r!=8)\n"
+        "  --allow-ufs-top-k-expand    Allow --moe-top-k >8 even when experts spill to UFS\n"
         "  --vision <model.q4v>        Lazy Q4V1 vision tower (0 MB RAM when no image is given)\n"
         "  --image <path>              Input image (PNG/JPEG/BMP/PPM; repeatable up to 16)\n"
-        "  --vision-backend auto|gpu|cpu  Vision encoder backend (default: auto -> neon-cpu)\n"
+        "  --vision-backend auto|npu|gpu|cpu  Vision encoder backend (default: auto -> npu Q8_0 / cpu)\n"
         "  --vision-min-pixels <N>     Override Q4V1 min_pixels (e.g. 0 for 224x224 golden)\n"
         "  --vision-max-pixels <N>     Cap vision pixel area (default: 1048576 = 1024 toks)\n"
-"  --vision-preset <N>         Photo token budget preset: 64|128|192|256 (sets max-pixels=N*1024)\n"
-        "  --vision-dump-emb <out.q4ve>   Dump encoded first --image embedding as Q4VE record\n\n"
+        "  --vision-preset <N>         Photo token budget preset: 64|128|192|256 (sets max-pixels=N*1024)\n"
+        "  --vision-dump-emb <out.q4ve>   Dump encoded first --image/--video* embedding as Q4VE record\n"
+        "  --video-frames <f0,f1,...>  Pre-extracted video frame images (CSV, repeatable up to 8)\n"
+        "  --video-dir <dir>           Directory of video frames in natural order (repeatable up to 8)\n"
+        "  --video <clip.mp4>          Video container via Android libmediandk / ffmpeg pipe (repeatable)\n"
+        "  --video-fps <f>             Video timestamp/sampling FPS (default: 2.0)\n"
+        "  --video-max-frames <N>      Max frames per video (default: 64, range 1..768)\n"
+        "  --video-max-pixels <P>      Total t_bar*rh*rw video pixel budget (default: 4194304)\n"
+        "  --tools <schema.json>       OpenAI JSON tool definitions file (enables Qwen4Detector)\n"
+        "  --tool-choice <mode>        Tool choice: auto|none|required|fn:<name> (default: auto)\n"
+        "  --parallel-tool-calls <b>   Allow multiple tool calls per turn: true|false (default: true)\n"
+        "  --preserve-thinking <b>     Keep prior assistant <think> across turns: true|false (default: true)\n"
+        "  --json                      Print parsed CLI tool calls as JSON array\n\n"
         "Modes:\n"
         "  --serve                     Run HTTP server + embedded dark mobile UI\n"
         "  --host <ip>                 Bind address (default: 127.0.0.1)\n"
         "  --port <port>               Bind port (default: 8080)\n"
+        "  --api-key <key>             Opt-in Bearer API key for /v1/* endpoints (default: open)\n"
         "  --prompt <text>             Single-shot prompt\n"
         "  --prompt-file <path>        Read single-shot prompt from file\n"
         "  -i, --interactive           Interactive multi-turn Termux chat\n"
         "  --tier2-mode hybrid-cpu|dma40|trio|copy Tier-2 RAM mode (auto: dma40 on TRELLIS32, else hybrid-cpu)\n"
+        "  --dma40-wb                  GATE-UMA-0 opt-in: map dma40 slabs via DELAYED_EXTENDED=18 WB|R (def: off)\n"
         "  --gpu-t2-share <0..100>     %% of Tier-2 experts routed to Adreno OpenCL in trio mode (def: 35)\n"
         "  --layer-slice <0..40>       Layers per FORWARD_TRUNK cmd (0=auto: 8 for K>=8, #134)\n"
         "  --prefill-chunk <1..64>     Tokens per prefill chunk (default: 32; 64 saves cold UFS on dma40/copy)\n"
@@ -88,11 +108,14 @@ static void print_usage(const char *prog) {
         "  --thinking-budget <N>       Max reasoning tokens before forcing </think> (0=unlimited)\n"
         "  --spec off|mtp|dflash2|ngram|auto Speculative decoding mode (default: mtp; ngram=O(1) SAM)\n"
         "  --ngram-first               Try lossless greedy O(1) SAM suffix draft before MTP/DFlash2/auto\n"
+        "  --sam-skip-df2              Skip neural DFlash2 on SAM suffix >= 8 (def ON w/ auto/ngram-first)\n"
+        "  --no-sam-skip-df2           Disable lossless SAM >= 8 DFlash2 skip\n"
         "  --sam-max-k <1..15>         Max SAM suffix draft tokens (def: adaptive 6 chained / 4..15 by hit%%)\n"
         "  --hybrid-spec               HybridSpec dynamic draft depth m in {1,2,3,4,6,7} (arXiv:2611.04055)\n"
         "  --draft-n <1..15>           Draft tokens per step (default: 2 MTP [1..7] / 7 DF2 / 15 SAM)\n"
         "  --draft-temp-scale <f>      Draft temperature multiplier [0.0..4.0] (def: 1.0; <1 sharper, 0=greedy draft)\n"
         "  --draft-reach-min <f>       DFlash2 cumulative-reach cutoff [0.0..0.95] (def: 0.0 = off)\n"
+        "  --spec-schedule off|dspark  DSpark MoE-aware causal verify truncation (def: off)\n"
         "  --mtp-window <N>            Trailing prompt MTP catch-up cap (default: 4096, 0=unlimited)\n"
         "  --temp <f>                  Sampling temperature (default: 1.0, 0 = greedy)\n"
         "  --top-p <f>                 Nucleus top-p (default: 0.95)\n"
@@ -128,13 +151,15 @@ static char *read_entire_file(const char *path) {
 }
 
 typedef struct cli_stream_ctx {
-    bool use_color;
-    int  last_kind;
-    bool showed_think_hdr;
-    char *acc_reason;
-    size_t r_len, r_cap;
-    char *acc_content;
-    size_t c_len, c_cap;
+    bool                 use_color;
+    bool                 json_tools;
+    int                  last_kind;
+    bool                 showed_think_hdr;
+    q4_tool_detector_t  *tool_det;
+    char                *acc_reason;
+    size_t               r_len, r_cap;
+    char                *acc_content;
+    size_t               c_len, c_cap;
 } cli_stream_ctx_t;
 
 static void acc_push(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
@@ -150,10 +175,30 @@ static void acc_push(char **buf, size_t *len, size_t *cap, const char *s, size_t
     (*buf)[*len] = '\0';
 }
 
+static void cli_tool_evt_cb(void *user, const q4_tool_evt_t *ev) {
+    cli_stream_ctx_t *c = (cli_stream_ctx_t *)user;
+    if (ev->kind == Q4_TEVT_NORMAL_TEXT && ev->text && ev->text_len > 0) {
+        fwrite(ev->text, 1, ev->text_len, stdout);
+        fflush(stdout);
+        acc_push(&c->acc_content, &c->c_len, &c->c_cap, ev->text, ev->text_len);
+    } else if (ev->kind == Q4_TEVT_CALL_DONE && !c->json_tools) {
+        if (c->use_color) {
+            fprintf(stdout, "\n\033[1;33m[tool_call #%u] %s(%.*s)\033[0m\n",
+                    ev->call_index, ev->name ? ev->name : "",
+                    (int)ev->text_len, ev->text ? ev->text : "{}");
+        } else {
+            fprintf(stdout, "\n[tool_call #%u] %s(%.*s)\n",
+                    ev->call_index, ev->name ? ev->name : "",
+                    (int)ev->text_len, ev->text ? ev->text : "{}");
+        }
+        fflush(stdout);
+    }
+}
+
 static bool cli_tok_cb(void *user, int32_t token_id, int kind,
                        const char *delta, size_t len,
                        const q4_turn_timings_t *tm) {
-    (void)token_id; (void)tm;
+    (void)tm;
     cli_stream_ctx_t *c = (cli_stream_ctx_t *)user;
     if (kind == 0 || len == 0) return true;
     if (kind == 1) {
@@ -170,9 +215,16 @@ static bool cli_tok_cb(void *user, int32_t token_id, int kind,
             if (c->use_color) fputs("\n</think>\033[0m\n", stdout);
             else              fputs("\n</think>\n", stdout);
         }
-        fwrite(delta, 1, len, stdout);
-        fflush(stdout);
-        acc_push(&c->acc_content, &c->c_len, &c->c_cap, delta, len);
+        if (c->tool_det) {
+            if (!q4_tool_detector_push_token(c->tool_det, token_id, kind, delta, len)) {
+                c->last_kind = kind;
+                return false;
+            }
+        } else {
+            fwrite(delta, 1, len, stdout);
+            fflush(stdout);
+            acc_push(&c->acc_content, &c->c_len, &c->c_cap, delta, len);
+        }
     }
     c->last_kind = kind;
     return !q4_signal_stop_requested();
@@ -192,6 +244,10 @@ static void print_timings_line(const q4_turn_timings_t *t, bool color) {
     fprintf(stderr, " | VmRSS: %.0f MB | DMA-BUF: %.0f MB (T1 %.0f + T2 %.0f) | Avail: %.0f MB | UFS: %.1f MB",
             t->vm_rss_mb, t->dma_buf_mb, t->dma_buf_t1_mb, t->dma_buf_t2_mb,
             t->mem_avail_mb, t->expert_ufs_mb + t->engram_ufs_mb);
+    if (t->loop_mode[0] && strcmp(t->loop_mode, "off") != 0) {
+        fprintf(stderr, " | loop(%s): T=%.2f p1=%.0f%%",
+                t->loop_mode, t->loop_mean_t, t->loop_p1_pct);
+    }
     if (t->thermal_c > 0.0) fprintf(stderr, " | %.1fC", t->thermal_c);
     fputs("]", stderr);
     if (color) fputs("\033[0m", stderr);
@@ -452,6 +508,7 @@ int main(int argc, char **argv) {
     const char *tokenize_str = NULL;
     const char *host = "127.0.0.1";
     uint16_t port = 8080;
+    const char *api_key = NULL;
     const char *prompt = NULL;
     const char *prompt_file = NULL;
     const char *sys_prompt = NULL;
@@ -462,6 +519,18 @@ int main(int argc, char **argv) {
     const char *verify_tokens_csv = NULL;
     const char *img_paths[Q4_VIS_MAX_IMAGES_PER_REQ];
     uint32_t    n_images = 0u;
+    typedef enum { VID_SRC_FRAMES = 0, VID_SRC_DIR = 1, VID_SRC_FILE = 2 } cli_vid_kind_t;
+    struct { cli_vid_kind_t kind; const char *arg; } vid_srcs[8];
+    uint32_t    n_videos = 0u;
+    double      video_fps = Q4_VIS_DEFAULT_VIDEO_FPS;
+    uint32_t    video_max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    uint64_t    video_max_pixels = 0ULL;
+    const char *tools_path = NULL;
+    q4_tool_choice_kind_t tool_choice = Q4_TOOL_CHOICE_AUTO;
+    const char *forced_tool_name = NULL;
+    bool        parallel_tool_calls = true;
+    bool        preserve_thinking = true;
+    bool        cli_json_tools = false;
     const char *vis_dump_emb = NULL;
     bool use_color = isatty(STDOUT_FILENO) != 0;
 
@@ -487,7 +556,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--vision-backend") == 0) {
             NEED_ARG();
             if (!q4_vis_backend_from_str(argv[++i], &ecfg.vision_backend)) {
-                fprintf(stderr, "Invalid --vision-backend (use auto|gpu|cpu)\n"); return 2;
+                fprintf(stderr, "Invalid --vision-backend (use auto|npu|gpu|cpu)\n"); return 2;
             }
         }
         else if (strcmp(a, "--vision-min-pixels") == 0) {
@@ -509,6 +578,65 @@ int main(int argc, char **argv) {
             ecfg.vision_max_pixels = (uint32_t)(tok_p * 1024ul);
         }
         else if (strcmp(a, "--vision-dump-emb") == 0) { NEED_ARG(); vis_dump_emb = argv[++i]; }
+        else if (strcmp(a, "--video-frames") == 0 || strcmp(a, "--video-dir") == 0 || strcmp(a, "--video") == 0) {
+            NEED_ARG();
+            if (n_videos >= 8u) {
+                fprintf(stderr, "Too many video flags (max 8)\n"); return 2;
+            }
+            vid_srcs[n_videos].kind = (strcmp(a, "--video-frames") == 0) ? VID_SRC_FRAMES
+                                    : ((strcmp(a, "--video-dir") == 0)   ? VID_SRC_DIR : VID_SRC_FILE);
+            vid_srcs[n_videos].arg  = argv[++i];
+            n_videos++;
+        }
+        else if (strcmp(a, "--video-fps") == 0) {
+            NEED_ARG();
+            double fps = strtod(argv[++i], NULL);
+            if (!isfinite(fps) || fps <= 0.0) {
+                fprintf(stderr, "Invalid --video-fps (must be > 0.0)\n"); return 2;
+            }
+            video_fps = fps;
+        }
+        else if (strcmp(a, "--video-max-frames") == 0) {
+            NEED_ARG();
+            unsigned long mf = strtoul(argv[++i], NULL, 10);
+            if (mf < 1ul || mf > (unsigned long)Q4_VIS_HARD_MAX_FRAMES) {
+                fprintf(stderr, "Invalid --video-max-frames (use 1..%u)\n", Q4_VIS_HARD_MAX_FRAMES);
+                return 2;
+            }
+            video_max_frames = (uint32_t)mf;
+        }
+        else if (strcmp(a, "--video-max-pixels") == 0) {
+            NEED_ARG();
+            unsigned long long mp = strtoull(argv[++i], NULL, 10);
+            if (mp < Q4_VIS_VID_MIN_PIXELS || mp > 469762048ULL) {
+                fprintf(stderr, "Invalid --video-max-pixels (use %u..469762048)\n", Q4_VIS_VID_MIN_PIXELS);
+                return 2;
+            }
+            video_max_pixels = (uint64_t)mp;
+        }
+        else if (strcmp(a, "--tools") == 0) { NEED_ARG(); tools_path = argv[++i]; }
+        else if (strcmp(a, "--tool-choice") == 0) {
+            NEED_ARG();
+            if (!q4_tool_choice_parse_cli(argv[++i], &tool_choice, &forced_tool_name)) {
+                fprintf(stderr, "Invalid --tool-choice (use auto|none|required|fn:<name>)\n");
+                return 2;
+            }
+        }
+        else if (strcmp(a, "--parallel-tool-calls") == 0) {
+            NEED_ARG();
+            const char *pv = argv[++i];
+            if (strcmp(pv, "true") == 0 || strcmp(pv, "1") == 0 || strcmp(pv, "on") == 0) parallel_tool_calls = true;
+            else if (strcmp(pv, "false") == 0 || strcmp(pv, "0") == 0 || strcmp(pv, "off") == 0) parallel_tool_calls = false;
+            else { fprintf(stderr, "Invalid --parallel-tool-calls (use true|false)\n"); return 2; }
+        }
+        else if (strcmp(a, "--preserve-thinking") == 0) {
+            NEED_ARG();
+            const char *pv = argv[++i];
+            if (strcmp(pv, "true") == 0 || strcmp(pv, "1") == 0 || strcmp(pv, "on") == 0) preserve_thinking = true;
+            else if (strcmp(pv, "false") == 0 || strcmp(pv, "0") == 0 || strcmp(pv, "off") == 0) preserve_thinking = false;
+            else { fprintf(stderr, "Invalid --preserve-thinking (use true|false|on|off)\n"); return 2; }
+        }
+        else if (strcmp(a, "--json") == 0) { cli_json_tools = true; }
         else if (strcmp(a, "--expert-profile") == 0) { NEED_ARG(); ecfg.expert_profile_in = argv[++i]; }
         else if (strcmp(a, "--save-profile") == 0) { NEED_ARG(); ecfg.expert_profile_out = argv[++i]; }
         else if (strcmp(a, "--ram-budget-mb") == 0) { NEED_ARG(); ecfg.ram_budget_mb = (uint32_t)atoi(argv[++i]); }
@@ -551,6 +679,34 @@ int main(int argc, char **argv) {
             if (strcmp(lv, "0") == 0) ecfg.layer_major_prefill = false;
             else if (strcmp(lv, "1") == 0) ecfg.layer_major_prefill = true;
             else { fprintf(stderr, "Invalid --layer-major (use 0|1)\n"); return 2; }
+        }
+        else if (strcmp(a, "--loop") == 0) { NEED_ARG(); ecfg.loop_path = argv[++i]; }
+        else if (strcmp(a, "--loop-mode") == 0) {
+            NEED_ARG();
+            if (!q4_loop_mode_from_str(argv[++i], &ecfg.loop_mode)) {
+                fprintf(stderr, "Invalid --loop-mode (use off|auto|t2|t3)\n"); return 2;
+            }
+            ecfg.loop_mode_explicit = true;
+        }
+        else if (strcmp(a, "--loop-tau1") == 0) {
+            NEED_ARG();
+            const char *ts = argv[++i];
+            char *endp = NULL;
+            float v = strtof(ts, &endp);
+            if (!ts[0] || !endp || *endp != '\0' || !isfinite(v) || v < 0.0f || v > 4.0f) {
+                fprintf(stderr, "Invalid --loop-tau1 (use 0.0..4.0)\n"); return 2;
+            }
+            ecfg.loop_tau1 = v;
+        }
+        else if (strcmp(a, "--loop-tau2") == 0) {
+            NEED_ARG();
+            const char *ts = argv[++i];
+            char *endp = NULL;
+            float v = strtof(ts, &endp);
+            if (!ts[0] || !endp || *endp != '\0' || !isfinite(v) || v < 0.0f || v > 4.0f) {
+                fprintf(stderr, "Invalid --loop-tau2 (use 0.0..4.0)\n"); return 2;
+            }
+            ecfg.loop_tau2 = v;
         }
         else if (strcmp(a, "--loop-guard") == 0) {
             NEED_ARG();
@@ -600,6 +756,33 @@ int main(int argc, char **argv) {
             ecfg.shortlist_k = (uint32_t)sk;
         }
         else if (strcmp(a, "--no-shortlist") == 0) { ecfg.lm_head_shortlist = false; }
+        else if (strcmp(a, "--moe-top-k") == 0) {
+            NEED_ARG();
+            const char *mv = argv[++i];
+            char *endp = NULL;
+            if (!mv[0] || mv[0] == '-') {
+                fprintf(stderr, "Invalid --moe-top-k (use 1..%u)\n", Q4_MOE_MAX_TOP_K); return 2;
+            }
+            unsigned long mk = strtoul(mv, &endp, 10);
+            if (!endp || *endp != '\0' || mk < 1ul || mk > (unsigned long)Q4_MOE_MAX_TOP_K) {
+                fprintf(stderr, "Invalid --moe-top-k (use 1..%u)\n", Q4_MOE_MAX_TOP_K); return 2;
+            }
+            ecfg.moe_top_k = (uint8_t)mk;
+        }
+        else if (strcmp(a, "--moe-norm-cal") == 0) {
+            NEED_ARG();
+            const char *cv = argv[++i];
+            if (strcmp(cv, "off") == 0) {
+                ecfg.moe_norm_cal = Q4_MOE_CAL_OFF;
+                ecfg.moe_norm_cal_explicit = true;
+            } else if (strcmp(cv, "token-alpha") == 0 || strcmp(cv, "token_alpha") == 0) {
+                ecfg.moe_norm_cal = Q4_MOE_CAL_TOKEN_ALPHA;
+                ecfg.moe_norm_cal_explicit = true;
+            } else {
+                fprintf(stderr, "Invalid --moe-norm-cal (use off|token-alpha)\n"); return 2;
+            }
+        }
+        else if (strcmp(a, "--allow-ufs-top-k-expand") == 0) { ecfg.allow_ufs_top_k_expand = true; }
         else if (strcmp(a, "--tier2-mode") == 0 || strcmp(a, "--t2") == 0) {
             NEED_ARG();
             if (!q4_tier2_mode_from_str(argv[++i], &ecfg.tier2_mode)) {
@@ -607,6 +790,7 @@ int main(int argc, char **argv) {
             }
             ecfg.tier2_mode_explicit = true;
         }
+        else if (strcmp(a, "--dma40-wb") == 0) { ecfg.dma40_wb = true; }
         else if (strcmp(a, "--gpu-t2-share") == 0) {
             NEED_ARG();
             unsigned long gs = strtoul(argv[++i], NULL, 10);
@@ -650,6 +834,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--serve") == 0) { mode_serve = true; }
         else if (strcmp(a, "--host") == 0) { NEED_ARG(); host = argv[++i]; }
         else if (strcmp(a, "--port") == 0) { NEED_ARG(); port = (uint16_t)atoi(argv[++i]); }
+        else if (strcmp(a, "--api-key") == 0) { NEED_ARG(); api_key = argv[++i]; }
         else if (strcmp(a, "--prompt") == 0 || strcmp(a, "-p") == 0) { NEED_ARG(); prompt = argv[++i]; }
         else if (strcmp(a, "--prompt-file") == 0) { NEED_ARG(); prompt_file = argv[++i]; }
         else if (strcmp(a, "-i") == 0 || strcmp(a, "--interactive") == 0) { mode_inter = true; }
@@ -671,6 +856,14 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Invalid --spec value (use off|mtp|dflash2|ngram|auto)\n"); return 2;
             }
         } else if (strcmp(a, "--ngram-first") == 0) { gp.ngram_first = true; }
+        else if (strcmp(a, "--sam-skip-df2") == 0) {
+            gp.sam_skip_df2 = true;
+            gp.sam_skip_df2_explicit = true;
+        }
+        else if (strcmp(a, "--no-sam-skip-df2") == 0) {
+            gp.sam_skip_df2 = false;
+            gp.sam_skip_df2_explicit = true;
+        }
         else if (strcmp(a, "--hybrid-spec") == 0) { gp.hybrid_spec = true; }
         else if (strcmp(a, "--sam-max-k") == 0) {
             NEED_ARG();
@@ -702,6 +895,12 @@ int main(int argc, char **argv) {
             }
             gp.draft_reach_min = v;
         }
+        else if (strcmp(a, "--spec-schedule") == 0) {
+            NEED_ARG();
+            if (!q4_spec_schedule_from_str(argv[++i], &gp.spec_schedule)) {
+                fprintf(stderr, "Invalid --spec-schedule (use off|dspark)\n"); return 2;
+            }
+        }
         else if (strcmp(a, "--mtp-window") == 0) { NEED_ARG(); gp.mtp_window = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (strcmp(a, "--temp") == 0) { NEED_ARG(); gp.sample.temperature = strtof(argv[++i], NULL); }
         else if (strcmp(a, "--top-p") == 0) { NEED_ARG(); gp.sample.top_p = strtof(argv[++i], NULL); }
@@ -722,10 +921,10 @@ int main(int argc, char **argv) {
         ecfg.idle_power_ms = 15000u; /* Tandem default in --serve (#72/#83); 0 in --bench */
     }
 
-    /* #260: standalone --vision-dump-emb works without loading 14 GB .q4rm (0 MB extra RAM!) */
+    /* #260/#383/v47: standalone --vision-dump-emb works without loading 14 GB .q4rm (0 MB LLM RAM!) */
     if (vis_dump_emb && !prompt && !prompt_file && !mode_serve && !mode_inter && !mode_bench) {
-        if (!ecfg.vision_path || n_images == 0u) {
-            fprintf(stderr, "[q4-npu] ERROR: --vision-dump-emb requires --vision <model.q4v> and --image <path>\n");
+        if (!ecfg.vision_path || (n_images == 0u && n_videos == 0u)) {
+            fprintf(stderr, "[q4-npu] ERROR: --vision-dump-emb requires --vision <model.q4v> and --image or --video*\n");
             return 2;
         }
         q4_vis_encode_opts_t vopts;
@@ -734,16 +933,55 @@ int main(int argc, char **argv) {
         vopts.override_min_pixels = ecfg.vision_override_min_pixels;
         if (ecfg.vision_override_min_pixels) vopts.min_pixels = ecfg.vision_min_pixels;
         if (ecfg.vision_max_pixels > 0u)     vopts.max_pixels = ecfg.vision_max_pixels;
-        vopts.verbose = ecfg.verbose;
+        if (video_max_pixels > 0ULL)         vopts.vid_max_pixels = video_max_pixels;
+        vopts.dsp_ref_c    = ecfg.dsp_ref_c_kernels;
+        vopts.cpu_ref_mode = ecfg.cpu_ref_mode;
+        vopts.verbose      = ecfg.verbose;
         q4_vis_emb_t ve;
-        if (q4_vis_encode_file(ecfg.vision_path, img_paths[0], &vopts, &ve) != 0) {
-            fprintf(stderr, "[q4-npu] ERROR: vision encode failed for '%s'\n", img_paths[0]);
+        memset(&ve, 0, sizeof(ve));
+        int erc = -1;
+        if (n_videos > 0u) {
+            q4_vis_video_frames_t vf;
+            memset(&vf, 0, sizeof(vf));
+            char verr[256] = {0};
+            if (vid_srcs[0].kind == VID_SRC_DIR) {
+                erc = q4_vis_load_video_dir(vid_srcs[0].arg, video_fps, video_max_frames, &vf);
+            } else if (vid_srcs[0].kind == VID_SRC_FILE) {
+                erc = q4_vis_decode_video_file(vid_srcs[0].arg, video_fps, video_max_frames,
+                                               video_max_pixels, &vf, verr, sizeof(verr));
+            } else {
+                char *dup = strdup(vid_srcs[0].arg);
+                const char *plist[Q4_VIS_HARD_MAX_FRAMES];
+                uint32_t np_l = 0u;
+                if (dup) {
+                    for (char *tok_p = dup; tok_p && *tok_p && np_l < Q4_VIS_HARD_MAX_FRAMES; ) {
+                        char *cm = strchr(tok_p, ',');
+                        if (cm) *cm = '\0';
+                        if (*tok_p) plist[np_l++] = tok_p;
+                        tok_p = cm ? (cm + 1) : NULL;
+                    }
+                    if (np_l > 0u) erc = q4_vis_load_video_frame_list(plist, np_l, video_fps, video_max_frames, &vf);
+                    free(dup);
+                }
+            }
+            if (erc != 0) {
+                fprintf(stderr, "[q4-npu] ERROR: %s\n", verr[0] ? verr : "failed to load video frames");
+                return 1;
+            }
+            erc = q4_engine_encode_video_frames(NULL, ecfg.vision_path, vf.frames, vf.n_frames, &vopts, &ve);
+            q4_vis_video_frames_free(&vf);
+        } else {
+            erc = q4_engine_encode_vision_file(NULL, ecfg.vision_path, img_paths[0], &vopts, &ve);
+        }
+        if (erc != 0) {
+            fprintf(stderr, "[q4-npu] ERROR: vision encode failed\n");
             return 1;
         }
         int drc = q4_vis_save_q4ve(vis_dump_emb, &ve);
         if (drc == 0) {
-            fprintf(stderr, "[q4-npu] vision: wrote %s ([%u, %u] grid=%ux%u backend=%s %.1f ms)\n",
-                    vis_dump_emb, ve.n_tokens, ve.out_dim, ve.grid_y, ve.grid_x, ve.backend_used, ve.encode_ms);
+            fprintf(stderr, "[q4-npu] vision: wrote %s ([%u, %u] grid=%ux%ux%u backend=%s %.1f ms)\n",
+                    vis_dump_emb, ve.n_tokens, ve.out_dim, ve.grid_t, ve.grid_y, ve.grid_x,
+                    ve.backend_used, ve.encode_ms);
         } else {
             fprintf(stderr, "[q4-npu] ERROR: failed to write '%s'\n", vis_dump_emb);
         }
@@ -879,7 +1117,8 @@ int main(int argc, char **argv) {
             .default_draft_n    = gp.draft_n,
             .default_mtp_window = gp.mtp_window,
             .model_name         = NULL, /* auto-derive from loaded hw->quant_profile (#228) */
-            .idle_power_ms      = ecfg.idle_power_ms
+            .idle_power_ms      = ecfg.idle_power_ms,
+            .api_key            = api_key
         };
         q4_http_server_t *srv = q4_http_start(eng, &hcfg);
         if (!srv) {
@@ -893,107 +1132,362 @@ int main(int argc, char **argv) {
             q4_http_destroy(srv);
         }
     } else if (prompt) {
-        q4_vis_emb_t  vis_embs[Q4_VIS_MAX_IMAGES_PER_REQ];
-        q4_vis_span_t vis_spans[Q4_VIS_MAX_IMAGES_PER_REQ];
-        uint32_t      n_vis_ok = 0u;
-        memset(vis_embs, 0, sizeof(vis_embs));
-        memset(vis_spans, 0, sizeof(vis_spans));
+        q4_tool_def_t *cli_tools = NULL;
+        size_t n_cli_tools = 0u;
         bool vis_fail = false;
-        if (n_images > 0u) {
-            const char *vp = q4_engine_vision_path(eng);
+        if (tools_path) {
+            if (q4_tools_load_json_file(tools_path, &cli_tools, &n_cli_tools) != 0) {
+                fprintf(stderr, "[q4-npu] ERROR: failed to parse --tools '%s'\n", tools_path);
+                vis_fail = true;
+            }
+        }
+
+        q4_vis_emb_t           img_embs[Q4_VIS_MAX_IMAGES_PER_REQ];
+        q4_vis_image_t         dec_imgs[Q4_VIS_MAX_IMAGES_PER_REQ];
+        q4_vis_expand_desc_t   img_descs[Q4_VIS_MAX_IMAGES_PER_REQ];
+        q4_vis_emb_t           vid_embs[8];
+        q4_vis_video_frames_t  dec_vids[8];
+        q4_vis_expand_desc_t   vid_descs[8];
+        double                *vid_ts[8];
+        uint32_t n_dec_img = 0u, n_enc_img = 0u, n_dec_vid = 0u, n_enc_vid = 0u;
+        memset(img_embs,  0, sizeof(img_embs));
+        memset(dec_imgs,  0, sizeof(dec_imgs));
+        memset(img_descs, 0, sizeof(img_descs));
+        memset(vid_embs,  0, sizeof(vid_embs));
+        memset(dec_vids,  0, sizeof(dec_vids));
+        memset(vid_descs, 0, sizeof(vid_descs));
+        memset(vid_ts,    0, sizeof(vid_ts));
+
+        const char *vp = (n_images > 0u || n_videos > 0u) ? q4_engine_vision_path(eng) : NULL;
+        q4_vis_encode_opts_t vopts;
+        q4_vis_encode_opts_default(&vopts);
+        bool all_predicted = (n_images > 0u || n_videos > 0u);
+
+        if (!vis_fail && (n_images > 0u || n_videos > 0u)) {
             if (!vp) {
-                fprintf(stderr, "[q4-npu] ERROR: --image requires --vision <model.q4v>\n");
+                fprintf(stderr, "[q4-npu] ERROR: --image/--video* requires --vision <model.q4v>\n");
                 vis_fail = true;
             } else {
-                q4_vis_encode_opts_t vopts;
                 q4_engine_vision_opts(eng, &vopts);
+                if (video_max_pixels > 0ULL) vopts.vid_max_pixels = video_max_pixels;
                 for (uint32_t ii = 0u; ii < n_images; ii++) {
-                    if (q4_vis_encode_file(vp, img_paths[ii], &vopts, &vis_embs[ii]) != 0) {
+                    if (q4_vis_decode_file(img_paths[ii], &dec_imgs[ii]) != 0) {
+                        fprintf(stderr, "[q4-npu] ERROR: failed to decode image '%s'\n", img_paths[ii]);
+                        vis_fail = true; break;
+                    }
+                    n_dec_img++;
+                    uint32_t pm = 0u;
+                    if (q4_vis_predict_image_tokens(vp, dec_imgs[ii].w, dec_imgs[ii].h, &vopts, &pm) == 0) {
+                        img_descs[ii].is_video     = false;
+                        img_descs[ii].grid_t       = 1u;
+                        img_descs[ii].frame_seqlen = pm;
+                    } else {
+                        all_predicted = false;
+                    }
+                }
+                for (uint32_t vi = 0u; !vis_fail && vi < n_videos; vi++) {
+                    char verr[256] = {0};
+                    int lrc = -1;
+                    if (vid_srcs[vi].kind == VID_SRC_DIR) {
+                        lrc = q4_vis_load_video_dir(vid_srcs[vi].arg, video_fps, video_max_frames, &dec_vids[vi]);
+                    } else if (vid_srcs[vi].kind == VID_SRC_FILE) {
+                        lrc = q4_vis_decode_video_file(vid_srcs[vi].arg, video_fps, video_max_frames,
+                                                       video_max_pixels, &dec_vids[vi], verr, sizeof(verr));
+                    } else {
+                        char *dup = strdup(vid_srcs[vi].arg);
+                        const char *plist[Q4_VIS_HARD_MAX_FRAMES];
+                        uint32_t np_l = 0u;
+                        if (dup) {
+                            for (char *tp = dup; tp && *tp && np_l < Q4_VIS_HARD_MAX_FRAMES; ) {
+                                char *cm = strchr(tp, ',');
+                                if (cm) *cm = '\0';
+                                if (*tp) plist[np_l++] = tp;
+                                tp = cm ? (cm + 1) : NULL;
+                            }
+                            if (np_l > 0u) lrc = q4_vis_load_video_frame_list(plist, np_l, video_fps, video_max_frames, &dec_vids[vi]);
+                            free(dup);
+                        }
+                    }
+                    if (lrc != 0 || dec_vids[vi].n_frames == 0u) {
+                        fprintf(stderr, "[q4-npu] ERROR: %s\n", verr[0] ? verr : "failed to load video frames");
+                        vis_fail = true; break;
+                    }
+                    n_dec_vid++;
+                    uint32_t t_pad = (dec_vids[vi].n_frames & 1u) ? (dec_vids[vi].n_frames + 1u) : dec_vids[vi].n_frames;
+                    uint32_t exp_nt = t_pad / 2u;
+                    vid_ts[vi] = (double *)calloc(exp_nt, sizeof(double));
+                    uint32_t got_nt = 0u;
+                    if (!vid_ts[vi] ||
+                        q4_vis_compute_timestamps(dec_vids[vi].indices, dec_vids[vi].n_frames,
+                                                  dec_vids[vi].meta_fps, vid_ts[vi], &got_nt) != 0) {
+                        vis_fail = true; break;
+                    }
+                    uint32_t p_nt = 0u, p_ny = 0u, p_nx = 0u;
+                    if (q4_vis_predict_video_tokens(vp, dec_vids[vi].n_frames,
+                                                    dec_vids[vi].frames[0].w, dec_vids[vi].frames[0].h,
+                                                    &vopts, &p_nt, &p_ny, &p_nx) == 0 && p_nt == got_nt) {
+                        vid_descs[vi].is_video     = true;
+                        vid_descs[vi].grid_t       = p_nt;
+                        vid_descs[vi].frame_seqlen = p_ny * p_nx;
+                        vid_descs[vi].timestamps   = vid_ts[vi];
+                    } else {
+                        all_predicted = false;
+                    }
+                }
+            }
+        }
+
+        /* Build unified segment chat message array (replaces legacy A/B diff, F8) */
+        q4_content_part_t user_parts[Q4_VIS_MAX_IMAGES_PER_REQ + 8 + 1];
+        size_t n_uparts = 0u;
+        for (uint32_t ii = 0u; ii < n_images; ii++) {
+            user_parts[n_uparts].kind = Q4_PART_IMAGE;
+            user_parts[n_uparts].text = NULL;
+            user_parts[n_uparts].media_idx = ii;
+            n_uparts++;
+        }
+        for (uint32_t vi = 0u; vi < n_videos; vi++) {
+            user_parts[n_uparts].kind = Q4_PART_VIDEO;
+            user_parts[n_uparts].text = NULL;
+            user_parts[n_uparts].media_idx = vi;
+            n_uparts++;
+        }
+        user_parts[n_uparts].kind = Q4_PART_TEXT;
+        user_parts[n_uparts].text = prompt;
+        user_parts[n_uparts].media_idx = 0u;
+        n_uparts++;
+
+        q4_chat_msg_ex_t msgs[2];
+        memset(msgs, 0, sizeof(msgs));
+        size_t nm = 0u;
+        if (sys_prompt && sys_prompt[0]) {
+            msgs[nm].role = "system";
+            msgs[nm].content = sys_prompt;
+            nm++;
+        }
+        msgs[nm].role    = "user";
+        msgs[nm].content = prompt;
+        if (n_images > 0u || n_videos > 0u) {
+            msgs[nm].parts   = user_parts;
+            msgs[nm].n_parts = n_uparts;
+        }
+        nm++;
+
+        q4_chat_encode_opts_t eopts;
+        q4_chat_encode_opts_default(&eopts);
+        eopts.has_reasoning_effort  = true;
+        eopts.reasoning_effort      = gp.think_effort;
+        eopts.preserve_thinking     = preserve_thinking;
+        eopts.add_generation_prompt = true;
+        eopts.tools                 = cli_tools;
+        eopts.n_tools               = n_cli_tools;
+        eopts.tool_choice           = tool_choice;
+        eopts.forced_tool_name      = forced_tool_name;
+        eopts.images                = (n_images > 0u) ? img_descs : NULL;
+        eopts.n_images              = n_images;
+        eopts.videos                = (n_videos > 0u) ? vid_descs : NULL;
+        eopts.n_videos              = n_videos;
+
+        q4_tokenizer_t *tk = q4_engine_tokenizer(eng);
+        int32_t *pids = NULL;
+        int32_t np = 0;
+        q4_vis_span_t *vis_spans = NULL;
+        uint32_t n_vis_spans = 0u;
+
+        if (!vis_fail) {
+            if (n_images > 0u || n_videos > 0u) {
+                if (all_predicted) {
+                    np = q4_tok_encode_chat_ex(tk, msgs, nm, &eopts, &pids);
+                    if (np > 0 && pids) {
+                        (void)q4_engine_prefetch_prompt_ple(eng, pids, (uint32_t)np, 2u);
+                    }
+                }
+                bool pred_match = (pids != NULL && np > 0);
+                uint32_t total_spans = 0u;
+                for (uint32_t ii = 0u; ii < n_images; ii++) {
+                    if (q4_engine_encode_vision_rgb(eng, vp, dec_imgs[ii].rgb,
+                                                    dec_imgs[ii].w, dec_imgs[ii].h,
+                                                    &vopts, &img_embs[ii]) != 0) {
                         fprintf(stderr, "[q4-npu] ERROR: failed to encode image '%s'\n", img_paths[ii]);
                         vis_fail = true; break;
                     }
-                    vis_spans[ii].grid_t = vis_embs[ii].grid_t;
-                    vis_spans[ii].grid_y = vis_embs[ii].grid_y;
-                    vis_spans[ii].grid_x = vis_embs[ii].grid_x;
-                    vis_spans[ii].emb    = vis_embs[ii].data;
-                    n_vis_ok++;
+                    q4_vis_image_free(&dec_imgs[ii]);
+                    if (img_embs[ii].n_tokens != img_descs[ii].frame_seqlen) pred_match = false;
+                    img_descs[ii].is_video     = false;
+                    img_descs[ii].grid_t       = 1u;
+                    img_descs[ii].frame_seqlen = img_embs[ii].n_tokens;
+                    total_spans += 1u;
+                    n_enc_img++;
                 }
-                if (!vis_fail && vis_dump_emb && n_vis_ok > 0u) {
-                    (void)q4_vis_save_q4ve(vis_dump_emb, &vis_embs[0]);
+                for (uint32_t vi = 0u; !vis_fail && vi < n_videos; vi++) {
+                    if (q4_engine_encode_video_frames(eng, vp, dec_vids[vi].frames,
+                                                      dec_vids[vi].n_frames,
+                                                      &vopts, &vid_embs[vi]) != 0) {
+                        fprintf(stderr, "[q4-npu] ERROR: failed to encode video #%u\n", vi);
+                        vis_fail = true; break;
+                    }
+                    q4_vis_video_frames_free(&dec_vids[vi]);
+                    uint32_t fsl = vid_embs[vi].grid_y * vid_embs[vi].grid_x;
+                    if (vid_embs[vi].grid_t != vid_descs[vi].grid_t || fsl != vid_descs[vi].frame_seqlen) {
+                        pred_match = false;
+                    }
+                    vid_descs[vi].is_video     = true;
+                    vid_descs[vi].grid_t       = vid_embs[vi].grid_t;
+                    vid_descs[vi].frame_seqlen = fsl;
+                    vid_descs[vi].timestamps   = vid_ts[vi];
+                    total_spans += vid_embs[vi].grid_t;
+                    n_enc_vid++;
                 }
+                if (vis_fail || total_spans > Q4_VIS_MAX_TOTAL_SPANS) {
+                    if (!vis_fail) {
+                        fprintf(stderr, "[q4-npu] ERROR: total vision spans (%u) exceeds %u\n",
+                                total_spans, Q4_VIS_MAX_TOTAL_SPANS);
+                        vis_fail = true;
+                    }
+                    q4_engine_ple_prefetch_clear(eng);
+                    free(pids); pids = NULL; np = 0;
+                } else {
+                    if (vis_dump_emb) {
+                        if (n_enc_vid > 0u)      (void)q4_vis_save_q4ve(vis_dump_emb, &vid_embs[0]);
+                        else if (n_enc_img > 0u) (void)q4_vis_save_q4ve(vis_dump_emb, &img_embs[0]);
+                    }
+                    /* Dynamically allocate vis_spans (fixes F3 stack overflow on >16 frames!) */
+                    vis_spans = (q4_vis_span_t *)calloc(total_spans, sizeof(q4_vis_span_t));
+                    if (!vis_spans) { vis_fail = true; }
+                    else {
+                        uint32_t sp_pos = 0u;
+                        for (uint32_t ii = 0u; ii < n_enc_img && !vis_fail; ii++) {
+                            int added = q4_vis_expand_emb_to_spans(&img_embs[ii], vis_spans + sp_pos, total_spans - sp_pos);
+                            if (added < 0) vis_fail = true;
+                            else sp_pos += (uint32_t)added;
+                        }
+                        for (uint32_t vi = 0u; vi < n_enc_vid && !vis_fail; vi++) {
+                            int added = q4_vis_expand_emb_to_spans(&vid_embs[vi], vis_spans + sp_pos, total_spans - sp_pos);
+                            if (added < 0) vis_fail = true;
+                            else sp_pos += (uint32_t)added;
+                        }
+                        n_vis_spans = sp_pos;
+                    }
+                    if (!vis_fail && !pred_match) {
+                        q4_engine_ple_prefetch_clear(eng);
+                        free(pids); pids = NULL; np = 0;
+                        np = q4_tok_encode_chat_ex(tk, msgs, nm, &eopts, &pids);
+                    }
+                }
+            } else {
+                np = q4_tok_encode_chat_ex(tk, msgs, nm, &eopts, &pids);
             }
         }
+
+        for (uint32_t ii = 0u; ii < n_dec_img; ii++) q4_vis_image_free(&dec_imgs[ii]);
+        for (uint32_t vi = 0u; vi < n_dec_vid; vi++) q4_vis_video_frames_free(&dec_vids[vi]);
+
         if (vis_fail) {
             rc = 1;
+        } else if (np <= 0 || !pids) {
+            fprintf(stderr, "[q4-npu] ERROR: tokenization failed\n");
+            rc = 1;
         } else {
-            q4_chat_msg_t msgs[2];
-            size_t nm = 0;
-            if (sys_prompt && sys_prompt[0]) {
-                msgs[nm].role = "system"; msgs[nm].content = sys_prompt; msgs[nm].reasoning_content = NULL; nm++;
+            q4_gen_params_t run_gp = gp;
+            if (n_vis_spans > 0u && vis_spans) {
+                run_gp.vis_spans   = vis_spans;
+                run_gp.n_vis_spans = n_vis_spans;
             }
-            msgs[nm].role = "user"; msgs[nm].content = prompt; msgs[nm].reasoning_content = NULL; nm++;
-
-            q4_tokenizer_t *tk = q4_engine_tokenizer(eng);
-            int32_t *pids = NULL;
-            int32_t np = q4_tok_apply_chat_template(tk, msgs, nm, gp.think_effort, true, true, &pids);
-            if (np > 0 && pids && n_vis_ok > 0u) {
-                /* Find exact user content start via LCP of two sentinel user prompts */
-                int32_t *pa = NULL, *pb = NULL;
-                msgs[nm - 1u].content = "A";
-                int32_t na = q4_tok_apply_chat_template(tk, msgs, nm, gp.think_effort, true, true, &pa);
-                msgs[nm - 1u].content = "B";
-                int32_t nb = q4_tok_apply_chat_template(tk, msgs, nm, gp.think_effort, true, true, &pb);
-                int32_t ins = 0;
-                while (ins < na && ins < nb && ins < np && pa[ins] == pb[ins] && pa[ins] == pids[ins]) ins++;
-                free(pa); free(pb);
-                size_t add_toks = 0u;
-                for (uint32_t ii = 0u; ii < n_vis_ok; ii++) add_toks += 2u + (size_t)vis_embs[ii].n_tokens;
-                int32_t *exp_ids = (int32_t *)malloc(((size_t)np + add_toks) * sizeof(int32_t));
-                if (!exp_ids) { free(pids); pids = NULL; np = -1; }
-                else {
-                    size_t w = 0u;
-                    memcpy(exp_ids, pids, (size_t)ins * sizeof(int32_t)); w += (size_t)ins;
-                    for (uint32_t ii = 0u; ii < n_vis_ok; ii++) {
-                        exp_ids[w++] = (int32_t)Q4_VIS_TOK_VISION_START;
-                        for (uint32_t m = 0u; m < vis_embs[ii].n_tokens; m++) {
-                            exp_ids[w++] = (int32_t)Q4_VIS_TOK_IMAGE_PAD;
-                        }
-                        exp_ids[w++] = (int32_t)Q4_VIS_TOK_VISION_END;
+            int32_t *forced_pt = NULL;
+            uint32_t n_forced_pt = 0u;
+            bool active_tools = (n_cli_tools > 0u && tool_choice != Q4_TOOL_CHOICE_NONE);
+            if (active_tools && gp.think_effort != Q4_THINK_OFF &&
+                (tool_choice == Q4_TOOL_CHOICE_REQUIRED || tool_choice == Q4_TOOL_CHOICE_FUNCTION)) {
+                int32_t tc_open = q4_tok_special_id(tk, "<tool_call>");
+                if (tc_open < 0) tc_open = (int32_t)Q4_TOK_TOOL_CALL_START;
+                char pbuf[256];
+                int pn = 0;
+                if (tool_choice == Q4_TOOL_CHOICE_FUNCTION && forced_tool_name) {
+                    pn = snprintf(pbuf, sizeof(pbuf), "\n<function=%s>\n", forced_tool_name);
+                } else {
+                    pn = snprintf(pbuf, sizeof(pbuf), "\n");
+                }
+                int32_t need = (pn > 0) ? q4_tok_encode(tk, pbuf, (size_t)pn, false, NULL, 0) : 0;
+                forced_pt = (int32_t *)malloc((size_t)(1 + (need > 0 ? need : 0)) * sizeof(int32_t));
+                if (forced_pt) {
+                    forced_pt[0] = tc_open;
+                    n_forced_pt = 1u;
+                    if (need > 0) {
+                        q4_tok_encode(tk, pbuf, (size_t)pn, false, forced_pt + 1, need);
+                        n_forced_pt += (uint32_t)need;
                     }
-                    memcpy(exp_ids + w, pids + ins, (size_t)(np - ins) * sizeof(int32_t));
-                    w += (size_t)(np - ins);
-                    free(pids);
-                    pids = exp_ids;
-                    np = (int32_t)w;
+                    run_gp.forced_post_think_ids = forced_pt;
+                    run_gp.n_forced_post_think   = n_forced_pt;
                 }
             }
-            if (np <= 0 || !pids) {
-                fprintf(stderr, "[q4-npu] ERROR: tokenization failed\n");
+
+            cli_stream_ctx_t sc;
+            memset(&sc, 0, sizeof(sc));
+            sc.use_color  = use_color;
+            sc.json_tools = cli_json_tools;
+
+            q4_tool_detector_t *det = NULL;
+            if (active_tools) {
+                q4_tool_detector_cfg_t dcfg;
+                q4_tool_detector_cfg_default(&dcfg);
+                dcfg.tools               = cli_tools;
+                dcfg.n_tools             = n_cli_tools;
+                dcfg.stream_args         = false;
+                dcfg.token_id_anchored   = true;
+                dcfg.parallel_tool_calls = parallel_tool_calls;
+                int32_t to = q4_tok_special_id(tk, "<tool_call>");
+                int32_t tc = q4_tok_special_id(tk, "</tool_call>");
+                if (to >= 0) dcfg.tok_tool_open  = to;
+                if (tc >= 0) dcfg.tok_tool_close = tc;
+                dcfg.on_evt      = cli_tool_evt_cb;
+                dcfg.on_evt_user = &sc;
+                det = q4_tool_detector_create(&dcfg);
+                if (det && gp.think_effort == Q4_THINK_OFF &&
+                    (tool_choice == Q4_TOOL_CHOICE_FUNCTION || tool_choice == Q4_TOOL_CHOICE_REQUIRED)) {
+                    q4_tool_detector_seed_prefill(det,
+                        (tool_choice == Q4_TOOL_CHOICE_FUNCTION) ? forced_tool_name : NULL);
+                }
+                sc.tool_det = det;
+            }
+
+            q4_turn_timings_t tm;
+            q4_finish_reason_t pfr = q4_generate(eng, pids, (uint32_t)np, &run_gp, cli_tok_cb, &sc, NULL, NULL, &tm);
+            if (det) {
+                q4_tool_detector_finish(det, pfr == Q4_FINISH_LENGTH);
+                if (cli_json_tools && q4_tool_detector_call_count(det) > 0) {
+                    fputs("\n[", stdout);
+                    size_t nc = q4_tool_detector_call_count(det);
+                    for (size_t ci = 0; ci < nc; ci++) {
+                        const q4_tool_call_item_t *it = q4_tool_detector_call(det, ci);
+                        char *qn = q4_json_quote_utf8(it->name, strlen(it->name), NULL);
+                        char *qa = q4_json_quote_utf8(it->arguments_json, strlen(it->arguments_json), NULL);
+                        if (ci > 0) fputs(",", stdout);
+                        fprintf(stdout, "{\"index\":%u,\"name\":%s,\"arguments\":%s}",
+                                it->tool_index, qn ? qn : "\"\"", qa ? qa : "\"{}\"");
+                        free(qn); free(qa);
+                    }
+                    fputs("]\n", stdout);
+                }
+                q4_tool_detector_destroy(det);
+            }
+            if (sc.last_kind == 1) fputs(use_color ? "\n</think>\033[0m" : "\n</think>", stdout);
+            fputc('\n', stdout);
+            print_timings_line(&tm, use_color);
+            if (pfr == Q4_FINISH_ERROR) {
+                fprintf(stderr, "[q4-npu] ERROR: generation failed (Q4_FINISH_ERROR)\n");
                 rc = 1;
-            } else {
-                q4_gen_params_t run_gp = gp;
-                if (n_vis_ok > 0u) {
-                    run_gp.vis_spans   = vis_spans;
-                    run_gp.n_vis_spans = n_vis_ok;
-                }
-                cli_stream_ctx_t sc;
-                memset(&sc, 0, sizeof(sc));
-                sc.use_color = use_color;
-                q4_turn_timings_t tm;
-                q4_finish_reason_t pfr = q4_generate(eng, pids, (uint32_t)np, &run_gp, cli_tok_cb, &sc, NULL, NULL, &tm);
-                if (sc.last_kind == 1) fputs(use_color ? "\n</think>\033[0m" : "\n</think>", stdout);
-                fputc('\n', stdout);
-                print_timings_line(&tm, use_color);
-                if (pfr == Q4_FINISH_ERROR) {
-                    fprintf(stderr, "[q4-npu] ERROR: generation failed (Q4_FINISH_ERROR)\n");
-                    rc = 1;
-                }
-                free(sc.acc_reason);
-                free(sc.acc_content);
-                free(pids);
             }
+            free(forced_pt);
+            free(sc.acc_reason);
+            free(sc.acc_content);
+            free(pids);
         }
-        for (uint32_t ii = 0u; ii < n_vis_ok; ii++) q4_vis_emb_free(&vis_embs[ii]);
+
+        free(vis_spans);
+        for (uint32_t ii = 0u; ii < n_enc_img; ii++) q4_vis_emb_free(&img_embs[ii]);
+        for (uint32_t vi = 0u; vi < n_enc_vid; vi++) q4_vis_emb_free(&vid_embs[vi]);
+        for (uint32_t vi = 0u; vi < 8u; vi++) free(vid_ts[vi]);
+        q4_tools_free(cli_tools, n_cli_tools);
     } else if (mode_inter) {
         rc = run_interactive(eng, &gp, sys_prompt, ecfg.idle_power_ms, use_color);
     } else {

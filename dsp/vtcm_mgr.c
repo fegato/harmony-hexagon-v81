@@ -165,6 +165,39 @@ static void q4_vtcm_layout_overlays(q4_vtcm_arena_t *a) {
         a->qsa.wgt_buf[0]    = ov + 2u * q;
         a->qsa.wgt_buf[1]    = ov + 3u * q; a->qsa.wgt_buf_bytes = q;
     }
+
+    /* ---- Map 5.2A — Mode A2: INT8 Deep-HMX Prefill (exact 8,096 KiB overlay) ---- */
+    memset(&a->hmx_a2, 0, sizeof(a->hmx_a2));
+    if (sz >= (8000u * 1024u)) {
+        uint8_t *p = ov;
+        a->hmx_a2.wgt_raw[0]         = p; p += 2176u * 1024u;
+        a->hmx_a2.wgt_raw[1]         = p; p += 2176u * 1024u; a->hmx_a2.wgt_raw_bytes      = 2176u * 1024u;
+        a->hmx_a2.act_crot[0]        = p; p +=  512u * 1024u;
+        a->hmx_a2.act_crot[1]        = p; p +=  512u * 1024u; a->hmx_a2.act_crot_bytes     =  512u * 1024u;
+        a->hmx_a2.wgt_crot[0]        = p; p +=  512u * 1024u;
+        a->hmx_a2.wgt_crot[1]        = p; p +=  512u * 1024u; a->hmx_a2.wgt_crot_bytes     =  512u * 1024u;
+        a->hmx_a2.out_crot[0]        = p; p +=  256u * 1024u;
+        a->hmx_a2.out_crot[1]        = p; p +=  256u * 1024u; a->hmx_a2.out_crot_bytes     =  256u * 1024u;
+        a->hmx_a2.bias_banks         = p; p +=   64u * 1024u; a->hmx_a2.bias_banks_bytes   =   64u * 1024u;
+        a->hmx_a2.epilogue_f32       = p; p +=  512u * 1024u; a->hmx_a2.epilogue_f32_bytes =  512u * 1024u;
+        a->hmx_a2.worker_scratch     = p;                     a->hmx_a2.worker_stride      =   76u * 1024u;
+        a->hmx_a2.ready              = 1;
+    }
+
+    /* ---- Map 5.2B — Mode D: 27L Q8_0 Vision ViT (exact 8,096 KiB overlay) ---- */
+    memset(&a->vis, 0, sizeof(a->vis));
+    if (sz >= (8000u * 1024u)) {
+        uint8_t *p = ov;
+        a->vis.wgt_raw[0]            = p; p += 1536u * 1024u;
+        a->vis.wgt_raw[1]            = p; p += 1536u * 1024u; a->vis.wgt_raw_bytes   = 1536u * 1024u;
+        a->vis.wgt_crot[0]           = p; p +=  512u * 1024u;
+        a->vis.wgt_crot[1]           = p; p +=  512u * 1024u; a->vis.wgt_crot_bytes  =  512u * 1024u;
+        a->vis.act_crot              = p; p += 1152u * 1024u; a->vis.act_crot_bytes  = 1152u * 1024u;
+        a->vis.out_f32               = p; p += 1152u * 1024u; a->vis.out_f32_bytes   = 1152u * 1024u;
+        a->vis.attn_tile             = p; p += 1088u * 1024u; a->vis.attn_tile_bytes = 1088u * 1024u;
+        a->vis.misc                  = p;                     a->vis.misc_bytes      =  608u * 1024u;
+        a->vis.ready                 = 1;
+    }
 }
 
 int q4_vtcm_acquire(q4_vtcm_arena_t *a, uint32_t want_bytes, uint32_t min_bytes, int request_hmx) {
