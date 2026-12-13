@@ -236,6 +236,8 @@ q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
     kv->lru_head           = Q4_KV_INVALID_U32;
     kv->lru_tail           = Q4_KV_INVALID_U32;
     if (spill_path && spill_path[0]) {
+        /* Delete any stale orphan spill file left by an earlier SIGKILL/lmkd crash */
+        (void)unlink(spill_path);
         snprintf(kv->spill_path, sizeof(kv->spill_path), "%s", spill_path);
         kv->owns_spill_file = true;
     }
@@ -275,10 +277,42 @@ void q4_kv_destroy(q4_kv_cache_t *kv) {
     free(kv->io_scratch);
     if (kv->spill_fd >= 0) {
         close(kv->spill_fd);
-        if (kv->owns_spill_file && kv->spill_path[0]) unlink(kv->spill_path);
+    }
+    if (kv->owns_spill_file && kv->spill_path[0]) {
+        (void)unlink(kv->spill_path);
     }
     pthread_mutex_destroy(&kv->mu);
     free(kv);
+}
+
+uint32_t q4_clamp_max_context(int32_t requested) {
+    if (requested <= 0) return Q4_DEFAULT_MAX_CTX;
+    uint32_t v = (uint32_t)requested;
+    if (v < Q4_MIN_CONTEXT_TOKS) return Q4_MIN_CONTEXT_TOKS;
+    if (v > Q4_MAX_CONTEXT_TOKS) return Q4_MAX_CONTEXT_TOKS;
+    return v;
+}
+
+char *q4_build_sibling_kv_spill_path(const char *model_path) {
+    if (!model_path || !model_path[0]) return NULL;
+    static const char kSpillName[] = ".harmony_kv_spill.q4kv";
+    const char *slash = strrchr(model_path, '/');
+    if (!slash) {
+        return strdup(kSpillName);
+    }
+    if (slash == model_path) {
+        size_t need = 1u + sizeof(kSpillName);
+        char *p = (char *)malloc(need);
+        if (!p) return NULL;
+        snprintf(p, need, "/%s", kSpillName);
+        return p;
+    }
+    size_t dlen = (size_t)(slash - model_path);
+    size_t need = dlen + 1u + sizeof(kSpillName);
+    char *p = (char *)malloc(need);
+    if (!p) return NULL;
+    snprintf(p, need, "%.*s/%s", (int)dlen, model_path, kSpillName);
+    return p;
 }
 
 void q4_kv_reset(q4_kv_cache_t *kv) {

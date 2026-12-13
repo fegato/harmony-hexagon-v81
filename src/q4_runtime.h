@@ -24,7 +24,9 @@ extern "C" {
 
 /* ---- Host runtime constants ---- */
 #define Q4_VERSION_STR          "0.2.0-hexv81"
+#define Q4_MIN_CONTEXT_TOKS     1024u
 #define Q4_DEFAULT_MAX_CTX      32768u
+#define Q4_MAX_CONTEXT_TOKS     1048576u
 #define Q4_MAX_DRAFT_K          8u
 #define Q4_MAX_IO_THREADS       16u
 
@@ -1024,6 +1026,8 @@ int            q4_kv_gather_blocks(q4_kv_cache_t *kv, uint32_t layer,
                                    const uint32_t *block_ids, uint32_t n_blocks,
                                    void *out_buf);
 void           q4_kv_get_stats(const q4_kv_cache_t *kv, q4_kv_stats_t *out);
+uint32_t       q4_clamp_max_context(int32_t requested);
+char          *q4_build_sibling_kv_spill_path(const char *model_path);
 
 /* ============================================================================
  * 4c. Whole-State Prefix Checkpointing w/ Pre-<think> Anchor (src/prefix_cache.c)

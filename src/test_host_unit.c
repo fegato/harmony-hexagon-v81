@@ -8567,6 +8567,121 @@ static void test_sprint_b_http_controls(void) {
     unlink(pq8);
 }
 
+static void test_native_1m_kv_spill_and_sibling_path(void) {
+    printf("[test] #535 Native 1M (1,048,576) lazy UFS KV spill, clamp & sibling .harmony_kv_spill.q4kv\n");
+
+    /* 1. q4_clamp_max_context bounds */
+    CHECK(q4_clamp_max_context(-1) == Q4_DEFAULT_MAX_CTX &&
+          q4_clamp_max_context(0) == Q4_DEFAULT_MAX_CTX &&
+          q4_clamp_max_context(128) == 1024u &&
+          q4_clamp_max_context(8192) == 8192u &&
+          q4_clamp_max_context(32768) == 32768u &&
+          q4_clamp_max_context(131072) == 131072u &&
+          q4_clamp_max_context(262144) == 262144u &&
+          q4_clamp_max_context(1048576) == 1048576u &&
+          q4_clamp_max_context(9999999) == 1048576u,
+          "#535 q4_clamp_max_context enforces default=32K and safe [1024, 1048576] clamp");
+
+    /* 2. q4_build_sibling_kv_spill_path edge cases */
+    {
+        char *p_null  = q4_build_sibling_kv_spill_path(NULL);
+        char *p_empty = q4_build_sibling_kv_spill_path("");
+        char *p_app   = q4_build_sibling_kv_spill_path("/data/user/0/com.harmony.qwen4/no_backup/models/Qwen4-35B.q4rm");
+        char *p_root  = q4_build_sibling_kv_spill_path("/Qwen4.q4rm");
+        char *p_rel   = q4_build_sibling_kv_spill_path("Qwen4.q4rm");
+        CHECK(p_null == NULL && p_empty == NULL &&
+              p_app  != NULL && strcmp(p_app,  "/data/user/0/com.harmony.qwen4/no_backup/models/.harmony_kv_spill.q4kv") == 0 &&
+              p_root != NULL && strcmp(p_root, "/.harmony_kv_spill.q4kv") == 0 &&
+              p_rel  != NULL && strcmp(p_rel,  ".harmony_kv_spill.q4kv") == 0,
+              "#535 q4_build_sibling_kv_spill_path places .harmony_kv_spill.q4kv in model dir (no /tmp)");
+        free(p_app); free(p_root); free(p_rel);
+    }
+
+    /* 3. Native 1M (1,048,576) q4_kv_create: orphan cleanup, 0 B disk <=16,384, lazy spill >16,384, unlink on close */
+    {
+        char tmpdir[160];
+        snprintf(tmpdir, sizeof(tmpdir), "/tmp/q4_test_535_kv_%ld", (long)getpid());
+        (void)mkdir(tmpdir, 0755);
+        char fake_model[220];
+        snprintf(fake_model, sizeof(fake_model), "%s/Qwen4-35B.q4rm", tmpdir);
+        char *spill_path = q4_build_sibling_kv_spill_path(fake_model);
+        CHECK(spill_path != NULL && strstr(spill_path, "/.harmony_kv_spill.q4kv") != NULL,
+              "#535 build sibling spill path under writable temp model dir");
+
+        if (spill_path) {
+            /* Plant stale orphan file simulating prior SIGKILL/lmkd crash */
+            FILE *of = fopen(spill_path, "wb");
+            if (of) { const char junk[16] = "stale_orphan_kv"; fwrite(junk, 1, sizeof(junk), of); fclose(of); }
+            CHECK(access(spill_path, F_OK) == 0, "#535 planted stale orphan .harmony_kv_spill.q4kv");
+
+            q4_kv_cache_t *kv = q4_kv_create(11u, 1048576u, 16384u, Q4_KV_FMT_K8V4_G64, spill_path);
+            CHECK(kv != NULL && access(spill_path, F_OK) != 0,
+                  "#535 1M q4_kv_create unlinks stale orphan on open & creates 0 B file at startup");
+
+            if (kv) {
+                q4_kv_stats_t st0;
+                q4_kv_get_stats(kv, &st0);
+                CHECK(st0.max_ctx == 1048576u && st0.resident_toks == 16384u &&
+                      st0.alloc_ram_bytes == 0ULL && st0.spill_file_bytes == 0ULL &&
+                      st0.page_payload_bytes == 51200u && st0.page_disk_bytes == 53248u,
+                      "#535 1M KV startup: 0 B data RAM, 0 B spill file, exact K8V4 51.2K/53.2K page geometry");
+
+                /* Fill exact 16,384 tokens across all 11 layers (256 pages/layer = 2,816 resident slots) */
+                uint8_t *pg_buf = (uint8_t *)calloc(1u, 51200u);
+                bool fill_ok = (pg_buf != NULL);
+                for (uint32_t l = 0u; l < 11u && fill_ok; l++) {
+                    for (uint32_t p = 0u; p < 256u; p++) {
+                        pg_buf[0] = (uint8_t)(l + 1u);
+                        pg_buf[1] = (uint8_t)(p & 0xFFu);
+                        pg_buf[3199] = (uint8_t)((l * 31u + p) & 0xFFu);
+                        if (q4_kv_put_page(kv, l, p, pg_buf, 64u) != 0) { fill_ok = false; break; }
+                    }
+                }
+                q4_kv_stats_t st16k;
+                q4_kv_get_stats(kv, &st16k);
+                CHECK(fill_ok && st16k.seq_len == 16384u &&
+                      st16k.resident_pages == 2816u && st16k.spilled_pages == 0u &&
+                      st16k.spills == 0ULL && st16k.spill_file_bytes == 0ULL &&
+                      access(spill_path, F_OK) != 0,
+                      "#535 seq_len == 16,384 keeps 100% resident in RAM with 0 B disk file created");
+
+                /* Push past 16,384 (page 256) and to native 1M tail (page 16,383 -> pos 1,048,575) */
+                if (pg_buf) {
+                    pg_buf[0] = 0x5Au; pg_buf[1] = 0x01u; pg_buf[3199] = 0xA5u;
+                    int r1 = q4_kv_put_page(kv, 0u, 256u, pg_buf, 64u);
+                    pg_buf[0] = 0x7Eu; pg_buf[1] = 0xFFu; pg_buf[3199] = 0xC3u;
+                    int r2 = q4_kv_put_page(kv, 0u, 16383u, pg_buf, 64u);
+                    q4_kv_stats_t st1m;
+                    q4_kv_get_stats(kv, &st1m);
+                    CHECK(r1 == 0 && r2 == 0 &&
+                          st1m.seq_len == 1048576u &&
+                          st1m.spilled_pages == 2u && st1m.spills == 2ULL &&
+                          st1m.spill_file_bytes == 2ULL * 53248ULL &&
+                          st1m.alloc_ram_bytes == 2816ULL * 53248ULL &&
+                          access(spill_path, F_OK) == 0,
+                          "#535 >16,384 & 1M-tail writes trigger lazy spill to sibling file with fixed RAM cap");
+
+                    /* Selective gather from spilled block 0 (layer 0 page 0) + 1M-tail block 262,128 (page 16,383) */
+                    uint32_t bids[2] = { 0u, 16383u * 16u };
+                    uint8_t *gout = (uint8_t *)calloc(2u, 3200u);
+                    int grc = gout ? q4_kv_gather_blocks(kv, 0u, bids, 2u, gout) : -1;
+                    CHECK(grc == 0 &&
+                          gout[0] == 1u && gout[1] == 0u && gout[3199] == 0u &&
+                          gout[3200 + 0] == 0x7Eu && gout[3200 + 1] == 0xFFu && gout[3200 + 3199] == 0xC3u,
+                          "#535 q4_kv_gather_blocks recovers spilled page-0 & resident 1M-tail block bit-exact");
+                    free(gout);
+                }
+                free(pg_buf);
+                q4_kv_destroy(kv);
+                CHECK(access(spill_path, F_OK) != 0,
+                      "#535 q4_kv_destroy cleanly unlinks .harmony_kv_spill.q4kv on close");
+            }
+            free(spill_path);
+        }
+        rmdir(tmpdir);
+    }
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -8601,6 +8716,7 @@ int main(void) {
     test_engram_q4_lloyd_neon_and_cache();
     test_p0_fastrpc_probe_and_meminfo();
     test_sprint_b_http_controls();
+    test_native_1m_kv_spill_and_sibling_path();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

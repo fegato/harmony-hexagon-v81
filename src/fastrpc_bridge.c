@@ -3390,6 +3390,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 
     if (local.kv_resident_toks == 0) local.kv_resident_toks = 16384u;
     if (local.max_context == 0) local.max_context = Q4_DEFAULT_MAX_CTX;
+    if (local.max_context > Q4_MAX_CONTEXT_TOKS) local.max_context = Q4_MAX_CONTEXT_TOKS;
     /* Intelligence-first auto KV (#42/#57): use K8V4_G64 when calibrated 20 KiB kv_v_center
      * is present, else INT8_SYM (cos=0.9999967 vs 0.9940281 uncentered K8V4)! */
     if (!local.kv_format_explicit && eng->has_rm) {

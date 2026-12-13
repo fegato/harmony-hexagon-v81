@@ -43,6 +43,7 @@ typedef struct harmony_owned_cfg {
     char *dflash2_path;
     char *vision_path;
     char *profile_path;
+    char *kv_spill_path;
     char *dsp_lib_dir;
     char *bind_host;
     char *api_key;
@@ -57,6 +58,7 @@ static void harmony_owned_cfg_free(harmony_owned_cfg_t *c) {
     free(c->dflash2_path);
     free(c->vision_path);
     free(c->profile_path);
+    free(c->kv_spill_path);
     free(c->dsp_lib_dir);
     free(c->bind_host);
     free(c->api_key);
@@ -85,6 +87,10 @@ static char *detect_sibling_profile(const char *model_path) {
     if (access(p, R_OK) == 0) return p;
     free(p);
     return NULL;
+}
+
+static char *build_sibling_kv_spill_path(const char *model_path) {
+    return q4_build_sibling_kv_spill_path(model_path);
 }
 
 static void configure_dsp_library_paths(const char *dsp_lib_dir) {
@@ -222,7 +228,21 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.dflash2_path      = ocfg.dflash2_path;
     ecfg.vision_path       = ocfg.vision_path;
     ecfg.expert_profile_in = ocfg.profile_path;
-    ecfg.max_context       = (maxContext > 0) ? (uint32_t)maxContext : Q4_DEFAULT_MAX_CTX;
+    ecfg.max_context       = q4_clamp_max_context((int32_t)maxContext);
+    ecfg.kv_resident_toks  = 16384u; /* Fixed ~137.5 MiB K8V4 / ~181.5 MiB INT8 hot RAM cap even at 1M */
+    {
+        char *spill_path = build_sibling_kv_spill_path(ocfg.model_path);
+        if (spill_path) {
+            /* Always clear any stale orphan spill file left by a prior SIGKILL/lmkd crash */
+            (void)unlink(spill_path);
+            if (ecfg.max_context > ecfg.kv_resident_toks) {
+                ocfg.kv_spill_path = spill_path;
+                ecfg.kv_spill_file = ocfg.kv_spill_path;
+            } else {
+                free(spill_path);
+            }
+        }
+    }
     ecfg.ram_budget_mb     = (ramBudgetMb > 0) ? (uint32_t)ramBudgetMb : 0u;
     ecfg.lm_head_shortlist = (enableShortlist != 0);
     ecfg.idle_power_ms     = 15000u;
@@ -234,8 +254,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    LOGI("Opening Harmony engine (ctx=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s)",
-         ecfg.max_context, ecfg.ram_budget_mb, ecfg.lm_head_shortlist ? 1 : 0,
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, ram_budget=%u MiB, shortlist=%d, tier2=%s)",
+         ecfg.max_context, ecfg.kv_resident_toks,
+         ecfg.kv_spill_file ? "lazy" : "off",
+         ecfg.ram_budget_mb, ecfg.lm_head_shortlist ? 1 : 0,
          ecfg.tier2_mode_explicit ? q4_tier2_mode_to_str(ecfg.tier2_mode) : "auto");
 
     q4_engine_t *eng = q4_engine_open(&ecfg);
