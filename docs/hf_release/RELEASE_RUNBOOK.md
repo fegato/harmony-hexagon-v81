@@ -39,7 +39,7 @@ python tools/build_hf_release_bundle.py --selftest
 ```
 
 Expected output:
-- `[PASS] Kotlin ModelCatalog.kt 1:1 field & role parity OK: keys=['description', 'filename', 'id', 'mirrors', 'name', 'recommended', 'required', 'role', 'sha256', 'size_bytes']`
+- `[PASS] Kotlin ModelCatalog.kt 1:1 field, role & Q4/I8 resolveOnboardingBundle parity OK: keys=['description', 'filename', 'id', 'mirrors', 'name', 'recommended', 'required', 'role', 'sha256', 'size_bytes']`
 - `[PASS] Staged bundle verified: 6 binaries (...), 13 recipe files, README.md YAML + 3-repo links + Q4/I8 Engram + mirrors OK, hygiene=0 leaks`
 - `[PASS] tools/build_hf_release_bundle.py SELFTEST PASS!`
 
@@ -59,7 +59,7 @@ python tools/build_hf_release_bundle.py \
   --engram-i8 ./artifacts/engram_page4k_i8.q4e2 \
   --eval-json ./artifacts/eval_kld.json \
   --bench-json ./artifacts/bench_rm11_stock.json \
-  --release-tag v4.1-arm23 \
+  --release-tag v4.2-arm24a \
   --out-dir ./hf_release_stage \
   --symlink
 ```

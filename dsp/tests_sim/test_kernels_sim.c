@@ -7258,6 +7258,281 @@ done_col: ;
                cos_bf[0], cos_bf[1], cos_bf[2]);
     }
 
+    /* =====================================================================
+     * Wave-8 (#524): Pure-HVX sr_transpose + fill_i8_bias, W6/W4 unpack_scatter,
+     * K=2/4 Q8_G64 K=256 GEMV, hc_write4_strided, and bt32_hvx .qf32 A/B!
+     * ===================================================================== */
+    {
+        extern void q4_hvx_sr_transpose_32x4_u16_to_u32_v81(uint32_t *, const uint8_t *);
+        extern void q4_hvx_sr_transpose_32x8_u16_to_u32_v81(uint32_t *, const uint8_t *);
+        extern void q4_hvx_sr_transpose_32x32_u16_to_u32_v81(uint32_t *, const uint8_t *, uint32_t);
+        extern void q4_hmx_fill_i8_bias_v81(uint32_t *, const int32_t *, const uint32_t *,
+                                            float *, const uint32_t *, uint32_t);
+        extern void q4_hvx_unpack_tile32_w6_u8_v81(uint8_t *, const uint8_t *, const uint8_t *);
+        extern void q4_hvx_unpack_tile32_w4_u8_v81(uint8_t *, const uint8_t *);
+        extern void q4_hvx_u8_to_sym_s8_v81(int8_t *, const uint8_t *, int32_t, uint32_t);
+        extern void q4_hvx_unpack_scatter_w6_s8_32x512_v81(int8_t *, const uint8_t *, const uint8_t *, uint32_t);
+        extern void q4_hvx_unpack_scatter_w4_s8_32x256_v81(int8_t *, const uint8_t *, uint32_t);
+        extern void q4_hvx_gemv_t32_q8_k256_32rows_v81(const int8_t *, const uint16_t *, const int8_t *,
+                                                       const float *, float, float *);
+        extern void q4_hvx_gemv_t32_q8_k256_32rows_k2_v81(const int8_t *, const uint16_t *, const int8_t *,
+                                                          const float *, float, float *, uint32_t);
+        extern void q4_hvx_gemv_t32_q8_k256_32rows_k4_v81(const int8_t *, const uint16_t *, const int8_t *,
+                                                          const float *, float, float *, uint32_t);
+        extern void q4_hvx_hc_write4_f32_v81(float *, const float *, float, float, float, float, uint32_t);
+        extern void q4_hvx_hc_write4_strided_f32_v81(float *, const float *, float, float, float, float,
+                                                     uint32_t, uint32_t);
+        extern void q4_hvx_gdn_gemm_8x64_f32_v81(const float *, const float *, float *, uint32_t);
+        extern void q4_hvx_gdn_gemm_8x64_tri64_f32_v81(const float *, const float *, float *, uint32_t, uint32_t);
+        extern void q4_hvx_gdn_rank8_update_f32_v81(float *, const float *, const float *, float);
+
+        /* 1. sr_transpose (32x4, 32x8, 32x32 contig + 32x64 strided lo/hi) + fill_i8_bias A/B */
+        static uint16_t w8_sr64[32 * 64]     __attribute__((aligned(128)));
+        static uint32_t w8_h32_out[32 * 32]  __attribute__((aligned(128)));
+        static uint32_t w8_h32_tmp[32]       __attribute__((aligned(128)));
+        static int32_t  w8_sumw[32]          __attribute__((aligned(128)));
+        static uint32_t w8_l1w[32]           __attribute__((aligned(128)));
+        static uint32_t w8_bias_old[32 * 64] __attribute__((aligned(128)));
+        static uint32_t w8_bias_new[32 * 64] __attribute__((aligned(128)));
+        static float    w8_sc_old[32 * 32]   __attribute__((aligned(128)));
+        static float    w8_sc_new[32 * 32]   __attribute__((aligned(128)));
+        uint32_t w8s = 0x25A00001u;
+        for (int i = 0; i < 32 * 64; i++) {
+            w8s = w8s * 1664525u + 1013904223u;
+            /* Mix subnormal, normal, and negative FP16 scales */
+            w8_sr64[i] = ((i & 7) == 0) ? (uint16_t)(w8s & 0x03FFu) : (uint16_t)(0x2C00u | (w8s & 0x93FFu));
+        }
+        for (int c = 0; c < 32; c++) { w8_sumw[c] = (c - 16) * 37; w8_l1w[c] = 1200u + (uint32_t)c * 45u; }
+
+        int sr_mism = 0;
+        /* 32x4 */
+        q4_hvx_sr_transpose_32x4_u16_to_u32_v81(w8_h32_out, (const uint8_t *)w8_sr64);
+        for (int g = 0; g < 4; g++) for (int r = 0; r < 32; r++)
+            if (w8_h32_out[g * 32 + r] != (uint32_t)w8_sr64[r * 4 + g]) sr_mism++;
+        /* 32x8 */
+        q4_hvx_sr_transpose_32x8_u16_to_u32_v81(w8_h32_out, (const uint8_t *)w8_sr64);
+        for (int g = 0; g < 8; g++) for (int r = 0; r < 32; r++)
+            if (w8_h32_out[g * 32 + r] != (uint32_t)w8_sr64[r * 8 + g]) sr_mism++;
+        /* 32x32 strided K=4096 (stride=128B) lo (g=0..31) & hi (g=32..63) */
+        q4_hvx_sr_transpose_32x32_u16_to_u32_v81(w8_h32_out, (const uint8_t *)w8_sr64, 128u);
+        for (int g = 0; g < 32; g++) for (int r = 0; r < 32; r++)
+            if (w8_h32_out[g * 32 + r] != (uint32_t)w8_sr64[r * 64 + g]) sr_mism++;
+        q4_hvx_sr_transpose_32x32_u16_to_u32_v81(w8_h32_out, (const uint8_t *)w8_sr64, 128u | 1u);
+        for (int g = 0; g < 32; g++) for (int r = 0; r < 32; r++)
+            if (w8_h32_out[g * 32 + r] != (uint32_t)w8_sr64[r * 64 + 32 + g]) sr_mism++;
+        /* 32x32 contiguous K=2048 (stride=64B) + full 32-group fill_i8_bias A/B */
+        const uint32_t inv_sh_bits = 0x3E800000u; /* 0.25f */
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t g = 0u; g < 32u; g++) {
+            const uint8_t *sp = (const uint8_t *)w8_sr64 + g * 2u;
+            for (uint32_t c = 0u; c < 32u; c++) {
+                uint16_t hv;
+                memcpy(&hv, sp + c * 64u, 2u);
+                w8_h32_tmp[c] = (uint32_t)hv;
+            }
+            q4_hmx_fill_i8_bias_v81(w8_bias_old + g * 64u, w8_sumw, w8_l1w,
+                                    w8_sc_old + g * 32u, w8_h32_tmp, inv_sh_bits);
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_bias_old = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_sr_transpose_32x32_u16_to_u32_v81(w8_h32_out, (const uint8_t *)w8_sr64, 64u);
+        for (uint32_t g = 0u; g < 32u; g++) {
+            q4_hmx_fill_i8_bias_v81(w8_bias_new + g * 64u, w8_sumw, w8_l1w,
+                                    w8_sc_new + g * 32u, w8_h32_out + g * 32u, inv_sh_bits);
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_bias_new = c1 - c0;
+        if (sr_mism != 0 || memcmp(w8_bias_old, w8_bias_new, sizeof(w8_bias_old)) != 0 ||
+            memcmp(w8_sc_old, w8_sc_new, sizeof(w8_sc_old)) != 0) {
+            printf("FAIL Wave8 sr_transpose/fill_i8_bias sr_mism=%d\n", sr_mism);
+            fails++;
+        }
+
+        /* 2. W6_G64 & W4_G64 fused HVX unpack+scatter vs old unpack+sym+256x64B copy A/B */
+        static uint8_t w8_w6_tile[32 * 1024 + 32 * 512] __attribute__((aligned(128)));
+        static int8_t  w8_blk_old[8 * 2048]             __attribute__((aligned(128)));
+        static int8_t  w8_blk_new[8 * 2048]             __attribute__((aligned(128)));
+        static uint8_t w8_u_tmp[512]                    __attribute__((aligned(128)));
+        static int8_t  w8_s_tmp[512]                    __attribute__((aligned(128)));
+        for (size_t i = 0; i < sizeof(w8_w6_tile); i++) { w8s = w8s * 1664525u + 1013904223u; w8_w6_tile[i] = (uint8_t)(w8s >> 24); }
+        const uint32_t w8_K = 2048u;
+        const uint8_t *w8_lo = w8_w6_tile + 256u; /* c0 = 512 -> c0>>1 = 256 */
+        const uint8_t *w8_hi = w8_w6_tile + 32u * 1024u + 128u; /* c0>>2 = 128 */
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t r = 0u; r < 32u; r++) {
+            q4_hvx_unpack_tile32_w6_u8_v81(w8_u_tmp, w8_lo + r * 1024u, w8_hi + r * 512u);
+            q4_hvx_u8_to_sym_s8_v81(w8_s_tmp, w8_u_tmp, 63, 4u);
+            for (uint32_t s = 0u; s < 8u; s++) {
+                memcpy(w8_blk_old + s * 2048u + r * 64u, w8_s_tmp + s * 64u, 64u);
+            }
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_w6_old = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_unpack_scatter_w6_s8_32x512_v81(w8_blk_new, w8_lo, w8_hi, w8_K);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_w6_new = c1 - c0;
+        if (memcmp(w8_blk_old, w8_blk_new, sizeof(w8_blk_old)) != 0) {
+            printf("FAIL Wave8 unpack_scatter_w6 mismatch\n");
+            fails++;
+        }
+
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t r = 0u; r < 32u; r++) {
+            q4_hvx_unpack_tile32_w4_u8_v81(w8_u_tmp, w8_lo + r * 1024u);
+            q4_hvx_u8_to_sym_s8_v81(w8_s_tmp, w8_u_tmp, 15, 2u);
+            for (uint32_t s = 0u; s < 4u; s++) {
+                memcpy(w8_blk_old + s * 2048u + r * 64u, w8_s_tmp + s * 64u, 64u);
+            }
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_w4_old = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_unpack_scatter_w4_s8_32x256_v81(w8_blk_new, w8_lo, w8_K);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_w4_new = c1 - c0;
+        if (memcmp(w8_blk_old, w8_blk_new, 4u * 2048u) != 0) {
+            printf("FAIL Wave8 unpack_scatter_w4 mismatch\n");
+            fails++;
+        }
+
+        /* 3. Batched K=2 & K=4 Q8_G64 K=256 32-row GEMV vs 4x K=1 (0-ULP bit-exact!) */
+        static int8_t   w8_q256[32 * 256]   __attribute__((aligned(128)));
+        static uint16_t w8_sr256[32 * 4]    __attribute__((aligned(128)));
+        static int8_t   w8_xq4[4 * 256]     __attribute__((aligned(128)));
+        static float    w8_xd4[4 * 4]       __attribute__((aligned(128)));
+        static float    w8_u_k1[4][4][32]   __attribute__((aligned(128)));
+        static float    w8_u_k2[4][4][32]   __attribute__((aligned(128)));
+        static float    w8_u_k4[4][4][32]   __attribute__((aligned(128)));
+        for (int i = 0; i < 32 * 256; i++) { w8s = w8s * 1664525u + 1013904223u; w8_q256[i] = (int8_t)(w8s >> 24); }
+        for (int i = 0; i < 32 * 4; i++)   w8_sr256[i] = w8_sr64[i];
+        for (int i = 0; i < 4 * 256; i++)  { w8s = w8s * 1664525u + 1013904223u; w8_xq4[i] = (int8_t)((int)(w8s >> 24) - 128); }
+        for (int i = 0; i < 16; i++)       w8_xd4[i] = 0.004f + 0.003f * (float)(i + 1);
+        memset(w8_u_k1, 0, sizeof(w8_u_k1));
+        memset(w8_u_k2, 0, sizeof(w8_u_k2));
+        memset(w8_u_k4, 0, sizeof(w8_u_k4));
+
+        c0 = hexagon_sim_read_pcycles();
+        for (int t = 0; t < 4; t++) {
+            q4_hvx_gemv_t32_q8_k256_32rows_v81(w8_q256, w8_sr256, w8_xq4 + t * 256, w8_xd4 + t * 4, 0.25f, w8_u_k1[t][1]);
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_k256_4x1 = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_gemv_t32_q8_k256_32rows_k2_v81(w8_q256, w8_sr256, w8_xq4, w8_xd4, 0.25f, w8_u_k2[0][1], 512u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_k256_k2 = c1 - c0;
+        q4_hvx_gemv_t32_q8_k256_32rows_k2_v81(w8_q256, w8_sr256, w8_xq4 + 512, w8_xd4 + 8, 0.25f, w8_u_k2[2][1], 512u);
+
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_gemv_t32_q8_k256_32rows_k4_v81(w8_q256, w8_sr256, w8_xq4, w8_xd4, 0.25f, w8_u_k4[0][1], 512u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_k256_k4 = c1 - c0;
+        if (memcmp(w8_u_k1, w8_u_k2, sizeof(w8_u_k1)) != 0 ||
+            memcmp(w8_u_k1, w8_u_k4, sizeof(w8_u_k1)) != 0) {
+            printf("FAIL Wave8 k256 k2/k4 bit mismatch vs k1\n");
+            fails++;
+        }
+
+        /* 4. hc_write4_strided (8 channel slices x 256) vs single hc_write4 (2048) */
+        static float w8_R_ref[4 * 2048] __attribute__((aligned(128)));
+        static float w8_R_str[4 * 2048] __attribute__((aligned(128)));
+        static float w8_bo[2048]        __attribute__((aligned(128)));
+        for (int i = 0; i < 4 * 2048; i++) { w8s = w8s * 1664525u + 1013904223u; w8_R_ref[i] = w8_R_str[i] = ((float)(int16_t)(w8s >> 16)) * 0.0002f; }
+        for (int i = 0; i < 2048; i++)     { w8s = w8s * 1664525u + 1013904223u; w8_bo[i] = ((float)(int16_t)(w8s >> 16)) * 0.0003f; }
+        q4_hvx_hc_write4_f32_v81(w8_R_ref, w8_bo, 0.71f, 1.19f, 0.43f, 1.62f, 2048u);
+        for (uint32_t sl = 0u; sl < 8u; sl++) {
+            const uint32_t d0 = sl * 256u;
+            q4_hvx_hc_write4_strided_f32_v81(w8_R_str + d0, w8_bo + d0, 0.71f, 1.19f, 0.43f, 1.62f, 256u, 8192u);
+        }
+        if (memcmp(w8_R_ref, w8_R_str, sizeof(w8_R_ref)) != 0) {
+            printf("FAIL Wave8 hc_write4_strided mismatch\n");
+            fails++;
+        }
+
+        /* 5. bt32_hvx .qf32 kernels: gemm_8x64, tri64 (acc=0 & acc=1), rank8_update parity + 1T sim cycles */
+        static float w8_S[128 * 128]     __attribute__((aligned(128)));
+        static float w8_S_ref[128 * 128] __attribute__((aligned(128)));
+        static float w8_X[8 * 128]       __attribute__((aligned(128)));
+        static float w8_V[8 * 128]       __attribute__((aligned(128)));
+        static float w8_A64[8 * 64]      __attribute__((aligned(128)));
+        static float w8_B32[32 * 128]    __attribute__((aligned(128)));
+        static float w8_Y_hvx[8 * 128]   __attribute__((aligned(128)));
+        static float w8_Y_ref[8 * 128]   __attribute__((aligned(128)));
+        for (int i = 0; i < 128 * 128; i++) { w8s = w8s * 1664525u + 1013904223u; w8_S[i] = w8_S_ref[i] = ((float)(int16_t)(w8s >> 16)) * 0.00015f; }
+        for (int i = 0; i < 8 * 128; i++)   { w8s = w8s * 1664525u + 1013904223u; w8_X[i] = ((float)(int16_t)(w8s >> 16)) * 0.0002f;
+                                              w8s = w8s * 1664525u + 1013904223u; w8_V[i] = ((float)(int16_t)(w8s >> 16)) * 0.0002f; }
+        for (int i = 0; i < 8 * 64; i++)    { w8s = w8s * 1664525u + 1013904223u; w8_A64[i] = ((float)(int16_t)(w8s >> 16)) * 0.00025f; }
+        for (int i = 0; i < 32 * 128; i++)  { w8s = w8s * 1664525u + 1013904223u; w8_B32[i] = ((float)(int16_t)(w8s >> 16)) * 0.0002f; }
+
+        /* 5a: gemm_8x64 (both halves = 8x128) */
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_gdn_gemm_8x64_f32_v81(w8_S,      w8_X, w8_Y_hvx,      512u);
+        q4_hvx_gdn_gemm_8x64_f32_v81(w8_S + 64, w8_X, w8_Y_hvx + 64, 512u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_g8_qf32 = c1 - c0;
+        float e_g8 = 0.0f;
+        for (int i = 0; i < 8; i++) for (int c = 0; c < 128; c++) {
+            float acc = 0.0f;
+            for (int r = 0; r < 128; r++) acc += w8_X[i * 128 + r] * w8_S[r * 128 + c];
+            w8_Y_ref[i * 128 + c] = acc;
+            float e = fabsf(w8_Y_hvx[i * 128 + c] - acc);
+            if (e > e_g8) e_g8 = e;
+        }
+        /* 5b: tri64 (k=32, acc=0 then acc=1 onto non-zero w8_Y_hvx!) */
+        float e_tri0 = 0.0f, e_tri1 = 0.0f;
+        q4_hvx_gdn_gemm_8x64_tri64_f32_v81(w8_B32,      w8_A64, w8_Y_hvx,      512u, 32u);
+        q4_hvx_gdn_gemm_8x64_tri64_f32_v81(w8_B32 + 64, w8_A64, w8_Y_hvx + 64, 512u, 32u);
+        for (int i = 0; i < 8; i++) for (int c = 0; c < 128; c++) {
+            float acc = 0.0f;
+            for (int k = 0; k < 32; k++) acc += w8_A64[i * 64 + k] * w8_B32[k * 128 + c];
+            w8_Y_ref[i * 128 + c] = acc;
+            float e = fabsf(w8_Y_hvx[i * 128 + c] - acc);
+            if (e > e_tri0) e_tri0 = e;
+        }
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_gdn_gemm_8x64_tri64_f32_v81(w8_B32,      w8_A64, w8_Y_hvx,      512u, 32u | 0x80000000u);
+        q4_hvx_gdn_gemm_8x64_tri64_f32_v81(w8_B32 + 64, w8_A64, w8_Y_hvx + 64, 512u, 32u | 0x80000000u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_tri_qf32 = c1 - c0;
+        for (int i = 0; i < 8; i++) for (int c = 0; c < 128; c++) {
+            float acc = w8_Y_ref[i * 128 + c];
+            for (int k = 0; k < 32; k++) acc += w8_A64[i * 64 + k] * w8_B32[k * 128 + c];
+            float e = fabsf(w8_Y_hvx[i * 128 + c] - acc);
+            if (e > e_tri1) e_tri1 = e;
+        }
+        /* 5c: rank8_update */
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_gdn_rank8_update_f32_v81(w8_S,      w8_X, w8_V,      0.875f);
+        q4_hvx_gdn_rank8_update_f32_v81(w8_S + 64, w8_X, w8_V + 64, 0.875f);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_r8_qf32 = c1 - c0;
+        float e_r8 = 0.0f;
+        for (int r = 0; r < 128; r++) for (int c = 0; c < 128; c++) {
+            float s = w8_S_ref[r * 128 + c] * 0.875f;
+            for (int j = 0; j < 8; j++) s += w8_X[j * 128 + r] * w8_V[j * 128 + c];
+            float e = fabsf(w8_S[r * 128 + c] - s);
+            if (e > e_r8) e_r8 = e;
+        }
+        if (!(e_g8 < 1e-4f) || !(e_tri0 < 1e-4f) || !(e_tri1 < 1e-4f) || !(e_r8 < 1e-4f)) {
+            printf("FAIL Wave8 bt32_hvx qf32 errs: g8=%.3e tri0=%.3e tri1=%.3e r8=%.3e\n",
+                   (double)e_g8, (double)e_tri0, (double)e_tri1, (double)e_r8);
+            fails++;
+        }
+        printf("[AB] Arm25a Wave8 (1T sim): fill_i8_bias(32g) old=%llu new=%llu (%.2fx) | W6_scat old=%llu new=%llu (%.2fx) | W4_scat old=%llu new=%llu (%.2fx) | k256 4x1=%llu k2=%llu k4=%llu (%.2fx) | bt32_qf32 g8=%llu tri32=%llu r8=%llu (errs=%.1e/%.1e/%.1e/%.1e)\n",
+               cyc_bias_old, cyc_bias_new, (double)cyc_bias_old / (double)(cyc_bias_new ? cyc_bias_new : 1ULL),
+               cyc_w6_old, cyc_w6_new, (double)cyc_w6_old / (double)(cyc_w6_new ? cyc_w6_new : 1ULL),
+               cyc_w4_old, cyc_w4_new, (double)cyc_w4_old / (double)(cyc_w4_new ? cyc_w4_new : 1ULL),
+               cyc_k256_4x1, cyc_k256_k2, cyc_k256_k4, (double)cyc_k256_4x1 / (double)(cyc_k256_k4 ? cyc_k256_k4 : 1ULL),
+               cyc_g8_qf32, cyc_tri_qf32, cyc_r8_qf32,
+               (double)e_g8, (double)e_tri0, (double)e_tri1, (double)e_r8);
+    }
+
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
            fails, (long)g_i8, (long)g_u8, got_f16, got_bf, g_f32, (long)g_w1, got_ssq, (unsigned long)cs);
     return fails ? 1 : 0;

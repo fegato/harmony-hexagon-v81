@@ -145,8 +145,8 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
 
     int rc = q4_qsa_layer_forward(ctx, L, ctx->buf_mixed, 1u, pos, pos_3d_1tok,
                                   inner_flags, ctx->buf_out, NULL);
-    if (rc != Q4_OK) { free(r_m); return rc; }
-    q4_hc_write(r_m, ctx->buf_out, inj, 1u, use_ref);
+    if (rc != Q4_OK) { free(mtp_arena); return rc; }
+    q4_hc_write_ctx(ctx, r_m, ctx->buf_out, inj, 1u, use_ref);
 
     q4_hc_read(ctx, r_m, 1u,
                &ctx->layer_t[L][Q4_TID_HC_FFN_NORM],
@@ -157,8 +157,8 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
                inner_flags, ctx->buf_mixed, inj);
 
     rc = q4_moe_layer_forward(ctx, L, ctx->buf_mixed, 1u, inner_flags, ctx->buf_out, NULL);
-    if (rc != Q4_OK) { free(r_m); return rc; }
-    q4_hc_write(r_m, ctx->buf_out, inj, 1u, use_ref);
+    if (rc != Q4_OK) { free(mtp_arena); return rc; }
+    q4_hc_write_ctx(ctx, r_m, ctx->buf_out, inj, 1u, use_ref);
 
     memcpy(ctx->buf_r_mtp, r_m, 8192u * sizeof(float));
     if (R_out) memcpy(R_out, r_m, 8192u * sizeof(float));
@@ -175,7 +175,7 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
                    inner_flags, xh, NULL);
         if (logits_out) {
             rc = q4_engine_lm_head(ctx, xh, 1u, inner_flags, logits_out, NULL, NULL, NULL, NULL);
-            if (rc != Q4_OK) { free(r_m); return rc; }
+            if (rc != Q4_OK) { free(mtp_arena); return rc; }
         }
     }
 
@@ -192,6 +192,179 @@ int q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *e
                             R_out, x_head_out, logits_out, prof);
 }
 
+/* Wave-8 P0-1: Batched K<=64 MTP (blk.40) catchup — 161.3 GB -> 10.3 GB DDR (14-20x)! */
+static int sp_mtp_catchup_batch(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd,
+                                const float *R_seq, const uint32_t *toks,
+                                const float *embs, int emb_bf16, int emb_f16,
+                                const int32_t *pos_3d, q4_prof_t *prof) {
+    const uint32_t K = cmd->batch_k;
+    const uint32_t L = Q4_MTP_LAYER_ID;
+    const q4_tensor_view_t *w_enorm = &ctx->layer_t[L][Q4_TID_NEXTN_ENORM];
+    const q4_tensor_view_t *w_hnorm = &ctx->layer_t[L][Q4_TID_NEXTN_HNORM];
+    const q4_tensor_view_t *w_eh    = &ctx->layer_t[L][Q4_TID_NEXTN_EH_PROJ];
+    const q4_tensor_view_t *w_ehe   = &ctx->layer_t[L][Q4_TID_NEXTN_EH_PROJ_E];
+    const q4_tensor_view_t *w_ehh   = &ctx->layer_t[L][Q4_TID_NEXTN_EH_PROJ_H];
+    if (!w_enorm->data || !w_hnorm->data || (!w_eh->data && (!w_ehe->data || !w_ehh->data))) {
+        return Q4_ERR_NOT_INIT;
+    }
+
+    const uint64_t c0 = q4_read_pcycles();
+    const uint32_t step_flags  = cmd->flags;
+    const uint32_t inner_flags = step_flags & ~Q4_STEP_FLAG_VERIFY_NOMUT;
+    const float    eps     = ctx->rm_hdr ? ctx->rm_hdr->rms_norm_eps : 1e-6f;
+    const int      use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
+    const int      p1_e    = ((w_enorm->flags & Q4_TFLAG_NORM_PLUS_ONE) ||
+                              (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_NORM_PLUS_ONE))) ? 1 : 0;
+    const int      p1_h    = ((w_hnorm->flags & Q4_TFLAG_NORM_PLUS_ONE) ||
+                              (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_NORM_PLUS_ONE))) ? 1 : 0;
+    const int      per_str = ((step_flags & Q4_STEP_FLAG_MTP_HNORM_STREAM) ||
+                              (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_MTP_HNORM_PER_STR))) ? 1 : 0;
+
+    uint32_t max_cb = (ctx->max_batch_k > 0u && ctx->max_batch_k <= Q4_MAX_BATCH_K)
+                    ? ctx->max_batch_k : Q4_MAX_BATCH_K;
+    if (max_cb > K) max_cb = K;
+
+    const int reuse_hn = (ctx->buf_hn && max_cb <= ctx->max_batch_k) ? 1 : 0;
+    const size_t n_rm_el  = (size_t)max_cb * 8192u;
+    const size_t n_hn_el  = reuse_hn ? 0u : ((size_t)max_cb * 8192u);
+    const size_t n_en_el  = (size_t)max_cb * 2048u;
+    const size_t n_e2_el  = (size_t)max_cb * 2048u;
+    const size_t n_inj_el = ((size_t)max_cb * 4u + 31u) & ~(size_t)31u;
+    const size_t n_er_el  = 2048u;
+    float *arena = (float *)sp_alloc128((n_rm_el + n_hn_el + n_en_el + n_e2_el + n_inj_el + n_er_el) * sizeof(float));
+    if (!arena) return Q4_ERR_INTERNAL;
+    float *r_m     = arena;
+    float *h_norm  = reuse_hn ? ctx->buf_hn : (r_m + n_rm_el);
+    float *e_norm  = (reuse_hn ? (r_m + n_rm_el) : (h_norm + n_hn_el));
+    float *e2      = e_norm + n_en_el;
+    float *inj_buf = e2 + n_e2_el;
+    float *emb_row = inj_buf + n_inj_el;
+
+    const float *enw = (w_enorm->qtype == Q4_QT_F32) ? (const float *)w_enorm->data : NULL;
+    const float *hnw = (w_hnorm->qtype == Q4_QT_F32) ? (const float *)w_hnorm->data : NULL;
+    float *enw_tmp = NULL, *hnw_tmp = NULL;
+    if (!enw) {
+        enw_tmp = (float *)malloc(2048u * sizeof(float));
+        if (!enw_tmp) { free(arena); return Q4_ERR_INTERNAL; }
+        q4_tensor_load_f32(w_enorm, enw_tmp, 2048u);
+        enw = enw_tmp;
+    }
+    if (!hnw) {
+        hnw_tmp = (float *)malloc(8192u * sizeof(float));
+        if (!hnw_tmp) { free(enw_tmp); free(arena); return Q4_ERR_INTERNAL; }
+        q4_tensor_load_f32(w_hnorm, hnw_tmp, 8192u);
+        hnw = hnw_tmp;
+    }
+
+    int rc = Q4_OK;
+    for (uint32_t t0 = 0u; t0 < K; ) {
+        const uint32_t cb = (K - t0 > max_cb) ? max_cb : (K - t0);
+
+        /* 1. Norm embedding & trunk hidden streams for chunk [t0 .. t0+cb) */
+        for (uint32_t t = 0u; t < cb; t++) {
+            const uint32_t tg = t0 + t;
+            const float *et = NULL;
+            if (embs) {
+                if (emb_f16) {
+                    const uint16_t *h16 = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)tg * 2048u;
+                    for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_f16_to_f32_bits(h16[d]);
+                    et = emb_row;
+                } else if (emb_bf16) {
+                    const uint16_t *b = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)tg * 2048u;
+                    for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_bf16_to_f32_bits(b[d]);
+                    et = emb_row;
+                } else {
+                    et = embs + (size_t)tg * 2048u;
+                }
+            } else if (toks) {
+                rc = sp_load_embd_row(ctx, toks[tg], emb_row);
+                if (rc != Q4_OK) break;
+                et = emb_row;
+            } else {
+                rc = Q4_ERR_INVALID_ARG;
+                break;
+            }
+            q4_rms_norm_f32(e_norm + (size_t)t * 2048u, et, enw, 2048u, eps, p1_e, use_ref);
+            const float *rt_in = R_seq + (size_t)tg * 8192u;
+            float *ht_out = h_norm + (size_t)t * 8192u;
+            if (per_str) {
+                q4_grouped_rms_norm_f32(ht_out, rt_in, hnw, 4u, 2048u, eps, p1_h, use_ref);
+            } else {
+                q4_rms_norm_f32(ht_out, rt_in, hnw, 8192u, eps, p1_h, use_ref);
+            }
+        }
+        if (rc != Q4_OK) break;
+
+        /* 2. Batched eh_proj (e_norm [cb,2048] + h_norm [4*cb,2048] in <=max_cb strips) */
+        if (w_ehe->data && w_ehh->data) {
+            q4_linear_f32(ctx, w_ehe, e_norm, cb, 0u, 2048u, step_flags, e2, 2048u);
+            for (uint32_t s = 0u; s < 4u * cb; ) {
+                const uint32_t sc = (4u * cb - s > max_cb) ? max_cb : (4u * cb - s);
+                q4_linear_f32(ctx, w_ehh, h_norm + (size_t)s * 2048u, sc, 0u, 2048u,
+                              step_flags, r_m + (size_t)s * 2048u, 2048u);
+                s += sc;
+            }
+        } else {
+            q4_linear_col_slice_f32(ctx, w_eh, e_norm, cb, 0u, 2048u, step_flags, e2, 0);
+            for (uint32_t s = 0u; s < 4u * cb; ) {
+                const uint32_t sc = (4u * cb - s > max_cb) ? max_cb : (4u * cb - s);
+                q4_linear_col_slice_f32(ctx, w_eh, h_norm + (size_t)s * 2048u, sc, 2048u, 2048u,
+                                        step_flags, r_m + (size_t)s * 2048u, 0);
+                s += sc;
+            }
+        }
+        for (uint32_t t = 0u; t < cb; t++) {
+            const float *e2t = e2 + (size_t)t * 2048u;
+            for (uint32_t c = 0u; c < 4u; c++) {
+                float *rc_p = r_m + ((size_t)t * 4u + c) * 2048u;
+#ifdef __hexagon__
+                if (!use_ref) { q4_hvx_vec_add_f32_v81(rc_p, rc_p, e2t, 2048u); continue; }
+#endif
+                for (uint32_t d = 0u; d < 2048u; d++) rc_p[d] += e2t[d];
+            }
+        }
+
+        /* 3. Batched blk.40 QSA + MoE (reuses full batch_k<=64 HMX + FITQ k4 paths!) */
+        q4_hc_read(ctx, r_m, cb,
+                   &ctx->layer_t[L][Q4_TID_HC_ATTN_NORM],
+                   &ctx->layer_t[L][Q4_TID_HC_ATTN_DOWN_INJECT],
+                   &ctx->layer_t[L][Q4_TID_HC_ATTN_DOWN],
+                   &ctx->layer_t[L][Q4_TID_HC_ATTN_INJECT],
+                   &ctx->layer_t[L][Q4_TID_HC_ATTN_UP],
+                   inner_flags, ctx->buf_mixed, inj_buf);
+
+        rc = q4_qsa_layer_forward(ctx, L, ctx->buf_mixed, cb, cmd->pos_start + t0,
+                                  pos_3d ? (pos_3d + (size_t)t0 * 3u) : NULL,
+                                  inner_flags, ctx->buf_out, NULL);
+        if (rc != Q4_OK) break;
+        q4_hc_write_ctx(ctx, r_m, ctx->buf_out, inj_buf, cb, use_ref);
+
+        q4_hc_read(ctx, r_m, cb,
+                   &ctx->layer_t[L][Q4_TID_HC_FFN_NORM],
+                   &ctx->layer_t[L][Q4_TID_HC_FFN_DOWN_INJECT],
+                   &ctx->layer_t[L][Q4_TID_HC_FFN_DOWN],
+                   &ctx->layer_t[L][Q4_TID_HC_FFN_INJECT],
+                   &ctx->layer_t[L][Q4_TID_HC_FFN_UP],
+                   inner_flags, ctx->buf_mixed, inj_buf);
+
+        rc = q4_moe_layer_forward(ctx, L, ctx->buf_mixed, cb, inner_flags, ctx->buf_out, NULL);
+        if (rc != Q4_OK) break;
+        q4_hc_write_ctx(ctx, r_m, ctx->buf_out, inj_buf, cb, use_ref);
+
+        ctx->state->mtp_seq_len = cmd->pos_start + t0 + cb;
+        if (t0 + cb == K) {
+            memcpy(ctx->buf_r_mtp, r_m + (size_t)(cb - 1u) * 8192u, 8192u * sizeof(float));
+        }
+        t0 += cb;
+    }
+
+    free(enw_tmp);
+    free(hnw_tmp);
+    free(arena);
+    if (prof) prof->mtp_pcycles += q4_read_pcycles() - c0;
+    return rc;
+}
+
 int q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {
     if (!ctx || !ctx->ready || !cmd) return Q4_ERR_NOT_INIT;
     const uint32_t K = cmd->batch_k;
@@ -201,8 +374,6 @@ int q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl
                        : (const float *)(uintptr_t)ctx->state->r_trunk_save_vaddr;
     if (!R_seq) return Q4_ERR_INVALID_ARG;
 
-    float *emb_row = (float *)malloc(Q4_HIDDEN_SIZE * sizeof(float));
-    if (!emb_row) return Q4_ERR_INTERNAL;
     const uint32_t *toks = cmd->tokens_vaddr ? (const uint32_t *)(uintptr_t)cmd->tokens_vaddr : NULL;
     const uint32_t emb_mask = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE;
     const float    *embs = ((cmd->flags & emb_mask) && cmd->embd_in_vaddr)
@@ -214,35 +385,38 @@ int q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl
                              cmd->pos_3d_vaddr)
                           ? (const int32_t *)(uintptr_t)cmd->pos_3d_vaddr : NULL;
 
-    for (uint32_t t = 0u; t < K; t++) {
-        const float *et = NULL;
-        if (embs) {
-            if (emb_f16) {
-                const uint16_t *h16 = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)t * 2048u;
-                for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_f16_to_f32_bits(h16[d]);
-                et = emb_row;
-            } else if (emb_bf16) {
-                const uint16_t *b = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)t * 2048u;
-                for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_bf16_to_f32_bits(b[d]);
-                et = emb_row;
-            } else {
-                et = embs + (size_t)t * 2048u;
-            }
-        } else if (toks) {
-            int rc = sp_load_embd_row(ctx, toks[t], emb_row);
-            if (rc != Q4_OK) { free(emb_row); return rc; }
+    if (K > 1u) {
+        return sp_mtp_catchup_batch(ctx, cmd, R_seq, toks, embs, emb_bf16, emb_f16,
+                                    pos_3d, cpl ? &cpl->prof : NULL);
+    }
+
+    float *emb_row = (float *)malloc(Q4_HIDDEN_SIZE * sizeof(float));
+    if (!emb_row) return Q4_ERR_INTERNAL;
+    const float *et = NULL;
+    if (embs) {
+        if (emb_f16) {
+            const uint16_t *h16 = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
+            for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_f16_to_f32_bits(h16[d]);
+            et = emb_row;
+        } else if (emb_bf16) {
+            const uint16_t *b = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
+            for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_bf16_to_f32_bits(b[d]);
             et = emb_row;
         } else {
-            free(emb_row);
-            return Q4_ERR_INVALID_ARG;
+            et = embs;
         }
-        int rc = sp_mtp_step_impl(ctx, R_seq + (size_t)t * 8192u, et,
-                                  cmd->pos_start + t, pos_3d ? (pos_3d + (size_t)t * 3u) : NULL,
-                                  cmd->flags, NULL, NULL, NULL, cpl ? &cpl->prof : NULL);
+    } else if (toks) {
+        int rc = sp_load_embd_row(ctx, toks[0], emb_row);
         if (rc != Q4_OK) { free(emb_row); return rc; }
+        et = emb_row;
+    } else {
+        free(emb_row);
+        return Q4_ERR_INVALID_ARG;
     }
+    int rc = sp_mtp_step_impl(ctx, R_seq, et, cmd->pos_start, pos_3d,
+                              cmd->flags, NULL, NULL, NULL, cpl ? &cpl->prof : NULL);
     free(emb_row);
-    return Q4_OK;
+    return rc;
 }
 
 int q4_spec_mtp_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {

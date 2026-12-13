@@ -700,6 +700,8 @@ typedef struct q4_engine_ctx_s {
     size_t                  buf_moe_y_slots_bytes;
     void                   *buf_fitq_pipe_ws;      /* reusable FITQ layer sub-megakernel DDR ws   */
     size_t                  buf_fitq_pipe_ws_bytes;
+    float                  *buf_gdn_wy_scalar;     /* Wave-8: persistent L1D/L2 DDR scalar WY ws  */
+    size_t                  buf_gdn_wy_scalar_bytes;
     float                  *buf_df_arena;          /* Arm 21b: reusable DFlash2 block workspace   */
     size_t                  buf_df_arena_floats;
     void                   *buf_shortlist_ws;      /* Arm 21b: reusable W1 shortlist batch ws     */
@@ -885,6 +887,8 @@ void q4_extract_topk_batch(q4_engine_ctx_t *ctx, const float *rows,
                            float *top16_vals_out, int use_ref);
 void q4_hc_write(float *R, const float *block_out, const float *inj, uint32_t batch_k,
                  int use_ref);
+void q4_hc_write_ctx(q4_engine_ctx_t *ctx, float *R, const float *block_out,
+                     const float *inj, uint32_t batch_k, int use_ref);
 int  q4_tensor_load_f32(const q4_tensor_view_t *tv, float *dst, uint32_t max_elems);
 void q4_dbg_emit(q4_engine_ctx_t *ctx, uint32_t point, uint32_t layer_id,
                  const char *name, const void *data, size_t bytes);
@@ -1119,6 +1123,27 @@ void     q4_hvx_gemv_t32_q8_k256_32rows_v81(const int8_t *tile_q0_128b,
                                             const float *xd_4,
                                             float inv_sh,
                                             float *out_32f);
+void     q4_hvx_gemv_t32_q8_k256_32rows_k2_v81(const int8_t *tile_q0_128b,
+                                               const uint16_t *tile_sr0_128b,
+                                               const int8_t *xq_2x256_128b,
+                                               const float *xd_2x4,
+                                               float inv_sh,
+                                               float *out_2x32,
+                                               uint32_t out_stride_bytes);
+void     q4_hvx_gemv_t32_q8_k256_32rows_k4_v81(const int8_t *tile_q0_128b,
+                                               const uint16_t *tile_sr0_128b,
+                                               const int8_t *xq_4x256_128b,
+                                               const float *xd_4x4,
+                                               float inv_sh,
+                                               float *out_4x32,
+                                               uint32_t out_stride_bytes);
+void     q4_hvx_unpack_scatter_w6_s8_32x512_v81(int8_t *w_blk_8x2048_128b,
+                                                const uint8_t *src_lo_base,
+                                                const uint8_t *src_hi_base,
+                                                uint32_t k_cols);
+void     q4_hvx_unpack_scatter_w4_s8_32x256_v81(int8_t *w_blk_4x2048_128b,
+                                                const uint8_t *src_base,
+                                                uint32_t k_cols);
 float    q4_hvx_dot_f16_f32_v81(const uint16_t *wh_128b, const float *xf_128b,
                                 uint32_t k_mult64);
 void     q4_hvx_dot_t32_w4_2048_4rows_v81(const uint8_t *qr0_128b, uint32_t row_stride_bytes,
@@ -1273,6 +1298,13 @@ void     q4_hmx_epilogue_rowpair_bias_f32_v81(const uint16_t *out_rp_left,
 void     q4_hmx_fill_i8_bias_v81(uint32_t *dst_256b, const int32_t *sum_w,
                                  const uint32_t *l1_w, float *sc_eff_32,
                                  const uint32_t *h32_or_null, uint32_t inv_sh_bits);
+void     q4_hvx_sr_transpose_32x4_u16_to_u32_v81(uint32_t *dst_4x32_128b,
+                                                 const uint8_t *src_256b_128b);
+void     q4_hvx_sr_transpose_32x8_u16_to_u32_v81(uint32_t *dst_8x32_128b,
+                                                 const uint8_t *src_512b_128b);
+void     q4_hvx_sr_transpose_32x32_u16_to_u32_v81(uint32_t *dst_32x32_128b,
+                                                  const uint8_t *src_32x64b,
+                                                  uint32_t row_stride_bytes);
 void     q4_hmx_quant_act_i8_row_v81(const float *src_f32, uint32_t ng,
                                      uint16_t *dst_u16, float *sx_out);
 void     q4_hmx_gemm_32xK_dual_w8a16_v81(const void *act_vtcm, const void *wgt_vtcm,
@@ -1375,6 +1407,9 @@ void     q4_hvx_quant_q8_g512_pack_v81(const float *x, uint32_t k_mult512,
 void     q4_hvx_hc_write4_f32_v81(float *R_4xD, const float *bo_D,
                                   float g0, float g1, float g2, float g3,
                                   uint32_t d_elems);
+void     q4_hvx_hc_write4_strided_f32_v81(float *R_4xS, const float *bo_D,
+                                          float g0, float g1, float g2, float g3,
+                                          uint32_t d_elems, uint32_t stream_stride_bytes);
 void     q4_hvx_qsa_gqa8_online_step_f32_v81(const float *q_8x256_128b,
                                              const float *k_256_128b,
                                              const float *v_256_128b,

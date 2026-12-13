@@ -36,7 +36,7 @@ Canonical specification for [`https://huggingface.co/MidhatN/Qwen4-35B-A3B-Hexag
 | `engine_repo_url` | `string` | No (metadata) | `"https://github.com/midhatn/harmony-hexagon-v81"`. |
 | `android_repo_url` | `string` | No (metadata) | `"https://github.com/midhatn/harmony-android"`. |
 | `base_model` | `string` | No (metadata) | `"Qwen/Qwen4-35B-A3B"`. |
-| `release_tag` | `string` | No (metadata) | Release identifier (e.g., `"v4.1-arm23"`). |
+| `release_tag` | `string` | No (metadata) | Release identifier (e.g., `"v4.2-arm24a"`). |
 | `generated_utc` | `string` | No (metadata) | ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`). |
 | `license` | `string` | No (metadata) | `"apache-2.0"`. |
 
@@ -55,8 +55,8 @@ Every object inside `files[]` is parsed field-for-field by `ModelCatalog.parseMa
 | `size_bytes` | `sizeBytes: Long` | `integer` | Exact byte size on disk (`>= 1`); drives UIDT (`>= 1 GiB`) scheduling & F2FS free-space preflight. |
 | `sha256` | `sha256: String` | `string` | Exact 64-character lowercase hex SHA-256 digest verified post-download by `ResumableHttpDownloader.computeSha256()`. |
 | `description` | `description: String` | `string` | Concise 1-line description shown below the artifact title. |
-| `required` | `required: Boolean` | `boolean` | `true` for primary `"trunk"`, `"tokenizer"`, and default `"engram_q4"` (`10.57 GB`); `false` for optional companions & `engram_q4e2` (`21.14 GB` INT8). |
-| `recommended` | `recommended: Boolean` | `boolean` | `true` for `"trunk"`, `"tokenizer"`, `"engram_q4"`, `"dflash2"`, `"vision"` (`~21 GB` total default download); `false` for optional `21.14 GB` INT8 Engram. |
+| `required` | `required: Boolean` | `boolean` | `true` for primary `"trunk"` and `"tokenizer"`; `false` for selectable Engram tiers (`engram_q4` / `engram_q4e2`) and optional companions (`1:1` with `ModelCatalog.kt`). |
+| `recommended` | `recommended: Boolean` | `boolean` | `true` for `"trunk"`, `"tokenizer"`, `"engram_q4"` (`10.57 GB` Compact Default), `"dflash2"`, `"vision"` (`~21 GB` total default download); `false` for optional `21.14 GB` INT8 Max-Intelligence Engram. |
 | `mirrors` | `mirrors: List<String>` | `Array<string>` | Optional list of allowlisted HTTPS fallback mirror URLs (e.g., official GitHub release assets verifying the exact same `sha256`); empty `[]` when HF-only. |
 | `min_ram_mib` | *(metadata)* | `integer` | Optional recommended device RAM/headroom hint in MiB. |
 | `format` | *(metadata)* | `string` | Optional wire format tag (`"Q4RM_FITQ_V4"`, `"Q4E2_PAGE4K_Q4_LLOYD"`, `"Q4E2_PAGE4K_I8"`, `"Q4DF_HVX_W4Q8"`). |
@@ -70,10 +70,10 @@ Every object inside `files[]` is parsed field-for-field by `ModelCatalog.parseMa
 | :--- | :--- | :--- | :--- |
 | `trunk` | `.q4rm` | `V4_fitq_10g_base.q4rm` | **Required** + Recommended |
 | `tokenizer` | `.q4t` | `tokenizer.q4t` | **Required** + Recommended |
-| `engram` (Default Q4) | `.q4e2` | `engram_page4k_q4.q4e2` (`10.57 GB`) | **Required** + Recommended (`EngramChoice.Q4_FAST`) |
+| `engram` (Default Q4) | `.q4e2` | `engram_page4k_q4.q4e2` (`10.57 GB`) | Recommended Default (`required: false, recommended: true`, `EngramChoice.Q4_FAST`) |
 | `dflash2` | `.q4d` | `dflash2_oceanz_hvx_w4q8.q4d` | Optional + Recommended |
 | `vision` | `.q4v` | `qwen4_vision_q8.q4v` | Optional + Recommended |
-| `engram` (Max INT8) | `.q4e2`, `.q4e` | `engram_page4k_i8.q4e2` (`21.14 GB`) | Optional (`EngramChoice.I8_MAX`) |
+| `engram` (Max INT8) | `.q4e2`, `.q4e` | `engram_page4k_i8.q4e2` (`21.14 GB`) | Optional Max Intelligence (`required: false, recommended: false`, `EngramChoice.I8_MAX`) |
 | `profile` | `.q4p` | `expert_profile_40x256.q4p` | Optional |
 
 > **Android Onboarding Resolution (`ModelCatalog.resolveOnboardingBundle`):**
@@ -91,7 +91,7 @@ Every object inside `files[]` is parsed field-for-field by `ModelCatalog.parseMa
   "engine_repo_url": "https://github.com/midhatn/harmony-hexagon-v81",
   "android_repo_url": "https://github.com/midhatn/harmony-android",
   "base_model": "Qwen/Qwen4-35B-A3B",
-  "release_tag": "v4.1-arm23",
+  "release_tag": "v4.2-arm24a",
   "generated_utc": "2026-12-13T00:00:00Z",
   "license": "apache-2.0",
   "files": [
@@ -112,13 +112,13 @@ Every object inside `files[]` is parsed field-for-field by `ModelCatalog.parseMa
     },
     {
       "id": "engram_q4",
-      "name": "Engram Page-4K Q4 Lloyd (10.57 GB • Recommended)",
+      "name": "Engram Q4 Lloyd-4 — Compact / Fast Download (10.57 GB • Default)",
       "filename": "engram_page4k_q4.q4e2",
       "role": "engram",
       "size_bytes": 10570530816,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "description": "Compact 0-RAM UFS 4.1 O_DIRECT Engram (10.57 GB, 62 rows/4K page, 1.87x denser RAM cache).",
-      "required": true,
+      "description": "Compact 0-RAM UFS 4.1 O_DIRECT Engram (~21 GB bundle): 95.5% Top-1, 0.015 Macro KL, 1.87x denser 906K-row RAM cache.",
+      "required": false,
       "recommended": true,
       "mirrors": [],
       "min_ram_mib": 64,

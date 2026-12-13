@@ -1446,6 +1446,208 @@ q4_hmx_fill_i8_bias_v81:
 }
     .size q4_hmx_fill_i8_bias_v81, .-q4_hmx_fill_i8_bias_v81
 
+
+/* ---------------------------------------------------------------------------
+ * Wave-8 P0-2: Pure-HVX TILE32 FP16 scale-table transposers (u16 -> u32).
+ * Eliminates 420M scalar rd_u16_m scale gathers across hc, gdn, and qsa!
+ * 0 B stack frame, 0 spills, 0 calls, 0 scalar memory loads!
+ * --------------------------------------------------------------------------- */
+
+/* void q4_hvx_sr_transpose_32x4_u16_to_u32_v81(uint32_t *dst_4x32_128b [r0],
+ *                                              const uint8_t *src_256b [r1]); */
+    .p2align 5
+    .globl q4_hvx_sr_transpose_32x4_u16_to_u32_v81
+    .type  q4_hvx_sr_transpose_32x4_u16_to_u32_v81, @function
+q4_hvx_sr_transpose_32x4_u16_to_u32_v81:
+{
+    v0 = vmemu(r1+#0)
+    r2 = #-2
+}
+{
+    v1 = vmemu(r1+#1)
+}
+{
+    v3:2 = vdeal(v1, v0, r2)       /* v2={g0,g2}, v3={g1,g3} across rows 0..31 */
+}
+{
+    v5:4.uw = vzxt(v2.uh)          /* v4=g0[0..31], v5=g2[0..31] */
+}
+{
+    v7:6.uw = vzxt(v3.uh)          /* v6=g1[0..31], v7=g3[0..31] */
+    vmem(r0+#0) = v4
+}
+{
+    vmem(r0+#1) = v6
+}
+{
+    vmem(r0+#2) = v5
+}
+{
+    vmem(r0+#3) = v7
+    jumpr r31
+}
+    .size q4_hvx_sr_transpose_32x4_u16_to_u32_v81, .-q4_hvx_sr_transpose_32x4_u16_to_u32_v81
+
+
+/* void q4_hvx_sr_transpose_32x8_u16_to_u32_v81(uint32_t *dst_8x32_128b [r0],
+ *                                              const uint8_t *src_512b [r1]); */
+    .p2align 5
+    .globl q4_hvx_sr_transpose_32x8_u16_to_u32_v81
+    .type  q4_hvx_sr_transpose_32x8_u16_to_u32_v81, @function
+q4_hvx_sr_transpose_32x8_u16_to_u32_v81:
+{
+    v0 = vmemu(r1+#0)
+    r2 = #-2
+}
+{ v1 = vmemu(r1+#1) }
+{ v2 = vmemu(r1+#2) }
+{ v3 = vmemu(r1+#3) }
+{ v5:4   = vdeal(v1, v0, r2) }
+{ v7:6   = vdeal(v3, v2, r2) }
+{ v9:8   = vdeal(v6, v4, r2) }     /* v8={g0,g4}, v9={g2,g6} */
+{ v11:10 = vdeal(v7, v5, r2) }     /* v10={g1,g5}, v11={g3,g7} */
+{ v13:12.uw = vzxt(v8.uh) }        /* v12=g0, v13=g4 */
+{ v15:14.uw = vzxt(v9.uh);  vmem(r0+#0) = v12 }
+{ v17:16.uw = vzxt(v10.uh); vmem(r0+#4) = v13 }
+{ v19:18.uw = vzxt(v11.uh); vmem(r0+#2) = v14 }
+{ vmem(r0+#6) = v15 }
+{ vmem(r0+#1) = v16 }
+{ vmem(r0+#5) = v17 }
+{ vmem(r0+#3) = v18 }
+{ vmem(r0+#7) = v19; jumpr r31 }
+    .size q4_hvx_sr_transpose_32x8_u16_to_u32_v81, .-q4_hvx_sr_transpose_32x8_u16_to_u32_v81
+
+
+/* Helper macro: finish Stage 2..5 on 8 vectors (v0..v7 or v8..v15) of 4-row x 16-col u16
+ * and store 16 output u32 vectors at dst + (col_par + 2*k) * 128! (r3 = #-2). */
+.macro Q4_SR32_EMIT16 b0, b1, b2, b3, b4, b5, b6, b7, par
+{ v17:16 = vdeal(\b1, \b0, r3) }
+{ v19:18 = vdeal(\b3, \b2, r3) }
+{ v21:20 = vdeal(\b5, \b4, r3) }
+{ v23:22 = vdeal(\b7, \b6, r3) }
+{ v25:24 = vdeal(v18, v16, r3) }   /* 0%8, 4%8 */
+{ v27:26 = vdeal(v22, v20, r3) }
+{ v29:28 = vdeal(v19, v17, r3) }   /* 2%8, 6%8 */
+{ v31:30 = vdeal(v23, v21, r3) }
+{ v17:16 = vdeal(v26, v24, r3) }   /* v16={0,16}, v17={8,24} */
+{ v19:18 = vdeal(v27, v25, r3) }   /* v18={4,20}, v19={12,28} */
+{ v21:20 = vdeal(v30, v28, r3) }   /* v20={2,18}, v21={10,26} */
+{ v23:22 = vdeal(v31, v29, r3) }   /* v22={6,22}, v23={14,30} */
+{ v25:24.uw = vzxt(v16.uh) }
+{ v27:26.uw = vzxt(v17.uh); vmem(r0+#(0 + \par))  = v24 }
+{ v29:28.uw = vzxt(v18.uh); vmem(r5+#(0 + \par))  = v25 }
+{ v31:30.uw = vzxt(v19.uh); vmem(r4+#(0 + \par))  = v26 }
+{ vmem(r6+#(0 + \par)) = v27 }
+{ vmem(r0+#(4 + \par)) = v28 }
+{ vmem(r5+#(4 + \par)) = v29 }
+{ vmem(r4+#(4 + \par)) = v30 }
+{ vmem(r6+#(4 + \par)) = v31 }
+{ v25:24.uw = vzxt(v20.uh) }
+{ v27:26.uw = vzxt(v21.uh); vmem(r0+#(2 + \par))  = v24 }
+{ v29:28.uw = vzxt(v22.uh); vmem(r5+#(2 + \par))  = v25 }
+{ v31:30.uw = vzxt(v23.uh); vmem(r4+#(2 + \par))  = v26 }
+{ vmem(r6+#(2 + \par)) = v27 }
+{ vmem(r0+#(6 + \par)) = v28 }
+{ vmem(r5+#(6 + \par)) = v29 }
+{ vmem(r4+#(6 + \par)) = v30 }
+{ vmem(r6+#(6 + \par)) = v31 }
+.endm
+
+/* Load one 4-row strided pair (rows 4k..4k+3) into veven (g%2==0) and vodd (g%2==1).
+ * r1=src cursor, r2=row_stride (>=128), r7=#-64, r3=#-2, q0=all-ones if take_hi_64b else all-zeros. */
+.macro Q4_SR32_STRIDE_PAIR veven, vodd
+{ v16 = vmemu(r1+#0); r1 = add(r1, r2) }
+{ v17 = vmemu(r1+#0); r1 = add(r1, r2) }
+{ v18 = vmemu(r1+#0); r1 = add(r1, r2) }
+{ v19 = vmemu(r1+#0); r1 = add(r1, r2) }
+{ v21:20 = vdeal(v17, v16, r7) }
+{ v23:22 = vdeal(v19, v18, r7); v20 = vmux(q0, v21, v20) }
+{ v22 = vmux(q0, v23, v22) }
+{ v25:24 = vdeal(v22, v20, r3) }
+{ \veven = v24; \vodd = v25 }
+.endm
+
+/* void q4_hvx_sr_transpose_32x32_u16_to_u32_v81(uint32_t *dst_32x32_128b [r0],
+ *                                               const uint8_t *src_32x64b [r1],
+ *                                               uint32_t row_stride_bytes [r2]);
+ *   If row_stride_bytes == 64: fast contiguous 16-vec load (K=2048).
+ *   If row_stride_bytes >= 128: strided 128B row load; bit 0 = select high 64B half
+ *   (K=4096/8192/12288, ZERO out-of-bounds reads!). */
+    .p2align 5
+    .globl q4_hvx_sr_transpose_32x32_u16_to_u32_v81
+    .type  q4_hvx_sr_transpose_32x32_u16_to_u32_v81, @function
+q4_hvx_sr_transpose_32x32_u16_to_u32_v81:
+{
+    r3 = #-2
+    r4 = add(r0, #1024)            /* dst[8..15] */
+    r5 = add(r0, #2048)            /* dst[16..23] */
+    p0 = cmp.eq(r2, #64)
+}
+{
+    r6 = add(r5, #1024)            /* dst[24..31] */
+    if (!p0) jump:nt .Lsr32_strided
+}
+    /* Fast contiguous path (row_stride_bytes == 64, 16 HVX loads -> v0..v7 even, v8..v15 odd) */
+{ v16 = vmemu(r1++#1) }
+{ v17 = vmemu(r1++#1) }
+{ v21:20 = vdeal(v17, v16, r3) }
+{ v18 = vmemu(r1++#1); v0 = v20; v8 = v21 }
+{ v19 = vmemu(r1++#1) }
+{ v23:22 = vdeal(v19, v18, r3) }
+{ v16 = vmemu(r1++#1); v1 = v22; v9 = v23 }
+{ v17 = vmemu(r1++#1) }
+{ v21:20 = vdeal(v17, v16, r3) }
+{ v18 = vmemu(r1++#1); v2 = v20; v10 = v21 }
+{ v19 = vmemu(r1++#1) }
+{ v23:22 = vdeal(v19, v18, r3) }
+{ v16 = vmemu(r1++#1); v3 = v22; v11 = v23 }
+{ v17 = vmemu(r1++#1) }
+{ v21:20 = vdeal(v17, v16, r3) }
+{ v18 = vmemu(r1++#1); v4 = v20; v12 = v21 }
+{ v19 = vmemu(r1++#1) }
+{ v23:22 = vdeal(v19, v18, r3) }
+{ v16 = vmemu(r1++#1); v5 = v22; v13 = v23 }
+{ v17 = vmemu(r1++#1) }
+{ v21:20 = vdeal(v17, v16, r3) }
+{ v18 = vmemu(r1++#1); v6 = v20; v14 = v21 }
+{ v19 = vmemu(r1++#1) }
+{ v23:22 = vdeal(v19, v18, r3) }
+{ v7 = v22; v15 = v23; jump .Lsr32_butterfly }
+
+    .falign
+.Lsr32_strided:
+{
+    r8 = and(r2, #1)
+    r2 = clrbit(r2, #0)
+    r7 = #-64
+}
+{
+    r8 = sub(#0, r8)               /* 0 or 0xFFFFFFFF */
+}
+{
+    v28 = vsplat(r8)
+    v29 = #0
+}
+{
+    q0 = vcmp.gt(v29.w, v28.w)     /* true (all-1s) iff bit0 was 1 (-1 < 0)! */
+}
+    Q4_SR32_STRIDE_PAIR v0, v8
+    Q4_SR32_STRIDE_PAIR v1, v9
+    Q4_SR32_STRIDE_PAIR v2, v10
+    Q4_SR32_STRIDE_PAIR v3, v11
+    Q4_SR32_STRIDE_PAIR v4, v12
+    Q4_SR32_STRIDE_PAIR v5, v13
+    Q4_SR32_STRIDE_PAIR v6, v14
+    Q4_SR32_STRIDE_PAIR v7, v15
+
+.Lsr32_butterfly:
+    Q4_SR32_EMIT16 v0, v1, v2, v3, v4, v5, v6, v7, 0
+    Q4_SR32_EMIT16 v8, v9, v10, v11, v12, v13, v14, v15, 1
+{
+    jumpr r31
+}
+    .size q4_hvx_sr_transpose_32x32_u16_to_u32_v81, .-q4_hvx_sr_transpose_32x32_u16_to_u32_v81
+
 /* ---------------------------------------------------------------------------
  * void q4_hmx_quant_act_i8_row_v81(const float *src_f32, uint32_t ng,
  *                                  uint16_t *dst_u16, float *sx_out);

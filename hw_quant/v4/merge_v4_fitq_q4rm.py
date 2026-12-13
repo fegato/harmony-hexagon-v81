@@ -91,7 +91,10 @@ Q4_QT_HVX_FITQ_T2 = 60
 Q4_QT_HVX_FITQ_T2P5 = 61
 Q4_QT_HVX_FITQ_T3 = 62
 Q4_QT_HVX_FITQ_T4 = 63
+Q4_QT_HVX_P12_BF16 = 64
 Q4_LAYOUT_HVX_FITQ32 = 7
+Q4_LAYOUT_HVX_P12 = 8
+Q4_P12_MAT_MAGIC = 0x42323150  # "P12B" little-endian
 
 Q4_FITQ_MAT_MAGIC = 0x31515446  # "FTQ1" little-endian
 Q4_FITQ_FLAG_IN_SIGNS = 1 << 0
@@ -646,18 +649,36 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
                 if off + sz > fsz:
                     issues.append(f"segment {name} overflows file ({off+sz} > {fsz})")
 
-        # Verify tensor directory bounds & tid=2/6/7 in lm_head segment
+        # Verify tensor directory bounds, swizzle_id hygiene, P12B guard tails, & tid=2/6/7 in lm_head segment
         f.seek(tdir_off)
         traw = f.read(tcnt * 128)
         lm_tids = {}
+        p12_checked = 0
         for i in range(tcnt):
             td = struct.unpack_from(_TDESC_FMT, traw, i * 128)
             fo, bs = td[0], td[1]
             tid, lid, qt, fwht, lmode = td[22], td[23], td[24], td[25], td[26]
+            swz = td[32]
             if bs > 0 and fo + bs > fsz:
                 issues.append(f"tensor {i} (tid={tid}) overflows file")
             if bs > 0 and fo % 128 != 0:
                 issues.append(f"tensor {i} (tid={tid}) not 128B aligned: {fo}")
+            if lmode == Q4_LAYOUT_ROW_MAJOR and swz != 0:
+                issues.append(f"tensor {i} (tid={tid}, L={lid}) ROW_MAJOR has stale swizzle_id={swz}")
+            if qt == Q4_QT_HVX_P12_BF16:
+                if lmode != Q4_LAYOUT_HVX_P12 or swz != 0 or bs < 512:
+                    issues.append(f"tensor {i} (tid={tid}, L={lid}) invalid P12 desc lmode={lmode} swz={swz} bs={bs}")
+                else:
+                    f.seek(fo)
+                    p12_m, p12_v, p12_fl = struct.unpack("<IHH", f.read(8))
+                    f.seek(fo + 40)
+                    p12_tot = struct.unpack("<I", f.read(4))[0]
+                    f.seek(fo + bs - 128)
+                    tail128 = f.read(128)
+                    if p12_m != Q4_P12_MAT_MAGIC or p12_v != 1 or p12_tot != bs or any(tail128):
+                        issues.append(f"tensor {i} (tid={tid}, L={lid}) invalid P12B header/guard tail")
+                    else:
+                        p12_checked += 1
             if lm_b > 0 and lm_off <= fo < lm_off + lm_b:
                 lm_tids[tid] = (fo, bs, qt, fwht, lmode)
 
@@ -737,6 +758,7 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
         "max_expert_kib": max_seen // 1024,
         "avg_expert_bpw": round(avg_bpw, 4),
         "ftq1_headers_checked": ftq_checked,
+        "p12_tensors_verified": p12_checked,
         "lm_head_tids": {str(k): v for k, v in sorted(lm_tids.items())},
         "size_hist_kib": {str(k): v for k, v in sorted(size_hist_kib.items())},
         "page_pad_waste_bytes": pad_waste_bytes,
@@ -744,6 +766,10 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
         "proj_qtype_hist": proj_qtype_hist,
         "qtype_hist": {V4_QT_NAMES.get(k, str(k)): v for k, v in sorted(qtype_hist.items())},
         "arm18_hvx_native_only": not any(k in qtype_hist for k in (Q4_QT_HVX_FITQ_T2P5, Q4_QT_HVX_FITQ_T3)),
+        "arm24a_hvx_native_4code": all(
+            k in (Q4_QT_HVX_FITQ_T2, Q4_QT_HVX_FITQ_T2P5, Q4_QT_HVX_FITQ_T3, Q4_QT_HVX_FITQ_T4)
+            for k in qtype_hist if k >= Q4_QT_HVX_FITQ_T2
+        ),
         "issues": issues,
     }
 
@@ -763,12 +789,21 @@ def _apply_sidecar_to_tdesc(td: list, new_fo: int, sc: dict, compute_crc: bool) 
         _fwht_seed = 0x5134524D  # Q4_FWHT_SEED_CANONICAL ("Q4RM")
     td[19] = _fwht_seed
     td[20] = crc32_file(sc["path"], int(sc.get("offset", 0)), nb) if compute_crc else 0
-    td[24] = int(sc["fmt_id"])
-    td[25] = int(sc.get("fwht", 0 if int(sc["fmt_id"]) == Q4_QT_BF16 else td[25]))
-    td[26] = int(sc.get("layout_mode", Q4_LAYOUT_ROW_MAJOR if int(sc["fmt_id"]) == Q4_QT_BF16 else td[26]))
+    fid = int(sc["fmt_id"])
+    is_plain_float = fid in (0, 1, 2)  # F32, F16, BF16
+    td[24] = fid
+    fwht_val = sc.get("fwht", sc.get("fwht_block"))
+    td[25] = int(fwht_val) if fwht_val is not None else (0 if is_plain_float else td[25])
+    lmode_val = sc.get("layout_mode")
+    td[26] = int(lmode_val) if lmode_val is not None else (Q4_LAYOUT_ROW_MAJOR if is_plain_float else td[26])
     td[28] = int(sc.get("n_planes", 1))
-    td[30] = int(sc.get("group_size", 1 if int(sc["fmt_id"]) == Q4_QT_BF16 else td[30]))
-    td[31] = int(sc.get("scale_exp_bias", 0 if int(sc["fmt_id"]) == Q4_QT_BF16 else td[31]))
+    td[29] = int(sc.get("scale_dtype", 0))
+    gs_val = sc.get("group_size")
+    td[30] = int(gs_val) if gs_val is not None else (1 if is_plain_float else td[30])
+    eb_val = sc.get("scale_exp_bias")
+    td[31] = int(eb_val) if eb_val is not None else (0 if is_plain_float else td[31])
+    swz_val = sc.get("swizzle_id")
+    td[32] = int(swz_val) if swz_val is not None else (0 if is_plain_float else (5 if td[26] == 5 else td[32]))
 
 
 def merge_v4(
@@ -824,7 +859,8 @@ def merge_v4(
                 ov = dense_ov.get((tid_i, lid_i))
                 if ov is not None:
                     matched_dense.add((tid_i, lid_i))
-                align_req = Q4_ALIGN_PAGE if (fo_i % Q4_ALIGN_PAGE == 0 and ov is None and bs_i >= 4096) else Q4_ALIGN_VEC
+                ov_page = ov is not None and bool(int(ov.get("flags", 0)) & (1 << 4))
+                align_req = Q4_ALIGN_PAGE if (ov_page or (fo_i % Q4_ALIGN_PAGE == 0 and ov is None and bs_i >= 4096)) else Q4_ALIGN_VEC
                 cur_d = align_up(cur_d, align_req)
                 new_bs = int(ov["nbytes"]) if ov is not None else bs_i
                 dense_plan.append((i, fo_i, cur_d, ov))
@@ -995,10 +1031,12 @@ def merge_v4(
                 ovf_c += int(sa.get("overflow", 0))
                 sub_c += int(sa.get("subnormal", 0))
                 zero_c += int(sa.get("zero", 0))
-                if sa.get("true_nz_min"):
-                    min_nz = min(min_nz, float(sa["true_nz_min"]))
-                if sa.get("true_nz_max"):
-                    max_sc = max(max_sc, float(sa["true_nz_max"]))
+                nz_min_v = sa.get("true_nz_min") or sa.get("min_nz")
+                nz_max_v = sa.get("true_nz_max") or sa.get("max_abs")
+                if nz_min_v:
+                    min_nz = min(min_nz, float(nz_min_v))
+                if nz_max_v:
+                    max_sc = max(max_sc, float(nz_max_v))
 
         new_exp_bytes = 0
         new_exp_pay_bytes = 0
@@ -1366,6 +1404,8 @@ def run_selftest() -> int:
             struct.pack_into("<QQ", traw, idx * 128, fo, bs)
             struct.pack_into("<Q", traw, idx * 128 + 56, bs)
             struct.pack_into("<4HB", traw, idx * 128 + 96, tid, lid, qt, fw, lm)
+            # Pre-populate swizzle_id=5 on TILE32 base tensors to verify sidecar BF16 upgrade clears swz -> 0!
+            struct.pack_into("<B", traw, idx * 128 + 113, 5 if lm == 5 else 0)
         eraw = bytearray(ecnt * 128)
         for i in range(ecnt):
             fo = (exp_off + i * 4096) if i < 256 else (mtp_off + 4096 + (i - 256) * 4096)
@@ -1442,20 +1482,23 @@ def run_selftest() -> int:
             f"Unexpected mixed expert slabs: {vr['size_hist_kib']}"
         )
 
-        # Verify shifted dense + BF16 ple_key/ple_val + W6_G64 lm_head + shortlist + rnorm + embed + MTP verbatim
+        # Verify shifted dense + BF16 ple_key/ple_val (swz=0 cleared!) + W6_G64 lm_head (swz=5!) + shortlist + rnorm + embed + MTP verbatim
         with open(out_p, "rb") as f:
             hdr_o = f.read(4096)
             segs_o = struct.unpack_from("<16Q", hdr_o, 192)
             assert segs_o[7] == 8192, f"Expected dense_b=8192 after BF16 PLE growth, got {segs_o[7]}"
             f.seek(segs_o[0]); tr_o = f.read(tcnt * 128)
-            for idx, magic_b, exp_qt in (
-                (0, b"HCD0", 41), (1, b"PLEK", Q4_QT_BF16), (2, b"PLEV", Q4_QT_BF16),
-                (3, b"LMW6", Q4_QT_HVX_W6_G64), (4, b"SHRT", 49), (5, b"RNRM", 1), (6, b"EMBD", 2), (7, b"MTP!", 40),
+            for idx, magic_b, exp_qt, exp_swz in (
+                (0, b"HCD0", 41, 5), (1, b"PLEK", Q4_QT_BF16, 0), (2, b"PLEV", Q4_QT_BF16, 0),
+                (3, b"LMW6", Q4_QT_HVX_W6_G64, 5), (4, b"SHRT", 49, 0), (5, b"RNRM", 1, 0), (6, b"EMBD", 2, 0), (7, b"MTP!", 40, 5),
             ):
                 fo_t, _ = struct.unpack_from("<QQ", tr_o, idx * 128)
                 qt_t = struct.unpack_from("<H", tr_o, idx * 128 + 100)[0]
+                swz_t = struct.unpack_from("<B", tr_o, idx * 128 + 113)[0]
                 f.seek(fo_t); got = f.read(4)
-                assert got == magic_b and qt_t == exp_qt, f"idx={idx}: got {got!r} qt={qt_t} (exp {magic_b!r}/{exp_qt})"
+                assert got == magic_b and qt_t == exp_qt and swz_t == exp_swz, (
+                    f"idx={idx}: got {got!r} qt={qt_t} swz={swz_t} (exp {magic_b!r}/{exp_qt}/{exp_swz})"
+                )
             # Bit-exact C11 fitq_decode_tile32_lane() across ALL 4 FITQ codecs (t2, t2p5, t3, t4) & mixed experts!
             f.seek(segs_o[2]); er_o = f.read(ecnt * 128)
             for ei, sub_idx, canon, cname, cid in (

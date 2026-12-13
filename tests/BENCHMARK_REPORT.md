@@ -759,3 +759,49 @@ All runs at **stock Hexagon v81 clock `2.112 GHz`** (`--ram-budget-mb 7168`, `dm
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | **`ENGRAM_PAGE4K_I8`** (`engram_page4k_i8.q4e2`) | `21.14 GB` | **`0.64%`** | **`43.9 dB`** | **`0.0104`** | **`0.0131`** | **`96.02%`** | `4 / 11,573` | `486,296` rows — **Max Intelligence** (`−0.0047` Macro / `−0.0061` Pooled KL, `+0.53 pp` Top-1 over Q4; `~32 GB` total app bundle) |
 | **`ENGRAM_PAGE4K_Q4`** (`engram_page4k_q4.q4e2`, empirical `Lloyd-4`) | `10.57 GB` (`10,570,530,816 B`) | `9.32%` | `20.6 dB` | **`0.0151`** | **`0.0192`** | **`95.49%`** | **`3 / 11,573`** | **`906,876` rows (`1.87×` denser)** — **Compact / 2× Faster Download** (`payload_sha256 5e228f88...`, `gcc:PASS max_abs = 0.0`, `~21 GB` total app bundle) |
+
+---
+
+## 19. Addendum — Wave 8 Live `SM8850` Verification (`arm25a_wave8_{v81,v79}.so`) & Published Releases (`v0.4.0-arm24a` / Android `v0.1.0`)
+
+### 19.1 Published GitHub Releases & Verified Wave-8 Artifacts (`0` FastRPC IDL Changes)
+
+- **Published Pure-Engine Release:** [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) commit **`7e95f09`** / release **`v0.4.0-arm24a`** (all 5 verified binaries live).
+- **Published Standalone Android Release:** [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) commit **`bdaf59c`** / release **`v0.1.0`** (sideload APKs + Play `.aab` verified end-to-end via live zero-SDK GitHub Release fetch against `v0.4.0-arm24a`, `25/25` dual-flavor unit tests, 16 KB `zipalign -c -P 16 4` PASS).
+- **Wave-8 Roofline Blueprint:** [`docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md`](../docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md) (all 4 `GO (P0/P1)` zero-ABI, zero-extra-RAM optimizations implemented: `mtp` `K=64` batched catchup, unified `hc` overhaul [8T `q4_hc_write`, `k2`/`k4` `w_up`, `super_pairs 4→16`, pure-HVX `fill_i8_bias`], zero-L2-thrash `uDMA srcbypass=1` 3-slot VTCM `q4_deltanet_commit`, and 100% lock-free 8T `gdn` [vectorized `W6`/`W4` scatter + shared `act_crot` + `.qf32` `bt32_hvx` + Split VTCM `wy_scratch`]; all `NO-GO`s untouched).
+
+| Artifact | Size | SHA-256 | Static / Host-Ref / Offline `hexagon-sim` Verification Gate |
+| :--- | ---: | :--- | :--- |
+| `dsp/build/arm25a_wave8_v81.so` | `915,744 B` | `f568cb3e569395b8981b0a7ce8418dbe6f4c8504e6a0ad24027225e9998e998c` | `e_flags = 0x81`, `0 DT_NEEDED`, `SONAME=[libq4_dsp_skel.so]`, **`195` HW loops / `0` spills / `0` calls / `banned_ieee = 0`**, `MAX_ALLOCFRAME = 3,744 B`, `q4_qsa_layer_forward = 416 B`, `PURE_HMX_AUDIT_6_OF_6 = PASS`, `test_golden_host fails = 0`, `hexagon-sim --mv81 fails = 0` |
+| `dsp/build/arm25a_wave8_v79.so` *(Beta)* | `915,904 B` | `369d99ff1ffd531bf84368295b4ea9d100e0cc98d8c479c37ab0b2dd60c05ba4` | `e_flags = 0x79`, `0 DT_NEEDED`, `SONAME=[libq4_dsp_skel.so]`, **`195` HW loops / `0` spills / `0` calls / `banned_ieee = 0`**, `MAX_ALLOCFRAME = 3,744 B`, `PURE_HMX_AUDIT_6_OF_6 = PASS`, `hexagon-sim --mv79 fails = 0` |
+
+### 19.2 Offline 1T `hexagon-sim --mv81` Kernel A/B (`fails = 0`, `0-bit`/`0-ULP` Parity — NOT Live Silicon)
+
+| Microkernel | Baseline (`pcyc`) | Wave-8 `arm25a` (`pcyc`) | Speedup | Parity / Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `fill_i8_bias(32g)` | `9,165` | **`3,003`** | **`3.05×`** | `0-bit` diff (`--mv79`: `12,220 → 4,004`, `3.05×`) |
+| `W6_scat` (`q4_hvx_unpack_scatter_w6_s8_32x512_v81`) | `10,230` | **`1,461`** | **`7.00×`** | `0-byte` diff (`--mv79`: `13,640 → 1,948`, `7.00×`) |
+| `W4_scat` (`q4_hvx_unpack_scatter_w4_s8_32x256_v81`) | `5,325` | **`540`** | **`9.86×`** | `0-byte` diff (`--mv79`: `7,100 → 720`, `9.86×`) |
+| `k256 Q8` (`4×1` vs `k4`) | `3,009` | **`2,364`** (`k2 = 1,248`) | **`1.27×`** | `0-ULP` + `4×` fewer weight/scale loads (`--mv79`: `4,012 → 3,152`) |
+| `bt32_hvx .qf32` `gemm8x128` | `24,912` | **`18,636`** | **`1.34×`** | `NG-ISA-11` / `--strict-qf32-phi` PASS (`--mv79`: `33,216 → 24,848`) |
+| `bt32_hvx .qf32` `rank8x128` | `40,200` | **`22,425`** | **`1.79×`** | `NG-ISA-11` / `--strict-qf32-phi` PASS (`--mv79`: `53,600 → 29,900`) |
+
+### 19.3 LIVE `SM8850` Paired A/B Silicon Results (`2,112 MHz` Stock, `q4-npu-v52`, `V4_fitq_10g_base.q4rm` + `engram_page4k_i8.q4e2`, `chunk=64`, `0` Scalar Fallbacks, `loop_rc=0x0`)
+
+- **Strict Parity Check:** Exact greedy output `<think> 391 </think> 391` and exact speculative acceptance rate parity across both speculative modes (`76.00%` / `84.78%` for `--spec mtp`; `29.79%` / `37.50%` for OceanZ `--spec dflash2`).
+
+| Spec Mode & Metric | Baseline (`arm23b`/`arm24a`) | **Wave-8 `arm25a_wave8_v81.so`** | Live Speedup / Delta | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **`--spec mtp`: `dsp_prof total` (`P=512, 2000`, `D=64`)** | `71,116.1 ms` | **`55,594.7 ms`** | **`1.28×` (`−15.52 s`)** | Exact `76.00%` / `84.78%` MTP accept |
+| **`--spec mtp`: `gdn`** | `15,947.7 ms` | **`9,962.2 ms`** | **`1.60×` (`−5.99 s`)** | Lock-free 8T `bt32_hvx` + vectorized scatter + uDMA commit |
+| **`--spec mtp`: `mtp` (`blk.40`)** | `7,736.1 ms` | **`3,344.5 ms`** | **`2.31×` (`−4.39 s`)** | `K=64` batched catchup (`161.3 → 10.3 GB` DDR) |
+| **`--spec mtp`: `hmx`** | `10,921.4 ms` | **`7,405.3 ms`** | **`1.48×` (`−3.52 s`)** | `super_pairs 4→16` + pure-HVX `fill_i8_bias` + shared `act_crot` |
+| **`--spec mtp`: `hc`** | `8,844.0 ms` | **`7,641.0 ms`** | **`1.16×` (`−1.20 s`)** | 8T `q4_hc_write` + `k2`/`k4` `w_up` |
+| **`--spec mtp`: `P=512` Prefill (`read`)** | `41.81 tok/s` | **`56.84 tok/s`** | **`+36.0%`** | `26.91 tok/s/GHz` @ stock `2,112 MHz` |
+| **`--spec mtp`: `P=2000` Prefill (`read`)** | `42.16 tok/s` | **`53.99 tok/s`** | **`+28.1%` (`−10.40 s`)** | `25.56 tok/s/GHz` @ stock `2,112 MHz` |
+| **`--spec mtp`: `P=512` Zero-Miss Decode** | `13.44 tok/s` | **`15.35 tok/s`** | **`+14.2%`** | `7.27 tok/s/GHz` |
+| **`--spec mtp`: `P=2000` Zero-Miss / Wall Decode** | `12.52` / `8.94 tok/s` | **`14.61` / `11.55 tok/s`** | **`+16.7%` zm / `+29.2%` wall** | Exact MTP acceptance parity |
+| **`--spec dflash2` (OceanZ): `dsp_prof total` (`P=512, 2000`, `D=64`)** | `68,911.1 ms` | **`63,294.0 ms`** | **`1.09×` (`−5.62 s`)** | Exact `29.79%` / `37.50%` DF2 accept |
+| **`--spec dflash2`: `gdn` / `hmx`** | `15,394.6` / `10,065.4 ms` | **`11,289.2` / `7,327.8 ms`** | **`1.36×` `gdn` / `1.37×` `hmx`** | Same zero-serialization 8T GDN win |
+| **`--spec dflash2`: `P=2000` Prefill (`read`)** | `46.51 tok/s` | **`53.23 tok/s`** | **`+14.4%` (`−5.43 s`)** | `25.20 tok/s/GHz` @ stock `2,112 MHz` |
+| **`--spec dflash2`: `38-tok` Smoke Zero-Miss Decode** | `14.3 tok/s` | **`17.1 tok/s`** | **`+19.6%`** | `8.10 tok/s/GHz` |

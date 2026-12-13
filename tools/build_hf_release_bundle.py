@@ -67,6 +67,10 @@ HF_BASE_URL = f"https://huggingface.co/{HF_REPO_ID}/resolve/main/"
 HF_MANIFEST_URL = f"{HF_BASE_URL}manifest.json"
 GITHUB_REPO_URL = "https://github.com/midhatn/harmony-hexagon-v81"
 ANDROID_REPO_URL = "https://github.com/midhatn/harmony-android"
+ENGINE_RELEASE_TAG = "v0.4.0-arm24a"
+ENGINE_RELEASE_URL = f"{GITHUB_REPO_URL}/releases/tag/{ENGINE_RELEASE_TAG}"
+ANDROID_RELEASE_TAG = "v0.1.0"
+ANDROID_RELEASE_URL = f"{ANDROID_REPO_URL}/releases/tag/{ANDROID_RELEASE_TAG}"
 BASE_MODEL_ID = "Qwen/Qwen4-35B-A3B"
 
 ALLOWED_HTTPS_PREFIXES: Tuple[str, ...] = (
@@ -226,6 +230,50 @@ def kotlin_parse_manifest_sim(manifest_json: str) -> List[Dict[str, Any]]:
     if not parsed:
         raise ValueError("Manifest parsed to zero valid artifacts")
     return parsed
+
+
+def kotlin_resolve_onboarding_sim(
+    catalog: Sequence[Dict[str, Any]],
+    engram_choice: str = "Q4_FAST",
+    include_dflash2: bool = True,
+    include_vision: bool = True,
+) -> List[Dict[str, Any]]:
+    """Exact Python mirror of `ModelCatalog.resolveOnboardingBundle()` in Kotlin."""
+    out: List[Dict[str, Any]] = []
+    trunk = next((a for a in catalog if a["role"] == "trunk" and a["recommended"]), None) or next(
+        (a for a in catalog if a["role"] == "trunk"), None
+    )
+    tok = next((a for a in catalog if a["role"] == "tokenizer"), None)
+    if trunk is not None:
+        out.append(trunk)
+    if tok is not None:
+        out.append(tok)
+    if engram_choice == "Q4_FAST":
+        q4 = (
+            next(
+                (a for a in catalog if a["role"] == "engram" and "q4" in a["filename"].lower() and "i8" not in a["filename"].lower()),
+                None,
+            )
+            or next((a for a in catalog if a["role"] == "engram" and a["recommended"]), None)
+            or next((a for a in catalog if a["role"] == "engram"), None)
+        )
+        if q4 is not None:
+            out.append(q4)
+    elif engram_choice == "I8_MAX":
+        i8 = next((a for a in catalog if a["role"] == "engram" and "i8" in a["filename"].lower()), None) or next(
+            (a for a in catalog if a["role"] == "engram"), None
+        )
+        if i8 is not None:
+            out.append(i8)
+    if include_dflash2:
+        df = next((a for a in catalog if a["role"] == "dflash2"), None)
+        if df is not None:
+            out.append(df)
+    if include_vision:
+        vs = next((a for a in catalog if a["role"] == "vision"), None)
+        if vs is not None:
+            out.append(vs)
+    return out
 
 
 def streaming_sha256(path: Path, chunk_bytes: int = 16 * 1024 * 1024) -> str:
@@ -591,8 +639,8 @@ tags:
 Self-contained hardware-specific quantization pack of **`{BASE_MODEL_ID}`** engineered for **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850`, Hexagon v81 — Verified)** and **Snapdragon 8 Elite (`SM8750`, Hexagon v79 — Beta / Community-Tested)** on **16 GB Android 16 flagships** (tested on **Redmagic 11 Pro**, stock clocks, unrooted).
 
 ### Harmony 3-Pillar Open-Source Ecosystem
-- **Android 16 App (`Harmony: Chat with Qwen4`):** [`midhatn/harmony-android`]({ANDROID_REPO_URL}) (Play Store & sideload APK, 1-click model onboarding, Hermes localhost OpenAI API)
-- **Bare-Metal Hexagon Engine:** [`midhatn/harmony-hexagon-v81`]({GITHUB_REPO_URL}) (Hexagon `v81`/`v79` HVX + Deep-HMX ASM, ARM64 C11/NEON runtime & quantization toolchain)
+- **Android 16 App (`Harmony: Chat with Qwen4`):** [`midhatn/harmony-android`]({ANDROID_REPO_URL}) · Release [`{ANDROID_RELEASE_TAG}`]({ANDROID_RELEASE_URL}) (Play `.aab` & sideload APK pinned to `{ENGINE_RELEASE_TAG}`, 1-tap `~21 GB` Compact Q4 vs `~32 GB` Max-Intelligence INT8 onboarding, Hermes localhost OpenAI API)
+- **Bare-Metal Hexagon Engine:** [`midhatn/harmony-hexagon-v81`]({GITHUB_REPO_URL}) · Release [`{ENGINE_RELEASE_TAG}`]({ENGINE_RELEASE_URL}) (Wave-7 4-code native HVX FITQ `{{t2, t2p5, t3, t4}}` with `0` scalar fallbacks on `v81`/`v79`, Deep-HMX ASM, 16 KB Play-aligned ARM64 C11/NEON runtime & quantization toolchain)
 - **Self-Contained Weights & Recipes (This Repo):** [`{HF_REPO_ID}`](https://huggingface.co/{HF_REPO_ID})
 
 > **Single Source of Truth for `Harmony: Chat with Qwen4`:** The Android app downloads exclusively from [`{HF_MANIFEST_URL}`]({HF_MANIFEST_URL}) (plus strictly allowlisted official GitHub release mirrors verifying the exact same SHA-256) with resumable transfer, streaming SHA-256 verification, and open-time `O_DIRECT` FUSE integrity guards. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full Apache-2.0 licensing and upstream attributions.
@@ -601,12 +649,19 @@ Self-contained hardware-specific quantization pack of **`{BASE_MODEL_ID}`** engi
 
 ## Hardware-Specific Architecture Summary
 
-- **100% RAM-Resident Zero-LUT `FITQ v1.0.4` Trunk (`{trunk_fn}`):** Mixed per-expert `FTQ1` (`HVX_FITQ32`) locked to **`rot_in = 512`, `rot_out = 128`** for zero-`vgather` Hexagon v81 HVX ALU decode (`>320 GB/s` ALU ceiling vs `16.6–22.7 GB/s` for IQ codebook `vgather`), refined via `AlphaCentauri` post-quant KL micro-distillation (`radbrad86/fitq@{ALPHACENTAURI_COMMIT}` — exporting all 900 distilled dense/control/`lm_head` tensors), `W6_G64 TILE32` `lm_head` (`378.91 MiB`, `FWHT-64`, `fwht_seed=0x5134524D`), lossless 12-bit `HVX_P12_BF16` (`LLM-Fold12`, `0-ULP`, `ΔKL = 0.000000`) dense repacking, and `LookAtMyQuant v4` dense precision pins.
-- **Default Zero-RAM `ENGRAM_PAGE4K_Q4` (`{engram_q4_fn}`, `Q4E2`, `10.57 GB`):** Recommended default cutting total phone download to **`~21 GB`**! Packed at exact **`62` rows × `64 B` 16-level Lloyd-Max nibbles + `62 × 2 B` FP16 L2 norm-restored scales (`arXiv:2610.21810`) + `4 B` CRC32 = `4,096 B` UFS 4.1 `O_DIRECT` super-page** (`0%` page straddling, bare-metal AArch64 NEON `tbl` `0-ULP` decode, **`906,876` cached rows in `64 MiB` RAM = `1.87×` denser** than `I8`).
-- **Optional Max-Fidelity `ENGRAM_PAGE4K_I8` (`{engram_i8_fn}`, `Q4E2`, `21.14 GB`):** Optional 8-bit tier (`31` rows/4 KiB super-page, `0%` straddle, `0.647%` rel L2 / `0.999979` cosine on real Qwen4 Engram rows).
+- **100% RAM-Resident 4-Code Zero-LUT `FITQ v1.0.4` Trunk (`{trunk_fn}`):** Per-expert mixed `FTQ1` (`HVX_FITQ32`) spanning all 4 native HVX codes **`{{t2, t2p5, t3, t4}}`** (`0` scalar fallbacks in [`{ENGINE_RELEASE_TAG}`]({ENGINE_RELEASE_URL}); `t2p5`/`t3` `10.94 pcyc/128w` `k1` / `3.90` `k4` = `1.55×` faster than `t4`), locked to **`rot_in = 512`, `rot_out = 128`** for zero-`vgather` Hexagon v81 HVX ALU decode (`>320 GB/s` ALU ceiling vs `16.6–22.7 GB/s` for IQ codebook `vgather`), refined via `AlphaCentauri` post-quant KL micro-distillation (`radbrad86/fitq@{ALPHACENTAURI_COMMIT}` — exporting all 900 distilled dense/control/`lm_head` tensors), `W6_G64 TILE32` `lm_head` (`378.91 MiB`, `FWHT-64`, `fwht_seed=0x5134524D`), lossless 12-bit `HVX_P12_BF16` (`LLM-Fold12`, `0-ULP`, `ΔKL = 0.000000`) dense repacking, and `LookAtMyQuant v4` dense precision pins.
+- **Default Compact Zero-RAM `ENGRAM_PAGE4K_Q4` (`{engram_q4_fn}`, `Q4E2`, `10.57 GB`):** Recommended default cutting total phone download to **`~21 GB`**! Packed at exact **`62` rows × `64 B` empirical 16-level Lloyd-Max nibbles + `62 × 2 B` FP16 L2 norm-restored scales + `4 B` CRC32 = `4,096 B` UFS 4.1 `O_DIRECT` super-page** (`0%` page straddling, bare-metal AArch64 NEON `tbl` `0-ULP` decode, **`906,876` cached rows in `64 MiB` RAM = `1.87×` denser** than `INT8`).
+- **Optional Max-Intelligence `ENGRAM_PAGE4K_I8` (`{engram_i8_fn}`, `Q4E2`, `21.14 GB`):** Optional 8-bit tier (`31` rows/4 KiB super-page, `0%` straddle, `43.9 dB` SQNR / `96.02%` Top-1 on real 40-layer Qwen4 evaluation, `~32 GB` total bundle).
 - **Drop-In `OceanZ DFlash2` Speculative Drafter (`{dflash_fn}`):** 5-layer parallel block-diffusion drafter (`OceanZ/Qwen4-35B-A3B-DFlash2`, HVX `W4/Q8`, `~263 MiB`, flat `10.1 MiB` KV ring up to 1M context).
 - **27-Layer Native Vision & Video Encoder (`{vision_fn}`):** `Q8_0` ViT (`~451 MB`, `0 MB` RAM when unused) running on Hexagon Deep-HMX / Oryon `i8mm`.
 - **Zero-Dependency Binary Tokenizer (`{tok_fn}`):** Full `248,320`-vocab BPE with exact `Qwen4` chat, reasoning-effort, image/video, and native XML tool-calling templates.
+
+### Real-Data `A100` `16×2048` 40-Layer Engram Ceiling (`18,809` Scored Tokens, `524K` Active Real Rows)
+
+| Engram Tier (`Q4E2` `O_DIRECT`) | File Size (`Total Bundle`) | Macro KL | Pooled KL | Top-1 vs BF16 | SQNR (`Rel L2`) | HC Flips | `64 MiB` RAM Cache |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`{engram_q4_fn}`** (*Compact Default · `Lloyd-4`*) | `10.57 GB` (`~21 GB`) | `0.0151` | `0.0192` | **`95.49%`** | `20.6 dB` (`9.32%`) | `3 / 11,573` | **`906,876` rows (`1.87×`)** |
+| **`{engram_i8_fn}`** (*Max Intelligence · `INT8`*) | `21.14 GB` (`~32 GB`) | **`0.0104`** | **`0.0131`** | **`96.02%`** | **`43.9 dB`** (`0.64%`) | `4 / 11,573` | `484,966` rows (`1.00×`) |
 
 ### Verified Live `SM8850` Silicon Roofline (Redmagic 11 Pro, Stock Clocks, Android 16)
 
@@ -657,9 +712,9 @@ Measured with daily-driver contention normalization (`tools/q4_bench_norm.py`, i
 ## 1-Click Quickstart
 
 ### 1. `Harmony: Chat with Qwen4` (Android 16 APK — Recommended)
-1. Install **`Harmony: Chat with Qwen4`** (`com.harmony.qwen4`, Play Store or sideload APK from [`midhatn/harmony-android`]({ANDROID_REPO_URL})).
-2. Open the **Models** tab — the app automatically fetches [`manifest.json`]({HF_MANIFEST_URL}) and downloads the ~21 GB default bundle (`{trunk_fn}` + `{tok_fn}` + `{engram_q4_fn}` + `{dflash_fn}` + `{vision_fn}`, or optional `21.14 GB` `{engram_i8_fn}`) directly into native F2FS storage (`noBackupFilesDir/models/`, zero FUSE `O_DIRECT` hazards).
-3. Tap **Start Engine** to launch the zero-overhead native Hexagon engine on **`http://127.0.0.1:8080/v1`**.
+1. Install **`Harmony: Chat with Qwen4`** (`com.harmony.qwen4`, Play Store or sideload APK from [`midhatn/harmony-android` `{ANDROID_RELEASE_TAG}`]({ANDROID_RELEASE_URL})).
+2. Open the **Welcome** / **Models** tab — the app automatically fetches [`manifest.json`]({HF_MANIFEST_URL}) and lets you pick in 1 tap between **Compact (`~21 GB` default, `{engram_q4_fn}`)** or **Max Intelligence (`~32 GB`, `{engram_i8_fn}`)** directly into native F2FS storage (`noBackupFilesDir/models/`, zero FUSE `O_DIRECT` hazards).
+3. Tap **Start Engine** to launch the zero-overhead native Hexagon `{ENGINE_RELEASE_TAG}` engine on **`http://127.0.0.1:8080/v1`**.
 
 ### 2. Hermes APK / Any Local OpenAI-Compatible Client
 While **Harmony**'s background `:engine` service is running, point **Hermes** (or any OpenAI client on-device) at:
@@ -719,7 +774,7 @@ def assemble_hf_release_bundle(
     bench_json_path: Optional[Path] = None,
     link_mode: str = "hardlink",
     trust_sha256_sidecar: bool = False,
-    release_tag: str = "v4.1-arm23",
+    release_tag: str = "v4.2-arm24a",
 ) -> Dict[str, Any]:
     """Assemble self-contained HF staging dir + APK `manifest.json` + `recipe/` + `README.md`."""
     if not artifacts:
@@ -902,6 +957,7 @@ def verify_staged_bundle(
     *,
     repo_root: Optional[Path] = None,
     check_sha256: bool = False,
+    catalog_kt_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Offline pre-upload verifier for an assembled HF release directory."""
     stage_dir = stage_dir.resolve()
@@ -958,7 +1014,11 @@ def verify_staged_bundle(
         if not (recipe_dir / req_rec).is_file():
             raise FileNotFoundError(f"Missing required recipe file: recipe/{req_rec}")
 
-    kt_audit = verify_kotlin_source_field_parity(repo_root, m_doc) if repo_root is not None else {"kotlin_source_checked": False}
+    kt_audit = (
+        verify_kotlin_source_field_parity(repo_root, m_doc, catalog_kt_path=catalog_kt_path)
+        if (repo_root is not None or catalog_kt_path is not None)
+        else {"kotlin_source_checked": False}
+    )
     hygiene_hits = scan_directory_hygiene(stage_dir)
     if hygiene_hits:
         raise RuntimeError("Hygiene check FAILED:\n  " + "\n  ".join(hygiene_hits[:20]))
@@ -978,9 +1038,18 @@ def verify_staged_bundle(
 # 4. Offline Self-Test (Kotlin `ModelCatalog.kt` Parity + Hygiene Gate)
 # =============================================================================
 
-def verify_kotlin_source_field_parity(repo_root: Path, manifest_doc: Dict[str, Any]) -> Dict[str, Any]:
+def verify_kotlin_source_field_parity(
+    repo_root: Path,
+    manifest_doc: Dict[str, Any],
+    *,
+    catalog_kt_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Cross-check emitted `manifest.json` keys directly against live `ModelCatalog.kt`."""
-    kt_path = repo_root / "android" / "harmony-app" / "app" / "src" / "main" / "java" / "com" / "harmony" / "qwen4" / "models" / "ModelCatalog.kt"
+    kt_path = (
+        catalog_kt_path
+        if catalog_kt_path is not None
+        else repo_root / "android" / "harmony-app" / "app" / "src" / "main" / "java" / "com" / "harmony" / "qwen4" / "models" / "ModelCatalog.kt"
+    )
     if not kt_path.is_file():
         return {"kotlin_source_checked": False}
     kt_txt = kt_path.read_text(encoding="utf-8")
@@ -1059,7 +1128,7 @@ def run_selftest() -> None:
             "dma_buf_gib": "10.12 GiB",
         }, indent=2) + "\n", encoding="utf-8")
 
-        gh_mirror_tok = "https://github.com/midhatn/harmony-hexagon-v81/releases/download/v4.1-arm23/tokenizer.q4t"
+        gh_mirror_tok = f"https://github.com/midhatn/harmony-hexagon-v81/releases/download/{ENGINE_RELEASE_TAG}/tokenizer.q4t"
         specs = [
             BundleArtifactSpec(
                 id="trunk_v4_fitq_10g", name="Qwen4-35B-A3B V4 FitQ 10G (Recommended)",
@@ -1075,10 +1144,10 @@ def run_selftest() -> None:
                 mirrors=(gh_mirror_tok,),
             ),
             BundleArtifactSpec(
-                id="engram_q4", name="Engram Page-4K Q4 Lloyd (10.57 GB • Recommended)",
+                id="engram_q4", name="Engram Q4 Lloyd-4 — Compact / Fast Download (10.57 GB • Default)",
                 src_path=src_dir / "engram_page4k_q4.q4e2", filename="engram_page4k_q4.q4e2",
-                role="engram", description="Default compact 0-RAM UFS 4.1 O_DIRECT Engram (10.57 GB, 62 rows/4K, 1.87x LRU).",
-                required=True, recommended=True, min_ram_mib=64, fmt_label="Q4E2_PAGE4K_Q4_LLOYD",
+                role="engram", description="Compact 0-RAM UFS 4.1 O_DIRECT Engram (~21 GB bundle): 95.5% Top-1, 0.015 Macro KL, 1.87x denser 906K-row RAM cache.",
+                required=False, recommended=True, min_ram_mib=64, fmt_label="Q4E2_PAGE4K_Q4_LLOYD",
             ),
             BundleArtifactSpec(
                 id="dflash2_drafter", name="OceanZ DFlash2 Speculative Drafter (HVX W4/Q8)",
@@ -1093,9 +1162,9 @@ def run_selftest() -> None:
                 required=False, recommended=True, min_ram_mib=512, fmt_label="Q4V_Q8_0",
             ),
             BundleArtifactSpec(
-                id="engram_q4e2", name="Engram Page-4K INT8 Max-Fidelity (21.14 GB)",
+                id="engram_q4e2", name="Engram INT8 — Max Intelligence (21.14 GB)",
                 src_path=src_dir / "engram_page4k_i8.q4e2", filename="engram_page4k_i8.q4e2",
-                role="engram", description="Optional maximum-fidelity 8-bit 0-RAM UFS 4.1 O_DIRECT Engram (~21.14 GB).",
+                role="engram", description="Max-Intelligence 0-RAM UFS 4.1 O_DIRECT Engram (~32 GB bundle): 96.0% Top-1, 0.010 Macro KL (43.9 dB SQNR).",
                 required=False, recommended=False, min_ram_mib=64, fmt_label="Q4E2_PAGE4K_I8",
             ),
         ]
@@ -1106,7 +1175,7 @@ def run_selftest() -> None:
         )
         assert res["hygiene_hits"] == 0 and res["n_binary_artifacts"] == 6
 
-        # Verify manifest.json content, SHA-256 parity, mirrors allowlist, and Kotlin ModelCatalog.kt parity
+        # Verify manifest.json content, SHA-256 parity, mirrors allowlist, resolveOnboardingBundle, and Kotlin ModelCatalog.kt parity
         m_text = (out_dir / "manifest.json").read_text(encoding="utf-8")
         m_doc = json.loads(m_text)
         k_parsed = kotlin_parse_manifest_sim(m_text)
@@ -1118,16 +1187,23 @@ def run_selftest() -> None:
             assert item["downloadUrl"] == f"{HF_BASE_URL}{fn}"
             if fn == "tokenizer.q4t":
                 assert item["mirrors"] == [gh_mirror_tok]
+        # Verify Kotlin ModelCatalog.resolveOnboardingBundle selects exact Q4_FAST vs I8_MAX vs NONE!
+        q4_bundle = [x["filename"] for x in kotlin_resolve_onboarding_sim(k_parsed, "Q4_FAST")]
+        i8_bundle = [x["filename"] for x in kotlin_resolve_onboarding_sim(k_parsed, "I8_MAX")]
+        no_bundle = [x["filename"] for x in kotlin_resolve_onboarding_sim(k_parsed, "NONE")]
+        assert "engram_page4k_q4.q4e2" in q4_bundle and "engram_page4k_i8.q4e2" not in q4_bundle
+        assert "engram_page4k_i8.q4e2" in i8_bundle and "engram_page4k_q4.q4e2" not in i8_bundle
+        assert "engram_page4k_q4.q4e2" not in no_bundle and "engram_page4k_i8.q4e2" not in no_bundle
 
         # Verify disallowed third-party mirror URL is strictly rejected!
         assert not kotlin_is_allowed_download_url("https://evil.example.com/tokenizer.q4t")
         assert kotlin_is_allowed_download_url(gh_mirror_tok)
-        assert kotlin_is_allowed_download_url("https://github.com/midhatn/harmony-android/releases/download/v1.0/tokenizer.q4t")
+        assert kotlin_is_allowed_download_url(f"https://github.com/midhatn/harmony-android/releases/download/{ANDROID_RELEASE_TAG}/tokenizer.q4t")
 
         kt_audit = verify_kotlin_source_field_parity(repo_root, m_doc)
         assert kt_audit.get("kotlin_source_checked"), "ModelCatalog.kt not found for parity audit"
         assert "mirrors" in kt_audit["kotlin_keys_verified"], f"Expected mirrors key in {kt_audit}"
-        print(f"  [PASS] Kotlin ModelCatalog.kt 1:1 field & role parity OK: keys={kt_audit['kotlin_keys_verified']}")
+        print(f"  [PASS] Kotlin ModelCatalog.kt 1:1 field, role & Q4/I8 resolveOnboardingBundle parity OK: keys={kt_audit['kotlin_keys_verified']}")
 
         # Verify ALL required recipe/ files, LICENSE, NOTICE, SHA256SUMS.txt, and YAML frontmatter in README.md
         for req_recipe in (
@@ -1141,7 +1217,9 @@ def run_selftest() -> None:
         readme_txt = (out_dir / "README.md").read_text(encoding="utf-8")
         assert readme_txt.startswith("---\nbase_model: Qwen/Qwen4-35B-A3B\nbase_model_relation: quantized\nlicense: apache-2.0\n")
         assert GITHUB_REPO_URL in readme_txt and ANDROID_REPO_URL in readme_txt
+        assert ENGINE_RELEASE_URL in readme_txt and ANDROID_RELEASE_URL in readme_txt
         assert "engram_page4k_q4.q4e2" in readme_txt and "engram_page4k_i8.q4e2" in readme_txt
+        assert "95.49%" in readme_txt and "96.02%" in readme_txt and "43.9 dB" in readme_txt
         for tag in ("qwen4", "hexagon-v81", "snapdragon", "fitq", "alphacentauri", "android", "mobile"):
             assert f"  - {tag}\n" in readme_txt, f"Missing YAML tag: {tag}"
         assert "0.04582" in readme_txt and "24.0 tok/s" in readme_txt
@@ -1190,11 +1268,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--trunk-name", default=None, help="Optional canonical HF filename override for --trunk (default: source basename)")
     p.add_argument("--extra-trunk", action="append", default=[], metavar="FILE.q4rm", help="Optional additional .q4rm profile trunk (repeatable)")
     p.add_argument("--engram-q4", default=None, metavar="FILE.q4e2",
-                   help="Default compact 10.57 GB ENGRAM_PAGE4K_Q4 (Q4_LLOYD=71) artifact (required+recommended)")
+                   help="Default compact 10.57 GB ENGRAM_PAGE4K_Q4 (Q4_LLOYD=71) artifact (recommended=true, required=false 1:1 w/ ModelCatalog.kt)")
+    p.add_argument("--engram-q4-required", action="store_true",
+                   help="Optional override: mark --engram-q4 as required=true (default is required=false so I8_MAX / NONE onboarding stays selectable)")
     p.add_argument("--engram-q4-optional", action="store_true",
-                   help="Mark --engram-q4 as required=false (still recommended=true)")
+                   help="Backward-compatible flag (engram-q4 is already required=false, recommended=true by default)")
     p.add_argument("--engram-i8", "--engram", dest="engram_i8", default=None, metavar="FILE.q4e2",
-                   help="Optional Max-Fidelity 21.14 GB ENGRAM_PAGE4K_I8 artifact")
+                   help="Optional Max-Intelligence 21.14 GB ENGRAM_PAGE4K_I8 artifact")
     p.add_argument("--vision", default=None, metavar="FILE.q4v", help="Qwen4 27L Vision encoder .q4v artifact")
     p.add_argument("--dflash2", default=None, metavar="FILE.q4d", help="OceanZ DFlash2 drafter .q4d artifact")
     p.add_argument("--tokenizer", default=None, metavar="FILE.q4t", help="Binary Qwen4 tokenizer .q4t artifact")
@@ -1207,7 +1287,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symlink", action="store_true", help="Symlink large binary artifacts instead of hardlinking/copying")
     p.add_argument("--copy", action="store_true", help="Copy binary artifacts instead of hardlinking/symlinking")
     p.add_argument("--trust-sha256-sidecar", action="store_true", help="Reuse sibling <file>.sha256 digest if present")
-    p.add_argument("--release-tag", default="v4.1-arm23", help="Release tag embedded in manifest.json and README.md")
+    p.add_argument("--release-tag", default="v4.2-arm24a", help="Release tag embedded in manifest.json and README.md")
+    p.add_argument("--android-catalog-kt", default=None, metavar="ModelCatalog.kt", help="Optional external ModelCatalog.kt path for --verify-only parity check")
     p.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent), help="Harmony repository root containing recipe scripts")
     return p
 
@@ -1222,6 +1303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             Path(args.verify_only),
             repo_root=Path(args.repo_root),
             check_sha256=args.check_sha256,
+            catalog_kt_path=Path(args.android_catalog_kt) if args.android_catalog_kt else None,
         )
         print(json.dumps(rep, indent=2))
         return
@@ -1277,12 +1359,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         eq4 = Path(args.engram_q4)
         artifacts.append(BundleArtifactSpec(
             id="engram_q4",
-            name="Engram Page-4K Q4 Lloyd (10.57 GB • Recommended)",
+            name="Engram Q4 Lloyd-4 — Compact / Fast Download (10.57 GB • Default)",
             src_path=eq4,
             filename=eq4.name,
             role="engram",
-            description="Compact 0-RAM UFS 4.1 O_DIRECT Engram (10.57 GB, 62 rows/4K page, 1.87x denser RAM cache).",
-            required=(not args.engram_q4_optional),
+            description="Compact 0-RAM UFS 4.1 O_DIRECT Engram (~21 GB bundle): 95.5% Top-1, 0.015 Macro KL, 1.87x denser 906K-row RAM cache.",
+            required=(bool(args.engram_q4_required) and not bool(args.engram_q4_optional)),
             recommended=True,
             min_ram_mib=64,
             fmt_label="Q4E2_PAGE4K_Q4_LLOYD",
@@ -1325,11 +1407,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ep = Path(args.engram_i8)
         artifacts.append(BundleArtifactSpec(
             id="engram_q4e2",
-            name="Engram Page-4K INT8 Max-Fidelity (21.14 GB)",
+            name="Engram INT8 — Max Intelligence (21.14 GB)",
             src_path=ep,
             filename=ep.name,
             role="engram",
-            description="Optional maximum-fidelity 8-bit 0-RAM UFS 4.1 O_DIRECT n-gram Engram table (~21.14 GB).",
+            description="Max-Intelligence 0-RAM UFS 4.1 O_DIRECT Engram (~32 GB bundle): 96.0% Top-1, 0.010 Macro KL (43.9 dB SQNR).",
             required=False,
             recommended=False,
             min_ram_mib=64,

@@ -181,7 +181,8 @@ typedef struct {
     int              use_ref;
     float           *s_tmp_pool;  /* [nw, (1 or 2)*128*128] scratch for nomut / f16 state */
     float           *s_vtcm_pool; /* [nw, 2*128*128] optional 128B-aligned VTCM S pair (HVX vmem only!) */
-    float           *wy_pool;     /* [nw, Q4_DN_WY_SCRATCH_FLOATS] L1D/L2-cached DDR WY scratch */
+    float           *wy_pool;     /* [nw, Q4_DN_WY_SCALAR_FLOATS] persistent L1D/L2-hot DDR scalar WY ws */
+    float           *wy_hvx_pool; /* [nw, Q4_DN_WY_HVX_FLOATS] VTCM wy_scratch (or DDR fallback; HVX vmem only when VTCM!) */
     float           *s_override;  /* Wave-6 P1: optional read-only FP32 Core GDN snapshot S */
 } dn_rec_job_t;
 
@@ -466,12 +467,17 @@ void q4_gdn_wy_inv_factored8_64_f32(const float *A_64x64, float *T_64x64, uint32
     }
 }
 
-/* Arm 23a exact algebraic Chunkwise WY DeltaNet (C=64, overflow-safe G[t]<=0, strictly-FP32 S):
- *   - Caller supplies 75,264-float (294 KiB) 128B-aligned L1D/L2-cached DDR scratch per worker.
- *   - Q_blk, K_blk, KK, and QK are computed ONCE per Q/K head pair (vh0, vh1).
- *   - On Hexagon, W=T_w@K, U=T_u@V, and O_intra=P@Vnew use q4_hvx_gdn_gemm_8x64_tri64_f32_v81
- *     (16 HW-loop calls vs 6,240 per-element axpy calls!), and S stays strictly FP32. */
-#define Q4_DN_WY_SCRATCH_FLOATS (64u * 64u * 6u + 64u * 128u * 6u + 8u * 128u + 512u)
+/* Wave-8 P1: Split BT=32 Chunkwise WY DeltaNet scratch (0 per-layer memalign/free, 0 scalar VTCM!):
+ *   - wy_scalar (L1D/L2-hot DDR, 25,088 floats = 98 KiB/worker -> 784 KiB @ 8T <= 1 MiB L2!):
+ *       A, T, KK, QK, dec_ij, M_tri [6 x 32 x 64] + W, Q_blk, K_blk [3 x 32 x 128] + G/b/exp [512].
+ *   - wy_hvx (vtcm->gdn.wy_scratch when use_hvx, 13,312 floats = 52 KiB/worker -> 416 KiB @ 8T <= 1 MiB VTCM!):
+ *       V_blk, U, Vnew [3 x 32 x 128] + ws_tmp [8 x 128] — 100% pure 128B HVX vmem ONLY (0 scalar VTCM!). */
+#define Q4_DN_WY_SCALAR_FLOATS (32u * 64u * 6u + 32u * 128u * 3u + 512u)
+#define Q4_DN_WY_HVX_FLOATS    (32u * 128u * 3u + 8u * 128u)
+
+#ifdef __hexagon__
+static const float q4_dn_zero_128f[128] __attribute__((aligned(128))) = { 0.0f };
+#endif
 
 static __attribute__((noinline)) void dn_head_wy_from_qk_f32(
         float *S,
@@ -479,24 +485,25 @@ static __attribute__((noinline)) void dn_head_wy_from_qk_f32(
         const float (*KK)[64], const float (*QK)[64],
         const float *h_norm, const float *gate_log, const float *beta,
         uint32_t t0, uint32_t bt, uint32_t bt_pad, uint32_t vh,
-        float *o_out, float *wy_scratch, int use_hvx) {
+        float *o_out, float *wy_scalar, float *wy_hvx, int use_hvx) {
     const float scale = 0.08838834764831845f;
-    float (*A)[64]      = (float (*)[64])wy_scratch;                  /*   0..4095 */
-    float (*T)[64]      = (float (*)[64])(wy_scratch +  4096u);       /*  4K..8K */
-    /* KK @ 8K, QK @ 12K (owned by caller pair!) */
-    float (*dec_ij)[64] = (float (*)[64])(wy_scratch + 16384u);       /* 16K..20K */
-    float (*M_tri)[64]  = (float (*)[64])(wy_scratch + 20480u);       /* 20K..24K */
-    float (*W)[128]     = (float (*)[128])(wy_scratch + 24576u);      /* 24K..32K */
-    float (*U)[128]     = (float (*)[128])(wy_scratch + 32768u);      /* 32K..40K */
-    float (*Vnew)[128]  = (float (*)[128])(wy_scratch + 40960u);      /* 40K..48K */
-    /* Q_blk @ 48K, K_blk @ 56K */
-    float (*V_blk)[128] = (float (*)[128])(wy_scratch + 65536u);      /* 64K..72K */
-    float (*ws_tmp)[128]= (float (*)[128])(wy_scratch + 73728u);      /* 72K..73K */
-    float *G            = wy_scratch + 74752u;
+    float (*A)[64]      = (float (*)[64])wy_scalar;                    /*     0..2047 */
+    float (*T)[64]      = (float (*)[64])(wy_scalar +  2048u);         /*  2048..4095 */
+    /* KK @ 4096, QK @ 6144 (owned by caller pair!) */
+    float (*dec_ij)[64] = (float (*)[64])(wy_scalar +  8192u);         /*  8192..10239 */
+    float (*M_tri)[64]  = (float (*)[64])(wy_scalar + 10240u);         /* 10240..12287 */
+    float (*W)[128]     = (float (*)[128])(wy_scalar + 12288u);        /* 12288..16383 */
+    /* Q_blk @ 16384, K_blk @ 20480 (owned by caller pair!) */
+    float *G            = wy_scalar + 24576u;
     float *b_vec        = G +  64u;
     float *exp_g        = G + 128u;
     float *inv_exp_g    = G + 192u;
     float *b_eg         = G + 256u;
+
+    float (*V_blk)[128] = (float (*)[128])wy_hvx;                      /*     0..4095 */
+    float (*U)[128]     = (float (*)[128])(wy_hvx +  4096u);           /*  4096..8191 */
+    float (*Vnew)[128]  = (float (*)[128])(wy_hvx +  8192u);           /*  8192..12287 */
+    float (*ws_tmp)[128]= (float (*)[128])(wy_hvx + 12288u);           /* 12288..13311 */
 #ifndef __hexagon__
     (void)bt_pad;
     (void)ws_tmp;
@@ -548,14 +555,14 @@ static __attribute__((noinline)) void dn_head_wy_from_qk_f32(
 #ifdef __hexagon__
     if (use_hvx) {
         for (uint32_t i = 0u; i < bt; i++) {
-            memcpy(V_blk[i], h_norm + (size_t)(t0 + i) * 8192u + 4096u + (size_t)vh * 128u,
-                   128u * sizeof(float));
+            q4_hvx_copy_vecs_v81(V_blk[i],
+                                 h_norm + (size_t)(t0 + i) * 8192u + 4096u + (size_t)vh * 128u, 4u);
             for (uint32_t j = 0u; j <= i; j++) M_tri[i][j] = T[i][j] * b_eg[j];
             if (i + 1u < bt_pad) memset(&M_tri[i][i + 1u], 0, (size_t)(bt_pad - (i + 1u)) * sizeof(float));
         }
         if (bt < bt_pad) {
             memset(M_tri[bt], 0, (size_t)(bt_pad - bt) * 64u * sizeof(float));
-            memset(V_blk[bt], 0, (size_t)(bt_pad - bt) * 128u * sizeof(float));
+            for (uint32_t i = bt; i < bt_pad; i++) q4_hvx_copy_vecs_v81(V_blk[i], q4_dn_zero_128f, 4u);
         }
         for (uint32_t i0 = 0u; i0 < bt_pad; i0 += 8u) {
             const uint32_t kl = (i0 + 8u <= bt) ? (i0 + 8u) : bt;
@@ -601,12 +608,12 @@ static __attribute__((noinline)) void dn_head_wy_from_qk_f32(
             q4_hvx_gdn_gemm_8x64_f32_v81(S + 64u, W[i0], ws_tmp[0] + 64u, 128u * sizeof(float));
             const uint32_t cnt = (bt - i0 > 8u) ? 8u : (bt - i0);
             for (uint32_t ii = 0u; ii < cnt; ii++) {
-                memcpy(Vnew[i0 + ii], U[i0 + ii], 128u * sizeof(float));
+                q4_hvx_copy_vecs_v81(Vnew[i0 + ii], U[i0 + ii], 4u);
                 q4_hvx_vec_axpy_f32_v81(Vnew[i0 + ii], ws_tmp[ii], -1.0f, 128u);
             }
         }
         if (bt < bt_pad) {
-            memset(Vnew[bt], 0, (size_t)(bt_pad - bt) * 128u * sizeof(float));
+            for (uint32_t i = bt; i < bt_pad; i++) q4_hvx_copy_vecs_v81(Vnew[i], q4_dn_zero_128f, 4u);
         }
     } else
 #endif
@@ -650,8 +657,8 @@ static __attribute__((noinline)) void dn_head_wy_from_qk_f32(
                 q4_hvx_gdn_gemm_8x64_tri64_f32_v81(&Vnew[0][0],       M_tri[i0], ws_tmp[0],       512u, kl | 0x80000000u);
                 q4_hvx_gdn_gemm_8x64_tri64_f32_v81(&Vnew[0][0] + 64u, M_tri[i0], ws_tmp[0] + 64u, 512u, kl | 0x80000000u);
                 for (uint32_t ii = 0u; ii < cnt; ii++) {
-                    memcpy(o_out + (size_t)(t0 + i0 + ii) * 4096u + (size_t)vh * 128u,
-                           ws_tmp[ii], 128u * sizeof(float));
+                    q4_hvx_copy_vecs_v81(o_out + (size_t)(t0 + i0 + ii) * 4096u + (size_t)vh * 128u,
+                                         ws_tmp[ii], 4u);
                 }
             }
         }
@@ -684,7 +691,7 @@ static __attribute__((noinline)) void dn_head_wy_from_qk_f32(
             q4_hvx_vec_scale_f32_v81(Vnew[j], dec_ij[bt - 1u][j], 128u);
         }
         if (bt < bt_pad) {
-            memset(Vnew[bt], 0, (size_t)(bt_pad - bt) * 128u * sizeof(float));
+            for (uint32_t i = bt; i < bt_pad; i++) q4_hvx_copy_vecs_v81(Vnew[i], q4_dn_zero_128f, 4u);
         }
         for (uint32_t j0 = 0u; j0 < bt_pad; j0 += 8u) {
             const float dec = (j0 == 0u) ? decay_end : 1.0f;
@@ -711,15 +718,15 @@ static void dn_head_wy_pair_chunk_f32(float *S0, float *S1, const float *h_norm,
                                       const float *gate_log, const float *beta,
                                       uint32_t t0, uint32_t bt, uint32_t qh,
                                       uint32_t vh0, uint32_t vh1,
-                                      float *o_out, float *wy_scratch, int use_ref) {
-    float (*KK)[64]     = (float (*)[64])(wy_scratch +  8192u);
-    float (*QK)[64]     = (float (*)[64])(wy_scratch + 12288u);
-    float (*Q_blk)[128] = (float (*)[128])(wy_scratch + 49152u);
-    float (*K_blk)[128] = (float (*)[128])(wy_scratch + 57344u);
+                                      float *o_out, float *wy_scalar, float *wy_hvx, int use_ref) {
+    float (*KK)[64]     = (float (*)[64])(wy_scalar +  4096u);
+    float (*QK)[64]     = (float (*)[64])(wy_scalar +  6144u);
+    float (*Q_blk)[128] = (float (*)[128])(wy_scalar + 16384u);
+    float (*K_blk)[128] = (float (*)[128])(wy_scalar + 20480u);
     const uint32_t bt_pad = (bt + 7u) & ~7u;
     int use_hvx_qk = 0;
 #ifdef __hexagon__
-    use_hvx_qk = (!use_ref && (((uintptr_t)wy_scratch & 127u) == 0u));
+    use_hvx_qk = (!use_ref && ((((uintptr_t)wy_scalar | (uintptr_t)wy_hvx) & 127u) == 0u));
 #else
     (void)use_ref;
     (void)use_hvx_qk;
@@ -769,10 +776,12 @@ static void dn_head_wy_pair_chunk_f32(float *S0, float *S1, const float *h_norm,
 #endif
     dn_head_wy_from_qk_f32(S0, (const float (*)[128])Q_blk, (const float (*)[128])K_blk,
                            (const float (*)[64])KK, (const float (*)[64])QK,
-                           h_norm, gate_log, beta, t0, bt, bt_pad, vh0, o_out, wy_scratch, use_hvx0);
+                           h_norm, gate_log, beta, t0, bt, bt_pad, vh0, o_out,
+                           wy_scalar, wy_hvx, use_hvx0);
     dn_head_wy_from_qk_f32(S1, (const float (*)[128])Q_blk, (const float (*)[128])K_blk,
                            (const float (*)[64])KK, (const float (*)[64])QK,
-                           h_norm, gate_log, beta, t0, bt, bt_pad, vh1, o_out, wy_scratch, use_hvx1);
+                           h_norm, gate_log, beta, t0, bt, bt_pad, vh1, o_out,
+                           wy_scalar, wy_hvx, use_hvx1);
 }
 
 static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -780,12 +789,13 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
     const q4_state_desc_t *st = j->ctx->state;
     const int in_place = (!j->nomut && !j->s_override && st->gdn_state_dtype == 0u);
 
-    if (j->use_wy && j->wy_pool && j->batch_k >= 16u) {
+    if (j->use_wy && j->wy_pool && j->wy_hvx_pool && j->batch_k >= 16u) {
         const uint32_t ppw = (16u + nw - 1u) / nw;
         const uint32_t p0  = wid * ppw;
         if (p0 >= 16u) return;
         const uint32_t p1  = (p0 + ppw < 16u) ? (p0 + ppw) : 16u;
-        float *wy_s = j->wy_pool + (size_t)wid * Q4_DN_WY_SCRATCH_FLOATS;
+        float *wy_s = j->wy_pool     + (size_t)wid * Q4_DN_WY_SCALAR_FLOATS;
+        float *wy_v = j->wy_hvx_pool + (size_t)wid * Q4_DN_WY_HVX_FLOATS;
         float *s_base = j->s_override
                       ? j->s_override
                       : ((float *)(uintptr_t)st->gdn_s_vaddr
@@ -807,23 +817,11 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
                 q4_hvx_copy_64k_v81(S0, s_base + (size_t)vh0 * h_el);
                 q4_hvx_copy_64k_v81(S1, s_base + (size_t)vh1 * h_el);
                 used_vtcm = 1;
-                if (p + 1u < p1) {
-                    uint32_t nvh0 = j->grouped ? ((p + 1u) << 1) : (p + 1u);
-                    uint32_t nvh1 = j->grouped ? (((p + 1u) << 1) + 1u) : (p + 17u);
-                    q4_dma_l2fetch_1d(s_base + (size_t)nvh0 * h_el, 65536u);
-                    q4_dma_l2fetch_1d(s_base + (size_t)nvh1 * h_el, 65536u);
-                }
             } else
 #endif
             if (in_place) {
                 S0 = s_base + (size_t)vh0 * h_el;
                 S1 = s_base + (size_t)vh1 * h_el;
-#ifdef __hexagon__
-                if (!j->use_ref && p + 1u < p1) {
-                    uint32_t nvh0 = j->grouped ? ((p + 1u) << 1) : (p + 1u);
-                    q4_dma_l2fetch_1d(s_base + (size_t)nvh0 * h_el, 65536u);
-                }
-#endif
             } else {
                 S0 = j->s_tmp_pool + (size_t)wid * 2u * h_el;
                 S1 = S0 + h_el;
@@ -835,11 +833,11 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
                     dn_load_head_s(st, j->gslot, vh1, S1);
                 }
             }
-            /* Arm 23b (#469): Restore arm22a's BT=32 8T lock-free HVX WY chunk size! */
+            /* Arm 23b + Wave-8 P1: Lock-free 8T HVX BT=32 WY (vtcm->gdn.wy_scratch + persistent DDR!). */
             for (uint32_t t0 = 0u; t0 < j->batch_k; t0 += 32u) {
                 uint32_t bt = (j->batch_k - t0 > 32u) ? 32u : (j->batch_k - t0);
                 dn_head_wy_pair_chunk_f32(S0, S1, j->h_norm, j->gate_log, j->beta,
-                                          t0, bt, qh, vh0, vh1, j->o_out, wy_s, j->use_ref);
+                                          t0, bt, qh, vh0, vh1, j->o_out, wy_s, wy_v, j->use_ref);
             }
 #ifdef __hexagon__
             if (used_vtcm) {
@@ -2161,33 +2159,56 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         float *s_tmp_pool  = NULL;
         float *s_vtcm_pool = NULL;
         float *wy_pool     = NULL;
+        float *wy_hvx_pool = NULL;
         if (want_wy) {
+            const size_t scalar_b = (size_t)nw * Q4_DN_WY_SCALAR_FLOATS * sizeof(float);
+            const size_t hvx_b    = (size_t)nw * Q4_DN_WY_HVX_FLOATS    * sizeof(float);
+            const size_t need_ddr = scalar_b + hvx_b;
+            if (!ctx->buf_gdn_wy_scalar || ctx->buf_gdn_wy_scalar_bytes < need_ddr) {
+                free(ctx->buf_gdn_wy_scalar);
 #ifdef __hexagon__
-            wy_pool = (float *)memalign(128u, (size_t)nw * Q4_DN_WY_SCRATCH_FLOATS * sizeof(float));
-            if (wy_pool && !use_ref && (loop_ro || ctx->state->gdn_state_dtype == 0u)) {
-                q4_vtcm_arena_t *vtcm_w = q4_session_vtcm(ctx->sess);
-                const size_t need_s = (size_t)nw * 2u * 128u * 128u * sizeof(float); /* 1 MiB @ 8T */
-                if (vtcm_w && vtcm_w->gdn.s_tile && vtcm_w->gdn.s_tile_bytes >= need_s &&
-                    ((uintptr_t)vtcm_w->gdn.s_tile & 127u) == 0u) {
-                    s_vtcm_pool = (float *)vtcm_w->gdn.s_tile;
-                }
-            }
+                ctx->buf_gdn_wy_scalar = (float *)memalign(128u, need_ddr);
 #else
-            wy_pool = (float *)malloc((size_t)nw * Q4_DN_WY_SCRATCH_FLOATS * sizeof(float));
+                ctx->buf_gdn_wy_scalar = (float *)malloc(need_ddr);
 #endif
+                ctx->buf_gdn_wy_scalar_bytes = ctx->buf_gdn_wy_scalar ? need_ddr : 0u;
+            }
+            wy_pool = ctx->buf_gdn_wy_scalar;
+            if (wy_pool) {
+                wy_hvx_pool = wy_pool + (size_t)nw * Q4_DN_WY_SCALAR_FLOATS;
+#ifdef __hexagon__
+                if (!use_ref && (loop_ro || ctx->state->gdn_state_dtype == 0u)) {
+                    q4_vtcm_arena_t *vtcm_w = q4_session_vtcm(ctx->sess);
+                    const size_t need_s = (size_t)nw * 2u * 128u * 128u * sizeof(float); /* 1 MiB @ 8T */
+                    if (vtcm_w && vtcm_w->gdn.s_tile && vtcm_w->gdn.s_tile_bytes >= need_s &&
+                        ((uintptr_t)vtcm_w->gdn.s_tile & 127u) == 0u) {
+                        s_vtcm_pool = (float *)vtcm_w->gdn.s_tile;
+                    }
+                    /* Wire unused vtcm->gdn.wy_scratch (1 MiB) strictly when ALL arrays use 128B HVX vmem! */
+                    const int s_aligned = (s_vtcm_pool != NULL) ||
+                                          ((!eff_nomut && !loop_ro && ctx->state->gdn_state_dtype == 0u) &&
+                                           ((uintptr_t)layer_s_ptr & 127u) == 0u);
+                    if (s_aligned && (((uintptr_t)h | (uintptr_t)o_buf) & 127u) == 0u &&
+                        vtcm_w && vtcm_w->gdn.wy_scratch && vtcm_w->gdn.wy_bytes >= hvx_b &&
+                        ((uintptr_t)vtcm_w->gdn.wy_scratch & 127u) == 0u) {
+                        wy_hvx_pool = (float *)vtcm_w->gdn.wy_scratch;
+                    }
+                }
+#endif
+            }
             /* If OOM on WY scratch, gracefully fall back to exact step recurrence. */
         }
-        const int use_wy_now = (want_wy && wy_pool != NULL) ? 1 : 0;
+        const int use_wy_now = (want_wy && wy_pool != NULL && wy_hvx_pool != NULL) ? 1 : 0;
         if (eff_nomut || ctx->state->gdn_state_dtype == 1u) {
             const size_t heads_per_w = use_wy_now ? 2u : 1u;
 #ifdef __hexagon__
             if (!s_vtcm_pool) {
                 s_tmp_pool = (float *)memalign(128u, (size_t)nw * heads_per_w * 128u * 128u * sizeof(float));
-                if (!s_tmp_pool) { free(wy_pool); if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
+                if (!s_tmp_pool) { if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
             }
 #else
             s_tmp_pool = (float *)malloc((size_t)nw * heads_per_w * 128u * 128u * sizeof(float));
-            if (!s_tmp_pool) { free(wy_pool); if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
+            if (!s_tmp_pool) { if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
 #endif
         }
 
@@ -2207,9 +2228,9 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         rjob.s_tmp_pool  = s_tmp_pool;
         rjob.s_vtcm_pool = s_vtcm_pool;
         rjob.wy_pool     = wy_pool;
+        rjob.wy_hvx_pool = wy_hvx_pool;
         rjob.s_override  = loop_ro ? ctx->loop_core_s_override : NULL;
         q4_pool_dispatch(ctx->sess, dn_rec_worker, &rjob);
-        free(wy_pool);
         free(s_tmp_pool);
         if (!eff_nomut && ctx->state->gdn_state_dtype == 0u) {
             ctx->gdn_s_l2_dirty |= gbit;
@@ -2339,9 +2360,6 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
                  : s_loc;
         if (!S) return;
 #ifdef __hexagon__
-        if (st->gdn_state_dtype == 0u && vh + 1u < h1) {
-            q4_dma_l2fetch_1d(S + 128u * 128u, 65536u);
-        }
         const int commit_use_ref = j->ctx->shadow_was_ref ? 1 : 0; /* --ref-c exact scalar replay */
 #else
         const int commit_use_ref = 1;
@@ -2357,18 +2375,164 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+#ifdef __hexagon__
+/* Wave-8 P0-3: Single-dispatch 120-wave (30L x 4) uDMA srcbypass=1 3-slot VTCM ring
+ * for q4_deltanet_commit! Eliminates 60 MiB L2 thrash, 0 l2fetch, 0 next-step 60 MiB
+ * dcache_flush_inv, and collapses 30 pool dispatches -> 1 persistent dispatch! */
+typedef struct __attribute__((aligned(64))) {
+    q4_dma_ctx_t   *dma;
+    uint8_t        *vslot[3];
+    uint8_t        *gdn_s_base;
+    const float    *kv_norm;
+    const float    *gb;
+    uint32_t        max_k;
+    uint32_t        n_keep;
+    uint32_t        wave_bytes;
+    uint32_t        n_waves;
+    int             grouped;
+    uint32_t        go_seq   __attribute__((aligned(64)));
+    uint32_t        done_cnt __attribute__((aligned(64)));
+} dn_commit_pipe_t;
+
+static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
+    dn_commit_pipe_t *p = (dn_commit_pipe_t *)arg;
+    const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
+    const uint32_t wb      = p->wave_bytes;
+    const uint32_t nw_tot  = p->n_waves;
+
+    for (uint32_t wi = 0u; wi < nw_tot; wi++) {
+        const uint32_t seq = wi + 1u;
+        if (wid == 0u) {
+            (void)q4_dma_wait_all(p->dma);
+            const int do_wr = (wi > 0u);
+            const int do_rd = (wi + 1u < nw_tot);
+            if (do_wr && do_rd) {
+                (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                           p->gdn_s_base + (size_t)(wi - 1u) * wb,
+                                           p->vslot[(wi - 1u) % 3u], wb, 1);
+                (void)q4_dma_link_1d(p->dma, 0u, 1u,
+                                     p->vslot[(wi + 1u) % 3u],
+                                     p->gdn_s_base + (size_t)(wi + 1u) * wb,
+                                     wb, 1);
+            } else if (do_wr) {
+                (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                           p->gdn_s_base + (size_t)(wi - 1u) * wb,
+                                           p->vslot[(wi - 1u) % 3u], wb, 1);
+            } else if (do_rd) {
+                (void)q4_dma_copy_async_1d(p->dma, 1u,
+                                           p->vslot[(wi + 1u) % 3u],
+                                           p->gdn_s_base + (size_t)(wi + 1u) * wb,
+                                           wb, 1);
+            }
+            if (n_other > 0u) {
+                __atomic_store_n(&p->go_seq, seq, __ATOMIC_RELEASE);
+            }
+        } else {
+            while (__atomic_load_n(&p->go_seq, __ATOMIC_ACQUIRE) < seq) {
+                __asm__ volatile("pause(#4)" ::: "memory");
+            }
+        }
+
+        const uint32_t gslot   = wi >> 2;
+        const uint32_t h_base  = (wi & 3u) << 3;
+        const size_t   kv_base = (size_t)gslot * p->max_k * 6144u;
+        const size_t   gb_base = (size_t)gslot * p->max_k * 64u;
+        float *s_wave = (float *)p->vslot[wi % 3u];
+        for (uint32_t hi = wid; hi < 8u; hi += nw) {
+            const uint32_t vh = h_base + hi;
+            const uint32_t qh = p->grouped ? (vh >> 1) : (vh & 15u);
+            float *S = s_wave + (size_t)hi * (128u * 128u);
+            dn_head_step_seq_f32(S, p->n_keep,
+                                 p->kv_norm + kv_base, 6144u,
+                                 0u, qh * 128u, 2048u + vh * 128u,
+                                 p->gb + gb_base, 64u, vh,
+                                 p->gb + gb_base, 64u, 32u + vh,
+                                 NULL, 0u, 0u, 0);
+        }
+
+        if (n_other > 0u) {
+            if (wid == 0u) {
+                const uint32_t need = seq * n_other;
+                while (__atomic_load_n(&p->done_cnt, __ATOMIC_ACQUIRE) < need) {
+                    __asm__ volatile("pause(#4)" ::: "memory");
+                }
+            } else {
+                (void)__atomic_fetch_add(&p->done_cnt, 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+
+    if (wid == 0u) {
+        (void)q4_dma_wait_all(p->dma);
+        (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                   p->gdn_s_base + (size_t)(nw_tot - 1u) * wb,
+                                   p->vslot[(nw_tot - 1u) % 3u], wb, 1);
+        (void)q4_dma_wait_all(p->dma);
+    }
+}
+#endif
+
 int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
     if (!ctx || !ctx->state || !ctx->shadow.active || n_keep > ctx->shadow.batch_k) {
         return Q4_ERR_INVALID_ARG;
     }
+    if (n_keep == 0u) return Q4_OK;
     const int grouped = (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_GDN_PAIR_GROUPED)) ? 1 : 0;
+    const size_t layer_s_bytes = (size_t)Q4_GDN_HEADS_V * 128u * 128u * sizeof(float);
+
+#ifdef __hexagon__
+    if (ctx->state->gdn_state_dtype == 0u && !ctx->shadow_was_ref && !ctx->dma_busy_moe &&
+        ctx->state->gdn_s_vaddr != 0ULL && ctx->shadow.gdn_kv_norm && ctx->shadow.gdn_gb) {
+        q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
+        q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
+        const uint32_t wave_bytes = 8u * 128u * 128u * (uint32_t)sizeof(float); /* 512 KiB */
+        uint8_t *gdn_s_base = (uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr;
+        if (vtcm && dma && dma->udma_enabled && vtcm->gdn.s_tile &&
+            vtcm->gdn.s_tile_bytes >= 3u * wave_bytes &&
+            ((uintptr_t)vtcm->gdn.s_tile & 127u) == 0u &&
+            ((uintptr_t)gdn_s_base & 127u) == 0u) {
+            q4_vtcm_preload_drain(ctx);
+            for (uint32_t gslot = 0u; gslot < Q4_GDN_LAYERS; gslot++) {
+                const uint32_t gbit = 1u << gslot;
+                if (ctx->gdn_s_l2_dirty & gbit) {
+                    q4_dcache_flush_inv(gdn_s_base + (size_t)gslot * layer_s_bytes, layer_s_bytes);
+                    ctx->gdn_s_l2_dirty &= ~gbit;
+                }
+                float *chist = (float *)(uintptr_t)ctx->state->gdn_conv_vaddr
+                               + (size_t)gslot * 3u * Q4_GDN_QKV_DIM;
+                const float *qkv = ctx->shadow.gdn_qkv + (size_t)gslot * ctx->shadow.max_k * 8192u;
+                dn_commit_conv_hist(chist, qkv, n_keep);
+            }
+            if (q4_dma_copy_async_1d(dma, 0u, vtcm->gdn.s_tile, gdn_s_base, wave_bytes, 1) == Q4_OK) {
+                dn_commit_pipe_t cp;
+                cp.dma        = dma;
+                cp.vslot[0]   = vtcm->gdn.s_tile;
+                cp.vslot[1]   = vtcm->gdn.s_tile + wave_bytes;
+                cp.vslot[2]   = vtcm->gdn.s_tile + 2u * wave_bytes;
+                cp.gdn_s_base = gdn_s_base;
+                cp.kv_norm    = ctx->shadow.gdn_kv_norm;
+                cp.gb         = ctx->shadow.gdn_gb;
+                cp.max_k      = ctx->shadow.max_k;
+                cp.n_keep     = n_keep;
+                cp.wave_bytes = wave_bytes;
+                cp.n_waves    = Q4_GDN_LAYERS * 4u; /* 120 waves */
+                cp.grouped    = grouped;
+                cp.go_seq     = 0u;
+                cp.done_cnt   = 0u;
+                q4_pool_dispatch(ctx->sess, dn_commit_wave_pipe_worker, &cp);
+                ctx->gdn_s_dma_written |= ((1u << Q4_GDN_LAYERS) - 1u);
+                return Q4_OK;
+            }
+        }
+    }
+#endif
+
     float *s_tmp_pool = NULL;
     if (ctx->state->gdn_state_dtype == 1u) {
         uint32_t nw = q4_session_n_workers(ctx->sess);
         s_tmp_pool = (float *)malloc((size_t)nw * 128u * 128u * sizeof(float));
         if (!s_tmp_pool) return Q4_ERR_INTERNAL;
     }
-    const size_t layer_s_bytes = (size_t)Q4_GDN_HEADS_V * 128u * 128u * sizeof(float);
     for (uint32_t gslot = 0u; gslot < Q4_GDN_LAYERS; gslot++) {
         const uint32_t gbit = 1u << gslot;
         if (ctx->state->gdn_state_dtype == 0u && (ctx->gdn_s_dma_written & gbit)) {
@@ -2383,7 +2547,7 @@ int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
 
         dn_commit_job_t cj = { ctx, gslot, n_keep, grouped, s_tmp_pool };
         q4_pool_dispatch(ctx->sess, dn_commit_worker, &cj);
-        if (ctx->state->gdn_state_dtype == 0u && n_keep > 0u) {
+        if (ctx->state->gdn_state_dtype == 0u) {
             ctx->gdn_s_l2_dirty |= gbit;
         }
     }

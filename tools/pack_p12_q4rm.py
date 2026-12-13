@@ -951,7 +951,7 @@ def _make_synthetic_q4rm(path: Path) -> Tuple[Path, Dict[str, np.ndarray]]:
     tensors_spec.append((Q4_MHINT_MTP_DENSE, 82, 40, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, 256, 256, w_mtp.tobytes()))
 
     t_cnt = len(tensors_spec)
-    e_cnt = 2  # 1 trunk expert + 1 MTP expert
+    e_cnt = 4  # 3 trunk experts spanning all 4 FITQ codes {t2=60, t2p5=61, t3=62, t4=63} + 1 MTP expert
     tdir_off = Q4_HEADER_BYTES
     edir_off = align_up(tdir_off + t_cnt * 128, Q4_ALIGN_PAGE)
     dense_off = align_up(edir_off + e_cnt * 128, Q4_ALIGN_PAGE)
@@ -1010,15 +1010,22 @@ def _make_synthetic_q4rm(path: Path) -> Tuple[Path, Dict[str, np.ndarray]]:
         f.write(b"\x00" * (embd_end - f.tell()))
         embd_len = embd_end - embd_off
 
-        # 1 trunk expert (4096 B)
+        # 3 trunk experts spanning all 4 FITQ codes {t2=60, t2p5=61, t3=62, t4=63} (4096 B each)
         exp_off = f.tell()
-        exp_blob0 = bytes([0xA5] * 4096)
-        f.write(exp_blob0)
-        exp_len = 4096
-        edescs.append([exp_off, 4096, 4096, 0, 1024, 1024, 1024, 2048, 2048,
-                       *([0] * 15), 60, 60, 60, 0, 7, 0, 0, 0, 0, 0.5, crc32_u32(exp_blob0)])
+        trunk_exp_specs = [
+            (0xA5, 60, 60, 60),  # t2 / t2 / t2
+            (0xB6, 61, 62, 63),  # t2p5 / t3 / t4 (mixed 4-code)
+            (0xC7, 63, 61, 62),  # t4 / t2p5 / t3 (mixed 4-code)
+        ]
+        for byte_v, gq, uq, dq in trunk_exp_specs:
+            eo = f.tell()
+            eblob = bytes([byte_v] * 4096)
+            f.write(eblob)
+            edescs.append([eo, 4096, 4096, 0, 1024, 1024, 1024, 2048, 2048,
+                           *([0] * 15), gq, uq, dq, 512, 7, 0, 0, 0, 0, 0.5, crc32_u32(eblob)])
+        exp_len = len(trunk_exp_specs) * 4096
 
-        # MTP dense + 1 MTP expert (4096 B)
+        # MTP dense + 1 MTP expert (4096 B, mixed t2p5/t3/t4)
         mtp_off = f.tell()
         for sp in tensors_spec:
             if sp[0] == Q4_MHINT_MTP_DENSE:
@@ -1031,7 +1038,7 @@ def _make_synthetic_q4rm(path: Path) -> Tuple[Path, Dict[str, np.ndarray]]:
         f.write(b"\x00" * (mtp_end - f.tell()))
         mtp_len = mtp_end - mtp_off
         edescs.append([mtp_exp_off, 4096, 4096, 0, 1024, 1024, 1024, 2048, 2048,
-                       *([0] * 15), 60, 60, 60, 0, 7, 0, 0, 0, 0, 0.5, crc32_u32(exp_blob1)])
+                       *([0] * 15), 61, 62, 63, 512, 7, 0, 0, 0, 0, 0.5, crc32_u32(exp_blob1)])
 
         meta_off = f.tell()
         meta_raw = b'{"model":"selftest-q4rm"}'
@@ -1180,15 +1187,21 @@ def run_selftest() -> int:
 
             f.seek(edir_off)
             eraw = f.read(e_cnt * 128)
-            e0 = struct.unpack_from(_EDESC_FMT, eraw, 0)
-            e1 = struct.unpack_from(_EDESC_FMT, eraw, 128)
-            assert (e0[0] % Q4_ALIGN_PAGE) == 0 and (e1[0] % Q4_ALIGN_PAGE) == 0
-            f.seek(e0[0])
-            assert f.read(4096) == bytes([0xA5] * 4096)
-            f.seek(e1[0])
-            assert f.read(4096) == bytes([0x5A] * 4096)
+            exp_checks = [
+                (0, 0xA5, (60, 60, 60)),
+                (1, 0xB6, (61, 62, 63)),
+                (2, 0xC7, (63, 61, 62)),
+                (3, 0x5A, (61, 62, 63)),
+            ]
+            for eidx, byte_v, exp_qts in exp_checks:
+                ed = struct.unpack_from(_EDESC_FMT, eraw, eidx * 128)
+                assert (ed[0] % Q4_ALIGN_PAGE) == 0, f"expert {eidx} unaligned"
+                assert (ed[24], ed[25], ed[26]) == exp_qts, f"expert {eidx} FITQ qtypes mutated: {ed[24:27]} != {exp_qts}"
+                assert ed[28] == 7, f"expert {eidx} layout_mode mutated: {ed[28]} != 7"
+                f.seek(ed[0])
+                assert f.read(4096) == bytes([byte_v] * 4096), f"expert {eidx} payload mutated"
 
-    print("  [PASS] 5. Full synthetic Q4RM round-trip (6 gates, guard tails, CRC32, verbatim experts/embd)")
+    print("  [PASS] 5. Full synthetic Q4RM round-trip (6 gates, guard tails, CRC32, verbatim 4-code FITQ {60..63} experts/embd)")
 
     # 6. Explicit Gate 6 (<= 0.85x size ratio) rejection test
     with tempfile.TemporaryDirectory() as td_str:
