@@ -22,7 +22,7 @@
 > **Bootloader / Kernel Source Reality Check for `NX809J` (`qwjujube`):** Nubia disables standard `fastboot flashing unlock` on retail stock `SM8850` RedMagic 11 Pro units, and community maintainers tracking kernel GPL releases (`Coding-BR/android_kernel_nubia_sm8850_qwjujube`, `cmfnels/device_nubia_NX809J`) have documented missing vendor fragments (e.g., `canoe.fragment`) in official source drops. Exploit/EDL-based bypass tools circulating on forums are **explicitly excluded** from this guide (out of scope, high hard-brick / TEE / IMEI risk). Consequently, **`[T1]` and `[T2]` optimizations deliver all immediate production gains on stock `NX809J`**, while **`[T3]` and `[T4]`** document sanctioned Linux/AOSP/Qualcomm tunables for officially unlocked dev devices or future ROM/kernel builds.
 
 ### Real-Silicon Bottlenecks Anchoring This Survey
-All citations cross-reference [NO_GO_GRAVEYARD.md](../../docs/NO_GO_GRAVEYARD.md):
+All citations cross-reference [NO_GO_GRAVEYARD.md](file:///d:/AI/qwen4-rm11-npu/docs/NO_GO_GRAVEYARD.md):
 
 | Graveyard ID | Real-Silicon Finding on `NX809J` (Android 16 / 6.12.38) | Primary Section Attacking It |
 | :--- | :--- | :--- |
@@ -169,7 +169,7 @@ Android 12–16 tracks forked child processes of apps (e.g., `q4-npu` spawned in
 
 **Can `2× Unsigned PD` (Multi-PD / `_session=1`) Double Our CDSP VA to `7.0 GiB`?**
 - **How Multi-PD works:** FastRPC supports concurrent User PDs on the CDSP (`CDSP_DOMAIN_ID = 3`), either via:
-  1. **Multi-session URI in one process:** appending `&_session=1` (e.g., `<LOCAL_FILE>` — domain capabilities queryable via `remote_session_control(DSPRPC_GET_DSP_INFO, ...)`), **OR**
+  1. **Multi-session URI in one process:** appending `&_session=1` (e.g., `file:///libq4_dsp_skel.so?...&_dom=cdsp&_session=1` — domain capabilities queryable via `remote_session_control(DSPRPC_GET_DSP_INFO, ...)`), **OR**
   2. **Two host processes** (or `fork()` / helper daemon), each opening `/dev/fastrpc-cdsp` (`unsigned PD` via `remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE)`).
 - **Hardware Reality Check (Why `2× Unsigned PD` is subtle on `SM8850`!):**
   - Each PD gets its **own independent 32-bit `3.50 GiB` virtual address space** (and separate ASID in QuRT + separate SMMU context bank or SID slot). So **yes**, theoretically `PD-0` can hold `3.50 GiB` (e.g. dense trunk + layers `0..19` hot experts) and `PD-1` can hold `3.50 GiB` (layers `20..39` hot experts) = **`7.0 GiB` resident CDSP-accessible DRAM** *without* dynamic `271–309 µs` `fastrpc_mmap/munmap` (`NG-HW-13`)!
@@ -274,7 +274,7 @@ Harmony has **two distinct UFS 4.1 workload profiles**:
     - `RWF_NOWAIT`: non-blocking submission (returns `-EAGAIN` if block allocator/metadata lock would block; useful for checking whether a prefetched page is resident or avoiding stalling a hot thread).
 - **Precision Note on `F_NOCACHE`:** `fcntl(fd, F_NOCACHE, 1)` is **macOS/Darwin-only** (does not exist on Linux/Android). The Linux/Android equivalents are **`O_DIRECT`** (for cold experts & Engram) and **`posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED)`** (to evict page cache after buffered startup bulk loads, plus `POSIX_FADV_RANDOM` to suppress useless 128 KB kernel readahead on any buffered random fd).
 - **Mandatory FUSE Avoidance (`[T1]` / `[T2]`):** **NEVER store `.q4rm` or `.q4e` on `/sdcard/` (`/storage/emulated/0/...`)!** Android's FUSE / MediaProvider emulated storage layer injects extra user/kernel context switches, copies, lock contention, and breaks `O_DIRECT` (`EINVAL`!). Store strictly on native **F2FS `/data`**:
-  - `[T1]` Termux: `~/models/` (`/data/data/com.termux/files<HOME>/`)
+  - `[T1]` Termux: `~/models/` (`/data/data/com.termux/files/home/models/`)
   - `[T2]` ADB/Shizuku: `/data/local/tmp/models/` (native F2FS block path, zero FUSE!).
 
 ### 3.2 F2FS File Pinning, Defragmentation, Inline Compression & Alignment
@@ -568,4 +568,4 @@ echo "=== Preflight Clean Env ==="
 33. `mlc-ai/mlc-llm` (**MLC Chat**), **PocketPal AI**, **ChatterUI**.
 34. **Termux** (`termux-exec`, `termux-wake-lock`) & **Shizuku** (`moe.shizuku.privileged.api`, `rish`).
 35. RedMagic 11 Pro (`NX809J` / `qwjujube`) community repos: `Coding-BR/android_kernel_nubia_sm8850_qwjujube`, `cmfnels/device_nubia_NX809J`, and RedMagic OS 11 specs (`redmagic.gg`, AquaCore 24,000 RPM fan, Charge Separation, Extended RAM).
-36. Internal verified silicon log: [NO_GO_GRAVEYARD.md](../../docs/NO_GO_GRAVEYARD.md) (`NG-ISA-08`, `NG-ISA-10`, `NG-SYS-03`, `NG-HW-02`, `NG-HW-06`, `NG-HW-07`, `NG-HW-13`, `NG-HW-14`, `NG-HW-15`, `NG-ODIR-DMABUF`, `NG-FASTRPC-10S-WDOG`).
+36. Internal verified silicon log: [NO_GO_GRAVEYARD.md](file:///d:/AI/qwen4-rm11-npu/docs/NO_GO_GRAVEYARD.md) (`NG-ISA-08`, `NG-ISA-10`, `NG-SYS-03`, `NG-HW-02`, `NG-HW-06`, `NG-HW-07`, `NG-HW-13`, `NG-HW-14`, `NG-HW-15`, `NG-ODIR-DMABUF`, `NG-FASTRPC-10S-WDOG`).

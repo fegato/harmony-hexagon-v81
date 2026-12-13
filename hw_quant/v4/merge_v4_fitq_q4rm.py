@@ -109,13 +109,24 @@ assert struct.calcsize(_AUDIT_FMT) == 32
 assert struct.calcsize(_FTQ1_HDR_FMT) == 128
 
 # Map tile word count W_c -> (code_id, qtype, c256, default_unit_f32, name)
+# Bit-exact IEEE-754 parity with hw_quant/v4/fitq_ref.h & Morrowmake/fitq v1.0.4 (5c79229ec6):
+#   t2=0x3C99E99B, t2p5=0x3CA84241, t3=0x3CAB35F1, t4=0x3DF62ACF
 WC_TO_SPEC: Dict[int, Tuple[int, int, int, float, str]] = {
-    16: (0, Q4_QT_HVX_FITQ_T2,   32347, 0.018788149, "t2"),
-    20: (1, Q4_QT_HVX_FITQ_T2P5, 32347, 0.020539000, "t2p5"),
-    24: (2, Q4_QT_HVX_FITQ_T3,   32347, 0.020900000, "t3"),
-    32: (3, Q4_QT_HVX_FITQ_T4,    7296, 0.120198840, "t4"),
+    16: (0, Q4_QT_HVX_FITQ_T2,   32347, 0.018788149145457823, "t2"),
+    20: (1, Q4_QT_HVX_FITQ_T2P5, 32347, 0.020539404824376106, "t2p5"),
+    24: (2, Q4_QT_HVX_FITQ_T3,   32347, 0.020899744704365730, "t3"),
+    32: (3, Q4_QT_HVX_FITQ_T4,    7296, 0.120198838412761690, "t4"),
 }
 CODE_TO_WC = {0: 16, 1: 20, 2: 24, 3: 32}
+NAME_TO_WC = {"t2": 16, "t2p5": 20, "t3": 24, "t4": 32}
+
+Q4_QT_BF16 = 2
+Q4_QT_HVX_Q8_G64 = 40
+Q4_QT_HVX_W6_G64 = 41
+Q4_QT_HVX_W4_G64 = 42
+Q4_LAYOUT_ROW_MAJOR = 3
+Q4_TID_PLE_KEY = 60
+Q4_TID_PLE_VALUE = 61
 
 V4_QT_NAMES = {
     50: "FNT4_512", 51: "FNT5_512", 52: "FNT6_512", 53: "FNT7_512", 54: "FNT8_512",
@@ -358,15 +369,73 @@ def load_layer_dict(path: Path) -> Dict[str, Any]:
     return obj
 
 
-def iter_packed_experts(path: Path) -> Tuple[List[Tuple[bytes, int, int, int, int, int, int, int, Tuple[int, ...]]], dict]:
-    """Load one layer file (256 experts) and emit packed (record, pay_b, gb, ub, db, gq, uq, dq, fwht_hdr, audit)."""
+def _collect_proj_overrides(
+    raw: Dict[str, Any],
+    proj_prefixes: Sequence[str],
+) -> Tuple[Dict[int, np.ndarray], Dict[int, np.ndarray]]:
+    """Collect sparse per-expert code overrides (t2p5/t3/t4) for gate, up, or down."""
+    w_map: Dict[int, np.ndarray] = {}
+    s_map: Dict[int, np.ndarray] = {}
+    # 1. Explicit per-expert list/dict containers (v2 schema: e.g. gate_by_code / dn_by_code)
+    for pref in proj_prefixes:
+        by_code = raw.get(f"{pref}_by_code")
+        if isinstance(by_code, dict):
+            for _, item in by_code.items():
+                if not isinstance(item, dict):
+                    continue
+                idxs = _to_np(item["indices"]).ravel().tolist()
+                ws = _to_np(item["words"])
+                ss = _to_np(item["scales"]) if item.get("scales") is not None else None
+                for j, ei in enumerate(idxs):
+                    w_map[int(ei)] = ws[j]
+                    if ss is not None:
+                        s_map[int(ei)] = ss[j]
+    # 2. Flat sparse keys (v1 & v2 .npz/.pt friendly): e.g. dn_t4_indices / gate_t4_words / up_t3_indices
+    for cname in ("t2p5", "t3", "t4"):
+        idx_keys = [f"{p}_{cname}_indices" for p in proj_prefixes]
+        w_keys = [f"{p}_{cname}_words" for p in proj_prefixes] + [f"{p}_{cname}" for p in proj_prefixes]
+        s_keys = [f"{p}_{cname}_scales" for p in proj_prefixes]
+        if proj_prefixes[0] == "dn" and cname == "t4":
+            idx_keys.append("t4_indices")
+            w_keys.append("t4_words")
+            s_keys.append("t4_scales")
+        idx_v = _pick(raw, idx_keys, required=False)
+        w_v = _pick(raw, w_keys, required=False)
+        s_v = _pick(raw, s_keys, required=False)
+        if idx_v is not None and w_v is not None:
+            idxs = _to_np(idx_v).ravel().tolist()
+            ws = _to_np(w_v)
+            ss = _to_np(s_v) if s_v is not None else None
+            assert len(idxs) == ws.shape[0], f"{proj_prefixes[0]}_{cname}: len(indices)={len(idxs)} != words[0]={ws.shape[0]}"
+            if ss is not None:
+                assert len(idxs) == ss.shape[0], f"{proj_prefixes[0]}_{cname}: len(indices)={len(idxs)} != scales[0]={ss.shape[0]}"
+            for j, ei in enumerate(idxs):
+                w_map[int(ei)] = ws[j]
+                if ss is not None:
+                    s_map[int(ei)] = ss[j]
+    return w_map, s_map
+
+
+def _get_expert_mat(base_obj: Any, ov_map: Dict[int, np.ndarray], e: int) -> np.ndarray:
+    if e in ov_map:
+        return ov_map[e]
+    if isinstance(base_obj, (list, tuple)):
+        return _to_np(base_obj[e])
+    return base_obj[e]
+
+
+def iter_packed_experts(path: Path) -> Tuple[List[Tuple[bytes, int, int, int, int, int, int, int, int, Tuple[int, ...]]], dict]:
+    """Load one layer file (256 experts) with independent per-expert gate/up/down code_id support."""
     raw = load_layer_dict(path)
-    gate = _to_np(_pick(raw, ("gate", "gate_words", "gate_t2", "w_gate", "gate_proj")))
-    up = _to_np(_pick(raw, ("up", "up_words", "up_t2", "w_up", "up_proj")))
-    dn_base = _to_np(_pick(raw, ("dn_t2", "dn_t2_words", "down_t2", "dn", "down", "dn_words", "down_words", "down_proj")))
+    gate_raw = _pick(raw, ("gate_experts", "gate", "gate_words", "gate_t2", "w_gate", "gate_proj"))
+    up_raw = _pick(raw, ("up_experts", "up", "up_words", "up_t2", "w_up", "up_proj"))
+    dn_raw = _pick(raw, ("dn_experts", "down_experts", "dn_t2", "dn_t2_words", "down_t2", "dn", "down", "dn_words", "down_words", "down_proj"))
+    gate = gate_raw if isinstance(gate_raw, (list, tuple)) else _to_np(gate_raw)
+    up = up_raw if isinstance(up_raw, (list, tuple)) else _to_np(up_raw)
+    dn_base = dn_raw if isinstance(dn_raw, (list, tuple)) else _to_np(dn_raw)
     sr_g = _to_np(_pick(raw, ("s_row_gate", "gate_scales", "srow_gate", "s_gate")))
     sr_u = _to_np(_pick(raw, ("s_row_up", "up_scales", "srow_up", "s_up")))
-    sr_d = _to_np(_pick(raw, ("s_row_dn", "dn_t2_scales", "s_row_down", "srow_dn", "s_dn")))
+    sr_d = _to_np(_pick(raw, ("s_row_dn", "dn_t2_scales", "dn_scales", "s_row_down", "srow_dn", "s_dn")))
     in_gu = _pick(raw, ("in_signs_gu", "insigns_gu"), required=False)
     in_dn = _pick(raw, ("in_signs_dn", "in_signs_down", "insigns_dn"), required=False)
     out_dn = _pick(raw, ("out_signs_dn", "out_signs_down", "outsigns_dn"), required=False)
@@ -380,22 +449,9 @@ def iter_packed_experts(path: Path) -> Tuple[List[Tuple[bytes, int, int, int, in
     out_g_np = _to_np(out_g if out_g is not None else out_gu) if (out_g is not None or out_gu is not None) else None
     out_u_np = _to_np(out_u if out_u is not None else out_gu) if (out_u is not None or out_gu is not None) else None
 
-    t4_map: Dict[int, np.ndarray] = {}
-    t4_s_map: Dict[int, np.ndarray] = {}
-    t4_idx = _pick(raw, ("dn_t4_indices", "t4_indices", "down_t4_indices"), required=False)
-    t4_w = _pick(raw, ("dn_t4_words", "t4_words", "down_t4_words", "dn_t4"), required=False)
-    t4_s = _pick(raw, ("dn_t4_scales", "t4_scales", "down_t4_scales"), required=False)
-    if t4_idx is not None and t4_w is not None:
-        idxs = _to_np(t4_idx).ravel().tolist()
-        ws = _to_np(t4_w)
-        ss = _to_np(t4_s) if t4_s is not None else None
-        assert len(idxs) == ws.shape[0], f"{path}: dn_t4_indices len={len(idxs)} != dn_t4_words[0]={ws.shape[0]}"
-        if ss is not None:
-            assert len(idxs) == ss.shape[0], f"{path}: dn_t4_indices len={len(idxs)} != dn_t4_scales[0]={ss.shape[0]}"
-        for j, ei in enumerate(idxs):
-            t4_map[int(ei)] = ws[j]
-            if ss is not None:
-                t4_s_map[int(ei)] = ss[j]
+    g_ov_w, g_ov_s = _collect_proj_overrides(raw, ("gate", "g"))
+    u_ov_w, u_ov_s = _collect_proj_overrides(raw, ("up", "u"))
+    d_ov_w, d_ov_s = _collect_proj_overrides(raw, ("dn", "down"))
 
     meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
     def _meta_scalar(keys, default):
@@ -404,8 +460,8 @@ def iter_packed_experts(path: Path) -> Tuple[List[Tuple[bytes, int, int, int, in
             v = _scalar(meta, keys, None)
         return default if v is None else v
 
-    n_exp = gate.shape[0]
-    assert n_exp == 256 and up.shape[0] == 256 and dn_base.shape[0] == 256, f"{path}: expected 256 experts"
+    n_exp = len(gate)
+    assert n_exp == 256 and len(up) == 256 and len(dn_base) == 256, f"{path}: expected 256 experts"
     rot_in_def = int(_meta_scalar(("rot_in",), 512))
     rot_out_def = int(_meta_scalar(("rot_out",), 128))
     rot_in_gu = int(_meta_scalar(("rot_in_gu",), rot_in_def))
@@ -422,28 +478,39 @@ def iter_packed_experts(path: Path) -> Tuple[List[Tuple[bytes, int, int, int, in
 
     in_gu_shared = in_gu_np is not None and in_gu_np.ndim == 1
     out_list = []
-    t4_cnt = 0
+    proj_code_counts: Dict[str, Dict[str, int]] = {"gate": {}, "up": {}, "down": {}}
+    t4_dn_cnt = 0
+    t4_tot_cnt = 0
     for e in range(n_exp):
-        gw, uw = gate[e], up[e]
-        dw = t4_map[e] if e in t4_map else dn_base[e]
-        if dw.shape[2] == 32:
-            t4_cnt += 1
+        gw = _get_expert_mat(gate, g_ov_w, e)
+        uw = _get_expert_mat(up, u_ov_w, e)
+        dw = _get_expert_mat(dn_base, d_ov_w, e)
+        for pname, mat in (("gate", gw), ("up", uw), ("down", dw)):
+            cname = WC_TO_SPEC[int(mat.shape[2])][4]
+            proj_code_counts[pname][cname] = proj_code_counts[pname].get(cname, 0) + 1
+            if cname == "t4":
+                t4_tot_cnt += 1
+                if pname == "down":
+                    t4_dn_cnt += 1
         sg_in = in_gu_np if in_gu_shared else (in_gu_np[e] if in_gu_np is not None else None)
         sg_og = out_g_np[e] if (out_g_np is not None and out_g_np.ndim == 2) else out_g_np
         sg_ou = out_u_np[e] if (out_u_np is not None and out_u_np.ndim == 2) else out_u_np
         sd_in = in_dn_np[e] if in_dn_np is not None else None
         sd_out = out_dn_np[e] if out_dn_np is not None else None
 
-        bg, gq, ag = build_ftq1_blob(gw, sr_g[e], in_signs=sg_in, out_signs=sg_og,
+        sg_row = g_ov_s[e] if e in g_ov_s else sr_g[e]
+        su_row = u_ov_s[e] if e in u_ov_s else sr_u[e]
+        sd_row = d_ov_s[e] if e in d_ov_s else sr_d[e]
+
+        bg, gq, ag = build_ftq1_blob(gw, sg_row, in_signs=sg_in, out_signs=sg_og,
                                      rot_in=rot_in_gu, rot_out=rot_out_gu,
-                                     unit_override=unit_map.get(gw.shape[2]), post_sv=post_sv)
-        bu, uq, au = build_ftq1_blob(uw, sr_u[e], in_signs=sg_in, out_signs=sg_ou,
+                                     unit_override=unit_map.get(int(gw.shape[2])), post_sv=post_sv)
+        bu, uq, au = build_ftq1_blob(uw, su_row, in_signs=sg_in, out_signs=sg_ou,
                                      rot_in=rot_in_gu, rot_out=rot_out_gu,
-                                     unit_override=unit_map.get(uw.shape[2]), post_sv=post_sv)
-        sd_row = t4_s_map[e] if e in t4_s_map else sr_d[e]
+                                     unit_override=unit_map.get(int(uw.shape[2])), post_sv=post_sv)
         bd, dq, ad = build_ftq1_blob(dw, sd_row, in_signs=sd_in, out_signs=sd_out,
                                      rot_in=rot_in_dn, rot_out=rot_out_dn,
-                                     unit_override=unit_map.get(dw.shape[2]), post_sv=post_sv)
+                                     unit_override=unit_map.get(int(dw.shape[2])), post_sv=post_sv)
         gb, ub, db = len(bg), len(bu), len(bd)
         assert gb % 128 == 0 and ub % 128 == 0 and db % 128 == 0
         pay = gb + ub + db
@@ -459,37 +526,82 @@ def iter_packed_experts(path: Path) -> Tuple[List[Tuple[bytes, int, int, int, in
             max(ag[6], au[6], ad[6]),
         )
         out_list.append((rec, pay, gb, ub, db, gq, uq, dq, rot_in_gu, aud))
-    meta = {
-        "n_t4": t4_cnt, "rot_in_gu": rot_in_gu, "rot_in_dn": rot_in_dn,
+    meta_out = {
+        "n_t4": t4_dn_cnt, "n_t4_total_mats": t4_tot_cnt,
+        "proj_code_counts": proj_code_counts,
+        "rot_in_gu": rot_in_gu, "rot_in_dn": rot_in_dn,
         "rot_out_gu": rot_out_gu, "rot_out_dn": rot_out_dn, "post_sv": post_sv,
         "has_in_gu": in_gu_np is not None, "has_in_dn": in_dn_np is not None,
         "has_out_dn": out_dn_np is not None, "has_out_gu": out_g_np is not None,
     }
-    return out_list, meta
+    return out_list, meta_out
 
 
 # =============================================================================
 # 3. Sidecar `lm_head` Loader (`.q4sc` + sibling `.q4sc.json`)
 # =============================================================================
 
-def load_lm_head_sidecar(q4sc_path: Path) -> dict:
+def load_sidecar_entries(q4sc_path: Path) -> List[dict]:
+    """Load one or more tensor entries from a `.q4sc` + sibling `.q4sc.json` sidecar."""
     jp = Path(str(q4sc_path) + ".json")
     if not jp.exists():
         raise FileNotFoundError(f"Missing sibling sidecar metadata JSON: {jp}")
     entries = json.loads(jp.read_text(encoding="utf-8"))
     if isinstance(entries, dict):
         entries = [entries]
-    cand = [e for e in entries if int(e.get("tid", -1)) == 2]
-    assert len(cand) == 1, f"Expected 1 tid=2 lm_head entry in {jp}, got {len(cand)}"
-    info = dict(cand[0])
     actual_sz = q4sc_path.stat().st_size
-    off = int(info.get("offset", 0))
-    nb = int(info["nbytes"])
-    assert off >= 0 and off + nb <= actual_sz, f"Sidecar range [{off}, {off+nb}) exceeds {actual_sz}"
-    sa = info.get("scale_audit", {})
-    assert int(sa.get("nan", 0)) == 0 and int(sa.get("inf", 0)) == 0, f"Sidecar scale_audit has NaN/Inf: {sa}"
-    info["path"] = q4sc_path
+    out: List[dict] = []
+    for raw_e in entries:
+        info = dict(raw_e)
+        off = int(info.get("offset", 0))
+        nb = int(info["nbytes"])
+        assert off >= 0 and off + nb <= actual_sz, f"Sidecar range [{off}, {off+nb}) exceeds {actual_sz}"
+        sa = info.get("scale_audit", {})
+        assert int(sa.get("nan", 0)) == 0 and int(sa.get("inf", 0)) == 0, f"Sidecar scale_audit has NaN/Inf: {sa}"
+        info["path"] = q4sc_path
+        out.append(info)
+    return out
+
+
+def load_lm_head_sidecar(q4sc_path: Path, *, allow_w4_lm_head: bool = False) -> dict:
+    entries = load_sidecar_entries(q4sc_path)
+    cand = [e for e in entries if int(e.get("tid", -1)) == 2]
+    assert len(cand) == 1, f"Expected 1 tid=2 lm_head entry in {q4sc_path}.json, got {len(cand)}"
+    info = cand[0]
+    if int(info["fmt_id"]) == Q4_QT_HVX_W4_G64 and not allow_w4_lm_head:
+        raise ValueError(
+            "Refusing W4_G64 (fmt_id=42) lm_head sidecar per NG-QUANT-03! "
+            "Use W6_G64 (fmt_id=41, ~388 MiB) or Q8_G64 (fmt_id=40), or pass --allow-w4-lm-head explicitly."
+        )
     return info
+
+
+def load_dense_sidecars(
+    sidecar_paths: Sequence[Path],
+    *,
+    ple_bf16_sidecar: Optional[Path] = None,
+) -> Dict[Tuple[int, int], dict]:
+    """Load dense tensor replacement sidecars keyed by (tid, layer_id).
+    Supports BF16 ple_proj (tid=60,61 layer=1), BF16/Q8 HC (tid=11..19), or any dense tensor."""
+    merged: Dict[Tuple[int, int], dict] = {}
+    all_paths = list(sidecar_paths)
+    if ple_bf16_sidecar is not None:
+        all_paths.append(ple_bf16_sidecar)
+    for sp in all_paths:
+        for e in load_sidecar_entries(sp):
+            tid = int(e["tid"])
+            lid = int(e.get("layer", 65535))
+            if tid in (1, 2, 6, 7):
+                continue
+            if sp == ple_bf16_sidecar:
+                assert tid in (Q4_TID_PLE_KEY, Q4_TID_PLE_VALUE) and lid == 1, (
+                    f"--ple-proj-bf16 expects tid in (60,61) layer=1, got tid={tid} layer={lid}"
+                )
+                assert int(e["fmt_id"]) == Q4_QT_BF16, (
+                    f"--ple-proj-bf16 expects Q4_QT_BF16 (fmt_id=2), got fmt_id={e['fmt_id']}"
+                )
+            merged[(tid, lid)] = e
+    return merged
 
 
 # =============================================================================
@@ -552,7 +664,10 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
         f.seek(edir_off)
         eraw = f.read(ecnt * 128)
         qtype_hist: Dict[int, int] = {}
+        proj_qtype_hist: Dict[str, Dict[str, int]] = {"gate": {}, "up": {}, "down": {}}
         size_hist_kib: Dict[int, int] = {}
+        pad_waste_bytes = 0
+        payload_bytes_tot = 0
         max_seen = 0
         ftq_checked = 0
         for i in range(ecnt):
@@ -568,9 +683,15 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
             max_seen = max(max_seen, tot)
             if i < n_layers * 256:
                 size_hist_kib[tot // 1024] = size_hist_kib.get(tot // 1024, 0) + 1
+                pad_waste_bytes += (tot - pay)
+                payload_bytes_tot += pay
+                for pname, pq in (("gate", gq), ("up", uq), ("down", dq)):
+                    qn = V4_QT_NAMES.get(pq, str(pq))
+                    proj_qtype_hist[pname][qn] = proj_qtype_hist[pname].get(qn, 0) + 1
             for q in (gq, uq, dq):
                 qtype_hist[q] = qtype_hist.get(q, 0) + 1
-            if lmode == Q4_LAYOUT_HVX_FITQ32 and (i % 64 == 0 or dq == Q4_QT_HVX_FITQ_T4 or i == n_layers * 256 - 1):
+            is_mixed = (gq != Q4_QT_HVX_FITQ_T2 or uq != Q4_QT_HVX_FITQ_T2 or dq != Q4_QT_HVX_FITQ_T2)
+            if lmode == Q4_LAYOUT_HVX_FITQ32 and (i % 64 == 0 or is_mixed or i == n_layers * 256 - 1):
                 for m_off, m_b, m_q, exp_r, exp_c in ((go, gb, gq, 512, 2048), (uo, ub, uq, 512, 2048), (do, db, dq, 2048, 512)):
                     f.seek(fo + m_off)
                     mh = struct.unpack(_FTQ1_HDR_FMT, f.read(128))
@@ -584,6 +705,11 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
                     exp_lay = ftq1_matrix_layout(nr, nc, wc, bool(flg & 1), bool(flg & 2))
                     if (toff, soff, ioff, ooff, m_b) != exp_lay:
                         issues.append(f"expert {i} FTQ1 offsets {(toff,soff,ioff,ooff,m_b)} != {exp_lay}")
+                    exp_c256, exp_unit = WC_TO_SPEC[wc][2], WC_TO_SPEC[wc][3]
+                    if c256 != exp_c256:
+                        issues.append(f"expert {i} FTQ1 c256={c256} != {exp_c256}")
+                    if struct.pack("<f", unit) != struct.pack("<f", exp_unit):
+                        issues.append(f"expert {i} FTQ1 unit={unit:.9f} != canonical {exp_unit:.9f}")
                     f.seek(fo + m_off + soff)
                     sr_u16 = np.frombuffer(f.read(nr * 2), dtype="<u2")
                     exp_f = (sr_u16 >> 10) & 0x1F
@@ -613,9 +739,32 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
         "ftq1_headers_checked": ftq_checked,
         "lm_head_tids": {str(k): v for k, v in sorted(lm_tids.items())},
         "size_hist_kib": {str(k): v for k, v in sorted(size_hist_kib.items())},
+        "page_pad_waste_bytes": pad_waste_bytes,
+        "page_pad_waste_pct": round(100.0 * pad_waste_bytes / max(payload_bytes_tot + pad_waste_bytes, 1), 4),
+        "proj_qtype_hist": proj_qtype_hist,
         "qtype_hist": {V4_QT_NAMES.get(k, str(k)): v for k, v in sorted(qtype_hist.items())},
+        "arm18_hvx_native_only": not any(k in qtype_hist for k in (Q4_QT_HVX_FITQ_T2P5, Q4_QT_HVX_FITQ_T3)),
         "issues": issues,
     }
+
+
+def _apply_sidecar_to_tdesc(td: list, new_fo: int, sc: dict, compute_crc: bool) -> None:
+    nb = int(sc["nbytes"])
+    td[0] = new_fo
+    td[1] = nb
+    for p in range(6):
+        td[6 + p] = 0
+        td[12 + p] = 0
+    td[12] = nb  # plane_size[0]
+    td[18] = int(sc.get("flags", td[18]))
+    td[19] = int(sc.get("fwht_seed", 0))
+    td[20] = crc32_file(sc["path"], int(sc.get("offset", 0)), nb) if compute_crc else 0
+    td[24] = int(sc["fmt_id"])
+    td[25] = int(sc.get("fwht", 0 if int(sc["fmt_id"]) == Q4_QT_BF16 else td[25]))
+    td[26] = int(sc.get("layout_mode", Q4_LAYOUT_ROW_MAJOR if int(sc["fmt_id"]) == Q4_QT_BF16 else td[26]))
+    td[28] = int(sc.get("n_planes", 1))
+    td[30] = int(sc.get("group_size", 1 if int(sc["fmt_id"]) == Q4_QT_BF16 else td[30]))
+    td[31] = int(sc.get("scale_exp_bias", 0 if int(sc["fmt_id"]) == Q4_QT_BF16 else td[31]))
 
 
 def merge_v4(
@@ -624,16 +773,20 @@ def merge_v4(
     out_q4rm: Path,
     *,
     lm_head_sidecar: Optional[Path] = None,
+    ple_bf16_sidecar: Optional[Path] = None,
+    dense_sidecars: Sequence[Path] = (),
+    allow_w4_lm_head: bool = False,
     mtp_fitq: Optional[Path] = None,
-    profile_label: str = "Q4-RM11-FITQ-V4-ram95g",
+    profile_label: str = "Q4-RM11-FITQ-V4-v104",
     compute_crc: bool = True,
     pin_budget_gib: float = 8.0,
     dry_run: bool = False,
-    dry_run_t4_count: int = 128,
+    dry_run_t4_count: int = 1024,
 ) -> dict:
     if not dry_run:
         _check_not_immutable(out_q4rm)
-    sc = load_lm_head_sidecar(lm_head_sidecar) if lm_head_sidecar is not None else None
+    sc = load_lm_head_sidecar(lm_head_sidecar, allow_w4_lm_head=allow_w4_lm_head) if lm_head_sidecar is not None else None
+    dense_ov = load_dense_sidecars(dense_sidecars, ple_bf16_sidecar=ple_bf16_sidecar)
 
     with open(base_q4rm, "rb") as fb:
         hdr = bytearray(fb.read(4096))
@@ -642,16 +795,46 @@ def merge_v4(
         n_layers, n_mtp = struct.unpack_from("<II", hdr, 32)
         segs = list(struct.unpack_from("<16Q", hdr, 192))
         (tdir_off, tcnt, edir_off, ecnt, old_meta_off, old_meta_b,
-         d_off, d_b, lm_off, lm_b, old_e_off, old_e_b, old_exp_off, old_exp_b,
+         d_off, old_d_b, old_lm_off, old_lm_b, old_e_off, old_e_b, old_exp_off, old_exp_b,
          old_mtp_off, old_mtp_b) = segs
-        assert old_exp_off % 4096 == 0 and d_off < lm_off < old_exp_off
+        assert old_exp_off % 4096 == 0 and d_off < old_lm_off < old_exp_off
 
         fb.seek(tdir_off)
         old_traw = bytearray(fb.read(tcnt * 128))
         fb.seek(edir_off)
         old_eraw = bytearray(fb.read(ecnt * 128))
 
-        # Locate tid=2 output.weight if sidecar splice requested
+        # Plan dense segment rebuild if any dense sidecars (e.g. BF16 ple_proj, BF16 HC) are requested
+        dense_plan: List[Tuple[int, int, int, Optional[dict]]] = []  # (td_idx, old_fo, new_fo, sc_or_None)
+        matched_dense: set = set()
+        if dense_ov:
+            dense_items = []
+            for i in range(tcnt):
+                fo_i, bs_i = struct.unpack_from("<QQ", old_traw, i * 128)
+                tid_i, lid_i = struct.unpack_from("<HH", old_traw, i * 128 + 96)
+                if bs_i > 0 and d_off <= fo_i < d_off + old_d_b:
+                    dense_items.append((fo_i, i, bs_i, tid_i, lid_i))
+            dense_items.sort(key=lambda x: x[0])
+            cur_d = d_off
+            for fo_i, i, bs_i, tid_i, lid_i in dense_items:
+                ov = dense_ov.get((tid_i, lid_i))
+                if ov is not None:
+                    matched_dense.add((tid_i, lid_i))
+                align_req = Q4_ALIGN_PAGE if (fo_i % Q4_ALIGN_PAGE == 0 and ov is None and bs_i >= 4096) else Q4_ALIGN_VEC
+                cur_d = align_up(cur_d, align_req)
+                new_bs = int(ov["nbytes"]) if ov is not None else bs_i
+                dense_plan.append((i, fo_i, cur_d, ov))
+                cur_d += new_bs
+            missing_ov = sorted(set(dense_ov.keys()) - matched_dense)
+            assert not missing_ov, f"Dense sidecar (tid, layer) not found in base dense segment: {missing_ov}"
+            new_d_b = align_up(cur_d - d_off, Q4_ALIGN_PAGE)
+        else:
+            new_d_b = old_d_b
+
+        new_lm_off = align_up(d_off + new_d_b, Q4_ALIGN_PAGE)
+        delta_lm_base = new_lm_off - old_lm_off
+
+        # Locate tid=2 output.weight if lm_head sidecar splice requested
         lm_td_idx = -1
         old_lm_w_off = old_lm_w_b = old_lm_tail_off = old_lm_tail_b = 0
         if sc is not None:
@@ -661,35 +844,37 @@ def merge_v4(
                     lm_td_idx = i
                     old_lm_w_off, old_lm_w_b = struct.unpack_from("<QQ", old_traw, i * 128)
                     break
-            assert lm_td_idx >= 0 and old_lm_w_off == lm_off, f"Base tid=2 must start at lm_off={lm_off}"
-            # Find start of sibling tensors inside lm_head segment (e.g. tid=6 W1_SIGN shortlist, tid=7 rnorm)
+            assert lm_td_idx >= 0 and old_lm_w_off == old_lm_off, f"Base tid=2 must start at lm_off={old_lm_off}"
             sib_offs = []
             for i in range(tcnt):
                 fo, bs = struct.unpack_from("<QQ", old_traw, i * 128)
-                if i != lm_td_idx and bs > 0 and lm_off <= fo < lm_off + lm_b:
+                if i != lm_td_idx and bs > 0 and old_lm_off <= fo < old_lm_off + old_lm_b:
                     sib_offs.append(fo)
-            old_lm_tail_off = min(sib_offs) if sib_offs else (lm_off + lm_b)
-            old_lm_tail_b = (lm_off + lm_b) - old_lm_tail_off
+            old_lm_tail_off = min(sib_offs) if sib_offs else (old_lm_off + old_lm_b)
+            old_lm_tail_b = (old_lm_off + old_lm_b) - old_lm_tail_off
             new_lm_w_b = int(sc["nbytes"])
-            new_lm_tail_off = align_up(lm_off + new_lm_w_b, Q4_ALIGN_PAGE)
-            new_lm_b = align_up((new_lm_tail_off - lm_off) + old_lm_tail_b, Q4_ALIGN_PAGE)
+            new_lm_tail_off = align_up(new_lm_off + new_lm_w_b, Q4_ALIGN_PAGE)
+            new_lm_b = align_up((new_lm_tail_off - new_lm_off) + old_lm_tail_b, Q4_ALIGN_PAGE)
             delta_mid = new_lm_tail_off - old_lm_tail_off
-            new_e_off = align_up(lm_off + new_lm_b, Q4_ALIGN_PAGE) if old_e_b > 0 else 0
-            delta_emb = (new_e_off - old_e_off) if old_e_b > 0 else 0
-            new_exp_off = align_up((new_e_off + old_e_b) if old_e_b > 0 else (lm_off + new_lm_b), Q4_ALIGN_PAGE)
         else:
             new_lm_w_b = 0
-            new_lm_b = lm_b
-            new_e_off = old_e_off
-            delta_mid = delta_emb = 0
-            new_exp_off = old_exp_off
+            new_lm_tail_off = 0
+            new_lm_b = old_lm_b
+            delta_mid = delta_lm_base
 
-        # Exact per-expert sizes (t2 = 776 KiB, t4-down = 1,032 KiB)
+        new_e_off = align_up(new_lm_off + new_lm_b, Q4_ALIGN_PAGE) if old_e_b > 0 else 0
+        delta_emb = (new_e_off - old_e_off) if old_e_b > 0 else 0
+        new_exp_off = align_up((new_e_off + old_e_b) if old_e_b > 0 else (new_lm_off + new_lm_b), Q4_ALIGN_PAGE)
+
+        # Exact per-expert slab sizes across independent gate/up/down combinations
         gb_t2 = ftq1_matrix_layout(512, 2048, 16, True, False)[4]
+        gb_t4 = ftq1_matrix_layout(512, 2048, 32, True, False)[4]
         db_t2 = ftq1_matrix_layout(2048, 512, 16, True, True)[4]
         db_t4 = ftq1_matrix_layout(2048, 512, 32, True, True)[4]
-        exp_t2_b = align_up(2 * gb_t2 + db_t2, Q4_ALIGN_PAGE)  # 794,624 B = 776 KiB
-        exp_t4_b = align_up(2 * gb_t2 + db_t4, Q4_ALIGN_PAGE)  # 1,056,768 B = 1,032 KiB
+        exp_0t4_b = align_up(2 * gb_t2 + db_t2, Q4_ALIGN_PAGE)  # 776 KiB (t2/t2/t2)
+        exp_1t4_b = align_up(2 * gb_t2 + db_t4, Q4_ALIGN_PAGE)  # 1,032 KiB (1x t4)
+        exp_2t4_b = align_up(gb_t4 + gb_t2 + db_t4, Q4_ALIGN_PAGE)  # 1,288 KiB (2x t4)
+        exp_3t4_b = align_up(2 * gb_t4 + db_t4, Q4_ALIGN_PAGE)  # 1,544 KiB (3x t4)
 
         have_layers = v4_dir.exists() and all(
             any((v4_dir / pat).exists() for pat in (f"layer_{l:02d}.pt", f"layer_{l:02d}.npz", f"layer_{l}.pt", f"layer_{l}.npz"))
@@ -697,25 +882,31 @@ def merge_v4(
         )
         if dry_run and not have_layers:
             n_tot_exp = n_layers * 256
-            nt4 = min(max(0, int(dry_run_t4_count)), n_tot_exp)
-            nt2 = n_tot_exp - nt4
-            proj_exp_b = nt2 * exp_t2_b + nt4 * exp_t4_b
-            proj_mtp_b = old_mtp_b if mtp_fitq is None else align_up(256 * exp_t2_b + 60 * 1024 * 1024, Q4_ALIGN_PAGE)
+            nt4_mats = min(max(0, int(dry_run_t4_count)), n_tot_exp * 3)
+            proj_exp_b = n_tot_exp * exp_0t4_b + nt4_mats * (256 * 1024)
+            proj_mtp_b = old_mtp_b if mtp_fitq is None else align_up(256 * exp_0t4_b + 60 * 1024 * 1024, Q4_ALIGN_PAGE)
             proj_file_b = align_up(new_exp_off + proj_exp_b + proj_mtp_b + 4096, Q4_ALIGN_PAGE)
-            wt_dma_b = d_b + new_lm_b + proj_exp_b
+            wt_dma_b = new_d_b + new_lm_b + proj_exp_b
             gdn_s_b = 30 * 32 * 128 * 128 * 4  # FP32 GDN recurrent state (60.0 MiB)
             kv_4k_b = 4096 * (10560 + 5440)    # k8v4 G=64 @ 4K ctx (62.5 MiB)
-            scratch_b = 148 * 1024 * 1024
+            scratch_b = 149 * 1024 * 1024
             lm_no_sl_b = (int(sc["nbytes"]) if sc is not None else new_lm_b)
             sl_b = new_lm_b - lm_no_sl_b
             plan = {
                 "mode": "projected_dry_run (layer files not yet present)",
                 "base_q4rm": base_q4rm.name,
                 "lm_head_sidecar": sc["path"].name if sc else None,
-                "expert_record_kib": {"t2": exp_t2_b // 1024, "t4_down": exp_t4_b // 1024, "slab_waste_bytes": 0},
-                "expert_counts": {"t2": nt2, "t4_down": nt4, "total": n_tot_exp},
+                "dense_sidecars_matched": [f"tid={t}:L{l}" for (t, l) in sorted(matched_dense)],
+                "expert_record_slabs_kib": {
+                    "t2_t2_t2": exp_0t4_b // 1024,
+                    "1x_t4": exp_1t4_b // 1024,
+                    "2x_t4": exp_2t4_b // 1024,
+                    "3x_t4": exp_3t4_b // 1024,
+                },
+                "projected_t4_matrices": nt4_mats,
                 "segments_mib": {
-                    "dense": round(d_b / 1048576, 2),
+                    "dense": round(new_d_b / 1048576, 2),
+                    "dense_delta_vs_base": round((new_d_b - old_d_b) / 1048576, 2),
                     "lm_head_weights": round(lm_no_sl_b / 1048576, 2),
                     "lm_head_shortlist_rnorm": round(sl_b / 1048576, 2),
                     "embed_bf16_ufs_0ram": round(old_e_b / 1048576, 2),
@@ -729,7 +920,7 @@ def merge_v4(
                 "dma_buf_ram_table_gib": {
                     "weights_dense_plus_lm_plus_sl_plus_exp": round(wt_dma_b / (1024 ** 3), 3),
                     "weights_without_shortlist": round((wt_dma_b - sl_b) / (1024 ** 3), 3),
-                    "runtime_gdn_fp32_60m_kv4k_62m_scratch_148m": round((gdn_s_b + kv_4k_b + scratch_b) / (1024 ** 3), 3),
+                    "runtime_gdn_fp32_60m_kv4k_62m_scratch_149m": round((gdn_s_b + kv_4k_b + scratch_b) / (1024 ** 3), 3),
                     "total_dma_buf_with_4k_kv": round((wt_dma_b + gdn_s_b + kv_4k_b + scratch_b) / (1024 ** 3), 3),
                     "total_dma_buf_no_shortlist_4k_kv": round((wt_dma_b - sl_b + gdn_s_b + kv_4k_b + scratch_b) / (1024 ** 3), 3),
                     "headroom_vs_11_0_gib_memavail": round(11.0 - (wt_dma_b + gdn_s_b + kv_4k_b + scratch_b) / (1024 ** 3), 3),
@@ -746,7 +937,8 @@ def merge_v4(
                 "base_q4rm": base_q4rm.name,
                 "n_layers": n_layers,
                 "lm_head_sidecar": sc["path"].name if sc else None,
-                "dense_mib": round(d_b / 1048576, 2),
+                "dense_sidecars_matched": [f"tid={t}:L{l}" for (t, l) in sorted(matched_dense)],
+                "dense_mib": round(new_d_b / 1048576, 2),
                 "lm_head_mib": round(new_lm_b / 1048576, 2),
                 "embed_mib": round(old_e_b / 1048576, 2),
                 "new_exp_off": new_exp_off,
@@ -761,62 +953,88 @@ def merge_v4(
         new_traw = bytearray(old_traw)
         new_eraw = bytearray(old_eraw)
 
+        # Update dense descriptors if dense sidecars rebuilt dense segment
+        for td_idx, old_fo_d, new_fo_d, ov in dense_plan:
+            td = list(struct.unpack_from(_TDESC_FMT, new_traw, td_idx * 128))
+            if ov is not None:
+                _apply_sidecar_to_tdesc(td, new_fo_d, ov, compute_crc)
+            else:
+                td[0] = new_fo_d
+            struct.pack_into(_TDESC_FMT, new_traw, td_idx * 128, *td)
+
         # Update lm_head tid=2 + shift sibling lm_head & embed tensor descriptors
         if sc is not None:
             td2 = list(struct.unpack_from(_TDESC_FMT, new_traw, lm_td_idx * 128))
-            td2[0] = lm_off
-            td2[1] = new_lm_w_b
-            td2[12] = new_lm_w_b  # plane_size[0]
-            td2[18] = int(sc.get("flags", td2[18]))
-            td2[19] = int(sc.get("fwht_seed", 0))
-            td2[20] = crc32_file(sc["path"], int(sc.get("offset", 0)), new_lm_w_b) if compute_crc else 0
-            td2[24] = int(sc["fmt_id"])
-            td2[25] = int(sc.get("fwht", td2[25]))
-            td2[26] = int(sc.get("layout_mode", td2[26]))
-            td2[31] = int(sc.get("scale_exp_bias", td2[31]))
+            _apply_sidecar_to_tdesc(td2, new_lm_off, sc, compute_crc)
             struct.pack_into(_TDESC_FMT, new_traw, lm_td_idx * 128, *td2)
+        if sc is not None or delta_lm_base != 0 or delta_emb != 0:
             for i in range(tcnt):
                 if i == lm_td_idx:
                     continue
-                fo, bs = struct.unpack_from("<QQ", new_traw, i * 128)
-                if bs == 0:
+                fo_i, bs_i = struct.unpack_from("<QQ", new_traw, i * 128)
+                if bs_i == 0:
                     continue
-                if old_lm_tail_off <= fo < lm_off + lm_b:
-                    struct.pack_into("<Q", new_traw, i * 128, fo + delta_mid)
-                elif old_e_b > 0 and old_e_off <= fo < old_e_off + old_e_b:
-                    struct.pack_into("<Q", new_traw, i * 128, fo + delta_emb)
+                if sc is not None and old_lm_tail_off <= fo_i < old_lm_off + old_lm_b:
+                    struct.pack_into("<Q", new_traw, i * 128, fo_i + delta_mid)
+                elif sc is None and old_lm_off <= fo_i < old_lm_off + old_lm_b:
+                    struct.pack_into("<Q", new_traw, i * 128, fo_i + delta_lm_base)
+                elif old_e_b > 0 and old_e_off <= fo_i < old_e_off + old_e_b:
+                    struct.pack_into("<Q", new_traw, i * 128, fo_i + delta_emb)
 
         old_aud = list(struct.unpack_from(_AUDIT_FMT, hdr, 880))
         nan_c = inf_c = ovf_c = sub_c = zero_c = 0
         min_nz = float(old_aud[6]) if old_aud[6] > 0 else float("inf")
         max_sc = float(old_aud[7])
-        if sc is not None and "scale_audit" in sc:
-            sa = sc["scale_audit"]
-            ovf_c += int(sa.get("overflow", 0))
-            sub_c += int(sa.get("subnormal", 0))
-            zero_c += int(sa.get("zero", 0))
-            if sa.get("true_nz_min"):
-                min_nz = min(min_nz, float(sa["true_nz_min"]))
-            if sa.get("true_nz_max"):
-                max_sc = max(max_sc, float(sa["true_nz_max"]))
+        for sc_a in ([sc] if sc is not None else []) + [ov for (_, _, _, ov) in dense_plan if ov is not None]:
+            if "scale_audit" in sc_a:
+                sa = sc_a["scale_audit"]
+                ovf_c += int(sa.get("overflow", 0))
+                sub_c += int(sa.get("subnormal", 0))
+                zero_c += int(sa.get("zero", 0))
+                if sa.get("true_nz_min"):
+                    min_nz = min(min_nz, float(sa["true_nz_min"]))
+                if sa.get("true_nz_max"):
+                    max_sc = max(max_sc, float(sa["true_nz_max"]))
 
         new_exp_bytes = 0
+        new_exp_pay_bytes = 0
         max_exp_b = 0
-        total_t4 = 0
+        total_t4_dn = 0
+        total_t4_mats = 0
+        slab_hist_kib: Dict[int, int] = {}
+        proj_totals: Dict[str, Dict[str, int]] = {"gate": {}, "up": {}, "down": {}}
         layer_meta0: dict = {}
         exp_sizes: List[int] = [0] * (n_layers * 256)
 
         with open(tmp_out, "wb") as fo:
-            if sc is None:
+            if not dense_ov and sc is None:
                 copy_range(fb, fo, 0, old_exp_off)
             else:
-                copy_range(fb, fo, 0, lm_off)
-                with open(sc["path"], "rb") as fs:
-                    copy_range(fs, fo, int(sc.get("offset", 0)), new_lm_w_b)
-                if new_lm_tail_off > fo.tell():
-                    fo.write(b"\x00" * (new_lm_tail_off - fo.tell()))
-                if old_lm_tail_b > 0:
-                    copy_range(fb, fo, old_lm_tail_off, old_lm_tail_b)
+                if not dense_ov:
+                    copy_range(fb, fo, 0, old_lm_off)
+                else:
+                    copy_range(fb, fo, 0, d_off)
+                    for td_idx, old_fo_d, new_fo_d, ov in dense_plan:
+                        if new_fo_d > fo.tell():
+                            fo.write(b"\x00" * (new_fo_d - fo.tell()))
+                        if ov is not None:
+                            with open(ov["path"], "rb") as fs:
+                                copy_range(fs, fo, int(ov.get("offset", 0)), int(ov["nbytes"]))
+                        else:
+                            bs_orig = struct.unpack_from("<Q", old_traw, td_idx * 128 + 8)[0]
+                            copy_range(fb, fo, old_fo_d, bs_orig)
+                    if new_lm_off > fo.tell():
+                        fo.write(b"\x00" * (new_lm_off - fo.tell()))
+                assert fo.tell() == new_lm_off
+                if sc is None:
+                    copy_range(fb, fo, old_lm_off, old_lm_b)
+                else:
+                    with open(sc["path"], "rb") as fs:
+                        copy_range(fs, fo, int(sc.get("offset", 0)), new_lm_w_b)
+                    if new_lm_tail_off > fo.tell():
+                        fo.write(b"\x00" * (new_lm_tail_off - fo.tell()))
+                    if old_lm_tail_b > 0:
+                        copy_range(fb, fo, old_lm_tail_off, old_lm_tail_b)
                 if old_e_b > 0:
                     if new_e_off > fo.tell():
                         fo.write(b"\x00" * (new_e_off - fo.tell()))
@@ -830,7 +1048,11 @@ def merge_v4(
                 packed, lm_info = iter_packed_experts(layer_paths[l])
                 if l == 0:
                     layer_meta0 = lm_info
-                total_t4 += lm_info["n_t4"]
+                total_t4_dn += lm_info["n_t4"]
+                total_t4_mats += lm_info["n_t4_total_mats"]
+                for pname, cdict in lm_info["proj_code_counts"].items():
+                    for cname, cnt in cdict.items():
+                        proj_totals[pname][cname] = proj_totals[pname].get(cname, 0) + cnt
                 for e, (rec, pay, gb, ub, db, gq, uq, dq, fwht_hdr, aud) in enumerate(packed):
                     idx = l * 256 + e
                     tot = len(rec)
@@ -851,7 +1073,9 @@ def merge_v4(
                         frank, eflags, 0, fprob, ecrc,
                     )
                     new_exp_bytes += tot
+                    new_exp_pay_bytes += pay
                     exp_sizes[idx] = tot
+                    slab_hist_kib[tot // 1024] = slab_hist_kib.get(tot // 1024, 0) + 1
                     max_exp_b = max(max_exp_b, tot)
                     nan_c += aud[0]; inf_c += aud[1]; ovf_c += aud[2]; sub_c += aud[3]; zero_c += aud[4]
                     min_nz = min(min_nz, aud[5]); max_sc = max(max_sc, aud[6])
@@ -917,13 +1141,17 @@ def merge_v4(
                 except Exception:
                     old_meta = {}
             old_meta.update({
-                "harmony_version": "v4",
+                "harmony_version": "v4.1",
                 "codec": "fitq_1.0",
                 "layout": "HVX_FITQ32",
                 "base_q4rm": base_q4rm.name,
                 "lm_head_sidecar": sc["path"].name if sc else None,
+                "dense_sidecars": [f"tid={t}:L{l}" for (t, l) in sorted(matched_dense)],
                 "mtp_fitq": mtp_fitq.name if mtp_fitq else None,
-                "v4_t4_down_experts": total_t4,
+                "v4_t4_down_experts": total_t4_dn,
+                "v4_t4_total_mats": total_t4_mats,
+                "v4_proj_code_counts": proj_totals,
+                "v4_slab_hist_kib": {str(k): v for k, v in sorted(slab_hist_kib.items())},
                 "v4_avg_expert_bpw": round(avg_bpw, 4),
                 "v4_max_expert_kib": max_exp_b // 1024,
                 "v4_layer0_meta": layer_meta0,
@@ -942,7 +1170,8 @@ def merge_v4(
             struct.pack_into("<I", hdr, 140, max_exp_b)
             struct.pack_into("<f", hdr, 172, float(avg_bpw))
             segs[4], segs[5] = new_meta_off, len(meta_bytes)
-            segs[9] = new_lm_b
+            segs[7] = new_d_b
+            segs[8], segs[9] = new_lm_off, new_lm_b
             segs[10] = new_e_off
             segs[12], segs[13] = new_exp_off, new_exp_bytes
             segs[14], segs[15] = new_mtp_off, new_mtp_b
@@ -969,15 +1198,29 @@ def merge_v4(
     hx = h.hexdigest()
     (out_q4rm.parent / f"{out_q4rm.name}.sha256").write_text(f"{hx}  {out_q4rm.name}\n", encoding="utf-8")
     dt = time.time() - t0
+    wt_dma_b = new_d_b + new_lm_b + new_exp_bytes
+    rt_4k_b = (30 * 32 * 128 * 128 * 4) + (4096 * (10560 + 5440)) + (149 * 1024 * 1024)
     res = {
         "out_q4rm": str(out_q4rm), "bytes": new_total, "gb": round(new_total / 1e9, 3),
         "gib": round(new_total / (1024 ** 3), 3), "avg_expert_bpw": round(avg_bpw, 4),
-        "max_expert_kib": max_exp_b // 1024, "t4_down_experts": total_t4,
+        "max_expert_kib": max_exp_b // 1024, "t4_down_experts": total_t4_dn,
+        "t4_total_mats": total_t4_mats, "proj_code_counts": proj_totals,
+        "slab_hist_kib": {str(k): v for k, v in sorted(slab_hist_kib.items())},
+        "page_pad_waste_bytes": new_exp_bytes - new_exp_pay_bytes,
+        "segments_mib": {
+            "dense": round(new_d_b / 1048576, 2),
+            "lm_head_total": round(new_lm_b / 1048576, 2),
+            "embed_ufs": round(old_e_b / 1048576, 2),
+            "routed_fitq32": round(new_exp_bytes / 1048576, 2),
+            "mtp": round(new_mtp_b / 1048576, 2),
+        },
+        "projected_dma_buf_4k_gib": round((wt_dma_b + rt_4k_b) / (1024 ** 3), 3),
         "pinned_experts": pinned, "sha256": hx, "elapsed_sec": round(dt, 2),
     }
     print(f"[MERGED] {out_q4rm.name}: {new_total:,} B ({res['gb']:.3f} GB / {res['gib']:.3f} GiB) | "
-          f"avg={avg_bpw:.4f} bpw max_exp={max_exp_b//1024} KiB t4_dn={total_t4} pinned={pinned} "
-          f"sha={hx[:16]}... in {dt:.2f}s")
+          f"avg={avg_bpw:.4f} bpw max_exp={max_exp_b//1024} KiB t4_mats={total_t4_mats} "
+          f"slabs={res['slab_hist_kib']} dma4k={res['projected_dma_buf_4k_gib']:.3f} GiB "
+          f"pinned={pinned} sha={hx[:16]}... in {dt:.2f}s")
     return res
 
 
@@ -1065,17 +1308,28 @@ def run_selftest() -> int:
     sys.path.insert(0, str(THIS_DIR))
     import fitq_syav_codecs as fq  # noqa: E402
 
-    print("=== merge_v4_fitq_q4rm.py synthetic 1-layer mini-.q4rm self-test ===")
-    rng = np.random.default_rng(20261210)
+    print("=== merge_v4_fitq_q4rm.py synthetic 1-layer mixed-code v1.0.4 self-test ===")
+    # 0. Verify exact 0-ULP IEEE-754 parity of WC_TO_SPEC units vs fitq_ref.h / Morrowmake/fitq v1.0.4
+    exp_unit_hex = {16: 0x3C99E99B, 20: 0x3CA84241, 24: 0x3CAB35F1, 32: 0x3DF62ACF}
+    for wc, hex_ref in exp_unit_hex.items():
+        got_hex = struct.unpack("<I", struct.pack("<f", WC_TO_SPEC[wc][3]))[0]
+        assert got_hex == hex_ref, f"WC_TO_SPEC[{wc}] unit hex 0x{got_hex:08X} != 0x{hex_ref:08X}"
+    print("  [PASS] WC_TO_SPEC IEEE-754 bit parity (t2/t2p5/t3/t4): 0 ULP diff vs fitq_ref.h")
+
+    rng = np.random.default_rng(20261213)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td_s:
         td = Path(td_s)
-        base_p, v4_d, out_p, sc_p = td / "base.q4rm", td / "v4_layers", td / "out_v4.q4rm", td / "lm_w4.q4sc"
+        base_p, v4_d, out_p = td / "base.q4rm", td / "v4_layers", td / "out_v4.q4rm"
+        sc_lm_p, sc_ple_p = td / "lm_w6.q4sc", td / "ple_bf16.q4sc"
         v4_d.mkdir()
 
-        # Build synthetic base 1-layer + 1-MTP mini .q4rm w/ dense, lm_head(tid=2) + shortlist(6) + rnorm(7), embd(1), exp, mtp
-        tdir_off, tcnt = 4096, 6  # dense(0), tid=2, tid=6, tid=7, tid=1, mtp_dense(5)
+        # Synthetic base 1-layer + 1-MTP mini .q4rm w/ dense (hc + ple_key + ple_value),
+        # lm_head(tid=2) + shortlist(6) + rnorm(7), embd(1), exp, mtp
+        tdir_off, tcnt = 4096, 8  # dense_hc(0), ple_key(1), ple_val(2), tid=2(3), tid=6(4), tid=7(5), tid=1(6), mtp(7)
         edir_off, ecnt = 8192, 512
-        dense_off, dense_b = 8192 + ecnt * 128, 4096
+        dense_off = 8192 + ecnt * 128
+        # Dense layout: hc(1024B) + ple_key(1024B) + ple_val(1024B) -> 4096B page
+        dense_b = 4096
         lm_off, old_lm_w_b, sl_b, rn_b = dense_off + dense_b, 8192, 4096, 4096
         lm_b = old_lm_w_b + sl_b + rn_b
         emb_off, emb_b = lm_off + lm_b, 4096
@@ -1095,12 +1349,14 @@ def run_selftest() -> int:
 
         traw = bytearray(tcnt * 128)
         t_rows = [
-            (0, dense_off, dense_b, 10, 0, 41, 64, 5),
-            (1, lm_off, old_lm_w_b, 2, 65535, 41, 64, 5),
-            (2, lm_off + old_lm_w_b, sl_b, 6, 65535, 49, 64, 3),
-            (3, lm_off + old_lm_w_b + sl_b, rn_b, 7, 65535, 1, 0, 3),
-            (4, emb_off, emb_b, 1, 65535, 2, 0, 3),
-            (5, mtp_off, 4096, 80, 40, 40, 64, 5),
+            (0, dense_off, 1024, 10, 0, 41, 64, 5),
+            (1, dense_off + 1024, 1024, Q4_TID_PLE_KEY, 1, 41, 64, 5),
+            (2, dense_off + 2048, 1024, Q4_TID_PLE_VALUE, 1, 41, 64, 5),
+            (3, lm_off, old_lm_w_b, 2, 65535, 40, 64, 5),
+            (4, lm_off + old_lm_w_b, sl_b, 6, 65535, 49, 64, 3),
+            (5, lm_off + old_lm_w_b + sl_b, rn_b, 7, 65535, 1, 0, 3),
+            (6, emb_off, emb_b, 1, 65535, 2, 0, 3),
+            (7, mtp_off, 4096, 80, 40, 40, 64, 5),
         ]
         for idx, fo, bs, tid, lid, qt, fw, lm in t_rows:
             struct.pack_into("<QQ", traw, idx * 128, fo, bs)
@@ -1116,62 +1372,97 @@ def run_selftest() -> int:
             f.seek(0); f.write(hdr)
             f.seek(tdir_off); f.write(traw)
             f.seek(edir_off); f.write(eraw)
+            f.seek(dense_off); f.write(b"HCD0" + b"\x0A" * 1020)
             f.seek(lm_off + old_lm_w_b); f.write(b"SHRT" + b"\x11" * (sl_b - 4))
             f.seek(lm_off + old_lm_w_b + sl_b); f.write(b"RNRM" + b"\x22" * (rn_b - 4))
             f.seek(emb_off); f.write(b"EMBD" + b"\x33" * (emb_b - 4))
             f.seek(mtp_off); f.write(b"MTP!" + b"\x44" * 4092)
             f.seek(meta_off); f.write(meta_b)
 
-        # Synthetic 4 KiB W4 lm_head sidecar (shrinks 8 KiB -> 4 KiB to test shift!)
-        sc_p.write_bytes(b"LMW4" + b"\x55" * 4092)
-        Path(str(sc_p) + ".json").write_text(json.dumps([{
-            "tid": 2, "layer": 65535, "fmt_id": 42, "layout_mode": 5, "scale_exp_bias": 7,
+        # Synthetic W6_G64 lm_head sidecar (fmt_id=41, 4 KiB) + BF16 ple_proj sidecar (grows dense 4 KiB -> 8 KiB!)
+        sc_lm_p.write_bytes(b"LMW6" + b"\x55" * 4092)
+        Path(str(sc_lm_p) + ".json").write_text(json.dumps([{
+            "tid": 2, "layer": 65535, "fmt_id": Q4_QT_HVX_W6_G64, "layout_mode": 5, "scale_exp_bias": 7,
             "fwht": 64, "fwht_seed": 0, "flags": 16, "offset": 0, "nbytes": 4096,
             "scale_audit": {"nan": 0, "inf": 0, "overflow": 0, "subnormal": 0, "zero": 0,
                             "true_nz_min": 0.00073, "true_nz_max": 0.0102},
         }]), encoding="utf-8")
+        sc_ple_p.write_bytes(b"PLEK" + b"\x66" * 3068 + b"PLEV" + b"\x77" * 2044)
+        Path(str(sc_ple_p) + ".json").write_text(json.dumps([
+            {"tid": Q4_TID_PLE_KEY, "layer": 1, "fmt_id": Q4_QT_BF16, "layout_mode": Q4_LAYOUT_ROW_MAJOR,
+             "offset": 0, "nbytes": 3072},
+            {"tid": Q4_TID_PLE_VALUE, "layer": 1, "fmt_id": Q4_QT_BF16, "layout_mode": Q4_LAYOUT_ROW_MAJOR,
+             "offset": 3072, "nbytes": 2048},
+        ]), encoding="utf-8")
 
-        # Synthetic layer_00.npz with random e=0 (t2) & e=17 (t4-down!) tiles (zero-init remaining for speed)
+        # Synthetic layer_00.npz exercising independent per-expert gate/up/down code_ids across ALL 4 FITQ codes!
+        #   e=0:  t2 / t2 / t2   -> 776 KiB
+        #   e=7:  t4 / t2 / t2   -> 1032 KiB (gate-only t4!)
+        #   e=11: t2 / t4 / t4   -> 1288 KiB (up + down t4!)
+        #   e=17: t4 / t4 / t4   -> 1544 KiB (all 3 t4!)
+        #   e=23: t2p5 / t3 / t4 -> 1224 KiB (mixed t2p5/t3/t4!)
         gate = np.zeros((256, 32, 128, 16), dtype=np.uint32)
         up = np.zeros((256, 32, 128, 16), dtype=np.uint32)
         dn_t2 = np.zeros((256, 128, 32, 16), dtype=np.uint32)
-        dn_t4 = rng.integers(0, 1 << 32, size=(1, 128, 32, 32), dtype=np.uint64).astype(np.uint32)
         gate[0] = rng.integers(0, 1 << 32, size=(32, 128, 16), dtype=np.uint64).astype(np.uint32)
         up[0] = rng.integers(0, 1 << 32, size=(32, 128, 16), dtype=np.uint64).astype(np.uint32)
         dn_t2[0] = rng.integers(0, 1 << 32, size=(128, 32, 16), dtype=np.uint64).astype(np.uint32)
+        gate_t4 = rng.integers(0, 1 << 32, size=(2, 32, 128, 32), dtype=np.uint64).astype(np.uint32)   # e=7, 17
+        up_t4 = rng.integers(0, 1 << 32, size=(2, 32, 128, 32), dtype=np.uint64).astype(np.uint32)     # e=11, 17
+        dn_t4 = rng.integers(0, 1 << 32, size=(3, 128, 32, 32), dtype=np.uint64).astype(np.uint32)     # e=11, 17, 23
+        gate_t2p5 = rng.integers(0, 1 << 32, size=(1, 32, 128, 20), dtype=np.uint64).astype(np.uint32) # e=23
+        up_t3 = rng.integers(0, 1 << 32, size=(1, 32, 128, 24), dtype=np.uint64).astype(np.uint32)     # e=23
         sr_g = np.full((256, 512), 0.02, dtype=np.float16)
         sr_u = np.full((256, 512), 0.02, dtype=np.float16)
         sr_d = np.full((256, 2048), 0.015, dtype=np.float16)
         in_gu = rng.integers(0, 256, size=(256,), dtype=np.uint8)
         in_dn = rng.integers(0, 256, size=(256, 64), dtype=np.uint8)
         out_dn = rng.integers(0, 256, size=(256, 256), dtype=np.uint8)
-        np.savez(v4_d / "layer_00.npz", gate=gate, up=up, dn_t2=dn_t2,
-                 dn_t4_indices=np.array([17], dtype=np.int32), dn_t4_words=dn_t4,
-                 s_row_gate=sr_g, s_row_up=sr_u, s_row_dn=sr_d,
-                 in_signs_gu=in_gu, in_signs_dn=in_dn, out_signs_dn=out_dn,
-                 rot_in=512, rot_out=128, post_sv=True)
+        np.savez(
+            v4_d / "layer_00.npz",
+            gate=gate, up=up, dn_t2=dn_t2,
+            gate_t4_indices=np.array([7, 17], dtype=np.int32), gate_t4_words=gate_t4,
+            up_t4_indices=np.array([11, 17], dtype=np.int32), up_t4_words=up_t4,
+            dn_t4_indices=np.array([11, 17, 23], dtype=np.int32), dn_t4_words=dn_t4,
+            gate_t2p5_indices=np.array([23], dtype=np.int32), gate_t2p5_words=gate_t2p5,
+            up_t3_indices=np.array([23], dtype=np.int32), up_t3_words=up_t3,
+            s_row_gate=sr_g, s_row_up=sr_u, s_row_dn=sr_d,
+            in_signs_gu=in_gu, in_signs_dn=in_dn, out_signs_dn=out_dn,
+            rot_in=512, rot_out=128, post_sv=True,
+        )
 
-        merge_v4(base_p, v4_d, out_p, lm_head_sidecar=sc_p, compute_crc=True)
+        merge_v4(base_p, v4_d, out_p, lm_head_sidecar=sc_lm_p, ple_bf16_sidecar=sc_ple_p, compute_crc=True)
         vr = stream_verify_v4_q4rm(out_p, sample_crc=True)
         assert vr["passed"], f"Verification failed: {vr['issues']}"
-        assert vr["size_hist_kib"] == {"776": 255, "1032": 1}, f"Unexpected expert sizes: {vr['size_hist_kib']}"
+        assert vr["size_hist_kib"] == {"776": 252, "1032": 1, "1224": 1, "1288": 1, "1544": 1}, (
+            f"Unexpected mixed expert slabs: {vr['size_hist_kib']}"
+        )
 
-        # Verify shifted lm_head sidecar + shortlist + rnorm + embed + MTP bytes verbatim
+        # Verify shifted dense + BF16 ple_key/ple_val + W6_G64 lm_head + shortlist + rnorm + embed + MTP verbatim
         with open(out_p, "rb") as f:
             hdr_o = f.read(4096)
             segs_o = struct.unpack_from("<16Q", hdr_o, 192)
+            assert segs_o[7] == 8192, f"Expected dense_b=8192 after BF16 PLE growth, got {segs_o[7]}"
             f.seek(segs_o[0]); tr_o = f.read(tcnt * 128)
-            for idx, magic_b, exp_qt in ((1, b"LMW4", 42), (2, b"SHRT", 49), (3, b"RNRM", 1), (4, b"EMBD", 2), (5, b"MTP!", 40)):
+            for idx, magic_b, exp_qt in (
+                (0, b"HCD0", 41), (1, b"PLEK", Q4_QT_BF16), (2, b"PLEV", Q4_QT_BF16),
+                (3, b"LMW6", Q4_QT_HVX_W6_G64), (4, b"SHRT", 49), (5, b"RNRM", 1), (6, b"EMBD", 2), (7, b"MTP!", 40),
+            ):
                 fo_t, _ = struct.unpack_from("<QQ", tr_o, idx * 128)
                 qt_t = struct.unpack_from("<H", tr_o, idx * 128 + 100)[0]
                 f.seek(fo_t); got = f.read(4)
-                assert got == magic_b and qt_t == exp_qt, f"idx={idx}: got {got!r} qt={qt_t}"
-            # Extract packed FITQ32 tile bytes for e=0 gate (t2) and e=17 down (t4) & check vs fitq_ref.h!
+                assert got == magic_b and qt_t == exp_qt, f"idx={idx}: got {got!r} qt={qt_t} (exp {magic_b!r}/{exp_qt})"
+            # Bit-exact C11 fitq_decode_tile32_lane() across ALL 4 FITQ codecs (t2, t2p5, t3, t4) & mixed experts!
             f.seek(segs_o[2]); er_o = f.read(ecnt * 128)
             for ei, sub_idx, canon, cname, cid in (
                 (0, 0, gate[0], "t2", 0),
                 (0, 2, dn_t2[0], "t2", 0),
-                (17, 2, dn_t4[0], "t4", 3),
+                (7, 0, gate_t4[0], "t4", 3),
+                (17, 1, up_t4[1], "t4", 3),
+                (17, 2, dn_t4[1], "t4", 3),
+                (23, 0, gate_t2p5[0], "t2p5", 1),
+                (23, 1, up_t3[0], "t3", 2),
+                (23, 2, dn_t4[2], "t4", 3),
             ):
                 et = struct.unpack_from(_EDESC_FMT, er_o, ei * 128)
                 mo = (et[3], et[5], et[7])[sub_idx]
@@ -1181,7 +1472,6 @@ def run_selftest() -> int:
                 nt_r, kt, wc = canon.shape
                 n_grp = (nt_r // 32) * kt
                 t32_raw = f.read(n_grp * 32 * wc * 4)
-                # Reference decode in canonical [r_bands, kt, 32] group-lane order
                 canon_ord = canon.reshape(nt_r // 32, 32, kt, wc).transpose(0, 2, 1, 3).reshape(n_grp * 32, wc)
                 ref_u8 = fq.decode_tiles_u8(canon_ord, cname)
                 t32_p, ref_p = td / f"e{ei}_{sub_idx}.t32", td / f"e{ei}_{sub_idx}.ref"
@@ -1189,9 +1479,9 @@ def run_selftest() -> int:
                 ref_p.write_bytes(np.ascontiguousarray(ref_u8, dtype=np.uint8).tobytes())
                 cc_tag, max_abs = _compile_and_run_c_check(td, t32_p, ref_p, cid, n_grp)
                 assert max_abs == 0, f"e={ei} sub={sub_idx} max_abs={max_abs}"
-                print(f"  [PASS] e={ei:2d} sub={sub_idx} ({cname}, {n_grp*32:4d} tiles) fitq_decode_tile32_lane [{cc_tag}]: max_abs=0")
-        print(f"  [PASS] sizes={vr['size_hist_kib']} KiB (0 B slab waste), FTQ1_checked={vr['ftq1_headers_checked']}, "
-              f"sidecar/shortlist/rnorm/embd/MTP verbatim OK!")
+                print(f"  [PASS] e={ei:2d} sub={sub_idx} ({cname:4s}, {n_grp*32:4d} tiles) fitq_decode_tile32_lane [{cc_tag}]: max_abs=0")
+        print(f"  [PASS] mixed slabs={vr['size_hist_kib']} KiB, proj_qtypes={vr['proj_qtype_hist']}, "
+              f"FTQ1_checked={vr['ftq1_headers_checked']}, BF16 PLE + W6_G64 lm_head + MTP verbatim OK!")
     print("[PASS] merge_v4_fitq_q4rm.py SELFTEST PASS!")
     return 0
 
@@ -1201,13 +1491,16 @@ def main() -> int:
     ap.add_argument("--base", "--base-q4rm", dest="base", default=str(DEFAULT_BASE_Q4RM))
     ap.add_argument("--v4-dir", default=str(DEFAULT_V4_DIR))
     ap.add_argument("--out", "--out-q4rm", dest="out", default=str(DEFAULT_OUT_Q4RM))
-    ap.add_argument("--lm-head-sidecar", default=None, help="Optional .q4sc replacing tid=2 output.weight")
+    ap.add_argument("--lm-head-sidecar", default=None, help="Optional .q4sc replacing tid=2 output.weight (W6_G64/Q8_G64)")
+    ap.add_argument("--allow-w4-lm-head", action="store_true", help="Override NG-QUANT-03 guard to allow W4_G64 lm_head")
+    ap.add_argument("--ple-proj-bf16", default=None, help="Optional BF16 .q4sc replacing blk.1 ple_key(60)+ple_value(61)")
+    ap.add_argument("--dense-sidecar", action="append", default=[], help="Optional extra dense replacement .q4sc (repeatable)")
     ap.add_argument("--mtp-fitq", default=None, help="Optional layer_40_mtp.pt/.npz for blk.40 MTP experts")
-    ap.add_argument("--profile-label", default="Q4-RM11-FITQ-V4-ram95g")
+    ap.add_argument("--profile-label", default="Q4-RM11-FITQ-V4-v104")
     ap.add_argument("--pin-budget-gib", type=float, default=8.0)
     ap.add_argument("--no-crc", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--dry-run-t4-count", type=int, default=128)
+    ap.add_argument("--dry-run-t4-count", type=int, default=1024)
     ap.add_argument("--verify", action="store_true", default=True)
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -1218,6 +1511,9 @@ def main() -> int:
     merge_v4(
         Path(args.base), Path(args.v4_dir), out_p,
         lm_head_sidecar=Path(args.lm_head_sidecar) if args.lm_head_sidecar else None,
+        ple_bf16_sidecar=Path(args.ple_proj_bf16) if args.ple_proj_bf16 else None,
+        dense_sidecars=[Path(p) for p in args.dense_sidecar],
+        allow_w4_lm_head=args.allow_w4_lm_head,
         mtp_fitq=Path(args.mtp_fitq) if args.mtp_fitq else None,
         profile_label=args.profile_label,
         compute_crc=not args.no_crc,

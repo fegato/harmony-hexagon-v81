@@ -13,6 +13,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +91,8 @@ static void print_usage(const char *prog) {
         "  --sam-max-k <1..15>         Max SAM suffix draft tokens (def: adaptive 6 chained / 4..15 by hit%%)\n"
         "  --hybrid-spec               HybridSpec dynamic draft depth m in {1,2,3,4,6,7} (arXiv:2611.04055)\n"
         "  --draft-n <1..15>           Draft tokens per step (default: 2 MTP [1..7] / 7 DF2 / 15 SAM)\n"
+        "  --draft-temp-scale <f>      Draft temperature multiplier [0.0..4.0] (def: 1.0; <1 sharper, 0=greedy draft)\n"
+        "  --draft-reach-min <f>       DFlash2 cumulative-reach cutoff [0.0..0.95] (def: 0.0 = off)\n"
         "  --mtp-window <N>            Trailing prompt MTP catch-up cap (default: 4096, 0=unlimited)\n"
         "  --temp <f>                  Sampling temperature (default: 1.0, 0 = greedy)\n"
         "  --top-p <f>                 Nucleus top-p (default: 0.95)\n"
@@ -678,6 +681,27 @@ int main(int argc, char **argv) {
             gp.sam_max_k = (uint32_t)sk;
         }
         else if (strcmp(a, "--draft-n") == 0) { NEED_ARG(); gp.draft_n = atoi(argv[++i]); }
+        else if (strcmp(a, "--draft-temp-scale") == 0) {
+            NEED_ARG();
+            const char *ds = argv[++i];
+            char *endp = NULL;
+            float v = strtof(ds, &endp);
+            if (!ds[0] || !endp || *endp != '\0' || !isfinite(v) || v < 0.0f || v > 4.0f) {
+                fprintf(stderr, "Invalid --draft-temp-scale (use 0.0..4.0)\n"); return 2;
+            }
+            gp.draft_temp_scale     = v;
+            gp.draft_temp_scale_set = true;
+        }
+        else if (strcmp(a, "--draft-reach-min") == 0) {
+            NEED_ARG();
+            const char *rs = argv[++i];
+            char *endp = NULL;
+            float v = strtof(rs, &endp);
+            if (!rs[0] || !endp || *endp != '\0' || !isfinite(v) || v < 0.0f || v > 0.95f) {
+                fprintf(stderr, "Invalid --draft-reach-min (use 0.0..0.95)\n"); return 2;
+            }
+            gp.draft_reach_min = v;
+        }
         else if (strcmp(a, "--mtp-window") == 0) { NEED_ARG(); gp.mtp_window = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (strcmp(a, "--temp") == 0) { NEED_ARG(); gp.sample.temperature = strtof(argv[++i], NULL); }
         else if (strcmp(a, "--top-p") == 0) { NEED_ARG(); gp.sample.top_p = strtof(argv[++i], NULL); }

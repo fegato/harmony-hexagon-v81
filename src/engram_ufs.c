@@ -339,6 +339,9 @@ struct q4_engram_ctx {
     uint32_t           embd_qtype;
     uint32_t           embd_row_bytes;
     uint32_t           embd_row_stride;
+    pthread_mutex_t    embd_mu;
+    uint8_t           *embd_scratch;
+    size_t             embd_scratch_size;
 
     /* #260: 1-entry cache for repeated (<|image_pad|>=248056)^3 interior PLE lookup (j>=2) */
     bool               img_pad_rids_valid;
@@ -633,6 +636,7 @@ q4_engram_ctx_t *q4_engram_open(const char *engram_path, int num_threads) {
 
     pthread_mutex_init(&ctx->mu, NULL);
     pthread_mutex_init(&ctx->cache_mu, NULL);
+    pthread_mutex_init(&ctx->embd_mu, NULL);
     ctx->lru_head = Q4_ENG_LRU_NONE;
     ctx->lru_tail = Q4_ENG_LRU_NONE;
     pthread_cond_init(&ctx->cv_work, NULL);
@@ -738,6 +742,18 @@ int q4_engram_attach_token_embd(q4_engram_ctx_t *ctx,
     ctx->embd_qtype      = qtype;
     ctx->embd_row_bytes  = row_bytes;
     ctx->embd_row_stride = (row_stride >= row_bytes) ? row_stride : row_bytes;
+    /* Pre-allocate 1 reusable 4KB-aligned scratch page for n_tok==1 decode/draft (0 per-tok malloc!) */
+    size_t need = ((size_t)row_bytes + 8191u) & ~4095u;
+    pthread_mutex_lock(&ctx->embd_mu);
+    if (need > ctx->embd_scratch_size) {
+        void *sb = NULL;
+        if (posix_memalign(&sb, 4096, need) == 0 && sb) {
+            free(ctx->embd_scratch);
+            ctx->embd_scratch = (uint8_t *)sb;
+            ctx->embd_scratch_size = need;
+        }
+    }
+    pthread_mutex_unlock(&ctx->embd_mu);
     return 0;
 }
 
@@ -759,6 +775,8 @@ void q4_engram_close(q4_engram_ctx_t *ctx) {
     free(ctx->lru_entries);
     free(ctx->lru_data);
     free(ctx->lru_buckets);
+    free(ctx->embd_scratch);
+    pthread_mutex_destroy(&ctx->embd_mu);
     pthread_mutex_destroy(&ctx->cache_mu);
     pthread_mutex_destroy(&ctx->mu);
     pthread_cond_destroy(&ctx->cv_work);
@@ -1096,19 +1114,32 @@ int q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
                        ? (uint64_t)token_ids[0] : 0ULL;
         uint64_t off = ctx->embd_offset + tid * (uint64_t)ctx->embd_row_stride;
         size_t need = ((size_t)ctx->embd_row_bytes + 8191u) & ~4095u;
-        void *sb = NULL;
-        if (posix_memalign(&sb, 4096, need) != 0) return -1;
+        pthread_mutex_lock(&ctx->embd_mu);
+        uint8_t *sb = ctx->embd_scratch;
+        size_t sb_sz = ctx->embd_scratch_size;
+        bool owned_sb = false;
+        if (!sb || sb_sz < need) {
+            void *tmp = NULL;
+            if (posix_memalign(&tmp, 4096, need) != 0 || !tmp) {
+                pthread_mutex_unlock(&ctx->embd_mu);
+                return -1;
+            }
+            sb = (uint8_t *)tmp;
+            sb_sz = need;
+            owned_sb = true;
+        }
         const uint8_t *slice = NULL;
         uint64_t rb = 0;
         ssize_t r = pread_aligned(ctx->embd_fd, ctx->embd_o_direct, off,
-                                  ctx->embd_row_bytes, (uint8_t *)sb, need, &slice, &rb);
+                                  ctx->embd_row_bytes, sb, sb_sz, &slice, &rb);
         if (r >= 0) {
             if (out_raw) memcpy(out_raw, slice, ctx->embd_row_bytes);
             if (out_fp32) dequant_row_to_fp32(slice, ctx->embd_qtype, ctx->embd_dim, 1.0f, out_fp32);
             atomic_fetch_add_explicit(&ctx->stat_ufs_bytes, rb, memory_order_relaxed);
             atomic_fetch_add_explicit(&ctx->stat_rows, 1, memory_order_relaxed);
         }
-        free(sb);
+        if (owned_sb) free(sb);
+        pthread_mutex_unlock(&ctx->embd_mu);
         atomic_fetch_add_explicit(&ctx->stat_wait_ns, q4_now_ns() - t0, memory_order_relaxed);
         return (r >= 0) ? 0 : -1;
     }

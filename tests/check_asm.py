@@ -171,7 +171,7 @@ DEFAULT_FAMILY_RULES: List[KernelFamilyRule] = [
     KernelFamilyRule(
         name="hvx_elem_v81",
         patterns=[
-            r"hvx_elem", r"hvx_rmsnorm", r"hvx_rope", r"hvx_silu",
+            r"hvx_elem", r"hvx_rmsnorm", r"hvx_rope", r"hvx_sigmoid", r"hvx_silu",
             r"hvx_swiglu", r"hvx_softmax", r"hvx_topk", r"hvx_hc_", r"hvx_ple_",
             r"hvx_conv1d", r"q4_hvx_sum_sq", r"q4_hvx_vec_add", r"q4_hvx_fwht",
             r"q4_hvx_dot_(?:f16|bf16)",

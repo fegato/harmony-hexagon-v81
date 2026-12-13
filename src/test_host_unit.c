@@ -973,16 +973,42 @@ static void test_tier2_hybrid_neon(void) {
             }
             CHECK(md < 1e-4, "Path-3 work-steal (N=8>6, K=3) matches row-parallel (N=1) <1e-4");
         }
+        /* Multi-token batch (M=3 odd & M=4 even) across ALL 5 TILE32 qtypes (Q8/W6/W4/W3/W2) */
+        {
+            float xb[4 * dim], wb[4], yb[4 * dim];
+            for (uint32_t t = 0; t < 4u; t++) {
+                float sc = 1.0f + 0.15f * (float)t;
+                for (uint32_t c = 0; c < dim; c++) xb[t * dim + c] = x_in[c] * sc;
+                wb[t] = 0.75f;
+            }
+            for (uint32_t bm = 3u; bm <= 4u; bm++) {
+                memset(yb, 0, sizeof(yb));
+                q4_tier2_job_t jb_m = { &ed, ebuf, 0u, (1u << bm) - 1u, 0u, 0u };
+                q4_tier2_eval_batch(t2, xb, wb, bm, &jb_m, 1u, yb);
+                double md = 0.0;
+                for (uint32_t t = 0; t < bm; t++) {
+                    float y1[dim];
+                    memset(y1, 0, sizeof(y1));
+                    q4_tier2_job_t jb1 = { &ed, ebuf, 0u, 1u, 0u, 0u };
+                    q4_tier2_eval_batch(t2, xb + t * dim, &wb[t], 1u, &jb1, 1u, y1);
+                    for (uint32_t r = 0; r < dim; r++) {
+                        double d = fabs((double)yb[t * dim + r] - (double)y1[r]);
+                        if (d > md) md = d;
+                    }
+                }
+                CHECK(md < 1e-4, "Path-3 TILE32 multi-token batch (M=3,4) matches M=1 <1e-4");
+            }
+        }
         free(ebuf);
     }
     CHECK(all_qt_ok, "Path-3 TILE32 Q8/W6/W4/W3/W2 (bias=+7 + FWHT-64 + RS) cos >= 0.9990 vs FP32 ref");
     {
         q4_tier2_stats_t t2s;
         q4_tier2_get_stats(t2, &t2s);
-        /* 5 single-expert TILE32 evals + 1 work-steal batch of 8 W4_G64 experts = 13 experts * 3 mats = 39 */
-        CHECK(t2s.fast_tile32_calls == 39u && t2s.fast_legacy_calls == 0u &&
+        /* 5 single-expert + 1 work-steal (8 experts) + 5 qtypes * (2 batches + 7 M=1 refs = 9) = 58 * 3 = 174 */
+        CHECK(t2s.fast_tile32_calls == 174u && t2s.fast_legacy_calls == 0u &&
               t2s.scalar_fallback_calls == 0u,
-              "Path-3 TILE32 dispatch audit: 39/39 fast_tile32, 0 scalar fallback (#103)");
+              "Path-3 TILE32 dispatch audit: 174/174 fast_tile32, 0 scalar fallback (#103)");
     }
 
     /* 1b. Exact FP32 NEON parity + ZERO scalar fallback across ALL 10 legacy GGML qtypes
@@ -2957,6 +2983,37 @@ static void test_v3_fnti8_tri_engine(void) {
             CHECK(gpu_ok && !q4_tier2_gpu_supports_desc(&ed_bad, hi) && !q4_tier2_gpu_supports_desc(&eds[0], 32u),
                   "#250 tier2_gpu_cl accepts heterogeneous V35_zipf_12g (k=4, k=8, Q8_G64=40) & rejects invalid");
 
+            /* GPU/T2: big.LITTLE fast-core selector & OpenCL DP4A/LDS/SG64/FWHT bitmask checks */
+            {
+                const uint32_t sm_het[8]  = { 600u, 600u, 600u, 647u, 647u, 647u, 1024u, 1024u };
+                const uint32_t sm_840[8]  = { 760u, 760u, 760u, 760u, 760u, 760u, 1024u, 1024u };
+                const uint32_t sm_hom[4]  = { 1024u, 1024u, 1024u, 1024u };
+                CHECK(q4_tier2_gpu_select_fast_cores_mask(sm_het, 8u) == 0xC0ULL,
+                      "tier2_gpu_cl fast-core selector isolates prime cluster on big.LITTLE (600/647/1024)");
+                CHECK(q4_tier2_gpu_select_fast_cores_mask(sm_840, 8u) == 0ULL &&
+                      q4_tier2_gpu_select_fast_cores_mask(sm_hom, 4u) == 0ULL,
+                      "tier2_gpu_cl fast-core selector leaves balanced/homogeneous clusters untouched");
+                bool fwht_idx_ok = true;
+                for (uint32_t bs = 32u; bs <= 128u; bs <<= 1) {
+                    uint32_t half_bs = bs >> 1;
+                    for (uint32_t h = 1u; h < bs; h <<= 1) {
+                        uint32_t mask = h - 1u;
+                        for (uint32_t k = 0u; k < half_bs; k++) {
+                            if (((k & ~mask) << 1) != (k / h) * (h << 1) || (k & mask) != (k % h)) {
+                                fwht_idx_ok = false;
+                            }
+                        }
+                    }
+                }
+                const char *cl_src = q4_tier2_gpu_kernel_source();
+                CHECK(fwht_idx_ok && cl_src != NULL &&
+                      strstr(cl_src, "dot_acc_sat_4x8packed_ss_int") != NULL &&
+                      strstr(cl_src, "dot_acc_sat_4x8packed_us_int") != NULL &&
+                      strstr(cl_src, "__local uint  lx_u32[512]") != NULL &&
+                      strstr(cl_src, "Q4_CL_SG64") != NULL,
+                      "tier2_gpu_cl DP4A + LDS activation cache + SG64 + division-free FWHT invariants");
+            }
+
             float rwh[6] = { 0.45f, 0.35f, 0.20f, 0.30f, 0.40f, 0.30f };
             q4_tier2_job_t jobs[3] = {
                 { &eds[0], b0, 0u, 0x3u, 5u,   3u },
@@ -2980,6 +3037,52 @@ static void test_v3_fnti8_tri_engine(void) {
             CHECK(q4_tier2_eval_batch(ht2, xh, rwh, 2u, jobs, 3u, yb) == 0 &&
                   memcmp(ya, yb, 2u * hd * sizeof(float)) == 0,
                   "#250 V35_zipf_12g mixed batch is bit-exact deterministic across 4T");
+
+            /* FNT-i8 multi-token parity (M=3 odd & M=4 even vs M=1, exercises T2_FNTI8_BATCH_BODY SMMLA) */
+            {
+                float *xm4 = (float *)calloc(4u * hd, sizeof(float));
+                float *ym4 = (float *)calloc(4u * hd, sizeof(float));
+                float *ym1 = (float *)calloc(hd, sizeof(float));
+                float rwm[3 * 4] = {
+                    0.45f, 0.35f, 0.25f, 0.40f,
+                    0.30f, 0.40f, 0.50f, 0.35f,
+                    0.25f, 0.25f, 0.25f, 0.25f
+                };
+                for (uint32_t t = 0u; t < 4u; t++) {
+                    float sc = 0.85f + 0.12f * (float)t;
+                    for (uint32_t c = 0u; c < hd; c++) xm4[t * hd + c] = xh[(t & 1u) * hd + c] * sc;
+                }
+                double md_fnt = 0.0;
+                for (uint32_t bm = 3u; bm <= 4u; bm++) {
+                    uint32_t tmask = (1u << bm) - 1u;
+                    float rw_b[3 * 4];
+                    for (uint32_t e = 0u; e < 3u; e++)
+                        for (uint32_t t = 0u; t < bm; t++) rw_b[e * bm + t] = rwm[e * 4u + t];
+                    q4_tier2_job_t jm[3] = {
+                        { &eds[0], b0, 0u, tmask, 5u,   3u },
+                        { &eds[1], b1, 1u, tmask, 5u,  17u },
+                        { &eds[2], b2, 2u, tmask, 5u, 201u }
+                    };
+                    memset(ym4, 0, (size_t)bm * hd * sizeof(float));
+                    (void)q4_tier2_eval_batch(ht2, xm4, rw_b, bm, jm, 3u, ym4);
+                    for (uint32_t t = 0u; t < bm; t++) {
+                        float rw1[3] = { rwm[0 * 4u + t], rwm[1 * 4u + t], rwm[2 * 4u + t] };
+                        q4_tier2_job_t j1[3] = {
+                            { &eds[0], b0, 0u, 1u, 5u,   3u },
+                            { &eds[1], b1, 1u, 1u, 5u,  17u },
+                            { &eds[2], b2, 2u, 1u, 5u, 201u }
+                        };
+                        memset(ym1, 0, (size_t)hd * sizeof(float));
+                        (void)q4_tier2_eval_batch(ht2, xm4 + (size_t)t * hd, rw1, 1u, j1, 3u, ym1);
+                        for (uint32_t r = 0u; r < hd; r++) {
+                            double d = fabs((double)ym4[t * hd + r] - (double)ym1[r]);
+                            if (d > md_fnt) md_fnt = d;
+                        }
+                    }
+                }
+                CHECK(md_fnt < 1e-4, "FNT-i8 mixed batch (M=3,4) matches M=1 <1e-4");
+                free(xm4); free(ym4); free(ym1);
+            }
         }
         free(b0); free(b1); free(b2); free(xh); free(ya); free(yb);
         if (ht2) q4_tier2_destroy(ht2);
@@ -3419,6 +3522,110 @@ static void test_vision_phase2(void) {
     double c8  = (n32 > 0 && n8  > 0) ? (dot8  / sqrt(n32 * n8))  : 0.0;
     CHECK(c16 > 0.9999 && c8 > 0.9995,
           "#260 synthetic ViT forward parity F16>0.9999 & Q8_0(tail=16)>0.9995 vs F32");
+
+    /* B4-cpu: persistent pthread worker pool determinism across n_threads = 1, 4, 8
+     * + SMMLA 2x8 block-packing exactness + 32x32 (N=64, M=16) 4x query-tiled attention check */
+    {
+        q4_vis_encode_opts_t v1 = vo, v4 = vo, v8 = vo;
+        v1.n_threads = 1u; v4.n_threads = 4u; v8.n_threads = 8u;
+        q4_vis_emb_t e1 = {0}, e4 = {0}, e8 = {0};
+        CHECK(q4_vis_encode_rgb(pq8, img16x24, 16, 24, &v1, &e1) == 0 &&
+              q4_vis_encode_rgb(pq8, img16x24, 16, 24, &v4, &e4) == 0 &&
+              q4_vis_encode_rgb(pq8, img16x24, 16, 24, &v8, &e8) == 0 &&
+              memcmp(e1.data, e4.data, (size_t)e1.n_tokens * e1.out_dim * sizeof(float)) == 0 &&
+              memcmp(e1.data, e8.data, (size_t)e1.n_tokens * e1.out_dim * sizeof(float)) == 0,
+              "B4-cpu persistent worker pool bit-exact deterministic across n_threads=1,4,8");
+        q4_vis_emb_free(&e1); q4_vis_emb_free(&e4); q4_vis_emb_free(&e8);
+
+        /* Larger 32x32 (P=4 => N=64 patches, M=16 merged tokens) exercises 16x 4-query attention tiles */
+        uint8_t img32[32 * 32 * 3];
+        for (uint32_t y = 0u; y < 32u; y++) {
+            for (uint32_t x = 0u; x < 32u; x++) {
+                img32[(y * 32u + x) * 3u + 0u] = (uint8_t)((x * 255u) / 31u);
+                img32[(y * 32u + x) * 3u + 1u] = (uint8_t)((y * 255u) / 31u);
+                img32[(y * 32u + x) * 3u + 2u] = (uint8_t)(((x * 3u) ^ (y * 5u)) & 0xFFu);
+            }
+        }
+        q4_vis_emb_t e32_f32 = {0}, e32_f16 = {0}, e32_q8_1 = {0}, e32_q8_4 = {0};
+        CHECK(q4_vis_encode_rgb(pf32, img32, 32, 32, &v1, &e32_f32) == 0 &&
+              q4_vis_encode_rgb(pf16, img32, 32, 32, &v4, &e32_f16) == 0 &&
+              q4_vis_encode_rgb(pq8,  img32, 32, 32, &v1, &e32_q8_1) == 0 &&
+              q4_vis_encode_rgb(pq8,  img32, 32, 32, &v4, &e32_q8_4) == 0 &&
+              e32_f32.n_tokens == 16u &&
+              memcmp(e32_q8_1.data, e32_q8_4.data, (size_t)e32_q8_1.n_tokens * e32_q8_1.out_dim * sizeof(float)) == 0,
+              "ViT 32x32 (N=64, 4x query-tiled attn) encode ok & bit-exact across 1T vs 4T");
+        double d16 = 0.0, d8 = 0.0, m32 = 0.0, m16 = 0.0, m8 = 0.0;
+        for (size_t i = 0; i < (size_t)e32_f32.n_tokens * e32_f32.out_dim; i++) {
+            d16 += (double)e32_f32.data[i] * (double)e32_f16.data[i];
+            d8  += (double)e32_f32.data[i] * (double)e32_q8_4.data[i];
+            m32 += (double)e32_f32.data[i] * (double)e32_f32.data[i];
+            m16 += (double)e32_f16.data[i] * (double)e32_f16.data[i];
+            m8  += (double)e32_q8_4.data[i] * (double)e32_q8_4.data[i];
+        }
+        double cs16 = (m32 > 0 && m16 > 0) ? (d16 / sqrt(m32 * m16)) : 0.0;
+        double cs8  = (m32 > 0 && m8  > 0) ? (d8  / sqrt(m32 * m8))  : 0.0;
+        CHECK(cs16 > 0.9999 && cs8 > 0.9995,
+              "ViT 32x32 (N=64) forward parity F16>0.9999 & Q8_0>0.9995 vs F32");
+        q4_vis_emb_free(&e32_f32); q4_vis_emb_free(&e32_f16);
+        q4_vis_emb_free(&e32_q8_1); q4_vis_emb_free(&e32_q8_4);
+
+        /* Verify exact 2x8 SMMLA block-packing + 4-lane scale multiply semantics vs exact dot */
+        int8_t w4[4][32], x4[4][32];
+        float  dw4[4] = { 0.125f, -0.25f, 0.375f, 0.5f };
+        float  dx4[4] = { 0.25f, 0.5f, -0.125f, 0.75f };
+        uint32_t s = 0xB418AA01u;
+        for (int r = 0; r < 4; r++) {
+            for (int k = 0; k < 32; k++) {
+                s = s * 1664525u + 1013904223u;
+                w4[r][k] = (int8_t)((int)((s >> 24) % 127u) - 63);
+                s = s * 1664525u + 1013904223u;
+                x4[r][k] = (int8_t)((int)((s >> 24) % 127u) - 63);
+            }
+        }
+        int8_t xp[2][64];
+        for (int p = 0; p < 2; p++) {
+            for (int c = 0; c < 4; c++) {
+                memcpy(xp[p] + c * 16 + 0, x4[p * 2 + 0] + c * 8, 8);
+                memcpy(xp[p] + c * 16 + 8, x4[p * 2 + 1] + c * 8, 8);
+            }
+        }
+        float smmla_out[4][4] = {{0}};
+        for (int rp = 0; rp < 2; rp++) {
+            float wsc[4] = { dw4[rp * 2], dw4[rp * 2], dw4[rp * 2 + 1], dw4[rp * 2 + 1] };
+            for (int tp = 0; tp < 2; tp++) {
+                float xsc[4] = { dx4[tp * 2], dx4[tp * 2 + 1], dx4[tp * 2], dx4[tp * 2 + 1] };
+                int32_t acc[4] = {0, 0, 0, 0};
+                for (int c = 0; c < 4; c++) {
+                    int8_t wb[16];
+                    memcpy(wb + 0, w4[rp * 2 + 0] + c * 8, 8);
+                    memcpy(wb + 8, w4[rp * 2 + 1] + c * 8, 8);
+                    const int8_t *xb = xp[tp] + c * 16;
+                    for (int k = 0; k < 8; k++) {
+                        acc[0] += (int32_t)wb[0 + k] * (int32_t)xb[0 + k];
+                        acc[1] += (int32_t)wb[0 + k] * (int32_t)xb[8 + k];
+                        acc[2] += (int32_t)wb[8 + k] * (int32_t)xb[0 + k];
+                        acc[3] += (int32_t)wb[8 + k] * (int32_t)xb[8 + k];
+                    }
+                }
+                smmla_out[rp * 2 + 0][tp * 2 + 0] = (float)acc[0] * (wsc[0] * xsc[0]);
+                smmla_out[rp * 2 + 0][tp * 2 + 1] = (float)acc[1] * (wsc[1] * xsc[1]);
+                smmla_out[rp * 2 + 1][tp * 2 + 0] = (float)acc[2] * (wsc[2] * xsc[2]);
+                smmla_out[rp * 2 + 1][tp * 2 + 1] = (float)acc[3] * (wsc[3] * xsc[3]);
+            }
+        }
+        float max_smmla_err = 0.0f;
+        for (int r = 0; r < 4; r++) {
+            for (int t = 0; t < 4; t++) {
+                int32_t ref_i = 0;
+                for (int k = 0; k < 32; k++) ref_i += (int32_t)w4[r][k] * (int32_t)x4[t][k];
+                float ref_f = (float)ref_i * (dw4[r] * dx4[t]);
+                float e = fabsf(smmla_out[r][t] - ref_f);
+                if (e > max_smmla_err) max_smmla_err = e;
+            }
+        }
+        CHECK(max_smmla_err == 0.0f,
+              "B4-cpu SMMLA 2x8 block packing & 4-lane scale multiply 0-ULP exact");
+    }
 
     CHECK(q4_vis_save_q4ve(pe, &ef32) == 0 && q4_vis_load_q4ve(pe, &erd) == 0 &&
           erd.n_tokens == ef32.n_tokens &&
@@ -3872,6 +4079,309 @@ static void test_v36_p0_sprint(void) {
     }
 }
 
+static void test_v41_wave2(void) {
+    /* 1. #351: --draft-temp-scale helper & exact target distribution invariance (arXiv:2612.04869) */
+    {
+        q4_sample_params_t t, d;
+        q4_sample_params_default(&t);
+        t.temperature = 0.8f; t.top_k = 8; t.top_p = 1.0f;
+
+        q4_spec_make_draft_sample(&t, 1.0f, false, &d);
+        CHECK(memcmp(&t, &d, sizeof(t)) == 0,
+              "#351 draft_temp_scale=1.0 produces bit-exact unchanged draft sampler");
+        q4_spec_make_draft_sample(&t, 0.0f, false, &d);
+        CHECK(memcmp(&t, &d, sizeof(t)) == 0,
+              "#351 zero-initialized (0.0, set=false) defaults to bit-exact unchanged 1.0");
+        q4_spec_make_draft_sample(&t, 0.5f, true, &d);
+        CHECK(fabsf(d.temperature - 0.4f) < 1e-6f && d.top_k == 8,
+              "#351 draft_temp_scale=0.5 sharpens T_draft = 0.5 * T_target");
+        q4_spec_make_draft_sample(&t, 0.0f, true, &d);
+        CHECK(d.temperature == 0.0f,
+              "#351 explicit draft_temp_scale=0.0 selects greedy draft proposal");
+
+        /* Lossless rejection-sampling Monte Carlo proof for scale=0.4 and scale=0.0 (20k trials) */
+        const float t_logits[4] = { 2.0f, 1.4f, 0.7f, -0.3f };
+        const float d_logits[4] = { 1.7f, 1.6f, 0.5f,  0.1f };
+        float p_ref[4];
+        q4_build_probs(t_logits, 4u, &t, NULL, 0u, p_ref);
+        const float scales[2] = { 0.4f, 0.0f };
+        bool mc_ok = true;
+        for (int si = 0; si < 2; si++) {
+            q4_sample_params_t ds;
+            q4_spec_make_draft_sample(&t, scales[si], true, &ds);
+            float q_pr[4];
+            q4_build_probs(d_logits, 4u, &ds, NULL, 0u, q_pr);
+            uint32_t cnt[4] = {0, 0, 0, 0};
+            q4_rng_t rng; q4_rng_seed(&rng, 0x35100001ULL + (uint64_t)si);
+            const uint32_t N = 20000u;
+            for (uint32_t k = 0; k < N; k++) {
+                int32_t dt = q4_sample_token(d_logits, 4u, &ds, NULL, 0u, &rng);
+                int32_t out_tok = 0;
+                (void)q4_spec_reject_sample(p_ref, q_pr, 4u, dt, &rng, &out_tok);
+                if (out_tok >= 0 && out_tok < 4) cnt[out_tok]++;
+            }
+            for (int c = 0; c < 4; c++) {
+                double emp = (double)cnt[c] / (double)N;
+                if (fabs(emp - (double)p_ref[c]) > 0.015) mc_ok = false;
+            }
+        }
+        CHECK(mc_ok, "#351 lossless reject sampling preserves exact p(x) for draft_temp_scale=0.4 & 0.0");
+
+        /* End-to-end cpu-ref generation: draft_temp_scale=1.0 bit-exact vs default; 0.5 & 0.0 valid */
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "#351 open cpu-ref engine for draft-temp-scale e2e");
+        if (eng) {
+            int32_t prompt[4] = { 10, 20, 30, 40 };
+            int32_t out_def[16] = {0}, out_one[16] = {0}, out_sh[16] = {0}, out_gr[16] = {0};
+            uint32_t n_def = 0, n_one = 0, n_sh = 0, n_gr = 0;
+            q4_gen_params_t gp; q4_gen_params_default(&gp);
+            gp.spec_mode = Q4_SPEC_DFLASH2;
+            gp.sample.temperature = 0.8f; gp.sample.seed = 4242ULL;
+            gp.max_tokens = 12; gp.think_effort = Q4_THINK_OFF; gp.ignore_eos = true;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_def, &n_def, NULL);
+
+            gp.draft_temp_scale = 1.0f; gp.draft_temp_scale_set = true;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_one, &n_one, NULL);
+
+            gp.draft_temp_scale = 0.5f; gp.draft_temp_scale_set = true;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_sh, &n_sh, NULL);
+
+            gp.draft_temp_scale = 0.0f; gp.draft_temp_scale_set = true;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_gr, &n_gr, NULL);
+
+            CHECK(n_def == 12u && n_one == 12u &&
+                  memcmp(out_def, out_one, 12u * sizeof(int32_t)) == 0 &&
+                  n_sh == 12u && n_gr == 12u,
+                  "#351 DFlash2 e2e: draft_temp_scale=1.0 bit-exact vs default; 0.5 & 0.0 clean");
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 2. #351: 0-RAM token_embd reusable 4KB scratch repeated single-token O_DIRECT parity */
+    {
+        const char *ep = "/tmp/q4_test_v41_embd.bin";
+        unlink(ep);
+        const uint32_t vocab = 16u, dim = 2048u;
+        const size_t row_b = (size_t)dim * 2u; /* 4096 B exact BF16 row */
+        FILE *f = fopen(ep, "wb");
+        if (f) {
+            uint16_t row[2048];
+            for (uint32_t v = 0u; v < vocab; v++) {
+                for (uint32_t d = 0u; d < dim; d++) {
+                    float val = (float)(v + 1u) * 0.25f + (float)(d & 7u) * 0.125f;
+                    uint32_t u; memcpy(&u, &val, 4);
+                    row[d] = (uint16_t)(u >> 16);
+                }
+                fwrite(row, 1u, row_b, f);
+            }
+            fclose(f);
+        }
+        q4_engram_ctx_t *ec = q4_engram_open(NULL, 2);
+        CHECK(ec != NULL &&
+              q4_engram_attach_token_embd(ec, ep, 0ULL, vocab, dim, Q4_QT_BF16, (uint32_t)row_b, (uint32_t)row_b) == 0,
+              "#351 attach 0-RAM O_DIRECT token_embd with reusable 4KB scratch");
+        if (ec) {
+            float got[2048];
+            bool embd_ok = true;
+            for (int32_t tid = 0; tid < (int32_t)vocab; tid++) {
+                if (q4_engram_read_token_embd(ec, &tid, 1u, got, NULL) != 0) { embd_ok = false; break; }
+                float exp0 = (float)(tid + 1) * 0.25f;
+                float exp7 = exp0 + 7.0f * 0.125f;
+                if (fabsf(got[0] - exp0) > 1e-4f || fabsf(got[7] - exp7) > 1e-4f) { embd_ok = false; break; }
+            }
+            CHECK(embd_ok, "#351 0-RAM token_embd reusable scratch exact across all 16 single-token reads");
+            q4_engram_close(ec);
+        }
+        unlink(ep);
+    }
+
+    /* 3. #351/#355: vis_pool_t pure condvar barrier stress across 1/2/4/6/8 threads */
+    {
+        const char *pq = "/tmp/q4_t_vis_v41_q8.q4v";
+        CHECK(write_tiny_q4v(pq, Q4_VDT_Q8_0, 0.05f) == 0, "#351 generate tiny Q8_0 Q4V1 for pool barrier stress");
+        uint8_t img[16 * 24 * 3];
+        for (size_t i = 0; i < sizeof(img); i++) img[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+        q4_vis_encode_opts_t vo; q4_vis_encode_opts_default(&vo);
+        vo.backend = Q4_VIS_BACKEND_CPU; vo.override_min_pixels = true; vo.min_pixels = 0u;
+        vo.n_threads = 1u;
+        q4_vis_emb_t eref = {0};
+        CHECK(q4_vis_encode_rgb(pq, img, 16, 24, &vo, &eref) == 0, "#351 vis_pool_t 1T reference encode");
+        const uint32_t nts[4] = { 2u, 4u, 6u, 8u };
+        bool pool_ok = true;
+        for (int ti = 0; ti < 4 && pool_ok; ti++) {
+            vo.n_threads = nts[ti];
+            for (int rep = 0; rep < 3; rep++) {
+                q4_vis_emb_t e = {0};
+                if (q4_vis_encode_rgb(pq, img, 16, 24, &vo, &e) != 0 ||
+                    e.n_tokens != eref.n_tokens ||
+                    memcmp(e.data, eref.data, (size_t)eref.n_tokens * eref.out_dim * sizeof(float)) != 0) {
+                    pool_ok = false;
+                }
+                q4_vis_emb_free(&e);
+                if (!pool_ok) break;
+            }
+        }
+        CHECK(pool_ok, "#351 vis_pool_t pure condvar barrier bit-exact across 2/4/6/8T x 3 reps");
+        q4_vis_emb_free(&eref);
+        unlink(pq);
+    }
+}
+
+static void test_v42_wave3(void) {
+    /* 1. #364: Cumulative-reach DFlash2 cutoff pure helper tests (exllamav3#641) */
+    {
+        const float p_seq[7]  = { 0.9f, 0.8f, 0.5f, 0.4f, 0.9f, 0.9f, 0.9f };
+        const float p_low0[3] = { 0.1f, 0.9f, 0.9f };
+        const float p_eq[3]   = { 0.5f, 0.5f, 0.5f };
+        const float p_hi[5]   = { 0.95f, 0.95f, 0.95f, 0.95f, 0.95f };
+        const float p_zero[3] = { 0.0f, 1.0f, 1.0f };
+
+        CHECK(q4_spec_reach_cutoff(p_seq, 7u, 0.0f) == 7u &&
+              q4_spec_reach_cutoff(p_low0, 3u, 0.0f) == 3u &&
+              q4_spec_reach_cutoff(p_seq, 0u, 0.5f) == 0u,
+              "#364 reach_cutoff default=0.0 returns full n_draft unchanged");
+        CHECK(q4_spec_reach_cutoff(p_seq, 7u, 0.25f) == 3u,
+              "#364 reach_cutoff truncates once prod(p_i) < reach_min (0.9*0.8*0.5=0.36 >= 0.25 > 0.144 -> 3)");
+        CHECK(q4_spec_reach_cutoff(p_eq, 3u, 0.25f) == 2u,
+              "#364 reach_cutoff keeps exact threshold boundary (0.5*0.5=0.25 -> 2)");
+        CHECK(q4_spec_reach_cutoff(p_low0, 3u, 0.25f) == 1u &&
+              q4_spec_reach_cutoff(p_zero, 3u, 0.10f) == 1u &&
+              q4_spec_reach_cutoff(p_seq, 7u, 0.95f) == 1u,
+              "#364 reach_cutoff always keeps at least 1 draft token even when p_0 < reach_min");
+        CHECK(q4_spec_reach_cutoff(p_hi, 5u, 0.50f) == 5u,
+              "#364 reach_cutoff preserves full block when cumulative chain prob stays >= reach_min");
+
+        const float lg_peak[4] = { 10.0f, 0.0f, 0.0f, 0.0f };
+        const float lg_unif[4] = { 3.0f, 3.0f, 3.0f, 3.0f };
+        const float lg_temp[2] = { 2.0f, 0.0f };
+        const float lg_far[4]  = { 100.0f, 100.0f, -100.0f, -100.0f };
+        CHECK(q4_spec_logit_prob(lg_peak, 4u, 0, 1.0f) > 0.9998f &&
+              q4_spec_logit_prob(lg_peak, 4u, 1, 1.0f) < 0.0001f &&
+              fabsf(q4_spec_logit_prob(lg_unif, 4u, 2, 1.0f) - 0.25f) < 1e-5f &&
+              fabsf(q4_spec_logit_prob(lg_temp, 2u, 0, 0.5f) - 0.9820138f) < 1e-4f &&
+              fabsf(q4_spec_logit_prob(lg_far, 4u, 0, 1.0f) - 0.5f) < 1e-5f &&
+              q4_spec_logit_prob(lg_far, 4u, 2, 1.0f) == 0.0f,
+              "#364 q4_spec_logit_prob exact across peaked, uniform, tempered, and far-tail rows");
+    }
+
+    /* 2. #364: End-to-end DFlash2 cpu-ref default=0 bit-exact + cutoff truncation (greedy & stochastic) */
+    {
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "#364 open cpu-ref engine for DFlash2 reach-cutoff e2e");
+        if (eng) {
+            int32_t prompt[4] = { 10, 20, 30, 40 };
+            int32_t out_g_def[20] = {0}, out_g_zero[20] = {0}, out_g_cut[20] = {0};
+            uint32_t n_g_def = 0, n_g_zero = 0, n_g_cut = 0;
+            q4_turn_timings_t tm_g_def, tm_g_zero, tm_g_cut;
+            memset(&tm_g_def, 0, sizeof(tm_g_def));
+            memset(&tm_g_zero, 0, sizeof(tm_g_zero));
+            memset(&tm_g_cut, 0, sizeof(tm_g_cut));
+
+            q4_gen_params_t gp; q4_gen_params_default(&gp);
+            gp.spec_mode = Q4_SPEC_DFLASH2;
+            gp.draft_n = 7;
+            gp.sample.temperature = 0.0f; gp.sample.top_k = 1; gp.sample.seed = 36401ULL;
+            gp.max_tokens = 16; gp.think_effort = Q4_THINK_OFF; gp.ignore_eos = true;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_g_def, &n_g_def, &tm_g_def);
+
+            gp.draft_reach_min = 0.0f;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_g_zero, &n_g_zero, &tm_g_zero);
+
+            gp.draft_reach_min = 0.95f;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_g_cut, &n_g_cut, &tm_g_cut);
+
+            CHECK(n_g_def == 16u && n_g_zero == 16u &&
+                  memcmp(out_g_def, out_g_zero, 16u * sizeof(int32_t)) == 0 &&
+                  tm_g_def.spec_proposed == tm_g_zero.spec_proposed &&
+                  tm_g_def.spec_steps == tm_g_zero.spec_steps,
+                  "#364 DFlash2 greedy: draft_reach_min=0.0 bit-exact vs default (tokens + proposed)");
+            CHECK(n_g_cut == 16u &&
+                  memcmp(out_g_def, out_g_cut, 16u * sizeof(int32_t)) == 0 &&
+                  tm_g_cut.spec_proposed > 0ULL &&
+                  tm_g_cut.spec_proposed < tm_g_def.spec_proposed,
+                  "#364 DFlash2 greedy: draft_reach_min=0.95 truncates verify block & stays bit-exact");
+
+            /* Stochastic DFlash2 e2e: default=0 bit-exact + reach=0.95 truncates cleanly */
+            int32_t out_s_def[20] = {0}, out_s_zero[20] = {0}, out_s_cut[20] = {0};
+            uint32_t n_s_def = 0, n_s_zero = 0, n_s_cut = 0;
+            q4_turn_timings_t tm_s_def, tm_s_zero, tm_s_cut;
+            memset(&tm_s_def, 0, sizeof(tm_s_def));
+            memset(&tm_s_zero, 0, sizeof(tm_s_zero));
+            memset(&tm_s_cut, 0, sizeof(tm_s_cut));
+
+            q4_gen_params_default(&gp);
+            gp.spec_mode = Q4_SPEC_DFLASH2;
+            gp.draft_n = 7;
+            gp.sample.temperature = 0.8f; gp.sample.seed = 36402ULL;
+            gp.max_tokens = 16; gp.think_effort = Q4_THINK_OFF; gp.ignore_eos = true;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_s_def, &n_s_def, &tm_s_def);
+
+            gp.draft_reach_min = 0.0f;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_s_zero, &n_s_zero, &tm_s_zero);
+
+            gp.draft_reach_min = 0.95f;
+            q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_s_cut, &n_s_cut, &tm_s_cut);
+
+            CHECK(n_s_def == 16u && n_s_zero == 16u &&
+                  memcmp(out_s_def, out_s_zero, 16u * sizeof(int32_t)) == 0 &&
+                  tm_s_def.spec_proposed == tm_s_zero.spec_proposed &&
+                  n_s_cut == 16u && tm_s_cut.spec_proposed > 0ULL &&
+                  tm_s_cut.spec_proposed < tm_s_def.spec_proposed,
+                  "#364 DFlash2 stochastic: reach=0.0 bit-exact & reach=0.95 truncates cleanly");
+
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 3. #364: Lossless 2-step stochastic reach-cutoff Monte Carlo distribution invariance (20K trials) */
+    {
+        q4_sample_params_t sp; q4_sample_params_default(&sp);
+        sp.temperature = 1.0f; sp.top_k = 4; sp.top_p = 1.0f;
+        const float p0_lg[4] = { 1.4f, 0.9f, 0.2f, -0.4f };
+        const float q0_lg[4] = { 1.2f, 1.0f, 0.3f, -0.2f };
+        const float p1_lg[4] = { 1.1f, 0.8f, 0.4f, -0.1f };
+        const float q1_lg[4] = { 0.9f, 0.85f, 0.5f, 0.1f };
+        float p0[4], q0[4], p1[4], q1[4];
+        q4_build_probs(p0_lg, 4u, &sp, NULL, 0u, p0);
+        q4_build_probs(q0_lg, 4u, &sp, NULL, 0u, q0);
+        q4_build_probs(p1_lg, 4u, &sp, NULL, 0u, p1);
+        q4_build_probs(q1_lg, 4u, &sp, NULL, 0u, q1);
+        float max_q1 = q4_spec_logit_prob(q1_lg, 4u, 0, 1.0f);
+
+        const float reach_min = 0.12f; /* d0=0 -> 0.404*0.325=0.131 (keep); d0=1..3 -> <=0.108 (truncate) */
+        uint32_t cnt1[4] = {0, 0, 0, 0};
+        uint32_t n_acc0 = 0u, n_trunc = 0u;
+        q4_rng_t rng; q4_rng_seed(&rng, 0x364BEEFULL);
+        for (uint32_t k = 0; k < 20000u; k++) {
+            int32_t d0 = q4_sample_token(q0_lg, 4u, &sp, NULL, 0u, &rng);
+            float prob0 = q4_spec_logit_prob(q0_lg, 4u, d0, 1.0f);
+            bool keep_d1 = (prob0 >= reach_min) && ((prob0 * max_q1) >= reach_min);
+            int32_t d1 = keep_d1 ? q4_sample_token(q1_lg, 4u, &sp, NULL, 0u, &rng) : -1;
+            int32_t out0 = 0;
+            if (!q4_spec_reject_sample(p0, q0, 4u, d0, &rng, &out0)) continue;
+            n_acc0++;
+            int32_t out1 = 0;
+            if (keep_d1) {
+                (void)q4_spec_reject_sample(p1, q1, 4u, d1, &rng, &out1);
+            } else {
+                n_trunc++;
+                out1 = q4_sample_token(p1_lg, 4u, &sp, NULL, 0u, &rng);
+            }
+            if (out1 >= 0 && out1 < 4) cnt1[out1]++;
+        }
+        bool mc_ok = (n_acc0 > 5000u && n_trunc > 500u && n_trunc < n_acc0);
+        for (int c = 0; c < 4 && mc_ok; c++) {
+            double emp = (double)cnt1[c] / (double)n_acc0;
+            if (fabs(emp - (double)p1[c]) > 0.020) mc_ok = false;
+        }
+        CHECK(mc_ok, "#364 stochastic reach cutoff preserves exact target marginal p1(x) under partial truncation");
+    }
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -3891,6 +4401,8 @@ int main(void) {
     test_v3_fnti8_tri_engine();
     test_vision_phase2();
     test_v36_p0_sprint();
+    test_v41_wave2();
+    test_v42_wave3();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

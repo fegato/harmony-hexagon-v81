@@ -526,6 +526,8 @@ bool            q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
                                              const uint8_t *weights_ptr,
                                              uint32_t inter_dim);
 uint32_t        q4_tier2_gpu_pick_count(uint32_t n_eligible, uint32_t batch_k, uint32_t share_pct);
+uint64_t        q4_tier2_gpu_select_fast_cores_mask(const uint32_t *caps, uint32_t n_cpus);
+const char     *q4_tier2_gpu_kernel_source(void);
 int             q4_tier2_gpu_submit_async(q4_tier2_gpu_t *gpu,
                                           const float *x_in,
                                           const float *weights_in,
@@ -939,6 +941,13 @@ int          q4_engine_dflash2_draft(q4_engine_t *eng,
                                      uint32_t n_draft,
                                      float *out_logits,
                                      int32_t *out_sel_tokens);
+int          q4_engine_dflash2_draft_ex(q4_engine_t *eng,
+                                        int32_t anchor_token,
+                                        uint32_t anchor_pos,
+                                        uint32_t n_draft,
+                                        float *out_logits,
+                                        int32_t *out_sel_tokens,
+                                        float *out_sel_probs);
 int          q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos);
 
 int          q4_engine_verify_golden(q4_engine_t *eng,
@@ -1012,12 +1021,22 @@ typedef struct q4_gen_params {
     bool               hybrid_spec;     /* #245: HybridSpec (arXiv:2611.04055) dynamic m in {1,2,3,4,6,7} */
     uint32_t           sam_max_k;       /* #245/#255: explicit SAM draft cap [1..15] (0 -> adaptive: def 6 chained) */
     uint32_t           loop_guard;      /* #281: stop on >=N repeats of trailing 4..32-tok span (0=off, max 64) */
+    float              draft_temp_scale;     /* #351: draft temp multiplier (def 1.0; <1 sharper q(x)^gamma, 0=greedy draft) */
+    bool               draft_temp_scale_set; /* true when draft_temp_scale was explicitly set (allows 0.0 = greedy draft) */
+    float              draft_reach_min;      /* #364: DFlash2 cumulative-reach cutoff [0.0..0.95] (def 0.0 = off) */
     /* #260: optional encoded image spans matching <|image_pad|> runs in prompt_ids (NULL on text-only) */
     const q4_vis_span_t *vis_spans;
     uint32_t             n_vis_spans;
 } q4_gen_params_t;
 
 void q4_gen_params_default(q4_gen_params_t *p);
+void q4_spec_make_draft_sample(const q4_sample_params_t *target,
+                               float draft_temp_scale,
+                               bool scale_set,
+                               q4_sample_params_t *out);
+/* #364: Cumulative-reach DFlash2 draft cutoff (exllamav3#641): softmax prob & prod(p_i) cutoff */
+float    q4_spec_logit_prob(const float *logits, uint32_t vocab, int32_t tok, float temp);
+uint32_t q4_spec_reach_cutoff(const float *probs, uint32_t n_draft, float draft_reach_min);
 
 typedef bool (*q4_token_cb_t)(void *user_data,
                               int32_t token_id,

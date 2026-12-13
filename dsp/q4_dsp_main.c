@@ -1573,9 +1573,15 @@ int q4_dsp_run_ring_loop(
     q4_dcache_invalidate(r, Q4_IPC_CACHELINE);
     q4_dcache_invalidate(&r->cmd_tail, Q4_IPC_CACHELINE);
 
-    uint64_t c0         = HAP_perf_get_pcycles();
-    uint64_t loop_t0_us = HAP_perf_get_time_us();
-    const uint64_t slice_us = 4000000ULL; /* NG-FASTRPC-10S-WDOG (#104): 4.0s slice < 10.0s PD kill */
+    uint64_t c0           = HAP_perf_get_pcycles();
+    uint64_t loop_t0_us   = HAP_perf_get_time_us();
+    uint64_t last_act_us  = loop_t0_us;
+    /* NG-FASTRPC-10S-WDOG (#104/#363): keep total RPC stay <= 1.5s and idle stay <= 250ms,
+     * and break immediately after any --ref-c or >= 250ms command so NO slow op=10 slice or
+     * unsliced K=3 verify ever inherits stale watchdog time toward SM8850's 10.0s PD kill! */
+    const uint64_t slice_us     = 1500000ULL;
+    const uint64_t idle_exit_us = 250000ULL;
+    const uint64_t slow_cmd_us  = 250000ULL;
     int      is_shutdown = 0;
     uint64_t done       = 0u;
     uint32_t db_mode    = r->doorbell_mode;
@@ -1604,7 +1610,10 @@ int q4_dsp_run_ring_loop(
 
         if (tail == head) {
             if ((++idle_spins & 0xFFu) == 0u) {
-                if ((HAP_perf_get_time_us() - loop_t0_us) >= slice_us) break;
+                uint64_t now_us = HAP_perf_get_time_us();
+                if ((now_us - loop_t0_us) >= slice_us || (now_us - last_act_us) >= idle_exit_us) {
+                    break;
+                }
                 if ((idle_spins & 0xFFFu) == 0u) {
                     __atomic_store_n(&r->heartbeat_pcycles, HAP_perf_get_pcycles(), __ATOMIC_RELAXED);
                     q4_dcache_clean(&r->cmd_tail, Q4_IPC_CACHELINE);
@@ -1616,7 +1625,10 @@ int q4_dsp_run_ring_loop(
                     hvx_locked = 0;
                 }
                 qurt_sleep(100u);
-                if ((HAP_perf_get_time_us() - loop_t0_us) >= slice_us) break;
+                uint64_t now_us = HAP_perf_get_time_us();
+                if ((now_us - loop_t0_us) >= slice_us || (now_us - last_act_us) >= idle_exit_us) {
+                    break;
+                }
             } else {
                 __asm__ volatile("pause(#32)" ::: "memory");
             }
@@ -1634,8 +1646,11 @@ int q4_dsp_run_ring_loop(
         q4_dcache_invalidate(&r->cmds[cidx], sizeof(q4_cmd_t));
         q4_cmd_t cmd_local = r->cmds[cidx];
 
+        uint64_t cmd_t0_us = HAP_perf_get_time_us();
         q4_cpl_t *cpl = &r->cpls[(uint32_t)(cpl_h & Q4_IPC_RING_MASK)];
         q4_dispatch_cmd(s, r, &cmd_local, cpl, hvx_locked);
+        uint64_t cmd_t1_us = HAP_perf_get_time_us();
+        last_act_us = cmd_t1_us;
 
         /* Flush completion slot (384 B, 128B-aligned) to DDR BEFORE advancing cpl_head! */
         q4_dcache_clean(cpl, sizeof(q4_cpl_t));
@@ -1653,7 +1668,9 @@ int q4_dsp_run_ring_loop(
 
         done++;
         if (max_cmds > 0u && done >= (uint64_t)max_cmds) break;
-        if ((HAP_perf_get_time_us() - loop_t0_us) >= slice_us) break;
+        if ((cmd_local.flags & Q4_STEP_FLAG_REF_C_KERNELS) != 0u) break;
+        if ((cmd_t1_us - cmd_t0_us) >= slow_cmd_us) break;
+        if ((cmd_t1_us - loop_t0_us) >= slice_us) break;
     }
 
     if (hvx_locked) (void)qurt_hvx_unlock();

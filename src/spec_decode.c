@@ -32,8 +32,79 @@ void q4_gen_params_default(q4_gen_params_t *p) {
     p->think_effort    = Q4_THINK_LOW; /* B8 (#114/#134): default low avoids think-off amnesia */
     p->thinking_budget = 0;            /* 0 = unlimited */
     p->prefill_chunk   = 0;            /* 0 = engine default (32) */
-    p->mtp_window      = 4096u;        /* #150/#154: cap MTP prompt catch-up to trailing 4K tokens (0=unlimited) */
-    p->ignore_eos      = false;
+    p->mtp_window           = 4096u;   /* #150/#154: cap MTP prompt catch-up to trailing 4K tokens (0=unlimited) */
+    p->ignore_eos           = false;
+    p->draft_temp_scale     = 1.0f;    /* #351: 1.0 = bit-exact unchanged; <1 sharper draft q(x)^gamma */
+    p->draft_temp_scale_set = false;
+    p->draft_reach_min      = 0.0f;    /* #364: 0.0 = bit-exact unchanged; >0 truncates low-reach DFlash2 tails */
+}
+
+void q4_spec_make_draft_sample(const q4_sample_params_t *target,
+                               float draft_temp_scale,
+                               bool scale_set,
+                               q4_sample_params_t *out) {
+    if (!out) return;
+    if (target) *out = *target;
+    else q4_sample_params_default(out);
+    if (out->temperature <= 0.0f) return;
+    if (!isfinite(draft_temp_scale) || draft_temp_scale < 0.0f) return;
+    if (!scale_set && draft_temp_scale == 0.0f) return; /* zero-initialized struct -> default 1.0 */
+    if (draft_temp_scale == 1.0f) return;               /* bit-exact unchanged at 1.0 */
+    out->temperature = (draft_temp_scale <= 0.0f) ? 0.0f : (out->temperature * draft_temp_scale);
+}
+
+static bool spec_logit_norm(const float *logits, uint32_t vocab, float temp,
+                            float *out_max_l, float *out_inv_t, double *out_sum) {
+    if (!logits || vocab == 0u) return false;
+    float inv_t = (isfinite(temp) && temp > 0.0f) ? (1.0f / temp) : 1.0f;
+    float max_l = -FLT_MAX;
+    for (uint32_t i = 0u; i < vocab; i++) {
+        float v = logits[i];
+        if (v > max_l) max_l = v;
+    }
+    if (!isfinite(max_l)) return false;
+    double sum = 0.0;
+    for (uint32_t i = 0u; i < vocab; i++) {
+        float z = (logits[i] - max_l) * inv_t;
+        if (!(z >= -24.0f)) continue; /* exp(-24) = 3.77e-11: skips >99.9% of V=248K & NaNs */
+        sum += (z == 0.0f) ? 1.0 : (double)expf(z);
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) return false;
+    *out_max_l = max_l;
+    *out_inv_t = inv_t;
+    *out_sum   = sum;
+    return true;
+}
+
+float q4_spec_logit_prob(const float *logits, uint32_t vocab, int32_t tok, float temp) {
+    if (!logits || vocab == 0u) return 1.0f;
+    if (tok < 0 || (uint32_t)tok >= vocab) return 0.0f;
+    float max_l = 0.0f, inv_t = 1.0f;
+    double sum = 0.0;
+    if (!spec_logit_norm(logits, vocab, temp, &max_l, &inv_t, &sum)) return 1.0f;
+    float z = (logits[tok] - max_l) * inv_t;
+    double num = (z >= -88.0f) ? (double)expf(z) : 0.0;
+    double p = num / sum;
+    if (!isfinite(p) || p > 1.0) p = 1.0;
+    if (p < 0.0) p = 0.0;
+    return (float)p;
+}
+
+uint32_t q4_spec_reach_cutoff(const float *probs, uint32_t n_draft, float draft_reach_min) {
+    if (n_draft == 0u) return 0u;
+    if (!probs || !isfinite(draft_reach_min) || draft_reach_min <= 0.0f) return n_draft;
+    double cum = 1.0;
+    uint32_t keep = 0u;
+    for (uint32_t d = 0u; d < n_draft; d++) {
+        float p = probs[d];
+        if (!isfinite(p) || p > 1.0f) p = 1.0f;
+        if (p < 0.0f) p = 0.0f;
+        cum *= (double)p;
+        if (d > 0u && cum < (double)draft_reach_min) break;
+        keep = d + 1u;
+        if (cum < (double)draft_reach_min) break; /* d==0 kept; further tokens cannot raise cum */
+    }
+    return keep;
 }
 
 uint32_t q4_mtp_catchup_start(uint32_t n_prompt, uint32_t mtp_window) {
@@ -875,6 +946,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (q4_engine_import_state(eng, &rst) == 0 && mlen < n_prompt) {
                     pos = mlen;
                     if (rst.has_rng) memcpy(rng.s, rst.rng_state, sizeof(rng.s)); /* B11 */
+                    if (may_spec && hw->has_dflash2 &&
+                        (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO) &&
+                        rst.df_ctx_len == 0u && mlen > 0u) {
+                        fprintf(stderr,
+                                "[q4-npu] WARN: prefix_cache hit (pos=%u) has df_ctx_len=0; "
+                                "DFlash2 skips uncached prefix taps until new tokens ingest\n",
+                                mlen);
+                    }
                     while (pc_next_a < pc_n_anchors && pc_anchors[pc_next_a] <= pos) pc_next_a++;
                 }
                 q4_prefix_state_free(&rst);
@@ -986,6 +1065,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     char stop_tail[256];
     size_t stop_tail_len = 0;
     char delta_buf[1024];
+
+    /* #351: arXiv:2612.04869 / vllm#73762 sharper draft proposal q(x)^gamma (lossless under reject!) */
+    q4_sample_params_t draft_sample;
+    q4_spec_make_draft_sample(&gp.sample, gp.draft_temp_scale, gp.draft_temp_scale_set, &draft_sample);
 
     /* Sample first token directly from prefill logits */
     int32_t cur_tok = q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
@@ -1194,7 +1277,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             for (uint32_t d = 0; d < dn; d++) {
                 float *drow = draft_logits + (size_t)d * vocab;
                 if (q4_engine_mtp_draft(eng, dprev, pos + d, d, drow) != 0) break;
-                int32_t dtok = q4_sample_token(drow, vocab, &gp.sample, hist, hist_len, &rng);
+                int32_t dtok = q4_sample_token(drow, vocab, &draft_sample, hist, hist_len, &rng);
                 drafts[d] = dtok;
                 dprev = dtok;
                 actual_dn++;
@@ -1205,21 +1288,62 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             /* DFlash2 parallel block draft (up to 7 proposals conditioned on target taps) */
             uint64_t t_dr0 = q4_now_ns();
             int32_t sel_toks[Q4_MAX_DRAFT_K];
-            for (uint32_t d = 0; d < Q4_MAX_DRAFT_K; d++) sel_toks[d] = -1;
-            if (q4_engine_dflash2_draft(eng, cur_tok, pos, dn, draft_logits,
-                                        greedy ? sel_toks : NULL) == 0) {
+            float   sel_probs[Q4_MAX_DRAFT_K];
+            for (uint32_t d = 0; d < Q4_MAX_DRAFT_K; d++) {
+                sel_toks[d]  = -1;
+                sel_probs[d] = 1.0f;
+            }
+            const bool use_reach = (gp.draft_reach_min > 0.0f && isfinite(gp.draft_reach_min));
+            const float reach_temp = (gp.sample.temperature > 0.0f) ? gp.sample.temperature : 1.0f;
+            if (q4_engine_dflash2_draft_ex(eng, cur_tok, pos, dn, draft_logits,
+                                           greedy ? sel_toks : NULL,
+                                           (greedy && use_reach) ? sel_probs : NULL) == 0) {
+                double cum_prob = 1.0;
                 for (uint32_t d = 0; d < dn; d++) {
                     if (greedy && sel_toks[d] >= 0 && (uint32_t)sel_toks[d] < vocab) {
+                        if (use_reach) {
+                            float p_d = sel_probs[d];
+                            if (!isfinite(p_d) || p_d > 1.0f) p_d = 1.0f;
+                            if (p_d < 0.0f) p_d = 0.0f;
+                            cum_prob *= (double)p_d;
+                            if (d > 0u && cum_prob < (double)gp.draft_reach_min) break;
+                        }
                         drafts[d] = sel_toks[d];
+                        actual_dn++;
+                        if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
+                        if (use_reach && cum_prob < (double)gp.draft_reach_min) break;
                     } else {
                         float *drow = draft_logits + (size_t)d * vocab;
-                        drafts[d] = q4_sample_token(drow, vocab, &gp.sample, hist, hist_len, &rng);
+                        float max_l = 0.0f, inv_t = 1.0f;
+                        double sum_e = 0.0;
+                        bool have_norm = false;
+                        if (use_reach) {
+                            have_norm = spec_logit_norm(drow, vocab, reach_temp, &max_l, &inv_t, &sum_e);
+                            if (have_norm && d > 0u) {
+                                /* Pre-sample bound using distribution max_p_d (independent of drafts[d] draw -> lossless!) */
+                                double max_p_d = 1.0 / sum_e;
+                                if (cum_prob * max_p_d < (double)gp.draft_reach_min) break;
+                            }
+                        }
+                        drafts[d] = q4_sample_token(drow, vocab, &draft_sample, hist, hist_len, &rng);
+                        actual_dn++;
+                        if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
+                        if (use_reach && have_norm) {
+                            /* Update reach with kept drafts[d] to gate d+1 (independent of drafts[d+1] -> lossless!) */
+                            double p_d = 1.0;
+                            if (drafts[d] >= 0 && (uint32_t)drafts[d] < vocab) {
+                                float z = (drow[drafts[d]] - max_l) * inv_t;
+                                p_d = (z >= -88.0f) ? ((double)expf(z) / sum_e) : 0.0;
+                            }
+                            if (!isfinite(p_d) || p_d > 1.0) p_d = 1.0;
+                            if (p_d < 0.0) p_d = 0.0;
+                            cum_prob *= p_d;
+                            if (cum_prob < (double)gp.draft_reach_min) break;
+                        }
                     }
-                    actual_dn++;
-                    if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
                 }
                 /* HeteroSpec (#134): dynamic K in {0,2,4,8} under --spec auto (lossless verify!) */
-                if (gp.spec_mode == Q4_SPEC_AUTO && actual_dn > 0u) {
+                if (gp.spec_mode == Q4_SPEC_AUTO && !use_reach && actual_dn > 0u) {
                     uint32_t hk = q4_heterospec_choose_k(greedy ? NULL : draft_logits, vocab,
                                                          actual_dn, last_hit_pct, ema_acc);
                     if (hk == 0u) actual_dn = 0u;
@@ -1297,8 +1421,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 }
             } else {
                 const float *drow = draft_logits + (size_t)d * vocab;
-                q4_build_probs(trow, vocab, &gp.sample, hist, hist_len + d, p_probs);
-                q4_build_probs(drow, vocab, &gp.sample, hist, hist_len + d, q_probs);
+                q4_build_probs(trow, vocab, &gp.sample,    hist, hist_len + d, p_probs);
+                q4_build_probs(drow, vocab, &draft_sample, hist, hist_len + d, q_probs);
                 int32_t chosen = 0;
                 if (q4_spec_reject_sample(p_probs, q_probs, vocab, drafts[d], &rng, &chosen)) {
                     accepted++;

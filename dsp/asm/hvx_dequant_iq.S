@@ -910,24 +910,23 @@ q4_hvx_dot_f32_f32_v81:
 }
 {
     v4 = vmem(r0++#1)
-    r3 = add(r3, #-1)
+    p0 = cmp.gtu(r3, #1)
 }
 {
     v5 = vmem(r1++#1)
-    p0 = cmp.gtu(r3, #0)
-    if (!p0.new) jump:nt .Ldf32_tail
+    if (!p0) jump:nt .Ldf32_1vec
+}
+{
+    p0 = cmp.gtu(r3, #2)
+    r3 = add(r3, #-2)
+    if (!p0.new) jump:nt .Ldf32_2vec
 }
 {
     v6.qf32 = vmpy(v4.sf, v5.sf)
     v4 = vmem(r0++#1)
-    r3 = add(r3, #-1)
 }
 {
     v5 = vmem(r1++#1)
-    p0 = cmp.gtu(r3, #0)
-    if (!p0.new) jump:nt .Ldf32_tail2
-}
-{
     loop0(.Ldf32_loop, r3)
 }
     .falign
@@ -940,21 +939,50 @@ q4_hvx_dot_f32_f32_v81:
 {
     v5 = vmem(r1++#1)
 }:endloop0
-.Ldf32_tail2:
 {
     v0.qf32 = vadd(v0.qf32, v6.qf32)
 }
-.Ldf32_tail:
 {
     v6.qf32 = vmpy(v4.sf, v5.sf)
 }
 {
     v0.qf32 = vadd(v0.qf32, v6.qf32)
-    r6 = #64
 }
-    /* NG-ISA-11: normalize qf32 -> sf BEFORE horizontal vror tree! */
 {
     v0.sf = v0.qf32
+    jump .Ldf32_reduce
+}
+    .falign
+.Ldf32_2vec:
+{
+    v6.qf32 = vmpy(v4.sf, v5.sf)
+    v4 = vmem(r0++#1)
+}
+{
+    v5 = vmem(r1++#1)
+}
+{
+    v0.qf32 = vmpy(v4.sf, v5.sf)
+}
+{
+    v0.qf32 = vadd(v0.qf32, v6.qf32)
+}
+{
+    v0.sf = v0.qf32
+    jump .Ldf32_reduce
+}
+    .falign
+.Ldf32_1vec:
+{
+    v0.qf32 = vmpy(v4.sf, v5.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+.Ldf32_reduce:
+    /* NG-ISA-11: normalize qf32 -> sf BEFORE horizontal vror tree! */
+{
+    r6 = #64
 }
 {
     v1 = vror(v0, r6)
@@ -4055,6 +4083,528 @@ q4_hvx_dot_t32_w6_2048_4rows_v81:
 }
     .size q4_hvx_dot_t32_w6_2048_4rows_v81, .-q4_hvx_dot_t32_w6_2048_4rows_v81
 
+/* ===========================================================================
+ * ROADMAP C1: Zero-vextract 4-row lockstep TILE32 W2_G64 & W3_G64 (K=2048*N)
+ *   - q4_hvx_dot_t32_w2_2048_4rows_v81(lo4_0, xq, nb2k, out_4x_ng)
+ *   - q4_hvx_dot_t32_w3_2048_4rows_v81(lo4_0, hi2_0, xq, nb2k, out_4x_ng)
+ *   4x less xq traffic, 2x less W3 hi-plane traffic (shared even+odd pairs),
+ *   0 VTCM scratch I/O, 0 vextract, 0 B frame, 0 spills!
+ * =========================================================================== */
+.macro Q4_4ROW_SEG_PYRAMID dst_seg
+{
+    v15:14 = vdeal(v8, v6, r6)
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v9:8 = vdeal(v12, v10, r6)
+}
+{
+    v8.w = vadd(v8.w, v9.w)
+}
+{
+    v15:14 = vdeal(v8, v14, r6)
+}
+{
+    \dst_seg\().w = vadd(v14.w, v15.w)
+}
+.endm
+
+.macro Q4_W2_4ROWS_512 dst_v
+    /* Load 4 rows of 128B packed 2-bit weights (512 weights/row) into v0..v3 */
+{
+    v0 = vmem(r0++#1)
+}
+{
+    v1 = vmem(r8++#1)
+}
+{
+    v2 = vmem(r9++#1)
+}
+{
+    v3 = vmem(r10++#1)
+}
+    /* seg 0 (bits 1:0) */
+{
+    v4 = vmem(r1++#1)              /* x seg 0 */
+    v6 = vand(v0, v26)
+    v8 = vand(v1, v26)
+    v10 = vand(v2, v26)
+}
+{
+    v12 = vand(v3, v26)
+    v6.w = vrmpy(v6.ub, v4.b)
+}
+{
+    v8.w = vrmpy(v8.ub, v4.b)
+    v0.uh = vlsr(v0.uh, r5)        /* r5 = #2 */
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+    v1.uh = vlsr(v1.uh, r5)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+    v2.uh = vlsr(v2.uh, r5)
+    v3.uh = vlsr(v3.uh, r5)
+}
+    Q4_4ROW_SEG_PYRAMID v16
+    /* seg 1 (shifted >>2, bits 1:0) */
+{
+    v4 = vmem(r1++#1)              /* x seg 1 */
+    v6 = vand(v0, v26)
+    v8 = vand(v1, v26)
+    v10 = vand(v2, v26)
+}
+{
+    v12 = vand(v3, v26)
+    v6.w = vrmpy(v6.ub, v4.b)
+}
+{
+    v8.w = vrmpy(v8.ub, v4.b)
+    v0.uh = vlsr(v0.uh, r5)
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+    v1.uh = vlsr(v1.uh, r5)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+    v2.uh = vlsr(v2.uh, r5)
+    v3.uh = vlsr(v3.uh, r5)
+}
+    Q4_4ROW_SEG_PYRAMID v17
+{
+    v15:14 = vdeal(v17, v16, r6)
+}
+{
+    v18.w = vadd(v14.w, v15.w)     /* g0..g3 */
+}
+    /* seg 2 (shifted >>4, bits 1:0) */
+{
+    v4 = vmem(r1++#1)              /* x seg 2 */
+    v6 = vand(v0, v26)
+    v8 = vand(v1, v26)
+    v10 = vand(v2, v26)
+}
+{
+    v12 = vand(v3, v26)
+    v6.w = vrmpy(v6.ub, v4.b)
+}
+{
+    v8.w = vrmpy(v8.ub, v4.b)
+    v0.uh = vlsr(v0.uh, r5)
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+    v1.uh = vlsr(v1.uh, r5)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+    v2.uh = vlsr(v2.uh, r5)
+    v3.uh = vlsr(v3.uh, r5)
+}
+    Q4_4ROW_SEG_PYRAMID v16
+    /* seg 3 (shifted >>6, bits 1:0) */
+{
+    v4 = vmem(r1++#1)              /* x seg 3 */
+    v6 = vand(v0, v26)
+    v8 = vand(v1, v26)
+    v10 = vand(v2, v26)
+}
+{
+    v12 = vand(v3, v26)
+    v6.w = vrmpy(v6.ub, v4.b)
+}
+{
+    v8.w = vrmpy(v8.ub, v4.b)
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+}
+    Q4_4ROW_SEG_PYRAMID v17
+{
+    v15:14 = vdeal(v17, v16, r6)
+}
+{
+    v19.w = vadd(v14.w, v15.w)     /* g4..g7 */
+}
+{
+    v15:14 = vdeal(v19, v18, r6)
+}
+{
+    \dst_v\().w = vadd(v14.w, v15.w)
+}
+.endm
+
+    .p2align 5
+    .globl q4_hvx_dot_t32_w2_2048_4rows_v81
+    .type  q4_hvx_dot_t32_w2_2048_4rows_v81, @function
+q4_hvx_dot_t32_w2_2048_4rows_v81:
+    /* (const uint8_t *qr0, const int8_t *xq, uint32_t nb2k, int32_t *out_4x_ng) */
+{
+    p0 = cmp.gtu(r2, #0)
+    if (!p0.new) jumpr:nt r31
+    r14 = asl(r2, #9)              /* row_stride = nb2k * 512 */
+}
+{
+    r8 = add(r0, r14)              /* row 1 */
+    r6 = #-4
+    r7 = #-8
+}
+{
+    r5 = ##0x03030303
+    r9 = add(r8, r14)              /* row 2 */
+}
+{
+    v26 = vsplat(r5)               /* 0x03 */
+    r15 = asl(r2, #7)              /* out_stride = nb2k * 128 B */
+}
+{
+    r10 = add(r9, r14)             /* row 3 */
+    r5 = #2
+    loop0(.Lw2_4r_2k_loop, r2)
+}
+    .falign
+.Lw2_4r_2k_loop:
+    Q4_W2_4ROWS_512 v20            /* g0..g7 */
+    Q4_W2_4ROWS_512 v21            /* g8..g15 */
+    Q4_W2_4ROWS_512 v22            /* g16..g23 */
+    Q4_W2_4ROWS_512 v23            /* g24..g31 */
+{
+    v1:0 = vdeal(v21, v20, r7)
+}
+{
+    v3:2 = vdeal(v23, v22, r7)
+}
+{
+    v5:4 = vdeal(v2, v0, r7)       /* v4=r0, v5=r2 */
+}
+{
+    v7:6 = vdeal(v3, v1, r7)       /* v6=r1, v7=r3 */
+    vmem(r3+#0) = v4
+    r3 = add(r3, r15)
+}
+{
+    vmem(r3+#0) = v6
+    r3 = add(r3, r15)
+}
+{
+    vmem(r3+#0) = v5
+    r3 = add(r3, r15)
+}
+{
+    vmem(r3+#0) = v7
+    r3 = sub(r3, r15)
+}
+{
+    r3 = sub(r3, r15)
+}
+{
+    r3 = sub(r3, r15)
+}
+{
+    r3 = add(r3, #128)
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_t32_w2_2048_4rows_v81, .-q4_hvx_dot_t32_w2_2048_4rows_v81
+
+.macro Q4_W3_4ROWS_512 dst_v
+    /* Load 4 lo2 vectors (v0..v3) + ONLY 2 shared hi1 vectors (v28=r0+r1, v29=r2+r3)! */
+{
+    v0 = vmem(r0++#1)              /* r0 lo2 */
+}
+{
+    v1 = vmem(r8++#1)              /* r1 lo2 */
+}
+{
+    v2 = vmem(r9++#1)              /* r2 lo2 */
+}
+{
+    v3 = vmem(r10++#1)             /* r3 lo2 */
+}
+{
+    v28 = vmem(r1++#1)             /* hi pair 0: lo nib = r0, hi nib = r1 */
+}
+{
+    v29 = vmem(r11++#1)            /* hi pair 1: lo nib = r2, hi nib = r3 */
+    v30.uh = vlsr(v28.uh, r14)     /* r1 hi bits -> [3:0] (r14 = #4) */
+}
+{
+    v31.uh = vlsr(v29.uh, r14)     /* r3 hi bits -> [3:0] */
+}
+    /* seg 0: lo & 0x03 | ((hi << 2) & 0x04) */
+{
+    v4 = vmem(r2++#1)              /* x seg 0 */
+    v6 = vand(v0, v26)
+    v7.h = vasl(v28.h, r5)         /* r5 = #2 */
+}
+{
+    v8 = vand(v1, v26)
+    v9.h = vasl(v30.h, r5)
+    v7 = vand(v7, v27)
+}
+{
+    v10 = vand(v2, v26)
+    v11.h = vasl(v29.h, r5)
+    v9 = vand(v9, v27)
+    v6 = vor(v6, v7)
+}
+{
+    v12 = vand(v3, v26)
+    v13.h = vasl(v31.h, r5)
+    v11 = vand(v11, v27)
+    v8 = vor(v8, v9)
+}
+{
+    v13 = vand(v13, v27)
+    v10 = vor(v10, v11)
+    v6.w = vrmpy(v6.ub, v4.b)
+}
+{
+    v12 = vor(v12, v13)
+    v8.w = vrmpy(v8.ub, v4.b)
+    v0.uh = vlsr(v0.uh, r5)
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+    v1.uh = vlsr(v1.uh, r5)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+    v2.uh = vlsr(v2.uh, r5)
+    v3.uh = vlsr(v3.uh, r5)
+}
+    Q4_4ROW_SEG_PYRAMID v16
+    /* seg 1: (lo>>2 & 0x03) | ((hi << 1) & 0x04) (r12 = #1) */
+{
+    v4 = vmem(r2++#1)              /* x seg 1 */
+    v6 = vand(v0, v26)
+    v7.h = vasl(v28.h, r12)
+}
+{
+    v8 = vand(v1, v26)
+    v9.h = vasl(v30.h, r12)
+    v7 = vand(v7, v27)
+}
+{
+    v10 = vand(v2, v26)
+    v11.h = vasl(v29.h, r12)
+    v9 = vand(v9, v27)
+    v6 = vor(v6, v7)
+}
+{
+    v12 = vand(v3, v26)
+    v13.h = vasl(v31.h, r12)
+    v11 = vand(v11, v27)
+    v8 = vor(v8, v9)
+}
+{
+    v13 = vand(v13, v27)
+    v10 = vor(v10, v11)
+    v6.w = vrmpy(v6.ub, v4.b)
+}
+{
+    v12 = vor(v12, v13)
+    v8.w = vrmpy(v8.ub, v4.b)
+    v0.uh = vlsr(v0.uh, r5)
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+    v1.uh = vlsr(v1.uh, r5)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+    v2.uh = vlsr(v2.uh, r5)
+    v3.uh = vlsr(v3.uh, r5)
+}
+    Q4_4ROW_SEG_PYRAMID v17
+{
+    v15:14 = vdeal(v17, v16, r6)
+}
+{
+    v18.w = vadd(v14.w, v15.w)     /* g0..g3 */
+}
+    /* seg 2: (lo>>4 & 0x03) | (hi & 0x04) */
+{
+    v4 = vmem(r2++#1)              /* x seg 2 */
+    v6 = vand(v0, v26)
+    v7 = vand(v28, v27)
+    v8 = vand(v1, v26)
+}
+{
+    v9 = vand(v30, v27)
+    v10 = vand(v2, v26)
+    v11 = vand(v29, v27)
+    v6 = vor(v6, v7)
+}
+{
+    v12 = vand(v3, v26)
+    v13 = vand(v31, v27)
+    v8 = vor(v8, v9)
+    v10 = vor(v10, v11)
+}
+{
+    v12 = vor(v12, v13)
+    v6.w = vrmpy(v6.ub, v4.b)
+    v0.uh = vlsr(v0.uh, r5)
+}
+{
+    v8.w = vrmpy(v8.ub, v4.b)
+    v1.uh = vlsr(v1.uh, r5)
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+    v2.uh = vlsr(v2.uh, r5)
+    v3.uh = vlsr(v3.uh, r5)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+    v28.uh = vlsr(v28.uh, r12)     /* bit3 -> bit2 */
+    v30.uh = vlsr(v30.uh, r12)
+}
+{
+    v29.uh = vlsr(v29.uh, r12)
+    v31.uh = vlsr(v31.uh, r12)
+}
+    Q4_4ROW_SEG_PYRAMID v16
+    /* seg 3: (lo>>6 & 0x03) | ((hi>>1) & 0x04) */
+{
+    v4 = vmem(r2++#1)              /* x seg 3 */
+    v6 = vand(v0, v26)
+    v7 = vand(v28, v27)
+    v8 = vand(v1, v26)
+}
+{
+    v9 = vand(v30, v27)
+    v10 = vand(v2, v26)
+    v11 = vand(v29, v27)
+    v6 = vor(v6, v7)
+}
+{
+    v12 = vand(v3, v26)
+    v13 = vand(v31, v27)
+    v8 = vor(v8, v9)
+    v10 = vor(v10, v11)
+}
+{
+    v12 = vor(v12, v13)
+    v6.w = vrmpy(v6.ub, v4.b)
+}
+{
+    v8.w = vrmpy(v8.ub, v4.b)
+}
+{
+    v10.w = vrmpy(v10.ub, v4.b)
+}
+{
+    v12.w = vrmpy(v12.ub, v4.b)
+}
+    Q4_4ROW_SEG_PYRAMID v17
+{
+    v15:14 = vdeal(v17, v16, r6)
+}
+{
+    v19.w = vadd(v14.w, v15.w)     /* g4..g7 */
+}
+{
+    v15:14 = vdeal(v19, v18, r6)
+}
+{
+    \dst_v\().w = vadd(v14.w, v15.w)
+}
+.endm
+
+    .p2align 5
+    .globl q4_hvx_dot_t32_w3_2048_4rows_v81
+    .type  q4_hvx_dot_t32_w3_2048_4rows_v81, @function
+q4_hvx_dot_t32_w3_2048_4rows_v81:
+    /* (const uint8_t *lo0, const uint8_t *hi_pair0, const int8_t *xq,
+     *  uint32_t nb2k, int32_t *out_4x_ng)
+     * Assumes tr % 4 == 0: rows (0,1) share hi_pair0, rows (2,3) share hi_pair0 + nb2k*512. */
+{
+    p0 = cmp.gtu(r3, #0)
+    if (!p0.new) jumpr:nt r31
+    r14 = asl(r3, #9)              /* stride = nb2k * 512 (both lo row & hi pair!) */
+}
+{
+    r8 = add(r0, r14)              /* lo row 1 */
+    r11 = add(r1, r14)             /* hi pair 1 (rows 2 & 3) */
+    r6 = #-4
+    r7 = #-8
+}
+{
+    r9 = add(r8, r14)              /* lo row 2 */
+    r5 = ##0x03030303
+}
+{
+    r10 = add(r9, r14)             /* lo row 3 */
+    v26 = vsplat(r5)               /* 0x03 */
+    r5 = ##0x04040404
+}
+{
+    v27 = vsplat(r5)               /* 0x04 */
+    r15 = asl(r3, #7)              /* out_stride = nb2k * 128 B */
+    r5 = #2
+    r12 = #1
+}
+{
+    r14 = #4
+    loop0(.Lw3_4r_2k_loop, r3)
+}
+    .falign
+.Lw3_4r_2k_loop:
+    Q4_W3_4ROWS_512 v20            /* g0..g7 */
+    Q4_W3_4ROWS_512 v21            /* g8..g15 */
+    Q4_W3_4ROWS_512 v22            /* g16..g23 */
+    Q4_W3_4ROWS_512 v23            /* g24..g31 */
+{
+    v1:0 = vdeal(v21, v20, r7)
+}
+{
+    v3:2 = vdeal(v23, v22, r7)
+}
+{
+    v5:4 = vdeal(v2, v0, r7)       /* v4=r0, v5=r2 */
+}
+{
+    v7:6 = vdeal(v3, v1, r7)       /* v6=r1, v7=r3 */
+    vmem(r4+#0) = v4
+    r4 = add(r4, r15)
+}
+{
+    vmem(r4+#0) = v6
+    r4 = add(r4, r15)
+}
+{
+    vmem(r4+#0) = v5
+    r4 = add(r4, r15)
+}
+{
+    vmem(r4+#0) = v7
+    r4 = sub(r4, r15)
+}
+{
+    r4 = sub(r4, r15)
+}
+{
+    r4 = sub(r4, r15)
+}
+{
+    r4 = add(r4, #128)
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_t32_w3_2048_4rows_v81, .-q4_hvx_dot_t32_w3_2048_4rows_v81
+
+
 
 /* ===========================================================================
  * Arm 6: Zero-overhead direct FP16 x FP32 dot product (0-ULP non-FTZ decode!)
@@ -4575,13 +5125,52 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
     v\n1\():\n0\().uh = vzxt(v10.ub)
 }
 {
+    v\n3\():\n2\().uh = vzxt(v11.ub)
     v\n1\():\n0 = vshuff(v\n1, v\n0, r3) /* r3=-2: s0=step0[0..63] u16, s1=step1[0..63] u16 */
 }
 {
-    v\n3\():\n2\().uh = vzxt(v11.ub)
+    v\n3\():\n2 = vshuff(v\n3, v\n2, r3) /* s2=step2[0..63] u16, s3=step3[0..63] u16 */
+}
+.endm
+
+/* ROADMAP C1: Dual-half lockstep lo4 unpack (h0 -> v0..v3, h1 -> v4..v7) in 9 packets
+ * (vs 16 packets sequential — co-issues vzxt with vshuff & vmemu with vand/vlsr!). */
+.macro Q4_FNT_UNPACK_LO4_4STEPS_DUAL ptr0, ptr1
+{
+    v8 = vmemu(\ptr0\()++#1)
 }
 {
-    v\n3\():\n2 = vshuff(v\n3, v\n2, r3) /* s2=step2[0..63] u16, s3=step3[0..63] u16 */
+    v9 = vand(v8, v18)
+    v10.uh = vlsr(v8.uh, r1)
+    v12 = vmemu(\ptr1\()++#1)
+}
+{
+    v10 = vand(v10, v18)
+    v13 = vand(v12, v18)
+    v14.uh = vlsr(v12.uh, r1)
+}
+{
+    v11:10 = vshuff(v10, v9, r2)
+    v14 = vand(v14, v18)
+}
+{
+    v1:0.uh = vzxt(v10.ub)
+    v15:14 = vshuff(v14, v13, r2)
+}
+{
+    v3:2.uh = vzxt(v11.ub)
+    v1:0 = vshuff(v1, v0, r3)
+}
+{
+    v5:4.uh = vzxt(v14.ub)
+    v3:2 = vshuff(v3, v2, r3)
+}
+{
+    v7:6.uh = vzxt(v15.ub)
+    v5:4 = vshuff(v5, v4, r3)
+}
+{
+    v7:6 = vshuff(v7, v6, r3)
 }
 .endm
 
@@ -4606,24 +5195,24 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
 }
 {
     v13:12 = vshuff(v12, v12, r6)   /* r6=-4: x8 replicate (v12=s0|s1, v13=s2|s3) */
+    v10 = vor(\s2, \vbit)
+    v11 = vor(\s3, \vbit)
 }
 {
     v15:14 = vshuff(v12, v12, r7)   /* r7=-8: x16 replicate (v14=s0, v15=s1) */
+    v8 = vor(\s0, \vbit)
+    v9 = vor(\s1, \vbit)
 }
 {
     v13:12 = vshuff(v13, v13, r7)   /* r7=-8: x16 replicate (v12=s2, v13=s3) */
-}
-{
     v14 = vand(v14, v19)
     v15 = vand(v15, v19)
-    v12 = vand(v12, v19)
-    v13 = vand(v13, v19)
 }
 {
     q0 = vcmp.eq(v14.h, v19.h)
     q1 = vcmp.eq(v15.h, v19.h)
-    v8 = vor(\s0, \vbit)
-    v9 = vor(\s1, \vbit)
+    v12 = vand(v12, v19)
+    v13 = vand(v13, v19)
 }
 {
     q2 = vcmp.eq(v12.h, v19.h)
@@ -4632,12 +5221,97 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
     \s1 = vmux(q1, v9, \s1)
 }
 {
-    v10 = vor(\s2, \vbit)
-    v11 = vor(\s3, \vbit)
-}
-{
     \s2 = vmux(q2, v10, \s2)
     \s3 = vmux(q3, v11, \s3)
+}
+.endm
+
+/* ROADMAP C1: Dual-half lockstep hi-bit plane expander (h0 -> v0..v3, h1 -> v4..v7) in 18 packets
+ * (vs 24 packets baseline — overlaps h1 vmemu + vror directly into h0 q2/q3 + vmux!). */
+.macro Q4_FNT_OR_HIBITS_4STEPS_DUAL bp0, bp1, rot_reg, vbit
+{
+    v12 = vmemu(\bp0\()+#0)
+}
+{
+    v12 = vror(v12, \rot_reg)
+}
+{
+    v13:12 = vshuff(v12, v12, r2)
+}
+{
+    v13:12 = vshuff(v12, v12, r3)
+}
+{
+    v13:12 = vshuff(v12, v12, r6)
+    v10 = vor(v2, \vbit)
+    v11 = vor(v3, \vbit)
+}
+{
+    v15:14 = vshuff(v12, v12, r7)
+    v8 = vor(v0, \vbit)
+    v9 = vor(v1, \vbit)
+}
+{
+    v13:12 = vshuff(v13, v13, r7)
+    v14 = vand(v14, v19)
+    v15 = vand(v15, v19)
+}
+{
+    q0 = vcmp.eq(v14.h, v19.h)
+    q1 = vcmp.eq(v15.h, v19.h)
+    v12 = vand(v12, v19)
+    v13 = vand(v13, v19)
+}
+{
+    q2 = vcmp.eq(v12.h, v19.h)
+    q3 = vcmp.eq(v13.h, v19.h)
+    v0 = vmux(q0, v8, v0)
+    v1 = vmux(q1, v9, v1)
+}
+{
+    v12 = vmemu(\bp1\()+#0)
+    v2 = vmux(q2, v10, v2)
+    v3 = vmux(q3, v11, v3)
+}
+{
+    v12 = vror(v12, \rot_reg)
+}
+{
+    v13:12 = vshuff(v12, v12, r2)
+}
+{
+    v13:12 = vshuff(v12, v12, r3)
+}
+{
+    v13:12 = vshuff(v12, v12, r6)
+    v10 = vor(v6, \vbit)
+    v11 = vor(v7, \vbit)
+}
+{
+    v15:14 = vshuff(v12, v12, r7)
+    v8 = vor(v4, \vbit)
+    v9 = vor(v5, \vbit)
+}
+{
+    v13:12 = vshuff(v13, v13, r7)
+    v14 = vand(v14, v19)
+    v15 = vand(v15, v19)
+}
+{
+    q0 = vcmp.eq(v14.h, v19.h)
+    q1 = vcmp.eq(v15.h, v19.h)
+    v12 = vand(v12, v19)
+    v13 = vand(v13, v19)
+}
+{
+    q2 = vcmp.eq(v12.h, v19.h)
+    q3 = vcmp.eq(v13.h, v19.h)
+    v4 = vmux(q0, v8, v4)
+    v5 = vmux(q1, v9, v5)
+}
+{
+    v6 = vmux(q2, v10, v6)
+    v7 = vmux(q3, v11, v7)
 }
 .endm
 
@@ -4679,103 +5353,177 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
 }
 .endm
 
-/* Dual-half lockstep `fnt_hvx_i8_4mpy` + `vrmpy` (256 weights = 1 step of h=0 & h=1!).
- * Inputs: v20=w0, v21=w1, sym0/sym1 (u16), r15=k, r14=#8, r4=x_pack0++, r5=x_pack1++.
- * Accumulates 32 row int32 dots into v22 (h=0) and v23 (h=1).
- * 23 packets / 256w = 11.5 pkts / 128w! Clobbers v8..v17, r10, r11. */
-.macro Q4_FNT_I8_DUAL_STEP sym0, sym1
+/* ROADMAP C1: 4-stream quad-interleaved `fnt_hvx_i8_4mpy` + `vrmpy` (512 weights =
+ * 2 consecutive steps x 2 halves: A=h0[p], B=h1[p], C=h0[p+1], D=h1[p+1])!
+ * 31 packets / 512w = 15.5 pkts / 256w (vs 23.0 pkts/256w dual-step -> 1.48x faster!).
+ * Inputs: v20=w0, v21=w1, s0=sym0[p], s1=sym0[p+1], t0=sym1[p], t1=sym1[p+1],
+ *   r15=k, r14=#8, r4=x_pack0++, r5=x_pack1++. Updates v20=w0[p+1], v21=w1[p+1].
+ * Clobbers s0, s1, t0, t1, v8..v17, r10, r11. Preserves v18, v19, v24..v31! */
+.macro Q4_FNT_I8_QUAD_STEP s0, s1, t0, t1, end_tag=
 {
     v20.h = vasl(v20.h, r15)
     v21.h = vasl(v21.h, r15)
 }
 {
-    v20 = vor(v20, \sym0)
-    v21 = vor(v21, \sym1)
+    \s0 = vor(v20, \s0)             /* A = w0[p] */
+    \t0 = vor(v21, \t0)             /* B = w1[p] */
 }
 {
-    v8.uh = vlsr(v20.uh, r14)
-    v9.uh = vlsr(v21.uh, r14)
+    v20.h = vasl(\s0\().h, r15)
+    v21.h = vasl(\t0\().h, r15)
 }
 {
-    v10 = vxor(v20, v8)
-    v11 = vxor(v21, v9)
+    \s1 = vor(v20, \s1)             /* C = w0[p+1] */
+    \t1 = vor(v21, \t1)             /* D = w1[p+1] */
+    v16.uh = vlsr(\s0\().uh, r14)
+    v17.uh = vlsr(\t0\().uh, r14)
+}
+{
+    v20 = \s1                       /* advance sliding window h0 -> w0[p+1] */
+    v21 = \t1                       /* advance sliding window h1 -> w1[p+1] */
+    \s0 = vxor(\s0, v16)
+    \t0 = vxor(\t0, v17)
+}
+    /* Round 0: vmpyi(*, v24) + v28 -> v8, v9, v10, v11 */
+{
+    v8.h = vmpyi(\s0\().h, v24.h)
+    v16.uh = vlsr(\s1\().uh, r14)
+    v17.uh = vlsr(\t1\().uh, r14)
+}
+{
+    v9.h = vmpyi(\t0\().h, v24.h)
+    v8.h = vadd(v8.h, v28.h)
+    \s1 = vxor(\s1, v16)
+}
+{
+    v10.h = vmpyi(\s1\().h, v24.h)
+    v9.h = vadd(v9.h, v28.h)
+    \t1 = vxor(\t1, v17)
+}
+{
+    v11.h = vmpyi(\t1\().h, v24.h)
+    v10.h = vadd(v10.h, v28.h)
+    v16.uh = vlsr(v8.uh, r14)
+}
+{
+    \s0 = vxor(v8, v16)
+    v11.h = vadd(v11.h, v28.h)
+    v17.uh = vlsr(v9.uh, r14)
+    v16.uh = vlsr(v10.uh, r14)
+}
+    /* Round 1: vmpyi(*, v25) + v29 -> s0, t0, s1, t1 */
+{
+    \s0\().h = vmpyi(\s0\().h, v25.h)
+    \t0 = vxor(v9, v17)
+    v17.uh = vlsr(v11.uh, r14)
+}
+{
+    \t0\().h = vmpyi(\t0\().h, v25.h)
+    \s0\().h = vadd(\s0\().h, v29.h)
+    \s1 = vxor(v10, v16)
+}
+{
+    \s1\().h = vmpyi(\s1\().h, v25.h)
+    \t0\().h = vadd(\t0\().h, v29.h)
+    \t1 = vxor(v11, v17)
+}
+{
+    \t1\().h = vmpyi(\t1\().h, v25.h)
+    \s1\().h = vadd(\s1\().h, v29.h)
+    v16.uh = vlsr(\s0\().uh, r14)
+}
+{
+    v12 = vxor(\s0, v16)
+    \t1\().h = vadd(\t1\().h, v29.h)
+    v17.uh = vlsr(\t0\().uh, r14)
+    v16.uh = vlsr(\s1\().uh, r14)
+}
+    /* Round 2: vmpyi(*, v26) + v30 -> v12..v15, fold v8..v11 = vavg(r0, r1) */
+{
+    v12.h = vmpyi(v12.h, v26.h)
+    v13 = vxor(\t0, v17)
+    v8.b = vavg(v8.b, \s0\().b):rnd
+}
+{
+    v13.h = vmpyi(v13.h, v26.h)
+    v12.h = vadd(v12.h, v30.h)
+    v17.uh = vlsr(\t1\().uh, r14)
+}
+{
+    v14 = vxor(\s1, v16)
+    v15 = vxor(\t1, v17)
+    v9.b = vavg(v9.b, \t0\().b):rnd
+    v10.b = vavg(v10.b, \s1\().b):rnd
+}
+{
+    v14.h = vmpyi(v14.h, v26.h)
+    v13.h = vadd(v13.h, v30.h)
+    v11.b = vavg(v11.b, \t1\().b):rnd
+}
+{
+    v15.h = vmpyi(v15.h, v26.h)
+    v14.h = vadd(v14.h, v30.h)
+    v16.uh = vlsr(v12.uh, r14)
+}
+{
+    \s0 = vxor(v12, v16)
+    v15.h = vadd(v15.h, v30.h)
+    v17.uh = vlsr(v13.uh, r14)
+    v16.uh = vlsr(v14.uh, r14)
+}
+    /* Round 3: vmpyi(*, v27) + v31 -> s0, t0, s1, t1 + fold vavg + vrmpy! */
+{
+    \s0\().h = vmpyi(\s0\().h, v27.h)
+    \t0 = vxor(v13, v17)
+    v17.uh = vlsr(v15.uh, r14)
+}
+{
+    \t0\().h = vmpyi(\t0\().h, v27.h)
+    \s0\().h = vadd(\s0\().h, v31.h)
+    \s1 = vxor(v14, v16)
+}
+{
+    \s1\().h = vmpyi(\s1\().h, v27.h)
+    \t0\().h = vadd(\t0\().h, v31.h)
+    \t1 = vxor(v15, v17)
     r10 = memw(r4++#4)
+}
+{
+    \t1\().h = vmpyi(\t1\().h, v27.h)
+    \s1\().h = vadd(\s1\().h, v31.h)
+    \s0\().b = vavg(v12.b, \s0\().b):rnd
     r11 = memw(r5++#4)
 }
 {
-    v8.h = vmpyi(v10.h, v24.h)
+    \t1\().h = vadd(\t1\().h, v31.h)
+    \t0\().b = vavg(v13.b, \t0\().b):rnd
+    \s1\().b = vavg(v14.b, \s1\().b):rnd
+    v16 = vsplat(r10)
 }
 {
-    v9.h = vmpyi(v11.h, v24.h)
-    v8.h = vadd(v8.h, v28.h)
+    \s0\().b = vavg(v8.b, \s0\().b):rnd
+    \t1\().b = vavg(v15.b, \t1\().b):rnd
+    v17 = vsplat(r11)
+    r10 = memw(r4++#4)
 }
 {
-    v10.uh = vlsr(v8.uh, r14)
-    v9.h = vadd(v9.h, v28.h)
-    v14 = vsplat(r10)
+    v22.w += vrmpy(\s0\().b, v16.b)
+    \t0\().b = vavg(v9.b, \t0\().b):rnd
+    \s1\().b = vavg(v10.b, \s1\().b):rnd
+    r11 = memw(r5++#4)
 }
 {
-    v10 = vxor(v8, v10)
-    v11.uh = vlsr(v9.uh, r14)
-    v15 = vsplat(r11)
+    v23.w += vrmpy(\t0\().b, v17.b)
+    \t1\().b = vavg(v11.b, \t1\().b):rnd
+    v16 = vsplat(r10)
 }
 {
-    v12.h = vmpyi(v10.h, v25.h)
-    v11 = vxor(v9, v11)
+    v22.w += vrmpy(\s1\().b, v16.b)
+    v17 = vsplat(r11)
 }
 {
-    v13.h = vmpyi(v11.h, v25.h)
-    v12.h = vadd(v12.h, v29.h)
-}
-{
-    v10.uh = vlsr(v12.uh, r14)
-    v13.h = vadd(v13.h, v29.h)
-}
-{
-    v10 = vxor(v12, v10)
-    v11.uh = vlsr(v13.uh, r14)
-}
-{
-    v16.h = vmpyi(v10.h, v26.h)
-    v11 = vxor(v13, v11)
-    v8.b = vavg(v8.b, v12.b):rnd
-}
-{
-    v17.h = vmpyi(v11.h, v26.h)
-    v16.h = vadd(v16.h, v30.h)
-    v9.b = vavg(v9.b, v13.b):rnd
-}
-{
-    v10.uh = vlsr(v16.uh, r14)
-    v17.h = vadd(v17.h, v30.h)
-}
-{
-    v10 = vxor(v16, v10)
-    v11.uh = vlsr(v17.uh, r14)
-}
-{
-    v12.h = vmpyi(v10.h, v27.h)
-    v11 = vxor(v17, v11)
-}
-{
-    v13.h = vmpyi(v11.h, v27.h)
-    v12.h = vadd(v12.h, v31.h)
-}
-{
-    v13.h = vadd(v13.h, v31.h)
-    v12.b = vavg(v16.b, v12.b):rnd
-}
-{
-    v13.b = vavg(v17.b, v13.b):rnd
-    v8.b = vavg(v8.b, v12.b):rnd
-}
-{
-    v9.b = vavg(v9.b, v13.b):rnd
-    v22.w += vrmpy(v8.b, v14.b)
-}
-{
-    v23.w += vrmpy(v9.b, v15.b)
-}
+    v23.w += vrmpy(\t1\().b, v17.b)
+}\end_tag
 .endm
 
 /* ---------------------------------------------------------------------------
@@ -4947,15 +5695,9 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 }
     .falign
 .Lfnt_k4_loop:
-    Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
-    Q4_FNT_UNPACK_LO4_4STEPS r8, 4, 5, 6, 7
-    Q4_FNT_I8_DUAL_STEP v0, v4
-    Q4_FNT_I8_DUAL_STEP v1, v5
-    Q4_FNT_I8_DUAL_STEP v2, v6
-    Q4_FNT_I8_DUAL_STEP v3, v7
-{
-    nop
-}:endloop0
+    Q4_FNT_UNPACK_LO4_4STEPS_DUAL r0, r8
+    Q4_FNT_I8_QUAD_STEP v0, v1, v4, v5
+    Q4_FNT_I8_QUAD_STEP v2, v3, v6, v7, :endloop0
 {
     jump .Lfnt_epilogue
 }
@@ -4973,8 +5715,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 }
     .falign
 .Lfnt_k58_loop:
-    Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
-    Q4_FNT_UNPACK_LO4_4STEPS r8, 4, 5, 6, 7
+    Q4_FNT_UNPACK_LO4_4STEPS_DUAL r0, r8
 {
     r12 = and(r17, #-128)           /* 0, 128, 256, 384 (strictly in-bounds!) */
     r13 = and(r17, #96)             /* 0, 32, 64, 96 (vror shift) */
@@ -4985,8 +5726,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
     r20 = add(r23, r12)
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 {
     if (!p2) jump .Lfnt_k58_hash
     r16 = add(r16, #512)
@@ -4998,8 +5738,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 {
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 {
     if (!p3) jump .Lfnt_k58_hash
     r16 = add(r16, #512)
@@ -5011,8 +5750,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 {
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 {
     p1 = cmp.eq(r15, #8)
     if (!p1.new) jump:t .Lfnt_k58_hash
@@ -5025,13 +5763,10 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 {
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 .Lfnt_k58_hash:
-    Q4_FNT_I8_DUAL_STEP v0, v4
-    Q4_FNT_I8_DUAL_STEP v1, v5
-    Q4_FNT_I8_DUAL_STEP v2, v6
-    Q4_FNT_I8_DUAL_STEP v3, v7
+    Q4_FNT_I8_QUAD_STEP v0, v1, v4, v5
+    Q4_FNT_I8_QUAD_STEP v2, v3, v6, v7
 {
     r17 = add(r17, #32)
 }:endloop0
@@ -5146,100 +5881,167 @@ q4_hvx_gemv_trellis32_fnti8_v81:
     .size q4_hvx_gemv_trellis32_fnti8_v81, .-q4_hvx_gemv_trellis32_fnti8_v81
 
 
-/* Arm 8: Dual-step lockstep `fnt_hvx_i8_4mpy` unpack + store 256 signed int8 -> [r4++#1]!
- * Computes w[p] (v20) and w[p+1] (v21) first, then hashes both in parallel (~2x faster!). */
-.macro Q4_FNT_I8_DUAL_UNPACK s0, s1
+/* ROADMAP C1: 4-stream quad-interleaved `fnt_hvx_i8_4mpy` unpack + store 512 signed int8!
+ * Computes all 4 steps w[p..p+3] and hashes all 4 in lockstep (29 packets / 512w vs 44 pkts!).
+ * Updates v20 = w[p+3]. Clobbers s0..s3, v8..v17. Preserves v18, v19, v24..v31! */
+.macro Q4_FNT_I8_QUAD_UNPACK s0, s1, s2, s3, end_tag=
 {
     v20.h = vasl(v20.h, r15)
 }
 {
-    v20 = vor(v20, \s0)             /* w[p] */
+    \s0 = vor(v20, \s0)             /* A = w[p] */
 }
 {
-    v21.h = vasl(v20.h, r15)
-    v8.uh = vlsr(v20.uh, r14)
+    v20.h = vasl(\s0\().h, r15)
+    v16.uh = vlsr(\s0\().uh, r14)
 }
 {
-    v21 = vor(v21, \s1)             /* w[p+1] */
-    v10 = vxor(v20, v8)
+    \s1 = vor(v20, \s1)             /* B = w[p+1] */
+    \s0 = vxor(\s0, v16)
+}
+    /* Round 0: vmpyi(*, v24) + v28 -> v8..v11 (overlaps window shift of C & D!) */
+{
+    v8.h = vmpyi(\s0\().h, v24.h)
+    v20.h = vasl(\s1\().h, r15)
+    v17.uh = vlsr(\s1\().uh, r14)
 }
 {
-    v8.h = vmpyi(v10.h, v24.h)
-    v9.uh = vlsr(v21.uh, r14)
-}
-{
+    \s2 = vor(v20, \s2)             /* C = w[p+2] */
+    \s1 = vxor(\s1, v17)
     v8.h = vadd(v8.h, v28.h)
-    v11 = vxor(v21, v9)
 }
 {
-    v9.h = vmpyi(v11.h, v24.h)
-    v10.uh = vlsr(v8.uh, r14)
+    v9.h = vmpyi(\s1\().h, v24.h)
+    v20.h = vasl(\s2\().h, r15)
+    v16.uh = vlsr(\s2\().uh, r14)
 }
 {
-    v10 = vxor(v8, v10)
+    \s3 = vor(v20, \s3)             /* D = w[p+3] */
+    \s2 = vxor(\s2, v16)
     v9.h = vadd(v9.h, v28.h)
 }
 {
-    v12.h = vmpyi(v10.h, v25.h)
-    v11.uh = vlsr(v9.uh, r14)
+    v10.h = vmpyi(\s2\().h, v24.h)
+    v20 = \s3                       /* advance sliding window -> w[p+3] */
+    v17.uh = vlsr(\s3\().uh, r14)
 }
 {
-    v11 = vxor(v9, v11)
-    v12.h = vadd(v12.h, v29.h)
+    \s3 = vxor(\s3, v17)
+    v10.h = vadd(v10.h, v28.h)
+    v16.uh = vlsr(v8.uh, r14)
+    v17.uh = vlsr(v9.uh, r14)
 }
 {
-    v13.h = vmpyi(v11.h, v25.h)
-    v10.uh = vlsr(v12.uh, r14)
-    v8.b = vavg(v8.b, v12.b):rnd
+    v11.h = vmpyi(\s3\().h, v24.h)
+    \s0 = vxor(v8, v16)
+    v16.uh = vlsr(v10.uh, r14)
+}
+    /* Round 1: vmpyi(*, v25) + v29 -> s0..s3 */
+{
+    \s0\().h = vmpyi(\s0\().h, v25.h)
+    \s1 = vxor(v9, v17)
+    v11.h = vadd(v11.h, v28.h)
 }
 {
-    v10 = vxor(v12, v10)
-    v13.h = vadd(v13.h, v29.h)
+    \s1\().h = vmpyi(\s1\().h, v25.h)
+    \s0\().h = vadd(\s0\().h, v29.h)
+    v17.uh = vlsr(v11.uh, r14)
 }
 {
-    v16.h = vmpyi(v10.h, v26.h)
-    v11.uh = vlsr(v13.uh, r14)
-    v9.b = vavg(v9.b, v13.b):rnd
+    \s2 = vxor(v10, v16)
+    \s3 = vxor(v11, v17)
+    \s1\().h = vadd(\s1\().h, v29.h)
+    v16.uh = vlsr(\s0\().uh, r14)
 }
 {
-    v11 = vxor(v13, v11)
-    v16.h = vadd(v16.h, v30.h)
+    \s2\().h = vmpyi(\s2\().h, v25.h)
+    v12 = vxor(\s0, v16)
+    v17.uh = vlsr(\s1\().uh, r14)
 }
 {
-    v17.h = vmpyi(v11.h, v26.h)
-    v10.uh = vlsr(v16.uh, r14)
+    \s3\().h = vmpyi(\s3\().h, v25.h)
+    \s2\().h = vadd(\s2\().h, v29.h)
+    v8.b = vavg(v8.b, \s0\().b):rnd
+}
+    /* Round 2: vmpyi(*, v26) + v30 -> v12..v15, fold v8..v11 = vavg(r0, r1) */
+{
+    v12.h = vmpyi(v12.h, v26.h)
+    v13 = vxor(\s1, v17)
+    \s3\().h = vadd(\s3\().h, v29.h)
 }
 {
-    v10 = vxor(v16, v10)
-    v17.h = vadd(v17.h, v30.h)
+    v13.h = vmpyi(v13.h, v26.h)
+    v12.h = vadd(v12.h, v30.h)
+    v16.uh = vlsr(\s2\().uh, r14)
 }
 {
-    v12.h = vmpyi(v10.h, v27.h)
-    v11.uh = vlsr(v17.uh, r14)
+    v14 = vxor(\s2, v16)
+    v17.uh = vlsr(\s3\().uh, r14)
+    v9.b = vavg(v9.b, \s1\().b):rnd
+    v10.b = vavg(v10.b, \s2\().b):rnd
 }
 {
-    v11 = vxor(v17, v11)
-    v12.h = vadd(v12.h, v31.h)
+    v14.h = vmpyi(v14.h, v26.h)
+    v15 = vxor(\s3, v17)
+    v13.h = vadd(v13.h, v30.h)
 }
 {
-    v13.h = vmpyi(v11.h, v27.h)
-    v12.b = vavg(v16.b, v12.b):rnd
+    v15.h = vmpyi(v15.h, v26.h)
+    v14.h = vadd(v14.h, v30.h)
+    v11.b = vavg(v11.b, \s3\().b):rnd
 }
 {
-    v13.h = vadd(v13.h, v31.h)
-    v8.b = vavg(v8.b, v12.b):rnd
+    v16.uh = vlsr(v12.uh, r14)
+    v17.uh = vlsr(v13.uh, r14)
+    v15.h = vadd(v15.h, v30.h)
 }
 {
-    v13.b = vavg(v17.b, v13.b):rnd
-    vmem(r4++#1) = v8
+    \s0 = vxor(v12, v16)
+    \s1 = vxor(v13, v17)
+    v16.uh = vlsr(v14.uh, r14)
+    v17.uh = vlsr(v15.uh, r14)
+}
+    /* Round 3: vmpyi(*, v27) + v31 -> s0..s3 + fold vavg + overlapped vmem stores! */
+{
+    \s0\().h = vmpyi(\s0\().h, v27.h)
+    \s2 = vxor(v14, v16)
+    \s3 = vxor(v15, v17)
 }
 {
-    v9.b = vavg(v9.b, v13.b):rnd
-    v20 = v21                       /* advance sliding window state to w[p+1] */
+    \s1\().h = vmpyi(\s1\().h, v27.h)
+    \s0\().h = vadd(\s0\().h, v31.h)
 }
 {
-    vmem(r4++#1) = v9
+    \s2\().h = vmpyi(\s2\().h, v27.h)
+    \s1\().h = vadd(\s1\().h, v31.h)
+    \s0\().b = vavg(v12.b, \s0\().b):rnd
 }
+{
+    \s3\().h = vmpyi(\s3\().h, v27.h)
+    \s2\().h = vadd(\s2\().h, v31.h)
+    \s1\().b = vavg(v13.b, \s1\().b):rnd
+}
+{
+    \s3\().h = vadd(\s3\().h, v31.h)
+    \s0\().b = vavg(v8.b, \s0\().b):rnd
+    \s2\().b = vavg(v14.b, \s2\().b):rnd
+    \s1\().b = vavg(v9.b, \s1\().b):rnd
+}
+{
+    vmem(r4++#1) = \s0
+    \s3\().b = vavg(v15.b, \s3\().b):rnd
+    \s2\().b = vavg(v10.b, \s2\().b):rnd
+}
+{
+    vmem(r4++#1) = \s1
+    \s3\().b = vavg(v11.b, \s3\().b):rnd
+}
+{
+    vmem(r4++#1) = \s2
+}
+{
+    vmem(r4++#1) = \s3
+}\end_tag
 .endm
 
 /* ---------------------------------------------------------------------------
@@ -5358,6 +6160,21 @@ q4_hvx_unpack_trellis32_fnti8_half_s8_v81:
 }
 {
     v20 = vor(v20, v3)
+    if (!p0) jump .Lfntu_start_k58
+}
+    /* Fast zero-branch k==4 unpack loop (16 iters x 4 steps x 128w = 8,192w!) */
+{
+    loop0(.Lfntu_k4_loop, #16)
+}
+    .falign
+.Lfntu_k4_loop:
+    Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
+    Q4_FNT_I8_QUAD_UNPACK v0, v1, v2, v3, :endloop0
+{
+    jump .Lfntu_done
+}
+.Lfntu_start_k58:
+{
     r16 = add(r16, #2048)           /* hi_base[0] */
     p2 = cmp.gtu(r15, #5)
     p3 = cmp.gtu(r15, #6)
@@ -5370,15 +6187,12 @@ q4_hvx_unpack_trellis32_fnti8_half_s8_v81:
 .Lfntu_loop:
     Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
 {
-    if (p0) jump .Lfntu_hash
     r12 = and(r17, #-128)
     r13 = and(r17, #96)
-}
-{
-    r5 = add(r16, r12)
     r9 = ##0x00100010
 }
 {
+    r5 = add(r16, r12)
     v16 = vsplat(r9)
 }
     Q4_FNT_OR_HIBITS_4STEPS r5, r13, v0, v1, v2, v3, v16
@@ -5417,11 +6231,11 @@ q4_hvx_unpack_trellis32_fnti8_half_s8_v81:
 }
     Q4_FNT_OR_HIBITS_4STEPS r5, r13, v0, v1, v2, v3, v16
 .Lfntu_hash:
-    Q4_FNT_I8_DUAL_UNPACK v0, v1
-    Q4_FNT_I8_DUAL_UNPACK v2, v3
+    Q4_FNT_I8_QUAD_UNPACK v0, v1, v2, v3
 {
     r17 = add(r17, #32)
 }:endloop0
+.Lfntu_done:
 {
     r17:16 = memd(r29+#0)
 }
@@ -5452,28 +6266,37 @@ q4_hvx_dot_fnt_unpacked_tile_v81:
     r7 = add(r3, #256)              /* x_pack1 (h=1) */
     r6 = #-4
 }
+    /* C1: 100% MPY-saturated 2-packet software-pipelined loop0 (1.00 pkt/vrmpy, 0 OOB reads!) */
 {
-    loop0(.Lfnt_udot_loop, #64)
+    v0 = vmem(r0++#1)               /* h0[0] */
+    r10 = memw(r3++#4)              /* x0_h0[0] */
+}
+{
+    v1 = vmem(r1++#1)               /* h1[0] */
+    r11 = memw(r7++#4)              /* x0_h1[0] */
+    v14 = vsplat(r10)
+    loop0(.Lfnt_udot_loop, #63)
 }
     .falign
 .Lfnt_udot_loop:
 {
-    r10 = memw(r3++#4)
-    r11 = memw(r7++#4)
-}
-{
+    v22.w += vrmpy(v0.b, v14.b)
     v0 = vmem(r0++#1)
-    v14 = vsplat(r10)
+    r10 = memw(r3++#4)
     v15 = vsplat(r11)
 }
 {
+    v23.w += vrmpy(v1.b, v15.b)
     v1 = vmem(r1++#1)
+    r11 = memw(r7++#4)
+    v14 = vsplat(r10)
+}:endloop0
+{
     v22.w += vrmpy(v0.b, v14.b)
+    v15 = vsplat(r11)
 }
 {
     v23.w += vrmpy(v1.b, v15.b)
-}:endloop0
-{
     r10 = add(r2, #-64)             /* strictly in-bounds: upper 64B = sc[0..31] fp16 */
 }
 {
@@ -5567,6 +6390,244 @@ q4_hvx_dot_fnt_unpacked_tile_v81:
     jumpr r31
 }
     .size q4_hvx_dot_fnt_unpacked_tile_v81, .-q4_hvx_dot_fnt_unpacked_tile_v81
+
+/* ===========================================================================
+ * ROADMAP C1/B1: 4-token lockstep 100% MPY-saturated TRELLIS32 FNT-i8 unpacked
+ * tile dot (4x less VTCM weight reads & 4x less FP16 scale decode on B=4..32!)
+ *   void q4_hvx_dot_fnt_unpacked_tile_m4_v81(const int8_t *unp_h0_8k_128b,
+ *                                            const int8_t *unp_h1_8k_128b,
+ *                                            const uint8_t *sc_ptr_64b,
+ *                                            const uint32_t *const xp4[4],
+ *                                            const float dx4[4],
+ *                                            float *const y4[4]);
+ *   8 vrmpyacc in 8 packets/iter = 100.0% MPY ceiling, 0 B frame, 0 spills,
+ *   0 NG-ISA-01, --strict-qf32-phi PASS, 0-ULP bit-exact vs 1T kernel!
+ * =========================================================================== */
+    .p2align 5
+    .globl q4_hvx_dot_fnt_unpacked_tile_m4_v81
+    .type  q4_hvx_dot_fnt_unpacked_tile_m4_v81, @function
+q4_hvx_dot_fnt_unpacked_tile_m4_v81:
+{
+    r8  = memw(r3+#0)               /* xp[0] */
+    r9  = memw(r3+#4)               /* xp[1] */
+    v20 = vxor(v20, v20)            /* tok0 h0 */
+    v21 = vxor(v21, v21)            /* tok1 h0 */
+}
+{
+    r10 = memw(r3+#8)               /* xp[2] */
+    r11 = memw(r3+#12)              /* xp[3] */
+    v22 = vxor(v22, v22)            /* tok2 h0 */
+    v23 = vxor(v23, v23)            /* tok3 h0 */
+}
+{
+    v24 = vxor(v24, v24)            /* tok0 h1 */
+    v25 = vxor(v25, v25)            /* tok1 h1 */
+    v26 = vxor(v26, v26)            /* tok2 h1 */
+    v27 = vxor(v27, v27)            /* tok3 h1 */
+}
+    /* Prologue: prime iter 0 (h0[0], x0_h0[0], x1_h0[0], x2_h0[0]) */
+{
+    v0  = vmem(r0++#1)              /* unp_h0[0] */
+    r12 = memw(r8++#4)              /* x0_h0[0] */
+}
+{
+    v12 = vsplat(r12)               /* splat(x0_h0[0]) */
+    r13 = memw(r9++#4)              /* x1_h0[0] */
+    r14 = memw(r10++#4)             /* x2_h0[0] */
+    loop0(.Lfnt_m4_loop, #63)
+}
+    .falign
+.Lfnt_m4_loop:
+{
+    v20.w += vrmpy(v0.b, v12.b)     /* tok0 h0[k] */
+    v13 = vsplat(r13)               /* x1_h0[k] */
+    r15 = memw(r11++#4)             /* x3_h0[k] */
+    r6  = memw(r8+#252)             /* x0_h1[k] (r8 already +4!) */
+}
+{
+    v21.w += vrmpy(v0.b, v13.b)     /* tok1 h0[k] */
+    v14 = vsplat(r14)               /* x2_h0[k] */
+    r7  = memw(r9+#252)             /* x1_h1[k] */
+    r12 = memw(r10+#252)            /* x2_h1[k] */
+}
+{
+    v22.w += vrmpy(v0.b, v14.b)     /* tok2 h0[k] */
+    v15 = vsplat(r15)               /* x3_h0[k] */
+    v1  = vmem(r1++#1)              /* unp_h1[k] */
+    r13 = memw(r11+#252)            /* x3_h1[k] */
+}
+{
+    v23.w += vrmpy(v0.b, v15.b)     /* tok3 h0[k] */
+    v12 = vsplat(r6)                /* x0_h1[k] */
+    v0  = vmem(r0++#1)              /* unp_h0[k+1] */
+    r6  = memw(r8++#4)              /* x0_h0[k+1] */
+}
+{
+    v24.w += vrmpy(v1.b, v12.b)     /* tok0 h1[k] */
+    v13 = vsplat(r7)                /* x1_h1[k] */
+    r7  = memw(r9++#4)              /* x1_h0[k+1] */
+    r14 = memw(r10++#4)             /* x2_h0[k+1] */
+}
+{
+    v25.w += vrmpy(v1.b, v13.b)     /* tok1 h1[k] */
+    v14 = vsplat(r12)               /* x2_h1[k] */
+}
+{
+    v26.w += vrmpy(v1.b, v14.b)     /* tok2 h1[k] */
+    v15 = vsplat(r13)               /* x3_h1[k] */
+    r13 = r7                        /* x1_h0[k+1] -> r13 */
+}
+{
+    v27.w += vrmpy(v1.b, v15.b)     /* tok3 h1[k] */
+    v12 = vsplat(r6)                /* x0_h0[k+1] */
+}:endloop0
+    /* Epilogue iter 63 (0 OOB reads!) */
+{
+    v20.w += vrmpy(v0.b, v12.b)
+    v13 = vsplat(r13)
+    r15 = memw(r11++#4)
+    r6  = memw(r8+#252)
+}
+{
+    v21.w += vrmpy(v0.b, v13.b)
+    v14 = vsplat(r14)
+    r7  = memw(r9+#252)
+    r12 = memw(r10+#252)
+}
+{
+    v22.w += vrmpy(v0.b, v14.b)
+    v15 = vsplat(r15)
+    v1  = vmem(r1++#1)
+    r13 = memw(r11+#252)
+}
+{
+    v23.w += vrmpy(v0.b, v15.b)
+    v12 = vsplat(r6)
+    r10 = add(r2, #-64)             /* strictly in-bounds: upper 64B = sc[0..31] fp16 */
+}
+{
+    v24.w += vrmpy(v1.b, v12.b)
+    v13 = vsplat(r7)
+}
+{
+    v25.w += vrmpy(v1.b, v13.b)
+    v14 = vsplat(r12)
+    r6  = #-4
+}
+{
+    v26.w += vrmpy(v1.b, v14.b)
+    v15 = vsplat(r13)
+}
+{
+    v27.w += vrmpy(v1.b, v15.b)
+    v2 = vmemu(r10+#0)              /* load 32 FP16 scales ONCE for all 4 tokens! */
+}
+    /* Shared 0-ULP non-FTZ FP16 scale decode -> v10 (done ONCE for all 4 tokens!) */
+{
+    v9:8.uw = vzxt(v2.uh)
+    r8 = ##0x00008000
+}
+{
+    v11:10 = vshuff(v9, v8, r6)     /* v11 = sc[0..31] u32 */
+    v12 = vsplat(r8)
+    r9 = ##0x00007FFF
+}
+{
+    v13 = vsplat(r9)
+    r10 = ##0x00000400
+}
+{
+    v14 = vsplat(r10)
+    r11 = ##0x0001C000
+}
+{
+    v15 = vsplat(r11)
+    r12 = ##0x3F000000
+}
+{
+    v16 = vsplat(r12)
+    r13 = ##0x4B400000
+}
+{
+    v17 = vsplat(r13)
+    r8 = #16
+    r9 = #13
+}
+{
+    v0 = vand(v11, v12)
+    v1 = vand(v11, v13)
+}
+{
+    q0 = vcmp.gt(v14.w, v1.w)
+    v0.w = vasl(v0.w, r8)
+    v5.w = vadd(v1.w, v15.w)
+    v7 = vor(v1, v16)
+}
+{
+    v5.w = vasl(v5.w, r9)
+    v7.qf32 = vsub(v7.sf, v16.sf)
+}
+{
+    v7.sf = v7.qf32
+}
+{
+    v10 = vmux(q0, v7, v5)
+}
+{
+    v10 = vor(v10, v0)              /* v10 = 32 decoded FP32 scales! */
+}
+    /* Accumulate all 4 tokens onto y4[0..3] using shared v10 & v17 (0x4B400000)! */
+.macro FNT_M4_ACC_TOK vh0, vh1, off_b
+{
+    r6 = memw(r4+#\off_b)           /* dx4[t] */
+    r7 = memw(r5+#\off_b)           /* y4[t] */
+    \vh0\().w = vadd(\vh0\().w, v17.w)
+    \vh1\().w = vadd(\vh1\().w, v17.w)
+}
+{
+    v28 = vsplat(r6)
+    \vh0\().qf32 = vsub(\vh0\().sf, v17.sf)
+    \vh1\().qf32 = vsub(\vh1\().sf, v17.sf)
+}
+{
+    \vh0\().sf = \vh0\().qf32
+    v29.qf32 = vmpy(v10.sf, v28.sf) /* sc * dx[t] */
+}
+{
+    \vh1\().sf = \vh1\().qf32
+    v29.sf = v29.qf32
+}
+{
+    \vh0\().qf32 = vadd(\vh0\().sf, \vh1\().sf)
+    v3 = vmemu(r7+#0)
+}
+{
+    \vh0\().sf = \vh0\().qf32
+}
+{
+    \vh0\().qf32 = vmpy(\vh0\().sf, v29.sf)
+}
+{
+    \vh0\().sf = \vh0\().qf32
+}
+{
+    v3.qf32 = vadd(v3.sf, \vh0\().sf)
+}
+{
+    v3.sf = v3.qf32
+}
+{
+    vmemu(r7+#0) = v3
+}
+.endm
+    FNT_M4_ACC_TOK v20, v24, 0
+    FNT_M4_ACC_TOK v21, v25, 4
+    FNT_M4_ACC_TOK v22, v26, 8
+    FNT_M4_ACC_TOK v23, v27, 12
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_fnt_unpacked_tile_m4_v81, .-q4_hvx_dot_fnt_unpacked_tile_m4_v81
 
 
 /* ===========================================================================
@@ -5881,3 +6942,3009 @@ q4_hvx_gemv_t32_q8_k512_32rows_v81:
     dealloc_return
 }
     .size q4_hvx_gemv_t32_q8_k512_32rows_v81, .-q4_hvx_gemv_t32_q8_k512_32rows_v81
+
+
+
+/* ===========================================================================
+ * C1: Lockstep K=2 (2rows x 2toks) & K=4 (2rows x 4toks) TILE32 Dense Trunk
+ *     Kernels for Q8_G64, W4_G64, and W6_G64 (0 inner spills, 0 vextract).
+ *
+ * Output layout: token-major 4-row `dots4[t * 4 * ng + r * ng]` so callers run
+ * `2rows_k{2,4}` twice for `(r0, r1)` and `(r2, r3)` and feed each token directly
+ * into existing `q4_hvx_scale_dot_g64_k2048_4rows_v81` (0-ULP bit-exact!).
+ *   - row_off = nb2k << 7 (nb2k * 128 B)
+ *   - tok_off = nb2k << 9 (4 * nb2k * 128 B)
+ * Exploits Hexagon v81 dual-issue 2x vrmpy(V, V) + 4-wide packets.
+ * =========================================================================== */
+
+/* --- K=2 core: 2 rows (w0, w1) x 2 tokens (v4, v5) -> 4-stream vdeal dst_v --- */
+.macro Q4_2R2T_DOT128_S8 w0, w1, dst_v
+{
+    v8.w  = vrmpy(\w0\().b, v4.b)
+    v9.w  = vrmpy(\w0\().b, v5.b)
+}
+{
+    v10.w = vrmpy(\w1\().b, v4.b)
+    v11.w = vrmpy(\w1\().b, v5.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    \dst_v\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+.macro Q4_2R2T_DOT128_U8 w0, w1, dst_v
+{
+    v8.w  = vrmpy(\w0\().ub, v4.b)
+    v9.w  = vrmpy(\w0\().ub, v5.b)
+}
+{
+    v10.w = vrmpy(\w1\().ub, v4.b)
+    v11.w = vrmpy(\w1\().ub, v5.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    \dst_v\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* --- Q8 2rows x 2toks (0 B frame, 0 spills, pipelined 6 pkts/128w!) --- */
+.macro Q4_Q8_2R2T_VEC128 dst_v, do_ld
+{
+    v8.w  = vrmpy(v0.b, v4.b)
+    v9.w  = vrmpy(v0.b, v5.b)
+.if \do_ld
+    v0 = vmem(r0++#1)              /* next w_r0 (reads old v0 for vrmpy!) */
+.endif
+}
+{
+    v10.w = vrmpy(v1.b, v4.b)
+    v11.w = vrmpy(v1.b, v5.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+.if \do_ld
+    v1 = vmem(r8++#1)              /* next w_r1 */
+.endif
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+.if \do_ld
+    v4 = vmem(r2++#1)              /* next x_t0 */
+.endif
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+.if \do_ld
+    v5 = vmem(r9++#1)              /* next x_t1 */
+.endif
+}
+{
+    \dst_v\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+.macro Q4_Q8_2R2T_512 dst_v, ld_last
+    Q4_Q8_2R2T_VEC128 v16, 1
+    Q4_Q8_2R2T_VEC128 v17, 1
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    v16.w = vadd(v12.w, v13.w)
+}
+    Q4_Q8_2R2T_VEC128 v18, 1
+    Q4_Q8_2R2T_VEC128 v19, \ld_last
+{
+    v13:12 = vdeal(v19, v18, r6)
+}
+{
+    v18.w = vadd(v12.w, v13.w)
+}
+{
+    v13:12 = vdeal(v18, v16, r6)
+}
+{
+    \dst_v\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* void q4_hvx_dot_t32_q8_2048_2rows_k2_v81(const int8_t *qr0, uint32_t row_stride,
+ *                                          const int8_t *xq0, uint32_t xq_stride,
+ *                                          uint32_t nb2k, int32_t *out_base); */
+    .p2align 5
+    .globl q4_hvx_dot_t32_q8_2048_2rows_k2_v81
+    .type  q4_hvx_dot_t32_q8_2048_2rows_k2_v81, @function
+q4_hvx_dot_t32_q8_2048_2rows_k2_v81:
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jumpr:nt r31
+    r8 = add(r0, r1)               /* qr1 */
+    r9 = add(r2, r3)               /* xq_t1 */
+}
+{
+    r14 = asl(r4, #7)              /* row_off = nb2k * 128 B */
+    r15 = asl(r4, #9)              /* tok_off = 4 * nb2k * 128 B */
+    r6 = #-4
+    r7 = #-8
+}
+{
+    r10 = r5                       /* out r0_t0 */
+    r11 = add(r5, r14)             /* out r1_t0 */
+    r12 = add(r5, r15)             /* out r0_t1 */
+}
+{
+    r13 = add(r12, r14)            /* out r1_t1 */
+    loop0(.Lq8_2r2t_loop, r4)
+}
+    .falign
+.Lq8_2r2t_loop:
+{ v4 = vmem(r2++#1) }
+{ v5 = vmem(r9++#1) }
+{ v0 = vmem(r0++#1) }
+{ v1 = vmem(r8++#1) }
+    Q4_Q8_2R2T_512 v20, 1
+    Q4_Q8_2R2T_512 v21, 1
+    Q4_Q8_2R2T_512 v22, 1
+    Q4_Q8_2R2T_512 v23, 0
+{
+    v1:0 = vdeal(v21, v20, r7)
+}
+{
+    v3:2 = vdeal(v23, v22, r7)
+}
+{
+    v5:4 = vdeal(v2, v0, r7)       /* v4=r0_t0, v5=r1_t0 */
+}
+{
+    v7:6 = vdeal(v3, v1, r7)       /* v6=r0_t1, v7=r1_t1 */
+    vmem(r10++#1) = v4
+}
+{
+    vmem(r12++#1) = v6
+}
+{
+    vmem(r11++#1) = v5
+}
+{
+    vmem(r13++#1) = v7
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_t32_q8_2048_2rows_k2_v81, .-q4_hvx_dot_t32_q8_2048_2rows_k2_v81
+
+/* --- W4 2rows x 2toks (0 B frame, 0 spills, v26=0x0F, r15=#4) --- */
+.macro Q4_W4_2R2T_256 dst_v
+{
+    v0 = vmem(r0++#1)              /* r0 packed lo/hi nibbles */
+}
+{
+    v1 = vmem(r8++#1)              /* r1 packed lo/hi nibbles */
+    v2 = vand(v0, v26)             /* r0 lo */
+}
+{
+    v4 = vmem(r2++#1)              /* x_t0 lo128 */
+    v3 = vand(v1, v26)             /* r1 lo */
+    v0.uh = vlsr(v0.uh, r15)       /* r0 hi >> 4 */
+}
+{
+    v5 = vmem(r9++#1)              /* x_t1 lo128 */
+    v1.uh = vlsr(v1.uh, r15)       /* r1 hi >> 4 */
+}
+{
+    v8.w  = vrmpy(v2.ub, v4.b)
+    v9.w  = vrmpy(v2.ub, v5.b)
+    v0 = vand(v0, v26)             /* r0 hi */
+    v1 = vand(v1, v26)             /* r1 hi */
+}
+{
+    v10.w = vrmpy(v3.ub, v4.b)
+    v11.w = vrmpy(v3.ub, v5.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+    v4 = vmem(r2++#1)              /* x_t0 hi128 */
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+    v5 = vmem(r9++#1)              /* x_t1 hi128 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+    v8.w  = vrmpy(v0.ub, v4.b)
+    v9.w  = vrmpy(v0.ub, v5.b)
+}
+{
+    v16.w = vadd(v12.w, v13.w)     /* lo128: g0,g1 */
+    v10.w = vrmpy(v1.ub, v4.b)
+    v11.w = vrmpy(v1.ub, v5.b)
+}
+{
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    v17.w = vadd(v12.w, v13.w)     /* hi128: g2,g3 */
+}
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    \dst_v\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+.macro Q4_W4_2R2T_512 dst_v
+    Q4_W4_2R2T_256 v18
+    Q4_W4_2R2T_256 v19
+{
+    v13:12 = vdeal(v19, v18, r6)
+}
+{
+    \dst_v\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* void q4_hvx_dot_t32_w4_2048_2rows_k2_v81(const uint8_t *qr0, uint32_t row_stride,
+ *                                          const int8_t *xq0, uint32_t xq_stride,
+ *                                          uint32_t nb2k, int32_t *out_base); */
+    .p2align 5
+    .globl q4_hvx_dot_t32_w4_2048_2rows_k2_v81
+    .type  q4_hvx_dot_t32_w4_2048_2rows_k2_v81, @function
+q4_hvx_dot_t32_w4_2048_2rows_k2_v81:
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jumpr:nt r31
+    r8 = add(r0, r1)               /* qr1 */
+    r9 = add(r2, r3)               /* xq_t1 */
+}
+{
+    r14 = asl(r4, #7)              /* row_off */
+    r15 = asl(r4, #9)              /* tok_off */
+    r6 = #-4
+    r7 = #-8
+}
+{
+    r10 = r5                       /* out r0_t0 */
+    r11 = add(r5, r14)             /* out r1_t0 */
+    r12 = add(r5, r15)             /* out r0_t1 */
+}
+{
+    r13 = add(r12, r14)            /* out r1_t1 */
+    r15 = ##0x0F0F0F0F
+}
+{
+    v26 = vsplat(r15)
+    r15 = #4
+    loop0(.Lw4_2r2t_loop, r4)
+}
+    .falign
+.Lw4_2r2t_loop:
+    Q4_W4_2R2T_512 v20
+    Q4_W4_2R2T_512 v21
+    Q4_W4_2R2T_512 v22
+    Q4_W4_2R2T_512 v23
+{
+    v1:0 = vdeal(v21, v20, r7)
+}
+{
+    v3:2 = vdeal(v23, v22, r7)
+}
+{
+    v5:4 = vdeal(v2, v0, r7)       /* v4=r0_t0, v5=r1_t0 */
+}
+{
+    v7:6 = vdeal(v3, v1, r7)       /* v6=r0_t1, v7=r1_t1 */
+    vmem(r10++#1) = v4
+}
+{
+    vmem(r12++#1) = v6
+}
+{
+    vmem(r11++#1) = v5
+}
+{
+    vmem(r13++#1) = v7
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_t32_w4_2048_2rows_k2_v81, .-q4_hvx_dot_t32_w4_2048_2rows_k2_v81
+
+/* --- W6 2rows x 2toks (0 B frame, 0 spills, v26=0x0F, v27=0x30, r14=#4, r3=#2) --- */
+.macro Q4_W6_2R2T_512 dst_v
+{
+    v28 = vmem(r1++#1)             /* r0 hi2 */
+}
+{
+    v29 = vmem(r9++#1)             /* r1 hi2 */
+}
+    /* --- seg 0 & seg 1 (lo4_a) --- */
+{
+    v0 = vmem(r0++#1)              /* r0 lo4_a */
+    v6.h = vasl(v28.h, r14)        /* r0 seg0 hi << 4 */
+    v7.h = vasl(v29.h, r14)        /* r1 seg0 hi << 4 */
+}
+{
+    v1 = vmem(r8++#1)              /* r1 lo4_a */
+    v2 = vand(v0, v26)             /* r0 seg0 lo */
+    v6 = vand(v6, v27)
+    v7 = vand(v7, v27)
+}
+{
+    v4 = vmem(r2++#1)              /* x_t0 seg0 */
+    v3 = vand(v1, v26)             /* r1 seg0 lo */
+    v2 = vor(v2, v6)               /* r0 seg0 */
+}
+{
+    v5 = vmem(r10++#1)             /* x_t1 seg0 */
+    v3 = vor(v3, v7)               /* r1 seg0 */
+    v0.uh = vlsr(v0.uh, r14)       /* r0 seg1 lo >> 4 */
+    v1.uh = vlsr(v1.uh, r14)       /* r1 seg1 lo >> 4 */
+}
+{
+    v8.w  = vrmpy(v2.ub, v4.b)
+    v9.w  = vrmpy(v2.ub, v5.b)
+    v6.h = vasl(v28.h, r3)         /* r0 seg1 hi << 2 */
+    v7.h = vasl(v29.h, r3)         /* r1 seg1 hi << 2 */
+}
+{
+    v10.w = vrmpy(v3.ub, v4.b)
+    v11.w = vrmpy(v3.ub, v5.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+    v4 = vmem(r2++#1)              /* x_t0 seg1 */
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+    v0 = vand(v0, v26)
+    v1 = vand(v1, v26)
+    v5 = vmem(r10++#1)             /* x_t1 seg1 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+    v6 = vand(v6, v27)
+    v7 = vand(v7, v27)
+}
+{
+    v16.w = vadd(v12.w, v13.w)     /* seg0: g0,g1 */
+    v2 = vor(v0, v6)               /* r0 seg1 */
+    v3 = vor(v1, v7)               /* r1 seg1 */
+}
+{
+    v8.w  = vrmpy(v2.ub, v4.b)
+    v9.w  = vrmpy(v2.ub, v5.b)
+    v0 = vmem(r0++#1)              /* r0 lo4_b */
+}
+{
+    v10.w = vrmpy(v3.ub, v4.b)
+    v11.w = vrmpy(v3.ub, v5.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+    v1 = vmem(r8++#1)              /* r1 lo4_b */
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+    v2 = vand(v0, v26)             /* r0 seg2 lo */
+    v6 = vand(v28, v27)            /* r0 seg2 hi */
+    v4 = vmem(r2++#1)              /* x_t0 seg2 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+    v3 = vand(v1, v26)             /* r1 seg2 lo */
+    v7 = vand(v29, v27)            /* r1 seg2 hi */
+}
+{
+    v17.w = vadd(v12.w, v13.w)     /* seg1: g2,g3 */
+    v2 = vor(v2, v6)               /* r0 seg2 */
+    v3 = vor(v3, v7)               /* r1 seg2 */
+    v5 = vmem(r10++#1)             /* x_t1 seg2 */
+}
+{
+    v13:12 = vdeal(v17, v16, r6)
+    v8.w  = vrmpy(v2.ub, v4.b)
+    v9.w  = vrmpy(v2.ub, v5.b)
+}
+{
+    v18.w = vadd(v12.w, v13.w)     /* g0..g3 (2 lanes/grp) */
+    v0.uh = vlsr(v0.uh, r14)       /* r0 seg3 lo >> 4 */
+    v1.uh = vlsr(v1.uh, r14)       /* r1 seg3 lo >> 4 */
+}
+{
+    v10.w = vrmpy(v3.ub, v4.b)
+    v11.w = vrmpy(v3.ub, v5.b)
+    v28.uh = vlsr(v28.uh, r3)      /* r0 seg3 hi >> 2 */
+    v29.uh = vlsr(v29.uh, r3)      /* r1 seg3 hi >> 2 */
+}
+{
+    v13:12 = vdeal(v9, v8, r6)
+    v0 = vand(v0, v26)
+    v1 = vand(v1, v26)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+    v4 = vmem(r2++#1)              /* x_t0 seg3 */
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+    v28 = vand(v28, v27)
+    v29 = vand(v29, v27)
+    v5 = vmem(r10++#1)             /* x_t1 seg3 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+    v2 = vor(v0, v28)              /* r0 seg3 */
+    v3 = vor(v1, v29)              /* r1 seg3 */
+}
+{
+    v16.w = vadd(v12.w, v13.w)     /* seg2: g4,g5 */
+    v8.w  = vrmpy(v2.ub, v4.b)
+    v9.w  = vrmpy(v2.ub, v5.b)
+}
+{
+    v10.w = vrmpy(v3.ub, v4.b)
+    v11.w = vrmpy(v3.ub, v5.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    v17.w = vadd(v12.w, v13.w)     /* seg3: g6,g7 */
+}
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    v19.w = vadd(v12.w, v13.w)     /* g4..g7 */
+}
+{
+    v13:12 = vdeal(v19, v18, r6)
+}
+{
+    \dst_v\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* void q4_hvx_dot_t32_w6_2048_2rows_k2_v81(const uint8_t *l4_0, const uint8_t *h2_0,
+ *                                          const int8_t *xq0, uint32_t xq_stride,
+ *                                          uint32_t nb2k, int32_t *out_base); */
+    .p2align 5
+    .globl q4_hvx_dot_t32_w6_2048_2rows_k2_v81
+    .type  q4_hvx_dot_t32_w6_2048_2rows_k2_v81, @function
+q4_hvx_dot_t32_w6_2048_2rows_k2_v81:
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jumpr:nt r31
+    r14 = asl(r4, #10)             /* l4_stride = nb2k * 1024 */
+}
+{
+    r15 = asl(r4, #9)              /* h2_stride = tok_off = nb2k * 512 */
+    r8 = add(r0, r14)              /* l4 row 1 */
+    r10 = add(r2, r3)              /* xq_t1 */
+}
+{
+    r9 = add(r1, r15)              /* h2 row 1 */
+    r14 = asl(r4, #7)              /* row_off = nb2k * 128 */
+    r11 = r5                       /* out r0_t0 */
+    r13 = add(r5, r15)             /* out r0_t1 */
+}
+{
+    r12 = add(r5, r14)             /* out r1_t0 */
+    r15 = add(r13, r14)            /* out r1_t1 */
+    r6 = #-4
+    r7 = #-8
+}
+{
+    r5 = ##0x0F0F0F0F
+    r14 = #4
+    r3 = #2
+}
+{
+    v26 = vsplat(r5)
+    r5 = ##0x30303030
+}
+{
+    v27 = vsplat(r5)
+    loop0(.Lw6_2r2t_loop, r4)
+}
+    .falign
+.Lw6_2r2t_loop:
+    Q4_W6_2R2T_512 v20
+    Q4_W6_2R2T_512 v21
+    Q4_W6_2R2T_512 v22
+    Q4_W6_2R2T_512 v23
+{
+    v1:0 = vdeal(v21, v20, r7)
+}
+{
+    v3:2 = vdeal(v23, v22, r7)
+}
+{
+    v5:4 = vdeal(v2, v0, r7)       /* v4=r0_t0, v5=r1_t0 */
+}
+{
+    v7:6 = vdeal(v3, v1, r7)       /* v6=r0_t1, v7=r1_t1 */
+    vmem(r11++#1) = v4
+}
+{
+    vmem(r13++#1) = v6
+}
+{
+    vmem(r12++#1) = v5
+}
+{
+    vmem(r15++#1) = v7
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_t32_w6_2048_2rows_k2_v81, .-q4_hvx_dot_t32_w6_2048_2rows_k2_v81
+
+
+/* ===========================================================================
+ * K=4 Core Macros: 2 rows x 4 tokens (8 streams, exact 32-vector allocation)
+ *   v4..v7 = x_t0..3; r2, r10, r11, r12 = xq_t0..3 ptrs
+ *   r16..r19 = out_r0_t0..3, r20..r23 = out_r1_t0..3 (32 B frame, 0 spills!)
+ * =========================================================================== */
+.macro Q4_2R4T_DOT128_S8 w0, w1, dst_r0, dst_r1
+{
+    v8.w  = vrmpy(\w0\().b, v4.b)
+    v9.w  = vrmpy(\w0\().b, v5.b)
+}
+{
+    v10.w = vrmpy(\w0\().b, v6.b)
+    v11.w = vrmpy(\w0\().b, v7.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v8.w  = vrmpy(\w1\().b, v4.b)
+    v9.w  = vrmpy(\w1\().b, v5.b)
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v10.w = vrmpy(\w1\().b, v6.b)
+    v11.w = vrmpy(\w1\().b, v7.b)
+    v12.w = vadd(v12.w, v13.w)
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    \dst_r0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    \dst_r1\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* Same core, loading next chunk's x_t0..3 (v4..v7) in P6..P9 for 0-overhead L1D streaming! */
+.macro Q4_2R4T_DOT128_U8_LDX w0, w1, dst_r0, dst_r1, do_ldx
+{
+    v8.w  = vrmpy(\w0\().ub, v4.b)
+    v9.w  = vrmpy(\w0\().ub, v5.b)
+}
+{
+    v10.w = vrmpy(\w0\().ub, v6.b)
+    v11.w = vrmpy(\w0\().ub, v7.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v8.w  = vrmpy(\w1\().ub, v4.b)
+    v9.w  = vrmpy(\w1\().ub, v5.b)
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v10.w = vrmpy(\w1\().ub, v6.b)
+    v11.w = vrmpy(\w1\().ub, v7.b)
+    v12.w = vadd(v12.w, v13.w)
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+.if \do_ldx
+    v4 = vmem(r2++#1)              /* next x_t0 */
+.endif
+}
+{
+    \dst_r0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(v9, v8, r6)
+.if \do_ldx
+    v5 = vmem(r10++#1)             /* next x_t1 */
+.endif
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+.if \do_ldx
+    v6 = vmem(r11++#1)             /* next x_t2 */
+.endif
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+.if \do_ldx
+    v7 = vmem(r12++#1)             /* next x_t3 */
+.endif
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    \dst_r1\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+.macro Q4_2R4T_MERGE_PAIR a0, b0, a1, b1
+{
+    v13:12 = vdeal(\b0, \a0, r6)
+}
+{
+    \a0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(\b1, \a1, r6)
+}
+{
+    \a1\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* --- Q8 2rows x 4toks (32 B frame, 0 spills, 10 pkts/128w!) --- */
+.macro Q4_Q8_2R4T_VEC128 dst_r0, dst_r1, do_ldx
+{
+    v8.w  = vrmpy(v0.b, v4.b)
+    v9.w  = vrmpy(v0.b, v5.b)
+}
+{
+    v10.w = vrmpy(v0.b, v6.b)
+    v11.w = vrmpy(v0.b, v7.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v8.w  = vrmpy(v1.b, v4.b)
+    v9.w  = vrmpy(v1.b, v5.b)
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v10.w = vrmpy(v1.b, v6.b)
+    v11.w = vrmpy(v1.b, v7.b)
+    v12.w = vadd(v12.w, v13.w)
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+.if \do_ldx
+    v4 = vmem(r2++#1)
+.endif
+}
+{
+    \dst_r0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(v9, v8, r6)
+.if \do_ldx
+    v5 = vmem(r10++#1)
+.endif
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+.if \do_ldx
+    v6 = vmem(r11++#1)
+.endif
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+.if \do_ldx
+    v7 = vmem(r12++#1)
+.endif
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+.if \do_ldx
+    v0 = vmem(r0++#1)
+.endif
+}
+{
+    \dst_r1\().w = vadd(v12.w, v13.w)
+.if \do_ldx
+    v1 = vmem(r8++#1)
+.endif
+}
+.endm
+
+.macro Q4_Q8_2R4T_512 dst_r0, dst_r1, ld_last
+    Q4_Q8_2R4T_VEC128 v16, v18, 1
+    Q4_Q8_2R4T_VEC128 v17, v19, 1
+    Q4_2R4T_MERGE_PAIR v16, v17, v18, v19
+    Q4_Q8_2R4T_VEC128 v17, v19, 1
+    Q4_Q8_2R4T_VEC128 \dst_r0, \dst_r1, \ld_last
+    Q4_2R4T_MERGE_PAIR v17, \dst_r0, v19, \dst_r1
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    \dst_r0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(v19, v18, r6)
+}
+{
+    \dst_r1\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+.macro Q4_2R4T_STORE_7
+{
+    v1:0 = vdeal(v21, v20, r7)
+}
+{
+    v3:2 = vdeal(v23, v22, r7)
+}
+{
+    v5:4 = vdeal(v2, v0, r7)       /* v4=r0_t0, v5=r0_t2 */
+}
+{
+    v7:6 = vdeal(v3, v1, r7)       /* v6=r0_t1, v7=r0_t3 */
+    vmem(r16++#1) = v4
+}
+{
+    v9:8 = vdeal(v25, v24, r7)
+    vmem(r17++#1) = v6
+}
+{
+    v11:10 = vdeal(v27, v26, r7)
+    vmem(r18++#1) = v5
+}
+{
+    v13:12 = vdeal(v10, v8, r7)    /* v12=r1_t0, v13=r1_t2 */
+    vmem(r19++#1) = v7
+}
+{
+    v15:14 = vdeal(v11, v9, r7)    /* v14=r1_t1, v15=r1_t3 */
+    vmem(r20++#1) = v12
+}
+{
+    vmem(r21++#1) = v14
+}
+{
+    vmem(r22++#1) = v13
+}
+.endm
+
+/* void q4_hvx_dot_t32_q8_2048_2rows_k4_v81(const int8_t *qr0, uint32_t row_stride,
+ *                                          const int8_t *xq0, uint32_t xq_stride,
+ *                                          uint32_t nb2k, int32_t *out_base); */
+    .p2align 5
+    .globl q4_hvx_dot_t32_q8_2048_2rows_k4_v81
+    .type  q4_hvx_dot_t32_q8_2048_2rows_k4_v81, @function
+q4_hvx_dot_t32_q8_2048_2rows_k4_v81:
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    allocframe(#32)
+}
+{
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    r8  = add(r0, r1)              /* qr1 */
+    r10 = add(r2, r3)              /* xq_t1 */
+    r14 = asl(r4, #7)              /* row_off */
+    r15 = asl(r4, #9)              /* tok_off */
+}
+{
+    r11 = add(r10, r3)             /* xq_t2 */
+    r16 = r5                       /* out r0_t0 */
+    r17 = add(r5, r15)             /* out r0_t1 */
+    r20 = add(r5, r14)             /* out r1_t0 */
+}
+{
+    r12 = add(r11, r3)             /* xq_t3 */
+    r18 = add(r17, r15)            /* out r0_t2 */
+    r21 = add(r17, r14)            /* out r1_t1 */
+    r6 = #-4
+}
+{
+    r19 = add(r18, r15)            /* out r0_t3 */
+    r22 = add(r18, r14)            /* out r1_t2 */
+    r7 = #-8
+}
+{
+    r23 = add(r19, r14)            /* out r1_t3 */
+    loop0(.Lq8_2r4t_loop, r4)
+}
+    .falign
+.Lq8_2r4t_loop:
+{ v4 = vmem(r2++#1) }
+{ v5 = vmem(r10++#1) }
+{ v6 = vmem(r11++#1) }
+{ v7 = vmem(r12++#1) }
+{ v0 = vmem(r0++#1) }
+{ v1 = vmem(r8++#1) }
+    Q4_Q8_2R4T_512 v20, v24, 1
+    Q4_Q8_2R4T_512 v21, v25, 1
+    Q4_Q8_2R4T_512 v22, v26, 1
+    Q4_Q8_2R4T_512 v23, v27, 0
+    Q4_2R4T_STORE_7
+{
+    vmem(r23++#1) = v15
+}:endloop0
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_dot_t32_q8_2048_2rows_k4_v81, .-q4_hvx_dot_t32_q8_2048_2rows_k4_v81
+
+/* --- W4 2rows x 4toks (32 B frame, 0 spills, v30=0x0F, r14=#4, zero-stall preload) --- */
+.macro Q4_W4_2R4T_256 dst_r0, dst_r1, ld_last
+{
+    v8.w  = vrmpy(v2.ub, v4.b)
+    v9.w  = vrmpy(v2.ub, v5.b)
+    v0 = vand(v0, v30)             /* r0 hi */
+    v1 = vand(v1, v30)             /* r1 hi */
+}
+{
+    v10.w = vrmpy(v2.ub, v6.b)
+    v11.w = vrmpy(v2.ub, v7.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v8.w  = vrmpy(v3.ub, v4.b)
+    v9.w  = vrmpy(v3.ub, v5.b)
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v10.w = vrmpy(v3.ub, v6.b)
+    v11.w = vrmpy(v3.ub, v7.b)
+    v12.w = vadd(v12.w, v13.w)
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+    v4 = vmem(r2++#1)              /* hi128 x_t0 */
+}
+{
+    v16.w = vadd(v12.w, v13.w)     /* r0 lo128 */
+    v13:12 = vdeal(v9, v8, r6)
+    v5 = vmem(r10++#1)             /* hi128 x_t1 */
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+    v6 = vmem(r11++#1)             /* hi128 x_t2 */
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+    v7 = vmem(r12++#1)             /* hi128 x_t3 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    v18.w = vadd(v12.w, v13.w)     /* r1 lo128 */
+    v8.w  = vrmpy(v0.ub, v4.b)
+    v9.w  = vrmpy(v0.ub, v5.b)
+}
+{
+    v10.w = vrmpy(v0.ub, v6.b)
+    v11.w = vrmpy(v0.ub, v7.b)
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v8.w  = vrmpy(v1.ub, v4.b)
+    v9.w  = vrmpy(v1.ub, v5.b)
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v10.w = vrmpy(v1.ub, v6.b)
+    v11.w = vrmpy(v1.ub, v7.b)
+    v12.w = vadd(v12.w, v13.w)
+    v14.w = vadd(v14.w, v15.w)
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+.if \ld_last
+    v0 = vmem(r0++#1)              /* next r0 packed */
+.endif
+}
+{
+    v17.w = vadd(v12.w, v13.w)     /* r0 hi128 */
+    v13:12 = vdeal(v9, v8, r6)
+.if \ld_last
+    v1 = vmem(r8++#1)              /* next r1 packed */
+.endif
+}
+{
+    v15:14 = vdeal(v11, v10, r6)
+    v12.w = vadd(v12.w, v13.w)
+.if \ld_last
+    v4 = vmem(r2++#1)              /* next lo128 x_t0 */
+.endif
+}
+{
+    v14.w = vadd(v14.w, v15.w)
+.if \ld_last
+    v2 = vand(v0, v30)             /* next r0 lo */
+    v0.uh = vlsr(v0.uh, r14)       /* next r0 hi >> 4 */
+    v5 = vmem(r10++#1)             /* next lo128 x_t1 */
+.endif
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+.if \ld_last
+    v6 = vmem(r11++#1)             /* next lo128 x_t2 */
+.endif
+}
+{
+    v19.w = vadd(v12.w, v13.w)     /* r1 hi128 */
+.if \ld_last
+    v3 = vand(v1, v30)             /* next r1 lo */
+    v1.uh = vlsr(v1.uh, r14)       /* next r1 hi >> 4 */
+    v7 = vmem(r12++#1)             /* next lo128 x_t3 */
+.endif
+}
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    \dst_r0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(v19, v18, r6)
+}
+{
+    \dst_r1\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+.macro Q4_W4_2R4T_512 dst_r0, dst_r1, ld_last
+    Q4_W4_2R4T_256 v28, v29, 1
+    Q4_W4_2R4T_256 \dst_r0, \dst_r1, \ld_last
+{
+    v13:12 = vdeal(\dst_r0, v28, r6)
+}
+{
+    \dst_r0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(\dst_r1, v29, r6)
+}
+{
+    \dst_r1\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* void q4_hvx_dot_t32_w4_2048_2rows_k4_v81(const uint8_t *qr0, uint32_t row_stride,
+ *                                          const int8_t *xq0, uint32_t xq_stride,
+ *                                          uint32_t nb2k, int32_t *out_base); */
+    .p2align 5
+    .globl q4_hvx_dot_t32_w4_2048_2rows_k4_v81
+    .type  q4_hvx_dot_t32_w4_2048_2rows_k4_v81, @function
+q4_hvx_dot_t32_w4_2048_2rows_k4_v81:
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    allocframe(#32)
+}
+{
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    r8  = add(r0, r1)              /* qr1 */
+    r10 = add(r2, r3)              /* xq_t1 */
+    r14 = asl(r4, #7)              /* row_off */
+    r15 = asl(r4, #9)              /* tok_off */
+}
+{
+    r11 = add(r10, r3)             /* xq_t2 */
+    r16 = r5                       /* out r0_t0 */
+    r17 = add(r5, r15)             /* out r0_t1 */
+    r20 = add(r5, r14)             /* out r1_t0 */
+}
+{
+    r12 = add(r11, r3)             /* xq_t3 */
+    r18 = add(r17, r15)            /* out r0_t2 */
+    r21 = add(r17, r14)            /* out r1_t1 */
+    r6 = #-4
+}
+{
+    r19 = add(r18, r15)            /* out r0_t3 */
+    r22 = add(r18, r14)            /* out r1_t2 */
+    r7 = #-8
+}
+{
+    r23 = add(r19, r14)            /* out r1_t3 */
+    r5 = ##0x0F0F0F0F
+    r14 = #4
+}
+{
+    v30 = vsplat(r5)
+    loop0(.Lw4_2r4t_loop, r4)
+}
+    .falign
+.Lw4_2r4t_loop:
+{ v0 = vmem(r0++#1) }
+{ v1 = vmem(r8++#1); v2 = vand(v0, v30); v0.uh = vlsr(v0.uh, r14) }
+{ v4 = vmem(r2++#1); v3 = vand(v1, v30); v1.uh = vlsr(v1.uh, r14) }
+{ v5 = vmem(r10++#1) }
+{ v6 = vmem(r11++#1) }
+{ v7 = vmem(r12++#1) }
+    Q4_W4_2R4T_512 v20, v24, 1
+    Q4_W4_2R4T_512 v21, v25, 1
+    Q4_W4_2R4T_512 v22, v26, 1
+    Q4_W4_2R4T_512 v23, v27, 0
+    Q4_2R4T_STORE_7
+{
+    vmem(r23++#1) = v15
+}:endloop0
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_dot_t32_w4_2048_2rows_k4_v81, .-q4_hvx_dot_t32_w4_2048_2rows_k4_v81
+
+/* --- W6 2rows x 4toks (32 B frame, 0 spills, v28=hi2_r0, v29=hi2_r1, v30=0x0F, v31=0x30) --- */
+.macro Q4_W6_2R4T_512 dst_r0, dst_r1, ld_last
+{
+    v28 = vmem(r1++#1)             /* r0 hi2 */
+}
+{
+    v29 = vmem(r9++#1)             /* r1 hi2 */
+}
+    /* --- seg 0 --- */
+{
+    v0 = vmem(r0++#1)              /* r0 lo4_a */
+    v8.h = vasl(v28.h, r14)        /* r0 seg0 hi << 4 */
+    v9.h = vasl(v29.h, r14)        /* r1 seg0 hi << 4 */
+}
+{
+    v1 = vmem(r8++#1)              /* r1 lo4_a */
+    v2 = vand(v0, v30)
+    v8 = vand(v8, v31)
+    v9 = vand(v9, v31)
+}
+{
+    v3 = vand(v1, v30)
+    v2 = vor(v2, v8)               /* r0 seg0 */
+    v0.uh = vlsr(v0.uh, r14)       /* r0 seg1 lo >> 4 */
+    v1.uh = vlsr(v1.uh, r14)       /* r1 seg1 lo >> 4 */
+}
+{
+    v3 = vor(v3, v9)               /* r1 seg0 */
+    v0 = vand(v0, v30)             /* r0 seg1 lo */
+    v1 = vand(v1, v30)             /* r1 seg1 lo */
+}
+    Q4_2R4T_DOT128_U8_LDX v2, v3, v16, v18, 1
+    /* --- seg 1 --- */
+{
+    v8.h = vasl(v28.h, r3)         /* r0 seg1 hi << 2 */
+    v9.h = vasl(v29.h, r3)         /* r1 seg1 hi << 2 */
+}
+{
+    v8 = vand(v8, v31)
+    v9 = vand(v9, v31)
+}
+{
+    v2 = vor(v0, v8)               /* r0 seg1 */
+    v3 = vor(v1, v9)               /* r1 seg1 */
+    v0 = vmem(r0++#1)              /* prefetch r0 lo4_b */
+}
+    Q4_2R4T_DOT128_U8_LDX v2, v3, v17, v19, 1
+    Q4_2R4T_MERGE_PAIR v16, v17, v18, v19
+    /* --- seg 2 --- */
+{
+    v1 = vmem(r8++#1)              /* r1 lo4_b */
+    v2 = vand(v0, v30)
+    v8 = vand(v28, v31)            /* r0 seg2 hi */
+    v9 = vand(v29, v31)            /* r1 seg2 hi */
+}
+{
+    v3 = vand(v1, v30)
+    v2 = vor(v2, v8)               /* r0 seg2 */
+    v0.uh = vlsr(v0.uh, r14)       /* r0 seg3 lo >> 4 */
+    v1.uh = vlsr(v1.uh, r14)       /* r1 seg3 lo >> 4 */
+}
+{
+    v3 = vor(v3, v9)               /* r1 seg2 */
+    v28.uh = vlsr(v28.uh, r3)      /* r0 seg3 hi >> 2 */
+    v29.uh = vlsr(v29.uh, r3)      /* r1 seg3 hi >> 2 */
+}
+    Q4_2R4T_DOT128_U8_LDX v2, v3, v17, v19, 1
+    /* --- seg 3 --- */
+{
+    v0 = vand(v0, v30)
+    v1 = vand(v1, v30)
+}
+{
+    v28 = vand(v28, v31)
+    v29 = vand(v29, v31)
+}
+{
+    v2 = vor(v0, v28)              /* r0 seg3 */
+    v3 = vor(v1, v29)              /* r1 seg3 */
+}
+    Q4_2R4T_DOT128_U8_LDX v2, v3, \dst_r0, \dst_r1, \ld_last
+    Q4_2R4T_MERGE_PAIR v17, \dst_r0, v19, \dst_r1
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    \dst_r0\().w = vadd(v12.w, v13.w)
+    v13:12 = vdeal(v19, v18, r6)
+}
+{
+    \dst_r1\().w = vadd(v12.w, v13.w)
+}
+.endm
+
+/* void q4_hvx_dot_t32_w6_2048_2rows_k4_v81(const uint8_t *l4_0, const uint8_t *h2_0,
+ *                                          const int8_t *xq0, uint32_t xq_stride,
+ *                                          uint32_t nb2k, int32_t *out_base); */
+    .p2align 5
+    .globl q4_hvx_dot_t32_w6_2048_2rows_k4_v81
+    .type  q4_hvx_dot_t32_w6_2048_2rows_k4_v81, @function
+q4_hvx_dot_t32_w6_2048_2rows_k4_v81:
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    allocframe(#32)
+}
+{
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    r14 = asl(r4, #10)             /* l4_stride = nb2k * 1024 */
+    r15 = asl(r4, #9)              /* h2_stride = tok_off = nb2k * 512 */
+    r10 = add(r2, r3)              /* xq_t1 */
+}
+{
+    r8  = add(r0, r14)             /* l4 row 1 */
+    r9  = add(r1, r15)             /* h2 row 1 */
+    r11 = add(r10, r3)             /* xq_t2 */
+    r14 = asl(r4, #7)              /* row_off = nb2k * 128 */
+}
+{
+    r12 = add(r11, r3)             /* xq_t3 */
+    r16 = r5                       /* out r0_t0 */
+    r17 = add(r5, r15)             /* out r0_t1 */
+    r20 = add(r5, r14)             /* out r1_t0 */
+}
+{
+    r18 = add(r17, r15)            /* out r0_t2 */
+    r21 = add(r17, r14)            /* out r1_t1 */
+    r6 = #-4
+    r7 = #-8
+}
+{
+    r19 = add(r18, r15)            /* out r0_t3 */
+    r22 = add(r18, r14)            /* out r1_t2 */
+    r5 = ##0x0F0F0F0F
+}
+{
+    r23 = add(r19, r14)            /* out r1_t3 */
+    v30 = vsplat(r5)
+    r14 = #4
+    r3 = #2
+}
+{
+    r5 = ##0x30303030
+}
+{
+    v31 = vsplat(r5)
+    loop0(.Lw6_2r4t_loop, r4)
+}
+    .falign
+.Lw6_2r4t_loop:
+{ v4 = vmem(r2++#1) }
+{ v5 = vmem(r10++#1) }
+{ v6 = vmem(r11++#1) }
+{ v7 = vmem(r12++#1) }
+    Q4_W6_2R4T_512 v20, v24, 1
+    Q4_W6_2R4T_512 v21, v25, 1
+    Q4_W6_2R4T_512 v22, v26, 1
+    Q4_W6_2R4T_512 v23, v27, 0
+    Q4_2R4T_STORE_7
+{
+    vmem(r23++#1) = v15
+}:endloop0
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_dot_t32_w6_2048_2rows_k4_v81, .-q4_hvx_dot_t32_w6_2048_2rows_k4_v81
+
+
+/* ===========================================================================
+ * ROADMAP C1: Full-tile 32-row fused TILE32 W4_G64 K=256 & K=512 GEMV
+ *   (Default 4-bit Qwen4-35B MoE down_proj [2048 x 512]: 320 calls/token!)
+ *   - Pins xq, xd*inv_sh, 15*xsum, and 0x0F nibble mask in HVX regs across all 32 rows
+ *   - Zero dots4 L1D/VTCM bounce, zero scalar FP16/FMA scale loops, 0-ULP non-FTZ FP16
+ *   - Single vmemu store of 32 FP32 outputs, 0 spills, 0 calls, --strict-qf32-phi clean!
+ *   void q4_hvx_gemv_t32_w4_k{256,512}_32rows_v81(
+ *       const uint8_t *q0, const uint16_t *sr0, const int8_t *xq,
+ *       const void *const xds_2ptrs[2], float inv_sh, float *y_out_32);
+ * =========================================================================== */
+.macro Q4_W4_4ROWS_STRIDE vdst, r1_off, r2_off, r3_off, adv_bytes
+{
+    v0 = vmem(r0+#0)
+}
+{
+    v1 = vmem(r0+#\r1_off)
+    v2 = vand(v0, v31)              /* r0 lo4 (cols 0..127) */
+    v3.uh = vlsr(v0.uh, r14)        /* r14 = #4 */
+}
+{
+    v3 = vand(v3, v31)              /* r0 hi4 (cols 128..255) */
+    v4.w = vrmpy(v2.ub, v28.b)      /* r0 g01 */
+    v2 = vand(v1, v31)              /* r1 lo4 */
+}
+{
+    v8.w = vrmpy(v3.ub, v29.b)      /* r0 g23 */
+    v3.uh = vlsr(v1.uh, r14)
+    v0 = vmem(r0+#\r2_off)
+}
+{
+    v3 = vand(v3, v31)              /* r1 hi4 */
+    v5.w = vrmpy(v2.ub, v28.b)      /* r1 g01 */
+    v1 = vmem(r0+#\r3_off)
+    r0 = add(r0, #\adv_bytes)
+}
+{
+    v9.w = vrmpy(v3.ub, v29.b)      /* r1 g23 */
+    v2 = vand(v0, v31)              /* r2 lo4 */
+    v3.uh = vlsr(v0.uh, r14)
+}
+{
+    v3 = vand(v3, v31)              /* r2 hi4 */
+    v6.w = vrmpy(v2.ub, v28.b)      /* r2 g01 */
+    v13:12 = vdeal(v5, v4, r6)
+}
+{
+    v10.w = vrmpy(v3.ub, v29.b)     /* r2 g23 */
+    v12.w = vadd(v12.w, v13.w)      /* r0,r1 g01 */
+    v2 = vand(v1, v31)              /* r3 lo4 */
+    v3.uh = vlsr(v1.uh, r14)
+}
+{
+    v3 = vand(v3, v31)              /* r3 hi4 */
+    v7.w = vrmpy(v2.ub, v28.b)      /* r3 g01 */
+    v15:14 = vdeal(v9, v8, r6)
+}
+{
+    v11.w = vrmpy(v3.ub, v29.b)     /* r3 g23 */
+    v14.w = vadd(v14.w, v15.w)      /* r0,r1 g23 */
+}
+{
+    v17 = v14
+    v15:14 = vdeal(v7, v6, r6)
+}
+{
+    v14.w = vadd(v14.w, v15.w)      /* r2,r3 g01 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    v16.w = vadd(v12.w, v13.w)      /* r0..3 g01 */
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v14.w = vadd(v14.w, v15.w)      /* r2,r3 g23 */
+}
+{
+    v13:12 = vdeal(v14, v17, r6)
+}
+{
+    v17.w = vadd(v12.w, v13.w)      /* r0..3 g23 */
+}
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v13:12 = vdeal(v12, v12, r6)
+}
+{
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v13 = vror(v12, r15)            /* r15 = #32 */
+}
+{
+    v15:14 = vshuff(v13, v12, r7)   /* r7 = #-8 */
+}
+{
+    \vdst = v14
+}
+.endm
+
+.macro Q4_W4_LOAD_XD_XSUM xd_off, xs_off
+    /* Builds v30 = [xd0..xd3]*inv_sh x 8, v27 = [15*xs0..15*xs3] x 8, v31 = 0x0F0F0F0F */
+{
+    r8 = memw(r17+#\xd_off)
+    r9 = memw(r17+#\xd_off+4)
+}
+{
+    r10 = memw(r17+#\xd_off+8)
+    r11 = memw(r17+#\xd_off+12)
+}
+{
+    v0 = vsplat(r8)
+    v1 = vsplat(r9)
+    r8 = memw(r18+#\xs_off)
+    r9 = memw(r18+#\xs_off+4)
+}
+{
+    v2 = vsplat(r10)
+    v3 = vsplat(r11)
+    r10 = memw(r18+#\xs_off+8)
+    r11 = memw(r18+#\xs_off+12)
+}
+{
+    v5:4 = vshuff(v1, v0, r6)
+    v0 = vsplat(r16)                /* inv_sh */
+    r8 = mpyi(r8, #15)
+}
+{
+    v7:6 = vshuff(v3, v2, r6)
+    r9 = mpyi(r9, #15)
+    r10 = mpyi(r10, #15)
+}
+{
+    v31:30 = vshuff(v6, v4, r7)
+    r11 = mpyi(r11, #15)
+}
+{
+    v30.qf32 = vmpy(v30.sf, v0.sf)
+}
+{
+    v30.sf = v30.qf32
+    v0 = vsplat(r8)
+    v1 = vsplat(r9)
+}
+{
+    v2 = vsplat(r10)
+    v3 = vsplat(r11)
+}
+{
+    v5:4 = vshuff(v1, v0, r6)
+    r8 = ##0x0F0F0F0F
+}
+{
+    v7:6 = vshuff(v3, v2, r6)
+    v31 = vsplat(r8)                /* 0x0F nibble mask */
+}
+{
+    v1:0 = vshuff(v6, v4, r7)
+}
+{
+    v27 = v0                        /* [15*xs0, 15*xs1, 15*xs2, 15*xs3] x 8 */
+}
+.endm
+
+    .p2align 5
+    .globl q4_hvx_gemv_t32_w4_k256_32rows_v81
+    .type  q4_hvx_gemv_t32_w4_k256_32rows_v81, @function
+q4_hvx_gemv_t32_w4_k256_32rows_v81:
+{
+    allocframe(#16)
+}
+{
+    memd(r29+#0) = r17:16
+    r16 = r4                        /* inv_sh */
+    r17 = memw(r3+#0)               /* xd_4 */
+}
+{
+    memd(r29+#8) = r19:18
+    r18 = memw(r3+#4)               /* xsum_4 */
+}
+{
+    v28 = vmem(r2+#0)               /* xq[0..127] pinned */
+    r6 = #-4
+    r7 = #-8
+    r14 = #4
+}
+{
+    v29 = vmem(r2+#1)               /* xq[128..255] pinned */
+    r15 = #32
+    r4 = #64                        /* valign Rt in r0..r7 */
+}
+    Q4_W4_LOAD_XD_XSUM 0, 0
+    /* Rows 0..15 */
+    Q4_W4_4ROWS_STRIDE v18, 1, 2, 3, 512
+    Q4_W4_4ROWS_STRIDE v19, 1, 2, 3, 512
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W4_4ROWS_STRIDE v18, 1, 2, 3, 512
+    Q4_W4_4ROWS_STRIDE v19, 1, 2, 3, 512
+{
+    v18 = vror(v18, r4)
+    v2 = vmem(r1++#1)               /* sr[0..63] = rows 0..15 */
+    v20.w = vadd(v20.w, v20.w)      /* 2 * dot */
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)      /* 2 * dot - 15 * xsum */
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    /* Rows 16..31 */
+    Q4_W4_4ROWS_STRIDE v18, 1, 2, 3, 512
+    Q4_W4_4ROWS_STRIDE v19, 1, 2, 3, 512
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W4_4ROWS_STRIDE v18, 1, 2, 3, 512
+    Q4_W4_4ROWS_STRIDE v19, 1, 2, 3, 512
+{
+    v18 = vror(v18, r4)
+    v2 = vmem(r1++#1)               /* sr[64..127] = rows 16..31 */
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+}
+{
+    v0.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5+#0) = v0
+}
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_gemv_t32_w4_k256_32rows_v81, .-q4_hvx_gemv_t32_w4_k256_32rows_v81
+
+    .p2align 5
+    .globl q4_hvx_gemv_t32_w4_k512_32rows_v81
+    .type  q4_hvx_gemv_t32_w4_k512_32rows_v81, @function
+q4_hvx_gemv_t32_w4_k512_32rows_v81:
+{
+    allocframe(#16)
+}
+{
+    memd(r29+#0) = r17:16
+    r16 = r4                        /* inv_sh */
+    r17 = memw(r3+#0)               /* xd_8 */
+}
+{
+    memd(r29+#8) = r19:18
+    r18 = memw(r3+#4)               /* xsum_8 */
+}
+{
+    v28 = vmem(r2+#0)               /* xq[0..127] */
+    r6 = #-4
+    r7 = #-8
+    r14 = #4
+}
+{
+    v29 = vmem(r2+#1)               /* xq[128..255] */
+    r15 = #32
+    r4 = #64                        /* valign Rt in r0..r7 */
+}
+    /* ---- Pass A: cols 0..255 (groups 0..3) ---- */
+    Q4_W4_LOAD_XD_XSUM 0, 0
+    /* Rows 0..15 lo */
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#0)                /* sr rows 0..7 (8 fp16 each) */
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#1)                /* sr rows 8..15 */
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)        /* v2=sr_lo[0..15], v3=sr_hi[0..15] */
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v24 = v3                        /* save sr_hi[0..15] across Pass A */
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    /* Rows 16..31 lo */
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#2)                /* sr rows 16..23 */
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#3)                /* sr rows 24..31 */
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)        /* v2=sr_lo[16..31], v3=sr_hi[16..31] */
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v25 = v3                        /* save sr_hi[16..31] across Pass A */
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+    r0 = add(r0, ##-8064)           /* reset to tile_q0 + 128 (cols 256..511!) */
+}
+{
+    v26.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v26.sf = v26.qf32               /* rows 0..31 partial sum (cols 0..255) */
+}
+    /* ---- Pass B: cols 256..511 (groups 4..7) ---- */
+{
+    v28 = vmem(r2+#2)               /* xq[256..383] */
+}
+{
+    v29 = vmem(r2+#3)               /* xq[384..511] */
+}
+    Q4_W4_LOAD_XD_XSUM 16, 16
+    /* Rows 0..15 hi */
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+    v2 = v24                        /* cached sr_hi[0..15] (0 reload!) */
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    /* Rows 16..31 hi */
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W4_4ROWS_STRIDE v18, 2, 4, 6, 1024
+    Q4_W4_4ROWS_STRIDE v19, 2, 4, 6, 1024
+{
+    v18 = vror(v18, r4)
+    v2 = v25                        /* cached sr_hi[16..31] (0 reload!) */
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+}
+{
+    v0.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v26.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5+#0) = v0
+}
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_gemv_t32_w4_k512_32rows_v81, .-q4_hvx_gemv_t32_w4_k512_32rows_v81
+
+
+/* ===========================================================================
+ * ROADMAP C1: Full-tile 32-row fused TILE32 W2_G64, W3_G64, & W6_G64 K=512 GEMV
+ *   (Completes 100% TILE32 full-tile 32-row coverage for MoE down_proj [2048x512]!)
+ *   - Pins xq, xd*inv_sh, (2^b-1)*xsum, and bitmasks across all 32 rows
+ *   - W3 shares hi1 across even+odd pairs (2x less hi-plane BW)
+ *   - Reuses Q4_K256_SCALE_REDUCE16 (0-ULP non-FTZ FP16, caches sr_hi Pass A->B)
+ *   - Single vmemu store of 32 FP32 outputs, 0 spills, 0 calls, --strict-qf32-phi clean!
+ * =========================================================================== */
+.macro Q4_T32_4ROW_PYRAMID_CONTIG vdst
+    /* Inputs: v4..v7 = r0..r3 g01 vrmpy; v8..v11 = r0..r3 g23 vrmpy.
+     * Output: \vdst = [r0g0..r0g3, r1g0..r1g3, r2g0..r2g3, r3g0..r3g3] in lo 64B. */
+{
+    v13:12 = vdeal(v5, v4, r6)
+}
+{
+    v12.w = vadd(v12.w, v13.w)      /* r0,r1 g01 */
+    v15:14 = vdeal(v9, v8, r6)
+}
+{
+    v14.w = vadd(v14.w, v15.w)      /* r0,r1 g23 */
+}
+{
+    v17 = v14
+    v15:14 = vdeal(v7, v6, r6)
+}
+{
+    v14.w = vadd(v14.w, v15.w)      /* r2,r3 g01 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+}
+{
+    v16.w = vadd(v12.w, v13.w)      /* r0..3 g01 */
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v14.w = vadd(v14.w, v15.w)      /* r2,r3 g23 */
+}
+{
+    v13:12 = vdeal(v14, v17, r6)
+}
+{
+    v17.w = vadd(v12.w, v13.w)      /* r0..3 g23 */
+}
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v13:12 = vdeal(v12, v12, r6)
+}
+{
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v13 = vror(v12, r15)            /* r15 = #32 */
+}
+{
+    v15:14 = vshuff(v13, v12, r7)   /* r7 = #-8 */
+}
+{
+    \vdst = v14
+}
+.endm
+
+.macro Q4_T32_LOAD_XD_XSUM_MASK xd_off, xs_off, xsum_mul, lo_mask_imm
+    /* Builds v30 = [xd0..xd3]*inv_sh x 8, v27 = [xsum_mul*xs0..3] x 8, v31 = vsplat(lo_mask_imm) */
+{
+    r8 = memw(r17+#\xd_off)
+    r9 = memw(r17+#\xd_off+4)
+}
+{
+    r10 = memw(r17+#\xd_off+8)
+    r11 = memw(r17+#\xd_off+12)
+}
+{
+    v0 = vsplat(r8)
+    v1 = vsplat(r9)
+    r8 = memw(r18+#\xs_off)
+    r9 = memw(r18+#\xs_off+4)
+}
+{
+    v2 = vsplat(r10)
+    v3 = vsplat(r11)
+    r10 = memw(r18+#\xs_off+8)
+    r11 = memw(r18+#\xs_off+12)
+}
+{
+    v5:4 = vshuff(v1, v0, r6)
+    v0 = vsplat(r16)                /* inv_sh */
+    r8 = mpyi(r8, #\xsum_mul)
+}
+{
+    v7:6 = vshuff(v3, v2, r6)
+    r9 = mpyi(r9, #\xsum_mul)
+    r10 = mpyi(r10, #\xsum_mul)
+}
+{
+    v31:30 = vshuff(v6, v4, r7)
+    r11 = mpyi(r11, #\xsum_mul)
+}
+{
+    v30.qf32 = vmpy(v30.sf, v0.sf)
+}
+{
+    v30.sf = v30.qf32
+    v0 = vsplat(r8)
+    v1 = vsplat(r9)
+}
+{
+    v2 = vsplat(r10)
+    v3 = vsplat(r11)
+}
+{
+    v5:4 = vshuff(v1, v0, r6)
+    r8 = ##\lo_mask_imm
+}
+{
+    v7:6 = vshuff(v3, v2, r6)
+    v31 = vsplat(r8)
+}
+{
+    v1:0 = vshuff(v6, v4, r7)
+}
+{
+    v27 = v0
+}
+.endm
+
+/* ---- W2_G64 K=512 (32 rows, 128B/row lo2, affine 2*dot - 3*xsum) ---- */
+.macro Q4_W2_K512_4ROWS_PA vdst
+{
+    v0 = vmem(r0++#1)               /* r0 */
+}
+{
+    v1 = vmem(r0++#1)               /* r1 */
+    v2 = vand(v0, v31)              /* r0 seg0 */
+    v3.uh = vlsr(v0.uh, r14)        /* r14 = #2 */
+}
+{
+    v3 = vand(v3, v31)              /* r0 seg1 */
+    v4.w = vrmpy(v2.ub, v28.b)
+    v2 = vand(v1, v31)              /* r1 seg0 */
+}
+{
+    v8.w = vrmpy(v3.ub, v29.b)
+    v3.uh = vlsr(v1.uh, r14)
+    v0 = vmem(r0++#1)               /* r2 */
+}
+{
+    v3 = vand(v3, v31)              /* r1 seg1 */
+    v5.w = vrmpy(v2.ub, v28.b)
+    v1 = vmem(r0++#1)               /* r3 */
+}
+{
+    v9.w = vrmpy(v3.ub, v29.b)
+    v2 = vand(v0, v31)              /* r2 seg0 */
+    v3.uh = vlsr(v0.uh, r14)
+}
+{
+    v3 = vand(v3, v31)              /* r2 seg1 */
+    v6.w = vrmpy(v2.ub, v28.b)
+    v2 = vand(v1, v31)              /* r3 seg0 */
+}
+{
+    v10.w = vrmpy(v3.ub, v29.b)
+    v3.uh = vlsr(v1.uh, r14)
+}
+{
+    v3 = vand(v3, v31)              /* r3 seg1 */
+    v7.w = vrmpy(v2.ub, v28.b)
+}
+{
+    v11.w = vrmpy(v3.ub, v29.b)
+}
+    Q4_T32_4ROW_PYRAMID_CONTIG \vdst
+.endm
+
+.macro Q4_W2_K512_4ROWS_PB vdst
+    /* Pass B: seg2 = (lo>>4)&3 (r20=#4), seg3 = (lo>>6)&3 (r21=#6) */
+{
+    v0 = vmem(r0++#1)
+}
+{
+    v1 = vmem(r0++#1)
+    v2.uh = vlsr(v0.uh, r20)
+    v3.uh = vlsr(v0.uh, r21)
+}
+{
+    v2 = vand(v2, v31)
+    v3 = vand(v3, v31)
+}
+{
+    v4.w = vrmpy(v2.ub, v28.b)
+    v2.uh = vlsr(v1.uh, r20)
+}
+{
+    v8.w = vrmpy(v3.ub, v29.b)
+    v3.uh = vlsr(v1.uh, r21)
+    v0 = vmem(r0++#1)
+}
+{
+    v2 = vand(v2, v31)
+    v3 = vand(v3, v31)
+    v1 = vmem(r0++#1)
+}
+{
+    v5.w = vrmpy(v2.ub, v28.b)
+    v2.uh = vlsr(v0.uh, r20)
+}
+{
+    v9.w = vrmpy(v3.ub, v29.b)
+    v3.uh = vlsr(v0.uh, r21)
+}
+{
+    v2 = vand(v2, v31)
+    v3 = vand(v3, v31)
+}
+{
+    v6.w = vrmpy(v2.ub, v28.b)
+    v2.uh = vlsr(v1.uh, r20)
+}
+{
+    v10.w = vrmpy(v3.ub, v29.b)
+    v3.uh = vlsr(v1.uh, r21)
+}
+{
+    v2 = vand(v2, v31)
+    v3 = vand(v3, v31)
+}
+{
+    v7.w = vrmpy(v2.ub, v28.b)
+}
+{
+    v11.w = vrmpy(v3.ub, v29.b)
+}
+    Q4_T32_4ROW_PYRAMID_CONTIG \vdst
+.endm
+
+    .p2align 5
+    .globl q4_hvx_gemv_t32_w2_k512_32rows_v81
+    .type  q4_hvx_gemv_t32_w2_k512_32rows_v81, @function
+q4_hvx_gemv_t32_w2_k512_32rows_v81:
+{
+    allocframe(#24)
+}
+{
+    memd(r29+#0) = r17:16
+    r16 = r4                        /* inv_sh */
+    r17 = memw(r3+#0)               /* xd_8 */
+}
+{
+    memd(r29+#8) = r19:18
+    r18 = memw(r3+#4)               /* xsum_8 */
+}
+{
+    memd(r29+#16) = r21:20
+    r20 = #4
+    r21 = #6
+}
+{
+    v28 = vmem(r2+#0)
+    r6 = #-4
+    r7 = #-8
+    r14 = #2
+}
+{
+    v29 = vmem(r2+#1)
+    r15 = #32
+    r4 = #64
+}
+    /* ---- Pass A: cols 0..255 ---- */
+    Q4_T32_LOAD_XD_XSUM_MASK 0, 0, 3, 0x03030303
+    Q4_W2_K512_4ROWS_PA v18
+    Q4_W2_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W2_K512_4ROWS_PA v18
+    Q4_W2_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#0)
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#1)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v24 = v3
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    Q4_W2_K512_4ROWS_PA v18
+    Q4_W2_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W2_K512_4ROWS_PA v18
+    Q4_W2_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#2)
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#3)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v25 = v3
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+    r0 = add(r0, ##-4096)           /* rewind to tile_q0 */
+}
+{
+    v26.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v26.sf = v26.qf32
+}
+    /* ---- Pass B: cols 256..511 ---- */
+{
+    v28 = vmem(r2+#2)
+}
+{
+    v29 = vmem(r2+#3)
+}
+    Q4_T32_LOAD_XD_XSUM_MASK 16, 16, 3, 0x03030303
+    Q4_W2_K512_4ROWS_PB v18
+    Q4_W2_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W2_K512_4ROWS_PB v18
+    Q4_W2_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+    v2 = v24
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    Q4_W2_K512_4ROWS_PB v18
+    Q4_W2_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W2_K512_4ROWS_PB v18
+    Q4_W2_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+    v2 = v25
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+}
+{
+    v0.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v26.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5+#0) = v0
+}
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_gemv_t32_w2_k512_32rows_v81, .-q4_hvx_gemv_t32_w2_k512_32rows_v81
+
+/* ---- W3_G64 K=512 (32 rows, 128B/row lo2 + 128B/2-row shared hi1, affine 2*dot - 7*xsum) ---- */
+/* v31 = 0x03030303, v23 = 0x04040404, r14 = #4, r20 = #2, r21 = #1, r19 = hi_ptr */
+.macro Q4_W3_K512_4ROWS_PA vdst
+    /* Pair 0 (r0=even, r1=odd sharing v14=hi_pair0) */
+{
+    v0 = vmem(r0++#1)               /* r0 lo */
+}
+{
+    v1 = vmem(r0++#1)               /* r1 lo */
+}
+{
+    v14 = vmem(r19++#1)             /* hi pair 0 */
+    v2 = vand(v0, v31)              /* r0 seg0 lo */
+    v3.uh = vlsr(v0.uh, r20)        /* r0 seg1 lo (>>2) */
+}
+{
+    v15.uh = vlsr(v14.uh, r14)      /* r1 hi -> [3:0] (>>4) */
+    v3 = vand(v3, v31)
+    v12.h = vasl(v14.h, r20)        /* r0 seg0 hi (<<2) */
+}
+{
+    v13.h = vasl(v14.h, r21)        /* r0 seg1 hi (<<1) */
+    v12 = vand(v12, v23)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r0 seg0 */
+}
+{
+    v3 = vor(v3, v13)               /* r0 seg1 */
+    v4.w = vrmpy(v2.ub, v28.b)      /* r0 g01 */
+    v2 = vand(v1, v31)              /* r1 seg0 lo */
+}
+{
+    v8.w = vrmpy(v3.ub, v29.b)      /* r0 g23 */
+    v3.uh = vlsr(v1.uh, r20)        /* r1 seg1 lo */
+    v12.h = vasl(v15.h, r20)        /* r1 seg0 hi */
+}
+{
+    v13.h = vasl(v15.h, r21)        /* r1 seg1 hi */
+    v3 = vand(v3, v31)
+    v12 = vand(v12, v23)
+    v0 = vmem(r0++#1)               /* r2 lo */
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r1 seg0 */
+    v1 = vmem(r0++#1)               /* r3 lo */
+}
+{
+    v3 = vor(v3, v13)               /* r1 seg1 */
+    v5.w = vrmpy(v2.ub, v28.b)      /* r1 g01 */
+    v14 = vmem(r19++#1)             /* hi pair 1 */
+}
+{
+    v9.w = vrmpy(v3.ub, v29.b)      /* r1 g23 */
+    v2 = vand(v0, v31)              /* r2 seg0 lo */
+    v3.uh = vlsr(v0.uh, r20)        /* r2 seg1 lo */
+}
+{
+    v15.uh = vlsr(v14.uh, r14)      /* r3 hi -> [3:0] */
+    v3 = vand(v3, v31)
+    v12.h = vasl(v14.h, r20)        /* r2 seg0 hi */
+}
+{
+    v13.h = vasl(v14.h, r21)        /* r2 seg1 hi */
+    v12 = vand(v12, v23)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r2 seg0 */
+}
+{
+    v3 = vor(v3, v13)               /* r2 seg1 */
+    v6.w = vrmpy(v2.ub, v28.b)      /* r2 g01 */
+    v2 = vand(v1, v31)              /* r3 seg0 lo */
+}
+{
+    v10.w = vrmpy(v3.ub, v29.b)     /* r2 g23 */
+    v3.uh = vlsr(v1.uh, r20)        /* r3 seg1 lo */
+    v12.h = vasl(v15.h, r20)        /* r3 seg0 hi */
+}
+{
+    v13.h = vasl(v15.h, r21)        /* r3 seg1 hi */
+    v3 = vand(v3, v31)
+    v12 = vand(v12, v23)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r3 seg0 */
+}
+{
+    v3 = vor(v3, v13)               /* r3 seg1 */
+    v7.w = vrmpy(v2.ub, v28.b)      /* r3 g01 */
+}
+{
+    v11.w = vrmpy(v3.ub, v29.b)     /* r3 g23 */
+}
+    Q4_T32_4ROW_PYRAMID_CONTIG \vdst
+.endm
+
+.macro Q4_W3_K512_4ROWS_PB vdst
+    /* Pass B: seg2 = ((lo>>4)&3) | (hi&4), seg3 = ((lo>>6)&3) | ((hi>>1)&4) */
+{
+    v0 = vmem(r0++#1)
+}
+{
+    v1 = vmem(r0++#1)
+    v2.uh = vlsr(v0.uh, r14)        /* r0 lo>>4 */
+}
+{
+    v14 = vmem(r19++#1)             /* hi pair 0 */
+    v3.uh = vlsr(v2.uh, r20)        /* r0 lo>>6 */
+    v2 = vand(v2, v31)
+}
+{
+    v15.uh = vlsr(v14.uh, r14)      /* r1 hi -> [3:0] */
+    v3 = vand(v3, v31)
+    v12 = vand(v14, v23)            /* r0 seg2 hi */
+    v13.uh = vlsr(v14.uh, r21)      /* r0 hi>>1 */
+}
+{
+    v13 = vand(v13, v23)            /* r0 seg3 hi */
+    v2 = vor(v2, v12)               /* r0 seg2 */
+}
+{
+    v3 = vor(v3, v13)               /* r0 seg3 */
+    v4.w = vrmpy(v2.ub, v28.b)      /* r0 g45 */
+    v2.uh = vlsr(v1.uh, r14)        /* r1 lo>>4 */
+}
+{
+    v8.w = vrmpy(v3.ub, v29.b)      /* r0 g67 */
+    v3.uh = vlsr(v2.uh, r20)        /* r1 lo>>6 */
+    v2 = vand(v2, v31)
+    v0 = vmem(r0++#1)               /* r2 lo */
+}
+{
+    v3 = vand(v3, v31)
+    v12 = vand(v15, v23)            /* r1 seg2 hi */
+    v13.uh = vlsr(v15.uh, r21)      /* r1 hi>>1 */
+    v1 = vmem(r0++#1)               /* r3 lo */
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r1 seg2 */
+    v14 = vmem(r19++#1)             /* hi pair 1 */
+}
+{
+    v3 = vor(v3, v13)               /* r1 seg3 */
+    v5.w = vrmpy(v2.ub, v28.b)      /* r1 g45 */
+    v2.uh = vlsr(v0.uh, r14)        /* r2 lo>>4 */
+}
+{
+    v9.w = vrmpy(v3.ub, v29.b)      /* r1 g67 */
+    v3.uh = vlsr(v2.uh, r20)        /* r2 lo>>6 */
+    v2 = vand(v2, v31)
+}
+{
+    v15.uh = vlsr(v14.uh, r14)      /* r3 hi -> [3:0] */
+    v3 = vand(v3, v31)
+    v12 = vand(v14, v23)            /* r2 seg2 hi */
+    v13.uh = vlsr(v14.uh, r21)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r2 seg2 */
+}
+{
+    v3 = vor(v3, v13)               /* r2 seg3 */
+    v6.w = vrmpy(v2.ub, v28.b)      /* r2 g45 */
+    v2.uh = vlsr(v1.uh, r14)        /* r3 lo>>4 */
+}
+{
+    v10.w = vrmpy(v3.ub, v29.b)     /* r2 g67 */
+    v3.uh = vlsr(v2.uh, r20)        /* r3 lo>>6 */
+    v2 = vand(v2, v31)
+}
+{
+    v3 = vand(v3, v31)
+    v12 = vand(v15, v23)            /* r3 seg2 hi */
+    v13.uh = vlsr(v15.uh, r21)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r3 seg2 */
+}
+{
+    v3 = vor(v3, v13)               /* r3 seg3 */
+    v7.w = vrmpy(v2.ub, v28.b)      /* r3 g45 */
+}
+{
+    v11.w = vrmpy(v3.ub, v29.b)     /* r3 g67 */
+}
+    Q4_T32_4ROW_PYRAMID_CONTIG \vdst
+.endm
+
+    .p2align 5
+    .globl q4_hvx_gemv_t32_w3_k512_32rows_v81
+    .type  q4_hvx_gemv_t32_w3_k512_32rows_v81, @function
+q4_hvx_gemv_t32_w3_k512_32rows_v81:
+    /* (lo0, sr0, xq_512, p_hi_xd_xs[3], inv_sh, y_out_32) */
+{
+    allocframe(#24)
+}
+{
+    memd(r29+#0) = r17:16
+    r16 = r4                        /* inv_sh */
+}
+{
+    memd(r29+#8) = r19:18
+    r17 = memw(r3+#4)               /* xd_8 */
+}
+{
+    memd(r29+#16) = r21:20
+    r18 = memw(r3+#8)               /* xsum_8 */
+}
+{
+    r19 = memw(r3+#0)               /* hi/h2 ptr */
+}
+{
+    r20 = #2
+    r21 = #1
+    r6 = #-4
+    r7 = #-8
+}
+{
+    v28 = vmem(r2+#0)
+    r14 = #4
+}
+{
+    v29 = vmem(r2+#1)
+    r15 = #32
+    r4 = #64
+}
+    /* ---- Pass A: cols 0..255 ---- */
+    Q4_T32_LOAD_XD_XSUM_MASK 0, 0, 7, 0x03030303
+{
+    r8 = ##0x04040404
+}
+{
+    v23 = vsplat(r8)                /* survives all 32 rows until final REDUCE16 v23! */
+}
+    Q4_W3_K512_4ROWS_PA v18
+    Q4_W3_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W3_K512_4ROWS_PA v18
+    Q4_W3_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#0)
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#1)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v24 = v3
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    Q4_W3_K512_4ROWS_PA v18
+    Q4_W3_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W3_K512_4ROWS_PA v18
+    Q4_W3_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#2)
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#3)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v25 = v3
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+    r0 = add(r0, ##-4096)
+}
+{
+    v26.qf32 = vadd(v12.sf, v13.sf)
+    r19 = add(r19, ##-2048)
+}
+{
+    v26.sf = v26.qf32
+}
+    /* ---- Pass B: cols 256..511 ---- */
+{
+    v28 = vmem(r2+#2)
+}
+{
+    v29 = vmem(r2+#3)
+}
+    Q4_T32_LOAD_XD_XSUM_MASK 16, 16, 7, 0x03030303
+{
+    r8 = ##0x04040404
+}
+{
+    v23 = vsplat(r8)
+}
+    Q4_W3_K512_4ROWS_PB v18
+    Q4_W3_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W3_K512_4ROWS_PB v18
+    Q4_W3_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+    v2 = v24
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    Q4_W3_K512_4ROWS_PB v18
+    Q4_W3_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W3_K512_4ROWS_PB v18
+    Q4_W3_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+    v2 = v25
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+}
+{
+    v0.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v26.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5+#0) = v0
+}
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_gemv_t32_w3_k512_32rows_v81, .-q4_hvx_gemv_t32_w3_k512_32rows_v81
+
+/* ---- W6_G64 K=512 (32 rows, 256B/row l4 + 128B/row h2, affine 2*dot - 63*xsum) ---- */
+/* v31 = 0x0F0F0F0F, v23 = 0x30303030, r14 = #4, r20 = #2, r19 = h2_ptr */
+.macro Q4_W6_K512_4ROWS_PA vdst
+    /* Pass A: l4 at r0+#0,#2,#4,#6 (r0+=1024); h2 at r19++#1 */
+{
+    v0 = vmem(r0+#0)
+}
+{
+    v14 = vmem(r19++#1)
+    v2 = vand(v0, v31)
+    v3.uh = vlsr(v0.uh, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v12.h = vasl(v14.h, r14)        /* h2<<4 -> [5:4] */
+    v13.h = vasl(v14.h, r20)        /* h2<<2 -> [5:4] */
+}
+{
+    v12 = vand(v12, v23)
+    v13 = vand(v13, v23)
+    v1 = vmem(r0+#2)
+}
+{
+    v2 = vor(v2, v12)               /* r0 seg0 */
+    v3 = vor(v3, v13)               /* r0 seg1 */
+    v14 = vmem(r19++#1)
+}
+{
+    v4.w = vrmpy(v2.ub, v28.b)      /* r0 g01 */
+    v2 = vand(v1, v31)              /* r1 seg0 lo */
+}
+{
+    v8.w = vrmpy(v3.ub, v29.b)      /* r0 g23 */
+    v3.uh = vlsr(v1.uh, r14)        /* r1 seg1 lo */
+    v12.h = vasl(v14.h, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v13.h = vasl(v14.h, r20)
+    v12 = vand(v12, v23)
+    v0 = vmem(r0+#4)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r1 seg0 */
+    v1 = vmem(r0+#6)
+    r0 = add(r0, #1024)
+}
+{
+    v3 = vor(v3, v13)               /* r1 seg1 */
+    v5.w = vrmpy(v2.ub, v28.b)      /* r1 g01 */
+    v14 = vmem(r19++#1)
+}
+{
+    v9.w = vrmpy(v3.ub, v29.b)      /* r1 g23 */
+    v2 = vand(v0, v31)              /* r2 seg0 lo */
+    v3.uh = vlsr(v0.uh, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v12.h = vasl(v14.h, r14)
+    v13.h = vasl(v14.h, r20)
+}
+{
+    v12 = vand(v12, v23)
+    v13 = vand(v13, v23)
+}
+{
+    v2 = vor(v2, v12)               /* r2 seg0 */
+    v3 = vor(v3, v13)               /* r2 seg1 */
+    v14 = vmem(r19++#1)
+}
+{
+    v6.w = vrmpy(v2.ub, v28.b)      /* r2 g01 */
+    v2 = vand(v1, v31)              /* r3 seg0 lo */
+}
+{
+    v10.w = vrmpy(v3.ub, v29.b)     /* r2 g23 */
+    v3.uh = vlsr(v1.uh, r14)
+    v12.h = vasl(v14.h, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v13.h = vasl(v14.h, r20)
+    v12 = vand(v12, v23)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r3 seg0 */
+}
+{
+    v3 = vor(v3, v13)               /* r3 seg1 */
+    v7.w = vrmpy(v2.ub, v28.b)      /* r3 g01 */
+}
+{
+    v11.w = vrmpy(v3.ub, v29.b)     /* r3 g23 */
+}
+    Q4_T32_4ROW_PYRAMID_CONTIG \vdst
+.endm
+
+.macro Q4_W6_K512_4ROWS_PB vdst
+    /* Pass B: seg2 = (l4&0x0F)|(h2&0x30), seg3 = ((l4>>4)&0x0F)|((h2>>2)&0x30) */
+{
+    v0 = vmem(r0+#0)
+}
+{
+    v14 = vmem(r19++#1)
+    v2 = vand(v0, v31)
+    v3.uh = vlsr(v0.uh, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v12 = vand(v14, v23)            /* seg2 hi */
+    v13.uh = vlsr(v14.uh, r20)      /* h2>>2 */
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)               /* r0 seg2 */
+    v1 = vmem(r0+#2)
+}
+{
+    v3 = vor(v3, v13)               /* r0 seg3 */
+    v4.w = vrmpy(v2.ub, v28.b)
+    v14 = vmem(r19++#1)
+}
+{
+    v8.w = vrmpy(v3.ub, v29.b)
+    v2 = vand(v1, v31)
+    v3.uh = vlsr(v1.uh, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v12 = vand(v14, v23)
+    v13.uh = vlsr(v14.uh, r20)
+    v0 = vmem(r0+#4)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)
+    v1 = vmem(r0+#6)
+    r0 = add(r0, #1024)
+}
+{
+    v3 = vor(v3, v13)
+    v5.w = vrmpy(v2.ub, v28.b)
+    v14 = vmem(r19++#1)
+}
+{
+    v9.w = vrmpy(v3.ub, v29.b)
+    v2 = vand(v0, v31)
+    v3.uh = vlsr(v0.uh, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v12 = vand(v14, v23)
+    v13.uh = vlsr(v14.uh, r20)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)
+    v14 = vmem(r19++#1)
+}
+{
+    v3 = vor(v3, v13)
+    v6.w = vrmpy(v2.ub, v28.b)
+}
+{
+    v10.w = vrmpy(v3.ub, v29.b)
+    v2 = vand(v1, v31)
+    v3.uh = vlsr(v1.uh, r14)
+}
+{
+    v3 = vand(v3, v31)
+    v12 = vand(v14, v23)
+    v13.uh = vlsr(v14.uh, r20)
+}
+{
+    v13 = vand(v13, v23)
+    v2 = vor(v2, v12)
+}
+{
+    v3 = vor(v3, v13)
+    v7.w = vrmpy(v2.ub, v28.b)
+}
+{
+    v11.w = vrmpy(v3.ub, v29.b)
+}
+    Q4_T32_4ROW_PYRAMID_CONTIG \vdst
+.endm
+
+    .p2align 5
+    .globl q4_hvx_gemv_t32_w6_k512_32rows_v81
+    .type  q4_hvx_gemv_t32_w6_k512_32rows_v81, @function
+q4_hvx_gemv_t32_w6_k512_32rows_v81:
+    /* (l4_0, sr0, xq_512, p_h2_xd_xs[3], inv_sh, y_out_32) */
+{
+    allocframe(#24)
+}
+{
+    memd(r29+#0) = r17:16
+    r16 = r4                        /* inv_sh */
+}
+{
+    memd(r29+#8) = r19:18
+    r17 = memw(r3+#4)               /* xd_8 */
+}
+{
+    memd(r29+#16) = r21:20
+    r18 = memw(r3+#8)               /* xsum_8 */
+}
+{
+    r19 = memw(r3+#0)               /* h2_0 */
+}
+{
+    r20 = #2
+    r6 = #-4
+    r7 = #-8
+    r14 = #4
+}
+{
+    v28 = vmem(r2+#0)
+    r15 = #32
+    r4 = #64
+}
+{
+    v29 = vmem(r2+#1)
+}
+    /* ---- Pass A: cols 0..255 ---- */
+    Q4_T32_LOAD_XD_XSUM_MASK 0, 0, 63, 0x0F0F0F0F
+{
+    r8 = ##0x30303030
+}
+{
+    v23 = vsplat(r8)
+}
+    Q4_W6_K512_4ROWS_PA v18
+    Q4_W6_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W6_K512_4ROWS_PA v18
+    Q4_W6_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#0)
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#1)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v24 = v3
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    Q4_W6_K512_4ROWS_PA v18
+    Q4_W6_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W6_K512_4ROWS_PA v18
+    Q4_W6_K512_4ROWS_PA v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#2)
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#3)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v3:2 = vdeal(v1, v0, r7)
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v25 = v3
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+    r0 = add(r0, ##-8064)           /* reset to l4_0 + 128 (cols 256..511!) */
+}
+{
+    v26.qf32 = vadd(v12.sf, v13.sf)
+    r19 = add(r19, ##-4096)         /* rewind h2_0 */
+}
+{
+    v26.sf = v26.qf32
+}
+    /* ---- Pass B: cols 256..511 ---- */
+{
+    v28 = vmem(r2+#2)
+}
+{
+    v29 = vmem(r2+#3)
+}
+    Q4_T32_LOAD_XD_XSUM_MASK 16, 16, 63, 0x0F0F0F0F
+{
+    r8 = ##0x30303030
+}
+{
+    v23 = vsplat(r8)
+}
+    Q4_W6_K512_4ROWS_PB v18
+    Q4_W6_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W6_K512_4ROWS_PB v18
+    Q4_W6_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+    v2 = v24
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    Q4_W6_K512_4ROWS_PB v18
+    Q4_W6_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_W6_K512_4ROWS_PB v18
+    Q4_W6_K512_4ROWS_PB v19
+{
+    v18 = vror(v18, r4)
+    v2 = v25
+    v20.w = vadd(v20.w, v20.w)
+}
+{
+    v21 = valign(v19, v18, r4)
+    v20.w = vsub(v20.w, v27.w)
+}
+{
+    v21.w = vadd(v21.w, v21.w)
+}
+{
+    v21.w = vsub(v21.w, v27.w)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+}
+{
+    v0.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v26.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5+#0) = v0
+}
+{
+    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#8)
+}
+{
+    r21:20 = memd(r29+#16)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_gemv_t32_w6_k512_32rows_v81, .-q4_hvx_gemv_t32_w6_k512_32rows_v81

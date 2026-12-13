@@ -2959,7 +2959,10 @@ int q4_engine_export_state(q4_engine_t *eng,
         size_t df_kv_b = eng->has_df_mapped
             ? ((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t))
             : 0u;
-        size_t aux_b = sizeof(q4_cpu_ref_pc_aux_t) + sizeof(eng->href_r_mtp) + df_kv_b;
+        size_t df_tags_b = (df_kv_b && eng->href_ctx.df_ring_tags)
+            ? ((size_t)Q4_DF_RING_SIZE * sizeof(uint64_t))
+            : 0u;
+        size_t aux_b = sizeof(q4_cpu_ref_pc_aux_t) + sizeof(eng->href_r_mtp) + df_kv_b + df_tags_b;
         out_state->aux_data = (uint8_t *)malloc(aux_b);
         if (!out_state->aux_data) { q4_prefix_state_free(out_state); return -1; }
         q4_cpu_ref_pc_aux_t meta = {
@@ -2971,6 +2974,10 @@ int q4_engine_export_state(q4_engine_t *eng,
         if (df_kv_b && st->df_kv_ring_vaddr) {
             memcpy(out_state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp),
                    (const void *)(uintptr_t)st->df_kv_ring_vaddr, df_kv_b);
+        }
+        if (df_tags_b && eng->href_ctx.df_ring_tags) {
+            memcpy(out_state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b,
+                   eng->href_ctx.df_ring_tags, df_tags_b);
         }
         out_state->aux_bytes = aux_b;
         return 0;
@@ -3060,10 +3067,28 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
             size_t df_kv_b = eng->has_df_mapped
                 ? ((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t))
                 : 0u;
+            size_t df_tags_b = df_kv_b ? ((size_t)Q4_DF_RING_SIZE * sizeof(uint64_t)) : 0u;
             if (df_kv_b && st->df_kv_ring_vaddr &&
                 state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b) {
                 memcpy((void *)(uintptr_t)st->df_kv_ring_vaddr,
                        state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp), df_kv_b);
+                if (eng->href_ctx.df_ring_tags) {
+                    if (state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b + df_tags_b) {
+                        /* #337/#351: restore exact DFlash2 epoch/position ring validity tags */
+                        memcpy(eng->href_ctx.df_ring_tags,
+                               state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b,
+                               df_tags_b);
+                    } else if (st->df_ctx_len > 0u) {
+                        /* Backwards-compatible fallback for older .q4pc files lacking df_ring_tags */
+                        if (st->df_epoch == 0u) st->df_epoch = 1u;
+                        const uint64_t ep_hi = (uint64_t)st->df_epoch << 32;
+                        const uint32_t win_start = (st->df_ctx_len > Q4_DF_RING_SIZE)
+                                                 ? (st->df_ctx_len - Q4_DF_RING_SIZE) : 0u;
+                        for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
+                            eng->href_ctx.df_ring_tags[p % Q4_DF_RING_SIZE] = ep_hi | (uint64_t)p;
+                        }
+                    }
+                }
             }
         } else {
             eng->kv_pos = sl;
@@ -3997,12 +4022,13 @@ int q4_engine_dflash2_ingest(q4_engine_t *eng, uint32_t n_tok, uint32_t start_po
     return 0;
 }
 
-int q4_engine_dflash2_draft(q4_engine_t *eng,
-                            int32_t anchor_token,
-                            uint32_t anchor_pos,
-                            uint32_t n_draft,
-                            float *out_logits,
-                            int32_t *out_sel_tokens) {
+int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
+                               int32_t anchor_token,
+                               uint32_t anchor_pos,
+                               uint32_t n_draft,
+                               float *out_logits,
+                               int32_t *out_sel_tokens,
+                               float *out_sel_probs) {
     if (!eng || !out_logits || n_draft == 0) return -1;
     if (n_draft > Q4_DF_MAX_DRAFT) n_draft = Q4_DF_MAX_DRAFT;
     uint32_t vocab = eng->hw.vocab_size;
@@ -4019,6 +4045,10 @@ int q4_engine_dflash2_draft(q4_engine_t *eng,
         for (uint32_t b = 2; b < Q4_DF_BLOCK_SIZE; b++) {
             memcpy(e_dst + (size_t)b * Q4_HIDDEN_SIZE, e_dst + Q4_HIDDEN_SIZE,
                    Q4_HIDDEN_SIZE * sizeof(float));
+        }
+        if (out_sel_probs) {
+            float *op_init = (float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
+            for (uint32_t i = 0; i < n_draft; i++) op_init[i] = 1.0f;
         }
         if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
 
@@ -4050,6 +4080,13 @@ int q4_engine_dflash2_draft(q4_engine_t *eng,
             memcpy(out_logits, eng->io_scratch_host + eng->io_lo.logits_out_off,
                    (size_t)n_draft * vocab * sizeof(float));
         }
+        if (out_sel_probs) {
+            const float *op = (const float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
+            for (uint32_t i = 0; i < n_draft; i++) {
+                float p = op[i];
+                out_sel_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+            }
+        }
         return 0;
     }
 
@@ -4066,16 +4103,24 @@ int q4_engine_dflash2_draft(q4_engine_t *eng,
                    Q4_HIDDEN_SIZE * sizeof(float));
         }
         uint32_t dtoks[Q4_DF_MAX_DRAFT] = {0};
+        float    dprobs[Q4_DF_MAX_DRAFT];
+        for (uint32_t i = 0; i < Q4_DF_MAX_DRAFT; i++) dprobs[i] = 1.0f;
         uint32_t sflags = 0u;
         if (eng->cfg.dsp_ref_c_kernels) sflags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.lm_head_shortlist) sflags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
         int rc = q4_spec_dflash2_block_ref(&eng->href_ctx, blk_embd, anchor_pos,
                                            (uint32_t)anchor_token, n_draft, sflags,
-                                           NULL, dtoks, NULL,
+                                           NULL, dtoks, out_sel_probs ? dprobs : NULL,
                                            out_sel_tokens ? NULL : out_logits);
         if (rc != Q4_OK) return -1;
         if (out_sel_tokens) {
             for (uint32_t i = 0; i < n_draft; i++) out_sel_tokens[i] = (int32_t)dtoks[i];
+        }
+        if (out_sel_probs) {
+            for (uint32_t i = 0; i < n_draft; i++) {
+                float p = dprobs[i];
+                out_sel_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+            }
         }
         return 0;
     }
@@ -4089,14 +4134,47 @@ int q4_engine_dflash2_draft(q4_engine_t *eng,
         cpu_ref_fill_logits(eng->ascii_tok, sim_st, prev, p, vocab, row, true, 5u);
         prev = q4_argmax_f32(row, vocab);
         if (out_sel_tokens) out_sel_tokens[i] = prev;
+        if (out_sel_probs)  out_sel_probs[i]  = q4_spec_logit_prob(row, vocab, prev, 1.0f);
     }
     eng->dflash2_kv_pos = anchor_pos + n_draft;
     return 0;
 }
 
+int q4_engine_dflash2_draft(q4_engine_t *eng,
+                            int32_t anchor_token,
+                            uint32_t anchor_pos,
+                            uint32_t n_draft,
+                            float *out_logits,
+                            int32_t *out_sel_tokens) {
+    return q4_engine_dflash2_draft_ex(eng, anchor_token, anchor_pos, n_draft,
+                                      out_logits, out_sel_tokens, NULL);
+}
+
 int q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos) {
     if (!eng) return -1;
     if (target_pos < eng->dflash2_kv_pos) eng->dflash2_kv_pos = target_pos;
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active && eng->has_df_mapped) {
+        uint32_t old_len = eng->href_state.df_ctx_len;
+        if (target_pos < old_len) {
+            if (eng->href_ctx.df_ring_tags) {
+                if (old_len - target_pos >= Q4_DF_RING_SIZE) {
+                    memset(eng->href_ctx.df_ring_tags, 0,
+                           (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t));
+                } else {
+                    const uint64_t ep_hi = (uint64_t)eng->href_state.df_epoch << 32;
+                    for (uint32_t p = target_pos; p < old_len; p++) {
+                        uint32_t slot = p % Q4_DF_RING_SIZE;
+                        if (eng->href_ctx.df_ring_tags[slot] == (ep_hi | (uint64_t)p)) {
+                            eng->href_ctx.df_ring_tags[slot] = 0ULL;
+                        }
+                    }
+                }
+            }
+            eng->href_state.df_ctx_len = target_pos;
+        }
+    }
+#endif
     return 0;
 }
 

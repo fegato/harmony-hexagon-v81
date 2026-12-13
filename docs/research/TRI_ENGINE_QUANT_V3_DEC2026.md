@@ -178,7 +178,7 @@ If the 15-minute `FNT-i8` pilot misses SQNR or bit-extract latency, store `2b` n
 | **`V3-W4_ultra`** | `Q8` + freq-`lm` (`1.99 GB`) | `gu`: `40% W4_LPBQ, 60% FNT6-i8`; `dn`: `2.5% Q8, 47.5% W4_LPBQ, 50% FNT7-i8` | **`3.603`** | **`15.36 GiB`** (`16.50 GB`) | `61.0%` | `453 MB` | **`~0.036–0.050`** | Near-BF16 (`−4.7 GB` vs `W4_max_v2`!) |
 | **`V3-Res100-Scalar`** | `Q8/W6` (`1.76 GB`) | `5% W4_LPBQ, 20–25% S40, 70–75% W2_LPBQ` | `2.287` | `10.22 GiB` (`10.97 GB`) | `98.6%` | `288 MB` | `~0.19–0.24` *(fallback)* | Only if `FNT-i8` pilot fails |
 
-*\*Projected KLD assumes `FNT-i8` 3-tap retains `≥ 90%` of `FNT`'s `+2.0–2.5 dB` trellis gain + `QEP` + router-conditioned $g_{t,e}^2$ Gram + `median(diag(H))` damping + `VSRAQ` routing protection + `W4/W6/Q8` hot tier. **Must pass 15-min `workstation` pilot before full 40L build!** †`W4_max_v2`/`A_iq_v2` include BF16 embd + MTP.*
+*\*Projected KLD assumes `FNT-i8` 3-tap retains `≥ 90%` of `FNT`'s `+2.0–2.5 dB` trellis gain + `QEP` + router-conditioned $g_{t,e}^2$ Gram + `median(diag(H))` damping + `VSRAQ` routing protection + `W4/W6/Q8` hot tier. **Must pass 15-min `ws1` pilot before full 40L build!** †`W4_max_v2`/`A_iq_v2` include BF16 embd + MTP.*
 
 ### 3.5 Tri-Engine Execution Synergy & Shortlist Upgrade
 - **Draft `lm_head` upgrade (`radiance` trick):** Add optional **2-bit `W2_G64` `lm_head` copy (`127 MiB` vs `63.6 MiB` `W1_SIGN`)** for non-greedy sampling / `DFlash2` reranking → cuts candidate rescore from `K=2048` (`4.3 MB`) to **`K=64–128` (`0.2 MB`)** and lifts `recall@16` near `99.8%`!

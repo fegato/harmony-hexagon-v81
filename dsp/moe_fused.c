@@ -28,57 +28,8 @@ static inline HVX_Vector q4_vsf_f2v(float x) {
     v.f = x;
     return Q6_V_vsplat_R((int32_t)v.u);
 }
-static inline HVX_Vector q4_vsf_add(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
-}
-static inline HVX_Vector q4_vsf_sub(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, b));
-}
 static inline HVX_Vector q4_vsf_mul(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
-}
-
-/* Arm 14: 32-wide HVX SwiGLU g[i] = (g[i] / (1 + exp(-g[i]))) * u[i].
- * Uses 1.5*2^23 magic rounding, degree-5 minimax exp2 on [-0.5, 0.5], IEEE exponent
- * injection, and 3-step NR reciprocal (max rel err < 5e-7; NG-ISA-11 safe via .qf32). */
-static void q4_hvx_silu_mul_f32_inplace(float *g, const float *u, uint32_t n) {
-    const HVX_Vector vmlog2e = q4_vsf_f2v(-1.4426950408889634f);
-    const HVX_Vector vhi     = q4_vsf_f2v(124.0f);
-    const HVX_Vector vlo     = q4_vsf_f2v(-124.0f);
-    const HVX_Vector vmagic  = q4_vsf_f2v(12582912.0f); /* 1.5 * 2^23 = 0x4B400000 */
-    const HVX_Vector vmag_i  = Q6_V_vsplat_R(0x4B400000);
-    const HVX_Vector vrcp_c  = Q6_V_vsplat_R(0x7EF311C3);
-    const HVX_Vector vc5     = q4_vsf_f2v(1.8775767e-3f);
-    const HVX_Vector vc4     = q4_vsf_f2v(8.9893397e-3f);
-    const HVX_Vector vc3     = q4_vsf_f2v(5.5826318e-2f);
-    const HVX_Vector vc2     = q4_vsf_f2v(2.4015361e-1f);
-    const HVX_Vector vc1     = q4_vsf_f2v(6.9315308e-1f);
-    const HVX_Vector vone    = q4_vsf_f2v(1.0f);
-    const HVX_Vector vtwo    = q4_vsf_f2v(2.0f);
-    HVX_Vector *vg = (HVX_Vector *)g;
-    const HVX_Vector *vu = (const HVX_Vector *)u;
-    const uint32_t nv = n >> 5;
-    for (uint32_t i = 0u; i < nv; i++) {
-        HVX_Vector x = vg[i];
-        HVX_Vector y = vu[i];
-        HVX_Vector z = q4_vsf_mul(x, vmlog2e);
-        z = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(z, vlo), vhi);
-        HVX_Vector t = q4_vsf_add(z, vmagic);
-        HVX_Vector ni = Q6_Vw_vsub_VwVw(t, vmag_i);
-        HVX_Vector f  = q4_vsf_sub(z, q4_vsf_sub(t, vmagic));
-        HVX_Vector p  = q4_vsf_add(q4_vsf_mul(vc5, f), vc4);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vc3);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vc2);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vc1);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vone);
-        HVX_Vector e = Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwR(ni, 23));
-        HVX_Vector d = q4_vsf_add(vone, e);
-        HVX_Vector r = Q6_Vw_vsub_VwVw(vrcp_c, d);
-        r = q4_vsf_mul(r, q4_vsf_sub(vtwo, q4_vsf_mul(d, r)));
-        r = q4_vsf_mul(r, q4_vsf_sub(vtwo, q4_vsf_mul(d, r)));
-        r = q4_vsf_mul(r, q4_vsf_sub(vtwo, q4_vsf_mul(d, r)));
-        vg[i] = q4_vsf_mul(q4_vsf_mul(x, r), y);
-    }
 }
 
 /* Arm 14: single-pass 32-wide HVX dst[i] = w * src[i] (0-ULP vs .qf32). */
@@ -206,7 +157,17 @@ static __attribute__((noinline)) int moe_fitq_prepare_gu_cache(moe_fnt_xcache_t 
                      (!hsg || memcmp(fxc->fq_signs, ws->insign0, 256u) == 0));
     if (!hit) {
         for (uint32_t t = 0u; t < batch_k; ++t) {
-            memcpy(ws->xrot, x_in + (size_t)t * dim, dim * sizeof(float));
+            const float *xt = x_in + (size_t)t * dim;
+#ifdef __hexagon__
+            if (hg->rot_in == 512u && (dim & 511u) == 0u &&
+                (((uintptr_t)xt | (uintptr_t)ws->xrot | (uintptr_t)(fxc->fq_x + (size_t)t * dim)) & 127u) == 0u) {
+                q4_hvx_fwht512_quant_i8_sum_v81(xt, hsg ? ws->insign0 : NULL, dim >> 9, ws->xrot,
+                                                fxc->fq_x + (size_t)t * dim,
+                                                &fxc->fq_sc[t], &fxc->fq_sum[t]);
+                continue;
+            }
+#endif
+            memcpy(ws->xrot, xt, dim * sizeof(float));
             if (hg->rot_in == 512u) {
                 q4_hvx_fwht512_presign_f32_v81(ws->xrot, hsg ? ws->insign0 : NULL, dim >> 9);
             } else if (hg->rot_in == 128u) {
@@ -367,26 +328,76 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
                           dim, inter, x_sub, nt, step_flags, u_buf, inter);
     }
 
-    const uint32_t n_act = nt * inter;
+    /* ROADMAP C2: 100% register-resident fused SwiGLU + FWHT-512 + quant_i8_sum
+     * directly onto ws->xq for 512-wide FITQ down_proj (eliminates g_buf/u_buf/xrot
+     * intermediate memory bounce across all 8 routed experts x 40 layers!). */
+    int did_fused_fitq_dn = 0;
 #ifdef __hexagon__
-    if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
-        ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
-        q4_hvx_silu_mul_f32_inplace(g_buf, u_buf, n_act);
-    } else
-#endif
-    for (uint32_t i = 0u; i < n_act; i++) {
-        g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
-    }
-
-    if (is_fitq) {
+    if (is_fitq && !use_ref && inter == 512u && nt > 0u && nt <= 4u &&
+        fxc && fxc->is_fitq && fxc->fq_ws &&
+        (((uintptr_t)g_buf | (uintptr_t)u_buf) & 127u) == 0u) {
         const uint32_t d_cap = (ed->down_off < ed->total_bytes) ? (ed->total_bytes - ed->down_off) : 0u;
-        q4_fitq_scratch_t *ws = (fxc && fxc->is_fitq) ? fxc->fq_ws : NULL;
-        (void)q4_fitq_mat_forward_f32(ctx->sess, ebase + ed->down_off, d_cap,
-                                      dim, inter, g_buf, NULL, NULL, NULL, nt, use_ref, ws, y_buf);
-    } else {
-        q4_linear_raw_f32(ctx, ed->down_qtype, lm_d, tflags, fwht_dn, ed->fwht_seed,
-                          ed->scale_exp_bias, ebase + ed->down_off, ed->down_plane_off,
-                          inter, dim, g_buf, nt, step_flags, y_buf, dim);
+        if (d_cap >= 128u) {
+            q4_fitq_scratch_t *ws = fxc->fq_ws;
+            const uint8_t *dn_base = ebase + ed->down_off;
+            q4_fitq_copy_128b(ws->hdr0, dn_base, 128u);
+            const q4_fitq_mat_hdr_t *hd = (const q4_fitq_mat_hdr_t *)ws->hdr0;
+            if (hd->magic == Q4_FITQ_MAT_MAGIC &&
+                hd->rot_in == 512u && hd->n_rows == dim && hd->n_cols == inter) {
+                const uint8_t *dn_insign = NULL;
+                int ok_sgn = 1;
+                if (hd->flags & Q4_FITQ_FLAG_IN_SIGNS) {
+                    /* q4_fitq_copy_128b performs a 128B HVX vmem read when aligned -> guard +128u! */
+                    if (hd->insign_off >= 128u && hd->insign_off + 128u <= d_cap) {
+                        q4_fitq_copy_128b(ws->insign0, dn_base + hd->insign_off, 64u);
+                        dn_insign = ws->insign0;
+                    } else {
+                        ok_sgn = 0;
+                    }
+                }
+                if (ok_sgn) {
+                    float dn_sc[4];
+                    int32_t dn_sum[4];
+                    for (uint32_t t = 0u; t < nt; ++t) {
+                        q4_hvx_swiglu_fwht512_quant_i8_sum_v81(
+                            g_buf + (size_t)t * 512u,
+                            u_buf + (size_t)t * 512u,
+                            dn_insign,
+                            ws->xq + (size_t)t * 512u,
+                            &dn_sc[t], &dn_sum[t]);
+                    }
+                    (void)q4_fitq_mat_forward_f32(ctx->sess, dn_base, d_cap,
+                                                  dim, inter, NULL, ws->xq, dn_sc, dn_sum,
+                                                  nt, use_ref, ws, y_buf);
+                    did_fused_fitq_dn = 1;
+                }
+            }
+        }
+    }
+#endif
+
+    if (!did_fused_fitq_dn) {
+        const uint32_t n_act = nt * inter;
+#ifdef __hexagon__
+        if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
+            ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
+            q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
+        } else
+#endif
+        for (uint32_t i = 0u; i < n_act; i++) {
+            g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
+        }
+
+        if (is_fitq) {
+            const uint32_t d_cap = (ed->down_off < ed->total_bytes) ? (ed->total_bytes - ed->down_off) : 0u;
+            q4_fitq_scratch_t *ws = (fxc && fxc->is_fitq) ? fxc->fq_ws : NULL;
+            (void)q4_fitq_mat_forward_f32(ctx->sess, ebase + ed->down_off, d_cap,
+                                          dim, inter, g_buf, NULL, NULL, NULL, nt, use_ref, ws, y_buf);
+        } else {
+            q4_linear_raw_f32(ctx, ed->down_qtype, lm_d, tflags, fwht_dn, ed->fwht_seed,
+                              ed->scale_exp_bias, ebase + ed->down_off, ed->down_plane_off,
+                              inter, dim, g_buf, nt, step_flags, y_buf, dim);
+        }
     }
 
     for (uint32_t i = 0u; i < nt; i++) {
@@ -505,7 +516,7 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #ifdef __hexagon__
             if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
                 ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
-                q4_hvx_silu_mul_f32_inplace(g_buf, u_buf, n_act);
+                q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
             } else
 #endif
             for (uint32_t i = 0u; i < n_act; i++) g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
@@ -526,6 +537,12 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
         q4_linear_pair_shared_x(ctx, w_gate, inter, g_buf, inter,
                                 w_up, inter, u_buf, inter, x_in, batch_k, step_flags);
         const uint32_t n_act = batch_k * inter;
+#ifdef __hexagon__
+        if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
+            ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
+            q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
+        } else
+#endif
         for (uint32_t i = 0u; i < n_act; i++) g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
         q4_linear_f32(ctx, w_down, g_buf, batch_k, 0u, dim, step_flags, y_sh, dim);
     }
@@ -723,21 +740,28 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
     for (uint32_t t = 0u; t < batch_k; t++) {
         const float *rl = r_logits + (size_t)t * n_exp;
-        float probs[Q4_NUM_EXPERTS];
-        float rmax = -FLT_MAX;
-        for (uint32_t e = 0u; e < n_exp; e++) {
-            float v = isnan(rl[e]) ? -FLT_MAX : rl[e];
-            probs[e] = v;
-            if (v > rmax) rmax = v;
+        float probs[Q4_NUM_EXPERTS] __attribute__((aligned(128)));
+#ifdef __hexagon__
+        if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_exp & 31u) == 0u && n_exp >= 32u) {
+            q4_hvx_softmax_f32_v81(rl, probs, n_exp);
+        } else
+#endif
+        {
+            float rmax = -FLT_MAX;
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                float v = isfinite(rl[e]) ? rl[e] : -FLT_MAX; /* PolyStrata#675: guard NaN & +/-Inf */
+                probs[e] = v;
+                if (v > rmax) rmax = v;
+            }
+            float psum = 0.0f;
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                float pe = (probs[e] == -FLT_MAX) ? 0.0f : expf(probs[e] - rmax);
+                probs[e] = pe;
+                psum += pe;
+            }
+            float inv_z = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
+            for (uint32_t e = 0u; e < n_exp; e++) probs[e] *= inv_z;
         }
-        float psum = 0.0f;
-        for (uint32_t e = 0u; e < n_exp; e++) {
-            float pe = (probs[e] == -FLT_MAX) ? 0.0f : expf(probs[e] - rmax);
-            probs[e] = pe;
-            psum += pe;
-        }
-        float inv_z = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
-        for (uint32_t e = 0u; e < n_exp; e++) probs[e] *= inv_z;
 
         uint32_t best_id[Q4_TOP_K_EXPERTS];
         float    best_p[Q4_TOP_K_EXPERTS];

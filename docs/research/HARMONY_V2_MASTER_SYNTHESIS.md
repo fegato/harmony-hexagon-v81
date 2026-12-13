@@ -7,14 +7,14 @@
 
 | # | Survey File | Size | Primary Scope | Coverage |
 | :---: | :--- | ---: | :--- | :--- |
-| 1 | [APPLE_MLX_ANE_SURVEY_2026.md](../../docs/research/APPLE_MLX_ANE_SURVEY_2026.md) | `79.7 KB` | Apple M4/M5, MLX, Metal 4 NAX, ANE, SSD MoE | 39 repos, 33 PRs/issues, 11 arXiv papers |
-| 2 | [AMD_STRIX_XDNA2_SURVEY_2026.md](../../docs/research/AMD_STRIX_XDNA2_SURVEY_2026.md) | `73.9 KB` | AMD Strix Halo/Point, XDNA 2 (`AIE2P`), FastFlowLM, RDNA 3.5 | 28 software entries, 9 `llama.cpp` PRs, 7 papers |
-| 3 | [MIXED_IC_UNIFIED_MEM_2026.md](../../docs/research/MIXED_IC_UNIFIED_MEM_2026.md) | `72.9 KB` | Intel LNL/ARL/PTL, MediaTek D9500, NVIDIA GB10/Thor/GB200, OS/sched | 56 papers (53 arXiv + OSDI'26), 31 repos |
-| 4 | [BARE_METAL_ASM_ENGINES_2026.md](../../docs/research/BARE_METAL_ASM_ENGINES_2026.md) | `83.2 KB` | Hexagon v81 `ggml-hexagon`, HVX/HMX/uDMA ASM, CPU/GPU ASM | 24 repos, 40+ PRs, 3 papers, 87 URLs |
-| 5 | [CO_DESIGNED_QUANT_FORMATS_2026.md](../../docs/research/CO_DESIGNED_QUANT_FORMATS_2026.md) | `116.4 KB` | Sub-4-bit PTQ/QAT, GPTQ/QEP/Qronos/GSQ/RCO, KV quant, entropy | 61-row license matrix (`75+` methods), 70 arXiv IDs, 54 repos |
-| 6 | [QWEN4_ECOSYSTEM_PRS_2026.md](../../docs/research/QWEN4_ECOSYSTEM_PRS_2026.md) | `95.4 KB` | `Qwen4-35B-A3B` PRs, GDN, QSA, Engram, MTP, DFlash2, quants | 21 repos, 18+ HF repos, 175 PR URLs, 223 URLs |
-| 7 | [ANDROID_OS_OPTIMIZATIONS_2026.md](../../docs/research/ANDROID_OS_OPTIMIZATIONS_2026.md) | `91.8 KB` | Android 16 / Linux `6.12.38` GKI, FastRPC, F2FS, UFS 4.1, `lmkd` | 35 external sources, 7 arXiv papers, `[T1..T4]` tiers |
-| *Ref* | [HYPER_INFERENCE_RESEARCH_2026.md](../../docs/HYPER_INFERENCE_RESEARCH_2026.md) | — | `NVIDIA/hyperflare-inference` `v0.7.1`, prefix cache, 64-tok KV | Already shipped into Stage-3b (`#83`/`#84`/`#89`) |
+| 1 | [APPLE_MLX_ANE_SURVEY_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/research/APPLE_MLX_ANE_SURVEY_2026.md) | `79.7 KB` | Apple M4/M5, MLX, Metal 4 NAX, ANE, SSD MoE | 39 repos, 33 PRs/issues, 11 arXiv papers |
+| 2 | [AMD_STRIX_XDNA2_SURVEY_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/research/AMD_STRIX_XDNA2_SURVEY_2026.md) | `73.9 KB` | AMD Strix Halo/Point, XDNA 2 (`AIE2P`), FastFlowLM, RDNA 3.5 | 28 software entries, 9 `llama.cpp` PRs, 7 papers |
+| 3 | [MIXED_IC_UNIFIED_MEM_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/research/MIXED_IC_UNIFIED_MEM_2026.md) | `72.9 KB` | Intel LNL/ARL/PTL, MediaTek D9500, NVIDIA GB10/Thor/GB200, OS/sched | 56 papers (53 arXiv + OSDI'26), 31 repos |
+| 4 | [BARE_METAL_ASM_ENGINES_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/research/BARE_METAL_ASM_ENGINES_2026.md) | `83.2 KB` | Hexagon v81 `ggml-hexagon`, HVX/HMX/uDMA ASM, CPU/GPU ASM | 24 repos, 40+ PRs, 3 papers, 87 URLs |
+| 5 | [CO_DESIGNED_QUANT_FORMATS_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/research/CO_DESIGNED_QUANT_FORMATS_2026.md) | `116.4 KB` | Sub-4-bit PTQ/QAT, GPTQ/QEP/Qronos/GSQ/RCO, KV quant, entropy | 61-row license matrix (`75+` methods), 70 arXiv IDs, 54 repos |
+| 6 | [QWEN4_ECOSYSTEM_PRS_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/research/QWEN4_ECOSYSTEM_PRS_2026.md) | `95.4 KB` | `Qwen4-35B-A3B` PRs, GDN, QSA, Engram, MTP, DFlash2, quants | 21 repos, 18+ HF repos, 175 PR URLs, 223 URLs |
+| 7 | [ANDROID_OS_OPTIMIZATIONS_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/research/ANDROID_OS_OPTIMIZATIONS_2026.md) | `91.8 KB` | Android 16 / Linux `6.12.38` GKI, FastRPC, F2FS, UFS 4.1, `lmkd` | 35 external sources, 7 arXiv papers, `[T1..T4]` tiers |
+| *Ref* | [HYPER_INFERENCE_RESEARCH_2026.md](file:///d:/AI/qwen4-rm11-npu/docs/HYPER_INFERENCE_RESEARCH_2026.md) | — | `NVIDIA/hyperflare-inference` `v0.7.1`, prefix cache, 64-tok KV | Already shipped into Stage-3b (`#83`/`#84`/`#89`) |
 
 ---
 
@@ -128,7 +128,7 @@ Harmony ships strictly under **Apache-2.0** (compatible clean-room references: `
 
 ## 6. Verified Hard NO-GOs (Do Not Re-Attempt)
 
-Consolidated from all 7 surveys (complements the on-device hardware entries `NG-ISA-01..10`, `NG-HW-01..15`, `NG-ODIR-DMABUF`, `NG-FASTRPC-10S-WDOG` in [NO_GO_GRAVEYARD.md](../../docs/NO_GO_GRAVEYARD.md)):
+Consolidated from all 7 surveys (complements the on-device hardware entries `NG-ISA-01..10`, `NG-HW-01..15`, `NG-ODIR-DMABUF`, `NG-FASTRPC-10S-WDOG` in [NO_GO_GRAVEYARD.md](file:///d:/AI/qwen4-rm11-npu/docs/NO_GO_GRAVEYARD.md)):
 
 | Item | Why Hard NO-GO | Evidence / Source |
 | :--- | :--- | :--- |

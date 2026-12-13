@@ -230,8 +230,8 @@ for obj in objs:
                 lines_out.append(f"CALL in loop {obj}::{fn}: {line.strip()}")
                 fn_calls += 1
                 errors += 1
-        # Guard against banned silent-zero experimental -mhvx-ieee-fp opcodes
-        if re.search(r"\.sf\s*(\+)?=\s*v(add|sub|mpy|dmpy)\(", line):
+        # Guard against banned silent-zero experimental -mhvx-ieee-fp opcodes (NG-ISA-01)
+        if re.search(r"\.sf\s*(\+)?=\s*v(add|sub|mpy|dmpy|max|min)\(", line):
             lines_out.append(f"BANNED_IEEE_FP in {obj}::{fn}: {line.strip()}")
             fn_ieee += 1
             errors += 1
@@ -239,6 +239,21 @@ for obj in objs:
             in_loop = False
     ok = (fn_spills == 0 and fn_calls == 0 and fn_ieee == 0)
     lines_out.append(f"[OK={ok}] {obj}: hw_loops={loop_count}, spills={fn_spills}, calls={fn_calls}, banned_ieee={fn_ieee}")
+
+# Also audit the linked shared library for NG-ISA-01 banned .sf opcodes in C-compiled HVX helpers.
+skel_dis = subprocess.check_output([objdump, "-d", skel_so], text=True)
+skel_fn = "<unknown>"
+skel_ieee = 0
+for line in skel_dis.splitlines():
+    m_fn = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", line)
+    if m_fn:
+        skel_fn = m_fn.group(1)
+        continue
+    if re.search(r"\.sf\s*(\+)?=\s*v(add|sub|mpy|dmpy|max|min)\(", line):
+        lines_out.append(f"BANNED_IEEE_FP in {skel_so}::{skel_fn}: {line.strip()}")
+        skel_ieee += 1
+        errors += 1
+lines_out.append(f"[OK={skel_ieee == 0}] {skel_so}: banned_ieee={skel_ieee}")
 
 with open(report_path, "w", encoding="utf-8") as f:
     f.write("\n".join(lines_out) + "\n")

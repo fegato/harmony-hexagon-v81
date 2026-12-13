@@ -239,6 +239,64 @@ static void dn_head_step_f32(float *S, const float *q, const float *k, const flo
     (void)use_ref;
 }
 
+static void dn_head_step_seq_f32(float *S, uint32_t batch_k,
+                                 const float *h_norm, size_t tok_stride,
+                                 uint32_t q_off, uint32_t k_off, uint32_t v_off,
+                                 const float *g_exp, uint32_t g_stride, uint32_t g_off,
+                                 const float *beta, uint32_t b_stride, uint32_t b_off,
+                                 float *o_out, size_t o_stride, uint32_t o_off,
+                                 int use_ref) {
+    if (batch_k == 0u) return;
+#ifdef __hexagon__
+    if (!use_ref && batch_k > 1u && ((uintptr_t)S & 127u) == 0u &&
+        (o_out == NULL || ((((uintptr_t)(o_out + o_off) | (o_stride * sizeof(float))) & 127u) == 0u))) {
+        /* B5/C1 fused dual-dot multi-token recurrence:
+         * 1 initial kv pass + (batch_k - 1) dual-dot steps + 1 final step,
+         * eliminating (batch_k - 1) full 64 KiB S sweeps! */
+        float kv[128]    __attribute__((aligned(128)));
+        float delta[128] __attribute__((aligned(128)));
+        const float *k0 = h_norm + k_off;
+        q4_hvx_gdn_kv_f32_v81(S, k0, kv);
+        for (uint32_t t = 0u; t < batch_k; t++) {
+            const float *ht = h_norm + (size_t)t * tok_stride;
+            const float *q  = o_out ? (ht + q_off) : NULL;
+            const float *k  = ht + k_off;
+            const float *v  = ht + v_off;
+            const float  gt = g_exp[(size_t)t * g_stride + g_off];
+            const float  bt = beta[(size_t)t * b_stride + b_off];
+            float       *ot = o_out ? (o_out + (size_t)t * o_stride + o_off) : NULL;
+            if (((uintptr_t)v & 127u) == 0u) {
+                memcpy(delta, kv, sizeof(delta));
+                q4_hvx_vec_scale_axpy_f32_v81(delta, v, -gt, 1.0f, 128u);
+                q4_hvx_vec_scale_f32_v81(delta, bt, 128u);
+            } else {
+                for (uint32_t c = 0u; c < 128u; c++) {
+                    delta[c] = (v[c] - gt * kv[c]) * bt;
+                }
+            }
+            if (t + 1u < batch_k) {
+                const float *k_next = h_norm + (size_t)(t + 1u) * tok_stride + k_off;
+                q4_hvx_gdn_state_step_dual_f32_v81(S, q, k, delta, gt, ot, k_next, kv);
+            } else {
+                q4_hvx_gdn_state_step_f32_v81(S, q, k, delta, gt, ot);
+            }
+        }
+        return;
+    }
+#endif
+    for (uint32_t t = 0u; t < batch_k; t++) {
+        const float *ht = h_norm + (size_t)t * tok_stride;
+        const float *q  = o_out ? (ht + q_off) : NULL;
+        const float *k  = ht + k_off;
+        const float *v  = ht + v_off;
+        float       *ot = o_out ? (o_out + (size_t)t * o_stride + o_off) : NULL;
+        dn_head_step_f32(S, q, k, v,
+                         g_exp[(size_t)t * g_stride + g_off],
+                         beta[(size_t)t * b_stride + b_off],
+                         ot, use_ref);
+    }
+}
+
 /* Arm 12 (GDN_FAST=1): Exact closed-form 3-step factored Neumann inverse for an 8x8
  * strictly lower-triangular matrix N (N^8 == 0): (I + N)^-1 = (I - N)(I + N^2)(I + N^4). */
 static __attribute__((noinline)) void dn_inv_unit_lower_8x8_f32(const float N[8][8],
@@ -571,6 +629,7 @@ static void dn_head_wy_pair_chunk_f32(float *S0, float *S1, const float *h_norm,
     use_hvx_qk = (!use_ref && (((uintptr_t)wy_scratch & 127u) == 0u));
 #else
     (void)use_ref;
+    (void)use_hvx_qk;
 #endif
 
     for (uint32_t i = 0u; i < bt; i++) {
@@ -721,17 +780,10 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
             dn_load_head_s(st, j->gslot, vh, S);
         }
 
-        for (uint32_t t = 0u; t < j->batch_k; t++) {
-            const float *ht = j->h_norm + (size_t)t * 8192u;
-            const float *q  = ht + (size_t)qh * 128u;
-            const float *k  = ht + 2048u + (size_t)qh * 128u;
-            const float *v  = ht + 4096u + (size_t)vh * 128u;
-            float *ot = j->o_out + (size_t)t * 4096u + (size_t)vh * 128u;
-            dn_head_step_f32(S, q, k, v,
-                             j->g_exp[(size_t)t * 32u + vh],
-                             j->beta[(size_t)t * 32u + vh],
-                             ot, j->use_ref);
-        }
+        dn_head_step_seq_f32(S, j->batch_k,
+                             j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                             j->g_exp, 32u, vh, j->beta, 32u, vh,
+                             j->o_out, 4096u, vh * 128u, j->use_ref);
 
         if (!in_place && !j->nomut) {
             dn_store_head_s(st, j->gslot, vh, S);
@@ -758,17 +810,10 @@ static void dn_rec_wave_worker(void *arg, uint32_t wid, uint32_t nw) {
         const uint32_t vh = j->h_base + hi;
         const uint32_t qh = j->grouped ? (vh >> 1) : (vh & 15u);
         float *S = j->s_wave_vtcm + (size_t)hi * (128u * 128u);
-        for (uint32_t t = 0u; t < j->batch_k; t++) {
-            const float *ht = j->h_norm + (size_t)t * 8192u;
-            const float *q  = ht + (size_t)qh * 128u;
-            const float *k  = ht + 2048u + (size_t)qh * 128u;
-            const float *v  = ht + 4096u + (size_t)vh * 128u;
-            float *ot       = j->o_out + (size_t)t * 4096u + (size_t)vh * 128u;
-            dn_head_step_f32(S, q, k, v,
-                             j->g_exp[(size_t)t * 32u + vh],
-                             j->beta[(size_t)t * 32u + vh],
-                             ot, 0);
-        }
+        dn_head_step_seq_f32(S, j->batch_k,
+                             j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                             j->g_exp, 32u, vh, j->beta, 32u, vh,
+                             j->o_out, 4096u, vh * 128u, 0);
     }
 }
 
@@ -838,17 +883,10 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             const uint32_t vh = h_base + hi;
             const uint32_t qh = p->grouped ? (vh >> 1) : (vh & 15u);
             float *S = s_wave + (size_t)hi * (128u * 128u);
-            for (uint32_t t = 0u; t < p->batch_k; t++) {
-                const float *ht = p->h_norm + (size_t)t * 8192u;
-                const float *q  = ht + (size_t)qh * 128u;
-                const float *k  = ht + 2048u + (size_t)qh * 128u;
-                const float *v  = ht + 4096u + (size_t)vh * 128u;
-                float *ot       = p->o_out + (size_t)t * 4096u + (size_t)vh * 128u;
-                dn_head_step_f32(S, q, k, v,
-                                 p->g_exp[(size_t)t * 32u + vh],
-                                 p->beta[(size_t)t * 32u + vh],
-                                 ot, 0);
-            }
+            dn_head_step_seq_f32(S, p->batch_k,
+                                 p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                                 p->g_exp, 32u, vh, p->beta, 32u, vh,
+                                 p->o_out, 4096u, vh * 128u, 0);
         }
 
         if (n_other > 0u) {
@@ -913,6 +951,11 @@ static void dn_ba_f16_worker(void *arg, uint32_t wid, uint32_t nw) {
  * so 128 * 16 * 16 = 32768 < 65504 (zero FP16 overflow, cos >= 0.99999 vs FP32!). */
 static __attribute__((noinline)) float dn_quant_f32_to_f16_scaled(const float *src, uint16_t *dst,
                                                                   uint32_t n) {
+#ifdef __hexagon__
+    if (n >= 64u && (n & 63u) == 0u) {
+        return q4_hvx_quant_f32_to_f16_scaled_v81(src, dst, n);
+    }
+#endif
     float mx = 0.0f;
     #pragma clang loop unroll(disable) vectorize(disable)
     for (uint32_t i = 0u; i < n; i++) {
@@ -1266,7 +1309,10 @@ typedef struct {
 
 static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
     const dn_conv_job_t *j = (const dn_conv_job_t *)arg;
-    const uint32_t cpw = (8192u + nw - 1u) / nw;
+    /* #363: Round cpw up to a multiple of 128 floats (512 B = 4 HVX vecs = 8 L1D lines).
+     * Eliminates nw=6 (cpw=1366) cross-thread scalar-L1D vs unaligned-HVX-vmemu cacheline
+     * races at all 5 worker boundaries AND unlocks fused L1D/L2-hot L2 norm for nw=6! */
+    const uint32_t cpw = (((8192u + nw - 1u) / nw) + 127u) & ~127u;
     const uint32_t c0  = wid * cpw;
     if (c0 >= 8192u) return;
     const uint32_t c1  = (c0 + cpw < 8192u) ? (c0 + cpw) : 8192u;
@@ -1276,7 +1322,13 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float *t2 = (t >= 1u) ? (j->qkv + (size_t)(t - 1u) * 8192u) : (j->chist + (size_t)(t + 2u) * 8192u);
         const float *t3 = j->qkv + (size_t)t * 8192u;
         float *ht       = j->h   + (size_t)t * 8192u;
-        for (uint32_t c = c0; c < c1; c++) {
+        const uint32_t n_ch = c1 - c0;
+        const uint32_t n64  = n_ch & ~63u;
+        if (n64 > 0u) {
+            q4_hvx_conv1d4_silu_f32_v81(ht + c0, t0 + c0, t1 + c0, t2 + c0, t3 + c0,
+                                        j->cw + (size_t)c0 * 4u, n64);
+        }
+        for (uint32_t c = c0 + n64; c < c1; c++) {
             const float *wc = j->cw + (size_t)c * 4u;
             float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
             ht[c] = dn_silu(sum);
@@ -1285,7 +1337,7 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
         if (j->do_l2_norm && c0 < 4096u) {
             uint32_t nend = (c1 < 4096u) ? c1 : 4096u;
             for (uint32_t ch = c0; ch < nend; ch += 128u) {
-                q4_l2_norm_f32(ht + ch, ht + ch, 128u, j->eps);
+                q4_l2_norm_f32(ht + ch, ht + ch, 128u, j->eps, 0);
             }
         }
     }
@@ -1313,7 +1365,11 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
             float *oh       = j->o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
             const float *zh = j->z     + (size_t)t * 4096u + (size_t)vh * 128u;
             q4_rms_norm_f32(oh, oh, j->ssm_nw, 128u, j->eps, j->np1, j->use_ref);
-            for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            if (!j->use_ref && ((uintptr_t)oh & 127u) == 0u && ((uintptr_t)zh & 127u) == 0u) {
+                q4_hvx_sigmoid_mul_f32_v81(oh, oh, zh, 128u);
+            } else {
+                for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            }
         }
     }
 }
@@ -1434,11 +1490,19 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     for (uint32_t t = 0u; t < batch_k; t++) {
         const float *bt = ba_buf + (size_t)t * 64u;
         const float *at = bt + 32u;
+        float *b_dst = beta_v + (size_t)t * 32u;
         for (uint32_t vh = 0u; vh < 32u; vh++) {
             float gl = ssm_a_v[vh] * dn_softplus(at[vh] + ssm_dt_v[vh]);
             gate_log[(size_t)t * 32u + vh] = gl;
             g_exp[(size_t)t * 32u + vh]    = expf(gl);
-            beta_v[(size_t)t * 32u + vh]   = dn_sigmoid(bt[vh]);
+        }
+#ifdef __hexagon__
+        if (!use_ref && ((uintptr_t)bt & 127u) == 0u && ((uintptr_t)b_dst & 127u) == 0u) {
+            q4_hvx_sigmoid_f32_v81(b_dst, bt, 32u);
+        } else
+#endif
+        for (uint32_t vh = 0u; vh < 32u; vh++) {
+            b_dst[vh] = dn_sigmoid(bt[vh]);
         }
     }
     q4_dbg_emit(ctx, 0u, layer_id, "deltanet_beta",
@@ -1491,7 +1555,7 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #ifdef __hexagon__
     if (!use_ref && cw && q4_session_n_workers(ctx->sess) > 1u) {
         const uint32_t cnw = q4_session_n_workers(ctx->sess);
-        const uint32_t cpw = (8192u + cnw - 1u) / cnw;
+        const uint32_t cpw = (((8192u + cnw - 1u) / cnw) + 127u) & ~127u;
         const int can_l2 = ((cpw & 127u) == 0u) ? 1 : 0;
         dn_conv_job_t cj = { chist, qkv, cw, h, batch_k, eps, can_l2 };
         q4_pool_dispatch(ctx->sess, dn_conv_worker, &cj);
@@ -1505,6 +1569,11 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const float *t2 = (t >= 1u) ? (qkv + (size_t)(t - 1u) * 8192u) : (chist + (size_t)(t + 2u) * 8192u);
             const float *t3 = qkv + (size_t)t * 8192u;
             float *ht = h + (size_t)t * 8192u;
+#ifdef __hexagon__
+            if (!use_ref && cw) {
+                q4_hvx_conv1d4_silu_f32_v81(ht, t0, t1, t2, t3, cw, 8192u);
+            } else
+#endif
             for (uint32_t c = 0u; c < 8192u; c++) {
                 const float *wc = cw + (size_t)c * 4u;
                 float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
@@ -1521,8 +1590,8 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         for (uint32_t t = 0u; t < batch_k; t++) {
             float *ht = h + (size_t)t * 8192u;
             for (uint32_t qh = 0u; qh < 16u; qh++) {
-                q4_l2_norm_f32(ht + (size_t)qh * 128u,         ht + (size_t)qh * 128u,         128u, eps);
-                q4_l2_norm_f32(ht + 2048u + (size_t)qh * 128u, ht + 2048u + (size_t)qh * 128u, 128u, eps);
+                q4_l2_norm_f32(ht + (size_t)qh * 128u,         ht + (size_t)qh * 128u,         128u, eps, use_ref);
+                q4_l2_norm_f32(ht + 2048u + (size_t)qh * 128u, ht + 2048u + (size_t)qh * 128u, 128u, eps, use_ref);
             }
         }
         if (prof) prof->gdn_norm_gate_pcycles += q4_read_pcycles() - c0;
@@ -1751,6 +1820,11 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 float *oh = o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
                 const float *zh = z + (size_t)t * 4096u + (size_t)vh * 128u;
                 q4_rms_norm_f32(oh, oh, ssm_nw, 128u, eps, np1, use_ref);
+#ifdef __hexagon__
+                if (!use_ref && ((uintptr_t)oh & 127u) == 0u && ((uintptr_t)zh & 127u) == 0u) {
+                    q4_hvx_sigmoid_mul_f32_v81(oh, oh, zh, 128u);
+                } else
+#endif
                 for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
             }
         }
@@ -1807,14 +1881,12 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
         const int commit_use_ref = 1;
 #endif
         if (st->gdn_state_dtype == 1u) dn_load_head_s(st, j->gslot, vh, S);
-        for (uint32_t t = 0u; t < j->n_keep; t++) {
-            const float *kvt = j->ctx->shadow.gdn_kv_norm + kv_base + (size_t)t * 6144u;
-            const float *gbt = j->ctx->shadow.gdn_gb + gb_base + (size_t)t * 64u;
-            dn_head_step_f32(S, NULL,
-                             kvt + (size_t)qh * 128u,
-                             kvt + 2048u + (size_t)vh * 128u,
-                             gbt[vh], gbt[32u + vh], NULL, commit_use_ref);
-        }
+        dn_head_step_seq_f32(S, j->n_keep,
+                             j->ctx->shadow.gdn_kv_norm + kv_base, 6144u,
+                             0u, qh * 128u, 2048u + vh * 128u,
+                             j->ctx->shadow.gdn_gb + gb_base, 64u, vh,
+                             j->ctx->shadow.gdn_gb + gb_base, 64u, 32u + vh,
+                             NULL, 0u, 0u, commit_use_ref);
         if (st->gdn_state_dtype == 1u) dn_store_head_s(st, j->gslot, vh, S);
     }
 }

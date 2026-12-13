@@ -3,7 +3,7 @@
 > **Target Architecture Context:** Harmony co-designed Hexagon v81 ASM + quantization engine (``) on Redmagic 11 Pro (`SM8850` / Snapdragon 8 Elite Gen 5).
 > **Survey Date:** December 8, 2026
 > **Scope:** Exhaustive live web research across **39 GitHub repositories**, **33 specific PRs/issues/commits**, **11 arXiv papers**, and Apple ML Research publications spanning M1–M5 Ultra silicon, `ml-explore/mlx`, `ml-explore/mlx-lm`, Metal 4 / NAX, ANE reverse-engineering, ARMv9 SME/SME2, SSD-to-UMA MoE streaming, and `ggml-org/llama.cpp` Metal backends.
-> **Companion Docs:** Goes strictly deeper than the surface overview in [`HYPER_INFERENCE_RESEARCH_2026.md`](../../docs/HYPER_INFERENCE_RESEARCH_2026.md) and anchors every transfer decision to real-silicon numbers from [`HW_GATE_REPORT.md`](../../probe/HW_GATE_REPORT.md).
+> **Companion Docs:** Goes strictly deeper than the surface overview in [`HYPER_INFERENCE_RESEARCH_2026.md`](file:///docs/HYPER_INFERENCE_RESEARCH_2026.md) and anchors every transfer decision to real-silicon numbers from [`HW_GATE_REPORT.md`](file:///probe/HW_GATE_REPORT.md).
 
 ---
 

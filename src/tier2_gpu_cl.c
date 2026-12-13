@@ -31,6 +31,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 /* ---- Minimal self-contained OpenCL 1.2 + QCOM ION zero-copy ABI (zero <CL/cl.h> dep) ---- */
 typedef int32_t   qcl_int;
@@ -56,6 +59,8 @@ typedef void     *qcl_event;
 #define QCL_DEVICE_TYPE_GPU             (1ULL << 2)
 #define QCL_DEVICE_NAME                 0x102Bu
 #define QCL_DEVICE_EXTENSIONS           0x1030u
+#define QCL_DEVICE_INTEGER_DOT_PRODUCT_CAPABILITIES_KHR      0x1073u /* cl_khr_integer_dot_product */
+#define QCL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_PACKED   (1ULL << 0) /* packed 4x8bit DP4A */
 #define QCL_DEVICE_RECORDABLE_MAX_QCOM  0x41DEu /* cl_qcom_recordable_queues */
 #define QCL_QUEUE_RECORDABLE_QCOM       (1ULL << 30)
 #define Q4_GPU_REC_CACHE_MAX            16u     /* cached 3-kernel graphs for n_pairs=1..16 */
@@ -241,8 +246,20 @@ struct q4_tier2_gpu {
     _Atomic uint64_t  stat_fallbacks;
 };
 
-/* ---- OpenCL 1.2 TILE32 SwiGLU kernels (ZERO convert_half4! Pure integer exact non-FTZ!) ---- */
+/* ---- OpenCL TILE32 SwiGLU kernels (ZERO convert_half4! Pure integer exact non-FTZ!
+ * Supports Adreno 840v2 cl_khr_integer_dot_product DP4A, cl_qcom_reqd_sub_group_size("half"),
+ * workgroup LDS activation caching, and division-free FWHT, with 2-stage CL1.2 fallback!) ---- */
 static const char k_t2_opencl_src[] =
+"#ifdef Q4_CL_DP4A\n"
+"#pragma OPENCL EXTENSION cl_khr_integer_dot_product : enable\n"
+"#endif\n"
+"#ifdef Q4_CL_QCOM_SG\n"
+"#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable\n"
+"#define Q4_CL_SG64 __attribute__((qcom_reqd_sub_group_size(\"half\")))\n"
+"#else\n"
+"#define Q4_CL_SG64\n"
+"#endif\n"
+"\n"
 "typedef struct __attribute__((packed)) {\n"
 "    uint  chunk_idx;\n"
 "    uint  gate_byte_off;\n"
@@ -279,14 +296,22 @@ static const char k_t2_opencl_src[] =
 "    return (ushort)((uint)p[0] | ((uint)p[1] << 8));\n"
 "}\n"
 "\n"
-"inline int dot4_s8(uchar4 w, char4 x) {\n"
-"    return mad24((int)w.x, (int)x.x, mad24((int)w.y, (int)x.y,\n"
-"           mad24((int)w.z, (int)x.z, mul24((int)w.w, (int)x.w))));\n"
+"inline int dot4_s8_acc(uchar4 w, char4 x, int acc) {\n"
+"#ifdef Q4_CL_DP4A\n"
+"    return dot_acc_sat_4x8packed_us_int(as_uint(w), as_uint(x), acc);\n"
+"#else\n"
+"    return acc + mad24((int)w.x, (int)x.x, mad24((int)w.y, (int)x.y,\n"
+"                 mad24((int)w.z, (int)x.z, mul24((int)w.w, (int)x.w))));\n"
+"#endif\n"
 "}\n"
 "\n"
-"inline int dot4_ss(char4 w, char4 x) {\n"
-"    return mad24((int)w.x, (int)x.x, mad24((int)w.y, (int)x.y,\n"
-"           mad24((int)w.z, (int)x.z, mul24((int)w.w, (int)x.w))));\n"
+"inline int dot4_ss_acc(char4 w, char4 x, int acc) {\n"
+"#ifdef Q4_CL_DP4A\n"
+"    return dot_acc_sat_4x8packed_ss_int(as_uint(w), as_uint(x), acc);\n"
+"#else\n"
+"    return acc + mad24((int)w.x, (int)x.x, mad24((int)w.y, (int)x.y,\n"
+"                 mad24((int)w.z, (int)x.z, mul24((int)w.w, (int)x.w))));\n"
+"#endif\n"
 "}\n"
 "\n"
 "inline __global const uchar *pick_chunk(uint ci,\n"
@@ -338,18 +363,18 @@ static const char k_t2_opencl_src[] =
 "            char4 _qa = fnti8_4mpy_pair2(_w); \\\n"
 "            CL_FNT_ADV(KV, _p + 1u, (HP), _hi, (RR), (BB), (SH0), _w); \\\n"
 "            char4 _qb = fnti8_4mpy_pair2(_w); \\\n"
-"            char4 _x0 = vload4(0, (XQ_B) + 2u * _p); \\\n"
-"            char4 _x1 = vload4(0, (XQ_B) + 128u + 2u * _p); \\\n"
-"            _d0 += dot4_ss((char4)(_qa.s01, _qb.s01), _x0); \\\n"
-"            _d1 += dot4_ss((char4)(_qa.s23, _qb.s23), _x1); \\\n"
+"            char4 _x0 = as_char4((XQ_B)[(_p >> 1)]); \\\n"
+"            char4 _x1 = as_char4((XQ_B)[32u + (_p >> 1)]); \\\n"
+"            _d0 = dot4_ss_acc((char4)(_qa.s01, _qb.s01), _x0, _d0); \\\n"
+"            _d1 = dot4_ss_acc((char4)(_qa.s23, _qb.s23), _x1, _d1); \\\n"
 "        } \\\n"
 "        (OUT_SUM) = fma((float)_d0, (XD_B)[_seg], fma((float)_d1, (XD_B)[2u + _seg], (OUT_SUM))); \\\n"
 "    } \\\n"
 "} while (0)\n"
 "\n"
 "inline float tile32_dot_row(uint qt, __global const uchar *base, uint K, uint row,\n"
-"                            __global const char *xq, __global const float *xd,\n"
-"                            __global const int *xsum) {\n"
+"                            __local const uint *xq_u32, __local const float *xd,\n"
+"                            __local const int *xsum) {\n"
 "    const uint ng = K >> 6;\n"
 "    const uint t_idx = row >> 5;\n"
 "    const uint r = row & 31u;\n"
@@ -362,14 +387,14 @@ static const char k_t2_opencl_src[] =
 "            __global const uchar *blk = qr + (c >> 1);\n"
 "            uint g0 = c >> 6;\n"
 "            int d0 = 0, d1 = 0, d2 = 0, d3 = 0;\n"
-"            __global const char *xm = xq + c;\n"
-"            for (uint i = 0u; i < 64u; i += 4u) {\n"
-"                uchar4 u0 = vload4(0, blk + i);\n"
-"                uchar4 u1 = vload4(0, blk + i + 64u);\n"
-"                d0 += dot4_s8(u0 & (uchar4)0x0Fu, vload4(0, xm + i));\n"
-"                d1 += dot4_s8(u1 & (uchar4)0x0Fu, vload4(0, xm + i + 64u));\n"
-"                d2 += dot4_s8(u0 >> (uchar4)4u,   vload4(0, xm + i + 128u));\n"
-"                d3 += dot4_s8(u1 >> (uchar4)4u,   vload4(0, xm + i + 192u));\n"
+"            __local const uint *xm = xq_u32 + (c >> 2);\n"
+"            for (uint i = 0u; i < 16u; i++) {\n"
+"                uchar4 u0 = vload4(0, blk + (i << 2));\n"
+"                uchar4 u1 = vload4(0, blk + (i << 2) + 64u);\n"
+"                d0 = dot4_s8_acc(u0 & (uchar4)0x0Fu, as_char4(xm[i]),       d0);\n"
+"                d1 = dot4_s8_acc(u1 & (uchar4)0x0Fu, as_char4(xm[i + 16u]), d1);\n"
+"                d2 = dot4_s8_acc(u0 >> (uchar4)4u,   as_char4(xm[i + 32u]), d2);\n"
+"                d3 = dot4_s8_acc(u1 >> (uchar4)4u,   as_char4(xm[i + 48u]), d3);\n"
 "            }\n"
 "            float s0 = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 0u)));\n"
 "            float s1 = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
@@ -386,10 +411,10 @@ static const char k_t2_opencl_src[] =
 "        __global const uchar *sr   = tile + (ulong)(32u * K) + (ulong)r * (ulong)(ng * 2u);\n"
 "        for (uint g = 0u; g < ng; g++) {\n"
 "            __global const char *wg = qr + g * 64u;\n"
-"            __global const char *xm = xq + g * 64u;\n"
+"            __local const uint  *xm = xq_u32 + g * 16u;\n"
 "            int d = 0;\n"
-"            for (uint i = 0u; i < 64u; i += 4u) {\n"
-"                d += dot4_ss(vload4(0, wg + i), vload4(0, xm + i));\n"
+"            for (uint i = 0u; i < 16u; i++) {\n"
+"                d = dot4_ss_acc(vload4(0, wg + (i << 2)), as_char4(xm[i]), d);\n"
 "            }\n"
 "            float sw = f16_to_f32_exact(rd_u16(sr + 2u * g));\n"
 "            acc = fma((float)d, sw * xd[g], acc);\n"
@@ -406,15 +431,15 @@ static const char k_t2_opencl_src[] =
 "                uchar nsh = (uchar)((seg & 1u) * 4u);\n"
 "                uchar hsh = (uchar)(seg * 2u);\n"
 "                uint g0 = (c >> 6) + seg * 2u;\n"
-"                __global const char *xm = xq + c + seg * 128u;\n"
+"                __local const uint *xm = xq_u32 + ((c + seg * 128u) >> 2);\n"
 "                int da = 0, db = 0;\n"
-"                for (uint i = 0u; i < 64u; i += 4u) {\n"
-"                    uchar4 la = (vload4(0, bl + i)       >> (uchar4)nsh) & (uchar4)0x0Fu;\n"
-"                    uchar4 lb = (vload4(0, bl + i + 64u) >> (uchar4)nsh) & (uchar4)0x0Fu;\n"
-"                    uchar4 ha = (vload4(0, bh + i)       >> (uchar4)hsh) & (uchar4)0x03u;\n"
-"                    uchar4 hb = (vload4(0, bh + i + 64u) >> (uchar4)hsh) & (uchar4)0x03u;\n"
-"                    da += dot4_s8(la | (ha << (uchar4)4u), vload4(0, xm + i));\n"
-"                    db += dot4_s8(lb | (hb << (uchar4)4u), vload4(0, xm + i + 64u));\n"
+"                for (uint i = 0u; i < 16u; i++) {\n"
+"                    uchar4 la = (vload4(0, bl + (i << 2))       >> (uchar4)nsh) & (uchar4)0x0Fu;\n"
+"                    uchar4 lb = (vload4(0, bl + (i << 2) + 64u) >> (uchar4)nsh) & (uchar4)0x0Fu;\n"
+"                    uchar4 ha = (vload4(0, bh + (i << 2))       >> (uchar4)hsh) & (uchar4)0x03u;\n"
+"                    uchar4 hb = (vload4(0, bh + (i << 2) + 64u) >> (uchar4)hsh) & (uchar4)0x03u;\n"
+"                    da = dot4_s8_acc(la | (ha << (uchar4)4u), as_char4(xm[i]),       da);\n"
+"                    db = dot4_s8_acc(lb | (hb << (uchar4)4u), as_char4(xm[i + 16u]), db);\n"
 "                }\n"
 "                float sa = f16_to_f32_exact(rd_u16(sr + 2u * g0));\n"
 "                float sb = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
@@ -435,15 +460,15 @@ static const char k_t2_opencl_src[] =
 "                uchar lsh = (uchar)(seg * 2u);\n"
 "                uchar hsh = (uchar)(hbase + seg);\n"
 "                uint g0 = (c >> 6) + seg * 2u;\n"
-"                __global const char *xm = xq + c + seg * 128u;\n"
+"                __local const uint *xm = xq_u32 + ((c + seg * 128u) >> 2);\n"
 "                int da = 0, db = 0;\n"
-"                for (uint i = 0u; i < 64u; i += 4u) {\n"
-"                    uchar4 la = (vload4(0, blo + i)       >> (uchar4)lsh) & (uchar4)0x03u;\n"
-"                    uchar4 lb = (vload4(0, blo + i + 64u) >> (uchar4)lsh) & (uchar4)0x03u;\n"
-"                    uchar4 ha = (vload4(0, bhi + i)       >> (uchar4)hsh) & (uchar4)0x01u;\n"
-"                    uchar4 hb = (vload4(0, bhi + i + 64u) >> (uchar4)hsh) & (uchar4)0x01u;\n"
-"                    da += dot4_s8(la | (ha << (uchar4)2u), vload4(0, xm + i));\n"
-"                    db += dot4_s8(lb | (hb << (uchar4)2u), vload4(0, xm + i + 64u));\n"
+"                for (uint i = 0u; i < 16u; i++) {\n"
+"                    uchar4 la = (vload4(0, blo + (i << 2))       >> (uchar4)lsh) & (uchar4)0x03u;\n"
+"                    uchar4 lb = (vload4(0, blo + (i << 2) + 64u) >> (uchar4)lsh) & (uchar4)0x03u;\n"
+"                    uchar4 ha = (vload4(0, bhi + (i << 2))       >> (uchar4)hsh) & (uchar4)0x01u;\n"
+"                    uchar4 hb = (vload4(0, bhi + (i << 2) + 64u) >> (uchar4)hsh) & (uchar4)0x01u;\n"
+"                    da = dot4_s8_acc(la | (ha << (uchar4)2u), as_char4(xm[i]),       da);\n"
+"                    db = dot4_s8_acc(lb | (hb << (uchar4)2u), as_char4(xm[i + 16u]), db);\n"
 "                }\n"
 "                float sa = f16_to_f32_exact(rd_u16(sr + 2u * g0));\n"
 "                float sb = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
@@ -460,13 +485,13 @@ static const char k_t2_opencl_src[] =
 "            for (uint seg = 0u; seg < 4u; seg++) {\n"
 "                uchar sh = (uchar)(seg * 2u);\n"
 "                uint g0 = (c >> 6) + seg * 2u;\n"
-"                __global const char *xm = xq + c + seg * 128u;\n"
+"                __local const uint *xm = xq_u32 + ((c + seg * 128u) >> 2);\n"
 "                int da = 0, db = 0;\n"
-"                for (uint i = 0u; i < 64u; i += 4u) {\n"
-"                    uchar4 la = (vload4(0, blk + i)       >> (uchar4)sh) & (uchar4)0x03u;\n"
-"                    uchar4 lb = (vload4(0, blk + i + 64u) >> (uchar4)sh) & (uchar4)0x03u;\n"
-"                    da += dot4_s8(la, vload4(0, xm + i));\n"
-"                    db += dot4_s8(lb, vload4(0, xm + i + 64u));\n"
+"                for (uint i = 0u; i < 16u; i++) {\n"
+"                    uchar4 la = (vload4(0, blk + (i << 2))       >> (uchar4)sh) & (uchar4)0x03u;\n"
+"                    uchar4 lb = (vload4(0, blk + (i << 2) + 64u) >> (uchar4)sh) & (uchar4)0x03u;\n"
+"                    da = dot4_s8_acc(la, as_char4(xm[i]),       da);\n"
+"                    db = dot4_s8_acc(lb, as_char4(xm[i + 16u]), db);\n"
 "                }\n"
 "                float sa = f16_to_f32_exact(rd_u16(sr + 2u * g0));\n"
 "                float sb = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
@@ -475,7 +500,7 @@ static const char k_t2_opencl_src[] =
 "            }\n"
 "        }\n"
 "    } else if (qt >= QT_FNTI8_4 && qt <= QT_FNTI8_8) {\n"
-"        /* Vectorized K-specialized TRELLIS32 FNT-i8: ushort2 hash + as_char4 rhadd + vload4 dot4_ss (#235) */\n"
+"        /* Vectorized K-specialized TRELLIS32 FNT-i8 + LDS activations + DP4A */\n"
 "        uint k = (qt - QT_FNTI8_4) + 4u;\n"
 "        uint half_b = 512u * k;\n"
 "        uint t512_b = 64u + 1024u * k;\n"
@@ -488,8 +513,8 @@ static const char k_t2_opencl_src[] =
 "            float cb_sum = 0.0f;\n"
 "            for (uint h = 0u; h < 2u; h++) {\n"
 "                __global const uchar *hp = tile + h * half_b;\n"
-"                __global const char  *xb = xq + (cb << 9) + h * 256u;\n"
-"                __global const float *db = xd + (cb << 3) + h * 4u;\n"
+"                __local const uint   *xb = xq_u32 + (cb << 7) + h * 64u;\n"
+"                __local const float  *db = xd + (cb << 3) + h * 4u;\n"
 "                switch (k) {\n"
 "                    case 4u: CL_FNT_HALF_K(4u, hp, xb, db, r, b_byte, b_sh0, cb_sum); break;\n"
 "                    case 5u: CL_FNT_HALF_K(5u, hp, xb, db, r, b_byte, b_sh0, cb_sum); break;\n"
@@ -510,6 +535,7 @@ static const char k_t2_opencl_src[] =
 "    return x * (e / (1.0f + e));\n"
 "}\n"
 "\n"
+"Q4_CL_SG64\n"
 "__kernel void t2_gate_up_swiglu(\n"
 "    __global const uchar *c0, __global const uchar *c1, __global const uchar *c2, __global const uchar *c3,\n"
 "    __global const uchar *c4, __global const uchar *c5, __global const uchar *c6, __global const uchar *c7,\n"
@@ -517,16 +543,23 @@ static const char k_t2_opencl_src[] =
 "    __global const PairDesc *pdesc,\n"
 "    __global const char *xq_all, __global const float *xd_all, __global const int *xsum_all,\n"
 "    __global float *h_out, uint inter_stride) {\n"
+"    uint lid  = get_local_id(0);\n"
 "    uint row  = get_global_id(0);\n"
 "    uint pair = get_global_id(1);\n"
 "    PairDesc pd = pdesc[pair];\n"
+"    __local uint  lx_u32[512];\n"
+"    __local float lxd[32];\n"
+"    __local int   lxs[32];\n"
+"    __global const uint  *xq_u = (__global const uint *)(xq_all + (ulong)pd.x_slot * 2048UL);\n"
+"    __global const float *xd   = xd_all   + (ulong)pd.x_slot * 32UL;\n"
+"    __global const int   *xs   = xsum_all + (ulong)pd.x_slot * 32UL;\n"
+"    for (uint i = lid; i < 512u; i += 64u) lx_u32[i] = xq_u[i];\n"
+"    if (lid < 32u) { lxd[lid] = xd[lid]; lxs[lid] = xs[lid]; }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
 "    if (row >= pd.inter_dim) return;\n"
 "    __global const uchar *ch = pick_chunk(pd.chunk_idx, c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11);\n"
-"    __global const char  *xq = xq_all   + (ulong)pd.x_slot * 2048UL;\n"
-"    __global const float *xd = xd_all   + (ulong)pd.x_slot * 32UL;\n"
-"    __global const int   *xs = xsum_all + (ulong)pd.x_slot * 32UL;\n"
-"    float g = tile32_dot_row(pd.gate_qt, ch + pd.gate_byte_off, 2048u, row, xq, xd, xs);\n"
-"    float u = tile32_dot_row(pd.up_qt,   ch + pd.up_byte_off,   2048u, row, xq, xd, xs);\n"
+"    float g = tile32_dot_row(pd.gate_qt, ch + pd.gate_byte_off, 2048u, row, lx_u32, lxd, lxs);\n"
+"    float u = tile32_dot_row(pd.up_qt,   ch + pd.up_byte_off,   2048u, row, lx_u32, lxd, lxs);\n"
 "    h_out[(ulong)pair * (ulong)inter_stride + row] = silu_f32(g) * u;\n"
 "}\n"
 "\n"
@@ -537,6 +570,7 @@ static const char k_t2_opencl_src[] =
 "    return z ^ (z >> 31);\n"
 "}\n"
 "\n"
+"Q4_CL_SG64\n"
 "__kernel void t2_fwht_quant_h(\n"
 "    __global const PairDesc *pdesc,\n"
 "    __global const float *h_in,\n"
@@ -577,16 +611,17 @@ static const char k_t2_opencl_src[] =
 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
 "    if (bs == 32u || bs == 64u || bs == 128u) {\n"
 "        float inv_sq = (bs == 64u) ? 0.125f : ((bs == 128u) ? 0.08838834764831845f : 0.1767766952966369f);\n"
+"        uint half_bs = bs >> 1;\n"
 "        for (uint off = 0u; off < inter; off += bs) {\n"
 "            if (use_s) {\n"
 "                for (uint i = lid; i < bs; i += 64u) sh[off + i] *= sgn[i];\n"
 "                barrier(CLK_LOCAL_MEM_FENCE);\n"
 "            }\n"
 "            for (uint h = 1u; h < bs; h <<= 1) {\n"
-"                uint half_bs = bs >> 1;\n"
+"                uint mask = h - 1u;\n"
 "                for (uint k = lid; k < half_bs; k += 64u) {\n"
-"                    uint blk_i = (k / h) * (h << 1);\n"
-"                    uint j = k % h;\n"
+"                    uint blk_i = (k & ~mask) << 1;\n"
+"                    uint j = k & mask;\n"
 "                    float u = sh[off + blk_i + j];\n"
 "                    float v = sh[off + blk_i + j + h];\n"
 "                    sh[off + blk_i + j]     = u + v;\n"
@@ -620,6 +655,7 @@ static const char k_t2_opencl_src[] =
 "    }\n"
 "}\n"
 "\n"
+"Q4_CL_SG64\n"
 "__kernel void t2_down_weighted(\n"
 "    __global const uchar *c0, __global const uchar *c1, __global const uchar *c2, __global const uchar *c3,\n"
 "    __global const uchar *c4, __global const uchar *c5, __global const uchar *c6, __global const uchar *c7,\n"
@@ -627,18 +663,111 @@ static const char k_t2_opencl_src[] =
 "    __global const PairDesc *pdesc,\n"
 "    __global const char *hq_all, __global const float *hd_all, __global const int *hsum_all,\n"
 "    __global float *y_pair, uint inter_stride) {\n"
+"    uint lid  = get_local_id(0);\n"
 "    uint row  = get_global_id(0);\n"
 "    uint pair = get_global_id(1);\n"
-"    if (row >= 2048u) return;\n"
 "    PairDesc pd = pdesc[pair];\n"
+"    uint inter = pd.inter_dim;\n"
+"    uint ng = inter >> 6;\n"
 "    uint ng_stride = inter_stride >> 6;\n"
+"    __local uint  lhq_u32[256];\n"
+"    __local float lhd[16];\n"
+"    __local int   lhs[16];\n"
+"    __global const uint  *hq_u = (__global const uint *)(hq_all + (ulong)pair * (ulong)inter_stride);\n"
+"    __global const float *hd   = hd_all   + (ulong)pair * (ulong)ng_stride;\n"
+"    __global const int   *hs   = hsum_all + (ulong)pair * (ulong)ng_stride;\n"
+"    uint n_u32 = inter >> 2;\n"
+"    for (uint i = lid; i < n_u32; i += 64u) lhq_u32[i] = hq_u[i];\n"
+"    if (lid < ng) { lhd[lid] = hd[lid]; lhs[lid] = hs[lid]; }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (row >= 2048u) return;\n"
 "    __global const uchar *ch = pick_chunk(pd.chunk_idx, c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11);\n"
-"    __global const char  *hq = hq_all   + (ulong)pair * (ulong)inter_stride;\n"
-"    __global const float *hd = hd_all   + (ulong)pair * (ulong)ng_stride;\n"
-"    __global const int   *hs = hsum_all + (ulong)pair * (ulong)ng_stride;\n"
-"    float y = tile32_dot_row(pd.down_qt, ch + pd.down_byte_off, pd.inter_dim, row, hq, hd, hs);\n"
+"    float y = tile32_dot_row(pd.down_qt, ch + pd.down_byte_off, inter, row, lhq_u32, lhd, lhs);\n"
 "    y_pair[(ulong)pair * 2048UL + row] = y * pd.router_w;\n"
 "}\n";
+
+const char *q4_tier2_gpu_kernel_source(void) {
+    return k_t2_opencl_src;
+}
+
+/* Clean-room big.LITTLE fast-core selector (prevents little-core OpenCL submission stalls):
+ * selects cores with 3 * cap >= 2 * max_cap when the SoC is heterogeneous (0 if homogeneous). */
+uint64_t q4_tier2_gpu_select_fast_cores_mask(const uint32_t *caps, uint32_t n_cpus) {
+    if (!caps || n_cpus <= 1u) return 0ULL;
+    if (n_cpus > 64u) n_cpus = 64u;
+    uint32_t max_cap = 0u;
+    for (uint32_t i = 0u; i < n_cpus; i++) {
+        if (caps[i] > max_cap) max_cap = caps[i];
+    }
+    if (max_cap == 0u) return 0ULL;
+    uint64_t mask = 0ULL;
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < n_cpus; i++) {
+        if (3ULL * (uint64_t)caps[i] >= 2ULL * (uint64_t)max_cap) {
+            mask |= (1ULL << i);
+            count++;
+        }
+    }
+    return (count > 0u && count < n_cpus) ? mask : 0ULL;
+}
+
+#ifdef __linux__
+typedef struct qcl_affinity_guard {
+    cpu_set_t prev;
+    bool      active;
+} qcl_affinity_guard_t;
+
+static uint64_t gpu_cached_fast_cores_mask(void) {
+    static _Atomic int      inited = 0;
+    static _Atomic uint64_t cached = 0ULL;
+    if (atomic_load_explicit(&inited, memory_order_acquire)) {
+        return atomic_load_explicit(&cached, memory_order_relaxed);
+    }
+    const char *env = getenv("Q4_OPENCL_PIN_DRIVER_CORES");
+    uint64_t mask = 0ULL;
+    if (!env || atoi(env) != 0) {
+        uint32_t caps[64];
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < 64u; i++) {
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpu_capacity", i);
+            FILE *f = fopen(path, "r");
+            if (!f) break;
+            unsigned long v = 0ul;
+            int ok = (fscanf(f, "%lu", &v) == 1 && v > 0ul);
+            fclose(f);
+            if (!ok) break;
+            caps[n++] = (uint32_t)v;
+        }
+        mask = q4_tier2_gpu_select_fast_cores_mask(caps, n);
+    }
+    atomic_store_explicit(&cached, mask, memory_order_relaxed);
+    atomic_store_explicit(&inited, 1, memory_order_release);
+    return mask;
+}
+
+static void gpu_pin_fast_cores_begin(qcl_affinity_guard_t *gd) {
+    gd->active = false;
+    uint64_t mask = gpu_cached_fast_cores_mask();
+    if (mask == 0ULL) return;
+    if (sched_getaffinity(0, sizeof(gd->prev), &gd->prev) != 0) return;
+    cpu_set_t target;
+    CPU_ZERO(&target);
+    for (int i = 0; i < 64 && i < CPU_SETSIZE; i++) {
+        if (((mask >> i) & 1ULL) && CPU_ISSET(i, &gd->prev)) CPU_SET(i, &target);
+    }
+    if (CPU_COUNT(&target) == 0 || CPU_EQUAL(&target, &gd->prev)) return;
+    if (sched_setaffinity(0, sizeof(target), &target) == 0) gd->active = true;
+}
+
+static void gpu_pin_fast_cores_end(const qcl_affinity_guard_t *gd) {
+    if (gd && gd->active) (void)sched_setaffinity(0, sizeof(gd->prev), &gd->prev);
+}
+#else
+typedef struct qcl_affinity_guard { int unused; } qcl_affinity_guard_t;
+static inline void gpu_pin_fast_cores_begin(qcl_affinity_guard_t *gd) { (void)gd; }
+static inline void gpu_pin_fast_cores_end(const qcl_affinity_guard_t *gd) { (void)gd; }
+#endif
 
 /* ---- Host-side tiny helpers (matching tier2_neon.c exactly) ---- */
 static inline float gpu_exp2_neg_bias(int8_t bias) {
@@ -942,15 +1071,29 @@ q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_
     }
     size_t ext_sz = 0u;
     bool has_rec_ext = false;
+    bool has_dp4a_ext = false;
+    bool has_qcom_sg_ext = false;
     if (g->GetDeviceInfo(dev, QCL_DEVICE_EXTENSIONS, 0u, NULL, &ext_sz) == QCL_SUCCESS && ext_sz > 0u && ext_sz < 65536u) {
         char *exts = (char *)calloc(1, ext_sz + 1u);
         if (exts) {
-            if (g->GetDeviceInfo(dev, QCL_DEVICE_EXTENSIONS, ext_sz, exts, NULL) == QCL_SUCCESS &&
-                strstr(exts, "cl_qcom_recordable_queues") != NULL) {
-                qcl_uint max_rec = 0u;
-                if (g->GetDeviceInfo(dev, QCL_DEVICE_RECORDABLE_MAX_QCOM, sizeof(max_rec), &max_rec, NULL) == QCL_SUCCESS &&
-                    max_rec >= 3u) {
-                    has_rec_ext = true;
+            if (g->GetDeviceInfo(dev, QCL_DEVICE_EXTENSIONS, ext_sz, exts, NULL) == QCL_SUCCESS) {
+                if (strstr(exts, "cl_qcom_recordable_queues") != NULL) {
+                    qcl_uint max_rec = 0u;
+                    if (g->GetDeviceInfo(dev, QCL_DEVICE_RECORDABLE_MAX_QCOM, sizeof(max_rec), &max_rec, NULL) == QCL_SUCCESS &&
+                        max_rec >= 3u) {
+                        has_rec_ext = true;
+                    }
+                }
+                if (strstr(exts, "cl_khr_integer_dot_product") != NULL) {
+                    qcl_bitfield dp_caps = 0ULL;
+                    if (g->GetDeviceInfo(dev, QCL_DEVICE_INTEGER_DOT_PRODUCT_CAPABILITIES_KHR,
+                                         sizeof(dp_caps), &dp_caps, NULL) == QCL_SUCCESS &&
+                        (dp_caps & QCL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_PACKED) != 0ULL) {
+                        has_dp4a_ext = true;
+                    }
+                }
+                if (strstr(exts, "cl_qcom_reqd_sub_group_size") != NULL) {
+                    has_qcom_sg_ext = true;
                 }
             }
             free(exts);
@@ -958,10 +1101,12 @@ q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_
     }
 
     qcl_int err = QCL_SUCCESS;
+    qcl_affinity_guard_t ctx_aff;
+    gpu_pin_fast_cores_begin(&ctx_aff);
     g->ctx = g->CreateContext(NULL, 1u, &dev, NULL, NULL, &err);
-    if (!g->ctx || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
+    if (!g->ctx || err != QCL_SUCCESS) { gpu_pin_fast_cores_end(&ctx_aff); q4_tier2_gpu_destroy(g); return NULL; }
     g->queue = g->CreateCommandQueue(g->ctx, dev, 0ULL, &err);
-    if (!g->queue || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
+    if (!g->queue || err != QCL_SUCCESS) { gpu_pin_fast_cores_end(&ctx_aff); q4_tier2_gpu_destroy(g); return NULL; }
 
     if (has_rec_ext) {
         pfn_clGetExtensionFunctionAddressForPlatform get_ext = NULL;
@@ -986,15 +1131,16 @@ q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_
             }
         }
     }
+    gpu_pin_fast_cores_end(&ctx_aff);
 
     const char *src_ptr = k_t2_opencl_src;
     size_t src_len = sizeof(k_t2_opencl_src) - 1u;
     g->prog = g->CreateProgramWithSource(g->ctx, 1u, &src_ptr, &src_len, &err);
     if (!g->prog || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
 
-    char opts[512];
-    snprintf(opts, sizeof(opts),
-             "-cl-std=CL1.2 -DQT_Q8=%uu -DQT_W6=%uu -DQT_W4=%uu -DQT_W3=%uu -DQT_W2=%uu "
+    char base_defs[512];
+    snprintf(base_defs, sizeof(base_defs),
+             "-DQT_Q8=%uu -DQT_W6=%uu -DQT_W4=%uu -DQT_W3=%uu -DQT_W2=%uu "
              "-DQT_FNTI8_4=%uu -DQT_FNTI8_8=%uu "
              "-DEF_FWHT_SIGNS=%uu -DEF_FWHT_RS=%uu -DFWHT_SEED_CANON=%uu "
              "-DFWHT_SIGN_LO_V=0x%llxUL -DFWHT_SIGN_HI_V=0x%llxUL",
@@ -1006,7 +1152,42 @@ q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_
              (unsigned)Q4_FWHT_SEED_CANONICAL,
              (unsigned long long)Q4_FWHT_SIGN_LO,
              (unsigned long long)Q4_FWHT_SIGN_HI);
-    err = g->BuildProgram(g->prog, 1u, &dev, opts, NULL, NULL);
+
+    /* 2-stage extension build fallback: (CL3.0+DP4A+SG64) -> (CL1.2+SG64) -> (CL1.2) */
+    char opts[640];
+    bool built_dp4a = false;
+    bool built_sg64 = false;
+    err = -1;
+    if (has_dp4a_ext) {
+        snprintf(opts, sizeof(opts), "-cl-std=CL3.0 -DQ4_CL_DP4A=1 %s %s",
+                 has_qcom_sg_ext ? "-DQ4_CL_QCOM_SG=1" : "", base_defs);
+        err = g->BuildProgram(g->prog, 1u, &dev, opts, NULL, NULL);
+        if (err == QCL_SUCCESS) {
+            built_dp4a = true;
+            built_sg64 = has_qcom_sg_ext;
+        }
+    }
+    if (err != QCL_SUCCESS && has_qcom_sg_ext) {
+        if (has_dp4a_ext) {
+            (void)g->ReleaseProgram(g->prog);
+            g->prog = g->CreateProgramWithSource(g->ctx, 1u, &src_ptr, &src_len, &err);
+            if (!g->prog || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
+        }
+        snprintf(opts, sizeof(opts), "-cl-std=CL1.2 -DQ4_CL_QCOM_SG=1 %s", base_defs);
+        err = g->BuildProgram(g->prog, 1u, &dev, opts, NULL, NULL);
+        if (err == QCL_SUCCESS) {
+            built_sg64 = true;
+        }
+    }
+    if (err != QCL_SUCCESS) {
+        if (has_dp4a_ext || has_qcom_sg_ext) {
+            (void)g->ReleaseProgram(g->prog);
+            g->prog = g->CreateProgramWithSource(g->ctx, 1u, &src_ptr, &src_len, &err);
+            if (!g->prog || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
+        }
+        snprintf(opts, sizeof(opts), "-cl-std=CL1.2 %s", base_defs);
+        err = g->BuildProgram(g->prog, 1u, &dev, opts, NULL, NULL);
+    }
     if (err != QCL_SUCCESS) {
         if (verbose) {
             size_t lsz = 0;
@@ -1033,9 +1214,11 @@ q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_
     if (!g->dummy_chunk || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
 
     if (verbose) {
-        fprintf(stderr, "[q4-npu] tier2_gpu: initialized OpenCL device '%s' (inter=%u, recordable_q=%s)\n",
+        fprintf(stderr, "[q4-npu] tier2_gpu: initialized OpenCL device '%s' (inter=%u, recordable_q=%s, dp4a=%s, sg64=%s)\n",
                 g->dev_name[0] ? g->dev_name : "unknown-gpu", g->inter_dim,
-                g->rec_enabled ? "yes" : "no");
+                g->rec_enabled ? "yes" : "no",
+                built_dp4a ? "yes" : "no",
+                built_sg64 ? "yes" : "no");
     }
     return g;
 }
@@ -1242,12 +1425,15 @@ int q4_tier2_gpu_submit_async(q4_tier2_gpu_t *g,
         if (any_tok) bytes += ed->total_bytes;
     }
 
-    /* 2. Non-blocking upload + batched 3-stage pipeline + single clFlush() */
+    /* 2. Non-blocking upload + batched 3-stage pipeline + single clFlush() on fast CPU cores */
+    qcl_affinity_guard_t sub_aff;
+    gpu_pin_fast_cores_begin(&sub_aff);
     const uint32_t istr = g->inter_dim;
     if (g->EnqueueWriteBuffer(g->queue, g->d_pdesc, QCL_FALSE, 0, (size_t)pi * sizeof(qcl_pair_desc_t), g->h_pdesc, 0, NULL, NULL) != QCL_SUCCESS ||
         g->EnqueueWriteBuffer(g->queue, g->d_xq,    QCL_FALSE, 0, (size_t)n_xs * Q4_GPU_DIM, g->h_xq, 0, NULL, NULL) != QCL_SUCCESS ||
         g->EnqueueWriteBuffer(g->queue, g->d_xd,    QCL_FALSE, 0, (size_t)n_xs * 32u * sizeof(float), g->h_xd, 0, NULL, NULL) != QCL_SUCCESS ||
         g->EnqueueWriteBuffer(g->queue, g->d_xsum,  QCL_FALSE, 0, (size_t)n_xs * 32u * sizeof(int32_t), g->h_xsum, 0, NULL, NULL) != QCL_SUCCESS) {
+        gpu_pin_fast_cores_end(&sub_aff);
         goto fail;
     }
 
@@ -1302,6 +1488,7 @@ int q4_tier2_gpu_submit_async(q4_tier2_gpu_t *g,
                                         0u, NULL, NULL) == QCL_SUCCESS) {
                 atomic_fetch_add_explicit(&g->stat_rec_replays, 1ULL, memory_order_relaxed);
                 (void)g->Flush(g->queue);
+                gpu_pin_fast_cores_end(&sub_aff);
                 g->inflight_pairs   = pi;
                 g->inflight_experts = n_jobs;
                 g->inflight_bytes   = bytes;
@@ -1322,11 +1509,13 @@ int q4_tier2_gpu_submit_async(q4_tier2_gpu_t *g,
         g->SetKernelArg(g->k_gate_up, 15, sizeof(qcl_mem), &g->d_xsum)  != QCL_SUCCESS ||
         g->SetKernelArg(g->k_gate_up, 16, sizeof(qcl_mem), &g->d_h)     != QCL_SUCCESS ||
         g->SetKernelArg(g->k_gate_up, 17, sizeof(uint32_t), &istr)      != QCL_SUCCESS) {
+        gpu_pin_fast_cores_end(&sub_aff);
         goto fail;
     }
     const size_t g1[2] = { (size_t)istr, (size_t)pi };
     const size_t l1[2] = { 64u, 1u };
     if (g->EnqueueNDRangeKernel(g->queue, g->k_gate_up, 2u, NULL, g1, l1, 0, NULL, NULL) != QCL_SUCCESS) {
+        gpu_pin_fast_cores_end(&sub_aff);
         goto fail;
     }
 
@@ -1336,11 +1525,13 @@ int q4_tier2_gpu_submit_async(q4_tier2_gpu_t *g,
         g->SetKernelArg(g->k_fwht_quant_h, 3, sizeof(qcl_mem), &g->d_hd)    != QCL_SUCCESS ||
         g->SetKernelArg(g->k_fwht_quant_h, 4, sizeof(qcl_mem), &g->d_hsum)  != QCL_SUCCESS ||
         g->SetKernelArg(g->k_fwht_quant_h, 5, sizeof(uint32_t), &istr)      != QCL_SUCCESS) {
+        gpu_pin_fast_cores_end(&sub_aff);
         goto fail;
     }
     const size_t g2[2] = { 64u, (size_t)pi };
     const size_t l2[2] = { 64u, 1u };
     if (g->EnqueueNDRangeKernel(g->queue, g->k_fwht_quant_h, 2u, NULL, g2, l2, 0, NULL, NULL) != QCL_SUCCESS) {
+        gpu_pin_fast_cores_end(&sub_aff);
         goto fail;
     }
 
@@ -1351,14 +1542,17 @@ int q4_tier2_gpu_submit_async(q4_tier2_gpu_t *g,
         g->SetKernelArg(g->k_down, 15, sizeof(qcl_mem), &g->d_hsum)  != QCL_SUCCESS ||
         g->SetKernelArg(g->k_down, 16, sizeof(qcl_mem), &g->d_ypair) != QCL_SUCCESS ||
         g->SetKernelArg(g->k_down, 17, sizeof(uint32_t), &istr)      != QCL_SUCCESS) {
+        gpu_pin_fast_cores_end(&sub_aff);
         goto fail;
     }
     const size_t g3[2] = { (size_t)Q4_GPU_DIM, (size_t)pi };
     const size_t l3[2] = { 64u, 1u };
     if (g->EnqueueNDRangeKernel(g->queue, g->k_down, 2u, NULL, g3, l3, 0, NULL, NULL) != QCL_SUCCESS) {
+        gpu_pin_fast_cores_end(&sub_aff);
         goto fail;
     }
     (void)g->Flush(g->queue);
+    gpu_pin_fast_cores_end(&sub_aff);
 
     g->inflight_pairs   = pi;
     g->inflight_experts = n_jobs;

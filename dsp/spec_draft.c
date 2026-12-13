@@ -146,7 +146,7 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
     int rc = q4_qsa_layer_forward(ctx, L, ctx->buf_mixed, 1u, pos, pos_3d_1tok,
                                   inner_flags, ctx->buf_out, NULL);
     if (rc != Q4_OK) { free(r_m); return rc; }
-    q4_hc_write(r_m, ctx->buf_out, inj, 1u);
+    q4_hc_write(r_m, ctx->buf_out, inj, 1u, use_ref);
 
     q4_hc_read(ctx, r_m, 1u,
                &ctx->layer_t[L][Q4_TID_HC_FFN_NORM],
@@ -158,7 +158,7 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
 
     rc = q4_moe_layer_forward(ctx, L, ctx->buf_mixed, 1u, inner_flags, ctx->buf_out, NULL);
     if (rc != Q4_OK) { free(r_m); return rc; }
-    q4_hc_write(r_m, ctx->buf_out, inj, 1u);
+    q4_hc_write(r_m, ctx->buf_out, inj, 1u, use_ref);
 
     memcpy(ctx->buf_r_mtp, r_m, 8192u * sizeof(float));
     if (R_out) memcpy(R_out, r_m, 8192u * sizeof(float));
@@ -422,15 +422,24 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                 h_ctx, n_toks, step_flags);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
 
+        float df_ic[64] __attribute__((aligned(128)));
+        float df_is[64] __attribute__((aligned(128)));
         for (uint32_t r = 0u; r < n_toks; r++) {
             uint32_t pos  = positions[r];
             uint32_t slot = pos % Q4_DF_RING_SIZE;
+            float *krow = kc + (size_t)r * 256u;
+            q4_rope_neox_sincos_f32(Q4_DF_ROTARY_DIM, ctx->df_inv_freq,
+                                    (int32_t)pos, (int32_t)pos, (int32_t)pos, 0,
+                                    df_ic, df_is, use_r);
             for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
-                float *kr = kc + (size_t)r * 256u + kh * 128u;
-                const float *vr = vc + (size_t)r * 256u + kh * 128u;
+                float *kr = krow + kh * 128u;
                 q4_rms_norm_f32(kr, kr, knw, 128u, eps, p1, use_r);
-                q4_rope_neox_f32(kr, Q4_DF_ROTARY_DIM, ctx->df_inv_freq,
-                                 (int32_t)pos, (int32_t)pos, (int32_t)pos, 0);
+            }
+            q4_rope_neox_apply_f32(krow, Q4_DF_HEADS_KV, 128u, Q4_DF_ROTARY_DIM,
+                                   df_ic, df_is, use_r);
+            for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
+                const float *kr = krow + kh * 128u;
+                const float *vr = vc + (size_t)r * 256u + kh * 128u;
                 uint16_t *kd = df_ring_ptr(ctx->state, l, 0u, slot, kh);
                 uint16_t *vd = df_ring_ptr(ctx->state, l, 1u, slot, kh);
                 for (uint32_t d = 0u; d < 128u; d++) {
@@ -465,16 +474,8 @@ static void df_conv2_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float *rb = j->res ? (j->res + (size_t)b * 2048u) : NULL;
         const float *x0 = j->X + (size_t)b * 2048u;
         const float *x1 = (b >= 1u) ? (j->X + (size_t)(b - 1u) * 2048u) : NULL;
-        const float *b0 = j->base_w;
-        const float *b1 = j->base_w + 2048u;
-        const float *d0 = db;
-        const float *d1 = db + 128u;
-        for (uint32_t c = 0u; c < 2048u; c++) {
-            uint32_t g = c >> 4;
-            float acc = (b0[c] + d0[g]) * x0[c];
-            if (x1) acc += (b1[c] + d1[g]) * x1[c];
-            ob[c] = rb ? (rb[c] + acc) : acc;
-        }
+        const float *const ptrs[5] = { x0, x1, j->base_w, j->base_w + 2048u, rb };
+        q4_hvx_df_conv2_f32_v81(ob, ptrs, db, db + 128u);
     }
 }
 
@@ -486,11 +487,26 @@ typedef struct {
 
 static void df_silu_mul_worker(void *arg, uint32_t wid, uint32_t nw) {
     const df_silu_job_t *j = (const df_silu_job_t *)arg;
-    const uint32_t chunk = (j->n_elems + nw - 1u) / nw;
+    const uint32_t chunk = (((j->n_elems + nw - 1u) / nw) + 31u) & ~31u;
     const uint32_t i0 = wid * chunk;
     if (i0 >= j->n_elems) return;
     const uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
+#ifdef __hexagon__
+    uint32_t ia = (i0 + 31u) & ~31u;
+    if (ia > i1) ia = i1;
+    uint32_t ib = i1 & ~31u;
+    if (ib < ia) ib = ia;
+    for (uint32_t i = i0; i < ia; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
+    if (ib > ia && ((uintptr_t)(j->mg + ia) & 127u) == 0u &&
+        ((uintptr_t)(j->mu + ia) & 127u) == 0u) {
+        q4_hvx_silu_mul_f32_v81(j->mg + ia, j->mu + ia, ib - ia);
+    } else {
+        for (uint32_t i = ia; i < ib; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
+    }
+    for (uint32_t i = ib; i < i1; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
+#else
     for (uint32_t i = i0; i < i1; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
+#endif
 }
 
 typedef struct {
@@ -510,14 +526,14 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
     const df_swa_job_t *j = (const df_swa_job_t *)arg;
     const uint32_t n_units = j->B * Q4_DF_HEADS_KV; /* 8 * 2 = 16 */
     float acc[8][128] __attribute__((aligned(128)));
-    float vf[128]     __attribute__((aligned(128)));
+    float mm_vec[32]  __attribute__((aligned(128)));
+    float ls_vec[32]  __attribute__((aligned(128)));
     for (uint32_t u = wid; u < n_units; u += nw) {
         const uint32_t b  = u >> 1;
         const uint32_t kh = u & 1u;
         int64_t min_j = j->s + (int64_t)b - j->win + 1;
         if (min_j < j->j_lo) min_j = j->j_lo;
-        float m_max[8], l_sum[8];
-        for (uint32_t g = 0u; g < 8u; g++) { m_max[g] = -FLT_MAX; l_sum[g] = 0.0f; }
+        for (uint32_t g = 0u; g < 32u; g++) { mm_vec[g] = -FLT_MAX; ls_vec[g] = 0.0f; }
         memset(acc, 0, sizeof(acc));
         const float *qb = j->q_blk + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
 
@@ -531,53 +547,17 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
             const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
             const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
-            const int kp_al = (((uintptr_t)kp & 127u) == 0u);
-            #pragma clang loop unroll(disable) vectorize(disable)
-            for (uint32_t d = 0u; d < 128u; d++) vf[d] = q4_f16_to_f32_bits(vp[d]);
-            for (uint32_t g = 0u; g < 8u; g++) {
-                const float *qh = qb + (size_t)g * 128u;
-                float dot;
-                if (kp_al) {
-                    dot = q4_hvx_dot_f16_f32_v81(kp, qh, 128u);
-                } else {
-                    dot = 0.0f;
-                    #pragma clang loop unroll(disable) vectorize(disable)
-                    for (uint32_t d = 0u; d < 128u; d++) dot += qh[d] * q4_f16_to_f32_bits(kp[d]);
-                }
-                float sc = dot * j->scale;
-                if (sc > m_max[g]) {
-                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
-                    l_sum[g] = l_sum[g] * ep + 1.0f;
-                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vf, ep, 1.0f, 128u);
-                    m_max[g] = sc;
-                } else {
-                    float p = expf(sc - m_max[g]);
-                    l_sum[g] += p;
-                    q4_hvx_vec_axpy_f32_v81(acc[g], vf, p, 128u);
-                }
-            }
+            q4_hvx_gqa8_step_d128_f16kv_v81(qb, kp, vp, j->scale, &acc[0][0], mm_vec, ls_vec);
         }
         for (uint32_t bk = 0u; bk < j->B; bk++) {
             const float *kp = j->k_blk + (size_t)bk * 256u + kh * 128u;
             const float *vp = j->v_blk + (size_t)bk * 256u + kh * 128u;
-            for (uint32_t g = 0u; g < 8u; g++) {
-                const float *qh = qb + (size_t)g * 128u;
-                float sc = q4_hvx_dot_f32_f32_v81(qh, kp, 128u) * j->scale;
-                if (sc > m_max[g]) {
-                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
-                    l_sum[g] = l_sum[g] * ep + 1.0f;
-                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vp, ep, 1.0f, 128u);
-                    m_max[g] = sc;
-                } else {
-                    float p = expf(sc - m_max[g]);
-                    l_sum[g] += p;
-                    q4_hvx_vec_axpy_f32_v81(acc[g], vp, p, 128u);
-                }
-            }
+            q4_hvx_gqa8_step_d128_f32_v81(qb, kp, vp, j->scale, &acc[0][0], mm_vec, ls_vec);
         }
         float *ab = j->ao + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
         for (uint32_t g = 0u; g < 8u; g++) {
-            float inv_l = (l_sum[g] > 0.0f) ? (1.0f / l_sum[g]) : 0.0f;
+            float ls = ls_vec[g];
+            float inv_l = (ls > 0.0f && isfinite(ls)) ? (1.0f / ls) : 0.0f;
             q4_hvx_vec_scale_f32_v81(acc[g], inv_l, 128u);
             memcpy(ab + (size_t)g * 128u, acc[g], 128u * sizeof(float));
         }
@@ -659,9 +639,13 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_BASE), base_w, 8192u);
 #ifdef __hexagon__
-        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+        if (!use_r) {
             df_conv2_job_t cj = { xn, dyn, base_w, NULL, xc, 0u, B };
-            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            if (q4_session_n_workers(ctx->sess) > 1u) {
+                q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            } else {
+                df_conv2_worker(&cj, 0u, 1u);
+            }
         } else
 #endif
         {
@@ -677,17 +661,25 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_Q_NORM), qnw, 128u);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
 
-        for (uint32_t b = 0u; b < B; b++) {
-            int32_t bp = (int32_t)(anchor_pos + b);
-            for (uint32_t h = 0u; h < Q4_DF_HEADS_Q; h++) {
-                float *qh = q_blk + (size_t)b * 2048u + h * 128u;
-                q4_rms_norm_f32(qh, qh, qnw, 128u, eps, p1, use_r);
-                q4_rope_neox_f32(qh, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
-            }
-            for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
-                float *khp = k_blk + (size_t)b * 256u + kh * 128u;
-                q4_rms_norm_f32(khp, khp, knw, 128u, eps, p1, use_r);
-                q4_rope_neox_f32(khp, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
+        {
+            float df_c[64] __attribute__((aligned(128)));
+            float df_s[64] __attribute__((aligned(128)));
+            for (uint32_t b = 0u; b < B; b++) {
+                int32_t bp = (int32_t)(anchor_pos + b);
+                q4_rope_neox_sincos_f32(Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0,
+                                        df_c, df_s, use_r);
+                float *qb = q_blk + (size_t)b * 2048u;
+                for (uint32_t h = 0u; h < Q4_DF_HEADS_Q; h++) {
+                    float *qh = qb + h * 128u;
+                    q4_rms_norm_f32(qh, qh, qnw, 128u, eps, p1, use_r);
+                }
+                q4_rope_neox_apply_f32(qb, Q4_DF_HEADS_Q, 128u, Q4_DF_ROTARY_DIM, df_c, df_s, use_r);
+                float *kb = k_blk + (size_t)b * 256u;
+                for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
+                    float *khp = kb + kh * 128u;
+                    q4_rms_norm_f32(khp, khp, knw, 128u, eps, p1, use_r);
+                }
+                q4_rope_neox_apply_f32(kb, Q4_DF_HEADS_KV, 128u, Q4_DF_ROTARY_DIM, df_c, df_s, use_r);
             }
         }
 
@@ -759,9 +751,13 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         /* 5. o_proj + attention_conv finish (residual add into H!) */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_O_PROJ), ao, B, 0u, 2048u, step_flags, o_proj, 2048u);
 #ifdef __hexagon__
-        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+        if (!use_r) {
             df_conv2_job_t cj = { o_proj, dyn, base_w + 4096u, H, H, 256u, B };
-            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            if (q4_session_n_workers(ctx->sess) > 1u) {
+                q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            } else {
+                df_conv2_worker(&cj, 0u, 1u);
+            }
         } else
 #endif
         {
@@ -776,9 +772,13 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_MLP_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_MLP_CONV_BASE), base_w, 8192u);
 #ifdef __hexagon__
-        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+        if (!use_r) {
             df_conv2_job_t cj = { xn, dyn, base_w, NULL, xc, 0u, B };
-            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            if (q4_session_n_workers(ctx->sess) > 1u) {
+                q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            } else {
+                df_conv2_worker(&cj, 0u, 1u);
+            }
         } else
 #endif
         {
@@ -794,6 +794,9 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
             df_silu_job_t sj = { mg, mu, B * inter };
             q4_pool_dispatch(ctx->sess, df_silu_mul_worker, &sj);
+        } else if (!use_r && ((B * inter) & 31u) == 0u &&
+                   ((uintptr_t)mg & 127u) == 0u && ((uintptr_t)mu & 127u) == 0u) {
+            q4_hvx_silu_mul_f32_v81(mg, mu, B * inter);
         } else
 #endif
         {
@@ -801,9 +804,13 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         }
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_DOWN_PROJ), mg, B, 0u, 2048u, step_flags, o_proj, 2048u);
 #ifdef __hexagon__
-        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+        if (!use_r) {
             df_conv2_job_t cj = { o_proj, dyn, base_w + 4096u, H, H, 256u, B };
-            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            if (q4_session_n_workers(ctx->sess) > 1u) {
+                q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+            } else {
+                df_conv2_worker(&cj, 0u, 1u);
+            }
         } else
 #endif
         {

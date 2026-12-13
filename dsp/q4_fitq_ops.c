@@ -24,6 +24,11 @@
 #include <hexagon_protos.h>
 extern void *memalign(size_t alignment, size_t size);
 extern void q4_hvx_fwht64_f32_v81(float *x, uint32_t n_blocks);
+extern void q4_hvx_fwht128_presign_asm_v81(float *x, const uint8_t *in_signs, uint32_t n_blocks);
+extern void q4_hvx_fwht128_postsign_asm_v81(float *x, const uint8_t *out_signs, uint32_t n_blocks);
+extern void q4_hvx_fwht512_presign_asm_v81(float *x, const uint8_t *in_signs, uint32_t n_blocks);
+extern void q4_hvx_quant_vec_i8_sum_asm_v81(const float *x, uint32_t K, int8_t *q_out,
+                                            float *scale_out, int32_t *sum_a_out);
 #endif
 
 typedef void (*q4_fitq_work_fn_t)(void *arg, uint32_t worker_id, uint32_t n_workers);
@@ -147,26 +152,26 @@ static const uint32_t k_fitq_bitmask_32[32] __attribute__((aligned(128))) = {
     1u << 24, 1u << 25, 1u << 26, 1u << 27, 1u << 28, 1u << 29, 1u << 30, 1u << 31
 };
 
-static inline HVX_Vector fq_f2v(float f) {
+static inline __attribute__((unused)) HVX_Vector fq_f2v(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
     return Q6_V_vsplat_R((int32_t)u);
 }
 
-static inline HVX_Vector fq_add(HVX_Vector a, HVX_Vector b) {
+static inline __attribute__((unused)) HVX_Vector fq_add(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
 }
 
-static inline HVX_Vector fq_sub(HVX_Vector a, HVX_Vector b) {
+static inline __attribute__((unused)) HVX_Vector fq_sub(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, b));
 }
 
-static inline HVX_Vector fq_mul(HVX_Vector a, HVX_Vector b) {
+static inline __attribute__((unused)) HVX_Vector fq_mul(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
 }
 
 /* Exact 0-ULP full-range int32 -> IEEE-754 sf (safe across all [-2^31, 2^31-1]). */
-static inline HVX_Vector fq_i32_to_sf(HVX_Vector x) {
+static inline __attribute__((unused)) HVX_Vector fq_i32_to_sf(HVX_Vector x) {
     const HVX_Vector vm16    = Q6_V_vsplat_R(0x0000FFFF);
     const HVX_Vector vs15    = Q6_V_vsplat_R(0x00008000);
     const HVX_Vector vexp_lo = Q6_V_vsplat_R(0x4B000000); /* 2^23, ULP=1 */
@@ -180,7 +185,7 @@ static inline HVX_Vector fq_i32_to_sf(HVX_Vector x) {
 }
 
 /* Exact non-FTZ IEEE-754 binary16 (in low 16 bits of each u32 lane) -> sf (NG-ISA-11b). */
-static inline HVX_Vector fq_f16u32_to_sf(HVX_Vector vh) {
+static inline __attribute__((unused)) HVX_Vector fq_f16u32_to_sf(HVX_Vector vh) {
     const HVX_Vector vsmask  = Q6_V_vsplat_R(0x00008000);
     const HVX_Vector vemmask = Q6_V_vsplat_R(0x00007FFF);
     const HVX_Vector vmin_n  = Q6_V_vsplat_R(0x00000400);
@@ -194,7 +199,7 @@ static inline HVX_Vector fq_f16u32_to_sf(HVX_Vector vh) {
     return Q6_V_vor_VV(Q6_V_vmux_QVV(q_sub, sub, norm), sign);
 }
 
-static inline void fq_apply_signs_hvx(HVX_Vector *vecs, const uint8_t *bits, uint32_t n_vecs) {
+static __attribute__((noinline)) void fq_apply_signs_hvx(HVX_Vector *vecs, const uint8_t *bits, uint32_t n_vecs) {
     if (!bits) return;
     const HVX_Vector vbm   = *(const HVX_Vector *)k_fitq_bitmask_32;
     const HVX_Vector vsign = Q6_V_vsplat_R((int32_t)0x80000000u);
@@ -226,47 +231,7 @@ void q4_hvx_fitq_epilogue_512_v81(const int32_t *acc_swz,
 
 #ifdef __hexagon__
     if ((((uintptr_t)acc_swz | (uintptr_t)y_out) & 127u) == 0u) {
-        const HVX_Vector *in = (const HVX_Vector *)acc_swz;
-        HVX_Vector *out = (HVX_Vector *)y_out;
-        const HVX_Vector vbq = Q6_V_vsplat_R(bias_q);
-        const HVX_Vector vbr = fq_f2v(bias_r);
-        const HVX_Vector vsm = fq_f2v(scale_mul);
-
-        HVX_Vector a[16], b[16];
-        /* Stage 0: subtract bias_q in exact int32 & interleave 4B (r0) */
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_Vector v0 = Q6_Vw_vsub_VwVw(in[2u * i],      vbq);
-            HVX_Vector v1 = Q6_Vw_vsub_VwVw(in[2u * i + 1u], vbq);
-            HVX_VectorPair p = Q6_W_vshuff_VVR(v1, v0, -4);
-            a[i]      = Q6_V_lo_W(p);
-            a[8u + i] = Q6_V_hi_W(p);
-        }
-        /* Stage 1: interleave 8B (r1) */
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_VectorPair p = Q6_W_vshuff_VVR(a[2u * i + 1u], a[2u * i], -8);
-            uint32_t base = (i & 3u) + ((i >> 2) << 3);
-            b[base]      = Q6_V_lo_W(p);
-            b[base + 4u] = Q6_V_hi_W(p);
-        }
-        /* Stage 2: interleave 16B (r2) (reuse a[16] to halve live vector footprint) */
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_VectorPair p = Q6_W_vshuff_VVR(b[2u * i + 1u], b[2u * i], -16);
-            uint32_t base = (i & 1u) + ((i >> 1) << 2);
-            a[base]      = Q6_V_lo_W(p);
-            a[base + 2u] = Q6_V_hi_W(p);
-        }
-        /* Stage 3: interleave 32B (r3), convert i32->sf, scale by non-FTZ FP16 s_row */
-        const uint8_t *sp = (const uint8_t *)s_row_f16;
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_VectorPair p = Q6_W_vshuff_VVR(a[2u * i + 1u], a[2u * i], -32);
-            HVX_Vector sr64 = *(const HVX_UVector *)(sp + i * 128u);
-            HVX_VectorPair z = Q6_Wuw_vzxt_Vuh(sr64);
-            HVX_VectorPair sr = Q6_W_vshuff_VVR(Q6_V_hi_W(z), Q6_V_lo_W(z), -4);
-            HVX_Vector d0 = fq_mul(fq_sub(fq_i32_to_sf(Q6_V_lo_W(p)), vbr), vsm);
-            HVX_Vector d1 = fq_mul(fq_sub(fq_i32_to_sf(Q6_V_hi_W(p)), vbr), vsm);
-            out[2u * i]      = fq_mul(d0, fq_f16u32_to_sf(Q6_V_lo_W(sr)));
-            out[2u * i + 1u] = fq_mul(d1, fq_f16u32_to_sf(Q6_V_hi_W(sr)));
-        }
+        q4_hvx_fitq_epilogue_512_asm_v81(acc_swz, s_row_f16, scale_mul, bias_q, bias_r, y_out);
         return;
     }
 #endif
@@ -283,26 +248,13 @@ void q4_hvx_fwht512_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint3
     if (!x || n_blocks == 0u) return;
 #ifdef __hexagon__
     if (((uintptr_t)x & 127u) == 0u) {
-        const HVX_Vector vsc = fq_f2v(0.3535533905932737622f); /* 1 / sqrt(8) */
-        for (uint32_t b = 0u; b < n_blocks; ++b) {
-            float *blk = x + (size_t)b * 512u;
-            HVX_Vector *vp = (HVX_Vector *)blk;
-            if (in_sign_bits) fq_apply_signs_hvx(vp, in_sign_bits + b * 64u, 16u);
-            q4_hvx_fwht64_f32_v81(blk, 8u);
-            HVX_Vector v[16];
-            for (uint32_t i = 0u; i < 16u; ++i) v[i] = vp[i];
-            for (uint32_t s = 2u; s <= 8u; s <<= 1) {
-                for (uint32_t i = 0u; i < 16u; i += (s << 1)) {
-                    for (uint32_t j = 0u; j < s; ++j) {
-                        HVX_Vector u = v[i + j];
-                        HVX_Vector w = v[i + j + s];
-                        v[i + j]     = fq_add(u, w);
-                        v[i + j + s] = fq_sub(u, w);
-                    }
-                }
-            }
-            for (uint32_t i = 0u; i < 16u; ++i) vp[i] = fq_mul(v[i], vsc);
+        if (((uintptr_t)in_sign_bits & 3u) == 0u) {
+            q4_hvx_fwht512_presign_asm_v81(x, in_sign_bits, n_blocks);
+            return;
         }
+        /* Unaligned sign bitmap: apply via noinline HVX helper, then 0-B-frame ASM FWHT-512. */
+        fq_apply_signs_hvx((HVX_Vector *)x, in_sign_bits, n_blocks * 16u);
+        q4_hvx_fwht512_presign_asm_v81(x, NULL, n_blocks);
         return;
     }
 #endif
@@ -314,18 +266,12 @@ void q4_hvx_fwht128_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint3
     if (!x || n_blocks == 0u) return;
 #ifdef __hexagon__
     if (((uintptr_t)x & 127u) == 0u) {
-        const HVX_Vector vsc = fq_f2v(0.7071067811865475244f); /* 1 / sqrt(2) */
-        for (uint32_t b = 0u; b < n_blocks; ++b) {
-            float *blk = x + (size_t)b * 128u;
-            HVX_Vector *vp = (HVX_Vector *)blk;
-            if (in_sign_bits) fq_apply_signs_hvx(vp, in_sign_bits + b * 16u, 4u);
-            q4_hvx_fwht64_f32_v81(blk, 2u);
-            HVX_Vector v0 = vp[0], v1 = vp[1], v2 = vp[2], v3 = vp[3];
-            vp[0] = fq_mul(fq_add(v0, v2), vsc);
-            vp[1] = fq_mul(fq_add(v1, v3), vsc);
-            vp[2] = fq_mul(fq_sub(v0, v2), vsc);
-            vp[3] = fq_mul(fq_sub(v1, v3), vsc);
+        if (((uintptr_t)in_sign_bits & 3u) == 0u) {
+            q4_hvx_fwht128_presign_asm_v81(x, in_sign_bits, n_blocks);
+            return;
         }
+        fq_apply_signs_hvx((HVX_Vector *)x, in_sign_bits, n_blocks * 4u);
+        q4_hvx_fwht128_presign_asm_v81(x, NULL, n_blocks);
         return;
     }
 #endif
@@ -337,18 +283,12 @@ void q4_hvx_fwht128_postsign_f32_v81(float *x, const uint8_t *out_sign_bits, uin
     if (!x || n_blocks == 0u) return;
 #ifdef __hexagon__
     if (((uintptr_t)x & 127u) == 0u) {
-        const HVX_Vector vsc = fq_f2v(0.7071067811865475244f); /* 1 / sqrt(2) */
-        for (uint32_t b = 0u; b < n_blocks; ++b) {
-            float *blk = x + (size_t)b * 128u;
-            HVX_Vector *vp = (HVX_Vector *)blk;
-            q4_hvx_fwht64_f32_v81(blk, 2u);
-            HVX_Vector v0 = vp[0], v1 = vp[1], v2 = vp[2], v3 = vp[3];
-            vp[0] = fq_mul(fq_add(v0, v2), vsc);
-            vp[1] = fq_mul(fq_add(v1, v3), vsc);
-            vp[2] = fq_mul(fq_sub(v0, v2), vsc);
-            vp[3] = fq_mul(fq_sub(v1, v3), vsc);
-            if (out_sign_bits) fq_apply_signs_hvx(vp, out_sign_bits + b * 16u, 4u);
+        if (((uintptr_t)out_sign_bits & 3u) == 0u) {
+            q4_hvx_fwht128_postsign_asm_v81(x, out_sign_bits, n_blocks);
+            return;
         }
+        q4_hvx_fwht128_postsign_asm_v81(x, NULL, n_blocks);
+        fq_apply_signs_hvx((HVX_Vector *)x, out_sign_bits, n_blocks * 4u);
         return;
     }
 #endif
@@ -360,59 +300,7 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
                              float *scale_out, int32_t *sum_a_out) {
 #ifdef __hexagon__
     if (K > 0u && (K & 127u) == 0u && (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
-        const HVX_Vector *xv = (const HVX_Vector *)x;
-        HVX_Vector *qv = (HVX_Vector *)q_out;
-        const uint32_t nv = K >> 5;
-        const HVX_Vector vabs = Q6_V_vsplat_R(0x7FFFFFFF);
-        HVX_Vector vmax = Q6_V_vzero();
-        for (uint32_t i = 0u; i < nv; ++i) {
-            vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vand_VV(xv[i], vabs));
-        }
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 64));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 32));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 16));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 8));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 4));
-        int32_t amax_i = Q6_R_vextract_VR(vmax, 0);
-        float amax;
-        memcpy(&amax, &amax_i, 4);
-        if (!(amax > 0.0f)) {
-            memset(q_out, 0, K);
-            *scale_out = 0.0f;
-            *sum_a_out = 0;
-            return;
-        }
-        const float sc = amax * (1.0f / 127.0f);
-        const HVX_Vector vinv   = fq_f2v(127.0f / amax);
-        const HVX_Vector vhi    = fq_f2v(127.0f);
-        const HVX_Vector vlo    = fq_f2v(-127.0f);
-        const HVX_Vector vmagic = Q6_V_vsplat_R(0x4B400000); /* 1.5 * 2^23, exact RNE */
-        const HVX_Vector vones  = Q6_V_vsplat_R(0x01010101);
-        HVX_Vector vsum = Q6_V_vzero();
-        const uint32_t ng = K >> 7;
-        for (uint32_t g = 0u; g < ng; ++g) {
-            HVX_Vector q[4];
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                HVX_Vector s = fq_mul(xv[g * 4u + j], vinv);
-                HVX_VectorPred qgt = Q6_Q_vcmp_gt_VsfVsf(s, vhi);
-                HVX_VectorPred qlt = Q6_Q_vcmp_gt_VsfVsf(vlo, s);
-                s = Q6_V_vmux_QVV(qgt, vhi, s);
-                s = Q6_V_vmux_QVV(qlt, vlo, s);
-                q[j] = Q6_Vw_vsub_VwVw(fq_add(s, vmagic), vmagic);
-            }
-            HVX_Vector h01 = Q6_Vh_vpacke_VwVw(q[1], q[0]);
-            HVX_Vector h23 = Q6_Vh_vpacke_VwVw(q[3], q[2]);
-            HVX_Vector vb  = Q6_Vb_vpacke_VhVh(h23, h01);
-            vsum = Q6_Vw_vrmpyacc_VwVbVb(vsum, vb, vones);
-            qv[g] = vb;
-        }
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 64));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 32));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 16));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 8));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 4));
-        *scale_out = sc;
-        *sum_a_out = Q6_R_vextract_VR(vsum, 0);
+        q4_hvx_quant_vec_i8_sum_asm_v81(x, K, q_out, scale_out, sum_a_out);
         return;
     }
 #endif
@@ -540,9 +428,15 @@ static inline void fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
         return;
     }
     if (use_hvx && code_id == FITQ_CODE_T4) {
-        for (uint32_t s = 0u; s < step; ++s) {
-            q4_hvx_fitq_t4_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
-                                         acc_dst + (size_t)s * 512u, kt_cnt);
+        if (step == 4u) {
+            q4_hvx_fitq_t4_tile32_k4_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else if (step == 2u) {
+            q4_hvx_fitq_t4_tile32_k2_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else {
+            for (uint32_t s = 0u; s < step; ++s) {
+                q4_hvx_fitq_t4_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
+                                             acc_dst + (size_t)s * 512u, kt_cnt);
+            }
         }
         return;
     }
@@ -715,7 +609,17 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
             cur_sum = preq_sum + t0;
         } else {
             for (uint32_t s = 0u; s < step; ++s) {
-                memcpy(xrot, x_f32 + (size_t)(t0 + s) * cols, (size_t)cols * sizeof(float));
+                const float *xs = x_f32 + (size_t)(t0 + s) * cols;
+#ifdef __hexagon__
+                if (use_hvx && hdr->rot_in == 512u && (cols & 511u) == 0u &&
+                    (((uintptr_t)xs | (uintptr_t)xrot | (uintptr_t)(xq_buf + (size_t)s * cols)) & 127u) == 0u &&
+                    (((uintptr_t)in_signs & 3u) == 0u)) {
+                    q4_hvx_fwht512_quant_i8_sum_v81(xs, in_signs, cols >> 9, xrot,
+                                                    xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
+                    continue;
+                }
+#endif
+                memcpy(xrot, xs, (size_t)cols * sizeof(float));
                 fitq_rot_in_inplace(xrot, cols, hdr->rot_in, in_signs);
                 q4_hvx_quant_vec_i8_sum(xrot, cols, xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
             }

@@ -65,11 +65,29 @@ void q4_hvx_fitq_t2_tile32_k4_v81(const uint32_t *tiles,
                                   uint32_t n_ktiles);
 
 /* Single-token t4 (4.0 bpw Q3 split trellis, q in [0..57]) GEMV.
- * Keeps all 16 accumulators + all 8 Q3 multipliers resident; 0 inner spills.
+ * Software-pipelined phase-major across all 16 accumulators; 0 inner spills.
  * tiles and acc_out MUST be 128B aligned; a_s8 MUST be 4B aligned. */
 void q4_hvx_fitq_t4_tile32_k1_v81(const uint32_t *tiles,
                                   const int8_t *a_s8,
                                   int32_t *acc_out,
+                                  uint32_t n_ktiles);
+
+/* Lockstep 2-token t4 GEMV: decodes each 128w block once for 2 tokens.
+ * a_s8_2 points to token 0 (token 1 at a_s8_2 + a_stride; both 4B aligned).
+ * acc_out_2 stores 2 contiguous 512-int32 slices (128B aligned, 4,096 B). */
+void q4_hvx_fitq_t4_tile32_k2_v81(const uint32_t *tiles,
+                                  const int8_t *a_s8_2,
+                                  uint32_t a_stride,
+                                  int32_t *acc_out_2,
+                                  uint32_t n_ktiles);
+
+/* Lockstep 4-token t4 GEMV (MTP d=3, DFlash2 d=4, prefill): decodes each
+ * 128w block once for 4 tokens. a_s8_4 token t is at a_s8_4 + t * a_stride.
+ * acc_out_4 stores 4 contiguous 512-int32 slices (128B aligned, 8,192 B). */
+void q4_hvx_fitq_t4_tile32_k4_v81(const uint32_t *tiles,
+                                  const int8_t *a_s8_4,
+                                  uint32_t a_stride,
+                                  int32_t *acc_out_4,
                                   uint32_t n_ktiles);
 
 /* Deswizzle acc_swz[r * 32 + lane] -> contiguous y_out[lane * 16 + r] (512 rows):
@@ -82,6 +100,14 @@ void q4_hvx_fitq_epilogue_512_v81(const int32_t *acc_swz,
                                   int32_t sum_a,
                                   int32_t c256,
                                   float *y_out);
+#ifdef __hexagon__
+void q4_hvx_fitq_epilogue_512_asm_v81(const int32_t *acc_swz,
+                                      const uint16_t *s_row_f16,
+                                      float scale_mul,
+                                      int32_t bias_q,
+                                      float bias_r,
+                                      float *y_out);
+#endif
 
 /* Orthonormal input sign + FWHT-512 (H_512 / sqrt(512) after diag(s_in)).
  * Bit (i & 7) of in_sign_bits[i >> 3] == 1 negates element i. x is 128B aligned. */
@@ -105,6 +131,25 @@ void q4_hvx_quant_vec_i8_sum(const float *x,
                              int8_t *q_out,
                              float *scale_out,
                              int32_t *sum_a_out);
+
+/* C2/C3 bare-metal fused pre-sign + FWHT-512 + int8 quant + sum_a (no memcpy,
+ * no 1/sqrt(512) multiply, no separate amax pass; n_blocks==1 is 100% in-register). */
+void q4_hvx_fwht512_quant_i8_sum_v81(const float *x_in,
+                                     const uint8_t *in_sign_bits,
+                                     uint32_t n_blocks,
+                                     float *xrot_tmp,
+                                     int8_t *q_out,
+                                     float *scale_out,
+                                     int32_t *sum_a_out);
+
+/* ROADMAP C2: 100% register-resident (v0..v15) fused SiLU(gate)*up*pre_sign ->
+ * 9-stage vdeal FWHT-512 -> int8 quant + sum_a for 512-wide FITQ down_proj. */
+void q4_hvx_swiglu_fwht512_quant_i8_sum_v81(const float *gate_512,
+                                            const float *up_512,
+                                            const uint8_t *in_sign_bits_64,
+                                            int8_t *q_out_512,
+                                            float *scale_out,
+                                            int32_t *sum_a_out);
 
 /* 128B-aligned heap workspace for FITQ forward (keeps all caller stack frames < 1 KiB
  * on the FastRPC ring thread and keeps all VTCM-copied headers/tables 128B-aligned). */

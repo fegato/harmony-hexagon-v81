@@ -3,32 +3,38 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Target: Hexagon v81](https://img.shields.io/badge/DSP-Hexagon%20v81%20(SM8850)-red.svg)](docs/HEXAGON_V81_HMX_NOTES.md)
 [![Model: Qwen4-35B-A3B](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20(55.48B)-purple.svg)](docs/QWEN4_MATH_SPEC.md)
-[![Status: Harmony v3 Verified](https://img.shields.io/badge/Status-Harmony%20v3%20FNT--i8%20%7C%205.1%20tok%2Fs%20Live-brightgreen.svg)](docs/plan_dag.md)
+[![Status: Harmony Wave 2 Verified](https://img.shields.io/badge/Status-arm19b%20%2B%20v42%20%7C%2011.3%20w%20%2F%2020.3%20zm%20Live-brightgreen.svg)](tests/BENCHMARK_REPORT.md)
 
-**Harmony** is a from-scratch, zero-framework, bare-metal **C11 + Hexagon v81 VLIW/HVX/HMX assembly** inference engine and hardware co-designed **`TILE32` + `FNT-i8` (`TRELLIS32`) quantization toolchain** built specifically to run the full **55.48B-parameter `Qwen4-35B-A3B`** architecture on a retail **unrooted 16 GB Android 16 smartphone** (Redmagic 11 Pro `NX809J`, Qualcomm Snapdragon 8 Elite Gen 5 / `SM8850`, Hexagon v81, `8.00 MiB` contiguous VTCM, UFS 4.1).
+**Harmony** is a from-scratch, zero-framework, bare-metal **C11 + Hexagon v81 VLIW/HVX/HMX + ARM64 `i8mm` + Adreno `dp4a` assembly** inference engine and hardware co-designed **`TILE32` + `FNT-i8` (`TRELLIS32`) + `FITQ 1.0` (`FITQ32`) + `Q4E2` Engram quantization toolchain** built specifically to run the full **55.48B-parameter `Qwen4-35B-A3B`** architecture (including native 27-layer ViT Vision) on a retail **unrooted 16 GB Android 16 smartphone** (Redmagic 11 Pro `NX809J`, Qualcomm Snapdragon 8 Elite Gen 5 / `SM8850`, Hexagon v81, `8.00 MiB` contiguous VTCM, UFS 4.1).
 
 > **Companion Weights Repository:** [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) *(public HF upload held pending final sign-off; see [`docs/HUGGINGFACE_POLICY.md`](docs/HUGGINGFACE_POLICY.md)).*
 >
-> **Contributors & AI Agents (All Providers):** Read [**`AGENTS.md`**](AGENTS.md) first (single source of truth; mirrored by thin pointers in `CLAUDE.md`, `GEMINI.md`, and `.github/copilot-instructions.md`), check [**`HANDOFF.md`**](HANDOFF.md) for current `2026-12-10` verified status, browse [**`ROADMAP.md`**](ROADMAP.md) for the full phased continuation plan (`A1–G4`), and follow [**`CONTRIBUTING.md`**](CONTRIBUTING.md) before opening an Issue or PR.
+> **Contributors & AI Agents (All Providers):** Read [**`AGENTS.md`**](AGENTS.md) first (single source of truth; mirrored by thin pointers in `CLAUDE.md`, `GEMINI.md`, and `.github/copilot-instructions.md`), check [**`HANDOFF.md`**](HANDOFF.md) for current `2026-12-13` verified status, browse [**`ROADMAP.md`**](ROADMAP.md) & [**`docs/specs/ARM20_BEYOND_DDR_SPEC.md`**](docs/specs/ARM20_BEYOND_DDR_SPEC.md) for the Wave-3 continuation plan, and follow [**`CONTRIBUTING.md`**](CONTRIBUTING.md) before opening an Issue or PR.
 >
 > **Flagship Errata Report:** Read [**`BUGS_AND_SILICON_ERRATA.md`**](BUGS_AND_SILICON_ERRATA.md) for the complete, reproducible engineering catalog of **every Hexagon v81 ISA/silicon erratum, Android 16 FastRPC/kernel trap, real-weight parity bug, `O(n²)` scaling defect, and negative result** discovered and fixed on real silicon — including **`NG-ISA-11`** (reproducible `vror + vadd.qf32` `0x400000e9 -> 0x76800001 / 0x73000001` corruption across Hexagon `v79` & `v81`, even through official C intrinsics).
 
 ---
 
-## Live Status & Verified Records (`2026-12-09`)
+## Live Status & Verified Records (`2026-12-13`)
 
-Every number in this repository is strictly measured on real hardware or real `Qwen4-35B-A3B` weights — **zero synthetic benchmarks, zero fabricated estimates**:
+Every number in this repository is strictly measured on real hardware or real `Qwen4-35B-A3B` weights — **zero synthetic benchmarks, zero fabricated estimates** (full tables in [`tests/BENCHMARK_REPORT.md`](tests/BENCHMARK_REPORT.md) §15–§16):
 
-- **Live Parity, Tri-Engine `FNT-i8` & 40-Bit DMA (`arm8_fnti8_fast.so` `766c15fa` + `q4-npu` v3.2 `e8a528b6`):**
-  - Full 40-layer trunk (`30` Gated DeltaNet + `10` QSA sparse attention, `4`-stream Hyper-Connections, Layer-1 `40.96 GB` BF16 Engram at **`0 MiB` RAM**, `256` experts top-`8` + shared expert) + Dec 7, 2026 `blk.40` **MTP** (`d1..d7`) + 5-layer **`DFlash2`** + lossless **`--spec ngram` / `--ngram-first`** + exact DeltaNet state rollback (`rollback_max_abs_diff = 0`).
-  - **40-bit extended-VA User-DMA (`desc_type = 10`):** Breaks Hexagon's `3.50 GiB` 32-bit pointer cap up to **`9.73 GiB` live DMA-BUF** (`13` 40-bit slabs) and **`85.5%` RAM cache hit** on `V3_bal_11g` (`14.29 GB`).
-  - **First `>5 tok/s` live 55.48B decode & `5.05×` pure-HVX `FNT-i8` speedup:** After eliminating **`NG-HW-VTCM-SCALAR`** (scalar `memuh` VTCM stalls in `arm7`), `V3_bal_11g` `dma40` `9.5G` hit **`4.93 tok/s` write** (`2.33/GHz`, `428M pcyc/tok`, `3.45×` vs `arm7` — new `pp4 tg16` record!), **`5.1 tok/s` (`9.5 zm`) / `4.7 r`** on `pp=128 c64`, `moe_hit` **`704.8 → 139.5 ms` (`5.05×` — faster than `W4_G64 148.3 ms`!)**, `hc` **`1,223 → 244.5 ms` (`5.00×`)**, and `lm_head` **`136.7 ms` (`61.4 GB/s`!)**.
-  - **Code-edit `mtp1 + ngram-first` (`351` tok):** **`4.5 tok/s` (`8.6 zm`, `AL=4.36`, `76%` acc)** with **`−72.5%` UFS reads (`18.97 GB` vs `69.0 GB`)** and **byte-exact `258 B` output (`SHA=f03993e55a16`) vs `W4_max_v2`**!
-  - **Tri-engine `FNT-i8` cross-parity (`rollback_exact = true`, `5/5` exact):** `HVX↔NEON = 0.9999646`, `HVX↔CL = 0.9999707`, `NEON↔CL = 0.9999752` (`arm8` vs `arm7` HVX = **`cos=1.0000000, max=0.0`**).
-  - **Long-context needle (`1,803` tok), INT8 Deep-HMX & Live UI:** Exact `COBALT-FALCON-7492` (`Entry #409`) recalled strictly in final `content`; clean-room INT8 `Deep-HMX 64C` (`kernel_id=11`, `rc=0 chk=6.28479`) sped `pp=128` **`2.60×`**; live `http://127.0.0.1:8080` dynamic `/v1/models` SSE server verified (`0` broken UTF-8, `0 DT_NEEDED`, `282/282` ELF funcs `check_asm.py PASS`).
+- **Unified Wave 1 + Wave 2 Bare-Metal Engine (`arm19b_w2_full_v81.so` `a280aea7` + `q4-npu-v42` `f6a79ef1` — `30` integrated PRs + Issue `#81`):**
+  - Full 40-layer trunk (`30` Gated DeltaNet + `10` QSA sparse attention, `4`-stream Hyper-Connections, Layer-1 `40.96 GB` BF16 Engram at **`0 MiB` RAM**, `256` experts top-`8` + shared expert) + native **27L ViT Vision** + Dec 7, 2026 `blk.40` **MTP** + 5-layer **`DFlash2`** (`--draft-reach-min`) + lossless `O(1)` **`SAM`** + exact DeltaNet state rollback (`rollback_max_abs_diff = 0`).
+  - **All-Time Live Records (Stock `2,112 MHz` HVX, Zero Overclock):**
+    - **Real C11 Coding w/ `engram_bf16.q4e` (`V3_bal_11g`, `7 GiB`, `DFlash2`):** **`10.7 tok/s` write / `19.6–20.3 tok/s` zero-miss (`9.61 tok/s/GHz`!)** at `80%` acceptance (`AL = 5.33`), 100% token-identical across `dflash2`, `dflash2 --draft-reach-min 0.1`, and `mtp d=3`.
+    - **`P=512, D=64` (`V3_bal_11g`):** MTP **`11.32` write / `14.28` zm / `8.82` read** (`+28.9% / +32.2% / +37.8%` vs `arm17`); `DFlash2 + --draft-reach-min 0.1` **`9.94` write / `11.74` zm** (`+87.5% / +94.7%` vs `arm17`).
+    - **E2E Multimodal Vision (`shapes_384x256 p64`, `V3_bal_11g + engram_bf16.q4e`):** **3/3 PASS** (`red square, blue circle, green rectangle`) at **`9.5` r / `11.0` w / `18.3` zm (`8.66 tok/s/GHz`)**, `100%` MTP `AL = 2.50`.
+    - **27L `Q8_0` ViT Cold-Start (`golden_224.png`):** Oryon ARMv8.4 `i8mm` (`24` `smmla`) + persistent condvar `vis_pool_t` + 4× query-tiled NEON attention + Android 16 `dlopen` ADPF cut latency **`3,796.3 ms → 421.0 ms` (`9.02×`)**, `V42_BIT_EXACT = TRUE`.
+    - **Live `FITQ 1.0` Silicon Bring-Up (`L00`-replicated harness):** `FITQ_EXIT = 0`, `dsp_prof = 3,112.2 ms` (**`1.21×`** vs `arm17` `3,753 ms`, `0` scalar fallbacks); full 40L `FITQ v1.0.4` (`~10.16 GiB`, 100%-RAM-fit) Gate D RCO + encode actively running on Blackwell GPU.
+  - **Strict ABI, Quality & Device Tooling:**
+    - `arm19b`: `0 DT_NEEDED`, `0` spills, `banned_ieee = 0`, `--strict-qf32-phi` PASS, `q4_qsa_layer_forward` stack `8,320 → 512 B`, `--ref-c` parity **`cos = 0.9999991 (5/5)`**. `q4-npu-v42`: `382/382` host unit tests PASS, exact `4 NEEDED`, `160` `smmla`.
+    - `tools/q4_fastpush.py` + `tools/q4_fastrecv.c`: multi-stream TCP pusher hitting **`25.44 MB/s` (`4.17×` vs `6.1 MB/s` wireless `adb push`)** with auto-USB / wireless fallback.
+    - `tools/q4_bench_norm.py`: daily-driver contention-aware benchmark normalizer (`mWakefulness`, Adreno `gpubusy`, `other_cpu_pct`, per-cluster GHz, `ΔT`, `MemAvailable` `lmkd` guard; tightened live ViT clock-drift variance `15.1% → 2.5%`).
+    - `hw_quant/engram/`: `ENGRAM_PAGE4K_I8` (`Q4E2`, `21.14 GB`, `0%` straddle, `1.91×` LRU) verified on 100K real BF16 Engram rows at **`mean_cos = 0.99997925` (`SQNR = 43.785 dB`)**, `C11 == Python` (`max_abs = 0.0`).
 - **Held / Honesty Notes:**
-  - `arm4 → arm8 → arm4` wall-clock CCC logged `VOID` due to screen-off battery Doze (`3.65–17.99%` host drift; DSP `arm4` C1/C2 drift was `0.06–0.16%`) — re-run plugged-in for formal `ACCEPT` stamp.
-  - Public Hugging Face weights upload (`MidhatN/Qwen4-35B-A3B-HexagonV81`) is **held** pending final user go-ahead.
+  - Public Hugging Face weights upload (`MidhatN/Qwen4-35B-A3B-HexagonV81`) is **held** pending explicit maintainer go-ahead.
+  - Overclocking / thermal-ceiling sweeps remain **held** until stock-clock normalized baselines on full `V4_fitq_10g.q4rm` are sealed.
 
 ---
 

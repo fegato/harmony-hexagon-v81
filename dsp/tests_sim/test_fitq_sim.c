@@ -286,11 +286,88 @@ int main(void) {
            epi_pcyc, 4ULL * epi_pcyc, 20325.0 / (double)(epi_pcyc ? epi_pcyc : 1),
            epi_max_rel, rel_f512, rel_f128, (long)q_maxd, (sum_q == sum_chk));
 
-    /* 4. Full end-to-end FTQ1 expert test: gate_t2 + up_t2 + SwiGLU + down_t2 & down_t4 (nt=1,2,4) */
+    /* 4. Direct raw kernel parity (max_abs_i32 == 0) + pcycles/128w for t2 & t4 (k1, k2, k4) */
     uint32_t gb = build_ftq1_blob(g_gate,  FITQ_CODE_T2, 512u, 1u,   512u, 2048u, g_in_signs_gu, 0, 0x111u);
     uint32_t ub = build_ftq1_blob(g_up,    FITQ_CODE_T2, 512u, 1u,   512u, 2048u, g_in_signs_gu, 0, 0x222u);
     uint32_t d2 = build_ftq1_blob(g_dn_t2, FITQ_CODE_T2, 512u, 128u, 2048u, 512u, NULL,          1, 0x333u);
     uint32_t d4 = build_ftq1_blob(g_dn_t4, FITQ_CODE_T4, 512u, 128u, 2048u, 512u, NULL,          1, 0x444u);
+    {
+        static int32_t raw_ref[4 * 512] __attribute__((aligned(128)));
+        static int32_t raw_got[4 * 512] __attribute__((aligned(128)));
+        const uint32_t kt = 32u; /* 32 k-tiles = 512 cols x 512 rows = 262,144 weights = 2,048 x 128w */
+        const double n128 = (double)(kt * 64u);
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            for (uint32_t i = 0u; i < 512u; ++i) {
+                g_xq[t * 512u + i] = (int8_t)((int32_t)((xs32(&sd) % 255u)) - 127);
+            }
+        }
+        const uint32_t *t4_tiles = (const uint32_t *)(g_dn_t4 + 128u);
+        const uint32_t *t2_tiles = (const uint32_t *)(g_dn_t2 + 128u);
+        /* Compute exact int32 reference for all 4 tokens on t4 */
+        uint8_t tu8[256];
+        memset(raw_ref, 0, sizeof(raw_ref));
+        for (uint32_t k = 0u; k < kt; ++k) {
+            const uint32_t *tk = t4_tiles + (size_t)k * 32u * 32u;
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                fitq_decode_tile32_lane(tk, lane, FITQ_CODE_T4, tu8, NULL);
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        int32_t s = 0;
+                        const int8_t *ak = g_xq + t * 512u + k * 16u;
+                        for (uint32_t c = 0u; c < 16u; ++c) s += (int32_t)tu8[r * 16u + c] * (int32_t)ak[c];
+                        raw_ref[t * 512u + r * 32u + lane] += s;
+                    }
+                }
+            }
+        }
+        /* t4_k1 */
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t4_tile32_k1_v81(t4_tiles, g_xq, raw_got, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t4_k1 = c1 - c0;
+        int32_t m_k1 = 0;
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            int32_t d = raw_got[i] - raw_ref[i]; if (d < 0) d = -d;
+            if (d > m_k1) m_k1 = d;
+        }
+        /* t4_k2 */
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t4_tile32_k2_v81(t4_tiles, g_xq, 512u, raw_got, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t4_k2 = c1 - c0;
+        int32_t m_k2 = 0;
+        for (uint32_t i = 0u; i < 2u * 512u; ++i) {
+            int32_t d = raw_got[i] - raw_ref[i]; if (d < 0) d = -d;
+            if (d > m_k2) m_k2 = d;
+        }
+        /* t4_k4 */
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t4_tile32_k4_v81(t4_tiles, g_xq, 512u, raw_got, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t4_k4 = c1 - c0;
+        int32_t m_k4 = 0;
+        for (uint32_t i = 0u; i < 4u * 512u; ++i) {
+            int32_t d = raw_got[i] - raw_ref[i]; if (d < 0) d = -d;
+            if (d > m_k4) m_k4 = d;
+        }
+        /* t2_k1/k2/k4 timing reference */
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t2_tile32_k1_v81(t2_tiles, g_xq, raw_got, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t2_k1 = c1 - c0;
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t2_tile32_k4_v81(t2_tiles, g_xq, 512u, raw_got, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t2_k4 = c1 - c0;
+
+        if (m_k1 != 0 || m_k2 != 0 || m_k4 != 0) fails++;
+        printf("[RAW A4 t4 kt=%lu] k1=%.2f pcyc/128w (mism=%ld) | k2=%.2f pcyc/128w-tok (mism=%ld) | k4=%.2f pcyc/128w-tok (mism=%ld) | ref t2 k1=%.2f k4=%.2f\n",
+               (unsigned long)kt,
+               (double)cyc_t4_k1 / n128, (long)m_k1,
+               (double)cyc_t4_k2 / (2.0 * n128), (long)m_k2,
+               (double)cyc_t4_k4 / (4.0 * n128), (long)m_k4,
+               (double)cyc_t2_k1 / n128, (double)cyc_t2_k4 / (4.0 * n128));
+    }
 
     const uint32_t nts[3] = { 1u, 2u, 4u };
     for (int use_t4 = 0; use_t4 < 2; ++use_t4) {
@@ -298,7 +375,6 @@ int main(void) {
         const uint32_t db = use_t4 ? d4 : d2;
         for (uint32_t ni = 0u; ni < 3u; ++ni) {
             const uint32_t nt = nts[ni];
-            if (use_t4 && nt == 2u) continue;
             float xsc[4]; int32_t xsum[4];
             c0 = hexagon_sim_read_pcycles();
             for (uint32_t t = 0u; t < nt; ++t) {
@@ -341,12 +417,15 @@ int main(void) {
                 for (uint32_t i = 0u; i < 512u; ++i) gd[i] = (gd[i] / (1.0 + exp(-gd[i]))) * ud[i];
                 ref_ftq1_vec_f64(dn, gd, 0, yd_f);
                 double dot = 0.0, na = 0.0, nb = 0.0;
+                double dot_r = 0.0, nar = 0.0;
                 for (uint32_t i = 0u; i < 2048u; ++i) {
-                    double a = (double)g_y[i], b = yd_f[i];
+                    double a = (double)g_y[i], b = yd_f[i], q = yd_q[i];
                     dot += a * b; na += a * a; nb += b * b;
+                    dot_r += q * b; nar += q * q;
                 }
                 cos_f = dot / sqrt(na * nb);
-                if (cos_f <= 0.9999) fails++;
+                double cos_ref = dot_r / sqrt(nar * nb);
+                if (cos_f <= 0.9998 || fabs(cos_f - cos_ref) > 1e-6) fails++;
             }
             if (rel_q >= 1e-5) fails++;
             printf("[E2E 1T sim %s nt=%lu] total=%llu pcyc (%.0f/tok) | rel_i8_vs_fp64=%.3e | cos_fp32=%.7f\n",
