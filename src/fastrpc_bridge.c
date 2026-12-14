@@ -1279,6 +1279,8 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->prefill_mode      = Q4_PREFILL_CHUNKED; /* Wave-13B: opt-in two-pass; 0% change to default */
     cfg->k_super           = 0u;                 /* #900: 0 = auto (2048 on >=13 GiB w/ K2048 cap, else 1024) */
     cfg->gdn_hmx_pp        = true;               /* #900: Engine v1.1.0 GDN HMX PP ON by default (--no-gdn-hmx-pp to disable) */
+    cfg->gpu_pass_b        = false;              /* #916: Engine v1.2.0 Pass B NPU||Adreno CoopMat FP16 (opt-in, def OFF) */
+    cfg->gpu_pass_b_frac   = Q4_GPU_PASS_B_FRAC_DEFAULT; /* #944: 34% GPU / 66% NPU balanced split */
 }
 
 int q4_moe_resolve_routing(uint8_t req_top_k, uint8_t req_cal, bool cal_explicit,
@@ -3046,6 +3048,200 @@ q4_two_pass_l39_skip_mode_t q4_two_pass_resolve_l39_skip(uint32_t layer_id,
     return (s_tok > 1u) ? Q4_TWO_PASS_L39_SKIP_LAST_TOK_ONLY : Q4_TWO_PASS_L39_SKIP_OFF;
 }
 
+/* ============================================================================
+ * Engine v1.2.0 (#916): Pass B NPU || Adreno Vulkan CoopMat FP16 Co-Execution
+ * ============================================================================ */
+bool q4_parse_gpu_pass_b_env(const char *env_val) {
+    if (!env_val || !env_val[0]) return false;
+    return (strcmp(env_val, "1") == 0 ||
+            strcasecmp(env_val, "true") == 0 ||
+            strcasecmp(env_val, "on") == 0 ||
+            strcasecmp(env_val, "yes") == 0);
+}
+
+uint32_t q4_parse_gpu_pass_b_frac_env(const char *env_val, uint32_t default_pct) {
+    uint32_t def = (default_pct > Q4_GPU_PASS_B_FRAC_MAX) ? Q4_GPU_PASS_B_FRAC_MAX : default_pct;
+    if (!env_val || !env_val[0]) return def;
+    char *endp = NULL;
+    long v = strtol(env_val, &endp, 10);
+    if (!endp || endp == env_val || *endp != '\0' || v < 0L) return def;
+    if (v > (long)Q4_GPU_PASS_B_FRAC_MAX) return Q4_GPU_PASS_B_FRAC_MAX;
+    return (uint32_t)v;
+}
+
+bool q4_two_pass_gpu_should_enable(bool cfg_enabled,
+                                   uint32_t frac_pct,
+                                   uint32_t dsp_caps,
+                                   bool vk_coop_ready,
+                                   int thermal_status) {
+    if (!cfg_enabled || frac_pct == 0u) return false;
+    if ((dsp_caps & Q4_DSP_CAP_TWO_PASS_GPU_FUSE) == 0u) return false;
+    if (!vk_coop_ready) return false;
+    /* Thermal shedding: drop cleanly to Solo-NPU at Android PowerManager MODERATE (>=2) */
+    if (thermal_status >= 2) return false;
+    return true;
+}
+
+bool q4_two_pass_gpu_layer_allowed(bool gpu_pass_b_active,
+                                   bool ygpu_aliases_dense_io,
+                                   bool super_use_dense,
+                                   bool super_need_df2,
+                                   uint64_t df2_taps_va,
+                                   uint32_t layer_id,
+                                   uint32_t df2_min_tap_layer,
+                                   q4_two_pass_l39_skip_mode_t l39_mode) {
+    if (!gpu_pass_b_active) return false;
+    if (l39_mode != Q4_TWO_PASS_L39_SKIP_OFF) return false;
+    /* #944: When y_gpu aliases arena.dense_io_off (+0 B extra 32-bit DSP VA / RAM):
+     *   - Wave-13C (super_use_dense=true): OP=26 already invalidates o_gated (dense_io_off)
+     *     and DFlash2 uses dedicated df2_taps_va -> ALL 40 layers safe!
+     *   - Wave-13B (!super_use_dense) without DFlash2 (!super_need_df2) or with dedicated
+     *     df2_taps_va != 0: OP=16 never writes dense_io_off -> ALL 40 layers safe!
+     *   - Wave-13B (!super_use_dense) WITH DFlash2 aliasing dense_io_off (df2_taps_va == 0):
+     *     OP=16/OP=18 write taps into dense_io_off starting at df2_min_tap_layer (19),
+     *     so guard layer_id < df2_min_tap_layer to keep DFlash2 taps 100% bit-exact! */
+    if (ygpu_aliases_dense_io && !super_use_dense && super_need_df2 && df2_taps_va == 0ULL) {
+        if (layer_id >= df2_min_tap_layer) return false;
+    }
+    return true;
+}
+
+typedef struct tp_gpu_cand_s {
+    uint16_t expert_id;
+    uint32_t m_cnt;
+} tp_gpu_cand_t;
+
+static int cmp_tp_gpu_cand_desc(const void *a, const void *b) {
+    const tp_gpu_cand_t *pa = (const tp_gpu_cand_t *)a;
+    const tp_gpu_cand_t *pb = (const tp_gpu_cand_t *)b;
+    if (pa->m_cnt != pb->m_cnt) return (pa->m_cnt > pb->m_cnt) ? -1 : 1;
+    if (pa->expert_id != pb->expert_id) return (pa->expert_id < pb->expert_id) ? -1 : 1;
+    return 0;
+}
+
+int q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
+                                      const uint16_t *full_tok,
+                                      const float *full_w,
+                                      const uint8_t *gpu_eligible_mask,
+                                      uint32_t n_experts,
+                                      uint32_t gpu_frac_pct,
+                                      uint32_t min_m_gpu,
+                                      q4_two_pass_csr_t *out_npu_csr,
+                                      uint16_t *out_npu_tok,
+                                      float *out_npu_w,
+                                      q4_two_pass_csr_t *out_gpu_csr,
+                                      uint16_t *out_gpu_tok,
+                                      float *out_gpu_w,
+                                      q4_two_pass_gpu_partition_result_t *out_res) {
+    if (!full_csr || !full_tok || !full_w ||
+        !out_npu_csr || !out_npu_tok || !out_npu_w ||
+        !out_gpu_csr || !out_gpu_tok || !out_gpu_w ||
+        n_experts == 0u || n_experts > Q4_NUM_EXPERTS) {
+        return -1;
+    }
+
+    const uint32_t frac = (gpu_frac_pct > Q4_GPU_PASS_B_FRAC_MAX)
+                        ? Q4_GPU_PASS_B_FRAC_MAX : gpu_frac_pct;
+    const uint32_t eff_min_m = (min_m_gpu == 0u) ? 1u : min_m_gpu;
+
+    uint8_t is_gpu[Q4_NUM_EXPERTS];
+    memset(is_gpu, 0, sizeof(is_gpu));
+
+    if (frac > 0u && gpu_eligible_mask && full_csr->total_pairs > 0u) {
+        tp_gpu_cand_t cands[Q4_NUM_EXPERTS];
+        uint32_t n_cands = 0u;
+        for (uint32_t e = 0u; e < n_experts; e++) {
+            const uint32_t m = full_csr->off[e + 1u] - full_csr->off[e];
+            if (m >= eff_min_m && gpu_eligible_mask[e] != 0u) {
+                cands[n_cands].expert_id = (uint16_t)e;
+                cands[n_cands].m_cnt     = m;
+                n_cands++;
+            }
+        }
+        if (n_cands > 1u) {
+            qsort(cands, n_cands, sizeof(tp_gpu_cand_t), cmp_tp_gpu_cand_desc);
+        }
+        const uint32_t target_pairs =
+            (uint32_t)(((uint64_t)full_csr->total_pairs * (uint64_t)frac + 50ULL) / 100ULL);
+        const uint32_t hard_cap =
+            (uint32_t)(((uint64_t)full_csr->total_pairs * (uint64_t)Q4_GPU_PASS_B_FRAC_MAX + 99ULL) / 100ULL);
+        uint32_t picked_pairs = 0u;
+        for (uint32_t i = 0u; i < n_cands && picked_pairs < target_pairs; i++) {
+            const uint32_t m   = cands[i].m_cnt;
+            const uint32_t rem = target_pairs - picked_pairs;
+            if (picked_pairs + m <= target_pairs ||
+                (rem * 2u >= m && (picked_pairs + m <= hard_cap || picked_pairs == 0u))) {
+                is_gpu[cands[i].expert_id] = 1u;
+                picked_pairs += m;
+            }
+        }
+    }
+
+    memset(out_npu_csr, 0, sizeof(*out_npu_csr));
+    memset(out_gpu_csr, 0, sizeof(*out_gpu_csr));
+    out_npu_csr->k_tok     = full_csr->k_tok;
+    out_npu_csr->top_k     = full_csr->top_k;
+    out_npu_csr->n_experts = n_experts;
+    out_npu_csr->tok_idx   = out_npu_tok;
+    out_npu_csr->weights   = out_npu_w;
+
+    out_gpu_csr->k_tok     = full_csr->k_tok;
+    out_gpu_csr->top_k     = full_csr->top_k;
+    out_gpu_csr->n_experts = n_experts;
+    out_gpu_csr->tok_idx   = out_gpu_tok;
+    out_gpu_csr->weights   = out_gpu_w;
+
+    uint32_t npu_run = 0u, gpu_run = 0u;
+    uint32_t npu_act = 0u, gpu_act = 0u;
+    uint32_t npu_hmx = 0u, npu_hmx_p = 0u;
+    uint32_t gpu_hmx = 0u, gpu_hmx_p = 0u;
+
+    for (uint32_t e = 0u; e < n_experts; e++) {
+        out_npu_csr->off[e] = npu_run;
+        out_gpu_csr->off[e] = gpu_run;
+        const uint32_t s = full_csr->off[e];
+        const uint32_t m = full_csr->off[e + 1u] - s;
+        if (m == 0u) continue;
+        if (is_gpu[e]) {
+            memcpy(out_gpu_tok + gpu_run, full_tok + s, (size_t)m * sizeof(uint16_t));
+            memcpy(out_gpu_w   + gpu_run, full_w   + s, (size_t)m * sizeof(float));
+            gpu_run += m;
+            gpu_act++;
+            if (m >= Q4_TWO_PASS_HMX_MIN_M) { gpu_hmx++; gpu_hmx_p += m; }
+        } else {
+            memcpy(out_npu_tok + npu_run, full_tok + s, (size_t)m * sizeof(uint16_t));
+            memcpy(out_npu_w   + npu_run, full_w   + s, (size_t)m * sizeof(float));
+            npu_run += m;
+            npu_act++;
+            if (m >= Q4_TWO_PASS_HMX_MIN_M) { npu_hmx++; npu_hmx_p += m; }
+        }
+    }
+    for (uint32_t e = n_experts; e <= Q4_NUM_EXPERTS; e++) {
+        out_npu_csr->off[e] = npu_run;
+        out_gpu_csr->off[e] = gpu_run;
+    }
+
+    out_npu_csr->n_active_experts = npu_act;
+    out_npu_csr->n_hmx_experts    = npu_hmx;
+    out_npu_csr->total_pairs      = npu_run;
+    out_npu_csr->hmx_pairs        = npu_hmx_p;
+    out_npu_csr->avg_m_per_expert = (npu_act > 0u) ? ((double)npu_run / (double)npu_act) : 0.0;
+
+    out_gpu_csr->n_active_experts = gpu_act;
+    out_gpu_csr->n_hmx_experts    = gpu_hmx;
+    out_gpu_csr->total_pairs      = gpu_run;
+    out_gpu_csr->hmx_pairs        = gpu_hmx_p;
+    out_gpu_csr->avg_m_per_expert = (gpu_act > 0u) ? ((double)gpu_run / (double)gpu_act) : 0.0;
+
+    if (out_res) {
+        out_res->npu_experts = npu_act;
+        out_res->npu_pairs   = npu_run;
+        out_res->gpu_experts = gpu_act;
+        out_res->gpu_pairs   = gpu_run;
+    }
+    return 0;
+}
+
 int q4_two_pass_execute_with_ops(q4_two_pass_arena_t *arena,
                                  const q4_two_pass_ops_t *ops,
                                  void *user_ctx,
@@ -3491,6 +3687,17 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                 l, n_layers, is_last_super, s_tok, super_pos,
                 tr->base_flags, tr->disable_l39_skip, tr->loop_active,
                 tr->has_l39_tap, tr->save_r_trunk_last, tr->mtp_start_pos);
+            const uint32_t min_df_l = tr->df2_min_tap_layer ? tr->df2_min_tap_layer : 19u;
+            const bool layer_gpu_pb = (tr->gpu_pass_b_launch && tr->gpu_pass_b_wait) &&
+                                      q4_two_pass_gpu_layer_allowed(
+                                          tr->gpu_pass_b_active,
+                                          tr->gpu_ygpu_aliases_dense_io,
+                                          super_use_dense,
+                                          super_need_df2,
+                                          tr->df2_taps_va,
+                                          l,
+                                          min_df_l,
+                                          l39_mode);
             bool ran_dense_13c  = false;
 
             /* Wave-13C 5-phase path: OP=25 (DENSE_PRE) -> OP=16[DENSE_BATCHED] -> OP=26 (DENSE_POST).
@@ -3561,6 +3768,10 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                             rc = -1;
                             break;
                         }
+                        if (layer_gpu_pb) {
+                            /* #916/#920: Signal DSP OP=26 to clean x_moe to DDR for Adreno Vulkan Pass B */
+                            cpost.accel_mask |= Q4_ACCEL_GPU_PREFILL_MOE;
+                        }
                         int post_rc = tr->submit_cmd(tr->ctx, &cpost, &post_cpl);
                         if (post_rc == Q4_ERR_BAD_OPCODE || post_cpl.status == Q4_ERR_BAD_OPCODE) {
                             bad_opcode_two_pass = true;
@@ -3587,6 +3798,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
             /* Wave-13B fallback Pass A: standard <=128-tok sub-chunk loop */
             if (!ran_dense_13c) {
                 uint32_t sub_off = 0u;
+                bool synced_last_ctrl = false;
                 for (uint32_t ci = 0u; ci < n_subs; ci++) {
                     const uint32_t sk = sub_lens[ci];
                     uint64_t tok_va = 0ULL, ple_va = 0ULL, p3_va = 0ULL, taps_va = 0ULL;
@@ -3611,6 +3823,10 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                         rc = -1;
                         break;
                     }
+                    if (layer_gpu_pb) {
+                        /* #916/#920: Signal DSP OP=16 to clean x_moe sub-chunk to DDR for Adreno Pass B */
+                        ca.accel_mask |= Q4_ACCEL_GPU_PREFILL_MOE;
+                    }
                     int arc = tr->submit_cmd(tr->ctx, &ca, &acpl);
                     if (arc == Q4_ERR_BAD_OPCODE || acpl.status == Q4_ERR_BAD_OPCODE) {
                         bad_opcode_two_pass = true;
@@ -3619,12 +3835,16 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     }
                     if (arc != Q4_OK || acpl.status != Q4_OK) { rc = -1; break; }
                     /* #843: Wave-13B exact-oracle Pass A || UFS prefetch!
-                     * #877: Skip prefix L39 oracle prefetches when L39 skip is active. */
+                     * #877: Skip prefix L39 oracle prefetches when L39 skip is active.
+                     * #950/#953: Under --gpu-pass-b, ALSO prefetch the final sub-chunk (ci == n_subs - 1)
+                     * so its cold experts overlap CSR build + Vulkan Pass-B launch (~1 ms head start!)
+                     * before OP=17 launches on the shorter 66% NPU hit list! */
                     if (l39_mode == Q4_TWO_PASS_L39_SKIP_OFF &&
-                        tr->on_pass_a_sub_done && (ci + 1u < n_subs)) {
+                        tr->on_pass_a_sub_done && (ci + 1u < n_subs || layer_gpu_pb)) {
                         if (tr->sync_ctrl) {
                             tr->sync_ctrl(tr->ctx, false);
                             if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+                            if (ci + 1u == n_subs) synced_last_ctrl = true;
                         }
                         uint32_t pf_n = tr->on_pass_a_sub_done(
                             tr->ctx, l, sub_off, sk,
@@ -3642,8 +3862,10 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                 if (rc != 0) break;
                 if (l39_mode != Q4_TWO_PASS_L39_SKIP_ALL) {
                     if (tr->sync_ctrl) {
-                        tr->sync_ctrl(tr->ctx, false); /* Refresh <=256 KiB router_idx/w on host */
-                        if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+                        if (!synced_last_ctrl) {
+                            tr->sync_ctrl(tr->ctx, false); /* Refresh <=256 KiB router_idx/w on host */
+                            if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+                        }
                     } else if (tr->sync_arena) {
                         tr->sync_arena(tr->ctx, false);
                         if (io_stats) io_stats->two_pass_arena_sync_calls++;
@@ -3698,21 +3920,68 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                 memcpy(arena->csr_offsets, csr.off, (Q4_NUM_EXPERTS + 1u) * sizeof(uint32_t));
             }
 
+            /* Flush deferred Pass-A prefetches BEFORE GPU T2 query & OP=17 so all newly staged
+             * Tier-2 dma40 slabs are t2_ready==1 & synced to DDR for BOTH NPU and Adreno GPU! */
+            if (tr->before_pass_b) {
+                const uint64_t t_bs0 = (layer_gpu_pb && io_stats) ? q4_now_ns() : 0ULL;
+                tr->before_pass_b(tr->ctx, l); /* #843: 1 batched dmabuf_flush_write/dirty fd before OP=17 */
+                if (layer_gpu_pb && io_stats) {
+                    const uint64_t t_bs1 = q4_now_ns();
+                    if (t_bs1 >= t_bs0) io_stats->two_pass_gpu_sync_ns += (t_bs1 - t_bs0);
+                }
+            }
+
+            /* Engine v1.2.0 (#916): Optional disjoint NPU || Adreno Vulkan CoopMat FP16 launch.
+             * On launch success, arena->csr_* holds npu_csr while Adreno runs gpu_csr concurrently! */
+            bool     gpu_launched = false;
+            uint32_t npu_pairs    = csr.total_pairs;
+            uint32_t gpu_experts  = 0u;
+            uint32_t gpu_pairs    = 0u;
+            if (layer_gpu_pb && csr.total_pairs > 0u) {
+                const uint64_t t_gl0 = io_stats ? q4_now_ns() : 0ULL;
+                int glrc = tr->gpu_pass_b_launch(
+                    tr->ctx, l, s_tok,
+                    &csr, arena->csr_tok_idx, arena->csr_weights,
+                    arena->csr_offsets, arena->csr_tok_idx, arena->csr_weights,
+                    &npu_pairs, &gpu_experts, &gpu_pairs, &gpu_launched);
+                if (glrc != 0) {
+                    gpu_launched = false;
+                    npu_pairs    = csr.total_pairs;
+                    gpu_experts  = 0u;
+                    gpu_pairs    = 0u;
+                    if (io_stats) io_stats->two_pass_gpu_fallbacks++;
+                } else if (gpu_launched && io_stats) {
+                    const uint64_t t_gl1 = q4_now_ns();
+                    if (t_gl1 >= t_gl0) io_stats->two_pass_gpu_launch_ns += (t_gl1 - t_gl0);
+                }
+            }
+
             /* Phase B: Pooled Routed MoE (y_routed was dead dense_io_tail after A2; zeroed here / on DSP!) */
             if (!arena->is_rpcmem) {
                 memset(arena->y_routed, 0, (size_t)s_tok * Q4_HIDDEN_SIZE * sizeof(float));
             }
-            if (tr->sync_ctrl) {
-                tr->sync_ctrl(tr->ctx, true); /* Flush <=256 KiB flat u16 CSR host -> DRAM */
-                if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
-            } else if (tr->sync_arena) {
-                tr->sync_arena(tr->ctx, true);
-                if (io_stats) io_stats->two_pass_arena_sync_calls++;
-            }
-            if (tr->before_pass_b) {
-                tr->before_pass_b(tr->ctx, l); /* #843: 1 batched dmabuf_flush_write/dirty fd before OP=17 */
-            }
-            {
+            if (npu_pairs > 0u || !gpu_launched) {
+                if (tr->sync_ctrl) {
+                    const uint64_t t_sc0 = (gpu_launched && io_stats) ? q4_now_ns() : 0ULL;
+                    tr->sync_ctrl(tr->ctx, true); /* Flush <=256 KiB flat u16 CSR host -> DRAM */
+                    if (io_stats) {
+                        io_stats->two_pass_ctrl_sync_calls++;
+                        if (gpu_launched) {
+                            const uint64_t t_sc1 = q4_now_ns();
+                            if (t_sc1 >= t_sc0) io_stats->two_pass_gpu_sync_ns += (t_sc1 - t_sc0);
+                        }
+                    }
+                } else if (tr->sync_arena) {
+                    const uint64_t t_sa0 = (gpu_launched && io_stats) ? q4_now_ns() : 0ULL;
+                    tr->sync_arena(tr->ctx, true);
+                    if (io_stats) {
+                        io_stats->two_pass_arena_sync_calls++;
+                        if (gpu_launched) {
+                            const uint64_t t_sa1 = q4_now_ns();
+                            if (t_sa1 >= t_sa0) io_stats->two_pass_gpu_sync_ns += (t_sa1 - t_sa0);
+                        }
+                    }
+                }
                 q4_cmd_t cb;
                 q4_cpl_t bcpl;
                 memset(&bcpl, 0, sizeof(bcpl));
@@ -3720,19 +3989,57 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                                  tr->start_pos + tok_off, tr->base_flags,
                                                  tr->moe_top_k, tr->moe_norm_cal,
                                                  tr->moe_k_train, &cb) != 0) {
+                    if (gpu_launched) {
+                        uint64_t dummy_va = 0ULL;
+                        (void)tr->gpu_pass_b_wait(tr->ctx, l, s_tok, &dummy_va);
+                    }
                     rc = -1;
                     break;
                 }
+                const uint64_t t_ovl0 = (gpu_launched && io_stats) ? q4_now_ns() : 0ULL;
                 int brc = tr->submit_cmd(tr->ctx, &cb, &bcpl);
+                if (gpu_launched && io_stats) {
+                    const uint64_t t_ovl1 = q4_now_ns();
+                    if (t_ovl1 >= t_ovl0) io_stats->two_pass_gpu_npu_ovl_ns += (t_ovl1 - t_ovl0);
+                }
                 if (brc == Q4_ERR_BAD_OPCODE || bcpl.status == Q4_ERR_BAD_OPCODE) {
+                    if (gpu_launched) {
+                        uint64_t dummy_va = 0ULL;
+                        (void)tr->gpu_pass_b_wait(tr->ctx, l, s_tok, &dummy_va);
+                    }
                     bad_opcode_two_pass = true;
                     rc = Q4_ERR_BAD_OPCODE;
                     break;
                 }
-                if (brc != Q4_OK || bcpl.status != Q4_OK) { rc = -1; break; }
+                if (brc != Q4_OK || bcpl.status != Q4_OK) {
+                    if (gpu_launched) {
+                        uint64_t dummy_va = 0ULL;
+                        (void)tr->gpu_pass_b_wait(tr->ctx, l, s_tok, &dummy_va);
+                    }
+                    rc = -1;
+                    break;
+                }
             }
 
-            /* Phase E: Epilogue mHC y_routed merge (+ L39 final collapse & lm_head on last super) */
+            /* Wait on concurrent Adreno Vulkan Pass B before OP=18 epilogue fuse */
+            uint64_t y_gpu_va = 0ULL;
+            if (gpu_launched) {
+                const uint64_t t_gw0 = io_stats ? q4_now_ns() : 0ULL;
+                if (tr->gpu_pass_b_wait(tr->ctx, l, s_tok, &y_gpu_va) != 0 || y_gpu_va == 0ULL) {
+                    if (io_stats) io_stats->two_pass_gpu_fallbacks++;
+                    rc = -1;
+                    break;
+                }
+                if (io_stats) {
+                    const uint64_t t_gw1 = q4_now_ns();
+                    if (t_gw1 >= t_gw0) io_stats->two_pass_gpu_wait_ns += (t_gw1 - t_gw0);
+                    io_stats->two_pass_gpu_layers++;
+                    io_stats->two_pass_gpu_experts += (uint64_t)gpu_experts;
+                    io_stats->two_pass_gpu_pairs   += (uint64_t)gpu_pairs;
+                }
+            }
+
+            /* Phase E: Epilogue mHC y_routed (+ optional y_gpu) merge (+ L39 final collapse & lm_head on last super) */
             {
                 const bool is_last_layer = (l + 1u == n_layers);
                 uint32_t eflags = tr->base_flags;
@@ -3756,6 +4063,14 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                                    h_va, l_va, ot_va, &ce) != 0) {
                     rc = -1;
                     break;
+                }
+                if (y_gpu_va != 0ULL) {
+                    /* #916/#920: Fused 1-pass HVX epilogue: y_routed + y_gpu (arg[1]=0ULL when GPU-only) */
+                    ce.arg[3]      = y_gpu_va;
+                    ce.accel_mask |= Q4_ACCEL_GPU_PREFILL_MOE;
+                    if (npu_pairs == 0u) {
+                        ce.arg[1] = 0ULL;
+                    }
                 }
                 if (super_df_va != 0ULL) {
                     ce.aux_vaddr = super_df_va;
@@ -4069,6 +4384,19 @@ struct q4_engine {
     bool                tp_df_taps_is_rpcmem;
     bool                tp_df_taps_dsp_mapped;
     bool                tp_df_taps_va_mapped;
+    /* #916/#944: Optional [k_super, 2048] FP32 32-bit DSP VA y_gpu buffer + Vulkan CoopMat Pass B executor
+     * (strictly 0 B when --gpu-pass-b OFF; #944 aliases arena.dense_io_off for +0 B T1 VA / RAM!). */
+    uint8_t            *tp_ygpu_ptr;
+    uint64_t            tp_ygpu_va;
+    int32_t             tp_ygpu_fd;
+    size_t              tp_ygpu_byte_off;
+    size_t              tp_ygpu_bytes;
+    bool                tp_ygpu_is_rpcmem;
+    bool                tp_ygpu_dsp_mapped;
+    bool                tp_ygpu_va_mapped;
+    bool                tp_ygpu_aliases_dense_io;
+    q4_tier2_gpu_t     *tp_gpu_vk;
+    bool                tp_gpu_pass_b_ready;
 
     pthread_mutex_t     stat_mu;
     q4_turn_timings_t   live_timings;
@@ -5760,6 +6088,66 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         }
     }
 
+    /* 3b. #944: Set up Pass B [k_super, 2048] FP32 y_gpu AFTER T1 slabs so T1_exp NEVER loses a
+     *     64 MiB slab! On Wave-13C (fitq_dense > 0) or when DFlash2 isn't mapped, alias directly onto
+     *     two_pass_arena.layout.dense_io_off (+0 B 32-bit VA, +0 B RAM, 40/40 layers safe!). On
+     *     Wave-13B + DFlash2, use leftover post-T1 <64 MiB slack if available, else alias dense_io_off
+     *     (guarded to layers < df2_min_tap_layer). Strictly 0 B when --gpu-pass-b is OFF! */
+    if (eng->two_pass_arena.va_mapped &&
+        eng->cfg.gpu_pass_b && eng->cfg.gpu_pass_b_frac > 0u) {
+        const uint32_t yg_ks = eng->two_pass_arena.layout.k_super;
+        const size_t   yg_tb = (size_t)yg_ks * Q4_HIDDEN_SIZE * sizeof(float);
+        const bool want_dedicated = (eng->has_df_mapped && eng->hw.fitq_dense_tensor_count == 0u);
+        if (want_dedicated && t1_used + yg_tb + reserve_tail <= t1_cap) {
+            void *yg_p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, yg_tb);
+            if (yg_p) {
+                int yg_fd = rpcmem_to_fd(yg_p);
+                int32_t ymrc = -1;
+                uint64 yva = 0ULL, ypa = 0ULL;
+                if (yg_fd >= 0 &&
+                    fastrpc_mmap(CDSP_DOMAIN_ID, yg_fd, yg_p, 0, yg_tb, FASTRPC_MAP_FD) == 0) {
+                    if (q4_dsp_map_fd_va(eng->dsp_h, yg_fd, &ymrc, &yva, &ypa) == 0 &&
+                        ymrc == 0 && yva != 0ULL && yva <= 0xFFFFFFFFULL) {
+                        memset(yg_p, 0, yg_tb);
+                        dmabuf_sync_dir(yg_fd, true);
+                        eng->tp_ygpu_ptr              = (uint8_t *)yg_p;
+                        eng->tp_ygpu_va               = yva;
+                        eng->tp_ygpu_fd               = yg_fd;
+                        eng->tp_ygpu_byte_off         = 0u;
+                        eng->tp_ygpu_bytes            = yg_tb;
+                        eng->tp_ygpu_is_rpcmem        = true;
+                        eng->tp_ygpu_dsp_mapped       = true;
+                        eng->tp_ygpu_va_mapped        = true;
+                        eng->tp_ygpu_aliases_dense_io = false;
+                        t1_used   += yg_tb;
+                        tot_alloc += yg_tb;
+                    } else {
+                        (void)fastrpc_munmap(CDSP_DOMAIN_ID, yg_fd, yg_p, yg_tb);
+                        rpcmem_free(yg_p);
+                    }
+                } else {
+                    rpcmem_free(yg_p);
+                }
+            }
+        }
+        if (!eng->tp_ygpu_va_mapped &&
+            eng->two_pass_arena.base_ptr != NULL &&
+            eng->two_pass_arena.dmabuf_fd >= 0 &&
+            eng->two_pass_arena.dsp_vaddr != 0ULL &&
+            yg_tb <= eng->two_pass_arena.layout.dense_io_main_bytes) {
+            const size_t doff = eng->two_pass_arena.layout.dense_io_off;
+            eng->tp_ygpu_ptr              = eng->two_pass_arena.base_ptr + doff;
+            eng->tp_ygpu_va               = eng->two_pass_arena.dsp_vaddr + (uint64_t)doff;
+            eng->tp_ygpu_fd               = eng->two_pass_arena.dmabuf_fd;
+            eng->tp_ygpu_byte_off         = doff;
+            eng->tp_ygpu_bytes            = yg_tb;
+            eng->tp_ygpu_is_rpcmem        = false;
+            eng->tp_ygpu_dsp_mapped       = false;
+            eng->tp_ygpu_va_mapped        = true;
+            eng->tp_ygpu_aliases_dense_io = true;
+        }
+    }
+
     /* 4. Allocate Tier-2 warm RAM pool:
      *   - Q4_T2_DMA40 (#129/#134): cached rpcmem_alloc2 + fastrpc_mmap(FASTRPC_MAP_FD_EXTENDED=17,
      *     fallback DELAYED_EXTENDED=18; NEVER fastrpc_mem_request which is NULL on device!) ->
@@ -6021,6 +6409,9 @@ dma40_fallback:
         if (eng->tp_df_taps_is_rpcmem && eng->tp_df_taps_ptr) {
             db_t1 += eng->tp_df_taps_bytes;
         }
+        if (eng->tp_ygpu_is_rpcmem && eng->tp_ygpu_ptr) {
+            db_t1 += eng->tp_ygpu_bytes;
+        }
         for (uint32_t i = 0; i < eng->n_t2_chunks; i++) {
             if (eng->t2_chunk_is_rpcmem[i]) db_t2 += eng->t2_chunks[i].size_bytes;
         }
@@ -6101,12 +6492,13 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     eng->dsp_caps = cpl.flags;
     if (eng->cfg.verbose && eng->dsp_caps != 0u) {
         fprintf(stderr,
-                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s two_pass_k2048=%s)\n",
+                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s two_pass_k2048=%s gpu_fuse=%s)\n",
                 eng->dsp_caps,
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_DENSE)    ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TREE_VERIFY_K8)    ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_K2048)    ? "yes" : "no");
+                (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_K2048)    ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_GPU_FUSE) ? "yes" : "no");
     }
     {
         uint32_t dsp_rev = __atomic_load_n(&eng->ring->dsp_arch_rev, __ATOMIC_ACQUIRE);
@@ -6212,6 +6604,21 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             local.gdn_hmx_pp = q4_parse_gdn_hmx_pp_env(env_pp);
         }
     }
+    if (!local.gpu_pass_b_explicit) {
+        const char *env_gpb = getenv("Q4_GPU_PASS_B");
+        if (env_gpb && env_gpb[0]) {
+            local.gpu_pass_b = q4_parse_gpu_pass_b_env(env_gpb);
+        }
+    }
+    if (!local.gpu_pass_b_frac_explicit) {
+        const char *env_frac = getenv("Q4_GPU_PASS_B_FRAC");
+        if (env_frac && env_frac[0]) {
+            local.gpu_pass_b_frac = q4_parse_gpu_pass_b_frac_env(env_frac, local.gpu_pass_b_frac);
+        }
+    }
+    if (local.gpu_pass_b_frac > Q4_GPU_PASS_B_FRAC_MAX) {
+        local.gpu_pass_b_frac = Q4_GPU_PASS_B_FRAC_MAX;
+    }
 
     if (local.shortlist_k == 0u)                 local.shortlist_k = Q4_SHORTLIST_K_DEFAULT;
     else if (local.shortlist_k < Q4_SHORTLIST_K_MIN) local.shortlist_k = Q4_SHORTLIST_K_MIN;
@@ -6222,6 +6629,8 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->cfg = local;
     eng->dsp_max_batch_k = q4_engine_resolve_dsp_max_batch_k(local.prefill_mode, local.prefill_chunk);
     eng->ring_fd = -1;
+    eng->tp_df_taps_fd = -1;
+    eng->tp_ygpu_fd = -1;
     pthread_mutex_init(&eng->stat_mu, NULL);
     atomic_init(&eng->abort_flag, false);
     atomic_init(&eng->power_mode, 1u);
@@ -6724,6 +7133,60 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     "[q4-npu] WARN: failed allocating two-pass arena (k_super=%u); falling back to chunked\n",
                     ks);
         }
+
+        /* Engine v1.2.0 (#916): Opt-in Pass B NPU || Adreno Vulkan CoopMat FP16 co-executor.
+         * Strictly 0 Vulkan objects / 0 GPU RAM unless --gpu-pass-b / Q4_GPU_PASS_B=1! */
+        if (alloc_ok && eng->cfg.gpu_pass_b && eng->cfg.gpu_pass_b_frac > 0u) {
+            const bool cap_ok = eng->dsp_ring_active &&
+                                ((eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_GPU_FUSE) != 0u);
+            if (cap_ok && eng->tp_ygpu_va_mapped &&
+                eng->two_pass_arena.dmabuf_fd >= 0 &&
+                eng->cfg.tier2_mode == Q4_T2_DMA40 &&
+                eng->n_t2_chunks > 0u) {
+                uint32_t inter = eng->rm_hdr.expert_inter_size
+                               ? eng->rm_hdr.expert_inter_size : Q4_EXPERT_INTER;
+                q4_tier2_gpu_t *gvk = q4_tier2_gpu_create(inter, local.verbose);
+                if (gvk && q4_tier2_gpu_supports_coop_pass_b(gvk) &&
+                    q4_tier2_gpu_register_chunks(gvk, eng->t2_chunks, eng->n_t2_chunks, local.verbose) > 0u &&
+                    q4_tier2_gpu_bind_pass_b_buffers(
+                        gvk,
+                        eng->two_pass_arena.dmabuf_fd,
+                        eng->two_pass_arena.layout.total_bytes,
+                        eng->two_pass_arena.layout.x_moe_off,
+                        eng->tp_ygpu_fd,
+                        eng->tp_ygpu_byte_off,
+                        eng->tp_ygpu_bytes,
+                        local.verbose) == 0) {
+                    eng->tp_gpu_vk           = gvk;
+                    eng->tp_gpu_pass_b_ready = true;
+                    /* #939 / #578: Avoid kgsl-3d0 dma_resv lock + 512 MiB cache flush on every
+                     * Tier-2 miss when Adreno Vulkan has imported the I/O-coherent DMA-BUF slabs! */
+                    if (eng->ecache && q4_tier2_gpu_is_iocoherent(gvk)) {
+                        q4_ecache_set_gpu_iocoherent(eng->ecache, true);
+                    }
+                    if (local.verbose) {
+                        fprintf(stderr,
+                                "[q4-npu] pass_b_gpu: ENABLED (CoopMat FP16 frac=%u%% y_gpu=%.2f MiB [%s] va=0x%08llx io_coh=%s)\n",
+                                eng->cfg.gpu_pass_b_frac,
+                                (double)eng->tp_ygpu_bytes / (1024.0 * 1024.0),
+                                eng->tp_ygpu_aliases_dense_io ? "alias-dense_io" : "dedicated",
+                                (unsigned long long)eng->tp_ygpu_va,
+                                q4_tier2_gpu_is_iocoherent(gvk) ? "yes" : "no");
+                    }
+                } else {
+                    if (gvk) q4_tier2_gpu_destroy(gvk);
+                    if (local.verbose) {
+                        fprintf(stderr,
+                                "[q4-npu] pass_b_gpu: Vulkan CoopMat FP16 or DMA-BUF bind unavailable; running Solo-NPU\n");
+                    }
+                }
+            } else if (local.verbose) {
+                fprintf(stderr,
+                        "[q4-npu] pass_b_gpu: inactive (cap_gpu_fuse=%d yg_va=%d t2_mode=%s t2_chunks=%u); running Solo-NPU\n",
+                        (int)cap_ok, (int)eng->tp_ygpu_va_mapped,
+                        q4_tier2_mode_to_str(eng->cfg.tier2_mode), eng->n_t2_chunks);
+            }
+        }
     }
 
     init_engine_prefix_cache(eng, &local);
@@ -7118,6 +7581,12 @@ void q4_engine_close(q4_engine_t *eng) {
     if (eng->ecache && eng->cfg.expert_profile_out && eng->cfg.expert_profile_out[0]) {
         (void)q4_ecache_save_profile(eng->ecache, eng->cfg.expert_profile_out);
     }
+    if (eng->tp_gpu_vk) {
+        if (eng->ecache) q4_ecache_set_gpu_iocoherent(eng->ecache, false);
+        q4_tier2_gpu_destroy(eng->tp_gpu_vk);
+        eng->tp_gpu_vk           = NULL;
+        eng->tp_gpu_pass_b_ready = false;
+    }
 
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
     if (eng->ring) {
@@ -7217,6 +7686,20 @@ void q4_engine_close(q4_engine_t *eng) {
                                  eng->tp_df_taps_ptr, eng->tp_df_taps_bytes);
             eng->tp_df_taps_dsp_mapped = false;
         }
+    }
+    if (eng->tp_ygpu_ptr) {
+        if (!eng->tp_ygpu_aliases_dense_io) {
+            if (eng->tp_ygpu_va_mapped && eng->dsp_open && eng->tp_ygpu_fd >= 0) {
+                int32_t urc = 0;
+                (void)q4_dsp_unmap_fd_va(eng->dsp_h, eng->tp_ygpu_fd, &urc);
+            }
+            if (eng->tp_ygpu_dsp_mapped && eng->tp_ygpu_fd >= 0) {
+                (void)fastrpc_munmap(CDSP_DOMAIN_ID, eng->tp_ygpu_fd,
+                                     eng->tp_ygpu_ptr, eng->tp_ygpu_bytes);
+            }
+        }
+        eng->tp_ygpu_va_mapped  = false;
+        eng->tp_ygpu_dsp_mapped = false;
     }
     if (eng->ring && eng->ring_va_mapped && eng->dsp_open) {
         int32_t urc = 0;
@@ -7436,6 +7919,21 @@ void q4_engine_close(q4_engine_t *eng) {
         eng->tp_df_taps_dsp_mapped = false;
         eng->tp_df_taps_va_mapped  = false;
     }
+    if (eng->tp_ygpu_ptr) {
+        if (!eng->tp_ygpu_aliases_dense_io) {
+            if (eng->tp_ygpu_is_rpcmem) rpcmem_free(eng->tp_ygpu_ptr);
+            else free(eng->tp_ygpu_ptr);
+        }
+        eng->tp_ygpu_ptr              = NULL;
+        eng->tp_ygpu_va               = 0ULL;
+        eng->tp_ygpu_fd               = -1;
+        eng->tp_ygpu_byte_off         = 0u;
+        eng->tp_ygpu_bytes            = 0u;
+        eng->tp_ygpu_is_rpcmem        = false;
+        eng->tp_ygpu_dsp_mapped       = false;
+        eng->tp_ygpu_va_mapped        = false;
+        eng->tp_ygpu_aliases_dense_io = false;
+    }
 #else
     free(eng->ring);
     for (uint32_t i = 0; i < eng->n_slabs; i++) free(eng->slabs[i].host_ptr);
@@ -7447,6 +7945,15 @@ void q4_engine_close(q4_engine_t *eng) {
     eng->tp_df_taps_va    = 0ULL;
     eng->tp_df_taps_fd    = -1;
     eng->tp_df_taps_bytes = 0u;
+    if (eng->tp_ygpu_ptr && !eng->tp_ygpu_aliases_dense_io) {
+        free(eng->tp_ygpu_ptr);
+    }
+    eng->tp_ygpu_ptr              = NULL;
+    eng->tp_ygpu_va               = 0ULL;
+    eng->tp_ygpu_fd               = -1;
+    eng->tp_ygpu_byte_off         = 0u;
+    eng->tp_ygpu_bytes            = 0u;
+    eng->tp_ygpu_aliases_dense_io = false;
 #endif
 
     if (eng->io_ctrl_owned_host) {
@@ -11667,7 +12174,16 @@ void q4_engine_reset_two_pass_turn_stats(q4_engine_t *eng) {
     eng->two_pass_stats.two_pass_oracle_prefetches     = 0ULL;
     eng->two_pass_stats.two_pass_l39_skipped_supers    = 0ULL;
     eng->two_pass_stats.two_pass_l39_last_tok_only     = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_layers            = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_experts           = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_pairs             = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_fallbacks         = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_launch_ns         = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_wait_ns           = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_npu_ovl_ns        = 0ULL;
+    eng->two_pass_stats.two_pass_gpu_sync_ns           = 0ULL;
     eng->two_pass_stats.moe_avg_m_per_expert    = 0.0;
+    if (eng->tp_gpu_vk) q4_tier2_gpu_reset_pass_b_prof(eng->tp_gpu_vk);
 }
 
 void q4_engine_get_two_pass_stats(const q4_engine_t *eng, q4_two_pass_stats_t *out) {
@@ -11709,6 +12225,14 @@ typedef struct tp_live_run_ctx {
     uint64_t       sum_mwait;
     uint32_t       tokens_u32[Q4_TWO_PASS_SUB_CHUNK_MAX];
     int32_t        pos3d_tmp[Q4_TWO_PASS_SUB_CHUNK_MAX * 3u];
+    /* #916: Pass B NPU || Adreno CoopMat FP16 scratch buffers & pinned T2 slots */
+    bool           gpu_pb_enabled;
+    uint16_t      *pb_npu_tok;
+    float         *pb_npu_w;
+    uint16_t      *pb_gpu_tok;
+    float         *pb_gpu_w;
+    uint32_t       pb_pinned_t2[Q4_NUM_EXPERTS];
+    uint32_t       pb_n_pinned_t2;
 } tp_live_run_ctx_t;
 
 static int tp_live_fallback_chunked(void *vctx, float *out_logits) {
@@ -12022,6 +12546,136 @@ static void tp_live_before_pass_b(void *vctx, uint32_t layer_id) {
     }
 }
 
+static int tp_live_gpu_pass_b_launch(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                     const q4_two_pass_csr_t *full_csr,
+                                     const uint16_t *full_csr_tok, const float *full_csr_w,
+                                     uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                     float *io_arena_csr_w,
+                                     uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                     uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
+    q4_engine_t *eng = c ? c->eng : NULL;
+    if (out_gpu_launched) *out_gpu_launched = false;
+    if (out_gpu_experts)  *out_gpu_experts  = 0u;
+    if (out_gpu_pairs)    *out_gpu_pairs    = 0u;
+    if (out_npu_pairs)    *out_npu_pairs    = full_csr ? full_csr->total_pairs : 0u;
+
+    if (!c || !c->gpu_pb_enabled || !eng || !eng->tp_gpu_vk || !eng->ecache || !eng->rm_experts ||
+        !c->pb_npu_tok || !c->pb_npu_w || !c->pb_gpu_tok || !c->pb_gpu_w ||
+        !full_csr || !full_csr_tok || !full_csr_w || full_csr->total_pairs == 0u) {
+        return 0;
+    }
+
+    const int cur_therm = atomic_load_explicit(&eng->thermal_status, memory_order_relaxed);
+    if (!q4_two_pass_gpu_should_enable(eng->cfg.gpu_pass_b, eng->cfg.gpu_pass_b_frac,
+                                       eng->dsp_caps,
+                                       q4_tier2_gpu_supports_coop_pass_b(eng->tp_gpu_vk),
+                                       cur_therm)) {
+        return 0;
+    }
+
+    const uint32_t n_exp = full_csr->n_experts ? full_csr->n_experts : Q4_NUM_EXPERTS;
+    const uint32_t inter = eng->rm_hdr.expert_inter_size ? eng->rm_hdr.expert_inter_size : Q4_EXPERT_INTER;
+
+    q4_ecache_t2_gpu_info_t t2_info[Q4_NUM_EXPERTS];
+    if (q4_ecache_query_t2_fitq_layer(eng->ecache, layer_id, eng->rm_experts, n_exp, t2_info) == 0u) {
+        return 0;
+    }
+
+    uint8_t elig[Q4_NUM_EXPERTS];
+    memset(elig, 0, sizeof(elig));
+    const uint32_t base_key = layer_id * n_exp;
+    for (uint32_t e = 0u; e < n_exp; e++) {
+        if (!t2_info[e].eligible) continue;
+        const q4_expert_desc_t *ed = &eng->rm_experts[base_key + e];
+        if (q4_tier2_gpu_supports_expert(eng->tp_gpu_vk, ed, t2_info[e].weights_ptr, inter)) {
+            elig[e] = 1u;
+        }
+    }
+
+    q4_two_pass_csr_t npu_csr, gpu_csr;
+    q4_two_pass_gpu_partition_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (q4_two_pass_partition_csr_npu_gpu(full_csr, full_csr_tok, full_csr_w,
+                                          elig, n_exp,
+                                          eng->cfg.gpu_pass_b_frac,
+                                          Q4_GPU_PASS_B_MIN_M_DEFAULT,
+                                          &npu_csr, c->pb_npu_tok, c->pb_npu_w,
+                                          &gpu_csr, c->pb_gpu_tok, c->pb_gpu_w,
+                                          &pres) != 0 ||
+        pres.gpu_experts == 0u || pres.gpu_pairs == 0u) {
+        return 0;
+    }
+
+    q4_pass_b_gpu_expert_t jobs[Q4_NUM_EXPERTS];
+    uint32_t n_jobs = 0u;
+    for (uint32_t e = 0u; e < n_exp; e++) {
+        const uint32_t s = gpu_csr.off[e];
+        const uint32_t m = gpu_csr.off[e + 1u] - s;
+        if (m == 0u) continue;
+        jobs[n_jobs].desc        = &eng->rm_experts[base_key + e];
+        jobs[n_jobs].weights_ptr = t2_info[e].weights_ptr;
+        jobs[n_jobs].t2_slot_id  = t2_info[e].t2_slot_id;
+        jobs[n_jobs].expert_id   = (uint16_t)e;
+        jobs[n_jobs].csr_off     = s;
+        jobs[n_jobs].csr_cnt     = m;
+        c->pb_pinned_t2[n_jobs]  = t2_info[e].t2_slot_id;
+        n_jobs++;
+    }
+    if (n_jobs == 0u) return 0;
+
+    /* Pin GPU Tier-2 slots (in_flight++) BEFORE async Vulkan submit so concurrent DSP miss
+     * mailbox servicing during OP=17 can NEVER evict any slab Adreno is reading! */
+    q4_ecache_pin_t2_slots(eng->ecache, c->pb_pinned_t2, n_jobs);
+    c->pb_n_pinned_t2 = n_jobs;
+
+    if (q4_tier2_gpu_submit_pass_b_async(eng->tp_gpu_vk, s_tok, jobs, n_jobs,
+                                         c->pb_gpu_tok, c->pb_gpu_w) != 0) {
+        q4_ecache_unpin_t2_slots(eng->ecache, c->pb_pinned_t2, c->pb_n_pinned_t2);
+        c->pb_n_pinned_t2 = 0u;
+        return -1; /* Caller keeps intact full_csr on arena -> lossless Solo-NPU fallback! */
+    }
+
+    /* #950/#953: Adreno GPU is already running in hardware and Hexagon DSP is still quiescent
+     * before OP=17. Publish any Pass-A exact_pf UFS reads that finished during CSR build +
+     * Vulkan submit into sh_slots[]+sh_lookup[] (0.005 ms when io_coh=yes, 0 GPU stall,
+     * NG-ISA-10 safe!) so OP=17 hits them directly instead of pushing them to miss_list[]! */
+    (void)q4_ecache_flush_deferred_syncs(eng->ecache);
+
+    /* Commit disjoint npu_csr into arena->csr_* for concurrent OP=17 */
+    if (io_arena_csr_off) {
+        memcpy(io_arena_csr_off, npu_csr.off, (Q4_NUM_EXPERTS + 1u) * sizeof(uint32_t));
+    }
+    if (pres.npu_pairs > 0u) {
+        memcpy(io_arena_csr_tok, c->pb_npu_tok, (size_t)pres.npu_pairs * sizeof(uint16_t));
+        memcpy(io_arena_csr_w,   c->pb_npu_w,   (size_t)pres.npu_pairs * sizeof(float));
+    }
+    if (out_npu_pairs)    *out_npu_pairs    = pres.npu_pairs;
+    if (out_gpu_experts)  *out_gpu_experts  = pres.gpu_experts;
+    if (out_gpu_pairs)    *out_gpu_pairs    = pres.gpu_pairs;
+    if (out_gpu_launched) *out_gpu_launched = true;
+    return 0;
+}
+
+static int tp_live_gpu_pass_b_wait(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                   uint64_t *out_y_gpu_dsp_va) {
+    tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
+    q4_engine_t *eng = c ? c->eng : NULL;
+    (void)layer_id;
+    (void)s_tok;
+    if (out_y_gpu_dsp_va) *out_y_gpu_dsp_va = 0ULL;
+    if (!c || !eng || !eng->tp_gpu_vk) return -1;
+
+    int wrc = q4_tier2_gpu_wait_pass_b(eng->tp_gpu_vk);
+    if (c->pb_n_pinned_t2 > 0u && eng->ecache) {
+        q4_ecache_unpin_t2_slots(eng->ecache, c->pb_pinned_t2, c->pb_n_pinned_t2);
+        c->pb_n_pinned_t2 = 0u;
+    }
+    if (wrc != 0) return -1;
+    if (out_y_gpu_dsp_va) *out_y_gpu_dsp_va = eng->tp_ygpu_va;
+    return 0;
+}
+
 static int tp_live_read_logits(void *vctx, float *out_logits) {
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
     q4_engine_t *eng = c->eng;
@@ -12202,23 +12856,48 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
         tr.max_k_super          = k_super;
         const uint32_t n_layers = eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS;
         bool has_l39_tap = false;
+        uint32_t min_df_tap_layer = 19u;
         if (eff_df2) {
             const uint32_t n_t = (eng->df_hdr.n_target_layers > 0u &&
                                   eng->df_hdr.n_target_layers <= Q4_DF_NUM_TAPS)
                                ? eng->df_hdr.n_target_layers : Q4_DF_NUM_TAPS;
+            min_df_tap_layer = n_layers;
             for (uint32_t ti = 0u; ti < n_t; ti++) {
                 uint32_t tl = (eng->df_hdr.n_target_layers == Q4_DF_NUM_TAPS)
                             ? eng->df_hdr.target_layer_ids[ti]
                             : (19u + ti * 4u);
-                if (tl + 1u >= n_layers) {
-                    has_l39_tap = true;
-                    break;
-                }
+                if (tl < min_df_tap_layer) min_df_tap_layer = tl;
+                if (tl + 1u >= n_layers) has_l39_tap = true;
             }
         }
-        tr.mtp_start_pos        = mtp_start;
-        tr.loop_active          = loop_active;
-        tr.has_l39_tap          = has_l39_tap;
+        tr.mtp_start_pos             = mtp_start;
+        tr.loop_active               = loop_active;
+        tr.has_l39_tap               = has_l39_tap;
+        tr.gpu_ygpu_aliases_dense_io = eng->tp_ygpu_aliases_dense_io;
+        tr.df2_min_tap_layer         = min_df_tap_layer;
+        /* #916: Optional Engine v1.2.0 Pass B NPU || Adreno Vulkan CoopMat FP16 co-execution */
+        const int cur_therm = atomic_load_explicit(&eng->thermal_status, memory_order_relaxed);
+        const bool live_gpu_pb = live_dsp_ok && eng->tp_gpu_pass_b_ready && eng->tp_gpu_vk &&
+                                 eng->tp_ygpu_va_mapped && eng->tp_ygpu_va != 0ULL &&
+                                 eng->tp_ygpu_bytes >= (size_t)k_super * Q4_HIDDEN_SIZE * sizeof(float) &&
+                                 q4_two_pass_gpu_should_enable(
+                                     eng->cfg.gpu_pass_b, eng->cfg.gpu_pass_b_frac,
+                                     eng->dsp_caps,
+                                     q4_tier2_gpu_supports_coop_pass_b(eng->tp_gpu_vk),
+                                     cur_therm);
+        if (live_gpu_pb) {
+            const size_t cap_pairs = (size_t)eng->two_pass_arena.csr_cap_pairs;
+            lctx.pb_npu_tok = (uint16_t *)malloc(cap_pairs * sizeof(uint16_t));
+            lctx.pb_npu_w   = (float    *)malloc(cap_pairs * sizeof(float));
+            lctx.pb_gpu_tok = (uint16_t *)malloc(cap_pairs * sizeof(uint16_t));
+            lctx.pb_gpu_w   = (float    *)malloc(cap_pairs * sizeof(float));
+            if (lctx.pb_npu_tok && lctx.pb_npu_w && lctx.pb_gpu_tok && lctx.pb_gpu_w) {
+                lctx.gpu_pb_enabled  = true;
+                tr.gpu_pass_b_active = true;
+                tr.gpu_pass_b_launch = tp_live_gpu_pass_b_launch;
+                tr.gpu_pass_b_wait   = tp_live_gpu_pass_b_wait;
+            }
+        }
         if (live_dsp_ok) {
             tr.hidden_out_va = eng->io_scratch_dsp + eng->io_lo.hidden_out_off;
             tr.logits_out_va = eng->io_scratch_dsp + eng->io_lo.logits_out_off;
@@ -12229,9 +12908,28 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
             tr.out_tokens_va = 0ULL;
         }
 
+        const q4_two_pass_stats_t tp_pre = eng->two_pass_stats;
+        if (live_gpu_pb && eng->tp_gpu_vk) {
+            q4_tier2_gpu_reset_pass_b_prof(eng->tp_gpu_vk);
+            /* #950/#953: Pre-ramp VK_PERF_HINT_TYPE_FREQUENCY_MAX_QCOM BEFORE Layer 0 Pass A
+             * on every prefill (P=512 and P=2000) so KGSL DVFS reaches peak clocks before Pass B! */
+            q4_tier2_gpu_set_active(eng->tp_gpu_vk);
+        }
         bool used_fb = false;
         int rc = q4_two_pass_execute_via_cmds(&eng->two_pass_arena, &tr, total_tok, n_layers,
                                               sub_cap, out_logits, &eng->two_pass_stats, &used_fb);
+        /* Power hygiene: always return Adreno governor to DEFAULT immediately after prefill! */
+        if (eng->tp_gpu_vk) {
+            q4_tier2_gpu_set_idle(eng->tp_gpu_vk);
+        }
+        if (lctx.pb_n_pinned_t2 > 0u && eng->ecache) {
+            q4_ecache_unpin_t2_slots(eng->ecache, lctx.pb_pinned_t2, lctx.pb_n_pinned_t2);
+            lctx.pb_n_pinned_t2 = 0u;
+        }
+        free(lctx.pb_npu_tok);
+        free(lctx.pb_npu_w);
+        free(lctx.pb_gpu_tok);
+        free(lctx.pb_gpu_w);
         if (live_dsp_ok && eng->ecache) {
             q4_ecache_drain_prefetch(eng->ecache);
         }
@@ -12249,6 +12947,51 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
                     "[q4-npu] two_pass_l39_skip: skipped_supers=%llu last_tok_only=%llu\n",
                     (unsigned long long)eng->two_pass_stats.two_pass_l39_skipped_supers,
                     (unsigned long long)eng->two_pass_stats.two_pass_l39_last_tok_only);
+            if (eng->two_pass_stats.two_pass_gpu_layers > 0ULL ||
+                eng->two_pass_stats.two_pass_gpu_fallbacks > 0ULL) {
+                fprintf(stderr,
+                        "[q4-npu] pass_b_gpu: layers=%llu experts=%llu pairs=%llu/%llu fallbacks=%llu\n",
+                        (unsigned long long)eng->two_pass_stats.two_pass_gpu_layers,
+                        (unsigned long long)eng->two_pass_stats.two_pass_gpu_experts,
+                        (unsigned long long)eng->two_pass_stats.two_pass_gpu_pairs,
+                        (unsigned long long)eng->two_pass_stats.two_pass_routed_pairs,
+                        (unsigned long long)eng->two_pass_stats.two_pass_gpu_fallbacks);
+                if (eng->tp_gpu_vk && eng->two_pass_stats.two_pass_gpu_layers > tp_pre.two_pass_gpu_layers) {
+                    q4_pass_b_gpu_prof_t gprof;
+                    q4_tier2_gpu_get_pass_b_prof(eng->tp_gpu_vk, &gprof);
+                    const double d_launch = (double)(eng->two_pass_stats.two_pass_gpu_launch_ns  - tp_pre.two_pass_gpu_launch_ns)  / 1e6;
+                    const double d_wait   = (double)(eng->two_pass_stats.two_pass_gpu_wait_ns    - tp_pre.two_pass_gpu_wait_ns)    / 1e6;
+                    const double d_ovl    = (double)(eng->two_pass_stats.two_pass_gpu_npu_ovl_ns - tp_pre.two_pass_gpu_npu_ovl_ns) / 1e6;
+                    const double d_sync   = (double)(eng->two_pass_stats.two_pass_gpu_sync_ns    - tp_pre.two_pass_gpu_sync_ns)    / 1e6;
+                    fprintf(stderr,
+                            "[q4-npu] pass_b_prof: prep_ms=%.1f submit_ms=%.1f wait_ms=%.1f "
+                            "gpu_only_ms=%.1f npu_ovl_ms=%.1f sync_ms=%.1f gpu_mhz=%u/%u "
+                            "(launch_ms=%.1f sb=%llu strips=%llu)\n",
+                            (double)gprof.prep_ns / 1e6,
+                            (double)gprof.submit_ns / 1e6,
+                            d_wait,
+                            (double)gprof.gpu_wall_ns / 1e6,
+                            d_ovl,
+                            d_sync,
+                            gprof.gpu_mhz_start,
+                            gprof.gpu_mhz_peak,
+                            d_launch,
+                            (unsigned long long)gprof.subbatches,
+                            (unsigned long long)gprof.strips);
+                    if (gprof.hw_samples > 0u) {
+                        fprintf(stderr,
+                                "[q4-npu] pass_b_hw_sb0: samples=%u s0=%.1f s1_gu=%.1f s2_swg=%.1f "
+                                "s3_dn=%.1f s4_epi=%.1f s4_red=%.1f ms\n",
+                                gprof.hw_samples,
+                                (double)gprof.hw_s0_ns / 1e6,
+                                (double)gprof.hw_s1_gu_ns / 1e6,
+                                (double)gprof.hw_s2_swg_ns / 1e6,
+                                (double)gprof.hw_s3_dn_ns / 1e6,
+                                (double)gprof.hw_s4_epi_ns / 1e6,
+                                (double)gprof.hw_s4_red_ns / 1e6);
+                    }
+                }
+            }
         }
         if (used_fb) {
             eng->two_pass_dsp_unsupported = true;

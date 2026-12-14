@@ -103,6 +103,8 @@ static void print_usage(const char *prog) {
         "  --diag-noplewait            Diagnostic A/B: skip Engram UFS wait (0ms PLE stall check)\n"
         "  --no-dmabuf-sync            Skip DMA_BUF_IOCTL_SYNC (SM8850 coherent A/B flag)\n"
         "  --gdn-hmx-pp / --no-gdn-hmx-pp Enable/disable Engine v1.1.0 2-Group Ping-Pong HMX GDN (env Q4_GDN_HMX_PP=0|1, def: on)\n"
+        "  --gpu-pass-b / --no-gpu-pass-b Enable/disable Engine v1.2.0 Pass B NPU||Adreno CoopMat FP16 (env Q4_GPU_PASS_B=0|1, def: off)\n"
+        "  --gpu-pass-b-frac <0..60>   %% of Pass B routed pairs offloaded to Adreno CoopMat FP16 (env Q4_GPU_PASS_B_FRAC, def: 34)\n"
         "  --bench-gdn-hmx-pp          Run live DSP kernel_id=12 GDN A/B microbench (K=64 & K=128, HVX bt32 vs HMX PP + cos)\n"
         "  --bench-kernel <id>         Run live DSP bench_kernel <id> (use_ref=1 vs 0; opt --bench-kernel-k <K> --bench-kernel-iters <N>)\n"
         "  --bench                     Run prefill + decode benchmark (table + JSON)\n"
@@ -840,6 +842,19 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--nop-perturb") == 0) { ecfg.nop_perturb = true; }
         else if (strcmp(a, "--gdn-hmx-pp") == 0) { ecfg.gdn_hmx_pp = true; ecfg.gdn_hmx_pp_explicit = true; }
         else if (strcmp(a, "--no-gdn-hmx-pp") == 0) { ecfg.gdn_hmx_pp = false; ecfg.gdn_hmx_pp_explicit = true; }
+        else if (strcmp(a, "--gpu-pass-b") == 0) { ecfg.gpu_pass_b = true; ecfg.gpu_pass_b_explicit = true; }
+        else if (strcmp(a, "--no-gpu-pass-b") == 0) { ecfg.gpu_pass_b = false; ecfg.gpu_pass_b_explicit = true; }
+        else if (strcmp(a, "--gpu-pass-b-frac") == 0) {
+            NEED_ARG();
+            char *endp = NULL;
+            long gpf = strtol(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || gpf < 0L || gpf > (long)Q4_GPU_PASS_B_FRAC_MAX) {
+                fprintf(stderr, "Invalid --gpu-pass-b-frac (use 0..%u)\n", Q4_GPU_PASS_B_FRAC_MAX);
+                return 2;
+            }
+            ecfg.gpu_pass_b_frac = (uint32_t)gpf;
+            ecfg.gpu_pass_b_frac_explicit = true;
+        }
         else if (strcmp(a, "--bench-gdn-hmx-pp") == 0) { mode_bench_gdn_pp = true; }
         else if (strcmp(a, "--bench-kernel") == 0) {
             NEED_ARG();

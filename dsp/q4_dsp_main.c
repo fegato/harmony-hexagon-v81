@@ -1083,7 +1083,8 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             cpl->out_val[2] = (uint64_t)s->n_workers;
             cpl->out_val[3] = (uint64_t)s->hmx_available;
             cpl->flags     |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT | Q4_DSP_CAP_TWO_PASS_DENSE |
-                              Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_TWO_PASS_K2048;
+                              Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_TWO_PASS_K2048 |
+                              Q4_DSP_CAP_TWO_PASS_GPU_FUSE;
             break;
         case Q4_OP_INIT: {
             if (ring) {
@@ -1468,6 +1469,10 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 st = q4_engine_two_pass_pass_a(&s->engine, cmd, cpl);
                 if (!is_dense_batched && st == Q4_OK && sk > 0u && sk <= s->engine.max_batch_k &&
                     top_k <= Q4_MOE_MAX_TOP_K) {
+                    if ((cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) && cmd->arg[1]) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->arg[1],
+                                        (size_t)sk * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
                     if (cmd->arg[2]) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->arg[2],
                                         (size_t)sk * top_k * sizeof(uint16_t));
@@ -1556,6 +1561,16 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 const uint32_t top_k  = cmd->moe_top_k ? (uint32_t)cmd->moe_top_k : hdr_tk;
                 st = q4_engine_two_pass_dense_post(&s->engine, cmd, cpl);
                 if (st == Q4_OK && s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK && top_k <= Q4_MOE_MAX_TOP_K) {
+                    if (cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) {
+                        if (cmd->arg[3]) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->arg[3],
+                                            (size_t)s_tok * Q4_HIDDEN_SIZE * sizeof(float));
+                        }
+                        if (cmd->arg[1]) {
+                            q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1],
+                                                 (size_t)s_tok * Q4_HIDDEN_SIZE * sizeof(float));
+                        }
+                    }
                     if (cmd->arg[5]) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->arg[5],
                                         (size_t)s_tok * top_k * sizeof(uint16_t));
@@ -1595,6 +1610,10 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 const uint32_t s_tok = cmd->batch_k;
                 const uint32_t l     = cmd->layer_id;
                 const uint32_t n_lay = s->engine.rm_hdr ? s->engine.rm_hdr->n_layers : Q4_TRUNK_LAYERS;
+                if (s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK && cmd->arg[3] != 0ULL) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[3],
+                                         (size_t)s_tok * Q4_HIDDEN_SIZE * sizeof(float));
+                }
                 st = q4_engine_two_pass_epilogue(&s->engine, cmd, cpl);
                 if (st == Q4_OK && s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK) {
                     if ((cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) &&

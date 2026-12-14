@@ -16610,6 +16610,1063 @@ static void test_v110_aldrise_877(void) {
     }
 }
 
+/* ============================================================================
+ * Engine v1.2.0 (#916): Pass B NPU || Adreno Vulkan CoopMat FP16 Unit Tests
+ * ============================================================================ */
+typedef struct pb916_mock_ctx {
+    q4_two_pass_arena_t *arena;
+    float               *y_gpu_buf;
+    uint32_t             s_tok;
+    uint32_t             top_k;
+    bool                 fail_launch;
+    bool                 gpu_only;
+    uint32_t             op16_gpu_clean_cnt;
+    uint32_t             op26_gpu_clean_cnt;
+    uint32_t             op17_calls;
+    uint32_t             op18_arg3_set_cnt;
+    uint32_t             op18_arg1_zero_cnt;
+    uint16_t             npu_tok[1024];
+    float                npu_w[1024];
+    uint16_t             gpu_tok[1024];
+    float                gpu_w[1024];
+} pb916_mock_ctx_t;
+
+static float pb916_expert_val(uint32_t layer, uint32_t e, uint32_t d, float x_val) {
+    /* Pure deterministic linear-in-x expert response for exact disjoint sum verification */
+    float gain = 0.01f * (float)(1u + ((layer * 31u + e * 7u + (d & 15u)) % 19u));
+    return x_val * gain;
+}
+
+static int pb916_mock_embed(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    (void)vctx;
+    for (uint32_t t = 0u; t < k_len; t++) {
+        for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
+            float *row = r_all_dst + ((size_t)t * Q4_HC_STREAMS + c) * Q4_HIDDEN_SIZE;
+            for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                row[d] = 0.25f + 0.001f * (float)((tok_off + t + c + d) & 63u);
+            }
+        }
+    }
+    return 0;
+}
+
+static void pb916_fill_pass_a_slice(pb916_mock_ctx_t *m, uint32_t layer, uint32_t sub_off, uint32_t sub_k) {
+    q4_two_pass_arena_t *a = m->arena;
+    for (uint32_t i = 0u; i < sub_k; i++) {
+        const uint32_t t = sub_off + i;
+        const float *r0 = a->r_all + ((size_t)t * Q4_HC_STREAMS) * Q4_HIDDEN_SIZE;
+        float *xm = a->x_moe + (size_t)t * Q4_HIDDEN_SIZE;
+        for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) xm[d] = r0[d] * 0.5f;
+        for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
+            a->h_post_mlp[t * Q4_HC_STREAMS + c] = 0.5f + 0.1f * (float)c;
+        }
+        /* Concentrate routing on 8 hot experts (e=0..7, M=32 each at s_tok=64, top_k=4!) */
+        for (uint32_t k = 0u; k < m->top_k; k++) {
+            uint16_t e = (uint16_t)(((t + layer + k * 2u) & 7u));
+            /* Ensure unique experts per token */
+            e = (uint16_t)(((t & 1u) * 4u + k + layer) & 7u);
+            a->router_idx[t * m->top_k + k] = e;
+            a->router_w[t * m->top_k + k]   = 0.25f;
+        }
+    }
+}
+
+static int pb916_mock_submit(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    pb916_mock_ctx_t *m = (pb916_mock_ctx_t *)vctx;
+    q4_two_pass_arena_t *a = m->arena;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+
+    if (cmd->opcode == Q4_OP_TWO_PASS_DENSE_PRE) {
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A) {
+        if ((cmd->flags & Q4_STEP_FLAG_DENSE_BATCHED) == 0u) {
+            if (cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) m->op16_gpu_clean_cnt++;
+            uint32_t sub_off = (uint32_t)((cmd->arg[1] - (a->dsp_vaddr + a->layout.x_moe_off)) /
+                                          (Q4_HIDDEN_SIZE * sizeof(float)));
+            pb916_fill_pass_a_slice(m, cmd->layer_id, sub_off, cmd->batch_k);
+        }
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_DENSE_POST) {
+        if (cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) m->op26_gpu_clean_cnt++;
+        pb916_fill_pass_a_slice(m, cmd->layer_id, 0u, cmd->batch_k);
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_B) {
+        m->op17_calls++;
+        const uint32_t *off = a->csr_offsets;
+        const uint16_t *tidx = a->csr_tok_idx;
+        const float    *cw   = a->csr_weights;
+        memset(a->y_routed, 0, (size_t)cmd->batch_k * Q4_HIDDEN_SIZE * sizeof(float));
+        for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) {
+            for (uint32_t p = off[e]; p < off[e + 1u]; p++) {
+                uint32_t t = tidx[p];
+                float rw   = cw[p];
+                const float *xm = a->x_moe + (size_t)t * Q4_HIDDEN_SIZE;
+                float *yr       = a->y_routed + (size_t)t * Q4_HIDDEN_SIZE;
+                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                    yr[d] += rw * pb916_expert_val(cmd->layer_id, e, d, xm[d]);
+                }
+            }
+        }
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_EPILOGUE) {
+        const float *yr = (cmd->arg[1] != 0ULL) ? a->y_routed : NULL;
+        const float *yg = (cmd->arg[3] != 0ULL) ? (const float *)(uintptr_t)cmd->arg[3] : NULL;
+        if (cmd->arg[3] != 0ULL && (cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) != 0u) {
+            m->op18_arg3_set_cnt++;
+        }
+        if (cmd->arg[1] == 0ULL) {
+            m->op18_arg1_zero_cnt++;
+        }
+        for (uint32_t t = 0u; t < cmd->batch_k; t++) {
+            for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
+                float hp = a->h_post_mlp[t * Q4_HC_STREAMS + c];
+                float *r = a->r_all + ((size_t)t * Q4_HC_STREAMS + c) * Q4_HIDDEN_SIZE;
+                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                    float y = (yr ? yr[t * Q4_HIDDEN_SIZE + d] : 0.0f) +
+                              (yg ? yg[t * Q4_HIDDEN_SIZE + d] : 0.0f);
+                    r[d] += hp * y;
+                }
+            }
+        }
+        return Q4_OK;
+    }
+    return Q4_ERR_BAD_OPCODE;
+}
+
+static int pb916_mock_gpu_launch(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                 const q4_two_pass_csr_t *full_csr,
+                                 const uint16_t *full_csr_tok, const float *full_csr_w,
+                                 uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                 float *io_arena_csr_w,
+                                 uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                 uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    pb916_mock_ctx_t *m = (pb916_mock_ctx_t *)vctx;
+    if (m->fail_launch) return -1;
+
+    q4_two_pass_csr_t npu_csr, gpu_csr;
+    q4_two_pass_gpu_partition_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+
+    if (m->gpu_only) {
+        /* Force 100% of experts onto GPU to test npu_pairs==0 / OP=17 skip / OP=18 arg[1]==0! */
+        memset(&npu_csr, 0, sizeof(npu_csr));
+        gpu_csr = *full_csr;
+        memcpy(m->gpu_tok, full_csr_tok, (size_t)full_csr->total_pairs * sizeof(uint16_t));
+        memcpy(m->gpu_w,   full_csr_w,   (size_t)full_csr->total_pairs * sizeof(float));
+        pres.npu_experts = 0u;
+        pres.npu_pairs   = 0u;
+        pres.gpu_experts = full_csr->n_active_experts;
+        pres.gpu_pairs   = full_csr->total_pairs;
+    } else {
+        uint8_t elig[Q4_NUM_EXPERTS];
+        memset(elig, 1, sizeof(elig));
+        if (q4_two_pass_partition_csr_npu_gpu(full_csr, full_csr_tok, full_csr_w, elig, Q4_NUM_EXPERTS,
+                                              44u, 16u,
+                                              &npu_csr, m->npu_tok, m->npu_w,
+                                              &gpu_csr, m->gpu_tok, m->gpu_w, &pres) != 0) {
+            return -1;
+        }
+    }
+
+    /* Mock GPU Pass B execution writing directly into m->y_gpu_buf */
+    memset(m->y_gpu_buf, 0, (size_t)s_tok * Q4_HIDDEN_SIZE * sizeof(float));
+    for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) {
+        for (uint32_t p = gpu_csr.off[e]; p < gpu_csr.off[e + 1u]; p++) {
+            uint32_t t = m->gpu_tok[p];
+            float rw   = m->gpu_w[p];
+            const float *xm = m->arena->x_moe + (size_t)t * Q4_HIDDEN_SIZE;
+            float *yg       = m->y_gpu_buf + (size_t)t * Q4_HIDDEN_SIZE;
+            for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                yg[d] += rw * pb916_expert_val(layer_id, e, d, xm[d]);
+            }
+        }
+    }
+
+    memcpy(io_arena_csr_off, npu_csr.off, (Q4_NUM_EXPERTS + 1u) * sizeof(uint32_t));
+    if (pres.npu_pairs > 0u) {
+        memcpy(io_arena_csr_tok, m->npu_tok, (size_t)pres.npu_pairs * sizeof(uint16_t));
+        memcpy(io_arena_csr_w,   m->npu_w,   (size_t)pres.npu_pairs * sizeof(float));
+    }
+    *out_npu_pairs    = pres.npu_pairs;
+    *out_gpu_experts  = pres.gpu_experts;
+    *out_gpu_pairs    = pres.gpu_pairs;
+    *out_gpu_launched = (pres.gpu_pairs > 0u);
+    return 0;
+}
+
+static int pb916_mock_gpu_wait(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                               uint64_t *out_y_gpu_dsp_va) {
+    pb916_mock_ctx_t *m = (pb916_mock_ctx_t *)vctx;
+    (void)layer_id;
+    (void)s_tok;
+    *out_y_gpu_dsp_va = (uint64_t)(uintptr_t)m->y_gpu_buf;
+    return 0;
+}
+
+static void test_v120_pass_b_gpu_916(void) {
+    /* 1. Capability bit, default OFF config, and env var parsers */
+    {
+        q4_engine_config_t cfg;
+        q4_engine_config_default(&cfg);
+        CHECK(Q4_DSP_CAP_TWO_PASS_GPU_FUSE == (1u << 12) &&
+              Q4_GPU_PASS_B_FRAC_DEFAULT == 34u &&
+              Q4_GPU_PASS_B_FRAC_MAX == 60u &&
+              !cfg.gpu_pass_b && !cfg.gpu_pass_b_explicit &&
+              cfg.gpu_pass_b_frac == 34u,
+              "#916/#944 Pass B GPU default OFF, default frac=34, Q4_DSP_CAP_TWO_PASS_GPU_FUSE=(1<<12)");
+
+        CHECK(q4_parse_gpu_pass_b_env("1") && q4_parse_gpu_pass_b_env("true") &&
+              q4_parse_gpu_pass_b_env("ON") && q4_parse_gpu_pass_b_env("yes") &&
+              !q4_parse_gpu_pass_b_env(NULL) && !q4_parse_gpu_pass_b_env("") &&
+              !q4_parse_gpu_pass_b_env("0") && !q4_parse_gpu_pass_b_env("off") &&
+              q4_parse_gpu_pass_b_frac_env(NULL, 34u) == 34u &&
+              q4_parse_gpu_pass_b_frac_env("0", 34u) == 0u &&
+              q4_parse_gpu_pass_b_frac_env("35", 34u) == 35u &&
+              q4_parse_gpu_pass_b_frac_env("60", 34u) == 60u &&
+              q4_parse_gpu_pass_b_frac_env("95", 34u) == 60u &&
+              q4_parse_gpu_pass_b_frac_env("-1", 34u) == 34u &&
+              q4_parse_gpu_pass_b_frac_env("bad", 34u) == 34u,
+              "#916/#944 Q4_GPU_PASS_B & Q4_GPU_PASS_B_FRAC env parsers + [0..60] clamping");
+    }
+
+    /* 2. Embedded 20 Pass B CoopMat FP16 SPIR-V 1.6 modules (fused zero-LDS FWHT, 0 xpose),
+     *    C11<->GLSL ABI, & <=9.27 MiB 2-phase 24-xslot HPM layout */
+    {
+        uint32_t pb_spv_bytes = 0u;
+        int rc_spv = q4_tier2_gpu_vk_verify_pb_spirv(&pb_spv_bytes);
+        CHECK(q4_tier2_gpu_vk_pb_shader_count() == 20u && rc_spv == 0 &&
+              pb_spv_bytes >= 150000u && pb_spv_bytes <= 512u * 1024u,
+              "#916/#944 embedded 20 fused Pass B CoopMat FP16 SPIR-V 1.6 modules valid (magic 0x07230203, v1.6)");
+
+        CHECK(q4_tier2_gpu_vk_audit_pb_abi_sizes() == 0,
+              "#916 Pass B C11<->GLSL std430 ABI sizes & field offsets (64/32/32/144 B)");
+
+        q4_vk_hpm_layout_t base_hpm;
+        q4_vk_pb_hpm_layout_t pb_hpm, bad_hpm;
+        int rc_base = q4_tier2_gpu_vk_plan_hpm_layout(512u, 512u, &base_hpm);
+        int rc_pb   = q4_tier2_gpu_vk_plan_pb_hpm_layout(16u, 24u, 512u, &pb_hpm);
+        int rc_bad  = q4_tier2_gpu_vk_plan_pb_hpm_layout(0u, 24u, 512u, &bad_hpm);
+        bool align_ok = ((pb_hpm.off_x_meta | pb_hpm.off_h_meta | pb_hpm.off_h_t |
+                          pb_hpm.off_x_t | pb_hpm.off_c_gu_t | pb_hpm.off_c_dn_t | pb_hpm.off_y_pair) & 4095u) == 0u;
+        /* Verify Perm < Phase A (X^T || C_gu^T) & Perm < Phase B (C_down^T || y_pair) disjointness */
+        bool alias_ok = (pb_hpm.off_x_meta + pb_hpm.sz_x_meta <= pb_hpm.off_h_meta) &&
+                        (pb_hpm.off_h_meta + pb_hpm.sz_h_meta <= pb_hpm.off_h_t) &&
+                        (pb_hpm.off_h_t + pb_hpm.sz_h_t == pb_hpm.perm_end) &&
+                        (pb_hpm.off_x_t == pb_hpm.perm_end) &&
+                        (pb_hpm.off_x_t + pb_hpm.sz_x_t == pb_hpm.off_c_gu_t) &&
+                        (pb_hpm.off_c_gu_t + pb_hpm.sz_c_gu_t <= pb_hpm.total_bytes) &&
+                        (pb_hpm.off_c_dn_t == pb_hpm.perm_end) &&
+                        (pb_hpm.off_c_dn_t + pb_hpm.sz_c_dn_t == pb_hpm.off_y_pair) &&
+                        (pb_hpm.off_y_pair + pb_hpm.sz_y_pair <= pb_hpm.total_bytes);
+        CHECK(rc_base == 0 && rc_pb == 0 && rc_bad != 0 &&
+              q4_tier2_gpu_vk_plan_pb_hpm_layout(16u, 24u, 512u, NULL) != 0 &&
+              align_ok && alias_ok &&
+              pb_hpm.total_bytes == 9457664u &&
+              pb_hpm.total_bytes <= base_hpm.total_bytes,
+              "#944 Pass B fused 2-phase 24-xslot HPM layout (9.02 MiB <= 9.27 MiB existing HPM, +0 B extra!)");
+    }
+
+    /* 3. Graceful Solo-NPU fallback gates + NULL-safe #939 profiler & iocoherent setters */
+    {
+        q4_pass_b_gpu_prof_t gp_null;
+        gp_null.calls = 999ULL;
+        q4_tier2_gpu_get_pass_b_prof(NULL, &gp_null);
+        q4_tier2_gpu_reset_pass_b_prof(NULL);
+        q4_ecache_set_gpu_iocoherent(NULL, true);
+        CHECK(gp_null.calls == 0ULL && gp_null.gpu_mhz_peak == 0u &&
+              q4_two_pass_gpu_should_enable(true,  34u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true,  0) &&
+              q4_two_pass_gpu_should_enable(true,  34u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true,  1) &&
+              !q4_two_pass_gpu_should_enable(false, 34u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true,  0) &&
+              !q4_two_pass_gpu_should_enable(true,  0u,  Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true,  0) &&
+              !q4_two_pass_gpu_should_enable(true,  34u, Q4_DSP_CAP_TWO_PASS_K2048,    true,  0) &&
+              !q4_two_pass_gpu_should_enable(true,  34u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, false, 0) &&
+              !q4_two_pass_gpu_should_enable(true,  34u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true,  2) &&
+              !q4_two_pass_gpu_should_enable(true,  34u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true,  3) &&
+              !q4_tier2_gpu_supports_coop_pass_b(NULL) &&
+              q4_tier2_gpu_bind_pass_b_buffers(NULL, 0, 4096u, 0u, 0, 0u, 4096u, false) != 0 &&
+              q4_tier2_gpu_submit_pass_b_async(NULL, 16u, NULL, 0u, NULL, NULL) != 0 &&
+              q4_tier2_gpu_wait_pass_b(NULL) != 0,
+              "#916/#944 graceful Solo-NPU fallback on disabled/frac=0/no-cap/no-CoopMat/thermal>=2/NULL");
+    }
+
+    /* 4. Disjoint CSR partitioner: exact coverage, zero overlap, eligibility & M>=16 filter, hot-M-first */
+    {
+        const uint32_t k_tok = 512u, top_k = 8u;
+        const uint32_t cap = k_tok * top_k;
+        uint16_t *r_idx   = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *r_w     = (float    *)malloc(cap * sizeof(float));
+        uint16_t *f_tok   = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *f_w     = (float    *)malloc(cap * sizeof(float));
+        uint16_t *n_tok   = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *n_w     = (float    *)malloc(cap * sizeof(float));
+        uint16_t *g_tok   = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *g_w     = (float    *)malloc(cap * sizeof(float));
+
+        /* Skewed realistic distribution: experts 0..63 hot (M=32), 64..127 medium (M=24), 128..255 cold (M=4) */
+        for (uint32_t t = 0u; t < k_tok; t++) {
+            for (uint32_t k = 0u; k < top_k; k++) {
+                uint32_t e;
+                if (k < 4u)      e = (t * 3u + k * 13u) % 64u;
+                else if (k < 7u) e = 64u + ((t * 5u + k * 17u) % 64u);
+                else             e = 128u + ((t * 7u + k) % 128u);
+                r_idx[t * top_k + k] = (uint16_t)e;
+                r_w[t * top_k + k]   = 0.05f + 0.02f * (float)k;
+            }
+        }
+        q4_two_pass_csr_t full_csr;
+        int rc_csr = q4_two_pass_build_csr(r_idx, r_w, k_tok, top_k, Q4_NUM_EXPERTS, f_tok, f_w, &full_csr);
+
+        /* ~65% T2 eligible (skip every 3rd expert to simulate Tier-1 / cold experts) */
+        uint8_t elig[Q4_NUM_EXPERTS];
+        for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) elig[e] = ((e % 3u) != 0u) ? 1u : 0u;
+
+        const uint32_t fracs[5] = { 0u, 20u, 44u, 60u, 90u };
+        bool all_splits_ok = (rc_csr == 0);
+        uint32_t gpu_pairs_44 = 0u, gpu_pairs_60 = 0u, gpu_pairs_90 = 0u;
+        for (uint32_t fi = 0u; fi < 5u; fi++) {
+            q4_two_pass_csr_t npu_csr, gpu_csr;
+            q4_two_pass_gpu_partition_result_t pres;
+            if (q4_two_pass_partition_csr_npu_gpu(&full_csr, f_tok, f_w, elig, Q4_NUM_EXPERTS,
+                                                  fracs[fi], 16u,
+                                                  &npu_csr, n_tok, n_w,
+                                                  &gpu_csr, g_tok, g_w, &pres) != 0) {
+                all_splits_ok = false;
+                break;
+            }
+            if (npu_csr.total_pairs + gpu_csr.total_pairs != full_csr.total_pairs ||
+                npu_csr.n_active_experts + gpu_csr.n_active_experts != full_csr.n_active_experts ||
+                pres.npu_pairs != npu_csr.total_pairs || pres.gpu_pairs != gpu_csr.total_pairs) {
+                all_splits_ok = false;
+            }
+            if (fracs[fi] == 0u && gpu_csr.total_pairs != 0u) all_splits_ok = false;
+            if (fracs[fi] == 44u) gpu_pairs_44 = gpu_csr.total_pairs;
+            if (fracs[fi] == 60u) gpu_pairs_60 = gpu_csr.total_pairs;
+            if (fracs[fi] == 90u) gpu_pairs_90 = gpu_csr.total_pairs;
+
+            for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) {
+                uint32_t fm = full_csr.off[e + 1u] - full_csr.off[e];
+                uint32_t nm = npu_csr.off[e + 1u]  - npu_csr.off[e];
+                uint32_t gm = gpu_csr.off[e + 1u]  - gpu_csr.off[e];
+                /* Strict disjointness & exact copy verification */
+                if (nm > 0u && gm > 0u) all_splits_ok = false;
+                if (nm + gm != fm) all_splits_ok = false;
+                if (gm > 0u) {
+                    if (!elig[e] || gm < 16u) all_splits_ok = false;
+                    if (memcmp(g_tok + gpu_csr.off[e], f_tok + full_csr.off[e], gm * sizeof(uint16_t)) != 0 ||
+                        memcmp(g_w   + gpu_csr.off[e], f_w   + full_csr.off[e], gm * sizeof(float)) != 0) {
+                        all_splits_ok = false;
+                    }
+                } else if (nm > 0u) {
+                    if (memcmp(n_tok + npu_csr.off[e], f_tok + full_csr.off[e], nm * sizeof(uint16_t)) != 0 ||
+                        memcmp(n_w   + npu_csr.off[e], f_w   + full_csr.off[e], nm * sizeof(float)) != 0) {
+                        all_splits_ok = false;
+                    }
+                }
+            }
+        }
+        /* All-ineligible mask must route 0 pairs to GPU */
+        uint8_t zero_elig[Q4_NUM_EXPERTS];
+        memset(zero_elig, 0, sizeof(zero_elig));
+        q4_two_pass_csr_t z_npu, z_gpu;
+        q4_two_pass_gpu_partition_result_t z_res;
+        bool zero_ok = (q4_two_pass_partition_csr_npu_gpu(&full_csr, f_tok, f_w, zero_elig, Q4_NUM_EXPERTS,
+                                                          44u, 16u, &z_npu, n_tok, n_w,
+                                                          &z_gpu, g_tok, g_w, &z_res) == 0 &&
+                        z_res.gpu_pairs == 0u && z_res.npu_pairs == full_csr.total_pairs);
+        CHECK(all_splits_ok && zero_ok &&
+              gpu_pairs_44 >= 1600u && gpu_pairs_44 <= 2000u &&
+              gpu_pairs_60 >= gpu_pairs_44 && gpu_pairs_90 == gpu_pairs_60,
+              "#916 disjoint csr_npu||csr_gpu exact coverage, zero overlap, M>=16/T2 filter, 44%/60% cap");
+
+        free(r_idx); free(r_w); free(f_tok); free(f_w);
+        free(n_tok); free(n_w); free(g_tok); free(g_w);
+    }
+
+    /* 5. E2E q4_two_pass_execute_via_cmds wire + parity verification (Wave-13B & Wave-13C + fallback + GPU-only) */
+    {
+        const uint32_t s_tok = 64u, top_k = 4u, n_layers = 2u;
+        q4_two_pass_arena_t arena_ref, arena_gpu;
+        int ra = q4_two_pass_arena_init_host(&arena_ref, Q4_TWO_PASS_KSUPER_512, top_k);
+        int rb = q4_two_pass_arena_init_host(&arena_gpu, Q4_TWO_PASS_KSUPER_512, top_k);
+        float *y_gpu_buf = (float *)calloc((size_t)s_tok * Q4_HIDDEN_SIZE, sizeof(float));
+        bool e2e_ok = (ra == 0 && rb == 0 && y_gpu_buf != NULL);
+
+        for (int dense_mode = 0; dense_mode < 2 && e2e_ok; dense_mode++) {
+            pb916_mock_ctx_t m_ref, m_gpu;
+            memset(&m_ref, 0, sizeof(m_ref));
+            memset(&m_gpu, 0, sizeof(m_gpu));
+            m_ref.arena = &arena_ref; m_ref.y_gpu_buf = y_gpu_buf; m_ref.s_tok = s_tok; m_ref.top_k = top_k;
+            m_gpu.arena = &arena_gpu; m_gpu.y_gpu_buf = y_gpu_buf; m_gpu.s_tok = s_tok; m_gpu.top_k = top_k;
+
+            q4_two_pass_dsp_transport_t tr_ref, tr_gpu;
+            memset(&tr_ref, 0, sizeof(tr_ref));
+            memset(&tr_gpu, 0, sizeof(tr_gpu));
+            tr_ref.ctx               = &m_ref;
+            tr_ref.embed_init        = pb916_mock_embed;
+            tr_ref.submit_cmd        = pb916_mock_submit;
+            tr_ref.use_dense_batched = (dense_mode != 0);
+            tr_ref.disable_l39_skip  = true;
+
+            tr_gpu                   = tr_ref;
+            tr_gpu.ctx               = &m_gpu;
+            tr_gpu.gpu_pass_b_active = true;
+            tr_gpu.gpu_pass_b_launch = pb916_mock_gpu_launch;
+            tr_gpu.gpu_pass_b_wait   = pb916_mock_gpu_wait;
+
+            q4_two_pass_stats_t st_ref, st_gpu;
+            memset(&st_ref, 0, sizeof(st_ref));
+            memset(&st_gpu, 0, sizeof(st_gpu));
+            bool fb_ref = false, fb_gpu = false;
+            int r0 = q4_two_pass_execute_via_cmds(&arena_ref, &tr_ref, s_tok, n_layers, 32u, NULL, &st_ref, &fb_ref);
+            int r1 = q4_two_pass_execute_via_cmds(&arena_gpu, &tr_gpu, s_tok, n_layers, 32u, NULL, &st_gpu, &fb_gpu);
+
+            float max_diff = 0.0f;
+            const size_t r_elems = (size_t)s_tok * Q4_HC_STREAMS * Q4_HIDDEN_SIZE;
+            for (size_t i = 0u; i < r_elems; i++) {
+                float d = fabsf(arena_ref.r_all[i] - arena_gpu.r_all[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            bool wire_ok = (m_ref.op16_gpu_clean_cnt == 0u && m_ref.op26_gpu_clean_cnt == 0u &&
+                            m_ref.op18_arg3_set_cnt == 0u &&
+                            m_gpu.op18_arg3_set_cnt == n_layers &&
+                            st_gpu.two_pass_gpu_layers == n_layers &&
+                            st_gpu.two_pass_gpu_pairs > 0u &&
+                            st_gpu.two_pass_gpu_fallbacks == 0u &&
+                            (dense_mode ? (m_gpu.op26_gpu_clean_cnt == n_layers)
+                                        : (m_gpu.op16_gpu_clean_cnt == n_layers * 2u)));
+            if (r0 != 0 || r1 != 0 || fb_ref || fb_gpu || !wire_ok || max_diff > 1e-5f) {
+                e2e_ok = false;
+            }
+        }
+
+        /* Launch-failure fallback: must preserve intact full_csr -> 0.0 bit-exact vs Solo-NPU! */
+        bool fb_exact_ok = false;
+        if (e2e_ok) {
+            pb916_mock_ctx_t m_fb;
+            memset(&m_fb, 0, sizeof(m_fb));
+            m_fb.arena = &arena_gpu; m_fb.y_gpu_buf = y_gpu_buf; m_fb.s_tok = s_tok; m_fb.top_k = top_k;
+            m_fb.fail_launch = true;
+
+            q4_two_pass_dsp_transport_t tr_fb;
+            memset(&tr_fb, 0, sizeof(tr_fb));
+            tr_fb.ctx               = &m_fb;
+            tr_fb.embed_init        = pb916_mock_embed;
+            tr_fb.submit_cmd        = pb916_mock_submit;
+            tr_fb.use_dense_batched = true;
+            tr_fb.disable_l39_skip  = true;
+            tr_fb.gpu_pass_b_active = true;
+            tr_fb.gpu_pass_b_launch = pb916_mock_gpu_launch;
+            tr_fb.gpu_pass_b_wait   = pb916_mock_gpu_wait;
+
+            q4_two_pass_stats_t st_fb;
+            memset(&st_fb, 0, sizeof(st_fb));
+            bool used_fb = false;
+            int rfb = q4_two_pass_execute_via_cmds(&arena_gpu, &tr_fb, s_tok, n_layers, 32u, NULL, &st_fb, &used_fb);
+            const size_t r_bytes = (size_t)s_tok * Q4_HC_STREAMS * Q4_HIDDEN_SIZE * sizeof(float);
+            fb_exact_ok = (rfb == 0 && !used_fb && m_fb.op18_arg3_set_cnt == 0u &&
+                           st_fb.two_pass_gpu_layers == 0u && st_fb.two_pass_gpu_fallbacks == n_layers &&
+                           memcmp(arena_ref.r_all, arena_gpu.r_all, r_bytes) == 0);
+        }
+
+        /* GPU-only layer (npu_pairs == 0): must skip OP=17 & pass OP=18 arg[1]=0ULL, arg[3]=y_gpu_va! */
+        bool gpu_only_ok = false;
+        if (e2e_ok) {
+            pb916_mock_ctx_t m_go;
+            memset(&m_go, 0, sizeof(m_go));
+            m_go.arena = &arena_gpu; m_go.y_gpu_buf = y_gpu_buf; m_go.s_tok = s_tok; m_go.top_k = top_k;
+            m_go.gpu_only = true;
+
+            q4_two_pass_dsp_transport_t tr_go;
+            memset(&tr_go, 0, sizeof(tr_go));
+            tr_go.ctx               = &m_go;
+            tr_go.embed_init        = pb916_mock_embed;
+            tr_go.submit_cmd        = pb916_mock_submit;
+            tr_go.use_dense_batched = true;
+            tr_go.disable_l39_skip  = true;
+            tr_go.gpu_pass_b_active = true;
+            tr_go.gpu_pass_b_launch = pb916_mock_gpu_launch;
+            tr_go.gpu_pass_b_wait   = pb916_mock_gpu_wait;
+
+            q4_two_pass_stats_t st_go;
+            memset(&st_go, 0, sizeof(st_go));
+            bool used_fb = false;
+            int rgo = q4_two_pass_execute_via_cmds(&arena_gpu, &tr_go, s_tok, n_layers, 32u, NULL, &st_go, &used_fb);
+            const size_t r_bytes = (size_t)s_tok * Q4_HC_STREAMS * Q4_HIDDEN_SIZE * sizeof(float);
+            gpu_only_ok = (rgo == 0 && !used_fb && m_go.op17_calls == 0u &&
+                           m_go.op18_arg1_zero_cnt == n_layers && m_go.op18_arg3_set_cnt == n_layers &&
+                           memcmp(arena_ref.r_all, arena_gpu.r_all, r_bytes) == 0);
+        }
+
+        CHECK(e2e_ok && fb_exact_ok && gpu_only_ok,
+              "#916 E2E OP=16/26/17/18 GPU Pass B wire (Wave-13B & 13C), 0-ULP fallback & GPU-only arg[1]=0");
+
+        free(y_gpu_buf);
+        q4_two_pass_arena_free_host(&arena_ref);
+        q4_two_pass_arena_free_host(&arena_gpu);
+    }
+}
+
+static void test_v120_944_win1_and_win2(void) {
+    /* 1. Win 1A: y_gpu dense_io_off aliasing geometry + Wave-13B DFlash2 min_tap_layer guard */
+    {
+        const uint32_t ksupers[3] = {
+            Q4_TWO_PASS_KSUPER_512, Q4_TWO_PASS_KSUPER_1024, Q4_TWO_PASS_KSUPER_2048
+        };
+        bool geom_ok = true;
+        for (int i = 0; i < 3; i++) {
+            q4_two_pass_layout_t lo;
+            if (q4_two_pass_compute_layout(ksupers[i], 8u, &lo) != 0) { geom_ok = false; break; }
+            const size_t y_bytes = (size_t)ksupers[i] * Q4_HIDDEN_SIZE * sizeof(float);
+            const size_t d_off   = lo.dense_io_off;
+            const size_t x_off   = lo.x_moe_off;
+            const bool disjoint_x = (d_off + y_bytes <= x_off) || (x_off + y_bytes <= d_off);
+            if (lo.dense_io_main_bytes < y_bytes || d_off + y_bytes > lo.total_bytes || !disjoint_x) {
+                geom_ok = false;
+            }
+        }
+        CHECK(geom_ok,
+              "#944 Win 1A y_gpu alias at arena.dense_io_off fits & is strictly disjoint from x_moe (512/1024/2048)");
+
+        bool guard_ok = true;
+        /* Dedicated y_gpu: ALL 40 layers allowed across Wave-13B & Wave-13C */
+        for (uint32_t l = 0u; l < 40u; l++) {
+            if (!q4_two_pass_gpu_layer_allowed(true, false, false, true, 0ULL, l, 19u, Q4_TWO_PASS_L39_SKIP_OFF)) {
+                guard_ok = false;
+            }
+            /* Aliased y_gpu on Wave-13C: ALL 40 layers allowed (OP=26 invalidates o_gated + dedicated df2_taps_va) */
+            if (!q4_two_pass_gpu_layer_allowed(true, true, true, true, 0x50000000ULL, l, 19u, Q4_TWO_PASS_L39_SKIP_OFF)) {
+                guard_ok = false;
+            }
+            /* Aliased y_gpu on Wave-13B without DFlash2: ALL 40 layers allowed */
+            if (!q4_two_pass_gpu_layer_allowed(true, true, false, false, 0ULL, l, 19u, Q4_TWO_PASS_L39_SKIP_OFF)) {
+                guard_ok = false;
+            }
+            /* Aliased y_gpu on Wave-13B WITH DFlash2 aliasing dense_io_off: ONLY layers 0..18 allowed! */
+            const bool allow_v4_df2 = q4_two_pass_gpu_layer_allowed(
+                true, true, false, true, 0ULL, l, 19u, Q4_TWO_PASS_L39_SKIP_OFF);
+            if (allow_v4_df2 != (l < 19u)) guard_ok = false;
+        }
+        /* Inactive or L39 skip always blocked */
+        if (q4_two_pass_gpu_layer_allowed(false, false, true, false, 0ULL, 0u, 19u, Q4_TWO_PASS_L39_SKIP_OFF) ||
+            q4_two_pass_gpu_layer_allowed(true,  false, true, false, 0ULL, 39u, 19u, Q4_TWO_PASS_L39_SKIP_ALL) ||
+            q4_two_pass_gpu_layer_allowed(true,  false, true, false, 0ULL, 39u, 19u, Q4_TWO_PASS_L39_SKIP_LAST_TOK_ONLY)) {
+            guard_ok = false;
+        }
+        CHECK(guard_ok,
+              "#944 Win 1A q4_two_pass_gpu_layer_allowed: 40/40 Wave-13C & non-DF2 Wave-13B, 19/40 Wave-13B+DF2 alias");
+
+        /* E2E mock: verify 19 GPU layers on aliased Wave-13B+DF2 vs 24/24 on aliased Wave-13C+dedicated DF2 */
+        q4_two_pass_arena_t ar;
+        const uint32_t s_tok = 32u, top_k = 4u, n_layers = 24u;
+        float *yg = (float *)calloc((size_t)s_tok * Q4_HIDDEN_SIZE, sizeof(float));
+        bool e2e_alias_ok = (q4_two_pass_arena_init_host(&ar, Q4_TWO_PASS_KSUPER_512, top_k) == 0 && yg != NULL);
+        if (e2e_alias_ok) {
+            pb916_mock_ctx_t m1, m2;
+            memset(&m1, 0, sizeof(m1));
+            memset(&m2, 0, sizeof(m2));
+            m1.arena = &ar; m1.y_gpu_buf = yg; m1.s_tok = s_tok; m1.top_k = top_k;
+            m2.arena = &ar; m2.y_gpu_buf = yg; m2.s_tok = s_tok; m2.top_k = top_k;
+
+            q4_two_pass_dsp_transport_t tr1, tr2;
+            memset(&tr1, 0, sizeof(tr1));
+            tr1.ctx                       = &m1;
+            tr1.embed_init                = pb916_mock_embed;
+            tr1.submit_cmd                = pb916_mock_submit;
+            tr1.use_dense_batched         = false;
+            tr1.capture_df2_taps          = true;
+            tr1.df2_taps_va               = 0ULL;
+            tr1.disable_l39_skip          = true;
+            tr1.gpu_pass_b_active         = true;
+            tr1.gpu_ygpu_aliases_dense_io = true;
+            tr1.df2_min_tap_layer         = 19u;
+            tr1.gpu_pass_b_launch         = pb916_mock_gpu_launch;
+            tr1.gpu_pass_b_wait           = pb916_mock_gpu_wait;
+
+            q4_two_pass_stats_t st1, st2;
+            memset(&st1, 0, sizeof(st1));
+            memset(&st2, 0, sizeof(st2));
+            bool fb1 = false, fb2 = false;
+            int r1 = q4_two_pass_execute_via_cmds(&ar, &tr1, s_tok, n_layers, 32u, NULL, &st1, &fb1);
+
+            tr2 = tr1;
+            tr2.ctx               = &m2;
+            tr2.use_dense_batched = true;
+            tr2.df2_taps_va       = 0x55000000ULL;
+            int r2 = q4_two_pass_execute_via_cmds(&ar, &tr2, s_tok, n_layers, 32u, NULL, &st2, &fb2);
+
+            e2e_alias_ok = (r1 == 0 && !fb1 && st1.two_pass_gpu_layers == 19u && m1.op18_arg3_set_cnt == 19u &&
+                            r2 == 0 && !fb2 && st2.two_pass_gpu_layers == 24u && m2.op18_arg3_set_cnt == 24u);
+        }
+        CHECK(e2e_alias_ok,
+              "#944 Win 1A E2E aliased y_gpu executes 19/24 layers on Wave-13B+DF2(alias) & 24/24 on Wave-13C");
+        free(yg);
+        q4_two_pass_arena_free_host(&ar);
+    }
+
+    /* 2. Win 2 (#939 §0): Decode K=1..8 DMA_BUF_IOCTL_SYNC flush_thresh batching helper */
+    {
+        bool ft_ok = (q4_ecache_compute_flush_thresh(1u,  8, true,  false) == 1u) &&
+                     (q4_ecache_compute_flush_thresh(2u,  8, true,  false) == 2u) &&
+                     (q4_ecache_compute_flush_thresh(3u,  8, true,  false) == 3u) &&
+                     (q4_ecache_compute_flush_thresh(4u,  8, true,  false) == 4u) &&
+                     (q4_ecache_compute_flush_thresh(6u,  8, true,  false) == 4u) &&
+                     (q4_ecache_compute_flush_thresh(7u,  8, true,  false) == 4u) &&
+                     (q4_ecache_compute_flush_thresh(8u,  8, true,  false) == 8u) &&
+                     (q4_ecache_compute_flush_thresh(12u, 4, true,  false) == 4u) &&
+                     (q4_ecache_compute_flush_thresh(4u,  2, true,  false) == 2u) &&
+                     (q4_ecache_compute_flush_thresh(8u,  8, false, false) == 1u) &&
+                     (q4_ecache_compute_flush_thresh(8u,  8, true,  true)  == 1u) &&
+                     (q4_ecache_compute_flush_thresh(8u,  1, true,  false) == 1u);
+        CHECK(ft_ok,
+              "#944 Win 2 (#939 §0) decode K=1..8 DMA_BUF_IOCTL_SYNC batch threshold (n>=2 -> batched, !sync/nobatch -> 1)");
+    }
+
+    /* 3. Win 2 (#939 §0): Steady-state full-T1+full-T2 dma40 decode direct SLRU eviction
+     *    (0 demote_t1_to_t2, respects DSP ref_count & Vulkan in_flight pins, NG-ISA-10 sh_slots safe!) */
+    {
+        char mp[256];
+        snprintf(mp, sizeof(mp), "/tmp/q4_test_944_t2ev_%d.bin", (int)getpid());
+        const uint32_t n_layers = 1u, n_exp = 12u, total_exp = n_layers * n_exp;
+        const uint32_t stride = 4096u;
+        q4_expert_loc_t locs[12];
+        FILE *fp = fopen(mp, "wb");
+        CHECK(fp != NULL, "#944 create temp expert file for direct T2 dma40 decode eviction test");
+        if (fp) {
+            uint8_t page[4096];
+            for (uint32_t k = 0u; k < total_exp; k++) {
+                memset(page, (int)(0x30u + k), sizeof(page));
+                fwrite(page, 1u, sizeof(page), fp);
+                locs[k].file_offset  = (uint64_t)k * stride;
+                locs[k].byte_size    = stride;
+                locs[k].aligned_size = stride;
+            }
+            fclose(fp);
+        }
+
+        int fd1 = open("/dev/null", O_RDONLY);
+        int fd2 = open("/dev/null", O_RDONLY);
+        void *t1_mem = NULL, *t2_mem = NULL;
+        CHECK(posix_memalign(&t1_mem, 4096u, 2u * stride) == 0 &&
+              posix_memalign(&t2_mem, 4096u, 3u * stride) == 0,
+              "#944 alloc T1=2 + T2=3 dma40 slabs");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1_mem, 0x100000ULL, fd1, 0u, 2u * stride };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2_mem, 0x100000000ULL, fd2, 1u, 3u * stride };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, stride, &c1, 1u, 4, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 3u,
+              "#944 ecache created (T1=2, T2=3 dma40)");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[12];
+            q4_exp_slot_t sh_slots[5];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            /* Wave 1 (decode K=1): fill T1 (keys 0,1) and T2 (keys 2,3,4) */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 5u;
+            for (uint32_t i = 0u; i < 5u; i++) {
+                mb.entries[i].layer_id  = 0u;
+                mb.entries[i].expert_id = (uint16_t)i;
+            }
+            mb.dsp_req_seq = 1ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 1ULL,
+                  "#944 fill T1(2)+T2(3) in decode K=1 mode");
+            q4_ecache_release_dma40_pins(ec);
+
+            /* Locate which T2 slots hold keys 2, 3, 4 */
+            uint32_t tid_k2 = sh_lookup[2] - 2u;
+            uint32_t tid_k3 = sh_lookup[3] - 2u;
+            uint32_t tid_k4 = sh_lookup[4] - 2u;
+            CHECK(sh_lookup[0] < 2u && sh_lookup[1] < 2u &&
+                  sh_lookup[2] >= 2u && sh_lookup[2] < 5u &&
+                  sh_lookup[3] >= 2u && sh_lookup[3] < 5u &&
+                  sh_lookup[4] >= 2u && sh_lookup[4] < 5u,
+                  "#944 initial decode placement: keys 0..1 in T1, keys 2..4 in T2 dma40");
+
+            /* Warm T1 keys 0..1 via decode hits (freq=2, decay_score=2.0 > T2 keys 2..4 freq=1, score=1.0)
+             * so under #951 unified T1+T2 SLRU, T2 holds the strictly colder victims! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 0u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 1u;
+            mb.dsp_req_seq = 2ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 2ULL,
+                  "#944 warm T1 keys 0..1 via decode hits");
+            q4_ecache_release_dma40_pins(ec);
+
+            /* Pin tid_k2 via DSP ref_count=1 and tid_k3 via Vulkan in_flight pin -> ONLY tid_k4 evictable! */
+            __atomic_store_n(&sh_slots[2u + tid_k2].ref_count, 1u, __ATOMIC_RELEASE);
+            q4_ecache_pin_t2_slots(ec, &tid_k3, 1u);
+            const uint32_t prev_sh_key_k4 = sh_slots[2u + tid_k4].packed_key;
+
+            /* Wave 2 (steady-state decode K=1): cold miss key=5 MUST evict tid_k4 directly in T2! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+            mb.entries[0].layer_id  = 0u;
+            mb.entries[0].expert_id = 5u;
+            mb.dsp_req_seq = 3ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 3ULL,
+                  "#944 steady-state decode K=1 cold miss key=5 succeeds with T1+T2 full");
+
+            const uint64_t expected_va = 0x100000000ULL + (uint64_t)tid_k4 * stride;
+            const bool midwave_safe =
+                (mb.entries[0].slot_dsp_vaddr == expected_va) &&
+                (mb.entries[0].assigned_slot == Q4_SLOT_INVALID) &&
+                (sh_lookup[4] == Q4_SLOT_INVALID) &&
+                (sh_lookup[5] == Q4_SLOT_INVALID) &&
+                (sh_slots[2u + tid_k4].packed_key == prev_sh_key_k4) && /* NG-ISA-10: no mid-wave sh_slots write! */
+                (sh_lookup[2] == 2u + tid_k2) &&                        /* ref_count>0 slot preserved! */
+                (sh_lookup[3] == 2u + tid_k3) &&                        /* in_flight>0 slot preserved! */
+                (((const uint8_t *)t2_mem)[tid_k4 * stride] == (uint8_t)(0x30u + 5u));
+
+            q4_ecache_release_dma40_pins(ec);
+            const bool quiescent_pub =
+                (sh_lookup[5] == 2u + tid_k4) &&
+                (sh_slots[2u + tid_k4].state == Q4_SLOT_READY) &&
+                (sh_slots[2u + tid_k4].packed_key == q4_pack_expert_key(0u, 5u));
+
+            q4_expert_cache_stats_t st1;
+            q4_ecache_get_stats(ec, &st1);
+            CHECK(midwave_safe && quiescent_pub &&
+                  st1.t2_direct_stages == 4ULL && st1.t2_demotions == 0ULL && st1.evictions == 1ULL,
+                  "#944 Win 2 steady-state decode evicts ONLY unpinned T2 slot (0 demotions, NG-ISA-10 safe)");
+
+            /* Unpin DSP & Vulkan slots, then run decode K=4 burst of 3 cold misses (keys 6,7,8):
+             * ALL 3 must stage directly into T2 with 0 demotions, hot T1 intact, & coalesced syncs! */
+            __atomic_store_n(&sh_slots[2u + tid_k2].ref_count, 0u, __ATOMIC_RELEASE);
+            q4_ecache_unpin_t2_slots(ec, &tid_k3, 1u);
+            const uint64_t sync_before = st1.dmabuf_sync_calls;
+
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 4u; mb.n_misses = 3u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 6u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 7u;
+            mb.entries[2].layer_id = 0u; mb.entries[2].expert_id = 8u;
+            mb.dsp_req_seq = 4ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 4ULL,
+                  "#944 decode K=4 3-miss steady-state burst succeeds");
+            q4_ecache_release_dma40_pins(ec);
+
+            q4_expert_cache_stats_t st2;
+            q4_ecache_get_stats(ec, &st2);
+            const uint64_t sync_delta = st2.dmabuf_sync_calls - sync_before;
+            bool burst_ok = (sh_lookup[0] < 2u && sh_lookup[1] < 2u) &&
+                            (sh_lookup[6] >= 2u && sh_lookup[6] < 5u) &&
+                            (sh_lookup[7] >= 2u && sh_lookup[7] < 5u) &&
+                            (sh_lookup[8] >= 2u && sh_lookup[8] < 5u) &&
+                            (st2.t2_direct_stages == 7ULL) &&
+                            (st2.t2_demotions == 0ULL) &&
+                            (sync_delta == 1ULL); /* 3 misses on 1 T2 fd -> 1 coalesced DMA_BUF_IOCTL_SYNC! */
+            CHECK(burst_ok,
+                  "#944 Win 2 decode K=4 3-miss burst: 0 demotions, T1 intact, 3->1 coalesced DMA_BUF_IOCTL_SYNC!");
+            q4_ecache_destroy(ec);
+        }
+        free(t1_mem);
+        free(t2_mem);
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+        unlink(mp);
+    }
+}
+
+typedef struct tp_950_pf_ctx {
+    pb916_mock_ctx_t base;
+    uint32_t         sub_done_calls;
+    uint32_t         last_sub_seen;
+    uint32_t         sync_ctrl_from_dev;
+    uint32_t         sync_ctrl_to_dev;
+} tp_950_pf_ctx_t;
+
+static uint32_t tp_950_on_pass_a_sub_done(void *vctx, uint32_t layer_id, uint32_t sub_off,
+                                          uint32_t sub_k, const uint16_t *router_idx_sub,
+                                          uint32_t top_k) {
+    tp_950_pf_ctx_t *c = (tp_950_pf_ctx_t *)vctx;
+    (void)layer_id; (void)router_idx_sub; (void)top_k;
+    c->sub_done_calls++;
+    c->last_sub_seen = sub_off + sub_k;
+    return 1u;
+}
+
+static void tp_950_sync_ctrl(void *vctx, bool to_device) {
+    tp_950_pf_ctx_t *c = (tp_950_pf_ctx_t *)vctx;
+    if (to_device) c->sync_ctrl_to_dev++;
+    else           c->sync_ctrl_from_dev++;
+}
+
+static void test_v120_950_951_unified_and_moewait(void) {
+    /* 1. #951: Unified T1+T2 Zero-Demote SLRU Eviction (12 GB fix: stale T1 evicted IN-PLACE!) */
+    {
+        char mp[128];
+        snprintf(mp, sizeof(mp), "/tmp/q4_test_951_%d.bin", (int)getpid());
+        const uint32_t stride = 4096u;
+        const uint32_t n_exp  = 16u;
+        FILE *fp = fopen(mp, "wb");
+        if (fp) {
+            uint8_t blk[4096];
+            for (uint32_t k = 0u; k < n_exp; k++) {
+                memset(blk, (int)(0x40u + k), sizeof(blk));
+                (void)fwrite(blk, 1, sizeof(blk), fp);
+            }
+            fclose(fp);
+        }
+        q4_expert_loc_t locs[16];
+        for (uint32_t k = 0u; k < n_exp; k++) {
+            locs[k].file_offset  = (uint64_t)k * stride;
+            locs[k].byte_size    = stride;
+            locs[k].aligned_size = stride;
+        }
+        void *t1_mem = NULL, *t2_mem = NULL;
+        int pm1 = posix_memalign(&t1_mem, 4096, 2u * stride);
+        int pm2 = posix_memalign(&t2_mem, 4096, 3u * stride);
+        CHECK(pm1 == 0 && pm2 == 0 && t1_mem != NULL && t2_mem != NULL,
+              "#951 test buffers allocated");
+        int fd1 = open("/dev/null", O_RDONLY);
+        int fd2 = open("/dev/null", O_RDONLY);
+
+        q4_rpc_chunk_desc_t c1;
+        memset(&c1, 0, sizeof(c1));
+        c1.region_id = 10u; c1.dmabuf_fd = fd1;
+        c1.host_ptr = (uint8_t *)t1_mem; c1.dsp_addr = 0x20000000ULL;
+        c1.size_bytes = 2u * stride;
+
+        q4_rpc_chunk_desc_t c2;
+        memset(&c2, 0, sizeof(c2));
+        c2.region_id = 11u; c2.dmabuf_fd = fd2;
+        c2.host_ptr = (uint8_t *)t2_mem; c2.dsp_addr = 0x100000000ULL;
+        c2.size_bytes = 3u * stride;
+
+        q4_expert_cache_t *ec = q4_ecache_create(mp, 1u, n_exp, locs, stride, &c1, 1u, 2, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 3u,
+              "#951 ecache created (T1=2, T2=3 dma40)");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[16];
+            q4_exp_slot_t sh_slots[5];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            /* Subtest A (12 GB fix): Fill T1 (keys 0,1) during cold prefill (batch_k=32 -> score=0, freq=0),
+             * then fill T2 (keys 2,3,4) during active decode (batch_k=1 -> score=1.0, freq=1).
+             * Next steady-state decode miss (key 5) MUST evict a stale T1 slot IN-PLACE with 0 demotions! */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 32u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 0u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 1u;
+            mb.dsp_req_seq = 1ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 1ULL,
+                  "#951 prefill fills T1 (keys 0,1) with cold_admit=1, score=0");
+            q4_ecache_release_dma40_pins(ec);
+
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 3u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 2u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 3u;
+            mb.entries[2].layer_id = 0u; mb.entries[2].expert_id = 4u;
+            mb.dsp_req_seq = 2ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 2ULL,
+                  "#951 decode fills T2 (keys 2,3,4) with active score>0");
+            q4_ecache_release_dma40_pins(ec);
+
+            const uint32_t k0_slot = sh_lookup[0];
+            const uint32_t k1_slot = sh_lookup[1];
+            const uint32_t prev_k0_pk = sh_slots[k0_slot].packed_key;
+            const uint32_t prev_k1_pk = sh_slots[k1_slot].packed_key;
+
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 5u;
+            mb.dsp_req_seq = 3ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 3ULL,
+                  "#951 decode miss key=5 succeeds when T1 is colder than T2");
+
+            /* Mid-wave NG-ISA-10 check: sh_slots[] NOT written mid-wave, VA is 32-bit T1 VA, T2 intact! */
+            const bool t1_va_picked = (mb.entries[0].slot_dsp_vaddr >= 0x20000000ULL &&
+                                       mb.entries[0].slot_dsp_vaddr <  0x20000000ULL + 2u * stride);
+            const bool mid_ng10_ok  = (sh_slots[k0_slot].packed_key == prev_k0_pk &&
+                                       sh_slots[k1_slot].packed_key == prev_k1_pk &&
+                                       sh_lookup[5] == Q4_SLOT_INVALID &&
+                                       sh_lookup[2] >= 2u && sh_lookup[3] >= 2u && sh_lookup[4] >= 2u);
+            q4_ecache_release_dma40_pins(ec);
+            q4_expert_cache_stats_t st_a;
+            q4_ecache_get_stats(ec, &st_a);
+            const bool pub_t1_ok = (sh_lookup[5] < 2u) &&
+                                   (sh_slots[sh_lookup[5]].state == Q4_SLOT_READY) &&
+                                   (sh_slots[sh_lookup[5]].packed_key == q4_pack_expert_key(0u, 5u)) &&
+                                   (((const uint8_t *)t1_mem)[sh_lookup[5] * stride] == (uint8_t)(0x40u + 5u)) &&
+                                   (sh_lookup[2] >= 2u && sh_lookup[3] >= 2u && sh_lookup[4] >= 2u) &&
+                                   (st_a.t2_demotions == 0ULL && st_a.evictions == 1ULL);
+            CHECK(t1_va_picked && mid_ng10_ok && pub_t1_ok,
+                  "#951 12GB fix: stale T1 victim evicted IN-PLACE (0 demotions, warm T2 intact, NG-ISA-10 safe!)");
+
+            /* Subtest B (#951 proportional tie-break): Reset via fresh ecache where T1(2) & T2(3)
+             * all have identical cold score=0, freq=0 -> 5 decode misses must evict across BOTH T1 & T2! */
+            q4_ecache_destroy(ec);
+        }
+
+        ec = q4_ecache_create(mp, 1u, n_exp, locs, stride, &c1, 1u, 2, NULL);
+        if (ec && q4_ecache_attach_tier2(ec, &c2, 1u) == 3u) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[16];
+            q4_exp_slot_t sh_slots[5];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            /* Prefill fills ALL 5 slots (T1=2, T2=3) with identical cold_admit=1, score=0, freq=0 */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 32u; mb.n_misses = 5u;
+            for (uint32_t i = 0u; i < 5u; i++) {
+                mb.entries[i].layer_id = 0u; mb.entries[i].expert_id = (uint16_t)i;
+            }
+            mb.dsp_req_seq = 1ULL;
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_release_dma40_pins(ec);
+
+            uint32_t t1_picks = 0u, t2_picks = 0u;
+            for (uint32_t step = 0u; step < 5u; step++) {
+                uint16_t nk = (uint16_t)(5u + step);
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+                mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = nk;
+                mb.dsp_req_seq = 2ULL + step;
+                (void)q4_ecache_serve_mailbox(ec, &mb);
+                q4_ecache_release_dma40_pins(ec);
+                if (sh_lookup[nk] < 2u) t1_picks++;
+                else if (sh_lookup[nk] < 5u) t2_picks++;
+            }
+            q4_expert_cache_stats_t st_b;
+            q4_ecache_get_stats(ec, &st_b);
+            CHECK(t1_picks == 2u && t2_picks == 3u && st_b.t2_demotions == 0ULL,
+                  "#951 exact-tie proportional aging evicts across BOTH T1(2) and T2(3) with 0 demotions");
+
+            /* Subtest C (#950/#953 non-blocking pf_waits in serve_mailbox):
+             * Kick async exact_pf for key 12 (fills free/cold slot asynchronously) and IMMEDIATELY
+             * invoke serve_mailbox with [prefetched key 12, resident key 5, cold miss key 13]! */
+            q4_ecache_destroy(ec);
+        }
+
+        ec = q4_ecache_create(mp, 1u, n_exp, locs, stride, &c1, 1u, 2, NULL);
+        if (ec && q4_ecache_attach_tier2(ec, &c2, 1u) == 3u) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[16];
+            q4_exp_slot_t sh_slots[5];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            /* Put key 0 in T1 first, then exact_pf keys 1,2,3 (1 into T1, 2..3 into T2) */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 0u;
+            mb.dsp_req_seq = 1ULL;
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_release_dma40_pins(ec);
+
+            const uint16_t pf_ids[3] = { 1u, 2u, 3u };
+            uint32_t npf = q4_ecache_prefetch_exact_async(ec, 0u, pf_ids, 3u);
+
+            /* Immediately serve mixed mailbox: [pf T1 key 1, pf T2 key 2, resident T1 key 0, cold key 4] */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 64u; mb.n_misses = 4u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 1u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 2u;
+            mb.entries[2].layer_id = 0u; mb.entries[2].expert_id = 0u;
+            mb.entries[3].layer_id = 0u; mb.entries[3].expert_id = 4u;
+            mb.dsp_req_seq = 2ULL;
+            int mrc = q4_ecache_serve_mailbox(ec, &mb);
+            bool all_va_ok = (mrc == 0 && mb.host_ack_seq == 2ULL && mb.host_err_count == 0u &&
+                              mb.entries[0].slot_dsp_vaddr != 0ULL &&
+                              mb.entries[1].slot_dsp_vaddr != 0ULL &&
+                              mb.entries[2].slot_dsp_vaddr != 0ULL &&
+                              mb.entries[3].slot_dsp_vaddr != 0ULL);
+            q4_ecache_drain_prefetch(ec);
+            q4_ecache_release_dma40_pins(ec);
+            bool all_pub_ok = (sh_lookup[0] < 5u && sh_lookup[1] < 5u &&
+                               sh_lookup[2] < 5u && sh_lookup[3] < 5u && sh_lookup[4] < 5u);
+            CHECK(npf == 3u && all_va_ok && all_pub_ok,
+                  "#950/#953 non-blocking pf_waits serves [pf T1, pf T2, hit T1, cold miss] cleanly with 0 errors");
+            q4_ecache_destroy(ec);
+        }
+
+        free(t1_mem);
+        free(t2_mem);
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+        unlink(mp);
+    }
+
+    /* 2. #950/#953: Wave-13B final sub-chunk Pass-A prefetch under layer_gpu_pb (0 duplicate sync_ctrl!) */
+    {
+        q4_two_pass_arena_t ar;
+        const uint32_t s_tok = 16u, sub_cap = 4u, top_k = 4u, n_layers = 2u;
+        float *yg = (float *)calloc((size_t)s_tok * Q4_HIDDEN_SIZE, sizeof(float));
+        bool ok = (q4_two_pass_arena_init_host(&ar, Q4_TWO_PASS_KSUPER_512, top_k) == 0 && yg != NULL);
+        if (ok) {
+            tp_950_pf_ctx_t cg, cs;
+            memset(&cg, 0, sizeof(cg));
+            memset(&cs, 0, sizeof(cs));
+            cg.base.arena = &ar; cg.base.y_gpu_buf = yg; cg.base.s_tok = s_tok; cg.base.top_k = top_k;
+            cs.base.arena = &ar; cs.base.y_gpu_buf = yg; cs.base.s_tok = s_tok; cs.base.top_k = top_k;
+
+            q4_two_pass_dsp_transport_t trg, trs;
+            memset(&trg, 0, sizeof(trg));
+            trg.ctx                = &cg;
+            trg.embed_init         = pb916_mock_embed;
+            trg.submit_cmd         = pb916_mock_submit;
+            trg.sync_ctrl          = tp_950_sync_ctrl;
+            trg.on_pass_a_sub_done = tp_950_on_pass_a_sub_done;
+            trg.use_dense_batched  = false;
+            trg.disable_l39_skip   = true;
+            trg.gpu_pass_b_active  = true;
+            trg.gpu_pass_b_launch  = pb916_mock_gpu_launch;
+            trg.gpu_pass_b_wait    = pb916_mock_gpu_wait;
+
+            q4_two_pass_stats_t stg, sts;
+            memset(&stg, 0, sizeof(stg));
+            memset(&sts, 0, sizeof(sts));
+            bool fbg = false, fbs = false;
+            int rg = q4_two_pass_execute_via_cmds(&ar, &trg, s_tok, n_layers, sub_cap, NULL, &stg, &fbg);
+
+            trs = trg;
+            trs.ctx               = &cs;
+            trs.gpu_pass_b_active = false;
+            int rs = q4_two_pass_execute_via_cmds(&ar, &trs, s_tok, n_layers, sub_cap, NULL, &sts, &fbs);
+
+            /* 16 tok / sub_cap 4 = 4 sub-chunks/layer * 2 layers = 8 subs:
+             * - layer_gpu_pb==true:  8 on_pass_a_sub_done (incl. ci==3!), 8 sync_ctrl(false) (0 dup!)
+             * - layer_gpu_pb==false: 6 on_pass_a_sub_done (#843 unchanged), 8 sync_ctrl(false) */
+            ok = (rg == 0 && !fbg && rs == 0 && !fbs &&
+                  cg.sub_done_calls == 8u && cg.last_sub_seen == s_tok && cg.sync_ctrl_from_dev == 8u &&
+                  cs.sub_done_calls == 6u && cs.sync_ctrl_from_dev == 8u);
+        }
+        CHECK(ok,
+              "#950/#953 Wave-13B layer_gpu_pb prefetches final sub-chunk (8 vs 6) with 0 duplicate sync_ctrl");
+        free(yg);
+        q4_two_pass_arena_free_host(&ar);
+    }
+
+    /* 3. #950/#953: q4_tier2_gpu_set_active(NULL) NULL-safety */
+    q4_tier2_gpu_set_active(NULL);
+    CHECK(1, "#950/#953 q4_tier2_gpu_set_active(NULL) is NULL-safe");
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -16665,6 +17722,9 @@ int main(void) {
     test_v110_850_coherency_and_slab_pack();
     test_v110_phase2_864();
     test_v110_aldrise_877();
+    test_v120_pass_b_gpu_916();
+    test_v120_944_win1_and_win2();
+    test_v120_950_951_unified_and_moewait();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

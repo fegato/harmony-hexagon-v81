@@ -1,0 +1,160 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Stage-0 (#944 Fused): vk_pb_prep_x_f16.comp
+//   grid = {(m_pad_max + 7) >> 3, n_xslots, 1}, local = {512, 1, 1} (8xWave64 = T=8 tokens/WG)
+// Reads zero-copy arena x_moe[tok, 2048] FP32 via coalesced vec4 loads -> optional in_signs
+// -> zero-LDS register+Wave64 FWHT(512) -> Wave64 amax + sum -> x_meta + fused LDS transpose
+// directly into HPM X^T[x_slot, 2048, 64] FP16 via coalesced f16vec4 stores (0 xpose dispatch!).
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_pb_common.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) writeonly buffer HpmF16v4Buf {
+    f16vec4 v[];
+} hpm_f16v4;
+
+/* 18.0 KiB bank-conflict-free transpose buffer (1024 rows x 8 cols, stride 9; 2 WGs/SP = 100% wave cap) */
+shared float16_t s_xt[1024][9];
+
+float vec4_max_abs(vec4 v) {
+    vec4 a = abs(v);
+    return max(max(a.x, a.y), max(a.z, a.w));
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint col0 = gl_WorkGroupID.x * 8u;
+    const uint xs   = gl_WorkGroupID.y;
+
+    QvkPbXSlotDescBuf descs = QvkPbXSlotDescBuf(pc.meta_bda);
+    QvkPbXSlotDesc    d     = descs.v[xs];
+
+    const uint xt_base_v4 = (d.x_base_f16 >> 2u) + (col0 >> 2u);
+    const uint c4  = tid & 1u;
+    const uint tr  = tid >> 1u; /* 0..255 */
+    const uint c_s = c4 * 4u;
+
+    /* Workgroup-uniform fast path: all 8 tokens are padding columns (col0 >= m_cnt) */
+    if (col0 >= d.m_cnt) {
+        const f16vec4 zv = f16vec4(float16_t(0.0));
+        for (uint k = 0u; k < 8u; k++) {
+            const uint row = k * 256u + tr;
+            hpm_f16v4.v[xt_base_v4 + row * 16u + c4] = zv;
+        }
+        if (tid < 8u) {
+            QvkPbVec2Wo xm = QvkPbVec2Wo(pc.aux0_bda);
+            xm.v[d.x_meta_off + col0 + tid] = vec2(0.0, 0.0);
+        }
+        return;
+    }
+
+    f16vec4 q0a = f16vec4(float16_t(0.0)), q0b = f16vec4(float16_t(0.0));
+    f16vec4 q1a = f16vec4(float16_t(0.0)), q1b = f16vec4(float16_t(0.0));
+    f16vec4 q2a = f16vec4(float16_t(0.0)), q2b = f16vec4(float16_t(0.0));
+    f16vec4 q3a = f16vec4(float16_t(0.0)), q3b = f16vec4(float16_t(0.0));
+
+    const uint col = col0 + sg; /* 100% subgroup-uniform */
+    if (col < d.m_cnt) {
+        QvkPbU32Ro tids = QvkPbU32Ro(d.tok_ids_bda);
+        const uint tok  = tids.v[col];
+        QvkPbVec4Ro x_in = QvkPbVec4Ro(pc.buf0_bda + uint64_t(tok) * uint64_t(2048u * 4u));
+        const bool has_ins = (d.insign_bda != uint64_t(0));
+        QvkPbU32Ro ins = QvkPbU32Ro(d.insign_bda);
+        const uint l_word = lane >> 2u;
+        const uint l_sh   = (lane & 3u) << 3u;
+        const uint lv     = lane * 2u;
+
+        vec4 a0 = x_in.v[0u   + lv + 0u], a1 = x_in.v[0u   + lv + 1u];
+        vec4 b0 = x_in.v[128u + lv + 0u], b1 = x_in.v[128u + lv + 1u];
+        vec4 c0 = x_in.v[256u + lv + 0u], c1 = x_in.v[256u + lv + 1u];
+        vec4 d0 = x_in.v[384u + lv + 0u], d1 = x_in.v[384u + lv + 1u];
+
+        if (has_ins) {
+            const uint sa = ins.v[0u  + l_word] >> l_sh;
+            const uint sb = ins.v[16u + l_word] >> l_sh;
+            const uint sc = ins.v[32u + l_word] >> l_sh;
+            const uint sd = ins.v[48u + l_word] >> l_sh;
+            a0 = pb_apply_sign4(a0, sa); a1 = pb_apply_sign4(a1, sa >> 4u);
+            b0 = pb_apply_sign4(b0, sb); b1 = pb_apply_sign4(b1, sb >> 4u);
+            c0 = pb_apply_sign4(c0, sc); c1 = pb_apply_sign4(c1, sc >> 4u);
+            d0 = pb_apply_sign4(d0, sd); d1 = pb_apply_sign4(d1, sd >> 4u);
+        }
+
+        pb_fwht_reg8(a0, a1, d.rot_in, lane);
+        pb_fwht_reg8(b0, b1, d.rot_in, lane);
+        pb_fwht_reg8(c0, c1, d.rot_in, lane);
+        pb_fwht_reg8(d0, d1, d.rot_in, lane);
+
+        float mx = max(max(max(vec4_max_abs(a0), vec4_max_abs(a1)),
+                           max(vec4_max_abs(b0), vec4_max_abs(b1))),
+                       max(max(vec4_max_abs(c0), vec4_max_abs(c1)),
+                           max(vec4_max_abs(d0), vec4_max_abs(d1))));
+        QVK_SG_REDUCE_MAX_F32(mx)
+
+        const float inv = (mx > 0.0) ? (1.0 / mx) : 0.0;
+        q0a = f16vec4(a0 * inv); q0b = f16vec4(a1 * inv);
+        q1a = f16vec4(b0 * inv); q1b = f16vec4(b1 * inv);
+        q2a = f16vec4(c0 * inv); q2b = f16vec4(c1 * inv);
+        q3a = f16vec4(d0 * inv); q3b = f16vec4(d1 * inv);
+
+        vec4 s4 = vec4(q0a) + vec4(q0b) + vec4(q1a) + vec4(q1b)
+                + vec4(q2a) + vec4(q2b) + vec4(q3a) + vec4(q3b);
+        float my_sum = (s4.x + s4.y) + (s4.z + s4.w);
+        QVK_SG_REDUCE_SUM_F32(my_sum)
+
+        if (lane == 0u) {
+            QvkPbVec2Wo xm = QvkPbVec2Wo(pc.aux0_bda);
+            xm.v[d.x_meta_off + col] = vec2(mx, my_sum);
+        }
+    } else if (lane == 0u) {
+        QvkPbVec2Wo xm = QvkPbVec2Wo(pc.aux0_bda);
+        xm.v[d.x_meta_off + col] = vec2(0.0, 0.0);
+    }
+
+    const uint r0 = lane * 8u;
+
+    /* Chunk 0: rows 0..1023 -> LDS transpose -> coalesced f16vec4 write directly to X^T */
+    s_xt[r0 + 0u][sg] = q0a.x; s_xt[r0 + 1u][sg] = q0a.y; s_xt[r0 + 2u][sg] = q0a.z; s_xt[r0 + 3u][sg] = q0a.w;
+    s_xt[r0 + 4u][sg] = q0b.x; s_xt[r0 + 5u][sg] = q0b.y; s_xt[r0 + 6u][sg] = q0b.z; s_xt[r0 + 7u][sg] = q0b.w;
+    s_xt[512u + r0 + 0u][sg] = q1a.x; s_xt[512u + r0 + 1u][sg] = q1a.y;
+    s_xt[512u + r0 + 2u][sg] = q1a.z; s_xt[512u + r0 + 3u][sg] = q1a.w;
+    s_xt[512u + r0 + 4u][sg] = q1b.x; s_xt[512u + r0 + 5u][sg] = q1b.y;
+    s_xt[512u + r0 + 6u][sg] = q1b.z; s_xt[512u + r0 + 7u][sg] = q1b.w;
+    memoryBarrierShared();
+    barrier();
+
+    for (uint k = 0u; k < 4u; k++) {
+        const uint row = k * 256u + tr;
+        hpm_f16v4.v[xt_base_v4 + row * 16u + c4] = f16vec4(
+            s_xt[row][c_s + 0u], s_xt[row][c_s + 1u],
+            s_xt[row][c_s + 2u], s_xt[row][c_s + 3u]);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* Chunk 1: rows 1024..2047 -> LDS transpose -> coalesced f16vec4 write directly to X^T */
+    s_xt[r0 + 0u][sg] = q2a.x; s_xt[r0 + 1u][sg] = q2a.y; s_xt[r0 + 2u][sg] = q2a.z; s_xt[r0 + 3u][sg] = q2a.w;
+    s_xt[r0 + 4u][sg] = q2b.x; s_xt[r0 + 5u][sg] = q2b.y; s_xt[r0 + 6u][sg] = q2b.z; s_xt[r0 + 7u][sg] = q2b.w;
+    s_xt[512u + r0 + 0u][sg] = q3a.x; s_xt[512u + r0 + 1u][sg] = q3a.y;
+    s_xt[512u + r0 + 2u][sg] = q3a.z; s_xt[512u + r0 + 3u][sg] = q3a.w;
+    s_xt[512u + r0 + 4u][sg] = q3b.x; s_xt[512u + r0 + 5u][sg] = q3b.y;
+    s_xt[512u + r0 + 6u][sg] = q3b.z; s_xt[512u + r0 + 7u][sg] = q3b.w;
+    memoryBarrierShared();
+    barrier();
+
+    for (uint k = 0u; k < 4u; k++) {
+        const uint row = k * 256u + tr;
+        hpm_f16v4.v[xt_base_v4 + (1024u + row) * 16u + c4] = f16vec4(
+            s_xt[row][c_s + 0u], s_xt[row][c_s + 1u],
+            s_xt[row][c_s + 2u], s_xt[row][c_s + 3u]);
+    }
+}

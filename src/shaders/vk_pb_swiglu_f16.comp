@@ -1,0 +1,180 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Stage-2 (#944 Fused): vk_pb_swiglu_f16.comp
+//   grid = {(m_pad_max + 7) >> 3, n_strips, 1}, local = {256, 1, 1} (4xWave64 = T=8 tokens/WG)
+// Coalesced f16vec4 load + on-the-fly unswizzle of Gate & Up C_gu^T -> zero-LDS register+Wave64
+// FWHT(512) + out_signs + SiLU(gate)*up + Down in_signs + FWHT(512) -> Wave64 amax + sum
+// -> h_meta + coalesced f16vec4 store directly to H^T (ONLY 2 LDS barriers, 0 xpose dispatches!).
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_pb_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer HpmF16v4Buf {
+    f16vec4 v[];
+} hpm_f16v4;
+
+/* 18.0 KiB bank-conflict-free LDS buffers (512 rows x 8 tokens, stride 9; 3 WGs/SP = 12 waves/SP) */
+shared float16_t s_g[512][9];
+shared float16_t s_u[512][9];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg    = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint col0  = gl_WorkGroupID.x * 8u;
+    const uint strip = gl_WorkGroupID.y;
+
+    QvkPbStripMetaBuf sms = QvkPbStripMetaBuf(pc.meta_bda);
+    QvkPbStripMeta    sm  = sms.v[strip];
+
+    const uint h_base_v4 = (sm.h_base_f16 >> 2u) + (col0 >> 2u);
+    const uint c4  = tid & 1u;
+    const uint tr  = tid >> 1u; /* 0..127 */
+    const uint c_s = c4 * 4u;
+
+    /* Workgroup-uniform fast path: all 8 tokens are padding columns (col0 >= m_cnt) */
+    if (col0 >= sm.m_cnt) {
+        const f16vec4 zv = f16vec4(float16_t(0.0));
+        for (uint k = 0u; k < 4u; k++) {
+            const uint row = k * 128u + tr;
+            hpm_f16v4.v[h_base_v4 + row * 16u + c4] = zv;
+        }
+        if (tid < 8u) {
+            QvkPbVec2Wo hm = QvkPbVec2Wo(pc.aux1_bda);
+            hm.v[sm.h_meta_off + col0 + tid] = vec2(0.0, 0.0);
+        }
+        return;
+    }
+
+    /* 1. Coalesced f16vec4 load + on-the-fly unswizzle of C_gate^T & C_up^T into LDS */
+    const uint g_base_v4 = (sm.g_cbase_f16 >> 2u) + (col0 >> 2u);
+    const uint u_base_v4 = (sm.u_cbase_f16 >> 2u) + (col0 >> 2u);
+    for (uint k = 0u; k < 4u; k++) {
+        const uint sw  = k * 128u + tr;
+        const uint row = ((sw & 31u) << 4u) | (sw >> 5u);
+        const f16vec4 gv = hpm_f16v4.v[g_base_v4 + sw * 16u + c4];
+        const f16vec4 uv = hpm_f16v4.v[u_base_v4 + sw * 16u + c4];
+        s_g[row][c_s + 0u] = gv.x; s_g[row][c_s + 1u] = gv.y;
+        s_g[row][c_s + 2u] = gv.z; s_g[row][c_s + 3u] = gv.w;
+        s_u[row][c_s + 0u] = uv.x; s_u[row][c_s + 1u] = uv.y;
+        s_u[row][c_s + 2u] = uv.z; s_u[row][c_s + 3u] = uv.w;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* 2. Preload per-lane Gate/Up srow[8] & sign bits ONCE across both tokens (2x fewer global loads) */
+    QvkPbU32Ro gsr = QvkPbU32Ro(sm.g_srow_bda);
+    const uint gw0 = gsr.v[lane * 4u + 0u], gw1 = gsr.v[lane * 4u + 1u];
+    const uint gw2 = gsr.v[lane * 4u + 2u], gw3 = gsr.v[lane * 4u + 3u];
+    const vec4 gs_lo = vec4(pb_f16_to_f32_exact(gw0 & 0xFFFFu), pb_f16_to_f32_exact(gw0 >> 16u),
+                            pb_f16_to_f32_exact(gw1 & 0xFFFFu), pb_f16_to_f32_exact(gw1 >> 16u));
+    const vec4 gs_hi = vec4(pb_f16_to_f32_exact(gw2 & 0xFFFFu), pb_f16_to_f32_exact(gw2 >> 16u),
+                            pb_f16_to_f32_exact(gw3 & 0xFFFFu), pb_f16_to_f32_exact(gw3 >> 16u));
+
+    QvkPbU32Ro usr = QvkPbU32Ro(sm.u_srow_bda);
+    const uint uw0 = usr.v[lane * 4u + 0u], uw1 = usr.v[lane * 4u + 1u];
+    const uint uw2 = usr.v[lane * 4u + 2u], uw3 = usr.v[lane * 4u + 3u];
+    const vec4 us_lo = vec4(pb_f16_to_f32_exact(uw0 & 0xFFFFu), pb_f16_to_f32_exact(uw0 >> 16u),
+                            pb_f16_to_f32_exact(uw1 & 0xFFFFu), pb_f16_to_f32_exact(uw1 >> 16u));
+    const vec4 us_hi = vec4(pb_f16_to_f32_exact(uw2 & 0xFFFFu), pb_f16_to_f32_exact(uw2 >> 16u),
+                            pb_f16_to_f32_exact(uw3 & 0xFFFFu), pb_f16_to_f32_exact(uw3 >> 16u));
+
+    const uint l_word = lane >> 2u;
+    const uint l_sh   = (lane & 3u) << 3u;
+    const uint gos_b = (sm.g_os_bda != uint64_t(0))     ? (QvkPbU32Ro(sm.g_os_bda).v[l_word] >> l_sh)     : 0u;
+    const uint uos_b = (sm.u_os_bda != uint64_t(0))     ? (QvkPbU32Ro(sm.u_os_bda).v[l_word] >> l_sh)     : 0u;
+    const uint dis_b = (sm.d_insign_bda != uint64_t(0)) ? (QvkPbU32Ro(sm.d_insign_bda).v[l_word] >> l_sh) : 0u;
+
+    const uint g_rot    = sm.rot_packed0 & 0xFFFFu;
+    const uint u_rot    = (sm.rot_packed0 >> 16u) & 0xFFFFu;
+    const uint d_rot_in = sm.rot_packed1 & 0xFFFFu;
+    const uint r0       = lane * 8u;
+    QvkPbVec2Ro xm_buf  = QvkPbVec2Ro(pc.aux0_bda);
+
+    /* 3. Process 2 tokens per Wave64 (r=0,1) in pure registers + Wave64 shuffles (0 barriers!) */
+    for (uint r = 0u; r < 2u; r++) {
+        const uint t   = r * 4u + sg;   /* 0..7, 100% subgroup-uniform */
+        const uint col = col0 + t;      /* 100% subgroup-uniform */
+        if (col < sm.m_cnt) {
+            const vec2  gxm    = xm_buf.v[sm.g_xmeta_off + col];
+            const float g_bias = float(sm.g_c256_eff) * (1.0 / 256.0) * gxm.y;
+            const float g_sc   = gxm.x * sm.g_unit;
+            vec4 glo = (128.0 * vec4(float(s_g[r0 + 0u][t]), float(s_g[r0 + 1u][t]),
+                                     float(s_g[r0 + 2u][t]), float(s_g[r0 + 3u][t])) - g_bias) * (g_sc * gs_lo);
+            vec4 ghi = (128.0 * vec4(float(s_g[r0 + 4u][t]), float(s_g[r0 + 5u][t]),
+                                     float(s_g[r0 + 6u][t]), float(s_g[r0 + 7u][t])) - g_bias) * (g_sc * gs_hi);
+            pb_fwht_reg8(glo, ghi, g_rot, lane);
+            if (sm.g_os_bda != uint64_t(0)) {
+                glo = pb_apply_sign4(glo, gos_b);
+                ghi = pb_apply_sign4(ghi, gos_b >> 4u);
+            }
+            glo = pb_silu4(glo);
+            ghi = pb_silu4(ghi);
+
+            const vec2  uxm    = xm_buf.v[sm.u_xmeta_off + col];
+            const float u_bias = float(sm.u_c256_eff) * (1.0 / 256.0) * uxm.y;
+            const float u_sc   = uxm.x * sm.u_unit;
+            vec4 ulo = (128.0 * vec4(float(s_u[r0 + 0u][t]), float(s_u[r0 + 1u][t]),
+                                     float(s_u[r0 + 2u][t]), float(s_u[r0 + 3u][t])) - u_bias) * (u_sc * us_lo);
+            vec4 uhi = (128.0 * vec4(float(s_u[r0 + 4u][t]), float(s_u[r0 + 5u][t]),
+                                     float(s_u[r0 + 6u][t]), float(s_u[r0 + 7u][t])) - u_bias) * (u_sc * us_hi);
+            pb_fwht_reg8(ulo, uhi, u_rot, lane);
+            if (sm.u_os_bda != uint64_t(0)) {
+                ulo = pb_apply_sign4(ulo, uos_b);
+                uhi = pb_apply_sign4(uhi, uos_b >> 4u);
+            }
+
+            glo *= ulo;
+            ghi *= uhi;
+            if (sm.d_insign_bda != uint64_t(0)) {
+                glo = pb_apply_sign4(glo, dis_b);
+                ghi = pb_apply_sign4(ghi, dis_b >> 4u);
+            }
+            pb_fwht_reg8(glo, ghi, d_rot_in, lane);
+
+            vec4 ma = max(abs(glo), abs(ghi));
+            float mx = max(max(ma.x, ma.y), max(ma.z, ma.w));
+            QVK_SG_REDUCE_MAX_F32(mx)
+
+            const float inv = (mx > 0.0) ? (1.0 / mx) : 0.0;
+            const f16vec4 hlo = f16vec4(glo * inv);
+            const f16vec4 hhi = f16vec4(ghi * inv);
+
+            vec4 hs = vec4(hlo) + vec4(hhi);
+            float my_sum = (hs.x + hs.y) + (hs.z + hs.w);
+            QVK_SG_REDUCE_SUM_F32(my_sum)
+
+            if (lane == 0u) {
+                QvkPbVec2Wo hm = QvkPbVec2Wo(pc.aux1_bda);
+                hm.v[sm.h_meta_off + col] = vec2(mx, my_sum);
+            }
+            s_g[r0 + 0u][t] = hlo.x; s_g[r0 + 1u][t] = hlo.y; s_g[r0 + 2u][t] = hlo.z; s_g[r0 + 3u][t] = hlo.w;
+            s_g[r0 + 4u][t] = hhi.x; s_g[r0 + 5u][t] = hhi.y; s_g[r0 + 6u][t] = hhi.z; s_g[r0 + 7u][t] = hhi.w;
+        } else {
+            if (lane == 0u) {
+                QvkPbVec2Wo hm = QvkPbVec2Wo(pc.aux1_bda);
+                hm.v[sm.h_meta_off + col] = vec2(0.0, 0.0);
+            }
+            const float16_t z = float16_t(0.0);
+            s_g[r0 + 0u][t] = z; s_g[r0 + 1u][t] = z; s_g[r0 + 2u][t] = z; s_g[r0 + 3u][t] = z;
+            s_g[r0 + 4u][t] = z; s_g[r0 + 5u][t] = z; s_g[r0 + 6u][t] = z; s_g[r0 + 7u][t] = z;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* 4. Coalesced f16vec4 store directly to HPM H^T[strip, 512, 64] */
+    for (uint k = 0u; k < 4u; k++) {
+        const uint row = k * 128u + tr;
+        hpm_f16v4.v[h_base_v4 + row * 16u + c4] = f16vec4(
+            s_g[row][c_s + 0u], s_g[row][c_s + 1u],
+            s_g[row][c_s + 2u], s_g[row][c_s + 3u]);
+    }
+}

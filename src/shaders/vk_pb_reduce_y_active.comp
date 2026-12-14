@@ -1,0 +1,42 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Stage-4c: vk_pb_reduce_y_active.comp — coalesced vec4 deterministic CSR reduce
+// strictly over active tokens (cnt > 0) from HPM y_pair -> zero-copy y_gpu DMA-BUF.
+// Grid = {8, n_act, 1}, Local = {64, 1, 1} (1xWave64, descriptorless vk->pipe_layout).
+// Metadata layout at pc.meta_bda:
+//   [0 .. n_act-1]:         tok_id[a]
+//   [n_act .. 2*n_act-1]:   off[a]
+//   [2*n_act .. 3*n_act-1]: cnt[a]
+//   [3*n_act ..]:           pair_ids[]
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QvkVec4Ro { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16)          buffer QvkVec4Rw { vec4 v[]; };
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint v4    = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x; /* 0..511 */
+    const uint a     = gl_WorkGroupID.y;
+    const uint n_act = pc.param0;
+
+    QvkU32Ro csr   = QvkU32Ro(pc.meta_bda);
+    const uint tok = csr.v[a];
+    const uint off = csr.v[n_act + a];
+    const uint cnt = csr.v[2u * n_act + a];
+
+    QvkVec4Ro y_pair = QvkVec4Ro(pc.buf0_bda);
+    vec4 acc = vec4(0.0);
+    const uint pbase = 3u * n_act + off;
+    for (uint k = 0u; k < cnt; k++) {
+        const uint p = csr.v[pbase + k];
+        acc += y_pair.v[p * 512u + v4];
+    }
+
+    QvkVec4Rw y_out = QvkVec4Rw(pc.buf1_bda);
+    y_out.v[tok * 512u + v4] += acc;
+}

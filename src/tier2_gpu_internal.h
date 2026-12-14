@@ -34,7 +34,27 @@ typedef struct q4_tier2_gpu_ops {
                              uint32_t n_jobs);
     int      (*wait_and_accum)(void *impl, float *y_out, uint32_t batch_k);
     void     (*set_idle)(void *impl);
+    void     (*set_active)(void *impl);
     void     (*get_stats)(const void *impl, q4_tier2_gpu_stats_t *out);
+    /* Engine v1.2.0 (#916): Pass B Vulkan CoopMat FP16 co-executor hooks (NULL on OpenCL) */
+    bool     (*supports_coop_pass_b)(const void *impl);
+    int      (*bind_pass_b_buffers)(void *impl,
+                                    int32_t arena_dmabuf_fd,
+                                    size_t  arena_size_bytes,
+                                    size_t  x_moe_byte_off,
+                                    int32_t ygpu_dmabuf_fd,
+                                    size_t  ygpu_byte_off,
+                                    size_t  ygpu_size_bytes,
+                                    bool    verbose);
+    int      (*submit_pass_b_async)(void *impl,
+                                    uint32_t s_tok,
+                                    const q4_pass_b_gpu_expert_t *experts,
+                                    uint32_t n_experts,
+                                    const uint16_t *csr_tok,
+                                    const float *csr_w);
+    int      (*wait_pass_b)(void *impl);
+    void     (*get_pass_b_prof)(const void *impl, q4_pass_b_gpu_prof_t *out);
+    void     (*reset_pass_b_prof)(void *impl);
 } q4_tier2_gpu_ops_t;
 
 struct q4_tier2_gpu {

@@ -330,6 +330,12 @@ typedef enum q4_prefill_mode {
 #ifndef Q4_DSP_CAP_TWO_PASS_K2048
 #define Q4_DSP_CAP_TWO_PASS_K2048        (1u << 11) /* Phase-2: DSP OP=17/18/25/26 supports K_super <= 2048 */
 #endif
+#ifndef Q4_DSP_CAP_TWO_PASS_GPU_FUSE
+#define Q4_DSP_CAP_TWO_PASS_GPU_FUSE     (1u << 12) /* #916: DSP OP=16/26 x_moe DDR clean + OP=18 arg[3]=y_gpu fuse */
+#endif
+#define Q4_GPU_PASS_B_FRAC_DEFAULT       34u        /* #944 balanced split (34% GPU / 66% NPU -> 1:1 overlap after fused Pass B) */
+#define Q4_GPU_PASS_B_FRAC_MAX           60u        /* Hard upper bound (0..60%) */
+#define Q4_GPU_PASS_B_MIN_M_DEFAULT      16u        /* Minimum expert batch M for CoopMat FP16 GPU lane */
 /* Wave-13C: Zero-waste aliased dense_io_main + y_routed tail geometry (Section 2.3) */
 #define Q4_TWO_PASS_DENSE_MAIN_FLOATS    10304u /* float[k_super, 10304]: 20.125 / 40.250 MiB */
 #define Q4_TWO_PASS_DENSE_TOTAL_FLOATS   12352u /* dense_io_main(10304) + y_routed tail(2048): 24.125 / 48.250 MiB */
@@ -975,6 +981,28 @@ int      q4_ecache_bind_prefill_gpu(q4_expert_cache_t *ec,
                                     bool verbose);
 void     q4_ecache_set_gpu_idle(q4_expert_cache_t *ec);
 
+/* Engine v1.2.0 (#916): Query layer experts resident in Tier-2 dma40 FITQ32 (disjoint from T1),
+ * and pin/unpin selected T2 slots (in_flight++/--) across concurrent Vulkan Pass B execution. */
+typedef struct q4_ecache_t2_gpu_info {
+    uint32_t       t2_slot_id;   /* Tier-2 slot ID for eviction-safe pinning */
+    const uint8_t *weights_ptr;  /* In-place Tier-2 dma40 host pointer */
+    bool           eligible;     /* true iff NOT in T1, ready in T2 dma40, synced, dmabuf_fd>=0, FITQ32 */
+} q4_ecache_t2_gpu_info_t;
+
+uint32_t q4_ecache_query_t2_fitq_layer(q4_expert_cache_t *ec,
+                                       uint32_t layer,
+                                       const q4_expert_desc_t *expert_dir,
+                                       uint32_t n_experts,
+                                       q4_ecache_t2_gpu_info_t *out_info);
+void     q4_ecache_pin_t2_slots(q4_expert_cache_t *ec, const uint32_t *t2_ids, uint32_t n_ids);
+void     q4_ecache_unpin_t2_slots(q4_expert_cache_t *ec, const uint32_t *t2_ids, uint32_t n_ids);
+void     q4_ecache_set_gpu_iocoherent(q4_expert_cache_t *ec, bool iocoh);
+/* #944/#939 §0: Compute mailbox DMA_BUF_IOCTL_SYNC batch threshold across decode K=1..8 & prefill */
+uint32_t q4_ecache_compute_flush_thresh(uint32_t n_tasks,
+                                        int num_threads,
+                                        bool need_sync,
+                                        bool no_batch_flush);
+
 /* ============================================================================
  * 4a. In-Place Oryon CPU 6T [2..7] NEON vdotq_s32 Tier-2 Engine (src/tier2_neon.c)
  * ============================================================================ */
@@ -1089,6 +1117,57 @@ typedef struct q4_vk_hpm_layout {
     uint32_t total_bytes;
 } q4_vk_hpm_layout_t;
 
+/* Engine v1.2.0 (#916/#939/#944): Pass B CoopMat FP16 HPM sub-allocator layout (reuses existing
+ * <= 9.266 MiB single-slab vk->scratch_buf with +0 B extra HPM & ZERO separate xpose buffers:
+ * fused prep_x/swiglu/down_epi write/read X^T, C_gu^T, H^T, C_down^T directly in 2 aliased phases!). */
+typedef struct q4_vk_pb_hpm_layout {
+    uint32_t cap_strips;     /* 16 strips (each up to 64 tokens -> 1,024 pairs/sub-batch) */
+    uint32_t cap_xslots;     /* 24 X slots (6.00 MiB X^T + 2.00 MiB C_gu^T = 8.00 MiB Phase A) */
+    uint32_t cap_pairs;      /* 512 pairs per half-reduce pass (4.00 MiB C_down^T + 4.00 MiB y_pair = 8.00 MiB Phase B) */
+    /* Permanent across sub-batch: x_meta, h_meta, H^T */
+    uint32_t off_x_meta,   sz_x_meta;
+    uint32_t off_h_meta,   sz_h_meta;
+    uint32_t off_h_t,      sz_h_t;
+    uint32_t perm_end;
+    /* Phase A (perm_end..): X^T followed by C_gu^T (strictly disjoint during Stages 0..2!) */
+    uint32_t off_x_t,      sz_x_t;
+    uint32_t off_c_gu_t,   sz_c_gu_t;
+    /* Phase B (perm_end.., aliases Phase A): C_down^T followed by y_pair (strictly disjoint during Stages 3..4!) */
+    uint32_t off_c_dn_t,   sz_c_dn_t;
+    uint32_t off_y_pair,   sz_y_pair;
+    uint32_t total_bytes;
+} q4_vk_pb_hpm_layout_t;
+
+/* Engine v1.2.0 (#939): Pass B GPU hardware & wall-time profiler snapshot */
+typedef struct q4_pass_b_gpu_prof {
+    uint64_t calls;
+    uint64_t subbatches;
+    uint64_t strips;
+    uint64_t prep_ns;
+    uint64_t submit_ns;
+    uint64_t wait_ns;
+    uint64_t gpu_wall_ns;
+    uint64_t hw_s0_ns;     /* sb0 cumulative HW ns: zero_y + prep_x + xpose X */
+    uint64_t hw_s1_gu_ns;  /* sb0 cumulative HW ns: Stage 1 Gate+Up CoopMat */
+    uint64_t hw_s2_swg_ns; /* sb0 cumulative HW ns: xpose C_gu + SwiGLU + xpose H */
+    uint64_t hw_s3_dn_ns;  /* sb0 cumulative HW ns: Stage 3 Down CoopMat */
+    uint64_t hw_s4_epi_ns; /* sb0 cumulative HW ns: xpose C_dn + Down epilogue */
+    uint64_t hw_s4_red_ns; /* sb0 cumulative HW ns: reduce_y_active */
+    uint32_t hw_samples;   /* layers with valid HW timestamps */
+    uint32_t gpu_mhz_start;
+    uint32_t gpu_mhz_peak;
+} q4_pass_b_gpu_prof_t;
+
+/* Engine v1.2.0 (#916): GPU Pass B per-expert job for CoopMat FP16 co-execution */
+typedef struct q4_pass_b_gpu_expert {
+    const q4_expert_desc_t *desc;
+    const uint8_t          *weights_ptr;
+    uint32_t                t2_slot_id;
+    uint16_t                expert_id;
+    uint32_t                csr_off;   /* start index in gpu_csr_tok / gpu_csr_w */
+    uint32_t                csr_cnt;   /* M tokens routed to this expert */
+} q4_pass_b_gpu_expert_t;
+
 q4_tier2_gpu_t *q4_tier2_gpu_create(uint32_t inter_dim, bool verbose);
 q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_so_path, bool verbose);
 void            q4_tier2_gpu_destroy(q4_tier2_gpu_t *gpu);
@@ -1098,6 +1177,7 @@ uint32_t        q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
                                              bool verbose);
 bool            q4_tier2_gpu_is_iocoherent(const q4_tier2_gpu_t *gpu);
 void            q4_tier2_gpu_set_idle(q4_tier2_gpu_t *gpu);
+void            q4_tier2_gpu_set_active(q4_tier2_gpu_t *gpu);
 const char     *q4_tier2_gpu_parse_backend(const char *env_val);
 uint32_t        q4_parse_prefill_gpu_share_env(const char *env_val, uint32_t default_pct);
 int             q4_tier2_gpu_vk_plan_hpm_layout(uint32_t cap_xs, uint32_t cap_pairs,
@@ -1109,6 +1189,29 @@ int             q4_tier2_gpu_vk_audit_abi_sizes(void);
 int             q4_tier2_gpu_vk_audit_k128_arena(uint32_t *out_io_bytes,
                                                  uint32_t *out_meta_bytes,
                                                  uint32_t *out_hpm_bytes);
+int             q4_tier2_gpu_vk_plan_pb_hpm_layout(uint32_t cap_strips, uint32_t cap_xslots,
+                                                   uint32_t cap_pairs, q4_vk_pb_hpm_layout_t *out);
+uint32_t        q4_tier2_gpu_vk_pb_shader_count(void);
+int             q4_tier2_gpu_vk_verify_pb_spirv(uint32_t *out_total_bytes);
+int             q4_tier2_gpu_vk_audit_pb_abi_sizes(void);
+bool            q4_tier2_gpu_supports_coop_pass_b(const q4_tier2_gpu_t *gpu);
+int             q4_tier2_gpu_bind_pass_b_buffers(q4_tier2_gpu_t *gpu,
+                                                 int32_t arena_dmabuf_fd,
+                                                 size_t  arena_size_bytes,
+                                                 size_t  x_moe_byte_off,
+                                                 int32_t ygpu_dmabuf_fd,
+                                                 size_t  ygpu_byte_off,
+                                                 size_t  ygpu_size_bytes,
+                                                 bool    verbose);
+int             q4_tier2_gpu_submit_pass_b_async(q4_tier2_gpu_t *gpu,
+                                                 uint32_t s_tok,
+                                                 const q4_pass_b_gpu_expert_t *experts,
+                                                 uint32_t n_experts,
+                                                 const uint16_t *csr_tok,
+                                                 const float *csr_w);
+int             q4_tier2_gpu_wait_pass_b(q4_tier2_gpu_t *gpu);
+void            q4_tier2_gpu_get_pass_b_prof(const q4_tier2_gpu_t *gpu, q4_pass_b_gpu_prof_t *out);
+void            q4_tier2_gpu_reset_pass_b_prof(q4_tier2_gpu_t *gpu);
 const char     *q4_tier2_gpu_parse_slab_policy(const char *env_val);
 uint32_t        q4_tier2_gpu_parse_max_strip(const char *env_val);
 void            q4_tier2_gpu_hash128(const uint8_t *data, size_t n, uint64_t *out_lo, uint64_t *out_hi);
@@ -1506,6 +1609,10 @@ typedef struct q4_engine_config {
     bool        nop_perturb;      /* Q4_STEP_FLAG_NOP_PERTURB (5-layer safety net!) */
     bool        gdn_hmx_pp;       /* #829/#900: Engine v1.1.0 2-Group Ping-Pong HMX GDN (1u<<30, def ON) */
     bool        gdn_hmx_pp_explicit; /* #829: true when caller explicitly set --gdn-hmx-pp / --no-gdn-hmx-pp */
+    bool        gpu_pass_b;       /* #916: Engine v1.2.0 Pass B NPU || Adreno CoopMat FP16 (def OFF) */
+    bool        gpu_pass_b_explicit;
+    uint32_t    gpu_pass_b_frac;  /* #916: % of Pass B routed pairs peeled to Adreno (0..60, def 44) */
+    bool        gpu_pass_b_frac_explicit;
 #ifndef Q4_STEP_FLAG_GDN_HMX_PP
 #define Q4_STEP_FLAG_GDN_HMX_PP (1u << 30)
 #endif
@@ -1993,6 +2100,14 @@ typedef struct q4_two_pass_stats {
     uint64_t          two_pass_oracle_prefetches;     /* #843: Pass A exact-oracle experts prefetched */
     uint64_t          two_pass_l39_skipped_supers;    /* #877: non-final supers skipping L39 Pass B/Epilogue */
     uint64_t          two_pass_l39_last_tok_only;     /* #877: final supers using 1-tok L39 Pass B CSR */
+    uint64_t          two_pass_gpu_layers;            /* #916: layers with concurrent Vulkan Pass B active */
+    uint64_t          two_pass_gpu_experts;           /* #916: experts executed on Adreno CoopMat FP16 */
+    uint64_t          two_pass_gpu_pairs;             /* #916: routed (tok, expert) pairs executed on Adreno */
+    uint64_t          two_pass_gpu_fallbacks;         /* #916: layers falling back cleanly to Solo-NPU */
+    uint64_t          two_pass_gpu_launch_ns;         /* #939: host launch wall ns (query+split+record+submit) */
+    uint64_t          two_pass_gpu_wait_ns;           /* #939: host blocked wait ns after OP=17 completes */
+    uint64_t          two_pass_gpu_npu_ovl_ns;        /* #939: OP=17 wall ns overlapped with concurrent GPU */
+    uint64_t          two_pass_gpu_sync_ns;           /* #939: before_pass_b + sync_ctrl wall ns */
     double            moe_avg_m_per_expert;
 } q4_two_pass_stats_t;
 
@@ -2143,7 +2258,57 @@ typedef struct q4_two_pass_dsp_transport {
     bool      disable_l39_skip;      /* Opt-out / A/B 0-ULP parity test switch */
     bool      loop_active;           /* Q4LP loop active -> must disable L39 prefix MoE skip */
     bool      has_l39_tap;           /* Any DFlash2 tap layer >= n_layers - 1 -> disable L39 skip */
+    /* #916/#944: Optional Engine v1.2.0 Pass B NPU || Adreno Vulkan CoopMat FP16 co-execution */
+    bool      gpu_pass_b_active;
+    bool      gpu_ygpu_aliases_dense_io; /* #944: y_gpu aliases arena->layout.dense_io_off (+0 B T1 VA) */
+    uint32_t  df2_min_tap_layer;         /* #944: earliest DFlash2 tap layer (0 -> default 19u) */
+    int     (*gpu_pass_b_launch)(void *ctx, uint32_t layer_id, uint32_t s_tok,
+                                 const q4_two_pass_csr_t *full_csr,
+                                 const uint16_t *full_csr_tok, const float *full_csr_w,
+                                 uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                 float *io_arena_csr_w,
+                                 uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                 uint32_t *out_gpu_pairs, bool *out_gpu_launched);
+    int     (*gpu_pass_b_wait)(void *ctx, uint32_t layer_id, uint32_t s_tok,
+                               uint64_t *out_y_gpu_dsp_va);
 } q4_two_pass_dsp_transport_t;
+
+typedef struct q4_two_pass_gpu_partition_result {
+    uint32_t npu_experts;
+    uint32_t npu_pairs;
+    uint32_t gpu_experts;
+    uint32_t gpu_pairs;
+} q4_two_pass_gpu_partition_result_t;
+
+bool     q4_parse_gpu_pass_b_env(const char *env_val);
+uint32_t q4_parse_gpu_pass_b_frac_env(const char *env_val, uint32_t default_pct);
+bool     q4_two_pass_gpu_should_enable(bool cfg_enabled,
+                                       uint32_t frac_pct,
+                                       uint32_t dsp_caps,
+                                       bool vk_coop_ready,
+                                       int thermal_status);
+bool     q4_two_pass_gpu_layer_allowed(bool gpu_pass_b_active,
+                                       bool ygpu_aliases_dense_io,
+                                       bool super_use_dense,
+                                       bool super_need_df2,
+                                       uint64_t df2_taps_va,
+                                       uint32_t layer_id,
+                                       uint32_t df2_min_tap_layer,
+                                       q4_two_pass_l39_skip_mode_t l39_mode);
+int      q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
+                                           const uint16_t *full_tok,
+                                           const float *full_w,
+                                           const uint8_t *gpu_eligible_mask,
+                                           uint32_t n_experts,
+                                           uint32_t gpu_frac_pct,
+                                           uint32_t min_m_gpu,
+                                           q4_two_pass_csr_t *out_npu_csr,
+                                           uint16_t *out_npu_tok,
+                                           float *out_npu_w,
+                                           q4_two_pass_csr_t *out_gpu_csr,
+                                           uint16_t *out_gpu_tok,
+                                           float *out_gpu_w,
+                                           q4_two_pass_gpu_partition_result_t *out_res);
 
 bool     q4_two_pass_pass_a_needs_io_sync(uint32_t layer_id, bool has_ple, bool has_pos3d);
 uint32_t q4_two_pass_resolve_default_k_super(double mem_total_mb);

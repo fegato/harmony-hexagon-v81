@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// vk_pb_coop_gemm.comp - Production Engine v1.2.0 Pass B Multi-Wave CoopMat FP16 GEMM
+//
+// Derived from live SM8850-verified V5-D V2 multi-wave shader (42/42 parity PASS, min_cos=0.999976,
+// 0 spills, 21% occupancy). Reads FITQ_TILE32 (t2, t2p5, t3, t4) directly from zero-copy
+// imported 512 MiB rpcmem DMA-BUF slabs via 64-bit BDA and computes C^T = W * X^T in HPM.
+//
+// Geometries (all require single 64x16x16 FP16xFP16->FP16 CoopMat shape, Wave64):
+//   M64_4W : NUM_WAVES=4 (LocalSize=256), COOP_N=16 (4x 64x16x16), DBL_BUF=1 (4 KiB LDS)
+//   M32_2W : NUM_WAVES=2 (LocalSize=128), COOP_N=16 (2x 64x16x16), DBL_BUF=1 (4 KiB LDS)
+//   M16_1W : NUM_WAVES=1 (LocalSize=64),  COOP_N=16 (1x 64x16x16), DBL_BUF=0 (2 KiB LDS)
+//
+// Guardrails enforced:
+//   G1: ZERO unpack8 / pack32(i8/u8); pure bitfieldExtract(int(p), ...).
+//   G2: ZERO subgroupAdd / subgroupMax / subgroupMin.
+//   G3: Wave64 (LocalSize = 64*NUM_WAVES) + RequiredSubgroupSize(64) + REQUIRE_FULL_SUBGROUPS_BIT.
+//   G4: Compiled strictly WITHOUT -O / spirv-opt (0 OpPhi on CooperativeMatrixKHR, 0 OpFunctionCall).
+
+#version 460 core
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+#ifndef CODE_ID
+#define CODE_ID 0
+#endif
+
+#ifndef NUM_WAVES
+#define NUM_WAVES 4
+#endif
+
+#ifndef COOP_N
+#define COOP_N 16
+#endif
+
+#ifndef DBL_BUF
+#define DBL_BUF 1
+#endif
+
+#if NUM_WAVES == 1
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#elif NUM_WAVES == 2
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#elif NUM_WAVES == 4
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#else
+#error "Invalid NUM_WAVES (must be 1, 2, or 4)"
+#endif
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer QvkPbU32Ro {
+    uint v[];
+};
+
+struct QvkPbGemmTask {
+    uint64_t tiles_bda;
+    uint     x_base_f16;
+    uint     c_base_f16;
+    uint     pad0;
+    uint     pad1;
+    uint     pad2;
+    uint     pad3;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer QvkPbGemmTaskBuf {
+    QvkPbGemmTask v[];
+};
+
+/* Unified HPM scratch_buf bound once at set=0, binding=0 (X^T / H^T) & binding=1 (C^T) */
+layout(set = 0, binding = 0, std430) readonly buffer XTransBuf {
+    float16_t x_t[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer CTransBuf {
+    float16_t c_t[];
+};
+
+#if DBL_BUF == 1
+shared float16_t sW[2048]; /* 4 KiB double-buffered 64x16 FP16 -> 1 barrier/kt */
+#else
+shared float16_t sW[1024]; /* 2 KiB single-buffered 64x16 FP16 -> 2 barriers/kt */
+#endif
+
+layout(push_constant) uniform QvkPbPush {
+    uint64_t meta_bda;   /* @0:  QvkPbGemmTask[] BDA in persistent d_fmeta */
+    uint64_t buf0_bda;   /* @8 */
+    uint64_t buf1_bda;   /* @16 */
+    uint64_t aux0_bda;   /* @24 */
+    uint64_t aux1_bda;   /* @32 */
+    uint     n_ktiles;   /* @40: K / 16 (128 Gate/Up; 32 Down) */
+    uint     n_tiles_x;  /* @44: N / 64 (8 Gate/Up; 32 Down) */
+    uint     k_elems;    /* @48: K (2048 or 512) */
+    uint     c_stride;   /* @52: n_tiles_x * 4096 */
+    uint     task_base;  /* @56: first task index in meta_bda */
+    uint     pad5;       /* @60 */
+} pc;
+
+#if CODE_ID == 0
+#define TILE_U32   512u
+#define N_COARSE   16u
+#define KS_VAL     8u
+#define TOTAL_BITS 512u
+#elif CODE_ID == 1
+#define TILE_U32   640u
+#define N_COARSE   20u
+#define KS_VAL     10u
+#define TOTAL_BITS 640u
+#elif CODE_ID == 2
+#define TILE_U32   768u
+#define N_COARSE   24u
+#define KS_VAL     12u
+#define TOTAL_BITS 768u
+#elif CODE_ID == 3
+#define TILE_U32   1024u
+#define N_COARSE   16u
+#define KS_VAL     8u
+#define TOTAL_BITS 512u
+#else
+#error "Invalid CODE_ID (must be 0..3)"
+#endif
+
+#define FQ_WIN32(W0, W1, BO) (((W0) << (BO)) | ((W1) >> (32u - (BO))))
+
+#define STORE_4W(BASE, P_VAL) { \
+    int _pi = int(P_VAL); \
+    sW[(BASE) + 0u] = float16_t(bitfieldExtract(_pi,  0, 8)) * INV128; \
+    sW[(BASE) + 1u] = float16_t(bitfieldExtract(_pi,  8, 8)) * INV128; \
+    sW[(BASE) + 2u] = float16_t(bitfieldExtract(_pi, 16, 8)) * INV128; \
+    sW[(BASE) + 3u] = float16_t(bitfieldExtract(_pi, 24, 8)) * INV128; \
+}
+
+#define FQ_SYAV_STORE(BASE, X_EXPR, K_CONST) { \
+    uint _r1 = (X_EXPR) * (K_CONST); \
+    uint _y  = _r1 & 0x87878787u; \
+    STORE_4W((BASE), (_r1 + _y + (_y << 4u)) ^ 0x80808080u) \
+}
+
+#define FQ_T4_STORE(BASE, X_EXPR, K0_CONST, K1_CONST, FW_EXPR) { \
+    uint _x = (X_EXPR); \
+    uint _A = _x * (K0_CONST); \
+    uint _B = _x * (K1_CONST); \
+    uint _c = (_A & 0x0F0F0F0Fu) + ((_A >> 4u) & 0x0F0F0F0Fu) + (_B & 0x0F0F0F0Fu); \
+    STORE_4W((BASE), _c + (((FW_EXPR) & 0x03030303u) << 2u)) \
+}
+
+#define PRECOMP_STEP(STEP_T, LANE, OA, OB, SHL, SHR, MB) { \
+    uint _eb = (((STEP_T) + 1u) * KS_VAL) % TOTAL_BITS; \
+    uint _sb = (_eb + (TOTAL_BITS - 32u)) % TOTAL_BITS; \
+    uint _w0 = _sb >> 5u; \
+    uint _w1 = (_w0 + 1u == N_COARSE) ? 0u : (_w0 + 1u); \
+    uint _bo = _sb & 31u; \
+    (OA)  = (_w0 << 5u) + (LANE); \
+    (OB)  = (_w1 << 5u) + (LANE); \
+    (SHL) = _bo; \
+    (SHR) = (_bo == 0u) ? 0u : (32u - _bo); \
+    (MB)  = (_bo == 0u) ? 0u : 0xFFFFFFFFu; \
+}
+
+void main() {
+    const float16_t INV128 = float16_t(0.0078125); /* exact 2^-7 in IEEE-754 binary16 */
+
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint sg      = tid >> 6u;
+    const uint row_loc = tid & 63u;
+    const uint half_id = row_loc >> 5u;
+    const uint lane    = row_loc & 31u;
+
+    const uint tile_x  = gl_WorkGroupID.x;
+    const uint task_id = pc.task_base + gl_WorkGroupID.y;
+    const uint blk     = tile_x >> 3u;
+    const uint r_pair  = tile_x & 7u;
+    const uint r       = (r_pair << 1u) + half_id;
+
+    /* Load ONLY tiles_bda & x_base_f16 before K-loop (zero live struct variable GPR bloat!) */
+    uint64_t cur_bda = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].tiles_bda
+                     + uint64_t(blk) * (uint64_t(pc.n_ktiles) * uint64_t(TILE_U32 * 4u));
+    uint x_off = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].x_base_f16 + sg * uint(COOP_N);
+
+#if NUM_WAVES == 4
+    const uint dst_off = (row_loc << 4u) + (sg << 2u);
+    const uint step_t  = (r << 2u) + sg;
+    uint off_a, off_b, sh_l, sh_r, mask_b;
+    PRECOMP_STEP(step_t, lane, off_a, off_b, sh_l, sh_r, mask_b)
+#if CODE_ID != 3
+    uint k_mul = (sg == 0u) ? 0x229C08B7u : ((sg == 1u) ? 0x1721C301u : ((sg == 2u) ? 0x1CBE79B1u : 0xEF93FDEDu));
+#else
+    uint k0 = (sg == 0u) ? 0xA4B0A0D3u : ((sg == 1u) ? 0x56A38BFBu : ((sg == 2u) ? 0x67BC822Du : 0xED744423u));
+    uint k1 = (sg == 0u) ? 0xCA260199u : ((sg == 1u) ? 0xE0A3BAE7u : ((sg == 2u) ? 0x30541CA5u : 0x6764AA37u));
+    const uint off_fine = ((16u + r) << 5u) + lane;
+    const uint fw_shift = sg << 1u;
+#endif
+
+#elif NUM_WAVES == 2
+    const uint dst_off = (row_loc << 4u) + (sg << 3u);
+    const uint q0      = sg << 1u;
+    const uint step0   = (r << 2u) + q0;
+    uint oa0, ob0, sl0, sr0, mb0;
+    uint oa1, ob1, sl1, sr1, mb1;
+    PRECOMP_STEP(step0,      lane, oa0, ob0, sl0, sr0, mb0)
+    PRECOMP_STEP(step0 + 1u, lane, oa1, ob1, sl1, sr1, mb1)
+#if CODE_ID != 3
+    uint km0 = (sg == 0u) ? 0x229C08B7u : 0x1CBE79B1u;
+    uint km1 = (sg == 0u) ? 0x1721C301u : 0xEF93FDEDu;
+#else
+    uint k0_0 = (sg == 0u) ? 0xA4B0A0D3u : 0x67BC822Du;
+    uint k1_0 = (sg == 0u) ? 0xCA260199u : 0x30541CA5u;
+    uint k0_1 = (sg == 0u) ? 0x56A38BFBu : 0xED744423u;
+    uint k1_1 = (sg == 0u) ? 0xE0A3BAE7u : 0x6764AA37u;
+    const uint off_fine = ((16u + r) << 5u) + lane;
+    const uint fw_sh0   = sg << 2u;
+    const uint fw_sh1   = fw_sh0 + 2u;
+#endif
+
+#else /* NUM_WAVES == 1 */
+    const uint dst_off = row_loc << 4u;
+#if CODE_ID == 0 || CODE_ID == 3
+    const uint off_prev = (((r + 15u) & 15u) << 5u) + lane;
+    const uint off_curr = (r << 5u) + lane;
+#if CODE_ID == 3
+    const uint off_fine = ((16u + r) << 5u) + lane;
+#endif
+#elif CODE_ID == 1
+    const uint g    = r >> 2u;
+    const uint rmod = r & 3u;
+    const uint b    = g * 5u;
+    uint wi0, wi1, wi2;
+    if (rmod == 0u)      { wi0 = (b == 0u) ? 19u : (b - 1u); wi1 = b;      wi2 = b + 1u; }
+    else if (rmod == 1u) { wi0 = b;                          wi1 = b + 1u; wi2 = b + 2u; }
+    else if (rmod == 2u) { wi0 = b + 1u;                     wi1 = b + 2u; wi2 = b + 3u; }
+    else                 { wi0 = b + 3u;                     wi1 = b + 4u; wi2 = b + 4u; }
+    const uint off0 = (wi0 << 5u) + lane;
+    const uint off1 = (wi1 << 5u) + lane;
+    const uint off2 = (wi2 << 5u) + lane;
+    const bool pair_odd = ((r_pair & 1u) != 0u);
+#elif CODE_ID == 2
+    const uint b = r_pair * 3u;
+    const uint off0 = (((half_id == 0u) ? ((b == 0u) ? 23u : (b - 1u)) : b) << 5u) + lane;
+    const uint off1 = (((half_id == 0u) ? b : (b + 1u)) << 5u) + lane;
+    const uint off2 = (((half_id == 0u) ? (b + 1u) : (b + 2u)) << 5u) + lane;
+#endif
+#endif
+
+    coopmat<float16_t, gl_ScopeSubgroup, 64, COOP_N, gl_MatrixUseAccumulator> mC =
+        coopmat<float16_t, gl_ScopeSubgroup, 64, COOP_N, gl_MatrixUseAccumulator>(float16_t(0.0));
+
+    for (uint kt = 0u; kt < pc.n_ktiles; kt++) {
+        QvkPbU32Ro tiles = QvkPbU32Ro(cur_bda);
+        cur_bda += uint64_t(TILE_U32 * 4u);
+
+#if DBL_BUF == 1
+        const uint buf_base = (kt & 1u) << 10u;
+        const uint dst      = buf_base + dst_off;
+#else
+        const uint buf_base = 0u;
+        const uint dst      = dst_off;
+#endif
+
+#if NUM_WAVES == 4
+        uint x = (tiles.v[off_a] << sh_l) | ((tiles.v[off_b] >> sh_r) & mask_b);
+#if CODE_ID != 3
+        FQ_SYAV_STORE(dst, x, k_mul)
+#else
+        FQ_T4_STORE(dst, x, k0, k1, tiles.v[off_fine] >> fw_shift)
+#endif
+
+#elif NUM_WAVES == 2
+        uint x0 = (tiles.v[oa0] << sl0) | ((tiles.v[ob0] >> sr0) & mb0);
+        uint x1 = (tiles.v[oa1] << sl1) | ((tiles.v[ob1] >> sr1) & mb1);
+#if CODE_ID != 3
+        FQ_SYAV_STORE(dst + 0u, x0, km0)
+        FQ_SYAV_STORE(dst + 4u, x1, km1)
+#else
+        uint fw = tiles.v[off_fine];
+        FQ_T4_STORE(dst + 0u, x0, k0_0, k1_0, fw >> fw_sh0)
+        FQ_T4_STORE(dst + 4u, x1, k0_1, k1_1, fw >> fw_sh1)
+#endif
+
+#else /* NUM_WAVES == 1 */
+#if CODE_ID == 0
+        uint wp = tiles.v[off_prev];
+        uint wc = tiles.v[off_curr];
+        FQ_SYAV_STORE(dst +  0u, FQ_WIN32(wp, wc,  8u), 0x229C08B7u)
+        FQ_SYAV_STORE(dst +  4u, FQ_WIN32(wp, wc, 16u), 0x1721C301u)
+        FQ_SYAV_STORE(dst +  8u, FQ_WIN32(wp, wc, 24u), 0x1CBE79B1u)
+        FQ_SYAV_STORE(dst + 12u, wc,                    0xEF93FDEDu)
+#elif CODE_ID == 1
+        uint w0 = tiles.v[off0], w1 = tiles.v[off1], w2 = tiles.v[off2];
+        uint x0, x1, x2, x3;
+        if (!pair_odd) {
+            if (half_id == 0u) {
+                x0 = FQ_WIN32(w0, w1, 10u); x1 = FQ_WIN32(w0, w1, 20u);
+                x2 = FQ_WIN32(w0, w1, 30u); x3 = FQ_WIN32(w1, w2,  8u);
+            } else {
+                x0 = FQ_WIN32(w0, w1, 18u); x1 = FQ_WIN32(w0, w1, 28u);
+                x2 = FQ_WIN32(w1, w2,  6u); x3 = FQ_WIN32(w1, w2, 16u);
+            }
+        } else {
+            if (half_id == 0u) {
+                x0 = FQ_WIN32(w0, w1, 26u); x1 = FQ_WIN32(w1, w2,  4u);
+                x2 = FQ_WIN32(w1, w2, 14u); x3 = FQ_WIN32(w1, w2, 24u);
+            } else {
+                x0 = FQ_WIN32(w0, w1,  2u); x1 = FQ_WIN32(w0, w1, 12u);
+                x2 = FQ_WIN32(w0, w1, 22u); x3 = w1;
+            }
+        }
+        FQ_SYAV_STORE(dst +  0u, x0, 0x229C08B7u)
+        FQ_SYAV_STORE(dst +  4u, x1, 0x1721C301u)
+        FQ_SYAV_STORE(dst +  8u, x2, 0x1CBE79B1u)
+        FQ_SYAV_STORE(dst + 12u, x3, 0xEF93FDEDu)
+#elif CODE_ID == 2
+        uint w0 = tiles.v[off0], w1 = tiles.v[off1], w2 = tiles.v[off2];
+        uint x0, x1, x2, x3;
+        if (half_id == 0u) {
+            x0 = FQ_WIN32(w0, w1, 12u); x1 = FQ_WIN32(w0, w1, 24u);
+            x2 = FQ_WIN32(w1, w2,  4u); x3 = FQ_WIN32(w1, w2, 16u);
+        } else {
+            x0 = FQ_WIN32(w0, w1, 28u); x1 = FQ_WIN32(w1, w2,  8u);
+            x2 = FQ_WIN32(w1, w2, 20u); x3 = w2;
+        }
+        FQ_SYAV_STORE(dst +  0u, x0, 0x229C08B7u)
+        FQ_SYAV_STORE(dst +  4u, x1, 0x1721C301u)
+        FQ_SYAV_STORE(dst +  8u, x2, 0x1CBE79B1u)
+        FQ_SYAV_STORE(dst + 12u, x3, 0xEF93FDEDu)
+#elif CODE_ID == 3
+        uint wp = tiles.v[off_prev];
+        uint wc = tiles.v[off_curr];
+        uint fw = tiles.v[off_fine];
+        FQ_T4_STORE(dst +  0u, FQ_WIN32(wp, wc,  8u), 0xA4B0A0D3u, 0xCA260199u, fw)
+        FQ_T4_STORE(dst +  4u, FQ_WIN32(wp, wc, 16u), 0x56A38BFBu, 0xE0A3BAE7u, fw >> 2u)
+        FQ_T4_STORE(dst +  8u, FQ_WIN32(wp, wc, 24u), 0x67BC822Du, 0x30541CA5u, fw >> 4u)
+        FQ_T4_STORE(dst + 12u, wc,                    0xED744423u, 0x6764AA37u, fw >> 6u)
+#endif
+#endif
+
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared,
+                       gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+
+        coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, COOP_N, gl_MatrixUseB> mB;
+        coopMatLoad(mA, sW, buf_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, x_t, x_off, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        x_off += 1024u;
+
+        mC = coopMatMulAdd(mA, mB, mC);
+
+#if DBL_BUF == 0
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared,
+                       gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+#endif
+    }
+
+    /* Load c_base_f16 AFTER K-loop so it occupies 0 GPRs across K-tiles (G5 occupancy!) */
+    const uint c_off = QvkPbGemmTaskBuf(pc.meta_bda).v[pc.task_base + gl_WorkGroupID.y].c_base_f16
+                     + tile_x * 4096u + sg * uint(COOP_N);
+    coopMatStore(mC, c_t, c_off, 64u, gl_CooperativeMatrixLayoutRowMajor);
+}

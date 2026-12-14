@@ -1,0 +1,18 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Utility: vk_pb_zero_f32.comp — coalesced vec4 zero of y_gpu[s_tok, 2048] FP32.
+// Grid = {8, s_tok, 1}, Local = {64, 1, 1} (1xWave64, descriptorless vk->pipe_layout).
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint v4  = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x; /* 0..511 */
+    const uint tok = gl_WorkGroupID.y;
+    QvkVec4Wo y_out = QvkVec4Wo(pc.buf1_bda);
+    y_out.v[tok * 512u + v4] = vec4(0.0);
+}

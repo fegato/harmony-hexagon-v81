@@ -11046,6 +11046,356 @@ static int run_v110_k2048_wave256_unit(void) {
     return fails;
 }
 
+/* ============================================================================
+ * [UNIT-36] Engine v1.2.0 Track A (#915 / #840):
+ *   1) Q4_DSP_CAP_TWO_PASS_GPU_FUSE == (1u << 12) (0x1000u)
+ *   2) OP=18 arg[3] == 0ULL Solo-NPU 0-ULP bit-exactness across s_tok={3, 37, 2048}
+ *   3) OP=18 arg[3] == y_gpu fused 1-pass R += h_post * (y_routed + y_gpu) 0-ULP
+ *      parity (with/without Q4_ACCEL_GPU_PREFILL_MOE, ref vs non-ref, y_routed/y_gpu RO,
+ *      GPU-only arg[1]==0 && arg[3]!=0, and negative arg[1]==0 && arg[3]==0 rejection)
+ *   4) Disjoint CSR split E2E: OP=17(csr_npu) + OP=17(csr_gpu) + OP=18(arg[3]=y_gpu)
+ *      matches Solo-NPU OP=17(csr_all) + OP=18(arg[3]=0)
+ * ============================================================================ */
+static int run_v120_gpu_pass_b_hooks_unit(void) {
+    printf("\n=== [UNIT-36] Engine v1.2.0 Track A: Pass B NPU || GPU Hooks & OP=18 Fused Add ===\n");
+    int fails = 0;
+    const uint32_t nw = q4_session_n_workers(NULL);
+
+    if (Q4_DSP_CAP_TWO_PASS_GPU_FUSE != (1u << 12)) {
+        printf("  [FAIL] Q4_DSP_CAP_TWO_PASS_GPU_FUSE=0x%x != 0x1000\n",
+               (unsigned)Q4_DSP_CAP_TWO_PASS_GPU_FUSE);
+        return 1;
+    }
+
+    const uint32_t N_EXP   = 16u;
+    const uint32_t MAX_K   = Q4_TWO_PASS_MAX_STOK; /* 2048 */
+    const uint32_t SPLIT_K = 32u;
+
+    q4_rm_header_t rm_hdr; memset(&rm_hdr, 0, sizeof(rm_hdr));
+    rm_hdr.magic             = Q4_MAGIC_RM;
+    rm_hdr.version           = 1u;
+    rm_hdr.n_layers          = 4u;
+    rm_hdr.n_experts         = N_EXP;
+    rm_hdr.n_experts_used    = 4u;
+    rm_hdr.hidden_size       = Q4_HIDDEN_SIZE;
+    rm_hdr.expert_inter_size = 512u;
+    rm_hdr.shared_inter_size = 512u;
+    rm_hdr.vocab_size        = 128u;
+    rm_hdr.rms_norm_eps      = 1e-6f;
+
+    const uint32_t gu_sz     = syn_fitq_blob_bytes(3u, 512u, 2048u, 1u);
+    const uint32_t dn_sz     = syn_fitq_blob_bytes(3u, 2048u, 512u, 128u);
+    const uint32_t gu_stride = (gu_sz + 127u) & ~127u;
+    const uint32_t dn_stride = (dn_sz + 127u) & ~127u;
+    const uint32_t exp_stride = (2u * gu_stride + dn_stride + 4095u) & ~4095u;
+
+    uint8_t          *exp_pool  = (uint8_t *)calloc((size_t)N_EXP, exp_stride);
+    q4_expert_desc_t *edir      = (q4_expert_desc_t *)calloc((size_t)4u * N_EXP, sizeof(q4_expert_desc_t));
+    const size_t      cache_b   = (128u + 256u * sizeof(uint32_t) + (size_t)N_EXP * sizeof(q4_exp_slot_t) + 255u) & ~(size_t)127u;
+    uint8_t          *cache_mem = (uint8_t *)calloc(1u, cache_b);
+    float            *r_init    = (float *)malloc((size_t)MAX_K * 8192u * sizeof(float));
+    float            *r_got     = (float *)malloc((size_t)MAX_K * 8192u * sizeof(float));
+    float            *r_ref     = (float *)malloc((size_t)MAX_K * 8192u * sizeof(float));
+    float            *y_npu     = (float *)malloc((size_t)MAX_K * 2048u * sizeof(float));
+    float            *y_gpu     = (float *)malloc((size_t)MAX_K * 2048u * sizeof(float));
+    float            *y_sum     = (float *)malloc((size_t)MAX_K * 2048u * sizeof(float));
+    float            *y_npu_bak = (float *)malloc((size_t)MAX_K * 2048u * sizeof(float));
+    float            *y_gpu_bak = (float *)malloc((size_t)MAX_K * 2048u * sizeof(float));
+    float            *hp_mlp    = (float *)malloc((size_t)MAX_K * 4u * sizeof(float));
+    float            *x_split   = (float *)malloc((size_t)SPLIT_K * 2048u * sizeof(float));
+    if (!exp_pool || !edir || !cache_mem || !r_init || !r_got || !r_ref ||
+        !y_npu || !y_gpu || !y_sum || !y_npu_bak || !y_gpu_bak || !hp_mlp || !x_split) {
+        printf("  [FAIL] UNIT-36 OOM\n");
+        free(exp_pool); free(edir); free(cache_mem); free(r_init); free(r_got); free(r_ref);
+        free(y_npu); free(y_gpu); free(y_sum); free(y_npu_bak); free(y_gpu_bak);
+        free(hp_mlp); free(x_split);
+        return 1;
+    }
+
+    for (uint32_t e = 0u; e < N_EXP; ++e) {
+        uint8_t *eb = exp_pool + (size_t)e * exp_stride;
+        uint32_t rg = 0x36000001u + e * 3u;
+        uint32_t ru = 0x36000002u + e * 3u;
+        uint32_t rd = 0x36000003u + e * 3u;
+        fill_syn_fitq_mat(eb,                  gu_stride, 3u,  512u, 2048u, 512u, 1u,   &rg);
+        fill_syn_fitq_mat(eb + gu_stride,      gu_stride, 3u,  512u, 2048u, 512u, 1u,   &ru);
+        fill_syn_fitq_mat(eb + 2u * gu_stride, dn_stride, 3u, 2048u,  512u, 512u, 128u, &rd);
+        const q4_fitq_mat_hdr_t *hg = (const q4_fitq_mat_hdr_t *)eb;
+        const q4_fitq_mat_hdr_t *hu = (const q4_fitq_mat_hdr_t *)(eb + gu_stride);
+        memcpy(eb + gu_stride + hu->insign_off, eb + hg->insign_off, 256u);
+        q4_expert_desc_t *ed = &edir[e];
+        ed->total_bytes = exp_stride;
+        ed->gate_off    = 0u;              ed->gate_bytes = gu_sz;
+        ed->up_off      = gu_stride;       ed->up_bytes   = gu_sz;
+        ed->down_off    = 2u * gu_stride;  ed->down_bytes = dn_sz;
+        ed->gate_qtype  = ed->up_qtype = ed->down_qtype = Q4_QT_HVX_FITQ_T4;
+        ed->layout_mode = Q4_LAYOUT_HVX_FITQ32;
+    }
+
+    q4_exp_cache_hdr_t *chdr = (q4_exp_cache_hdr_t *)cache_mem;
+    chdr->magic               = 0x43584534u;
+    chdr->version             = Q4_IPC_ABI_VERSION;
+    chdr->max_slots           = N_EXP;
+    chdr->n_pinned_slots      = N_EXP;
+    chdr->n_layers_indexed    = 1u;
+    chdr->n_experts_per_layer = N_EXP;
+    chdr->lookup_table_off    = 128u;
+    chdr->slots_off           = 128u + 256u * sizeof(uint32_t);
+    uint32_t *lookup = (uint32_t *)(cache_mem + chdr->lookup_table_off);
+    for (uint32_t i = 0u; i < 256u; ++i) lookup[i] = Q4_SLOT_INVALID;
+    q4_exp_slot_t *slots = (q4_exp_slot_t *)(cache_mem + chdr->slots_off);
+    for (uint32_t e = 0u; e < N_EXP; ++e) {
+        lookup[e]           = e;
+        slots[e].packed_key = q4_pack_expert_key(0u, (uint16_t)e);
+        slots[e].state      = Q4_SLOT_READY;
+        slots[e].dsp_vaddr  = (uint64_t)(uintptr_t)(exp_pool + (size_t)e * exp_stride);
+        slots[e].byte_size  = edir[e].total_bytes;
+        slots[e].ref_count  = 0u;
+    }
+
+    q4_state_desc_t st; memset(&st, 0, sizeof(st));
+    st.max_ctx_len         = 256u;
+    st.rm_header_vaddr     = (uint64_t)(uintptr_t)&rm_hdr;
+    st.expert_dir_vaddr    = (uint64_t)(uintptr_t)edir;
+    st.exp_cache_hdr_vaddr = (uint64_t)(uintptr_t)chdr;
+
+    q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 128u) != Q4_OK) {
+        printf("  [FAIL] UNIT-36 q4_engine_init failed\n");
+        fails++;
+        goto u36_cleanup;
+    }
+
+    /* Deterministic test inputs across s_tok = 2048 */
+    uint32_t rng = 0x1200CAFEu;
+    for (size_t i = 0u; i < (size_t)MAX_K * 8192u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        r_init[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 8192.0f);
+    }
+    for (size_t i = 0u; i < (size_t)MAX_K * 2048u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        y_npu[i] = y_npu_bak[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 16384.0f);
+        rng = rng * 1664525u + 1013904223u;
+        y_gpu[i] = y_gpu_bak[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 16384.0f);
+        y_sum[i] = y_npu[i] + y_gpu[i];
+    }
+    for (size_t i = 0u; i < (size_t)MAX_K * 4u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        hp_mlp[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 16384.0f);
+    }
+
+    /* Part 1: OP=18 arg[3]==0 Solo-NPU + arg[3]==y_gpu Fused Add + GPU-only across {3, 37, 2048} */
+    const uint32_t ks[3] = { 3u, 37u, MAX_K };
+    int solo_0ulp = 1, fuse_0ulp = 1, ref_0ulp = 1, sum_0ulp = 1, gpuonly_0ulp = 1, ro_ok = 1;
+    for (int ki = 0; ki < 3; ++ki) {
+        const uint32_t K = ks[ki];
+        const size_t r_bytes = (size_t)K * 8192u * sizeof(float);
+        const size_t y_bytes = (size_t)K * 2048u * sizeof(float);
+
+        /* 1a. Solo-NPU (arg[3] == 0ULL) */
+        memcpy(r_got, r_init, r_bytes);
+        memcpy(r_ref, r_init, r_bytes);
+        for (uint32_t t = 0u; t < K; ++t) {
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const float g = hp_mlp[t * 4u + c];
+                float *rc = r_ref + (size_t)t * 8192u + (size_t)c * 2048u;
+                const float *yn = y_npu + (size_t)t * 2048u;
+                for (uint32_t d = 0u; d < 2048u; ++d) rc[d] += yn[d] * g;
+            }
+        }
+        q4_cmd_t c0; memset(&c0, 0, sizeof(c0));
+        c0.opcode     = Q4_OP_TWO_PASS_EPILOGUE;
+        c0.layer_id   = 0u;
+        c0.batch_k    = K;
+        c0.accel_mask = Q4_ACCEL_NPU_DEFAULT;
+        c0.arg[0]     = (uint64_t)(uintptr_t)r_got;
+        c0.arg[1]     = (uint64_t)(uintptr_t)y_npu;
+        c0.arg[2]     = (uint64_t)(uintptr_t)hp_mlp;
+        c0.arg[3]     = 0ULL;
+        if (q4_engine_two_pass_epilogue(&ctx, &c0, NULL) != Q4_OK ||
+            memcmp(r_got, r_ref, r_bytes) != 0) {
+            solo_0ulp = 0;
+        }
+
+        /* 1b. Fused y_routed + y_gpu (arg[3] == y_gpu) */
+        memcpy(r_ref, r_init, r_bytes);
+        for (uint32_t t = 0u; t < K; ++t) {
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const float g = hp_mlp[t * 4u + c];
+                float *rc = r_ref + (size_t)t * 8192u + (size_t)c * 2048u;
+                const float *yn = y_npu + (size_t)t * 2048u;
+                const float *yg = y_gpu + (size_t)t * 2048u;
+                for (uint32_t d = 0u; d < 2048u; ++d) {
+                    const float v = yn[d] + yg[d];
+                    rc[d] += v * g;
+                }
+            }
+        }
+        memcpy(r_got, r_init, r_bytes);
+        c0.accel_mask = Q4_ACCEL_NPU_DEFAULT | Q4_ACCEL_GPU_PREFILL_MOE;
+        c0.arg[3]     = (uint64_t)(uintptr_t)y_gpu;
+        if (q4_engine_two_pass_epilogue(&ctx, &c0, NULL) != Q4_OK ||
+            memcmp(r_got, r_ref, r_bytes) != 0) {
+            fuse_0ulp = 0;
+        }
+
+        /* 1c. Match REF_C_KERNELS flag & without accel bit */
+        memcpy(r_got, r_init, r_bytes);
+        c0.accel_mask = Q4_ACCEL_NPU_DEFAULT;
+        c0.flags      = Q4_STEP_FLAG_REF_C_KERNELS;
+        if (q4_engine_two_pass_epilogue(&ctx, &c0, NULL) != Q4_OK ||
+            memcmp(r_got, r_ref, r_bytes) != 0) {
+            ref_0ulp = 0;
+        }
+
+        /* 1d. Match OP=18(arg[1]=y_sum, arg[3]=0ULL) */
+        memcpy(r_got, r_init, r_bytes);
+        c0.flags  = 0u;
+        c0.arg[1] = (uint64_t)(uintptr_t)y_sum;
+        c0.arg[3] = 0ULL;
+        if (q4_engine_two_pass_epilogue(&ctx, &c0, NULL) != Q4_OK ||
+            memcmp(r_got, r_ref, r_bytes) != 0) {
+            sum_0ulp = 0;
+        }
+
+        /* 1e. GPU-only layer (arg[1]==0ULL && arg[3]==y_gpu) */
+        memcpy(r_got, r_init, r_bytes);
+        memcpy(r_ref, r_init, r_bytes);
+        for (uint32_t t = 0u; t < K; ++t) {
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const float g = hp_mlp[t * 4u + c];
+                float *rc = r_ref + (size_t)t * 8192u + (size_t)c * 2048u;
+                const float *yg = y_gpu + (size_t)t * 2048u;
+                for (uint32_t d = 0u; d < 2048u; ++d) rc[d] += yg[d] * g;
+            }
+        }
+        c0.arg[1] = 0ULL;
+        c0.arg[3] = (uint64_t)(uintptr_t)y_gpu;
+        if (q4_engine_two_pass_epilogue(&ctx, &c0, NULL) != Q4_OK ||
+            memcmp(r_got, r_ref, r_bytes) != 0) {
+            gpuonly_0ulp = 0;
+        }
+
+        if (memcmp(y_npu, y_npu_bak, y_bytes) != 0 ||
+            memcmp(y_gpu, y_gpu_bak, y_bytes) != 0) {
+            ro_ok = 0;
+        }
+    }
+
+    /* 1f. Negative guard: arg[1]==0 && arg[3]==0 -> Q4_ERR_INVALID_ARG */
+    q4_cmd_t cbad; memset(&cbad, 0, sizeof(cbad));
+    cbad.opcode = Q4_OP_TWO_PASS_EPILOGUE;
+    cbad.layer_id = 0u; cbad.batch_k = 4u;
+    cbad.arg[0] = (uint64_t)(uintptr_t)r_got;
+    cbad.arg[1] = 0ULL;
+    cbad.arg[2] = (uint64_t)(uintptr_t)hp_mlp;
+    cbad.arg[3] = 0ULL;
+    int neg_ok = (q4_engine_two_pass_epilogue(&ctx, &cbad, NULL) == Q4_ERR_INVALID_ARG);
+
+    int ok_p1 = (solo_0ulp && fuse_0ulp && ref_0ulp && sum_0ulp && gpuonly_0ulp && ro_ok && neg_ok);
+    printf("  [%s] OP=18 Fused y_gpu Parity (K=3,37,2048, nw=%u): cap=0x%x solo=%d fuse=%d ref=%d sum=%d gpuOnly=%d ro=%d neg=%d\n",
+           ok_p1 ? "PASS" : "FAIL", nw, (unsigned)Q4_DSP_CAP_TWO_PASS_GPU_FUSE,
+           solo_0ulp, fuse_0ulp, ref_0ulp, sum_0ulp, gpuonly_0ulp, ro_ok, neg_ok);
+    if (!ok_p1) fails++;
+
+    /* Part 2: Disjoint CSR Partition E2E (OP=17 csr_npu + OP=17 csr_gpu + OP=18 arg[3]=y_gpu
+     *         vs Solo-NPU OP=17 csr_all + OP=18 arg[3]=0) */
+    for (size_t i = 0u; i < (size_t)SPLIT_K * 2048u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        x_split[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 16384.0f);
+    }
+    uint32_t off_all[17], off_npu[17], off_gpu[17];
+    uint16_t tok_all[32u * 4u], tok_npu[32u * 4u], tok_gpu[32u * 4u];
+    float    w_all[32u * 4u],   w_npu[32u * 4u],   w_gpu[32u * 4u];
+    uint32_t pa = 0u, pn = 0u, pg = 0u;
+    for (uint32_t e = 0u; e < N_EXP; ++e) {
+        off_all[e] = pa; off_npu[e] = pn; off_gpu[e] = pg;
+        const int is_gpu_e = ((e & 1u) != 0u && e >= 3u) ? 1 : 0; /* 7 GPU / 9 NPU disjoint */
+        for (uint32_t t = 0u; t < SPLIT_K; ++t) {
+            /* Deterministic top-4 routing per token across 16 experts */
+            int active = 0;
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                if (((t * 3u + s * 5u) & 15u) == e) { active = 1; break; }
+            }
+            if (!active) continue;
+            const float wt = 0.25f + 0.05f * (float)(e & 3u);
+            tok_all[pa] = (uint16_t)t; w_all[pa++] = wt;
+            if (is_gpu_e) { tok_gpu[pg] = (uint16_t)t; w_gpu[pg++] = wt; }
+            else          { tok_npu[pn] = (uint16_t)t; w_npu[pn++] = wt; }
+        }
+    }
+    off_all[N_EXP] = pa; off_npu[N_EXP] = pn; off_gpu[N_EXP] = pg;
+
+    /* Solo-NPU reference: OP=17(csr_all) -> y_sum, OP=18(arg[3]=0) -> r_ref */
+    q4_cmd_t cb; memset(&cb, 0, sizeof(cb));
+    cb.opcode = Q4_OP_TWO_PASS_PASS_B; cb.layer_id = 0u; cb.batch_k = SPLIT_K;
+    cb.accel_mask = Q4_ACCEL_NPU_DEFAULT;
+    cb.arg[0] = (uint64_t)(uintptr_t)x_split;
+    cb.arg[1] = (uint64_t)(uintptr_t)y_sum;
+    cb.arg[2] = (uint64_t)(uintptr_t)off_all;
+    cb.arg[3] = (uint64_t)(uintptr_t)tok_all;
+    cb.arg[4] = (uint64_t)(uintptr_t)w_all;
+    int rc_all = q4_engine_two_pass_pass_b(&ctx, &cb, NULL);
+
+    const size_t rs_bytes = (size_t)SPLIT_K * 8192u * sizeof(float);
+    memcpy(r_ref, r_init, rs_bytes);
+    q4_cmd_t ce; memset(&ce, 0, sizeof(ce));
+    ce.opcode = Q4_OP_TWO_PASS_EPILOGUE; ce.layer_id = 0u; ce.batch_k = SPLIT_K;
+    ce.accel_mask = Q4_ACCEL_NPU_DEFAULT;
+    ce.arg[0] = (uint64_t)(uintptr_t)r_ref;
+    ce.arg[1] = (uint64_t)(uintptr_t)y_sum;
+    ce.arg[2] = (uint64_t)(uintptr_t)hp_mlp;
+    ce.arg[3] = 0ULL;
+    int rc_eall = q4_engine_two_pass_epilogue(&ctx, &ce, NULL);
+
+    /* Split: OP=17(csr_npu) -> y_npu, OP=17(csr_gpu) -> y_gpu, OP=18(arg[1]=y_npu, arg[3]=y_gpu) -> r_got */
+    cb.accel_mask = Q4_ACCEL_NPU_DEFAULT | Q4_ACCEL_GPU_PREFILL_MOE;
+    cb.arg[1] = (uint64_t)(uintptr_t)y_npu;
+    cb.arg[2] = (uint64_t)(uintptr_t)off_npu;
+    cb.arg[3] = (uint64_t)(uintptr_t)tok_npu;
+    cb.arg[4] = (uint64_t)(uintptr_t)w_npu;
+    int rc_npu = q4_engine_two_pass_pass_b(&ctx, &cb, NULL);
+
+    cb.arg[1] = (uint64_t)(uintptr_t)y_gpu;
+    cb.arg[2] = (uint64_t)(uintptr_t)off_gpu;
+    cb.arg[3] = (uint64_t)(uintptr_t)tok_gpu;
+    cb.arg[4] = (uint64_t)(uintptr_t)w_gpu;
+    int rc_gpu = q4_engine_two_pass_pass_b(&ctx, &cb, NULL);
+
+    memcpy(r_got, r_init, rs_bytes);
+    ce.accel_mask = Q4_ACCEL_NPU_DEFAULT | Q4_ACCEL_GPU_PREFILL_MOE;
+    ce.arg[0] = (uint64_t)(uintptr_t)r_got;
+    ce.arg[1] = (uint64_t)(uintptr_t)y_npu;
+    ce.arg[2] = (uint64_t)(uintptr_t)hp_mlp;
+    ce.arg[3] = (uint64_t)(uintptr_t)y_gpu;
+    int rc_esplit = q4_engine_two_pass_epilogue(&ctx, &ce, NULL);
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float max_diff = 0.0f;
+    for (size_t i = 0u; i < (size_t)SPLIT_K * 8192u; ++i) {
+        dot += (double)r_ref[i] * (double)r_got[i];
+        na  += (double)r_ref[i] * (double)r_ref[i];
+        nb  += (double)r_got[i] * (double)r_got[i];
+        float d = fabsf(r_ref[i] - r_got[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    double sp_cos = dot / (sqrt(na * nb) + 1e-18);
+    int ok_p2 = (rc_all == Q4_OK && rc_eall == Q4_OK && rc_npu == Q4_OK &&
+                 rc_gpu == Q4_OK && rc_esplit == Q4_OK &&
+                 pn + pg == pa && pn > 0u && pg > 0u &&
+                 sp_cos >= 0.999999 && max_diff <= 1e-4f);
+    printf("  [%s] Disjoint CSR Split E2E (K=%u, pairs=%u+%u=%u, nw=%u): cos=%.7f max_diff=%.2e\n",
+           ok_p2 ? "PASS" : "FAIL", SPLIT_K, pn, pg, pa, nw, sp_cos, max_diff);
+    if (!ok_p2) fails++;
+
+    q4_engine_destroy(&ctx);
+u36_cleanup:
+    free(exp_pool); free(edir); free(cache_mem); free(r_init); free(r_got); free(r_ref);
+    free(y_npu); free(y_gpu); free(y_sum); free(y_npu_bak); free(y_gpu_bak);
+    free(hp_mlp); free(x_split);
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
@@ -11068,7 +11418,8 @@ int main(int argc, char **argv) {
                     + run_arm32c_tree_verify_unit() + run_arm32d_hmx_miss_drain_unit()
                     + run_v110_v5a_fitq_readiness_unit()
                     + run_v110_gdn_hmx_pp_unit()
-                    + run_v110_k2048_wave256_unit();
+                    + run_v110_k2048_wave256_unit()
+                    + run_v120_gpu_pass_b_hooks_unit();
     if (unit_only) {
         printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
         return (total_fails == 0) ? 0 : 1;

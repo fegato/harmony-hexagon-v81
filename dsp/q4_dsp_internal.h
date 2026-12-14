@@ -1074,6 +1074,10 @@ void q4_linear_pair_shared_x(q4_engine_ctx_t *ctx,
 #ifndef Q4_DSP_CAP_TWO_PASS_K2048
 #define Q4_DSP_CAP_TWO_PASS_K2048   (1u << 11)
 #endif
+/* v1.2.0 Track A (#915 / #840): Two-Pass NPU || Adreno 840 Vulkan CoopMat FP16 hooks */
+#ifndef Q4_DSP_CAP_TWO_PASS_GPU_FUSE
+#define Q4_DSP_CAP_TWO_PASS_GPU_FUSE (1u << 12)
+#endif
 #ifndef Q4_TWO_PASS_MAX_STOK
 #define Q4_TWO_PASS_MAX_STOK        2048u
 #endif
@@ -1618,6 +1622,15 @@ void     q4_hvx_hc_write4_f32_v81(float *R_4xD, const float *bo_D,
 void     q4_hvx_hc_write4_strided_f32_v81(float *R_4xS, const float *bo_D,
                                           float g0, float g1, float g2, float g3,
                                           uint32_t d_elems, uint32_t stream_stride_bytes);
+void     q4_hvx_hc_write4_add2_f32_v81(float *R_4xD, const float *bo_a_D,
+                                       const float *bo_b_D,
+                                       float g0, float g1, float g2, float g3,
+                                       uint32_t d_elems);
+void     q4_hvx_hc_write4_add2_strided_f32_v81(float *R_4xS, const float *bo_a_D,
+                                               const float *bo_b_D,
+                                               float g0, float g1, float g2, float g3,
+                                               uint32_t d_elems,
+                                               uint32_t stream_stride_bytes);
 void     q4_hvx_qsa_gqa8_online_step_f32_v81(const float *q_8x256_128b,
                                              const float *k_256_128b,
                                              const float *v_256_128b,

@@ -6810,6 +6810,307 @@ q4_hvx_hc_write4_strided_f32_v81:
 
 
 /* =========================================================================
+ * v1.2.0 Track A (#915 / #840): Fused 1-pass 4-stream HC residual writeback
+ * with dual-input sum: R[c, d] += g[c] * (bo_a[d] + bo_b[d])
+ *   void q4_hvx_hc_write4_add2_f32_v81(float *R_4xD, const float *bo_a_D,
+ *                                      const float *bo_b_D,
+ *                                      float g0, float g1, float g2, float g3,
+ *                                      uint32_t d_elems)
+ *   Avoids 2-pass y_routed += y_gpu DDR writeback (-32 MiB/layer @ s_tok=2048).
+ *   0 B stack frame, 0 spills, 0 calls, 0 banned IEEE, 0 qf32 across loop!
+ *   Args: r0=R (4xD contiguous, 128B aligned), r1=bo_a (128B aligned),
+ *         r2=bo_b (128B aligned), r3..r5=g0..g2,
+ *         memw(r29+#0)=g3, memw(r29+#4)=d_elems (mult of 32, >=32).
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_hc_write4_add2_f32_v81
+    .type  q4_hvx_hc_write4_add2_f32_v81, @function
+q4_hvx_hc_write4_add2_f32_v81:
+{
+    r15 = memw(r29+#0)         /* g3 */
+    r6  = memw(r29+#4)         /* d_elems */
+    v24 = vsplat(r3)           /* g0 */
+}
+{
+    p0 = cmp.gtu(r6, #31)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    r13 = lsr(r6, #5)          /* d_elems / 32 */
+    r6  = asl(r6, #2)          /* stride_bytes = d_elems * 4 */
+}
+{
+    r7  = add(r0, r6)          /* stream 1 read */
+    r9  = r0                   /* stream 0 write */
+    v25 = vsplat(r4)           /* g1 */
+}
+{
+    r8  = add(r7, r6)          /* stream 2 read */
+    r10 = r7                   /* stream 1 write */
+    v26 = vsplat(r5)           /* g2 */
+}
+{
+    r14 = add(r8, r6)          /* stream 3 read */
+    r11 = r8                   /* stream 2 write */
+    r12 = add(r8, r6)          /* stream 3 write */
+    v27 = vsplat(r15)          /* g3 */
+}
+{
+    v9  = vmem(r1++#1)         /* prologue bo_a[0] */
+    r13 = add(r13, #-1)
+}
+{
+    v10.cur = vmem(r2++#1)     /* prologue bo_b[0] */
+    v0.qf32 = vadd(v9.sf, v10.sf)
+}
+{
+    v1 = vmem(r0++#1)          /* prologue R0[0] */
+    v0.sf = v0.qf32
+}
+{
+    v2 = vmem(r7++#1)          /* prologue R1[0] */
+    v5.qf32 = vmpy(v0.sf, v24.sf)
+}
+{
+    v3 = vmem(r8++#1)          /* prologue R2[0] */
+    v6.qf32 = vmpy(v0.sf, v25.sf)
+    v5.qf32 = vadd(v5.qf32, v1.sf)
+}
+{
+    v4 = vmem(r14++#1)         /* prologue R3[0] */
+    v7.qf32 = vmpy(v0.sf, v26.sf)
+    v6.qf32 = vadd(v6.qf32, v2.sf)
+}
+{
+    v8.qf32 = vmpy(v0.sf, v27.sf)
+    v5.sf = v5.qf32
+}
+{
+    v7.qf32 = vadd(v7.qf32, v3.sf)
+    v6.sf = v6.qf32
+    vmem(r9++#1) = v5
+}
+{
+    v8.qf32 = vadd(v8.qf32, v4.sf)
+    v7.sf = v7.qf32
+    vmem(r10++#1) = v6
+}
+{
+    p0 = cmp.gtu(r13, #0)
+    if (!p0.new) jump:nt .Lhc_w4a2_epi
+    v8.sf = v8.qf32
+}
+{
+    loop0(.Lhc_write4_add2_loop, r13)
+}
+    .falign
+.Lhc_write4_add2_loop:
+{
+    v9 = vmem(r1++#1)          /* next bo_a overlapped with prev R2 store */
+    vmem(r11++#1) = v7
+}
+{
+    v10.cur = vmem(r2++#1)     /* next bo_b overlapped with prev R3 store */
+    v0.qf32 = vadd(v9.sf, v10.sf)
+    vmem(r12++#1) = v8
+}
+{
+    v1 = vmem(r0++#1)
+    v0.sf = v0.qf32
+}
+{
+    v2 = vmem(r7++#1)
+    v5.qf32 = vmpy(v0.sf, v24.sf)
+}
+{
+    v3 = vmem(r8++#1)
+    v6.qf32 = vmpy(v0.sf, v25.sf)
+    v5.qf32 = vadd(v5.qf32, v1.sf)
+}
+{
+    v4 = vmem(r14++#1)
+    v7.qf32 = vmpy(v0.sf, v26.sf)
+    v6.qf32 = vadd(v6.qf32, v2.sf)
+}
+{
+    v8.qf32 = vmpy(v0.sf, v27.sf)
+    v5.sf = v5.qf32
+}
+{
+    v7.qf32 = vadd(v7.qf32, v3.sf)
+    v6.sf = v6.qf32
+    vmem(r9++#1) = v5
+}
+{
+    v8.qf32 = vadd(v8.qf32, v4.sf)
+    v7.sf = v7.qf32
+    vmem(r10++#1) = v6
+}
+{
+    v8.sf = v8.qf32
+}:endloop0
+.Lhc_w4a2_epi:
+{
+    vmem(r11++#1) = v7
+}
+{
+    vmem(r12++#1) = v8
+    jumpr r31
+}
+    .size q4_hvx_hc_write4_add2_f32_v81, .-q4_hvx_hc_write4_add2_f32_v81
+
+
+/* =========================================================================
+ * v1.2.0 Track A (#915 / #840): Strided dual-input 4-stream HC writeback!
+ *   void q4_hvx_hc_write4_add2_strided_f32_v81(float *R_4xS, const float *bo_a_D,
+ *                                              const float *bo_b_D,
+ *                                              float g0, float g1, float g2, float g3,
+ *                                              uint32_t d_elems,
+ *                                              uint32_t stream_stride_bytes)
+ *   0 B stack frame, 0 spills, 0 calls, 0 banned IEEE, 0 qf32 across loop!
+ *   Args: r0=R+d0, r1=bo_a+d0, r2=bo_b+d0, r3..r5=g0..g2,
+ *         memw(r29+#0)=g3, memw(r29+#4)=d_elems (mult 32),
+ *         memw(r29+#8)=stream_stride_bytes (128B aligned).
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_hc_write4_add2_strided_f32_v81
+    .type  q4_hvx_hc_write4_add2_strided_f32_v81, @function
+q4_hvx_hc_write4_add2_strided_f32_v81:
+{
+    r15 = memw(r29+#0)         /* g3 */
+    r6  = memw(r29+#4)         /* d_elems */
+    v24 = vsplat(r3)           /* g0 */
+}
+{
+    p0 = cmp.gtu(r6, #31)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    r3  = memw(r29+#8)         /* stream_stride_bytes */
+    r13 = lsr(r6, #5)          /* d_elems / 32 */
+    v25 = vsplat(r4)           /* g1 */
+}
+{
+    r7  = add(r0, r3)          /* stream 1 read */
+    r9  = r0                   /* stream 0 write */
+    v26 = vsplat(r5)           /* g2 */
+}
+{
+    r8  = add(r7, r3)          /* stream 2 read */
+    r10 = r7                   /* stream 1 write */
+    v27 = vsplat(r15)          /* g3 */
+}
+{
+    r14 = add(r8, r3)          /* stream 3 read */
+    r11 = r8                   /* stream 2 write */
+    r12 = add(r8, r3)          /* stream 3 write */
+}
+{
+    v9  = vmem(r1++#1)         /* prologue bo_a[0] */
+    r13 = add(r13, #-1)
+}
+{
+    v10.cur = vmem(r2++#1)     /* prologue bo_b[0] */
+    v0.qf32 = vadd(v9.sf, v10.sf)
+}
+{
+    v1 = vmem(r0++#1)          /* prologue R0[0] */
+    v0.sf = v0.qf32
+}
+{
+    v2 = vmem(r7++#1)          /* prologue R1[0] */
+    v5.qf32 = vmpy(v0.sf, v24.sf)
+}
+{
+    v3 = vmem(r8++#1)          /* prologue R2[0] */
+    v6.qf32 = vmpy(v0.sf, v25.sf)
+    v5.qf32 = vadd(v5.qf32, v1.sf)
+}
+{
+    v4 = vmem(r14++#1)         /* prologue R3[0] */
+    v7.qf32 = vmpy(v0.sf, v26.sf)
+    v6.qf32 = vadd(v6.qf32, v2.sf)
+}
+{
+    v8.qf32 = vmpy(v0.sf, v27.sf)
+    v5.sf = v5.qf32
+}
+{
+    v7.qf32 = vadd(v7.qf32, v3.sf)
+    v6.sf = v6.qf32
+    vmem(r9++#1) = v5
+}
+{
+    v8.qf32 = vadd(v8.qf32, v4.sf)
+    v7.sf = v7.qf32
+    vmem(r10++#1) = v6
+}
+{
+    p0 = cmp.gtu(r13, #0)
+    if (!p0.new) jump:nt .Lhc_w4a2s_epi
+    v8.sf = v8.qf32
+}
+{
+    loop0(.Lhc_write4_add2s_loop, r13)
+}
+    .falign
+.Lhc_write4_add2s_loop:
+{
+    v9 = vmem(r1++#1)
+    vmem(r11++#1) = v7
+}
+{
+    v10.cur = vmem(r2++#1)
+    v0.qf32 = vadd(v9.sf, v10.sf)
+    vmem(r12++#1) = v8
+}
+{
+    v1 = vmem(r0++#1)
+    v0.sf = v0.qf32
+}
+{
+    v2 = vmem(r7++#1)
+    v5.qf32 = vmpy(v0.sf, v24.sf)
+}
+{
+    v3 = vmem(r8++#1)
+    v6.qf32 = vmpy(v0.sf, v25.sf)
+    v5.qf32 = vadd(v5.qf32, v1.sf)
+}
+{
+    v4 = vmem(r14++#1)
+    v7.qf32 = vmpy(v0.sf, v26.sf)
+    v6.qf32 = vadd(v6.qf32, v2.sf)
+}
+{
+    v8.qf32 = vmpy(v0.sf, v27.sf)
+    v5.sf = v5.qf32
+}
+{
+    v7.qf32 = vadd(v7.qf32, v3.sf)
+    v6.sf = v6.qf32
+    vmem(r9++#1) = v5
+}
+{
+    v8.qf32 = vadd(v8.qf32, v4.sf)
+    v7.sf = v7.qf32
+    vmem(r10++#1) = v6
+}
+{
+    v8.sf = v8.qf32
+}:endloop0
+.Lhc_w4a2s_epi:
+{
+    vmem(r11++#1) = v7
+}
+{
+    vmem(r12++#1) = v8
+    jumpr r31
+}
+    .size q4_hvx_hc_write4_add2_strided_f32_v81, .-q4_hvx_hc_write4_add2_strided_f32_v81
+
+
+/* =========================================================================
  * ROADMAP C3: Zero-spill fused 8-head GQA online FlashAttention step!
  *   void q4_hvx_qsa_gqa8_online_step_f32_v81(
  *       const float *q_8x256_128b,   // r0: [8][256] 128B aligned

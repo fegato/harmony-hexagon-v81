@@ -2193,10 +2193,13 @@ def load_5domain_prompt_ids(
                 kw["trust_remote_code"] = True
             tok_ids, _, _, info = _load_eval_tokens(list(src_list), str(model_dir), **kw)
             tok_ids = tok_ids[:n_max, :seq_len].long().contiguous()
-            raw_meta = (
-                info.get("row_domains") or info.get("row_meta") or info.get("sources") or info.get("rows") or []
-                if isinstance(info, dict) else []
-            )
+            raw_meta: Sequence[Any] = []
+            if isinstance(info, dict):
+                for _k in ("row_domains", "row_meta", "sources", "rows"):
+                    _v = info.get(_k)
+                    if isinstance(_v, (list, tuple)) and _v:
+                        raw_meta = _v
+                        break
             doms = [classify_domain_5(raw_meta[i] if i < len(raw_meta) else "", i) for i in range(tok_ids.shape[0])]
             return tok_ids, doms
 

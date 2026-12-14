@@ -21,6 +21,9 @@
  *     order (preserves rollback_exact=true!).
  *   - Real-silicon caveat (#62): shared LPDDR5X peak was 70.19 GB/s (Duo) vs 68.26 GB/s
  *     (Trio) under pure bandwidth stress; default stays hybrid-cpu pending live Sybil CCC.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2026 Harmony Contributors
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
@@ -4346,7 +4349,14 @@ static const q4_tier2_gpu_ops_t k_qcl_ops = {
     qcl_submit_async_impl,
     qcl_wait_and_accum_impl,
     NULL,
-    qcl_get_stats_impl
+    NULL,
+    qcl_get_stats_impl,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL
 };
 
 /* ============================================================================
@@ -4447,6 +4457,11 @@ void q4_tier2_gpu_set_idle(q4_tier2_gpu_t *gpu) {
     gpu->ops->set_idle(gpu->impl);
 }
 
+void q4_tier2_gpu_set_active(q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->set_active || !gpu->impl) return;
+    gpu->ops->set_active(gpu->impl);
+}
+
 bool q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
                                   const q4_expert_desc_t *ed,
                                   const uint8_t *weights_ptr,
@@ -4485,4 +4500,50 @@ void q4_tier2_gpu_get_stats(const q4_tier2_gpu_t *gpu, q4_tier2_gpu_stats_t *out
     memset(out, 0, sizeof(*out));
     if (!gpu || !gpu->ops || !gpu->ops->get_stats || !gpu->impl) return;
     gpu->ops->get_stats(gpu->impl, out);
+}
+
+bool q4_tier2_gpu_supports_coop_pass_b(const q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->supports_coop_pass_b || !gpu->impl) return false;
+    return gpu->ops->supports_coop_pass_b(gpu->impl);
+}
+
+int q4_tier2_gpu_bind_pass_b_buffers(q4_tier2_gpu_t *gpu,
+                                     int32_t arena_dmabuf_fd,
+                                     size_t  arena_size_bytes,
+                                     size_t  x_moe_byte_off,
+                                     int32_t ygpu_dmabuf_fd,
+                                     size_t  ygpu_byte_off,
+                                     size_t  ygpu_size_bytes,
+                                     bool    verbose) {
+    if (!gpu || !gpu->ops || !gpu->ops->bind_pass_b_buffers || !gpu->impl) return -1;
+    return gpu->ops->bind_pass_b_buffers(gpu->impl, arena_dmabuf_fd, arena_size_bytes,
+                                         x_moe_byte_off, ygpu_dmabuf_fd, ygpu_byte_off,
+                                         ygpu_size_bytes, verbose);
+}
+
+int q4_tier2_gpu_submit_pass_b_async(q4_tier2_gpu_t *gpu,
+                                     uint32_t s_tok,
+                                     const q4_pass_b_gpu_expert_t *experts,
+                                     uint32_t n_experts,
+                                     const uint16_t *csr_tok,
+                                     const float *csr_w) {
+    if (!gpu || !gpu->ops || !gpu->ops->submit_pass_b_async || !gpu->impl) return -1;
+    return gpu->ops->submit_pass_b_async(gpu->impl, s_tok, experts, n_experts, csr_tok, csr_w);
+}
+
+int q4_tier2_gpu_wait_pass_b(q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->wait_pass_b || !gpu->impl) return -1;
+    return gpu->ops->wait_pass_b(gpu->impl);
+}
+
+void q4_tier2_gpu_get_pass_b_prof(const q4_tier2_gpu_t *gpu, q4_pass_b_gpu_prof_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!gpu || !gpu->ops || !gpu->ops->get_pass_b_prof || !gpu->impl) return;
+    gpu->ops->get_pass_b_prof(gpu->impl, out);
+}
+
+void q4_tier2_gpu_reset_pass_b_prof(q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->reset_pass_b_prof || !gpu->impl) return;
+    gpu->ops->reset_pass_b_prof(gpu->impl);
 }

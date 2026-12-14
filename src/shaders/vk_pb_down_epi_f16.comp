@@ -1,0 +1,100 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Stage-4a (#944 Fused): vk_pb_down_epi_f16.comp
+//   grid = {(h_m_max + 7) >> 3, h_strips, 4}, local = {256, 1, 1} (4xWave64 = T=8 tokens/WG)
+// Coalesced f16vec4 load + on-the-fly unswizzle of C_down^T -> zero-LDS register+Wave64
+// FWHT(d_rot_out) + d_out_signs * router_w -> coalesced vec4 stores directly to HPM y_pair[]
+// (ONLY 1 LDS barrier, 8x fewer WGs, 0 xpose dispatch!).
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_pb_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HpmF16v4Buf {
+    f16vec4 v[];
+} hpm_f16v4;
+
+/* 9.0 KiB bank-conflict-free LDS tile (512 rows x 8 tokens, stride 9; 4 WGs/SP = 100% occupancy!) */
+shared float16_t s_d[512][9];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg    = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint col0  = gl_WorkGroupID.x * 8u;
+    const uint strip = pc.param4 + gl_WorkGroupID.y;
+    const uint band  = gl_WorkGroupID.z;
+
+    QvkPbStripMetaBuf sms = QvkPbStripMetaBuf(pc.meta_bda);
+    QvkPbStripMeta    sm  = sms.v[strip];
+    if (col0 >= sm.m_cnt) return;
+
+    /* 1. Coalesced f16vec4 load + on-the-fly unswizzle of C_down^T[band*512..+511, col0..+7] */
+    const uint c4  = tid & 1u;
+    const uint tr  = tid >> 1u; /* 0..127 */
+    const uint c_s = c4 * 4u;
+    const uint d_base_v4 = ((sm.d_cbase_f16 + band * 512u * 64u) >> 2u) + (col0 >> 2u);
+    for (uint k = 0u; k < 4u; k++) {
+        const uint sw  = k * 128u + tr;
+        const uint row = ((sw & 31u) << 4u) | (sw >> 5u);
+        const f16vec4 dv = hpm_f16v4.v[d_base_v4 + sw * 16u + c4];
+        s_d[row][c_s + 0u] = dv.x; s_d[row][c_s + 1u] = dv.y;
+        s_d[row][c_s + 2u] = dv.z; s_d[row][c_s + 3u] = dv.w;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* 2. Preload per-lane d_srow[8] & d_os_bits ONCE across both tokens (2x fewer global loads) */
+    QvkPbU32Ro srow = QvkPbU32Ro(sm.d_srow_bda + uint64_t(band) * uint64_t(1024u));
+    const uint dw0 = srow.v[lane * 4u + 0u], dw1 = srow.v[lane * 4u + 1u];
+    const uint dw2 = srow.v[lane * 4u + 2u], dw3 = srow.v[lane * 4u + 3u];
+    const vec4 ds_lo = vec4(pb_f16_to_f32_exact(dw0 & 0xFFFFu), pb_f16_to_f32_exact(dw0 >> 16u),
+                            pb_f16_to_f32_exact(dw1 & 0xFFFFu), pb_f16_to_f32_exact(dw1 >> 16u));
+    const vec4 ds_hi = vec4(pb_f16_to_f32_exact(dw2 & 0xFFFFu), pb_f16_to_f32_exact(dw2 >> 16u),
+                            pb_f16_to_f32_exact(dw3 & 0xFFFFu), pb_f16_to_f32_exact(dw3 >> 16u));
+
+    const uint l_word = lane >> 2u;
+    const uint l_sh   = (lane & 3u) << 3u;
+    const uint dos_b = (sm.d_os_bda != uint64_t(0))
+        ? (QvkPbU32Ro(sm.d_os_bda + uint64_t(band) * uint64_t(64u)).v[l_word] >> l_sh) : 0u;
+
+    const uint rot_out = (sm.rot_packed1 >> 16u) & 0xFFFFu;
+    const uint r0      = lane * 8u;
+    QvkPbVec2Ro hm_buf = QvkPbVec2Ro(pc.aux0_bda);
+    QvkPbF32Ro  rw_buf = QvkPbF32Ro(sm.router_w_bda);
+
+    /* 3. Process 2 tokens per Wave64 (r=0,1) in pure registers + Wave64 shuffles -> vec4 y_pair */
+    for (uint r = 0u; r < 2u; r++) {
+        const uint t   = r * 4u + sg;
+        const uint col = col0 + t; /* 100% subgroup-uniform */
+        if (col < sm.m_cnt) {
+            const vec2  hxm   = hm_buf.v[sm.h_meta_off + col];
+            const float bias  = float(sm.d_c256_eff) * (1.0 / 256.0) * hxm.y;
+            const float scale = hxm.x * sm.d_unit;
+            const float rw    = rw_buf.v[col];
+            const uint  pair  = sm.pair_base + col;
+
+            vec4 vlo = (128.0 * vec4(float(s_d[r0 + 0u][t]), float(s_d[r0 + 1u][t]),
+                                     float(s_d[r0 + 2u][t]), float(s_d[r0 + 3u][t])) - bias) * (scale * ds_lo);
+            vec4 vhi = (128.0 * vec4(float(s_d[r0 + 4u][t]), float(s_d[r0 + 5u][t]),
+                                     float(s_d[r0 + 6u][t]), float(s_d[r0 + 7u][t])) - bias) * (scale * ds_hi);
+
+            pb_fwht_reg8(vlo, vhi, rot_out, lane);
+            if (sm.d_os_bda != uint64_t(0)) {
+                vlo = pb_apply_sign4(vlo, dos_b);
+                vhi = pb_apply_sign4(vhi, dos_b >> 4u);
+            }
+
+            QvkPbVec4Wo dst = QvkPbVec4Wo(
+                pc.buf0_bda + (uint64_t(pair) * uint64_t(2048u) + uint64_t(band) * uint64_t(512u)) * uint64_t(4u));
+            dst.v[lane * 2u + 0u] = vlo * rw;
+            dst.v[lane * 2u + 1u] = vhi * rw;
+        }
+    }
+}

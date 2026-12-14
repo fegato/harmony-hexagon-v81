@@ -8577,6 +8577,108 @@ done_col: ;
                (double)cyc_d1x4 / (double)(cyc_d4 ? cyc_d4 : 1), ua_fail);
     }
 
+    /* Engine v1.2.0 Track A (#915 / #840): Fused 1-pass 4-stream HC writeback with
+     * dual-input residual sum: R[c, d] += g[c] * (y_routed[d] + y_gpu[d]) */
+    {
+        static float r_init[4 * 2048]  __attribute__((aligned(128)));
+        static float r_ref[4 * 2048]   __attribute__((aligned(128)));
+        static float r_got[4 * 2048]   __attribute__((aligned(128)));
+        static float r_str[4 * 2048]   __attribute__((aligned(128)));
+        static float r_2p[4 * 2048]    __attribute__((aligned(128)));
+        static float bo_a[2048]        __attribute__((aligned(128)));
+        static float bo_b[2048]        __attribute__((aligned(128)));
+        static float bo_a_bak[2048]    __attribute__((aligned(128)));
+        static float bo_b_bak[2048]    __attribute__((aligned(128)));
+        static float bo_tmp[2048]      __attribute__((aligned(128)));
+        const float gs[4] = { 1.375f, -0.625f, 0.25f, 1.8125f };
+        for (uint32_t d = 0u; d < 2048u; ++d) {
+            bo_a[d] = bo_a_bak[d] = ((int)((d * 17u + 3u) % 41u) - 20) * 0.0625f;
+            bo_b[d] = bo_b_bak[d] = ((int)((d * 29u + 11u) % 37u) - 18) * 0.03125f;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                r_init[c * 2048u + d] = ((int)(((d + c * 13u) * 19u) % 53u) - 26) * 0.125f;
+            }
+        }
+        int g_fail = 0;
+
+        /* Edge case: d_elems == 32 (single HVX vector, skips loop0 -> epilogue directly!) */
+        static float r32_ref[4 * 32] __attribute__((aligned(128)));
+        static float r32_got[4 * 32] __attribute__((aligned(128)));
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            for (uint32_t d = 0u; d < 32u; ++d) {
+                r32_ref[c * 32u + d] = r32_got[c * 32u + d] = r_init[c * 2048u + d];
+                r32_ref[c * 32u + d] += (bo_a[d] + bo_b[d]) * gs[c];
+            }
+        }
+        q4_hvx_hc_write4_add2_f32_v81(r32_got, bo_a, bo_b, gs[0], gs[1], gs[2], gs[3], 32u);
+        float max_e32 = 0.0f;
+        for (uint32_t i = 0u; i < 4u * 32u; ++i) {
+            float e = fabsf(r32_got[i] - r32_ref[i]);
+            if (e > max_e32) max_e32 = e;
+        }
+        if (max_e32 > 1e-6f) g_fail++;
+
+        /* Full d_elems == 2048 contiguous + exact reference */
+        memcpy(r_ref, r_init, sizeof(r_init));
+        memcpy(r_got, r_init, sizeof(r_init));
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            for (uint32_t d = 0u; d < 2048u; ++d) {
+                const float v = bo_a[d] + bo_b[d];
+                r_ref[c * 2048u + d] += v * gs[c];
+            }
+        }
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_hc_write4_add2_f32_v81(r_got, bo_a, bo_b, gs[0], gs[1], gs[2], gs[3], 2048u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_fused = c1 - c0;
+
+        /* Compare vs 2-pass (vec_add + hc_write4) A/B pcycles */
+        memcpy(r_2p, r_init, sizeof(r_init));
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_vec_add_f32_v81(bo_tmp, bo_a, bo_b, 2048u);
+        q4_hvx_hc_write4_f32_v81(r_2p, bo_tmp, gs[0], gs[1], gs[2], gs[3], 2048u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_2pass = c1 - c0;
+
+        float max_e2048 = 0.0f;
+        for (uint32_t i = 0u; i < 4u * 2048u; ++i) {
+            float e = fabsf(r_got[i] - r_ref[i]);
+            if (e > max_e2048) max_e2048 = e;
+        }
+        int eq_2p = (memcmp(r_got, r_2p, sizeof(r_got)) == 0);
+        int ro_ok = (memcmp(bo_a, bo_a_bak, sizeof(bo_a)) == 0) &&
+                    (memcmp(bo_b, bo_b_bak, sizeof(bo_b)) == 0);
+        if (max_e2048 > 1e-6f || !eq_2p || !ro_ok) g_fail++;
+
+        /* Strided 8x256 and 64x32 (stream_stride_bytes = 8192) -> 0-ULP identical to contiguous */
+        memcpy(r_str, r_init, sizeof(r_init));
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            const uint32_t d0 = s * 256u;
+            q4_hvx_hc_write4_add2_strided_f32_v81(r_str + d0, bo_a + d0, bo_b + d0,
+                                                  gs[0], gs[1], gs[2], gs[3],
+                                                  256u, 2048u * (uint32_t)sizeof(float));
+        }
+        int str256_eq = (memcmp(r_str, r_got, sizeof(r_got)) == 0);
+        memcpy(r_str, r_init, sizeof(r_init));
+        for (uint32_t s = 0u; s < 64u; ++s) {
+            const uint32_t d0 = s * 32u;
+            q4_hvx_hc_write4_add2_strided_f32_v81(r_str + d0, bo_a + d0, bo_b + d0,
+                                                  gs[0], gs[1], gs[2], gs[3],
+                                                  32u, 2048u * (uint32_t)sizeof(float));
+        }
+        int str32_eq = (memcmp(r_str, r_got, sizeof(r_got)) == 0);
+        if (!str256_eq || !str32_eq) g_fail++;
+
+        if (g_fail) {
+            printf("FAIL v1.2.0 hc_write4_add2: e32=%.3e e2048=%.3e eq2p=%d ro=%d s256=%d s32=%d\n",
+                   max_e32, max_e2048, eq_2p, ro_ok, str256_eq, str32_eq);
+            fails += g_fail;
+        }
+        printf("[AB] v1.2.0 hc_write4_add2 (arch=%d): 2pass=%llu -> fused=%llu (%.2fx e32=%.1e e2k=%.1e 0ulp=%d/%d/%d ro=%d fails=%d)\n",
+               (int)__HEXAGON_ARCH__, cyc_2pass, cyc_fused,
+               (double)cyc_2pass / (double)(cyc_fused ? cyc_fused : 1),
+               max_e32, max_e2048, eq_2p, str256_eq, str32_eq, ro_ok, g_fail);
+    }
+
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
            fails, (long)g_i8, (long)g_u8, got_f16, got_bf, g_f32, (long)g_w1, got_ssq, (unsigned long)cs);
     return fails ? 1 : 0;

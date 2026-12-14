@@ -1686,6 +1686,7 @@ void q4_hc_write_ctx(q4_engine_ctx_t *ctx, float *R, const float *block_out,
 typedef struct {
     float       *R;
     const float *block_out;
+    const float *block_out2; /* Optional second residual (y_gpu in OP=18; NULL for Solo-NPU) */
     const float *g_pre;
     uint32_t     batch_k;
     int          use_ref;
@@ -1696,21 +1697,40 @@ static void q4_hc_write_pre_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t K = j->batch_k;
     if (K >= nw) {
         for (uint32_t t = wid; t < K; t += nw) {
-            const float *bo = j->block_out + (size_t)t * Q4_HIDDEN_SIZE;
-            const float *gp = j->g_pre + (size_t)t * Q4_HC_STREAMS;
+            const float *bo  = j->block_out + (size_t)t * Q4_HIDDEN_SIZE;
+            const float *bo2 = j->block_out2 ? (j->block_out2 + (size_t)t * Q4_HIDDEN_SIZE) : NULL;
+            const float *gp  = j->g_pre + (size_t)t * Q4_HC_STREAMS;
             float *rt = j->R + (size_t)t * 8192u;
             const float g0 = gp[0], g1 = gp[1], g2 = gp[2], g3 = gp[3];
+            if (!bo2) {
 #ifdef __hexagon__
-            if (!j->use_ref && (((uintptr_t)rt | (uintptr_t)bo) & 127u) == 0u) {
-                q4_hvx_hc_write4_f32_v81(rt, bo, g0, g1, g2, g3, Q4_HIDDEN_SIZE);
-                continue;
-            }
+                if (!j->use_ref && (((uintptr_t)rt | (uintptr_t)bo) & 127u) == 0u) {
+                    q4_hvx_hc_write4_f32_v81(rt, bo, g0, g1, g2, g3, Q4_HIDDEN_SIZE);
+                    continue;
+                }
 #endif
-            const float gs[4] = { g0, g1, g2, g3 };
-            for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
-                float *rc = rt + (size_t)c * Q4_HIDDEN_SIZE;
-                const float g = gs[c];
-                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; ++d) rc[d] += bo[d] * g;
+                const float gs[4] = { g0, g1, g2, g3 };
+                for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
+                    float *rc = rt + (size_t)c * Q4_HIDDEN_SIZE;
+                    const float g = gs[c];
+                    for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; ++d) rc[d] += bo[d] * g;
+                }
+            } else {
+#ifdef __hexagon__
+                if (!j->use_ref && (((uintptr_t)rt | (uintptr_t)bo | (uintptr_t)bo2) & 127u) == 0u) {
+                    q4_hvx_hc_write4_add2_f32_v81(rt, bo, bo2, g0, g1, g2, g3, Q4_HIDDEN_SIZE);
+                    continue;
+                }
+#endif
+                const float gs[4] = { g0, g1, g2, g3 };
+                for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
+                    float *rc = rt + (size_t)c * Q4_HIDDEN_SIZE;
+                    const float g = gs[c];
+                    for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; ++d) {
+                        const float v = bo[d] + bo2[d];
+                        rc[d] += v * g;
+                    }
+                }
             }
         }
         return;
@@ -1723,41 +1743,74 @@ static void q4_hc_write_pre_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t d0  = v0 << 5;
     const uint32_t cnt = (v1 - v0) << 5;
     for (uint32_t t = 0u; t < K; ++t) {
-        const float *bo = j->block_out + (size_t)t * Q4_HIDDEN_SIZE;
-        const float *gp = j->g_pre + (size_t)t * Q4_HC_STREAMS;
+        const float *bo  = j->block_out + (size_t)t * Q4_HIDDEN_SIZE;
+        const float *bo2 = j->block_out2 ? (j->block_out2 + (size_t)t * Q4_HIDDEN_SIZE) : NULL;
+        const float *gp  = j->g_pre + (size_t)t * Q4_HC_STREAMS;
         float *rt = j->R + (size_t)t * 8192u;
         const float g0 = gp[0], g1 = gp[1], g2 = gp[2], g3 = gp[3];
+        if (!bo2) {
 #ifdef __hexagon__
-        if (!j->use_ref && (((uintptr_t)(rt + d0) | (uintptr_t)(bo + d0)) & 127u) == 0u) {
-            q4_hvx_hc_write4_strided_f32_v81(rt + d0, bo + d0, g0, g1, g2, g3,
-                                             cnt, Q4_HIDDEN_SIZE * (uint32_t)sizeof(float));
-            continue;
-        }
+            if (!j->use_ref && (((uintptr_t)(rt + d0) | (uintptr_t)(bo + d0)) & 127u) == 0u) {
+                q4_hvx_hc_write4_strided_f32_v81(rt + d0, bo + d0, g0, g1, g2, g3,
+                                                 cnt, Q4_HIDDEN_SIZE * (uint32_t)sizeof(float));
+                continue;
+            }
 #endif
-        const float gs[4] = { g0, g1, g2, g3 };
-        for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
-            float *rc = rt + (size_t)c * Q4_HIDDEN_SIZE;
-            const float g = gs[c];
-            for (uint32_t d = d0; d < d0 + cnt; ++d) rc[d] += bo[d] * g;
+            const float gs[4] = { g0, g1, g2, g3 };
+            for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
+                float *rc = rt + (size_t)c * Q4_HIDDEN_SIZE;
+                const float g = gs[c];
+                for (uint32_t d = d0; d < d0 + cnt; ++d) rc[d] += bo[d] * g;
+            }
+        } else {
+#ifdef __hexagon__
+            if (!j->use_ref &&
+                (((uintptr_t)(rt + d0) | (uintptr_t)(bo + d0) | (uintptr_t)(bo2 + d0)) & 127u) == 0u) {
+                q4_hvx_hc_write4_add2_strided_f32_v81(rt + d0, bo + d0, bo2 + d0, g0, g1, g2, g3,
+                                                      cnt, Q4_HIDDEN_SIZE * (uint32_t)sizeof(float));
+                continue;
+            }
+#endif
+            const float gs[4] = { g0, g1, g2, g3 };
+            for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
+                float *rc = rt + (size_t)c * Q4_HIDDEN_SIZE;
+                const float g = gs[c];
+                for (uint32_t d = d0; d < d0 + cnt; ++d) {
+                    const float v = bo[d] + bo2[d];
+                    rc[d] += v * g;
+                }
+            }
         }
     }
 }
 
-static void q4_hc_write_precomputed_ctx(q4_engine_ctx_t *ctx, float *R,
-                                        const float *block_out, const float *g_pre,
-                                        uint32_t batch_k, int use_ref) {
+static void q4_hc_write_precomputed_add2_ctx(q4_engine_ctx_t *ctx, float *R,
+                                             const float *block_out, const float *block_out2,
+                                             const float *g_pre, uint32_t batch_k, int use_ref) {
     if (batch_k == 0u) return;
+    if (!block_out && !block_out2) return;
+    if (!block_out) {
+        block_out  = block_out2;
+        block_out2 = NULL;
+    }
     q4_hc_write_pre_job_t wj;
-    wj.R         = R;
-    wj.block_out = block_out;
-    wj.g_pre     = g_pre;
-    wj.batch_k   = batch_k;
-    wj.use_ref   = use_ref;
+    wj.R          = R;
+    wj.block_out  = block_out;
+    wj.block_out2 = block_out2;
+    wj.g_pre      = g_pre;
+    wj.batch_k    = batch_k;
+    wj.use_ref    = use_ref;
     if (!ctx || !ctx->sess || use_ref || q4_session_n_workers(ctx->sess) <= 1u) {
         q4_hc_write_pre_worker(&wj, 0u, 1u);
         return;
     }
     q4_pool_dispatch(ctx->sess, q4_hc_write_pre_worker, &wj);
+}
+
+static void q4_hc_write_precomputed_ctx(q4_engine_ctx_t *ctx, float *R,
+                                        const float *block_out, const float *g_pre,
+                                        uint32_t batch_k, int use_ref) {
+    q4_hc_write_precomputed_add2_ctx(ctx, R, block_out, NULL, g_pre, batch_k, use_ref);
 }
 
 /* =========================================================================
@@ -4594,11 +4647,12 @@ int q4_engine_two_pass_epilogue(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cp
     const uint32_t l        = cmd->layer_id;
     const uint32_t n_layers = ctx->rm_hdr ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
     if (s_tok == 0u || s_tok > Q4_TWO_PASS_MAX_STOK || l >= n_layers) return Q4_ERR_INVALID_ARG;
-    if (!cmd->arg[0] || !cmd->arg[1] || !cmd->arg[2]) return Q4_ERR_INVALID_ARG;
+    if (!cmd->arg[0] || !cmd->arg[2] || (!cmd->arg[1] && !cmd->arg[3])) return Q4_ERR_INVALID_ARG;
 
     float       *r_all      = (float       *)(uintptr_t)cmd->arg[0];
-    const float *y_routed   = (const float *)(uintptr_t)cmd->arg[1];
+    const float *y_routed   = cmd->arg[1] ? (const float *)(uintptr_t)cmd->arg[1] : NULL;
     const float *h_post_mlp = (const float *)(uintptr_t)cmd->arg[2];
+    const float *y_gpu      = cmd->arg[3] ? (const float *)(uintptr_t)cmd->arg[3] : NULL;
     const int    use_ref_l  = (cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
     q4_prof_t   *prof       = cpl ? &cpl->prof : NULL;
 
@@ -4606,9 +4660,10 @@ int q4_engine_two_pass_epilogue(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cp
     ctx->hc_pend_write   = 0u;
     q4_vtcm_preload_drain(ctx);
 
-    /* 1. 8T/6T HVX merge R[t, c, :] += h_post_mlp[t, c] * y_routed[t, :] */
+    /* 1. 8T/6T HVX merge R[t, c, :] += h_post_mlp[t, c] * (y_routed[t, :] + y_gpu[t, :])
+     *    When arg[3] == 0 (y_gpu == NULL): 100% bit-identical to v1.1.0 Solo-NPU path. */
     uint64_t hc0 = q4_read_pcycles();
-    q4_hc_write_precomputed_ctx(ctx, r_all, y_routed, h_post_mlp, s_tok, use_ref_l);
+    q4_hc_write_precomputed_add2_ctx(ctx, r_all, y_routed, y_gpu, h_post_mlp, s_tok, use_ref_l);
     if (prof) prof->hc_pcycles += q4_read_pcycles() - hc0;
 
     /* 2. Optional DFlash2 BLOCK_OUTPUT tap capture */
