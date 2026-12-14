@@ -2391,7 +2391,9 @@ static void qsa_hmx_qk_epi_sm_pack_slice(qsa_hmx_pipe_t *p, uint32_t kt, uint32_
     uint8_t  *wl1       = (uint8_t *)(p->ctx->worker_dq + (size_t)wid * 12288u);
     float    (*scores)[64] = (float    (*)[64])(wl1 +     0u); /* 16,384 B */
     uint16_t (*p_f16)[64]  = (uint16_t (*)[64])(wl1 + 16384u); /*  8,192 B */
+#ifndef __hexagon__
     float    *p_f32_row = (float *)(wl1 + 24576u);             /*    256 B */
+#endif
     float    *m_blk_arr = (float *)(wl1 + 24832u);             /*    256 B */
     float    *diff_arr  = (float *)(wl1 + 25088u);             /*    256 B */
     float    *exp_arr   = (float *)(wl1 + 25344u);             /*    256 B */
@@ -2537,14 +2539,20 @@ static void qsa_hmx_qk_epi_sm_pack_slice(qsa_hmx_pipe_t *p, uint32_t kt, uint32_
                 b  = exp_arr[r];
             }
 #ifdef __hexagon__
-            q4_hvx_vit_exp_sub_max_32_v81(&scores[r][0],  mb, &p_f32_row[0]);
-            q4_hvx_vit_exp_sub_max_32_v81(&scores[r][32], mb, &p_f32_row[32]);
+            /* Engine v1.1.0 Upgrade A (#34660 Backport #5): Single fused native qf16 64-lane
+             * exp(scores - mb) -> p_f16[r] + FP32 sum (masked -1e30f entries auto-zero!). */
+            float l_blk;
+            if (mb > -1e29f) {
+                l_blk = q4_hvx_exp_sub_max_64_to_f16_sum_v81(scores[r], mb, p_f16[r]);
+            } else {
+                memset(p_f16[r], 0, 64u * sizeof(uint16_t));
+                l_blk = 0.0f;
+            }
 #else
             for (uint32_t j = 0u; j < 64u; j++) {
                 float d = scores[r][j] - mb;
                 p_f32_row[j] = (d <= -87.33f) ? 0.0f : expf(d);
             }
-#endif
             if (vc < 64u) {
                 if (!p->is_sparse) {
                     for (uint32_t j = vc; j < 64u; j++) p_f32_row[j] = 0.0f;
@@ -2557,10 +2565,6 @@ static void qsa_hmx_qk_epi_sm_pack_slice(qsa_hmx_pipe_t *p, uint32_t kt, uint32_
                     for (uint32_t j = kv_cnt; j < 64u; j++) p_f32_row[j] = 0.0f;
                 }
             }
-#ifdef __hexagon__
-            float l_blk = q4_hvx_sum64_f32_v81(p_f32_row);
-            q4_hvx_f32_to_f16_64_v81(p_f32_row, p_f16[r]);
-#else
             float l_blk = 0.0f;
             for (uint32_t j = 0u; j < 64u; j++) {
                 l_blk += p_f32_row[j];

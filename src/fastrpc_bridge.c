@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * fastrpc_bridge.c - Host <-> Hexagon v81 FastRPC zero-copy bridge + CPU-ref backend
  *
  * Implements verified SM8850 Android 16 Plan v2 architecture (#22-#25, #31, #37):
@@ -1275,7 +1277,8 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->moe_norm_cal_explicit  = false;
     cfg->allow_ufs_top_k_expand = false;
     cfg->prefill_mode      = Q4_PREFILL_CHUNKED; /* Wave-13B: opt-in two-pass; 0% change to default */
-    cfg->k_super           = Q4_TWO_PASS_KSUPER_DEFAULT; /* 512 */
+    cfg->k_super           = 0u;                 /* #900: 0 = auto (2048 on >=13 GiB w/ K2048 cap, else 1024) */
+    cfg->gdn_hmx_pp        = true;               /* #900: Engine v1.1.0 GDN HMX PP ON by default (--no-gdn-hmx-pp to disable) */
 }
 
 int q4_moe_resolve_routing(uint8_t req_top_k, uint8_t req_cal, bool cal_explicit,
@@ -1346,14 +1349,14 @@ uint64_t q4_compute_safe_ram_budget(uint32_t requested_mb, uint64_t mem_total_b,
     }
 
     if (mem_avail_b == 0) return 7500ULL * MiB;
-    /* #200/#204 (tqllm borrow_spare_bytes): 1536 MiB base + 384 MiB explicit borrow spare
-     * (1920 MiB), rising to a hard 2.0 GiB MemAvailable guard when mem_avail >= 12 GiB.
-     * Unlocks ~9.3-10.5 GiB post-trim on 16 GB phones while keeping ~7.16 GiB at 9.03 GiB. */
-    uint64_t headroom = (1536ULL * MiB) + Q4_BORROW_SPARE_BYTES;
-    if (mem_avail_b >= 12ULL * 1024ULL * MiB) {
-        uint64_t guard_2g = 2048ULL * MiB;
-        if (headroom < guard_2g) headroom = guard_2g;
-    }
+    /* #864 / #841 Lever #1: On 16/24 GB phones (mem_total >= 13 GiB or unspecified) with
+     * MemAvailable >= 10,000 MiB, lower auto safety reserve 1,920 -> 1,280 MiB (+640 MiB
+     * Tier-2 MoE RAM, verified 1,250+ MiB free / 0 OOM on live SM8850). Keep 12 GB phones
+     * and < 10,000 MiB available at the 1,920 MiB (1536 + 384 MiB borrow spare) reserve. */
+    const bool is_16g_plus = (mem_total_b == 0ULL || mem_total_b >= 13ULL * 1024ULL * MiB);
+    uint64_t headroom = (is_16g_plus && mem_avail_b >= 10000ULL * MiB)
+                      ? (1280ULL * MiB)
+                      : ((1536ULL * MiB) + Q4_BORROW_SPARE_BYTES);
     if (mem_avail_b <= headroom + 256ULL * MiB) {
         return (mem_avail_b > 256ULL * MiB) ? (mem_avail_b - 256ULL * MiB) : (128ULL * MiB);
     }
@@ -1631,6 +1634,7 @@ int q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
             __atomic_store_n(&ring->cpl_tail, ctail + 1ULL, __ATOMIC_RELEASE);
             q4_arm64_dsb_osh();
             if (c.seq == slot_cmd.seq) {
+                if (ec) q4_ecache_release_dma40_pins(ec);
                 if (out_cpl) *out_cpl = c;
                 return c.status;
             }
@@ -1652,6 +1656,7 @@ int q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
                 __atomic_store_n(&ring->cpl_tail, ctail, __ATOMIC_RELEASE);
                 q4_arm64_dsb_osh();
                 if (c.seq == slot_cmd.seq) {
+                    if (ec) q4_ecache_release_dma40_pins(ec);
                     if (out_cpl) *out_cpl = c;
                     return c.status;
                 }
@@ -2557,7 +2562,37 @@ bool q4_prefill_mode_from_str(const char *s, q4_prefill_mode_t *out) {
 }
 
 bool q4_k_super_is_valid(uint32_t k_super) {
-    return (k_super == Q4_TWO_PASS_KSUPER_512 || k_super == Q4_TWO_PASS_KSUPER_1024);
+    return (k_super == Q4_TWO_PASS_KSUPER_512 ||
+            k_super == Q4_TWO_PASS_KSUPER_1024 ||
+            k_super == Q4_TWO_PASS_KSUPER_2048);
+}
+
+uint32_t q4_two_pass_resolve_default_k_super(double mem_total_mb) {
+    return (mem_total_mb >= Q4_TWO_PASS_AUTO_K2048_MIN_TOTAL_MIB)
+         ? Q4_TWO_PASS_KSUPER_2048
+         : Q4_TWO_PASS_KSUPER_1024;
+}
+
+uint32_t q4_two_pass_resolve_effective_k_super(uint32_t requested_k_super,
+                                               uint32_t dsp_caps,
+                                               bool require_dsp_cap) {
+    uint32_t ks = q4_k_super_is_valid(requested_k_super)
+                ? requested_k_super : Q4_TWO_PASS_KSUPER_DEFAULT;
+    if (ks == Q4_TWO_PASS_KSUPER_2048 && require_dsp_cap &&
+        (dsp_caps & Q4_DSP_CAP_TWO_PASS_K2048) == 0u) {
+        return Q4_TWO_PASS_KSUPER_1024;
+    }
+    return ks;
+}
+
+uint32_t q4_two_pass_resolve_auto_k_super(uint32_t requested_k_super,
+                                          double   mem_total_mb,
+                                          uint32_t dsp_caps,
+                                          bool     require_dsp_cap) {
+    uint32_t req = q4_k_super_is_valid(requested_k_super)
+                 ? requested_k_super
+                 : q4_two_pass_resolve_default_k_super(mem_total_mb);
+    return q4_two_pass_resolve_effective_k_super(req, dsp_caps, require_dsp_cap);
 }
 
 /* ---- #722: Android v0.4.0 zero-JNI-break env-var parsers ---- */
@@ -2620,7 +2655,8 @@ q4_prefill_mode_t q4_parse_prefill_mode_env(const char *env_val) {
 }
 
 uint32_t q4_parse_k_super_env(const char *env_val, uint32_t default_k_super) {
-    uint32_t def = q4_k_super_is_valid(default_k_super) ? default_k_super : Q4_TWO_PASS_KSUPER_DEFAULT;
+    uint32_t def = (default_k_super == 0u || q4_k_super_is_valid(default_k_super))
+                 ? default_k_super : Q4_TWO_PASS_KSUPER_DEFAULT;
     if (!env_val) return def;
     const char *s = env_val;
     while (*s == ' ' || *s == '\t') s++;
@@ -2642,7 +2678,7 @@ void q4_resolve_jni_prefill_env(const char *mode_env,
                                 uint32_t *out_k_super,
                                 uint32_t *out_gpu_share) {
     q4_prefill_mode_t mode = q4_parse_prefill_mode_env(mode_env);
-    uint32_t ks            = q4_parse_k_super_env(k_super_env, Q4_TWO_PASS_KSUPER_DEFAULT);
+    uint32_t ks            = q4_parse_k_super_env(k_super_env, 0u); /* #900: 0 = auto (2048 >=13GiB / 1024 12GB) */
     uint32_t gshare        = (mode == Q4_PREFILL_TWO_PASS)
                            ? 0u
                            : q4_parse_prefill_gpu_share_env(gpu_share_env, default_gpu_share);
@@ -2717,7 +2753,26 @@ int q4_two_pass_compute_layout(uint32_t k_super, uint32_t top_k, q4_two_pass_lay
 
     if (off > Q4_TWO_PASS_MAX_BUF_BYTES) return -1;
     out->total_bytes = (size_t)off;
+
+    /* #811/#864: Dedicated <=512 KiB fast-sync control slab holding ONLY host-touched router_idx/w + CSR */
+    uint64_t coff = 0ULL;
+    out->ctrl_router_idx_off  = (size_t)coff;
+    coff                      = q4_align_up_u64(coff + (uint64_t)out->router_idx_bytes, 128ULL);
+    out->ctrl_router_w_off    = (size_t)coff;
+    coff                      = q4_align_up_u64(coff + (uint64_t)out->router_w_bytes, 128ULL);
+    out->ctrl_csr_offsets_off = (size_t)coff;
+    coff                      = q4_align_up_u64(coff + (uint64_t)out->csr_offsets_bytes, 128ULL);
+    out->ctrl_csr_tok_idx_off = (size_t)coff;
+    coff                      = q4_align_up_u64(coff + (uint64_t)out->csr_tok_idx_bytes, 128ULL);
+    out->ctrl_csr_weights_off = (size_t)coff;
+    coff                      = q4_align_up_u64(coff + (uint64_t)out->csr_weights_bytes, 4096ULL);
+    if (coff > Q4_TWO_PASS_CTRL_MAX_BYTES) return -1;
+    out->ctrl_total_bytes     = (size_t)coff;
     return 0;
+}
+
+static inline bool tp_has_ctrl_va(const q4_two_pass_arena_t *arena) {
+    return arena && arena->ctrl_base_ptr != NULL && arena->ctrl_dsp_vaddr != 0ULL;
 }
 
 static void two_pass_arena_bind_ptrs(q4_two_pass_arena_t *arena) {
@@ -2727,25 +2782,58 @@ static void two_pass_arena_bind_ptrs(q4_two_pass_arena_t *arena) {
     arena->dense_io      = (float    *)(arena->base_ptr + arena->layout.dense_io_off);
     arena->y_routed      = (float    *)(arena->base_ptr + arena->layout.y_routed_off);
     arena->h_post_attn   = (float    *)(arena->base_ptr + arena->layout.h_post_attn_off);
-    arena->router_idx    = (uint16_t *)(arena->base_ptr + arena->layout.router_idx_off);
-    arena->router_w      = (float    *)(arena->base_ptr + arena->layout.router_w_off);
     arena->h_post_mlp    = (float    *)(arena->base_ptr + arena->layout.h_post_mlp_off);
-    arena->csr_offsets   = (uint32_t *)(arena->base_ptr + arena->layout.csr_offsets_off);
-    arena->csr_tok_idx   = (uint16_t *)(arena->base_ptr + arena->layout.csr_tok_idx_off);
-    arena->csr_weights   = (float    *)(arena->base_ptr + arena->layout.csr_weights_off);
+    if (tp_has_ctrl_va(arena)) {
+        arena->router_idx  = (uint16_t *)(arena->ctrl_base_ptr + arena->layout.ctrl_router_idx_off);
+        arena->router_w    = (float    *)(arena->ctrl_base_ptr + arena->layout.ctrl_router_w_off);
+        arena->csr_offsets = (uint32_t *)(arena->ctrl_base_ptr + arena->layout.ctrl_csr_offsets_off);
+        arena->csr_tok_idx = (uint16_t *)(arena->ctrl_base_ptr + arena->layout.ctrl_csr_tok_idx_off);
+        arena->csr_weights = (float    *)(arena->ctrl_base_ptr + arena->layout.ctrl_csr_weights_off);
+    } else {
+        arena->router_idx  = (uint16_t *)(arena->base_ptr + arena->layout.router_idx_off);
+        arena->router_w    = (float    *)(arena->base_ptr + arena->layout.router_w_off);
+        arena->csr_offsets = (uint32_t *)(arena->base_ptr + arena->layout.csr_offsets_off);
+        arena->csr_tok_idx = (uint16_t *)(arena->base_ptr + arena->layout.csr_tok_idx_off);
+        arena->csr_weights = (float    *)(arena->base_ptr + arena->layout.csr_weights_off);
+    }
     arena->csr_cap_pairs = arena->layout.k_super * arena->layout.top_k;
+}
+
+int q4_two_pass_arena_attach_ctrl(q4_two_pass_arena_t *arena, uint8_t *ctrl_ptr,
+                                  uint64_t ctrl_dsp_vaddr, int32_t ctrl_fd, bool is_rpcmem) {
+    if (!arena || !arena->base_ptr || !ctrl_ptr || ctrl_dsp_vaddr == 0ULL) return -1;
+    if (arena->layout.ctrl_total_bytes == 0u ||
+        arena->layout.ctrl_total_bytes > (size_t)Q4_TWO_PASS_CTRL_MAX_BYTES) return -1;
+    arena->ctrl_base_ptr  = ctrl_ptr;
+    arena->ctrl_dsp_vaddr = ctrl_dsp_vaddr;
+    arena->ctrl_dmabuf_fd = ctrl_fd;
+    arena->ctrl_is_rpcmem = is_rpcmem;
+    two_pass_arena_bind_ptrs(arena);
+    return 0;
+}
+
+int q4_two_pass_arena_init_ctrl_host(q4_two_pass_arena_t *arena) {
+    if (!arena || !arena->base_ptr || arena->ctrl_base_ptr != NULL) return -1;
+    if (arena->layout.ctrl_total_bytes == 0u ||
+        arena->layout.ctrl_total_bytes > (size_t)Q4_TWO_PASS_CTRL_MAX_BYTES) return -1;
+    void *cp = NULL;
+    if (posix_memalign(&cp, 4096u, arena->layout.ctrl_total_bytes) != 0 || !cp) return -1;
+    memset(cp, 0, arena->layout.ctrl_total_bytes);
+    return q4_two_pass_arena_attach_ctrl(arena, (uint8_t *)cp, (uint64_t)(uintptr_t)cp, -1, false);
 }
 
 int q4_two_pass_arena_init_host(q4_two_pass_arena_t *arena, uint32_t k_super, uint32_t top_k) {
     if (!arena) return -1;
     memset(arena, 0, sizeof(*arena));
-    arena->dmabuf_fd = -1;
+    arena->dmabuf_fd      = -1;
+    arena->ctrl_dmabuf_fd = -1;
     if (q4_two_pass_compute_layout(k_super, top_k, &arena->layout) != 0) return -1;
 
     void *p = NULL;
     if (posix_memalign(&p, 4096u, arena->layout.total_bytes) != 0 || !p) {
         memset(arena, 0, sizeof(*arena));
-        arena->dmabuf_fd = -1;
+        arena->dmabuf_fd      = -1;
+        arena->ctrl_dmabuf_fd = -1;
         return -1;
     }
     memset(p, 0, arena->layout.total_bytes);
@@ -2758,9 +2846,11 @@ int q4_two_pass_arena_init_host(q4_two_pass_arena_t *arena, uint32_t k_super, ui
 
 void q4_two_pass_arena_free_host(q4_two_pass_arena_t *arena) {
     if (!arena) return;
+    free(arena->ctrl_base_ptr);
     free(arena->base_ptr);
     memset(arena, 0, sizeof(*arena));
-    arena->dmabuf_fd = -1;
+    arena->dmabuf_fd      = -1;
+    arena->ctrl_dmabuf_fd = -1;
 }
 
 uint32_t q4_two_pass_plan_super_chunks(uint32_t total_tok, uint32_t k_super,
@@ -2859,6 +2949,103 @@ int q4_two_pass_build_csr(const uint16_t *router_idx, const float *router_w,
     return 0;
 }
 
+int q4_two_pass_build_csr_single_tok(const uint16_t *router_idx, const float *router_w,
+                                     uint32_t k_tok, uint32_t target_tok,
+                                     uint32_t top_k, uint32_t n_experts,
+                                     uint16_t *csr_tok_buf, float *csr_w_buf,
+                                     q4_two_pass_csr_t *out) {
+    if (!router_idx || !router_w || !csr_tok_buf || !csr_w_buf || !out) return -1;
+    if (k_tok == 0u || k_tok > 65535u || target_tok >= k_tok) return -1;
+    if (top_k == 0u || top_k > Q4_MOE_MAX_TOP_K) return -1;
+    if (n_experts == 0u || n_experts > Q4_NUM_EXPERTS) return -1;
+
+    memset(out, 0, sizeof(*out));
+    out->k_tok     = k_tok;
+    out->top_k     = top_k;
+    out->n_experts = n_experts;
+    out->tok_idx   = csr_tok_buf;
+    out->weights   = csr_w_buf;
+
+    uint32_t counts[Q4_NUM_EXPERTS];
+    memset(counts, 0, sizeof(counts));
+    const uint32_t base = target_tok * top_k;
+    for (uint32_t r = 0u; r < top_k; r++) {
+        uint16_t e = router_idx[base + r];
+        if ((uint32_t)e >= n_experts) return -1;
+        counts[e]++;
+    }
+
+    uint32_t cursor[Q4_NUM_EXPERTS];
+    uint32_t run = 0u;
+    uint32_t n_active = 0u, n_hmx = 0u, hmx_pairs = 0u;
+    for (uint32_t e = 0u; e < n_experts; e++) {
+        out->off[e] = run;
+        cursor[e]   = run;
+        uint32_t c  = counts[e];
+        if (c > 0u) {
+            n_active++;
+            if (c >= Q4_TWO_PASS_HMX_MIN_M) {
+                n_hmx++;
+                hmx_pairs += c;
+            }
+        }
+        run += c;
+    }
+    out->off[n_experts] = run;
+    for (uint32_t e = n_experts + 1u; e <= Q4_NUM_EXPERTS; e++) {
+        out->off[e] = run;
+    }
+
+    for (uint32_t r = 0u; r < top_k; r++) {
+        uint16_t e   = router_idx[base + r];
+        uint32_t dst = cursor[e]++;
+        csr_tok_buf[dst] = (uint16_t)target_tok;
+        csr_w_buf[dst]   = router_w[base + r];
+    }
+
+    out->n_active_experts = n_active;
+    out->n_hmx_experts    = n_hmx;
+    out->total_pairs      = top_k;
+    out->hmx_pairs        = hmx_pairs;
+    out->avg_m_per_expert = (n_active > 0u) ? ((double)top_k / (double)n_active) : 0.0;
+    return 0;
+}
+
+q4_two_pass_l39_skip_mode_t q4_two_pass_resolve_l39_skip(uint32_t layer_id,
+                                                         uint32_t n_layers,
+                                                         bool     is_last_super,
+                                                         uint32_t s_tok,
+                                                         uint32_t super_pos,
+                                                         uint32_t base_flags,
+                                                         bool     disable_l39_skip,
+                                                         bool     loop_active,
+                                                         bool     has_l39_tap,
+                                                         bool     save_r_trunk_last,
+                                                         uint32_t mtp_start_pos) {
+    if (n_layers == 0u || layer_id + 1u != n_layers || s_tok == 0u) {
+        return Q4_TWO_PASS_L39_SKIP_OFF;
+    }
+    if (disable_l39_skip || loop_active || has_l39_tap) {
+        return Q4_TWO_PASS_L39_SKIP_OFF;
+    }
+    if ((base_flags & Q4_STEP_FLAG_ALL_LOGITS) != 0u) {
+        return Q4_TWO_PASS_L39_SKIP_OFF;
+    }
+    if (save_r_trunk_last) {
+        /* MTP blk.40 catch-up reads post-L39 R_all[cu_start .. cu_end - 1]. Only allow
+         * skipping dead L39 prefix MoE when this super-chunk needs zero prefix R_all rows. */
+        const uint32_t cu_start = (mtp_start_pos > super_pos) ? (mtp_start_pos - super_pos) : 0u;
+        const uint32_t cu_end   = is_last_super ? (s_tok - 1u) : s_tok;
+        if (cu_start < cu_end) {
+            return Q4_TWO_PASS_L39_SKIP_OFF;
+        }
+    }
+    if (!is_last_super) {
+        return Q4_TWO_PASS_L39_SKIP_ALL;
+    }
+    return (s_tok > 1u) ? Q4_TWO_PASS_L39_SKIP_LAST_TOK_ONLY : Q4_TWO_PASS_L39_SKIP_OFF;
+}
+
 int q4_two_pass_execute_with_ops(q4_two_pass_arena_t *arena,
                                  const q4_two_pass_ops_t *ops,
                                  void *user_ctx,
@@ -2879,9 +3066,11 @@ int q4_two_pass_execute_with_ops(q4_two_pass_arena_t *arena,
     if (!q4_k_super_is_valid(k_super) || arena->csr_cap_pairs < k_super * top_k) return -1;
 
     if (io_stats) {
-        io_stats->prefill_mode         = Q4_PREFILL_TWO_PASS;
-        io_stats->k_super              = k_super;
-        io_stats->two_pass_dma_buf_mib = (double)arena->layout.total_bytes / (1024.0 * 1024.0);
+        io_stats->prefill_mode              = Q4_PREFILL_TWO_PASS;
+        io_stats->k_super                   = k_super;
+        io_stats->two_pass_dma_buf_mib      = (double)arena->layout.total_bytes / (1024.0 * 1024.0);
+        io_stats->two_pass_ctrl_dma_buf_kib = tp_has_ctrl_va(arena)
+                                            ? ((double)arena->layout.ctrl_total_bytes / 1024.0) : 0.0;
     }
 
     uint32_t n_supers = q4_two_pass_plan_super_chunks(total_tok, k_super, NULL, 0u);
@@ -2892,10 +3081,10 @@ int q4_two_pass_execute_with_ops(q4_two_pass_arena_t *arena,
 
         if (ops->embed_init(user_ctx, tok_off, s_tok, arena->r_all) != 0) return -1;
 
-        uint32_t sub_lens[Q4_TWO_PASS_KSUPER_1024 + 2u];
+        uint32_t sub_lens[Q4_TWO_PASS_KSUPER_2048 + 2u];
         uint32_t n_subs = q4_two_pass_plan_sub_chunks(s_tok, sub_cap, sub_lens,
-                                                      Q4_TWO_PASS_KSUPER_1024 + 2u);
-        if (n_subs == 0u || n_subs > Q4_TWO_PASS_KSUPER_1024 + 2u) return -1;
+                                                      Q4_TWO_PASS_KSUPER_2048 + 2u);
+        if (n_subs == 0u || n_subs > Q4_TWO_PASS_KSUPER_2048 + 2u) return -1;
 
         for (uint32_t l = 0u; l < n_layers; l++) {
             /* Pass A: dense attention + mHC + shared + router in <=128-tok sub-chunks */
@@ -3049,7 +3238,9 @@ int q4_two_pass_build_cmd_dense_post(const q4_two_pass_arena_t *arena,
     if (s_tok == 0u || s_tok > lo->k_super) return -1;
 
     memset(out_cmd, 0, sizeof(*out_cmd));
-    const uint64_t base = arena->dsp_vaddr;
+    const uint64_t base  = arena->dsp_vaddr;
+    const bool use_ctrl  = tp_has_ctrl_va(arena);
+    const uint64_t cbase = use_ctrl ? arena->ctrl_dsp_vaddr : base;
     out_cmd->opcode       = Q4_OP_TWO_PASS_DENSE_POST;
     out_cmd->layer_id     = layer_id;
     out_cmd->batch_k      = s_tok;
@@ -3061,8 +3252,8 @@ int q4_two_pass_build_cmd_dense_post(const q4_two_pass_arena_t *arena,
     out_cmd->arg[2]       = base + (uint64_t)lo->h_post_attn_off;
     out_cmd->arg[3]       = base + (uint64_t)lo->x_moe_off;
     out_cmd->arg[4]       = base + (uint64_t)lo->h_post_mlp_off;
-    out_cmd->arg[5]       = base + (uint64_t)lo->router_idx_off;
-    out_cmd->arg[6]       = base + (uint64_t)lo->router_w_off;
+    out_cmd->arg[5]       = cbase + (uint64_t)(use_ctrl ? lo->ctrl_router_idx_off : lo->router_idx_off);
+    out_cmd->arg[6]       = cbase + (uint64_t)(use_ctrl ? lo->ctrl_router_w_off   : lo->router_w_off);
     out_cmd->moe_top_k    = moe_top_k;
     out_cmd->moe_norm_cal = moe_norm_cal;
     out_cmd->moe_k_train  = moe_k_train;
@@ -3119,11 +3310,15 @@ int q4_two_pass_build_cmd_pass_a(const q4_two_pass_arena_t *arena,
         out_cmd->aux_vaddr = df_taps_va;
         out_cmd->flags    |= Q4_STEP_FLAG_CAPTURE_TAPS;
     }
-    out_cmd->arg[0] = base + (uint64_t)lo->r_all_off      + (uint64_t)sub_off * lo->r_row_stride_bytes;
-    out_cmd->arg[1] = base + (uint64_t)lo->x_moe_off      + (uint64_t)sub_off * Q4_HIDDEN_SIZE * sizeof(float);
-    out_cmd->arg[2] = base + (uint64_t)lo->router_idx_off + (uint64_t)sub_off * lo->top_k * sizeof(uint16_t);
-    out_cmd->arg[3] = base + (uint64_t)lo->router_w_off   + (uint64_t)sub_off * lo->top_k * sizeof(float);
-    out_cmd->arg[4] = base + (uint64_t)lo->h_post_mlp_off + (uint64_t)sub_off * Q4_HC_STREAMS * sizeof(float);
+    const bool use_ctrl  = tp_has_ctrl_va(arena);
+    const uint64_t cbase = use_ctrl ? arena->ctrl_dsp_vaddr : base;
+    out_cmd->arg[0] = base  + (uint64_t)lo->r_all_off      + (uint64_t)sub_off * lo->r_row_stride_bytes;
+    out_cmd->arg[1] = base  + (uint64_t)lo->x_moe_off      + (uint64_t)sub_off * Q4_HIDDEN_SIZE * sizeof(float);
+    out_cmd->arg[2] = cbase + (uint64_t)(use_ctrl ? lo->ctrl_router_idx_off : lo->router_idx_off)
+                    + (uint64_t)sub_off * lo->top_k * sizeof(uint16_t);
+    out_cmd->arg[3] = cbase + (uint64_t)(use_ctrl ? lo->ctrl_router_w_off   : lo->router_w_off)
+                    + (uint64_t)sub_off * lo->top_k * sizeof(float);
+    out_cmd->arg[4] = base  + (uint64_t)lo->h_post_mlp_off + (uint64_t)sub_off * Q4_HC_STREAMS * sizeof(float);
     out_cmd->moe_top_k    = moe_top_k;
     out_cmd->moe_norm_cal = moe_norm_cal;
     out_cmd->moe_k_train  = moe_k_train;
@@ -3140,18 +3335,20 @@ int q4_two_pass_build_cmd_pass_b(const q4_two_pass_arena_t *arena,
     if (s_tok == 0u || s_tok > lo->k_super) return -1;
 
     memset(out_cmd, 0, sizeof(*out_cmd));
-    const uint64_t base = arena->dsp_vaddr;
+    const uint64_t base  = arena->dsp_vaddr;
+    const bool use_ctrl  = tp_has_ctrl_va(arena);
+    const uint64_t cbase = use_ctrl ? arena->ctrl_dsp_vaddr : base;
     out_cmd->opcode       = Q4_OP_TWO_PASS_PASS_B;
     out_cmd->layer_id     = layer_id;
     out_cmd->batch_k      = s_tok;
     out_cmd->pos_start    = pos_start;
     out_cmd->accel_mask   = Q4_ACCEL_NPU_DEFAULT;
     out_cmd->flags        = step_flags;
-    out_cmd->arg[0]       = base + (uint64_t)lo->x_moe_off;
-    out_cmd->arg[1]       = base + (uint64_t)lo->y_routed_off;
-    out_cmd->arg[2]       = base + (uint64_t)lo->csr_offsets_off;
-    out_cmd->arg[3]       = base + (uint64_t)lo->csr_tok_idx_off;
-    out_cmd->arg[4]       = base + (uint64_t)lo->csr_weights_off;
+    out_cmd->arg[0]       = base  + (uint64_t)lo->x_moe_off;
+    out_cmd->arg[1]       = base  + (uint64_t)lo->y_routed_off;
+    out_cmd->arg[2]       = cbase + (uint64_t)(use_ctrl ? lo->ctrl_csr_offsets_off : lo->csr_offsets_off);
+    out_cmd->arg[3]       = cbase + (uint64_t)(use_ctrl ? lo->ctrl_csr_tok_idx_off : lo->csr_tok_idx_off);
+    out_cmd->arg[4]       = cbase + (uint64_t)(use_ctrl ? lo->ctrl_csr_weights_off : lo->csr_weights_off);
     out_cmd->moe_top_k    = moe_top_k ? moe_top_k : (uint8_t)lo->top_k;
     out_cmd->moe_norm_cal = moe_norm_cal;
     out_cmd->moe_k_train  = moe_k_train;
@@ -3204,6 +3401,13 @@ bool q4_two_pass_should_use_dense_batched(uint32_t dsp_caps,
            (fitq_dense_count > 0u);
 }
 
+bool q4_two_pass_pass_a_needs_io_sync(uint32_t layer_id, bool has_ple, bool has_pos3d) {
+    /* Verified dsp/q4_dsp_main.c:1431-1448 & dsp/q4_engine.c:4341-4415:
+     * Q4_OP_TWO_PASS_PASS_A never reads tokens_vaddr; it reads io_scratch ONLY
+     * for Layer 1 PLE (ple_emb_vaddr) or vision M-RoPE (pos_3d_vaddr). */
+    return (layer_id == Q4_PLE_LAYER_ID && has_ple) || has_pos3d;
+}
+
 int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                  const q4_two_pass_dsp_transport_t *tr,
                                  uint32_t total_tok,
@@ -3218,11 +3422,14 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
         return -1;
     }
 
-    const uint32_t k_super = arena->layout.k_super;
-    const uint32_t top_k   = arena->layout.top_k;
-    const uint32_t sub_cap = (sub_chunk_max == 0u || sub_chunk_max > Q4_TWO_PASS_SUB_CHUNK_MAX)
-                           ? Q4_TWO_PASS_SUB_CHUNK_MAX : sub_chunk_max;
-    if (!q4_k_super_is_valid(k_super) || arena->csr_cap_pairs < k_super * top_k) return -1;
+    const uint32_t arena_ks = arena->layout.k_super;
+    const uint32_t k_super  = (tr->max_k_super != 0u && tr->max_k_super < arena_ks)
+                            ? tr->max_k_super : arena_ks;
+    const uint32_t top_k    = arena->layout.top_k;
+    const uint32_t sub_cap  = (sub_chunk_max == 0u || sub_chunk_max > Q4_TWO_PASS_SUB_CHUNK_MAX)
+                            ? Q4_TWO_PASS_SUB_CHUNK_MAX : sub_chunk_max;
+    if (!q4_k_super_is_valid(arena_ks) || !q4_k_super_is_valid(k_super) ||
+        arena->csr_cap_pairs < k_super * top_k) return -1;
 
     const uint64_t qsa_mask = tr->qsa_layer_mask ? tr->qsa_layer_mask : Q4_QSA_LAYER_MASK_DEF;
     const uint32_t df2_start = (tr->df2_start_pos > tr->start_pos)
@@ -3233,9 +3440,11 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
     int  rc = 0;
 
     if (io_stats) {
-        io_stats->prefill_mode         = Q4_PREFILL_TWO_PASS;
-        io_stats->k_super              = k_super;
-        io_stats->two_pass_dma_buf_mib = (double)arena->layout.total_bytes / (1024.0 * 1024.0);
+        io_stats->prefill_mode              = Q4_PREFILL_TWO_PASS;
+        io_stats->k_super                   = k_super;
+        io_stats->two_pass_dma_buf_mib      = (double)arena->layout.total_bytes / (1024.0 * 1024.0);
+        io_stats->two_pass_ctrl_dma_buf_kib = tp_has_ctrl_va(arena)
+                                            ? ((double)arena->layout.ctrl_total_bytes / 1024.0) : 0.0;
     }
 
     const uint32_t n_supers = q4_two_pass_plan_super_chunks(total_tok, k_super, NULL, 0u);
@@ -3263,18 +3472,25 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
             rc = -1;
             break;
         }
-        if (tr->sync_arena) tr->sync_arena(tr->ctx, true); /* Flush initial R_all host -> DRAM */
+        if (tr->sync_arena) {
+            tr->sync_arena(tr->ctx, true); /* Flush initial R_all host -> DRAM (1x/super-chunk) */
+            if (io_stats) io_stats->two_pass_arena_sync_calls++;
+        }
 
-        uint32_t sub_lens[Q4_TWO_PASS_KSUPER_1024 + 2u];
+        uint32_t sub_lens[Q4_TWO_PASS_KSUPER_2048 + 2u];
         const uint32_t n_subs = q4_two_pass_plan_sub_chunks(s_tok, sub_cap, sub_lens,
-                                                            Q4_TWO_PASS_KSUPER_1024 + 2u);
-        if (n_subs == 0u || n_subs > Q4_TWO_PASS_KSUPER_1024 + 2u) {
+                                                            Q4_TWO_PASS_KSUPER_2048 + 2u);
+        if (n_subs == 0u || n_subs > Q4_TWO_PASS_KSUPER_2048 + 2u) {
             rc = -1;
             break;
         }
 
         for (uint32_t l = 0u; l < n_layers && rc == 0; l++) {
             const bool is_qsa_l = (q4_layer_is_qsa(qsa_mask, l) != 0u);
+            const q4_two_pass_l39_skip_mode_t l39_mode = q4_two_pass_resolve_l39_skip(
+                l, n_layers, is_last_super, s_tok, super_pos,
+                tr->base_flags, tr->disable_l39_skip, tr->loop_active,
+                tr->has_l39_tap, tr->save_r_trunk_last, tr->mtp_start_pos);
             bool ran_dense_13c  = false;
 
             /* Wave-13C 5-phase path: OP=25 (DENSE_PRE) -> OP=16[DENSE_BATCHED] -> OP=26 (DENSE_POST).
@@ -3332,28 +3548,38 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     }
                     if (rc != 0) break;
 
-                    /* Phase A3: Post-causal weight-stationary dense (o_proj + mHC_mlp + router + shared) */
-                    q4_cmd_t cpost;
-                    q4_cpl_t post_cpl;
-                    memset(&post_cpl, 0, sizeof(post_cpl));
-                    if (q4_two_pass_build_cmd_dense_post(arena, l, s_tok,
-                                                         tr->start_pos + tok_off,
-                                                         tr->base_flags,
-                                                         tr->moe_top_k, tr->moe_norm_cal,
-                                                         tr->moe_k_train, &cpost) != 0) {
-                        rc = -1;
-                        break;
+                    if (l39_mode != Q4_TWO_PASS_L39_SKIP_ALL) {
+                        /* Phase A3: Post-causal weight-stationary dense (o_proj + mHC_mlp + router + shared) */
+                        q4_cmd_t cpost;
+                        q4_cpl_t post_cpl;
+                        memset(&post_cpl, 0, sizeof(post_cpl));
+                        if (q4_two_pass_build_cmd_dense_post(arena, l, s_tok,
+                                                             tr->start_pos + tok_off,
+                                                             tr->base_flags,
+                                                             tr->moe_top_k, tr->moe_norm_cal,
+                                                             tr->moe_k_train, &cpost) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        int post_rc = tr->submit_cmd(tr->ctx, &cpost, &post_cpl);
+                        if (post_rc == Q4_ERR_BAD_OPCODE || post_cpl.status == Q4_ERR_BAD_OPCODE) {
+                            bad_opcode_two_pass = true;
+                            rc = Q4_ERR_BAD_OPCODE;
+                            break;
+                        }
+                        if (post_rc != Q4_OK || post_cpl.status != Q4_OK) { rc = -1; break; }
+                        if (tr->out_dense_post_cmds) (*tr->out_dense_post_cmds)++;
+                        if (io_stats) io_stats->two_pass_dense_layers++;
+                        if (tr->sync_ctrl) {
+                            tr->sync_ctrl(tr->ctx, false); /* Refresh <=256 KiB router_idx/w on host */
+                            if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+                        } else if (tr->sync_arena) {
+                            tr->sync_arena(tr->ctx, false);
+                            if (io_stats) io_stats->two_pass_arena_sync_calls++;
+                        }
+                    } else if (io_stats) {
+                        io_stats->two_pass_dense_layers++;
                     }
-                    int post_rc = tr->submit_cmd(tr->ctx, &cpost, &post_cpl);
-                    if (post_rc == Q4_ERR_BAD_OPCODE || post_cpl.status == Q4_ERR_BAD_OPCODE) {
-                        bad_opcode_two_pass = true;
-                        rc = Q4_ERR_BAD_OPCODE;
-                        break;
-                    }
-                    if (post_rc != Q4_OK || post_cpl.status != Q4_OK) { rc = -1; break; }
-                    if (tr->out_dense_post_cmds) (*tr->out_dense_post_cmds)++;
-                    if (io_stats) io_stats->two_pass_dense_layers++;
-                    if (tr->sync_arena) tr->sync_arena(tr->ctx, false); /* Refresh router_idx/w on host */
                     ran_dense_13c = true;
                 }
             }
@@ -3392,19 +3618,81 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                         break;
                     }
                     if (arc != Q4_OK || acpl.status != Q4_OK) { rc = -1; break; }
+                    /* #843: Wave-13B exact-oracle Pass A || UFS prefetch!
+                     * #877: Skip prefix L39 oracle prefetches when L39 skip is active. */
+                    if (l39_mode == Q4_TWO_PASS_L39_SKIP_OFF &&
+                        tr->on_pass_a_sub_done && (ci + 1u < n_subs)) {
+                        if (tr->sync_ctrl) {
+                            tr->sync_ctrl(tr->ctx, false);
+                            if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+                        }
+                        uint32_t pf_n = tr->on_pass_a_sub_done(
+                            tr->ctx, l, sub_off, sk,
+                            arena->router_idx + (size_t)sub_off * top_k, top_k);
+                        if (io_stats) io_stats->two_pass_oracle_prefetches += (uint64_t)pf_n;
+                        /* #850: Overlap dirty slab DMA_BUF_IOCTL_SYNC on a background worker
+                         * during the final 2-3 Pass A sub-chunks (0 ms main-thread stall at OP=17!). */
+                        if (tr->on_pass_a_flush_hint && n_subs >= 4u &&
+                            (ci + 3u == n_subs || ci + 2u == n_subs)) {
+                            tr->on_pass_a_flush_hint(tr->ctx, l);
+                        }
+                    }
                     sub_off += sk;
                 }
                 if (rc != 0) break;
-                if (tr->sync_arena) tr->sync_arena(tr->ctx, false); /* Refresh router_idx/w on host */
+                if (l39_mode != Q4_TWO_PASS_L39_SKIP_ALL) {
+                    if (tr->sync_ctrl) {
+                        tr->sync_ctrl(tr->ctx, false); /* Refresh <=256 KiB router_idx/w on host */
+                        if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+                    } else if (tr->sync_arena) {
+                        tr->sync_arena(tr->ctx, false);
+                        if (io_stats) io_stats->two_pass_arena_sync_calls++;
+                    }
+                }
             }
 
-            /* Build deterministic flat uint16_t CSR across the entire super-chunk */
+            /* #877: 0-ULP dead L39 prefix MoE skip on non-final super-chunks:
+             * Pass A already wrote L39 QSA KV cache for all s_tok tokens; skip OP=17 & OP=18! */
+            if (l39_mode == Q4_TWO_PASS_L39_SKIP_ALL) {
+                if (io_stats) io_stats->two_pass_l39_skipped_supers++;
+                if (tr->on_super_done) {
+                    q4_cpl_t skip_cpl;
+                    memset(&skip_cpl, 0, sizeof(skip_cpl));
+                    skip_cpl.status      = Q4_OK;
+                    skip_cpl.out_seq_len = tr->start_pos + tok_off + s_tok;
+                    int sdc = tr->on_super_done(tr->ctx, tok_off, s_tok, is_last_super, &skip_cpl);
+                    if (sdc != 0) { rc = sdc; break; }
+                }
+                continue;
+            }
+
+            /* Build deterministic flat uint16_t CSR across the super-chunk
+             * (#877: strictly token s_tok - 1 on final-super L39 -> <=top_k experts!) */
             q4_two_pass_csr_t csr;
-            if (q4_two_pass_build_csr(arena->router_idx, arena->router_w,
-                                      s_tok, top_k, Q4_NUM_EXPERTS,
-                                      arena->csr_tok_idx, arena->csr_weights, &csr) != 0) {
-                rc = -1;
-                break;
+            if (l39_mode == Q4_TWO_PASS_L39_SKIP_LAST_TOK_ONLY) {
+                if (tr->on_pass_a_sub_done) {
+                    uint32_t pf_n = tr->on_pass_a_sub_done(
+                        tr->ctx, l, s_tok - 1u, 1u,
+                        arena->router_idx + (size_t)(s_tok - 1u) * top_k, top_k);
+                    if (io_stats) io_stats->two_pass_oracle_prefetches += (uint64_t)pf_n;
+                    if (tr->on_pass_a_flush_hint) {
+                        tr->on_pass_a_flush_hint(tr->ctx, l);
+                    }
+                }
+                if (q4_two_pass_build_csr_single_tok(arena->router_idx, arena->router_w,
+                                                     s_tok, s_tok - 1u, top_k, Q4_NUM_EXPERTS,
+                                                     arena->csr_tok_idx, arena->csr_weights, &csr) != 0) {
+                    rc = -1;
+                    break;
+                }
+                if (io_stats) io_stats->two_pass_l39_last_tok_only++;
+            } else {
+                if (q4_two_pass_build_csr(arena->router_idx, arena->router_w,
+                                          s_tok, top_k, Q4_NUM_EXPERTS,
+                                          arena->csr_tok_idx, arena->csr_weights, &csr) != 0) {
+                    rc = -1;
+                    break;
+                }
             }
             if (arena->csr_offsets) {
                 memcpy(arena->csr_offsets, csr.off, (Q4_NUM_EXPERTS + 1u) * sizeof(uint32_t));
@@ -3414,7 +3702,16 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
             if (!arena->is_rpcmem) {
                 memset(arena->y_routed, 0, (size_t)s_tok * Q4_HIDDEN_SIZE * sizeof(float));
             }
-            if (tr->sync_arena) tr->sync_arena(tr->ctx, true); /* Flush flat u16 CSR host -> DRAM */
+            if (tr->sync_ctrl) {
+                tr->sync_ctrl(tr->ctx, true); /* Flush <=256 KiB flat u16 CSR host -> DRAM */
+                if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+            } else if (tr->sync_arena) {
+                tr->sync_arena(tr->ctx, true);
+                if (io_stats) io_stats->two_pass_arena_sync_calls++;
+            }
+            if (tr->before_pass_b) {
+                tr->before_pass_b(tr->ctx, l); /* #843: 1 batched dmabuf_flush_write/dirty fd before OP=17 */
+            }
             {
                 q4_cmd_t cb;
                 q4_cpl_t bcpl;
@@ -3513,8 +3810,10 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
             io_stats->two_pass_active_experts = 0ULL;
             io_stats->two_pass_routed_pairs   = 0ULL;
             io_stats->two_pass_hmx_pairs      = 0ULL;
-            io_stats->two_pass_dense_layers   = 0ULL;
-            io_stats->moe_avg_m_per_expert    = 0.0;
+            io_stats->two_pass_dense_layers       = 0ULL;
+            io_stats->two_pass_l39_skipped_supers = 0ULL;
+            io_stats->two_pass_l39_last_tok_only  = 0ULL;
+            io_stats->moe_avg_m_per_expert        = 0.0;
         }
         if (out_used_fallback) *out_used_fallback = true;
         if (tr->fallback_chunked) {
@@ -3560,6 +3859,10 @@ typedef struct q4_ple_prefill_slot {
     bool      valid;        /* true while slot holds active/ready PLE */
     bool      waited;       /* true once q4_engram_wait_ex has completed */
     uint64_t  tok_hash;     /* mix64 prefix hash for 100% safety */
+    /* #811: 0-collision prefix match for K<=8 DFlash2/MTP verify prefetch (supports DSpark trimming!) */
+    bool      has_small_toks;
+    int32_t   small_ctx[2];                /* [t_{start_pos-2}, t_{start_pos-1}] (-1 if OOB) */
+    int32_t   small_toks[Q4_MAX_VERIFY_K]; /* exact prefetched token IDs [0..n_tok-1] */
 } q4_ple_prefill_slot_t;
 
 struct q4_engine {
@@ -3741,12 +4044,18 @@ struct q4_engine {
     double              ple_k1_ema_us;   /* rolling K=1 Engram work latency EMA (guard >120 us) */
     uint64_t            ple_k1_samples;
     uint64_t            ple_k1_ovl_triggers;
+    double              ple_verify_ema_us; /* #811: rolling K=2..8 verify Engram EMA (guard >150 us) */
+    uint64_t            ple_verify_samples;
+    uint64_t            ple_verify_ovl_triggers;
+    float              *ple_small_buf;     /* #811: reusable 64 KiB [K<=8, 2048] PLE buffer (0 malloc/step!) */
     uint64_t            ple_ovl_saved_ns;/* cumulative wall ns hidden via async Q4E2 overlap */
     uint64_t            ple_ovl_hits;
     uint8_t             moe_top_k;       /* #379 Pillar 1: resolved active r (1..16, def 8) */
     uint8_t             moe_k_train;     /* #379 Pillar 1: resolved training k_train (def 8) */
     uint8_t             moe_norm_cal;    /* #379 Pillar 1: Q4_MOE_CAL_OFF | TOKEN_ALPHA */
     /* Wave-13B/13C: Reusable host dma_buf arena & telemetry for two-pass K_super prefill */
+    uint32_t            dsp_max_batch_k; /* #832: resolved Q4_OP_INIT max_batch_k (32/64/128) */
+    uint32_t            two_pass_effective_k_super; /* #864: DSP-cap-clamped k_super (<= 1024 if !K2048) */
     q4_two_pass_arena_t two_pass_arena;
     q4_two_pass_stats_t two_pass_stats;
     bool                two_pass_dsp_unsupported;
@@ -5310,8 +5619,14 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         : ((eng->has_rm && eng->rm_hdr.n_experts_used)
                            ? eng->rm_hdr.n_experts_used : Q4_TOP_K_EXPERTS);
             q4_two_pass_layout_t lo;
-            if (q4_two_pass_compute_layout(ks, tk, &lo) == 0 &&
-                t1_used + lo.total_bytes + (4ULL << 20) <= t1_cap) {
+            bool lo_ok = (q4_two_pass_compute_layout(ks, tk, &lo) == 0 &&
+                          t1_used + lo.total_bytes + (4ULL << 20) <= t1_cap);
+            if (!lo_ok && ks == Q4_TWO_PASS_KSUPER_2048) {
+                ks = Q4_TWO_PASS_KSUPER_1024;
+                lo_ok = (q4_two_pass_compute_layout(ks, tk, &lo) == 0 &&
+                         t1_used + lo.total_bytes + (4ULL << 20) <= t1_cap);
+            }
+            if (lo_ok) {
                 void *tp_p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, lo.total_bytes);
                 if (tp_p) {
                     int tp_fd = rpcmem_to_fd(tp_p);
@@ -5333,6 +5648,45 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                             two_pass_arena_bind_ptrs(&eng->two_pass_arena);
                             t1_used   += lo.total_bytes;
                             tot_alloc += lo.total_bytes;
+                            /* #811: Dedicated <=256 KiB fast-sync control DMA-BUF (router_idx/w + CSR)
+                             * eliminates 80x/super-chunk full 44.2/88.4 MiB DMA_BUF_IOCTL_SYNC! */
+                            if (lo.ctrl_total_bytes > 0u &&
+                                t1_used + lo.ctrl_total_bytes + (4ULL << 20) <= t1_cap) {
+                                void *cp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS,
+                                                         lo.ctrl_total_bytes);
+                                if (cp) {
+                                    int cfd = rpcmem_to_fd(cp);
+                                    int32_t cdmrc = -1;
+                                    uint64 cva = 0ULL, cpa = 0ULL;
+                                    if (cfd >= 0 &&
+                                        fastrpc_mmap(CDSP_DOMAIN_ID, cfd, cp, 0, lo.ctrl_total_bytes,
+                                                     FASTRPC_MAP_FD) == 0) {
+                                        if (q4_dsp_map_fd_va(eng->dsp_h, cfd, &cdmrc, &cva, &cpa) == 0 &&
+                                            cdmrc == 0 && cva != 0ULL && cva <= 0xFFFFFFFFULL) {
+                                            memset(cp, 0, lo.ctrl_total_bytes);
+                                            dmabuf_sync_dir(cfd, true);
+                                            if (q4_two_pass_arena_attach_ctrl(&eng->two_pass_arena,
+                                                                              (uint8_t *)cp, cva, cfd,
+                                                                              true) == 0) {
+                                                eng->two_pass_arena.ctrl_dsp_mapped = true;
+                                                eng->two_pass_arena.ctrl_va_mapped  = true;
+                                                t1_used   += lo.ctrl_total_bytes;
+                                                tot_alloc += lo.ctrl_total_bytes;
+                                            } else {
+                                                int32_t urc = 0;
+                                                (void)q4_dsp_unmap_fd_va(eng->dsp_h, cfd, &urc);
+                                                (void)fastrpc_munmap(CDSP_DOMAIN_ID, cfd, cp, lo.ctrl_total_bytes);
+                                                rpcmem_free(cp);
+                                            }
+                                        } else {
+                                            (void)fastrpc_munmap(CDSP_DOMAIN_ID, cfd, cp, lo.ctrl_total_bytes);
+                                            rpcmem_free(cp);
+                                        }
+                                    } else {
+                                        rpcmem_free(cp);
+                                    }
+                                }
+                            }
                         } else {
                             (void)fastrpc_munmap(CDSP_DOMAIN_ID, tp_fd, tp_p, lo.total_bytes);
                             rpcmem_free(tp_p);
@@ -5491,7 +5845,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                     if (!wb_ring_bound) {
                         uint32_t act_w = 0u;
                         q4_arm64_dsb_osh();
-                        if (q4_dsp_init_session(eng->dsp_h, eng->ring_dsp_va, 65536u, 1u, 0u, &act_w) == 0) {
+                        if (q4_dsp_init_session(eng->dsp_h, eng->ring_dsp_va, 65536u, 1u,
+                                                q4_engine_resolve_session_flags(eng), &act_w) == 0) {
                             wb_ring_bound = true;
                         }
                     }
@@ -5660,6 +6015,9 @@ dma40_fallback:
         if (eng->two_pass_arena.is_rpcmem && eng->two_pass_arena.base_ptr) {
             db_t1 += eng->two_pass_arena.layout.total_bytes;
         }
+        if (eng->two_pass_arena.ctrl_is_rpcmem && eng->two_pass_arena.ctrl_base_ptr) {
+            db_t1 += eng->two_pass_arena.layout.ctrl_total_bytes;
+        }
         if (eng->tp_df_taps_is_rpcmem && eng->tp_df_taps_ptr) {
             db_t1 += eng->tp_df_taps_bytes;
         }
@@ -5709,7 +6067,8 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     /* 6. Initialize persistent DSP session & spawn q4_dsp_run_ring_loop pthread */
     uint32_t act_w = 0;
     int rc = q4_dsp_init_session(eng->dsp_h, eng->ring_dsp_va, 65536u,
-                                 eng->ring->requested_threads, 0u, &act_w);
+                                 eng->ring->requested_threads,
+                                 q4_engine_resolve_session_flags(eng), &act_w);
     if (rc != 0) {
         if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] q4_dsp_init_session rc=0x%x\n", rc);
         return -1;
@@ -5741,11 +6100,13 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     /* Wave-15A-2: non-destructive Q4_OP_PING capability bits (0 on legacy skels, 0 extra RTTs) */
     eng->dsp_caps = cpl.flags;
     if (eng->cfg.verbose && eng->dsp_caps != 0u) {
-        fprintf(stderr, "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s)\n",
+        fprintf(stderr,
+                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s two_pass_k2048=%s)\n",
                 eng->dsp_caps,
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_DENSE)    ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_TREE_VERIFY_K8)    ? "yes" : "no");
+                (eng->dsp_caps & Q4_DSP_CAP_TREE_VERIFY_K8)    ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_K2048)    ? "yes" : "no");
     }
     {
         uint32_t dsp_rev = __atomic_load_n(&eng->ring->dsp_arch_rev, __ATOMIC_ACQUIRE);
@@ -5758,15 +6119,9 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     if (eng->has_rm) {
         memset(&cmd, 0, sizeof(cmd)); memset(&cpl, 0, sizeof(cpl));
         cmd.opcode  = Q4_OP_INIT;
-        /* Tiered CDSP scratch sizing: 32 default (0 extra PD heap), 64 (arm27b-compatible),
-         * 128 (Wave-11A-2 K=128 macro-batch only when --prefill-chunk > 64!). */
-        if (eng->cfg.prefill_chunk > 64u) {
-            cmd.batch_k = Q4_LIVE_MAX_BATCH_K;
-        } else if (eng->cfg.prefill_chunk > Q4_DEFAULT_PREFILL_CHUNK) {
-            cmd.batch_k = 64u;
-        } else {
-            cmd.batch_k = Q4_DEFAULT_PREFILL_CHUNK;
-        }
+        /* #832: Resolved tiered CDSP scratch sizing (32 chunked def, >=64 two-pass def, 128 when chunk>64). */
+        eng->dsp_max_batch_k = q4_engine_resolve_dsp_max_batch_k(eng->cfg.prefill_mode, eng->cfg.prefill_chunk);
+        cmd.batch_k          = eng->dsp_max_batch_k;
         int irc = eng_ring_submit(eng, &cmd, &cpl, 15000u);
         if (irc != Q4_OK) {
             if (eng->cfg.verbose) log_ring_diag(eng, "Q4_OP_INIT", irc, cpl.status);
@@ -5851,6 +6206,13 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (cfg) local = *cfg;
     else q4_engine_config_default(&local);
 
+    if (!local.gdn_hmx_pp_explicit) {
+        const char *env_pp = getenv("Q4_GDN_HMX_PP");
+        if (env_pp && env_pp[0]) {
+            local.gdn_hmx_pp = q4_parse_gdn_hmx_pp_env(env_pp);
+        }
+    }
+
     if (local.shortlist_k == 0u)                 local.shortlist_k = Q4_SHORTLIST_K_DEFAULT;
     else if (local.shortlist_k < Q4_SHORTLIST_K_MIN) local.shortlist_k = Q4_SHORTLIST_K_MIN;
     else if (local.shortlist_k > Q4_SHORTLIST_K_MAX) local.shortlist_k = Q4_SHORTLIST_K_MAX;
@@ -5858,6 +6220,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     q4_engine_t *eng = (q4_engine_t *)calloc(1, sizeof(*eng));
     if (!eng) return NULL;
     eng->cfg = local;
+    eng->dsp_max_batch_k = q4_engine_resolve_dsp_max_batch_k(local.prefill_mode, local.prefill_chunk);
     eng->ring_fd = -1;
     pthread_mutex_init(&eng->stat_mu, NULL);
     atomic_init(&eng->abort_flag, false);
@@ -5870,6 +6233,10 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 
     q4_sys_info_t sys;
     q4_read_sys_info(&sys);
+    if (!q4_k_super_is_valid(eng->cfg.k_super)) {
+        eng->cfg.k_super = q4_two_pass_resolve_default_k_super(sys.mem_total_mb);
+        local.k_super    = eng->cfg.k_super;
+    }
     uint64_t budget_b = q4_compute_safe_ram_budget(
         local.ram_budget_mb,
         (uint64_t)(sys.mem_total_mb * 1024.0 * 1024.0),
@@ -6049,8 +6416,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->kv_slab_idx       = -1;
     eng->state_slab_idx    = -1;
     eng->idx_ext40_fd              = -1;
-    eng->two_pass_arena.dmabuf_fd  = -1;
-    eng->tp_df_taps_fd             = -1;
+    eng->two_pass_arena.dmabuf_fd      = -1;
+    eng->two_pass_arena.ctrl_dmabuf_fd = -1;
+    eng->tp_df_taps_fd                 = -1;
 #if defined(Q4_USE_DSP_HOST_REF)
     eng->href_rm_fd = -1;
     eng->href_df_fd = -1;
@@ -6303,14 +6671,29 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
      * Hexagon v81/v79; allocate 4KB-aligned host arena on host-ref / cpu-ref / tight VA fallback).
      * Strictly 0 B when --prefill-mode chunked (default -> V4 & V5-A 100% unchanged!). */
     eng->two_pass_stats.prefill_mode = eng->cfg.prefill_mode;
-    eng->two_pass_stats.k_super = q4_k_super_is_valid(eng->cfg.k_super)
-                                ? eng->cfg.k_super : Q4_TWO_PASS_KSUPER_DEFAULT;
+    {
+        uint32_t req_ks = q4_k_super_is_valid(eng->cfg.k_super)
+                        ? eng->cfg.k_super : q4_two_pass_resolve_default_k_super(sys.mem_total_mb);
+        uint32_t eff_ks = q4_two_pass_resolve_effective_k_super(req_ks, eng->dsp_caps, eng->dsp_ring_active);
+        if (eng->two_pass_arena.base_ptr && eng->two_pass_arena.layout.k_super < eff_ks) {
+            eff_ks = eng->two_pass_arena.layout.k_super;
+        }
+        if (eng->cfg.prefill_mode == Q4_PREFILL_TWO_PASS && req_ks != eff_ks) {
+            fprintf(stderr,
+                    "[q4-npu] info: k_super=%u requested/auto-selected but DSP lacks Q4_DSP_CAP_TWO_PASS_K2048 "
+                    "or arena clamped (dsp_caps=0x%08x); auto-clamping effective k_super -> %u\n",
+                    req_ks, eng->dsp_caps, eff_ks);
+        }
+        eng->two_pass_effective_k_super = eff_ks;
+        eng->two_pass_stats.k_super     = eff_ks;
+    }
     if (eng->cfg.prefill_mode == Q4_PREFILL_TWO_PASS) {
         uint32_t ks = eng->two_pass_stats.k_super;
         uint32_t tk = eng->moe_top_k ? (uint32_t)eng->moe_top_k : Q4_TOP_K_EXPERTS;
         bool alloc_ok = (eng->two_pass_arena.base_ptr != NULL);
         if (!alloc_ok) {
             alloc_ok = (q4_two_pass_arena_init_host(&eng->two_pass_arena, ks, tk) == 0);
+            if (alloc_ok) (void)q4_two_pass_arena_init_ctrl_host(&eng->two_pass_arena);
         }
         if (alloc_ok) {
 #if defined(Q4_USE_DSP_HOST_REF)
@@ -6389,7 +6772,7 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             (double)hw->dma_buf_t1_bytes / 1048576.0,
             (double)hw->dma_buf_t2_bytes / 1048576.0,
             hw->has_engram ? "0-RAM O_DIRECT" : "none");
-    fprintf(f, "  features      : mtp=%s dflash2=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u loop=%s\n",
+    fprintf(f, "  features      : mtp=%s dflash2=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u gdn_hmx_pp=%s loop=%s\n",
             hw->has_mtp ? "yes" : "no",
             hw->has_dflash2 ? "yes" : "no",
             hw->has_1bit_lm_head ? "yes" : "no",
@@ -6401,6 +6784,7 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             eng->cfg.no_dmabuf_sync ? "off" : "on",
             hw->p12_tensor_count,
             hw->fitq_dense_tensor_count,
+            eng->cfg.gdn_hmx_pp ? "on" : "off",
             hw->has_loop ? q4_loop_mode_to_str(eng->active_loop_mode) : "none");
     if (eng->cfg.engram_cache_mb || eng->cfg.prefetch_experts || eng->cfg.idle_power_ms || eng->prefix_cache || eng->has_dense_overlay) {
         fprintf(f, "  stage3b       : engram_cache_mb=%u prefetch_experts=%u idle_power_ms=%u prefix_cache=%s dense_overlay=%s(%u)\n",
@@ -6468,6 +6852,31 @@ void q4_engine_set_step_flags(q4_engine_t *eng, bool ref_c_kernels, bool nop_per
     eng->cfg.nop_perturb       = nop_perturb;
 }
 
+bool q4_parse_gdn_hmx_pp_env(const char *env_val) {
+    if (!env_val || !env_val[0]) return false;
+    return (strcmp(env_val, "1") == 0 ||
+            strcasecmp(env_val, "true") == 0 ||
+            strcasecmp(env_val, "on") == 0 ||
+            strcasecmp(env_val, "yes") == 0);
+}
+
+bool q4_engine_gdn_hmx_pp_enabled(const q4_engine_t *eng) {
+    return eng && eng->cfg.gdn_hmx_pp;
+}
+
+uint32_t q4_engine_resolve_session_flags(const q4_engine_t *eng) {
+    return (eng && eng->cfg.gdn_hmx_pp) ? Q4_STEP_FLAG_GDN_HMX_PP : 0u;
+}
+
+uint32_t q4_engine_resolve_step_flags(const q4_engine_t *eng, uint32_t base_flags) {
+    uint32_t f = base_flags;
+    if (!eng) return f;
+    if (eng->cfg.dsp_ref_c_kernels) f |= Q4_STEP_FLAG_REF_C_KERNELS;
+    if (eng->cfg.nop_perturb)       f |= Q4_STEP_FLAG_NOP_PERTURB;
+    if (eng->cfg.gdn_hmx_pp)        f |= Q4_STEP_FLAG_GDN_HMX_PP;
+    return f;
+}
+
 void q4_engine_set_layer_slice(q4_engine_t *eng, uint32_t layer_slice) {
     if (!eng) return;
     eng->cfg.layer_slice = layer_slice;
@@ -6509,8 +6918,31 @@ uint32_t q4_engine_get_thermal_cpu_cap(const q4_engine_t *eng) {
     return atomic_load_explicit(&eng->thermal_cpu_cap, memory_order_acquire);
 }
 
+uint32_t q4_engine_resolve_dsp_max_batch_k(q4_prefill_mode_t prefill_mode, uint32_t prefill_chunk) {
+    if (prefill_chunk > 64u) return Q4_LIVE_MAX_BATCH_K;
+    if (prefill_chunk > Q4_DEFAULT_PREFILL_CHUNK) return 64u;
+    if (prefill_mode == Q4_PREFILL_TWO_PASS && prefill_chunk == 0u) return 64u;
+    return Q4_DEFAULT_PREFILL_CHUNK;
+}
+
+uint32_t q4_engine_resolve_two_pass_sub_cap(uint32_t prefill_chunk, uint32_t dsp_max_batch_k) {
+    uint32_t sub_cap = (prefill_chunk == 0u) ? 64u : prefill_chunk;
+    if (sub_cap > Q4_TWO_PASS_SUB_CHUNK_MAX) sub_cap = Q4_TWO_PASS_SUB_CHUNK_MAX;
+    if (dsp_max_batch_k > 0u && sub_cap > dsp_max_batch_k) sub_cap = dsp_max_batch_k;
+    return sub_cap;
+}
+
+uint32_t q4_engine_dsp_max_batch_k(const q4_engine_t *eng) {
+    if (!eng) return Q4_DEFAULT_PREFILL_CHUNK;
+    return eng->dsp_max_batch_k ? eng->dsp_max_batch_k
+                                : q4_engine_resolve_dsp_max_batch_k(eng->cfg.prefill_mode, eng->cfg.prefill_chunk);
+}
+
 uint32_t q4_engine_prefill_chunk(const q4_engine_t *eng) {
-    if (!eng || eng->cfg.prefill_chunk == 0u) return Q4_DEFAULT_PREFILL_CHUNK;
+    if (!eng) return Q4_DEFAULT_PREFILL_CHUNK;
+    if (eng->cfg.prefill_chunk == 0u) {
+        return (eng->cfg.prefill_mode == Q4_PREFILL_TWO_PASS) ? 64u : Q4_DEFAULT_PREFILL_CHUNK;
+    }
     return (eng->cfg.prefill_chunk > Q4_LIVE_MAX_BATCH_K) ? Q4_LIVE_MAX_BATCH_K : eng->cfg.prefill_chunk;
 }
 
@@ -6602,6 +7034,30 @@ int q4_engine_bench_kernel(q4_engine_t *eng,
     if (out_pcycles) *out_pcycles = 0;
     if (out_csum) *out_csum = 0.0f;
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->ring) {
+        /* Prefer persistent ring Q4_OP_BENCH_KERNEL while ring loop owns HVX/HMX locks! */
+        q4_cmd_t cmd;
+        q4_cpl_t cpl;
+        memset(&cmd, 0, sizeof(cmd));
+        memset(&cpl, 0, sizeof(cpl));
+        cmd.opcode      = Q4_OP_BENCH_KERNEL;
+        cmd.debug_point = kernel_id;
+        cmd.flags       = use_ref ? Q4_STEP_FLAG_REF_C_KERNELS : 0u;
+        cmd.arg[1]      = (uint64_t)m;
+        cmd.arg[2]      = (uint64_t)n;
+        cmd.arg[3]      = (uint64_t)k;
+        cmd.arg[4]      = (uint64_t)iters;
+        int rc = eng_ring_submit(eng, &cmd, &cpl, 60000u);
+        if (out_pcycles) *out_pcycles = cpl.out_val[0];
+        if (out_usec)    *out_usec    = cpl.out_val[1];
+        if (out_csum) {
+            uint32_t cs_u = (uint32_t)cpl.out_val[2];
+            float cs = 0.0f;
+            memcpy(&cs, &cs_u, sizeof(cs));
+            *out_csum = cs;
+        }
+        return (rc == Q4_OK && cpl.status == Q4_OK) ? 0 : -1;
+    }
     if (eng->dsp_open) {
         uint64 us = 0, pc = 0; float cs = 0.0f;
         int rc = q4_dsp_bench_kernel(eng->dsp_h, kernel_id, m, n, k, iters, use_ref ? 1u : 0u,
@@ -6634,13 +7090,15 @@ void q4_engine_close(q4_engine_t *eng) {
         if (eng->ple_wait_calls > 0 || eng->ple_ovl_hits > 0 || eng->cfg.diag_noplewait) {
             fprintf(stderr,
                     "[q4-npu] ple_wait: calls=%llu wait=%.2f ms eng_ovl_saved_ms=%.2f "
-                    "(ovl_hits=%llu k1_ovl=%llu k1_ema_us=%.1f diag_noplewait=%s)\n",
+                    "(ovl_hits=%llu k1_ovl=%llu k1_ema_us=%.1f ver_ovl=%llu ver_ema_us=%.1f diag_noplewait=%s)\n",
                     (unsigned long long)eng->ple_wait_calls,
                     (double)eng->ple_wait_ns * 1e-6,
                     (double)eng->ple_ovl_saved_ns * 1e-6,
                     (unsigned long long)eng->ple_ovl_hits,
                     (unsigned long long)eng->ple_k1_ovl_triggers,
                     eng->ple_k1_ema_us,
+                    (unsigned long long)eng->ple_verify_ovl_triggers,
+                    eng->ple_verify_ema_us,
                     eng->cfg.diag_noplewait ? "on" : "off");
         }
         if (eng->engram) {
@@ -6724,6 +7182,18 @@ void q4_engine_close(q4_engine_t *eng) {
             eng->idx_ext40_dsp_mapped = false;
         }
     }
+    if (eng->two_pass_arena.ctrl_base_ptr) {
+        if (eng->two_pass_arena.ctrl_va_mapped && eng->dsp_open && eng->two_pass_arena.ctrl_dmabuf_fd >= 0) {
+            int32_t urc = 0;
+            (void)q4_dsp_unmap_fd_va(eng->dsp_h, eng->two_pass_arena.ctrl_dmabuf_fd, &urc);
+            eng->two_pass_arena.ctrl_va_mapped = false;
+        }
+        if (eng->two_pass_arena.ctrl_dsp_mapped && eng->two_pass_arena.ctrl_dmabuf_fd >= 0) {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, eng->two_pass_arena.ctrl_dmabuf_fd,
+                                 eng->two_pass_arena.ctrl_base_ptr, eng->two_pass_arena.layout.ctrl_total_bytes);
+            eng->two_pass_arena.ctrl_dsp_mapped = false;
+        }
+    }
     if (eng->two_pass_arena.base_ptr) {
         if (eng->two_pass_arena.va_mapped && eng->dsp_open && eng->two_pass_arena.dmabuf_fd >= 0) {
             int32_t urc = 0;
@@ -6796,6 +7266,16 @@ void q4_engine_close(q4_engine_t *eng) {
                         (unsigned long long)ecs.t2_scalar_fallback_calls,
                         (unsigned long long)ecs.t2_dma40_hits,
                         (unsigned long long)ecs.dali_skip_promotions);
+            }
+            if (ecs.t2_direct_stages > 0 || ecs.exact_prefetches > 0 || ecs.dmabuf_sync_calls > 0) {
+                fprintf(stderr,
+                        "[q4-npu] ecache_opt: t2_direct=%llu exact_pf=%llu demotions=%llu "
+                        "dmabuf_syncs=%llu tp_io_syncs=%llu\n",
+                        (unsigned long long)ecs.t2_direct_stages,
+                        (unsigned long long)ecs.exact_prefetches,
+                        (unsigned long long)ecs.t2_demotions,
+                        (unsigned long long)ecs.dmabuf_sync_calls,
+                        (unsigned long long)eng->two_pass_stats.two_pass_io_scratch_sync_calls);
             }
         }
         if (ecs.t2_gpu_calls > 0 ||
@@ -6911,6 +7391,8 @@ void q4_engine_close(q4_engine_t *eng) {
                 cp->scalar_fallbacks, cp->tile32_scalar_fallbacks);
     }
     q4_engine_ple_prefetch_clear(eng);
+    free(eng->ple_small_buf);
+    eng->ple_small_buf = NULL;
     q4_ecache_destroy(eng->ecache);
     q4_engram_close(eng->engram);
     q4_tok_free(eng->tok);
@@ -6930,11 +7412,18 @@ void q4_engine_close(q4_engine_t *eng) {
         if (eng->idx_ext40_is_rpcmem) rpcmem_free(eng->idx_ext40_ptr);
         else free(eng->idx_ext40_ptr);
     }
-    if (eng->two_pass_arena.base_ptr) {
-        if (eng->two_pass_arena.is_rpcmem) rpcmem_free(eng->two_pass_arena.base_ptr);
-        else free(eng->two_pass_arena.base_ptr);
+    if (eng->two_pass_arena.base_ptr || eng->two_pass_arena.ctrl_base_ptr) {
+        if (eng->two_pass_arena.ctrl_base_ptr) {
+            if (eng->two_pass_arena.ctrl_is_rpcmem) rpcmem_free(eng->two_pass_arena.ctrl_base_ptr);
+            else free(eng->two_pass_arena.ctrl_base_ptr);
+        }
+        if (eng->two_pass_arena.base_ptr) {
+            if (eng->two_pass_arena.is_rpcmem) rpcmem_free(eng->two_pass_arena.base_ptr);
+            else free(eng->two_pass_arena.base_ptr);
+        }
         memset(&eng->two_pass_arena, 0, sizeof(eng->two_pass_arena));
-        eng->two_pass_arena.dmabuf_fd = -1;
+        eng->two_pass_arena.dmabuf_fd      = -1;
+        eng->two_pass_arena.ctrl_dmabuf_fd = -1;
     }
     if (eng->tp_df_taps_ptr) {
         if (eng->tp_df_taps_is_rpcmem) rpcmem_free(eng->tp_df_taps_ptr);
@@ -7094,6 +7583,23 @@ bool q4_engine_check_idle_power(q4_engine_t *eng, uint32_t idle_ms) {
         return q4_engine_set_power_mode(eng, 0u) == 0;
     }
     return false;
+}
+
+uint64_t q4_engine_last_activity_ms(const q4_engine_t *eng) {
+    if (!eng) return 0ULL;
+    return atomic_load_explicit(&eng->last_activity_ns, memory_order_acquire) / 1000000ULL;
+}
+
+uint64_t q4_engine_idle_ms(const q4_engine_t *eng) {
+    if (!eng) return 0ULL;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->stat_mu);
+    bool busy = m->live_busy;
+    pthread_mutex_unlock(&m->stat_mu);
+    if (busy) return 0ULL;
+    uint64_t now  = q4_now_ns();
+    uint64_t last = atomic_load_explicit(&eng->last_activity_ns, memory_order_acquire);
+    return (now > last) ? ((now - last) / 1000000ULL) : 0ULL;
 }
 
 typedef struct q4_cpu_ref_pc_aux {
@@ -9570,9 +10076,13 @@ int q4_engine_encode_vision_file(q4_engine_t *eng, const char *q4v_path,
     return rc;
 }
 
-/* ---- #401 Wave-4 §4.2: Disjoint-Bus 2T Q4E2 Engram Overlap Helpers ---- */
+/* ---- #401 Wave-4 §4.2 & #811: Disjoint-Bus 2T Q4E2 Engram Overlap Helpers ---- */
 bool q4_ple_k1_should_overlap(double rolling_ple_wait_us) {
     return rolling_ple_wait_us > 120.0;
+}
+
+bool q4_ple_verify_should_overlap(double rolling_ple_wait_us) {
+    return rolling_ple_wait_us > 150.0;
 }
 
 int q4_vis_predict_image_tokens(const char *q4v_path, uint32_t img_w, uint32_t img_h,
@@ -9671,9 +10181,10 @@ static void ple_slot_drain(q4_engine_t *eng, q4_ple_prefill_slot_t *s, bool free
     s->job_id    = -1;
     s->valid     = false;
     s->waited    = false;
-    s->start_pos = 0u;
-    s->n_tok     = 0u;
-    s->tok_hash  = 0ULL;
+    s->start_pos      = 0u;
+    s->n_tok          = 0u;
+    s->tok_hash       = 0ULL;
+    s->has_small_toks = false;
     if (free_buf) {
         free(s->buf);
         s->buf     = NULL;
@@ -9740,9 +10251,18 @@ int q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
         return 0;
     }
     const uint64_t h = ple_hash_prefix(hist_tokens, (size_t)(start_pos + n_tok));
+    const bool store_small = (n_tok <= Q4_MAX_VERIFY_K);
+    const int32_t sctx0 = (start_pos >= 2u) ? hist_tokens[start_pos - 2u] : -1;
+    const int32_t sctx1 = (start_pos >= 1u) ? hist_tokens[start_pos - 1u] : -1;
     for (int i = 0; i < 2; i++) {
-        if (eng->ple_slots[i].valid && eng->ple_slots[i].start_pos == start_pos &&
-            eng->ple_slots[i].n_tok == n_tok && eng->ple_slots[i].tok_hash == h) {
+        q4_ple_prefill_slot_t *s = &eng->ple_slots[i];
+        if (!s->valid || s->start_pos != start_pos) continue;
+        if (store_small && s->has_small_toks && n_tok <= s->n_tok &&
+            s->small_ctx[0] == sctx0 && s->small_ctx[1] == sctx1 &&
+            memcmp(s->small_toks, hist_tokens + start_pos, (size_t)n_tok * sizeof(int32_t)) == 0) {
+            return 0; /* exact small prefix already queued/ready */
+        }
+        if (s->n_tok == n_tok && s->tok_hash == h) {
             return 0; /* already queued/ready */
         }
     }
@@ -9769,12 +10289,18 @@ int q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
                                           (size_t)start_pos, (size_t)n_tok,
                                           s->buf, NULL, nw);
     if (jid < 0) return -1;
-    s->start_pos = start_pos;
-    s->n_tok     = n_tok;
-    s->job_id    = jid;
-    s->valid     = true;
-    s->waited    = false;
-    s->tok_hash  = h;
+    s->start_pos      = start_pos;
+    s->n_tok          = n_tok;
+    s->job_id         = jid;
+    s->valid          = true;
+    s->waited         = false;
+    s->tok_hash       = h;
+    s->has_small_toks = store_small;
+    if (store_small) {
+        s->small_ctx[0] = sctx0;
+        s->small_ctx[1] = sctx1;
+        memcpy(s->small_toks, hist_tokens + start_pos, (size_t)n_tok * sizeof(int32_t));
+    }
     return 0;
 }
 
@@ -9787,15 +10313,20 @@ uint64_t q4_engine_ple_ovl_hits(const q4_engine_t *eng) {
 }
 
 /* Consume a matching pre-fetched PLE buffer (full-prompt ViT slot or double-buffered chunk slot).
- * Returns borrowed float* (do NOT free) and sets *out_slot_kind (1=prompt, 2=chunk0, 3=chunk1). */
+ * Returns borrowed float* (do NOT free) and sets *out_slot_kind (1=prompt, 2=chunk0, 3=chunk1).
+ * #811: When out_pending_job != NULL and a chunk slot's UFS job is still in-flight, hands off
+ * ownership of job_id so caller can overlap remaining UFS latency behind token_embd & Layer 0! */
 static float *ple_try_consume_prefetched(q4_engine_t *eng, uint32_t start_pos, uint32_t n_tok,
                                          const int32_t *hist_tokens, size_t hist_len,
-                                         int *out_slot_kind) {
+                                         const int32_t *small_override_toks,
+                                         int *out_slot_kind, int *out_pending_job) {
     if (out_slot_kind) *out_slot_kind = 0;
-    if (!eng || !hist_tokens || hist_len != (size_t)(start_pos + n_tok)) return NULL;
+    if (out_pending_job) *out_pending_job = -1;
+    if (!eng || !hist_tokens || n_tok == 0u) return NULL;
 
     /* 1. Check full-prompt multimodal ViT-overlapped slot */
-    if (eng->ple_prompt.valid && eng->ple_prompt.buf && eng->ple_prompt_ids &&
+    if (!small_override_toks && hist_len == (size_t)(start_pos + n_tok) &&
+        eng->ple_prompt.valid && eng->ple_prompt.buf && eng->ple_prompt_ids &&
         start_pos + n_tok <= eng->ple_prompt.n_tok &&
         memcmp(eng->ple_prompt_ids, hist_tokens, hist_len * sizeof(int32_t)) == 0) {
         if (!eng->ple_prompt.waited && eng->ple_prompt.job_id >= 0) {
@@ -9814,24 +10345,50 @@ static float *ple_try_consume_prefetched(q4_engine_t *eng, uint32_t start_pos, u
 
     /* 2. Check double-buffered chunk slots ple_slots[0..1] */
     if (eng->ple_slots[0].valid || eng->ple_slots[1].valid) {
-        const uint64_t h = ple_hash_prefix(hist_tokens, hist_len);
+        const bool can_small = (n_tok <= Q4_MAX_VERIFY_K) &&
+                               (small_override_toks ? (hist_len >= (size_t)start_pos)
+                                                    : (hist_len >= (size_t)(start_pos + n_tok)));
+        const int32_t sctx0 = (can_small && start_pos >= 2u) ? hist_tokens[start_pos - 2u] : -1;
+        const int32_t sctx1 = (can_small && start_pos >= 1u) ? hist_tokens[start_pos - 1u] : -1;
+        const int32_t *stoks = small_override_toks ? small_override_toks : (hist_tokens + start_pos);
+        const bool can_hash = (!small_override_toks && hist_len == (size_t)(start_pos + n_tok));
+        const uint64_t h = can_hash ? ple_hash_prefix(hist_tokens, hist_len) : 0ULL;
         for (int i = 0; i < 2; i++) {
             q4_ple_prefill_slot_t *s = &eng->ple_slots[i];
-            if (s->valid && s->buf && s->start_pos == start_pos &&
-                s->n_tok == n_tok && s->tok_hash == h) {
-                if (!s->waited && s->job_id >= 0) {
+            if (!s->valid || !s->buf || s->start_pos != start_pos) continue;
+            bool match = false;
+            if (can_small && s->has_small_toks && n_tok <= s->n_tok &&
+                s->small_ctx[0] == sctx0 && s->small_ctx[1] == sctx1 &&
+                memcmp(s->small_toks, stoks, (size_t)n_tok * sizeof(int32_t)) == 0) {
+                match = true;
+            } else if (can_hash && s->n_tok == n_tok && s->tok_hash == h) {
+                match = true;
+            }
+            if (!match) continue;
+            if (!s->waited && s->job_id >= 0) {
+                if (out_pending_job && !q4_engram_job_is_ready(eng->engram, s->job_id)) {
+                    *out_pending_job = s->job_id;
+                    s->job_id = -1;
+                    s->waited = true;
+                } else {
                     uint64_t work_ns = 0ULL, wait_ns = 0ULL;
                     (void)q4_engram_wait_ex(eng->engram, s->job_id, &work_ns, &wait_ns);
                     eng->ple_wait_ns += wait_ns;
                     eng->ple_wait_calls++;
                     if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+                    if (n_tok >= 2u && n_tok <= Q4_MAX_VERIFY_K) {
+                        const double s_us = (double)work_ns * 1e-3;
+                        eng->ple_verify_ema_us = (eng->ple_verify_samples == 0u)
+                                               ? s_us : (0.75 * eng->ple_verify_ema_us + 0.25 * s_us);
+                        eng->ple_verify_samples++;
+                    }
                     s->job_id = -1;
                     s->waited = true;
                 }
-                eng->ple_ovl_hits++;
-                if (out_slot_kind) *out_slot_kind = 2 + i;
-                return s->buf;
             }
+            eng->ple_ovl_hits++;
+            if (out_slot_kind) *out_slot_kind = 2 + i;
+            return s->buf;
         }
     }
     return NULL;
@@ -9861,6 +10418,11 @@ int q4_engine_reset_kv(q4_engine_t *eng) {
     if (eng->href_active) (void)q4_engine_reset_state(&eng->href_ctx);
 #endif
     if (eng->kv_spill) q4_kv_reset(eng->kv_spill);
+    /* Drain transient chunk/decode PLE prefetch slots while preserving full-prompt ViT prefetch! */
+    for (int i = 0; i < 2; i++) {
+        ple_slot_drain(eng, &eng->ple_slots[i], false);
+    }
+    eng->ple_next_slot = 0u;
     eng->kv_pos = eng->dflash2_kv_pos = eng->ckpt_pos = eng->r_trunk_last_idx = 0;
     eng->cur_state_hash  = 0x517cc1b727220a95ULL;
     eng->ckpt_state_hash = eng->cur_state_hash;
@@ -10132,7 +10694,7 @@ static int engine_forward_impl(q4_engine_t *eng,
     const bool want_greedy = (out_greedy_toks != NULL && out_logits == NULL);
     if (atomic_load_explicit(&eng->power_mode, memory_order_acquire) == 0u) {
         (void)q4_engine_set_power_mode(eng, 1u);
-    } else if (eng->cfg.idle_power_ms > 0u) {
+    } else {
         atomic_store_explicit(&eng->last_activity_ns, q4_now_ns(), memory_order_relaxed);
     }
     uint32_t vocab = eng->hw.vocab_size;
@@ -10166,45 +10728,75 @@ static int engine_forward_impl(q4_engine_t *eng,
     int ple_slot_kind = 0;
     bool eng_buf_owned = false;
     if (tree != NULL) {
-        /* Wave-14C-2: Exact tree-ancestor 3-gram PLE hashing (each node t hashes its own parent chain!) */
+        /* Wave-14C-2 + #811: Exact tree-ancestor 3-gram PLE hashing with 0-fork prefetch reuse,
+         * 100%-hit calling-thread CLOCK fast-path, reusable 64 KiB buffer, and async overlap! */
         if (!eng->cfg.diag_noplewait && eng->engram && q4_engram_header(eng->engram) &&
             hist_tokens && hist_len >= 1u) {
-            eng_buf = (float *)malloc((size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
-            if (eng_buf) {
-                eng_buf_owned = true;
-                uint64_t rows[Q4_TREE_MAX_NODES * Q4_PLE_TOTAL_HEADS];
-                for (uint32_t t = 0u; t < n_tok; t++) {
-                    const int32_t t0 = tree->tokens[t];
-                    const uint8_t p1 = tree->parent_idx[t];
-                    const uint8_t p2 = (p1 != 0xFFu) ? tree->parent_idx[p1] : 0xFFu;
-                    const int32_t tm1 = (p1 != 0xFFu)
-                                      ? tree->tokens[p1]
-                                      : ((hist_len >= 2u) ? hist_tokens[hist_len - 2u] : -1);
-                    const int32_t tm2 = (p2 != 0xFFu)
-                                      ? tree->tokens[p2]
-                                      : ((p1 != 0xFFu)
-                                         ? ((hist_len >= 2u) ? hist_tokens[hist_len - 2u] : -1)
-                                         : ((hist_len >= 3u) ? hist_tokens[hist_len - 3u] : -1));
-                    q4_engram_hash_token(eng->engram, tm2, tm1, t0, rows + (size_t)t * Q4_PLE_TOTAL_HEADS);
+            if (tree->n_forks == 0u && hist_len == (size_t)start_pos + 1u) {
+                eng_buf = ple_try_consume_prefetched(eng, start_pos, n_tok, hist_tokens, hist_len,
+                                                     tree->tokens, &ple_slot_kind, &eng_job);
+            }
+            if (!eng_buf) {
+                if (!eng->ple_small_buf) {
+                    eng->ple_small_buf = (float *)malloc((size_t)Q4_MAX_VERIFY_K * Q4_PLE_TOTAL_DIM * sizeof(float));
                 }
-                if (q4_engram_read_rows_sync(eng->engram, rows, (size_t)n_tok * Q4_PLE_TOTAL_HEADS,
-                                             eng_buf, NULL) != 0) {
-                    free(eng_buf);
-                    eng_buf = NULL;
-                    eng_buf_owned = false;
+                if (eng->ple_small_buf && n_tok <= Q4_MAX_VERIFY_K) {
+                    eng_buf = eng->ple_small_buf;
+                } else {
+                    eng_buf = (float *)malloc((size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
+                    if (eng_buf) eng_buf_owned = true;
+                }
+                if (eng_buf) {
+                    uint64_t rows[Q4_TREE_MAX_NODES * Q4_PLE_TOTAL_HEADS];
+                    for (uint32_t t = 0u; t < n_tok; t++) {
+                        const int32_t t0 = tree->tokens[t];
+                        const uint8_t p1 = tree->parent_idx[t];
+                        const uint8_t p2 = (p1 != 0xFFu) ? tree->parent_idx[p1] : 0xFFu;
+                        const int32_t tm1 = (p1 != 0xFFu)
+                                          ? tree->tokens[p1]
+                                          : ((hist_len >= 2u) ? hist_tokens[hist_len - 2u] : -1);
+                        const int32_t tm2 = (p2 != 0xFFu)
+                                          ? tree->tokens[p2]
+                                          : ((p1 != 0xFFu)
+                                             ? ((hist_len >= 2u) ? hist_tokens[hist_len - 2u] : -1)
+                                             : ((hist_len >= 3u) ? hist_tokens[hist_len - 3u] : -1));
+                        q4_engram_hash_token(eng->engram, tm2, tm1, t0, rows + (size_t)t * Q4_PLE_TOTAL_HEADS);
+                    }
+                    eng_job = q4_engram_prefetch_rows_async(eng->engram, rows,
+                                                            (size_t)n_tok * Q4_PLE_TOTAL_HEADS,
+                                                            eng_buf, NULL);
+                    if (eng_job < 0) {
+                        if (eng_buf_owned) free(eng_buf);
+                        eng_buf = NULL;
+                        eng_buf_owned = false;
+                    }
                 }
             }
         }
     } else if (!eng->cfg.diag_noplewait &&
         eng->engram && q4_engram_header(eng->engram) && hist_tokens && hist_len >= n_tok) {
-        eng_buf = ple_try_consume_prefetched(eng, start_pos, n_tok, hist_tokens, hist_len, &ple_slot_kind);
+        eng_buf = ple_try_consume_prefetched(eng, start_pos, n_tok, hist_tokens, hist_len,
+                                             NULL, &ple_slot_kind, &eng_job);
         if (!eng_buf) {
             size_t start_idx = hist_len - n_tok;
-            eng_buf = (float *)malloc((size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
+            if (n_tok <= Q4_MAX_VERIFY_K) {
+                if (!eng->ple_small_buf) {
+                    eng->ple_small_buf = (float *)malloc((size_t)Q4_MAX_VERIFY_K * Q4_PLE_TOTAL_DIM * sizeof(float));
+                }
+                eng_buf = eng->ple_small_buf;
+            }
+            if (!eng_buf) {
+                eng_buf = (float *)malloc((size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
+                if (eng_buf) eng_buf_owned = true;
+            }
             if (eng_buf) {
-                eng_buf_owned = true;
                 eng_job = q4_engram_prefetch_async(eng->engram, hist_tokens, hist_len,
                                                    start_idx, n_tok, eng_buf, NULL);
+                if (eng_job < 0) {
+                    if (eng_buf_owned) free(eng_buf);
+                    eng_buf = NULL;
+                    eng_buf_owned = false;
+                }
             }
         }
     }
@@ -10329,9 +10921,15 @@ static int engine_forward_impl(q4_engine_t *eng,
             bool cold_ufs = (eng->ecache != NULL && !q4_ecache_can_fit_all(eng->ecache));
             lslice = q4_select_auto_layer_slice(n_tok, is_v79, cold_ufs);
         }
-        const bool k1_ovl_slice = (lslice == 0u && n_tok == 1u && !eng->cfg.diag_noplewait &&
-                                   eng_buf != NULL && eng_job >= 0 && n_layers > Q4_PLE_LAYER_ID &&
-                                   q4_ple_k1_should_overlap(eng->ple_k1_ema_us));
+        /* #811: Never split [0,1)+[1,40) when eng_job already completed inline (100% CLOCK hit!) or
+         * finished during OP=19/token_embd overlap; when still reading cold UFS misses, enable
+         * [0,1)+[1,40) overlap on BOTH K=1 (>120 us) AND K=2..8 DFlash2/MTP verify (>150 us)! */
+        const bool ple_job_pending = (eng_job >= 0 && !q4_engram_job_is_ready(eng->engram, eng_job));
+        const bool k1_ovl_slice = (lslice == 0u && !eng->cfg.diag_noplewait &&
+                                   eng_buf != NULL && ple_job_pending && n_layers > Q4_PLE_LAYER_ID &&
+                                   ((n_tok == 1u && q4_ple_k1_should_overlap(eng->ple_k1_ema_us)) ||
+                                    (n_tok >= 2u && n_tok <= Q4_MAX_VERIFY_K &&
+                                     q4_ple_verify_should_overlap(eng->ple_verify_ema_us))));
         const bool use_slices = (lslice > 0u && lslice < n_layers) || k1_ovl_slice;
         bool ple_synced = false;
 
@@ -10351,11 +10949,17 @@ static int engine_forward_impl(q4_engine_t *eng,
                 (void)q4_engram_wait_ex(eng->engram, eng_job, &work_ns, &wait_ns);
                 eng->ple_wait_ns += wait_ns;
                 eng->ple_wait_calls++;
+                if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
                 if (n_tok == 1u) {
                     const double s_us = (double)work_ns * 1e-3;
                     eng->ple_k1_ema_us = (eng->ple_k1_samples == 0u)
                                        ? s_us : (0.75 * eng->ple_k1_ema_us + 0.25 * s_us);
                     eng->ple_k1_samples++;
+                } else if (n_tok >= 2u && n_tok <= Q4_MAX_VERIFY_K) {
+                    const double s_us = (double)work_ns * 1e-3;
+                    eng->ple_verify_ema_us = (eng->ple_verify_samples == 0u)
+                                           ? s_us : (0.75 * eng->ple_verify_ema_us + 0.25 * s_us);
+                    eng->ple_verify_samples++;
                 }
                 eng_job = -1;
             }
@@ -10413,6 +11017,12 @@ static int engine_forward_impl(q4_engine_t *eng,
                                            ? s_us : (0.75 * eng->ple_k1_ema_us + 0.25 * s_us);
                         eng->ple_k1_samples++;
                         if (k1_ovl_slice) eng->ple_k1_ovl_triggers++;
+                    } else if (n_tok >= 2u && n_tok <= Q4_MAX_VERIFY_K) {
+                        const double s_us = (double)work_ns * 1e-3;
+                        eng->ple_verify_ema_us = (eng->ple_verify_samples == 0u)
+                                               ? s_us : (0.75 * eng->ple_verify_ema_us + 0.25 * s_us);
+                        eng->ple_verify_samples++;
+                        if (k1_ovl_slice) eng->ple_verify_ovl_triggers++;
                     }
                     eng_job = -1;
                 }
@@ -10480,8 +11090,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                 cmd.arg[6] = q4_pack_u8x8(tree->depth);
             }
             if (has_ple_layer && ple_synced)  cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
-            if (eng->cfg.dsp_ref_c_kernels)   cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-            if (eng->cfg.nop_perturb)         cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+            cmd.flags = q4_engine_resolve_step_flags(eng, cmd.flags);
             if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
                 eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
                 cmd.moe_top_k    = eng->moe_top_k;
@@ -10641,8 +11250,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                 cmd.arg[6] = q4_pack_u8x8(tree->depth);
             }
             if (has_ple_layer && eng_buf)   cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
-            if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-            if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+            cmd.flags = q4_engine_resolve_step_flags(eng, cmd.flags);
             if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
                 eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
                 cmd.moe_top_k    = eng->moe_top_k;
@@ -10812,7 +11420,7 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
     }
     if (atomic_load_explicit(&eng->power_mode, memory_order_acquire) == 0u) {
         (void)q4_engine_set_power_mode(eng, 1u);
-    } else if (eng->cfg.idle_power_ms > 0u) {
+    } else {
         atomic_store_explicit(&eng->last_activity_ns, q4_now_ns(), memory_order_relaxed);
     }
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
@@ -10971,8 +11579,7 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
                 cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
             }
             if (ple_ready)                 cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
-            if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-            if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+            cmd.flags = q4_engine_resolve_step_flags(eng, cmd.flags);
             if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
                 eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
                 cmd.moe_top_k    = eng->moe_top_k;
@@ -11054,6 +11661,12 @@ void q4_engine_reset_two_pass_turn_stats(q4_engine_t *eng) {
     eng->two_pass_stats.two_pass_active_experts = 0ULL;
     eng->two_pass_stats.two_pass_routed_pairs   = 0ULL;
     eng->two_pass_stats.two_pass_hmx_pairs      = 0ULL;
+    eng->two_pass_stats.two_pass_arena_sync_calls      = 0ULL;
+    eng->two_pass_stats.two_pass_ctrl_sync_calls       = 0ULL;
+    eng->two_pass_stats.two_pass_io_scratch_sync_calls = 0ULL;
+    eng->two_pass_stats.two_pass_oracle_prefetches     = 0ULL;
+    eng->two_pass_stats.two_pass_l39_skipped_supers    = 0ULL;
+    eng->two_pass_stats.two_pass_l39_last_tok_only     = 0ULL;
     eng->two_pass_stats.moe_avg_m_per_expert    = 0.0;
 }
 
@@ -11237,13 +11850,11 @@ static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t to
 
     const uint32_t cpos = c->start_pos + tok_off + sub_off;
     if (!c->is_href) {
-        uint32_t *t_dst = (uint32_t *)(eng->io_scratch_host + eng->io_lo.tokens_off);
-        for (uint32_t i = 0u; i < sub_k; i++) {
-            t_dst[i] = (uint32_t)c->tokens[tok_off + sub_off + i];
-        }
-        *out_tokens_va = eng->io_scratch_dsp + eng->io_lo.tokens_off;
-
-        if (layer_id == Q4_PLE_LAYER_ID) {
+        const bool has_ple = (layer_id == Q4_PLE_LAYER_ID) &&
+                             ((eng->cfg.diag_noplewait && eng->hw.has_engram) || c->ple_all != NULL);
+        const bool has_pos3d = eng->vis_active &&
+                               (cpos < eng->vis_n_prompt || eng->vis_mrope_delta != 0);
+        if (has_ple) {
             if (eng->cfg.diag_noplewait && eng->hw.has_engram) {
                 memset(eng->io_scratch_host + eng->io_lo.ple_emb_off, 0,
                        (size_t)sub_k * Q4_PLE_TOTAL_DIM * sizeof(float));
@@ -11255,7 +11866,7 @@ static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t to
                 *out_ple_va = eng->io_scratch_dsp + eng->io_lo.ple_emb_off;
             }
         }
-        if (eng->vis_active && (cpos < eng->vis_n_prompt || eng->vis_mrope_delta != 0)) {
+        if (has_pos3d) {
             int32_t *p3 = (int32_t *)(eng->io_scratch_host + eng->io_lo.pos_3d_off);
             for (uint32_t i = 0u; i < sub_k; i++) {
                 uint32_t abs_p = cpos + i;
@@ -11271,7 +11882,19 @@ static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t to
             }
             *out_pos3d_va = eng->io_scratch_dsp + eng->io_lo.pos_3d_off;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+        /* #843: Skip dead 96 MiB io_scratch DMA_BUF_IOCTL_SYNC on non-PLE / non-vision
+         * layers (cuts 1,280 -> 32 syncs = -120 GiB synced on P=2000!). */
+        if (q4_two_pass_pass_a_needs_io_sync(layer_id, has_ple, has_pos3d)) {
+            uint32_t *t_dst = (uint32_t *)(eng->io_scratch_host + eng->io_lo.tokens_off);
+            for (uint32_t i = 0u; i < sub_k; i++) {
+                t_dst[i] = (uint32_t)c->tokens[tok_off + sub_off + i];
+            }
+            *out_tokens_va = eng->io_scratch_dsp + eng->io_lo.tokens_off;
+            if (!eng->cfg.no_dmabuf_sync) {
+                dmabuf_sync_dir(eng->io_scratch_fd, true);
+                eng->two_pass_stats.two_pass_io_scratch_sync_calls++;
+            }
+        }
     } else {
         for (uint32_t i = 0u; i < sub_k; i++) {
             c->tokens_u32[i] = (uint32_t)c->tokens[tok_off + sub_off + i];
@@ -11360,6 +11983,45 @@ static void tp_live_sync_arena(void *vctx, bool to_device) {
     }
 }
 
+static void tp_live_sync_ctrl(void *vctx, bool to_device) {
+    tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
+    q4_engine_t *eng = c->eng;
+    if (c->is_href || eng->cfg.no_dmabuf_sync) return;
+    if (eng->two_pass_arena.ctrl_va_mapped && eng->two_pass_arena.ctrl_dmabuf_fd >= 0) {
+        dmabuf_sync_dir(eng->two_pass_arena.ctrl_dmabuf_fd, to_device);
+    } else if (eng->two_pass_arena.dmabuf_fd >= 0) {
+        dmabuf_sync_dir(eng->two_pass_arena.dmabuf_fd, to_device);
+    }
+}
+
+static uint32_t tp_live_on_pass_a_sub_done(void *vctx, uint32_t layer_id, uint32_t sub_off,
+                                           uint32_t sub_k, const uint16_t *router_idx_sub,
+                                           uint32_t top_k) {
+    tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
+    q4_engine_t *eng = c->eng;
+    (void)sub_off;
+    if (!eng || !eng->ecache || !router_idx_sub || sub_k == 0u || top_k == 0u) return 0u;
+    return q4_ecache_prefetch_exact_async(eng->ecache, layer_id, router_idx_sub, sub_k * top_k);
+}
+
+static void tp_live_on_pass_a_flush_hint(void *vctx, uint32_t layer_id) {
+    tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
+    q4_engine_t *eng = c->eng;
+    (void)layer_id;
+    if (eng && eng->ecache) {
+        (void)q4_ecache_kick_deferred_flush_async(eng->ecache);
+    }
+}
+
+static void tp_live_before_pass_b(void *vctx, uint32_t layer_id) {
+    tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
+    q4_engine_t *eng = c->eng;
+    (void)layer_id;
+    if (eng && eng->ecache) {
+        (void)q4_ecache_flush_deferred_syncs(eng->ecache);
+    }
+}
+
 static int tp_live_read_logits(void *vctx, float *out_logits) {
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
     q4_engine_t *eng = c->eng;
@@ -11431,11 +12093,13 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
                                   float *out_logits) {
     if (!q4_engine_supports_two_pass(eng) || !tokens || total_tok == 0u) return -1;
 
-    const uint32_t k_super = eng->two_pass_arena.layout.k_super;
+    const uint32_t arena_ks = eng->two_pass_arena.layout.k_super;
+    const uint32_t k_super  = (eng->two_pass_effective_k_super != 0u &&
+                               eng->two_pass_effective_k_super < arena_ks)
+                            ? eng->two_pass_effective_k_super : arena_ks;
     const uint32_t df_start = q4_two_pass_df_start_pos(start_pos, total_tok);
-    uint32_t sub_cap = q4_engine_prefill_chunk(eng);
-    if (sub_cap == 0u || sub_cap > Q4_TWO_PASS_SUB_CHUNK_MAX) sub_cap = Q4_TWO_PASS_SUB_CHUNK_MAX;
-    if (eng->cfg.prefill_chunk == 0u) sub_cap = Q4_TWO_PASS_SUB_CHUNK_MAX; /* Pass A uses K=128 sub-chunks */
+    const uint32_t max_bk = q4_engine_dsp_max_batch_k(eng);
+    uint32_t sub_cap = q4_engine_resolve_two_pass_sub_cap(eng->cfg.prefill_chunk, max_bk);
 
     const bool live_dsp_ok = eng->dsp_ring_active && eng->ring && eng->io_scratch_host &&
                              eng->two_pass_arena.va_mapped &&
@@ -11452,7 +12116,7 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
         if (live_dsp_ok) {
             if (atomic_load_explicit(&eng->power_mode, memory_order_acquire) == 0u) {
                 (void)q4_engine_set_power_mode(eng, 1u);
-            } else if (eng->cfg.idle_power_ms > 0u) {
+            } else {
                 atomic_store_explicit(&eng->last_activity_ns, q4_now_ns(), memory_order_relaxed);
             }
         }
@@ -11506,13 +12170,19 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
         tr.prepare_pass_a_sub = tp_live_prepare_pass_a_sub;
         tr.submit_cmd         = tp_live_submit_cmd;
         tr.sync_arena         = tp_live_sync_arena;
+        tr.sync_ctrl          = tp_live_sync_ctrl;
+        if (live_dsp_ok && eng->ecache &&
+            (eng->two_pass_arena.ctrl_va_mapped || eng->cfg.no_dmabuf_sync)) {
+            tr.on_pass_a_sub_done   = tp_live_on_pass_a_sub_done;
+            tr.on_pass_a_flush_hint = tp_live_on_pass_a_flush_hint;
+            tr.before_pass_b        = tp_live_before_pass_b;
+        }
         tr.read_logits        = tp_live_read_logits;
         tr.on_super_done      = tp_live_on_super_done;
         tr.fallback_chunked   = tp_live_fallback_chunked;
         tr.start_pos          = start_pos;
-        tr.base_flags         = Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_PROFILE_DETAIL;
-        if (eng->cfg.dsp_ref_c_kernels) tr.base_flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-        if (eng->cfg.nop_perturb)       tr.base_flags |= Q4_STEP_FLAG_NOP_PERTURB;
+        tr.base_flags         = q4_engine_resolve_step_flags(
+            eng, Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_PROFILE_DETAIL);
         if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
             eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
             tr.moe_top_k    = eng->moe_top_k;
@@ -11529,6 +12199,26 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
         tr.df2_taps_dsp_local   = df_local;
         tr.df2_taps_va          = df_va;
         tr.df2_start_pos        = df_start;
+        tr.max_k_super          = k_super;
+        const uint32_t n_layers = eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS;
+        bool has_l39_tap = false;
+        if (eff_df2) {
+            const uint32_t n_t = (eng->df_hdr.n_target_layers > 0u &&
+                                  eng->df_hdr.n_target_layers <= Q4_DF_NUM_TAPS)
+                               ? eng->df_hdr.n_target_layers : Q4_DF_NUM_TAPS;
+            for (uint32_t ti = 0u; ti < n_t; ti++) {
+                uint32_t tl = (eng->df_hdr.n_target_layers == Q4_DF_NUM_TAPS)
+                            ? eng->df_hdr.target_layer_ids[ti]
+                            : (19u + ti * 4u);
+                if (tl + 1u >= n_layers) {
+                    has_l39_tap = true;
+                    break;
+                }
+            }
+        }
+        tr.mtp_start_pos        = mtp_start;
+        tr.loop_active          = loop_active;
+        tr.has_l39_tap          = has_l39_tap;
         if (live_dsp_ok) {
             tr.hidden_out_va = eng->io_scratch_dsp + eng->io_lo.hidden_out_off;
             tr.logits_out_va = eng->io_scratch_dsp + eng->io_lo.logits_out_off;
@@ -11539,10 +12229,12 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
             tr.out_tokens_va = 0ULL;
         }
 
-        const uint32_t n_layers = eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS;
         bool used_fb = false;
         int rc = q4_two_pass_execute_via_cmds(&eng->two_pass_arena, &tr, total_tok, n_layers,
                                               sub_cap, out_logits, &eng->two_pass_stats, &used_fb);
+        if (live_dsp_ok && eng->ecache) {
+            q4_ecache_drain_prefetch(eng->ecache);
+        }
         if (lctx.eng_job >= 0) {
             (void)q4_engram_wait(eng->engram, lctx.eng_job);
             lctx.eng_job = -1;
@@ -11551,6 +12243,12 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
         if (live_dsp_ok && !used_fb) {
             eng->last_dsp_pcycles      = lctx.sum_pcyc;
             eng->last_dsp_miss_pcycles = lctx.sum_mwait;
+        }
+        if (eng->cfg.verbose && rc == 0 && !used_fb) {
+            fprintf(stderr,
+                    "[q4-npu] two_pass_l39_skip: skipped_supers=%llu last_tok_only=%llu\n",
+                    (unsigned long long)eng->two_pass_stats.two_pass_l39_skipped_supers,
+                    (unsigned long long)eng->two_pass_stats.two_pass_l39_last_tok_only);
         }
         if (used_fb) {
             eng->two_pass_dsp_unsupported = true;
@@ -11590,9 +12288,9 @@ int q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
         const uint32_t s_tok = (rem > k_super) ? k_super : rem;
         const bool is_last_super = (si + 1u == n_supers);
 
-        uint32_t clens[Q4_TWO_PASS_KSUPER_1024 + 2u];
+        uint32_t clens[Q4_TWO_PASS_KSUPER_2048 + 2u];
         uint32_t nc = 0u, cur = 0u;
-        while (cur < s_tok && nc < (Q4_TWO_PASS_KSUPER_1024 + 2u)) {
+        while (cur < s_tok && nc < (Q4_TWO_PASS_KSUPER_2048 + 2u)) {
             uint32_t tk = s_tok - cur;
             if (tk > sub_cap) tk = sub_cap;
             uint32_t abs_p = start_pos + off + cur;

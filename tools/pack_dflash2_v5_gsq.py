@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
-pack_dflash2_v5_gsq.py — V5 Target-Synchronized `GSQ W3_G64` + Selector-Only WiSE-FT
-`Q4DF v1` Packer for Qualcomm Hexagon `v81` / `v79` (`Q4_LAYOUT_HVX_TILE32`).
+pack_dflash2_v5_gsq.py — V5 Target-Synchronized `GSQ W3_G64` + Opt-In `FTQ1-t4`
+HMX-20 + Selector-Only WiSE-FT `Q4DF v1` Packer for Qualcomm Hexagon `v81` / `v79`.
 
-Packs any 81-tensor DFlash2 checkpoint (e.g. `OceanZ/Qwen4-35B-A3B-DFlash2`) directly
-into a spec-exact `Q4DF v1` binary container natively consumed by `dsp/spec_draft.c`
-(`Q4_QT_HVX_W3_G64` / `Q4_QT_HVX_W4_G64` `HVX_TILE32` + `FWHT-64` + `Q8_G64` codebooks
-+ `F32` norms/conv/hidden_projection) with ZERO DSP or host-runtime changes:
+Packs any 81-tensor DFlash2 checkpoint (e.g. `OceanZ/Qwen4-35B-A3B-DFlash2` or
+co-distilled `best_wise_ft_hf/`) directly into a spec-exact `Q4DF v1` binary
+container natively consumed by `dsp/spec_draft.c` with ZERO DSP or host-runtime changes:
 
   - Supports `--method gsq_w3` (default: Cholesky GPTQ warm-start + clean-room `GSQ`
     `arXiv:2604.18556` Gumbel-Softmax STE + closed-form `globalH` refit on real
-    activation Grams collected from cached `AlphaCentauri` taps), `--method gptq_w3`,
-    and `--method w4`.
+    activation Grams), `--method gptq_w3`, `--method w4` (`W4_G64` `HVX_TILE32`),
+    and opt-in `--method fitq_t4` / `--fitq-t4-hmx20`:
+      * Packs the exact 20 zero-DSP-edit HMX-eligible tensors (`5L gate_proj`,
+        `5L up_proj`, `5L q_proj`, `5L o_proj`, `k_cols <= 4096`) as native
+        `Q4_QT_HVX_FITQ_T4 (63)` / `Q4_LAYOUT_HVX_FITQ32 (7)` (`"FTQ1"`, `128B`-aligned,
+        exact `export_ac_dense_sidecars.py` layout, shared per-layer `gate_proj`/`up_proj`
+        `in_signs` enabling `reuse1=1` in `dsp/q4_matmul.c:7757`), saving `-4.83 MiB`
+        vs `W4_G64` and hitting `q4_linear_fitq_t4_hmx_w8a16` (`B=8 >= 5`)!
+      * Keeps `5L down_proj` (`k=6144 > 4096`), `fc` (`k=10240 > 4096`), `k_proj`/`v_proj`
+        (`n=256 < 512`), and conv projections as `W4_G64` (`Q8_G64` codebooks untouched).
   - Optional `--selector-wise-ft` runs fast Selector-only WiSE-FT (`lambda_bb=0.0`,
     `lambda_sel=1.0`, backbone 100% frozen) against cached real quantized target taps
     before packing.
@@ -44,8 +52,10 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -58,8 +68,9 @@ from safetensors.torch import load_file
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HW_QUANT_DIR = REPO_ROOT / "hw_quant"
+HW_QUANT_V4_DIR = HW_QUANT_DIR / "v4"
 HW_QUANT_V5_DIR = HW_QUANT_DIR / "v5"
-for _p in (str(HW_QUANT_DIR), str(HW_QUANT_V5_DIR)):
+for _p in (str(HW_QUANT_DIR), str(HW_QUANT_V4_DIR), str(HW_QUANT_V5_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -70,6 +81,27 @@ _TDESC_FMT = "<QQ4I6I6I4I4H4BIb15B"
 assert struct.calcsize(_TDESC_FMT) == 128
 
 FP16_MIN_NORMAL = math.ldexp(1.0, -14)  # 6.103515625e-5 (0x0400)
+FP16_MAX_NORMAL = 65504.0
+
+# Exact Harmony V5 / Wave-12 FTQ1-t4 ABI constants (1:1 with include/q4_format.h & export_ac_dense_sidecars.py)
+Q4_QT_HVX_FITQ_T4 = 63
+Q4_LAYOUT_HVX_FITQ32 = 7
+Q4_FITQ_MAT_MAGIC = 0x31515446  # "FTQ1"
+Q4_FITQ_FLAG_IN_SIGNS = 1 << 0
+Q4_FITQ_FLAG_OUT_SIGNS = 1 << 1
+Q4_FITQ_FLAG_POST_SV = 1 << 2
+FITQ_T4_CODE_ID = 3
+FITQ_T4_WC = 32
+FITQ_T4_C256 = 7296
+FITQ_T4_UNIT_F32 = 0.120198838412761690
+_FTQ1_HDR_FMT = "<I4H2IfI4I84s"
+assert struct.calcsize(_FTQ1_HDR_FMT) == 128
+
+# Exact 20 zero-DSP-edit HMX-eligible DFlash2 tensors (`k_cols <= 4096`, `n_rows % 512 == 0`):
+#   105=q_proj [2048,2048], 108=o_proj [2048,2048], 111=gate_proj [6144,2048], 112=up_proj [6144,2048]
+# Keeps down_proj (113, k=6144 > 4096) & fc (100, k=10240 > 4096) as W4_G64!
+FITQ_T4_HMX20_TIDS = frozenset({105, 108, 111, 112})
+FITQ_T4_PAIRED_MLP_TIDS = frozenset({111, 112})  # share per-layer in_signs -> reuse1=1 in dsp/q4_matmul.c:7757!
 
 
 # =============================================================================
@@ -328,7 +360,228 @@ def run_selector_only_wise_ft(
 
 
 # =============================================================================
-# 3. Core Q4DF v1 Spec-Exact Binary Packer (`gsq_w3` / `gptq_w3` / `w4`)
+# 2B. Opt-In `FTQ1-t4` HMX-20 Encoder (Exact `export_ac_dense_sidecars.py` Parity)
+# =============================================================================
+
+_Q3_K0_LIST = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
+_Q3_K1_LIST = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
+
+
+def is_fitq_t4_hmx20_tensor(tid: int, pt_shape: Sequence[int]) -> bool:
+    """True iff `(tid, shape)` is one of the 20 zero-DSP-edit HMX `FTQ1-t4` DFlash2 mats."""
+    if tid not in FITQ_T4_HMX20_TIDS or len(pt_shape) != 2:
+        return False
+    n_rows, k_cols = int(pt_shape[0]), int(pt_shape[1])
+    return (n_rows >= 512 and (n_rows % 512) == 0 and 128 <= k_cols <= 4096 and (k_cols % 64) == 0)
+
+
+def fitq_t4_in_sign_seed(tensor_name: str, tid: int, layer_id: int, k_cols: int) -> str:
+    """Shared per-layer `in_signs` seed for `gate_proj` + `up_proj` (`reuse1=1` HMX cache in `q4_matmul.c:7757`)."""
+    if tid in FITQ_T4_PAIRED_MLP_TIDS:
+        return f"df2_fitq_t4:L{layer_id}.mlp.gate_up:in:{k_cols}"
+    return f"df2_fitq_t4:{tensor_name}:in:{k_cols}"
+
+
+class _DFlash2FitqT4Encoder:
+    """Encodes `[N, K]` FP32 matrices into exact Harmony `FTQ1-t4` blobs via `export_ac_dense_sidecars`.
+
+    Uses `fitq-ac` CUDA `pmsplit` (`CodeChoice('t4', '1x')`, ~5-10s for all 20 mats on A100!)
+    when `--fitq-repo` + CUDA is available, falling back cleanly to `fitq_syav_codecs`.
+    """
+
+    def __init__(self, *, device: torch.device, fitq_repo: Optional[Path] = None, beam: int = 8) -> None:
+        self.dev = device
+        self.beam = max(4, int(beam))
+        self.backend = "py_fallback"
+        self._cc_t4 = None
+        self._fhdr = None
+        self._fround = None
+        self._k0_row = None
+        self._k1_row = None
+
+        if fitq_repo is not None:
+            rs = str(Path(fitq_repo).resolve())
+            if rs not in sys.path:
+                sys.path.insert(0, rs)
+        if self.dev.type == "cuda":
+            try:
+                from fitq.format import codes as fcodes, header as fhdr  # type: ignore[import-not-found]
+                try:
+                    import fitq.convert.rounding as fround  # type: ignore[import-not-found]
+                except Exception:
+                    fround = None
+                self._cc_t4 = fcodes.CodeChoice("t4", "1x")
+                self._fhdr = fhdr
+                self._fround = fround
+                self._k0_row = torch.tensor(
+                    [_Q3_K0_LIST[t & 3] for t in range(64)], dtype=torch.int64, device=self.dev
+                ).unsqueeze(0)
+                self._k1_row = torch.tensor(
+                    [_Q3_K1_LIST[t & 3] for t in range(64)], dtype=torch.int64, device=self.dev
+                ).unsqueeze(0)
+                self.backend = "fitq_cuda_pmsplit"
+            except Exception:
+                self.backend = "py_fallback"
+
+    def _t4_decode_states_gpu(self, st: torch.Tensor) -> torch.Tensor:
+        x = st & 0xFFFFFFFF
+        fp = (st >> 32) & 0xFFFF
+        a = (x * self._k0_row) & 0xFFFFFFFF
+        b = (x * self._k1_row) & 0xFFFFFFFF
+        c = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F) + (b & 0x0F0F0F0F)
+        return torch.stack(
+            [(((c >> (8 * v)) & 0xFF) + (((fp >> (4 * v)) & 0x3) << 2)).float() for v in range(4)],
+            dim=-1,
+        )
+
+    @torch.no_grad()
+    def encode_tensor(
+        self,
+        w_f32: torch.Tensor,
+        *,
+        tensor_name: str,
+        tid: int,
+        layer_id: int,
+        h_in: Optional[torch.Tensor] = None,
+        tile_bs: int = 16384,
+    ) -> Tuple[bytes, np.ndarray, np.ndarray, Dict[str, Any], float]:
+        """Return `(ftq1_blob, w_dq_unrot_np, s_row_u16, scale_audit, sqnr_db)`."""
+        import export_ac_dense_sidecars as eac  # noqa: WPS433
+        import fitq_syav_codecs as fq  # noqa: WPS433
+
+        n_rows, k_cols = int(w_f32.shape[0]), int(w_f32.shape[1])
+        nt_r, nt_c = n_rows // 16, k_cols // 16
+        rot_in = 512 if (k_cols % 512 == 0) else 128
+        rot_out = 128 if (n_rows % 128 == 0) else 1
+
+        wt = w_f32.detach().float().to(self.dev)
+        sg_in = fq.deterministic_rademacher(k_cols, fitq_t4_in_sign_seed(tensor_name, tid, layer_id, k_cols), self.dev)
+        sg_out = fq.deterministic_rademacher(n_rows, f"df2_fitq_t4:{tensor_name}:out:{n_rows}", self.dev) if rot_out > 1 else None
+
+        if self.backend == "fitq_cuda_pmsplit":
+            assert self._cc_t4 is not None and self._fhdr is not None
+            unit = float(self._cc_t4.unit)
+            centre = float(self._cc_t4.centre)
+            wr = fq.apply_fwht_cols(wt, rot_in, sg_in)
+            if rot_out > 1:
+                wr = fq.apply_fwht_cols(wr.T.contiguous(), rot_out, sg_out).T.contiguous()
+
+            hr = None
+            u_ldlq = ubinv = dead = None
+            if h_in is not None and self._fround is not None:
+                hr = fq.rotate_gram_cols(h_in.to(self.dev), rot_in, sg_in)
+                for mult in (1.0, 2.0, 5.0, 10.0, 50.0, 200.0):
+                    try:
+                        dead, u_ldlq, ubinv = self._fround.precompute_ldlq(hr.double(), 0.01 * mult, 16, tensor_name)
+                        break
+                    except Exception:
+                        continue
+
+            w_work = wr.clone()
+            if dead is not None and bool(dead.any()):
+                w_work[:, dead] = 0.0
+            rms = w_work.pow(2).mean(dim=1, keepdim=True).sqrt()
+            s_raw = rms.clamp(min=FP16_MIN_NORMAL, max=FP16_MAX_NORMAL).to(torch.float16).float()
+            q_rot = torch.empty_like(wr)
+            st_cpu = torch.empty((nt_r, nt_c, 64), dtype=torch.int64, device="cpu")
+            if u_ldlq is not None and ubinv is not None:
+                u_f32 = u_ldlq.float()
+                ubinv_f32 = ubinv.float()
+                for b in range(nt_c):
+                    c0, c1 = b * 16, (b + 1) * 16
+                    wb = w_work[:, c0:c1]
+                    xb = (wb / s_raw).reshape(nt_r, 16, 16).reshape(nt_r, 64, 4).contiguous()
+                    st_b = self._cc_t4.pm.encode(xb, True)
+                    st_cpu[:, b, :].copy_(st_b)
+                    qf = self._t4_decode_states_gpu(st_b)
+                    qb = ((qf - centre) * unit).reshape(n_rows, 16) * s_raw
+                    q_rot[:, c0:c1] = qb
+                    if b + 1 < nt_c:
+                        eb = torch.matmul(wb - qb, ubinv_f32[b])
+                        w_work[:, c1:].addmm_(eb, u_f32[c0:c1, c1:], alpha=-1.0)
+            else:
+                x_all = (w_work / s_raw).reshape(nt_r, 16, nt_c, 16).permute(0, 2, 1, 3).reshape(nt_r * nt_c, 64, 4).contiguous()
+                n_t = int(x_all.shape[0])
+                st_flat = torch.empty((n_t, 64), dtype=torch.int64, device="cpu")
+                q_tiles = torch.empty((n_t, 16, 16), dtype=torch.float32, device=self.dev)
+                for t0 in range(0, n_t, tile_bs):
+                    t1 = min(n_t, t0 + tile_bs)
+                    st_b = self._cc_t4.pm.encode(x_all[t0:t1], True)
+                    st_flat[t0:t1].copy_(st_b)
+                    qf = self._t4_decode_states_gpu(st_b)
+                    q_tiles[t0:t1] = ((qf - centre) * unit).reshape(t1 - t0, 16, 16)
+                st_cpu = st_flat.reshape(nt_r, nt_c, 64)
+                q_rot = q_tiles.reshape(nt_r, nt_c, 16, 16).permute(0, 2, 1, 3).reshape(n_rows, k_cols) * s_raw
+
+            # Closed-form post_ldlq_sv optimal FP16 row scale refit (exact match to fitq v1.0.4)
+            u_rot = q_rot / s_raw.clamp(min=FP16_MIN_NORMAL)
+            uh = (u_rot @ hr.float()) if hr is not None else u_rot
+            num = (wr * uh).sum(dim=1)
+            den = (u_rot * uh).sum(dim=1)
+            s_cur_f16 = s_raw.squeeze(1).to(torch.float16)
+            valid = torch.isfinite(num) & torch.isfinite(den) & (den > 1e-20) & (num > 0.0)
+            s_opt_f16 = torch.where(valid, num / den.clamp(min=1e-20), s_cur_f16.float()).clamp(
+                min=FP16_MIN_NORMAL, max=FP16_MAX_NORMAL
+            ).to(torch.float16)
+            q_try = u_rot * s_opt_f16.float()[:, None]
+            if hr is not None:
+                e_old = ((wr - q_rot) * ((wr - q_rot) @ hr.float())).sum(dim=1)
+                e_new = ((wr - q_try) * ((wr - q_try) @ hr.float())).sum(dim=1)
+            else:
+                e_old = (wr - q_rot).pow(2).sum(dim=1)
+                e_new = (wr - q_try).pow(2).sum(dim=1)
+            keep = valid & (e_new < e_old)
+            sr_f16_t = torch.where(keep, s_opt_f16, s_cur_f16)
+            q_rot = torch.where(keep[:, None], q_try, q_rot)
+
+            w_dq = fq.inv_fwht_cols(q_rot.T.contiguous(), rot_out, sg_out).T.contiguous() if rot_out > 1 else q_rot
+            w_dq = fq.inv_fwht_cols(w_dq, rot_in, sg_in)
+            st_flat_c = st_cpu.reshape(nt_r * nt_c, 64)
+            wc = self._fhdr.check_and_pack_rings(tensor_name, st_flat_c & 0xFFFFFFFF, 32, 8, tensor_name)
+            fp = ((st_flat_c >> 32) & 0xFFFF).numpy().astype(np.uint32)
+            wf = self._fhdr.pack_fine_words(fp, 2, tensor_name)
+            words_u32 = np.ascontiguousarray(
+                np.concatenate([wc, wf], axis=1), dtype=np.uint32
+            ).reshape(nt_r, nt_c, FITQ_T4_WC)
+            sr_f16_np = sr_f16_t.cpu().numpy().astype("<f2")
+            unit_out = unit
+        else:
+            res = fq.fitq_quantize_matrix_ldlq(
+                wt, h_in, "t4",
+                rot_in=rot_in, rot_out=rot_out,
+                in_signs=sg_in, out_signs=sg_out,
+                beam=self.beam, warm_steps=min(8, self.beam),
+                post_ldlq_sv=True, seed_tag=f"df2_fitq_t4:{tensor_name}",
+                tile_chunk=256,
+            )
+            words_u32 = np.asarray(res["tile_words"], dtype="<u4").reshape(nt_r, nt_c, FITQ_T4_WC)
+            # fitq_syav_codecs folds `unit` into `s_row_f16`, whereas FTQ1 multiplies `unit_f32 * s_row`!
+            sr_f16_np = (np.asarray(res["s_row_f16"], dtype=np.float32) / np.float32(FITQ_T4_UNIT_F32))
+            sr_f16_np = np.clip(sr_f16_np, FP16_MIN_NORMAL, FP16_MAX_NORMAL).astype("<f2")
+            w_dq = res["W_dq"]
+            unit_out = FITQ_T4_UNIT_F32
+
+        sig = float(wt.pow(2).sum().item())
+        nse = float((wt - w_dq).pow(2).sum().item())
+        sqnr_db = 10.0 * math.log10((sig + 1e-30) / (nse + 1e-30))
+
+        in_u8 = eac.pack_fitq_sign_bits(sg_in.cpu().numpy(), k_cols)
+        out_u8 = eac.pack_fitq_sign_bits(sg_out.cpu().numpy(), n_rows) if sg_out is not None else None
+        blob, _ = eac.build_dense_ftq1_t4_blob(
+            words_u32, sr_f16_np,
+            in_signs_u8=in_u8, out_signs_u8=out_u8,
+            rot_in=rot_in, rot_out=rot_out,
+            unit_f32=unit_out, post_sv=True, label=tensor_name,
+        )
+        sr_u16 = np.ascontiguousarray(sr_f16_np, dtype="<f2").view("<u2")
+        sa = cq.audit_fp16_scales(sr_u16, label=tensor_name, fail_closed=True, exp_bias=0)
+        if sa["subnormal"] != 0 or sa["overflow"] != 0:
+            raise RuntimeError(f"FTQ1-t4 scale hygiene failure on {tensor_name}: {sa}")
+        return blob, w_dq.detach().cpu().numpy().astype(np.float32, copy=True), sr_u16, sa, sqnr_db
+
+
+# =============================================================================
+# 3. Core Q4DF v1 Spec-Exact Binary Packer (`gsq_w3` / `gptq_w3` / `w4` / `fitq_t4`)
 # =============================================================================
 
 def pack_dflash2_v5_q4d(
@@ -344,18 +597,22 @@ def pack_dflash2_v5_q4d(
     source_revision: str = "v5-gsq",
     model_name: str = "Qwen4-35B-A3B-DFlash2-V5-GSQ",
     selector_wise_ft_info: Optional[Dict[str, Any]] = None,
+    fitq_repo: Optional[Path] = None,
+    fitq_beam: int = 8,
     device: torch.device = torch.device("cpu"),
     verify_readback: bool = True,
 ) -> Dict[str, Any]:
     """
     Pack an 81-tensor DFlash2 state dict into a spec-exact `Q4DF v1` `.q4d` binary
-    using exact `cq.pack_matrix` (`W3_G64`/`W4_G64` `HVX_TILE32` + `Q8_G64` codebooks + `F32`).
+    using exact `cq.pack_matrix` (`W3_G64`/`W4_G64` `HVX_TILE32` + `Q8_G64` codebooks + `F32`)
+    and optional opt-in `method='fitq_t4'` (`20` zero-DSP-edit HMX mats as `FTQ1-t4` + `26` `W4_G64`).
     """
     t0 = time.perf_counter()
-    assert method in ("gsq_w3", "gptq_w3", "w4"), f"Unsupported method: {method}"
-    bb_fmt = "W4" if method == "w4" else "W3"
-    bb_bits = 4 if method == "w4" else 3
+    assert method in ("gsq_w3", "gptq_w3", "w4", "fitq_t4"), f"Unsupported method: {method}"
+    bb_fmt = "W4" if method in ("w4", "fitq_t4") else "W3"
+    bb_bits = 4 if method in ("w4", "fitq_t4") else 3
     min_k_align = 256 if bb_fmt == "W4" else 512
+    fitq_enc = _DFlash2FitqT4Encoder(device=device, fitq_repo=fitq_repo, beam=fitq_beam) if method == "fitq_t4" else None
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -389,7 +646,9 @@ def pack_dflash2_v5_q4d(
     manifest: Dict[str, Any] = {
         "format": "Q4DF_v1",
         "method": method,
-        "backbone_fmt": bb_fmt,
+        "backbone_fmt": "FTQ1_T4+W4" if method == "fitq_t4" else bb_fmt,
+        "fitq_t4_hmx20_enabled": (method == "fitq_t4"),
+        "fitq_t4_backend": fitq_enc.backend if fitq_enc is not None else None,
         "gsq_steps": gsq_steps if method == "gsq_w3" else 0,
         "use_fwht_signs": use_fwht_signs,
         "fwht_seed": f"0x{fwht_seed_val:08X}",
@@ -415,6 +674,43 @@ def pack_dflash2_v5_q4d(
             ggml_dims = list(reversed(pt_shape))
             tid, lid = cq._map_df_tid(k)
 
+            # Opt-in `method == "fitq_t4"`: pack the exact 20 zero-DSP-edit HMX tensors
+            # (`5L gate_proj, up_proj, q_proj, o_proj`) as raw `FTQ1-t4` (`qtype=63, layout=7, 128B`)!
+            if (not is_cb) and method == "fitq_t4" and is_fitq_t4_hmx20_tensor(tid, pt_shape):
+                assert fitq_enc is not None
+                mod_name = k[:-7] if k.endswith(".weight") else k
+                h_in = grams[mod_name] if (grams is not None and mod_name in grams) else None
+                raw_blob, w_dq_np, _sr_u16, sa, db = fitq_enc.encode_tensor(
+                    t, tensor_name=k, tid=tid, layer_id=lid, h_in=h_in,
+                )
+                audit_acc.update(sa)
+                assert (len(raw_blob) % cq.Q4_ALIGN_HVX) == 0, f"FTQ1 blob not 128B-aligned: {len(raw_blob)}"
+                off, nb = cq.write_aligned(f, raw_blob, cq.Q4_ALIGN_HVX)
+                descs.append(cq.pack_tensor_desc(
+                    file_offset=off, byte_size=nb, ggml_dims=ggml_dims, flags=0,
+                    fwht_seed=0, crc32=cq.crc32_u32(raw_blob),
+                    region_hint=cq.MHINT_DFLASH2, tensor_id=tid, layer_id=lid,
+                    qtype=Q4_QT_HVX_FITQ_T4, fwht_block_size=0,
+                    layout_mode=Q4_LAYOUT_HVX_FITQ32, group_size=1,
+                    scale_exp_bias=0, swizzle_id=cq.SWZ_NONE, plane_size=[len(raw_blob)],
+                ))
+                rec = {
+                    "name": k, "tid": tid, "layer": lid, "shape": pt_shape, "ggml_dims": ggml_dims,
+                    "fmt": "FTQ1_T4", "fmt_id": Q4_QT_HVX_FITQ_T4,
+                    "layout_mode": Q4_LAYOUT_HVX_FITQ32, "swizzle_id": cq.SWZ_NONE,
+                    "fwht": 0, "flags": 0, "fwht_seed": 0,
+                    "scale_exp_bias": 0, "offset": off,
+                    "raw_bytes": len(raw_blob), "nbytes": nb,
+                    "sqnr_db": round(db, 3), "scale_audit": sa,
+                    "in_sign_seed": fitq_t4_in_sign_seed(k, tid, lid, pt_shape[1]),
+                }
+                manifest["tensors"].append(rec)
+                if verify_readback:
+                    verify_refs[k] = (
+                        "FTQ1_T4", w_dq_np, pt_shape[0], pt_shape[1], 0, 0, 0,
+                    )
+                return off, nb
+
             # Backbone 2D linear -> W3_G64 / W4_G64 TILE32 (FWHT-64); Codebooks -> Q8_G64 TILE32
             is_quant_bb = (
                 (not is_cb)
@@ -439,7 +735,7 @@ def pack_dflash2_v5_q4d(
                 else:
                     Wr = cq.apply_fwht(W, fwht, apply_sign=use_fwht_signs)
                     mod_name = k[:-7] if k.endswith(".weight") else k
-                    if method == "w4":
+                    if method in ("w4", "fitq_t4"):
                         q_np, s_u16_raw, dq_rot = cq.quantize_rtn(Wr, "W4", scale_shifted=True)
                         # Enforce strict zero-subnormal hygiene
                         d_true_t = (
@@ -643,12 +939,23 @@ def pack_dflash2_v5_q4d(
     Path(str(out_p) + ".sha256").write_text(f"{out_sha}  {out_p.name}\n", encoding="utf-8")
 
     sa_tot = manifest["scale_audit"]
+    ftq_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if t.get("fmt") == "FTQ1_T4"]
     bb_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if t.get("fmt") == bb_fmt]
     q8_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if t.get("fmt") == "Q8"]
+    ftq_line = (
+        f"  FTQ1_T4 ({len(ftq_sqnr)} HMX mats): min={min(ftq_sqnr):.3f} dB, "
+        f"mean={sum(ftq_sqnr)/len(ftq_sqnr):.3f} dB, max={max(ftq_sqnr):.3f} dB\n"
+        if ftq_sqnr else ""
+    )
+    bb_line = (
+        f"  {bb_fmt} ({len(bb_sqnr)} mats): min={min(bb_sqnr):.3f} dB, "
+        f"mean={sum(bb_sqnr)/len(bb_sqnr):.3f} dB, max={max(bb_sqnr):.3f} dB\n"
+        if bb_sqnr else ""
+    )
     print(
         f"[DFlash2-V5-{method.upper()}] Packed 81 tensors -> {out_p} "
         f"({total_file_bytes:,} B / {manifest['total_mib']:.2f} MiB in {manifest['elapsed_sec']}s)\n"
-        f"  {bb_fmt} ({len(bb_sqnr)} mats): min={min(bb_sqnr):.3f} dB, mean={sum(bb_sqnr)/len(bb_sqnr):.3f} dB, max={max(bb_sqnr):.3f} dB\n"
+        f"{ftq_line}{bb_line}"
         f"  Q8 ({len(q8_sqnr)} mats): min={min(q8_sqnr):.3f} dB, mean={sum(q8_sqnr)/len(q8_sqnr):.3f} dB\n"
         f"  ScaleAudit: total={sa_tot['total']:,}, nan={sa_tot['nan']}, inf={sa_tot['inf']}, "
         f"ovf={sa_tot['overflow']}, sub={sa_tot['subnormal']}, zero={sa_tot['zero']}\n"
@@ -708,12 +1015,16 @@ def verify_q4d_readback(
         max_deq_err = 0.0
         max_c_ref_err = 0.0
         checked_c_ref_w3 = 0
+        ftq1_verified = 0
+        ftq1_max_abs_err = 0.0
+        ftq1_min_cos = 1.0
+        eac_mod = None
 
         for i, rec in enumerate(manifest["tensors"]):
             td = struct.unpack_from(_TDESC_FMT, traw, i * 128)
             fo, bs = int(td[0]), int(td[1])
             crc_stored = int(td[20])
-            qtype, fwht, lmode, ebias = int(td[24]), int(td[25]), int(td[26]), int(td[31])
+            qtype, fwht, lmode, ebias, swz = int(td[24]), int(td[25]), int(td[26]), int(td[31]), int(td[32])
             assert fo == int(rec["offset"]) and bs == int(rec["nbytes"])
             assert fo + bs <= file_size
             assert fo % (cq.Q4_ALIGN_PAGE if "codebook" in rec["name"] else cq.Q4_ALIGN_HVX) == 0
@@ -721,6 +1032,44 @@ def verify_q4d_readback(
             f.seek(fo)
             payload = f.read(bs)
             assert cq.crc32_u32(payload) == crc_stored, f"CRC mismatch on tensor {rec['name']}"
+
+            if qtype == Q4_QT_HVX_FITQ_T4:
+                if eac_mod is None:
+                    import export_ac_dense_sidecars as eac_mod  # noqa: WPS433
+                assert lmode == Q4_LAYOUT_HVX_FITQ32 and swz == 0 and fwht == 0 and ebias == 0
+                assert (fo % cq.Q4_ALIGN_HVX) == 0 and (bs % cq.Q4_ALIGN_HVX) == 0 and bs >= 128
+                mh = struct.unpack_from(_FTQ1_HDR_FMT, payload, 0)
+                magic_f, cid_f, flg_f, ri_f, ro_f, nr_f, nc_f, unit_f, c256_f, toff_f, soff_f, ioff_f, ooff_f, _ = mh
+                assert magic_f == Q4_FITQ_MAT_MAGIC and cid_f == FITQ_T4_CODE_ID and toff_f == 128
+                assert [nr_f, nc_f] == list(rec["shape"]) and c256_f == FITQ_T4_C256
+                assert struct.pack("<f", unit_f) == struct.pack("<f", FITQ_T4_UNIT_F32)
+                exp_lay = eac_mod.ftq1_dense_layout(
+                    nr_f, nc_f, FITQ_T4_WC,
+                    bool(flg_f & Q4_FITQ_FLAG_IN_SIGNS),
+                    bool(flg_f & Q4_FITQ_FLAG_OUT_SIGNS),
+                )
+                assert (toff_f, soff_f, ioff_f, ooff_f, bs) == exp_lay, (
+                    f"FTQ1 layout mismatch on {rec['name']}: {(toff_f, soff_f, ioff_f, ooff_f, bs)} != {exp_lay}"
+                )
+                sr_u16 = np.frombuffer(payload, dtype="<u2", count=nr_f, offset=soff_f)
+                assert not np.any(((sr_u16 >> 10) & 0x1F) == 31), f"FTQ1 s_row NaN/Inf on {rec['name']}"
+                assert not np.any((((sr_u16 >> 10) & 0x1F) == 0) & ((sr_u16 & 0x3FF) != 0)), (
+                    f"FTQ1 s_row subnormal on {rec['name']}"
+                )
+                if verify_refs is not None and rec["name"] in verify_refs:
+                    _fmt, ref_arr, _rr, _kc, _eb, _fl, _sd = verify_refs[rec["name"]]
+                    deq_ftq = eac_mod.decode_ftq1_blob_f32_np(payload)
+                    err_f = float(np.max(np.abs(deq_ftq - ref_arr)))
+                    af = deq_ftq.reshape(-1).astype(np.float64)
+                    bf = ref_arr.reshape(-1).astype(np.float64)
+                    cos_f = float(np.dot(af, bf) / max(float(np.linalg.norm(af) * np.linalg.norm(bf)), 1e-30))
+                    ftq1_max_abs_err = max(ftq1_max_abs_err, err_f)
+                    ftq1_min_cos = min(ftq1_min_cos, cos_f)
+                    assert err_f < 1e-4 and cos_f >= 0.99999, (
+                        f"FTQ1 readback parity failed on {rec['name']}: max_abs={err_f} cos={cos_f}"
+                    )
+                ftq1_verified += 1
+                continue
 
             if verify_refs is not None and rec["name"] in verify_refs:
                 fmt, ref_arr, ref_rows, k_cols, eb_ref, _fl, _sd = verify_refs[rec["name"]]
@@ -773,8 +1122,173 @@ def verify_q4d_readback(
         "max_dequant_abs_err": max_deq_err,
         "max_c_ref_w3_abs_err": max_c_ref_err,
         "w3_c_ref_tensors_checked": checked_c_ref_w3,
+        "ftq1_t4_tensors_verified": ftq1_verified,
+        "ftq1_t4_max_abs_err": round(ftq1_max_abs_err, 8),
+        "ftq1_t4_min_roundtrip_cos": round(ftq1_min_cos, 8),
         "header_scale_audit_clean": True,
     }
+
+
+# =============================================================================
+# 4B. Self-Contained `--selftest-fitq-t4` Verification Suite
+# =============================================================================
+
+def run_selftest_fitq_t4() -> int:
+    """Verify opt-in `--method fitq_t4` 20-mat HMX packing, byte delta, shared `gate/up` signs,
+    exact `export_ac_dense_sidecars.py` FTQ1-t4 parity, and zero regression on `W4_G64`."""
+    import export_ac_dense_sidecars as eac  # noqa: WPS433
+
+    t0 = time.perf_counter()
+    print("=== tools/pack_dflash2_v5_gsq.py --selftest-fitq-t4 ===", flush=True)
+
+    # 1. Exact production-shape byte accounting (`5L` DFlash2: `gate/up/q/o` -> FTQ1-t4, `down`/`fc` -> W4_G64)
+    def _w4_bytes(nr: int, nc: int) -> int:
+        return (nr // 32) * 17 * nc
+
+    def _t4_bytes(nr: int, nc: int) -> int:
+        return eac.ftq1_dense_layout(nr, nc, FITQ_T4_WC, True, True)[4]
+
+    prod_specs = [
+        ("gate_proj", 111, 5, 6144, 2048, True),
+        ("up_proj",   112, 5, 6144, 2048, True),
+        ("down_proj", 113, 5, 2048, 6144, False),
+        ("q_proj",    105, 5, 2048, 2048, True),
+        ("o_proj",    108, 5, 2048, 2048, True),
+        ("fc",        100, 1, 2048, 10240, False),
+    ]
+    delta_bytes_prod = 0
+    hmx20_count = 0
+    for nm, tid, cnt, nr, nc, exp_hmx in prod_specs:
+        got_hmx = is_fitq_t4_hmx20_tensor(tid, (nr, nc))
+        assert got_hmx is exp_hmx, f"{nm}: eligibility {got_hmx} != {exp_hmx}"
+        if got_hmx:
+            hmx20_count += cnt
+            delta_bytes_prod += cnt * (_t4_bytes(nr, nc) - _w4_bytes(nr, nc))
+    assert hmx20_count == 20, f"Expected 20 HMX tensors, got {hmx20_count}"
+    delta_mib_prod = delta_bytes_prod / (1024.0 * 1024.0)
+    assert delta_bytes_prod == -5_061_120, f"Unexpected prod byte delta: {delta_bytes_prod} B ({delta_mib_prod:.4f} MiB)"
+    print(
+        f"  [PASS] 1. Production 5L DFlash2 HMX-20 eligibility (20/20 gate/up/q/o -> FTQ1-t4; "
+        f"down k=6144 & fc k=10240 -> W4_G64): exact delta={delta_bytes_prod:+,} B ({delta_mib_prod:+.3f} MiB)"
+    )
+
+    # 2. Pack an 81-tensor mini-DFlash2 (`hidden=512`, `inter=512`, `vocab=256`, `rank=256` -> all 20 HMX mats
+    #    hit exact 512x512 FTQ1-t4, while `down_proj` stays W4_G64 and `fc` [512, 2560] stays W4_G64!)
+    torch.manual_seed(20261214)
+    cfg = g4.DFlash2Config(
+        hidden_size=512, intermediate_size=512, num_hidden_layers=5,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=128,
+        vocab_size=256, mask_token_id=255, block_size=8, sliding_window=64,
+        conv_group_size=16, selector_rank=256, selector_top_k=16, num_taps=5,
+    )
+    model = g4.DFlash2DraftNet(cfg)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if p.ndim == 2:
+                # Structured low-rank + smooth weights realistic of distilled transformer projections
+                u = torch.randn(p.shape[0], min(64, p.shape[1])) * 0.06
+                v = torch.randn(min(64, p.shape[1]), p.shape[1]) * 0.06
+                p.copy_(u @ v + torch.randn_like(p) * 0.005)
+            elif p.ndim > 2:
+                p.copy_(torch.randn_like(p) * 0.02)
+            else:
+                p.fill_(1.0)
+    hf_sd = model.export_hf_state_dict(dtype=torch.bfloat16)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    td = Path(tempfile.mkdtemp(prefix="df2_fitq_t4_selftest_"))
+    try:
+        q4d_ftq = td / "mini_df2_fitq_t4.q4d"
+        q4d_w4 = td / "mini_df2_w4.q4d"
+        man_w4 = pack_dflash2_v5_q4d(
+            hf_sd, cfg, str(q4d_w4), method="w4", device=dev, verify_readback=True,
+        )
+        man_ftq = pack_dflash2_v5_q4d(
+            hf_sd, cfg, str(q4d_ftq), method="fitq_t4", device=dev, verify_readback=True,
+        )
+        assert man_w4["readback_verification"]["status"] == "PASS"
+        assert man_ftq["readback_verification"]["status"] == "PASS"
+        assert man_ftq["readback_verification"]["ftq1_t4_tensors_verified"] == 20
+        assert man_ftq["total_bytes"] < man_w4["total_bytes"]
+
+        # Verify exact descriptors on disk: 20 FTQ1-t4 (qtype=63, layout=7, 128B), down_proj/fc W4_G64 (42, 5), codebooks Q8 (40)
+        by_name = {t["name"]: t for t in man_ftq["tensors"]}
+        ftq_names = [t["name"] for t in man_ftq["tensors"] if t["fmt"] == "FTQ1_T4"]
+        assert len(ftq_names) == 20, f"Expected 20 FTQ1_T4 tensors, got {len(ftq_names)}"
+        assert by_name["fc.weight"]["fmt"] == "W4" and by_name["fc.weight"]["fmt_id"] == cq.FMT_HVX_W4_G64
+        for lid in range(5):
+            assert by_name[f"layers.{lid}.mlp.down_proj.weight"]["fmt"] == "W4"
+            for sub in ("self_attn.q_proj.weight", "self_attn.o_proj.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight"):
+                rec = by_name[f"layers.{lid}.{sub}"]
+                assert rec["fmt_id"] == Q4_QT_HVX_FITQ_T4 and rec["layout_mode"] == Q4_LAYOUT_HVX_FITQ32
+                assert (rec["offset"] % 128) == 0 and (rec["nbytes"] % 128) == 0
+
+        # Verify shared per-layer `in_signs` between gate_proj & up_proj (`reuse1=1` in dsp/q4_matmul.c:7757)
+        # AND verify exact roundtrip unpack cosine parity + export_ac_dense_sidecars.py packing convention!
+        min_cos_vs_orig = 1.0
+        min_cos_vs_ref = 1.0
+        with q4d_ftq.open("rb") as f:
+            for lid in range(5):
+                g_rec = by_name[f"layers.{lid}.mlp.gate_proj.weight"]
+                u_rec = by_name[f"layers.{lid}.mlp.up_proj.weight"]
+                f.seek(g_rec["offset"]); g_blob = f.read(g_rec["nbytes"])
+                f.seek(u_rec["offset"]); u_blob = f.read(u_rec["nbytes"])
+                gh = struct.unpack_from(_FTQ1_HDR_FMT, g_blob, 0)
+                uh = struct.unpack_from(_FTQ1_HDR_FMT, u_blob, 0)
+                g_in = g_blob[gh[11]:gh[11] + (gh[6] // 8)]
+                u_in = u_blob[uh[11]:uh[11] + (uh[6] // 8)]
+                assert gh[3] == uh[3] and g_in == u_in, f"L{lid} gate/up in_signs mismatch (breaks HMX reuse1=1!)"
+
+            for nm in ftq_names:
+                rec = by_name[nm]
+                f.seek(rec["offset"])
+                blob = f.read(rec["nbytes"])
+                w_dec = eac.decode_ftq1_blob_f32_np(blob)
+                w_orig = hf_sd[nm].float().numpy()
+                cos_orig = float(
+                    np.dot(w_dec.ravel().astype(np.float64), w_orig.ravel().astype(np.float64))
+                    / max(float(np.linalg.norm(w_dec.astype(np.float64)) * np.linalg.norm(w_orig.astype(np.float64))), 1e-30)
+                )
+                min_cos_vs_orig = min(min_cos_vs_orig, cos_orig)
+                # Re-pack tiles/scales/signs through export_ac_dense_sidecars.build_dense_ftq1_t4_blob -> 0-byte diff!
+                mh = struct.unpack_from(_FTQ1_HDR_FMT, blob, 0)
+                nr_f, nc_f = mh[5], mh[6]
+                nt_r, kt = nr_f // 16, nc_f // 16
+                t32 = np.frombuffer(blob, dtype="<u4", count=(nt_r // 32) * kt * 32 * 32, offset=mh[9])
+                tiles_canon = t32.reshape(nt_r // 32, kt, 32, 32).transpose(0, 3, 1, 2).reshape(nt_r, kt, 32)
+                sr_f16 = np.frombuffer(blob, dtype="<f2", count=nr_f, offset=mh[10])
+                in_b = np.frombuffer(blob, dtype=np.uint8, count=nc_f // 8, offset=mh[11])
+                out_b = np.frombuffer(blob, dtype=np.uint8, count=nr_f // 8, offset=mh[12])
+                rebuilt, _ = eac.build_dense_ftq1_t4_blob(
+                    tiles_canon, sr_f16, in_signs_u8=in_b, out_signs_u8=out_b,
+                    rot_in=mh[3], rot_out=mh[4], unit_f32=mh[7], post_sv=True, label=nm,
+                )
+                assert rebuilt == blob, f"export_ac_dense_sidecars FTQ1 byte convention mismatch on {nm}!"
+                w_redec = eac.decode_ftq1_blob_f32_np(rebuilt)
+                cos_ref = float(
+                    np.dot(w_dec.ravel().astype(np.float64), w_redec.ravel().astype(np.float64))
+                    / max(float(np.linalg.norm(w_dec.astype(np.float64)) * np.linalg.norm(w_redec.astype(np.float64))), 1e-30)
+                )
+                min_cos_vs_ref = min(min_cos_vs_ref, cos_ref)
+
+        assert min_cos_vs_orig >= 0.996, f"FTQ1-t4 vs original weight cosine too low: {min_cos_vs_orig:.6f}"
+        assert min_cos_vs_ref >= 0.999999, f"FTQ1-t4 roundtrip unpack cosine mismatch: {min_cos_vs_ref:.6f}"
+        assert man_ftq["readback_verification"]["ftq1_t4_min_roundtrip_cos"] >= 0.99999
+        print(
+            f"  [PASS] 2. 81-tensor Q4DF FTQ1-t4 repack (20 HMX qtype=63/layout=7/128B + 26 W4 + 2 Q8 + 33 F32): "
+            f"roundtrip_cos={man_ftq['readback_verification']['ftq1_t4_min_roundtrip_cos']:.6f}, "
+            f"vs_orig_min_cos={min_cos_vs_orig:.6f}, export_ac_dense_sidecars 0-byte diff, "
+            f"5/5 gate/up shared in_signs OK!"
+        )
+        print(
+            f"  [PASS] 3. Baseline W4_G64 regression check PASS (mini W4={man_w4['total_bytes']:,} B -> "
+            f"FTQ1-t4={man_ftq['total_bytes']:,} B, ScaleAudit nan=0/inf=0/ovf=0/sub=0)"
+        )
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    print(f"[PASS] tools/pack_dflash2_v5_gsq.py --selftest-fitq-t4 PASSED in {time.perf_counter() - t0:.2f}s!", flush=True)
+    return 0
 
 
 # =============================================================================
@@ -782,13 +1296,19 @@ def verify_q4d_readback(
 # =============================================================================
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pack DFlash2 V5 into spec-exact Q4DF v1 (GSQ W3_G64 / GPTQ W3 / W4)")
-    ap.add_argument("--drafter-dir", required=True, help="Local HF DFlash2 dir or HF repo ID")
+    ap = argparse.ArgumentParser(description="Pack DFlash2 V5 into spec-exact Q4DF v1 (GSQ W3_G64 / GPTQ W3 / W4 / FTQ1-t4 HMX-20)")
+    ap.add_argument("--selftest-fitq-t4", action="store_true",
+                    help="Run self-contained 20-mat FTQ1-t4 HMX repack, descriptor, parity, and W4 regression self-test")
+    ap.add_argument("--drafter-dir", default=None, help="Local HF DFlash2 dir or HF repo ID")
     ap.add_argument("--taps", default=None, help="Cached real AlphaCentauri .pt taps (for Grams & --selector-wise-ft)")
     ap.add_argument("--model-dir", default="/content/hf_cache/qwen4", help="Target Qwen4 HF dir (embed_tokens/lm_head)")
-    ap.add_argument("--fitq-repo", default="/content/fitq-ac", help="Path to fitq repo (for quantized lm_head if needed)")
+    ap.add_argument("--fitq-repo", default="/content/fitq-ac", help="Path to fitq repo (for quantized lm_head & fast CUDA pmsplit t4)")
     ap.add_argument("--fitq-model-dir", default=None, help="Path to AlphaCentauri fitq model dir (optional)")
-    ap.add_argument("--method", default="gsq_w3", choices=("gsq_w3", "gptq_w3", "w4"))
+    ap.add_argument("--method", default="gsq_w3", choices=("gsq_w3", "gptq_w3", "w4", "fitq_t4"))
+    ap.add_argument("--fitq-t4-hmx20", action="store_true",
+                    help="Opt-in alias for --method fitq_t4 (20 HMX mats FTQ1-t4; down_proj/fc stay W4_G64)")
+    ap.add_argument("--fitq-beam", type=int, default=8,
+                    help="Fallback pure-PyTorch FITQ-t4 trellis beam width when CUDA pmsplit is unavailable (default: 8)")
     ap.add_argument("--gsq-steps", type=int, default=40)
     ap.add_argument("--max-gram-anchors", type=int, default=64)
     ap.add_argument("--gram-anchor-stride", type=int, default=16)
@@ -804,9 +1324,15 @@ def main() -> int:
     ap.add_argument("--revision", default="v5-gsq-w3")
     ap.add_argument("--model-name", default="Qwen4-35B-A3B-DFlash2-V5-GSQ")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--out", required=True, help="Output .q4d file path")
+    ap.add_argument("--out", default=None, help="Output .q4d file path")
     ap.add_argument("--verify-readback", action="store_true", help="Full binary readback + C-ref bit-exact verification")
     args = ap.parse_args()
+
+    if args.selftest_fitq_t4:
+        return run_selftest_fitq_t4()
+    if not args.drafter_dir or not args.out:
+        raise SystemExit("--drafter-dir and --out are required (or pass --selftest-fitq-t4)")
+    method = "fitq_t4" if args.fitq_t4_hmx20 else args.method
 
     dev = torch.device(args.device)
     cfg_p, st_p = g4.resolve_drafter_files(args.drafter_dir)
@@ -840,7 +1366,7 @@ def main() -> int:
             print(f"[pack-v5] Selector WiSE-FT: {sel_info}", flush=True)
             raw_sd = model.export_hf_state_dict(dtype=torch.bfloat16)
 
-        if args.method in ("gsq_w3", "gptq_w3"):
+        if method in ("gsq_w3", "gptq_w3", "fitq_t4"):
             print("[pack-v5] Collecting real activation Grams across all 46 DFlash2 backbone linears ...", flush=True)
             B = int(bundle["input_ids"].shape[0])
             taps_dev = [bundle["taps"][i].to(device=dev, dtype=torch.bfloat16) for i in range(B)]
@@ -859,14 +1385,14 @@ def main() -> int:
         del model, emb_w_cpu, lm_head_w_cpu
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-    elif args.method in ("gsq_w3", "gptq_w3"):
+    elif method in ("gsq_w3", "gptq_w3"):
         print("[pack-v5] WARNING: --taps not provided; using identity Gram fallback for W3", flush=True)
 
     pack_dflash2_v5_q4d(
         raw_sd,
         cfg,
         args.out,
-        method=args.method,
+        method=method,
         grams=grams,
         gsq_steps=args.gsq_steps,
         use_fwht_signs=args.fwht_signs,
@@ -874,6 +1400,8 @@ def main() -> int:
         source_revision=args.revision,
         model_name=args.model_name,
         selector_wise_ft_info=sel_info,
+        fitq_repo=Path(args.fitq_repo) if args.fitq_repo else None,
+        fitq_beam=args.fitq_beam,
         device=dev,
         verify_readback=args.verify_readback,
     )

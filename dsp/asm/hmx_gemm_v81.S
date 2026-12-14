@@ -199,6 +199,155 @@ q4_hmx_gemm_32xK_hf_nop_v81:
 
 
 /* ---------------------------------------------------------------------------
+ * void q4_hmx_gemm_grid_hf_v81(row_tiles, col_tiles, out_tiles, scales_1,
+ *                              dims_pack, out_pack);
+ *   Pure Deep-HMX FP16 [nr x nc] tile-grid GEMM (each tile [32x32] = 2048 B in VTCM).
+ *   r0 = row_tiles (VTCM, 2KB aligned): [nr][nd] crotons (stride = nd * 2048 B)
+ *   r1 = col_tiles (VTCM, 2KB aligned): [nc][nd] crotons (stride = nd * 2048 B)
+ *   r2 = out_tiles (VTCM, 2KB aligned): tile (r,c) at out_tiles + (r*rs + c*cs)*2048 B
+ *   r3 = scales_1  (VTCM, 256B aligned): vtcm->hmx_bias_id (32 x 0x00003C00 + 32 x 0)
+ *   r4 = dims_pack: (nr & 0xFF) | ((nc & 0xFF) << 8) | ((nd & 0xFF) << 16)
+ *   r5 = out_pack:  (rs & 0xFF) | ((cs & 0xFF) << 8) | ((use_nop & 1) << 16)
+ *   Executes Qualcomm v73+/v81 mandatory sequence (NG-ISA-04) on EVERY tile:
+ *     mxclracc.hf -> activation.hf:deep + weight.hf -> bias=mxmem2 -> cvt.hf=acc(#2)
+ *     -> mxmem=cvt -> pointer-update packet (0 back-to-back HMX hazards, 0 HVX, r0..r15 only!).
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hmx_gemm_grid_hf_v81
+    .type  q4_hmx_gemm_grid_hf_v81, @function
+q4_hmx_gemm_grid_hf_v81:
+{
+    r6  = and(r4, #0xFF)             /* nr */
+    r15 = extractu(r4, #8, #8)       /* nc */
+    r10 = extractu(r4, #8, #16)      /* nd */
+}
+{
+    p0  = cmp.gtu(r6, #0)
+    p1  = cmp.gtu(r15, #0)
+    p2  = cmp.gtu(r10, #0)
+    r13 = and(r5, #0xFF)             /* out_rs_tiles */
+}
+{
+    p0  = and(p0, p1)
+    r14 = extractu(r5, #8, #8)       /* out_cs_tiles */
+}
+{
+    p0  = and(p0, p2)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    p3  = tstbit(r5, #16)            /* use_nop */
+    r10 = asl(r10, #11)              /* dot_bytes = nd * 2048 */
+}
+{
+    r13 = asl(r13, #11)              /* out_rs_bytes */
+    r14 = asl(r14, #11)              /* out_cs_bytes */
+}
+{
+    r8  = or(r10, #0x7C)             /* act_ctrl = (nd << 11) | 0x7C */
+    r9  = add(r10, #-1)              /* wgt_ctrl = (nd << 11) - 1 */
+    r4  = #2                         /* cvt_ctrl = 2 (signed linear + clear acc) */
+    r5  = #0                         /* out_ctrl = 0 */
+}
+{
+    if (p3) jump:nt .Lhmx_grid_nop
+}
+{
+    loop1(.Lhmx_grid_outer, r6)
+}
+    .falign
+.Lhmx_grid_outer:
+{
+    r11 = r1
+    r12 = r2
+    loop0(.Lhmx_grid_inner, r15)
+}
+    .falign
+.Lhmx_grid_inner:
+{
+    mxclracc.hf
+}
+{
+    activation.hf = mxmem(r0, r8):deep
+    weight.hf     = mxmem(r11, r9)
+}
+{
+    bias = mxmem2(r3)
+}
+{
+    cvt.hf = acc(r4)
+}
+{
+    mxmem(r12, r5) = cvt
+}
+{
+    r11 = add(r11, r10)
+    r12 = add(r12, r14)
+}:endloop0
+{
+    r0 = add(r0, r10)
+    r2 = add(r2, r13)
+}:endloop1
+{
+    jumpr r31
+}
+    .falign
+.Lhmx_grid_nop:
+{
+    loop1(.Lhmx_grid_nop_outer, r6)
+}
+    .falign
+.Lhmx_grid_nop_outer:
+{
+    r11 = r1
+    r12 = r2
+    loop0(.Lhmx_grid_nop_inner, r15)
+}
+    .falign
+.Lhmx_grid_nop_inner:
+{
+    mxclracc.hf
+}
+{
+    nop
+}
+{
+    activation.hf = mxmem(r0, r8):deep
+    weight.hf     = mxmem(r11, r9)
+}
+{
+    nop
+}
+{
+    bias = mxmem2(r3)
+}
+{
+    nop
+}
+{
+    cvt.hf = acc(r4)
+}
+{
+    nop
+}
+{
+    mxmem(r12, r5) = cvt
+}
+{
+    r11 = add(r11, r10)
+    r12 = add(r12, r14)
+}:endloop0
+{
+    r0 = add(r0, r10)
+    r2 = add(r2, r13)
+}:endloop1
+{
+    jumpr r31
+}
+    .size q4_hmx_gemm_grid_hf_v81, .-q4_hmx_gemm_grid_hf_v81
+
+
+/* ---------------------------------------------------------------------------
  * void q4_hmx_pack_row_32xK_hf_v81(const uint16_t *src_rowmajor, void *dst_vtcm, uint32_t k_dim);
  *   Packs [32 x K] FP16 (K mult 64) into K/32 sequential 2KB HMX crotons.
  * --------------------------------------------------------------------------- */

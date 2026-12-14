@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * test_host_unit.c - Comprehensive C11 unit test suite for q4-npu host runtime
  *
  * Tests canonical include/q4_format.h & include/q4_ipc.h ABI end-to-end:
@@ -561,13 +563,14 @@ static void test_expert_cache(void) {
     CHECK(mb.host_ack_seq == 1ULL && mb.host_ready_bitmap[0] == 0x7ULL && mb.host_err_count == 0,
           "mailbox host_ready_bitmap=0x7 & host_ack_seq=1");
     CHECK(mb.entries[0].slot_dsp_vaddr >= 0xCFE00000ULL &&
-          mb.entries[0].assigned_slot < 8 &&
-          sh_lookup[2u * n_exp + 2u] == mb.entries[0].assigned_slot &&
-          sh_slots[mb.entries[0].assigned_slot].ref_count == 1u,
-          "mailbox fills slot_dsp_vaddr, mirrors lookup, & pins DSP ref_count=1");
-    for (uint32_t i = 0; i < 3; i++) {
-        __atomic_fetch_sub(&sh_slots[mb.entries[i].assigned_slot].ref_count, 1u, __ATOMIC_RELEASE);
-    }
+          mb.entries[0].assigned_slot == Q4_SLOT_INVALID &&
+          sh_lookup[2u * n_exp + 2u] == Q4_SLOT_INVALID,
+          "mailbox fills slot_dsp_vaddr w/ assigned_slot=INVALID & defers sh_slots/sh_lookup (NG-ISA-10 #850)");
+    q4_ecache_release_dma40_pins(ec);
+    CHECK(sh_lookup[2u * n_exp + 2u] < 8u &&
+          sh_slots[sh_lookup[2u * n_exp + 2u]].state == Q4_SLOT_READY &&
+          sh_slots[sh_lookup[2u * n_exp + 2u]].ref_count == 0u,
+          "quiescent release_dma40_pins publishes sh_slots READY & mirrors sh_lookup");
 
     /* Canonical Q4PR save/load preloading BOTH Tier-1 (8) AND Tier-2 (>0)! */
     CHECK(q4_ecache_save_profile(ec, pp) == 0, "save canonical Q4PR profile");
@@ -2161,8 +2164,8 @@ static void test_stage4_upgrades(void) {
     {
         const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
         uint64_t b_sweep = q4_compute_safe_ram_budget(0, 16 * GiB, (uint64_t)(11.5 * (double)GiB));
-        CHECK(b_sweep > (uint64_t)(9.0 * (double)GiB) && b_sweep <= (uint64_t)(10.0 * (double)GiB),
-              "s4 MemAvailable-aware budget unlocks >9.0 GiB after Android [T2] sweep");
+        CHECK(b_sweep > (uint64_t)(9.6 * (double)GiB) && b_sweep <= (uint64_t)(10.5 * (double)GiB),
+              "s4/#864 MemAvailable-aware budget unlocks >9.6 GiB (1280 MiB reserve) after Android [T2] sweep");
         q4_engine_config_t ec; q4_engine_config_default(&ec);
         CHECK(ec.fastrpc_qos_mode == Q4_FASTRPC_QOS_POLL &&
               ec.fastrpc_qos_us == Q4_FASTRPC_QOS_DEF_US &&
@@ -2392,11 +2395,11 @@ static void test_v3_multipliers(void) {
         uint64_t b11 = q4_compute_safe_ram_budget(0, 16 * GiB, (uint64_t)(11.16 * (double)GiB));
         uint64_t b12 = q4_compute_safe_ram_budget(0, 16 * GiB, (uint64_t)(12.50 * (double)GiB));
         CHECK(b9 >= (uint64_t)(7.0 * (double)GiB) && b9 <= (uint64_t)(7.8 * (double)GiB),
-              "#204 9.03 GiB avail keeps safe [7.0, 7.8] GiB budget");
-        CHECK(b11 > (uint64_t)(9.2 * (double)GiB) && ((uint64_t)(11.16 * (double)GiB) - b11) >= 1920ULL * MiB,
-              "#204 11.16 GiB post-trim unlocks >9.2 GiB w/ >=1920 MiB reserve");
-        CHECK(b12 == (uint64_t)(12.50 * (double)GiB) - 2048ULL * MiB,
-              "#204 >=12 GiB avail enforces exact 2.0 GiB MemAvailable guard");
+              "#204 9.03 GiB avail keeps safe [7.0, 7.8] GiB budget (1920 MiB reserve)");
+        CHECK(b11 == (uint64_t)(11.16 * (double)GiB) - 1280ULL * MiB,
+              "#204/#864 11.16 GiB post-trim on 16GB uses 1280 MiB safe reserve (+640 MiB Tier-2)");
+        CHECK(b12 == (uint64_t)(12.50 * (double)GiB) - 1280ULL * MiB,
+              "#204/#864 12.50 GiB avail on 16GB uses 1280 MiB safe reserve (<= cap16)");
     }
 
     /* 2. Q4_LIVE_MAX_BATCH_K=128 w/ default prefill_chunk=32 (Wave-11A-2) */
@@ -4793,9 +4796,11 @@ static void test_v43_wave3(void) {
                 if (memcmp(got_raw + r * 128u, page + (size_t)sl * 128u, 128u) != 0) raw_exact = false;
             }
             q4_engram_stats_t st0; q4_engram_get_stats(ctx, &st0);
+            /* #843/#841: p4k_groups page-dedup activates at n_rows >= 64 (K>=4), coalescing
+             * 93 sequential rows across 3 pages into exact 3x4096B IOPS (90 page reads saved)! */
             CHECK(max_abs == 0.0f && raw_exact &&
-                  st0.ufs_bytes_read == 93ULL * 4096ULL,
-                  "#379 Q4E2 I8 93-row decode 0-ULP (max_abs==0.0) & exact 1-IOPS 4096B/row (0% straddle)");
+                  st0.ufs_bytes_read == 3ULL * 4096ULL && st0.page_dedup_saved == 90ULL,
+                  "#379/#843 Q4E2 I8 93-row decode 0-ULP (max_abs==0.0) & exact 3-page p4k_groups dedup (0% straddle)");
 
             /* Async PLE prefetch on Q4E2 */
             int32_t hist[4] = { 42, 1337, 9001, 7 };
@@ -11619,7 +11624,7 @@ static void test_wave13b_two_pass_prefill(void) {
         q4_engine_config_t dcfg;
         q4_engine_config_default(&dcfg);
         q4_prefill_mode_t pm = Q4_PREFILL_CHUNKED;
-        CHECK(dcfg.prefill_mode == Q4_PREFILL_CHUNKED && dcfg.k_super == 512u &&
+        CHECK(dcfg.prefill_mode == Q4_PREFILL_CHUNKED && dcfg.k_super == 0u && dcfg.gdn_hmx_pp &&
               strcmp(q4_prefill_mode_to_str(Q4_PREFILL_CHUNKED), "chunked") == 0 &&
               strcmp(q4_prefill_mode_to_str(Q4_PREFILL_TWO_PASS), "two-pass") == 0 &&
               q4_prefill_mode_from_str("chunked", &pm) && pm == Q4_PREFILL_CHUNKED &&
@@ -11628,10 +11633,11 @@ static void test_wave13b_two_pass_prefill(void) {
               !q4_prefill_mode_from_str("invalid", &pm),
               "#696 Wave-13B prefill_mode default=chunked & string parsers OK");
         CHECK(q4_k_super_is_valid(512u) && q4_k_super_is_valid(1024u) &&
+              q4_k_super_is_valid(2048u) &&
               !q4_k_super_is_valid(0u) && !q4_k_super_is_valid(128u) &&
               !q4_k_super_is_valid(256u) && !q4_k_super_is_valid(768u) &&
-              !q4_k_super_is_valid(2048u),
-              "#696 Wave-13B k_super validator accepts strictly {512, 1024}");
+              !q4_k_super_is_valid(4096u),
+              "#696/#864 Wave-13B/Phase-2 k_super validator accepts strictly {512, 1024, 2048}");
     }
 
     /* 2. Rule #2 buffer sizing (<= 24.5 MiB @ 512, <= 48.5 MiB @ 1024) & 4-stream mHC R_all alignment */
@@ -13039,17 +13045,18 @@ static void test_wave14c1_and_wave15b(void) {
               q4_parse_k_super_env("", 512u) == 512u &&
               q4_parse_k_super_env("-512", 512u) == 512u &&
               q4_parse_k_super_env("256", 512u) == 512u &&
-              q4_parse_k_super_env("2048", 512u) == 512u &&
+              q4_parse_k_super_env("4096", 512u) == 512u &&
               q4_parse_k_super_env("1024x", 512u) == 512u &&
               q4_parse_k_super_env("512", 1024u) == 512u &&
-              q4_parse_k_super_env("1024", 512u) == 1024u,
-              "#722 q4_parse_k_super_env accepts only {512, 1024} w/ safe fallback");
+              q4_parse_k_super_env("1024", 512u) == 1024u &&
+              q4_parse_k_super_env("2048", 512u) == 2048u,
+              "#722/#864 q4_parse_k_super_env accepts only {512, 1024, 2048} w/ safe fallback");
 
         q4_prefill_mode_t pm = Q4_PREFILL_CHUNKED;
-        uint32_t ks = 0u, gsh = 0u;
+        uint32_t ks = 999u, gsh = 0u;
         q4_resolve_jni_prefill_env(NULL, NULL, NULL, 55u, &pm, &ks, &gsh);
-        CHECK(pm == Q4_PREFILL_CHUNKED && ks == 512u && gsh == 55u,
-              "#722 q4_resolve_jni_prefill_env preserves default chunked + K=512 + gpu_share=55%%");
+        CHECK(pm == Q4_PREFILL_CHUNKED && ks == 0u && gsh == 55u,
+              "#722/#900 q4_resolve_jni_prefill_env preserves default chunked + K=auto(0) + gpu_share=55%%");
 
         q4_resolve_jni_prefill_env("two-pass", "1024", "55", 55u, &pm, &ks, &gsh);
         CHECK(pm == Q4_PREFILL_TWO_PASS && ks == 1024u && gsh == 0u,
@@ -13840,7 +13847,8 @@ static void test_wave13c_dense_batched_two_pass(void) {
               dense_unsup && sim.dense_pre_attempts == 1u &&
               cnt_pre == 0ULL && cnt_post == 0ULL && st.two_pass_dense_layers == 0ULL &&
               sim.pass_a_dense_cmds == 0u && sim.base.pass_a_cmds > 0u &&
-              sim.base.pass_b_cmds == 8u && sim.base.epi_cmds == 8u &&
+              sim.base.pass_b_cmds == 7u && sim.base.epi_cmds == 7u &&
+              st.two_pass_l39_skipped_supers == 1ULL && st.two_pass_l39_last_tok_only == 1ULL &&
               memcmp(logits_ref, logits_fb13b, sizeof(logits_ref)) == 0 &&
               memcmp(m_ref.gdn_state, sim.base.model.gdn_state, sizeof(m_ref.gdn_state)) == 0,
               "[UNIT-32B] OP=25 Q4_ERR_BAD_OPCODE latches & falls back cleanly to Wave-13B (16->17->18) w/ 0-ULP parity");
@@ -14380,12 +14388,14 @@ static void test_live_sm8850_bench_fixes(void) {
             memset(&st1, 0, sizeof(st1));
             bool fb1 = true;
             int rc1 = q4_two_pass_execute_via_cmds(&arena, &tr1, 4096u, 2u, 128u, NULL, &st1, &fb1);
-            /* Supers 0,1,2 ([0..1535] <= 2032) skip taps (3*2=6); Supers 3..7 capture taps (5*2=10) */
+            /* Supers 0,1,2 ([0..1535] <= 2032) skip taps (3*2=6 OP=25; #877 skips L1 OP=18 -> 3);
+             * Supers 3..7 capture taps (5*2=10 OP=25; #877 skips L1 OP=18 on 3..6 -> 6)! */
             CHECK(rc1 == 0 && !fb1 && a1.va_and_flags_ok &&
                   a1.dense_pre_no_taps == 6u && a1.dense_pre_with_taps == 10u &&
-                  a1.epi_no_taps == 6u && a1.epi_with_taps == 10u &&
+                  a1.epi_no_taps == 3u && a1.epi_with_taps == 6u &&
                   a1.pass_a_13b_with_taps == 0u &&
                   a1.total_ingested_toks == Q4_DF_RING_SIZE &&
+                  st1.two_pass_l39_skipped_supers == 7ULL && st1.two_pass_l39_last_tok_only == 1ULL &&
                   st1.two_pass_super_chunks == 8ULL && st1.two_pass_dense_layers == 16ULL,
                   "#743 Wave-13C DFlash2 taps: skips early supers [0..2], captures trailing 2064 toks w/ TAPS_DSP_LOCAL");
 
@@ -14414,12 +14424,13 @@ static void test_live_sm8850_bench_fixes(void) {
             memset(&st2, 0, sizeof(st2));
             bool fb2 = true;
             int rc2 = q4_two_pass_execute_via_cmds(&arena, &tr2, 4096u, 2u, 128u, NULL, &st2, &fb2);
-            /* Early 3 supers -> 6 OP=25; Trailing 5 supers -> 5*2*4 = 40 Wave-13B OP=16 sub-chunks w/ dense_io alias! */
+            /* Early 3 supers -> 6 OP=25 (3 epi w/ #877 L1 skip); Trailing 5 supers -> 40 Wave-13B OP=16 (6 epi)! */
             CHECK(rc2 == 0 && !fb2 && a2.va_and_flags_ok &&
                   a2.dense_pre_no_taps == 6u && a2.dense_pre_with_taps == 0u &&
                   a2.pass_a_13b_no_taps == 0u && a2.pass_a_13b_with_taps == 40u &&
-                  a2.epi_no_taps == 6u && a2.epi_with_taps == 10u &&
+                  a2.epi_no_taps == 3u && a2.epi_with_taps == 6u &&
                   a2.total_ingested_toks == Q4_DF_RING_SIZE &&
+                  st2.two_pass_l39_skipped_supers == 7ULL && st2.two_pass_l39_last_tok_only == 1ULL &&
                   st2.two_pass_super_chunks == 8ULL && st2.two_pass_dense_layers == 6ULL,
                   "#743 tight-VA 0-RAM fallback: early supers keep Wave-13C, trailing 2064 toks alias dense_io via Wave-13B");
 
@@ -14594,6 +14605,2011 @@ static void test_live_sm8850_bench_fixes(void) {
           "#750 Wave-13C dense_batched requires CAP_TWO_PASS_DENSE && !unsupported && fitq_dense>0 (V4 stays Wave-13B, V5-A uses Wave-13C)");
 }
 
+/* ============================================================================
+ * Engine v1.1.0 (#790):
+ *   1. Full 75/75 V5-A native FTQ1-t4 dense .q4rm metadata validation across
+ *      all 5 V5-A attention/GDN projection types (GDN_QKV, GDN_GATE, SSM_OUT,
+ *      ATTN_Q, ATTN_OUTPUT) + rot_in={128,512} / rot_out={1,128} + multi-tensor
+ *      swift_attn_overlay_v5a.q4sc hot-swap (+0 B RAM, SHA-256, fail-closed).
+ *   2. Zero-poll HTTP idle sleep (wake_pipe) + monotonic last_activity_ms /
+ *      idle_ms / power_mode / prewarm_active on /health, /v1/health, /api/stats
+ *      (JNI_DIFF=0!).
+ * ============================================================================ */
+static uint64_t parse_json_u64_field(const char *s, const char *key, bool *found) {
+    if (found) *found = false;
+    if (!s || !key) return 0ULL;
+    const char *p = strstr(s, key);
+    if (!p) return 0ULL;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return 0ULL;
+    if (found) *found = true;
+    return strtoull(p, NULL, 10);
+}
+
+static void test_v110_v5a_readiness_and_zeropoll_health(void) {
+    printf("[test] Engine v1.1.0 V5-A 75/75 FTQ1-t4 readiness + swift_attn_overlay_v5a + zero-poll /health\n");
+
+    /* 1. Full 75/75 V5-A native FTQ1-t4 dense .q4rm + multi-tensor swift_attn_overlay_v5a.q4sc */
+    {
+        const uint16_t s_ok = test_f32_to_f16(0.021f);
+        typedef struct {
+            uint16_t tid;
+            uint32_t n_rows;
+            uint32_t n_cols;
+            uint16_t rot_in;
+            uint16_t rot_out;
+            bool     has_in;
+            bool     has_out;
+            uint8_t  seed;
+        } v5a_variant_t;
+        const v5a_variant_t vars[5] = {
+            { Q4_TID_GDN_QKV,     512u, 2048u, 512u,   1u, true,  false, 0x11u },
+            { Q4_TID_GDN_GATE,    512u, 2048u, 512u, 128u, true,  true,  0x22u },
+            { Q4_TID_SSM_OUT,     512u, 4096u, 128u, 128u, true,  true,  0x33u },
+            { Q4_TID_ATTN_Q,     1024u, 2048u, 512u,   1u, true,  false, 0x44u },
+            { Q4_TID_ATTN_OUTPUT, 512u, 4096u, 512u, 128u, true,  true,  0x55u },
+        };
+        uint8_t *blobs[5] = {0};
+        size_t   bsz[5]   = {0};
+        q4_fitq_mat_hdr_t bhdr[5];
+        uint64_t boff[5]  = {0};
+        uint64_t dense_rel = 0ULL;
+        bool alloc_ok = true;
+        for (int vi = 0; vi < 5; vi++) {
+            blobs[vi] = w12_make_ftq1_t4_blob(vars[vi].n_rows, vars[vi].n_cols,
+                                              vars[vi].rot_in, vars[vi].rot_out,
+                                              vars[vi].has_in, vars[vi].has_out,
+                                              s_ok, vars[vi].seed, &bsz[vi], &bhdr[vi]);
+            if (!blobs[vi] || bsz[vi] == 0u) { alloc_ok = false; break; }
+            dense_rel = q4_align_up_u64(dense_rel, 128ULL);
+            boff[vi]  = dense_rel;
+            dense_rel += (uint64_t)bsz[vi];
+        }
+        /* Append 1 non-FTQ1 Q8_G64 tensor (ATTN_K) so mixed FTQ1+Q8_G64 V5-A overlay is tested */
+        const uint64_t q8_rel = q4_align_up_u64(dense_rel, 128ULL);
+        const size_t   q8_sz  = 4096u;
+        const uint64_t dense_b = q4_align_up_u64(q8_rel + q8_sz, 4096ULL);
+
+        CHECK(alloc_ok, "#790 built all 5 V5-A FTQ1-t4 geometry/rotation variant blobs");
+        if (alloc_ok) {
+            /* Build synthetic .q4rm with 75 native FTQ1-t4 dense tensors + 1 Q8_G64 tensor = 76 */
+            const uint32_t n_fitq = 75u;
+            const uint32_t n_tot  = 76u;
+            const uint64_t tdir_off  = q4_align_up_u64(sizeof(q4_rm_header_t), 4096ULL);
+            const uint64_t dense_off = q4_align_up_u64(tdir_off + (uint64_t)n_tot * sizeof(q4_tensor_desc_t), 4096ULL);
+            const uint64_t tot_b     = dense_off + dense_b;
+
+            q4_rm_header_t rh;
+            memset(&rh, 0, sizeof(rh));
+            rh.magic               = Q4_MAGIC_RM;
+            rh.version             = Q4_FORMAT_VERSION;
+            rh.header_bytes        = sizeof(rh);
+            rh.total_file_bytes    = tot_b;
+            rh.n_layers            = 40u;
+            rh.hidden_size         = 2048u;
+            rh.vocab_size          = 1024u;
+            rh.n_experts           = 8u;
+            rh.n_experts_used      = 2u;
+            rh.default_layout_mode = Q4_LAYOUT_HVX_FITQ32;
+            rh.tensor_dir_off      = tdir_off;
+            rh.tensor_count        = n_tot;
+            rh.dense_data_off      = dense_off;
+            rh.dense_data_bytes    = dense_b;
+            snprintf(rh.quant_profile, sizeof(rh.quant_profile), "V5A-75-FTQ1");
+
+            q4_tensor_desc_t tds[76];
+            memset(tds, 0, sizeof(tds));
+            /* 10 QSA x 2 {ATTN_Q, ATTN_OUTPUT} = 20 + 13 GDN x 3 {QKV, GATE, SSM_OUT} = 39 + 16 GDN x 1 = 16 -> exact 75! */
+            uint32_t ti = 0u;
+            uint32_t gdn_i = 0u;
+            for (uint32_t l = 0u; l < 40u && ti < n_fitq; l++) {
+                const bool is_qsa = ((l & 3u) == 3u);
+                const int vlist[3] = { is_qsa ? 3 : 0, is_qsa ? 4 : 1, 2 };
+                int n_for_l = 0;
+                if (is_qsa) {
+                    n_for_l = 2;
+                } else {
+                    n_for_l = (gdn_i < 13u) ? 3 : ((gdn_i < 29u) ? 1 : 0);
+                    gdn_i++;
+                }
+                for (int k = 0; k < n_for_l && ti < n_fitq; k++) {
+                    const int vi = vlist[k];
+                    tds[ti].file_offset     = dense_off + boff[vi];
+                    tds[ti].byte_size       = (uint64_t)bsz[vi];
+                    tds[ti].dims[0]         = vars[vi].n_cols;
+                    tds[ti].dims[1]         = vars[vi].n_rows;
+                    tds[ti].tensor_id       = vars[vi].tid;
+                    tds[ti].layer_id        = (uint16_t)l;
+                    tds[ti].qtype           = Q4_QT_HVX_FITQ_T4;
+                    tds[ti].fwht_block_size = 0u;
+                    tds[ti].layout_mode     = Q4_LAYOUT_HVX_FITQ32;
+                    tds[ti].n_dims          = 2u;
+                    tds[ti].n_planes        = 1u;
+                    tds[ti].group_size      = 1u;
+                    tds[ti].scale_exp_bias  = 0;
+                    tds[ti].swizzle_id      = 0u;
+                    ti++;
+                }
+            }
+            /* Entry 75: QSA L3 ATTN_K (Q8_G64 TILE32) */
+            tds[75].file_offset     = dense_off + q8_rel;
+            tds[75].byte_size       = (uint64_t)q8_sz;
+            tds[75].dims[0]         = 2048u;
+            tds[75].dims[1]         = 64u;
+            tds[75].tensor_id       = Q4_TID_ATTN_K;
+            tds[75].layer_id        = 3u;
+            tds[75].qtype           = Q4_QT_HVX_Q8_G64;
+            tds[75].fwht_block_size = 64u;
+            tds[75].layout_mode     = Q4_LAYOUT_HVX_TILE32;
+            tds[75].n_dims          = 2u;
+            tds[75].n_planes        = 1u;
+            tds[75].group_size      = 64u;
+            tds[75].scale_exp_bias  = 7;
+            tds[75].swizzle_id      = Q4_SWZ_HVX_TILE32;
+
+            char rm_p[160];
+            snprintf(rm_p, sizeof(rm_p), "/tmp/q4_v110_v5a_75_%d.q4rm", (int)getpid());
+            uint8_t *rm_buf = (uint8_t *)calloc(1u, (size_t)tot_b);
+            if (rm_buf) {
+                memcpy(rm_buf, &rh, sizeof(rh));
+                memcpy(rm_buf + tdir_off, tds, sizeof(tds));
+                for (int vi = 0; vi < 5; vi++) {
+                    memcpy(rm_buf + dense_off + boff[vi], blobs[vi], bsz[vi]);
+                }
+                memset(rm_buf + dense_off + q8_rel, 0x5Au, q8_sz);
+                FILE *f = fopen(rm_p, "wb");
+                if (f) { fwrite(rm_buf, 1u, (size_t)tot_b, f); fclose(f); }
+
+                q4_engine_config_t cfg;
+                q4_engine_config_default(&cfg);
+                cfg.model_path   = rm_p;
+                cfg.cpu_ref_mode = true;
+                q4_engine_t *eng = q4_engine_open(&cfg);
+                const q4_hw_info_t *hw = eng ? q4_engine_hw_info(eng) : NULL;
+                CHECK(eng != NULL && hw != NULL && hw->has_fitq_dense &&
+                      hw->fitq_dense_tensor_count == 75u &&
+                      q4_two_pass_should_use_dense_batched(Q4_DSP_CAP_TWO_PASS_DENSE, false,
+                                                           hw->fitq_dense_tensor_count),
+                      "#790 V5-A 75/75 native FTQ1-t4 .q4rm validates all 75 headers+s_row and arms Wave-13C");
+                if (eng) q4_engine_close(eng);
+
+                /* Multi-tensor swift_attn_overlay_v5a.q4sc: 2 FTQ1-t4 (L0 SSM_OUT + L3 ATTN_Q) + 1 Q8_G64 (L3 ATTN_K) */
+                size_t ov_out_sz = 0u, ov_q_sz = 0u;
+                q4_fitq_mat_hdr_t ov_h_out, ov_h_q;
+                uint8_t *ov_out = w12_make_ftq1_t4_blob(512u, 4096u, 128u, 128u, true, true, s_ok, 0xA3u, &ov_out_sz, &ov_h_out);
+                uint8_t *ov_q   = w12_make_ftq1_t4_blob(1024u, 2048u, 512u, 1u, true, false, s_ok, 0xB4u, &ov_q_sz, &ov_h_q);
+                uint8_t *ov_k   = (uint8_t *)malloc(q8_sz);
+                uint8_t *slab   = (uint8_t *)malloc((size_t)dense_b);
+                if (ov_out && ov_q && ov_k && slab) {
+                    memset(ov_k, 0xC5, q8_sz);
+                    memcpy(slab, rm_buf + dense_off, (size_t)dense_b);
+                    const uint64_t o0 = 0ULL;
+                    const uint64_t o1 = q4_align_up_u64(o0 + (uint64_t)ov_out_sz, 128ULL);
+                    const uint64_t o2 = q4_align_up_u64(o1 + (uint64_t)ov_q_sz,   128ULL);
+                    const size_t   sc_tot = (size_t)q4_align_up_u64(o2 + (uint64_t)q8_sz, 128ULL);
+                    uint8_t *sc_buf = (uint8_t *)calloc(1u, sc_tot);
+                    if (sc_buf) {
+                        memcpy(sc_buf + o0, ov_out, ov_out_sz);
+                        memcpy(sc_buf + o1, ov_q,   ov_q_sz);
+                        memcpy(sc_buf + o2, ov_k,   q8_sz);
+                        char h0[65], h1[65], h2[65];
+                        q4_sha256_hex(ov_out, ov_out_sz, h0);
+                        q4_sha256_hex(ov_q,   ov_q_sz,   h1);
+                        q4_sha256_hex(ov_k,   q8_sz,     h2);
+
+                        char sc_p[160], sc_j[176];
+                        snprintf(sc_p, sizeof(sc_p), "/tmp/q4_v110_swift_v5a_%d.q4sc", (int)getpid());
+                        snprintf(sc_j, sizeof(sc_j), "%s.json", sc_p);
+                        f = fopen(sc_p, "wb");
+                        if (f) { fwrite(sc_buf, 1u, sc_tot, f); fclose(f); }
+                        f = fopen(sc_j, "wb");
+                        if (f) {
+                            fprintf(f,
+                                    "["
+                                    "{\"tid\":%u,\"layer\":0,\"fmt_id\":%u,\"layout_mode\":%u,\"swizzle_id\":0,"
+                                    "\"fwht\":0,\"fwht_block\":0,\"fwht_seed\":0,\"group_size\":1,\"scale_exp_bias\":0,"
+                                    "\"scale_dtype\":0,\"n_planes\":1,\"flags\":0,\"shape\":[512,4096],"
+                                    "\"offset\":%llu,\"nbytes\":%zu,\"sha256\":\"%s\",\"scale_audit\":{\"nan\":0,\"inf\":0},"
+                                    "\"fitq_meta\":{\"code\":\"t4\",\"rot_in\":128,\"rot_out\":128}},"
+                                    "{\"tid\":%u,\"layer\":3,\"fmt_id\":%u,\"layout_mode\":%u,\"swizzle_id\":0,"
+                                    "\"fwht\":0,\"fwht_block\":0,\"fwht_seed\":0,\"group_size\":1,\"scale_exp_bias\":0,"
+                                    "\"scale_dtype\":0,\"n_planes\":1,\"flags\":0,\"shape\":[1024,2048],"
+                                    "\"offset\":%llu,\"nbytes\":%zu,\"sha256\":\"%s\",\"scale_audit\":{\"nan\":0,\"inf\":0}},"
+                                    "{\"tid\":%u,\"layer\":3,\"fmt_id\":%u,\"layout_mode\":%u,\"swizzle_id\":%u,"
+                                    "\"fwht\":64,\"fwht_block\":64,\"fwht_seed\":0,\"group_size\":64,\"scale_exp_bias\":7,"
+                                    "\"scale_dtype\":0,\"n_planes\":1,\"flags\":0,\"shape\":[64,2048],"
+                                    "\"offset\":%llu,\"nbytes\":%zu,\"sha256\":\"%s\",\"scale_audit\":{\"nan\":0,\"inf\":0}}"
+                                    "]\n",
+                                    (unsigned)Q4_TID_SSM_OUT, (unsigned)Q4_QT_HVX_FITQ_T4, (unsigned)Q4_LAYOUT_HVX_FITQ32,
+                                    (unsigned long long)o0, ov_out_sz, h0,
+                                    (unsigned)Q4_TID_ATTN_Q,  (unsigned)Q4_QT_HVX_FITQ_T4, (unsigned)Q4_LAYOUT_HVX_FITQ32,
+                                    (unsigned long long)o1, ov_q_sz, h1,
+                                    (unsigned)Q4_TID_ATTN_K,  (unsigned)Q4_QT_HVX_Q8_G64, (unsigned)Q4_LAYOUT_HVX_TILE32,
+                                    (unsigned)Q4_SWZ_HVX_TILE32, (unsigned long long)o2, q8_sz, h2);
+                            fclose(f);
+                        }
+
+                        q4_dense_slab_view_t sv = { slab, dense_off, (size_t)dense_b, -1 };
+                        uint8_t ov_sha[32];
+                        uint32_t ov_cnt = 0u;
+                        int rc_ov = q4_dense_overlay_apply_slabs(sc_p, &rh, tds, &sv, 1u, true,
+                                                                 ov_sha, &ov_cnt, false);
+                        bool untouched_ok = (memcmp(slab + boff[0], blobs[0], bsz[0]) == 0 &&
+                                             memcmp(slab + boff[1], blobs[1], bsz[1]) == 0);
+                        bool overlaid_ok  = (memcmp(slab + boff[2], ov_out, ov_out_sz) == 0 &&
+                                             memcmp(slab + boff[3], ov_q,   ov_q_sz)   == 0 &&
+                                             memcmp(slab + q8_rel,  ov_k,   q8_sz)     == 0);
+                        CHECK(rc_ov == 0 && ov_cnt == 3u && overlaid_ok && untouched_ok,
+                              "#790 swift_attn_overlay_v5a.q4sc hot-swaps mixed FTQ1-t4 + Q8_G64 tensors (+0 B RAM) cleanly");
+
+                        /* Verify q4_engine_open --dense-overlay path succeeds & mixes overlay into prefix fp */
+                        cfg.dense_overlay_path = sc_p;
+                        q4_engine_t *eng_ov = q4_engine_open(&cfg);
+                        CHECK(eng_ov != NULL && q4_engine_hw_info(eng_ov)->fitq_dense_tensor_count == 75u,
+                              "#790 q4_engine_open with --dense-overlay keeps fitq_dense_tensor_count=75 intact");
+                        if (eng_ov) q4_engine_close(eng_ov);
+
+                        (void)unlink(sc_p);
+                        (void)unlink(sc_j);
+                        free(sc_buf);
+                    }
+                }
+                free(ov_out); free(ov_q); free(ov_k); free(slab);
+                free(rm_buf);
+                (void)unlink(rm_p);
+            }
+        }
+        for (int vi = 0; vi < 5; vi++) free(blobs[vi]);
+    }
+
+    /* 2. Zero-poll idle HTTP server + monotonic last_activity_ms / idle_ms / power_mode on /health & /api/stats */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode  = true;
+        ecfg.idle_power_ms = 60u;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL && q4_engine_last_activity_ms(eng) > 0ULL,
+              "#790 engine initializes monotonic last_activity_ms > 0");
+        if (eng) {
+            usleep(65000);
+            uint64_t idle_e = q4_engine_idle_ms(eng);
+            CHECK(idle_e >= 45ULL, "#790 q4_engine_idle_ms advances monotonically while idle");
+
+            q4_http_config_t hcfg;
+            memset(&hcfg, 0, sizeof(hcfg));
+            hcfg.host          = "127.0.0.1";
+            hcfg.port          = 0;
+            hcfg.default_think = Q4_THINK_OFF;
+            hcfg.default_spec  = Q4_SPEC_OFF;
+            hcfg.model_name    = "harmony-v110-health";
+            hcfg.idle_power_ms = 60u;
+
+            q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+            CHECK(srv != NULL, "#790 start zero-poll HTTP server");
+            if (srv) {
+                uint16_t port = q4_http_port(srv);
+                pthread_t th;
+                pthread_create(&th, NULL, srv_thread_fn, srv);
+
+                /* Wait past 60ms idle_power_ms so adaptive select drops power_mode -> idle & parks in select(NULL) */
+                usleep(140000);
+                char *rh1 = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                bool f_la1 = false, f_id1 = false;
+                uint64_t la1 = parse_json_u64_field(rh1, "\"last_activity_ms\":", &f_la1);
+                uint64_t id1 = parse_json_u64_field(rh1, "\"idle_ms\":", &f_id1);
+                CHECK(rh1 != NULL &&
+                      strstr(rh1, "\"status\":\"ok\"") != NULL &&
+                      strstr(rh1, "\"active_requests\":0") != NULL &&
+                      strstr(rh1, "\"prewarm_active\":false") != NULL &&
+                      strstr(rh1, "\"power_mode\":\"idle\"") != NULL &&
+                      f_la1 && la1 > 0ULL && f_id1 && id1 >= 50ULL,
+                      "#790 GET /health exposes monotonic last_activity_ms, idle_ms>=50, power_mode=idle, active_requests=0");
+                free(rh1);
+
+                /* /api/stats also exposes active_requests, last_activity_ms, idle_ms */
+                char *rs1 = http_roundtrip(port, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                CHECK(rs1 != NULL &&
+                      strstr(rs1, "\"active_requests\":0") != NULL &&
+                      strstr(rs1, "\"last_activity_ms\":") != NULL &&
+                      strstr(rs1, "\"idle_ms\":") != NULL &&
+                      strstr(rs1, "\"power_mode\":\"idle\"") != NULL,
+                      "#790 GET /api/stats exposes active_requests, last_activity_ms, idle_ms");
+                free(rs1);
+
+                /* Send chat request: wakes from zero-poll select(NULL), advances last_activity_ms, restores turbo */
+                const char *cb = "{\"model\":\"harmony-v110-health\",\"stream\":false,\"max_tokens\":2,"
+                                 "\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}";
+                char creq[512];
+                snprintf(creq, sizeof(creq),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Length: %zu\r\n\r\n%s", strlen(cb), cb);
+                char *cresp = http_roundtrip(port, creq);
+                CHECK(cresp != NULL && strstr(cresp, "200 OK") != NULL,
+                      "#790 chat request wakes server cleanly from zero-poll idle sleep");
+                free(cresp);
+
+                char *rh2 = http_roundtrip(port, "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                bool f_la2 = false, f_id2 = false;
+                uint64_t la2 = parse_json_u64_field(rh2, "\"last_activity_ms\":", &f_la2);
+                uint64_t id2 = parse_json_u64_field(rh2, "\"idle_ms\":", &f_id2);
+                CHECK(rh2 != NULL &&
+                      strstr(rh2, "\"total_requests\":1") != NULL &&
+                      strstr(rh2, "\"active_requests\":0") != NULL &&
+                      strstr(rh2, "\"power_mode\":\"turbo\"") != NULL &&
+                      f_la2 && la2 >= la1 && f_id2 && id2 < 500ULL,
+                      "#790 GET /v1/health advances last_activity_ms and resets idle_ms after chat");
+                free(rh2);
+
+                /* Confirm wake_pipe re-armed idle timer after chat so server returns to idle again */
+                usleep(140000);
+                char *rh3 = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                CHECK(rh3 != NULL && strstr(rh3, "\"power_mode\":\"idle\"") != NULL,
+                      "#790 conn_thread wake_pipe re-arms Tandem idle timer after waking from zero-poll sleep");
+                free(rh3);
+
+                /* Confirm GET /v1/metrics exposes WakeLock telemetry (last_activity_ms/idle_ms/active_requests) */
+                char *rm1 = http_roundtrip(port, "GET /v1/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                CHECK(rm1 != NULL && strstr(rm1, "200 OK") != NULL &&
+                      strstr(rm1, "\"last_activity_ms\":") != NULL &&
+                      strstr(rm1, "\"idle_ms\":") != NULL &&
+                      strstr(rm1, "\"active_requests\":0") != NULL,
+                      "#790/#808 GET /v1/metrics exposes WakeLock last_activity_ms/idle_ms/active_requests");
+                free(rm1);
+
+                /* Confirm q4_http_stop() wakes infinite zero-poll select(NULL) instantaneously (< 80 ms) */
+                uint64_t t_st0 = q4_now_ns();
+                q4_http_stop(srv);
+                pthread_join(th, NULL);
+                double stop_ms = (double)(q4_now_ns() - t_st0) * 1e-6;
+                CHECK(stop_ms < 80.0,
+                      "#790 q4_http_stop wakes zero-poll select(NULL) instantaneously via wake_pipe (<80 ms)");
+                q4_http_destroy(srv);
+            }
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 3. Strict RFC 3629 UTF-8 logprob token JSON sanitization (split Arabic/CJK/emoji/surrogate/overlong) */
+    {
+        /* Valid Arabic "م" (0xD9 0x85) + SAR "⃁" (0xE2 0x83 0x81) + emoji "🚀" (0xF0 0x9F 0x9A 0x80) */
+        const uint8_t valid_u8[] = { 0xD9u, 0x85u, 0xE2u, 0x83u, 0x81u, 0xF0u, 0x9Fu, 0x9Au, 0x80u };
+        /* Truncated Arabic lead byte 0xD8 alone, truncated 3/4 emoji 0xF0 0x9F 0x9A, overlong 0xC0 0xAF, surrogate ED A0 80 */
+        const uint8_t split_ar[] = { 0xD8u };
+        const uint8_t split_em[] = { 0xF0u, 0x9Fu, 0x9Au };
+        const uint8_t bad_mix[]  = { 'A', 0xD9u, 0x85u, 0xD8u, 0x80u, 0xC0u, 0xAFu, 0xEDu, 0xA0u, 0x80u, 'Z' };
+        char out1[128], out2[64], out3[128], out4[64];
+        int n1 = q4_http_format_json_utf8_str(valid_u8, sizeof(valid_u8), out1, sizeof(out1));
+        int n2 = q4_http_format_json_utf8_str(split_ar, sizeof(split_ar), out2, sizeof(out2));
+        int n3 = q4_http_format_json_utf8_str(bad_mix,  sizeof(bad_mix),  out3, sizeof(out3));
+        int n4 = q4_http_format_json_utf8_str(split_em, sizeof(split_em), out4, sizeof(out4));
+        CHECK(n1 == (int)(sizeof(valid_u8) + 2u) &&
+              memcmp(out1 + 1, valid_u8, sizeof(valid_u8)) == 0 &&
+              n2 > 0 && strcmp(out2, "\"\\ufffd\"") == 0 &&
+              n4 > 0 && strcmp(out4, "\"\\ufffd\\ufffd\\ufffd\"") == 0 &&
+              n3 > 0 && out3[0] == '"' && out3[1] == 'A' &&
+              (uint8_t)out3[2] == 0xD9u && (uint8_t)out3[3] == 0x85u &&
+              strstr(out3, "\\ufffd") != NULL && out3[n3 - 2] == 'Z' && out3[n3 - 1] == '"',
+              "#790/#800 RFC 3629 UTF-8 logprob JSON preserves Arabic/SAR/emoji & escapes split/invalid bytes to \\ufffd");
+    }
+}
+
+typedef struct w811_sync_wrap {
+    w13c_cmd_sim_t *sim;
+    uint32_t arena_to;
+    uint32_t arena_from;
+    uint32_t ctrl_to;
+    uint32_t ctrl_from;
+} w811_sync_wrap_t;
+
+static int w811_wrap_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    w811_sync_wrap_t *w = (w811_sync_wrap_t *)vctx;
+    return w13c_sim_embed_init(w->sim, tok_off, k_len, r_all_dst);
+}
+
+static int w811_wrap_submit_cmd(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    w811_sync_wrap_t *w = (w811_sync_wrap_t *)vctx;
+    return w13c_sim_submit_cmd(w->sim, cmd, out_cpl);
+}
+
+static void w811_wrap_sync_arena(void *vctx, bool to_device) {
+    w811_sync_wrap_t *w = (w811_sync_wrap_t *)vctx;
+    if (to_device) w->arena_to++;
+    else           w->arena_from++;
+}
+
+static void w811_wrap_sync_ctrl(void *vctx, bool to_device) {
+    w811_sync_wrap_t *w = (w811_sync_wrap_t *)vctx;
+    if (to_device) w->ctrl_to++;
+    else           w->ctrl_from++;
+}
+
+static int w811_wrap_on_super_done(void *vctx, uint32_t tok_off, uint32_t s_tok,
+                                   bool is_last_super, const q4_cpl_t *last_cpl) {
+    w811_sync_wrap_t *w = (w811_sync_wrap_t *)vctx;
+    return w13c_sim_on_super_done(w->sim, tok_off, s_tok, is_last_super, last_cpl);
+}
+
+static void test_v110_host_speedup_wave(void) {
+    printf("[test] #811 Engine v1.1.0 Host Speedup Wave (two_pass_ctrl sync split + Engram K<=8 fast-path & OP=19 prefetch)\n");
+
+    /* 1. Fix #1: Dedicated <=256 KiB two_pass_ctrl DMA-BUF layout, independent DSP VAs & 0 per-layer full-arena syncs */
+    {
+        q4_two_pass_layout_t l512, l1024, l1024_k16;
+        CHECK(q4_two_pass_compute_layout(512u, 8u, &l512) == 0 &&
+              q4_two_pass_compute_layout(1024u, 8u, &l1024) == 0 &&
+              q4_two_pass_compute_layout(1024u, 16u, &l1024_k16) == 0 &&
+              l512.ctrl_router_idx_off == 0u &&
+              (l512.ctrl_router_w_off & 127u) == 0u &&
+              (l512.ctrl_csr_offsets_off & 127u) == 0u &&
+              (l512.ctrl_csr_tok_idx_off & 127u) == 0u &&
+              (l512.ctrl_csr_weights_off & 127u) == 0u &&
+              (l512.ctrl_total_bytes & 4095u) == 0u &&
+              l512.ctrl_total_bytes == 53248u &&
+              l1024.ctrl_total_bytes == 102400u &&
+              l1024_k16.ctrl_total_bytes <= (256u << 10),
+              "#811 two_pass_ctrl layout: 52 KiB@512/k8, 100 KiB@1024/k8, <=256 KiB@1024/k16, 128B/4K aligned");
+
+        q4_two_pass_arena_t arena;
+        CHECK(q4_two_pass_arena_init_host(&arena, 512u, 8u) == 0 &&
+              q4_two_pass_arena_init_ctrl_host(&arena) == 0 &&
+              arena.ctrl_base_ptr != NULL &&
+              arena.ctrl_base_ptr != arena.base_ptr &&
+              (((uintptr_t)arena.ctrl_base_ptr) & 4095u) == 0u &&
+              (uint8_t *)arena.router_idx >= arena.ctrl_base_ptr &&
+              (uint8_t *)arena.csr_weights + arena.layout.csr_weights_bytes <= arena.ctrl_base_ptr + arena.layout.ctrl_total_bytes &&
+              (uint8_t *)arena.r_all >= arena.base_ptr &&
+              (uint8_t *)arena.y_routed + arena.layout.y_routed_bytes <= arena.base_ptr + arena.layout.total_bytes,
+              "#811 two_pass_arena_init_ctrl_host splits router+CSR cleanly into dedicated <=256 KiB slab");
+
+        /* Verify OP=26, OP=16 (Wave-13B), and OP=17 emit ctrl_dsp_vaddr for router+CSR and base_va for activations */
+        const uint64_t saved_base_va = arena.dsp_vaddr;
+        const uint64_t saved_ctrl_va = arena.ctrl_dsp_vaddr;
+        arena.dsp_vaddr      = 0x40000000ULL;
+        arena.ctrl_dsp_vaddr = 0x50000000ULL;
+        q4_cmd_t cpost, cpa, cpb;
+        CHECK(q4_two_pass_build_cmd_dense_post(&arena, 5u, 300u, 0u, Q4_STEP_FLAG_USE_HMX, 8u, 0u, 8u, &cpost) == 0 &&
+              cpost.arg[0] == 0x40000000ULL + arena.layout.r_all_off &&
+              cpost.arg[3] == 0x40000000ULL + arena.layout.x_moe_off &&
+              cpost.arg[5] == 0x50000000ULL + arena.layout.ctrl_router_idx_off &&
+              cpost.arg[6] == 0x50000000ULL + arena.layout.ctrl_router_w_off &&
+              q4_two_pass_build_cmd_pass_a(&arena, 5u, 64u, 64u, 64u, Q4_STEP_FLAG_USE_HMX,
+                                           0x1000ULL, 0ULL, 0ULL, 0ULL, 8u, 0u, 8u, &cpa) == 0 &&
+              cpa.arg[0] == 0x40000000ULL + arena.layout.r_all_off + 64ULL * arena.layout.r_row_stride_bytes &&
+              cpa.arg[2] == 0x50000000ULL + arena.layout.ctrl_router_idx_off + 64ULL * 8ULL * sizeof(uint16_t) &&
+              cpa.arg[3] == 0x50000000ULL + arena.layout.ctrl_router_w_off + 64ULL * 8ULL * sizeof(float) &&
+              q4_two_pass_build_cmd_pass_b(&arena, 5u, 300u, 0u, Q4_STEP_FLAG_USE_HMX, 8u, 0u, 8u, &cpb) == 0 &&
+              cpb.arg[0] == 0x40000000ULL + arena.layout.x_moe_off &&
+              cpb.arg[1] == 0x40000000ULL + arena.layout.y_routed_off &&
+              cpb.arg[2] == 0x50000000ULL + arena.layout.ctrl_csr_offsets_off &&
+              cpb.arg[3] == 0x50000000ULL + arena.layout.ctrl_csr_tok_idx_off &&
+              cpb.arg[4] == 0x50000000ULL + arena.layout.ctrl_csr_weights_off,
+              "#811 OP=26/16/17 route router_idx/w & CSR to independent ctrl_dsp_vaddr (0 DSP ABI changes!)");
+        arena.dsp_vaddr      = saved_base_va;
+        arena.ctrl_dsp_vaddr = saved_ctrl_va;
+
+        /* Execute both Wave-13C (OP=25/16/26) and Wave-13B (OP=16) over P=700 (2 supers, 4 layers):
+         * prove 0 full-arena syncs inside the layer loop and 0-ULP bit-exact parity vs chunked ref! */
+        const uint32_t P = 700u;
+        float logits_ref[64];
+        memset(logits_ref, 0, sizeof(logits_ref));
+        w13b_mock_model_t m_ref;
+        memset(&m_ref, 0, sizeof(m_ref));
+        m_ref.n_layers = 4u; m_ref.vocab = 64u;
+        w13b_run_chunked_ref(&m_ref, P, 128u, logits_ref);
+
+        for (int mode = 0; mode < 2; mode++) {
+            const bool use_dense = (mode == 0);
+            float logits_got[64];
+            memset(logits_got, 0, sizeof(logits_got));
+            w13c_cmd_sim_t sim;
+            memset(&sim, 0, sizeof(sim));
+            sim.base.model.n_layers  = 4u;
+            sim.base.model.vocab     = 64u;
+            sim.base.total_tok       = P;
+            sim.aux_tail_sentinel_ok = true;
+            sim.o_gated_aliasing_ok  = true;
+
+            w811_sync_wrap_t wrap;
+            memset(&wrap, 0, sizeof(wrap));
+            wrap.sim = &sim;
+
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx               = &wrap;
+            tr.embed_init        = w811_wrap_embed_init;
+            tr.submit_cmd        = w811_wrap_submit_cmd;
+            tr.sync_arena        = w811_wrap_sync_arena;
+            tr.sync_ctrl         = w811_wrap_sync_ctrl;
+            tr.on_super_done     = w811_wrap_on_super_done;
+            tr.logits_out_va     = (uint64_t)(uintptr_t)logits_got;
+            tr.base_flags        = Q4_STEP_FLAG_USE_HMX;
+            tr.save_r_trunk_last = true;
+            tr.use_dense_batched = use_dense;
+
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool used_fb = true;
+            arena.is_rpcmem = true;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, P, 4u, 128u, logits_got, &st, &used_fb);
+            arena.is_rpcmem = false;
+            CHECK(rc == 0 && !used_fb &&
+                  memcmp(logits_ref, logits_got, sizeof(logits_ref)) == 0 &&
+                  memcmp(m_ref.gdn_state, sim.base.model.gdn_state, sizeof(m_ref.gdn_state)) == 0 &&
+                  wrap.arena_to == 2u && wrap.arena_from == 0u &&
+                  wrap.ctrl_from == 8u && wrap.ctrl_to == 8u &&
+                  st.two_pass_arena_sync_calls == 2ULL &&
+                  st.two_pass_ctrl_sync_calls == 16ULL &&
+                  fabs(st.two_pass_ctrl_dma_buf_kib - 52.0) < 1e-6,
+                  use_dense
+                      ? "#811 Wave-13C P=700 ctrl split: 2 full-arena syncs (R_all only), 16 ctrl syncs (52 KiB), 0-ULP parity"
+                      : "#811 Wave-13B P=700 ctrl split: 2 full-arena syncs (R_all only), 16 ctrl syncs (52 KiB), 0-ULP parity");
+        }
+        q4_two_pass_arena_free_host(&arena);
+        CHECK(arena.ctrl_base_ptr == NULL && arena.ctrl_dmabuf_fd == -1 && arena.base_ptr == NULL,
+              "#811 two_pass_arena_free_host frees ctrl_base_ptr cleanly (0 leaks)");
+    }
+
+    /* 2. Fix #2a: Engram 100%-hit calling-thread fast-path + mixed hit/miss bit-exact parity (Q4E2 CLOCK) */
+    {
+        char q4e2_path[128];
+        snprintf(q4e2_path, sizeof(q4e2_path), "/tmp/q4_w811_q4e2_%d.q4e", (int)getpid());
+        q4_engram_page4k_header_t hdr;
+        uint8_t *pages = NULL;
+        uint64_t n_pages = 0ULL;
+        int wrc = write_q4e2_synth_file(q4e2_path, ENGRAM_P4K_QT_I8, 2048ULL, 0u, &hdr, &pages, &n_pages);
+        free(pages);
+        CHECK(wrc == 0, "#811 synthetic Q4E2 I8 table written for CLOCK fast-path parity test");
+
+        if (wrc == 0) {
+            q4_engram_ctx_t *eg = q4_engram_open(q4e2_path, 4);
+            CHECK(eg != NULL, "#811 opened synthetic Q4E2 table");
+            if (eg) {
+                const int32_t hist_k8[12] = { 11, 22, 33, 44, 101, 202, 303, 404, 505, 606, 707, 808 };
+                float *ref_k8 = (float *)calloc(8u * Q4_PLE_TOTAL_DIM, sizeof(float));
+                float *got_k8 = (float *)calloc(8u * Q4_PLE_TOTAL_DIM, sizeof(float));
+                float *warm4  = (float *)calloc(4u * Q4_PLE_TOTAL_DIM, sizeof(float));
+
+                /* Cold 0-RAM reference baseline for K=8 tokens [4..11] */
+                int j_ref = q4_engram_prefetch_async(eg, hist_k8, 12u, 4u, 8u, ref_k8, NULL);
+                CHECK(j_ref >= 0 && q4_engram_wait(eg, j_ref) == 0,
+                      "#811 cold 0-RAM Q4E2 K=8 reference read succeeded");
+
+                /* Custom tree/duplicate-row batch (32 rows w/ intentional duplicates) */
+                uint64_t dup_rows[32];
+                for (size_t i = 0u; i < 32u; i++) {
+                    dup_rows[i] = (i < 16u) ? (uint64_t)(10u + (i % 6u)) : (uint64_t)(900u + (i % 5u));
+                }
+                float *ref_dup = (float *)calloc(32u * Q4_ENGRAM_P4K_ROW_DIM, sizeof(float));
+                float *got_dup = (float *)calloc(32u * Q4_ENGRAM_P4K_ROW_DIM, sizeof(float));
+                CHECK(q4_engram_read_rows_sync(eg, dup_rows, 32u, ref_dup, NULL) == 0,
+                      "#811 cold duplicate-row reference read succeeded");
+
+                /* Enable 4 MiB CLOCK cache and warm ONLY first 4 tokens -> K=8 is 50% mixed hit/miss! */
+                CHECK(q4_engram_set_cache_mb(eg, 4u) == 0, "#811 enabled 4 MiB Q4E2 CLOCK cache");
+                int j_w4 = q4_engram_prefetch_async(eg, hist_k8, 8u, 4u, 4u, warm4, NULL);
+                CHECK(j_w4 >= 0 && q4_engram_wait(eg, j_w4) == 0 &&
+                      memcmp(warm4, ref_k8, 4u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0,
+                      "#811 warmed first 4 tokens bit-identically into CLOCK cache");
+
+                q4_engram_stats_t s0, s1, s2;
+                q4_engram_get_stats(eg, &s0);
+                memset(got_k8, 0, 8u * Q4_PLE_TOTAL_DIM * sizeof(float));
+                int j_mix = q4_engram_prefetch_async(eg, hist_k8, 12u, 4u, 8u, got_k8, NULL);
+                CHECK(j_mix >= 0 && q4_engram_wait(eg, j_mix) == 0 &&
+                      memcmp(got_k8, ref_k8, 8u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0,
+                      "#811 mixed hit/miss K=8 (64 inline hits + 64 async misses) is 0-ULP bit-exact vs cold ref");
+                q4_engram_get_stats(eg, &s1);
+                CHECK(s1.cache_hits > s0.cache_hits && s1.cache_misses > s0.cache_misses &&
+                      s1.inline_fast_jobs == s0.inline_fast_jobs,
+                      "#811 mixed hit/miss records both inline cache hits & async worker misses cleanly");
+
+                /* Repeat K=8: now 100% CLOCK hit -> MUST complete inline on calling thread (0 UFS, 0 wait, 0 wakeups)! */
+                memset(got_k8, 0, 8u * Q4_PLE_TOTAL_DIM * sizeof(float));
+                int j_hit = q4_engram_prefetch_async(eg, hist_k8, 12u, 4u, 8u, got_k8, NULL);
+                bool ready_now = q4_engram_job_is_ready(eg, j_hit);
+                uint64_t work_ns = 0ULL, wait_ns = 999ULL;
+                int w_hit = q4_engram_wait_ex(eg, j_hit, &work_ns, &wait_ns);
+                q4_engram_get_stats(eg, &s2);
+                CHECK(j_hit >= 0 && ready_now && w_hit == 0 &&
+                      work_ns > 0ULL && wait_ns == 0ULL &&
+                      s2.inline_fast_jobs == s1.inline_fast_jobs + 1ULL &&
+                      s2.ufs_bytes_read == s1.ufs_bytes_read &&
+                      s2.cache_hits > s1.cache_hits &&
+                      ((s2.cache_hits - s1.cache_hits) + (s2.dedup_saved - s1.dedup_saved)) == 128ULL &&
+                      memcmp(got_k8, ref_k8, 8u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0,
+                      "#811 100%-hit K=8 calling-thread CLOCK fast-path: ready immediately, wait_ns=0, 0 B UFS, 0-ULP exact");
+
+                /* Test q4_engram_prefetch_rows_async on mixed duplicate rows (first 16 cached, next 16 cold) & 100% hit */
+                CHECK(q4_engram_read_rows_sync(eg, dup_rows, 16u, got_dup, NULL) == 0,
+                      "#811 warmed first 16 duplicate rows into CLOCK cache");
+                memset(got_dup, 0, 32u * Q4_ENGRAM_P4K_ROW_DIM * sizeof(float));
+                int jd_mix = q4_engram_prefetch_rows_async(eg, dup_rows, 32u, got_dup, NULL);
+                CHECK(jd_mix >= 0 && q4_engram_wait(eg, jd_mix) == 0 &&
+                      memcmp(got_dup, ref_dup, 32u * Q4_ENGRAM_P4K_ROW_DIM * sizeof(float)) == 0,
+                      "#811 q4_engram_prefetch_rows_async mixed hit/miss with duplicates is 0-ULP bit-exact");
+
+                q4_engram_stats_t sd0, sd1;
+                q4_engram_get_stats(eg, &sd0);
+                memset(got_dup, 0, 32u * Q4_ENGRAM_P4K_ROW_DIM * sizeof(float));
+                int jd_hit = q4_engram_prefetch_rows_async(eg, dup_rows, 32u, got_dup, NULL);
+                bool jd_ready = q4_engram_job_is_ready(eg, jd_hit);
+                CHECK(jd_hit >= 0 && jd_ready && q4_engram_wait(eg, jd_hit) == 0 &&
+                      memcmp(got_dup, ref_dup, 32u * Q4_ENGRAM_P4K_ROW_DIM * sizeof(float)) == 0,
+                      "#811 q4_engram_prefetch_rows_async 100%-hit tree/dup batch completes inline bit-identically");
+                q4_engram_get_stats(eg, &sd1);
+                CHECK(sd1.inline_fast_jobs == sd0.inline_fast_jobs + 1ULL &&
+                      sd1.ufs_bytes_read == sd0.ufs_bytes_read,
+                      "#811 tree/dup 100%-hit fast-path increments inline_fast_jobs with 0 B UFS read");
+
+                free(ref_k8); free(got_k8); free(warm4);
+                free(ref_dup); free(got_dup);
+                q4_engram_close(eg);
+            }
+
+            /* 3. Fix #2b: ple_verify_ema_us > 150 us gate + DFlash2 OP=19 async PLE prefetch & prefix-trim reuse */
+            CHECK(!q4_ple_verify_should_overlap(0.0) &&
+                  !q4_ple_verify_should_overlap(150.0) &&
+                  q4_ple_verify_should_overlap(150.1) &&
+                  q4_ple_verify_should_overlap(600.0),
+                  "#811 q4_ple_verify_should_overlap enforces strict >150 us cold-miss gate (0 warm regression)");
+
+            q4_engine_config_t ecfg;
+            q4_engine_config_default(&ecfg);
+            ecfg.cpu_ref_mode    = true;
+            ecfg.engram_path     = q4e2_path;
+            ecfg.engram_cache_mb = 4u;
+            q4_engine_t *eng = q4_engine_open(&ecfg);
+            CHECK(eng != NULL, "#811 cpu-ref engine opened with Q4E2 Engram + 4 MiB CLOCK cache");
+            if (eng) {
+                q4_engine_set_mock_fused_spec(eng, true);
+                const int32_t pf_hist[12] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };
+                /* Prefetch K=8 at start_pos=4, then verify DSpark-trimmed prefix K=4 consumes the slot cleanly! */
+                CHECK(q4_engine_prefetch_ple_chunk(eng, pf_hist, 12u, 4u, 8u, 2u) == 0,
+                      "#811 q4_engine_prefetch_ple_chunk queues K=8 verify block");
+                int32_t gtoks[4] = { 0, 0, 0, 0 };
+                int vrc = q4_engine_forward_verify_greedy_ex(eng, pf_hist + 4, 4u, 4u,
+                                                             pf_hist, 8u, true, true, gtoks, NULL);
+                CHECK(vrc == 0 && q4_engine_ple_ovl_hits(eng) == 1ULL,
+                      "#811 trimmed K=4 verify reuses prefetched K=8 PLE slot with 0-collision prefix match");
+
+                /* End-to-end DFlash2 fused OP=19 turn: verify spec_decode kicks async K=2..8 PLE prefetch! */
+                q4_gen_params_t gp;
+                q4_gen_params_default(&gp);
+                gp.spec_mode          = Q4_SPEC_DFLASH2;
+                gp.draft_n            = 3;
+                gp.max_tokens         = 24;
+                gp.sample.temperature = 0.0f;
+                gp.ignore_eos         = true;
+                const int32_t prompt[4] = { 65, 66, 67, 68 };
+                int32_t gen_out[24];
+                uint32_t n_out = 0u;
+                q4_turn_timings_t tm;
+                uint64_t hits_before = q4_engine_ple_ovl_hits(eng);
+                q4_finish_reason_t fr = q4_generate(eng, prompt, 4u, &gp,
+                                                    NULL, NULL, gen_out, &n_out, &tm);
+                uint64_t hits_after = q4_engine_ple_ovl_hits(eng);
+                uint64_t fused_calls = 0ULL;
+                q4_engine_get_spec_fused_stats(eng, &fused_calls, NULL, NULL);
+                CHECK(fr == Q4_FINISH_LENGTH && n_out == 24u &&
+                      fused_calls > 0ULL && hits_after > hits_before,
+                      "#811 DFlash2 fused OP=19 kicks K=2..8 async PLE prefetch & verify steps consume prefetched slots");
+                q4_engine_close(eng);
+            }
+            unlink(q4e2_path);
+        }
+    }
+
+    /* 4. #829: --gdn-hmx-pp / --no-gdn-hmx-pp & Q4_GDN_HMX_PP=1 -> Q4_STEP_FLAG_GDN_HMX_PP (1u<<30) */
+    {
+        CHECK(Q4_STEP_FLAG_GDN_HMX_PP == (1u << 30) &&
+              !q4_parse_gdn_hmx_pp_env(NULL) &&
+              !q4_parse_gdn_hmx_pp_env("") &&
+              !q4_parse_gdn_hmx_pp_env("0") &&
+              !q4_parse_gdn_hmx_pp_env("false") &&
+              !q4_parse_gdn_hmx_pp_env("off") &&
+              q4_parse_gdn_hmx_pp_env("1") &&
+              q4_parse_gdn_hmx_pp_env("true") &&
+              q4_parse_gdn_hmx_pp_env("ON") &&
+              q4_parse_gdn_hmx_pp_env("yes"),
+              "#829 Q4_STEP_FLAG_GDN_HMX_PP == (1u<<30) & Q4_GDN_HMX_PP env parser exact");
+
+        const char *prev_env = getenv("Q4_GDN_HMX_PP");
+        char saved_env[64];
+        bool had_env = (prev_env != NULL);
+        if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+
+        unsetenv("Q4_GDN_HMX_PP");
+        q4_engine_config_t c0;
+        q4_engine_config_default(&c0);
+        c0.cpu_ref_mode = true;
+        q4_engine_t *e0 = q4_engine_open(&c0);
+        CHECK(e0 != NULL && q4_engine_gdn_hmx_pp_enabled(e0) &&
+              q4_engine_resolve_session_flags(e0) == (1u << 30) &&
+              (q4_engine_resolve_step_flags(e0, Q4_STEP_FLAG_USE_HMX) & Q4_STEP_FLAG_GDN_HMX_PP) == (1u << 30),
+              "#829/#900 GDN HMX PP defaults ON (bit 30 set on session_flags & step_flags)");
+        q4_engine_close(e0);
+
+        setenv("Q4_GDN_HMX_PP", "0", 1);
+        q4_engine_t *e0_off = q4_engine_open(&c0);
+        CHECK(e0_off != NULL && !q4_engine_gdn_hmx_pp_enabled(e0_off) &&
+              q4_engine_resolve_session_flags(e0_off) == 0u &&
+              (q4_engine_resolve_step_flags(e0_off, Q4_STEP_FLAG_USE_HMX) & (1u << 30)) == 0u,
+              "#900 Q4_GDN_HMX_PP=0 disables default-ON GDN HMX PP cleanly");
+        q4_engine_close(e0_off);
+
+        setenv("Q4_GDN_HMX_PP", "1", 1);
+        q4_engine_t *e1 = q4_engine_open(&c0);
+        CHECK(e1 != NULL && q4_engine_gdn_hmx_pp_enabled(e1) &&
+              q4_engine_resolve_session_flags(e1) == (1u << 30) &&
+              (q4_engine_resolve_step_flags(e1, Q4_STEP_FLAG_USE_HMX) & (1u << 30)) == (1u << 30),
+              "#829 Q4_GDN_HMX_PP=1 sets bit 30 cleanly on both session_flags & step_flags");
+        q4_engine_close(e1);
+
+        q4_engine_config_t c_no = c0;
+        c_no.gdn_hmx_pp = false;
+        c_no.gdn_hmx_pp_explicit = true;
+        q4_engine_t *e2 = q4_engine_open(&c_no);
+        CHECK(e2 != NULL && !q4_engine_gdn_hmx_pp_enabled(e2) &&
+              q4_engine_resolve_session_flags(e2) == 0u &&
+              (q4_engine_resolve_step_flags(e2, Q4_STEP_FLAG_USE_HMX) & (1u << 30)) == 0u,
+              "#829 explicit --no-gdn-hmx-pp overrides Q4_GDN_HMX_PP=1 cleanly");
+        q4_engine_close(e2);
+
+        setenv("Q4_GDN_HMX_PP", "0", 1);
+        q4_engine_config_t c_yes = c0;
+        c_yes.gdn_hmx_pp = true;
+        c_yes.gdn_hmx_pp_explicit = true;
+        q4_engine_t *e3 = q4_engine_open(&c_yes);
+        CHECK(e3 != NULL && q4_engine_gdn_hmx_pp_enabled(e3) &&
+              q4_engine_resolve_session_flags(e3) == (1u << 30) &&
+              (q4_engine_resolve_step_flags(e3, Q4_STEP_FLAG_USE_HMX) & (1u << 30)) == (1u << 30),
+              "#829 explicit --gdn-hmx-pp overrides Q4_GDN_HMX_PP=0 and sets bit 30 cleanly");
+        q4_engine_close(e3);
+
+        if (had_env) setenv("Q4_GDN_HMX_PP", saved_env, 1);
+        else unsetenv("Q4_GDN_HMX_PP");
+    }
+
+    /* 5. #832: --prefill-mode two-pass without --prefill-chunk auto-raises max_batch_k & sub_cap to 64 */
+    {
+        CHECK(q4_engine_resolve_dsp_max_batch_k(Q4_PREFILL_CHUNKED, 0u) == 32u &&
+              q4_engine_resolve_dsp_max_batch_k(Q4_PREFILL_TWO_PASS, 0u) == 64u &&
+              q4_engine_resolve_dsp_max_batch_k(Q4_PREFILL_TWO_PASS, 32u) == 32u &&
+              q4_engine_resolve_dsp_max_batch_k(Q4_PREFILL_TWO_PASS, 64u) == 64u &&
+              q4_engine_resolve_dsp_max_batch_k(Q4_PREFILL_TWO_PASS, 128u) == 128u &&
+              q4_engine_resolve_two_pass_sub_cap(0u, 64u) == 64u &&
+              q4_engine_resolve_two_pass_sub_cap(32u, 32u) == 32u &&
+              q4_engine_resolve_two_pass_sub_cap(128u, 128u) == 128u &&
+              q4_engine_resolve_two_pass_sub_cap(128u, 64u) == 64u,
+              "#832 two-pass max_batch_k & sub_cap invariant: auto-raises default to 64, respects explicit 32/64/128");
+
+        q4_engine_config_t c_tp;
+        q4_engine_config_default(&c_tp);
+        c_tp.cpu_ref_mode = true;
+        c_tp.prefill_mode = Q4_PREFILL_TWO_PASS;
+        c_tp.prefill_chunk = 0u;
+        q4_engine_t *etp = q4_engine_open(&c_tp);
+        CHECK(etp != NULL && q4_engine_dsp_max_batch_k(etp) == 64u &&
+              q4_engine_prefill_chunk(etp) == 64u,
+              "#832 --prefill-mode two-pass without --prefill-chunk opens with max_batch_k=64 & prefill_chunk=64");
+        q4_engine_close(etp);
+    }
+}
+
+typedef struct tp_843_mock_ctx {
+    q4_expert_cache_t *ec;
+    q4_two_pass_arena_t *arena;
+    uint32_t sub_done_calls;
+    uint32_t before_b_calls;
+    uint32_t pass_b_ready_hits;
+    uint32_t pass_b_checked;
+    q4_exp_slot_t *sh_slots;
+    uint32_t *sh_lookup;
+    uint32_t sh_max_slots;
+    uint32_t n_exp;
+} tp_843_mock_ctx_t;
+
+static int tp_843_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    (void)vctx; (void)tok_off;
+    memset(r_all_dst, 0, (size_t)k_len * Q4_HC_STREAMS * Q4_HIDDEN_SIZE * sizeof(float));
+    return 0;
+}
+
+static int tp_843_submit_cmd(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    tp_843_mock_ctx_t *c = (tp_843_mock_ctx_t *)vctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A) {
+        /* Populate router_idx for this sub-chunk with overlapping layer experts [0..9] */
+        uint32_t sk = cmd->batch_k;
+        uint32_t tk = c->arena->layout.top_k;
+        uint16_t *ridx = (uint16_t *)(uintptr_t)cmd->arg[2];
+        float    *rw   = (float    *)(uintptr_t)cmd->arg[3];
+        for (uint32_t t = 0u; t < sk; t++) {
+            for (uint32_t k = 0u; k < tk; k++) {
+                ridx[t * tk + k] = (uint16_t)((t * tk + k) % 10u);
+                rw[t * tk + k]   = 1.0f / (float)tk;
+            }
+        }
+    } else if (cmd->opcode == Q4_OP_TWO_PASS_PASS_B) {
+        /* Verify prefetched experts are Q4_SLOT_READY directly in sh_lookup/sh_slots! */
+        uint32_t l = cmd->layer_id;
+        for (uint32_t e = 0u; e < 10u; e++) {
+            uint32_t sid = c->sh_lookup[l * c->n_exp + e];
+            c->pass_b_checked++;
+            if (sid < c->sh_max_slots &&
+                __atomic_load_n(&c->sh_slots[sid].state, __ATOMIC_ACQUIRE) == Q4_SLOT_READY) {
+                c->pass_b_ready_hits++;
+            }
+        }
+    }
+    return Q4_OK;
+}
+
+static uint32_t tp_843_on_pass_a_sub_done(void *vctx, uint32_t layer_id, uint32_t sub_off,
+                                          uint32_t sub_k, const uint16_t *router_idx_sub,
+                                          uint32_t top_k) {
+    tp_843_mock_ctx_t *c = (tp_843_mock_ctx_t *)vctx;
+    (void)sub_off;
+    c->sub_done_calls++;
+    return q4_ecache_prefetch_exact_async(c->ec, layer_id, router_idx_sub, sub_k * top_k);
+}
+
+static void tp_843_before_pass_b(void *vctx, uint32_t layer_id) {
+    tp_843_mock_ctx_t *c = (tp_843_mock_ctx_t *)vctx;
+    (void)layer_id;
+    c->before_b_calls++;
+    q4_ecache_drain_prefetch(c->ec);
+}
+
+static void test_v110_phase1_zero_stall_ecache(void) {
+    printf("[test] v1.1.0 #843 Phase-1 Zero-Stall T2 dma40, Batched Sync, Pass A Oracle Prefetch & Engram K>=4...\n");
+
+    const char *mp = "/tmp/test_q4_843_exp.bin";
+    const uint32_t stride = 4096u;
+    const uint32_t n_layers = 4u;
+    const uint32_t n_exp = 16u;
+    const uint32_t n_tot = n_layers * n_exp; /* 64 experts */
+    {
+        FILE *f = fopen(mp, "wb");
+        CHECK(f != NULL, "#843 create temp expert file");
+        uint8_t page[4096];
+        for (uint32_t k = 0u; k < n_tot; k++) {
+            memset(page, (int)(0x30u + (k & 0x3Fu)), sizeof(page));
+            fwrite(page, 1u, sizeof(page), f);
+        }
+        fclose(f);
+    }
+    q4_expert_loc_t locs[64];
+    for (uint32_t k = 0u; k < n_tot; k++) {
+        locs[k].file_offset  = (uint64_t)k * stride;
+        locs[k].byte_size    = stride;
+        locs[k].aligned_size = stride;
+    }
+    int fd1 = open("/dev/null", O_RDONLY);
+    int fd2 = open("/dev/zero", O_RDONLY);
+    CHECK(fd1 >= 0 && fd2 >= 0, "#843 open synthetic slab fds for batched sync counting");
+
+    /* 1. Direct Tier-2 dma40 cold staging + batched dmabuf_flush_write + scan resistance */
+    {
+        void *t1_mem = NULL, *t2_mem = NULL;
+        CHECK(posix_memalign(&t1_mem, 4096u, 4u * stride) == 0 &&
+              posix_memalign(&t2_mem, 4096u, 24u * stride) == 0,
+              "#843 alloc T1=4 + T2=24 aligned slabs");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1_mem, 0x100000ULL, fd1, 0u, 4u * stride };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2_mem, 0x100000000ULL, fd2, 1u, 24u * stride };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, stride, &c1, 1u, 4, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 24u,
+              "#843 ecache created (T1=4, T2=24 dma40)");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[64];
+            q4_exp_slot_t sh_slots[28];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+            CHECK(sh_hdr.max_slots == 28u, "#843 shared table exposes T1(4)+T2(24)=28 slots");
+
+            /* 1a. Wave of 20 cold misses (K=64): 4 -> free T1, 16 -> DIRECT free T2 dma40 (0 demotions!) */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 64u; mb.n_misses = 20u;
+            for (uint32_t i = 0u; i < 20u; i++) {
+                mb.entries[i].layer_id  = (uint16_t)(i / n_exp);
+                mb.entries[i].expert_id = (uint16_t)(i % n_exp);
+            }
+            mb.dsp_req_seq = 1ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 1ULL,
+                  "#843 serve 20-miss dma40 wave succeeds");
+
+            bool all_ready_ok = true;
+            uint32_t ext40_cnt = 0u;
+            for (uint32_t i = 0u; i < 20u; i++) {
+                if ((mb.host_ready_bitmap[0] & (1ULL << i)) == 0ULL) all_ready_ok = false;
+                if (mb.entries[i].assigned_slot != Q4_SLOT_INVALID) all_ready_ok = false;
+                if (sh_lookup[i] != Q4_SLOT_INVALID) all_ready_ok = false;
+                if (q4_va_is_ext40(mb.entries[i].slot_dsp_vaddr)) ext40_cnt++;
+            }
+            /* Quiescent release publishes all 20 T1+T2 dma40 slots cleanly into sh_slots + sh_lookup */
+            q4_ecache_release_dma40_pins(ec);
+            for (uint32_t i = 0u; i < 20u; i++) {
+                uint32_t lsid = sh_lookup[i];
+                if (lsid >= 28u || sh_slots[lsid].state != Q4_SLOT_READY || sh_slots[lsid].ref_count != 0u) {
+                    all_ready_ok = false;
+                }
+            }
+            q4_expert_cache_stats_t st1;
+            q4_ecache_get_stats(ec, &st1);
+            CHECK(all_ready_ok && ext40_cnt == 16u &&
+                  st1.t2_direct_stages == 16ULL && st1.t2_demotions == 0ULL,
+                  "#843/#850 16/20 misses staged directly into T2 dma40 (0 demotions, assigned_slot=INVALID, quiescent publish)");
+            CHECK(st1.dmabuf_sync_calls > 0ULL && st1.dmabuf_sync_calls <= 10ULL,
+                  "#843 batched dmabuf_flush_write collapses 20 misses across 2 fds to <=10 ioctls (vs 36 unbatched)");
+
+            /* 1b. Fill remaining 8 free T2 slots (20..27), then sweep Layer 2 (32..39) -> 0 T2 eviction! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 64u; mb.n_misses = 8u;
+            for (uint32_t i = 0u; i < 8u; i++) {
+                uint32_t k = 20u + i;
+                mb.entries[i].layer_id  = (uint16_t)(k / n_exp);
+                mb.entries[i].expert_id = (uint16_t)(k % n_exp);
+            }
+            mb.dsp_req_seq = 2ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#843 fill final 8 free T2 dma40 slots");
+            q4_ecache_release_dma40_pins(ec);
+
+            /* Sweep 4 new Layer 2 experts (32..35) with both T1 & T2 full: must recycle T1 cold_admit, 0 T2 evict! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 2u; mb.batch_k = 64u; mb.n_misses = 4u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                mb.entries[i].layer_id  = 2u;
+                mb.entries[i].expert_id = (uint16_t)i;
+            }
+            mb.dsp_req_seq = 3ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#843 overflow Layer 2 sweep with T1+T2 full");
+            q4_ecache_release_dma40_pins(ec);
+            q4_expert_cache_stats_t st2;
+            q4_ecache_get_stats(ec, &st2);
+            bool t2_preserved = true;
+            for (uint32_t k = 4u; k < 28u; k++) {
+                if (sh_lookup[k] < 4u || sh_lookup[k] >= 28u) { t2_preserved = false; break; }
+            }
+            CHECK(t2_preserved && st2.t2_demotions == 0ULL && st2.t2_direct_stages == 24ULL,
+                  "#843 scan resistance preserved: all 24 T2 dma40 experts intact across overflow sweep (0 demotions)");
+            q4_ecache_destroy(ec);
+        }
+        free(t1_mem);
+        free(t2_mem);
+    }
+
+    /* 2. Wave-13B Pass A Exact-Oracle Prefetch + Deferred Batched Sync + Straggler Dedup */
+    {
+        void *t1_mem = NULL, *t2_mem = NULL;
+        CHECK(posix_memalign(&t1_mem, 4096u, 4u * stride) == 0 &&
+              posix_memalign(&t2_mem, 4096u, 24u * stride) == 0,
+              "#843 alloc oracle prefetch T1+T2 slabs");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1_mem, 0x200000ULL, fd1, 0u, 4u * stride };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2_mem, 0x200000000ULL, fd2, 1u, 24u * stride };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, stride, &c1, 1u, 4, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 24u, "#843 oracle ecache ready");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[64];
+            q4_exp_slot_t sh_slots[28];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            q4_two_pass_arena_t arena;
+            CHECK(q4_two_pass_arena_init_host(&arena, Q4_TWO_PASS_KSUPER_512, 4u) == 0 &&
+                  q4_two_pass_arena_init_ctrl_host(&arena) == 0,
+                  "#843 init two-pass host arena + ctrl");
+
+            tp_843_mock_ctx_t mctx;
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.ec           = ec;
+            mctx.arena        = &arena;
+            mctx.sh_slots     = sh_slots;
+            mctx.sh_lookup    = sh_lookup;
+            mctx.sh_max_slots = 28u;
+            mctx.n_exp        = n_exp;
+
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                = &mctx;
+            tr.embed_init         = tp_843_embed_init;
+            tr.submit_cmd         = tp_843_submit_cmd;
+            tr.on_pass_a_sub_done = tp_843_on_pass_a_sub_done;
+            tr.before_pass_b      = tp_843_before_pass_b;
+            tr.disable_l39_skip   = true; /* test full multi-subchunk oracle prefetch across both layers */
+
+            q4_two_pass_stats_t tps;
+            memset(&tps, 0, sizeof(tps));
+            bool used_fb = false;
+            /* 16 tokens, 2 layers, sub_chunk=4 -> 4 sub-chunks/layer (3 on_pass_a_sub_done/layer) */
+            CHECK(q4_two_pass_execute_via_cmds(&arena, &tr, 16u, 2u, 4u, NULL, &tps, &used_fb) == 0 &&
+                  !used_fb,
+                  "#843 two-pass execute_via_cmds with Pass A oracle prefetch succeeds");
+            q4_expert_cache_stats_t stp;
+            q4_ecache_get_stats(ec, &stp);
+            CHECK(mctx.sub_done_calls == 6u && mctx.before_b_calls == 2u &&
+                  mctx.pass_b_checked == 20u && mctx.pass_b_ready_hits == 20u &&
+                  stp.exact_prefetches == 20ULL && tps.two_pass_oracle_prefetches == 20ULL &&
+                  stp.ufs_bytes_read == 20ULL * (uint64_t)stride &&
+                  stp.dmabuf_sync_calls <= 4ULL,
+                  "#843 Pass A oracle prefetch: 20/20 READY before OP=17, 0 dup UFS reads, <=4 batched syncs!");
+
+            /* 2b. Late straggler dedup: prefetch Layer 2 experts [0..3], immediately hit serve_mailbox
+             * BEFORE flush_deferred_syncs -> must wait/flush with 0 duplicate UFS reads! */
+            uint16_t l2_eids[4] = { 0u, 1u, 2u, 3u };
+            uint64_t ufs_before = stp.ufs_bytes_read;
+            uint32_t queued = q4_ecache_prefetch_exact_async(ec, 2u, l2_eids, 4u);
+            CHECK(queued == 4u, "#843 queued 4 Layer 2 deferred exact prefetches");
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 2u; mb.batch_k = 64u; mb.n_misses = 4u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                mb.entries[i].layer_id  = 2u;
+                mb.entries[i].expert_id = l2_eids[i];
+            }
+            mb.dsp_req_seq = 10ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 10ULL &&
+                  (mb.host_ready_bitmap[0] & 0xFULL) == 0xFULL,
+                  "#843 late straggler mailbox dedup flushes & serves all 4 cleanly");
+            q4_ecache_release_dma40_pins(ec);
+            q4_ecache_drain_prefetch(ec);
+            q4_expert_cache_stats_t sts;
+            q4_ecache_get_stats(ec, &sts);
+            CHECK(sts.ufs_bytes_read == ufs_before + 4ULL * (uint64_t)stride,
+                  "#843 straggler dedup read exact 4 experts (0 duplicate UFS preads!)");
+
+            q4_two_pass_arena_free_host(&arena);
+            q4_ecache_destroy(ec);
+        }
+        free(t1_mem);
+        free(t2_mem);
+    }
+
+    /* 3. Conditional Pass A io_scratch DMA_BUF_IOCTL_SYNC gate */
+    CHECK(!q4_two_pass_pass_a_needs_io_sync(0u, false, false) &&
+          !q4_two_pass_pass_a_needs_io_sync(0u, true,  false) &&
+          !q4_two_pass_pass_a_needs_io_sync(2u, true,  false) &&
+          !q4_two_pass_pass_a_needs_io_sync(39u, false, false) &&
+          q4_two_pass_pass_a_needs_io_sync(Q4_PLE_LAYER_ID, true, false) &&
+          !q4_two_pass_pass_a_needs_io_sync(Q4_PLE_LAYER_ID, false, false) &&
+          q4_two_pass_pass_a_needs_io_sync(0u, false, true) &&
+          q4_two_pass_pass_a_needs_io_sync(17u, false, true),
+          "#843 Pass A io_scratch sync strictly gated to L1 PLE or vision pos_3d");
+
+    /* 4. #841 Engram Q4E2 p4k_groups LBA-sort & page-dedup activated at K=4 (n_rows=64) */
+    {
+        char q4e2_p[128];
+        snprintf(q4e2_p, sizeof(q4e2_p), "/tmp/test_q4_843_k4_%d.q4e2", (int)getpid());
+        q4_engram_page4k_header_t hdr;
+        uint8_t *pages = NULL;
+        uint64_t n_pages = 0ULL;
+        /* 256 rows across <=9 4KiB pages -> 64 lookups (K=4) guaranteed to share pages! */
+        int wrc = write_q4e2_synth_file(q4e2_p, ENGRAM_P4K_QT_I8, 256ULL, 0u, &hdr, &pages, &n_pages);
+        CHECK(wrc == 0, "#843 create tiny Q4E2 file for K=4 p4k_groups test");
+        if (wrc == 0) {
+            q4_engram_ctx_t *eg = q4_engram_open(q4e2_p, 4);
+            CHECK(eg != NULL, "#843 open tiny Q4E2 file");
+            if (eg) {
+                int32_t toks[4] = { 101, 202, 303, 404 };
+                float out_ple[4u * Q4_PLE_TOTAL_DIM];
+                int jid = q4_engram_prefetch_async_ex(eg, toks, 4u, 0u, 4u, out_ple, NULL, 8u);
+                CHECK(jid >= 0 && q4_engram_wait(eg, jid) == 0,
+                      "#843 Q4E2 K=4 prefetch with max_workers=8 completes cleanly");
+                q4_engram_stats_t egs;
+                q4_engram_get_stats(eg, &egs);
+                CHECK(egs.page_dedup_saved > 0ULL,
+                      "#843 Q4E2 p4k_groups LBA-sort & page-dedup active at K=4 (n_rows=64)");
+                q4_engram_close(eg);
+            }
+            free(pages);
+            remove(q4e2_p);
+        }
+    }
+
+    if (fd1 >= 0) close(fd1);
+    if (fd2 >= 0) close(fd2);
+    remove(mp);
+}
+
+/* ---- #850: P0 NG-ISA-10 64B Cacheline Coherency & P1 Sequential Slab-Pack / Async Flush Tests ---- */
+typedef struct dsp_clobber_sim_arg {
+    q4_exp_slot_t *sh_slots;
+    uint32_t       even_slot;
+    _Atomic bool   stop;
+    uint64_t       flushes;
+} dsp_clobber_sim_arg_t;
+
+static void *dsp_64b_clobber_sim_thread(void *varg) {
+    /* Simulates Hexagon v81 moe_flush_unpins() on sh_slots[2k] writing back the full
+     * 64-byte L2 cacheline [sh_slots[2k], sh_slots[2k+1]] via non-snooped dccleaninva! */
+    dsp_clobber_sim_arg_t *a = (dsp_clobber_sim_arg_t *)varg;
+    q4_exp_slot_t line_copy[2];
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        memcpy(line_copy, &a->sh_slots[a->even_slot], 64u);
+        if (line_copy[0].ref_count > 0u) line_copy[0].ref_count--;
+        usleep(10);
+        memcpy(&a->sh_slots[a->even_slot], line_copy, 64u);
+        a->flushes++;
+    }
+    return NULL;
+}
+
+static void tp_850_on_pass_a_flush_hint(void *vctx, uint32_t layer_id) {
+    tp_843_mock_ctx_t *c = (tp_843_mock_ctx_t *)vctx;
+    (void)layer_id;
+    (void)q4_ecache_kick_deferred_flush_async(c->ec);
+}
+
+static void test_v110_850_coherency_and_slab_pack(void) {
+    printf("[test] v1.1.0 #850 P0 NG-ISA-10 64B Coherency, Sequential Slab-Pack, Async Pass A Flush & Multi-Run Parity...\n");
+
+    const char *mp = "/tmp/test_q4_850_exp.bin";
+    const uint32_t n_layers = 4u;
+    const uint32_t n_exp    = 32u;
+    const uint32_t n_tot    = n_layers * n_exp; /* 128 experts across 4 true size classes (>32K span!) */
+    static const uint32_t cls_sz[4] = { 4096u, 16384u, 32768u, 65536u };
+    q4_expert_loc_t locs[128];
+    {
+        FILE *f = fopen(mp, "wb");
+        CHECK(f != NULL, "#850 create multi-class expert file");
+        uint64_t off = 0ULL;
+        uint8_t *buf = (uint8_t *)malloc(65536u);
+        CHECK(buf != NULL, "#850 alloc temp page buf");
+        for (uint32_t k = 0u; k < n_tot; k++) {
+            uint32_t sz = cls_sz[k & 3u];
+            locs[k].file_offset  = off;
+            locs[k].byte_size    = sz;
+            locs[k].aligned_size = sz;
+            for (uint32_t b = 0u; b < sz; b += 4u) {
+                uint32_t pat = (k << 16) ^ (b >> 2) ^ 0x8500BEEFu;
+                memcpy(buf + b, &pat, 4u);
+            }
+            fwrite(buf, 1u, sz, f);
+            off += sz;
+        }
+        free(buf);
+        fclose(f);
+    }
+
+    int fds[4];
+    for (int i = 0; i < 4; i++) fds[i] = open("/dev/null", O_RDONLY);
+    CHECK(fds[0] >= 0 && fds[1] >= 0 && fds[2] >= 0 && fds[3] >= 0,
+          "#850 open 4 distinct synthetic slab fds");
+
+    /* 1. Zero sh_slots[] writes during active serve_mailbox + 64B Hexagon clobber stress test */
+    {
+        void *t1m = NULL, *t2m = NULL;
+        const size_t t1b = 8u * 65536u;
+        const size_t t2b = 32u * 65536u;
+        CHECK(posix_memalign(&t1m, 4096u, t1b) == 0 && posix_memalign(&t2m, 4096u, t2b) == 0,
+              "#850 alloc stress slabs");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1m, 0x1000000ULL, fds[0], 0u, t1b };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2m, 0x100000000ULL, fds[1], 1u, t2b };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, 65536u, &c1, 1u, 4, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 32u,
+              "#850 stress ecache ready (T1=8, T2=32)");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[128];
+            q4_exp_slot_t sh_slots[40] __attribute__((aligned(64)));
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            /* Pre-load slot 0 (even) & verify 0 bytes of sh_slots[] change during serve_mailbox! */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 64u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 0u;
+            mb.dsp_req_seq = 1ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#850 seed even slot 0");
+            q4_ecache_release_dma40_pins(ec);
+            CHECK(sh_lookup[0] == 0u && sh_slots[0].state == Q4_SLOT_READY,
+                  "#850 even slot 0 published cleanly after quiescent release");
+
+            /* Snapshot sh_slots before active wave -> MUST be 0-byte diff during serve_mailbox! */
+            q4_exp_slot_t snap[40];
+            memcpy(snap, sh_slots, sizeof(snap));
+
+            /* Spawn simulated DSP thread clobbering 64B line [sh_slots[0], sh_slots[1]]! */
+            sh_slots[0].ref_count = 1u;
+            dsp_clobber_sim_arg_t sim;
+            sim.sh_slots  = sh_slots;
+            sim.even_slot = 0u;
+            atomic_init(&sim.stop, false);
+            sim.flushes   = 0ULL;
+            pthread_t th;
+            CHECK(pthread_create(&th, NULL, dsp_64b_clobber_sim_thread, &sim) == 0,
+                  "#850 spawn DSP 64B cacheline clobber simulator");
+
+            /* Serve 20 misses (fills T1 odd slot 1 + T2 even/odd slots) concurrently with DSP clobber! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 64u; mb.n_misses = 20u;
+            for (uint32_t i = 0u; i < 20u; i++) {
+                mb.entries[i].layer_id  = 0u;
+                mb.entries[i].expert_id = (uint16_t)(i + 1u);
+            }
+            mb.dsp_req_seq = 2ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && mb.host_ack_seq == 2ULL,
+                  "#850 20-miss wave completed under concurrent 64B DSP unpin simulation");
+
+            /* Verify ZERO host writes to sh_slots[1..39] & sh_lookup[1..20] during active wave! */
+            bool zero_mid_wave_writes = (memcmp(&snap[1], &sh_slots[1], 39u * sizeof(q4_exp_slot_t)) == 0);
+            bool all_invalid_slot = true;
+            for (uint32_t i = 0u; i < 20u; i++) {
+                if (mb.entries[i].assigned_slot != Q4_SLOT_INVALID) all_invalid_slot = false;
+                if (sh_lookup[i + 1u] != Q4_SLOT_INVALID) all_invalid_slot = false;
+            }
+            CHECK(zero_mid_wave_writes && all_invalid_slot,
+                  "#850 ZERO sh_slots[]/sh_lookup[] writes during active serve_mailbox (0% NG-ISA-10 race!)");
+
+            /* Stop DSP simulator (quiescent!), then publish via release_dma40_pins -> 20/20 intact! */
+            atomic_store_explicit(&sim.stop, true, memory_order_release);
+            pthread_join(th, NULL);
+            sh_slots[0].ref_count = 0u;
+            q4_ecache_release_dma40_pins(ec);
+
+            bool all_pub_ok = true;
+            for (uint32_t e = 1u; e <= 20u; e++) {
+                uint32_t sid = sh_lookup[e];
+                if (sid >= 40u || sh_slots[sid].state != Q4_SLOT_READY ||
+                    sh_slots[sid].packed_key != q4_pack_expert_key(0u, (uint16_t)e) ||
+                    sh_slots[sid].dsp_vaddr == 0ULL) {
+                    all_pub_ok = false;
+                }
+            }
+            CHECK(all_pub_ok && sim.flushes > 0ULL,
+                  "#850 after quiescent release: 20/20 T1+T2 slots 100% uncorrupted despite concurrent 64B flushes!");
+            q4_ecache_destroy(ec);
+        }
+        free(t1m); free(t2m);
+    }
+
+    /* 2. Sequential slab packing across 4 true mixed size classes (4K/16K/32K/64K) & 4 T2 slabs */
+    {
+        void *t1m = NULL;
+        void *t2m[4] = { NULL, NULL, NULL, NULL };
+        const size_t t1b = 116u * 1024u; /* exactly 1 slot per class (4+16+32+64=116 KiB) */
+        const size_t slab_b = 768u * 1024u; /* >=6 full mixed-class sets per slab -> 4 slabs = 24+ sets */
+        CHECK(posix_memalign(&t1m, 4096u, t1b) == 0, "#850 alloc seq-pack T1");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1m, 0x2000000ULL, fds[0], 0u, t1b };
+        q4_rpc_chunk_desc_t c2[4];
+        for (int s = 0; s < 4; s++) {
+            CHECK(posix_memalign(&t2m[s], 4096u, slab_b) == 0, "#850 alloc seq-pack T2 slab");
+            c2[s].host_ptr   = (uint8_t *)t2m[s];
+            c2[s].dsp_addr   = 0x100000000ULL + (uint64_t)s * 0x20000000ULL;
+            c2[s].dmabuf_fd  = fds[s];
+            c2[s].region_id  = (uint32_t)(10 + s);
+            c2[s].size_bytes = slab_b;
+        }
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, 0u, &c1, 1u, 4, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, c2, 4u) >= 64u,
+              "#850 created 4-class, 4-slab sequential T2 ecache");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+            /* Drain ALL T1 free slots cleanly (layer 0 eids 0..3 -> 1 of each class!) */
+            uint16_t l0[4] = { 0, 1, 2, 3 };
+            q4_ecache_prefetch_exact_async(ec, 0u, l0, 4u);
+            q4_ecache_drain_prefetch(ec);
+            q4_expert_cache_stats_t s0; q4_ecache_get_stats(ec, &s0);
+
+            /* Now stage 12 mixed-class experts (3x4K, 3x16K, 3x32K, 3x64K = 348 KiB < 768 KiB slab 0!) */
+            uint16_t l1[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+            CHECK(q4_ecache_prefetch_exact_async(ec, 1u, l1, 12u) == 12u,
+                  "#850 prefetched 12 mixed-class experts into sequential T2");
+            q4_ecache_drain_prefetch(ec);
+            q4_expert_cache_stats_t s1; q4_ecache_get_stats(ec, &s1);
+            uint64_t delta_syncs = s1.dmabuf_sync_calls - s0.dmabuf_sync_calls;
+            CHECK(delta_syncs == 1ULL,
+                  "#850 sequential slab-packing collapses 12 mixed-class cold experts to EXACTLY 1 dirty slab sync (not 4!)");
+
+            /* 3. Overlapped Pass A background flush + Zero-Stall <8 straggler handoff! */
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[128];
+            q4_exp_slot_t sh_slots[128];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            uint16_t l2_main[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+            CHECK(q4_ecache_prefetch_exact_async(ec, 2u, l2_main, 12u) == 12u,
+                  "#850 queue 12 main Pass A prefetches");
+            /* Let all 12 local-file preads finish (simulating sub-chunks 0..12 done at ci=13),
+             * then kick ONE background flush! */
+            usleep(20000);
+            uint32_t bg_kicked = q4_ecache_kick_deferred_flush_async(ec);
+            CHECK(bg_kicked >= 12u, "#850 background Pass A flush kicks for all 12 ready slots");
+            /* Wait for bg flush to complete, then queue 3 late stragglers (<8)! */
+            usleep(20000);
+            uint16_t l2_strag[3] = { 12, 13, 14 };
+            CHECK(q4_ecache_prefetch_exact_async(ec, 2u, l2_strag, 3u) == 3u,
+                  "#850 queue 3 late Pass A stragglers (<8)");
+            /* Wait briefly for stragglers' pread (4K-16K local file) to finish */
+            usleep(20000);
+
+            q4_expert_cache_stats_t sb0; q4_ecache_get_stats(ec, &sb0);
+            uint32_t pub_n = q4_ecache_flush_deferred_syncs(ec);
+            q4_expert_cache_stats_t sb1; q4_ecache_get_stats(ec, &sb1);
+            CHECK(pub_n >= 12u && sb1.dmabuf_sync_calls == sb0.dmabuf_sync_calls &&
+                  sh_lookup[2u * n_exp + 0u] != Q4_SLOT_INVALID &&
+                  sh_lookup[2u * n_exp + 12u] == Q4_SLOT_INVALID,
+                  "#850 before_pass_b publishes 12 bg-flushed slots w/ 0 main-thread ioctls & defers 3 stragglers!");
+
+            /* Serving those 3 stragglers via mailbox flushes ONCE (0 dup UFS reads!) */
+            uint64_t ufs_pre = sb1.ufs_bytes_read;
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 2u; mb.batch_k = 64u; mb.n_misses = 3u;
+            for (uint32_t i = 0u; i < 3u; i++) {
+                mb.entries[i].layer_id  = 2u;
+                mb.entries[i].expert_id = l2_strag[i];
+            }
+            mb.dsp_req_seq = 50ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 && (mb.host_ready_bitmap[0] & 0x7ULL) == 0x7ULL,
+                  "#850 serve_mailbox flushes 3 stragglers in 1 batched ioctl");
+            q4_ecache_release_dma40_pins(ec);
+            q4_expert_cache_stats_t sb2; q4_ecache_get_stats(ec, &sb2);
+            CHECK(sb2.ufs_bytes_read == ufs_pre &&
+                  sb2.dmabuf_sync_calls <= sb1.dmabuf_sync_calls + 2ULL &&
+                  sh_lookup[2u * n_exp + 12u] != Q4_SLOT_INVALID &&
+                  sh_slots[sh_lookup[2u * n_exp + 12u]].state == Q4_SLOT_READY,
+                  "#850 stragglers served w/ 0 duplicate UFS reads & published READY after release!");
+
+            q4_ecache_destroy(ec);
+        }
+        free(t1m);
+        for (int s = 0; s < 4; s++) free(t2m[s]);
+    }
+
+    /* 4. Deterministic multi-run parity (Run 1 vs Run 2 bit-identical across cold two-pass + decode!) */
+    {
+        uint32_t run_crc[2] = { 0u, 0u };
+        for (int run = 0; run < 2; run++) {
+            void *t1m = NULL, *t2m = NULL;
+            const size_t t1b = 4u * 65536u;
+            const size_t t2b = 64u * 65536u;
+            CHECK(posix_memalign(&t1m, 4096u, t1b) == 0 && posix_memalign(&t2m, 4096u, t2b) == 0,
+                  "#850 parity run slab alloc");
+            q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1m, 0x3000000ULL, fds[0], 0u, t1b };
+            q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2m, 0x100000000ULL, fds[1], 1u, t2b };
+            q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, 65536u, &c1, 1u, 4, NULL);
+            CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 64u, "#850 parity ecache");
+            if (ec) {
+                q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+                q4_ecache_set_dmabuf_sync(ec, true);
+                q4_exp_cache_hdr_t sh_hdr;
+                uint32_t sh_lookup[128];
+                q4_exp_slot_t sh_slots[68];
+                q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+                q4_two_pass_arena_t arena;
+                CHECK(q4_two_pass_arena_init_host(&arena, Q4_TWO_PASS_KSUPER_512, 4u) == 0 &&
+                      q4_two_pass_arena_init_ctrl_host(&arena) == 0, "#850 parity arena");
+                tp_843_mock_ctx_t mctx;
+                memset(&mctx, 0, sizeof(mctx));
+                mctx.ec = ec; mctx.arena = &arena;
+                mctx.sh_slots = sh_slots; mctx.sh_lookup = sh_lookup;
+                mctx.sh_max_slots = 68u; mctx.n_exp = n_exp;
+
+                q4_two_pass_dsp_transport_t tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.ctx                  = &mctx;
+                tr.embed_init           = tp_843_embed_init;
+                tr.submit_cmd           = tp_843_submit_cmd;
+                tr.on_pass_a_sub_done   = tp_843_on_pass_a_sub_done;
+                tr.on_pass_a_flush_hint = tp_850_on_pass_a_flush_hint;
+                tr.before_pass_b        = tp_843_before_pass_b;
+
+                bool fb = false;
+                CHECK(q4_two_pass_execute_via_cmds(&arena, &tr, 16u, 2u, 4u, NULL, NULL, &fb) == 0,
+                      "#850 parity two-pass run ok");
+                /* Follow with cold decode waves (batch_k=1) touching T1+T2 dma40 */
+                uint32_t acc = 0x811C9DC5u;
+                for (uint32_t step = 0u; step < 8u; step++) {
+                    q4_miss_mailbox_t mb;
+                    memset(&mb, 0, sizeof(mb));
+                    mb.layer_id = step & 3u; mb.batch_k = 1u; mb.n_misses = 6u;
+                    for (uint32_t i = 0u; i < 6u; i++) {
+                        mb.entries[i].layer_id  = (uint16_t)(step & 3u);
+                        mb.entries[i].expert_id = (uint16_t)((step * 3u + i) % n_exp);
+                    }
+                    mb.dsp_req_seq = 100ULL + step;
+                    CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#850 parity decode wave");
+                    for (uint32_t i = 0u; i < 6u; i++) {
+                        uint64_t va = mb.entries[i].slot_dsp_vaddr;
+                        const uint8_t *ptr = q4_va_is_ext40(va)
+                                           ? ((const uint8_t *)t2m + (size_t)(va - 0x100000000ULL))
+                                           : ((const uint8_t *)t1m + (size_t)(va - 0x3000000ULL));
+                        uint32_t w0 = 0u;
+                        memcpy(&w0, ptr, 4u);
+                        acc = (acc ^ w0) * 16777619u;
+                    }
+                    q4_ecache_release_dma40_pins(ec);
+                }
+                run_crc[run] = acc;
+                q4_two_pass_arena_free_host(&arena);
+                q4_ecache_destroy(ec);
+            }
+            free(t1m); free(t2m);
+        }
+        CHECK(run_crc[0] != 0u && run_crc[0] == run_crc[1],
+              "#850 multi-run cold two-pass + decode parity: Run 1 vs Run 2 100% bit-identical!");
+    }
+
+    for (int i = 0; i < 4; i++) if (fds[i] >= 0) close(fds[i]);
+    remove(mp);
+}
+
+/* ---- #864 Engine v1.1.0 Phase 2 Host Prep: k_super=2048, 16GB RAM budget, cache-aware K<=4 ---- */
+typedef struct tp2048_mock_ctx {
+    uint32_t max_seen_pass_b_k;
+    uint32_t pass_b_calls;
+} tp2048_mock_ctx_t;
+
+static int tp2048_mock_embed(void *ctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    (void)ctx; (void)tok_off;
+    memset(r_all_dst, 0, (size_t)k_len * Q4_HC_STREAMS * Q4_HIDDEN_SIZE * sizeof(float));
+    return 0;
+}
+static int tp2048_mock_submit(void *ctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    tp2048_mock_ctx_t *mc = (tp2048_mock_ctx_t *)ctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A) {
+        uint16_t *ridx = (uint16_t *)(uintptr_t)cmd->arg[2];
+        float    *rw   = (float    *)(uintptr_t)cmd->arg[3];
+        uint32_t tk = cmd->moe_top_k ? (uint32_t)cmd->moe_top_k : Q4_TOP_K_EXPERTS;
+        for (uint32_t t = 0u; t < cmd->batch_k; t++) {
+            for (uint32_t r = 0u; r < tk; r++) {
+                ridx[t * tk + r] = (uint16_t)((t + r) & 255u);
+                rw[t * tk + r]   = 1.0f / (float)tk;
+            }
+        }
+    } else if (cmd->opcode == Q4_OP_TWO_PASS_PASS_B) {
+        mc->pass_b_calls++;
+        if (cmd->batch_k > mc->max_seen_pass_b_k) mc->max_seen_pass_b_k = cmd->batch_k;
+    }
+    return Q4_OK;
+}
+
+static void test_v110_phase2_864(void) {
+    printf("[test_v110_phase2_864]\n");
+
+    /* 1. --k-super 2048 layout, 512 KiB ctrl slab, env parser & DSP cap auto-clamp */
+    {
+        q4_two_pass_layout_t l2048_k8, l2048_k16;
+        CHECK(Q4_TWO_PASS_MAX_BUF_BYTES == (192ULL << 20) &&
+              Q4_TWO_PASS_CTRL_MAX_BYTES == (512ULL << 10) &&
+              q4_parse_k_super_env("2048", 512u) == 2048u &&
+              q4_parse_k_super_env("4096", 512u) == 512u &&
+              q4_two_pass_compute_layout(2048u, 8u, &l2048_k8) == 0 &&
+              l2048_k8.r_all_bytes == (64ULL << 20) &&
+              l2048_k8.x_moe_bytes == (16ULL << 20) &&
+              l2048_k8.y_routed_bytes == (16ULL << 20) &&
+              l2048_k8.total_bytes <= Q4_TWO_PASS_MAX_BUF_BYTES &&
+              l2048_k8.ctrl_total_bytes <= Q4_TWO_PASS_CTRL_MAX_BYTES &&
+              q4_two_pass_compute_layout(2048u, 16u, &l2048_k16) == 0 &&
+              l2048_k16.total_bytes <= Q4_TWO_PASS_MAX_BUF_BYTES &&
+              l2048_k16.ctrl_total_bytes <= Q4_TWO_PASS_CTRL_MAX_BYTES,
+              "#864 k_super=2048 layout (k=8 & k=16) fits <= 192 MiB arena & <= 512 KiB ctrl slab");
+
+        /* Auto-clamp without Q4_DSP_CAP_TWO_PASS_K2048, pass-through with cap or host-ref */
+        CHECK(q4_two_pass_resolve_effective_k_super(2048u, 0u, true) == 1024u &&
+              q4_two_pass_resolve_effective_k_super(2048u, Q4_DSP_CAP_TWO_PASS_DENSE, true) == 1024u &&
+              q4_two_pass_resolve_effective_k_super(2048u, Q4_DSP_CAP_TWO_PASS_K2048, true) == 2048u &&
+              q4_two_pass_resolve_effective_k_super(2048u, 0u, false) == 2048u &&
+              q4_two_pass_resolve_effective_k_super(1024u, 0u, true) == 1024u &&
+              q4_two_pass_resolve_effective_k_super(512u,  0u, true) == 512u,
+              "#864 q4_two_pass_resolve_effective_k_super clamps 2048->1024 iff live DSP lacks K2048 cap");
+
+        /* End-to-end two-pass cmd execution on 2048 arena: 2000 tok unclamped (1 super) vs clamped (2 supers) */
+        q4_two_pass_arena_t arena;
+        int arc = q4_two_pass_arena_init_host(&arena, 2048u, 8u);
+        int crc = (arc == 0) ? q4_two_pass_arena_init_ctrl_host(&arena) : -1;
+        CHECK(arc == 0 && crc == 0 && arena.ctrl_base_ptr != NULL &&
+              arena.layout.ctrl_total_bytes <= Q4_TWO_PASS_CTRL_MAX_BYTES,
+              "#864 host k_super=2048 arena + <=512 KiB ctrl slab allocate cleanly");
+        if (arc == 0) {
+            tp2048_mock_ctx_t mc_full, mc_clamp;
+            memset(&mc_full, 0, sizeof(mc_full));
+            memset(&mc_clamp, 0, sizeof(mc_clamp));
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.embed_init = tp2048_mock_embed;
+            tr.submit_cmd = tp2048_mock_submit;
+            tr.moe_top_k  = 8u;
+
+            q4_two_pass_stats_t st_full, st_clamp;
+            memset(&st_full, 0, sizeof(st_full));
+            memset(&st_clamp, 0, sizeof(st_clamp));
+            bool fb1 = false, fb2 = false;
+
+            tr.ctx = &mc_full; tr.max_k_super = 2048u;
+            int r1 = q4_two_pass_execute_via_cmds(&arena, &tr, 2000u, 2u, 64u, NULL, &st_full, &fb1);
+            tr.ctx = &mc_clamp; tr.max_k_super = 1024u;
+            int r2 = q4_two_pass_execute_via_cmds(&arena, &tr, 2000u, 2u, 64u, NULL, &st_clamp, &fb2);
+            CHECK(r1 == 0 && !fb1 && st_full.k_super == 2048u &&
+                  st_full.two_pass_super_chunks == 1ULL && mc_full.max_seen_pass_b_k == 2000u &&
+                  r2 == 0 && !fb2 && st_clamp.k_super == 1024u &&
+                  st_clamp.two_pass_super_chunks == 2ULL && mc_clamp.max_seen_pass_b_k == 1024u,
+                  "#864 P=2000 two-pass cmds: 1 super @ 2048 vs clean 2-super clamp @ 1024 (max batch_k <= 1024)");
+            q4_two_pass_arena_free_host(&arena);
+        }
+    }
+
+    /* 2. Safe 16/24 GB RAM budget tuning (1280 MiB >= 10,000 MiB) vs untouched 12 GB (1920 MiB) */
+    {
+        const uint64_t MiB = 1024ULL * 1024ULL;
+        const uint64_t GiB = 1024ULL * MiB;
+        /* 16 GB phone at exact 10,000 MiB threshold & 11.5 GiB -> 1,280 MiB reserve (+640 MiB!) */
+        uint64_t b16_10k  = q4_compute_safe_ram_budget(0, 16ULL * GiB, 10000ULL * MiB);
+        uint64_t b16_9999 = q4_compute_safe_ram_budget(0, 16ULL * GiB, 9999ULL * MiB);
+        uint64_t b24_18g  = q4_compute_safe_ram_budget(0, 24ULL * GiB, 18ULL * GiB);
+        /* 12 GB phone (11.5 GiB physical) stays at 1,920 MiB reserve even if MemAvail >= 10,000 MiB */
+        uint64_t b12_8500 = q4_compute_safe_ram_budget(0, (uint64_t)(11.5 * (double)GiB), 8500ULL * MiB);
+        uint64_t b12_10k  = q4_compute_safe_ram_budget(0, (uint64_t)(11.5 * (double)GiB), 10200ULL * MiB);
+        CHECK(b16_10k  == (10000ULL - 1280ULL) * MiB &&
+              b16_9999 == (9999ULL  - 1920ULL) * MiB &&
+              b24_18g  == (18ULL * 1024ULL - 1280ULL) * MiB &&
+              b12_8500 == (8500ULL  - 1920ULL) * MiB &&
+              b12_10k  == (10200ULL - 1920ULL) * MiB,
+              "#864 RAM budget: 16/24GB >=10,000 MiB uses 1280 MiB reserve (+640 MiB); 12GB & <10k keep 1920 MiB");
+    }
+
+    /* 3. Cache-aware adaptive DFlash2 K<=4 cap when MoE cache_hit_pct < 85% post-warmup */
+    {
+        q4_gen_params_t p_ad, p_fix;
+        q4_gen_params_default(&p_ad);  p_ad.spec_mode = Q4_SPEC_DFLASH2;  p_ad.draft_adaptive = true;  p_ad.draft_n = 3;
+        q4_gen_params_default(&p_fix); p_fix.spec_mode = Q4_SPEC_DFLASH2; p_fix.draft_adaptive = false; p_fix.draft_n = 7;
+
+        q4_df2_adapt_k_t ak_cold_hi, ak_warm_k6, ak_warm_k8;
+        q4_df2_adapt_k_init(&ak_cold_hi);
+        ak_cold_hi.p_hat = 0.95; /* 0 cycles (in warmup) */
+
+        q4_df2_adapt_k_init(&ak_warm_k6);
+        for (int i = 0; i < 6; i++) q4_df2_adapt_k_record(&ak_warm_k6, 3u, 3u);
+        ak_warm_k6.p_hat = 0.89; /* wants K=6 (dn=5), post-warmup */
+
+        q4_df2_adapt_k_init(&ak_warm_k8);
+        for (int i = 0; i < 6; i++) q4_df2_adapt_k_record(&ak_warm_k8, 3u, 3u);
+        ak_warm_k8.p_hat = 0.95; /* wants K=8 (dn=7), post-warmup */
+
+        CHECK(q4_spec_choose_df2_draft_n(&p_ad,  false, &ak_cold_hi, 64u, 4096u, 0.95, 70.0, 3u) == 7u &&
+              q4_spec_choose_df2_draft_n(&p_ad,  false, &ak_warm_k8, 64u, 4096u, 0.95, 84.9, 3u) == 3u &&
+              q4_spec_choose_df2_draft_n(&p_ad,  false, &ak_warm_k6, 64u, 4096u, 0.89, 60.0, 3u) == 3u &&
+              q4_spec_choose_df2_draft_n(&p_ad,  false, &ak_warm_k8, 64u, 4096u, 0.95, 1e-6, 3u) == 3u &&
+              q4_spec_choose_df2_draft_n(&p_ad,  false, &ak_warm_k8, 64u, 4096u, 0.95, 85.0, 3u) == 7u &&
+              q4_spec_choose_df2_draft_n(&p_ad,  false, &ak_warm_k6, 64u, 4096u, 0.89, 92.0, 3u) == 5u &&
+              q4_spec_choose_df2_draft_n(&p_ad,  false, &ak_warm_k8, 64u, 4096u, 0.95,  0.0, 3u) == 7u &&
+              q4_spec_choose_df2_draft_n(&p_fix, false, &ak_warm_k8, 64u, 4096u, 0.95, 50.0, 3u) == 7u,
+              "#864 adaptive DFlash2 caps K<=4 (dn<=3) when cache_hit_pct<85% post-warmup; uncapped >=85% or RAM-res");
+    }
+}
+
+/* ============================================================================
+ * #877 Clean-Room Aldrise V8 Extrapolations:
+ *   1. 0-ULP Dead Layer 39 Prefix MoE Skip (non-final supers skip Pass B/Epilogue;
+ *      final super builds 1-tok CSR strictly for s_tok - 1 -> <=top_k experts)
+ *   2. Dual-SAM v2.1 (intrusive prev_same[i] O(1) append, 0 rebuild stalls to 1M+ ctx,
+ *      last_divergence truncation on tied renamed identifiers, dual-source origin)
+ * ============================================================================ */
+typedef struct l39_877_wrap {
+    w13b_cmd_sim_t  b;
+    w13c_cmd_sim_t  c;
+    bool            is_13c;
+    uint32_t        last_layer_id;
+    uint32_t        l39_pass_b_cmds;
+    uint32_t        l39_epi_cmds;
+    uint32_t        l39_max_csr_pairs;
+    uint32_t        l39_oracle_pairs;
+    uint32_t        l39_oracle_calls;
+} l39_877_wrap_t;
+
+static int l39_877_embed(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    l39_877_wrap_t *w = (l39_877_wrap_t *)vctx;
+    return w->is_13c ? w13c_sim_embed_init(&w->c, tok_off, k_len, r_all_dst)
+                     : w13b_sim_embed_init(&w->b, tok_off, k_len, r_all_dst);
+}
+static void l39_877_sync(void *vctx, bool to_device) {
+    l39_877_wrap_t *w = (l39_877_wrap_t *)vctx;
+    if (w->is_13c) w13c_sim_sync_arena(&w->c, to_device);
+    else           w13b_sim_sync_arena(&w->b, to_device);
+}
+static int l39_877_on_super_done(void *vctx, uint32_t tok_off, uint32_t s_tok,
+                                 bool is_last_super, const q4_cpl_t *last_cpl) {
+    l39_877_wrap_t *w = (l39_877_wrap_t *)vctx;
+    return w->is_13c ? w13c_sim_on_super_done(&w->c, tok_off, s_tok, is_last_super, last_cpl)
+                     : w13b_sim_on_super_done(&w->b, tok_off, s_tok, is_last_super, last_cpl);
+}
+static uint32_t l39_877_on_pass_a_sub_done(void *vctx, uint32_t layer_id, uint32_t sub_off,
+                                           uint32_t sub_k, const uint16_t *router_idx_sub,
+                                           uint32_t top_k) {
+    l39_877_wrap_t *w = (l39_877_wrap_t *)vctx;
+    (void)sub_off; (void)router_idx_sub;
+    if (layer_id == w->last_layer_id) {
+        w->l39_oracle_calls++;
+        w->l39_oracle_pairs += sub_k * top_k;
+    }
+    return sub_k * top_k;
+}
+static int l39_877_submit(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    l39_877_wrap_t *w = (l39_877_wrap_t *)vctx;
+    if (cmd->layer_id == w->last_layer_id) {
+        if (cmd->opcode == Q4_OP_TWO_PASS_PASS_B) {
+            w->l39_pass_b_cmds++;
+            const uint32_t *csr_off = (const uint32_t *)(uintptr_t)cmd->arg[2];
+            if (csr_off && csr_off[Q4_NUM_EXPERTS] > w->l39_max_csr_pairs) {
+                w->l39_max_csr_pairs = csr_off[Q4_NUM_EXPERTS];
+            }
+        } else if (cmd->opcode == Q4_OP_TWO_PASS_EPILOGUE) {
+            w->l39_epi_cmds++;
+        }
+    }
+    return w->is_13c ? w13c_sim_submit_cmd(&w->c, cmd, out_cpl)
+                     : w13b_sim_submit_cmd(&w->b, cmd, out_cpl);
+}
+
+static void test_v110_aldrise_877(void) {
+    printf("[test] #877 0-ULP L39 prefix MoE skip & Clean-Room Dual-SAM v2.1...\n");
+
+    /* 1. Pure L39 skip mode resolver & safety guards */
+    CHECK(q4_two_pass_resolve_l39_skip(38u, 40u, false, 512u, 0u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, false, 0u) == Q4_TWO_PASS_L39_SKIP_OFF &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, false, 512u, 0u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, false, 0u) == Q4_TWO_PASS_L39_SKIP_ALL &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,  512u, 0u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, false, 0u) == Q4_TWO_PASS_L39_SKIP_LAST_TOK_ONLY &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,    1u, 0u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, false, 0u) == Q4_TWO_PASS_L39_SKIP_OFF &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, false, 512u, 0u, Q4_STEP_FLAG_ALL_LOGITS,
+                                       false, false, false, false, 0u) == Q4_TWO_PASS_L39_SKIP_OFF &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,  512u, 0u, Q4_STEP_FLAG_USE_HMX,
+                                       true,  false, false, false, 0u) == Q4_TWO_PASS_L39_SKIP_OFF &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,  512u, 0u, Q4_STEP_FLAG_USE_HMX,
+                                       false, true,  false, false, 0u) == Q4_TWO_PASS_L39_SKIP_OFF &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,  512u, 0u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, true,  false, 0u) == Q4_TWO_PASS_L39_SKIP_OFF &&
+          /* MTP safety: default mtp_start_pos=0 disables skip on multi-tok super; safe before mtp_start or last-tok-only */
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,  512u, 512u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, true, 0u)    == Q4_TWO_PASS_L39_SKIP_OFF &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, false, 512u,   0u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, true, 1024u) == Q4_TWO_PASS_L39_SKIP_ALL &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,  512u, 512u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, true, 1023u) == Q4_TWO_PASS_L39_SKIP_LAST_TOK_ONLY &&
+          q4_two_pass_resolve_l39_skip(39u, 40u, true,  512u, 512u, Q4_STEP_FLAG_USE_HMX,
+                                       false, false, false, true, 768u)  == Q4_TWO_PASS_L39_SKIP_OFF,
+          "#877 L39 skip resolver honors ALL_LOGITS, loop_active, has_l39_tap, disable, and MTP R_all catch-up guards");
+
+    /* 2. Single-token sparse CSR builder for target_tok = s_tok - 1 */
+    {
+        uint16_t ridx[512 * 8];
+        float    rw[512 * 8];
+        for (uint32_t t = 0u; t < 512u; t++) {
+            for (uint32_t r = 0u; r < 8u; r++) {
+                ridx[t * 8u + r] = (uint16_t)((t * 7u + r * 29u) & 255u);
+                rw[t * 8u + r]   = 0.125f + 0.01f * (float)r;
+            }
+        }
+        uint16_t csr_tok[16] = {0};
+        float    csr_w[16]   = {0};
+        q4_two_pass_csr_t csr;
+        int rc = q4_two_pass_build_csr_single_tok(ridx, rw, 512u, 511u, 8u, Q4_NUM_EXPERTS,
+                                                  csr_tok, csr_w, &csr);
+        bool all_511 = (rc == 0 && csr.total_pairs == 8u && csr.n_active_experts <= 8u &&
+                        csr.off[0] == 0u && csr.off[Q4_NUM_EXPERTS] == 8u);
+        for (uint32_t p = 0u; p < csr.total_pairs && all_511; p++) {
+            if (csr_tok[p] != 511u) all_511 = false;
+        }
+        CHECK(all_511,
+              "#877 q4_two_pass_build_csr_single_tok builds strictly 1-tok (<=top_k) sparse CSR for s_tok - 1");
+    }
+
+    /* 3. Deterministic 0-ULP bit-exact parity (max_abs == 0.0) across P=512 & P=1200 x Wave-13B & Wave-13C */
+    {
+        q4_two_pass_arena_t arena;
+        CHECK(q4_two_pass_arena_init_host(&arena, 512u, 8u) == 0, "#877 init K=512 arena for 0-ULP L39 parity");
+        arena.is_rpcmem = true;
+        const uint32_t ps[2] = { 512u, 1200u };
+        bool parity_ok = true;
+        double worst_max_abs = 0.0;
+
+        for (int mode_13c = 0; mode_13c < 2; mode_13c++) {
+            for (int pi = 0; pi < 2; pi++) {
+                const uint32_t P = ps[pi];
+                const uint32_t n_lay = 4u;
+                const uint32_t exp_sup = q4_two_pass_plan_super_chunks(P, 512u, NULL, 0u);
+                float logits_ref[64], logits_off[64], logits_on[64];
+                memset(logits_ref, 0, sizeof(logits_ref));
+                memset(logits_off, 0, sizeof(logits_off));
+                memset(logits_on,  0, sizeof(logits_on));
+
+                w13b_mock_model_t m_ref;
+                memset(&m_ref, 0, sizeof(m_ref));
+                m_ref.n_layers = n_lay; m_ref.vocab = 64u;
+                w13b_run_chunked_ref(&m_ref, P, 128u, logits_ref);
+
+                l39_877_wrap_t w_off, w_on;
+                memset(&w_off, 0, sizeof(w_off));
+                memset(&w_on,  0, sizeof(w_on));
+                w_off.is_13c = (mode_13c != 0); w_off.last_layer_id = n_lay - 1u;
+                w_on.is_13c  = (mode_13c != 0); w_on.last_layer_id  = n_lay - 1u;
+                w_off.b.model.n_layers = n_lay; w_off.b.model.vocab = 64u; w_off.b.total_tok = P;
+                w_off.c.base.model.n_layers = n_lay; w_off.c.base.model.vocab = 64u; w_off.c.base.total_tok = P;
+                w_on.b.model.n_layers  = n_lay; w_on.b.model.vocab  = 64u; w_on.b.total_tok  = P;
+                w_on.c.base.model.n_layers  = n_lay; w_on.c.base.model.vocab  = 64u; w_on.c.base.total_tok  = P;
+
+                q4_two_pass_dsp_transport_t tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.embed_init        = l39_877_embed;
+                tr.submit_cmd        = l39_877_submit;
+                tr.sync_arena        = l39_877_sync;
+                tr.on_super_done     = l39_877_on_super_done;
+                tr.on_pass_a_sub_done = l39_877_on_pass_a_sub_done;
+                tr.base_flags        = Q4_STEP_FLAG_USE_HMX;
+                tr.use_dense_batched = (mode_13c != 0);
+
+                q4_two_pass_stats_t st_off, st_on;
+                memset(&st_off, 0, sizeof(st_off));
+                memset(&st_on,  0, sizeof(st_on));
+                bool fb_off = true, fb_on = true;
+
+                tr.ctx = &w_off; tr.logits_out_va = (uint64_t)(uintptr_t)logits_off; tr.disable_l39_skip = true;
+                int rc_off = q4_two_pass_execute_via_cmds(&arena, &tr, P, n_lay, 128u, logits_off, &st_off, &fb_off);
+
+                tr.ctx = &w_on;  tr.logits_out_va = (uint64_t)(uintptr_t)logits_on;  tr.disable_l39_skip = false;
+                int rc_on  = q4_two_pass_execute_via_cmds(&arena, &tr, P, n_lay, 128u, logits_on,  &st_on,  &fb_on);
+
+                for (int vi = 0; vi < 64; vi++) {
+                    double d = fabs((double)logits_off[vi] - (double)logits_on[vi]);
+                    if (d > worst_max_abs) worst_max_abs = d;
+                }
+                const w13b_mock_model_t *m_on = mode_13c ? &w_on.c.base.model : &w_on.b.model;
+                const uint32_t sd_calls = mode_13c ? w_on.c.base.super_done_calls : w_on.b.super_done_calls;
+                if (rc_off != 0 || rc_on != 0 || fb_off || fb_on ||
+                    memcmp(logits_off, logits_on, sizeof(logits_on)) != 0 ||
+                    memcmp(logits_ref, logits_on, sizeof(logits_on)) != 0 ||
+                    memcmp(m_ref.gdn_state, m_on->gdn_state, sizeof(m_ref.gdn_state)) != 0 ||
+                    st_off.two_pass_l39_skipped_supers != 0ULL ||
+                    st_off.two_pass_l39_last_tok_only  != 0ULL ||
+                    st_on.two_pass_l39_skipped_supers  != (uint64_t)(exp_sup - 1u) ||
+                    st_on.two_pass_l39_last_tok_only   != 1ULL ||
+                    w_on.l39_pass_b_cmds != 1u || w_on.l39_epi_cmds != 1u ||
+                    w_on.l39_max_csr_pairs != 8u ||
+                    w_on.l39_oracle_calls != 1u || w_on.l39_oracle_pairs != 8u ||
+                    sd_calls != exp_sup) {
+                    parity_ok = false;
+                }
+                if (mode_13c) {
+                    /* Wave-13C non-final supers also skip OP=26 (DENSE_POST) on L39! */
+                    if (w_on.c.dense_post_cmds != exp_sup * n_lay - (exp_sup - 1u)) {
+                        parity_ok = false;
+                    }
+                }
+            }
+        }
+        CHECK(parity_ok && worst_max_abs == 0.0,
+              "#877 L39 prefix MoE skip: 0-ULP bit-exact (max_abs=0.0) on P={512,1200} x Wave-13B & 13C, <=8 L39 pairs & prefetches");
+
+        /* Guard enforcement in live execute loop (ALL_LOGITS / loop / L39 tap / MTP multi-tok) */
+        {
+            bool guards_ok = true;
+            for (int g = 0; g < 4; g++) {
+                l39_877_wrap_t wg;
+                memset(&wg, 0, sizeof(wg));
+                wg.last_layer_id = 3u;
+                wg.b.model.n_layers = 4u; wg.b.model.vocab = 64u; wg.b.total_tok = 700u;
+                float lbuf[64] = {0};
+                q4_two_pass_dsp_transport_t tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.ctx           = &wg;
+                tr.embed_init    = l39_877_embed;
+                tr.submit_cmd    = l39_877_submit;
+                tr.sync_arena    = l39_877_sync;
+                tr.on_super_done = l39_877_on_super_done;
+                tr.logits_out_va = (uint64_t)(uintptr_t)lbuf;
+                tr.base_flags    = Q4_STEP_FLAG_USE_HMX;
+                if (g == 0) tr.base_flags       |= Q4_STEP_FLAG_ALL_LOGITS;
+                if (g == 1) tr.loop_active       = true;
+                if (g == 2) tr.has_l39_tap       = true;
+                if (g == 3) tr.save_r_trunk_last = true; /* mtp_start_pos=0 -> multi-tok R_all */
+                q4_two_pass_stats_t stg;
+                memset(&stg, 0, sizeof(stg));
+                bool fb = true;
+                int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 700u, 4u, 128u, lbuf, &stg, &fb);
+                if (rc != 0 || fb ||
+                    stg.two_pass_l39_skipped_supers != 0ULL ||
+                    stg.two_pass_l39_last_tok_only  != 0ULL ||
+                    wg.l39_pass_b_cmds != 2u || wg.l39_epi_cmds != 2u) {
+                    guards_ok = false;
+                }
+            }
+            CHECK(guards_ok,
+                  "#877 L39 skip cleanly disabled by ALL_LOGITS, loop_active, has_l39_tap, and multi-tok MTP save_r_trunk");
+        }
+        arena.is_rpcmem = false;
+        q4_two_pass_arena_free_host(&arena);
+    }
+
+    /* 4. Clean-Room Dual-SAM v2.1: intrusive prev_same[i] chain past 65K/16K (0 rebuild stalls!) */
+    {
+        q4_sam_t *sam = q4_sam_create();
+        CHECK(sam != NULL, "#877 Dual-SAM v2.1 create ok");
+        if (sam) {
+            const size_t N = 70000u; /* > old 65,534-state cap & >4x old 16K rebuild window! */
+            int32_t *h = (int32_t *)malloc(N * sizeof(int32_t));
+            if (h) {
+                for (size_t i = 0u; i < N; i++) h[i] = (int32_t)((i * 137u + 19u) % 50000u);
+                /* Early prompt anchor at pos 5..10 with continuation at 11..16 (far outside 16K!) */
+                const int32_t pat[6]  = { 91001, 91002, 91003, 91004, 91005, 91006 };
+                const int32_t cont[6] = { 92001, 92002, 92003, 92004, 92005, 92006 };
+                for (size_t k = 0u; k < 6u; k++) {
+                    h[5u + k]  = pat[k];
+                    h[11u + k] = cont[k];
+                    h[N - 6u + k] = pat[k];
+                }
+                q4_sam_mark_prompt_end(sam, 69000u);
+                q4_sam_push_batch(sam, h, N);
+                int32_t out[8] = {0};
+                uint32_t got = q4_sam_draft(sam, h, N, 6u, 3u, out);
+                bool ok_long = (q4_sam_indexed_len(sam) == N &&
+                                q4_sam_last_match_len(sam) == 6u &&
+                                q4_sam_last_match_is_prompt(sam) &&
+                                !q4_sam_last_diverged(sam) &&
+                                got == 6u &&
+                                memcmp(out, cont, sizeof(cont)) == 0);
+                CHECK(ok_long,
+                      "#877 Dual-SAM v2.1 prev_same[i] indexes 70K tokens w/ 0 rebuild loss & recalls pos=5 anchor");
+
+                /* Adversarial 20K repeating bigram: bounded 512-hit reverse scan stays fast (<20ms even unopt) */
+                q4_sam_reset(sam);
+                for (size_t i = 0u; i < 20000u; i++) h[i] = (i & 1u) ? 777 : 776;
+                uint64_t t0 = q4_now_ns();
+                q4_sam_push_batch(sam, h, 20000u);
+                double scan_ms = (double)(q4_now_ns() - t0) * 1e-6;
+                CHECK(q4_sam_indexed_len(sam) == 20000u && q4_sam_last_match_len(sam) >= 16u &&
+                      scan_ms < 250.0,
+                      "#877 Dual-SAM v2.1 bounded 512-hit reverse scan stays fast on adversarial repeating stream");
+                free(h);
+            }
+
+            /* 5. last_divergence truncation on tied renamed identifiers */
+            q4_sam_reset(sam);
+            /* Two tied 4-tok matches [10,11,12,13] share [20,21] ("return "), diverge at 501 vs 601 (d=2)! */
+            const int32_t h_div[] = {
+                10, 11, 12, 13, 20, 21, 501, 502, 503, 99,
+                10, 11, 12, 13, 20, 21, 601, 602, 603, 88,
+                10, 11, 12, 13
+            };
+            const size_t n_div = sizeof(h_div) / sizeof(h_div[0]);
+            for (size_t i = 0u; i < n_div; i++) q4_sam_push(sam, h_div, i + 1u);
+            int32_t d_div[8] = {0};
+            uint32_t g_div = q4_sam_draft(sam, h_div, n_div, 8u, 2u, d_div);
+            CHECK(q4_sam_last_match_len(sam) == 4u &&
+                  q4_sam_last_diverged(sam) &&
+                  q4_sam_last_agree_len(sam) == 2u &&
+                  g_div == 2u && d_div[0] == 20 && d_div[1] == 21,
+                  "#877 Dual-SAM v2.1 last_divergence truncates tied matches cleanly at d=2 before renamed id");
+
+            /* No false truncation when tied matches agree across full Q4_SAM_MAX_DRAFT_K continuation */
+            q4_sam_reset(sam);
+            const int32_t h_agree[] = {
+                10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 99,
+                10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 88,
+                10, 11, 12, 13
+            };
+            const size_t n_ag = sizeof(h_agree) / sizeof(h_agree[0]);
+            for (size_t i = 0u; i < n_ag; i++) q4_sam_push(sam, h_agree, i + 1u);
+            int32_t d_ag[8] = {0};
+            uint32_t g_ag = q4_sam_draft(sam, h_agree, n_ag, 4u, 2u, d_ag);
+            CHECK(q4_sam_last_match_len(sam) == 4u && !q4_sam_last_diverged(sam) &&
+                  g_ag == 4u && d_ag[0] == 20 && d_ag[3] == 23,
+                  "#877 Dual-SAM v2.1 emits full consensus continuation when tied matches do not diverge");
+
+            /* 6. Dual-source origin tracking: prompt-confirmed prioritized on tied length;
+             *    strictly longer intra-gen match still wins cleanly! */
+            q4_sam_reset(sam);
+            const int32_t h_src[] = {
+                /* Prompt [0..11]: [300,301,302] -> [401,402,403], plus shorter [802,803,804] -> [410] */
+                300, 301, 302, 401, 402, 403, 700, 802, 803, 804, 410, 701,
+                /* Intra-gen [12..]: same 3-tok [300,301,302] -> [901,902,903], then query [300,301,302] */
+                300, 301, 302, 901, 902, 903, 702, 300, 301, 302,
+                /* Later intra-gen: strictly longer 5-tok [800,801,802,803,804] -> [811,812], query [800..804] */
+                703, 800, 801, 802, 803, 804, 811, 812, 704, 800, 801, 802, 803, 804
+            };
+            const size_t n_prompt_src = 12u;
+            const size_t q1_len       = 22u; /* ends at [300,301,302] */
+            const size_t q2_len       = sizeof(h_src) / sizeof(h_src[0]); /* ends at [800..804] */
+            q4_sam_mark_prompt_end(sam, n_prompt_src);
+            for (size_t i = 0u; i < q1_len; i++) q4_sam_push(sam, h_src, i + 1u);
+            int32_t d_pr[4] = {0};
+            uint32_t g_pr = q4_sam_draft(sam, h_src, q1_len, 3u, 2u, d_pr);
+            CHECK(q4_sam_last_match_len(sam) == 3u && q4_sam_last_match_is_prompt(sam) &&
+                  g_pr == 3u && d_pr[0] == 401 && d_pr[1] == 402 && d_pr[2] == 403,
+                  "#877 Dual-SAM v2.1 prioritizes prompt-confirmed match over newer equal-length intra-gen hit");
+
+            for (size_t i = q1_len; i < q2_len; i++) q4_sam_push(sam, h_src, i + 1u);
+            int32_t d_ig[4] = {0};
+            uint32_t g_ig = q4_sam_draft(sam, h_src, q2_len, 2u, 2u, d_ig);
+            CHECK(q4_sam_last_match_len(sam) == 5u && !q4_sam_last_match_is_prompt(sam) &&
+                  g_ig == 2u && d_ig[0] == 811 && d_ig[1] == 812,
+                  "#877 Dual-SAM v2.1 allows strictly longer intra-gen match (L=5 > prompt L=3) to win");
+
+            q4_sam_destroy(sam);
+        }
+    }
+
+    /* 7. #900 Engine v1.1.0 Verified Defaults: gdn_hmx_pp=ON + Smart Auto k_super (2048 >=13GiB / 1024 12GB) */
+    {
+        CHECK(q4_two_pass_resolve_default_k_super(24576.0) == 2048u &&
+              q4_two_pass_resolve_default_k_super(15360.0) == 2048u &&
+              q4_two_pass_resolve_default_k_super(13312.0) == 2048u &&
+              q4_two_pass_resolve_default_k_super(13311.0) == 1024u &&
+              q4_two_pass_resolve_default_k_super(11776.0) == 1024u &&
+              q4_two_pass_resolve_default_k_super(0.0)     == 1024u,
+              "#900 smart default k_super picks 2048 on >=13 GiB (16/24GB) and 1024 on 12GB/unknown");
+
+        CHECK(q4_two_pass_resolve_auto_k_super(0u,    15360.0, Q4_DSP_CAP_TWO_PASS_K2048, true) == 2048u &&
+              q4_two_pass_resolve_auto_k_super(0u,    23552.0, Q4_DSP_CAP_TWO_PASS_K2048, true) == 2048u &&
+              q4_two_pass_resolve_auto_k_super(0u,    11776.0, Q4_DSP_CAP_TWO_PASS_K2048, true) == 1024u &&
+              q4_two_pass_resolve_auto_k_super(0u,    15360.0, 0u,                        true) == 1024u &&
+              q4_two_pass_resolve_auto_k_super(512u,  15360.0, Q4_DSP_CAP_TWO_PASS_K2048, true) == 512u  &&
+              q4_two_pass_resolve_auto_k_super(1024u, 15360.0, Q4_DSP_CAP_TWO_PASS_K2048, true) == 1024u &&
+              q4_two_pass_resolve_auto_k_super(2048u, 11776.0, Q4_DSP_CAP_TWO_PASS_K2048, true) == 2048u &&
+              q4_two_pass_resolve_auto_k_super(2048u, 15360.0, 0u,                        true) == 1024u,
+              "#900 auto k_super combines >=13GiB RAM check + Q4_DSP_CAP_TWO_PASS_K2048 clamp + explicit overrides");
+
+        /* JNI env resolver inherits k_super=0 (auto) when HARMONY_K_SUPER unset, honors explicit 512/1024/2048 */
+        q4_prefill_mode_t jpm = Q4_PREFILL_CHUNKED;
+        uint32_t jks = 999u, jgsh = 999u;
+        q4_resolve_jni_prefill_env("two-pass", NULL, "55", 55u, &jpm, &jks, &jgsh);
+        bool jni_auto_ok = (jpm == Q4_PREFILL_TWO_PASS && jks == 0u && jgsh == 0u);
+        q4_resolve_jni_prefill_env("two-pass", "2048", "55", 55u, &jpm, &jks, &jgsh);
+        jni_auto_ok = jni_auto_ok && (jpm == Q4_PREFILL_TWO_PASS && jks == 2048u && jgsh == 0u);
+        q4_resolve_jni_prefill_env("two-pass", "512", "55", 55u, &jpm, &jks, &jgsh);
+        jni_auto_ok = jni_auto_ok && (jpm == Q4_PREFILL_TWO_PASS && jks == 512u && jgsh == 0u);
+        CHECK(jni_auto_ok,
+              "#900 JNI q4_resolve_jni_prefill_env yields k_super=0 (auto) when unset & honors explicit HARMONY_K_SUPER");
+
+        /* End-to-end q4_engine_open inherits BOTH defaults (gdn_hmx_pp=ON + smart k_super from MemTotal) */
+        const char *prev_env = getenv("Q4_GDN_HMX_PP");
+        char saved_env[64];
+        bool had_env = (prev_env != NULL);
+        if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+        unsetenv("Q4_GDN_HMX_PP");
+
+        q4_sys_info_t si;
+        q4_read_sys_info(&si);
+        uint32_t exp_ks = q4_two_pass_resolve_default_k_super(si.mem_total_mb);
+
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        ec.prefill_mode = Q4_PREFILL_TWO_PASS;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        q4_two_pass_stats_t tps;
+        memset(&tps, 0, sizeof(tps));
+        if (eng) q4_engine_get_two_pass_stats(eng, &tps);
+        CHECK(eng != NULL && q4_engine_gdn_hmx_pp_enabled(eng) &&
+              q4_engine_resolve_session_flags(eng) == Q4_STEP_FLAG_GDN_HMX_PP &&
+              tps.k_super == exp_ks,
+              "#900 E2E q4_engine_open (CLI & JNI path) inherits gdn_hmx_pp=ON & smart auto k_super");
+        q4_engine_close(eng);
+
+        if (had_env) setenv("Q4_GDN_HMX_PP", saved_env, 1);
+        else unsetenv("Q4_GDN_HMX_PP");
+    }
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -14643,6 +16659,12 @@ int main(void) {
     test_wave13c_dense_batched_two_pass();
     test_wave14c2_spine_tree();
     test_live_sm8850_bench_fixes();
+    test_v110_v5a_readiness_and_zeropoll_health();
+    test_v110_host_speedup_wave();
+    test_v110_phase1_zero_stall_ecache();
+    test_v110_850_coherency_and_slab_pack();
+    test_v110_phase2_864();
+    test_v110_aldrise_877();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

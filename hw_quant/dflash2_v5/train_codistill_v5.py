@@ -441,6 +441,7 @@ class SwiftOverlayBank:
         activation: str = "a8",
         store_dtype: torch.dtype = torch.bfloat16,
         layers: Optional[Sequence[int]] = None,
+        fitq_repo: Optional[Path] = None,
     ) -> "SwiftOverlayBank":
         resolved = [Path(p).resolve() for p in swift_paths]
         if not resolved:
@@ -448,7 +449,7 @@ class SwiftOverlayBank:
         layer_list = list(layers) if layers is not None else list(range(swift_io.NUM_TRUNK_LAYERS))
         weights: Dict[Tuple[int, str, str], torch.Tensor] = {}
 
-        # Case 1: Harmony `.q4sc` sidecar (+ `.q4sc.json`)
+        # Case 1: Harmony `.q4sc` sidecar (+ `.q4sc.json`), incl. Wave-12 native `HVX_FITQ_T4` (`FTQ1`)
         if len(resolved) == 1 and resolved[0].is_file() and resolved[0].suffix.lower() == ".q4sc":
             q4sc_p = resolved[0]
             json_p = Path(str(q4sc_p) + ".json")
@@ -476,6 +477,12 @@ class SwiftOverlayBank:
                             w = swift_io.dequant_matrix_q8_g64_tile32(blob, sh[0], sh[1], exp_bias=ebias)
                         elif fid == swift_io.Q4_QT_HVX_W6_G64:
                             w = swift_io.dequant_matrix_w6_g64_tile32(blob, sh[0], sh[1], exp_bias=ebias)
+                        elif swift_io.Q4_QT_HVX_FITQ_T2 <= fid <= swift_io.Q4_QT_HVX_FITQ_T4:
+                            w = swift_io.decode_ftq1_blob_f32_np(blob)
+                            if tuple(w.shape) != exp_shape:
+                                raise ValueError(
+                                    f"Sidecar FTQ1 shape mismatch on L{lid} {c_attr}: {w.shape} != {exp_shape}"
+                                )
                         elif fid == swift_io.Q4_QT_BF16:
                             w = swift_io.bf16_u16_to_f32_np(np.frombuffer(blob, dtype="<u2")).reshape(sh)
                         else:
@@ -488,22 +495,26 @@ class SwiftOverlayBank:
                         weights[(lid, p_attr, c_attr)] = torch.from_numpy(w_hf).to(dtype=store_dtype).contiguous()
             return cls(weights, source_desc=f"q4sc:{q4sc_p.name}", activation=activation)
 
-        # Case 2: HF safetensors OR multi-shard GGUF via AttentionWeightSource (returns Harmony tiled)
-        src = swift_io.AttentionWeightSource(resolved, vhead_order="auto")
-        for lid in layer_list:
-            src.clear_cache()
-            is_qsa = lid in swift_io.QSA_LAYERS
-            specs = QSA_PYTORCH_ATTRS if is_qsa else GDN_PYTORCH_ATTRS
-            subkeys = {
-                tid: sub for tid, _, sub, _ in (swift_io.QSA_ATTN_SPECS if is_qsa else swift_io.GDN_ATTN_SPECS)
-            }
-            for tid, p_attr, c_attr, exp_shape in specs:
-                # read_harmony_attention_f32 normalizes into Harmony tiled order;
-                # un-tile GDN V-heads back into PyTorch HF grouped `[16, 2, 128]` order!
-                w_tiled = src.read_harmony_attention_f32(lid, tid, exp_shape, subkeys[tid])
-                w_hf = harmony_tiled_to_hf_grouped_gdn(tid, w_tiled)
-                weights[(lid, p_attr, c_attr)] = torch.from_numpy(w_hf).to(dtype=store_dtype).contiguous()
-        return cls(weights, source_desc=f"{src.kind}:{resolved[0].name}", activation=activation)
+        # Case 2: HF safetensors, multi-shard GGUF, or native FITQ archive via AttentionWeightSource
+        src = swift_io.AttentionWeightSource(resolved, vhead_order="auto", fitq_repo=fitq_repo)
+        try:
+            for lid in layer_list:
+                src.clear_cache()
+                is_qsa = lid in swift_io.QSA_LAYERS
+                specs = QSA_PYTORCH_ATTRS if is_qsa else GDN_PYTORCH_ATTRS
+                subkeys = {
+                    tid: sub for tid, _, sub, _ in (swift_io.QSA_ATTN_SPECS if is_qsa else swift_io.GDN_ATTN_SPECS)
+                }
+                for tid, p_attr, c_attr, exp_shape in specs:
+                    # read_harmony_attention_f32 normalizes into Harmony tiled order;
+                    # un-tile GDN V-heads back into PyTorch HF grouped `[16, 2, 128]` order!
+                    w_tiled = src.read_harmony_attention_f32(lid, tid, exp_shape, subkeys[tid])
+                    w_hf = harmony_tiled_to_hf_grouped_gdn(tid, w_tiled)
+                    weights[(lid, p_attr, c_attr)] = torch.from_numpy(w_hf).to(dtype=store_dtype).contiguous()
+            src_kind = src.kind
+        finally:
+            src.close()
+        return cls(weights, source_desc=f"{src_kind}:{resolved[0].name}", activation=activation)
 
     @contextlib.contextmanager
     def swap_layer_context(
@@ -663,7 +674,15 @@ class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
             hx_dev = hx_device
         self.hx_device = hx_dev
 
-        self.arch = load_arch(str(model_dir), device=device, dtype=self.dtype)
+        # Force writable CPU copies in `fitq-ac` (`expert_source = "copy"`) to prevent
+        # `PROT_READ` safetensors mmap SIGSEGV during layer build / `_apply_hx_layer`!
+        load_sig = inspect.signature(load_arch).parameters
+        arch_kw: Dict[str, Any] = {"device": device, "dtype": self.dtype}
+        if "expert_source" in load_sig:
+            arch_kw["expert_source"] = "copy"
+        self.arch = load_arch(str(model_dir), **arch_kw)
+        if hasattr(self.arch, "expert_source"):
+            self.arch.expert_source = "copy"
         self.takes_app = "app" in inspect.signature(self.arch.run_layer).parameters
         self.hx = g4._open_hx_file(fitq_model_dir, device=hx_dev)
         self.lin_names = self.hx.linear_names()
@@ -1354,6 +1373,7 @@ def run_decoupled_wise_ft_sweep(
     best_full_eval = evaluate_dual_base_swift(
         model, val_base, val_swift, embed_fn, lm_head_w,
         anchor_stride=anchor_stride, max_anchors_per_seq=max_anchors_per_seq,
+        amp_dtype=amp_dtype,
     )
 
     report = {
@@ -1435,6 +1455,7 @@ def export_codistilled_q4d(
     use_fwht_signs: bool = True,
     source_id: str = DEFAULT_DRAFTER_REPO,
     device: torch.device = torch.device("cpu"),
+    amp_dtype: Optional[torch.dtype] = None,
     verify_readback: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -1530,7 +1551,9 @@ def export_codistilled_q4d(
                         dq_rot, _, _ = g4.quant_dequant_midriser_rtn(w_rot, bits=bits)
                     dq = g4.apply_fwht_cols(dq_rot, g4.FWHT_BLOCK)
                     obj.weight.data.copy_(dq.to(dtype=obj.weight.dtype))
-                ev_q = evaluate_dual_base_swift(m_copy, val_base, val_swift, embed_fn, lm_head_w)
+                ev_q = evaluate_dual_base_swift(
+                    m_copy, val_base, val_swift, embed_fn, lm_head_w, amp_dtype=amp_dtype
+                )
                 sim_comp[tag] = {
                     "al_k4_base": ev_q["al_k4_base"],
                     "al_k4_swift": ev_q["al_k4_swift"],
@@ -2157,15 +2180,37 @@ def load_5domain_prompt_ids(
         if repo_s not in sys.path:
             sys.path.insert(0, repo_s)
         from fitq.eval_text import _load_eval_tokens  # type: ignore[import-not-found]
-        default_gz = fitq_repo_dir / "fitq" / "text" / "default_eval.jsonl.gz"
-        eval_src = [str(default_gz)] if default_gz.is_file() else ["default"]
-        ids, _, _, info = _load_eval_tokens(
-            eval_src, str(model_dir), max_rows=max_rows, seq_len=seq_len,
-            score_tokens="auto", kl_mask="auto", trust_remote_code=True,
-        )
-        ids = ids[:max_rows, :seq_len].long().contiguous()
-        raw_meta = info.get("row_domains") or info.get("row_meta") or info.get("sources") or []
-        domains = [classify_domain_5(raw_meta[i] if i < len(raw_meta) else "", i) for i in range(ids.shape[0])]
+
+        eval_sig = inspect.signature(_load_eval_tokens).parameters
+
+        def _call_fitq_tok(src_list: Sequence[str], n_max: int) -> Tuple[torch.Tensor, List[str]]:
+            kw: Dict[str, Any] = {"max_rows": int(n_max), "seq_len": int(seq_len)}
+            if "score_tokens" in eval_sig:
+                kw["score_tokens"] = "auto"
+            if "kl_mask" in eval_sig:
+                kw["kl_mask"] = "auto"
+            if "trust_remote_code" in eval_sig:
+                kw["trust_remote_code"] = True
+            tok_ids, _, _, info = _load_eval_tokens(list(src_list), str(model_dir), **kw)
+            tok_ids = tok_ids[:n_max, :seq_len].long().contiguous()
+            raw_meta = (
+                info.get("row_domains") or info.get("row_meta") or info.get("sources") or info.get("rows") or []
+                if isinstance(info, dict) else []
+            )
+            doms = [classify_domain_5(raw_meta[i] if i < len(raw_meta) else "", i) for i in range(tok_ids.shape[0])]
+            return tok_ids, doms
+
+        calib_gz = fitq_repo_dir / "fitq" / "text" / "default_calib.jsonl.gz"
+        eval_gz = fitq_repo_dir / "fitq" / "text" / "default_eval.jsonl.gz"
+        if calib_gz.is_file() and eval_gz.is_file():
+            # Strictly disjoint corpora when both bundled fitq files exist (zero eval leakage!)
+            n_val = max(5, min(64, int(round(max_rows * val_frac))))
+            tr_ids, tr_doms = _call_fitq_tok([str(calib_gz)], max_rows)
+            va_ids, va_doms = _call_fitq_tok([str(eval_gz)], n_val)
+            return tr_ids, tr_doms, va_ids, va_doms
+
+        eval_src = [str(eval_gz)] if eval_gz.is_file() else ["default"]
+        ids, domains = _call_fitq_tok(eval_src, max_rows)
     else:
         raise ValueError("Provide --prompts-jsonl, --tokens-pt, or --fitq-repo for prompt token loading")
 
@@ -2387,6 +2432,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         [Path(p) for p in args.swift_source],
         activation=args.teacher_activation,
         store_dtype=swift_store_dt,
+        fitq_repo=Path(args.fitq_repo),
     )
     print(
         f"[codistill] SwiftOverlayBank ready: {swift_bank.num_matrices} matrices "
@@ -2447,7 +2493,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # 5. Export winning WiSE-FT checkpoint to W4Q8 .q4d (+ optional W3_G64 GPTQ/GSQ gate)
         if args.export_q4d or args.export_w3_gate:
-            lm_w = teacher.lm_head_weight(drafter_dev, torch.float32)
+            lm_exp_dt = drafter_dt if (drafter_dev.type == "cuda" and drafter_dt in (torch.float16, torch.bfloat16)) else torch.float32
+            lm_w = teacher.lm_head_weight(drafter_dev, lm_exp_dt)
             exp_info = export_codistilled_q4d(
                 drafter,
                 out_w4q8_path=Path(args.export_q4d) if args.export_q4d else None,
@@ -2461,6 +2508,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 use_fwht_signs=args.fwht_signs,
                 source_id=args.drafter_repo,
                 device=drafter_dev,
+                amp_dtype=drafter_dt,
                 verify_readback=True,
             )
             summary["q4d_exports"] = exp_info

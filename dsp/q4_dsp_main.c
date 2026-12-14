@@ -93,6 +93,7 @@ struct q4_dsp_session {
     uint32_t         hw_threads;
     uint32_t         hvx_128b_units;
     uint32_t         hmx_units;
+    uint32_t         session_flags;
     int              initialized;
 
     q4_vtcm_arena_t  vtcm;
@@ -222,6 +223,10 @@ uint32_t q4_session_n_workers(const q4_dsp_session_t *s) {
     return (s && s->pool_started && s->n_workers > 0u) ? s->n_workers : 1u;
 }
 
+uint32_t q4_session_flags(const q4_dsp_session_t *s) {
+    return s ? s->session_flags : 0u;
+}
+
 uint64_t q4_session_watchdog_limit(const q4_dsp_session_t *s) {
     if (s && s->ring && s->ring->watchdog_max_pcycles > 0ULL) {
         return s->ring->watchdog_max_pcycles;
@@ -239,6 +244,23 @@ int q4_session_abort_requested(const q4_dsp_session_t *s) {
         if (__atomic_load_n(&s->ring->shutdown_req, __ATOMIC_ACQUIRE)) return 1;
     }
     return 0;
+}
+
+/* #854: Lightweight live-silicon stage breadcrumb in shared ring DSP control cacheline.
+ * Writes stage tag (0x101..0x10E, never Q4_DSP_FAULT=6) to BOTH last_error and dsp_state
+ * and cleans cacheline to DDR so BOTH --bench-gdn-hmx-pp (dsp_state) and OP=16 (dsp_state +
+ * last_err) report the exact stage on a PD trap. stage == 0 restores last_error=0 & BUSY. */
+void q4_session_set_diag_stage(q4_dsp_session_t *s, uint32_t stage) {
+    if (!s || !s->ring) return;
+    q4_ipc_ring_t *r = s->ring;
+    if (stage != 0u) {
+        __atomic_store_n(&r->last_error, (int32_t)stage, __ATOMIC_RELAXED);
+        __atomic_store_n(&r->dsp_state, stage, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&r->last_error, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&r->dsp_state, (uint32_t)Q4_DSP_BUSY, __ATOMIC_RELEASE);
+    }
+    q4_dcache_clean(&r->cmd_tail, Q4_IPC_CACHELINE);
 }
 
 q4_vtcm_arena_t *q4_session_vtcm(q4_dsp_session_t *s) { return s ? &s->vtcm : NULL; }
@@ -323,6 +345,7 @@ static void q4_session_hmx_thread_entry(void *arg) {
         }
         /* Dekker seq_cst sleep protocol on &q->head */
         atomic_store_explicit(&q->sleeping, 1u, memory_order_seq_cst);
+        __asm__ volatile("barrier" ::: "memory");
         uint32_t cur_h = atomic_load_explicit(&q->head, memory_order_seq_cst);
         if (cur_h == tail &&
             !atomic_load_explicit(&q->stop_req, memory_order_seq_cst)) {
@@ -417,6 +440,7 @@ int q4_session_hmx_submit(q4_dsp_session_t *s, q4_hmx_job_fn_t fn, void *arg) {
     q->slots[h & Q4_HMX_QUEUE_MASK].arg = arg;
     atomic_fetch_add_explicit(&q->inflight, 1u, memory_order_release);
     atomic_store_explicit(&q->head, h + 1u, memory_order_seq_cst);
+    __asm__ volatile("barrier" ::: "memory");
     if (__builtin_expect(atomic_load_explicit(&q->sleeping, memory_order_seq_cst) != 0u, 0)) {
         (void)qurt_futex_wake((void *)&q->head, 1);
     }
@@ -648,6 +672,7 @@ static int q4_run_bench_kernel(q4_dsp_session_t *s, uint32_t kernel_id,
                                int have_hvx_lock,
                                uint64_t *usec, uint64_t *pcycles, float *checksum) {
     if (!s || !s->vtcm.moe.expert_buf[0] || !s->vtcm.moe.expert_buf[1]) return Q4_ERR_OOM_VTCM;
+    const uint32_t k_raw = k;
     if (iters == 0u) iters = 1u;
     if (k < 128u) k = 2048u;
     k &= ~127u;
@@ -819,6 +844,28 @@ static int q4_run_bench_kernel(q4_dsp_session_t *s, uint32_t kernel_id,
             return Q4_ERR_INTERNAL;
         }
         acc = max_err;
+    } else if (kernel_id == 12u) {
+        /* Engine v1.1.0 Upgrade B: Live-silicon A/B GDN prefill benchmark & parity gate!
+         *   k_raw in [16..128] -> batch_k=k_raw (default 64)
+         *   use_ref == 1 -> 8T HVX bt32 WY baseline; use_ref == 0 -> 2-Group Ping-Pong HMX GDN + parity cos! */
+        uint32_t bk = (k_raw >= 16u && k_raw <= 128u) ? k_raw : 64u;
+        uint32_t mode = use_ref ? 0u : 1u;
+        uint64_t gdn_pcyc = 0ULL;
+        uint64_t gdn_usec = 0ULL;
+        float    gdn_cos  = 0.0f;
+        int gdn_rc = q4_deltanet_hmx_pp_bench(s, bk, mode, &gdn_pcyc, &gdn_usec, &gdn_cos);
+        if (gdn_rc != Q4_OK) {
+            uint64_t c1e = HAP_perf_get_pcycles();
+            uint64_t u1e = HAP_perf_get_time_us();
+            if (!have_hvx_lock) (void)qurt_hvx_unlock();
+            *usec = gdn_usec ? gdn_usec : (u1e - u0);
+            *pcycles = gdn_pcyc ? gdn_pcyc : (c1e - c0);
+            *checksum = gdn_cos;
+            return gdn_rc;
+        }
+        if (!have_hvx_lock) (void)qurt_hvx_unlock();
+        *usec = gdn_usec; *pcycles = gdn_pcyc; *checksum = gdn_cos;
+        return Q4_OK;
     }
 
     uint64_t c1 = HAP_perf_get_pcycles();
@@ -1036,7 +1083,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             cpl->out_val[2] = (uint64_t)s->n_workers;
             cpl->out_val[3] = (uint64_t)s->hmx_available;
             cpl->flags     |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT | Q4_DSP_CAP_TWO_PASS_DENSE |
-                              Q4_DSP_CAP_TREE_VERIFY_K8;
+                              Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_TWO_PASS_K2048;
             break;
         case Q4_OP_INIT: {
             if (ring) {
@@ -1460,7 +1507,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 const uint32_t s_tok = cmd->batch_k;
                 const uint32_t l     = cmd->layer_id;
                 const uint32_t n_lay = s->engine.rm_hdr ? s->engine.rm_hdr->n_layers : Q4_TRUNK_LAYERS;
-                if (s_tok > 0u && s_tok <= 1024u && l < n_lay) {
+                if (s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK && l < n_lay) {
                     if (l == 0u && cmd->arg[0]) {
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[0],
                                              (size_t)s_tok * 8192u * sizeof(float));
@@ -1475,7 +1522,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                     }
                 }
                 st = q4_engine_two_pass_dense_pre(&s->engine, cmd, cpl);
-                if (st == Q4_OK && s_tok > 0u && s_tok <= 1024u &&
+                if (st == Q4_OK && s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK &&
                     (cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) &&
                     !(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL)) {
                     uint64_t tva = cmd->aux_vaddr ? cmd->aux_vaddr : s->state.df_taps_vaddr;
@@ -1508,7 +1555,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                                       ? s->engine.rm_hdr->n_experts_used : Q4_TOP_K_EXPERTS;
                 const uint32_t top_k  = cmd->moe_top_k ? (uint32_t)cmd->moe_top_k : hdr_tk;
                 st = q4_engine_two_pass_dense_post(&s->engine, cmd, cpl);
-                if (st == Q4_OK && s_tok > 0u && s_tok <= 1024u && top_k <= Q4_MOE_MAX_TOP_K) {
+                if (st == Q4_OK && s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK && top_k <= Q4_MOE_MAX_TOP_K) {
                     if (cmd->arg[5]) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->arg[5],
                                         (size_t)s_tok * top_k * sizeof(uint16_t));
@@ -1526,7 +1573,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             } else {
                 const uint32_t s_tok = cmd->batch_k;
                 const uint32_t n_exp = s->engine.rm_hdr ? s->engine.rm_hdr->n_experts : Q4_NUM_EXPERTS;
-                if (s_tok > 0u && s_tok <= 1024u && n_exp > 0u && n_exp <= Q4_NUM_EXPERTS &&
+                if (s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK && n_exp > 0u && n_exp <= Q4_NUM_EXPERTS &&
                     cmd->arg[2] && cmd->arg[3] && cmd->arg[4]) {
                     const uint32_t *csr_off = (const uint32_t *)(uintptr_t)cmd->arg[2];
                     q4_dcache_invalidate(csr_off, (size_t)(n_exp + 1u) * sizeof(uint32_t));
@@ -1549,7 +1596,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 const uint32_t l     = cmd->layer_id;
                 const uint32_t n_lay = s->engine.rm_hdr ? s->engine.rm_hdr->n_layers : Q4_TRUNK_LAYERS;
                 st = q4_engine_two_pass_epilogue(&s->engine, cmd, cpl);
-                if (st == Q4_OK && s_tok > 0u && s_tok <= 1024u) {
+                if (st == Q4_OK && s_tok > 0u && s_tok <= Q4_TWO_PASS_MAX_STOK) {
                     if ((cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) &&
                         !(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL)) {
                         uint64_t tva = cmd->aux_vaddr ? cmd->aux_vaddr : s->state.df_taps_vaddr;
@@ -2015,9 +2062,9 @@ int q4_dsp_init_session(
     uint32 flags,
     uint32 *active_workers
 ) {
-    (void)flags;
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_EBADPARM;
+    s->session_flags = flags;
 
     if (ring_dsp_va != 0u) {
         if (ring_bytes < sizeof(q4_ipc_ring_t)) return AEE_EBADPARM;

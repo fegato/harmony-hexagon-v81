@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 gate4_dflash2_v5_ceiling.py — V5-Gate-4 Rule #1 Ceiling & Target-Synchronized
 WiSE-FT Script for `DFlash2` V5 on `AlphaCentauri` Quantized `Qwen4-35B-A3B`.
@@ -1346,12 +1347,13 @@ def _classify_domain_from_meta(meta_entry: Any, idx: int) -> str:
 
 def _open_hx_file(fitq_model_dir: Path, device: torch.device):
     """Compat loader across `fitq` v1.0.4 branches (`fitq.format.reader` / `fitq.format.container`)."""
+    dev_str = str(device)
     try:
         from fitq.format.reader import HxFile  # type: ignore[import-not-found]
-        return HxFile(str(fitq_model_dir), device=device)
+        return HxFile(str(fitq_model_dir), device=dev_str)
     except ImportError:
         from fitq.format.container import HxFile, resolve_weights_path  # type: ignore[import-not-found]
-        return HxFile(str(resolve_weights_path(str(fitq_model_dir))), device=device)
+        return HxFile(str(resolve_weights_path(str(fitq_model_dir))), device=dev_str)
 
 
 def attach_block_input_tap_hook(
@@ -1430,15 +1432,15 @@ def extract_block_input_taps_from_fitq_trunk(
     else:
         default_eval_gz = fitq_repo_dir / "fitq" / "text" / "default_eval.jsonl.gz"
         eval_src = [str(default_eval_gz)] if default_eval_gz.is_file() else ["default"]
-        ids, _vm, _sm, text_info = _load_eval_tokens(
-            eval_src,
-            str(model_dir),
-            max_rows=int(n_rows),
-            seq_len=int(seq_len),
-            score_tokens="auto",
-            kl_mask="auto",
-            trust_remote_code=True,
-        )
+        eval_sig = inspect.signature(_load_eval_tokens).parameters
+        eval_kw: Dict[str, Any] = {"max_rows": int(n_rows), "seq_len": int(seq_len)}
+        if "score_tokens" in eval_sig:
+            eval_kw["score_tokens"] = "auto"
+        if "kl_mask" in eval_sig:
+            eval_kw["kl_mask"] = "auto"
+        if "trust_remote_code" in eval_sig:
+            eval_kw["trust_remote_code"] = True
+        ids, _vm, _sm, text_info = _load_eval_tokens(eval_src, str(model_dir), **eval_kw)
         ids = ids[:n_rows, :seq_len].long().contiguous()
         raw_meta = text_info.get("row_domains") or text_info.get("row_meta") or text_info.get("sources") or text_info.get("rows") or []
         doc_meta = raw_meta if isinstance(raw_meta, (list, tuple)) else []
@@ -1450,7 +1452,14 @@ def extract_block_input_taps_from_fitq_trunk(
     B, S = int(ids.shape[0]), int(ids.shape[1])
     print(f"[tap-capture] Loaded {B} x {S} real eval sequences | domains={domains}", flush=True)
 
-    arch = load_arch(str(model_dir), device=dev, dtype=dt)
+    # Force writable CPU copies in `fitq-ac` (`expert_source = "copy"`) to prevent PROT_READ mmap SIGSEGV!
+    load_sig = inspect.signature(load_arch).parameters
+    arch_kw: Dict[str, Any] = {"device": dev, "dtype": dt}
+    if "expert_source" in load_sig:
+        arch_kw["expert_source"] = "copy"
+    arch = load_arch(str(model_dir), **arch_kw)
+    if hasattr(arch, "expert_source"):
+        arch.expert_source = "copy"
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     hx = _open_hx_file(fitq_model_dir, device=dev)
     lin_names = hx.linear_names()

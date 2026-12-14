@@ -927,7 +927,7 @@ struct __attribute__((aligned(128))) moe_fitq_layer_pipe_s {
     uint32_t                hmx_n_m32;
     int                     hmx_err;
     moe_fitq_hmx_arg_t      hmx_args[2];
-    /* Wave-13B (Arm 31b, Two-Pass Pass B): Flat uint16_t CSR (s_tok = 1..1024, 0 u8 overflow!) */
+    /* Wave-13B (Arm 31b, Two-Pass Pass B): Flat uint16_t CSR (s_tok = 1..2048, 0 u8 overflow!) */
     int                     csr_mode;
     const uint32_t         *csr_off;      /* [n_exp + 1] prefix sums */
     const uint16_t         *csr_tok_idx;  /* [total_pairs] token IDs in [0..s_tok-1] */
@@ -3238,14 +3238,14 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
     uint64_t req_seq = 0ULL;
     int allow_cpu_offload = 0;
-    /* Wave-Partitional Prefill (llama.cpp#25294 / #72 / #84):
+    /* Wave-Partitional Prefill (llama.cpp#25294 / #72 / #84 / #895):
      * When batch_k > 1 and n_real_misses exceeds dynamic Tier-1 staging capacity, partition
-     * unique cold experts into bounded waves <= wave_cap (capped at 32 experts so every
-     * wave fits cleanly inside the 96 MiB staging ring while saturating UFS 4.1 QD8!).
+     * unique cold experts into bounded waves <= wave_cap (up to Q4_MAX_MISSES_PER_LAYER=256
+     * matching the 4x64b ready bitmap so cold layers launch in 1 wave instead of 5-8!).
      * Peeled Tier-2 GPU experts consume zero Tier-1 staging slots and launch together on
      * wave 0 BEFORE shared expert + DSP hits for maximum Tri-Silicon overlap! */
-    uint32_t base_wave_cap = n_misses;
-    uint32_t w0_cnt        = n_misses;
+    uint32_t base_wave_cap = (n_misses > Q4_MAX_MISSES_PER_LAYER) ? Q4_MAX_MISSES_PER_LAYER : n_misses;
+    uint32_t w0_cnt        = base_wave_cap;
     if (n_misses > 0u) {
         if (!mb || (step_flags & Q4_STEP_FLAG_SYNC_ONLY_MISS)) {
             q4_vtcm_preload_drain(ctx);
@@ -3266,14 +3266,16 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             uint32_t dyn_tot  = max_slots - pinned_n;
             uint32_t cap = dyn_tot >> 1;
             if (cap < 4u) cap = (dyn_tot >= 4u) ? 4u : dyn_tot;
-            if (cap > 32u) cap = 32u;
-            if (cap > 0u && n_real_misses > cap) {
-                base_wave_cap = cap;
+            if (cap > Q4_MAX_MISSES_PER_LAYER) cap = Q4_MAX_MISSES_PER_LAYER;
+            if (cap > 0u) {
                 uint32_t dyn_free = (dyn_tot > n_hits_dyn) ? (dyn_tot - n_hits_dyn) : 1u;
                 uint32_t w0_cap   = (dyn_free < cap) ? dyn_free : cap;
-                uint32_t w0_real  = (n_real_misses < w0_cap) ? n_real_misses : w0_cap;
-                w0_cnt = n_peeled + w0_real;
-                if (w0_cnt > Q4_MAX_MISSES_PER_LAYER) w0_cnt = Q4_MAX_MISSES_PER_LAYER;
+                if (n_real_misses > cap || n_real_misses > w0_cap) {
+                    base_wave_cap = cap;
+                    uint32_t w0_real = (n_real_misses < w0_cap) ? n_real_misses : w0_cap;
+                    w0_cnt = n_peeled + w0_real;
+                    if (w0_cnt > Q4_MAX_MISSES_PER_LAYER) w0_cnt = Q4_MAX_MISSES_PER_LAYER;
+                }
             }
         }
         /* Immediately post wave 0 so host GPU/UFS DMA overlaps shared expert + DSP hits! */
@@ -3792,7 +3794,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 /* ============================================================================
  * Wave-13B (Arm 31b): Two-Pass Layer-Major MoE Helpers
  *   1. moe_eval_expert_csr: chunked <= min(64, max_batch_k) fallback/non-FITQ/REF_C
- *      evaluation on flat uint16_t CSR (s_tok = 1..1024, 0 extra malloc, 0 u8 overflow).
+ *      evaluation on flat uint16_t CSR (s_tok = 1..2048, 0 extra malloc, 0 u8 overflow).
  *   2. q4_moe_eval_shared_and_router: Pass A router top-k (w/ Eq. 4 cal) + shared expert.
  *   3. q4_moe_layer_pass_b_csr: Pass B pooled routed MoE over flat uint16_t CSR,
  *      routing EVERY FITQ hit with nt >= 5 through W8A16 Deep-HMX (<=64-tok tiling).
@@ -4487,7 +4489,7 @@ int q4_moe_layer_pass_b_csr(q4_engine_ctx_t *ctx, uint32_t layer_id,
     if (!ctx || !ctx->state || !x_moe || !csr_off || !csr_tok_idx || !csr_w || !y_routed) {
         return Q4_ERR_INVALID_ARG;
     }
-    if (layer_id >= Q4_MAX_LAYERS_TOTAL || s_tok == 0u || s_tok > 1024u) {
+    if (layer_id >= Q4_MAX_LAYERS_TOTAL || s_tok == 0u || s_tok > Q4_TWO_PASS_MAX_STOK) {
         return Q4_ERR_INVALID_ARG;
     }
     const uint32_t dim   = Q4_HIDDEN_SIZE;
@@ -4650,8 +4652,8 @@ int q4_moe_layer_pass_b_csr(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
     q4_miss_mailbox_t *mb = ctx->miss_mb;
     uint64_t req_seq       = 0ULL;
-    uint32_t base_wave_cap = n_misses;
-    uint32_t w0_cnt        = n_misses;
+    uint32_t base_wave_cap = (n_misses > Q4_MAX_MISSES_PER_LAYER) ? Q4_MAX_MISSES_PER_LAYER : n_misses;
+    uint32_t w0_cnt        = base_wave_cap;
     if (n_misses > 0u) {
         if (!mb || (step_flags & Q4_STEP_FLAG_SYNC_ONLY_MISS)) {
             if (slots) {
@@ -4671,12 +4673,14 @@ int q4_moe_layer_pass_b_csr(q4_engine_ctx_t *ctx, uint32_t layer_id,
             uint32_t dyn_tot  = max_slots - pinned_n;
             uint32_t cap = dyn_tot >> 1;
             if (cap < 4u) cap = (dyn_tot >= 4u) ? 4u : dyn_tot;
-            if (cap > 32u) cap = 32u;
-            if (cap > 0u && n_misses > cap) {
-                base_wave_cap = cap;
+            if (cap > Q4_MAX_MISSES_PER_LAYER) cap = Q4_MAX_MISSES_PER_LAYER;
+            if (cap > 0u) {
                 uint32_t dyn_free = (dyn_tot > n_hits_dyn) ? (dyn_tot - n_hits_dyn) : 1u;
                 uint32_t w0_cap   = (dyn_free < cap) ? dyn_free : cap;
-                w0_cnt = (n_misses < w0_cap) ? n_misses : w0_cap;
+                if (n_misses > cap || n_misses > w0_cap) {
+                    base_wave_cap = cap;
+                    w0_cnt = (n_misses < w0_cap) ? n_misses : w0_cap;
+                }
             }
         }
         req_seq = moe_post_miss_wave_csr(mb, layer_id, s_tok, layer_ed, groups,

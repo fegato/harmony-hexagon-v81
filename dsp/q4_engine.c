@@ -171,6 +171,10 @@ uint32_t q4_session_n_workers(const q4_dsp_session_t *sess) {
     pthread_once(&g_host_pool_once, q4_host_pool_init_once);
     return g_host_pool.n_workers;
 }
+uint32_t q4_session_flags(const q4_dsp_session_t *sess) {
+    (void)sess;
+    return 0u;
+}
 uint64_t q4_session_watchdog_limit(const q4_dsp_session_t *sess) {
     (void)sess;
     return Q4_DEFAULT_WATCHDOG_PCYCLES;
@@ -185,6 +189,7 @@ int  q4_session_hmx_submit(q4_dsp_session_t *s, q4_hmx_job_fn_t fn, void *arg) {
 }
 int  q4_session_hmx_wait(q4_dsp_session_t *s)            { (void)s; return Q4_OK; }
 int  q4_session_abort_requested(const q4_dsp_session_t *sess) { (void)sess; return 0; }
+void q4_session_set_diag_stage(q4_dsp_session_t *sess, uint32_t stage) { (void)sess; (void)stage; }
 #endif /* !__hexagon__ */
 
 /* =========================================================================
@@ -803,8 +808,14 @@ static void q4_hc_inj_f16_worker(void *arg, uint32_t wid, uint32_t nw) {
     for (uint32_t t = wid; t < j->batch_k; t += nw) {
         const float *ht = j->hn + (size_t)t * 8192u;
         float *ot = j->inj_out + (size_t)t * Q4_HC_STREAMS;
-        for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
-            ot[c] = q4_hvx_dot_f16_f32_v81(j->w_f16 + (size_t)c * 8192u, ht, 8192u) * j->inv_sh;
+        if ((((uintptr_t)j->w_f16 | (uintptr_t)ht) & 127u) == 0u) {
+            float d4[4];
+            q4_hvx_dot4_f16_f32_v81(j->w_f16, ht, 8192u, d4);
+            for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) ot[c] = d4[c] * j->inv_sh;
+        } else {
+            for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
+                ot[c] = q4_hvx_dot_f16_f32_v81(j->w_f16 + (size_t)c * 8192u, ht, 8192u) * j->inv_sh;
+            }
         }
     }
 }
@@ -996,9 +1007,15 @@ static void q4_hc_prefill_prelude_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
             if (do_inj) {
                 float *ot = j->inj_out + (size_t)t * Q4_HC_STREAMS;
-                for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
-                    ot[c] = q4_hvx_dot_f16_f32_v81(j->w_inj_f16 + (size_t)c * 8192u,
-                                                   l1_hn, 8192u) * j->w_inj_inv_sh;
+                if ((((uintptr_t)j->w_inj_f16 | (uintptr_t)l1_hn) & 127u) == 0u) {
+                    float d4[4];
+                    q4_hvx_dot4_f16_f32_v81(j->w_inj_f16, l1_hn, 8192u, d4);
+                    for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) ot[c] = d4[c] * j->w_inj_inv_sh;
+                } else {
+                    for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
+                        ot[c] = q4_hvx_dot_f16_f32_v81(j->w_inj_f16 + (size_t)c * 8192u,
+                                                       l1_hn, 8192u) * j->w_inj_inv_sh;
+                    }
                 }
             }
             /* Scatter l1_hn -> anti-aliased hn_t32[mi][ti][rl][c][32] (0% L1D conflict misses!) */
@@ -2081,6 +2098,7 @@ void q4_engine_destroy(q4_engine_ctx_t *ctx) {
     free(ctx->buf_moe_y_slots);
     free(ctx->buf_fitq_pipe_ws);
     free(ctx->buf_gdn_wy_scalar);
+    free(ctx->buf_gdn_wy_hmx);
     free(ctx->buf_df_arena);
     free(ctx->buf_shortlist_ws);
     free(ctx->qsa_sel_buf);
@@ -4315,10 +4333,10 @@ int q4_engine_commit_state(q4_engine_ctx_t *ctx, uint32_t n_keep) {
  *   - Q4_OP_TWO_PASS_PASS_A   (16): Single-layer sub-chunk (sk <= 128) dense
  *     + PLE(L1) + Attn HC + GDN/QSA + FFN HC + Shared Expert + Router + save
  *     post-sigmoid h_post_mlp[sk, 4].
- *   - Q4_OP_TWO_PASS_PASS_B   (17): Pooled Routed MoE ONLY across s_tok<=1024
+ *   - Q4_OP_TWO_PASS_PASS_B   (17): Pooled Routed MoE ONLY across s_tok<=2048
  *     tokens via host-built flat uint16_t CSR -> Arm 31a W8A16 Deep-HMX!
  *   - Q4_OP_TWO_PASS_EPILOGUE (18): 8T/6T HVX merge R += h_post_mlp * y_routed
- *     across s_tok<=1024 tokens + L39 seq_len / SAVE_R_TRUNK / output_hc / lm_head.
+ *     across s_tok<=2048 tokens + L39 seq_len / SAVE_R_TRUNK / output_hc / lm_head.
  * ========================================================================= */
 
 int q4_engine_two_pass_pass_a(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {
@@ -4532,7 +4550,7 @@ int q4_engine_two_pass_pass_b(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_
     const uint32_t s_tok    = cmd->batch_k;
     const uint32_t l        = cmd->layer_id;
     const uint32_t n_layers = ctx->rm_hdr ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
-    if (s_tok == 0u || s_tok > 1024u || l >= n_layers) return Q4_ERR_INVALID_ARG;
+    if (s_tok == 0u || s_tok > Q4_TWO_PASS_MAX_STOK || l >= n_layers) return Q4_ERR_INVALID_ARG;
     if (!cmd->arg[0] || !cmd->arg[1] || !cmd->arg[2] || !cmd->arg[3] || !cmd->arg[4]) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -4575,7 +4593,7 @@ int q4_engine_two_pass_epilogue(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cp
     const uint32_t s_tok    = cmd->batch_k;
     const uint32_t l        = cmd->layer_id;
     const uint32_t n_layers = ctx->rm_hdr ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
-    if (s_tok == 0u || s_tok > 1024u || l >= n_layers) return Q4_ERR_INVALID_ARG;
+    if (s_tok == 0u || s_tok > Q4_TWO_PASS_MAX_STOK || l >= n_layers) return Q4_ERR_INVALID_ARG;
     if (!cmd->arg[0] || !cmd->arg[1] || !cmd->arg[2]) return Q4_ERR_INVALID_ARG;
 
     float       *r_all      = (float       *)(uintptr_t)cmd->arg[0];
@@ -4770,7 +4788,7 @@ int q4_engine_two_pass_dense_pre(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_c
     const uint32_t s_tok    = cmd->batch_k;
     const uint32_t l        = cmd->layer_id;
     const uint32_t n_layers = ctx->rm_hdr ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
-    if (s_tok == 0u || s_tok > 1024u || l >= n_layers) return Q4_ERR_INVALID_ARG;
+    if (s_tok == 0u || s_tok > Q4_TWO_PASS_MAX_STOK || l >= n_layers) return Q4_ERR_INVALID_ARG;
     if (cmd->flags & Q4_STEP_FLAG_VERIFY_NOMUT) return Q4_ERR_INVALID_ARG;
     if (!cmd->arg[0] || !cmd->arg[1] || !cmd->arg[2] || !cmd->arg[3] || !cmd->arg[4]) {
         return Q4_ERR_INVALID_ARG;
@@ -4996,7 +5014,7 @@ int q4_engine_two_pass_dense_post(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_
     const uint32_t s_tok    = cmd->batch_k;
     const uint32_t l        = cmd->layer_id;
     const uint32_t n_layers = ctx->rm_hdr ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
-    if (s_tok == 0u || s_tok > 1024u || l >= n_layers) return Q4_ERR_INVALID_ARG;
+    if (s_tok == 0u || s_tok > Q4_TWO_PASS_MAX_STOK || l >= n_layers) return Q4_ERR_INVALID_ARG;
     if (cmd->flags & Q4_STEP_FLAG_VERIFY_NOMUT) return Q4_ERR_INVALID_ARG;
     if (cmd->moe_top_k > Q4_MOE_MAX_TOP_K ||
         cmd->moe_norm_cal > Q4_MOE_CAL_TOKEN_ALPHA ||

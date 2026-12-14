@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * spec_decode.c - Prefill + lossless speculative decoding orchestrator
  *
  * Supports:
@@ -307,205 +309,267 @@ uint32_t q4_ngram_draft(const int32_t *hist, size_t hist_len,
 }
 
 /* ============================================================================
- * #245: O(1) Amortized Online Blumer Suffix Automaton (SAM)
- *   - Bounded 65,536-state flat pool (0 per-token malloc; sliding rebuild over
- *     trailing 16,384 tokens once capacity is reached -> O(1) at 1M ctx!).
- *   - Open-addressed hash table (262,144 slots) + per-state singly-linked edge
- *     list so Blumer state cloning copies strictly deg(q) edges.
- *   - Separate online match cursor computes exact longest PRIOR suffix length
- *     and endpos BEFORE extending with the current token -> ~5 ns draft query!
+ * #877 Clean-Room Dual-SAM v2.1: Intrusive Reverse-Chain Suffix Matcher
+ *   - Replaces bounded 65K Blumer SAM / 16K rebuild stall with a growable
+ *     intrusive reverse-chain prev_same[i] (O(1) incremental append, zero
+ *     rebuild stalls, scales cleanly to 1M+ contexts; 528 KiB initial RAM).
+ *   - Bounded <= 512-hit reverse scan over 2-gram hash chains (< 20 us).
+ *   - Dual-source origin tracking: prompt-confirmed matches (p + 1 < prompt_end)
+ *     are prioritized over intra-gen matches on equal suffix length.
+ *   - last_divergence truncation: when >= 2 tied longest-suffix matches share a
+ *     non-empty continuation prefix and disagree at earliest offset d >= 1,
+ *     truncates proposed draft length to d to avoid wasting verify slots past
+ *     renamed variables/identifiers.
  * ============================================================================ */
-#define Q4_SAM_MAX_STATES  65534u
-#define Q4_SAM_MAX_EDGES   131072u
-#define Q4_SAM_HT_CAP      262144u /* power of 2; load <= 50% */
-#define Q4_SAM_HT_MASK     (Q4_SAM_HT_CAP - 1u)
-#define Q4_SAM_REBUILD_WIN 16384u
-#define Q4_SAM_NONE_ST     0xFFFFu
-#define Q4_SAM_NONE_E      0xFFFFFFFFu
-
-typedef struct q4_sam_state {
-    uint32_t len;
-    uint32_t endpos;
-    uint32_t head_e;
-    uint16_t link;
-    uint16_t pad;
-} q4_sam_state_t;
-
-typedef struct q4_sam_edge {
-    int32_t  tok;
-    uint32_t next_e;
-    uint16_t from;
-    uint16_t to;
-} q4_sam_edge_t;
+#define Q4_SAM_HT_CAP        131072u /* power of 2 -> 512 KiB L2-resident head table */
+#define Q4_SAM_HT_MASK       (Q4_SAM_HT_CAP - 1u)
+#define Q4_SAM_INIT_CAP      4096u
+#define Q4_SAM_NONE_POS      0xFFFFFFFFu
+#define Q4_SAM_MAX_SCAN_HITS 512u
+#define Q4_SAM_MAX_MATCH_LEN 256u
+#define Q4_SAM_MAX_TIED      16u
 
 struct q4_sam {
-    q4_sam_state_t *st;
-    q4_sam_edge_t  *edges;
-    uint32_t       *ht;
-    uint32_t        n_states;
-    uint32_t        n_edges;
-    uint16_t        last;
-    uint16_t        match_st;
-    uint32_t        match_len;
-    uint32_t        best_len;
-    uint32_t        best_endpos;
+    uint32_t *head_2g;        /* [Q4_SAM_HT_CAP] newest pos for 2-gram hash bucket */
+    uint32_t *prev_same;      /* [cap] intrusive reverse chain to prior pos in bucket */
+    size_t    cap;            /* allocated entries in prev_same */
+    size_t    n_tok;          /* number of indexed tokens [0 .. n_tok - 1] */
+    size_t    prompt_end;     /* dual-source boundary: p + 1 < prompt_end => prompt-origin */
+    uint32_t  best_len;       /* longest prior suffix match length at latest push */
+    uint32_t  best_endpos;    /* chosen match end position in hist */
+    uint32_t  best_agree_len; /* last_divergence cap (<= Q4_SAM_MAX_DRAFT_K) */
+    bool      best_is_prompt; /* true iff chosen match originates strictly inside prompt */
+    bool      best_diverged;  /* true iff tied longest matches diverged at d >= 1 */
 };
 
-static inline uint32_t sam_hash(uint16_t st, int32_t tok) {
-    uint64_t x = ((uint64_t)st << 32) ^ (uint32_t)tok;
+static inline uint32_t sam_hash2(int32_t prev_tok, int32_t cur_tok) {
+    uint64_t x = ((uint64_t)(uint32_t)prev_tok << 32) ^ (uint64_t)(uint32_t)cur_tok;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return (uint32_t)(x ^ (x >> 31)) & Q4_SAM_HT_MASK;
 }
 
-static inline uint32_t sam_find_edge(const q4_sam_t *s, uint16_t from, int32_t tok) {
-    uint32_t slot = sam_hash(from, tok);
-    for (;;) {
-        uint32_t ei = s->ht[slot];
-        if (ei == Q4_SAM_NONE_E) return Q4_SAM_NONE_E;
-        const q4_sam_edge_t *e = &s->edges[ei];
-        if (e->from == from && e->tok == tok) return ei;
-        slot = (slot + 1u) & Q4_SAM_HT_MASK;
+static bool sam_ensure_cap(q4_sam_t *s, size_t need) {
+    if (need <= s->cap) return true;
+    size_t nc = (s->cap > 0u) ? s->cap : Q4_SAM_INIT_CAP;
+    while (nc < need) {
+        if (nc > (SIZE_MAX / 2u) / sizeof(uint32_t)) return false;
+        nc *= 2u;
     }
-}
-
-static inline void sam_add_edge(q4_sam_t *s, uint16_t from, int32_t tok, uint16_t to) {
-    if (s->n_edges >= Q4_SAM_MAX_EDGES) return;
-    uint32_t ei = s->n_edges++;
-    s->edges[ei].tok    = tok;
-    s->edges[ei].from   = from;
-    s->edges[ei].to     = to;
-    s->edges[ei].next_e = s->st[from].head_e;
-    s->st[from].head_e  = ei;
-    uint32_t slot = sam_hash(from, tok);
-    while (s->ht[slot] != Q4_SAM_NONE_E) slot = (slot + 1u) & Q4_SAM_HT_MASK;
-    s->ht[slot] = ei;
+    uint32_t *np = (uint32_t *)realloc(s->prev_same, nc * sizeof(uint32_t));
+    if (!np) return false;
+    s->prev_same = np;
+    s->cap       = nc;
+    return true;
 }
 
 void q4_sam_reset(q4_sam_t *s) {
     if (!s) return;
-    memset(s->ht, 0xFF, Q4_SAM_HT_CAP * sizeof(uint32_t));
-    s->n_states     = 1u;
-    s->n_edges      = 0u;
-    s->st[0].len    = 0u;
-    s->st[0].endpos = 0u;
-    s->st[0].head_e = Q4_SAM_NONE_E;
-    s->st[0].link   = Q4_SAM_NONE_ST;
-    s->last         = 0u;
-    s->match_st     = 0u;
-    s->match_len    = 0u;
-    s->best_len     = 0u;
-    s->best_endpos  = 0u;
+    memset(s->head_2g, 0xFF, Q4_SAM_HT_CAP * sizeof(uint32_t));
+    s->n_tok          = 0u;
+    s->prompt_end     = 0u;
+    s->best_len       = 0u;
+    s->best_endpos    = 0u;
+    s->best_agree_len = Q4_SAM_MAX_DRAFT_K;
+    s->best_is_prompt = false;
+    s->best_diverged  = false;
 }
 
 q4_sam_t *q4_sam_create(void) {
     q4_sam_t *s = (q4_sam_t *)calloc(1, sizeof(*s));
     if (!s) return NULL;
-    s->st    = (q4_sam_state_t *)malloc((Q4_SAM_MAX_STATES + 2u) * sizeof(q4_sam_state_t));
-    s->edges = (q4_sam_edge_t  *)malloc(Q4_SAM_MAX_EDGES * sizeof(q4_sam_edge_t));
-    s->ht    = (uint32_t       *)malloc(Q4_SAM_HT_CAP * sizeof(uint32_t));
-    if (!s->st || !s->edges || !s->ht) {
+    s->head_2g   = (uint32_t *)malloc(Q4_SAM_HT_CAP * sizeof(uint32_t));
+    s->prev_same = (uint32_t *)malloc(Q4_SAM_INIT_CAP * sizeof(uint32_t));
+    if (!s->head_2g || !s->prev_same) {
         q4_sam_destroy(s);
         return NULL;
     }
+    s->cap = Q4_SAM_INIT_CAP;
     q4_sam_reset(s);
     return s;
 }
 
 void q4_sam_destroy(q4_sam_t *s) {
     if (!s) return;
-    free(s->st); free(s->edges); free(s->ht); free(s);
+    free(s->head_2g);
+    free(s->prev_same);
+    free(s);
 }
 
-static void sam_extend_raw(q4_sam_t *s, int32_t tok, uint32_t pos) {
-    /* 1. Advance online match cursor on `tok` against strictly PRIOR history [0..pos-1] */
-    uint16_t ms = s->match_st;
-    uint32_t ml = s->match_len;
-    while (ms != 0u && sam_find_edge(s, ms, tok) == Q4_SAM_NONE_E) {
-        ms = s->st[ms].link;
-        ml = s->st[ms].len;
+void q4_sam_mark_prompt_end(q4_sam_t *s, size_t prompt_len) {
+    if (!s) return;
+    s->prompt_end = prompt_len;
+    if (s->best_len > 0u && (size_t)s->best_endpos + 1u < prompt_len) {
+        s->best_is_prompt = true;
     }
-    uint32_t mei = sam_find_edge(s, ms, tok);
-    if (mei != Q4_SAM_NONE_E) {
-        ms = s->edges[mei].to;
-        ml++;
-        s->best_len    = ml;
-        s->best_endpos = s->st[ms].endpos;
-    } else {
-        ms = 0u;
-        ml = 0u;
-        s->best_len    = 0u;
-        s->best_endpos = 0u;
-    }
-    s->match_st  = ms;
-    s->match_len = ml;
+}
 
-    /* 2. Blumer online state extension */
-    uint16_t cur = (uint16_t)(s->n_states++);
-    s->st[cur].len    = s->st[s->last].len + 1u;
-    s->st[cur].endpos = pos;
-    s->st[cur].head_e = Q4_SAM_NONE_E;
-    s->st[cur].link   = 0u;
-
-    uint16_t p = s->last;
-    uint32_t ei = Q4_SAM_NONE_E;
-    while (p != Q4_SAM_NONE_ST && (ei = sam_find_edge(s, p, tok)) == Q4_SAM_NONE_E) {
-        sam_add_edge(s, p, tok, cur);
-        p = s->st[p].link;
-    }
-    if (p == Q4_SAM_NONE_ST) {
-        s->st[cur].link = 0u;
+static inline void sam_append_only(q4_sam_t *s, const int32_t *hist, size_t pos) {
+    if (pos == 0u) {
+        s->prev_same[0] = Q4_SAM_NONE_POS;
     } else {
-        uint16_t q = s->edges[ei].to;
-        if (s->st[p].len + 1u == s->st[q].len) {
-            s->st[cur].link = q;
-        } else {
-            uint16_t clone = (uint16_t)(s->n_states++);
-            s->st[clone].len    = s->st[p].len + 1u;
-            s->st[clone].endpos = s->st[q].endpos;
-            s->st[clone].head_e = Q4_SAM_NONE_E;
-            s->st[clone].link   = s->st[q].link;
-            for (uint32_t ce = s->st[q].head_e; ce != Q4_SAM_NONE_E; ce = s->edges[ce].next_e) {
-                sam_add_edge(s, clone, s->edges[ce].tok, s->edges[ce].to);
+        uint32_t h = sam_hash2(hist[pos - 1u], hist[pos]);
+        s->prev_same[pos] = s->head_2g[h];
+        s->head_2g[h]     = (uint32_t)pos;
+    }
+    s->n_tok = pos + 1u;
+}
+
+static void sam_check_divergence_list(const int32_t *hist, size_t hist_len,
+                                      uint32_t best_pos,
+                                      const uint32_t *tied_pos, uint32_t n_tied,
+                                      uint32_t *io_agree_cap, bool *io_diverged) {
+    for (uint32_t ti = 0u; ti < n_tied; ti++) {
+        uint32_t tp = tied_pos[ti];
+        if (tp == best_pos) continue;
+        uint32_t d = 0u;
+        uint32_t cap = *io_agree_cap;
+        while (d < cap &&
+               (size_t)best_pos + 1u + d < hist_len &&
+               (size_t)tp + 1u + d < hist_len) {
+            if (hist[best_pos + 1u + d] != hist[tp + 1u + d]) {
+                if (d > 0u) {
+                    *io_agree_cap = d;
+                    *io_diverged  = true;
+                }
+                break;
             }
-            while (p != Q4_SAM_NONE_ST) {
-                uint32_t pe = sam_find_edge(s, p, tok);
-                if (pe == Q4_SAM_NONE_E || s->edges[pe].to != q) break;
-                s->edges[pe].to = clone;
-                p = s->st[p].link;
-            }
-            s->st[q].link = s->st[cur].link = clone;
-            if (s->match_st == q && s->match_len <= s->st[clone].len) {
-                s->match_st = clone;
-            }
+            d++;
         }
     }
-    /* Bounded 8-hop suffix-link endpos refresh -> prefers most-recent occurrence in strict O(1)! */
-    uint16_t up = s->st[cur].link;
-    for (uint32_t hops = 0u; hops < 8u && up != 0u && up != Q4_SAM_NONE_ST; hops++) {
-        s->st[up].endpos = pos;
-        up = s->st[up].link;
+}
+
+static void sam_query_at(q4_sam_t *s, const int32_t *hist, size_t pos) {
+    s->best_len       = 0u;
+    s->best_endpos    = 0u;
+    s->best_agree_len = Q4_SAM_MAX_DRAFT_K;
+    s->best_is_prompt = false;
+    s->best_diverged  = false;
+    if (pos < 2u) return;
+
+    const int32_t cur_tok  = hist[pos];
+    const int32_t prev_tok = hist[pos - 1u];
+    const uint32_t h       = sam_hash2(prev_tok, cur_tok);
+
+    uint32_t p_best_len = 0u, p_best_pos = 0u, p_n_tied = 0u;
+    uint32_t a_best_len = 0u, a_best_pos = 0u, a_n_tied = 0u;
+    uint32_t p_tied[Q4_SAM_MAX_TIED];
+    uint32_t a_tied[Q4_SAM_MAX_TIED];
+
+    uint32_t p = s->head_2g[h];
+    for (uint32_t steps = 0u; p != Q4_SAM_NONE_POS && steps < Q4_SAM_MAX_SCAN_HITS; steps++) {
+        uint32_t next_p = (p < s->n_tok) ? s->prev_same[p] : Q4_SAM_NONE_POS;
+        if (p >= 1u && (size_t)p < pos &&
+            hist[p] == cur_tok && hist[p - 1u] == prev_tok) {
+            uint32_t L = 2u;
+            uint32_t max_back = (p < Q4_SAM_MAX_MATCH_LEN) ? p : Q4_SAM_MAX_MATCH_LEN;
+            while (L <= max_back && hist[p - L] == hist[pos - L]) {
+                L++;
+            }
+
+            if (L > a_best_len) {
+                a_best_len = L;
+                a_best_pos = p;
+                a_tied[0]  = p;
+                a_n_tied   = 1u;
+            } else if (L == a_best_len && a_n_tied < Q4_SAM_MAX_TIED) {
+                a_tied[a_n_tied++] = p;
+            }
+
+            if (s->prompt_end > 0u && (size_t)p + 1u < s->prompt_end) {
+                if (L > p_best_len) {
+                    p_best_len = L;
+                    p_best_pos = p;
+                    p_tied[0]  = p;
+                    p_n_tied   = 1u;
+                } else if (L == p_best_len && p_n_tied < Q4_SAM_MAX_TIED) {
+                    p_tied[p_n_tied++] = p;
+                }
+            }
+        }
+        p = next_p;
     }
-    s->last = cur;
+
+    if (a_best_len == 0u) return;
+
+    /* Dual-source priority: prefer prompt-confirmed match when tied on longest length */
+    uint32_t best_len = a_best_len;
+    uint32_t best_pos = a_best_pos;
+    bool     is_pr    = false;
+    if (p_best_len >= a_best_len && p_best_len > 0u) {
+        best_len = p_best_len;
+        best_pos = p_best_pos;
+        is_pr    = true;
+    }
+
+    /* last_divergence truncation across tied longest-suffix matches */
+    const size_t hist_len = pos + 1u;
+    uint32_t agree_cap    = Q4_SAM_MAX_DRAFT_K;
+    bool     diverged     = false;
+    sam_check_divergence_list(hist, hist_len, best_pos, a_tied, a_n_tied, &agree_cap, &diverged);
+    if (is_pr && p_n_tied > 1u) {
+        sam_check_divergence_list(hist, hist_len, best_pos, p_tied, p_n_tied, &agree_cap, &diverged);
+    }
+
+    s->best_len       = best_len;
+    s->best_endpos    = best_pos;
+    s->best_agree_len = agree_cap;
+    s->best_is_prompt = is_pr;
+    s->best_diverged  = diverged;
 }
 
 void q4_sam_push(q4_sam_t *s, const int32_t *hist, size_t hist_len_after_tok) {
     if (!s || !hist || hist_len_after_tok == 0u) return;
-    if (s->n_states + 2u >= Q4_SAM_MAX_STATES || s->n_edges + 256u >= Q4_SAM_MAX_EDGES) {
+    if (hist_len_after_tok > (size_t)(Q4_SAM_NONE_POS - 1u)) return;
+    const size_t pos = hist_len_after_tok - 1u;
+    if (pos < s->n_tok) {
+        size_t saved_pe = s->prompt_end;
         q4_sam_reset(s);
-        size_t w0 = (hist_len_after_tok > Q4_SAM_REBUILD_WIN)
-                  ? (hist_len_after_tok - Q4_SAM_REBUILD_WIN) : 0u;
-        for (size_t i = w0; i < hist_len_after_tok; i++) {
-            sam_extend_raw(s, hist[i], (uint32_t)i);
-        }
-        return;
+        s->prompt_end = (saved_pe <= hist_len_after_tok) ? saved_pe : 0u;
     }
-    size_t pos = hist_len_after_tok - 1u;
-    sam_extend_raw(s, hist[pos], (uint32_t)pos);
+    if (!sam_ensure_cap(s, hist_len_after_tok)) return;
+    while (s->n_tok < pos) {
+        sam_append_only(s, hist, s->n_tok);
+    }
+    sam_query_at(s, hist, pos);
+    sam_append_only(s, hist, pos);
+}
+
+void q4_sam_push_batch(q4_sam_t *s, const int32_t *hist, size_t n_tok) {
+    if (!s || !hist || n_tok == 0u) return;
+    if (n_tok > (size_t)(Q4_SAM_NONE_POS - 1u)) return;
+    if (n_tok <= s->n_tok) {
+        size_t saved_pe = s->prompt_end;
+        q4_sam_reset(s);
+        s->prompt_end = (saved_pe <= n_tok) ? saved_pe : 0u;
+    }
+    if (!sam_ensure_cap(s, n_tok)) return;
+    const size_t last_pos = n_tok - 1u;
+    while (s->n_tok < last_pos) {
+        sam_append_only(s, hist, s->n_tok);
+    }
+    sam_query_at(s, hist, last_pos);
+    sam_append_only(s, hist, last_pos);
 }
 
 uint32_t q4_sam_last_match_len(const q4_sam_t *s) {
     return s ? s->best_len : 0u;
+}
+
+bool q4_sam_last_match_is_prompt(const q4_sam_t *s) {
+    return s ? s->best_is_prompt : false;
+}
+
+bool q4_sam_last_diverged(const q4_sam_t *s) {
+    return s ? s->best_diverged : false;
+}
+
+uint32_t q4_sam_last_agree_len(const q4_sam_t *s) {
+    return s ? s->best_agree_len : 0u;
+}
+
+size_t q4_sam_indexed_len(const q4_sam_t *s) {
+    return s ? s->n_tok : 0u;
 }
 
 bool q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_t min_repeats) {
@@ -534,6 +598,10 @@ uint32_t q4_sam_draft(const q4_sam_t *s, const int32_t *hist, size_t hist_len,
     if (start >= hist_len) return 0u;
     size_t avail = hist_len - start;
     uint32_t take = (avail < (size_t)max_draft) ? (uint32_t)avail : max_draft;
+    if (s->best_diverged && take > s->best_agree_len) {
+        take = s->best_agree_len;
+    }
+    if (take == 0u) return 0u;
     memcpy(out_drafts, hist + start, (size_t)take * sizeof(int32_t));
     return take;
 }
@@ -1469,6 +1537,15 @@ uint32_t q4_spec_choose_df2_draft_n(const q4_gen_params_t *gp,
         }
     } else if (gp->draft_adaptive) {
         dn = q4_df2_adapt_k_choose_draft_n(df2_adapt, rem_toks, ctx_rem, Q4_DF_RING_SIZE);
+        /* #864 / #841 Lever #1: Cap effective draft K <= 4 (draft_n <= 3) while MoE
+         * cache_hit_pct < 85% after warmup cycles so cold / 12 GB runs never double
+         * UFS expert misses at K=6/K=8 (cur_hit_pct <= 0.0 -> RAM-resident/unmeasured). */
+        if (df2_adapt &&
+            (df2_adapt->k4_cycles + df2_adapt->k6_cycles + df2_adapt->k8_cycles) >= Q4_DF2_ADAPT_CACHE_WARMUP_STEPS &&
+            cur_hit_pct > 0.0 && cur_hit_pct < Q4_DF2_ADAPT_CACHE_HIT_MIN_PCT &&
+            dn > 3u) {
+            dn = 3u;
+        }
         if (gp->draft_n > 0 && gp->draft_n != 3 && (uint32_t)gp->draft_n < dn) {
             dn = (uint32_t)gp->draft_n;
         }
@@ -1547,10 +1624,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
     q4_sam_t *sam = may_ngram ? q4_sam_create() : NULL;
     if (sam) {
-        size_t s0 = (n_prompt > Q4_SAM_REBUILD_WIN) ? ((size_t)n_prompt - Q4_SAM_REBUILD_WIN) : 0u;
-        for (size_t si = s0; si < (size_t)n_prompt; si++) {
-            q4_sam_push(sam, hist, si + 1u);
-        }
+        q4_sam_mark_prompt_end(sam, (size_t)n_prompt);
+        q4_sam_push_batch(sam, hist, (size_t)n_prompt);
     }
 
     float *target_logits = (float *)malloc(max_k * (size_t)vocab * sizeof(float));
@@ -1974,10 +2049,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         /* Select mode and draft length for this step */
         uint32_t dn = 0;
         double cur_hit_pct = 0.0;
-        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram) && q4_engine_ecache(eng)) {
+        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram || gp.draft_adaptive) &&
+            q4_engine_ecache(eng)) {
             q4_expert_cache_stats_t ecs;
             q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
-            if (ecs.turn_lookups > 0) cur_hit_pct = ecs.turn_hit_rate_pct;
+            if (ecs.turn_lookups > 0) {
+                cur_hit_pct = (ecs.turn_hit_rate_pct > 0.0) ? ecs.turn_hit_rate_pct : 1e-6;
+            }
         }
         uint32_t sam_cap = q4_sam_adaptive_cap(gp.sam_max_k, sam_chained, cur_hit_pct);
         if (sam_cap > alloc_sam_cap) sam_cap = alloc_sam_cap;
@@ -2636,14 +2714,23 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (!n_force_tc && !n_force_pt && !(has_forced_pt && in_think)) {
                         q4_spec_mode_t nmode = Q4_SPEC_OFF;
                         uint32_t nd = 0u;
+                        double next_hit_pct = cur_hit_pct;
+                        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || gp.draft_adaptive) &&
+                            q4_engine_ecache(eng)) {
+                            q4_expert_cache_stats_t necs;
+                            q4_ecache_get_stats(q4_engine_ecache(eng), &necs);
+                            if (necs.turn_lookups > 0) {
+                                next_hit_pct = (necs.turn_hit_rate_pct > 0.0) ? necs.turn_hit_rate_pct : 1e-6;
+                            }
+                        }
                         uint32_t max_ctx = q4_engine_max_context(eng);
                         uint32_t next_ctx_rem = (max_ctx > new_pos) ? (max_ctx - new_pos) : 0u;
                         if (gp.spec_mode == Q4_SPEC_DFLASH2) {
                             nmode = Q4_SPEC_DFLASH2;
                             nd = q4_spec_choose_df2_draft_n(&gp, tree_cap_ok, &df2_adapt, next_rem, next_ctx_rem,
-                                                            ema_acc, cur_hit_pct, 3u);
+                                                            ema_acc, next_hit_pct, 3u);
                         } else if (gp.spec_mode == Q4_SPEC_AUTO) {
-                            q4_spec_auto_choose_cost(hw, cur_hit_pct, ema_acc, &scost, gp.hybrid_spec, &nmode, &nd);
+                            q4_spec_auto_choose_cost(hw, next_hit_pct, ema_acc, &scost, gp.hybrid_spec, &nmode, &nd);
                             if (gp.draft_n > 0 && nmode != Q4_SPEC_OFF &&
                                 !(nmode == Q4_SPEC_DFLASH2 && (tree_cap_ok || gp.draft_adaptive))) {
                                 nd = (uint32_t)gp.draft_n;
@@ -2653,7 +2740,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 q4_spec_hybrid_hyst_apply(&next_hyst, hw, active_loop_mode, &nmode, &nd);
                                 if (nmode == Q4_SPEC_DFLASH2 && (tree_cap_ok || gp.draft_adaptive)) {
                                     nd = q4_spec_choose_df2_draft_n(&gp, tree_cap_ok, &df2_adapt, next_rem, next_ctx_rem,
-                                                                    ema_acc, cur_hit_pct, nd);
+                                                                    ema_acc, next_hit_pct, nd);
                                 } else if (gp.draft_n > 0 && nmode == Q4_SPEC_MTP) {
                                     nd = (uint32_t)gp.draft_n;
                                     if (nd > Q4_MAX_DRAFT_K - 1u) nd = Q4_MAX_DRAFT_K - 1u;
@@ -2733,6 +2820,30 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 pf_df2_pos      = new_pos;
                 pf_df2_n        = pf_got;
                 pf_df2_draft_ms = fuse_ms;
+                /* #811: Kick async Engram PLE prefetch immediately after OP=19 draft selection
+                 * for K=2..8 verify tokens [cur_tok, pf_df2_toks[0..pf_got-1]]! On warm CLOCK cache
+                 * this completes inline in <8 us (0 worker wakeups); on cold UFS misses it overlaps
+                 * MTP catchup, timing updates, loop setup, token_embd read, and Layer 0! */
+                bool pf_would_fork = false;
+                if (pf_got_top2) {
+                    for (uint32_t d = 0u; d < pf_got && d < 7u; d++) {
+                        if (isfinite(pf_df2_probs[d]) && isfinite(pf_df2_probs2[d]) &&
+                            pf_df2_probs[d] < Q4_TREE_FORK_P1_MAX &&
+                            pf_df2_probs2[d] >= Q4_TREE_FORK_P2_MIN &&
+                            pf_df2_toks2[d] != pf_df2_toks[d]) {
+                            pf_would_fork = true;
+                            break;
+                        }
+                    }
+                }
+                if (!pf_would_fork && hist_len == (size_t)new_pos + 1u &&
+                    hist_len + (size_t)pf_got <= max_hist) {
+                    for (uint32_t d = 0u; d < pf_got; d++) {
+                        hist[hist_len + d] = pf_df2_toks[d];
+                    }
+                    (void)q4_engine_prefetch_ple_chunk(eng, hist, hist_len + (size_t)pf_got,
+                                                       new_pos, 1u + pf_got, 8u);
+                }
             } else {
                 pf_df2_valid    = false;
                 pf_df2_has_top2 = false;

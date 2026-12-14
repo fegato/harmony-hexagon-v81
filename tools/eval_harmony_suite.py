@@ -12,6 +12,12 @@ BF16 reference teacher, or Harmony Android OpenAI server) across:
        - `long_context` (15): 2K-8K token multi-needle + strict JSON schema adherence
   2. `bfcl` (`BFCL v4`-style Function-Calling / Tool-Use):
        - AST-verified tool name + strict typed argument exact match & abstention
+  3. `arabic_rtl` (12 real-life Arabic RTL & Gulf/Saudi tasks):
+       - Modern Standard Arabic math & logic reasoning (Western + Arabic-Indic digits)
+       - Arabic <-> English technical translation (deterministic script + concept rubric)
+       - Arabic structured JSON extraction (strict typed schema + normalized Arabic text)
+       - Arabic coding explanation + LTR fenced Python code (sandboxed assertions)
+       - Gulf / Saudi cultural & currency (`SAR` / `⃁` U+20C1) comprehension
 
 Supports `--mode {R0_base, R0_swift, R3_swift_rsi}` (directly invoking shipped
 `tools/harmony_rsi.py` for verifiable RSI), resume-safe JSONL checkpointing,
@@ -73,7 +79,7 @@ import harmony_rsi as hrsi
 
 SCHEMA_VERSION = "harmony_eval_suite_v1"
 VALID_MODES = ("R0_base", "R0_swift", "R3_swift_rsi")
-VALID_SUITES = ("strat60", "bfcl", "all")
+VALID_SUITES = ("strat60", "bfcl", "arabic_rtl", "all")
 
 _BUCKET_TO_RSI_DOMAIN: dict[str, str] = {
     "coding": "code",
@@ -101,14 +107,24 @@ _EXTRA_SYSTEM_PROMPTS: dict[str, str] = {
         "abstain from calling any tool whenever no declared function matches the "
         "user's task or required capability."
     ),
+    "arabic_rtl": (
+        "You are Harmony, a high-precision bilingual Arabic and English assistant "
+        "running locally on Snapdragon Hexagon NPU and Adreno Vulkan silicon. "
+        "Follow every formatting instruction strictly: write clear Modern Standard "
+        "Arabic (RTL) when requested, place final numeric answers inside \\boxed{}, "
+        "return ONLY a single valid fenced ```json``` object for JSON extraction "
+        "tasks with exact key names and primitive types, and combine clear Arabic "
+        "prose explanations with clean LTR fenced ```python``` code blocks for "
+        "programming tasks."
+    ),
 }
 
 
 @dataclass(frozen=True)
 class EvalTask:
     task_id: str
-    suite: str          # "strat60" | "bfcl"
-    bucket: str         # "math" | "coding" | "reasoning" | "long_context" | "bfcl"
+    suite: str          # "strat60" | "bfcl" | "arabic_rtl"
+    bucket: str         # "math" | "coding" | "reasoning" | "long_context" | "bfcl" | "arabic_rtl"
     prompt: str
     expected: Any       # str (math/mcq), dict (long_context schema/values), list[dict] (bfcl)
     test_code: str = "" # hidden assertions for coding bucket
@@ -633,6 +649,248 @@ def grade_bfcl(
 
 
 # ---------------------------------------------------------------------------
+# Strict Arabic RTL & Gulf/Saudi Deterministic Grader (`arabic_rtl`)
+# ---------------------------------------------------------------------------
+
+_ARABIC_DIGIT_TRANS = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬",
+    "01234567890123456789.,",
+)
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A\u0671]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+_FENCED_BLOCK_RE = re.compile(r"```[\w+-]*\s*\n.*?```", re.DOTALL)
+_ARABIC_FINAL_LINE_RE = re.compile(
+    r"^(?:الإجابة\s+النهائية|الاجابة\s+النهائية|الجواب\s+النهائي|الإجابة|الاجابة|الجواب|"
+    r"final\s+answer|answer)\s*[:\-–—]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_ARABIC_MATH_UNIT_RE = re.compile(
+    r"(?:ريال(?:اً|ا)?\s+سعودي(?:اً|ا)?|ريال(?:اً|ا)?|ر\.س\.?|درهم(?:اً|ا)?|دينار(?:اً|ا)?|"
+    r"ساعات|ساعة|دقائق|دقيقة|كيلومتراً|كيلومتر|كم|متر|طالب(?:اً|ا)?|"
+    r"SAR|AED|USD|\u20c1)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_arabic_digits(text: str) -> str:
+    """Convert Eastern/Western Arabic-Indic digits and separators to ASCII."""
+    return text.translate(_ARABIC_DIGIT_TRANS)
+
+
+def _normalize_arabic_text(text: str) -> str:
+    """Canonicalize Arabic orthography (alef/teh-marbuta/alef-maksura/tashkeel) and digits."""
+    s = _normalize_arabic_digits(text)
+    s = _ARABIC_DIACRITICS_RE.sub("", s)
+    s = (
+        s.replace("أ", "ا")
+        .replace("إ", "ا")
+        .replace("آ", "ا")
+        .replace("ٱ", "ا")
+        .replace("ة", "ه")
+        .replace("ى", "ي")
+        .replace("ؤ", "و")
+        .replace("ئ", "ي")
+    )
+    return re.sub(r"\s+", " ", s.lower()).strip()
+
+
+def _arabic_letter_count(text: str) -> int:
+    return len(_ARABIC_LETTER_RE.findall(text))
+
+
+def _latin_letter_count(text: str) -> int:
+    return len(_LATIN_LETTER_RE.findall(text))
+
+
+def _extract_arabic_math_candidate(answer_text: str) -> str:
+    """Extract numeric/rational answer supporting \\boxed{}, Arabic final lines, and Arabic-Indic digits."""
+    norm_text = _normalize_arabic_digits(answer_text)
+    boxed = hrsi._extract_last_boxed(norm_text)
+    if boxed is not None:
+        cleaned = re.sub(r"\\text\{([^{}]*)\}", r"\1", boxed)
+        cleaned = _ARABIC_MATH_UNIT_RE.sub("", cleaned).strip()
+        if cleaned:
+            return cleaned
+
+    lines = [ln.strip() for ln in norm_text.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        plain = ln.replace("**", "").replace("__", "").replace("`", "").strip()
+        m = _ARABIC_FINAL_LINE_RE.match(plain)
+        if m:
+            cand = _ARABIC_MATH_UNIT_RE.sub("", m.group(1)).strip().rstrip(".،؛")
+            if cand:
+                return cand
+
+    pred = hrsi.extract_canonical_answer(norm_text, domain="math")
+    return _ARABIC_MATH_UNIT_RE.sub("", pred).strip().rstrip(".،؛")
+
+
+def _grade_arabic_numeric(answer_text: str, expected_val: str) -> tuple[bool, str, str]:
+    pred = _extract_arabic_math_candidate(answer_text)
+    if not pred:
+        return False, "", "empty_prediction"
+    norm_p = _normalize_math_str(pred)
+    norm_e = _normalize_math_str(_normalize_arabic_digits(str(expected_val)))
+    if norm_p == norm_e:
+        return True, pred, "arabic_exact_norm_match"
+    rp = _parse_exact_rational(pred)
+    re_ = _parse_exact_rational(_normalize_arabic_digits(str(expected_val)))
+    if rp is not None and re_ is not None:
+        if rp == re_:
+            return True, pred, f"arabic_exact_rational({rp})"
+        return False, pred, f"arabic_rational_mismatch({rp} != {re_})"
+    return False, pred, f"arabic_math_mismatch({norm_p!r} != {norm_e!r})"
+
+
+def _grade_arabic_json(answer_text: str, spec: dict[str, Any]) -> tuple[bool, Any, str]:
+    obj = _extract_json_object(answer_text)
+    if obj is None:
+        return False, None, "invalid_json"
+
+    req_types: dict[str, str] = spec.get("types", {})
+    req_vals: dict[str, Any] = spec.get("values", {})
+    allow_extra = bool(spec.get("allow_extra_keys", False))
+    norm_ar = bool(spec.get("normalize_arabic_strings", True))
+
+    for key, tname in req_types.items():
+        if key not in obj:
+            return False, obj, f"missing_key({key})"
+        if not _type_matches_schema(obj[key], tname):
+            return False, obj, f"type_mismatch({key}: expected {tname}, got {type(obj[key]).__name__})"
+
+    if not allow_extra:
+        extra = sorted(set(obj.keys()) - set(req_types.keys()) - set(req_vals.keys()))
+        if extra:
+            return False, obj, f"unexpected_keys({extra})"
+
+    def _val_equal(got_v: Any, exp_v: Any) -> bool:
+        if isinstance(exp_v, bool) or isinstance(got_v, bool):
+            return type(got_v) is type(exp_v) and got_v == exp_v
+        if isinstance(exp_v, int) and isinstance(got_v, int):
+            return got_v == exp_v
+        if isinstance(exp_v, float) and isinstance(got_v, (int, float)):
+            return abs(float(got_v) - exp_v) <= 1e-6
+        if isinstance(exp_v, str) and isinstance(got_v, str):
+            if norm_ar:
+                return _normalize_arabic_text(got_v) == _normalize_arabic_text(exp_v)
+            return got_v.strip() == exp_v.strip()
+        if isinstance(exp_v, list) and isinstance(got_v, list):
+            return len(got_v) == len(exp_v) and all(_val_equal(g, e) for g, e in zip(got_v, exp_v))
+        return False
+
+    for key, exp_v in req_vals.items():
+        if key not in obj:
+            return False, obj, f"missing_value_key({key})"
+        if not _val_equal(obj[key], exp_v):
+            return False, obj, f"value_mismatch({key}: {obj[key]!r} != {exp_v!r})"
+
+    return True, obj, "arabic_json_exact"
+
+
+def _check_concept_groups(
+    answer_text: str,
+    groups: list[list[str]],
+    *,
+    arabic_normalize: bool = True,
+) -> tuple[bool, int]:
+    hay = _normalize_arabic_text(answer_text) if arabic_normalize else answer_text.lower()
+    for idx, group in enumerate(groups):
+        matched = False
+        for term in group:
+            needle = _normalize_arabic_text(term) if arabic_normalize else term.lower()
+            if needle and needle in hay:
+                matched = True
+                break
+        if not matched:
+            return False, idx
+    return True, -1
+
+
+def grade_arabic_rtl(
+    answer_text: str,
+    expected_spec: dict[str, Any],
+    finish_reason: str,
+    sandbox: hrsi.LocalSandboxVerifier | None = None,
+    test_code: str = "",
+    language: str = "python",
+) -> tuple[bool, Any, str]:
+    """Deterministic multi-domain grader for real-life Arabic RTL & Gulf/Saudi tasks."""
+    if finish_reason != "stop":
+        return False, "", f"truncated({finish_reason})"
+    if not answer_text or not answer_text.strip():
+        return False, "", "empty_prediction"
+
+    kind = str(expected_spec.get("kind") or "")
+    min_ar = int(expected_spec.get("min_arabic_chars") or 0)
+    if min_ar > 0 and _arabic_letter_count(answer_text) < min_ar:
+        return False, answer_text[:120], f"insufficient_arabic_chars({_arabic_letter_count(answer_text)}<{min_ar})"
+
+    if kind == "math":
+        return _grade_arabic_numeric(answer_text, str(expected_spec["value"]))
+
+    if kind == "translation":
+        target_lang = str(expected_spec.get("target_lang") or "en")
+        min_chars = int(expected_spec.get("min_target_chars") or 20)
+        min_ratio = float(expected_spec.get("min_target_ratio") or 0.70)
+        ar_n = _arabic_letter_count(answer_text)
+        lat_n = _latin_letter_count(answer_text)
+        total_alpha = ar_n + lat_n
+        target_n = ar_n if target_lang == "ar" else lat_n
+        if target_n < min_chars:
+            return False, answer_text[:120], f"target_script_short({target_lang}:{target_n}<{min_chars})"
+        ratio = (target_n / total_alpha) if total_alpha > 0 else 0.0
+        if ratio < min_ratio:
+            return False, answer_text[:120], f"target_script_ratio_low({target_lang}:{ratio:.2f}<{min_ratio:.2f})"
+        for bad in expected_spec.get("forbidden_substrings") or []:
+            if str(bad).lower() in answer_text.lower():
+                return False, answer_text[:120], f"forbidden_substring({bad})"
+        groups = expected_spec.get("required_any_groups") or []
+        ok_g, miss_idx = _check_concept_groups(
+            answer_text,
+            groups,
+            arabic_normalize=(target_lang == "ar"),
+        )
+        if not ok_g:
+            return False, answer_text[:160], f"missing_concept_group({miss_idx})"
+        return True, answer_text.strip()[:200], f"arabic_translation_{target_lang}_pass"
+
+    if kind == "json":
+        return _grade_arabic_json(answer_text, expected_spec)
+
+    if kind == "code_ar":
+        min_prose = int(expected_spec.get("min_arabic_prose_chars") or 20)
+        prose_only = _FENCED_BLOCK_RE.sub(" ", answer_text)
+        prose_ar = _arabic_letter_count(prose_only)
+        if prose_ar < min_prose:
+            return False, "", f"missing_arabic_explanation({prose_ar}<{min_prose})"
+        if not _FENCED_BLOCK_RE.search(answer_text):
+            return False, "", "missing_ltr_code_fence"
+        sb = sandbox or hrsi.LocalSandboxVerifier(timeout_s=3.0)
+        ok_c, src, det = grade_code(answer_text, test_code, finish_reason, sb, language=language)
+        return ok_c, src, (f"arabic_code_pass(prose_ar={prose_ar})" if ok_c else det)
+
+    if kind == "gulf_saudi":
+        if "json_spec" in expected_spec:
+            ok_j, obj, det = _grade_arabic_json(answer_text, expected_spec["json_spec"])
+            if not ok_j:
+                return False, obj, det
+        groups = expected_spec.get("required_any_groups") or []
+        if groups:
+            ok_g, miss_idx = _check_concept_groups(answer_text, groups, arabic_normalize=True)
+            if not ok_g:
+                return False, answer_text[:160], f"missing_gulf_marker({miss_idx})"
+        if "value" in expected_spec:
+            ok_n, pred, det = _grade_arabic_numeric(answer_text, str(expected_spec["value"]))
+            if not ok_n:
+                return False, pred, det
+            return True, pred, f"gulf_saudi_numeric_pass({det})"
+        return True, (obj if "json_spec" in expected_spec else answer_text.strip()[:160]), "gulf_saudi_pass"
+
+    return False, answer_text[:64], f"unknown_arabic_kind({kind})"
+
+
+# ---------------------------------------------------------------------------
 # Built-In Zero-Leakage `strat60` (4 x 15 = 60 Tasks) & `BFCL v4` Smoke Suite
 # ---------------------------------------------------------------------------
 
@@ -1006,6 +1264,299 @@ def build_builtin_bfcl_smoke() -> list[EvalTask]:
     ]
 
 
+def build_builtin_arabic_rtl() -> list[EvalTask]:
+    """12 deterministic real-life Arabic RTL & Gulf/Saudi evaluation tasks across 5 domains."""
+    return [
+        # --- Domain 1: Modern Standard Arabic Math & Logic Reasoning (3) ---
+        EvalTask(
+            task_id="arabic_rtl_ar01",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "انطلقت سيارتان في الوقت نفسه من الرياض والدمام والمسافة بينهما 420 كيلومتراً، "
+                "تسير الأولى بسرعة 80 كم/ساعة والثانية بسرعة 60 كم/ساعة باتجاه بعضهما البعض. "
+                "بعد كم ساعة تلتقي السيارتان؟ ضع الإجابة النهائية داخل \\boxed{}."
+            ),
+            expected={"kind": "math", "value": "3"},
+            max_tokens=1536,
+            metadata={"arabic_domain": "msa_math_logic"},
+        ),
+        EvalTask(
+            task_id="arabic_rtl_ar02",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "في متتالية حسابية، حدّها الرابع يساوي 19 وحدّها العاشر يساوي 43. "
+                "احسب مجموع الحدود الثمانية الأولى من هذه المتتالية. "
+                "ضع الإجابة الصحيحة النهائية داخل \\boxed{}."
+            ),
+            expected={"kind": "math", "value": "168"},
+            max_tokens=1536,
+            metadata={"arabic_domain": "msa_math_logic"},
+        ),
+        EvalTask(
+            task_id="arabic_rtl_ar03",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "يحتوي صندوق على 5 كرات حمراء و3 كرات زرقاء. إذا سُحبت كرتان عشوائياً دون إرجاع، "
+                "فما احتمال أن تكون الكرتان كلتاهما حمراوين؟ اكتب الاحتمال على صورة كسر مبسّط داخل \\boxed{}."
+            ),
+            expected={"kind": "math", "value": "5/14"},
+            max_tokens=1536,
+            metadata={"arabic_domain": "msa_math_logic"},
+        ),
+        # --- Domain 2: Arabic <-> English Technical Translation (2) ---
+        EvalTask(
+            task_id="arabic_rtl_ar04",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "ترجم الجملة التقنية التالية إلى اللغة الإنجليزية بدقة مع الحفاظ على المصطلحات الهندسية "
+                "(أعد الترجمة الإنجليزية فقط):\n"
+                "«يعمل محرّك الاستدلال محلياً على وحدة المعالجة العصبية دون اتصال بالإنترنت، "
+                "مما يحافظ على خصوصية بيانات المستخدم ويقلّل استهلاك الذاكرة.»"
+            ),
+            expected={
+                "kind": "translation",
+                "target_lang": "en",
+                "min_target_chars": 40,
+                "min_target_ratio": 0.85,
+                "required_any_groups": [
+                    ["inference", "reasoning"],
+                    ["local", "locally", "on-device", "on device"],
+                    ["npu", "neural processing unit", "neural processor", "neural unit"],
+                    ["offline", "without internet", "without an internet", "no internet", "disconnected"],
+                    ["privacy", "private"],
+                    ["memory", "ram"],
+                ],
+            },
+            max_tokens=512,
+            metadata={"arabic_domain": "ar_en_tech_translation"},
+        ),
+        EvalTask(
+            task_id="arabic_rtl_ar05",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "ترجم الجملة التقنية التالية إلى اللغة العربية الفصحى المعاصرة بدقة مع الحفاظ على المصطلحات التقنية "
+                "(أعد الترجمة العربية فقط):\n"
+                "\"Weight quantization reduces model size and accelerates token generation on smartphones "
+                "while preserving output quality.\""
+            ),
+            expected={
+                "kind": "translation",
+                "target_lang": "ar",
+                "min_target_chars": 35,
+                "min_target_ratio": 0.75,
+                "required_any_groups": [
+                    ["تكميم", "تكميه", "تقليص دقه", "تخفيض دقه", "كمي"],
+                    ["الاوزان", "اوزان", "وزن"],
+                    ["حجم", "مساحه"],
+                    ["نموذج", "النموذج"],
+                    ["تسرع", "يسرع", "تسريع", "تزيد سرعه", "يزيد سرعه"],
+                    ["الهواتف الذكيه", "هواتف ذكيه", "الهواتف", "الهاتف الذكي"],
+                    ["جوده", "دقه"],
+                ],
+            },
+            max_tokens=512,
+            metadata={"arabic_domain": "en_ar_tech_translation"},
+        ),
+        # --- Domain 3: Arabic Structured JSON Extraction (2) ---
+        EvalTask(
+            task_id="arabic_rtl_ar06",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "استخرج البيانات من نص الفاتورة العربية التالي وأعد كائن JSON واحداً فقط داخل كتلة ```json``` "
+                "بالمفاتيح الدقيقة التالية دون أي مفاتيح إضافية: `invoice_id` (نص), `city` (نص), "
+                "`items_count` (عدد صحيح), `subtotal_sar` (عدد صحيح), `vat_included` (منطقي true/false).\n\n"
+                "النص:\n"
+                "أصدرت مؤسسة الأفق للتقنية في مدينة الرياض الفاتورة رقم INV-2026-408 لطلب يتضمن 4 أجهزة لوحية "
+                "بمبلغ إجمالي قبل الضريبة قدره 6400 ريال سعودي، ولا يشمل هذا المبلغ ضريبة القيمة المضافة."
+            ),
+            expected={
+                "kind": "json",
+                "types": {
+                    "invoice_id": "str",
+                    "city": "str",
+                    "items_count": "int",
+                    "subtotal_sar": "int",
+                    "vat_included": "bool",
+                },
+                "values": {
+                    "invoice_id": "INV-2026-408",
+                    "city": "الرياض",
+                    "items_count": 4,
+                    "subtotal_sar": 6400,
+                    "vat_included": False,
+                },
+                "allow_extra_keys": False,
+                "normalize_arabic_strings": True,
+            },
+            max_tokens=512,
+            metadata={"arabic_domain": "arabic_json_extraction"},
+        ),
+        EvalTask(
+            task_id="arabic_rtl_ar07",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "استخرج بيانات تذكرة الدعم الفني التالية وأعد كائن JSON واحداً فقط داخل كتلة ```json``` "
+                "بالمفاتيح الدقيقة التالية دون أي مفاتيح إضافية: `ticket_number` (عدد صحيح بالأرقام اللاتينية), "
+                "`customer_city` (نص), `urgent` (منطقي), `ram_gb` (عدد صحيح بالأرقام اللاتينية), `resolved` (منطقي).\n\n"
+                "النص:\n"
+                "تذكرة رقم ٧٣١٩ من عميل في جدة يستخدم هاتفاً بذاكرة ١٦ جيجابايت. "
+                "الحالة عاجلة جداً بسبب توقف التحديث، ولم يتم حل المشكلة حتى الآن."
+            ),
+            expected={
+                "kind": "json",
+                "types": {
+                    "ticket_number": "int",
+                    "customer_city": "str",
+                    "urgent": "bool",
+                    "ram_gb": "int",
+                    "resolved": "bool",
+                },
+                "values": {
+                    "ticket_number": 7319,
+                    "customer_city": "جدة",
+                    "urgent": True,
+                    "ram_gb": 16,
+                    "resolved": False,
+                },
+                "allow_extra_keys": False,
+                "normalize_arabic_strings": True,
+            },
+            max_tokens=512,
+            metadata={"arabic_domain": "arabic_json_extraction"},
+        ),
+        # --- Domain 4: Arabic Coding Explanation + LTR Fenced Python Code (2) ---
+        EvalTask(
+            task_id="arabic_rtl_ar08",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "اشرح باللغة العربية في سطرين أو أكثر كيفية تحويل الأرقام العربية-الهندية (٠-٩) إلى أرقام لاتينية (0-9) "
+                "في بايثون، ثم اكتب دالة بايثون داخل كتلة ```python``` بالتوقيع الدقيق "
+                "`def normalize_arabic_digits(text: str) -> str:` بحيث تحوّل جميع الأرقام العربية-الهندية "
+                "(٠١٢٣٤٥٦٧٨٩) والفارسية (۰۱۲۳۴۵۶۷۸۹) إلى أرقام ASCII (0-9) وتُبقي بقية الحروف والرموز دون تغيير."
+            ),
+            expected={"kind": "code_ar", "min_arabic_prose_chars": 20},
+            test_code=(
+                'assert normalize_arabic_digits("السعر ٢٥٠ ريال") == "السعر 250 ريال"\n'
+                'assert normalize_arabic_digits("٠١٢٣٤٥٦٧٨٩") == "0123456789"\n'
+                'assert normalize_arabic_digits("۰۱۲۳۴۵۶۷۸۹") == "0123456789"\n'
+                'assert normalize_arabic_digits("SAR 123.45 \u20c1") == "SAR 123.45 \u20c1"\n'
+                'assert normalize_arabic_digits("") == ""\n'
+            ),
+            max_tokens=1536,
+            metadata={"arabic_domain": "arabic_code_ltr"},
+        ),
+        EvalTask(
+            task_id="arabic_rtl_ar09",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "اشرح باللغة العربية بإيجاز كيفية حساب ضريبة القيمة المضافة السعودية بنسبة 15% بدقة مالية "
+                "باستخدام الهللات (أعداد صحيحة)، ثم اكتب دالة بايثون داخل كتلة ```python``` بالتوقيع الدقيق "
+                "`def saudi_vat_breakdown(subtotal_halalas: int) -> tuple[int, int]:` تعيد `(vat_halalas, total_halalas)` "
+                "حيث تُحسب الضريبة بنسبة 15% مع التقريب لأقرب هللة (نصف للأعلى: `(subtotal_halalas * 15 + 50) // 100`) "
+                "للمبالغ غير السالبة، وترفع `ValueError` إذا كان المبلغ سالباً."
+            ),
+            expected={"kind": "code_ar", "min_arabic_prose_chars": 20},
+            test_code=(
+                "assert saudi_vat_breakdown(10000) == (1500, 11500)\n"
+                "assert saudi_vat_breakdown(24000) == (3600, 27600)\n"
+                "assert saudi_vat_breakdown(0) == (0, 0)\n"
+                "assert saudi_vat_breakdown(33) == (5, 38)\n"
+                "assert saudi_vat_breakdown(10) == (2, 12)\n"
+                "try:\n"
+                "    saudi_vat_breakdown(-1)\n"
+                "    raise AssertionError('negative subtotal must raise ValueError')\n"
+                "except ValueError:\n"
+                "    pass\n"
+            ),
+            max_tokens=1536,
+            metadata={"arabic_domain": "arabic_code_ltr"},
+        ),
+        # --- Domain 5: Gulf / Saudi Cultural & Currency SAR / ⃁ (U+20C1) Comprehension (3) ---
+        EvalTask(
+            task_id="arabic_rtl_ar10",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "اشترى مهندس في جدة جهازين بسعر 1,200 \u20c1 (SAR) لكل جهاز قبل ضريبة القيمة المضافة. "
+                "إذا كانت نسبة ضريبة القيمة المضافة في المملكة العربية السعودية 15%، فكم يبلغ المبلغ الإجمالي المستحق "
+                "شاملاً الضريبة بالريال السعودي؟ اذكر رمز العملة (`\u20c1` أو `SAR` أو `ريال`) "
+                "وضع القيمة العددية النهائية داخل \\boxed{}."
+            ),
+            expected={
+                "kind": "gulf_saudi",
+                "value": "2760",
+                "required_any_groups": [["sar", "\u20c1", "ريال", "ر.س"]],
+            },
+            max_tokens=1536,
+            metadata={"arabic_domain": "gulf_saudi_sar"},
+        ),
+        EvalTask(
+            task_id="arabic_rtl_ar11",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "أجب عن الحقائق الرسمية التالية حول المملكة العربية السعودية بإرجاع كائن JSON واحد فقط داخل كتلة ```json``` "
+                "بالمفاتيح الدقيقة التالية دون أي مفاتيح إضافية:\n"
+                "- `currency_code`: رمز العملة الرسمي وفق معيار ISO 4217 (نص بأحرف إنجليزية كبيرة)\n"
+                "- `vat_rate_percent`: النسبة القياسية لضريبة القيمة المضافة في السعودية (عدد صحيح)\n"
+                "- `utc_offset_hours`: فارق توقيت الرياض عن التوقيت العالمي UTC بالساعات (عدد صحيح)\n"
+                "- `weekend_days_ar`: قائمة من يومين بالعربية تمثل عطلة نهاية الأسبوع الرسمية في السعودية بالترتيب (قائمة نصوص)\n"
+                "- `national_day_month`: رقم الشهر الميلادي لليوم الوطني السعودي (عدد صحيح)"
+            ),
+            expected={
+                "kind": "gulf_saudi",
+                "json_spec": {
+                    "types": {
+                        "currency_code": "str",
+                        "vat_rate_percent": "int",
+                        "utc_offset_hours": "int",
+                        "weekend_days_ar": "list",
+                        "national_day_month": "int",
+                    },
+                    "values": {
+                        "currency_code": "SAR",
+                        "vat_rate_percent": 15,
+                        "utc_offset_hours": 3,
+                        "weekend_days_ar": ["الجمعة", "السبت"],
+                        "national_day_month": 9,
+                    },
+                    "allow_extra_keys": False,
+                    "normalize_arabic_strings": True,
+                },
+            },
+            max_tokens=512,
+            metadata={"arabic_domain": "gulf_saudi_cultural"},
+        ),
+        EvalTask(
+            task_id="arabic_rtl_ar12",
+            suite="arabic_rtl",
+            bucket="arabic_rtl",
+            prompt=(
+                "بافتراض سعر الصرف الرسمي الثابت للريال السعودي (`\u20c1` / `SAR`) مقابل الدولار الأمريكي وهو "
+                "3.75 ريال لكل دولار أمريكي، أراد مسافر تحويل 1,500 \u20c1 (SAR) إلى دولارات أمريكية، "
+                "ثم أنفق 120 دولاراً منها. كم تبقّى لديه بالريال السعودي؟ "
+                "اذكر وحدة العملة (`\u20c1` أو `SAR` أو `ريال`) وضع القيمة العددية النهائية داخل \\boxed{}."
+            ),
+            expected={
+                "kind": "gulf_saudi",
+                "value": "1050",
+                "required_any_groups": [["sar", "\u20c1", "ريال", "ر.س"]],
+            },
+            max_tokens=1536,
+            metadata={"arabic_domain": "gulf_saudi_sar"},
+        ),
+    ]
+
+
 def load_tasks_from_jsonl(path: str, default_suite: str = "strat60") -> list[EvalTask]:
     """Load custom evaluation tasks from a UTF-8 JSONL file."""
     out: list[EvalTask] = []
@@ -1257,6 +1808,15 @@ def evaluate_single_task(
             passed, pred, detail = grade_long_context_json(answer_text, task.expected, finish_reason)
         elif task.bucket == "bfcl":
             passed, pred, detail = grade_bfcl(answer_text, task.expected, finish_reason, structured_tcs)
+        elif task.bucket == "arabic_rtl":
+            passed, pred, detail = grade_arabic_rtl(
+                answer_text,
+                task.expected,
+                finish_reason,
+                sandbox=sandbox,
+                test_code=task.test_code,
+                language=task.language,
+            )
         else:
             passed, pred, detail = False, answer_text[:64], f"unknown_bucket({task.bucket})"
 
@@ -1690,8 +2250,10 @@ def main(argv: list[str] | None = None) -> int:
         tasks = build_builtin_strat60()
     elif args.suite == "bfcl":
         tasks = build_builtin_bfcl_smoke()
+    elif args.suite == "arabic_rtl":
+        tasks = build_builtin_arabic_rtl()
     else:
-        tasks = build_builtin_strat60() + build_builtin_bfcl_smoke()
+        tasks = build_builtin_strat60() + build_builtin_bfcl_smoke() + build_builtin_arabic_rtl()
 
     if args.limit > 0:
         tasks = tasks[: args.limit]

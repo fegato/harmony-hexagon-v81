@@ -8487,6 +8487,96 @@ done_col: ;
         }
     }
 
+    /* Engine v1.1.0 Upgrade A (#34660 Backport #5 + #34453):
+     *   1) q4_hvx_exp_sub_max_64_to_f16_sum_v81 (cos >= 0.99999, max_ulp <= 2, masked -1e30/-Inf == 0!)
+     *   2) q4_hvx_dot_f16_f32_v81 & q4_hvx_dot4_f16_f32_v81 (native vmpy.hf + subnormals!)
+     *   3) Pcycles A/B vs old unfused 2x vit_exp_32 + sum64 + f32_to_f16_64! */
+    {
+        static float    ua_sc[64]      __attribute__((aligned(128)));
+        static float    ua_p32[64]     __attribute__((aligned(128)));
+        static uint16_t ua_p16[64]     __attribute__((aligned(128)));
+        static uint16_t ua_w4[4 * 256] __attribute__((aligned(128)));
+        static float    ua_xf[256]     __attribute__((aligned(128)));
+        double udot = 0.0, una = 0.0, unb = 0.0, umax_sr = 0.0;
+        int umax_ulp = 0, ua_fail = 0;
+        for (int blk = 0; blk < 64; blk++) {
+            float m = 2.5f - 0.07f * (float)blk;
+            for (int i = 0; i < 64; i++) {
+                if (i == 63) ua_sc[i] = -1e30f;
+                else if (i == 62) ua_sc[i] = -INFINITY;
+                else if (i == 0) ua_sc[i] = m;
+                else ua_sc[i] = m - 0.17f * (float)i - 0.002f * (float)blk;
+            }
+            float gs = q4_hvx_exp_sub_max_64_to_f16_sum_v81(ua_sc, m, ua_p16);
+            double rs = 0.0;
+            for (int i = 0; i < 64; i++) {
+                float rv = (i >= 62) ? 0.0f : expf(ua_sc[i] - m);
+                uint16_t rh = q4_f32_to_f16_bits(rv);
+                float gv = sim_f16_to_f32_exact(ua_p16[i]);
+                rs += (double)rv;
+                if (i >= 62 && ua_p16[i] != 0u) ua_fail++;
+                int ulp = abs((int)ua_p16[i] - (int)rh);
+                if (i < 62 && (ua_sc[i] - m) >= -9.5f && ulp > umax_ulp) umax_ulp = ulp;
+                udot += (double)rv * (double)gv;
+                una  += (double)rv * (double)rv;
+                unb  += (double)gv * (double)gv;
+            }
+            double sr = fabs((double)gs - rs) / (rs + 1e-12);
+            if (sr > umax_sr) umax_sr = sr;
+        }
+        double ucos = udot / (sqrt(una * unb) + 1e-30);
+        if (ucos < 0.99999 || umax_ulp > 2 || umax_sr > 1e-3) ua_fail++;
+
+        for (int i = 0; i < 64; i++) ua_sc[i] = -0.15f * (float)i;
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_vit_exp_sub_max_32_v81(&ua_sc[0], 0.0f, &ua_p32[0]);
+        q4_hvx_vit_exp_sub_max_32_v81(&ua_sc[32], 0.0f, &ua_p32[32]);
+        volatile float s_old = q4_hvx_sum64_f32_v81(ua_p32);
+        q4_hvx_f32_to_f16_64_v81(ua_p32, ua_p16);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_sm_old = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        volatile float s_new = q4_hvx_exp_sub_max_64_to_f16_sum_v81(ua_sc, 0.0f, ua_p16);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_sm_new = c1 - c0;
+        (void)s_old; (void)s_new;
+
+        /* dot4_f16_f32 parity (incl. subnormals) + A/B pcycles */
+        for (int i = 0; i < 256; i++) {
+            ua_xf[i] = ((i % 23) - 11) * 0.09f;
+            for (int r = 0; r < 4; r++) {
+                ua_w4[r * 256 + i] = q4_f32_to_f16_bits((((i * (r + 1) + r * 5) % 19) - 9) * 0.07f);
+            }
+        }
+        ua_w4[0] = 0x0001u; ua_w4[1] = 0x83FFu; ua_w4[2] = 0x8000u; ua_w4[3] = 0x0200u;
+        float d4_got[4];
+        c0 = hexagon_sim_read_pcycles();
+        for (int r = 0; r < 4; r++) d4_got[r] = q4_hvx_dot_f16_f32_v81(ua_w4 + r * 256, ua_xf, 256u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_d1x4 = c1 - c0;
+
+        float d4_fused[4];
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_dot4_f16_f32_v81(ua_w4, ua_xf, 256u, d4_fused);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_d4 = c1 - c0;
+        for (int r = 0; r < 4; r++) {
+            double ref = 0.0;
+            for (int i = 0; i < 256; i++) ref += (double)sim_f16_to_f32_exact(ua_w4[r * 256 + i]) * (double)ua_xf[i];
+            if (fabs((double)d4_got[r] - ref) > 1e-3 || fabs((double)d4_fused[r] - ref) > 1e-3) ua_fail++;
+        }
+        if (ua_fail) {
+            printf("FAIL v1.1.0 Upgrade A: cos=%.9f ulp=%d sr=%.3e fail=%d\n", ucos, umax_ulp, umax_sr, ua_fail);
+            fails += ua_fail;
+        }
+        printf("[AB] v1.1.0 Upgrade A (arch=%d): sm64_f16=%llu->%llu (%.2fx cos=%.9f ulp=%d) dot4_f16=%llu->%llu (%.2fx fails=%d)\n",
+               (int)__HEXAGON_ARCH__, cyc_sm_old, cyc_sm_new,
+               (double)cyc_sm_old / (double)(cyc_sm_new ? cyc_sm_new : 1),
+               ucos, umax_ulp, cyc_d1x4, cyc_d4,
+               (double)cyc_d1x4 / (double)(cyc_d4 ? cyc_d4 : 1), ua_fail);
+    }
+
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
            fails, (long)g_i8, (long)g_u8, got_f16, got_bf, g_f32, (long)g_w1, got_ssq, (unsigned long)cs);
     return fails ? 1 : 0;

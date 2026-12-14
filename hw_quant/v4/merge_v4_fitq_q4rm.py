@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """merge_v4_fitq_q4rm.py — Streaming Harmony Quant v4 (FITQ 1.0 FTQ1 / FITQ32) `.q4rm` Splicer.
 
 Reuses a verified v2 `.q4rm` prefix (default `hw_quant/out_v2/qwen4_rm11_A_iq_v2.q4rm`, or
@@ -1613,11 +1614,17 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--dry-run-t4-count", type=int, default=1024)
     ap.add_argument("--verify", action="store_true", default=True)
+    ap.add_argument("--verify-only", default=None, metavar="FILE.q4rm",
+                    help="Run stream_verify_v4_q4rm on an existing .q4rm (incl. post-P12 / dense FTQ1) and exit")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
     if args.selftest:
         return run_selftest()
+    if args.verify_only:
+        vr = stream_verify_v4_q4rm(Path(args.verify_only), sample_crc=True)
+        print(f"[VERIFY] {json.dumps(vr, indent=2)}")
+        return 0 if vr["passed"] else 1
     out_p = Path(args.out)
     merge_v4(
         Path(args.base), Path(args.v4_dir), out_p,

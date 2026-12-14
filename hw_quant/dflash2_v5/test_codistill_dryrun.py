@@ -664,9 +664,160 @@ def test_8_dual_v100_fp16_gradscaler_and_split_devices() -> None:
             torch.cuda.empty_cache()
 
 
+def test_9_swift_ftq1_q4sc_and_fitq_expert_source_copy() -> None:
+    """Verify SwiftOverlayBank decodes Wave-12 FTQ1-t4 .q4sc (fmt_id=63) AND FitqOnlineCoResidentTeacher forces expert_source='copy'."""
+    rng = np.random.default_rng(909)
+    td = Path(tempfile.mkdtemp(prefix="codistill_ftq1_q4sc_"))
+    try:
+        # 1. Build a mixed .q4sc covering layer 0 (GDN: qkv=FTQ1-t4, z=FTQ1-t4, out=W6_G64) & layer 3 (QSA: q/o=FTQ1-t4, k/v=Q8_G64)
+        q4sc_p = td / "swift_v5a_mixed.q4sc"
+        entries = []
+        ref_hf: Dict[Tuple[int, str, str], np.ndarray] = {}
+        cursor = 0
+        with open(q4sc_p, "wb") as f:
+            for lid, specs in ((0, tc.GDN_PYTORCH_ATTRS), (3, tc.QSA_PYTORCH_ATTRS)):
+                for tid, p_attr, c_attr, shape in specs:
+                    nr, nc = shape
+                    if tid in (swift_io.Q4_TID_GDN_QKV, swift_io.Q4_TID_GDN_GATE, swift_io.Q4_TID_ATTN_Q, swift_io.Q4_TID_ATTN_OUTPUT):
+                        tiles = rng.integers(0, 1 << 32, size=(nr // 16, nc // 16, 32), dtype=np.uint64).astype(np.uint32)
+                        s_row = rng.uniform(0.01, 0.04, size=(nr,)).astype(np.float16)
+                        in_s = rng.integers(0, 256, size=(nc // 8,), dtype=np.uint8)
+                        out_s = rng.integers(0, 256, size=(nr // 8,), dtype=np.uint8)
+                        blob, aud = swift_io.build_dense_ftq1_t4_blob(
+                            tiles, s_row, in_signs_u8=in_s, out_signs_u8=out_s, rot_in=512, rot_out=128,
+                        )
+                        w_tiled_ref = swift_io.decode_ftq1_blob_f32_np(blob)
+                        fmt_id, lmode, swz, fwht, gs, eb = (
+                            swift_io.Q4_QT_HVX_FITQ_T4, swift_io.Q4_LAYOUT_HVX_FITQ32, 0, 0, 1, 0
+                        )
+                    elif tid == swift_io.Q4_TID_SSM_OUT:
+                        w_tiled_ref = (rng.standard_normal(shape) * 0.02).astype(np.float32)
+                        blob, aud, _ = swift_io.quantize_w6_g64_tile32(w_tiled_ref, apply_sign=False)
+                        w_tiled_ref = swift_io.invert_fwht64_np(
+                            swift_io.dequant_matrix_w6_g64_tile32(blob, nr, nc, exp_bias=swift_io.Q4_TILE32_EXP_BIAS),
+                            apply_sign=False,
+                        )
+                        fmt_id, lmode, swz, fwht, gs, eb = (
+                            swift_io.Q4_QT_HVX_W6_G64, swift_io.Q4_LAYOUT_HVX_TILE32, 5, 64, 64, swift_io.Q4_TILE32_EXP_BIAS
+                        )
+                    else:
+                        w_tiled_ref = (rng.standard_normal(shape) * 0.02).astype(np.float32)
+                        blob, aud, _ = swift_io.quantize_q8_g64_tile32(w_tiled_ref, apply_sign=False)
+                        w_tiled_ref = swift_io.invert_fwht64_np(
+                            swift_io.dequant_matrix_q8_g64_tile32(blob, nr, nc, exp_bias=swift_io.Q4_TILE32_EXP_BIAS),
+                            apply_sign=False,
+                        )
+                        fmt_id, lmode, swz, fwht, gs, eb = (
+                            swift_io.Q4_QT_HVX_Q8_G64, swift_io.Q4_LAYOUT_HVX_TILE32, 5, 64, 64, swift_io.Q4_TILE32_EXP_BIAS
+                        )
+                    aligned = swift_io.align_up(cursor, 128)
+                    if aligned > cursor:
+                        f.write(b"\x00" * (aligned - cursor))
+                        cursor = aligned
+                    f.write(blob)
+                    entries.append({
+                        "tid": tid, "layer": lid, "fmt_id": fmt_id, "layout_mode": lmode, "swizzle_id": swz,
+                        "fwht": fwht, "group_size": gs, "scale_exp_bias": eb, "flags": 0,
+                        "shape": [nr, nc], "offset": cursor, "nbytes": len(blob), "scale_audit": aud,
+                    })
+                    cursor += len(blob)
+                    ref_hf[(lid, p_attr, c_attr)] = tc.harmony_tiled_to_hf_grouped_gdn(tid, w_tiled_ref)
+        Path(str(q4sc_p) + ".json").write_text(json.dumps(entries), encoding="utf-8")
+
+        bank = tc.SwiftOverlayBank.from_source([q4sc_p], store_dtype=torch.float32, layers=[0, 3])
+        assert bank.num_matrices == 7, f"Expected 7 loaded Swift matrices, got {bank.num_matrices}"
+        max_err = 0.0
+        for key, exp_w in ref_hf.items():
+            got_w = bank.weights_by_key[key].numpy()
+            max_err = max(max_err, float(np.max(np.abs(got_w - exp_w))))
+        assert max_err < 1e-5, f"SwiftOverlayBank FTQ1/W6/Q8 .q4sc decode mismatch: {max_err}"
+
+        # 2. Verify FitqOnlineCoResidentTeacher sets arch.expert_source = "copy" (prevents PROT_READ mmap SIGSEGV!)
+        import types
+        fake_fitq = types.ModuleType("fitq")
+        fake_conv = types.ModuleType("fitq.convert")
+        fake_arch_mod = types.ModuleType("fitq.convert.arch")
+        fake_eval_mod = types.ModuleType("fitq.eval")
+        fake_fmt = types.ModuleType("fitq.format")
+        fake_rdr = types.ModuleType("fitq.format.reader")
+
+        class _MockArch:
+            def __init__(self) -> None:
+                self.expert_source = "mmap"  # intentionally starts as unsafe PROT_READ mmap!
+                self.n_layers = 1
+                self.W = 16
+            def run_layer(self, layer, l_idx, x_in, id_in):
+                return x_in
+
+        created_archs: List[_MockArch] = []
+        def _mock_load_arch(model_dir, device=None, dtype=None):
+            a = _MockArch()
+            created_archs.append(a)
+            return a
+
+        class _MockHx:
+            def __init__(self, path, device="cpu") -> None:
+                self.device = device
+            def linear_names(self):
+                return {}
+            def close(self):
+                pass
+
+        fake_arch_mod.load_arch = _mock_load_arch  # type: ignore[attr-defined]
+        fake_eval_mod._apply_hx_layer = lambda *a, **k: None  # type: ignore[attr-defined]
+        fake_rdr.HxFile = _MockHx  # type: ignore[attr-defined]
+
+        saved_mods = {
+            k: sys.modules.get(k)
+            for k in ("fitq", "fitq.convert", "fitq.convert.arch", "fitq.eval", "fitq.format", "fitq.format.reader")
+        }
+        orig_load_emb = g4.load_target_embed_and_lm_head
+        try:
+            sys.modules["fitq"] = fake_fitq
+            sys.modules["fitq.convert"] = fake_conv
+            sys.modules["fitq.convert.arch"] = fake_arch_mod
+            sys.modules["fitq.eval"] = fake_eval_mod
+            sys.modules["fitq.format"] = fake_fmt
+            sys.modules["fitq.format.reader"] = fake_rdr
+            g4.load_target_embed_and_lm_head = lambda *_a, **_k: (torch.zeros(16, 16), torch.zeros(16, 16))
+
+            t_obj = tc.FitqOnlineCoResidentTeacher(
+                fitq_repo_dir=td,
+                model_dir=td,
+                fitq_model_dir=td,
+                swift_bank=None,
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                hx_device=torch.device("cpu"),
+                hidden_dim=16,
+            )
+            try:
+                assert len(created_archs) == 1
+                assert t_obj.arch.expert_source == "copy", (
+                    f"Expected arch.expert_source='copy', got {t_obj.arch.expert_source!r}"
+                )
+                assert t_obj.hx.device == "cpu"
+            finally:
+                t_obj.close()
+        finally:
+            g4.load_target_embed_and_lm_head = orig_load_emb
+            for k, old_v in saved_mods.items():
+                if old_v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old_v
+
+        print(
+            f"  [PASS] Test 9: SwiftOverlayBank mixed FTQ1-t4/W6/Q8 .q4sc decode (7 mats, max_err={max_err:.2e}) "
+            f"+ FitqOnlineCoResidentTeacher arch.expert_source='copy' guard OK!"
+        )
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main() -> int:
     t0 = time.perf_counter()
-    print("[DRY-RUN] Running hw_quant/dflash2_v5/test_codistill_dryrun.py (8 suites) ...", flush=True)
+    print("[DRY-RUN] Running hw_quant/dflash2_v5/test_codistill_dryrun.py (9 suites) ...", flush=True)
     test_1_dpace_and_adaflash()
     test_2_swift_vhead_and_inplace_swap()
     test_3_grad_checkpoint_parity()
@@ -675,7 +826,8 @@ def main() -> int:
     test_6_q4d_export_hook_w4q8_and_w3()
     test_7_chunked_lm_backward_parity()
     test_8_dual_v100_fp16_gradscaler_and_split_devices()
-    print(f"[PASS] ALL 8 DRY-RUN SUITES PASSED in {time.perf_counter() - t0:.2f}s!", flush=True)
+    test_9_swift_ftq1_q4sc_and_fitq_expert_source_copy()
+    print(f"[PASS] ALL 9 DRY-RUN SUITES PASSED in {time.perf_counter() - t0:.2f}s!", flush=True)
     return 0
 
 

@@ -532,6 +532,231 @@ class TestEvalHarmonySuite(unittest.TestCase):
             self.assertIn("Paired vs Baseline", r3_md)
             self.assertIn("p_McNemar=", r3_md)
 
+    def test_06_arabic_rtl_suite_integrity_graders_and_mock_e2e(self) -> None:
+        """Verify 12-task arabic_rtl suite, all 5 deterministic sub-graders, and live mock CLI E2E."""
+        import ast as _ast
+        import io
+        from contextlib import redirect_stdout
+
+        tasks = ehs.build_builtin_arabic_rtl()
+        self.assertEqual(len(tasks), 12)
+        self.assertEqual(len({t.task_id for t in tasks}), 12)
+        self.assertTrue(all(t.suite == "arabic_rtl" and t.bucket == "arabic_rtl" for t in tasks))
+        # Q4PC L0 anchor stability requires >= 64 tokens for the arabic_rtl system prompt
+        self.assertGreaterEqual(
+            ehs.hrsi.estimate_token_count(ehs._EXTRA_SYSTEM_PROMPTS["arabic_rtl"]),
+            64,
+        )
+        # Deterministic SHA-256 lock
+        sha_a = ehs.compute_dataset_sha256(tasks)
+        sha_b = ehs.compute_dataset_sha256(ehs.build_builtin_arabic_rtl())
+        self.assertEqual(sha_a, sha_b)
+        self.assertEqual(len(sha_a), 64)
+
+        kinds = {t.expected["kind"] for t in tasks}
+        self.assertEqual(kinds, {"math", "translation", "json", "code_ar", "gulf_saudi"})
+        by_id = {t.task_id: t for t in tasks}
+        for t in tasks:
+            if t.test_code:
+                _ast.parse(t.test_code, mode="exec")
+
+        sandbox = ehs.hrsi.LocalSandboxVerifier(timeout_s=5.0)
+
+        # 1. MSA math: Western, Arabic-Indic, Arabic final line, fraction, truncation rejection
+        ok, _, _ = ehs.grade_arabic_rtl("النتيجة هي \\boxed{١٦٨}", by_id["arabic_rtl_ar02"].expected, "stop")
+        self.assertTrue(ok)
+        ok, _, _ = ehs.grade_arabic_rtl("الإجابة النهائية: ٣ ساعات", by_id["arabic_rtl_ar01"].expected, "stop")
+        self.assertTrue(ok)
+        ok, _, _ = ehs.grade_arabic_rtl("\\boxed{\\frac{٥}{١٤}}", by_id["arabic_rtl_ar03"].expected, "stop")
+        self.assertTrue(ok)
+        ok, _, det = ehs.grade_arabic_rtl("\\boxed{168}", by_id["arabic_rtl_ar02"].expected, "length")
+        self.assertFalse(ok)
+        self.assertIn("truncated", det)
+        ok, _, _ = ehs.grade_arabic_rtl("\\boxed{169}", by_id["arabic_rtl_ar02"].expected, "stop")
+        self.assertFalse(ok)
+
+        # 2. Technical translation: AR->EN and EN->AR positive + wrong-language / untranslated rejection
+        ar04_good = (
+            "The inference engine runs locally on the neural processing unit offline, "
+            "preserving user data privacy and reducing memory consumption."
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(ar04_good, by_id["arabic_rtl_ar04"].expected, "stop")
+        self.assertTrue(ok)
+        ok, _, _ = ehs.grade_arabic_rtl(
+            "يعمل محرّك الاستدلال محلياً على وحدة المعالجة العصبية دون اتصال بالإنترنت.",
+            by_id["arabic_rtl_ar04"].expected,
+            "stop",
+        )
+        self.assertFalse(ok)
+
+        ar05_good = (
+            "يقلّل تكميم الأوزان من حجم النموذج ويسرّع توليد الرموز على الهواتف الذكية "
+            "مع الحفاظ على جودة المخرجات."
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(ar05_good, by_id["arabic_rtl_ar05"].expected, "stop")
+        self.assertTrue(ok)
+        ok, _, _ = ehs.grade_arabic_rtl(
+            "Weight quantization reduces model size and accelerates token generation on smartphones.",
+            by_id["arabic_rtl_ar05"].expected,
+            "stop",
+        )
+        self.assertFalse(ok)
+
+        # 3. Arabic JSON extraction: diacritic-tolerant Arabic strings + strict type/bool checks
+        ar06_good = (
+            '```json\n'
+            '{"invoice_id": "INV-2026-408", "city": "الرّياض", "items_count": 4, '
+            '"subtotal_sar": 6400, "vat_included": false}\n'
+            '```'
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(ar06_good, by_id["arabic_rtl_ar06"].expected, "stop")
+        self.assertTrue(ok)
+        ar06_bool_int = (
+            '{"invoice_id": "INV-2026-408", "city": "الرياض", "items_count": true, '
+            '"subtotal_sar": 6400, "vat_included": false}'
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(ar06_bool_int, by_id["arabic_rtl_ar06"].expected, "stop")
+        self.assertFalse(ok)
+        ar07_str_int = (
+            '{"ticket_number": "7319", "customer_city": "جدة", "urgent": true, '
+            '"ram_gb": 16, "resolved": false}'
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(ar07_str_int, by_id["arabic_rtl_ar07"].expected, "stop")
+        self.assertFalse(ok)
+
+        # 4. Arabic coding explanation + LTR Python fenced code
+        ar08_good = (
+            "لتحويل الأرقام العربية-الهندية والفارسية إلى أرقام لاتينية في بايثون، "
+            "نستخدم دالة `str.maketrans` مع `translate` لتبديل كل رقم بدقة دون المساس ببقية النص.\n\n"
+            "```python\n"
+            "def normalize_arabic_digits(text: str) -> str:\n"
+            "    tbl = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')\n"
+            "    return text.translate(tbl)\n"
+            "```\n"
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(
+            ar08_good, by_id["arabic_rtl_ar08"].expected, "stop",
+            sandbox=sandbox, test_code=by_id["arabic_rtl_ar08"].test_code,
+        )
+        self.assertTrue(ok)
+        # Bare English prose + valid code MUST fail (requires Arabic explanation!)
+        ar08_no_arabic = (
+            "Use str.maketrans to translate digits:\n"
+            "```python\n"
+            "def normalize_arabic_digits(text: str) -> str:\n"
+            "    return text.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'))\n"
+            "```\n"
+        )
+        ok, _, det = ehs.grade_arabic_rtl(
+            ar08_no_arabic, by_id["arabic_rtl_ar08"].expected, "stop",
+            sandbox=sandbox, test_code=by_id["arabic_rtl_ar08"].test_code,
+        )
+        self.assertFalse(ok)
+        self.assertIn("missing_arabic_explanation", det)
+
+        # 5. Gulf/Saudi cultural & SAR / ⃁ (U+20C1) currency comprehension
+        ok, _, _ = ehs.grade_arabic_rtl(
+            "الإجمالي بعد ضريبة القيمة المضافة ١٥٪ هو \\boxed{٢٧٦٠ \u20c1}.",
+            by_id["arabic_rtl_ar10"].expected,
+            "stop",
+        )
+        self.assertTrue(ok)
+        ok, _, det = ehs.grade_arabic_rtl(
+            "المبلغ الإجمالي هو \\boxed{2760}.",
+            by_id["arabic_rtl_ar10"].expected,
+            "stop",
+        )
+        self.assertFalse(ok)
+        self.assertIn("missing_gulf_marker", det)
+
+        ar11_good = (
+            '```json\n'
+            '{"currency_code": "SAR", "vat_rate_percent": 15, "utc_offset_hours": 3, '
+            '"weekend_days_ar": ["الجمعة", "السبت"], "national_day_month": 9}\n'
+            '```'
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(ar11_good, by_id["arabic_rtl_ar11"].expected, "stop")
+        self.assertTrue(ok)
+        ar11_bad_weekend = (
+            '{"currency_code": "SAR", "vat_rate_percent": 15, "utc_offset_hours": 3, '
+            '"weekend_days_ar": ["السبت", "الأحد"], "national_day_month": 9}'
+        )
+        ok, _, _ = ehs.grade_arabic_rtl(ar11_bad_weekend, by_id["arabic_rtl_ar11"].expected, "stop")
+        self.assertFalse(ok)
+
+        # 6. Full 12/12 mock E2E CLI run via `--suite arabic_rtl`
+        ar09_good = (
+            "لحساب ضريبة القيمة المضافة السعودية بنسبة 15% بدقة مالية دون أخطاء الفاصلة العائمة، "
+            "نعمل بوحدة الهللة كأعداد صحيحة ونقرّب النصف للأعلى مع رفض القيم السالبة.\n\n"
+            "```python\n"
+            "def saudi_vat_breakdown(subtotal_halalas: int) -> tuple[int, int]:\n"
+            "    if subtotal_halalas < 0:\n"
+            "        raise ValueError('negative subtotal')\n"
+            "    vat = (subtotal_halalas * 15 + 50) // 100\n"
+            "    return vat, subtotal_halalas + vat\n"
+            "```\n"
+        )
+        ar07_good = (
+            '```json\n'
+            '{"ticket_number": 7319, "customer_city": "جدة", "urgent": true, '
+            '"ram_gb": 16, "resolved": false}\n'
+            '```'
+        )
+        answers = {
+            "420 كيلومتراً": "الزمن = 420 / (80 + 60) = 3 ساعات. \\boxed{3}",
+            "حدّها الرابع يساوي 19": "مجموع الحدود الثمانية الأولى هو \\boxed{١٦٨}",
+            "5 كرات حمراء و3 كرات زرقاء": "الاحتمال هو \\boxed{\\frac{5}{14}}",
+            "يعمل محرّك الاستدلال محلياً": ar04_good,
+            "Weight quantization reduces": ar05_good,
+            "INV-2026-408": ar06_good,
+            "٧٣١٩": ar07_good,
+            "normalize_arabic_digits": ar08_good,
+            "saudi_vat_breakdown": ar09_good,
+            "1,200 \u20c1": "المبلغ الإجمالي شاملة الضريبة هو 2,760 \u20c1 (SAR): \\boxed{2760}",
+            "weekend_days_ar": ar11_good,
+            "3.75 ريال": "المتبقي بالريال السعودي هو 1,050 SAR (\u20c1): \\boxed{١٠٥٠}",
+        }
+        seen_sys: list[str] = []
+
+        def _ar_responder(payload: dict[str, Any], _idx: int) -> dict[str, Any]:
+            msgs = payload.get("messages") or []
+            if msgs:
+                seen_sys.append(str(msgs[0].get("content", "")))
+            u = str(msgs[-1].get("content", "")) if msgs else ""
+            for key, resp in answers.items():
+                if key in u:
+                    return {"content": resp, "finish_reason": "stop"}
+            return {"content": "unexpected", "finish_reason": "stop"}
+
+        with _MockEvalServer(_ar_responder) as srv, tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "ar_run")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ehs.main([
+                    "--base-url", srv.base_url,
+                    "--model", "qwen4-harmony-v5a-test",
+                    "--mode", "R0_base",
+                    "--suite", "arabic_rtl",
+                    "--output-dir", out_dir,
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_sys), 12)
+            self.assertTrue(all("Modern Standard Arabic" in s for s in seen_sys))
+            with open(os.path.join(out_dir, "results.json"), encoding="utf-8") as fh:
+                res = json.load(fh)
+            with open(os.path.join(out_dir, "leaderboard.md"), encoding="utf-8") as fh:
+                md = fh.read()
+            with open(os.path.join(out_dir, "model_index.yaml"), encoding="utf-8") as fh:
+                yml = fh.read()
+
+            self.assertEqual(res["overall"]["n"], 12)
+            self.assertEqual(res["overall"]["passed"], 12)
+            self.assertEqual(res["overall"]["micro_acc_pct"], 100.0)
+            self.assertIn("arabic_rtl", res["buckets"])
+            self.assertEqual(res["buckets"]["arabic_rtl"]["passed"], 12)
+            self.assertIn("| `arabic_rtl` | `12/12` | **100.00%** |", md)
+            self.assertIn('Arabic Rtl Accuracy (n=12)', yml)
+
 
 if __name__ == "__main__":
     unittest.main()

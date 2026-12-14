@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * cli_main.c - Standalone CLI & HTTP server entrypoint for q4-npu
  *
  * Modes:
@@ -49,7 +51,7 @@ static void print_usage(const char *prog) {
         "  --prefill-cold-admit <0|1>  Admit unseen prefill (K>=32) experts at LRU tail (default: 1)\n"
         "  --layer-major <0|1>         Layer-major whole-prompt prefill (1x cold UFS read; def: 0)\n"
         "  --prefill-mode chunked|two-pass Prefill scheduler (def: chunked; two-pass = Wave-13B K_super)\n"
-        "  --k-super <512|1024>        Two-pass layer-major super-chunk tokens (def: 512; 24/48 MiB dma_buf)\n"
+        "  --k-super <512|1024|2048>   Two-pass layer-major super-chunk tokens (def: auto 2048 >=13GiB / 1024 12GB)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
         "  --prefix-cache-ram-slots <0..4> In-RAM Q4PC LRU slots (def: 0 CLI, 2 --serve on >=14.5GiB RAM)\n"
         "  --state-cache-dir <dir>     Opt-in .q4state v2 UFS prefix tree persistence (def: off, 0 B disk)\n"
@@ -100,6 +102,9 @@ static void print_usage(const char *prog) {
         "  --fastrpc-qos-us <0..5000>  FastRPC poll latency us (hard cap 5000, NG-HW-16)\n"
         "  --diag-noplewait            Diagnostic A/B: skip Engram UFS wait (0ms PLE stall check)\n"
         "  --no-dmabuf-sync            Skip DMA_BUF_IOCTL_SYNC (SM8850 coherent A/B flag)\n"
+        "  --gdn-hmx-pp / --no-gdn-hmx-pp Enable/disable Engine v1.1.0 2-Group Ping-Pong HMX GDN (env Q4_GDN_HMX_PP=0|1, def: on)\n"
+        "  --bench-gdn-hmx-pp          Run live DSP kernel_id=12 GDN A/B microbench (K=64 & K=128, HVX bt32 vs HMX PP + cos)\n"
+        "  --bench-kernel <id>         Run live DSP bench_kernel <id> (use_ref=1 vs 0; opt --bench-kernel-k <K> --bench-kernel-iters <N>)\n"
         "  --bench                     Run prefill + decode benchmark (table + JSON)\n"
         "  --bench-prefill <list>      CSV prompt lengths (default: 512,1780,4096)\n"
         "  --bench-decode <N>          Decode tokens per run (default: 128)\n"
@@ -544,6 +549,10 @@ int main(int argc, char **argv) {
 
     bool mode_serve = false, mode_bench = false, mode_inter = false;
     bool mode_info = false, mode_abba = false, mode_nop_check = false, allow_special = false;
+    bool mode_bench_gdn_pp = false;
+    int  bench_kernel_id = -1;
+    uint32_t bench_kernel_k = 64u;
+    uint32_t bench_kernel_iters = 10u;
     bool idle_power_explicit = false;
     const char *tokenize_str = NULL;
     const char *host = "127.0.0.1";
@@ -731,11 +740,11 @@ int main(int argc, char **argv) {
             const char *kv = argv[++i];
             char *endp = NULL;
             if (!kv[0] || kv[0] == '-') {
-                fprintf(stderr, "Invalid --k-super (use 512|1024)\n"); return 2;
+                fprintf(stderr, "Invalid --k-super (use 512|1024|2048)\n"); return 2;
             }
             unsigned long ks = strtoul(kv, &endp, 10);
             if (!endp || *endp != '\0' || !q4_k_super_is_valid((uint32_t)ks)) {
-                fprintf(stderr, "Invalid --k-super (use 512|1024)\n"); return 2;
+                fprintf(stderr, "Invalid --k-super (use 512|1024|2048)\n"); return 2;
             }
             ecfg.k_super = (uint32_t)ks;
         }
@@ -829,6 +838,22 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--cpu-ref") == 0) { ecfg.cpu_ref_mode = true; }
         else if (strcmp(a, "--ref-c") == 0) { ecfg.dsp_ref_c_kernels = true; }
         else if (strcmp(a, "--nop-perturb") == 0) { ecfg.nop_perturb = true; }
+        else if (strcmp(a, "--gdn-hmx-pp") == 0) { ecfg.gdn_hmx_pp = true; ecfg.gdn_hmx_pp_explicit = true; }
+        else if (strcmp(a, "--no-gdn-hmx-pp") == 0) { ecfg.gdn_hmx_pp = false; ecfg.gdn_hmx_pp_explicit = true; }
+        else if (strcmp(a, "--bench-gdn-hmx-pp") == 0) { mode_bench_gdn_pp = true; }
+        else if (strcmp(a, "--bench-kernel") == 0) {
+            NEED_ARG();
+            bench_kernel_id = atoi(argv[++i]);
+        }
+        else if (strcmp(a, "--bench-kernel-k") == 0) {
+            NEED_ARG();
+            bench_kernel_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+        }
+        else if (strcmp(a, "--bench-kernel-iters") == 0) {
+            NEED_ARG();
+            bench_kernel_iters = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (bench_kernel_iters == 0u) bench_kernel_iters = 1u;
+        }
         else if (strcmp(a, "--shortlist") == 0) { ecfg.lm_head_shortlist = true; }
         else if (strcmp(a, "--shortlist-k") == 0) {
             NEED_ARG();
@@ -1116,6 +1141,52 @@ int main(int argc, char **argv) {
 
     if (mode_info) {
         q4_engine_print_model_info(eng, stdout);
+    } else if (mode_bench_gdn_pp || bench_kernel_id >= 0) {
+        if (mode_bench_gdn_pp) {
+            const uint32_t ks[2] = { 64u, 128u };
+            bool all_ok = true;
+            for (int ki = 0; ki < 2; ki++) {
+                uint64_t u_ref = 0ULL, pc_ref = 0ULL, u_pp = 0ULL, pc_pp = 0ULL;
+                float cos_ref = 0.0f, cos_pp = 0.0f;
+                int r0 = q4_engine_bench_kernel(eng, 12u, 0u, 0u, ks[ki], bench_kernel_iters, true,
+                                                &u_ref, &pc_ref, &cos_ref);
+                int r1 = q4_engine_bench_kernel(eng, 12u, 0u, 0u, ks[ki], bench_kernel_iters, false,
+                                                &u_pp, &pc_pp, &cos_pp);
+                double sp_pc = (pc_pp > 0ULL) ? ((double)pc_ref / (double)pc_pp) : 0.0;
+                double sp_us = (u_pp  > 0ULL) ? ((double)u_ref  / (double)u_pp)  : 0.0;
+                bool ok = (r0 == 0 && r1 == 0 && cos_pp >= 0.9999f);
+                if (!ok) all_ok = false;
+                printf("{\"test\":\"bench_gdn_hmx_pp\",\"kernel_id\":12,\"batch_k\":%u,"
+                       "\"ref_pcycles\":%llu,\"ref_usec\":%llu,"
+                       "\"hmx_pp_pcycles\":%llu,\"hmx_pp_usec\":%llu,"
+                       "\"speedup_pcycles\":%.3f,\"speedup_usec\":%.3f,"
+                       "\"cos\":%.6f,\"pass\":%s}\n",
+                       ks[ki],
+                       (unsigned long long)pc_ref, (unsigned long long)u_ref,
+                       (unsigned long long)pc_pp,  (unsigned long long)u_pp,
+                       sp_pc, sp_us, (double)cos_pp, ok ? "true" : "false");
+            }
+            rc = all_ok ? 0 : 1;
+        } else {
+            uint64_t u_ref = 0ULL, pc_ref = 0ULL, u_fast = 0ULL, pc_fast = 0ULL;
+            float cs_ref = 0.0f, cs_fast = 0.0f;
+            int r0 = q4_engine_bench_kernel(eng, (uint32_t)bench_kernel_id, 0u, 0u,
+                                            bench_kernel_k, bench_kernel_iters, true,
+                                            &u_ref, &pc_ref, &cs_ref);
+            int r1 = q4_engine_bench_kernel(eng, (uint32_t)bench_kernel_id, 0u, 0u,
+                                            bench_kernel_k, bench_kernel_iters, false,
+                                            &u_fast, &pc_fast, &cs_fast);
+            double sp_pc = (pc_fast > 0ULL) ? ((double)pc_ref / (double)pc_fast) : 0.0;
+            printf("{\"test\":\"bench_kernel\",\"kernel_id\":%d,\"k\":%u,\"iters\":%u,"
+                   "\"ref_rc\":%d,\"ref_pcycles\":%llu,\"ref_usec\":%llu,\"ref_csum\":%.6f,"
+                   "\"fast_rc\":%d,\"fast_pcycles\":%llu,\"fast_usec\":%llu,\"fast_csum\":%.6f,"
+                   "\"speedup_pcycles\":%.3f}\n",
+                   bench_kernel_id, bench_kernel_k, bench_kernel_iters,
+                   r0, (unsigned long long)pc_ref, (unsigned long long)u_ref, (double)cs_ref,
+                   r1, (unsigned long long)pc_fast, (unsigned long long)u_fast, (double)cs_fast,
+                   sp_pc);
+            rc = (r0 == 0 && r1 == 0) ? 0 : 1;
+        }
     } else if (tokenize_str) {
         q4_tokenizer_t *tk = q4_engine_tokenizer(eng);
         size_t sl = strlen(tokenize_str);

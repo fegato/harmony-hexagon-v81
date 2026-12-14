@@ -743,6 +743,8 @@ typedef struct q4_engine_ctx_s {
     size_t                  buf_fitq_pipe_ws_bytes;
     float                  *buf_gdn_wy_scalar;     /* Wave-8: persistent L1D/L2 DDR scalar WY ws  */
     size_t                  buf_gdn_wy_scalar_bytes;
+    void                   *buf_gdn_wy_hmx;        /* v1.1.0 Upgrade B: persistent 2-grp HMX WY ws */
+    size_t                  buf_gdn_wy_hmx_bytes;
     float                  *buf_df_arena;          /* Arm 21b: reusable DFlash2 block workspace   */
     size_t                  buf_df_arena_floats;
     void                   *buf_shortlist_ws;      /* Arm 21b: reusable W1 shortlist batch ws     */
@@ -860,6 +862,7 @@ typedef struct q4_engine_ctx_s {
 typedef void (*q4_hmx_job_fn_t)(void *arg);
 void             q4_pool_dispatch(q4_dsp_session_t *sess, q4_work_fn_t fn, void *arg);
 uint32_t         q4_session_n_workers(const q4_dsp_session_t *sess);
+uint32_t         q4_session_flags(const q4_dsp_session_t *sess);
 uint64_t         q4_session_watchdog_limit(const q4_dsp_session_t *sess);
 q4_vtcm_arena_t *q4_session_vtcm(q4_dsp_session_t *sess);
 q4_dma_ctx_t    *q4_session_dma(q4_dsp_session_t *sess);
@@ -869,6 +872,7 @@ int              q4_session_hmx_available(const q4_dsp_session_t *sess);
 int              q4_session_hmx_submit(q4_dsp_session_t *sess, q4_hmx_job_fn_t fn, void *arg);
 int              q4_session_hmx_wait(q4_dsp_session_t *sess);
 int              q4_session_abort_requested(const q4_dsp_session_t *sess);
+void             q4_session_set_diag_stage(q4_dsp_session_t *sess, uint32_t stage);
 
 static inline void q4_vtcm_preload_drain(q4_engine_ctx_t *ctx) {
     if (ctx && ctx->vtcm_preload.inflight) {
@@ -1066,7 +1070,15 @@ void q4_linear_pair_shared_x(q4_engine_ctx_t *ctx,
                              const q4_tensor_view_t *W0, uint32_t rows0, float *Y0, uint32_t ys0,
                              const q4_tensor_view_t *W1, uint32_t rows1, float *Y1, uint32_t ys1,
                              const float *X, uint32_t batch_k, uint32_t flags);
-/* Wave-13C: Weight-stationary FITQ-t4 W8A16 Deep-HMX linear API for s_tok <= 1024
+/* Phase-2 (#895 / #867): DSP Two-Pass K_super=2048 capability bit & max s_tok */
+#ifndef Q4_DSP_CAP_TWO_PASS_K2048
+#define Q4_DSP_CAP_TWO_PASS_K2048   (1u << 11)
+#endif
+#ifndef Q4_TWO_PASS_MAX_STOK
+#define Q4_TWO_PASS_MAX_STOK        2048u
+#endif
+
+/* Wave-13C: Weight-stationary FITQ-t4 W8A16 Deep-HMX linear API for s_tok <= 2048
  * (1x weight uDMA+unpack across all s_tok; cross-matrix activation cache in ctx->buf_qkvz). */
 typedef struct {
     const float   *x_ptr;
@@ -1131,7 +1143,19 @@ int  q4_linear_t32_w6_argmax_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W
                                  const float *x_final, uint32_t n_rows, uint32_t step_flags,
                                  uint32_t *argmax_out, float *argmax_val_out);
 
+/* Engine v1.1.0 Upgrade B: Runtime A/B toggle for 2-Group Ping-Pong HMX FP16 GDN (0 ABI change). */
+#define Q4_STEP_FLAG_GDN_HMX_PP (1u << 30)
+
 /* Gated DeltaNet (deltanet_hmx.c) */
+int      q4_deltanet_hmx_pp_run(q4_engine_ctx_t *ctx, float *layer_s_f32,
+                                const float *h_norm, const float *gate_log,
+                                const float *beta, float *o_out,
+                                uint32_t batch_k, int grouped, int use_nop,
+                                uint32_t gbit, int defer_wb,
+                                int *wb_inflight_out, q4_dma_ctx_t **dma_wb_out);
+int      q4_deltanet_hmx_pp_bench(q4_dsp_session_t *sess, uint32_t batch_k,
+                                  uint32_t mode, uint64_t *pcycles_out,
+                                  uint64_t *usec_out, float *cos_out);
 int      q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                    const float *x_in, uint32_t batch_k,
                                    uint32_t step_flags, float *y_out, q4_prof_t *prof);
@@ -1325,6 +1349,8 @@ void     q4_hvx_unpack_scatter_w4_s8_32x256_v81(int8_t *w_blk_4x2048_128b,
                                                 uint32_t k_cols);
 float    q4_hvx_dot_f16_f32_v81(const uint16_t *wh_128b, const float *xf_128b,
                                 uint32_t k_mult64);
+void     q4_hvx_dot4_f16_f32_v81(const uint16_t *w4_rows, const float *xf,
+                                 uint32_t k_mult64, float *out4);
 void     q4_hvx_dot_t32_w4_2048_4rows_v81(const uint8_t *qr0_128b, uint32_t row_stride_bytes,
                                           const int8_t *xq_128b, uint32_t n_blocks_2048,
                                           int32_t *out_4x_ng_128b);
@@ -1436,6 +1462,9 @@ void     q4_hmx_gemm_32xK_hf_v81(const void *act_vtcm, const void *wgt_vtcm,
 void     q4_hmx_gemm_32xK_hf_nop_v81(const void *act_vtcm, const void *wgt_vtcm,
                                      void *out_vtcm, const void *bias_vtcm,
                                      uint32_t k_dim);
+void     q4_hmx_gemm_grid_hf_v81(const void *row_tiles, const void *col_tiles,
+                                 void *out_tiles, const void *scales_1,
+                                 uint32_t dims_pack, uint32_t out_pack);
 void     q4_hmx_pack_row_32xK_hf_v81(const uint16_t *src_rowmajor, void *dst_vtcm, uint32_t k_dim);
 void     q4_hmx_pack_col_Kx64_hf_v81(const uint16_t *src_rowmajor, void *dst_vtcm,
                                      uint32_t k_dim, uint32_t src_stride_elems);
@@ -1705,6 +1734,8 @@ void     q4_hvx_f16_to_f32_scale_acc_256_v81(float *o_acc_256_128b,
 float    q4_hvx_amax_f32_v81(const float *src_128b, uint32_t n_mult32);
 float    q4_hvx_max64_f32_v81(const float *src_64_128b);
 float    q4_hvx_sum64_f32_v81(const float *src_64_128b);
+float    q4_hvx_exp_sub_max_64_to_f16_sum_v81(const float *scores_64, float m_max,
+                                              uint16_t *out_f16_64);
 void     q4_hmx_quant_act_u8_row_v81(const float *src_f32, uint32_t ng,
                                      uint8_t *dst_u8, float *sx_out);
 void     q4_hmx_pack_act_64xK_u8_v81(const uint8_t *src_64xK_128b, void *dst_vtcm_2k,
