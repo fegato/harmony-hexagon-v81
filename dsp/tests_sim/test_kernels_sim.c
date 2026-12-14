@@ -7808,6 +7808,255 @@ done_col: ;
                cyc_mix_old, cyc_mix_new, (double)cyc_mix_old / (double)(cyc_mix_new ? cyc_mix_new : 1ULL));
     }
 
+    /* =====================================================================
+     * Wave-11B (Arm29a, BS-S2): All 12 Hybrid U8xS8+FP16 HMX QSA Kernels
+     *   - 6 HVX helpers: f32_to_f16_64, f32_to_f16_scale_256,
+     *     f16_to_f32_scale_acc_256 (non-FTZ subnormal check!), amax, max64, sum64
+     *   - 6 HMX U8xS8 kernels: quant_act_u8_row (u8>=1 clamp), pack_act_64xK_u8,
+     *     fill_i8_bias_hilo (non-FTZ FP16 scale!), gemm_64x64_g64_u8s8_dual,
+     *     gemm_64x64_g64_u8s8_dual_nop (bit-exact!), epi_u8s8_quad_half_f32
+     * ===================================================================== */
+    {
+        uint32_t bs_rng = 0xB552110Bu;
+        int bs_fail = 0;
+
+        /* 1. HVX f32_to_f16_64 + f32_to_f16_scale_256 + f16_to_f32_scale_acc_256 (non-FTZ!) */
+        static float    bs_f32[512]   __attribute__((aligned(128)));
+        static float    bs_acc[256]   __attribute__((aligned(128)));
+        static float    bs_acc_r[256] __attribute__((aligned(128)));
+        static uint16_t bs_f16[256]   __attribute__((aligned(128)));
+        for (int i = 0; i < 512; i++) {
+            bs_rng = bs_rng * 1664525u + 1013904223u;
+            bs_f32[i] = ((float)(int16_t)(bs_rng >> 16)) * (4.0f / 32768.0f);
+        }
+        bs_f32[0] = 0.0f; bs_f32[1] = -0.0f; bs_f32[2] = 65504.0f; bs_f32[3] = -65504.0f;
+        bs_f32[4] = 1e-6f; bs_f32[5] = -3e-5f; bs_f32[6] = 1.0f; bs_f32[7] = 0.5f;
+        q4_hvx_f32_to_f16_64_v81(bs_f32, bs_f16);
+        for (int i = 0; i < 64; i++) {
+            float g = sim_f16_to_f32_exact(bs_f16[i]);
+            float r = sim_f16_to_f32_exact(q4_f32_to_f16_bits(bs_f32[i]));
+            if (fabsf(g - r) > fabsf(r) * 2e-3f + 2e-4f) {
+                printf("FAIL BS-S2 f32_to_f16_64 i=%d got=%g exp=%g\n", i, (double)g, (double)r);
+                bs_fail++; break;
+            }
+        }
+        const float inv_sc = 0.125f;
+        q4_hvx_f32_to_f16_scale_256_v81(bs_f32, bs_f16, inv_sc);
+        for (int i = 0; i < 256; i++) {
+            float g = sim_f16_to_f32_exact(bs_f16[i]);
+            float r = sim_f16_to_f32_exact(q4_f32_to_f16_bits(bs_f32[i] * inv_sc));
+            if (fabsf(g - r) > fabsf(r) * 2e-3f + 2e-4f) {
+                printf("FAIL BS-S2 f32_to_f16_scale_256 i=%d got=%g exp=%g\n", i, (double)g, (double)r);
+                bs_fail++; break;
+            }
+        }
+        /* Non-FTZ Sterbenz check on q4_hvx_f16_to_f32_scale_acc_256_v81 (incl. 0x0001 subnormal!) */
+        for (int i = 0; i < 256; i++) {
+            bs_acc[i] = bs_acc_r[i] = (i < 16) ? 0.0f : (0.5f - 0.004f * (float)i);
+            if (i < 8)       bs_f16[i] = (uint16_t)(i + 1);           /* +subnormals 2^-24..8*2^-24 */
+            else if (i < 16) bs_f16[i] = (uint16_t)(0x8000u | (i - 7)); /* -subnormals */
+            else             bs_f16[i] = q4_f32_to_f16_bits(bs_f32[i] * 0.25f);
+        }
+        q4_hvx_f16_to_f32_scale_acc_256_v81(bs_acc, bs_f16, 1.375f);
+        for (int i = 0; i < 256; i++) {
+            bs_acc_r[i] += sim_f16_to_f32_exact(bs_f16[i]) * 1.375f;
+            float e = fabsf(bs_acc[i] - bs_acc_r[i]);
+            if (!(e <= fabsf(bs_acc_r[i]) * 1e-5f + 1e-9f) || (i == 0 && bs_acc[0] == 0.0f)) {
+                printf("FAIL BS-S2 f16_to_f32_scale_acc i=%d got=%g exp=%g\n",
+                       i, (double)bs_acc[i], (double)bs_acc_r[i]);
+                bs_fail++; break;
+            }
+        }
+
+        /* 2. HVX amax / max64 / sum64 */
+        for (int i = 0; i < 512; i++) bs_f32[i] = -3.5f - 0.01f * (float)(i & 63);
+        bs_f32[37] = -1.25f; /* max of negative 64-elem slice [0..63] */
+        bs_f32[299] = -9.75f; /* amax of 512-elem buffer */
+        float got_am = q4_hvx_amax_f32_v81(bs_f32, 512u);
+        float got_mx = q4_hvx_max64_f32_v81(bs_f32);
+        float got_sm = q4_hvx_sum64_f32_v81(bs_f32);
+        float ref_sm = 0.0f;
+        for (int i = 0; i < 64; i++) ref_sm += bs_f32[i];
+        if (got_am != 9.75f || got_mx != -1.25f || fabsf(got_sm - ref_sm) > 1e-3f) {
+            printf("FAIL BS-S2 reductions am=%g mx=%g sm=%g(ref=%g)\n",
+                   (double)got_am, (double)got_mx, (double)got_sm, (double)ref_sm);
+            bs_fail++;
+        }
+
+        /* 3. End-to-end 64x64x256 (ng=4) Hybrid U8xS8 HMX QK^T GEMM + Dual/NOP + Epilogue */
+        static float    bs_q_f32[64][256] __attribute__((aligned(128)));
+        static uint8_t  bs_q_u8[64][256]  __attribute__((aligned(128)));
+        static float    bs_sx[64][4]      __attribute__((aligned(128)));
+        static int8_t   bs_k_s8[64][256]  __attribute__((aligned(128)));
+        static uint16_t bs_sk_h[64][4]    __attribute__((aligned(128)));
+        static int8_t   bs_ksub[32][64]   __attribute__((aligned(128)));
+        static int32_t  bs_sw[32]         __attribute__((aligned(128)));
+        static uint32_t bs_lw[32]         __attribute__((aligned(128)));
+        static uint32_t bs_h32[32]        __attribute__((aligned(128)));
+        static float    bs_sc_eff[4][64]  __attribute__((aligned(128)));
+        static float    bs_y_got[64][64]  __attribute__((aligned(128)));
+        static float    bs_y_acc[64][64]  __attribute__((aligned(128)));
+
+        /* VTCM buffers inside mapped 1 MiB simulator window */
+        uint8_t  *vt_act  = vtcm + 0x10000u; /* 16 KiB */
+        uint8_t  *vt_wgt  = vtcm + 0x18000u; /* 16 KiB */
+        uint8_t  *vt_bias = vtcm + 0x20000u; /*  4 KiB */
+        uint8_t  *vt_out  = vtcm + 0x28000u; /* 32 KiB */
+        uint8_t  *vt_nop  = vtcm + 0x38000u; /* 32 KiB */
+
+        for (int r = 0; r < 64; r++) {
+            for (int d = 0; d < 256; d++) {
+                bs_rng = bs_rng * 1664525u + 1013904223u;
+                bs_q_f32[r][d] = ((float)(int16_t)(bs_rng >> 16)) * (2.0f / 32768.0f);
+                bs_rng = bs_rng * 1664525u + 1013904223u;
+                bs_k_s8[r][d]  = (int8_t)((int32_t)(bs_rng >> 24) - 128);
+            }
+            if (r == 0) {
+                bs_q_f32[0][0] = -4.0f; /* forces min u8 -> verify NG-ISA-12 u8>=1 clamp! */
+                for (int d = 64; d < 128; d++) bs_q_f32[0][d] = 0.0f; /* all-zero group! */
+            }
+            for (int g = 0; g < 4; g++) {
+                bs_rng = bs_rng * 1664525u + 1013904223u;
+                if (r == 1 && g == 2) bs_sk_h[r][g] = 0x0007u; /* FP16 subnormal scale! */
+                else bs_sk_h[r][g] = q4_f32_to_f16_bits(0.01f + 0.02f * ((float)(bs_rng >> 16) / 65536.0f));
+            }
+        }
+        int u8_zero_cnt = 0;
+        for (int r = 0; r < 64; r++) {
+            q4_hmx_quant_act_u8_row_v81(bs_q_f32[r], 4u, bs_q_u8[r], bs_sx[r]);
+            for (int d = 0; d < 256; d++) if (bs_q_u8[r][d] == 0u) u8_zero_cnt++;
+        }
+        if (u8_zero_cnt != 0) {
+            printf("FAIL BS-S2 quant_act_u8_row violated NG-ISA-12 (u8==0 count=%d)\n", u8_zero_cnt);
+            bs_fail++;
+        }
+        q4_hmx_pack_act_64xK_u8_v81(&bs_q_u8[0][0], vt_act, 256u);
+
+        const float attn_sc = 0.0625f;
+        uint32_t sc_bits = 0u;
+        memcpy(&sc_bits, &attn_sc, 4u);
+        for (uint32_t g = 0u; g < 4u; g++) {
+            for (uint32_t h = 0u; h < 2u; h++) {
+                for (uint32_t j = 0u; j < 32u; j++) {
+                    memcpy(bs_ksub[j], &bs_k_s8[h * 32u + j][g * 64u], 64u);
+                    bs_h32[j] = (uint32_t)bs_sk_h[h * 32u + j][g];
+                }
+                q4_hmx_pack_wgt_32x64_s8_v81(&bs_ksub[0][0], vt_wgt + (g * 2u + h) * 2048u, bs_sw, bs_lw);
+                q4_hmx_fill_i8_bias_hilo_v81((uint32_t *)(vt_bias + (g * 2u + h) * 512u),
+                                             bs_sw, bs_lw, &bs_sc_eff[g][h * 32u], bs_h32, sc_bits);
+            }
+        }
+        /* Also test fill_i8_bias_hilo with h32_or_null == NULL (sc_eff untouched!) */
+        {
+            static uint32_t tmp_b[128] __attribute__((aligned(128)));
+            q4_hmx_fill_i8_bias_hilo_v81(tmp_b, bs_sw, bs_lw, NULL, NULL, sc_bits);
+            if (memcmp(tmp_b, vt_bias + 7u * 512u, 512u) != 0) {
+                printf("FAIL BS-S2 fill_i8_bias_hilo NULL-h32 mismatch\n");
+                bs_fail++;
+            }
+        }
+
+        c0 = hexagon_sim_read_pcycles();
+        q4_hmx_gemm_64x64_g64_u8s8_dual_v81(vt_act, vt_wgt, vt_out, vt_bias, 4u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_bs_gemm = c1 - c0;
+
+        q4_hmx_gemm_64x64_g64_u8s8_dual_nop_v81(vt_act, vt_wgt, vt_nop, vt_bias, 4u);
+        if (memcmp(vt_out, vt_nop, 32768u) != 0) {
+            printf("FAIL BS-S2 gemm_64x64_g64_u8s8_dual vs _nop mismatch\n");
+            bs_fail++;
+        }
+
+        /* Run epilogue (acc=0 then acc=1) across all 64 rows x 2 col halves */
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t q = 0u; q < 16u; q++) {
+            const float *sx4[4];
+            float *y4_lo[4], *y4_hi[4];
+            for (uint32_t i = 0u; i < 4u; i++) {
+                uint32_t r = q * 4u + i;
+                sx4[i]   = bs_sx[r];
+                y4_lo[i] = &bs_y_got[r][0];
+                y4_hi[i] = &bs_y_got[r][32];
+            }
+            q4_hmx_epi_u8s8_quad_half_f32_v81(vt_out + q * 128u,         &bs_sc_eff[0][0],  sx4, y4_lo, 4u);
+            q4_hmx_epi_u8s8_quad_half_f32_v81(vt_out + 4096u + q * 128u, &bs_sc_eff[0][32], sx4, y4_hi, 4u);
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_bs_epi = c1 - c0;
+
+        /* Verify acc=1 mode adds cleanly onto existing bs_y_acc (= bs_y_got -> 2 * ref) */
+        memcpy(bs_y_acc, bs_y_got, sizeof(bs_y_got));
+        for (uint32_t q = 0u; q < 16u; q++) {
+            const float *sx4[4];
+            float *y4_lo[4], *y4_hi[4];
+            for (uint32_t i = 0u; i < 4u; i++) {
+                uint32_t r = q * 4u + i;
+                sx4[i]   = bs_sx[r];
+                y4_lo[i] = &bs_y_acc[r][0];
+                y4_hi[i] = &bs_y_acc[r][32];
+            }
+            q4_hmx_epi_u8s8_quad_half_f32_v81(vt_out + q * 128u,         &bs_sc_eff[0][0],  sx4, y4_lo, 4u | 0x80000000u);
+            q4_hmx_epi_u8s8_quad_half_f32_v81(vt_out + 4096u + q * 128u, &bs_sc_eff[0][32], sx4, y4_hi, 4u | 0x80000000u);
+        }
+
+        /* Compare against BOTH exact hardware p-shifted 16-bit cvt.ub readout (<2e-5)
+         * AND unrounded int64/FP64 dot product reference (cos >= 0.9999999)! */
+        double bs_dot = 0.0, bs_nr = 0.0, bs_ng = 0.0;
+        float bs_max_err = 0.0f, bs_hw_err = 0.0f, bs_acc_err = 0.0f;
+        uint32_t bs_p_shift[4][64];
+        for (uint32_t g = 0u; g < 4u; g++) {
+            for (uint32_t c = 0u; c < 64u; c++) {
+                uint32_t l1 = 0u;
+                for (uint32_t k = 0u; k < 64u; k++) {
+                    int32_t wv = (int32_t)bs_k_s8[c][g * 64u + k];
+                    l1 += (uint32_t)(wv < 0 ? -wv : wv);
+                }
+                uint32_t mag = l1 << 7;
+                int32_t p_s = mag ? (17 - __builtin_clz(mag)) : 0;
+                bs_p_shift[g][c] = (p_s > 0) ? (uint32_t)p_s : 0u;
+            }
+        }
+        for (uint32_t r = 0u; r < 64u; r++) {
+            for (uint32_t c = 0u; c < 64u; c++) {
+                double ref_v = 0.0, hw_v = 0.0;
+                for (uint32_t g = 0u; g < 4u; g++) {
+                    int64_t idot = 0;
+                    for (uint32_t k = 0u; k < 64u; k++) {
+                        int32_t qa = (int32_t)bs_q_u8[r][g * 64u + k] - 128;
+                        idot += (int64_t)qa * (int64_t)bs_k_s8[c][g * 64u + k];
+                    }
+                    double sk = (double)sim_f16_to_f32_exact(bs_sk_h[c][g]);
+                    ref_v += (double)idot * (double)bs_sx[r][g] * sk * (double)attn_sc;
+                    uint32_t ps = bs_p_shift[g][c];
+                    int32_t half_r = (int32_t)((1u << ps) >> 1);
+                    int32_t u16 = (int32_t)((idot + (int64_t)(32768u << ps) + (int64_t)half_r) >> ps);
+                    if (u16 < 0) u16 = 0;
+                    if (u16 > 65535) u16 = 65535;
+                    int32_t s16 = u16 - 32768;
+                    hw_v += (double)s16 * (double)(1u << ps) * (double)bs_sx[r][g] * sk * (double)attn_sc;
+                }
+                double got_v = (double)bs_y_got[r][c];
+                bs_dot += ref_v * got_v; bs_nr += ref_v * ref_v; bs_ng += got_v * got_v;
+                float e = fabsf((float)ref_v - bs_y_got[r][c]);
+                float eh = fabsf((float)hw_v - bs_y_got[r][c]);
+                if (e > bs_max_err) bs_max_err = e;
+                if (eh > bs_hw_err) bs_hw_err = eh;
+                float ea = fabsf(2.0f * bs_y_got[r][c] - bs_y_acc[r][c]);
+                if (ea > bs_acc_err) bs_acc_err = ea;
+            }
+        }
+        double bs_cos = bs_dot / (sqrt(bs_nr * bs_ng) + 1e-30);
+        if (!(bs_cos >= 0.9999999) || !(bs_hw_err < 2e-5f) || !(bs_acc_err < 1e-5f)) {
+            printf("FAIL BS-S2 64x64x256 U8xS8 GEMM: cos=%.8f hw_err=%.3e fp64_err=%.3e acc_err=%.3e\n",
+                   bs_cos, (double)bs_hw_err, (double)bs_max_err, (double)bs_acc_err);
+            bs_fail++;
+        }
+        if (bs_fail) fails += bs_fail;
+        printf("[AB] Wave-11B BS-S2 (1T sim, arch=%d): 64x64x256_u8s8 gemm=%llu epi=%llu (cos=%.8f hw_err=%.1e fp64_err=%.1e acc=%.1e fails=%d)\n",
+               (int)__HEXAGON_ARCH__, cyc_bs_gemm, cyc_bs_epi, bs_cos,
+               (double)bs_hw_err, (double)bs_max_err, (double)bs_acc_err, bs_fail);
+    }
+
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
            fails, (long)g_i8, (long)g_u8, got_f16, got_bf, g_f32, (long)g_w1, got_ssq, (unsigned long)cs);
     return fails ? 1 : 0;

@@ -327,6 +327,8 @@ typedef struct chat_req {
     bool                  vision_max_pixels_explicit;
     uint32_t              vision_max_pixels;
     bool                  has_thinking_budget;
+    bool                  want_logprobs; /* #638: OpenAI logprobs=true (0% overhead when false) */
+    uint8_t               top_logprobs;  /* #638: OpenAI top_logprobs in 0..5 */
     q4_gen_params_t       gp;
     char                 *stop_owned[8];
 } chat_req_t;
@@ -931,6 +933,29 @@ static bool parse_chat_req(const char *body, size_t len,
             }
         } else if (strcmp(key, "stream") == 0) {
             bool b = false; if (j_parse_bool(&c, &b)) r->stream = b; else j_skip_value(&c, 1);
+        } else if (strcmp(key, "logprobs") == 0) {
+            bool b = false;
+            if (j_parse_bool(&c, &b)) {
+                r->want_logprobs    = b;
+                r->gp.want_logprobs = b;
+            } else {
+                req_set_err(r, "logprobs must be a boolean");
+                j_skip_value(&c, 1);
+            }
+        } else if (strcmp(key, "top_logprobs") == 0) {
+            double d = 0.0;
+            if (j_parse_number(&c, &d)) {
+                int iv = (int)d;
+                if (d < 0.0 || d > (double)Q4_MAX_TOP_LOGPROBS || (double)iv != d) {
+                    req_set_err(r, "top_logprobs must be an integer in 0..5");
+                } else {
+                    r->top_logprobs    = (uint8_t)iv;
+                    r->gp.top_logprobs = (uint8_t)iv;
+                }
+            } else {
+                req_set_err(r, "top_logprobs must be an integer in 0..5");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "stream_options") == 0) {
             if (c.p < c.end && *c.p == '{') {
                 c.p++;
@@ -1107,6 +1132,9 @@ static bool parse_chat_req(const char *body, size_t len,
         r->gp.sam_skip_df2          = true;
         r->gp.sam_skip_df2_explicit = true;
     }
+    if (r->top_logprobs > 0u && !r->want_logprobs) {
+        req_set_err(r, "top_logprobs requires logprobs=true");
+    }
     return r->n_msgs > 0;
 }
 
@@ -1213,21 +1241,96 @@ struct q4_http_server {
 };
 
 typedef struct sse_cb_ctx {
-    int                 fd;
-    const char         *model;
-    const char         *backend;
-    char                id[48];
-    uint64_t            req_seq;
-    long                created;
-    uint32_t            emitted;
-    bool                ok;
-    bool                stream;
-    q4_tool_detector_t *tool_det;
-    q4_adpf_hint_t     *adpf;
+    int                   fd;
+    const char           *model;
+    const char           *backend;
+    const q4_tokenizer_t *tok;
+    char                  id[48];
+    uint64_t              req_seq;
+    long                  created;
+    uint32_t              emitted;
+    bool                  ok;
+    bool                  stream;
+    bool                  want_logprobs;
+    uint8_t               top_logprobs;
+    bool                  has_cur_lp;
+    q4_tok_logprob_t      cur_lp;
+    char                  cur_lp_delta[256];
+    size_t                cur_lp_delta_len;
+    q4_tool_detector_t   *tool_det;
+    q4_adpf_hint_t       *adpf;
     const q4_turn_timings_t *cur_tm;
-    sbuf_t              acc_reason;
-    sbuf_t              acc_content;
+    sbuf_t                acc_reason;
+    sbuf_t                acc_content;
+    sbuf_t                acc_logprobs;
+    uint32_t              n_acc_logprobs;
 } sse_cb_ctx_t;
+
+static void append_one_logprob_json(sbuf_t *b, const q4_tokenizer_t *tok,
+                                    int32_t tid, float logprob,
+                                    const char *fb_delta, size_t fb_len,
+                                    bool with_top, const q4_tok_logprob_t *full_lp,
+                                    uint8_t top_n) {
+    const uint8_t *pptr = NULL;
+    size_t plen = tok ? q4_tok_piece(tok, tid, &pptr) : 0u;
+    if ((!pptr || plen == 0u) && fb_delta && fb_len > 0u) {
+        pptr = (const uint8_t *)fb_delta;
+        plen = fb_len;
+    }
+    sbuf_puts(b, "{\"token\":");
+    sbuf_json_str(b, (pptr && plen > 0u) ? (const char *)pptr : "", plen);
+    char lbuf[48];
+    float clp = (logprob == logprob && logprob > -1e9f && logprob <= 0.0f) ? logprob : -100.0f;
+    snprintf(lbuf, sizeof(lbuf), ",\"logprob\":%.6f,\"bytes\":", (double)clp);
+    sbuf_puts(b, lbuf);
+    if (pptr && plen > 0u) {
+        sbuf_puts(b, "[");
+        for (size_t i = 0u; i < plen; i++) {
+            char nb[12];
+            snprintf(nb, sizeof(nb), "%s%u", i ? "," : "", (unsigned)pptr[i]);
+            sbuf_puts(b, nb);
+        }
+        sbuf_puts(b, "]");
+    } else {
+        sbuf_puts(b, "null");
+    }
+    if (with_top) {
+        sbuf_puts(b, ",\"top_logprobs\":[");
+        uint8_t nt = (full_lp && top_n > 0u)
+                   ? ((full_lp->n_top < top_n) ? full_lp->n_top : top_n)
+                   : 0u;
+        for (uint8_t j = 0u; j < nt; j++) {
+            if (j > 0u) sbuf_puts(b, ",");
+            append_one_logprob_json(b, tok, full_lp->top[j].token_id,
+                                    full_lp->top[j].logprob, NULL, 0u,
+                                    false, NULL, 0u);
+        }
+        sbuf_puts(b, "]");
+    }
+    sbuf_puts(b, "}");
+}
+
+static void chat_logprob_cb(void *user, const q4_tok_logprob_t *lp,
+                            int kind, const char *delta, size_t len) {
+    sse_cb_ctx_t *sc = (sse_cb_ctx_t *)user;
+    if (!sc || !sc->want_logprobs || !lp) return;
+    sc->cur_lp     = *lp;
+    sc->has_cur_lp = true;
+    size_t copy_len = (delta && len > 0u)
+                    ? ((len < sizeof(sc->cur_lp_delta) - 1u) ? len : (sizeof(sc->cur_lp_delta) - 1u))
+                    : 0u;
+    if (copy_len > 0u) memcpy(sc->cur_lp_delta, delta, copy_len);
+    sc->cur_lp_delta[copy_len] = '\0';
+    sc->cur_lp_delta_len       = copy_len;
+
+    if (!sc->stream && (kind == 1 || kind == 2)) {
+        if (sc->n_acc_logprobs > 0u) sbuf_puts(&sc->acc_logprobs, ",");
+        append_one_logprob_json(&sc->acc_logprobs, sc->tok, lp->token_id, lp->logprob,
+                                sc->cur_lp_delta, sc->cur_lp_delta_len,
+                                true, lp, sc->top_logprobs);
+        sc->n_acc_logprobs++;
+    }
+}
 
 static void send_http_err_json(int fd, int status, const char *status_txt,
                                const char *err_type, const char *msg) {
@@ -1252,7 +1355,16 @@ static void sse_send_delta_json(sse_cb_ctx_t *sc, const char *delta_body, size_t
              sc->id, sc->created, sc->model);
     sbuf_puts(&b, head);
     sbuf_append(&b, delta_body, delta_len);
-    sbuf_puts(&b, "},\"finish_reason\":null}]");
+    if (sc->want_logprobs && sc->has_cur_lp) {
+        sbuf_puts(&b, "},\"logprobs\":{\"content\":[");
+        append_one_logprob_json(&b, sc->tok, sc->cur_lp.token_id, sc->cur_lp.logprob,
+                                sc->cur_lp_delta, sc->cur_lp_delta_len,
+                                true, &sc->cur_lp, sc->top_logprobs);
+        sbuf_puts(&b, "]},\"finish_reason\":null}]");
+        sc->has_cur_lp = false;
+    } else {
+        sbuf_puts(&b, "},\"finish_reason\":null}]");
+    }
     sc->emitted++;
     if (sc->cur_tm && (sc->emitted == 1 || (sc->emitted & 3u) == 0)) {
         sbuf_puts(&b, ",\"timings\":");
@@ -1770,6 +1882,30 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         return;
     }
 
+    /* #643: L0 system-prompt boundary anchor for >=64-tok system (or tool-schema) blocks so
+     * follow-up turns / Hermes tool loops / RSI rollouts with the SAME system prompt +
+     * DIFFERENT user questions hit the RAM LRU automatically instead of cold-prefilling! */
+    {
+        uint32_t n_lead_sys = 0u;
+        for (size_t i = 0u; i < req.n_msgs; i++) {
+            const char *r = req.msgs[i].role ? req.msgs[i].role : "";
+            if (strcmp(r, "system") == 0 || strcmp(r, "developer") == 0) {
+                n_lead_sys++;
+            } else {
+                break;
+            }
+        }
+        bool has_sys_tools = (req.n_tools > 0u && req.tool_choice != Q4_TOOL_CHOICE_NONE);
+        if ((n_lead_sys > 0u || has_sys_tools) && n_prompt > 64) {
+            int32_t im_start_id = tok ? q4_tok_special_id(tok, "<|im_start|>") : -1;
+            if (im_start_id < 0) im_start_id = (int32_t)Q4_TOK_IM_START;
+            /* Qwen4 chat template always emits 1 mandatory effort(+tools) system turn
+             * followed by n_lead_sys explicit system/developer turns before user turns. */
+            req.gp.system_anchor_pos = q4_prefix_find_system_boundary(
+                prompt_ids, (uint32_t)n_prompt, im_start_id, 1u + n_lead_sys, 64u);
+        }
+    }
+
     if (!gen_locked) {
         pthread_mutex_lock(&srv->gen_mu);
         /* Tandem wake (#72/#83): restore MAX turbo DCVS corner before active generation */
@@ -1804,13 +1940,20 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
 
     sse_cb_ctx_t sc;
     memset(&sc, 0, sizeof(sc));
-    sc.fd      = fd;
-    sc.model   = srv->model_copy;
-    sc.backend = hw ? hw->backend : "cpu-ref";
-    sc.created = (long)time(NULL);
-    sc.ok      = true;
-    sc.stream  = req.stream;
-    sc.adpf    = srv->adpf;
+    sc.fd            = fd;
+    sc.model         = srv->model_copy;
+    sc.backend       = hw ? hw->backend : "cpu-ref";
+    sc.tok           = tok;
+    sc.created       = (long)time(NULL);
+    sc.ok            = true;
+    sc.stream        = req.stream;
+    sc.want_logprobs = req.want_logprobs;
+    sc.top_logprobs  = req.top_logprobs;
+    sc.adpf          = srv->adpf;
+    if (req.want_logprobs) {
+        req.gp.logprob_cb      = chat_logprob_cb;
+        req.gp.logprob_cb_user = &sc;
+    }
     uint64_t seq = atomic_fetch_add_explicit(&srv->req_seq, 1, memory_order_relaxed) + 1;
     sc.req_seq = seq;
     snprintf(sc.id, sizeof(sc.id), "chatcmpl-q4-%llu", (unsigned long long)seq);
@@ -1948,12 +2091,26 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
             }
             sbuf_puts(&resp, "]");
         }
-        char tail[256];
-        snprintf(tail, sizeof(tail),
-                 "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
-                 "\"completion_tokens\":%u,\"total_tokens\":%u},\"timings\":",
-                 eff_finish, n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
-        sbuf_puts(&resp, tail);
+        if (req.want_logprobs) {
+            sbuf_puts(&resp, "},\"logprobs\":{\"content\":[");
+            if (sc.acc_logprobs.data && sc.acc_logprobs.len > 0u) {
+                sbuf_append(&resp, sc.acc_logprobs.data, sc.acc_logprobs.len);
+            }
+            sbuf_puts(&resp, "]}");
+            char tail[256];
+            snprintf(tail, sizeof(tail),
+                     ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
+                     "\"completion_tokens\":%u,\"total_tokens\":%u},\"timings\":",
+                     eff_finish, n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+            sbuf_puts(&resp, tail);
+        } else {
+            char tail[256];
+            snprintf(tail, sizeof(tail),
+                     "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
+                     "\"completion_tokens\":%u,\"total_tokens\":%u},\"timings\":",
+                     eff_finish, n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+            sbuf_puts(&resp, tail);
+        }
         format_timings_json(&resp, &tm, sc.backend, false, q4_engine_get_power_mode(srv->eng));
         sbuf_puts(&resp, "}");
         send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", resp.data, resp.len);
@@ -1967,6 +2124,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
     free(forced_pt);
     sbuf_free(&sc.acc_reason);
     sbuf_free(&sc.acc_content);
+    sbuf_free(&sc.acc_logprobs);
     free(prompt_ids);
     chat_req_free(&req);
 }
@@ -2236,6 +2394,8 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     out->vision_max_pixels     = req.vision_max_pixels;
     out->stream                = req.stream;
     out->sam_skip_df2          = req.gp.sam_skip_df2;
+    out->logprobs              = req.want_logprobs;
+    out->top_logprobs          = req.top_logprobs;
     out->parse_error           = (!ok || req.img_error);
     chat_req_free(&req);
     return ok ? 0 : -1;
@@ -2339,6 +2499,8 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
                 if (q4_engine_check_idle_power(srv->eng, srv->cfg.idle_power_ms)) {
                     q4_adpf_hint_end_work(srv->adpf);
                 }
+                q4_prefix_cache_t *pc_idle = q4_engine_prefix_cache(srv->eng);
+                if (pc_idle) (void)q4_prefix_cache_check_mem_pressure(pc_idle, -1.0);
                 pthread_mutex_unlock(&srv->gen_mu);
             }
             continue;

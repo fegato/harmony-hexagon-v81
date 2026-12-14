@@ -465,3 +465,67 @@ bool q4_spec_reject_sample(const float *p_target_probs,
     *out_tok = last_pos;
     return false;
 }
+
+void q4_compute_tok_logprob(const float *logits, uint32_t vocab,
+                            int32_t chosen_id, uint8_t top_k,
+                            q4_tok_logprob_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->token_id = chosen_id;
+    if (!logits || vocab == 0u) return;
+    if (top_k > Q4_MAX_TOP_LOGPROBS) top_k = Q4_MAX_TOP_LOGPROBS;
+
+    float   max_l = -INFINITY;
+    int32_t top_ids[Q4_MAX_TOP_LOGPROBS];
+    float   top_val[Q4_MAX_TOP_LOGPROBS];
+    uint8_t nt = 0u;
+
+    for (uint32_t i = 0u; i < vocab; i++) {
+        float v = logits[i];
+        if (!isfinite(v)) continue;
+        if (v > max_l) max_l = v;
+        if (top_k > 0u) {
+            if (nt < top_k || v > top_val[nt - 1u]) {
+                uint8_t pos = nt;
+                if (pos < top_k) nt++;
+                else pos = (uint8_t)(top_k - 1u);
+                while (pos > 0u && v > top_val[pos - 1u]) {
+                    top_val[pos] = top_val[pos - 1u];
+                    top_ids[pos] = top_ids[pos - 1u];
+                    pos--;
+                }
+                top_val[pos] = v;
+                top_ids[pos] = (int32_t)i;
+            }
+        }
+    }
+    if (!isfinite(max_l)) {
+        out->logprob = -100.0f;
+        return;
+    }
+
+    double sum_e = 0.0;
+    for (uint32_t i = 0u; i < vocab; i++) {
+        float v = logits[i];
+        if (!isfinite(v)) continue;
+        double d = (double)v - (double)max_l;
+        if (d > -700.0) sum_e += exp(d);
+    }
+    double lse = (double)max_l + log(sum_e > 0.0 ? sum_e : 1.0);
+
+    if (chosen_id >= 0 && (uint32_t)chosen_id < vocab && isfinite(logits[chosen_id])) {
+        double lp = (double)logits[chosen_id] - lse;
+        if (lp > 0.0) lp = 0.0;
+        out->logprob = (float)lp;
+    } else {
+        out->logprob = -100.0f;
+    }
+
+    out->n_top = nt;
+    for (uint8_t j = 0u; j < nt; j++) {
+        double lp = (double)top_val[j] - lse;
+        if (lp > 0.0) lp = 0.0;
+        out->top[j].token_id = top_ids[j];
+        out->top[j].logprob  = (float)lp;
+    }
+}

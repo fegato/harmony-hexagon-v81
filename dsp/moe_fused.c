@@ -227,7 +227,12 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
 
     const float *x_sub = x_in + (size_t)grp->tok_idx[0] * dim;
     if (nt > 1u) {
-        float *xg = ctx->buf_tmp_a; /* [nt, 2048] */
+        /* Arm 28a (B3): When y_slots aliases dead buf_qkvz[0..max_k*16384), place xg[nt,2048]
+         * in the disjoint tail [max_k*16384 .. max_k*20480) of the contiguous pool! */
+        float *xg = (y_slots == ctx->buf_qkvz &&
+                     ctx->buf_qkvz_pool_elems >= (size_t)ctx->max_batch_k * 18432u)
+                  ? (ctx->buf_qkvz + (size_t)ctx->max_batch_k * 16384u)
+                  : ctx->buf_tmp_a; /* [nt, 2048] */
         for (uint32_t i = 0u; i < nt; i++) {
             memcpy(xg + (size_t)i * dim, x_in + (size_t)grp->tok_idx[i] * dim,
                    dim * sizeof(float));
@@ -522,6 +527,106 @@ static void moe_sh_fuse_swiglu_q8_run(q4_engine_ctx_t *ctx, const q4_tensor_view
 }
 #endif
 
+/* Arm 29a (Wave-11B): 8T-parallel shared-expert SwiGLU & sigmoid gate tail for K>=16 prefill.
+ * Splits contiguous token ranges [t0, t1) across all workers (100% bit-exact vs 1T!). */
+typedef struct {
+    float       *g_buf;
+    const float *u_buf;
+    uint32_t     batch_k;
+    uint32_t     inter;
+    int          use_hvx;
+} moe_sh_silu_mul_job_t;
+
+static void moe_sh_silu_mul_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const moe_sh_silu_mul_job_t *j = (const moe_sh_silu_mul_job_t *)arg;
+    if (nw == 0u || wid >= nw) return;
+    const uint32_t tpw = (j->batch_k + nw - 1u) / nw;
+    const uint32_t t0  = wid * tpw;
+    if (t0 >= j->batch_k) return;
+    const uint32_t t1 = (t0 + tpw < j->batch_k) ? (t0 + tpw) : j->batch_k;
+    const uint32_t n  = (t1 - t0) * j->inter;
+    float       *g = j->g_buf + (size_t)t0 * j->inter;
+    const float *u = j->u_buf + (size_t)t0 * j->inter;
+#ifdef __hexagon__
+    if (j->use_hvx) {
+        q4_hvx_silu_mul_f32_v81(g, u, n);
+        return;
+    }
+#else
+    (void)j->use_hvx;
+#endif
+    for (uint32_t i = 0u; i < n; i++) g[i] = moe_silu(g[i]) * u[i];
+}
+
+typedef struct {
+    const void  *w_ptr;
+    const float *x_in;
+    float       *y_sh;
+    uint32_t     batch_k;
+    uint32_t     dim;
+    uint8_t      mode;    /* 0=F32, 1=F16_HVX, 2=BF16_HVX */
+    uint8_t      use_hvx; /* 1 when !use_ref && (dim & 31u) == 0u */
+} moe_sh_gate_job_t;
+
+static void moe_sh_gate_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const moe_sh_gate_job_t *j = (const moe_sh_gate_job_t *)arg;
+    if (nw == 0u || wid >= nw) return;
+    const uint32_t tpw = (j->batch_k + nw - 1u) / nw;
+    const uint32_t t0  = wid * tpw;
+    if (t0 >= j->batch_k) return;
+    const uint32_t t1  = (t0 + tpw < j->batch_k) ? (t0 + tpw) : j->batch_k;
+    const uint32_t dim = j->dim;
+#ifdef __hexagon__
+    if (j->mode == 1u || j->mode == 2u) {
+        const uint16_t *wh = (const uint16_t *)j->w_ptr;
+        for (uint32_t t = t0; t < t1; t++) {
+            const float *xt = j->x_in + (size_t)t * dim;
+            float       *yt = j->y_sh + (size_t)t * dim;
+            if (t + 1u < t1) {
+                q4_dma_l2fetch_1d(xt + dim, dim * (uint32_t)sizeof(float));
+                q4_dma_l2fetch_1d(yt + dim, dim * (uint32_t)sizeof(float));
+            }
+            float dot = (j->mode == 1u)
+                      ? q4_hvx_dot_f16_f32_v81(wh, xt, dim)
+                      : q4_hvx_dot_bf16_f32_v81(wh, xt, dim);
+            float sg = moe_sigmoid(dot);
+            if (((uintptr_t)yt & 127u) == 0u) q4_hvx_vec_scale_f32_v81(yt, sg, dim);
+            else for (uint32_t d = 0u; d < dim; d++) yt[d] *= sg;
+        }
+        return;
+    }
+#endif
+    const float *sgw = (const float *)j->w_ptr;
+    for (uint32_t t = t0; t < t1; t++) {
+        const float *xt = j->x_in + (size_t)t * dim;
+        float       *yt = j->y_sh + (size_t)t * dim;
+#ifdef __hexagon__
+        if (t + 1u < t1) {
+            q4_dma_l2fetch_1d(xt + dim, dim * (uint32_t)sizeof(float));
+            q4_dma_l2fetch_1d(yt + dim, dim * (uint32_t)sizeof(float));
+        }
+#endif
+        float dot = 0.0f;
+#ifdef __hexagon__
+        if (j->use_hvx && ((uintptr_t)sgw & 127u) == 0u && ((uintptr_t)xt & 127u) == 0u) {
+            dot = q4_hvx_dot_f32_f32_v81(sgw, xt, dim);
+        } else
+#endif
+        {
+            for (uint32_t d = 0u; d < dim; d++) dot += sgw[d] * xt[d];
+        }
+        float sg = moe_sigmoid(dot);
+#ifdef __hexagon__
+        if (j->use_hvx && ((uintptr_t)yt & 127u) == 0u) {
+            q4_hvx_vec_scale_f32_v81(yt, sg, dim);
+        } else
+#endif
+        {
+            for (uint32_t d = 0u; d < dim; d++) yt[d] *= sg;
+        }
+    }
+}
+
 static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                    const float *x_in, uint32_t batch_k,
                                    uint32_t step_flags, float *y_sh) {
@@ -646,13 +751,20 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #endif
         {
             const uint32_t n_act = batch_k * inter;
+            const int hvx_sm_ok = (!use_ref && (inter & 31u) == 0u &&
+                                   ((uintptr_t)g_buf & 127u) == 0u &&
+                                   ((uintptr_t)u_buf & 127u) == 0u) ? 1 : 0;
+            if (batch_k >= 8u && q4_session_n_workers(ctx->sess) > 1u) {
+                moe_sh_silu_mul_job_t smj = { g_buf, u_buf, batch_k, inter, hvx_sm_ok };
+                q4_pool_dispatch(ctx->sess, moe_sh_silu_mul_worker, &smj);
+            } else {
 #ifdef __hexagon__
-            if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
-                ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
-                q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
-            } else
+                if (hvx_sm_ok) {
+                    q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
+                } else
 #endif
-            for (uint32_t i = 0u; i < n_act; i++) g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
+                for (uint32_t i = 0u; i < n_act; i++) g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
+            }
             q4_linear_f32(ctx, w_down, g_buf, batch_k, 0u, dim, step_flags, y_sh, dim);
         }
     }
@@ -660,18 +772,21 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
     if (w_sg->data) {
 #ifdef __hexagon__
         if (!use_ref && w_sg->fwht_block_size == 0u && w_sg->scale_exp_bias == 0 &&
+            (dim & 31u) == 0u &&
             ((uintptr_t)w_sg->data & 127u) == 0u && ((uintptr_t)x_in & 127u) == 0u &&
             (w_sg->qtype == Q4_QT_F16 || w_sg->qtype == Q4_QT_BF16)) {
-            const uint16_t *wh = (const uint16_t *)w_sg->data;
-            for (uint32_t t = 0u; t < batch_k; t++) {
-                const float *xt = x_in + (size_t)t * dim;
-                float dot = (w_sg->qtype == Q4_QT_F16)
-                          ? q4_hvx_dot_f16_f32_v81(wh, xt, dim)
-                          : q4_hvx_dot_bf16_f32_v81(wh, xt, dim);
-                float sg = moe_sigmoid(dot);
-                float *yt = y_sh + (size_t)t * dim;
-                if (((uintptr_t)yt & 127u) == 0u) q4_hvx_vec_scale_f32_v81(yt, sg, dim);
-                else for (uint32_t d = 0u; d < dim; d++) yt[d] *= sg;
+            moe_sh_gate_job_t gj;
+            gj.w_ptr   = w_sg->data;
+            gj.x_in    = x_in;
+            gj.y_sh    = y_sh;
+            gj.batch_k = batch_k;
+            gj.dim     = dim;
+            gj.mode    = (w_sg->qtype == Q4_QT_F16) ? 1u : 2u;
+            gj.use_hvx = 1u;
+            if (batch_k >= 4u && q4_session_n_workers(ctx->sess) > 1u) {
+                q4_pool_dispatch(ctx->sess, moe_sh_gate_worker, &gj);
+            } else {
+                moe_sh_gate_worker(&gj, 0u, 1u);
             }
             return;
         }
@@ -686,27 +801,18 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
             }
         }
         if (sgw) {
-            for (uint32_t t = 0u; t < batch_k; t++) {
-                const float *xt = x_in + (size_t)t * dim;
-                float dot = 0.0f;
-#ifdef __hexagon__
-                if (!use_ref && ((uintptr_t)sgw & 127u) == 0u && ((uintptr_t)xt & 127u) == 0u) {
-                    dot = q4_hvx_dot_f32_f32_v81(sgw, xt, dim);
-                } else
-#endif
-                {
-                    for (uint32_t d = 0u; d < dim; d++) dot += sgw[d] * xt[d];
-                }
-                float sg = moe_sigmoid(dot);
-                float *yt = y_sh + (size_t)t * dim;
-#ifdef __hexagon__
-                if (!use_ref && ((uintptr_t)yt & 127u) == 0u) {
-                    q4_hvx_vec_scale_f32_v81(yt, sg, dim);
-                } else
-#endif
-                {
-                    for (uint32_t d = 0u; d < dim; d++) yt[d] *= sg;
-                }
+            moe_sh_gate_job_t gj;
+            gj.w_ptr   = sgw;
+            gj.x_in    = x_in;
+            gj.y_sh    = y_sh;
+            gj.batch_k = batch_k;
+            gj.dim     = dim;
+            gj.mode    = 0u;
+            gj.use_hvx = (!use_ref && (dim & 31u) == 0u) ? 1u : 0u;
+            if (batch_k >= 4u && q4_session_n_workers(ctx->sess) > 1u) {
+                q4_pool_dispatch(ctx->sess, moe_sh_gate_worker, &gj);
+            } else {
+                moe_sh_gate_worker(&gj, 0u, 1u);
             }
         }
         free(sgw_tmp);
@@ -1948,20 +2054,28 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     float *y_shared = ctx->buf_tmp_c; /* [batch_k, 2048] */
     memset(y_routed, 0, (size_t)batch_k * dim * sizeof(float));
 
-    /* Arm 21a (§1.1): Reusable pre-allocated canonical y_slots[batch_k, top_k, dim]
-     * (0 per-layer malloc/free while keeping FP32 sum strictly invariant to DMA/miss order!). */
+    /* Arm 28a (B3+B4): Alias canonical y_slots[batch_k, top_k, dim] (<= 8 MiB for top_k<=8)
+     * zero-cost over dead contiguous buf_qkvz+buf_tmp_a pool (-8.00 MiB CDSP heap at K=128!),
+     * with lazy malloc fallback ONLY when top_k > 8. Move slot_mask to ctx (-256 B stack!). */
     float *y_slots = NULL;
     if (top_k > 0u && top_k <= Q4_MOE_MAX_TOP_K && batch_k <= Q4_MAX_BATCH_K) {
-        const size_t need_ys_b = (size_t)batch_k * top_k * dim * sizeof(float);
-        if (!ctx->buf_moe_y_slots || ctx->buf_moe_y_slots_bytes < need_ys_b) {
-            free(ctx->buf_moe_y_slots);
-            ctx->buf_moe_y_slots = (float *)moe_alloc_aligned_128(need_ys_b);
-            ctx->buf_moe_y_slots_bytes = ctx->buf_moe_y_slots ? need_ys_b : 0u;
+        const size_t need_ys_el = (size_t)batch_k * top_k * dim;
+        const size_t need_ys_b  = need_ys_el * sizeof(float);
+        if (top_k <= 8u && ctx->buf_qkvz &&
+            need_ys_el <= (size_t)ctx->max_batch_k * 16384u &&
+            ctx->buf_qkvz_pool_elems >= (size_t)ctx->max_batch_k * 18432u) {
+            y_slots = ctx->buf_qkvz;
+        } else {
+            if (!ctx->buf_moe_y_slots || ctx->buf_moe_y_slots_bytes < need_ys_b) {
+                free(ctx->buf_moe_y_slots);
+                ctx->buf_moe_y_slots = (float *)moe_alloc_aligned_128(need_ys_b);
+                ctx->buf_moe_y_slots_bytes = ctx->buf_moe_y_slots ? need_ys_b : 0u;
+            }
+            y_slots = ctx->buf_moe_y_slots;
         }
-        y_slots = ctx->buf_moe_y_slots;
     }
-    uint16_t slot_mask[Q4_MAX_BATCH_K];
-    memset(slot_mask, 0, sizeof(slot_mask));
+    uint16_t *slot_mask = ctx->moe_slot_mask;
+    memset(slot_mask, 0, (size_t)batch_k * sizeof(uint16_t));
     int any_cpu_offload_layer = 0;
 #ifdef __hexagon__
     int err_rc = Q4_OK;

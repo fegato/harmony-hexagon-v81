@@ -23,6 +23,7 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -30,6 +31,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #define HARMONY_LOG_TAG "HarmonyEngine"
@@ -45,6 +48,8 @@ typedef struct harmony_owned_cfg {
     char *vision_path;
     char *profile_path;
     char *kv_spill_path;
+    char *prefix_cache_dir;
+    char *dense_overlay_path;
     char *dsp_lib_dir;
     char *bind_host;
     char *api_key;
@@ -60,6 +65,8 @@ static void harmony_owned_cfg_free(harmony_owned_cfg_t *c) {
     free(c->vision_path);
     free(c->profile_path);
     free(c->kv_spill_path);
+    free(c->prefix_cache_dir);
+    free(c->dense_overlay_path);
     free(c->dsp_lib_dir);
     free(c->bind_host);
     free(c->api_key);
@@ -92,6 +99,38 @@ static char *detect_sibling_profile(const char *model_path) {
 
 static char *build_sibling_kv_spill_path(const char *model_path) {
     return q4_build_sibling_kv_spill_path(model_path);
+}
+
+/* BS-S1: derive <sibling_dir>/prefix_cache with mkdir(0700) + >= 1.5 GiB free storage guard */
+static char *prepare_sibling_prefix_cache_dir(const char *model_path) {
+    if (!model_path || !model_path[0]) return NULL;
+    const char *slash = strrchr(model_path, '/');
+    if (!slash) return NULL;
+    size_t dlen = (size_t)(slash - model_path);
+    size_t need = dlen + 16u;
+    char *dir = (char *)malloc(need);
+    if (!dir) return NULL;
+    snprintf(dir, need, "%.*s/prefix_cache", (int)dlen, model_path);
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        LOGW("BS-S1 prefix_cache disabled: mkdir('%s') errno=%d", dir, errno);
+        free(dir);
+        return NULL;
+    }
+    struct statvfs sv;
+    if (statvfs(dir, &sv) != 0) {
+        LOGW("BS-S1 prefix_cache disabled: statvfs('%s') failed", dir);
+        free(dir);
+        return NULL;
+    }
+    const uint64_t avail_b = (uint64_t)sv.f_bavail * (uint64_t)(sv.f_frsize ? sv.f_frsize : sv.f_bsize);
+    const uint64_t min_free_b = 1536ULL * 1024ULL * 1024ULL; /* 1.5 GiB free guard */
+    if (avail_b < min_free_b) {
+        LOGW("BS-S1 prefix_cache disabled: low storage (%.1f MiB free < 1536 MiB)",
+             (double)avail_b / 1048576.0);
+        free(dir);
+        return NULL;
+    }
+    return dir;
 }
 
 static void configure_dsp_library_paths(const char *dsp_lib_dir) {
@@ -216,6 +255,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ocfg.api_key        = dup_jstr_opt(env, jApiKey);
     ocfg.moe_tier2_mode = dup_jstr_opt(env, jMoeTier2Mode);
     ocfg.profile_path   = detect_sibling_profile(ocfg.model_path);
+    ocfg.prefix_cache_dir = prepare_sibling_prefix_cache_dir(ocfg.model_path);
+    {
+        const char *ov_env = getenv("HARMONY_DENSE_OVERLAY");
+        if (ov_env && ov_env[0]) {
+            ocfg.dense_overlay_path = strdup(ov_env);
+        }
+    }
 
     if (!ocfg.model_path) {
         LOGE("nativeStartServer: modelPath is null or empty");
@@ -255,10 +301,51 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.ram_budget_mb     = (ramBudgetMb > 0) ? (uint32_t)ramBudgetMb : 0u;
     ecfg.lm_head_shortlist = (enableShortlist != 0);
     ecfg.idle_power_ms     = 15000u;
-    /* Wave-11A-1b (#616): Enable Vulkan 1.4 prefill out-of-the-box in Play APK
-     * (graceful solo-NPU fallback if GPU unavailable; override via HARMONY_PREFILL_GPU_SHARE=0..80). */
-    ecfg.prefill_chunk     = 64u;
-    ecfg.prefill_gpu_share = q4_parse_prefill_gpu_share_env(getenv("HARMONY_PREFILL_GPU_SHARE"), 50u);
+    /* Wave-11B (#653): Lock live SM8850 record winner (K=128, gpu=55% -> 114.48 tok/s P=2000!)
+     * as Play APK default (graceful solo-NPU fallback if GPU unavailable; optional overrides via
+     * HARMONY_PREFILL_CHUNK=1..128 & HARMONY_PREFILL_GPU_SHARE=0..80). */
+    {
+        uint32_t jni_prefill_chunk = Q4_LIVE_MAX_BATCH_K; /* 128 */
+        const char *ck_env = getenv("HARMONY_PREFILL_CHUNK");
+        if (ck_env && ck_env[0] && ck_env[0] != '-') {
+            char *endp = NULL;
+            unsigned long v = strtoul(ck_env, &endp, 10);
+            if (endp && *endp == '\0' && v >= 1ul) {
+                if (v > (unsigned long)Q4_LIVE_MAX_BATCH_K) v = (unsigned long)Q4_LIVE_MAX_BATCH_K;
+                jni_prefill_chunk = (uint32_t)v;
+            }
+        }
+        ecfg.prefill_chunk = jni_prefill_chunk;
+    }
+    ecfg.prefill_gpu_share        = q4_parse_prefill_gpu_share_env(getenv("HARMONY_PREFILL_GPU_SHARE"), 55u);
+    /* BS-S1: Live Hexagon Q4PC prefix cache (bounded 8 entries, >= 1.5 GiB storage guard). */
+    ecfg.prefix_cache_dir         = ocfg.prefix_cache_dir;
+    ecfg.prefix_cache_max_entries = 8u;
+    /* BS-A5: Optional runtime .q4sc dense attention overlay (+0 B RAM, fail-closed). */
+    ecfg.dense_overlay_path       = ocfg.dense_overlay_path;
+    /* BS-S4: 16 GB RAM (>= 14.5 GiB) + 100%-RAM-resident guard for optional HARMONY_MOE_TOP_K > 8.
+     * #638/#643: Enable 2-slot in-RAM Q4PC LRU in Play APK when MemTotal >= 14.5 GiB & MemAvail >= 640 MiB
+     * (override via HARMONY_PREFIX_CACHE_RAM_SLOTS=0..4; auto-evicts on memory pressure). */
+    ecfg.allow_ufs_top_k_expand   = false;
+    {
+        q4_sys_info_t si;
+        q4_read_sys_info(&si);
+        ecfg.moe_top_k = q4_parse_moe_top_k_env(getenv("HARMONY_MOE_TOP_K"), si.mem_total_mb, true);
+        const char *rs_env = getenv("HARMONY_PREFIX_CACHE_RAM_SLOTS");
+        bool rs_explicit = false;
+        uint32_t rs_req  = 0u;
+        if (rs_env && rs_env[0] && rs_env[0] != '-') {
+            char *endp = NULL;
+            unsigned long v = strtoul(rs_env, &endp, 10);
+            if (endp && *endp == '\0' && v <= (unsigned long)Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+                rs_explicit = true;
+                rs_req      = (uint32_t)v;
+            }
+        }
+        ecfg.prefix_cache_ram_slots = q4_prefix_select_default_ram_slots(
+            true, rs_explicit, rs_req, si.mem_total_mb, si.mem_avail_mb);
+        ecfg.prefix_cache_ram_slots_explicit = rs_explicit;
+    }
     if (ocfg.moe_tier2_mode && strcasecmp(ocfg.moe_tier2_mode, "auto") != 0) {
         q4_tier2_mode_t parsed_t2 = Q4_T2_HYBRID_CPU;
         if (q4_tier2_mode_from_str(ocfg.moe_tier2_mode, &parsed_t2)) {
@@ -267,14 +354,24 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_chunk=%u, prefill_gpu_share=%u%%)",
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, dense_overlay=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_chunk=%u, prefill_gpu_share=%u%%)",
          ecfg.max_context, ecfg.kv_resident_toks,
          ecfg.kv_spill_file ? "lazy" : "off",
+         ecfg.prefix_cache_dir ? "on(8)" : "off",
+         ecfg.dense_overlay_path ? "on" : "off",
+         (unsigned)ecfg.moe_top_k,
          ecfg.ram_budget_mb, ecfg.lm_head_shortlist ? 1 : 0,
          ecfg.tier2_mode_explicit ? q4_tier2_mode_to_str(ecfg.tier2_mode) : "auto",
          ecfg.prefill_chunk, ecfg.prefill_gpu_share);
 
     q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (!eng && ecfg.moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
+        /* BS-S4 safe fallback: if UFS-offloaded model refused top_k > 8, retry cleanly with stock top-8 */
+        LOGW("BS-S4: moe_top_k=%u refused (likely UFS-offloaded model); retrying cleanly with stock top-8",
+             (unsigned)ecfg.moe_top_k);
+        ecfg.moe_top_k = 0u;
+        eng = q4_engine_open(&ecfg);
+    }
     if (!eng) {
         LOGE("nativeStartServer: q4_engine_open failed for model");
         pthread_mutex_lock(&g_jni_mu);

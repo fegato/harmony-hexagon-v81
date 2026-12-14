@@ -26,6 +26,7 @@
 #include "../hw_quant/engram/engram_page4k_ref.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -2380,10 +2381,10 @@ static void test_v3_multipliers(void) {
               "#204 >=12 GiB avail enforces exact 2.0 GiB MemAvailable guard");
     }
 
-    /* 2. Q4_LIVE_MAX_BATCH_K=64 w/ default prefill_chunk=32 */
+    /* 2. Q4_LIVE_MAX_BATCH_K=128 w/ default prefill_chunk=32 (Wave-11A-2) */
     {
-        CHECK(Q4_LIVE_MAX_BATCH_K == 64u && Q4_DEFAULT_PREFILL_CHUNK == 32u,
-              "#204 prefill chunk ceiling 64 w/ default 32");
+        CHECK(Q4_LIVE_MAX_BATCH_K == 128u && Q4_DEFAULT_PREFILL_CHUNK == 32u,
+              "#204/#619 prefill chunk ceiling 128 w/ default 32");
         q4_engine_config_t ec; q4_engine_config_default(&ec);
         ec.cpu_ref_mode = true;
         q4_engine_t *e0 = q4_engine_open(&ec);
@@ -2393,6 +2394,10 @@ static void test_v3_multipliers(void) {
         q4_engine_t *e64 = q4_engine_open(&ec);
         CHECK(e64 && q4_engine_prefill_chunk(e64) == 64u, "#204 explicit --prefill-chunk 64 accepted");
         q4_engine_close(e64);
+        ec.prefill_chunk = 128u;
+        q4_engine_t *e128 = q4_engine_open(&ec);
+        CHECK(e128 && q4_engine_prefill_chunk(e128) == 128u, "#619 explicit --prefill-chunk 128 accepted");
+        q4_engine_close(e128);
     }
 
     /* 3. q4_tier2_eval_batch 10x bit-exact determinism at n_jobs=8 (row-par) and n_jobs=12 (static strided)
@@ -9798,6 +9803,1086 @@ static void test_wave11a_vulkan_fitq32(void) {
     }
 }
 
+typedef struct mock_sync_ctx {
+    uint8_t  *aux_host;
+    uint64_t  aux_dsp_va;
+    size_t    aux_cap;
+    uint8_t  *packed_q4ix;
+    size_t    packed_q4ix_len;
+    bool      return_zero_q4ix;
+    bool      fail_import;
+    uint32_t  export_calls;
+    uint32_t  import_calls;
+    uint32_t  reset_calls;
+    bool      import_q4ix_matched;
+} mock_sync_ctx_t;
+
+static int mock_dsp_sync_submit(void *vctx, const q4_cmd_t *cmd,
+                                q4_cpl_t *out_cpl, uint64_t timeout_ms) {
+    (void)timeout_ms;
+    mock_sync_ctx_t *mc = (mock_sync_ctx_t *)vctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->seq = cmd->seq;
+    if (cmd->opcode == Q4_OP_RESET_STATE) {
+        mc->reset_calls++;
+        out_cpl->status = Q4_OK;
+        return Q4_OK;
+    }
+    if (cmd->opcode != Q4_OP_SYNC_STATE) {
+        out_cpl->status = Q4_ERR_BAD_OPCODE;
+        return Q4_ERR_BAD_OPCODE;
+    }
+    if (cmd->arg[0] == 0ULL) {
+        mc->export_calls++;
+        if (mc->return_zero_q4ix) {
+            out_cpl->out_val[0] = 0ULL;
+            out_cpl->status     = Q4_OK;
+            return Q4_OK;
+        }
+        if (cmd->aux_vaddr != mc->aux_dsp_va || cmd->arg[1] < mc->packed_q4ix_len) {
+            out_cpl->status = Q4_ERR_INVALID_ARG;
+            return Q4_ERR_INVALID_ARG;
+        }
+        memcpy(mc->aux_host, mc->packed_q4ix, mc->packed_q4ix_len);
+        out_cpl->out_val[0] = (uint64_t)mc->packed_q4ix_len;
+        out_cpl->status     = Q4_OK;
+        return Q4_OK;
+    }
+    if (cmd->arg[0] == 1ULL) {
+        mc->import_calls++;
+        if (mc->fail_import) {
+            out_cpl->status = Q4_ERR_INTERNAL;
+            return Q4_ERR_INTERNAL;
+        }
+        if (cmd->arg[1] == mc->packed_q4ix_len && cmd->aux_vaddr == mc->aux_dsp_va &&
+            memcmp(mc->aux_host, mc->packed_q4ix, mc->packed_q4ix_len) == 0) {
+            mc->import_q4ix_matched = true;
+        }
+        out_cpl->status = Q4_OK;
+        return Q4_OK;
+    }
+    out_cpl->status = Q4_ERR_INVALID_ARG;
+    return Q4_ERR_INVALID_ARG;
+}
+
+static void test_v11_k128_q4pc_overlay_topk(void) {
+    /* 1. Wave-11A-2 K=128 Vulkan arena audit (+0 B HPM, 1 MiB meta) & auto layer_slice */
+    {
+        uint32_t io_b = 0u, meta_b = 0u, hpm_b = 0u;
+        CHECK(Q4_MAX_BATCH_K == 128u && Q4_LIVE_MAX_BATCH_K == 128u &&
+              q4_tier2_gpu_vk_audit_k128_arena(&io_b, &meta_b, &hpm_b) == 0 &&
+              io_b == 3u * 1024u * 1024u &&
+              meta_b == 1024u * 1024u &&
+              hpm_b == 9715712u && hpm_b <= 12u * 1024u * 1024u,
+              "#619 Wave-11A-2 K=128 Vulkan arena (3 MiB I/O, 1 MiB meta, 9.266 MiB HPM unchanged)");
+
+        CHECK(q4_select_auto_layer_slice(1u,   false, false) == 0u &&
+              q4_select_auto_layer_slice(8u,   false, false) == 8u &&
+              q4_select_auto_layer_slice(64u,  true,  true)  == 8u &&
+              q4_select_auto_layer_slice(128u, false, false) == 8u &&
+              q4_select_auto_layer_slice(128u, true,  false) == 5u &&
+              q4_select_auto_layer_slice(128u, false, true)  == 5u,
+              "#619 auto layer_slice selects 5 on K>=128 v79/cold-UFS and 8 on SM8850 v81 warm");
+    }
+
+    /* 2. BS-S1 Live Hexagon Q4_OP_SYNC_STATE (15) export/import loopback + Q4PC + orphan .tmp */
+    {
+        const uint32_t rc = 256u;
+        const uint32_t kv_fmt = Q4_KV_FMT_K8V4_G64;
+        const uint64_t kb = 512ULL, vb = 256ULL, sb = 32ULL;
+        const size_t qsa_k_b = (size_t)Q4_QSA_LAYERS * rc * (size_t)kb;
+        const size_t qsa_v_b = (size_t)Q4_QSA_LAYERS * rc * (size_t)vb;
+        const size_t qsa_s_b = (size_t)Q4_QSA_LAYERS * rc * (size_t)sb;
+        const size_t mtp_k_b = (size_t)rc * (size_t)kb;
+        const size_t mtp_v_b = (size_t)rc * (size_t)vb;
+        const size_t mtp_s_b = (size_t)rc * (size_t)sb;
+        const size_t kv_slab_b = qsa_k_b + qsa_v_b + qsa_s_b + mtp_k_b + mtp_v_b + mtp_s_b + 4096u;
+
+        const size_t gs_b = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * sizeof(float);
+        const size_t gc_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t pc_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t df_kv_b   = (size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t);
+        const size_t df_tags_b = (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t);
+        const size_t st_slab_b = gs_b + gc_b + pc_b + df_kv_b + df_tags_b + 4096u;
+
+        uint8_t *kv_slab = (uint8_t *)calloc(1, kv_slab_b);
+        uint8_t *st_slab = (uint8_t *)calloc(1, st_slab_b);
+        const size_t q4ix_len = 16u + 8192u * 4u + 11u * (16u + 128u * 4u + 3u * 128u * 4u + 4u * 128u * 4u);
+        uint8_t *q4ix_ref = (uint8_t *)calloc(1, q4ix_len);
+        uint8_t *aux_scr  = (uint8_t *)calloc(1, q4ix_len + 4096u);
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1, sizeof(*ring));
+        CHECK(kv_slab && st_slab && q4ix_ref && aux_scr && ring, "#619 alloc BS-S1 sync loopback slabs");
+
+        if (kv_slab && st_slab && q4ix_ref && aux_scr && ring) {
+            const uint64_t kv_va0 = 0x10000000ULL;
+            const uint64_t st_va0 = 0x20000000ULL;
+            const uint64_t ax_va0 = 0x30000000ULL;
+
+            size_t ko = 0u;
+            ring->state.qsa_k_vaddr        = kv_va0 + ko; ko += qsa_k_b;
+            ring->state.qsa_v_vaddr        = kv_va0 + ko; ko += qsa_v_b;
+            ring->state.qsa_kv_scale_vaddr = kv_va0 + ko; ko += qsa_s_b;
+            ring->state.mtp_k_vaddr        = kv_va0 + ko; ko += mtp_k_b;
+            ring->state.mtp_v_vaddr        = kv_va0 + ko; ko += mtp_v_b;
+            ring->state.mtp_kv_scale_vaddr = kv_va0 + ko;
+
+            size_t so = 0u;
+            ring->state.gdn_s_vaddr         = st_va0 + so; so += gs_b;
+            ring->state.gdn_conv_vaddr      = st_va0 + so; so += gc_b;
+            ring->state.ple_conv_hist_vaddr = st_va0 + so; so += pc_b;
+            ring->state.df_kv_ring_vaddr    = st_va0 + so; so += df_kv_b;
+            ring->state.df_ring_tag_vaddr   = st_va0 + so;
+
+            ring->state.max_ctx_len     = rc;
+            ring->state.seq_len         = 16u;
+            ring->state.mtp_seq_len     = 15u;
+            ring->state.df_ctx_len      = 16u;
+            ring->state.df_epoch        = 7u;
+            ring->state.kv_format       = kv_fmt;
+            ring->state.gdn_state_dtype = 0u;
+
+            /* Deterministic non-zero patterns across KV, GDN, PLE, DF2 ring, DF2 tags, and Q4IX */
+            for (size_t i = 0; i < kv_slab_b; i += 64u) kv_slab[i] = (uint8_t)((i * 17u + 3u) & 0xFFu);
+            for (size_t i = 0; i < st_slab_b; i += 64u) st_slab[i] = (uint8_t)((i * 31u + 9u) & 0xFFu);
+            uint32_t q4ix_hdr[4] = { 0x58493451u, 1u, 11u, 1u };
+            memcpy(q4ix_ref, q4ix_hdr, sizeof(q4ix_hdr));
+            for (size_t i = 16u; i < q4ix_len; i++) q4ix_ref[i] = (uint8_t)((i * 13u + 5u) & 0xFFu);
+
+            uint8_t kv_orig_sha[32], st_orig_sha[32];
+            q4_sha256(st_slab, gs_b + gc_b + pc_b + df_kv_b + df_tags_b, st_orig_sha);
+
+            mock_sync_ctx_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.aux_host        = aux_scr;
+            mc.aux_dsp_va      = ax_va0;
+            mc.aux_cap         = q4ix_len + 4096u;
+            mc.packed_q4ix     = q4ix_ref;
+            mc.packed_q4ix_len = q4ix_len;
+
+            q4_dsp_sync_env_t senv;
+            memset(&senv, 0, sizeof(senv));
+            senv.ring               = ring;
+            senv.submit_fn          = mock_dsp_sync_submit;
+            senv.submit_ctx         = &mc;
+            senv.kv_slab_host       = kv_slab;
+            senv.kv_slab_dsp_va     = kv_va0;
+            senv.kv_slab_bytes      = kv_slab_b;
+            senv.kv_slab_fd         = -1;
+            senv.state_slab_host    = st_slab;
+            senv.state_slab_dsp_va  = st_va0;
+            senv.state_slab_bytes   = st_slab_b;
+            senv.state_slab_fd      = -1;
+            senv.aux_scratch_host   = aux_scr;
+            senv.aux_scratch_dsp_va = ax_va0;
+            senv.aux_scratch_bytes  = q4ix_len + 4096u;
+            senv.aux_scratch_fd     = -1;
+            senv.res_ctx_len        = rc;
+            senv.kv_paged           = true;
+            senv.has_mtp_mapped     = true;
+            senv.has_df_mapped      = true;
+            senv.no_dmabuf_sync     = true;
+            senv.last_token         = 12345;
+            senv.r_trunk_last_idx   = 3u;
+
+            /* Export -> Save .q4pc -> Orphan .tmp cleanup -> Load .q4pc -> Import */
+            q4_prefix_state_t exp_st;
+            memset(&exp_st, 0, sizeof(exp_st));
+            int erc = q4_dsp_sync_export_state(&senv, &exp_st);
+            CHECK(erc == 0 && mc.export_calls == 1u &&
+                  exp_st.seq_len == 16u && exp_st.mtp_seq_len == 15u &&
+                  exp_st.df_ctx_len == 16u && exp_st.df_epoch == 7u &&
+                  exp_st.kv_bytes == (uint64_t)Q4_QSA_LAYERS * 16u * (kb + vb + sb) + 15u * (kb + vb + sb) &&
+                  exp_st.aux_bytes == 32u + df_kv_b + df_tags_b + q4ix_len,
+                  "#619 BS-S1 Q4_OP_SYNC_STATE export serializes KV+GDN+PLE+DF2+tags+Q4IX cleanly");
+
+            q4_sha256(exp_st.kv_data, (size_t)exp_st.kv_bytes, kv_orig_sha);
+
+            char pc_dir[160];
+            snprintf(pc_dir, sizeof(pc_dir), "/tmp/q4_bs_s1_pc_%d", (int)getpid());
+            uint8_t mfp[32];
+            memset(mfp, 0xA5, sizeof(mfp));
+            int32_t toks[16];
+            for (int i = 0; i < 16; i++) toks[i] = 100 + i;
+
+            q4_prefix_cache_t *pc = q4_prefix_cache_open(pc_dir, mfp, 8u);
+            CHECK(pc != NULL && q4_prefix_cache_save(pc, toks, 16u, Q4_PC_ANCHOR_EXACT, &exp_st) == 0,
+                  "#619 BS-S1 saved live DSP snapshot to .q4pc file");
+            q4_prefix_cache_close(pc);
+
+            /* Plant orphan temp files and verify q4_prefix_cache_open_ex unlinks them on startup */
+            char orph1[224], orph2[224];
+            snprintf(orph1, sizeof(orph1), "%s/deadbeef00001111_16_exact.q4pc.tmp.9999.42", pc_dir);
+            snprintf(orph2, sizeof(orph2), "%s/crash_leftover.tmp", pc_dir);
+            FILE *of1 = fopen(orph1, "wb"); if (of1) { fputs("partial", of1); fclose(of1); }
+            FILE *of2 = fopen(orph2, "wb"); if (of2) { fputs("partial", of2); fclose(of2); }
+
+            pc = q4_prefix_cache_open(pc_dir, mfp, 8u);
+            CHECK(pc != NULL && access(orph1, F_OK) != 0 && access(orph2, F_OK) != 0,
+                  "#619 BS-S1 q4_prefix_cache_open_ex unlinks orphan *.tmp files on startup");
+
+            q4_prefix_state_t loaded;
+            memset(&loaded, 0, sizeof(loaded));
+            uint32_t mlen = 0u; uint8_t mkind = 0u;
+            int lrc = q4_prefix_cache_load_best(pc, toks, 16u, 16u, &loaded, &mlen, &mkind);
+            CHECK(lrc == 1 && mlen == 16u, "#619 BS-S1 reloaded .q4pc snapshot after restart");
+
+            /* Wipe all slabs & counters, then import and verify exact 0-byte-diff restoration */
+            memset(kv_slab, 0, kv_slab_b);
+            memset(st_slab, 0, st_slab_b);
+            memset(aux_scr, 0, q4ix_len + 4096u);
+            ring->state.seq_len = 0u;
+            ring->state.mtp_seq_len = 0u;
+            ring->state.df_ctx_len = 0u;
+            ring->state.df_epoch = 0u;
+
+            int32_t got_lt = -1; uint32_t got_ridx = 99u;
+            int irc = q4_dsp_sync_import_state(&senv, &loaded, &got_lt, &got_ridx);
+            uint8_t st_restored_sha[32];
+            q4_sha256(st_slab, gs_b + gc_b + pc_b + df_kv_b + df_tags_b, st_restored_sha);
+
+            q4_prefix_state_t re_exp;
+            memset(&re_exp, 0, sizeof(re_exp));
+            int erc2 = q4_dsp_sync_export_state(&senv, &re_exp);
+            uint8_t kv_restored_sha[32];
+            memset(kv_restored_sha, 0, sizeof(kv_restored_sha));
+            if (erc2 == 0 && re_exp.kv_data) q4_sha256(re_exp.kv_data, (size_t)re_exp.kv_bytes, kv_restored_sha);
+
+            CHECK(irc == 0 && mc.import_calls == 1u && mc.import_q4ix_matched &&
+                  ring->state.seq_len == 16u && ring->state.mtp_seq_len == 15u &&
+                  ring->state.df_ctx_len == 16u && ring->state.df_epoch == 7u &&
+                  got_lt == 12345 && got_ridx == 3u &&
+                  memcmp(st_orig_sha, st_restored_sha, 32u) == 0 &&
+                  erc2 == 0 && memcmp(kv_orig_sha, kv_restored_sha, 32u) == 0,
+                  "#619 BS-S1 0-byte-diff round-trip across KV, GDN, PLE, DF2 ring/tags & Q4IX");
+            q4_prefix_state_free(&re_exp);
+
+            /* Paged-KV ceiling guard (rc=256, verify_runway=64 -> max_safe=192) */
+            ring->state.seq_len = 193u;
+            q4_prefix_state_t bad_st;
+            memset(&bad_st, 0, sizeof(bad_st));
+            CHECK(q4_dsp_sync_export_state(&senv, &bad_st) != 0,
+                  "#619 BS-S1 paged-KV export gracefully skips sl > res_ctx_len - 64");
+            senv.kv_paged = false;
+            ring->state.seq_len = 257u;
+            CHECK(q4_dsp_sync_export_state(&senv, &bad_st) != 0,
+                  "#619 BS-S1 flat-KV export gracefully skips sl > res_ctx_len");
+
+            /* sl > 2048 missing-Q4IX fail-closed guard */
+            senv.res_ctx_len = 4096u;
+            ring->state.seq_len = 2060u;
+            mc.return_zero_q4ix = true;
+            CHECK(q4_dsp_sync_export_state(&senv, &bad_st) != 0,
+                  "#619 BS-S1 refuses sl > 2048 export when DSP returns q4ix_bytes == 0");
+            mc.return_zero_q4ix = false;
+            senv.res_ctx_len = rc;
+            senv.kv_paged = true;
+
+            /* Failed import triggers Q4_OP_RESET_STATE clean recovery */
+            mc.fail_import = true;
+            CHECK(q4_dsp_sync_import_state(&senv, &loaded, &got_lt, &got_ridx) != 0 &&
+                  mc.reset_calls == 1u,
+                  "#619 BS-S1 failed Q4_OP_SYNC_STATE import issues Q4_OP_RESET_STATE cleanly");
+
+            q4_prefix_state_free(&loaded);
+            q4_prefix_state_free(&exp_st);
+            q4_prefix_cache_close(pc);
+            /* Cleanup temp prefix cache dir */
+            DIR *dp = opendir(pc_dir);
+            if (dp) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    char fp[512];
+                    snprintf(fp, sizeof(fp), "%s/%s", pc_dir, de->d_name);
+                    (void)unlink(fp);
+                }
+                closedir(dp);
+                (void)rmdir(pc_dir);
+            }
+        }
+        free(kv_slab); free(st_slab); free(q4ix_ref); free(aux_scr); free(ring);
+    }
+
+    /* 3. BS-A5 .q4sc + .q4sc.json Runtime Dense Overlay (+0 B RAM, multi-slab, fail-closed, Q4PC fp) */
+    {
+        q4_rm_header_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic            = Q4_MAGIC_RM;
+        hdr.version          = Q4_FORMAT_VERSION;
+        hdr.header_bytes     = sizeof(hdr);
+        hdr.tensor_count     = 3ULL;
+        hdr.dense_data_off   = 8192ULL;
+        hdr.dense_data_bytes = 12288ULL;
+
+        q4_tensor_desc_t tds[3];
+        memset(tds, 0, sizeof(tds));
+        /* T0 in slab 0 [8192, 12288) */
+        tds[0].file_offset     = 8192ULL;
+        tds[0].byte_size       = 4096ULL;
+        tds[0].dims[0]         = 2048u; /* cols (K) */
+        tds[0].dims[1]         = 128u;  /* rows (N) */
+        tds[0].tensor_id       = Q4_TID_ATTN_Q;
+        tds[0].layer_id        = 3u;
+        tds[0].qtype           = Q4_QT_HVX_Q8_G64;
+        tds[0].layout_mode     = Q4_LAYOUT_HVX_TILE32;
+        tds[0].swizzle_id      = Q4_SWZ_HVX_TILE32;
+        tds[0].fwht_block_size = 64u;
+        tds[0].fwht_seed       = 0x5134524Du;
+        tds[0].group_size      = 64u;
+        tds[0].scale_exp_bias  = 7;
+        tds[0].n_planes        = 1u;
+        tds[0].flags           = Q4_TFLAG_FWHT_SIGNS;
+
+        /* T1 in slab 1 [12288, 16384) */
+        tds[1]                 = tds[0];
+        tds[1].file_offset     = 12288ULL;
+        tds[1].tensor_id       = Q4_TID_ATTN_K;
+        tds[1].layer_id        = 7u;
+        tds[1].dims[0]         = 2048u;
+        tds[1].dims[1]         = 64u;
+
+        /* T2 untouched in slab 1 [16384, 20480) */
+        tds[2]                 = tds[0];
+        tds[2].file_offset     = 16384ULL;
+        tds[2].tensor_id       = Q4_TID_ATTN_V;
+        tds[2].layer_id        = 7u;
+
+        uint8_t slab0[4096], slab1[8192];
+        memset(slab0, 0x11, sizeof(slab0));
+        memset(slab1, 0x22, sizeof(slab1));
+
+        q4_dense_slab_view_t views[2];
+        views[0].host_ptr      = slab0;
+        views[0].file_base_off = 8192ULL;
+        views[0].size_bytes    = sizeof(slab0);
+        views[0].dmabuf_fd     = -1;
+        views[1].host_ptr      = slab1;
+        views[1].file_base_off = 12288ULL;
+        views[1].size_bytes    = sizeof(slab1);
+        views[1].dmabuf_fd     = -1;
+
+        uint8_t ov_b0[4096], ov_b1[4096];
+        for (size_t i = 0; i < 4096u; i++) {
+            ov_b0[i] = (uint8_t)((i * 7u + 0x5Au) & 0xFFu);
+            ov_b1[i] = (uint8_t)((i * 11u + 0xA5u) & 0xFFu);
+        }
+        char hex0[65], hex1[65];
+        q4_sha256_hex(ov_b0, sizeof(ov_b0), hex0);
+        q4_sha256_hex(ov_b1, sizeof(ov_b1), hex1);
+
+        char sc_path[160], sc_json[176];
+        snprintf(sc_path, sizeof(sc_path), "/tmp/q4_swift_ov_%d.q4sc", (int)getpid());
+        snprintf(sc_json, sizeof(sc_json), "%s.json", sc_path);
+
+        FILE *bf = fopen(sc_path, "wb");
+        if (bf) {
+            fwrite(ov_b0, 1, sizeof(ov_b0), bf);
+            fwrite(ov_b1, 1, sizeof(ov_b1), bf);
+            fclose(bf);
+        }
+        FILE *jf = fopen(sc_json, "wb");
+        if (jf) {
+            fprintf(jf,
+                    "[\n"
+                    "  {\"tid\":%u,\"layer\":3,\"fmt_id\":%u,\"layout_mode\":%u,\"swizzle_id\":%u,"
+                    "\"fwht\":64,\"fwht_block\":64,\"fwht_seed\":0,\"group_size\":64,\"scale_exp_bias\":7,"
+                    "\"scale_dtype\":0,\"n_planes\":1,\"flags\":%u,\"shape\":[128,2048],\"offset\":0,"
+                    "\"nbytes\":4096,\"sha256\":\"%s\",\"scale_audit\":{\"nan\":0,\"inf\":0,\"max_abs\":1.25}},\n"
+                    "  {\"tid\":%u,\"layer\":7,\"fmt_id\":%u,\"layout_mode\":%u,\"swizzle_id\":%u,"
+                    "\"fwht_block\":64,\"fwht_seed\":%u,\"group_size\":64,\"scale_exp_bias\":7,"
+                    "\"scale_dtype\":0,\"n_planes\":1,\"flags\":%u,\"shape\":[64,2048],\"offset\":4096,"
+                    "\"nbytes\":4096,\"sha256\":\"%s\",\"scale_audit\":{\"nan\":0,\"inf\":0}}\n"
+                    "]\n",
+                    (unsigned)Q4_TID_ATTN_Q, (unsigned)Q4_QT_HVX_Q8_G64, (unsigned)Q4_LAYOUT_HVX_TILE32,
+                    (unsigned)Q4_SWZ_HVX_TILE32, (unsigned)(Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_PAGE_ALIGNED), hex0,
+                    (unsigned)Q4_TID_ATTN_K, (unsigned)Q4_QT_HVX_Q8_G64, (unsigned)Q4_LAYOUT_HVX_TILE32,
+                    (unsigned)Q4_SWZ_HVX_TILE32, 0x5134524Du, (unsigned)Q4_TFLAG_FWHT_SIGNS, hex1);
+            fclose(jf);
+        }
+
+        uint8_t ov_sha[32];
+        memset(ov_sha, 0, sizeof(ov_sha));
+        uint32_t ov_cnt = 0u;
+        int orc = q4_dense_overlay_apply_slabs(sc_path, &hdr, tds, views, 2u, true, ov_sha, &ov_cnt, false);
+        bool t2_untouched = true;
+        for (size_t i = 4096u; i < 8192u; i++) if (slab1[i] != 0x22u) { t2_untouched = false; break; }
+        CHECK(orc == 0 && ov_cnt == 2u &&
+              memcmp(slab0, ov_b0, 4096u) == 0 &&
+              memcmp(slab1, ov_b1, 4096u) == 0 &&
+              t2_untouched,
+              "#619 BS-A5 valid 2-tensor multi-slab .q4sc overlay patches T0/T1 in-place, leaves T2 intact");
+
+        /* Negative fail-closed tests: verify each validator branch rejects with exact error code & 0 bytes touched */
+        uint8_t guard0[4096];
+        memset(guard0, 0x33, sizeof(guard0));
+        memcpy(slab0, guard0, sizeof(guard0));
+        const char *bad_cases[5] = {
+            /* 0: bad fmt_id -> -17 */
+            "[{\"tid\":40,\"layer\":3,\"fmt_id\":41,\"layout_mode\":5,\"swizzle_id\":5,\"fwht_block\":64,"
+            "\"group_size\":64,\"scale_exp_bias\":7,\"flags\":128,\"shape\":[128,2048],\"offset\":0,\"nbytes\":4096}]",
+            /* 1: bad shape (swapped [cols, rows]) -> -18 */
+            "[{\"tid\":40,\"layer\":3,\"fmt_id\":40,\"layout_mode\":5,\"swizzle_id\":5,\"fwht_block\":64,"
+            "\"group_size\":64,\"scale_exp_bias\":7,\"flags\":128,\"shape\":[2048,128],\"offset\":0,\"nbytes\":4096}]",
+            /* 2: bad scale_exp_bias -> -23 */
+            "[{\"tid\":40,\"layer\":3,\"fmt_id\":40,\"layout_mode\":5,\"swizzle_id\":5,\"fwht_block\":64,"
+            "\"group_size\":64,\"scale_exp_bias\":0,\"flags\":128,\"shape\":[128,2048],\"offset\":0,\"nbytes\":4096}]",
+            /* 3: scale_audit nan > 0 -> -14 */
+            "[{\"tid\":40,\"layer\":3,\"fmt_id\":40,\"layout_mode\":5,\"swizzle_id\":5,\"fwht_block\":64,"
+            "\"group_size\":64,\"scale_exp_bias\":7,\"flags\":128,\"shape\":[128,2048],\"offset\":0,\"nbytes\":4096,"
+            "\"scale_audit\":{\"nan\":1,\"inf\":0}}]",
+            /* 4: bad nbytes -> -17 */
+            "[{\"tid\":40,\"layer\":3,\"fmt_id\":40,\"layout_mode\":5,\"swizzle_id\":5,\"fwht_block\":64,"
+            "\"group_size\":64,\"scale_exp_bias\":7,\"flags\":128,\"shape\":[128,2048],\"offset\":0,\"nbytes\":2048}]"
+        };
+        const int exp_rc[5] = { -17, -18, -23, -14, -17 };
+        bool all_rejected = true;
+        for (int ci = 0; ci < 5; ci++) {
+            FILE *bj = fopen(sc_json, "wb");
+            if (bj) { fputs(bad_cases[ci], bj); fclose(bj); }
+            int brc = q4_dense_overlay_apply_slabs(sc_path, &hdr, tds, views, 2u, true, NULL, NULL, false);
+            if (brc != exp_rc[ci] || memcmp(slab0, guard0, sizeof(guard0)) != 0) all_rejected = false;
+        }
+        /* 5: bad per-tensor sha256 -> -30 */
+        {
+            FILE *bj = fopen(sc_json, "wb");
+            if (bj) {
+                fprintf(bj,
+                        "[{\"tid\":40,\"layer\":3,\"fmt_id\":40,\"layout_mode\":5,\"swizzle_id\":5,\"fwht_block\":64,"
+                        "\"group_size\":64,\"scale_exp_bias\":7,\"flags\":128,\"shape\":[128,2048],\"offset\":0,"
+                        "\"nbytes\":4096,\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]");
+                fclose(bj);
+            }
+            int hrc = q4_dense_overlay_apply_slabs(sc_path, &hdr, tds, views, 2u, true, NULL, NULL, false);
+            if (hrc != -30) all_rejected = false;
+        }
+        CHECK(all_rejected,
+              "#619 BS-A5 fail-closed rejects fmt_id/shape/exp_bias/nan/nbytes/sha256 with exact codes & 0 bytes touched");
+
+        /* Base vs Swift Q4PC fingerprint separation */
+        uint8_t fp_base[256], fp_swift[256];
+        memset(fp_base, 0, sizeof(fp_base));
+        memcpy(fp_base, "V4_fitq_10g", 11u);
+        memcpy(fp_swift, fp_base, sizeof(fp_base));
+        q4_prefix_mix_dense_overlay_fp(fp_swift, ov_sha);
+        uint8_t sha_base[32], sha_swift[32];
+        q4_prefix_apply_moe_fp(fp_base,  8u, 8u, Q4_MOE_CAL_OFF, sha_base);
+        q4_prefix_apply_moe_fp(fp_swift, 8u, 8u, Q4_MOE_CAL_OFF, sha_swift);
+        CHECK(memcmp(fp_base, fp_swift, 144u) == 0 &&
+              memcmp(sha_base, sha_swift, 32u) != 0,
+              "#619 BS-A5 q4_prefix_mix_dense_overlay_fp cryptographically isolates Base vs Swift Q4PC caches");
+
+        (void)unlink(sc_path);
+        (void)unlink(sc_json);
+    }
+
+    /* 4. BS-S4 16 GB RAM + full-RAM-fit Top-16 Guard */
+    {
+        CHECK(q4_parse_moe_top_k_env("16",   15500.0, true)  == 16u &&
+              q4_parse_moe_top_k_env("12",   14500.0, true)  == 12u &&
+              q4_parse_moe_top_k_env("16",   11500.0, true)  == 0u  &&
+              q4_parse_moe_top_k_env("16",   15500.0, false) == 0u  &&
+              q4_parse_moe_top_k_env("8",    11500.0, false) == 8u  &&
+              q4_parse_moe_top_k_env("17",   15500.0, true)  == 0u  &&
+              q4_parse_moe_top_k_env("-1",   15500.0, true)  == 0u  &&
+              q4_parse_moe_top_k_env("bad",  15500.0, true)  == 0u  &&
+              q4_parse_moe_top_k_env(NULL,   15500.0, true)  == 0u,
+              "#619 BS-S4 HARMONY_MOE_TOP_K >8 gated strictly to >=14.5 GiB RAM + full-RAM-fit");
+    }
+}
+
+static void test_wave11c_ram_q4pc_and_logprobs(void) {
+    /* 1. #638 2-Slot In-RAM Q4PC LRU: default selection, RAM hit, LRU eviction,
+     *    memory-pressure eviction, Base vs Swift isolation & exact 0-byte-diff parity vs disk */
+    {
+        CHECK(q4_prefix_select_default_ram_slots(false, false, 0u, 15500.0, 4000.0) == 0u &&
+              q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0, 2000.0) == 2u &&
+              q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0, 1200.0) == 2u &&
+              q4_prefix_select_default_ram_slots(true,  false, 0u, 11500.0, 4000.0) == 0u &&
+              q4_prefix_select_default_ram_slots(true,  false, 0u, 15500.0,  500.0) == 0u &&
+              q4_prefix_select_default_ram_slots(false, true,  3u, 15500.0, 4000.0) == 3u &&
+              q4_prefix_select_default_ram_slots(true,  true,  9u, 15500.0, 4000.0) == 4u &&
+              q4_prefix_select_default_ram_slots(true,  true,  0u, 15500.0, 4000.0) == 0u,
+              "#638/#643 q4_prefix_select_default_ram_slots enforces CLI=0 / serve=2 (>=14.5GiB & >=640MiB avail) / explicit 0..4");
+
+        char dir[160];
+        snprintf(dir, sizeof(dir), "/tmp/q4_ram_lru_%d", (int)getpid());
+        uint8_t fp_in_base[256], fp_in_swift[256], fp_base[32], fp_swift[32], ov_sha[32];
+        memset(fp_in_base, 0, sizeof(fp_in_base));
+        memcpy(fp_in_base, "V4_fitq_10g_ac", 14u);
+        memcpy(fp_in_swift, fp_in_base, sizeof(fp_in_base));
+        memset(ov_sha, 0x5C, sizeof(ov_sha));
+        q4_prefix_mix_dense_overlay_fp(fp_in_swift, ov_sha);
+        q4_prefix_apply_moe_fp(fp_in_base,  8u, 8u, Q4_MOE_CAL_OFF, fp_base);
+        q4_prefix_apply_moe_fp(fp_in_swift, 8u, 8u, Q4_MOE_CAL_OFF, fp_swift);
+
+        q4_prefix_cache_t *pc = q4_prefix_cache_open(dir, fp_base, 8u);
+        CHECK(pc != NULL, "#638 open Q4PC for in-RAM LRU test");
+        if (pc) {
+            q4_prefix_cache_set_ram_slots(pc, 2u);
+
+            int32_t tokA[16], tokB[24], tokC[32];
+            for (int i = 0; i < 16; i++) tokA[i] = 1000 + i;
+            for (int i = 0; i < 24; i++) tokB[i] = 2000 + i;
+            for (int i = 0; i < 32; i++) tokC[i] = 3000 + i;
+
+            uint8_t kvA[1024], gdnA[512], convA[256], pleA[128], auxA[384];
+            uint8_t kvB[1024], gdnB[512], convB[256], pleB[128], auxB[384];
+            uint8_t kvC[1024], gdnC[512], convC[256], pleC[128], auxC[384];
+            for (size_t i = 0; i < sizeof(kvA); i++) {
+                kvA[i] = (uint8_t)((i * 3u + 1u) & 0xFFu);
+                kvB[i] = (uint8_t)((i * 5u + 2u) & 0xFFu);
+                kvC[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+            }
+            memset(gdnA, 0xA1, sizeof(gdnA)); memset(convA, 0xA2, sizeof(convA));
+            memset(pleA, 0xA3, sizeof(pleA)); memset(auxA,  0xA4, sizeof(auxA));
+            memset(gdnB, 0xB1, sizeof(gdnB)); memset(convB, 0xB2, sizeof(convB));
+            memset(pleB, 0xB3, sizeof(pleB)); memset(auxB,  0xB4, sizeof(auxB));
+            memset(gdnC, 0xC1, sizeof(gdnC)); memset(convC, 0xC2, sizeof(convC));
+            memset(pleC, 0xC3, sizeof(pleC)); memset(auxC,  0xC4, sizeof(auxC));
+
+            q4_prefix_state_t stA = {0}, stB = {0}, stC = {0};
+            stA.kv_format = Q4_KV_FMT_K8V4_G64; stA.seq_len = 16u; stA.mtp_seq_len = 15u; stA.df_ctx_len = 16u; stA.df_epoch = 2u;
+            stA.kv_bytes = sizeof(kvA); stA.kv_data = kvA; stA.gdn_s_bytes = sizeof(gdnA); stA.gdn_s_data = gdnA;
+            stA.gdn_conv_bytes = sizeof(convA); stA.gdn_conv_data = convA; stA.ple_conv_bytes = sizeof(pleA); stA.ple_conv_data = pleA;
+            stA.aux_bytes = sizeof(auxA); stA.aux_data = auxA;
+
+            stB = stA; stB.seq_len = 24u; stB.df_ctx_len = 24u;
+            stB.kv_data = kvB; stB.gdn_s_data = gdnB; stB.gdn_conv_data = convB; stB.ple_conv_data = pleB; stB.aux_data = auxB;
+
+            stC = stA; stC.seq_len = 32u; stC.df_ctx_len = 32u;
+            stC.kv_data = kvC; stC.gdn_s_data = gdnC; stC.gdn_conv_data = convC; stC.ple_conv_data = pleC; stC.aux_data = auxC;
+
+            CHECK(q4_prefix_cache_save(pc, tokA, 16u, Q4_PC_ANCHOR_PRE_THINK, &stA) == 0, "#638 save A to disk+RAM");
+            usleep(2000);
+            CHECK(q4_prefix_cache_save(pc, tokB, 24u, Q4_PC_ANCHOR_EXACT, &stB) == 0, "#638 save B to disk+RAM");
+            usleep(2000);
+
+            q4_prefix_cache_stats_t s1;
+            q4_prefix_cache_get_stats(pc, &s1);
+            CHECK(s1.ram_entries == 2u && s1.ram_max_slots == 2u && s1.ram_bytes > 0ULL && s1.ram_evictions == 0ULL,
+                  "#638 2-slot RAM LRU holds A & B with 0 evictions");
+
+            /* Load A -> RAM hit (refreshes A so B becomes LRU!) */
+            q4_prefix_state_t got_ram = {0};
+            uint32_t mlen = 0u; uint8_t mkind = 0u;
+            int r1 = q4_prefix_cache_load_best(pc, tokA, 16u, 16u, &got_ram, &mlen, &mkind);
+            q4_prefix_cache_stats_t s2;
+            q4_prefix_cache_get_stats(pc, &s2);
+
+            /* Compare exact 0-byte-diff parity against a disk-only handle (ram_slots=0) */
+            q4_prefix_cache_t *pc_disk = q4_prefix_cache_open(dir, fp_base, 8u);
+            q4_prefix_state_t got_disk = {0};
+            uint32_t dlen = 0u; uint8_t dkind = 0u;
+            int rd = pc_disk ? q4_prefix_cache_load_best(pc_disk, tokA, 16u, 16u, &got_disk, &dlen, &dkind) : -1;
+            CHECK(r1 == 1 && mlen == 16u && mkind == (uint8_t)Q4_PC_ANCHOR_PRE_THINK &&
+                  s2.ram_hits == 1ULL && rd == 1 && dlen == 16u && dkind == mkind &&
+                  got_ram.kv_bytes == got_disk.kv_bytes && memcmp(got_ram.kv_data, got_disk.kv_data, (size_t)got_ram.kv_bytes) == 0 &&
+                  got_ram.gdn_s_bytes == got_disk.gdn_s_bytes && memcmp(got_ram.gdn_s_data, got_disk.gdn_s_data, (size_t)got_ram.gdn_s_bytes) == 0 &&
+                  got_ram.gdn_conv_bytes == got_disk.gdn_conv_bytes && memcmp(got_ram.gdn_conv_data, got_disk.gdn_conv_data, (size_t)got_ram.gdn_conv_bytes) == 0 &&
+                  got_ram.ple_conv_bytes == got_disk.ple_conv_bytes && memcmp(got_ram.ple_conv_data, got_disk.ple_conv_data, (size_t)got_ram.ple_conv_bytes) == 0 &&
+                  got_ram.aux_bytes == got_disk.aux_bytes && memcmp(got_ram.aux_data, got_disk.aux_data, (size_t)got_ram.aux_bytes) == 0 &&
+                  memcmp(got_ram.ngram_window, got_disk.ngram_window, sizeof(got_ram.ngram_window)) == 0,
+                  "#638 in-RAM Q4PC LRU hit is exact 0-byte-diff vs disk .q4pc");
+            q4_prefix_state_free(&got_ram);
+            q4_prefix_state_free(&got_disk);
+            if (pc_disk) q4_prefix_cache_close(pc_disk);
+
+            /* Save C -> must evict LRU slot B (keeping A & C in RAM!) */
+            usleep(2000);
+            CHECK(q4_prefix_cache_save(pc, tokC, 32u, Q4_PC_ANCHOR_EXACT, &stC) == 0, "#638 save C triggers LRU eviction");
+            q4_prefix_cache_stats_t s3;
+            q4_prefix_cache_get_stats(pc, &s3);
+            q4_prefix_state_t gotA2 = {0}, gotB2 = {0};
+            int rA2 = q4_prefix_cache_load_best(pc, tokA, 16u, 16u, &gotA2, &mlen, &mkind);
+            q4_prefix_cache_stats_t s4;
+            q4_prefix_cache_get_stats(pc, &s4);
+            int rB2 = q4_prefix_cache_load_best(pc, tokB, 24u, 24u, &gotB2, &mlen, &mkind);
+            q4_prefix_cache_stats_t s5;
+            q4_prefix_cache_get_stats(pc, &s5);
+            CHECK(s3.ram_entries == 2u && s3.ram_evictions == 1ULL &&
+                  rA2 == 1 && s4.ram_hits == 2ULL &&
+                  rB2 == 1 && s5.ram_hits == 2ULL && s5.ram_evictions == 2ULL,
+                  "#638 LRU evicts B while keeping hot A in RAM; disk hit on B promotes cleanly");
+            q4_prefix_state_free(&gotA2);
+            q4_prefix_state_free(&gotB2);
+
+            /* #643: 640 MiB MemAvail floor: 1200 MiB stays resident; 500 MiB evicts all RAM slots! */
+            uint32_t ev_keep = q4_prefix_cache_check_mem_pressure(pc, 1200.0);
+            q4_prefix_cache_stats_t s5b;
+            q4_prefix_cache_get_stats(pc, &s5b);
+            uint32_t ev_n = q4_prefix_cache_check_mem_pressure(pc, 500.0);
+            q4_prefix_cache_stats_t s6;
+            q4_prefix_cache_get_stats(pc, &s6);
+            CHECK(ev_keep == 0u && s5b.ram_entries == 2u &&
+                  ev_n == 2u && s6.ram_entries == 0u && s6.ram_bytes == 0ULL,
+                  "#643 memory-pressure guard keeps RAM slots at 1200 MiB and evicts all below 640 MiB");
+
+            /* Base vs Swift fingerprint isolation across disk + RAM */
+            q4_prefix_cache_t *pc_swift = q4_prefix_cache_open(dir, fp_swift, 8u);
+            if (pc_swift) {
+                q4_prefix_cache_set_ram_slots(pc_swift, 2u);
+                q4_prefix_state_t sw_got = {0};
+                int rs = q4_prefix_cache_load_best(pc_swift, tokA, 16u, 16u, &sw_got, &mlen, &mkind);
+                CHECK(rs == 0, "#638 Swift dense-overlay fingerprint strictly isolated from Base Q4PC entries");
+                q4_prefix_state_free(&sw_got);
+                q4_prefix_cache_close(pc_swift);
+            }
+
+            q4_prefix_cache_close(pc);
+            DIR *dp = opendir(dir);
+            if (dp) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    char fp[512];
+                    snprintf(fp, sizeof(fp), "%s/%s", dir, de->d_name);
+                    (void)unlink(fp);
+                }
+                closedir(dp);
+                (void)rmdir(dir);
+            }
+        }
+    }
+
+    /* 2. #638 Exact log_softmax math (q4_compute_tok_logprob) & OpenAI HTTP logprobs/top_logprobs */
+    {
+        /* Exact log_softmax with large +1000.0f shift for numerical stability & top-3 ordering */
+        float lvec[8] = { 1001.0f, 1002.0f, 1003.0f, 1004.0f, 1000.5f, 999.0f, 1002.5f, 1004.0f };
+        double max_v = 1004.0, sum_e = 0.0;
+        for (int i = 0; i < 8; i++) sum_e += exp((double)lvec[i] - max_v);
+        double ref_lse = max_v + log(sum_e);
+        double ref_lp2 = (double)lvec[2] - ref_lse;
+        double ref_lp3 = (double)lvec[3] - ref_lse;
+
+        q4_tok_logprob_t lp;
+        q4_compute_tok_logprob(lvec, 8u, 2, 3u, &lp);
+        CHECK(lp.token_id == 2 && lp.n_top == 3u &&
+              fabs((double)lp.logprob - ref_lp2) < 1e-5 &&
+              lp.top[0].token_id == 3 && lp.top[1].token_id == 7 && lp.top[2].token_id == 2 &&
+              fabs((double)lp.top[0].logprob - ref_lp3) < 1e-5 &&
+              fabs((double)lp.top[1].logprob - ref_lp3) < 1e-5 &&
+              fabs((double)lp.top[2].logprob - ref_lp2) < 1e-5 &&
+              lp.logprob <= 0.0f,
+              "#638 q4_compute_tok_logprob exact double log_softmax & top-3 ordering (+1000 shift stable)");
+
+        /* Control parsing validation */
+        q4_http_chat_controls_t c0, c1, c_bad1, c_bad2;
+        const char *j0    = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const char *j1    = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":3}";
+        const char *jbad1 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_logprobs\":2}";
+        const char *jbad2 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":6}";
+        CHECK(q4_http_parse_chat_controls(j0, strlen(j0), NULL, &c0) == 0 &&
+              !c0.logprobs && c0.top_logprobs == 0u && !c0.parse_error &&
+              q4_http_parse_chat_controls(j1, strlen(j1), NULL, &c1) == 0 &&
+              c1.logprobs && c1.top_logprobs == 3u && !c1.parse_error &&
+              q4_http_parse_chat_controls(jbad1, strlen(jbad1), NULL, &c_bad1) == 0 && c_bad1.parse_error &&
+              q4_http_parse_chat_controls(jbad2, strlen(jbad2), NULL, &c_bad2) == 0 && c_bad2.parse_error,
+              "#638 HTTP logprobs/top_logprobs control parser validates 0..5 & requires logprobs=true");
+
+        /* Live HTTP /v1/chat/completions round-trip: default false (0 overhead), non-stream true, SSE true, 400 error */
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL, "#638 open cpu-ref engine for HTTP logprobs test");
+        if (eng) {
+            q4_http_config_t hcfg = {
+                .host = "127.0.0.1", .port = 0,
+                .default_think = Q4_THINK_OFF, .default_spec = Q4_SPEC_OFF,
+                .default_draft_n = 0, .model_name = "harmony-lp-test"
+            };
+            q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+            CHECK(srv != NULL, "#638 start HTTP server for logprobs round-trip");
+            if (srv) {
+                uint16_t port = q4_http_port(srv);
+                pthread_t th;
+                pthread_create(&th, NULL, srv_thread_fn, srv);
+                usleep(20000);
+
+                char req[1024];
+                /* (a) Default logprobs=false -> omits logprobs field cleanly (0% overhead) */
+                const char *b_off = "{\"model\":\"harmony-lp-test\",\"stream\":false,\"max_tokens\":4,"
+                                    "\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                snprintf(req, sizeof(req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(b_off), b_off);
+                char *r_off = http_roundtrip(port, req);
+                CHECK(r_off != NULL && strstr(r_off, "200 OK") != NULL &&
+                      strstr(r_off, "\"logprobs\":") == NULL,
+                      "#638 HTTP default logprobs=false omits logprobs payload cleanly");
+                free(r_off);
+
+                /* (b) Non-streaming logprobs=true & top_logprobs=3 */
+                const char *b_ns = "{\"model\":\"harmony-lp-test\",\"stream\":false,\"max_tokens\":4,"
+                                   "\"temperature\":0,\"logprobs\":true,\"top_logprobs\":3,"
+                                   "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                snprintf(req, sizeof(req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(b_ns), b_ns);
+                char *r_ns = http_roundtrip(port, req);
+                CHECK(r_ns != NULL && strstr(r_ns, "200 OK") != NULL &&
+                      strstr(r_ns, "\"logprobs\":{\"content\":[{\"token\":") != NULL &&
+                      strstr(r_ns, "\"logprob\":-") != NULL &&
+                      strstr(r_ns, "\"bytes\":[") != NULL &&
+                      strstr(r_ns, "\"top_logprobs\":[{\"token\":") != NULL,
+                      "#638 HTTP non-streaming logprobs=true & top_logprobs=3 emits exact OpenAI JSON");
+                free(r_ns);
+
+                /* (c) SSE streaming logprobs=true & top_logprobs=3 */
+                const char *b_ss = "{\"model\":\"harmony-lp-test\",\"stream\":true,\"max_tokens\":4,"
+                                   "\"temperature\":0,\"logprobs\":true,\"top_logprobs\":3,"
+                                   "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                snprintf(req, sizeof(req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(b_ss), b_ss);
+                char *r_ss = http_roundtrip(port, req);
+                CHECK(r_ss != NULL && strstr(r_ss, "200 OK") != NULL &&
+                      strstr(r_ss, "text/event-stream") != NULL &&
+                      strstr(r_ss, "\"logprobs\":{\"content\":[{\"token\":") != NULL &&
+                      strstr(r_ss, "\"top_logprobs\":[{\"token\":") != NULL &&
+                      strstr(r_ss, "data: [DONE]") != NULL,
+                      "#638 HTTP SSE streaming logprobs=true & top_logprobs=3 emits per-token chunks");
+                free(r_ss);
+
+                /* (d) Invalid top_logprobs without logprobs=true -> HTTP 400 */
+                const char *b_err = "{\"model\":\"harmony-lp-test\",\"stream\":false,\"top_logprobs\":2,"
+                                    "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                snprintf(req, sizeof(req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(b_err), b_err);
+                char *r_err = http_roundtrip(port, req);
+                CHECK(r_err != NULL && strstr(r_err, "400 Bad Request") != NULL,
+                      "#638 HTTP rejects top_logprobs>0 without logprobs=true with 400 Bad Request");
+                free(r_err);
+
+                q4_http_stop(srv);
+                pthread_join(th, NULL);
+                q4_http_destroy(srv);
+            }
+            q4_engine_close(eng);
+        }
+    }
+}
+
+typedef struct test_pc_borrow_rec {
+    const uint8_t *kv_ptr;
+    uint32_t       matched_len;
+    uint8_t        anchor_kind;
+    bool           from_ram;
+    uint8_t        kv_first_byte;
+    uint32_t       calls;
+} test_pc_borrow_rec_t;
+
+static int test_pc_borrow_cb(void *user,
+                             const q4_prefix_state_t *st,
+                             uint32_t matched_len,
+                             uint8_t anchor_kind,
+                             bool from_ram) {
+    test_pc_borrow_rec_t *r = (test_pc_borrow_rec_t *)user;
+    r->calls++;
+    r->kv_ptr        = st ? st->kv_data : NULL;
+    r->matched_len   = matched_len;
+    r->anchor_kind   = anchor_kind;
+    r->from_ram      = from_ram;
+    r->kv_first_byte = (st && st->kv_data && st->kv_bytes > 0u) ? st->kv_data[0] : 0u;
+    return 0;
+}
+
+static void rm_dir_flat(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char fp[512];
+        snprintf(fp, sizeof(fp), "%s/%s", dir, de->d_name);
+        (void)unlink(fp);
+    }
+    closedir(dp);
+    (void)rmdir(dir);
+}
+
+static void test_wave11d_fast_ram_lru_and_system_anchor(void) {
+    /* 1. #643 Zero-copy RAM-LRU borrow, has_exact, save_move, L0 SYSTEM sticky eviction */
+    {
+        char dir[160];
+        snprintf(dir, sizeof(dir), "/tmp/q4_w11d_pc_%d", (int)getpid());
+        rm_dir_flat(dir);
+
+        uint8_t fp[32];
+        memset(fp, 0x64, sizeof(fp));
+        q4_prefix_cache_t *pc = q4_prefix_cache_open(dir, fp, 16u);
+        CHECK(pc != NULL, "#643 open Q4PC for zero-copy borrow & L0 SYSTEM sticky tests");
+        if (pc) {
+            q4_prefix_cache_set_ram_slots(pc, 2u);
+
+            int32_t tok_sys[80], tok_t1_pre[110], tok_t1_exact[112], tok_t2_pre[110];
+            for (int i = 0; i < 80; i++)  tok_sys[i]      = 500 + i;
+            memcpy(tok_t1_pre, tok_sys, sizeof(tok_sys));
+            for (int i = 80; i < 110; i++) tok_t1_pre[i]  = 1500 + i;
+            memcpy(tok_t1_exact, tok_t1_pre, sizeof(tok_t1_pre));
+            tok_t1_exact[110] = Q4_TOK_THINK_OPEN;
+            tok_t1_exact[111] = Q4_TOK_THINK_CLOSE;
+            memcpy(tok_t2_pre, tok_sys, sizeof(tok_sys));
+            for (int i = 80; i < 110; i++) tok_t2_pre[i]  = 2500 + i;
+
+            /* Build heap-owned state for save_move test */
+            q4_prefix_state_t st_sys = {0};
+            st_sys.kv_format = Q4_KV_FMT_K8V4_G64; st_sys.seq_len = 80u; st_sys.df_ctx_len = 80u;
+            st_sys.kv_bytes = 512u; st_sys.kv_data = (uint8_t *)malloc(512u); memset(st_sys.kv_data, 0x11, 512u);
+            st_sys.gdn_s_bytes = 256u; st_sys.gdn_s_data = (uint8_t *)malloc(256u); memset(st_sys.gdn_s_data, 0x12, 256u);
+            st_sys.gdn_conv_bytes = 128u; st_sys.gdn_conv_data = (uint8_t *)malloc(128u); memset(st_sys.gdn_conv_data, 0x13, 128u);
+            st_sys.ple_conv_bytes = 64u; st_sys.ple_conv_data = (uint8_t *)malloc(64u); memset(st_sys.ple_conv_data, 0x14, 64u);
+            st_sys.aux_bytes = 64u; st_sys.aux_data = (uint8_t *)malloc(64u); memset(st_sys.aux_data, 0x15, 64u);
+            const uint8_t *orig_sys_kv_ptr = st_sys.kv_data;
+
+            CHECK(q4_prefix_cache_save_move(pc, tok_sys, 80u, Q4_PC_ANCHOR_SYSTEM, &st_sys) == 0 &&
+                  st_sys.kv_data == NULL && st_sys.gdn_s_data == NULL,
+                  "#643 q4_prefix_cache_save_move transfers ownership into RAM L0 with 0 clone");
+            usleep(2000);
+
+            /* Zero-copy borrow hits the EXACT moved kv_data pointer with 0 intermediate malloc! */
+            test_pc_borrow_rec_t rec1 = {0}, rec2 = {0};
+            uint32_t mlen = 0u; uint8_t mkind = 0u; bool from_ram = false;
+            int r1 = q4_prefix_cache_load_best_cb(pc, tok_t2_pre, 110u, 109u,
+                                                  test_pc_borrow_cb, &rec1,
+                                                  &mlen, &mkind, &from_ram);
+            int r2 = q4_prefix_cache_load_best_cb(pc, tok_t2_pre, 110u, 109u,
+                                                  test_pc_borrow_cb, &rec2,
+                                                  &mlen, &mkind, &from_ram);
+            CHECK(r1 == 1 && r2 == 1 && from_ram &&
+                  rec1.from_ram && rec2.from_ram &&
+                  rec1.kv_ptr == orig_sys_kv_ptr && rec2.kv_ptr == orig_sys_kv_ptr &&
+                  rec1.kv_first_byte == 0x11u &&
+                  mlen == 80u && mkind == (uint8_t)Q4_PC_ANCHOR_SYSTEM,
+                  "#643 q4_prefix_cache_load_best_cb zero-copy borrows exact RAM slot pointer (0 clone)");
+
+            /* Save PRE_THINK_1 into L1, then EXACT_1 (+2 tok) -> must NOT evict L0 SYSTEM or L1 PRE_THINK_1! */
+            uint8_t b1[256], b2[256];
+            memset(b1, 0x22, sizeof(b1)); memset(b2, 0x33, sizeof(b2));
+            q4_prefix_state_t st_t1 = {0}, st_t2 = {0};
+            st_t1.kv_format = Q4_KV_FMT_K8V4_G64; st_t1.seq_len = 110u;
+            st_t1.kv_bytes = 256u; st_t1.kv_data = b1;
+            st_t1.gdn_s_bytes = 128u; st_t1.gdn_s_data = b1;
+            st_t1.gdn_conv_bytes = 64u; st_t1.gdn_conv_data = b1;
+            st_t1.ple_conv_bytes = 64u; st_t1.ple_conv_data = b1;
+            st_t1.aux_bytes = 32u; st_t1.aux_data = b1;
+
+            CHECK(q4_prefix_cache_save(pc, tok_t1_pre, 110u, Q4_PC_ANCHOR_PRE_THINK, &st_t1) == 0,
+                  "#643 save T1 PRE_THINK into RAM L1");
+            usleep(2000);
+            st_t1.seq_len = 112u;
+            CHECK(q4_prefix_cache_save(pc, tok_t1_exact, 112u, Q4_PC_ANCHOR_EXACT, &st_t1) == 0,
+                  "#643 save T1 EXACT (+2 tok) preserves L0 SYSTEM & L1 PRE_THINK in 2-slot RAM");
+            usleep(2000);
+
+            /* Verify has_exact detects both RAM and disk-only exact entries in O(n) */
+            CHECK(q4_prefix_cache_has_exact(pc, tok_sys, 80u) &&
+                  q4_prefix_cache_has_exact(pc, tok_t1_pre, 110u) &&
+                  q4_prefix_cache_has_exact(pc, tok_t1_exact, 112u) &&
+                  !q4_prefix_cache_has_exact(pc, tok_t2_pre, 110u),
+                  "#643 q4_prefix_cache_has_exact finds RAM & disk-only exact entries and rejects misses");
+
+            /* Save T2 PRE_THINK -> must evict T1 PRE_THINK (L1) while keeping L0 SYSTEM sticky! */
+            st_t2 = st_t1; st_t2.seq_len = 110u;
+            st_t2.kv_data = b2; st_t2.gdn_s_data = b2; st_t2.gdn_conv_data = b2;
+            st_t2.ple_conv_data = b2; st_t2.aux_data = b2;
+            CHECK(q4_prefix_cache_save(pc, tok_t2_pre, 110u, Q4_PC_ANCHOR_PRE_THINK, &st_t2) == 0,
+                  "#643 save T2 PRE_THINK rotates L1 while protecting sticky L0 SYSTEM");
+
+            /* Brand-new T3 question with same system prompt must STILL hit L0 SYSTEM in RAM! */
+            int32_t tok_t3[110];
+            memcpy(tok_t3, tok_sys, sizeof(tok_sys));
+            for (int i = 80; i < 110; i++) tok_t3[i] = 3500 + i;
+            test_pc_borrow_rec_t rec3 = {0};
+            from_ram = false;
+            int r3 = q4_prefix_cache_load_best_cb(pc, tok_t3, 110u, 109u,
+                                                  test_pc_borrow_cb, &rec3,
+                                                  &mlen, &mkind, &from_ram);
+            q4_prefix_cache_stats_t st_end;
+            q4_prefix_cache_get_stats(pc, &st_end);
+            CHECK(r3 == 1 && from_ram && mlen == 80u && mkind == (uint8_t)Q4_PC_ANCHOR_SYSTEM &&
+                  rec3.kv_ptr == orig_sys_kv_ptr &&
+                  st_end.ram_entries == 2u && st_end.system_saves == 1ULL && st_end.system_hits == 3ULL,
+                  "#643 L0 SYSTEM anchor remains sticky in RAM across L1 turn rotations");
+
+            q4_prefix_cache_close(pc);
+
+            /* Re-open fresh handle (cold RAM) -> first load_best_cb hits disk & promotes via zero-copy move -> second hits RAM! */
+            q4_prefix_cache_t *pc2 = q4_prefix_cache_open(dir, fp, 16u);
+            CHECK(pc2 != NULL, "#643 reopen Q4PC across restart");
+            if (pc2) {
+                q4_prefix_cache_set_ram_slots(pc2, 2u);
+                test_pc_borrow_rec_t rd_rec = {0}, rr_rec = {0};
+                bool fr1 = true, fr2 = false;
+                int drc = q4_prefix_cache_load_best_cb(pc2, tok_t3, 110u, 109u,
+                                                       test_pc_borrow_cb, &rd_rec,
+                                                       &mlen, &mkind, &fr1);
+                int rrc = q4_prefix_cache_load_best_cb(pc2, tok_t3, 110u, 109u,
+                                                       test_pc_borrow_cb, &rr_rec,
+                                                       &mlen, &mkind, &fr2);
+                CHECK(drc == 1 && !fr1 && rrc == 1 && fr2 &&
+                      mlen == 80u && mkind == (uint8_t)Q4_PC_ANCHOR_SYSTEM &&
+                      rd_rec.kv_ptr != NULL && rr_rec.kv_ptr == rd_rec.kv_ptr,
+                      "#643 disk hit via load_best_cb promotes into RAM via zero-copy move (same ptr on next hit)");
+                q4_prefix_cache_close(pc2);
+            }
+        }
+        rm_dir_flat(dir);
+    }
+
+    /* 2. #643 System boundary detection helper & sorted anchor insertion */
+    {
+        q4_tokenizer_t *tok = q4_tok_create_dummy(512u);
+        CHECK(tok != NULL, "#643 create dummy tokenizer for system boundary check");
+        if (tok) {
+            int32_t ims = q4_tok_special_id(tok, "<|im_start|>");
+            /* Short system (<64 total tokens with effort hdr): "Hi." -> ~54 tokens -> 0 */
+            q4_chat_msg_ex_t m_short[2] = {
+                { .role = "system", .content = "Hi." },
+                { .role = "user",   .content = "ping" }
+            };
+            q4_chat_encode_opts_t eo;
+            q4_chat_encode_opts_default(&eo);
+            eo.reasoning_effort = Q4_THINK_OFF;
+            int32_t *ids_s = NULL;
+            int32_t n_s = q4_tok_encode_chat_ex(tok, m_short, 2u, &eo, &ids_s);
+            uint32_t b_short = (n_s > 0)
+                ? q4_prefix_find_system_boundary(ids_s, (uint32_t)n_s, ims, 2u, 64u) : 999u;
+            free(ids_s);
+
+            /* Long system (>=64 tokens): 120-byte system prompt -> exact boundary right before user turn! */
+            const char *long_sys =
+                "You are Harmony on Redmagic 11 Pro Hexagon v81. Follow all tool and coding instructions "
+                "precisely with verified math and zero hallucination.";
+            q4_chat_msg_ex_t m_long1[2] = {
+                { .role = "system", .content = long_sys },
+                { .role = "user",   .content = "Question Alpha: 2 + 2?" }
+            };
+            q4_chat_msg_ex_t m_long2[2] = {
+                { .role = "system", .content = long_sys },
+                { .role = "user",   .content = "Question Beta: explain DeltaNet!" }
+            };
+            int32_t *ids1 = NULL, *ids2 = NULL;
+            int32_t n1 = q4_tok_encode_chat_ex(tok, m_long1, 2u, &eo, &ids1);
+            int32_t n2 = q4_tok_encode_chat_ex(tok, m_long2, 2u, &eo, &ids2);
+            uint32_t b1 = (n1 > 0) ? q4_prefix_find_system_boundary(ids1, (uint32_t)n1, ims, 2u, 64u) : 0u;
+            uint32_t b2 = (n2 > 0) ? q4_prefix_find_system_boundary(ids2, (uint32_t)n2, ims, 2u, 64u) : 0u;
+            CHECK(b_short == 0u && b1 >= 64u && b1 == b2 && b1 < (uint32_t)n1 &&
+                  ids1[b1] == ims && memcmp(ids1, ids2, (size_t)b1 * sizeof(int32_t)) == 0,
+                  "#643 q4_prefix_find_system_boundary skips <64 tok & matches exact identical system prefix across different user turns");
+
+            uint32_t al[8] = { (uint32_t)n1 - 2u };
+            uint8_t  ak[8] = { (uint8_t)Q4_PC_ANCHOR_PRE_THINK };
+            uint32_t na = q4_prefix_insert_anchor(al, ak, 1u, 8u, b1, (uint8_t)Q4_PC_ANCHOR_SYSTEM);
+            CHECK(na == 2u && al[0] == b1 && ak[0] == (uint8_t)Q4_PC_ANCHOR_SYSTEM &&
+                  al[1] == (uint32_t)n1 - 2u && ak[1] == (uint8_t)Q4_PC_ANCHOR_PRE_THINK,
+                  "#643 q4_prefix_insert_anchor inserts L0 SYSTEM anchor in strictly sorted order");
+
+            free(ids1);
+            free(ids2);
+            q4_tok_free(tok);
+        }
+    }
+
+    /* 3. #643 End-to-end HTTP /v1/chat/completions: same-prompt zero-re-save RAM hit +
+     *    same-system / different-user L0 SYSTEM RAM hit (0-token-diff vs cold!) */
+    {
+        char dir[160];
+        snprintf(dir, sizeof(dir), "/tmp/q4_w11d_http_%d", (int)getpid());
+        rm_dir_flat(dir);
+
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode                    = true;
+        ecfg.prefix_cache_dir                = dir;
+        ecfg.prefix_cache_max_entries        = 16u;
+        ecfg.prefix_cache_ram_slots          = 2u;
+        ecfg.prefix_cache_ram_slots_explicit = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL && q4_engine_prefix_cache(eng) != NULL,
+              "#643 open cpu-ref engine with 2-slot RAM Q4PC for HTTP system-anchor test");
+        if (eng) {
+            q4_http_config_t hcfg = {
+                .host = "127.0.0.1", .port = 0,
+                .default_think = Q4_THINK_OFF, .default_spec = Q4_SPEC_OFF,
+                .default_draft_n = 0, .model_name = "harmony-sys-anchor"
+            };
+            q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+            CHECK(srv != NULL, "#643 start HTTP server for system-anchor multi-question test");
+            if (srv) {
+                uint16_t port = q4_http_port(srv);
+                pthread_t th;
+                pthread_create(&th, NULL, srv_thread_fn, srv);
+                usleep(20000);
+
+                const char *sys_txt =
+                    "You are Harmony running bare-metal Qwen4-35B-A3B on Redmagic 11 Pro Hexagon v81. "
+                    "Always verify every step carefully before answering.";
+                char body1[1024], body2[1024], req[1536];
+                snprintf(body1, sizeof(body1),
+                         "{\"model\":\"harmony-sys-anchor\",\"stream\":false,\"max_tokens\":6,"
+                         "\"temperature\":0,\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
+                         "{\"role\":\"user\",\"content\":\"Question Alpha: compute 6*7\"}]}",
+                         sys_txt);
+                snprintf(body2, sizeof(body2),
+                         "{\"model\":\"harmony-sys-anchor\",\"stream\":false,\"max_tokens\":6,"
+                         "\"temperature\":0,\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
+                         "{\"role\":\"user\",\"content\":\"Question Beta: explain Q4PC\"}]}",
+                         sys_txt);
+
+                /* Turn 1 (cold): saves L0 SYSTEM + L1 PRE_THINK (2 saves total, no redundant 3rd exact save!) */
+                snprintf(req, sizeof(req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(body1), body1);
+                char *r1 = http_roundtrip(port, req);
+                q4_prefix_cache_stats_t s1;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &s1);
+                CHECK(r1 != NULL && strstr(r1, "200 OK") != NULL &&
+                      s1.system_saves == 1ULL && s1.pre_think_saves == 1ULL &&
+                      s1.saves == 2ULL && s1.ram_entries == 2u,
+                      "#643 HTTP Turn 1 saves L0 SYSTEM + L1 PRE_THINK (skips redundant +2 tok EXACT save)");
+
+                /* Turn 2 (exact same prompt as Turn 1): RAM hit on PRE_THINK + ZERO redundant re-saves! */
+                char *r2 = http_roundtrip(port, req);
+                q4_prefix_cache_stats_t s2;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &s2);
+                CHECK(r2 != NULL && strstr(r2, "200 OK") != NULL &&
+                      s2.ram_hits == 1ULL && s2.pre_think_hits == 1ULL &&
+                      s2.saves == s1.saves,
+                      "#643 HTTP Turn 2 identical prompt hits RAM LRU with 0 redundant re-saves!");
+
+                /* Turn 3 (SAME system prompt + DIFFERENT user question): hits L0 SYSTEM in RAM LRU! */
+                snprintf(req, sizeof(req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(body2), body2);
+                char *r3 = http_roundtrip(port, req);
+                q4_prefix_cache_stats_t s3;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &s3);
+                CHECK(r3 != NULL && strstr(r3, "200 OK") != NULL &&
+                      s3.ram_hits == 2ULL && s3.system_hits == 1ULL &&
+                      s3.saves == s1.saves,
+                      "#643 HTTP Turn 3 same system + DIFFERENT user hits L0 SYSTEM in RAM LRU (0 re-saves!)");
+
+                free(r1);
+                free(r2);
+                free(r3);
+                q4_http_stop(srv);
+                pthread_join(th, NULL);
+                q4_http_destroy(srv);
+            }
+            q4_engine_close(eng);
+        }
+        rm_dir_flat(dir);
+    }
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -9836,6 +10921,9 @@ int main(void) {
     test_wave9_1m_v79_and_a3();
     test_wave10_prefill_gpu_fitq32();
     test_wave11a_vulkan_fitq32();
+    test_v11_k128_q4pc_overlay_topk();
+    test_wave11c_ram_q4pc_and_logprobs();
+    test_wave11d_fast_ram_lru_and_system_anchor();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

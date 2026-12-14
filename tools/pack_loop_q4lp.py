@@ -169,6 +169,33 @@ def _assert_finite_bf16(u16: np.ndarray, label: str) -> None:
 # Fail-Closed Zero-LoRA Validation & Single-Tanh Gate Folding
 # ---------------------------------------------------------------------------
 
+def normalize_rmsnorm_scale(raw_weight: np.ndarray, label: str) -> Tuple[np.ndarray, str]:
+    """Auto-detect ONE-centered (mean > 0.5, e.g. rapid-mlx / alesha_v3) vs
+    ZERO-centered (mean <= 0.5, e.g. sliderforthewin ckpt_best/loop/mlx) RMSNorm weights
+    so ONE-centered norms are NEVER silently double-shifted to ~2.0x (#636/#638)."""
+    w = np.ascontiguousarray(raw_weight, dtype=np.float32).reshape(-1)
+    _assert_finite_f32(w, label)
+    mean_val = float(np.mean(w)) if w.size else 0.0
+    if mean_val > 0.5:
+        return w, "one-centered"
+    return np.ascontiguousarray(1.0 + w, dtype=np.float32), "zero-centered"
+
+
+def compute_g_state_gate_audit(ws_gs: List[np.ndarray]) -> Dict[str, float]:
+    """Compute real-weight gate openness telemetry across all extra-pass g_state gates."""
+    all_abs = np.concatenate([np.abs(g).reshape(-1) for g in ws_gs])
+    mean_abs = float(np.mean(all_abs)) if all_abs.size else 0.0
+    max_abs = float(np.max(all_abs)) if all_abs.size else 0.0
+    pct_gt_005 = float(np.mean(all_abs > 0.05) * 100.0) if all_abs.size else 0.0
+    eff_id_pct = (1.0 - mean_abs) * 100.0
+    return {
+        "mean_abs_tanh_g_state": mean_abs,
+        "max_abs_tanh_g_state": max_abs,
+        "pct_gt_005": pct_gt_005,
+        "effective_identity_pct": eff_id_pct,
+    }
+
+
 def enforce_zero_lora_fail_closed(meta: Dict[str, Any], tensors: Dict[str, Tuple[str, List[int], bytes]]) -> None:
     """Reject any sidecar containing LoRA parameters or base-weight drift."""
     # 1. Inspect metadata fields (both rapid-mlx top-level & sliderforthewin loop_config)
@@ -264,6 +291,7 @@ def pack_loop_q4lp(
     meta_json: Optional[Path] = None,
     tau_p1_override: Optional[float] = None,
     tau_p2_override: Optional[float] = None,
+    allow_collapsed_gates: bool = False,
     verify: bool = True,
 ) -> Dict[str, Any]:
     t0 = time.time()
@@ -323,6 +351,7 @@ def pack_loop_q4lp(
     mix_ga: List[List[np.ndarray]] = [[np.empty(0, dtype=np.float32)] * n_mixers for _ in range(n_extra)]
     mix_a_rm: List[np.ndarray] = []
     mix_b_rm: List[np.ndarray] = []
+    norm_modes: List[str] = []
 
     if "workspace_entry.entry_a_t" in tensors:
         # Schema A: mlx_serve_looped_qwen4_exp_v1 (rapid-mlx / sliderforthewin mlx/ or loop/)
@@ -339,13 +368,16 @@ def pack_loop_q4lp(
         ws_a_rm = np.ascontiguousarray(ws_a_t.T, dtype=np.uint16)  # [rank, 2*CD]
         ws_b_rm = np.ascontiguousarray(ws_b_t.T, dtype=np.uint16)  # [CD, rank]
 
-        # Pre-fold zero-centered (1.0 + norm.weight) in FP32
-        ws_scale_s = np.ascontiguousarray(
-            1.0 + entry_to_f32(tensors["workspace_entry.norm_s.weight"]).reshape(cd), dtype=np.float32
+        # Auto-detect ONE-centered (mean > 0.5) vs ZERO-centered (mean <= 0.5) RMSNorm weights (#636)
+        ws_scale_s, nm_s = normalize_rmsnorm_scale(
+            entry_to_f32(tensors["workspace_entry.norm_s.weight"]).reshape(cd),
+            "workspace_entry.norm_s.weight",
         )
-        ws_scale_a = np.ascontiguousarray(
-            1.0 + entry_to_f32(tensors["workspace_entry.norm_a.weight"]).reshape(cd), dtype=np.float32
+        ws_scale_a, nm_a = normalize_rmsnorm_scale(
+            entry_to_f32(tensors["workspace_entry.norm_a.weight"]).reshape(cd),
+            "workspace_entry.norm_a.weight",
         )
+        norm_modes.extend([nm_s, nm_a])
 
         for p in range(1, num_passes):
             gs = pick_single_tanh_gate(
@@ -368,9 +400,11 @@ def pack_loop_q4lp(
             ws_gm.append(gm)
 
         for mi, lid in enumerate(mixer_layers):
-            ms = np.ascontiguousarray(
-                1.0 + entry_to_f32(tensors[f"mixer.{lid}.norm.weight"]).reshape(cd), dtype=np.float32
+            ms, nm_m = normalize_rmsnorm_scale(
+                entry_to_f32(tensors[f"mixer.{lid}.norm.weight"]).reshape(cd),
+                f"mixer.{lid}.norm.weight",
             )
+            norm_modes.append(nm_m)
             mix_scales.append(ms)
             ma_t = entry_to_bf16_u16(tensors[f"mixer.{lid}.mix_a_t"])
             mb_t = entry_to_bf16_u16(tensors[f"mixer.{lid}.mix_b_t"])
@@ -411,12 +445,15 @@ def pack_loop_q4lp(
         if ws_b_rm.shape != (cd, rank):
             raise ValueError(f"Unexpected entry_b shape: {ws_b_rm.shape}")
 
-        ws_scale_s = np.ascontiguousarray(
-            1.0 + entry_to_f32(tensors["workspace_entry.norm_s.weight"]).reshape(cd), dtype=np.float32
+        ws_scale_s, nm_s = normalize_rmsnorm_scale(
+            entry_to_f32(tensors["workspace_entry.norm_s.weight"]).reshape(cd),
+            "workspace_entry.norm_s.weight",
         )
-        ws_scale_a = np.ascontiguousarray(
-            1.0 + entry_to_f32(tensors["workspace_entry.norm_a.weight"]).reshape(cd), dtype=np.float32
+        ws_scale_a, nm_a = normalize_rmsnorm_scale(
+            entry_to_f32(tensors["workspace_entry.norm_a.weight"]).reshape(cd),
+            "workspace_entry.norm_a.weight",
         )
+        norm_modes.extend([nm_s, nm_a])
 
         gs_base = entry_to_f32(tensors["workspace_entry.g_state_base"]).reshape(cd)
         gs_pass = entry_to_f32(tensors["workspace_entry.g_state_pass"]).reshape(-1, cd)
@@ -435,7 +472,11 @@ def pack_loop_q4lp(
 
         for mi, lid in enumerate(mixer_layers):
             pfx = f"cross_pass_mixers.{lid}"
-            ms = np.ascontiguousarray(1.0 + entry_to_f32(tensors[f"{pfx}.norm.weight"]).reshape(cd), dtype=np.float32)
+            ms, nm_m = normalize_rmsnorm_scale(
+                entry_to_f32(tensors[f"{pfx}.norm.weight"]).reshape(cd),
+                f"{pfx}.norm.weight",
+            )
+            norm_modes.append(nm_m)
             mix_scales.append(ms)
             ma = np.ascontiguousarray(entry_to_bf16_u16(tensors[f"{pfx}.mix_a"]), dtype=np.uint16)
             mb = np.ascontiguousarray(entry_to_bf16_u16(tensors[f"{pfx}.mix_b"]), dtype=np.uint16)
@@ -479,6 +520,25 @@ def pack_loop_q4lp(
     for mi in range(n_mixers):
         _assert_finite_bf16(mix_a_rm[mi], f"mix_a[{mi}]")
         _assert_finite_bf16(mix_b_rm[mi], f"mix_b[{mi}]")
+
+    # Rule #1 real-weight gate openness audit & fail-closed identity-collapse guard (#636/#638)
+    uniq_nm = sorted(set(norm_modes))
+    norm_centering = uniq_nm[0] if len(uniq_nm) == 1 else "mixed"
+    gate_audit = compute_g_state_gate_audit(ws_gs)
+    print(
+        f"[Q4LP] Gate audit ({schema_used}): norm={norm_centering} "
+        f"mean|tanh(g_state)|={gate_audit['mean_abs_tanh_g_state'] * 100.0:.2f}% "
+        f"max={gate_audit['max_abs_tanh_g_state'] * 100.0:.2f}% "
+        f"(>0.05: {gate_audit['pct_gt_005']:.2f}%) "
+        f"effective_identity_pct={gate_audit['effective_identity_pct']:.2f}%"
+    )
+    if gate_audit["effective_identity_pct"] > 97.0 and not allow_collapsed_gates:
+        raise ValueError(
+            f"FAIL-CLOSED COLLAPSED-GATE VIOLATION: effective_identity_pct="
+            f"{gate_audit['effective_identity_pct']:.2f}% > 97.0% "
+            f"(mean|tanh(g_state)|={gate_audit['mean_abs_tanh_g_state'] * 100.0:.2f}% < 3.0% open-gate bar); "
+            f"pass --allow-collapsed-gates to override explicitly"
+        )
 
     # Assemble exact contiguous payload + 128 B zeroed guard tail
     payload_parts: List[bytes] = [
@@ -582,6 +642,10 @@ def pack_loop_q4lp(
         "mat_qtype": Q4_QT_BF16,
         "payload_crc32": f"0x{payload_crc:08x}",
         "sha256": out_sha,
+        "norm_centering": norm_centering,
+        "mean_abs_tanh_g_state": gate_audit["mean_abs_tanh_g_state"],
+        "max_abs_tanh_g_state": gate_audit["max_abs_tanh_g_state"],
+        "effective_identity_pct": gate_audit["effective_identity_pct"],
         "elapsed_sec": round(time.time() - t0, 2),
     }
     print(
@@ -687,6 +751,8 @@ def _make_synth_mlx_sidecar(
     inject_lora_tensor: bool = False,
     lora_b_count_json: int = 0,
     zero_drift_json: bool = True,
+    one_centered_norms: bool = False,
+    g_state_scale: float = 0.4,
 ) -> Tuple[Path, Dict[str, np.ndarray]]:
     rng = np.random.default_rng(12345)
     cd = 4 * 2048
@@ -695,12 +761,14 @@ def _make_synth_mlx_sidecar(
     tensors: Dict[str, Tuple[str, np.ndarray]] = {}
     refs: Dict[str, np.ndarray] = {}
 
-    norm_s = rng.normal(0.0, 0.05, size=(4, 2048)).astype(np.float32)
-    norm_a = rng.normal(0.0, 0.05, size=(4, 2048)).astype(np.float32)
-    tensors["workspace_entry.norm_s.weight"] = ("F32", norm_s)
-    tensors["workspace_entry.norm_a.weight"] = ("F32", norm_a)
-    refs["ws_scale_s"] = (1.0 + norm_s).reshape(-1)
-    refs["ws_scale_a"] = (1.0 + norm_a).reshape(-1)
+    norm_s_delta = rng.normal(0.0, 0.05, size=(4, 2048)).astype(np.float32)
+    norm_a_delta = rng.normal(0.0, 0.05, size=(4, 2048)).astype(np.float32)
+    eff_norm_s = (1.0 + norm_s_delta).astype(np.float32)
+    eff_norm_a = (1.0 + norm_a_delta).astype(np.float32)
+    tensors["workspace_entry.norm_s.weight"] = ("F32", eff_norm_s if one_centered_norms else norm_s_delta)
+    tensors["workspace_entry.norm_a.weight"] = ("F32", eff_norm_a if one_centered_norms else norm_a_delta)
+    refs["ws_scale_s"] = eff_norm_s.reshape(-1)
+    refs["ws_scale_a"] = eff_norm_a.reshape(-1)
 
     ea_t = f32_to_bf16_u16(rng.normal(0.0, 0.02, size=(2 * cd, rank)).astype(np.float32))
     eb_t = f32_to_bf16_u16(rng.normal(0.0, 0.02, size=(rank, cd)).astype(np.float32))
@@ -710,7 +778,7 @@ def _make_synth_mlx_sidecar(
     refs["ws_b"] = np.ascontiguousarray(eb_t.T)
 
     for p in range(1, num_passes):
-        gs_raw = rng.normal(0.0, 0.4, size=(4, 2048)).astype(np.float32)
+        gs_raw = rng.normal(0.0, g_state_scale, size=(4, 2048)).astype(np.float32)
         gm_raw = rng.normal(0.0, 0.4, size=(4, 2048)).astype(np.float32)
         tensors[f"pass.{p}.workspace_entry.gs_tanh"] = ("F32", np.tanh(gs_raw).astype(np.float32))
         refs[f"ws_gs_{p}"] = np.tanh(gs_raw).reshape(-1).astype(np.float32)
@@ -721,9 +789,10 @@ def _make_synth_mlx_sidecar(
         refs[f"ws_gm_{p}"] = np.tanh(gm_raw).reshape(-1).astype(np.float32)
 
     for lid in mixers:
-        mn = rng.normal(0.0, 0.05, size=(4, 2048)).astype(np.float32)
-        tensors[f"mixer.{lid}.norm.weight"] = ("F32", mn)
-        refs[f"mix_scale_{lid}"] = (1.0 + mn).reshape(-1)
+        mn_delta = rng.normal(0.0, 0.05, size=(4, 2048)).astype(np.float32)
+        eff_mn = (1.0 + mn_delta).astype(np.float32)
+        tensors[f"mixer.{lid}.norm.weight"] = ("F32", eff_mn if one_centered_norms else mn_delta)
+        refs[f"mix_scale_{lid}"] = eff_mn.reshape(-1)
         ma_t = f32_to_bf16_u16(rng.normal(0.0, 0.02, size=(cd, rank)).astype(np.float32))
         mb_t = f32_to_bf16_u16(rng.normal(0.0, 0.02, size=(rank, cd)).astype(np.float32))
         tensors[f"mixer.{lid}.mix_a_t"] = ("BF16", ma_t)
@@ -893,6 +962,32 @@ def run_selftest() -> int:
 
         print("  [PASS] 4. Fail-closed negative tests (LoRA tensor, lora_b!=0, drift=False, CRC32 & guard-tail corruption)")
 
+        # 5. #636/#638 ONE-centered (mean~1.0) vs ZERO-centered (mean~0.0) RMSNorm auto-detection -> 0-byte-diff parity!
+        d_one, refs_one = _make_synth_mlx_sidecar(td / "one_centered", one_centered_norms=True)
+        out_one = td / "one.q4lp"
+        rep5 = pack_loop_q4lp(d_one, out_one, verify=True)
+        assert rep1["norm_centering"] == "zero-centered"
+        assert rep5["norm_centering"] == "one-centered"
+        assert out_one.read_bytes() == out_rapid.read_bytes(), "ONE-centered norms must match ZERO-centered byte-for-byte!"
+        got_one_s = np.frombuffer(out_one.read_bytes(), dtype=np.float32, count=8192, offset=256)
+        assert 0.8 < float(np.mean(got_one_s)) < 1.2, f"ONE-centered norm was double-shifted: mean={np.mean(got_one_s)}"
+        assert np.allclose(got_one_s, refs_one["ws_scale_s"], atol=0.0)
+        print("  [PASS] 5. ONE-centered vs ZERO-centered RMSNorm auto-centering (exact 0-byte-diff, zero ~2.0x bug)")
+
+        # 6. #636/#638 Collapsed-gate fail-closed guard (effective_identity_pct > 97.0%) + explicit override
+        d_col, _ = _make_synth_mlx_sidecar(td / "collapsed", one_centered_norms=True, g_state_scale=0.018)
+        out_col = td / "collapsed.q4lp"
+        try:
+            pack_loop_q4lp(d_col, out_col, verify=True)
+            raise AssertionError("Collapsed-gate guard FAILED to reject effective_identity_pct > 97%!")
+        except ValueError as exc:
+            assert "COLLAPSED-GATE" in str(exc), f"Unexpected collapsed-gate error: {exc}"
+        assert not out_col.exists(), "Failed pack must not leave partial .q4lp file behind"
+        rep6 = pack_loop_q4lp(d_col, out_col, allow_collapsed_gates=True, verify=True)
+        assert rep6["effective_identity_pct"] > 97.0
+        assert rep6["mean_abs_tanh_g_state"] < 0.03
+        print("  [PASS] 6. Collapsed-gate fail-closed guard (>97% identity rejected, --allow-collapsed-gates override verified)")
+
     print("[SELFTEST] ALL pack_loop_q4lp.py CHECKS PASSED!")
     return 0
 
@@ -904,8 +999,11 @@ def main() -> int:
     ap.add_argument("--out", type=Path, help="Output .q4lp path")
     ap.add_argument("--tau-p1", type=float, default=None, help="Optional Pass 0->1 syndrome threshold override")
     ap.add_argument("--tau-p2", type=float, default=None, help="Optional Pass 1->2 syndrome threshold override")
+    ap.add_argument("--allow-collapsed-gates", action="store_true",
+                    help="Explicitly override fail-closed effective_identity_pct > 97.0% collapsed-gate guard")
     ap.add_argument("--verify", action="store_true", help="Validate an existing --src .q4lp file (or verify after pack)")
-    ap.add_argument("--selftest", action="store_true", help="Run built-in positive + fail-closed negative self-test")
+    ap.add_argument("--selftest", "--self-test", dest="selftest", action="store_true",
+                    help="Run built-in positive + fail-closed negative self-test")
     args = ap.parse_args()
 
     if args.selftest:
@@ -922,6 +1020,7 @@ def main() -> int:
         meta_json=args.meta_json,
         tau_p1_override=args.tau_p1,
         tau_p2_override=args.tau_p2,
+        allow_collapsed_gates=args.allow_collapsed_gates,
         verify=True,
     )
     return 0

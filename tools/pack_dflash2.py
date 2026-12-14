@@ -78,8 +78,9 @@ QUANT_MAP = {
     "iq4_nl": (Q4_QT_IQ4_NL, 20, 32, 18),
 }
 
-DEFAULT_MODEL_DIR = Path(r"models\dflash2")
-DEFAULT_OUT_DIR = Path(r"models\packed")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MODEL_DIR = _REPO_ROOT / "models" / "dflash2"
+DEFAULT_OUT_DIR = _REPO_ROOT / "models" / "packed"
 
 
 def align_up(x: int, a: int) -> int:

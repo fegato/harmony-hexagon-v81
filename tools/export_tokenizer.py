@@ -65,8 +65,8 @@ QWEN4_PRE_PATTERN = (
 _HDR_FMT = "<IIIIQII" + "IIIIQQQQQQQQQQQQ" + "20I" + "32s"
 assert struct.calcsize(_HDR_FMT) == 256, struct.calcsize(_HDR_FMT)
 
-DEFAULT_TOK_DIR = Path(r"<STRATA_ROOT>/packs\qwen4-35b-a3b-ud-q6_k_xl\tokenizer")
-DEFAULT_OUT = Path(r"models\packed\tokenizer.q4t")
+DEFAULT_TOK_DIR = Path(__file__).resolve().parent.parent / "models" / "tokenizer"
+DEFAULT_OUT = Path(__file__).resolve().parent.parent / "models" / "packed" / "tokenizer.q4t"
 
 
 def align_up(x: int, a: int) -> int:

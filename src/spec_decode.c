@@ -1205,6 +1205,39 @@ static bool tail_matches_stop(const char *tail, size_t tail_len,
     return false;
 }
 
+typedef struct pc_import_ctx {
+    q4_engine_t *eng;
+    uint32_t     n_prompt;
+    q4_rng_t    *rng;
+    bool         warn_df2;
+    uint64_t     sync_ns;
+} pc_import_ctx_t;
+
+static int pc_import_visit_cb(void *user,
+                              const q4_prefix_state_t *st,
+                              uint32_t matched_len,
+                              uint8_t anchor_kind,
+                              bool from_ram) {
+    (void)anchor_kind;
+    (void)from_ram;
+    pc_import_ctx_t *ctx = (pc_import_ctx_t *)user;
+    if (!ctx || !ctx->eng || !st || matched_len >= ctx->n_prompt) return -1;
+    uint64_t ts0 = q4_now_ns();
+    int rc = q4_engine_import_state(ctx->eng, st);
+    ctx->sync_ns = q4_now_ns() - ts0;
+    if (rc != 0) return -1;
+    if (st->has_rng && ctx->rng) {
+        memcpy(ctx->rng->s, st->rng_state, sizeof(ctx->rng->s)); /* B11 */
+    }
+    if (ctx->warn_df2 && st->df_ctx_len == 0u && matched_len > 0u) {
+        fprintf(stderr,
+                "[q4-npu] WARN: prefix_cache hit (pos=%u) has df_ctx_len=0; "
+                "DFlash2 skips uncached prefix taps until new tokens ingest\n",
+                matched_len);
+    }
+    return 0;
+}
+
 q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                const int32_t *prompt_ids,
                                uint32_t n_prompt,
@@ -1335,7 +1368,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     memset(&scost, 0, sizeof(scost));
     q4_spec_hybrid_hyst_t hybrid_hyst;
     q4_spec_hybrid_hyst_init(&hybrid_hyst);
-    const bool k1_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, false, 1u);
+    const bool k1_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, 1u);
     bool prefill_got_inline_tok = false;
     int32_t prefill_inline_tok = 0;
     q4_spec_mode_t cur_mode = gp.spec_mode;
@@ -1359,31 +1392,55 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     uint32_t pc_anchors[32];
     uint8_t  pc_kinds[32];
     uint32_t pc_n_anchors = 0u, pc_next_a = 0u;
+    uint32_t pc_restored_pos = 0u;
     if (pc && n_prompt > 0) {
         int32_t think_id = tok ? q4_tok_special_id(tok, "<think>") : -1;
         if (think_id < 0) think_id = Q4_TOK_THINK_OPEN;
         pc_n_anchors = q4_prefix_collect_anchors(prompt_ids, n_prompt, think_id, true,
                                                  pc_anchors, pc_kinds, 32u);
+        /* #643: Skip redundant trailing EXACT anchor when PRE_THINK is already within <=2 tokens
+         * of n_prompt (e.g. <think> or <think></think> at prompt end -> saves ~850 ms & L1 slot!). */
+        if (pc_n_anchors >= 2u &&
+            pc_kinds[pc_n_anchors - 1u] == (uint8_t)Q4_PC_ANCHOR_EXACT &&
+            pc_kinds[pc_n_anchors - 2u] == (uint8_t)Q4_PC_ANCHOR_PRE_THINK &&
+            pc_anchors[pc_n_anchors - 1u] - pc_anchors[pc_n_anchors - 2u] <= 2u) {
+            pc_n_anchors--;
+        }
+        /* #643: Insert L0 system-prompt boundary anchor (>=64 tok) in sorted order. */
+        if (gp.system_anchor_pos >= 64u && gp.system_anchor_pos < n_prompt) {
+            pc_n_anchors = q4_prefix_insert_anchor(pc_anchors, pc_kinds, pc_n_anchors, 32u,
+                                                   gp.system_anchor_pos, (uint8_t)Q4_PC_ANCHOR_SYSTEM);
+        }
         if (n_prompt > 1u) {
-            q4_prefix_state_t rst;
+            pc_import_ctx_t ictx;
+            memset(&ictx, 0, sizeof(ictx));
+            ictx.eng      = eng;
+            ictx.n_prompt = n_prompt;
+            ictx.rng      = &rng;
+            ictx.warn_df2 = may_spec && hw->has_dflash2 &&
+                            (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO);
             uint32_t mlen = 0u;
             uint8_t  mkind = 0u;
-            if (q4_prefix_cache_load_best(pc, prompt_ids, n_prompt, n_prompt - 1u,
-                                          &rst, &mlen, &mkind) == 1) {
-                if (q4_engine_import_state(eng, &rst) == 0 && mlen < n_prompt) {
-                    pos = mlen;
-                    if (rst.has_rng) memcpy(rng.s, rst.rng_state, sizeof(rng.s)); /* B11 */
-                    if (may_spec && hw->has_dflash2 &&
-                        (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO) &&
-                        rst.df_ctx_len == 0u && mlen > 0u) {
-                        fprintf(stderr,
-                                "[q4-npu] WARN: prefix_cache hit (pos=%u) has df_ctx_len=0; "
-                                "DFlash2 skips uncached prefix taps until new tokens ingest\n",
-                                mlen);
-                    }
-                    while (pc_next_a < pc_n_anchors && pc_anchors[pc_next_a] <= pos) pc_next_a++;
+            bool     from_ram = false;
+            uint64_t tl0 = q4_now_ns();
+            int hrc = q4_prefix_cache_load_best_cb(pc, prompt_ids, n_prompt, n_prompt - 1u,
+                                                   pc_import_visit_cb, &ictx,
+                                                   &mlen, &mkind, &from_ram);
+            uint64_t tot_ns = q4_now_ns() - tl0;
+            if (hrc == 1 && mlen < n_prompt) {
+                pos = mlen;
+                pc_restored_pos = mlen;
+                if (q4_engine_is_verbose(eng)) {
+                    double sync_ms = (double)ictx.sync_ns * 1e-6;
+                    double load_ms = (tot_ns > ictx.sync_ns)
+                                   ? (double)(tot_ns - ictx.sync_ns) * 1e-6 : 0.0;
+                    fprintf(stderr,
+                            "[q4-npu] prefix_cache: hit(%s) kind=%s matched=%u/%u load_ms=%.1f sync_ms=%.1f\n",
+                            from_ram ? "ram" : "disk",
+                            q4_pc_anchor_kind_to_str(mkind),
+                            mlen, n_prompt, load_ms, sync_ms);
                 }
-                q4_prefix_state_free(&rst);
+                while (pc_next_a < pc_n_anchors && pc_anchors[pc_next_a] <= pos) pc_next_a++;
             }
         }
     }
@@ -1498,13 +1555,22 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
         pos += take;
         if (pc && pc_next_a < pc_n_anchors && pos == pc_anchors[pc_next_a]) {
-            q4_prefix_state_t snap;
-            if (q4_engine_export_state(eng, prompt_ids, pos, &snap) == 0) {
-                snap.has_rng = true;
-                memcpy(snap.rng_state, rng.s, sizeof(snap.rng_state)); /* B11 */
-                (void)q4_prefix_cache_save(pc, prompt_ids, pos,
-                                           (q4_pc_anchor_kind_t)pc_kinds[pc_next_a], &snap);
-                q4_prefix_state_free(&snap);
+            uint8_t akind = pc_kinds[pc_next_a];
+            /* #643: Skip redundant re-export + 78 MiB SHA-256 + UFS write when exact prefix is
+             * already cached, or when only a tiny (<64 tok) non-SYSTEM suffix was prefilled
+             * after a prefix hit (preserves <150 ms warm RAM-LRU TTFT!). */
+            bool tiny_post_hit = (pc_restored_pos > 0u &&
+                                  akind != (uint8_t)Q4_PC_ANCHOR_SYSTEM &&
+                                  pos > pc_restored_pos &&
+                                  (pos - pc_restored_pos) < 64u);
+            if (!tiny_post_hit && !q4_prefix_cache_has_exact(pc, prompt_ids, pos)) {
+                q4_prefix_state_t snap;
+                if (q4_engine_export_state(eng, prompt_ids, pos, &snap) == 0) {
+                    snap.has_rng = true;
+                    memcpy(snap.rng_state, rng.s, sizeof(snap.rng_state)); /* B11 */
+                    (void)q4_prefix_cache_save_move(pc, prompt_ids, pos,
+                                                    (q4_pc_anchor_kind_t)akind, &snap);
+                }
             }
             pc_next_a++;
         }
@@ -1548,8 +1614,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     if (think_close_id < 0) think_close_id = (int32_t)Q4_TOK_THINK_CLOSE;
     uint32_t forced_pt_idx = 0u;
     const bool has_forced_pt = (gp.forced_post_think_ids != NULL && gp.n_forced_post_think > 0u && in_think);
-    #define EMIT_VERIFIED_TOKEN(TOK_ID) do { \
+    #define EMIT_VERIFIED_TOKEN(TOK_ID, LOGITS_ROW) do { \
         int32_t _tid = (TOK_ID); \
+        const float *_lrow = (LOGITS_ROW); \
         if (!gp.ignore_eos && q4_tok_is_stop(tok, _tid)) { \
             reason = Q4_FINISH_STOP; finished = true; break; \
         } \
@@ -1580,6 +1647,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         populate_timings(eng, &tm, n_prompt, prompt_s, n_gen, _gs, prefill_miss_wait_ns, cur_mode, \
                          spec_steps, spec_proposed, spec_accepted, _sys_tick); \
         q4_engine_update_live_timings(eng, &tm, true); \
+        if (gp.want_logprobs && gp.logprob_cb && _lrow != NULL) { \
+            q4_tok_logprob_t _lp; \
+            q4_compute_tok_logprob(_lrow, vocab, _tid, gp.top_logprobs, &_lp); \
+            gp.logprob_cb(gp.logprob_cb_user, &_lp, _kind, delta_buf, _dlen); \
+        } \
         if (cb && !cb(cb_user, _tid, _kind, delta_buf, _dlen, &tm)) { \
             reason = Q4_FINISH_ABORT; finished = true; break; \
         } \
@@ -1596,7 +1668,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         } \
     } while (0)
 
-    EMIT_VERIFIED_TOKEN(cur_tok);
+    EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
 
     while (!finished) {
         if (q4_engine_abort_requested(eng)) { reason = Q4_FINISH_ABORT; break; }
@@ -1724,7 +1796,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             } else {
                 cur_tok = q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
             }
-            EMIT_VERIFIED_TOKEN(cur_tok);
+            EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
             continue;
         }
 
@@ -1939,7 +2011,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             cur_tok = used_fb_inline
                     ? fb_inline_tok
                     : q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
-            EMIT_VERIFIED_TOKEN(cur_tok);
+            EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
             continue;
         }
 
@@ -1954,7 +2026,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         const bool use_nomut = q4_engine_supports_nomut_verify(eng);
-        const bool ver_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, false, K);
+        const bool ver_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, K);
         int32_t ver_greedy_toks[8];
         memset(ver_greedy_toks, 0, sizeof(ver_greedy_toks));
         if (ver_greedy_inline) {
@@ -2066,7 +2138,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             uint32_t prev_gen = n_gen;
             bool is_eos_draft = (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d]));
             if (!is_eos_draft) spec_accepted++;
-            EMIT_VERIFIED_TOKEN(drafts[d]);
+            EMIT_VERIFIED_TOKEN(drafts[d], target_logits + (size_t)d * vocab);
             if (n_gen > prev_gen) emitted_drafts++;
         }
 
@@ -2135,7 +2207,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         /* Emit replacement / bonus `next_tok` if not already stopped during accepted drafts */
         if (!finished) {
             cur_tok = next_tok;
-            EMIT_VERIFIED_TOKEN(cur_tok);
+            EMIT_VERIFIED_TOKEN(cur_tok, target_logits + (size_t)accepted * vocab);
         }
     }
     #undef EMIT_VERIFIED_TOKEN

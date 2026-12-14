@@ -222,9 +222,11 @@ static int sp_mtp_catchup_batch(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd,
 
     uint32_t max_cb = (ctx->max_batch_k > 0u && ctx->max_batch_k <= Q4_MAX_BATCH_K)
                     ? ctx->max_batch_k : Q4_MAX_BATCH_K;
+    if (max_cb > 64u) max_cb = 64u; /* Arm 28a (B6): buf_hn capped at 2 x 64; keeps MTP arena <= 3 MiB! */
     if (max_cb > K) max_cb = K;
 
-    const int reuse_hn = (ctx->buf_hn && max_cb <= ctx->max_batch_k) ? 1 : 0;
+    const uint32_t hn_cap = ctx->buf_hn_cap_k ? ctx->buf_hn_cap_k : 64u;
+    const int reuse_hn = (ctx->buf_hn && max_cb <= hn_cap) ? 1 : 0;
     const size_t n_rm_el  = (size_t)max_cb * 8192u;
     const size_t n_hn_el  = reuse_hn ? 0u : ((size_t)max_cb * 8192u);
     const size_t n_en_el  = (size_t)max_cb * 2048u;

@@ -55,7 +55,7 @@
 #define QVK_FITQ_CAP_XSLOTS   512u
 #define QVK_FITQ_XHT_SIZE     2048u
 #define QVK_FITQ_EXP_CACHE_SZ 16384u
-#define QVK_IO_META_BYTES     (512u * 1024u) /* 512 KiB persistent mapped metadata arena */
+#define QVK_IO_META_BYTES     (1024u * 1024u) /* 1 MiB persistent mapped metadata arena (K=128 + top_k=16 safe) */
 #define QVK_PROF_QUERY_SLOTS  32u            /* 14 logical timestamp pairs = 28 <= 32 */
 
 typedef struct qvk_fitq_push_s {
@@ -206,6 +206,42 @@ int q4_tier2_gpu_vk_audit_abi_sizes(void) {
     if (offsetof(qvk_fitq_pair_meta_t, rot_packed0) != 92u)  return -8;
     if (offsetof(qvk_fitq_pair_meta_t, flags)       != 100u) return -9;
     if (offsetof(qvk_fitq_gu_task_t, x_slot)        != 16u)  return -10;
+    return 0;
+}
+
+int q4_tier2_gpu_vk_audit_k128_arena(uint32_t *out_io_bytes,
+                                     uint32_t *out_meta_bytes,
+                                     uint32_t *out_hpm_bytes) {
+    if (Q4_MAX_BATCH_K < 128u) return -1;
+    const uint32_t fxin_sz  = qvk_align4k((uint32_t)(Q4_MAX_BATCH_K * QVK_DIM * sizeof(float)));
+    const uint32_t fyout_sz = qvk_align4k((uint32_t)(Q4_MAX_BATCH_K * QVK_DIM * sizeof(float)));
+    const uint32_t fmeta_sz = qvk_align4k(QVK_IO_META_BYTES);
+    const uint32_t io_tot   = fxin_sz + fyout_sz + fmeta_sz;
+
+    /* Worst-case single full 512-pair sub-batch metadata footprint at batch_k = Q4_MAX_BATCH_K:
+     * qdesc[512] + gu_tasks[1024] + pmeta[512] + dn_tasks[512] + csr[2*K + 512] (~123 KiB).
+     * At K=128, top_k=16 (2048 pairs) -> 4 full sub-batches (~492 KiB) or up to 8 half-batches
+     * (~608 KiB) must fit inside fmeta_sz = 1 MiB with headroom and +0 B HPM expansion! */
+    const uint32_t one_sb_meta =
+        qvk_align64(QVK_FITQ_CAP_XSLOTS * (uint32_t)sizeof(qvk_fitq_quant_x_desc_t)) +
+        qvk_align64(2u * QVK_FITQ_CAP_STRIPS * (uint32_t)sizeof(qvk_fitq_gu_task_t)) +
+        qvk_align64(QVK_FITQ_CAP_PAIRS * (uint32_t)sizeof(qvk_fitq_pair_meta_t)) +
+        qvk_align64(QVK_FITQ_CAP_STRIPS * (uint32_t)sizeof(qvk_fitq_down_task_t)) +
+        qvk_align64((2u * Q4_MAX_BATCH_K + QVK_FITQ_CAP_PAIRS) * (uint32_t)sizeof(uint32_t));
+    if (fmeta_sz < 1024u * 1024u || (uint64_t)one_sb_meta * 6ULL > (uint64_t)fmeta_sz) {
+        return -2;
+    }
+
+    q4_vk_hpm_layout_t hl;
+    if (q4_tier2_gpu_vk_plan_hpm_layout(QVK_FITQ_CAP_XSLOTS, QVK_FITQ_CAP_PAIRS, &hl) != 0) {
+        return -3;
+    }
+    if (hl.total_bytes > 12u * 1024u * 1024u) {
+        return -4;
+    }
+    if (out_io_bytes)   *out_io_bytes   = io_tot;
+    if (out_meta_bytes) *out_meta_bytes = fmeta_sz;
+    if (out_hpm_bytes)  *out_hpm_bytes  = hl.total_bytes;
     return 0;
 }
 

@@ -41,12 +41,13 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gguf_util import GGUFReader, GgmlRefLib
 
-DEFAULT_GGUF = Path(r"models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
-DEFAULT_ENGRAM = Path(r"<STRATA_ROOT>/models\Qwen4-35B-A3B\Qwen4-35B-A3B-engram-BF16.gguf")
-DEFAULT_DFLASH2 = Path(r"models\dflash2\model.safetensors")
-DEFAULT_DFLASH2_CFG = Path(r"models\dflash2\config.json")
-DEFAULT_Q4T = Path(r"models\packed\tokenizer.q4t")
-DEFAULT_OUT = Path(r"models\golden")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_GGUF = _REPO_ROOT / "models" / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+DEFAULT_ENGRAM = _REPO_ROOT / "models" / "Qwen4-35B-A3B-engram-BF16.gguf"
+DEFAULT_DFLASH2 = _REPO_ROOT / "models" / "dflash2" / "model.safetensors"
+DEFAULT_DFLASH2_CFG = _REPO_ROOT / "models" / "dflash2" / "config.json"
+DEFAULT_Q4T = _REPO_ROOT / "models" / "packed" / "tokenizer.q4t"
+DEFAULT_OUT = _REPO_ROOT / "models" / "golden"
 
 
 # ---- Math primitives (strict FP32) ----

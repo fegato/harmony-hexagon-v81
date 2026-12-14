@@ -34,6 +34,7 @@ static void print_usage(const char *prog) {
         "  --loop-mode off|auto|t2|t3  Q4LP recurrent-depth mode (default: auto w/ --loop, else off)\n"
         "  --loop-tau1 <f>             Optional Q4LP Pass 0->1 HC syndrome threshold override\n"
         "  --loop-tau2 <f>             Optional Q4LP Pass 1->2 HC syndrome threshold override\n"
+        "  --dense-overlay <file.q4sc> Optional runtime dense attention overlay (+0 B RAM, fail-closed)\n"
         "  --expert-profile <path>     Load & preload warm expert frequency profile\n"
         "  --save-profile <path>       Save updated expert frequency profile on exit\n"
         "  --ram-budget-mb <N>         RPCMEM RAM budget in MiB (0 = auto w/ lmkd guard)\n"
@@ -48,6 +49,7 @@ static void print_usage(const char *prog) {
         "  --prefill-cold-admit <0|1>  Admit unseen prefill (K>=32) experts at LRU tail (default: 1)\n"
         "  --layer-major <0|1>         Layer-major whole-prompt prefill (1x cold UFS read; def: 0)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
+        "  --prefix-cache-ram-slots <0..4> In-RAM Q4PC LRU slots (def: 0 CLI, 2 --serve on >=14.5GiB RAM)\n"
         "  --idle-power-ms <ms>        Tandem idle DCVS release (default: 15000 --serve, 0 --bench)\n"
         "  --cpu-ref                   Force CPU reference/mock backend\n"
         "  --ref-c                     DSP scalar C kernels (for A/B pcycle check)\n"
@@ -89,7 +91,7 @@ static void print_usage(const char *prog) {
         "  --gpu-t2-share <0..100>     %% of Tier-2 experts routed to Adreno OpenCL in trio mode (def: 35)\n"
         "  --prefill-gpu-share <0..80> %% of K>=16 T2 dma40 FITQ32 experts peeled to Adreno GPU (def: 0)\n"
         "  --layer-slice <0..40>       Layers per FORWARD_TRUNK cmd (0=auto: 8 for K>=8, #134)\n"
-        "  --prefill-chunk <1..64>     Tokens per prefill chunk (default: 32; 64 saves cold UFS on dma40/copy)\n"
+        "  --prefill-chunk <1..128>    Tokens per prefill chunk (default: 32; 64/128 cuts cold UFS on dma40)\n"
         "  --fastrpc-qos disable|pm|adaptive|poll FastRPC latency QoS (default: poll 1000us)\n"
         "  --fastrpc-qos-us <0..5000>  FastRPC poll latency us (hard cap 5000, NG-HW-16)\n"
         "  --diag-noplewait            Diagnostic A/B: skip Engram UFS wait (0ms PLE stall check)\n"
@@ -682,6 +684,7 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "Invalid --layer-major (use 0|1)\n"); return 2; }
         }
         else if (strcmp(a, "--loop") == 0) { NEED_ARG(); ecfg.loop_path = argv[++i]; }
+        else if (strcmp(a, "--dense-overlay") == 0) { NEED_ARG(); ecfg.dense_overlay_path = argv[++i]; }
         else if (strcmp(a, "--loop-mode") == 0) {
             NEED_ARG();
             if (!q4_loop_mode_from_str(argv[++i], &ecfg.loop_mode)) {
@@ -727,6 +730,22 @@ int main(int argc, char **argv) {
             idle_power_explicit = true;
         }
         else if (strcmp(a, "--prefix-cache-dir") == 0) { NEED_ARG(); ecfg.prefix_cache_dir = argv[++i]; }
+        else if (strcmp(a, "--prefix-cache-ram-slots") == 0) {
+            NEED_ARG();
+            const char *rv = argv[++i];
+            char *endp = NULL;
+            if (!rv[0] || rv[0] == '-') {
+                fprintf(stderr, "Invalid --prefix-cache-ram-slots (use 0..%u)\n", Q4_PREFIX_CACHE_MAX_RAM_SLOTS);
+                return 2;
+            }
+            unsigned long rs = strtoul(rv, &endp, 10);
+            if (!endp || *endp != '\0' || rs > (unsigned long)Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+                fprintf(stderr, "Invalid --prefix-cache-ram-slots (use 0..%u)\n", Q4_PREFIX_CACHE_MAX_RAM_SLOTS);
+                return 2;
+            }
+            ecfg.prefix_cache_ram_slots          = (uint32_t)rs;
+            ecfg.prefix_cache_ram_slots_explicit = true;
+        }
         else if (strcmp(a, "--prefetch-experts") == 0) {
             NEED_ARG();
             unsigned long pf = strtoul(argv[++i], NULL, 10);
@@ -926,6 +945,13 @@ int main(int argc, char **argv) {
 
     if (mode_serve && !idle_power_explicit) {
         ecfg.idle_power_ms = 15000u; /* Tandem default in --serve (#72/#83); 0 in --bench */
+    }
+    if (ecfg.prefix_cache_dir && ecfg.prefix_cache_dir[0]) {
+        q4_sys_info_t si;
+        q4_read_sys_info(&si);
+        ecfg.prefix_cache_ram_slots = q4_prefix_select_default_ram_slots(
+            mode_serve, ecfg.prefix_cache_ram_slots_explicit,
+            ecfg.prefix_cache_ram_slots, si.mem_total_mb, si.mem_avail_mb);
     }
 
     /* #260/#383/v47: standalone --vision-dump-emb works without loading 14 GB .q4rm (0 MB LLM RAM!) */

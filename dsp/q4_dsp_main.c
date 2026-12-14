@@ -1332,6 +1332,31 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 cpl->n_out = nr;
             }
             break;
+        case Q4_OP_SYNC_STATE:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t dir = (uint32_t)cmd->arg[0];
+                void *aux_ptr      = cmd->aux_vaddr ? (void *)(uintptr_t)cmd->aux_vaddr : NULL;
+                const size_t aux_c = (size_t)cmd->arg[1];
+                uint32_t aux_w     = 0u;
+                if (dir == 1u && ring) {
+                    q4_dcache_invalidate(&ring->state, sizeof(ring->state));
+                    s->state.seq_len     = ring->state.seq_len;
+                    s->state.mtp_seq_len = ring->state.mtp_seq_len;
+                    s->state.df_ctx_len  = ring->state.df_ctx_len;
+                    s->state.df_epoch    = ring->state.df_epoch;
+                    if (ring->state.df_ring_tag_vaddr != 0ULL) {
+                        s->state.df_ring_tag_vaddr = ring->state.df_ring_tag_vaddr;
+                    }
+                }
+                st = q4_engine_sync_state(&s->engine, dir, aux_ptr, aux_c, &aux_w);
+                if (st == Q4_OK) {
+                    cpl->out_val[0] = (uint64_t)aux_w;
+                }
+                q4_sync_ring_state(ring, &s->state);
+            }
+            break;
         case Q4_OP_MTP_CATCHUP:
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;

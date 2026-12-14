@@ -688,20 +688,23 @@ typedef struct q4_engine_ctx_s {
     /* Reusable scratch buffers (allocated once at init, NEVER inside token loop!) */
     uint32_t                max_batch_k;
     float                  *buf_R;       /* [max_k, 8192] 4-stream residual */
-    float                  *buf_hn;      /* [max_k, 8192] HC normed residual */
+    float                  *buf_hn;      /* [min(max_k,64), 8192] (hn_t32 capped at 2x64 -> -2.02 MiB!) */
+    uint32_t                buf_hn_cap_k;
     float                  *buf_hc_lo;   /* [max_k, 260]  HC down+inject */
-    float                  *buf_hc_u;    /* [max_k, 8192] HC up */
+    float                  *buf_hc_u;    /* [min(max_k,16), 8192] HC up / QSA scr (capped 512 KiB!) */
+    uint32_t                buf_hc_u_cap_k;
     float                  *buf_mixed;   /* [max_k, 2048] mixer / MoE input */
     float                  *buf_out;     /* [max_k, 2048] mixer / MoE output */
-    float                  *buf_qkvz;    /* [max_k, 12288] GDN qkv+z / QSA q+gate */
-    float                  *buf_tmp_a;   /* [max_k, 8192] general scratch (PLE/GDN/QSA) */
+    float                  *buf_qkvz;    /* [max_k, 12288] GDN/QSA (contiguous pool w/ buf_tmp_a!) */
+    float                  *buf_tmp_a;   /* [max_k, 8192] tail of buf_qkvz pool (DO NOT free separately!) */
+    size_t                  buf_qkvz_pool_elems; /* max_k * 20480 contiguous f32 (y_slots alias!) */
     float                  *buf_tmp_b;   /* [max_k, 8192] general scratch */
     float                  *buf_tmp_c;   /* [max_k, 4096] general scratch */
     float                  *buf_moe_g;   /* [max_k, 512] MoE gate */
     float                  *buf_moe_u;   /* [max_k, 512] MoE up */
-    float                  *buf_moe_y;   /* [max_k, 2048] single expert output */
+    float                  *buf_moe_y;   /* [max_k, 2048] slice of buf_tmp_b+K*2048 (DO NOT free separately!) */
     float                  *buf_r_mtp;   /* [8192] last MTP post-MoE 4-stream residual */
-    float                  *buf_fwht_rot;/* [max_k, 8192] reusable FWHT scratch (0 malloc/tok!) */
+    float                  *buf_fwht_rot;/* max(min(K,16)*8192, K*4096) FWHT scratch (0 malloc @ K<=128!) */
     size_t                  buf_fwht_cap_elems;
     float                  *buf_gdn_gb;  /* [max_k, 160] reusable GDN gate/beta scratch */
     void                   *buf_moe_grp; /* reusable moe_group_t[256] (~85 KiB, 0 malloc/layer!) */
@@ -749,8 +752,10 @@ typedef struct q4_engine_ctx_s {
     void                   *host_kv_mb_user;
     /* Wave-9 Pillar 1: Per-slot count of 64-tok pages evicted from hot ring (ring_min_pos = *64) */
     uint32_t                qsa_evicted_pages[Q4_QSA_LAYERS + 1u];
-    /* Wave-9 Pillar 2: Deferred FFN->next-Attn HC writeback fusion state */
+    /* Wave-9 Pillar 2: Deferred FFN->next-Attn HC writeback fusion state + Arm 28a stack offload */
     float                   hc_pend_inj[Q4_MAX_BATCH_K * Q4_HC_STREAMS];
+    float                   hc_inj_buf[Q4_MAX_BATCH_K * Q4_HC_STREAMS];
+    uint16_t                moe_slot_mask[Q4_MAX_BATCH_K];
     uint8_t                 hc_pend_write;
 
     /* DFlash2 ring KV state pointer aliases (from state descriptor) */
@@ -807,6 +812,8 @@ typedef struct q4_engine_ctx_s {
 #ifdef __hexagon__
     /* Lazy live-silicon Deep-HMX W8A16/U8xS8 parity gate: 0=untested, 1=ok, -1=fallback_fp16 */
     int                     hmx_i8_verified;
+    /* Wave-11B (BS-S2): Lazy live-silicon QSA HMX FlashAttention gate: 0=untested, 1=ok, -1=hvx */
+    int                     hmx_qsa_verified;
 #endif
     int                     ready;
 } q4_engine_ctx_t;
@@ -852,6 +859,8 @@ int  q4_engine_init(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
                     q4_miss_mailbox_t *miss_mb, uint32_t max_batch_k);
 void q4_engine_destroy(q4_engine_ctx_t *ctx);
 int  q4_engine_reset_state(q4_engine_ctx_t *ctx);
+int  q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
+                          void *aux_ptr, size_t aux_cap, uint32_t *out_written);
 int  q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_commit_state(q4_engine_ctx_t *ctx, uint32_t n_keep);
 /* Arm 22a (#431): DFlash2 W1 shortlist vocab band [0, 131072) U [248044, V) (-47.1% W1 DDR,
@@ -969,6 +978,7 @@ int  q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w
 int  q4_linear_hc_up_mix4_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_up,
                                     float *lo_inout, int do_lo_silu,
                                     const float *hn_buf, int hn_is_t32,
+                                    int *up_in_vtcm_io,
                                     uint32_t batch_k, uint32_t step_flags, float *mixed_out);
 void q4_linear_vtcm_t32_prequant(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                                  const uint8_t *vtcm_base, uint32_t row_count,
@@ -1067,6 +1077,11 @@ int  q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                           uint32_t pos_start, const int32_t *pos_3d,
                           uint32_t step_flags, float *y_out, q4_prof_t *prof);
 int  q4_qsa_commit(q4_engine_ctx_t *ctx, uint32_t n_keep);
+/* BS-S1 Q4PC prefix cache: pack/unpack qsa_idx[0..10] (+ r_mtp) Q4IX v1 blob. */
+#define Q4_SYNC_IDX_MAGIC 0x58493451u /* "Q4IX" */
+#define Q4_SYNC_IDX_VER   1u
+size_t q4_qsa_idx_pack_state(q4_engine_ctx_t *ctx, uint8_t *dst, size_t cap);
+int    q4_qsa_idx_unpack_state(q4_engine_ctx_t *ctx, const uint8_t *src, size_t len);
 
 /* Fused MoE inside 8 MB VTCM (moe_fused.c) */
 int  q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
@@ -1562,6 +1577,42 @@ float    q4_hvx_bf16_row_to_f16_scaled_v81(const uint16_t *src_bf16_128b, uint16
                                            uint32_t n_elems_mult64);
 void     q4_hvx_f16_unscale_64_v81(float *dst_f32, const uint16_t *src_f16_128b,
                                    const float *col_sc_128b, float row_sc, uint32_t acc_flag);
+/* Wave-11B (BS-S2): 64-Row Hybrid U8xS8 + FP16 HMX QSA FlashAttention kernels. */
+void     q4_hvx_f32_to_f16_64_v81(const float *src_64_128b, uint16_t *dst_64_128b);
+void     q4_hvx_f32_to_f16_scale_256_v81(const float *src_256_128b, uint16_t *dst_256_128b,
+                                         float inv_scale);
+void     q4_hvx_f16_to_f32_scale_acc_256_v81(float *o_acc_256_128b,
+                                             const uint16_t *o_f16_256_128b,
+                                             float row_scale);
+float    q4_hvx_amax_f32_v81(const float *src_128b, uint32_t n_mult32);
+float    q4_hvx_max64_f32_v81(const float *src_64_128b);
+float    q4_hvx_sum64_f32_v81(const float *src_64_128b);
+void     q4_hmx_quant_act_u8_row_v81(const float *src_f32, uint32_t ng,
+                                     uint8_t *dst_u8, float *sx_out);
+void     q4_hmx_pack_act_64xK_u8_v81(const uint8_t *src_64xK_128b, void *dst_vtcm_2k,
+                                     uint32_t k_dim_mult128);
+void     q4_hmx_fill_i8_bias_hilo_v81(uint32_t *dst_512b, const int32_t *sum_w_32,
+                                      const uint32_t *l1_w_32, float *sc_eff_32_or_null,
+                                      const uint32_t *h32_or_null, uint32_t inv_sh_bits);
+void     q4_hmx_gemm_64x64_g64_u8s8_dual_v81(const void *act_ng4k, const void *wgt_ng4k,
+                                             void *out_ng8k, const void *bias_ng1k,
+                                             uint32_t n_groups);
+void     q4_hmx_gemm_64x64_g64_u8s8_dual_nop_v81(const void *act_ng4k, const void *wgt_ng4k,
+                                                 void *out_ng8k, const void *bias_ng1k,
+                                                 uint32_t n_groups);
+void     q4_hmx_epi_u8s8_quad_half_f32_v81(const uint8_t *out_hi_g0_q, const float *sc_w_g0_32,
+                                           const float *const sx_4ptrs[4],
+                                           float *const y_4ptrs[4], uint32_t ng_and_acc);
+#else
+/* Host-ref verification hook exercising the exact 8T/6T/1T BS-S2 HMX FlashAttention pipeline. */
+int      q4_qsa_bs_s2_host_verify(q4_engine_ctx_t *ctx, uint32_t slot,
+                                  const float *q_heads, const float *q_full,
+                                  const float *v_center, uint32_t pos_start,
+                                  uint32_t batch_k, float scale,
+                                  const uint32_t *sparse_cell_pos,
+                                  const uint8_t  *sparse_cell_qmask,
+                                  uint32_t n_sparse_cells,
+                                  float *gated_all_out);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));

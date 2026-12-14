@@ -3,7 +3,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Target: Hexagon v81 / v79](https://img.shields.io/badge/DSP-Hexagon%20v81%20%7C%20v79%20Beta-red.svg)](docs/HEXAGON_V81_HMX_NOTES.md)
 [![Model: Qwen4-35B-A3B](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20(55.48B)-purple.svg)](docs/QWEN4_MATH_SPEC.md)
-[![Status: Wave 8 arm25a Live](https://img.shields.io/badge/Status-arm25a%20Live%20%7C%201.28x%20MTP%20%2F%2056.8%20r%20%2F%201.60x%20GDN-brightgreen.svg)](tests/BENCHMARK_REPORT.md)
+[![Status: Wave 11B v0.6.0-arm29a Live](https://img.shields.io/badge/Status-v0.6.0--arm29a%20Live%20%7C%20114.5%20tok%2Fs%20P%3D2000%20%7C%2071x%20Q4PC-brightgreen.svg)](tests/BENCHMARK_REPORT.md)
 
 **Harmony** is a from-scratch, zero-framework, bare-metal **C11 + Hexagon v81 / v79 VLIW/HVX/HMX + ARM64 `i8mm`/NEON assembly** inference engine and hardware co-designed **`TILE32` + `FNT-i8` (`TRELLIS32`) + `FITQ 1.0` (`FITQ32`) + `Q4E2` (`I8` / `Q4_LLOYD`) Engram quantization toolchain** built specifically to run the full **55.48B-parameter `Qwen4-35B-A3B`** architecture (including native 27-layer ViT Vision) on a retail **unrooted 16 GB Android 16 smartphone** (Redmagic 11 Pro `NX809J`, Qualcomm Snapdragon 8 Elite Gen 5 / `SM8850`, Hexagon v81, `8.00 MiB` contiguous VTCM, UFS 4.1) — with `SM8750` Hexagon `v79` beta skeleton support.
 
@@ -15,9 +15,9 @@ This repository (`midhatn/harmony-hexagon-v81`) is the **pure bare-metal inferen
 
 | Pillar | Repository | Role & Decoupling Contract |
 | :--- | :--- | :--- |
-| **1. Bare-Metal Engine & Quant Toolchain *(this repo)*** | [**`midhatn/harmony-hexagon-v81`**](https://github.com/midhatn/harmony-hexagon-v81) (`7e95f09`, release [`v0.4.0-arm24a`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v0.4.0-arm24a) live; Wave-8 `arm25a` live-verified) | Pure bare-metal Hexagon `v81`/`v79` VLIW/HVX/HMX ASM (`dsp/`), ARM64 C11/NEON CLI + Play-compliant 16 KB `libharmony_engine.so` JNI (`src/`), Termux launchers (`scripts/`), and `TILE32` / `FNT-i8` / `FITQ` / `Q4E2` quantization & packing tools (`hw_quant/`, `tools/`). **`android/` is excluded from this repo.** |
-| **2. Standalone Android 16 App** | [**`midhatn/harmony-android`**](https://github.com/midhatn/harmony-android) (`bdaf59c`, release [`v0.1.0`](https://github.com/midhatn/harmony-android/releases/tag/v0.1.0) live, `Apache-2.0`) | **"Harmony: Chat with Qwen4"** — Jetpack Compose Android 16 client decoupled from the engine via SHA-256-pinned `ENGINE_VERSION.json` (`v0.4.0-arm24a` live-fetched with zero-SDK build) + 1-tap `Compact Q4 (~21 GB)` vs `Max Intel INT8 (~32 GB)` Engram onboarding. Verified `25/25` dual-flavor unit tests, 16 KB `zipalign -c -P 16 4` PASS across APKs & Play `.aab`, live `untrusted_app` APK verified (`OK 2/2`, `11.6 s`). |
-| **3. Companion Model Hub** | [**`MidhatN/Qwen4-35B-A3B-HexagonV81`**](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) | Self-contained packed weights (`V4_fitq_10g` trunk, `Q4`/`I8`/BF16 Engram, 27L `Q8_0` ViT Vision, OceanZ DFlash2, `tokenizer.q4t`, `expert_freq_40x256.q4p`), SHA-256 manifests & recipes (`docs/hf_release/`). *(Public HF upload held pending final sign-off; see [`docs/HUGGINGFACE_POLICY.md`](docs/HUGGINGFACE_POLICY.md)).* |
+| **1. Bare-Metal Engine & Quant Toolchain *(this repo)*** | [**`midhatn/harmony-hexagon-v81`**](https://github.com/midhatn/harmony-hexagon-v81) (release [`v0.6.0-arm29a`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v0.6.0-arm29a) live) | Pure bare-metal Hexagon `v81`/`v79` VLIW/HVX/HMX ASM (`dsp/`), Vulkan 1.4 Adreno 840 zero-copy DMA-BUF MoE prefill + ARM64 C11/NEON CLI & Play-compliant 16 KB `libharmony_engine.so` JNI (`src/`), zero-dep local RSI SDK (`tools/harmony_rsi.py`), and `TILE32` / `FNT-i8` / `FITQ` / `Q4E2` quantization & packing tools (`hw_quant/`, `tools/`). **`android/` is excluded from this repo.** |
+| **2. Standalone Android 16 App** | [**`midhatn/harmony-android`**](https://github.com/midhatn/harmony-android) (release [`v0.3.0`](https://github.com/midhatn/harmony-android/releases/tag/v0.3.0) live, `Apache-2.0`) | **"Harmony: Chat with Qwen4"** — Jetpack Compose Android 16 client decoupled from the engine via SHA-256-pinned `ENGINE_VERSION.json` (`v0.6.0-arm29a` live-fetched with zero-SDK build), 1-tap `Compact Q4 (~21 GB)` vs `Max Intel INT8 (~32 GB)` Engram onboarding, optional `+0 B` RAM `Swift-Qwen4` overlay, automatic sticky L0 `Q4PC` prefix cache, `16 GB` Top-16 toggle, and `127.0.0.1:8080/v1` OpenAI + `logprobs` server for Hermes/Termux. Verified `30/30` dual-flavor unit tests & 16 KB `zipalign -c -P 16 4` PASS. |
+| **3. Companion Model Hub** | [**`MidhatN/Qwen4-35B-A3B-HexagonV81`**](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) (**PUBLIC LIVE**) | Self-contained Apache-2.0 packed weights (`V4_fitq_10g_ac` 4-code AlphaCentauri trunk `0.1100` Macro KL, `Q4`/`I8` Engram, 27L `Q8_0` ViT Vision, OceanZ DFlash2, opt-in `Swift-Qwen4` `1.04 GiB` `.q4sc` overlay, `tokenizer.q4t`), SHA-256 manifests, charts, and `model-index` benchmarks. |
 
 > **Contributors & AI Agents (All Providers):** Read [**`AGENTS.md`**](AGENTS.md) first (single source of truth; mirrored by thin pointers in `CLAUDE.md`, `GEMINI.md`, and `.github/copilot-instructions.md`), check [**`HANDOFF.md`**](HANDOFF.md) for current `2026-12-13` verified status, browse [**`ROADMAP.md`**](ROADMAP.md), [**`docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md`**](docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md), & [**`docs/specs/ARM20_BEYOND_DDR_SPEC.md`**](docs/specs/ARM20_BEYOND_DDR_SPEC.md) for active milestones, and follow [**`CONTRIBUTING.md`**](CONTRIBUTING.md) before opening an Issue or PR.
 >
@@ -25,11 +25,28 @@ This repository (`midhatn/harmony-hexagon-v81`) is the **pure bare-metal inferen
 
 ---
 
-## Live Status & Verified Records (`2026-12-13`, Wave 8 `arm25a` Live on `SM8850`)
+## Live Status & Verified Records (`2026-12-14`, Wave-11B `v0.6.0-arm29a` World Record on `SM8850`)
 
-Every number in this repository is strictly measured on real hardware, offline ISA simulation (explicitly labeled), or real `Qwen4-35B-A3B` weights — **zero synthetic benchmarks, zero fabricated estimates** (full tables in [`tests/BENCHMARK_REPORT.md`](tests/BENCHMARK_REPORT.md) §15–§19):
+Every number in this repository is strictly measured on real hardware, offline ISA simulation (explicitly labeled), or real `Qwen4-35B-A3B` weights — **zero synthetic benchmarks, zero fabricated estimates** (full tables in [`tests/BENCHMARK_REPORT.md`](tests/BENCHMARK_REPORT.md) §15–§20):
 
-### 1. Live `SM8850` Wave-8 Silicon Verification (`arm25a_wave8_{v81,v79}.so`, Stock `2,112 MHz`, Zero Overclock)
+### 0. Live `SM8850` Wave-11B World Record (`v0.6.0-arm29a`: `arm29a_wave11b_{v81,v79}.so` + `q4-npu-v66`, Stock `2,112 MHz`, Zero Overclock)
+- **Active Release Binaries (`0` FastRPC IDL changes, `0` scalar fallbacks, `HYGIENE_LEAKS=0`):**
+  - `arm29a_wave11b_v81.so` (`1,013,696 B`, SHA-256 `b61d929f30344e98...`, `e_flags=0x81`, `0 DT_NEEDED`, `0` inner spills/calls, `banned_ieee=0`, `q4_qsa_layer_forward=448 B`, `MAX_ALLOCFRAME=3,648 B`, `PURE_HMX_AUDIT 6/6 + BS_S2 2/2 PASS`, `test_golden_host` `8T/6T/1T` `fails=0`, `hexagon-sim --mv81` `fails=0`).
+  - `arm29a_wave11b_v79.so` *(SM8750 Beta, `1,001,472 B`, SHA-256 `3844049ad18314a4...`, `e_flags=0x79`, `0 DT_NEEDED`, `hexagon-sim --mv79` `fails=0`)*.
+  - `libharmony_engine.so` (`1,165,744 B`, SHA-256 `fe6fc9147cd8a351...`, 4× `LOAD 0x4000`, 5 public NDK `NEEDED`, `JNI_EXPORT_COUNT=8`, Play APK default `K=128, gpu=55%`, automatic sticky L0 `Q4PC` RAM LRU).
+  - `q4-npu` (`1,178,624 B`, SHA-256 `1868d67630bca58d...`, 4 `NEEDED`, `0` `libvulkan.so` in `DT_NEEDED`, **`814/814` unit tests PASS**).
+- **Live `SM8850` Stock-Clock Prefill World Record (`V4_fitq_10g_ac.q4rm`, `engram_page4k_q4.q4e2`, `ram=9600`, `dmabuf_sync=on`, `mWakefulness=Awake`):**
+  - **`K=128` + Adreno 840 Vulkan 1.4 (`gpu=55%`):** **`P=2000 = 114.48 tok/s` (`17.47 s`, `54.20 tok/s/GHz` — #1 all-time smartphone world record, surpassing closed-source `omko-ai` `109.2 tok/s` and `+35.1%` over `v0.5.0-arm27b` `84.72 tok/s`!)** · **`P=512 = 81.39 tok/s`** (`83.09 tok/s` w/ `DFlash2`, `82.33 tok/s` @ `gpu=45%`) · `qsa` dropped **`2.97×`** (`7,481 → 2,522 ms`, `-4.96 s` via `BS-S2` 8T HMX QSA FlashAttention) · `shared` **`1.60×–2.15×`** faster (`680 ms`) · `K=128` `buf_fwht_rot` `0-Malloc` (`31.50 MiB <= 32 MiB` CDSP heap).
+  - **`K=128` Solo Hexagon `v81` NPU (`gpu=0%`):** **`P=2000 = 105.63 tok/s`** (`18.93 s`, `+58%` over `arm27b` solo `66.8 tok/s`, ZERO GPU!).
+  - **`DFlash2` (`draft-n=3`, `K=128 gpu=55%`):** **`P=512 = 83.09 tok/s`** · **`P=2000 = 111.90 tok/s`** · `AL=4.923` (`zero-miss 20.47 tok/s`), `0` GPU calls during decode.
+  - **Long-Context Dense & Sparse `BS-S2` Needle Retrieval:** `needle_1780` (`1,802` tok, `<=2048` dense, `95.5 tok/s` cold) & `needle_2600` (`2,753` tok, `>2048` sparse `4KVP`, `86.4 tok/s` cold) BOTH retrieved exact **`COBALT-FALCON-7492` (`Entry #409`)** on first try.
+- **Live `BS-S1` Whole-State `Q4PC` Prefix Cache + OpenAI `logprobs` + `Swift-Qwen4` Overlay + Zero-Dep RSI SDK:**
+  - **In-RAM `--serve` `Q4PC` LRU (`q4-npu-v66`):** Cold `549` tok `15,667 ms` TTFT → **Warm exact RAM hit (`547/549`):** **`220.4 ms` TTFT (`71.1×` faster; `0.6 ms` load + `11.4 ms` sync, `0`-byte exact diff)** · **Sticky L0 `system`-prompt hit on a brand-new user question (`527/555`) + SSE `"logprobs": true, "top_logprobs": 3`:** **`588.0 ms` TTFT (`26.6×` faster; `0.7 ms` load + `16.7 ms` sync)**.
+  - **`Swift-Qwen4` Runtime Overlay (`--dense-overlay swift_attn_overlay_v4.q4sc`, `1.04 GiB`, `+0 B` RAM):** Patches `130` dense attention/GDN matrices in place with shorter `<think>` chains and higher `DFlash2` acceptance (`89%→90%` math, `72%→75%` code).
+  - **Termux / Hermes On-Device Verifiable RSI SDK ([`tools/harmony_rsi.py`](tools/harmony_rsi.py)):** Zero-third-party-dependency Python 3.10+ client (`6/6` mock-SSE tests PASS) integrating sticky L0 `Q4PC`, `DeepConf` logprobs early-stop, and isolated local Python/C11 sandbox verification.
+  - **Next Milestone (`Harmony V5-A`, Rule #1 Sim Gate `STRONG GO` — [`probe/hmx_v5a_dense_sim/GATE_V5A_DENSE_REPORT.md`](probe/hmx_v5a_dense_sim/GATE_V5A_DENSE_REPORT.md)):** Verified on `hexagon-sim --mv81` & `--mv79` that native `FITQ-t4` (`Q3`, `4.0 bpw`) unpacks with `0` transpose ops directly into bit-exact HMX croton order (`cos=1.000000` under `50×` spikes, **`1.81×–2.15×`** faster dense prefill, **`1.77×–2.16×`** faster `K=4` decode, **`-376.4 MiB`** Tier-1 RAM reclaimed to upgrade `~3,200` routed experts!).
+
+### 1. Live `SM8850` Wave-8 Silicon Baseline (`arm25a_wave8_{v81,v79}.so`, Stock `2,112 MHz`, Zero Overclock)
 - **Active DSP Skeletons (`0` FastRPC IDL changes, `0` extra RAM, blueprint [`docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md`](docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md)):**
   - `dsp/build/arm25a_wave8_v81.so` (`915,744 B`, SHA-256 `f568cb3e569395b8...`, `e_flags = 0x81`, `0 DT_NEEDED`, **`195` HW loops / `0` spills / `0` calls / `banned_ieee = 0`**, `MAX_ALLOCFRAME = 3,744 B`, `PURE_HMX_AUDIT_6_OF_6 = PASS`, `test_golden_host fails = 0`, `hexagon-sim --mv81 fails = 0`).
   - `dsp/build/arm25a_wave8_v79.so` *(SM8750 Beta, `915,904 B`, SHA-256 `369d99ff1ffd531b...`, `e_flags = 0x79`, `0 DT_NEEDED`, `hexagon-sim --mv79 fails = 0`)*.
@@ -76,9 +93,9 @@ Every number in this repository is strictly measured on real hardware, offline I
 - **Real-Data `A100` `16×2048` (`18,809` scored tokens, `524K` active rows) 40-Layer Engram Ceiling:**
   - **`ENGRAM_PAGE4K_I8` (`engram_page4k_i8.q4e2`, `21.14 GB` — Max Intelligence):** **`0.0104` Macro KL / `0.0131` Pooled KL**, **`96.02%` Top-1**, `0.64%` rel L2 / `43.9 dB` SQNR, `4/11,573` HC flips.
   - **`ENGRAM_PAGE4K_Q4` (`engram_page4k_q4.q4e2`, `10.57 GB` empirical `Lloyd-4` — Compact / 2× Faster Download):** packed `10,570,530,816 B` (`payload_sha256 5e228f88...`, `gcc:PASS max_abs=0.0`), **`0.0151` Macro KL / `0.0192` Pooled KL**, **`95.49%` Top-1**, `9.32%` rel L2 / `20.6 dB` SQNR, `3/11,573` HC flips, `1.87×` denser `906,876`-row `64 MiB` CLOCK cache.
-- **Held / Honesty Notes:**
-  - Public Hugging Face weights upload (`MidhatN/Qwen4-35B-A3B-HexagonV81`) is **held** pending explicit maintainer sign-off.
-  - Overclocking / thermal-ceiling sweeps remain **held** until stock-clock normalized baselines are finalized.
+- **Honesty Notes:**
+  - Public Hugging Face weights (`MidhatN/Qwen4-35B-A3B-HexagonV81`) are **LIVE (Apache-2.0)** with full `model-index`, SHA-256 manifest, and 4 reproducible charts.
+  - Overclocking / thermal-ceiling sweeps remain intentionally **excluded** from leaderboard records — all Harmony headline numbers run strictly at stock `2,112 MHz` clocks.
 
 ---
 

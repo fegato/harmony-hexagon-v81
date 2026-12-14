@@ -53,8 +53,8 @@ extern "C" {
 #define Q4_IPC_RING_CAP          64u         /* Power of two */
 #define Q4_IPC_RING_MASK         (Q4_IPC_RING_CAP - 1u)
 #define Q4_MAX_MEM_REGIONS       32u         /* Multi-fd RPCMEM / DMA-BUF regions */
-#define Q4_MAX_BATCH_K           64u         /* Max tokens per FORWARD_TRUNK command */
-#define Q4_MAX_MISSES_PER_LAYER  256u        /* Covers up to all 256 experts in batch K=64 */
+#define Q4_MAX_BATCH_K           128u        /* Max tokens per FORWARD_TRUNK command (Wave-11A-2 K=128) */
+#define Q4_MAX_MISSES_PER_LAYER  256u        /* Covers up to all 256 experts in batch K<=128 */
 #define Q4_MISS_BITMAP_WORDS     4u          /* 4 * 64 = 256 bits */
 #define Q4_SLOT_INVALID          0xFFFFFFFFu
 #define Q4_SM8850_DSP_VA_LIMIT   (3758096384ULL) /* Verified SM8850 max simultaneous DSP VA: 3.50 GiB */
@@ -76,11 +76,13 @@ typedef enum q4_op_e {
     Q4_OP_RESET_STATE       = 4,  /* Zero GDN S/conv, QSA KV/idx, PLE hist, MTP/DF2 rings */
 
     /* Core inference */
-    Q4_OP_FORWARD_TRUNK     = 10, /* Run layers [0..39] (+ optional lm_head) for batch_k=1..64 */
+    Q4_OP_FORWARD_TRUNK     = 10, /* Run layers [0..39] (+ optional lm_head) for batch_k=1..128 */
     Q4_OP_COMMIT_STATE      = 11, /* Commit first n_keep tokens after non-mutating verify */
     Q4_OP_STATE_SAVE        = 12, /* Snapshot GDN + conv + PLE + seq_len to checkpoint slot */
     Q4_OP_STATE_RESTORE     = 13, /* Restore snapshot (exact 0-byte-diff rollback) */
     Q4_OP_LM_HEAD_ONLY      = 14, /* Compute logits from already-produced final hidden states */
+    Q4_OP_SYNC_STATE        = 15, /* BS-S1 Q4PC prefix cache: arg[0]=0 FLUSH DSP L2 -> host export;
+                                   * arg[0]=1 INVALIDATE DSP L2 & restore state counters from ring->state */
 
     /* Speculative decoding: Dec 7, 2026 MTP (blk.40) */
     Q4_OP_MTP_CATCHUP       = 20, /* Feed prompt/accepted hidden+embd tokens into blk.40 KV */

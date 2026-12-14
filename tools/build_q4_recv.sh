@@ -3,8 +3,8 @@
 # and optional native Linux host binary tools/q4_recv_linux.
 #
 # Usage (from WSL2):
-#   docker run --rm -v ./tools:/work \
-#     ghcr.io/snapdragon-toolchain/arm64-android:v0.8 bash ./build_q4_recv.sh android
+#   docker run --rm -v /mnt/d/AI/qwen4-rm11-npu/tools:/work \
+#     ghcr.io/snapdragon-toolchain/arm64-android:v0.8 bash /work/build_q4_recv.sh android
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

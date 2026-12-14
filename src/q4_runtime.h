@@ -1033,6 +1033,9 @@ uint32_t        q4_tier2_gpu_vk_max_chunks(void);
 uint32_t        q4_tier2_gpu_vk_shader_count(void);
 int             q4_tier2_gpu_vk_verify_embedded_spirv(uint32_t *out_total_bytes);
 int             q4_tier2_gpu_vk_audit_abi_sizes(void);
+int             q4_tier2_gpu_vk_audit_k128_arena(uint32_t *out_io_bytes,
+                                                 uint32_t *out_meta_bytes,
+                                                 uint32_t *out_hpm_bytes);
 const char     *q4_tier2_gpu_parse_slab_policy(const char *env_val);
 uint32_t        q4_tier2_gpu_parse_max_strip(const char *env_val);
 void            q4_tier2_gpu_hash128(const uint8_t *data, size_t n, uint64_t *out_lo, uint64_t *out_hi);
@@ -1192,7 +1195,8 @@ char          *q4_build_sibling_kv_spill_path(const char *model_path);
 
 typedef enum q4_pc_anchor_kind {
     Q4_PC_ANCHOR_EXACT     = 0,
-    Q4_PC_ANCHOR_PRE_THINK = 1  /* Interior anchor immediately before <think> */
+    Q4_PC_ANCHOR_PRE_THINK = 1, /* Interior anchor immediately before <think> */
+    Q4_PC_ANCHOR_SYSTEM    = 2  /* #643: L0 anchor right after >=64-tok system prompt block */
 } q4_pc_anchor_kind_t;
 
 typedef struct q4_prefix_state {
@@ -1231,9 +1235,33 @@ typedef struct q4_prefix_cache_stats {
     uint64_t pre_think_hits;
     uint64_t saves;
     uint64_t pre_think_saves;
+    /* #638: bounded in-RAM LRU tier (0 B overhead when ram_max_slots == 0) */
+    uint32_t ram_entries;
+    uint32_t ram_max_slots;
+    uint64_t ram_bytes;
+    uint64_t ram_hits;
+    uint64_t ram_evictions;
+    /* #643: L0 system-prompt boundary anchor telemetry */
+    uint64_t system_saves;
+    uint64_t system_hits;
 } q4_prefix_cache_stats_t;
 
+#define Q4_PREFIX_CACHE_MAX_RAM_SLOTS 4u
+#define Q4_PREFIX_RAM_MIN_TOTAL_MB    14500.0
+#define Q4_PREFIX_RAM_MIN_AVAIL_MB    640.0
+
+uint32_t q4_prefix_select_default_ram_slots(bool serve_mode,
+                                            bool explicit_set,
+                                            uint32_t requested_slots,
+                                            double mem_total_mb,
+                                            double mem_avail_mb);
+void     q4_prefix_cache_set_ram_slots(q4_prefix_cache_t *pc, uint32_t max_ram_slots);
+void     q4_prefix_cache_set_mem_guard_mb(q4_prefix_cache_t *pc, double min_avail_mb);
+uint32_t q4_prefix_cache_check_mem_pressure(q4_prefix_cache_t *pc, double mem_avail_mb);
+
 void q4_prefix_state_free(q4_prefix_state_t *st);
+
+const char *q4_pc_anchor_kind_to_str(uint8_t kind);
 
 /* Find interior pre-<think> anchor indices (positions where tokens[pos] == tok_think_open).
  * Returns count written to out_lens/out_kinds (strictly increasing, all in [1..n_tok]). */
@@ -1242,6 +1270,17 @@ uint32_t q4_prefix_collect_anchors(const int32_t *tokens, uint32_t n_tok,
                                    bool include_full_end,
                                    uint32_t *out_lens, uint8_t *out_kinds,
                                    uint32_t max_anchors);
+/* #643: Find exact system-prompt boundary right after n_system_blocks leading <|im_start|>
+ * turns (effort header + optional tools + leading system/developer messages). Returns index
+ * if >= min_sys_toks && < n_tok, else 0. */
+uint32_t q4_prefix_find_system_boundary(const int32_t *tokens, uint32_t n_tok,
+                                        int32_t tok_im_start,
+                                        uint32_t n_system_blocks,
+                                        uint32_t min_sys_toks);
+/* #643: Insert an anchor into a strictly increasing anchor list (deduplicating equal lengths). */
+uint32_t q4_prefix_insert_anchor(uint32_t *lens, uint8_t *kinds,
+                                 uint32_t cnt, uint32_t max_anchors,
+                                 uint32_t anchor_len, uint8_t anchor_kind);
 /* #432 (nefon PR #8): true if any token is <|image_pad|> (248056) or <|video_pad|> (248057) */
 bool     q4_prefix_tokens_have_visual_pad(const int32_t *tokens, uint32_t n_tokens);
 
@@ -1263,12 +1302,27 @@ void               q4_prefix_apply_moe_fp(const uint8_t base_fp_in[256],
                                           uint8_t moe_k_train,
                                           uint8_t moe_norm_cal,
                                           uint8_t out_sha256[32]);
+/* BS-A5: mix applied .q4sc dense overlay digest into base_fp_in[144..179] so Base vs Swift caches isolate */
+void               q4_prefix_mix_dense_overlay_fp(uint8_t base_fp_in[256],
+                                                  const uint8_t overlay_sha256[32]);
 void               q4_prefix_cache_close(q4_prefix_cache_t *pc);
 
 int  q4_prefix_cache_save(q4_prefix_cache_t *pc,
                           const int32_t *tokens, uint32_t n_tokens,
                           q4_pc_anchor_kind_t anchor_kind,
                           const q4_prefix_state_t *state);
+
+/* #643: Move-ownership save (transfers *state buffers into RAM LRU with 0 clone; always
+ * releases/zeros *state on return). */
+int  q4_prefix_cache_save_move(q4_prefix_cache_t *pc,
+                               const int32_t *tokens, uint32_t n_tokens,
+                               q4_pc_anchor_kind_t anchor_kind,
+                               q4_prefix_state_t *state);
+
+/* #643: Fast O(n) check whether exact prefix tokens[0..n_tokens-1] is already cached in
+ * RAM LRU or disk index (touches LRU timestamp on hit so callers skip redundant re-saves). */
+bool q4_prefix_cache_has_exact(q4_prefix_cache_t *pc,
+                               const int32_t *tokens, uint32_t n_tokens);
 
 /* Find longest exact token-matching prefix with matched_len <= max_match_len.
  * Returns 1 on hit (populates *out_state, *out_matched_len, *out_anchor_kind),
@@ -1280,6 +1334,24 @@ int  q4_prefix_cache_load_best(q4_prefix_cache_t *pc,
                                uint32_t *out_matched_len,
                                uint8_t *out_anchor_kind);
 
+/* #643: Zero-copy borrow visitor load_best: invokes visit_fn directly on the resident RAM
+ * slot without cloning (0 malloc, 0 intermediate 78 MiB memcpy, 0 C SHA-256 on RAM hits!).
+ * On disk hit, moves the loaded state into RAM LRU after visit_fn returns 0 (0 extra clone). */
+typedef int (*q4_prefix_visit_fn)(void *user,
+                                  const q4_prefix_state_t *state,
+                                  uint32_t matched_len,
+                                  uint8_t anchor_kind,
+                                  bool from_ram);
+
+int  q4_prefix_cache_load_best_cb(q4_prefix_cache_t *pc,
+                                  const int32_t *tokens, uint32_t n_tokens,
+                                  uint32_t max_match_len,
+                                  q4_prefix_visit_fn visit_fn,
+                                  void *visit_user,
+                                  uint32_t *out_matched_len,
+                                  uint8_t *out_anchor_kind,
+                                  bool *out_from_ram);
+
 void q4_prefix_cache_get_stats(const q4_prefix_cache_t *pc, q4_prefix_cache_stats_t *out);
 
 /* ============================================================================
@@ -1288,7 +1360,7 @@ void q4_prefix_cache_get_stats(const q4_prefix_cache_t *pc, q4_prefix_cache_stat
 typedef struct q4_engine q4_engine_t;
 
 #ifndef Q4_LIVE_MAX_BATCH_K
-#define Q4_LIVE_MAX_BATCH_K 64u
+#define Q4_LIVE_MAX_BATCH_K 128u
 #endif
 #ifndef Q4_DEFAULT_PREFILL_CHUNK
 #define Q4_DEFAULT_PREFILL_CHUNK 32u
@@ -1343,10 +1415,13 @@ typedef struct q4_engine_config {
     bool        layer_major_prefill;/* v3.7/arm13: layer-major whole-prompt prefill (1x cold expert UFS read) */
     uint32_t    idle_power_ms;    /* 0 = always active (default in bench); 15000 in --serve */
     const char *prefix_cache_dir; /* NULL = disabled; dir for whole-state .q4pc checkpoints */
+    uint32_t    prefix_cache_max_entries; /* 0 = default 32; Android Play APK caps to 8 */
+    uint32_t    prefix_cache_ram_slots;   /* #638: 0..4 in-RAM Q4PC LRU slots (def 0 CLI / 2 serve >=14.5GiB) */
+    bool        prefix_cache_ram_slots_explicit;
     uint32_t    prefetch_experts; /* 0..4 speculative cross-layer O_DIRECT prefetch (default 0) */
     /* Stage-4 (#134): watchdog-safe layer slicing, prefill chunk & FastRPC POLL QoS */
-    uint32_t    layer_slice;      /* 0 = auto (8 layers/cmd for K>=8 on DSP), else explicit [1..40] */
-    uint32_t    prefill_chunk;    /* 0 = auto (32), else explicit [1..32] */
+    uint32_t    layer_slice;      /* 0 = auto (8 layers/cmd for K>=8, 5 for K>=128 v79/cold-UFS), else [1..40] */
+    uint32_t    prefill_chunk;    /* 0 = auto (32), else explicit [1..128] */
     uint32_t    fastrpc_qos_mode; /* Q4_FASTRPC_QOS_* (default POLL=3, -40% RTT!) */
     uint32_t    fastrpc_qos_us;   /* poll latency us (default 1000, hard cap <= 5000, NG-HW-16!) */
     bool        diag_noplewait;   /* #150/#154: opt-in A/B diagnostic bypassing Engram UFS wait */
@@ -1361,6 +1436,8 @@ typedef struct q4_engine_config {
     bool        loop_mode_explicit;      /* true iff caller explicitly passed --loop-mode */
     float       loop_tau1;               /* 0.0f = use .q4lp header tau_p1 (2.536153f) */
     float       loop_tau2;               /* 0.0f = use .q4lp header tau_p2 (2.607781f) */
+    /* BS-A5: optional .q4sc runtime dense attention overlay (+0 B RAM, fail-closed!) */
+    const char *dense_overlay_path;      /* NULL = disabled */
     bool        verbose;
 } q4_engine_config_t;
 
@@ -1485,6 +1562,64 @@ int          q4_moe_resolve_routing(uint8_t req_top_k, uint8_t req_cal, bool cal
                                     uint8_t *out_r, uint8_t *out_k_train, uint8_t *out_cal);
 bool         q4_moe_ufs_guard_allows(uint8_t eff_top_k, uint64_t ram_expert_slots,
                                      uint64_t total_model_experts, bool allow_ufs_expand);
+/* BS-S4: 16 GB RAM (>= 14500 MiB) + full-RAM-fit guard for HARMONY_MOE_TOP_K > 8 */
+uint8_t      q4_parse_moe_top_k_env(const char *env_val, double mem_total_mb, bool full_ram_fit);
+/* Wave-11A-2: auto layer slice (5 on K>=128 v79/cold-UFS for <0.7s/slice watchdog safety, 8 on K>=8) */
+uint32_t     q4_select_auto_layer_slice(uint32_t n_tok, bool is_v79, bool cold_ufs);
+
+/* BS-A5: zero-RAM runtime .q4sc + .q4sc.json dense attention overlay (in-place slab stream) */
+typedef struct q4_dense_slab_view {
+    uint8_t *host_ptr;
+    uint64_t file_base_off;
+    size_t   size_bytes;
+    int32_t  dmabuf_fd;
+} q4_dense_slab_view_t;
+
+int          q4_dense_overlay_apply_slabs(const char *q4sc_path,
+                                          const q4_rm_header_t *hdr,
+                                          const q4_tensor_desc_t *tensors,
+                                          const q4_dense_slab_view_t *slabs,
+                                          uint32_t n_slabs,
+                                          bool no_dmabuf_sync,
+                                          uint8_t out_sha256[32],
+                                          uint32_t *out_applied_count,
+                                          bool verbose);
+
+/* BS-S1: live Hexagon Q4_OP_SYNC_STATE (15) prefix-cache export/import transport
+ * (shared by live DSP path in q4_engine_export/import_state and host loopback unit tests!) */
+typedef int (*q4_dsp_sync_submit_fn)(void *ctx, const q4_cmd_t *cmd,
+                                     q4_cpl_t *out_cpl, uint64_t timeout_ms);
+typedef struct q4_dsp_sync_env {
+    q4_ipc_ring_t        *ring;
+    q4_dsp_sync_submit_fn submit_fn;
+    void                 *submit_ctx;
+    uint8_t              *kv_slab_host;
+    uint64_t              kv_slab_dsp_va;
+    size_t                kv_slab_bytes;
+    int32_t               kv_slab_fd;
+    uint8_t              *state_slab_host;
+    uint64_t              state_slab_dsp_va;
+    size_t                state_slab_bytes;
+    int32_t               state_slab_fd;
+    uint8_t              *aux_scratch_host;
+    uint64_t              aux_scratch_dsp_va;
+    size_t                aux_scratch_bytes;
+    int32_t               aux_scratch_fd;
+    uint32_t              res_ctx_len;
+    bool                  kv_paged;
+    bool                  has_mtp_mapped;
+    bool                  has_df_mapped;
+    bool                  no_dmabuf_sync;
+    int32_t               last_token;
+    uint32_t              r_trunk_last_idx;
+} q4_dsp_sync_env_t;
+
+int          q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
+                                      q4_prefix_state_t *out_state);
+int          q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
+                                      const q4_prefix_state_t *state,
+                                      int32_t *out_last_token,
+                                      uint32_t *out_r_trunk_last_idx);
 
 q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg);
 void         q4_engine_close(q4_engine_t *eng);
@@ -1761,6 +1896,28 @@ bool         q4_engine_abort_requested(const q4_engine_t *eng);
 /* ============================================================================
  * 6. Speculative Decoding & Generation Loop (src/spec_decode.c)
  * ============================================================================ */
+/* #638: OpenAI-standard per-token logprobs & top_logprobs (0..5; 0% overhead when disabled) */
+#define Q4_MAX_TOP_LOGPROBS 5u
+
+typedef struct q4_top_logprob {
+    int32_t token_id;
+    float   logprob;
+} q4_top_logprob_t;
+
+typedef struct q4_tok_logprob {
+    int32_t          token_id;
+    float            logprob;
+    uint8_t          n_top;
+    q4_top_logprob_t top[Q4_MAX_TOP_LOGPROBS];
+} q4_tok_logprob_t;
+
+typedef void (*q4_logprob_cb_t)(void *user, const q4_tok_logprob_t *lp,
+                                int kind, const char *delta, size_t len);
+
+void q4_compute_tok_logprob(const float *logits, uint32_t vocab,
+                            int32_t chosen_id, uint8_t top_k,
+                            q4_tok_logprob_t *out);
+
 typedef struct q4_gen_params {
     q4_sample_params_t sample;
     q4_spec_mode_t     spec_mode;
@@ -1768,7 +1925,7 @@ typedef struct q4_gen_params {
     int32_t            max_tokens;    /* default 1024 */
     q4_think_effort_t  think_effort;
     int32_t            thinking_budget; /* 0 = unlimited; >0 forces </think> after N reasoning toks (B8) */
-    uint32_t           prefill_chunk;   /* 0 = engine default (32), else explicit [1..64] */
+    uint32_t           prefill_chunk;   /* 0 = engine default (32), else explicit [1..128] */
     uint32_t           mtp_window;      /* #150/#154: trailing prompt MTP catch-up cap (default 4096, 0=unlimited) */
     const char        *stop_strs[8];
     int                num_stop_strs;
@@ -1793,6 +1950,13 @@ typedef struct q4_gen_params {
     /* Wave-6: optional per-request Q4LP loop mode override */
     q4_loop_mode_t       loop_mode;
     bool                 loop_mode_set;
+    /* #638: OpenAI-standard logprobs=true & top_logprobs=0..5 (0% overhead when false!) */
+    bool                 want_logprobs;
+    uint8_t              top_logprobs;
+    q4_logprob_cb_t      logprob_cb;
+    void                *logprob_cb_user;
+    /* #643: Optional L0 system-prompt boundary token index (0 = none; >=64 saves SYSTEM anchor) */
+    uint32_t             system_anchor_pos;
 } q4_gen_params_t;
 
 void q4_gen_params_default(q4_gen_params_t *p);
@@ -2047,6 +2211,8 @@ typedef struct q4_http_chat_controls {
     uint32_t          vision_max_pixels;
     bool              stream;
     bool              sam_skip_df2;
+    bool              logprobs;
+    uint8_t           top_logprobs;
     bool              parse_error;
 } q4_http_chat_controls_t;
 

@@ -805,3 +805,47 @@ All runs at **stock Hexagon v81 clock `2.112 GHz`** (`--ram-budget-mb 7168`, `dm
 | **`--spec dflash2`: `gdn` / `hmx`** | `15,394.6` / `10,065.4 ms` | **`11,289.2` / `7,327.8 ms`** | **`1.36×` `gdn` / `1.37×` `hmx`** | Same zero-serialization 8T GDN win |
 | **`--spec dflash2`: `P=2000` Prefill (`read`)** | `46.51 tok/s` | **`53.23 tok/s`** | **`+14.4%` (`−5.43 s`)** | `25.20 tok/s/GHz` @ stock `2,112 MHz` |
 | **`--spec dflash2`: `38-tok` Smoke Zero-Miss Decode** | `14.3 tok/s` | **`17.1 tok/s`** | **`+19.6%`** | `8.10 tok/s/GHz` |
+
+
+---
+
+## 20. Wave-11B (`v0.6.0-arm29a`) Live `SM8850` World Record & Full V1.1 Acceptance Suite (`2026-12-14`)
+
+### 20.1 Audited V1.1 Release Binary Registry (`v0.6.0-arm29a`)
+
+| Artifact | Target | Bytes | ELF / ABI Gates | SHA-256 |
+|---|---|---:|---|---|
+| `arm29a_wave11b_v81.so` | Hexagon `v81` (`SM8850`) | `1,013,696` | `e_flags=0x81`, `0 DT_NEEDED`, `0` inner spills/calls, `qsa=448 B`, `MAX_ALLOCFRAME=3,648 B`, `PURE_HMX 6/6 + BS_S2 2/2 PASS` | `b61d929f30344e988ccd7fd7beccecf71c14578677ad7a48bc48388a6397aaea` |
+| `arm29a_wave11b_v79.so` | Hexagon `v79` (`SM8750` Beta) | `1,001,472` | `e_flags=0x79`, `0 DT_NEEDED`, `hexagon-sim --mv79 fails=0`, `PURE_HMX 6/6 + BS_S2 2/2 PASS` | `3844049ad18314a44c021f19cbf30d75d69968095ac9c20f6c96aa5798427816` |
+| `libharmony_engine.so` | Android 16 ARM64 Play JNI | `1,165,744` | 4× `LOAD 0x4000` (16 KB), 5 public NDK `NEEDED`, `JNI_EXPORT_COUNT=8`, default `K=128, gpu=55%` | `fe6fc9147cd8a351a04ba2d9e64cb122863661d9a0c40f1951c239b80c1b2506` |
+| `q4-npu` | Android / Termux ARM64 CLI | `1,178,624` | 4 `NEEDED` (`0` `libvulkan.so`), `814/814` host unit tests PASS, `0` warnings | `1868d67630bca58dcc7b73e44b55e1e64b80ea4d93654aa901661ca55ddc9635` |
+
+### 20.2 Live `SM8850` Stock-Clock (`2,112 MHz`) Prefill & Decode World Record (`V4_fitq_10g_ac.q4rm` + `engram_page4k_q4.q4e2`, `ram=9600`, `dmabuf_sync=on`, `mWakefulness=Awake`, `0` Scalar Fallbacks)
+
+| Configuration (`arm29a_wave11b` + `q4-npu-v66`) | `P=512` Prefill | `P=2000` Prefill | `dsp_prof total` | `qsa` (`BS-S2`) | `gdn` | `shared` | `hmx` | `moe_hit + wait` | Decode (`write` / `zm`, `AL`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| *Prior `v0.5.0-arm27b` (`K=64`, `gpu=55%`, cool)* | *`77.61` (`80.80`)* | *`83.97` (`84.72`)* | *`37,006.5 ms`* | *`7,481.3 ms`* | *`7,579.4 ms`* | *`1,090.5 ms`* | *`4,865.2 ms`* | *`8,437.7 ms`* | *`17.66` / `20.82` (`MTP`)* |
+| `K=128`, `gpu=0%` (Solo Hexagon `v81` NPU) | `77.37 tok/s` | **`105.63 tok/s`** (`18.93 s`) | `32,651.4 ms` | `2,521.5 ms` | `7,841.4 ms` | `682.3 ms` | `4,287.0 ms` | `9,538.8 ms` | `16.70` / `18.64` (`MTP 2.56`) |
+| `K=64`, `gpu=55%` (Co-Exec Vulkan 1.4) | `81.77 tok/s` | **`106.09 tok/s`** (`18.85 s`) | `31,757.8 ms` | `2,605.4 ms` | `7,727.4 ms` | `777.9 ms` | `5,040.0 ms` | `8,148.6 ms` | `17.90` / `19.39` (`MTP 2.56`) |
+| `K=128`, `gpu=45%` (Co-Exec Vulkan 1.4) | `82.33 tok/s` | **`112.53 tok/s`** (`17.77 s`) | `30,883.3 ms` | `2,513.6 ms` | `7,784.0 ms` | `676.7 ms` | `4,304.4 ms` | `7,386.0 ms` | `17.25` / **`20.96`** (`MTP 2.67`) |
+| **`K=128`, `gpu=55%` (Co-Exec Vulkan 1.4 — #1 Record)** | **`81.39 tok/s`** | **`114.48 tok/s`** (**`17.47 s`**) | **`30,572.5 ms`** | **`2,522.2 ms` (`2.97×`)** | `7,825.5 ms` | **`680.2 ms` (`1.60×`)** | **`4,306.6 ms`** | **`7,375.4 ms`** | `17.42` / `18.97` (`MTP 2.67, 88.9%`) |
+| **`K=128`, `gpu=55%` + `DFlash2` (`draft-n=3`)** | **`83.09 tok/s`** | **`111.90 tok/s`** (`17.87 s`) | `30,712.9 ms` | `2,622.1 ms` | `7,908.6 ms` | `685.4 ms` | `4,284.0 ms` | `7,632.6 ms` | `17.93` / `20.47` (`DF2 AL=4.92`, `0` GPU decode calls) |
+
+### 20.3 Live Functional, Prefix-Cache, Overlay, and Rule #1 Hardware Gates
+
+- **Controlled Logit Parity (`gpu=0%` vs `gpu=55%` & `BS-S2` vs HVX QSA):**
+  - `arm29a gpu=0%` vs `arm29a gpu=55%`: **`cos = 1.00000000`, `max_abs = 0.0000e+00`** at both `K=64` and `K=128` (Vulkan GPU peel bit-exact!).
+  - `arm29a` `BS-S2` HMX QSA vs `arm27b`/`arm28a` HVX QSA (`248,320` logits after 40 MoE layers): `KL = 0.0109` (`K=64`), `KL = 0.0220` (`K=128`, `5/5` exact top-5 match).
+- **Long-Context Dense & Sparse `BS-S2` Needle-in-a-Haystack:**
+  - `needle_1780` (`1,802` tok, dense `<=2048`, `95.5 tok/s` cold): exact **`COBALT-FALCON-7492`** + `sam-skip-df2` (`2` skips).
+  - `needle_2600` (`2,753` tok, sparse `4KVP` `>2048`, `86.4 tok/s` cold): exact **`Entry #409: COBALT-FALCON-7492`** + `sam-skip-df2` (`2` skips).
+- **Live `--serve` In-RAM `Q4PC` Prefix Cache + Sticky L0 System Anchor + OpenAI `logprobs` (`q4-npu-v66`, `ram=9200`):**
+  - `T1_COLD` (`549` tok): `ttft = 15,667.0 ms`
+  - `T2_RAM_EXACT` (`547/549` matched): **`load_ms = 0.6 ms` + `sync_ms = 11.4 ms`**, **`ttft = 220.4 ms` (`71.1×` faster)**, **`exact = True`** (`0`-byte diff).
+  - `T3_L0_SYS_NEW_USER` (`527/555` sticky L0 `system` hit + `"logprobs": true, "top_logprobs": 3`): **`load_ms = 0.7 ms` + `sync_ms = 16.7 ms`**, **`ttft = 588.0 ms` (`26.6×` faster)**, `20/20` SSE logprobs emitted, `MemAvail = 1,416.0 MB`.
+- **Runtime `Swift-Qwen4` Overlay (`swift_attn_overlay_v4.q4sc`, `1,088,552,960 B`, `+0 B` RAM):** `130/130` tensors applied in-place, `DFlash2 AL=3.00`, `21.0 tok/s` zm, `0` GPU decode calls, shorter `<think>` chains.
+- **Rule #1 Pre-Implementation Hardware Gates Completed (`2026-12-14`):**
+  - `BS-S2` (`probe/hmx_bs_s2_s3_sim/GATE_BS_S2_S3_REPORT.md`): **`STRONG GO` (`8.16×` `v81` / `8.20×` `v79`, `cos=0.999998`)** → shipped in `arm29a_wave11b`.
+  - `BS-S3` (`G=64` `W8A8` dense): **`NO-GO` (`0.87×–0.89×`)** → rejected.
+  - `BS-S5` (`probe/build/vk-df2-gate`, Adreno 840 Vulkan `DFlash2` `K=4`): **`NO-GO` (`6.032 ms` vs `<= 3.3 ms` gate)**; `BS-A3` `VK_QCOM_cooperative_matrix_conversion` = `spec=0`.
+  - **`Harmony V5-A` Native `FITQ-t4` Dense + Full-`K` Chained Deep-HMX (`probe/hmx_v5a_dense_sim/GATE_V5A_DENSE_REPORT.md`):** **`STRONG GO` (`v81` & `v79`)** — `0`-transpose bit-exact croton unpack (`0 / 2,097,152` mismatches), **`cos = 1.000000`** under `50×` spikes, **`1.81×–2.15×`** faster dense prefill, **`1.41×–1.56×`** `K=1` decode, **`1.77×–2.16×`** `K=4` decode, **`-376.4 MiB`** Tier-1 RAM reclaimed.

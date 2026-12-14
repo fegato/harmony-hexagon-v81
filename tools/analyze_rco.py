@@ -41,7 +41,7 @@ HF_SIZES = {
     "IQ3_S":   (16613949728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
 }
 
-META_DIR = r"models\meta"
+META_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "meta")
 SHAPES_PATH = os.path.join(META_DIR, "qwen4_shapes.json")
 
 
