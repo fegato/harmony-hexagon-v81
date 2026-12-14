@@ -38,6 +38,8 @@ void q4_gen_params_default(q4_gen_params_t *p) {
     p->draft_temp_scale_set = false;
     p->draft_reach_min      = 0.0f;    /* #364: 0.0 = bit-exact unchanged; >0 truncates low-reach DFlash2 tails */
     p->spec_schedule        = Q4_SPEC_SCHED_OFF; /* #407: default off until live A/B promotes dspark */
+    p->draft_adaptive       = false;   /* Wave-14C-1 (v0.9.0): opt-in EMA-adaptive K in {4, 6, 8} DFlash2 */
+    p->draft_tree           = false;   /* Wave-14C-2: opt-in 1-2 fork K=8 spine tree (auto-gated on DSP cap) */
 }
 
 const char *q4_spec_schedule_to_str(q4_spec_schedule_t s) {
@@ -1091,6 +1093,206 @@ void q4_spec_auto_choose_cost(const q4_hw_info_t *hw,
     *out_draft_n = 0u;
 }
 
+void q4_df2_adapt_k_init(q4_df2_adapt_k_t *c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    /* Unbiased Ratio-of-EMAs prior (alpha=0.25): ema_trials=3.0, ema_acc=2.16 -> p_hat=0.72
+     * (< 0.86 -> starts safely at K=4 / draft_n=3, zero OpenChat/CodeGen regression!). */
+    c->ema_trials = 3.0;
+    c->ema_acc    = Q4_DF2_ADAPT_INIT_P_HAT * c->ema_trials;
+    c->p_hat      = Q4_DF2_ADAPT_INIT_P_HAT;
+}
+
+uint32_t q4_df2_adapt_k_choose_draft_n(const q4_df2_adapt_k_t *c,
+                                       uint32_t max_rem_tokens,
+                                       uint32_t max_ctx_rem,
+                                       uint32_t df_ctx_rem) {
+    if (!c) return 0u;
+    if (max_rem_tokens <= 1u || max_ctx_rem <= 1u || df_ctx_rem <= 1u) return 0u;
+    uint32_t dn = 3u; /* K = 4 */
+    if (c->p_hat >= Q4_DF2_ADAPT_THRESH_K8)      dn = 7u; /* K = 8 */
+    else if (c->p_hat >= Q4_DF2_ADAPT_THRESH_K6) dn = 5u; /* K = 6 */
+
+    if (dn > max_rem_tokens - 1u) dn = max_rem_tokens - 1u;
+    if (dn > max_ctx_rem - 1u)    dn = max_ctx_rem - 1u;
+    if (dn > df_ctx_rem - 1u)     dn = df_ctx_rem - 1u;
+    if (dn > Q4_MAX_DRAFT_K - 1u) dn = Q4_MAX_DRAFT_K - 1u;
+    return dn;
+}
+
+void q4_df2_adapt_k_record(q4_df2_adapt_k_t *c, uint32_t actual_dn, uint32_t accepted) {
+    if (!c || actual_dn == 0u) return;
+    if (accepted > actual_dn) accepted = actual_dn;
+    if (actual_dn >= 6u)      c->k8_cycles++;
+    else if (actual_dn >= 4u) c->k6_cycles++;
+    else                      c->k4_cycles++;
+
+    /* Unbiased truncated-geometric Bernoulli trial count:
+     * E[accepted] / E[n_trials] == p1 exactly for all actual_dn in [1..7] & p1 in [0,1]. */
+    const uint32_t n_trials = (accepted < actual_dn) ? (accepted + 1u) : actual_dn;
+    c->ema_acc    = (1.0 - Q4_DF2_ADAPT_ALPHA) * c->ema_acc    + Q4_DF2_ADAPT_ALPHA * (double)accepted;
+    c->ema_trials = (1.0 - Q4_DF2_ADAPT_ALPHA) * c->ema_trials + Q4_DF2_ADAPT_ALPHA * (double)n_trials;
+    double p = (c->ema_trials > 1e-9) ? (c->ema_acc / c->ema_trials) : Q4_DF2_ADAPT_INIT_P_HAT;
+    if (!isfinite(p)) p = Q4_DF2_ADAPT_INIT_P_HAT;
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    c->p_hat = p;
+}
+
+/* ============================================================================
+ * Wave-14C-2: Confidence-Adaptive 1-2 Fork K=8 Spine Tree (Strict DFS Pre-Order)
+ * ============================================================================ */
+bool q4_tree_validate(const q4_spec_tree_t *tree) {
+    if (!tree || tree->k_nodes == 0u || tree->k_nodes > Q4_TREE_MAX_NODES) return false;
+    if (tree->parent_idx[0] != 0xFFu || tree->depth[0] != 0u) return false;
+
+    uint8_t out_deg[Q4_TREE_MAX_NODES];
+    memset(out_deg, 0, sizeof(out_deg));
+    for (uint32_t t = 1u; t < tree->k_nodes; t++) {
+        uint8_t p = tree->parent_idx[t];
+        if (p >= t) return false;
+        if (tree->depth[t] != (uint8_t)(tree->depth[p] + 1u)) return false;
+        out_deg[p]++;
+    }
+
+    uint32_t forks = 0u;
+    for (uint32_t t = 0u; t < tree->k_nodes; t++) {
+        if (out_deg[t] >= 2u) forks++;
+    }
+    if (forks > Q4_TREE_MAX_FORKS || forks != tree->n_forks) return false;
+
+    /* Exact DSP Section 3.3 LIFO fork-stack simulation: guarantees contiguous child
+     * subtrees and stack depth <= 2 (strict DFS pre-order with zero non-DFS backtrack). */
+    uint8_t fork_node[Q4_TREE_MAX_FORKS];
+    uint8_t fork_rem[Q4_TREE_MAX_FORKS];
+    int sp = 0;
+    for (uint32_t t = 0u; t < tree->k_nodes; t++) {
+        if (t > 0u && tree->parent_idx[t] != (uint8_t)(t - 1u)) {
+            if (sp <= 0 || fork_node[sp - 1] != tree->parent_idx[t]) return false;
+            if (--fork_rem[sp - 1] == 0u) sp--;
+        }
+        if (out_deg[t] >= 2u) {
+            if (sp >= (int)Q4_TREE_MAX_FORKS) return false;
+            fork_node[sp] = (uint8_t)t;
+            fork_rem[sp]  = (uint8_t)(out_deg[t] - 1u);
+            sp++;
+        }
+    }
+    return (sp == 0);
+}
+
+int q4_tree_build_spine_k8(uint32_t anchor_tok,
+                           const uint32_t tok1[7],
+                           const uint32_t tok2[7],
+                           const float p1[7],
+                           const float p2[7],
+                           uint32_t max_nodes,
+                           q4_spec_tree_t *out) {
+    if (!out || max_nodes == 0u) return -1;
+    if (max_nodes > Q4_TREE_MAX_NODES) max_nodes = Q4_TREE_MAX_NODES;
+    if (max_nodes > 1u && (!tok1 || !tok2 || !p1 || !p2)) return -1;
+
+    memset(out, 0, sizeof(*out));
+    for (uint32_t i = 0u; i < Q4_TREE_MAX_NODES; i++) {
+        out->slot_idx[i] = 0xFFu;
+    }
+
+    bool fork_at[7];
+    memset(fork_at, 0, sizeof(fork_at));
+    uint32_t used      = 1u; /* root 0 = anchor_tok */
+    uint32_t spine_len = 0u;
+    uint32_t n_forks   = 0u;
+
+    for (uint32_t d = 0u; d < 7u && used < max_nodes; d++) {
+        spine_len = d + 1u;
+        used++;
+        if (n_forks < Q4_TREE_MAX_FORKS && used < max_nodes &&
+            isfinite(p1[d]) && isfinite(p2[d]) &&
+            p1[d] < Q4_TREE_FORK_P1_MAX && p2[d] >= Q4_TREE_FORK_P2_MIN &&
+            tok2[d] != tok1[d]) {
+            fork_at[d] = true;
+            n_forks++;
+            used++;
+        }
+    }
+
+    /* Emit primary spine in strict DFS pre-order: 0 -> 1 -> ... -> spine_len */
+    out->tokens[0]        = (int32_t)anchor_tok;
+    out->parent_idx[0]    = 0xFFu;
+    out->depth[0]         = 0u;
+    out->is_fork_child[0] = 0u;
+    out->slot_idx[0]      = 0xFFu;
+
+    uint32_t idx = 1u;
+    for (uint32_t d = 0u; d < spine_len; d++) {
+        out->tokens[idx]        = (int32_t)tok1[d];
+        out->parent_idx[idx]    = (uint8_t)d;
+        out->depth[idx]         = (uint8_t)(d + 1u);
+        out->is_fork_child[idx] = 0u;
+        out->slot_idx[idx]      = (uint8_t)d;
+        idx++;
+    }
+
+    /* Unwind deepest fork first -> guarantees strict LIFO DFS pre-order (stack depth <= 2) */
+    for (int d = (int)spine_len - 1; d >= 0; d--) {
+        if (!fork_at[d]) continue;
+        out->tokens[idx]        = (int32_t)tok2[d];
+        out->parent_idx[idx]    = (uint8_t)d;
+        out->depth[idx]         = (uint8_t)(d + 1);
+        out->is_fork_child[idx] = 1u;
+        out->slot_idx[idx]      = (uint8_t)d;
+        idx++;
+    }
+
+    out->k_nodes = idx;
+    out->n_forks = n_forks;
+    return q4_tree_validate(out) ? 0 : -1;
+}
+
+int q4_tree_extract_winning_path(const q4_spec_tree_t *tree,
+                                 const int32_t *target_argmax,
+                                 uint32_t max_draft_accept,
+                                 q4_tree_is_stop_fn is_stop_fn,
+                                 void *is_stop_user,
+                                 q4_tree_win_path_t *out) {
+    if (!tree || !target_argmax || !out || !q4_tree_validate(tree)) return -1;
+    memset(out, 0, sizeof(*out));
+    out->win_path[0] = 0u;
+    out->n_keep      = 1u;
+    out->n_accepted  = 0u;
+
+    uint32_t curr = 0u;
+    while (out->n_accepted < max_draft_accept) {
+        const int32_t pred = target_argmax[curr];
+        uint32_t matched = Q4_TREE_MAX_NODES;
+        for (uint32_t c = curr + 1u; c < tree->k_nodes; c++) {
+            if (tree->parent_idx[c] == (uint8_t)curr && tree->tokens[c] == pred) {
+                matched = c;
+                break;
+            }
+        }
+        if (matched >= tree->k_nodes) {
+            out->next_tok = pred;
+            return 0;
+        }
+        out->win_path[out->n_keep++]          = (uint8_t)matched;
+        out->accepted_toks[out->n_accepted++] = tree->tokens[matched];
+        if (tree->is_fork_child[matched]) out->took_fork = true;
+        if (is_stop_fn && is_stop_fn(is_stop_user, tree->tokens[matched])) {
+            out->hit_eos  = true;
+            out->next_tok = tree->tokens[matched];
+            return 0;
+        }
+        curr = matched;
+    }
+    out->next_tok = target_argmax[curr];
+    return 0;
+}
+
+static bool tree_tok_is_stop_cb(void *user, int32_t token_id) {
+    return q4_tok_is_stop((const q4_tokenizer_t *)user, token_id);
+}
+
 static void populate_timings(q4_engine_t *eng,
                              q4_turn_timings_t *tm,
                              uint32_t n_prompt,
@@ -1184,6 +1386,14 @@ static void populate_timings(q4_engine_t *eng,
         tm->loop_p1_pct       = (l_toks > 0ULL) ? (100.0 * (double)l_p1 / (double)l_toks) : 0.0;
     }
 
+    {
+        q4_two_pass_stats_t tps;
+        q4_engine_get_two_pass_stats(eng, &tps);
+        tm->two_pass_super_chunks = tps.two_pass_super_chunks;
+        tm->two_pass_dma_buf_mib  = tps.two_pass_dma_buf_mib;
+        tm->moe_avg_m_per_expert  = tps.moe_avg_m_per_expert;
+    }
+
     if (read_sys) {
         q4_sys_info_t si;
         q4_read_sys_info(&si);
@@ -1236,6 +1446,39 @@ static int pc_import_visit_cb(void *user,
                 matched_len);
     }
     return 0;
+}
+
+/* #743: Select DFlash2 draft_n (1..7) honoring --draft-tree / --draft-adaptive precedence over
+ * legacy --draft-n 3 (fixed K=4 default from older command templates). Explicit --draft-n > 0
+ * with != 3 still acts as an upper ceiling under --draft-adaptive / --draft-tree, and as exact
+ * draft_n when neither is active. */
+uint32_t q4_spec_choose_df2_draft_n(const q4_gen_params_t *gp,
+                                    bool tree_cap_ok,
+                                    const q4_df2_adapt_k_t *df2_adapt,
+                                    uint32_t rem_toks,
+                                    uint32_t ctx_rem,
+                                    double ema_acc,
+                                    double cur_hit_pct,
+                                    uint32_t default_dn) {
+    if (!gp) return default_dn;
+    uint32_t dn = default_dn;
+    if (tree_cap_ok) {
+        dn = 7u;
+        if (gp->draft_n > 0 && gp->draft_n != 3 && (uint32_t)gp->draft_n < dn) {
+            dn = (uint32_t)gp->draft_n;
+        }
+    } else if (gp->draft_adaptive) {
+        dn = q4_df2_adapt_k_choose_draft_n(df2_adapt, rem_toks, ctx_rem, Q4_DF_RING_SIZE);
+        if (gp->draft_n > 0 && gp->draft_n != 3 && (uint32_t)gp->draft_n < dn) {
+            dn = (uint32_t)gp->draft_n;
+        }
+    } else if (gp->draft_n > 0) {
+        dn = (uint32_t)gp->draft_n;
+    } else if (gp->hybrid_spec) {
+        dn = q4_hybridspec_choose_m(ema_acc, cur_hit_pct, 7u);
+    }
+    if (dn > 7u) dn = 7u;
+    return dn;
 }
 
 q4_finish_reason_t q4_generate(q4_engine_t *eng,
@@ -1330,8 +1573,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_turn_timings_t tm;
     memset(&tm, 0, sizeof(tm));
 
-    /* ---- Phase 1: Chunked Prefill (chunk = 64 for HMX tile efficiency & fast abort) ---- */
+    /* ---- Phase 1: Chunked / Layer-Major / Two-Pass Prefill ---- */
     q4_engine_reset_kv(eng);
+    q4_engine_reset_two_pass_turn_stats(eng);
 
     /* #260: transient multimodal vision context (0 bytes / untouched on text-only turns!) */
     const float **vis_rows = NULL;
@@ -1368,6 +1612,24 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     memset(&scost, 0, sizeof(scost));
     q4_spec_hybrid_hyst_t hybrid_hyst;
     q4_spec_hybrid_hyst_init(&hybrid_hyst);
+    q4_df2_adapt_k_t df2_adapt;
+    q4_df2_adapt_k_init(&df2_adapt);
+    const bool tree_cap_ok = (gp.draft_tree && greedy && !gp.want_logprobs &&
+                              q4_engine_supports_tree_verify(eng));
+    if (q4_engine_is_verbose(eng) && gp.draft_n > 0 && (tree_cap_ok || gp.draft_adaptive) &&
+        (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO)) {
+        if (gp.draft_n == 3) {
+            fprintf(stderr,
+                    "[q4-npu] %s active: ignoring legacy --draft-n 3 default (allowing K up to 8)\n",
+                    tree_cap_ok ? "--draft-tree" : "--draft-adaptive");
+        } else if (gp.draft_n < 7) {
+            fprintf(stderr,
+                    "[q4-npu] %s active: capping max draft_n=%d (K<=%d)\n",
+                    tree_cap_ok ? "--draft-tree" : "--draft-adaptive",
+                    gp.draft_n, gp.draft_n + 1);
+        }
+    }
+    uint64_t tree_cycles = 0ULL, tree_fork_hits = 0ULL, tree_forks_sum = 0ULL;
     const bool k1_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, 1u);
     bool prefill_got_inline_tok = false;
     int32_t prefill_inline_tok = 0;
@@ -1451,7 +1713,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                      (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO);
         bool lm_mtp = may_spec && hw->has_mtp &&
                       (gp.spec_mode == Q4_SPEC_MTP || gp.spec_mode == Q4_SPEC_AUTO);
-        if (!has_visual_prompt && !pc && !lm_df && n_prompt > pos + CHUNK && q4_engine_supports_layer_major(eng)) {
+        if (!has_visual_prompt && !pc && n_prompt > pos && q4_engine_supports_two_pass(eng)) {
+            q4_engine_ple_prefetch_clear(eng);
+            int tprc = q4_engine_prefill_two_pass_ex(eng, prompt_ids + pos, n_prompt - pos, pos,
+                                                     hist, mtp_start, lm_mtp, lm_df, target_logits);
+            if (tprc != 0) {
+                prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
+                td0 = q4_now_ns();
+                reason = Q4_FINISH_ERROR;
+                goto cleanup;
+            }
+            pos = n_prompt;
+        } else if (!has_visual_prompt && !pc && !lm_df && n_prompt > pos + CHUNK && q4_engine_supports_layer_major(eng)) {
             uint32_t rem = n_prompt - pos;
             uint32_t max_nc = (rem + CHUNK - 1u) / CHUNK + 2u;
             uint32_t *clens = (uint32_t *)malloc(max_nc * sizeof(uint32_t));
@@ -1606,6 +1879,23 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
     /* Helper macro to emit one verified token and check EOS / stop / abort / max_tokens */
     bool finished = false;
+    /* Wave-15A-2 & 14C-2: Carry-over prefetched DFlash2 top-1/top-2 draft from fused OP=19 */
+    bool     pf_df2_valid    = false;
+    bool     pf_df2_has_top2 = false;
+    int32_t  pf_df2_anchor   = 0;
+    uint32_t pf_df2_pos      = 0u;
+    uint32_t pf_df2_n        = 0u;
+    double   pf_df2_draft_ms = 0.0;
+    int32_t  pf_df2_toks[Q4_MAX_DRAFT_K];
+    int32_t  pf_df2_toks2[Q4_MAX_DRAFT_K];
+    float    pf_df2_probs[Q4_MAX_DRAFT_K];
+    float    pf_df2_probs2[Q4_MAX_DRAFT_K];
+    memset(pf_df2_toks, 0, sizeof(pf_df2_toks));
+    memset(pf_df2_toks2, 0, sizeof(pf_df2_toks2));
+    for (uint32_t i = 0u; i < Q4_MAX_DRAFT_K; i++) {
+        pf_df2_probs[i]  = 1.0f;
+        pf_df2_probs2[i] = 0.0f;
+    }
     uint32_t ngram_consec_rej = 0u;
     uint32_t ngram_cooldown = 0u;
     uint32_t think_toks = 0u;
@@ -1646,6 +1936,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         bool _sys_tick = (n_gen == 1 || (n_gen & 7u) == 0); \
         populate_timings(eng, &tm, n_prompt, prompt_s, n_gen, _gs, prefill_miss_wait_ns, cur_mode, \
                          spec_steps, spec_proposed, spec_accepted, _sys_tick); \
+        tm.adaptive_k4_cycles = df2_adapt.k4_cycles; \
+        tm.adaptive_k6_cycles = df2_adapt.k6_cycles; \
+        tm.adaptive_k8_cycles = df2_adapt.k8_cycles; \
+        tm.ema_p_hat          = gp.draft_adaptive ? df2_adapt.p_hat : 0.0; \
+        tm.tree_cycles        = tree_cycles; \
+        tm.tree_fork_hits     = tree_fork_hits; \
+        tm.tree_mean_forks    = (tree_cycles > 0ULL) ? ((double)tree_forks_sum / (double)tree_cycles) : 0.0; \
         q4_engine_update_live_timings(eng, &tm, true); \
         if (gp.want_logprobs && gp.logprob_cb && _lrow != NULL) { \
             q4_tok_logprob_t _lp; \
@@ -1694,10 +1991,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (dn > Q4_MAX_DRAFT_K - 1u) dn = Q4_MAX_DRAFT_K - 1u;
         } else if (gp.spec_mode == Q4_SPEC_DFLASH2 && hw->has_dflash2) {
             cur_mode = Q4_SPEC_DFLASH2;
-            if (gp.draft_n > 0) dn = (uint32_t)gp.draft_n;
-            else if (gp.hybrid_spec) dn = q4_hybridspec_choose_m(ema_acc, cur_hit_pct, 7u);
-            else dn = 3u; /* Wave-9 A3: default K=4 (draft_n=3) matches 4-tok HMX tile on MoE */
-            if (dn > 7u) dn = 7u;
+            uint32_t max_ctx = q4_engine_max_context(eng);
+            uint32_t ctx_rem = (max_ctx > pos) ? (max_ctx - pos) : 0u;
+            dn = q4_spec_choose_df2_draft_n(&gp, tree_cap_ok, &df2_adapt, rem, ctx_rem,
+                                            ema_acc, cur_hit_pct, 3u);
         } else if (gp.spec_mode == Q4_SPEC_NGRAM) {
             cur_mode = Q4_SPEC_NGRAM;
             if (greedy) {
@@ -1712,13 +2009,23 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 cur_mode = Q4_SPEC_OFF; dn = 0u;
             } else {
                 q4_spec_auto_choose_cost(hw, cur_hit_pct, ema_acc, &scost, gp.hybrid_spec, &cur_mode, &dn);
-                if (gp.draft_n > 0 && cur_mode != Q4_SPEC_OFF) {
+                if (gp.draft_n > 0 && cur_mode != Q4_SPEC_OFF &&
+                    !(cur_mode == Q4_SPEC_DFLASH2 && (tree_cap_ok || gp.draft_adaptive))) {
                     dn = (uint32_t)gp.draft_n;
                     uint32_t cap_m = (cur_mode == Q4_SPEC_DFLASH2) ? 7u : (Q4_MAX_DRAFT_K - 1u);
                     if (dn > cap_m) dn = cap_m;
                 } else {
                     /* Wave-9 A3: rolling-accept MTP <-> DFlash2 hysteresis (<45% or Q4LP -> MTP; >=55% -> DF2 K=4) */
                     q4_spec_hybrid_hyst_apply(&hybrid_hyst, hw, active_loop_mode, &cur_mode, &dn);
+                    if (cur_mode == Q4_SPEC_DFLASH2 && (tree_cap_ok || gp.draft_adaptive)) {
+                        uint32_t max_ctx = q4_engine_max_context(eng);
+                        uint32_t ctx_rem = (max_ctx > pos) ? (max_ctx - pos) : 0u;
+                        dn = q4_spec_choose_df2_draft_n(&gp, tree_cap_ok, &df2_adapt, rem, ctx_rem,
+                                                        ema_acc, cur_hit_pct, dn);
+                    } else if (gp.draft_n > 0 && cur_mode == Q4_SPEC_MTP) {
+                        dn = (uint32_t)gp.draft_n;
+                        if (dn > Q4_MAX_DRAFT_K - 1u) dn = Q4_MAX_DRAFT_K - 1u;
+                    }
                 }
             }
             if (cur_mode == Q4_SPEC_OFF && scost.n_off > 0u && gp.ngram_first && greedy) {
@@ -1763,6 +2070,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
+            pf_df2_valid = false;
             /* Plain K=1 decode (Wave-9 A3: inline DSP greedy argmax when eligible -> 0 logits copy!) */
             uint64_t t_k1_0 = q4_now_ns();
             int32_t k1_inline_tok = 0;
@@ -1804,6 +2112,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         int32_t drafts[Q4_MAX_VERIFY_K];
         uint32_t actual_dn = 0;
         bool used_ngram = false;
+        bool used_tree_verify = false;
+        q4_spec_tree_t step_tree;
+        memset(&step_tree, 0, sizeof(step_tree));
         double step_draft_ms = 0.0;
 
         if (cur_mode == Q4_SPEC_NGRAM) {
@@ -1858,6 +2169,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         if (!used_ngram && cur_mode == Q4_SPEC_MTP) {
+            pf_df2_valid = false;
             uint64_t t_dr0 = q4_now_ns();
             int32_t dprev = cur_tok;
             for (uint32_t d = 0; d < dn; d++) {
@@ -1893,9 +2205,92 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 double d0 = ds_t_draft + ds_t_ver[1];
                 ds_theta = (d0 > 0.0) ? (1.0 / d0) : 0.0;
             }
-            if (q4_engine_dflash2_draft_ex(eng, cur_tok, pos, dn, draft_logits,
-                                           greedy ? sel_toks : NULL,
-                                           (greedy && (use_reach || use_dspark)) ? sel_probs : NULL) == 0) {
+            bool used_prefetched_df2 = false;
+            bool have_df2_draft = false;
+            const bool want_tree_step = (tree_cap_ok && greedy && dn > 0u);
+            if (want_tree_step) {
+                int32_t sel_toks2[Q4_MAX_DRAFT_K];
+                float   sel_probs2[Q4_MAX_DRAFT_K];
+                for (uint32_t d = 0u; d < Q4_MAX_DRAFT_K; d++) {
+                    sel_toks2[d]  = -1;
+                    sel_probs2[d] = 0.0f;
+                }
+                bool have_top2 = false;
+                if (pf_df2_valid && pf_df2_anchor == cur_tok &&
+                    pf_df2_pos == pos && pf_df2_n >= dn) {
+                    for (uint32_t d = 0u; d < dn; d++) {
+                        sel_toks[d]   = pf_df2_toks[d];
+                        sel_probs[d]  = pf_df2_probs[d];
+                        sel_toks2[d]  = pf_df2_has_top2 ? pf_df2_toks2[d] : pf_df2_toks[d];
+                        sel_probs2[d] = pf_df2_has_top2 ? pf_df2_probs2[d] : 0.0f;
+                    }
+                    have_top2 = pf_df2_has_top2;
+                    used_prefetched_df2 = true;
+                    have_df2_draft = true;
+                    pf_df2_valid = false;
+                    pf_df2_has_top2 = false;
+                } else {
+                    pf_df2_valid = false;
+                    pf_df2_has_top2 = false;
+                    have_df2_draft = (q4_engine_dflash2_draft_top2(
+                                          eng, cur_tok, pos, dn,
+                                          sel_toks, sel_toks2, sel_probs, sel_probs2,
+                                          &have_top2) == 0);
+                }
+                if (have_df2_draft) {
+                    /* Clamp spine slots at first EOS/stop token (B6) before building DFS tree */
+                    uint32_t valid_slots = 0u;
+                    uint32_t t1_u32[7] = {0}, t2_u32[7] = {0};
+                    float    p1_arr[7], p2_arr[7];
+                    for (uint32_t d = 0u; d < 7u; d++) { p1_arr[d] = 1.0f; p2_arr[d] = 0.0f; }
+                    for (uint32_t d = 0u; d < dn && d < 7u; d++) {
+                        if (sel_toks[d] < 0 || (uint32_t)sel_toks[d] >= vocab) break;
+                        t1_u32[d] = (uint32_t)sel_toks[d];
+                        p1_arr[d] = sel_probs[d];
+                        if (have_top2 && sel_toks2[d] >= 0 && (uint32_t)sel_toks2[d] < vocab) {
+                            t2_u32[d] = (uint32_t)sel_toks2[d];
+                            p2_arr[d] = sel_probs2[d];
+                        } else {
+                            t2_u32[d] = t1_u32[d];
+                            p2_arr[d] = 0.0f;
+                        }
+                        valid_slots++;
+                        if (!gp.ignore_eos && q4_tok_is_stop(tok, sel_toks[d])) break;
+                    }
+                    uint32_t tree_max_nodes = 1u + valid_slots;
+                    if (tree_max_nodes > Q4_TREE_MAX_NODES) tree_max_nodes = Q4_TREE_MAX_NODES;
+                    if (valid_slots > 0u &&
+                        q4_tree_build_spine_k8((uint32_t)cur_tok, t1_u32, t2_u32,
+                                               p1_arr, p2_arr, tree_max_nodes, &step_tree) == 0 &&
+                        step_tree.k_nodes >= 2u) {
+                        used_tree_verify = true;
+                        actual_dn = step_tree.k_nodes - 1u;
+                        for (uint32_t d = 0u; d < actual_dn; d++) {
+                            drafts[d] = step_tree.tokens[1u + d];
+                        }
+                    }
+                }
+            } else {
+                if (greedy && pf_df2_valid && pf_df2_anchor == cur_tok &&
+                    pf_df2_pos == pos && pf_df2_n >= dn) {
+                    for (uint32_t d = 0u; d < dn; d++) {
+                        sel_toks[d]  = pf_df2_toks[d];
+                        sel_probs[d] = pf_df2_probs[d];
+                    }
+                    used_prefetched_df2 = true;
+                    have_df2_draft = true;
+                    pf_df2_valid = false;
+                    pf_df2_has_top2 = false;
+                } else {
+                    pf_df2_valid = false;
+                    pf_df2_has_top2 = false;
+                    have_df2_draft = (q4_engine_dflash2_draft_ex(
+                                          eng, cur_tok, pos, dn, draft_logits,
+                                          greedy ? sel_toks : NULL,
+                                          (greedy && (use_reach || use_dspark)) ? sel_probs : NULL) == 0);
+                }
+            }
+            if (have_df2_draft && !used_tree_verify) {
                 double cum_prob = 1.0;
                 for (uint32_t d = 0; d < dn; d++) {
                     if (greedy && sel_toks[d] >= 0 && (uint32_t)sel_toks[d] < vocab) {
@@ -1964,18 +2359,22 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                 }
                 /* HeteroSpec (#134) + Wave-9 A3 K in {2,4,8} HMX-tile quantization (lossless verify!) */
-                if (gp.spec_mode == Q4_SPEC_AUTO && !use_reach && !use_dspark && actual_dn > 0u) {
+                if (gp.spec_mode == Q4_SPEC_AUTO && !use_reach && !use_dspark && !gp.draft_adaptive && actual_dn > 0u) {
                     uint32_t hk = q4_heterospec_choose_k(greedy ? NULL : draft_logits, vocab,
                                                          actual_dn, last_hit_pct, ema_acc);
                     if (hk == 0u) actual_dn = 0u;
                     else if (hk - 1u < actual_dn) actual_dn = hk - 1u;
                 }
-                if (gp.draft_n == 0 && !use_reach && actual_dn > 0u) {
+                if (gp.draft_n == 0 && !use_reach && !gp.draft_adaptive && actual_dn > 0u) {
                     uint32_t qk = q4_spec_quantize_df2_k(1u + actual_dn, ema_acc, &scost);
                     if (qk >= 1u && (qk - 1u) < actual_dn) actual_dn = qk - 1u;
                 }
             }
-            step_draft_ms = (double)(q4_now_ns() - t_dr0) * 1e-6;
+            step_draft_ms = used_prefetched_df2
+                          ? pf_df2_draft_ms
+                          : ((double)(q4_now_ns() - t_dr0) * 1e-6);
+        } else {
+            pf_df2_valid = false;
         }
 
         if (actual_dn == 0) {
@@ -2017,24 +2416,42 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
         /* Verify block: [cur_tok, drafts[0], ..., drafts[actual_dn - 1]] (size K = 1 + actual_dn) */
         uint64_t t_ver0 = q4_now_ns();
-        uint32_t K = 1u + actual_dn;
+        uint32_t K = used_tree_verify ? step_tree.k_nodes : (1u + actual_dn);
         int32_t verify_in[Q4_MAX_VERIFY_K];
         verify_in[0] = cur_tok;
-        for (uint32_t d = 0; d < actual_dn; d++) {
-            verify_in[1u + d] = drafts[d];
-            hist[hist_len + d] = drafts[d]; /* temporary view for Engram 3-gram hashing */
+        if (!used_tree_verify) {
+            for (uint32_t d = 0; d < actual_dn; d++) {
+                verify_in[1u + d] = drafts[d];
+                hist[hist_len + d] = drafts[d]; /* temporary view for Engram 3-gram hashing */
+            }
+        } else {
+            for (uint32_t i = 0u; i < K; i++) verify_in[i] = step_tree.tokens[i];
         }
 
         const bool use_nomut = q4_engine_supports_nomut_verify(eng);
         const bool ver_greedy_inline = q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, K);
+        const bool need_df2_ingest = (cur_mode == Q4_SPEC_DFLASH2 ||
+                                      (gp.spec_mode == Q4_SPEC_AUTO && hw->has_dflash2 && !scost.df_disabled));
+        const bool use_fused_spec_cycle = (use_nomut && ver_greedy_inline && may_model_spec &&
+                                           need_df2_ingest &&
+                                           q4_engine_supports_spec_commit_and_draft(eng));
         int32_t ver_greedy_toks[8];
         memset(ver_greedy_toks, 0, sizeof(ver_greedy_toks));
-        if (ver_greedy_inline) {
+        if (used_tree_verify) {
+            if (q4_engine_forward_verify_tree_greedy(eng, &step_tree, pos,
+                                                     hist, hist_len,
+                                                     may_model_spec /* capture_taps */,
+                                                     use_fused_spec_cycle /* taps_dsp_local */,
+                                                     ver_greedy_toks, NULL) != 0) {
+                reason = Q4_FINISH_ERROR; break;
+            }
+        } else if (ver_greedy_inline) {
             if (use_nomut) {
-                if (q4_engine_forward_verify_greedy(eng, verify_in, K, pos,
-                                                    hist, hist_len + actual_dn,
-                                                    may_model_spec /* capture_taps */,
-                                                    ver_greedy_toks, NULL) != 0) {
+                if (q4_engine_forward_verify_greedy_ex(eng, verify_in, K, pos,
+                                                       hist, hist_len + actual_dn,
+                                                       may_model_spec /* capture_taps */,
+                                                       use_fused_spec_cycle /* taps_dsp_local */,
+                                                       ver_greedy_toks, NULL) != 0) {
                     reason = Q4_FINISH_ERROR; break;
                 }
             } else {
@@ -2065,80 +2482,97 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         spec_steps++;
         spec_proposed += actual_dn;
 
-        /* Exact greedy match OR lossless speculative rejection sampling */
+        /* Exact greedy match (tree or linear) OR lossless speculative rejection sampling */
         uint32_t accepted = 0;
         int32_t next_tok = 0;
         bool rejected = false;
+        q4_tree_win_path_t tree_win;
+        memset(&tree_win, 0, sizeof(tree_win));
 
-        for (uint32_t d = 0; d < actual_dn; d++) {
-            if (ver_greedy_inline) {
-                int32_t targ = ver_greedy_toks[d];
-                if (targ == drafts[d]) {
-                    accepted++;
+        if (used_tree_verify) {
+            if (q4_tree_extract_winning_path(&step_tree, ver_greedy_toks, rem,
+                                             gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
+                                             (void *)tok, &tree_win) != 0) {
+                reason = Q4_FINISH_ERROR; break;
+            }
+            tree_cycles++;
+            tree_forks_sum += (uint64_t)step_tree.n_forks;
+            if (tree_win.took_fork) tree_fork_hits++;
+            accepted = tree_win.n_accepted;
+            next_tok = tree_win.next_tok;
+            rejected = tree_win.hit_eos;
+        } else {
+            for (uint32_t d = 0; d < actual_dn; d++) {
+                if (ver_greedy_inline) {
+                    int32_t targ = ver_greedy_toks[d];
+                    if (targ == drafts[d]) {
+                        accepted++;
+                    } else {
+                        next_tok = targ;
+                        rejected = true;
+                        break;
+                    }
+                } else if (greedy) {
+                    const float *trow = target_logits + (size_t)d * vocab;
+                    int32_t targ = q4_sample_token(trow, vocab, &gp.sample, hist, hist_len + d, &rng);
+                    if (targ == drafts[d]) {
+                        accepted++;
+                    } else {
+                        next_tok = targ;
+                        rejected = true;
+                        break;
+                    }
                 } else {
-                    next_tok = targ;
-                    rejected = true;
-                    break;
-                }
-            } else if (greedy) {
-                const float *trow = target_logits + (size_t)d * vocab;
-                int32_t targ = q4_sample_token(trow, vocab, &gp.sample, hist, hist_len + d, &rng);
-                if (targ == drafts[d]) {
-                    accepted++;
-                } else {
-                    next_tok = targ;
-                    rejected = true;
-                    break;
-                }
-            } else {
-                const float *trow = target_logits + (size_t)d * vocab;
-                const float *drow = draft_logits + (size_t)d * vocab;
-                q4_build_probs(trow, vocab, &gp.sample,    hist, hist_len + d, p_probs);
-                q4_build_probs(drow, vocab, &draft_sample, hist, hist_len + d, q_probs);
-                int32_t chosen = 0;
-                if (q4_spec_reject_sample(p_probs, q_probs, vocab, drafts[d], &rng, &chosen)) {
-                    accepted++;
-                } else {
-                    next_tok = chosen;
-                    rejected = true;
-                    break;
+                    const float *trow = target_logits + (size_t)d * vocab;
+                    const float *drow = draft_logits + (size_t)d * vocab;
+                    q4_build_probs(trow, vocab, &gp.sample,    hist, hist_len + d, p_probs);
+                    q4_build_probs(drow, vocab, &draft_sample, hist, hist_len + d, q_probs);
+                    int32_t chosen = 0;
+                    if (q4_spec_reject_sample(p_probs, q_probs, vocab, drafts[d], &rng, &chosen)) {
+                        accepted++;
+                    } else {
+                        next_tok = chosen;
+                        rejected = true;
+                        break;
+                    }
                 }
             }
-        }
 
-        /* B6 (LiteRT-LM#3439): if an accepted draft token is turn-final stop (<|im_end|>),
-         * clamp `accepted` right after it so n_keep commits the stop token inclusively
-         * and never over-commits post-EOS draft tokens or samples a bogus bonus token! */
-        if (!gp.ignore_eos) {
-            for (uint32_t d = 0; d < accepted; d++) {
-                if (q4_tok_is_stop(tok, drafts[d])) {
-                    accepted = d + 1u;
-                    next_tok = drafts[d];
-                    rejected = true;
-                    break;
+            /* B6 (LiteRT-LM#3439): if an accepted draft token is turn-final stop (<|im_end|>),
+             * clamp `accepted` right after it so n_keep commits the stop token inclusively
+             * and never over-commits post-EOS draft tokens or samples a bogus bonus token! */
+            if (!gp.ignore_eos) {
+                for (uint32_t d = 0; d < accepted; d++) {
+                    if (q4_tok_is_stop(tok, drafts[d])) {
+                        accepted = d + 1u;
+                        next_tok = drafts[d];
+                        rejected = true;
+                        break;
+                    }
                 }
             }
-        }
 
-        if (!rejected) {
-            /* All `actual_dn` draft tokens accepted -> sample bonus token from slot `actual_dn`! */
-            if (ver_greedy_inline) {
-                next_tok = ver_greedy_toks[actual_dn];
-            } else {
-                const float *bonus_row = target_logits + (size_t)actual_dn * vocab;
-                next_tok = q4_sample_token(bonus_row, vocab, &gp.sample, hist, hist_len + actual_dn, &rng);
+            if (!rejected) {
+                /* All `actual_dn` draft tokens accepted -> sample bonus token from slot `actual_dn`! */
+                if (ver_greedy_inline) {
+                    next_tok = ver_greedy_toks[actual_dn];
+                } else {
+                    const float *bonus_row = target_logits + (size_t)actual_dn * vocab;
+                    next_tok = q4_sample_token(bonus_row, vocab, &gp.sample, hist, hist_len + actual_dn, &rng);
+                }
             }
         }
 
         /* #432 (strata#9255): Emit accepted draft tokens BEFORE committing GDN/QSA state so
          * n_keep = 1 + emitted_drafts NEVER advances engine state past exact emitted tokens
          * (prevents GDN prefix-cache corruption on EOS, stop_strs, loop_guard, max_tokens, or abort!). */
+        const int32_t *accepted_seq = used_tree_verify ? tree_win.accepted_toks : drafts;
         uint32_t emitted_drafts = 0u;
         for (uint32_t d = 0; d < accepted && !finished; d++) {
             uint32_t prev_gen = n_gen;
-            bool is_eos_draft = (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d]));
+            bool is_eos_draft = (!gp.ignore_eos && q4_tok_is_stop(tok, accepted_seq[d]));
             if (!is_eos_draft) spec_accepted++;
-            EMIT_VERIFIED_TOKEN(drafts[d], target_logits + (size_t)d * vocab);
+            EMIT_VERIFIED_TOKEN(accepted_seq[d], target_logits + (size_t)d * vocab);
             if (n_gen > prev_gen) emitted_drafts++;
         }
 
@@ -2160,12 +2594,158 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
              (active_loop_mode != Q4_LOOP_OFF && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP)))) {
             q4_adapt_spec_record(&adapt_ctrl, actual_dn, accepted);
         }
+        if (gp.draft_adaptive && !used_ngram && !used_tree_verify && cur_mode == Q4_SPEC_DFLASH2) {
+            q4_df2_adapt_k_record(&df2_adapt, actual_dn, accepted);
+        }
 
         /* Commit strictly the `1 + emitted_drafts` verified & emitted tokens (0-byte-diff DeltaNet/QSA/PLE!) */
         uint32_t n_keep  = q4_spec_safe_commit_n_keep(accepted, emitted_drafts, K);
+        if (used_tree_verify) {
+            for (uint32_t zi = n_keep; zi < Q4_TREE_MAX_NODES; zi++) tree_win.win_path[zi] = 0u;
+        }
         uint32_t new_pos = pos + n_keep;
-        if (use_nomut) {
-            if (q4_engine_state_commit(eng, n_keep, K) != 0) {
+        bool next_tok_emitted = false;
+        if (use_nomut && use_fused_spec_cycle) {
+            /* Wave-15A-2: Emit replacement/bonus next_tok first so EOS/stop/max_tokens/SAM
+             * state is 100% finalized before predicting next_dn for fused OP=19! */
+            if (!finished) {
+                cur_tok = next_tok;
+                EMIT_VERIFIED_TOKEN(cur_tok, target_logits + (size_t)accepted * vocab);
+            }
+            next_tok_emitted = true;
+
+            /* Record non-timing hysteresis before predicting next_mode/next_dn */
+            q4_spec_hybrid_hyst_t next_hyst = hybrid_hyst;
+            if (!used_ngram && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP) &&
+                gp.spec_mode == Q4_SPEC_AUTO) {
+                q4_spec_hybrid_hyst_record(&next_hyst, cur_mode, actual_dn, accepted);
+            }
+
+            /* Predict exact next_dn (0 on finished/abort/EOS/stop/SAM-skip/non-DF2/rem<=1) */
+            uint32_t next_dn = 0u;
+            if (!finished && !q4_engine_abort_requested(eng) && greedy && hw->has_dflash2) {
+                uint32_t next_rem = (uint32_t)gp.max_tokens - n_gen;
+                if (next_rem > 1u) {
+                    bool n_force_tc = (gp.thinking_budget > 0 && in_think &&
+                                       think_toks >= (uint32_t)gp.thinking_budget &&
+                                       think_close_id >= 0 && (uint32_t)think_close_id < vocab);
+                    bool n_force_pt = (has_forced_pt && !in_think &&
+                                       forced_pt_idx < gp.n_forced_post_think &&
+                                       gp.forced_post_think_ids[forced_pt_idx] >= 0 &&
+                                       (uint32_t)gp.forced_post_think_ids[forced_pt_idx] < vocab);
+                    if (!n_force_tc && !n_force_pt && !(has_forced_pt && in_think)) {
+                        q4_spec_mode_t nmode = Q4_SPEC_OFF;
+                        uint32_t nd = 0u;
+                        uint32_t max_ctx = q4_engine_max_context(eng);
+                        uint32_t next_ctx_rem = (max_ctx > new_pos) ? (max_ctx - new_pos) : 0u;
+                        if (gp.spec_mode == Q4_SPEC_DFLASH2) {
+                            nmode = Q4_SPEC_DFLASH2;
+                            nd = q4_spec_choose_df2_draft_n(&gp, tree_cap_ok, &df2_adapt, next_rem, next_ctx_rem,
+                                                            ema_acc, cur_hit_pct, 3u);
+                        } else if (gp.spec_mode == Q4_SPEC_AUTO) {
+                            q4_spec_auto_choose_cost(hw, cur_hit_pct, ema_acc, &scost, gp.hybrid_spec, &nmode, &nd);
+                            if (gp.draft_n > 0 && nmode != Q4_SPEC_OFF &&
+                                !(nmode == Q4_SPEC_DFLASH2 && (tree_cap_ok || gp.draft_adaptive))) {
+                                nd = (uint32_t)gp.draft_n;
+                                uint32_t cap_m = (nmode == Q4_SPEC_DFLASH2) ? 7u : (Q4_MAX_DRAFT_K - 1u);
+                                if (nd > cap_m) nd = cap_m;
+                            } else {
+                                q4_spec_hybrid_hyst_apply(&next_hyst, hw, active_loop_mode, &nmode, &nd);
+                                if (nmode == Q4_SPEC_DFLASH2 && (tree_cap_ok || gp.draft_adaptive)) {
+                                    nd = q4_spec_choose_df2_draft_n(&gp, tree_cap_ok, &df2_adapt, next_rem, next_ctx_rem,
+                                                                    ema_acc, cur_hit_pct, nd);
+                                } else if (gp.draft_n > 0 && nmode == Q4_SPEC_MTP) {
+                                    nd = (uint32_t)gp.draft_n;
+                                    if (nd > Q4_MAX_DRAFT_K - 1u) nd = Q4_MAX_DRAFT_K - 1u;
+                                }
+                            }
+                        }
+                        if (nmode == Q4_SPEC_DFLASH2 && nd > 0u) {
+                            if (nd >= next_rem) nd = next_rem - 1u;
+                            if (active_loop_mode != Q4_LOOP_OFF && nd > 0u) {
+                                q4_adapt_spec_ctrl_t tmp_ctrl = adapt_ctrl;
+                                float tmp_reach = gp.draft_reach_min;
+                                q4_loop_apply_spec_gate(active_loop_mode, ema_acc, gp.draft_reach_min, nd,
+                                                        &tmp_ctrl, &tmp_reach, &nd);
+                            }
+                            if (gp.thinking_budget > 0 && in_think) {
+                                uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                                if (nd >= trem) nd = (trem > 1u) ? (trem - 1u) : 0u;
+                            }
+                            if (use_dspark && nd > 0u) {
+                                nd = q4_adapt_spec_cap_draft_n(&adapt_ctrl, nd);
+                            }
+                            /* Check whether SAM will skip DFlash2 on the next step */
+                            if (nd > 0u && gp.ngram_first && greedy) {
+                                uint32_t ng_cap = sam_cap;
+                                if (ng_cap >= next_rem) ng_cap = next_rem - 1u;
+                                if (gp.thinking_budget > 0 && in_think) {
+                                    uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                                    if (ng_cap >= trem) ng_cap = (trem > 1u) ? (trem - 1u) : 0u;
+                                }
+                                uint32_t min_ng = (ngram_cooldown > 0u) ? 8u : 3u;
+                                int32_t peek_ng[Q4_MAX_VERIFY_K];
+                                uint32_t ng_got = sam ? q4_sam_draft(sam, hist, hist_len, ng_cap, min_ng, peek_ng)
+                                                      : q4_ngram_draft(hist, hist_len, ng_cap, min_ng, 8u, peek_ng);
+                                if (ng_got > 0u) nd = 0u;
+                            } else if (nd > 0u && eff_sam_skip_df2 && greedy && sam) {
+                                uint32_t ng_cap = (nd < sam_cap) ? nd : sam_cap;
+                                if (ng_cap >= next_rem) ng_cap = next_rem - 1u;
+                                if (gp.thinking_budget > 0 && in_think) {
+                                    uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                                    if (ng_cap >= trem) ng_cap = (trem > 1u) ? (trem - 1u) : 0u;
+                                }
+                                int32_t peek_ng[Q4_MAX_VERIFY_K];
+                                if (q4_sam_try_skip_dflash2(sam, hist, hist_len, ng_cap,
+                                                            Q4_SAM_SKIP_DF2_MIN_LEN, peek_ng) > 0u) {
+                                    nd = 0u;
+                                }
+                            }
+                            next_dn = (nd <= Q4_DF_MAX_DRAFT) ? nd : Q4_DF_MAX_DRAFT;
+                        }
+                    }
+                }
+            }
+
+            uint64_t t_fuse0 = q4_now_ns();
+            uint32_t pf_got = 0u;
+            bool pf_got_top2 = false;
+            bool used_fused = false;
+            const bool next_want_top2 = (tree_cap_ok && next_dn > 0u);
+            if (q4_engine_dflash2_commit_and_draft_tree(
+                    eng, n_keep, K, pos, cur_tok, next_dn,
+                    true /* taps_dsp_local */,
+                    used_tree_verify,
+                    used_tree_verify ? tree_win.win_path : NULL,
+                    next_want_top2,
+                    pf_df2_toks,
+                    next_want_top2 ? pf_df2_toks2 : NULL,
+                    pf_df2_probs,
+                    next_want_top2 ? pf_df2_probs2 : NULL,
+                    &pf_got, &pf_got_top2, &used_fused) != 0) {
+                reason = Q4_FINISH_ERROR; break;
+            }
+            double fuse_ms = (double)(q4_now_ns() - t_fuse0) * 1e-6;
+            if (!finished && next_dn > 0u && pf_got > 0u) {
+                pf_df2_valid    = true;
+                pf_df2_has_top2 = pf_got_top2;
+                pf_df2_anchor   = cur_tok;
+                pf_df2_pos      = new_pos;
+                pf_df2_n        = pf_got;
+                pf_df2_draft_ms = fuse_ms;
+            } else {
+                pf_df2_valid    = false;
+                pf_df2_has_top2 = false;
+            }
+            if ((cur_mode == Q4_SPEC_MTP || (gp.spec_mode == Q4_SPEC_AUTO && hw->has_mtp)) && emitted_drafts > 0u) {
+                (void)q4_engine_mtp_catchup(eng, accepted_seq, emitted_drafts, pos);
+            }
+        } else if (use_nomut) {
+            if (used_tree_verify) {
+                if (q4_engine_state_commit_tree(eng, tree_win.win_path, n_keep, K) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
+            } else if (q4_engine_state_commit(eng, n_keep, K) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
             if (cur_mode == Q4_SPEC_DFLASH2 || (gp.spec_mode == Q4_SPEC_AUTO && hw->has_dflash2 && !scost.df_disabled)) {
@@ -2173,7 +2753,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             }
             if ((cur_mode == Q4_SPEC_MTP || (gp.spec_mode == Q4_SPEC_AUTO && hw->has_mtp)) && emitted_drafts > 0u) {
                 /* Catch up blk.40 MTP KV over emitted accepted prefix R[pos..pos+emitted_drafts-1] */
-                (void)q4_engine_mtp_catchup(eng, verify_in + 1u, emitted_drafts, pos);
+                (void)q4_engine_mtp_catchup(eng, accepted_seq, emitted_drafts, pos);
             }
         } else {
             if (emitted_drafts < actual_dn) {
@@ -2204,8 +2784,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
         pos = new_pos;
 
-        /* Emit replacement / bonus `next_tok` if not already stopped during accepted drafts */
-        if (!finished) {
+        /* Emit replacement / bonus `next_tok` if not already emitted or stopped during accepted drafts */
+        if (!finished && !next_tok_emitted) {
             cur_tok = next_tok;
             EMIT_VERIFIED_TOKEN(cur_tok, target_logits + (size_t)accepted * vocab);
         }
@@ -2235,6 +2815,13 @@ cleanup:
         tm.sam_df2_skips           = sam_df2_skips;
         tm.dspark_backoff_triggers = adapt_ctrl.backoff_triggers;
         tm.dspark_backoff_steps    = adapt_ctrl.backoff_steps;
+        tm.adaptive_k4_cycles      = df2_adapt.k4_cycles;
+        tm.adaptive_k6_cycles      = df2_adapt.k6_cycles;
+        tm.adaptive_k8_cycles      = df2_adapt.k8_cycles;
+        tm.ema_p_hat               = gp.draft_adaptive ? df2_adapt.p_hat : 0.0;
+        tm.tree_cycles             = tree_cycles;
+        tm.tree_fork_hits          = tree_fork_hits;
+        tm.tree_mean_forks         = (tree_cycles > 0ULL) ? ((double)tree_forks_sum / (double)tree_cycles) : 0.0;
         if (use_dspark && dspark_steps > 0ULL) {
             tm.dspark_avg_k   = (double)dspark_k_sum / (double)dspark_steps;
             tm.dspark_trimmed = dspark_trimmed;

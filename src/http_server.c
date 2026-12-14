@@ -7,6 +7,7 @@
  *   GET  /v1/models           -> OpenAI model list
  *   GET  /api/stats           -> live telemetry JSON (concurrent w/ active SSE!)
  *   POST /api/abort           -> abort active generation immediately
+ *   POST /api/prewarm         -> non-blocking RAM-only speculative prefix pre-warm (0 B flash wear!)
  *   POST /v1/chat/completions -> SSE streaming & non-streaming OpenAI chat API
  *                                supporting reasoning_effort, reasoning_content,
  *                                spec_mode, draft_n, stop, timings!
@@ -707,6 +708,8 @@ static bool parse_chat_req(const char *body, size_t len,
     r->gp.think_effort     = hcfg->default_think;
     r->gp.spec_mode        = hcfg->default_spec;
     r->gp.draft_n          = hcfg->default_draft_n;
+    r->gp.draft_adaptive   = hcfg->default_draft_adaptive;
+    r->gp.draft_tree       = hcfg->default_draft_tree;
     if (hcfg->default_mtp_window > 0u) r->gp.mtp_window = hcfg->default_mtp_window;
     r->effort              = hcfg->default_think;
     r->preserve_thinking   = true;
@@ -1084,6 +1087,10 @@ static bool parse_chat_req(const char *body, size_t len,
             else j_skip_value(&c, 1);
         } else if (strcmp(key, "draft_n") == 0) {
             double d = 0.0; if (j_parse_number(&c, &d)) r->gp.draft_n = (int32_t)d; else j_skip_value(&c, 1);
+        } else if (strcmp(key, "draft_adaptive") == 0) {
+            bool b = false; if (j_parse_bool(&c, &b)) r->gp.draft_adaptive = b; else j_skip_value(&c, 1);
+        } else if (strcmp(key, "draft_tree") == 0) {
+            bool b = false; if (j_parse_bool(&c, &b)) r->gp.draft_tree = b; else j_skip_value(&c, 1);
         } else if (strcmp(key, "seed") == 0) {
             double d = 0.0; if (j_parse_number(&c, &d) && d >= 0) r->gp.sample.seed = (uint64_t)d; else j_skip_value(&c, 1);
         } else if (strcmp(key, "stop") == 0) {
@@ -1179,6 +1186,9 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
              "\"gen_tokens\":%u,\"gen_s\":%.4f,"
              "\"spec_mode\":\"%s\",\"spec_steps\":%llu,\"spec_proposed\":%llu,"
              "\"spec_accepted\":%llu,\"spec_accept_pct\":%.1f,\"spec_al\":%.3f,"
+             "\"adaptive_k4_cycles\":%llu,\"adaptive_k6_cycles\":%llu,"
+             "\"adaptive_k8_cycles\":%llu,\"ema_p_hat\":%.4f,"
+             "\"tree_cycles\":%llu,\"tree_fork_hits\":%llu,\"tree_mean_forks\":%.3f,"
              "\"cache_hit_pct\":%.2f,\"t1_hit_pct\":%.2f,\"t2_hit_pct\":%.2f,"
              "\"cache_hits\":%llu,\"t1_hits\":%llu,\"t2_hits\":%llu,\"cache_misses\":%llu,"
              "\"cache_slots_used\":%u,\"cache_slots_total\":%u,"
@@ -1199,6 +1209,13 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
              (unsigned long long)t->spec_proposed,
              (unsigned long long)t->spec_accepted,
              t->spec_accept_pct, t->spec_al,
+             (unsigned long long)t->adaptive_k4_cycles,
+             (unsigned long long)t->adaptive_k6_cycles,
+             (unsigned long long)t->adaptive_k8_cycles,
+             t->ema_p_hat,
+             (unsigned long long)t->tree_cycles,
+             (unsigned long long)t->tree_fork_hits,
+             t->tree_mean_forks,
              t->cache_hit_pct, t->t1_hit_pct, t->t2_hit_pct,
              (unsigned long long)t->cache_hits,
              (unsigned long long)t->t1_hits,
@@ -1238,7 +1255,45 @@ struct q4_http_server {
     _Atomic uint64_t req_seq;
     _Atomic uint32_t active_requests;
     _Atomic uint64_t total_requests;
+    /* Wave-15B (v1.0.0): RAM-only POST /api/prewarm cancel & telemetry state */
+    _Atomic uint64_t prewarm_cancel_seq;
+    _Atomic bool     prewarm_active;
+    _Atomic uint64_t pw_requests;
+    _Atomic uint64_t pw_completed;
+    _Atomic uint64_t pw_skipped_busy;
+    _Atomic uint64_t pw_skipped_thermal;
+    _Atomic uint64_t pw_skipped_mem;
+    _Atomic uint64_t pw_cancelled;
+    _Atomic uint64_t pw_warmed_tokens;
 };
+
+uint32_t q4_http_prewarm_target_len(uint32_t n_tokens, bool is_typing) {
+    if (!is_typing) return n_tokens;
+    /* Drop trailing 2 tokens during typing so partial BPE word boundary never mismatches! */
+    return (n_tokens > 2u) ? (n_tokens - 2u) : 0u;
+}
+
+void q4_http_cancel_prewarm(q4_http_server_t *srv) {
+    if (!srv) return;
+    atomic_fetch_add_explicit(&srv->prewarm_cancel_seq, 1ULL, memory_order_acq_rel);
+    if (atomic_load_explicit(&srv->prewarm_active, memory_order_acquire)) {
+        q4_engine_request_abort(srv->eng);
+    }
+}
+
+void q4_http_get_prewarm_stats(const q4_http_server_t *srv, q4_http_prewarm_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!srv) return;
+    out->requests           = atomic_load_explicit(&srv->pw_requests, memory_order_relaxed);
+    out->completed          = atomic_load_explicit(&srv->pw_completed, memory_order_relaxed);
+    out->skipped_busy       = atomic_load_explicit(&srv->pw_skipped_busy, memory_order_relaxed);
+    out->skipped_thermal    = atomic_load_explicit(&srv->pw_skipped_thermal, memory_order_relaxed);
+    out->skipped_mem        = atomic_load_explicit(&srv->pw_skipped_mem, memory_order_relaxed);
+    out->cancelled          = atomic_load_explicit(&srv->pw_cancelled, memory_order_relaxed);
+    out->warmed_tokens      = atomic_load_explicit(&srv->pw_warmed_tokens, memory_order_relaxed);
+    out->disk_bytes_written = 0ULL; /* Strict L1 RAM-only contract: 0 B flash wear! */
+}
 
 typedef struct sse_cb_ctx {
     int                   fd;
@@ -1777,8 +1832,10 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
             n_prompt = encode_http_chat_ex(tok, &req, img_descs, n_dec_img, vid_descs, n_dec_vid, &prompt_ids);
         }
 
+        q4_http_cancel_prewarm(srv);
         pthread_mutex_lock(&srv->gen_mu);
         gen_locked = true;
+        q4_engine_clear_abort(srv->eng);
         q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
         if (prompt_ids && n_prompt > 0) {
@@ -1907,7 +1964,9 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
     }
 
     if (!gen_locked) {
+        q4_http_cancel_prewarm(srv);
         pthread_mutex_lock(&srv->gen_mu);
+        q4_engine_clear_abort(srv->eng);
         /* Tandem wake (#72/#83): restore MAX turbo DCVS corner before active generation */
         q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
@@ -2129,6 +2188,315 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
     chat_req_free(&req);
 }
 
+/* ---- Wave-15B (v1.0.0): RAM-Only POST /api/prewarm ---- */
+typedef struct prewarm_req {
+    chat_req_t chat;
+    char      *draft_text;
+    char      *prompt_text;
+    char       priority[16]; /* "typing" (def) | "idle" | "explicit" */
+    bool       is_typing;
+} prewarm_req_t;
+
+static void prewarm_req_free(prewarm_req_t *pr) {
+    if (!pr) return;
+    chat_req_free(&pr->chat);
+    free(pr->draft_text);
+    free(pr->prompt_text);
+    memset(pr, 0, sizeof(*pr));
+}
+
+static bool parse_prewarm_req(const char *body, size_t len,
+                              const q4_http_config_t *hcfg,
+                              prewarm_req_t *pr) {
+    memset(pr, 0, sizeof(*pr));
+    snprintf(pr->priority, sizeof(pr->priority), "typing");
+    pr->is_typing = true;
+
+    /* First reuse parse_chat_req to parse messages/tools/thinking controls if present */
+    (void)parse_chat_req(body, len, hcfg, &pr->chat);
+
+    /* Extract prewarm-specific fields: draft_text, prompt, priority */
+    jcur_t c = { body, body + len };
+    j_ws(&c);
+    if (c.p >= c.end || *c.p != '{') return false;
+    c.p++;
+    while (c.p < c.end) {
+        j_ws(&c);
+        if (c.p < c.end && *c.p == '}') { c.p++; break; }
+        char *key = j_parse_string(&c);
+        if (!key) return false;
+        j_ws(&c);
+        if (c.p >= c.end || *c.p != ':') { free(key); return false; }
+        c.p++;
+        j_ws(&c);
+        if (strcmp(key, "draft_text") == 0) {
+            free(pr->draft_text);
+            pr->draft_text = j_parse_string(&c);
+            if (!pr->draft_text) j_skip_value(&c, 1);
+        } else if (strcmp(key, "prompt") == 0) {
+            free(pr->prompt_text);
+            pr->prompt_text = j_parse_string(&c);
+            if (!pr->prompt_text) j_skip_value(&c, 1);
+        } else if (strcmp(key, "priority") == 0) {
+            char *pv = j_parse_string(&c);
+            if (pv) {
+                snprintf(pr->priority, sizeof(pr->priority), "%s", pv);
+                pr->is_typing = (strcmp(pv, "typing") == 0);
+                free(pv);
+            } else {
+                j_skip_value(&c, 1);
+            }
+        } else {
+            if (!j_skip_value(&c, 1)) { free(key); return false; }
+        }
+        free(key);
+        j_ws(&c);
+        if (c.p < c.end && *c.p == ',') c.p++;
+    }
+
+    const char *extra_user = (pr->draft_text && pr->draft_text[0]) ? pr->draft_text
+                           : ((pr->prompt_text && pr->prompt_text[0]) ? pr->prompt_text : NULL);
+    if (extra_user) {
+        owned_msg_t *nm = (owned_msg_t *)realloc(pr->chat.msgs, (pr->chat.n_msgs + 1u) * sizeof(owned_msg_t));
+        if (!nm) return false;
+        pr->chat.msgs = nm;
+        owned_msg_t *m = &pr->chat.msgs[pr->chat.n_msgs++];
+        memset(m, 0, sizeof(*m));
+        m->role    = strdup("user");
+        m->content = strdup(extra_user);
+        if (!m->role || !m->content) return false;
+    }
+    return pr->chat.n_msgs > 0u && !pr->chat.img_error;
+}
+
+static int prewarm_import_visit_cb(void *user,
+                                   const q4_prefix_state_t *st,
+                                   uint32_t matched_len,
+                                   uint8_t anchor_kind,
+                                   bool from_ram) {
+    (void)matched_len;
+    (void)anchor_kind;
+    (void)from_ram;
+    q4_engine_t *eng = (q4_engine_t *)user;
+    if (!eng || !st) return -1;
+    return q4_engine_import_state(eng, st);
+}
+
+static int32_t encode_prewarm_tokens(q4_tokenizer_t *tok, const chat_req_t *req, int32_t **out_ids) {
+    *out_ids = NULL;
+    q4_chat_msg_ex_t *cmsgs = (q4_chat_msg_ex_t *)calloc(req->n_msgs, sizeof(q4_chat_msg_ex_t));
+    if (!cmsgs) return -1;
+    for (size_t i = 0u; i < req->n_msgs; i++) {
+        cmsgs[i].role              = req->msgs[i].role ? req->msgs[i].role : "user";
+        cmsgs[i].content           = req->msgs[i].content;
+        cmsgs[i].reasoning_content = req->msgs[i].reasoning;
+        cmsgs[i].tool_call_id      = req->msgs[i].tool_call_id;
+    }
+    q4_chat_encode_opts_t eopts;
+    q4_chat_encode_opts_default(&eopts);
+    eopts.has_reasoning_effort  = true;
+    eopts.reasoning_effort      = req->gp.think_effort;
+    eopts.preserve_thinking     = req->preserve_thinking;
+    eopts.add_generation_prompt = false;
+    eopts.reorder_tool_results  = true;
+    eopts.tools                 = req->tools;
+    eopts.n_tools               = req->n_tools;
+    eopts.tool_choice           = req->tool_choice;
+    eopts.forced_tool_name      = req->forced_tool_name;
+    int32_t np = q4_tok_encode_chat_ex(tok, cmsgs, req->n_msgs, &eopts, out_ids);
+    free(cmsgs);
+    return np;
+}
+
+static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size_t blen) {
+    atomic_fetch_add_explicit(&srv->pw_requests, 1ULL, memory_order_relaxed);
+    const uint64_t t0 = q4_now_ns();
+
+    prewarm_req_t pr;
+    if (!parse_prewarm_req(body, blen, &srv->cfg, &pr)) {
+        send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
+                           "Invalid JSON or missing messages/draft_text/prompt");
+        prewarm_req_free(&pr);
+        return;
+    }
+
+    if (pr.chat.n_images > 0u || pr.chat.n_videos > 0u) {
+        const char *sk = "{\"status\":\"skipped\",\"reason\":\"multimodal\",\"warmed_tokens\":0,\"disk_bytes_written\":0}";
+        send_http_resp(fd, 200, "OK", "application/json", sk, strlen(sk));
+        prewarm_req_free(&pr);
+        return;
+    }
+
+    /* Thermal & memory guards for background typing prewarm (never warm under thermal/memory pressure!) */
+    if (pr.is_typing) {
+        if (q4_engine_get_thermal_status(srv->eng) >= 2) {
+            atomic_fetch_add_explicit(&srv->pw_skipped_thermal, 1ULL, memory_order_relaxed);
+            const char *sk = "{\"status\":\"skipped\",\"reason\":\"thermal\",\"warmed_tokens\":0,\"disk_bytes_written\":0}";
+            send_http_resp(fd, 202, "Accepted", "application/json", sk, strlen(sk));
+            prewarm_req_free(&pr);
+            return;
+        }
+        q4_sys_info_t si;
+        q4_read_sys_info(&si);
+        if (si.mem_avail_mb > 0.0 && si.mem_avail_mb < 1024.0) {
+            atomic_fetch_add_explicit(&srv->pw_skipped_mem, 1ULL, memory_order_relaxed);
+            const char *sk = "{\"status\":\"skipped\",\"reason\":\"low_memory\",\"warmed_tokens\":0,\"disk_bytes_written\":0}";
+            send_http_resp(fd, 202, "Accepted", "application/json", sk, strlen(sk));
+            prewarm_req_free(&pr);
+            return;
+        }
+    }
+
+    const uint64_t my_cancel = atomic_load_explicit(&srv->prewarm_cancel_seq, memory_order_acquire);
+
+    /* Non-blocking trylock: 0 contention if real chat generation owns gen_mu! */
+    if (pthread_mutex_trylock(&srv->gen_mu) != 0) {
+        atomic_fetch_add_explicit(&srv->pw_skipped_busy, 1ULL, memory_order_relaxed);
+        const char *busy_j = "{\"status\":\"busy\",\"skipped\":true,\"warmed_tokens\":0,\"disk_bytes_written\":0}";
+        send_http_resp(fd, 202, "Accepted", "application/json", busy_j, strlen(busy_j));
+        prewarm_req_free(&pr);
+        return;
+    }
+
+    if (atomic_load_explicit(&srv->prewarm_cancel_seq, memory_order_acquire) != my_cancel ||
+        atomic_load_explicit(&srv->stop, memory_order_acquire)) {
+        pthread_mutex_unlock(&srv->gen_mu);
+        atomic_fetch_add_explicit(&srv->pw_cancelled, 1ULL, memory_order_relaxed);
+        const char *cj = "{\"status\":\"cancelled\",\"warmed_tokens\":0,\"disk_bytes_written\":0}";
+        send_http_resp(fd, 202, "Accepted", "application/json", cj, strlen(cj));
+        prewarm_req_free(&pr);
+        return;
+    }
+
+    atomic_store_explicit(&srv->prewarm_active, true, memory_order_release);
+    q4_engine_clear_abort(srv->eng);
+    q4_engine_touch_activity(srv->eng);
+
+    q4_tokenizer_t *tok = q4_engine_tokenizer(srv->eng);
+    int32_t *prompt_ids = NULL;
+    int32_t raw_n = encode_prewarm_tokens(tok, &pr.chat, &prompt_ids);
+
+    uint32_t target_len  = 0u;
+    uint32_t matched_len = 0u;
+    uint32_t warmed_toks = 0u;
+    uint32_t slices      = 0u;
+    bool     cancelled   = false;
+    bool     already     = false;
+    const char *skip_reason = NULL;
+
+    if (raw_n <= 0 || !prompt_ids) {
+        skip_reason = "encode_failed";
+    } else if (q4_prefix_tokens_have_visual_pad(prompt_ids, (uint32_t)raw_n)) {
+        skip_reason = "visual_pad";
+    } else {
+        uint32_t open_n = (uint32_t)raw_n;
+        /* For typing priority on an in-progress user turn, strip the template's closing
+         * <|im_end|>\n BEFORE dropping the trailing 2 potentially partial BPE tokens! */
+        const char *last_role = pr.chat.msgs[pr.chat.n_msgs - 1u].role;
+        if (pr.is_typing && last_role && strcmp(last_role, "user") == 0 && open_n >= 2u) {
+            int32_t im_end_id = tok ? q4_tok_special_id(tok, "<|im_end|>") : -1;
+            if (im_end_id < 0) im_end_id = (int32_t)Q4_TOK_IM_END;
+            if (prompt_ids[open_n - 2u] == im_end_id) {
+                open_n -= 2u;
+            }
+        }
+        target_len = q4_http_prewarm_target_len(open_n, pr.is_typing);
+        uint32_t max_ctx = q4_engine_max_context(srv->eng);
+        if (max_ctx > 1u && target_len > max_ctx - 1u) {
+            target_len = max_ctx - 1u;
+        }
+        if (target_len == 0u) {
+            skip_reason = "too_short";
+        } else {
+            q4_prefix_cache_t *pc = q4_engine_ensure_ram_prefix_cache(srv->eng);
+            if (!pc) {
+                skip_reason = "no_cache";
+            } else if (q4_prefix_cache_has_exact(pc, prompt_ids, target_len)) {
+                matched_len = target_len;
+                already = true;
+            } else {
+                uint32_t mlen = 0u;
+                int lrc = q4_prefix_cache_load_best_cb(pc, prompt_ids, target_len, target_len,
+                                                       prewarm_import_visit_cb, srv->eng,
+                                                       &mlen, NULL, NULL);
+                if (lrc == 1 && mlen > 0u && mlen <= target_len) {
+                    matched_len = mlen;
+                } else {
+                    q4_engine_reset_kv(srv->eng);
+                    matched_len = 0u;
+                }
+
+                const q4_hw_info_t *hw = q4_engine_hw_info(srv->eng);
+                const bool cap_df2 = (hw != NULL && hw->has_dflash2);
+                uint32_t pos = matched_len;
+                while (pos < target_len) {
+                    if (atomic_load_explicit(&srv->prewarm_cancel_seq, memory_order_acquire) != my_cancel ||
+                        atomic_load_explicit(&srv->stop, memory_order_acquire) ||
+                        q4_engine_abort_requested(srv->eng)) {
+                        cancelled = true;
+                        break;
+                    }
+                    uint32_t step = target_len - pos;
+                    if (step > 32u) step = 32u;
+                    if (q4_engine_forward(srv->eng, prompt_ids + pos, step, pos,
+                                          prompt_ids, (size_t)(pos + step),
+                                          false, cap_df2, NULL) != 0) {
+                        cancelled = true;
+                        break;
+                    }
+                    if (cap_df2) {
+                        (void)q4_engine_dflash2_ingest(srv->eng, step, pos);
+                    }
+                    pos += step;
+                    slices++;
+                }
+                warmed_toks = (pos > matched_len) ? (pos - matched_len) : 0u;
+
+                /* Save strictly into L1 RAM LRU ONLY (0 B UFS flash wear!) when completed */
+                if (!cancelled && pos == target_len) {
+                    q4_prefix_state_t st;
+                    if (q4_engine_export_state(srv->eng, prompt_ids, target_len, &st) == 0) {
+                        (void)q4_prefix_cache_save_move_ram_only(pc, prompt_ids, target_len,
+                                                                 Q4_PC_ANCHOR_EXACT, &st);
+                    }
+                }
+            }
+        }
+    }
+
+    atomic_store_explicit(&srv->prewarm_active, false, memory_order_release);
+    q4_engine_clear_abort(srv->eng);
+    pthread_mutex_unlock(&srv->gen_mu);
+
+    if (cancelled) {
+        atomic_fetch_add_explicit(&srv->pw_cancelled, 1ULL, memory_order_relaxed);
+    } else if (!skip_reason) {
+        atomic_fetch_add_explicit(&srv->pw_completed, 1ULL, memory_order_relaxed);
+    }
+    if (warmed_toks > 0u) {
+        atomic_fetch_add_explicit(&srv->pw_warmed_tokens, (uint64_t)warmed_toks, memory_order_relaxed);
+    }
+
+    const double elapsed_ms = (double)(q4_now_ns() - t0) * 1e-6;
+    char jresp[512];
+    const char *status_s = cancelled ? "cancelled"
+                         : (skip_reason ? "skipped"
+                         : (already ? "already_cached" : "ok"));
+    snprintf(jresp, sizeof(jresp),
+             "{\"status\":\"%s\",\"priority\":\"%s\",\"reason\":\"%s\","
+             "\"raw_tokens\":%d,\"target_tokens\":%u,\"matched_tokens\":%u,"
+             "\"warmed_tokens\":%u,\"slices\":%u,\"disk_bytes_written\":0,"
+             "\"elapsed_ms\":%.2f}",
+             status_s, pr.priority, skip_reason ? skip_reason : "",
+             raw_n > 0 ? raw_n : 0, target_len, matched_len,
+             warmed_toks, slices, elapsed_ms);
+    send_http_resp(fd, cancelled ? 202 : 200, cancelled ? "Accepted" : "OK",
+                   "application/json", jresp, strlen(jresp));
+
+    free(prompt_ids);
+    prewarm_req_free(&pr);
+}
+
 typedef struct conn_arg {
     q4_http_server_t *srv;
     int fd;
@@ -2325,9 +2693,12 @@ static void *conn_thread(void *p) {
         send_http_resp(fd, 200, "OK", "application/json", b.data, b.len);
         sbuf_free(&b);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/abort") == 0) {
+        q4_http_cancel_prewarm(srv);
         q4_engine_request_abort(srv->eng);
         const char *ok = "{\"aborted\":true}";
         send_http_resp(fd, 200, "OK", "application/json", ok, strlen(ok));
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/prewarm") == 0) {
+        handle_prewarm(srv, fd, body, have_body);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
         atomic_fetch_add_explicit(&srv->active_requests, 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&srv->total_requests, 1ULL, memory_order_relaxed);
@@ -2396,6 +2767,8 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     out->sam_skip_df2          = req.gp.sam_skip_df2;
     out->logprobs              = req.want_logprobs;
     out->top_logprobs          = req.top_logprobs;
+    out->draft_adaptive        = req.gp.draft_adaptive;
+    out->draft_tree            = req.gp.draft_tree;
     out->parse_error           = (!ok || req.img_error);
     chat_req_free(&req);
     return ok ? 0 : -1;
@@ -2412,6 +2785,15 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     atomic_init(&srv->req_seq, 0);
     atomic_init(&srv->active_requests, 0u);
     atomic_init(&srv->total_requests, 0ULL);
+    atomic_init(&srv->prewarm_cancel_seq, 0ULL);
+    atomic_init(&srv->prewarm_active, false);
+    atomic_init(&srv->pw_requests, 0ULL);
+    atomic_init(&srv->pw_completed, 0ULL);
+    atomic_init(&srv->pw_skipped_busy, 0ULL);
+    atomic_init(&srv->pw_skipped_thermal, 0ULL);
+    atomic_init(&srv->pw_skipped_mem, 0ULL);
+    atomic_init(&srv->pw_cancelled, 0ULL);
+    atomic_init(&srv->pw_warmed_tokens, 0ULL);
 
     if (cfg) srv->cfg = *cfg;
     snprintf(srv->host_copy, sizeof(srv->host_copy), "%s",
@@ -2530,6 +2912,7 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
 void q4_http_stop(q4_http_server_t *srv) {
     if (!srv) return;
     atomic_store_explicit(&srv->stop, true, memory_order_release);
+    q4_http_cancel_prewarm(srv);
     q4_engine_request_abort(srv->eng);
     if (srv->listen_fd >= 0) {
         shutdown(srv->listen_fd, SHUT_RDWR);

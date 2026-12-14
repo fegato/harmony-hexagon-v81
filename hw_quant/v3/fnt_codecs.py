@@ -1021,7 +1021,7 @@ API int dec_t32(int codec, int k, const uint8_t *tile, int8_t bias, float *out) 
             gc.collect()
 
 
-def run_selftest(gcc_exe: str = r"C:\msys64\ucrt64\bin\gcc.exe", n_scales: int = 1) -> None:
+def run_selftest(gcc_exe: str = "", n_scales: int = 1) -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"=== fnt_codecs.py self-test | device={dev} | n_scales={n_scales} ===")
     for c in ("fnt_c2w16", "fnt_i8_4mpy", "fnt_i8_3mpy"):
@@ -1068,7 +1068,7 @@ def run_selftest(gcc_exe: str = r"C:\msys64\ucrt64\bin\gcc.exe", n_scales: int =
     assert quad_hsqnr_db(Wm, dq_ldlq, H) > quad_hsqnr_db(Wm, dq_rtn, H)
 
     # C11 bit-exact decode parity
-    gcc = gcc_exe if os.path.exists(gcc_exe) else shutil.which("gcc")
+    gcc = next((c for c in (gcc_exe, os.environ.get("CC"), shutil.which("gcc"), shutil.which("clang")) if c and os.path.exists(c)), None)
     if gcc:
         verify_c11_parity(gcc)
     else:
@@ -1079,6 +1079,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--n-scales", type=int, default=1)
-    ap.add_argument("--gcc", default=r"C:\msys64\ucrt64\bin\gcc.exe")
+    ap.add_argument("--gcc", default=os.environ.get("CC", ""))
     a = ap.parse_args()
     run_selftest(gcc_exe=a.gcc, n_scales=a.n_scales)

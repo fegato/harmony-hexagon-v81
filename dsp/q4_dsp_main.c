@@ -1035,6 +1035,8 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             cpl->out_val[1] = (uint64_t)s->vtcm.usable_size;
             cpl->out_val[2] = (uint64_t)s->n_workers;
             cpl->out_val[3] = (uint64_t)s->hmx_available;
+            cpl->flags     |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT | Q4_DSP_CAP_TWO_PASS_DENSE |
+                              Q4_DSP_CAP_TREE_VERIFY_K8;
             break;
         case Q4_OP_INIT: {
             if (ring) {
@@ -1223,7 +1225,9 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 }
                 s->engine.dbg.buf = NULL;
                 if (st == Q4_OK && K > 0u && K <= s->engine.max_batch_k) {
-                    if ((cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) && s->state.df_taps_vaddr &&
+                    if ((cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) &&
+                        !(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL) &&
+                        s->state.df_taps_vaddr &&
                         (is_final_slice || (sl <= 36u && el > 19u))) {
                         q4_dcache_clean((const void *)(uintptr_t)s->state.df_taps_vaddr,
                                         (size_t)K * 10240u * sizeof(float));
@@ -1269,9 +1273,37 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             }
             break;
         case Q4_OP_COMMIT_STATE:
-            st = (s->initialized && s->engine.ready)
-               ? q4_engine_commit_state(&s->engine, cmd->n_keep)
-               : Q4_ERR_NOT_INIT;
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else if (cmd->flags & Q4_STEP_FLAG_TREE_VERIFY) {
+                uint8_t wp[8];
+                st = q4_tree_validate_win_path(&s->engine, cmd->n_keep, cmd->arg[0], wp);
+                if (st == Q4_OK) {
+                    const uint32_t inv_k = s->engine.shadow.batch_k;
+                    const uint8_t  had_taps = s->engine.shadow.captured_taps;
+                    const uint8_t  had_rsav = s->engine.shadow.saved_r_trunk;
+                    if (!(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL) &&
+                        had_taps && inv_k > 0u && inv_k <= Q4_MAX_BATCH_K &&
+                        s->state.df_taps_vaddr != 0ULL) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)s->state.df_taps_vaddr,
+                                             (size_t)inv_k * 10240u * sizeof(float));
+                    }
+                    st = q4_engine_commit_state_ex(&s->engine, cmd->n_keep, wp);
+                    if (st == Q4_OK) {
+                        if (!(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL) &&
+                            had_taps && cmd->n_keep > 0u && s->state.df_taps_vaddr != 0ULL) {
+                            q4_dcache_clean((const void *)(uintptr_t)s->state.df_taps_vaddr,
+                                            (size_t)cmd->n_keep * 10240u * sizeof(float));
+                        }
+                        if (had_rsav && cmd->n_keep > 0u && s->state.r_trunk_save_vaddr != 0ULL) {
+                            q4_dcache_clean((const void *)(uintptr_t)s->state.r_trunk_save_vaddr,
+                                            (size_t)cmd->n_keep * 8192u * sizeof(float));
+                        }
+                    }
+                }
+            } else {
+                st = q4_engine_commit_state(&s->engine, cmd->n_keep);
+            }
             q4_sync_ring_state(ring, &s->state);
             break;
         case Q4_OP_LM_HEAD_ONLY:
@@ -1357,6 +1389,290 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 q4_sync_ring_state(ring, &s->state);
             }
             break;
+        case Q4_OP_TWO_PASS_PASS_A:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t sk = cmd->batch_k;
+                const uint32_t l  = cmd->layer_id;
+                const uint32_t n_lay = s->engine.rm_hdr ? s->engine.rm_hdr->n_layers : Q4_TRUNK_LAYERS;
+                const uint32_t hdr_tk = (s->engine.rm_hdr && s->engine.rm_hdr->n_experts_used > 0u)
+                                      ? s->engine.rm_hdr->n_experts_used : Q4_TOP_K_EXPERTS;
+                const uint32_t top_k  = cmd->moe_top_k ? (uint32_t)cmd->moe_top_k : hdr_tk;
+                const int is_dense_batched = (cmd->flags & Q4_STEP_FLAG_DENSE_BATCHED) ? 1 : 0;
+                if (sk > 0u && sk <= s->engine.max_batch_k && l < n_lay) {
+                    if (!is_dense_batched && l == 0u && cmd->arg[0]) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[0],
+                                             (size_t)sk * 8192u * sizeof(float));
+                    }
+                    if (!is_dense_batched && l == Q4_PLE_LAYER_ID && (cmd->flags & Q4_STEP_FLAG_HAS_PLE_EMB)) {
+                        uint64_t pva = cmd->ple_emb_vaddr ? cmd->ple_emb_vaddr : s->state.ple_emb_in_vaddr;
+                        if (pva) {
+                            size_t el_b = (cmd->arg[7] & 2ULL) ? sizeof(uint16_t) : sizeof(float);
+                            q4_dcache_invalidate((const void *)(uintptr_t)pva,
+                                                 (size_t)sk * Q4_HIDDEN_SIZE * el_b);
+                        }
+                    }
+                    if ((cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) && cmd->pos_3d_vaddr) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->pos_3d_vaddr,
+                                             (size_t)sk * 3u * sizeof(int32_t));
+                    }
+                }
+                st = q4_engine_two_pass_pass_a(&s->engine, cmd, cpl);
+                if (!is_dense_batched && st == Q4_OK && sk > 0u && sk <= s->engine.max_batch_k &&
+                    top_k <= Q4_MOE_MAX_TOP_K) {
+                    if (cmd->arg[2]) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->arg[2],
+                                        (size_t)sk * top_k * sizeof(uint16_t));
+                    }
+                    if (cmd->arg[3]) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->arg[3],
+                                        (size_t)sk * top_k * sizeof(float));
+                    }
+                    if ((cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) &&
+                        !(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL)) {
+                        uint64_t tva = cmd->aux_vaddr ? cmd->aux_vaddr : s->state.df_taps_vaddr;
+                        if (tva) {
+                            uint32_t tl[Q4_DF_NUM_TAPS] = { 19u, 23u, 27u, 31u, 35u };
+                            uint32_t ts = Q4_DF_TAP_BLOCK_INPUT;
+                            if (s->engine.df_hdr && s->engine.df_hdr->n_target_layers == Q4_DF_NUM_TAPS) {
+                                for (uint32_t i = 0u; i < Q4_DF_NUM_TAPS; ++i) tl[i] = s->engine.df_hdr->target_layer_ids[i];
+                                ts = s->engine.df_hdr->tap_style;
+                            }
+                            if (ts == Q4_DF_TAP_BLOCK_INPUT) {
+                                for (uint32_t ti = 0u; ti < Q4_DF_NUM_TAPS; ++ti) {
+                                    if (l == tl[ti] + 1u) {
+                                        q4_dcache_clean((const void *)(uintptr_t)tva,
+                                                        (size_t)sk * 10240u * sizeof(float));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        case Q4_OP_TWO_PASS_DENSE_PRE:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t s_tok = cmd->batch_k;
+                const uint32_t l     = cmd->layer_id;
+                const uint32_t n_lay = s->engine.rm_hdr ? s->engine.rm_hdr->n_layers : Q4_TRUNK_LAYERS;
+                if (s_tok > 0u && s_tok <= 1024u && l < n_lay) {
+                    if (l == 0u && cmd->arg[0]) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[0],
+                                             (size_t)s_tok * 8192u * sizeof(float));
+                    }
+                    if (l == Q4_PLE_LAYER_ID && (cmd->flags & Q4_STEP_FLAG_HAS_PLE_EMB)) {
+                        uint64_t pva = cmd->ple_emb_vaddr ? cmd->ple_emb_vaddr : s->state.ple_emb_in_vaddr;
+                        if (pva) {
+                            size_t el_b = (cmd->arg[7] & 2ULL) ? sizeof(uint16_t) : sizeof(float);
+                            q4_dcache_invalidate((const void *)(uintptr_t)pva,
+                                                 (size_t)s_tok * Q4_HIDDEN_SIZE * el_b);
+                        }
+                    }
+                }
+                st = q4_engine_two_pass_dense_pre(&s->engine, cmd, cpl);
+                if (st == Q4_OK && s_tok > 0u && s_tok <= 1024u &&
+                    (cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) &&
+                    !(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL)) {
+                    uint64_t tva = cmd->aux_vaddr ? cmd->aux_vaddr : s->state.df_taps_vaddr;
+                    if (tva) {
+                        uint32_t tl[Q4_DF_NUM_TAPS] = { 19u, 23u, 27u, 31u, 35u };
+                        uint32_t ts = Q4_DF_TAP_BLOCK_INPUT;
+                        if (s->engine.df_hdr && s->engine.df_hdr->n_target_layers == Q4_DF_NUM_TAPS) {
+                            for (uint32_t i = 0u; i < Q4_DF_NUM_TAPS; ++i) tl[i] = s->engine.df_hdr->target_layer_ids[i];
+                            ts = s->engine.df_hdr->tap_style;
+                        }
+                        if (ts == Q4_DF_TAP_BLOCK_INPUT) {
+                            for (uint32_t ti = 0u; ti < Q4_DF_NUM_TAPS; ++ti) {
+                                if (l == tl[ti] + 1u) {
+                                    q4_dcache_clean((const void *)(uintptr_t)tva,
+                                                    (size_t)s_tok * 10240u * sizeof(float));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        case Q4_OP_TWO_PASS_DENSE_POST:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t s_tok  = cmd->batch_k;
+                const uint32_t hdr_tk = (s->engine.rm_hdr && s->engine.rm_hdr->n_experts_used > 0u)
+                                      ? s->engine.rm_hdr->n_experts_used : Q4_TOP_K_EXPERTS;
+                const uint32_t top_k  = cmd->moe_top_k ? (uint32_t)cmd->moe_top_k : hdr_tk;
+                st = q4_engine_two_pass_dense_post(&s->engine, cmd, cpl);
+                if (st == Q4_OK && s_tok > 0u && s_tok <= 1024u && top_k <= Q4_MOE_MAX_TOP_K) {
+                    if (cmd->arg[5]) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->arg[5],
+                                        (size_t)s_tok * top_k * sizeof(uint16_t));
+                    }
+                    if (cmd->arg[6]) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->arg[6],
+                                        (size_t)s_tok * top_k * sizeof(float));
+                    }
+                }
+            }
+            break;
+        case Q4_OP_TWO_PASS_PASS_B:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t s_tok = cmd->batch_k;
+                const uint32_t n_exp = s->engine.rm_hdr ? s->engine.rm_hdr->n_experts : Q4_NUM_EXPERTS;
+                if (s_tok > 0u && s_tok <= 1024u && n_exp > 0u && n_exp <= Q4_NUM_EXPERTS &&
+                    cmd->arg[2] && cmd->arg[3] && cmd->arg[4]) {
+                    const uint32_t *csr_off = (const uint32_t *)(uintptr_t)cmd->arg[2];
+                    q4_dcache_invalidate(csr_off, (size_t)(n_exp + 1u) * sizeof(uint32_t));
+                    const uint32_t total_pairs = csr_off[n_exp];
+                    if (total_pairs > 0u && total_pairs <= s_tok * Q4_MOE_MAX_TOP_K) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[3],
+                                             (size_t)total_pairs * sizeof(uint16_t));
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[4],
+                                             (size_t)total_pairs * sizeof(float));
+                    }
+                }
+                st = q4_engine_two_pass_pass_b(&s->engine, cmd, cpl);
+            }
+            break;
+        case Q4_OP_TWO_PASS_EPILOGUE:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t s_tok = cmd->batch_k;
+                const uint32_t l     = cmd->layer_id;
+                const uint32_t n_lay = s->engine.rm_hdr ? s->engine.rm_hdr->n_layers : Q4_TRUNK_LAYERS;
+                st = q4_engine_two_pass_epilogue(&s->engine, cmd, cpl);
+                if (st == Q4_OK && s_tok > 0u && s_tok <= 1024u) {
+                    if ((cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) &&
+                        !(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL)) {
+                        uint64_t tva = cmd->aux_vaddr ? cmd->aux_vaddr : s->state.df_taps_vaddr;
+                        if (tva) {
+                            uint32_t tl[Q4_DF_NUM_TAPS] = { 19u, 23u, 27u, 31u, 35u };
+                            uint32_t ts = Q4_DF_TAP_BLOCK_INPUT;
+                            if (s->engine.df_hdr && s->engine.df_hdr->n_target_layers == Q4_DF_NUM_TAPS) {
+                                for (uint32_t i = 0u; i < Q4_DF_NUM_TAPS; ++i) tl[i] = s->engine.df_hdr->target_layer_ids[i];
+                                ts = s->engine.df_hdr->tap_style;
+                            }
+                            if (ts == Q4_DF_TAP_BLOCK_OUTPUT) {
+                                for (uint32_t ti = 0u; ti < Q4_DF_NUM_TAPS; ++ti) {
+                                    if (l == tl[ti]) {
+                                        q4_dcache_clean((const void *)(uintptr_t)tva,
+                                                        (size_t)s_tok * 10240u * sizeof(float));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (l + 1u == n_lay) {
+                        if (cmd->arg[0]) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->arg[0],
+                                            (size_t)s_tok * 8192u * sizeof(float));
+                        }
+                        if ((cmd->flags & Q4_STEP_FLAG_SAVE_R_TRUNK) && s->state.r_trunk_save_vaddr) {
+                            q4_dcache_clean((const void *)(uintptr_t)s->state.r_trunk_save_vaddr,
+                                            8192u * sizeof(float));
+                        }
+                        const uint32_t out_rows = (cmd->flags & Q4_STEP_FLAG_ALL_LOGITS) ? s_tok : 1u;
+                        if (cmd->hidden_out_vaddr) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                            (size_t)out_rows * Q4_HIDDEN_SIZE * sizeof(float));
+                        }
+                        if ((cmd->flags & Q4_STEP_FLAG_COMPUTE_LOGITS) &&
+                            !(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD)) {
+                            const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                            if (cmd->logits_out_vaddr && V > 0u) {
+                                q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
+                                                (size_t)out_rows * V * sizeof(float));
+                            }
+                            if (cmd->out_tokens_vaddr) {
+                                q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                                (size_t)out_rows * sizeof(uint32_t));
+                            }
+                            if (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) {
+                                if (cmd->top16_ids_vaddr) {
+                                    q4_dcache_clean((const void *)(uintptr_t)cmd->top16_ids_vaddr,
+                                                    (size_t)out_rows * 16u * sizeof(uint32_t));
+                                }
+                                if (cmd->top16_vals_vaddr) {
+                                    q4_dcache_clean((const void *)(uintptr_t)cmd->top16_vals_vaddr,
+                                                    (size_t)out_rows * 16u * sizeof(float));
+                                }
+                            }
+                        }
+                        q4_sync_ring_state(ring, &s->state);
+                    }
+                }
+            }
+            break;
+        case Q4_OP_SPEC_COMMIT_AND_DRAFT:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                if (!(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL) &&
+                    cmd->n_keep > 0u && cmd->n_keep <= Q4_MAX_BATCH_K &&
+                    s->state.df_taps_vaddr != 0ULL) {
+                    const uint32_t inv_k = (cmd->flags & Q4_STEP_FLAG_TREE_VERIFY)
+                                         ? s->engine.shadow.batch_k : cmd->n_keep;
+                    if (inv_k > 0u && inv_k <= Q4_MAX_BATCH_K) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)s->state.df_taps_vaddr,
+                                             (size_t)inv_k * 10240u * sizeof(float));
+                    }
+                }
+                if (cmd->draft_steps > 0u && cmd->draft_steps <= Q4_DF_MAX_DRAFT) {
+                    const size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    const uint8_t want_mode = (cmd->arg[7] & 1ULL) ? 2u : 1u;
+                    if (cmd->embd_in_vaddr != 0ULL) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
+                                             (size_t)Q4_HIDDEN_SIZE * el);
+                    }
+                    if (cmd->arg[1] != 0ULL &&
+                        (s->engine.df_mask_embd_valid != want_mode ||
+                         s->engine.df_mask_embd_va != cmd->arg[1])) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1],
+                                             (size_t)Q4_HIDDEN_SIZE * el);
+                    }
+                }
+                st = q4_engine_spec_commit_and_draft(&s->engine, cmd, cpl);
+                if (s->engine.dbg.captured && s->engine.dbg.buf && s->engine.dbg.written > 0u) {
+                    q4_dcache_clean(s->engine.dbg.buf, s->engine.dbg.written);
+                    s->engine.dbg.buf = NULL;
+                }
+                if (st == Q4_OK && cpl->n_out > 0u) {
+                    const uint32_t nd = cpl->n_out;
+                    const uint32_t V  = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                    if ((cpl->flags & Q4_CPL_FLAG_DRAFT_TOP2) && cmd->aux_vaddr != 0ULL) {
+                        q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
+                    }
+                    if (cmd->hidden_out_vaddr != 0ULL) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                        (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                    if (!(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD)) {
+                        if (cmd->logits_out_vaddr != 0ULL && V > 0u) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
+                                            (size_t)nd * V * sizeof(float));
+                        }
+                        if (cmd->out_tokens_vaddr != 0ULL) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                            (size_t)nd * sizeof(uint32_t));
+                        }
+                        if (cmd->top16_vals_vaddr != 0ULL) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->top16_vals_vaddr,
+                                            (size_t)nd * sizeof(float));
+                        }
+                    }
+                }
+            }
+            q4_sync_ring_state(ring, &s->state);
+            break;
         case Q4_OP_MTP_CATCHUP:
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;
@@ -1439,7 +1755,8 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;
             } else {
-                if (cmd->batch_k > 0u && cmd->batch_k <= Q4_MAX_BATCH_K && cmd->aux_vaddr) {
+                if (cmd->batch_k > 0u && cmd->batch_k <= Q4_MAX_BATCH_K &&
+                    cmd->aux_vaddr && !(cmd->flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL)) {
                     q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr,
                                          (size_t)cmd->batch_k * 10240u * sizeof(float));
                 }
@@ -1451,10 +1768,23 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;
             } else {
+                const int want_top2 = (!(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) &&
+                                       (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
+                                       cmd->aux_vaddr != 0ULL);
                 if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
-                    size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    const size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    const size_t rows_inv = want_top2 ? 1u : (size_t)Q4_DF_BLOCK_SIZE;
                     q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
-                                         (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE * el);
+                                         rows_inv * Q4_HIDDEN_SIZE * el);
+                }
+                if (want_top2 && cmd->arg[1] != 0ULL) {
+                    const size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    const uint8_t want_mode = (cmd->arg[7] & 1ULL) ? 2u : 1u;
+                    if (s->engine.df_mask_embd_valid != want_mode ||
+                        s->engine.df_mask_embd_va != cmd->arg[1]) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1],
+                                             (size_t)Q4_HIDDEN_SIZE * el);
+                    }
                 }
                 st = q4_spec_dflash2_draft(&s->engine, cmd, cpl);
                 if (s->engine.dbg.captured && s->engine.dbg.buf && s->engine.dbg.written > 0u) {
@@ -1465,6 +1795,9 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                     uint32_t nd = cmd->draft_steps ? cmd->draft_steps : Q4_DF_MAX_DRAFT;
                     if (nd > Q4_DF_MAX_DRAFT) nd = Q4_DF_MAX_DRAFT;
                     const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                    if ((cpl->flags & Q4_CPL_FLAG_DRAFT_TOP2) && cmd->aux_vaddr != 0ULL) {
+                        q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
+                    }
                     if (cmd->hidden_out_vaddr) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
                                         (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE * sizeof(float));

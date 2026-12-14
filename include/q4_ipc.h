@@ -83,6 +83,10 @@ typedef enum q4_op_e {
     Q4_OP_LM_HEAD_ONLY      = 14, /* Compute logits from already-produced final hidden states */
     Q4_OP_SYNC_STATE        = 15, /* BS-S1 Q4PC prefix cache: arg[0]=0 FLUSH DSP L2 -> host export;
                                    * arg[0]=1 INVALIDATE DSP L2 & restore state counters from ring->state */
+    Q4_OP_TWO_PASS_PASS_A   = 16, /* Wave-13B Two-Pass Layer-Major Pass A (dense+mHC+shared+router, K<=128) */
+    Q4_OP_TWO_PASS_PASS_B   = 17, /* Wave-13B Two-Pass Layer-Major Pass B (pooled flat-u16 CSR MoE, K_super<=1024) */
+    Q4_OP_TWO_PASS_EPILOGUE = 18, /* Wave-13B Two-Pass Layer-Major Epilogue (mHC y_routed merge into R_all, K_super<=1024) */
+    Q4_OP_SPEC_COMMIT_AND_DRAFT = 19, /* Wave-15A-2 Fused COMMIT_STATE + DFLASH2_CONTEXT + DFLASH2_DRAFT (1 RTT) */
 
     /* Speculative decoding: Dec 7, 2026 MTP (blk.40) */
     Q4_OP_MTP_CATCHUP       = 20, /* Feed prompt/accepted hidden+embd tokens into blk.40 KV */
@@ -98,6 +102,10 @@ typedef enum q4_op_e {
                                    * embd_in_vaddr=[N,768] (or [N,1536] video) FP32 patches;
                                    * hidden_out_vaddr=[M,2048] FP32 embeddings;
                                    * aux_vaddr=Q4_RGN_VISION_WEIGHTS base (.q4v header+dir+data) */
+
+    /* Wave-13C Layer-Major Weight-Stationary Dense Projections (K_super <= 1024) */
+    Q4_OP_TWO_PASS_DENSE_PRE  = 25, /* Pre-causal weight-stationary dense (mHC_attn + GDN/QSA proj) */
+    Q4_OP_TWO_PASS_DENSE_POST = 26, /* Post-causal weight-stationary dense (o_proj + mHC_mlp + router + shared) */
 
     /* Diagnostics, verification & A/B benchmarking */
     Q4_OP_DEBUG_DUMP_TENSOR = 30, /* Copy named intermediate tensor buffer to host dump buf */
@@ -161,7 +169,8 @@ typedef enum q4_region_kind_e {
     Q4_RGN_EXP_SLOT_TABLE   = 12,/* q4_exp_cache_hdr_t + q4_exp_slot_t[max_slots] */
     Q4_RGN_CHECKPOINT       = 13,/* Optional state save/restore slot */
     Q4_RGN_TIER1_STAGING    = 14,/* 64-128 MiB Tier-1 DSP VA ping-pong staging ring (from Tier-2 warm RAM / Tier-3 UFS) */
-    Q4_RGN_VISION_WEIGHTS   = 15 /* Transient .q4v (Q4V1) ViT weights mapped ONLY on multimodal turns (0 MB text-only RAM) */
+    Q4_RGN_VISION_WEIGHTS   = 15, /* Transient .q4v (Q4V1) ViT weights mapped ONLY on multimodal turns (0 MB text-only RAM) */
+    Q4_RGN_IO_CTRL          = 16  /* Wave-15A-2 / 14C-2: 128 KiB fast-sync RPCMEM control + decode I/O slab */
 } q4_region_kind_t;
 
 /* FastRPC latency QoS modes (DSPRPC_CONTROL_LATENCY in SDK 6.7 remote.h) */
@@ -216,6 +225,9 @@ typedef enum q4_region_kind_e {
 #define Q4_STEP_FLAG_RESIDUAL_OUT      (1u << 21)/* Layer-major whole-prompt prefill (v3.7/arm13): when used with LAYER_RANGE
                                                   * and end_layer < n_layers, store ctx->buf_R float[batch_k, 8192] FP32
                                                   * verbatim to hidden_out_vaddr (@96) upon completing end_layer - 1. */
+#define Q4_STEP_FLAG_TAPS_DSP_LOCAL    (1u << 22)/* Wave-15A-2: Keep df_taps hot in DSP L2 (0 clean in verify, 0 inval in context) */
+#define Q4_STEP_FLAG_TREE_VERIFY       (1u << 23)/* Wave-14C-2: K<=8 DFS spine-tree verify (arg[5..6]) & winning-path commit (arg[0]) */
+#define Q4_STEP_FLAG_DENSE_BATCHED     (1u << 24)/* Wave-13C: PASS_A consumes pre-projected dense_io (causal Phase A2 only) */
 
 /* Q4_OP_VISION_VIT_ENCODE arg[3] flags (cmd.flags still carries Q4_STEP_FLAG_USE_HMX / REF_C) */
 #define Q4_VIS_ENC_FLAG_STILL          0u        /* embd_in_vaddr holds [N, 768] still-image patches */
@@ -380,7 +392,82 @@ typedef struct q4_kv_paging_desc_s {
 Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t must be 128 bytes");
 
 /* Completion flags (q4_cpl_t.flags) */
-#define Q4_CPL_FLAG_GREEDY_INLINE (1u << 0) /* greedy_toks[0..7] & greedy_top1_f16[0..7] populated inline */
+#define Q4_CPL_FLAG_GREEDY_INLINE    (1u << 0)  /* greedy_toks[0..7] & greedy_top1_f16[0..7] populated inline */
+#define Q4_CPL_FLAG_DRAFT_TOP2       (1u << 1)  /* Wave-14C-2: Q4_RGN_IO_CTRL holds draft_toks_top2 + draft_p{1,2}_f16 */
+
+/* Q4_OP_PING capability bits advertised non-destructively in cpl->flags (0 on legacy skels) */
+#define Q4_DSP_CAP_SPEC_COMMIT_DRAFT (1u << 8)  /* Wave-15A-2: Q4_OP_SPEC_COMMIT_AND_DRAFT (19) + Q4_RGN_IO_CTRL */
+#define Q4_DSP_CAP_TWO_PASS_DENSE    (1u << 9)  /* Wave-13C: Q4_OP_TWO_PASS_DENSE_PRE (25) / POST (26) */
+#define Q4_DSP_CAP_TREE_VERIFY_K8    (1u << 10) /* Wave-14C-2: Q4_STEP_FLAG_TREE_VERIFY + Q4_CPL_FLAG_DRAFT_TOP2 */
+
+/* =========================================================================
+ * Wave-15A-2 / 14C-2: 128 KiB Fast-Sync Control + Decode I/O Slab (Q4_RGN_IO_CTRL)
+ * ========================================================================= */
+
+#define Q4_IO_CTRL_MAGIC             0x434F4934u /* "4IOC" */
+#define Q4_IO_CTRL_VER               1u
+#define Q4_IO_CTRL_TOTAL_BYTES       131072u     /* Exact 128 KiB */
+#define Q4_IO_CTRL_FLAG_MASK_VALID   (1u << 0)
+#define Q4_IO_CTRL_FLAG_WANT_TOP2    (1u << 1)
+
+typedef struct q4_io_ctrl_hdr_s {
+    uint32_t magic;            /* @0   Q4_IO_CTRL_MAGIC ("4IOC") */
+    uint32_t version;          /* @4   1 */
+    uint32_t flags;            /* @8   Q4_IO_CTRL_FLAG_* */
+    uint32_t mask_token_id;    /* @12  Cached DFlash2 mask_id (e.g., 248070) */
+    uint32_t commit_count;     /* @16  n_keep committed (1..8) */
+    uint32_t draft_steps;      /* @20  Requested next draft_n (0..7) */
+    uint32_t taps_pos_start;   /* @24  Base logical pos for DFlash2 context ingest */
+    uint32_t taps_flags;       /* @28  bit0=taps_dsp_local, bit1=tree_compact */
+    uint32_t anchor_token_id;  /* @32  Next cycle anchor token ID */
+    uint32_t draft_n_out;      /* @36  DSP-written actual drafted count */
+    uint8_t  win_path[8];      /* @40..47  Winning tree node indices (Wave-14C-2) */
+    uint8_t  tree_parent[8];   /* @48..55  Echo/staging of active tree parent_idx */
+    uint8_t  tree_depth[8];    /* @56..63  Echo/staging of active tree depth */
+    uint8_t  reserved[64];     /* @64..127 Zero-padded to 128 B */
+} q4_io_ctrl_hdr_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_io_ctrl_hdr_t) == 128, "q4_io_ctrl_hdr_t must be 128 bytes");
+
+typedef struct q4_io_ctrl_slab_s {
+    /* [0 .. 127] Control & metadata header (128 B) */
+    q4_io_ctrl_hdr_t hdr;
+
+    /* [128 .. 255] Input & output token ID arrays (128 B) */
+    uint32_t tokens_in[16];          /* @128..191  Input token IDs for verify (K <= 8) */
+    uint32_t out_tokens[16];         /* @192..255  Legacy mirror of argmax / drafted IDs */
+
+    /* [256 .. 383] 3D M-RoPE positions for decode/verify (128 B) */
+    int32_t  pos_3d[8][3];           /* @256..351  96 B */
+    uint8_t  pad_pos[32];            /* @352..383 */
+
+    /* [384 .. 511] Speculative verify & top-2 draft handoff (128 B) */
+    uint32_t verified_tokens[8];     /* @384..415  Target argmax tokens */
+    uint32_t draft_toks_top1[8];     /* @416..447  DFlash2 top-1 drafted IDs [0..6] */
+    uint32_t draft_toks_top2[8];     /* @448..479  DFlash2 runner-up IDs [0..6] (Wave-14C-2) */
+    uint16_t draft_p1_f16[8];        /* @480..495  Top-1 selector probability (FP16) */
+    uint16_t draft_p2_f16[8];        /* @496..511  Top-2 selector probability (FP16) */
+
+    /* [512 .. 4,607] Next-cycle DFlash2 anchor embedding (4,096 B) */
+    uint16_t anchor_embd_bf16[2048]; /* @512..4607 Single BF16 row for next anchor token */
+
+    /* [4,608 .. 8,703] Persistent DFlash2 mask_id embedding (4,096 B, written ONCE at init!) */
+    uint16_t mask_embd_bf16[2048];   /* @4608..8703 Cached BF16 row for mask_token_id */
+
+    /* [8,704 .. 41,471] Verify input token embeddings K <= 8 (32,768 B) */
+    uint16_t embd_in_bf16[8][2048];  /* @8704..41471 BF16 rows for verify block */
+
+    /* [41,472 .. 74,239] Layer-1 Engram PLE rows K <= 8 (32,768 B) */
+    uint16_t ple_emb_bf16[8][2048];  /* @41472..74239 Host O_DIRECT gathered BF16 PLE */
+
+    /* [74,240 .. 107,007] Optional FP32 override staging K <= 4 (32,768 B) */
+    float    embd_in_f32[4][2048];   /* @74240..107007 */
+
+    /* [107,008 .. 131,071] Reserved aligned headroom (24,064 B) */
+    uint8_t  reserved[24064];
+} q4_io_ctrl_slab_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_io_ctrl_slab_t) == 131072, "q4_io_ctrl_slab_t must be 128 KiB");
 
 typedef struct q4_miss_entry_s {
     uint16_t layer_id;         /* Written by DSP */
@@ -690,6 +777,20 @@ static inline uint16_t q4_unpack_expert_id(uint32_t packed_key) {
 
 static inline uint32_t q4_va_is_ext40(uint64_t dsp_vaddr) {
     return ((dsp_vaddr >> 32) != 0ULL) ? 1u : 0u;
+}
+
+static inline uint64_t q4_pack_u8x8(const uint8_t v[8]) {
+    uint64_t out = 0ULL;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        out |= ((uint64_t)v[i]) << (8u * i);
+    }
+    return out;
+}
+
+static inline void q4_unpack_u8x8(uint64_t packed, uint8_t out[8]) {
+    for (uint32_t i = 0u; i < 8u; i++) {
+        out[i] = (uint8_t)((packed >> (8u * i)) & 0xFFu);
+    }
 }
 
 #undef Q4_IPC_STATIC_ASSERT

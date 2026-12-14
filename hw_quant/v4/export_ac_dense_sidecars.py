@@ -90,12 +90,32 @@ Q4_QT_F16 = 1
 Q4_QT_BF16 = 2
 Q4_QT_HVX_Q8_G64 = 40
 Q4_QT_HVX_W6_G64 = 41
+Q4_QT_HVX_FITQ_T2 = 60
+Q4_QT_HVX_FITQ_T2P5 = 61
+Q4_QT_HVX_FITQ_T3 = 62
+Q4_QT_HVX_FITQ_T4 = 63
 
 # Layout & swizzle modes
 Q4_LAYOUT_ROW_MAJOR = 3
 Q4_LAYOUT_HVX_TILE32 = 5
+Q4_LAYOUT_HVX_FITQ32 = 7
 Q4_SWZ_NONE = 0
 Q4_SWZ_HVX_TILE32 = 5
+
+# FITQ FTQ1 header constants (1:1 with include/q4_format.h & merge_v4_fitq_q4rm.py)
+Q4_FITQ_MAT_MAGIC = 0x31515446  # "FTQ1" LE
+Q4_FITQ_FLAG_IN_SIGNS = 1 << 0
+Q4_FITQ_FLAG_OUT_SIGNS = 1 << 1
+Q4_FITQ_FLAG_POST_SV = 1 << 2
+_FTQ1_HDR_FMT = "<I4H2IfI4I84s"
+assert struct.calcsize(_FTQ1_HDR_FMT) == 128
+FITQ_T4_WC = 32
+FITQ_T4_CODE_ID = 3
+FITQ_T4_C256 = 7296
+FITQ_T4_UNIT_F32 = 0.120198838412761690  # 0x3DF62ACF (0-ULP vs fitq_ref.h)
+_FITQ_SYA_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
+_FITQ_Q3_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
+_FITQ_Q3_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 
 # Tensor flags (`q4_tensor_desc_t.flags`)
 Q4_TFLAG_PAGE_ALIGNED = 1 << 4   # 0x010
@@ -198,6 +218,22 @@ F16_FASTPATH_TIDS = frozenset({
 SIGNED_FWHT_TIDS = frozenset({
     Q4_TID_OUTPUT_HC_UP, Q4_TID_HC_ATTN_UP, Q4_TID_HC_FFN_UP, Q4_TID_OUTPUT_LM_HEAD,
 })
+
+# Wave-12: Dense attention/GDN matrices eligible for native zero-dequant FTQ1 (FITQ-t4) packing
+NATIVE_FITQ_T4_DENSE_TIDS = frozenset({
+    Q4_TID_GDN_QKV,      # 27: linear_attn.in_proj_qkv [8192, 2048]
+    Q4_TID_GDN_GATE,     # 28: linear_attn.in_proj_z   [4096, 2048]
+    Q4_TID_SSM_OUT,      # 26: linear_attn.out_proj    [2048, 4096]
+    Q4_TID_ATTN_Q,       # 40: self_attn.q_proj        [8192, 2048]
+    Q4_TID_ATTN_OUTPUT,  # 45: self_attn.o_proj        [2048, 4096]
+})
+_NATIVE_FITQ_SUBKEY_TO_TID: Dict[str, int] = {
+    "linear_attn.in_proj_qkv.weight": Q4_TID_GDN_QKV,
+    "linear_attn.in_proj_z.weight":   Q4_TID_GDN_GATE,
+    "linear_attn.out_proj.weight":    Q4_TID_SSM_OUT,
+    "self_attn.q_proj.weight":        Q4_TID_ATTN_Q,
+    "self_attn.o_proj.weight":        Q4_TID_ATTN_OUTPUT,
+}
 
 # Exact canonical shapes `(tid -> (expected_shape_tuple, is_f32_control))` in row-major PyTorch/NumPy order
 CANONICAL_TID_SHAPES: Dict[int, Tuple[Tuple[int, ...], bool]] = {
@@ -591,6 +627,335 @@ def quantize_w6_g64_tile32(
     if aud["subnormal"] != 0:
         raise ValueError(f"{label}: W6_G64 produced {aud['subnormal']} subnormal scales")
     return blob, aud, sqnr_db
+
+
+# =============================================================================
+# 1b. Wave-12 Native Dense FTQ1 (`FITQ-t4`) Zero-Dequant Packing & Math Verifier
+# =============================================================================
+
+def ftq1_dense_layout(n_rows: int, n_cols: int, w_c: int, has_in: bool, has_out: bool) -> Tuple[int, int, int, int, int]:
+    """Return exact 128B-aligned `(tiles_off, srow_off, insign_off, outsign_off, total_bytes)`."""
+    if n_rows <= 0 or (n_rows % 512) != 0:
+        raise ValueError(f"FTQ1 requires n_rows % 512 == 0, got {n_rows}")
+    if n_cols <= 0 or (n_cols % 16) != 0:
+        raise ValueError(f"FTQ1 requires n_cols % 16 == 0, got {n_cols}")
+    tiles_off = 128
+    tiles_bytes = (n_rows // 16) * (n_cols // 16) * w_c * 4
+    srow_off = align_up(tiles_off + tiles_bytes, Q4_ALIGN_VEC)
+    cur = srow_off + n_rows * 2
+    if has_in:
+        insign_off = align_up(cur, Q4_ALIGN_VEC)
+        cur = insign_off + (n_cols // 8)
+    else:
+        insign_off = 0
+    if has_out:
+        outsign_off = align_up(cur, Q4_ALIGN_VEC)
+        cur = outsign_off + (n_rows // 8)
+    else:
+        outsign_off = 0
+    return tiles_off, srow_off, insign_off, outsign_off, align_up(cur, Q4_ALIGN_VEC)
+
+
+def pack_fitq_sign_bits(arr: np.ndarray, expected_len: int) -> np.ndarray:
+    """Normalize packed uint8 bitmask `[expected_len/8]` or +-1 vector `[expected_len]` -> uint8[expected_len/8]."""
+    a = np.asarray(arr)
+    n_bytes = expected_len // 8
+    if a.dtype == np.uint8 and a.size == n_bytes:
+        return np.ascontiguousarray(a.ravel(), dtype=np.uint8)
+    if a.size == expected_len:
+        bits = (a.ravel().astype(np.float32) < 0.0).astype(np.uint8)
+        return np.ascontiguousarray(np.packbits(bits, bitorder="little"), dtype=np.uint8)
+    raise ValueError(f"Bad FITQ sign array shape={a.shape} dtype={a.dtype} for expected_len={expected_len}")
+
+
+def permute_fitq_dense_gdn_vhead(
+    tid: int,
+    tiles_u32: np.ndarray,
+    s_row_f16: np.ndarray,
+    in_signs_u8: Optional[np.ndarray],
+    out_signs_u8: Optional[np.ndarray],
+    *,
+    rot_in: int,
+    rot_out: int,
+    src_vhead_order: str = "grouped",
+) -> Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]]:
+    """Permute raw FITQ-t4 tiles, s_row, and sign bitmasks from HF grouped [16,2,128] -> Harmony tiled [2,16,128]
+    with ZERO dequantization / requantization.
+
+    Returns `(tiles_out, s_row_out, in_signs_out, out_signs_out)`, or `None` if the source
+    uses HF grouped columns on `linear_attn.out_proj` with `rot_in > 128` (since block-diagonal
+    H_512 mixes non-adjacent grouped V-heads and cannot commute with 128-col V-head permutation).
+    """
+    nt_r, nt_c, w_c = tiles_u32.shape
+    n_rows, n_cols = nt_r * 16, nt_c * 16
+    if src_vhead_order not in ("grouped", "tiled"):
+        raise ValueError(f"Unsupported src_vhead_order={src_vhead_order!r}")
+    if src_vhead_order == "tiled" or tid in (Q4_TID_ATTN_Q, Q4_TID_ATTN_OUTPUT):
+        return (
+            np.ascontiguousarray(tiles_u32, dtype="<u4"),
+            np.ascontiguousarray(s_row_f16, dtype="<f2"),
+            None if in_signs_u8 is None else np.ascontiguousarray(in_signs_u8, dtype=np.uint8),
+            None if out_signs_u8 is None else np.ascontiguousarray(out_signs_u8, dtype=np.uint8),
+        )
+
+    if tid == Q4_TID_GDN_QKV:
+        if n_rows != 8192 or rot_out > 128 or (128 % max(rot_out, 1)) != 0:
+            return None
+        t_out = np.ascontiguousarray(tiles_u32, dtype="<u4").copy()
+        t_out[256:] = gdn_vhead_grouped_to_tiled_axis0_np(t_out[256:], 8)
+        sr_out = np.ascontiguousarray(s_row_f16, dtype="<f2").copy()
+        sr_out[4096:] = gdn_vhead_grouped_to_tiled_axis0_np(sr_out[4096:], 128)
+        os_out = None
+        if out_signs_u8 is not None:
+            os_out = np.ascontiguousarray(out_signs_u8, dtype=np.uint8).copy()
+            os_out[512:] = gdn_vhead_grouped_to_tiled_axis0_np(os_out[512:], 16)
+        return t_out, sr_out, (None if in_signs_u8 is None else np.ascontiguousarray(in_signs_u8, dtype=np.uint8)), os_out
+
+    if tid == Q4_TID_GDN_GATE:
+        if n_rows != 4096 or rot_out > 128 or (128 % max(rot_out, 1)) != 0:
+            return None
+        t_out = np.ascontiguousarray(gdn_vhead_grouped_to_tiled_axis0_np(tiles_u32, 8), dtype="<u4")
+        sr_out = np.ascontiguousarray(gdn_vhead_grouped_to_tiled_axis0_np(s_row_f16, 128), dtype="<f2")
+        os_out = (
+            np.ascontiguousarray(gdn_vhead_grouped_to_tiled_axis0_np(out_signs_u8, 16), dtype=np.uint8)
+            if out_signs_u8 is not None else None
+        )
+        return t_out, sr_out, (None if in_signs_u8 is None else np.ascontiguousarray(in_signs_u8, dtype=np.uint8)), os_out
+
+    if tid == Q4_TID_SSM_OUT:
+        # Column permutation of 128-col V-heads commutes with H_{rot_in} iff rot_in divides 128!
+        if n_cols != 4096 or rot_in > 128 or (128 % max(rot_in, 1)) != 0:
+            return None
+        t_out = np.ascontiguousarray(
+            tiles_u32.reshape(nt_r, 16, 2, 8, w_c).transpose(0, 2, 1, 3, 4).reshape(nt_r, nt_c, w_c),
+            dtype="<u4",
+        )
+        is_out = (
+            np.ascontiguousarray(gdn_vhead_grouped_to_tiled_axis0_np(in_signs_u8, 16), dtype=np.uint8)
+            if in_signs_u8 is not None else None
+        )
+        return (
+            t_out,
+            np.ascontiguousarray(s_row_f16, dtype="<f2"),
+            is_out,
+            None if out_signs_u8 is None else np.ascontiguousarray(out_signs_u8, dtype=np.uint8),
+        )
+
+    return None
+
+
+def build_dense_ftq1_t4_blob(
+    tiles_u32: np.ndarray,
+    s_row_f16: np.ndarray,
+    *,
+    in_signs_u8: Optional[np.ndarray],
+    out_signs_u8: Optional[np.ndarray],
+    rot_in: int,
+    rot_out: int,
+    unit_f32: float = FITQ_T4_UNIT_F32,
+    post_sv: bool = True,
+    label: str = "FTQ1_T4",
+) -> Tuple[bytes, Dict[str, Any]]:
+    """Build a self-contained 128B-aligned dense `FTQ1` (`Q4_QT_HVX_FITQ_T4`) blob (bit-exact vs `merge_v4_fitq_q4rm`)."""
+    nt_r, kt, w_c = tiles_u32.shape
+    if w_c != FITQ_T4_WC:
+        raise ValueError(f"{label}: expected FITQ-t4 W_c=32, got {w_c}")
+    n_rows, n_cols = nt_r * 16, kt * 16
+    if n_rows % 512 != 0 or n_cols % 16 != 0:
+        raise ValueError(f"{label}: incompatible FTQ1 shape ({n_rows}, {n_cols})")
+    sr_f16 = np.ascontiguousarray(s_row_f16, dtype="<f2").reshape(n_rows)
+    aud = audit_fp16_scales_strict(sr_f16, label)
+
+    in_b = pack_fitq_sign_bits(in_signs_u8, n_cols).tobytes() if in_signs_u8 is not None else None
+    out_b = pack_fitq_sign_bits(out_signs_u8, n_rows).tobytes() if out_signs_u8 is not None else None
+    flags = 0
+    if in_b is not None:
+        flags |= Q4_FITQ_FLAG_IN_SIGNS
+    if out_b is not None:
+        flags |= Q4_FITQ_FLAG_OUT_SIGNS
+    if post_sv:
+        flags |= Q4_FITQ_FLAG_POST_SV
+
+    tiles_off, srow_off, insign_off, outsign_off, total_b = ftq1_dense_layout(
+        n_rows, n_cols, w_c, in_b is not None, out_b is not None,
+    )
+    arr_u32 = tiles_u32.view(np.uint32) if tiles_u32.dtype == np.int32 else np.asarray(tiles_u32, dtype=np.uint32)
+    t32 = np.ascontiguousarray(
+        arr_u32.reshape(nt_r // 32, 32, kt, w_c).transpose(0, 2, 3, 1),
+        dtype="<u4",
+    ).tobytes()
+
+    buf = bytearray(total_b)
+    struct.pack_into(
+        _FTQ1_HDR_FMT, buf, 0,
+        Q4_FITQ_MAT_MAGIC, FITQ_T4_CODE_ID, flags, int(rot_in), int(rot_out),
+        n_rows, n_cols, float(unit_f32), FITQ_T4_C256,
+        tiles_off, srow_off, insign_off, outsign_off,
+        b"\x00" * 84,
+    )
+    buf[tiles_off:tiles_off + len(t32)] = t32
+    sr_bytes = sr_f16.view("<u2").tobytes()
+    buf[srow_off:srow_off + len(sr_bytes)] = sr_bytes
+    if in_b is not None:
+        buf[insign_off:insign_off + len(in_b)] = in_b
+    if out_b is not None:
+        buf[outsign_off:outsign_off + len(out_b)] = out_b
+    return bytes(buf), aud
+
+
+def _hadamard_block_np(size: int) -> np.ndarray:
+    h = np.array([[1.0]], dtype=np.float32)
+    while h.shape[0] < size:
+        h = np.block([[h, h], [h, -h]])
+    return h * np.float32(1.0 / math.sqrt(float(size)))
+
+
+def decode_ftq1_blob_f32_np(blob: bytes) -> np.ndarray:
+    """Pure-NumPy exact reference decoder for `FTQ1` (`t2`/`t2p5`/`t3`/`t4`) blobs -> unrotated FP32 `[N, K]`."""
+    mh = struct.unpack_from(_FTQ1_HDR_FMT, blob, 0)
+    magic, cid, flg, rot_in, rot_out, n_rows, n_cols, unit_f32, c256, toff, soff, ioff, ooff, _ = mh
+    if magic != Q4_FITQ_MAT_MAGIC:
+        raise ValueError(f"Bad FTQ1 magic {magic:#x}")
+    wc_map = {0: (16, 8, 16), 1: (20, 10, 20), 2: (24, 12, 24), 3: (32, 8, 16)}
+    if cid not in wc_map:
+        raise ValueError(f"Unsupported FTQ1 code_id={cid}")
+    w_c, k_s, n_coarse = wc_map[cid]
+    nt_r, kt = n_rows // 16, n_cols // 16
+    r_bands = nt_r // 32
+    t32 = np.frombuffer(blob, dtype="<u4", count=r_bands * kt * w_c * 32, offset=toff)
+    tiles = t32.reshape(r_bands, kt, w_c, 32).transpose(0, 3, 1, 2).reshape(nt_r * kt, w_c)
+
+    out_u8 = np.empty((nt_r * kt, 256), dtype=np.uint8)
+    total_bits = n_coarse * 32
+    for t in range(64):
+        end_bit = ((t + 1) * k_s) % total_bits
+        start_bit = (end_bit + total_bits - 32) % total_bits
+        wi, bo = start_bit >> 5, start_bit & 31
+        if bo == 0:
+            x = tiles[:, wi]
+        else:
+            x = ((tiles[:, wi] << np.uint32(bo)) | (tiles[:, (wi + 1) % n_coarse] >> np.uint32(32 - bo))).astype(np.uint32)
+        ph = t & 3
+        if cid == 3:
+            a = (x.astype(np.uint64) * np.uint64(_FITQ_Q3_K0[ph])) & np.uint64(0xFFFFFFFF)
+            b = (x.astype(np.uint64) * np.uint64(_FITQ_Q3_K1[ph])) & np.uint64(0xFFFFFFFF)
+            c = (a & np.uint64(0x0F0F0F0F)) + ((a >> np.uint64(4)) & np.uint64(0x0F0F0F0F)) + (b & np.uint64(0x0F0F0F0F))
+            fw = (tiles[:, 16 + (t >> 2)].astype(np.uint64) >> np.uint64(2 * ph)) & np.uint64(0x03030303)
+            packed = ((c + (fw << np.uint64(2))) & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+        else:
+            r1 = (x.astype(np.uint64) * np.uint64(_FITQ_SYA_K[ph])) & np.uint64(0xFFFFFFFF)
+            y = r1 & np.uint64(0x87878787)
+            packed = ((r1 + y + (y << np.uint64(4))) & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+        out_u8[:, t * 4 + 0] = (packed & np.uint32(0xFF)).astype(np.uint8)
+        out_u8[:, t * 4 + 1] = ((packed >> np.uint32(8)) & np.uint32(0xFF)).astype(np.uint8)
+        out_u8[:, t * 4 + 2] = ((packed >> np.uint32(16)) & np.uint32(0xFF)).astype(np.uint8)
+        out_u8[:, t * 4 + 3] = ((packed >> np.uint32(24)) & np.uint32(0xFF)).astype(np.uint8)
+
+    w = (out_u8.astype(np.float32) - np.float32(c256 / 256.0)) * np.float32(unit_f32)
+    w = w.reshape(nt_r, kt, 16, 16).transpose(0, 2, 1, 3).reshape(n_rows, n_cols)
+    sr = np.frombuffer(blob, dtype="<f2", count=n_rows, offset=soff).astype(np.float32)
+    w = w * sr[:, None]
+
+    # W = D_out * H_{rot_out} * diag(s_row) * W_tilde * H_{rot_in} * D_in
+    if rot_in > 1:
+        h_in = _hadamard_block_np(rot_in)
+        w = (w.reshape(n_rows, n_cols // rot_in, rot_in) @ h_in).reshape(n_rows, n_cols)
+    if flg & Q4_FITQ_FLAG_IN_SIGNS:
+        ib = np.frombuffer(blob, dtype=np.uint8, count=n_cols // 8, offset=ioff)
+        s_in = np.where(np.unpackbits(ib, bitorder="little")[:n_cols], -1.0, 1.0).astype(np.float32)
+        w = w * s_in[None, :]
+    if rot_out > 1:
+        h_out = _hadamard_block_np(rot_out)
+        w = np.einsum("ab,gbk->gak", h_out, w.reshape(n_rows // rot_out, rot_out, n_cols)).reshape(n_rows, n_cols)
+    if flg & Q4_FITQ_FLAG_OUT_SIGNS:
+        ob = np.frombuffer(blob, dtype=np.uint8, count=n_rows // 8, offset=ooff)
+        s_out = np.where(np.unpackbits(ob, bitorder="little")[:n_rows], -1.0, 1.0).astype(np.float32)
+        w = w * s_out[:, None]
+    return np.ascontiguousarray(w, dtype=np.float32)
+
+
+def _resolve_native_fitq_key(raw_key: str) -> Optional[Tuple[str, int, int]]:
+    """If `raw_key` is one of the 5 FITQ-t4 eligible dense attention/GDN projections, return `(canonical, tid, lid)`."""
+    k = _canonical_hf_key(raw_key)
+    m = _LAYER_RE.match(k)
+    if not m:
+        return None
+    lid = int(m.group(1))
+    sub = m.group(2)
+    tid = _NATIVE_FITQ_SUBKEY_TO_TID.get(sub)
+    if tid is None or not (0 <= lid < 40):
+        return None
+    return k, tid, lid
+
+
+def _try_extract_native_fitq_t4_from_hx(
+    hx: Any,
+    raw_key: str,
+    tid: int,
+    *,
+    src_vhead_order: str = "grouped",
+) -> Tuple[Optional[Tuple[bytes, Dict[str, Any], Tuple[int, int], Dict[str, Any]]], Optional[str]]:
+    """Try zero-dequant raw `FTQ1` (`FITQ-t4`) extraction from an open `HxFile` (or mock).
+
+    Returns `((blob, scale_audit, shape, fitq_meta), None)` on native pack, or
+    `(None, reason_str)` when the tensor is not `t4` or cannot be permuted losslessly.
+    """
+    ent = hx.entry(raw_key) if hasattr(hx, "entry") else hx.tensors[raw_key]
+    if str(ent.get("kind", "")) != "packed":
+        return None, "not_packed"
+    code = str(ent.get("code", ""))
+    if code != "t4":
+        return None, f"code_{code or 'unknown'}"
+    shape_raw = ent.get("shape")
+    if not shape_raw or len(shape_raw) != 2:
+        return None, "bad_shape"
+    n_rows, n_cols = int(shape_raw[0]), int(shape_raw[1])
+    if (n_rows % 512) != 0 or (n_cols % 16) != 0:
+        return None, "unaligned_shape"
+    rot_in = int(ent.get("rot_in", 512))
+    rot_out = int(ent.get("rot_out", 1))
+    if rot_in > 512 or (rot_in > 1 and ((rot_in & (rot_in - 1)) != 0 or (n_cols % rot_in) != 0)):
+        return None, f"rot_in_{rot_in}"
+    if rot_out > 128 or (rot_out > 1 and ((rot_out & (rot_out - 1)) != 0 or (n_rows % rot_out) != 0)):
+        return None, f"rot_out_{rot_out}"
+
+    if not hasattr(hx, "_raw"):
+        return None, "no_raw_accessor"
+    streams = np.ascontiguousarray(hx._raw(raw_key, "streams")).view("<u4").reshape(n_rows // 16, n_cols // 16, FITQ_T4_WC)
+    s_row = np.ascontiguousarray(hx._raw(raw_key, "s_row")).view("<f2").reshape(n_rows)
+    in_signs = None
+    if ent.get("sign_in") is not None:
+        in_signs = pack_fitq_sign_bits(hx._raw(ent["sign_in"], "bits"), n_cols)
+    elif ent.get("has_in_signs"):
+        in_signs = pack_fitq_sign_bits(hx._raw(raw_key, "in_signs"), n_cols)
+    out_signs = None
+    if rot_out > 1:
+        out_signs = pack_fitq_sign_bits(hx._raw(raw_key, "out_signs"), n_rows)
+
+    perm = permute_fitq_dense_gdn_vhead(
+        tid, streams, s_row, in_signs, out_signs,
+        rot_in=rot_in, rot_out=rot_out, src_vhead_order=src_vhead_order,
+    )
+    if perm is None:
+        return None, f"rot_in_gt_128_grouped_out_proj(rot_in={rot_in})"
+    t_perm, sr_perm, is_perm, os_perm = perm
+    unit_v = float(ent.get("unit", FITQ_T4_UNIT_F32))
+    blob, aud = build_dense_ftq1_t4_blob(
+        t_perm, sr_perm,
+        in_signs_u8=is_perm, out_signs_u8=os_perm,
+        rot_in=rot_in, rot_out=rot_out,
+        unit_f32=unit_v, post_sv=True, label=raw_key,
+    )
+    fitq_meta = {
+        "code": "t4",
+        "code_id": FITQ_T4_CODE_ID,
+        "rot_in": rot_in,
+        "rot_out": rot_out,
+        "has_in_signs": is_perm is not None,
+        "has_out_signs": os_perm is not None,
+        "src_vhead_order": src_vhead_order,
+    }
+    return (blob, aud, (n_rows, n_cols), fitq_meta), None
 
 
 # =============================================================================
@@ -1043,13 +1408,20 @@ def export_sidecars_from_source(
     *,
     dense_policy: str = "v4-hybrid",
     upgrade_w6_to_q8: bool = False,
+    native_fitq_t4_dense: bool = False,
+    src_vhead_order: str = "grouped",
     base_q4rm: Optional[Path] = None,
     audit_vs_base: bool = False,
     torch_device: Optional[str] = None,
     strict_value_checks: bool = True,
 ) -> Dict[str, Any]:
     """Stream EVERY dense/control + `lm_head` + `ple_proj` tensor from an open `HxFile` (or mock)
-    and emit `ac_dense_all.q4sc`, `lm_head_w6_g64.q4sc`, `ple_proj_bf16.q4sc`, and JSON reports."""
+    and emit `ac_dense_all.q4sc`, `lm_head_w6_g64.q4sc`, `ple_proj_bf16.q4sc`, and JSON reports.
+
+    When `native_fitq_t4_dense=True`, eligible `FITQ-t4` dense attention/GDN matrices
+    (`in_proj_qkv`, `in_proj_z`, `out_proj`, `q_proj`, `o_proj`) are packed directly as raw
+    `"FTQ1"` blobs (`Q4_QT_HVX_FITQ_T4=63`, `Q4_LAYOUT_HVX_FITQ32=7`) with ZERO dequant/requant.
+    """
     t0 = time.time()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1071,6 +1443,8 @@ def export_sidecars_from_source(
     sqnr_samples: Dict[str, List[float]] = {}
     base_cos_audit: List[Dict[str, Any]] = []
     skipped_keys: List[str] = []
+    native_fitq_packed: List[str] = []
+    native_fitq_fallbacks: Dict[str, List[str]] = {}
 
     dense_tmp = dense_q4sc_path.with_suffix(".q4sc.tmp")
     dense_cursor = 0
@@ -1083,6 +1457,64 @@ def export_sidecars_from_source(
             if should_skip_fitq_key(raw_key, ekind):
                 skipped_keys.append(raw_key)
                 continue
+
+            # Wave-12: Zero-dequant raw FTQ1-t4 fast path for eligible packed t4 dense mats!
+            if native_fitq_t4_dense:
+                resolved_nf = _resolve_native_fitq_key(raw_key)
+                if resolved_nf is not None:
+                    logical_name, tid, lid = resolved_nf
+                    nf_res, nf_reason = _try_extract_native_fitq_t4_from_hx(
+                        hx, raw_key, tid, src_vhead_order=src_vhead_order
+                    )
+                    if nf_res is not None:
+                        blob, aud, oshape, fitq_meta = nf_res
+                        exp_shape, exp_is_f32 = CANONICAL_TID_SHAPES[tid]
+                        if oshape != exp_shape or exp_is_f32:
+                            raise AssertionError(f"{logical_name}: native FTQ1 shape {oshape} != {exp_shape}")
+                        by_source_kind[ekind] = by_source_kind.get(ekind, 0) + 1
+                        fstats = by_target_fmt.setdefault("HVX_FITQ_T4", {"count": 0, "raw_bytes": 0, "est_p12_bytes": 0})
+                        fstats["count"] += 1
+                        fstats["raw_bytes"] += len(blob)
+                        fstats["est_p12_bytes"] += len(blob)
+                        aligned_off = align_up(dense_cursor, Q4_ALIGN_VEC)
+                        if aligned_off > dense_cursor:
+                            pad = b"\x00" * (aligned_off - dense_cursor)
+                            f_dense.write(pad)
+                            dense_hasher.update(pad)
+                            dense_cursor = aligned_off
+                        meta_rec: Dict[str, Any] = {
+                            "name": logical_name,
+                            "source_fitq_kind": ekind,
+                            "tid": int(tid),
+                            "layer": int(lid),
+                            "fmt": "HVX_FITQ_T4",
+                            "fmt_id": Q4_QT_HVX_FITQ_T4,
+                            "layout_mode": Q4_LAYOUT_HVX_FITQ32,
+                            "swizzle_id": Q4_SWZ_NONE,
+                            "fwht": 0,
+                            "fwht_block": 0,
+                            "fwht_seed": 0,
+                            "group_size": 1,
+                            "scale_exp_bias": 0,
+                            "scale_dtype": 0,
+                            "n_planes": 1,
+                            "flags": 0,
+                            "mem_hint": Q4_MHINT_DENSE,
+                            "shape": [int(oshape[0]), int(oshape[1])],
+                            "offset": dense_cursor,
+                            "nbytes": len(blob),
+                            "sha256": sha256_bytes(blob),
+                            "scale_audit": aud,
+                            "fitq_meta": fitq_meta,
+                        }
+                        f_dense.write(blob)
+                        dense_hasher.update(blob)
+                        dense_cursor += len(blob)
+                        dense_entries.append(meta_rec)
+                        native_fitq_packed.append(logical_name)
+                        continue
+                    if nf_reason is not None:
+                        native_fitq_fallbacks.setdefault(nf_reason, []).append(logical_name)
 
             # Pull exact original-basis FP32 tensor (automatically applies AlphaCentauri s_row + V^T W~ U!)
             w_raw = hx.weight(raw_key)
@@ -1233,12 +1665,16 @@ def export_sidecars_from_source(
         "schema": "harmony_ac_dense_sidecar_export_v1",
         "dense_policy": dense_policy,
         "upgrade_w6_to_q8": bool(upgrade_w6_to_q8),
+        "native_fitq_t4_dense": bool(native_fitq_t4_dense),
+        "src_vhead_order": src_vhead_order,
         "elapsed_sec": round(time.time() - t0, 2),
         "counts": {
             "dense_exported": len(dense_entries),
             "lm_head_exported": 1 if lm_entry is not None else 0,
             "ple_proj_standalone": len(ple_entries_out),
             "total_exported": len(dense_entries) + (1 if lm_entry is not None else 0),
+            "native_fitq_t4_dense_packed": len(native_fitq_packed),
+            "native_fitq_t4_dense_fallbacks": {k: len(v) for k, v in sorted(native_fitq_fallbacks.items())},
             "skipped_keys": len(skipped_keys),
             "by_source_fitq_kind": by_source_kind,
         },
@@ -1581,6 +2017,115 @@ def run_selftest(base_q4rm_override: Optional[Path] = None) -> None:
         finally:
             verifier.close()
         print(f"  [PASS] 5. lm_head W6_G64 (fwht_seed=0x5134524D, flags=0x90) + C11 W6 max_abs=0.0 ({c_mode}) + extract_all_layers_from_fitq OK")
+
+        # 6. Wave-12: Zero-dequant native FITQ-t4 dense packing + GDN V-head permutation bit-exactness!
+        k_qkv = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+        k_z = "model.language_model.layers.0.linear_attn.in_proj_z.weight"
+        k_out_ok = "model.language_model.layers.0.linear_attn.out_proj.weight"
+        k_out_fb = "model.language_model.layers.2.linear_attn.out_proj.weight"
+        k_q = "model.language_model.layers.3.self_attn.q_proj.weight"
+        k_o = "model.language_model.layers.3.self_attn.o_proj.weight"
+        k_k = "model.language_model.layers.3.self_attn.k_proj.weight"
+        k_b = "model.language_model.layers.0.linear_attn.in_proj_b.weight"
+
+        def _mk_packed_t4(n_r: int, n_c: int, r_in: int, r_out: int) -> Dict[str, Any]:
+            st = rng.integers(0, 1 << 32, size=(n_r // 16, n_c // 16, 32), dtype=np.uint64).astype(np.uint32)
+            sr = rng.uniform(0.01, 0.05, size=(n_r,)).astype(np.float16)
+            ins = rng.integers(0, 256, size=(n_c // 8,), dtype=np.uint8)
+            outs = rng.integers(0, 256, size=(n_r // 8,), dtype=np.uint8) if r_out > 1 else None
+            return {"streams": st, "s_row": sr, "in_signs": ins, "out_signs": outs, "rot_in": r_in, "rot_out": r_out, "shape": [n_r, n_c]}
+
+        p_items = {
+            k_qkv:    _mk_packed_t4(8192, 2048, 512, 128),
+            k_z:      _mk_packed_t4(4096, 2048, 512, 128),
+            k_out_ok: _mk_packed_t4(2048, 4096, 128, 128),  # rot_in=128 commutes w/ grouped->tiled!
+            k_out_fb: _mk_packed_t4(2048, 4096, 512, 128),  # rot_in=512 grouped -> MUST fail-safe fallback!
+            k_q:      _mk_packed_t4(8192, 2048, 512, 128),
+            k_o:      _mk_packed_t4(2048, 4096, 512, 128),  # K=4096 -> 512 B in_signs!
+        }
+
+        class _NativeFitqMockHx:
+            def __init__(self) -> None:
+                self.weight_calls: List[str] = []
+                self._p = p_items
+                self._plain: Dict[str, np.ndarray] = {
+                    k_k: rng.normal(0.0, 0.03, (512, 2048)).astype(np.float32),
+                    k_b: rng.normal(0.0, 0.03, (32, 2048)).astype(np.float32),
+                }
+                self.tensors: Dict[str, Dict[str, Any]] = {}
+                self._signs: Dict[str, np.ndarray] = {}
+                for idx_k, (kk, vv) in enumerate(self._p.items()):
+                    sname = f"sign_in_{idx_k}"
+                    self._signs[sname] = vv["in_signs"]
+                    self.tensors[kk] = {
+                        "kind": "packed", "code": "t4", "shape": vv["shape"],
+                        "rot_in": vv["rot_in"], "rot_out": vv["rot_out"],
+                        "sign_in": sname, "unit": FITQ_T4_UNIT_F32,
+                    }
+                for kk, arr in self._plain.items():
+                    self.tensors[kk] = {"kind": "exact", "shape": list(arr.shape)}
+
+            def entry(self, name: str) -> Dict[str, Any]:
+                return self.tensors[name]
+
+            def _raw(self, name: str, field: str) -> np.ndarray:
+                if field == "bits":
+                    return self._signs[name]
+                return self._p[name][field]
+
+            def weight(self, name: str) -> np.ndarray:
+                self.weight_calls.append(name)
+                if name in self._plain:
+                    return self._plain[name]
+                vv = self._p[name]
+                raw_b, _ = build_dense_ftq1_t4_blob(
+                    vv["streams"], vv["s_row"],
+                    in_signs_u8=vv["in_signs"], out_signs_u8=vv["out_signs"],
+                    rot_in=vv["rot_in"], rot_out=vv["rot_out"],
+                )
+                return decode_ftq1_blob_f32_np(raw_b)
+
+        mhx = _NativeFitqMockHx()
+        rep_nf = export_sidecars_from_source(
+            mhx, td / "sc_nf", dense_policy="v4-hybrid",
+            native_fitq_t4_dense=True, src_vhead_order="grouped",
+        )
+        assert rep_nf["counts"]["native_fitq_t4_dense_packed"] == 5, f"Expected 5 native FTQ1 mats, got {rep_nf['counts']}"
+        # Confirm ZERO dequant/weight() calls on the 5 natively packed t4 mats!
+        for kk in (k_qkv, k_z, k_out_ok, k_q, k_o):
+            assert kk not in mhx.weight_calls, f"Unexpected dequant weight() call on native FTQ1 key {kk}!"
+        assert k_out_fb in mhx.weight_calls, "Expected rot_in=512 grouped out_proj to fall back cleanly to weight()!"
+
+        # Decode emitted FTQ1 blobs and assert bit-exact FP32 equivalence vs expand_and_normalize(hx.weight())!
+        nf_sc_p = td / "sc_nf" / "ac_dense_all.q4sc"
+        nf_loaded = mv4.load_dense_sidecars([nf_sc_p])
+        nf_bytes = nf_sc_p.read_bytes()
+        for kk, tid_k, lid_k in (
+            (k_qkv, Q4_TID_GDN_QKV, 0),
+            (k_z, Q4_TID_GDN_GATE, 0),
+            (k_out_ok, Q4_TID_SSM_OUT, 0),
+            (k_q, Q4_TID_ATTN_Q, 3),
+            (k_o, Q4_TID_ATTN_OUTPUT, 3),
+        ):
+            rec = nf_loaded[(tid_k, lid_k)]
+            assert rec["fmt_id"] == Q4_QT_HVX_FITQ_T4 and rec["layout_mode"] == Q4_LAYOUT_HVX_FITQ32
+            assert rec["swizzle_id"] == 0 and rec["fwht"] == 0 and rec["flags"] == 0
+            blob = nf_bytes[rec["offset"]:rec["offset"] + rec["nbytes"]]
+            w_from_ftq1 = decode_ftq1_blob_f32_np(blob)
+            w_ref = expand_and_normalize_qwen4_tensor(kk, mhx.weight(kk))[0][3]
+            max_diff = float(np.max(np.abs(w_from_ftq1 - w_ref)))
+            assert max_diff < 1e-5, f"{kk}: native FTQ1 GDN/QSA parity max_diff={max_diff}"
+            # Verify merge_v4_fitq_q4rm._apply_sidecar_to_tdesc sets exact FITQ32 fields and clears stale TILE32 bits!
+            td_m = [0] * 34
+            td_m[25], td_m[30], td_m[31], td_m[32] = 64, 64, 7, 5
+            mv4._apply_sidecar_to_tdesc(td_m, 4096, rec, compute_crc=True)
+            assert td_m[24] == Q4_QT_HVX_FITQ_T4 and td_m[26] == Q4_LAYOUT_HVX_FITQ32
+            assert td_m[25] == 0 and td_m[30] == 1 and td_m[31] == 0 and td_m[32] == 0
+        # Verify non-t4 mats kept optimal formats (k_proj -> Q8_G64, in_proj_b -> F16, grouped rot_in=512 out_proj -> W6_G64)
+        assert nf_loaded[(Q4_TID_ATTN_K, 3)]["fmt_id"] == Q4_QT_HVX_Q8_G64
+        assert nf_loaded[(Q4_TID_SSM_BETA, 0)]["fmt_id"] == Q4_QT_F16
+        assert nf_loaded[(Q4_TID_SSM_OUT, 2)]["fmt_id"] == Q4_QT_HVX_W6_G64
+        print("  [PASS] 6. Wave-12 --native-fitq-t4-dense: 5/5 zero-dequant FTQ1 mats (GDN V-head max_diff<1e-5, K=4096 512B signs, rot_in=512 grouped fallback) OK")
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -1603,6 +2148,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dense-policy", choices=sorted(DENSE_POLICY_BF16_TIDS.keys()), default="v4-hybrid",
                    help="Dense BF16 vs TILE32 policy (default: v4-hybrid -> -13.9 MiB post-P12 vs V4_base)")
     p.add_argument("--upgrade-w6-to-q8", action="store_true", help="Upgrade W6_G64 GDN/QSA dense projections to Q8_G64 (+220 MiB)")
+    p.add_argument("--native-fitq-t4-dense", action="store_true",
+                   help="Wave-12: pack eligible packed FITQ-t4 dense mats (in_proj_qkv/z, out_proj, q/o_proj) directly as raw FTQ1 (ZERO dequant/requant)")
+    p.add_argument("--src-vhead-order", choices=("grouped", "tiled"), default="grouped",
+                   help="Input GDN V-head ordering for --native-fitq-t4-dense (default: grouped for HF fitq_model_ac; tiled for Harmony-ordered FITQ)")
     p.add_argument("--base-q4rm", default=None, metavar="BASE.q4rm", help="Optional Harmony base .q4rm for 1:1 shape/contract validation")
     p.add_argument("--audit-vs-base", action="store_true", help="With --base-q4rm: fail closed if any F32 control tensor has cosine < 0.85 vs base")
     p.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"), help="Execution device for HxFile unrotation & TILE32 quantization")
@@ -1639,6 +2188,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             out_p,
             dense_policy=args.dense_policy,
             upgrade_w6_to_q8=args.upgrade_w6_to_q8,
+            native_fitq_t4_dense=args.native_fitq_t4_dense,
+            src_vhead_order=args.src_vhead_order,
             base_q4rm=Path(args.base_q4rm) if args.base_q4rm else None,
             audit_vs_base=args.audit_vs_base,
             torch_device=dev_str,

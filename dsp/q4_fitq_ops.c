@@ -588,15 +588,33 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     }
     q4_fitq_copy_section_safe(srow_ddr, mat_base, hdr->srow_off, rows * 2u, mat_max_bytes);
 
+    uint8_t *insign_heap = NULL;
+    uint8_t *outsign_heap = NULL;
     const uint8_t *in_signs = NULL;
     const uint8_t *out_signs = NULL;
-    if ((hdr->flags & Q4_FITQ_FLAG_IN_SIGNS) && (cols >> 3) <= sizeof(scratch->insign0)) {
-        q4_fitq_copy_section_safe(scratch->insign0, mat_base, hdr->insign_off, cols >> 3, mat_max_bytes);
-        in_signs = scratch->insign0;
+    if (hdr->flags & Q4_FITQ_FLAG_IN_SIGNS) {
+        const uint32_t isz = cols >> 3;
+        if (isz <= sizeof(scratch->insign0)) {
+            q4_fitq_copy_section_safe(scratch->insign0, mat_base, hdr->insign_off, isz, mat_max_bytes);
+            in_signs = scratch->insign0;
+        } else {
+            insign_heap = (uint8_t *)fitq_alloc128(isz);
+            if (!insign_heap) { free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
+            q4_fitq_copy_section_safe(insign_heap, mat_base, hdr->insign_off, isz, mat_max_bytes);
+            in_signs = insign_heap;
+        }
     }
-    if ((hdr->flags & Q4_FITQ_FLAG_OUT_SIGNS) && (rows >> 3) <= sizeof(scratch->outsign0)) {
-        q4_fitq_copy_section_safe(scratch->outsign0, mat_base, hdr->outsign_off, rows >> 3, mat_max_bytes);
-        out_signs = scratch->outsign0;
+    if (hdr->flags & Q4_FITQ_FLAG_OUT_SIGNS) {
+        const uint32_t osz = rows >> 3;
+        if (osz <= sizeof(scratch->outsign0)) {
+            q4_fitq_copy_section_safe(scratch->outsign0, mat_base, hdr->outsign_off, osz, mat_max_bytes);
+            out_signs = scratch->outsign0;
+        } else {
+            outsign_heap = (uint8_t *)fitq_alloc128(osz);
+            if (!outsign_heap) { free(insign_heap); free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
+            q4_fitq_copy_section_safe(outsign_heap, mat_base, hdr->outsign_off, osz, mat_max_bytes);
+            out_signs = outsign_heap;
+        }
     }
 
     int32_t *acc_heap = NULL;
@@ -610,7 +628,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     if (n_bands * splits > 12u) {
         const size_t need_acc = (size_t)n_bands * splits * 4u * 512u * sizeof(int32_t);
         acc_heap = (int32_t *)fitq_alloc128(need_acc);
-        if (!acc_heap) { free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
+        if (!acc_heap) { free(outsign_heap); free(insign_heap); free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
         acc_pool = acc_heap;
     }
 
@@ -626,7 +644,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
         xq_heap = (int8_t *)fitq_alloc128((size_t)4u * cols);
     }
     if ((!preq_x && cols > 2048u && !xrot_heap) || ((!preq_x || need_pad3_xq) && cols > 512u && !xq_heap)) {
-        free(xrot_heap); free(xq_heap); free(acc_heap); free(srow_heap); free(sc_heap);
+        free(xrot_heap); free(xq_heap); free(acc_heap); free(outsign_heap); free(insign_heap); free(srow_heap); free(sc_heap);
         return Q4_ERR_INTERNAL;
     }
     float  *xrot   = xrot_heap ? xrot_heap : scratch->xrot;
@@ -726,6 +744,8 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     free(xrot_heap);
     free(xq_heap);
     free(acc_heap);
+    free(outsign_heap);
+    free(insign_heap);
     free(srow_heap);
     free(sc_heap);
     return Q4_OK;

@@ -712,7 +712,7 @@ int check_dots(const uint8_t *q_u8, const int8_t *a_s8, int n_rows, int K, int c
 
 
 def _find_gcc() -> str:
-    for cand in (r"C:\msys64\ucrt64\bin\gcc.exe", shutil.which("gcc"), shutil.which("clang")):
+    for cand in (os.environ.get("CC"), shutil.which("gcc"), shutil.which("clang")):
         if cand and os.path.exists(cand):
             return cand
     raise RuntimeError("No C11 compiler (gcc/clang) found for fitq_ref.h parity test!")

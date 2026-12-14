@@ -10,6 +10,7 @@
 #include <hexagon_standalone.h>
 #include <hexagon_sim_timer.h>
 #include "q4_dsp_internal.h"
+#include "../../hw_quant/v4/fitq_ref.h"
 
 static uint16_t f32_to_bf16(float x) {
     uint32_t u; memcpy(&u, &x, 4);
@@ -8055,6 +8056,435 @@ done_col: ;
         printf("[AB] Wave-11B BS-S2 (1T sim, arch=%d): 64x64x256_u8s8 gemm=%llu epi=%llu (cos=%.8f hw_err=%.1e fp64_err=%.1e acc=%.1e fails=%d)\n",
                (int)__HEXAGON_ARCH__, cyc_bs_gemm, cyc_bs_epi, bs_cos,
                (double)bs_hw_err, (double)bs_max_err, (double)bs_acc_err, bs_fail);
+    }
+
+    /* =====================================================================
+     * Wave-12 (Arm 30a, V5-A): Dense FITQ-t4 Full-K W8A16 HMX Kernel Suite
+     *   Verifies all 5 new .S kernels in hmx_gemm_v81.S + q4_hmx_gemm_32xK_w8a16_v81:
+     *   1. q4_hvx_fitq_t4_unpack_crot_sym_v81 (1-way vs 8-way & 6-way K-split bit-exact)
+     *   2. q4_hmx_quant_act_u16_full_v81 (K=2048 w/ 50x spike + all-zero edge case)
+     *   3. q4_hmx_build_fitq_bias_w8a16_v81 (NEW 32-row HVX bias vs scalar C ref + A/B
+     *      pcycles + l2_w=0 + FP16 subnormal 0x0001 + K=4096 worst-case 15.2M overflow check)
+     *   4. q4_hmx_gemm_32xK_w8a16_v81 (K=2048 chained 2x1024 single-drain!)
+     *   5. q4_hmx_epi_fitq_w8a16_tile_v81 + q4_hvx_deswizzle_512_f32_v81 (cos>=0.999999 vs FP64!)
+     * ===================================================================== */
+    {
+        int v5a_fail = 0;
+        const uint32_t K = 2048u, N_KT = 128u;
+        static uint32_t v5_tiles[128u * 1024u]     __attribute__((aligned(128))); /* 512 KiB */
+        static uint8_t  v5_wgt_1w[16u * 32u * 2048u] __attribute__((aligned(128))); /* 1 MiB */
+        static uint8_t  v5_wgt_kw[16u * 32u * 2048u] __attribute__((aligned(128))); /* 1 MiB */
+        static int32_t  v5_sw_1w[512]              __attribute__((aligned(128)));
+        static uint32_t v5_l2_1w[512]              __attribute__((aligned(128)));
+        static int32_t  v5_sw_p[512]               __attribute__((aligned(128)));
+        static uint32_t v5_l2_p[512]               __attribute__((aligned(128)));
+        static int32_t  v5_sw_acc[512]             __attribute__((aligned(128)));
+        static uint32_t v5_l2_acc[512]             __attribute__((aligned(128)));
+        static float    v5_x[32][2048]             __attribute__((aligned(128)));
+        static uint16_t v5_a_u16[32][2048]         __attribute__((aligned(128)));
+        static float    v5_sx[32]                  __attribute__((aligned(128)));
+        static float    v5_dc[32]                  __attribute__((aligned(128)));
+        static uint16_t v5_srow[512]               __attribute__((aligned(128)));
+        static uint32_t v5_srow_h32[32]            __attribute__((aligned(128)));
+        static float    v5_sc_dc[16][64]           __attribute__((aligned(128)));
+        static float    v5_dst_swz[32][512]        __attribute__((aligned(128)));
+        static float    v5_y_got[32][512]          __attribute__((aligned(128)));
+        static uint32_t v5_bias_ref[64]            __attribute__((aligned(128)));
+        static uint32_t v5_bias_hvx[64]            __attribute__((aligned(128)));
+        static float    v5_scdc_ref[64]            __attribute__((aligned(128)));
+        static float    v5_scdc_hvx[64]            __attribute__((aligned(128)));
+
+        uint32_t vr = 0x30A51C01u;
+        for (uint32_t i = 0u; i < N_KT * 1024u; ++i) {
+            vr = vr * 1664525u + 1013904223u;
+            v5_tiles[i] = vr;
+        }
+        for (uint32_t r = 0u; r < 512u; ++r) {
+            vr = vr * 1664525u + 1013904223u;
+            float sr = 0.03f + 0.04f * ((float)(vr >> 16) / 65536.0f);
+            v5_srow[r] = q4_f32_to_f16_bits(sr);
+        }
+        for (uint32_t m = 0u; m < 32u; ++m) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                vr = vr * 1664525u + 1013904223u;
+                v5_x[m][k] = ((float)(int16_t)(vr >> 16)) * (1.0f / 8192.0f);
+            }
+            if (m == 1u) {
+                /* 50x outlier spike BEFORE FWHT-512 (exact V5-A pre-FWHT regime!) */
+                extern void q4_hvx_fwht512_presign_asm_v81(float *x, const uint8_t *in_signs, uint32_t n_blocks);
+                v5_x[m][17u]  = -50.0f;
+                v5_x[m][731u] =  50.0f;
+                q4_hvx_fwht512_presign_asm_v81(v5_x[m], NULL, K >> 9);
+            } else if (m == 2u) {
+                /* Extreme raw UN-ROTATED 50x outlier spike (torture test without FWHT!) */
+                v5_x[m][17u]  = -50.0f;
+                v5_x[m][731u] =  50.0f;
+            } else if (m == 31u) {
+                /* All-zero activation edge case! */
+                memset(v5_x[m], 0, K * sizeof(float));
+            }
+        }
+
+        /* 1. Unpack 1-way vs 8-way & 6-way K-split bit-exactness + normative sum_w/l2_w check */
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t4_unpack_crot_sym_v81(v5_tiles, v5_wgt_1w, N_KT, v5_sw_1w, v5_l2_1w);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_v5_unp = c1 - c0;
+
+        const uint32_t ks_nw[2] = { 8u, 6u };
+        for (uint32_t ni = 0u; ni < 2u; ++ni) {
+            const uint32_t sp_nw = ks_nw[ni];
+            memset(v5_wgt_kw, 0xCC, sizeof(v5_wgt_kw));
+            memset(v5_sw_acc, 0, sizeof(v5_sw_acc));
+            memset(v5_l2_acc, 0, sizeof(v5_l2_acc));
+            for (uint32_t w = 0u; w < sp_nw; ++w) {
+                const uint32_t kt0 = (N_KT * w) / sp_nw;
+                const uint32_t kt1 = (N_KT * (w + 1u)) / sp_nw;
+                q4_hvx_fitq_t4_unpack_crot_sym_v81(v5_tiles + (size_t)kt0 * 1024u,
+                                                   v5_wgt_kw + (size_t)kt0 * 512u,
+                                                   (kt1 - kt0) | (N_KT << 16),
+                                                   v5_sw_p, v5_l2_p);
+                for (uint32_t i = 0u; i < 512u; ++i) {
+                    v5_sw_acc[i] += v5_sw_p[i];
+                    v5_l2_acc[i] += v5_l2_p[i];
+                }
+            }
+            if (memcmp(v5_wgt_1w, v5_wgt_kw, sizeof(v5_wgt_1w)) != 0 ||
+                memcmp(v5_sw_1w, v5_sw_acc, sizeof(v5_sw_1w)) != 0 ||
+                memcmp(v5_l2_1w, v5_l2_acc, sizeof(v5_l2_1w)) != 0) {
+                printf("FAIL V5A unpack %u-way K-split mismatch!\n", (unsigned)sp_nw);
+                v5a_fail++;
+            }
+        }
+
+        /* 2. Quantize 32 rows with q4_hmx_quant_act_u16_full_v81 + verify all-zero row 31 */
+        float max_l2_a = 0.0f;
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t m = 0u; m < 32u; ++m) {
+            int32_t sa = 0; float l2a = 0.0f;
+            q4_hmx_quant_act_u16_full_v81(v5_x[m], K, v5_a_u16[m], &v5_sx[m], &sa, &l2a);
+            v5_dc[m] = (0.5f / 256.0f) * (float)sa;
+            if (l2a > max_l2_a) max_l2_a = l2a;
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_v5_qu16 = c1 - c0;
+        int z31_bad = (v5_sx[31] != 0.0f || v5_dc[31] != 0.0f);
+        for (uint32_t k = 0u; k < K; ++k) if (v5_a_u16[31][k] != 0x8000u) { z31_bad = 1; break; }
+        if (z31_bad) { printf("FAIL V5A quant_act_u16 zero-row guard!\n"); v5a_fail++; }
+
+        /* 3. NEW q4_hmx_build_fitq_bias_w8a16_v81 vs scalar C ref (incl. l2_w=0, subnormal 0x0001, K=4096 15.2M!) */
+        {
+            static int32_t  tb_sw[32] __attribute__((aligned(128)));
+            static uint32_t tb_l2[32] __attribute__((aligned(128)));
+            static uint32_t tb_sr[32] __attribute__((aligned(128)));
+            float bp[2] = { 1.0001f * sqrtf(max_l2_a), 0.12019884f };
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                tb_sw[c] = v5_sw_1w[c];
+                tb_l2[c] = v5_l2_1w[c];
+                tb_sr[c] = (uint32_t)v5_srow[c * 16u];
+            }
+            /* Inject corner cases: c=0 l2_w=0, c=1 subnormal 0x0001, c=2 neg subnormal 0x8005,
+             * c=3 K=4096 worst-case 15.2M overflow test (l2_w=3444736, sum_w=-118784) */
+            tb_sw[0] = 0;       tb_l2[0] = 0u;
+            tb_sr[1] = 0x0001u;
+            tb_sr[2] = 0x8005u;
+            tb_sw[3] = -118784; tb_l2[3] = 3444736u;
+            float bp_ov[2] = { 8192.0f, 0.12019884f }; /* 8192 * sqrt(3444736) ~ 15.20M -> p=9! */
+
+            c0 = hexagon_sim_read_pcycles();
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                float sq = (tb_l2[c] > 0u) ? sqrtf((float)tb_l2[c]) : 0.0f;
+                float f  = bp_ov[0] * sq + 6.0f;
+                uint32_t fb; memcpy(&fb, &f, 4u);
+                int32_t p = (int32_t)(fb >> 23) - 141;
+                if (p < 0) p = 0;
+                if (p > 15) p = 15;
+                uint32_t pu = (uint32_t)p;
+                v5_bias_ref[c] = (16u - pu) << 10;
+                int32_t hr = (int32_t)((1u << pu) >> 1);
+                v5_bias_ref[32u + c] = (uint32_t)((int32_t)(32768u << pu) + hr - (tb_sw[c] << 7));
+                float sr = sim_f16_to_f32_exact((uint16_t)tb_sr[c]);
+                float de = sr * bp_ov[1];
+                v5_scdc_ref[c]       = de * (float)(1u << pu);
+                v5_scdc_ref[32u + c] = de;
+            }
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_bias_ref = c1 - c0;
+
+            c0 = hexagon_sim_read_pcycles();
+            q4_hmx_build_fitq_bias_w8a16_v81(v5_bias_hvx, tb_sw, tb_l2, tb_sr, v5_scdc_hvx, bp_ov);
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_bias_hvx = c1 - c0;
+
+            int b_mism = 0;
+            float max_srel = 0.0f;
+            for (uint32_t c = 0u; c < 64u; ++c) {
+                if (v5_bias_hvx[c] != v5_bias_ref[c]) b_mism++;
+                float e = fabsf(v5_scdc_hvx[c] - v5_scdc_ref[c]) / (fabsf(v5_scdc_ref[c]) + 1e-30f);
+                if (e > max_srel) max_srel = e;
+            }
+            const uint32_t p_ov = 16u - (v5_bias_hvx[3] >> 10);
+            if (b_mism != 0 || !(max_srel < 1e-6f) || p_ov != 9u || v5_bias_hvx[0] != (16u << 10)) {
+                printf("FAIL V5A build_fitq_bias mism=%d srel=%.2e p_ov=%u\n", b_mism, (double)max_srel, (unsigned)p_ov);
+                v5a_fail++;
+            }
+            printf("[AB] Wave-12 V5-A bias_w8a16(32r, arch=%d): scalar=%llu -> hvx=%llu (%.1fx, mism=%d srel=%.1e p_ov=%u)\n",
+                   (int)__HEXAGON_ARCH__, cyc_bias_ref, cyc_bias_hvx,
+                   (double)cyc_bias_ref / (double)(cyc_bias_hvx ? cyc_bias_hvx : 1u),
+                   b_mism, (double)max_srel, (unsigned)p_ov);
+            (void)bp;
+        }
+
+        /* 4. Full End-to-End K=2048 32x512 W8A16 HMX GEMM + Epilogue + Deswizzle in 292 KiB VTCM! */
+        uint8_t  *vt_act  = vtcm + 0x10000u; /* 128 KiB */
+        uint8_t  *vt_wgt  = vtcm + 0x30000u; /*  64 KiB (1 tile staged per tr) */
+        uint8_t  *vt_out  = vtcm + 0x40000u; /*  32 KiB */
+        uint32_t *vt_bias = (uint32_t *)(vtcm + 0x48000u); /* 4 KiB */
+
+        q4_hmx_pack_row_32xK_hf_v81(&v5_a_u16[0][0], vt_act, K);
+        float bp[2] = { 1.0001f * sqrtf(max_l2_a), 0.12019884f };
+        for (uint32_t tr = 0u; tr < 16u; ++tr) {
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                v5_srow_h32[lane] = (uint32_t)v5_srow[lane * 16u + tr];
+            }
+            q4_hmx_build_fitq_bias_w8a16_v81(vt_bias + tr * 64u,
+                                             v5_sw_1w + tr * 32u, v5_l2_1w + tr * 32u,
+                                             v5_srow_h32, v5_sc_dc[tr], bp);
+        }
+
+        unsigned long long cyc_v5_hmx = 0ULL;
+        for (uint32_t tr = 0u; tr < 16u; ++tr) {
+            memcpy(vt_wgt, v5_wgt_1w + (size_t)tr * 65536u, 65536u);
+            c0 = hexagon_sim_read_pcycles();
+            q4_hmx_gemm_32xK_w8a16_v81(vt_act, vt_wgt, vt_out + tr * 2048u, vt_bias + tr * 64u, K);
+            c1 = hexagon_sim_read_pcycles();
+            cyc_v5_hmx += (c1 - c0);
+        }
+
+        c0 = hexagon_sim_read_pcycles();
+        q4_fitq_epi_args_t ea;
+        ea.sx = v5_sx; ea.dc = v5_dc; ea.dst_swz = &v5_dst_swz[0][0];
+        for (uint32_t tr = 0u; tr < 16u; ++tr) {
+            ea.tile_r = tr;
+            q4_hmx_epi_fitq_w8a16_tile_v81((const uint16_t *)(vt_out + tr * 2048u),
+                                           v5_sc_dc[tr], v5_sc_dc[tr] + 32u, &ea);
+        }
+        for (uint32_t m = 0u; m < 32u; ++m) {
+            q4_hvx_deswizzle_512_f32_v81(v5_dst_swz[m], v5_y_got[m]);
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_v5_epi = c1 - c0;
+
+        /* Compare sampled tokens {0, 1 (50x spike!), 15, 30, 31 (zero!)} vs independent FP64 FITQ-t4! */
+        static uint8_t v5_q_ref[512][2048];
+        uint8_t dec_u8[256];
+        for (uint32_t kt = 0u; kt < N_KT; ++kt) {
+            const uint32_t *tk = v5_tiles + (size_t)kt * 1024u;
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                fitq_decode_tile32_lane(tk, lane, FITQ_CODE_T4, dec_u8, NULL);
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    memcpy(&v5_q_ref[lane * 16u + r][kt * 16u], &dec_u8[r * 16u], 16u);
+                }
+            }
+        }
+        const uint32_t chk_m[5] = { 0u, 1u, 2u, 15u, 30u };
+        double v5_dot = 0.0, v5_nr = 0.0, v5_ng = 0.0;
+        double sp_dot = 0.0, sp_nr = 0.0, sp_ng = 0.0;
+        for (uint32_t ci = 0u; ci < 5u; ++ci) {
+            const uint32_t m = chk_m[ci];
+            for (uint32_t r = 0u; r < 512u; ++r) {
+                double acc = 0.0;
+                for (uint32_t k = 0u; k < K; ++k) {
+                    acc += ((double)v5_q_ref[r][k] - 28.5) * (double)v5_x[m][k];
+                }
+                double ref_v = acc * 0.12019884 * (double)sim_f16_to_f32_exact(v5_srow[r]);
+                double got_v = (double)v5_y_got[m][r];
+                if (m == 2u) {
+                    sp_dot += ref_v * got_v; sp_nr += ref_v * ref_v; sp_ng += got_v * got_v;
+                } else {
+                    v5_dot += ref_v * got_v; v5_nr += ref_v * ref_v; v5_ng += got_v * got_v;
+                }
+            }
+        }
+        double v5_cos = v5_dot / (sqrt(v5_nr * v5_ng) + 1e-30);
+        double sp_cos = sp_dot / (sqrt(sp_nr * sp_ng) + 1e-30);
+        int z_out_bad = 0;
+        for (uint32_t r = 0u; r < 512u; ++r) if (v5_y_got[31][r] != 0.0f) z_out_bad++;
+        if (!(v5_cos >= 0.999999) || !(sp_cos >= 0.99995) || z_out_bad != 0) {
+            printf("FAIL V5A 32x512x2048 W8A16 HMX: fwht50_cos=%.8f raw50_cos=%.8f z31_bad=%d\n",
+                   v5_cos, sp_cos, z_out_bad);
+            v5a_fail++;
+        }
+        if (v5a_fail) fails += v5a_fail;
+        printf("[AB] Wave-12 V5-A (1T sim, arch=%d): 32x512x2048_t4 unp=%llu qu16=%llu hmx=%llu epi+dswz=%llu (fwht50_cos=%.8f raw50_cos=%.8f z31_ok=%d fails=%d)\n",
+               (int)__HEXAGON_ARCH__, cyc_v5_unp, cyc_v5_qu16, cyc_v5_hmx, cyc_v5_epi,
+               v5_cos, sp_cos, !z_out_bad, v5a_fail);
+
+        /* =====================================================================
+         * Wave-13 (Arm 31a, V5-B): Zero-Transpose SyAv (t2, t2p5, t3) W8A16 HMX
+         *   Verifies q4_hvx_fitq_{t2,t2p5,t3}_unpack_crot_s8_v81 on v81 & v79:
+         *   1. Bit-exact 0 / 1,048,576 weight + sum_w + l2_w vs fitq_ref.h (K=2048 & K=512)
+         *   2. 8-way AND 6-way K-split 0-byte-diff vs 1-way
+         *   3. Full 32x512x2048 W8A16 HMX GEMM + bias + epi + deswizzle (cos>=0.999999 vs FP64!)
+         * ===================================================================== */
+        {
+            static const char *const sya_names[3] = { "t2", "t2p5", "t3" };
+            static const uint32_t sya_nw[3] = { 16u, 20u, 24u };
+            static const float sya_units[3] = { 0.018788149f, 0.020539405f, 0.020899745f };
+            static const fitq_code_id_t sya_codes[3] = { FITQ_CODE_T2, FITQ_CODE_T2P5, FITQ_CODE_T3 };
+            static float v5b_dc[32] __attribute__((aligned(128)));
+            for (uint32_t m = 0u; m < 32u; ++m) {
+                int32_t sa = 0;
+                for (uint32_t k = 0u; k < K; ++k) sa += (int32_t)(int16_t)(v5_a_u16[m][k] ^ 0x8000u);
+                v5b_dc[m] = (421.0f / 65536.0f) * (float)sa;
+            }
+            for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                int v5b_fail = 0;
+                const uint32_t nw_c   = sya_nw[ci];
+                const uint32_t kt_u32 = nw_c * 32u;
+                unsigned long long cyc_unp = 0ULL;
+
+                c0 = hexagon_sim_read_pcycles();
+                if (ci == 0u)      q4_hvx_fitq_t2_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, N_KT, v5_sw_1w, v5_l2_1w);
+                else if (ci == 1u) q4_hvx_fitq_t2p5_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, N_KT, v5_sw_1w, v5_l2_1w);
+                else               q4_hvx_fitq_t3_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, N_KT, v5_sw_1w, v5_l2_1w);
+                c1 = hexagon_sim_read_pcycles();
+                cyc_unp = c1 - c0;
+
+                /* 1. Bit-exact weight + sum_w + l2_w vs fitq_decode_tile32_lane (1,048,576 weights!) */
+                uint32_t w_mism = 0u, sw_mism = 0u, l2_mism = 0u;
+                memset(v5_sw_acc, 0, sizeof(v5_sw_acc));
+                memset(v5_l2_acc, 0, sizeof(v5_l2_acc));
+                for (uint32_t kt = 0u; kt < N_KT; ++kt) {
+                    const uint32_t *tk = v5_tiles + (size_t)kt * kt_u32;
+                    for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                        fitq_decode_tile32_lane(tk, lane, sya_codes[ci], dec_u8, NULL);
+                        for (uint32_t r = 0u; r < 16u; ++r) {
+                            memcpy(&v5_q_ref[lane * 16u + r][kt * 16u], &dec_u8[r * 16u], 16u);
+                            const int8_t *got_b = (const int8_t *)(v5_wgt_1w + (size_t)r * (N_KT * 512u) + (size_t)kt * 512u);
+                            for (uint32_t c = 0u; c < 16u; ++c) {
+                                int32_t exp_s8 = (int32_t)dec_u8[r * 16u + c] - 128;
+                                /* HMX weight.b croton layout: 4 vectors (c/4) x 32 lanes x 4 bytes (c%4) */
+                                int32_t got_s8 = (int32_t)got_b[(c >> 2) * 128u + lane * 4u + (c & 3u)];
+                                if (got_s8 != exp_s8) w_mism++;
+                                v5_sw_acc[r * 32u + lane] += exp_s8;
+                                v5_l2_acc[r * 32u + lane] += (uint32_t)(exp_s8 * exp_s8);
+                            }
+                        }
+                    }
+                }
+                for (uint32_t i = 0u; i < 512u; ++i) {
+                    if (v5_sw_1w[i] != v5_sw_acc[i]) sw_mism++;
+                    if (v5_l2_1w[i] != v5_l2_acc[i]) l2_mism++;
+                }
+                if (w_mism || sw_mism || l2_mism) {
+                    printf("FAIL V5B %s unpack bit-exact: w=%u sw=%u l2=%u\n",
+                           sya_names[ci], (unsigned)w_mism, (unsigned)sw_mism, (unsigned)l2_mism);
+                    v5b_fail++;
+                }
+
+                /* 2. 8-way AND 6-way K-split bit-exactness at BOTH K=2048 (128 kt) & K=512 (32 kt)! */
+                const uint32_t kts_test[2] = { 128u, 32u };
+                for (uint32_t ki = 0u; ki < 2u; ++ki) {
+                    const uint32_t nk = kts_test[ki];
+                    const size_t wb_bytes = (size_t)16u * nk * 512u;
+                    if (nk != N_KT) {
+                        if (ci == 0u)      q4_hvx_fitq_t2_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, nk, v5_sw_1w, v5_l2_1w);
+                        else if (ci == 1u) q4_hvx_fitq_t2p5_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, nk, v5_sw_1w, v5_l2_1w);
+                        else               q4_hvx_fitq_t3_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, nk, v5_sw_1w, v5_l2_1w);
+                    }
+                    for (uint32_t ni = 0u; ni < 2u; ++ni) {
+                        const uint32_t sp_nw = ks_nw[ni];
+                        memset(v5_wgt_kw, 0xCC, wb_bytes);
+                        memset(v5_sw_acc, 0, sizeof(v5_sw_acc));
+                        memset(v5_l2_acc, 0, sizeof(v5_l2_acc));
+                        for (uint32_t w = 0u; w < sp_nw; ++w) {
+                            const uint32_t kt0 = (nk * w) / sp_nw;
+                            const uint32_t kt1 = (nk * (w + 1u)) / sp_nw;
+                            const uint32_t nkp = (kt1 - kt0) | (nk << 16);
+                            const uint32_t *tsl = v5_tiles + (size_t)kt0 * kt_u32;
+                            uint8_t *wsl = v5_wgt_kw + (size_t)kt0 * 512u;
+                            if (ci == 0u)      q4_hvx_fitq_t2_unpack_crot_s8_v81(tsl, wsl, nkp, v5_sw_p, v5_l2_p);
+                            else if (ci == 1u) q4_hvx_fitq_t2p5_unpack_crot_s8_v81(tsl, wsl, nkp, v5_sw_p, v5_l2_p);
+                            else               q4_hvx_fitq_t3_unpack_crot_s8_v81(tsl, wsl, nkp, v5_sw_p, v5_l2_p);
+                            for (uint32_t i = 0u; i < 512u; ++i) {
+                                v5_sw_acc[i] += v5_sw_p[i];
+                                v5_l2_acc[i] += v5_l2_p[i];
+                            }
+                        }
+                        if (memcmp(v5_wgt_1w, v5_wgt_kw, wb_bytes) != 0 ||
+                            memcmp(v5_sw_1w, v5_sw_acc, sizeof(v5_sw_1w)) != 0 ||
+                            memcmp(v5_l2_1w, v5_l2_acc, sizeof(v5_l2_1w)) != 0) {
+                            printf("FAIL V5B %s nk=%u %u-way K-split mismatch!\n",
+                                   sya_names[ci], (unsigned)nk, (unsigned)sp_nw);
+                            v5b_fail++;
+                        }
+                    }
+                }
+                /* Restore full K=2048 wgt_1w for end-to-end W8A16 HMX GEMM check */
+                if (ci == 0u)      q4_hvx_fitq_t2_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, N_KT, v5_sw_1w, v5_l2_1w);
+                else if (ci == 1u) q4_hvx_fitq_t2p5_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, N_KT, v5_sw_1w, v5_l2_1w);
+                else               q4_hvx_fitq_t3_unpack_crot_s8_v81(v5_tiles, v5_wgt_1w, N_KT, v5_sw_1w, v5_l2_1w);
+
+                /* 3. End-to-end 32x512x2048 W8A16 HMX GEMM + bias + epi + deswizzle vs exact FP64! */
+                float bpc[2] = { 1.0001f * sqrtf(max_l2_a), sya_units[ci] };
+                for (uint32_t tr = 0u; tr < 16u; ++tr) {
+                    for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                        v5_srow_h32[lane] = (uint32_t)v5_srow[lane * 16u + tr];
+                    }
+                    q4_hmx_build_fitq_bias_w8a16_v81(vt_bias + tr * 64u,
+                                                     v5_sw_1w + tr * 32u, v5_l2_1w + tr * 32u,
+                                                     v5_srow_h32, v5_sc_dc[tr], bpc);
+                }
+                for (uint32_t tr = 0u; tr < 16u; ++tr) {
+                    memcpy(vt_wgt, v5_wgt_1w + (size_t)tr * 65536u, 65536u);
+                    q4_hmx_gemm_32xK_w8a16_v81(vt_act, vt_wgt, vt_out + tr * 2048u, vt_bias + tr * 64u, K);
+                }
+                q4_fitq_epi_args_t eab;
+                eab.sx = v5_sx; eab.dc = v5b_dc; eab.dst_swz = &v5_dst_swz[0][0];
+                for (uint32_t tr = 0u; tr < 16u; ++tr) {
+                    eab.tile_r = tr;
+                    q4_hmx_epi_fitq_w8a16_tile_v81((const uint16_t *)(vt_out + tr * 2048u),
+                                                   v5_sc_dc[tr], v5_sc_dc[tr] + 32u, &eab);
+                }
+                for (uint32_t m = 0u; m < 32u; ++m) {
+                    q4_hvx_deswizzle_512_f32_v81(v5_dst_swz[m], v5_y_got[m]);
+                }
+
+                double b_dot = 0.0, b_nr = 0.0, b_ng = 0.0;
+                double bsp_dot = 0.0, bsp_nr = 0.0, bsp_ng = 0.0;
+                const double c_sya = 32347.0 / 256.0;
+                for (uint32_t mi = 0u; mi < 5u; ++mi) {
+                    const uint32_t m = chk_m[mi];
+                    for (uint32_t r = 0u; r < 512u; ++r) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0u; k < K; ++k) {
+                            acc += ((double)v5_q_ref[r][k] - c_sya) * (double)v5_x[m][k];
+                        }
+                        double ref_v = acc * (double)sya_units[ci] * (double)sim_f16_to_f32_exact(v5_srow[r]);
+                        double got_v = (double)v5_y_got[m][r];
+                        if (m == 2u) {
+                            bsp_dot += ref_v * got_v; bsp_nr += ref_v * ref_v; bsp_ng += got_v * got_v;
+                        } else {
+                            b_dot += ref_v * got_v; b_nr += ref_v * ref_v; b_ng += got_v * got_v;
+                        }
+                    }
+                }
+                double b_cos   = b_dot / (sqrt(b_nr * b_ng) + 1e-30);
+                double bsp_cos = bsp_dot / (sqrt(bsp_nr * bsp_ng) + 1e-30);
+                int bz_bad = 0;
+                for (uint32_t r = 0u; r < 512u; ++r) if (v5_y_got[31][r] != 0.0f) bz_bad++;
+                if (!(b_cos >= 0.999999) || !(bsp_cos >= 0.99995) || bz_bad != 0) {
+                    printf("FAIL V5B %s 32x512x2048 W8A16 HMX: fwht50_cos=%.8f raw50_cos=%.8f z31_bad=%d\n",
+                           sya_names[ci], b_cos, bsp_cos, bz_bad);
+                    v5b_fail++;
+                }
+                if (v5b_fail) fails += v5b_fail;
+                printf("[AB] Wave-13 V5-B (1T sim, arch=%d): 32x512x2048_%-4s unp=%llu (w_mism=%u fwht50_cos=%.8f raw50_cos=%.8f z31_ok=%d fails=%d)\n",
+                       (int)__HEXAGON_ARCH__, sya_names[ci], cyc_unp, (unsigned)w_mism,
+                       b_cos, bsp_cos, !bz_bad, v5b_fail);
+            }
+        }
     }
 
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",

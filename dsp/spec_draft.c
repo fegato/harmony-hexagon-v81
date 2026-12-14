@@ -700,6 +700,7 @@ static float *df_ensure_arena(q4_engine_ctx_t *ctx, size_t need_floats) {
     }
     free(ctx->buf_df_arena);
     ctx->buf_df_arena = (float *)sp_alloc128(need_floats * sizeof(float));
+    if (ctx->buf_df_arena) memset(ctx->buf_df_arena, 0, need_floats * sizeof(float));
     ctx->buf_df_arena_floats = ctx->buf_df_arena ? need_floats : 0u;
     return ctx->buf_df_arena;
 }
@@ -827,11 +828,22 @@ static int df_load_codebook_row(q4_engine_ctx_t *ctx, uint32_t tid, uint32_t row
     return Q4_ERR_NOT_INIT;
 }
 
-int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
-                              uint32_t anchor_pos, uint32_t anchor_tok,
-                              uint32_t ndraft, uint32_t step_flags,
-                              float *fn_out, uint32_t *draft_toks_out,
-                              float *draft_probs_out, float *unary_logits_out) {
+static inline size_t df_arena_floats(const q4_engine_ctx_t *ctx) {
+    const uint32_t inter = (ctx && ctx->df_hdr && ctx->df_hdr->intermediate_size)
+                         ? ctx->df_hdr->intermediate_size : Q4_DF_INTER_SIZE;
+    const size_t n_b2k   = (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE;
+    const size_t n_bint  = ((size_t)Q4_DF_BLOCK_SIZE * inter + 31u) & ~(size_t)31u;
+    return 6u * n_b2k + (size_t)Q4_DF_BLOCK_SIZE * 512u
+         + 2u * (size_t)Q4_DF_BLOCK_SIZE * 256u + 2u * n_bint + 8192u + 2048u
+         + 512u + (size_t)Q4_DF_MAX_DRAFT * Q4_DF_SEL_RANK + 896u + n_b2k;
+}
+
+int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
+                                 uint32_t anchor_pos, uint32_t anchor_tok,
+                                 uint32_t ndraft, uint32_t step_flags,
+                                 float *fn_out, uint32_t *draft_toks_out,
+                                 float *draft_probs_out, q4_df2_top2_out_t *top2_out,
+                                 float *unary_logits_out) {
     if (!ctx || !ctx->ready || !ctx->df_hdr || !ctx->state->df_kv_ring_vaddr || !blk_embd) {
         return Q4_ERR_NOT_INIT;
     }
@@ -856,8 +868,7 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
     const size_t n_b256  = (size_t)B * 256u;
     const size_t n_bint  = ((size_t)B * inter + 31u) & ~(size_t)31u;
     const size_t n_hp    = (size_t)Q4_DF_MAX_DRAFT * Q4_DF_SEL_RANK;
-    const size_t tot_fl  = 6u * n_b2k + n_b512 + 2u * n_b256 + 2u * n_bint + 8192u + 2048u
-                         + 128u + 128u + 128u + 128u + n_hp + 256u + 256u + 256u + 128u + n_b2k;
+    const size_t tot_fl  = df_arena_floats(ctx);
     float *df_arena = df_ensure_arena(ctx, tot_fl);
     if (!df_arena) return Q4_ERR_INTERNAL;
     float    *H        = df_arena;
@@ -1174,10 +1185,25 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
                         if (sc[j] > best_v) { best_v = sc[j]; best_j = j; }
                     }
                     if (rc != Q4_OK) break;
+                    uint32_t sec_j = (best_j == 0u) ? 1u : 0u;
+                    float sec_v = -FLT_MAX;
+                    if (top2_out) {
+                        for (uint32_t j = 0u; j < Q4_DF_SEL_TOP_K; j++) {
+                            if (j != best_j && sc[j] > sec_v) {
+                                sec_v = sc[j];
+                                sec_j = j;
+                            }
+                        }
+                    }
                     float z = 0.0f;
                     for (uint32_t j = 0u; j < Q4_DF_SEL_TOP_K; j++) z += expf(sc[j] - best_v);
                     draft_toks_out[i] = t16_ids[i * Q4_DF_SEL_TOP_K + best_j];
                     if (draft_probs_out) draft_probs_out[i] = (z > 0.0f) ? (1.0f / z) : 1.0f;
+                    if (top2_out) {
+                        top2_out->tok2[i] = t16_ids[i * Q4_DF_SEL_TOP_K + sec_j];
+                        top2_out->p2[i]   = (z > 0.0f && sec_v > -FLT_MAX)
+                                          ? (expf(sec_v - best_v) / z) : 0.0f;
+                    }
                     prev = draft_toks_out[i];
                 }
             } else {
@@ -1185,6 +1211,16 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
                 for (uint32_t i = 0u; i < ndraft; i++) {
                     draft_toks_out[i] = t16_ids[i * Q4_DF_SEL_TOP_K];
                     if (draft_probs_out) draft_probs_out[i] = 1.0f;
+                    if (top2_out) {
+                        top2_out->tok2[i] = t16_ids[i * Q4_DF_SEL_TOP_K + 1u];
+                        float v0 = t16_vals[i * Q4_DF_SEL_TOP_K];
+                        float v1 = t16_vals[i * Q4_DF_SEL_TOP_K + 1u];
+                        float z  = 0.0f;
+                        for (uint32_t j = 0u; j < Q4_DF_SEL_TOP_K; j++) {
+                            z += expf(t16_vals[i * Q4_DF_SEL_TOP_K + j] - v0);
+                        }
+                        top2_out->p2[i] = (z > 0.0f) ? (expf(v1 - v0) / z) : 0.0f;
+                    }
                 }
             }
             if (rc == Q4_OK && !ctx->df2_mid_vocab_seen) {
@@ -1199,6 +1235,16 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
     }
 
     return rc;
+}
+
+int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
+                              uint32_t anchor_pos, uint32_t anchor_tok,
+                              uint32_t ndraft, uint32_t step_flags,
+                              float *fn_out, uint32_t *draft_toks_out,
+                              float *draft_probs_out, float *unary_logits_out) {
+    return q4_spec_dflash2_block_ref_ex(ctx, blk_embd, anchor_pos, anchor_tok,
+                                        ndraft, step_flags, fn_out, draft_toks_out,
+                                        draft_probs_out, NULL, unary_logits_out);
 }
 
 int q4_spec_dflash2_context(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {
@@ -1217,24 +1263,48 @@ int q4_spec_dflash2_context(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t 
     return rc;
 }
 
+static int sp_ensure_mask_embd(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd);
+
 int q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {
     if (!ctx || !ctx->ready || !cmd) return Q4_ERR_NOT_INIT;
     uint64_t c0 = q4_read_pcycles();
     uint32_t ndraft = cmd->draft_steps ? cmd->draft_steps : Q4_DF_MAX_DRAFT;
     if (ndraft > Q4_DF_MAX_DRAFT) ndraft = Q4_DF_MAX_DRAFT;
 
-    const uint32_t inter = (ctx->df_hdr && ctx->df_hdr->intermediate_size)
-                         ? ctx->df_hdr->intermediate_size : Q4_DF_INTER_SIZE;
     const size_t n_b2k   = (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE;
-    const size_t n_bint  = ((size_t)Q4_DF_BLOCK_SIZE * inter + 31u) & ~(size_t)31u;
-    const size_t need_fl = 6u * n_b2k + (size_t)Q4_DF_BLOCK_SIZE * 512u
-                         + 2u * (size_t)Q4_DF_BLOCK_SIZE * 256u + 2u * n_bint + 8192u + 2048u
-                         + 512u + (size_t)Q4_DF_MAX_DRAFT * Q4_DF_SEL_RANK + 896u + n_b2k;
+    const size_t need_fl = df_arena_floats(ctx);
     float *arena = df_ensure_arena(ctx, need_fl);
     if (!arena) return Q4_ERR_INTERNAL;
     float *blk_embd = arena + (need_fl - n_b2k);
     const size_t blk_bytes = n_b2k * sizeof(float);
-    if ((cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) && cmd->embd_in_vaddr) {
+    const int gpu_lm    = ((cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) != 0u);
+    const int want_top2 = (!gpu_lm && (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
+                           cmd->aux_vaddr != 0ULL);
+
+    if (want_top2) {
+        /* Wave-14C-2 standalone top-2 draft via 128 KiB Q4_RGN_IO_CTRL (1 anchor row + mask row). */
+        if ((cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) &&
+            cmd->embd_in_vaddr != 0ULL) {
+            if ((cmd->arg[7] & 1ULL) != 0ULL) {
+                const uint16_t *src = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
+                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                    blk_embd[d] = q4_bf16_to_f32_bits(src[d]);
+                }
+            } else {
+                memcpy(blk_embd, (const void *)(uintptr_t)cmd->embd_in_vaddr,
+                       (size_t)Q4_HIDDEN_SIZE * sizeof(float));
+            }
+        } else {
+            int rc_a = sp_load_embd_row(ctx, cmd->anchor_token_id, blk_embd);
+            if (rc_a != Q4_OK) return rc_a;
+        }
+        int rc_m = sp_ensure_mask_embd(ctx, cmd);
+        if (rc_m != Q4_OK) return rc_m;
+        for (uint32_t b = 1u; b < Q4_DF_BLOCK_SIZE; b++) {
+            memcpy(blk_embd + (size_t)b * Q4_HIDDEN_SIZE,
+                   ctx->df_mask_embd_f32, (size_t)Q4_HIDDEN_SIZE * sizeof(float));
+        }
+    } else if ((cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) && cmd->embd_in_vaddr) {
         if ((cmd->arg[7] & 1ULL) != 0ULL) {
             const uint16_t *src = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
             for (size_t i = 0; i < Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE; i++) {
@@ -1257,17 +1327,272 @@ int q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *c
     }
 
     float    *fn_out   = cmd->hidden_out_vaddr ? (float *)(uintptr_t)cmd->hidden_out_vaddr : NULL;
-    uint32_t *out_toks = (cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) ? NULL
-                       : (cmd->out_tokens_vaddr ? (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr : NULL);
-    float    *out_prob = cmd->top16_vals_vaddr ? (float *)(uintptr_t)cmd->top16_vals_vaddr : NULL;
-    float    *logits   = (cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) ? NULL
+    float    *logits   = gpu_lm ? NULL
                        : (cmd->logits_out_vaddr ? (float *)(uintptr_t)cmd->logits_out_vaddr : NULL);
+    uint32_t  draft_toks[Q4_DF_MAX_DRAFT];
+    float     draft_p1[Q4_DF_MAX_DRAFT];
+    q4_df2_top2_out_t top2;
+    memset(draft_toks, 0, sizeof(draft_toks));
+    memset(draft_p1, 0, sizeof(draft_p1));
+    memset(&top2, 0, sizeof(top2));
 
-    int rc = q4_spec_dflash2_block_ref(ctx, blk_embd, cmd->pos_start, cmd->anchor_token_id,
-                                       ndraft, cmd->flags, fn_out, out_toks, out_prob, logits);
+    uint32_t *tok_dst = gpu_lm ? NULL
+                      : (want_top2 ? draft_toks
+                                   : (cmd->out_tokens_vaddr ? (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr : NULL));
+    float    *p1_dst  = gpu_lm ? NULL
+                      : (want_top2 ? draft_p1
+                                   : (cmd->top16_vals_vaddr ? (float *)(uintptr_t)cmd->top16_vals_vaddr : NULL));
+
+    int rc = q4_spec_dflash2_block_ref_ex(ctx, blk_embd, cmd->pos_start, cmd->anchor_token_id,
+                                          ndraft, cmd->flags, fn_out, tok_dst, p1_dst,
+                                          want_top2 ? &top2 : NULL, logits);
+    if (rc != Q4_OK) return rc;
+
+    if (want_top2) {
+        if (cmd->out_tokens_vaddr != 0ULL) {
+            memcpy((void *)(uintptr_t)cmd->out_tokens_vaddr, draft_toks,
+                   (size_t)ndraft * sizeof(uint32_t));
+        }
+        if (cmd->top16_vals_vaddr != 0ULL) {
+            memcpy((void *)(uintptr_t)cmd->top16_vals_vaddr, draft_p1,
+                   (size_t)ndraft * sizeof(float));
+        }
+        q4_io_ctrl_slab_t *ioc = (q4_io_ctrl_slab_t *)(uintptr_t)cmd->aux_vaddr;
+        for (uint32_t i = 0u; i < ndraft; i++) {
+            ioc->draft_toks_top1[i] = draft_toks[i];
+            ioc->draft_toks_top2[i] = top2.tok2[i];
+            ioc->draft_p1_f16[i]    = q4_f32_to_f16_bits(draft_p1[i]);
+            ioc->draft_p2_f16[i]    = q4_f32_to_f16_bits(top2.p2[i]);
+        }
+        for (uint32_t i = ndraft; i < 8u; i++) {
+            ioc->draft_toks_top1[i] = 0u;
+            ioc->draft_toks_top2[i] = 0u;
+            ioc->draft_p1_f16[i]    = 0u;
+            ioc->draft_p2_f16[i]    = 0u;
+        }
+    }
     if (cpl) {
         cpl->n_out = ndraft;
+        if (want_top2) {
+            cpl->flags     |= Q4_CPL_FLAG_GREEDY_INLINE | Q4_CPL_FLAG_DRAFT_TOP2;
+            cpl->out_val[3] = draft_toks[ndraft - 1u];
+            for (uint32_t i = 0u; i < ndraft; i++) {
+                cpl->greedy_toks[i]     = draft_toks[i];
+                cpl->greedy_top1_f16[i] = q4_f32_to_f16_bits(draft_p1[i]);
+            }
+        }
         cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
     }
-    return rc;
+    return Q4_OK;
+}
+
+static inline int sp_abort_requested(const q4_engine_ctx_t *ctx) {
+    if (!ctx) return 0;
+#ifndef __hexagon__
+    if (__atomic_load_n(&ctx->host_abort_req, __ATOMIC_ACQUIRE)) return 1;
+#endif
+    return q4_session_abort_requested(ctx->sess);
+}
+
+static int sp_ensure_mask_embd(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd) {
+    if (!ctx->df_mask_embd_f32) {
+        ctx->df_mask_embd_f32 = (float *)sp_alloc128((size_t)Q4_HIDDEN_SIZE * sizeof(float));
+        if (!ctx->df_mask_embd_f32) return Q4_ERR_INTERNAL;
+        ctx->df_mask_embd_valid = 0u;
+    }
+    const int is_bf16 = ((cmd->arg[7] & 1ULL) != 0ULL);
+    if (cmd->arg[1] != 0ULL) {
+        const uint8_t want_mode = is_bf16 ? 2u : 1u;
+        if (ctx->df_mask_embd_valid != want_mode || ctx->df_mask_embd_va != cmd->arg[1]) {
+            if (is_bf16) {
+                const uint16_t *src = (const uint16_t *)(uintptr_t)cmd->arg[1];
+                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                    ctx->df_mask_embd_f32[d] = q4_bf16_to_f32_bits(src[d]);
+                }
+            } else {
+                memcpy(ctx->df_mask_embd_f32, (const void *)(uintptr_t)cmd->arg[1],
+                       (size_t)Q4_HIDDEN_SIZE * sizeof(float));
+            }
+            ctx->df_mask_embd_va    = cmd->arg[1];
+            ctx->df_mask_embd_valid = want_mode;
+        }
+        return Q4_OK;
+    }
+    if (ctx->df_mask_embd_valid != 0u) {
+        if (ctx->df_mask_embd_valid != 3u) return Q4_OK;
+        uint32_t mask_id = (ctx->df_hdr && ctx->df_hdr->mask_token_id)
+                         ? ctx->df_hdr->mask_token_id : Q4_TOK_DFLASH_MASK;
+        if (ctx->df_mask_embd_id == mask_id) return Q4_OK;
+    }
+    uint32_t mask_id = (ctx->df_hdr && ctx->df_hdr->mask_token_id)
+                     ? ctx->df_hdr->mask_token_id : Q4_TOK_DFLASH_MASK;
+    int rc = sp_load_embd_row(ctx, mask_id, ctx->df_mask_embd_f32);
+    if (rc != Q4_OK) return rc;
+    ctx->df_mask_embd_va    = 0ULL;
+    ctx->df_mask_embd_id    = mask_id;
+    ctx->df_mask_embd_valid = 3u;
+    return Q4_OK;
+}
+
+/* Wave-15A-2 + Wave-14C-2: Fused COMMIT_STATE (+ optional tree compaction) + DFLASH2_CONTEXT + DFLASH2_DRAFT (1 FastRPC RTT!). */
+int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {
+    if (!ctx || !ctx->ready || !ctx->state || !cmd) return Q4_ERR_NOT_INIT;
+    if (!ctx->df_hdr || !ctx->state->df_kv_ring_vaddr) return Q4_ERR_NOT_INIT;
+    if (cmd->n_keep > Q4_MAX_BATCH_K || cmd->draft_steps > Q4_DF_MAX_DRAFT) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (!ctx->shadow.active || cmd->n_keep > ctx->shadow.batch_k) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (cmd->n_keep > 0u && ctx->state->df_taps_vaddr == 0ULL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    const int is_tree = (cmd->flags & Q4_STEP_FLAG_TREE_VERIFY) ? 1 : 0;
+    uint8_t win_path[8];
+    memset(win_path, 0, sizeof(win_path));
+    if (is_tree) {
+        int wrc = q4_tree_validate_win_path(ctx, cmd->n_keep, cmd->arg[0], win_path);
+        if (wrc != Q4_OK) return wrc;
+    }
+    const uint8_t had_cap_taps = ctx->shadow.captured_taps;
+
+    const uint64_t c0 = q4_read_pcycles();
+
+    /* 1. Commit verified tokens (+ in-place QSA KV / taps compaction if tree; fail-closed!). */
+    int rc = q4_engine_commit_state_ex(ctx, cmd->n_keep, is_tree ? win_path : NULL);
+    if (rc != Q4_OK) return rc;
+
+    /* 2. DFlash2 context ingest for [pos_start .. pos_start + n_keep - 1]. */
+    if (cmd->n_keep > 0u) {
+        float *taps_mut = (float *)(uintptr_t)ctx->state->df_taps_vaddr;
+        if (is_tree && !had_cap_taps) {
+            /* Defensive compaction if caller populated df_taps externally without CAPTURE_TAPS. */
+            for (uint32_t i = 0u; i < cmd->n_keep; i++) {
+                const uint32_t src = (uint32_t)win_path[i];
+                if (src != i) {
+                    memcpy(taps_mut + (size_t)i * 10240u,
+                           taps_mut + (size_t)src * 10240u,
+                           10240u * sizeof(float));
+                }
+            }
+        }
+        uint32_t positions[Q4_MAX_BATCH_K];
+        for (uint32_t i = 0u; i < cmd->n_keep; i++) {
+            positions[i] = cmd->pos_start + i;
+        }
+        rc = q4_spec_dflash2_ingest_ref(ctx, taps_mut, positions, cmd->n_keep, cmd->flags);
+        if (rc != Q4_OK) return rc;
+    }
+
+    /* 3. Graceful mid-op abort check or commit+ingest-only request (draft_steps == 0). */
+    if (cmd->draft_steps == 0u || sp_abort_requested(ctx)) {
+        if (cpl) {
+            cpl->n_out          = 0u;
+            cpl->out_seq_len    = ctx->state->seq_len;
+            cpl->out_mtp_seq_len = ctx->state->mtp_seq_len;
+            cpl->out_df_ctx_len = ctx->state->df_ctx_len;
+            cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
+        }
+        return Q4_OK;
+    }
+
+    /* 4. DFlash2 parallel block draft at draft_pos = pos_start + n_keep. */
+    const uint32_t ndraft    = cmd->draft_steps;
+    const uint32_t draft_pos = cmd->pos_start + cmd->n_keep;
+    const size_t   n_b2k     = (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE;
+    const size_t   need_fl   = df_arena_floats(ctx);
+    float *arena = df_ensure_arena(ctx, need_fl);
+    if (!arena) return Q4_ERR_INTERNAL;
+    float *blk_embd = arena + (need_fl - n_b2k);
+
+    if (cmd->embd_in_vaddr != 0ULL) {
+        if ((cmd->arg[7] & 1ULL) != 0ULL) {
+            const uint16_t *src = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
+            for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                blk_embd[d] = q4_bf16_to_f32_bits(src[d]);
+            }
+        } else {
+            memcpy(blk_embd, (const void *)(uintptr_t)cmd->embd_in_vaddr,
+                   (size_t)Q4_HIDDEN_SIZE * sizeof(float));
+        }
+    } else {
+        rc = sp_load_embd_row(ctx, cmd->anchor_token_id, blk_embd);
+        if (rc != Q4_OK) return rc;
+    }
+
+    rc = sp_ensure_mask_embd(ctx, cmd);
+    if (rc != Q4_OK) return rc;
+    for (uint32_t b = 1u; b < Q4_DF_BLOCK_SIZE; b++) {
+        memcpy(blk_embd + (size_t)b * Q4_HIDDEN_SIZE,
+               ctx->df_mask_embd_f32, (size_t)Q4_HIDDEN_SIZE * sizeof(float));
+    }
+
+    float    *fn_out = cmd->hidden_out_vaddr ? (float *)(uintptr_t)cmd->hidden_out_vaddr : NULL;
+    float    *logits = (cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) ? NULL
+                     : (cmd->logits_out_vaddr ? (float *)(uintptr_t)cmd->logits_out_vaddr : NULL);
+    const int gpu_lm = ((cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) != 0u);
+    const int want_top2 = (!gpu_lm && (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
+                           cmd->aux_vaddr != 0ULL);
+
+    uint32_t          draft_toks[Q4_DF_MAX_DRAFT];
+    float             draft_p1[Q4_DF_MAX_DRAFT];
+    q4_df2_top2_out_t top2;
+    memset(draft_toks, 0, sizeof(draft_toks));
+    memset(draft_p1, 0, sizeof(draft_p1));
+    memset(&top2, 0, sizeof(top2));
+
+    rc = q4_spec_dflash2_block_ref_ex(ctx, blk_embd, draft_pos, cmd->anchor_token_id,
+                                      ndraft, cmd->flags, fn_out,
+                                      gpu_lm ? NULL : draft_toks,
+                                      gpu_lm ? NULL : draft_p1,
+                                      want_top2 ? &top2 : NULL,
+                                      logits);
+    if (rc != Q4_OK) return rc;
+
+    if (!gpu_lm) {
+        if (cmd->out_tokens_vaddr != 0ULL) {
+            memcpy((void *)(uintptr_t)cmd->out_tokens_vaddr, draft_toks,
+                   (size_t)ndraft * sizeof(uint32_t));
+        }
+        if (cmd->top16_vals_vaddr != 0ULL) {
+            memcpy((void *)(uintptr_t)cmd->top16_vals_vaddr, draft_p1,
+                   (size_t)ndraft * sizeof(float));
+        }
+        if (want_top2) {
+            q4_io_ctrl_slab_t *ioc = (q4_io_ctrl_slab_t *)(uintptr_t)cmd->aux_vaddr;
+            for (uint32_t i = 0u; i < ndraft; i++) {
+                ioc->draft_toks_top1[i] = draft_toks[i];
+                ioc->draft_toks_top2[i] = top2.tok2[i];
+                ioc->draft_p1_f16[i]    = q4_f32_to_f16_bits(draft_p1[i]);
+                ioc->draft_p2_f16[i]    = q4_f32_to_f16_bits(top2.p2[i]);
+            }
+            for (uint32_t i = ndraft; i < 8u; i++) {
+                ioc->draft_toks_top1[i] = 0u;
+                ioc->draft_toks_top2[i] = 0u;
+                ioc->draft_p1_f16[i]    = 0u;
+                ioc->draft_p2_f16[i]    = 0u;
+            }
+        }
+    }
+
+    if (cpl) {
+        cpl->n_out           = ndraft;
+        cpl->out_seq_len     = ctx->state->seq_len;
+        cpl->out_mtp_seq_len = ctx->state->mtp_seq_len;
+        cpl->out_df_ctx_len  = ctx->state->df_ctx_len;
+        if (!gpu_lm) {
+            cpl->flags     |= Q4_CPL_FLAG_GREEDY_INLINE;
+            cpl->out_val[3] = draft_toks[ndraft - 1u];
+            for (uint32_t i = 0u; i < ndraft; i++) {
+                cpl->greedy_toks[i]     = draft_toks[i];
+                cpl->greedy_top1_f16[i] = q4_f32_to_f16_bits(draft_p1[i]);
+            }
+            if (want_top2) {
+                cpl->flags |= Q4_CPL_FLAG_DRAFT_TOP2;
+            }
+        }
+        cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
+    }
+    return Q4_OK;
 }

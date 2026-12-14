@@ -48,8 +48,12 @@ static void print_usage(const char *prog) {
         "  --prefetch-experts <0..8>   Speculative cross-layer O_DIRECT prefetch (default: 0)\n"
         "  --prefill-cold-admit <0|1>  Admit unseen prefill (K>=32) experts at LRU tail (default: 1)\n"
         "  --layer-major <0|1>         Layer-major whole-prompt prefill (1x cold UFS read; def: 0)\n"
+        "  --prefill-mode chunked|two-pass Prefill scheduler (def: chunked; two-pass = Wave-13B K_super)\n"
+        "  --k-super <512|1024>        Two-pass layer-major super-chunk tokens (def: 512; 24/48 MiB dma_buf)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
         "  --prefix-cache-ram-slots <0..4> In-RAM Q4PC LRU slots (def: 0 CLI, 2 --serve on >=14.5GiB RAM)\n"
+        "  --state-cache-dir <dir>     Opt-in .q4state v2 UFS prefix tree persistence (def: off, 0 B disk)\n"
+        "  --state-cache-max-mb <N>    Max disk MiB for .q4state v2 LRU eviction (def: 2048)\n"
         "  --idle-power-ms <ms>        Tandem idle DCVS release (default: 15000 --serve, 0 --bench)\n"
         "  --cpu-ref                   Force CPU reference/mock backend\n"
         "  --ref-c                     DSP scalar C kernels (for A/B pcycle check)\n"
@@ -116,6 +120,8 @@ static void print_usage(const char *prog) {
         "  --sam-max-k <1..15>         Max SAM suffix draft tokens (def: adaptive 6 chained / 4..15 by hit%%)\n"
         "  --hybrid-spec               HybridSpec dynamic draft depth m in {1,2,3,4,6,7} (arXiv:2611.04055)\n"
         "  --draft-n <1..15>           Draft tokens per step (default: 2 MTP [1..7] / 7 DF2 / 15 SAM)\n"
+        "  --draft-adaptive            EMA-adaptive DFlash2 K in {4, 6, 8} (def: off; fixed K=4 when off)\n"
+        "  --draft-tree                Confidence-adaptive 1-2 fork K=8 spine tree (def: off; auto-gated on DSP cap)\n"
         "  --draft-temp-scale <f>      Draft temperature multiplier [0.0..4.0] (def: 1.0; <1 sharper, 0=greedy draft)\n"
         "  --draft-reach-min <f>       DFlash2 cumulative-reach cutoff [0.0..0.95] (def: 0.0 = off)\n"
         "  --spec-schedule off|dspark  DSpark MoE-aware causal verify truncation (def: off)\n"
@@ -251,6 +257,24 @@ static void print_timings_line(const q4_turn_timings_t *t, bool color) {
         fprintf(stderr, " | loop(%s): T=%.2f p1=%.0f%%",
                 t->loop_mode, t->loop_mean_t, t->loop_p1_pct);
     }
+    if (t->two_pass_super_chunks > 0ULL) {
+        fprintf(stderr, " | two-pass: supers=%llu buf=%.2fMiB avgM=%.2f",
+                (unsigned long long)t->two_pass_super_chunks,
+                t->two_pass_dma_buf_mib, t->moe_avg_m_per_expert);
+    }
+    if (t->adaptive_k4_cycles + t->adaptive_k6_cycles + t->adaptive_k8_cycles > 0ULL) {
+        fprintf(stderr, " | adapt-K: K4=%llu K6=%llu K8=%llu p=%.3f",
+                (unsigned long long)t->adaptive_k4_cycles,
+                (unsigned long long)t->adaptive_k6_cycles,
+                (unsigned long long)t->adaptive_k8_cycles,
+                t->ema_p_hat);
+    }
+    if (t->tree_cycles > 0ULL) {
+        fprintf(stderr, " | tree: cyc=%llu fork_hits=%llu mean_forks=%.2f",
+                (unsigned long long)t->tree_cycles,
+                (unsigned long long)t->tree_fork_hits,
+                t->tree_mean_forks);
+    }
     if (t->thermal_c > 0.0) fprintf(stderr, " | %.1fC", t->thermal_c);
     fputs("]", stderr);
     if (color) fputs("\033[0m", stderr);
@@ -335,7 +359,7 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                tm.zero_miss_tok_s, tm.spec_al, tm.spec_accept_pct,
                tm.cache_hit_pct, tm.vm_rss_mb, tm.dma_buf_mb, tm.mem_avail_mb, tm.thermal_c);
 
-        if (jpos + 640 < sizeof(jbuf)) {
+        if (jpos + 960 < sizeof(jbuf)) {
             jpos += (size_t)snprintf(
                 jbuf + jpos, sizeof(jbuf) - jpos,
                 "    {\"prefill\":%u,\"decode\":%u,\"prompt_s\":%.4f,\"gen_s\":%.4f,"
@@ -343,7 +367,10 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                 "\"spec_mode\":\"%s\",\"spec_al\":%.3f,\"spec_accept_pct\":%.2f,"
                 "\"cache_hit_pct\":%.2f,\"vm_rss_mb\":%.1f,\"dma_buf_mb\":%.1f,"
                 "\"dma_buf_t1_mb\":%.1f,\"dma_buf_t2_mb\":%.1f,\"mem_avail_mb\":%.1f,"
-                "\"ufs_mb\":%.2f,\"engram_ram_mb\":%.2f,\"engram_o_direct\":%s,\"thermal_c\":%.1f}%s\n",
+                "\"ufs_mb\":%.2f,\"engram_ram_mb\":%.2f,\"engram_o_direct\":%s,\"thermal_c\":%.1f,"
+                "\"two_pass_super_chunks\":%llu,\"two_pass_dma_buf_mib\":%.2f,\"moe_avg_m_per_expert\":%.2f,"
+                "\"adaptive_k4_cycles\":%llu,\"adaptive_k6_cycles\":%llu,\"adaptive_k8_cycles\":%llu,"
+                "\"ema_p_hat\":%.4f,\"tree_cycles\":%llu,\"tree_fork_hits\":%llu,\"tree_mean_forks\":%.3f}%s\n",
                 tm.prompt_tokens, tm.gen_tokens, tm.prompt_s, tm.gen_s,
                 tm.read_tok_s, tm.write_tok_s, tm.zero_miss_tok_s,
                 tm.spec_mode, tm.spec_al, tm.spec_accept_pct,
@@ -351,7 +378,17 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                 tm.dma_buf_t1_mb, tm.dma_buf_t2_mb, tm.mem_avail_mb,
                 tm.expert_ufs_mb + tm.engram_ufs_mb,
                 tm.engram_ram_mb, tm.engram_o_direct ? "true" : "false",
-                tm.thermal_c, (i + 1 < np) ? "," : "");
+                tm.thermal_c,
+                (unsigned long long)tm.two_pass_super_chunks,
+                tm.two_pass_dma_buf_mib, tm.moe_avg_m_per_expert,
+                (unsigned long long)tm.adaptive_k4_cycles,
+                (unsigned long long)tm.adaptive_k6_cycles,
+                (unsigned long long)tm.adaptive_k8_cycles,
+                tm.ema_p_hat,
+                (unsigned long long)tm.tree_cycles,
+                (unsigned long long)tm.tree_fork_hits,
+                tm.tree_mean_forks,
+                (i + 1 < np) ? "," : "");
         }
     }
 
@@ -683,6 +720,25 @@ int main(int argc, char **argv) {
             else if (strcmp(lv, "1") == 0) ecfg.layer_major_prefill = true;
             else { fprintf(stderr, "Invalid --layer-major (use 0|1)\n"); return 2; }
         }
+        else if (strcmp(a, "--prefill-mode") == 0) {
+            NEED_ARG();
+            if (!q4_prefill_mode_from_str(argv[++i], &ecfg.prefill_mode)) {
+                fprintf(stderr, "Invalid --prefill-mode (use chunked|two-pass)\n"); return 2;
+            }
+        }
+        else if (strcmp(a, "--k-super") == 0) {
+            NEED_ARG();
+            const char *kv = argv[++i];
+            char *endp = NULL;
+            if (!kv[0] || kv[0] == '-') {
+                fprintf(stderr, "Invalid --k-super (use 512|1024)\n"); return 2;
+            }
+            unsigned long ks = strtoul(kv, &endp, 10);
+            if (!endp || *endp != '\0' || !q4_k_super_is_valid((uint32_t)ks)) {
+                fprintf(stderr, "Invalid --k-super (use 512|1024)\n"); return 2;
+            }
+            ecfg.k_super = (uint32_t)ks;
+        }
         else if (strcmp(a, "--loop") == 0) { NEED_ARG(); ecfg.loop_path = argv[++i]; }
         else if (strcmp(a, "--dense-overlay") == 0) { NEED_ARG(); ecfg.dense_overlay_path = argv[++i]; }
         else if (strcmp(a, "--loop-mode") == 0) {
@@ -730,6 +786,22 @@ int main(int argc, char **argv) {
             idle_power_explicit = true;
         }
         else if (strcmp(a, "--prefix-cache-dir") == 0) { NEED_ARG(); ecfg.prefix_cache_dir = argv[++i]; }
+        else if (strcmp(a, "--state-cache-dir") == 0) { NEED_ARG(); ecfg.state_cache_dir = argv[++i]; }
+        else if (strcmp(a, "--state-cache-max-mb") == 0) {
+            NEED_ARG();
+            const char *mv = argv[++i];
+            char *endp = NULL;
+            if (!mv[0] || mv[0] == '-') {
+                fprintf(stderr, "Invalid --state-cache-max-mb (use >= 1)\n");
+                return 2;
+            }
+            unsigned long mb = strtoul(mv, &endp, 10);
+            if (!endp || *endp != '\0' || mb < 1ul || mb > 1048576ul) {
+                fprintf(stderr, "Invalid --state-cache-max-mb (use 1..1048576)\n");
+                return 2;
+            }
+            ecfg.state_cache_max_mb = (uint32_t)mb;
+        }
         else if (strcmp(a, "--prefix-cache-ram-slots") == 0) {
             NEED_ARG();
             const char *rv = argv[++i];
@@ -900,6 +972,8 @@ int main(int argc, char **argv) {
             gp.sam_max_k = (uint32_t)sk;
         }
         else if (strcmp(a, "--draft-n") == 0) { NEED_ARG(); gp.draft_n = atoi(argv[++i]); }
+        else if (strcmp(a, "--draft-adaptive") == 0) { gp.draft_adaptive = true; }
+        else if (strcmp(a, "--draft-tree") == 0) { gp.draft_tree = true; }
         else if (strcmp(a, "--draft-temp-scale") == 0) {
             NEED_ARG();
             const char *ds = argv[++i];
@@ -946,7 +1020,8 @@ int main(int argc, char **argv) {
     if (mode_serve && !idle_power_explicit) {
         ecfg.idle_power_ms = 15000u; /* Tandem default in --serve (#72/#83); 0 in --bench */
     }
-    if (ecfg.prefix_cache_dir && ecfg.prefix_cache_dir[0]) {
+    if ((ecfg.prefix_cache_dir && ecfg.prefix_cache_dir[0]) ||
+        (ecfg.state_cache_dir && ecfg.state_cache_dir[0])) {
         q4_sys_info_t si;
         q4_read_sys_info(&si);
         ecfg.prefix_cache_ram_slots = q4_prefix_select_default_ram_slots(
@@ -1143,15 +1218,17 @@ int main(int argc, char **argv) {
         rc = run_bench(eng, &gp, bench_prefill, bench_decode, bench_json);
     } else if (mode_serve) {
         q4_http_config_t hcfg = {
-            .host               = host,
-            .port               = port,
-            .default_think      = gp.think_effort,
-            .default_spec       = gp.spec_mode,
-            .default_draft_n    = gp.draft_n,
-            .default_mtp_window = gp.mtp_window,
-            .model_name         = NULL, /* auto-derive from loaded hw->quant_profile (#228) */
-            .idle_power_ms      = ecfg.idle_power_ms,
-            .api_key            = api_key
+            .host                   = host,
+            .port                   = port,
+            .default_think          = gp.think_effort,
+            .default_spec           = gp.spec_mode,
+            .default_draft_n        = gp.draft_n,
+            .default_mtp_window     = gp.mtp_window,
+            .model_name             = NULL, /* auto-derive from loaded hw->quant_profile (#228) */
+            .idle_power_ms          = ecfg.idle_power_ms,
+            .api_key                = api_key,
+            .default_draft_adaptive = gp.draft_adaptive,
+            .default_draft_tree     = gp.draft_tree
         };
         q4_http_server_t *srv = q4_http_start(eng, &hcfg);
         if (!srv) {

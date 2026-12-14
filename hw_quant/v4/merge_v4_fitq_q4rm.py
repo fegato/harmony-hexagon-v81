@@ -649,15 +649,17 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
                 if off + sz > fsz:
                     issues.append(f"segment {name} overflows file ({off+sz} > {fsz})")
 
-        # Verify tensor directory bounds, swizzle_id hygiene, P12B guard tails, & tid=2/6/7 in lm_head segment
+        # Verify tensor directory bounds, swizzle_id hygiene, P12B guard tails, dense FTQ1 headers, & tid=2/6/7 in lm_head segment
         f.seek(tdir_off)
         traw = f.read(tcnt * 128)
         lm_tids = {}
         p12_checked = 0
+        fitq_dense_checked = 0
         for i in range(tcnt):
             td = struct.unpack_from(_TDESC_FMT, traw, i * 128)
             fo, bs = td[0], td[1]
-            tid, lid, qt, fwht, lmode = td[22], td[23], td[24], td[25], td[26]
+            d0, d1 = td[2], td[3]
+            tid, lid, qt, fwht, lmode, ndims = td[22], td[23], td[24], td[25], td[26], td[27]
             swz = td[32]
             if bs > 0 and fo + bs > fsz:
                 issues.append(f"tensor {i} (tid={tid}) overflows file")
@@ -665,6 +667,31 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
                 issues.append(f"tensor {i} (tid={tid}) not 128B aligned: {fo}")
             if lmode == Q4_LAYOUT_ROW_MAJOR and swz != 0:
                 issues.append(f"tensor {i} (tid={tid}, L={lid}) ROW_MAJOR has stale swizzle_id={swz}")
+            if lmode == Q4_LAYOUT_HVX_FITQ32 or (Q4_QT_HVX_FITQ_T2 <= qt <= Q4_QT_HVX_FITQ_T4):
+                if lmode != Q4_LAYOUT_HVX_FITQ32 or not (Q4_QT_HVX_FITQ_T2 <= qt <= Q4_QT_HVX_FITQ_T4) or ndims != 2 or swz != 0 or bs < 128:
+                    issues.append(f"tensor {i} (tid={tid}, L={lid}) invalid FITQ32 dense desc qt={qt} lmode={lmode} nd={ndims} swz={swz} bs={bs}")
+                else:
+                    f.seek(fo)
+                    mh = struct.unpack(_FTQ1_HDR_FMT, f.read(128))
+                    if mh[0] != Q4_FITQ_MAT_MAGIC:
+                        issues.append(f"tensor {i} (tid={tid}, L={lid}) bad dense FTQ1 magic {mh[0]:#x}")
+                    else:
+                        cid, flg, ri, ro, nr, nc, unit, c256, toff, soff, ioff, ooff, res = mh[1:]
+                        wc = CODE_TO_WC.get(cid, 0)
+                        if 60 + cid != qt or nr != d1 or nc != d0 or toff != 128 or wc == 0:
+                            issues.append(f"tensor {i} (tid={tid}, L={lid}) dense FTQ1 mismatch cid={cid} qt={qt} shape=({nr},{nc}) dims=({d1},{d0})")
+                        else:
+                            exp_lay = ftq1_matrix_layout(nr, nc, wc, bool(flg & 1), bool(flg & 2))
+                            if (toff, soff, ioff, ooff, bs) != exp_lay:
+                                issues.append(f"tensor {i} (tid={tid}, L={lid}) dense FTQ1 layout {(toff,soff,ioff,ooff,bs)} != {exp_lay}")
+                            exp_c256, exp_unit = WC_TO_SPEC[wc][2], WC_TO_SPEC[wc][3]
+                            if c256 != exp_c256 or struct.pack("<f", unit) != struct.pack("<f", exp_unit):
+                                issues.append(f"tensor {i} (tid={tid}, L={lid}) dense FTQ1 c256/unit mismatch")
+                            f.seek(fo + soff)
+                            sr_u16 = np.frombuffer(f.read(nr * 2), dtype="<u2")
+                            if np.any(((sr_u16 >> 10) & 0x1F) == 31):
+                                issues.append(f"tensor {i} (tid={tid}, L={lid}) dense FTQ1 s_row has NaN/Inf")
+                            fitq_dense_checked += 1
             if qt == Q4_QT_HVX_P12_BF16:
                 if lmode != Q4_LAYOUT_HVX_P12 or swz != 0 or bs < 512:
                     issues.append(f"tensor {i} (tid={tid}, L={lid}) invalid P12 desc lmode={lmode} swz={swz} bs={bs}")
@@ -758,6 +785,7 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
         "max_expert_kib": max_seen // 1024,
         "avg_expert_bpw": round(avg_bpw, 4),
         "ftq1_headers_checked": ftq_checked,
+        "fitq_dense_tensors_verified": fitq_dense_checked,
         "p12_tensors_verified": p12_checked,
         "lm_head_tids": {str(k): v for k, v in sorted(lm_tids.items())},
         "size_hist_kib": {str(k): v for k, v in sorted(size_hist_kib.items())},
@@ -791,19 +819,26 @@ def _apply_sidecar_to_tdesc(td: list, new_fo: int, sc: dict, compute_crc: bool) 
     td[20] = crc32_file(sc["path"], int(sc.get("offset", 0)), nb) if compute_crc else 0
     fid = int(sc["fmt_id"])
     is_plain_float = fid in (0, 1, 2)  # F32, F16, BF16
+    is_fitq = Q4_QT_HVX_FITQ_T2 <= fid <= Q4_QT_HVX_FITQ_T4
+    is_self_hdr = is_fitq or (fid == Q4_QT_HVX_P12_BF16)
     td[24] = fid
     fwht_val = sc.get("fwht", sc.get("fwht_block"))
-    td[25] = int(fwht_val) if fwht_val is not None else (0 if is_plain_float else td[25])
+    td[25] = int(fwht_val) if fwht_val is not None else (0 if (is_plain_float or is_self_hdr) else td[25])
     lmode_val = sc.get("layout_mode")
-    td[26] = int(lmode_val) if lmode_val is not None else (Q4_LAYOUT_ROW_MAJOR if is_plain_float else td[26])
+    if lmode_val is not None:
+        td[26] = int(lmode_val)
+    elif is_plain_float:
+        td[26] = Q4_LAYOUT_ROW_MAJOR
+    elif is_fitq:
+        td[26] = Q4_LAYOUT_HVX_FITQ32
     td[28] = int(sc.get("n_planes", 1))
     td[29] = int(sc.get("scale_dtype", 0))
     gs_val = sc.get("group_size")
-    td[30] = int(gs_val) if gs_val is not None else (1 if is_plain_float else td[30])
+    td[30] = int(gs_val) if gs_val is not None else (1 if (is_plain_float or is_self_hdr) else td[30])
     eb_val = sc.get("scale_exp_bias")
-    td[31] = int(eb_val) if eb_val is not None else (0 if is_plain_float else td[31])
+    td[31] = int(eb_val) if eb_val is not None else (0 if (is_plain_float or is_self_hdr) else td[31])
     swz_val = sc.get("swizzle_id")
-    td[32] = int(swz_val) if swz_val is not None else (0 if is_plain_float else (5 if td[26] == 5 else td[32]))
+    td[32] = int(swz_val) if swz_val is not None else (0 if (is_plain_float or is_self_hdr) else (5 if td[26] == 5 else td[32]))
 
 
 def merge_v4(
@@ -1336,7 +1371,7 @@ def _compile_and_run_c_check(td: Path, t32_p: Path, ref_p: Path, code_id: int, n
             rr = subprocess.run(["wsl", exe_wsl, _to_wsl_path(t32_p), _to_wsl_path(ref_p), str(code_id), str(n_groups)],
                                 check=True, capture_output=True, text=True)
             return "wsl-gcc", int(rr.stdout.strip().split("=")[1])
-    gcc = next((c for c in (r"C:\msys64\ucrt64\bin\gcc.exe", shutil.which("gcc"), shutil.which("clang")) if c and os.path.exists(c)), None)
+    gcc = next((c for c in (os.environ.get("CC"), shutil.which("gcc"), shutil.which("clang")) if c and os.path.exists(c)), None)
     if not gcc:
         raise RuntimeError("Neither wsl gcc nor local gcc found")
     exe_p = td / ("verify_fitq32.exe" if os.name == "nt" else "verify_fitq32")
@@ -1365,12 +1400,12 @@ def run_selftest() -> int:
         sc_lm_p, sc_ple_p = td / "lm_w6.q4sc", td / "ple_bf16.q4sc"
         v4_d.mkdir()
 
-        # Synthetic base 1-layer + 1-MTP mini .q4rm w/ dense (hc + ple_key + ple_value),
+        # Synthetic base 1-layer + 1-MTP mini .q4rm w/ dense (hc + ssm_out + ple_key + ple_value),
         # lm_head(tid=2) + shortlist(6) + rnorm(7), embd(1), exp, mtp
-        tdir_off, tcnt = 4096, 8  # dense_hc(0), ple_key(1), ple_val(2), tid=2(3), tid=6(4), tid=7(5), tid=1(6), mtp(7)
+        tdir_off, tcnt = 4096, 9  # dense_hc(0), ssm_out(1), ple_key(2), ple_val(3), tid=2(4), tid=6(5), tid=7(6), tid=1(7), mtp(8)
         edir_off, ecnt = 8192, 512
         dense_off = 8192 + ecnt * 128
-        # Dense layout: hc(1024B) + ple_key(1024B) + ple_val(1024B) -> 4096B page
+        # Dense layout: hc(1024B) + ssm_out(1024B) + ple_key(1024B) + ple_val(1024B) -> 4096B page
         dense_b = 4096
         lm_off, old_lm_w_b, sl_b, rn_b = dense_off + dense_b, 8192, 4096, 4096
         lm_b = old_lm_w_b + sl_b + rn_b
@@ -1391,20 +1426,22 @@ def run_selftest() -> int:
 
         traw = bytearray(tcnt * 128)
         t_rows = [
-            (0, dense_off, 1024, 10, 0, 41, 64, 5),
-            (1, dense_off + 1024, 1024, Q4_TID_PLE_KEY, 1, 41, 64, 5),
-            (2, dense_off + 2048, 1024, Q4_TID_PLE_VALUE, 1, 41, 64, 5),
-            (3, lm_off, old_lm_w_b, 2, 65535, 40, 64, 5),
-            (4, lm_off + old_lm_w_b, sl_b, 6, 65535, 49, 64, 3),
-            (5, lm_off + old_lm_w_b + sl_b, rn_b, 7, 65535, 1, 0, 3),
-            (6, emb_off, emb_b, 1, 65535, 2, 0, 3),
-            (7, mtp_off, 4096, 80, 40, 40, 64, 5),
+            (0, dense_off, 1024, 10, 0, 41, 64, 5, 0, 0, 1),
+            (1, dense_off + 1024, 1024, 26, 0, 40, 64, 5, 4096, 512, 2),  # ssm_out [512, 4096] -> upgraded to dense FTQ1-t4!
+            (2, dense_off + 2048, 1024, Q4_TID_PLE_KEY, 1, 41, 64, 5, 0, 0, 1),
+            (3, dense_off + 3072, 1024, Q4_TID_PLE_VALUE, 1, 41, 64, 5, 0, 0, 1),
+            (4, lm_off, old_lm_w_b, 2, 65535, 40, 64, 5, 0, 0, 1),
+            (5, lm_off + old_lm_w_b, sl_b, 6, 65535, 49, 64, 3, 0, 0, 1),
+            (6, lm_off + old_lm_w_b + sl_b, rn_b, 7, 65535, 1, 0, 3, 0, 0, 1),
+            (7, emb_off, emb_b, 1, 65535, 2, 0, 3, 0, 0, 1),
+            (8, mtp_off, 4096, 80, 40, 40, 64, 5, 0, 0, 1),
         ]
-        for idx, fo, bs, tid, lid, qt, fw, lm in t_rows:
+        for idx, fo, bs, tid, lid, qt, fw, lm, d0, d1, nd in t_rows:
             struct.pack_into("<QQ", traw, idx * 128, fo, bs)
+            struct.pack_into("<II", traw, idx * 128 + 16, d0, d1)
             struct.pack_into("<Q", traw, idx * 128 + 56, bs)
-            struct.pack_into("<4HB", traw, idx * 128 + 96, tid, lid, qt, fw, lm)
-            # Pre-populate swizzle_id=5 on TILE32 base tensors to verify sidecar BF16 upgrade clears swz -> 0!
+            struct.pack_into("<4HBB", traw, idx * 128 + 96, tid, lid, qt, fw, lm, nd)
+            # Pre-populate swizzle_id=5 on TILE32 base tensors to verify sidecar BF16/FTQ1 upgrade clears swz -> 0!
             struct.pack_into("<B", traw, idx * 128 + 113, 5 if lm == 5 else 0)
         eraw = bytearray(ecnt * 128)
         for i in range(ecnt):
@@ -1475,22 +1512,49 @@ def run_selftest() -> int:
             rot_in=512, rot_out=128, post_sv=True,
         )
 
-        merge_v4(base_p, v4_d, out_p, lm_head_sidecar=sc_lm_p, ple_bf16_sidecar=sc_ple_p, compute_crc=True)
+        # Synthetic Wave-12 native FITQ-t4 dense sidecar [512, 4096] (512 B in_signs > 256 B!)
+        sc_ftq_p = td / "dense_ftq1_t4.q4sc"
+        ftq_dense_tiles = rng.integers(0, 1 << 32, size=(32, 256, 32), dtype=np.uint64).astype(np.uint32)
+        ftq_dense_sr = np.full((512,), 0.025, dtype=np.float16)
+        ftq_dense_in = rng.integers(0, 256, size=(512,), dtype=np.uint8)
+        ftq_dense_out = rng.integers(0, 256, size=(64,), dtype=np.uint8)
+        ftq_dense_blob, ftq_dense_qt, _ = build_ftq1_blob(
+            ftq_dense_tiles, ftq_dense_sr,
+            in_signs=ftq_dense_in, out_signs=ftq_dense_out,
+            rot_in=512, rot_out=128, post_sv=True,
+        )
+        assert ftq_dense_qt == Q4_QT_HVX_FITQ_T4 and len(ftq_dense_blob) % 128 == 0
+        sc_ftq_p.write_bytes(ftq_dense_blob)
+        Path(str(sc_ftq_p) + ".json").write_text(json.dumps([{
+            "tid": 26, "layer": 0, "fmt_id": Q4_QT_HVX_FITQ_T4,
+            "layout_mode": Q4_LAYOUT_HVX_FITQ32, "swizzle_id": 0,
+            "fwht": 0, "fwht_seed": 0, "group_size": 1, "scale_exp_bias": 0,
+            "flags": 0, "offset": 0, "nbytes": len(ftq_dense_blob),
+            "scale_audit": {"nan": 0, "inf": 0, "subnormal": 0, "zero": 0},
+        }]), encoding="utf-8")
+
+        merge_v4(base_p, v4_d, out_p, lm_head_sidecar=sc_lm_p, ple_bf16_sidecar=sc_ple_p,
+                 dense_sidecars=[sc_ftq_p], compute_crc=True)
         vr = stream_verify_v4_q4rm(out_p, sample_crc=True)
         assert vr["passed"], f"Verification failed: {vr['issues']}"
+        assert vr["fitq_dense_tensors_verified"] == 1, f"Expected 1 verified dense FTQ1 tensor, got {vr['fitq_dense_tensors_verified']}"
         assert vr["size_hist_kib"] == {"776": 252, "1032": 1, "1224": 1, "1288": 1, "1544": 1}, (
             f"Unexpected mixed expert slabs: {vr['size_hist_kib']}"
         )
 
-        # Verify shifted dense + BF16 ple_key/ple_val (swz=0 cleared!) + W6_G64 lm_head (swz=5!) + shortlist + rnorm + embed + MTP verbatim
+        # Verify shifted dense + FTQ1 dense (swz=0!) + BF16 ple_key/ple_val (swz=0!) + W6_G64 lm_head (swz=5!) + shortlist + rnorm + embed + MTP verbatim
         with open(out_p, "rb") as f:
             hdr_o = f.read(4096)
             segs_o = struct.unpack_from("<16Q", hdr_o, 192)
-            assert segs_o[7] == 8192, f"Expected dense_b=8192 after BF16 PLE growth, got {segs_o[7]}"
+            assert segs_o[7] == align_up(1024 + len(ftq_dense_blob) + 3072 + 2048, 4096), (
+                f"Unexpected dense_b={segs_o[7]} after FTQ1+BF16 PLE growth"
+            )
             f.seek(segs_o[0]); tr_o = f.read(tcnt * 128)
             for idx, magic_b, exp_qt, exp_swz in (
-                (0, b"HCD0", 41, 5), (1, b"PLEK", Q4_QT_BF16, 0), (2, b"PLEV", Q4_QT_BF16, 0),
-                (3, b"LMW6", Q4_QT_HVX_W6_G64, 5), (4, b"SHRT", 49, 0), (5, b"RNRM", 1, 0), (6, b"EMBD", 2, 0), (7, b"MTP!", 40, 5),
+                (0, b"HCD0", 41, 5), (1, b"FTQ1", Q4_QT_HVX_FITQ_T4, 0),
+                (2, b"PLEK", Q4_QT_BF16, 0), (3, b"PLEV", Q4_QT_BF16, 0),
+                (4, b"LMW6", Q4_QT_HVX_W6_G64, 5), (5, b"SHRT", 49, 0),
+                (6, b"RNRM", 1, 0), (7, b"EMBD", 2, 0), (8, b"MTP!", 40, 5),
             ):
                 fo_t, _ = struct.unpack_from("<QQ", tr_o, idx * 128)
                 qt_t = struct.unpack_from("<H", tr_o, idx * 128 + 100)[0]

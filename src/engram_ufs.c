@@ -315,12 +315,13 @@ static void dequant_row_to_fp32(const uint8_t *src, uint32_t qtype,
             break;
         }
         case Q4_QT_HVX_Q8_G64: {
-            /* Per-row AoS: nb * (2B fp16 d + 64B i8) = 66B/grp (or 2*nb scales + 64*nb q8) */
+            /* Per-row AoS: nb * (2B fp16 d + 64B i8) = 66B/grp (optional 2^-scale_exp_bias via global_scale) */
+            float gs = (global_scale > 0.0f) ? global_scale : 1.0f;
             uint32_t nb = dim / 64u;
             for (uint32_t b = 0; b < nb; b++) {
                 const uint8_t *blk = src + b * 66u;
                 uint16_t dh; memcpy(&dh, blk, 2);
-                float d = fp16_to_fp32_scalar(dh);
+                float d = fp16_to_fp32_scalar(dh) * gs;
                 const int8_t *qs = (const int8_t *)(blk + 2);
                 float *out = dst + b * 64u;
                 for (int j = 0; j < 64; j++) out[j] = d * (float)qs[j];
@@ -534,6 +535,7 @@ typedef struct eng_job {
     uint32_t        row_bytes;
     uint32_t        row_stride;
     float           global_scale;
+    const float    *row_scales;       /* Wave-12: optional per-row FP32 scales for 2-plane int8-row2048 embd */
     size_t          img_pad_save_tok; /* #260: SIZE_MAX or token idx with (248056,248056,248056) */
     size_t          vid_pad_save_tok; /* v47 F4: SIZE_MAX or token idx with (248057,248057,248057) */
     uint32_t        max_workers;      /* #401: 0 = all workers, >0 = restrict to tid < max_workers */
@@ -558,6 +560,8 @@ struct q4_engram_ctx {
     uint32_t           embd_qtype;
     uint32_t           embd_row_bytes;
     uint32_t           embd_row_stride;
+    float              embd_scale;       /* Wave-12: 2^-scale_exp_bias for Q8_G64/FP8 (default 1.0f) */
+    float             *embd_row_scales;  /* Wave-12: optional [embd_vocab] FP32 scales for 2-plane int8-row2048 */
     pthread_mutex_t    embd_mu;
     uint8_t           *embd_scratch;
     size_t             embd_scratch_size;
@@ -1010,6 +1014,11 @@ static void *engram_worker_main(void *p) {
                     if (job->is_q4e2) {
                         dequant_q4e2_row_to_fp32(slice, q4e2_scale, job->qtype,
                                                  job->q4e2_lut16, job->out_fp32 + idx * job->dim);
+                    } else if (job->row_scales) {
+                        const float rs = job->row_scales[row];
+                        const int8_t *qs = (const int8_t *)slice;
+                        float *dst_f = job->out_fp32 + idx * job->dim;
+                        for (uint32_t d = 0u; d < job->dim; d++) dst_f[d] = rs * (float)qs[d];
                     } else {
                         dequant_row_to_fp32(slice, job->qtype, job->dim,
                                             job->global_scale, job->out_fp32 + idx * job->dim);
@@ -1272,6 +1281,8 @@ int q4_engram_attach_token_embd(q4_engram_ctx_t *ctx,
                                 uint32_t row_stride) {
     if (!ctx || !path || embd_dim == 0 || row_bytes == 0) return -1;
     if (ctx->embd_fd >= 0) { close(ctx->embd_fd); ctx->embd_fd = -1; }
+    free(ctx->embd_row_scales);
+    ctx->embd_row_scales = NULL;
     ctx->embd_fd = open_odirect(path, &ctx->embd_o_direct);
     if (ctx->embd_fd < 0) return -1;
     ctx->embd_offset     = data_offset;
@@ -1280,6 +1291,7 @@ int q4_engram_attach_token_embd(q4_engram_ctx_t *ctx,
     ctx->embd_qtype      = qtype;
     ctx->embd_row_bytes  = row_bytes;
     ctx->embd_row_stride = (row_stride >= row_bytes) ? row_stride : row_bytes;
+    ctx->embd_scale      = 1.0f;
     /* Pre-allocate 1 reusable page-aligned scratch buffer for n_tok==1 decode/draft (0 per-tok malloc!) */
     const size_t palign = q4_page_align_bytes();
     size_t need = ((size_t)row_bytes + 8191u) & ~4095u;
@@ -1295,6 +1307,114 @@ int q4_engram_attach_token_embd(q4_engram_ctx_t *ctx,
     }
     pthread_mutex_unlock(&ctx->embd_mu);
     return 0;
+}
+
+static int embd_pread_buffered(const char *path, uint64_t off, uint8_t *dst, size_t nbytes) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    size_t done = 0u;
+    while (done < nbytes) {
+        ssize_t r = pread(fd, dst + done, nbytes - done, (off_t)(off + (uint64_t)done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) {
+            close(fd);
+            return -1;
+        }
+        done += (size_t)r;
+    }
+#if defined(POSIX_FADV_DONTNEED)
+    (void)posix_fadvise(fd, (off_t)off, (off_t)nbytes, POSIX_FADV_DONTNEED);
+#endif
+    close(fd);
+    return 0;
+}
+
+int q4_engram_attach_token_embd_desc(q4_engram_ctx_t *ctx,
+                                     const char *path,
+                                     const q4_tensor_desc_t *td,
+                                     uint64_t fallback_offset,
+                                     uint32_t vocab_size,
+                                     uint32_t embd_dim) {
+    if (!ctx || !path || vocab_size == 0u || embd_dim == 0u) return -1;
+    uint32_t qt = td ? (uint32_t)td->qtype : (uint32_t)Q4_QT_BF16;
+    uint64_t base_off = (td && td->file_offset != 0ULL) ? td->file_offset : fallback_offset;
+    float exp_scale = (td && td->scale_exp_bias != 0)
+                      ? ldexpf(1.0f, -(int)td->scale_exp_bias)
+                      : 1.0f;
+
+    /* 2-plane int8-row2048 layout (Q4_QT_HVX_Q8_G64 / Q4_QT_Q8_0, n_planes == 2):
+     *   plane 0 = int8[vocab_size][embd_dim] (exact 2,048 B/row -> 2 rows / 4 KiB page, 0% straddle!)
+     *   plane 1 = per-row FP16 (scale_dtype==0) or FP32 (scale_dtype==1) scale table (<1 MiB RAM) */
+    if (td && td->n_planes == 2u &&
+        (qt == Q4_QT_HVX_Q8_G64 || qt == Q4_QT_Q8_0) &&
+        (uint64_t)td->plane_size[0] >= (uint64_t)vocab_size * (uint64_t)embd_dim) {
+        const bool f32_scales = (td->scale_dtype == Q4_SCALE_FP32);
+        const size_t sc_elem = f32_scales ? 4u : 2u;
+        const size_t sc_bytes = (size_t)vocab_size * sc_elem;
+        if ((uint64_t)td->plane_size[1] < (uint64_t)sc_bytes) return -1;
+        uint8_t *raw_sc = (uint8_t *)malloc(sc_bytes);
+        float *row_sc = (float *)malloc((size_t)vocab_size * sizeof(float));
+        if (!raw_sc || !row_sc) {
+            free(raw_sc);
+            free(row_sc);
+            return -1;
+        }
+        if (embd_pread_buffered(path, base_off + (uint64_t)td->plane_off[1], raw_sc, sc_bytes) != 0) {
+            free(raw_sc);
+            free(row_sc);
+            return -1;
+        }
+        bool ok_sc = true;
+        if (f32_scales) {
+            for (uint32_t v = 0u; v < vocab_size; v++) {
+                float s = 0.0f;
+                memcpy(&s, raw_sc + (size_t)v * 4u, 4u);
+                if (!isfinite(s)) { ok_sc = false; break; }
+                row_sc[v] = s * exp_scale;
+            }
+        } else {
+            for (uint32_t v = 0u; v < vocab_size; v++) {
+                uint16_t h = 0u;
+                memcpy(&h, raw_sc + (size_t)v * 2u, 2u);
+                if ((h & 0x7C00u) == 0x7C00u) { ok_sc = false; break; }
+                row_sc[v] = fp16_to_fp32_scalar(h) * exp_scale;
+            }
+        }
+        free(raw_sc);
+        if (!ok_sc) {
+            free(row_sc);
+            return -1;
+        }
+        int rc = q4_engram_attach_token_embd(ctx, path, base_off + (uint64_t)td->plane_off[0],
+                                             vocab_size, embd_dim, qt, embd_dim, embd_dim);
+        if (rc != 0) {
+            free(row_sc);
+            return rc;
+        }
+        ctx->embd_row_scales = row_sc;
+        ctx->embd_scale = exp_scale;
+        return 0;
+    }
+
+    /* Single-plane row-major layout: BF16 (4096 B), FP8_E4M3 (2048 B), Q8_0 (2176 B), HVX_Q8_G64 AoS (2112 B) */
+    uint32_t rb = embd_dim * 2u;
+    uint64_t raw = q4_qtype_raw_bytes((uint16_t)qt, embd_dim);
+    if (raw > 0ULL) rb = (uint32_t)raw;
+    uint32_t stride = rb;
+    if (td && td->byte_size >= (uint64_t)vocab_size * (uint64_t)rb &&
+        (td->byte_size % (uint64_t)vocab_size) == 0ULL) {
+        uint64_t cand = td->byte_size / (uint64_t)vocab_size;
+        if (cand >= (uint64_t)rb && cand <= (uint64_t)rb + 4096ULL) {
+            stride = (uint32_t)cand;
+        }
+    }
+    int rc = q4_engram_attach_token_embd(ctx, path, base_off, vocab_size, embd_dim, qt, rb, stride);
+    if (rc == 0) ctx->embd_scale = exp_scale;
+    return rc;
 }
 
 void q4_engram_close(q4_engram_ctx_t *ctx) {
@@ -1319,6 +1439,7 @@ void q4_engram_close(q4_engram_ctx_t *ctx) {
     free(ctx->clk_scales);
     free(ctx->clk_tags);
     free(ctx->embd_scratch);
+    free(ctx->embd_row_scales);
     for (uint32_t s = 0; s < Q4_ENG_CLK_STRIPES; s++) {
         pthread_mutex_destroy(&ctx->clk_stripes[s]);
     }
@@ -1574,6 +1695,7 @@ static int submit_rows_job(q4_engram_ctx_t *ctx,
     j->row_bytes        = row_bytes;
     j->row_stride       = row_stride;
     j->global_scale     = global_scale;
+    j->row_scales       = (fd == ctx->embd_fd && ctx->embd_fd >= 0) ? ctx->embd_row_scales : NULL;
     j->img_pad_save_tok = SIZE_MAX;
     j->vid_pad_save_tok = SIZE_MAX;
     j->max_workers      = max_workers;
@@ -1819,7 +1941,15 @@ int q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
                                   ctx->embd_row_bytes, sb, sb_sz, &slice, &rb);
         if (r >= 0) {
             if (out_raw) memcpy(out_raw, slice, ctx->embd_row_bytes);
-            if (out_fp32) dequant_row_to_fp32(slice, ctx->embd_qtype, ctx->embd_dim, 1.0f, out_fp32);
+            if (out_fp32) {
+                if (ctx->embd_row_scales) {
+                    const float rs = ctx->embd_row_scales[tid];
+                    const int8_t *qs = (const int8_t *)slice;
+                    for (uint32_t d = 0u; d < ctx->embd_dim; d++) out_fp32[d] = rs * (float)qs[d];
+                } else {
+                    dequant_row_to_fp32(slice, ctx->embd_qtype, ctx->embd_dim, ctx->embd_scale, out_fp32);
+                }
+            }
             atomic_fetch_add_explicit(&ctx->stat_ufs_bytes, rb, memory_order_relaxed);
             atomic_fetch_add_explicit(&ctx->stat_rows, 1, memory_order_relaxed);
         }
@@ -1839,9 +1969,45 @@ int q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
                               ctx->embd_offset, ctx->embd_vocab,
                               ctx->embd_qtype, ctx->embd_dim,
                               ctx->embd_row_bytes, ctx->embd_row_stride,
-                              1.0f, rids, n_tok, out_fp32, out_raw, 0u);
+                              ctx->embd_scale, rids, n_tok, out_fp32, out_raw, 0u);
     if (jid < 0) return -1;
     return q4_engram_wait(ctx, jid);
+}
+
+static inline uint16_t eng_fp32_to_bf16_rne(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return (uint16_t)((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
+int q4_engram_read_token_embd_bf16(q4_engram_ctx_t *ctx,
+                                   const int32_t *token_ids,
+                                   size_t n_tok,
+                                   uint16_t *out_bf16) {
+    if (!ctx || ctx->embd_fd < 0 || !token_ids || !out_bf16 || n_tok == 0u) return -1;
+    if (ctx->embd_dim == 0u) return -1;
+    if (ctx->embd_qtype == Q4_QT_BF16 &&
+        ctx->embd_row_bytes == ctx->embd_dim * sizeof(uint16_t) &&
+        !ctx->embd_row_scales) {
+        /* Direct 0-conversion O_DIRECT read of raw BF16 token_embd rows! */
+        return q4_engram_read_token_embd(ctx, token_ids, n_tok, NULL, (uint8_t *)out_bf16);
+    }
+    const size_t total_el = n_tok * (size_t)ctx->embd_dim;
+    float stack_buf[Q4_HIDDEN_SIZE];
+    float *tmp = (total_el <= Q4_HIDDEN_SIZE) ? stack_buf : (float *)malloc(total_el * sizeof(float));
+    if (!tmp) return -1;
+    int rc = q4_engram_read_token_embd(ctx, token_ids, n_tok, tmp, NULL);
+    if (rc == 0) {
+        for (size_t i = 0u; i < total_el; i++) {
+            out_bf16[i] = eng_fp32_to_bf16_rne(tmp[i]);
+        }
+    }
+    if (tmp != stack_buf) free(tmp);
+    return rc;
 }
 
 void q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out) {

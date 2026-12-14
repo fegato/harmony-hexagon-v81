@@ -49,6 +49,7 @@ typedef struct harmony_owned_cfg {
     char *profile_path;
     char *kv_spill_path;
     char *prefix_cache_dir;
+    char *state_cache_dir;
     char *dense_overlay_path;
     char *dsp_lib_dir;
     char *bind_host;
@@ -66,6 +67,7 @@ static void harmony_owned_cfg_free(harmony_owned_cfg_t *c) {
     free(c->profile_path);
     free(c->kv_spill_path);
     free(c->prefix_cache_dir);
+    free(c->state_cache_dir);
     free(c->dense_overlay_path);
     free(c->dsp_lib_dir);
     free(c->bind_host);
@@ -255,7 +257,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ocfg.api_key        = dup_jstr_opt(env, jApiKey);
     ocfg.moe_tier2_mode = dup_jstr_opt(env, jMoeTier2Mode);
     ocfg.profile_path   = detect_sibling_profile(ocfg.model_path);
-    ocfg.prefix_cache_dir = prepare_sibling_prefix_cache_dir(ocfg.model_path);
+    ocfg.state_cache_dir = q4_parse_state_cache_dir_env(getenv("HARMONY_STATE_CACHE_DIR"));
+    if (!ocfg.state_cache_dir) {
+        ocfg.prefix_cache_dir = prepare_sibling_prefix_cache_dir(ocfg.model_path);
+    }
     {
         const char *ov_env = getenv("HARMONY_DENSE_OVERLAY");
         if (ov_env && ov_env[0]) {
@@ -317,7 +322,21 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
         ecfg.prefill_chunk = jni_prefill_chunk;
     }
-    ecfg.prefill_gpu_share        = q4_parse_prefill_gpu_share_env(getenv("HARMONY_PREFILL_GPU_SHARE"), 55u);
+    /* #722 Android v0.4.0: resolve HARMONY_PREFILL_MODE + HARMONY_K_SUPER + HARMONY_PREFILL_GPU_SHARE
+     * (forces prefill_gpu_share=0 Solo NPU when two-pass is selected; preserves K=128 gpu=55% default!) */
+    q4_resolve_jni_prefill_env(getenv("HARMONY_PREFILL_MODE"),
+                               getenv("HARMONY_K_SUPER"),
+                               getenv("HARMONY_PREFILL_GPU_SHARE"),
+                               55u,
+                               &ecfg.prefill_mode,
+                               &ecfg.k_super,
+                               &ecfg.prefill_gpu_share);
+    /* Wave-15B: Opt-in .q4state v2 UFS prefix cache via HARMONY_STATE_CACHE_DIR/MAX_MB (0 B when unset!) */
+    if (ocfg.state_cache_dir) {
+        ecfg.state_cache_dir    = ocfg.state_cache_dir;
+        ecfg.state_cache_max_mb = q4_parse_state_cache_max_mb_env(
+            getenv("HARMONY_STATE_CACHE_MAX_MB"), Q4_STATE_CACHE_DEF_MB);
+    }
     /* BS-S1: Live Hexagon Q4PC prefix cache (bounded 8 entries, >= 1.5 GiB storage guard). */
     ecfg.prefix_cache_dir         = ocfg.prefix_cache_dir;
     ecfg.prefix_cache_max_entries = 8u;
@@ -354,14 +373,18 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, dense_overlay=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_chunk=%u, prefill_gpu_share=%u%%)",
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_mode=%s(K=%u), prefill_chunk=%u, prefill_gpu_share=%u%%)",
          ecfg.max_context, ecfg.kv_resident_toks,
          ecfg.kv_spill_file ? "lazy" : "off",
          ecfg.prefix_cache_dir ? "on(8)" : "off",
+         ecfg.state_cache_dir ? "v2" : "off",
+         ecfg.state_cache_max_mb,
          ecfg.dense_overlay_path ? "on" : "off",
          (unsigned)ecfg.moe_top_k,
          ecfg.ram_budget_mb, ecfg.lm_head_shortlist ? 1 : 0,
          ecfg.tier2_mode_explicit ? q4_tier2_mode_to_str(ecfg.tier2_mode) : "auto",
+         q4_prefill_mode_to_str(ecfg.prefill_mode),
+         ecfg.k_super,
          ecfg.prefill_chunk, ecfg.prefill_gpu_share);
 
     q4_engine_t *eng = q4_engine_open(&ecfg);

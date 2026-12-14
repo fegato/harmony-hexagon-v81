@@ -151,6 +151,23 @@
 - **Tri-engine `V3_bal_11g` exact parity (`tok1=760`, `rollback_exact=true`, `5/5` exact `[2614,220,328,1324,359]`):** `HVX↔NEON = 0.9999646`, `HVX↔CL = 0.9999707`, `NEON↔CL = 0.9999752`; `arm8 HVX` vs `arm7 HVX` = **`cos=1.0000000, max=0.0` (0-ULP bit-exact!)**.
 - **Note:** `arm4→arm8→arm4` wall-clock CCC logged `VOID` due to screen-off battery Doze (`3.65–17.99%` host drift; DSP `arm4` C1/C2 control drift was `0.06–0.16%`). Re-run plugged-in for formal `ACCEPT` stamp. Live `:8080` dynamic `/v1/models` check **PASS (`RC=0`, `0` broken UTF-8)**.
 
+### 4C. Live `v1.0.0-arm32c` Grand Finale `SM8850` Benchmark Matrix (`2026-12-14`, Stock `2,112 MHz`, `scalar_fallbacks=0`)
+
+*(Measured on idle Redmagic 11 Pro `NX809J`, Android 16, stock `2,112 MHz` core / `1,785 MHz` HMX, zero overclock. Release binaries: `arm32c_v10_final_v81.so` `822ad015...` [`1,147,616 B`, `0 DT_NEEDED`, `HMX_DEEP_HVX0=11/11`, `MAX_ALLOCFRAME=3,656 B`], `arm32c_v10_final_v79.so` `abba4be2...` [`1,135,392 B`], `q4-npu` `953e7fe8...` [`1,252,232 B`, `963/963` unit tests PASS], `libharmony_engine.so` `bcfb5708...` [`1,238,072 B`, `4× LOAD 0x4000`, `5` NDK `NEEDED`, `JNI_EXPORT_COUNT=8`].)*
+
+| Track / Workload | Configuration | Measured Result | Delta vs Baseline / Verification |
+| :--- | :--- | :--- | :--- |
+| **Track A · `P=2000` Warm Prefill** | `Harmony V4 AC FITQ32` + `Q4` Page-4K Engram, `--prefill-mode two-pass --k-super 1024`, **SOLO NPU (`0%` GPU)** | **`151.89 tok/s`** (`13.17 s`) | **`+26.5%`** vs `v0.6` (`120.06`) / **`+32.7%`** vs `v0.6` NPU+GPU (`114.48`) |
+| **Track A · `P=512` Cold Prefill** | `Harmony V4 AC FITQ32`, **SOLO NPU (`0%` GPU)** + HMX Miss-Drain | **`99.37 tok/s`** (`5.15 s`) | **`+81.9%`** via HMX Miss-Drain, **`+19.2%`** vs `v0.6` NPU+GPU |
+| **Track A · `P=1802` Cold `needle_1780`** | `Harmony V4 AC FITQ32`, **SOLO NPU (`0%` GPU)** + Live DFlash2 | **`115.0 tok/s`** (`15.68 s`), `AL=4.00` | Exact **`COBALT-FALCON-7492`** PASS |
+| **Track A · Wave-15B `.q4state` v2 Resume** | `1,802`-tok UFS 4.0 `O_DIRECT` session resume (`--state-cache-dir`) | **`0.60 s`** (`2,981.9 tok/s` eff.) | **`31.6×` faster TTFT** (`0 B` wear on RAM-only `POST /api/prewarm`) |
+| **Track A · Wave-15A-2 Fused `OP=19`** | `Q4_OP_SPEC_COMMIT_AND_DRAFT` + `128 KiB` `Q4_RGN_IO_CTRL` | **`-31%` to `-43%` FastRPC cmds** | **`-99.75%` cache-sync span** (`102 → 0.25 MiB`) |
+| **Track A · Wave-14C-1 `--draft-adaptive`** | `K ∈ {4,6,8}`, SM8850-calibrated `0.86 / 0.92` thresholds | **`30.6 tok/s` zero-miss (`22.7 tok/s` wall, `AL=6.56`)** | Structured decode `+16.3%` zero-miss (`26.3 → 30.6`), `-39.9%` cmds, `0` CodeGen regression (`19.9 zm`) |
+| **Track A · Wave-14C-2 `--draft-tree`** | `1–2` fork `K=8` spine tree (`+0 B` DDR via VTCM `s_tile`) | **`AL=7.11`**, **`29.3 tok/s` zm** (`22.9 tok/s` wall) | Capability-gated on `Q4_DSP_CAP_TREE_VERIFY_K8` |
+| **Track A · Wave-13C `OP=25/26`** | Layer-major weight-stationary dense (`K_super=512/1024`) | Auto-gated to `fitq_dense > 0` | Ready for `Harmony V5-A`'s `75` native `FTQ1-t4` dense matrices |
+| **Wave-15C · Tier-2 `v75`/`v73` Splitter** | `tools/split_hvx_dual_shift.py` (`hexagon-sim` offline gate) | **`3,141 → 0` ASM errors** | **`10/10`** bit-exact `hexagon-sim` FNV-1a parity |
+| **Track B · Community Reference (`IQ2_S`)** | `ISTA-DASLab GSQ-RCO IQ2_S` + `Unsloth IQ4_NL` Engram (`8.74 GB` RAM) | **`0.8 tok/s` prefill / `0.4 tok/s` decode** (`hmx=0.0 ms`, `AL=2.46`, `0.03 ms` Engram `O_DIRECT`) | Coherent live output; proves **`190×` prefill / `61×` decode** hardware co-design gain of `FITQ32` on Hexagon `v81` |
+
 ---
 
 ## 5. 5-Layer Safety-Net Verification Checklist

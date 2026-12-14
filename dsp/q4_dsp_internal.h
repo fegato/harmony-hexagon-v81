@@ -550,7 +550,27 @@ typedef struct {
     /* QSA indexer incoming raw keys (FP16-rounded) [10, max_k, 128] */
     float   *qsa_ki;       /* [10, max_k, 128] */
     uint32_t max_k;
+    /* Wave-14C-2: Verified DFS spine-tree topology + tap/residual capture flags */
+    uint8_t  is_tree;
+    uint8_t  captured_taps;
+    uint8_t  saved_r_trunk;
+    uint8_t  pad_tree;
+    uint8_t  tree_parent[8];
+    uint8_t  tree_depth[8];
 } q4_verify_shadow_t;
+
+/* Wave-14C-2: Active K<=8 confidence-adaptive 1-2 fork DFS spine-tree verify descriptor (+0 B heap). */
+typedef struct {
+    uint8_t active;
+    uint8_t k;
+    uint8_t n_forks;
+    uint8_t pad0;
+    uint8_t parent[8];    /* parent[0]=0xFF; parent[t] < t for t >= 1 */
+    uint8_t depth[8];     /* depth[0]=0; depth[t] = depth[parent[t]] + 1 */
+    uint8_t out_deg[8];   /* child count of node t */
+    uint8_t attn_mask[8]; /* bit j set iff j is ancestor of t or j == t */
+    int8_t  anc[8][9];    /* anc[t][d] = ancestor index at lag (d+1), or -(m) for hist[HIST_LEN - m] */
+} q4_tree_verify_t;
 
 /* Debug capture callback / single-slot dump state */
 typedef struct {
@@ -586,6 +606,14 @@ typedef struct q4_submk_barrier_s {
     uint32_t go_seq   __attribute__((aligned(64))); /* Cacheline 1: worker 0 release-store    */
     int32_t  err_code __attribute__((aligned(64))); /* Cacheline 2: sticky first error (0=OK) */
 } q4_submk_barrier_t;
+
+/* Wave-12 (Arm 30a, Harmony V5-A): Epilogue argument block shared by Hexagon .S & host-ref. */
+typedef struct {
+    const float *sx;        /* [32] per-token sx = amax * (256/32767) */
+    const float *dc;        /* [32] per-token affine DC = (0.5/256) * sum_a16 */
+    float       *dst_swz;   /* [32][16][32] swizzled FP32 output (stride = 2048 B/tok) */
+    uint32_t     tile_r;    /* 0..15 */
+} q4_fitq_epi_args_t;
 
 static inline void q4_submk_barrier_init(q4_submk_barrier_t *b) {
     b->done_cnt = 0u;
@@ -738,6 +766,7 @@ typedef struct q4_engine_ctx_s {
     size_t                  host_exp_cap;
 
     q4_verify_shadow_t      shadow;
+    q4_tree_verify_t        tree;
     q4_debug_hook_t         dbg;
 
     /* Optional host-ref I/O hooks (NULL on live cDSP) */
@@ -761,6 +790,12 @@ typedef struct q4_engine_ctx_s {
     /* DFlash2 ring KV state pointer aliases (from state descriptor) */
     uint64_t               *df_ring_tags; /* [2064] (epoch << 32) | pos */
     int                     owns_df_tags;
+    /* Wave-15A-2: Cached DSP-local DFlash2 mask_embd [2048] FP32 (populated once from io_ctrl). */
+    float                  *df_mask_embd_f32;
+    uint64_t                df_mask_embd_va;
+    uint32_t                df_mask_embd_id;
+    uint8_t                 df_mask_embd_valid; /* 0=none, 1=f32_va, 2=bf16_va, 3=embd_row */
+    uint32_t                host_abort_req;     /* host-ref test hook for mid-op cancel */
     /* L2/DMA coherence bitmasks across the 30 FP32 GDN layers (bits 0..29). */
     uint32_t                gdn_s_l2_dirty;
     uint32_t                gdn_s_dma_written;
@@ -772,6 +807,8 @@ typedef struct q4_engine_ctx_s {
     uint8_t                 moe_k_train_override;
     uint8_t                 moe_prefill_gpu_pct;   /* Wave-10 V5: 0=off, 1..80% T2 dma40 FITQ GPU peel */
     uint32_t                moe_accel_mask;        /* Wave-10 V5: cmd->accel_mask (Q4_ACCEL_GPU_PREFILL_MOE) */
+    uint32_t                moe_hmx_experts_run;   /* Wave-13 Arm 31a: count of M>=5 HMX W8A16 experts run */
+    uint8_t                 moe_disable_y_slots;   /* Wave-13: force y_slots=NULL deterministic y_routed path */
     uint8_t                 shadow_was_ref;
     uint8_t                 df2_mid_vocab_seen;    /* Arm 22a: 1 if any token in [131072, 248044) */
     /* Wave-6 P1: Optional zero-LoRA Q4LP adaptive recurrent-depth runtime state (0 B when unbound). */
@@ -803,6 +840,7 @@ typedef struct q4_engine_ctx_s {
         float           *ws_buf;     /* Heap scratch (~656 KiB; 0 B when unbound!) */
     } loop_rt;
     uint8_t                 loop_extra_pass;
+    uint8_t                 tp_l1_ple_done;  /* Wave-13C: 1 if DENSE_PRE(l=1) already applied PLE */
     float                  *loop_core_s_override;
     float                  *loop_core_conv_override;
     const float            *loop_qsa_k_tmp;
@@ -862,7 +900,15 @@ int  q4_engine_reset_state(q4_engine_ctx_t *ctx);
 int  q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
                           void *aux_ptr, size_t aux_cap, uint32_t *out_written);
 int  q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_two_pass_pass_a(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_two_pass_pass_b(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_two_pass_epilogue(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_two_pass_dense_pre(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_two_pass_dense_post(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_commit_state(q4_engine_ctx_t *ctx, uint32_t n_keep);
+int  q4_engine_commit_state_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path);
+int  q4_tree_validate_win_path(const q4_engine_ctx_t *ctx, uint32_t n_keep,
+                               uint64_t packed_win_path, uint8_t out_win_path[8]);
 /* Arm 22a (#431): DFlash2 W1 shortlist vocab band [0, 131072) U [248044, V) (-47.1% W1 DDR,
  * lossless auto-fallback to full vocab whenever any token in [131072, 248044) is seen). */
 #define Q4_DF2_VBAND_LO_END   131072u
@@ -1020,6 +1066,34 @@ void q4_linear_pair_shared_x(q4_engine_ctx_t *ctx,
                              const q4_tensor_view_t *W0, uint32_t rows0, float *Y0, uint32_t ys0,
                              const q4_tensor_view_t *W1, uint32_t rows1, float *Y1, uint32_t ys1,
                              const float *X, uint32_t batch_k, uint32_t flags);
+/* Wave-13C: Weight-stationary FITQ-t4 W8A16 Deep-HMX linear API for s_tok <= 1024
+ * (1x weight uDMA+unpack across all s_tok; cross-matrix activation cache in ctx->buf_qkvz). */
+typedef struct {
+    const float   *x_ptr;
+    const uint8_t *in_signs_ptr;
+    float          max_norm_a;
+    uint32_t       s_tok;
+    uint32_t       k_cols;
+    uint16_t       rot_in;
+    uint16_t       c256;
+    uint8_t        has_in_signs;
+    uint8_t        valid;
+    uint8_t        pad[2];
+} q4_fitq_ws_act_t;
+
+void q4_linear_ws_f32_ex(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                         const float *X, uint32_t s_tok,
+                         uint32_t row_start, uint32_t row_count,
+                         uint32_t flags, float *Y, uint32_t y_stride,
+                         q4_fitq_ws_act_t *ws_act);
+void q4_linear_ws_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                      const float *X, uint32_t s_tok,
+                      uint32_t row_start, uint32_t row_count,
+                      uint32_t flags, float *Y, uint32_t y_stride);
+void q4_linear_pair_ws_f32(q4_engine_ctx_t *ctx,
+                           const q4_tensor_view_t *W0, uint32_t rows0, float *Y0, uint32_t ys0,
+                           const q4_tensor_view_t *W1, uint32_t rows1, float *Y1, uint32_t ys1,
+                           const float *X, uint32_t s_tok, uint32_t flags);
 void q4_linear_col_slice_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                              const float *X, uint32_t batch_k,
                              uint32_t col_start, uint32_t col_count,
@@ -1061,7 +1135,12 @@ int  q4_linear_t32_w6_argmax_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W
 int      q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                    const float *x_in, uint32_t batch_k,
                                    uint32_t step_flags, float *y_out, q4_prof_t *prof);
+int      q4_deltanet_layer_causal_batched(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                          const float *pre_qkv, const float *pre_aux_4160,
+                                          uint32_t batch_k, uint32_t step_flags,
+                                          float *o_gated_out, q4_prof_t *prof);
 int      q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep);
+int      q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path);
 int      q4_deltanet_state_save(const q4_state_desc_t *st, void *ckpt_dst);
 int      q4_deltanet_state_restore(q4_state_desc_t *st, const void *ckpt_src);
 uint64_t q4_deltanet_state_hash(const q4_state_desc_t *st);
@@ -1076,10 +1155,18 @@ int  q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                           const float *x_in, uint32_t batch_k,
                           uint32_t pos_start, const int32_t *pos_3d,
                           uint32_t step_flags, float *y_out, q4_prof_t *prof);
+int  q4_qsa_layer_causal_batched(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                 const float *pre_q, const float *pre_aux_1664,
+                                 uint32_t batch_k, uint32_t pos_start, const int32_t *pos_3d,
+                                 uint32_t step_flags, float *o_gated_out, q4_prof_t *prof);
 int  q4_qsa_commit(q4_engine_ctx_t *ctx, uint32_t n_keep);
-/* BS-S1 Q4PC prefix cache: pack/unpack qsa_idx[0..10] (+ r_mtp) Q4IX v1 blob. */
-#define Q4_SYNC_IDX_MAGIC 0x58493451u /* "Q4IX" */
-#define Q4_SYNC_IDX_VER   1u
+int  q4_qsa_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path);
+/* BS-S1 / Wave-15B Q4PC prefix cache: pack/unpack qsa_idx[0..10] (+ r_mtp) Q4IX v1/v2 blob. */
+#define Q4_SYNC_IDX_MAGIC     0x58493451u /* "Q4IX" */
+#define Q4_SYNC_IDX_VER       1u          /* Legacy v1: FP32 ix_pooled (512 B/blk) */
+#define Q4_SYNC_IDX_VER_BF16  2u          /* Wave-15B v2: IEEE-754 RNE BF16 ix_pooled (256 B/blk) */
+#define Q4_SYNC_IDX_FLAG_RMTP (1u << 0)
+#define Q4_SYNC_IDX_FLAG_BF16 (1u << 1)
 size_t q4_qsa_idx_pack_state(q4_engine_ctx_t *ctx, uint8_t *dst, size_t cap);
 int    q4_qsa_idx_unpack_state(q4_engine_ctx_t *ctx, const uint8_t *src, size_t len);
 
@@ -1087,6 +1174,25 @@ int    q4_qsa_idx_unpack_state(q4_engine_ctx_t *ctx, const uint8_t *src, size_t 
 int  q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                           const float *x_in, uint32_t batch_k,
                           uint32_t step_flags, float *y_out, q4_prof_t *prof);
+int  q4_moe_eval_shared_and_router(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                   const float *x_in, uint32_t batch_k,
+                                   uint32_t step_flags, float *y_shared_out,
+                                   uint16_t *router_idx_out, float *router_w_out,
+                                   q4_prof_t *prof);
+int  q4_moe_eval_router_only(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                             const float *x_in, uint32_t s_tok,
+                             uint32_t step_flags,
+                             uint16_t *router_idx_out, float *router_w_out,
+                             q4_prof_t *prof);
+int  q4_moe_eval_shared_ws(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                           const float *x_in, uint32_t s_tok,
+                           uint32_t step_flags, float *scratch_3072_per_tok,
+                           float *y_shared_out, q4_prof_t *prof);
+int  q4_moe_layer_pass_b_csr(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                             const float *x_moe, uint32_t s_tok,
+                             const uint32_t *csr_off, const uint16_t *csr_tok_idx,
+                             const float *csr_w, uint32_t step_flags,
+                             float *y_routed, q4_prof_t *prof);
 
 /* Speculative drafters: Dec 7 MTP blk.40 & RadixArk DFlash2 (spec_draft.c) */
 int  q4_load_token_embd_f32(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd,
@@ -1096,8 +1202,14 @@ int  q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *
                           float *x_head_out, float *logits_out, q4_prof_t *prof);
 int  q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_spec_mtp_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+typedef struct {
+    uint32_t tok2[Q4_DF_MAX_DRAFT];
+    float    p2[Q4_DF_MAX_DRAFT];
+} q4_df2_top2_out_t;
+
 int  q4_spec_dflash2_context(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                 const uint32_t *positions, uint32_t n_toks,
                                 uint32_t step_flags);
@@ -1106,6 +1218,12 @@ int  q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
                                uint32_t ndraft, uint32_t step_flags,
                                float *fn_out, uint32_t *draft_toks_out,
                                float *draft_probs_out, float *unary_logits_out);
+int  q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
+                                  uint32_t anchor_pos, uint32_t anchor_tok,
+                                  uint32_t ndraft, uint32_t step_flags,
+                                  float *fn_out, uint32_t *draft_toks_out,
+                                  float *draft_probs_out, q4_df2_top2_out_t *top2_out,
+                                  float *unary_logits_out);
 
 /* ---- Hand-scheduled Hexagon v81 VLIW assembly kernel prototypes ---- */
 #ifdef __hexagon__
@@ -1603,6 +1721,29 @@ void     q4_hmx_gemm_64x64_g64_u8s8_dual_nop_v81(const void *act_ng4k, const voi
 void     q4_hmx_epi_u8s8_quad_half_f32_v81(const uint8_t *out_hi_g0_q, const float *sc_w_g0_32,
                                            const float *const sx_4ptrs[4],
                                            float *const y_4ptrs[4], uint32_t ng_and_acc);
+/* Wave-12 (Arm 30a, Harmony V5-A): Native FITQ-t4 (Q3, 4.0 bpw) Dense + W8A16 Deep-HMX kernels. */
+void     q4_hvx_fitq_t4_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                            uint32_t n_kt_packed, int32_t *sum_w_512,
+                                            uint32_t *l2_w_512);
+/* Wave-13 (Arm 31a, Harmony V5-B): Zero-Transpose FITQ SyAv (t2, t2p5, t3) W8A16 Croton Unpack. */
+void     q4_hvx_fitq_t2_unpack_crot_s8_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                           uint32_t n_kt_packed, int32_t *sum_w_512,
+                                           uint32_t *l2_w_512);
+void     q4_hvx_fitq_t2p5_unpack_crot_s8_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                             uint32_t n_kt_packed, int32_t *sum_w_512,
+                                             uint32_t *l2_w_512);
+void     q4_hvx_fitq_t3_unpack_crot_s8_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                           uint32_t n_kt_packed, int32_t *sum_w_512,
+                                           uint32_t *l2_w_512);
+void     q4_hmx_quant_act_u16_full_v81(const float *src_f32, uint32_t k_mult128,
+                                       uint16_t *dst_u16, float *sx_out,
+                                       int32_t *sum_a16_out, float *l2_a_f32_out);
+void     q4_hmx_build_fitq_bias_w8a16_v81(uint32_t *bias_256b, const int32_t *sum_w_32,
+                                          const uint32_t *l2_w_32, const uint32_t *srow_h32,
+                                          float *sc_dc_64, const float *params_2);
+void     q4_hmx_epi_fitq_w8a16_tile_v81(const uint16_t *out_u16_2k, const float *sc_eff_32,
+                                        const float *dc_eff_32, const q4_fitq_epi_args_t *args);
+void     q4_hvx_deswizzle_512_f32_v81(const float *src_swz_512, float *dst_512);
 #else
 /* Host-ref verification hook exercising the exact 8T/6T/1T BS-S2 HMX FlashAttention pipeline. */
 int      q4_qsa_bs_s2_host_verify(q4_engine_ctx_t *ctx, uint32_t slot,

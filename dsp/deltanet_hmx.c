@@ -162,6 +162,28 @@ static void dn_commit_conv_hist(float *chist, const float *qkv, uint32_t n_keep)
     }
 }
 
+static void dn_commit_conv_hist_path(float *chist, const float *qkv,
+                                     uint32_t n_keep, const uint8_t *win_path) {
+    if (!win_path) {
+        dn_commit_conv_hist(chist, qkv, n_keep);
+        return;
+    }
+    if (n_keep == 0u) return;
+    const uint32_t C = Q4_GDN_QKV_DIM;
+    if (n_keep >= 3u) {
+        const uint32_t off = n_keep - 3u;
+        for (uint32_t i = 0u; i < 3u; i++) {
+            memcpy(chist + (size_t)i * C, qkv + (size_t)win_path[off + i] * C, C * sizeof(float));
+        }
+    } else {
+        const uint32_t keep = 3u - n_keep;
+        memmove(chist, chist + (size_t)n_keep * C, (size_t)keep * C * sizeof(float));
+        for (uint32_t i = 0u; i < n_keep; i++) {
+            memcpy(chist + (size_t)(keep + i) * C, qkv + (size_t)win_path[i] * C, C * sizeof(float));
+        }
+    }
+}
+
 /* =========================================================================
  * Parallel Per-Head Recurrence (Exact) & WY Chunk-Parallel Solver (BT=32)
  * ========================================================================= */
@@ -184,6 +206,7 @@ typedef struct {
     float           *wy_pool;     /* [nw, Q4_DN_WY_SCALAR_FLOATS] persistent L1D/L2-hot DDR scalar WY ws */
     float           *wy_hvx_pool; /* [nw, Q4_DN_WY_HVX_FLOATS] VTCM wy_scratch (or DDR fallback; HVX vmem only when VTCM!) */
     float           *s_override;  /* Wave-6 P1: optional read-only FP32 Core GDN snapshot S */
+    const q4_tree_verify_t *tree; /* Wave-14C-2: non-NULL during K<=8 spine-tree verify */
 } dn_rec_job_t;
 
 static void dn_head_step_f32(float *S, const float *q, const float *k, const float *v,
@@ -296,6 +319,123 @@ static void dn_head_step_seq_f32(float *S, uint32_t batch_k,
                          g_exp[(size_t)t * g_stride + g_off],
                          beta[(size_t)t * b_stride + b_off],
                          ot, use_ref);
+    }
+}
+
+/* Wave-14C-2: Exact LIFO DFS spine-tree per-head recurrence (0-2 forks, 0-ULP linear parity!). */
+static void dn_head_step_tree_f32(float *S, float *fork_s0, float *fork_s1,
+                                  const q4_tree_verify_t *tr,
+                                  const float *h_norm, size_t tok_stride,
+                                  uint32_t q_off, uint32_t k_off, uint32_t v_off,
+                                  const float *g_exp, uint32_t g_stride, uint32_t g_off,
+                                  const float *beta, uint32_t b_stride, uint32_t b_off,
+                                  float *o_out, size_t o_stride, uint32_t o_off,
+                                  int use_ref) {
+    if (!tr || tr->k == 0u) return;
+    if (tr->n_forks == 0u) {
+        dn_head_step_seq_f32(S, tr->k, h_norm, tok_stride, q_off, k_off, v_off,
+                             g_exp, g_stride, g_off, beta, b_stride, b_off,
+                             o_out, o_stride, o_off, use_ref);
+        return;
+    }
+    float   *f_buf[2] = { fork_s0, fork_s1 };
+    uint8_t  f_node[2] = { 0u, 0u };
+    uint8_t  f_rem[2]  = { 0u, 0u };
+    uint32_t sp = 0u;
+    const uint32_t K = tr->k;
+    for (uint32_t t = 0u; t < K; t++) {
+        if (t > 0u && tr->parent[t] != (uint8_t)(t - 1u)) {
+            if (sp == 0u || f_node[sp - 1u] != tr->parent[t]) return;
+            float *src_f = f_buf[sp - 1u];
+#ifdef __hexagon__
+            if (!use_ref && (((uintptr_t)S | (uintptr_t)src_f) & 127u) == 0u) {
+                q4_hvx_copy_64k_v81(S, src_f);
+            } else
+#endif
+            {
+                memcpy(S, src_f, 128u * 128u * sizeof(float));
+            }
+            if (--f_rem[sp - 1u] == 0u) sp--;
+        }
+        const float *ht = h_norm + (size_t)t * tok_stride;
+        const float *q  = o_out ? (ht + q_off) : NULL;
+        const float *k  = ht + k_off;
+        const float *v  = ht + v_off;
+        float       *ot = o_out ? (o_out + (size_t)t * o_stride + o_off) : NULL;
+        dn_head_step_f32(S, q, k, v,
+                         g_exp[(size_t)t * g_stride + g_off],
+                         beta[(size_t)t * b_stride + b_off],
+                         ot, use_ref);
+        if (tr->out_deg[t] >= 2u && sp < 2u) {
+            float *dst_f = f_buf[sp];
+#ifdef __hexagon__
+            if (!use_ref && (((uintptr_t)dst_f | (uintptr_t)S) & 127u) == 0u) {
+                q4_hvx_copy_64k_v81(dst_f, S);
+            } else
+#endif
+            {
+                memcpy(dst_f, S, 128u * 128u * sizeof(float));
+            }
+            f_node[sp] = (uint8_t)t;
+            f_rem[sp]  = (uint8_t)(tr->out_deg[t] - 1u);
+            sp++;
+        }
+    }
+}
+
+/* Wave-14C-2: Exact winning-path replay step sequence for GDN tree commit. */
+static void dn_head_step_path_f32(float *S, uint32_t n_keep, const uint8_t *win_path,
+                                  const float *h_norm, size_t tok_stride,
+                                  uint32_t k_off, uint32_t v_off,
+                                  const float *g_exp, uint32_t g_stride, uint32_t g_off,
+                                  const float *beta, uint32_t b_stride, uint32_t b_off,
+                                  int use_ref) {
+    if (n_keep == 0u) return;
+    if (!win_path) {
+        dn_head_step_seq_f32(S, n_keep, h_norm, tok_stride, 0u, k_off, v_off,
+                             g_exp, g_stride, g_off, beta, b_stride, b_off,
+                             NULL, 0u, 0u, use_ref);
+        return;
+    }
+#ifdef __hexagon__
+    if (!use_ref && n_keep > 1u && ((uintptr_t)S & 127u) == 0u) {
+        float kv[128]    __attribute__((aligned(128)));
+        float delta[128] __attribute__((aligned(128)));
+        const float *k0 = h_norm + (size_t)win_path[0] * tok_stride + k_off;
+        q4_hvx_gdn_kv_f32_v81(S, k0, kv);
+        for (uint32_t s = 0u; s < n_keep; s++) {
+            const uint32_t ti = (uint32_t)win_path[s];
+            const float *ht = h_norm + (size_t)ti * tok_stride;
+            const float *k  = ht + k_off;
+            const float *v  = ht + v_off;
+            const float  gt = g_exp[(size_t)ti * g_stride + g_off];
+            const float  bt = beta[(size_t)ti * b_stride + b_off];
+            if (((uintptr_t)v & 127u) == 0u) {
+                memcpy(delta, kv, sizeof(delta));
+                q4_hvx_vec_scale_axpy_f32_v81(delta, v, -gt, 1.0f, 128u);
+                q4_hvx_vec_scale_f32_v81(delta, bt, 128u);
+            } else {
+                for (uint32_t c = 0u; c < 128u; c++) {
+                    delta[c] = (v[c] - gt * kv[c]) * bt;
+                }
+            }
+            if (s + 1u < n_keep) {
+                const float *k_next = h_norm + (size_t)win_path[s + 1u] * tok_stride + k_off;
+                q4_hvx_gdn_state_step_dual_f32_v81(S, NULL, k, delta, gt, NULL, k_next, kv);
+            } else {
+                q4_hvx_gdn_state_step_f32_v81(S, NULL, k, delta, gt, NULL);
+            }
+        }
+        return;
+    }
+#endif
+    for (uint32_t s = 0u; s < n_keep; s++) {
+        const uint32_t ti = (uint32_t)win_path[s];
+        const float *ht = h_norm + (size_t)ti * tok_stride;
+        dn_head_step_f32(S, NULL, ht + k_off, ht + v_off,
+                         g_exp[(size_t)ti * g_stride + g_off],
+                         beta[(size_t)ti * b_stride + b_off],
+                         NULL, use_ref);
     }
 }
 
@@ -861,7 +1001,8 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t h0 = wid * per;
     if (h0 >= Q4_GDN_HEADS_V) return;
     const uint32_t h1 = (h0 + per < Q4_GDN_HEADS_V) ? (h0 + per) : Q4_GDN_HEADS_V;
-    float *s_local = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * 128u * 128u) : NULL;
+    const size_t s_stride_w = (j->tree != NULL) ? (3u * 128u * 128u) : (128u * 128u);
+    float *s_local = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * s_stride_w) : NULL;
 
     for (uint32_t vh = h0; vh < h1; vh++) {
         uint32_t qh = j->grouped ? (vh >> 1) : (vh & 15u);
@@ -883,10 +1024,17 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
 
-        dn_head_step_seq_f32(S, j->batch_k,
-                             j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
-                             j->g_exp, 32u, vh, j->beta, 32u, vh,
-                             j->o_out, 4096u, vh * 128u, j->use_ref);
+        if (j->tree != NULL) {
+            dn_head_step_tree_f32(S, s_local + 128u * 128u, s_local + 2u * 128u * 128u, j->tree,
+                                  j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                                  j->g_exp, 32u, vh, j->beta, 32u, vh,
+                                  j->o_out, 4096u, vh * 128u, j->use_ref);
+        } else {
+            dn_head_step_seq_f32(S, j->batch_k,
+                                 j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                                 j->g_exp, 32u, vh, j->beta, 32u, vh,
+                                 j->o_out, 4096u, vh * 128u, j->use_ref);
+        }
 
         if (!in_place && !j->nomut) {
             dn_store_head_s(st, j->gslot, vh, S);
@@ -922,22 +1070,24 @@ static void dn_rec_wave_worker(void *arg, uint32_t wid, uint32_t nw) {
 
 /* Arm 9: Persistent single-dispatch 4-wave dmlink GDN recurrence ring (saves 90 8T barriers/tok!). */
 typedef struct __attribute__((aligned(64))) {
-    q4_dma_ctx_t *dma;
-    uint8_t      *vslot[3];
-    uint8_t      *layer_s_ptr;
-    uint32_t      wave_bytes;
-    uint32_t      batch_k;
-    const float  *h_norm;
-    const float  *g_exp;
-    const float  *beta;
-    float        *o_out;
-    int           grouped;
-    int           nomut;
-    int           defer_wb3;
-    int           wb3_inflight;
-    uint64_t      dma_wait_cyc;
-    uint32_t      go_seq   __attribute__((aligned(64)));
-    uint32_t      done_cnt __attribute__((aligned(64)));
+    q4_dma_ctx_t           *dma;
+    uint8_t                *vslot[3];
+    uint8_t                *fork_slot[2]; /* Wave-14C-2: vtcm->gdn.s_tile + [2*wb, 3*wb] when tree!=NULL */
+    uint8_t                *layer_s_ptr;
+    uint32_t                wave_bytes;
+    uint32_t                batch_k;
+    const float            *h_norm;
+    const float            *g_exp;
+    const float            *beta;
+    float                  *o_out;
+    const q4_tree_verify_t *tree;
+    int                     grouped;
+    int                     nomut;
+    int                     defer_wb3;
+    int                     wb3_inflight;
+    uint64_t                dma_wait_cyc;
+    uint32_t                go_seq   __attribute__((aligned(64)));
+    uint32_t                done_cnt __attribute__((aligned(64)));
 } dn_wave_pipe_t;
 
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
@@ -962,14 +1112,17 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t head_b = 128u * 128u * (uint32_t)sizeof(float);
     (void)dn_rec_wave_worker;
 
+    const int is_tree = (p->tree != NULL);
     for (uint32_t w = 0u; w < Q4_DN_N_WAVES; w++) {
         const uint32_t seq = w + 1u;
+        const uint32_t cur_slot = is_tree ? (w & 1u) : (w % 3u);
+        const uint32_t nxt_slot = is_tree ? ((w + 1u) & 1u) : ((w + 1u) % 3u);
         if (wid == 0u) {
             uint64_t dw0 = q4_read_pcycles();
             (void)q4_dma_wait_all(p->dma);
             p->dma_wait_cyc += q4_read_pcycles() - dw0;
 
-            const int do_wr = (w > 0u && !p->nomut);
+            const int do_wr = (w > 0u && !p->nomut && !is_tree);
             const int do_rd = (w + 1u < Q4_DN_N_WAVES);
             const uint32_t wr_b = do_wr ? (dn_wave_heads(w - 1u) * head_b) : 0u;
             const uint32_t rd_b = do_rd ? (dn_wave_heads(w + 1u) * head_b) : 0u;
@@ -978,7 +1131,7 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                                            p->layer_s_ptr + (size_t)(w - 1u) * wb,
                                            p->vslot[(w - 1u) % 3u], wr_b, 1);
                 (void)q4_dma_link_1d(p->dma, 0u, 1u,
-                                     p->vslot[(w + 1u) % 3u],
+                                     p->vslot[nxt_slot],
                                      p->layer_s_ptr + (size_t)(w + 1u) * wb,
                                      rd_b, 1);
             } else if (do_wr) {
@@ -987,7 +1140,7 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                                            p->vslot[(w - 1u) % 3u], wr_b, 1);
             } else if (do_rd) {
                 (void)q4_dma_copy_async_1d(p->dma, 1u,
-                                           p->vslot[(w + 1u) % 3u],
+                                           p->vslot[nxt_slot],
                                            p->layer_s_ptr + (size_t)(w + 1u) * wb,
                                            rd_b, 1);
             }
@@ -1000,17 +1153,26 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
 
-        float *s_wave = (float *)p->vslot[w % 3u];
+        float *s_wave = (float *)p->vslot[cur_slot];
         const uint32_t h_base = w * Q4_DN_WAVE_HEADS;
         const uint32_t h_cnt  = dn_wave_heads(w);
         for (uint32_t hi = wid; hi < h_cnt; hi += nw) {
             const uint32_t vh = h_base + hi;
             const uint32_t qh = p->grouped ? (vh >> 1) : (vh & 15u);
             float *S = s_wave + (size_t)hi * (128u * 128u);
-            dn_head_step_seq_f32(S, p->batch_k,
-                                 p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
-                                 p->g_exp, 32u, vh, p->beta, 32u, vh,
-                                 p->o_out, 4096u, vh * 128u, 0);
+            if (is_tree) {
+                float *fs0 = (float *)p->fork_slot[0] + (size_t)hi * (128u * 128u);
+                float *fs1 = (float *)p->fork_slot[1] + (size_t)hi * (128u * 128u);
+                dn_head_step_tree_f32(S, fs0, fs1, p->tree,
+                                      p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                                      p->g_exp, 32u, vh, p->beta, 32u, vh,
+                                      p->o_out, 4096u, vh * 128u, 0);
+            } else {
+                dn_head_step_seq_f32(S, p->batch_k,
+                                     p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                                     p->g_exp, 32u, vh, p->beta, 32u, vh,
+                                     p->o_out, 4096u, vh * 128u, 0);
+            }
         }
 
         if (n_other > 0u) {
@@ -1710,10 +1872,21 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
  * Gated DeltaNet Layer Forward
  * ========================================================================= */
 
-int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
-                              const float *x_in, uint32_t batch_k,
-                              uint32_t step_flags, float *y_out, q4_prof_t *prof) {
-    if (!ctx || !ctx->state || layer_id >= Q4_TRUNK_LAYERS) return Q4_ERR_INVALID_ARG;
+static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                  const float *x_in,
+                                  const float *pre_qkv, const float *pre_aux_4160,
+                                  uint32_t batch_k, uint32_t step_flags,
+                                  float *y_out, float *o_gated_out, q4_prof_t *prof) {
+    if (!ctx || !ctx->state || layer_id >= Q4_TRUNK_LAYERS || batch_k == 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (pre_qkv != NULL) {
+        if (!pre_aux_4160 || !o_gated_out || batch_k > ctx->max_batch_k) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    } else if (!x_in || !y_out) {
+        return Q4_ERR_INVALID_ARG;
+    }
     int8_t gslot_i = ctx->gdn_slot[layer_id];
     if (gslot_i < 0) return Q4_ERR_INVALID_ARG;
     const uint32_t gslot = (uint32_t)gslot_i;
@@ -1731,9 +1904,11 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     const q4_tensor_view_t *w_norm = &ctx->layer_t[layer_id][Q4_TID_SSM_NORM];
     const q4_tensor_view_t *w_out  = &ctx->layer_t[layer_id][Q4_TID_SSM_OUT];
 
-    q4_dbg_emit(ctx, 0u, layer_id, "deltanet_in",
-                x_in + (size_t)(batch_k - 1u) * Q4_HIDDEN_SIZE,
-                Q4_HIDDEN_SIZE * sizeof(float));
+    if (x_in) {
+        q4_dbg_emit(ctx, 0u, layer_id, "deltanet_in",
+                    x_in + (size_t)(batch_k - 1u) * Q4_HIDDEN_SIZE,
+                    Q4_HIDDEN_SIZE * sizeof(float));
+    }
 
     const int use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
     const int nomut   = (step_flags & Q4_STEP_FLAG_VERIFY_NOMUT) ? 1 : 0;
@@ -1745,24 +1920,27 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     const int a_neg   = (!ctx->rm_hdr || (ctx->rm_hdr->flags & Q4_MODEL_FLAG_SSM_A_NEGATED)) ? 1 : 0;
     const int grouped = (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_GDN_PAIR_GROUPED)) ? 1 : 0;
 
-    /* 1. Input projections: qkv[K, 8192], z[K, 4096], ba[K, 64] */
+    /* 1. Input projections (or Wave-13C pre-projected copy/de-interleave into local scratch,
+     * 100% aliasing-safe even when o_gated_out aliases pre_qkv at sub_off==0!) */
     uint64_t c0 = q4_read_pcycles();
     float *qkv = ctx->buf_tmp_a; /* [K, 8192] */
     float *z   = ctx->buf_tmp_c; /* [K, 4096] */
-    if (w_qkv->data && w_gate->data) {
-        /* Arm 6: Share FWHT-64 rotation of x_in across GDN_QKV & GDN_GATE (30x fewer FWHT/tok!). */
-        q4_linear_pair_shared_x(ctx, w_qkv, 8192u, qkv, 8192u,
-                                w_gate, 4096u, z, 4096u, x_in, batch_k, step_flags);
-    } else if (w_qkvz->data) {
-        float *qkvz = ctx->buf_qkvz; /* [K, 12288] */
-        q4_linear_f32(ctx, w_qkvz, x_in, batch_k, 0u, 12288u, step_flags, qkvz, 12288u);
-        for (uint32_t t = 0u; t < batch_k; t++) {
-            const float *src = qkvz + (size_t)t * 12288u;
-            memcpy(qkv + (size_t)t * 8192u, src,         8192u * sizeof(float));
-            memcpy(z   + (size_t)t * 4096u, src + 8192u, 4096u * sizeof(float));
+    if (!pre_qkv) {
+        if (w_qkv->data && w_gate->data) {
+            /* Arm 6: Share FWHT-64 rotation of x_in across GDN_QKV & GDN_GATE (30x fewer FWHT/tok!). */
+            q4_linear_pair_shared_x(ctx, w_qkv, 8192u, qkv, 8192u,
+                                    w_gate, 4096u, z, 4096u, x_in, batch_k, step_flags);
+        } else if (w_qkvz->data) {
+            float *qkvz = ctx->buf_qkvz; /* [K, 12288] */
+            q4_linear_f32(ctx, w_qkvz, x_in, batch_k, 0u, 12288u, step_flags, qkvz, 12288u);
+            for (uint32_t t = 0u; t < batch_k; t++) {
+                const float *src = qkvz + (size_t)t * 12288u;
+                memcpy(qkv + (size_t)t * 8192u, src,         8192u * sizeof(float));
+                memcpy(z   + (size_t)t * 4096u, src + 8192u, 4096u * sizeof(float));
+            }
+        } else {
+            return Q4_ERR_NOT_INIT;
         }
-    } else {
-        return Q4_ERR_NOT_INIT;
     }
 
     /* Reuse pre-allocated ctx->buf_gdn_gb (zero per-layer malloc/free on hot decode path!). */
@@ -1788,7 +1966,16 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                          : ((uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr + (size_t)gslot * layer_s_bytes);
     int s_wave0_primed = 0;
 
-    if (w_beta->data && w_alp->data) {
+    if (pre_qkv) {
+        /* Copy pre_qkv [K, 8192] & de-interleave pre_aux_4160 [K, 4160] (z[4096] + ba[64]).
+         * After this loop, pre_qkv & pre_aux_4160 are never read again! */
+        memcpy(qkv, pre_qkv, (size_t)batch_k * 8192u * sizeof(float));
+        for (uint32_t t = 0u; t < batch_k; ++t) {
+            const float *at = pre_aux_4160 + (size_t)t * 4160u;
+            memcpy(z      + (size_t)t * 4096u, at,         4096u * sizeof(float));
+            memcpy(ba_buf + (size_t)t * 64u,   at + 4096u,   64u * sizeof(float));
+        }
+    } else if (w_beta->data && w_alp->data) {
 #ifdef __hexagon__
         if (!use_ref && batch_k < 16u &&
             (w_beta->qtype == Q4_QT_F16 || w_beta->qtype == Q4_QT_BF16) &&
@@ -1912,9 +2099,11 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         }
     }
     float *h = ctx->buf_tmp_b; /* [K, 8192] */
+    const int tree_active = (ctx->tree.active && eff_nomut && !loop_ro &&
+                             batch_k == (uint32_t)ctx->tree.k && batch_k <= 8u) ? 1 : 0;
     int did_fused_l2 = 0;
 #ifdef __hexagon__
-    if (!use_ref && cw && q4_session_n_workers(ctx->sess) > 1u) {
+    if (!tree_active && !use_ref && cw && q4_session_n_workers(ctx->sess) > 1u) {
         const uint32_t cnw = q4_session_n_workers(ctx->sess);
         const uint32_t cpw = (((8192u + cnw - 1u) / cnw) + 127u) & ~127u;
         const int can_l2 = ((cpw & 127u) == 0u) ? 1 : 0;
@@ -1997,10 +2186,20 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #endif
     {
         for (uint32_t t = 0u; t < batch_k; t++) {
-            const float *t0 = (t >= 3u) ? (qkv + (size_t)(t - 3u) * 8192u) : (chist + (size_t)t * 8192u);
-            const float *t1 = (t >= 2u) ? (qkv + (size_t)(t - 2u) * 8192u) : (chist + (size_t)(t + 1u) * 8192u);
-            const float *t2 = (t >= 1u) ? (qkv + (size_t)(t - 1u) * 8192u) : (chist + (size_t)(t + 2u) * 8192u);
+            const float *t0, *t1, *t2;
             const float *t3 = qkv + (size_t)t * 8192u;
+            if (tree_active) {
+                const int8_t a2 = ctx->tree.anc[t][2];
+                const int8_t a1 = ctx->tree.anc[t][1];
+                const int8_t a0 = ctx->tree.anc[t][0];
+                t0 = (a2 >= 0) ? (qkv + (size_t)a2 * 8192u) : (chist + (size_t)(3 + a2) * 8192u);
+                t1 = (a1 >= 0) ? (qkv + (size_t)a1 * 8192u) : (chist + (size_t)(3 + a1) * 8192u);
+                t2 = (a0 >= 0) ? (qkv + (size_t)a0 * 8192u) : (chist + (size_t)(3 + a0) * 8192u);
+            } else {
+                t0 = (t >= 3u) ? (qkv + (size_t)(t - 3u) * 8192u) : (chist + (size_t)t * 8192u);
+                t1 = (t >= 2u) ? (qkv + (size_t)(t - 2u) * 8192u) : (chist + (size_t)(t + 1u) * 8192u);
+                t2 = (t >= 1u) ? (qkv + (size_t)(t - 1u) * 8192u) : (chist + (size_t)(t + 2u) * 8192u);
+            }
             float *ht = h + (size_t)t * 8192u;
 #ifdef __hexagon__
             if (!use_ref && cw) {
@@ -2076,8 +2275,9 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
         q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
         const uint32_t wave_bytes = Q4_DN_WAVE_HEADS * 128u * 128u * (uint32_t)sizeof(float);
+        const uint32_t need_slots = tree_active ? 4u : 3u;
         if (vtcm && dma && dma->udma_enabled && vtcm->gdn.s_tile &&
-            vtcm->gdn.s_tile_bytes >= 3u * wave_bytes &&
+            vtcm->gdn.s_tile_bytes >= need_slots * wave_bytes &&
             ((uintptr_t)vtcm->gdn.s_tile & 127u) == 0u &&
             ((uintptr_t)layer_s_ptr & 63u) == 0u) {
             uint8_t *vslot[3] = {
@@ -2097,6 +2297,8 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             wp.vslot[0]     = vslot[0];
             wp.vslot[1]     = vslot[1];
             wp.vslot[2]     = vslot[2];
+            wp.fork_slot[0] = tree_active ? (vtcm->gdn.s_tile + 2u * wave_bytes) : NULL;
+            wp.fork_slot[1] = tree_active ? (vtcm->gdn.s_tile + 3u * wave_bytes) : NULL;
             wp.layer_s_ptr  = layer_s_ptr;
             wp.wave_bytes   = wave_bytes;
             wp.batch_k      = batch_k;
@@ -2104,6 +2306,7 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             wp.g_exp        = g_exp;
             wp.beta         = beta_v;
             wp.o_out        = o_buf;
+            wp.tree         = tree_active ? &ctx->tree : NULL;
             wp.grouped      = grouped;
             wp.nomut        = eff_nomut;
             wp.defer_wb3    = (!eff_nomut && !ctx->dbg.on_tensor && !ctx->dbg.buf) ? 1 : 0;
@@ -2121,6 +2324,8 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 ctx->gdn_s_dma_written |= gbit;
             }
             did_vtcm_dma = 1;
+        } else if (s_wave0_primed && dma) {
+            (void)q4_dma_wait_all(dma);
         }
     }
     /* Arm 23b (#469): Gate C=64 Thread-9 HMX WY behind opt-in debug bit (1u<<30);
@@ -2219,9 +2424,9 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             }
             /* If OOM on WY scratch, gracefully fall back to exact step recurrence. */
         }
-        const int use_wy_now = (want_wy && wy_pool != NULL && wy_hvx_pool != NULL) ? 1 : 0;
+        const int use_wy_now = (!tree_active && want_wy && wy_pool != NULL && wy_hvx_pool != NULL) ? 1 : 0;
         if (eff_nomut || ctx->state->gdn_state_dtype == 1u) {
-            const size_t heads_per_w = use_wy_now ? 2u : 1u;
+            const size_t heads_per_w = tree_active ? 3u : (use_wy_now ? 2u : 1u);
 #ifdef __hexagon__
             if (!s_vtcm_pool) {
                 s_tmp_pool = (float *)memalign(128u, (size_t)nw * heads_per_w * 128u * 128u * sizeof(float));
@@ -2251,6 +2456,7 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         rjob.wy_pool     = wy_pool;
         rjob.wy_hvx_pool = wy_hvx_pool;
         rjob.s_override  = loop_ro ? ctx->loop_core_s_override : NULL;
+        rjob.tree        = tree_active ? &ctx->tree : NULL;
         q4_pool_dispatch(ctx->sess, dn_rec_worker, &rjob);
         free(s_tmp_pool);
         if (!eff_nomut && ctx->state->gdn_state_dtype == 0u) {
@@ -2283,7 +2489,7 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     int wout_prequant = 0;
 #ifdef __hexagon__
     if (!use_ref && nw > 1u) {
-        const int fuse_q8 = (batch_k < 16u && batch_k <= ctx->act_q8_cap_k &&
+        const int fuse_q8 = (!o_gated_out && batch_k < 16u && batch_k <= ctx->act_q8_cap_k &&
                              ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
                              w_out->data && w_out->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
                              w_out->k_cols == 4096u &&
@@ -2333,6 +2539,12 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         wb3_inflight = 0;
     }
 
+    /* Wave-13C causal-only return: write o_gated_out [K, 4096] & skip w_out (aliasing-safe!). */
+    if (o_gated_out != NULL) {
+        memcpy(o_gated_out, o_buf, (size_t)batch_k * 4096u * sizeof(float));
+        return Q4_OK;
+    }
+
     /* 7. Output projection: y_out[K, 2048] = ssm_out @ y_norm */
     c0 = q4_read_pcycles();
     if (wout_prequant) {
@@ -2350,6 +2562,21 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     return Q4_OK;
 }
 
+int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                              const float *x_in, uint32_t batch_k,
+                              uint32_t step_flags, float *y_out, q4_prof_t *prof) {
+    return q4_deltanet_layer_impl(ctx, layer_id, x_in, NULL, NULL,
+                                  batch_k, step_flags, y_out, NULL, prof);
+}
+
+int q4_deltanet_layer_causal_batched(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                     const float *pre_qkv, const float *pre_aux_4160,
+                                     uint32_t batch_k, uint32_t step_flags,
+                                     float *o_gated_out, q4_prof_t *prof) {
+    return q4_deltanet_layer_impl(ctx, layer_id, NULL, pre_qkv, pre_aux_4160,
+                                  batch_k, step_flags, NULL, o_gated_out, prof);
+}
+
 /* =========================================================================
  * Exact Replay Commit for Non-Mutating Speculative Verification
  * ========================================================================= */
@@ -2358,6 +2585,7 @@ typedef struct {
     q4_engine_ctx_t *ctx;
     uint32_t         gslot;
     uint32_t         n_keep;
+    const uint8_t   *win_path;
     int              grouped;
     float           *s_tmp_pool; /* [nw, 128*128] only when gdn_state_dtype == 1 (FP16) */
 } dn_commit_job_t;
@@ -2386,12 +2614,12 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
         const int commit_use_ref = 1;
 #endif
         if (st->gdn_state_dtype == 1u) dn_load_head_s(st, j->gslot, vh, S);
-        dn_head_step_seq_f32(S, j->n_keep,
-                             j->ctx->shadow.gdn_kv_norm + kv_base, 6144u,
-                             0u, qh * 128u, 2048u + vh * 128u,
-                             j->ctx->shadow.gdn_gb + gb_base, 64u, vh,
-                             j->ctx->shadow.gdn_gb + gb_base, 64u, 32u + vh,
-                             NULL, 0u, 0u, commit_use_ref);
+        dn_head_step_path_f32(S, j->n_keep, j->win_path,
+                              j->ctx->shadow.gdn_kv_norm + kv_base, 6144u,
+                              qh * 128u, 2048u + vh * 128u,
+                              j->ctx->shadow.gdn_gb + gb_base, 64u, vh,
+                              j->ctx->shadow.gdn_gb + gb_base, 64u, 32u + vh,
+                              commit_use_ref);
         if (st->gdn_state_dtype == 1u) dn_store_head_s(st, j->gslot, vh, S);
     }
 }
@@ -2406,6 +2634,7 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t        *gdn_s_base;
     const float    *kv_norm;
     const float    *gb;
+    const uint8_t  *win_path;
     uint32_t        max_k;
     uint32_t        n_keep;
     uint32_t        wave_bytes;
@@ -2464,12 +2693,11 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             const size_t   kv_base = (size_t)gslot * p->max_k * 6144u;
             const size_t   gb_base = (size_t)gslot * p->max_k * 64u;
             float *S = s_wave + (size_t)hi * (128u * 128u);
-            dn_head_step_seq_f32(S, p->n_keep,
-                                 p->kv_norm + kv_base, 6144u,
-                                 0u, qh * 128u, 2048u + vh * 128u,
-                                 p->gb + gb_base, 64u, vh,
-                                 p->gb + gb_base, 64u, 32u + vh,
-                                 NULL, 0u, 0u, 0);
+            dn_head_step_path_f32(S, p->n_keep, p->win_path,
+                                  p->kv_norm + kv_base, 6144u,
+                                  qh * 128u, 2048u + vh * 128u,
+                                  p->gb + gb_base, 64u, vh,
+                                  p->gb + gb_base, 64u, 32u + vh, 0);
         }
 
         if (n_other > 0u) {
@@ -2494,7 +2722,7 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 #endif
 
-int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
+int q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path) {
     if (!ctx || !ctx->state || !ctx->shadow.active || n_keep > ctx->shadow.batch_k) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -2523,7 +2751,7 @@ int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
                 float *chist = (float *)(uintptr_t)ctx->state->gdn_conv_vaddr
                                + (size_t)gslot * 3u * Q4_GDN_QKV_DIM;
                 const float *qkv = ctx->shadow.gdn_qkv + (size_t)gslot * ctx->shadow.max_k * 8192u;
-                dn_commit_conv_hist(chist, qkv, n_keep);
+                dn_commit_conv_hist_path(chist, qkv, n_keep, win_path);
             }
             if (q4_dma_copy_async_1d(dma, 0u, vtcm->gdn.s_tile, gdn_s_base, wave_bytes, 1) == Q4_OK) {
                 dn_commit_pipe_t cp;
@@ -2534,6 +2762,7 @@ int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
                 cp.gdn_s_base = gdn_s_base;
                 cp.kv_norm    = ctx->shadow.gdn_kv_norm;
                 cp.gb         = ctx->shadow.gdn_gb;
+                cp.win_path   = win_path;
                 cp.max_k      = ctx->shadow.max_k;
                 cp.n_keep     = n_keep;
                 cp.wave_bytes = wave_bytes;
@@ -2565,9 +2794,9 @@ int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
         float *chist = (float *)(uintptr_t)ctx->state->gdn_conv_vaddr
                        + (size_t)gslot * 3u * Q4_GDN_QKV_DIM;
         const float *qkv = ctx->shadow.gdn_qkv + (size_t)gslot * ctx->shadow.max_k * 8192u;
-        dn_commit_conv_hist(chist, qkv, n_keep);
+        dn_commit_conv_hist_path(chist, qkv, n_keep, win_path);
 
-        dn_commit_job_t cj = { ctx, gslot, n_keep, grouped, s_tmp_pool };
+        dn_commit_job_t cj = { ctx, gslot, n_keep, win_path, grouped, s_tmp_pool };
         q4_pool_dispatch(ctx->sess, dn_commit_worker, &cj);
         if (ctx->state->gdn_state_dtype == 0u) {
             ctx->gdn_s_l2_dirty |= gbit;
@@ -2575,6 +2804,10 @@ int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
     }
     free(s_tmp_pool);
     return Q4_OK;
+}
+
+int q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
+    return q4_deltanet_commit_ex(ctx, n_keep, NULL);
 }
 
 /* Wave-6 P1: Advance one Core GDN layer's pre-step FP32 snapshot by 1 token from ctx->shadow
