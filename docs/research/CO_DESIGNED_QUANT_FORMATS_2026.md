@@ -492,16 +492,16 @@ flowchart TD
 
 ## 7. Quick Implementation Order for `@hw-quant` (Zero Regressions, Clean-Room)
 
-1. **Immediate `< 2.5 h` Sprint on `ws1` (`2 × V100`, ZERO new forward passes, ZERO ABI break):**
+1. **Immediate `< 2.5 h` Sprint on dual-V100 workstation (`2 × V100`, ZERO new forward passes, ZERO ABI break):**
    - Wire batched `refit_scales_global_h` (`V2.1`) into [ws1_run_harmony.py](../../hw_quant/ws1_run_harmony.py#L664) (`gate/up`) & [#L725](../../hw_quant/ws1_run_harmony.py#L725) (`down`).
    - Add Gram-only `MagR` (`V2.2`, `T=25` prox steps, `α` tuned via 1-minute sweep on `blk.17` & `blk.36`).
    - Flip `use_sign=True` (`V2.3`, `D·FWHT-64` vs Rudin-Shapiro-32 quick check).
    - Re-run `solve_pareto.py` (`V2.6`) for `A_iq` (`15.11 GB`): restore dense+`lm_head` to `2.221 GB` `Q8_G64`, add explicit sensitivity multipliers on **`L12, L13, L17, L21–L24, L36`**, promote top `256` `down` experts to `Q8/W6`, separate `gate > up`.
    - Re-evaluate `eval_report.json` + log **`top-8 router flip %`** per layer & post-`FWHT-64` **`p99(s_max / s_min)`**!
-2. **Core V2 Pass (`~3.5 h` on `ws1`, 1-layer streaming `< 6.5 GB` VRAM/GPU, ZERO ABI break):**
+2. **Core V2 Pass (`~3.5 h` on dual-V100 workstation, 1-layer streaming `< 6.5 GB` VRAM/GPU, ZERO ABI break):**
    - Stream `65,536` balanced tokens (**strictly Apache-2.0/MIT/CC-BY corpus** incl. multilingual, WT2, code, math, tool-call, thinking!) layer-by-layer with exact BF16 Engram active.
    - Compute router-conditioned **$g_{t,e}^2$-weighted per-expert `H_gu^{(e)}`** shrunk toward `gostar77` (`V2.4`, `SINQ` fallback for `n_e < 64`) + **`QEP` / `GPTAQ` asymmetric pre-correction** (`V2.5`, `α_l` tuned on held-out slice).
-3. **Final Polish Pass (`~4–8 h` on `ws1`, ZERO ABI break, if `A_iq` still `> 0.085` or for `B_safe < 0.18`):**
+3. **Final Polish Pass (`~4–8 h` on dual-V100 workstation, ZERO ABI break, if `A_iq` still `> 0.085` or for `B_safe < 0.18`):**
    - Run Gram-domain **`GSQ` (`arXiv:2604.18556`, `Apache-2.0`)** on `W3_G64` (top-50% energy experts in `A_iq`) and all `W2_G64` experts in `B_safe` (`V2.7`), optionally followed by `E2E-QP` scale-only `KL-Top` tuning (`V2.8`).
 4. **Verify GDN Recurrent State `S` Safety (`dsp/` read-only audit check):**
    - Confirm Harmony keeps `S` in **FP32 (`60 MiB`) or FP16 w/ FP32 accumulation (`30 MiB`)** — **never BF16 RTN** — across long `xhigh` thinking rollouts (`arXiv:2611.12127`).

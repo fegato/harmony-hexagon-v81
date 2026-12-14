@@ -161,9 +161,9 @@ Every 128-weight stream wraps circularly (tail-biting). Pair `p ∈ [0..63]` (we
 6. **Issue `#147` Korean Crash Validates Harmony `W1_SIGN`:** Static trimmed `--draft-vocab qwen4_40960.txt` crashed (`SIGILL`/OOB) on Korean thinking (no Hangul/CJK). Harmony's **full-248K `W1_SIGN` shortlist (`K=2048`)** is immune! *(Also note `CREDITS.md:28`: Gumbel-max per-row error screen enables **exact non-greedy sampling** from a cheap first pass!)*
 7. **Other notable releases/PRs:** PR `#169` (`--turn-chunks fast` multi-turn prefill), `v2.2.0` QSA sort race fix (`6/8 → 8/8` needle retrieval at `38K–214K`), PR `#143` fused pre-rotated `gate+up+SwiGLU` prefill GEMM, and `100%` `--exact on` `d0 == d5` SHA parity across `UD-IQ4_XS` / `TQ_XS` / `UD-Q8_K_XL` / `TQT-v2` on **Tesla V100 (`sm_70`)**.
 
-### 5.2 Calibration & Encoding Time Estimate on `ws1` (`2 × Tesla V100 16 GB`, `sm_70`)
+### 5.2 Calibration & Encoding Time Estimate on dual-V100 workstation (`2 × Tesla V100 16 GB`, `sm_70`)
 
-| Encoder | Trellis Edge Evals / Pair (`2^L`) | Published RTX 3090 Time | Est. `ws1` `2 × V100` (`sm_70`) Time* | VRAM / GPU |
+| Encoder | Trellis Edge Evals / Pair (`2^L`) | Published RTX 3090 Time | Est. `2 × V100` (`sm_70`) Time* | VRAM / GPU |
 |---|---:|---:|---:|---:|
 | **`FNT-k/512` (`fnt_viterbi.cu`, `L=16`)** | `65,536` (`2^{16-k} × 2^k`) | `~2 min/layer` (`~80 min` / 40L, PR `#135:96`) | **`~1.5–2.5 hours`** (all 10,240 experts + `~25 min` capture!) | `< 6 GB` (8–16 exps/chunk) |
 | **`TQT` (`tqt_viterbi.cu`, `L=18`, `3` scales)** | `262,144` (`1024 × 256`, `4×` heavier) | `~290 s/layer` (`5.6 h` / 64L dense 27B) | **`~6–8 hours`** (`~1.9 h` at `--tqt-scales 1`) | `< 8 GB` |
@@ -173,7 +173,7 @@ Every 128-weight stream wraps circularly (tail-biting). Pair `p ∈ [0..63]` (we
 
 ### 5.3 Recommended Next Step (Strictly Post-Stage-4 / Post-`W4_max_v2` Ship)
 1. **Do NOT delay Stage-4 or Harmony v2 ship** for trellis codecs.
-2. **Run a 15-minute V3 pilot (Rule #1 real-data gate!)** on `L00, L24, L36` on `ws1` + 1 microbenchmark kernel on `hexagon-sim --mv81` / live SM8850 comparing:
+2. **Run a 15-minute V3 pilot (Rule #1 real-data gate!)** on `L00, L24, L36` on dual-V100 workstation + 1 microbenchmark kernel on `hexagon-sim --mv81` / live SM8850 comparing:
    - `(a)` Verbatim `FNT5/6/512` (`fnt-c2w16-v1` FP16 decode) — confirm exact `pcyc/128w` (`~24–30` predicted).
    - `(b)` **HVX-native `FNT-i8`** (16-bit `vmpyi.h` hash → `int8` Irwin-Hall sum → `vrmpy.b.b`, `L=16`, `G=512`) — check if it holds `≥ 90%` of `FNT`'s `+2.0–2.5 dB` gain while staying **`≤ 10 pcyc/128w` (`≥ 75 GB/s` DDR-bound!)**.
    - **Ship condition:** Proceed to full 40-layer `Harmony v3` (`~11.8 GiB` `FNT5/6` fitting `~84%` of experts in `10.5 GiB` `dma40` at **`KLD < 0.09`**!) *only if* `FNT-i8` clears both `≤ 12 pcyc/128w` **and** `≥ +1.5 dB` OOS SQNR over `W3_G64` (or verbatim `FNT5/6` yields a net wall-clock win under real multi-topic UFS miss rates!).

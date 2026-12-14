@@ -47,6 +47,14 @@ static int g_fail = 0;
     else { g_fail++; fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); } \
 } while (0)
 
+static const char *test_fixture_path(char *buf, size_t cap, const char *rel) {
+    const char *root = getenv("HARMONY_TEST_DATA_DIR");
+    if (!root || !root[0]) root = ".";
+    int n = snprintf(buf, cap, "%s/%s", root, rel);
+    if (n <= 0 || (size_t)n >= cap) return rel;
+    return buf;
+}
+
 static uint16_t f32_to_bf16(float x) {
     uint32_t u; memcpy(&u, &x, 4); return (uint16_t)(u >> 16);
 }
@@ -253,7 +261,8 @@ static void test_engram_ufs(void) {
           "PLE hash: IM_END 248046 does NOT reset t-2 trigram context");
 
     /* Verify against REAL models/golden/ fixtures if present! */
-    FILE *fg1 = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/tok1_layer1_ple_hash_ids.u32", "rb");
+    char fp_buf1[512], fp_buf2[512];
+    FILE *fg1 = fopen(test_fixture_path(fp_buf1, sizeof(fp_buf1), "models/golden/tok1_layer1_ple_hash_ids.u32"), "rb");
     if (fg1) {
         uint32_t exp1[16];
         if (fread(exp1, sizeof(uint32_t), 16, fg1) == 16) {
@@ -265,8 +274,8 @@ static void test_engram_ufs(void) {
         }
         fclose(fg1);
     }
-    FILE *fgi = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/engram_edge_inputs.i32", "rb");
-    FILE *fgo = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/engram_edge_hash_ids.u32", "rb");
+    FILE *fgi = fopen(test_fixture_path(fp_buf1, sizeof(fp_buf1), "models/golden/engram_edge_inputs.i32"), "rb");
+    FILE *fgo = fopen(test_fixture_path(fp_buf2, sizeof(fp_buf2), "models/golden/engram_edge_hash_ids.u32"), "rb");
     if (fgi && fgo) {
         int32_t ein[27];
         uint32_t eout[9 * 16];
@@ -288,8 +297,9 @@ static void test_engram_ufs(void) {
     if (fgo) fclose(fgo);
 
     /* REAL 40.96 GB engram_bf16.q4e + 15.53 GB qwen4_iq3xxs.q4rm + 6.07 MB tokenizer.q4t live check! */
-    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t", R_OK) == 0) {
-        q4_tokenizer_t *rtok = q4_tok_load("/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t");
+    const char *tok_p = test_fixture_path(fp_buf1, sizeof(fp_buf1), "models/packed/tokenizer.q4t");
+    if (access(tok_p, R_OK) == 0) {
+        q4_tokenizer_t *rtok = q4_tok_load(tok_p);
         CHECK(rtok != NULL && q4_tok_vocab_size(rtok) == 248320u,
               "REAL tokenizer.q4t (248,320 vocab, 247,587 merges) loads cleanly");
         if (rtok) {
@@ -303,13 +313,14 @@ static void test_engram_ufs(void) {
             q4_tok_free(rtok);
         }
     }
-    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/engram_bf16.q4e", R_OK) == 0) {
-        q4_engram_ctx_t *reg = q4_engram_open("/mnt/d/AI/qwen4-rm11-npu/models/packed/engram_bf16.q4e", 8);
+    const char *eng_p = test_fixture_path(fp_buf1, sizeof(fp_buf1), "models/packed/engram_bf16.q4e");
+    if (access(eng_p, R_OK) == 0) {
+        q4_engram_ctx_t *reg = q4_engram_open(eng_p, 8);
         CHECK(reg != NULL && q4_engram_header(reg)->qtype == Q4_QT_BF16 &&
               q4_engram_header(reg)->data_offset == 4096u,
               "REAL 40.96 GB engram_bf16.q4e opens (0-RAM, data_off=4096)");
         if (reg) {
-            FILE *fpe = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/tok1_layer1_ple_emb.f32", "rb");
+            FILE *fpe = fopen(test_fixture_path(fp_buf2, sizeof(fp_buf2), "models/golden/tok1_layer1_ple_emb.f32"), "rb");
             if (fpe) {
                 float gold[Q4_PLE_TOTAL_DIM], got[Q4_PLE_TOTAL_DIM];
                 if (fread(gold, sizeof(float), Q4_PLE_TOTAL_DIM, fpe) == Q4_PLE_TOTAL_DIM) {
@@ -324,17 +335,19 @@ static void test_engram_ufs(void) {
             q4_engram_close(reg);
         }
     }
-    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/qwen4_iq3xxs.q4rm", R_OK) == 0) {
+    const char *rm_p = test_fixture_path(fp_buf1, sizeof(fp_buf1), "models/packed/qwen4_iq3xxs.q4rm");
+    if (access(rm_p, R_OK) == 0) {
         q4_engine_config_t rc; q4_engine_config_default(&rc);
-        rc.model_path   = "/mnt/d/AI/qwen4-rm11-npu/models/packed/qwen4_iq3xxs.q4rm";
-        rc.dflash2_path = "/mnt/d/AI/qwen4-rm11-npu/models/packed/dflash2_q8.q4d";
+        rc.model_path   = rm_p;
+        rc.dflash2_path = test_fixture_path(fp_buf2, sizeof(fp_buf2), "models/packed/dflash2_q8.q4d");
         rc.cpu_ref_mode = true;
         q4_engine_t *reng = q4_engine_open(&rc);
         CHECK(reng != NULL && q4_engine_hw_info(reng)->has_rm_file &&
               q4_engine_hw_info(reng)->has_mtp && q4_engine_hw_info(reng)->has_dflash2,
               "REAL 15.53 GB qwen4_iq3xxs.q4rm + 420 MB dflash2_q8.q4d headers & dirs load cleanly");
         if (reng && q4_engine_engram(reng)) {
-            FILE *fte = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/tok1_token_embd.f32", "rb");
+            char te_buf[512];
+            FILE *fte = fopen(test_fixture_path(te_buf, sizeof(te_buf), "models/golden/tok1_token_embd.f32"), "rb");
             if (fte) {
                 float gold[Q4_HIDDEN_SIZE], got[Q4_HIDDEN_SIZE];
                 if (fread(gold, sizeof(float), Q4_HIDDEN_SIZE, fte) == Q4_HIDDEN_SIZE) {
@@ -585,7 +598,8 @@ static void test_expert_cache(void) {
     CHECK(fabs(ztps - 25.0) < 0.01, "zero_miss_tok_s exact (25.0)");
 
     /* Validate real hw_quant Q4PR header if present */
-    FILE *fq = fopen("/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/expert_freq_40x256.q4p", "rb");
+    char fq_buf[512];
+    FILE *fq = fopen(test_fixture_path(fq_buf, sizeof(fq_buf), "hw_quant/out/expert_freq_40x256.q4p"), "rb");
     if (fq) {
         q4_profile_header_t ph;
         if (fread(&ph, sizeof(ph), 1, fq) == 1) {
@@ -1171,7 +1185,8 @@ static void test_tier2_hybrid_neon(void) {
               "Path-3 legacy dispatch audit: 60/60 fast_legacy, 0 scalar fallback (#103)");
 
         /* Real-weight sanity check on actual qwen4_iq3xxs.q4rm experts (1 per present qtype) */
-        const char *real_rm = "/mnt/d/AI/qwen4-rm11-npu/models/packed/qwen4_iq3xxs.q4rm";
+        char rm_buf[512];
+        const char *real_rm = test_fixture_path(rm_buf, sizeof(rm_buf), "models/packed/qwen4_iq3xxs.q4rm");
         FILE *rf = fopen(real_rm, "rb");
         if (rf) {
             q4_rm_header_t rh;
@@ -1240,10 +1255,11 @@ static void test_tier2_hybrid_neon(void) {
         }
 
         /* Real Harmony TILE32 packs check (W4_max / A_iq / B_safe from hw_quant/out/) */
+        char hp_buf[3][512];
         const char *h_packs[3] = {
-            "/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/qwen4_rm11_W4_max.q4rm",
-            "/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/qwen4_rm11_A_iq.q4rm",
-            "/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/qwen4_rm11_B_safe.q4rm"
+            test_fixture_path(hp_buf[0], sizeof(hp_buf[0]), "hw_quant/out/qwen4_rm11_W4_max.q4rm"),
+            test_fixture_path(hp_buf[1], sizeof(hp_buf[1]), "hw_quant/out/qwen4_rm11_A_iq.q4rm"),
+            test_fixture_path(hp_buf[2], sizeof(hp_buf[2]), "hw_quant/out/qwen4_rm11_B_safe.q4rm")
         };
         bool h_seen[64] = {0};
         bool h_ok = true;
@@ -1562,10 +1578,12 @@ static void test_http_server(void) {
     q4_engine_close(eng);
 
     /* Verify #40 fix: --cpu-ref SSE with REAL tokenizer.q4t emits zero U+FFFD */
-    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t", R_OK) == 0) {
+    char rtok_buf[512];
+    const char *rtok_p = test_fixture_path(rtok_buf, sizeof(rtok_buf), "models/packed/tokenizer.q4t");
+    if (access(rtok_p, R_OK) == 0) {
         q4_engine_config_t rc; q4_engine_config_default(&rc);
         rc.cpu_ref_mode   = true;
-        rc.tokenizer_path = "/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t";
+        rc.tokenizer_path = rtok_p;
         q4_engine_t *reng = q4_engine_open(&rc);
         if (reng) {
             q4_http_server_t *rsrv = q4_http_start(reng, &hcfg);

@@ -1,11 +1,11 @@
 # Harmony — Bare-Metal Qualcomm Hexagon v81 / v79 Engine for `Qwen4-35B-A3B`
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Target: Hexagon v81 / v79](https://img.shields.io/badge/DSP-Hexagon%20v81%20%7C%20v79%20Beta-red.svg)](docs/HEXAGON_V81_HMX_NOTES.md)
+[![Target: Hexagon v81 / v79](https://img.shields.io/badge/DSP-Hexagon%20v81%20(SM8850%2FSM8845)%20%7C%20v79%20(SM8750)-red.svg)](docs/SUPPORTED_DEVICES_MATRIX.md)
 [![Model: Qwen4-35B-A3B](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20(55.48B)-purple.svg)](docs/QWEN4_MATH_SPEC.md)
 [![Status: Wave 11B v0.6.0-arm29a Live](https://img.shields.io/badge/Status-v0.6.0--arm29a%20Live%20%7C%20114.5%20tok%2Fs%20P%3D2000%20%7C%2071x%20Q4PC-brightgreen.svg)](tests/BENCHMARK_REPORT.md)
 
-**Harmony** is a from-scratch, zero-framework, bare-metal **C11 + Hexagon v81 / v79 VLIW/HVX/HMX + ARM64 `i8mm`/NEON assembly** inference engine and hardware co-designed **`TILE32` + `FNT-i8` (`TRELLIS32`) + `FITQ 1.0` (`FITQ32`) + `Q4E2` (`I8` / `Q4_LLOYD`) Engram quantization toolchain** built specifically to run the full **55.48B-parameter `Qwen4-35B-A3B`** architecture (including native 27-layer ViT Vision) on a retail **unrooted 16 GB Android 16 smartphone** (Redmagic 11 Pro `NX809J`, Qualcomm Snapdragon 8 Elite Gen 5 / `SM8850`, Hexagon v81, `8.00 MiB` contiguous VTCM, UFS 4.1) — with `SM8750` Hexagon `v79` beta skeleton support.
+**Harmony** is a from-scratch, zero-framework, bare-metal **C11 + Hexagon v81 / v79 VLIW/HVX/HMX + ARM64 `i8mm`/NEON assembly** inference engine and hardware co-designed **`TILE32` + `FNT-i8` (`TRELLIS32`) + `FITQ 1.0` (`FITQ32`) + `Q4E2` (`I8` / `Q4_LLOYD`) Engram quantization toolchain** built specifically to run the full **55.48B-parameter `Qwen4-35B-A3B`** architecture (including native 27-layer ViT Vision) on retail **unrooted `>= 12 GB` (`16 GB / 24 GB` recommended) Android 14–16 Snapdragon flagships** — **live-verified** on **Snapdragon 8 Elite Gen 5 (`SM8850`, Hexagon `v81`, Adreno `840`, Redmagic 11 Pro `NX809J`)** with **zero-day beta** support for **Snapdragon 8 Gen 5 (`SM8845`, Hexagon `v81`, Adreno `829`)** and **Snapdragon 8 Elite (`SM8750`, Hexagon `v79`, Adreno `830`)**. See [**`docs/TIER1_ALL_DEVICES.md`**](docs/TIER1_ALL_DEVICES.md) (**129 verified Tier 1 devices** across phones, gaming phones, foldables, tablets, handhelds & dev kits) and [**`docs/SUPPORTED_DEVICES_MATRIX.md`**](docs/SUPPORTED_DEVICES_MATRIX.md) for the full hardware & Play Console matrix.
 
 ---
 
@@ -22,6 +22,98 @@ This repository (`midhatn/harmony-hexagon-v81`) is the **pure bare-metal inferen
 > **Contributors & AI Agents (All Providers):** Read [**`AGENTS.md`**](AGENTS.md) first (single source of truth; mirrored by thin pointers in `CLAUDE.md`, `GEMINI.md`, and `.github/copilot-instructions.md`), check [**`HANDOFF.md`**](HANDOFF.md) for current `2026-12-13` verified status, browse [**`ROADMAP.md`**](ROADMAP.md), [**`docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md`**](docs/specs/WAVE8_ROOFLINE_CEILING_AUDIT.md), & [**`docs/specs/ARM20_BEYOND_DDR_SPEC.md`**](docs/specs/ARM20_BEYOND_DDR_SPEC.md) for active milestones, and follow [**`CONTRIBUTING.md`**](CONTRIBUTING.md) before opening an Issue or PR.
 >
 > **Flagship Errata Report:** Read [**`BUGS_AND_SILICON_ERRATA.md`**](BUGS_AND_SILICON_ERRATA.md) and [**`docs/NO_GO_GRAVEYARD.md`**](docs/NO_GO_GRAVEYARD.md) for the complete, reproducible engineering catalog of **every Hexagon v81/v79 ISA/silicon erratum, Android 16 FastRPC/kernel trap, real-weight parity bug, `O(n²)` scaling defect, and negative result** discovered and fixed on real silicon — including **`NG-ISA-11`** (`vror + vadd.qf32` corruption) and **`NG-PERF-GDN-HMX-SERIAL`** (1T-sim win vs 8T-silicon regression).
+
+---
+
+## Supported Devices — Tier 1 Zero-Day (`129` Verified Models Worldwide, `>= 12 GB` RAM Only)
+
+> **Hard Memory Policy:** Harmony supports **STRICTLY `>= 12 GB` RAM** Snapdragon devices across **129 verified hardware models (`155+` regional/edition SKUs, `23` OEMs, `22` built-in active-fan devices)**: **`116` models** with **`16 GB / 24 GB` Recommended** (`>= 14.5 GiB` `MemTotal` -> `100%`-RAM trunk + in-RAM `Q4PC` LRU + optional Calibrated Top-16) and **`13` models** capped at **`12 GB`-Only Supported** (UFS-streaming / Compact mode). **ALL `< 12 GB` (`8 GB` or lower) SKUs and ALL non-Qualcomm SoCs are permanently excluded.** Full searchable tables & primary sources: [**`docs/TIER1_ALL_DEVICES.md`**](docs/TIER1_ALL_DEVICES.md) · Silicon & Play Console targeting matrix: [**`docs/SUPPORTED_DEVICES_MATRIX.md`**](docs/SUPPORTED_DEVICES_MATRIX.md).
+
+### Tier 1 Zero-Day SoC & Form-Factor Summary (`0` DSP / Host Edits Required)
+
+| Tier & Snapdragon SoC (Hexagon ISA · Adreno GPU) | Status | Smartphones | Gaming Phones | Foldables & Flips | Tablets | Handhelds | Dev Kits / SOMs | **Total** | `16/24 GB` / `12 GB` |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Tier 1A · `SM8850` Family** *(8 Elite Gen 5 · `v81` `8` HVX `40b` VA · Adreno `840`)* | **Live Verified** | 26 | 10 | 6 | 8 | 0 | 1 | **51** | `47` / `4` |
+| **Tier 1B · `SM8845`** *(8 Gen 5 · `v81` `8` HVX `40b` VA · Adreno `829` HPM-safe)* | **Zero-Day Beta** | 9 | 1 | 1 | 4 | 0 | 0 | **15** | `11` / `4` |
+| **Tier 1C · `SM8750` Family / `Q-8750`** *(8 Elite · `v79` `6` HVX `32b` VA · Adreno `830`)* | **Zero-Day Beta** | 30 | 11 | 10 | 7 | 3 | 2 | **63** | `58` / `5` |
+| **ALL TIER 1 ZERO-DAY TOTAL** | **Zero-Day Ready** | **65** | **22** | **17** | **19** | **3** | **3** | **129** | **`116` / `13`** |
+
+### Complete Verified 129-Device Roster (Expand by SoC Family — All 6 Form Factors)
+
+<details>
+<summary><strong>Tier 1A — Snapdragon 8 Elite Gen 5 (<code>SM8850</code> · Hexagon v81 · Adreno 840 · Live Verified): All 51 Verified Devices (47 × 16/24 GB Rec, 4 × 12 GB Only)</strong></summary>
+
+#### Smartphones (26)
+- **`16 GB / 24 GB` Recommended (24):** **Galaxy S26 Ultra** (`SM8850-1-AD`, `12 GB`, **`16 GB`** *(512 GB / 1 TB)*); **Xiaomi 17** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Xiaomi 17 Pro** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Xiaomi 17 Pro Max** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Xiaomi 17 Max** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Xiaomi 17 Ultra** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Xiaomi 17 Ultra Leica Edition** *(CN)* / **Leica Leitzphone powered by Xiaomi** *(Global)* (`SM8850-AC`, **`16 GB`**); **Redmi K90 Pro Max** *(CN, incl. Lamborghini Ed.)* / **POCO F8 Ultra** *(Global)* (`SM8850-AC`, `12 GB`, **`16 GB`**); **Redmi K100 Pro Max** *(CN)* / **POCO F9 Ultra** *(Global)* (`SM8850-AC`, **`16 GB`**); **Redmi K100 Pro** *(CN)* / **POCO F9 Pro** *(Global)* (`SM8850-1-AB`, `12 GB`, **`16 GB`**); **OnePlus 15** (`SM8850-AC`, `12 GB`, **`16 GB`**); **OnePlus 15T** (`SM8850-AC`, `12 GB`, **`16 GB`**); **OPPO Find X9 Ultra** (`SM8850-AC`, `12 GB`, **`16 GB`**) *(Ultra ONLY — base/Pro Dimensity excluded)*; **vivo X300 Ultra** (`SM8850-AC`, `12 GB`, **`16 GB`**) *(Ultra ONLY — base/Pro Dimensity excluded)*; **Realme GT 8 Pro** *(incl. Aston Martin F1 Limited Edition)* (`SM8850-AC`, `12 GB`, **`16 GB`**); **Honor Magic8** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Honor Magic8 Pro** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Honor Magic8 RSR (Porsche Design)** (`SM8850-AC`, **`16 GB`**, **`24 GB`**); **Honor Magic9** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Honor Magic9 Pro** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Honor Robot Phone** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Nubia Z80 Ultra** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Nubia NaviX Ultra** (`SM8850-AC`, `12 GB`, **`16 GB`**); **Sony Xperia 1 VIII** (`SM8850-AC`, `12 GB`, **`16 GB`** *(select trims)*).
+- **`12 GB`-Only Supported (2):** **Galaxy S26+** *(US / Canada / China / Japan ONLY)* (`SM8850-1-AD`, `12 GB`) *(US/CA/CN/JP ONLY; EU/KR/IN/RoW Exynos 2600 excluded)*; **Galaxy S26** *(US / Canada / China / Japan ONLY)* (`SM8850-1-AD`, `12 GB`) *(US/CA/CN/JP ONLY; EU/KR/IN/RoW Exynos 2600 excluded)*.
+
+#### Gaming Phones (10)
+- **`16 GB / 24 GB` Recommended (10):** **RedMagic 11 Pro (`NX809J`)** (`SM8850-AC`, `12 GB`, **`16 GB`**, **`24 GB`**) *(Live Verified Ref; active fan)*; **RedMagic 11 Pro+** *(incl. Golden Saga Limited Edition 24 GB)* (`SM8850-AC`, **`16 GB`**, **`24 GB`**) *(active fan)*; **RedMagic 11S Pro** (`SM8850-1-AD`, `12 GB`, **`16 GB`**, **`24 GB`**) *(active fan)*; **RedMagic 11S Pro+** (`SM8850-1-AD`, **`16 GB`**, **`24 GB`**) *(active fan)*; **iQOO 15** (`SM8850-AC`, `12 GB`, **`16 GB`**); **iQOO 15 Ultra** (`SM8850-AC`, **`16 GB`**, **`24 GB`**) *(active fan)*; **iQOO Neo 12** (`SM8850-AC`, `12 GB`, **`16 GB`**) *(active fan)*; **Honor Win** (`SM8850-AC`, `12 GB`, **`16 GB`**) *(active fan)*; **OnePlus Ace 7 Pro** (`SM8850-AC`, `12 GB`, **`16 GB`**) *(active fan)*; **OnePlus Ace 7** (`SM8850-1-AB`, `12 GB`, **`16 GB`**) *(active fan)*.
+
+#### Foldables & Flips (6)
+- **`16 GB / 24 GB` Recommended (5):** **Galaxy Z Fold 8** (Book, `SM8850-1-AD`, `12 GB`, **`16 GB`** *(1 TB)*); **Galaxy Z Fold 8 Ultra** (Book, `SM8850-1-AD`, **`16 GB`**); **Samsung W27** *(China Telecom Luxury Ed.)* (Book, `SM8850-1-AD`, **`16 GB`**); **Honor Magic V6** (Book, `SM8850-AC`, `12 GB`, **`16 GB`**); **OPPO Find N6** (Book, `SM8850-5-AC` *(7C)* / `-AC`, `12 GB`, **`16 GB`**).
+- **`12 GB`-Only Supported (1):** **Galaxy Z Flip 8** *(US / Canada / China ONLY)* (Flip, `SM8850-1-AD`, `12 GB`) *(US/CA/CN ONLY; RoW Exynos 2600 excluded)*.
+
+#### Tablets & Gaming Tablets (8)
+- **`16 GB / 24 GB` Recommended (7):** **Legion Y700 Gen 5 / Y700 AI** *(CN)* / **Legion Tab Gen 5** *(Global)* (`8.8"` 165 Hz, `SM8850-1-AD` / `-AC`, `12 GB`, **`16 GB`**, **`24 GB`**); **RedMagic Astra 2** *(Global)* / **Gaming Tablet 5 Pro** *(CN)* (`9.06"` 185 Hz OLED, `SM8850-AC`, `12 GB`, **`16 GB`**, **`24 GB`**) *(active fan)*; **Honor MagicPad 3 Pro (13.3")** (`13.3"`, `SM8850-AC`, `12 GB`, **`16 GB`**); **iQOO Pad Pro 8.8** (`8.8"` 165 Hz OLED, `SM8850-AC`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*) *(active fan)*; **vivo Pad 6 Pro** / **iQOO Pad 6 Pro** (`13.2"` 4K 144 Hz, `SM8850-AC`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*); **OnePlus Pad 4** *(Global)* / **OnePlus Pad 3 Pro** *(CN)* (`13.2"` 3.4K 144 Hz, `SM8850-AC`, `12 GB`, **`16 GB`** *(CN Pro; exclude 8 GB!)*) *(>=12 GB trims only)*; **OPPO Pad 5 Pro** *(CN)* (`13.2"` 3.4K 144 Hz, `SM8850-AC`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*).
+- **`12 GB`-Only Supported (1):** **Honor WIN Pad** *(Honor WIN Tablet)* (`8.4"` 240 Hz OLED, `SM8850-AC`, `12 GB` *(exclude 8 GB!)*) *(active fan)*.
+
+#### Other / Rugged / XR / Dev Kits (1)
+- **`16 GB / 24 GB` Recommended (1):** **Qualcomm SM8850 QRD / MTP / HDK** (Reference Phone / Dev Kit, `SM8850-AC`, `12 GB`, **`16 GB`**, **`24 GB`**).
+
+</details>
+
+<details>
+<summary><strong>Tier 1B — Snapdragon 8 Gen 5 (<code>SM8845</code> · Hexagon v81 · Adreno 829 · Zero-Day Beta): All 15 Verified Devices (11 × 16 GB Rec, 4 × 12 GB Only)</strong></summary>
+
+#### Smartphones (9)
+- **`16 GB / 24 GB` Recommended (6):** **OnePlus Ace 6T** *(CN)* / **OnePlus 15R** *(Global / India)* (`SM8845`, `12 GB`, **`16 GB`**); **iQOO Z11 Turbo** *(CN)* / **iQOO 15R** *(India / Global)* (`SM8845`, `12 GB`, **`16 GB`**); **Realme Neo 8** (`SM8845`, `12 GB`, **`16 GB`**); **Motorola Signature** (`SM8845`, `12 GB`, **`16 GB`**); **vivo S50 Pro mini** *(CN)* / **vivo X300 FE** *(Global)* (`SM8845`, `12 GB`, **`16 GB`** *(CN only; exclude 8 GB!)*) *(>=12 GB trims only)*; **Honor 700 Pro** (`SM8845`, `12 GB`, **`16 GB`**).
+- **`12 GB`-Only Supported (3):** **iQOO Z12 Turbo** (`SM8845`, `12 GB` *(exclude 8 GB!)*); **Motorola Edge Max** *(Edge 70 Max)* (`SM8845`, `12 GB` *(exclude 8 GB!)*); **vivo X300 E** (`SM8845`, `12 GB`).
+
+#### Gaming Phones (1)
+- **`16 GB / 24 GB` Recommended (1):** **Lenovo Legion Y70 (2026)** (`SM8845`, `12 GB`, **`16 GB`**).
+
+#### Foldables & Flips (1)
+- **`16 GB / 24 GB` Recommended (1):** **Motorola Razr Fold** *(2026)* (Book, `SM8845`, **`16 GB`**).
+
+#### Tablets (4)
+- **`16 GB / 24 GB` Recommended (3):** **Honor MagicPad 4** (`12.3"` 165 Hz OLED, `SM8845`, `12 GB`, **`16 GB`**); **Honor MagicPad 3 (12.3" OLED)** (`12.3"` OLED, `SM8845`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*); **Xiaomi Pad 9 Pro** (`3.2K` 144 Hz, `SM8845`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*).
+- **`12 GB`-Only Supported (1):** **OPPO Pad Mini** (`8.8"` 2.5K 144 Hz AMOLED, `SM8845`, `12 GB` *(exclude 8 GB!)*).
+
+</details>
+
+<details>
+<summary><strong>Tier 1C — Snapdragon 8 Elite / Dragonwing Q-8750 (<code>SM8750</code> · Hexagon v79 · Adreno 830 · Zero-Day Beta): All 63 Verified Devices (58 × 16/24 GB Rec, 5 × 12 GB Only)</strong></summary>
+
+#### Smartphones (30)
+- **`16 GB / 24 GB` Recommended (26):** **Galaxy S25 Ultra** (`SM8750-AC`, `12 GB`, **`16 GB`** *(select 1 TB)*) *(proven v79)*; **Xiaomi 15** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Xiaomi 15 Pro** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Xiaomi 15 Ultra** (`SM8750-AB`, `12 GB`, **`16 GB`**) *(proven v79)*; **Redmi K80 Pro** *(CN, incl. Lamborghini Ed.)* / **POCO F7 Ultra** *(Global)* (`SM8750-AB`, `12 GB`, **`16 GB`**); **Redmi K90** *(CN)* / **POCO F8 Pro** *(Global)* (`SM8750-AB`, `12 GB`, **`16 GB`**); **Redmi K90 Ultra** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Redmi K100** *(Base)* (`SM8750-AB`, `12 GB`, **`16 GB`**); **OnePlus 13** (`SM8750-AB`, `12 GB`, **`16 GB`**, **`24 GB`** *(CN)*); **OnePlus 13T** *(CN)* / **OnePlus 13s** *(India / Global)* (`SM8750-AB`, `12 GB`, **`16 GB`** *(13T CN only)*); **OnePlus Ace 5 Pro** (`SM8750-AB`, `12 GB`, **`16 GB`**); **OnePlus Ace 6** (`SM8750-AB`, `12 GB`, **`16 GB`**); **OPPO Find X8 Ultra** (`SM8750-AB`, `12 GB`, **`16 GB`**) *(Ultra ONLY — base/Pro Dimensity excluded)*; **vivo X200 Ultra** (`SM8750-AB`, `12 GB`, **`16 GB`**) *(Ultra ONLY — base/Pro Dimensity excluded)*; **Realme GT 7 Pro** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Realme GT 7 Pro Racing Edition** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Realme GT 8** *(CN Standard)* (`SM8750-AB`, `12 GB`, **`16 GB`**); **Honor Magic7** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Honor Magic7 Pro** (`SM8750-AB`, `12 GB`, **`16 GB`**) *(proven v79)*; **Honor Magic7 RSR (Porsche Design)** (`SM8750-AB`, **`16 GB`**, **`24 GB`**); **Honor 500 Pro** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Honor 600 Pro** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Nubia Z70 Ultra** (`SM8750-AB`, `12 GB`, **`16 GB`**, **`24 GB`**); **Nubia Z70S Ultra** *(incl. Photographer Edition)* (`SM8750-AB`, `12 GB`, **`16 GB`**, **`24 GB`**); **ASUS Zenfone 12 Ultra** (`SM8750-AB`, `12 GB`, **`16 GB`**); **VERTU Agent Q** (`SM8750-AB`, **`16 GB`**).
+- **`12 GB`-Only Supported (4):** **Galaxy S25+** (`SM8750-AC`, `12 GB`); **Galaxy S25** (`SM8750-AC`, `12 GB`); **Galaxy S25 Edge** (`SM8750-AC`, `12 GB`); **Sony Xperia 1 VII** (`SM8750-AB`, `12 GB`).
+
+#### Gaming Phones (11)
+- **`16 GB / 24 GB` Recommended (11):** **RedMagic 10 Pro** (`SM8750-AB`, `12 GB`, **`16 GB`**, **`24 GB`**) *(active fan)*; **RedMagic 10 Pro+** *(incl. RedMagic X Golden Saga 24 GB)* (`SM8750-AB`, **`16 GB`**, **`24 GB`**) *(active fan)*; **RedMagic 10S Pro** (`SM8750-AC`, `12 GB`, **`16 GB`**, **`24 GB`**) *(active fan)*; **RedMagic 10S Pro+** (`SM8750-AC`, **`16 GB`**, **`24 GB`**) *(active fan)*; **RedMagic 11 Air** *(2026)* (`SM8750-AB`, `12 GB`, **`16 GB`**) *(active fan)*; **ASUS ROG Phone 9** (`SM8750-AB`, `12 GB`, **`16 GB`**); **ASUS ROG Phone 9 Pro** *(incl. Pro Edition 24 GB)* (`SM8750-AB`, **`16 GB`**, **`24 GB`**) *(active fan)*; **iQOO 13** (`SM8750-AB`, `12 GB`, **`16 GB`**); **iQOO Neo 11** (`SM8750-AB`, `12 GB`, **`16 GB`**); **Honor GT Pro** (`SM8750-AC`, `12 GB`, **`16 GB`**); **Honor Win RT** (`SM8750-AB`, `12 GB`, **`16 GB`**) *(active fan)*.
+
+#### Foldables & Flips (10)
+- **`16 GB / 24 GB` Recommended (9):** **Galaxy Z Fold 7** (Book, `SM8750-AC`, `12 GB`, **`16 GB`** *(1 TB)*); **Samsung W26** *(China Telecom Luxury Ed.)* (Book, `SM8750-AC`, **`16 GB`**); **Galaxy Z TriFold** *(Late 2025)* (Tri-Fold, `SM8750-AC`, **`16 GB`**); **OPPO Find N5** (Book, `SM8750-3-AB` *(7C)*, **`16 GB`**); **Honor Magic V5** (Book, `SM8750-AB`, `12 GB`, **`16 GB`**); **Xiaomi MIX Flip 2** (Flip, `SM8750-AB`, `12 GB`, **`16 GB`**); **Motorola Razr 60 Ultra** *(Global)* / **Razr Ultra 2025** *(US)* (Flip, `SM8750-AB`, **`16 GB`**) *(proven v79)*; **Motorola Razr 70 Ultra** *(Apr 2026)* (Flip, `SM8750-AB`, **`16 GB`**); **VERTU Quantum Flip** (Flip, `SM8750-AB`, **`16 GB`**).
+- **`12 GB`-Only Supported (1):** **Nubia Fold** *(Dec 2025)* (Book, `SM8750-AB`, `12 GB`).
+
+#### Tablets & Gaming Tablets (7)
+- **`16 GB / 24 GB` Recommended (7):** **RedMagic Astra** *(Global)* / **Gaming Tablet 3 Pro** *(CN)* (`9.06"` OLED, `SM8750-AB`, `12 GB`, **`16 GB`**, **`24 GB`**) *(active fan)*; **Lenovo Legion Y700 (Gen 4 / 2025)** (`8.8"` 165 Hz, `SM8750-AB`, `12 GB`, **`16 GB`**); **Lenovo Legion Y900 13" (2026)** (`13.0"` 4K 144 Hz, `SM8750-AB`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*); **Lenovo Yoga Tab Plus Gen 2 (Late 2026)** (`13.0"` 4K 144 Hz, `SM8750-AB`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*); **OnePlus Pad 3** *(Global)* / **OnePlus Pad 2 Pro** *(CN)* (`13.2"` 3.4K 144 Hz, `SM8750-AB`, `12 GB`, **`16 GB`** *(exclude 8 GB CN!)*); **OPPO Pad 4 Pro** *(CN)* (`13.2"` 3.4K 144 Hz, `SM8750-AB`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*); **Xiaomi Pad 8 Pro** (`11.2"` 3.2K 144 Hz, `SM8750-AB`, `12 GB`, **`16 GB`** *(exclude 8 GB!)*).
+
+#### Android Gaming Handhelds (3)
+- **`16 GB / 24 GB` Recommended (3):** **AYN Odin 3** *(Pro / Max / Ultra trims ONLY)* (`6.0"` 120 Hz AMOLED, `Dragonwing Q8` *(modem-less `SM8750`)*, `12 GB` *(Pro)*, **`16 GB`** *(Max)*, **`24 GB`** *(Ultra)*) *(>=12 GB trims only; active fan)*; **AYN Odin 3 Portal** (`7.0"` 120 Hz AMOLED, `Dragonwing Q8` *(modem-less `SM8750`)*, `12 GB`, **`16 GB`** *(exclude any 8 GB!)*) *(active fan)*; **KONKR Pocket FIT Elite** *(12 / 16 / 24 GB trims ONLY)* (`6.0"` 144 Hz LCD, `SM8750-AB`, `12 GB`, **`16 GB`**, **`24 GB`** *(B.Duck Ed.)*) *(>=12 GB trims only; active fan)*.
+
+#### Other / Rugged / XR / Dev Kits & Embedded SOMs (2)
+- **`16 GB / 24 GB` Recommended (2):** **Qualcomm SM8750 QRD / MTP / HDK** (Reference Phone / Dev Kit, `SM8750-AB`, `12 GB`, **`16 GB`**, **`24 GB`**); **TurboX C8750 SOM / Dragonwing Q-8750 (`CQ8750S`) Dev Kit** (Embedded SOM / Edge Kit, `Dragonwing Q-8750` *(`SM8750` edge)*, **`16 GB`** *(arch supports up to 24 GB)*) *(UFS 3.1 SOM)*.
+
+</details>
+
+### Planned / Future Roadmap (Tier 2 — NOT Zero-Day) & Critical Exclusion Traps
+
+- **Tier 2 — Planned / Future Roadmap (`>= 12 GB` Trims Only, NOT Zero-Day):** `Hexagon v75` (`SM8650` Snapdragon 8 Gen 3, `SM8735` Snapdragon 8s Gen 4) and `Hexagon v73` (`SM8550` Snapdragon 8 Gen 2, `SM8635` 8s Gen 3, `SM7675` 7+ Gen 3) require planned `-mv75` / `-mv73` DSP skeleton ports (see [**`docs/SUPPORTED_DEVICES_MATRIX.md`**](docs/SUPPORTED_DEVICES_MATRIX.md) §2.2 & §3.4).
+- **Regional Exynos Splits (Excluded!):** Samsung **Galaxy S26 / S26+** in EU/KR/IN/RoW and **Galaxy Z Flip 8** in RoW/EU/KR/IN ship **Exynos 2600**, and **ALL Galaxy Z Flip 7** units ship **Exynos 2500** (NO Hexagon NPU -> Excluded!). By contrast, Galaxy S26 Ultra, S25 series, Z Fold 7/8, and Z TriFold are 100% Snapdragon worldwide.
+- **Dimensity, Custom-Silicon & XR Lookalikes (Excluded!):** Base/Pro **OPPO Find X9/X8** & **vivo X300/X200** (ONLY `Ultra` uses Snapdragon!), **Galaxy Tab S10/S11** (Dimensity), **Xiaomi 15S Pro / MIX Fold 5** (`Xring`), **Nubia Flip** series, **Samsung Galaxy XR** (`XR2+ Gen 2`), and cancelled **ASUS ROG Phone 10 / Zenfone 13**.
+- **Gaming Handheld & Tier 2 Lookalike Traps (Excluded!):** Only true **`SM8750` / `Dragonwing Q8`** handhelds (`AYN Odin 3` Pro/Max/Ultra, `AYN Odin 3 Portal`, `KONKR Pocket FIT Elite` `>= 12 GB`) qualify! **EXCLUDED:** `Snapdragon G3 Gen 3` / `G3x Gen 2` handhelds (`AYANEO Pocket S2/S/EVO/DS`, base `KONKR Pocket FIT`, `OneXSugar Sugar 1`, cancelled `Pocket S3`), `Retroid Pocket 6` (8 Gen 2), `RedMagic 10 Air` / `ROG Phone 9 FE` / `vivo X Fold 5` (`SM8650`), `Meizu 22` / `Sharp AQUOS R11` / `Nothing Phone (3)` (`SM8735`), and unverified next-gen `SM8950`/`SM8975` Gen 6 devices (watchlist in [**`docs/TIER1_ALL_DEVICES.md`**](docs/TIER1_ALL_DEVICES.md) §6.6).
+- **`< 12 GB` Base-Trim Exclusion & OEM Caveats:** **17 Tier 1 models** also sell an **`8 GB` base trim** (e.g. `Honor WIN Pad`, `iQOO Pad Pro 8.8`, `Xiaomi Pad 8 Pro/9 Pro`, `OPPO Pad Mini`, `AYN Odin 3 Base`, `KONKR Pocket FIT Elite 8 GB`) — **ALL `8 GB` trims are permanently excluded**. On `12 GB` phones, disable OEM **Virtual RAM Expansion** (ColorOS/OxygenOS/HyperOS); on Samsung/HyperOS/handheld ROMs, Harmony's live `nativeProbeNpuFastRpc` probe detects any Knox DEFEX / SELinux restriction cleanly.
 
 ---
 
@@ -184,7 +276,7 @@ Linking real unmodified C11 runtime code against real artifacts (`tokenizer.q4t`
 | [`tools/`](tools/) | Lossless GGML/HF/FITQ/p12/DFlash2/loop packers (`pack_qwen4.c`, `pack_engram.c`, `pack_dflash2_hvx.py`, `pack_p12_q4rm.py`, `pack_loop_q4lp.py`, `build_hf_release_bundle.py`), fast multi-stream pusher (`q4_fastpush.py` / `q4_fastrecv.c`), and contention-aware benchmark normalizer (`q4_bench_norm.py`) |
 | [`tests/`](tests/) | Static ELF/VLIW hazard auditor (`check_asm.py` incl. `NG-ISA-11`), Sybil CCC gate, parity & live benchmark reports ([`tests/BENCHMARK_REPORT.md`](tests/BENCHMARK_REPORT.md)) |
 | [`bench_scaling/`](bench_scaling/) | Separate-tree `O(n log n)` `1x → 8x` scaling benchmark suite, `results.json` & `SCALING_REPORT.md` |
-| [`docs/`](docs/) | [`plan_dag.md`](docs/plan_dag.md), [`QWEN4_MATH_SPEC.md`](docs/QWEN4_MATH_SPEC.md), [`HEXAGON_V81_HMX_NOTES.md`](docs/HEXAGON_V81_HMX_NOTES.md), [`PACK_FORMAT_SPEC.md`](docs/PACK_FORMAT_SPEC.md), [`NO_GO_GRAVEYARD.md`](docs/NO_GO_GRAVEYARD.md), [`SCORECARD.md`](docs/SCORECARD.md), [`docs/hf_release/`](docs/hf_release/) |
+| [`docs/`](docs/) | [`TIER1_ALL_DEVICES.md`](docs/TIER1_ALL_DEVICES.md), [`SUPPORTED_DEVICES_MATRIX.md`](docs/SUPPORTED_DEVICES_MATRIX.md), [`plan_dag.md`](docs/plan_dag.md), [`QWEN4_MATH_SPEC.md`](docs/QWEN4_MATH_SPEC.md), [`HEXAGON_V81_HMX_NOTES.md`](docs/HEXAGON_V81_HMX_NOTES.md), [`PACK_FORMAT_SPEC.md`](docs/PACK_FORMAT_SPEC.md), [`NO_GO_GRAVEYARD.md`](docs/NO_GO_GRAVEYARD.md), [`SCORECARD.md`](docs/SCORECARD.md), [`docs/hf_release/`](docs/hf_release/) |
 | **`docs/research/`** | Deep-research surveys (~850+ KiB): Apple MLX/ANE, AMD Strix XDNA2, Mixed-IC UMA, Bare-Metal ASM, Co-Designed Quants, Qwen4 PRs, Android 16 OS, Master Synthesis, `FITQ` vs `EXL3`, Engram HW Quant, Beyond-DDR Decoding |
 | [`.agents/skills/inference-optimisation/`](.agents/skills/inference-optimisation/) | Patched **MIT** `sybil-solutions/inference-optimisation-skill` (7 upstream PR fixes + SM8850 `ceiling.py` JSON configs) |
 

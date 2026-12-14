@@ -2,7 +2,7 @@
 
 > **Sources studied (2026-12-08):**
 > 1. [`midhatn/voltasm#58`](https://github.com/midhatn/voltasm/pull/58) — `docs/DIAMOND_V1_TO_V3_MANUAL.md` (commit `63dd8209`, 453 lines) + [`midhatn/voltasm/pulls`](https://github.com/midhatn/voltasm/pulls) (PRs `#29–#58`, MIT).
-> 2. [`midhatn/volta-moe-lab`](https://github.com/midhatn/volta-moe-lab) + local read-only copies (`<WORKSPACE_ROOT>\WORKSTATION-Volta-MoE-Lab\RESULTS_WS1.md`, `<WORKSPACE_ROOT>\WORKSTATION-Volta-Phase2\payload\IDEAS_TABLE.md`, `<WORKSPACE_ROOT>\WORKSTATION-Volta-PRs\volta-moe-lab\BENCHMARKS.md`).
+> 2. [`midhatn/volta-moe-lab`](https://github.com/midhatn/volta-moe-lab) (local V100 reference benchmark & design tables: `RESULTS.md`, `IDEAS_TABLE.md`, `BENCHMARKS.md`).
 > 3. [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm.asm) (`README.md` + [`pulls`](https://github.com/alesha-pro/llm.asm/pulls) `#129–#174`, 6,636★, MIT — incl. `@midhatn`'s SM70 PRs `#143/#144/#145/#151/#161/#169`).
 > 4. Prior read-only blueprint: `qwen38_flash_next_v100_quant_plan.md` (`Qwen3.8-Flash-Next` / `qwen4exp` 180B MoE-512 quantization blueprint, `2026-12-08`).
 >

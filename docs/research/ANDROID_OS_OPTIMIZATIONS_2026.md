@@ -22,7 +22,7 @@
 > **Bootloader / Kernel Source Reality Check for `NX809J` (`qwjujube`):** Nubia disables standard `fastboot flashing unlock` on retail stock `SM8850` RedMagic 11 Pro units, and community maintainers tracking kernel GPL releases (`Coding-BR/android_kernel_nubia_sm8850_qwjujube`, `cmfnels/device_nubia_NX809J`) have documented missing vendor fragments (e.g., `canoe.fragment`) in official source drops. Exploit/EDL-based bypass tools circulating on forums are **explicitly excluded** from this guide (out of scope, high hard-brick / TEE / IMEI risk). Consequently, **`[T1]` and `[T2]` optimizations deliver all immediate production gains on stock `NX809J`**, while **`[T3]` and `[T4]`** document sanctioned Linux/AOSP/Qualcomm tunables for officially unlocked dev devices or future ROM/kernel builds.
 
 ### Real-Silicon Bottlenecks Anchoring This Survey
-All citations cross-reference [NO_GO_GRAVEYARD.md](file:///d:/AI/qwen4-rm11-npu/docs/NO_GO_GRAVEYARD.md):
+All citations cross-reference [NO_GO_GRAVEYARD.md](../NO_GO_GRAVEYARD.md):
 
 | Graveyard ID | Real-Silicon Finding on `NX809J` (Android 16 / 6.12.38) | Primary Section Attacking It |
 | :--- | :--- | :--- |
@@ -568,4 +568,4 @@ echo "=== Preflight Clean Env ==="
 33. `mlc-ai/mlc-llm` (**MLC Chat**), **PocketPal AI**, **ChatterUI**.
 34. **Termux** (`termux-exec`, `termux-wake-lock`) & **Shizuku** (`moe.shizuku.privileged.api`, `rish`).
 35. RedMagic 11 Pro (`NX809J` / `qwjujube`) community repos: `Coding-BR/android_kernel_nubia_sm8850_qwjujube`, `cmfnels/device_nubia_NX809J`, and RedMagic OS 11 specs (`redmagic.gg`, AquaCore 24,000 RPM fan, Charge Separation, Extended RAM).
-36. Internal verified silicon log: [NO_GO_GRAVEYARD.md](file:///d:/AI/qwen4-rm11-npu/docs/NO_GO_GRAVEYARD.md) (`NG-ISA-08`, `NG-ISA-10`, `NG-SYS-03`, `NG-HW-02`, `NG-HW-06`, `NG-HW-07`, `NG-HW-13`, `NG-HW-14`, `NG-HW-15`, `NG-ODIR-DMABUF`, `NG-FASTRPC-10S-WDOG`).
+36. Internal verified silicon log: [NO_GO_GRAVEYARD.md](../NO_GO_GRAVEYARD.md) (`NG-ISA-08`, `NG-ISA-10`, `NG-SYS-03`, `NG-HW-02`, `NG-HW-06`, `NG-HW-07`, `NG-HW-13`, `NG-HW-14`, `NG-HW-15`, `NG-ODIR-DMABUF`, `NG-FASTRPC-10S-WDOG`).

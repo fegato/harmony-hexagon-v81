@@ -48,7 +48,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-DEFAULT_ADB = r"<WORKSPACE_ROOT>\cleanyourtv-build\android-sdk\platform-tools\adb.exe"
+DEFAULT_ADB = "adb"
 DEFAULT_USB_SERIAL = "<DEVICE_SERIAL>"
 DEFAULT_WIFI_SERIAL = "adb-<DEVICE_SERIAL>-<ADB_TLS_ID>._adb-tls-connect._tcp"
 DEFAULT_SERIAL = DEFAULT_USB_SERIAL

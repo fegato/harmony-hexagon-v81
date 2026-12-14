@@ -29,7 +29,7 @@ param(
     [ValidateSet("all","preflight","asm-ab","nop-perturb","parity","prefill","decode","presets","termux","server","report")]
     [string]$Stage = "all",
 
-    [string]$Adb = "<WORKSPACE_ROOT>\cleanyourtv-build\android-sdk\platform-tools\adb.exe",
+    [string]$Adb = "adb",
     [string]$UsbSerial = "<DEVICE_SERIAL>",
     [string]$WifiMdnsSerial = "adb-<DEVICE_SERIAL>-<ADB_TLS_ID>._adb-tls-connect._tcp",
     [string]$Serial = "<DEVICE_SERIAL>",

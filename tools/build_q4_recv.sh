@@ -2,8 +2,8 @@
 # Build standalone tools/q4_recv_arm64 (Android 16 API 35 PIE, NDK r29)
 # and optional native Linux host binary tools/q4_recv_linux.
 #
-# Usage (from WSL2):
-#   docker run --rm -v /mnt/d/AI/qwen4-rm11-npu/tools:/work \
+# Usage (from repo root):
+#   docker run --rm -v "$(pwd)/tools:/work" \
 #     ghcr.io/snapdragon-toolchain/arm64-android:v0.8 bash /work/build_q4_recv.sh android
 set -euo pipefail
 
