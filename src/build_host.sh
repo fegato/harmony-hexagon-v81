@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # build_host.sh - Build q4-npu standalone zero-dependency host runtime
 #                 with strict -MMD -MP header dependency tracking (#150/#154)
 #
@@ -151,6 +152,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/tier2_neon.c"
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
     "${SCRIPT_DIR}/tier2_gpu_vk.c"
+    "${SCRIPT_DIR}/d05_prefetch.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/prefix_cache.c"

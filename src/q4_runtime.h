@@ -333,6 +333,148 @@ typedef enum q4_prefill_mode {
 #ifndef Q4_DSP_CAP_TWO_PASS_GPU_FUSE
 #define Q4_DSP_CAP_TWO_PASS_GPU_FUSE     (1u << 12) /* #916: DSP OP=16/26 x_moe DDR clean + OP=18 arg[3]=y_gpu fuse */
 #endif
+#ifndef Q4_DSP_CAP_PREFETCH_D05
+#define Q4_DSP_CAP_PREFETCH_D05          (1u << 15) /* #963/#965: Engine v1.3.0 D0.5 adaptive UFS 4.1 MoE prefetch */
+#endif
+#ifndef Q4_STEP_FLAG_PREFETCH_D05
+#define Q4_STEP_FLAG_PREFETCH_D05        (1u << 27) /* #963/#965: OP=10 K<=8 decode D0.5 lookahead trigger */
+#endif
+
+/* Engine v1.3.0 (#963/#965/#966/#967): Harmony D0.5 Adaptive UFS 4.1 MoE Prefetch ABI (INC_DIFF=0) */
+#ifndef Q4_D05_MB_MAGIC
+#define Q4_D05_MB_MAGIC                  0x35304434u /* "4D05" LE */
+#define Q4_D05_MB_VERSION                1u
+#define Q4_D05_MB_SIZE                   49152u      /* 48 KiB (4096-aligned at Q4_RGN_EXP_SLOT_TABLE tail) */
+#define Q4_D05_POOL_P                    12u
+#define Q4_D05_MAX_K                     8u
+#define Q4_D05_FLAG_SHORT_CIRCUITED      (1u << 0)
+#define Q4_D05_FLAG_HAS_ACTUAL_PREV      (1u << 1)
+#define Q4_D05_FLAG_AUTO_SKIP_PAUSED     (1u << 2)
+
+typedef struct q4_d05_cand_s {
+    uint16_t eid;        /* expert_id 0..255 */
+    int16_t  margin_q8_8;/* clamp(round(best_margin * 256.0f), -32768, 32767) */
+} q4_d05_cand_t;
+
+typedef struct q4_d05_mailbox_s {
+    /* Cacheline 0 (@0..127): DSP -> Host (uncached RPCMEM, release-store pf_seq / actual_seq) */
+    uint64_t      pf_seq;                     /* @0   */
+    uint64_t      actual_seq;                 /* @8   */
+    uint32_t      target_layer;               /* @16  (1..39 = L+1 for pf_seq) */
+    uint32_t      batch_k;                    /* @20  (1..8 for pf_seq) */
+    uint32_t      flags;                      /* @24  (Q4_D05_FLAG_*) */
+    uint32_t      n_cands;                    /* @28  (0..12) */
+    uint32_t      actual_layer;               /* @32  (0..39 for actual_seq) */
+    uint32_t      actual_batch_k;             /* @36  (1..8 for actual_seq) */
+    q4_d05_cand_t cands[Q4_D05_POOL_P];       /* @40..87 (48 B) */
+    uint32_t      dsp_auto_skips;             /* @88  */
+    uint32_t      dsp_short_circuits;         /* @92  */
+    uint8_t       pad0[32];                   /* @96..127 */
+
+    /* Cacheline 1 (@128..255): Host -> DSP feedback (separate cacheline, DSP NEVER blocks!) */
+    uint64_t      pf_ack_seq;                 /* @128 */
+    uint64_t      actual_ack_seq;             /* @136 */
+    uint64_t      host_ring_full_mask;        /* @144 (bit target_layer in 1..39 set iff count >= 16) */
+    uint8_t       pad1[104];                  /* @152..255 */
+
+    /* Uncached Ring-Feed Payload (@256..49151) */
+    uint16_t      early_logits_f16[Q4_D05_MAX_K][256];  /* @256..4351   (4,096 B) */
+    uint16_t      x_norm_f16[Q4_D05_MAX_K][2048];       /* @4352..37119 (32,768 B) */
+    uint16_t      actual_logits_f16[Q4_D05_MAX_K][256]; /* @37120..41215 (4,096 B) */
+    uint8_t       pad_tail[Q4_D05_MB_SIZE - 41216u];    /* @41216..49151 (7,936 B) */
+} q4_d05_mailbox_t;
+
+_Static_assert(sizeof(q4_d05_cand_t) == 4u, "q4_d05_cand_t must be 4 bytes");
+_Static_assert(sizeof(q4_d05_mailbox_t) == Q4_D05_MB_SIZE, "q4_d05_mailbox_t must be 48 KiB");
+#endif
+
+#define Q4_D05_MAX_CANDS                 12u
+#define Q4_D05_STAGING_SLOTS             6u
+#define Q4_D05_STAGING_MAX_STRIDE        (1600u * 1024u) /* 1,600 KiB covers max t4 (1,570 KiB) -> 9.375 MiB */
+#define Q4_D05_ERR_RING_LEN              16u
+#define Q4_D05_NUM_FEATS                 17u
+#define Q4_D05_MLP_HID                   16u
+#define Q4_D05_SHORT_CIRCUIT_MARGIN      (-2.5f)
+
+typedef enum q4_prefetch_d05_mode {
+    Q4_D05_OFF  = 0,
+    Q4_D05_ON   = 1,
+    Q4_D05_AUTO = 2
+} q4_prefetch_d05_mode_t;
+
+typedef struct q4_d05_hdr_ext_s {
+    uint32_t magic;      /* @0  (chdr @72): Q4_D05_MB_MAGIC */
+    uint32_t version;    /* @4  (chdr @76): Q4_D05_MB_VERSION */
+    uint64_t d05_mb_off; /* @8  (chdr @80): 4096-aligned offset from (uint8_t*)chdr */
+} q4_d05_hdr_ext_t;
+
+_Static_assert(sizeof(q4_d05_hdr_ext_t) == 16u, "q4_d05_hdr_ext_t must be 16 bytes");
+
+typedef struct q4_d05_stats_s {
+    uint64_t triggers;
+    uint64_t auto_skips;
+    uint64_t short_circuits;
+    uint64_t enqueued;
+    uint64_t hits_ready;
+    uint64_t hits_inflight;
+    uint64_t reclaimed;
+    uint64_t cancelled;
+    uint64_t expired;
+    uint64_t ring_updates;
+    uint64_t o1_swaps;
+    uint64_t copy_promotes;
+    uint64_t seqlock_skips;
+} q4_d05_stats_t;
+
+typedef struct q4_d05_predictor q4_d05_predictor_t;
+
+q4_prefetch_d05_mode_t q4_parse_prefetch_d05_mode(const char *s, q4_prefetch_d05_mode_t def_val);
+const char            *q4_prefetch_d05_mode_name(q4_prefetch_d05_mode_t m);
+
+q4_d05_predictor_t *q4_d05_predictor_create(uint32_t num_layers);
+void                q4_d05_predictor_destroy(q4_d05_predictor_t *pred);
+void                q4_d05_predictor_reset(q4_d05_predictor_t *pred);
+uint64_t            q4_d05_predictor_ring_full_mask(const q4_d05_predictor_t *pred);
+float               q4_d05_mlp_score(const float feats[Q4_D05_NUM_FEATS],
+                                     uint32_t batch_k,
+                                     float *out_thr);
+/* Extract exact 17 features for up to P=12 uncached candidates (also used by unit tests!) */
+uint32_t q4_d05_predictor_extract_features(q4_d05_predictor_t *pred,
+                                           uint32_t target_layer,
+                                           uint32_t batch_k,
+                                           const uint16_t *early_logits_f16, /* [batch_k * 256] */
+                                           const uint16_t *x_norm_f16,       /* [batch_k * 2048] or NULL */
+                                           const uint8_t  *resident_mask256, /* [256] 0/1 */
+                                           uint16_t       *out_pool_eids,    /* [12] */
+                                           float          *out_feats_12x17,  /* [12 * 17] */
+                                           bool           *out_short_circuited);
+/* Full D0.5 predict pass: returns 0..min(max_out, 6) uncached expert_ids to prefetch for target_layer */
+uint32_t q4_d05_predictor_predict(q4_d05_predictor_t *pred,
+                                  uint32_t target_layer,
+                                  uint32_t batch_k,
+                                  uint32_t flags,
+                                  const q4_d05_cand_t *cands,
+                                  uint32_t n_cands,
+                                  const uint16_t *early_logits_f16,
+                                  const uint16_t *x_norm_f16,
+                                  const uint8_t  *resident_mask256,
+                                  uint16_t       *out_eids,
+                                  uint32_t        max_out,
+                                  bool           *out_short_circuited);
+/* Fast <10 ns check whether a pending prediction exists for actual_layer (skips uncached memcpy!) */
+bool     q4_d05_predictor_wants_actual(const q4_d05_predictor_t *pred, uint32_t actual_layer);
+/* Online ErrorHistoryRing update when actual router logits arrive for actual_layer (1..39) */
+bool     q4_d05_predictor_on_actual(q4_d05_predictor_t *pred,
+                                    uint32_t actual_layer,
+                                    uint32_t actual_batch_k,
+                                    const uint16_t *actual_logits_f16);
+/* Direct ring update helper (primarily for deterministic unit testing against Python ref) */
+void     q4_d05_predictor_update_direct(q4_d05_predictor_t *pred,
+                                        uint32_t target_layer,
+                                        uint32_t batch_k,
+                                        const uint16_t *x_norm_f16,
+                                        const uint16_t *actual_logits_f16,
+                                        const uint16_t *early_logits_f16);
 #define Q4_GPU_PASS_B_FRAC_DEFAULT       34u        /* #944 balanced split (34% GPU / 66% NPU -> 1:1 overlap after fused Pass B) */
 #define Q4_GPU_PASS_B_FRAC_MAX           60u        /* Hard upper bound (0..60%) */
 #define Q4_GPU_PASS_B_MIN_M_DEFAULT      16u        /* Minimum expert batch M for CoopMat FP16 GPU lane */
@@ -1002,6 +1144,26 @@ uint32_t q4_ecache_compute_flush_thresh(uint32_t n_tasks,
                                         int num_threads,
                                         bool need_sync,
                                         bool no_batch_flush);
+/* #963/#965: Engine v1.3.0 D0.5 6-slot non-evicting dma40 staging ring + 2-lane queue + atomic CAS */
+uint32_t q4_ecache_attach_d05_staging(q4_expert_cache_t *ec,
+                                      const q4_rpc_chunk_desc_t *stg_chunk);
+uint32_t q4_ecache_d05_staging_count(const q4_expert_cache_t *ec);
+void     q4_ecache_d05_get_resident_mask(q4_expert_cache_t *ec,
+                                         uint32_t layer,
+                                         uint8_t out_mask256[256]);
+uint32_t q4_ecache_d05_enqueue(q4_expert_cache_t *ec,
+                               uint32_t target_layer,
+                               const uint16_t *expert_ids,
+                               uint32_t n_ids);
+void     q4_ecache_d05_cancel_all(q4_expert_cache_t *ec);
+void     q4_ecache_d05_get_stats(const q4_expert_cache_t *ec, q4_d05_stats_t *out);
+void     q4_ecache_d05_reset_stats(q4_expert_cache_t *ec);
+void     q4_ecache_d05_bind_mailbox(q4_expert_cache_t *ec,
+                                    q4_d05_mailbox_t *d05_mb,
+                                    q4_d05_predictor_t *pred);
+/* Lock-free poll of d05_mb->pf_seq & actual_seq inside ring submit loop (<20 ns when idle).
+ * Returns true if any pf_seq or actual_seq update was processed. */
+bool     q4_ecache_d05_poll(q4_expert_cache_t *ec);
 
 /* ============================================================================
  * 4a. In-Place Oryon CPU 6T [2..7] NEON vdotq_s32 Tier-2 Engine (src/tier2_neon.c)
@@ -1638,6 +1800,8 @@ typedef struct q4_engine_config {
     uint32_t    prefix_cache_ram_slots;   /* #638: 0..4 in-RAM Q4PC LRU slots (def 0 CLI / 2 serve >=14.5GiB) */
     bool        prefix_cache_ram_slots_explicit;
     uint32_t    prefetch_experts; /* 0..4 speculative cross-layer O_DIRECT prefetch (default 0) */
+    q4_prefetch_d05_mode_t prefetch_d05; /* #965: Engine v1.3.0 D0.5 adaptive UFS prefetch (def OFF until silicon gate) */
+    bool        prefetch_d05_explicit;
     /* Stage-4 (#134): watchdog-safe layer slicing, prefill chunk & FastRPC POLL QoS */
     uint32_t    layer_slice;      /* 0 = auto (8 layers/cmd for K>=8, 5 for K>=128 v79/cold-UFS), else [1..40] */
     uint32_t    prefill_chunk;    /* 0 = auto (32), else explicit [1..128] */

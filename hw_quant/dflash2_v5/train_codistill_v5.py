@@ -182,6 +182,10 @@ class CodistillConfig:
     wise_alpha_fc: Tuple[float, ...] = DEFAULT_WISE_GRID
     wise_alpha_sel: Tuple[float, ...] = (1.0,)
     wise_mean_tiebreak: float = 0.25    # score = min(AL_b, AL_s) + 0.25 * mean(AL_b, AL_s)
+    # 1-Sweep Full-Dataset RAM Cache + Optional LPC1 Final-Hidden Dump (0 extra sweep!)
+    cache_teacher_ram: bool = False
+    dump_final_hidden: Optional[str] = None
+    dump_final_hidden_count: int = 2048
 
     def __post_init__(self) -> None:
         if self.amp_dtype not in ("bf16", "fp16", "fp32"):
@@ -610,19 +614,58 @@ class OnlineTeacherBase:
         *,
         top_k: int = 64,
         micro_bs: int = 2,
+        dump_final_hidden: Optional[Path] = None,
+        dump_final_hidden_count: int = 2048,
     ) -> OnlineTeacherBatch:
         raise NotImplementedError
+
+    def release_trunk_weights(self) -> None:
+        """Optionally free teacher layer/HxFile/Swift trunk memory while keeping embed_tokens & lm_head."""
+        pass
 
     def close(self) -> None:
         pass
 
 
+def slice_teacher_batch(batch: OnlineTeacherBatch, start: int, end: int) -> OnlineTeacherBatch:
+    """Return a zero-copy contiguous row slice `[start:end]` of an `OnlineTeacherBatch`."""
+    return OnlineTeacherBatch(
+        input_ids=batch.input_ids[start:end],
+        domains=list(batch.domains[start:end]),
+        modes=list(batch.modes[start:end]),
+        taps=batch.taps[start:end],
+        target_greedy=batch.target_greedy[start:end],
+        target_top_ids=batch.target_top_ids[start:end],
+        target_top_logits=batch.target_top_logits[start:end],
+        elapsed_sec=0.0,
+    )
+
+
+def _save_subsampled_final_hidden(
+    dump_chunks: Sequence[torch.Tensor],
+    dump_path: Path,
+    target_cnt: int,
+) -> None:
+    """Save evenly subsampled FP32 V5-A base final hidden states `[N, D]` for `measure_v5a_lmhead_cert_ceiling.py`."""
+    if not dump_chunks:
+        return
+    h_cat = torch.cat(list(dump_chunks), dim=0)
+    if h_cat.shape[0] > target_cnt:
+        sel = torch.linspace(0, h_cat.shape[0] - 1, steps=target_cnt).round().long()
+        h_cat = h_cat.index_select(0, sel)
+    h_cat = h_cat.float().contiguous()
+    dump_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"hidden": h_cat, "source": "v5a_base_final"}, str(dump_path))
+    print(f"[codistill] Dumped {tuple(h_cat.shape)} FP32 V5-A base final hidden states -> {dump_path}", flush=True)
+
+
 class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
     """
-    Production A100 80 GB Track-2 Co-Resident `V5-A` Teacher (`~28-32 GiB` VRAM, `0 GiB` tap disk).
+    Production A100 80 GB Track-2 Co-Resident `V5-A` Teacher (`~20-25 GiB` flat VRAM, `0 GiB` tap disk).
 
     For every online super-batch containing BOTH Base (`60%`) and Swift (`40%`) prompts:
-      - Streams layers `0..39` ONCE via `fitq.convert.arch.load_arch` + `HxFile` + `_apply_hx_layer`.
+      - Streams layers `0..39` ONCE via `fitq.convert.arch.load_arch` + `LayerPrefetcher` +
+        `ple_ctx` + `HxFile` + `_apply_hx_layer`, clearing `a8` memo + CUDA cache every layer.
       - Inside each layer `l`, runs the Base slice directly, swaps ONLY layer `l`'s 3 GDN or 4 QSA
         attention projections in-place via `SwiftOverlayBank` (`~5 ms`), runs the Swift slice, and
         immediately drops `layer` (`0` duplicate 35B MoE weights!).
@@ -649,8 +692,28 @@ class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
             sys.path.insert(0, repo_s)
         from fitq.convert.arch import load_arch  # type: ignore[import-not-found]
         from fitq.eval import _apply_hx_layer  # type: ignore[import-not-found]
+        try:
+            from fitq.convert.a8 import clear_a8_memo as _clear_a8_memo  # type: ignore[import-not-found]
+        except Exception:
+            _clear_a8_memo = None
+        try:
+            from fitq.convert.runner import LayerPrefetcher as _LayerPrefetcher  # type: ignore[import-not-found]
+        except Exception:
+            _LayerPrefetcher = None
+        try:
+            from fitq.convert.runner import ple_ctx as _ple_ctx  # type: ignore[import-not-found]
+        except Exception:
+            _ple_ctx = None
+        try:
+            from fitq.convert.runner import free_cuda_mem as _free_cuda_mem  # type: ignore[import-not-found]
+        except Exception:
+            _free_cuda_mem = None
 
         self._apply_hx_layer = _apply_hx_layer
+        self._clear_a8_memo = _clear_a8_memo
+        self._LayerPrefetcher = _LayerPrefetcher
+        self._ple_ctx = _ple_ctx
+        self._free_cuda_mem = _free_cuda_mem
         self.device = device
         self.lm_chunk_tokens = max(16, int(lm_chunk_tokens))
         if dtype is None:
@@ -701,6 +764,21 @@ class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
             return self.arch.run_layer(layer, l_idx, x_in, id_in, app=0)
         return self.arch.run_layer(layer, l_idx, x_in, id_in)
 
+    def _cleanup_layer_mem(self) -> None:
+        if self._clear_a8_memo is not None:
+            self._clear_a8_memo()
+        gc.collect()
+        if self.device.type == "cuda":
+            if self._free_cuda_mem is not None:
+                try:
+                    self._free_cuda_mem(self.device)
+                    return
+                except TypeError:
+                    self._free_cuda_mem()
+                    return
+            with torch.cuda.device(self.device):
+                torch.cuda.empty_cache()
+
     def embed_tokens(self, token_ids: Sequence[int], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         idx = torch.tensor(token_ids, dtype=torch.long)
         return self._emb_cpu[idx].to(device=device, dtype=dtype, non_blocking=(device.type == "cuda"))
@@ -722,7 +800,11 @@ class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
         *,
         top_k: int = 64,
         micro_bs: int = 2,
+        dump_final_hidden: Optional[Path] = None,
+        dump_final_hidden_count: int = 2048,
     ) -> OnlineTeacherBatch:
+        if self.arch is None or self.hx is None:
+            raise RuntimeError("Teacher trunk weights were already released via release_trunk_weights()")
         t0 = time.perf_counter()
         B, S = int(input_ids.shape[0]), int(input_ids.shape[1])
         base_idxs = [i for i, m in enumerate(modes) if m == "base"]
@@ -730,62 +812,124 @@ class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
         if swift_idxs and self.swift_bank is None:
             raise RuntimeError("Swift mode requested in batch but no SwiftOverlayBank was loaded")
 
+        ids_cpu = input_ids.cpu().long()
         taps_cpu = torch.empty((B, S, len(self.tap_layers) * self.hidden_dim), dtype=self.dtype, device="cpu")
         target_greedy = torch.empty((B, S), dtype=torch.long, device="cpu")
         target_top_ids = torch.empty((B, S, top_k), dtype=torch.int32, device="cpu")
         target_top_logits = torch.empty((B, S, top_k), dtype=torch.float16, device="cpu")
         h_cpu = torch.empty((B, S, self.arch.W), dtype=self.dtype, device="cpu")
 
+        n_layers = int(self.arch.n_layers)
+        use_pf = (
+            self._LayerPrefetcher is not None
+            and hasattr(self.arch, "read_layer")
+            and hasattr(self.arch, "build_layer")
+            and "raw" in inspect.signature(self.arch.build_layer).parameters
+        )
+
         with torch.no_grad():
             for i0 in range(0, B, micro_bs):
                 i1 = min(B, i0 + micro_bs)
-                h_cpu[i0:i1] = self.arch.embed(input_ids[i0:i1]).to("cpu")
+                h_cpu[i0:i1] = self.arch.embed(ids_cpu[i0:i1]).to("cpu")
 
-            for l_idx in range(self.arch.n_layers):
-                layer = self.arch.build_layer(l_idx)
-                self._apply_hx_layer(self.arch, layer, l_idx, self.hx, self.lin_names, activation=self.activation)
+            prefetcher = None
+            if use_pf and self._LayerPrefetcher is not None:
+                prefetcher = self._LayerPrefetcher(self.arch, read_threads=4, thread_prefix="codistill-teacher")
+                prefetcher.prefetch(0)
 
-                def _run_subset(idxs: List[int]) -> None:
-                    if not idxs:
-                        return
-                    hook_h = None
-                    cap_chunks: List[torch.Tensor] = []
-                    if l_idx in self.tap_map:
-                        hook_h = g4.attach_block_input_tap_hook(
-                            layer, cap_chunks, store_dtype=self.dtype, hidden_dim=self.hidden_dim
+            try:
+                for l_idx in range(n_layers):
+                    t_l0 = time.perf_counter()
+                    p_cm = (
+                        self._ple_ctx(self.arch, [l_idx], ids_cpu)
+                        if self._ple_ctx is not None
+                        else contextlib.nullcontext()
+                    )
+                    with p_cm:
+                        nxt = (l_idx + 1) if (l_idx + 1) < n_layers else None
+                        layer = prefetcher.build(l_idx, nxt) if prefetcher is not None else self.arch.build_layer(l_idx)
+                        self._apply_hx_layer(self.arch, layer, l_idx, self.hx, self.lin_names, activation=self.activation)
+
+                        def _run_subset(idxs: List[int]) -> None:
+                            if not idxs:
+                                return
+                            hook_h = None
+                            cap_chunks: List[torch.Tensor] = []
+                            is_tap = l_idx in self.tap_map
+                            slot = self.tap_map[l_idx] if is_tap else -1
+                            if is_tap:
+                                hook_h = g4.attach_block_input_tap_hook(
+                                    layer, cap_chunks, store_dtype=self.dtype, hidden_dim=self.hidden_dim
+                                )
+                            try:
+                                for j0 in range(0, len(idxs), micro_bs):
+                                    sub = idxs[j0:j0 + micro_bs]
+                                    sub_t = torch.tensor(sub, dtype=torch.long)
+                                    x_dev = h_cpu[sub_t].to(self.device, non_blocking=True)
+                                    out_dev = self._run_l(layer, l_idx, x_dev, ids_cpu[sub_t])
+                                    h_cpu[sub_t] = out_dev.to("cpu")
+                                    del x_dev, out_dev
+                                    if is_tap and cap_chunks:
+                                        mb_tap = cap_chunks[0] if len(cap_chunks) == 1 else torch.cat(cap_chunks, dim=0)
+                                        cap_chunks.clear()
+                                        for local_k, row_i in enumerate(sub):
+                                            taps_cpu[row_i, :, slot * self.hidden_dim:(slot + 1) * self.hidden_dim] = mb_tap[local_k]
+                                        del mb_tap
+                            finally:
+                                if hook_h is not None:
+                                    hook_h.remove()
+
+                        # Pass 1: V5-A Base slice (untouched fitq weights)
+                        _run_subset(base_idxs)
+                        if self._clear_a8_memo is not None:
+                            self._clear_a8_memo()
+                        # Pass 2: V5-A Swift slice (in-place 3/4 attention matrix swap, 0 MoE reload!)
+                        if swift_idxs and self.swift_bank is not None:
+                            with self.swift_bank.swap_layer_context(layer, l_idx, device=self.device, dtype=self.dtype):
+                                _run_subset(swift_idxs)
+                            if self._clear_a8_memo is not None:
+                                self._clear_a8_memo()
+
+                        del layer
+
+                    # Clear a8 memo + reclaim layer VRAM EVERY layer (prevents +2.5 GiB/layer leak!)
+                    self._cleanup_layer_mem()
+                    if l_idx == 0 or (l_idx + 1) % 4 == 0 or l_idx == n_layers - 1:
+                        vram_gib = (
+                            torch.cuda.memory_allocated(self.device) / float(1024 ** 3)
+                            if self.device.type == "cuda"
+                            else 0.0
                         )
-                    try:
-                        for j0 in range(0, len(idxs), micro_bs):
-                            sub = idxs[j0:j0 + micro_bs]
-                            sub_t = torch.tensor(sub, dtype=torch.long)
-                            x_dev = h_cpu[sub_t].to(self.device, non_blocking=True)
-                            out_dev = self._run_l(layer, l_idx, x_dev, input_ids[sub_t])
-                            h_cpu[sub_t] = out_dev.to("cpu")
-                    finally:
-                        if hook_h is not None:
-                            hook_h.remove()
-                    if l_idx in self.tap_map:
-                        slot = self.tap_map[l_idx]
-                        cat_t = torch.cat(cap_chunks, dim=0)
-                        for local_k, row_i in enumerate(idxs):
-                            taps_cpu[row_i, :, slot * self.hidden_dim:(slot + 1) * self.hidden_dim] = cat_t[local_k]
-
-                # Pass 1: V5-A Base slice (untouched fitq weights)
-                _run_subset(base_idxs)
-                # Pass 2: V5-A Swift slice (in-place 3/4 attention matrix swap, 0 MoE reload!)
-                if swift_idxs and self.swift_bank is not None:
-                    with self.swift_bank.swap_layer_context(layer, l_idx, device=self.device, dtype=self.dtype):
-                        _run_subset(swift_idxs)
-
-                del layer
-                if self.device.type == "cuda" and (l_idx % 8 == 7 or l_idx in self.tap_map):
-                    with torch.cuda.device(self.device):
-                        torch.cuda.empty_cache()
+                        print(
+                            f"  [codistill] teacher sweep layer {l_idx + 1}/{n_layers} "
+                            f"({time.perf_counter() - t_l0:.1f}s, vram={vram_gib:.1f}GiB)",
+                            flush=True,
+                        )
+            finally:
+                if prefetcher is not None:
+                    prefetcher.close()
+                if self._clear_a8_memo is not None:
+                    self._clear_a8_memo()
 
             head_w = self._lm_head_dev
             c_step = min(128, self.lm_chunk_tokens)
+            base_set = set(base_idxs)
+            want_dump = (
+                dump_final_hidden is not None
+                and len(base_idxs) > 0
+                and int(dump_final_hidden_count) > 0
+            )
+            dump_chunks: List[torch.Tensor] = []
+            target_dump_cnt = min(int(dump_final_hidden_count), len(base_idxs) * S) if want_dump else 0
+            row_tok_idx: Optional[torch.Tensor] = None
+            if want_dump:
+                per_row_cnt = max(1, math.ceil(float(target_dump_cnt) / float(len(base_idxs))))
+                row_tok_idx = torch.linspace(0, S - 1, steps=min(S, per_row_cnt)).round().long()
+
             for r_idx in range(B):
                 fin_r = self.arch.final(h_cpu[r_idx:r_idx + 1].to(self.device)).squeeze(0)
+                if want_dump and (r_idx in base_set) and row_tok_idx is not None:
+                    dump_chunks.append(fin_r.index_select(0, row_tok_idx.to(fin_r.device)).detach().float().cpu())
                 for c0 in range(0, S, c_step):
                     c1 = min(S, c0 + c_step)
                     lgs = F.linear(fin_r[c0:c1].to(head_w.dtype), head_w).float()
@@ -794,9 +938,16 @@ class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
                     target_top_ids[r_idx, c0:c1] = ti.to(torch.int32).cpu()
                     target_top_logits[r_idx, c0:c1] = tv.clamp(-65504.0, 65504.0).to(torch.float16).cpu()
                     del lgs, tv, ti
+                del fin_r
 
+            del h_cpu
+            if want_dump and dump_final_hidden is not None:
+                _save_subsampled_final_hidden(dump_chunks, Path(dump_final_hidden), target_dump_cnt)
+                del dump_chunks
+
+        self._cleanup_layer_mem()
         return OnlineTeacherBatch(
-            input_ids=input_ids.cpu().long(),
+            input_ids=ids_cpu,
             domains=list(domains),
             modes=list(modes),
             taps=taps_cpu,
@@ -806,11 +957,21 @@ class FitqOnlineCoResidentTeacher(OnlineTeacherBase):
             elapsed_sec=round(time.perf_counter() - t0, 3),
         )
 
+    def release_trunk_weights(self) -> None:
+        """Free HxFile, arch, and SwiftOverlayBank after 1-sweep RAM cache; keep _emb_cpu & _lm_head_dev!"""
+        if self.hx is not None:
+            try:
+                self.hx.close()
+            except Exception:
+                pass
+            self.hx = None
+        self.lin_names = {}
+        self.arch = None
+        self.swift_bank = None
+        self._cleanup_layer_mem()
+
     def close(self) -> None:
-        try:
-            self.hx.close()
-        except Exception:
-            pass
+        self.release_trunk_weights()
         self._lm_head_cache.clear()
         gc.collect()
         if self.device.type == "cuda":
@@ -864,6 +1025,8 @@ class ModuleOnlineCoResidentTeacher(OnlineTeacherBase):
         *,
         top_k: int = 64,
         micro_bs: int = 4,
+        dump_final_hidden: Optional[Path] = None,
+        dump_final_hidden_count: int = 2048,
     ) -> OnlineTeacherBatch:
         t0 = time.perf_counter()
         B, S = int(input_ids.shape[0]), int(input_ids.shape[1])
@@ -877,7 +1040,19 @@ class ModuleOnlineCoResidentTeacher(OnlineTeacherBase):
         base_idxs = [i for i, m in enumerate(modes) if m == "base"]
         swift_idxs = [i for i, m in enumerate(modes) if m == "swift"]
 
-        def _eval_indices(idxs: List[int]) -> None:
+        want_dump = (
+            dump_final_hidden is not None
+            and len(base_idxs) > 0
+            and int(dump_final_hidden_count) > 0
+        )
+        dump_chunks: List[torch.Tensor] = []
+        target_dump_cnt = min(int(dump_final_hidden_count), len(base_idxs) * S) if want_dump else 0
+        row_tok_idx: Optional[torch.Tensor] = None
+        if want_dump:
+            per_row_cnt = max(1, math.ceil(float(target_dump_cnt) / float(len(base_idxs))))
+            row_tok_idx = torch.linspace(0, S - 1, steps=min(S, per_row_cnt)).round().long()
+
+        def _eval_indices(idxs: List[int], *, collect_dump: bool = False) -> None:
             if not idxs:
                 return
             with torch.no_grad():
@@ -889,6 +1064,10 @@ class ModuleOnlineCoResidentTeacher(OnlineTeacherBase):
                     lgs = F.linear(fin_h.float(), self._lm_head.float())  # [mb, S, V]
                     tv, ti = torch.topk(lgs, k=k_eff, dim=-1, sorted=True)
                     for local_k, row_i in enumerate(sub):
+                        if collect_dump and row_tok_idx is not None:
+                            dump_chunks.append(
+                                fin_h[local_k].index_select(0, row_tok_idx.to(fin_h.device)).detach().float().cpu()
+                            )
                         for slot, lid in enumerate(self.tap_layers):
                             t_blk = tap_store[lid][0][local_k].to(device="cpu", dtype=self.dtype)
                             taps_cpu[row_i, :, slot * self.hidden_dim:(slot + 1) * self.hidden_dim] = t_blk
@@ -896,12 +1075,14 @@ class ModuleOnlineCoResidentTeacher(OnlineTeacherBase):
                         target_top_ids[row_i] = ti[local_k].to(torch.int32).cpu()
                         target_top_logits[row_i] = tv[local_k].clamp(-65504.0, 65504.0).to(torch.float16).cpu()
 
-        _eval_indices(base_idxs)
+        _eval_indices(base_idxs, collect_dump=want_dump)
+        if want_dump and dump_final_hidden is not None:
+            _save_subsampled_final_hidden(dump_chunks, Path(dump_final_hidden), target_dump_cnt)
         if swift_idxs:
             if self.swift_bank is None:
                 raise RuntimeError("Swift mode requested without SwiftOverlayBank")
             with self.swift_bank.swap_model_context(self.layers_seq, device=self.device, dtype=self.dtype):
-                _eval_indices(swift_idxs)
+                _eval_indices(swift_idxs, collect_dump=False)
 
         return OnlineTeacherBatch(
             input_ids=input_ids.cpu().long(),
@@ -1023,7 +1204,8 @@ def compute_selector_bigram_loss(
     ndraft = fn.shape[0]
     topk = min(model.cfg.selector_top_k, student_logits.shape[-1])
     u_val, u_idx = torch.topk(student_logits.detach().float(), k=topk, dim=-1, sorted=True)
-    hp = model.candidate_selector.hidden_projection(fn).float()  # [ndraft, R]
+    hp_w_dtype = model.candidate_selector.hidden_projection.weight.dtype
+    hp = model.candidate_selector.hidden_projection(fn.to(dtype=hp_w_dtype)).float()  # [ndraft, R]
     pred_cb = model.candidate_selector.predecessor_codebook
     succ_cb = model.candidate_selector.successor_codebook
 
@@ -1035,8 +1217,8 @@ def compute_selector_bigram_loss(
         hits = (cands == y_true).nonzero(as_tuple=False)
         if hits.numel() > 0:
             lbl = hits[0, 0]
-            vp = pred_cb[prev_tok].float() * hp[si]
-            s_rows = succ_cb[cands].float()
+            vp = pred_cb[prev_tok].to(device=fn.device, dtype=torch.float32) * hp[si]
+            s_rows = succ_cb[cands.to(device=succ_cb.device)].to(device=fn.device, dtype=torch.float32)
             sc = u_val[si] + (s_rows @ vp)
             sel_terms.append(F.cross_entropy(sc.unsqueeze(0), lbl.unsqueeze(0)) * slot_weights[si])
         prev_tok = y_true
@@ -1787,16 +1969,67 @@ def run_codistill_training(
     lm_store_dt = amp_dtype if (dev.type == "cuda" and amp_dtype in (torch.float16, torch.bfloat16)) else torch.float32
     lm_w_dev = teacher.lm_head_weight(dev, lm_store_dt)
 
-    # 1. Capture held-out dual Base & Swift validation batches once in RAM (0 GiB disk)
+    # 1. Capture teacher taps & top-K logits:
+    #    - --cache-teacher-ram: ONE 40-layer sweep over ALL val+train Base+Swift seqs into CPU RAM
+    #      (~11.8 GiB for 588 seqs), then free teacher trunk VRAM -> ~40x faster (0 sweeps in steps 1..N)!
+    #    - Streaming mode: capture val_base + val_swift once, then stream `seqs_per_sweep` train seqs/sweep.
     n_va = int(val_ids.shape[0])
-    val_base = teacher.generate_batch(
-        val_ids, val_domains, ["base"] * n_va,
-        top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
-    )
-    val_swift = teacher.generate_batch(
-        val_ids, val_domains, ["swift"] * n_va,
-        top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
-    )
+    n_tr = int(train_ids.shape[0])
+    dump_path = Path(tcfg.dump_final_hidden) if tcfg.dump_final_hidden else None
+    dump_cnt = int(tcfg.dump_final_hidden_count)
+    train_base_cache: Optional[OnlineTeacherBatch] = None
+    train_swift_cache: Optional[OnlineTeacherBatch] = None
+
+    if tcfg.cache_teacher_ram:
+        include_tr_swift = bool(tcfg.swift_ratio > 0.0)
+        parts_ids = [val_ids, val_ids, train_ids]
+        parts_doms = list(val_domains) + list(val_domains) + list(train_domains)
+        parts_modes = ["base"] * n_va + ["swift"] * n_va + ["base"] * n_tr
+        if include_tr_swift:
+            parts_ids.append(train_ids)
+            parts_doms.extend(train_domains)
+            parts_modes.extend(["swift"] * n_tr)
+        all_ids = torch.cat(parts_ids, dim=0)
+        if not quiet:
+            print(
+                f"[codistill] --cache-teacher-ram: running ONE 40-layer sweep over {all_ids.shape[0]} seqs "
+                f"(val={n_va}B+{n_va}S, train={n_tr}B+{n_tr if include_tr_swift else 0}S, micro_bs={tcfg.teacher_micro_bs}) ...",
+                flush=True,
+            )
+        all_batch = teacher.generate_batch(
+            all_ids, parts_doms, parts_modes,
+            top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
+            dump_final_hidden=dump_path, dump_final_hidden_count=dump_cnt,
+        )
+        val_base = slice_teacher_batch(all_batch, 0, n_va)
+        val_swift = slice_teacher_batch(all_batch, n_va, 2 * n_va)
+        train_base_cache = slice_teacher_batch(all_batch, 2 * n_va, 2 * n_va + n_tr)
+        if include_tr_swift:
+            train_swift_cache = slice_teacher_batch(all_batch, 2 * n_va + n_tr, 2 * n_va + 2 * n_tr)
+        # Immediately free ~20+ GiB teacher trunk / HxFile / SwiftOverlayBank memory (keeping _emb_cpu & lm_head)!
+        teacher.release_trunk_weights()
+        if not quiet:
+            ram_gib = (
+                all_batch.taps.numel() * all_batch.taps.element_size()
+                + all_batch.target_greedy.numel() * all_batch.target_greedy.element_size()
+                + all_batch.target_top_ids.numel() * all_batch.target_top_ids.element_size()
+                + all_batch.target_top_logits.numel() * all_batch.target_top_logits.element_size()
+            ) / float(1024 ** 3)
+            print(
+                f"[codistill] RAM-cached ALL {all_ids.shape[0]} seqs in {all_batch.elapsed_sec:.1f}s "
+                f"({ram_gib:.2f} GiB CPU RAM); teacher trunk VRAM freed!",
+                flush=True,
+            )
+    else:
+        val_base = teacher.generate_batch(
+            val_ids, val_domains, ["base"] * n_va,
+            top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
+            dump_final_hidden=dump_path, dump_final_hidden_count=dump_cnt,
+        )
+        val_swift = teacher.generate_batch(
+            val_ids, val_domains, ["swift"] * n_va,
+            top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
+        )
 
     # Snapshot initial weights on CPU for exact decoupled WiSE-FT sweep
     init_state_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1838,13 +2071,35 @@ def run_codistill_training(
     slot_w = compute_dpace_weights(ndraft, gamma=tcfg.dpace_gamma, device=dev)
     replay_buf = DraftOPDReplayBuffer(max_cap=tcfg.opd_replay_cap)
 
-    n_tr = int(train_ids.shape[0])
     train_order: List[int] = []
     train_cursor = 0
+    base_cache_order: List[int] = []
+    base_cache_cursor = 0
+    swift_cache_order: List[int] = []
+    swift_cache_cursor = 0
+
+    def _next_cached_row(mode_req: str) -> Tuple[OnlineTeacherBatch, int]:
+        nonlocal base_cache_order, base_cache_cursor, swift_cache_order, swift_cache_cursor
+        if mode_req == "swift" and train_swift_cache is not None:
+            if swift_cache_cursor >= len(swift_cache_order):
+                swift_cache_order = list(range(int(train_swift_cache.input_ids.shape[0])))
+                rng.shuffle(swift_cache_order)
+                swift_cache_cursor = 0
+            idx = swift_cache_order[swift_cache_cursor]
+            swift_cache_cursor += 1
+            return train_swift_cache, idx
+        assert train_base_cache is not None
+        if base_cache_cursor >= len(base_cache_order):
+            base_cache_order = list(range(int(train_base_cache.input_ids.shape[0])))
+            rng.shuffle(base_cache_order)
+            base_cache_cursor = 0
+        idx = base_cache_order[base_cache_cursor]
+        base_cache_cursor += 1
+        return train_base_cache, idx
 
     def _next_online_sweep() -> OnlineTeacherBatch:
         nonlocal train_order, train_cursor
-        want = max(2, min(tcfg.seqs_per_sweep, max(tcfg.grad_accum, 2)))
+        want = max(2, int(tcfg.seqs_per_sweep))
         idxs: List[int] = []
         for _ in range(want):
             if train_cursor >= len(train_order):
@@ -1884,30 +2139,46 @@ def run_codistill_training(
         step_swift_cnt = 0
         opd_err_rates: Dict[str, List[float]] = {"base": [], "swift": []}
 
-        # Accumulate `grad_accum` online sequences (alternating Base & Swift)
+        # Accumulate `grad_accum` sequences (alternating Base & Swift)
         micro_count = max(1, int(tcfg.grad_accum))
         replay_items = replay_buf.sample(tcfg.opd_replay_per_step, rng, swift_ratio=tcfg.swift_ratio)
         total_micro_units = micro_count + (1 if replay_items else 0)
 
-        for _ in range(micro_count):
-            if sweep_batch is None or sweep_pos >= int(sweep_batch.input_ids.shape[0]):
-                sweep_batch = _next_online_sweep()
-                sweep_pos = 0
-            row_i = sweep_pos
-            sweep_pos += 1
+        cached_step_modes: List[str] = []
+        if train_base_cache is not None:
+            n_sw_step = (
+                max(1, int(round(micro_count * float(tcfg.swift_ratio))))
+                if (tcfg.swift_ratio > 0.0 and train_swift_cache is not None)
+                else 0
+            )
+            if micro_count > 1 and tcfg.swift_ratio < 1.0:
+                n_sw_step = min(n_sw_step, micro_count - 1)
+            cached_step_modes = ["swift"] * n_sw_step + ["base"] * (micro_count - n_sw_step)
+            rng.shuffle(cached_step_modes)
 
-            mode_i = sweep_batch.modes[row_i]
-            dom_i = sweep_batch.domains[row_i]
+        for m_idx in range(micro_count):
+            if train_base_cache is not None:
+                active_batch, row_i = _next_cached_row(cached_step_modes[m_idx])
+            else:
+                if sweep_batch is None or sweep_pos >= int(sweep_batch.input_ids.shape[0]):
+                    sweep_batch = _next_online_sweep()
+                    sweep_pos = 0
+                active_batch = sweep_batch
+                row_i = sweep_pos
+                sweep_pos += 1
+
+            mode_i = active_batch.modes[row_i]
+            dom_i = active_batch.domains[row_i]
             if mode_i == "swift":
                 step_swift_cnt += 1
             else:
                 step_base_cnt += 1
 
-            inp_row = sweep_batch.input_ids[row_i]
-            tgt_gr_row = sweep_batch.target_greedy[row_i]
-            tgt_tid_row = sweep_batch.target_top_ids[row_i]
-            tgt_tlg_row = sweep_batch.target_top_logits[row_i]
-            ctx_taps_dev = sweep_batch.taps[row_i].to(device=dev, dtype=model_dtype, non_blocking=(dev.type == "cuda"))
+            inp_row = active_batch.input_ids[row_i]
+            tgt_gr_row = active_batch.target_greedy[row_i]
+            tgt_tid_row = active_batch.target_top_ids[row_i]
+            tgt_tlg_row = active_batch.target_top_logits[row_i]
+            ctx_taps_dev = active_batch.taps[row_i].to(device=dev, dtype=model_dtype, non_blocking=(dev.type == "cuda"))
             S = int(inp_row.shape[0])
 
             min_p = min(32, max(4, S // 4))
@@ -1931,7 +2202,7 @@ def run_codistill_training(
                 replay_buf.add(HardAnchorReplayItem(
                     mode=mode_i,
                     domain=dom_i,
-                    ctx_taps_win=sweep_batch.taps[row_i, w_lo:h_pos].clone(),
+                    ctx_taps_win=active_batch.taps[row_i, w_lo:h_pos].clone(),
                     local_anchor_pos=h_pos - w_lo,
                     anchor_tok=int(inp_row[h_pos].item()),
                     target_greedy=tgt_gr_row[h_pos:h_pos + ndraft].clone(),
@@ -2258,12 +2529,14 @@ def build_parser() -> argparse.ArgumentParser:
         description="Track-2 Online Co-Resident Unified Base+Swift DFlash2 Co-Distillation Trainer (A100 80 GB)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("--dry-run", action="store_true",
+                   help="Run self-contained synthetic dry-run (unit-test only, includes --cache-teacher-ram & --dump-final-hidden) and exit")
     p.add_argument("--teacher-backend", choices=("fitq",), default="fitq",
-                   help="Online teacher backend (default: fitq V5-A HxFile streaming, ~28-32 GiB VRAM, 0 GiB tap disk)")
-    p.add_argument("--fitq-repo", required=True, help="Path to fitq repo (e.g. /content/fitq-ac)")
-    p.add_argument("--model-dir", required=True, help="Base Qwen4-35B-A3B HF dir (tokenizer, arch, embed_tokens)")
-    p.add_argument("--fitq-model-dir", required=True, help="Locked Harmony V5-A fitq_model_ac directory")
-    p.add_argument("--swift-source", nargs="+", required=True,
+                   help="Online teacher backend (default: fitq V5-A HxFile streaming, ~20-25 GiB VRAM, 0 GiB tap disk)")
+    p.add_argument("--fitq-repo", default=None, help="Path to fitq repo (e.g. /content/fitq-ac)")
+    p.add_argument("--model-dir", default=None, help="Base Qwen4-35B-A3B HF dir (tokenizer, arch, embed_tokens)")
+    p.add_argument("--fitq-model-dir", default=None, help="Locked Harmony V5-A fitq_model_ac directory")
+    p.add_argument("--swift-source", nargs="+", default=None,
                    help="Swift-Qwen4 130-matrix attention source: HF safetensors dir, GGUF shard(s)/dir, or .q4sc")
     p.add_argument("--drafter-repo", default=DEFAULT_DRAFTER_REPO,
                    help="Initial DFlash2 checkpoint local dir or HF repo ID (default: OceanZ/Qwen4-35B-A3B-DFlash2)")
@@ -2271,8 +2544,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tokens-pt", default=None, help="Optional pre-tokenized .pt bundle {ids, domains}")
     p.add_argument("--max-rows", type=int, default=256)
     p.add_argument("--val-frac", type=float, default=0.15)
-    p.add_argument("--out-dir", required=True, help="Output directory for checkpoints, reports, and .q4d artifacts")
+    p.add_argument("--out-dir", default=None, help="Output directory for checkpoints, reports, and .q4d artifacts")
     # Training & Track-2 Co-Residency
+    p.add_argument("--cache-teacher-ram", action="store_true", default=False,
+                   help="Run ONE 40-layer sweep over all val+train Base+Swift seqs into CPU RAM (~12 GiB), free teacher trunk VRAM, and train 40x faster")
+    p.add_argument("--dump-final-hidden", default=None,
+                   help="Optional .pt path to save evenly subsampled FP32 V5-A base final hidden states [N, D] (0 extra sweep; Rule-1 LPC1 gate)")
+    p.add_argument("--dump-final-hidden-count", type=int, default=2048,
+                   help="Number of V5-A base final hidden vectors to dump when --dump-final-hidden is set (default: 2048)")
     p.add_argument("--steps", type=int, default=400)
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--seqs-per-sweep", type=int, default=16)
@@ -2339,7 +2618,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.dry_run:
+        import test_codistill_dryrun  # noqa: WPS433
+        return int(test_codistill_dryrun.main())
+    missing = [
+        flag for flag, val in (
+            ("--fitq-repo", args.fitq_repo),
+            ("--model-dir", args.model_dir),
+            ("--fitq-model-dir", args.fitq_model_dir),
+            ("--swift-source", args.swift_source),
+            ("--out-dir", args.out_dir),
+        )
+        if not val
+    ]
+    if missing:
+        parser.error(f"the following arguments are required (unless --dry-run is passed): {', '.join(missing)}")
     teacher_dev, drafter_dev = resolve_teacher_drafter_devices(
         device=args.device,
         teacher_device=args.teacher_device,
@@ -2399,6 +2694,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wise_alpha_bb=_parse_float_grid(args.wise_alpha_bb),
         wise_alpha_fc=_parse_float_grid(args.wise_alpha_fc),
         wise_alpha_sel=_parse_float_grid(args.wise_alpha_sel),
+        cache_teacher_ram=bool(args.cache_teacher_ram),
+        dump_final_hidden=args.dump_final_hidden,
+        dump_final_hidden_count=int(args.dump_final_hidden_count),
     )
 
     split_2gpu = (str(teacher_dev) != str(drafter_dev))

@@ -815,9 +815,218 @@ def test_9_swift_ftq1_q4sc_and_fitq_expert_source_copy() -> None:
         shutil.rmtree(td, ignore_errors=True)
 
 
+def test_10_ram_cache_1sweep_a8_memo_and_hidden_dump() -> None:
+    """Verify #994: per-layer clear_a8_memo + LayerPrefetcher + ple_ctx + 1-sweep --cache-teacher-ram + --dump-final-hidden."""
+    import contextlib
+    import types
+
+    td = Path(tempfile.mkdtemp(prefix="codistill_t10_"))
+    try:
+        # 1. Verify FitqOnlineCoResidentTeacher uses clear_a8_memo, LayerPrefetcher, ple_ctx, release_trunk_weights & dump_final_hidden
+        events: Dict[str, int] = {"clear_a8": 0, "prefetch0": 0, "builds": 0, "pf_close": 0, "ple_enter": 0, "hx_close": 0}
+
+        fake_fitq = types.ModuleType("fitq")
+        fake_conv = types.ModuleType("fitq.convert")
+        fake_a8 = types.ModuleType("fitq.convert.a8")
+        fake_runner = types.ModuleType("fitq.convert.runner")
+        fake_arch_mod = types.ModuleType("fitq.convert.arch")
+        fake_eval_mod = types.ModuleType("fitq.eval")
+        fake_fmt = types.ModuleType("fitq.format")
+        fake_rdr = types.ModuleType("fitq.format.reader")
+
+        def _mock_clear_a8() -> None:
+            events["clear_a8"] += 1
+
+        class _MockPrefetcher:
+            def __init__(self, arch, read_threads=4, thread_prefix=""):
+                self.arch = arch
+            def prefetch(self, l_idx: int) -> None:
+                if l_idx == 0:
+                    events["prefetch0"] += 1
+            def build(self, l_idx: int, nxt=None):
+                events["builds"] += 1
+                return self.arch.build_layer(l_idx, raw=None)
+            def close(self) -> None:
+                events["pf_close"] += 1
+
+        @contextlib.contextmanager
+        def _mock_ple_ctx(_arch, _layers, *_ids):
+            events["ple_enter"] += 1
+            yield
+
+        class _MockLayer(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.linear_attn = _MockGDNBlock(d)
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + 0.1 * self.linear_attn(x)
+
+        class _MockFitqArch:
+            def __init__(self) -> None:
+                self.expert_source = "copy"
+                self.n_layers = 4
+                self.W = 16
+            def embed(self, ids: torch.Tensor) -> torch.Tensor:
+                return torch.randn(ids.shape[0], ids.shape[1], 16)
+            def read_layer(self, l_idx: int):
+                return None
+            def build_layer(self, l_idx: int, raw=None):
+                return _MockLayer(16)
+            def run_layer(self, layer: nn.Module, l_idx: int, x_in: torch.Tensor, id_in: torch.Tensor) -> torch.Tensor:
+                return layer(x_in)
+            def final(self, h: torch.Tensor) -> torch.Tensor:
+                return h
+
+        class _MockHx2:
+            def __init__(self, path, device="cpu") -> None:
+                self.device = device
+            def linear_names(self):
+                return {}
+            def close(self) -> None:
+                events["hx_close"] += 1
+
+        fake_a8.clear_a8_memo = _mock_clear_a8  # type: ignore[attr-defined]
+        fake_runner.LayerPrefetcher = _MockPrefetcher  # type: ignore[attr-defined]
+        fake_runner.ple_ctx = _mock_ple_ctx  # type: ignore[attr-defined]
+        fake_runner.free_cuda_mem = lambda *_a, **_k: None  # type: ignore[attr-defined]
+        fake_arch_mod.load_arch = lambda *_a, **_k: _MockFitqArch()  # type: ignore[attr-defined]
+        fake_eval_mod._apply_hx_layer = lambda *_a, **_k: None  # type: ignore[attr-defined]
+        fake_rdr.HxFile = _MockHx2  # type: ignore[attr-defined]
+
+        mod_keys = (
+            "fitq", "fitq.convert", "fitq.convert.a8", "fitq.convert.runner",
+            "fitq.convert.arch", "fitq.eval", "fitq.format", "fitq.format.reader",
+        )
+        saved_mods = {k: sys.modules.get(k) for k in mod_keys}
+        orig_load_emb = g4.load_target_embed_and_lm_head
+        try:
+            sys.modules["fitq"] = fake_fitq
+            sys.modules["fitq.convert"] = fake_conv
+            sys.modules["fitq.convert.a8"] = fake_a8
+            sys.modules["fitq.convert.runner"] = fake_runner
+            sys.modules["fitq.convert.arch"] = fake_arch_mod
+            sys.modules["fitq.eval"] = fake_eval_mod
+            sys.modules["fitq.format"] = fake_fmt
+            sys.modules["fitq.format.reader"] = fake_rdr
+            g4.load_target_embed_and_lm_head = lambda *_a, **_k: (torch.randn(64, 16), torch.randn(64, 16))
+
+            t_fitq = tc.FitqOnlineCoResidentTeacher(
+                fitq_repo_dir=td, model_dir=td, fitq_model_dir=td,
+                swift_bank=None, device=torch.device("cpu"), dtype=torch.float32,
+                hx_device=torch.device("cpu"), tap_layers=(1, 2), hidden_dim=16,
+            )
+            dump_fitq_pt = td / "fitq_base_hidden.pt"
+            batch_f = t_fitq.generate_batch(
+                torch.randint(0, 60, (4, 8)), ["code"] * 4, ["base"] * 4,
+                top_k=8, micro_bs=2, dump_final_hidden=dump_fitq_pt, dump_final_hidden_count=12,
+            )
+            assert batch_f.taps.shape == (4, 8, 32)
+            assert events["prefetch0"] == 1 and events["builds"] == 4 and events["pf_close"] == 1
+            assert events["ple_enter"] == 4 and events["clear_a8"] >= 8
+            d_obj = torch.load(str(dump_fitq_pt), map_location="cpu", weights_only=False)
+            assert d_obj["source"] == "v5a_base_final" and tuple(d_obj["hidden"].shape) == (12, 16)
+            assert d_obj["hidden"].dtype == torch.float32 and torch.isfinite(d_obj["hidden"]).all()
+            t_fitq.release_trunk_weights()
+            assert events["hx_close"] == 1 and t_fitq.hx is None and t_fitq.arch is None
+            # embed_tokens & lm_head_weight MUST remain usable after release_trunk_weights!
+            assert tuple(t_fitq.embed_tokens([1, 2], torch.device("cpu"), torch.float32).shape) == (2, 16)
+            assert tuple(t_fitq.lm_head_weight(torch.device("cpu"), torch.float32).shape) == (64, 16)
+            t_fitq.close()
+        finally:
+            g4.load_target_embed_and_lm_head = orig_load_emb
+            for k, old_v in saved_mods.items():
+                if old_v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old_v
+
+        # 2. End-to-end --cache-teacher-ram (EXACTLY 1 sweep!) + --dump-final-hidden + 2D WiSE-FT + Q4D export
+        torch.manual_seed(1010)
+        # Valid Hexagon TILE32 alignment dims (N%32==0, K%512==0, selector_rank%256==0)
+        d_cfg = g4.DFlash2Config(
+            hidden_size=512, intermediate_size=512, num_hidden_layers=5,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=128,
+            vocab_size=512, mask_token_id=511, block_size=8, sliding_window=64,
+            conv_group_size=16, selector_rank=256, selector_top_k=16, num_taps=5,
+        )
+        drafter = g4.DFlash2DraftNet(d_cfg)
+        with torch.no_grad():
+            for p in drafter.parameters():
+                if p.ndim >= 2:
+                    p.normal_(0.0, 0.03)
+                else:
+                    p.fill_(1.0)
+        t_net = _MockHybridTeacherNet(vocab=512, d=512, n_layers=8)
+        s_bank = _build_mock_swift_bank(t_net)
+
+        class _CountingTeacher(tc.ModuleOnlineCoResidentTeacher):
+            def __init__(self, *a, **k) -> None:
+                super().__init__(*a, **k)
+                self.gen_calls = 0
+                self.release_calls = 0
+            def generate_batch(self, *a, **k) -> tc.OnlineTeacherBatch:
+                self.gen_calls += 1
+                return super().generate_batch(*a, **k)
+            def release_trunk_weights(self) -> None:
+                self.release_calls += 1
+
+        c_teacher = _CountingTeacher(
+            t_net,
+            embed_weight=t_net.embed.weight.detach(),
+            lm_head_weight=t_net.lm_head.weight.detach(),
+            layers_attr=t_net.layers,
+            forward_fn=t_net.run_with_taps,
+            swift_bank=s_bank,
+            tap_layers=(1, 2, 3, 4, 5),
+            hidden_dim=512,
+            device=torch.device("cpu"),
+        )
+        dump_pt = td / "v5a_base_final_hidden.pt"
+        tr_ids = torch.randint(0, 500, (6, 20), dtype=torch.long)
+        va_ids = torch.randint(0, 500, (4, 20), dtype=torch.long)
+        tcfg = tc.CodistillConfig(
+            steps=2, grad_accum=2, seqs_per_sweep=4, swift_ratio=0.5,
+            seq_len=20, teacher_micro_bs=4, teacher_top_k=16, ndraft_train=3,
+            anchors_per_seq=2, anchor_stride=4, val_anchors_per_seq=2, val_anchor_stride=6,
+            opd_replay_per_step=1, opd_replay_cap=8, amp_dtype="fp32", bf16=False,
+            eval_every=2, save_every=0,
+            wise_alpha_bb=(0.0, 1.0), wise_alpha_fc=(0.0, 1.0), wise_alpha_sel=(1.0,),
+            cache_teacher_ram=True, dump_final_hidden=str(dump_pt), dump_final_hidden_count=32,
+        )
+        summary, val_b, val_s, _ = tc.run_codistill_training(
+            model=drafter, teacher=c_teacher,
+            train_ids=tr_ids, train_domains=["code", "math", "reasoning", "chat", "agentic", "code"],
+            val_ids=va_ids, val_domains=["code", "math", "chat", "agentic"],
+            tcfg=tcfg, out_dir=td / "out", quiet=True,
+        )
+        assert c_teacher.gen_calls == 1, f"Expected EXACTLY 1 teacher sweep in --cache-teacher-ram, got {c_teacher.gen_calls}"
+        assert c_teacher.release_calls == 1, f"Expected release_trunk_weights() called once, got {c_teacher.release_calls}"
+        assert len(summary["train_history"]) == 2
+        h_obj = torch.load(str(dump_pt), map_location="cpu", weights_only=False)
+        assert h_obj["source"] == "v5a_base_final" and tuple(h_obj["hidden"].shape) == (32, 512)
+        assert h_obj["hidden"].dtype == torch.float32 and torch.isfinite(h_obj["hidden"]).all()
+
+        q4d_out = td / "ram_cache_w4q8.q4d"
+        exp = tc.export_codistilled_q4d(
+            drafter, out_w4q8_path=q4d_out, out_w3_gate_path=None,
+            val_base=val_b, val_swift=val_s,
+            embed_fn=lambda toks: c_teacher.embed_tokens(toks, torch.device("cpu"), torch.float32),
+            lm_head_w=c_teacher.lm_head_weight(torch.device("cpu"), torch.float32),
+            device=torch.device("cpu"), verify_readback=True,
+        )
+        assert q4d_out.is_file() and exp["w4q8"]["readback"]["status"] == "PASS"
+        assert exp["w4q8"]["readback"]["tensors_verified"] == 81
+        print(
+            f"  [PASS] Test 10: #994 Fitq clear_a8_memo ({events['clear_a8']}x) + LayerPrefetcher + ple_ctx "
+            f"+ 1-sweep --cache-teacher-ram (gen_calls=1, release=1) + --dump-final-hidden (32x512 FP32) + Q4D export OK!"
+        )
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main() -> int:
     t0 = time.perf_counter()
-    print("[DRY-RUN] Running hw_quant/dflash2_v5/test_codistill_dryrun.py (9 suites) ...", flush=True)
+    print("[DRY-RUN] Running hw_quant/dflash2_v5/test_codistill_dryrun.py (10 suites) ...", flush=True)
     test_1_dpace_and_adaflash()
     test_2_swift_vhead_and_inplace_swap()
     test_3_grad_checkpoint_parity()
@@ -827,7 +1036,8 @@ def main() -> int:
     test_7_chunked_lm_backward_parity()
     test_8_dual_v100_fp16_gradscaler_and_split_devices()
     test_9_swift_ftq1_q4sc_and_fitq_expert_source_copy()
-    print(f"[PASS] ALL 9 DRY-RUN SUITES PASSED in {time.perf_counter() - t0:.2f}s!", flush=True)
+    test_10_ram_cache_1sweep_a8_memo_and_hidden_dump()
+    print(f"[PASS] ALL 10 DRY-RUN SUITES PASSED in {time.perf_counter() - t0:.2f}s!", flush=True)
     return 0
 
 

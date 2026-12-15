@@ -3138,6 +3138,39 @@ int q4_deltanet_hmx_pp_bench(q4_dsp_session_t *sess, uint32_t batch_k,
     free(s0); free(s1); free(hn); free(o0); free(o1); free(gl); free(ge); free(bv);
     return rc;
 }
+/* #1037: 8T parallel HVX NT-source copy/de-interleave for OP=16(DENSE_BATCHED) (kills 7.2 GB 1T memcpy!). */
+typedef struct {
+    const float *pre_qkv;
+    const float *pre_aux;
+    float       *qkv;
+    float       *z;
+    float       *ba;
+    uint32_t     batch_k;
+    int          use_hvx_nt;
+} dn_dense_copy_job_t;
+
+static void dn_dense_copy_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const dn_dense_copy_job_t *j = (const dn_dense_copy_job_t *)arg;
+    for (uint32_t t = wid; t < j->batch_k; t += nw) {
+        const float *sq = j->pre_qkv + (size_t)t * 8192u;
+        const float *sa = j->pre_aux + (size_t)t * 4160u;
+        float       *dq = j->qkv     + (size_t)t * 8192u;
+        float       *dz = j->z       + (size_t)t * 4096u;
+        float       *db = j->ba      + (size_t)t * 64u;
+#ifdef __hexagon__
+        if (j->use_hvx_nt) {
+            q4_hvx_memcpy_128b_nt_src_v81(dq, sq,         256u);
+            q4_hvx_memcpy_128b_nt_src_v81(dz, sa,         128u);
+            q4_hvx_memcpy_128b_nt_src_v81(db, sa + 4096u,   2u);
+            continue;
+        }
+#endif
+        memcpy(dq, sq,         8192u * sizeof(float));
+        memcpy(dz, sa,         4096u * sizeof(float));
+        memcpy(db, sa + 4096u,   64u * sizeof(float));
+    }
+}
+
 /* =========================================================================
  * Gated DeltaNet Layer Forward
  * ========================================================================= */
@@ -3237,13 +3270,22 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     int s_wave0_primed = 0;
 
     if (pre_qkv) {
-        /* Copy pre_qkv [K, 8192] & de-interleave pre_aux_4160 [K, 4160] (z[4096] + ba[64]).
-         * After this loop, pre_qkv & pre_aux_4160 are never read again! */
-        memcpy(qkv, pre_qkv, (size_t)batch_k * 8192u * sizeof(float));
-        for (uint32_t t = 0u; t < batch_k; ++t) {
-            const float *at = pre_aux_4160 + (size_t)t * 4160u;
-            memcpy(z      + (size_t)t * 4096u, at,         4096u * sizeof(float));
-            memcpy(ba_buf + (size_t)t * 64u,   at + 4096u,   64u * sizeof(float));
+        /* Copy pre_qkv [K, 8192] & de-interleave pre_aux_4160 [K, 4160] (z[4096] + ba[64])
+         * in parallel across 8T HVX NT-read workers (aliasing-safe even when o_gated_out aliases pre_qkv!). */
+        dn_dense_copy_job_t cj;
+        cj.pre_qkv    = pre_qkv;
+        cj.pre_aux    = pre_aux_4160;
+        cj.qkv        = qkv;
+        cj.z          = z;
+        cj.ba         = ba_buf;
+        cj.batch_k    = batch_k;
+        cj.use_hvx_nt = (!use_ref &&
+                         (((uintptr_t)qkv | (uintptr_t)pre_qkv | (uintptr_t)z |
+                           (uintptr_t)pre_aux_4160 | (uintptr_t)ba_buf) & 127u) == 0u) ? 1 : 0;
+        if (batch_k > 1u && q4_session_n_workers(ctx->sess) > 1u) {
+            q4_pool_dispatch(ctx->sess, dn_dense_copy_worker, &cj);
+        } else {
+            dn_dense_copy_worker(&cj, 0u, 1u);
         }
     } else if (w_beta->data && w_alp->data) {
 #ifdef __hexagon__

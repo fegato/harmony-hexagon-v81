@@ -686,6 +686,75 @@ typedef struct q4_vtcm_preload_s {
     uint8_t     pad[3];
 } q4_vtcm_preload_t;
 
+/* v1.3.0 Track A (#964 / #963): Harmony D0.5 Adaptive UFS 4.1 MoE Prefetch ABI
+ * (Byte-locked with host-runtime #966 / #967; 0 edits to include/). */
+#ifndef Q4_DSP_CAP_PREFETCH_D05
+#define Q4_DSP_CAP_PREFETCH_D05      (1u << 15)
+#endif
+#ifndef Q4_STEP_FLAG_PREFETCH_D05
+#define Q4_STEP_FLAG_PREFETCH_D05    (1u << 27)
+#endif
+#ifndef Q4_D05_MB_MAGIC
+#define Q4_D05_MB_MAGIC              0x35304434u /* "4D05" */
+#define Q4_D05_MB_VERSION            1u
+#define Q4_D05_MB_SIZE               49152u      /* 48 KiB @ 4096B-aligned tail of EXP_SLOT_TABLE */
+#define Q4_D05_POOL_P                12u         /* Top P=12 uncached candidates */
+#define Q4_D05_MAX_K                 8u          /* Decode / DFlash2 verify max K=8 */
+#define Q4_D05_FLAG_SHORT_CIRCUITED  (1u << 0)
+#define Q4_D05_FLAG_HAS_ACTUAL_PREV  (1u << 1)
+#define Q4_D05_FLAG_AUTO_SKIP_PAUSED (1u << 2)
+typedef struct q4_d05_cand_s {
+    uint16_t eid;          /* Expert ID in [0..255] */
+    int16_t  margin_q8_8;  /* clamp(round(best_margin * 256.0f), -32768, 32767) */
+} q4_d05_cand_t;
+typedef struct q4_d05_mailbox_s {
+    /* CL0 (@0..127): DSP -> Host trigger & real-router feed */
+    uint64_t      pf_seq;                  /* @0   monotonic release-store on D0.5 lookahead */
+    uint64_t      actual_seq;              /* @8   monotonic release-store on real router */
+    uint32_t      target_layer;            /* @16  [1..39] layer predicted by early_logits */
+    uint32_t      batch_k;                 /* @20  [1..8] rows in early_logits & x_norm */
+    uint32_t      flags;                   /* @24  Q4_D05_FLAG_* */
+    uint32_t      n_cands;                 /* @28  [0..12] valid entries in cands[] */
+    uint32_t      actual_layer;            /* @32  [0..39] layer for actual_logits_f16 */
+    uint32_t      actual_batch_k;          /* @36  [1..8] rows in actual_logits_f16 */
+    q4_d05_cand_t cands[Q4_D05_POOL_P];    /* @40..87  top-12 uncached sorted by best_margin desc */
+    uint32_t      dsp_auto_skips;          /* @88  telemetry counter */
+    uint32_t      dsp_short_circuits;      /* @92  telemetry counter */
+    uint8_t       pad0[32];                /* @96..127 */
+    /* CL1 (@128..255): Host -> DSP feedback (DSP NEVER blocks on CL1!) */
+    uint64_t      pf_ack_seq;              /* @128 telemetry only */
+    uint64_t      actual_ack_seq;          /* @136 telemetry only */
+    uint64_t      host_ring_full_mask;     /* @144 bit target_layer(1..39) == 1 iff ring[l-1].n>=16 */
+    uint8_t       pad1[104];               /* @152..255 */
+    /* Uncached payload (@256..49151) */
+    uint16_t      early_logits_f16[8][256];  /* @256   (4,096 B) */
+    uint16_t      x_norm_f16[8][2048];       /* @4352  (32,768 B; omitted on SHORT_CIRCUITED) */
+    uint16_t      actual_logits_f16[8][256]; /* @37120 (4,096 B) */
+    uint8_t       pad_tail[49152u - 41216u]; /* @41216..49151 (7,936 B) */
+} q4_d05_mailbox_t;
+_Static_assert(sizeof(q4_d05_cand_t) == 4, "q4_d05_cand_t must be 4 bytes");
+_Static_assert(sizeof(q4_d05_mailbox_t) == Q4_D05_MB_SIZE, "q4_d05_mailbox_t must be 49152 bytes");
+_Static_assert(offsetof(q4_d05_mailbox_t, cands) == 40, "cands offset");
+_Static_assert(offsetof(q4_d05_mailbox_t, dsp_auto_skips) == 88, "dsp_auto_skips offset");
+_Static_assert(offsetof(q4_d05_mailbox_t, pf_ack_seq) == 128, "CL1 offset");
+_Static_assert(offsetof(q4_d05_mailbox_t, host_ring_full_mask) == 144, "host_ring_full_mask offset");
+_Static_assert(offsetof(q4_d05_mailbox_t, early_logits_f16) == 256, "early_logits_f16 offset");
+_Static_assert(offsetof(q4_d05_mailbox_t, x_norm_f16) == 4352, "x_norm_f16 offset");
+_Static_assert(offsetof(q4_d05_mailbox_t, actual_logits_f16) == 37120, "actual_logits_f16 offset");
+
+static inline q4_d05_mailbox_t *q4_exp_cache_get_d05_mb(const q4_exp_cache_hdr_t *chdr) {
+    if (!chdr || chdr->magic != 0x43584534u) return NULL;
+    uint32_t magic = 0u, version = 0u;
+    uint64_t off = 0ULL;
+    memcpy(&magic,   chdr->reserved + 0u, sizeof(magic));
+    memcpy(&version, chdr->reserved + 4u, sizeof(version));
+    memcpy(&off,     chdr->reserved + 8u, sizeof(off));
+    if (magic != Q4_D05_MB_MAGIC || version != Q4_D05_MB_VERSION) return NULL;
+    if (off < sizeof(q4_exp_cache_hdr_t) || (off & 4095ULL) != 0ULL) return NULL;
+    return (q4_d05_mailbox_t *)((uint8_t *)(uintptr_t)chdr + off);
+}
+#endif
+
 /* Complete model runtime context bound during Q4_OP_INIT (shared by DSP & host-ref). */
 typedef struct q4_engine_ctx_s {
     q4_dsp_session_t       *sess;
@@ -855,6 +924,16 @@ typedef struct q4_engine_ctx_s {
     /* Wave-11B (BS-S2): Lazy live-silicon QSA HMX FlashAttention gate: 0=untested, 1=ok, -1=hvx */
     int                     hmx_qsa_verified;
 #endif
+    /* v1.3.0 Track A (#964 / #963): D0.5 Adaptive UFS 4.1 MoE Prefetch state */
+    float                   d05_ema;
+    uint8_t                 d05_active;
+    uint8_t                 d05_pending_early[Q4_MAX_LAYERS_TOTAL];
+    uint64_t                d05_pf_seq;
+    uint64_t                d05_actual_seq;
+    uint32_t                d05_auto_skips;
+    uint32_t                d05_short_circuits;
+    const void             *d05_cached_chdr;
+    q4_d05_mailbox_t       *d05_cached_mb;
     int                     ready;
 } q4_engine_ctx_t;
 
@@ -909,6 +988,13 @@ int  q4_engine_two_pass_pass_b(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl
 int  q4_engine_two_pass_epilogue(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_two_pass_dense_pre(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_two_pass_dense_post(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+/* v1.3.0 Track A (#964): D0.5 Adaptive UFS 4.1 MoE Prefetch hooks (moe_fused.c -> q4_engine.c) */
+void q4_d05_on_real_router(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                           const float *r_logits, uint32_t batch_k,
+                           uint32_t n_exp, uint32_t step_flags);
+void q4_d05_on_layer_misses(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                            uint32_t batch_k, uint32_t n_misses,
+                            uint32_t step_flags);
 int  q4_engine_commit_state(q4_engine_ctx_t *ctx, uint32_t n_keep);
 int  q4_engine_commit_state_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path);
 int  q4_tree_validate_win_path(const q4_engine_ctx_t *ctx, uint32_t n_keep,
@@ -1030,6 +1116,27 @@ int  q4_linear_hc_up_mix4_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t
                                     const float *hn_buf, int hn_is_t32,
                                     int *up_in_vtcm_io,
                                     uint32_t batch_k, uint32_t step_flags, float *mixed_out);
+/* #1037: Wave-13C True Weight-Stationary mHC (1x uDMA + 1x unpack across s_tok <= 2048,
+ * 4 MiB TLB page-safe VTCM planner, optional fused prev_bo/prev_hp writeback into R!). */
+typedef struct {
+    size_t off_wgt;    /* 1,024 KiB HMX weight bank (4 MiB page-safe + 8 KiB guard) */
+    size_t off_act[2]; /* 2 x 512 KiB HMX act banks (4 MiB page-safe + 8 KiB guard) */
+    size_t off_out[2]; /* 2 x 256 KiB HMX out banks (4 MiB page-safe + 8 KiB guard) */
+    size_t off_tmp_w;  /* 512 KiB HVX-only unpack scratch */
+    size_t off_wraw;   /* 2,176 KiB uDMA+HVX raw weight buffer */
+    size_t hmx_end;
+    size_t total_bytes;
+    int    valid;
+} q4_hc_ws_vtcm_layout_t;
+int  q4_hc_ws_plan_vtcm(q4_hc_ws_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes);
+int  q4_hc_read_ws_q8_hmx(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
+                          const float *prev_bo, const float *prev_hp,
+                          const q4_tensor_view_t *w_norm,
+                          const q4_tensor_view_t *w_down,
+                          const q4_tensor_view_t *w_inj,
+                          const q4_tensor_view_t *w_up,
+                          float eps, int plus_one, uint32_t step_flags,
+                          float *mixed_out, float *hp_out);
 void q4_linear_vtcm_t32_prequant(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                                  const uint8_t *vtcm_base, uint32_t row_count,
                                  const int8_t *xq, const float *xd, const int32_t *xsum,
@@ -1078,6 +1185,7 @@ void q4_linear_pair_shared_x(q4_engine_ctx_t *ctx,
 #ifndef Q4_DSP_CAP_TWO_PASS_GPU_FUSE
 #define Q4_DSP_CAP_TWO_PASS_GPU_FUSE (1u << 12)
 #endif
+/* v1.3.0 Track A (#964 / #963): Harmony D0.5 Adaptive UFS 4.1 MoE Prefetch */
 #ifndef Q4_TWO_PASS_MAX_STOK
 #define Q4_TWO_PASS_MAX_STOK        2048u
 #endif
@@ -1542,6 +1650,8 @@ void     q4_hvx_q8_0_prep_rowpair_v81(const uint8_t *rp_e, const uint8_t *rp_o,
                                       void *tmp_512b_128b);
 void     q4_hvx_copy_vecs_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
 int      q4_hmx_i8_selftest_vtcm(q4_vtcm_arena_t *vtcm, float *max_err_out, uint32_t *fmask_out);
+int      q4_hmx_i8_selftest_sess(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
+                                 float *max_err_out, uint32_t *fmask_out);
 
 /* asm/hvx_elem_v81.S */
 float    q4_hvx_sum_sq_f32_v81(const float *x, uint32_t n_elems);
@@ -1728,6 +1838,8 @@ void     q4_hvx_scale_dot_g64_k2048_4rows_nb_v81(const int32_t *dots_4xng_128b,
 void     q4_hvx_hc_mix4_contig32_batch_f32_v81(float *dst_t0, const float *hn_contig_t0,
                                                const float *u_t0, uint32_t n_tok);
 void     q4_hvx_memcpy_128b_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
+void     q4_hvx_memcpy_128b_nt_dst_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
+void     q4_hvx_memcpy_128b_nt_src_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
 void     q4_hmx_pack_row_32xK_hf_pairs_v81(const uint16_t *src_rp0, void *dst_rp0,
                                            uint32_t k_dim, uint32_t n_row_pairs);
 /* Arm 23b (#468): Pure-HVX zero-scalar-VTCM scaled FP16 packers & epilogue for BF16/P12 HMX. */
@@ -1787,6 +1899,9 @@ void     q4_hmx_build_fitq_bias_w8a16_v81(uint32_t *bias_256b, const int32_t *su
                                           float *sc_dc_64, const float *params_2);
 void     q4_hmx_epi_fitq_w8a16_tile_v81(const uint16_t *out_u16_2k, const float *sc_eff_32,
                                         const float *dc_eff_32, const q4_fitq_epi_args_t *args);
+void     q4_hmx_epi_fitq_w8a16_rowpair_v81(const uint16_t *out_rp_tr0, const float *sc_dc_band,
+                                           const float *sx_pair, const float *dc_pair,
+                                           float *dst_swz_2);
 void     q4_hvx_deswizzle_512_f32_v81(const float *src_swz_512, float *dst_512);
 #else
 /* Host-ref verification hook exercising the exact 8T/6T/1T BS-S2 HMX FlashAttention pipeline. */
@@ -1799,6 +1914,26 @@ int      q4_qsa_bs_s2_host_verify(q4_engine_ctx_t *ctx, uint32_t slot,
                                   uint32_t n_sparse_cells,
                                   float *gated_all_out);
 #endif /* __hexagon__ */
+
+/* SM8850 4 MiB VTCM TLB page-safe layout planner for FITQ W8A16 Deep-HMX
+ * (shared by dense chunked, dense weight-stationary slab, and MoE FITQ HMX). */
+typedef struct {
+    size_t off_act[4];  /* [n_act_slots] 4 KiB-aligned, >=8 KiB tail guard before 4 MiB page end */
+    size_t off_wgt[2];  /* [2] 4 KiB-aligned, each strictly within one 4 MiB page */
+    size_t off_out[2];  /* [2] 2 KiB-aligned, >=8 KiB tail guard before 4 MiB page end */
+    size_t off_bias[2]; /* [2] 2 KiB-aligned, >=8 KiB tail guard before 4 MiB page end */
+    size_t off_vbuf[2]; /* [2] 128B-aligned raw uDMA ping-pong (valid iff use_udma != 0) */
+    size_t hmx_end;     /* end offset of HMX buffers */
+    size_t total_bytes; /* end offset of all placed buffers */
+    int    use_udma;    /* 1 if vbuf[0..1] fit inside budget_bytes */
+    int    valid;       /* 1 if all HMX buffers fit with 0 4 MiB page crossings */
+} q4_fitq_hmx_vtcm_layout_t;
+
+int      q4_fitq_hmx_plan_vtcm(q4_fitq_hmx_vtcm_layout_t *L,
+                               uintptr_t base_va, size_t budget_bytes,
+                               uint32_t k_cols, uint32_t n_act_slots,
+                               uint32_t act_slot_bytes, uint32_t out_slot_bytes,
+                               uint32_t raw_band_bytes, int want_udma);
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));
 extern const uint8_t q4_vdelta_ctrl_in[128]   __attribute__((aligned(128)));

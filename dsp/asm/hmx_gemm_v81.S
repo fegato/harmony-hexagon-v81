@@ -5033,6 +5033,63 @@ q4_hmx_epi_fitq_w8a16_tile_v81:
     .size q4_hmx_epi_fitq_w8a16_tile_v81, .-q4_hmx_epi_fitq_w8a16_tile_v81
 
 
+/* void q4_hmx_epi_fitq_w8a16_rowpair_v81(const uint16_t *out_rp_tr0 [r0],
+ *                                        const float    *sc_dc_band [r1],
+ *                                        const float    *sx_pair    [r2],
+ *                                        const float    *dc_pair    [r3],
+ *                                        float          *dst_swz_2  [r4]);
+ *   Fused single-row-pair (2 tokens x 512 cols across tr=0..15) W8A16 (:2x1) FITQ-t4
+ *   epilogue writing directly into a 4 KiB L1D-hot dst_swz_2[2][512] (ZERO dst_swz DDR
+ *   bounce, eliminates inter-epi1/epi2 barrier!). 0 B stack frame, 0 spills, 0 calls. */
+    .p2align 5
+    .globl q4_hmx_epi_fitq_w8a16_rowpair_v81
+    .type  q4_hmx_epi_fitq_w8a16_rowpair_v81, @function
+q4_hmx_epi_fitq_w8a16_rowpair_v81:
+{
+    r10 = memw(r2+#0)           /* sx[0] */
+    r11 = memw(r2+#4)           /* sx[1] */
+    r8  = ##32768
+}
+{
+    r12 = memw(r3+#0)           /* dc[0] */
+    r13 = memw(r3+#4)           /* dc[1] */
+    r5  = add(r4, #2048)        /* dst_swz_2[1] */
+    r6  = #2048                 /* out_crot stride between tr and tr+1 */
+}
+{
+    v20 = vsplat(r10)           /* sx0 */
+    v21 = vsplat(r11)           /* sx1 */
+    r7  = #16                   /* 16 tiles tr=0..15 */
+}
+{
+    v22 = vsplat(r12)           /* dc0 */
+    v23 = vsplat(r13)           /* dc1 */
+}
+{
+    v28 = vsplat(r8)            /* 32768 */
+    loop0(.Lv5a_earp_loop, r7)
+}
+    .falign
+.Lv5a_earp_loop:
+{ v0 = vmem(r0+#0); r0 = add(r0, r6) }
+{ v30 = vmem(r1++#1); v3:2.uw = vzxt(v0.uh) }
+{ v31 = vmem(r1++#1); v2.w = vsub(v2.w, v28.w); v3.w = vsub(v3.w, v28.w) }
+{ v2.sf = v2.w; v3.sf = v3.w }
+{ v2.qf32 = vmpy(v2.sf, v30.sf) }
+{ v4.qf32 = vmpy(v22.sf, v31.sf) }
+{ v3.qf32 = vmpy(v3.sf, v30.sf); v2.qf32 = vadd(v2.qf32, v4.qf32) }
+{ v5.qf32 = vmpy(v23.sf, v31.sf); v2.sf = v2.qf32 }
+{ v2.qf32 = vmpy(v2.sf, v20.sf); v3.qf32 = vadd(v3.qf32, v5.qf32) }
+{ v3.sf = v3.qf32; v2.sf = v2.qf32 }
+{ v3.qf32 = vmpy(v3.sf, v21.sf); vmem(r4++#1) = v2 }
+{ v3.sf = v3.qf32 }
+{ vmem(r5++#1) = v3 }:endloop0
+{
+    jumpr r31
+}
+    .size q4_hmx_epi_fitq_w8a16_rowpair_v81, .-q4_hmx_epi_fitq_w8a16_rowpair_v81
+
+
 /* void q4_hvx_deswizzle_512_f32_v81(const float *src_swz [r0], float *dst_512 [r1]);
  *   Exact 16x32 HVX vshuff transpose: src_swz[r*32 + lane] -> dst[lane*16 + r].
  *   0 B frame, 0 spills, 0 calls. */

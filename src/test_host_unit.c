@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include "q4_runtime.h"
 #include "adpf_hint.h"
+#include "cli_file_attach.h"
 #include "../hw_quant/v3/fnt_ref.h"
 #include "../hw_quant/v4/fitq_ref.h"
 #include "../hw_quant/engram/engram_page4k_ref.h"
@@ -17667,6 +17668,959 @@ static void test_v120_950_951_unified_and_moewait(void) {
     CHECK(1, "#950/#953 q4_tier2_gpu_set_active(NULL) is NULL-safe");
 }
 
+static uint16_t u965_f32_to_f16(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t hb = 1u << (shift - 1u);
+        uint32_t r  = (mant + hb + ((mant >> shift) & 1u) - 1u) >> shift;
+        return (uint16_t)(sign | r);
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    uint32_t r = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+    if (r & 0x00800000u) {
+        r = 0u;
+        exp++;
+        if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (r >> 13));
+}
+
+static float u965_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t)(h & 0x03FFu);
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) bits = sign;
+        else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; exp--; }
+            bits = sign | ((exp + 112u) << 23) | ((mant & 0x03FFu) << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static void test_v130_965_d05_prefetch(void) {
+    /* 1. ABI constants, struct sizes, defaults & mode parser */
+    {
+        q4_engine_config_t def_cfg;
+        q4_engine_config_default(&def_cfg);
+        CHECK(Q4_DSP_CAP_PREFETCH_D05 == (1u << 15) &&
+              Q4_STEP_FLAG_PREFETCH_D05 == (1u << 27) &&
+              sizeof(q4_d05_hdr_ext_t) == 16u &&
+              sizeof(q4_d05_cand_t) == 4u &&
+              sizeof(q4_d05_mailbox_t) == Q4_D05_MB_SIZE &&
+              def_cfg.prefetch_d05 == Q4_D05_OFF &&
+              q4_parse_prefetch_d05_mode("off", Q4_D05_ON) == Q4_D05_OFF &&
+              q4_parse_prefetch_d05_mode("on", Q4_D05_OFF) == Q4_D05_ON &&
+              q4_parse_prefetch_d05_mode("auto", Q4_D05_OFF) == Q4_D05_AUTO &&
+              strcmp(q4_prefetch_d05_mode_name(Q4_D05_AUTO), "auto") == 0,
+              "#965 v1.3.0 D0.5 ABI sizes (48 KiB mb, 16B ext), non-colliding caps/flags & default OFF");
+    }
+
+    /* 2. Exact Python parity (<1e-4) for NEON ErrorHistoryRing, 17 features & K1/K4/K8 305-param MLP */
+    {
+        q4_d05_predictor_t *pred = q4_d05_predictor_create(40u);
+        CHECK(pred != NULL && q4_d05_predictor_ring_full_mask(pred) == 0ULL,
+              "#965 q4_d05_predictor_create allocates 40L FP16 ErrorHistoryRing cleanly");
+        if (pred) {
+            uint16_t *x16  = (uint16_t *)malloc(8u * 2048u * sizeof(uint16_t));
+            uint16_t *el16 = (uint16_t *)malloc(8u * 256u  * sizeof(uint16_t));
+            uint16_t *al16 = (uint16_t *)malloc(8u * 256u  * sizeof(uint16_t));
+            CHECK(x16 && el16 && al16, "#965 parity scratch allocated");
+            if (x16 && el16 && al16) {
+                /* Populate 16 history rows for target_layer = 7 (l_src = 6, QSA target!) */
+                for (uint32_t step = 0u; step < 4u; step++) {
+                    for (uint32_t t = 0u; t < 4u; t++) {
+                        uint32_t idx = step * 4u + t;
+                        for (uint32_t d = 0u; d < 2048u; d++) {
+                            x16[t * 2048u + d] = u965_f32_to_f16((float)sin(0.013 * (double)(idx + 1u) * (double)(d + 1u)));
+                        }
+                        for (uint32_t e = 0u; e < 256u; e++) {
+                            double ev = cos(0.07 * (double)(e + 1u) + 0.3 * (double)(idx + 1u)) * 2.5;
+                            uint16_t eh = u965_f32_to_f16((float)ev);
+                            el16[t * 256u + e] = eh;
+                            al16[t * 256u + e] = u965_f32_to_f16(
+                                (float)((double)u965_f16_to_f32(eh) +
+                                        0.4 * sin(0.11 * (double)(e + 1u) + 0.2 * (double)(idx + 1u))));
+                        }
+                    }
+                    q4_d05_predictor_update_direct(pred, 7u, 4u, x16, al16, el16);
+                }
+                CHECK(((q4_d05_predictor_ring_full_mask(pred) >> 7u) & 1ULL) == 1ULL &&
+                      ((q4_d05_predictor_ring_full_mask(pred) >> 6u) & 1ULL) == 0ULL,
+                      "#965 host_ring_full_mask sets bit target_layer=7 once ring_count[6]==16");
+
+                uint8_t res[256];
+                for (uint32_t e = 0u; e < 256u; e++) res[e] = (uint8_t)((e % 2u) == 0u ? 1u : 0u);
+
+                static const uint32_t ks[3] = { 1u, 4u, 8u };
+                static const uint16_t ref_pool[3][4] = {
+                    { 67u, 157u, 247u, 69u },
+                    { 59u, 55u,  63u,  67u },
+                    { 131u, 221u, 41u, 59u }
+                };
+                static const float ref_feat0[3][17] = {
+                    { 0.007812f, -1.992188f, 0.007812f, 1.0f, 1.0f, 2.492188f, 0.003906f, 0.153846f,
+                      1.0f, 1.0f, 0.5f, 1.0f, -0.352539f, 0.999961f, 0.089607f, 0.097419f, 1.0f },
+                    { 0.009766f, -0.091797f, -0.150879f, 1.0f, 3.0f, 2.491211f, 0.003906f, 0.153846f,
+                      1.0f, 4.0f, 0.5f, 1.0f, -0.118103f, 1.000100f, 0.095736f, 0.105502f, 2.0f },
+                    { 0.011719f, -0.085938f, -1.100197f, 1.0f, 3.0f, 2.490723f, 0.002686f, 0.153846f,
+                      1.0f, 8.0f, 0.5f, 1.0f, -0.333252f, 1.000100f, -0.632913f, -0.621194f, 0.0f }
+                };
+                static const float ref_sc0[3]  = { -1.366071f, -0.737274f, -5.819227f };
+                static const float ref_thr[3]  = { 0.537913f,  0.597390f,  0.586773f  };
+
+                bool parity_ok = true;
+                for (int ki = 0; ki < 3; ki++) {
+                    const uint32_t K = ks[ki];
+                    for (uint32_t t = 0u; t < K; t++) {
+                        for (uint32_t d = 0u; d < 2048u; d++) {
+                            x16[t * 2048u + d] = u965_f32_to_f16((float)sin(0.013 * (double)(t + 5u) * (double)(d + 1u)));
+                        }
+                        for (uint32_t e = 0u; e < 256u; e++) {
+                            el16[t * 256u + e] = u965_f32_to_f16(
+                                (float)(cos(0.07 * (double)(e + 1u) + 0.3 * (double)(t + 5u)) * 2.5));
+                        }
+                    }
+                    uint16_t pool[12];
+                    float feats[12 * 17];
+                    bool sc = false;
+                    uint32_t mc = q4_d05_predictor_extract_features(
+                        pred, 7u, K, el16, x16, res, pool, feats, &sc);
+                    if (sc || mc != 12u) { parity_ok = false; break; }
+                    for (int p = 0; p < 4; p++) {
+                        if (pool[p] != ref_pool[ki][p]) parity_ok = false;
+                    }
+                    for (int f = 0; f < 17; f++) {
+                        if (fabsf(feats[f] - ref_feat0[ki][f]) > 1e-4f) parity_ok = false;
+                    }
+                    float thr = 0.0f;
+                    float sc0 = q4_d05_mlp_score(feats, K, &thr);
+                    if (fabsf(thr - ref_thr[ki]) > 1e-5f || fabsf(sc0 - ref_sc0[ki]) > 1e-4f) {
+                        parity_ok = false;
+                    }
+                }
+                CHECK(parity_ok,
+                      "#965 NEON ErrorHistoryRing + 17-feat + K1/K4/K8 305-param MLP matches Python reference (<1e-4)!");
+
+                /* Pre-SGEMM <-2.5 short-circuit works with x_norm==NULL (0 SGEMM) */
+                q4_d05_cand_t sc_cands[1] = { { 11u, (int16_t)(-3 * 256) } };
+                uint16_t sc_out[6];
+                bool did_sc = false;
+                uint32_t sc_n = q4_d05_predictor_predict(
+                    pred, 7u, 4u, 0u, sc_cands, 1u, el16, NULL, res, sc_out, 6u, &did_sc);
+                CHECK(did_sc && sc_n == 0u,
+                      "#965 pre-SGEMM <-2.5 short-circuit triggers cleanly when ring_full && top_m < -2.5");
+
+                /* High-margin positive uncached expert passes calibrated K8 MLP & emits candidate! */
+                for (uint32_t t = 0u; t < 8u; t++) {
+                    for (uint32_t e = 0u; e < 256u; e++) {
+                        float v = (e == 19u) ? 8.0f : ((e < 16u && (e % 2u) == 0u) ? 2.0f : -2.0f);
+                        el16[t * 256u + e] = u965_f32_to_f16(v);
+                    }
+                }
+                q4_d05_cand_t hi_cands[1] = { { 19u, (int16_t)(6 * 256) } };
+                uint16_t hi_out[6];
+                bool hi_sc = false;
+                uint32_t hi_n = q4_d05_predictor_predict(
+                    pred, 7u, 8u, 0u, hi_cands, 1u, el16, x16, res, hi_out, 6u, &hi_sc);
+                CHECK(!hi_sc && hi_n >= 1u && hi_n <= 6u && hi_out[0] == 19u,
+                      "#965 calibrated K8 MLP emits high-confidence uncached expert (eid=19) capped <= 6");
+            }
+            free(x16); free(el16); free(al16);
+            q4_d05_predictor_destroy(pred);
+        }
+    }
+
+    /* 3. 6-slot non-evicting dma40 staging ring, O(1) swap into unified SLRU, 0 FP pollution,
+     *    2-lane priority queue, atomic CAS cancel/reclaim, has_ahead==0 fast path & d05_mb poll */
+    {
+        char mp[128];
+        snprintf(mp, sizeof(mp), "/tmp/q4_test_965_%d.bin", (int)getpid());
+        const uint32_t stride = 4096u;
+        const uint32_t n_lay  = 2u;
+        const uint32_t n_exp  = 20u;
+        const uint32_t tot_k  = n_lay * n_exp;
+        FILE *fp = fopen(mp, "wb");
+        if (fp) {
+            uint8_t blk[4096];
+            for (uint32_t k = 0u; k < tot_k; k++) {
+                memset(blk, (int)(0x50u + (k & 0x7Fu)), sizeof(blk));
+                (void)fwrite(blk, 1, sizeof(blk), fp);
+            }
+            fclose(fp);
+        }
+        q4_expert_loc_t locs[40];
+        for (uint32_t k = 0u; k < tot_k; k++) {
+            locs[k].file_offset  = (uint64_t)k * stride;
+            locs[k].byte_size    = stride;
+            locs[k].aligned_size = stride;
+        }
+        void *t1_mem = NULL, *t2_mem = NULL, *stg_mem = NULL;
+        int pm1 = posix_memalign(&t1_mem, 4096, 2u * stride);
+        int pm2 = posix_memalign(&t2_mem, 4096, 3u * stride);
+        int pm3 = posix_memalign(&stg_mem, 4096, 6u * stride);
+        int fd1 = open("/dev/null", O_RDONLY);
+        int fd2 = open("/dev/null", O_RDONLY);
+        CHECK(pm1 == 0 && pm2 == 0 && pm3 == 0 && t1_mem && t2_mem && stg_mem,
+              "#965 staging test buffers allocated");
+
+        q4_rpc_chunk_desc_t c1, c2, cs;
+        memset(&c1, 0, sizeof(c1));
+        c1.region_id = 10u; c1.dmabuf_fd = fd1;
+        c1.host_ptr = (uint8_t *)t1_mem; c1.dsp_addr = 0x20000000ULL; c1.size_bytes = 2u * stride;
+
+        memset(&c2, 0, sizeof(c2));
+        c2.region_id = 11u; c2.dmabuf_fd = fd2;
+        c2.host_ptr = (uint8_t *)t2_mem; c2.dsp_addr = 0x100000000ULL; c2.size_bytes = 3u * stride;
+
+        memset(&cs, 0, sizeof(cs));
+        cs.region_id = 12u; cs.dmabuf_fd = fd2;
+        cs.host_ptr = (uint8_t *)stg_mem; cs.dsp_addr = 0x110000000ULL; cs.size_bytes = 6u * stride;
+
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_lay, n_exp, locs, stride, &c1, 1u, 2, NULL);
+        CHECK(ec != NULL && q4_ecache_d05_staging_count(ec) == 0u,
+              "#965 default ecache has 0 staging slots (+0 B when D0.5 OFF)");
+        if (ec && q4_ecache_attach_tier2(ec, &c2, 1u) == 3u) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+
+            uint32_t n_stg = q4_ecache_attach_d05_staging(ec, &cs);
+            CHECK(n_stg == 6u && q4_ecache_d05_staging_count(ec) == 6u,
+                  "#965 q4_ecache_attach_d05_staging carves exact 6 disjoint dma40 slots");
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[40];
+            q4_exp_slot_t sh_slots[5];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            /* Fill T1(layer 1 keys 0,1) warmed + T2(layer 1 keys 2,3,4) cold; verify has_ahead==0 fast path! */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 1u; mb.n_misses = 5u;
+            for (uint32_t i = 0u; i < 5u; i++) {
+                mb.entries[i].layer_id = 1u; mb.entries[i].expert_id = (uint16_t)i;
+            }
+            mb.dsp_req_seq = 1ULL;
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_release_dma40_pins(ec);
+
+            /* Warm T1 keys 0,1 so T2 holds colder victims for O(1) swap test */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 0u;
+            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 1u;
+            mb.dsp_req_seq = 2ULL;
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_release_dma40_pins(ec);
+
+            q4_d05_stats_t ds0;
+            q4_ecache_d05_get_stats(ec, &ds0);
+            CHECK(ds0.enqueued == 0ULL && ds0.hits_ready == 0ULL && ds0.expired == 0ULL,
+                  "#965 has_ahead==0 fast path leaves D0.5 stats untouched (0.00% warm tax)");
+
+            /* Enqueue 2 D0.5 staging prefetches for layer 1: eid=5 (TP) & eid=6 (FP), let both reach STG_READY */
+            const uint16_t stg_eids[2] = { 5u, 6u };
+            uint32_t enq = q4_ecache_d05_enqueue(ec, 1u, stg_eids, 2u);
+            usleep(15000); /* 15 ms >> 4 KiB read -> both reach STG_READY */
+            const uint32_t k5 = 1u * n_exp + 5u;
+            const uint32_t k6 = 1u * n_exp + 6u;
+            CHECK(enq == 2u && sh_lookup[k5] == Q4_SLOT_INVALID && sh_lookup[k6] == Q4_SLOT_INVALID,
+                  "#965 staging prefetches NEVER enter sh_lookup[] or pollute SLRU before demand!");
+
+            /* Serve Layer 1 decode miss requesting ONLY eid=5 (TP) -> eid=6 (FP) must expire w/ 0 SLRU eviction! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 1u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 5u;
+            mb.dsp_req_seq = 3ULL;
+            int mrc = q4_ecache_serve_mailbox(ec, &mb);
+            const uint64_t tp_va = mb.entries[0].slot_dsp_vaddr;
+            q4_ecache_release_dma40_pins(ec);
+
+            q4_d05_stats_t ds1;
+            q4_ecache_d05_get_stats(ec, &ds1);
+            q4_expert_cache_stats_t ecs1;
+            q4_ecache_get_stats(ec, &ecs1);
+            const bool swap_ok = (mrc == 0 && mb.host_ack_seq == 3ULL) &&
+                                 (tp_va >= 0x110000000ULL && tp_va < 0x110000000ULL + 6u * stride) &&
+                                 (ds1.hits_ready == 1ULL && ds1.o1_swaps == 1ULL && ds1.expired == 1ULL) &&
+                                 (sh_lookup[k5] >= 2u && sh_lookup[k5] < 5u) &&
+                                 (sh_slots[sh_lookup[k5]].dsp_vaddr == tp_va) &&
+                                 (sh_lookup[k6] == Q4_SLOT_INVALID) &&
+                                 (sh_lookup[1u * n_exp + 0u] < 2u && sh_lookup[1u * n_exp + 1u] < 2u) &&
+                                 (ecs1.t2_demotions == 0ULL);
+            CHECK(swap_ok,
+                  "#965 STG_READY true positive O(1)-swaps backing into unified T2 SLRU (0 copy, 0 demote, 0 FP pollution)!");
+
+            /* Subtest B: Immediate mailbox race on [TP eid=8, cold demand eid=12] + FPs [9,10,11] */
+            const uint16_t burst_eids[4] = { 8u, 9u, 10u, 11u };
+            uint32_t enq2 = q4_ecache_d05_enqueue(ec, 1u, burst_eids, 4u);
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 4u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 8u;
+            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 12u;
+            mb.dsp_req_seq = 4ULL;
+            int mrc2 = q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_release_dma40_pins(ec);
+            usleep(10000);
+            q4_d05_stats_t ds2;
+            q4_ecache_d05_get_stats(ec, &ds2);
+            const uint64_t tp_seen = (ds2.hits_ready - ds1.hits_ready) +
+                                     (ds2.hits_inflight - ds1.hits_inflight) +
+                                     (ds2.reclaimed - ds1.reclaimed);
+            const uint64_t fp_seen = (ds2.cancelled - ds1.cancelled) +
+                                     (ds2.expired - ds1.expired);
+            CHECK(enq2 == 4u && mrc2 == 0 && mb.host_ack_seq == 4ULL && mb.host_err_count == 0u &&
+                  tp_seen == 1ULL && fp_seen == 3ULL &&
+                  sh_lookup[1u * n_exp + 8u] < 5u && sh_lookup[1u * n_exp + 12u] < 5u &&
+                  sh_lookup[1u * n_exp + 9u] == Q4_SLOT_INVALID &&
+                  sh_lookup[1u * n_exp + 10u] == Q4_SLOT_INVALID &&
+                  sh_lookup[1u * n_exp + 11u] == Q4_SLOT_INVALID,
+                  "#965 2-lane queue + atomic CAS handles concurrent TP(ready/inflight/reclaimed) & cancels 3 FPs cleanly!");
+
+            /* Subtest C: Uncached d05_mb lock-free poll (pf_seq -> predict -> enqueue, actual_seq -> ring update) */
+            q4_d05_mailbox_t *dmb = (q4_d05_mailbox_t *)calloc(1, sizeof(*dmb));
+            q4_d05_predictor_t *dpred = q4_d05_predictor_create(n_lay);
+            CHECK(dmb != NULL && dpred != NULL, "#965 d05_mb + predictor allocated for E2E poll test");
+            if (dmb && dpred) {
+                q4_ecache_d05_bind_mailbox(ec, dmb, dpred);
+                dmb->target_layer = 1u;
+                dmb->batch_k      = 8u;
+                dmb->flags        = 0u;
+                dmb->n_cands      = 1u;
+                dmb->cands[0].eid = 15u;
+                dmb->cands[0].margin_q8_8 = (int16_t)(6 * 256);
+                for (uint32_t t = 0u; t < 8u; t++) {
+                    for (uint32_t e = 0u; e < 256u; e++) {
+                        float v = (e == 15u) ? 8.0f : ((e < 8u) ? 2.0f : -2.0f);
+                        dmb->early_logits_f16[t][e]  = u965_f32_to_f16(v);
+                        dmb->actual_logits_f16[t][e] = u965_f32_to_f16(v + 0.1f);
+                    }
+                    for (uint32_t d = 0u; d < 2048u; d++) {
+                        dmb->x_norm_f16[t][d] = u965_f32_to_f16((d == 0u) ? 1.0f : 0.0f);
+                    }
+                }
+                __atomic_store_n(&dmb->pf_seq, 1ULL, __ATOMIC_RELEASE);
+                q4_ecache_d05_poll(ec);
+                dmb->actual_layer   = 1u;
+                dmb->actual_batch_k = 8u;
+                __atomic_store_n(&dmb->actual_seq, 1ULL, __ATOMIC_RELEASE);
+                q4_ecache_d05_poll(ec);
+                q4_d05_stats_t ds3;
+                q4_ecache_d05_get_stats(ec, &ds3);
+                CHECK(dmb->pf_ack_seq == 1ULL && dmb->actual_ack_seq == 1ULL &&
+                      ds3.triggers == 1ULL && ds3.enqueued >= 1ULL && ds3.ring_updates == 1ULL,
+                      "#965 lock-free q4_ecache_d05_poll processes pf_seq -> enqueue & actual_seq -> ErrorHistoryRing!");
+                q4_ecache_d05_cancel_all(ec);
+                q4_ecache_d05_bind_mailbox(ec, NULL, NULL);
+            }
+            free(dmb);
+            q4_d05_predictor_destroy(dpred);
+            q4_ecache_destroy(ec);
+        }
+        free(t1_mem); free(t2_mem); free(stg_mem);
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+        unlink(mp);
+    }
+}
+
+static void test_v130_1028_d05_stress_10k(void) {
+    printf("[test] v1.3.0 #1028 10,000-iter multi-threaded D0.5 stress (flush_thresh>=2, stg_slots=6, DFlash2 K=1/4/8, ABA/deadlock)...\n");
+    char mp[128];
+    snprintf(mp, sizeof(mp), "/tmp/q4_test_1028_%d.bin", (int)getpid());
+    const uint32_t stride = 4096u;
+    const uint32_t n_lay  = 4u;
+    const uint32_t n_exp  = 64u;
+    const uint32_t tot_k  = n_lay * n_exp;
+
+    FILE *fp = fopen(mp, "wb");
+    if (fp) {
+        uint8_t blk[4096];
+        for (uint32_t k = 0u; k < tot_k; k++) {
+            uint8_t tag = (uint8_t)(0x20u + (k & 0x7Fu));
+            memset(blk, tag, sizeof(blk));
+            blk[0] = (uint8_t)(k & 0xFFu);
+            blk[1] = (uint8_t)((k >> 8) & 0xFFu);
+            (void)fwrite(blk, 1, sizeof(blk), fp);
+        }
+        fclose(fp);
+    }
+
+    q4_expert_loc_t locs[256];
+    for (uint32_t k = 0u; k < tot_k; k++) {
+        locs[k].file_offset  = (uint64_t)k * stride;
+        locs[k].byte_size    = stride;
+        locs[k].aligned_size = stride;
+    }
+
+    const uint32_t n_t1 = 8u;
+    const uint32_t n_t2 = 16u;
+    void *t1_mem = NULL, *t2_mem = NULL, *stg_mem = NULL;
+    int pm1 = posix_memalign(&t1_mem, 4096, (size_t)n_t1 * stride);
+    int pm2 = posix_memalign(&t2_mem, 4096, (size_t)n_t2 * stride);
+    int pm3 = posix_memalign(&stg_mem, 4096, (size_t)Q4_D05_STAGING_SLOTS * stride);
+    int fd1 = open("/dev/null", O_RDONLY);
+    int fd2 = open("/dev/null", O_RDONLY);
+    CHECK(pm1 == 0 && pm2 == 0 && pm3 == 0 && t1_mem && t2_mem && stg_mem,
+          "#1028 stress buffers allocated");
+
+    const uint64_t t1_va_base  = 0x20000000ULL;
+    const uint64_t t2_va_base  = 0x100000000ULL;
+    const uint64_t stg_va_base = 0x110000000ULL;
+
+    q4_rpc_chunk_desc_t c1, c2, cs;
+    memset(&c1, 0, sizeof(c1));
+    c1.region_id = 10u; c1.dmabuf_fd = fd1;
+    c1.host_ptr = (uint8_t *)t1_mem; c1.dsp_addr = t1_va_base; c1.size_bytes = (size_t)n_t1 * stride;
+
+    memset(&c2, 0, sizeof(c2));
+    c2.region_id = 11u; c2.dmabuf_fd = fd2;
+    c2.host_ptr = (uint8_t *)t2_mem; c2.dsp_addr = t2_va_base; c2.size_bytes = (size_t)n_t2 * stride;
+
+    memset(&cs, 0, sizeof(cs));
+    cs.region_id = 12u; cs.dmabuf_fd = fd2;
+    cs.host_ptr = (uint8_t *)stg_mem; cs.dsp_addr = stg_va_base;
+    cs.size_bytes = (size_t)Q4_D05_STAGING_SLOTS * stride;
+
+    q4_expert_cache_t *ec = q4_ecache_create(mp, n_lay, n_exp, locs, stride, &c1, 1u, 8, NULL);
+    bool all_ok = (ec != NULL);
+    uint64_t verified_entries = 0ULL;
+    uint32_t iters_done = 0u;
+    if (ec && q4_ecache_attach_tier2(ec, &c2, 1u) == n_t2) {
+        q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+        /* CRITICAL (#1028): Keep dmabuf_sync=true so flush_thresh >= 2 on n_tasks >= 2! */
+        q4_ecache_set_dmabuf_sync(ec, true);
+        q4_ecache_set_prefill_cold_admit(ec, true);
+        uint32_t n_stg = q4_ecache_attach_d05_staging(ec, &cs);
+        if (n_stg != Q4_D05_STAGING_SLOTS) all_ok = false;
+
+        q4_exp_cache_hdr_t sh_hdr;
+        uint32_t sh_lookup[256];
+        q4_exp_slot_t sh_slots[24];
+        q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+        uint32_t rng = 0x1028BEEFu;
+        const uint32_t k_iters = 10000u;
+        for (uint32_t it = 0u; it < k_iters && all_ok; it++) {
+            uint32_t lid = it & 3u;
+            uint32_t bk  = (it % 3u == 0u) ? 8u : ((it % 3u == 1u) ? 4u : 1u);
+
+            /* 1. Saturate all 6 staging slots with mixed TPs + FPs (and occasional next-layer) */
+            uint16_t pf_eids[6];
+            uint32_t n_pf = 0u;
+            uint8_t used_pf[64];
+            memset(used_pf, 0, sizeof(used_pf));
+            for (uint32_t p = 0u; p < 6u; p++) {
+                rng = rng * 1664525u + 1013904223u;
+                uint16_t e = (uint16_t)((rng >> 16) % n_exp);
+                if (!used_pf[e]) {
+                    used_pf[e] = 1u;
+                    pf_eids[n_pf++] = e;
+                }
+            }
+            (void)q4_ecache_d05_enqueue(ec, lid, pf_eids, n_pf);
+            if ((it & 31u) == 15u) {
+                /* Exercise mid-flight cancel_all race with active workers */
+                q4_ecache_d05_cancel_all(ec);
+                (void)q4_ecache_d05_enqueue(ec, lid, pf_eids, n_pf);
+            }
+
+            /* 2. Build DFlash2 K=1/4/8 miss wave with 3..10 unique misses (guarantees n_tasks>=2
+             *    with flush_thresh>=2 concurrently with 1..3 STG_PENDING/READING/READY TPs!) */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = lid;
+            mb.batch_k  = bk;
+            uint8_t used_m[64];
+            memset(used_m, 0, sizeof(used_m));
+            uint32_t nm = 0u;
+            uint32_t n_tp_want = (n_pf >= 2u) ? (1u + (it % 2u)) : n_pf;
+            for (uint32_t t = 0u; t < n_tp_want; t++) {
+                uint16_t e = pf_eids[t];
+                used_m[e] = 1u;
+                mb.entries[nm].layer_id  = (uint16_t)lid;
+                mb.entries[nm].expert_id = e;
+                nm++;
+            }
+            uint32_t n_cold_want = (bk == 8u) ? 7u : ((bk == 4u) ? 5u : 3u);
+            for (uint32_t c = 0u; c < n_cold_want && nm < 12u; c++) {
+                rng = rng * 1664525u + 1013904223u;
+                uint16_t e = (uint16_t)((rng >> 16) % n_exp);
+                if (!used_m[e]) {
+                    used_m[e] = 1u;
+                    mb.entries[nm].layer_id  = (uint16_t)lid;
+                    mb.entries[nm].expert_id = e;
+                    nm++;
+                }
+            }
+            mb.n_misses    = nm;
+            mb.dsp_req_seq = (uint64_t)it + 1ULL;
+
+            int mrc = q4_ecache_serve_mailbox(ec, &mb);
+            if (mrc != 0 || mb.host_ack_seq != mb.dsp_req_seq || mb.host_err_count != 0u) {
+                all_ok = false;
+                break;
+            }
+            uint64_t exp_mask = (nm == 64u) ? ~0ULL : ((1ULL << nm) - 1ULL);
+            if ((mb.host_ready_bitmap[0] & exp_mask) != exp_mask) {
+                all_ok = false;
+                break;
+            }
+            /* Verify zero ABA data corruption: every returned dsp_vaddr holds exact expert key! */
+            for (uint32_t m = 0u; m < nm; m++) {
+                uint64_t va = mb.entries[m].slot_dsp_vaddr;
+                const uint8_t *hp = NULL;
+                if (va >= t1_va_base && va < t1_va_base + (uint64_t)n_t1 * stride) {
+                    hp = (const uint8_t *)t1_mem + (size_t)(va - t1_va_base);
+                } else if (va >= t2_va_base && va < t2_va_base + (uint64_t)n_t2 * stride) {
+                    hp = (const uint8_t *)t2_mem + (size_t)(va - t2_va_base);
+                } else if (va >= stg_va_base && va < stg_va_base + (uint64_t)Q4_D05_STAGING_SLOTS * stride) {
+                    hp = (const uint8_t *)stg_mem + (size_t)(va - stg_va_base);
+                }
+                uint32_t key = lid * n_exp + mb.entries[m].expert_id;
+                uint8_t exp_tag = (uint8_t)(0x20u + (key & 0x7Fu));
+                if (!hp || hp[0] != (uint8_t)(key & 0xFFu) ||
+                    hp[1] != (uint8_t)((key >> 8) & 0xFFu) ||
+                    hp[2] != exp_tag || hp[stride - 1u] != exp_tag) {
+                    all_ok = false;
+                    break;
+                }
+                verified_entries++;
+            }
+            q4_ecache_release_dma40_pins(ec);
+            iters_done++;
+        }
+
+        q4_ecache_d05_cancel_all(ec);
+        usleep(5000);
+        q4_d05_stats_t ds;
+        q4_ecache_d05_get_stats(ec, &ds);
+        q4_expert_cache_stats_t ecs;
+        q4_ecache_get_stats(ec, &ecs);
+
+        CHECK(all_ok && iters_done == 10000u && verified_entries >= 40000ULL &&
+              ecs.t2_demotions == 0ULL &&
+              ds.enqueued > 0ULL &&
+              (ds.hits_ready + ds.hits_inflight + ds.reclaimed) > 0ULL &&
+              (ds.cancelled + ds.expired) > 0ULL,
+              "#1028 10,000-iter multi-threaded D0.5 stress (flush_thresh>=2, stg_slots=6, DFlash2 K=1/4/8): 0 deadlocks, 0 ABA corruption, 0 demotions!");
+        q4_ecache_destroy(ec);
+    } else {
+        CHECK(false, "#1028 stress ecache setup failed");
+        if (ec) q4_ecache_destroy(ec);
+    }
+
+    /* Deterministic #1028 L4163 repro: n_tasks>=3 (flush_thresh>=3) + concurrent STG_READING
+     * fallback flipping batch.no_batch_flush=true mid-wave (200x back-to-back, 0 deadlocks!). */
+    {
+        q4_expert_loc_t flocs[256];
+        memcpy(flocs, locs, sizeof(flocs));
+        /* Key 0*64+63 points past EOF so STG_READING finishes !stg_ok -> forces L4163 fallback! */
+        flocs[63].file_offset = (uint64_t)tot_k * stride + 4096ULL;
+        q4_expert_cache_t *ec2 = q4_ecache_create(mp, n_lay, n_exp, flocs, stride, &c1, 1u, 8, NULL);
+        bool fb_deadlock_free = (ec2 != NULL);
+        if (ec2 && q4_ecache_attach_tier2(ec2, &c2, 1u) == n_t2) {
+            q4_ecache_set_tier2_mode(ec2, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec2, true);
+            (void)q4_ecache_attach_d05_staging(ec2, &cs);
+            for (uint32_t r = 0u; r < 200u && fb_deadlock_free; r++) {
+                const uint16_t pf_bad[1] = { 63u };
+                (void)q4_ecache_d05_enqueue(ec2, 0u, pf_bad, 1u);
+                q4_miss_mailbox_t mb;
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 0u;
+                mb.batch_k  = 8u;
+                mb.n_misses = 5u;
+                mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 63u;
+                for (uint32_t j = 1u; j < 5u; j++) {
+                    mb.entries[j].layer_id  = 0u;
+                    mb.entries[j].expert_id = (uint16_t)((r * 4u + j) % 60u);
+                }
+                mb.dsp_req_seq = (uint64_t)r + 1ULL;
+                (void)q4_ecache_serve_mailbox(ec2, &mb);
+                if (mb.host_ack_seq != mb.dsp_req_seq) fb_deadlock_free = false;
+                q4_ecache_release_dma40_pins(ec2);
+            }
+            q4_ecache_destroy(ec2);
+        } else {
+            fb_deadlock_free = false;
+            if (ec2) q4_ecache_destroy(ec2);
+        }
+        CHECK(fb_deadlock_free,
+              "#1028 deterministic mid-wave no_batch_flush=true + flush_thresh>=3 fallback (200x): 0 deadlocks!");
+    }
+
+    free(t1_mem); free(t2_mem); free(stg_mem);
+    if (fd1 >= 0) close(fd1);
+    if (fd2 >= 0) close(fd2);
+    unlink(mp);
+}
+
+static void test_v130_1038_d05_zero_worker_sync(void) {
+    printf("[test] v1.3.0 #1038 D0.5 0-worker dmabuf_sync, coalesced flush & multi-class V5-A O(1) swaps...\n");
+    char mp[128];
+    snprintf(mp, sizeof(mp), "/tmp/q4_test_1038_%d.bin", (int)getpid());
+    /* 3 distinct size classes mimicking V5-A t2 (4 KiB), t3 (8 KiB), t4 (12 KiB) */
+    const uint32_t n_lay = 1u;
+    const uint32_t n_exp = 30u; /* [0..9]=4K (c0), [10..19]=8K (c1), [20..29]=12K (c2) */
+    q4_expert_loc_t locs[30];
+    uint64_t foff = 0ULL;
+    FILE *fp = fopen(mp, "wb");
+    for (uint32_t k = 0u; k < n_exp; k++) {
+        uint32_t sz = (k < 10u) ? 4096u : ((k < 20u) ? 8192u : 12288u);
+        locs[k].file_offset  = foff;
+        locs[k].byte_size    = sz;
+        locs[k].aligned_size = sz;
+        foff += sz;
+        if (fp) {
+            uint8_t *blk = (uint8_t *)malloc(sz);
+            if (blk) {
+                memset(blk, (int)(0x30u + k), sz);
+                (void)fwrite(blk, 1, sz, fp);
+                free(blk);
+            }
+        }
+    }
+    if (fp) fclose(fp);
+
+    /* T1: small chunk (3 slots), T2: 12 slots across all 3 classes, Staging: 6*12K = 72 KiB */
+    const size_t t1_b  = 3u * 12288u;
+    const size_t t2_b  = 12u * 12288u;
+    const size_t stg_b = 6u * 12288u;
+    void *t1_mem = NULL, *t2_mem = NULL, *stg_mem = NULL;
+    int pm1 = posix_memalign(&t1_mem, 4096, t1_b);
+    int pm2 = posix_memalign(&t2_mem, 4096, t2_b);
+    int pm3 = posix_memalign(&stg_mem, 4096, stg_b);
+    int fd1 = open("/dev/null", O_RDONLY);
+    int fd2 = open("/dev/null", O_RDONLY);
+    CHECK(pm1 == 0 && pm2 == 0 && pm3 == 0 && t1_mem && t2_mem && stg_mem && fd1 >= 0 && fd2 >= 0,
+          "#1038 multi-class test buffers allocated");
+
+    q4_rpc_chunk_desc_t c1, c2, cs;
+    memset(&c1, 0, sizeof(c1));
+    c1.region_id = 10u; c1.dmabuf_fd = fd1;
+    c1.host_ptr = (uint8_t *)t1_mem; c1.dsp_addr = 0x20000000ULL; c1.size_bytes = t1_b;
+
+    memset(&c2, 0, sizeof(c2));
+    c2.region_id = 11u; c2.dmabuf_fd = fd2;
+    c2.host_ptr = (uint8_t *)t2_mem; c2.dsp_addr = 0x100000000ULL; c2.size_bytes = t2_b;
+
+    memset(&cs, 0, sizeof(cs));
+    cs.region_id = 12u; cs.dmabuf_fd = fd2;
+    cs.host_ptr = (uint8_t *)stg_mem; cs.dsp_addr = 0x110000000ULL; cs.size_bytes = stg_b;
+
+    q4_expert_cache_t *ec = q4_ecache_create(mp, n_lay, n_exp, locs, 0u, &c1, 1u, 4, NULL);
+    if (ec && q4_ecache_attach_tier2(ec, &c2, 1u) > 0u) {
+        q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+        q4_ecache_set_dmabuf_sync(ec, true);
+        uint32_t n_stg = q4_ecache_attach_d05_staging(ec, &cs);
+        CHECK(n_stg == 6u, "#1038 multi-class V5-A attaches exact 6 class-aligned staging slots (2+2+2)");
+
+        /* Warm T1 free_list to empty across all 3 classes so unified T1+T2 dma40 activates */
+        q4_miss_mailbox_t mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.layer_id = 0u; mb.batch_k = 4u; mb.n_misses = 6u;
+        const uint16_t init_eids[6] = { 0u, 1u, 10u, 11u, 20u, 21u };
+        for (uint32_t i = 0u; i < 6u; i++) {
+            mb.entries[i].layer_id = 0u; mb.entries[i].expert_id = init_eids[i];
+        }
+        mb.dsp_req_seq = 1ULL;
+        (void)q4_ecache_serve_mailbox(ec, &mb);
+        q4_ecache_release_dma40_pins(ec);
+        /* Touch initial T1 keys so T2 has free/colder victims */
+        mb.dsp_req_seq = 2ULL;
+        (void)q4_ecache_serve_mailbox(ec, &mb);
+        q4_ecache_release_dma40_pins(ec);
+
+        q4_expert_cache_stats_t s_before;
+        q4_ecache_get_stats(ec, &s_before);
+
+        /* Enqueue 4 D0.5 prefetches: 1 each of t2(2), t3(12), t4(22) + 1 FP t2(3) */
+        const uint16_t pf_eids[4] = { 2u, 12u, 22u, 3u };
+        uint32_t enq = q4_ecache_d05_enqueue(ec, 0u, pf_eids, 4u);
+        usleep(15000); /* Let all 4 finish pread -> STG_READY */
+
+        q4_expert_cache_stats_t s_after_pf;
+        q4_ecache_get_stats(ec, &s_after_pf);
+        CHECK(enq == 4u && s_after_pf.dmabuf_sync_calls == s_before.dmabuf_sync_calls,
+              "#1038 EC_TASK_UFS_TO_STG performs ZERO DMA_BUF_IOCTL_SYNC calls in prefetch workers!");
+
+        /* Serve Layer 0 requesting [2 (t2), 12 (t3), 22 (t4)]:
+         * - eid=3 (FP) expires with 0 syncs!
+         * - All 3 TPs across ALL 3 classes do O(1) swaps (0 copy_promotes!)
+         * - All 3 share fd2 -> coalesced into ONE single DMA_BUF_IOCTL_SYNC call (+1 total)! */
+        memset(&mb, 0, sizeof(mb));
+        mb.layer_id = 0u; mb.batch_k = 4u; mb.n_misses = 3u;
+        mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 2u;
+        mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 12u;
+        mb.entries[2].layer_id = 0u; mb.entries[2].expert_id = 22u;
+        mb.dsp_req_seq = 3ULL;
+        int mrc = q4_ecache_serve_mailbox(ec, &mb);
+        q4_ecache_release_dma40_pins(ec);
+
+        q4_expert_cache_stats_t s_after_mb;
+        q4_ecache_get_stats(ec, &s_after_mb);
+        q4_d05_stats_t ds;
+        q4_ecache_d05_get_stats(ec, &ds);
+        CHECK(mrc == 0 && mb.host_ack_seq == 3ULL &&
+              ds.hits_ready == 3ULL && ds.expired == 1ULL &&
+              ds.o1_swaps == 3ULL && ds.copy_promotes == 0ULL &&
+              (s_after_mb.dmabuf_sync_calls - s_after_pf.dmabuf_sync_calls) == 1ULL,
+              "#1038 V5-A 3-class (t2+t3+t4) hits_ready: 3/3 O(1) swaps (0 copy), 0 FP syncs, coalesced into 1 single dmabuf_sync!");
+
+        /* Verify q4_ecache_d05_poll bool return & wants_actual skip when no pending slot */
+        q4_d05_mailbox_t *dmb = (q4_d05_mailbox_t *)calloc(1, sizeof(*dmb));
+        q4_d05_predictor_t *dpred = q4_d05_predictor_create(4u);
+        if (dmb && dpred) {
+            q4_ecache_d05_bind_mailbox(ec, dmb, dpred);
+            bool idle_ret = q4_ecache_d05_poll(ec);
+            dmb->actual_layer   = 2u;
+            dmb->actual_batch_k = 1u;
+            __atomic_store_n(&dmb->actual_seq, 1ULL, __ATOMIC_RELEASE);
+            bool act_ret = q4_ecache_d05_poll(ec);
+            q4_d05_stats_t ds_p;
+            q4_ecache_d05_get_stats(ec, &ds_p);
+            CHECK(!idle_ret && act_ret && dmb->actual_ack_seq == 1ULL &&
+                  !q4_d05_predictor_wants_actual(dpred, 2u) && ds_p.ring_updates == 0ULL,
+                  "#1038 q4_ecache_d05_poll returns bool & skips uncached actual_logits copy when no pending slot matches!");
+            q4_ecache_d05_bind_mailbox(ec, NULL, NULL);
+        }
+        free(dmb);
+        q4_d05_predictor_destroy(dpred);
+        q4_ecache_destroy(ec);
+    } else {
+        CHECK(false, "#1038 multi-class ecache setup failed");
+        if (ec) q4_ecache_destroy(ec);
+    }
+
+    free(t1_mem); free(t2_mem); free(stg_mem);
+    if (fd1 >= 0) close(fd1);
+    if (fd2 >= 0) close(fd2);
+    unlink(mp);
+}
+
+static void test_v130_977_cli_file_attach(void) {
+    printf("[test] v1.3.0 #977 CLI --file zero-dep reader, HTML strip, binary reject & 2MiB/4MiB caps...\n");
+    unsigned pid = (unsigned)getpid();
+    char p_md[160], p_code[160], p_html[160], p_pdf[160], p_zip[160];
+    char p_elf[160], p_pe[160], p_nul[160], p_mztxt[160], p_big[160], p_miss[160];
+    snprintf(p_md,    sizeof(p_md),    "/tmp/q4_977_notes_%u.md",  pid);
+    snprintf(p_code,  sizeof(p_code),  "/tmp/q4_977_code_%u.c",    pid);
+    snprintf(p_html,  sizeof(p_html),  "/tmp/q4_977_page_%u.html", pid);
+    snprintf(p_pdf,   sizeof(p_pdf),   "/tmp/q4_977_doc_%u.pdf",   pid);
+    snprintf(p_zip,   sizeof(p_zip),   "/tmp/q4_977_doc_%u.docx",  pid);
+    snprintf(p_elf,   sizeof(p_elf),   "/tmp/q4_977_bin_%u.elf",   pid);
+    snprintf(p_pe,    sizeof(p_pe),    "/tmp/q4_977_bin_%u.exe",   pid);
+    snprintf(p_nul,   sizeof(p_nul),   "/tmp/q4_977_bin_%u.dat",   pid);
+    snprintf(p_mztxt, sizeof(p_mztxt), "/tmp/q4_977_mz_%u.txt",    pid);
+    snprintf(p_big,   sizeof(p_big),   "/tmp/q4_977_big_%u.txt",   pid);
+    snprintf(p_miss,  sizeof(p_miss),  "/tmp/q4_977_no_such_%u.txt", pid);
+
+    /* 1. Multi-file text/MD + code framing, BOM strip, CRLF normalize, raw angle-brackets kept */
+    {
+        FILE *f1 = fopen(p_md, "wb");
+        if (f1) {
+            const uint8_t bom[3] = { 0xEFu, 0xBBu, 0xBFu };
+            fwrite(bom, 1, 3, f1);
+            fputs("# Notes\r\nLine two\r\n", f1);
+            fclose(f1);
+        }
+        FILE *f2 = fopen(p_code, "wb");
+        if (f2) {
+            fputs("#include <stdio.h>\nint main(void) { return 0; }", f2);
+            fclose(f2);
+        }
+        const char *files[2] = { p_md, p_code };
+        char *combined = NULL;
+        size_t clen = 0u;
+        char err[512] = {0};
+        q4_cli_attach_rc_t rc = q4_cli_build_attached_prompt(
+            files, 2u, "Explain both.", &combined, &clen, err, sizeof(err));
+        char exp_hdr1[192], exp_hdr2[192];
+        snprintf(exp_hdr1, sizeof(exp_hdr1), "<attached_file name=\"q4_977_notes_%u.md\">\n# Notes\nLine two\n</attached_file>\n\n", pid);
+        snprintf(exp_hdr2, sizeof(exp_hdr2), "<attached_file name=\"q4_977_code_%u.c\">\n#include <stdio.h>\nint main(void) { return 0; }\n</attached_file>\n\nExplain both.", pid);
+        const char *p1 = combined ? strstr(combined, exp_hdr1) : NULL;
+        const char *p2 = combined ? strstr(combined, exp_hdr2) : NULL;
+        CHECK(rc == Q4_CLI_ATTACH_OK && combined != NULL && p1 == combined &&
+              p2 != NULL && p2 > p1 && strchr(combined, '\r') == NULL &&
+              clen == strlen(combined),
+              "#977 multi-file MD/code framing, ordering, BOM strip, CRLF->LF, <stdio.h> preserved");
+        free(combined);
+    }
+
+    /* 2. HTML <script>/<style>/comment/tag stripping + named & numeric entity decoding */
+    {
+        FILE *fh = fopen(p_html, "wb");
+        if (fh) {
+            fputs("<!DOCTYPE html><html><head><title>Harmony Spec</title>"
+                  "<style>body { color: red; }</style>"
+                  "<SCRIPT type=\"text/javascript\">var secret = \"NO_LEAK_JS\"; if (a > b) alert(1);</SCRIPT>"
+                  "</head><body><!-- HIDDEN_COMMENT -->"
+                  "<h1>Hello &amp; Welcome</h1>"
+                  "<p>Cost &lt; $5 &quot;exact&quot; &#39;ok&#39; &#x2192; done&nbsp;now &mdash; fast!</p>"
+                  "<ul><li>First item</li><li>Second item</li></ul>"
+                  "</body></html>", fh);
+            fclose(fh);
+        }
+        char *txt = NULL;
+        size_t tlen = 0u;
+        bool trunc = false;
+        char err[512] = {0};
+        q4_cli_attach_rc_t rc = q4_cli_read_attachment_file(
+            p_html, Q4_CLI_FILE_MAX_BYTES, &txt, &tlen, &trunc, err, sizeof(err));
+        CHECK(rc == Q4_CLI_ATTACH_OK && txt != NULL && !trunc &&
+              strstr(txt, "NO_LEAK_JS") == NULL &&
+              strstr(txt, "color: red") == NULL &&
+              strstr(txt, "HIDDEN_COMMENT") == NULL &&
+              strstr(txt, "<h1>") == NULL && strstr(txt, "<p>") == NULL &&
+              strstr(txt, "Harmony Spec") != NULL &&
+              strstr(txt, "Hello & Welcome") != NULL &&
+              strstr(txt, "Cost < $5 \"exact\" 'ok' \xE2\x86\x92 done now \xE2\x80\x94 fast!") != NULL &&
+              strstr(txt, "- First item") != NULL &&
+              strstr(txt, "- Second item") != NULL,
+              "#977 HTML strip: removes <script>/<style>/comments/tags, decodes named+dec+hex entities");
+        free(txt);
+    }
+
+    /* 3. Binary detection (%PDF-, PK\x03\x04 Office/ZIP, ELF, Mach-O, PE, >10% NUL) + safe MZ text */
+    {
+        FILE *fp = fopen(p_pdf, "wb");
+        if (fp) { fwrite("%PDF-1.7\n1 0 obj\n", 1, 17, fp); fclose(fp); }
+        FILE *fz = fopen(p_zip, "wb");
+        if (fz) {
+            const uint8_t pk[8] = { 'P', 'K', 0x03u, 0x04u, 0x14u, 0x00u, 0x00u, 0x00u };
+            fwrite(pk, 1, sizeof(pk), fz);
+            fclose(fz);
+        }
+        FILE *fe = fopen(p_elf, "wb");
+        if (fe) {
+            const uint8_t elf[8] = { 0x7Fu, 'E', 'L', 'F', 2u, 1u, 1u, 0u };
+            fwrite(elf, 1, sizeof(elf), fe);
+            fclose(fe);
+        }
+        FILE *fpe = fopen(p_pe, "wb");
+        if (fpe) {
+            uint8_t pe[128];
+            memset(pe, 0, sizeof(pe));
+            pe[0] = 'M'; pe[1] = 'Z';
+            pe[60] = 64u;
+            pe[64] = 'P'; pe[65] = 'E'; pe[66] = 0u; pe[67] = 0u;
+            fwrite(pe, 1, sizeof(pe), fpe);
+            fclose(fpe);
+        }
+        FILE *fn = fopen(p_nul, "wb");
+        if (fn) {
+            uint8_t dat[100];
+            memset(dat, 'X', sizeof(dat));
+            for (int k = 0; k < 20; k++) dat[k * 5] = 0u; /* 20% NUL */
+            fwrite(dat, 1, sizeof(dat), fn);
+            fclose(fn);
+        }
+        FILE *fmz = fopen(p_mztxt, "wb");
+        if (fmz) { fputs("MZ-100 sensor report: all nominal.\n", fmz); fclose(fmz); }
+
+        char *out = NULL;
+        char err[512] = {0};
+        q4_cli_attach_rc_t r_pdf = q4_cli_read_attachment_file(p_pdf, 0u, &out, NULL, NULL, err, sizeof(err));
+        CHECK(r_pdf == Q4_CLI_ATTACH_ERR_BINARY_DOC && out == NULL &&
+              strstr(err, "is a binary PDF/Office archive; convert with pdftotext or open in the Harmony Android app for built-in PDF/Office/Vision reading.") != NULL,
+              "#977 %PDF- rejected cleanly with exact actionable Harmony/pdftotext hint");
+
+        q4_cli_attach_rc_t r_zip = q4_cli_read_attachment_file(p_zip, 0u, &out, NULL, NULL, err, sizeof(err));
+        CHECK(r_zip == Q4_CLI_ATTACH_ERR_BINARY_DOC && out == NULL &&
+              strstr(err, "is a binary PDF/Office archive; convert with pdftotext") != NULL,
+              "#977 PK\\x03\\x04 Office/ZIP rejected cleanly with exact actionable hint");
+
+        q4_cli_attach_rc_t r_elf = q4_cli_read_attachment_file(p_elf, 0u, &out, NULL, NULL, err, sizeof(err));
+        q4_cli_attach_rc_t r_pe  = q4_cli_read_attachment_file(p_pe,  0u, &out, NULL, NULL, err, sizeof(err));
+        q4_cli_attach_rc_t r_nul = q4_cli_read_attachment_file(p_nul, 0u, &out, NULL, NULL, err, sizeof(err));
+        const uint8_t macho_hdr[8] = { 0xCFu, 0xFAu, 0xEDu, 0xFEu, 0x0Cu, 0x00u, 0x00u, 0x01u };
+        q4_cli_attach_rc_t r_mac = q4_cli_detect_binary(macho_hdr, sizeof(macho_hdr));
+        q4_cli_attach_rc_t r_mzt = q4_cli_read_attachment_file(p_mztxt, 0u, &out, NULL, NULL, err, sizeof(err));
+        CHECK(r_elf == Q4_CLI_ATTACH_ERR_BINARY_RAW &&
+              r_pe  == Q4_CLI_ATTACH_ERR_BINARY_RAW &&
+              r_nul == Q4_CLI_ATTACH_ERR_BINARY_RAW &&
+              r_mac == Q4_CLI_ATTACH_ERR_BINARY_RAW &&
+              r_mzt == Q4_CLI_ATTACH_OK && out != NULL &&
+              strstr(out, "MZ-100 sensor report") != NULL,
+              "#977 ELF/Mach-O/PE/>10%%-NUL rejected cleanly; plain text starting with 'MZ' accepted");
+        free(out);
+    }
+
+    /* 4. >2 MiB per-file truncation guard + <=4 MiB total cap across repeatable --file */
+    {
+        const size_t big_sz = 2u * 1024u * 1024u + 512u * 1024u; /* 2.5 MiB */
+        char *chunk = (char *)malloc(4096u);
+        if (chunk) {
+            memset(chunk, 'A', 4095u);
+            chunk[4095u] = '\n';
+            FILE *fb = fopen(p_big, "wb");
+            if (fb) {
+                for (size_t off = 0u; off < big_sz; off += 4096u) {
+                    fwrite(chunk, 1u, 4096u, fb);
+                }
+                fclose(fb);
+            }
+            free(chunk);
+        }
+        char *txt = NULL;
+        size_t tlen = 0u;
+        bool trunc = false;
+        char err[512] = {0};
+        q4_cli_attach_rc_t r1 = q4_cli_read_attachment_file(
+            p_big, Q4_CLI_FILE_MAX_BYTES, &txt, &tlen, &trunc, err, sizeof(err));
+        CHECK(r1 == Q4_CLI_ATTACH_OK && txt != NULL && trunc &&
+              tlen <= Q4_CLI_FILE_MAX_BYTES &&
+              strstr(txt, "[... truncated at file size limit ...]") != NULL,
+              "#977 >2 MiB file cleanly capped <= 2 MiB with truncation marker");
+        free(txt);
+
+        const char *three[3] = { p_big, p_big, p_big };
+        char *comb = NULL;
+        size_t clen = 0u;
+        q4_cli_attach_rc_t r3 = q4_cli_build_attached_prompt(
+            three, 3u, "Done?", &comb, &clen, err, sizeof(err));
+        CHECK(r3 == Q4_CLI_ATTACH_OK && comb != NULL &&
+              clen <= Q4_CLI_FILE_TOTAL_MAX_BYTES + 4096u &&
+              strstr(comb, "[... omitted: 4 MiB total attachment limit reached ...]") != NULL &&
+              strstr(comb, "Done?") != NULL,
+              "#977 repeatable --file enforces <= 4 MiB total cap cleanly");
+        free(comb);
+    }
+
+    /* 5. Missing file & basename sanitization */
+    {
+        char *out = NULL;
+        char err[512] = {0};
+        q4_cli_attach_rc_t rm = q4_cli_read_attachment_file(p_miss, 0u, &out, NULL, NULL, err, sizeof(err));
+        char bn[64] = {0};
+        q4_cli_extract_safe_basename("docs\\notes\\a\"b<c>.txt", bn, sizeof(bn));
+        CHECK(rm == Q4_CLI_ATTACH_ERR_IO && out == NULL && err[0] != '\0' &&
+              strcmp(bn, "a_b_c_.txt") == 0,
+              "#977 missing file returns clean IO error & basename attribute is sanitized");
+    }
+
+    unlink(p_md); unlink(p_code); unlink(p_html); unlink(p_pdf); unlink(p_zip);
+    unlink(p_elf); unlink(p_pe); unlink(p_nul); unlink(p_mztxt); unlink(p_big);
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -17725,6 +18679,10 @@ int main(void) {
     test_v120_pass_b_gpu_916();
     test_v120_944_win1_and_win2();
     test_v120_950_951_unified_and_moewait();
+    test_v130_965_d05_prefetch();
+    test_v130_1028_d05_stress_10k();
+    test_v130_1038_d05_zero_worker_sync();
+    test_v130_977_cli_file_attach();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

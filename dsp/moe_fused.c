@@ -2368,41 +2368,51 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
     uint8_t *hmx_host_arena = NULL;
 #endif
     if (want_hmx_moe) {
+        q4_fitq_hmx_vtcm_layout_t mlay;
+        memset(&mlay, 0, sizeof(mlay));
         uint8_t *hmx_arena = NULL;
 #ifdef __hexagon__
         if (ctx->hmx_i8_verified >= 0 &&
             q4_session_hmx_available(ctx->sess) &&
-            vtcm != NULL && vtcm->moe.x_moe != NULL &&
-            vtcm->overlay_bytes >= (4352u + 2440u) * 1024u) {
-            if (ctx->hmx_i8_verified == 0) {
-                float me = 0.0f;
-                uint32_t fm = 0u;
-                q4_vtcm_preload_drain(ctx);
-                int src = q4_hmx_i8_selftest_vtcm(vtcm, &me, &fm);
-                if (src == Q4_OK && (fm & 0x02u) == 0u) {
-                    ctx->hmx_i8_verified = 1;
-                } else {
-                    ctx->hmx_i8_verified = -1;
+            vtcm != NULL && vtcm->overlay_base != NULL && vtcm->moe.x_moe != NULL &&
+            vtcm->moe.x_moe >= vtcm->overlay_base) {
+            const size_t x_off = (size_t)(vtcm->moe.x_moe - vtcm->overlay_base);
+            const size_t moe_hmx_budget = (vtcm->overlay_bytes > x_off) ? (vtcm->overlay_bytes - x_off) : 0u;
+            if (q4_fitq_hmx_plan_vtcm(&mlay, (uintptr_t)vtcm->moe.x_moe, moe_hmx_budget,
+                                      2048u, 2u, 128u * 1024u, 64u * 1024u, 0u, 0)) {
+                if (ctx->hmx_i8_verified == 0) {
+                    float me = 0.0f;
+                    uint32_t fm = 0u;
+                    q4_vtcm_preload_drain(ctx);
+                    int src = q4_hmx_i8_selftest_sess(ctx->sess, vtcm, &me, &fm);
+                    if (src == Q4_OK && fm == 0u) {
+                        ctx->hmx_i8_verified = 1;
+                    } else {
+                        ctx->hmx_i8_verified = -1;
+                    }
                 }
-            }
-            if (ctx->hmx_i8_verified > 0) {
-                hmx_arena = vtcm->moe.x_moe; /* +4,352..+6,792 KiB (disjoint from vslot[0..1]!) */
+                if (ctx->hmx_i8_verified > 0) {
+                    hmx_arena = vtcm->moe.x_moe; /* disjoint from vslot[0..1], 4 MiB TLB safe! */
+                }
             }
         }
 #else
-        hmx_host_arena = (uint8_t *)moe_alloc_aligned_128(2440u * 1024u);
-        hmx_arena = hmx_host_arena;
+        if (q4_fitq_hmx_plan_vtcm(&mlay, 0u, 2440u * 1024u,
+                                  2048u, 2u, 128u * 1024u, 64u * 1024u, 0u, 0)) {
+            hmx_host_arena = (uint8_t *)moe_alloc_aligned_128(mlay.total_bytes);
+            hmx_arena = hmx_host_arena;
+        }
 #endif
-        if (hmx_arena != NULL) {
+        if (hmx_arena != NULL && mlay.valid) {
             p->use_hmx_moe      = 1;
-            p->hmx_act_crot[0]  = hmx_arena + 0u;
-            p->hmx_act_crot[1]  = hmx_arena + 128u * 1024u;
-            p->hmx_wgt_crot[0]  = hmx_arena + 256u * 1024u;
-            p->hmx_wgt_crot[1]  = hmx_arena + 1280u * 1024u;
-            p->hmx_out_crot[0]  = hmx_arena + 2304u * 1024u;
-            p->hmx_out_crot[1]  = hmx_arena + 2368u * 1024u;
-            p->hmx_bias_buf[0]  = (uint32_t *)(hmx_arena + 2432u * 1024u);
-            p->hmx_bias_buf[1]  = (uint32_t *)(hmx_arena + 2436u * 1024u);
+            p->hmx_act_crot[0]  = hmx_arena + mlay.off_act[0];
+            p->hmx_act_crot[1]  = hmx_arena + mlay.off_act[1];
+            p->hmx_wgt_crot[0]  = hmx_arena + mlay.off_wgt[0];
+            p->hmx_wgt_crot[1]  = hmx_arena + mlay.off_wgt[1];
+            p->hmx_out_crot[0]  = hmx_arena + mlay.off_out[0];
+            p->hmx_out_crot[1]  = hmx_arena + mlay.off_out[1];
+            p->hmx_bias_buf[0]  = (uint32_t *)(hmx_arena + mlay.off_bias[0]);
+            p->hmx_bias_buf[1]  = (uint32_t *)(hmx_arena + mlay.off_bias[1]);
 
             uint8_t *ddr_ws = (uint8_t *)ctx->buf_fwht_rot;
             p->hmx_dst_swz    = (float    *)(ddr_ws + 0u);
@@ -2926,6 +2936,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     const size_t rl_used = ((size_t)batch_k * n_exp + 31u) & ~(size_t)31u;
     float *probs = r_logits + rl_used;
     q4_linear_f32(ctx, w_router, x_in, batch_k, 0u, n_exp, step_flags, r_logits, n_exp);
+    q4_d05_on_real_router(ctx, layer_id, r_logits, batch_k, n_exp, step_flags);
     q4_dbg_emit(ctx, 0u, layer_id, "moe_router_logits",
                 r_logits + (size_t)(batch_k - 1u) * n_exp, n_exp * sizeof(float));
 
@@ -3230,6 +3241,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         prof->exp_hits   += n_hits;
         prof->exp_misses += n_real_misses;
     }
+    q4_d05_on_layer_misses(ctx, layer_id, batch_k, n_real_misses, step_flags);
     if (chdr) {
         __atomic_fetch_add(&chdr->total_hits,   n_hits,        __ATOMIC_RELAXED);
         __atomic_fetch_add(&chdr->total_misses, n_real_misses, __ATOMIC_RELAXED);

@@ -3041,6 +3041,68 @@ q4_hvx_memcpy_128b_v81:
 }
     .size q4_hvx_memcpy_128b_v81, .-q4_hvx_memcpy_128b_v81
 
+/* Non-temporal destination 128B HVX copy (L1D-hot src -> cold DDR dst; 0 RFO, 0 L1D/L2 thrash). */
+    .p2align 5
+    .globl q4_hvx_memcpy_128b_nt_dst_v81
+    .type  q4_hvx_memcpy_128b_nt_dst_v81, @function
+q4_hvx_memcpy_128b_nt_dst_v81:
+{
+    p0 = cmp.gtu(r2, #0)
+    if (!p0.new) jumpr:nt r31
+    r3 = add(r2, #-1)
+}
+{
+    v0 = vmem(r1++#1)
+    p0 = cmp.gtu(r3, #0)
+    if (!p0.new) jump:nt .Lhvxcpy_ntdst_last
+}
+{
+    loop0(.Lhvxcpy_ntdst_loop, r3)
+}
+    .falign
+.Lhvxcpy_ntdst_loop:
+{
+    vmem(r0++#1):nt = v0
+    v0 = vmem(r1++#1)
+}:endloop0
+.Lhvxcpy_ntdst_last:
+{
+    vmem(r0+#0):nt = v0
+    jumpr r31
+}
+    .size q4_hvx_memcpy_128b_nt_dst_v81, .-q4_hvx_memcpy_128b_nt_dst_v81
+
+/* Non-temporal source 128B HVX copy (cold DDR src -> L2-warm dst; 1 packet/128B!). */
+    .p2align 5
+    .globl q4_hvx_memcpy_128b_nt_src_v81
+    .type  q4_hvx_memcpy_128b_nt_src_v81, @function
+q4_hvx_memcpy_128b_nt_src_v81:
+{
+    p0 = cmp.gtu(r2, #0)
+    if (!p0.new) jumpr:nt r31
+    r3 = add(r2, #-1)
+}
+{
+    v0 = vmem(r1++#1):nt
+    p0 = cmp.gtu(r3, #0)
+    if (!p0.new) jump:nt .Lhvxcpy_ntsrc_last
+}
+{
+    loop0(.Lhvxcpy_ntsrc_loop, r3)
+}
+    .falign
+.Lhvxcpy_ntsrc_loop:
+{
+    vmem(r0++#1) = v0
+    v0 = vmem(r1++#1):nt
+}:endloop0
+.Lhvxcpy_ntsrc_last:
+{
+    vmem(r0+#0) = v0
+    jumpr r31
+}
+    .size q4_hvx_memcpy_128b_nt_src_v81, .-q4_hvx_memcpy_128b_nt_src_v81
+
 /* =========================================================================
  * void q4_hvx_sigmoid_f32_v81(float *out, const float *x, uint32_t n_elems)
  *   out[i] = 1.0f / (1.0f + exp(-x[i])), in-place safe (out == x).

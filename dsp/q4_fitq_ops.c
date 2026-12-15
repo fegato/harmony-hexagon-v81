@@ -375,6 +375,14 @@ void q4_fitq_rot_in_inplace(float *x, uint32_t n_cols, uint16_t rot_in, const ui
         q4_hvx_fwht512_presign_f32_v81(x, in_signs, n_cols >> 9);
     } else if (rot_in == 128u && (n_cols & 127u) == 0u) {
         q4_hvx_fwht128_presign_f32_v81(x, in_signs, n_cols >> 7);
+    } else if (rot_in <= 1u) {
+#ifdef __hexagon__
+        if (in_signs && (n_cols & 31u) == 0u && ((uintptr_t)x & 127u) == 0u) {
+            fq_apply_signs_hvx((HVX_Vector *)x, in_signs, n_cols >> 5);
+            return;
+        }
+#endif
+        fitq_apply_signs_scalar(x, in_signs, n_cols);
     } else {
         fitq_apply_signs_scalar(x, in_signs, n_cols);
         if (rot_in > 1u && (rot_in & (rot_in - 1u)) == 0u && (n_cols % rot_in) == 0u) {
@@ -386,6 +394,23 @@ void q4_fitq_rot_in_inplace(float *x, uint32_t n_cols, uint16_t rot_in, const ui
 void q4_fitq_rot_out_inplace(float *y, uint32_t n_rows, uint16_t rot_out, const uint8_t *out_signs) {
     if (rot_out == 128u && (n_rows & 127u) == 0u) {
         q4_hvx_fwht128_postsign_f32_v81(y, out_signs, n_rows >> 7);
+    } else if (rot_out == 512u && (n_rows & 511u) == 0u) {
+        q4_hvx_fwht512_presign_f32_v81(y, NULL, n_rows >> 9);
+#ifdef __hexagon__
+        if (out_signs && ((uintptr_t)y & 127u) == 0u) {
+            fq_apply_signs_hvx((HVX_Vector *)y, out_signs, n_rows >> 5);
+            return;
+        }
+#endif
+        fitq_apply_signs_scalar(y, out_signs, n_rows);
+    } else if (rot_out <= 1u) {
+#ifdef __hexagon__
+        if (out_signs && (n_rows & 31u) == 0u && ((uintptr_t)y & 127u) == 0u) {
+            fq_apply_signs_hvx((HVX_Vector *)y, out_signs, n_rows >> 5);
+            return;
+        }
+#endif
+        fitq_apply_signs_scalar(y, out_signs, n_rows);
     } else {
         if (rot_out > 1u && (rot_out & (rot_out - 1u)) == 0u && (n_rows % rot_out) == 0u) {
             fitq_fwht_scalar_inplace(y, rot_out, n_rows / rot_out);

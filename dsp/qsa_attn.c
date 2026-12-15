@@ -3713,6 +3713,47 @@ static __attribute__((noinline)) int qsa_qk_norm_rope_kv_run(
     return Q4_OK;
 }
 
+/* #1037: 8T parallel HVX NT-source copy/de-interleave for OP=16(DENSE_BATCHED) QSA! */
+typedef struct {
+    const float *pre_q;
+    const float *pre_aux;
+    float       *q_full;
+    float       *k_raw;
+    float       *v_raw;
+    float       *iq_raw;
+    float       *ik_raw;
+    uint32_t     batch_k;
+    int          use_hvx_nt;
+} qsa_dense_copy_job_t;
+
+static void qsa_dense_copy_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const qsa_dense_copy_job_t *j = (const qsa_dense_copy_job_t *)arg;
+    for (uint32_t t = wid; t < j->batch_k; t += nw) {
+        const float *sq = j->pre_q   + (size_t)t * 8192u;
+        const float *sa = j->pre_aux + (size_t)t * 1664u;
+        float       *dq = j->q_full  + (size_t)t * 8192u;
+        float       *dk = j->k_raw   + (size_t)t * 512u;
+        float       *dv = j->v_raw   + (size_t)t * 512u;
+        float       *di = j->iq_raw  + (size_t)t * 512u;
+        float       *dx = j->ik_raw  + (size_t)t * 128u;
+#ifdef __hexagon__
+        if (j->use_hvx_nt) {
+            q4_hvx_memcpy_128b_nt_src_v81(dq, sq,         256u);
+            q4_hvx_memcpy_128b_nt_src_v81(dk, sa +    0u,  16u);
+            q4_hvx_memcpy_128b_nt_src_v81(dv, sa +  512u,  16u);
+            q4_hvx_memcpy_128b_nt_src_v81(di, sa + 1024u,  16u);
+            q4_hvx_memcpy_128b_nt_src_v81(dx, sa + 1536u,   4u);
+            continue;
+        }
+#endif
+        memcpy(dq, sq,         8192u * sizeof(float));
+        memcpy(dk, sa +    0u,  512u * sizeof(float));
+        memcpy(dv, sa +  512u,  512u * sizeof(float));
+        memcpy(di, sa + 1024u,  512u * sizeof(float));
+        memcpy(dx, sa + 1536u,  128u * sizeof(float));
+    }
+}
+
 /* =========================================================================
  * QSA Layer Forward (Trunk layers 3,7,..,39 & MTP layer 40)
  * ========================================================================= */
@@ -3858,15 +3899,25 @@ static int q4_qsa_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     }
 #endif
     if (pre_q) {
-        /* Wave-13C: Copy pre_q [K, 8192] & de-interleave pre_aux_1664 [K, 1664] (k,v,iq,ik).
-         * After this loop, pre_q & pre_aux_1664 are never read again (o_gated_out aliasing-safe!). */
-        memcpy(q_full, pre_q, (size_t)batch_k * 8192u * sizeof(float));
-        for (uint32_t t = 0u; t < batch_k; ++t) {
-            const float *at = pre_aux_1664 + (size_t)t * 1664u;
-            memcpy(k_raw  + (size_t)t * 512u, at +    0u, 512u * sizeof(float));
-            memcpy(v_raw  + (size_t)t * 512u, at +  512u, 512u * sizeof(float));
-            memcpy(iq_raw + (size_t)t * 512u, at + 1024u, 512u * sizeof(float));
-            memcpy(ik_raw + (size_t)t * 128u, at + 1536u, 128u * sizeof(float));
+        /* Wave-13C (#1037): 8T parallel HVX NT-read copy of pre_q [K, 8192] & pre_aux_1664 [K, 1664].
+         * After this dispatch, pre_q & pre_aux_1664 are never read again (o_gated_out aliasing-safe!). */
+        qsa_dense_copy_job_t cj;
+        cj.pre_q      = pre_q;
+        cj.pre_aux    = pre_aux_1664;
+        cj.q_full     = q_full;
+        cj.k_raw      = k_raw;
+        cj.v_raw      = v_raw;
+        cj.iq_raw     = iq_raw;
+        cj.ik_raw     = ik_raw;
+        cj.batch_k    = batch_k;
+        cj.use_hvx_nt = (!use_ref &&
+                         (((uintptr_t)q_full | (uintptr_t)pre_q | (uintptr_t)pre_aux_1664 |
+                           (uintptr_t)k_raw | (uintptr_t)v_raw | (uintptr_t)iq_raw |
+                           (uintptr_t)ik_raw) & 127u) == 0u) ? 1 : 0;
+        if (batch_k > 1u && q4_session_n_workers(ctx->sess) > 1u) {
+            q4_pool_dispatch(ctx->sess, qsa_dense_copy_worker, &cj);
+        } else {
+            qsa_dense_copy_worker(&cj, 0u, 1u);
         }
     } else
 #ifdef __hexagon__

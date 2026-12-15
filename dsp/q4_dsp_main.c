@@ -1084,7 +1084,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             cpl->out_val[3] = (uint64_t)s->hmx_available;
             cpl->flags     |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT | Q4_DSP_CAP_TWO_PASS_DENSE |
                               Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_TWO_PASS_K2048 |
-                              Q4_DSP_CAP_TWO_PASS_GPU_FUSE;
+                              Q4_DSP_CAP_TWO_PASS_GPU_FUSE | Q4_DSP_CAP_PREFETCH_D05;
             break;
         case Q4_OP_INIT: {
             if (ring) {

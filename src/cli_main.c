@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "cli_file_attach.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -91,6 +92,7 @@ static void print_usage(const char *prog) {
         "  --api-key <key>             Opt-in Bearer API key for /v1/* endpoints (default: open)\n"
         "  --prompt <text>             Single-shot prompt\n"
         "  --prompt-file <path>        Read single-shot prompt from file\n"
+        "  --file <path>               Attach text/MD/code/JSON/CSV/HTML file (repeatable, <=2MiB/file, <=4MiB total)\n"
         "  -i, --interactive           Interactive multi-turn Termux chat\n"
         "  --tier2-mode hybrid-cpu|dma40|trio|copy Tier-2 RAM mode (auto: dma40 on TRELLIS32, else hybrid-cpu)\n"
         "  --dma40-wb                  GATE-UMA-0 opt-in: map dma40 slabs via DELAYED_EXTENDED=18 WB|R (def: off)\n"
@@ -105,6 +107,7 @@ static void print_usage(const char *prog) {
         "  --gdn-hmx-pp / --no-gdn-hmx-pp Enable/disable Engine v1.1.0 2-Group Ping-Pong HMX GDN (env Q4_GDN_HMX_PP=0|1, def: on)\n"
         "  --gpu-pass-b / --no-gpu-pass-b Enable/disable Engine v1.2.0 Pass B NPU||Adreno CoopMat FP16 (env Q4_GPU_PASS_B=0|1, def: off)\n"
         "  --gpu-pass-b-frac <0..60>   %% of Pass B routed pairs offloaded to Adreno CoopMat FP16 (env Q4_GPU_PASS_B_FRAC, def: 34)\n"
+        "  --prefetch-d05 off|on|auto  Engine v1.3.0 Harmony D0.5 adaptive UFS 4.1 MoE prefetch (env Q4_PREFETCH_D05, def: off)\n"
         "  --bench-gdn-hmx-pp          Run live DSP kernel_id=12 GDN A/B microbench (K=64 & K=128, HVX bt32 vs HMX PP + cos)\n"
         "  --bench-kernel <id>         Run live DSP bench_kernel <id> (use_ref=1 vs 0; opt --bench-kernel-k <K> --bench-kernel-iters <N>)\n"
         "  --bench                     Run prefill + decode benchmark (table + JSON)\n"
@@ -421,9 +424,11 @@ typedef struct hist_msg {
 } hist_msg_t;
 
 static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
-                           const char *sys_prompt, uint32_t idle_power_ms, bool color) {
+                           const char *sys_prompt, const char *initial_attach,
+                           uint32_t idle_power_ms, bool color) {
     hist_msg_t *hist = NULL;
     size_t n_hist = 0, cap_hist = 0;
+    const char *pending_attach = (initial_attach && initial_attach[0]) ? initial_attach : NULL;
 
     printf("q4-npu %s (%s) — commands: /new, /think <off|low|high|xhigh>, /spec <off|mtp|dflash2|auto>, /stats, /quit\n",
            Q4_VERSION_STR, q4_engine_hw_info(eng)->backend);
@@ -490,7 +495,21 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
             hist = (hist_msg_t *)realloc(hist, cap_hist * sizeof(hist_msg_t));
         }
         hist[n_hist].role = strdup("user");
-        hist[n_hist].content = strdup(line);
+        if (pending_attach) {
+            size_t al = strlen(pending_attach);
+            size_t ll = strlen(line);
+            char *comb = (char *)malloc(al + ll + 1u);
+            if (comb) {
+                memcpy(comb, pending_attach, al);
+                memcpy(comb + al, line, ll + 1u);
+                hist[n_hist].content = comb;
+            } else {
+                hist[n_hist].content = strdup(line);
+            }
+            pending_attach = NULL;
+        } else {
+            hist[n_hist].content = strdup(line);
+        }
         hist[n_hist].reasoning = NULL;
         n_hist++;
 
@@ -562,6 +581,8 @@ int main(int argc, char **argv) {
     const char *api_key = NULL;
     const char *prompt = NULL;
     const char *prompt_file = NULL;
+    const char *attach_files[Q4_CLI_MAX_ATTACH_FILES];
+    size_t      n_attach_files = 0u;
     const char *sys_prompt = NULL;
     const char *bench_prefill = "512,1780,4096";
     int bench_decode = 128;
@@ -855,6 +876,17 @@ int main(int argc, char **argv) {
             ecfg.gpu_pass_b_frac = (uint32_t)gpf;
             ecfg.gpu_pass_b_frac_explicit = true;
         }
+        else if (strcmp(a, "--prefetch-d05") == 0) {
+            NEED_ARG();
+            const char *mval = argv[++i];
+            if (strcasecmp(mval, "off") != 0 && strcasecmp(mval, "on") != 0 &&
+                strcasecmp(mval, "auto") != 0) {
+                fprintf(stderr, "Invalid --prefetch-d05 '%s' (use off|on|auto)\n", mval);
+                return 2;
+            }
+            ecfg.prefetch_d05 = q4_parse_prefetch_d05_mode(mval, Q4_D05_OFF);
+            ecfg.prefetch_d05_explicit = true;
+        }
         else if (strcmp(a, "--bench-gdn-hmx-pp") == 0) { mode_bench_gdn_pp = true; }
         else if (strcmp(a, "--bench-kernel") == 0) {
             NEED_ARG();
@@ -975,6 +1007,14 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--api-key") == 0) { NEED_ARG(); api_key = argv[++i]; }
         else if (strcmp(a, "--prompt") == 0 || strcmp(a, "-p") == 0) { NEED_ARG(); prompt = argv[++i]; }
         else if (strcmp(a, "--prompt-file") == 0) { NEED_ARG(); prompt_file = argv[++i]; }
+        else if (strcmp(a, "--file") == 0) {
+            NEED_ARG();
+            if (n_attach_files >= Q4_CLI_MAX_ATTACH_FILES) {
+                fprintf(stderr, "Too many --file flags (max %u)\n", Q4_CLI_MAX_ATTACH_FILES);
+                return 2;
+            }
+            attach_files[n_attach_files++] = argv[++i];
+        }
         else if (strcmp(a, "-i") == 0 || strcmp(a, "--interactive") == 0) { mode_inter = true; }
         else if (strcmp(a, "--bench") == 0) { mode_bench = true; }
         else if (strcmp(a, "--bench-prefill") == 0) { NEED_ARG(); bench_prefill = argv[++i]; }
@@ -1137,21 +1177,55 @@ int main(int argc, char **argv) {
         return (drc == 0) ? 0 : 1;
     }
 
+    char *attached_prefix = NULL;
+    if (n_attach_files > 0u) {
+        char attach_err[512] = {0};
+        q4_cli_attach_rc_t arc = q4_cli_build_attached_prompt(
+            attach_files, n_attach_files, NULL, &attached_prefix, NULL,
+            attach_err, sizeof(attach_err));
+        if (arc != Q4_CLI_ATTACH_OK) {
+            fprintf(stderr, "%s\n", attach_err[0] ? attach_err
+                    : "[q4-npu] ERROR: failed to read --file attachment");
+            return 1;
+        }
+    }
+
     q4_engine_t *eng = q4_engine_open(&ecfg);
     if (!eng) {
         fprintf(stderr, "[q4-npu] FATAL: failed to initialize engine\n");
+        free(attached_prefix);
         return 1;
     }
 
     int rc = 0;
     char *owned_prompt = NULL;
+    char *combined_prompt = NULL;
     if (prompt_file) {
         owned_prompt = read_entire_file(prompt_file);
         if (!owned_prompt) {
             fprintf(stderr, "[q4-npu] ERROR: cannot read '%s'\n", prompt_file);
+            free(attached_prefix);
             q4_engine_close(eng); return 1;
         }
         prompt = owned_prompt;
+    }
+    if (attached_prefix && attached_prefix[0] && !mode_inter && !mode_serve &&
+        !mode_bench && !mode_info && !mode_bench_gdn_pp && bench_kernel_id < 0 &&
+        !tokenize_str && !mode_nop_check && !verify_dir) {
+        size_t alen = strlen(attached_prefix);
+        size_t plen = prompt ? strlen(prompt) : 0u;
+        combined_prompt = (char *)malloc(alen + plen + 1u);
+        if (!combined_prompt) {
+            fprintf(stderr, "[q4-npu] ERROR: out of memory assembling prompt\n");
+            free(attached_prefix);
+            free(owned_prompt);
+            q4_engine_close(eng);
+            return 1;
+        }
+        memcpy(combined_prompt, attached_prefix, alen);
+        if (plen > 0u) memcpy(combined_prompt + alen, prompt, plen);
+        combined_prompt[alen + plen] = '\0';
+        prompt = combined_prompt;
     }
 
     if (mode_info) {
@@ -1685,11 +1759,13 @@ int main(int argc, char **argv) {
         for (uint32_t vi = 0u; vi < 8u; vi++) free(vid_ts[vi]);
         q4_tools_free(cli_tools, n_cli_tools);
     } else if (mode_inter) {
-        rc = run_interactive(eng, &gp, sys_prompt, ecfg.idle_power_ms, use_color);
+        rc = run_interactive(eng, &gp, sys_prompt, attached_prefix, ecfg.idle_power_ms, use_color);
     } else {
         print_usage(argv[0]);
     }
 
+    free(combined_prompt);
+    free(attached_prefix);
     free(owned_prompt);
     q4_engine_close(eng);
     return rc;
