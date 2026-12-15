@@ -1000,6 +1000,243 @@ class TestPackImageQ4Img(unittest.TestCase):
             self.assertTrue(bool(c3d["flags"] & pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ))
             self.assertEqual(pk.verify_q4img(out_wan, verbose=False)["status"], "PASS")
 
+    def test_15_ming_bailing_te_real_layout_double_prefix_and_multisubdir(self) -> None:
+        """Verify real Ming-Image-0.2-Design TE layout: double model.model., vision., audio/image gates,
+        exact [512,2048]/[2048,512] W4_G64 expert alignment, and mllm/+connector/+mlp/ multi-subdir root."""
+        rng = np.random.default_rng(1313)
+        h, exp_inter, qkv_out, conn_h = 2048, 512, 3072, 1536
+        with tempfile.TemporaryDirectory() as td:
+            ming_root = Path(td) / "Ming-Image-0.2-Design"
+            mllm_dir = ming_root / "mllm"
+            conn_dir = ming_root / "connector"
+            mlp_dir = ming_root / "mlp"
+
+            # 1. mllm/ (2 shards, double model.model.* prefix, audio_gate/image_gate, vision.*, linear_proj.*)
+            mllm_s0: Dict[str, torch.Tensor] = {
+                "model.model.word_embeddings.weight": _seeded_bf16(rng, (64, h)),
+                "model.model.norm.weight": _seeded_bf16(rng, (h,), std=0.2),
+                "model.lm_head.weight": _seeded_bf16(rng, (64, h)),
+                # Layer 0: dense MLP + BailingMoeV2 attention naming
+                "model.model.layers.0.input_layernorm.weight": _seeded_bf16(rng, (h,), std=0.2),
+                "model.model.layers.0.post_attention_layernorm.weight": _seeded_bf16(rng, (h,), std=0.2),
+                "model.model.layers.0.attention.query_key_value.weight": _seeded_bf16(rng, (qkv_out, h)),
+                "model.model.layers.0.attention.dense.weight": _seeded_bf16(rng, (h, h)),
+                "model.model.layers.0.attention.q_norm.weight": _seeded_bf16(rng, (128,), std=0.2),
+                "model.model.layers.0.attention.k_norm.weight": _seeded_bf16(rng, (128,), std=0.2),
+                "model.model.layers.0.mlp.gate_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.0.mlp.up_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.0.mlp.down_proj.weight": _seeded_bf16(rng, (h, exp_inter)),
+                # Vision tower with real `vision.` prefix (must strip by default!)
+                "vision.blocks.0.attn.qkv.weight": _seeded_bf16(rng, (512, 512)),
+                "vision.blocks.31.mlp.down_proj.weight": _seeded_bf16(rng, (512, 512)),
+                "vision.merger.mlp.0.weight": _seeded_bf16(rng, (512, 512)),
+                "vision.patch_embed.proj.weight": _seeded_bf16(rng, (64, 3, 2, 14, 14)),
+                # In-mllm linear_proj -> Q4_IMG_ROLE_TE_CONNECTOR
+                "linear_proj.0.weight": _seeded_bf16(rng, (h, h)),
+                "linear_proj.0.bias": _seeded_bf16(rng, (h,), std=0.05),
+                "linear_proj.2.weight": _seeded_bf16(rng, (h, h)),
+                "linear_proj.2.bias": _seeded_bf16(rng, (h,), std=0.05),
+            }
+            mllm_s1: Dict[str, torch.Tensor] = {
+                # Layer 1: sparse MoE layer with exact real [512,2048] / [2048,512] experts + 3 modality gates
+                "model.model.layers.1.attention.query_key_value.weight": _seeded_bf16(rng, (qkv_out, h)),
+                "model.model.layers.1.attention.dense.weight": _seeded_bf16(rng, (h, h)),
+                "model.model.layers.1.mlp.gate.weight": _seeded_bf16(rng, (256, h)),
+                "model.model.layers.1.mlp.gate.expert_bias": _seeded_bf16(rng, (256,), std=0.02),
+                "model.model.layers.1.mlp.audio_gate.weight": _seeded_bf16(rng, (256, h)),
+                "model.model.layers.1.mlp.audio_gate.expert_bias": _seeded_bf16(rng, (256,), std=0.02),
+                "model.model.layers.1.mlp.image_gate.weight": _seeded_bf16(rng, (256, h)),
+                "model.model.layers.1.mlp.image_gate.expert_bias": _seeded_bf16(rng, (256,), std=0.02),
+                "model.model.layers.1.mlp.experts.0.gate_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.1.mlp.experts.0.up_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.1.mlp.experts.0.down_proj.weight": _seeded_bf16(rng, (h, exp_inter)),
+                "model.model.layers.1.mlp.experts.1.gate_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.1.mlp.experts.1.up_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.1.mlp.experts.1.down_proj.weight": _seeded_bf16(rng, (h, exp_inter)),
+                "model.model.layers.1.mlp.shared_experts.gate_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.1.mlp.shared_experts.up_proj.weight": _seeded_bf16(rng, (exp_inter, h)),
+                "model.model.layers.1.mlp.shared_experts.down_proj.weight": _seeded_bf16(rng, (h, exp_inter)),
+            }
+            _write_sharded_mock(
+                mllm_dir,
+                mllm_s0,
+                mllm_s1,
+                {
+                    "llm_config": {
+                        "hidden_size": h,
+                        "intermediate_size": 5120,
+                        "moe_intermediate_size": exp_inter,
+                        "num_attention_heads": 16,
+                        "num_key_value_heads": 4,
+                        "head_dim": None,  # ensure JSON null never triggers TypeError!
+                        "rope_theta": 600000.0,
+                        "rms_norm_eps": 1e-6,
+                    }
+                },
+            )
+
+            # 2. connector/ (2 shards, Qwen2-1.5B style keys that would collide without `connector.` prefix!)
+            conn_s0: Dict[str, torch.Tensor] = {
+                "model.embed_tokens.weight": _seeded_bf16(rng, (128, conn_h)),
+                "model.layers.0.self_attn.q_proj.weight": _seeded_bf16(rng, (conn_h, conn_h)),
+                "model.layers.1.mlp.down_proj.weight": _seeded_bf16(rng, (conn_h, conn_h)),
+            }
+            conn_s1: Dict[str, torch.Tensor] = {
+                "model.layers.9.mlp.down_proj.weight": _seeded_bf16(rng, (conn_h, conn_h)),
+                "model.norm.weight": _seeded_bf16(rng, (conn_h,), std=0.2),
+            }
+            _write_sharded_mock(conn_dir, conn_s0, conn_s1, {"hidden_size": conn_h})
+
+            # 3. mlp/ (single model.safetensors -> `projector.` prefix)
+            mlp_dir.mkdir(parents=True, exist_ok=True)
+            save_file(
+                {
+                    "proj_directvlm.0.weight": _seeded_bf16(rng, (conn_h, h)),
+                    "proj_in.0.weight": _seeded_bf16(rng, (conn_h, h)),
+                    "proj_in.0.bias": _seeded_bf16(rng, (conn_h,), std=0.05),
+                    "proj_out.0.weight": _seeded_bf16(rng, (h, conn_h)),
+                    "query_tokens_dict.16x16": _seeded_bf16(rng, (256, conn_h)),
+                },
+                str(mlp_dir / "model.safetensors"),
+            )
+
+            # A. Pack from Ming repo root (auto-ingests mllm/ + connector/ + mlp/, strips vision.* + lm_head)
+            out_root = Path(td) / "ming_te_full.q4img"
+            man = pk.pack_q4img(
+                arch_name="ming_bailing_te",
+                profile_name="q_max_w8",
+                src_path=ming_root,
+                out_path=out_root,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(man["arch_id"], pk.Q4_IMG_ARCH_MING_BAILING_TE)
+            self.assertEqual(man["license_spdx"], "MIT")
+            self.assertTrue(man["commercial_ok"])
+            self.assertEqual(man["ingested_subdirs"], ["mllm", "connector", "mlp"])
+            self.assertEqual(man["dropped_count"], 5)  # 1 lm_head + 4 vision.* keys
+            # mllm has layers 0..1 -> n_single_layers MUST stay 2 (not polluted to 10 by connector.model.layers.9!)
+            self.assertEqual(man["n_single_layers"], 2)
+
+            by_name = {t["name"]: t for t in man["tensors"]}
+
+            # Double-prefixed embeddings & final norm
+            emb = by_name["model.model.word_embeddings.weight"]
+            self.assertEqual(emb["role_id"], pk.Q4_IMG_ROLE_TE_EMBED_TOKENS)
+            self.assertEqual(emb["qtype"], pk.Q4_QT_BF16)
+            self.assertTrue(bool(emb["flags"] & pk.Q4_IMG_TFLAG_O_DIRECT_ROW))
+            self.assertEqual(by_name["model.model.norm.weight"]["role_id"], pk.Q4_IMG_ROLE_TE_FINAL_NORM)
+            self.assertEqual(by_name["model.model.norm.weight"]["qtype"], pk.Q4_QT_BF16)
+
+            # All 3 modality routers + expert_bias strictly pinned BF16 + FP32_ACCUM_REQ
+            for rname in (
+                "model.model.layers.1.mlp.gate.weight",
+                "model.model.layers.1.mlp.gate.expert_bias",
+                "model.model.layers.1.mlp.audio_gate.weight",
+                "model.model.layers.1.mlp.audio_gate.expert_bias",
+                "model.model.layers.1.mlp.image_gate.weight",
+                "model.model.layers.1.mlp.image_gate.expert_bias",
+            ):
+                rt = by_name[rname]
+                self.assertEqual(rt["role_id"], pk.Q4_IMG_ROLE_TE_MOE_ROUTER, rname)
+                self.assertEqual(rt["qtype"], pk.Q4_QT_BF16, rname)
+                self.assertTrue(bool(rt["flags"] & pk.Q4_IMG_TFLAG_BF16_PINNED), rname)
+                self.assertTrue(bool(rt["flags"] & pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ), rname)
+
+            # ALL 6 sparse routed expert weights ([512, 2048] & [2048, 512]) MUST pack as W4_G64!
+            for eidx in (0, 1):
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    ek = f"model.model.layers.1.mlp.experts.{eidx}.{proj}.weight"
+                    et = by_name[ek]
+                    self.assertEqual(et["role_id"], pk.Q4_IMG_ROLE_TE_MOE_EXPERTS, ek)
+                    self.assertEqual(et["qtype"], pk.Q4_QT_HVX_W4_G64, ek)
+                    self.assertEqual(et["byte_size"], 557056, ek)  # exact 17*K*(N/32) = 544 KiB
+
+            # Shared experts, attention (query_key_value + dense), dense layer-0 MLP -> Q8_G64
+            for w8k, exp_role in (
+                ("model.model.layers.0.attention.query_key_value.weight", pk.Q4_IMG_ROLE_TE_Q_PROJ),
+                ("model.model.layers.0.attention.dense.weight", pk.Q4_IMG_ROLE_TE_O_PROJ),
+                ("model.model.layers.0.mlp.gate_proj.weight", pk.Q4_IMG_ROLE_TE_GATE_PROJ),
+                ("model.model.layers.0.mlp.down_proj.weight", pk.Q4_IMG_ROLE_TE_DOWN_PROJ),
+                ("model.model.layers.1.mlp.shared_experts.gate_proj.weight", pk.Q4_IMG_ROLE_TE_MOE_SHARED),
+                ("model.model.layers.1.mlp.shared_experts.down_proj.weight", pk.Q4_IMG_ROLE_TE_MOE_SHARED),
+                ("linear_proj.0.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("linear_proj.2.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("connector.model.embed_tokens.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("connector.model.layers.0.self_attn.q_proj.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("connector.model.layers.1.mlp.down_proj.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("connector.model.layers.9.mlp.down_proj.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("projector.proj_directvlm.0.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("projector.proj_in.0.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+                ("projector.proj_out.0.weight", pk.Q4_IMG_ROLE_TE_CONNECTOR),
+            ):
+                wt = by_name[w8k]
+                self.assertEqual(wt["role_id"], exp_role, w8k)
+                self.assertEqual(wt["qtype"], pk.Q4_QT_HVX_Q8_G64, w8k)
+
+            # Query tokens stay BF16 even when 2D [256, 1536]
+            qt = by_name["projector.query_tokens_dict.16x16"]
+            self.assertEqual(qt["role_id"], pk.Q4_IMG_ROLE_TE_CONNECTOR)
+            self.assertEqual(qt["qtype"], pk.Q4_QT_BF16)
+            self.assertTrue(bool(qt["flags"] & pk.Q4_IMG_TFLAG_BF16_PINNED))
+
+            # Vision keys must be completely absent by default
+            self.assertFalse(any(t["role_id"] == pk.Q4_IMG_ROLE_TE_VISION for t in man["tensors"]))
+
+            # Verify header picked up nested llm_config geometry cleanly (despite head_dim=None!)
+            with open(out_root, "rb") as f:
+                hdr = pk.unpack_img_header(f.read(4096))
+            self.assertEqual(hdr["hidden_size"], h)
+            self.assertEqual(hdr["mlp_dim"], exp_inter)
+            self.assertEqual(hdr["head_dim"], 128)
+            self.assertEqual(hdr["n_kv_heads"], 4)
+
+            # Full round-trip --verify --verify-ref against Ming repo root!
+            vres = pk.verify_q4img(out_root, ref_src_path=ming_root, verbose=False)
+            self.assertEqual(vres["status"], "PASS")
+            self.assertGreaterEqual(vres["ref_cos_min"], 0.99)
+
+            # B. Pack single mllm/ subdir directly (standalone mode)
+            out_mllm_only = Path(td) / "ming_te_mllm_only.q4img"
+            man_m = pk.pack_q4img(
+                arch_name="ming_bailing_te",
+                profile_name="q_max_w8",
+                src_path=mllm_dir,
+                out_path=out_mllm_only,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(man_m["ingested_subdirs"], [])
+            self.assertFalse(any(t["name"].startswith(("connector.", "projector.")) for t in man_m["tensors"]))
+            self.assertEqual(pk.verify_q4img(out_mllm_only, ref_src_path=mllm_dir, verbose=False)["status"], "PASS")
+
+            # C. Pack Ming repo root with --keep-vision (retains all 4 vision.* keys including 5D Conv3d!)
+            out_vis = Path(td) / "ming_te_vis.q4img"
+            man_v = pk.pack_q4img(
+                arch_name="ming_bailing_te",
+                profile_name="q_max_w8",
+                src_path=ming_root,
+                out_path=out_vis,
+                keep_vision=True,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(man_v["dropped_count"], 1)  # only model.lm_head.weight dropped
+            vis_tensors = [t for t in man_v["tensors"] if t["role_id"] == pk.Q4_IMG_ROLE_TE_VISION]
+            self.assertEqual(len(vis_tensors), 4)
+            self.assertEqual(pk.verify_q4img(out_vis, ref_src_path=ming_root, verbose=False)["status"], "PASS")
+
+            # D. Fail-closed: non-TE arch pointing at repo root MUST NOT accidentally ingest mllm/
+            with self.assertRaises(FileNotFoundError):
+                pk.pack_q4img(
+                    arch_name="ming_image_02",
+                    profile_name="fp8_e4m3",
+                    src_path=ming_root,
+                    out_path=Path(td) / "should_fail_dit.q4img",
+                    device_str="cpu",
+                    verbose=False,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1388,63 +1388,108 @@ def load_preview_proj(path: Optional[Path]) -> np.ndarray:
 # =============================================================================
 
 class StreamingSafetensorsSource:
-    """Header-only indexed safetensors source supporting single files & multi-shard directories."""
+    """Header-only indexed safetensors source supporting single files, multi-shard dirs,
+    and Ming-Image multi-subdir TE roots (`mllm/` + `connector/` + `mlp/`)."""
 
-    def __init__(self, src_path: Path) -> None:
+    def __init__(self, src_path: Path, *, allow_ming_te_subdirs: bool = True) -> None:
         self.src_path = Path(src_path)
         if not self.src_path.exists():
             raise FileNotFoundError(f"Source path does not exist: {self.src_path}")
 
         self.shard_paths: List[Path] = []
         self.key_to_shard: Dict[str, Path] = {}
+        self.key_to_raw_key: Dict[str, str] = {}
         self.key_shapes: Dict[str, Tuple[int, ...]] = {}
         self.key_dtypes: Dict[str, str] = {}
         self.config: Dict[str, Any] = {}
+        self.ingested_subdirs: List[str] = []
 
         if self.src_path.is_file():
             if self.src_path.suffix == ".json" and self.src_path.name.endswith(".index.json"):
-                self._load_from_index(self.src_path)
+                shards = self._shards_from_index(self.src_path)
+                self._ingest_shards(shards, key_prefix="")
             else:
-                self.shard_paths = [self.src_path]
-                self._scan_shards()
+                self._ingest_shards([self.src_path], key_prefix="")
         else:
-            # Directory: check config.json and optional *.safetensors.index.json
-            cfg_path = self.src_path / "config.json"
-            if cfg_path.is_file():
-                try:
-                    self.config = json.loads(cfg_path.read_text(encoding="utf-8"))
-                except Exception:
-                    self.config = {}
-            idx_files = sorted(self.src_path.glob("*.safetensors.index.json"))
-            if idx_files:
-                self._load_from_index(idx_files[0])
+            # Directory: check direct safetensors/index first; if absent and Ming TE root,
+            # auto-ingest mllm/ (raw keys), connector/ ("connector."), and mlp/ ("projector.")
+            shards = self._discover_dir_shards(self.src_path)
+            if shards:
+                self._load_config_from_dir(self.src_path)
+                self._ingest_shards(shards, key_prefix="")
+            elif allow_ming_te_subdirs and (self.src_path / "mllm").is_dir():
+                mllm_dir = self.src_path / "mllm"
+                mllm_shards = self._discover_dir_shards(mllm_dir)
+                if not mllm_shards:
+                    raise FileNotFoundError(f"No .safetensors files found in {mllm_dir}")
+                self._load_config_from_dir(mllm_dir)
+                self._ingest_shards(mllm_shards, key_prefix="")
+                self.ingested_subdirs.append("mllm")
+
+                for sub_name, key_pfx in (("connector", "connector."), ("mlp", "projector.")):
+                    sub_dir = self.src_path / sub_name
+                    if sub_dir.is_dir():
+                        sub_shards = self._discover_dir_shards(sub_dir)
+                        if sub_shards:
+                            self._ingest_shards(sub_shards, key_prefix=key_pfx)
+                            self.ingested_subdirs.append(sub_name)
             else:
-                self.shard_paths = sorted(self.src_path.glob("*.safetensors"))
-                if not self.shard_paths:
-                    raise FileNotFoundError(f"No .safetensors files found in {self.src_path}")
-                self._scan_shards()
+                raise FileNotFoundError(f"No .safetensors files found in {self.src_path}")
 
         self._cached_shard: Optional[Path] = None
         self._cached_handle: Any = None
 
-    def _load_from_index(self, idx_path: Path) -> None:
+    @staticmethod
+    def _shards_from_index(idx_path: Path) -> List[Path]:
         data = json.loads(idx_path.read_text(encoding="utf-8"))
         wmap = data.get("weight_map", {})
         shard_names = sorted(set(wmap.values()))
-        self.shard_paths = [idx_path.parent / sn for sn in shard_names]
-        for sp in self.shard_paths:
+        shards = [idx_path.parent / sn for sn in shard_names]
+        for sp in shards:
             if not sp.is_file():
                 raise FileNotFoundError(f"Missing shard referenced by index: {sp}")
-        self._scan_shards()
+        return shards
 
-    def _scan_shards(self) -> None:
-        for sp in self.shard_paths:
+    def _discover_dir_shards(self, dir_path: Path) -> List[Path]:
+        idx_files = sorted(dir_path.glob("*.safetensors.index.json"))
+        if idx_files:
+            return self._shards_from_index(idx_files[0])
+        return sorted(dir_path.glob("*.safetensors"))
+
+    def _load_config_from_dir(self, dir_path: Path) -> None:
+        cfg_path = dir_path / "config.json"
+        if cfg_path.is_file():
+            try:
+                raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict):
+                    merged = dict(raw_cfg)
+                    # Multimodal checkpoints (e.g. Ming BailingMM) nest LLM fields under llm_config/text_config
+                    for nested_k in ("llm_config", "text_config"):
+                        sub = raw_cfg.get(nested_k)
+                        if isinstance(sub, dict):
+                            for k, v in sub.items():
+                                if merged.get(k) is None and v is not None:
+                                    merged[k] = v
+                    self.config = merged
+            except Exception:
+                self.config = {}
+
+    def _ingest_shards(self, shards: Sequence[Path], *, key_prefix: str = "") -> None:
+        for sp in shards:
+            self.shard_paths.append(sp)
             with safe_open(str(sp), framework="pt", device="cpu") as f:
-                for k in f.keys():
-                    sl = f.get_slice(k)
-                    self.key_to_shard[k] = sp
-                    self.key_shapes[k] = tuple(int(d) for d in sl.get_shape())
-                    self.key_dtypes[k] = str(sl.get_dtype())
+                for raw_k in f.keys():
+                    exposed_k = raw_k if (not key_prefix or raw_k.startswith(key_prefix)) else f"{key_prefix}{raw_k}"
+                    if exposed_k in self.key_to_shard:
+                        raise ValueError(
+                            f"Duplicate exposed tensor key {exposed_k!r} across shards "
+                            f"{self.key_to_shard[exposed_k]} and {sp}"
+                        )
+                    sl = f.get_slice(raw_k)
+                    self.key_to_shard[exposed_k] = sp
+                    self.key_to_raw_key[exposed_k] = raw_k
+                    self.key_shapes[exposed_k] = tuple(int(d) for d in sl.get_shape())
+                    self.key_dtypes[exposed_k] = str(sl.get_dtype())
 
     def keys(self) -> List[str]:
         return list(self.key_to_shard.keys())
@@ -1457,23 +1502,32 @@ class StreamingSafetensorsSource:
 
     def get_tensor(self, key: str) -> torch.Tensor:
         sp = self.key_to_shard[key]
+        raw_k = self.key_to_raw_key[key]
         if self._cached_shard != sp:
             self.close()
             handle = safe_open(str(sp), framework="pt", device="cpu")
             handle.__enter__()
             self._cached_handle = handle
             self._cached_shard = sp
-        return self._cached_handle.get_tensor(key)
+        return self._cached_handle.get_tensor(raw_k)
+
+    def _shard_label(self, sp: Path) -> str:
+        if self.src_path.is_dir():
+            try:
+                return sp.relative_to(self.src_path).as_posix()
+            except ValueError:
+                return sp.name
+        return sp.name
 
     def compute_source_sha256(self) -> bytes:
         """Deterministic streaming FIPS 180-4 digest across all source safetensors shards."""
         h_all = hashlib.sha256()
-        for sp in sorted(self.shard_paths, key=lambda p: p.name):
+        for sp in sorted(self.shard_paths, key=self._shard_label):
             h_file = hashlib.sha256()
             with open(sp, "rb") as f:
                 for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
                     h_file.update(chunk)
-            h_all.update(sp.name.encode("utf-8"))
+            h_all.update(self._shard_label(sp).encode("utf-8"))
             h_all.update(b":")
             h_all.update(h_file.digest())
         return h_all.digest()
@@ -1645,10 +1699,14 @@ _SENSITIVE_Q8_ROLES = frozenset({
 
 
 def _strip_common_prefix(key: str) -> str:
-    for pfx in ("model.diffusion_model.", "transformer.", "diffusion_model.", "model."):
-        if key.startswith(pfx):
-            return key[len(pfx):]
-    return key
+    k = key
+    for pfx in ("model.diffusion_model.", "transformer.", "diffusion_model."):
+        if k.startswith(pfx):
+            k = k[len(pfx):]
+            break
+    while k.startswith("model."):
+        k = k[6:]
+    return k
 
 
 def _map_flux2_role(key: str) -> Tuple[int, int]:
@@ -1839,11 +1897,11 @@ def _map_vae_role(key: str) -> Tuple[int, int]:
 
 
 def _map_ming_bailing_te_role(key: str) -> Tuple[int, int]:
-    """Map BailingMoeV2 (Ling-Mini-2.0) MoE TE + Qwen2-1.5B connector + optional vision tower."""
-    if re.match(r"^(?:model\.)?(?:visual|vision_model|vision_tower|vision_proj)\.", key):
+    """Map BailingMoeV2 (Ling-Mini-2.0) MoE TE + Qwen2-1.5B connector + mlp projector + optional vision tower."""
+    if re.match(r"^(?:model\.)*(?:vision|visual|vision_model|vision_tower|vision_proj)\.", key):
         m = re.search(r"(?:blocks|layers)\.(\d+)\.", key)
         return Q4_IMG_ROLE_TE_VISION, (int(m.group(1)) if m else -1)
-    if re.match(r"^(?:connector|conditioning|mlp_projector|projector)\.", key):
+    if re.match(r"^(?:model\.)*(?:connector|conditioning|mlp_projector|projector|linear_proj)\.", key):
         m = re.search(r"(?:layers|blocks)\.(\d+)\.", key)
         return Q4_IMG_ROLE_TE_CONNECTOR, (int(m.group(1)) if m else -1)
     k = _strip_common_prefix(key)
@@ -1858,7 +1916,7 @@ def _map_ming_bailing_te_role(key: str) -> Tuple[int, int]:
             return Q4_IMG_ROLE_TE_MOE_EXPERTS, bid
         if "shared_experts" in sub:
             return Q4_IMG_ROLE_TE_MOE_SHARED, bid
-        if re.search(r"(?:^|\.)mlp\.gate\.weight$", sub) or "router" in sub:
+        if re.search(r"(?:^|\.)mlp\.(?:gate|audio_gate|image_gate)\.(?:weight|bias|expert_bias)$", sub) or "router" in sub:
             return Q4_IMG_ROLE_TE_MOE_ROUTER, bid
         if "input_layernorm" in sub:
             return Q4_IMG_ROLE_TE_INPUT_NORM, bid
@@ -1870,11 +1928,11 @@ def _map_ming_bailing_te_role(key: str) -> Tuple[int, int]:
             return Q4_IMG_ROLE_TE_K_PROJ, bid
         if "v_proj" in sub:
             return Q4_IMG_ROLE_TE_V_PROJ, bid
-        if "o_proj" in sub or "dense.weight" in sub:
+        if "o_proj" in sub or re.search(r"(?:^|\.)dense\.(?:weight|bias)$", sub):
             return Q4_IMG_ROLE_TE_O_PROJ, bid
-        if "q_norm" in sub:
+        if "q_norm" in sub or "query_layernorm" in sub:
             return Q4_IMG_ROLE_TE_Q_NORM, bid
-        if "k_norm" in sub:
+        if "k_norm" in sub or "key_layernorm" in sub:
             return Q4_IMG_ROLE_TE_K_NORM, bid
         if "gate_proj" in sub:
             return Q4_IMG_ROLE_TE_GATE_PROJ, bid
@@ -1989,10 +2047,14 @@ def _select_quant_format(
         tflags |= Q4_IMG_TFLAG_BF16_PINNED
         return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "small_tensor_bf16", 0, 0)
 
-    # Asymmetric BailingMoeV2 TE rule (#1073, #1104):
+    # Asymmetric BailingMoeV2 TE rule (#1073, #1104, #1129):
+    #   - Learned query token embeddings (e.g. projector.query_tokens_dict.16x16) -> BF16
     #   - Sparse routed MoE experts -> W4_G64 (TILE32)
-    #   - Shared experts / attn / Qwen2-1.5B connector -> Q8_G64 (or W4_G64 under q_hadamard_w4_byom)
+    #   - Shared experts / attn / Qwen2-1.5B connector / projectors -> Q8_G64 (or W4_FWHT under q_hadamard_w4_byom)
     if arch_name == "ming_bailing_te":
+        if "query_tokens" in logical_name:
+            tflags |= Q4_IMG_TFLAG_BF16_PINNED
+            return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "query_tokens_bf16", 0, 0)
         if (n_rows % 32) != 0 or (k_cols % 256) != 0:
             tflags |= Q4_IMG_TFLAG_BF16_PINNED
             return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "unaligned_bf16", 0, 0)
@@ -2535,6 +2597,16 @@ def _parse_tap_layers(raw: Optional[str], default: Tuple[int, int, int, int]) ->
     return (padded[0], padded[1], padded[2], padded[3])
 
 
+def _cfg_int(cfg: Dict[str, Any], key: str, default: int) -> int:
+    val = cfg.get(key)
+    return default if val is None else int(val)
+
+
+def _cfg_float(cfg: Dict[str, Any], key: str, default: float) -> float:
+    val = cfg.get(key)
+    return default if val is None else float(val)
+
+
 def pack_q4img(
     *,
     arch_name: str,
@@ -2575,7 +2647,7 @@ def pack_q4img(
         device = torch.device(device_str)
 
     t0 = time.perf_counter()
-    src = StreamingSafetensorsSource(src_path)
+    src = StreamingSafetensorsSource(src_path, allow_ming_te_subdirs=(arch_name == "ming_bailing_te"))
     lora_src: Optional[LoraAdapterSource] = (
         LoraAdapterSource(merge_lora_path, lora_scale=lora_scale) if merge_lora_path is not None else None
     )
@@ -2905,24 +2977,29 @@ def pack_q4img(
         else:
             qprof_str = f"{arch.profile_prefix}-{PROFILE_SPECS[profile_name]['tag_suffix']}"
 
+        eff_mlp_dim = (
+            _cfg_int(src.config, "moe_intermediate_size", _cfg_int(src.config, "intermediate_size", arch.mlp_dim))
+            if arch_name == "ming_bailing_te"
+            else _cfg_int(src.config, "intermediate_size", arch.mlp_dim)
+        )
         hdr_bytes = pack_img_header(
             arch_id=arch.arch_id,
             component_kind=arch.component_kind,
             flags=hdr_flags,
-            hidden_size=int(src.config.get("hidden_size", arch.hidden_size)),
-            mlp_dim=int(src.config.get("intermediate_size", arch.mlp_dim)),
+            hidden_size=_cfg_int(src.config, "hidden_size", arch.hidden_size),
+            mlp_dim=eff_mlp_dim,
             n_double_layers=n_dbl,
             n_single_layers=n_sgl,
             n_refiner_layers=n_ref,
-            n_heads=int(src.config.get("num_attention_heads", arch.n_heads)),
-            n_kv_heads=int(src.config.get("num_key_value_heads", arch.n_kv_heads)),
-            head_dim=int(src.config.get("head_dim", arch.head_dim)),
-            in_channels=int(src.config.get("in_channels", arch.in_channels)),
-            txt_dim=int(src.config.get("joint_attention_dim", arch.txt_dim)),
+            n_heads=_cfg_int(src.config, "num_attention_heads", arch.n_heads),
+            n_kv_heads=_cfg_int(src.config, "num_key_value_heads", arch.n_kv_heads),
+            head_dim=_cfg_int(src.config, "head_dim", arch.head_dim),
+            in_channels=_cfg_int(src.config, "in_channels", arch.in_channels),
+            txt_dim=_cfg_int(src.config, "joint_attention_dim", arch.txt_dim),
             n_rope_axes=arch.n_rope_axes,
             rope_axes_dims=arch.rope_axes_dims,
-            rope_theta=float(src.config.get("rope_theta", arch.rope_theta)),
-            norm_eps=float(src.config.get("rms_norm_eps", arch.norm_eps)),
+            rope_theta=_cfg_float(src.config, "rope_theta", arch.rope_theta),
+            norm_eps=_cfg_float(src.config, "rms_norm_eps", arch.norm_eps),
             default_steps=arch.default_steps,
             default_cfg=arch.default_cfg,
             flow_base_shift=arch.flow_base_shift,
@@ -2974,6 +3051,7 @@ def pack_q4img(
             "lora_merged_layers": len(lora_src.merged_targets) if lora_src is not None else 0,
             "lora_sha256": lora_sha_hex,
             "dropped_count": len(meta_notes["dropped_keys"]),
+            "ingested_subdirs": list(src.ingested_subdirs),
             "total_file_bytes": total_file_bytes,
             "preview_proj_off": preview_proj_off,
             "preview_proj_bytes": preview_proj_bytes,
@@ -3097,7 +3175,10 @@ def verify_q4img(
     ref_lora: Optional[LoraAdapterSource] = None
     manifest_by_idx: Dict[int, Dict[str, Any]] = {}
     if ref_src_path is not None:
-        ref_src = StreamingSafetensorsSource(ref_src_path)
+        ref_src = StreamingSafetensorsSource(
+            ref_src_path,
+            allow_ming_te_subdirs=(int(hdr["arch_id"]) == Q4_IMG_ARCH_MING_BAILING_TE),
+        )
         if ref_lora_path is not None:
             ref_lora = LoraAdapterSource(ref_lora_path, lora_scale=ref_lora_scale)
         man_path = Path(str(p) + ".json")
@@ -3359,7 +3440,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--src",
         type=Path,
-        help="Source safetensors file, index.json, or directory of shards",
+        help="Source safetensors file, index.json, shard dir, or Ming-Image repo root (mllm/+connector/+mlp/)",
     )
     ap.add_argument(
         "--out",
