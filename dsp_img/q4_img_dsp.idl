@@ -1,0 +1,88 @@
+/* SPDX-License-Identifier: Apache-2.0
+ *
+ * q4_img_dsp.idl - FastRPC remote_handle64 interface for bare-metal Hexagon
+ *                  v81/v79 Maximum-Quality Image DSP Skeleton (libq4_img_skel.so).
+ *
+ * Parameter structs (q4_img_*_params_t) are passed via `in sequence<octet>`
+ * using the exact LP64/ILP32-identical C11 ABI in include/q4_img_format.h.
+ */
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface q4_img_dsp : remote_handle64 {
+    /* Query live Hexagon capabilities, clocks, locked VTCM, and HMX status. */
+    AEEResult get_caps(
+        rout uint32 abi_version,
+        rout uint32 arch_rev,
+        rout uint32 hw_threads,
+        rout uint32 hvx_128b_units,
+        rout uint32 hmx_units,
+        rout uint32 vtcm_locked_bytes,
+        rout uint32 core_clk_mhz,
+        rout int32  power_rc,
+        rout int32  hmx_lock_rc
+    );
+
+    /* Resolve a host DMA-BUF fd to its 32-bit T1 VA or 40-bit dma40 VA (v81). */
+    AEEResult map_fd_va(
+        in int32    fd,
+        rout int32  map_rc,
+        rout uint64 dsp_va,
+        rout uint64 dsp_pa
+    );
+
+    /* Release HAP_mmap_get / HAP_MEM_MAP reference for fd before host unmap. */
+    AEEResult unmap_fd_va(
+        in int32   fd,
+        rout int32 unmap_rc
+    );
+
+    /* W8A16 (Q8_G64/W6_G64/W4_G64) & BF16 -> HMX FP16 GEMM (q4_img_gemm_params_t). */
+    AEEResult gemm(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+
+    /* head_dim=128 HMX FlashAttention: FULL / CAUSAL / PREFIX_KV (q4_img_attn_params_t). */
+    AEEResult attn(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+
+    /* N-axis interleaved mRoPE & 1D NeoX RoPE (q4_img_mrope_params_t). */
+    AEEResult mrope(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+
+    /* Strict FP32/QF32 AdaLN-Zero modulation & gated residual add (q4_img_adaln_params_t). */
+    AEEResult adaln(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+
+    /* Full Double-Stream DiT block (FLUX.2-klein-4B, q4_img_double_block_params_t). */
+    AEEResult double_block(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+
+    /* Full Single-Stream DiT block (FLUX.2 / Z-Image / Qwen-Image, q4_img_single_block_params_t). */
+    AEEResult single_block(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+
+    /* Full Text Encoder Transformer layer (Qwen3-4B / Qwen2.5-VL, q4_img_te_layer_params_t). */
+    AEEResult te_layer(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+};

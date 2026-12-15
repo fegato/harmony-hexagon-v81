@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# build_img_dsp.sh — Reproducible Hexagon v81 & v79 build + static audit +
+#                    offline hexagon-sim Gate-2 verification for libq4_img_skel.so.
+#
+# Usage (inside ghcr.io/snapdragon-toolchain/arm64-android:v0.8):
+#   HEXAGON_ARCH=v81|v79 bash /work/dsp_img/build_img_dsp.sh [all|sim|clean]
+set -euo pipefail
+
+HEXAGON_ARCH="${HEXAGON_ARCH:-v81}"
+case "${HEXAGON_ARCH}" in
+    v81)
+        ARCH_MFLAG="-mv81"
+        SIM_MFLAG="--mv81"
+        QURT_COMPUTE="computev81"
+        ELF_EFLAG="0x81"
+        ;;
+    v79)
+        ARCH_MFLAG="-mv79"
+        SIM_MFLAG="--mv79"
+        QURT_COMPUTE="computev79"
+        ELF_EFLAG="0x79"
+        ;;
+    *)
+        echo "ERROR: unsupported HEXAGON_ARCH=${HEXAGON_ARCH} (expected v81 or v79)" >&2
+        exit 1
+        ;;
+esac
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DSP_DIR="${ROOT_DIR}/dsp"
+BUILD_DIR="${SCRIPT_DIR}/build"
+GEN_DIR="${BUILD_DIR}/gen"
+
+if [[ "${HEXAGON_ARCH}" == "v81" ]]; then
+    OBJ_DIR="${BUILD_DIR}/obj_v81"
+    SKEL_SO="${BUILD_DIR}/libq4_img_skel.so"
+    REPORT="${BUILD_DIR}/spill_report_v81.txt"
+    SIM_ELF="${BUILD_DIR}/test_img_kernels_v81.elf"
+else
+    OBJ_DIR="${BUILD_DIR}/obj_${HEXAGON_ARCH}"
+    SKEL_SO="${BUILD_DIR}/libq4_img_skel_${HEXAGON_ARCH}.so"
+    REPORT="${BUILD_DIR}/spill_report_${HEXAGON_ARCH}.txt"
+    SIM_ELF="${BUILD_DIR}/test_img_kernels_${HEXAGON_ARCH}.elf"
+fi
+
+HEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
+HEXAGON_TOOLS_ROOT="${HEXAGON_TOOLS_ROOT:-${HEXAGON_SDK_ROOT}/tools/HEXAGON_Tools/21.0.04}"
+TOOLS_BIN="${HEXAGON_TOOLS_ROOT}/Tools/bin"
+
+CC="${TOOLS_BIN}/hexagon-clang"
+OBJDUMP="${TOOLS_BIN}/hexagon-llvm-objdump"
+READELF="${TOOLS_BIN}/hexagon-llvm-readelf"
+SIM="${TOOLS_BIN}/hexagon-sim"
+QAIC="${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/bin/qaic"
+
+HEX_LIB_PIC="${HEXAGON_TOOLS_ROOT}/Tools/target/hexagon/lib/${HEXAGON_ARCH}/G0/pic"
+QURT_LIB_PIC="${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/lib/pic/libqurt.a"
+
+MODE="${1:-all}"
+if [[ "${MODE}" == "clean" ]]; then
+    rm -rf "${BUILD_DIR}"
+    echo "[clean] removed ${BUILD_DIR}"
+    exit 0
+fi
+
+mkdir -p "${BUILD_DIR}" "${GEN_DIR}" "${OBJ_DIR}"
+
+ARCH_FLAGS=(
+    "${ARCH_MFLAG}"
+    -mhvx
+    -mhvx-length=128B
+    -mhmx
+)
+
+INC_FLAGS=(
+    "-I${GEN_DIR}"
+    "-I${SCRIPT_DIR}"
+    "-I${DSP_DIR}"
+    "-I${ROOT_DIR}/include"
+    "-I${HEXAGON_SDK_ROOT}/incs"
+    "-I${HEXAGON_SDK_ROOT}/incs/stddef"
+    "-I${HEXAGON_SDK_ROOT}/ipc/fastrpc/incs"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/include"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/include/qurt"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/${QURT_COMPUTE}/include/posix"
+    "-I${HEXAGON_SDK_ROOT}/libs/qhl_hmx/inc/qhblas_hmx"
+)
+
+CFLAGS=(
+    "${ARCH_FLAGS[@]}"
+    -O3
+    -G0
+    -std=gnu11
+    -fPIC
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+    -D__V_DYNAMIC__
+    "${INC_FLAGS[@]}"
+)
+
+ASFLAGS=(
+    "${ARCH_FLAGS[@]}"
+    -G0
+    -fPIC
+    "${INC_FLAGS[@]}"
+)
+
+echo "[1/5] Generating FastRPC IDL header, stub, and skel via qaic..."
+"${QAIC}" -mdll -o "${GEN_DIR}" \
+    -I "${HEXAGON_SDK_ROOT}/incs" \
+    -I "${HEXAGON_SDK_ROOT}/incs/stddef" \
+    -I "${HEXAGON_SDK_ROOT}/ipc/fastrpc/incs" \
+    "${SCRIPT_DIR}/q4_img_dsp.idl"
+cp -f "${GEN_DIR}/q4_img_dsp.h" "${GEN_DIR}/q4_img_dsp_stub.c" "${BUILD_DIR}/"
+
+C_SRCS=(
+    "${GEN_DIR}/q4_img_dsp_skel.c"
+    "${DSP_DIR}/q4_iq_tables.c"
+    "${DSP_DIR}/vtcm_mgr.c"
+    "${DSP_DIR}/dma_engine.c"
+    "${SCRIPT_DIR}/img_gemm.c"
+    "${SCRIPT_DIR}/img_attn.c"
+    "${SCRIPT_DIR}/q4_img_dsp_main.c"
+)
+
+ASM_SRCS=(
+    "${DSP_DIR}/asm/hvx_dequant_iq.S"
+    "${DSP_DIR}/asm/hmx_gemm_v81.S"
+    "${DSP_DIR}/asm/hvx_elem_v81.S"
+    "${SCRIPT_DIR}/asm/hvx_img_ops_v81.S"
+)
+
+OBJS=()
+echo "[2/5] Compiling C sources (hexagon-clang ${ARCH_MFLAG} -mhvx-length=128B -mhmx -G0)..."
+for src in "${C_SRCS[@]}"; do
+    base="$(basename "${src}" .c)"
+    obj="${OBJ_DIR}/${base}.o"
+    "${CC}" "${CFLAGS[@]}" -c "${src}" -o "${obj}"
+    OBJS+=("${obj}")
+done
+
+echo "[3/5] Assembling hand-scheduled VLIW .S kernels..."
+for src in "${ASM_SRCS[@]}"; do
+    base="$(basename "${src}" .S)"
+    obj="${OBJ_DIR}/${base}.o"
+    "${CC}" "${ASFLAGS[@]}" -c "${src}" -o "${obj}"
+    OBJS+=("${obj}")
+done
+
+echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking $(basename "${SKEL_SO}") (0 NEEDED libs)..."
+(cd "${OBJ_DIR}" && ar x "${QURT_LIB_PIC}" qurt_hmx_asm.o qurt_user_dma.o)
+
+"${CC}" "${ARCH_MFLAG}" -G0 -fPIC -shared -nodefaultlibs \
+    -Wl,-soname,libq4_img_skel.so \
+    -Wl,-Bsymbolic \
+    -Wl,--build-id \
+    -Wl,--no-threads \
+    -Wl,--unresolved-symbols=ignore-all \
+    -Wl,-L"${HEX_LIB_PIC}" \
+    -o "${SKEL_SO}" \
+    "${OBJS[@]}" \
+    "${OBJ_DIR}/qurt_hmx_asm.o" \
+    "${OBJ_DIR}/qurt_user_dma.o" \
+    "${HEX_LIB_PIC}/libgcc.a" \
+    "${HEX_LIB_PIC}/libm.a"
+
+echo "[5/5] Auditing ELF e_flags, NEEDED=0, spills, calls, banned .sf ops & Thread-9 HMX HVX isolation..."
+python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" "${HEXAGON_ARCH}" "${ELF_EFLAG}" \
+    "${OBJ_DIR}/hvx_img_ops_v81.o" "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" <<'PYEOF'
+import re, subprocess, sys
+
+objdump, readelf, skel_so, report_path, arch_name, elf_eflag, *objs = sys.argv[1:]
+lines_out = []
+errors = 0
+
+hdr = subprocess.check_output([readelf, "-h", skel_so], text=True)
+dyn = subprocess.check_output([readelf, "-d", skel_so], text=True)
+needed = [l.strip() for l in dyn.splitlines() if "(NEEDED)" in l]
+has_arch = elf_eflag in hdr
+lines_out.append(f"[ELF] {arch_name}_flag={has_arch}, needed_libs={len(needed)}")
+if not has_arch:
+    lines_out.append(f"ERROR: missing Hexagon {arch_name} ELF e_flag {elf_eflag}")
+    errors += 1
+if needed:
+    lines_out.append(f"ERROR: non-empty NEEDED breaks Android 16 Unsigned PD: {needed}")
+    errors += 1
+
+for obj in objs:
+    dis = subprocess.check_output([objdump, "-d", obj], text=True)
+    fn = "<unknown>"
+    in_loop = False
+    loop_count = 0
+    fn_spills = 0
+    fn_calls = 0
+    fn_ieee = 0
+    for line in dis.splitlines():
+        m_fn = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", line)
+        if m_fn:
+            fn = m_fn.group(1)
+            in_loop = False
+            continue
+        if re.search(r"\b(sp\d+)?loop[01]\(", line):
+            in_loop = True
+            loop_count += 1
+        if in_loop:
+            if re.search(r"\b(v?mem[bhwd]?u?)\s*\(\s*r29\b", line, re.I) or \
+               re.search(r"\b(v?mem[bhwd]?u?)\s*\(\s*r30\s*\+\s*#-", line, re.I):
+                lines_out.append(f"SPILL in {obj}::{fn}: {line.strip()}")
+                fn_spills += 1
+                errors += 1
+            if re.search(r"\bcall\b", line):
+                lines_out.append(f"CALL in loop {obj}::{fn}: {line.strip()}")
+                fn_calls += 1
+                errors += 1
+        if re.search(r"\.sf\s*(\+)?=\s*v(add|sub|mpy|dmpy|max|min)\(", line):
+            lines_out.append(f"BANNED_IEEE_FP in {obj}::{fn}: {line.strip()}")
+            fn_ieee += 1
+            errors += 1
+        if ":endloop0" in line or ":endloop1" in line:
+            in_loop = False
+    ok = (fn_spills == 0 and fn_calls == 0 and fn_ieee == 0)
+    lines_out.append(f"[OK={ok}] {obj}: hw_loops={loop_count}, spills={fn_spills}, calls={fn_calls}, banned_ieee={fn_ieee}")
+
+skel_dis = subprocess.check_output([objdump, "-d", skel_so], text=True)
+skel_fn = "<unknown>"
+skel_ieee = 0
+hmx_cb_hvx = 0
+hmx_cb_seen = []
+for line in skel_dis.splitlines():
+    m_fn = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", line)
+    if m_fn:
+        skel_fn = m_fn.group(1)
+        if re.match(r"^img_.*hmx.*_cb$", skel_fn):
+            hmx_cb_seen.append(skel_fn)
+        continue
+    if re.search(r"\.sf\s*(\+)?=\s*v(add|sub|mpy|dmpy|max|min)\(", line):
+        lines_out.append(f"BANNED_IEEE_FP in {skel_so}::{skel_fn}: {line.strip()}")
+        skel_ieee += 1
+        errors += 1
+    if re.match(r"^img_.*hmx.*_cb$", skel_fn):
+        if re.search(r"\b(vmemu?|v[0-9]|q[0-3])\b", line):
+            lines_out.append(f"HVX_IN_THREAD9_HMX_CB in {skel_fn}: {line.strip()}")
+            hmx_cb_hvx += 1
+            errors += 1
+
+lines_out.append(f"[OK={skel_ieee == 0 and hmx_cb_hvx == 0}] {skel_so}: banned_ieee={skel_ieee}, hmx_cbs={hmx_cb_seen}, hmx_cb_hvx={hmx_cb_hvx}")
+
+with open(report_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines_out) + "\n")
+print("\n".join(lines_out))
+if errors > 0:
+    print(f"ERROR: {errors} static audit failure(s)!", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+
+ls -lh "${SKEL_SO}" "${BUILD_DIR}/q4_img_dsp_stub.c" "${BUILD_DIR}/q4_img_dsp.h" "${REPORT}"
+
+if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_img_kernels.c" ]]; then
+    echo "[sim] Building & running offline hexagon-sim ${SIM_MFLAG} Gate-2 image kernel suite..."
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -std=gnu11 -DQ4_IMG_SIM_BUILD \
+        "-I${SCRIPT_DIR}" "-I${DSP_DIR}" "-I${ROOT_DIR}/include" \
+        "${SCRIPT_DIR}/tests_sim/test_img_kernels.c" \
+        "${SCRIPT_DIR}/img_gemm.c" \
+        "${SCRIPT_DIR}/img_attn.c" \
+        "${SCRIPT_DIR}/asm/hvx_img_ops_v81.S" \
+        "${DSP_DIR}/asm/hvx_dequant_iq.S" \
+        "${DSP_DIR}/asm/hmx_gemm_v81.S" \
+        "${DSP_DIR}/asm/hvx_elem_v81.S" \
+        -lm -lhexagon -o "${SIM_ELF}"
+    "${SIM}" "${SIM_MFLAG}" -- "${SIM_ELF}"
+fi

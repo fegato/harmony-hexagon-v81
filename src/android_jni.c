@@ -150,16 +150,23 @@ static void configure_dsp_library_paths(const char *dsp_lib_dir) {
 }
 
 /* ---- Global native runtime state guarded by short-held g_jni_mu ---- */
-static pthread_mutex_t     g_jni_mu       = PTHREAD_MUTEX_INITIALIZER;
-static q4_engine_t        *g_eng          = NULL;
-static q4_http_server_t   *g_srv          = NULL;
-static q4_adpf_hint_t     *g_adpf         = NULL;
+static pthread_mutex_t     g_jni_mu        = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t      g_trans_cv      = PTHREAD_COND_INITIALIZER;
+static q4_engine_t        *g_eng           = NULL;
+static q4_http_server_t   *g_srv           = NULL;
+static q4_adpf_hint_t     *g_adpf          = NULL;
 static pthread_t           g_srv_thread;
-static bool                g_has_thread   = false;
-static bool                g_starting     = false;
+static bool                g_has_thread    = false;
+static bool                g_starting      = false;
+static bool                g_transitioning = false;
+static bool                g_stopping      = false;
 static _Atomic bool        g_running      = false;
+static _Atomic bool        g_suspended    = false;
 static _Atomic int         g_thermal_lvl  = 0;
+static _Atomic int32_t     g_srv_tid      = 0;
 static harmony_owned_cfg_t g_owned_cfg;
+static q4_engine_config_t  g_saved_ecfg;
+static bool                g_has_saved_ecfg = false;
 static char                g_error_msg[256];
 
 static void set_error_locked(const char *msg) {
@@ -168,17 +175,24 @@ static void set_error_locked(const char *msg) {
 
 static void *http_server_thread_fn(void *arg) {
     q4_http_server_t *srv = (q4_http_server_t *)arg;
-    q4_adpf_hint_t *adpf = q4_http_get_adpf(srv);
-    q4_adpf_hint_attach_base_tid(adpf, q4_adpf_current_tid());
+    int32_t tid = q4_adpf_current_tid();
+    pthread_mutex_lock(&g_jni_mu);
+    atomic_store_explicit(&g_srv_tid, tid, memory_order_release);
+    if (!atomic_load_explicit(&g_suspended, memory_order_acquire)) {
+        q4_adpf_hint_t *adpf = g_adpf ? g_adpf : q4_http_get_adpf(srv);
+        if (adpf) q4_adpf_hint_attach_base_tid(adpf, tid);
+    }
+    pthread_mutex_unlock(&g_jni_mu);
     LOGI("HTTP server thread started on port %u", (unsigned)q4_http_port(srv));
     (void)q4_http_serve_blocking(srv);
-    q4_adpf_hint_close_session(adpf);
+    q4_adpf_hint_close_session(q4_http_get_adpf(srv));
+    atomic_store_explicit(&g_srv_tid, 0, memory_order_release);
     atomic_store_explicit(&g_running, false, memory_order_release);
     LOGI("HTTP server thread exited cleanly");
     return NULL;
 }
 
-static void stop_server_internal(void) {
+static void stop_server_internal_ex(bool caller_holds_starting) {
     q4_http_server_t   *srv  = NULL;
     q4_engine_t        *eng  = NULL;
     q4_adpf_hint_t     *adpf = NULL;
@@ -188,17 +202,26 @@ static void stop_server_internal(void) {
     memset(&old_cfg, 0, sizeof(old_cfg));
 
     pthread_mutex_lock(&g_jni_mu);
-    srv          = g_srv;
-    eng          = g_eng;
-    adpf         = g_adpf;
-    th           = g_srv_thread;
-    has_th       = g_has_thread;
-    old_cfg      = g_owned_cfg;
-    g_srv        = NULL;
-    g_eng        = NULL;
-    g_adpf       = NULL;
-    g_has_thread = false;
+    /* Wait until any in-flight suspend/resume (and any concurrent start/stop) finishes cleanly
+     * so teardown never frees g_srv / g_eng / g_adpf / g_owned_cfg out from under a transition. */
+    while (g_transitioning || g_stopping || (!caller_holds_starting && g_starting)) {
+        pthread_cond_wait(&g_trans_cv, &g_jni_mu);
+    }
+    g_stopping       = true;
+    srv              = g_srv;
+    eng              = g_eng;
+    adpf             = g_adpf;
+    th               = g_srv_thread;
+    has_th           = g_has_thread;
+    old_cfg          = g_owned_cfg;
+    g_srv            = NULL;
+    g_eng            = NULL;
+    g_adpf           = NULL;
+    g_has_thread     = false;
+    g_has_saved_ecfg = false;
     memset(&g_owned_cfg, 0, sizeof(g_owned_cfg));
+    memset(&g_saved_ecfg, 0, sizeof(g_saved_ecfg));
+    atomic_store_explicit(&g_suspended, false, memory_order_release);
     atomic_store_explicit(&g_running, false, memory_order_release);
     pthread_mutex_unlock(&g_jni_mu);
 
@@ -208,6 +231,11 @@ static void stop_server_internal(void) {
     if (adpf) q4_adpf_hint_destroy(adpf);
     if (eng) q4_engine_close(eng);
     harmony_owned_cfg_free(&old_cfg);
+
+    pthread_mutex_lock(&g_jni_mu);
+    g_stopping = false;
+    pthread_cond_broadcast(&g_trans_cv);
+    pthread_mutex_unlock(&g_jni_mu);
 }
 
 JNIEXPORT jint JNICALL
@@ -231,9 +259,9 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
 
     /* Serialize concurrent start attempts without blocking telemetry reads */
     pthread_mutex_lock(&g_jni_mu);
-    if (g_starting) {
+    if (g_starting || g_transitioning || g_stopping) {
         pthread_mutex_unlock(&g_jni_mu);
-        LOGW("nativeStartServer rejected: startup already in progress");
+        LOGW("nativeStartServer rejected: startup, stop, or suspend/resume already in progress");
         return -1;
     }
     bool need_stop = (g_srv != NULL || g_eng != NULL || g_has_thread);
@@ -242,7 +270,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     pthread_mutex_unlock(&g_jni_mu);
 
     if (need_stop) {
-        stop_server_internal();
+        stop_server_internal_ex(true);
     }
 
     harmony_owned_cfg_t ocfg;
@@ -273,6 +301,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         pthread_mutex_lock(&g_jni_mu);
         set_error_locked("modelPath is required");
         g_starting = false;
+        pthread_cond_broadcast(&g_trans_cv);
         pthread_mutex_unlock(&g_jni_mu);
         harmony_owned_cfg_free(&ocfg);
         return -2;
@@ -400,6 +429,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         pthread_mutex_lock(&g_jni_mu);
         set_error_locked("Failed to initialize Harmony engine (check model files and memory)");
         g_starting = false;
+        pthread_cond_broadcast(&g_trans_cv);
         pthread_mutex_unlock(&g_jni_mu);
         harmony_owned_cfg_free(&ocfg);
         return -3;
@@ -428,6 +458,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         pthread_mutex_lock(&g_jni_mu);
         set_error_locked("Failed to bind local OpenAI HTTP server port");
         g_starting = false;
+        pthread_cond_broadcast(&g_trans_cv);
         pthread_mutex_unlock(&g_jni_mu);
         harmony_owned_cfg_free(&ocfg);
         return -4;
@@ -455,21 +486,26 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         pthread_mutex_lock(&g_jni_mu);
         set_error_locked("Failed to launch native HTTP server thread");
         g_starting = false;
+        pthread_cond_broadcast(&g_trans_cv);
         pthread_mutex_unlock(&g_jni_mu);
         harmony_owned_cfg_free(&ocfg);
         return -5;
     }
 
     pthread_mutex_lock(&g_jni_mu);
-    g_eng        = eng;
-    g_srv        = srv;
-    g_adpf       = adpf;
-    g_srv_thread = th;
-    g_has_thread = true;
-    g_owned_cfg  = ocfg;
-    g_starting   = false;
+    g_eng            = eng;
+    g_srv            = srv;
+    g_adpf           = adpf;
+    g_srv_thread     = th;
+    g_has_thread     = true;
+    g_owned_cfg      = ocfg;
+    g_saved_ecfg     = ecfg;
+    g_has_saved_ecfg = true;
+    g_starting       = false;
     set_error_locked("");
+    atomic_store_explicit(&g_suspended, false, memory_order_release);
     atomic_store_explicit(&g_running, true, memory_order_release);
+    pthread_cond_broadcast(&g_trans_cv);
     pthread_mutex_unlock(&g_jni_mu);
 
     LOGI("Harmony server ready: backend=%s port=%u i8mm=%d cdsprpc=%d gpu=%d adpf=%d",
@@ -487,7 +523,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStopServer(JNIEnv *env, jclass
     (void)env;
     (void)clazz;
     LOGI("nativeStopServer invoked");
-    stop_server_internal();
+    stop_server_internal_ex(false);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -632,6 +668,229 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeProbeNpuFastRpc(
     return (*env)->NewStringUTF(env, buf);
 }
 
+/* ============================================================================
+ * #1047 Phase A Additive Android v1.0+ JNI Hooks (0 changes to 8 legacy exports!)
+ * ============================================================================ */
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
+    JNIEnv *env,
+    jclass  clazz,
+    jstring jStatePath,
+    jint    timeoutMs) {
+    (void)clazz;
+    char *state_path = dup_jstr_opt(env, jStatePath);
+
+    pthread_mutex_lock(&g_jni_mu);
+    if (g_starting || g_transitioning || g_stopping) {
+        pthread_mutex_unlock(&g_jni_mu);
+        free(state_path);
+        return -1; /* busy / transition in progress */
+    }
+    if (!g_srv || !g_eng ||
+        atomic_load_explicit(&g_suspended, memory_order_acquire) ||
+        !atomic_load_explicit(&g_running, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_jni_mu);
+        free(state_path);
+        return -3; /* not running or already suspended */
+    }
+    q4_http_server_t *srv  = g_srv;
+    q4_engine_t      *eng  = g_eng;
+    q4_adpf_hint_t   *adpf = g_adpf;
+    g_transitioning = true;
+    pthread_mutex_unlock(&g_jni_mu);
+
+    const uint64_t t0 = q4_now_ns();
+    q4_sys_info_t si_before;
+    q4_read_sys_info(&si_before);
+
+    /* Step 1: Quiesce HTTP without dropping port */
+    q4_http_cancel_prewarm(srv);
+    const uint32_t tms = (timeoutMs > 0) ? (uint32_t)timeoutMs : 5000u;
+    if (q4_http_set_suspended(srv, true, tms) != 0) {
+        free(state_path);
+        pthread_mutex_lock(&g_jni_mu);
+        g_transitioning = false;
+        pthread_cond_broadcast(&g_trans_cv);
+        pthread_mutex_unlock(&g_jni_mu);
+        LOGW("nativeSuspendEngine timed out waiting for active request (%u ms)", tms);
+        return -1;
+    }
+
+    /* Step 2: Atomic whole-state spill (.q4state v2, 0 B kept pinned in RAM) */
+    q4_suspend_stats_t sstats;
+    memset(&sstats, 0, sizeof(sstats));
+    if (state_path && state_path[0]) {
+        if (q4_engine_export_live_state_file(eng, state_path, &sstats) != 0) {
+            (void)q4_http_set_suspended(srv, false, 0u);
+            free(state_path);
+            pthread_mutex_lock(&g_jni_mu);
+            g_transitioning = false;
+            set_error_locked("Failed to export live state file on suspend");
+            pthread_cond_broadcast(&g_trans_cv);
+            pthread_mutex_unlock(&g_jni_mu);
+            LOGE("nativeSuspendEngine: q4_engine_export_live_state_file failed");
+            return -2;
+        }
+    }
+    free(state_path);
+
+    /* Steps 3-8: Detach engine & ADPF, deterministic teardown (VTCM/HMX/Vulkan/DMA-BUF), Scudo purge */
+    (void)q4_http_rebind_engine(srv, NULL);
+    q4_http_set_adpf(srv, NULL);
+
+    pthread_mutex_lock(&g_jni_mu);
+    g_eng  = NULL;
+    g_adpf = NULL;
+    atomic_store_explicit(&g_suspended, true, memory_order_release);
+    pthread_mutex_unlock(&g_jni_mu);
+
+    if (adpf) {
+        q4_adpf_hint_close_session(adpf);
+        q4_adpf_hint_destroy(adpf);
+    }
+    q4_engine_close_with_proof(eng, &sstats.release_proof);
+    q4_http_record_release_proof(srv, &sstats.release_proof);
+    q4_purge_allocator_memory();
+
+    q4_sys_info_t si_after;
+    q4_read_sys_info(&si_after);
+    const uint64_t suspend_ms = (q4_now_ns() - t0) / 1000000ULL;
+
+    pthread_mutex_lock(&g_jni_mu);
+    g_transitioning = false;
+    set_error_locked("");
+    pthread_cond_broadcast(&g_trans_cv);
+    pthread_mutex_unlock(&g_jni_mu);
+
+    LOGI("nativeSuspendEngine OK: epoch=%llu proof=v%u/h%u/vk%u/dma%u state=%.2f MiB seq=%u suspend=%llu ms MemAvail=%.0f->%.0f MiB (+%.0f MiB) RSS=%.1f MiB",
+         (unsigned long long)sstats.release_proof.owner_epoch,
+         (unsigned)sstats.release_proof.vtcm_released,
+         (unsigned)sstats.release_proof.hmx_released,
+         (unsigned)sstats.release_proof.vulkan_destroyed,
+         (unsigned)sstats.release_proof.dmabuf_slabs_freed,
+         (double)sstats.state_bytes_written / (1024.0 * 1024.0),
+         sstats.saved_seq_len,
+         (unsigned long long)suspend_ms,
+         si_before.mem_avail_mb,
+         si_after.mem_avail_mb,
+         si_after.mem_avail_mb - si_before.mem_avail_mb,
+         si_after.vm_rss_mb);
+    return 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
+    JNIEnv *env,
+    jclass  clazz,
+    jstring jStatePath) {
+    (void)clazz;
+    char *state_path = dup_jstr_opt(env, jStatePath);
+
+    pthread_mutex_lock(&g_jni_mu);
+    if (g_starting || g_transitioning || g_stopping) {
+        pthread_mutex_unlock(&g_jni_mu);
+        free(state_path);
+        return -1;
+    }
+    if (!g_srv || !g_has_saved_ecfg ||
+        !atomic_load_explicit(&g_suspended, memory_order_acquire) ||
+        !atomic_load_explicit(&g_running, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_jni_mu);
+        free(state_path);
+        return -2;
+    }
+    q4_http_server_t  *srv     = g_srv;
+    q4_engine_config_t ecfg    = g_saved_ecfg;
+    char              *dsp_dir = g_owned_cfg.dsp_lib_dir ? strdup(g_owned_cfg.dsp_lib_dir) : NULL;
+    if (g_owned_cfg.profile_path && g_owned_cfg.profile_path[0] &&
+        access(g_owned_cfg.profile_path, R_OK) == 0) {
+        ecfg.expert_profile_in = g_owned_cfg.profile_path;
+    }
+    g_transitioning = true;
+    pthread_mutex_unlock(&g_jni_mu);
+
+    const uint64_t t0 = q4_now_ns();
+    configure_dsp_library_paths(dsp_dir);
+    free(dsp_dir);
+
+    /* Step 2 (§A.3): Fast resume with async T2 warm expert preload */
+    ecfg.fast_resume_async_t2 = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (!eng && ecfg.moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
+        ecfg.moe_top_k = 0u;
+        eng = q4_engine_open(&ecfg);
+    }
+    if (!eng) {
+        free(state_path);
+        pthread_mutex_lock(&g_jni_mu);
+        set_error_locked("Failed to reopen Harmony engine on resume");
+        g_transitioning = false;
+        pthread_cond_broadcast(&g_trans_cv);
+        pthread_mutex_unlock(&g_jni_mu);
+        LOGE("nativeResumeEngine: q4_engine_open failed");
+        return -3;
+    }
+
+    /* Step 3 (§A.3): Verified .q4state restore (fail-safe cold fallback returns 1) */
+    int ret_code = 1;
+    if (state_path && state_path[0]) {
+        if (q4_engine_import_live_state_file(eng, state_path) == 0) {
+            ret_code = 0;
+        } else {
+            LOGW("nativeResumeEngine: state restore failed/missing; falling back to cold KV");
+            (void)q4_engine_reset_kv(eng);
+            (void)unlink(state_path);
+            ret_code = 1;
+        }
+    }
+    free(state_path);
+
+    /* Step 4 (§A.3): Re-apply thermal status, re-create ADPF, rebind HTTP & resume serving */
+    int cur_therm = atomic_load_explicit(&g_thermal_lvl, memory_order_acquire);
+    if (cur_therm >= 2) {
+        q4_engine_set_thermal_status(eng, cur_therm);
+    }
+
+    bool has_gpu = false;
+    if (q4_engine_ecache(eng)) {
+        q4_expert_cache_stats_t ecs;
+        q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
+        has_gpu = ecs.t2_gpu_active;
+    }
+    q4_adpf_hint_t *adpf = q4_adpf_hint_create(has_gpu);
+    if (adpf) {
+        if (cur_therm > 0) q4_adpf_hint_set_thermal(adpf, cur_therm);
+        int32_t stid = atomic_load_explicit(&g_srv_tid, memory_order_acquire);
+        if (stid > 0) q4_adpf_hint_attach_base_tid(adpf, stid);
+    }
+
+    q4_http_set_adpf(srv, adpf);
+    (void)q4_http_rebind_engine(srv, eng);
+    (void)q4_http_set_suspended(srv, false, 0u);
+
+    pthread_mutex_lock(&g_jni_mu);
+    g_eng  = eng;
+    g_adpf = adpf;
+    atomic_store_explicit(&g_suspended, false, memory_order_release);
+    g_transitioning = false;
+    set_error_locked("");
+    pthread_cond_broadcast(&g_trans_cv);
+    pthread_mutex_unlock(&g_jni_mu);
+
+    const uint64_t resume_ms = (q4_now_ns() - t0) / 1000000ULL;
+    LOGI("nativeResumeEngine OK (rc=%d, epoch=%llu, seq=%u, resume=%llu ms)",
+         ret_code, (unsigned long long)q4_engine_get_owner_epoch(eng),
+         q4_engine_kv_pos(eng), (unsigned long long)resume_ms);
+    return ret_code;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_harmony_qwen4_engine_HarmonyNative_nativeIsSuspended(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return atomic_load_explicit(&g_suspended, memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)vm;
     (void)reserved;
@@ -641,5 +900,5 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
     (void)vm;
     (void)reserved;
-    stop_server_internal();
+    stop_server_internal_ex(false);
 }

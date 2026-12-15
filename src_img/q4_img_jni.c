@@ -1,0 +1,294 @@
+/* SPDX-License-Identifier: Apache-2.0
+ *
+ * q4_img_jni.c — Android 16 JNI Bridge for libharmony_image_engine.so
+ *
+ * Exact JNI ABI matching com.harmony.qwen4.service.HarmonyImageNative:
+ *   - nativeImageOpen(ditPath, tePath, vaePath, dspLibDir): Int
+ *   - nativeImageGenerate(prompt, refImagePath, width, height, steps, seed,
+ *                         outPngPath, callback): Int
+ *   - nativeImageCancel(): Unit
+ *   - nativeImageClose(): Unit
+ */
+
+#define _GNU_SOURCE
+#include "q4_img_runtime.h"
+
+#include <jni.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define IMG_LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "HarmonyImage", __VA_ARGS__)
+#define IMG_LOGW(...) __android_log_print(ANDROID_LOG_WARN,  "HarmonyImage", __VA_ARGS__)
+#define IMG_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "HarmonyImage", __VA_ARGS__)
+#else
+#define IMG_LOGI(...) ((void)0)
+#define IMG_LOGW(...) ((void)0)
+#define IMG_LOGE(...) ((void)0)
+#endif
+
+static pthread_mutex_t  g_img_mu         = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t   g_img_cv         = PTHREAD_COND_INITIALIZER;
+static q4_img_engine_t *g_img_eng        = NULL;
+static bool             g_img_opening    = false;
+static bool             g_img_generating = false;
+static bool             g_img_closing    = false;
+
+static char *dup_jstr_opt(JNIEnv *env, jstring js) {
+    if (!env || !js) return NULL;
+    const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
+    if (!utf) return NULL;
+    char *copy = (utf[0] != '\0') ? strdup(utf) : NULL;
+    (*env)->ReleaseStringUTFChars(env, js, utf);
+    return copy;
+}
+
+typedef struct jni_progress_ctx {
+    JNIEnv   *env;
+    jobject   callback;
+    jmethodID on_step_mid;
+} jni_progress_ctx_t;
+
+static bool jni_progress_trampoline(uint32_t step,
+                                    uint32_t total_steps,
+                                    const uint8_t *preview_rgb,
+                                    uint32_t preview_w,
+                                    uint32_t preview_h,
+                                    void *user) {
+    jni_progress_ctx_t *jc = (jni_progress_ctx_t *)user;
+    if (!jc || !jc->env || !jc->callback || !jc->on_step_mid) return true;
+
+    JNIEnv *env = jc->env;
+    jbyteArray jarr = NULL;
+    if (preview_rgb && preview_w > 0u && preview_h > 0u) {
+        jsize nbytes = (jsize)((size_t)preview_w * (size_t)preview_h * 3u);
+        jarr = (*env)->NewByteArray(env, nbytes);
+        if (jarr) {
+            (*env)->SetByteArrayRegion(env, jarr, 0, nbytes, (const jbyte *)preview_rgb);
+        }
+    }
+
+    jboolean keep = (*env)->CallBooleanMethod(env, jc->callback, jc->on_step_mid,
+                                              (jint)step, (jint)total_steps,
+                                              jarr, (jint)preview_w, (jint)preview_h);
+    if (jarr) {
+        (*env)->DeleteLocalRef(env, jarr);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    return (keep == JNI_TRUE);
+}
+
+static void close_image_engine_internal_ex(bool caller_holds_opening) {
+    pthread_mutex_lock(&g_img_mu);
+    if (g_img_eng) {
+        q4_img_engine_cancel(g_img_eng);
+    }
+    while (g_img_generating || g_img_closing || (!caller_holds_opening && g_img_opening)) {
+        pthread_cond_wait(&g_img_cv, &g_img_mu);
+    }
+    g_img_closing = true;
+    q4_img_engine_t *eng = g_img_eng;
+    g_img_eng = NULL;
+    pthread_mutex_unlock(&g_img_mu);
+
+    if (eng) {
+        q4_img_engine_close(eng);
+    }
+
+    pthread_mutex_lock(&g_img_mu);
+    g_img_closing = false;
+    pthread_cond_broadcast(&g_img_cv);
+    pthread_mutex_unlock(&g_img_mu);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageOpen(
+    JNIEnv *env,
+    jclass  clazz,
+    jstring jDitPath,
+    jstring jTePath,
+    jstring jVaePath,
+    jstring jDspLibDir) {
+    (void)clazz;
+
+    pthread_mutex_lock(&g_img_mu);
+    if (g_img_opening || g_img_generating || g_img_closing) {
+        pthread_mutex_unlock(&g_img_mu);
+        IMG_LOGW("nativeImageOpen rejected: open/generate/close already in progress");
+        return (jint)Q4_IMG_ERR_ARG;
+    }
+    g_img_opening = true;
+    pthread_mutex_unlock(&g_img_mu);
+
+    close_image_engine_internal_ex(true);
+
+    char *dit_path = dup_jstr_opt(env, jDitPath);
+    char *te_path  = dup_jstr_opt(env, jTePath);
+    char *vae_path = dup_jstr_opt(env, jVaePath);
+    char *dsp_dir  = dup_jstr_opt(env, jDspLibDir);
+
+    if (!dit_path) {
+        free(te_path); free(vae_path); free(dsp_dir);
+        pthread_mutex_lock(&g_img_mu);
+        g_img_opening = false;
+        pthread_cond_broadcast(&g_img_cv);
+        pthread_mutex_unlock(&g_img_mu);
+        IMG_LOGE("nativeImageOpen: ditPath is empty");
+        return (jint)Q4_IMG_ERR_ARG;
+    }
+
+    q4_img_open_cfg_t cfg;
+    q4_img_open_cfg_default(&cfg);
+    cfg.dit_path      = dit_path;
+    cfg.te_path       = te_path;
+    cfg.vae_path      = vae_path;
+    cfg.dsp_lib_dir   = dsp_dir;
+    cfg.verify_sha256 = true;
+    /* Commercial Guard enforced by default; explicit BYOM opt-in via HARMONY_IMAGE_ALLOW_BYOM=1 */
+    const char *byom_env = getenv("HARMONY_IMAGE_ALLOW_BYOM");
+    cfg.allow_byom = (byom_env && byom_env[0] == '1');
+
+    q4_img_engine_t *eng = NULL;
+    char err[256] = {0};
+    int rc = q4_img_engine_open(&cfg, &eng, err, sizeof(err));
+
+    free(dit_path);
+    free(te_path);
+    free(vae_path);
+    free(dsp_dir);
+
+    if (rc != Q4_IMG_OK || !eng) {
+        pthread_mutex_lock(&g_img_mu);
+        g_img_opening = false;
+        pthread_cond_broadcast(&g_img_cv);
+        pthread_mutex_unlock(&g_img_mu);
+        IMG_LOGE("nativeImageOpen failed (rc=%d): %s", rc, err);
+        return (jint)(rc != 0 ? rc : Q4_IMG_ERR_IO);
+    }
+
+    q4_img_dsp_caps_t caps;
+    q4_img_engine_get_caps(eng, &caps);
+
+    pthread_mutex_lock(&g_img_mu);
+    g_img_eng     = eng;
+    g_img_opening = false;
+    pthread_cond_broadcast(&g_img_cv);
+    pthread_mutex_unlock(&g_img_mu);
+
+    IMG_LOGI("nativeImageOpen OK: backend=%s dma40=%d", caps.backend_name, caps.dma40_supported ? 1 : 0);
+    return 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerate(
+    JNIEnv *env,
+    jclass  clazz,
+    jstring jPrompt,
+    jstring jRefImagePath,
+    jint    width,
+    jint    height,
+    jint    steps,
+    jlong   seed,
+    jstring jOutPngPath,
+    jobject jCallback) {
+    (void)clazz;
+
+    pthread_mutex_lock(&g_img_mu);
+    if (!g_img_eng || g_img_opening || g_img_generating || g_img_closing) {
+        pthread_mutex_unlock(&g_img_mu);
+        return (jint)Q4_IMG_ERR_ARG;
+    }
+    q4_img_engine_t *eng = g_img_eng;
+    g_img_generating = true;
+    pthread_mutex_unlock(&g_img_mu);
+
+    char *prompt   = dup_jstr_opt(env, jPrompt);
+    char *ref_path = dup_jstr_opt(env, jRefImagePath);
+    char *out_path = dup_jstr_opt(env, jOutPngPath);
+
+    jni_progress_ctx_t jctx;
+    memset(&jctx, 0, sizeof(jctx));
+    bool has_cb = false;
+    if (jCallback) {
+        jclass cb_cls = (*env)->GetObjectClass(env, jCallback);
+        if (cb_cls) {
+            jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onStepProgress", "(II[BII)Z");
+            (*env)->DeleteLocalRef(env, cb_cls);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            } else if (mid) {
+                jctx.env         = env;
+                jctx.callback    = jCallback;
+                jctx.on_step_mid = mid;
+                has_cb           = true;
+            }
+        }
+    }
+
+    q4_img_gen_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.prompt         = prompt ? prompt : "";
+    req.ref_image_path = ref_path;
+    req.width          = (width  > 0) ? (uint32_t)width  : 1024u;
+    req.height         = (height > 0) ? (uint32_t)height : 1024u;
+    req.steps          = (steps  > 0) ? (uint32_t)steps  : 0u;
+    req.seed           = (int64_t)seed;
+    req.out_png_path   = out_path;
+    req.progress_cb    = has_cb ? jni_progress_trampoline : NULL;
+    req.progress_user  = has_cb ? &jctx : NULL;
+
+    q4_img_gen_stats_t stats;
+    int rc = q4_img_engine_generate(eng, &req, &stats);
+
+    free(prompt);
+    free(ref_path);
+    free(out_path);
+
+    pthread_mutex_lock(&g_img_mu);
+    g_img_generating = false;
+    pthread_cond_broadcast(&g_img_cv);
+    pthread_mutex_unlock(&g_img_mu);
+
+    IMG_LOGI("nativeImageGenerate rc=%d steps=%u total=%.1f ms (te=%.1f dit=%.1f vae=%.1f)",
+             rc, stats.steps_completed, stats.total_ms,
+             stats.stage1_te_ms, stats.stage2_dit_ms, stats.stage3_vae_ms);
+    return (jint)rc;
+}
+
+JNIEXPORT void JNICALL
+Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageCancel(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    pthread_mutex_lock(&g_img_mu);
+    if (g_img_eng) {
+        q4_img_engine_cancel(g_img_eng);
+    }
+    pthread_mutex_unlock(&g_img_mu);
+}
+
+JNIEXPORT void JNICALL
+Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageClose(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    close_image_engine_internal_ex(false);
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)vm;
+    (void)reserved;
+    return JNI_VERSION_1_6;
+}
+
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
+    (void)vm;
+    (void)reserved;
+    close_image_engine_internal_ex(false);
+}

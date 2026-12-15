@@ -15,6 +15,7 @@
 #include "cli_file_attach.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -116,6 +117,8 @@ static void print_usage(const char *prog) {
         "  --bench-json <path>         Write benchmark JSON report to file\n"
         "  --abba                      With --bench: interleaved A-B-B-A fast vs --ref-c\n"
         "  --nop-perturb-check         Compare SHA-256 logits: fast vs Q4_STEP_FLAG_NOP_PERTURB\n"
+        "  --test-suspend-resume <N>   Run N back-to-back zero-OOM suspend/resume 0-ULP & FD-leak cycles\n"
+        "  --suspend-state <path>      Optional .q4state path for --test-suspend-resume (def: /data/local/tmp/q4_suspend_test.q4state)\n"
         "  --verify-golden <dir>       Run golden token IDs & dump logits/rollback audit\n"
         "  --tokens <csv>              Comma-separated token IDs for --verify-golden\n"
         "  --info                      Print container metadata, qtypes & ScaleAuditStats\n"
@@ -560,6 +563,314 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
     return 0;
 }
 
+/* #1047 Phase A: Count live open file descriptors in /proc/self/fd (returns -1 if unavailable) */
+static int count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int self_fd = dirfd(d);
+    int cnt = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        int n = atoi(de->d_name);
+        if (n == self_fd) continue;
+        cnt++;
+    }
+    closedir(d);
+    return cnt;
+}
+
+/* #1047 Phase A Gate-3: N back-to-back full suspend/resume 0-ULP + MemAvailable + FD-leak stress test */
+static int run_test_suspend_resume(const q4_engine_config_t *ecfg,
+                                   q4_engine_t **io_eng,
+                                   uint32_t n_iters,
+                                   const char *state_path,
+                                   const char *tokens_csv) {
+    if (!ecfg || !io_eng || !*io_eng || n_iters == 0u || !state_path || !state_path[0]) return 1;
+    q4_engine_t *eng = *io_eng;
+    const uint32_t vocab = q4_engine_hw_info(eng)->vocab_size;
+    if (vocab == 0u) return 1;
+
+    int32_t tids[256];
+    uint32_t nt = 0u;
+    if (tokens_csv && tokens_csv[0]) {
+        uint32_t tmp[256];
+        nt = (uint32_t)parse_csv_u32(tokens_csv, tmp, 256);
+        for (uint32_t i = 0u; i < nt; i++) tids[i] = (int32_t)(tmp[i] % vocab);
+    }
+    if (nt == 0u) {
+        static const uint32_t k_def[16] = {
+            61445u, 314u, 9338u, 369u, 279u, 1234u, 42u, 777u,
+            15u, 2048u, 314u, 9338u, 128u, 512u, 1024u, 256u
+        };
+        nt = 16u;
+        for (uint32_t i = 0u; i < nt; i++) tids[i] = (int32_t)(k_def[i] % vocab);
+    }
+
+    const uint32_t n_decode_check = 4u;
+    float *ref_prompt_logits = (float *)malloc((size_t)vocab * sizeof(float));
+    float *ref_next_logits   = (float *)malloc((size_t)vocab * sizeof(float));
+    float *got_logits        = (float *)malloc((size_t)vocab * sizeof(float));
+    int32_t *hist_buf        = (int32_t *)malloc((size_t)(nt + n_decode_check + 2u) * sizeof(int32_t));
+    if (!ref_prompt_logits || !ref_next_logits || !got_logits || !hist_buf) {
+        free(ref_prompt_logits); free(ref_next_logits); free(got_logits); free(hist_buf);
+        return 1;
+    }
+    memcpy(hist_buf, tids, (size_t)nt * sizeof(int32_t));
+
+    /* Step 1: Uninterrupted reference baseline (prompt + 4 greedy decode steps) */
+    if (q4_engine_reset_kv(eng) != 0 ||
+        q4_engine_forward(eng, tids, nt, 0u, hist_buf, nt, false, false, ref_prompt_logits) != 0) {
+        fprintf(stderr, "[q4-npu] ERROR: reference prompt forward failed\n");
+        free(ref_prompt_logits); free(ref_next_logits); free(got_logits); free(hist_buf);
+        return 1;
+    }
+    int32_t ref_toks[4] = {0, 0, 0, 0};
+    int32_t cur_tok = q4_argmax_f32(ref_prompt_logits, vocab);
+    for (uint32_t s = 0u; s < n_decode_check; s++) {
+        ref_toks[s] = cur_tok;
+        hist_buf[nt + s] = cur_tok;
+        float *dst_l = (s == 0u) ? ref_next_logits : got_logits;
+        if (q4_engine_forward(eng, &cur_tok, 1u, nt + s, hist_buf, (size_t)(nt + s + 1u),
+                              false, false, dst_l) != 0) {
+            fprintf(stderr, "[q4-npu] ERROR: reference decode step %u failed\n", s);
+            free(ref_prompt_logits); free(ref_next_logits); free(got_logits); free(hist_buf);
+            return 1;
+        }
+        cur_tok = q4_argmax_f32(dst_l, vocab);
+    }
+
+    char ref_sha[65];
+    q4_sha256_hex(ref_next_logits, (size_t)vocab * sizeof(float), ref_sha);
+
+    /* Position live engine right at end of prompt (kv_pos == nt) ready for cycle 0 */
+    if (q4_engine_reset_kv(eng) != 0 ||
+        q4_engine_forward(eng, tids, nt, 0u, tids, nt, false, false, got_logits) != 0) {
+        fprintf(stderr, "[q4-npu] ERROR: initial prompt replay failed\n");
+        free(ref_prompt_logits); free(ref_next_logits); free(got_logits); free(hist_buf);
+        return 1;
+    }
+
+    bool all_zero_ulp        = true;
+    bool all_greedy          = true;
+    bool all_ngram_ok        = true;
+    bool all_epoch_distinct  = true;
+    bool all_release_proof   = true;
+    bool all_backend_match   = true;
+    bool fd_leaked           = false;
+    int  base_susp_fd = -1;
+    double max_susp_ms = 0.0;
+    double max_res_ms  = 0.0;
+    double min_reclaim_mb = 1e9;
+    bool any_reclaim = false;
+    bool fatal_err = false;
+
+    char initial_backend[32];
+    snprintf(initial_backend, sizeof(initial_backend), "%s",
+             q4_engine_hw_info(eng)->backend[0] ? q4_engine_hw_info(eng)->backend : "cpu-ref");
+
+    const int32_t exp_ng[3] = {
+        (nt >= 3u) ? tids[nt - 3u] : -1,
+        (nt >= 2u) ? tids[nt - 2u] : -1,
+        (nt >= 1u) ? tids[nt - 1u] : -1
+    };
+
+    for (uint32_t it = 0u; it < n_iters; it++) {
+        q4_sys_info_t si_pre;
+        q4_read_sys_info(&si_pre);
+        const int fd_pre = count_open_fds();
+        char backend_before[32];
+        snprintf(backend_before, sizeof(backend_before), "%s",
+                 q4_engine_hw_info(eng)->backend[0] ? q4_engine_hw_info(eng)->backend : "cpu-ref");
+
+        const uint64_t epoch_pre = q4_engine_get_owner_epoch(eng);
+        const uint64_t t_s0 = q4_now_ns();
+        q4_suspend_stats_t sstats;
+        memset(&sstats, 0, sizeof(sstats));
+        if (q4_engine_export_live_state_file(eng, state_path, &sstats) != 0) {
+            fprintf(stderr, "[q4-npu] ERROR: iter %u export_live_state_file('%s') failed (backend=%s)\n",
+                    it, state_path, backend_before);
+            fatal_err = true;
+            break;
+        }
+        q4_engine_close_with_proof(eng, &sstats.release_proof);
+        eng = NULL;
+        *io_eng = NULL;
+        q4_purge_allocator_memory();
+        const double suspend_ms = (double)(q4_now_ns() - t_s0) * 1e-6;
+        const bool proof_ok = (epoch_pre > 0ULL) &&
+                              (sstats.release_proof.owner_epoch == epoch_pre) &&
+                              (sstats.release_proof.vtcm_released == 1u) &&
+                              (sstats.release_proof.hmx_released == 1u) &&
+                              (sstats.release_proof.vulkan_destroyed == 1u) &&
+                              (sstats.release_proof.dmabuf_slabs_freed == 1u);
+        if (!proof_ok) all_release_proof = false;
+
+        q4_sys_info_t si_susp;
+        q4_read_sys_info(&si_susp);
+        const int fd_susp = count_open_fds();
+        const double reclaim_mb = si_susp.mem_avail_mb - si_pre.mem_avail_mb;
+
+        if (base_susp_fd < 0 && fd_susp >= 0) base_susp_fd = fd_susp;
+        /* #1120: Check FD leaks on suspended FD baseline (allow adaptive dma40 T2 slab count on resume
+         * to track live OS MemAvailable without false positives while catching any unclosed FD). */
+        const bool it_fd_leak = (it > 0u && base_susp_fd >= 0 && fd_susp > base_susp_fd + 1);
+
+        const uint64_t t_r0 = q4_now_ns();
+        q4_engine_config_t rcfg = *ecfg;
+        rcfg.fast_resume_async_t2 = true;
+        eng = q4_engine_open(&rcfg);
+        *io_eng = eng;
+        if (!eng) {
+            fprintf(stderr, "[q4-npu] ERROR: iter %u q4_engine_open failed on resume (mem_avail=%.1f MB)\n",
+                    it, si_susp.mem_avail_mb);
+            fatal_err = true;
+            break;
+        }
+        char backend_after[32];
+        snprintf(backend_after, sizeof(backend_after), "%s",
+                 q4_engine_hw_info(eng)->backend[0] ? q4_engine_hw_info(eng)->backend : "cpu-ref");
+        const bool backend_match = (strcmp(backend_after, initial_backend) == 0);
+        if (!backend_match) {
+            all_backend_match = false;
+            fprintf(stderr,
+                    "[q4-npu] ERROR: iter %u backend changed across suspend/resume ('%s' -> '%s', "
+                    "mem_avail_suspended=%.1f MB, mem_reclaimed=%.1f MB) — failing immediately!\n",
+                    it, initial_backend, backend_after, si_susp.mem_avail_mb, reclaim_mb);
+            fatal_err = true;
+            break;
+        }
+        int imp_rc = q4_engine_import_live_state_file(eng, state_path);
+        if (imp_rc != 0) {
+            fprintf(stderr,
+                    "[q4-npu] ERROR: iter %u import_live_state_file('%s') failed rc=%d "
+                    "(backend=%s mem_avail_suspended=%.1f MB state_bytes=%llu)\n",
+                    it, state_path, imp_rc, backend_after, si_susp.mem_avail_mb,
+                    (unsigned long long)sstats.state_bytes_written);
+            fatal_err = true;
+            break;
+        }
+        const uint64_t epoch_post = q4_engine_get_owner_epoch(eng);
+        const bool epoch_distinct = (epoch_post > epoch_pre);
+        if (!epoch_distinct) all_epoch_distinct = false;
+        const double resume_ms = (double)(q4_now_ns() - t_r0) * 1e-6;
+        const int fd_res = count_open_fds();
+        if (it_fd_leak) fd_leaked = true;
+
+        /* Verify exact restored kv_pos, hist_len, and 3-token Engram rolling window */
+        int32_t got_ng[3] = { -1, -1, -1 };
+        uint32_t got_hlen = 0u;
+        q4_engine_get_last_ngram(eng, got_ng, &got_hlen);
+        const uint32_t got_kv_pos = q4_engine_kv_pos(eng);
+        bool ngram_ok = (got_kv_pos == nt) &&
+                        (got_hlen == nt) &&
+                        (got_ng[0] == exp_ng[0] && got_ng[1] == exp_ng[1] && got_ng[2] == exp_ng[2]);
+        if (!ngram_ok) {
+            all_ngram_ok = false;
+            fprintf(stderr,
+                    "[q4-npu] ERROR: iter %u ngram/pos mismatch: kv_pos=%u (exp %u) hist_len=%u (exp %u) "
+                    "ngram=[%d,%d,%d] (exp [%d,%d,%d]) backend=%s\n",
+                    it, got_kv_pos, nt, got_hlen, nt,
+                    got_ng[0], got_ng[1], got_ng[2], exp_ng[0], exp_ng[1], exp_ng[2], backend_after);
+        }
+
+        /* Verify 0-ULP next-token logits + 4-token greedy parity */
+        bool greedy_ok = true;
+        bool zero_ulp  = false;
+        float max_diff = 0.0f;
+        char got_sha[65] = {0};
+
+        int32_t step_tok = ref_toks[0];
+        for (uint32_t s = 0u; s < n_decode_check; s++) {
+            if (step_tok != ref_toks[s]) greedy_ok = false;
+            hist_buf[nt + s] = step_tok;
+            if (q4_engine_forward(eng, &step_tok, 1u, nt + s, hist_buf, (size_t)(nt + s + 1u),
+                                  false, false, got_logits) != 0) {
+                fprintf(stderr, "[q4-npu] ERROR: iter %u post-resume decode step %u failed\n", it, s);
+                fatal_err = true;
+                break;
+            }
+            if (s == 0u) {
+                zero_ulp = (memcmp(got_logits, ref_next_logits, (size_t)vocab * sizeof(float)) == 0);
+                for (uint32_t v = 0u; v < vocab; v++) {
+                    float d = fabsf(got_logits[v] - ref_next_logits[v]);
+                    if (d > max_diff || !(d == d)) max_diff = d;
+                }
+                q4_sha256_hex(got_logits, (size_t)vocab * sizeof(float), got_sha);
+            }
+            step_tok = q4_argmax_f32(got_logits, vocab);
+        }
+        if (fatal_err) break;
+        if (!zero_ulp)  all_zero_ulp = false;
+        if (!greedy_ok) all_greedy   = false;
+        if (suspend_ms > max_susp_ms) max_susp_ms = suspend_ms;
+        if (resume_ms  > max_res_ms)  max_res_ms  = resume_ms;
+        if (!any_reclaim || reclaim_mb < min_reclaim_mb) {
+            min_reclaim_mb = reclaim_mb;
+            any_reclaim    = true;
+        }
+
+        printf("{\"test\":\"suspend_resume_iter\",\"iter\":%u,\"seq_len\":%u,"
+               "\"backend_before\":\"%s\",\"backend_after\":\"%s\",\"backend_match\":%s,"
+               "\"owner_epoch_before\":%llu,\"owner_epoch_after\":%llu,"
+               "\"epoch_distinct\":%s,\"release_proof_ok\":%s,"
+               "\"state_bytes\":%llu,\"suspend_ms\":%.2f,\"resume_ms\":%.2f,"
+               "\"mem_avail_before_mb\":%.1f,\"mem_avail_suspended_mb\":%.1f,"
+               "\"mem_reclaimed_mb\":%.1f,\"rss_suspended_mb\":%.1f,"
+               "\"fd_before\":%d,\"fd_suspended\":%d,\"fd_resumed\":%d,\"fd_leak\":%s,"
+               "\"ngram_ok\":%s,\"zero_ulp\":%s,\"max_abs_diff\":%.9g,\"greedy_match\":%s,"
+               "\"ref_sha256\":\"%s\",\"got_sha256\":\"%s\"}\n",
+               it, nt,
+               backend_before, backend_after, backend_match ? "true" : "false",
+               (unsigned long long)epoch_pre, (unsigned long long)epoch_post,
+               epoch_distinct ? "true" : "false", proof_ok ? "true" : "false",
+               (unsigned long long)sstats.state_bytes_written,
+               suspend_ms, resume_ms,
+               si_pre.mem_avail_mb, si_susp.mem_avail_mb, reclaim_mb, si_susp.vm_rss_mb,
+               fd_pre, fd_susp, fd_res, it_fd_leak ? "true" : "false",
+               ngram_ok ? "true" : "false", zero_ulp ? "true" : "false",
+               (double)max_diff, greedy_ok ? "true" : "false",
+               ref_sha, got_sha);
+        fflush(stdout);
+
+        if (it + 1u < n_iters) {
+            if (q4_engine_reset_kv(eng) != 0 ||
+                q4_engine_forward(eng, tids, nt, 0u, tids, nt, false, false, got_logits) != 0) {
+                fprintf(stderr, "[q4-npu] ERROR: iter %u prompt reset/replay failed\n", it);
+                fatal_err = true;
+                break;
+            }
+        }
+    }
+
+    (void)unlink(state_path);
+    free(ref_prompt_logits);
+    free(ref_next_logits);
+    free(got_logits);
+    free(hist_buf);
+
+    const bool pass = !fatal_err && all_backend_match && all_zero_ulp && all_greedy && all_ngram_ok &&
+                      all_epoch_distinct && all_release_proof && !fd_leaked;
+    printf("{\"test\":\"suspend_resume\",\"backend\":\"%s\",\"iters\":%u,"
+           "\"all_backend_match\":%s,\"all_zero_ulp\":%s,"
+           "\"all_greedy_match\":%s,\"all_ngram_ok\":%s,"
+           "\"all_epoch_distinct\":%s,\"all_release_proof_ok\":%s,\"fd_leaked\":%s,"
+           "\"max_suspend_ms\":%.2f,\"max_resume_ms\":%.2f,\"min_mem_reclaimed_mb\":%.1f,"
+           "\"pass\":%s}\n",
+           initial_backend, n_iters,
+           all_backend_match  ? "true" : "false",
+           all_zero_ulp       ? "true" : "false",
+           all_greedy         ? "true" : "false",
+           all_ngram_ok       ? "true" : "false",
+           all_epoch_distinct ? "true" : "false",
+           all_release_proof  ? "true" : "false",
+           fd_leaked          ? "true" : "false",
+           max_susp_ms, max_res_ms, any_reclaim ? min_reclaim_mb : 0.0,
+           pass ? "true" : "false");
+    fflush(stdout);
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     q4_install_signal_handlers();
 
@@ -571,6 +882,8 @@ int main(int argc, char **argv) {
     bool mode_serve = false, mode_bench = false, mode_inter = false;
     bool mode_info = false, mode_abba = false, mode_nop_check = false, allow_special = false;
     bool mode_bench_gdn_pp = false;
+    uint32_t test_suspend_iters = 0u;
+    const char *suspend_state_path = "/data/local/tmp/q4_suspend_test.q4state";
     int  bench_kernel_id = -1;
     uint32_t bench_kernel_k = 64u;
     uint32_t bench_kernel_iters = 10u;
@@ -1020,6 +1333,15 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--bench-prefill") == 0) { NEED_ARG(); bench_prefill = argv[++i]; }
         else if (strcmp(a, "--bench-decode") == 0) { NEED_ARG(); bench_decode = atoi(argv[++i]); }
         else if (strcmp(a, "--bench-json") == 0) { NEED_ARG(); bench_json = argv[++i]; }
+        else if (strcmp(a, "--test-suspend-resume") == 0) {
+            NEED_ARG();
+            unsigned long n = strtoul(argv[++i], NULL, 10);
+            if (n == 0ul || n > 10000ul) {
+                fprintf(stderr, "Invalid --test-suspend-resume (use 1..10000)\n"); return 2;
+            }
+            test_suspend_iters = (uint32_t)n;
+        }
+        else if (strcmp(a, "--suspend-state") == 0) { NEED_ARG(); suspend_state_path = argv[++i]; }
         else if (strcmp(a, "--verify-golden") == 0) { NEED_ARG(); verify_dir = argv[++i]; }
         else if (strcmp(a, "--tokens") == 0) { NEED_ARG(); verify_tokens_csv = argv[++i]; }
         else if (strcmp(a, "--system") == 0) { NEED_ARG(); sys_prompt = argv[++i]; }
@@ -1211,7 +1533,7 @@ int main(int argc, char **argv) {
     }
     if (attached_prefix && attached_prefix[0] && !mode_inter && !mode_serve &&
         !mode_bench && !mode_info && !mode_bench_gdn_pp && bench_kernel_id < 0 &&
-        !tokenize_str && !mode_nop_check && !verify_dir) {
+        !tokenize_str && !mode_nop_check && !verify_dir && test_suspend_iters == 0u) {
         size_t alen = strlen(attached_prefix);
         size_t plen = prompt ? strlen(prompt) : 0u;
         combined_prompt = (char *)malloc(alen + plen + 1u);
@@ -1230,6 +1552,8 @@ int main(int argc, char **argv) {
 
     if (mode_info) {
         q4_engine_print_model_info(eng, stdout);
+    } else if (test_suspend_iters > 0u) {
+        rc = run_test_suspend_resume(&ecfg, &eng, test_suspend_iters, suspend_state_path, verify_tokens_csv);
     } else if (mode_bench_gdn_pp || bench_kernel_id >= 0) {
         if (mode_bench_gdn_pp) {
             const uint32_t ks[2] = { 64u, 128u };

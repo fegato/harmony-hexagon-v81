@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# build_img_host.sh — Build Standalone Bare-Metal Harmony Host Image Engine
+#
+# Modes:
+#   ./build_img_host.sh cpu [--clean]          Host gcc CPU-ref CLI + unit tests (-Werror)
+#   ./build_img_host.sh android [--clean]      ARM64 Android 35 standalone CLI (q4-img, dlopen)
+#   ./build_img_host.sh android-jni [--clean]  ARM64 Android 35 16KB JNI libharmony_image_engine.so
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+BUILD_DIR="${SCRIPT_DIR}/build"
+MODE="cpu"
+CLEAN="${Q4_CLEAN:-0}"
+
+for arg in "$@"; do
+    case "${arg}" in
+        --clean) CLEAN=1 ;;
+        cpu|android|android-jni) MODE="${arg}" ;;
+        *)
+            echo "Usage: $0 [cpu|android|android-jni] [--clean]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+mkdir -p "${BUILD_DIR}"
+
+CORE_SRCS=(
+    "${SCRIPT_DIR}/q4_img_loader.c"
+    "${SCRIPT_DIR}/q4_img_stream.c"
+    "${SCRIPT_DIR}/q4_img_scheduler.c"
+    "${SCRIPT_DIR}/q4_img_vae.c"
+    "${SCRIPT_DIR}/q4_img_fastrpc_dl.c"
+    "${SCRIPT_DIR}/q4_img_fastrpc.c"
+    "${SCRIPT_DIR}/q4_img_runtime.c"
+)
+
+COMMON_FLAGS="-std=c11 -Wall -Wextra -Werror -I${SCRIPT_DIR} -I${ROOT_DIR}/include"
+
+case "${MODE}" in
+    cpu)
+        CC="${CC:-gcc}"
+        OBJ_DIR="${BUILD_DIR}/obj_cpu"
+        [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
+        mkdir -p "${OBJ_DIR}"
+        CFLAGS="${COMMON_FLAGS} -O2 -g"
+        echo "[build_img] CPU-ref native host build (${CC}, -Wall -Wextra -Werror)"
+        OBJS=()
+        for s in "${CORE_SRCS[@]}"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            # shellcheck disable=SC2086
+            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            OBJS+=("${obj}")
+        done
+        # shellcheck disable=SC2086
+        "${CC}" ${CFLAGS} -c "${SCRIPT_DIR}/q4_img_cli.c" -o "${OBJ_DIR}/q4_img_cli.c.o"
+        # shellcheck disable=SC2086
+        "${CC}" ${CFLAGS} -c "${SCRIPT_DIR}/test_img_host_unit.c" -o "${OBJ_DIR}/test_img_host_unit.c.o"
+        "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/q4_img_cli.c.o" \
+            -o "${BUILD_DIR}/q4-img-cpu" -pthread -lm -ldl
+        "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_img_host_unit.c.o" \
+            -o "${BUILD_DIR}/test_img_host_unit" -pthread -lm -ldl
+        ls -lh "${BUILD_DIR}/q4-img-cpu" "${BUILD_DIR}/test_img_host_unit"
+        ;;
+
+    android)
+        NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
+        SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+        RPC_INC="-I${SDK}/incs -I${SDK}/incs/stddef -I${SDK}/ipc/fastrpc/incs"
+        OBJ_DIR="${BUILD_DIR}/obj_android"
+        [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
+        mkdir -p "${OBJ_DIR}"
+        STUB_SRC=""
+        STUB_DEF=""
+        if [[ -f "${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c" ]]; then
+            STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
+            RPC_INC+=" -I${ROOT_DIR}/dsp_img/build"
+            STUB_DEF="-DQ4_IMG_HAVE_DSP_STUB"
+        fi
+        # Dynamic dlopen("libcdsprpc.so") so q4-img ALSO has 0 vendor DT_NEEDED!
+        CFLAGS="${COMMON_FLAGS} ${RPC_INC} ${STUB_DEF} -DQ4_IMG_APK_DLOPEN -O3 -march=armv8.2-a+fp16+dotprod -fPIE"
+        STUB_CFLAGS="-std=c11 ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types"
+        echo "[build_img] ARM64 Android API 35 standalone CLI (q4-img, -Wall -Wextra -Werror)"
+        OBJS=()
+        for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_img_cli.c"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            # shellcheck disable=SC2086
+            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            OBJS+=("${obj}")
+        done
+        if [[ -n "${STUB_SRC}" ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${STUB_CFLAGS} -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
+            OBJS+=("${OBJ_DIR}/q4_img_dsp_stub.c.o")
+        fi
+        "${CC}" -O3 -march=armv8.2-a+fp16+dotprod -fPIE -pie -Wl,-z,max-page-size=16384 \
+            "${OBJS[@]}" -lm -ldl -o "${BUILD_DIR}/q4-img.tmp.$$"
+        "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-img.tmp.$$" || true
+        mv -f "${BUILD_DIR}/q4-img.tmp.$$" "${BUILD_DIR}/q4-img"
+        ls -lh "${BUILD_DIR}/q4-img"
+        ;;
+
+    android-jni)
+        NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
+        SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+        RPC_INC="-I${SDK}/incs -I${SDK}/incs/stddef -I${SDK}/ipc/fastrpc/incs"
+        OBJ_DIR="${BUILD_DIR}/obj_android_jni"
+        [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
+        mkdir -p "${OBJ_DIR}"
+        STUB_SRC=""
+        STUB_DEF=""
+        if [[ -f "${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c" ]]; then
+            STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
+            RPC_INC+=" -I${ROOT_DIR}/dsp_img/build"
+            STUB_DEF="-DQ4_IMG_HAVE_DSP_STUB"
+        fi
+        VERSION_MAP="${SCRIPT_DIR}/harmony_image_jni.map"
+        CFLAGS="${COMMON_FLAGS} ${RPC_INC} ${STUB_DEF} -DQ4_IMG_APK_DLOPEN -O3 -march=armv8.2-a+fp16+dotprod -fPIC"
+        STUB_CFLAGS="-std=c11 ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types"
+        echo "[build_img] ARM64 Android API 35 16KB JNI (libharmony_image_engine.so, -Wall -Wextra -Werror)"
+        OBJS=()
+        for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_img_jni.c"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            # shellcheck disable=SC2086
+            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            OBJS+=("${obj}")
+        done
+        if [[ -n "${STUB_SRC}" ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${STUB_CFLAGS} -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
+            OBJS+=("${OBJ_DIR}/q4_img_dsp_stub.c.o")
+        fi
+        "${CC}" -shared -fPIC -O3 -march=armv8.2-a+fp16+dotprod \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--soname,libharmony_image_engine.so \
+            -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,--exclude-libs,ALL \
+            "${OBJS[@]}" -lc -lm -ldl -llog \
+            -o "${BUILD_DIR}/libharmony_image_engine.so.tmp.$$"
+        "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+            "${BUILD_DIR}/libharmony_image_engine.so.tmp.$$" || true
+        mv -f "${BUILD_DIR}/libharmony_image_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_image_engine.so"
+        ls -lh "${BUILD_DIR}/libharmony_image_engine.so"
+        ;;
+esac

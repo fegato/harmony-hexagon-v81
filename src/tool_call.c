@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * tool_call.c - Pure-C11 Qwen4 Native Tool-Calling Engine & RFC 8259 JSON Codec
  *
@@ -847,14 +848,114 @@ static q4_jschema_type_t type_from_name(const char *s) {
         i++;
     }
     low[i] = '\0';
-    if (strcmp(low, "string") == 0)  return Q4_JS_STRING;
-    if (strcmp(low, "integer") == 0) return Q4_JS_INTEGER;
-    if (strcmp(low, "number") == 0)  return Q4_JS_NUMBER;
-    if (strcmp(low, "boolean") == 0) return Q4_JS_BOOLEAN;
-    if (strcmp(low, "object") == 0)  return Q4_JS_OBJECT;
-    if (strcmp(low, "array") == 0)   return Q4_JS_ARRAY;
-    if (strcmp(low, "null") == 0)    return Q4_JS_NULL;
+    if (strcmp(low, "string") == 0 || strcmp(low, "str") == 0)     return Q4_JS_STRING;
+    if (strcmp(low, "integer") == 0 || strcmp(low, "int") == 0)    return Q4_JS_INTEGER;
+    if (strcmp(low, "number") == 0 || strcmp(low, "float") == 0 ||
+        strcmp(low, "double") == 0)                                return Q4_JS_NUMBER;
+    if (strcmp(low, "boolean") == 0 || strcmp(low, "bool") == 0)   return Q4_JS_BOOLEAN;
+    if (strcmp(low, "object") == 0 || strcmp(low, "dict") == 0)    return Q4_JS_OBJECT;
+    if (strcmp(low, "array") == 0 || strcmp(low, "list") == 0 ||
+        strcmp(low, "tuple") == 0)                                 return Q4_JS_ARRAY;
+    if (strcmp(low, "null") == 0 || strcmp(low, "none") == 0)      return Q4_JS_NULL;
     return Q4_JS_UNKNOWN;
+}
+
+static bool ascii_ieq_n(const char *s, size_t n, const char *lit) {
+    size_t ll = strlen(lit);
+    if (n != ll) return false;
+    for (size_t i = 0u; i < n; i++) {
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)lit[i])) return false;
+    }
+    return true;
+}
+
+static bool is_ident_char(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+/* #1114: Normalize Python-style literal arrays/dicts (single-quoted strings, True/False/None,
+ * trailing commas before ]/}) into RFC 8259 JSON so jv_parse() validates & canonicalizes them. */
+static bool py_literal_to_json(const char *s, size_t len, sb_t *out) {
+    if (!s || len == 0u || !out) return false;
+    size_t i = 0u;
+    while (i < len) {
+        char c = s[i];
+        if (c == '"') {
+            /* Preserve existing double-quoted JSON string verbatim */
+            sb_putc(out, '"');
+            i++;
+            while (i < len) {
+                char sc = s[i++];
+                sb_putc(out, sc);
+                if (sc == '\\' && i < len) {
+                    sb_putc(out, s[i++]);
+                } else if (sc == '"') {
+                    break;
+                }
+            }
+        } else if (c == '\'') {
+            /* Convert Python single-quoted string -> RFC 8259 double-quoted string */
+            sb_putc(out, '"');
+            i++;
+            bool closed = false;
+            while (i < len) {
+                char sc = s[i++];
+                if (sc == '\\' && i < len) {
+                    char nx = s[i++];
+                    if (nx == '\'') {
+                        sb_putc(out, '\'');
+                    } else if (nx == '"') {
+                        sb_append(out, "\\\"", 2u);
+                    } else {
+                        sb_putc(out, '\\');
+                        sb_putc(out, nx);
+                    }
+                } else if (sc == '\'') {
+                    sb_putc(out, '"');
+                    closed = true;
+                    break;
+                } else if (sc == '"') {
+                    sb_append(out, "\\\"", 2u);
+                } else if (sc == '\n') {
+                    sb_append(out, "\\n", 2u);
+                } else if (sc == '\r') {
+                    sb_append(out, "\\r", 2u);
+                } else if (sc == '\t') {
+                    sb_append(out, "\\t", 2u);
+                } else {
+                    sb_putc(out, sc);
+                }
+            }
+            if (!closed) return false;
+        } else if (c == ',') {
+            /* Drop trailing comma directly preceding ']' or '}' */
+            size_t j = i + 1u;
+            while (j < len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n')) j++;
+            if (j < len && (s[j] == ']' || s[j] == '}')) {
+                i++;
+            } else {
+                sb_putc(out, ',');
+                i++;
+            }
+        } else if (isalpha((unsigned char)c)) {
+            size_t start = i;
+            while (i < len && is_ident_char((unsigned char)s[i])) i++;
+            size_t wlen = i - start;
+            if (wlen == 4u && memcmp(s + start, "True", 4u) == 0) {
+                sb_append(out, "true", 4u);
+            } else if (wlen == 5u && memcmp(s + start, "False", 5u) == 0) {
+                sb_append(out, "false", 5u);
+            } else if (wlen == 4u && memcmp(s + start, "None", 4u) == 0) {
+                sb_append(out, "null", 4u);
+            } else {
+                sb_append(out, s + start, wlen);
+            }
+        } else {
+            sb_putc(out, c);
+            i++;
+        }
+    }
+    return out->len > 0u;
 }
 
 static q4_jschema_type_t infer_schema_type(const jv_t *sc, int depth) {
@@ -928,7 +1029,40 @@ static void decode_value_to_json(const char *raw, size_t raw_len,
         return;
     }
 
-    jv_t *v = jv_parse(raw, raw_len);
+    /* Trim ASCII whitespace on typed/unknown XML parameter values before decoding */
+    const char *ts = raw;
+    size_t tlen = raw_len;
+    while (tlen > 0u && (*ts == ' ' || *ts == '\t' || *ts == '\r' || *ts == '\n')) {
+        ts++;
+        tlen--;
+    }
+    while (tlen > 0u && (ts[tlen - 1u] == ' ' || ts[tlen - 1u] == '\t' ||
+                         ts[tlen - 1u] == '\r' || ts[tlen - 1u] == '\n')) {
+        tlen--;
+    }
+
+    /* #1114 BFCL XML coercion: Python-capitalized True/False/None -> RFC 8259 JSON literals
+     * (never fires for Q4_JS_STRING or Q4_JS_INTEGER/Q4_JS_NUMBER so GT-3 stays bit-exact!). */
+    if (kind == Q4_JS_BOOLEAN || kind == Q4_JS_UNKNOWN) {
+        if (ascii_ieq_n(ts, tlen, "true"))  { sb_append(out, "true", 4u);  return; }
+        if (ascii_ieq_n(ts, tlen, "false")) { sb_append(out, "false", 5u); return; }
+    }
+    if (kind == Q4_JS_NULL || kind == Q4_JS_UNKNOWN) {
+        if ((tlen == 4u && memcmp(ts, "None", 4u) == 0) || ascii_ieq_n(ts, tlen, "null")) {
+            sb_append(out, "null", 4u);
+            return;
+        }
+    }
+
+    jv_t *v = jv_parse(ts, tlen);
+    if (!v && (kind == Q4_JS_ARRAY || kind == Q4_JS_OBJECT || kind == Q4_JS_UNKNOWN) &&
+        tlen >= 2u && (ts[0] == '[' || ts[0] == '{')) {
+        sb_t py_norm = {0};
+        if (py_literal_to_json(ts, tlen, &py_norm) && py_norm.data) {
+            v = jv_parse(py_norm.data, py_norm.len);
+        }
+        sb_free(&py_norm);
+    }
     if (!v) {
         sb_append_json_str(out, raw, raw_len);
         return;
@@ -944,17 +1078,49 @@ static void decode_value_to_json(const char *raw, size_t raw_len,
                 char buf[32];
                 int n = snprintf(buf, sizeof(buf), "%lld", (long long)llrint(v->u.num.fval));
                 if (n > 0) sb_append(out, buf, (size_t)n);
+            } else if (v->kind == JV_STR && v->u.str.len > 0u) {
+                jv_t *iv = jv_parse(v->u.str.s, v->u.str.len);
+                if (iv && iv->kind == JV_INT) {
+                    jv_serialize(iv, out);
+                } else if (iv && iv->kind == JV_FLOAT && isfinite(iv->u.num.fval) &&
+                           floor(iv->u.num.fval) == iv->u.num.fval &&
+                           fabs(iv->u.num.fval) <= 9.0e18) {
+                    char buf[32];
+                    int n = snprintf(buf, sizeof(buf), "%lld", (long long)llrint(iv->u.num.fval));
+                    if (n > 0) sb_append(out, buf, (size_t)n);
+                } else {
+                    sb_append_json_str(out, raw, raw_len);
+                }
+                jv_free(iv);
             } else {
                 sb_append_json_str(out, raw, raw_len);
             }
             break;
         case Q4_JS_NUMBER:
-            if (v->kind == JV_INT || v->kind == JV_FLOAT) jv_serialize(v, out);
-            else sb_append_json_str(out, raw, raw_len);
+            if (v->kind == JV_INT || v->kind == JV_FLOAT) {
+                jv_serialize(v, out);
+            } else if (v->kind == JV_STR && v->u.str.len > 0u) {
+                jv_t *nv = jv_parse(v->u.str.s, v->u.str.len);
+                if (nv && (nv->kind == JV_INT || nv->kind == JV_FLOAT)) {
+                    jv_serialize(nv, out);
+                } else {
+                    sb_append_json_str(out, raw, raw_len);
+                }
+                jv_free(nv);
+            } else {
+                sb_append_json_str(out, raw, raw_len);
+            }
             break;
         case Q4_JS_BOOLEAN:
-            if (v->kind == JV_BOOL) jv_serialize(v, out);
-            else sb_append_json_str(out, raw, raw_len);
+            if (v->kind == JV_BOOL) {
+                jv_serialize(v, out);
+            } else if (v->kind == JV_STR && ascii_ieq_n(v->u.str.s, v->u.str.len, "true")) {
+                sb_append(out, "true", 4u);
+            } else if (v->kind == JV_STR && ascii_ieq_n(v->u.str.s, v->u.str.len, "false")) {
+                sb_append(out, "false", 5u);
+            } else {
+                sb_append_json_str(out, raw, raw_len);
+            }
             break;
         case Q4_JS_OBJECT:
             if (v->kind == JV_OBJ) jv_serialize(v, out);

@@ -1431,6 +1431,9 @@ void     q4_ecache_release_layer(q4_expert_cache_t *ec,
 int      q4_ecache_save_profile(const q4_expert_cache_t *ec, const char *path);
 int      q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
                                 bool preload_now, double pin_fraction);
+int      q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
+                                   bool preload_now, double pin_fraction,
+                                   bool async_t2);
 
 void     q4_ecache_get_stats(const q4_expert_cache_t *ec, q4_expert_cache_stats_t *out);
 void     q4_ecache_reset_turn_stats(q4_expert_cache_t *ec);
@@ -1441,6 +1444,7 @@ uint32_t q4_ecache_shared_slot_count(const q4_expert_cache_t *ec);
 bool     q4_ecache_can_fit_all(const q4_expert_cache_t *ec);
 /* #417: Auto-preload & pin 100% of experts across T1+T2 dma40 when full-fit (no-op on partial-fit) */
 int      q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec);
+int      q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2);
 double   q4_ecache_zero_miss_tps(uint64_t gen_tokens, double decode_s, uint64_t miss_wait_ns);
 
 /* ============================================================================
@@ -1726,6 +1730,23 @@ int  q4_prefix_cache_load_best_cb(q4_prefix_cache_t *pc,
 
 void q4_prefix_cache_get_stats(const q4_prefix_cache_t *pc, q4_prefix_cache_stats_t *out);
 
+/* #1047 Phase A: Standalone .q4state v2 atomic file I/O (1 MiB O_DIRECT chunking +
+ * FIPS 180-4 SHA-256 verification) for zero-OOM engine suspend/resume spill. */
+int  q4_state_file_write_atomic(const char *path,
+                                const uint8_t model_fp_sha256[32],
+                                const int32_t *tokens, uint32_t n_tokens,
+                                const q4_prefix_state_t *st);
+int  q4_state_file_write_atomic_ex(const char *path,
+                                   const uint8_t model_fp_sha256[32],
+                                   const int32_t *tokens, uint32_t n_tokens,
+                                   const q4_prefix_state_t *st,
+                                   uint64_t *out_file_bytes);
+int  q4_state_file_read_verified(const char *path,
+                                 const uint8_t model_fp_sha256[32],
+                                 q4_prefix_state_t *out_st,
+                                 int32_t **out_tokens,
+                                 uint32_t *out_n_tokens);
+
 /* ============================================================================
  * 5. FastRPC Bridge & Engine Session (src/fastrpc_bridge.c)
  * ============================================================================ */
@@ -1827,6 +1848,8 @@ typedef struct q4_engine_config {
     /* Wave-15B (v1.0.0): opt-in .q4state v2 UFS prefix tree persistence (default NULL = 0 B disk!) */
     const char       *state_cache_dir;
     uint32_t          state_cache_max_mb;/* 0 -> 2048 MiB when state_cache_dir is set */
+    /* #1047 Phase A: stream warm T2 experts asynchronously on background workers after open (<1.4s resume) */
+    bool        fast_resume_async_t2;
     bool        verbose;
 } q4_engine_config_t;
 
@@ -2081,6 +2104,8 @@ typedef struct q4_dsp_sync_env {
     /* Wave-15B (v1.0.0): 4KVP cold host KV spill merge for export/import > resident ring */
     q4_kv_cache_t        *kv_spill;
     uint32_t              logical_max_ctx;
+    /* #1047 Phase A: skip 10 MiB DFlash2 ring on suspend spill (df_ctx_len=0 rebuilds <1 ms) */
+    bool                  skip_df_ring;
 } q4_dsp_sync_env_t;
 
 int          q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
@@ -2092,6 +2117,7 @@ int          q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
 
 q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg);
 void         q4_engine_close(q4_engine_t *eng);
+uint64_t     q4_engine_get_owner_epoch(const q4_engine_t *eng);
 
 const q4_hw_info_t  *q4_engine_hw_info(const q4_engine_t *eng);
 q4_tokenizer_t      *q4_engine_tokenizer(q4_engine_t *eng);
@@ -2133,6 +2159,40 @@ int                  q4_engine_export_state(q4_engine_t *eng,
                                             q4_prefix_state_t *out_state);
 int                  q4_engine_import_state(q4_engine_t *eng,
                                             const q4_prefix_state_t *state);
+
+/* #1090 Phase A.2 Pattern #1: Identity-bound release proof (adaptive-inference handoff invariant) */
+typedef struct q4_release_proof {
+    uint64_t owner_epoch;
+    uint8_t  vtcm_released;
+    uint8_t  hmx_released;
+    uint8_t  vulkan_destroyed;
+    uint8_t  dmabuf_slabs_freed;
+    uint8_t  pad[4];
+} q4_release_proof_t;
+
+/* #1047 Phase A: Zero-OOM engine suspend/resume live-state spill & allocator purge */
+typedef struct q4_suspend_stats {
+    uint64_t           state_bytes_written; /* exact .q4state file size (~80-97 MiB @ 2K-4K ctx) */
+    uint64_t           suspend_ms;          /* wall time (target < 220 ms) */
+    uint32_t           saved_seq_len;       /* exact kv_pos preserved */
+    double             mem_avail_before_mb;
+    double             mem_avail_after_mb;  /* expects +6,000..+9,800 MiB delta */
+    q4_release_proof_t release_proof;       /* #1090: deterministic teardown proof */
+} q4_suspend_stats_t;
+
+void                 q4_engine_close_with_proof(q4_engine_t *eng,
+                                                q4_release_proof_t *out_proof);
+int                  q4_engine_export_live_state_file(q4_engine_t *eng,
+                                                      const char *state_path,
+                                                      q4_suspend_stats_t *out_stats);
+int                  q4_engine_import_live_state_file(q4_engine_t *eng,
+                                                      const char *state_path);
+void                 q4_engine_get_model_fp_sha256(const q4_engine_t *eng,
+                                                   uint8_t out_fp_sha[32]);
+void                 q4_engine_get_last_ngram(const q4_engine_t *eng,
+                                              int32_t out_ngram[3],
+                                              uint32_t *out_hist_len);
+void                 q4_purge_allocator_memory(void);
 
 int          q4_engine_reset_kv(q4_engine_t *eng);
 uint32_t     q4_engine_kv_pos(const q4_engine_t *eng);
@@ -3302,6 +3362,7 @@ typedef struct q4_http_live_stats {
     bool     running;
     bool     busy;
     bool     prewarm_active;
+    bool     suspended;
     uint16_t port;
     char     bind_host[128];
     uint32_t active_requests;
@@ -3318,6 +3379,14 @@ struct q4_adpf_hint *q4_http_get_adpf(const q4_http_server_t *srv);
 int                  q4_http_serve_blocking(q4_http_server_t *srv);
 void              q4_http_stop(q4_http_server_t *srv);
 void              q4_http_destroy(q4_http_server_t *srv);
+int               q4_http_set_suspended(q4_http_server_t *srv, bool suspended, uint32_t quiesce_timeout_ms);
+int               q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng);
+bool              q4_http_is_suspended(const q4_http_server_t *srv);
+void              q4_http_set_lease_active(q4_http_server_t *srv, bool active);
+bool              q4_http_is_lease_active(const q4_http_server_t *srv);
+uint64_t          q4_http_get_owner_epoch(const q4_http_server_t *srv);
+void              q4_http_record_release_proof(q4_http_server_t *srv,
+                                               const q4_release_proof_t *proof);
 void              q4_http_get_live_stats(const q4_http_server_t *srv, q4_http_live_stats_t *out);
 void              q4_http_get_prewarm_stats(const q4_http_server_t *srv, q4_http_prewarm_stats_t *out);
 void              q4_http_cancel_prewarm(q4_http_server_t *srv);

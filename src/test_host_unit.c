@@ -18621,6 +18621,1116 @@ static void test_v130_977_cli_file_attach(void) {
     unlink(p_elf); unlink(p_pe); unlink(p_nul); unlink(p_mztxt); unlink(p_big);
 }
 
+typedef struct t1079_http_hammer {
+    uint16_t         port;
+    _Atomic bool    *stop_flag;
+    _Atomic uint32_t ok_cnt;
+    _Atomic uint32_t s503_cnt;
+    _Atomic uint32_t bad_cnt;
+} t1079_http_hammer_t;
+
+static void *t1079_http_hammer_fn(void *arg) {
+    t1079_http_hammer_t *ctx = (t1079_http_hammer_t *)arg;
+    char pw_body[2048];
+    size_t pos = (size_t)snprintf(pw_body, sizeof(pw_body),
+                                  "{\"is_typing\":false,\"messages\":[{\"role\":\"user\",\"content\":\"");
+    for (int i = 0; i < 64 && pos + 32u < sizeof(pw_body); i++) {
+        pos += (size_t)snprintf(pw_body + pos, sizeof(pw_body) - pos, "token_%02d_payload ", i);
+    }
+    pos += (size_t)snprintf(pw_body + pos, sizeof(pw_body) - pos, "\"}]}");
+    char pw_req[2560];
+    snprintf(pw_req, sizeof(pw_req),
+             "POST /api/prewarm HTTP/1.1\r\nHost: localhost\r\n"
+             "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+             pos, pw_body);
+
+    const char *chat_body =
+        "{\"model\":\"qwen4-35b-a3b-1079-conc\",\"stream\":false,\"max_tokens\":2,"
+        "\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    char chat_req[1024];
+    snprintf(chat_req, sizeof(chat_req),
+             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+             "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(chat_body), chat_body);
+
+    uint32_t iter = 0u;
+    while (!atomic_load_explicit(ctx->stop_flag, memory_order_acquire)) {
+        const char *req = NULL;
+        switch (iter & 3u) {
+            case 0u: req = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"; break;
+            case 1u: req = "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"; break;
+            case 2u: req = pw_req; break;
+            default: req = chat_req; break;
+        }
+        iter++;
+        char *resp = http_roundtrip(ctx->port, req);
+        if (!resp) continue; /* Expected clean socket close during q4_http_stop() */
+        if (strstr(resp, "200 OK") || strstr(resp, "202 Accepted")) {
+            atomic_fetch_add_explicit(&ctx->ok_cnt, 1u, memory_order_relaxed);
+        } else if (strstr(resp, "503 Service Unavailable")) {
+            atomic_fetch_add_explicit(&ctx->s503_cnt, 1u, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&ctx->bad_cnt, 1u, memory_order_relaxed);
+        }
+        free(resp);
+    }
+    return NULL;
+}
+
+typedef struct t1079_jni_sim {
+    pthread_mutex_t    mu;
+    pthread_cond_t     trans_cv;
+    q4_http_server_t  *srv;
+    q4_engine_t       *eng;
+    q4_adpf_hint_t    *adpf;
+    pthread_t          srv_th;
+    bool               has_th;
+    bool               starting;
+    bool               transitioning;
+    bool               stopping;
+    _Atomic bool       suspended;
+    _Atomic bool       in_transition;
+    _Atomic uint32_t   stop_waited;
+    _Atomic uint32_t   races_ok;
+    const char        *state_path;
+} t1079_jni_sim_t;
+
+static void t1079_sim_stop_ex(t1079_jni_sim_t *s, bool caller_holds_starting) {
+    pthread_mutex_lock(&s->mu);
+    while (s->transitioning || s->stopping || (!caller_holds_starting && s->starting)) {
+        atomic_fetch_add_explicit(&s->stop_waited, 1u, memory_order_relaxed);
+        pthread_cond_wait(&s->trans_cv, &s->mu);
+    }
+    s->stopping = true;
+    q4_http_server_t *srv  = s->srv;
+    q4_engine_t      *eng  = s->eng;
+    q4_adpf_hint_t   *adpf = s->adpf;
+    pthread_t         th   = s->srv_th;
+    bool              hth  = s->has_th;
+    s->srv    = NULL;
+    s->eng    = NULL;
+    s->adpf   = NULL;
+    s->has_th = false;
+    atomic_store_explicit(&s->suspended, false, memory_order_release);
+    pthread_mutex_unlock(&s->mu);
+
+    if (srv) q4_http_stop(srv);
+    if (hth) (void)pthread_join(th, NULL);
+    if (srv) q4_http_destroy(srv);
+    if (adpf) q4_adpf_hint_destroy(adpf);
+    if (eng) q4_engine_close(eng);
+
+    pthread_mutex_lock(&s->mu);
+    s->stopping = false;
+    pthread_cond_broadcast(&s->trans_cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static int t1079_sim_start(t1079_jni_sim_t *s) {
+    pthread_mutex_lock(&s->mu);
+    if (s->starting || s->transitioning || s->stopping) {
+        pthread_mutex_unlock(&s->mu);
+        return -1;
+    }
+    bool need_stop = (s->srv != NULL || s->eng != NULL || s->has_th);
+    s->starting = true;
+    pthread_mutex_unlock(&s->mu);
+
+    if (need_stop) {
+        atomic_store_explicit(&s->in_transition, true, memory_order_release);
+        t1079_sim_stop_ex(s, true);
+    }
+
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (!eng) {
+        pthread_mutex_lock(&s->mu);
+        s->starting = false;
+        pthread_cond_broadcast(&s->trans_cv);
+        pthread_mutex_unlock(&s->mu);
+        return -2;
+    }
+    q4_http_config_t hcfg = {
+        "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0, "qwen4-35b-a3b-1079-sim",
+        0u, 4096u, NULL, false, false
+    };
+    q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+    q4_adpf_hint_t *adpf = q4_adpf_hint_create(false);
+    if (!srv || !adpf) {
+        if (srv) q4_http_destroy(srv);
+        if (adpf) q4_adpf_hint_destroy(adpf);
+        q4_engine_close(eng);
+        pthread_mutex_lock(&s->mu);
+        s->starting = false;
+        pthread_cond_broadcast(&s->trans_cv);
+        pthread_mutex_unlock(&s->mu);
+        return -3;
+    }
+    q4_http_set_adpf(srv, adpf);
+    pthread_t th;
+    if (pthread_create(&th, NULL, srv_thread_fn, srv) != 0) {
+        q4_http_destroy(srv);
+        q4_adpf_hint_destroy(adpf);
+        q4_engine_close(eng);
+        pthread_mutex_lock(&s->mu);
+        s->starting = false;
+        pthread_cond_broadcast(&s->trans_cv);
+        pthread_mutex_unlock(&s->mu);
+        return -4;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->srv      = srv;
+    s->eng      = eng;
+    s->adpf     = adpf;
+    s->srv_th   = th;
+    s->has_th   = true;
+    s->starting = false;
+    atomic_store_explicit(&s->suspended, false, memory_order_release);
+    pthread_cond_broadcast(&s->trans_cv);
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+static int t1079_sim_suspend(t1079_jni_sim_t *s) {
+    pthread_mutex_lock(&s->mu);
+    if (s->starting || s->transitioning || s->stopping || !s->srv || !s->eng ||
+        atomic_load_explicit(&s->suspended, memory_order_acquire)) {
+        pthread_mutex_unlock(&s->mu);
+        return -1;
+    }
+    q4_http_server_t *srv  = s->srv;
+    q4_engine_t      *eng  = s->eng;
+    q4_adpf_hint_t   *adpf = s->adpf;
+    s->transitioning = true;
+    pthread_mutex_unlock(&s->mu);
+
+    atomic_store_explicit(&s->in_transition, true, memory_order_release);
+    if (q4_http_set_suspended(srv, true, 2000u) != 0) {
+        pthread_mutex_lock(&s->mu);
+        s->transitioning = false;
+        pthread_cond_broadcast(&s->trans_cv);
+        pthread_mutex_unlock(&s->mu);
+        return -2;
+    }
+    if (s->state_path) {
+        q4_suspend_stats_t st;
+        memset(&st, 0, sizeof(st));
+        (void)q4_engine_export_live_state_file(eng, s->state_path, &st);
+    }
+    (void)q4_http_rebind_engine(srv, NULL);
+    q4_http_set_adpf(srv, NULL);
+
+    pthread_mutex_lock(&s->mu);
+    s->eng  = NULL;
+    s->adpf = NULL;
+    atomic_store_explicit(&s->suspended, true, memory_order_release);
+    pthread_mutex_unlock(&s->mu);
+
+    struct timespec pause_ts = { 0, 2000000L }; /* 2 ms window for concurrent stop waiter */
+    nanosleep(&pause_ts, NULL);
+
+    if (adpf) q4_adpf_hint_destroy(adpf);
+    q4_engine_close(eng);
+
+    pthread_mutex_lock(&s->mu);
+    s->transitioning = false;
+    pthread_cond_broadcast(&s->trans_cv);
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+static int t1079_sim_resume(t1079_jni_sim_t *s) {
+    pthread_mutex_lock(&s->mu);
+    if (s->starting || s->transitioning || s->stopping || !s->srv ||
+        !atomic_load_explicit(&s->suspended, memory_order_acquire)) {
+        pthread_mutex_unlock(&s->mu);
+        return -1;
+    }
+    q4_http_server_t *srv = s->srv;
+    s->transitioning = true;
+    pthread_mutex_unlock(&s->mu);
+
+    atomic_store_explicit(&s->in_transition, true, memory_order_release);
+    struct timespec pause_ts = { 0, 2000000L }; /* 2 ms window for concurrent stop waiter */
+    nanosleep(&pause_ts, NULL);
+
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    ecfg.fast_resume_async_t2 = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (!eng) {
+        pthread_mutex_lock(&s->mu);
+        s->transitioning = false;
+        pthread_cond_broadcast(&s->trans_cv);
+        pthread_mutex_unlock(&s->mu);
+        return -2;
+    }
+    if (s->state_path) {
+        (void)q4_engine_import_live_state_file(eng, s->state_path);
+    }
+    q4_adpf_hint_t *adpf = q4_adpf_hint_create(false);
+    q4_http_set_adpf(srv, adpf);
+    (void)q4_http_rebind_engine(srv, eng);
+    (void)q4_http_set_suspended(srv, false, 0u);
+
+    pthread_mutex_lock(&s->mu);
+    s->eng  = eng;
+    s->adpf = adpf;
+    atomic_store_explicit(&s->suspended, false, memory_order_release);
+    s->transitioning = false;
+    pthread_cond_broadcast(&s->trans_cv);
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+static void *t1079_sim_stop_waiter_fn(void *arg) {
+    t1079_jni_sim_t *s = (t1079_jni_sim_t *)arg;
+    while (!atomic_load_explicit(&s->in_transition, memory_order_acquire)) {
+        struct timespec ts = { 0, 100000L };
+        nanosleep(&ts, NULL);
+    }
+    t1079_sim_stop_ex(s, false);
+    atomic_fetch_add_explicit(&s->races_ok, 1u, memory_order_relaxed);
+    return NULL;
+}
+
+/* ============================================================================
+ * #1047 Phase A: Standalone .q4state v2 Atomic Spill, Rolling History,
+ *                0-ULP Live Suspend/Resume, and HTTP Quiesce + Rebind Tests
+ * ============================================================================ */
+static void test_phase_a_1047_suspend_resume(void) {
+    printf("[test] #1047 Phase A .q4state v2 atomic spill, rolling hist & HTTP suspend/rebind...\n");
+
+    char p_state[256], p_cold[256], p_live[256];
+    snprintf(p_state, sizeof(p_state), "/tmp/q4_1047_state_%ld.q4state", (long)getpid());
+    snprintf(p_cold,  sizeof(p_cold),  "/tmp/q4_1047_cold_%ld.q4state",  (long)getpid());
+    snprintf(p_live,  sizeof(p_live),  "/tmp/q4_1047_live_%ld.q4state",  (long)getpid());
+    unlink(p_state); unlink(p_cold); unlink(p_live);
+
+    /* 1. Standalone .q4state v2 atomic write, SHA-256 verified read, corrupt & fp-mismatch rejection */
+    {
+        uint8_t fp_a[32], fp_b[32];
+        for (size_t i = 0u; i < 32u; i++) {
+            fp_a[i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 7u));
+            fp_b[i] = fp_a[i];
+        }
+        fp_b[15] ^= 0x01u;
+
+        int32_t toks[64];
+        for (uint32_t i = 0u; i < 64u; i++) toks[i] = (int32_t)(1000u + i * 17u);
+
+        uint8_t kv_buf[2048], gs_buf[1024], gc_buf[512], pc_buf[256], aux_buf[384];
+        for (size_t i = 0u; i < sizeof(kv_buf);  i++) kv_buf[i]  = (uint8_t)((i * 13u + 1u) & 0xFFu);
+        for (size_t i = 0u; i < sizeof(gs_buf);  i++) gs_buf[i]  = (uint8_t)((i * 29u + 3u) & 0xFFu);
+        for (size_t i = 0u; i < sizeof(gc_buf);  i++) gc_buf[i]  = (uint8_t)((i * 31u + 5u) & 0xFFu);
+        for (size_t i = 0u; i < sizeof(pc_buf);  i++) pc_buf[i]  = (uint8_t)((i * 37u + 7u) & 0xFFu);
+        for (size_t i = 0u; i < sizeof(aux_buf); i++) aux_buf[i] = (uint8_t)((i * 41u + 9u) & 0xFFu);
+
+        q4_prefix_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.kv_format       = Q4_KV_FMT_K8V4_G64;
+        st.gdn_state_dtype = 1u;
+        st.seq_len         = 64u;
+        st.mtp_seq_len     = 60u;
+        st.df_ctx_len      = 0u;
+        st.df_epoch        = 0u;
+        st.ngram_window[0] = toks[61];
+        st.ngram_window[1] = toks[62];
+        st.ngram_window[2] = toks[63];
+        st.has_rng         = true;
+        st.rng_state[0]    = 0x1122334455667788ULL;
+        st.rng_state[1]    = 0x99AABBCCDDEEFF00ULL;
+        st.rng_state[2]    = 0xCAFEBABE12345678ULL;
+        st.rng_state[3]    = 0xDEADBEEF87654321ULL;
+        st.moe_top_k       = 8u;
+        st.moe_k_train     = 8u;
+        st.moe_norm_cal    = 0u;
+        st.kv_bytes        = sizeof(kv_buf);  st.kv_data       = kv_buf;
+        st.gdn_s_bytes     = sizeof(gs_buf);  st.gdn_s_data    = gs_buf;
+        st.gdn_conv_bytes  = sizeof(gc_buf);  st.gdn_conv_data = gc_buf;
+        st.ple_conv_bytes  = sizeof(pc_buf);  st.ple_conv_data = pc_buf;
+        st.aux_bytes       = sizeof(aux_buf); st.aux_data      = aux_buf;
+
+        uint64_t fbytes = 0ULL;
+        int wrc = q4_state_file_write_atomic_ex(p_state, fp_a, toks, 64u, &st, &fbytes);
+        CHECK(wrc == 0 && fbytes >= 8192ULL && (fbytes % 4096ULL) == 0ULL,
+              "#1047 standalone .q4state v2 atomic write produces 4 KiB-aligned file");
+
+        q4_prefix_state_t got;
+        int32_t *got_toks = NULL;
+        uint32_t got_nt = 0u;
+        int rrc = q4_state_file_read_verified(p_state, fp_a, &got, &got_toks, &got_nt);
+        CHECK(rrc == 0 && got_nt == 64u && got_toks != NULL &&
+              memcmp(got_toks, toks, sizeof(toks)) == 0 &&
+              got.seq_len == 64u && got.mtp_seq_len == 60u &&
+              got.kv_format == Q4_KV_FMT_K8V4_G64 && got.gdn_state_dtype == 1u &&
+              got.ngram_window[0] == toks[61] && got.ngram_window[2] == toks[63] &&
+              got.has_rng && memcmp(got.rng_state, st.rng_state, sizeof(st.rng_state)) == 0 &&
+              got.kv_bytes == sizeof(kv_buf) && got.kv_data && memcmp(got.kv_data, kv_buf, sizeof(kv_buf)) == 0 &&
+              got.gdn_s_bytes == sizeof(gs_buf) && got.gdn_s_data && memcmp(got.gdn_s_data, gs_buf, sizeof(gs_buf)) == 0 &&
+              got.gdn_conv_bytes == sizeof(gc_buf) && got.gdn_conv_data && memcmp(got.gdn_conv_data, gc_buf, sizeof(gc_buf)) == 0 &&
+              got.ple_conv_bytes == sizeof(pc_buf) && got.ple_conv_data && memcmp(got.ple_conv_data, pc_buf, sizeof(pc_buf)) == 0 &&
+              got.aux_bytes == sizeof(aux_buf) && got.aux_data && memcmp(got.aux_data, aux_buf, sizeof(aux_buf)) == 0,
+              "#1047 standalone .q4state v2 read_verified matches all 5 sections + tokens + RNG byte-for-byte");
+        free(got_toks);
+        q4_prefix_state_free(&got);
+
+        /* Model fingerprint mismatch MUST fail closed */
+        int r_fp = q4_state_file_read_verified(p_state, fp_b, &got, &got_toks, &got_nt);
+        CHECK(r_fp != 0 && got_toks == NULL && got_nt == 0u && got.kv_data == NULL,
+              "#1047 model_fp_sha256 mismatch rejected cleanly (fail-closed)");
+
+        /* Payload byte-flip corruption MUST fail SHA-256 verification */
+        {
+            FILE *cf = fopen(p_state, "r+b");
+            CHECK(cf != NULL, "#1047 open state file for payload bit-flip test");
+            if (cf) {
+                fseek(cf, 4096L + (long)sizeof(toks) + 128L, SEEK_SET);
+                int ch = fgetc(cf);
+                fseek(cf, 4096L + (long)sizeof(toks) + 128L, SEEK_SET);
+                fputc((ch ^ 0x40) & 0xFF, cf);
+                fclose(cf);
+            }
+            int r_bad = q4_state_file_read_verified(p_state, fp_a, &got, &got_toks, &got_nt);
+            CHECK(r_bad != 0 && got_toks == NULL && got.kv_data == NULL,
+                  "#1047 payload SHA-256 bit-flip corruption rejected cleanly");
+        }
+
+        /* 0-token cold snapshot round-trip + missing file rejection */
+        {
+            q4_prefix_state_t cst;
+            memset(&cst, 0, sizeof(cst));
+            cst.ngram_window[0] = cst.ngram_window[1] = cst.ngram_window[2] = -1;
+            int cw = q4_state_file_write_atomic(p_cold, fp_a, NULL, 0u, &cst);
+            q4_prefix_state_t cgot, cm_st;
+            int32_t *ctoks = NULL;
+            uint32_t cnt = 99u;
+            int cr = q4_state_file_read_verified(p_cold, fp_a, &cgot, &ctoks, &cnt);
+            int cm = q4_state_file_read_verified("/tmp/q4_1047_does_not_exist.q4state", fp_a, &cm_st, NULL, NULL);
+            CHECK(cw == 0 && cr == 0 && ctoks == NULL && cnt == 0u &&
+                  cgot.seq_len == 0u && cgot.ngram_window[2] == -1 && cm != 0,
+                  "#1047 0-token cold .q4state v2 round-trips cleanly & missing file returns -1");
+            q4_prefix_state_free(&cgot);
+            q4_prefix_state_free(&cm_st);
+        }
+    }
+
+    /* 2. Rolling hist_tokens / last_ngram[3] + full live suspend -> close -> open -> resume 0-ULP parity */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng1 = q4_engine_open(&ecfg);
+        CHECK(eng1 != NULL, "#1047 open cpu-ref engine for suspend/resume parity test");
+        if (eng1) {
+            const uint32_t vocab = q4_engine_hw_info(eng1)->vocab_size;
+            int32_t ng0[3] = { 0, 0, 0 };
+            uint32_t hl0 = 99u;
+            q4_engine_get_last_ngram(eng1, ng0, &hl0);
+            CHECK(hl0 == 0u && ng0[0] == -1 && ng0[1] == -1 && ng0[2] == -1,
+                  "#1047 fresh engine starts with hist_len=0 and last_ngram={-1,-1,-1}");
+
+            int32_t prompt[10] = { 65, 66, 67, 68, 69, 70, 71, 72, 73, 74 };
+            int32_t next_tok = 75;
+            int32_t full_hist[11];
+            memcpy(full_hist, prompt, sizeof(prompt));
+            full_hist[10] = next_tok;
+
+            float *ref_logits = (float *)malloc((size_t)vocab * sizeof(float));
+            float *got_logits = (float *)malloc((size_t)vocab * sizeof(float));
+            CHECK(ref_logits && got_logits, "#1047 alloc logits buffers");
+
+            /* Uninterrupted reference: prompt[0..9] then next_tok at pos=10 */
+            int f1 = q4_engine_forward(eng1, prompt, 10u, 0u, prompt, 10u, false, false, got_logits);
+            int32_t ng1[3]; uint32_t hl1 = 0u;
+            q4_engine_get_last_ngram(eng1, ng1, &hl1);
+            CHECK(f1 == 0 && hl1 == 10u && ng1[0] == 72 && ng1[1] == 73 && ng1[2] == 74,
+                  "#1047 rolling hist_tokens & last_ngram updated accurately after prompt forward");
+
+            int f2 = q4_engine_forward(eng1, &next_tok, 1u, 10u, full_hist, 11u, false, false, ref_logits);
+            int32_t ng2[3]; uint32_t hl2 = 0u;
+            q4_engine_get_last_ngram(eng1, ng2, &hl2);
+            CHECK(f2 == 0 && hl2 == 11u && ng2[0] == 73 && ng2[1] == 74 && ng2[2] == 75,
+                  "#1047 rolling hist_tokens & last_ngram advance on K=1 decode");
+
+            /* Rollback truncates rolling hist_tokens & last_ngram cleanly */
+            CHECK(q4_engine_state_rollback(eng1, 10u) == 0, "#1047 rollback to pos=10");
+            q4_engine_get_last_ngram(eng1, ng1, &hl1);
+            CHECK(hl1 == 10u && ng1[0] == 72 && ng1[1] == 73 && ng1[2] == 74,
+                  "#1047 rollback truncates hist_tokens & restores exact last_ngram[3]");
+
+            /* Replay prompt cleanly to pos=10, export live state file, close engine completely */
+            CHECK(q4_engine_reset_kv(eng1) == 0, "#1047 reset_kv before export");
+            q4_engine_get_last_ngram(eng1, ng0, &hl0);
+            CHECK(hl0 == 0u && ng0[0] == -1 && ng0[2] == -1,
+                  "#1047 reset_kv clears hist_len=0 and last_ngram={-1,-1,-1}");
+
+            CHECK(q4_engine_forward(eng1, prompt, 10u, 0u, prompt, 10u, false, false, got_logits) == 0,
+                  "#1047 replay 10-tok prompt before live state export");
+
+            q4_suspend_stats_t sstats;
+            memset(&sstats, 0, sizeof(sstats));
+            int erc = q4_engine_export_live_state_file(eng1, p_live, &sstats);
+            CHECK(erc == 0 && sstats.saved_seq_len == 10u && sstats.state_bytes_written >= 4096ULL,
+                  "#1047 q4_engine_export_live_state_file succeeds & populates q4_suspend_stats_t");
+
+            q4_engine_close(eng1);
+            eng1 = NULL;
+
+            /* Reopen fresh engine with fast_resume_async_t2=true, import live state, verify 0-ULP! */
+            ecfg.fast_resume_async_t2 = true;
+            q4_engine_t *eng2 = q4_engine_open(&ecfg);
+            CHECK(eng2 != NULL, "#1047 reopen fresh engine after full close");
+            if (eng2) {
+                int irc = q4_engine_import_live_state_file(eng2, p_live);
+                int32_t ng_res[3] = { 0, 0, 0 };
+                uint32_t hl_res = 0u;
+                q4_engine_get_last_ngram(eng2, ng_res, &hl_res);
+                bool unlinked_ok = (access(p_live, F_OK) != 0);
+                CHECK(irc == 0 && unlinked_ok &&
+                      q4_engine_kv_pos(eng2) == 10u && hl_res == 10u &&
+                      ng_res[0] == 72 && ng_res[1] == 73 && ng_res[2] == 74,
+                      "#1047 import_live_state_file restores kv_pos/hist/ngram and unlinks state file");
+
+                memset(got_logits, 0, (size_t)vocab * sizeof(float));
+                int f3 = q4_engine_forward(eng2, &next_tok, 1u, 10u, full_hist, 11u, false, false, got_logits);
+                CHECK(f3 == 0 && memcmp(got_logits, ref_logits, (size_t)vocab * sizeof(float)) == 0,
+                      "#1047 post-resume next-token logits are 0-ULP bit-exact vs uninterrupted baseline");
+                q4_engine_close(eng2);
+            }
+            free(ref_logits);
+            free(got_logits);
+        }
+    }
+
+    /* 3. HTTP quiesce without dropping port (503 suspended, live /health & /api/stats, rebind -> 200 OK) */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *engA = q4_engine_open(&ecfg);
+        q4_http_config_t hcfg = {
+            "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0, "qwen4-35b-a3b-suspend-test",
+            0u, 4096u, NULL, false, false
+        };
+        q4_http_server_t *srv = q4_http_start(engA, &hcfg);
+        CHECK(srv != NULL && q4_http_port(srv) > 0, "#1047 start HTTP server for suspend/rebind test");
+        if (srv) {
+            pthread_t th;
+            pthread_create(&th, NULL, srv_thread_fn, srv);
+            const uint16_t port = q4_http_port(srv);
+
+            const char *chat_body =
+                "{\"model\":\"qwen4-35b-a3b-suspend-test\",\"stream\":false,\"max_tokens\":4,"
+                "\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}";
+            char chat_req[1024];
+            snprintf(chat_req, sizeof(chat_req),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(chat_body), chat_body);
+
+            const char *pw_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello world draft\"}]}";
+            char pw_req[512];
+            snprintf(pw_req, sizeof(pw_req),
+                     "POST /api/prewarm HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(pw_body), pw_body);
+
+            char *r_pre = http_roundtrip(port, chat_req);
+            CHECK(r_pre && strstr(r_pre, "200 OK") && strstr(r_pre, "\"chat.completion\""),
+                  "#1047 pre-suspend POST /v1/chat/completions returns 200 OK");
+            free(r_pre);
+
+            /* Quiesce, detach engine, destroy engA with release proof while keeping HTTP port open! */
+            const uint64_t epochA = q4_engine_get_owner_epoch(engA);
+            CHECK(epochA > 0ULL && q4_http_get_owner_epoch(srv) == epochA &&
+                  q4_http_set_suspended(srv, true, 2000u) == 0 &&
+                  q4_http_is_suspended(srv) &&
+                  q4_http_rebind_engine(srv, NULL) == 0,
+                  "#1047/#1090 q4_http_set_suspended(true) + rebind(NULL) retains owner_epoch");
+            q4_release_proof_t proofA;
+            memset(&proofA, 0, sizeof(proofA));
+            q4_engine_close_with_proof(engA, &proofA);
+            engA = NULL;
+            q4_http_record_release_proof(srv, &proofA);
+            CHECK(proofA.owner_epoch == epochA &&
+                  proofA.vtcm_released == 1u &&
+                  proofA.hmx_released == 1u &&
+                  proofA.vulkan_destroyed == 1u &&
+                  proofA.dmabuf_slabs_freed == 1u,
+                  "#1090 q4_engine_close_with_proof populates identity-bound release proof flags");
+
+            /* Refuse resuming while engine is still NULL */
+            CHECK(q4_http_set_suspended(srv, false, 0u) != 0 && q4_http_is_suspended(srv),
+                  "#1047 q4_http_set_suspended(false) fails closed when eng==NULL");
+
+            /* /health & /api/stats stay live 200 OK with "status":"suspended" + release_proof */
+            char exp_ep_json[64];
+            snprintf(exp_ep_json, sizeof(exp_ep_json), "\"owner_epoch\":%llu", (unsigned long long)epochA);
+            char *r_hlth = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r_hlth && strstr(r_hlth, "200 OK") &&
+                  strstr(r_hlth, "\"status\":\"suspended\"") &&
+                  strstr(r_hlth, "\"running\":true") &&
+                  strstr(r_hlth, "\"suspended\":true") &&
+                  strstr(r_hlth, "\"model_loaded\":false") &&
+                  strstr(r_hlth, exp_ep_json) &&
+                  strstr(r_hlth, "\"vtcm_released\":true") &&
+                  strstr(r_hlth, "\"dmabuf_slabs_freed\":true"),
+                  "#1047/#1090 GET /health stays live 200 OK with status=suspended, owner_epoch & release_proof");
+            free(r_hlth);
+
+            char *r_st = http_roundtrip(port, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r_st && strstr(r_st, "200 OK") &&
+                  strstr(r_st, "\"status\":\"suspended\"") &&
+                  strstr(r_st, "\"suspended\":true"),
+                  "#1047 GET /api/stats stays live 200 OK with status=suspended while eng==NULL");
+            free(r_st);
+
+            /* #1090 Pattern #3: /v1/chat/completions & /api/prewarm return HTTP 503 with explicit
+             * pre-dispatch refusal receipt headers + structured JSON (preserving "engine_suspended") */
+            char exp_ep_hdr[64];
+            snprintf(exp_ep_hdr, sizeof(exp_ep_hdr), "X-Harmony-Engine-Epoch: %llu", (unsigned long long)epochA);
+            char *r_503 = http_roundtrip(port, chat_req);
+            CHECK(r_503 && strstr(r_503, "503 Service Unavailable") &&
+                  strstr(r_503, "X-Harmony-Dispatch: not-dispatched") &&
+                  strstr(r_503, exp_ep_hdr) &&
+                  strstr(r_503, "\"engine_suspended\"") &&
+                  strstr(r_503, "{\"error\":{\"message\":\"engine_suspended\",\"code\":\"engine_suspended\",\"dispatched\":false}}"),
+                  "#1090 POST /v1/chat/completions returns HTTP 503 with X-Harmony-Dispatch: not-dispatched, Engine-Epoch & structured JSON");
+            free(r_503);
+
+            char *r_pw503 = http_roundtrip(port, pw_req);
+            CHECK(r_pw503 && strstr(r_pw503, "503 Service Unavailable") &&
+                  strstr(r_pw503, "X-Harmony-Dispatch: not-dispatched") &&
+                  strstr(r_pw503, exp_ep_hdr) &&
+                  strstr(r_pw503, "\"engine_suspended\"") &&
+                  strstr(r_pw503, "{\"error\":{\"message\":\"engine_suspended\",\"code\":\"engine_suspended\",\"dispatched\":false}}"),
+                  "#1090 POST /api/prewarm returns HTTP 503 with X-Harmony-Dispatch: not-dispatched, Engine-Epoch & structured JSON");
+            free(r_pw503);
+
+            /* Reopen engB (strictly monotonic fresh owner_epoch > epochA), rebind on EXACT SAME port! */
+            q4_engine_t *engB = q4_engine_open(&ecfg);
+            const uint64_t epochB = q4_engine_get_owner_epoch(engB);
+            CHECK(engB != NULL && epochB > epochA &&
+                  q4_http_rebind_engine(srv, engB) == 0 &&
+                  q4_http_get_owner_epoch(srv) == epochB &&
+                  q4_http_set_suspended(srv, false, 0u) == 0 &&
+                  !q4_http_is_suspended(srv),
+                  "#1047/#1090 q4_http_rebind_engine(engB) installs strictly monotonic fresh owner_epoch & restores serving");
+
+            char exp_epB_json[64];
+            snprintf(exp_epB_json, sizeof(exp_epB_json), "\"owner_epoch\":%llu", (unsigned long long)epochB);
+            char *r_hlth2 = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r_hlth2 && strstr(r_hlth2, "200 OK") &&
+                  strstr(r_hlth2, "\"status\":\"ok\"") &&
+                  strstr(r_hlth2, "\"suspended\":false") &&
+                  strstr(r_hlth2, "\"model_loaded\":true") &&
+                  strstr(r_hlth2, exp_epB_json),
+                  "#1047/#1090 post-resume GET /health reports status=ok, model_loaded=true & fresh owner_epoch");
+            free(r_hlth2);
+
+            char *r_post = http_roundtrip(port, chat_req);
+            CHECK(r_post && strstr(r_post, "200 OK") && strstr(r_post, "\"chat.completion\""),
+                  "#1047 post-resume POST /v1/chat/completions returns 200 OK on same port");
+            free(r_post);
+
+            q4_http_stop(srv);
+            pthread_join(th, NULL);
+            q4_http_destroy(srv);
+            q4_engine_close(engB);
+        } else {
+            q4_engine_close(engA);
+        }
+    }
+
+    /* 4. #1079 Concurrent HTTP suspend/rebind + direct set_suspended prewarm abort + ADPF rwlock + stop */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        q4_http_config_t hcfg = {
+            "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0, "qwen4-35b-a3b-1079-conc",
+            0u, 4096u, NULL, false, false
+        };
+        q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+        q4_adpf_hint_t *adpf = q4_adpf_hint_create(false);
+        CHECK(srv != NULL && eng != NULL && adpf != NULL,
+              "#1079 start HTTP server + ADPF for concurrent suspend/rebind/stop test");
+        if (srv && eng && adpf) {
+            q4_http_set_adpf(srv, adpf);
+            CHECK(q4_http_get_adpf(srv) == adpf,
+                  "#1079 q4_http_set_adpf / q4_http_get_adpf round-trip under eng_rwlock");
+
+            pthread_t srv_th, cli_th;
+            pthread_create(&srv_th, NULL, srv_thread_fn, srv);
+
+            _Atomic bool stop_cli = false;
+            t1079_http_hammer_t hctx;
+            memset(&hctx, 0, sizeof(hctx));
+            hctx.port      = q4_http_port(srv);
+            hctx.stop_flag = &stop_cli;
+            atomic_init(&hctx.ok_cnt, 0u);
+            atomic_init(&hctx.s503_cnt, 0u);
+            atomic_init(&hctx.bad_cnt, 0u);
+            pthread_create(&cli_th, NULL, t1079_http_hammer_fn, &hctx);
+
+            /* Run 4 rapid direct-suspend (without pre-calling cancel_prewarm) -> rebind -> resume cycles
+             * while concurrent client hammers /health, /api/stats, /api/prewarm, /v1/chat/completions! */
+            uint32_t cycles_ok = 0u;
+            for (uint32_t cy = 0u; cy < 4u; cy++) {
+                struct timespec wts = { 0, 10000000L }; /* 10 ms concurrent traffic */
+                nanosleep(&wts, NULL);
+                /* Direct q4_http_set_suspended(true) MUST cancel active prewarm without caller pre-cancel! */
+                if (q4_http_set_suspended(srv, true, 3000u) != 0) break;
+                if (q4_http_rebind_engine(srv, NULL) != 0) break;
+                q4_http_set_adpf(srv, NULL);
+                q4_engine_close(eng);
+                eng = NULL;
+                q4_adpf_hint_destroy(adpf);
+                adpf = NULL;
+
+                struct timespec sts = { 0, 5000000L }; /* 5 ms suspended traffic (503 + live /health) */
+                nanosleep(&sts, NULL);
+
+                eng  = q4_engine_open(&ecfg);
+                adpf = q4_adpf_hint_create(false);
+                if (!eng || !adpf) break;
+                q4_http_set_adpf(srv, adpf);
+                if (q4_http_rebind_engine(srv, eng) != 0) break;
+                if (q4_http_set_suspended(srv, false, 0u) != 0) break;
+                cycles_ok++;
+            }
+
+            /* Stop HTTP server while client traffic is STILL active, then join cleanly */
+            q4_http_stop(srv);
+            atomic_store_explicit(&stop_cli, true, memory_order_release);
+            pthread_join(cli_th, NULL);
+            pthread_join(srv_th, NULL);
+
+            const uint32_t n_ok   = atomic_load_explicit(&hctx.ok_cnt, memory_order_relaxed);
+            const uint32_t n_bad  = atomic_load_explicit(&hctx.bad_cnt, memory_order_relaxed);
+            CHECK(cycles_ok == 4u && n_ok > 0u && n_bad == 0u,
+                  "#1079 4/4 direct suspend/rebind/resume cycles + q4_http_stop under live concurrent HTTP traffic (0 bad responses)");
+
+            q4_http_set_adpf(srv, NULL);
+            CHECK(q4_http_get_adpf(srv) == NULL,
+                  "#1079 q4_http_set_adpf(NULL) clears ADPF handle cleanly");
+
+            q4_http_destroy(srv);
+            if (adpf) q4_adpf_hint_destroy(adpf);
+            if (eng)  q4_engine_close(eng);
+        } else {
+            if (srv)  q4_http_destroy(srv);
+            if (adpf) q4_adpf_hint_destroy(adpf);
+            if (eng)  q4_engine_close(eng);
+        }
+    }
+
+    /* 5. #1079 Concurrent stop vs mid-suspend / mid-resume / mid-start(need_stop) condvar serialization */
+    {
+        t1079_jni_sim_t sim;
+        memset(&sim, 0, sizeof(sim));
+        pthread_mutex_init(&sim.mu, NULL);
+        pthread_cond_init(&sim.trans_cv, NULL);
+        atomic_init(&sim.suspended, false);
+        atomic_init(&sim.in_transition, false);
+        atomic_init(&sim.stop_waited, 0u);
+        atomic_init(&sim.races_ok, 0u);
+        sim.state_path = p_live;
+
+        uint32_t race_a_ok = 0u, race_b_ok = 0u, race_c_ok = 0u;
+        for (uint32_t it = 0u; it < 4u; it++) {
+            /* Race A: stop_server_internal_ex(false) collides with mid-suspend */
+            if (t1079_sim_start(&sim) == 0) {
+                atomic_store_explicit(&sim.in_transition, false, memory_order_release);
+                pthread_t st_th;
+                pthread_create(&st_th, NULL, t1079_sim_stop_waiter_fn, &sim);
+                int src = t1079_sim_suspend(&sim);
+                pthread_join(st_th, NULL);
+                if (src == 0 && sim.srv == NULL && sim.eng == NULL && sim.adpf == NULL &&
+                    !sim.has_th && !sim.transitioning && !sim.stopping) {
+                    race_a_ok++;
+                }
+            }
+            /* Race B: stop_server_internal_ex(false) collides with mid-resume */
+            if (t1079_sim_start(&sim) == 0 && t1079_sim_suspend(&sim) == 0) {
+                atomic_store_explicit(&sim.in_transition, false, memory_order_release);
+                pthread_t st_th;
+                pthread_create(&st_th, NULL, t1079_sim_stop_waiter_fn, &sim);
+                int rrc = t1079_sim_resume(&sim);
+                pthread_join(st_th, NULL);
+                if (rrc == 0 && sim.srv == NULL && sim.eng == NULL && sim.adpf == NULL &&
+                    !sim.has_th && !sim.transitioning && !sim.stopping) {
+                    race_b_ok++;
+                }
+            }
+            /* Race C: start(need_stop=true) calling stop_ex(true) under starting=true vs external stop_ex(false) */
+            if (t1079_sim_start(&sim) == 0) {
+                atomic_store_explicit(&sim.in_transition, false, memory_order_release);
+                pthread_t st_th;
+                pthread_create(&st_th, NULL, t1079_sim_stop_waiter_fn, &sim);
+                int strc = t1079_sim_start(&sim); /* need_stop=true -> stop_ex(true) without self-deadlock! */
+                pthread_join(st_th, NULL);
+                if (strc == 0 && sim.srv == NULL && sim.eng == NULL && sim.adpf == NULL &&
+                    !sim.has_th && !sim.starting && !sim.stopping) {
+                    race_c_ok++;
+                }
+            }
+        }
+        t1079_sim_stop_ex(&sim, false);
+        const uint32_t waited = atomic_load_explicit(&sim.stop_waited, memory_order_relaxed);
+        const uint32_t rok    = atomic_load_explicit(&sim.races_ok, memory_order_relaxed);
+        CHECK(race_a_ok == 4u && race_b_ok == 4u && race_c_ok == 4u &&
+              rok == 12u && waited > 0u,
+              "#1079 12/12 concurrent stop vs suspend/resume/start(need_stop) condvar races serialize with 0 UAF/double-free/deadlock");
+        pthread_cond_destroy(&sim.trans_cv);
+        pthread_mutex_destroy(&sim.mu);
+    }
+
+    /* 6. #1090 Phase A.2: NULL guards + monotonic owner_epoch + live q4_http_set_lease_active idle_power suppression */
+    {
+        CHECK(q4_engine_get_owner_epoch(NULL) == 0ULL &&
+              q4_http_get_owner_epoch(NULL) == 0ULL &&
+              !q4_http_is_lease_active(NULL),
+              "#1090 Phase A.2 NULL-safety checks on owner_epoch & lease_active");
+
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *e1 = q4_engine_open(&ecfg);
+        q4_engine_t *e2 = q4_engine_open(&ecfg);
+        const uint64_t ep1 = q4_engine_get_owner_epoch(e1);
+        const uint64_t ep2 = q4_engine_get_owner_epoch(e2);
+        q4_release_proof_t p1, p2;
+        q4_engine_close_with_proof(e1, &p1);
+        q4_engine_close_with_proof(e2, &p2);
+        CHECK(ep1 > 0ULL && ep2 > ep1 &&
+              p1.owner_epoch == ep1 && p2.owner_epoch == ep2 &&
+              p1.vtcm_released == 1u && p1.hmx_released == 1u &&
+              p1.vulkan_destroyed == 1u && p1.dmabuf_slabs_freed == 1u &&
+              p2.vtcm_released == 1u && p2.hmx_released == 1u &&
+              p2.vulkan_destroyed == 1u && p2.dmabuf_slabs_freed == 1u,
+              "#1090 Pattern #1 strictly monotonic owner_epoch & complete release_proof across engines");
+
+        /* Live Pattern #5 verification: idle_power_ms=50 suppressed while lease_active=true, fires once false! */
+        q4_engine_t *engL = q4_engine_open(&ecfg);
+        q4_http_config_t hcfg = {
+            "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0, "qwen4-35b-a3b-1090-lease",
+            50u, 4096u, NULL, false, false
+        };
+        q4_http_server_t *srvL = q4_http_start(engL, &hcfg);
+        CHECK(engL != NULL && srvL != NULL, "#1090 start HTTP server (idle_power_ms=50) for lease_active test");
+        if (engL && srvL) {
+            q4_http_set_lease_active(srvL, true);
+            CHECK(q4_http_is_lease_active(srvL), "#1090 q4_http_set_lease_active(true) sets flag");
+
+            pthread_t thL;
+            pthread_create(&thL, NULL, srv_thread_fn, srvL);
+            const uint16_t portL = q4_http_port(srvL);
+
+            struct timespec wait_hold = { 0, 150000000L }; /* 150 ms > 3x idle_power_ms */
+            nanosleep(&wait_hold, NULL);
+
+            char *rh1 = http_roundtrip(portL, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(q4_engine_get_power_mode(engL) == 1u &&
+                  q4_engine_power_transitions(engL) == 0ULL &&
+                  rh1 != NULL && strstr(rh1, "\"lease_active\":true") != NULL,
+                  "#1090 Pattern #5 lease_active=true suppresses idle_power_ms DCVS drop (>3x timeout)");
+            free(rh1);
+
+            /* Release lease: idle_power_ms timer MUST resume and transition power_mode 1 -> 0! */
+            q4_http_set_lease_active(srvL, false);
+            CHECK(!q4_http_is_lease_active(srvL), "#1090 q4_http_set_lease_active(false) clears flag");
+
+            for (int wi = 0; wi < 30; wi++) {
+                if (q4_engine_get_power_mode(engL) == 0u) break;
+                struct timespec ts20 = { 0, 20000000L }; /* 20 ms */
+                nanosleep(&ts20, NULL);
+            }
+            char *rh2 = http_roundtrip(portL, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(q4_engine_get_power_mode(engL) == 0u &&
+                  q4_engine_power_transitions(engL) >= 1ULL &&
+                  rh2 != NULL && strstr(rh2, "\"lease_active\":false") != NULL,
+                  "#1090 Pattern #5 lease_active=false restores idle_power_ms DCVS release cleanly");
+            free(rh2);
+
+            q4_http_stop(srvL);
+            pthread_join(thL, NULL);
+            q4_http_destroy(srvL);
+            q4_engine_close(engL);
+        } else {
+            if (srvL) q4_http_destroy(srvL);
+            if (engL) q4_engine_close(engL);
+        }
+    }
+
+    unlink(p_state);
+    unlink(p_cold);
+    unlink(p_live);
+}
+
+static char *http_roundtrip_sliced(uint16_t port, const char *req_raw, size_t req_len, size_t slice_bytes) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NULL;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return NULL; }
+    size_t sent = 0u;
+    while (sent < req_len) {
+        size_t take = req_len - sent;
+        if (slice_bytes > 0u && take > slice_bytes) take = slice_bytes;
+        ssize_t w = send(fd, req_raw + sent, take, 0);
+        if (w <= 0) { close(fd); return NULL; }
+        sent += (size_t)w;
+        if (sent < req_len && slice_bytes > 0u) {
+            struct timespec ts = { 0, 1000000L }; /* 1 ms to force multi-recv reallocs */
+            nanosleep(&ts, NULL);
+        }
+    }
+    size_t cap = 65536u, len = 0u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { close(fd); return NULL; }
+    for (;;) {
+        if (len + 4096u >= cap) {
+            cap *= 2u;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); close(fd); return NULL; }
+            buf = nb;
+        }
+        ssize_t r = recv(fd, buf + len, cap - len - 1u, 0);
+        if (r <= 0) break;
+        len += (size_t)r;
+    }
+    buf[len] = '\0';
+    close(fd);
+    return buf;
+}
+
+static void test_live_sm8850_1114_fixes(void) {
+    printf("[test] #1114 live SM8850 fixes (64 KiB HTTP POST realloc/chunked, BFCL XML bool/list/int, cross-backend import guard)\n");
+
+    /* 1. HTTP 64 KiB Content-Length + chunked POST body preservation across multi-recv realloc() */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        q4_http_config_t hcfg = { "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0,
+                                  "qwen4-35b-a3b-v5a", 0u, 4096u, NULL, false, false };
+        q4_http_server_t *srv = eng ? q4_http_start(eng, &hcfg) : NULL;
+        CHECK(srv != NULL && q4_http_port(srv) > 0, "#1114 HTTP server starts for 64 KiB long-context test");
+        if (srv) {
+            pthread_t th;
+            pthread_create(&th, NULL, srv_thread_fn, srv);
+            uint16_t port = q4_http_port(srv);
+
+            /* Build ~66 KiB JSON POST body with 64 KiB document payload */
+            const size_t doc_bytes = 65536u;
+            char *doc = (char *)malloc(doc_bytes + 1u);
+            CHECK(doc != NULL, "#1114 allocated 64 KiB document buffer");
+            if (doc) {
+                memset(doc, 'a', doc_bytes);
+                memcpy(doc, "BEGIN_DOC_1114 ", 15u);
+                for (size_t off = 64u; off + 32u < doc_bytes; off += 64u) {
+                    doc[off] = ' ';
+                }
+                memcpy(doc + doc_bytes - 16u, " NEEDLE_END_1114", 16u);
+                doc[doc_bytes] = '\0';
+
+                const size_t jcap = doc_bytes + 512u;
+                char *jbody = (char *)malloc(jcap);
+                int jlen = jbody ? snprintf(jbody, jcap,
+                    "{\"model\":\"qwen4-35b-a3b-v5a\",\"stream\":false,\"max_tokens\":4,"
+                    "\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}]}", doc) : -1;
+                CHECK(jbody != NULL && jlen > 65536, "#1114 formatted >64 KiB JSON chat request");
+
+                if (jbody && jlen > 0) {
+                    /* 1a. Content-Length sliced into 2048-byte TCP segments (forces multiple buf reallocs!) */
+                    const size_t rcap = (size_t)jlen + 512u;
+                    char *req = (char *)malloc(rcap);
+                    int rlen = req ? snprintf(req, rcap,
+                        "POST /v1/chat/completions HTTP/1.1\r\n"
+                        "Host: localhost\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: %d\r\n\r\n%s", jlen, jbody) : -1;
+                    char *resp = (req && rlen > 0)
+                               ? http_roundtrip_sliced(port, req, (size_t)rlen, 2048u) : NULL;
+                    long ptoks = -1;
+                    if (resp) {
+                        const char *pt = strstr(resp, "\"prompt_tokens\":");
+                        if (pt) ptoks = strtol(pt + 16, NULL, 10);
+                    }
+                    CHECK(resp != NULL && strstr(resp, "200 OK") != NULL && ptoks >= 65536L,
+                          "#1114 64 KiB sliced Content-Length POST preserves full body across realloc (prompt_tokens >= 65536)");
+                    free(resp);
+                    free(req);
+
+                    /* 1b. Transfer-Encoding: chunked with 4 KiB chunks */
+                    const size_t ccap = (size_t)jlen + 4096u;
+                    char *creq = (char *)malloc(ccap);
+                    if (creq) {
+                        size_t cpos = (size_t)snprintf(creq, ccap,
+                            "POST /v1/chat/completions HTTP/1.1\r\n"
+                            "Host: localhost\r\n"
+                            "Content-Type: application/json\r\n"
+                            "Transfer-Encoding: chunked\r\n\r\n");
+                        size_t off = 0u;
+                        while (off < (size_t)jlen && cpos + 64u < ccap) {
+                            size_t chunk = (size_t)jlen - off;
+                            if (chunk > 4096u) chunk = 4096u;
+                            cpos += (size_t)snprintf(creq + cpos, ccap - cpos, "%zx\r\n", chunk);
+                            memcpy(creq + cpos, jbody + off, chunk);
+                            cpos += chunk;
+                            memcpy(creq + cpos, "\r\n", 2u);
+                            cpos += 2u;
+                            off += chunk;
+                        }
+                        memcpy(creq + cpos, "0\r\n\r\n", 5u);
+                        cpos += 5u;
+                        char *cresp = http_roundtrip_sliced(port, creq, cpos, 2048u);
+                        long cptoks = -1;
+                        if (cresp) {
+                            const char *pt = strstr(cresp, "\"prompt_tokens\":");
+                            if (pt) cptoks = strtol(pt + 16, NULL, 10);
+                        }
+                        CHECK(cresp != NULL && strstr(cresp, "200 OK") != NULL && cptoks >= 65536L,
+                              "#1114 64 KiB Transfer-Encoding: chunked POST decodes verbatim (prompt_tokens >= 65536)");
+                        free(cresp);
+                        free(creq);
+                    }
+                }
+                free(jbody);
+                free(doc);
+            }
+
+            q4_http_stop(srv);
+            pthread_join(th, NULL);
+            q4_http_destroy(srv);
+        }
+        q4_engine_close(eng);
+    }
+
+    /* 2. BFCL XML tool-call boolean / None / int / Python-list / dict coercion + string preservation */
+    {
+        const char *bfcl_schema =
+            "{\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"include_extended\":{\"type\":\"boolean\"},"
+            "\"recursive\":{\"type\":\"bool\"},"
+            "\"quoted_bool\":{\"type\":\"boolean\"},"
+            "\"patterns\":{\"type\":\"array\"},"
+            "\"opts\":{\"type\":\"object\"},"
+            "\"limit\":{\"type\":\"integer\"},"
+            "\"quoted_int\":{\"type\":\"int\"},"
+            "\"bad_int\":{\"type\":\"integer\"},"
+            "\"literal_str\":{\"type\":\"string\"},"
+            "\"untyped_t\":{},"
+            "\"untyped_f\":{},"
+            "\"untyped_n\":{}"
+            "}}}}";
+        q4_tool_def_t td = { bfcl_schema, "search_files" };
+        const char *xml_in =
+            "<tool_call>\n<function=search_files>\n"
+            "<parameter=include_extended>\nTrue\n</parameter>\n"
+            "<parameter=recursive>\nFalse\n</parameter>\n"
+            "<parameter=quoted_bool>\n\"True\"\n</parameter>\n"
+            "<parameter=patterns>\n['*.c', '*.h',]\n</parameter>\n"
+            "<parameter=opts>\n{'case_sensitive': False, 'max_depth': 3, 'tag': None}\n</parameter>\n"
+            "<parameter=limit>\n25\n</parameter>\n"
+            "<parameter=quoted_int>\n\"42\"\n</parameter>\n"
+            "<parameter=bad_int>\nTrue\n</parameter>\n"
+            "<parameter=literal_str>\nTrue\n</parameter>\n"
+            "<parameter=untyped_t>\nTrue\n</parameter>\n"
+            "<parameter=untyped_f>\nFALSE\n</parameter>\n"
+            "<parameter=untyped_n>\nNone\n</parameter>\n"
+            "</function>\n</tool_call>";
+        const char *exp_json =
+            "{\"include_extended\": true, \"recursive\": false, \"quoted_bool\": true, "
+            "\"patterns\": [\"*.c\", \"*.h\"], "
+            "\"opts\": {\"case_sensitive\": false, \"max_depth\": 3, \"tag\": null}, "
+            "\"limit\": 25, \"quoted_int\": 42, \"bad_int\": \"True\", \"literal_str\": \"True\", "
+            "\"untyped_t\": true, \"untyped_f\": false, \"untyped_n\": null}";
+        char *norm = NULL;
+        q4_tool_call_item_t *calls = NULL;
+        size_t nc = 0u;
+        CHECK(q4_tool_detector_parse_full(&td, 1u, xml_in, strlen(xml_in), &norm, &calls, &nc) == 0 &&
+              nc == 1u && strcmp(calls[0].name, "search_files") == 0 &&
+              strcmp(calls[0].arguments_json, exp_json) == 0,
+              "#1114 BFCL XML True/False/None, Python list/dict, int coercion & Q4_JS_STRING preservation match bit-for-bit");
+        free(norm);
+        q4_tool_calls_free(calls, nc);
+    }
+
+    /* 3. Cross-backend import fail-closed guard + ngram_window round-trip */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL, "#1114 opened cpu-ref engine for cross-backend import guard test");
+        if (eng) {
+            const uint32_t vocab = q4_engine_hw_info(eng)->vocab_size;
+            float *logits = (float *)malloc((size_t)vocab * sizeof(float));
+            int32_t prompt[6] = { 101, 202, 303, 404, 505, 606 };
+            CHECK(logits != NULL &&
+                  q4_engine_forward(eng, prompt, 6u, 0u, prompt, 6u, false, false, logits) == 0 &&
+                  q4_engine_kv_pos(eng) == 6u,
+                  "#1114 primed cpu-ref engine at kv_pos=6");
+
+            /* Attempt importing a simulated DSP DAUX snapshot into cpu-ref: MUST fail closed without clobbering kv_pos! */
+            uint8_t fake_daux[48];
+            memset(fake_daux, 0, sizeof(fake_daux));
+            const uint32_t daux_magic = 0x58554144u; /* 'DAUX' */
+            memcpy(fake_daux, &daux_magic, sizeof(daux_magic));
+            q4_prefix_state_t bad_dsp;
+            memset(&bad_dsp, 0, sizeof(bad_dsp));
+            bad_dsp.seq_len    = 16u;
+            bad_dsp.kv_bytes   = 4096u;
+            bad_dsp.aux_data   = fake_daux;
+            bad_dsp.aux_bytes  = sizeof(fake_daux);
+            bad_dsp.ngram_window[0] = 1;
+            bad_dsp.ngram_window[1] = 2;
+            bad_dsp.ngram_window[2] = 3;
+            int brc = q4_engine_import_state(eng, &bad_dsp);
+            int32_t ng_after[3] = { -1, -1, -1 };
+            uint32_t hl_after = 0u;
+            q4_engine_get_last_ngram(eng, ng_after, &hl_after);
+            CHECK(brc != 0 && q4_engine_kv_pos(eng) == 6u &&
+                  ng_after[0] == 404 && ng_after[1] == 505 && ng_after[2] == 606,
+                  "#1114 cpu-ref rejects DSP DAUX snapshot fail-closed without clobbering kv_pos or last_ngram");
+
+            /* Valid live-state file export -> close -> reopen -> import preserves exact kv_pos + last_ngram */
+            char p_st[160];
+            snprintf(p_st, sizeof(p_st), "/tmp/q4_test_1114_live_%ld.q4pc", (long)getpid());
+            q4_suspend_stats_t sstats;
+            q4_release_proof_t proof;
+            CHECK(q4_engine_export_live_state_file(eng, p_st, &sstats) == 0,
+                  "#1114 export_live_state_file succeeds");
+            q4_engine_close_with_proof(eng, &proof);
+            eng = q4_engine_open(&ecfg);
+            CHECK(eng != NULL && q4_engine_import_live_state_file(eng, p_st) == 0,
+                  "#1114 reopen + import_live_state_file succeeds");
+            if (eng) {
+                int32_t ng_res[3] = { -1, -1, -1 };
+                uint32_t hl_res = 0u;
+                q4_engine_get_last_ngram(eng, ng_res, &hl_res);
+                CHECK(q4_engine_kv_pos(eng) == 6u && hl_res == 6u &&
+                      ng_res[0] == 404 && ng_res[1] == 505 && ng_res[2] == 606,
+                      "#1114 live state round-trip restores exact kv_pos=6, hist_len=6, ngram=[404,505,606]");
+                q4_engine_close(eng);
+            }
+            unlink(p_st);
+            free(logits);
+        }
+    }
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -18683,6 +19793,8 @@ int main(void) {
     test_v130_1028_d05_stress_10k();
     test_v130_1038_d05_zero_worker_sync();
     test_v130_977_cli_file_attach();
+    test_phase_a_1047_suspend_resume();
+    test_live_sm8850_1114_fixes();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

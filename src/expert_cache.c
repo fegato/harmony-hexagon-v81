@@ -4555,8 +4555,91 @@ int q4_ecache_save_profile(const q4_expert_cache_t *ec, const char *path) {
     return ok ? 0 : -1;
 }
 
-int q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
-                           bool preload_now, double pin_fraction) {
+static void ec_rollback_async_t2_tasks(q4_expert_cache_t *ec,
+                                       const ec_io_task_t *t2_tasks,
+                                       uint32_t n_t2) {
+    if (!ec || !t2_tasks || n_t2 == 0u) return;
+    pthread_mutex_lock(&ec->mu);
+    for (uint32_t i = 0u; i < n_t2; i++) {
+        uint32_t sid = t2_tasks[i].slot_id;
+        if (sid >= ec->t2_total) continue;
+        ec_t2_slot_t *ts = &ec->t2_slots[sid];
+        if (ts->in_flight > 0u) ts->in_flight--;
+        if (ts->expert_key != EC_INVALID_KEY) {
+            if (ec->key_to_t2[ts->expert_key] == sid) {
+                ec->key_to_t2[ts->expert_key] = EC_INVALID_SLOT;
+            }
+            ec_class_t *tcl = &ec->t2_cls[ts->size_class];
+            if (ts->seg == EC_SEG_PROB) t2l_remove(ec->t2_slots, &tcl->prob, sid);
+            else if (ts->seg == EC_SEG_PROT) t2l_remove(ec->t2_slots, &tcl->prot, sid);
+            ts->seg               = EC_SEG_NONE;
+            ts->expert_key        = EC_INVALID_KEY;
+            ts->prefetched        = 0u;
+            ts->needs_dmabuf_sync = 0u;
+            if (ec->t2_used > 0u) ec->t2_used--;
+            if (ts->in_flight == 0u) t2l_push_front(ec->t2_slots, &tcl->free_list, sid);
+        }
+        atomic_store_explicit(&ec->t2_ready[sid], 0u, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&ec->mu);
+}
+
+static void ec_rollback_sync_preload_tasks(q4_expert_cache_t *ec,
+                                           const ec_io_task_t *tasks,
+                                           uint32_t n_tasks) {
+    if (!ec || !tasks || n_tasks == 0u) return;
+    pthread_mutex_lock(&ec->mu);
+    for (uint32_t i = 0u; i < n_tasks; i++) {
+        uint32_t sid = tasks[i].slot_id;
+        if (tasks[i].kind == EC_TASK_UFS_TO_T2) {
+            if (sid >= ec->t2_total) continue;
+            ec_t2_slot_t *ts = &ec->t2_slots[sid];
+            if (ts->expert_key != EC_INVALID_KEY) {
+                if (ec->key_to_t2[ts->expert_key] == sid) {
+                    ec->key_to_t2[ts->expert_key] = EC_INVALID_SLOT;
+                }
+                ec_class_t *tcl = &ec->t2_cls[ts->size_class];
+                if (ts->seg == EC_SEG_PROB) t2l_remove(ec->t2_slots, &tcl->prob, sid);
+                else if (ts->seg == EC_SEG_PROT) t2l_remove(ec->t2_slots, &tcl->prot, sid);
+                ts->seg        = EC_SEG_NONE;
+                ts->expert_key = EC_INVALID_KEY;
+                ts->prefetched = 0u;
+                if (ec->t2_used > 0u) ec->t2_used--;
+                if (ts->in_flight == 0u) t2l_push_front(ec->t2_slots, &tcl->free_list, sid);
+            }
+            atomic_store_explicit(&ec->t2_ready[sid], 0u, memory_order_relaxed);
+        } else {
+            if (sid >= ec->t1_total) continue;
+            ec_slot_t *s = &ec->t1_slots[sid];
+            if (s->expert_key != EC_INVALID_KEY) {
+                if (ec->key_to_t1[s->expert_key] == sid) {
+                    ec->key_to_t1[s->expert_key] = EC_INVALID_SLOT;
+                }
+                ec_class_t *cl = &ec->t1_cls[s->size_class];
+                if (s->seg == EC_SEG_PINNED) {
+                    if (ec->t1_pinned > 0u) ec->t1_pinned--;
+                    if (cl->pinned_slots > 0u) cl->pinned_slots--;
+                } else if (s->seg == EC_SEG_PROB) {
+                    t1l_remove(ec->t1_slots, &cl->prob, sid);
+                } else if (s->seg == EC_SEG_PROT) {
+                    t1l_remove(ec->t1_slots, &cl->prot, sid);
+                }
+                s->seg        = EC_SEG_NONE;
+                s->expert_key = EC_INVALID_KEY;
+                s->prefetched = 0u;
+                if (ec->t1_used > 0u) ec->t1_used--;
+                if (s->in_flight == 0u) t1l_push_front(ec->t1_slots, &cl->free_list, sid);
+            }
+            atomic_store_explicit(&ec->ready_words[sid], 0u, memory_order_relaxed);
+        }
+    }
+    if (ec->sh_hdr) ec->sh_hdr->n_pinned_slots = ec->t1_pinned + ec->t2_pinned;
+    pthread_mutex_unlock(&ec->mu);
+}
+
+int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
+                              bool preload_now, double pin_fraction,
+                              bool async_t2) {
     if (!ec || !path) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -4616,14 +4699,22 @@ int q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
     }
 
     uint32_t total_cap = ec->t1_total + ec->t2_total;
-    ec_io_task_t *tasks = (ec_io_task_t *)malloc(total_cap * sizeof(ec_io_task_t));
-    if (!tasks) { free(items); return -1; }
-    uint32_t n_tasks = 0;
+    ec_io_task_t *tasks = total_cap ? (ec_io_task_t *)malloc(total_cap * sizeof(ec_io_task_t)) : NULL;
+    ec_io_task_t *t2_async_tasks = (async_t2 && ec->t2_total > 0u)
+                                 ? (ec_io_task_t *)malloc(ec->t2_total * sizeof(ec_io_task_t)) : NULL;
+    if ((total_cap && !tasks) || (async_t2 && ec->t2_total > 0u && !t2_async_tasks)) {
+        free(tasks);
+        free(t2_async_tasks);
+        free(items);
+        return -1;
+    }
+    uint32_t n_tasks = 0u;
+    uint32_t n_t2_async = 0u;
 
     const double top_freq = (ec->num_experts_total > 0u && items[0].freq > 0ULL)
                           ? (double)items[0].freq : 1.0;
     pthread_mutex_lock(&ec->mu);
-    for (uint32_t i = 0; i < ec->num_experts_total && n_tasks < total_cap; i++) {
+    for (uint32_t i = 0; i < ec->num_experts_total && (n_tasks + n_t2_async) < total_cap; i++) {
         uint32_t key = items[i].key;
         if (items[i].freq == 0) break;
         if (ec->key_to_t1[key] != EC_INVALID_SLOT || ec->key_to_t2[key] != EC_INVALID_SLOT) continue;
@@ -4674,7 +4765,10 @@ int q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
             tk->dst_ptr     = s->host_ptr;
             tk->dmabuf_fd   = s->dmabuf_fd;
         } else if (use_tier == 2) {
-            /* Next hottest -> Tier-2 warm host RAM (~55 GB/s promote!) */
+            if (async_t2 && (!t2_async_tasks || !ec_ensure_deferred_cap_locked(ec, 1u))) {
+                continue;
+            }
+            /* Next hottest -> Tier-2 warm host RAM (~55 GB/s promote or async dma40!) */
             uint32_t tid = t2l_pop_front(ec->t2_slots, &ec->t2_cls[tc].free_list);
             ec_t2_slot_t *ts = &ec->t2_slots[tid];
             ts->expert_key  = key;
@@ -4686,13 +4780,34 @@ int q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
             ec->t2_used++;
             atomic_store_explicit(&ec->t2_ready[tid], 0u, memory_order_relaxed);
 
-            ec_io_task_t *tk = &tasks[n_tasks++];
-            memset(tk, 0, sizeof(*tk));
-            tk->kind = EC_TASK_UFS_TO_T2; tk->slot_id = tid; tk->t2_src_id = EC_INVALID_SLOT;
-            tk->file_offset = ec->locs[key].file_offset;
-            tk->read_bytes  = ec->locs[key].aligned_size;
-            tk->dst_ptr     = ts->host_ptr;
-            tk->dmabuf_fd   = ts->dmabuf_fd;
+            if (async_t2) {
+                const bool need_ioctl = ec_need_dmabuf_sync(ec) && (ts->dmabuf_fd >= 0);
+                ts->in_flight         = 1u;
+                ts->prefetched        = 1u;
+                ts->needs_dmabuf_sync = need_ioctl ? 1u : 2u;
+                ec_deferred_slot_t *df = &ec->deferred_slots[ec->deferred_cnt++];
+                df->is_t2 = 1u; df->slot_id = tid; df->dmabuf_fd = ts->dmabuf_fd;
+
+                ec_io_task_t *tk = &t2_async_tasks[n_t2_async++];
+                memset(tk, 0, sizeof(*tk));
+                tk->kind              = EC_TASK_UFS_TO_T2;
+                tk->is_prefetch       = 1u;
+                tk->defer_dmabuf_sync = 0u; /* background worker performs dmabuf_sync */
+                tk->slot_id           = tid;
+                tk->t2_src_id         = EC_INVALID_SLOT;
+                tk->file_offset       = ec->locs[key].file_offset;
+                tk->read_bytes        = ec->locs[key].aligned_size;
+                tk->dst_ptr           = ts->host_ptr;
+                tk->dmabuf_fd         = ts->dmabuf_fd;
+            } else {
+                ec_io_task_t *tk = &tasks[n_tasks++];
+                memset(tk, 0, sizeof(*tk));
+                tk->kind = EC_TASK_UFS_TO_T2; tk->slot_id = tid; tk->t2_src_id = EC_INVALID_SLOT;
+                tk->file_offset = ec->locs[key].file_offset;
+                tk->read_bytes  = ec->locs[key].aligned_size;
+                tk->dst_ptr     = ts->host_ptr;
+                tk->dmabuf_fd   = ts->dmabuf_fd;
+            }
         }
     }
     if (ec->sh_hdr) ec->sh_hdr->n_pinned_slots = ec->t1_pinned;
@@ -4702,7 +4817,13 @@ int q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
     uint32_t n_ok = 0u, n_err = 0u;
     if (n_tasks > 1) qsort(tasks, n_tasks, sizeof(ec_io_task_t), cmp_task_prio);
     if (n_tasks > 0) {
-        if (ec_enqueue_tasks(ec, tasks, n_tasks) != 0) { free(tasks); return -1; }
+        if (ec_enqueue_tasks(ec, tasks, n_tasks) != 0) {
+            ec_rollback_sync_preload_tasks(ec, tasks, n_tasks);
+            ec_rollback_async_t2_tasks(ec, t2_async_tasks, n_t2_async);
+            free(tasks);
+            free(t2_async_tasks);
+            return -1;
+        }
         pthread_mutex_lock(&ec->done_mu);
         for (uint32_t i = 0; i < n_tasks; i++) {
             _Atomic uint32_t *rw = (tasks[i].kind == EC_TASK_UFS_TO_T2)
@@ -4781,7 +4902,25 @@ int q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
         }
     }
     free(tasks);
+
+    /* #1047 fast resume: enqueue warm Tier-2 preload tasks on background workers and return immediately! */
+    if (n_t2_async > 0u && t2_async_tasks) {
+        if (n_t2_async > 1u) qsort(t2_async_tasks, n_t2_async, sizeof(ec_io_task_t), cmp_task_prio);
+        atomic_fetch_add_explicit(&ec->prefetch_in_flight, n_t2_async, memory_order_acq_rel);
+        if (ec_enqueue_tasks(ec, t2_async_tasks, n_t2_async) != 0) {
+            atomic_fetch_sub_explicit(&ec->prefetch_in_flight, n_t2_async, memory_order_acq_rel);
+            ec_rollback_async_t2_tasks(ec, t2_async_tasks, n_t2_async);
+        } else {
+            atomic_fetch_add_explicit(&ec->stat_prefetch_issued, n_t2_async, memory_order_relaxed);
+        }
+    }
+    free(t2_async_tasks);
     return (int)n_ok;
+}
+
+int q4_ecache_load_profile(q4_expert_cache_t *ec, const char *path,
+                           bool preload_now, double pin_fraction) {
+    return q4_ecache_load_profile_ex(ec, path, preload_now, pin_fraction, false);
 }
 
 static bool ec_can_fit_all_locked(const q4_expert_cache_t *ec) {
@@ -4818,7 +4957,7 @@ bool q4_ecache_can_fit_all(const q4_expert_cache_t *ec) {
     return fit;
 }
 
-int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
+int q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2) {
     if (!ec) return -1;
     pthread_mutex_lock(&ec->mu);
     if (!ec_can_fit_all_locked(ec)) {
@@ -4837,11 +4976,16 @@ int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
     }
 
     ec_io_task_t *tasks = to_load ? (ec_io_task_t *)malloc(to_load * sizeof(ec_io_task_t)) : NULL;
-    if (to_load && !tasks) {
+    ec_io_task_t *t2_async_tasks = (async_t2 && to_load > 0u && use_t2_va)
+                                 ? (ec_io_task_t *)malloc(to_load * sizeof(ec_io_task_t)) : NULL;
+    if ((to_load && !tasks) || (async_t2 && to_load > 0u && use_t2_va && !t2_async_tasks)) {
+        free(tasks);
+        free(t2_async_tasks);
         pthread_mutex_unlock(&ec->mu);
         return -1;
     }
     uint32_t n_tasks = 0u;
+    uint32_t n_t2_async = 0u;
 
     for (uint32_t key = 0; key < ec->num_experts_total; key++) {
         if (ec->key_to_t1[key] != EC_INVALID_SLOT || ec->key_to_t2[key] != EC_INVALID_SLOT) continue;
@@ -4887,6 +5031,9 @@ int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
             tk->dst_ptr     = s->host_ptr;
             tk->dmabuf_fd   = s->dmabuf_fd;
         } else {
+            if (async_t2 && (!t2_async_tasks || !ec_ensure_deferred_cap_locked(ec, 1u))) {
+                continue;
+            }
             uint32_t tid = t2l_pop_front(ec->t2_slots, &ec->t2_cls[tc].free_list);
             ec_t2_slot_t *ts = &ec->t2_slots[tid];
             ts->expert_key  = key;
@@ -4898,13 +5045,34 @@ int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
             ec->t2_used++;
             atomic_store_explicit(&ec->t2_ready[tid], 0u, memory_order_relaxed);
 
-            ec_io_task_t *tk = &tasks[n_tasks++];
-            memset(tk, 0, sizeof(*tk));
-            tk->kind = EC_TASK_UFS_TO_T2; tk->slot_id = tid; tk->t2_src_id = EC_INVALID_SLOT;
-            tk->file_offset = ec->locs[key].file_offset;
-            tk->read_bytes  = ec->locs[key].aligned_size;
-            tk->dst_ptr     = ts->host_ptr;
-            tk->dmabuf_fd   = ts->dmabuf_fd;
+            if (async_t2) {
+                const bool need_ioctl = ec_need_dmabuf_sync(ec) && (ts->dmabuf_fd >= 0);
+                ts->in_flight         = 1u;
+                ts->prefetched        = 1u;
+                ts->needs_dmabuf_sync = need_ioctl ? 1u : 2u;
+                ec_deferred_slot_t *df = &ec->deferred_slots[ec->deferred_cnt++];
+                df->is_t2 = 1u; df->slot_id = tid; df->dmabuf_fd = ts->dmabuf_fd;
+
+                ec_io_task_t *tk = &t2_async_tasks[n_t2_async++];
+                memset(tk, 0, sizeof(*tk));
+                tk->kind              = EC_TASK_UFS_TO_T2;
+                tk->is_prefetch       = 1u;
+                tk->defer_dmabuf_sync = 0u;
+                tk->slot_id           = tid;
+                tk->t2_src_id         = EC_INVALID_SLOT;
+                tk->file_offset       = ec->locs[key].file_offset;
+                tk->read_bytes        = ec->locs[key].aligned_size;
+                tk->dst_ptr           = ts->host_ptr;
+                tk->dmabuf_fd         = ts->dmabuf_fd;
+            } else {
+                ec_io_task_t *tk = &tasks[n_tasks++];
+                memset(tk, 0, sizeof(*tk));
+                tk->kind = EC_TASK_UFS_TO_T2; tk->slot_id = tid; tk->t2_src_id = EC_INVALID_SLOT;
+                tk->file_offset = ec->locs[key].file_offset;
+                tk->read_bytes  = ec->locs[key].aligned_size;
+                tk->dst_ptr     = ts->host_ptr;
+                tk->dmabuf_fd   = ts->dmabuf_fd;
+            }
         }
     }
     pthread_mutex_unlock(&ec->mu);
@@ -4912,7 +5080,13 @@ int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
     uint32_t n_ok = 0u, n_err = 0u;
     if (n_tasks > 1u) qsort(tasks, n_tasks, sizeof(ec_io_task_t), cmp_task_prio);
     if (n_tasks > 0u) {
-        if (ec_enqueue_tasks(ec, tasks, n_tasks) != 0) { free(tasks); return -1; }
+        if (ec_enqueue_tasks(ec, tasks, n_tasks) != 0) {
+            ec_rollback_sync_preload_tasks(ec, tasks, n_tasks);
+            ec_rollback_async_t2_tasks(ec, t2_async_tasks, n_t2_async);
+            free(tasks);
+            free(t2_async_tasks);
+            return -1;
+        }
         pthread_mutex_lock(&ec->done_mu);
         for (uint32_t i = 0; i < n_tasks; i++) {
             _Atomic uint32_t *rw = (tasks[i].kind == EC_TASK_UFS_TO_T2)
@@ -4974,6 +5148,20 @@ int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
         pthread_mutex_unlock(&ec->mu);
     }
     free(tasks);
+
+    if (n_t2_async > 0u && t2_async_tasks) {
+        if (n_t2_async > 1u) qsort(t2_async_tasks, n_t2_async, sizeof(ec_io_task_t), cmp_task_prio);
+        atomic_fetch_add_explicit(&ec->prefetch_in_flight, n_t2_async, memory_order_acq_rel);
+        if (ec_enqueue_tasks(ec, t2_async_tasks, n_t2_async) != 0) {
+            atomic_fetch_sub_explicit(&ec->prefetch_in_flight, n_t2_async, memory_order_acq_rel);
+            ec_rollback_async_t2_tasks(ec, t2_async_tasks, n_t2_async);
+        } else {
+            atomic_fetch_add_explicit(&ec->stat_prefetch_issued, n_t2_async, memory_order_relaxed);
+        }
+        free(t2_async_tasks);
+        return (int)n_ok;
+    }
+    free(t2_async_tasks);
 
     /* Promote ALL 100%-resident T1+T2 dma40 slots to Q4_SLOT_PINNED (arm21a all_slots_pinned!) */
     pthread_mutex_lock(&ec->mu);
@@ -5044,6 +5232,10 @@ int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
     }
     pthread_mutex_unlock(&ec->mu);
     return (n_err == 0u) ? (int)n_ok : -1;
+}
+
+int q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec) {
+    return q4_ecache_preload_all_if_fits_ex(ec, false);
 }
 
 void q4_ecache_get_stats(const q4_expert_cache_t *ec, q4_expert_cache_stats_t *out) {

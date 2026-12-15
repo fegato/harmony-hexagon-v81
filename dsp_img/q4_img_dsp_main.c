@@ -1,0 +1,1460 @@
+/* SPDX-License-Identifier: Apache-2.0
+ *
+ * q4_img_dsp_main.c — FastRPC remote_handle64 runtime, DCVS_v3 MAX power voting,
+ *                     8 MiB VTCM + HMX lock, 32-bit/40-bit dma40 DMA-BUF mapping,
+ *                     persistent QuRT HVX 128B worker pool, lazy Thread-9 HMX
+ *                     queue, and full DiT / TE block orchestration for
+ *                     libq4_img_skel.so (v81) & libq4_img_skel_v79.so (v79).
+ */
+
+#include "q4_img_internal.h"
+#include "q4_img_dsp.h"
+
+#include <math.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <qurt.h>
+#include <qurt_hvx.h>
+#include <qurt_hmx.h>
+#include <HAP_power.h>
+#include <HAP_dcvs.h>
+#include <HAP_compute_res.h>
+#include <HAP_perf.h>
+#include <HAP_mem.h>
+
+extern void *memalign(size_t alignment, size_t size);
+
+#pragma weak HAP_mem_request
+extern int HAP_mmap_get(int fd, void **vaddr, uint64 *paddr) __attribute__((weak));
+extern int HAP_mmap_put(int fd) __attribute__((weak));
+
+#define Q4_IMG_WORKER_STACK_BYTES 65536u
+#define Q4_IMG_HMX_QUEUE_CAP      16u
+#define Q4_IMG_HMX_QUEUE_MASK     (Q4_IMG_HMX_QUEUE_CAP - 1u)
+#define Q4_IMG_HMX_QUEUE_STACK    32768u
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 79)
+#define Q4_IMG_HMX_POLL_COUNT     1u
+#else
+#define Q4_IMG_HMX_POLL_COUNT     2000u
+#endif
+
+typedef struct {
+    int32_t  fd;
+    uint8_t  in_use;
+    uint8_t  needs_unmap;
+    uint8_t  is_wb;
+    uint8_t  pad;
+    uint64_t dsp_va;
+    uint64_t len;
+} q4_img_ext_map_t;
+
+typedef struct {
+    q4_img_session_t *sess;
+    uint32_t          worker_id;
+    qurt_thread_t     tid;
+    uint8_t          *stack;
+} q4_img_worker_t;
+
+typedef struct {
+    q4_hmx_job_fn_t fn;
+    void           *arg;
+} q4_img_hmx_slot_t;
+
+typedef struct {
+    q4_img_session_t *sess;
+    qurt_thread_t     tid;
+    uint8_t          *stack;
+    int               started;
+    q4_img_hmx_slot_t slots[Q4_IMG_HMX_QUEUE_CAP];
+    _Atomic uint32_t  head        __attribute__((aligned(64)));
+    _Atomic uint32_t  tail        __attribute__((aligned(64)));
+    _Atomic uint32_t  inflight    __attribute__((aligned(64)));
+    _Atomic uint32_t  holding_hmx __attribute__((aligned(64)));
+    _Atomic uint32_t  sleeping;
+    _Atomic uint32_t  stop_req;
+    _Atomic int32_t   last_err;
+} q4_img_hmx_queue_t;
+
+struct q4_img_session_s {
+    void               *pwr_ctx;
+    int32_t             power_rc;
+    uint32_t            dcvs_corner;
+    int32_t             hmx_lock_rc;
+    int                 hmx_lock_via_hap;
+    int                 hmx_available;
+    uint32_t            hw_threads;
+    uint32_t            hvx_128b_units;
+    uint32_t            hmx_units;
+
+    q4_vtcm_arena_t     vtcm;
+    q4_dma_ctx_t        dma;
+    q4_img_ext_map_t    ext_maps[Q4_IMG_MAX_EXT_MAPS];
+
+    uint8_t            *worker_scr_pool;
+    uint32_t            worker_scr_stride;
+
+    uint32_t            n_workers;
+    int                 pool_started;
+    q4_img_worker_t     workers[Q4_IMG_MAX_WORKERS];
+    _Atomic uint32_t    job_epoch  __attribute__((aligned(64)));
+    _Atomic uint32_t    pool_stop;
+    q4_work_fn_t        job_fn;
+    void               *job_arg;
+    _Atomic uint32_t    job_done   __attribute__((aligned(64)));
+    _Atomic uint32_t    n_sleepers __attribute__((aligned(64)));
+
+    q4_img_hmx_queue_t  hmx_q;
+};
+
+/* =========================================================================
+ * 1. DCVS_v3 MAX + CENG MAX + HVX + HMX_v2 Power Voting (0 mips_bw traps!)
+ * ========================================================================= */
+
+static int32_t img_set_power_turbo(q4_img_session_t *s) {
+    HAP_power_request_t req;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    memset(&req, 0, sizeof(req));
+    req.type    = HAP_power_set_apptype;
+    req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    (void)HAP_power_set(s->pwr_ctx, &req);
+#endif
+    memset(&req, 0, sizeof(req));
+    req.type                             = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable          = TRUE;
+    req.dcvs_v3.dcvs_enable              = FALSE;
+    req.dcvs_v3.dcvs_option              = HAP_DCVS_V2_PERFORMANCE_MODE;
+    req.dcvs_v3.set_bus_params           = TRUE;
+    req.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.set_core_params          = TRUE;
+    req.dcvs_v3.core_params.min_corner   = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.set_sleep_disable        = TRUE;
+    req.dcvs_v3.sleep_disable            = TRUE;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    (void)HAP_set_dcvs_v3_protected_bus_corners(&req, 1u);
+    (void)HAP_set_ddr_perf_mode(&req, 1u);
+#endif
+    int32_t rc = (int32_t)HAP_power_set(s->pwr_ctx, &req);
+    s->dcvs_corner = (uint32_t)HAP_DCVS_VCORNER_MAX;
+
+    memset(&req, 0, sizeof(req));
+    req.type                   = HAP_power_set_CENG_bus;
+    req.ceng_bus.min_corner    = HAP_DCVS_VCORNER_MAX;
+    req.ceng_bus.max_corner    = HAP_DCVS_VCORNER_MAX;
+    req.ceng_bus.target_corner = HAP_DCVS_VCORNER_MAX;
+    (void)HAP_power_set(s->pwr_ctx, &req);
+
+    memset(&req, 0, sizeof(req));
+    req.type         = HAP_power_set_HVX;
+    req.hvx.power_up = TRUE;
+    (void)HAP_power_set(s->pwr_ctx, &req);
+
+    memset(&req, 0, sizeof(req));
+    req.type                 = HAP_power_set_HMX_v2;
+    req.hmx_v2.set_power     = TRUE;
+    req.hmx_v2.power_up      = TRUE;
+    req.hmx_v2.set_clock     = TRUE;
+    req.hmx_v2.pick_default  = FALSE;
+    req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+    req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+    req.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    if (HAP_power_set(s->pwr_ctx, &req) != 0) {
+        memset(&req, 0, sizeof(req));
+        req.type         = HAP_power_set_HMX;
+        req.hmx.power_up = TRUE;
+        (void)HAP_power_set(s->pwr_ctx, &req);
+    }
+    return rc;
+}
+
+static uint32_t img_get_clk_mhz(const q4_img_session_t *s) {
+    HAP_power_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.type = HAP_power_get_clk_Freq;
+    if (HAP_power_get(s->pwr_ctx, &resp) == 0) {
+        return resp.clkFreqHz / 1000000u;
+    }
+    return 0u;
+}
+
+/* =========================================================================
+ * 2. Lazy Pure-HMX Thread-9 Queue (Locks ONLY HMX — NEVER HVX!)
+ * ========================================================================= */
+
+static inline int img_raw_hmx_lock(q4_img_session_t *s) {
+    return s->hmx_lock_via_hap
+         ? HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id)
+         : qurt_hmx_lock();
+}
+
+static inline void img_raw_hmx_unlock(q4_img_session_t *s) {
+    if (s->hmx_lock_via_hap) {
+        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
+    } else {
+        (void)qurt_hmx_unlock();
+    }
+}
+
+static void img_hmx_thread_entry(void *arg) {
+    q4_img_hmx_queue_t *q = (q4_img_hmx_queue_t *)arg;
+    q4_img_session_t   *s = q->sess;
+    int      have_hmx = 0;
+    uint32_t tail     = 0u;
+    uint32_t spins    = 0u;
+
+    for (;;) {
+        if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) break;
+        uint32_t head = atomic_load_explicit(&q->head, memory_order_acquire);
+        if (tail != head) {
+            if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) break;
+            spins = 0u;
+            q4_img_hmx_slot_t slot = q->slots[tail & Q4_IMG_HMX_QUEUE_MASK];
+            if (!have_hmx) {
+                if (img_raw_hmx_lock(s) != 0) {
+                    atomic_store_explicit(&q->last_err, Q4_ERR_HMX_LOCK, memory_order_release);
+                    tail++;
+                    atomic_store_explicit(&q->tail, tail, memory_order_release);
+                    atomic_fetch_sub_explicit(&q->inflight, 1u, memory_order_release);
+                    continue;
+                }
+                have_hmx = 1;
+                atomic_store_explicit(&q->holding_hmx, 1u, memory_order_release);
+            }
+            if (slot.fn) slot.fn(slot.arg);
+            tail++;
+            atomic_store_explicit(&q->tail, tail, memory_order_release);
+            atomic_fetch_sub_explicit(&q->inflight, 1u, memory_order_release);
+            continue;
+        }
+        if (++spins < Q4_IMG_HMX_POLL_COUNT) {
+            __asm__ volatile("pause(#32)" ::: "memory");
+            continue;
+        }
+        if (have_hmx) {
+            img_raw_hmx_unlock(s);
+            have_hmx = 0;
+            atomic_store_explicit(&q->holding_hmx, 0u, memory_order_release);
+        }
+        atomic_store_explicit(&q->sleeping, 1u, memory_order_seq_cst);
+        __asm__ volatile("barrier" ::: "memory");
+        uint32_t cur_h = atomic_load_explicit(&q->head, memory_order_seq_cst);
+        if (cur_h == tail && !atomic_load_explicit(&q->stop_req, memory_order_seq_cst)) {
+            (void)qurt_futex_wait((void *)&q->head, cur_h);
+        }
+        atomic_store_explicit(&q->sleeping, 0u, memory_order_release);
+        if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) break;
+        spins = 0u;
+    }
+
+    if (have_hmx) {
+        img_raw_hmx_unlock(s);
+        atomic_store_explicit(&q->holding_hmx, 0u, memory_order_release);
+    }
+}
+
+static int img_hmx_queue_ensure_started(q4_img_session_t *s) {
+    if (!s || !s->hmx_available) return Q4_ERR_HMX_LOCK;
+    q4_img_hmx_queue_t *q = &s->hmx_q;
+    if (q->started) return Q4_OK;
+
+    q->sess = s;
+    atomic_store_explicit(&q->head,        0u, memory_order_relaxed);
+    atomic_store_explicit(&q->tail,        0u, memory_order_relaxed);
+    atomic_store_explicit(&q->inflight,    0u, memory_order_relaxed);
+    atomic_store_explicit(&q->holding_hmx, 0u, memory_order_relaxed);
+    atomic_store_explicit(&q->sleeping,    0u, memory_order_relaxed);
+    atomic_store_explicit(&q->stop_req,    0u, memory_order_relaxed);
+    atomic_store_explicit(&q->last_err,    Q4_OK, memory_order_relaxed);
+
+    q->stack = (uint8_t *)memalign(16u, Q4_IMG_HMX_QUEUE_STACK);
+    if (!q->stack) return Q4_ERR_HMX_LOCK;
+
+    qurt_thread_attr_t ta;
+    qurt_thread_attr_init(&ta);
+    qurt_thread_attr_set_stack_addr(&ta, q->stack);
+    qurt_thread_attr_set_stack_size(&ta, Q4_IMG_HMX_QUEUE_STACK);
+    qurt_thread_attr_set_priority(&ta, 100u);
+    if (qurt_thread_create(&q->tid, &ta, img_hmx_thread_entry, q) != QURT_EOK) {
+        free(q->stack);
+        q->stack = NULL;
+        return Q4_ERR_HMX_LOCK;
+    }
+    q->started = 1;
+    return Q4_OK;
+}
+
+static void img_hmx_queue_stop(q4_img_session_t *s) {
+    if (!s || !s->hmx_q.started) return;
+    q4_img_hmx_queue_t *q = &s->hmx_q;
+    (void)q4_img_session_hmx_wait(s);
+    atomic_store_explicit(&q->stop_req, 1u, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&q->head, 1u, memory_order_seq_cst);
+    (void)qurt_futex_wake((void *)&q->head, 2);
+    int st = 0;
+    (void)qurt_thread_join(q->tid, &st);
+    free(q->stack);
+    q->stack   = NULL;
+    q->started = 0;
+}
+
+/* =========================================================================
+ * 3. Persistent QuRT HVX 128B Worker Pool + Session Accessors
+ * ========================================================================= */
+
+static void img_worker_entry(void *arg) {
+    q4_img_worker_t  *w = (q4_img_worker_t *)arg;
+    q4_img_session_t *s = w->sess;
+    (void)qurt_hvx_lock(QURT_HVX_MODE_128B);
+
+    uint32_t seen = 0u;
+    for (;;) {
+        uint32_t cur   = atomic_load_explicit(&s->job_epoch, memory_order_acquire);
+        uint32_t spins = 0u;
+        while (cur == seen) {
+            if (atomic_load_explicit(&s->pool_stop, memory_order_acquire)) goto out;
+            if (++spins > 65536u) {
+                atomic_fetch_add_explicit(&s->n_sleepers, 1u, memory_order_seq_cst);
+                cur = atomic_load_explicit(&s->job_epoch, memory_order_seq_cst);
+                if (cur == seen && !atomic_load_explicit(&s->pool_stop, memory_order_seq_cst)) {
+                    (void)qurt_futex_wait((void *)&s->job_epoch, seen);
+                }
+                atomic_fetch_sub_explicit(&s->n_sleepers, 1u, memory_order_acq_rel);
+                spins = 0u;
+            } else {
+                __asm__ volatile("pause(#16)" ::: "memory");
+            }
+            cur = atomic_load_explicit(&s->job_epoch, memory_order_acquire);
+        }
+        seen = cur;
+        if (atomic_load_explicit(&s->pool_stop, memory_order_acquire)) goto out;
+        q4_work_fn_t fn  = s->job_fn;
+        void        *a   = s->job_arg;
+        if (fn) fn(a, w->worker_id, s->n_workers);
+        atomic_fetch_add_explicit(&s->job_done, 1u, memory_order_release);
+    }
+
+out:
+    (void)qurt_hvx_unlock();
+}
+
+static void img_pool_stop(q4_img_session_t *s) {
+    if (!s || !s->pool_started) return;
+    s->job_fn  = NULL;
+    s->job_arg = NULL;
+    atomic_store_explicit(&s->pool_stop, 1u, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_seq_cst);
+    (void)qurt_futex_wake((void *)&s->job_epoch, (int)s->n_workers);
+    for (uint32_t i = 1u; i < s->n_workers; i++) {
+        int st = 0;
+        (void)qurt_thread_join(s->workers[i].tid, &st);
+        free(s->workers[i].stack);
+        s->workers[i].stack = NULL;
+    }
+    s->pool_started = 0;
+    s->n_workers    = 0u;
+}
+
+static int img_pool_start(q4_img_session_t *s, uint32_t n_workers) {
+    img_pool_stop(s);
+    if (n_workers < 1u) n_workers = 1u;
+    if (n_workers > Q4_IMG_MAX_WORKERS) n_workers = Q4_IMG_MAX_WORKERS;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+    {
+        uint32_t max_hvx = s->hvx_128b_units ? s->hvx_128b_units : 6u;
+        if (n_workers > max_hvx) n_workers = max_hvx;
+    }
+#endif
+    atomic_store(&s->job_epoch,  0u);
+    atomic_store(&s->job_done,   0u);
+    atomic_store(&s->n_sleepers, 0u);
+    atomic_store(&s->pool_stop,  0u);
+    s->job_fn    = NULL;
+    s->job_arg   = NULL;
+    s->n_workers = n_workers;
+
+    for (uint32_t i = 1u; i < n_workers; i++) {
+        q4_img_worker_t *w = &s->workers[i];
+        w->sess      = s;
+        w->worker_id = i;
+        w->stack     = (uint8_t *)memalign(16u, Q4_IMG_WORKER_STACK_BYTES);
+        if (!w->stack) {
+            s->n_workers    = i;
+            s->pool_started = 1;
+            img_pool_stop(s);
+            return Q4_ERR_INTERNAL;
+        }
+        qurt_thread_attr_t ta;
+        qurt_thread_attr_init(&ta);
+        qurt_thread_attr_set_stack_addr(&ta, w->stack);
+        qurt_thread_attr_set_stack_size(&ta, Q4_IMG_WORKER_STACK_BYTES);
+        qurt_thread_attr_set_priority(&ta, 100u);
+        if (qurt_thread_create(&w->tid, &ta, img_worker_entry, w) != QURT_EOK) {
+            free(w->stack);
+            w->stack        = NULL;
+            s->n_workers    = i;
+            s->pool_started = 1;
+            img_pool_stop(s);
+            return Q4_ERR_INTERNAL;
+        }
+    }
+    s->pool_started = 1;
+    return Q4_OK;
+}
+
+void q4_img_pool_dispatch(q4_img_session_t *s, q4_work_fn_t fn, void *arg) {
+    if (!s || !fn) return;
+    if (!s->pool_started || s->n_workers <= 1u) {
+        fn(arg, 0u, 1u);
+        return;
+    }
+    s->job_fn  = fn;
+    s->job_arg = arg;
+    atomic_store_explicit(&s->job_done, 0u, memory_order_release);
+    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&s->n_sleepers, memory_order_seq_cst) > 0u, 0)) {
+        (void)qurt_futex_wake((void *)&s->job_epoch, (int)(s->n_workers - 1u));
+    }
+    fn(arg, 0u, s->n_workers);
+    uint32_t expect = s->n_workers - 1u;
+    while (atomic_load_explicit(&s->job_done, memory_order_acquire) < expect) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    s->job_fn  = NULL;
+    s->job_arg = NULL;
+}
+
+uint32_t q4_img_session_n_workers(const q4_img_session_t *s) {
+    return (s && s->pool_started && s->n_workers > 0u) ? s->n_workers : 1u;
+}
+q4_vtcm_arena_t *q4_img_session_vtcm(q4_img_session_t *s) { return s ? &s->vtcm : NULL; }
+q4_dma_ctx_t    *q4_img_session_dma(q4_img_session_t *s)  { return s ? &s->dma  : NULL; }
+int q4_img_session_hmx_available(const q4_img_session_t *s) { return (s && s->hmx_available) ? 1 : 0; }
+uint8_t *q4_img_session_worker_scr(q4_img_session_t *s, uint32_t wid) {
+    if (!s || !s->worker_scr_pool || wid >= Q4_IMG_MAX_WORKERS) return NULL;
+    return s->worker_scr_pool + (size_t)wid * s->worker_scr_stride;
+}
+uint32_t q4_img_session_worker_scr_bytes(const q4_img_session_t *s) {
+    return s ? s->worker_scr_stride : 0u;
+}
+
+int q4_img_session_hmx_submit(q4_img_session_t *s, q4_hmx_job_fn_t fn, void *arg) {
+    if (!s || !fn || !s->hmx_available) return Q4_ERR_HMX_LOCK;
+    int rc = img_hmx_queue_ensure_started(s);
+    if (rc != Q4_OK) return rc;
+    q4_img_hmx_queue_t *q = &s->hmx_q;
+    uint32_t h = atomic_load_explicit(&q->head, memory_order_relaxed);
+    while ((h - atomic_load_explicit(&q->tail, memory_order_acquire)) >= Q4_IMG_HMX_QUEUE_CAP) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    q->slots[h & Q4_IMG_HMX_QUEUE_MASK].fn  = fn;
+    q->slots[h & Q4_IMG_HMX_QUEUE_MASK].arg = arg;
+    atomic_fetch_add_explicit(&q->inflight, 1u, memory_order_release);
+    atomic_store_explicit(&q->head, h + 1u, memory_order_seq_cst);
+    __asm__ volatile("barrier" ::: "memory");
+    if (__builtin_expect(atomic_load_explicit(&q->sleeping, memory_order_seq_cst) != 0u, 0)) {
+        (void)qurt_futex_wake((void *)&q->head, 1);
+    }
+    return Q4_OK;
+}
+
+int q4_img_session_hmx_wait(q4_img_session_t *s) {
+    if (!s || !s->hmx_q.started) return Q4_OK;
+    q4_img_hmx_queue_t *q = &s->hmx_q;
+    while (atomic_load_explicit(&q->inflight, memory_order_acquire) != 0u) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    return atomic_exchange_explicit(&q->last_err, Q4_OK, memory_order_acq_rel);
+}
+
+/* =========================================================================
+ * 4. 32-bit T1 & 40-bit dma40 Extended-VA Mapping Helpers
+ * ========================================================================= */
+
+static void img_ext_map_record(q4_img_session_t *s, int32_t fd, uint64_t va,
+                               uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
+    if (!s || fd < 0 || va == 0ULL) return;
+    int free_idx = -1;
+    for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
+        if (s->ext_maps[i].in_use && s->ext_maps[i].fd == fd) {
+            s->ext_maps[i].dsp_va      = va;
+            s->ext_maps[i].len         = len;
+            s->ext_maps[i].needs_unmap = needs_unmap;
+            s->ext_maps[i].is_wb       = is_wb;
+            return;
+        }
+        if (!s->ext_maps[i].in_use && free_idx < 0) free_idx = (int)i;
+    }
+    if (free_idx >= 0) {
+        q4_img_ext_map_t *e = &s->ext_maps[free_idx];
+        e->fd          = fd;
+        e->in_use      = 1u;
+        e->needs_unmap = needs_unmap;
+        e->is_wb       = is_wb;
+        e->dsp_va      = va;
+        e->len         = len;
+    }
+}
+
+static void img_ext_unmap_all(q4_img_session_t *s) {
+    if (!s) return;
+    for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
+        q4_img_ext_map_t *e = &s->ext_maps[i];
+        if (!e->in_use) continue;
+        if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
+            HAP_mem_req_payload_t p;
+            memset(&p, 0, sizeof(p));
+            p.request_id    = HAP_MEM_UNMAP;
+            p.munmap.dsp_va = e->dsp_va;
+            p.munmap.len    = e->len;
+            (void)HAP_mem_request(&p);
+        }
+        memset(e, 0, sizeof(*e));
+    }
+}
+
+/* =========================================================================
+ * 5. DiT & Text Encoder Block Orchestration Helpers
+ * ========================================================================= */
+
+typedef struct {
+    uint8_t *base;
+    size_t   cap;
+    size_t   off;
+} img_arena_t;
+
+static float *img_arena_alloc_f32(img_arena_t *a, size_t n_floats) {
+    size_t bytes = n_floats * sizeof(float);
+    size_t off   = (a->off + 127u) & ~(size_t)127u;
+    if (off + bytes > a->cap) return NULL;
+    float *p = (float *)(a->base + off);
+    a->off = off + bytes;
+    return p;
+}
+
+typedef struct {
+    float       *x;
+    const float *w;
+    uint32_t     n_rows;
+    uint32_t     d;
+    float        eps;
+    int          plus_one;
+    int          use_ref;
+} img_rmsnorm_job_t;
+
+static void img_rmsnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_rmsnorm_job_t *j = (const img_rmsnorm_job_t *)arg;
+    const float inv_d = 1.0f / (float)j->d;
+    for (uint32_t r = wid; r < j->n_rows; r += nw) {
+        float *xr = j->x + (size_t)r * j->d;
+        if (!j->use_ref && (j->d & 31u) == 0u) {
+            if (j->plus_one) q4_hvx_rmsnorm_p1_f32_v81(xr, xr, j->w, j->d, inv_d, j->eps);
+            else             q4_hvx_rmsnorm_f32_v81(xr, xr, j->w, j->d, inv_d, j->eps);
+            continue;
+        }
+        double ss = 0.0;
+        for (uint32_t i = 0u; i < j->d; i++) ss += (double)xr[i] * (double)xr[i];
+        float inv = 1.0f / sqrtf((float)(ss / (double)j->d) + j->eps);
+        for (uint32_t i = 0u; i < j->d; i++) {
+            float wi = j->plus_one ? (1.0f + j->w[i]) : j->w[i];
+            xr[i] = xr[i] * inv * wi;
+        }
+    }
+}
+
+typedef struct {
+    const float *src;
+    float       *dst;
+    uint32_t     n_tok;
+    uint32_t     src_stride;
+    uint32_t     dst_stride;
+    uint32_t     src_off;
+    uint32_t     dst_off;
+    uint32_t     copy_len;
+} img_slice_copy_job_t;
+
+static void img_slice_copy_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_slice_copy_job_t *j = (const img_slice_copy_job_t *)arg;
+    for (uint32_t t = wid; t < j->n_tok; t += nw) {
+        memcpy(j->dst + (size_t)t * j->dst_stride + j->dst_off,
+               j->src + (size_t)t * j->src_stride + j->src_off,
+               (size_t)j->copy_len * sizeof(float));
+    }
+}
+
+typedef struct {
+    const float *gate_up;
+    float       *out;
+    uint32_t     n_tok;
+    uint32_t     mlp_dim;
+    uint32_t     src_stride;
+    uint32_t     gate_off;
+    uint32_t     up_off;
+    int          use_ref;
+} img_swiglu_job_t;
+
+static void img_swiglu_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_swiglu_job_t *j = (const img_swiglu_job_t *)arg;
+    for (uint32_t t = wid; t < j->n_tok; t += nw) {
+        const float *g = j->gate_up + (size_t)t * j->src_stride + j->gate_off;
+        const float *u = j->gate_up + (size_t)t * j->src_stride + j->up_off;
+        float       *o = j->out     + (size_t)t * j->mlp_dim;
+        memcpy(o, g, (size_t)j->mlp_dim * sizeof(float));
+        if (!j->use_ref && (j->mlp_dim & 31u) == 0u &&
+            (((uintptr_t)o | (uintptr_t)u) & 127u) == 0u) {
+            q4_hvx_silu_mul_f32_v81(o, u, j->mlp_dim);
+            continue;
+        }
+        for (uint32_t i = 0u; i < j->mlp_dim; i++) {
+            float gv = o[i];
+            float s  = gv / (1.0f + expf(-gv));
+            o[i] = s * u[i];
+        }
+    }
+}
+
+typedef struct {
+    float       *acc;
+    const float *add;
+    uint32_t     n_elems;
+    int          use_ref;
+} img_vec_add_job_t;
+
+static void img_vec_add_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_vec_add_job_t *j = (const img_vec_add_job_t *)arg;
+    uint32_t chunk = ((j->n_elems + nw - 1u) / nw + 31u) & ~31u;
+    uint32_t i0 = wid * chunk;
+    if (i0 >= j->n_elems) return;
+    uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
+    uint32_t n  = i1 - i0;
+    if (!j->use_ref && (n & 31u) == 0u &&
+        (((uintptr_t)(j->acc + i0) | (uintptr_t)(j->add + i0)) & 127u) == 0u) {
+        q4_hvx_vec_add_f32_v81(j->acc + i0, j->acc + i0, j->add + i0, n);
+        return;
+    }
+    for (uint32_t i = i0; i < i1; i++) j->acc[i] += j->add[i];
+}
+
+static int img_run_gemm_helper(q4_img_session_t *s, const q4_img_weight_ref_t *w,
+                               const float *x, float *y, uint32_t m, uint32_t flags) {
+    q4_img_gemm_params_t gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.w        = *w;
+    gp.x_va     = (uint64_t)(uintptr_t)x;
+    gp.y_va     = (uint64_t)(uintptr_t)y;
+    gp.m_tokens = m;
+    gp.y_stride = w->n_rows;
+    gp.flags    = flags;
+    return q4_img_gemm_run(s, &gp);
+}
+
+static int img_run_adaln_helper(q4_img_session_t *s, float *dst, const float *x,
+                                const float *shift, const float *scale, const float *gate,
+                                uint32_t n_tok, uint32_t hidden, float eps,
+                                uint32_t op_kind, uint32_t flags) {
+    q4_img_adaln_params_t ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.dst_va      = (uint64_t)(uintptr_t)dst;
+    ap.x_va        = (uint64_t)(uintptr_t)x;
+    ap.shift_va    = (uint64_t)(uintptr_t)shift;
+    ap.scale_va    = (uint64_t)(uintptr_t)scale;
+    ap.gate_va     = (uint64_t)(uintptr_t)gate;
+    ap.n_tok       = n_tok;
+    ap.hidden_size = hidden;
+    ap.eps         = eps;
+    ap.op_kind     = op_kind;
+    ap.per_tok_mod = 0u;
+    ap.flags       = flags;
+    return q4_img_adaln_run(s, &ap);
+}
+
+static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_params_t *p) {
+    const uint32_t H     = p->hidden_size;
+    const uint32_t M_mlp = p->mlp_dim;
+    const uint32_t n_img = p->n_img;
+    const uint32_t n_txt = p->n_txt;
+    const uint32_t n_tot = n_txt + n_img;
+    if (H == 0u || M_mlp == 0u || n_tot == 0u || p->head_dim != 128u ||
+        p->n_heads * 128u != H || !p->scratch_va || !p->img_va || !p->txt_va) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
+    float *q_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *k_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *v_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *o_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    const size_t max_tok = (n_img > n_txt) ? n_img : n_txt;
+    float *mod_buf = img_arena_alloc_f32(&ar, max_tok * H);
+    float *qkv_tmp = img_arena_alloc_f32(&ar, max_tok * 3u * H);
+    float *mlp_up  = img_arena_alloc_f32(&ar, max_tok * 2u * M_mlp);
+    float *mlp_act = img_arena_alloc_f32(&ar, max_tok * M_mlp);
+    if (!q_all || !k_all || !v_all || !o_all || !mod_buf || !qkv_tmp || !mlp_up || !mlp_act) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    float       *img      = (float       *)(uintptr_t)p->img_va;
+    float       *txt      = (float       *)(uintptr_t)p->txt_va;
+    const float *mod_img  = (const float *)(uintptr_t)p->mod_img_va;
+    const float *mod_txt  = (const float *)(uintptr_t)p->mod_txt_va;
+    const int    use_ref  = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
+    const int    norm_p1  = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
+    const uint32_t op_f   = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
+    int rc = Q4_OK;
+
+    /* 1. Text stream AdaLN-Zero(1) + QKV + split into [0 .. n_txt-1] */
+    if (n_txt > 0u) {
+        rc = img_run_adaln_helper(s, mod_buf, txt, mod_txt + 0u * H, mod_txt + 1u * H, NULL,
+                                  n_txt, H, p->norm_eps, 0u, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_gemm_helper(s, &p->w_txt_qkv, mod_buf, qkv_tmp, n_txt, op_f);
+        if (rc != Q4_OK) return rc;
+        img_slice_copy_job_t cj = { qkv_tmp, q_all, n_txt, 3u * H, H, 0u * H, 0u, H };
+        q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        cj.dst = k_all; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        cj.dst = v_all; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        if (p->txt_q_norm_va) {
+            img_rmsnorm_job_t rj = { q_all, (const float *)(uintptr_t)p->txt_q_norm_va,
+                                     n_txt * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+        }
+        if (p->txt_k_norm_va) {
+            img_rmsnorm_job_t rj = { k_all, (const float *)(uintptr_t)p->txt_k_norm_va,
+                                     n_txt * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+        }
+    }
+
+    /* 2. Image stream AdaLN-Zero(1) + QKV + split into [n_txt .. n_tot-1] */
+    if (n_img > 0u) {
+        rc = img_run_adaln_helper(s, mod_buf, img, mod_img + 0u * H, mod_img + 1u * H, NULL,
+                                  n_img, H, p->norm_eps, 0u, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_gemm_helper(s, &p->w_img_qkv, mod_buf, qkv_tmp, n_img, op_f);
+        if (rc != Q4_OK) return rc;
+        float *q_img = q_all + (size_t)n_txt * H;
+        float *k_img = k_all + (size_t)n_txt * H;
+        float *v_img = v_all + (size_t)n_txt * H;
+        img_slice_copy_job_t cj = { qkv_tmp, q_img, n_img, 3u * H, H, 0u * H, 0u, H };
+        q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        cj.dst = k_img; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        cj.dst = v_img; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        if (p->img_q_norm_va) {
+            img_rmsnorm_job_t rj = { q_img, (const float *)(uintptr_t)p->img_q_norm_va,
+                                     n_img * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+        }
+        if (p->img_k_norm_va) {
+            img_rmsnorm_job_t rj = { k_img, (const float *)(uintptr_t)p->img_k_norm_va,
+                                     n_img * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+        }
+    }
+
+    /* 3. Joint N-axis mRoPE on Q_all and K_all */
+    if (p->cos_va && p->sin_va) {
+        q4_img_mrope_params_t mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.cos_va  = p->cos_va;
+        mp.sin_va  = p->sin_va;
+        mp.n_tok   = n_tot;
+        mp.n_heads = p->n_heads;
+        mp.is_neox = 0u;
+        mp.flags   = op_f;
+        mp.x_va = (uint64_t)(uintptr_t)q_all;
+        rc = q4_img_mrope_run(s, &mp);
+        if (rc != Q4_OK) return rc;
+        mp.x_va = (uint64_t)(uintptr_t)k_all;
+        rc = q4_img_mrope_run(s, &mp);
+        if (rc != Q4_OK) return rc;
+    }
+
+    /* 4. Joint Bidirectional HMX FlashAttention */
+    q4_img_attn_params_t att;
+    memset(&att, 0, sizeof(att));
+    att.q_va       = (uint64_t)(uintptr_t)q_all;
+    att.k_va       = (uint64_t)(uintptr_t)k_all;
+    att.v_va       = (uint64_t)(uintptr_t)v_all;
+    att.o_va       = (uint64_t)(uintptr_t)o_all;
+    att.n_q        = n_tot;
+    att.n_kv       = n_tot;
+    att.n_heads    = p->n_heads;
+    att.n_kv_heads = p->n_heads;
+    att.head_dim   = 128u;
+    att.mode       = Q4_IMG_ATTN_FULL;
+    att.flags      = op_f;
+    rc = q4_img_attn_run(s, &att);
+    if (rc != Q4_OK) return rc;
+
+    /* 5. Output proj + gate1 residual + AdaLN(2) + SwiGLU MLP + gate2 residual */
+    if (n_txt > 0u) {
+        rc = img_run_gemm_helper(s, &p->w_txt_proj, o_all, mod_buf, n_txt, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_adaln_helper(s, txt, mod_buf, NULL, NULL, mod_txt + 2u * H,
+                                  n_txt, H, p->norm_eps, 1u, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_adaln_helper(s, mod_buf, txt, mod_txt + 3u * H, mod_txt + 4u * H, NULL,
+                                  n_txt, H, p->norm_eps, 0u, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_gemm_helper(s, &p->w_txt_mlp_up, mod_buf, mlp_up, n_txt, op_f);
+        if (rc != Q4_OK) return rc;
+        img_swiglu_job_t sj = { mlp_up, mlp_act, n_txt, M_mlp, 2u * M_mlp, 0u, M_mlp, use_ref };
+        q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+        rc = img_run_gemm_helper(s, &p->w_txt_mlp_down, mlp_act, mod_buf, n_txt, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_adaln_helper(s, txt, mod_buf, NULL, NULL, mod_txt + 5u * H,
+                                  n_txt, H, p->norm_eps, 1u, op_f);
+        if (rc != Q4_OK) return rc;
+    }
+
+    if (n_img > 0u) {
+        rc = img_run_gemm_helper(s, &p->w_img_proj, o_all + (size_t)n_txt * H, mod_buf, n_img, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_adaln_helper(s, img, mod_buf, NULL, NULL, mod_img + 2u * H,
+                                  n_img, H, p->norm_eps, 1u, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_adaln_helper(s, mod_buf, img, mod_img + 3u * H, mod_img + 4u * H, NULL,
+                                  n_img, H, p->norm_eps, 0u, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_gemm_helper(s, &p->w_img_mlp_up, mod_buf, mlp_up, n_img, op_f);
+        if (rc != Q4_OK) return rc;
+        img_swiglu_job_t sj = { mlp_up, mlp_act, n_img, M_mlp, 2u * M_mlp, 0u, M_mlp, use_ref };
+        q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+        rc = img_run_gemm_helper(s, &p->w_img_mlp_down, mlp_act, mod_buf, n_img, op_f);
+        if (rc != Q4_OK) return rc;
+        rc = img_run_adaln_helper(s, img, mod_buf, NULL, NULL, mod_img + 5u * H,
+                                  n_img, H, p->norm_eps, 1u, op_f);
+        if (rc != Q4_OK) return rc;
+    }
+    return Q4_OK;
+}
+
+static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_params_t *p) {
+    const uint32_t H     = p->hidden_size;
+    const uint32_t M_mlp = p->mlp_dim;
+    const uint32_t n_tot = p->n_tot;
+    const uint32_t lin1_n = 3u * H + 2u * M_mlp;
+    const uint32_t lin2_k = H + M_mlp;
+    if (H == 0u || M_mlp == 0u || n_tot == 0u || p->head_dim != 128u ||
+        p->n_heads * 128u != H || !p->scratch_va || !p->x_va || !p->mod_va) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
+    float *x_mod   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *lin1    = img_arena_alloc_f32(&ar, (size_t)n_tot * lin1_n);
+    float *q_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *k_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *v_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *o_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
+    float *mlp_act = img_arena_alloc_f32(&ar, (size_t)n_tot * M_mlp);
+    float *cat_in  = img_arena_alloc_f32(&ar, (size_t)n_tot * lin2_k);
+    if (!x_mod || !lin1 || !q_buf || !k_buf || !v_buf || !o_buf || !mlp_act || !cat_in) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    float       *x       = (float       *)(uintptr_t)p->x_va;
+    const float *mod     = (const float *)(uintptr_t)p->mod_va;
+    const int    use_ref = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
+    const int    norm_p1 = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
+    const uint32_t op_f  = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
+
+    int rc = img_run_adaln_helper(s, x_mod, x, mod + 0u * H, mod + 1u * H, NULL,
+                                  n_tot, H, p->norm_eps, 0u, op_f);
+    if (rc != Q4_OK) return rc;
+
+    rc = img_run_gemm_helper(s, &p->w_linear1, x_mod, lin1, n_tot, op_f);
+    if (rc != Q4_OK) return rc;
+
+    img_slice_copy_job_t cj = { lin1, q_buf, n_tot, lin1_n, H, 0u * H, 0u, H };
+    q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+    cj.dst = k_buf; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+    cj.dst = v_buf; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+
+    if (p->q_norm_va) {
+        img_rmsnorm_job_t rj = { q_buf, (const float *)(uintptr_t)p->q_norm_va,
+                                 n_tot * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+    }
+    if (p->k_norm_va) {
+        img_rmsnorm_job_t rj = { k_buf, (const float *)(uintptr_t)p->k_norm_va,
+                                 n_tot * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+    }
+
+    if (p->cos_va && p->sin_va) {
+        q4_img_mrope_params_t mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.cos_va  = p->cos_va;
+        mp.sin_va  = p->sin_va;
+        mp.n_tok   = n_tot;
+        mp.n_heads = p->n_heads;
+        mp.is_neox = 0u;
+        mp.flags   = op_f;
+        mp.x_va = (uint64_t)(uintptr_t)q_buf;
+        rc = q4_img_mrope_run(s, &mp);
+        if (rc != Q4_OK) return rc;
+        mp.x_va = (uint64_t)(uintptr_t)k_buf;
+        rc = q4_img_mrope_run(s, &mp);
+        if (rc != Q4_OK) return rc;
+    }
+
+    q4_img_attn_params_t att;
+    memset(&att, 0, sizeof(att));
+    att.q_va        = (uint64_t)(uintptr_t)q_buf;
+    att.k_va        = (uint64_t)(uintptr_t)k_buf;
+    att.v_va        = (uint64_t)(uintptr_t)v_buf;
+    att.o_va        = (uint64_t)(uintptr_t)o_buf;
+    att.k_prefix_va = p->k_prefix_va;
+    att.v_prefix_va = p->v_prefix_va;
+    att.n_q         = n_tot;
+    att.n_kv        = n_tot;
+    att.n_prefix    = p->n_prefix;
+    att.n_heads     = p->n_heads;
+    att.n_kv_heads  = p->n_heads;
+    att.head_dim    = 128u;
+    att.mode        = p->attn_mode;
+    att.flags       = op_f;
+    rc = q4_img_attn_run(s, &att);
+    if (rc != Q4_OK) return rc;
+
+    img_swiglu_job_t sj = { lin1, mlp_act, n_tot, M_mlp, lin1_n, 3u * H, 3u * H + M_mlp, use_ref };
+    q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+
+    /* Concat [o_buf || mlp_act] -> [n_tot, H + mlp_dim] (K up to 12,288!) */
+    img_slice_copy_job_t cat_o = { o_buf,   cat_in, n_tot, H,     lin2_k, 0u, 0u, H };
+    img_slice_copy_job_t cat_m = { mlp_act, cat_in, n_tot, M_mlp, lin2_k, 0u, H,  M_mlp };
+    q4_img_pool_dispatch(s, img_slice_copy_worker, &cat_o);
+    q4_img_pool_dispatch(s, img_slice_copy_worker, &cat_m);
+
+    rc = img_run_gemm_helper(s, &p->w_linear2, cat_in, x_mod, n_tot, op_f);
+    if (rc != Q4_OK) return rc;
+
+    return img_run_adaln_helper(s, x, x_mod, NULL, NULL, mod + 2u * H,
+                                n_tot, H, p->norm_eps, 1u, op_f);
+}
+
+static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t *p) {
+    const uint32_t H     = p->hidden_size;
+    const uint32_t M_mlp = p->mlp_dim;
+    const uint32_t n_tok = p->n_tok;
+    const uint32_t q_dim = p->n_heads * 128u;
+    const uint32_t kv_dim= p->n_kv_heads * 128u;
+    if (H == 0u || M_mlp == 0u || n_tok == 0u || p->head_dim != 128u ||
+        p->n_kv_heads == 0u || (p->n_heads % p->n_kv_heads) != 0u ||
+        !p->scratch_va || !p->x_va || !p->in_norm_va || !p->post_norm_va) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
+    float *x_norm  = img_arena_alloc_f32(&ar, (size_t)n_tok * H);
+    float *q_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * q_dim);
+    float *k_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * kv_dim);
+    float *v_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * kv_dim);
+    float *o_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * q_dim);
+    float *gate_b  = img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
+    float *up_b    = img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
+    if (!x_norm || !q_buf || !k_buf || !v_buf || !o_buf || !gate_b || !up_b) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    float    *x       = (float *)(uintptr_t)p->x_va;
+    const int use_ref = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
+    const int norm_p1 = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
+    const uint32_t op_f = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
+
+    /* 1. Input RMSNorm -> Q, K, V */
+    memcpy(x_norm, x, (size_t)n_tok * H * sizeof(float));
+    img_rmsnorm_job_t rn = { x_norm, (const float *)(uintptr_t)p->in_norm_va,
+                             n_tok, H, p->norm_eps, norm_p1, use_ref };
+    q4_img_pool_dispatch(s, img_rmsnorm_worker, &rn);
+
+    int rc = img_run_gemm_helper(s, &p->w_q, x_norm, q_buf, n_tok, op_f);
+    if (rc != Q4_OK) return rc;
+    rc = img_run_gemm_helper(s, &p->w_k, x_norm, k_buf, n_tok, op_f);
+    if (rc != Q4_OK) return rc;
+    rc = img_run_gemm_helper(s, &p->w_v, x_norm, v_buf, n_tok, op_f);
+    if (rc != Q4_OK) return rc;
+
+    if (p->q_norm_va) {
+        img_rmsnorm_job_t qn = { q_buf, (const float *)(uintptr_t)p->q_norm_va,
+                                 n_tok * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_rmsnorm_worker, &qn);
+    }
+    if (p->k_norm_va) {
+        img_rmsnorm_job_t kn = { k_buf, (const float *)(uintptr_t)p->k_norm_va,
+                                 n_tok * p->n_kv_heads, 128u, p->norm_eps, norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_rmsnorm_worker, &kn);
+    }
+
+    if (p->cos_va && p->sin_va) {
+        q4_img_mrope_params_t mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.cos_va  = p->cos_va;
+        mp.sin_va  = p->sin_va;
+        mp.n_tok   = n_tok;
+        mp.is_neox = 1u;
+        mp.flags   = op_f;
+        mp.x_va    = (uint64_t)(uintptr_t)q_buf;
+        mp.n_heads = p->n_heads;
+        rc = q4_img_mrope_run(s, &mp);
+        if (rc != Q4_OK) return rc;
+        mp.x_va    = (uint64_t)(uintptr_t)k_buf;
+        mp.n_heads = p->n_kv_heads;
+        rc = q4_img_mrope_run(s, &mp);
+        if (rc != Q4_OK) return rc;
+    }
+
+    /* 2. Causal GQA HMX FlashAttention -> O proj + residual */
+    q4_img_attn_params_t att;
+    memset(&att, 0, sizeof(att));
+    att.q_va          = (uint64_t)(uintptr_t)q_buf;
+    att.k_va          = (uint64_t)(uintptr_t)k_buf;
+    att.v_va          = (uint64_t)(uintptr_t)v_buf;
+    att.o_va          = (uint64_t)(uintptr_t)o_buf;
+    att.n_q           = n_tok;
+    att.n_kv          = n_tok;
+    att.n_heads       = p->n_heads;
+    att.n_kv_heads    = p->n_kv_heads;
+    att.head_dim      = 128u;
+    att.mode          = Q4_IMG_ATTN_CAUSAL;
+    att.causal_offset = 0;
+    att.flags         = op_f;
+    rc = q4_img_attn_run(s, &att);
+    if (rc != Q4_OK) return rc;
+
+    rc = img_run_gemm_helper(s, &p->w_o, o_buf, x_norm, n_tok, op_f);
+    if (rc != Q4_OK) return rc;
+    img_vec_add_job_t aj = { x, x_norm, n_tok * H, use_ref };
+    q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
+
+    /* 3. Post-Attn RMSNorm -> SwiGLU MLP -> residual */
+    memcpy(x_norm, x, (size_t)n_tok * H * sizeof(float));
+    rn.w = (const float *)(uintptr_t)p->post_norm_va;
+    q4_img_pool_dispatch(s, img_rmsnorm_worker, &rn);
+
+    rc = img_run_gemm_helper(s, &p->w_gate, x_norm, gate_b, n_tok, op_f);
+    if (rc != Q4_OK) return rc;
+    rc = img_run_gemm_helper(s, &p->w_up, x_norm, up_b, n_tok, op_f);
+    if (rc != Q4_OK) return rc;
+
+    for (uint32_t t = 0u; t < n_tok; t++) {
+        float       *g = gate_b + (size_t)t * M_mlp;
+        const float *u = up_b   + (size_t)t * M_mlp;
+        if (!use_ref && (M_mlp & 31u) == 0u) {
+            q4_hvx_silu_mul_f32_v81(g, u, M_mlp);
+        } else {
+            for (uint32_t i = 0u; i < M_mlp; i++) {
+                g[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
+            }
+        }
+    }
+
+    rc = img_run_gemm_helper(s, &p->w_down, gate_b, x_norm, n_tok, op_f);
+    if (rc != Q4_OK) return rc;
+    q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
+    return Q4_OK;
+}
+
+/* =========================================================================
+ * 6. FastRPC remote_handle64 Entrypoints
+ * ========================================================================= */
+
+int q4_img_dsp_open(const char *uri, remote_handle64 *h) {
+    (void)uri;
+    q4_img_session_t *s = (q4_img_session_t *)memalign(64u, sizeof(*s));
+    if (!s) return AEE_ENOMEMORY;
+    memset(s, 0, sizeof(*s));
+
+    s->pwr_ctx  = (void *)s;
+    s->power_rc = img_set_power_turbo(s);
+
+    qurt_sysenv_max_hthreads_t mh;
+    memset(&mh, 0, sizeof(mh));
+    (void)qurt_sysenv_get_max_hw_threads(&mh);
+    s->hw_threads = mh.max_hthreads;
+
+    uint32_t hvx_raw  = (uint32_t)qurt_hvx_get_units();
+    s->hvx_128b_units = (hvx_raw >> 8) & 0xFFu;
+    s->hmx_units      = 1u;
+
+    (void)q4_vtcm_acquire(&s->vtcm, 0u, 1024u * 1024u, 1);
+    q4_dma_init(&s->dma, 128u, 1);
+
+    if (s->vtcm.res_ctx_id && HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id) == 0) {
+        s->hmx_lock_rc      = 0;
+        s->hmx_lock_via_hap = 1;
+        s->hmx_available    = 1;
+        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
+    } else {
+        s->hmx_lock_rc = qurt_hmx_lock();
+        if (s->hmx_lock_rc == QURT_EOK) {
+            s->hmx_lock_via_hap = 0;
+            s->hmx_available    = 1;
+            (void)qurt_hmx_unlock();
+        }
+    }
+
+    s->worker_scr_stride = Q4_IMG_WORKER_SCR_BYTES;
+    s->worker_scr_pool   = (uint8_t *)memalign(128u, (size_t)Q4_IMG_MAX_WORKERS * s->worker_scr_stride);
+    if (!s->worker_scr_pool) {
+        q4_dma_destroy(&s->dma);
+        q4_vtcm_release(&s->vtcm);
+        (void)HAP_power_destroy(s->pwr_ctx);
+        free(s);
+        return AEE_ENOMEMORY;
+    }
+
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+    uint32_t nw = s->hvx_128b_units ? s->hvx_128b_units : 6u;
+#else
+    uint32_t nw = s->hvx_128b_units ? s->hvx_128b_units : 8u;
+#endif
+    (void)img_pool_start(s, nw);
+
+    *h = (remote_handle64)(uintptr_t)s;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_close(remote_handle64 h) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s) return AEE_SUCCESS;
+    img_hmx_queue_stop(s);
+    img_pool_stop(s);
+    img_ext_unmap_all(s);
+    q4_dma_destroy(&s->dma);
+    q4_vtcm_release(&s->vtcm);
+    (void)HAP_power_destroy(s->pwr_ctx);
+    free(s->worker_scr_pool);
+    free(s);
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_get_caps(remote_handle64 h, uint32 *abi_version, uint32 *arch_rev,
+                        uint32 *hw_threads, uint32 *hvx_128b_units, uint32 *hmx_units,
+                        uint32 *vtcm_locked_bytes, uint32 *core_clk_mhz,
+                        int32 *power_rc, int32 *hmx_lock_rc) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s) return AEE_EBADPARM;
+    *abi_version       = Q4_IMG_ABI_VERSION;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+    *arch_rev          = 0x79u;
+#else
+    *arch_rev          = 0x81u;
+#endif
+    *hw_threads        = s->hw_threads;
+    *hvx_128b_units    = s->hvx_128b_units;
+    *hmx_units         = s->hmx_units;
+    *vtcm_locked_bytes = s->vtcm.usable_size;
+    *core_clk_mhz      = img_get_clk_mhz(s);
+    *power_rc          = s->power_rc;
+    *hmx_lock_rc       = s->hmx_lock_rc;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
+                         uint64 *dsp_va, uint64 *dsp_pa) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!map_rc || !dsp_va || !dsp_pa) return AEE_EBADPARM;
+    *dsp_va = 0ULL;
+    *dsp_pa = 0ULL;
+
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
+    if (HAP_mem_request) {
+        HAP_mem_req_payload_t g;
+        memset(&g, 0, sizeof(g));
+        g.request_id = HAP_GET_FD_INFO;
+        g.getfd.fd   = (int)fd;
+        if (HAP_mem_request(&g) == 0 && (g.getfd.va >> 32) != 0ULL) {
+            img_ext_map_record(s, fd, g.getfd.va, g.getfd.len, 0u, 0u);
+            *map_rc = 0;
+            *dsp_va = g.getfd.va;
+            *dsp_pa = g.getfd.pa;
+            return AEE_SUCCESS;
+        }
+    }
+#endif
+
+    int rc32 = -98;
+    if (HAP_mmap_get) {
+        void  *va = NULL;
+        uint64 pa = 0ULL;
+        rc32 = HAP_mmap_get((int)fd, &va, &pa);
+        if (rc32 == 0) {
+            uint64_t full_va = (uint64_t)(uintptr_t)va;
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
+            if (HAP_mem_request) {
+                HAP_mem_req_payload_t g2;
+                memset(&g2, 0, sizeof(g2));
+                g2.request_id = HAP_GET_FD_INFO;
+                g2.getfd.fd   = (int)fd;
+                if (HAP_mem_request(&g2) == 0 && (g2.getfd.va >> 32) != 0ULL) {
+                    full_va = g2.getfd.va;
+                    if (pa == 0ULL) pa = g2.getfd.pa;
+                }
+            }
+#endif
+            if (full_va != 0ULL) {
+                *map_rc = 0;
+                *dsp_va = full_va;
+                *dsp_pa = pa;
+                return AEE_SUCCESS;
+            }
+        }
+    }
+
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
+    if (HAP_mem_request) {
+        HAP_mem_req_payload_t g;
+        memset(&g, 0, sizeof(g));
+        g.request_id = HAP_GET_FD_INFO;
+        g.getfd.fd   = (int)fd;
+        if (HAP_mem_request(&g) == 0 && g.getfd.len > 0ULL) {
+            const uint32_t prots[2] = {
+                (uint32_t)(HAP_MEM_CACHE_WRITEBACK  | HAP_PROT_READ),
+                (uint32_t)(HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ)
+            };
+            for (int a = 0; a < 2; a++) {
+                HAP_mem_req_payload_t p;
+                memset(&p, 0, sizeof(p));
+                p.request_id  = HAP_MEM_MAP;
+                p.mmap.len    = g.getfd.len;
+                p.mmap.fd     = (int)fd;
+                p.mmap.prot   = prots[a];
+                p.mmap.flags  = HAP_MEM_FLAGS_EXTENDED_MAP;
+                if (HAP_mem_request(&p) == 0 && p.mmap.dsp_va != 0ULL) {
+                    img_ext_map_record(s, fd, p.mmap.dsp_va, g.getfd.len, 1u, (a == 0) ? 1u : 0u);
+                    *map_rc = 0;
+                    *dsp_va = p.mmap.dsp_va;
+                    *dsp_pa = p.mmap.dsp_pa;
+                    return AEE_SUCCESS;
+                }
+            }
+        }
+    }
+#else
+    (void)s;
+#endif
+    *map_rc = (int32)rc32;
+    return HAP_mmap_get ? AEE_SUCCESS : AEE_EUNSUPPORTED;
+}
+
+int q4_img_dsp_unmap_fd_va(remote_handle64 h, int32 fd, int32 *unmap_rc) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!unmap_rc) return AEE_EBADPARM;
+    if (s) {
+        for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
+            q4_img_ext_map_t *e = &s->ext_maps[i];
+            if (!e->in_use || e->fd != fd) continue;
+            int rc = 0;
+            if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
+                HAP_mem_req_payload_t p;
+                memset(&p, 0, sizeof(p));
+                p.request_id    = HAP_MEM_UNMAP;
+                p.munmap.dsp_va = e->dsp_va;
+                p.munmap.len    = e->len;
+                rc = HAP_mem_request(&p);
+            }
+            memset(e, 0, sizeof(*e));
+            *unmap_rc = (int32)rc;
+            return AEE_SUCCESS;
+        }
+    }
+    if (!HAP_mmap_put) {
+        *unmap_rc = -98;
+        return AEE_EUNSUPPORTED;
+    }
+    *unmap_rc = (int32)HAP_mmap_put((int)fd);
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
+                    int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)offsetof(q4_img_gemm_params_t, svd_a_va) ||
+        !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_gemm_params_t p;
+    memset(&p, 0, sizeof(p));
+    size_t copy_len = ((size_t)paramsLen < sizeof(p)) ? (size_t)paramsLen : sizeof(p);
+    memcpy(&p, params, copy_len);
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    if (p.x_va && p.m_tokens && p.w.k_cols) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
+                             (size_t)p.m_tokens * p.w.k_cols * sizeof(float));
+    }
+    int rc = q4_img_gemm_run(s, &p);
+    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
+    if (rc == Q4_OK && p.y_va && p.m_tokens) {
+        uint32_t ys = p.y_stride ? p.y_stride : p.w.n_rows;
+        q4_dcache_clean((const void *)(uintptr_t)p.y_va,
+                        (size_t)p.m_tokens * ys * sizeof(float));
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_attn(remote_handle64 h, const uint8 *params, int paramsLen,
+                    int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_attn_params_t) || !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_attn_params_t p;
+    memcpy(&p, params, sizeof(p));
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    if (p.q_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_va,
+                                     (size_t)p.n_q * p.n_heads * p.head_dim * sizeof(float));
+    if (p.k_va && p.n_kv) q4_dcache_invalidate((const void *)(uintptr_t)p.k_va,
+                                               (size_t)p.n_kv * p.n_kv_heads * p.head_dim * sizeof(float));
+    if (p.v_va && p.n_kv) q4_dcache_invalidate((const void *)(uintptr_t)p.v_va,
+                                               (size_t)p.n_kv * p.n_kv_heads * p.head_dim * sizeof(float));
+    int rc = q4_img_attn_run(s, &p);
+    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
+    if (rc == Q4_OK && p.o_va) {
+        q4_dcache_clean((const void *)(uintptr_t)p.o_va,
+                        (size_t)p.n_q * p.n_heads * p.head_dim * sizeof(float));
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_mrope(remote_handle64 h, const uint8 *params, int paramsLen,
+                     int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_mrope_params_t) || !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_mrope_params_t p;
+    memcpy(&p, params, sizeof(p));
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    if (p.x_va) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
+                                     (size_t)p.n_tok * p.n_heads * 128u * sizeof(float));
+    int rc = q4_img_mrope_run(s, &p);
+    if (rc == Q4_OK && p.x_va) {
+        q4_dcache_clean((const void *)(uintptr_t)p.x_va,
+                        (size_t)p.n_tok * p.n_heads * 128u * sizeof(float));
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_adaln(remote_handle64 h, const uint8 *params, int paramsLen,
+                     int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_adaln_params_t) || !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_adaln_params_t p;
+    memcpy(&p, params, sizeof(p));
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    if (p.x_va) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
+                                     (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    int rc = q4_img_adaln_run(s, &p);
+    if (rc == Q4_OK && p.dst_va) {
+        q4_dcache_clean((const void *)(uintptr_t)p.dst_va,
+                        (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLen,
+                            int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_double_block_params_t) || !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_double_block_params_t p;
+    memcpy(&p, params, sizeof(p));
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    if (p.img_va && p.n_img) q4_dcache_invalidate((const void *)(uintptr_t)p.img_va,
+                                                  (size_t)p.n_img * p.hidden_size * sizeof(float));
+    if (p.txt_va && p.n_txt) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_va,
+                                                  (size_t)p.n_txt * p.hidden_size * sizeof(float));
+    int rc = img_exec_double_block(s, &p);
+    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
+    if (rc == Q4_OK) {
+        if (p.img_va && p.n_img) q4_dcache_clean((const void *)(uintptr_t)p.img_va,
+                                                 (size_t)p.n_img * p.hidden_size * sizeof(float));
+        if (p.txt_va && p.n_txt) q4_dcache_clean((const void *)(uintptr_t)p.txt_va,
+                                                 (size_t)p.n_txt * p.hidden_size * sizeof(float));
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLen,
+                            int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_single_block_params_t) || !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_single_block_params_t p;
+    memcpy(&p, params, sizeof(p));
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    if (p.x_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
+                                                (size_t)p.n_tot * p.hidden_size * sizeof(float));
+    int rc = img_exec_single_block(s, &p);
+    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
+    if (rc == Q4_OK && p.x_va && p.n_tot) {
+        q4_dcache_clean((const void *)(uintptr_t)p.x_va,
+                        (size_t)p.n_tot * p.hidden_size * sizeof(float));
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
+                        int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_te_layer_params_t) || !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_te_layer_params_t p;
+    memcpy(&p, params, sizeof(p));
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    if (p.x_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
+                                                (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    int rc = img_exec_te_layer(s, &p);
+    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
+    if (rc == Q4_OK && p.x_va && p.n_tok) {
+        q4_dcache_clean((const void *)(uintptr_t)p.x_va,
+                        (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}

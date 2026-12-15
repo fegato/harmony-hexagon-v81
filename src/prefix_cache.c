@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * prefix_cache.c - Whole-state prefix checkpointing w/ interior pre-<think> anchor
  *
  * Implements NVIDIA/hyperflare-inference whole-state caching (#72/#83) for hybrid
@@ -444,7 +446,9 @@ static int pc_write_v2_odirect(const char *tmp_path,
     pc_seg_view_t segs[7];
     size_t ns = 0u;
     segs[ns++] = (pc_seg_view_t){ (const uint8_t *)h, sizeof(*h) };
-    segs[ns++] = (pc_seg_view_t){ (const uint8_t *)tokens, (size_t)n_tokens * sizeof(int32_t) };
+    if (n_tokens > 0u && tokens) {
+        segs[ns++] = (pc_seg_view_t){ (const uint8_t *)tokens, (size_t)n_tokens * sizeof(int32_t) };
+    }
     if (state->kv_bytes)       segs[ns++] = (pc_seg_view_t){ state->kv_data,       (size_t)state->kv_bytes };
     if (state->gdn_s_bytes)    segs[ns++] = (pc_seg_view_t){ state->gdn_s_data,    (size_t)state->gdn_s_bytes };
     if (state->gdn_conv_bytes) segs[ns++] = (pc_seg_view_t){ state->gdn_conv_data, (size_t)state->gdn_conv_bytes };
@@ -1740,4 +1744,258 @@ void q4_prefix_cache_get_stats(const q4_prefix_cache_t *pc, q4_prefix_cache_stat
     out->state_v2_mode    = pc->state_v2_mode;
     out->ram_only_mode    = pc->ram_only_mode;
     pthread_mutex_unlock(&m->mu);
+}
+
+/* ============================================================================
+ * #1047 Phase A: Standalone .q4state v2 Atomic Spill & Verified Restore
+ * Reuses q4_pc_hdr_t (Q4_MAGIC_STATE_V2, 4096 B), 1 MiB O_DIRECT chunking,
+ * and FIPS 180-4 SHA-256 verification without requiring a prefix cache dir.
+ * ============================================================================ */
+int q4_state_file_write_atomic_ex(const char *path,
+                                  const uint8_t model_fp_sha256[32],
+                                  const int32_t *tokens, uint32_t n_tokens,
+                                  const q4_prefix_state_t *st,
+                                  uint64_t *out_file_bytes) {
+    if (out_file_bytes) *out_file_bytes = 0ULL;
+    if (!path || !path[0] || !model_fp_sha256 || !st) return -1;
+    if (n_tokens > 0u && !tokens) return -1;
+    if ((st->kv_bytes       && !st->kv_data) ||
+        (st->gdn_s_bytes    && !st->gdn_s_data) ||
+        (st->gdn_conv_bytes && !st->gdn_conv_data) ||
+        (st->ple_conv_bytes && !st->ple_conv_data) ||
+        (st->aux_bytes      && !st->aux_data)) {
+        return -1;
+    }
+
+    /* Ensure parent directory exists if path contains a directory prefix. */
+    const char *slash = strrchr(path, '/');
+    if (slash && slash > path) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen < 512u) {
+            char dirbuf[512];
+            memcpy(dirbuf, path, dlen);
+            dirbuf[dlen] = '\0';
+            if (ensure_dir_recursive(dirbuf) != 0) return -1;
+        }
+    }
+
+    q4_pc_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic           = Q4_MAGIC_STATE_V2;
+    h.version         = Q4_STATE_V2_VER;
+    h.header_bytes    = (uint32_t)sizeof(q4_pc_hdr_t);
+    h.anchor_kind     = (uint32_t)Q4_PC_ANCHOR_EXACT;
+    h.n_tokens        = n_tokens;
+    h.kv_format       = st->kv_format;
+    h.gdn_state_dtype = st->gdn_state_dtype;
+    h.seq_len         = st->seq_len;
+    h.mtp_seq_len     = st->mtp_seq_len;
+    h.df_ctx_len      = st->df_ctx_len;
+    h.df_epoch        = st->df_epoch;
+    memcpy(h.ngram_window, st->ngram_window, sizeof(h.ngram_window));
+    h.has_rng         = st->has_rng ? 1u : 0u;
+    if (st->has_rng) memcpy(h.rng_state, st->rng_state, sizeof(h.rng_state));
+    h.moe_top_k       = st->moe_top_k ? st->moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+    h.moe_k_train     = st->moe_k_train ? st->moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+    h.moe_norm_cal    = st->moe_norm_cal;
+    h.kv_bytes        = st->kv_bytes;
+    h.gdn_s_bytes     = st->gdn_s_bytes;
+    h.gdn_conv_bytes  = st->gdn_conv_bytes;
+    h.ple_conv_bytes  = st->ple_conv_bytes;
+    h.aux_bytes       = st->aux_bytes;
+    memcpy(h.model_fp_sha256, model_fp_sha256, 32u);
+
+    const uint8_t empty = 0u;
+    q4_sha256((tokens && n_tokens > 0u) ? (const void *)tokens : &empty,
+              (size_t)n_tokens * sizeof(int32_t), h.prefix_sha256);
+    compute_payload_digest(tokens, n_tokens, st, h.payload_sha256);
+
+    const size_t path_len = strlen(path);
+    const size_t tmp_cap  = path_len + 48u;
+    char *tmp_path = (char *)malloc(tmp_cap);
+    if (!tmp_path) return -1;
+    int tn = snprintf(tmp_path, tmp_cap, "%s.tmp.%ld", path, (long)getpid());
+    if (tn <= 0 || (size_t)tn >= tmp_cap) {
+        free(tmp_path);
+        return -1;
+    }
+
+    uint64_t fbytes = 0ULL;
+    if (pc_write_v2_odirect(tmp_path, &h, tokens, n_tokens, st, &fbytes) != 0) {
+        (void)unlink(tmp_path);
+        free(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, path) != 0) {
+        (void)unlink(tmp_path);
+        free(tmp_path);
+        return -1;
+    }
+    free(tmp_path);
+    if (out_file_bytes) *out_file_bytes = fbytes;
+    return 0;
+}
+
+int q4_state_file_write_atomic(const char *path,
+                               const uint8_t model_fp_sha256[32],
+                               const int32_t *tokens, uint32_t n_tokens,
+                               const q4_prefix_state_t *st) {
+    return q4_state_file_write_atomic_ex(path, model_fp_sha256, tokens, n_tokens, st, NULL);
+}
+
+int q4_state_file_read_verified(const char *path,
+                                const uint8_t model_fp_sha256[32],
+                                q4_prefix_state_t *out_st,
+                                int32_t **out_tokens,
+                                uint32_t *out_n_tokens) {
+    if (out_st)       memset(out_st, 0, sizeof(*out_st));
+    if (out_tokens)   *out_tokens   = NULL;
+    if (out_n_tokens) *out_n_tokens = 0u;
+    if (!path || !path[0] || !out_st) return -1;
+
+    void *raw_stage = NULL;
+    size_t align = q4_page_align_bytes();
+    if (align < Q4_STATE_V2_ALIGN) align = Q4_STATE_V2_ALIGN;
+    if (posix_memalign(&raw_stage, align, PC_V2_IO_CHUNK) != 0 || !raw_stage) return -1;
+
+    q4_pc_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    int32_t *stored_toks = NULL;
+    q4_prefix_state_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    bool data_ok = false;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        pc_od_reader_t r;
+        memset(&r, 0, sizeof(r));
+        r.fd  = -1;
+        r.buf = (uint8_t *)raw_stage;
+        r.cap = PC_V2_IO_CHUNK;
+#if O_DIRECT != 0
+        if (attempt == 0) {
+            r.fd = open(path, O_RDONLY | O_DIRECT);
+            if (r.fd >= 0) r.used_odirect = true;
+        }
+#endif
+        if (r.fd < 0) {
+            r.fd = open(path, O_RDONLY);
+            r.used_odirect = false;
+            if (r.fd < 0) break;
+        }
+
+        struct stat st_stat;
+        if (fstat(r.fd, &st_stat) != 0 || st_stat.st_size < (off_t)sizeof(q4_pc_hdr_t)) {
+            close(r.fd);
+            break;
+        }
+        const uint64_t fsize = (uint64_t)st_stat.st_size;
+
+        int hrc = pc_od_read_exact(&r, &h, sizeof(h));
+        if (hrc != 0) {
+            bool retry_buf = r.used_odirect;
+            close(r.fd);
+            if (retry_buf && attempt == 0) continue;
+            break;
+        }
+
+        bool is_v2 = false;
+        bool hdr_ok = pc_hdr_magic_ok(&h, &is_v2) && is_v2;
+        if (hdr_ok && model_fp_sha256) {
+            if (memcmp(h.model_fp_sha256, model_fp_sha256, 32u) != 0) hdr_ok = false;
+        }
+        if (hdr_ok && h.n_tokens > 2097152u) hdr_ok = false;
+
+        /* Overflow-safe bounds check against actual file size BEFORE allocating! */
+        if (hdr_ok) {
+            const uint64_t tok_b = (uint64_t)h.n_tokens * sizeof(int32_t);
+            const uint64_t s[6]  = {
+                tok_b, h.kv_bytes, h.gdn_s_bytes,
+                h.gdn_conv_bytes, h.ple_conv_bytes, h.aux_bytes
+            };
+            uint64_t need = (uint64_t)sizeof(q4_pc_hdr_t);
+            for (int i = 0; i < 6; i++) {
+                if (s[i] > fsize || need > fsize - s[i]) { hdr_ok = false; break; }
+                need += s[i];
+            }
+        }
+        if (!hdr_ok) {
+            close(r.fd);
+            break;
+        }
+
+        if (h.n_tokens > 0u) {
+            stored_toks = (int32_t *)malloc((size_t)h.n_tokens * sizeof(int32_t));
+            if (!stored_toks ||
+                pc_od_read_exact(&r, stored_toks, (size_t)h.n_tokens * sizeof(int32_t)) != 0) {
+                free(stored_toks); stored_toks = NULL;
+                close(r.fd);
+                break;
+            }
+        }
+
+        /* Verify token-prefix digest before allocating large state payload buffers */
+        {
+            uint8_t got_pre[32];
+            const uint8_t empty = 0u;
+            q4_sha256((stored_toks && h.n_tokens > 0u) ? (const void *)stored_toks : &empty,
+                      (size_t)h.n_tokens * sizeof(int32_t), got_pre);
+            if (memcmp(got_pre, h.prefix_sha256, 32u) != 0) {
+                free(stored_toks); stored_toks = NULL;
+                close(r.fd);
+                break;
+            }
+        }
+
+        tmp.kv_format       = h.kv_format;
+        tmp.gdn_state_dtype = h.gdn_state_dtype;
+        tmp.seq_len         = h.seq_len;
+        tmp.mtp_seq_len     = h.mtp_seq_len;
+        tmp.df_ctx_len      = h.df_ctx_len;
+        tmp.df_epoch        = h.df_epoch;
+        memcpy(tmp.ngram_window, h.ngram_window, sizeof(tmp.ngram_window));
+        tmp.has_rng         = (h.has_rng != 0u);
+        if (tmp.has_rng) memcpy(tmp.rng_state, h.rng_state, sizeof(tmp.rng_state));
+        tmp.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+        tmp.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+        tmp.moe_norm_cal    = h.moe_norm_cal;
+        tmp.kv_bytes        = h.kv_bytes;
+        tmp.gdn_s_bytes     = h.gdn_s_bytes;
+        tmp.gdn_conv_bytes  = h.gdn_conv_bytes;
+        tmp.ple_conv_bytes  = h.ple_conv_bytes;
+        tmp.aux_bytes       = h.aux_bytes;
+
+        data_ok = true;
+        if (h.kv_bytes)                  { tmp.kv_data       = pc_od_alloc_and_read(&r, h.kv_bytes);       if (!tmp.kv_data)       data_ok = false; }
+        if (data_ok && h.gdn_s_bytes)    { tmp.gdn_s_data    = pc_od_alloc_and_read(&r, h.gdn_s_bytes);    if (!tmp.gdn_s_data)    data_ok = false; }
+        if (data_ok && h.gdn_conv_bytes) { tmp.gdn_conv_data = pc_od_alloc_and_read(&r, h.gdn_conv_bytes); if (!tmp.gdn_conv_data) data_ok = false; }
+        if (data_ok && h.ple_conv_bytes) { tmp.ple_conv_data = pc_od_alloc_and_read(&r, h.ple_conv_bytes); if (!tmp.ple_conv_data) data_ok = false; }
+        if (data_ok && h.aux_bytes)      { tmp.aux_data      = pc_od_alloc_and_read(&r, h.aux_bytes);      if (!tmp.aux_data)      data_ok = false; }
+#ifdef POSIX_FADV_DONTNEED
+        if (!r.used_odirect) (void)posix_fadvise(r.fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        close(r.fd);
+        break;
+    }
+    free(raw_stage);
+
+    if (data_ok) {
+        uint8_t got_dig[32];
+        compute_payload_digest(stored_toks, h.n_tokens, &tmp, got_dig);
+        if (memcmp(got_dig, h.payload_sha256, 32u) != 0) data_ok = false;
+    }
+
+    if (!data_ok) {
+        free(stored_toks);
+        q4_prefix_state_free(&tmp);
+        return -1;
+    }
+
+    *out_st = tmp;
+    if (out_tokens) {
+        *out_tokens = stored_toks;
+    } else {
+        free(stored_toks);
+    }
+    if (out_n_tokens) *out_n_tokens = h.n_tokens;
+    return 0;
 }
