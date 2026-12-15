@@ -300,20 +300,22 @@ static void pack_tile32_weights(uint16_t qtype, int8_t exp_bias,
 
 static int test_mrope(q4_img_session_t *sess) {
     int fails = 0;
-    const struct { const char *name; uint32_t n_tok; uint32_t n_heads; uint32_t is_neox; } cases[4] = {
+    const struct { const char *name; uint32_t n_tok; uint32_t n_heads; uint32_t is_neox; } cases[5] = {
         { "FLUX.2-4D-[32,32,32,32]", 64u, 24u, 0u },
         { "Z-Image-3D-[32,48,48]",   32u, 30u, 0u },
         { "QwenImg-3D-[16,56,56]",   32u, 24u, 0u },
-        { "Qwen3-TE-1D-NeoX",        32u, 32u, 1u }
+        { "Qwen3-TE-1D-NeoX",        32u, 32u, 1u },
+        { "BailingMoeV2-Part64",     32u, 16u, 2u }
     };
-    for (int ci = 0; ci < 4; ci++) {
+    for (int ci = 0; ci < 5; ci++) {
         uint32_t nt = cases[ci].n_tok, nh = cases[ci].n_heads;
         size_t x_n = (size_t)nt * nh * 128u;
-        float *x_asm = (float *)memalign(128u, x_n * sizeof(float));
-        float *x_ref = (float *)memalign(128u, x_n * sizeof(float));
-        float *ctab  = (float *)memalign(128u, (size_t)nt * 64u * sizeof(float));
-        float *stab  = (float *)memalign(128u, (size_t)nt * 64u * sizeof(float));
-        for (size_t i = 0u; i < x_n; i++) x_asm[i] = x_ref[i] = rng_f32(-3.0f, 3.0f);
+        float *x_asm  = (float *)memalign(128u, x_n * sizeof(float));
+        float *x_ref  = (float *)memalign(128u, x_n * sizeof(float));
+        float *x_orig = (float *)memalign(128u, x_n * sizeof(float));
+        float *ctab   = (float *)memalign(128u, (size_t)nt * 64u * sizeof(float));
+        float *stab   = (float *)memalign(128u, (size_t)nt * 64u * sizeof(float));
+        for (size_t i = 0u; i < x_n; i++) x_orig[i] = x_asm[i] = x_ref[i] = rng_f32(-3.0f, 3.0f);
         for (size_t i = 0u; i < (size_t)nt * 64u; i++) {
             /* Exact rational unit-circle (cos, sin): c^2 + s^2 == 1.0 (fast in sim) */
             float t  = rng_f32(-3.0f, 3.0f);
@@ -345,12 +347,24 @@ static int test_mrope(q4_img_session_t *sess) {
 
         double cosv = 0.0; float merr = 0.0f; int nans = 0;
         compute_metrics(x_asm, x_ref, x_n, &cosv, &merr, &nans);
-        int ok = (nans == 0 && merr <= 1.0e-5f);
-        printf("[mRoPE] %-24s max_err=%.2e cos=%.7f C=%llu ASM=%llu (%.1fx) %s\n",
-               cases[ci].name, merr, cosv, cyc_c, cyc_s,
+        int id_diffs = 0;
+        if (cases[ci].is_neox == 2u) {
+            /* Verify upper [64..127] dims of every head are bit-identical to x_orig! */
+            for (uint32_t t = 0u; t < nt; t++) {
+                for (uint32_t h = 0u; h < nh; h++) {
+                    size_t base = ((size_t)t * nh + h) * 128u;
+                    for (uint32_t d = 64u; d < 128u; d++) {
+                        if (memcmp(&x_asm[base + d], &x_orig[base + d], 4u) != 0) id_diffs++;
+                    }
+                }
+            }
+        }
+        int ok = (nans == 0 && merr <= 1.0e-5f && id_diffs == 0);
+        printf("[mRoPE] %-24s max_err=%.2e cos=%.7f id_diff=%d C=%llu ASM=%llu (%.1fx) %s\n",
+               cases[ci].name, merr, cosv, id_diffs, cyc_c, cyc_s,
                (double)cyc_c / (double)(cyc_s ? cyc_s : 1ULL), ok ? "PASS" : "FAIL");
         if (!ok) fails++;
-        free(x_asm); free(x_ref); free(ctab); free(stab);
+        free(x_asm); free(x_ref); free(x_orig); free(ctab); free(stab);
     }
     return fails;
 }
@@ -458,8 +472,10 @@ static int run_one_gemm_case(q4_img_session_t *sess, const char *label,
     float *X     = (float *)memalign(128u, (size_t)M * K * sizeof(float));
     float *W_f32 = (float *)memalign(128u, (size_t)N * K * sizeof(float));
     float *bias  = with_bias ? (float *)memalign(128u, (size_t)N * sizeof(float)) : NULL;
-    float *Y_hmx = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+    float *Y_hmx = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
     float *Y_ref = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+    const uint32_t canary_u = 0xDEADBEEFu;
+    for (uint32_t i = 0u; i < N; i++) memcpy(&Y_hmx[(size_t)M * N + i], &canary_u, 4u);
 
     const float inv_s = 1.0f / sqrtf((float)K);
     for (size_t i = 0u; i < (size_t)M * K; i++) X[i]     = rng_f32(-1.5f, 1.5f);
@@ -537,10 +553,16 @@ static int run_one_gemm_case(q4_img_session_t *sess, const char *label,
 
     double cosv = 0.0; float merr = 0.0f; int nans = 0;
     compute_metrics(Y_hmx, Y_ref, (size_t)M * N, &cosv, &merr, &nans);
-    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && cosv >= 0.99999);
-    printf("[GEMM] %-26s M=%-3lu N=%-4lu K=%-5lu cos=%.7f max_err=%.2e HMX=%llu cyc %s\n",
+    int oob = 0;
+    for (uint32_t i = 0u; i < N; i++) {
+        uint32_t v = 0u;
+        memcpy(&v, &Y_hmx[(size_t)M * N + i], 4u);
+        if (v != canary_u) oob++;
+    }
+    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && oob == 0 && cosv >= 0.99999);
+    printf("[GEMM] %-26s M=%-3lu N=%-4lu K=%-5lu cos=%.7f max_err=%.2e oob=%d HMX=%llu cyc %s\n",
            label, (unsigned long)M, (unsigned long)N, (unsigned long)K,
-           cosv, merr, cyc_hmx, ok ? "PASS" : "FAIL");
+           cosv, merr, oob, cyc_hmx, ok ? "PASS" : "FAIL");
 
     free(X); free(W_f32); free(bias); free(W_pack); free(Y_hmx); free(Y_ref);
     return ok ? 0 : 1;
@@ -613,8 +635,10 @@ static int run_one_fp8_case(q4_img_session_t *sess, const char *label,
     float *X     = (float *)memalign(128u, (size_t)M * K * sizeof(float));
     float *W_f32 = (float *)memalign(128u, (size_t)N * K * sizeof(float));
     float *bias  = with_bias ? (float *)memalign(128u, (size_t)N * sizeof(float)) : NULL;
-    float *Y_hmx = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+    float *Y_hmx = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
     float *Y_ref = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+    const uint32_t canary_u = 0xDEADBEEFu;
+    for (uint32_t i = 0u; i < N; i++) memcpy(&Y_hmx[(size_t)M * N + i], &canary_u, 4u);
 
     const float inv_s = 1.0f / sqrtf((float)K);
     for (size_t i = 0u; i < (size_t)M * K; i++) X[i]     = rng_f32(-x_amp, x_amp);
@@ -650,10 +674,16 @@ static int run_one_fp8_case(q4_img_session_t *sess, const char *label,
 
     double cosv = 0.0; float merr = 0.0f; int nans = 0;
     compute_metrics(Y_hmx, Y_ref, (size_t)M * N, &cosv, &merr, &nans);
-    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && cosv >= 0.9999);
-    printf("[FP8 ] %-26s M=%-3lu N=%-4lu K=%-5lu cos=%.7f max_err=%.2e HMX=%llu cyc %s\n",
+    int oob = 0;
+    for (uint32_t i = 0u; i < N; i++) {
+        uint32_t v = 0u;
+        memcpy(&v, &Y_hmx[(size_t)M * N + i], 4u);
+        if (v != canary_u) oob++;
+    }
+    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && oob == 0 && cosv >= 0.9999);
+    printf("[FP8 ] %-26s M=%-3lu N=%-4lu K=%-5lu cos=%.7f max_err=%.2e oob=%d HMX=%llu cyc %s\n",
            label, (unsigned long)M, (unsigned long)N, (unsigned long)K,
-           cosv, merr, cyc_hmx, ok ? "PASS" : "FAIL");
+           cosv, merr, oob, cyc_hmx, ok ? "PASS" : "FAIL");
 
     free(X); free(W_f32); free(bias); free(W_pack); free(Y_hmx); free(Y_ref);
     return ok ? 0 : 1;
@@ -669,8 +699,10 @@ static int run_one_svd_case(q4_img_session_t *sess, const char *label,
     float *bias  = with_bias ? (float *)memalign(128u, (size_t)N * sizeof(float)) : NULL;
     uint16_t *A  = (uint16_t *)memalign(128u, (size_t)N * r * sizeof(uint16_t));
     uint16_t *B  = (uint16_t *)memalign(128u, (size_t)r * K * sizeof(uint16_t));
-    float *Y_hmx = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+    float *Y_hmx = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
     float *Y_ref = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+    const uint32_t canary_u = 0xDEADBEEFu;
+    for (uint32_t i = 0u; i < N; i++) memcpy(&Y_hmx[(size_t)M * N + i], &canary_u, 4u);
 
     const float inv_s = 1.0f / sqrtf((float)K);
     const float inv_r = 0.5f / sqrtf((float)r);
@@ -722,10 +754,16 @@ static int run_one_svd_case(q4_img_session_t *sess, const char *label,
 
     double cosv = 0.0; float merr = 0.0f; int nans = 0;
     compute_metrics(Y_hmx, Y_ref, (size_t)M * N, &cosv, &merr, &nans);
-    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && cosv >= 0.99999);
-    printf("[SVD ] %-26s M=%-3lu N=%-4lu K=%-5lu cos=%.7f max_err=%.2e HMX=%llu cyc %s\n",
+    int oob = 0;
+    for (uint32_t i = 0u; i < N; i++) {
+        uint32_t v = 0u;
+        memcpy(&v, &Y_hmx[(size_t)M * N + i], 4u);
+        if (v != canary_u) oob++;
+    }
+    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && oob == 0 && cosv >= 0.99999);
+    printf("[SVD ] %-26s M=%-3lu N=%-4lu K=%-5lu cos=%.7f max_err=%.2e oob=%d HMX=%llu cyc %s\n",
            label, (unsigned long)M, (unsigned long)N, (unsigned long)K,
-           cosv, merr, cyc_hmx, ok ? "PASS" : "FAIL");
+           cosv, merr, oob, cyc_hmx, ok ? "PASS" : "FAIL");
 
     free(X); free(W_f32); free(bias); free(A); free(B); free(W_pack); free(Y_hmx); free(Y_ref);
     return ok ? 0 : 1;
@@ -754,9 +792,26 @@ static int test_gemms(q4_img_session_t *sess) {
                                32u, 128u, 512u, Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16, 0u, 1);
     fails += run_one_svd_case(sess, "W4_SVD_R64_F16_FUSED",     64u, 128u, 512u,  64u, Q4_QT_F16,
                               0u, 0u, 1.5f, 1);
+    fails += run_one_svd_case(sess, "W4_SVD_R32_F16_M17_PAD",   17u, 128u, 512u,  32u, Q4_QT_F16,
+                              0u, 0u, 1.5f, 1);
     fails += run_one_svd_case(sess, "W4_SVD_R128_BF16_FWHT_T",  37u,  96u, 512u, 128u, Q4_QT_BF16,
                               Q4_IMG_TFLAG_FWHT64 | Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16,
                               Q4_FWHT_SEED_CANONICAL, 1000.0f, 1);
+    /* Engine v1.5.0 (#1137): WanVAE BF16 K%32==0 (K=864, 96, 1632) + M=1..31 HMX pad verification! */
+    fails += run_one_gemm_case(sess, "BF16_WANVAE_K864_M48",    Q4_QT_BF16,       Q4_LAYOUT_ROW_MAJOR,
+                               48u, 128u,   864u, 0u, 0u, 1);
+    fails += run_one_gemm_case(sess, "BF16_WANVAE_K864_M17_T",  Q4_QT_BF16,       Q4_LAYOUT_ROW_MAJOR,
+                               17u,  96u,   864u, 0u, 0u, 1);
+    fails += run_one_gemm_case(sess, "BF16_WANVAE_K96_M7",      Q4_QT_BF16,       Q4_LAYOUT_ROW_MAJOR,
+                                7u,  96u,    96u, 0u, 0u, 1);
+    fails += run_one_gemm_case(sess, "BF16_K1632_MULTI_KT_M31", Q4_QT_BF16,       Q4_LAYOUT_ROW_MAJOR,
+                               31u, 128u,  1632u, 0u, 0u, 1);
+    fails += run_one_gemm_case(sess, "W4_G64_M1_PAD_BAILING",   Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32,
+                                1u, 128u,   512u, 0u, 0u, 0);
+    fails += run_one_gemm_case(sess, "Q8_G64_M7_PAD_BAILING",   Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32,
+                                7u, 128u,   512u, 0u, 0u, 1);
+    fails += run_one_fp8_case(sess,  "FP8_E4M3_M17_PAD",        17u, 128u, 512u,  0u, 0u, 1.5f, 1);
+    fails += run_one_fp8_case(sess,  "FP8_E4M3_M31_PAD",        31u, 128u, 512u,  0u, 0u, 1.5f, 1);
     return fails;
 }
 
@@ -1039,13 +1094,13 @@ static int test_vtcm_tlb_stress(void) {
             overlaps += check_disjoint(ao, alen, 10);
         }
 
-        /* 5b. GEMM layouts (W8A16+SVD_R128 k_tile=2048 n_m=2 + uDMA, AND BF16/FP8 k_tile=1024 + uDMA) */
-        for (int is_bf = 0; is_bf < 2; is_bf++) {
+        /* 5b. GEMM layouts (W8A16+SVD_R128 k_tile=2048, BF16/FP8 k_tile=1024, AND WanVAE BF16 k_tile=864!) */
+        for (int is_bf = 0; is_bf < 3; is_bf++) {
             q4_img_gemm_vtcm_layout_t gl;
-            uint32_t kt  = is_bf ? 1024u : 2048u;
-            uint32_t svd = is_bf ? 0u : 128u;
-            size_t raw_b = is_bf ? (960u * 1024u) : (792u * 1024u);
-            if (q4_img_gemm_plan_vtcm_svd(&gl, base, budget_8m, kt, 2u, is_bf, raw_b, 1, svd)) {
+            uint32_t kt  = (is_bf == 0) ? 2048u : ((is_bf == 1) ? 1024u : 864u);
+            uint32_t svd = (is_bf == 0) ? 128u  : 0u;
+            size_t raw_b = (is_bf == 0) ? (792u * 1024u) : ((is_bf == 1) ? (960u * 1024u) : (442368u));
+            if (q4_img_gemm_plan_vtcm_svd(&gl, base, budget_8m, kt, 2u, (is_bf > 0) ? 1 : 0, raw_b, 1, svd)) {
                 tested_gemm++;
                 size_t go[20]; size_t glen[20]; int nsec = 0;
                 for (uint32_t i = 0u; i < gl.n_m_slots; i++) {
@@ -1083,12 +1138,164 @@ static int test_vtcm_tlb_stress(void) {
         }
     }
 
-    int ok = (tested_attn == 4096u && tested_gemm == 8192u &&
+    int ok = (tested_attn == 4096u && tested_gemm == 12288u &&
               crossings == 0 && overlaps == 0 && attn_over512k == 0);
     printf("[TLB#894] bases=4096 attn=%lu gemm=%lu crossings=%d overlaps=%d over512k=%d %s\n",
            (unsigned long)tested_attn, (unsigned long)tested_gemm,
            crossings, overlaps, attn_over512k, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
+}
+
+/* =========================================================================
+ * Test 6: Fused Ming-Image-0.2-Design S3-DiT Block (q4_img_s3_block_run)
+ *         (Sandwich RMSNorm + 4-chunk tanh AdaLN / context_refiner + FP8_E4M3
+ *          + 1/16 o_proj + 3D mRoPE + SageAttention v1 + kv_mask + chunking)
+ * ========================================================================= */
+
+static int run_one_s3_block_case(q4_img_session_t *sess, const char *label,
+                                 uint32_t n_tot, uint32_t n_valid_kv,
+                                 uint32_t H, uint32_t M_mlp,
+                                 int has_adaln, int use_sage, int use_bf16,
+                                 int mod_preact, int tight_scratch) {
+    const uint32_t n_heads = H / 128u;
+    float *x_ref   = (float *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+    float *x_hmx   = (float *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+    float *mod     = has_adaln ? (float *)memalign(128u, (size_t)4u * H * sizeof(float)) : NULL;
+    float *ctab    = (float *)memalign(128u, (size_t)n_tot * 64u * sizeof(float));
+    float *stab    = (float *)memalign(128u, (size_t)n_tot * 64u * sizeof(float));
+    float *an1     = (float *)memalign(128u, (size_t)H * sizeof(float));
+    float *an2     = (float *)memalign(128u, (size_t)H * sizeof(float));
+    float *fn1     = (float *)memalign(128u, (size_t)H * sizeof(float));
+    float *fn2     = (float *)memalign(128u, (size_t)H * sizeof(float));
+    float *qn      = (float *)memalign(128u, 128u * sizeof(float));
+    float *kn      = (float *)memalign(128u, 128u * sizeof(float));
+    uint8_t *kmask = (n_valid_kv < n_tot) ? (uint8_t *)memalign(128u, n_tot) : NULL;
+
+    for (size_t i = 0u; i < (size_t)n_tot * H; i++) x_ref[i] = x_hmx[i] = rng_f32(-1.5f, 1.5f);
+    if (mod) {
+        for (uint32_t i = 0u; i < 4u * H; i++) {
+            float v = rng_f32(-0.8f, 0.8f);
+            if (mod_preact) {
+                uint32_t chunk = i / H;
+                mod[i] = ((chunk & 1u) == 0u) ? (1.0f + v) : tanhf(v);
+            } else {
+                mod[i] = v;
+            }
+        }
+    }
+    for (size_t i = 0u; i < (size_t)n_tot * 64u; i++) {
+        float t = rng_f32(-2.5f, 2.5f), t2 = t * t, iv = 1.0f / (1.0f + t2);
+        ctab[i] = (1.0f - t2) * iv;
+        stab[i] = (2.0f * t)  * iv;
+    }
+    for (uint32_t i = 0u; i < H; i++) {
+        an1[i] = rng_f32(0.7f, 1.3f);
+        an2[i] = rng_f32(0.7f, 1.3f);
+        fn1[i] = rng_f32(0.7f, 1.3f);
+        fn2[i] = rng_f32(0.7f, 1.3f);
+    }
+    for (uint32_t i = 0u; i < 128u; i++) {
+        qn[i] = rng_f32(0.7f, 1.3f);
+        kn[i] = rng_f32(0.7f, 1.3f);
+    }
+    if (kmask) {
+        for (uint32_t i = 0u; i < n_tot; i++) kmask[i] = (i < n_valid_kv) ? 1u : 0u;
+    }
+
+    /* Pack 5 weights: w_qkv [3H,H], w_o [H,H], w1 [M_mlp,H], w3 [M_mlp,H], w2 [H,M_mlp] */
+    const uint32_t w_n[5] = { 3u * H, H, M_mlp, M_mlp, H };
+    const uint32_t w_k[5] = { H,      H, H,     H,     M_mlp };
+    uint8_t *w_buf[5]     = { NULL, NULL, NULL, NULL, NULL };
+    float   *w_bias_o     = (float *)memalign(128u, (size_t)H * sizeof(float));
+    for (uint32_t i = 0u; i < H; i++) w_bias_o[i] = rng_f32(-0.1f, 0.1f);
+
+    for (int wi = 0; wi < 5; wi++) {
+        size_t nel = (size_t)w_n[wi] * w_k[wi];
+        float *wf = (float *)memalign(128u, nel * sizeof(float));
+        float inv_s = 1.0f / sqrtf((float)w_k[wi]);
+        for (size_t i = 0u; i < nel; i++) wf[i] = rng_f32(-inv_s, inv_s);
+        if (use_bf16) {
+            w_buf[wi] = (uint8_t *)memalign(128u, nel * 2u);
+            uint16_t *wb = (uint16_t *)w_buf[wi];
+            for (size_t i = 0u; i < nel; i++) wb[i] = q4_f32_to_bf16_bits(wf[i]);
+        } else {
+            w_buf[wi] = pack_fp8_e4m3_weights(wf, w_n[wi], w_k[wi], 0u);
+        }
+        free(wf);
+    }
+
+    /* Scratch sizing: full 1-pass OR tight chunked arena (exercises qkv_chunk & ffn_chunk!) */
+    size_t scr_bytes = tight_scratch
+        ? ((size_t)(4u * H + 4u * n_tot * H + 16u * 3u * H + 2048u) * sizeof(float))
+        : ((size_t)(4u * H + 7u * n_tot * H + (size_t)n_tot * (H + 2u * M_mlp) + 2048u) * sizeof(float));
+    uint8_t *scratch = (uint8_t *)memalign(128u, scr_bytes);
+
+    q4_img_s3_block_params_t sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.mod_va        = (uint64_t)(uintptr_t)mod;
+    sp.cos_va        = (uint64_t)(uintptr_t)ctab;
+    sp.sin_va        = (uint64_t)(uintptr_t)stab;
+    sp.scratch_va    = (uint64_t)(uintptr_t)scratch;
+    sp.scratch_bytes = (uint64_t)scr_bytes;
+    sp.attn_norm1_va = (uint64_t)(uintptr_t)an1;
+    sp.attn_norm2_va = (uint64_t)(uintptr_t)an2;
+    sp.ffn_norm1_va  = (uint64_t)(uintptr_t)fn1;
+    sp.ffn_norm2_va  = (uint64_t)(uintptr_t)fn2;
+    sp.q_norm_va     = (uint64_t)(uintptr_t)qn;
+    sp.k_norm_va     = (uint64_t)(uintptr_t)kn;
+    sp.kv_mask_va    = (uint64_t)(uintptr_t)kmask;
+
+    q4_img_weight_ref_t *wrefs[5] = { &sp.w_qkv, &sp.w_o, &sp.w_w1, &sp.w_w3, &sp.w_w2 };
+    for (int wi = 0; wi < 5; wi++) {
+        wrefs[wi]->base_va64   = (uint64_t)(uintptr_t)w_buf[wi];
+        wrefs[wi]->bias_va64   = (wi == 1) ? (uint64_t)(uintptr_t)w_bias_o : 0ULL;
+        wrefs[wi]->n_rows      = w_n[wi];
+        wrefs[wi]->k_cols      = w_k[wi];
+        wrefs[wi]->qtype       = use_bf16 ? Q4_QT_BF16 : Q4_IMG_QT_FP8_E4M3;
+        wrefs[wi]->layout_mode = Q4_LAYOUT_ROW_MAJOR;
+        wrefs[wi]->flags       = (wi == 1) ? Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16 : 0u;
+    }
+    sp.n_tot       = n_tot;
+    sp.hidden_size = H;
+    sp.mlp_dim     = M_mlp;
+    sp.n_heads     = n_heads;
+    sp.head_dim    = 128u;
+    sp.has_adaln   = (uint32_t)has_adaln;
+    sp.attn_mode   = Q4_IMG_ATTN_FULL;
+    sp.norm_eps    = 1.0e-5f;
+
+    const uint32_t base_f = mod_preact ? Q4_IMG_S3_FLAG_MOD_PREACT : 0u;
+    sp.x_va  = (uint64_t)(uintptr_t)x_ref;
+    sp.flags = base_f | Q4_IMG_OP_FLAG_REF_C;
+    int rc_ref = q4_img_s3_block_run(sess, &sp);
+
+    sp.x_va  = (uint64_t)(uintptr_t)x_hmx;
+    sp.flags = base_f | (use_sage ? IMG_ATTN_FLAG_SAGE_INT8_QK : 0u);
+    g_sim_emu_cyc = 0ULL;
+    unsigned long long c0 = hexagon_sim_read_pcycles();
+    int rc_hmx = q4_img_s3_block_run(sess, &sp);
+    unsigned long long cyc_hmx = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+    double cosv = 0.0; float merr = 0.0f; int nans = 0;
+    compute_metrics(x_hmx, x_ref, (size_t)n_tot * H, &cosv, &merr, &nans);
+    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && cosv >= 0.997);
+    printf("[S3BK] %-26s T=%-3lu/%-3lu H=%-4lu adaln=%d sage=%d cos=%.7f max_err=%.2e HMX=%llu cyc %s\n",
+           label, (unsigned long)n_valid_kv, (unsigned long)n_tot, (unsigned long)H,
+           has_adaln, use_sage, cosv, merr, cyc_hmx, ok ? "PASS" : "FAIL");
+
+    for (int wi = 0; wi < 5; wi++) free(w_buf[wi]);
+    free(w_bias_o); free(scratch); free(kmask);
+    free(qn); free(kn); free(an1); free(an2); free(fn1); free(fn2);
+    free(ctab); free(stab); free(mod); free(x_ref); free(x_hmx);
+    return ok ? 0 : 1;
+}
+
+static int test_s3_block(q4_img_session_t *sess) {
+    int fails = 0;
+    fails += run_one_s3_block_case(sess, "MING_S3_MAIN_ADALN_SAGE", 48u, 42u, 256u, 512u, 1, 1, 0, 0, 0);
+    fails += run_one_s3_block_case(sess, "MING_S3_CTX_REF_CHUNKED", 37u, 37u, 256u, 512u, 0, 0, 0, 0, 1);
+    fails += run_one_s3_block_case(sess, "MING_S3_PREACT_BF16",     32u, 32u, 256u, 512u, 1, 0, 1, 1, 0);
+    return fails;
 }
 
 int main(void) {
@@ -1145,6 +1352,7 @@ int main(void) {
     fails += test_gemms(&sess);
     fails += test_flash_attn(&sess);
     fails += test_vtcm_tlb_stress();
+    fails += test_s3_block(&sess);
 
     free(sess.worker_scr);
     printf("=== RESULT: %s (fails=%d) ===\n", (fails == 0) ? "ALL_PASS" : "FAILED", fails);

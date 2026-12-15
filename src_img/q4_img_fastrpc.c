@@ -29,11 +29,20 @@
 #endif
 #endif
 
+typedef struct rpc_scratch_slot {
+    void    *host_ptr;
+    int32_t  fd;
+    uint64_t dsp_va;
+    size_t   cap_bytes;
+    bool     is_va40;
+} rpc_scratch_slot_t;
+
 struct q4_img_fastrpc {
-    q4_img_dsp_caps_t caps;
+    q4_img_dsp_caps_t  caps;
+    rpc_scratch_slot_t scratch[2];
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
-    remote_handle64   handle;
-    bool              handle_open;
+    remote_handle64    handle;
+    bool               handle_open;
 #endif
 };
 
@@ -52,6 +61,8 @@ static void configure_img_dsp_paths(const char *dsp_lib_dir) {
 q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t *out_caps) {
     q4_img_fastrpc_t *rpc = (q4_img_fastrpc_t *)calloc(1u, sizeof(*rpc));
     if (!rpc) return NULL;
+    rpc->scratch[0].fd = -1;
+    rpc->scratch[1].fd = -1;
     snprintf(rpc->caps.backend_name, sizeof(rpc->caps.backend_name), "cpu-ref");
 
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
@@ -106,6 +117,7 @@ q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t
 
 void q4_img_fastrpc_close(q4_img_fastrpc_t *rpc) {
     if (!rpc) return;
+    q4_img_fastrpc_release_scratch(rpc);
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
     if (rpc->handle_open) {
         (void)q4_img_dsp_close(rpc->handle);
@@ -222,6 +234,72 @@ void q4_img_fastrpc_free_buf(q4_img_fastrpc_t *rpc,
     free(host_ptr);
 }
 
+int q4_img_fastrpc_get_scratch(q4_img_fastrpc_t *rpc,
+                               int slot,
+                               size_t min_bytes,
+                               bool prefer_va40,
+                               void **out_host_ptr,
+                               uint64_t *out_dsp_va,
+                               bool *out_is_va40) {
+    if (out_host_ptr) *out_host_ptr = NULL;
+    if (out_dsp_va)   *out_dsp_va   = 0ULL;
+    if (out_is_va40)  *out_is_va40  = false;
+    if (!rpc || (slot != 0 && slot != 1) || min_bytes == 0u || !out_host_ptr) {
+        return Q4_IMG_ERR_ARG;
+    }
+
+    const size_t aligned = (min_bytes + 4095u) & ~((size_t)4095u);
+    rpc_scratch_slot_t *s = &rpc->scratch[slot];
+    /* Reuse existing mapped DMA-BUF when capacity and VA class match */
+    if (s->host_ptr && s->cap_bytes >= aligned && (!s->is_va40 || prefer_va40)) {
+        *out_host_ptr = s->host_ptr;
+        if (out_dsp_va)  *out_dsp_va  = s->dsp_va;
+        if (out_is_va40) *out_is_va40 = s->is_va40;
+        return Q4_IMG_OK;
+    }
+
+    if (s->host_ptr) {
+        q4_img_fastrpc_free_buf(rpc, s->host_ptr, s->fd, s->cap_bytes, s->is_va40);
+        s->host_ptr  = NULL;
+        s->fd        = -1;
+        s->dsp_va    = 0ULL;
+        s->cap_bytes = 0u;
+        s->is_va40   = false;
+    }
+
+    void *hp = NULL;
+    int32_t fd = -1;
+    uint64_t va = 0ULL;
+    bool is40 = false;
+    int rc = q4_img_fastrpc_alloc_buf(rpc, aligned, prefer_va40, &hp, &fd, &va, &is40);
+    if (rc != Q4_IMG_OK || !hp) return (rc != Q4_IMG_OK) ? rc : Q4_IMG_ERR_OOM;
+
+    s->host_ptr  = hp;
+    s->fd        = fd;
+    s->dsp_va    = va;
+    s->cap_bytes = aligned;
+    s->is_va40   = is40;
+    *out_host_ptr = hp;
+    if (out_dsp_va)  *out_dsp_va  = va;
+    if (out_is_va40) *out_is_va40 = is40;
+    return Q4_IMG_OK;
+}
+
+void q4_img_fastrpc_release_scratch(q4_img_fastrpc_t *rpc) {
+    if (!rpc) return;
+    for (int i = 0; i < 2; i++) {
+        rpc_scratch_slot_t *s = &rpc->scratch[i];
+        if (s->host_ptr) {
+            q4_img_fastrpc_free_buf(rpc, s->host_ptr, s->fd, s->cap_bytes, s->is_va40);
+            s->host_ptr  = NULL;
+            s->fd        = -1;
+            s->dsp_va    = 0ULL;
+            s->cap_bytes = 0u;
+            s->is_va40   = false;
+        }
+    }
+}
+
 #define DEFINE_IMG_RPC_DISPATCH(fn_name, param_type, dsp_sym)                          \
 int fn_name(q4_img_fastrpc_t *rpc, const param_type *p, uint64_t *out_pcycles) {       \
     if (out_pcycles) *out_pcycles = 0ULL;                                              \
@@ -292,6 +370,14 @@ int q4_img_fastrpc_te_layer(q4_img_fastrpc_t *rpc, const q4_img_te_layer_params_
     AEEResult r = q4_img_dsp_te_layer(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
     return dispatch_dsp_rc(r, st, pc, out_pcycles);
 }
+
+int q4_img_fastrpc_s3_block(q4_img_fastrpc_t *rpc, const q4_img_s3_block_params_t *p, uint64_t *out_pcycles) {
+    if (out_pcycles) *out_pcycles = 0ULL;
+    if (!rpc || !p || !rpc->handle_open) return Q4_IMG_ERR_DSP;
+    int32 st = -1; uint64 pc = 0ULL;
+    AEEResult r = q4_img_dsp_s3_block(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
+    return dispatch_dsp_rc(r, st, pc, out_pcycles);
+}
 #else
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_gemm,         q4_img_gemm_params_t,         Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_attn,         q4_img_attn_params_t,         Q4_IMG_ERR_DSP)
@@ -300,4 +386,5 @@ DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_adaln,        q4_img_adaln_params_t,     
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_double_block, q4_img_double_block_params_t, Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_single_block, q4_img_single_block_params_t, Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_te_layer,     q4_img_te_layer_params_t,     Q4_IMG_ERR_DSP)
+DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_s3_block,     q4_img_s3_block_params_t,     Q4_IMG_ERR_DSP)
 #endif

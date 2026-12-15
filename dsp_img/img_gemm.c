@@ -88,7 +88,8 @@ int q4_img_gemm_plan_vtcm_svd(q4_img_gemm_vtcm_layout_t *L,
                               uint32_t k_tile, uint32_t n_m_slots,
                               int is_bf16_hf, size_t raw_slot_bytes, int want_udma,
                               uint32_t svd_rank) {
-    if (!L || k_tile == 0u || (k_tile & 63u) != 0u ||
+    const uint32_t kt_align_mask = is_bf16_hf ? 31u : 63u;
+    if (!L || k_tile == 0u || (k_tile & kt_align_mask) != 0u ||
         n_m_slots == 0u || n_m_slots > 2u) {
         if (L) memset(L, 0, sizeof(*L));
         return 0;
@@ -111,8 +112,11 @@ int q4_img_gemm_plan_vtcm_svd(q4_img_gemm_vtcm_layout_t *L,
     t.n_m_slots = n_m_slots;
     t.k_tile    = k_tile;
     if (is_bf16_hf) {
-        t.act_slot_bytes  = (size_t)k_tile * 64u;
-        t.wgt_slot_bytes  = (size_t)k_tile * 128u;
+        /* Pad odd-32 k_tile (e.g. WanVAE K=864, 96) to mult-64 for 2-croton packers;
+         * HMX still executes exact k_tile (multiple of 32) without reading pad croton! */
+        const uint32_t kt_pad64 = (k_tile + 63u) & ~63u;
+        t.act_slot_bytes  = (size_t)kt_pad64 * 64u;
+        t.wgt_slot_bytes  = (size_t)kt_pad64 * 128u;
         t.out_slot_bytes  = (size_t)n_m_slots * 4096u;
         t.bias_slot_bytes = 2048u;
     } else {
@@ -145,8 +149,9 @@ int q4_img_gemm_plan_vtcm_svd(q4_img_gemm_vtcm_layout_t *L,
     }
 
     if (svd_rank > 0u) {
+        const uint32_t r_pad64 = (svd_rank + 63u) & ~63u;
         t.has_svd       = 1;
-        t.svd_z_bytes   = (size_t)svd_rank * 64u;     /* 32 x r FP16 crotons (<= 8 KiB) */
+        t.svd_z_bytes   = (size_t)r_pad64 * 64u;      /* 32 x r_pad64 FP16 crotons (<= 8 KiB) */
         t.svd_a_bytes   = (size_t)svd_rank * 128u;    /* 64 x r FP16 crotons (<= 16 KiB) */
         t.svd_out_bytes = (size_t)n_m_slots * 4096u;  /* n_m x 32 x 64 FP16 (<= 8 KiB) */
         for (uint32_t i = 0u; i < n_m_slots; i++) {
@@ -1217,24 +1222,23 @@ typedef struct {
 
 static void img_bf16_act_worker(void *arg, uint32_t wid, uint32_t nw) {
     const img_bf16_act_job_t *j = (const img_bf16_act_job_t *)arg;
+    const uint32_t kt_pad64 = (j->k_tile + 63u) & ~63u;
     float *l1_row = (float *)q4_img_session_worker_scr(j->sess, wid);
-    int zero_ready = 0;
     for (uint32_t r = wid; r < 32u; r += nw) {
-        uint16_t *dst = j->tmp_a_rm + (size_t)r * j->k_tile;
+        uint16_t *dst = j->tmp_a_rm + (size_t)r * kt_pad64;
         if (r < j->mb) {
             const float *src = j->X + (size_t)(j->m0 + r) * j->k_cols + j->k0;
-            if (((uintptr_t)src & 127u) != 0u) {
+            if (j->k_tile != kt_pad64 || (((uintptr_t)src) & 127u) != 0u) {
                 memcpy(l1_row, src, (size_t)j->k_tile * sizeof(float));
+                if (kt_pad64 > j->k_tile) {
+                    memset(l1_row + j->k_tile, 0,
+                           (size_t)(kt_pad64 - j->k_tile) * sizeof(float));
+                }
                 src = l1_row;
-                zero_ready = 0;
             }
-            j->sx_out[r] = q4_hvx_f32_row_to_f16_scaled_v81(src, dst, j->k_tile);
+            j->sx_out[r] = q4_hvx_f32_row_to_f16_scaled_v81(src, dst, kt_pad64);
         } else {
-            if (!zero_ready) {
-                memset(l1_row, 0, (size_t)j->k_tile * sizeof(float));
-                zero_ready = 1;
-            }
-            (void)q4_hvx_f32_row_to_f16_scaled_v81(l1_row, dst, j->k_tile);
+            memset(dst, 0, (size_t)kt_pad64 * sizeof(uint16_t));
             j->sx_out[r] = 0.0f;
         }
     }
@@ -1339,8 +1343,7 @@ static int img_svd_compute_z_hmx(q4_img_session_t *sess,
     }
 
     /* Scale Z_f32[mi][32][r] -> FP16 -> resident VTCM svd_z_crot[mi] (<= 8 KiB each!) */
-    uint16_t *z_f16_pad = (uint16_t *)scr0;           /* 32 * 128 * 2 = 8 KiB */
-    uint16_t *z_f16_cmp = (uint16_t *)(scr0 + 8192u); /* 32 * 32 * 2  = 2 KiB for r==32 */
+    uint16_t *z_f16_pad = (uint16_t *)scr0; /* 32 * 128 * 2 = 8 KiB */
     for (uint32_t mi = 0u; mi < n_m; mi++) {
         float *sz_m = sz_all + (size_t)mi * 32u;
         for (uint32_t row = 0u; row < 32u; row++) {
@@ -1354,15 +1357,8 @@ static int img_svd_compute_z_hmx(q4_img_session_t *sess,
                 sz_m[row] = 0.0f;
             }
         }
-        const uint16_t *z_pack_src = z_f16_pad;
-        if (r == 32u) {
-            for (uint32_t row = 0u; row < 32u; row++) {
-                memcpy(z_f16_cmp + (size_t)row * 32u,
-                       z_f16_pad + (size_t)row * 64u, 32u * sizeof(uint16_t));
-            }
-            z_pack_src = z_f16_cmp;
-        }
-        q4_hmx_pack_row_32xK_hf_v81(z_pack_src, vtcm_base + vlay->off_svd_z[mi], r);
+        /* Pack r_pad64 (mult-64) crotons; when r==32 croton 0 holds exact 32x32 Z! */
+        q4_hmx_pack_row_32xK_hf_v81(z_f16_pad, vtcm_base + vlay->off_svd_z[mi], r_pad64);
     }
     return Q4_OK;
 }
@@ -1636,6 +1632,7 @@ struct __attribute__((aligned(64))) img_bf16_pipe_s {
     uint32_t          k_cols;
     uint32_t          k0;
     uint32_t          k_tile;
+    uint32_t          k_tile_pad64;
     uint32_t          n_blk64;
     uint32_t          chunk_b;
     uint32_t          n_chunks;
@@ -1667,9 +1664,10 @@ static inline void img_bf16_prep_rows(const img_bf16_pipe_t *p, const uint8_t *v
                                       uint32_t bi, uint32_t b_global, uint32_t sc_slot,
                                       uint32_t wid, uint32_t nw) {
     float *sw = p->sw_rows[sc_slot];
-    const uint32_t K  = p->k_cols;
-    const uint32_t k0 = p->k0;
-    const uint32_t kt = p->k_tile;
+    const uint32_t K        = p->k_cols;
+    const uint32_t k0       = p->k0;
+    const uint32_t kt       = p->k_tile;
+    const uint32_t kt_pad64 = p->k_tile_pad64;
     if (p->is_fp8) {
         const uint8_t *blk_base = vcur + (size_t)bi * p->blk64_bytes;
         const uint32_t n_base   = b_global << 6;
@@ -1677,7 +1675,7 @@ static inline void img_bf16_prep_rows(const img_bf16_pipe_t *p, const uint8_t *v
         const uint32_t g_idx    = k0 >> 6;
         for (uint32_t n = wid; n < 64u; n += nw) {
             const uint8_t *w_row = blk_base + (size_t)n * K + k0;
-            uint16_t *dst_f16    = p->tmp_w_f16 + (size_t)n * kt;
+            uint16_t *dst_f16    = p->tmp_w_f16 + (size_t)n * kt_pad64;
             /* Exact bit-level E4M3FN -> FP16 * (1/256), folded as * 256.0f in FP32 epilogue */
             q4_hvx_fp8_e4m3_to_f16_div256_v81(w_row, dst_f16, kt);
             const uint32_t ng = n_base + n;
@@ -1688,25 +1686,57 @@ static inline void img_bf16_prep_rows(const img_bf16_pipe_t *p, const uint8_t *v
         }
         return;
     }
-    const uint16_t *blk_base = (const uint16_t *)(vcur + (size_t)bi * p->blk64_bytes);
+    const uint8_t *blk_u8 = vcur + (size_t)bi * p->blk64_bytes;
+    uint8_t *scr     = q4_img_session_worker_scr(p->sess, wid);
+    uint8_t *stage_a = scr;          /* <= 2176 B (128B aligned DDR staging) */
+    uint8_t *stage_b = scr + 4096u;  /* <= 2048 B (128B aligned DDR row) */
+    const int blk_aligned128 = (p->use_udma || (((uintptr_t)blk_u8) & 127u) == 0u) ? 1 : 0;
     for (uint32_t n = wid; n < 64u; n += nw) {
-        const uint16_t *w_row = blk_base + (size_t)n * K + k0;
-        uint16_t *dst_f16 = p->tmp_w_f16 + (size_t)n * kt;
-        sw[n] = q4_hvx_bf16_row_to_f16_scaled_v81(w_row, dst_f16, kt) * p->inv_sh;
+        const size_t row_off  = ((size_t)n * (size_t)K + (size_t)k0) * 2u;
+        const uint16_t *w_row = (const uint16_t *)(blk_u8 + row_off);
+        uint16_t *dst_f16     = p->tmp_w_f16 + (size_t)n * kt_pad64;
+        if (kt == kt_pad64 && (((uintptr_t)w_row) & 127u) == 0u) {
+            sw[n] = q4_hvx_bf16_row_to_f16_scaled_v81(w_row, dst_f16, kt) * p->inv_sh;
+        } else {
+            /* Zero-scalar-VTCM staging for K%64==32 (e.g. WanVAE K=864, 96) & 64B-aligned rows */
+            uint8_t *src_ddr;
+            if (blk_aligned128) {
+                const size_t al_off   = row_off & ~(size_t)127u;
+                const size_t lead_b   = row_off - al_off;
+                const size_t end_off  = row_off + (size_t)kt * 2u;
+                const size_t al_end   = (end_off + 127u) & ~(size_t)127u;
+                const uint32_t n_vecs = (uint32_t)((al_end - al_off) >> 7);
+                q4_hvx_copy_vecs_v81(stage_a, blk_u8 + al_off, n_vecs);
+                if (lead_b != 0u) {
+                    memcpy(stage_b, stage_a + lead_b, (size_t)kt * 2u);
+                    src_ddr = stage_b;
+                } else {
+                    src_ddr = stage_a;
+                }
+            } else {
+                memcpy(stage_b, w_row, (size_t)kt * 2u);
+                src_ddr = stage_b;
+            }
+            if (kt_pad64 > kt) {
+                memset(src_ddr + (size_t)kt * 2u, 0, (size_t)(kt_pad64 - kt) * 2u);
+            }
+            sw[n] = q4_hvx_bf16_row_to_f16_scaled_v81((const uint16_t *)src_ddr, dst_f16, kt_pad64)
+                    * p->inv_sh;
+        }
     }
 }
 
 static inline void img_bf16_pack_crots(const img_bf16_pipe_t *p, uint32_t hslot,
                                        uint32_t wid, uint32_t nw) {
-    const uint32_t kt           = p->k_tile;
-    const uint32_t n_k64        = kt >> 6;
+    const uint32_t kt_pad64     = p->k_tile_pad64;
+    const uint32_t n_k64        = kt_pad64 >> 6;
     const uint32_t n_tasks      = n_k64 * 2u;
-    const uint32_t row_stride_b = kt * 2u;
+    const uint32_t row_stride_b = kt_pad64 * 2u;
     void *kt_tmp = (void *)q4_img_session_worker_scr(p->sess, wid);
     for (uint32_t task = wid; task < n_tasks; task += nw) {
         const uint32_t half   = task & 1u;
         const uint32_t kc_idx = task >> 1;
-        const uint16_t *src32 = p->tmp_w_f16 + (size_t)half * 32u * kt + (size_t)kc_idx * 64u;
+        const uint16_t *src32 = p->tmp_w_f16 + (size_t)half * 32u * kt_pad64 + (size_t)kc_idx * 64u;
         uint8_t *dst_c0 = p->wgt_crot[hslot] + (size_t)half * p->wgt_half_bytes
                           + (size_t)(kc_idx * 2u) * 2048u;
         q4_hvx_pack_kt_32x64_crot_v81(src32, row_stride_b, dst_c0, dst_c0 + 2048u, kt_tmp);
@@ -1852,9 +1882,10 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
     const uint32_t N       = w->n_rows;
     const uint32_t n_blk64 = N >> 6;
     if (n_blk64 == 0u) return Q4_OK;
-    if ((K & 63u) != 0u) return Q4_ERR_INVALID_ARG;
 
     const int      is_fp8      = (w->qtype == Q4_IMG_QT_FP8_E4M3) ? 1 : 0;
+    const uint32_t kt_mask     = is_fp8 ? 63u : 31u;
+    if ((K & kt_mask) != 0u) return Q4_ERR_INVALID_ARG;
     const uint32_t fp8_sg      = is_fp8 ? w->scale_group : 0u;
     if (is_fp8 && fp8_sg != 0u && fp8_sg != 64u) return Q4_ERR_INVALID_ARG;
 
@@ -1882,11 +1913,14 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
 
     q4_img_gemm_vtcm_layout_t vlay;
     memset(&vlay, 0, sizeof(vlay));
-    const uint32_t kt_cands_def[5] = { 1024u, 512u, 256u, 128u, 64u };
-    const uint32_t kt_cands_g64[1] = { 64u };
-    const uint32_t *kt_cands       = (is_fp8 && fp8_sg == 64u) ? kt_cands_g64 : kt_cands_def;
-    const int       n_kt_cands     = (is_fp8 && fp8_sg == 64u) ? 1 : 5;
-    const uint32_t nm_cands[2]     = { (M > 32u) ? 2u : 1u, 1u };
+    const uint32_t kt_cands_bf16[6] = { 1024u, 512u, 256u, 128u, 64u, 32u };
+    const uint32_t kt_cands_fp8[5]  = { 1024u, 512u, 256u, 128u, 64u };
+    const uint32_t kt_cands_g64[1]  = { 64u };
+    const uint32_t *kt_cands        = (is_fp8 && fp8_sg == 64u) ? kt_cands_g64
+                                    : (is_fp8 ? kt_cands_fp8 : kt_cands_bf16);
+    const int       n_kt_cands      = (is_fp8 && fp8_sg == 64u) ? 1
+                                    : (is_fp8 ? 5 : 6);
+    const uint32_t nm_cands[2]      = { (M > 32u) ? 2u : 1u, 1u };
     int planned = 0;
     for (int nm_i = 0; nm_i < 2 && !planned; nm_i++) {
         uint32_t nm = nm_cands[nm_i];
@@ -1894,7 +1928,7 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
         for (int ki = 0; ki < n_kt_cands && !planned; ki++) {
             uint32_t kt = kt_cands[ki];
             if (kt > K) kt = K;
-            if ((kt & 63u) != 0u) continue;
+            if ((kt & kt_mask) != 0u) continue;
             size_t raw_slot = 0u;
             if (want_udma) {
                 uint32_t max_b = (n_blk64 < 4u) ? n_blk64 : 4u;
@@ -1918,13 +1952,14 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
     uint32_t *bias_id_vtcm = (uint32_t *)(vtcm->overlay_base + vlay.off_bias[0]);
     q4_hvx_copy_vecs_v81(bias_id_vtcm, bias_id_ddr, 2u);
 
-    const uint32_t kt_max  = vlay.k_tile;
-    const uint32_t nm_max  = vlay.n_m_slots;
-    const uint32_t chunk_b = vlay.use_udma ? (uint32_t)(vlay.vbuf_slot_bytes / blk64_bytes) : n_blk64;
+    const uint32_t kt_max       = vlay.k_tile;
+    const uint32_t kt_max_pad64 = (kt_max + 63u) & ~63u;
+    const uint32_t nm_max       = vlay.n_m_slots;
+    const uint32_t chunk_b      = vlay.use_udma ? (uint32_t)(vlay.vbuf_slot_bytes / blk64_bytes) : n_blk64;
     if (vlay.use_udma && chunk_b == 0u) { free(fp8_sc_alloc); return Q4_ERR_OOM_VTCM; }
 
-    uint16_t *tmp_a_rm  = (uint16_t *)img_alloc_aligned(128u, (size_t)32u * kt_max * 2u);
-    uint16_t *tmp_w_f16 = (uint16_t *)img_alloc_aligned(128u, (size_t)64u * kt_max * 2u);
+    uint16_t *tmp_a_rm  = (uint16_t *)img_alloc_aligned(128u, (size_t)32u * kt_max_pad64 * 2u);
+    uint16_t *tmp_w_f16 = (uint16_t *)img_alloc_aligned(128u, (size_t)64u * kt_max_pad64 * 2u);
     uint16_t *tmp_o_all = (uint16_t *)img_alloc_aligned(128u, (size_t)nm_max * 32u * 64u * 2u);
     float    *sx_all    = (float    *)img_alloc_aligned(128u, (size_t)nm_max * 32u * sizeof(float));
     float    *sw_all    = (float    *)img_alloc_aligned(128u, (size_t)3u * 64u * sizeof(float));
@@ -1945,7 +1980,8 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
         mb[1] = (n_m > 1u) ? ((rem_m - 32u >= 32u) ? 32u : (rem_m - 32u)) : 0u;
 
         for (uint32_t k0 = 0u; k0 < K && rc == Q4_OK; k0 += kt_max) {
-            uint32_t kt = (k0 + kt_max <= K) ? kt_max : (K - k0);
+            uint32_t kt       = (k0 + kt_max <= K) ? kt_max : (K - k0);
+            uint32_t kt_pad64 = (kt + 63u) & ~63u;
 
             for (uint32_t mi = 0u; mi < n_m; mi++) {
                 img_bf16_act_job_t aj;
@@ -1963,7 +1999,7 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
                 img_pack_row_job_t pj;
                 pj.tmp_a_rm = tmp_a_rm;
                 pj.act_crot = vtcm->overlay_base + vlay.off_act[mi];
-                pj.k_tile   = kt;
+                pj.k_tile   = kt_pad64;
                 q4_img_pool_dispatch(sess, img_pack_row_worker, &pj);
             }
 
@@ -1995,11 +2031,12 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
             pipe->sw_rows[2]     = sw_all + 128u;
             pipe->Y_mbase        = Y + (size_t)m_base * y_stride;
             pipe->blk64_bytes    = blk64_bytes;
-            pipe->wgt_half_bytes = (size_t)32u * kt * 2u;
+            pipe->wgt_half_bytes = (size_t)32u * kt_pad64 * 2u;
             pipe->y_stride       = y_stride;
             pipe->k_cols         = K;
             pipe->k0             = k0;
             pipe->k_tile         = kt;
+            pipe->k_tile_pad64   = kt_pad64;
             pipe->n_blk64        = n_blk64;
             pipe->chunk_b        = chunk_b;
             pipe->n_chunks       = (n_blk64 + chunk_b - 1u) / chunk_b;
@@ -2059,7 +2096,23 @@ int q4_img_gemm_run(q4_img_session_t *sess, const q4_img_gemm_params_t *p) {
     const int use_ref    = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
     const int accum      = (p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) ? 1 : 0;
     const int prescale16 = ((p->w.flags & Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16) != 0u) ? 1 : 0;
+    const int use_fwht   = ((p->w.flags & Q4_IMG_TFLAG_FWHT64) != 0u) ? 1 : 0;
     const float epi_mul  = prescale16 ? 16.0f : 1.0f;
+
+    /* Guard cDSP Unsigned PD heap: when prescale16 or FWHT allocates a transformed X copy
+     * larger than 4 MiB (e.g. 1024^2 M=4352, K=3840 -> 66.8 MiB), slice M into 256-row chunks. */
+    if ((prescale16 || use_fwht) && M > 256u && (size_t)M * (size_t)K > 1048576u) {
+        q4_img_gemm_params_t sub = *p;
+        for (uint32_t m0 = 0u; m0 < M; m0 += 256u) {
+            uint32_t mc = (m0 + 256u <= M) ? 256u : (M - m0);
+            sub.x_va     = p->x_va + (uint64_t)((size_t)m0 * K * sizeof(float));
+            sub.y_va     = p->y_va + (uint64_t)((size_t)m0 * y_stride * sizeof(float));
+            sub.m_tokens = mc;
+            int src_rc = q4_img_gemm_run(sess, &sub);
+            if (src_rc != Q4_OK) return src_rc;
+        }
+        return Q4_OK;
+    }
 
     /* Validate optional fused SVDQuant low-rank companion branch */
     const int has_svd = ((p->w.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) != 0u &&
@@ -2137,9 +2190,9 @@ int q4_img_gemm_run(q4_img_session_t *sess, const q4_img_gemm_params_t *p) {
                 rows_done = 0u;
                 svd_done  = 0u;
             }
-        } else if ((p->w.qtype == Q4_QT_BF16 || p->w.qtype == Q4_IMG_QT_FP8_E4M3) &&
-                   p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
-                   (K & 63u) == 0u) {
+        } else if (p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
+                   ((p->w.qtype == Q4_QT_BF16 && (K & 31u) == 0u) ||
+                    (p->w.qtype == Q4_IMG_QT_FP8_E4M3 && (K & 63u) == 0u))) {
             rc = img_gemm_bf16_hmx(sess, &p->w, X, Y, M, y_stride, accum, epi_mul);
             if (rc == Q4_OK) {
                 rows_done = n_hmx;

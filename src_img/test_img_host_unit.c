@@ -673,6 +673,245 @@ static void test_e2e_pipeline_and_cancellation(void) {
     unlink(p_dit); unlink(p_te); unlink(p_vae); unlink(p_out); unlink(p_edit);
 }
 
+static uint16_t test_f32_to_fp16(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t frac = (u >> 13) & 0x03FFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | frac);
+}
+
+static void test_v150_ming_math_tokenizer_and_guards(void) {
+    printf("[test] 6. v1.5.0 Ming math (FP8/Q8/W4 GEMM, Partial-64 RoPE, masked GQA, lex256, BPE)...\n");
+
+    /* 6a. Exact FP8_E4M3FN LUT checks (normals, subnormal, max 448, NaN->0) */
+    CHECK(q4_img_fp8_e4m3_to_f32(0x00u) == 0.0f &&
+          q4_img_fp8_e4m3_to_f32(0x38u) == 1.0f &&
+          q4_img_fp8_e4m3_to_f32(0xB8u) == -1.0f &&
+          q4_img_fp8_e4m3_to_f32(0x40u) == 2.0f &&
+          q4_img_fp8_e4m3_to_f32(0x7Eu) == 448.0f &&
+          q4_img_fp8_e4m3_to_f32(0x7Fu) == 0.0f &&
+          q4_img_fp8_e4m3_to_f32(0xFFu) == 0.0f &&
+          fabsf(q4_img_fp8_e4m3_to_f32(0x01u) - ldexpf(1.0f, -9)) < 1e-9f,
+          "FP8_E4M3FN LUT matches IEEE E4M3FN values and sanitizes NaN to 0");
+
+    /* 6b. Quantized linear GEMM parity: FP8_E4M3 (per-row & G64), HVX_Q8_G64, HVX_W4_G64 */
+    {
+        const uint32_t M = 5u, N = 32u, K = 256u;
+        float *X = (float *)malloc((size_t)M * K * sizeof(float));
+        float *Y = (float *)calloc((size_t)M * N, sizeof(float));
+        float *R = (float *)calloc((size_t)M * N, sizeof(float));
+        float *bias = (float *)malloc((size_t)N * sizeof(float));
+        for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = sinf((float)i * 0.13f) * 0.5f;
+        for (uint32_t n = 0u; n < N; n++) bias[n] = (float)n * 0.01f - 0.15f;
+
+        /* FP8_E4M3 G64 */
+        const size_t fp8_qbytes = (size_t)N * K;
+        const size_t fp8_soff   = (fp8_qbytes + 127u) & ~(size_t)127u;
+        const uint32_t ng       = K / 64u;
+        uint8_t *w_fp8 = (uint8_t *)calloc(fp8_soff + (size_t)N * ng * sizeof(float), 1u);
+        for (size_t i = 0u; i < fp8_qbytes; i++) w_fp8[i] = (uint8_t)(((i * 37u) % 0x7Eu));
+        for (uint32_t r = 0u; r < N; r++) {
+            for (uint32_t g = 0u; g < ng; g++) {
+                float s = 0.05f + 0.01f * (float)((r + g) & 7u);
+                memcpy(w_fp8 + fp8_soff + ((size_t)r * ng + g) * 4u, &s, 4u);
+            }
+        }
+        q4_img_tensor_desc_t td;
+        memset(&td, 0, sizeof(td));
+        td.qtype = (uint16_t)Q4_IMG_QT_FP8_E4M3;
+        td.dims[0] = N; td.dims[1] = K;
+        td.plane_off[1] = (uint32_t)fp8_soff;
+        td.plane_off[2] = 64u;
+
+        int rc_fp8 = q4_img_linear_q(NULL, &td, w_fp8, 0ULL, false, bias, X, Y, M, N, false, NULL);
+        float max_e_fp8 = 0.0f;
+        float row_buf[256];
+        for (uint32_t n = 0u; n < N; n++) {
+            q4_img_dequant_weight_row(&td, w_fp8, n, row_buf);
+            for (uint32_t m = 0u; m < M; m++) {
+                double acc = bias[n];
+                for (uint32_t k = 0u; k < K; k++) acc += (double)X[(size_t)m * K + k] * (double)row_buf[k];
+                float d = fabsf(Y[(size_t)m * N + n] - (float)acc);
+                if (d > max_e_fp8) max_e_fp8 = d;
+            }
+        }
+        CHECK(rc_fp8 == Q4_IMG_OK && max_e_fp8 <= 1e-4f,
+              "FP8_E4M3 G64 multi-threaded q4_img_linear_q matches FP64 reference <= 1e-4");
+        free(w_fp8);
+
+        /* HVX_W4_G64 tile-32 4-group nibble interleave */
+        const size_t w4_bytes = (size_t)(N / 32u) * 17u * K;
+        uint8_t *w_w4 = (uint8_t *)calloc(w4_bytes, 1u);
+        for (size_t i = 0u; i < (size_t)16u * K; i++) w_w4[i] = (uint8_t)((i * 53u + 17u) & 0xFFu);
+        uint16_t *sc4 = (uint16_t *)(w_w4 + (size_t)16u * K);
+        for (uint32_t i = 0u; i < N * ng; i++) sc4[i] = test_f32_to_fp16(0.02f + 0.005f * (float)(i & 7u));
+        memset(&td, 0, sizeof(td));
+        td.qtype = (uint16_t)Q4_QT_HVX_W4_G64;
+        td.dims[0] = N; td.dims[1] = K;
+        int rc_w4 = q4_img_linear_q(NULL, &td, w_w4, 0ULL, false, NULL, X, Y, M, N, false, NULL);
+        float max_e_w4 = 0.0f;
+        for (uint32_t n = 0u; n < N; n++) {
+            q4_img_dequant_weight_row(&td, w_w4, n, row_buf);
+            for (uint32_t m = 0u; m < M; m++) {
+                double acc = 0.0;
+                for (uint32_t k = 0u; k < K; k++) acc += (double)X[(size_t)m * K + k] * (double)row_buf[k];
+                float d = fabsf(Y[(size_t)m * N + n] - (float)acc);
+                if (d > max_e_w4) max_e_w4 = d;
+            }
+        }
+        CHECK(rc_w4 == Q4_IMG_OK && max_e_w4 <= 1e-4f,
+              "HVX_W4_G64 tile-32 q4_img_linear_q matches FP64 reference <= 1e-4");
+        free(w_w4);
+
+        /* HVX_Q8_G64 tile-32 */
+        const size_t q8_bytes = (size_t)(N / 32u) * 33u * K;
+        uint8_t *w_q8 = (uint8_t *)calloc(q8_bytes, 1u);
+        for (size_t i = 0u; i < (size_t)32u * K; i++) w_q8[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+        uint16_t *sc8 = (uint16_t *)(w_q8 + (size_t)32u * K);
+        for (uint32_t i = 0u; i < N * ng; i++) sc8[i] = test_f32_to_fp16(0.01f + 0.002f * (float)(i & 7u));
+        memset(&td, 0, sizeof(td));
+        td.qtype = (uint16_t)Q4_QT_HVX_Q8_G64;
+        td.dims[0] = N; td.dims[1] = K;
+        int rc_q8 = q4_img_linear_q(NULL, &td, w_q8, 0ULL, false, bias, X, Y, M, N, false, NULL);
+        float max_e_q8 = 0.0f;
+        for (uint32_t n = 0u; n < N; n++) {
+            q4_img_dequant_weight_row(&td, w_q8, n, row_buf);
+            for (uint32_t m = 0u; m < M; m++) {
+                double acc = bias[n];
+                for (uint32_t k = 0u; k < K; k++) acc += (double)X[(size_t)m * K + k] * (double)row_buf[k];
+                float d = fabsf(Y[(size_t)m * N + n] - (float)acc);
+                if (d > max_e_q8) max_e_q8 = d;
+            }
+        }
+        CHECK(rc_q8 == Q4_IMG_OK && max_e_q8 <= 1e-4f,
+              "HVX_Q8_G64 tile-32 q4_img_linear_q matches FP64 reference <= 1e-4");
+        free(w_q8); free(X); free(Y); free(R); free(bias);
+    }
+
+    /* 6c. Partial-64 NeoX RoPE: [0..63] rotated, [64..127] bit-identical identity */
+    {
+        const uint32_t T = 4u, H = 2u, D = 128u;
+        float *x0 = (float *)malloc((size_t)T * H * D * sizeof(float));
+        float *x1 = (float *)malloc((size_t)T * H * D * sizeof(float));
+        for (size_t i = 0u; i < (size_t)T * H * D; i++) x0[i] = cosf((float)i * 0.17f);
+        memcpy(x1, x0, (size_t)T * H * D * sizeof(float));
+
+        q4_img_apply_rope_neox_partial(x1, T, H, D, 64u, 600000.0f);
+        bool pass_id = true;
+        float max_rot_e = 0.0f;
+        for (uint32_t t = 0u; t < T; t++) {
+            for (uint32_t h = 0u; h < H; h++) {
+                const float *s = x0 + ((size_t)t * H + h) * D;
+                const float *g = x1 + ((size_t)t * H + h) * D;
+                for (uint32_t i = 64u; i < 128u; i++) {
+                    if (s[i] != g[i]) pass_id = false;
+                }
+                for (uint32_t i = 0u; i < 32u; i++) {
+                    double inv_f = 1.0 / pow(600000.0, (double)(2u * i) / 64.0);
+                    double ang = (double)t * inv_f;
+                    float e0 = (float)((double)s[i] * cos(ang) - (double)s[i + 32u] * sin(ang));
+                    float e1 = (float)((double)s[i + 32u] * cos(ang) + (double)s[i] * sin(ang));
+                    float d0 = fabsf(g[i] - e0);
+                    float d1 = fabsf(g[i + 32u] - e1);
+                    if (d0 > max_rot_e) max_rot_e = d0;
+                    if (d1 > max_rot_e) max_rot_e = d1;
+                }
+            }
+        }
+        CHECK(pass_id && max_rot_e <= 1e-5f,
+              "Partial-64 NeoX RoPE rotates [0..63] exact and preserves [64..127] bit-identically");
+        free(x0); free(x1);
+    }
+
+    /* 6d. Zero-masked GQA Attention (padded keys with +/-1e4 contribute exact 0.0) */
+    {
+        const uint32_t n_tot = 8u, n_val = 4u, nh = 4u, nkv = 2u, hd = 32u;
+        float *Q = (float *)calloc((size_t)n_tot * nh  * hd, sizeof(float));
+        float *K = (float *)calloc((size_t)n_tot * nkv * hd, sizeof(float));
+        float *V = (float *)calloc((size_t)n_tot * nkv * hd, sizeof(float));
+        float *O_masked = (float *)calloc((size_t)n_tot * nh * hd, sizeof(float));
+        float *O_clean  = (float *)calloc((size_t)n_val * nh * hd, sizeof(float));
+        uint8_t mask[8] = { 1u, 1u, 1u, 1u, 0u, 0u, 0u, 0u };
+        for (size_t i = 0u; i < (size_t)n_val * nh  * hd; i++) Q[i] = sinf((float)i * 0.11f);
+        for (size_t i = 0u; i < (size_t)n_val * nkv * hd; i++) {
+            K[i] = cosf((float)i * 0.09f);
+            V[i] = sinf((float)i * 0.07f + 0.3f);
+        }
+        /* Poison padded slots [4..7] with huge values */
+        for (size_t i = (size_t)n_val * nkv * hd; i < (size_t)n_tot * nkv * hd; i++) {
+            K[i] = 10000.0f;
+            V[i] = -10000.0f;
+        }
+        int r1 = q4_img_gqa_attention(NULL, Q, K, V, O_masked, mask, n_tot, n_tot, nh, nkv, hd, false, false, NULL);
+        int r2 = q4_img_gqa_attention(NULL, Q, K, V, O_clean,  NULL, n_val, n_val, nh, nkv, hd, false, false, NULL);
+        float max_d = 0.0f;
+        for (size_t i = 0u; i < (size_t)n_val * nh * hd; i++) {
+            float d = fabsf(O_masked[i] - O_clean[i]);
+            if (d > max_d) max_d = d;
+        }
+        CHECK(r1 == Q4_IMG_OK && r2 == Q4_IMG_OK && max_d <= 1e-5f,
+              "Zero-masked GQA attention completely isolates poisoned pad keys (max_diff <= 1e-5)");
+        free(Q); free(K); free(V); free(O_masked); free(O_clean);
+    }
+
+    /* 6e. String-sorted 256-expert lex rank table */
+    {
+        uint16_t lex[256];
+        q4_img_ming_build_expert_lex_rank(lex);
+        bool seen[256];
+        memset(seen, 0, sizeof(seen));
+        bool bijective = true;
+        for (int e = 0; e < 256; e++) {
+            if (lex[e] >= 256u || seen[lex[e]]) { bijective = false; break; }
+            seen[lex[e]] = true;
+        }
+        CHECK(bijective && lex[0] == 0u && lex[1] == 1u && lex[10] == 2u &&
+              lex[100] == 3u && lex[101] == 4u && lex[2] == 112u && lex[99] == 255u,
+              "BailingMoeV2 256-expert lexicographical rank mapping is exact bijection");
+    }
+
+    /* 6f. Zero-dependency ByteLevel BPE + added_tokens tokenizer */
+    {
+        char p_tok[256];
+        snprintf(p_tok, sizeof(p_tok), "/tmp/q4img_tok_%ld.json", (long)getpid());
+        FILE *fp = fopen(p_tok, "wb");
+        if (fp) {
+            /* U+0120 = 0xC4 0xA0 (GPT-2 space marker) */
+            fprintf(fp,
+                    "{\"added_tokens\":["
+                    "{\"id\":157151,\"content\":\"<role>\"},"
+                    "{\"id\":157152,\"content\":\"</role>\"},"
+                    "{\"id\":156895,\"content\":\"<|role_end|>\"}"
+                    "],\"model\":{\"vocab\":{"
+                    "\"c\":10,\"a\":11,\"t\":12,\"ca\":100,\"cat\":101,"
+                    "\"'\":20,\"s\":21,\"'s\":200,"
+                    "\"\xC4\xA0\":220,\"4\":19,\"2\":17,\"H\":39,\"U\":40"
+                    "},\"merges\":[[\"c\",\"a\"],[\"ca\",\"t\"],[\"'\",\"s\"]]}}");
+            fclose(fp);
+        }
+        int32_t ids[32];
+        uint32_t n_ids = 0u;
+        int rc = q4_img_ming_bpe_encode(p_tok, "<role>HU</role>cat's 42<|role_end|>", ids, 32u, &n_ids);
+        const int32_t exp[] = { 157151, 39, 40, 157152, 101, 200, 220, 19, 17, 156895 };
+        bool exact = (rc == Q4_IMG_OK && n_ids == 10u);
+        for (uint32_t i = 0u; exact && i < 10u; i++) {
+            if (ids[i] != exp[i]) exact = false;
+        }
+        CHECK(exact, "ByteLevel BPE + added_tokens + single-digit + contraction tokenizer exact");
+        unlink(p_tok);
+    }
+
+    /* 6g. Ming S3-DiT & TE validator guards + 384B s3_block ABI layout */
+    CHECK(sizeof(q4_img_s3_block_params_t) == 384u &&
+          !q4_img_ming_dit_file_valid(NULL) &&
+          !q4_img_ming_te_file_valid(NULL),
+          "Ming S3-DiT/TE file guards and 384B q4_img_s3_block_params_t ABI verified");
+}
+
 int main(void) {
     printf("=== q4-img standalone host image engine unit tests ===\n");
     test_loader_sha_and_license_guard();
@@ -680,6 +919,7 @@ int main(void) {
     test_scheduler_nag_mrope_and_preview();
     test_vae_2d_tap_groupnorm_tiling_and_png();
     test_e2e_pipeline_and_cancellation();
+    test_v150_ming_math_tokenizer_and_guards();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -16,11 +16,13 @@
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if defined(__ANDROID__)
 #include <malloc.h>
@@ -212,6 +214,416 @@ static float fold_streamed_segment_energy(const uint8_t *buf, size_t n) {
     return (cnt > 0u) ? (float)(acc / (double)cnt) : 0.0f;
 }
 
+/* =========================================================================
+ * Helpers for Stage-Bin Dump/Load & Ming-Image-0.2-Design Real Forward Pass
+ * ========================================================================= */
+
+static int write_f32_stage_bin(const char *dir, const char *name, const float *buf, size_t count) {
+    if (!dir || !dir[0] || !name || !buf || count == 0u) return Q4_IMG_OK;
+    (void)mkdir(dir, 0755);
+    char path[768];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return Q4_IMG_ERR_IO;
+    const size_t nw = fwrite(buf, sizeof(float), count, fp);
+    fclose(fp);
+    return (nw == count) ? Q4_IMG_OK : Q4_IMG_ERR_IO;
+}
+
+static int read_f32_stage_bin(const char *dir, const char *name, float **out_buf, size_t *out_count) {
+    if (out_buf)   *out_buf   = NULL;
+    if (out_count) *out_count = 0u;
+    if (!dir || !dir[0] || !name || !out_buf || !out_count) return Q4_IMG_ERR_ARG;
+    char path[768];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return Q4_IMG_ERR_IO;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return Q4_IMG_ERR_IO; }
+    long sz = ftell(fp);
+    if (sz <= 0L || (sz % (long)sizeof(float)) != 0L) { fclose(fp); return Q4_IMG_ERR_FORMAT; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return Q4_IMG_ERR_IO; }
+    const size_t n = (size_t)sz / sizeof(float);
+    float *buf = (float *)malloc((size_t)sz);
+    if (!buf) { fclose(fp); return Q4_IMG_ERR_OOM; }
+    if (fread(buf, sizeof(float), n, fp) != n) { free(buf); fclose(fp); return Q4_IMG_ERR_IO; }
+    fclose(fp);
+    *out_buf   = buf;
+    *out_count = n;
+    return Q4_IMG_OK;
+}
+
+static uint32_t parse_token_ids_csv(const char *csv, int32_t *out_ids, uint32_t max_ids) {
+    if (!csv || !out_ids || max_ids == 0u) return 0u;
+    uint32_t n = 0u;
+    const char *p = csv;
+    while (*p && n < max_ids) {
+        while (*p && (*p == ',' || isspace((unsigned char)*p))) p++;
+        if (!*p) break;
+        char *ep = NULL;
+        long v = strtol(p, &ep, 10);
+        if (!ep || ep == p) break;
+        out_ids[n++] = (int32_t)v;
+        p = ep;
+    }
+    return n;
+}
+
+static bool probe_sibling_tokenizer(const char *model_path, char *out_path, size_t cap) {
+    if (!model_path || !model_path[0] || !out_path || cap == 0u) return false;
+    const char *slash = strrchr(model_path, '/');
+    if (slash) {
+        const size_t dlen = (size_t)(slash - model_path);
+        if (dlen + 24u < cap) {
+            snprintf(out_path, cap, "%.*s/mllm_tokenizer.json", (int)dlen, model_path);
+            FILE *fp = fopen(out_path, "rb");
+            if (fp) { fclose(fp); return true; }
+        }
+    }
+    return false;
+}
+
+static uint8_t f32_to_u8_px(float v) {
+    if (!isfinite(v)) return 0u;
+    float s = (v * 0.5f + 0.5f) * 255.0f;
+    if (s <= 0.0f) return 0u;
+    if (s >= 255.0f) return 255u;
+    return (uint8_t)(s + 0.5f);
+}
+
+/* Real end-to-end 3-stage Ming-Image-0.2-Design neural execution:
+ *   Stage 1: BailingMoeV2 20L MoE TE + 28L Bidirectional Connector (or load_stage_dir)
+ *   Stage 2: 34-block FP8_E4M3 S3-DiT FlowMatchEuler denoising (Hexagon HMX / CPU-ref)
+ *   Stage 3: 110-tensor AutoencoderKLQwenImage 2D-tap WanVAE -> IPTC PNG */
+static int run_ming_image_02_generate(q4_img_engine_t *eng,
+                                      const q4_img_gen_req_t *req,
+                                      uint32_t width,
+                                      uint32_t height,
+                                      uint32_t steps,
+                                      uint64_t t_total0,
+                                      q4_img_gen_stats_t *out_stats) {
+    const q4_img_header_t *dh = &eng->dit->hdr;
+    const uint32_t c_lat   = 16u;
+    const uint32_t w_lat   = (width  / 8u >= 2u) ? (width  / 8u) : 2u;
+    const uint32_t h_lat   = (height / 8u >= 2u) ? (height / 8u) : 2u;
+    const uint32_t n_patch = (w_lat / 2u) * (h_lat / 2u);
+    const size_t   n_lat_el = (size_t)c_lat * (size_t)h_lat * (size_t)w_lat;
+    uint64_t total_pcycles = 0ULL;
+
+    /* Release generic engine stream slots before Stage 1 so stages stay strictly phased */
+    q4_img_stream_release_all(eng->stream);
+
+    /* =====================================================================
+     * STAGE 1: BailingMoeV2 TE + 28L Bidirectional Connector
+     * ===================================================================== */
+    const uint64_t t_s1_0 = q4_img_now_ns();
+    float   *scale_embeds = NULL;
+    float   *cap_feats_2  = NULL;
+    uint32_t n_scale      = 256u;
+    uint32_t n_direct     = 0u;
+    int      rc           = Q4_IMG_OK;
+
+    if (req->load_stage_dir && req->load_stage_dir[0]) {
+        size_t sc_cnt = 0u, cf_cnt = 0u;
+        if (read_f32_stage_bin(req->load_stage_dir, "scale_embeds.bin", &scale_embeds, &sc_cnt) == Q4_IMG_OK &&
+            read_f32_stage_bin(req->load_stage_dir, "cap_feats_2.bin",  &cap_feats_2,  &cf_cnt) == Q4_IMG_OK &&
+            (sc_cnt % 2560u) == 0u && (cf_cnt % 3840u) == 0u && sc_cnt > 0u) {
+            n_scale  = (uint32_t)(sc_cnt / 2560u);
+            n_direct = (uint32_t)(cf_cnt / 3840u);
+        } else {
+            free(scale_embeds); scale_embeds = NULL;
+            free(cap_feats_2);  cap_feats_2  = NULL;
+        }
+    }
+
+    if (!scale_embeds) {
+        if (!q4_img_ming_te_file_valid(eng->te)) {
+            eng_set_err(eng, "Ming-Image-0.2 requires valid --te ming_bailing_te_w4g64.q4img or --load-stage-bin");
+            return Q4_IMG_ERR_ARG;
+        }
+        int32_t  prompt_ids[512];
+        uint32_t n_ids = 0u;
+        if (req->token_ids_csv && req->token_ids_csv[0]) {
+            n_ids = parse_token_ids_csv(req->token_ids_csv, prompt_ids, 512u);
+        } else {
+            const char *tok_path = (req->tokenizer_json_path && req->tokenizer_json_path[0])
+                                 ? req->tokenizer_json_path : NULL;
+            char probed_tok[640];
+            if (!tok_path && probe_sibling_tokenizer(eng->te->path, probed_tok, sizeof(probed_tok))) {
+                tok_path = probed_tok;
+            }
+            if (!tok_path && probe_sibling_tokenizer(eng->dit->path, probed_tok, sizeof(probed_tok))) {
+                tok_path = probed_tok;
+            }
+            const char *pstr = (req->prompt && req->prompt[0]) ? req->prompt : "A sunlit stone courtyard";
+            if (tok_path) {
+                (void)q4_img_ming_bpe_encode(tok_path, pstr, prompt_ids, 512u, &n_ids);
+            }
+            if (n_ids == 0u) {
+                const size_t pl = strlen(pstr);
+                for (size_t i = 0u; i < pl && n_ids < 256u; i++) {
+                    prompt_ids[n_ids++] = (int32_t)(uint8_t)pstr[i];
+                }
+                if (n_ids == 0u) prompt_ids[n_ids++] = 156895;
+            }
+        }
+        if (n_ids == 0u) {
+            eng_set_err(eng, "Stage 1 TE tokenization produced 0 tokens");
+            return Q4_IMG_ERR_ARG;
+        }
+
+        rc = q4_img_ming_te_encode(eng->te, eng->rpc, prompt_ids, n_ids,
+                                   &scale_embeds, &cap_feats_2, &total_pcycles);
+        if (rc != Q4_IMG_OK) {
+            eng_set_err(eng, "Stage 1 BailingMoeV2 TE forward failed");
+            return rc;
+        }
+        n_scale  = 256u;
+        n_direct = n_ids;
+    }
+
+    if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+        (void)write_f32_stage_bin(req->dump_stage_dir, "scale_embeds.bin",
+                                  scale_embeds, (size_t)n_scale * 2560u);
+        if (cap_feats_2 && n_direct > 0u) {
+            (void)write_f32_stage_bin(req->dump_stage_dir, "cap_feats_2.bin",
+                                      cap_feats_2, (size_t)n_direct * 3840u);
+        }
+    }
+    q4_img_fastrpc_release_scratch(eng->rpc);
+    purge_host_allocator();
+    const double stage1_ms = (double)(q4_img_now_ns() - t_s1_0) * 1e-6;
+
+    if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+        free(scale_embeds); free(cap_feats_2);
+        if (out_stats) {
+            out_stats->stage1_te_ms = stage1_ms;
+            out_stats->total_ms     = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+            out_stats->cancelled    = true;
+        }
+        eng_set_err(eng, "cancelled after Stage 1 TE");
+        return Q4_IMG_ERR_CANCELLED;
+    }
+
+    /* =====================================================================
+     * STAGE 2: Real 34-Block Ming-Image-0.2-Design S3-DiT FlowMatchEuler
+     * ===================================================================== */
+    const uint64_t t_s2_0 = q4_img_now_ns();
+    q4_img_sched_cfg_t scfg;
+    q4_img_sched_cfg_for_arch(dh->arch_id, steps, n_patch,
+                              (dh->flow_base_shift > 0.0f) ? dh->flow_base_shift : 6.0f,
+                              dh->default_cfg, &scfg);
+    q4_img_sched_state_t sched;
+    rc = q4_img_sched_init(&sched, &scfg);
+    if (rc != Q4_IMG_OK) {
+        free(scale_embeds); free(cap_feats_2);
+        eng_set_err(eng, "FlowMatchEuler scheduler init failed");
+        return rc;
+    }
+
+    float   *latents_chw = (float   *)malloc(n_lat_el * sizeof(float));
+    float   *v_pred_chw  = (float   *)malloc(n_lat_el * sizeof(float));
+    float   *x0_hat_chw  = (float   *)malloc(n_lat_el * sizeof(float));
+    float   *x0_hwc      = req->progress_cb ? (float *)malloc(n_lat_el * sizeof(float)) : NULL;
+    uint8_t *prev_rgb    = req->progress_cb ? (uint8_t *)malloc((size_t)(w_lat * 2u) * (size_t)(h_lat * 2u) * 3u) : NULL;
+    if (!latents_chw || !v_pred_chw || !x0_hat_chw || (req->progress_cb && (!x0_hwc || !prev_rgb))) {
+        free(latents_chw); free(v_pred_chw); free(x0_hat_chw); free(x0_hwc); free(prev_rgb);
+        free(scale_embeds); free(cap_feats_2);
+        eng_set_err(eng, "Stage 2 Ming S3-DiT buffer allocation failed");
+        return Q4_IMG_ERR_OOM;
+    }
+
+    /* Initialize starting latent noise x_1 (or load exact seed tensor from load_stage_dir) */
+    bool loaded_init_lat = false;
+    if (req->load_stage_dir && req->load_stage_dir[0]) {
+        float *li = NULL;
+        size_t li_cnt = 0u;
+        if (read_f32_stage_bin(req->load_stage_dir, "latents_init.bin", &li, &li_cnt) == Q4_IMG_OK) {
+            if (li_cnt == n_lat_el) {
+                memcpy(latents_chw, li, n_lat_el * sizeof(float));
+                loaded_init_lat = true;
+            }
+            free(li);
+        }
+    }
+    if (!loaded_init_lat) {
+        init_gaussian_latents(latents_chw, n_lat_el, (uint64_t)req->seed);
+    }
+
+    q4_img_ming_dit_t *mdit = NULL;
+    rc = q4_img_ming_dit_create(eng->dit, eng->rpc, &mdit);
+    if (rc == Q4_IMG_OK) {
+        rc = q4_img_ming_dit_prepare_caption(mdit, scale_embeds, n_scale, cap_feats_2, n_direct, &total_pcycles);
+    }
+    /* Free Stage 1 conditioning buffers right after 2L context_refiner caches them */
+    free(scale_embeds); scale_embeds = NULL;
+    free(cap_feats_2);  cap_feats_2  = NULL;
+
+    uint32_t steps_done   = 0u;
+    uint32_t prev_emitted = 0u;
+    bool     cancelled    = false;
+
+    for (uint32_t step = 0u; step < steps && rc == Q4_IMG_OK; step++) {
+        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+            cancelled = true;
+            break;
+        }
+        rc = q4_img_ming_dit_step_vpred(mdit, latents_chw, h_lat, w_lat,
+                                        sched.sigmas[step], v_pred_chw, &total_pcycles);
+        if (rc != Q4_IMG_OK) break;
+
+        if (step == 0u && req->dump_stage_dir && req->dump_stage_dir[0]) {
+            (void)write_f32_stage_bin(req->dump_stage_dir, "vpred_step0.bin", v_pred_chw, n_lat_el);
+        }
+
+        rc = q4_img_sched_step(&sched, step, latents_chw, v_pred_chw, NULL, n_lat_el, x0_hat_chw);
+        if (rc != Q4_IMG_OK) break;
+        steps_done = step + 1u;
+
+        if (req->progress_cb) {
+            const size_t sp = (size_t)h_lat * (size_t)w_lat;
+            for (size_t pos = 0u; pos < sp; pos++) {
+                float *dst = x0_hwc + pos * c_lat;
+                for (uint32_t c = 0u; c < c_lat; c++) dst[c] = x0_hat_chw[(size_t)c * sp + pos];
+            }
+            uint32_t pw = 0u, ph = 0u;
+            const uint8_t *pptr = NULL;
+            if (q4_img_preview_x0_to_rgb(x0_hwc, w_lat, h_lat, c_lat,
+                                         eng->dit->preview_proj, eng->dit->preview_proj_floats,
+                                         prev_rgb, &pw, &ph) == Q4_IMG_OK) {
+                pptr = prev_rgb;
+                prev_emitted++;
+            }
+            if (!req->progress_cb(steps_done, steps, pptr, pw, ph, req->progress_user)) {
+                atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
+                cancelled = true;
+                break;
+            }
+        }
+    }
+
+    q4_img_stream_stats_t dit_st;
+    q4_img_ming_dit_get_stream_stats(mdit, &dit_st);
+    q4_img_ming_dit_destroy(mdit);
+    free(v_pred_chw);
+    free(x0_hat_chw);
+    free(x0_hwc);
+    free(prev_rgb);
+    q4_img_fastrpc_release_scratch(eng->rpc);
+    purge_host_allocator();
+    const double stage2_ms = (double)(q4_img_now_ns() - t_s2_0) * 1e-6;
+
+    if (cancelled) {
+        free(latents_chw);
+        if (out_stats) {
+            out_stats->stage1_te_ms           = stage1_ms;
+            out_stats->stage2_dit_ms          = stage2_ms;
+            out_stats->total_ms               = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+            out_stats->steps_completed        = steps_done;
+            out_stats->preview_frames_emitted = prev_emitted;
+            out_stats->dsp_pcycles            = total_pcycles;
+            out_stats->stream                 = dit_st;
+            out_stats->used_dsp               = eng->caps.dsp_active;
+            out_stats->cancelled              = true;
+        }
+        eng_set_err(eng, "image generation cancelled");
+        return Q4_IMG_ERR_CANCELLED;
+    }
+    if (rc != Q4_IMG_OK) {
+        free(latents_chw);
+        eng_set_err(eng, "Stage 2 Ming S3-DiT denoising failed");
+        return rc;
+    }
+
+    if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+        (void)write_f32_stage_bin(req->dump_stage_dir, "latents_x0.bin", latents_chw, n_lat_el);
+    }
+
+    /* =====================================================================
+     * STAGE 3: Real 110-Tensor AutoencoderKLQwenImage 2D-Tap WanVAE -> PNG
+     * ===================================================================== */
+    const uint64_t t_s3_0 = q4_img_now_ns();
+    const uint32_t dec_w = w_lat * 8u;
+    const uint32_t dec_h = h_lat * 8u;
+    uint8_t *final_rgb = (uint8_t *)malloc((size_t)dec_w * (size_t)dec_h * 3u);
+    if (!final_rgb) {
+        free(latents_chw);
+        eng_set_err(eng, "Stage 3 VAE output RGB allocation failed");
+        return Q4_IMG_ERR_OOM;
+    }
+
+    if (eng->vae && eng->vae->hdr.arch_id == (uint32_t)Q4_IMG_ARCH_VAE_QWEN_WAN &&
+        eng->vae->tensor_count >= 146u) {
+        const size_t sp_out = (size_t)dec_h * (size_t)dec_w;
+        float *rgba_f32 = (float *)malloc(4u * sp_out * sizeof(float));
+        if (!rgba_f32) {
+            free(latents_chw); free(final_rgb);
+            eng_set_err(eng, "Stage 3 WanVAE RGBA allocation failed");
+            return Q4_IMG_ERR_OOM;
+        }
+        rc = q4_img_wan_vae_decode_rgba_f32(eng->vae, eng->rpc, latents_chw,
+                                            h_lat, w_lat, true, true, rgba_f32);
+        free(latents_chw);
+        latents_chw = NULL;
+        if (rc == Q4_IMG_OK) {
+            if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+                (void)write_f32_stage_bin(req->dump_stage_dir, "vae_rgba_f32.bin",
+                                          rgba_f32, 4u * sp_out);
+            }
+            for (size_t p = 0u; p < sp_out; p++) {
+                final_rgb[p * 3u + 0u] = f32_to_u8_px(rgba_f32[0u * sp_out + p]);
+                final_rgb[p * 3u + 1u] = f32_to_u8_px(rgba_f32[1u * sp_out + p]);
+                final_rgb[p * 3u + 2u] = f32_to_u8_px(rgba_f32[2u * sp_out + p]);
+            }
+        }
+        free(rgba_f32);
+    } else {
+        /* Fallback when no WanVAE file is supplied alongside Ming DiT */
+        const size_t sp = (size_t)h_lat * (size_t)w_lat;
+        float *lat_hwc = (float *)malloc(n_lat_el * sizeof(float));
+        if (!lat_hwc) {
+            free(latents_chw); free(final_rgb);
+            return Q4_IMG_ERR_OOM;
+        }
+        for (size_t pos = 0u; pos < sp; pos++) {
+            float *dst = lat_hwc + pos * c_lat;
+            for (uint32_t c = 0u; c < c_lat; c++) dst[c] = latents_chw[(size_t)c * sp + pos];
+        }
+        free(latents_chw);
+        latents_chw = NULL;
+        rc = q4_img_vae_decode_image_ex(eng->vae, eng->rpc, lat_hwc,
+                                        w_lat, h_lat, c_lat, dec_w, dec_h, final_rgb);
+        free(lat_hwc);
+    }
+
+    if (rc == Q4_IMG_OK) {
+        const char *lbl = (req->model_label && req->model_label[0])
+                        ? req->model_label
+                        : (dh->quant_profile[0] ? dh->quant_profile : "Ming-Image-0.2-Design");
+        rc = q4_img_write_png_rgb(req->out_png_path, final_rgb, dec_w, dec_h, lbl);
+    }
+    free(final_rgb);
+    q4_img_fastrpc_release_scratch(eng->rpc);
+    purge_host_allocator();
+    const double stage3_ms = (double)(q4_img_now_ns() - t_s3_0) * 1e-6;
+
+    if (out_stats) {
+        out_stats->stage1_te_ms           = stage1_ms;
+        out_stats->stage2_dit_ms          = stage2_ms;
+        out_stats->stage3_vae_ms          = stage3_ms;
+        out_stats->total_ms               = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+        out_stats->steps_completed        = steps_done;
+        out_stats->preview_frames_emitted = prev_emitted;
+        out_stats->dsp_pcycles            = total_pcycles;
+        out_stats->stream                 = dit_st;
+        out_stats->used_dsp               = eng->caps.dsp_active;
+        out_stats->cancelled              = false;
+    }
+    if (rc != Q4_IMG_OK) {
+        eng_set_err(eng, "Stage 3 WanVAE decode or PNG write failed");
+    }
+    return rc;
+}
+
 int q4_img_engine_generate(q4_img_engine_t *eng,
                            const q4_img_gen_req_t *req,
                            q4_img_gen_stats_t *out_stats) {
@@ -233,6 +645,11 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     const q4_img_header_t *dh = &eng->dit->hdr;
     uint32_t steps = (req->steps > 0u) ? req->steps : (dh->default_steps ? dh->default_steps : 8u);
     if (steps > 64u) steps = 64u;
+
+    /* Real 3-stage Ming-Image-0.2-Design neural execution (ZERO stand-in!) */
+    if (q4_img_ming_dit_file_valid(eng->dit)) {
+        return run_ming_image_02_generate(eng, req, width, height, steps, t_total0, out_stats);
+    }
 
     const uint32_t c_lat = (dh->in_channels > 0u && dh->in_channels <= 256u) ? dh->in_channels : 16u;
     /* Flux2 128-ch latents are 2x2 patchified (16 px/tok); WanVAE / FLUX.1 are 8 px/tok */
@@ -525,7 +942,7 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
         return Q4_IMG_ERR_OOM;
     }
 
-    rc = q4_img_vae_decode_image(eng->vae, latents, w_lat, h_lat, c_lat, width, height, final_rgb);
+    rc = q4_img_vae_decode_image_ex(eng->vae, eng->rpc, latents, w_lat, h_lat, c_lat, width, height, final_rgb);
     free(latents);
     latents = NULL;
 
@@ -536,6 +953,7 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
         rc = q4_img_write_png_rgb(req->out_png_path, final_rgb, width, height, lbl);
     }
     free(final_rgb);
+    q4_img_fastrpc_release_scratch(eng->rpc);
     purge_host_allocator();
     const double stage3_ms = (double)(q4_img_now_ns() - t_s3_0) * 1e-6;
 

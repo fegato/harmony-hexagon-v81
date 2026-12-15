@@ -137,9 +137,10 @@ typedef struct {
     uint32_t     n_heads;
     uint32_t     n_kv_heads;
     uint32_t     head_dim;
-    uint32_t     mode;
-    int32_t      causal_offset;
-    float        scale;
+    uint32_t       mode;
+    int32_t        causal_offset;
+    float          scale;
+    const uint8_t *kv_mask;
 } img_attn_ref_job_t;
 
 static void img_attn_ref_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -169,6 +170,7 @@ static void img_attn_ref_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
 
             for (uint32_t ki = 0u; ki < kv_end; ki++) {
+                if (j->kv_mask && j->kv_mask[ki] == 0u) continue;
                 const float *kr = attn_kv_row_ptr(j->K_pre, j->K, np, j->n_kv_heads, D, kh, ki);
                 const float *vr = attn_kv_row_ptr(j->V_pre, j->V, np, j->n_kv_heads, D, kh, ki);
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
@@ -429,6 +431,7 @@ typedef struct {
     int32_t            causal_offset;
     float              scale;
     int                use_sage;
+    const uint8_t     *kv_mask;
 } img_attn_sm_job_t;
 
 static void img_attn_sage_epi_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -478,12 +481,24 @@ static void img_attn_sm_worker(void *arg, uint32_t wid, uint32_t nw) {
         if (vc < 64u) {
             for (uint32_t k = vc; k < 64u; k++) ws->scores[r][k] = -1.0e30f;
         }
+        if (j->kv_mask) {
+            const uint8_t *km = j->kv_mask + j->kb;
+            for (uint32_t k = 0u; k < vc; k++) {
+                if (km[k] == 0u) ws->scores[r][k] = -1.0e30f;
+            }
+        }
         float mb = q4_hvx_max64_f32_v81(ws->scores[r]);
         float l_blk = 0.0f;
         if (mb > -1.0e29f) {
             l_blk = q4_hvx_exp_sub_max_64_to_f16_sum_v81(ws->scores[r], mb, ws->p_f16[r]);
             if (vc < 64u) {
                 memset(&ws->p_f16[r][vc], 0, (size_t)(64u - vc) * sizeof(uint16_t));
+            }
+            if (j->kv_mask) {
+                const uint8_t *km = j->kv_mask + j->kb;
+                for (uint32_t k = 0u; k < vc; k++) {
+                    if (km[k] == 0u) ws->p_f16[r][k] = 0u;
+                }
             }
         } else {
             memset(ws->p_f16[r], 0, 64u * sizeof(uint16_t));
@@ -534,7 +549,8 @@ static void img_attn_oacc_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
-static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t *p, float scale) {
+static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t *p,
+                              float scale, const uint8_t *kv_mask) {
     q4_vtcm_arena_t *vtcm = q4_img_session_vtcm(sess);
     if (!vtcm || !vtcm->overlay_base || !q4_img_session_hmx_available(sess)) {
         return Q4_ERR_HMX_LOCK;
@@ -596,15 +612,20 @@ static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t
         if (use_sage) {
             memset(ws->k_mean, 0, sizeof(ws->k_mean));
             if (total_kv > 0u) {
+                uint32_t n_valid = 0u;
                 for (uint32_t ki = 0u; ki < total_kv; ki++) {
+                    if (kv_mask && kv_mask[ki] == 0u) continue;
                     const float *kr = attn_kv_row_ptr(K_pre, K, np, n_kv_heads, 128u, kh, ki);
                     if ((((uintptr_t)kr) & 127u) == 0u) {
                         q4_hvx_vec_add_f32_v81(ws->k_mean, ws->k_mean, kr, 128u);
                     } else {
                         for (uint32_t d = 0u; d < 128u; d++) ws->k_mean[d] += kr[d];
                     }
+                    n_valid++;
                 }
-                q4_hvx_vec_scale_f32_v81(ws->k_mean, 1.0f / (float)total_kv, 128u);
+                if (n_valid > 0u) {
+                    q4_hvx_vec_scale_f32_v81(ws->k_mean, 1.0f / (float)n_valid, 128u);
+                }
             }
             if (sage_k_cache) {
                 for (uint32_t blk = 0u; blk < n_kblk; blk++) {
@@ -736,6 +757,7 @@ static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t
                     smj.causal_offset = p->causal_offset;
                     smj.scale         = scale;
                     smj.use_sage      = use_sage;
+                    smj.kv_mask       = kv_mask;
                     if (use_sage) {
                         q4_img_pool_dispatch(sess, img_attn_sage_epi_worker, &smj);
                     } else {
@@ -794,7 +816,8 @@ static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t
 }
 #endif /* __hexagon__ */
 
-int q4_img_attn_run(q4_img_session_t *sess, const q4_img_attn_params_t *p) {
+int q4_img_attn_run_masked(q4_img_session_t *sess, const q4_img_attn_params_t *p,
+                           const uint8_t *kv_mask) {
     if (!sess || !p || p->n_q == 0u || p->n_heads == 0u || p->n_kv_heads == 0u ||
         p->head_dim == 0u || p->head_dim > 256u || (p->n_heads % p->n_kv_heads) != 0u ||
         p->q_va == 0ULL || p->o_va == 0ULL) {
@@ -813,7 +836,7 @@ int q4_img_attn_run(q4_img_session_t *sess, const q4_img_attn_params_t *p) {
 
 #ifdef __hexagon__
     if (!use_ref && p->head_dim == 128u && q4_img_session_hmx_available(sess)) {
-        int rc = img_attn_hd128_hmx(sess, p, scale);
+        int rc = img_attn_hd128_hmx(sess, p, scale, kv_mask);
         if (rc == Q4_OK) return Q4_OK;
         if (rc != Q4_ERR_HMX_LOCK && rc != Q4_ERR_OOM_VTCM) return rc;
     }
@@ -835,8 +858,13 @@ int q4_img_attn_run(q4_img_session_t *sess, const q4_img_attn_params_t *p) {
     rj.mode          = p->mode;
     rj.causal_offset = p->causal_offset;
     rj.scale         = scale;
+    rj.kv_mask       = kv_mask;
     q4_img_pool_dispatch(sess, img_attn_ref_worker, &rj);
     return Q4_OK;
+}
+
+int q4_img_attn_run(q4_img_session_t *sess, const q4_img_attn_params_t *p) {
+    return q4_img_attn_run_masked(sess, p, NULL);
 }
 
 /* =========================================================================
@@ -870,7 +898,7 @@ static void img_mrope_worker(void *arg, uint32_t wid, uint32_t nw) {
             nt, j->n_heads);
         return;
     }
-    if (!j->use_ref && j->is_neox != 0u) {
+    if (!j->use_ref && j->is_neox == 1u) {
         for (uint32_t t = t0; t < t1; t++) {
             const float *c = j->cos_tab + (size_t)t * 64u;
             const float *s = j->sin_tab + (size_t)t * 64u;
@@ -890,6 +918,26 @@ static void img_mrope_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
         return;
     }
+    if (!j->use_ref && j->is_neox == 2u) {
+        for (uint32_t t = t0; t < t1; t++) {
+            const float *c = j->cos_tab + (size_t)t * 64u;
+            const float *s = j->sin_tab + (size_t)t * 64u;
+            if ((((uintptr_t)c | (uintptr_t)s) & 127u) == 0u) {
+                q4_hvx_rope_neox64_f32_v81(j->x + (size_t)t * j->n_heads * 128u,
+                                           j->n_heads, 128u * sizeof(float), c, s);
+                continue;
+            }
+            for (uint32_t h = 0u; h < j->n_heads; h++) {
+                float *xh = j->x + ((size_t)t * j->n_heads + h) * 128u;
+                for (uint32_t p = 0u; p < 32u; p++) {
+                    float a = xh[p], b = xh[p + 32u];
+                    xh[p]       = a * c[p] - b * s[p];
+                    xh[p + 32u] = b * c[p] + a * s[p];
+                }
+            }
+        }
+        return;
+    }
 #endif
 
     for (uint32_t t = t0; t < t1; t++) {
@@ -897,7 +945,13 @@ static void img_mrope_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float *s = j->sin_tab + (size_t)t * 64u;
         for (uint32_t h = 0u; h < j->n_heads; h++) {
             float *xh = j->x + ((size_t)t * j->n_heads + h) * 128u;
-            if (j->is_neox) {
+            if (j->is_neox == 2u) {
+                for (uint32_t p = 0u; p < 32u; p++) {
+                    float a = xh[p], b = xh[p + 32u];
+                    xh[p]       = a * c[p] - b * s[p];
+                    xh[p + 32u] = b * c[p] + a * s[p];
+                }
+            } else if (j->is_neox == 1u) {
                 for (uint32_t p = 0u; p < 64u; p++) {
                     float a = xh[p], b = xh[p + 64u];
                     xh[p]       = a * c[p] - b * s[p];
@@ -915,7 +969,7 @@ static void img_mrope_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 
 int q4_img_mrope_run(q4_img_session_t *sess, const q4_img_mrope_params_t *p) {
-    if (!sess || !p || p->n_tok == 0u || p->n_heads == 0u ||
+    if (!sess || !p || p->n_tok == 0u || p->n_heads == 0u || p->is_neox > 2u ||
         p->x_va == 0ULL || p->cos_va == 0ULL || p->sin_va == 0ULL) {
         return Q4_ERR_INVALID_ARG;
     }

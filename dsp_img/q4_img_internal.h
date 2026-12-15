@@ -134,8 +134,11 @@ int q4_img_attn_plan_vtcm(q4_img_attn_vtcm_layout_t *L,
 
 int q4_img_gemm_run(q4_img_session_t *sess, const q4_img_gemm_params_t *p);
 int q4_img_attn_run(q4_img_session_t *sess, const q4_img_attn_params_t *p);
+int q4_img_attn_run_masked(q4_img_session_t *sess, const q4_img_attn_params_t *p,
+                           const uint8_t *kv_mask);
 int q4_img_mrope_run(q4_img_session_t *sess, const q4_img_mrope_params_t *p);
 int q4_img_adaln_run(q4_img_session_t *sess, const q4_img_adaln_params_t *p);
+int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *p);
 
 /* =========================================================================
  * Hand-Scheduled Hexagon v81/v79 VLIW Assembly Prototypes (hvx_img_ops_v81.S)

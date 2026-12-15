@@ -286,6 +286,7 @@ Q4_IMG_STATIC_ASSERT(sizeof(q4_img_gemm_params_t) == 104, "104B q4_img_gemm_para
 #define Q4_IMG_OP_FLAG_NORM_P1      (1u << 3) /* (1 + w) RMSNorm */
 #define Q4_IMG_OP_FLAG_SAGE_INT8_QK (1u << 4) /* SageAttention v1: K-centered INT8 QK^T + FP16 PV */
 #define IMG_ATTN_FLAG_SAGE_INT8_QK  Q4_IMG_OP_FLAG_SAGE_INT8_QK
+#define Q4_IMG_S3_FLAG_MOD_PREACT   (1u << 8) /* s3_block: mod_va already has (1+s, tanh(g)) applied */
 
 /* Parameters for q4_img_dsp_attn() */
 typedef struct q4_img_attn_params_s {
@@ -310,11 +311,11 @@ typedef struct q4_img_attn_params_s {
 /* Parameters for q4_img_dsp_mrope() */
 typedef struct q4_img_mrope_params_s {
     uint64_t x_va;            /* in/out FP32 [n_tok, n_heads, 128] (128B aligned) */
-    uint64_t cos_va;          /* FP32 [n_tok, 64] (128B aligned) */
-    uint64_t sin_va;          /* FP32 [n_tok, 64] (128B aligned) */
+    uint64_t cos_va;          /* FP32 [n_tok, 64] (128B aligned; is_neox==2 uses [t*64 + 0..31]) */
+    uint64_t sin_va;          /* FP32 [n_tok, 64] (128B aligned; is_neox==2 uses [t*64 + 0..31]) */
     uint32_t n_tok;
     uint32_t n_heads;
-    uint32_t is_neox;         /* 0 = interleaved-pair N-axis mRoPE, 1 = 1D NeoX half-split */
+    uint32_t is_neox;         /* 0 = interleaved N-axis mRoPE, 1 = 1D NeoX 128, 2 = partial-64 NeoX ([0..31]<->[32..63], [64..127] id) */
     uint32_t flags;
 } q4_img_mrope_params_t;
 
@@ -417,6 +418,45 @@ typedef struct q4_img_te_layer_params_s {
     float    norm_eps;        /* 1e-6f */
     uint32_t flags;
 } q4_img_te_layer_params_t;
+
+/* Parameters for q4_img_dsp_s3_block() (Ming-Image-0.2-Design / Z-Image S3-DiT Block).
+ * Fuses Sandwich-RMSNorm + optional 4-chunk tanh-gated AdaLN (has_adaln=0 for context_refiner,
+ * has_adaln=1 for noise_refiner & 30 main layers) + QKV + QK-RMSNorm + 3D mRoPE +
+ * FlashAttention/SageAttention + to_out (honors OPROJ_PRESCALE_1_16) + split SwiGLU (w1,w3,w2). */
+typedef struct q4_img_s3_block_params_s {
+    uint64_t x_va;            /* in/out FP32 [n_tot, H] (128B aligned) */
+    uint64_t mod_va;          /* FP32 [4 * H]: [scale_msa, gate_msa, scale_mlp, gate_mlp] (0 if !has_adaln) */
+    uint64_t cos_va;          /* FP32 [n_tot, 64] 3D interleaved mRoPE cos (0 to skip RoPE) */
+    uint64_t sin_va;          /* FP32 [n_tot, 64] 3D interleaved mRoPE sin (0 to skip RoPE) */
+    uint64_t scratch_va;      /* host-provided T1 scratch arena (128B aligned) */
+    uint64_t scratch_bytes;   /* >= (4*n_tot*H + 192*H + 4*H)*4 B (larger enables 1-pass QKV/FFN) */
+    uint64_t attn_norm1_va;   /* FP32 [H] pre-attention RMSNorm weight */
+    uint64_t attn_norm2_va;   /* FP32 [H] post-attention RMSNorm weight (0 to skip post-norm) */
+    uint64_t ffn_norm1_va;    /* FP32 [H] pre-FFN RMSNorm weight */
+    uint64_t ffn_norm2_va;    /* FP32 [H] post-FFN RMSNorm weight (0 to skip post-norm) */
+    uint64_t q_norm_va;       /* FP32 [128] QK-RMSNorm weight (0 to skip) */
+    uint64_t k_norm_va;       /* FP32 [128] QK-RMSNorm weight (0 to skip) */
+    uint64_t kv_mask_va;      /* optional uint8 [n_tot]: !=0 valid key, 0 masked pad key (0=all valid) */
+    q4_img_weight_ref_t w_qkv;/* [3*H, H]   fused QKV projection */
+    q4_img_weight_ref_t w_o;  /* [H, H]     attention output projection (honors OPROJ_PRESCALE_1_16) */
+    q4_img_weight_ref_t w_w1; /* [mlp, H]   SwiGLU gate projection */
+    q4_img_weight_ref_t w_w3; /* [mlp, H]   SwiGLU up projection */
+    q4_img_weight_ref_t w_w2; /* [H, mlp]   SwiGLU down projection */
+    uint32_t n_tot;           /* total tokens (e.g. N_img_pad + N_cap_pad) */
+    uint32_t hidden_size;     /* 3840 (multiple of 32) */
+    uint32_t mlp_dim;         /* 10240 (multiple of 32) */
+    uint32_t n_heads;         /* 30 (n_heads * head_dim == hidden_size) */
+    uint32_t head_dim;        /* 128 */
+    uint32_t has_adaln;       /* 0 = context_refiner (no AdaLN), 1 = noise_refiner / main layer */
+    uint32_t attn_mode;       /* q4_img_attn_mode_t (Q4_IMG_ATTN_FULL = 0) */
+    float    norm_eps;        /* 1e-5f (0 => default 1e-5f) */
+    uint32_t flags;           /* Q4_IMG_OP_FLAG_* (incl. SAGE_INT8_QK) | Q4_IMG_S3_FLAG_* */
+    uint32_t reserved0;       /* explicit 8-byte alignment tail pad (must be 0) */
+} q4_img_s3_block_params_t;
+
+Q4_IMG_STATIC_ASSERT(sizeof(q4_img_s3_block_params_t) == 384, "384B q4_img_s3_block_params_t");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_s3_block_params_t, w_qkv) == 104, "w_qkv at 104");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_s3_block_params_t, n_tot) == 344, "n_tot at 344");
 
 #ifdef __cplusplus
 }

@@ -370,14 +370,817 @@ int q4_img_vae_decode_tiled(const float *latents_chw,
 }
 
 /* =========================================================================
- * 5. Built-In VAE Decode / Encode (WanVAE 2D-Tap & Flux2 BN Unpatchify)
+ * 5. Real 110-Tensor AutoencoderKLQwenImage (WanVAE) 2D-Tap Decoder (Gate P3)
+ * ========================================================================= */
+
+#define Q4_WAN_VAE_SCALING_FACTOR 8.0064f
+
+typedef struct wan_conv_w {
+    uint16_t *w_bf16;   /* compact 2D last-tap [c_out, c_in * k_h * k_w] */
+    float    *b_f32;    /* [c_out] */
+    uint32_t  c_out;
+    uint32_t  c_in;
+    uint32_t  k_h;
+    uint32_t  k_w;
+} wan_conv_w_t;
+
+typedef struct wan_resnet_w {
+    float       *norm1_g;     /* [c_in] */
+    wan_conv_w_t conv1;       /* c_in -> c_out, 3x3 */
+    float       *norm2_g;     /* [c_out] */
+    wan_conv_w_t conv2;       /* c_out -> c_out, 3x3 */
+    bool         has_shortcut;
+    wan_conv_w_t shortcut;    /* optional c_in -> c_out, 1x1 */
+} wan_resnet_w_t;
+
+typedef struct wan_attn_w {
+    float       *norm_g;      /* [384] */
+    wan_conv_w_t to_qkv;      /* 384 -> 1152, 1x1 */
+    wan_conv_w_t proj;        /* 384 -> 384,  1x1 */
+} wan_attn_w_t;
+
+typedef struct wan_decoder {
+    wan_conv_w_t   post_quant;    /* 16  -> 16,  1x1 */
+    wan_conv_w_t   conv_in;       /* 16  -> 384, 3x3 */
+    wan_resnet_w_t mid_res0;      /* 384 -> 384 */
+    wan_attn_w_t   mid_attn0;     /* 384 -> 384 */
+    wan_resnet_w_t mid_res1;      /* 384 -> 384 */
+    wan_resnet_w_t up0_res[3];    /* 384 -> 384 */
+    wan_conv_w_t   up0_resample;  /* 384 -> 192, 3x3 */
+    wan_resnet_w_t up1_res[3];    /* res0: 192->384 w/ shortcut; res1..2: 384->384 */
+    wan_conv_w_t   up1_resample;  /* 384 -> 192, 3x3 */
+    wan_resnet_w_t up2_res[3];    /* 192 -> 192 */
+    wan_conv_w_t   up2_resample;  /* 192 -> 96,  3x3 */
+    wan_resnet_w_t up3_res[3];    /* 96  -> 96 */
+    float         *norm_out_g;    /* [96] */
+    wan_conv_w_t   conv_out;      /* 96  -> 4 (RGBA), 3x3 */
+} wan_decoder_t;
+
+static void wan_conv_free(wan_conv_w_t *c) {
+    if (!c) return;
+    free(c->w_bf16);
+    free(c->b_f32);
+    memset(c, 0, sizeof(*c));
+}
+
+static void wan_resnet_free(wan_resnet_w_t *r) {
+    if (!r) return;
+    free(r->norm1_g);
+    free(r->norm2_g);
+    wan_conv_free(&r->conv1);
+    wan_conv_free(&r->conv2);
+    wan_conv_free(&r->shortcut);
+    memset(r, 0, sizeof(*r));
+}
+
+static void wan_decoder_free(wan_decoder_t *d) {
+    if (!d) return;
+    wan_conv_free(&d->post_quant);
+    wan_conv_free(&d->conv_in);
+    wan_resnet_free(&d->mid_res0);
+    free(d->mid_attn0.norm_g);
+    wan_conv_free(&d->mid_attn0.to_qkv);
+    wan_conv_free(&d->mid_attn0.proj);
+    wan_resnet_free(&d->mid_res1);
+    for (int i = 0; i < 3; i++) {
+        wan_resnet_free(&d->up0_res[i]);
+        wan_resnet_free(&d->up1_res[i]);
+        wan_resnet_free(&d->up2_res[i]);
+        wan_resnet_free(&d->up3_res[i]);
+    }
+    wan_conv_free(&d->up0_resample);
+    wan_conv_free(&d->up1_resample);
+    wan_conv_free(&d->up2_resample);
+    free(d->norm_out_g);
+    wan_conv_free(&d->conv_out);
+    free(d);
+}
+
+static int wan_load_vec_bf16_as_f32(const q4_img_file_t *f, uint32_t idx,
+                                    uint32_t expected_len, float **out_f32) {
+    *out_f32 = NULL;
+    if (!f || idx >= f->tensor_count) return Q4_IMG_ERR_FORMAT;
+    const q4_img_tensor_desc_t *td = &f->tensors[idx];
+    if (td->qtype != (uint16_t)Q4_QT_BF16 || td->dims[0] != expected_len ||
+        td->byte_size != (uint64_t)expected_len * sizeof(uint16_t)) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+    uint16_t *tmp = (uint16_t *)malloc((size_t)expected_len * sizeof(uint16_t));
+    float    *dst = (float *)malloc((size_t)expected_len * sizeof(float));
+    if (!tmp || !dst) { free(tmp); free(dst); return Q4_IMG_ERR_OOM; }
+    int rc = q4_img_file_read_exact(f, td->file_offset, tmp, (size_t)expected_len * sizeof(uint16_t));
+    if (rc != Q4_IMG_OK) { free(tmp); free(dst); return rc; }
+    for (uint32_t i = 0u; i < expected_len; i++) dst[i] = q4_img_bf16_to_f32(tmp[i]);
+    free(tmp);
+    *out_f32 = dst;
+    return Q4_IMG_OK;
+}
+
+static int wan_load_conv(const q4_img_file_t *f, uint32_t b_idx, uint32_t w_idx,
+                         uint32_t c_out, uint32_t c_in,
+                         uint32_t k_t, uint32_t k_h, uint32_t k_w,
+                         wan_conv_w_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!f || w_idx >= f->tensor_count || b_idx >= f->tensor_count) return Q4_IMG_ERR_FORMAT;
+    const q4_img_tensor_desc_t *tw = &f->tensors[w_idx];
+    const uint64_t expected_elems = (uint64_t)c_out * c_in * k_t * k_h * k_w;
+    if (tw->qtype != (uint16_t)Q4_QT_BF16 ||
+        tw->dims[0] != c_out || tw->dims[1] != c_in * k_t ||
+        tw->dims[2] != k_h || tw->dims[3] != k_w ||
+        tw->byte_size != expected_elems * sizeof(uint16_t)) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+    int rc = wan_load_vec_bf16_as_f32(f, b_idx, c_out, &out->b_f32);
+    if (rc != Q4_IMG_OK) return rc;
+
+    const size_t kh_kw   = (size_t)k_h * (size_t)k_w;
+    const size_t k2d     = (size_t)c_in * kh_kw;
+    uint16_t *w2d = (uint16_t *)malloc((size_t)c_out * k2d * sizeof(uint16_t));
+    if (!w2d) { wan_conv_free(out); return Q4_IMG_ERR_OOM; }
+
+    if (k_t == 1u) {
+        rc = q4_img_file_read_exact(f, tw->file_offset, w2d, (size_t)c_out * k2d * sizeof(uint16_t));
+        if (rc != Q4_IMG_OK) { free(w2d); wan_conv_free(out); return rc; }
+    } else {
+        /* sd.cpp#2600: Extract exact last temporal tap (t = k_t - 1) for T=1 still images! */
+        uint16_t *raw3d = (uint16_t *)malloc((size_t)expected_elems * sizeof(uint16_t));
+        if (!raw3d) { free(w2d); wan_conv_free(out); return Q4_IMG_ERR_OOM; }
+        rc = q4_img_file_read_exact(f, tw->file_offset, raw3d, (size_t)expected_elems * sizeof(uint16_t));
+        if (rc != Q4_IMG_OK) { free(raw3d); free(w2d); wan_conv_free(out); return rc; }
+        const size_t kt_kh_kw = (size_t)k_t * kh_kw;
+        const size_t last_t   = (size_t)(k_t - 1u);
+        for (uint32_t co = 0u; co < c_out; co++) {
+            for (uint32_t ci = 0u; ci < c_in; ci++) {
+                const uint16_t *src = raw3d + ((size_t)co * c_in + ci) * kt_kh_kw + last_t * kh_kw;
+                uint16_t       *dst = w2d   + ((size_t)co * c_in + ci) * kh_kw;
+                memcpy(dst, src, kh_kw * sizeof(uint16_t));
+            }
+        }
+        free(raw3d);
+    }
+
+    out->w_bf16 = w2d;
+    out->c_out  = c_out;
+    out->c_in   = c_in;
+    out->k_h    = k_h;
+    out->k_w    = k_w;
+    return Q4_IMG_OK;
+}
+
+static int wan_load_resnet(const q4_img_file_t *f, uint32_t base_idx,
+                           uint32_t c_in, uint32_t c_out, bool has_shortcut,
+                           wan_resnet_w_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->has_shortcut = has_shortcut;
+    int rc = wan_load_conv(f, base_idx + 0u, base_idx + 1u, c_out, c_in, 3u, 3u, 3u, &out->conv1);
+    if (rc != Q4_IMG_OK) return rc;
+    rc = wan_load_conv(f, base_idx + 2u, base_idx + 3u, c_out, c_out, 3u, 3u, 3u, &out->conv2);
+    if (rc != Q4_IMG_OK) { wan_resnet_free(out); return rc; }
+    uint32_t norm_off = 4u;
+    if (has_shortcut) {
+        rc = wan_load_conv(f, base_idx + 4u, base_idx + 5u, c_out, c_in, 1u, 1u, 1u, &out->shortcut);
+        if (rc != Q4_IMG_OK) { wan_resnet_free(out); return rc; }
+        norm_off = 6u;
+    }
+    rc = wan_load_vec_bf16_as_f32(f, base_idx + norm_off + 0u, c_in, &out->norm1_g);
+    if (rc != Q4_IMG_OK) { wan_resnet_free(out); return rc; }
+    rc = wan_load_vec_bf16_as_f32(f, base_idx + norm_off + 1u, c_out, &out->norm2_g);
+    if (rc != Q4_IMG_OK) { wan_resnet_free(out); return rc; }
+    return Q4_IMG_OK;
+}
+
+static bool wan_vae_file_has_full_decoder(const q4_img_file_t *f) {
+    if (!f || f->hdr.arch_id != (uint32_t)Q4_IMG_ARCH_VAE_QWEN_WAN || f->tensor_count < 146u) {
+        return false;
+    }
+    return (f->tensors[0].qtype == (uint16_t)Q4_QT_BF16 && f->tensors[0].dims[0] == 384u &&
+            f->tensors[3].qtype == (uint16_t)Q4_QT_BF16 && f->tensors[3].dims[0] == 4u &&
+            f->tensors[11].qtype == (uint16_t)Q4_QT_BF16 && f->tensors[11].dims[0] == 16u);
+}
+
+static int wan_decoder_load(const q4_img_file_t *f, wan_decoder_t **out_dec) {
+    *out_dec = NULL;
+    if (!wan_vae_file_has_full_decoder(f)) return Q4_IMG_ERR_FORMAT;
+    wan_decoder_t *d = (wan_decoder_t *)calloc(1u, sizeof(*d));
+    if (!d) return Q4_IMG_ERR_OOM;
+
+    int rc = Q4_IMG_OK;
+    if ((rc = wan_load_conv(f, 10u, 11u,  16u,  16u, 1u, 1u, 1u, &d->post_quant))   != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_conv(f,  0u,  1u, 384u,  16u, 3u, 3u, 3u, &d->conv_in))      != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 19u, 384u, 384u, false, &d->mid_res0))             != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_vec_bf16_as_f32(f, 14u, 384u, &d->mid_attn0.norm_g))         != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_conv(f, 15u, 16u, 384u, 384u, 1u, 1u, 1u, &d->mid_attn0.proj))   != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_conv(f, 17u, 18u, 1152u, 384u, 1u, 1u, 1u, &d->mid_attn0.to_qkv)) != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 64u, 384u, 384u, false, &d->mid_res1))             != Q4_IMG_OK) goto fail;
+
+    /* up_blocks.0 (384 -> 384, resample -> 192; skip time_conv [45..46] for T=1!) */
+    if ((rc = wan_load_resnet(f, 25u, 384u, 384u, false, &d->up0_res[0]))           != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 31u, 384u, 384u, false, &d->up0_res[1]))           != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 37u, 384u, 384u, false, &d->up0_res[2]))           != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_conv(f, 43u, 44u, 192u, 384u, 1u, 3u, 3u, &d->up0_resample)) != Q4_IMG_OK) goto fail;
+
+    /* up_blocks.1 (res0: 192->384 + shortcut; res1..2: 384->384; resample -> 192; skip time_conv [92..93]!) */
+    if ((rc = wan_load_resnet(f, 70u, 192u, 384u, true,  &d->up1_res[0]))           != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 78u, 384u, 384u, false, &d->up1_res[1]))           != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 84u, 384u, 384u, false, &d->up1_res[2]))           != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_conv(f, 90u, 91u, 192u, 384u, 1u, 3u, 3u, &d->up1_resample)) != Q4_IMG_OK) goto fail;
+
+    /* up_blocks.2 (192 -> 192, resample -> 96) */
+    if ((rc = wan_load_resnet(f, 106u, 192u, 192u, false, &d->up2_res[0]))          != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 112u, 192u, 192u, false, &d->up2_res[1]))          != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 118u, 192u, 192u, false, &d->up2_res[2]))          != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_conv(f, 124u, 125u, 96u, 192u, 1u, 3u, 3u, &d->up2_resample)) != Q4_IMG_OK) goto fail;
+
+    /* up_blocks.3 (96 -> 96, no upsampler) */
+    if ((rc = wan_load_resnet(f, 128u, 96u, 96u, false, &d->up3_res[0]))            != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 134u, 96u, 96u, false, &d->up3_res[1]))            != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_resnet(f, 140u, 96u, 96u, false, &d->up3_res[2]))            != Q4_IMG_OK) goto fail;
+
+    /* norm_out + conv_out (96 -> 4 RGBA) */
+    if ((rc = wan_load_vec_bf16_as_f32(f, 4u, 96u, &d->norm_out_g))                 != Q4_IMG_OK) goto fail;
+    if ((rc = wan_load_conv(f, 2u, 3u, 4u, 96u, 3u, 3u, 3u, &d->conv_out))          != Q4_IMG_OK) goto fail;
+
+    *out_dec = d;
+    return Q4_IMG_OK;
+
+fail:
+    wan_decoder_free(d);
+    return rc;
+}
+
+/* Exact AutoencoderKLQwenImage WanRMS_norm: F.normalize(x, dim=1, eps=1e-12) * sqrt(C) * gamma */
+typedef struct wan_rms_job {
+    const float *x;
+    const float *gamma;
+    float       *y;
+    uint32_t     C;
+    size_t       sp;
+    double       sqrt_c;
+} wan_rms_job_t;
+
+static void wan_rms_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const wan_rms_job_t *j = (const wan_rms_job_t *)arg;
+    const size_t sp = j->sp;
+    const size_t p0 = (sp * tid) / nt;
+    const size_t p1 = (sp * (tid + 1u)) / nt;
+    const uint32_t C = j->C;
+    for (size_t p = p0; p < p1; p++) {
+        double sum_sq = 0.0;
+        for (uint32_t c = 0u; c < C; c++) {
+            double v = (double)j->x[(size_t)c * sp + p];
+            sum_sq += v * v;
+        }
+        double denom = sqrt(sum_sq);
+        if (denom < 1e-12) denom = 1e-12;
+        const float sc = (float)(j->sqrt_c / denom);
+        for (uint32_t c = 0u; c < C; c++) {
+            j->y[(size_t)c * sp + p] = j->x[(size_t)c * sp + p] * sc * j->gamma[c];
+        }
+    }
+}
+
+static void wan_rmsnorm_chw(const float *x, const float *gamma, float *y,
+                            uint32_t C, uint32_t H, uint32_t W) {
+    const size_t sp = (size_t)H * (size_t)W;
+    wan_rms_job_t job = { x, gamma, y, C, sp, sqrt((double)C) };
+    q4_img_parallel_run((sp >= 256u) ? 8u : 1u, wan_rms_worker, &job);
+}
+
+typedef struct wan_im2col_job {
+    const float *x_chw;
+    float       *x_col;
+    uint32_t     C_in;
+    uint32_t     K;
+    uint32_t     H;
+    uint32_t     W;
+    size_t       sp;
+    size_t       p0;
+    uint32_t     mc;
+    bool         is_1x1;
+} wan_im2col_job_t;
+
+static void wan_im2col_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const wan_im2col_job_t *j = (const wan_im2col_job_t *)arg;
+    const uint32_t m0 = (uint32_t)(((uint64_t)j->mc * tid) / nt);
+    const uint32_t m1 = (uint32_t)(((uint64_t)j->mc * (tid + 1u)) / nt);
+    if (m0 >= m1) return;
+    const uint32_t C_in = j->C_in, K = j->K, H = j->H, W = j->W;
+    const size_t sp = j->sp, p0 = j->p0;
+
+    if (j->is_1x1) {
+        for (uint32_t m = m0; m < m1; m++) {
+            const size_t pos = p0 + m;
+            float *dst = j->x_col + (size_t)m * K;
+            for (uint32_t ci = 0u; ci < C_in; ci++) {
+                dst[ci] = j->x_chw[(size_t)ci * sp + pos];
+            }
+        }
+    } else {
+        memset(j->x_col + (size_t)m0 * K, 0, (size_t)(m1 - m0) * K * sizeof(float));
+        for (uint32_t m = m0; m < m1; m++) {
+            const size_t pos = p0 + m;
+            const int32_t oy = (int32_t)(pos / W);
+            const int32_t ox = (int32_t)(pos % W);
+            float *dst_m = j->x_col + (size_t)m * K;
+            for (uint32_t ci = 0u; ci < C_in; ci++) {
+                const float *xc = j->x_chw + (size_t)ci * sp;
+                float *dc = dst_m + (size_t)ci * 9u;
+                for (int32_t ky = 0; ky < 3; ky++) {
+                    const int32_t iy = oy + ky - 1;
+                    if (iy < 0 || iy >= (int32_t)H) continue;
+                    const float *xrow = xc + (size_t)iy * W;
+                    float *drow = dc + (size_t)ky * 3u;
+                    for (int32_t kx = 0; kx < 3; kx++) {
+                        const int32_t ix = ox + kx - 1;
+                        if (ix < 0 || ix >= (int32_t)W) continue;
+                        drow[kx] = xrow[ix];
+                    }
+                }
+            }
+        }
+    }
+}
+
+typedef struct wan_scatter_job {
+    const float *y_blk;
+    const float *res_chw;
+    float       *y_chw;
+    uint32_t     C_out;
+    size_t       sp;
+    size_t       p0;
+    uint32_t     mc;
+} wan_scatter_job_t;
+
+static void wan_scatter_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const wan_scatter_job_t *j = (const wan_scatter_job_t *)arg;
+    const uint32_t C_out = j->C_out, mc = j->mc;
+    const size_t sp = j->sp, p0 = j->p0;
+    const uint32_t c0 = (uint32_t)(((uint64_t)C_out * tid) / nt);
+    const uint32_t c1 = (uint32_t)(((uint64_t)C_out * (tid + 1u)) / nt);
+    for (uint32_t co = c0; co < c1; co++) {
+        float *yo = j->y_chw + (size_t)co * sp + p0;
+        const float *ro = j->res_chw ? (j->res_chw + (size_t)co * sp + p0) : NULL;
+        if (ro) {
+            for (uint32_t m = 0u; m < mc; m++) yo[m] = j->y_blk[(size_t)m * C_out + co] + ro[m];
+        } else {
+            for (uint32_t m = 0u; m < mc; m++) yo[m] = j->y_blk[(size_t)m * C_out + co];
+        }
+    }
+}
+
+/* Chunked parallel im2col + zero-churn persistent RPCMEM Hexagon HMX BF16 GEMM (or 8T CPU SGEMM) */
+static int wan_conv2d_run(q4_img_fastrpc_t *rpc,
+                          const wan_conv_w_t *cw,
+                          const float *x_chw,
+                          const float *res_chw,
+                          float *y_chw,
+                          uint32_t H,
+                          uint32_t W) {
+    const uint32_t C_in  = cw->c_in;
+    const uint32_t C_out = cw->c_out;
+    const uint32_t K     = C_in * cw->k_h * cw->k_w;
+    const size_t   sp    = (size_t)H * (size_t)W;
+
+    /* Check if Hexagon HMX BF16 offload is active & aligned (using persistent RPCMEM scratch!) */
+    bool     use_dsp  = false;
+    void    *dsp_w_h  = NULL;
+    uint64_t dsp_w_va = 0ULL;
+    bool     dsp_w_40 = false;
+    void    *dsp_io_h = NULL;
+    uint64_t dsp_io_va = 0ULL;
+    bool     dsp_io_40 = false;
+
+    uint32_t M_chunk = (sp > 512u) ? 512u : (uint32_t)sp;
+    size_t x_al = 0u, y_al = 0u, b_al = 0u;
+    const size_t w_bf16_bytes = (size_t)C_out * K * sizeof(uint16_t);
+    if (rpc && (C_out & 31u) == 0u && (K & 31u) == 0u) {
+        q4_img_dsp_caps_t caps;
+        q4_img_fastrpc_get_caps(rpc, &caps);
+        if (caps.dsp_active) {
+            size_t t_m = (16u * 1024u * 1024u) / ((size_t)K * sizeof(float));
+            if (t_m > 4096u) t_m = 4096u;
+            if (t_m > 64u)   t_m &= ~(size_t)63u;
+            if (t_m < 256u)  t_m = 256u;
+            if (t_m > sp)    t_m = sp;
+            const uint32_t dsp_m = (uint32_t)t_m;
+            const size_t xa = ((size_t)dsp_m * K * sizeof(float) + 4095u) & ~(size_t)4095u;
+            const size_t ya = ((size_t)dsp_m * C_out * sizeof(float) + 4095u) & ~(size_t)4095u;
+            const size_t ba = cw->b_f32 ? (((size_t)C_out * sizeof(float) + 4095u) & ~(size_t)4095u) : 0u;
+
+            if (q4_img_fastrpc_get_scratch(rpc, Q4_IMG_RPC_SCRATCH_WEIGHT, w_bf16_bytes, false,
+                                           &dsp_w_h, &dsp_w_va, &dsp_w_40) == Q4_IMG_OK &&
+                dsp_w_h && dsp_w_va != 0ULL && !dsp_w_40 &&
+                q4_img_fastrpc_get_scratch(rpc, Q4_IMG_RPC_SCRATCH_ACT, xa + ya + ba, false,
+                                           &dsp_io_h, &dsp_io_va, &dsp_io_40) == Q4_IMG_OK &&
+                dsp_io_h && dsp_io_va != 0ULL && !dsp_io_40) {
+                memcpy(dsp_w_h, cw->w_bf16, w_bf16_bytes);
+                if (cw->b_f32) memcpy((uint8_t *)dsp_io_h + xa + ya, cw->b_f32, (size_t)C_out * sizeof(float));
+                M_chunk = dsp_m;
+                x_al    = xa;
+                y_al    = ya;
+                b_al    = ba;
+                use_dsp = true;
+            }
+        }
+    }
+
+    float *w_f32      = NULL;
+    float *heap_x_col = NULL;
+    float *heap_y_blk = NULL;
+    float *x_col      = NULL;
+    float *y_blk      = NULL;
+
+    if (use_dsp) {
+        x_col = (float *)dsp_io_h;
+        y_blk = (float *)((uint8_t *)dsp_io_h + x_al);
+    } else {
+        w_f32      = (float *)malloc((size_t)C_out * K * sizeof(float));
+        heap_x_col = (float *)malloc((size_t)M_chunk * K * sizeof(float));
+        heap_y_blk = (float *)malloc((size_t)M_chunk * C_out * sizeof(float));
+        if (!w_f32 || !heap_x_col || !heap_y_blk) {
+            free(w_f32); free(heap_x_col); free(heap_y_blk);
+            return Q4_IMG_ERR_OOM;
+        }
+        const size_t nw = (size_t)C_out * K;
+        for (size_t i = 0u; i < nw; i++) w_f32[i] = q4_img_bf16_to_f32(cw->w_bf16[i]);
+        x_col = heap_x_col;
+        y_blk = heap_y_blk;
+    }
+
+    q4_img_gemm_params_t gp;
+    memset(&gp, 0, sizeof(gp));
+    if (use_dsp) {
+        gp.w.base_va64   = dsp_w_va;
+        gp.w.bias_va64   = (cw->b_f32 && b_al > 0u) ? (dsp_io_va + x_al + y_al) : 0ULL;
+        gp.w.n_rows      = C_out;
+        gp.w.k_cols      = K;
+        gp.w.qtype       = (uint16_t)Q4_QT_BF16;
+        gp.w.layout_mode = (uint8_t)Q4_LAYOUT_ROW_MAJOR;
+        gp.x_va          = dsp_io_va;
+        gp.y_va          = dsp_io_va + x_al;
+        gp.y_stride      = C_out;
+    }
+
+    const bool is_1x1 = (cw->k_h == 1u && cw->k_w == 1u);
+    for (size_t p0 = 0u; p0 < sp; p0 += M_chunk) {
+        const uint32_t mc = (uint32_t)((p0 + M_chunk <= sp) ? M_chunk : (sp - p0));
+        wan_im2col_job_t ij = { x_chw, x_col, C_in, K, H, W, sp, p0, mc, is_1x1 };
+        q4_img_parallel_run((mc >= 64u) ? 8u : 1u, wan_im2col_worker, &ij);
+
+        if (use_dsp) {
+            gp.m_tokens = mc;
+            uint64_t pc = 0ULL;
+            if (q4_img_fastrpc_gemm(rpc, &gp, &pc) != Q4_IMG_OK) {
+                /* Seamless CPU fallback on DSP error */
+                use_dsp = false;
+                w_f32 = (float *)malloc((size_t)C_out * K * sizeof(float));
+                if (!w_f32) {
+                    free(heap_x_col); free(heap_y_blk);
+                    return Q4_IMG_ERR_OOM;
+                }
+                for (size_t i = 0u; i < (size_t)C_out * K; i++) w_f32[i] = q4_img_bf16_to_f32(cw->w_bf16[i]);
+                q4_img_gemm_f32_mt(x_col, w_f32, cw->b_f32, y_blk, mc, C_out, K, C_out, false);
+            }
+        } else {
+            q4_img_gemm_f32_mt(x_col, w_f32, cw->b_f32, y_blk, mc, C_out, K, C_out, false);
+        }
+
+        wan_scatter_job_t sj = { y_blk, res_chw, y_chw, C_out, sp, p0, mc };
+        q4_img_parallel_run((C_out >= 16u && mc >= 64u) ? 8u : 1u, wan_scatter_worker, &sj);
+    }
+
+    free(heap_x_col);
+    free(heap_y_blk);
+    free(w_f32);
+    return Q4_IMG_OK;
+}
+
+static int wan_resnet_run(q4_img_fastrpc_t *rpc, const wan_resnet_w_t *r,
+                          const float *x_in, float *y_out, uint32_t H, uint32_t W) {
+    const uint32_t ci = r->conv1.c_in;
+    const uint32_t co = r->conv1.c_out;
+    const size_t   sp = (size_t)H * (size_t)W;
+
+    float *tmp_in  = (float *)malloc((size_t)ci * sp * sizeof(float));
+    float *tmp_mid = (float *)malloc((size_t)co * sp * sizeof(float));
+    float *tmp_n2  = (float *)malloc((size_t)co * sp * sizeof(float));
+    float *sc_buf  = r->has_shortcut ? (float *)malloc((size_t)co * sp * sizeof(float)) : NULL;
+    if (!tmp_in || !tmp_mid || !tmp_n2 || (r->has_shortcut && !sc_buf)) {
+        free(tmp_in); free(tmp_mid); free(tmp_n2); free(sc_buf);
+        return Q4_IMG_ERR_OOM;
+    }
+
+    wan_rmsnorm_chw(x_in, r->norm1_g, tmp_in, ci, H, W);
+    q4_img_silu_inplace(tmp_in, (size_t)ci * sp);
+    int rc = wan_conv2d_run(rpc, &r->conv1, tmp_in, NULL, tmp_mid, H, W);
+    free(tmp_in);
+    if (rc != Q4_IMG_OK) { free(tmp_mid); free(tmp_n2); free(sc_buf); return rc; }
+
+    wan_rmsnorm_chw(tmp_mid, r->norm2_g, tmp_n2, co, H, W);
+    free(tmp_mid);
+    q4_img_silu_inplace(tmp_n2, (size_t)co * sp);
+
+    const float *res_ptr = x_in;
+    if (r->has_shortcut) {
+        rc = wan_conv2d_run(rpc, &r->shortcut, x_in, NULL, sc_buf, H, W);
+        if (rc != Q4_IMG_OK) { free(tmp_n2); free(sc_buf); return rc; }
+        res_ptr = sc_buf;
+    }
+    rc = wan_conv2d_run(rpc, &r->conv2, tmp_n2, res_ptr, y_out, H, W);
+    free(tmp_n2);
+    free(sc_buf);
+    return rc;
+}
+
+static int wan_mid_attn_run(q4_img_fastrpc_t *rpc, const wan_attn_w_t *a,
+                            float *x_io, uint32_t H, uint32_t W) {
+    const uint32_t C = 384u;
+    const size_t   S = (size_t)H * (size_t)W;
+    float *h    = (float *)malloc((size_t)C * S * sizeof(float));
+    float *qkv  = (float *)malloc((size_t)(3u * C) * S * sizeof(float));
+    float *Q    = (float *)malloc(S * C * sizeof(float));
+    float *K    = (float *)malloc(S * C * sizeof(float));
+    float *V    = (float *)malloc(S * C * sizeof(float));
+    float *O    = (float *)malloc(S * C * sizeof(float));
+    float *o_ch = (float *)malloc((size_t)C * S * sizeof(float));
+    if (!h || !qkv || !Q || !K || !V || !O || !o_ch) {
+        free(h); free(qkv); free(Q); free(K); free(V); free(O); free(o_ch);
+        return Q4_IMG_ERR_OOM;
+    }
+
+    wan_rmsnorm_chw(x_io, a->norm_g, h, C, H, W);
+    int rc = wan_conv2d_run(rpc, &a->to_qkv, h, NULL, qkv, H, W);
+    free(h);
+    if (rc != Q4_IMG_OK) { free(qkv); free(Q); free(K); free(V); free(O); free(o_ch); return rc; }
+
+    /* Split [3*C, S] -> Q, K, V in [S, C] */
+    for (size_t p = 0u; p < S; p++) {
+        float *qp = Q + p * C;
+        float *kp = K + p * C;
+        float *vp = V + p * C;
+        for (uint32_t c = 0u; c < C; c++) {
+            qp[c] = qkv[(size_t)(0u * C + c) * S + p];
+            kp[c] = qkv[(size_t)(1u * C + c) * S + p];
+            vp[c] = qkv[(size_t)(2u * C + c) * S + p];
+        }
+    }
+    free(qkv);
+
+    rc = q4_img_gqa_attention(NULL, Q, K, V, O, NULL, (uint32_t)S, (uint32_t)S,
+                              1u, 1u, C, false, false, NULL);
+    free(Q); free(K); free(V);
+    if (rc != Q4_IMG_OK) { free(O); free(o_ch); return rc; }
+
+    for (uint32_t c = 0u; c < C; c++) {
+        float *dst = o_ch + (size_t)c * S;
+        for (size_t p = 0u; p < S; p++) dst[p] = O[p * C + c];
+    }
+    free(O);
+
+    rc = wan_conv2d_run(rpc, &a->proj, o_ch, x_io, x_io, H, W);
+    free(o_ch);
+    return rc;
+}
+
+typedef struct wan_up2x_job {
+    const float *x_in;
+    float       *up;
+    uint32_t     C_in;
+    uint32_t     H;
+    uint32_t     W;
+    size_t       sp1;
+    size_t       sp2;
+} wan_up2x_job_t;
+
+static void wan_up2x_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const wan_up2x_job_t *j = (const wan_up2x_job_t *)arg;
+    const uint32_t c0 = (uint32_t)(((uint64_t)j->C_in * tid) / nt);
+    const uint32_t c1 = (uint32_t)(((uint64_t)j->C_in * (tid + 1u)) / nt);
+    const uint32_t H = j->H, W = j->W, W2 = W * 2u;
+    for (uint32_t c = c0; c < c1; c++) {
+        const float *src = j->x_in + (size_t)c * j->sp1;
+        float       *dst = j->up   + (size_t)c * j->sp2;
+        for (uint32_t iy = 0u; iy < H; iy++) {
+            const float *srow = src + (size_t)iy * W;
+            float *d0 = dst + (size_t)(iy * 2u + 0u) * W2;
+            float *d1 = dst + (size_t)(iy * 2u + 1u) * W2;
+            for (uint32_t ix = 0u; ix < W; ix++) {
+                const float v = srow[ix];
+                d0[ix * 2u + 0u] = v;
+                d0[ix * 2u + 1u] = v;
+                d1[ix * 2u + 0u] = v;
+                d1[ix * 2u + 1u] = v;
+            }
+        }
+    }
+}
+
+static int wan_upsample_2x_and_resample(q4_img_fastrpc_t *rpc, const wan_conv_w_t *resamp,
+                                        const float *x_in, uint32_t C_in, uint32_t H, uint32_t W,
+                                        float **out_buf) {
+    *out_buf = NULL;
+    const uint32_t H2 = H * 2u, W2 = W * 2u;
+    const size_t sp1 = (size_t)H * W;
+    const size_t sp2 = (size_t)H2 * W2;
+
+    float *up = (float *)malloc((size_t)C_in * sp2 * sizeof(float));
+    float *y  = (float *)malloc((size_t)resamp->c_out * sp2 * sizeof(float));
+    if (!up || !y) { free(up); free(y); return Q4_IMG_ERR_OOM; }
+
+    wan_up2x_job_t uj = { x_in, up, C_in, H, W, sp1, sp2 };
+    q4_img_parallel_run((C_in >= 16u) ? 8u : 1u, wan_up2x_worker, &uj);
+
+    int rc = wan_conv2d_run(rpc, resamp, up, NULL, y, H2, W2);
+    free(up);
+    if (rc != Q4_IMG_OK) { free(y); return rc; }
+    *out_buf = y;
+    return Q4_IMG_OK;
+}
+
+static int wan_decoder_run_tile_rgba(const wan_decoder_t *d,
+                                     q4_img_fastrpc_t *rpc,
+                                     const float *latents_chw,
+                                     uint32_t lh,
+                                     uint32_t lw,
+                                     bool divide_by_scaling_factor,
+                                     bool clamp_neg1_pos1,
+                                     float *out_rgba_f32) {
+    uint32_t H = lh, W = lw;
+    const size_t sp0 = (size_t)H * W;
+    float *z = (float *)malloc(16u * sp0 * sizeof(float));
+    float *p = (float *)malloc(16u * sp0 * sizeof(float));
+    if (!z || !p) { free(z); free(p); return Q4_IMG_ERR_OOM; }
+    if (divide_by_scaling_factor) {
+        const float inv_s = 1.0f / Q4_WAN_VAE_SCALING_FACTOR;
+        for (size_t i = 0u; i < 16u * sp0; i++) z[i] = latents_chw[i] * inv_s;
+    } else {
+        memcpy(z, latents_chw, 16u * sp0 * sizeof(float));
+    }
+
+    int rc = wan_conv2d_run(rpc, &d->post_quant, z, NULL, p, H, W);
+    free(z);
+    if (rc != Q4_IMG_OK) { free(p); return rc; }
+
+    float *cur = (float *)malloc(384u * sp0 * sizeof(float));
+    float *nxt = (float *)malloc(384u * sp0 * sizeof(float));
+    if (!cur || !nxt) { free(p); free(cur); free(nxt); return Q4_IMG_ERR_OOM; }
+
+    rc = wan_conv2d_run(rpc, &d->conv_in, p, NULL, cur, H, W);
+    free(p);
+    if (rc != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+
+    /* mid_block: res0 -> attn0 -> res1 */
+    if ((rc = wan_resnet_run(rpc, &d->mid_res0, cur, nxt, H, W)) != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+    { float *sw = cur; cur = nxt; nxt = sw; }
+    if ((rc = wan_mid_attn_run(rpc, &d->mid_attn0, cur, H, W))   != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+    if ((rc = wan_resnet_run(rpc, &d->mid_res1, cur, nxt, H, W)) != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+    { float *sw = cur; cur = nxt; nxt = sw; }
+
+    /* up_blocks.0: 3 resnets (384) -> 2x upsample + resample (384 -> 192) */
+    for (int i = 0; i < 3; i++) {
+        if ((rc = wan_resnet_run(rpc, &d->up0_res[i], cur, nxt, H, W)) != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+        float *sw = cur; cur = nxt; nxt = sw;
+    }
+    free(nxt);
+    nxt = NULL;
+    float *up0 = NULL;
+    rc = wan_upsample_2x_and_resample(rpc, &d->up0_resample, cur, 384u, H, W, &up0);
+    free(cur);
+    if (rc != Q4_IMG_OK) return rc;
+    H *= 2u; W *= 2u;
+    cur = up0; /* [192, H, W] */
+
+    /* up_blocks.1: res0 (192->384 w/ shortcut), res1..2 (384->384) -> 2x + resample (384->192) */
+    const size_t sp1 = (size_t)H * W;
+    nxt = (float *)malloc(384u * sp1 * sizeof(float));
+    if (!nxt) { free(cur); return Q4_IMG_ERR_OOM; }
+    rc = wan_resnet_run(rpc, &d->up1_res[0], cur, nxt, H, W);
+    free(cur);
+    if (rc != Q4_IMG_OK) { free(nxt); return rc; }
+    cur = nxt; /* [384, H, W] */
+    nxt = (float *)malloc(384u * sp1 * sizeof(float));
+    if (!nxt) { free(cur); return Q4_IMG_ERR_OOM; }
+    for (int i = 1; i < 3; i++) {
+        if ((rc = wan_resnet_run(rpc, &d->up1_res[i], cur, nxt, H, W)) != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+        float *sw = cur; cur = nxt; nxt = sw;
+    }
+    free(nxt);
+    nxt = NULL;
+    float *up1 = NULL;
+    rc = wan_upsample_2x_and_resample(rpc, &d->up1_resample, cur, 384u, H, W, &up1);
+    free(cur);
+    if (rc != Q4_IMG_OK) return rc;
+    H *= 2u; W *= 2u;
+    cur = up1; /* [192, H, W] */
+
+    /* up_blocks.2: 3 resnets (192->192) -> 2x + resample (192->96) */
+    const size_t sp2 = (size_t)H * W;
+    nxt = (float *)malloc(192u * sp2 * sizeof(float));
+    if (!nxt) { free(cur); return Q4_IMG_ERR_OOM; }
+    for (int i = 0; i < 3; i++) {
+        if ((rc = wan_resnet_run(rpc, &d->up2_res[i], cur, nxt, H, W)) != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+        float *sw = cur; cur = nxt; nxt = sw;
+    }
+    free(nxt);
+    nxt = NULL;
+    float *up2 = NULL;
+    rc = wan_upsample_2x_and_resample(rpc, &d->up2_resample, cur, 192u, H, W, &up2);
+    free(cur);
+    if (rc != Q4_IMG_OK) return rc;
+    H *= 2u; W *= 2u;
+    cur = up2; /* [96, H, W] */
+
+    /* up_blocks.3: 3 resnets (96->96) */
+    const size_t sp3 = (size_t)H * W;
+    nxt = (float *)malloc(96u * sp3 * sizeof(float));
+    if (!nxt) { free(cur); return Q4_IMG_ERR_OOM; }
+    for (int i = 0; i < 3; i++) {
+        if ((rc = wan_resnet_run(rpc, &d->up3_res[i], cur, nxt, H, W)) != Q4_IMG_OK) { free(cur); free(nxt); return rc; }
+        float *sw = cur; cur = nxt; nxt = sw;
+    }
+
+    /* decoder.norm_out -> SiLU -> decoder.conv_out (96 -> 4 RGBA) */
+    wan_rmsnorm_chw(cur, d->norm_out_g, nxt, 96u, H, W);
+    free(cur);
+    q4_img_silu_inplace(nxt, 96u * sp3);
+    rc = wan_conv2d_run(rpc, &d->conv_out, nxt, NULL, out_rgba_f32, H, W);
+    free(nxt);
+    if (rc != Q4_IMG_OK) return rc;
+
+    if (clamp_neg1_pos1) {
+        const size_t n4 = 4u * sp3;
+        for (size_t i = 0u; i < n4; i++) {
+            float v = out_rgba_f32[i];
+            if (!(v == v)) v = 0.0f;
+            else if (v < -1.0f) v = -1.0f;
+            else if (v >  1.0f) v =  1.0f;
+            out_rgba_f32[i] = v;
+        }
+    }
+    return Q4_IMG_OK;
+}
+
+int q4_img_wan_vae_decode_rgba_f32(const q4_img_file_t *vae_file,
+                                   q4_img_fastrpc_t *rpc,
+                                   const float *latents_chw,
+                                   uint32_t h_lat,
+                                   uint32_t w_lat,
+                                   bool divide_by_scaling_factor,
+                                   bool clamp_neg1_pos1,
+                                   float *out_rgba_f32) {
+    if (!vae_file || !latents_chw || !out_rgba_f32 || h_lat == 0u || w_lat == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    wan_decoder_t *dec = NULL;
+    int rc = wan_decoder_load(vae_file, &dec);
+    if (rc != Q4_IMG_OK) return rc;
+    rc = wan_decoder_run_tile_rgba(dec, rpc, latents_chw, h_lat, w_lat,
+                                   divide_by_scaling_factor, clamp_neg1_pos1, out_rgba_f32);
+    q4_img_fastrpc_release_scratch(rpc);
+    wan_decoder_free(dec);
+    return rc;
+}
+
+/* =========================================================================
+ * 6. Built-In VAE Decode / Encode (Real WanVAE + Synthetic Unit Fallback)
  * ========================================================================= */
 
 typedef struct builtin_vae_ctx {
     const q4_img_file_t *vae_file;
+    q4_img_fastrpc_t    *rpc;
+    wan_decoder_t       *wan_dec;
     bool                 is_flux2_bn;
     uint32_t             groups;
 } builtin_vae_ctx_t;
+
+static int wan_vae_tile_decode_cb(const float *tile_lat,
+                                  uint32_t c,
+                                  uint32_t lh,
+                                  uint32_t lw,
+                                  float *tile_rgb_f32,
+                                  uint32_t oh,
+                                  uint32_t ow,
+                                  void *user) {
+    const builtin_vae_ctx_t *vc = (const builtin_vae_ctx_t *)user;
+    if (!vc || !vc->wan_dec || c != 16u || oh != lh * 8u || ow != lw * 8u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    const size_t osp = (size_t)oh * (size_t)ow;
+    float *rgba = (float *)malloc(4u * osp * sizeof(float));
+    if (!rgba) return Q4_IMG_ERR_OOM;
+    int rc = wan_decoder_run_tile_rgba(vc->wan_dec, vc->rpc, tile_lat, lh, lw,
+                                       true, true, rgba);
+    if (rc == Q4_IMG_OK) {
+        /* Map RGB channels 0..2 from [-1, 1] -> [0, 1] for feathered tile stitcher */
+        for (uint32_t ch = 0u; ch < 3u; ch++) {
+            const float *src = rgba + (size_t)ch * osp;
+            float       *dst = tile_rgb_f32 + (size_t)ch * osp;
+            for (size_t i = 0u; i < osp; i++) dst[i] = (src[i] + 1.0f) * 0.5f;
+        }
+    }
+    free(rgba);
+    return rc;
+}
 
 static int builtin_vae_tile_decode(const float *tile_lat,
                                    uint32_t c,
@@ -447,14 +1250,15 @@ static int builtin_vae_tile_decode(const float *tile_lat,
     return Q4_IMG_OK;
 }
 
-int q4_img_vae_decode_image(const q4_img_file_t *vae_file,
-                            const float *latents_hwc,
-                            uint32_t w_lat,
-                            uint32_t h_lat,
-                            uint32_t c_lat,
-                            uint32_t out_w,
-                            uint32_t out_h,
-                            uint8_t *out_rgb_u8) {
+int q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
+                               q4_img_fastrpc_t *rpc,
+                               const float *latents_hwc,
+                               uint32_t w_lat,
+                               uint32_t h_lat,
+                               uint32_t c_lat,
+                               uint32_t out_w,
+                               uint32_t out_h,
+                               uint8_t *out_rgb_u8) {
     if (!latents_hwc || !out_rgb_u8 || w_lat == 0u || h_lat == 0u ||
         c_lat == 0u || out_w == 0u || out_h == 0u) {
         return Q4_IMG_ERR_ARG;
@@ -509,13 +1313,27 @@ int q4_img_vae_decode_image(const q4_img_file_t *vae_file,
     tp.scale_factor = sf;
 
     builtin_vae_ctx_t vc;
+    memset(&vc, 0, sizeof(vc));
     vc.vae_file    = vae_file;
+    vc.rpc         = rpc;
     vc.is_flux2_bn = flux2_unpatched;
     vc.groups      = (work_c >= 32u && (work_c % 32u) == 0u) ? 32u
                    : ((work_c % 8u) == 0u ? 8u : ((work_c % 4u) == 0u ? 4u : 1u));
 
+    q4_img_vae_tile_fn tile_cb = builtin_vae_tile_decode;
+    if (sf == 8u && work_c == 16u && wan_vae_file_has_full_decoder(vae_file)) {
+        int lrc = wan_decoder_load(vae_file, &vc.wan_dec);
+        if (lrc != Q4_IMG_OK) {
+            free(work_chw);
+            free(rgb_f32);
+            return lrc;
+        }
+        tile_cb = wan_vae_tile_decode_cb;
+    }
+
     int rc = q4_img_vae_decode_tiled(work_chw, work_c, work_h, work_w, &tp,
-                                     builtin_vae_tile_decode, &vc, rgb_f32);
+                                     tile_cb, &vc, rgb_f32);
+    wan_decoder_free(vc.wan_dec);
     free(work_chw);
     if (rc != Q4_IMG_OK) {
         free(rgb_f32);
@@ -541,6 +1359,18 @@ int q4_img_vae_decode_image(const q4_img_file_t *vae_file,
     }
     free(rgb_f32);
     return Q4_IMG_OK;
+}
+
+int q4_img_vae_decode_image(const q4_img_file_t *vae_file,
+                            const float *latents_hwc,
+                            uint32_t w_lat,
+                            uint32_t h_lat,
+                            uint32_t c_lat,
+                            uint32_t out_w,
+                            uint32_t out_h,
+                            uint8_t *out_rgb_u8) {
+    return q4_img_vae_decode_image_ex(vae_file, NULL, latents_hwc, w_lat, h_lat, c_lat,
+                                      out_w, out_h, out_rgb_u8);
 }
 
 int q4_img_vae_encode_image(const q4_img_file_t *vae_file,

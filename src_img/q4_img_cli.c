@@ -25,9 +25,20 @@ static bool cli_progress_cb(uint32_t step,
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --dit <model.q4img> --out <out.png> [options]\n"
+            "       %s --vae <wan_vae.q4img> --vae-only-in <lat.bin> --vae-only-out <rgba.bin> [options]\n"
+            "       %s --dit <ming_dit.q4img> --dit-single-block <id> --load-stage-bin <dir> --dump-stage-bin <dir>\n"
             "Options:\n"
             "  --te <te.q4img>           Optional Text Encoder .q4img\n"
             "  --vae <vae.q4img>         Optional VAE .q4img\n"
+            "  --tokenizer <tok.json>    Optional HuggingFace BPE tokenizer.json\n"
+            "  --token-ids <id,id,...>   Optional explicit comma-separated token IDs\n"
+            "  --dump-stage-bin <dir>    Dump raw FP32 stage outputs for parity verification\n"
+            "  --load-stage-bin <dir>    Load raw FP32 stage inputs for isolated stage parity\n"
+            "  --vae-only-in <lat.bin>   Standalone Gate P3 raw FP32 [16,H/8,W/8] latent input\n"
+            "  --vae-only-out <out.bin>  Standalone Gate P3 raw FP32 [4,H,W] RGBA output\n"
+            "  --vae-no-scale            Skip dividing latent by scaling_factor (for pre-scaled z)\n"
+            "  --dit-single-block <id>   Standalone Gate P2 single S3-DiT block (0..29, 1000..1001, 2000..2001)\n"
+            "  --sigma <F>               Sigma value for --dit-single-block (default 0.9)\n"
             "  --prompt <text>           Generation or edit prompt\n"
             "  --ref-image <in.png>      Optional reference PNG for photo editing\n"
             "  --width <W>               Output width  (default 512, 64..2048)\n"
@@ -38,7 +49,39 @@ static void print_usage(const char *prog) {
             "  --allow-byom              Allow non-commercial BYOM .q4img containers\n"
             "  --no-verify               Skip full payload_sha256 check\n"
             "  --cpu-ref                 Force CPU reference fallback\n",
-            prog ? prog : "q4-img");
+            prog ? prog : "q4-img", prog ? prog : "q4-img", prog ? prog : "q4-img");
+}
+
+static int read_raw_file(const char *path, void **out_buf, size_t *out_sz) {
+    *out_buf = NULL; *out_sz = 0u;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return Q4_IMG_ERR_IO;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return Q4_IMG_ERR_IO; }
+    long sz = ftell(fp);
+    if (sz <= 0L) { fclose(fp); return Q4_IMG_ERR_FORMAT; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return Q4_IMG_ERR_IO; }
+    void *buf = malloc((size_t)sz);
+    if (!buf) { fclose(fp); return Q4_IMG_ERR_OOM; }
+    if (fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return Q4_IMG_ERR_IO; }
+    fclose(fp);
+    *out_buf = buf;
+    *out_sz  = (size_t)sz;
+    return Q4_IMG_OK;
+}
+
+static int write_raw_file(const char *path, const void *buf, size_t sz) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return Q4_IMG_ERR_IO;
+    size_t nw = fwrite(buf, 1u, sz, fp);
+    fclose(fp);
+    return (nw == sz) ? Q4_IMG_OK : Q4_IMG_ERR_IO;
+}
+
+static uint8_t cli_f32_to_u8(float v) {
+    float s = (v * 0.5f + 0.5f) * 255.0f;
+    if (s <= 0.0f) return 0u;
+    if (s >= 255.0f) return 255u;
+    return (uint8_t)(s + 0.5f);
 }
 
 int main(int argc, char **argv) {
@@ -54,6 +97,12 @@ int main(int argc, char **argv) {
     greq.seed        = 42LL;
     greq.progress_cb = cli_progress_cb;
 
+    const char *vae_only_in  = NULL;
+    const char *vae_only_out = NULL;
+    bool        vae_no_scale = false;
+    int         dit_single_blk = -9999;
+    float       dit_single_sig = 0.9f;
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
@@ -66,6 +115,24 @@ int main(int argc, char **argv) {
             ocfg.vae_path = argv[++i];
         } else if (strcmp(argv[i], "--dsp-lib-dir") == 0 && i + 1 < argc) {
             ocfg.dsp_lib_dir = argv[++i];
+        } else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) {
+            greq.tokenizer_json_path = argv[++i];
+        } else if (strcmp(argv[i], "--token-ids") == 0 && i + 1 < argc) {
+            greq.token_ids_csv = argv[++i];
+        } else if (strcmp(argv[i], "--dump-stage-bin") == 0 && i + 1 < argc) {
+            greq.dump_stage_dir = argv[++i];
+        } else if (strcmp(argv[i], "--load-stage-bin") == 0 && i + 1 < argc) {
+            greq.load_stage_dir = argv[++i];
+        } else if (strcmp(argv[i], "--vae-only-in") == 0 && i + 1 < argc) {
+            vae_only_in = argv[++i];
+        } else if (strcmp(argv[i], "--vae-only-out") == 0 && i + 1 < argc) {
+            vae_only_out = argv[++i];
+        } else if (strcmp(argv[i], "--vae-no-scale") == 0) {
+            vae_no_scale = true;
+        } else if (strcmp(argv[i], "--dit-single-block") == 0 && i + 1 < argc) {
+            dit_single_blk = (int)strtol(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--sigma") == 0 && i + 1 < argc) {
+            dit_single_sig = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
             greq.prompt = argv[++i];
         } else if (strcmp(argv[i], "--ref-image") == 0 && i + 1 < argc) {
@@ -91,6 +158,143 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    /* Standalone Gate P3 WanVAE mode */
+    if (vae_only_in && vae_only_out) {
+        if (!ocfg.vae_path) {
+            fprintf(stderr, "[q4-img] --vae-only-in requires --vae <qwen_wan_vae_bf16.q4img>\n");
+            return 2;
+        }
+        q4_img_file_t *vf = NULL;
+        char err[256] = {0};
+        int rc = q4_img_file_open(ocfg.vae_path, ocfg.verify_sha256, ocfg.allow_byom, &vf, err, sizeof(err));
+        if (rc != Q4_IMG_OK || !vf) {
+            fprintf(stderr, "[q4-img] vae open failed (rc=%d): %s\n", rc, err);
+            return 1;
+        }
+        void *lat_raw = NULL; size_t lat_sz = 0u;
+        rc = read_raw_file(vae_only_in, &lat_raw, &lat_sz);
+        if (rc != Q4_IMG_OK) {
+            fprintf(stderr, "[q4-img] failed to read %s\n", vae_only_in);
+            q4_img_file_close(vf);
+            return 1;
+        }
+        const uint32_t h_lat = greq.height / 8u;
+        const uint32_t w_lat = greq.width  / 8u;
+        const size_t expected = (size_t)16u * h_lat * w_lat * sizeof(float);
+        if (lat_sz != expected) {
+            fprintf(stderr, "[q4-img] latent size %zu != expected %zu (16x%ux%u f32)\n",
+                    lat_sz, expected, h_lat, w_lat);
+            free(lat_raw); q4_img_file_close(vf);
+            return 2;
+        }
+        q4_img_dsp_caps_t caps;
+        memset(&caps, 0, sizeof(caps));
+        snprintf(caps.backend_name, sizeof(caps.backend_name), "cpu-ref");
+        q4_img_fastrpc_t *rpc = ocfg.force_cpu_ref ? NULL : q4_img_fastrpc_open(ocfg.dsp_lib_dir, &caps);
+        const size_t sp_out = (size_t)greq.height * (size_t)greq.width;
+        float *rgba = (float *)malloc(4u * sp_out * sizeof(float));
+        if (!rgba) {
+            free(lat_raw); q4_img_fastrpc_close(rpc); q4_img_file_close(vf);
+            return 1;
+        }
+        const uint64_t t0 = q4_img_now_ns();
+        rc = q4_img_wan_vae_decode_rgba_f32(vf, rpc, (const float *)lat_raw,
+                                            h_lat, w_lat, !vae_no_scale, true, rgba);
+        const double ms = (double)(q4_img_now_ns() - t0) * 1e-6;
+        free(lat_raw);
+        if (rc == Q4_IMG_OK) {
+            rc = write_raw_file(vae_only_out, rgba, 4u * sp_out * sizeof(float));
+        }
+        if (rc == Q4_IMG_OK && greq.out_png_path && greq.out_png_path[0]) {
+            uint8_t *rgb = (uint8_t *)malloc(sp_out * 3u);
+            if (rgb) {
+                for (size_t p = 0u; p < sp_out; p++) {
+                    rgb[p * 3u + 0u] = cli_f32_to_u8(rgba[0u * sp_out + p]);
+                    rgb[p * 3u + 1u] = cli_f32_to_u8(rgba[1u * sp_out + p]);
+                    rgb[p * 3u + 2u] = cli_f32_to_u8(rgba[2u * sp_out + p]);
+                }
+                rc = q4_img_write_png_rgb(greq.out_png_path, rgb, greq.width, greq.height, "WanVAE-P3");
+                free(rgb);
+            }
+        }
+        free(rgba);
+        q4_img_fastrpc_close(rpc);
+        q4_img_file_close(vf);
+        if (rc != Q4_IMG_OK) {
+            fprintf(stderr, "[q4-img] standalone WanVAE decode failed (rc=%d)\n", rc);
+            return 1;
+        }
+        printf("{\"ok\":true,\"mode\":\"vae-only\",\"backend\":\"%s\",\"width\":%u,\"height\":%u,\"ms\":%.2f,\"out\":\"%s\"}\n",
+               caps.backend_name, greq.width, greq.height, ms, vae_only_out);
+        return 0;
+    }
+
+    /* Standalone Gate P2 single Ming S3-DiT block parity mode */
+    if (dit_single_blk != -9999) {
+        if (!ocfg.dit_path || !greq.load_stage_dir || !greq.dump_stage_dir) {
+            fprintf(stderr, "[q4-img] --dit-single-block requires --dit, --load-stage-bin, --dump-stage-bin\n");
+            return 2;
+        }
+        q4_img_file_t *df = NULL;
+        char err[256] = {0};
+        int rc = q4_img_file_open(ocfg.dit_path, ocfg.verify_sha256, ocfg.allow_byom, &df, err, sizeof(err));
+        if (rc != Q4_IMG_OK || !df) {
+            fprintf(stderr, "[q4-img] dit open failed (rc=%d): %s\n", rc, err);
+            return 1;
+        }
+        char px[768], pp[768], pm[768], po[768];
+        snprintf(px, sizeof(px), "%s/block_in_x.bin",   greq.load_stage_dir);
+        snprintf(pp, sizeof(pp), "%s/block_in_pos.bin", greq.load_stage_dir);
+        snprintf(pm, sizeof(pm), "%s/block_in_mask.bin", greq.load_stage_dir);
+        snprintf(po, sizeof(po), "%s/block_out_x.bin",  greq.dump_stage_dir);
+        void *x_raw = NULL, *pos_raw = NULL, *mask_raw = NULL;
+        size_t x_sz = 0u, pos_sz = 0u, mask_sz = 0u;
+        if (read_raw_file(px, &x_raw, &x_sz) != Q4_IMG_OK ||
+            read_raw_file(pp, &pos_raw, &pos_sz) != Q4_IMG_OK ||
+            (x_sz % (3840u * sizeof(float))) != 0u) {
+            fprintf(stderr, "[q4-img] failed to load block_in_x.bin / block_in_pos.bin\n");
+            free(x_raw); free(pos_raw); q4_img_file_close(df);
+            return 1;
+        }
+        const uint32_t n_tok = (uint32_t)(x_sz / (3840u * sizeof(float)));
+        if (pos_sz != (size_t)n_tok * 3u * sizeof(float)) {
+            fprintf(stderr, "[q4-img] block_in_pos.bin size mismatch for n_tok=%u\n", n_tok);
+            free(x_raw); free(pos_raw); q4_img_file_close(df);
+            return 2;
+        }
+        if (read_raw_file(pm, &mask_raw, &mask_sz) == Q4_IMG_OK && mask_sz != (size_t)n_tok) {
+            free(mask_raw); mask_raw = NULL;
+        }
+
+        q4_img_dsp_caps_t caps;
+        memset(&caps, 0, sizeof(caps));
+        snprintf(caps.backend_name, sizeof(caps.backend_name), "cpu-ref");
+        q4_img_fastrpc_t *rpc = ocfg.force_cpu_ref ? NULL : q4_img_fastrpc_open(ocfg.dsp_lib_dir, &caps);
+        q4_img_ming_dit_t *mdit = NULL;
+        uint64_t pcycles = 0ULL;
+        const uint64_t t0 = q4_img_now_ns();
+        rc = q4_img_ming_dit_create(df, rpc, &mdit);
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_ming_dit_run_single_block_test(mdit, (int16_t)dit_single_blk,
+                                                       (float *)x_raw, n_tok, dit_single_sig,
+                                                       (const float *)pos_raw,
+                                                       (const uint8_t *)mask_raw, &pcycles);
+        }
+        const double ms = (double)(q4_img_now_ns() - t0) * 1e-6;
+        if (rc == Q4_IMG_OK) rc = write_raw_file(po, x_raw, x_sz);
+        q4_img_ming_dit_destroy(mdit);
+        q4_img_fastrpc_close(rpc);
+        q4_img_file_close(df);
+        free(x_raw); free(pos_raw); free(mask_raw);
+        if (rc != Q4_IMG_OK) {
+            fprintf(stderr, "[q4-img] single-block %d failed (rc=%d)\n", dit_single_blk, rc);
+            return 1;
+        }
+        printf("{\"ok\":true,\"mode\":\"dit-single-block\",\"block\":%d,\"n_tok\":%u,\"backend\":\"%s\",\"ms\":%.2f,\"pcycles\":%llu,\"out\":\"%s\"}\n",
+               dit_single_blk, n_tok, caps.backend_name, ms, (unsigned long long)pcycles, po);
+        return 0;
     }
 
     if (!ocfg.dit_path || !greq.out_png_path) {

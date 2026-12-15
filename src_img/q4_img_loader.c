@@ -225,6 +225,41 @@ int q4_img_file_read_exact(const q4_img_file_t *f,
     return pread_all(f->fd, offset, dst, bytes);
 }
 
+int q4_img_file_read_direct(const q4_img_file_t *f,
+                            uint64_t offset,
+                            void *dst,
+                            size_t bytes) {
+    if (!f || f->fd < 0 || (!dst && bytes > 0u)) return Q4_IMG_ERR_ARG;
+    if (offset > f->file_size || (uint64_t)bytes > (f->file_size - offset)) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+    if (bytes == 0u) return Q4_IMG_OK;
+
+    uint8_t *p = (uint8_t *)dst;
+    size_t done = 0u;
+    const size_t full_aligned = bytes & ~((size_t)4095u);
+    if (f->odirect_ok && f->odirect_fd >= 0 && full_aligned > 0u &&
+        (offset & 4095ULL) == 0ULL && (((uintptr_t)dst & 4095u) == 0u)) {
+        while (done < full_aligned) {
+            size_t step = full_aligned - done;
+            if (step > Q4_IMG_STREAM_CHUNK_BYTES) step = Q4_IMG_STREAM_CHUNK_BYTES;
+            step &= ~((size_t)4095u);
+            if (step == 0u) break;
+            ssize_t r = pread(f->odirect_fd, p + done, step, (off_t)(offset + (uint64_t)done));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break; /* transparent fallback to buffered fd */
+            }
+            if (r == 0) break;
+            done += (size_t)r;
+        }
+    }
+    if (done < bytes) {
+        return pread_all(f->fd, offset + (uint64_t)done, p + done, bytes - done);
+    }
+    return Q4_IMG_OK;
+}
+
 int q4_img_file_verify_payload_sha256(const q4_img_file_t *f) {
     if (!f || f->fd < 0) return Q4_IMG_ERR_ARG;
     if (f->hdr.tensor_table_off > f->hdr.total_file_bytes ||
