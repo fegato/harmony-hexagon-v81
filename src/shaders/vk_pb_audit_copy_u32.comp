@@ -1,0 +1,42 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Diagnostic (#1280): vk_pb_audit_copy_u32.comp
+// Opt-in only (Q4_GPU_PB_AUDIT=1|2; zero runtime overhead when unset).
+// Copies param0 uint32 words from HPM scratch_buf[param1 + i] -> BDA buf0_bda[i].
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform QvkPbAuditPush {
+    uint64_t meta_bda;
+    uint64_t buf0_bda;
+    uint64_t buf1_bda;
+    uint64_t aux0_bda;
+    uint64_t aux1_bda;
+    uint     param0; /* count of uint32 words */
+    uint     param1; /* src uint32 offset in HPM scratch_buf */
+    uint     param2;
+    uint     param3;
+    uint     param4;
+    uint     param5;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer HpmAuditU32Buf {
+    uint v[];
+} hpm_src;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer QvkPbAuditU32Wo {
+    uint v[];
+};
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.param0) return;
+    QvkPbAuditU32Wo dst = QvkPbAuditU32Wo(pc.buf0_bda);
+    dst.v[idx] = hpm_src.v[pc.param1 + idx];
+}

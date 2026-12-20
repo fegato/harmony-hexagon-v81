@@ -98,6 +98,7 @@ typedef struct q4_npu_probe_result {
     double mem_total_mb;
     double mem_avail_mb;
     double swap_total_mb;
+    uint32_t arch_ver;
 } q4_npu_probe_result_t;
 
 int  q4_format_npu_probe_json(const q4_npu_probe_result_t *r, char *out, size_t cap);
@@ -339,6 +340,21 @@ typedef enum q4_prefill_mode {
 #ifndef Q4_STEP_FLAG_PREFETCH_D05
 #define Q4_STEP_FLAG_PREFETCH_D05        (1u << 27) /* #963/#965: OP=10 K<=8 decode D0.5 lookahead trigger */
 #endif
+#ifndef Q4_DSP_CAP_Q4PC_SLOT
+#define Q4_DSP_CAP_Q4PC_SLOT             (1u << 16) /* v2.0 BS-S1: DSP uDMA multi-slot Q4_RGN_CHECKPOINT L0/L1 restore */
+#endif
+#ifndef Q4_DSP_CAP_M1_M3_HMX_VERIFY
+#define Q4_DSP_CAP_M1_M3_HMX_VERIFY      (1u << 17) /* v2.0 M1+M2+M3: HMX lm_head + FITQ-t4 W8A8 + nt>=3 HMX MoE verify */
+#endif
+#ifndef Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK
+#define Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK (1u << 18) /* v2.0 G2 (#1279/#1288): OP=16|DENSE_BATCHED GDN accepts batch_k<=k_super (C=64 streaming, 1x S load/store) */
+#endif
+#ifndef Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK
+#define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK (1u << 19) /* v2.0 Q1 (#1298/#1300): OP=16|DENSE_BATCHED QSA accepts batch_k<=k_super (1D text RoPE, 1x KV pack) */
+#endif
+#ifndef Q4_OP_Q4PC_SLOT_OP
+#define Q4_OP_Q4PC_SLOT_OP               29u        /* v2.0 BS-S1: arg[0]=0 SAVE slot / arg[0]=1 RESTORE slot, arg[1]=slot_id */
+#endif
 
 /* Engine v1.3.0 (#963/#965/#966/#967): Harmony D0.5 Adaptive UFS 4.1 MoE Prefetch ABI (INC_DIFF=0) */
 #ifndef Q4_D05_MB_MAGIC
@@ -475,9 +491,32 @@ void     q4_d05_predictor_update_direct(q4_d05_predictor_t *pred,
                                         const uint16_t *x_norm_f16,
                                         const uint16_t *actual_logits_f16,
                                         const uint16_t *early_logits_f16);
-#define Q4_GPU_PASS_B_FRAC_DEFAULT       34u        /* #944 balanced split (34% GPU / 66% NPU -> 1:1 overlap after fused Pass B) */
-#define Q4_GPU_PASS_B_FRAC_MAX           60u        /* Hard upper bound (0..60%) */
+/* v2.0 (#1222 Anemll v0.1.5): Hot-cache auto-disable hysteresis (pause < 1.75 misses/L, resume > 2.15 or >=4) */
+#define Q4_D05_HOT_GATE_INIT_EMA         4.0
+#define Q4_D05_HOT_GATE_ALPHA            0.15
+#define Q4_D05_HOT_GATE_PAUSE_THR        1.75
+#define Q4_D05_HOT_GATE_RESUME_THR       2.15
+#define Q4_D05_HOT_GATE_SPIKE_MISSES     4u
+
+typedef struct q4_d05_hot_gate {
+    double   ema_misses;
+    bool     paused;
+    uint64_t pauses;
+    uint64_t resumes;
+    uint64_t skipped_polls;
+} q4_d05_hot_gate_t;
+
+void     q4_d05_hot_gate_init(q4_d05_hot_gate_t *g);
+bool     q4_d05_hot_gate_observe(q4_d05_hot_gate_t *g, uint32_t layer_misses);
+bool     q4_d05_hot_gate_is_paused(const q4_d05_hot_gate_t *g);
+#define Q4_GPU_PASS_B_FRAC_DEFAULT          34u     /* #944 balanced split (non-pingpong: 34% GPU / 66% NPU) */
+#define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT 65u     /* #1240 v2.0 C6 pingpong=1 default (65% GPU / 35% NPU) */
+#define Q4_GPU_PASS_B_FRAC_MAX              85u     /* #1240 lifted upper bound (0..85%) */
 #define Q4_GPU_PASS_B_MIN_M_DEFAULT      16u        /* Minimum expert batch M for CoopMat FP16 GPU lane */
+#define Q4_GPU_PASS_B_ADAPT_INIT_DEFAULT 30u        /* #1327 closed-loop adaptive initial GPU seed (30%) */
+#define Q4_GPU_PASS_B_ADAPT_MAX_DEFAULT  50u        /* #1327 closed-loop adaptive non-PP upper cap (50%) */
+#define Q4_GPU_PASS_B_ADAPT_MIN_ACTIVE    8u        /* #1327 below 8% -> cleanly drop to 0% (0 GPU overhead) */
+#define Q4_GPU_PASS_B_ADAPT_STEP_UP       4u        /* #1327 gentle +4%/layer ramp when GPU has headroom */
 /* Wave-13C: Zero-waste aliased dense_io_main + y_routed tail geometry (Section 2.3) */
 #define Q4_TWO_PASS_DENSE_MAIN_FLOATS    10304u /* float[k_super, 10304]: 20.125 / 40.250 MiB */
 #define Q4_TWO_PASS_DENSE_TOTAL_FLOATS   12352u /* dense_io_main(10304) + y_routed tail(2048): 24.125 / 48.250 MiB */
@@ -1318,7 +1357,28 @@ typedef struct q4_pass_b_gpu_prof {
     uint32_t hw_samples;   /* layers with valid HW timestamps */
     uint32_t gpu_mhz_start;
     uint32_t gpu_mhz_peak;
+    uint64_t hw_total_ns;  /* #1247 Phase 0: true GPU HW time (slot 17 - slot 16) across ALL sub-batches */
+    uint64_t total_pairs;  /* #1247 Phase 0: cumulative MoE pairs executed on GPU */
+    bool     mode_int8;    /* #1247 Phase 2: true=v2-INT8 (64x16x32->SINT32), false=v2-FP16 */
 } q4_pass_b_gpu_prof_t;
+
+/* Engine v2.0 (#1247): Pass B v2 dynamic packed HPM slab plan (FP16 + INT8, H^T aliased with y_pair) */
+typedef struct q4_vk_pb_v2_slab_plan {
+    uint32_t slab_bytes;       /* Allocated HPM/DEV_LOCAL slab bytes (up to 13.75 MiB) */
+    uint32_t off_x_meta;
+    uint32_t sz_x_meta;
+    uint32_t off_h_meta;
+    uint32_t sz_h_meta;
+    uint32_t meta_end;         /* Start of Phase A (X^T || C_gu^T) & Phase B (C_down^T) */
+    uint32_t off_y_pair;       /* Placed at TOP of slab [slab_bytes - sz_y_pair .. slab_bytes) */
+    uint32_t sz_y_pair;        /* 2 MiB (256 pairs) or 4 MiB (512 pairs) */
+    uint32_t y_pair_cap_pairs; /* Max pairs per Stage-4 reduce chunk (256 or 512) */
+    uint32_t x_elem_bytes;     /* 2 for v2-FP16, 1 for v2-INT8 */
+    uint32_t c_elem_bytes;     /* 2 for v2-FP16, 4 for v2-INT8 */
+    uint32_t max_strips;
+    uint32_t max_xslots;
+    bool     mode_int8;
+} q4_vk_pb_v2_slab_plan_t;
 
 /* Engine v1.2.0 (#916): GPU Pass B per-expert job for CoopMat FP16 co-execution */
 typedef struct q4_pass_b_gpu_expert {
@@ -1353,9 +1413,46 @@ int             q4_tier2_gpu_vk_audit_k128_arena(uint32_t *out_io_bytes,
                                                  uint32_t *out_hpm_bytes);
 int             q4_tier2_gpu_vk_plan_pb_hpm_layout(uint32_t cap_strips, uint32_t cap_xslots,
                                                    uint32_t cap_pairs, q4_vk_pb_hpm_layout_t *out);
+bool            q4_tier2_gpu_vk_parse_pb_int8_env(const char *env_val, bool default_enable);
+int             q4_tier2_gpu_vk_parse_pb_audit_env(const char *env_val);
+int             q4_tier2_gpu_vk_cpu_ref_fitq_expert(const q4_expert_desc_t *ed,
+                                                    const uint8_t *weights_ptr,
+                                                    const float *x_moe_host,
+                                                    uint32_t s_tok,
+                                                    const uint16_t *tok_ids,
+                                                    const float *router_w,
+                                                    uint32_t m_cnt,
+                                                    float *accum_i8,
+                                                    float *accum_fp32,
+                                                    float *accum_hyb);
+uint32_t        q4_tier2_gpu_vk_pb_v2_pick_strip_m(uint32_t s_m, uint32_t *out_m_tier);
+uint32_t        q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(uint64_t tile_heap_bytes, uint32_t min_bytes);
+int             q4_tier2_gpu_vk_plan_pb_v2_slab(uint32_t slab_bytes, bool mode_int8,
+                                                q4_vk_pb_v2_slab_plan_t *out);
+bool            q4_tier2_gpu_vk_pb_v2_subbatch_fits(const q4_vk_pb_v2_slab_plan_t *plan,
+                                                    uint32_t sum_xs_cols,
+                                                    uint32_t sum_strip_cols,
+                                                    uint32_t *out_off_x_t,
+                                                    uint32_t *out_off_c_gu_t,
+                                                    uint32_t *out_off_h_t,
+                                                    uint32_t *out_off_c_dn_t);
+void            q4_tier2_gpu_vk_sort_pb_jobs(q4_pass_b_gpu_expert_t *jobs, uint32_t n_jobs);
 uint32_t        q4_tier2_gpu_vk_pb_shader_count(void);
 int             q4_tier2_gpu_vk_verify_pb_spirv(uint32_t *out_total_bytes);
 int             q4_tier2_gpu_vk_audit_pb_abi_sizes(void);
+void            q4_tier2_gpu_vk_i8_selftest_build_inputs(float *x_16x2048,
+                                                         uint32_t *t2_tiles_2x512,
+                                                         int32_t *c_ref_64x16);
+bool            q4_tier2_gpu_vk_i8_selftest_eval(const int32_t *gpu_c,
+                                                 const int32_t *cpu_ref,
+                                                 uint32_t n,
+                                                 double *out_cos,
+                                                 int32_t *out_max_diff);
+void            q4_tier2_gpu_vk_i8_selftest_resolve(bool requested_i8,
+                                                    bool selftest_ok,
+                                                    bool has_fp16,
+                                                    bool *out_use_int8,
+                                                    bool *out_use_coop);
 bool            q4_tier2_gpu_supports_coop_pass_b(const q4_tier2_gpu_t *gpu);
 int             q4_tier2_gpu_bind_pass_b_buffers(q4_tier2_gpu_t *gpu,
                                                  int32_t arena_dmabuf_fd,
@@ -1371,7 +1468,29 @@ int             q4_tier2_gpu_submit_pass_b_async(q4_tier2_gpu_t *gpu,
                                                  uint32_t n_experts,
                                                  const uint16_t *csr_tok,
                                                  const float *csr_w);
+/* v2.0 C6 (#1225/#1227): Offset-sliced Pass B launch (x_moe[x_moe_tok_off..], y_gpu + ygpu_byte_off) */
+int             q4_tier2_gpu_submit_pass_b_async_ex(q4_tier2_gpu_t *gpu,
+                                                    uint32_t s_tok,
+                                                    uint32_t x_moe_tok_off,
+                                                    size_t   ygpu_byte_off,
+                                                    const q4_pass_b_gpu_expert_t *experts,
+                                                    uint32_t n_experts,
+                                                    const uint16_t *csr_tok,
+                                                    const float *csr_w);
 int             q4_tier2_gpu_wait_pass_b(q4_tier2_gpu_t *gpu);
+int             q4_tier2_gpu_audit_pass_b_ex(q4_tier2_gpu_t *gpu,
+                                             uint32_t layer_id,
+                                             uint32_t s_tok,
+                                             uint32_t x_moe_tok_off,
+                                             size_t   ygpu_byte_off,
+                                             const float *x_moe_host,
+                                             const float *ygpu_host,
+                                             int32_t  ygpu_dmabuf_fd,
+                                             void   (*sync_dmabuf_read)(int32_t fd),
+                                             const q4_pass_b_gpu_expert_t *experts,
+                                             uint32_t n_experts,
+                                             const uint16_t *csr_tok,
+                                             const float *csr_w);
 void            q4_tier2_gpu_get_pass_b_prof(const q4_tier2_gpu_t *gpu, q4_pass_b_gpu_prof_t *out);
 void            q4_tier2_gpu_reset_pass_b_prof(q4_tier2_gpu_t *gpu);
 const char     *q4_tier2_gpu_parse_slab_policy(const char *env_val);
@@ -1442,6 +1561,10 @@ uint32_t q4_ecache_total_slots(const q4_expert_cache_t *ec);
 uint32_t q4_ecache_shared_slot_count(const q4_expert_cache_t *ec);
 /* #417: True iff T1+T2 capacity holds 100% of num_experts_total across all size classes */
 bool     q4_ecache_can_fit_all(const q4_expert_cache_t *ec);
+/* #1239: Guaranteed single-wave simultaneous miss capacity for `layer_id` across unpinned T1+T2 */
+uint32_t q4_ecache_layer_wave_cap(const q4_expert_cache_t *ec, uint32_t layer_id);
+/* #1239: Max MTP_CATCHUP batch_k guaranteed to fit in `wave_cap` slots without ENOSPC */
+uint32_t q4_mtp_catchup_safe_batch_k(uint32_t wave_cap, uint32_t top_k, uint32_t n_experts);
 /* #417: Auto-preload & pin 100% of experts across T1+T2 dma40 when full-fit (no-op on partial-fit) */
 int      q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec);
 int      q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2);
@@ -1699,6 +1822,15 @@ int  q4_prefix_cache_save_move(q4_prefix_cache_t *pc,
  * RAM LRU or disk index (touches LRU timestamp on hit so callers skip redundant re-saves). */
 bool q4_prefix_cache_has_exact(q4_prefix_cache_t *pc,
                                const int32_t *tokens, uint32_t n_tokens);
+/* v2.0 BS-S1: O(n) streaming SHA-256 index/RAM peek returning longest matched prefix length
+ * <= max_match_len with 0 disk payload reads & 0 state allocation (for live-tape vs cache arb). */
+uint32_t q4_prefix_cache_peek_best_len(q4_prefix_cache_t *pc,
+                                       const int32_t *tokens, uint32_t n_tokens,
+                                       uint32_t max_match_len);
+/* v2.0 BS-S1: Touch matching RAM LRU slot & record hit telemetry when zero-copy live-tape reuse
+ * hits a prefix already resident in RAM cache (0 copy, keeps active conversation hot in LRU!). */
+bool     q4_prefix_cache_note_live_hit(q4_prefix_cache_t *pc,
+                                       const int32_t *tokens, uint32_t matched_len);
 
 /* Find longest exact token-matching prefix with matched_len <= max_match_len.
  * Returns 1 on hit (populates *out_state, *out_matched_len, *out_anchor_kind),
@@ -2198,6 +2330,61 @@ int          q4_engine_reset_kv(q4_engine_t *eng);
 uint32_t     q4_engine_kv_pos(const q4_engine_t *eng);
 uint32_t     q4_engine_max_context(const q4_engine_t *eng);
 
+/* v2.0 BS-S1: Zero-copy live-session token-tape continuation (0.0 ms restore, 0 B copy!)
+ * + optional DSP-local Q4_RGN_CHECKPOINT uDMA multi-slot L0/L1 fast rollback hook. */
+uint32_t     q4_engine_try_reuse_live_prefix(q4_engine_t *eng,
+                                             const int32_t *prompt_ids,
+                                             uint32_t n_prompt,
+                                             uint32_t max_match_len,
+                                             bool need_df2,
+                                             bool need_mtp,
+                                             uint32_t mtp_start);
+void         q4_engine_sync_live_hist(q4_engine_t *eng,
+                                      const int32_t *tokens,
+                                      uint32_t n_tokens);
+uint64_t     q4_engine_live_tape_hits(const q4_engine_t *eng);
+uint64_t     q4_engine_live_tape_saved_tokens(const q4_engine_t *eng);
+bool         q4_engine_supports_q4pc_slot(const q4_engine_t *eng);
+int          q4_engine_q4pc_slot_save(q4_engine_t *eng,
+                                      uint32_t slot_id,
+                                      const int32_t *tokens,
+                                      uint32_t n_tokens,
+                                      uint8_t anchor_kind);
+int          q4_engine_q4pc_slot_try_restore(q4_engine_t *eng,
+                                             const int32_t *prompt_ids,
+                                             uint32_t n_prompt,
+                                             uint32_t max_match_len,
+                                             uint32_t min_match_len,
+                                             uint32_t *out_matched_len,
+                                             uint8_t *out_anchor_kind);
+double       q4_engine_last_step_unique_experts(const q4_engine_t *eng);
+bool         q4_engine_supports_m1_m3_hmx_verify(const q4_engine_t *eng);
+
+/* v2.0 M5/M6: Pluggable confidence-gated Tier-0 VTCM/HPM speculative proposer hook
+ * (SAM -> Tier-0 [0 B DDR, <0.5 ms, thermal<2] -> DFlash2/MTP -> Target Verify). */
+typedef int (*q4_spec_tier0_draft_fn)(void *ctx,
+                                      int32_t anchor_tok,
+                                      uint32_t anchor_pos,
+                                      const int32_t *hist,
+                                      size_t hist_len,
+                                      uint32_t max_draft,
+                                      int32_t *out_toks,
+                                      float *out_probs,
+                                      uint32_t *out_n_drafted);
+
+typedef struct q4_spec_tier0_proposer {
+    q4_spec_tier0_draft_fn draft_fn;
+    void                  *ctx;
+    uint32_t               max_draft;          /* default 7 (clamped <= Q4_DF_MAX_DRAFT) */
+    uint32_t               min_prev_accept;    /* confidence gate: min prev accepted drafts (def 3) */
+    float                  min_mean_prob;      /* confidence gate: min mean draft prob (def 0.65f) */
+    int                    max_thermal_status; /* auto-disable when thermal >= this (def 2 MODERATE) */
+    bool                   is_gpu_hpm;         /* true for Adreno 18 MiB HPM proposer; false for Hexagon VTCM */
+} q4_spec_tier0_proposer_t;
+
+void         q4_engine_set_tier0_proposer(q4_engine_t *eng, const q4_spec_tier0_proposer_t *prop);
+bool         q4_engine_get_tier0_proposer(const q4_engine_t *eng, q4_spec_tier0_proposer_t *out);
+
 int          q4_engine_state_checkpoint(q4_engine_t *eng, uint32_t pos);
 int          q4_engine_state_rollback(q4_engine_t *eng, uint32_t target_pos);
 int          q4_engine_state_commit(q4_engine_t *eng, uint32_t n_keep, uint32_t total_k);
@@ -2332,6 +2519,9 @@ typedef struct q4_two_pass_stats {
     uint64_t          two_pass_gpu_wait_ns;           /* #939: host blocked wait ns after OP=17 completes */
     uint64_t          two_pass_gpu_npu_ovl_ns;        /* #939: OP=17 wall ns overlapped with concurrent GPU */
     uint64_t          two_pass_gpu_sync_ns;           /* #939: before_pass_b + sync_ctrl wall ns */
+    uint64_t          two_pass_gpu_pingpong_layers;   /* v2.0 C6: layers run via 2x1024 Ping-Pong Pass A || GPU Pass B */
+    uint64_t          two_pass_gdn_full_stok_cmds;    /* v2.0 G2 (#1279/#1288): full-s_tok / full-half OP=16|DENSE_BATCHED GDN cmds */
+    uint64_t          two_pass_qsa_full_stok_cmds;    /* v2.0 Q1 (#1298/#1300): full-s_tok / full-half OP=16|DENSE_BATCHED QSA cmds */
     double            moe_avg_m_per_expert;
 } q4_two_pass_stats_t;
 
@@ -2410,6 +2600,20 @@ int      q4_two_pass_build_cmd_pass_a_dense(const q4_two_pass_arena_t *arena,
                                             uint64_t tokens_va, uint64_t ple_emb_va,
                                             uint64_t pos_3d_va,
                                             q4_cmd_t *out_cmd);
+int      q4_two_pass_build_cmd_pass_a_dense_ex(const q4_two_pass_arena_t *arena,
+                                               uint32_t layer_id, uint32_t s_tok,
+                                               uint32_t sub_off, uint32_t sub_k,
+                                               bool is_qsa_layer,
+                                               uint32_t pos_start, uint32_t step_flags,
+                                               uint64_t tokens_va, uint64_t ple_emb_va,
+                                               uint64_t pos_3d_va,
+                                               bool allow_full_stok_gdn,
+                                               q4_cmd_t *out_cmd);
+int      q4_two_pass_build_cmd_pass_a_dense_full(const q4_two_pass_arena_t *arena,
+                                                 uint32_t layer_id, uint32_t s_tok,
+                                                 bool is_qsa_layer,
+                                                 uint32_t pos_start, uint32_t step_flags,
+                                                 q4_cmd_t *out_cmd);
 int      q4_two_pass_build_cmd_dense_post(const q4_two_pass_arena_t *arena,
                                           uint32_t layer_id, uint32_t s_tok, uint32_t pos_start,
                                           uint32_t step_flags,
@@ -2461,6 +2665,8 @@ typedef struct q4_two_pass_dsp_transport {
     /* Wave-13C: opt-in 5-phase weight-stationary dense dispatch + seamless Wave-13B fallback */
     uint64_t  qsa_layer_mask;        /* 0 -> Q4_QSA_LAYER_MASK_DEF */
     bool      use_dense_batched;     /* true when Q4_DSP_CAP_TWO_PASS_DENSE active */
+    bool      use_gdn_full_stok;     /* v2.0 G2 (#1279/#1288): true when Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK active */
+    bool      use_qsa_full_stok;     /* v2.0 Q1 (#1298/#1300): true when Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK active & !vis_active */
     bool     *io_dense_unsupported;  /* sticky latch set true if OP=25 returns Q4_ERR_BAD_OPCODE */
     uint64_t *out_dense_pre_cmds;    /* optional OP=25 command counter */
     uint64_t *out_dense_post_cmds;   /* optional OP=26 command counter */
@@ -2495,7 +2701,41 @@ typedef struct q4_two_pass_dsp_transport {
                                  uint32_t *out_gpu_pairs, bool *out_gpu_launched);
     int     (*gpu_pass_b_wait)(void *ctx, uint32_t layer_id, uint32_t s_tok,
                                uint64_t *out_y_gpu_dsp_va);
+    /* v2.0 C6 (#1225/#1227): 2x1024 Ping-Pong Pass A || GPU Pass B (+0 B T1 VA, 0 DSP changes) */
+    bool      gpu_pass_b_pingpong;
+    /* v2.0 M3 (#1298/#1300): Optional per-layer-type GPU skip when Q4_GPU_PASS_B_FRAC_{GDN,QSA}=0 */
+    bool      gpu_pass_b_skip_gdn;
+    bool      gpu_pass_b_skip_qsa;
+    int     (*gpu_pass_b_launch_slice)(void *ctx, uint32_t layer_id, uint32_t s_tok,
+                                       uint32_t x_moe_tok_off, size_t ygpu_byte_off,
+                                       const q4_two_pass_csr_t *full_csr,
+                                       const uint16_t *full_csr_tok, const float *full_csr_w,
+                                       uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                       float *io_arena_csr_w,
+                                       uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                       uint32_t *out_gpu_pairs, bool *out_gpu_launched);
+    /* #1327: Closed-loop adaptive Pass-B GPU fraction feedback + zero-overhead 0% shutoff check */
+    bool    (*gpu_pass_b_is_active)(void *ctx, uint32_t layer_id);
+    void    (*gpu_pass_b_feedback)(void *ctx, uint32_t layer_id,
+                                   uint64_t wait_ns, uint64_t npu_ovl_ns);
+    /* #1327: Greedy inline lm_head argmax fast path (OP=18 logits_out_vaddr=0 -> SPLIT_W6_hi2) */
+    uint32_t  vocab_size;
+    int32_t  *out_greedy_tok;
+    bool     *out_used_greedy_inline;
+    int     (*read_greedy_tok)(void *ctx, int32_t *out_tok);
 } q4_two_pass_dsp_transport_t;
+
+typedef struct q4_pb_gpu_adapt_ctrl {
+    bool     enabled;
+    uint32_t frac_init;
+    uint32_t frac_cur;
+    uint32_t frac_min_seen;
+    uint32_t frac_max_seen;
+    uint32_t max_frac;
+    uint32_t min_active_frac;
+    uint32_t layers_updated;
+    uint32_t layers_dropped_zero;
+} q4_pb_gpu_adapt_ctrl_t;
 
 typedef struct q4_two_pass_gpu_partition_result {
     uint32_t npu_experts;
@@ -2505,7 +2745,45 @@ typedef struct q4_two_pass_gpu_partition_result {
 } q4_two_pass_gpu_partition_result_t;
 
 bool     q4_parse_gpu_pass_b_env(const char *env_val);
+bool     q4_parse_gpu_pass_b_pingpong_env(const char *env_val);
+bool     q4_parse_gdn_full_stok_env(const char *env_val);
+bool     q4_two_pass_should_use_gdn_full_stok(uint32_t dsp_caps,
+                                              bool dense_unsupported,
+                                              uint32_t fitq_dense_count);
+bool     q4_parse_qsa_full_stok_env(const char *env_val);
+bool     q4_two_pass_should_use_qsa_full_stok(uint32_t dsp_caps,
+                                              bool dense_unsupported,
+                                              uint32_t fitq_dense_count,
+                                              bool vis_active);
 uint32_t q4_parse_gpu_pass_b_frac_env(const char *env_val, uint32_t default_pct);
+uint32_t q4_resolve_gpu_pass_b_frac(uint32_t cfg_frac, bool frac_explicit,
+                                    bool pingpong_active, const char *env_frac);
+bool     q4_parse_gpu_pass_b_adaptive_env(const char *adapt_env, const char *lock_env);
+void     q4_pb_gpu_adapt_init(q4_pb_gpu_adapt_ctrl_t *ctrl,
+                              bool enabled,
+                              uint32_t cfg_frac,
+                              bool frac_explicit,
+                              bool is_pingpong);
+uint32_t q4_pb_gpu_adapt_update(q4_pb_gpu_adapt_ctrl_t *ctrl,
+                                double wait_ms,
+                                double npu_ovl_ms,
+                                double hw_gpu_ms);
+int32_t  q4_parse_gpu_pass_b_layer_frac_env(const char *env_val);
+uint32_t q4_two_pass_resolve_layer_gpu_frac(bool is_qsa_layer,
+                                            uint32_t base_frac,
+                                            int32_t frac_gdn_override,
+                                            int32_t frac_qsa_override);
+/* v2.0 C6 (#1225/#1227): Split s_tok into two Ping-Pong halves (each <= k_super/2) and compute
+ * zero-overlap y_gpu relative byte offset inside dense_io_main (0 when y_gpu is dedicated). */
+bool     q4_two_pass_plan_pingpong_halves(uint32_t s_tok, uint32_t k_super,
+                                          uint32_t *out_h0, uint32_t *out_h1);
+size_t   q4_two_pass_pingpong_ygpu_rel_off(const q4_two_pass_layout_t *lo,
+                                           uint32_t max_half_tok,
+                                           bool ygpu_aliases_dense_io);
+/* v2.0 BS-S1: Compute exact 4 KiB-aligned Q4_OP_Q4PC_SLOT_OP slot capacity (128 B hdr + 128B-aligned sections) */
+uint64_t q4_pc_slot_compute_total_bytes(uint32_t gdn_s_b, uint32_t gdn_conv_b,
+                                        uint32_t ple_conv_b, uint32_t qsa_pend_b,
+                                        uint32_t df_kv_b, uint32_t df_tags_b);
 bool     q4_two_pass_gpu_should_enable(bool cfg_enabled,
                                        uint32_t frac_pct,
                                        uint32_t dsp_caps,
@@ -2567,6 +2845,16 @@ int      q4_engine_prefill_two_pass_ex(q4_engine_t *eng,
                                        bool want_mtp_r,
                                        bool want_df2_taps,
                                        float *out_logits);
+int      q4_engine_prefill_two_pass_greedy(q4_engine_t *eng,
+                                           const int32_t *tokens,
+                                           uint32_t total_tok,
+                                           uint32_t start_pos,
+                                           const int32_t *hist_tokens,
+                                           uint32_t mtp_start,
+                                           bool want_mtp_r,
+                                           bool want_df2_taps,
+                                           int32_t *out_greedy_tok,
+                                           bool *out_used_inline);
 int      q4_engine_prefill_two_pass(q4_engine_t *eng,
                                     const int32_t *tokens,
                                     uint32_t total_tok,
@@ -3256,8 +3544,11 @@ bool      q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_
 /* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
                                              bool has_trellis32);
-/* Wave-9 Pillar 2 (#549 P0-1): SM8750 (Hexagon v79) auto-detection & safe VA / Tier-2 guard */
+/* Wave-9 Pillar 2 (#549 P0-1) + #1316: Hexagon v79/v81/v83/v85+ arch probe & fail-closed guard */
 bool            q4_arch_is_v79(uint32_t arch_ver, uint32_t hvx_128b_units);
+bool            q4_arch_is_supported_npu(uint32_t arch_ver);
+uint32_t        q4_arch_canonical_ver(uint32_t arch_ver, bool is_v79);
+void            q4_arch_format_backend(uint32_t arch_ver, bool is_v79, char *out, size_t cap);
 q4_tier2_mode_t q4_select_default_tier2_mode_arch(bool explicit_mode, q4_tier2_mode_t requested,
                                                   bool has_trellis32, bool is_v79);
 
@@ -3326,6 +3617,82 @@ uint32_t        q4_spec_choose_df2_draft_n(const q4_gen_params_t *gp,
                                            double ema_acc,
                                            double cur_hit_pct,
                                            uint32_t default_dn);
+
+/* v2.0 M6: Routing-Aware Lossless MoE-Spec Union Budgeting (B=4..12) + SoloSpec Prediction Carry
+ * (100% pre-verify pruning/fork gating -> 100% bit-exact target rejection sampling & greedy match!) */
+#define Q4_MOE_SPEC_MAX_B                12u
+#define Q4_MOE_SPEC_U_MAX_16GB_DEF       28.5 /* Covers full K=8 (27.86 emp V5-A) on 16 GB RAM-resident */
+#define Q4_MOE_SPEC_U_MAX_12GB_DEF       19.0 /* Caps cold 12 GB UFS at K=4 (18.26 emp V5-A) */
+
+typedef struct q4_moe_spec_budget {
+    double   ema_u_by_k[Q4_MOE_SPEC_MAX_B + 1u];     /* Live calibrated unique experts/layer for K=1..12 */
+    uint32_t n_u_by_k[Q4_MOE_SPEC_MAX_B + 1u];
+    double   ema_ver_ms_by_k[Q4_MOE_SPEC_MAX_B + 1u];
+    uint32_t n_ver_by_k[Q4_MOE_SPEC_MAX_B + 1u];
+    double   u_max_override;                          /* 0.0 = auto (16 GB vs 12 GB / hit%) */
+    bool     is_m1_m3_hmx;                            /* true when M1+M2+M3 HMX verify active */
+    uint64_t budget_trims;
+    uint64_t budget_fork_skips;
+} q4_moe_spec_budget_t;
+
+double   q4_moe_spec_unique_experts_v5a(uint32_t k);
+void     q4_moe_spec_budget_init(q4_moe_spec_budget_t *b, bool is_m1_m3_hmx);
+void     q4_moe_spec_budget_record(q4_moe_spec_budget_t *b,
+                                   uint32_t verify_k,
+                                   double unique_exp_per_layer,
+                                   double verify_ms);
+double   q4_moe_spec_budget_predict_u(const q4_moe_spec_budget_t *b, uint32_t k);
+uint32_t q4_moe_spec_budget_max_k(const q4_moe_spec_budget_t *b,
+                                  double cache_hit_pct,
+                                  double mem_total_mb,
+                                  bool allow_k12);
+bool     q4_moe_spec_budget_admit_fork(const q4_moe_spec_budget_t *b,
+                                       uint32_t cur_k,
+                                       float p1,
+                                       float p2,
+                                       double cache_hit_pct);
+
+/* v2.0 M6: SoloSpec Prediction Carry (0 new weights, 100% lossless bit-exact fork-budget tuner) */
+typedef struct q4_pred_carry {
+    double   ema_accept_rate;        /* Rolling accepted / proposed [0..1] */
+    double   ema_fork_rescue_rate;   /* Rolling runner-up match rate on rejected slots [0..1] */
+    uint32_t consec_high_accept;     /* Consecutive steps with accepted >= 3 */
+    uint32_t consec_low_accept;      /* Consecutive steps with accepted == 0 */
+    int32_t  last_rejected_target;   /* Target token at first mismatch (-1 if full accept) */
+    int32_t  last_rejected_runnerup; /* Draft runner-up tok2 at mismatch (-1 if none) */
+    uint64_t total_steps;
+    uint64_t runnerup_matches;       /* Times target matched draft runner-up tok2! */
+    uint64_t fork_rescues;           /* Times active tree fork actually won */
+} q4_pred_carry_t;
+
+void     q4_pred_carry_init(q4_pred_carry_t *pc);
+void     q4_pred_carry_record(q4_pred_carry_t *pc,
+                              uint32_t proposed,
+                              uint32_t accepted,
+                              bool took_fork,
+                              bool had_fork_opportunity,
+                              int32_t rejected_target_tok,
+                              int32_t runner_up_tok);
+void     q4_pred_carry_fork_policy(const q4_pred_carry_t *pc,
+                                   bool in_think,
+                                   float *out_p1_max,
+                                   float *out_p2_min,
+                                   uint32_t *out_max_forks);
+int      q4_tree_build_spine_budgeted(uint32_t anchor_tok,
+                                      const uint32_t tok1[7],
+                                      const uint32_t tok2[7],
+                                      const float p1[7],
+                                      const float p2[7],
+                                      uint32_t max_nodes,
+                                      q4_moe_spec_budget_t *budget,
+                                      const q4_pred_carry_t *carry,
+                                      double cache_hit_pct,
+                                      bool in_think,
+                                      q4_spec_tree_t *out);
+
+/* v2.0 (#1222 rapid-mlx): Zero-weight <think> deterministic limit-cycle escape detector
+ * (checks >= 3 consecutive repeats of 4..32-tok span OR exact 32-gram repeat in recent 256-tok tail). */
+bool     q4_think_loop_escape_triggered(const int32_t *think_toks, size_t n_think);
 
 /* ============================================================================
  * 7. OpenAI-Compatible HTTP / SSE Server (src/http_server.c)

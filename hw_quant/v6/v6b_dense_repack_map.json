@@ -1,0 +1,3088 @@
+{
+  "demoted_tensor_count": 233,
+  "dense_assignments": {
+    "L00.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 0,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L00.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 0,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L00.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 0,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L00.hc_attn_down": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 0,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L00.hc_attn_up": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 0,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L00.hc_ffn_down": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 0,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L00.hc_ffn_up": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 0,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L01.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 1,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L01.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 1,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L01.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 1,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L01.hc_attn_down": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 1,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L01.hc_attn_up": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 1,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L01.hc_ffn_down": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 1,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L01.hc_ffn_up": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 1,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L02.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 2,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L02.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 2,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L02.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 2,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L02.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 2,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L02.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 2,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L02.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 2,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L02.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 2,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L03.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 3,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L03.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 3,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L03.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 3,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L03.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 3,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L03.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 3,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L03.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 3,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L03.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 3,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L04.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 4,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L04.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 4,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L04.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 4,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L04.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 4,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L04.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 4,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L04.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 4,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L04.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 4,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L05.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 5,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L05.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 5,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L05.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 5,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L05.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 5,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L05.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 5,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L05.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 5,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L05.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 5,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L06.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 6,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L06.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 6,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L06.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 6,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L06.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 6,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L06.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 6,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L06.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 6,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L06.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 6,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L07.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 7,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L07.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 7,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L07.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 7,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L07.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 7,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L07.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 7,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L07.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 7,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L07.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 7,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L08.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 8,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L08.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 8,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L08.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 8,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L08.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 8,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L08.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 8,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L08.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 8,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L08.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 8,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L09.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 9,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L09.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 9,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L09.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 9,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L09.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 9,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L09.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 9,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L09.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 9,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L09.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 9,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L10.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 10,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L10.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 10,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L10.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 10,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L10.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 10,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L10.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 10,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L10.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 10,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L10.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 10,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L11.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 11,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L11.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 11,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L11.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 11,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L11.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 11,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L11.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 11,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L11.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 11,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L11.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 11,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L12.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 12,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L12.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 12,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L12.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 12,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L12.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 12,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L12.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 12,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L12.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 12,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L12.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 12,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L13.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 13,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L13.ffn_gate_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 13,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L13.ffn_up_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 13,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L13.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 13,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L13.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 13,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L13.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 13,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L13.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 13,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L14.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 14,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L14.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 14,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L14.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 14,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L14.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 14,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L14.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 14,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L14.hc_ffn_down": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 14,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L14.hc_ffn_up": {
+      "bytes": 2162688,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 14,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L15.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 15,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L15.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 15,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L15.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 15,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L15.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 15,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L15.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 15,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L15.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 15,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L15.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 15,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L16.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 16,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L16.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 16,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L16.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 16,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L16.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 16,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L16.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 16,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L16.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 16,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L16.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 16,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L17.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 17,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L17.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 17,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L17.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 17,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L17.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 17,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L17.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 17,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L17.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 17,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L17.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 17,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L18.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 18,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L18.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 18,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L18.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 18,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L18.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 18,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L18.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 18,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L18.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 18,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L18.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 18,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L19.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 19,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L19.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 19,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L19.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 19,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L19.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 19,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L19.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 19,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L19.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 19,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L19.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 19,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L20.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 20,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L20.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 20,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L20.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 20,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L20.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 20,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L20.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 20,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L20.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 20,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L20.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 20,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L21.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 21,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L21.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 21,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L21.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 21,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L21.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 21,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L21.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 21,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L21.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 21,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L21.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 21,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L22.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 22,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L22.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 22,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L22.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 22,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L22.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 22,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L22.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 22,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L22.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 22,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L22.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 22,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L23.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 23,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L23.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 23,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L23.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 23,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L23.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 23,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L23.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 23,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L23.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 23,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L23.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 23,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L24.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 24,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L24.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 24,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L24.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 24,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L24.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 24,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L24.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 24,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L24.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 24,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L24.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 24,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L25.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 25,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L25.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 25,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L25.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 25,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L25.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 25,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L25.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 25,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L25.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 25,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L25.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 25,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L26.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 26,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L26.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 26,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L26.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 26,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L26.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 26,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L26.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 26,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L26.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 26,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L26.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 26,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L27.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 27,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L27.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 27,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L27.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 27,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L27.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 27,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L27.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 27,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L27.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 27,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L27.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 27,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L28.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 28,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L28.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 28,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L28.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 28,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L28.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 28,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L28.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 28,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L28.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 28,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L28.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 28,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L29.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 29,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L29.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 29,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L29.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 29,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L29.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 29,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L29.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 29,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L29.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 29,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L29.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 29,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L30.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 30,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L30.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 30,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L30.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 30,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L30.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 30,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L30.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 30,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L30.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 30,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L30.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 30,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L31.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 31,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L31.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 31,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L31.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 31,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L31.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 31,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L31.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 31,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L31.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 31,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L31.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 31,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L32.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 32,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L32.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 32,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L32.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 32,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L32.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 32,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L32.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 32,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L32.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 32,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L32.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 32,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L33.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 33,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L33.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 33,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L33.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 33,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L33.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 33,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L33.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 33,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L33.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 33,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L33.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 33,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L34.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 34,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L34.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 34,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L34.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 34,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L34.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 34,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L34.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 34,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L34.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 34,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L34.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 34,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L35.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 35,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L35.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 35,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L35.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 35,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L35.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 35,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L35.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 35,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L35.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 35,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L35.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 35,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L36.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 36,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L36.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 36,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L36.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 36,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L36.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 36,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L36.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 36,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L36.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 36,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L36.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 36,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L37.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 37,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L37.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 37,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L37.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 37,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L37.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 37,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L37.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 37,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L37.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 37,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L37.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 37,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L38.ffn_down_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 38,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L38.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 38,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L38.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 38,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L38.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 38,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L38.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 38,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L38.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 38,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L38.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 38,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    },
+    "L39.ffn_down_shexp": {
+      "bytes": 1081344,
+      "demoted": false,
+      "fmt": "Q8_G64",
+      "layer": 39,
+      "shape": [
+        2048,
+        512
+      ],
+      "subkey": "ffn_down_shexp"
+    },
+    "L39.ffn_gate_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 39,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_gate_shexp"
+    },
+    "L39.ffn_up_shexp": {
+      "bytes": 557056,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 39,
+      "shape": [
+        512,
+        2048
+      ],
+      "subkey": "ffn_up_shexp"
+    },
+    "L39.hc_attn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 39,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_attn_down"
+    },
+    "L39.hc_attn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 39,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_attn_up"
+    },
+    "L39.hc_ffn_down": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 39,
+      "shape": [
+        256,
+        8192
+      ],
+      "subkey": "hc_ffn_down"
+    },
+    "L39.hc_ffn_up": {
+      "bytes": 1114112,
+      "demoted": true,
+      "fmt": "W4_G64_FWHT",
+      "layer": 39,
+      "shape": [
+        8192,
+        256
+      ],
+      "subkey": "hc_ffn_up"
+    }
+  },
+  "drop_w1_sign": true,
+  "note": "Stage 3B W4_G64+FWHT64 demotion map for hc_* & shared_exp (ssm_out & qsa_o are already native FTQ1-t4)",
+  "schema": "harmony_v6b_stage3b_repack_map_v1"
+}

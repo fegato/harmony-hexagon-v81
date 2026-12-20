@@ -16816,10 +16816,11 @@ static void test_v120_pass_b_gpu_916(void) {
         q4_engine_config_default(&cfg);
         CHECK(Q4_DSP_CAP_TWO_PASS_GPU_FUSE == (1u << 12) &&
               Q4_GPU_PASS_B_FRAC_DEFAULT == 34u &&
-              Q4_GPU_PASS_B_FRAC_MAX == 60u &&
+              Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT == 65u &&
+              Q4_GPU_PASS_B_FRAC_MAX == 85u &&
               !cfg.gpu_pass_b && !cfg.gpu_pass_b_explicit &&
               cfg.gpu_pass_b_frac == 34u,
-              "#916/#944 Pass B GPU default OFF, default frac=34, Q4_DSP_CAP_TWO_PASS_GPU_FUSE=(1<<12)");
+              "#916/#944/#1240 Pass B GPU default OFF, default frac=34 (65 pingpong), max=85, cap=(1<<12)");
 
         CHECK(q4_parse_gpu_pass_b_env("1") && q4_parse_gpu_pass_b_env("true") &&
               q4_parse_gpu_pass_b_env("ON") && q4_parse_gpu_pass_b_env("yes") &&
@@ -16828,11 +16829,12 @@ static void test_v120_pass_b_gpu_916(void) {
               q4_parse_gpu_pass_b_frac_env(NULL, 34u) == 34u &&
               q4_parse_gpu_pass_b_frac_env("0", 34u) == 0u &&
               q4_parse_gpu_pass_b_frac_env("35", 34u) == 35u &&
-              q4_parse_gpu_pass_b_frac_env("60", 34u) == 60u &&
-              q4_parse_gpu_pass_b_frac_env("95", 34u) == 60u &&
+              q4_parse_gpu_pass_b_frac_env("65", 34u) == 65u &&
+              q4_parse_gpu_pass_b_frac_env("85", 34u) == 85u &&
+              q4_parse_gpu_pass_b_frac_env("95", 34u) == 85u &&
               q4_parse_gpu_pass_b_frac_env("-1", 34u) == 34u &&
               q4_parse_gpu_pass_b_frac_env("bad", 34u) == 34u,
-              "#916/#944 Q4_GPU_PASS_B & Q4_GPU_PASS_B_FRAC env parsers + [0..60] clamping");
+              "#916/#944/#1240 Q4_GPU_PASS_B & Q4_GPU_PASS_B_FRAC env parsers + [0..85] clamping");
     }
 
     /* 2. Embedded 20 Pass B CoopMat FP16 SPIR-V 1.6 modules (fused zero-LDS FWHT, 0 xpose),
@@ -16840,9 +16842,9 @@ static void test_v120_pass_b_gpu_916(void) {
     {
         uint32_t pb_spv_bytes = 0u;
         int rc_spv = q4_tier2_gpu_vk_verify_pb_spirv(&pb_spv_bytes);
-        CHECK(q4_tier2_gpu_vk_pb_shader_count() == 20u && rc_spv == 0 &&
-              pb_spv_bytes >= 150000u && pb_spv_bytes <= 512u * 1024u,
-              "#916/#944 embedded 20 fused Pass B CoopMat FP16 SPIR-V 1.6 modules valid (magic 0x07230203, v1.6)");
+        CHECK(q4_tier2_gpu_vk_pb_shader_count() == 47u && rc_spv == 0 &&
+              pb_spv_bytes >= 300000u && pb_spv_bytes <= 1024u * 1024u,
+              "#916/#944/#1247 embedded 46 Pass B v2 (FP16 + SINT8) SPIR-V 1.6 modules valid (magic 0x07230203, v1.6)");
 
         CHECK(q4_tier2_gpu_vk_audit_pb_abi_sizes() == 0,
               "#916 Pass B C11<->GLSL std430 ABI sizes & field offsets (64/32/32/144 B)");
@@ -16926,9 +16928,9 @@ static void test_v120_pass_b_gpu_916(void) {
         uint8_t elig[Q4_NUM_EXPERTS];
         for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) elig[e] = ((e % 3u) != 0u) ? 1u : 0u;
 
-        const uint32_t fracs[5] = { 0u, 20u, 44u, 60u, 90u };
+        const uint32_t fracs[5] = { 0u, 20u, 44u, 85u, 95u };
         bool all_splits_ok = (rc_csr == 0);
-        uint32_t gpu_pairs_44 = 0u, gpu_pairs_60 = 0u, gpu_pairs_90 = 0u;
+        uint32_t gpu_pairs_44 = 0u, gpu_pairs_85 = 0u, gpu_pairs_95 = 0u;
         for (uint32_t fi = 0u; fi < 5u; fi++) {
             q4_two_pass_csr_t npu_csr, gpu_csr;
             q4_two_pass_gpu_partition_result_t pres;
@@ -16946,8 +16948,8 @@ static void test_v120_pass_b_gpu_916(void) {
             }
             if (fracs[fi] == 0u && gpu_csr.total_pairs != 0u) all_splits_ok = false;
             if (fracs[fi] == 44u) gpu_pairs_44 = gpu_csr.total_pairs;
-            if (fracs[fi] == 60u) gpu_pairs_60 = gpu_csr.total_pairs;
-            if (fracs[fi] == 90u) gpu_pairs_90 = gpu_csr.total_pairs;
+            if (fracs[fi] == 85u) gpu_pairs_85 = gpu_csr.total_pairs;
+            if (fracs[fi] == 95u) gpu_pairs_95 = gpu_csr.total_pairs;
 
             for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) {
                 uint32_t fm = full_csr.off[e + 1u] - full_csr.off[e];
@@ -16981,8 +16983,8 @@ static void test_v120_pass_b_gpu_916(void) {
                         z_res.gpu_pairs == 0u && z_res.npu_pairs == full_csr.total_pairs);
         CHECK(all_splits_ok && zero_ok &&
               gpu_pairs_44 >= 1600u && gpu_pairs_44 <= 2000u &&
-              gpu_pairs_60 >= gpu_pairs_44 && gpu_pairs_90 == gpu_pairs_60,
-              "#916 disjoint csr_npu||csr_gpu exact coverage, zero overlap, M>=16/T2 filter, 44%/60% cap");
+              gpu_pairs_85 >= gpu_pairs_44 && gpu_pairs_95 == gpu_pairs_85,
+              "#916/#1240 disjoint csr_npu||csr_gpu exact coverage, zero overlap, M>=16/T2 filter, 44%/85% cap");
 
         free(r_idx); free(r_w); free(f_tok); free(f_w);
         free(n_tok); free(n_w); free(g_tok); free(g_w);
@@ -19731,6 +19733,2564 @@ static void test_live_sm8850_1114_fixes(void) {
     }
 }
 
+/* ============================================================================
+ * v2.0 Qwen4-35B-A3B Host Monster Wave (#1212/#1221/#1225/#1227/#1230):
+ *   1. BS-S1 v2: Zero-copy live-tape continuation, peek_best_len, note_live_hit,
+ *      v1 .q4pc mmap zero-copy visitor parity, anchor-segmented Two-Pass w/ pc!=NULL,
+ *      and canonical 128 B q4_pc_slot_hdr_t / Q4_OP_Q4PC_SLOT_OP=29 ABI locks.
+ *   2. C6: 2x1024 Ping-Pong Pass A || GPU Pass B (+0 B T1 VA, zero-overlap poison
+ *      proof across aliased dense_io, 0-ULP parity vs non-ping-pong, 5/6 overlap!).
+ *   3. M6: Lossless MoE-Spec Union Budgeting (B=4..12), SoloSpec Prediction Carry,
+ *      q4_tree_build_spine_budgeted, confidence/thermal-gated Tier-0 proposer cascade,
+ *      and #1222 zero-weight <think> deterministic limit-cycle escape.
+ *   4. #1191 Adreno fma()->mad() zero-fma audit + #1222 Anemll D0.5 hot-cache gate.
+ * ============================================================================ */
+
+typedef struct v200_pp_mock_ctx {
+    q4_two_pass_arena_t *arena;
+    uint32_t             top_k;
+    bool                 gpu_inflight;
+    uint64_t             inflight_ygpu_va;
+    uint32_t             pass_a_while_gpu_inflight;
+    uint32_t             gpu_launches;
+    uint32_t             gpu_waits;
+    uint16_t             npu_tok[8192];
+    float                npu_w[8192];
+    uint16_t             gpu_tok[8192];
+    float                gpu_w[8192];
+} v200_pp_mock_ctx_t;
+
+static int v200_pp_mock_submit(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    v200_pp_mock_ctx_t *m = (v200_pp_mock_ctx_t *)vctx;
+    q4_two_pass_arena_t *a = m->arena;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+
+    if (cmd->opcode == Q4_OP_TWO_PASS_DENSE_PRE) {
+        if (m->gpu_inflight) m->pass_a_while_gpu_inflight++;
+        /* Poison ENTIRE Pass-A dense_io footprint [0..h_tok*12352*4) to prove 0 aliasing w/ y_gpu_pp! */
+        const size_t pa_bytes = (size_t)cmd->batch_k *
+                                ((size_t)Q4_TWO_PASS_DENSE_MAIN_FLOATS + (size_t)Q4_HIDDEN_SIZE) *
+                                sizeof(float);
+        memset((void *)(uintptr_t)cmd->arg[3], 0xCD, pa_bytes);
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A) {
+        if ((cmd->flags & Q4_STEP_FLAG_DENSE_BATCHED) == 0u) {
+            if (m->gpu_inflight) m->pass_a_while_gpu_inflight++;
+            uint32_t sub_off = (uint32_t)((cmd->arg[1] - (a->dsp_vaddr + a->layout.x_moe_off)) /
+                                          (Q4_HIDDEN_SIZE * sizeof(float)));
+            pb916_mock_ctx_t tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.arena = a;
+            tmp.top_k = m->top_k;
+            pb916_fill_pass_a_slice(&tmp, cmd->layer_id, sub_off, cmd->batch_k);
+        }
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_DENSE_POST) {
+        uint32_t h_off = (uint32_t)((cmd->arg[3] - (a->dsp_vaddr + a->layout.x_moe_off)) /
+                                    (Q4_HIDDEN_SIZE * sizeof(float)));
+        pb916_mock_ctx_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.arena = a;
+        tmp.top_k = m->top_k;
+        pb916_fill_pass_a_slice(&tmp, cmd->layer_id, h_off, cmd->batch_k);
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_B) {
+        const float    *xm_base = (const float    *)(uintptr_t)cmd->arg[0];
+        float          *yr_base = (float          *)(uintptr_t)cmd->arg[1];
+        const uint32_t *off     = (const uint32_t *)(uintptr_t)cmd->arg[2];
+        const uint16_t *tidx    = (const uint16_t *)(uintptr_t)cmd->arg[3];
+        const float    *cw      = (const float    *)(uintptr_t)cmd->arg[4];
+        memset(yr_base, 0, (size_t)cmd->batch_k * Q4_HIDDEN_SIZE * sizeof(float));
+        for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) {
+            for (uint32_t p = off[e]; p < off[e + 1u]; p++) {
+                uint32_t t = tidx[p];
+                float rw   = cw[p];
+                const float *xm = xm_base + (size_t)t * Q4_HIDDEN_SIZE;
+                float *yr       = yr_base + (size_t)t * Q4_HIDDEN_SIZE;
+                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                    yr[d] += rw * pb916_expert_val(cmd->layer_id, e, d, xm[d]);
+                }
+            }
+        }
+        return Q4_OK;
+    }
+    if (cmd->opcode == Q4_OP_TWO_PASS_EPILOGUE) {
+        float       *r_base  = (float       *)(uintptr_t)cmd->arg[0];
+        const float *yr_base = cmd->arg[1] ? (const float *)(uintptr_t)cmd->arg[1] : NULL;
+        const float *hp_base = (const float *)(uintptr_t)cmd->arg[2];
+        const float *yg_base = cmd->arg[3] ? (const float *)(uintptr_t)cmd->arg[3] : NULL;
+        for (uint32_t t = 0u; t < cmd->batch_k; t++) {
+            for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
+                float hp = hp_base[t * Q4_HC_STREAMS + c];
+                float *r = r_base + ((size_t)t * Q4_HC_STREAMS + c) * Q4_HIDDEN_SIZE;
+                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                    float y = (yr_base ? yr_base[t * Q4_HIDDEN_SIZE + d] : 0.0f) +
+                              (yg_base ? yg_base[t * Q4_HIDDEN_SIZE + d] : 0.0f);
+                    r[d] += hp * y;
+                }
+            }
+        }
+        return Q4_OK;
+    }
+    return Q4_ERR_BAD_OPCODE;
+}
+
+static int v200_pp_mock_gpu_launch_slice(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                         uint32_t x_moe_tok_off, size_t ygpu_byte_off,
+                                         const q4_two_pass_csr_t *full_csr,
+                                         const uint16_t *full_csr_tok, const float *full_csr_w,
+                                         uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                         float *io_arena_csr_w,
+                                         uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                         uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    v200_pp_mock_ctx_t *m = (v200_pp_mock_ctx_t *)vctx;
+    if (m->gpu_inflight) return -1; /* Strict single-in-flight Vulkan cmdbuf invariant! */
+    uint8_t elig[Q4_NUM_EXPERTS];
+    memset(elig, 1, sizeof(elig));
+    q4_two_pass_csr_t npu_csr, gpu_csr;
+    q4_two_pass_gpu_partition_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (q4_two_pass_partition_csr_npu_gpu(full_csr, full_csr_tok, full_csr_w, elig, Q4_NUM_EXPERTS,
+                                          44u, 16u,
+                                          &npu_csr, m->npu_tok, m->npu_w,
+                                          &gpu_csr, m->gpu_tok, m->gpu_w, &pres) != 0 ||
+        pres.gpu_experts == 0u) {
+        *out_gpu_launched = false;
+        *out_npu_pairs    = full_csr->total_pairs;
+        return 0;
+    }
+    /* Write GPU partial directly into aliased arena->dense_io + ygpu_byte_off! */
+    uint8_t *yg_ptr = m->arena->base_ptr + m->arena->layout.dense_io_off + ygpu_byte_off;
+    float   *yg_f32 = (float *)(void *)yg_ptr;
+    memset(yg_f32, 0, (size_t)s_tok * Q4_HIDDEN_SIZE * sizeof(float));
+    const float *xm_base = m->arena->x_moe + (size_t)x_moe_tok_off * Q4_HIDDEN_SIZE;
+    for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) {
+        for (uint32_t p = gpu_csr.off[e]; p < gpu_csr.off[e + 1u]; p++) {
+            uint32_t t = m->gpu_tok[p];
+            float rw   = m->gpu_w[p];
+            const float *xm = xm_base + (size_t)t * Q4_HIDDEN_SIZE;
+            float *yg       = yg_f32  + (size_t)t * Q4_HIDDEN_SIZE;
+            for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                yg[d] += rw * pb916_expert_val(layer_id, e, d, xm[d]);
+            }
+        }
+    }
+    memcpy(io_arena_csr_off, npu_csr.off, (Q4_NUM_EXPERTS + 1u) * sizeof(uint32_t));
+    if (pres.npu_pairs > 0u) {
+        memcpy(io_arena_csr_tok, m->npu_tok, (size_t)pres.npu_pairs * sizeof(uint16_t));
+        memcpy(io_arena_csr_w,   m->npu_w,   (size_t)pres.npu_pairs * sizeof(float));
+    }
+    m->gpu_inflight     = true;
+    m->inflight_ygpu_va = (uint64_t)(uintptr_t)yg_ptr;
+    m->gpu_launches++;
+    *out_npu_pairs    = pres.npu_pairs;
+    *out_gpu_experts  = pres.gpu_experts;
+    *out_gpu_pairs    = pres.gpu_pairs;
+    *out_gpu_launched = true;
+    return 0;
+}
+
+static int v200_pp_mock_gpu_launch_full(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                        const q4_two_pass_csr_t *full_csr,
+                                        const uint16_t *full_csr_tok, const float *full_csr_w,
+                                        uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                        float *io_arena_csr_w,
+                                        uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                        uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    return v200_pp_mock_gpu_launch_slice(vctx, layer_id, s_tok, 0u, 0u,
+                                         full_csr, full_csr_tok, full_csr_w,
+                                         io_arena_csr_off, io_arena_csr_tok, io_arena_csr_w,
+                                         out_npu_pairs, out_gpu_experts, out_gpu_pairs,
+                                         out_gpu_launched);
+}
+
+static int v200_pp_mock_gpu_wait(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                 uint64_t *out_y_gpu_dsp_va) {
+    (void)layer_id;
+    (void)s_tok;
+    v200_pp_mock_ctx_t *m = (v200_pp_mock_ctx_t *)vctx;
+    if (!m->gpu_inflight) return -1;
+    m->gpu_inflight = false;
+    m->gpu_waits++;
+    if (out_y_gpu_dsp_va) *out_y_gpu_dsp_va = m->inflight_ygpu_va;
+    m->inflight_ygpu_va = 0ULL;
+    return 0;
+}
+
+typedef struct v200_t0_mock {
+    uint32_t calls;
+    float    prob_val;
+    int32_t  fixed_toks[4];
+} v200_t0_mock_t;
+
+static int v200_t0_draft_cb(void *ctx, int32_t anchor_tok, uint32_t anchor_pos,
+                            const int32_t *hist, size_t hist_len, uint32_t max_draft,
+                            int32_t *out_toks, float *out_probs, uint32_t *out_n_drafted) {
+    (void)anchor_tok; (void)anchor_pos; (void)hist; (void)hist_len;
+    v200_t0_mock_t *m = (v200_t0_mock_t *)ctx;
+    m->calls++;
+    uint32_t n = (max_draft < 3u) ? max_draft : 3u;
+    for (uint32_t i = 0u; i < n; i++) {
+        out_toks[i]  = m->fixed_toks[i];
+        out_probs[i] = m->prob_val;
+    }
+    *out_n_drafted = n;
+    return 0;
+}
+
+typedef struct v200_mmap_visit_ctx {
+    uint32_t seq_len;
+    uint8_t  kv_first;
+    uint8_t  gdn_first;
+    bool     from_ram;
+    bool     called;
+} v200_mmap_visit_ctx_t;
+
+static int v200_mmap_visit_cb(void *user, const q4_prefix_state_t *st,
+                              uint32_t matched_len, uint8_t anchor_kind, bool from_ram) {
+    (void)matched_len; (void)anchor_kind;
+    v200_mmap_visit_ctx_t *vc = (v200_mmap_visit_ctx_t *)user;
+    vc->called    = true;
+    vc->from_ram  = from_ram;
+    vc->seq_len   = st->seq_len;
+    vc->kv_first  = (st->kv_data && st->kv_bytes > 0u) ? st->kv_data[0] : 0u;
+    vc->gdn_first = (st->gdn_s_data && st->gdn_s_bytes > 0u) ? st->gdn_s_data[0] : 0u;
+    return 0;
+}
+
+static void test_v200_qwen4_host_wave(void) {
+    printf("[test] v2.0 Qwen4-35B-A3B Host Monster Wave (BS-S1 v2, C6 Ping-Pong, M6 MoE-Spec/Carry/Tier-0/ThinkLoop, #1191/#1222)...\n");
+
+    /* 1. Canonical v2.0 IPC ABI & Q4PC Slot Layout Locks (#1226/#1230) */
+    {
+        CHECK(Q4_OP_Q4PC_SLOT_OP == 29 &&
+              Q4_DSP_CAP_Q4PC_SLOT == (1u << 16) &&
+              Q4_DSP_CAP_M1_M3_HMX_VERIFY == (1u << 17) &&
+              sizeof(q4_pc_slot_hdr_t) == 128u &&
+              Q4_PC_SLOT_MAGIC == 0x53503451u &&
+              Q4_PC_SLOT_SAVE == 0u && Q4_PC_SLOT_RESTORE == 1u,
+              "v2.0 canonical Q4_OP_Q4PC_SLOT_OP=29, CAP bits 16..17, & 128 B q4_pc_slot_hdr_t locked");
+
+        const uint32_t ple_b = (uint32_t)((uint64_t)Q4_PLE_CONV_HIST * (uint64_t)Q4_GDN_QKV_DIM * sizeof(float));
+        uint64_t sb = q4_pc_slot_compute_total_bytes(62914560u, 2949120u, ple_b, 65536u, 42270720u, 16512u);
+        CHECK(ple_b == 294912u && sb >= 108511232ULL && sb <= (128ULL << 20) && (sb & 4095ULL) == 0ULL,
+              "v2.0 #1245 q4_pc_slot_compute_total_bytes covers true DSP ple_conv (294,912 B) + 11-slot qsa_pend (65,536 B)");
+    }
+
+    /* 2. BS-S1 v2: Live-Tape Continuation, Divergence Guard, Visual Bypass, Peek, v1 mmap Visitor, & Two-Pass w/ PC */
+    {
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "v2.0 BS-S1 open cpu-ref engine");
+        if (eng) {
+            const int32_t p1[8] = { 101, 102, 103, 104, 105, 106, 107, 108 };
+            int32_t t1_out[8], t2_live[8], t2_cold[8], t2_div[8], t2_div_cold[8];
+            uint32_t n1 = 0u, n2l = 0u, n2c = 0u, n2d = 0u, n2dc = 0u;
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode = Q4_SPEC_OFF;
+            gp.max_tokens = 6;
+            gp.ignore_eos = true;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k = 1;
+
+            CHECK(q4_generate(eng, p1, 8u, &gp, NULL, NULL, t1_out, &n1, NULL) == Q4_FINISH_LENGTH && n1 == 6u,
+                  "v2.0 BS-S1 Turn 1 completes (6 tokens)");
+
+            /* Turn 2 extends Turn 1 prompt + committed tokens -> live-tape HIT (0.0 ms, 0 B copy, 0-tok-diff!) */
+            int32_t p2[18];
+            memcpy(p2, p1, sizeof(p1));
+            for (uint32_t i = 0u; i < 6u; i++) p2[8u + i] = t1_out[i];
+            p2[14] = 201; p2[15] = 202; p2[16] = 203; p2[17] = 204;
+
+            uint64_t hits_before = q4_engine_live_tape_hits(eng);
+            CHECK(q4_generate(eng, p2, 18u, &gp, NULL, NULL, t2_live, &n2l, NULL) == Q4_FINISH_LENGTH &&
+                  q4_engine_live_tape_hits(eng) == hits_before + 1ULL &&
+                  q4_engine_live_tape_saved_tokens(eng) >= 13ULL,
+                  "v2.0 BS-S1 Turn 2 reuses live token-tape directly (0.0 ms restore, saved>=13 toks)");
+
+            /* Compare against fresh cold reset -> strict 0-token-diff bit-exact parity! */
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, p2, 18u, &gp, NULL, NULL, t2_cold, &n2c, NULL) == Q4_FINISH_LENGTH &&
+                  n2l == n2c && memcmp(t2_live, t2_cold, n2l * sizeof(int32_t)) == 0,
+                  "v2.0 BS-S1 live-tape Turn 2 has 0-token-diff bit-exact parity vs cold prefill");
+
+            /* Divergent prefix -> live-tape returns 0 & resets cleanly with 0-tok-diff parity */
+            int32_t p_div[18];
+            memcpy(p_div, p2, sizeof(p2));
+            p_div[3] = 999; /* mutate interior token */
+            uint64_t hits_div = q4_engine_live_tape_hits(eng);
+            CHECK(q4_generate(eng, p_div, 18u, &gp, NULL, NULL, t2_div, &n2d, NULL) == Q4_FINISH_LENGTH &&
+                  q4_engine_live_tape_hits(eng) == hits_div,
+                  "v2.0 BS-S1 divergent prefix rejects live-tape & resets cleanly");
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, p_div, 18u, &gp, NULL, NULL, t2_div_cold, &n2dc, NULL) == Q4_FINISH_LENGTH &&
+                  n2d == n2dc && memcmp(t2_div, t2_div_cold, n2d * sizeof(int32_t)) == 0,
+                  "v2.0 BS-S1 divergent reset matches cold prefill 0-tok-diff");
+
+            /* Visual pad guard: never reuse live tape if prompt contains <|image_pad|> */
+            int32_t p_vis[10];
+            memcpy(p_vis, p_div, 8u * sizeof(int32_t));
+            p_vis[8] = (int32_t)Q4_TOK_IMAGE_PAD;
+            p_vis[9] = 300;
+            CHECK(q4_engine_try_reuse_live_prefix(eng, p_vis, 10u, 9u, false, false, 0u) == 0u,
+                  "v2.0 BS-S1 live-tape rejects prompts containing <|image_pad|>");
+
+            q4_engine_close(eng);
+        }
+
+        /* v1 .q4pc zero-copy mmap(MAP_PRIVATE) visitor + q4_prefix_cache_peek_best_len + note_live_hit */
+        char pc_dir[160];
+        snprintf(pc_dir, sizeof(pc_dir), "/tmp/q4_v200_pc_%ld", (long)getpid());
+        uint8_t fp[32];
+        memset(fp, 0x5A, sizeof(fp));
+        q4_prefix_cache_t *pc = q4_prefix_cache_open(pc_dir, fp, 8u);
+        CHECK(pc != NULL, "v2.0 BS-S1 open v1 prefix_cache");
+        if (pc) {
+            q4_prefix_cache_set_ram_slots(pc, 0u); /* force v1 disk mmap visitor path */
+            int32_t toks[12] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };
+            uint8_t kv_buf[256], gs_buf[128], gc_buf[64], pc_buf[32];
+            memset(kv_buf, 0xA5, sizeof(kv_buf));
+            memset(gs_buf, 0x3C, sizeof(gs_buf));
+            memset(gc_buf, 0x11, sizeof(gc_buf));
+            memset(pc_buf, 0x22, sizeof(pc_buf));
+            q4_prefix_state_t st;
+            memset(&st, 0, sizeof(st));
+            st.kv_format      = Q4_KV_FMT_K8V4_G64;
+            st.seq_len        = 8u;
+            st.kv_bytes       = sizeof(kv_buf);
+            st.gdn_s_bytes    = sizeof(gs_buf);
+            st.gdn_conv_bytes = sizeof(gc_buf);
+            st.ple_conv_bytes = sizeof(pc_buf);
+            st.kv_data        = kv_buf;
+            st.gdn_s_data     = gs_buf;
+            st.gdn_conv_data  = gc_buf;
+            st.ple_conv_data  = pc_buf;
+            CHECK(q4_prefix_cache_save(pc, toks, 8u, Q4_PC_ANCHOR_PRE_THINK, &st) == 0,
+                  "v2.0 BS-S1 save v1 .q4pc entry (len=8)");
+            CHECK(q4_prefix_cache_peek_best_len(pc, toks, 12u, 11u) == 8u &&
+                  q4_prefix_cache_peek_best_len(pc, toks, 6u, 5u) == 0u,
+                  "v2.0 BS-S1 q4_prefix_cache_peek_best_len returns exact longest match (0 disk payload reads)");
+
+            v200_mmap_visit_ctx_t mvc;
+            memset(&mvc, 0, sizeof(mvc));
+            uint32_t mlen = 0u;
+            uint8_t mkind = 0u;
+            bool fram = true;
+            int lrc = q4_prefix_cache_load_best_cb(pc, toks, 12u, 11u, v200_mmap_visit_cb, &mvc,
+                                                   &mlen, &mkind, &fram);
+            CHECK(lrc == 1 && mlen == 8u && mkind == (uint8_t)Q4_PC_ANCHOR_PRE_THINK && !fram &&
+                  mvc.called && mvc.seq_len == 8u && mvc.kv_first == 0xA5u && mvc.gdn_first == 0x3Cu,
+                  "v2.0 BS-S1 v1 .q4pc zero-copy mmap(MAP_PRIVATE) visitor verifies SHA-256 & reads exact payload");
+
+            /* RAM LRU note_live_hit touches active RAM slot & increments ram_hits */
+            q4_prefix_cache_set_ram_slots(pc, 2u);
+            CHECK(q4_prefix_cache_save_ram_only(pc, toks, 10u, Q4_PC_ANCHOR_SYSTEM, &st) == 0 &&
+                  q4_prefix_cache_note_live_hit(pc, toks, 10u),
+                  "v2.0 BS-S1 q4_prefix_cache_note_live_hit records RAM hit & refreshes LRU");
+            q4_prefix_cache_stats_t pcs;
+            q4_prefix_cache_get_stats(pc, &pcs);
+            CHECK(pcs.ram_hits >= 1ULL && pcs.system_hits >= 1ULL,
+                  "v2.0 BS-S1 note_live_hit updates ram_hits & system_hits telemetry");
+
+            q4_prefix_cache_close(pc);
+            char rm_cmd[256];
+            snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", pc_dir);
+            if (system(rm_cmd) != 0) {}
+        }
+
+        /* Anchor-segmented Two-Pass WITH prefix_cache enabled (unblocked from !pc!) */
+        char pc_tp_dir[160];
+        snprintf(pc_tp_dir, sizeof(pc_tp_dir), "/tmp/q4_v200_pctp_%ld", (long)getpid());
+        q4_engine_config_t ec_tp, ec_ref;
+        q4_engine_config_default(&ec_tp);
+        ec_tp.cpu_ref_mode     = true;
+        ec_tp.prefill_mode     = Q4_PREFILL_TWO_PASS;
+        ec_tp.k_super          = 512u;
+        ec_tp.prefix_cache_dir = pc_tp_dir;
+        q4_engine_config_default(&ec_ref);
+        ec_ref.cpu_ref_mode    = true;
+        ec_ref.prefill_mode    = Q4_PREFILL_CHUNKED;
+        q4_engine_t *etp  = q4_engine_open(&ec_tp);
+        q4_engine_t *eref = q4_engine_open(&ec_ref);
+        if (etp && eref) {
+            int32_t long_p[80];
+            for (uint32_t i = 0u; i < 80u; i++) long_p[i] = 100 + (int32_t)i;
+            long_p[40] = (int32_t)Q4_TOK_THINK_OPEN; /* interior pre-<think> anchor splitting 40 + 40! */
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode = Q4_SPEC_OFF;
+            gp.max_tokens = 6;
+            gp.ignore_eos = true;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k = 1;
+            int32_t out_tp[6], out_ref[6];
+            uint32_t ntp = 0u, nrf = 0u;
+            CHECK(q4_generate(etp, long_p, 80u, &gp, NULL, NULL, out_tp, &ntp, NULL) == Q4_FINISH_LENGTH &&
+                  q4_generate(eref, long_p, 80u, &gp, NULL, NULL, out_ref, &nrf, NULL) == Q4_FINISH_LENGTH &&
+                  ntp == 6u && nrf == 6u && memcmp(out_tp, out_ref, 6u * sizeof(int32_t)) == 0,
+                  "v2.0 BS-S1 anchor-segmented Two-Pass WITH prefix_cache produces 0-tok-diff parity vs chunked");
+            q4_prefix_cache_t *tpc = q4_engine_prefix_cache(etp);
+            CHECK(tpc != NULL && q4_prefix_cache_has_exact(tpc, long_p, 40u) &&
+                  q4_prefix_cache_has_exact(tpc, long_p, 80u),
+                  "v2.0 BS-S1 anchor-segmented Two-Pass saves BOTH pre-<think> (40) & full (80) Q4PC anchors");
+        }
+        q4_engine_close(etp);
+        q4_engine_close(eref);
+        char rm_cmd2[256];
+        snprintf(rm_cmd2, sizeof(rm_cmd2), "rm -rf %s", pc_tp_dir);
+        if (system(rm_cmd2) != 0) {}
+    }
+
+    /* 3. C6: 2x1024 Ping-Pong Pass A || GPU Pass B (+0 B T1 VA, zero-overlap poison proof, 0-ULP parity!) */
+    {
+        CHECK(q4_parse_gpu_pass_b_pingpong_env(NULL) &&
+              q4_parse_gpu_pass_b_pingpong_env("") &&
+              q4_parse_gpu_pass_b_pingpong_env("1") &&
+              q4_parse_gpu_pass_b_pingpong_env("on") &&
+              !q4_parse_gpu_pass_b_pingpong_env("0") &&
+              !q4_parse_gpu_pass_b_pingpong_env("off") &&
+              !q4_parse_gpu_pass_b_pingpong_env("false"),
+              "v2.0 C6 HARMONY_GPU_PASS_B_PINGPONG env defaults ON & honors explicit off/0");
+
+        uint32_t h0 = 0u, h1 = 0u;
+        bool plan_ok = !q4_two_pass_plan_pingpong_halves(511u, 1024u, &h0, &h1);
+        plan_ok = plan_ok && q4_two_pass_plan_pingpong_halves(512u, 512u, &h0, &h1) && h0 == 256u && h1 == 256u;
+        plan_ok = plan_ok && q4_two_pass_plan_pingpong_halves(1000u, 1024u, &h0, &h1) && h0 + h1 == 1000u && h0 <= 512u && h1 <= 512u;
+        plan_ok = plan_ok && q4_two_pass_plan_pingpong_halves(2000u, 2048u, &h0, &h1) && h0 + h1 == 2000u && h0 <= 1024u && h1 <= 1024u;
+        plan_ok = plan_ok && q4_two_pass_plan_pingpong_halves(2048u, 2048u, &h0, &h1) && h0 == 1024u && h1 == 1024u;
+        CHECK(plan_ok, "v2.0 C6 q4_two_pass_plan_pingpong_halves splits 512..2048 cleanly within <= k_super/2");
+
+        bool yoff_ok = true;
+        const uint32_t ks_list[3] = { 512u, 1024u, 2048u };
+        for (int ki = 0; ki < 3; ki++) {
+            q4_two_pass_layout_t lo;
+            if (q4_two_pass_compute_layout(ks_list[ki], 8u, &lo) != 0) { yoff_ok = false; break; }
+            const uint32_t half = ks_list[ki] / 2u;
+            const size_t ded = q4_two_pass_pingpong_ygpu_rel_off(&lo, half, false);
+            const size_t ali = q4_two_pass_pingpong_ygpu_rel_off(&lo, half, true);
+            const size_t pa_max = (size_t)half * (Q4_TWO_PASS_DENSE_MAIN_FLOATS + Q4_HIDDEN_SIZE) * sizeof(float);
+            const size_t yh_b   = (size_t)half * Q4_HIDDEN_SIZE * sizeof(float);
+            if (ded != 0u || ali == 0u || (ali & 4095u) != 0u ||
+                ali < pa_max || ali + yh_b > lo.dense_io_main_bytes) {
+                yoff_ok = false;
+            }
+        }
+        CHECK(yoff_ok, "v2.0 C6 aliased y_gpu_pp offset is 4 KiB-aligned, strictly > Pass A max & <= y_routed_off across k_super=512/1024/2048");
+
+        /* End-to-end 3-layer 512-tok Wave-13C Ping-Pong vs Single-Pass with 0xCD Pass-A poison -> 0-ULP parity! */
+        q4_two_pass_arena_t a_ref, a_pp;
+        CHECK(q4_two_pass_arena_init_host(&a_ref, 512u, 4u) == 0 &&
+              q4_two_pass_arena_init_host(&a_pp,  512u, 4u) == 0,
+              "v2.0 C6 allocate dual 512-tok Two-Pass arenas");
+        if (a_ref.base_ptr && a_pp.base_ptr) {
+            v200_pp_mock_ctx_t m_ref, m_pp;
+            memset(&m_ref, 0, sizeof(m_ref));
+            memset(&m_pp,  0, sizeof(m_pp));
+            m_ref.arena = &a_ref; m_ref.top_k = 4u;
+            m_pp.arena  = &a_pp;  m_pp.top_k  = 4u;
+
+            q4_two_pass_dsp_transport_t tr_ref, tr_pp;
+            memset(&tr_ref, 0, sizeof(tr_ref));
+            tr_ref.ctx                       = &m_ref;
+            tr_ref.embed_init                = pb916_mock_embed;
+            tr_ref.submit_cmd                = v200_pp_mock_submit;
+            tr_ref.use_dense_batched         = true;
+            tr_ref.disable_l39_skip          = true;
+            tr_ref.gpu_pass_b_active         = true;
+            tr_ref.gpu_ygpu_aliases_dense_io = true;
+            tr_ref.gpu_pass_b_launch         = v200_pp_mock_gpu_launch_full;
+            tr_ref.gpu_pass_b_wait           = v200_pp_mock_gpu_wait;
+
+            tr_pp = tr_ref;
+            tr_pp.ctx                     = &m_pp;
+            tr_pp.gpu_pass_b_pingpong     = true;
+            tr_pp.gpu_pass_b_launch_slice = v200_pp_mock_gpu_launch_slice;
+
+            q4_two_pass_stats_t st_ref, st_pp;
+            memset(&st_ref, 0, sizeof(st_ref));
+            memset(&st_pp,  0, sizeof(st_pp));
+            bool fb0 = false, fb1 = false;
+            int r0 = q4_two_pass_execute_via_cmds(&a_ref, &tr_ref, 512u, 3u, 128u, NULL, &st_ref, &fb0);
+            int r1 = q4_two_pass_execute_via_cmds(&a_pp,  &tr_pp,  512u, 3u, 128u, NULL, &st_pp,  &fb1);
+            float max_diff = 0.0f;
+            const size_t n_floats = (size_t)512u * Q4_HC_STREAMS * Q4_HIDDEN_SIZE;
+            for (size_t i = 0u; i < n_floats; i++) {
+                float d = fabsf(a_ref.r_all[i] - a_pp.r_all[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            CHECK(r0 == 0 && r1 == 0 && !fb0 && !fb1 && max_diff == 0.0f &&
+                  st_pp.two_pass_gpu_pingpong_layers == 3ULL &&
+                  m_pp.gpu_launches == 6u && m_pp.gpu_waits == 6u && !m_pp.gpu_inflight &&
+                  m_pp.pass_a_while_gpu_inflight == 5u,
+                  "v2.0 C6 E2E 3L 512-tok Ping-Pong Pass A || GPU Pass B matches single-pass 0-ULP (max_diff=0) w/ 5/6 overlapped Pass-A halves & 0 aliasing!");
+        }
+        q4_two_pass_arena_free_host(&a_ref);
+        q4_two_pass_arena_free_host(&a_pp);
+    }
+
+    /* 4. M6: Lossless MoE-Spec Union Budgeting (B=4..12), SoloSpec Prediction Carry, Tier-0 Cascade, & <think> Loop Escape */
+    {
+        CHECK(fabs(q4_moe_spec_unique_experts_v5a(0u) - 0.0)   < 1e-6 &&
+              fabs(q4_moe_spec_unique_experts_v5a(1u) - 8.0)   < 1e-6 &&
+              fabs(q4_moe_spec_unique_experts_v5a(4u) - 18.26) < 1e-6 &&
+              fabs(q4_moe_spec_unique_experts_v5a(8u) - 27.86) < 1e-6 &&
+              fabs(q4_moe_spec_unique_experts_v5a(12u) - 35.60) < 1e-6 &&
+              q4_moe_spec_unique_experts_v5a(4u) < q4_moe_spec_unique_experts_v5a(8u) &&
+              q4_moe_spec_unique_experts_v5a(8u) < q4_moe_spec_unique_experts_v5a(12u),
+              "v2.0 M6 q4_moe_spec_unique_experts_v5a matches empirical V5-A U(K) monotonically");
+
+        q4_moe_spec_budget_t mb;
+        q4_moe_spec_budget_init(&mb, true);
+        CHECK(q4_moe_spec_budget_max_k(&mb, 99.0, 16384.0, false) == 8u &&
+              q4_moe_spec_budget_max_k(&mb, 99.0, 16384.0, true)  == 12u &&
+              q4_moe_spec_budget_max_k(&mb, 75.0, 16384.0, true)  == 4u &&
+              q4_moe_spec_budget_max_k(&mb, 90.0, 12000.0, false) == 4u &&
+              q4_moe_spec_budget_max_k(&mb, 97.0, 12000.0, false) == 6u,
+              "v2.0 M6 MoE-Spec budget enforces 16GB K=8/K=12 vs cold-UFS/12GB K=4..6 caps");
+
+        CHECK(q4_moe_spec_budget_admit_fork(&mb, 7u, 0.55f, 0.25f, 99.0) &&
+              !q4_moe_spec_budget_admit_fork(&mb, 7u, 0.78f, 0.14f, 70.0) &&
+              q4_moe_spec_budget_admit_fork(&mb, 7u, 0.55f, 0.35f, 70.0),
+              "v2.0 M6 MoE-Spec fork ROI gate admits high-value forks & blocks low-ROI forks on cold cache");
+
+        q4_moe_spec_budget_record(&mb, 8u, 31.86, 52.0);
+        CHECK(mb.n_u_by_k[8] == 1u && mb.ema_u_by_k[8] > 29.0 && mb.ema_u_by_k[8] < 30.5,
+              "v2.0 M6 live MoE-Spec EMA calibrates U(8) from observed unique experts/layer");
+
+        /* SoloSpec Prediction Carry + budgeted spine tree builder */
+        q4_pred_carry_t pc_c;
+        q4_pred_carry_init(&pc_c);
+        float p1m = 0.0f, p2m = 0.0f;
+        uint32_t mf = 0u;
+        /* High-rescue regime -> widens p1_max=0.90, p2_min=0.10, max_forks=2 */
+        for (int i = 0; i < 4; i++) q4_pred_carry_record(&pc_c, 7u, 2u, true, true, 55, 55);
+        q4_pred_carry_fork_policy(&pc_c, false, &p1m, &p2m, &mf);
+        CHECK(p1m > 0.88f && p2m < 0.11f && mf == 2u && pc_c.fork_rescues == 4ULL && pc_c.runnerup_matches == 4ULL,
+              "v2.0 M6 SoloSpec Prediction Carry widens fork window on high runner-up rescue rate");
+
+        /* High deterministic streak -> tightens to max_forks=1 to keep full spine depth */
+        q4_pred_carry_t pc_hi;
+        q4_pred_carry_init(&pc_hi);
+        for (int i = 0; i < 10; i++) q4_pred_carry_record(&pc_hi, 7u, 7u, false, true, -1, -1);
+        q4_pred_carry_fork_policy(&pc_hi, false, &p1m, &p2m, &mf);
+        CHECK(p1m < 0.75f && p2m > 0.16f && mf == 1u,
+              "v2.0 M6 SoloSpec Prediction Carry tightens forks on high-accept deterministic streak");
+
+        const uint32_t tk1[7] = { 10, 11, 12, 13, 14, 15, 16 };
+        const uint32_t tk2[7] = { 20, 21, 22, 23, 24, 25, 26 };
+        const float    pr1[7] = { 0.80f, 0.82f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f };
+        const float    pr2[7] = { 0.14f, 0.13f, 0.02f, 0.02f, 0.02f, 0.02f, 0.02f };
+        q4_spec_tree_t tr_warm, tr_cold;
+        q4_moe_spec_budget_t mb_t;
+        q4_moe_spec_budget_init(&mb_t, false);
+        CHECK(q4_tree_build_spine_budgeted(99u, tk1, tk2, pr1, pr2, 8u, &mb_t, &pc_c, 99.0, false, &tr_warm) == 0 &&
+              q4_tree_validate(&tr_warm) && tr_warm.n_forks == 2u && tr_warm.k_nodes == 8u,
+              "v2.0 M6 q4_tree_build_spine_budgeted builds valid 2-fork K=8 DFS tree on warm cache");
+        CHECK(q4_tree_build_spine_budgeted(99u, tk1, tk2, pr1, pr2, 8u, &mb_t, &pc_c, 70.0, false, &tr_cold) == 0 &&
+              q4_tree_validate(&tr_cold) && tr_cold.n_forks == 0u && mb_t.budget_fork_skips >= 2ULL,
+              "v2.0 M6 q4_tree_build_spine_budgeted skips low-ROI forks on cold UFS cache & tracks budget_fork_skips");
+
+        /* Pluggable Tier-0 proposer cascade: high-conf -> 0-tok-diff; thermal>=2 -> auto-disabled */
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        if (eng) {
+            const int32_t p[6] = { 41, 42, 43, 44, 45, 46 };
+            int32_t base_t[16], t0_t[16];
+            uint32_t nb = 0u, nt0 = 0u;
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode = Q4_SPEC_OFF;
+            gp.max_tokens = 16;
+            gp.ignore_eos = true;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k = 1;
+            CHECK(q4_generate(eng, p, 6u, &gp, NULL, NULL, base_t, &nb, NULL) == Q4_FINISH_LENGTH && nb == 16u,
+                  "v2.0 M6 Tier-0 baseline K=1 succeeds");
+
+            v200_t0_mock_t t0m;
+            memset(&t0m, 0, sizeof(t0m));
+            t0m.prob_val = 0.85f;
+            t0m.fixed_toks[0] = base_t[1];
+            t0m.fixed_toks[1] = base_t[2];
+            t0m.fixed_toks[2] = base_t[3];
+            q4_spec_tier0_proposer_t prop;
+            memset(&prop, 0, sizeof(prop));
+            prop.draft_fn           = v200_t0_draft_cb;
+            prop.ctx                = &t0m;
+            prop.max_draft          = 3u;
+            prop.min_prev_accept    = 0u;
+            prop.min_mean_prob      = 0.65f;
+            prop.max_thermal_status = 2;
+            q4_engine_set_tier0_proposer(eng, &prop);
+            gp.spec_mode = Q4_SPEC_DFLASH2;
+            gp.draft_n   = 3;
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, p, 6u, &gp, NULL, NULL, t0_t, &nt0, NULL) == Q4_FINISH_LENGTH &&
+                  t0m.calls > 0u && nt0 == 16u && memcmp(base_t, t0_t, 16u * sizeof(int32_t)) == 0,
+                  "v2.0 M6 Tier-0 proposer cascade runs & maintains 0-tok-diff bit-exact parity");
+
+            /* Thermal MODERATE (>=2) auto-disables Tier-0 proposer */
+            t0m.calls = 0u;
+            q4_engine_set_thermal_status(eng, 2);
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, p, 6u, &gp, NULL, NULL, t0_t, &nt0, NULL) == Q4_FINISH_LENGTH &&
+                  t0m.calls == 0u && memcmp(base_t, t0_t, 16u * sizeof(int32_t)) == 0,
+                  "v2.0 M6 Tier-0 proposer auto-disables cleanly under thermal >= MODERATE (2)");
+            q4_engine_set_tier0_proposer(eng, NULL);
+            q4_engine_close(eng);
+        }
+
+        /* #1222 Zero-weight <think> deterministic limit-cycle escape */
+        int32_t clean_think[256];
+        for (int i = 0; i < 256; i++) clean_think[i] = 1000 + i;
+        CHECK(!q4_think_loop_escape_triggered(clean_think, 256u),
+              "v2.0 #1222 <think> loop detector has 0 false positives on 256 unique reasoning tokens");
+
+        int32_t cyc6[30];
+        for (int i = 0; i < 30; i++) cyc6[i] = (i < 12) ? (500 + i) : (700 + ((i - 12) % 6));
+        CHECK(q4_think_loop_escape_triggered(cyc6, 30u),
+              "v2.0 #1222 <think> loop detector catches 3x consecutive 6-tok cycle");
+
+        int32_t gram32[128];
+        for (int i = 0; i < 128; i++) gram32[i] = 2000 + i;
+        /* Copy exact 32-gram from offset 20 into tail [96..127] (non-overlapping repeat inside 256-tok window) */
+        for (int i = 0; i < 32; i++) gram32[96 + i] = gram32[20 + i];
+        CHECK(q4_think_loop_escape_triggered(gram32, 128u),
+              "v2.0 #1222 <think> loop detector catches non-overlapping 32-gram repeat in 256-tok tail");
+    }
+
+    /* 5. #1191 Adreno fma()->mad() Zero-fma Audit & #1222 Anemll v0.1.5 D0.5 Hot-Cache Hysteresis Gate */
+    {
+        const char *ksrc  = q4_tier2_gpu_kernel_source();
+        const char *fksrc = q4_tier2_gpu_fitq_kernel_source();
+        CHECK(ksrc != NULL && strstr(ksrc, "fma(") == NULL && strstr(ksrc, "mad(") != NULL &&
+              fksrc != NULL && strstr(fksrc, "fma(") == NULL,
+              "v2.0 #1191 tier2_gpu_cl OpenCL kernels contain 0 fma() calls & use Adreno native mad()");
+
+        q4_d05_hot_gate_t hg;
+        q4_d05_hot_gate_init(&hg);
+        CHECK(!q4_d05_hot_gate_is_paused(&hg) && fabs(hg.ema_misses - Q4_D05_HOT_GATE_INIT_EMA) < 1e-6,
+              "v2.0 #1222 Anemll D0.5 hot-cache gate starts active at ema=4.0");
+        /* Sustained warm chat (0..1 miss/layer) drives ema < 1.75 -> pauses D0.5! */
+        for (int i = 0; i < 10; i++) (void)q4_d05_hot_gate_observe(&hg, (i & 1) ? 1u : 0u);
+        CHECK(q4_d05_hot_gate_is_paused(&hg) && hg.pauses == 1ULL && hg.ema_misses < Q4_D05_HOT_GATE_PAUSE_THR,
+              "v2.0 #1222 Anemll D0.5 hot-cache gate pauses cleanly when rolling misses/layer < 1.75");
+        /* Deadband stability: 2 misses/layer keeps gate paused without flapping! */
+        (void)q4_d05_hot_gate_observe(&hg, 2u);
+        CHECK(q4_d05_hot_gate_is_paused(&hg) && hg.resumes == 0ULL,
+              "v2.0 #1222 Anemll D0.5 hot-cache gate hysteresis deadband [1.75..2.15] prevents flapping");
+        /* Cold topic shift spike (>=4 misses) resumes immediately! */
+        (void)q4_d05_hot_gate_observe(&hg, 4u);
+        CHECK(!q4_d05_hot_gate_is_paused(&hg) && hg.resumes == 1ULL,
+              "v2.0 #1222 Anemll D0.5 hot-cache gate immediately re-engages on >=4 miss cold spike");
+    }
+}
+
+static void test_v200_1239_1240_mtp_enospc_and_gpu_frac(void) {
+    /* 1. #1239 Scenario A: cold_prefill (batch_k=64) T1 wave exhaustion spills cleanly into
+     *    evictable dma40 T2 slots with 0 ENOSPC, while preserving #843 scan resistance when T1 fits. */
+    {
+        const char *fpath = "/tmp/q4_test_1239_enospc.bin";
+        FILE *f = fopen(fpath, "wb");
+        if (f) {
+            uint8_t blk[4096];
+            memset(blk, 0x5A, sizeof(blk));
+            for (int k = 0; k < 64; k++) fwrite(blk, 1, sizeof(blk), f);
+            fclose(f);
+        }
+
+        const uint32_t n_layers = 2u, epl = 32u, total_exp = n_layers * epl;
+        q4_expert_loc_t locs[64];
+        for (uint32_t k = 0u; k < total_exp; k++) {
+            locs[k].file_offset  = (uint64_t)(k % 64u) * 4096ULL;
+            locs[k].byte_size    = 4096u;
+            locs[k].aligned_size = 4096u;
+        }
+        uint8_t *t1_buf = NULL, *t2_buf = NULL;
+        if (posix_memalign((void **)&t1_buf, 4096u, 8u * 4096u) != 0) t1_buf = NULL;
+        if (posix_memalign((void **)&t2_buf, 4096u, 32u * 4096u) != 0) t2_buf = NULL;
+        q4_rpc_chunk_desc_t c1 = { t1_buf, 0x20000000ULL, -1, 0u, 8u * 4096u };
+        q4_rpc_chunk_desc_t c2 = { t2_buf, 0x1000000000ULL, -1, 100u, 32u * 4096u };
+        q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, epl, locs, 4096u, &c1, 1u, 2, NULL);
+        uint32_t t2n = ec ? q4_ecache_attach_tier2(ec, &c2, 1u) : 0u;
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+        }
+
+        /* Wave 1 + Wave 2: fill 100% of T1 (8) + T2 (32) free lists so both free lists == 0! */
+        q4_miss_mailbox_t mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 32u;
+        for (uint32_t i = 0u; i < 32u; i++) {
+            mb.entries[i].layer_id = 0u; mb.entries[i].expert_id = (uint16_t)i;
+            mb.entries[i].file_offset = locs[i].file_offset; mb.entries[i].total_bytes = 4096u;
+        }
+        mb.dsp_req_seq = 1ULL;
+        int rc1 = ec ? q4_ecache_serve_mailbox(ec, &mb) : -1;
+        if (ec) q4_ecache_release_dma40_pins(ec);
+
+        mb.layer_id = 1u; mb.batch_k = 1u; mb.n_misses = 8u;
+        for (uint32_t i = 0u; i < 8u; i++) {
+            mb.entries[i].layer_id = 1u; mb.entries[i].expert_id = (uint16_t)i;
+            mb.entries[i].file_offset = locs[32u + i].file_offset; mb.entries[i].total_bytes = 4096u;
+        }
+        mb.dsp_req_seq = 2ULL;
+        int rc2 = ec ? q4_ecache_serve_mailbox(ec, &mb) : -1;
+        if (ec) q4_ecache_release_dma40_pins(ec);
+
+        /* Wave 3 (THE EXACT #1239 BUG): cold_prefill (batch_k=64), 24 misses > 8 T1 slots! */
+        mb.layer_id = 1u; mb.batch_k = 64u; mb.n_misses = 24u;
+        for (uint32_t i = 0u; i < 24u; i++) {
+            uint16_t eid = (uint16_t)(8u + i);
+            mb.entries[i].layer_id = 1u; mb.entries[i].expert_id = eid;
+            mb.entries[i].file_offset = locs[32u + eid].file_offset; mb.entries[i].total_bytes = 4096u;
+            mb.entries[i].slot_dsp_vaddr = 0ULL;
+        }
+        mb.dsp_req_seq = 3ULL;
+        int rc3 = ec ? q4_ecache_serve_mailbox(ec, &mb) : -1;
+        bool all24_va = true;
+        for (uint32_t i = 0u; i < 24u; i++) {
+            if (mb.entries[i].slot_dsp_vaddr == 0ULL) all24_va = false;
+        }
+        const uint64_t exp_mask = (1ULL << 24) - 1ULL;
+        if (ec) q4_ecache_release_dma40_pins(ec);
+
+        CHECK(ec != NULL && t2n == 32u && rc1 == 0 && rc2 == 0 && rc3 == 0 &&
+              mb.host_err_count == 0u && mb.host_last_errno == 0 &&
+              mb.host_ack_seq == 3ULL && mb.host_ready_bitmap[0] == exp_mask && all24_va,
+              "#1239 cold_prefill (batch_k=64) T1-exhausted wave spills cleanly to dma40 T2 with 0 ENOSPC");
+
+        if (ec) q4_ecache_destroy(ec);
+        free(t1_buf);
+        free(t2_buf);
+        remove(fpath);
+    }
+
+    /* 2. #1239 Scenario B + Layer 3: V5-A-shaped 41L x 256E multi-class cache (L0..39 4 KiB,
+     *    L40 blk.40 MTP 16 KiB top_ci) at 79% RAM coverage (where proportional slicing gives only
+     *    202 slots to top_ci -> 54 ENOSPC) vs tight-RAM (safe_k wave cap prevents ENOSPC!). */
+    {
+        const char *fpath = "/tmp/q4_test_1239_v5a.bin";
+        FILE *f = fopen(fpath, "wb");
+        if (f) {
+            uint8_t blk[4096];
+            memset(blk, 0x3C, sizeof(blk));
+            for (int k = 0; k < 32; k++) fwrite(blk, 1, sizeof(blk), f); /* 128 KiB */
+            fclose(f);
+        }
+
+        const uint32_t n_layers = 41u, epl = 256u, total_exp = n_layers * epl;
+        q4_expert_loc_t *locs = (q4_expert_loc_t *)calloc(total_exp, sizeof(q4_expert_loc_t));
+        for (uint32_t l = 0u; l < n_layers; l++) {
+            const uint32_t sz = (l == 40u) ? 40960u : 4096u; /* >32 KiB delta -> 2 distinct size classes */
+            for (uint32_t e = 0u; e < epl; e++) {
+                uint32_t k = l * epl + e;
+                locs[k].file_offset  = 0ULL;
+                locs[k].byte_size    = sz;
+                locs[k].aligned_size = sz;
+            }
+        }
+        /* Subtest B1: 78% RAM fit (T1=8 MiB, T2=31 MiB vs 50 MiB total -> proportional top_ci=199,
+         * auto-topped by Layer 3 floor to 256 slots at ~2.2 MiB <= 31/8 MiB!) */
+        const size_t t1_b = 8u * 1024u * 1024u;
+        const size_t t2_b = 31u * 1024u * 1024u;
+        uint8_t *t1_buf = NULL, *t2_buf = NULL;
+        if (posix_memalign((void **)&t1_buf, 4096u, t1_b) != 0) t1_buf = NULL;
+        if (posix_memalign((void **)&t2_buf, 4096u, t2_b) != 0) t2_buf = NULL;
+        q4_rpc_chunk_desc_t c1 = { t1_buf, 0x20000000ULL, -1, 0u, t1_b };
+        q4_rpc_chunk_desc_t c2 = { t2_buf, 0x1000000000ULL, -1, 100u, t2_b };
+        q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, epl, locs, 0u, &c1, 1u, 4, NULL);
+        uint32_t t2n = ec ? q4_ecache_attach_tier2(ec, &c2, 1u) : 0u;
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+            q4_ecache_set_prefill_cold_admit(ec, true);
+        }
+        const uint32_t wcap_b1 = ec ? q4_ecache_layer_wave_cap(ec, 40u) : 0u;
+        const uint32_t safek_b1 = q4_mtp_catchup_safe_batch_k(wcap_b1, 8u, 256u);
+
+        /* Fire full 256-expert blk.40 Q4_OP_MTP_CATCHUP wave (batch_k=64, layer_id=40)! */
+        q4_miss_mailbox_t mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.layer_id = 40u; mb.batch_k = 64u; mb.n_misses = 256u;
+        for (uint32_t e = 0u; e < 256u; e++) {
+            mb.entries[e].layer_id       = 40u;
+            mb.entries[e].expert_id      = (uint16_t)e;
+            mb.entries[e].file_offset    = 0ULL;
+            mb.entries[e].total_bytes    = 40960u;
+            mb.entries[e].slot_dsp_vaddr = 0ULL;
+        }
+        mb.dsp_req_seq = 1ULL;
+        int rc_b1 = ec ? q4_ecache_serve_mailbox(ec, &mb) : -1;
+        bool all256_ok = (mb.host_ready_bitmap[0] == UINT64_MAX &&
+                          mb.host_ready_bitmap[1] == UINT64_MAX &&
+                          mb.host_ready_bitmap[2] == UINT64_MAX &&
+                          mb.host_ready_bitmap[3] == UINT64_MAX);
+        for (uint32_t e = 0u; e < 256u && all256_ok; e++) {
+            if (mb.entries[e].slot_dsp_vaddr == 0ULL) all256_ok = false;
+        }
+        if (ec) {
+            q4_ecache_release_dma40_pins(ec);
+            q4_ecache_destroy(ec);
+        }
+        free(t1_buf);
+        free(t2_buf);
+
+        CHECK(t2n > 0u && wcap_b1 == 256u && safek_b1 == Q4_LIVE_MAX_BATCH_K &&
+              rc_b1 == 0 && mb.host_err_count == 0u && mb.host_last_errno == 0 &&
+              mb.host_ack_seq == 1ULL && all256_ok,
+              "#1239 V5-A 41L 78%-RAM top_ci floor reserves 256 blk.40 slots -> 256/256 batch_k=64 0 ENOSPC");
+
+        /* Subtest B2: Tight-RAM 8/12 GB regime (12 MiB vs 50 MiB -> top_ci ~61 slots < 256) */
+        const size_t t1_sm = 3u * 1024u * 1024u;
+        const size_t t2_sm = 9u * 1024u * 1024u;
+        uint8_t *t1_s = NULL, *t2_s = NULL;
+        if (posix_memalign((void **)&t1_s, 4096u, t1_sm) != 0) t1_s = NULL;
+        if (posix_memalign((void **)&t2_s, 4096u, t2_sm) != 0) t2_s = NULL;
+        q4_rpc_chunk_desc_t cs1 = { t1_s, 0x20000000ULL, -1, 0u, t1_sm };
+        q4_rpc_chunk_desc_t cs2 = { t2_s, 0x1000000000ULL, -1, 100u, t2_sm };
+        q4_expert_cache_t *ec_sm = q4_ecache_create(fpath, n_layers, epl, locs, 0u, &cs1, 1u, 2, NULL);
+        uint32_t t2_sm_n = ec_sm ? q4_ecache_attach_tier2(ec_sm, &cs2, 1u) : 0u;
+        if (ec_sm) {
+            q4_ecache_set_tier2_mode(ec_sm, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec_sm, false);
+            q4_ecache_set_prefill_cold_admit(ec_sm, true);
+        }
+        const uint32_t wcap_sm  = ec_sm ? q4_ecache_layer_wave_cap(ec_sm, 40u) : 0u;
+        const uint32_t safek_sm = q4_mtp_catchup_safe_batch_k(wcap_sm, 8u, 256u);
+        uint32_t wave_n         = safek_sm * 8u;
+        if (wave_n > Q4_MAX_MISSES_PER_LAYER) wave_n = Q4_MAX_MISSES_PER_LAYER;
+        memset(&mb, 0, sizeof(mb));
+        mb.layer_id = 40u; mb.batch_k = safek_sm; mb.n_misses = wave_n;
+        for (uint32_t e = 0u; e < wave_n; e++) {
+            mb.entries[e].layer_id    = 40u;
+            mb.entries[e].expert_id   = (uint16_t)e;
+            mb.entries[e].file_offset = 0ULL;
+            mb.entries[e].total_bytes = 40960u;
+        }
+        mb.dsp_req_seq = 1ULL;
+        int rc_sm = ec_sm ? q4_ecache_serve_mailbox(ec_sm, &mb) : -1;
+        if (ec_sm) {
+            q4_ecache_release_dma40_pins(ec_sm);
+            q4_ecache_destroy(ec_sm);
+        }
+        free(t1_s);
+        free(t2_s);
+        free(locs);
+        remove(fpath);
+
+        CHECK(t2_sm_n > 0u && wcap_sm > 0u && wcap_sm < 256u &&
+              safek_sm >= 1u && wave_n <= wcap_sm &&
+              rc_sm == 0 && mb.host_err_count == 0u && mb.host_last_errno == 0 &&
+              q4_mtp_catchup_safe_batch_k(202u, 8u, 256u) == 24u &&
+              q4_mtp_catchup_safe_batch_k(256u, 8u, 256u) == Q4_LIVE_MAX_BATCH_K,
+              "#1239 tight-RAM blk.40 wave_cap + q4_mtp_catchup_safe_batch_k prevent ENOSPC mathematically");
+    }
+
+    /* 3. #1240: --gpu-pass-b-frac ceiling 60->85, default 34 (pingpong=0) / 65 (pingpong=1) */
+    {
+        CHECK(q4_resolve_gpu_pass_b_frac(34u, false, false, NULL)  == 34u &&
+              q4_resolve_gpu_pass_b_frac(34u, false, true,  NULL)  == 65u &&
+              q4_resolve_gpu_pass_b_frac(34u, false, true,  "75")  == 75u &&
+              q4_resolve_gpu_pass_b_frac(34u, false, true,  "99")  == 85u &&
+              q4_resolve_gpu_pass_b_frac(34u, false, true,  "bad") == 65u &&
+              q4_resolve_gpu_pass_b_frac(34u, false, false, "bad") == 34u &&
+              q4_resolve_gpu_pass_b_frac(80u, true,  false, "10")  == 80u &&
+              q4_resolve_gpu_pass_b_frac(95u, true,  true,  NULL)  == 85u,
+              "#1240 q4_resolve_gpu_pass_b_frac: pingpong=0->34, pingpong=1->65, env/CLI cap 85");
+
+        /* Verify CSR partitioner reaches ~65% and ~85% when 100% of active experts are eligible */
+        const uint32_t k_tok = 512u, top_k = 8u, cap = k_tok * top_k;
+        uint16_t *r_idx = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *r_w   = (float    *)malloc(cap * sizeof(float));
+        uint16_t *f_tok = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *f_w   = (float    *)malloc(cap * sizeof(float));
+        uint16_t *n_tok = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *n_w   = (float    *)malloc(cap * sizeof(float));
+        uint16_t *g_tok = (uint16_t *)malloc(cap * sizeof(uint16_t));
+        float    *g_w   = (float    *)malloc(cap * sizeof(float));
+        for (uint32_t t = 0u; t < k_tok; t++) {
+            for (uint32_t k = 0u; k < top_k; k++) {
+                r_idx[t * top_k + k] = (uint16_t)((t * 3u + k * 17u) % 128u);
+                r_w[t * top_k + k]   = 0.125f;
+            }
+        }
+        q4_two_pass_csr_t full_csr, npu65, gpu65, npu85, gpu85, npu99, gpu99;
+        q4_two_pass_gpu_partition_result_t p65, p85, p99;
+        uint8_t all_elig[Q4_NUM_EXPERTS];
+        memset(all_elig, 1, sizeof(all_elig));
+        int r0 = q4_two_pass_build_csr(r_idx, r_w, k_tok, top_k, Q4_NUM_EXPERTS, f_tok, f_w, &full_csr);
+        int r1 = q4_two_pass_partition_csr_npu_gpu(&full_csr, f_tok, f_w, all_elig, Q4_NUM_EXPERTS,
+                                                   65u, 16u, &npu65, n_tok, n_w, &gpu65, g_tok, g_w, &p65);
+        int r2 = q4_two_pass_partition_csr_npu_gpu(&full_csr, f_tok, f_w, all_elig, Q4_NUM_EXPERTS,
+                                                   85u, 16u, &npu85, n_tok, n_w, &gpu85, g_tok, g_w, &p85);
+        int r3 = q4_two_pass_partition_csr_npu_gpu(&full_csr, f_tok, f_w, all_elig, Q4_NUM_EXPERTS,
+                                                   99u, 16u, &npu99, n_tok, n_w, &gpu99, g_tok, g_w, &p99);
+        CHECK(r0 == 0 && r1 == 0 && r2 == 0 && r3 == 0 &&
+              p65.gpu_pairs >= 2500u && p65.gpu_pairs <= 2800u &&
+              p85.gpu_pairs >= 3350u && p85.gpu_pairs <= 3600u &&
+              p99.gpu_pairs == p85.gpu_pairs,
+              "#1240 CSR partitioner hits 65% (~2662/4096) and 85% (~3482/4096) GPU share & clamps 99%->85%");
+        free(r_idx); free(r_w); free(f_tok); free(f_w);
+        free(n_tok); free(n_w); free(g_tok); free(g_w);
+    }
+}
+
+static void test_v200_1247_gpu_pass_b_v2(void) {
+    printf("[test] v2.0 #1247 GPU Pass B v2 (Phase 0 HW prof + Phase 1 v2-FP16 + Phase 2 v2-INT8 7.06 TOPS)\n");
+
+    /* 1. Q4_GPU_PB_INT8 env toggle parser */
+    CHECK(q4_tier2_gpu_vk_parse_pb_int8_env(NULL, true)      == true  &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("", false)       == false &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("1", false)      == true  &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("int8", false)   == true  &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("on", false)     == true  &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("0", true)       == false &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("off", true)     == false &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("false", true)   == false &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("fp16", true)    == false &&
+          q4_tier2_gpu_vk_parse_pb_int8_env("unknown", true) == true,
+          "#1247 Q4_GPU_PB_INT8 env toggle parser (default/1/0/fp16/int8)");
+
+    /* 2. 4-tier M16/M32/M48/M64 strip_m selector */
+    {
+        uint32_t t0 = 99u, t1 = 99u, t2 = 99u, t3 = 99u, t4 = 99u, t5 = 99u;
+        uint32_t m0 = q4_tier2_gpu_vk_pb_v2_pick_strip_m(1u,  &t0);
+        uint32_t m1 = q4_tier2_gpu_vk_pb_v2_pick_strip_m(16u, &t1);
+        uint32_t m2 = q4_tier2_gpu_vk_pb_v2_pick_strip_m(17u, &t2);
+        uint32_t m3 = q4_tier2_gpu_vk_pb_v2_pick_strip_m(33u, &t3);
+        uint32_t m4 = q4_tier2_gpu_vk_pb_v2_pick_strip_m(48u, &t4);
+        uint32_t m5 = q4_tier2_gpu_vk_pb_v2_pick_strip_m(49u, &t5);
+        CHECK(m0 == 16u && t0 == 0u && m1 == 16u && t1 == 0u &&
+              m2 == 32u && t2 == 1u && m3 == 48u && t3 == 2u &&
+              m4 == 48u && t4 == 2u && m5 == 64u && t5 == 3u,
+              "#1247 4-tier strip_m selector (M16/M32/M48/M64 -> tiers 0..3)");
+    }
+
+    /* 3. Adaptive HPM target sizing (13.75 MiB on 18 MiB Adreno 840v2, 12 MiB mid, min fallback) */
+    {
+        const uint32_t min_b = 9715712u;
+        const uint32_t h18 = q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(18ULL * 1024ULL * 1024ULL, min_b);
+        const uint32_t h14 = q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(14ULL * 1024ULL * 1024ULL, min_b);
+        const uint32_t h13 = q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(13ULL * 1024ULL * 1024ULL, min_b);
+        const uint32_t h10 = q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(10ULL * 1024ULL * 1024ULL, min_b);
+        CHECK(h18 == 13u * 1024u * 1024u + 768u * 1024u &&
+              h14 == 13u * 1024u * 1024u + 768u * 1024u &&
+              h13 == 12u * 1024u * 1024u &&
+              h10 == min_b &&
+              ((h18 | h14 | h13 | h10) & 4095u) == 0u,
+              "#1247 adaptive HPM target sizing (13.75 MiB / 12.0 MiB / 9.27 MiB fallback)");
+    }
+
+    /* 4. Dynamic packed HPM slab planner + strict lifetime disjointness (v2-FP16 & v2-INT8) */
+    {
+        const uint32_t slab_1375 = 13u * 1024u * 1024u + 768u * 1024u;
+        const uint32_t slab_927  = 9715712u;
+        q4_vk_pb_v2_slab_plan_t pf16, pi8, pi8_fb;
+        int rc0 = q4_tier2_gpu_vk_plan_pb_v2_slab(slab_1375, false, &pf16);
+        int rc1 = q4_tier2_gpu_vk_plan_pb_v2_slab(slab_1375, true,  &pi8);
+        int rc2 = q4_tier2_gpu_vk_plan_pb_v2_slab(slab_927,  true,  &pi8_fb);
+        int rcb = q4_tier2_gpu_vk_plan_pb_v2_slab(2u * 1024u * 1024u, true, &pi8_fb);
+
+        uint32_t ox = 0u, ogu = 0u, oh = 0u, odn = 0u;
+        /* v2-FP16 on 13.75 MiB fits 30 full M64 strips (1,920 cols; ~2x v1's 16 strips!) */
+        bool fp16_fit = q4_tier2_gpu_vk_pb_v2_subbatch_fits(&pf16, 1920u, 1920u, &ox, &ogu, &oh, &odn);
+        uint32_t fp16_sz_x  = 1920u * 2048u * 2u;
+        uint32_t fp16_sz_gu = 1920u * 1024u * 2u;
+        uint32_t fp16_sz_h  = 1920u *  512u * 2u;
+        uint32_t fp16_sz_dn = 1920u * 2048u * 2u;
+        bool fp16_disj = fp16_fit &&
+                         ox == pf16.meta_end &&
+                         ogu == ox + fp16_sz_x &&
+                         ogu + fp16_sz_gu <= oh &&
+                         oh + fp16_sz_h == pf16.slab_bytes &&
+                         odn == pf16.meta_end &&
+                         odn + fp16_sz_dn <= oh &&
+                         odn + fp16_sz_dn <= pf16.off_y_pair;
+
+        /* v2-INT8 on 13.75 MiB fits 19 full M64 strips (1,216 cols) & 25 M48 strips (1,200 cols) */
+        uint32_t ix = 0u, igu = 0u, ih = 0u, idn = 0u;
+        bool i8_fit64 = q4_tier2_gpu_vk_pb_v2_subbatch_fits(&pi8, 1216u, 1216u, &ix, &igu, &ih, &idn);
+        uint32_t i8_sz_x  = 1216u * 2048u * 1u;
+        uint32_t i8_sz_gu = 1216u * 1024u * 4u;
+        uint32_t i8_sz_h  = 1216u *  512u * 1u;
+        uint32_t i8_sz_dn = 1216u * 2048u * 4u;
+        bool i8_disj = i8_fit64 &&
+                       ix == pi8.meta_end &&
+                       igu == ix + i8_sz_x &&
+                       igu + i8_sz_gu <= ih &&
+                       ih + i8_sz_h == pi8.slab_bytes &&
+                       idn == pi8.meta_end &&
+                       idn + i8_sz_dn <= ih &&
+                       idn + i8_sz_dn <= pi8.off_y_pair;
+        bool i8_fit48 = q4_tier2_gpu_vk_pb_v2_subbatch_fits(&pi8, 1200u, 1200u, NULL, NULL, NULL, NULL);
+        bool i8_fb_ok = (pi8_fb.y_pair_cap_pairs == 256u) &&
+                        q4_tier2_gpu_vk_pb_v2_subbatch_fits(&pi8_fb, 896u, 896u, NULL, NULL, NULL, NULL);
+        bool reject_bad = !q4_tier2_gpu_vk_pb_v2_subbatch_fits(&pi8, 0u, 64u, NULL, NULL, NULL, NULL) &&
+                          !q4_tier2_gpu_vk_pb_v2_subbatch_fits(&pi8, 17u, 16u, NULL, NULL, NULL, NULL) &&
+                          !q4_tier2_gpu_vk_pb_v2_subbatch_fits(&pi8, 4096u, 4096u, NULL, NULL, NULL, NULL);
+        CHECK(rc0 == 0 && rc1 == 0 && rc2 == 0 && rcb != 0 &&
+              fp16_disj && i8_disj && i8_fit48 && i8_fb_ok && reject_bad,
+              "#1247 dynamic packed HPM slab (v2-FP16 30xM64, v2-INT8 19xM64/25xM48, H^T/y_pair top alias disjoint)");
+    }
+
+    /* 5. Pure-tier descending job sorter (M64 -> M48 -> M32 -> M16, tie-break expert_id asc) */
+    {
+        q4_pass_b_gpu_expert_t jobs[6];
+        memset(jobs, 0, sizeof(jobs));
+        jobs[0].expert_id = 10u; jobs[0].csr_cnt = 12u;
+        jobs[1].expert_id = 20u; jobs[1].csr_cnt = 64u;
+        jobs[2].expert_id =  5u; jobs[2].csr_cnt = 40u;
+        jobs[3].expert_id =  3u; jobs[3].csr_cnt = 64u;
+        jobs[4].expert_id =  8u; jobs[4].csr_cnt = 28u;
+        jobs[5].expert_id =  1u; jobs[5].csr_cnt = 40u;
+        q4_tier2_gpu_vk_sort_pb_jobs(jobs, 6u);
+        CHECK(jobs[0].csr_cnt == 64u && jobs[0].expert_id ==  3u &&
+              jobs[1].csr_cnt == 64u && jobs[1].expert_id == 20u &&
+              jobs[2].csr_cnt == 40u && jobs[2].expert_id ==  1u &&
+              jobs[3].csr_cnt == 40u && jobs[3].expert_id ==  5u &&
+              jobs[4].csr_cnt == 28u && jobs[4].expert_id ==  8u &&
+              jobs[5].csr_cnt == 12u && jobs[5].expert_id == 10u,
+              "#1247 Pass B job sorter orders M64->M48->M32->M16 with deterministic expert_id tie-break");
+    }
+
+    /* 6. Exact int64_t b256 bias cancellation parity (positive, zero, negative sum & c256_eff) */
+    {
+        const int32_t test_sums[4]  = {  123456, -123456,      -1,       0 };
+        const int32_t test_c256[4]  = {  -32765,   15321,     257,  -32768 };
+        const int32_t test_acc[4]   = { -987654,  456789,     -42,   10000 };
+        bool b256_exact = true;
+        for (int i = 0; i < 4; i++) {
+            int64_t b256 = (int64_t)test_sums[i] * (int64_t)test_c256[i];
+            int32_t br_i = (int32_t)(b256 & 255LL);
+            int32_t bq   = (int32_t)((b256 - (int64_t)br_i) >> 8);
+            float   br   = (float)br_i * (1.0f / 256.0f);
+            float   got  = (float)(test_acc[i] - bq) - br;
+            double  ref  = (double)test_acc[i] - ((double)test_sums[i] * (double)test_c256[i]) / 256.0;
+            if (fabs((double)got - ref) > 1.0) b256_exact = false;
+        }
+        CHECK(b256_exact, "#1247 v2-INT8 int64_t b256 bias cancellation matches FP64 reference across +/- signs");
+    }
+
+    /* 7. #1274 Q4_GPU_PB_AUDIT env parser */
+    CHECK(q4_tier2_gpu_vk_parse_pb_audit_env(NULL)    == 0 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("")      == 0 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("0")     == 0 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("off")   == 0 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("1")     == 1 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("on")    == 1 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("2")     == 2 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("all")   == 2 &&
+          q4_tier2_gpu_vk_parse_pb_audit_env("full")  == 2,
+          "#1274 Q4_GPU_PB_AUDIT env parser (0/1/2/all/full/off)");
+
+    /* 8. #1274 C11 CPU FITQ32 reference (i8 vs fp32 vs hybrid) across t2/t2p5/t3/t4 + spiky outliers */
+    {
+        /* Build a valid 3-matrix FITQ32 expert blob (g=t2, u=t2p5, d=t3) + second test with d=t4 */
+        const uint32_t codes_list[2][3] = { { 0u, 1u, 2u }, { 3u, 0u, 3u } };
+        const uint32_t nw_tbl[4]        = { 16u, 20u, 24u, 32u };
+        const float    unit_tbl[4]      = { 0.018788149f, 0.020539405f, 0.020899745f, 0.12019884f };
+        const int32_t  c256_tbl[4]      = { 32347, 32347, 32347, 7296 };
+        bool ref_all_ok = true;
+
+        float *x_moe   = (float *)calloc(4u * 2048u, sizeof(float));
+        float *y_i8    = (float *)calloc(4u * 2048u, sizeof(float));
+        float *y_fp32  = (float *)calloc(4u * 2048u, sizeof(float));
+        float *y_hyb   = (float *)calloc(4u * 2048u, sizeof(float));
+        uint32_t rng   = 0x13579BDFu;
+        for (uint32_t i = 0u; i < 4u * 2048u; i++) {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            float u = ((float)(rng & 0xFFFFu) / 32768.0f) - 1.0f;
+            /* Inject realistic 20x outlier channel on index 17 & 311 */
+            if ((i & 2047u) == 17u || (i & 2047u) == 311u) u *= 20.0f;
+            x_moe[i] = u;
+        }
+        const uint16_t tids[3] = { 0u, 2u, 3u };
+        const float    rws[3]  = { 0.35f, 0.25f, 0.40f };
+
+        for (int pass = 0; pass < 2 && ref_all_ok; pass++) {
+            const uint32_t dims[3][2] = { { 512u, 2048u }, { 512u, 2048u }, { 2048u, 512u } };
+            const uint16_t rots[3][2] = { { 512u, 512u },  { 512u, 512u },  { 512u, 128u } };
+            uint32_t mat_off[3], mat_sz[3], cur_off = 0u;
+            for (int m = 0; m < 3; m++) {
+                const uint32_t cid  = codes_list[pass][m];
+                const uint32_t nr   = dims[m][0], nc = dims[m][1];
+                const uint32_t tsz  = (nr >> 9u) * (nc >> 4u) * nw_tbl[cid] * 128u;
+                const uint32_t ssz  = (nr * 2u + 127u) & ~127u;
+                const uint32_t isz  = ((nc >> 3u) + 127u) & ~127u;
+                const uint32_t osz  = ((nr >> 3u) + 127u) & ~127u;
+                mat_off[m] = cur_off;
+                mat_sz[m]  = 128u + tsz + ssz + isz + osz;
+                cur_off   += mat_sz[m];
+            }
+            uint8_t *blob = (uint8_t *)calloc(1u, cur_off);
+            if (!blob) { ref_all_ok = false; break; }
+            for (int m = 0; m < 3; m++) {
+                const uint32_t cid  = codes_list[pass][m];
+                const uint32_t nr   = dims[m][0], nc = dims[m][1];
+                const uint32_t tsz  = (nr >> 9u) * (nc >> 4u) * nw_tbl[cid] * 128u;
+                const uint32_t ssz  = (nr * 2u + 127u) & ~127u;
+                const uint32_t isz  = ((nc >> 3u) + 127u) & ~127u;
+                uint8_t *mb = blob + mat_off[m];
+                q4_fitq_mat_hdr_t h;
+                memset(&h, 0, sizeof(h));
+                h.magic       = Q4_FITQ_MAT_MAGIC;
+                h.code_id     = cid;
+                h.flags       = Q4_FITQ_FLAG_IN_SIGNS | Q4_FITQ_FLAG_OUT_SIGNS;
+                h.n_rows      = nr;
+                h.n_cols      = nc;
+                h.rot_in      = rots[m][0];
+                h.rot_out     = rots[m][1];
+                h.unit_f32    = unit_tbl[cid];
+                h.c256        = c256_tbl[cid];
+                h.tiles_off   = 128u;
+                h.srow_off    = 128u + tsz;
+                h.insign_off  = 128u + tsz + ssz;
+                h.outsign_off = 128u + tsz + ssz + isz;
+                memcpy(mb, &h, sizeof(h));
+                uint32_t *tw = (uint32_t *)(void *)(mb + h.tiles_off);
+                for (uint32_t k = 0u; k < tsz / 4u; k++) {
+                    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                    tw[k] = rng;
+                }
+                uint16_t *sr = (uint16_t *)(void *)(mb + h.srow_off);
+                for (uint32_t r = 0u; r < nr; r++) sr[r] = 0x2E66u; /* ~0.1 in fp16 */
+                for (uint32_t k = 0u; k < nc / 8u; k++) mb[h.insign_off + k]  = (uint8_t)(k * 37u + 11u);
+                for (uint32_t k = 0u; k < nr / 8u; k++) mb[h.outsign_off + k] = (uint8_t)(k * 53u + 7u);
+            }
+
+            q4_expert_desc_t ed;
+            memset(&ed, 0, sizeof(ed));
+            ed.layout_mode = Q4_LAYOUT_HVX_FITQ32;
+            ed.gate_off    = mat_off[0];
+            ed.up_off      = mat_off[1];
+            ed.down_off    = mat_off[2];
+            ed.total_bytes = cur_off;
+
+            memset(y_i8,   0, 4u * 2048u * sizeof(float));
+            memset(y_fp32, 0, 4u * 2048u * sizeof(float));
+            memset(y_hyb,  0, 4u * 2048u * sizeof(float));
+            int rc = q4_tier2_gpu_vk_cpu_ref_fitq_expert(&ed, blob, x_moe, 4u, tids, rws, 3u,
+                                                         y_i8, y_fp32, y_hyb);
+            double dot_i8 = 0.0, dot_hb = 0.0, n_i8 = 0.0, n_hb = 0.0, n_f32 = 0.0;
+            bool tok1_zero = true;
+            for (uint32_t c = 0u; c < 2048u; c++) {
+                if (y_i8[2048u + c] != 0.0f || y_fp32[2048u + c] != 0.0f) tok1_zero = false;
+            }
+            for (uint32_t i = 0u; i < 4u * 2048u; i++) {
+                if (!isfinite(y_i8[i]) || !isfinite(y_fp32[i]) || !isfinite(y_hyb[i])) ref_all_ok = false;
+                dot_i8 += (double)y_i8[i]   * (double)y_fp32[i];
+                dot_hb += (double)y_hyb[i]  * (double)y_fp32[i];
+                n_i8   += (double)y_i8[i]   * (double)y_i8[i];
+                n_hb   += (double)y_hyb[i]  * (double)y_hyb[i];
+                n_f32  += (double)y_fp32[i] * (double)y_fp32[i];
+            }
+            double cos_i8 = (n_i8 > 0.0 && n_f32 > 0.0) ? (dot_i8 / (sqrt(n_i8) * sqrt(n_f32))) : 0.0;
+            double cos_hb = (n_hb > 0.0 && n_f32 > 0.0) ? (dot_hb / (sqrt(n_hb) * sqrt(n_f32))) : 0.0;
+            if (rc != 0 || !tok1_zero || cos_i8 < 0.990 || cos_hb < 0.995) {
+                printf("  [diag] pass=%d rc=%d tok1_zero=%d cos_i8=%.6f cos_hb=%.6f\n",
+                       pass, rc, (int)tok1_zero, cos_i8, cos_hb);
+                ref_all_ok = false;
+            }
+            free(blob);
+        }
+        free(x_moe); free(y_i8); free(y_fp32); free(y_hyb);
+        CHECK(ref_all_ok, "#1274 C11 CPU FITQ32 reference (t2/t2p5/t3/t4, 20x outlier, i8/hyb/fp32 cos>=0.990/0.995)");
+    }
+}
+
+typedef struct g2_1288_mock_ctx {
+    q4_two_pass_arena_t *arena;
+    uint32_t             gdn_pa_cmds;
+    uint32_t             qsa_pa_cmds;
+    uint32_t             gdn_max_bk;
+    uint32_t             qsa_max_bk;
+    bool                 args_ok;
+} g2_1288_mock_ctx_t;
+
+static int g2_1288_mock_embed(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    (void)vctx; (void)tok_off;
+    memset(r_all_dst, 0, (size_t)k_len * Q4_HC_STREAMS * Q4_HIDDEN_SIZE * sizeof(float));
+    return 0;
+}
+
+static int g2_1288_mock_submit(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    g2_1288_mock_ctx_t *m = (g2_1288_mock_ctx_t *)vctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A && (cmd->flags & Q4_STEP_FLAG_DENSE_BATCHED)) {
+        const bool is_qsa = (q4_layer_is_qsa(Q4_QSA_LAYER_MASK_DEF, cmd->layer_id) != 0u);
+        const uint64_t va = m->arena->dsp_vaddr;
+        const uint64_t dbase = va + m->arena->layout.dense_io_off;
+        const uint64_t obase = va + m->arena->layout.o_gated_off;
+        const uint32_t s_tot = (uint32_t)(cmd->arg[6] >> 32);
+        const uint32_t s_off = (uint32_t)(cmd->arg[6] & 0xFFFFFFFFULL);
+        if (is_qsa) {
+            m->qsa_pa_cmds++;
+            if (cmd->batch_k > m->qsa_max_bk) m->qsa_max_bk = cmd->batch_k;
+            if (cmd->batch_k > Q4_TWO_PASS_SUB_CHUNK_MAX) {
+                if (s_off != 0u || cmd->batch_k != s_tot ||
+                    cmd->arg[3] != dbase ||
+                    cmd->arg[4] != dbase + (uint64_t)s_tot * 8192ULL * 4ULL ||
+                    cmd->arg[5] != obase ||
+                    cmd->tokens_vaddr != 0ULL || cmd->ple_emb_vaddr != 0ULL ||
+                    cmd->pos_3d_vaddr != 0ULL ||
+                    (cmd->flags & Q4_STEP_FLAG_MROPE_3D) != 0u) {
+                    m->args_ok = false;
+                }
+            }
+        } else {
+            m->gdn_pa_cmds++;
+            if (cmd->batch_k > m->gdn_max_bk) m->gdn_max_bk = cmd->batch_k;
+            if (cmd->batch_k > Q4_TWO_PASS_SUB_CHUNK_MAX) {
+                if (s_off != 0u || cmd->batch_k != s_tot ||
+                    cmd->arg[3] != dbase ||
+                    cmd->arg[4] != dbase + (uint64_t)s_tot * 8192ULL * 4ULL ||
+                    cmd->arg[5] != obase ||
+                    cmd->tokens_vaddr != 0ULL || cmd->ple_emb_vaddr != 0ULL ||
+                    cmd->pos_3d_vaddr != 0ULL) {
+                    m->args_ok = false;
+                }
+            }
+        }
+    } else if (cmd->opcode == Q4_OP_TWO_PASS_DENSE_POST) {
+        uint16_t *ridx = (uint16_t *)(uintptr_t)cmd->arg[5];
+        float    *rw   = (float    *)(uintptr_t)cmd->arg[6];
+        const uint32_t tk = m->arena->layout.top_k;
+        for (uint32_t t = 0u; t < cmd->batch_k; t++) {
+            for (uint32_t r = 0u; r < tk; r++) {
+                ridx[t * tk + r] = (uint16_t)r;
+                rw[t * tk + r]   = 1.0f / (float)tk;
+            }
+        }
+    }
+    return Q4_OK;
+}
+
+static int g2_1288_mock_gpu_launch_slice(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                         uint32_t x_moe_tok_off, size_t ygpu_byte_off,
+                                         const q4_two_pass_csr_t *full_csr,
+                                         const uint16_t *full_csr_tok, const float *full_csr_w,
+                                         uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                         float *io_arena_csr_w,
+                                         uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                         uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    (void)vctx; (void)layer_id; (void)s_tok; (void)x_moe_tok_off; (void)ygpu_byte_off;
+    (void)full_csr_tok; (void)full_csr_w; (void)io_arena_csr_off; (void)io_arena_csr_tok; (void)io_arena_csr_w;
+    *out_npu_pairs    = full_csr ? full_csr->total_pairs : 0u;
+    *out_gpu_experts  = 0u;
+    *out_gpu_pairs    = 0u;
+    *out_gpu_launched = false;
+    return 0;
+}
+
+static int g2_1288_mock_gpu_launch_full(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                        const q4_two_pass_csr_t *full_csr,
+                                        const uint16_t *full_csr_tok, const float *full_csr_w,
+                                        uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                        float *io_arena_csr_w,
+                                        uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                        uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    return g2_1288_mock_gpu_launch_slice(vctx, layer_id, s_tok, 0u, 0u, full_csr,
+                                         full_csr_tok, full_csr_w, io_arena_csr_off,
+                                         io_arena_csr_tok, io_arena_csr_w,
+                                         out_npu_pairs, out_gpu_experts, out_gpu_pairs,
+                                         out_gpu_launched);
+}
+
+static int g2_1288_mock_gpu_wait(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                 uint64_t *out_y_gpu_dsp_va) {
+    (void)vctx; (void)layer_id; (void)s_tok;
+    if (out_y_gpu_dsp_va) *out_y_gpu_dsp_va = 0ULL;
+    return 0;
+}
+
+static void test_v200_1288_g2_gdn_full_stok(void) {
+    printf("[test] v2.0 #1288 G2 full-s_tok causal GDN host handshake (1u<<18, non-PP & C6 PP)\n");
+
+    CHECK(Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK == (1u << 18) &&
+          q4_parse_gdn_full_stok_env(NULL) &&
+          q4_parse_gdn_full_stok_env("") &&
+          q4_parse_gdn_full_stok_env("1") &&
+          q4_parse_gdn_full_stok_env("on") &&
+          !q4_parse_gdn_full_stok_env("0") &&
+          !q4_parse_gdn_full_stok_env("off") &&
+          !q4_parse_gdn_full_stok_env("false") &&
+          !q4_parse_gdn_full_stok_env("no"),
+          "#1288 G2 cap bit (1u<<18) & Q4_GDN_FULL_STOK env defaults ON w/ clean opt-out");
+
+    const uint32_t both_caps = Q4_DSP_CAP_TWO_PASS_DENSE | Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK;
+    CHECK(q4_two_pass_should_use_gdn_full_stok(both_caps, false, 1u) &&
+          !q4_two_pass_should_use_gdn_full_stok(Q4_DSP_CAP_TWO_PASS_DENSE, false, 1u) &&
+          !q4_two_pass_should_use_gdn_full_stok(Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK, false, 1u) &&
+          !q4_two_pass_should_use_gdn_full_stok(both_caps, true, 1u) &&
+          !q4_two_pass_should_use_gdn_full_stok(both_caps, false, 0u),
+          "#1288 G2 gate requires BOTH TWO_PASS_DENSE & TWO_PASS_GDN_FULL_STOK + fitq_dense>0");
+
+    q4_two_pass_arena_t arena;
+    CHECK(q4_two_pass_arena_init_host(&arena, 512u, 4u) == 0,
+          "#1288 G2 allocate 512-tok Two-Pass arena");
+    if (arena.base_ptr) {
+        q4_cmd_t c;
+        const uint64_t va = arena.dsp_vaddr;
+        CHECK(q4_two_pass_build_cmd_pass_a_dense(&arena, 0u, 512u, 0u, 512u, false,
+                                                 0u, Q4_STEP_FLAG_USE_HMX, 0ULL, 0ULL, 0ULL, &c) != 0 &&
+              q4_two_pass_build_cmd_pass_a_dense_ex(&arena, 3u, 512u, 0u, 512u, true,
+                                                    0u, Q4_STEP_FLAG_USE_HMX, 0ULL, 0ULL, 0ULL, true, &c) != 0 &&
+              q4_two_pass_build_cmd_pass_a_dense_ex(&arena, 0u, 512u, 0u, 512u, false,
+                                                    100u, Q4_STEP_FLAG_USE_HMX, 0ULL, 0ULL, 0ULL, true, &c) == 0 &&
+              c.opcode == Q4_OP_TWO_PASS_PASS_A &&
+              (c.flags & Q4_STEP_FLAG_DENSE_BATCHED) != 0u &&
+              c.batch_k == 512u && c.pos_start == 100u &&
+              c.arg[3] == va + arena.layout.dense_io_off &&
+              c.arg[4] == va + arena.layout.dense_io_off + 512ULL * 8192ULL * 4ULL &&
+              c.arg[5] == va + arena.layout.o_gated_off &&
+              c.arg[6] == ((512ULL << 32) | 0ULL),
+              "#1288 G2 builder allows full-s_tok strictly for GDN (rejects legacy & QSA>128)");
+
+        /* Mode 1: Legacy (use_gdn_full_stok=false) -> 3 GDN * 4 + 1 QSA * 4 (0 breakage) */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx               = &mc;
+            tr.embed_init        = g2_1288_mock_embed;
+            tr.submit_cmd        = g2_1288_mock_submit;
+            tr.use_dense_batched = true;
+            tr.use_gdn_full_stok = false;
+            tr.disable_l39_skip  = true;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 12u && mc.gdn_max_bk == 128u &&
+                  mc.qsa_pa_cmds == 4u  && mc.qsa_max_bk == 128u &&
+                  st.two_pass_gdn_full_stok_cmds == 0ULL,
+                  "#1288 G2 legacy skel (cap=0): keeps exact sk=128 (12 GDN + 4 QSA cmds)");
+        }
+
+        /* Mode 2: Non-pingpong G2 (use_gdn_full_stok=true) -> 3 GDN * 1 (bk=512) + 1 QSA * 4 (bk=128) */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx               = &mc;
+            tr.embed_init        = g2_1288_mock_embed;
+            tr.submit_cmd        = g2_1288_mock_submit;
+            tr.use_dense_batched = true;
+            tr.use_gdn_full_stok = true;
+            tr.disable_l39_skip  = true;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 3u && mc.gdn_max_bk == 512u &&
+                  mc.qsa_pa_cmds == 4u && mc.qsa_max_bk == 128u &&
+                  st.two_pass_gdn_full_stok_cmds == 3ULL,
+                  "#1288 G2 non-PP (cap=1): 3x1 full-512 GDN cmds + 4x128 QSA cmds w/ exact VAs");
+        }
+
+        /* Mode 3: C6 Ping-Pong + G2 (s_tok=512 -> h0=256, h1=256) -> 3 GDN * 2 (bk=256) + 1 QSA * 4 (bk=128) */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                       = &mc;
+            tr.embed_init                = g2_1288_mock_embed;
+            tr.submit_cmd                = g2_1288_mock_submit;
+            tr.use_dense_batched         = true;
+            tr.use_gdn_full_stok         = true;
+            tr.disable_l39_skip          = true;
+            tr.gpu_pass_b_active         = true;
+            tr.gpu_ygpu_aliases_dense_io = true;
+            tr.gpu_pass_b_pingpong       = true;
+            tr.gpu_pass_b_launch         = g2_1288_mock_gpu_launch_full;
+            tr.gpu_pass_b_launch_slice   = g2_1288_mock_gpu_launch_slice;
+            tr.gpu_pass_b_wait           = g2_1288_mock_gpu_wait;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 6u && mc.gdn_max_bk == 256u &&
+                  mc.qsa_pa_cmds == 4u && mc.qsa_max_bk == 128u &&
+                  st.two_pass_gpu_pingpong_layers == 4ULL &&
+                  st.two_pass_gdn_full_stok_cmds == 6ULL &&
+                  st.two_pass_qsa_full_stok_cmds == 0ULL,
+                  "#1288 G2 + C6 Ping-Pong (cap=1): 3x2 full-half (256) GDN cmds + 4x128 QSA cmds w/ exact VAs");
+        }
+    }
+    q4_two_pass_arena_free_host(&arena);
+}
+
+static void test_v200_1300_project700_q1_and_m3(void) {
+    printf("[test] v2.0 #1300 Project 700 host hooks (Q1 full-s_tok QSA bit 19 + M3 GDN/QSA GPU split)\n");
+
+    CHECK(Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK == (1u << 19) &&
+          q4_parse_qsa_full_stok_env(NULL) &&
+          q4_parse_qsa_full_stok_env("") &&
+          q4_parse_qsa_full_stok_env("1") &&
+          q4_parse_qsa_full_stok_env("on") &&
+          !q4_parse_qsa_full_stok_env("0") &&
+          !q4_parse_qsa_full_stok_env("off") &&
+          !q4_parse_qsa_full_stok_env("false") &&
+          !q4_parse_qsa_full_stok_env("no"),
+          "#1300 Q1 cap bit (1u<<19) & Q4_QSA_FULL_STOK env defaults ON w/ clean opt-out");
+
+    const uint32_t qsa_caps = Q4_DSP_CAP_TWO_PASS_DENSE | Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK;
+    CHECK(q4_two_pass_should_use_qsa_full_stok(qsa_caps, false, 1u, false) &&
+          !q4_two_pass_should_use_qsa_full_stok(qsa_caps, false, 1u, true) &&
+          !q4_two_pass_should_use_qsa_full_stok(Q4_DSP_CAP_TWO_PASS_DENSE, false, 1u, false) &&
+          !q4_two_pass_should_use_qsa_full_stok(Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK, false, 1u, false) &&
+          !q4_two_pass_should_use_qsa_full_stok(qsa_caps, true, 1u, false) &&
+          !q4_two_pass_should_use_qsa_full_stok(qsa_caps, false, 0u, false),
+          "#1300 Q1 gate requires TWO_PASS_DENSE|QSA_FULL_STOK + fitq_dense>0 + !vis_active (M-RoPE safe)");
+
+    CHECK(q4_parse_gpu_pass_b_layer_frac_env(NULL) == -1 &&
+          q4_parse_gpu_pass_b_layer_frac_env("") == -1 &&
+          q4_parse_gpu_pass_b_layer_frac_env("bad") == -1 &&
+          q4_parse_gpu_pass_b_layer_frac_env("-5") == -1 &&
+          q4_parse_gpu_pass_b_layer_frac_env("0") == 0 &&
+          q4_parse_gpu_pass_b_layer_frac_env("45") == 45 &&
+          q4_parse_gpu_pass_b_layer_frac_env("62") == 62 &&
+          q4_parse_gpu_pass_b_layer_frac_env("99") == (int32_t)Q4_GPU_PASS_B_FRAC_MAX &&
+          q4_two_pass_resolve_layer_gpu_frac(false, 65u, -1, -1) == 65u &&
+          q4_two_pass_resolve_layer_gpu_frac(true,  65u, -1, -1) == 65u &&
+          q4_two_pass_resolve_layer_gpu_frac(false, 65u, 45, 62) == 45u &&
+          q4_two_pass_resolve_layer_gpu_frac(true,  65u, 45, 62) == 62u &&
+          q4_two_pass_resolve_layer_gpu_frac(false, 65u,  0, 62) ==  0u &&
+          q4_two_pass_resolve_layer_gpu_frac(true,  34u, 45, -1) == 34u,
+          "#1300 M3 Q4_GPU_PASS_B_FRAC_{GDN,QSA} parser & layer-type resolver (inherit=-1, 0=skip, clamp<=85)");
+
+    q4_two_pass_arena_t arena;
+    CHECK(q4_two_pass_arena_init_host(&arena, 512u, 4u) == 0,
+          "#1300 allocate 512-tok Two-Pass arena");
+    if (arena.base_ptr) {
+        q4_cmd_t c;
+        const uint64_t va = arena.dsp_vaddr;
+        CHECK(q4_two_pass_build_cmd_pass_a_dense_full(&arena, 3u, 512u, true,
+                                                      200u, Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_MROPE_3D, &c) != 0 &&
+              q4_two_pass_build_cmd_pass_a_dense_full(&arena, 3u, 512u, true,
+                                                      200u, Q4_STEP_FLAG_USE_HMX, &c) == 0 &&
+              c.opcode == Q4_OP_TWO_PASS_PASS_A &&
+              (c.flags & Q4_STEP_FLAG_DENSE_BATCHED) != 0u &&
+              c.batch_k == 512u && c.pos_start == 200u &&
+              c.arg[3] == va + arena.layout.dense_io_off &&
+              c.arg[4] == va + arena.layout.dense_io_off + 512ULL * 8192ULL * 4ULL &&
+              c.arg[5] == va + arena.layout.o_gated_off &&
+              c.arg[6] == ((512ULL << 32) | 0ULL),
+              "#1300 Q1 full-s_tok builder emits exact QSA VAs & fails closed on MROPE_3D");
+
+        /* Mode A: Non-PP G2+Q1 (both bits 18 & 19) -> 3x512 GDN + 1x512 QSA */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx               = &mc;
+            tr.embed_init        = g2_1288_mock_embed;
+            tr.submit_cmd        = g2_1288_mock_submit;
+            tr.use_dense_batched = true;
+            tr.use_gdn_full_stok = true;
+            tr.use_qsa_full_stok = true;
+            tr.disable_l39_skip  = true;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 3u && mc.gdn_max_bk == 512u &&
+                  mc.qsa_pa_cmds == 1u && mc.qsa_max_bk == 512u &&
+                  st.two_pass_gdn_full_stok_cmds == 3ULL &&
+                  st.two_pass_qsa_full_stok_cmds == 1ULL,
+                  "#1300 Q1+G2 non-PP: 3x512 GDN + 1x512 QSA cmds w/ exact arg[3..6]");
+        }
+
+        /* Mode B: MROPE_3D defense-in-depth -> QSA drops cleanly to 4x128 even if use_qsa_full_stok=true */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx               = &mc;
+            tr.embed_init        = g2_1288_mock_embed;
+            tr.submit_cmd        = g2_1288_mock_submit;
+            tr.base_flags        = Q4_STEP_FLAG_MROPE_3D;
+            tr.use_dense_batched = true;
+            tr.use_gdn_full_stok = true;
+            tr.use_qsa_full_stok = true;
+            tr.disable_l39_skip  = true;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 3u && mc.gdn_max_bk == 512u &&
+                  mc.qsa_pa_cmds == 4u && mc.qsa_max_bk == 128u &&
+                  st.two_pass_gdn_full_stok_cmds == 3ULL &&
+                  st.two_pass_qsa_full_stok_cmds == 0ULL,
+                  "#1300 Q1 MROPE_3D guard: QSA safely keeps 4x128 while GDN runs 3x512");
+        }
+
+        /* Mode C: C6 Ping-Pong + G2 + Q1 -> 3x2 (bk=256) GDN + 1x2 (bk=256) QSA */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                       = &mc;
+            tr.embed_init                = g2_1288_mock_embed;
+            tr.submit_cmd                = g2_1288_mock_submit;
+            tr.use_dense_batched         = true;
+            tr.use_gdn_full_stok         = true;
+            tr.use_qsa_full_stok         = true;
+            tr.disable_l39_skip          = true;
+            tr.gpu_pass_b_active         = true;
+            tr.gpu_ygpu_aliases_dense_io = true;
+            tr.gpu_pass_b_pingpong       = true;
+            tr.gpu_pass_b_launch         = g2_1288_mock_gpu_launch_full;
+            tr.gpu_pass_b_launch_slice   = g2_1288_mock_gpu_launch_slice;
+            tr.gpu_pass_b_wait           = g2_1288_mock_gpu_wait;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 6u && mc.gdn_max_bk == 256u &&
+                  mc.qsa_pa_cmds == 2u && mc.qsa_max_bk == 256u &&
+                  st.two_pass_gpu_pingpong_layers == 4ULL &&
+                  st.two_pass_gdn_full_stok_cmds == 6ULL &&
+                  st.two_pass_qsa_full_stok_cmds == 2ULL,
+                  "#1300 Q1+G2 + C6 Ping-Pong: 3x2 (256) GDN + 1x2 (256) QSA cmds");
+        }
+
+        /* Mode D: M3 Mixed (FRAC_GDN=0 -> skip_gdn=true single-pass 512 + QSA C6 PP 2x256) */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                       = &mc;
+            tr.embed_init                = g2_1288_mock_embed;
+            tr.submit_cmd                = g2_1288_mock_submit;
+            tr.use_dense_batched         = true;
+            tr.use_gdn_full_stok         = true;
+            tr.use_qsa_full_stok         = true;
+            tr.disable_l39_skip          = true;
+            tr.gpu_pass_b_active         = true;
+            tr.gpu_ygpu_aliases_dense_io = true;
+            tr.gpu_pass_b_pingpong       = true;
+            tr.gpu_pass_b_skip_gdn       = true;
+            tr.gpu_pass_b_launch         = g2_1288_mock_gpu_launch_full;
+            tr.gpu_pass_b_launch_slice   = g2_1288_mock_gpu_launch_slice;
+            tr.gpu_pass_b_wait           = g2_1288_mock_gpu_wait;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 3u && mc.gdn_max_bk == 512u &&
+                  mc.qsa_pa_cmds == 2u && mc.qsa_max_bk == 256u &&
+                  st.two_pass_gpu_pingpong_layers == 1ULL &&
+                  st.two_pass_gdn_full_stok_cmds == 3ULL &&
+                  st.two_pass_qsa_full_stok_cmds == 2ULL,
+                  "#1300 M3 FRAC_GDN=0 mixed mode: 3L GDN single-pass (512, 0 PP) + 1L QSA C6 PP (2x256)");
+        }
+
+        /* Mode E: HARMONY_GPU_PASS_B_PINGPONG=0 single-pass full-s_tok + G2 + Q1 */
+        {
+            g2_1288_mock_ctx_t mc = { &arena, 0u, 0u, 0u, 0u, true };
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                       = &mc;
+            tr.embed_init                = g2_1288_mock_embed;
+            tr.submit_cmd                = g2_1288_mock_submit;
+            tr.use_dense_batched         = true;
+            tr.use_gdn_full_stok         = true;
+            tr.use_qsa_full_stok         = true;
+            tr.disable_l39_skip          = true;
+            tr.gpu_pass_b_active         = true;
+            tr.gpu_ygpu_aliases_dense_io = true;
+            tr.gpu_pass_b_pingpong       = false;
+            tr.gpu_pass_b_launch         = g2_1288_mock_gpu_launch_full;
+            tr.gpu_pass_b_launch_slice   = g2_1288_mock_gpu_launch_slice;
+            tr.gpu_pass_b_wait           = g2_1288_mock_gpu_wait;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.gdn_pa_cmds == 3u && mc.gdn_max_bk == 512u &&
+                  mc.qsa_pa_cmds == 1u && mc.qsa_max_bk == 512u &&
+                  st.two_pass_gpu_pingpong_layers == 0ULL &&
+                  st.two_pass_gdn_full_stok_cmds == 3ULL &&
+                  st.two_pass_qsa_full_stok_cmds == 1ULL,
+                  "#1300 M3 PINGPONG=0 single-pass full-s_tok GPU Pass B + G2 + Q1 (0 PP layers, 3+1 full cmds)");
+        }
+    }
+    q4_two_pass_arena_free_host(&arena);
+}
+
+static void test_v200_1307_dflash2_tpos_sam_kv_auth(void) {
+    printf("[test] #1307 T>0 Leviathan-Chen DFlash2 verify + SAM cascade + 64K/128K K8V4 + Bearer auth\n");
+
+    /* 1. q4_sample_token never draws a 0.0f-prob tail token even under extreme logit spread */
+    {
+        float logits[8] = { 50.0f, 49.5f, -500.0f, -500.0f, -500.0f, -500.0f, -500.0f, -500.0f };
+        q4_sample_params_t sp;
+        q4_sample_params_default(&sp);
+        sp.temperature = 0.5f;
+        sp.top_k       = 8;
+        sp.top_p       = 1.0f;
+        sp.min_p       = 0.0f;
+        q4_rng_t rng;
+        q4_rng_seed(&rng, 0x13070001ULL);
+        uint32_t bad_tail = 0u;
+        for (uint32_t t = 0u; t < 20000u; t++) {
+            int32_t tok = q4_sample_token(logits, 8u, &sp, NULL, 0u, &rng);
+            if (tok < 0 || tok >= 2) bad_tail++;
+        }
+        CHECK(bad_tail == 0u,
+              "#1307 q4_sample_token never emits 0-prob tail token under extreme logit spread (20k draws)");
+    }
+
+    /* 2. Leviathan-Chen Theorem 1 exact target distribution preservation under T>0 + top_k/top_p/min_p + penalties + draft_temp_scale */
+    {
+        enum { V = 12 };
+        const float target_l[V] = { 2.8f, 2.5f, 2.2f, 1.9f, 1.5f, 1.1f, 0.7f, 0.2f, -0.5f, -1.2f, -2.0f, -3.0f };
+        const float draft_l[V]  = { 1.6f, 2.9f, 1.2f, 2.6f, 0.8f, 2.1f, 1.4f, 0.1f, -0.2f, -1.0f, -2.5f, -3.5f };
+        const int32_t recent[3] = { 0, 2, 5 };
+
+        q4_sample_params_t tp;
+        q4_sample_params_default(&tp);
+        tp.temperature        = 0.7f;
+        tp.top_k              = 8;
+        tp.top_p              = 0.92f;
+        tp.min_p              = 0.03f;
+        tp.repetition_penalty = 1.25f;
+        tp.presence_penalty   = 1.1f;
+
+        q4_sample_params_t dp;
+        q4_spec_make_draft_sample(&tp, 0.6f, true, &dp);
+
+        float p[V], q[V];
+        q4_build_probs(target_l, V, &tp, recent, 3u, p);
+        q4_build_probs(draft_l,  V, &dp, recent, 3u, q);
+
+        const uint32_t N = 200000u;
+        uint32_t counts[V];
+        memset(counts, 0, sizeof(counts));
+        q4_rng_t rng;
+        q4_rng_seed(&rng, 0x13070002ULL);
+        uint32_t out_of_support = 0u;
+        for (uint32_t t = 0u; t < N; t++) {
+            int32_t d = q4_sample_token(draft_l, V, &dp, recent, 3u, &rng);
+            int32_t out = 0;
+            (void)q4_spec_reject_sample(p, q, V, d, &rng, &out);
+            if (out >= 0 && out < V) {
+                counts[out]++;
+                if (p[out] == 0.0f) out_of_support++;
+            }
+        }
+        double tvd = 0.0, chi2 = 0.0;
+        for (int i = 0; i < V; i++) {
+            double emp = (double)counts[i] / (double)N;
+            tvd += 0.5 * fabs(emp - (double)p[i]);
+            if (p[i] > 1e-6f) {
+                double exp_c = (double)N * (double)p[i];
+                double diff  = (double)counts[i] - exp_c;
+                chi2 += (diff * diff) / exp_c;
+            }
+        }
+        CHECK(out_of_support == 0u && tvd < 0.006 && chi2 < 30.0,
+              "#1307 Leviathan-Chen Theorem 1 preserves exact target p under T=0.7+top_k+top_p+min_p+penalties+draft_scale (200k trials)");
+    }
+
+    /* 3. Leviathan-Chen Theorem 1 with point-mass q = delta_d (q_draft_probs=NULL, used by SAM at T>0) */
+    {
+        enum { V = 8 };
+        const float target_l[V] = { 2.4f, 2.0f, 1.7f, 1.3f, 0.9f, 0.2f, -0.8f, -2.0f };
+        const int32_t recent[2] = { 0, 3 };
+        q4_sample_params_t tp;
+        q4_sample_params_default(&tp);
+        tp.temperature      = 0.8f;
+        tp.top_k            = 6;
+        tp.top_p            = 0.95f;
+        tp.presence_penalty = 1.5f;
+        float p[V];
+        q4_build_probs(target_l, V, &tp, recent, 2u, p);
+
+        const int32_t d_fixed = 1;
+        const uint32_t N = 200000u;
+        uint32_t counts[V], rej_counts[V];
+        memset(counts, 0, sizeof(counts));
+        memset(rej_counts, 0, sizeof(rej_counts));
+        uint32_t acc_cnt = 0u, rej_cnt = 0u;
+        q4_rng_t rng;
+        q4_rng_seed(&rng, 0x13070003ULL);
+        for (uint32_t t = 0u; t < N; t++) {
+            int32_t out = 0;
+            bool acc = q4_spec_reject_sample(p, NULL, V, d_fixed, &rng, &out);
+            if (acc) {
+                acc_cnt++;
+            } else {
+                rej_cnt++;
+                if (out >= 0 && out < V) rej_counts[out]++;
+            }
+            if (out >= 0 && out < V) counts[out]++;
+        }
+        double emp_acc = (double)acc_cnt / (double)N;
+        double tvd = 0.0, res_err = 0.0;
+        double denom = 1.0 - (double)p[d_fixed];
+        for (int i = 0; i < V; i++) {
+            double emp = (double)counts[i] / (double)N;
+            tvd += 0.5 * fabs(emp - (double)p[i]);
+            double exp_r = (i == d_fixed) ? 0.0 : ((double)p[i] / denom);
+            double emp_r = (rej_cnt > 0u) ? ((double)rej_counts[i] / (double)rej_cnt) : 0.0;
+            double e = fabs(emp_r - exp_r);
+            if (e > res_err) res_err = e;
+        }
+        CHECK(fabs(emp_acc - (double)p[d_fixed]) < 0.005 &&
+              rej_counts[d_fixed] == 0u && tvd < 0.006 && res_err < 0.006,
+              "#1307 point-mass q=delta_d (SAM T>0) matches exact p[d] accept rate, exact residual, and TVD<0.006");
+    }
+
+    /* 4. Regression proof for progressive penalty window fix (d=1 sees d0 in BOTH draft q and verify q!) */
+    {
+        enum { V = 6 };
+        const float t1_logits[V] = { 2.5f, 2.2f, 2.0f, 1.7f, 1.2f, 0.5f };
+        const float d1_logits[V] = { 3.2f, 1.5f, 1.4f, 1.3f, 1.1f, 0.8f };
+        const int32_t hist_base[2] = { 4, 0 }; /* hist_len=1 has [4]; progressive hist_len+1=2 adds d0=0! */
+
+        q4_sample_params_t sp;
+        q4_sample_params_default(&sp);
+        sp.temperature        = 0.7f;
+        sp.top_k              = 4;
+        sp.top_p              = 0.95f;
+        sp.repetition_penalty = 1.3f;
+        sp.presence_penalty   = 2.0f;
+
+        float p1[V], q1_prog[V];
+        q4_build_probs(t1_logits, V, &sp, hist_base, 2u, p1);
+        q4_build_probs(d1_logits, V, &sp, hist_base, 2u, q1_prog);
+
+        const uint32_t N = 200000u;
+        uint32_t c_fixed[V], c_buggy[V];
+        memset(c_fixed, 0, sizeof(c_fixed));
+        memset(c_buggy, 0, sizeof(c_buggy));
+        q4_rng_t r_fix, r_bug;
+        q4_rng_seed(&r_fix, 0x13070004ULL);
+        q4_rng_seed(&r_bug, 0x13070004ULL);
+        for (uint32_t t = 0u; t < N; t++) {
+            int32_t d_fix = q4_sample_token(d1_logits, V, &sp, hist_base, 2u, &r_fix);
+            int32_t o_fix = 0;
+            (void)q4_spec_reject_sample(p1, q1_prog, V, d_fix, &r_fix, &o_fix);
+            if (o_fix >= 0 && o_fix < V) c_fixed[o_fix]++;
+
+            int32_t d_bug = q4_sample_token(d1_logits, V, &sp, hist_base, 1u, &r_bug);
+            int32_t o_bug = 0;
+            (void)q4_spec_reject_sample(p1, q1_prog, V, d_bug, &r_bug, &o_bug);
+            if (o_bug >= 0 && o_bug < V) c_buggy[o_bug]++;
+        }
+        double tvd_fix = 0.0, tvd_bug = 0.0;
+        for (int i = 0; i < V; i++) {
+            tvd_fix += 0.5 * fabs(((double)c_fixed[i] / (double)N) - (double)p1[i]);
+            tvd_bug += 0.5 * fabs(((double)c_buggy[i] / (double)N) - (double)p1[i]);
+        }
+        CHECK(tvd_fix < 0.006 && tvd_bug > 0.05,
+              "#1307 progressive hist_len+d alignment eliminates T>0 penalty bias (TVD_fix<0.006 vs stale TVD_bug>0.05)");
+    }
+
+    /* 5. E2E q4_generate DFlash2 + --draft-tree at T>0 with penalties & draft_temp_scale */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL, "#1307 cpu-ref engine open for E2E T>0 DFlash2 + SAM cascade");
+        if (eng) {
+            int32_t prompt[16];
+            for (int i = 0; i < 16; i++) prompt[i] = 100 + i;
+
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode                 = Q4_SPEC_DFLASH2;
+            gp.draft_tree                = true; /* must cleanly fall back to chain Leviathan-Chen at T>0 */
+            gp.max_tokens                = 32;
+            gp.ignore_eos                = true;
+            gp.sample.temperature        = 0.7f;
+            gp.sample.top_k              = 20;
+            gp.sample.top_p              = 0.95f;
+            gp.sample.min_p              = 0.02f;
+            gp.sample.repetition_penalty = 1.15f;
+            gp.sample.presence_penalty   = 1.2f;
+            gp.sample.seed               = 1307ULL;
+            gp.draft_temp_scale          = 0.7f;
+            gp.draft_temp_scale_set      = true;
+
+            int32_t o1[32] = {0}, o2[32] = {0};
+            uint32_t n1 = 0u, n2 = 0u;
+            q4_turn_timings_t t1, t2;
+            memset(&t1, 0, sizeof(t1));
+            memset(&t2, 0, sizeof(t2));
+            q4_finish_reason_t r1 = q4_generate(eng, prompt, 16u, &gp, NULL, NULL, o1, &n1, &t1);
+            q4_finish_reason_t r2 = q4_generate(eng, prompt, 16u, &gp, NULL, NULL, o2, &n2, &t2);
+            CHECK(r1 == Q4_FINISH_LENGTH && r2 == Q4_FINISH_LENGTH &&
+                  n1 == 32u && n2 == 32u &&
+                  memcmp(o1, o2, 32u * sizeof(int32_t)) == 0 &&
+                  t1.spec_proposed > 0u && t1.tree_cycles == 0ULL,
+                  "#1307 E2E DFlash2+draft_tree at T=0.7+penalties falls back cleanly to deterministic chain Leviathan-Chen");
+
+            /* 6. E2E SAM + DFlash2 cascade at BOTH T==0 and T>0 (hit -> skip DF2 -> miss -> fallback DF2) */
+            q4_gen_params_t gp_g;
+            q4_gen_params_default(&gp_g);
+            gp_g.spec_mode          = Q4_SPEC_OFF;
+            gp_g.max_tokens         = 24;
+            gp_g.ignore_eos         = true;
+            gp_g.sample.temperature = 0.0f;
+            gp_g.sample.top_k       = 1;
+
+            int32_t rep_p[28];
+            for (int i = 0; i < 12; i++) rep_p[i] = 50 + i;
+            rep_p[12] = 77; rep_p[13] = 78; rep_p[14] = 79; rep_p[15] = 80;
+            for (int i = 0; i < 12; i++) rep_p[16 + i] = 50 + i;
+            int32_t o_ref[24] = {0};
+            uint32_t n_ref = 0u;
+            (void)q4_generate(eng, rep_p, 28u, &gp_g, NULL, NULL, o_ref, &n_ref, NULL);
+            rep_p[12] = o_ref[0];
+            (void)q4_generate(eng, rep_p, 28u, &gp_g, NULL, NULL, o_ref, &n_ref, NULL);
+
+            /* 6a. T==0 sam_skip_df2 + fallback */
+            q4_gen_params_t gp_s0 = gp_g;
+            gp_s0.spec_mode             = Q4_SPEC_DFLASH2;
+            gp_s0.sam_skip_df2          = true;
+            gp_s0.sam_skip_df2_explicit = true;
+            int32_t o_s0[24] = {0};
+            uint32_t n_s0 = 0u;
+            q4_turn_timings_t tm_s0;
+            memset(&tm_s0, 0, sizeof(tm_s0));
+            q4_finish_reason_t rs0 = q4_generate(eng, rep_p, 28u, &gp_s0, NULL, NULL, o_s0, &n_s0, &tm_s0);
+            CHECK(rs0 == Q4_FINISH_LENGTH && n_s0 == n_ref &&
+                  memcmp(o_s0, o_ref, n_ref * sizeof(int32_t)) == 0 &&
+                  tm_s0.sam_df2_skips >= 1ULL && tm_s0.spec_proposed > 0u,
+                  "#1307 SAM+DFlash2 cascade T==0 hits SAM, falls back to DF2 cleanly, 0-ULP greedy parity");
+
+            /* 6b. T>0 sam_skip_df2 + --ngram-first cascade (lossless q=delta_d + DF2 fallback!) */
+            q4_gen_params_t gp_st = gp_s0;
+            gp_st.sample.temperature      = 0.7f;
+            gp_st.sample.top_k            = 20;
+            gp_st.sample.top_p            = 0.95f;
+            gp_st.sample.presence_penalty = 0.5f;
+            gp_st.sample.seed             = 13072ULL;
+            int32_t o_st1[24] = {0}, o_st2[24] = {0};
+            uint32_t n_st1 = 0u, n_st2 = 0u;
+            q4_turn_timings_t tm_st1, tm_st2;
+            memset(&tm_st1, 0, sizeof(tm_st1));
+            memset(&tm_st2, 0, sizeof(tm_st2));
+            /* Place sampled first token into rep_p[12] so suffix>=8 triggers at T>0 too */
+            q4_gen_params_t gp_st_off = gp_st;
+            gp_st_off.spec_mode = Q4_SPEC_OFF;
+            gp_st_off.sam_skip_df2 = false;
+            int32_t o_probe[24] = {0}; uint32_t n_probe = 0u;
+            (void)q4_generate(eng, rep_p, 28u, &gp_st_off, NULL, NULL, o_probe, &n_probe, NULL);
+            rep_p[12] = o_probe[0];
+            q4_finish_reason_t rst1 = q4_generate(eng, rep_p, 28u, &gp_st, NULL, NULL, o_st1, &n_st1, &tm_st1);
+            q4_finish_reason_t rst2 = q4_generate(eng, rep_p, 28u, &gp_st, NULL, NULL, o_st2, &n_st2, &tm_st2);
+
+            q4_gen_params_t gp_nf = gp_st;
+            gp_nf.ngram_first = true;
+            int32_t o_nf[24] = {0}; uint32_t n_nf = 0u;
+            q4_turn_timings_t tm_nf;
+            memset(&tm_nf, 0, sizeof(tm_nf));
+            q4_finish_reason_t rnf = q4_generate(eng, rep_p, 28u, &gp_nf, NULL, NULL, o_nf, &n_nf, &tm_nf);
+            CHECK(rst1 == Q4_FINISH_LENGTH && rst2 == Q4_FINISH_LENGTH &&
+                  n_st1 == 24u && n_st2 == 24u &&
+                  memcmp(o_st1, o_st2, 24u * sizeof(int32_t)) == 0 &&
+                  tm_st1.sam_df2_skips >= 1ULL && tm_st1.spec_proposed > 0u &&
+                  rnf == Q4_FINISH_LENGTH && n_nf == 24u && tm_nf.spec_proposed > 0u,
+                  "#1307 SAM+DFlash2 cascade works losslessly at T=0.7 (sam_skip_df2 + ngram_first + DF2 fallback)");
+
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 7. HTTP chat controls: DFlash2 enables sam_skip_df2 at T>0 and parses optional ngram_first */
+    {
+        q4_http_config_t hc;
+        memset(&hc, 0, sizeof(hc));
+        hc.default_think = Q4_THINK_HIGH;
+        hc.default_spec  = Q4_SPEC_DFLASH2;
+        q4_http_chat_controls_t c_tpos, c_nf;
+        const char *j_tpos = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.7}";
+        const char *j_nf   = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.7,\"ngram_first\":true,\"sam_skip_df2\":true}";
+        CHECK(q4_http_parse_chat_controls(j_tpos, strlen(j_tpos), &hc, &c_tpos) == 0 &&
+              c_tpos.sam_skip_df2 && !c_tpos.parse_error &&
+              q4_http_parse_chat_controls(j_nf, strlen(j_nf), &hc, &c_nf) == 0 &&
+              c_nf.sam_skip_df2 && !c_nf.parse_error,
+              "#1307 HTTP /v1/chat/completions enables sam_skip_df2 at T>0 and accepts ngram_first");
+    }
+
+    /* 8. 64K & 128K K8V4_G64 KV budget & zero 4K/8K/32K cap audit */
+    {
+        uint64_t kb = 0ULL, vb = 0ULL, sb = 0ULL;
+        q4_kv_format_strides(Q4_KV_FMT_K8V4_G64, &kb, &vb, &sb);
+        const uint32_t bpt = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64);
+        const uint64_t flat_64k_10  = (uint64_t)Q4_QSA_LAYERS * 65536ULL  * (uint64_t)bpt;
+        const uint64_t flat_128k_10 = (uint64_t)Q4_QSA_LAYERS * 131072ULL * (uint64_t)bpt;
+
+        q4_kv_paging_desc_t d64, d128;
+        size_t paged_64k_11  = q4_layout_kv_slab_paged(NULL, 0x10000000ULL, 65536u,  14336u, 4096u,
+                                                       Q4_KV_FMT_K8V4_G64, true,  0u, &d64,  NULL);
+        size_t paged_128k_11 = q4_layout_kv_slab_paged(NULL, 0x10000000ULL, 131072u, 14336u, 4096u,
+                                                       Q4_KV_FMT_K8V4_G64, true,  0u, &d128, NULL);
+        CHECK(q4_clamp_max_context(65536) == 65536u &&
+              q4_clamp_max_context(131072) == 131072u &&
+              kb == 512ULL && vb == 256ULL && sb == 32ULL && bpt == 800u &&
+              flat_64k_10 == (500ULL << 20) && flat_128k_10 == (1000ULL << 20) &&
+              paged_64k_11 == paged_128k_11 &&
+              paged_128k_11 <= (size_t)(137.5 * 1048576.0) &&
+              d64.logical_max_ctx == 65536u && d128.logical_max_ctx == 131072u,
+              "#1307 64K/128K K8V4_G64 exact sizing (800 B/tok/layer; 500/1000 MiB flat; <=137.5 MiB paged Tier-1; 0 cap)");
+    }
+
+    /* 9. Constant-time Bearer auth edge-case matrix (missing/short/long/1-char-diff/exact + open /health) */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        if (eng) {
+            q4_http_config_t hc = {
+                .host = "127.0.0.1",
+                .port = 0,
+                .model_name = "qwen4-35b-a3b-auth-test",
+                .default_think = Q4_THINK_OFF,
+                .default_spec = Q4_SPEC_DFLASH2,
+                .api_key = "sk-harmony-lan-1307-secret"
+            };
+            q4_http_server_t *srv = q4_http_start(eng, &hc);
+            CHECK(srv != NULL, "#1307 HTTP server starts cleanly with api_key");
+            if (srv) {
+                uint16_t port = q4_http_port(srv);
+                pthread_t th;
+                pthread_create(&th, NULL, srv_thread_fn, srv);
+                usleep(40000);
+
+                char *r_no    = http_roundtrip(port, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                char *r_short = http_roundtrip(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-harmony\r\n\r\n");
+                char *r_long  = http_roundtrip(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-harmony-lan-1307-secret-extra\r\n\r\n");
+                char *r_diff  = http_roundtrip(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-harmony-lan-1307-secreX\r\n\r\n");
+                char *r_abort = http_roundtrip(port, "POST /api/abort HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+                char *r_ok_m  = http_roundtrip(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-harmony-lan-1307-secret\r\n\r\n");
+                char *r_ok_s  = http_roundtrip(port, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-harmony-lan-1307-secret\r\n\r\n");
+                char *r_hlth  = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                char *r_opt   = http_roundtrip(port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+                CHECK(r_no    && strstr(r_no,    "401 Unauthorized") && strstr(r_no, "WWW-Authenticate: Bearer") &&
+                      r_short && strstr(r_short, "401 Unauthorized") &&
+                      r_long  && strstr(r_long,  "401 Unauthorized") &&
+                      r_diff  && strstr(r_diff,  "401 Unauthorized") &&
+                      r_abort && strstr(r_abort, "401 Unauthorized") &&
+                      r_ok_m  && strstr(r_ok_m,  "200 OK") &&
+                      r_ok_s  && strstr(r_ok_s,  "200 OK") &&
+                      r_hlth  && strstr(r_hlth,  "200 OK") &&
+                      r_opt   && strstr(r_opt,   "204 No Content"),
+                      "#1307 constant-time Bearer auth rejects missing/short/long/1-char-diff on /v1/* & /api/*, allows exact & /health/OPTIONS");
+
+                free(r_no); free(r_short); free(r_long); free(r_diff); free(r_abort);
+                free(r_ok_m); free(r_ok_s); free(r_hlth); free(r_opt);
+                q4_http_stop(srv);
+                pthread_join(th, NULL);
+                q4_http_destroy(srv);
+            }
+            q4_engine_close(eng);
+        }
+    }
+}
+
+static void test_v200_1316_future_snapdragon_and_vk_i8_selftest(void) {
+    printf("[test] #1316 Hexagon v81+/v83/v85 forward-compat arch probe + Adreno 845/850 v2-INT8 self-test\n");
+
+    /* 1. q4_arch_is_supported_npu: reject pre-v79 (v68/v73/v75 hex & dec), accept v79 & v81/v83/v85/v91+ */
+    CHECK(!q4_arch_is_supported_npu(0x68u) &&
+          !q4_arch_is_supported_npu(0x73u) &&
+          !q4_arch_is_supported_npu(0x75u) &&
+          !q4_arch_is_supported_npu(0x8073u) &&
+          !q4_arch_is_supported_npu(0x8075u) &&
+          !q4_arch_is_supported_npu(68u) &&
+          !q4_arch_is_supported_npu(73u) &&
+          !q4_arch_is_supported_npu(75u) &&
+          !q4_arch_is_supported_npu(0x80u) &&
+          !q4_arch_is_supported_npu(80u),
+          "#1316 q4_arch_is_supported_npu fails closed on pre-v79 Hexagon v68/v73/v75 (hex & dec)");
+
+    CHECK(q4_arch_is_supported_npu(0u) &&
+          q4_arch_is_supported_npu(79u) &&
+          q4_arch_is_supported_npu(0x79u) &&
+          q4_arch_is_supported_npu(0x8079u) &&
+          q4_arch_is_supported_npu(81u) &&
+          q4_arch_is_supported_npu(0x81u) &&
+          q4_arch_is_supported_npu(0x8081u) &&
+          q4_arch_is_supported_npu(83u) &&
+          q4_arch_is_supported_npu(0x83u) &&
+          q4_arch_is_supported_npu(0x8083u) &&
+          q4_arch_is_supported_npu(85u) &&
+          q4_arch_is_supported_npu(0x85u) &&
+          q4_arch_is_supported_npu(0x8085u) &&
+          q4_arch_is_supported_npu(0x8091u),
+          "#1316 q4_arch_is_supported_npu accepts v79, v81, v83, v85, v91+ and 0 fallback");
+
+    /* 2. q4_arch_is_v79: never misclassifies v83/v85/v75 as v79; preserves 0u+6HVX fallback */
+    CHECK(q4_arch_is_v79(0x8079u, 8u) &&
+          q4_arch_is_v79(0x79u,   8u) &&
+          q4_arch_is_v79(79u,     8u) &&
+          q4_arch_is_v79(0u,      6u) &&
+          !q4_arch_is_v79(0u,     8u) &&
+          !q4_arch_is_v79(0x8081u, 6u) &&
+          !q4_arch_is_v79(0x8083u, 6u) &&
+          !q4_arch_is_v79(0x8085u, 8u) &&
+          !q4_arch_is_v79(83u,    6u) &&
+          !q4_arch_is_v79(85u,    8u) &&
+          !q4_arch_is_v79(0x8075u, 6u),
+          "#1316 q4_arch_is_v79 accurately distinguishes v79 vs v81/v83/v85+ and preserves 0+6HVX fallback");
+
+    /* 3. Real arch_ver preserved (no 0x8081 overwrite on v83/v85!) + backend label + 16 MiB+ VTCM JSON */
+    {
+        char b79[32], b81[32], b83[32], b85[32];
+        q4_arch_format_backend(0x8079u, true,  b79, sizeof(b79));
+        q4_arch_format_backend(0x8081u, false, b81, sizeof(b81));
+        q4_arch_format_backend(0x8083u, false, b83, sizeof(b83));
+        q4_arch_format_backend(85u,     false, b85, sizeof(b85));
+        CHECK(q4_arch_canonical_ver(0x8083u, false) == 0x8083u &&
+              q4_arch_canonical_ver(83u,     false) == 0x8083u &&
+              q4_arch_canonical_ver(0x8085u, false) == 0x8085u &&
+              q4_arch_canonical_ver(85u,     false) == 0x8085u &&
+              q4_arch_canonical_ver(0x8079u, true)  == 0x8079u &&
+              q4_arch_canonical_ver(0u,      false) == 0x8081u &&
+              strcmp(b79, "hexagon-v79") == 0 &&
+              strcmp(b81, "hexagon-v81") == 0 &&
+              strcmp(b83, "hexagon-v83") == 0 &&
+              strcmp(b85, "hexagon-v85") == 0,
+              "#1316 real arch_ver (0x8083/0x8085) preserved and formatted as hexagon-v83/hexagon-v85");
+
+        q4_npu_probe_result_t pr16;
+        memset(&pr16, 0, sizeof(pr16));
+        pr16.ok                 = true;
+        pr16.has_cdsprpc        = true;
+        pr16.dsp_device_present = true;
+        pr16.dsp_skel_found     = true;
+        pr16.unsigned_pd_ok     = true;
+        pr16.ping_ok            = true;
+        pr16.vtcm_mb            = 16.0;
+        pr16.dma40_ok           = true;
+        pr16.mem_total_mb       = 24576.0;
+        pr16.mem_avail_mb       = 18432.0;
+        pr16.arch_ver           = 0x8085u;
+        snprintf(pr16.stage, sizeof(pr16.stage), "ok");
+        snprintf(pr16.reason, sizeof(pr16.reason), "OK");
+        char jbuf[1024];
+        int jn = q4_format_npu_probe_json(&pr16, jbuf, sizeof(jbuf));
+        CHECK(jn > 0 &&
+              strstr(jbuf, "\"vtcm_mb\":16.00") != NULL &&
+              strstr(jbuf, "\"arch_ver\":\"0x8085\"") != NULL,
+              "#1316 probe JSON reports 16 MiB+ VTCM without clamping and preserves real arch_ver 0x8085");
+    }
+
+    /* 4. Adreno 845/850+ Vulkan v2-INT8 1-strip M16 t2 SINT8 CoopMat self-test inputs, eval & breakage detection */
+    {
+        float    *x_in   = (float    *)malloc(16u * 2048u * sizeof(float));
+        uint32_t *tiles  = (uint32_t *)malloc(1024u * sizeof(uint32_t));
+        int32_t  *c_ref  = (int32_t  *)malloc(1024u * sizeof(int32_t));
+        int32_t  *c_bad  = (int32_t  *)malloc(1024u * sizeof(int32_t));
+        CHECK(x_in && tiles && c_ref && c_bad, "#1316 self-test host buffers alloc");
+        if (x_in && tiles && c_ref && c_bad) {
+            q4_tier2_gpu_vk_i8_selftest_build_inputs(x_in, tiles, c_ref);
+
+            /* Verify non-degenerate energy across all 64 rows & all 16 columns */
+            uint32_t nz_rows = 0u, nz_cols = 0u;
+            for (uint32_t r = 0u; r < 64u; r++) {
+                bool any = false;
+                for (uint32_t c = 0u; c < 16u; c++) if (c_ref[r * 16u + c] != 0) any = true;
+                if (any) nz_rows++;
+            }
+            for (uint32_t c = 0u; c < 16u; c++) {
+                bool any = false;
+                for (uint32_t r = 0u; r < 64u; r++) if (c_ref[r * 16u + c] != 0) any = true;
+                if (any) nz_cols++;
+            }
+            double cos_ok = 0.0; int32_t diff_ok = -1;
+            bool pass_ok = q4_tier2_gpu_vk_i8_selftest_eval(c_ref, c_ref, 1024u, &cos_ok, &diff_ok);
+            CHECK(nz_rows == 64u && nz_cols == 16u &&
+                  pass_ok && cos_ok >= 0.999999 && diff_ok == 0,
+                  "#1316 v2-INT8 M16 t2 self-test has full 64x16 non-zero rank and passes exact ref (cos=1.000000, diff=0)");
+
+            /* Simulated future Adreno 850 driver stride change (4x row stride on mC / transposed mC / zeros) */
+            for (uint32_t r = 0u; r < 64u; r++) {
+                for (uint32_t c = 0u; c < 16u; c++) {
+                    uint32_t lin_cm = c * 64u + r;
+                    c_bad[r * 16u + c] = c_ref[(lin_cm / 16u) * 16u + (lin_cm % 16u)];
+                }
+            }
+            double cos_tr = 0.0; int32_t diff_tr = 0;
+            bool pass_tr = q4_tier2_gpu_vk_i8_selftest_eval(c_bad, c_ref, 1024u, &cos_tr, &diff_tr);
+
+            /* Simulated 4x stride corruption (every 4th row aliased / shifted) */
+            for (uint32_t i = 0u; i < 1024u; i++) {
+                c_bad[i] = c_ref[(i * 4u) & 1023u];
+            }
+            double cos_st = 0.0; int32_t diff_st = 0;
+            bool pass_st = q4_tier2_gpu_vk_i8_selftest_eval(c_bad, c_ref, 1024u, &cos_st, &diff_st);
+
+            memset(c_bad, 0, 1024u * sizeof(int32_t));
+            double cos_z = 0.0; int32_t diff_z = 0;
+            bool pass_z = q4_tier2_gpu_vk_i8_selftest_eval(c_bad, c_ref, 1024u, &cos_z, &diff_z);
+
+            CHECK(!pass_tr && cos_tr < 0.5 &&
+                  !pass_st && cos_st < 0.5 &&
+                  !pass_z  && cos_z == 0.0,
+                  "#1316 v2-INT8 self-test catches transposed mC, 4x stride mismatch, and zero output (cos<0.5 -> FAIL)");
+        }
+        free(x_in); free(tiles); free(c_ref); free(c_bad);
+    }
+
+    /* 5. Fail-closed resolution gate: PASS -> v2-INT8; FAIL + FP16 -> v2-FP16; FAIL + no FP16 -> DP4A */
+    {
+        bool u_i8 = false, u_coop = false;
+        q4_tier2_gpu_vk_i8_selftest_resolve(true, true, true, &u_i8, &u_coop);
+        bool ok1 = (u_i8 && u_coop);
+
+        q4_tier2_gpu_vk_i8_selftest_resolve(true, false, true, &u_i8, &u_coop);
+        bool ok2 = (!u_i8 && u_coop); /* fails closed to spec-exact v2-FP16 */
+
+        q4_tier2_gpu_vk_i8_selftest_resolve(true, false, false, &u_i8, &u_coop);
+        bool ok3 = (!u_i8 && !u_coop); /* fails closed to DP4A */
+
+        q4_tier2_gpu_vk_i8_selftest_resolve(false, true, true, &u_i8, &u_coop);
+        bool ok4 = (!u_i8 && u_coop); /* respects v2-FP16 opt-out */
+
+        CHECK(ok1 && ok2 && ok3 && ok4,
+              "#1316 v2-INT8 self-test gate keeps v2-INT8 on PASS and fails closed to v2-FP16 (or DP4A) on FAIL");
+    }
+}
+
+typedef struct tp_1327_mock_ctx {
+    q4_two_pass_arena_t    *arena;
+    q4_pb_gpu_adapt_ctrl_t  adapt;
+    bool                    simulate_severe_lag;
+    bool                    return_greedy_inline;
+    bool                    return_out_val3;
+    int32_t                 expected_tok;
+    uint32_t                gpu_launch_calls;
+    uint32_t                dpost_gpu_flag_cnt;
+    uint32_t                pa_tokens_by_layer[8];
+    uint32_t                epi_compute_logits_cnt;
+    uint32_t                epi_greedy_flag_cnt;
+    uint32_t                epi_zero_logits_va_cnt;
+    uint32_t                epi_zero_hidden_va_cnt;
+    uint64_t                last_epi_logits_va;
+    uint64_t                last_epi_out_tokens_va;
+    uint32_t                read_greedy_calls;
+    uint32_t                read_logits_calls;
+    uint32_t                feedback_calls;
+} tp_1327_mock_ctx_t;
+
+static int tp_1327_mock_embed(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    (void)vctx; (void)tok_off;
+    memset(r_all_dst, 0, (size_t)k_len * 8192u * sizeof(float));
+    return 0;
+}
+
+static int tp_1327_mock_submit(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    tp_1327_mock_ctx_t *m = (tp_1327_mock_ctx_t *)vctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A && cmd->layer_id < 8u) {
+        m->pa_tokens_by_layer[cmd->layer_id] += cmd->batch_k;
+    } else if (cmd->opcode == Q4_OP_TWO_PASS_DENSE_POST) {
+        if ((cmd->accel_mask & Q4_ACCEL_GPU_PREFILL_MOE) != 0u) {
+            m->dpost_gpu_flag_cnt++;
+        }
+        /* Fill non-zero deterministic router indices so CSR has pairs on every layer */
+        const uint32_t top_k = m->arena->layout.top_k;
+        const uint32_t s_tok = cmd->batch_k;
+        const uint32_t h_off = (uint32_t)((cmd->arg[0] - (m->arena->dsp_vaddr + m->arena->layout.r_all_off)) /
+                                          m->arena->layout.r_row_stride_bytes);
+        for (uint32_t t = 0u; t < s_tok; t++) {
+            for (uint32_t k = 0u; k < top_k; k++) {
+                m->arena->router_idx[(size_t)(h_off + t) * top_k + k] = (uint16_t)((t + k) % 16u);
+                m->arena->router_w[(size_t)(h_off + t) * top_k + k]   = 1.0f / (float)top_k;
+            }
+        }
+    } else if (cmd->opcode == Q4_OP_TWO_PASS_EPILOGUE) {
+        out_cpl->out_seq_len = cmd->pos_start + cmd->batch_k;
+        if ((cmd->flags & Q4_STEP_FLAG_COMPUTE_LOGITS) != 0u) {
+            m->epi_compute_logits_cnt++;
+            m->last_epi_logits_va     = cmd->logits_out_vaddr;
+            m->last_epi_out_tokens_va = cmd->out_tokens_vaddr;
+            if ((cmd->flags & Q4_STEP_FLAG_GREEDY_ARGMAX) != 0u) {
+                m->epi_greedy_flag_cnt++;
+                if (cmd->logits_out_vaddr == 0ULL) m->epi_zero_logits_va_cnt++;
+                if (cmd->hidden_out_vaddr == 0ULL) m->epi_zero_hidden_va_cnt++;
+                if (m->return_greedy_inline) {
+                    out_cpl->flags          |= Q4_CPL_FLAG_GREEDY_INLINE;
+                    out_cpl->n_out           = 1u;
+                    out_cpl->out_val[3]      = (uint32_t)m->expected_tok;
+                    out_cpl->greedy_toks[0]  = (uint32_t)m->expected_tok;
+                } else if (m->return_out_val3) {
+                    out_cpl->n_out      = 1u;
+                    out_cpl->out_val[3] = (uint32_t)m->expected_tok;
+                }
+            }
+        }
+    }
+    return Q4_OK;
+}
+
+static bool tp_1327_mock_gpu_is_active(void *vctx, uint32_t layer_id) {
+    tp_1327_mock_ctx_t *m = (tp_1327_mock_ctx_t *)vctx;
+    (void)layer_id;
+    return !(m->adapt.enabled && m->adapt.frac_cur == 0u);
+}
+
+static int tp_1327_mock_gpu_launch_slice(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                         uint32_t x_moe_tok_off, size_t ygpu_byte_off,
+                                         const q4_two_pass_csr_t *full_csr,
+                                         const uint16_t *full_csr_tok, const float *full_csr_w,
+                                         uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                         float *io_arena_csr_w,
+                                         uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                         uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    tp_1327_mock_ctx_t *m = (tp_1327_mock_ctx_t *)vctx;
+    (void)layer_id; (void)s_tok; (void)x_moe_tok_off; (void)ygpu_byte_off;
+    (void)full_csr_tok; (void)full_csr_w;
+    (void)io_arena_csr_off; (void)io_arena_csr_tok; (void)io_arena_csr_w;
+    if (m->adapt.enabled && m->adapt.frac_cur == 0u) {
+        if (out_gpu_launched) *out_gpu_launched = false;
+        if (out_npu_pairs)    *out_npu_pairs    = full_csr->total_pairs;
+        return 0;
+    }
+    m->gpu_launch_calls++;
+    if (out_npu_pairs)    *out_npu_pairs    = full_csr->total_pairs / 2u;
+    if (out_gpu_experts)  *out_gpu_experts  = 4u;
+    if (out_gpu_pairs)    *out_gpu_pairs    = full_csr->total_pairs - (full_csr->total_pairs / 2u);
+    if (out_gpu_launched) *out_gpu_launched = true;
+    return 0;
+}
+
+static int tp_1327_mock_gpu_launch(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                   const q4_two_pass_csr_t *full_csr,
+                                   const uint16_t *full_csr_tok, const float *full_csr_w,
+                                   uint32_t *io_arena_csr_off, uint16_t *io_arena_csr_tok,
+                                   float *io_arena_csr_w,
+                                   uint32_t *out_npu_pairs, uint32_t *out_gpu_experts,
+                                   uint32_t *out_gpu_pairs, bool *out_gpu_launched) {
+    return tp_1327_mock_gpu_launch_slice(vctx, layer_id, s_tok, 0u, 0u,
+                                         full_csr, full_csr_tok, full_csr_w,
+                                         io_arena_csr_off, io_arena_csr_tok, io_arena_csr_w,
+                                         out_npu_pairs, out_gpu_experts, out_gpu_pairs,
+                                         out_gpu_launched);
+}
+
+static int tp_1327_mock_gpu_wait(void *vctx, uint32_t layer_id, uint32_t s_tok,
+                                 uint64_t *out_y_gpu_dsp_va) {
+    (void)vctx; (void)layer_id; (void)s_tok;
+    if (out_y_gpu_dsp_va) *out_y_gpu_dsp_va = 0xA0000000ULL;
+    return 0;
+}
+
+static void tp_1327_mock_gpu_feedback(void *vctx, uint32_t layer_id,
+                                      uint64_t wait_ns, uint64_t npu_ovl_ns) {
+    tp_1327_mock_ctx_t *m = (tp_1327_mock_ctx_t *)vctx;
+    (void)layer_id; (void)wait_ns; (void)npu_ovl_ns;
+    m->feedback_calls++;
+    if (m->simulate_severe_lag) {
+        (void)q4_pb_gpu_adapt_update(&m->adapt, 45.0, 10.0, 55.0);
+    } else {
+        (void)q4_pb_gpu_adapt_update(&m->adapt, 0.0, 40.0, 20.0);
+    }
+}
+
+static int tp_1327_mock_read_greedy(void *vctx, int32_t *out_tok) {
+    tp_1327_mock_ctx_t *m = (tp_1327_mock_ctx_t *)vctx;
+    m->read_greedy_calls++;
+    if (out_tok) *out_tok = m->expected_tok;
+    return 0;
+}
+
+static int tp_1327_mock_read_logits(void *vctx, float *out_logits) {
+    tp_1327_mock_ctx_t *m = (tp_1327_mock_ctx_t *)vctx;
+    m->read_logits_calls++;
+    if (out_logits) out_logits[0] = 1.0f;
+    return 0;
+}
+
+static void test_v200_1327_adaptive_gpu_pb_and_greedy_lm_head(void) {
+    printf("[test] v2.0 #1327 adaptive Pass-B GPU frac controller + P=2000 greedy lm_head fast path\n");
+
+    /* 1. Env parsing (HARMONY_GPU_PASS_B_ADAPTIVE default ON; opt-out via ADAPTIVE=0 or LOCK_FRAC=1) */
+    CHECK(q4_parse_gpu_pass_b_adaptive_env(NULL, NULL) &&
+          q4_parse_gpu_pass_b_adaptive_env("", "") &&
+          q4_parse_gpu_pass_b_adaptive_env("1", "0") &&
+          q4_parse_gpu_pass_b_adaptive_env("on", "off") &&
+          !q4_parse_gpu_pass_b_adaptive_env("0", NULL) &&
+          !q4_parse_gpu_pass_b_adaptive_env("off", NULL) &&
+          !q4_parse_gpu_pass_b_adaptive_env("false", NULL) &&
+          !q4_parse_gpu_pass_b_adaptive_env("no", NULL) &&
+          !q4_parse_gpu_pass_b_adaptive_env(NULL, "1") &&
+          !q4_parse_gpu_pass_b_adaptive_env("1", "1") &&
+          !q4_parse_gpu_pass_b_adaptive_env("on", "true") &&
+          !q4_parse_gpu_pass_b_adaptive_env(NULL, "yes"),
+          "#1327 HARMONY_GPU_PASS_B_ADAPTIVE defaults ON; ADAPTIVE=0 or LOCK_FRAC=1 cleanly disables it");
+
+    /* 2. Seed resolution & legacy q4_resolve_gpu_pass_b_frac preservation */
+    {
+        q4_pb_gpu_adapt_ctrl_t c_def, c_exp, c_pp, c_lock;
+        q4_pb_gpu_adapt_init(&c_def,  true,  34u, false, false);
+        q4_pb_gpu_adapt_init(&c_exp,  true,  42u, true,  false);
+        q4_pb_gpu_adapt_init(&c_pp,   true,  65u, false, true);
+        q4_pb_gpu_adapt_init(&c_lock, false, 50u, true,  false);
+        CHECK(c_def.enabled && c_def.frac_init == 30u && c_def.frac_cur == 30u && c_def.max_frac == 50u &&
+              c_exp.enabled && c_exp.frac_init == 42u && c_exp.max_frac == 50u &&
+              c_pp.enabled  && c_pp.frac_init  == 30u && c_pp.max_frac  == 65u &&
+              !c_lock.enabled && c_lock.frac_init == 50u && c_lock.frac_cur == 50u &&
+              q4_resolve_gpu_pass_b_frac(0u, false, false, NULL) == Q4_GPU_PASS_B_FRAC_DEFAULT &&
+              q4_resolve_gpu_pass_b_frac(0u, false, true,  NULL) == Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT,
+              "#1327 adaptive seed defaults 30% (cap 50% non-PP / 65% PP), respects explicit seed, keeps #1240 frac resolver");
+    }
+
+    /* 3. Fast GPU gentle ramp-up (+4%/layer capped at 50%) & sweet-spot hold */
+    {
+        q4_pb_gpu_adapt_ctrl_t c;
+        q4_pb_gpu_adapt_init(&c, true, 34u, false, false);
+        uint32_t f1 = q4_pb_gpu_adapt_update(&c, 0.0,  40.0, 20.0); /* 30 -> 34 */
+        uint32_t f2 = q4_pb_gpu_adapt_update(&c, 0.05, 40.0, 30.0); /* 30/40=0.75 sweet spot -> hold 34 */
+        uint32_t f3 = q4_pb_gpu_adapt_update(&c, 0.5,  40.0, 20.0); /* wait_ms=0.5 > 0.1 -> hold 34 */
+        uint32_t f4 = q4_pb_gpu_adapt_update(&c, 0.0,  40.0, 22.0); /* 34 -> 38 */
+        for (int i = 0; i < 6; i++) (void)q4_pb_gpu_adapt_update(&c, 0.0, 40.0, 20.0);
+        CHECK(f1 == 34u && f2 == 34u && f3 == 34u && f4 == 38u &&
+              c.frac_cur == 50u && c.frac_max_seen == 50u && c.frac_min_seen == 30u,
+              "#1327 fast GPU steps +4%/layer up to 50% cap and holds steady in [0.65, 0.85] sweet spot");
+    }
+
+    /* 4. DVFS-throttled proportional backoff, <8% -> 0% shutoff, zero-HW-ts fallback, and locked bypass */
+    {
+        q4_pb_gpu_adapt_ctrl_t c_mod, c_sev, c_nohw, c_lock;
+        q4_pb_gpu_adapt_init(&c_mod,  true,  34u, false, false);
+        q4_pb_gpu_adapt_init(&c_sev,  true,  34u, false, false);
+        q4_pb_gpu_adapt_init(&c_nohw, true,  34u, false, false);
+        q4_pb_gpu_adapt_init(&c_lock, false, 50u, true,  false);
+
+        uint32_t f_mod  = q4_pb_gpu_adapt_update(&c_mod,  15.0, 35.0, 50.0); /* floor(30*0.85*35/50)=17 */
+        uint32_t f_sev1 = q4_pb_gpu_adapt_update(&c_sev,  45.0, 10.0, 55.0); /* floor(30*0.85*10/55)=4 < 8 -> 0 */
+        uint32_t f_sev2 = q4_pb_gpu_adapt_update(&c_sev,   0.0, 40.0, 10.0); /* stays 0% once dropped! */
+        uint32_t f_nohw = q4_pb_gpu_adapt_update(&c_nohw, 25.0, 25.0,  0.0); /* fallback eff=50 -> floor(30*0.85*25/50)=12 */
+        uint32_t f_lock = q4_pb_gpu_adapt_update(&c_lock, 80.0, 10.0, 90.0); /* locked -> unchanged 50 */
+
+        CHECK(f_mod == 17u && f_sev1 == 0u && f_sev2 == 0u && c_sev.layers_dropped_zero == 1u &&
+              f_nohw == 12u && f_lock == 50u && c_lock.layers_updated == 0u,
+              "#1327 DVFS-throttled backoff (30->17%), severe drop (<8%->0% sticky), no-HW-ts fallback (30->12%), locked bypass");
+    }
+
+    /* 5. E2E q4_two_pass_execute_via_cmds: Adaptive 0% shutoff (non-PP & C6 PP) + Greedy lm_head OP=18 */
+    q4_two_pass_arena_t arena;
+    CHECK(q4_two_pass_arena_init_host(&arena, 512u, 4u) == 0,
+          "#1327 allocate 512-tok Two-Pass arena");
+    if (arena.base_ptr) {
+        /* 5a. Non-PP: Severe lag on L0 drops frac->0% so L1..L3 skip GPU + OP=26 GPU flag; greedy inline OP=18 */
+        {
+            tp_1327_mock_ctx_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.arena                = &arena;
+            mc.simulate_severe_lag  = true;
+            mc.return_greedy_inline = true;
+            mc.expected_tok         = 12345;
+            q4_pb_gpu_adapt_init(&mc.adapt, true, 34u, false, false);
+
+            int32_t got_tok = -1;
+            bool    used_inl = false;
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                     = &mc;
+            tr.embed_init              = tp_1327_mock_embed;
+            tr.submit_cmd              = tp_1327_mock_submit;
+            tr.use_dense_batched       = true;
+            tr.use_gdn_full_stok       = true;
+            tr.disable_l39_skip        = true;
+            tr.gpu_pass_b_active       = true;
+            tr.gpu_pass_b_launch       = tp_1327_mock_gpu_launch;
+            tr.gpu_pass_b_wait         = tp_1327_mock_gpu_wait;
+            tr.gpu_pass_b_is_active    = tp_1327_mock_gpu_is_active;
+            tr.gpu_pass_b_feedback     = tp_1327_mock_gpu_feedback;
+            tr.hidden_out_va           = 0x56780000ULL;
+            tr.logits_out_va           = 0x12340000ULL;
+            tr.out_tokens_va           = 0x9ABC0000ULL;
+            tr.vocab_size              = Q4_VOCAB_SIZE;
+            tr.out_greedy_tok          = &got_tok;
+            tr.out_used_greedy_inline  = &used_inl;
+            tr.read_greedy_tok         = tp_1327_mock_read_greedy;
+
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb &&
+                  mc.adapt.frac_cur == 0u && mc.gpu_launch_calls == 1u &&
+                  mc.feedback_calls == 1u && mc.dpost_gpu_flag_cnt == 1u &&
+                  st.two_pass_gpu_layers == 1ULL &&
+                  mc.epi_compute_logits_cnt == 1u && mc.epi_greedy_flag_cnt == 1u &&
+                  mc.epi_zero_logits_va_cnt == 1u && mc.epi_zero_hidden_va_cnt == 1u &&
+                  mc.last_epi_logits_va == 0ULL && mc.last_epi_out_tokens_va == 0x9ABC0000ULL &&
+                  used_inl && got_tok == 12345 && mc.read_greedy_calls == 0u,
+                  "#1327 non-PP E2E: lag drops GPU L1..3 to 0% (0 OP=26 GPU clean) + OP=18 greedy inline logits_va=0");
+        }
+
+        /* 5b. C6 Ping-Pong: Severe lag on L0 drains prefetched L1 h0 w/o duplicate Pass A, shuts off L2..3 + greedy OP=18 */
+        {
+            tp_1327_mock_ctx_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.arena                = &arena;
+            mc.simulate_severe_lag  = true;
+            mc.return_greedy_inline = true;
+            mc.expected_tok         = 54321;
+            q4_pb_gpu_adapt_init(&mc.adapt, true, 65u, false, true);
+
+            int32_t got_tok = -1;
+            bool    used_inl = false;
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                       = &mc;
+            tr.embed_init                = tp_1327_mock_embed;
+            tr.submit_cmd                = tp_1327_mock_submit;
+            tr.use_dense_batched         = true;
+            tr.use_gdn_full_stok         = true;
+            tr.disable_l39_skip          = true;
+            tr.gpu_pass_b_active         = true;
+            tr.gpu_ygpu_aliases_dense_io = true;
+            tr.gpu_pass_b_pingpong       = true;
+            tr.gpu_pass_b_launch         = tp_1327_mock_gpu_launch;
+            tr.gpu_pass_b_launch_slice   = tp_1327_mock_gpu_launch_slice;
+            tr.gpu_pass_b_wait           = tp_1327_mock_gpu_wait;
+            tr.gpu_pass_b_is_active      = tp_1327_mock_gpu_is_active;
+            tr.gpu_pass_b_feedback       = tp_1327_mock_gpu_feedback;
+            tr.hidden_out_va             = 0x56780000ULL;
+            tr.logits_out_va             = 0x12340000ULL;
+            tr.out_tokens_va             = 0x9ABC0000ULL;
+            tr.vocab_size                = Q4_VOCAB_SIZE;
+            tr.out_greedy_tok            = &got_tok;
+            tr.out_used_greedy_inline    = &used_inl;
+            tr.read_greedy_tok           = tp_1327_mock_read_greedy;
+
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&arena, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb &&
+                  mc.adapt.frac_cur == 0u && mc.gpu_launch_calls == 2u && /* L0 h0 + L0 h1 only! */
+                  mc.feedback_calls == 1u &&
+                  mc.pa_tokens_by_layer[0] == 512u && mc.pa_tokens_by_layer[1] == 512u &&
+                  mc.pa_tokens_by_layer[2] == 512u && mc.pa_tokens_by_layer[3] == 512u &&
+                  st.two_pass_gpu_layers == 1ULL && st.two_pass_gpu_pingpong_layers == 2ULL &&
+                  mc.epi_greedy_flag_cnt == 1u && mc.epi_zero_logits_va_cnt == 1u &&
+                  used_inl && got_tok == 54321,
+                  "#1327 C6 PP E2E: L0 backoff drains prefetched L1 cleanly (512 tok/layer, 0 dup Pass A), shuts off L2..3");
+        }
+
+        /* 5c. Greedy extraction fallbacks (out_val[3], read_greedy_tok) + non-greedy full-logits preserved */
+        {
+            tp_1327_mock_ctx_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.arena           = &arena;
+            mc.return_out_val3 = true;
+            mc.expected_tok    = 4242;
+            int32_t got_tok = -1;
+            bool    used_inl = false;
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.ctx                    = &mc;
+            tr.embed_init             = tp_1327_mock_embed;
+            tr.submit_cmd             = tp_1327_mock_submit;
+            tr.use_dense_batched      = true;
+            tr.disable_l39_skip       = true;
+            tr.logits_out_va          = 0x12340000ULL;
+            tr.out_tokens_va          = 0x9ABC0000ULL;
+            tr.vocab_size             = Q4_VOCAB_SIZE;
+            tr.out_greedy_tok         = &got_tok;
+            tr.out_used_greedy_inline = &used_inl;
+            tr.read_greedy_tok        = tp_1327_mock_read_greedy;
+            int rc1 = q4_two_pass_execute_via_cmds(&arena, &tr, 64u, 2u, 64u, NULL, NULL, NULL);
+            bool ok_ov3 = (rc1 == 0 && !used_inl && got_tok == 4242 && mc.read_greedy_calls == 0u);
+
+            mc.return_out_val3 = false;
+            mc.expected_tok    = 7777;
+            got_tok = -1; used_inl = false;
+            int rc2 = q4_two_pass_execute_via_cmds(&arena, &tr, 64u, 2u, 64u, NULL, NULL, NULL);
+            bool ok_rd = (rc2 == 0 && !used_inl && got_tok == 7777 && mc.read_greedy_calls == 1u);
+
+            /* Non-greedy full logits path (out_logits != NULL) preserves non-zero logits_out_vaddr & no GREEDY flag */
+            float dummy_logits[4] = {0};
+            mc.epi_greedy_flag_cnt = 0u;
+            mc.epi_compute_logits_cnt = 0u;
+            tr.out_greedy_tok         = NULL;
+            tr.out_used_greedy_inline = NULL;
+            tr.read_logits            = tp_1327_mock_read_logits;
+            int rc3 = q4_two_pass_execute_via_cmds(&arena, &tr, 64u, 2u, 64u, dummy_logits, NULL, NULL);
+            bool ok_full = (rc3 == 0 && mc.epi_compute_logits_cnt == 1u && mc.epi_greedy_flag_cnt == 0u &&
+                            mc.last_epi_logits_va == 0x12340000ULL && mc.read_logits_calls == 1u);
+
+            CHECK(ok_ov3 && ok_rd && ok_full,
+                  "#1327 OP=18 greedy fallbacks (out_val[3] + read_greedy_tok) & non-greedy full-logits path intact");
+        }
+    }
+    q4_two_pass_arena_free_host(&arena);
+
+    /* 6. E2E q4_generate CPU-ref bit-exact parity: Two-Pass greedy inline vs Chunked greedy */
+    {
+        q4_engine_config_t cfg_tp, cfg_ck;
+        q4_engine_config_default(&cfg_tp);
+        cfg_tp.cpu_ref_mode = true;
+        cfg_tp.prefill_mode = Q4_PREFILL_TWO_PASS;
+        cfg_tp.k_super      = 512u;
+        q4_engine_config_default(&cfg_ck);
+        cfg_ck.cpu_ref_mode = true;
+        cfg_ck.prefill_mode = Q4_PREFILL_CHUNKED;
+
+        q4_engine_t *eng_tp = q4_engine_open(&cfg_tp);
+        q4_engine_t *eng_ck = q4_engine_open(&cfg_ck);
+        CHECK(eng_tp != NULL && eng_ck != NULL, "#1327 open cpu-ref two-pass & chunked engines");
+        if (eng_tp && eng_ck) {
+            int32_t prompt[64];
+            for (uint32_t i = 0u; i < 64u; i++) prompt[i] = (int32_t)(32u + ((i * 37u + 13u) % 900u));
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode          = Q4_SPEC_OFF;
+            gp.max_tokens         = 16;
+            gp.ignore_eos         = true;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k       = 1;
+
+            int32_t out_tp[16] = {0}, out_ck[16] = {0};
+            uint32_t n_tp = 0u, n_ck = 0u;
+            q4_finish_reason_t fr_tp = q4_generate(eng_tp, prompt, 64u, &gp, NULL, NULL, out_tp, &n_tp, NULL);
+            q4_finish_reason_t fr_ck = q4_generate(eng_ck, prompt, 64u, &gp, NULL, NULL, out_ck, &n_ck, NULL);
+            CHECK(fr_tp == Q4_FINISH_LENGTH && fr_ck == Q4_FINISH_LENGTH &&
+                  n_tp == 16u && n_ck == 16u &&
+                  memcmp(out_tp, out_ck, sizeof(out_tp)) == 0,
+                  "#1327 q4_generate Two-Pass greedy inline matches Chunked greedy 16/16 tokens bit-exact");
+        }
+        q4_engine_close(eng_tp);
+        q4_engine_close(eng_ck);
+    }
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -19795,6 +22355,14 @@ int main(void) {
     test_v130_977_cli_file_attach();
     test_phase_a_1047_suspend_resume();
     test_live_sm8850_1114_fixes();
+    test_v200_qwen4_host_wave();
+    test_v200_1239_1240_mtp_enospc_and_gpu_frac();
+    test_v200_1247_gpu_pass_b_v2();
+    test_v200_1288_g2_gdn_full_stok();
+    test_v200_1300_project700_q1_and_m3();
+    test_v200_1307_dflash2_tpos_sam_kv_auth();
+    test_v200_1316_future_snapdragon_and_vk_i8_selftest();
+    test_v200_1327_adaptive_gpu_pb_and_greedy_lm_head();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

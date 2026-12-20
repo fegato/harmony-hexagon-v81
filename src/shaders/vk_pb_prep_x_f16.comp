@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Harmony Contributors
 //
-// Pass B Stage-0 (#944 Fused): vk_pb_prep_x_f16.comp
+// Pass B Stage-0 (#944/#1247 v2-FP16): vk_pb_prep_x_f16.comp
 //   grid = {(m_pad_max + 7) >> 3, n_xslots, 1}, local = {512, 1, 1} (8xWave64 = T=8 tokens/WG)
 // Reads zero-copy arena x_moe[tok, 2048] FP32 via coalesced vec4 loads -> optional in_signs
-// -> zero-LDS register+Wave64 FWHT(512) -> Wave64 amax + sum -> x_meta + fused LDS transpose
-// directly into HPM X^T[x_slot, 2048, 64] FP16 via coalesced f16vec4 stores (0 xpose dispatch!).
+// -> zero-LDS register+Wave64 FWHT(512) -> Wave64 amax + sum -> x_meta + fused 9.0 KiB LDS
+// transpose directly into packed HPM X^T[x_slot, 2048, strip_m] FP16 (2 WGs/SP = 16 waves!).
 
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -20,8 +20,8 @@ layout(set = 0, binding = 0, std430) writeonly buffer HpmF16v4Buf {
     f16vec4 v[];
 } hpm_f16v4;
 
-/* 18.0 KiB bank-conflict-free transpose buffer (1024 rows x 8 cols, stride 9; 2 WGs/SP = 100% wave cap) */
-shared float16_t s_xt[1024][9];
+/* 9.0 KiB bank-conflict-free transpose buffer (512 rows x 8 cols, stride 9; 2 WGs/SP = 16 waves!) */
+shared float16_t s_xt[512][9];
 
 float vec4_max_abs(vec4 v) {
     vec4 a = abs(v);
@@ -38,17 +38,22 @@ void main() {
     QvkPbXSlotDescBuf descs = QvkPbXSlotDescBuf(pc.meta_bda);
     QvkPbXSlotDesc    d     = descs.v[xs];
 
+    const uint strip_m   = pb_unpack_strip_m(d.rot_in);
+    if (col0 >= strip_m) return;
+    const uint rot_in    = pb_unpack_rot_in(d.rot_in);
+    const uint stride_v4 = strip_m >> 2u;
+
     const uint xt_base_v4 = (d.x_base_f16 >> 2u) + (col0 >> 2u);
     const uint c4  = tid & 1u;
     const uint tr  = tid >> 1u; /* 0..255 */
     const uint c_s = c4 * 4u;
 
-    /* Workgroup-uniform fast path: all 8 tokens are padding columns (col0 >= m_cnt) */
+    /* Workgroup-uniform fast path: all 8 tokens are padding columns (m_cnt <= col0 < strip_m) */
     if (col0 >= d.m_cnt) {
         const f16vec4 zv = f16vec4(float16_t(0.0));
         for (uint k = 0u; k < 8u; k++) {
             const uint row = k * 256u + tr;
-            hpm_f16v4.v[xt_base_v4 + row * 16u + c4] = zv;
+            hpm_f16v4.v[xt_base_v4 + row * stride_v4 + c4] = zv;
         }
         if (tid < 8u) {
             QvkPbVec2Wo xm = QvkPbVec2Wo(pc.aux0_bda);
@@ -89,10 +94,10 @@ void main() {
             d0 = pb_apply_sign4(d0, sd); d1 = pb_apply_sign4(d1, sd >> 4u);
         }
 
-        pb_fwht_reg8(a0, a1, d.rot_in, lane);
-        pb_fwht_reg8(b0, b1, d.rot_in, lane);
-        pb_fwht_reg8(c0, c1, d.rot_in, lane);
-        pb_fwht_reg8(d0, d1, d.rot_in, lane);
+        pb_fwht_reg8(a0, a1, rot_in, lane);
+        pb_fwht_reg8(b0, b1, rot_in, lane);
+        pb_fwht_reg8(c0, c1, rot_in, lane);
+        pb_fwht_reg8(d0, d1, rot_in, lane);
 
         float mx = max(max(max(vec4_max_abs(a0), vec4_max_abs(a1)),
                            max(vec4_max_abs(b0), vec4_max_abs(b1))),
@@ -122,38 +127,56 @@ void main() {
 
     const uint r0 = lane * 8u;
 
-    /* Chunk 0: rows 0..1023 -> LDS transpose -> coalesced f16vec4 write directly to X^T */
+    /* Chunk 0: rows 0..511 */
     s_xt[r0 + 0u][sg] = q0a.x; s_xt[r0 + 1u][sg] = q0a.y; s_xt[r0 + 2u][sg] = q0a.z; s_xt[r0 + 3u][sg] = q0a.w;
     s_xt[r0 + 4u][sg] = q0b.x; s_xt[r0 + 5u][sg] = q0b.y; s_xt[r0 + 6u][sg] = q0b.z; s_xt[r0 + 7u][sg] = q0b.w;
-    s_xt[512u + r0 + 0u][sg] = q1a.x; s_xt[512u + r0 + 1u][sg] = q1a.y;
-    s_xt[512u + r0 + 2u][sg] = q1a.z; s_xt[512u + r0 + 3u][sg] = q1a.w;
-    s_xt[512u + r0 + 4u][sg] = q1b.x; s_xt[512u + r0 + 5u][sg] = q1b.y;
-    s_xt[512u + r0 + 6u][sg] = q1b.z; s_xt[512u + r0 + 7u][sg] = q1b.w;
     memoryBarrierShared();
     barrier();
-
-    for (uint k = 0u; k < 4u; k++) {
+    for (uint k = 0u; k < 2u; k++) {
         const uint row = k * 256u + tr;
-        hpm_f16v4.v[xt_base_v4 + row * 16u + c4] = f16vec4(
+        hpm_f16v4.v[xt_base_v4 + row * stride_v4 + c4] = f16vec4(
             s_xt[row][c_s + 0u], s_xt[row][c_s + 1u],
             s_xt[row][c_s + 2u], s_xt[row][c_s + 3u]);
     }
     memoryBarrierShared();
     barrier();
 
-    /* Chunk 1: rows 1024..2047 -> LDS transpose -> coalesced f16vec4 write directly to X^T */
-    s_xt[r0 + 0u][sg] = q2a.x; s_xt[r0 + 1u][sg] = q2a.y; s_xt[r0 + 2u][sg] = q2a.z; s_xt[r0 + 3u][sg] = q2a.w;
-    s_xt[r0 + 4u][sg] = q2b.x; s_xt[r0 + 5u][sg] = q2b.y; s_xt[r0 + 6u][sg] = q2b.z; s_xt[r0 + 7u][sg] = q2b.w;
-    s_xt[512u + r0 + 0u][sg] = q3a.x; s_xt[512u + r0 + 1u][sg] = q3a.y;
-    s_xt[512u + r0 + 2u][sg] = q3a.z; s_xt[512u + r0 + 3u][sg] = q3a.w;
-    s_xt[512u + r0 + 4u][sg] = q3b.x; s_xt[512u + r0 + 5u][sg] = q3b.y;
-    s_xt[512u + r0 + 6u][sg] = q3b.z; s_xt[512u + r0 + 7u][sg] = q3b.w;
+    /* Chunk 1: rows 512..1023 */
+    s_xt[r0 + 0u][sg] = q1a.x; s_xt[r0 + 1u][sg] = q1a.y; s_xt[r0 + 2u][sg] = q1a.z; s_xt[r0 + 3u][sg] = q1a.w;
+    s_xt[r0 + 4u][sg] = q1b.x; s_xt[r0 + 5u][sg] = q1b.y; s_xt[r0 + 6u][sg] = q1b.z; s_xt[r0 + 7u][sg] = q1b.w;
+    memoryBarrierShared();
+    barrier();
+    for (uint k = 0u; k < 2u; k++) {
+        const uint row = k * 256u + tr;
+        hpm_f16v4.v[xt_base_v4 + (512u + row) * stride_v4 + c4] = f16vec4(
+            s_xt[row][c_s + 0u], s_xt[row][c_s + 1u],
+            s_xt[row][c_s + 2u], s_xt[row][c_s + 3u]);
+    }
     memoryBarrierShared();
     barrier();
 
-    for (uint k = 0u; k < 4u; k++) {
+    /* Chunk 2: rows 1024..1535 */
+    s_xt[r0 + 0u][sg] = q2a.x; s_xt[r0 + 1u][sg] = q2a.y; s_xt[r0 + 2u][sg] = q2a.z; s_xt[r0 + 3u][sg] = q2a.w;
+    s_xt[r0 + 4u][sg] = q2b.x; s_xt[r0 + 5u][sg] = q2b.y; s_xt[r0 + 6u][sg] = q2b.z; s_xt[r0 + 7u][sg] = q2b.w;
+    memoryBarrierShared();
+    barrier();
+    for (uint k = 0u; k < 2u; k++) {
         const uint row = k * 256u + tr;
-        hpm_f16v4.v[xt_base_v4 + (1024u + row) * 16u + c4] = f16vec4(
+        hpm_f16v4.v[xt_base_v4 + (1024u + row) * stride_v4 + c4] = f16vec4(
+            s_xt[row][c_s + 0u], s_xt[row][c_s + 1u],
+            s_xt[row][c_s + 2u], s_xt[row][c_s + 3u]);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* Chunk 3: rows 1536..2047 */
+    s_xt[r0 + 0u][sg] = q3a.x; s_xt[r0 + 1u][sg] = q3a.y; s_xt[r0 + 2u][sg] = q3a.z; s_xt[r0 + 3u][sg] = q3a.w;
+    s_xt[r0 + 4u][sg] = q3b.x; s_xt[r0 + 5u][sg] = q3b.y; s_xt[r0 + 6u][sg] = q3b.z; s_xt[r0 + 7u][sg] = q3b.w;
+    memoryBarrierShared();
+    barrier();
+    for (uint k = 0u; k < 2u; k++) {
+        const uint row = k * 256u + tr;
+        hpm_f16v4.v[xt_base_v4 + (1536u + row) * stride_v4 + c4] = f16vec4(
             s_xt[row][c_s + 0u], s_xt[row][c_s + 1u],
             s_xt[row][c_s + 2u], s_xt[row][c_s + 3u]);
     }

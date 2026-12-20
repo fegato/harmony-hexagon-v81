@@ -374,11 +374,49 @@ int main(void) {
         unsigned long long cyc_t2_k4 = c1 - c0;
 
         if (m_k1 != 0 || m_k2 != 0 || m_k4 != 0) fails++;
-        printf("[RAW A4 t4 kt=%lu] k1=%.2f pcyc/128w (mism=%ld) | k2=%.2f pcyc/128w-tok (mism=%ld) | k4=%.2f pcyc/128w-tok (mism=%ld) | ref t2 k1=%.2f k4=%.2f\n",
+        /* Wave 3C-2 (D1b): 1x-weight-read Lockstep 8-token t4 GEMV parity (kt=32, kt=1, kt=0) + pcycle A/B! */
+        static int8_t  g_xq8[8 * 512]    __attribute__((aligned(128)));
+        static int32_t raw_ref8[8 * 512] __attribute__((aligned(128)));
+        static int32_t raw_got8[8 * 512] __attribute__((aligned(128)));
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            for (uint32_t i = 0u; i < 512u; ++i) {
+                g_xq8[t * 512u + i] = (int8_t)((int32_t)((xs32(&sd) % 255u)) - 127);
+            }
+        }
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t4_tile32_k4_v81(t4_tiles, g_xq8,            512u, raw_ref8,            kt);
+        q4_hvx_fitq_t4_tile32_k4_v81(t4_tiles, g_xq8 + 4u * 512u, 512u, raw_ref8 + 4u * 512u, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t4_2xk4 = c1 - c0;
+        memset(raw_got8, 0x5A, sizeof(raw_got8));
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t4_tile32_k8_v81(t4_tiles, g_xq8, 512u, raw_got8, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t4_k8 = c1 - c0;
+        int32_t m_k8 = 0;
+        for (uint32_t i = 0u; i < 8u * 512u; ++i) {
+            int32_t d = raw_got8[i] - raw_ref8[i]; if (d < 0) d = -d;
+            if (d > m_k8) m_k8 = d;
+        }
+        /* Edge cases: kt=1 and kt=0 */
+        q4_hvx_fitq_t4_tile32_k4_v81(t4_tiles, g_xq8,            512u, raw_ref8,            1u);
+        q4_hvx_fitq_t4_tile32_k4_v81(t4_tiles, g_xq8 + 4u * 512u, 512u, raw_ref8 + 4u * 512u, 1u);
+        memset(raw_got8, 0x5A, sizeof(raw_got8));
+        q4_hvx_fitq_t4_tile32_k8_v81(t4_tiles, g_xq8, 512u, raw_got8, 1u);
+        for (uint32_t i = 0u; i < 8u * 512u; ++i) {
+            int32_t d = raw_got8[i] - raw_ref8[i]; if (d < 0) d = -d;
+            if (d > m_k8) m_k8 = d;
+        }
+        memset(raw_got8, 0x5A, sizeof(raw_got8));
+        q4_hvx_fitq_t4_tile32_k8_v81(t4_tiles, g_xq8, 512u, raw_got8, 0u);
+        for (uint32_t i = 0u; i < 8u * 512u; ++i) if (raw_got8[i] != 0) m_k8++;
+        if (m_k8 != 0) fails++;
+        printf("[RAW A4 t4 kt=%lu] k1=%.2f pcyc/128w (mism=%ld) | k2=%.2f (mism=%ld) | k4=%.2f (mism=%ld) | k8=%.2f (2xk4/k8=%.2fx, mism=%ld) | ref t2 k1=%.2f k4=%.2f\n",
                (unsigned long)kt,
                (double)cyc_t4_k1 / n128, (long)m_k1,
                (double)cyc_t4_k2 / (2.0 * n128), (long)m_k2,
                (double)cyc_t4_k4 / (4.0 * n128), (long)m_k4,
+               (double)cyc_t4_k8 / (8.0 * n128), (double)cyc_t4_2xk4 / (double)(cyc_t4_k8 ? cyc_t4_k8 : 1), (long)m_k8,
                (double)cyc_t2_k1 / n128, (double)cyc_t2_k4 / (4.0 * n128));
 
         /* Wave-7 (Arm 24a): Bit-exact (max_abs_i32 == 0) t2p5 & t3 across k1, k2, k4 + kt=1 & kt=0 edges! */

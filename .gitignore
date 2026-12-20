@@ -1,4 +1,5 @@
 # Model weights, packed containers, calibration arrays & golden tensors
+*.q4*
 *.q4rm
 *.q4e
 *.q4d
@@ -10,6 +11,7 @@
 *.q4pc
 *.gguf
 *.safetensors
+*.onnx
 *.pt
 *.pth
 *.npz
@@ -22,12 +24,18 @@
 # Build outputs & compiled binaries
 build/
 dsp/build/
+dsp_img/build/
 src/build/
+src_img/build/
+src_ocr/build/
 probe/build/
 bench_scaling/build/
 bench_scaling/tmp/
 bench_scaling/bench_harmony_scaling
 tools/q4_recv_arm64
+q4-npu
+q4-img
+q4-ocr
 *.so
 *.o
 *.a
@@ -39,6 +47,9 @@ tools/q4_recv_arm64
 *.pdb
 *.lib
 *.asm
+*.apk
+*.aab
+*.jks
 
 # Scratch, logs & staged snapshots
 models/raw/

@@ -107,6 +107,12 @@ typedef enum q4_op_e {
     Q4_OP_TWO_PASS_DENSE_PRE  = 25, /* Pre-causal weight-stationary dense (mHC_attn + GDN/QSA proj) */
     Q4_OP_TWO_PASS_DENSE_POST = 26, /* Post-causal weight-stationary dense (o_proj + mHC_mlp + router + shared) */
 
+    /* BS-S1 v2 DSP-local uDMA Q4PC multi-slot checkpoint save/restore (#1226/#1227):
+     * arg[0]=Q4_PC_SLOT_SAVE(0)/RESTORE(1), arg[1]=slot_id(0..1), arg[2]=slot_cap_bytes,
+     * aux_vaddr=4096B-aligned slot DSP VA (32b T1 or 40b dma40 EXT_VA40);
+     * returns cpl->out_val[0]=total_b. */
+    Q4_OP_Q4PC_SLOT_OP        = 29,
+
     /* Diagnostics, verification & A/B benchmarking */
     Q4_OP_DEBUG_DUMP_TENSOR = 30, /* Copy named intermediate tensor buffer to host dump buf */
     Q4_OP_BENCH_KERNEL      = 31, /* Isolated kernel pcycle microbench (C ref vs HVX/HMX .S) */
@@ -115,6 +121,9 @@ typedef enum q4_op_e {
 
     Q4_OP_SHUTDOWN          = 255 /* Cleanly unlock HMX/VTCM, exit persistent loop */
 } q4_op_t;
+
+/* Self-macro so #ifndef Q4_OP_Q4PC_SLOT_OP guards in host/DSP headers evaluate false cleanly */
+#define Q4_OP_Q4PC_SLOT_OP Q4_OP_Q4PC_SLOT_OP
 
 /* Completion status codes (stored in int32_t status) */
 typedef enum q4_status_e {
@@ -228,6 +237,9 @@ typedef enum q4_region_kind_e {
 #define Q4_STEP_FLAG_TAPS_DSP_LOCAL    (1u << 22)/* Wave-15A-2: Keep df_taps hot in DSP L2 (0 clean in verify, 0 inval in context) */
 #define Q4_STEP_FLAG_TREE_VERIFY       (1u << 23)/* Wave-14C-2: K<=8 DFS spine-tree verify (arg[5..6]) & winning-path commit (arg[0]) */
 #define Q4_STEP_FLAG_DENSE_BATCHED     (1u << 24)/* Wave-13C: PASS_A consumes pre-projected dense_io (causal Phase A2 only) */
+/* Reserved internal Q4_STEP_FLAG bits (do NOT collide):
+ *   bit 27: Q4_STEP_FLAG_PREFETCH_D05 (src/q4_runtime.h)
+ *   bit 30: Q4_STEP_FLAG_GDN_HMX_PP   (dsp/q4_dsp_internal.h, default-ON GDN C=64 PP HMX) */
 
 /* Q4_OP_VISION_VIT_ENCODE arg[3] flags (cmd.flags still carries Q4_STEP_FLAG_USE_HMX / REF_C) */
 #define Q4_VIS_ENC_FLAG_STILL          0u        /* embd_in_vaddr holds [N, 768] still-image patches */
@@ -399,6 +411,45 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_DSP_CAP_SPEC_COMMIT_DRAFT (1u << 8)  /* Wave-15A-2: Q4_OP_SPEC_COMMIT_AND_DRAFT (19) + Q4_RGN_IO_CTRL */
 #define Q4_DSP_CAP_TWO_PASS_DENSE    (1u << 9)  /* Wave-13C: Q4_OP_TWO_PASS_DENSE_PRE (25) / POST (26) */
 #define Q4_DSP_CAP_TREE_VERIFY_K8    (1u << 10) /* Wave-14C-2: Q4_STEP_FLAG_TREE_VERIFY + Q4_CPL_FLAG_DRAFT_TOP2 */
+/* bit 15 reserved by Q4_DSP_CAP_PREFETCH_D05 (src/q4_runtime.h) */
+#define Q4_DSP_CAP_Q4PC_SLOT         (1u << 16) /* v2.0 BS-S1: Q4_OP_Q4PC_SLOT_OP (29) uDMA multi-slot L0/L1 save/restore */
+#define Q4_DSP_CAP_M1_M3_HMX_VERIFY  (1u << 17) /* v2.0 M1+M2+M3: HMX lm_head + FITQ-t4 W8A8 + nt>=3 HMX MoE verify */
+
+/* =========================================================================
+ * BS-S1 v2 DSP-Local Q4PC Checkpoint Slot Header (128 B @ aux_vaddr + 0)
+ *
+ * Contiguous 128B-aligned payload sections starting at +128:
+ *   gdn_s | gdn_conv | ple_conv | qsa_k_idx_pending | df_kv_ring | df_ring_tags
+ * (0 B QSA KV copy: host invokes RESTORE only when append-only KV [0..seq_len-1]
+ *  is intact and unwrapped; otherwise falls back cleanly to Q4_OP_SYNC_STATE.)
+ * ========================================================================= */
+
+#define Q4_PC_SLOT_MAGIC             0x53503451u /* "Q4PS" LE */
+#define Q4_PC_SLOT_VER               1u
+#define Q4_PC_SLOT_SAVE              0u          /* cmd->arg[0]: snapshot active state -> aux_vaddr */
+#define Q4_PC_SLOT_RESTORE           1u          /* cmd->arg[0]: verify header & uDMA-restore -> state */
+#define Q4_PC_SLOT_FLAG_GDN_F16      (1u << 0)   /* gdn_s stored as FP16 (else FP32) */
+#define Q4_PC_SLOT_FLAG_HAS_DF       (1u << 1)   /* df_kv_ring + df_ring_tags sections present */
+
+typedef struct q4_pc_slot_hdr_s {
+    uint32_t magic;            /* @0   Q4_PC_SLOT_MAGIC ("Q4PS" = 0x53503451u) */
+    uint32_t ver;              /* @4   Q4_PC_SLOT_VER (1) */
+    uint32_t seq_len;          /* @8   Committed trunk sequence length */
+    uint32_t mtp_seq_len;      /* @12  Committed MTP KV length */
+    uint32_t df_ctx_len;       /* @16  Committed DFlash2 context length */
+    uint32_t df_epoch;         /* @20  DFlash2 ring tag epoch */
+    uint32_t gdn_s_b;          /* @24  GDN recurrent state S byte length */
+    uint32_t gdn_conv_b;       /* @28  GDN causal conv history byte length */
+    uint32_t ple_conv_b;       /* @32  Layer-1 Engram PLE conv history byte length */
+    uint32_t qsa_pend_b;       /* @36  QSA pending R=4 block indexer accum byte length */
+    uint32_t df_kv_b;          /* @40  DFlash2 sliding-window KV ring byte length */
+    uint32_t df_tags_b;        /* @44  DFlash2 ring position/epoch tags byte length */
+    uint32_t total_b;          /* @48  Total slot bytes (128 + sum of 128B-aligned sections) */
+    uint32_t flags;            /* @52  Q4_PC_SLOT_FLAG_* (b0=gdn_f16, b1=has_df) */
+    uint32_t rsv[18];          /* @56..127 Zero-padded to 128 B */
+} q4_pc_slot_hdr_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_pc_slot_hdr_t) == 128, "q4_pc_slot_hdr_t must be 128 bytes");
 
 /* =========================================================================
  * Wave-15A-2 / 14C-2: 128 KiB Fast-Sync Control + Decode I/O Slab (Q4_RGN_IO_CTRL)

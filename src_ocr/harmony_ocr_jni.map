@@ -1,0 +1,11 @@
+{
+  global:
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInit;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizePageRgba;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeDestroy;
+    JNI_OnLoad;
+    JNI_OnUnload;
+  local:
+    *;
+};

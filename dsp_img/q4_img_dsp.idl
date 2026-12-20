@@ -92,4 +92,11 @@ interface q4_img_dsp : remote_handle64 {
         rout int32         status,
         rout uint64        pcycles
     );
+
+    /* Fused Contiguous MoE Super-Chunk (Ming BailingMoeV2 TE, q4_img_moe_chunk_params_t). */
+    AEEResult moe_chunk(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
 };

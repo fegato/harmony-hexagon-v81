@@ -14,7 +14,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+
+#if defined(__has_include)
+#  if __has_include(<linux/dma-buf.h>)
+#    include <linux/dma-buf.h>
+#    define Q4_IMG_HAVE_DMABUF_IOCTL 1
+#  endif
+#endif
 
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
 #include "remote.h"
@@ -208,6 +216,117 @@ int q4_img_fastrpc_alloc_buf(q4_img_fastrpc_t *rpc,
     return Q4_IMG_OK;
 }
 
+int q4_img_fastrpc_alloc_host_dmabuf(q4_img_fastrpc_t *rpc,
+                                     size_t bytes,
+                                     void **out_host_ptr,
+                                     int32_t *out_fd) {
+    if (out_host_ptr) *out_host_ptr = NULL;
+    if (out_fd)       *out_fd       = -1;
+    if (!out_host_ptr || bytes == 0u) return Q4_IMG_ERR_ARG;
+
+    const size_t aligned = (bytes + 4095u) & ~((size_t)4095u);
+#if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
+    if (rpc && rpc->handle_open && q4_img_fastrpc_dl_available()) {
+#ifdef RPCMEM_FLAG_CACHED
+        const uint32 rflags = RPCMEM_FLAG_CACHED;
+#else
+        const uint32 rflags = RPCMEM_DEFAULT_FLAGS;
+#endif
+        void *ptr = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, rflags, aligned);
+        if (!ptr) return Q4_IMG_ERR_OOM;
+        int fd = rpcmem_to_fd(ptr);
+        if (fd < 0) {
+            rpcmem_free(ptr);
+            return Q4_IMG_ERR_DSP;
+        }
+        *out_host_ptr = ptr;
+        if (out_fd) *out_fd = (int32_t)fd;
+        return Q4_IMG_OK;
+    }
+#else
+    (void)rpc;
+    (void)aligned;
+#endif
+    return Q4_IMG_ERR_DSP;
+}
+
+int q4_img_fastrpc_map_dmabuf(q4_img_fastrpc_t *rpc,
+                              void *host_ptr,
+                              int32_t fd,
+                              size_t bytes,
+                              bool prefer_va40,
+                              uint64_t *out_dsp_va,
+                              bool *out_is_va40) {
+    if (out_dsp_va)  *out_dsp_va  = 0ULL;
+    if (out_is_va40) *out_is_va40 = false;
+    if (!rpc || !host_ptr || fd < 0 || bytes == 0u) return Q4_IMG_ERR_ARG;
+
+    const size_t aligned = (bytes + 4095u) & ~((size_t)4095u);
+#if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
+    if (rpc->handle_open && q4_img_fastrpc_dl_available()) {
+        bool mapped = false;
+        bool used40 = false;
+        if (prefer_va40 && rpc->caps.dma40_supported) {
+            if (fastrpc_mmap(CDSP_DOMAIN_ID, (int)fd, host_ptr, 0, aligned,
+                             (enum fastrpc_map_flags)FASTRPC_MAP_FD_EXTENDED) == 0 ||
+                fastrpc_mmap(CDSP_DOMAIN_ID, (int)fd, host_ptr, 0, aligned,
+                             (enum fastrpc_map_flags)FASTRPC_MAP_FD_DELAYED_EXTENDED) == 0) {
+                mapped = true;
+                used40 = true;
+            }
+        }
+        if (!mapped) {
+            if (fastrpc_mmap(CDSP_DOMAIN_ID, (int)fd, host_ptr, 0, aligned, FASTRPC_MAP_FD) == 0) {
+                mapped = true;
+                used40 = false;
+            }
+        }
+        if (mapped) {
+            int32  mrc = -1;
+            uint64 dva = 0ULL, dpa = 0ULL;
+            if (q4_img_dsp_map_fd_va(rpc->handle, (int32)fd, &mrc, &dva, &dpa) == 0 &&
+                mrc == 0 && dva != 0ULL) {
+                if (out_dsp_va)  *out_dsp_va  = (uint64_t)dva;
+                if (out_is_va40) *out_is_va40 = used40;
+                return Q4_IMG_OK;
+            }
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, (int)fd, host_ptr, aligned);
+        }
+    }
+#else
+    (void)aligned;
+    (void)prefer_va40;
+#endif
+    return Q4_IMG_ERR_DSP;
+}
+
+void q4_img_fastrpc_free_host_dmabuf(q4_img_fastrpc_t *rpc,
+                                     void *host_ptr,
+                                     int32_t fd) {
+    (void)rpc;
+    (void)fd;
+    if (!host_ptr) return;
+#if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
+    if (fd >= 0 && q4_img_fastrpc_dl_available()) {
+        rpcmem_free(host_ptr);
+        return;
+    }
+#endif
+    free(host_ptr);
+}
+
+void q4_img_fastrpc_sync_dmabuf_write(int32_t fd) {
+#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+    if (fd >= 0) {
+        struct dma_buf_sync s;
+        s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+        (void)ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s);
+    }
+#else
+    (void)fd;
+#endif
+}
+
 void q4_img_fastrpc_free_buf(q4_img_fastrpc_t *rpc,
                              void *host_ptr,
                              int32_t fd,
@@ -378,6 +497,19 @@ int q4_img_fastrpc_s3_block(q4_img_fastrpc_t *rpc, const q4_img_s3_block_params_
     AEEResult r = q4_img_dsp_s3_block(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
     return dispatch_dsp_rc(r, st, pc, out_pcycles);
 }
+
+int q4_img_fastrpc_moe_chunk(q4_img_fastrpc_t *rpc, const q4_img_moe_chunk_params_t *p, uint64_t *out_pcycles) {
+    if (out_pcycles) *out_pcycles = 0ULL;
+#if defined(Q4_IMG_HAVE_DSP_MOE_CHUNK)
+    if (!rpc || !p || !rpc->handle_open) return Q4_IMG_ERR_DSP;
+    int32 st = -1; uint64 pc = 0ULL;
+    AEEResult r = q4_img_dsp_moe_chunk(rpc->handle, (const unsigned char *)p, (int)sizeof(*p), &st, &pc);
+    return dispatch_dsp_rc(r, st, pc, out_pcycles);
+#else
+    (void)rpc; (void)p;
+    return Q4_IMG_ERR_DSP;
+#endif
+}
 #else
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_gemm,         q4_img_gemm_params_t,         Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_attn,         q4_img_attn_params_t,         Q4_IMG_ERR_DSP)
@@ -387,4 +519,5 @@ DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_double_block, q4_img_double_block_params_
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_single_block, q4_img_single_block_params_t, Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_te_layer,     q4_img_te_layer_params_t,     Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_s3_block,     q4_img_s3_block_params_t,     Q4_IMG_ERR_DSP)
+DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_moe_chunk,    q4_img_moe_chunk_params_t,    Q4_IMG_ERR_DSP)
 #endif

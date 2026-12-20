@@ -31,15 +31,26 @@
 #endif
 #endif
 
+typedef struct flux2_mod_cache {
+    char     dit_path[512];
+    uint64_t dit_file_size;
+    uint32_t n_steps;
+    float    sigmas[64];
+    float   *buf;
+    size_t   n_floats;
+} flux2_mod_cache_t;
+
 struct q4_img_engine {
-    q4_img_file_t    *dit;
-    q4_img_file_t    *te;
-    q4_img_file_t    *vae;
-    q4_img_fastrpc_t *rpc;
-    q4_img_stream_t  *stream;
-    q4_img_dsp_caps_t caps;
-    _Atomic bool      cancel_flag;
-    char              last_err[256];
+    q4_img_file_t          *dit;
+    q4_img_file_t          *te;
+    q4_img_file_t          *vae;
+    q4_img_fastrpc_t       *rpc;
+    q4_img_stream_t        *stream;
+    q4_img_vae_ocl_cache_t *vae_ocl_cache;
+    flux2_mod_cache_t       f2_mod_cache;
+    q4_img_dsp_caps_t       caps;
+    _Atomic bool            cancel_flag;
+    char                    last_err[256];
 };
 
 static void eng_set_err(q4_img_engine_t *eng, const char *msg) {
@@ -150,6 +161,9 @@ int q4_img_engine_open(const q4_img_open_cfg_t *cfg,
 
     if (!cfg->force_cpu_ref) {
         eng->rpc = q4_img_fastrpc_open(cfg->dsp_lib_dir, &eng->caps);
+        if (eng->vae) {
+            eng->vae_ocl_cache = q4_img_vae_ocl_cache_create();
+        }
     } else {
         snprintf(eng->caps.backend_name, sizeof(eng->caps.backend_name), "cpu-ref");
     }
@@ -175,6 +189,11 @@ void q4_img_engine_cancel(q4_img_engine_t *eng) {
 void q4_img_engine_close(q4_img_engine_t *eng) {
     if (!eng) return;
     atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
+    /* Free persistent GPU VAE cache & tiny FLUX.2 modulation cache BEFORE closing files! */
+    free(eng->f2_mod_cache.buf);
+    memset(&eng->f2_mod_cache, 0, sizeof(eng->f2_mod_cache));
+    q4_img_vae_ocl_cache_destroy(eng->vae_ocl_cache);
+    eng->vae_ocl_cache = NULL;
     q4_img_stream_destroy(eng->stream);
     eng->stream = NULL;
     q4_img_fastrpc_close(eng->rpc);
@@ -282,6 +301,22 @@ static bool probe_sibling_tokenizer(const char *model_path, char *out_path, size
     return false;
 }
 
+static bool probe_sibling_flux2_tokenizer(const char *model_path, char *out_path, size_t cap) {
+    if (!model_path || !model_path[0] || !out_path || cap == 0u) return false;
+    const char *slash = strrchr(model_path, '/');
+    if (!slash) return false;
+    const size_t dlen = (size_t)(slash - model_path);
+    static const char *const k_names[2] = { "flux2_qwen3_tokenizer.json", "tokenizer.json" };
+    for (int i = 0; i < 2; i++) {
+        if (dlen + 2u + strlen(k_names[i]) < cap) {
+            snprintf(out_path, cap, "%.*s/%s", (int)dlen, model_path, k_names[i]);
+            FILE *fp = fopen(out_path, "rb");
+            if (fp) { fclose(fp); return true; }
+        }
+    }
+    return false;
+}
+
 static uint8_t f32_to_u8_px(float v) {
     if (!isfinite(v)) return 0u;
     float s = (v * 0.5f + 0.5f) * 255.0f;
@@ -316,6 +351,9 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
      * STAGE 1: BailingMoeV2 TE + 28L Bidirectional Connector
      * ===================================================================== */
     const uint64_t t_s1_0 = q4_img_now_ns();
+    q4_img_te_timing_t  te_tm  = {0};
+    q4_img_dit_timing_t dit_tm = {0};
+    q4_img_vae_timing_t vae_tm = {0};
     float   *scale_embeds = NULL;
     float   *cap_feats_2  = NULL;
     uint32_t n_scale      = 256u;
@@ -371,8 +409,8 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             return Q4_IMG_ERR_ARG;
         }
 
-        rc = q4_img_ming_te_encode(eng->te, eng->rpc, prompt_ids, n_ids,
-                                   &scale_embeds, &cap_feats_2, &total_pcycles);
+        rc = q4_img_ming_te_encode_ex(eng->te, eng->rpc, prompt_ids, n_ids,
+                                      &scale_embeds, &cap_feats_2, &total_pcycles, &te_tm);
         if (rc != Q4_IMG_OK) {
             eng_set_err(eng, "Stage 1 BailingMoeV2 TE forward failed");
             return rc;
@@ -452,6 +490,8 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
     q4_img_ming_dit_t *mdit = NULL;
     rc = q4_img_ming_dit_create(eng->dit, eng->rpc, &mdit);
     if (rc == Q4_IMG_OK) {
+        q4_img_ming_dit_set_cache_budget_mb(mdit, req->dit_cache_mb);
+        q4_img_ming_dit_set_fbcache_thresh(mdit, req->fbcache_thresh);
         rc = q4_img_ming_dit_prepare_caption(mdit, scale_embeds, n_scale, cap_feats_2, n_direct, &total_pcycles);
     }
     /* Free Stage 1 conditioning buffers right after 2L context_refiner caches them */
@@ -467,8 +507,8 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             cancelled = true;
             break;
         }
-        rc = q4_img_ming_dit_step_vpred(mdit, latents_chw, h_lat, w_lat,
-                                        sched.sigmas[step], v_pred_chw, &total_pcycles);
+        rc = q4_img_ming_dit_step_vpred_ex(mdit, latents_chw, h_lat, w_lat,
+                                           sched.sigmas[step], step, steps, v_pred_chw, &total_pcycles);
         if (rc != Q4_IMG_OK) break;
 
         if (step == 0u && req->dump_stage_dir && req->dump_stage_dir[0]) {
@@ -503,6 +543,7 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
 
     q4_img_stream_stats_t dit_st;
     q4_img_ming_dit_get_stream_stats(mdit, &dit_st);
+    q4_img_ming_dit_get_timing(mdit, &dit_tm);
     q4_img_ming_dit_destroy(mdit);
     free(v_pred_chw);
     free(x0_hat_chw);
@@ -551,6 +592,7 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
         return Q4_IMG_ERR_OOM;
     }
 
+    bool vae_used_gpu = false;
     if (eng->vae && eng->vae->hdr.arch_id == (uint32_t)Q4_IMG_ARCH_VAE_QWEN_WAN &&
         eng->vae->tensor_count >= 146u) {
         const size_t sp_out = (size_t)dec_h * (size_t)dec_w;
@@ -560,8 +602,16 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             eng_set_err(eng, "Stage 3 WanVAE RGBA allocation failed");
             return Q4_IMG_ERR_OOM;
         }
-        rc = q4_img_wan_vae_decode_rgba_f32(eng->vae, eng->rpc, latents_chw,
-                                            h_lat, w_lat, true, true, rgba_f32);
+        rc = Q4_IMG_ERR_DSP;
+        if (!req->disable_gpu_vae) {
+            rc = q4_img_wan_vae_decode_ocl_cached(eng->vae_ocl_cache, eng->vae, latents_chw,
+                                                  h_lat, w_lat, true, true, rgba_f32, &vae_tm);
+            if (rc == Q4_IMG_OK) vae_used_gpu = true;
+        }
+        if (rc != Q4_IMG_OK) {
+            rc = q4_img_wan_vae_decode_rgba_f32_ex(eng->vae, eng->rpc, latents_chw,
+                                                   h_lat, w_lat, true, true, rgba_f32, &vae_tm);
+        }
         free(latents_chw);
         latents_chw = NULL;
         if (rc == Q4_IMG_OK) {
@@ -617,9 +667,388 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
         out_stats->stream                 = dit_st;
         out_stats->used_dsp               = eng->caps.dsp_active;
         out_stats->cancelled              = false;
+        out_stats->te_io_ms               = te_tm.io_ms;
+        out_stats->te_compute_ms          = te_tm.compute_ms;
+        out_stats->dit_io_ms              = dit_tm.io_ms;
+        out_stats->dit_dsp_ms             = dit_tm.dsp_ms;
+        out_stats->dit_glue_ms            = dit_tm.glue_ms;
+        out_stats->dit_cached_blocks      = dit_tm.cached_blocks;
+        out_stats->fbcache_hits           = dit_tm.fbcache_hits;
+        out_stats->vae_im2col_ms          = vae_tm.im2col_ms;
+        out_stats->vae_gemm_ms            = vae_tm.gemm_ms;
+        out_stats->vae_other_ms           = vae_tm.other_ms;
+        out_stats->vae_used_gpu           = vae_used_gpu;
     }
     if (rc != Q4_IMG_OK) {
         eng_set_err(eng, "Stage 3 WanVAE decode or PNG write failed");
+    }
+    return rc;
+}
+
+/* Real end-to-end 3-stage Apache-2.0 FLUX.2-klein-4B neural execution:
+ *   Stage 1: Qwen3-4B 27L Causal TE (taps 9, 18, 27 -> [512, 7680], #1182 masked)
+ *   Stage 2: 25-block FLUX.2-klein-4B DiT (5 Double + 20 Single, 4-step empirical mu)
+ *   Stage 3: AutoencoderKLFlux2 / FLUX.2-small-decoder (Adreno OpenCL + Hexagon/CPU) */
+static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
+                                       const q4_img_gen_req_t *req,
+                                       uint32_t width,
+                                       uint32_t height,
+                                       uint32_t steps,
+                                       uint64_t t_total0,
+                                       q4_img_gen_stats_t *out_stats) {
+    const q4_img_header_t *dh = &eng->dit->hdr;
+    const uint32_t c_lat     = 128u;
+    const uint32_t w_lat     = (width  / 16u >= 1u) ? (width  / 16u) : 1u;
+    const uint32_t h_lat     = (height / 16u >= 1u) ? (height / 16u) : 1u;
+    const uint32_t n_img_tok = w_lat * h_lat;
+    const size_t   n_lat_el  = (size_t)c_lat * (size_t)n_img_tok;
+    uint64_t total_pcycles   = 0ULL;
+
+    q4_img_stream_release_all(eng->stream);
+
+    /* =====================================================================
+     * STAGE 1: Qwen3-4B 27L Text Encoder -> [512, 7680] FP32
+     * ===================================================================== */
+    const uint64_t t_s1_0 = q4_img_now_ns();
+    q4_img_te_timing_t  te_tm  = {0};
+    q4_img_dit_timing_t dit_tm = {0};
+    q4_img_vae_timing_t vae_tm = {0};
+    float   *prompt_embeds = NULL;
+    uint32_t n_txt         = Q4_IMG_QWEN3_MAX_SEQ_LEN;
+    int      rc            = Q4_IMG_OK;
+
+    if (req->load_stage_dir && req->load_stage_dir[0]) {
+        size_t pe_cnt = 0u;
+        if (read_f32_stage_bin(req->load_stage_dir, "prompt_embeds.bin", &prompt_embeds, &pe_cnt) == Q4_IMG_OK &&
+            pe_cnt > 0u && (pe_cnt % 7680u) == 0u) {
+            n_txt = (uint32_t)(pe_cnt / 7680u);
+        } else {
+            free(prompt_embeds); prompt_embeds = NULL;
+        }
+    }
+
+    if (!prompt_embeds) {
+        if (!q4_img_qwen3_te_file_valid(eng->te)) {
+            eng_set_err(eng, "FLUX.2-klein-4B requires valid --te qwen3_4b_te27_q8.q4img or --load-stage-bin");
+            return Q4_IMG_ERR_ARG;
+        }
+        int32_t  token_ids[Q4_IMG_QWEN3_MAX_SEQ_LEN];
+        uint32_t n_valid = 0u;
+        if (req->token_ids_csv && req->token_ids_csv[0]) {
+            n_valid = parse_token_ids_csv(req->token_ids_csv, token_ids, Q4_IMG_QWEN3_MAX_SEQ_LEN);
+            if (n_valid == 0u) {
+                eng_set_err(eng, "Stage 1 Qwen3 TE --token-ids produced 0 tokens");
+                return Q4_IMG_ERR_ARG;
+            }
+            for (uint32_t i = n_valid; i < Q4_IMG_QWEN3_MAX_SEQ_LEN; i++) {
+                token_ids[i] = Q4_IMG_QWEN3_PAD_TOKEN_ID;
+            }
+        } else {
+            const char *tok_path = (req->tokenizer_json_path && req->tokenizer_json_path[0])
+                                 ? req->tokenizer_json_path : NULL;
+            char probed_tok[640];
+            if (!tok_path && probe_sibling_flux2_tokenizer(eng->te->path, probed_tok, sizeof(probed_tok))) {
+                tok_path = probed_tok;
+            }
+            if (!tok_path && probe_sibling_flux2_tokenizer(eng->dit->path, probed_tok, sizeof(probed_tok))) {
+                tok_path = probed_tok;
+            }
+            const char *pstr = (req->prompt && req->prompt[0]) ? req->prompt : "A sunlit stone courtyard";
+            rc = q4_img_qwen3_bpe_encode_padded(tok_path, pstr, token_ids, &n_valid);
+            if (rc != Q4_IMG_OK || n_valid == 0u) {
+                eng_set_err(eng, "Stage 1 Qwen3 TE prompt tokenization failed");
+                return (rc != Q4_IMG_OK) ? rc : Q4_IMG_ERR_ARG;
+            }
+        }
+        n_txt = Q4_IMG_QWEN3_MAX_SEQ_LEN;
+        rc = q4_img_qwen3_te_encode_ex(eng->te, eng->rpc, token_ids, n_txt, n_valid,
+                                       &prompt_embeds, &total_pcycles, &te_tm);
+        if (rc != Q4_IMG_OK) {
+            eng_set_err(eng, "Stage 1 Qwen3-4B 27L TE forward failed");
+            return rc;
+        }
+    }
+
+    if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+        (void)write_f32_stage_bin(req->dump_stage_dir, "prompt_embeds.bin",
+                                  prompt_embeds, (size_t)n_txt * 7680u);
+    }
+    q4_img_fastrpc_release_scratch(eng->rpc);
+    purge_host_allocator();
+    const double stage1_ms = (double)(q4_img_now_ns() - t_s1_0) * 1e-6;
+
+    if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+        free(prompt_embeds);
+        if (out_stats) {
+            out_stats->stage1_te_ms = stage1_ms;
+            out_stats->total_ms     = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+            out_stats->cancelled    = true;
+        }
+        eng_set_err(eng, "cancelled after Stage 1 Qwen3-4B TE");
+        return Q4_IMG_ERR_CANCELLED;
+    }
+
+    /* =====================================================================
+     * STAGE 2: FLUX.2-klein-4B 25-Block DiT (4-Step Empirical Mu, FBCache OFF)
+     * ===================================================================== */
+    const uint64_t t_s2_0 = q4_img_now_ns();
+    q4_img_sched_cfg_t scfg;
+    q4_img_sched_cfg_for_arch(dh->arch_id, steps, n_img_tok, dh->flow_base_shift, dh->default_cfg, &scfg);
+    q4_img_sched_state_t sched;
+    rc = q4_img_sched_init(&sched, &scfg);
+    if (rc != Q4_IMG_OK) {
+        free(prompt_embeds);
+        eng_set_err(eng, "FLUX.2 FlowMatchEuler scheduler init failed");
+        return rc;
+    }
+
+    float   *latents_chw = (float   *)malloc(n_lat_el * sizeof(float));
+    float   *v_pred_chw  = (float   *)malloc(n_lat_el * sizeof(float));
+    float   *x0_hat_chw  = (float   *)malloc(n_lat_el * sizeof(float));
+    float   *x0_hwc      = req->progress_cb ? (float *)malloc(n_lat_el * sizeof(float)) : NULL;
+    uint8_t *prev_rgb    = req->progress_cb ? (uint8_t *)malloc((size_t)(w_lat * 2u) * (size_t)(h_lat * 2u) * 3u) : NULL;
+    if (!latents_chw || !v_pred_chw || !x0_hat_chw || (req->progress_cb && (!x0_hwc || !prev_rgb))) {
+        free(latents_chw); free(v_pred_chw); free(x0_hat_chw); free(x0_hwc); free(prev_rgb);
+        free(prompt_embeds);
+        eng_set_err(eng, "Stage 2 FLUX.2 DiT buffer allocation failed");
+        return Q4_IMG_ERR_OOM;
+    }
+
+    bool loaded_init_lat = false;
+    if (req->load_stage_dir && req->load_stage_dir[0]) {
+        float *li = NULL;
+        size_t li_cnt = 0u;
+        if (read_f32_stage_bin(req->load_stage_dir, "latents_init.bin", &li, &li_cnt) == Q4_IMG_OK) {
+            if (li_cnt == n_lat_el) {
+                memcpy(latents_chw, li, n_lat_el * sizeof(float));
+                loaded_init_lat = true;
+            }
+            free(li);
+        }
+    }
+    if (!loaded_init_lat) {
+        init_gaussian_latents(latents_chw, n_lat_el, (uint64_t)req->seed);
+    }
+
+    q4_img_flux2_dit_t *fdit = NULL;
+    rc = q4_img_flux2_dit_create(eng->dit, eng->rpc, &fdit);
+    if (rc == Q4_IMG_OK) {
+        q4_img_flux2_dit_set_cache_budget_mb(fdit, req->dit_cache_mb);
+        rc = q4_img_flux2_dit_prepare_caption(fdit, prompt_embeds, n_txt, &total_pcycles);
+    }
+    free(prompt_embeds);
+    prompt_embeds = NULL;
+
+    /* Precompute (or import cached 816 KiB) per-step modulations once across all steps! */
+    if (rc == Q4_IMG_OK && sched.cfg.num_steps > 0u && sched.cfg.num_steps <= 64u) {
+        bool hit = (eng->f2_mod_cache.buf != NULL &&
+                    eng->f2_mod_cache.dit_file_size == eng->dit->file_size &&
+                    eng->f2_mod_cache.n_steps == sched.cfg.num_steps &&
+                    strcmp(eng->f2_mod_cache.dit_path, eng->dit->path) == 0);
+        for (uint32_t s = 0u; hit && s < sched.cfg.num_steps; s++) {
+            if (fabsf(eng->f2_mod_cache.sigmas[s] - sched.sigmas[s]) > 1e-6f) hit = false;
+        }
+        if (hit) {
+            rc = q4_img_flux2_dit_import_pre_mods(fdit, sched.sigmas, sched.cfg.num_steps,
+                                                  eng->f2_mod_cache.buf, eng->f2_mod_cache.n_floats);
+        } else {
+            rc = q4_img_flux2_dit_precompute_mods(fdit, sched.sigmas, sched.cfg.num_steps);
+            if (rc == Q4_IMG_OK) {
+                float *exp_buf = NULL;
+                size_t exp_nf  = 0u;
+                if (q4_img_flux2_dit_export_pre_mods(fdit, &exp_buf, &exp_nf) == Q4_IMG_OK && exp_buf) {
+                    free(eng->f2_mod_cache.buf);
+                    snprintf(eng->f2_mod_cache.dit_path, sizeof(eng->f2_mod_cache.dit_path),
+                             "%s", eng->dit->path);
+                    eng->f2_mod_cache.dit_file_size = eng->dit->file_size;
+                    eng->f2_mod_cache.n_steps       = sched.cfg.num_steps;
+                    for (uint32_t s = 0u; s < sched.cfg.num_steps; s++) {
+                        eng->f2_mod_cache.sigmas[s] = sched.sigmas[s];
+                    }
+                    eng->f2_mod_cache.buf      = exp_buf;
+                    eng->f2_mod_cache.n_floats = exp_nf;
+                }
+            }
+        }
+    }
+
+    uint32_t steps_done   = 0u;
+    uint32_t prev_emitted = 0u;
+    bool     cancelled    = false;
+
+    for (uint32_t step = 0u; step < sched.cfg.num_steps && rc == Q4_IMG_OK; step++) {
+        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+            cancelled = true;
+            break;
+        }
+        rc = q4_img_flux2_dit_step_vpred(fdit, latents_chw, h_lat, w_lat,
+                                         sched.sigmas[step], v_pred_chw, &total_pcycles);
+        if (rc != Q4_IMG_OK) break;
+
+        if (step == 0u && req->dump_stage_dir && req->dump_stage_dir[0]) {
+            (void)write_f32_stage_bin(req->dump_stage_dir, "vpred_step0.bin", v_pred_chw, n_lat_el);
+        }
+
+        rc = q4_img_sched_step(&sched, step, latents_chw, v_pred_chw, NULL, n_lat_el, x0_hat_chw);
+        if (rc != Q4_IMG_OK) break;
+        steps_done = step + 1u;
+
+        if (req->progress_cb) {
+            const size_t sp = (size_t)n_img_tok;
+            for (size_t pos = 0u; pos < sp; pos++) {
+                float *dst = x0_hwc + pos * c_lat;
+                for (uint32_t c = 0u; c < c_lat; c++) dst[c] = x0_hat_chw[(size_t)c * sp + pos];
+            }
+            uint32_t pw = 0u, ph = 0u;
+            const uint8_t *pptr = NULL;
+            if (q4_img_preview_x0_to_rgb(x0_hwc, w_lat, h_lat, c_lat,
+                                         eng->dit->preview_proj, eng->dit->preview_proj_floats,
+                                         prev_rgb, &pw, &ph) == Q4_IMG_OK) {
+                pptr = prev_rgb;
+                prev_emitted++;
+            }
+            if (!req->progress_cb(steps_done, sched.cfg.num_steps, pptr, pw, ph, req->progress_user)) {
+                atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
+                cancelled = true;
+                break;
+            }
+        }
+    }
+
+    q4_img_stream_stats_t dit_st;
+    q4_img_flux2_dit_get_stream_stats(fdit, &dit_st);
+    q4_img_flux2_dit_get_timing(fdit, &dit_tm);
+    q4_img_flux2_dit_destroy(fdit);
+    free(v_pred_chw);
+    free(x0_hat_chw);
+    free(x0_hwc);
+    free(prev_rgb);
+    q4_img_fastrpc_release_scratch(eng->rpc);
+    purge_host_allocator();
+    const double stage2_ms = (double)(q4_img_now_ns() - t_s2_0) * 1e-6;
+
+    if (cancelled) {
+        free(latents_chw);
+        if (out_stats) {
+            out_stats->stage1_te_ms           = stage1_ms;
+            out_stats->stage2_dit_ms          = stage2_ms;
+            out_stats->total_ms               = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+            out_stats->steps_completed        = steps_done;
+            out_stats->preview_frames_emitted = prev_emitted;
+            out_stats->dsp_pcycles            = total_pcycles;
+            out_stats->stream                 = dit_st;
+            out_stats->used_dsp               = eng->caps.dsp_active;
+            out_stats->cancelled              = true;
+        }
+        eng_set_err(eng, "image generation cancelled");
+        return Q4_IMG_ERR_CANCELLED;
+    }
+    if (rc != Q4_IMG_OK) {
+        free(latents_chw);
+        eng_set_err(eng, "Stage 2 FLUX.2-klein-4B DiT denoising failed");
+        return rc;
+    }
+
+    if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+        (void)write_f32_stage_bin(req->dump_stage_dir, "latents_x0.bin", latents_chw, n_lat_el);
+    }
+
+    /* =====================================================================
+     * STAGE 3: AutoencoderKLFlux2 / FLUX.2-small-decoder -> PNG
+     * ===================================================================== */
+    const uint64_t t_s3_0 = q4_img_now_ns();
+    const uint32_t dec_w = w_lat * 16u;
+    const uint32_t dec_h = h_lat * 16u;
+    const size_t   sp_out = (size_t)dec_w * (size_t)dec_h;
+    uint8_t *final_rgb = (uint8_t *)malloc(sp_out * 3u);
+    if (!final_rgb) {
+        free(latents_chw);
+        eng_set_err(eng, "Stage 3 FLUX.2 VAE RGB allocation failed");
+        return Q4_IMG_ERR_OOM;
+    }
+
+    bool vae_used_gpu = false;
+    if (q4_img_flux2_vae_file_valid(eng->vae)) {
+        float *rgb_f32 = (float *)malloc(3u * sp_out * sizeof(float));
+        if (!rgb_f32) {
+            free(latents_chw); free(final_rgb);
+            eng_set_err(eng, "Stage 3 FLUX.2 VAE FP32 RGB allocation failed");
+            return Q4_IMG_ERR_OOM;
+        }
+        rc = Q4_IMG_ERR_DSP;
+        if (!req->disable_gpu_vae) {
+            rc = q4_img_flux2_vae_decode_ocl_cached(eng->vae_ocl_cache, eng->vae, latents_chw,
+                                                    h_lat, w_lat, true, true, rgb_f32, &vae_tm);
+            if (rc == Q4_IMG_OK) vae_used_gpu = true;
+        }
+        if (rc != Q4_IMG_OK) {
+            rc = q4_img_flux2_vae_decode_rgb_f32_ex(eng->vae, eng->rpc, latents_chw,
+                                                    h_lat, w_lat, true, true, rgb_f32, &vae_tm);
+        }
+        free(latents_chw);
+        latents_chw = NULL;
+        if (rc == Q4_IMG_OK) {
+            if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+                (void)write_f32_stage_bin(req->dump_stage_dir, "vae_rgb_f32.bin",
+                                          rgb_f32, 3u * sp_out);
+            }
+            for (size_t p = 0u; p < sp_out; p++) {
+                final_rgb[p * 3u + 0u] = f32_to_u8_px(rgb_f32[0u * sp_out + p]);
+                final_rgb[p * 3u + 1u] = f32_to_u8_px(rgb_f32[1u * sp_out + p]);
+                final_rgb[p * 3u + 2u] = f32_to_u8_px(rgb_f32[2u * sp_out + p]);
+            }
+        }
+        free(rgb_f32);
+    } else {
+        float *lat_hwc = (float *)malloc(n_lat_el * sizeof(float));
+        if (!lat_hwc) { free(latents_chw); free(final_rgb); return Q4_IMG_ERR_OOM; }
+        for (size_t pos = 0u; pos < (size_t)n_img_tok; pos++) {
+            float *dst = lat_hwc + pos * c_lat;
+            for (uint32_t c = 0u; c < c_lat; c++) dst[c] = latents_chw[(size_t)c * n_img_tok + pos];
+        }
+        free(latents_chw);
+        latents_chw = NULL;
+        rc = q4_img_vae_decode_image_ex(eng->vae, eng->rpc, lat_hwc,
+                                        w_lat, h_lat, c_lat, dec_w, dec_h, final_rgb);
+        free(lat_hwc);
+    }
+
+    if (rc == Q4_IMG_OK) {
+        const char *lbl = (req->model_label && req->model_label[0])
+                        ? req->model_label
+                        : (dh->quant_profile[0] ? dh->quant_profile : "FLUX.2-klein-4B");
+        rc = q4_img_write_png_rgb(req->out_png_path, final_rgb, dec_w, dec_h, lbl);
+    }
+    free(final_rgb);
+    q4_img_fastrpc_release_scratch(eng->rpc);
+    purge_host_allocator();
+    const double stage3_ms = (double)(q4_img_now_ns() - t_s3_0) * 1e-6;
+
+    if (out_stats) {
+        out_stats->stage1_te_ms           = stage1_ms;
+        out_stats->stage2_dit_ms          = stage2_ms;
+        out_stats->stage3_vae_ms          = stage3_ms;
+        out_stats->total_ms               = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+        out_stats->steps_completed        = steps_done;
+        out_stats->preview_frames_emitted = prev_emitted;
+        out_stats->dsp_pcycles            = total_pcycles;
+        out_stats->stream                 = dit_st;
+        out_stats->used_dsp               = eng->caps.dsp_active;
+        out_stats->cancelled              = false;
+        out_stats->te_io_ms               = te_tm.io_ms;
+        out_stats->te_compute_ms          = te_tm.compute_ms;
+        out_stats->dit_io_ms              = dit_tm.io_ms;
+        out_stats->dit_dsp_ms             = dit_tm.dsp_ms;
+        out_stats->dit_glue_ms            = dit_tm.glue_ms;
+        out_stats->dit_cached_blocks      = dit_tm.cached_blocks;
+        out_stats->fbcache_hits           = 0u;
+        out_stats->vae_im2col_ms          = vae_tm.im2col_ms;
+        out_stats->vae_gemm_ms            = vae_tm.gemm_ms;
+        out_stats->vae_other_ms           = vae_tm.other_ms;
+        out_stats->vae_used_gpu           = vae_used_gpu;
+    }
+    if (rc != Q4_IMG_OK) {
+        eng_set_err(eng, "Stage 3 FLUX.2 VAE decode or PNG write failed");
     }
     return rc;
 }
@@ -646,9 +1075,12 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     uint32_t steps = (req->steps > 0u) ? req->steps : (dh->default_steps ? dh->default_steps : 8u);
     if (steps > 64u) steps = 64u;
 
-    /* Real 3-stage Ming-Image-0.2-Design neural execution (ZERO stand-in!) */
+    /* Real 3-stage Ming-Image-0.2-Design & FLUX.2-klein-4B neural execution (ZERO stand-in!) */
     if (q4_img_ming_dit_file_valid(eng->dit)) {
         return run_ming_image_02_generate(eng, req, width, height, steps, t_total0, out_stats);
+    }
+    if (q4_img_flux2_dit_file_valid(eng->dit)) {
+        return run_flux2_klein_4b_generate(eng, req, width, height, steps, t_total0, out_stats);
     }
 
     const uint32_t c_lat = (dh->in_channels > 0u && dh->in_channels <= 256u) ? dh->in_channels : 16u;

@@ -52,7 +52,29 @@ typedef struct q4_tier2_gpu_ops {
                                     uint32_t n_experts,
                                     const uint16_t *csr_tok,
                                     const float *csr_w);
+    /* v2.0 C6 (#1225/#1227): Offset-sliced Pass B launch for 2x1024 Ping-Pong Pass A || GPU Pass B */
+    int      (*submit_pass_b_async_ex)(void *impl,
+                                       uint32_t s_tok,
+                                       uint32_t x_moe_tok_off,
+                                       size_t   ygpu_byte_off,
+                                       const q4_pass_b_gpu_expert_t *experts,
+                                       uint32_t n_experts,
+                                       const uint16_t *csr_tok,
+                                       const float *csr_w);
     int      (*wait_pass_b)(void *impl);
+    int      (*audit_pass_b_ex)(void *impl,
+                                uint32_t layer_id,
+                                uint32_t s_tok,
+                                uint32_t x_moe_tok_off,
+                                size_t   ygpu_byte_off,
+                                const float *x_moe_host,
+                                const float *ygpu_host,
+                                int32_t  ygpu_dmabuf_fd,
+                                void   (*sync_dmabuf_read)(int32_t fd),
+                                const q4_pass_b_gpu_expert_t *experts,
+                                uint32_t n_experts,
+                                const uint16_t *csr_tok,
+                                const float *csr_w);
     void     (*get_pass_b_prof)(const void *impl, q4_pass_b_gpu_prof_t *out);
     void     (*reset_pass_b_prof)(void *impl);
 } q4_tier2_gpu_ops_t;

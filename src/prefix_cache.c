@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1328,6 +1329,108 @@ static int cmp_cand_asc(const void *pa, const void *pb) {
     return 0;
 }
 
+uint32_t q4_prefix_cache_peek_best_len(q4_prefix_cache_t *pc,
+                                       const int32_t *tokens, uint32_t n_tokens,
+                                       uint32_t max_match_len) {
+    if (!pc || !tokens || n_tokens == 0u) return 0u;
+    if (q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) return 0u;
+    uint32_t cap_len = (max_match_len > 0u && max_match_len < n_tokens) ? max_match_len : n_tokens;
+
+    pthread_mutex_lock(&pc->mu);
+    if (pc->n_entries == 0u && pc->n_ram_entries == 0u) {
+        pthread_mutex_unlock(&pc->mu);
+        return 0u;
+    }
+    uint32_t max_cands = pc->n_entries + pc->n_ram_entries;
+    pc_cand_t *cands = (pc_cand_t *)malloc((size_t)max_cands * sizeof(pc_cand_t));
+    if (!cands) {
+        pthread_mutex_unlock(&pc->mu);
+        return 0u;
+    }
+    uint32_t nc = 0u;
+    for (uint32_t i = 0u; i < pc->n_entries; i++) {
+        if (pc->entries[i].n_tokens > 0u && pc->entries[i].n_tokens <= cap_len) {
+            cands[nc].idx      = i;
+            cands[nc].n_tokens = pc->entries[i].n_tokens;
+            cands[nc].is_ram   = 0u;
+            nc++;
+        }
+    }
+    for (uint32_t i = 0u; i < pc->n_ram_entries; i++) {
+        if (pc->ram[i].n_tokens > 0u && pc->ram[i].n_tokens <= cap_len &&
+            pc_ram_entry_matches_ctx(&pc->ram[i], pc)) {
+            cands[nc].idx      = i;
+            cands[nc].n_tokens = pc->ram[i].n_tokens;
+            cands[nc].is_ram   = 1u;
+            nc++;
+        }
+    }
+    if (nc > 1u) qsort(cands, nc, sizeof(pc_cand_t), cmp_cand_asc);
+
+    q4_sha256_ctx_t sh;
+    q4_sha256_init(&sh);
+    uint32_t hashed_toks = 0u;
+    uint8_t  cur_hash[32] = {0};
+    uint32_t best_len = 0u;
+
+    for (uint32_t c = 0u; c < nc; c++) {
+        uint32_t c_ntok = cands[c].n_tokens;
+        if (c_ntok > hashed_toks) {
+            q4_sha256_update(&sh, tokens + hashed_toks,
+                             (size_t)(c_ntok - hashed_toks) * sizeof(int32_t));
+            hashed_toks = c_ntok;
+            q4_sha256_final(&sh, cur_hash);
+        }
+        if (cands[c].is_ram) {
+            const pc_ram_entry_t *re = &pc->ram[cands[c].idx];
+            if (memcmp(cur_hash, re->prefix_sha256, 32u) == 0 &&
+                re->tokens != NULL &&
+                memcmp(re->tokens, tokens, (size_t)c_ntok * sizeof(int32_t)) == 0 &&
+                c_ntok > best_len) {
+                best_len = c_ntok;
+            }
+        } else {
+            const pc_index_entry_t *ie = &pc->entries[cands[c].idx];
+            if (memcmp(cur_hash, ie->prefix_sha256, 32u) == 0 &&
+                ie->n_tokens > best_len) {
+                best_len = ie->n_tokens;
+            }
+        }
+    }
+    free(cands);
+    pthread_mutex_unlock(&pc->mu);
+    return best_len;
+}
+
+bool q4_prefix_cache_note_live_hit(q4_prefix_cache_t *pc,
+                                   const int32_t *tokens, uint32_t matched_len) {
+    if (!pc || !tokens || matched_len == 0u) return false;
+    if (q4_prefix_tokens_have_visual_pad(tokens, matched_len)) return false;
+    uint8_t psha[32];
+    q4_sha256(tokens, (size_t)matched_len * sizeof(int32_t), psha);
+    bool touched = false;
+    pthread_mutex_lock(&pc->mu);
+    for (uint32_t i = 0u; i < pc->n_ram_entries; i++) {
+        pc_ram_entry_t *re = &pc->ram[i];
+        if (re->n_tokens == matched_len &&
+            pc_ram_entry_matches_ctx(re, pc) &&
+            memcmp(re->prefix_sha256, psha, 32u) == 0 &&
+            re->tokens != NULL &&
+            memcmp(re->tokens, tokens, (size_t)matched_len * sizeof(int32_t)) == 0) {
+            re->last_used_ns = q4_now_ns();
+            pc->stat_lookups++;
+            pc->stat_hits++;
+            pc->stat_ram_hits++;
+            if (re->anchor_kind == (uint8_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
+            else if (re->anchor_kind == (uint8_t)Q4_PC_ANCHOR_SYSTEM) pc->stat_system_hits++;
+            touched = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pc->mu);
+    return touched;
+}
+
 static uint8_t *alloc_and_read(int fd, uint64_t bytes) {
     if (bytes == 0) return NULL;
     uint8_t *buf = (uint8_t *)malloc((size_t)bytes);
@@ -1586,6 +1689,88 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         if (fd < 0) {
             pthread_mutex_unlock(&pc->mu);
             return 0;
+        }
+        /* v2.0 BS-S1: Zero-copy mmap(MAP_PRIVATE) + MADV_SEQUENTIAL visitor read for v1 .q4pc
+         * when not promoting into RAM LRU (eliminates ~80-150 MiB malloc + double copy!). */
+        if (visit_fn != NULL && pc->ram_max_slots == 0u) {
+            struct stat mst;
+            if (fstat(fd, &mst) == 0 && S_ISREG(mst.st_mode) &&
+                mst.st_size >= (off_t)sizeof(q4_pc_hdr_t)) {
+                size_t map_sz = (size_t)mst.st_size;
+                void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+                close(fd);
+                if (mapped != MAP_FAILED) {
+#ifdef MADV_SEQUENTIAL
+                    (void)madvise(mapped, map_sz, MADV_SEQUENTIAL);
+#endif
+                    const uint8_t *base = (const uint8_t *)mapped;
+                    memcpy(&h, base, sizeof(h));
+                    bool hdr_v2 = false;
+                    uint64_t tok_bytes = (uint64_t)h.n_tokens * sizeof(int32_t);
+                    uint64_t expect_sz = (uint64_t)sizeof(q4_pc_hdr_t) + tok_bytes
+                                       + h.kv_bytes + h.gdn_s_bytes + h.gdn_conv_bytes
+                                       + h.ple_conv_bytes + h.aux_bytes;
+                    bool hdr_ok = pc_hdr_magic_ok(&h, &hdr_v2) && !hdr_v2 &&
+                                  h.n_tokens == match_len &&
+                                  expect_sz == (uint64_t)map_sz &&
+                                  memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
+                                  memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
+                                  pc_hdr_matches_moe(&h, pc);
+                    if (hdr_ok) {
+                        const int32_t *mtoks = (const int32_t *)(base + sizeof(h));
+                        if (memcmp(mtoks, tokens, (size_t)tok_bytes) == 0) {
+                            q4_prefix_state_t view;
+                            memset(&view, 0, sizeof(view));
+                            view.kv_format       = h.kv_format;
+                            view.gdn_state_dtype = h.gdn_state_dtype;
+                            view.seq_len         = h.seq_len;
+                            view.mtp_seq_len     = h.mtp_seq_len;
+                            view.df_ctx_len      = h.df_ctx_len;
+                            view.df_epoch        = h.df_epoch;
+                            memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
+                            view.has_rng         = (h.has_rng != 0u);
+                            if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
+                            view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+                            view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+                            view.moe_norm_cal    = h.moe_norm_cal;
+                            uint64_t off = (uint64_t)sizeof(h) + tok_bytes;
+                            if (h.kv_bytes)       { view.kv_data       = (uint8_t *)(uintptr_t)(base + off); view.kv_bytes       = h.kv_bytes;       off += h.kv_bytes; }
+                            if (h.gdn_s_bytes)    { view.gdn_s_data    = (uint8_t *)(uintptr_t)(base + off); view.gdn_s_bytes    = h.gdn_s_bytes;    off += h.gdn_s_bytes; }
+                            if (h.gdn_conv_bytes) { view.gdn_conv_data = (uint8_t *)(uintptr_t)(base + off); view.gdn_conv_bytes = h.gdn_conv_bytes; off += h.gdn_conv_bytes; }
+                            if (h.ple_conv_bytes) { view.ple_conv_data = (uint8_t *)(uintptr_t)(base + off); view.ple_conv_bytes = h.ple_conv_bytes; off += h.ple_conv_bytes; }
+                            if (h.aux_bytes)      { view.aux_data      = (uint8_t *)(uintptr_t)(base + off); view.aux_bytes      = h.aux_bytes;      off += h.aux_bytes; }
+                            uint8_t got_dig[32];
+                            compute_payload_digest(mtoks, h.n_tokens, &view, got_dig);
+                            if (memcmp(got_dig, h.payload_sha256, 32) == 0) {
+                                int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
+                                (void)munmap(mapped, map_sz);
+                                if (vrc != 0) {
+                                    pthread_mutex_unlock(&pc->mu);
+                                    return 0;
+                                }
+                                pc->entries[match_idx].last_used_ns = pc_next_ts_locked(pc);
+                                pc->stat_hits++;
+                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
+                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
+                                pthread_mutex_unlock(&pc->mu);
+                                if (out_matched_len) *out_matched_len = h.n_tokens;
+                                if (out_anchor_kind) *out_anchor_kind = (uint8_t)h.anchor_kind;
+                                if (out_from_ram)    *out_from_ram    = false;
+                                return 1;
+                            }
+                        }
+                    }
+                    (void)munmap(mapped, map_sz);
+                    pthread_mutex_unlock(&pc->mu);
+                    return 0;
+                }
+                /* mmap failed -> reopen and fall through to portable read() path */
+                fd = open(match_path, O_RDONLY);
+                if (fd < 0) {
+                    pthread_mutex_unlock(&pc->mu);
+                    return 0;
+                }
+            }
         }
         bool hdr_v2 = false;
         bool hdr_ok = (read_all_fd(fd, &h, sizeof(h)) == 0) &&

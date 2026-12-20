@@ -107,7 +107,7 @@ static void print_usage(const char *prog) {
         "  --no-dmabuf-sync            Skip DMA_BUF_IOCTL_SYNC (SM8850 coherent A/B flag)\n"
         "  --gdn-hmx-pp / --no-gdn-hmx-pp Enable/disable Engine v1.1.0 2-Group Ping-Pong HMX GDN (env Q4_GDN_HMX_PP=0|1, def: on)\n"
         "  --gpu-pass-b / --no-gpu-pass-b Enable/disable Engine v1.2.0 Pass B NPU||Adreno CoopMat FP16 (env Q4_GPU_PASS_B=0|1, def: off)\n"
-        "  --gpu-pass-b-frac <0..60>   %% of Pass B routed pairs offloaded to Adreno CoopMat FP16 (env Q4_GPU_PASS_B_FRAC, def: 34)\n"
+        "  --gpu-pass-b-frac <0..85>   %% of Pass B routed pairs offloaded to Adreno CoopMat FP16 (env Q4_GPU_PASS_B_FRAC, def: 65 pingpong / 34 legacy)\n"
         "  --prefetch-d05 off|on|auto  Engine v1.3.0 Harmony D0.5 adaptive UFS 4.1 MoE prefetch (env Q4_PREFETCH_D05, def: off)\n"
         "  --bench-gdn-hmx-pp          Run live DSP kernel_id=12 GDN A/B microbench (K=64 & K=128, HVX bt32 vs HMX PP + cos)\n"
         "  --bench-kernel <id>         Run live DSP bench_kernel <id> (use_ref=1 vs 0; opt --bench-kernel-k <K> --bench-kernel-iters <N>)\n"

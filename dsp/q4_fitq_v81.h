@@ -126,6 +126,14 @@ void q4_hvx_fitq_t4_tile32_k4_v81(const uint32_t *tiles,
                                   int32_t *acc_out_4,
                                   uint32_t n_ktiles);
 
+/* Wave 3C-2 (D1b): 1x-weight-read Lockstep 8-token t4 GEMV (B=5..8 verify & DFlash2 draft).
+ * acc_out_8 stores 8 contiguous 512-int32 slices (128B aligned, 16,384 B). */
+void q4_hvx_fitq_t4_tile32_k8_v81(const uint32_t *tiles,
+                                  const int8_t *a_s8_8,
+                                  uint32_t a_stride,
+                                  int32_t *acc_out_8,
+                                  uint32_t n_ktiles);
+
 /* Deswizzle acc_swz[r * 32 + lane] -> contiguous y_out[lane * 16 + r] (512 rows):
  *   y_out[row] = ((float)(acc - bias_q) - bias_r) * scale_mul * fp16_nonftz(s_row_f16[row])
  * where (int64_t)sum_a * c256 == 256 * bias_q + round(256 * bias_r), avoiding

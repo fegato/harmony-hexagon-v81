@@ -1084,7 +1084,10 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             cpl->out_val[3] = (uint64_t)s->hmx_available;
             cpl->flags     |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT | Q4_DSP_CAP_TWO_PASS_DENSE |
                               Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_TWO_PASS_K2048 |
-                              Q4_DSP_CAP_TWO_PASS_GPU_FUSE | Q4_DSP_CAP_PREFETCH_D05;
+                              Q4_DSP_CAP_TWO_PASS_GPU_FUSE | Q4_DSP_CAP_PREFETCH_D05 |
+                              Q4_DSP_CAP_Q4PC_SLOT | Q4_DSP_CAP_M1_M3_HMX_VERIFY |
+                              Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK |
+                              Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK;
             break;
         case Q4_OP_INIT: {
             if (ring) {
@@ -1196,6 +1199,20 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             q4_sync_ring_state(ring, &s->state);
             break;
         case Q4_OP_STATE_SAVE:
+            if (s->initialized && s->engine.ready) {
+                q4_deltanet_materialize_s_f32(&s->engine, 0x3FFFFFFFu);
+                if (s->state.gdn_s_vaddr && s->engine.gdn_s_dma_written) {
+                    const size_t el = (s->state.gdn_state_dtype == 1u) ? 2u : 4u;
+                    const size_t lb = (size_t)Q4_GDN_HEADS_V * 128u * 128u * el;
+                    uint8_t *gb = (uint8_t *)(uintptr_t)s->state.gdn_s_vaddr;
+                    for (uint32_t g = 0u; g < Q4_GDN_LAYERS; ++g) {
+                        if (s->engine.gdn_s_dma_written & (1u << g)) {
+                            q4_dcache_invalidate(gb + (size_t)g * lb, lb);
+                        }
+                    }
+                    s->engine.gdn_s_dma_written = 0u;
+                }
+            }
             st = q4_deltanet_state_save(&s->state, (void *)(uintptr_t)cmd->aux_vaddr);
             if (st == Q4_OK && cmd->aux_vaddr) {
                 q4_dcache_clean((const void *)(uintptr_t)cmd->aux_vaddr, q4_ckpt_total_bytes(&s->state));
@@ -1206,6 +1223,12 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr, q4_ckpt_total_bytes(&s->state));
             }
             st = q4_deltanet_state_restore(&s->state, (const void *)(uintptr_t)cmd->aux_vaddr);
+            if (s->initialized && s->engine.ready) {
+                s->engine.gdn_s_f16_packed  = 0u;
+                s->engine.gdn_s_f16_banned  = 0u;
+                s->engine.gdn_s_dma_written = 0u;
+                s->engine.gdn_s_l2_dirty    = (1u << Q4_GDN_LAYERS) - 1u;
+            }
             q4_sync_ring_state(ring, &s->state);
             break;
         case Q4_OP_FORWARD_TRUNK:
@@ -1437,6 +1460,14 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 q4_sync_ring_state(ring, &s->state);
             }
             break;
+        case Q4_OP_Q4PC_SLOT_OP:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                st = q4_engine_q4pc_slot_op(&s->engine, cmd, cpl);
+                q4_sync_ring_state(ring, &s->state);
+            }
+            break;
         case Q4_OP_TWO_PASS_PASS_A:
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;
@@ -1448,7 +1479,12 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                                       ? s->engine.rm_hdr->n_experts_used : Q4_TOP_K_EXPERTS;
                 const uint32_t top_k  = cmd->moe_top_k ? (uint32_t)cmd->moe_top_k : hdr_tk;
                 const int is_dense_batched = (cmd->flags & Q4_STEP_FLAG_DENSE_BATCHED) ? 1 : 0;
-                if (sk > 0u && sk <= s->engine.max_batch_k && l < n_lay) {
+                const uint64_t qmask_pa = s->engine.rm_hdr ? s->engine.rm_hdr->qsa_layer_mask : Q4_QSA_LAYER_MASK_DEF;
+                const int is_qsa_pa = (l < n_lay && q4_layer_is_qsa(qmask_pa, l)) ? 1 : 0;
+                const int is_mr_pa  = (cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) ? 1 : 0;
+                const uint32_t max_sk_pa = (is_dense_batched && (!is_qsa_pa || !is_mr_pa))
+                                         ? Q4_TWO_PASS_MAX_STOK : s->engine.max_batch_k;
+                if (sk > 0u && sk <= max_sk_pa && l < n_lay) {
                     if (!is_dense_batched && l == 0u && cmd->arg[0]) {
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[0],
                                              (size_t)sk * 8192u * sizeof(float));

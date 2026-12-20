@@ -132,26 +132,6 @@ static void s3_rmsnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 
 typedef struct {
-    const float *qkv;
-    float       *q;
-    float       *k;
-    float       *v;
-    uint32_t     n_tok;
-    uint32_t     H;
-} s3_split_qkv_job_t;
-
-static void s3_split_qkv_worker(void *arg, uint32_t wid, uint32_t nw) {
-    const s3_split_qkv_job_t *j = (const s3_split_qkv_job_t *)arg;
-    const size_t hb = (size_t)j->H * sizeof(float);
-    for (uint32_t t = wid; t < j->n_tok; t += nw) {
-        const float *src = j->qkv + (size_t)t * 3u * j->H;
-        memcpy(j->q + (size_t)t * j->H, src + 0u * j->H, hb);
-        memcpy(j->k + (size_t)t * j->H, src + 1u * j->H, hb);
-        memcpy(j->v + (size_t)t * j->H, src + 2u * j->H, hb);
-    }
-}
-
-typedef struct {
     float       *h1;
     const float *h3;
     uint32_t     n_tok;
@@ -203,48 +183,66 @@ static void s3_vec_add_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 
 typedef struct {
-    float       *buf;
-    float        alpha;
-    uint32_t     n_elems;
+    float       *x;
+    const float *w;
+    uint32_t     n_heads;
+    float        eps;
+    uint32_t     plus_one;
     int          use_ref;
-} s3_scale_inplace_job_t;
+} s3_qk_norm_job_t;
 
-static void s3_scale_inplace_worker(void *arg, uint32_t wid, uint32_t nw) {
-    const s3_scale_inplace_job_t *j = (const s3_scale_inplace_job_t *)arg;
-    uint32_t chunk = ((j->n_elems + nw - 1u) / nw + 31u) & ~31u;
-    uint32_t i0 = wid * chunk;
-    if (i0 >= j->n_elems) return;
-    uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
-    uint32_t n  = i1 - i0;
+static void s3_qk_norm_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const s3_qk_norm_job_t *j = (const s3_qk_norm_job_t *)arg;
+    const uint32_t hpw = (j->n_heads + nw - 1u) / nw;
+    const uint32_t h0  = wid * hpw;
+    if (h0 >= j->n_heads) return;
+    const uint32_t h1  = (h0 + hpw < j->n_heads) ? (h0 + hpw) : j->n_heads;
+    const uint32_t cnt = h1 - h0;
 #ifdef __hexagon__
-    if (!j->use_ref && (n & 31u) == 0u) {
-        q4_hvx_vec_scale_copy_f32_v81(j->buf + i0, j->buf + i0, j->alpha, n);
+    if (!j->use_ref) {
+        q4_img_hvx_qk_rmsnorm_hd128_f32_v81(j->x + (size_t)h0 * 128u, j->w,
+                                            cnt, j->eps, j->plus_one);
         return;
     }
 #endif
-    for (uint32_t i = i0; i < i1; i++) j->buf[i] *= j->alpha;
+    for (uint32_t h = h0; h < h1; h++) {
+        float *xr = j->x + (size_t)h * 128u;
+        double ss = 0.0;
+        for (uint32_t i = 0u; i < 128u; i++) ss += (double)xr[i] * (double)xr[i];
+        float inv = 1.0f / sqrtf((float)(ss / 128.0) + j->eps);
+        for (uint32_t i = 0u; i < 128u; i++) {
+            float wi = j->plus_one ? (1.0f + j->w[i]) : j->w[i];
+            xr[i] = xr[i] * inv * wi;
+        }
+    }
 }
 
 typedef struct {
-    float       *Y;
-    const float *bias;
-    uint32_t     M;
-    uint32_t     N;
+    float       *x_inout;
+    const float *y_in;
+    const float *eff_w;
+    uint32_t     n_rows;
+    uint32_t     d;
+    float        eps;
     int          use_ref;
-} s3_bias_add_job_t;
+} s3_rmsnorm_res_job_t;
 
-static void s3_bias_add_worker(void *arg, uint32_t wid, uint32_t nw) {
-    const s3_bias_add_job_t *j = (const s3_bias_add_job_t *)arg;
-    for (uint32_t m = wid; m < j->M; m += nw) {
-        float *ym = j->Y + (size_t)m * j->N;
+static void s3_rmsnorm_res_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const s3_rmsnorm_res_job_t *j = (const s3_rmsnorm_res_job_t *)arg;
+    const float inv_d = 1.0f / (float)j->d;
+    for (uint32_t r = wid; r < j->n_rows; r += nw) {
+        float       *xr = j->x_inout + (size_t)r * j->d;
+        const float *yr = j->y_in    + (size_t)r * j->d;
 #ifdef __hexagon__
-        if (!j->use_ref && (j->N & 31u) == 0u &&
-            (((uintptr_t)ym | (uintptr_t)j->bias) & 127u) == 0u) {
-            q4_hvx_vec_add_f32_v81(ym, ym, j->bias, j->N);
+        if (!j->use_ref && j->d >= 32u && (j->d & 31u) == 0u) {
+            q4_img_hvx_rmsnorm_res_add_f32_v81(xr, yr, j->eff_w, j->d, inv_d, j->eps);
             continue;
         }
 #endif
-        for (uint32_t n = 0u; n < j->N; n++) ym[n] += j->bias[n];
+        double ss = 0.0;
+        for (uint32_t i = 0u; i < j->d; i++) ss += (double)yr[i] * (double)yr[i];
+        float inv = 1.0f / sqrtf((float)(ss / (double)j->d) + j->eps);
+        for (uint32_t i = 0u; i < j->d; i++) xr[i] += yr[i] * inv * j->eff_w[i];
     }
 }
 
@@ -283,6 +281,19 @@ static int s3_run_gemm(q4_img_session_t *sess, const q4_img_weight_ref_t *w,
     gp.y_stride = w->n_rows;
     gp.flags    = flags;
     return q4_img_gemm_run(sess, &gp);
+}
+
+static int s3_run_gemm_split3(q4_img_session_t *sess, const q4_img_weight_ref_t *w,
+                              const float *x, float *y0, float *y1, float *y2,
+                              uint32_t seg_n, uint32_t m, uint32_t flags) {
+    q4_img_gemm_params_t gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.w        = *w;
+    gp.x_va     = (uint64_t)(uintptr_t)x;
+    gp.m_tokens = m;
+    gp.y_stride = w->n_rows;
+    gp.flags    = flags;
+    return q4_img_gemm_run_split3(sess, &gp, y0, y1, y2, seg_n);
 }
 
 int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *p) {
@@ -353,49 +364,30 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         float *o_buf = s3_arena_alloc_f32(&ar, (size_t)n_tot * H);
         if (!q_buf || !k_buf || !v_buf || !o_buf) return Q4_ERR_INVALID_ARG;
 
-        const size_t qkv_tok_b = (size_t)3u * H * sizeof(float);
-        const size_t rem_a     = (ar.cap > ar.off + 128u) ? (ar.cap - ar.off - 128u) : 0u;
-        const size_t qkv_cap   = rem_a / qkv_tok_b;
-        if (qkv_cap == 0u) return Q4_ERR_INVALID_ARG;
-        uint32_t qkv_chunk = (qkv_cap >= (size_t)n_tot) ? n_tot
-                           : ((qkv_cap >= 64u) ? (uint32_t)(qkv_cap & ~(size_t)63u)
-                                               : (uint32_t)qkv_cap);
-        float *qkv_tmp = s3_arena_alloc_f32(&ar, (size_t)qkv_chunk * 3u * H);
-        if (!qkv_tmp) return Q4_ERR_INVALID_ARG;
-
         /* A1. o_buf = RMSNorm(x, attn_norm1 * (1 + scale_msa), eps) */
         s3_rmsnorm_job_t rn = { o_buf, x, eff_attn_w1, n_tot, H, eps, 0, use_ref };
         q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &rn);
 
-        /* A2. QKV GEMM + split into contiguous Q, K, V */
-        for (uint32_t t0 = 0u; t0 < n_tot; t0 += qkv_chunk) {
-            uint32_t tc = (t0 + qkv_chunk <= n_tot) ? qkv_chunk : (n_tot - t0);
-            rc = s3_run_gemm(sess, &p->w_qkv, o_buf + (size_t)t0 * H, qkv_tmp, tc, op_f);
-            if (rc != Q4_OK) return rc;
-            s3_split_qkv_job_t sj = {
-                qkv_tmp,
-                q_buf + (size_t)t0 * H,
-                k_buf + (size_t)t0 * H,
-                v_buf + (size_t)t0 * H,
-                tc, H
-            };
-            q4_img_pool_dispatch(sess, s3_split_qkv_worker, &sj);
-        }
+        /* A2. Zero-temp fused QKV GEMM directly into contiguous Q, K, V
+         *     (H = n_heads * 128 is always mult-64 -> 1 call over all n_tot tokens,
+         *      0 qkv_tmp scratch, 0 split copy!). */
+        rc = s3_run_gemm_split3(sess, &p->w_qkv, o_buf, q_buf, k_buf, v_buf, H, n_tot, op_f);
+        if (rc != Q4_OK) return rc;
 
-        /* A3. QK-RMSNorm (head_dim = 128) */
+        /* A3. Batched 128-dim QK-RMSNorm (hoists w[0..127] once in HVX regs!) */
         if (p->q_norm_va) {
-            s3_rmsnorm_job_t qn = {
-                q_buf, q_buf, (const float *)(uintptr_t)p->q_norm_va,
-                n_tot * p->n_heads, 128u, eps, norm_p1, use_ref
+            s3_qk_norm_job_t qn = {
+                q_buf, (const float *)(uintptr_t)p->q_norm_va,
+                n_tot * p->n_heads, eps, (uint32_t)norm_p1, use_ref
             };
-            q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &qn);
+            q4_img_pool_dispatch(sess, s3_qk_norm_worker, &qn);
         }
         if (p->k_norm_va) {
-            s3_rmsnorm_job_t kn = {
-                k_buf, k_buf, (const float *)(uintptr_t)p->k_norm_va,
-                n_tot * p->n_heads, 128u, eps, norm_p1, use_ref
+            s3_qk_norm_job_t kn = {
+                k_buf, (const float *)(uintptr_t)p->k_norm_va,
+                n_tot * p->n_heads, eps, (uint32_t)norm_p1, use_ref
             };
-            q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &kn);
+            q4_img_pool_dispatch(sess, s3_qk_norm_worker, &kn);
         }
 
         /* A4. 3D Interleaved mRoPE on Q and K */
@@ -433,34 +425,14 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         rc = q4_img_attn_run_masked(sess, &att, kv_mask);
         if (rc != Q4_OK) return rc;
 
-        /* A6. Output proj o_buf -> q_buf (in-place 1/16 prescale avoids cDSP heap alloc!) */
-        if ((p->w_o.flags & Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16) != 0u) {
-            s3_scale_inplace_job_t sc_in = { o_buf, 0.0625f, n_tot * H, use_ref };
-            q4_img_pool_dispatch(sess, s3_scale_inplace_worker, &sc_in);
-            q4_img_weight_ref_t w_o_loc = p->w_o;
-            w_o_loc.flags     &= ~Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16;
-            w_o_loc.bias_va64  = 0ULL;
-            rc = s3_run_gemm(sess, &w_o_loc, o_buf, q_buf, n_tot, op_f);
-            if (rc != Q4_OK) return rc;
-            s3_scale_inplace_job_t sc_out = { q_buf, 16.0f, n_tot * H, use_ref };
-            q4_img_pool_dispatch(sess, s3_scale_inplace_worker, &sc_out);
-            if (p->w_o.bias_va64 != 0ULL) {
-                s3_bias_add_job_t bj = {
-                    q_buf, (const float *)(uintptr_t)p->w_o.bias_va64, n_tot, H, use_ref
-                };
-                q4_img_pool_dispatch(sess, s3_bias_add_worker, &bj);
-            }
-        } else {
-            rc = s3_run_gemm(sess, &p->w_o, o_buf, q_buf, n_tot, op_f);
-            if (rc != Q4_OK) return rc;
-        }
+        /* A6. Output proj o_buf -> q_buf (1/16 prescale, *16 & bias ALL L1D-fused in img_gemm!) */
+        rc = s3_run_gemm(sess, &p->w_o, o_buf, q_buf, n_tot, op_f);
+        if (rc != Q4_OK) return rc;
 
-        /* A7. Sandwich post-norm + gated residual: x += tanh(gate_msa) * RMSNorm(to_out, attn_norm2) */
+        /* A7. Fused Sandwich post-norm + gated residual (0 extra DDR pass!) */
         if (p->attn_norm2_va != 0ULL) {
-            s3_rmsnorm_job_t rn2 = { q_buf, q_buf, eff_attn_w2, n_tot, H, eps, 0, use_ref };
-            q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &rn2);
-            s3_vec_add_job_t aj = { x, q_buf, n_tot * H, use_ref };
-            q4_img_pool_dispatch(sess, s3_vec_add_worker, &aj);
+            s3_rmsnorm_res_job_t rr = { x, q_buf, eff_attn_w2, n_tot, H, eps, use_ref };
+            q4_img_pool_dispatch(sess, s3_rmsnorm_res_worker, &rr);
         } else if (p->has_adaln != 0u) {
             s3_gate_res_job_t gj = { x, eff_attn_w2, q_buf, n_tot, H, use_ref };
             q4_img_pool_dispatch(sess, s3_gate_res_worker, &gj);
@@ -471,23 +443,38 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
     }
 
     /* =====================================================================
-     * Phase B: Sandwich Pre-Norm -> Split SwiGLU (w1, w3, w2)
-     *          -> Sandwich Post-Norm + Residual (reuses full scratch arena!)
+     * Phase B: Sandwich Pre-Norm -> Fused In-Place SwiGLU (w1, w3, w2)
+     *          -> Fused Sandwich Post-Norm + Residual (1 chunk @ 1280 tok!)
      * ===================================================================== */
     {
         ar.off = phase_base;
-        const size_t ffn_tok_b = (size_t)(H + 2u * M_mlp) * sizeof(float);
+        const int fuse_swiglu = ((p->w_w3.qtype == Q4_IMG_QT_FP8_E4M3 ||
+                                  p->w_w3.qtype == Q4_QT_HVX_Q8_G64   ||
+                                  p->w_w3.qtype == Q4_QT_BF16         ||
+                                  p->w_w3.qtype == Q4_QT_F32) &&
+                                 !(p->w_w3.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK)) ? 1 : 0;
+        const size_t ffn_tok_b = (size_t)(H + (fuse_swiglu ? M_mlp : (2u * M_mlp))) * sizeof(float);
         const size_t rem_b     = (ar.cap > ar.off + 512u) ? (ar.cap - ar.off - 512u) : 0u;
         const size_t ffn_cap   = rem_b / ffn_tok_b;
         if (ffn_cap == 0u) return Q4_ERR_INVALID_ARG;
-        uint32_t ffn_chunk = (ffn_cap >= (size_t)n_tot) ? n_tot
-                           : ((ffn_cap >= 64u) ? (uint32_t)(ffn_cap & ~(size_t)63u)
-                                               : (uint32_t)ffn_cap);
+        uint32_t ffn_chunk;
+        if (ffn_cap >= (size_t)n_tot) {
+            ffn_chunk = n_tot;
+        } else {
+            uint32_t n_c = (uint32_t)(((size_t)n_tot + ffn_cap - 1u) / ffn_cap);
+            uint32_t bal = (n_tot + n_c - 1u) / n_c;
+            bal = (bal + 31u) & ~31u;
+            if ((size_t)bal > ffn_cap) {
+                bal = (ffn_cap >= 32u) ? (uint32_t)(ffn_cap & ~(size_t)31u)
+                                       : (uint32_t)ffn_cap;
+            }
+            ffn_chunk = bal;
+        }
 
         float *ffn_buf = s3_arena_alloc_f32(&ar, (size_t)ffn_chunk * H);
         float *h1      = s3_arena_alloc_f32(&ar, (size_t)ffn_chunk * M_mlp);
-        float *h3      = s3_arena_alloc_f32(&ar, (size_t)ffn_chunk * M_mlp);
-        if (!ffn_buf || !h1 || !h3) return Q4_ERR_INVALID_ARG;
+        float *h3      = fuse_swiglu ? NULL : s3_arena_alloc_f32(&ar, (size_t)ffn_chunk * M_mlp);
+        if (!ffn_buf || !h1 || (!fuse_swiglu && !h3)) return Q4_ERR_INVALID_ARG;
 
         for (uint32_t t0 = 0u; t0 < n_tot; t0 += ffn_chunk) {
             uint32_t tc = (t0 + ffn_chunk <= n_tot) ? ffn_chunk : (n_tot - t0);
@@ -497,26 +484,36 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
             s3_rmsnorm_job_t rn1 = { ffn_buf, xt, eff_ffn_w1, tc, H, eps, 0, use_ref };
             q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &rn1);
 
-            /* B2-B3. Split w1 (gate) & w3 (up) projections */
-            rc = s3_run_gemm(sess, &p->w_w1, ffn_buf, h1, tc, op_f);
-            if (rc != Q4_OK) return rc;
-            rc = s3_run_gemm(sess, &p->w_w3, ffn_buf, h3, tc, op_f);
-            if (rc != Q4_OK) return rc;
-
-            /* B4. h1 = SiLU(h1) * h3 */
-            s3_silu_mul_job_t smj = { h1, h3, tc, M_mlp, use_ref };
-            q4_img_pool_dispatch(sess, s3_silu_mul_worker, &smj);
+            /* B2-B4. Shared-activation Gate (w1) + Up*SiLU(gate) (w3) via q4_img_gemm_run_multi!
+             *        Packs VTCM act_crot ONCE for w1+w3 (-50% act_pack & FWHT-64, 0 h3 DDR)! */
+            {
+                q4_img_gemm_multi_out_t ffn_outs[2];
+                memset(ffn_outs, 0, sizeof(ffn_outs));
+                ffn_outs[0].w              = p->w_w1;
+                ffn_outs[0].y              = h1;
+                ffn_outs[0].y_stride       = M_mlp;
+                ffn_outs[0].epilogue_mul   = 1.0f;
+                ffn_outs[1].w              = p->w_w3;
+                ffn_outs[1].y              = fuse_swiglu ? h1 : h3;
+                ffn_outs[1].y_stride       = M_mlp;
+                ffn_outs[1].swiglu_inplace = fuse_swiglu;
+                ffn_outs[1].epilogue_mul   = 1.0f;
+                rc = q4_img_gemm_run_multi(sess, ffn_buf, tc, ffn_outs, 2u, op_f);
+                if (rc != Q4_OK) return rc;
+                if (!fuse_swiglu) {
+                    s3_silu_mul_job_t smj = { h1, h3, tc, M_mlp, use_ref };
+                    q4_img_pool_dispatch(sess, s3_silu_mul_worker, &smj);
+                }
+            }
 
             /* B5. ffn_buf = w2(h1) */
             rc = s3_run_gemm(sess, &p->w_w2, h1, ffn_buf, tc, op_f);
             if (rc != Q4_OK) return rc;
 
-            /* B6. Sandwich post-norm + gated residual: x += tanh(gate_mlp) * RMSNorm(ffn_out, ffn_norm2) */
+            /* B6. Fused Sandwich post-norm + gated residual (0 extra DDR pass!) */
             if (p->ffn_norm2_va != 0ULL) {
-                s3_rmsnorm_job_t rn2 = { ffn_buf, ffn_buf, eff_ffn_w2, tc, H, eps, 0, use_ref };
-                q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &rn2);
-                s3_vec_add_job_t aj = { xt, ffn_buf, tc * H, use_ref };
-                q4_img_pool_dispatch(sess, s3_vec_add_worker, &aj);
+                s3_rmsnorm_res_job_t rr = { xt, ffn_buf, eff_ffn_w2, tc, H, eps, use_ref };
+                q4_img_pool_dispatch(sess, s3_rmsnorm_res_worker, &rr);
             } else if (p->has_adaln != 0u) {
                 s3_gate_res_job_t gj = { xt, eff_ffn_w2, ffn_buf, tc, H, use_ref };
                 q4_img_pool_dispatch(sess, s3_gate_res_worker, &gj);
@@ -527,5 +524,182 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         }
     }
 
+    return Q4_OK;
+}
+
+/* =========================================================================
+ * Wave v1.5.2 (#1179) Fused Contiguous MoE Super-Chunk (Ming BailingMoeV2 TE)
+ * ========================================================================= */
+
+typedef struct {
+    const float    *x;
+    float          *batch_x;
+    const uint32_t *tok_idx;
+    uint32_t        tc;
+    uint32_t        H;
+} moe_gather_job_t;
+
+static void moe_gather_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const moe_gather_job_t *j = (const moe_gather_job_t *)arg;
+    for (uint32_t i = wid; i < j->tc; i += nw) {
+        const uint32_t tidx = j->tok_idx[i];
+        memcpy(j->batch_x + (size_t)i * j->H,
+               j->x       + (size_t)tidx * j->H,
+               (size_t)j->H * sizeof(float));
+    }
+}
+
+typedef struct {
+    float          *y;
+    const float    *ey;
+    const uint32_t *tok_idx;
+    const float    *tok_w;
+    uint32_t        tc;
+    uint32_t        H;
+    int             use_ref;
+} moe_scatter_job_t;
+
+/* Split along output dim H (mult-32): 100% race-free even with duplicate tok_idx! */
+static void moe_scatter_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const moe_scatter_job_t *j = (const moe_scatter_job_t *)arg;
+    const uint32_t chunk = ((j->H + nw - 1u) / nw + 31u) & ~31u;
+    const uint32_t d0 = wid * chunk;
+    if (d0 >= j->H) return;
+    const uint32_t d1   = (d0 + chunk < j->H) ? (d0 + chunk) : j->H;
+    const uint32_t dcnt = d1 - d0;
+    for (uint32_t i = 0u; i < j->tc; i++) {
+        float       *yt = j->y  + (size_t)j->tok_idx[i] * j->H + d0;
+        const float *er = j->ey + (size_t)i * j->H + d0;
+        const float  wi = j->tok_w[i];
+#ifdef __hexagon__
+        if (!j->use_ref && (dcnt & 31u) == 0u &&
+            (((uintptr_t)yt | (uintptr_t)er) & 127u) == 0u) {
+            q4_hvx_vec_axpy_f32_v81(yt, er, wi, dcnt);
+            continue;
+        }
+#endif
+        for (uint32_t d = 0u; d < dcnt; d++) yt[d] += wi * er[d];
+    }
+}
+
+int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t *p) {
+    if (!sess || !p || p->n_tok == 0u || p->hidden_size == 0u || (p->hidden_size & 31u) != 0u ||
+        p->inter_dim == 0u || (p->inter_dim & 31u) != 0u ||
+        p->n_experts == 0u || p->n_experts > 256u ||
+        p->x_va == 0ULL || p->y_va == 0ULL || p->slab_va64 == 0ULL ||
+        p->exp_meta_va == 0ULL || p->scratch_va == 0ULL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    const uint32_t H       = p->hidden_size;
+    const uint32_t I       = p->inter_dim;
+    const int      use_ref = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
+    const uint32_t op_f    = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
+
+    const float                 *x       = (const float                 *)(uintptr_t)p->x_va;
+    float                       *y       = (float                       *)(uintptr_t)p->y_va;
+    const q4_img_moe_exp_desc_t *em      = (const q4_img_moe_exp_desc_t *)(uintptr_t)p->exp_meta_va;
+    const uint32_t              *tok_idx = (const uint32_t              *)(uintptr_t)p->tok_idx_va;
+    const float                 *tok_w   = (const float                 *)(uintptr_t)p->tok_w_va;
+
+    if ((p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) == 0u) {
+        memset(y, 0, (size_t)p->n_tok * (size_t)H * sizeof(float));
+    }
+    if (p->total_pairs == 0u) return Q4_OK;
+    if (!tok_idx || !tok_w) return Q4_ERR_INVALID_ARG;
+
+    uint32_t max_pc = 0u;
+    for (uint32_t e = 0u; e < p->n_experts; e++) {
+        if (em[e].pair_count == 0u) continue;
+        if (em[e].pair_offset > p->total_pairs ||
+            em[e].pair_count  > p->total_pairs - em[e].pair_offset) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if (em[e].pair_count > max_pc) max_pc = em[e].pair_count;
+    }
+    if (max_pc == 0u) return Q4_OK;
+    for (uint32_t i = 0u; i < p->total_pairs; i++) {
+        if (tok_idx[i] >= p->n_tok) return Q4_ERR_INVALID_ARG;
+    }
+
+    const int fuse_swiglu = (p->qtype == Q4_IMG_QT_FP8_E4M3 ||
+                             (p->qtype == Q4_QT_HVX_Q8_G64 && p->layout_mode == Q4_LAYOUT_ROW_MAJOR) ||
+                             p->qtype == Q4_QT_BF16         ||
+                             p->qtype == Q4_QT_F32) ? 1 : 0;
+    /* ey reuses batch_x after gate+up finish -> needs ONLY (H + (1 or 2)*I)*4 B per token! */
+    const size_t tok_bytes = (size_t)(H + (fuse_swiglu ? I : (2u * I))) * sizeof(float);
+    s3_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
+    const size_t avail_b = (ar.cap > 512u) ? (ar.cap - 512u) : 0u;
+    size_t chunk_cap = avail_b / tok_bytes;
+    if (chunk_cap == 0u) return Q4_ERR_INVALID_ARG;
+    uint32_t chunk_pc = (chunk_cap >= (size_t)max_pc) ? max_pc : (uint32_t)chunk_cap;
+
+    float *batch_x = s3_arena_alloc_f32(&ar, (size_t)chunk_pc * H);
+    float *eg      = s3_arena_alloc_f32(&ar, (size_t)chunk_pc * I);
+    float *eu      = fuse_swiglu ? NULL : s3_arena_alloc_f32(&ar, (size_t)chunk_pc * I);
+    if (!batch_x || !eg || (!fuse_swiglu && !eu)) return Q4_ERR_INVALID_ARG;
+
+    for (uint32_t e = 0u; e < p->n_experts; e++) {
+        const uint32_t pc = em[e].pair_count;
+        if (pc == 0u) continue;
+        const uint32_t po = em[e].pair_offset;
+
+        q4_img_weight_ref_t w_gate, w_up, w_down;
+        memset(&w_gate, 0, sizeof(w_gate));
+        w_gate.base_va64      = p->slab_va64 + (uint64_t)em[e].gate_rel_off;
+        w_gate.n_rows         = I;
+        w_gate.k_cols         = H;
+        w_gate.qtype          = p->qtype;
+        w_gate.layout_mode    = p->layout_mode;
+        w_gate.scale_exp_bias = em[e].gate_bias;
+        w_gate.flags          = em[e].tflags;
+        w_gate.fwht_seed      = em[e].fwht_seed;
+        w_gate.is_va40        = p->is_va40;
+
+        w_up                  = w_gate;
+        w_up.base_va64        = p->slab_va64 + (uint64_t)em[e].up_rel_off;
+        w_up.scale_exp_bias   = em[e].up_bias;
+
+        w_down                = w_gate;
+        w_down.base_va64      = p->slab_va64 + (uint64_t)em[e].down_rel_off;
+        w_down.n_rows         = H;
+        w_down.k_cols         = I;
+        w_down.scale_exp_bias = em[e].down_bias;
+
+        for (uint32_t p0 = 0u; p0 < pc; p0 += chunk_pc) {
+            const uint32_t tc = (p0 + chunk_pc <= pc) ? chunk_pc : (pc - p0);
+            const uint32_t *tidx_p = tok_idx + po + p0;
+            const float    *tw_p   = tok_w   + po + p0;
+
+            moe_gather_job_t gj = { x, batch_x, tidx_p, tc, H };
+            q4_img_pool_dispatch(sess, moe_gather_worker, &gj);
+
+            /* Shared-activation w_gate + w_up (packs VTCM act_crot ONCE per expert!) */
+            q4_img_gemm_multi_out_t moe_outs[2];
+            memset(moe_outs, 0, sizeof(moe_outs));
+            moe_outs[0].w              = w_gate;
+            moe_outs[0].y              = eg;
+            moe_outs[0].y_stride       = I;
+            moe_outs[0].epilogue_mul   = 1.0f;
+            moe_outs[1].w              = w_up;
+            moe_outs[1].y              = fuse_swiglu ? eg : eu;
+            moe_outs[1].y_stride       = I;
+            moe_outs[1].swiglu_inplace = fuse_swiglu;
+            moe_outs[1].epilogue_mul   = 1.0f;
+            int rc = q4_img_gemm_run_multi(sess, batch_x, tc, moe_outs, 2u, op_f);
+            if (rc != Q4_OK) return rc;
+            if (!fuse_swiglu) {
+                s3_silu_mul_job_t smj = { eg, eu, tc, I, use_ref };
+                q4_img_pool_dispatch(sess, s3_silu_mul_worker, &smj);
+            }
+
+            /* Reuse batch_x as ey (batch_x is dead after gate & up finish!) */
+            rc = s3_run_gemm(sess, &w_down, eg, batch_x, tc, op_f);
+            if (rc != Q4_OK) return rc;
+
+            moe_scatter_job_t sj = { y, batch_x, tidx_p, tw_p, tc, H, use_ref };
+            q4_img_pool_dispatch(sess, moe_scatter_worker, &sj);
+        }
+    }
     return Q4_OK;
 }

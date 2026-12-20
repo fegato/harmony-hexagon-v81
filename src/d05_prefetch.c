@@ -833,3 +833,40 @@ uint32_t q4_d05_predictor_predict(q4_d05_predictor_t *pred,
     }
     return n_pass;
 }
+
+/* ============================================================================
+ * v2.0 (#1222 Anemll v0.1.5): Hot-Cache Auto-Disable Hysteresis Gate
+ *   - Pauses D0.5 host planning when rolling EMA misses/layer < 1.75 (SLRU >= ~92%)
+ *   - Resumes immediately on EMA > 2.15 OR sudden cold spike (>= 4 misses/layer)
+ * ============================================================================ */
+
+void q4_d05_hot_gate_init(q4_d05_hot_gate_t *g) {
+    if (!g) return;
+    memset(g, 0, sizeof(*g));
+    g->ema_misses = Q4_D05_HOT_GATE_INIT_EMA;
+    g->paused     = false;
+}
+
+bool q4_d05_hot_gate_observe(q4_d05_hot_gate_t *g, uint32_t layer_misses) {
+    if (!g) return false;
+    g->ema_misses = (1.0 - Q4_D05_HOT_GATE_ALPHA) * g->ema_misses +
+                    Q4_D05_HOT_GATE_ALPHA * (double)layer_misses;
+    if (!g->paused) {
+        if (g->ema_misses < Q4_D05_HOT_GATE_PAUSE_THR &&
+            layer_misses < Q4_D05_HOT_GATE_SPIKE_MISSES) {
+            g->paused = true;
+            g->pauses++;
+        }
+    } else {
+        if (layer_misses >= Q4_D05_HOT_GATE_SPIKE_MISSES ||
+            g->ema_misses > Q4_D05_HOT_GATE_RESUME_THR) {
+            g->paused = false;
+            g->resumes++;
+        }
+    }
+    return g->paused;
+}
+
+bool q4_d05_hot_gate_is_paused(const q4_d05_hot_gate_t *g) {
+    return (g != NULL) && g->paused;
+}

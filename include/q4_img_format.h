@@ -286,7 +286,13 @@ Q4_IMG_STATIC_ASSERT(sizeof(q4_img_gemm_params_t) == 104, "104B q4_img_gemm_para
 #define Q4_IMG_OP_FLAG_NORM_P1      (1u << 3) /* (1 + w) RMSNorm */
 #define Q4_IMG_OP_FLAG_SAGE_INT8_QK (1u << 4) /* SageAttention v1: K-centered INT8 QK^T + FP16 PV */
 #define IMG_ATTN_FLAG_SAGE_INT8_QK  Q4_IMG_OP_FLAG_SAGE_INT8_QK
-#define Q4_IMG_S3_FLAG_MOD_PREACT   (1u << 8) /* s3_block: mod_va already has (1+s, tanh(g)) applied */
+#define Q4_IMG_S3_FLAG_MOD_PREACT    (1u << 8) /* s3_block: mod_va already has (1+s, tanh(g)) applied */
+#define Q4_IMG_TE_FLAG_BIDIRECTIONAL   (1u << 9) /* te_layer: Q4_IMG_ATTN_FULL (Ming 28L connector); default=CAUSAL */
+/* Upper 16 bits of q4_img_te_layer_params_t.flags optionally carry n_kv_valid (0 => all n_tok valid).
+ * Exact 0-ULP HF right-padded causal mask: (kv <= q) & (kv < n_kv_valid) == CAUSAL with n_kv=n_kv_valid. */
+#define Q4_IMG_TE_VALID_KV_SHIFT       16u
+#define Q4_IMG_TE_VALID_KV_MASK        0xFFFF0000u
+#define Q4_IMG_TE_PACK_VALID_KV(n_kv)  (((uint32_t)(n_kv) & 0xFFFFu) << Q4_IMG_TE_VALID_KV_SHIFT)
 
 /* Parameters for q4_img_dsp_attn() */
 typedef struct q4_img_attn_params_s {
@@ -457,6 +463,58 @@ typedef struct q4_img_s3_block_params_s {
 Q4_IMG_STATIC_ASSERT(sizeof(q4_img_s3_block_params_t) == 384, "384B q4_img_s3_block_params_t");
 Q4_IMG_STATIC_ASSERT(offsetof(q4_img_s3_block_params_t, w_qkv) == 104, "w_qkv at 104");
 Q4_IMG_STATIC_ASSERT(offsetof(q4_img_s3_block_params_t, n_tot) == 344, "n_tot at 344");
+
+/* Per-expert descriptor inside q4_img_dsp_moe_chunk() (32 B, LP64/ILP32-identical) */
+typedef struct q4_img_moe_exp_desc_s {
+    uint32_t gate_rel_off;    /* [0..3]   byte offset of gate_proj from slab_va64 (<= 4 GiB) */
+    uint32_t up_rel_off;      /* [4..7]   byte offset of up_proj from slab_va64 */
+    uint32_t down_rel_off;    /* [8..11]  byte offset of down_proj from slab_va64 */
+    uint32_t pair_offset;     /* [12..15] start index in tok_idx[] / tok_w[] */
+    uint32_t pair_count;      /* [16..19] number of tokens routed to this expert (0 = skip) */
+    int8_t   gate_bias;       /* [20]     gate_proj scale_exp_bias (e.g. 7 for Diamond-v2 TILE32) */
+    int8_t   up_bias;         /* [21]     up_proj scale_exp_bias */
+    int8_t   down_bias;       /* [22]     down_proj scale_exp_bias */
+    uint8_t  tflags;          /* [23]     shared Q4_IMG_TFLAG_* (e.g. Q4_IMG_TFLAG_FWHT64) */
+    uint32_t fwht_seed;       /* [24..27] FWHT-64 seed (Q4_FWHT_SEED_CANONICAL = 0x5134524Du) */
+    uint32_t reserved0;       /* [28..31] must be 0 */
+} q4_img_moe_exp_desc_t;
+
+Q4_IMG_STATIC_ASSERT(sizeof(q4_img_moe_exp_desc_t) == 32, "32B q4_img_moe_exp_desc_t");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_moe_exp_desc_t, pair_offset) == 12, "pair_offset at 12");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_moe_exp_desc_t, gate_bias) == 20, "gate_bias at 20");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_moe_exp_desc_t, fwht_seed) == 24, "fwht_seed at 24");
+
+/* Parameters for q4_img_dsp_moe_chunk() (Fused Contiguous MoE Super-Chunk, 96 B).
+ * Executes n_experts routed SwiGLU experts residing in one contiguous weight slab
+ * (slab_va64) in a single FastRPC call: gather x[tok_idx] -> gate & up GEMM ->
+ * SiLU(gate)*up -> down GEMM -> weighted scatter-add into y[tok_idx] += tok_w * ey.
+ * If (flags & Q4_IMG_OP_FLAG_ACCUM_Y) == 0, DSP zero-initializes y[n_tok, hidden_size] first. */
+typedef struct q4_img_moe_chunk_params_s {
+    uint64_t x_va;            /* [0..7]   input  FP32 [n_tok, hidden_size] (128B aligned, T1 VA) */
+    uint64_t y_va;            /* [8..15]  in/out FP32 [n_tok, hidden_size] (128B aligned, T1 VA) */
+    uint64_t slab_va64;       /* [16..23] base VA of contiguous expert slab (T1 or 40-bit dma40) */
+    uint64_t exp_meta_va;     /* [24..31] T1 VA -> q4_img_moe_exp_desc_t[n_experts] (32 B each) */
+    uint64_t tok_idx_va;      /* [32..39] T1 VA -> uint32_t[total_pairs] token indices (< n_tok) */
+    uint64_t tok_w_va;        /* [40..47] T1 VA -> float[total_pairs] routing weights */
+    uint64_t scratch_va;      /* [48..55] T1 scratch arena (batch_x, eg, eu, ey; 128B aligned) */
+    uint64_t scratch_bytes;   /* [56..63] byte size of scratch_va */
+    uint32_t n_tok;           /* [64..67] total tokens (e.g. 286) */
+    uint32_t hidden_size;     /* [68..71] hidden dim H (e.g. 2048) */
+    uint32_t inter_dim;       /* [72..75] expert intermediate dim (e.g. 512) */
+    uint32_t n_experts;       /* [76..79] active experts in this chunk (1..256, typically <= 32) */
+    uint32_t total_pairs;     /* [80..83] sum(pair_count) across chunk */
+    uint16_t qtype;           /* [84..85] Q4_QT_HVX_W4_G64 / W6_G64 / Q8_G64 / FP8_E4M3 */
+    uint8_t  layout_mode;     /* [86]     Q4_LAYOUT_HVX_TILE32 / Q4_LAYOUT_ROW_MAJOR */
+    uint8_t  reserved0;       /* [87]     must be 0 */
+    uint32_t is_va40;         /* [88..91] 1 = slab_va64 uses 40-bit dma40 uDMA, 0 = 32-bit T1 VA */
+    uint32_t flags;           /* [92..95] Q4_IMG_OP_FLAG_* (ACCUM_Y, REF_C) */
+} q4_img_moe_chunk_params_t;
+
+Q4_IMG_STATIC_ASSERT(sizeof(q4_img_moe_chunk_params_t) == 96, "96B q4_img_moe_chunk_params_t");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_moe_chunk_params_t, n_tok) == 64, "n_tok at 64");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_moe_chunk_params_t, qtype) == 84, "qtype at 84");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_moe_chunk_params_t, is_va40) == 88, "is_va40 at 88");
+Q4_IMG_STATIC_ASSERT(offsetof(q4_img_moe_chunk_params_t, flags) == 92, "flags at 92");
 
 #ifdef __cplusplus
 }

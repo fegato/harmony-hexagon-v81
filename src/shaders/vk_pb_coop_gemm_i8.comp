@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// vk_pb_coop_gemm_i8.comp - Production Engine v2.0 Pass B Multi-Wave CoopMat SINT8 GEMM (#1247)
+//
+// Uses Adreno 840v2 native 64x16x32 SINT8xSINT8->SINT32 Cooperative Matrix (7.06 TOPS, 2x FP16!).
+// Unpacks 2 consecutive K=16 FITQ_TILE32 tiles directly into uint32 LDS sW (1 uint32 store per
+// 4 signed int8 weights — ZERO bitfieldExtract, ZERO FP16 conversion, -50% K-loop barriers!)
+// and computes exact int32 C^T = W_i8 * X_i8^T in tightly packed HPM (stride STRIP_M).
+//
+// Geometries (Wave64):
+//   M64_4W : NUM_WAVES=4 (LocalSize=256), STRIP_M=64, DBL_BUF=1 (4 KiB LDS)
+//   M48_3W : NUM_WAVES=3 (LocalSize=192), STRIP_M=48, DBL_BUF=1 (4 KiB LDS)
+//   M32_2W : NUM_WAVES=2 (LocalSize=128), STRIP_M=32, DBL_BUF=1 (4 KiB LDS)
+//   M16_1W : NUM_WAVES=1 (LocalSize=64),  STRIP_M=16, DBL_BUF=0 (2 KiB LDS)
+//
+// Guardrails enforced:
+//   G1: ZERO unpack8 / pack32(i8/u8), ZERO StorageBuffer8BitAccess / WorkgroupStorage8Bit!
+//       Uses uint32 SSBO (x_t) & shared uint (sW) with coopMatLoad(coopmat<int8_t,...>, uint[]).
+//   G2: ZERO subgroupAdd / subgroupMax / subgroupMin.
+//   G3: Wave64 (LocalSize = 64*NUM_WAVES) + RequiredSubgroupSize(64) + REQUIRE_FULL_SUBGROUPS_BIT.
+//   G4: Compiled strictly WITHOUT -O / spirv-opt (0 OpPhi on CooperativeMatrixKHR, 0 OpFunctionCall).
+
+#version 460 core
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+#ifndef CODE_ID
+#define CODE_ID 0
+#endif
+
+#ifndef NUM_WAVES
+#define NUM_WAVES 4
+#endif
+
+#ifndef COOP_N
+#define COOP_N 16
+#endif
+
+#ifndef DBL_BUF
+#define DBL_BUF 1
+#endif
+
+#if NUM_WAVES == 1
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#define STRIP_M 16u
+#elif NUM_WAVES == 2
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#define STRIP_M 32u
+#elif NUM_WAVES == 3
+layout(local_size_x = 192, local_size_y = 1, local_size_z = 1) in;
+#define STRIP_M 48u
+#elif NUM_WAVES == 4
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#define STRIP_M 64u
+#else
+#error "Invalid NUM_WAVES (must be 1, 2, 3, or 4)"
+#endif
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer QvkPbU32Ro {
+    uint v[];
+};
+
+struct QvkPbGemmTask {
+    uint64_t tiles_bda;
+    uint     x_base_u32; /* @8:  uint32 elem offset of packed X^T / H^T in HPM */
+    uint     c_base_i32; /* @12: int32 elem offset of C^T in HPM */
+    uint     pad0;
+    uint     pad1;
+    uint     pad2;
+    uint     pad3;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer QvkPbGemmTaskBuf {
+    QvkPbGemmTask v[];
+};
+
+/* Unified HPM scratch_buf bound once at set=0, binding=0 (X^T / H^T u32) & binding=1 (C^T i32) */
+layout(set = 0, binding = 0, std430) readonly buffer XTransU32Buf {
+    uint x_t[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer CTransI32Buf {
+    int c_t[];
+};
+
+#if DBL_BUF == 1
+shared uint sW[1024]; /* 4 KiB double-buffered 64x32 int8 (512 uint32s/buf -> 1 barrier/K=32!) */
+#else
+shared uint sW[512];  /* 2 KiB single-buffered 64x32 int8 */
+#endif
+
+layout(push_constant) uniform QvkPbPush {
+    uint64_t meta_bda;   /* @0:  QvkPbGemmTask[] BDA in persistent d_fmeta */
+    uint64_t buf0_bda;   /* @8 */
+    uint64_t buf1_bda;   /* @16 */
+    uint64_t aux0_bda;   /* @24 */
+    uint64_t aux1_bda;   /* @32 */
+    uint     n_ktiles;   /* @40: K / 32 (64 Gate/Up; 16 Down) */
+    uint     n_tiles_x;  /* @44: N / 64 (8 Gate/Up; 32 Down) */
+    uint     k_elems;    /* @48: K (2048 or 512) */
+    uint     c_stride;   /* @52: n_tiles_x * 64 * STRIP_M */
+    uint     task_base;  /* @56: first task index in meta_bda */
+    uint     pad5;       /* @60 */
+} pc;
+
+#if CODE_ID == 0
+#define TILE_U32   512u
+#define N_COARSE   16u
+#define KS_VAL     8u
+#define TOTAL_BITS 512u
+#elif CODE_ID == 1
+#define TILE_U32   640u
+#define N_COARSE   20u
+#define KS_VAL     10u
+#define TOTAL_BITS 640u
+#elif CODE_ID == 2
+#define TILE_U32   768u
+#define N_COARSE   24u
+#define KS_VAL     12u
+#define TOTAL_BITS 768u
+#elif CODE_ID == 3
+#define TILE_U32   1024u
+#define N_COARSE   16u
+#define KS_VAL     8u
+#define TOTAL_BITS 512u
+#else
+#error "Invalid CODE_ID (must be 0..3)"
+#endif
+
+#define FQ_WIN32(W0, W1, BO) (((W0) << (BO)) | ((W1) >> (32u - (BO))))
+
+#define FQ_SYAV_STORE_U32(IDX, X_EXPR, K_CONST) { \
+    uint _r1 = (X_EXPR) * (K_CONST); \
+    uint _y  = _r1 & 0x87878787u; \
+    sW[(IDX)] = (_r1 + _y + (_y << 4u)) ^ 0x80808080u; \
+}
+
+#define FQ_T4_STORE_U32(IDX, X_EXPR, K0_CONST, K1_CONST, FW_EXPR) { \
+    uint _x = (X_EXPR); \
+    uint _A = _x * (K0_CONST); \
+    uint _B = _x * (K1_CONST); \
+    uint _c = (_A & 0x0F0F0F0Fu) + ((_A >> 4u) & 0x0F0F0F0Fu) + (_B & 0x0F0F0F0Fu); \
+    sW[(IDX)] = _c + (((FW_EXPR) & 0x03030303u) << 2u); \
+}
+
+#define PRECOMP_STEP(STEP_T, LANE, OA, OB, SHL, SHR, MB) { \
+    uint _eb = (((STEP_T) + 1u) * KS_VAL) % TOTAL_BITS; \
+    uint _sb = (_eb + (TOTAL_BITS - 32u)) % TOTAL_BITS; \
+    uint _w0 = _sb >> 5u; \
+    uint _w1 = (_w0 + 1u == N_COARSE) ? 0u : (_w0 + 1u); \
+    uint _bo = _sb & 31u; \
+    (OA)  = (_w0 << 5u) + (LANE); \
+    (OB)  = (_w1 << 5u) + (LANE); \
+    (SHL) = _bo; \
+    (SHR) = (_bo == 0u) ? 0u : (32u - _bo); \
+    (MB)  = (_bo == 0u) ? 0u : 0xFFFFFFFFu; \
+}
+
+#define FQ_M16_T2P5_UNPACK(TBUF, DBASE) { \
+    uint _w0 = (TBUF).v[off0], _w1 = (TBUF).v[off1], _w2 = (TBUF).v[off2]; \
+    uint _x0, _x1, _x2, _x3; \
+    if (!pair_odd) { \
+        if (half_id == 0u) { \
+            _x0 = FQ_WIN32(_w0, _w1, 10u); _x1 = FQ_WIN32(_w0, _w1, 20u); \
+            _x2 = FQ_WIN32(_w0, _w1, 30u); _x3 = FQ_WIN32(_w1, _w2,  8u); \
+        } else { \
+            _x0 = FQ_WIN32(_w0, _w1, 18u); _x1 = FQ_WIN32(_w0, _w1, 28u); \
+            _x2 = FQ_WIN32(_w1, _w2,  6u); _x3 = FQ_WIN32(_w1, _w2, 16u); \
+        } \
+    } else { \
+        if (half_id == 0u) { \
+            _x0 = FQ_WIN32(_w0, _w1, 26u); _x1 = FQ_WIN32(_w1, _w2,  4u); \
+            _x2 = FQ_WIN32(_w1, _w2, 14u); _x3 = FQ_WIN32(_w1, _w2, 24u); \
+        } else { \
+            _x0 = FQ_WIN32(_w0, _w1,  2u); _x1 = FQ_WIN32(_w0, _w1, 12u); \
+            _x2 = FQ_WIN32(_w0, _w1, 22u); _x3 = _w1; \
+        } \
+    } \
+    FQ_SYAV_STORE_U32((DBASE) + 0u, _x0, 0x229C08B7u) \
+    FQ_SYAV_STORE_U32((DBASE) + 1u, _x1, 0x1721C301u) \
+    FQ_SYAV_STORE_U32((DBASE) + 2u, _x2, 0x1CBE79B1u) \
+    FQ_SYAV_STORE_U32((DBASE) + 3u, _x3, 0xEF93FDEDu) \
+}
+
+#define FQ_M16_T3_UNPACK(TBUF, DBASE) { \
+    uint _w0 = (TBUF).v[off0], _w1 = (TBUF).v[off1], _w2 = (TBUF).v[off2]; \
+    uint _x0, _x1, _x2, _x3; \
+    if (half_id == 0u) { \
+        _x0 = FQ_WIN32(_w0, _w1, 12u); _x1 = FQ_WIN32(_w0, _w1, 24u); \
+        _x2 = FQ_WIN32(_w1, _w2,  4u); _x3 = FQ_WIN32(_w1, _w2, 16u); \
+    } else { \
+        _x0 = FQ_WIN32(_w0, _w1, 28u); _x1 = FQ_WIN32(_w1, _w2,  8u); \
+        _x2 = FQ_WIN32(_w1, _w2, 20u); _x3 = _w2; \
+    } \
+    FQ_SYAV_STORE_U32((DBASE) + 0u, _x0, 0x229C08B7u) \
+    FQ_SYAV_STORE_U32((DBASE) + 1u, _x1, 0x1721C301u) \
+    FQ_SYAV_STORE_U32((DBASE) + 2u, _x2, 0x1CBE79B1u) \
+    FQ_SYAV_STORE_U32((DBASE) + 3u, _x3, 0xEF93FDEDu) \
+}
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint sg      = tid >> 6u;
+    const uint row_loc = tid & 63u;
+    const uint half_id = row_loc >> 5u;
+    const uint lane    = row_loc & 31u;
+
+    const uint tile_x  = gl_WorkGroupID.x;
+    const uint task_id = pc.task_base + gl_WorkGroupID.y;
+    const uint blk     = tile_x >> 3u;
+    const uint r_pair  = tile_x & 7u;
+    const uint r       = (r_pair << 1u) + half_id;
+
+    /* 1 blk = 2 * n_ktiles FITQ32 tiles of TILE_U32*4 B -> stride = n_ktiles * TILE_U32 * 8 B */
+    uint64_t cur_bda = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].tiles_bda
+                     + uint64_t(blk) * (uint64_t(pc.n_ktiles) * uint64_t(TILE_U32 * 8u));
+    /* X^T is packed 4 int8 columns per uint32 -> wave sg starts at sg * 4 uint32s */
+    uint x_off = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].x_base_u32 + (sg << 2u);
+
+#if NUM_WAVES == 4
+    const uint dst_off = (row_loc << 3u) + sg;
+#if CODE_ID == 0 || CODE_ID == 3
+    const uint off_prev = (((r + 15u) & 15u) << 5u) + lane;
+    const uint off_curr = (r << 5u) + lane;
+    const uint sh_l     = (sg + 1u) << 3u;
+    const uint sh_r     = 32u - sh_l;
+#else
+    const uint step_t = (r << 2u) + sg;
+    uint off_a, off_b, sh_l, sh_r, mask_b;
+    PRECOMP_STEP(step_t, lane, off_a, off_b, sh_l, sh_r, mask_b)
+#endif
+#if CODE_ID != 3
+    uint k_mul = (sg == 0u) ? 0x229C08B7u : ((sg == 1u) ? 0x1721C301u : ((sg == 2u) ? 0x1CBE79B1u : 0xEF93FDEDu));
+#else
+    uint k0 = (sg == 0u) ? 0xA4B0A0D3u : ((sg == 1u) ? 0x56A38BFBu : ((sg == 2u) ? 0x67BC822Du : 0xED744423u));
+    uint k1 = (sg == 0u) ? 0xCA260199u : ((sg == 1u) ? 0xE0A3BAE7u : ((sg == 2u) ? 0x30541CA5u : 0x6764AA37u));
+    const uint off_fine = ((16u + r) << 5u) + lane;
+    const uint fw_shift = sg << 1u;
+#endif
+
+#elif NUM_WAVES == 3
+    const uint row_base = row_loc << 3u;
+#if CODE_ID == 0 || CODE_ID == 3
+    const uint off_prev = (((r + 15u) & 15u) << 5u) + lane;
+    const uint off_curr = (r << 5u) + lane;
+#if CODE_ID == 3
+    const uint off_fine = ((16u + r) << 5u) + lane;
+#endif
+#else
+    /* 100% subgroup-uniform 8-step split:
+     *   sg=0: t0.{0,1,2} -> +0,+1,+2
+     *   sg=1: t0.{3}, t1.{0,1} -> +3,+4,+5
+     *   sg=2: t1.{2,3} -> +6,+7 */
+    const uint q0 = (sg == 0u) ? 0u : ((sg == 1u) ? 3u : 2u);
+    const uint q1 = (sg == 0u) ? 1u : ((sg == 1u) ? 0u : 3u);
+    const uint q2 = (sg == 0u) ? 2u : 1u;
+    uint oa0, ob0, sl0, sr0, mb0;
+    uint oa1, ob1, sl1, sr1, mb1;
+    uint oa2, ob2, sl2, sr2, mb2;
+    PRECOMP_STEP((r << 2u) + q0, lane, oa0, ob0, sl0, sr0, mb0)
+    PRECOMP_STEP((r << 2u) + q1, lane, oa1, ob1, sl1, sr1, mb1)
+    PRECOMP_STEP((r << 2u) + q2, lane, oa2, ob2, sl2, sr2, mb2)
+    uint km0 = (sg == 0u) ? 0x229C08B7u : ((sg == 1u) ? 0xEF93FDEDu : 0x1CBE79B1u);
+    uint km1 = (sg == 0u) ? 0x1721C301u : ((sg == 1u) ? 0x229C08B7u : 0xEF93FDEDu);
+    uint km2 = (sg == 0u) ? 0x1CBE79B1u : 0x1721C301u;
+#endif
+
+#elif NUM_WAVES == 2
+    const uint dst_off = (row_loc << 3u) + (sg << 1u);
+#if CODE_ID == 0 || CODE_ID == 3
+    const uint off_prev = (((r + 15u) & 15u) << 5u) + lane;
+    const uint off_curr = (r << 5u) + lane;
+#if CODE_ID == 3
+    const uint off_fine = ((16u + r) << 5u) + lane;
+#endif
+#else
+    const uint q0    = sg << 1u;
+    const uint step0 = (r << 2u) + q0;
+    uint oa0, ob0, sl0, sr0, mb0;
+    uint oa1, ob1, sl1, sr1, mb1;
+    PRECOMP_STEP(step0,      lane, oa0, ob0, sl0, sr0, mb0)
+    PRECOMP_STEP(step0 + 1u, lane, oa1, ob1, sl1, sr1, mb1)
+    uint km0 = (sg == 0u) ? 0x229C08B7u : 0x1CBE79B1u;
+    uint km1 = (sg == 0u) ? 0x1721C301u : 0xEF93FDEDu;
+#endif
+
+#else /* NUM_WAVES == 1 */
+    const uint dst_off = row_loc << 3u;
+#if CODE_ID == 0 || CODE_ID == 3
+    const uint off_prev = (((r + 15u) & 15u) << 5u) + lane;
+    const uint off_curr = (r << 5u) + lane;
+#if CODE_ID == 3
+    const uint off_fine = ((16u + r) << 5u) + lane;
+#endif
+#elif CODE_ID == 1
+    const uint g    = r >> 2u;
+    const uint rmod = r & 3u;
+    const uint b    = g * 5u;
+    uint wi0, wi1, wi2;
+    if (rmod == 0u)      { wi0 = (b == 0u) ? 19u : (b - 1u); wi1 = b;      wi2 = b + 1u; }
+    else if (rmod == 1u) { wi0 = b;                          wi1 = b + 1u; wi2 = b + 2u; }
+    else if (rmod == 2u) { wi0 = b + 1u;                     wi1 = b + 2u; wi2 = b + 3u; }
+    else                 { wi0 = b + 3u;                     wi1 = b + 4u; wi2 = b + 4u; }
+    const uint off0 = (wi0 << 5u) + lane;
+    const uint off1 = (wi1 << 5u) + lane;
+    const uint off2 = (wi2 << 5u) + lane;
+    const bool pair_odd = ((r_pair & 1u) != 0u);
+#elif CODE_ID == 2
+    const uint b = r_pair * 3u;
+    const uint off0 = (((half_id == 0u) ? ((b == 0u) ? 23u : (b - 1u)) : b) << 5u) + lane;
+    const uint off1 = (((half_id == 0u) ? b : (b + 1u)) << 5u) + lane;
+    const uint off2 = (((half_id == 0u) ? (b + 1u) : (b + 2u)) << 5u) + lane;
+#endif
+#endif
+
+    coopmat<int, gl_ScopeSubgroup, 64, COOP_N, gl_MatrixUseAccumulator> mC =
+        coopmat<int, gl_ScopeSubgroup, 64, COOP_N, gl_MatrixUseAccumulator>(0);
+
+    for (uint kt = 0u; kt < pc.n_ktiles; kt++) {
+        QvkPbU32Ro t0 = QvkPbU32Ro(cur_bda);
+        QvkPbU32Ro t1 = QvkPbU32Ro(cur_bda + uint64_t(TILE_U32 * 4u));
+        cur_bda += uint64_t(TILE_U32 * 8u);
+
+#if DBL_BUF == 1
+        const uint buf_base = (kt & 1u) << 9u;
+#else
+        const uint buf_base = 0u;
+#endif
+
+#if NUM_WAVES == 4
+        const uint dst = buf_base + dst_off;
+#if CODE_ID == 0 || CODE_ID == 3
+        uint x0, x1;
+        if (sg == 3u) {
+            x0 = t0.v[off_curr];
+            x1 = t1.v[off_curr];
+        } else {
+            x0 = (t0.v[off_prev] << sh_l) | (t0.v[off_curr] >> sh_r);
+            x1 = (t1.v[off_prev] << sh_l) | (t1.v[off_curr] >> sh_r);
+        }
+#else
+        uint x0 = (t0.v[off_a] << sh_l) | ((t0.v[off_b] >> sh_r) & mask_b);
+        uint x1 = (t1.v[off_a] << sh_l) | ((t1.v[off_b] >> sh_r) & mask_b);
+#endif
+#if CODE_ID != 3
+        FQ_SYAV_STORE_U32(dst + 0u, x0, k_mul)
+        FQ_SYAV_STORE_U32(dst + 4u, x1, k_mul)
+#else
+        FQ_T4_STORE_U32(dst + 0u, x0, k0, k1, t0.v[off_fine] >> fw_shift)
+        FQ_T4_STORE_U32(dst + 4u, x1, k0, k1, t1.v[off_fine] >> fw_shift)
+#endif
+
+#elif NUM_WAVES == 3
+        const uint rb = buf_base + row_base;
+#if CODE_ID == 0
+        if (sg == 0u) {
+            uint wp0 = t0.v[off_prev], wc0 = t0.v[off_curr];
+            FQ_SYAV_STORE_U32(rb + 0u, FQ_WIN32(wp0, wc0,  8u), 0x229C08B7u)
+            FQ_SYAV_STORE_U32(rb + 1u, FQ_WIN32(wp0, wc0, 16u), 0x1721C301u)
+            FQ_SYAV_STORE_U32(rb + 2u, FQ_WIN32(wp0, wc0, 24u), 0x1CBE79B1u)
+        } else if (sg == 1u) {
+            uint wc0 = t0.v[off_curr];
+            uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr];
+            FQ_SYAV_STORE_U32(rb + 3u, wc0,                     0xEF93FDEDu)
+            FQ_SYAV_STORE_U32(rb + 4u, FQ_WIN32(wp1, wc1,  8u), 0x229C08B7u)
+            FQ_SYAV_STORE_U32(rb + 5u, FQ_WIN32(wp1, wc1, 16u), 0x1721C301u)
+        } else {
+            uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr];
+            FQ_SYAV_STORE_U32(rb + 6u, FQ_WIN32(wp1, wc1, 24u), 0x1CBE79B1u)
+            FQ_SYAV_STORE_U32(rb + 7u, wc1,                     0xEF93FDEDu)
+        }
+#elif CODE_ID == 3
+        if (sg == 0u) {
+            uint wp0 = t0.v[off_prev], wc0 = t0.v[off_curr], fw0 = t0.v[off_fine];
+            FQ_T4_STORE_U32(rb + 0u, FQ_WIN32(wp0, wc0,  8u), 0xA4B0A0D3u, 0xCA260199u, fw0)
+            FQ_T4_STORE_U32(rb + 1u, FQ_WIN32(wp0, wc0, 16u), 0x56A38BFBu, 0xE0A3BAE7u, fw0 >> 2u)
+            FQ_T4_STORE_U32(rb + 2u, FQ_WIN32(wp0, wc0, 24u), 0x67BC822Du, 0x30541CA5u, fw0 >> 4u)
+        } else if (sg == 1u) {
+            uint wc0 = t0.v[off_curr], fw0 = t0.v[off_fine];
+            uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr], fw1 = t1.v[off_fine];
+            FQ_T4_STORE_U32(rb + 3u, wc0,                     0xED744423u, 0x6764AA37u, fw0 >> 6u)
+            FQ_T4_STORE_U32(rb + 4u, FQ_WIN32(wp1, wc1,  8u), 0xA4B0A0D3u, 0xCA260199u, fw1)
+            FQ_T4_STORE_U32(rb + 5u, FQ_WIN32(wp1, wc1, 16u), 0x56A38BFBu, 0xE0A3BAE7u, fw1 >> 2u)
+        } else {
+            uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr], fw1 = t1.v[off_fine];
+            FQ_T4_STORE_U32(rb + 6u, FQ_WIN32(wp1, wc1, 24u), 0x67BC822Du, 0x30541CA5u, fw1 >> 4u)
+            FQ_T4_STORE_U32(rb + 7u, wc1,                     0xED744423u, 0x6764AA37u, fw1 >> 6u)
+        }
+#else
+        if (sg == 0u) {
+            uint x0 = (t0.v[oa0] << sl0) | ((t0.v[ob0] >> sr0) & mb0);
+            uint x1 = (t0.v[oa1] << sl1) | ((t0.v[ob1] >> sr1) & mb1);
+            uint x2 = (t0.v[oa2] << sl2) | ((t0.v[ob2] >> sr2) & mb2);
+            FQ_SYAV_STORE_U32(rb + 0u, x0, km0)
+            FQ_SYAV_STORE_U32(rb + 1u, x1, km1)
+            FQ_SYAV_STORE_U32(rb + 2u, x2, km2)
+        } else if (sg == 1u) {
+            uint x0 = (t0.v[oa0] << sl0) | ((t0.v[ob0] >> sr0) & mb0);
+            uint x1 = (t1.v[oa1] << sl1) | ((t1.v[ob1] >> sr1) & mb1);
+            uint x2 = (t1.v[oa2] << sl2) | ((t1.v[ob2] >> sr2) & mb2);
+            FQ_SYAV_STORE_U32(rb + 3u, x0, km0)
+            FQ_SYAV_STORE_U32(rb + 4u, x1, km1)
+            FQ_SYAV_STORE_U32(rb + 5u, x2, km2)
+        } else {
+            uint x0 = (t1.v[oa0] << sl0) | ((t1.v[ob0] >> sr0) & mb0);
+            uint x1 = (t1.v[oa1] << sl1) | ((t1.v[ob1] >> sr1) & mb1);
+            FQ_SYAV_STORE_U32(rb + 6u, x0, km0)
+            FQ_SYAV_STORE_U32(rb + 7u, x1, km1)
+        }
+#endif
+
+#elif NUM_WAVES == 2
+        const uint dst = buf_base + dst_off;
+#if CODE_ID == 0
+        uint wp0 = t0.v[off_prev], wc0 = t0.v[off_curr];
+        uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr];
+        if (sg == 0u) {
+            FQ_SYAV_STORE_U32(dst + 0u, FQ_WIN32(wp0, wc0,  8u), 0x229C08B7u)
+            FQ_SYAV_STORE_U32(dst + 1u, FQ_WIN32(wp0, wc0, 16u), 0x1721C301u)
+            FQ_SYAV_STORE_U32(dst + 4u, FQ_WIN32(wp1, wc1,  8u), 0x229C08B7u)
+            FQ_SYAV_STORE_U32(dst + 5u, FQ_WIN32(wp1, wc1, 16u), 0x1721C301u)
+        } else {
+            FQ_SYAV_STORE_U32(dst + 0u, FQ_WIN32(wp0, wc0, 24u), 0x1CBE79B1u)
+            FQ_SYAV_STORE_U32(dst + 1u, wc0,                     0xEF93FDEDu)
+            FQ_SYAV_STORE_U32(dst + 4u, FQ_WIN32(wp1, wc1, 24u), 0x1CBE79B1u)
+            FQ_SYAV_STORE_U32(dst + 5u, wc1,                     0xEF93FDEDu)
+        }
+#elif CODE_ID == 3
+        uint wp0 = t0.v[off_prev], wc0 = t0.v[off_curr], fw0 = t0.v[off_fine];
+        uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr], fw1 = t1.v[off_fine];
+        if (sg == 0u) {
+            FQ_T4_STORE_U32(dst + 0u, FQ_WIN32(wp0, wc0,  8u), 0xA4B0A0D3u, 0xCA260199u, fw0)
+            FQ_T4_STORE_U32(dst + 1u, FQ_WIN32(wp0, wc0, 16u), 0x56A38BFBu, 0xE0A3BAE7u, fw0 >> 2u)
+            FQ_T4_STORE_U32(dst + 4u, FQ_WIN32(wp1, wc1,  8u), 0xA4B0A0D3u, 0xCA260199u, fw1)
+            FQ_T4_STORE_U32(dst + 5u, FQ_WIN32(wp1, wc1, 16u), 0x56A38BFBu, 0xE0A3BAE7u, fw1 >> 2u)
+        } else {
+            FQ_T4_STORE_U32(dst + 0u, FQ_WIN32(wp0, wc0, 24u), 0x67BC822Du, 0x30541CA5u, fw0 >> 4u)
+            FQ_T4_STORE_U32(dst + 1u, wc0,                     0xED744423u, 0x6764AA37u, fw0 >> 6u)
+            FQ_T4_STORE_U32(dst + 4u, FQ_WIN32(wp1, wc1, 24u), 0x67BC822Du, 0x30541CA5u, fw1 >> 4u)
+            FQ_T4_STORE_U32(dst + 5u, wc1,                     0xED744423u, 0x6764AA37u, fw1 >> 6u)
+        }
+#else
+        uint x0a = (t0.v[oa0] << sl0) | ((t0.v[ob0] >> sr0) & mb0);
+        uint x1a = (t0.v[oa1] << sl1) | ((t0.v[ob1] >> sr1) & mb1);
+        uint x0b = (t1.v[oa0] << sl0) | ((t1.v[ob0] >> sr0) & mb0);
+        uint x1b = (t1.v[oa1] << sl1) | ((t1.v[ob1] >> sr1) & mb1);
+        FQ_SYAV_STORE_U32(dst + 0u, x0a, km0)
+        FQ_SYAV_STORE_U32(dst + 1u, x1a, km1)
+        FQ_SYAV_STORE_U32(dst + 4u, x0b, km0)
+        FQ_SYAV_STORE_U32(dst + 5u, x1b, km1)
+#endif
+
+#else /* NUM_WAVES == 1 */
+        const uint dst = dst_off;
+#if CODE_ID == 0
+        uint wp0 = t0.v[off_prev], wc0 = t0.v[off_curr];
+        FQ_SYAV_STORE_U32(dst + 0u, FQ_WIN32(wp0, wc0,  8u), 0x229C08B7u)
+        FQ_SYAV_STORE_U32(dst + 1u, FQ_WIN32(wp0, wc0, 16u), 0x1721C301u)
+        FQ_SYAV_STORE_U32(dst + 2u, FQ_WIN32(wp0, wc0, 24u), 0x1CBE79B1u)
+        FQ_SYAV_STORE_U32(dst + 3u, wc0,                     0xEF93FDEDu)
+        uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr];
+        FQ_SYAV_STORE_U32(dst + 4u, FQ_WIN32(wp1, wc1,  8u), 0x229C08B7u)
+        FQ_SYAV_STORE_U32(dst + 5u, FQ_WIN32(wp1, wc1, 16u), 0x1721C301u)
+        FQ_SYAV_STORE_U32(dst + 6u, FQ_WIN32(wp1, wc1, 24u), 0x1CBE79B1u)
+        FQ_SYAV_STORE_U32(dst + 7u, wc1,                     0xEF93FDEDu)
+#elif CODE_ID == 1
+        FQ_M16_T2P5_UNPACK(t0, dst + 0u)
+        FQ_M16_T2P5_UNPACK(t1, dst + 4u)
+#elif CODE_ID == 2
+        FQ_M16_T3_UNPACK(t0, dst + 0u)
+        FQ_M16_T3_UNPACK(t1, dst + 4u)
+#elif CODE_ID == 3
+        uint wp0 = t0.v[off_prev], wc0 = t0.v[off_curr], fw0 = t0.v[off_fine];
+        FQ_T4_STORE_U32(dst + 0u, FQ_WIN32(wp0, wc0,  8u), 0xA4B0A0D3u, 0xCA260199u, fw0)
+        FQ_T4_STORE_U32(dst + 1u, FQ_WIN32(wp0, wc0, 16u), 0x56A38BFBu, 0xE0A3BAE7u, fw0 >> 2u)
+        FQ_T4_STORE_U32(dst + 2u, FQ_WIN32(wp0, wc0, 24u), 0x67BC822Du, 0x30541CA5u, fw0 >> 4u)
+        FQ_T4_STORE_U32(dst + 3u, wc0,                     0xED744423u, 0x6764AA37u, fw0 >> 6u)
+        uint wp1 = t1.v[off_prev], wc1 = t1.v[off_curr], fw1 = t1.v[off_fine];
+        FQ_T4_STORE_U32(dst + 4u, FQ_WIN32(wp1, wc1,  8u), 0xA4B0A0D3u, 0xCA260199u, fw1)
+        FQ_T4_STORE_U32(dst + 5u, FQ_WIN32(wp1, wc1, 16u), 0x56A38BFBu, 0xE0A3BAE7u, fw1 >> 2u)
+        FQ_T4_STORE_U32(dst + 6u, FQ_WIN32(wp1, wc1, 24u), 0x67BC822Du, 0x30541CA5u, fw1 >> 4u)
+        FQ_T4_STORE_U32(dst + 7u, wc1,                     0xED744423u, 0x6764AA37u, fw1 >> 6u)
+#endif
+#endif
+
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared,
+                       gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+
+        /* Adreno 840v2 libllvm-qgl Guardrail G7 (#1283): when loading coopmat<int8_t> from a
+         * uint32[] pointer (G1: zero 8-bit storage caps), OpAccessChain scales element offsets
+         * (buf_base, x_off) by sizeof(uint)=4B, whereas OpCooperativeMatrixLoadKHR scales its
+         * Stride operand by sizeof(int8_t)=1B. Pass row strides in int8 elements (32u, STRIP_M)! */
+        coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA;
+        coopmat<int8_t, gl_ScopeSubgroup, 32, COOP_N, gl_MatrixUseB> mB;
+        coopMatLoad(mA, sW, buf_base, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, x_t, x_off, STRIP_M, gl_CooperativeMatrixLayoutRowMajor);
+        x_off += (STRIP_M << 3u); /* 32 rows * (STRIP_M / 4) uint32s */
+
+        mC = coopMatMulAdd(mA, mB, mC);
+
+#if DBL_BUF == 0
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared,
+                       gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+#endif
+    }
+
+    /* Load c_base_i32 AFTER K-loop so it occupies 0 GPRs across K-tiles (G5 occupancy!) */
+    const uint c_off = QvkPbGemmTaskBuf(pc.meta_bda).v[pc.task_base + gl_WorkGroupID.y].c_base_i32
+                     + tile_x * (64u * STRIP_M) + sg * uint(COOP_N);
+    coopMatStore(mC, c_t, c_off, STRIP_M, gl_CooperativeMatrixLayoutRowMajor);
+}

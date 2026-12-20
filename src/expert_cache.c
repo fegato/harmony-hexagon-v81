@@ -335,6 +335,7 @@ struct q4_expert_cache {
     _Atomic uint32_t    d05_active_slots;   /* <5 ns has_ahead==0 fast-path counter */
     q4_d05_mailbox_t   *d05_mb;             /* Uncached 48 KiB tail of Q4_RGN_EXP_SLOT_TABLE */
     q4_d05_predictor_t *d05_pred;           /* Host ErrorHistoryRing + K1/K4/K8 MLP */
+    q4_d05_hot_gate_t   d05_hot_gate;       /* v2.0 (#1222 Anemll): hot-cache auto-disable hysteresis */
     uint64_t            d05_last_pf_seq;
     uint64_t            d05_last_actual_seq;
     uint32_t            d05_dsp_auto_skips_base;
@@ -1275,6 +1276,7 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     ec->cur_freq_weight    = 1.0;
     ec->last_layer_id      = UINT32_MAX;
     ec->prefill_cold_admit = true;
+    q4_d05_hot_gate_init(&ec->d05_hot_gate);
 
     ec->locs       = (q4_expert_loc_t *)malloc(ec->num_experts_total * sizeof(q4_expert_loc_t));
     ec->key_to_t1  = (uint32_t *)malloc(ec->num_experts_total * sizeof(uint32_t));
@@ -1658,6 +1660,56 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
             for (uint32_t c = 0; c < ec->num_classes; c++) {
                 double frac = tot_d ? (((double)class_counts[c] * (double)ec->t2_cls[c].stride_bytes) / (double)tot_d) : 0.0;
                 rem[c] = (uint32_t)((frac * (double)tot_b) / (double)ec->t2_cls[c].stride_bytes);
+            }
+        }
+    }
+
+    /* #1239: Guarantee a single-layer top size class (e.g. blk.40 MTP 256 x 1,728 KiB Q4_K)
+     * holds all <= experts_per_layer experts across T1+T2 dma40 when the top-up is <= 12.5%
+     * of T2 RAM (~1.3% on 16 GB SM8850), eliminating both 256-miss wave ENOSPC and UFS thrashing! */
+    if (ec->num_classes > 1u) {
+        bool t2_has_ext40 = false;
+        for (uint32_t ch = 0; ch < num_t2_chunks; ch++) {
+            if (q4_va_is_ext40(t2_chunks[ch].dsp_addr)) { t2_has_ext40 = true; break; }
+        }
+        const uint32_t top_ci = ec->num_classes - 1u;
+        const uint32_t top_wave_floor = (class_counts[top_ci] < ec->experts_per_layer)
+                                      ? class_counts[top_ci] : ec->experts_per_layer;
+        const uint32_t top_have = ec->t1_cls[top_ci].total_slots + rem[top_ci];
+        if (t2_has_ext40 && top_wave_floor > 0u && top_have < top_wave_floor) {
+            const uint32_t shortfall = top_wave_floor - top_have;
+            const uint64_t top_st    = (uint64_t)ec->t2_cls[top_ci].stride_bytes;
+            const uint64_t extra_b   = (uint64_t)shortfall * top_st;
+            if (extra_b > 0ULL && extra_b <= tot_b / 8ULL) {
+                uint64_t lower_b = 0ULL;
+                for (uint32_t c = 0; c < top_ci; c++) {
+                    if (rem[c] > 1u) {
+                        lower_b += (uint64_t)(rem[c] - 1u) * (uint64_t)ec->t2_cls[c].stride_bytes;
+                    }
+                }
+                if (lower_b >= extra_b) {
+                    uint64_t reclaimed_b = 0ULL;
+                    for (uint32_t c = 0; c < top_ci && reclaimed_b < extra_b; c++) {
+                        if (rem[c] <= 1u) continue;
+                        uint64_t st = (uint64_t)ec->t2_cls[c].stride_bytes;
+                        uint64_t avail_c_b = (uint64_t)(rem[c] - 1u) * st;
+                        double frac_c = (double)avail_c_b / (double)lower_b;
+                        uint32_t trim = (uint32_t)ceil((frac_c * (double)extra_b) / (double)st);
+                        if (trim > rem[c] - 1u) trim = rem[c] - 1u;
+                        rem[c] -= trim;
+                        reclaimed_b += (uint64_t)trim * st;
+                    }
+                    for (uint32_t c = 0; c < top_ci && reclaimed_b < extra_b; c++) {
+                        uint64_t st = (uint64_t)ec->t2_cls[c].stride_bytes;
+                        while (rem[c] > 1u && reclaimed_b < extra_b) {
+                            rem[c]--;
+                            reclaimed_b += st;
+                        }
+                    }
+                    uint32_t add_top = (uint32_t)(reclaimed_b / top_st);
+                    if (add_top > shortfall) add_top = shortfall;
+                    rem[top_ci] += add_top;
+                }
             }
         }
     }
@@ -3101,6 +3153,9 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
     ec->stat_turn_t1_hits += mb->n_hits;
     ec->stat_lookups      += mb->n_hits;
     ec->stat_turn_lookups += mb->n_hits;
+    if (mb->batch_k <= Q4_D05_MAX_K) {
+        (void)q4_d05_hot_gate_observe(&ec->d05_hot_gate, n);
+    }
 
     /* #963/#965/#938 §4: <5 ns has_ahead==0 fast path!
      * When D0.5 staging has active slots, cancel/expire False Positives BEFORE matching TPs
@@ -3538,8 +3593,22 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
         }
         bool staged_in_t2 = false;
         uint32_t retry_tid = EC_INVALID_SLOT;
-        if (use_unified_dma40 ||
-            stage_into_t1_locked(ec, lid, eid, key, &t, &sid, true, cold_prefill, true) != 0) {
+        bool need_retry_loop = false;
+        if (use_unified_dma40) {
+            need_retry_loop = true;
+        } else if (stage_into_t1_locked(ec, lid, eid, key, &t, &sid, true, cold_prefill, true) != 0) {
+            /* #1239: Preserve #843 scan resistance while T1 has evictable slots, but if 100% of
+             * T1 slots in [ci..top_ci] are busy/pinned during a large cold_prefill wave (e.g.
+             * blk.40 MTP_CATCHUP), spill into evictable ext40 T2 slots instead of ENOSPC! */
+            if (ec->t2_mode == Q4_T2_DMA40 && ec->t2_slots && ec->t2_total > 0u &&
+                stage_into_t2_dma40_locked(ec, lid, eid, key, &t, &retry_tid,
+                                           true, cold_prefill, false, false, true) == 0) {
+                staged_in_t2 = true;
+            } else {
+                need_retry_loop = true;
+            }
+        }
+        if (need_retry_loop) {
             /* If all dynamic slots are momentarily held by DSP hits, enqueue pending tasks
              * so DSP drains & drops hit ref_counts, then retry. */
             if (n_tasks > 0) {
@@ -3572,6 +3641,13 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
                         break;
                     }
                     if (stage_into_t1_locked(ec, lid, eid, key, &t, &sid, true, cold_prefill, true) == 0) {
+                        staged_ok = 0;
+                        break;
+                    }
+                    if (ec->t2_mode == Q4_T2_DMA40 && ec->t2_slots && ec->t2_total > 0u &&
+                        stage_into_t2_dma40_locked(ec, lid, eid, key, &t, &retry_tid,
+                                                   true, cold_prefill, false, false, true) == 0) {
+                        staged_in_t2 = true;
                         staged_ok = 0;
                         break;
                     }
@@ -4222,6 +4298,14 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
                                                         &fb_slot, true, cold_prefill, true) == 0) {
                             if (ec->n_t1_wave_pins < Q4_MAX_MISSES_PER_LAYER) {
                                 ec->t1_wave_pins[ec->n_t1_wave_pins++] = fb_slot;
+                            }
+                            fb_ok = true;
+                        } else if (ec->t2_mode == Q4_T2_DMA40 && ec->t2_slots && ec->t2_total > 0u &&
+                                   stage_into_t2_dma40_locked(ec, sw->lid, sw->eid, sw->key, &fb_t,
+                                                              &fb_slot, true, cold_prefill,
+                                                              false, false, true) == 0) {
+                            if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
+                                ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = fb_slot;
                             }
                             fb_ok = true;
                         }
@@ -4955,6 +5039,66 @@ bool q4_ecache_can_fit_all(const q4_expert_cache_t *ec) {
     bool fit = ec_can_fit_all_locked(ec);
     pthread_mutex_unlock(&m->mu);
     return fit;
+}
+
+uint32_t q4_ecache_layer_wave_cap(const q4_expert_cache_t *ec, uint32_t layer_id) {
+    if (!ec || ec->experts_per_layer == 0u || ec->num_classes == 0u) return 0u;
+    if (layer_id >= ec->num_layers) return ec->experts_per_layer;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    if (ec->all_experts_pinned) {
+        uint32_t epl = ec->experts_per_layer;
+        pthread_mutex_unlock(&m->mu);
+        return epl;
+    }
+    const bool use_t2_va = (ec->t2_mode == Q4_T2_DMA40) && ec->t2_slots && ec->t2_total > 0u;
+    uint32_t t2_dyn[EC_MAX_CLASSES] = {0};
+    if (use_t2_va) {
+        for (uint32_t tid = 0u; tid < ec->t2_total; tid++) {
+            const ec_t2_slot_t *ts = &ec->t2_slots[tid];
+            if (ts->seg != EC_SEG_PINNED && q4_va_is_ext40(ts->dsp_addr) &&
+                ts->size_class < ec->num_classes) {
+                t2_dyn[ts->size_class]++;
+            }
+        }
+    }
+    uint32_t layer_cnt[EC_MAX_CLASSES] = {0};
+    uint32_t layer_pin[EC_MAX_CLASSES] = {0};
+    const uint32_t base_k = layer_id * ec->experts_per_layer;
+    for (uint32_t e = 0u; e < ec->experts_per_layer; e++) {
+        uint32_t k = base_k + e;
+        if (k >= ec->num_experts_total) break;
+        uint8_t ci = ec->key_class[k];
+        if (ci >= ec->num_classes) ci = (uint8_t)(ec->num_classes - 1u);
+        layer_cnt[ci]++;
+        uint32_t s1 = ec->key_to_t1[k];
+        if (s1 < ec->t1_total && ec->t1_slots[s1].seg == EC_SEG_PINNED) {
+            layer_pin[ci]++;
+            continue;
+        }
+        if (use_t2_va) {
+            uint32_t s2 = ec->key_to_t2[k];
+            if (s2 < ec->t2_total && ec->t2_slots[s2].seg == EC_SEG_PINNED &&
+                q4_va_is_ext40(ec->t2_slots[s2].dsp_addr)) {
+                layer_pin[ci]++;
+            }
+        }
+    }
+    uint32_t safe_cap = ec->experts_per_layer;
+    uint32_t cum_dyn = 0u;
+    uint32_t suf_dyn_need = 0u;
+    for (int ci = (int)ec->num_classes - 1; ci >= 0; ci--) {
+        uint32_t t1_d = (ec->t1_cls[ci].total_slots > ec->t1_cls[ci].pinned_slots)
+                      ? (ec->t1_cls[ci].total_slots - ec->t1_cls[ci].pinned_slots) : 0u;
+        cum_dyn += t1_d + t2_dyn[ci];
+        uint32_t l_dyn = (layer_cnt[ci] > layer_pin[ci]) ? (layer_cnt[ci] - layer_pin[ci]) : 0u;
+        suf_dyn_need += l_dyn;
+        if (suf_dyn_need > 0u && cum_dyn < suf_dyn_need) {
+            if (cum_dyn < safe_cap) safe_cap = cum_dyn;
+        }
+    }
+    pthread_mutex_unlock(&m->mu);
+    return safe_cap;
 }
 
 int q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2) {
@@ -6355,6 +6499,7 @@ void q4_ecache_d05_reset_stats(q4_expert_cache_t *ec) {
     atomic_store_explicit(&ec->stat_d05_o1_swaps, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&ec->stat_d05_copy_promotes, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&ec->stat_d05_seqlock_skips, 0ULL, memory_order_relaxed);
+    q4_d05_hot_gate_init(&ec->d05_hot_gate);
 }
 
 void q4_ecache_d05_bind_mailbox(q4_expert_cache_t *ec,
@@ -6424,9 +6569,12 @@ bool q4_ecache_d05_poll(q4_expert_cache_t *ec) {
     ec->d05_dsp_short_circuits = __atomic_load_n(&mb->dsp_short_circuits, __ATOMIC_RELAXED);
     atomic_fetch_add_explicit(&ec->stat_d05_triggers, 1ULL, memory_order_relaxed);
 
-    /* Fast <200 ns pre-SGEMM short-circuit: 0 payload reads! */
+    /* Fast <200 ns pre-SGEMM short-circuit: 0 payload reads!
+     * v2.0 (#1222 Anemll v0.1.5): Also pause D0.5 planning when hot-cache gate is active! */
     const uint64_t full_mask = q4_d05_predictor_ring_full_mask(ec->d05_pred);
-    const bool fast_sc = ((flags & Q4_D05_FLAG_SHORT_CIRCUITED) != 0u) ||
+    const bool hot_paused = q4_d05_hot_gate_is_paused(&ec->d05_hot_gate);
+    const bool fast_sc = hot_paused ||
+                         ((flags & Q4_D05_FLAG_SHORT_CIRCUITED) != 0u) ||
                          (nc == 0u) ||
                          (tlay < 64u && ((full_mask >> tlay) & 1ULL) &&
                           ((float)cands[0].margin_q8_8 * (1.0f / 256.0f)) < Q4_D05_SHORT_CIRCUIT_MARGIN);
@@ -6434,6 +6582,7 @@ bool q4_ecache_d05_poll(q4_expert_cache_t *ec) {
         ec->d05_last_pf_seq = pseq;
         __atomic_store_n(&mb->pf_ack_seq, pseq, __ATOMIC_RELEASE);
         ec_arm64_dsb_osh();
+        if (hot_paused) ec->d05_hot_gate.skipped_polls++;
         atomic_fetch_add_explicit(&ec->stat_d05_short_circuits, 1ULL, memory_order_relaxed);
         return true;
     }

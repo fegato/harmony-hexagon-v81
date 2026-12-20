@@ -486,7 +486,9 @@ void q4_fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
         return;
     }
     if (use_hvx && code_id == FITQ_CODE_T4) {
-        if (step == 4u) {
+        if (step == 8u) {
+            q4_hvx_fitq_t4_tile32_k8_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else if (step == 4u) {
             q4_hvx_fitq_t4_tile32_k4_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
         } else if (step == 2u) {
             q4_hvx_fitq_t4_tile32_k2_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
@@ -645,30 +647,33 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     int32_t *acc_heap = NULL;
     int32_t *acc_pool = scratch->acc;
     const uint32_t n_workers = sess ? q4_session_n_workers(sess) : 1u;
+    const int can_k8 = (use_hvx && hdr->code_id == FITQ_CODE_T4 && nt >= 5u) ? 1 : 0;
+    const uint32_t max_step = can_k8 ? 8u : 4u;
     uint32_t splits = (n_bands < n_workers && n_workers > 1u) ? (n_workers / n_bands) : 1u;
     if (splits > 12u / n_bands) splits = 12u / n_bands;
     if (splits > n_kt) splits = n_kt;
     if (splits < 1u) splits = 1u;
     if (n_bands * splits > 12u) splits = 1u;
-    if (n_bands * splits > 12u) {
-        const size_t need_acc = (size_t)n_bands * splits * 4u * 512u * sizeof(int32_t);
+    if ((size_t)n_bands * splits * max_step > 48u) {
+        const size_t need_acc = (size_t)n_bands * splits * max_step * 512u * sizeof(int32_t);
         acc_heap = (int32_t *)fitq_alloc128(need_acc);
         if (!acc_heap) { free(outsign_heap); free(insign_heap); free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
         acc_pool = acc_heap;
     }
 
-    float sc_loc[4];
-    int32_t sum_loc[4];
+    float sc_loc[8];
+    int32_t sum_loc[8];
     float *xrot_heap = NULL;
     int8_t *xq_heap = NULL;
-    const int need_pad3_xq = (use_hvx && (nt & 3u) == 3u) ? 1 : 0;
+    const int need_pad_xq = (use_hvx && (((nt & 3u) == 3u) || (can_k8 && (nt & 7u) >= 5u))) ? 1 : 0;
     if (!preq_x && cols > 2048u) {
         xrot_heap = (float *)fitq_alloc128((size_t)cols * sizeof(float));
     }
-    if ((!preq_x || need_pad3_xq) && cols > 512u) {
-        xq_heap = (int8_t *)fitq_alloc128((size_t)4u * cols);
+    if ((!preq_x || need_pad_xq) && (size_t)max_step * cols > sizeof(scratch->xq)) {
+        xq_heap = (int8_t *)fitq_alloc128((size_t)max_step * cols);
     }
-    if ((!preq_x && cols > 2048u && !xrot_heap) || ((!preq_x || need_pad3_xq) && cols > 512u && !xq_heap)) {
+    if ((!preq_x && cols > 2048u && !xrot_heap) ||
+        ((!preq_x || need_pad_xq) && (size_t)max_step * cols > sizeof(scratch->xq) && !xq_heap)) {
         free(xrot_heap); free(xq_heap); free(acc_heap); free(outsign_heap); free(insign_heap); free(srow_heap); free(sc_heap);
         return Q4_ERR_INTERNAL;
     }
@@ -676,26 +681,43 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     int8_t *xq_buf = xq_heap   ? xq_heap   : scratch->xq;
 
     for (uint32_t t0 = 0u; t0 < nt; ) {
-        const uint32_t rem       = nt - t0;
-        /* Arm 27b: rem == 3 padded to single k4 pass (0-ULP exact, 33%-60% faster than k2+k1!). */
-        const uint32_t step_real = (rem >= 4u) ? 4u : ((rem == 3u && use_hvx) ? 3u : ((rem >= 2u) ? 2u : 1u));
-        const uint32_t step_run  = (step_real == 3u) ? 4u : step_real;
+        const uint32_t rem = nt - t0;
+        /* Wave 3C-2 (D1b) + Arm 27b: rem in [5..8] -> single k8 pass (t4 HVX); rem==3 -> k4 pass! */
+        uint32_t step_real, step_run;
+        if (can_k8 && rem >= 5u) {
+            step_real = (rem >= 8u) ? 8u : rem;
+            step_run  = 8u;
+        } else if (rem >= 4u) {
+            step_real = 4u;
+            step_run  = 4u;
+        } else if (rem == 3u && use_hvx) {
+            step_real = 3u;
+            step_run  = 4u;
+        } else if (rem >= 2u) {
+            step_real = 2u;
+            step_run  = 2u;
+        } else {
+            step_real = 1u;
+            step_run  = 1u;
+        }
         const int8_t  *cur_xq;
         const float   *cur_sc;
         const int32_t *cur_sum;
         if (preq_x) {
-            if (step_real == 3u) {
+            if (step_real < step_run) {
                 const int8_t *src_xq = preq_x + (size_t)t0 * cols;
                 if (xq_buf != src_xq) {
-                    memcpy(xq_buf, src_xq, (size_t)3u * cols);
+                    memcpy(xq_buf, src_xq, (size_t)step_real * cols);
                 }
-                memset(xq_buf + (size_t)3u * cols, 0, cols);
-                for (uint32_t s = 0u; s < 3u; ++s) {
+                memset(xq_buf + (size_t)step_real * cols, 0, (size_t)(step_run - step_real) * cols);
+                for (uint32_t s = 0u; s < step_real; ++s) {
                     sc_loc[s]  = preq_scale[t0 + s];
                     sum_loc[s] = preq_sum[t0 + s];
                 }
-                sc_loc[3]  = 0.0f;
-                sum_loc[3] = 0;
+                for (uint32_t s = step_real; s < step_run; ++s) {
+                    sc_loc[s]  = 0.0f;
+                    sum_loc[s] = 0;
+                }
                 cur_xq  = xq_buf;
                 cur_sc  = sc_loc;
                 cur_sum = sum_loc;
@@ -720,10 +742,12 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
                 q4_fitq_rot_in_inplace(xrot, cols, hdr->rot_in, in_signs);
                 q4_hvx_quant_vec_i8_sum(xrot, cols, xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
             }
-            if (step_real == 3u) {
-                memset(xq_buf + (size_t)3u * cols, 0, cols);
-                sc_loc[3]  = 0.0f;
-                sum_loc[3] = 0;
+            if (step_real < step_run) {
+                memset(xq_buf + (size_t)step_real * cols, 0, (size_t)(step_run - step_real) * cols);
+                for (uint32_t s = step_real; s < step_run; ++s) {
+                    sc_loc[s]  = 0.0f;
+                    sum_loc[s] = 0;
+                }
             }
             cur_xq  = xq_buf;
             cur_sc  = sc_loc;

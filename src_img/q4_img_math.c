@@ -22,6 +22,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 /* =========================================================================
  * 1. Exact IEEE FP16 / FP8_E4M3FN / Scale Exponent Decoding Tables
  * ========================================================================= */
@@ -115,6 +119,73 @@ static void *par_trampoline(void *p) {
     return NULL;
 }
 
+/* Persistent 7-worker CPU thread pool: eliminates >5,000 pthread_create/join stalls! */
+typedef struct img_tpool {
+    pthread_mutex_t dispatch_mu;
+    pthread_mutex_t mu;
+    pthread_cond_t  start_cv;
+    pthread_cond_t  done_cv;
+    pthread_t       ths[7];
+    uint32_t        n_workers;
+    uint64_t        gen;
+    par_fn_t        fn;
+    void           *arg;
+    uint32_t        active_nt;
+    uint32_t        done_cnt;
+    bool            inited;
+} img_tpool_t;
+
+static img_tpool_t    g_img_pool;
+static pthread_once_t g_img_pool_once = PTHREAD_ONCE_INIT;
+
+static void *img_tpool_worker(void *p) {
+    const uint32_t tid = (uint32_t)(uintptr_t)p;
+    uint64_t seen_gen = 0ULL;
+    for (;;) {
+        pthread_mutex_lock(&g_img_pool.mu);
+        while (g_img_pool.gen == seen_gen) {
+            pthread_cond_wait(&g_img_pool.start_cv, &g_img_pool.mu);
+        }
+        seen_gen = g_img_pool.gen;
+        par_fn_t fn      = g_img_pool.fn;
+        void    *arg     = g_img_pool.arg;
+        uint32_t nt      = g_img_pool.active_nt;
+        pthread_mutex_unlock(&g_img_pool.mu);
+
+        if (tid < nt && fn) {
+            fn(arg, tid, nt);
+        }
+
+        pthread_mutex_lock(&g_img_pool.mu);
+        g_img_pool.done_cnt++;
+        if (g_img_pool.done_cnt >= g_img_pool.n_workers) {
+            pthread_cond_signal(&g_img_pool.done_cv);
+        }
+        pthread_mutex_unlock(&g_img_pool.mu);
+    }
+    return NULL;
+}
+
+static void img_tpool_init_once(void) {
+    memset(&g_img_pool, 0, sizeof(g_img_pool));
+    pthread_mutex_init(&g_img_pool.dispatch_mu, NULL);
+    pthread_mutex_init(&g_img_pool.mu, NULL);
+    pthread_cond_init(&g_img_pool.start_cv, NULL);
+    pthread_cond_init(&g_img_pool.done_cv, NULL);
+    uint32_t nt = q4_img_num_cpu_threads();
+    if (nt > 8u) nt = 8u;
+    uint32_t nw = (nt > 1u) ? (nt - 1u) : 0u;
+    for (uint32_t i = 0u; i < nw; i++) {
+        if (pthread_create(&g_img_pool.ths[i], NULL, img_tpool_worker,
+                           (void *)(uintptr_t)(i + 1u)) != 0) {
+            break;
+        }
+        pthread_detach(g_img_pool.ths[i]);
+        g_img_pool.n_workers++;
+    }
+    g_img_pool.inited = true;
+}
+
 static void run_parallel(uint32_t n_tasks, par_fn_t fn, void *arg) {
     uint32_t nt = q4_img_num_cpu_threads();
     if (n_tasks < nt) nt = n_tasks;
@@ -122,6 +193,31 @@ static void run_parallel(uint32_t n_tasks, par_fn_t fn, void *arg) {
         fn(arg, 0u, 1u);
         return;
     }
+    pthread_once(&g_img_pool_once, img_tpool_init_once);
+    if (g_img_pool.inited && g_img_pool.n_workers > 0u &&
+        pthread_mutex_trylock(&g_img_pool.dispatch_mu) == 0) {
+        if (nt > g_img_pool.n_workers + 1u) nt = g_img_pool.n_workers + 1u;
+        pthread_mutex_lock(&g_img_pool.mu);
+        g_img_pool.fn        = fn;
+        g_img_pool.arg       = arg;
+        g_img_pool.active_nt = nt;
+        g_img_pool.done_cnt  = 0u;
+        g_img_pool.gen++;
+        pthread_cond_broadcast(&g_img_pool.start_cv);
+        pthread_mutex_unlock(&g_img_pool.mu);
+
+        fn(arg, 0u, nt);
+
+        pthread_mutex_lock(&g_img_pool.mu);
+        while (g_img_pool.done_cnt < g_img_pool.n_workers) {
+            pthread_cond_wait(&g_img_pool.done_cv, &g_img_pool.mu);
+        }
+        pthread_mutex_unlock(&g_img_pool.mu);
+        pthread_mutex_unlock(&g_img_pool.dispatch_mu);
+        return;
+    }
+
+    /* Fallback if called reentrantly/concurrently while pool is active */
     pthread_t  ths[8];
     par_slot_t slots[8];
     for (uint32_t t = 1u; t < nt; t++) {
@@ -130,7 +226,6 @@ static void run_parallel(uint32_t n_tasks, par_fn_t fn, void *arg) {
         slots[t].tid       = t;
         slots[t].n_threads = nt;
         if (pthread_create(&ths[t], NULL, par_trampoline, &slots[t]) != 0) {
-            /* Fallback: run remaining tasks inline */
             for (uint32_t j = 1u; j < t; j++) pthread_join(ths[j], NULL);
             for (uint32_t j = t; j < nt; j++) fn(arg, j, nt);
             fn(arg, 0u, nt);
@@ -169,7 +264,6 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
         return;
     }
     if (td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3) {
-        if (!g_fp8_lut_ready) init_fp8_e4m3_lut();
         const uint8_t *qrow = w_bytes + (size_t)row * K;
         const size_t scale_off = td->plane_off[1]
             ? (size_t)td->plane_off[1]
@@ -181,17 +275,40 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
             const uint8_t *sr = sc_base + (size_t)row * ng * sizeof(float);
             for (uint32_t g = 0u; g < ng; g++) {
                 const float s = rd_f32_le(sr + (size_t)g * 4u) * inv_sh;
-                const uint8_t *qg = qrow + (size_t)g * 64u;
-                float *og = out_row + (size_t)g * 64u;
-                for (uint32_t i = 0u; i < 64u; i++) og[i] = g_fp8_e4m3_lut[qg[i]] * s;
+                q4_arm64_fp8_e4m3_unpack_f32(qrow + (size_t)g * 64u,
+                                             out_row + (size_t)g * 64u, 64u, s);
             }
         } else {
             const float s = rd_f32_le(sc_base + (size_t)row * 4u) * inv_sh;
-            for (uint32_t k = 0u; k < K; k++) out_row[k] = g_fp8_e4m3_lut[qrow[k]] * s;
+            q4_arm64_fp8_e4m3_unpack_f32(qrow, out_row, K, s);
         }
         return;
     }
     if (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64) {
+        if (td->layout_mode == (uint8_t)Q4_LAYOUT_ROW_MAJOR) {
+            /* #1199/#1200 Chained-K Q8_ROW (+ optional FWHT-64):
+             * int8_t[N, K] at plane_off[0]=0, float32 scales at plane_off[1]=align128(N*K) */
+            const int8_t *qrow = (const int8_t *)(w_bytes + (size_t)row * K);
+            const size_t scale_off = td->plane_off[1]
+                ? (size_t)td->plane_off[1]
+                : ((((size_t)td->dims[0] * K) + 127u) & ~(size_t)127u);
+            const uint32_t sg = td->plane_off[2];
+            const uint8_t *sc_base = w_bytes + scale_off;
+            if (sg == 64u) {
+                const uint32_t ng = K >> 6;
+                const uint8_t *sr = sc_base + (size_t)row * ng * sizeof(float);
+                for (uint32_t g = 0u; g < ng; g++) {
+                    const float s = rd_f32_le(sr + (size_t)g * 4u) * inv_sh;
+                    const int8_t *qg = qrow + (size_t)g * 64u;
+                    float *og = out_row + (size_t)g * 64u;
+                    for (uint32_t i = 0u; i < 64u; i++) og[i] = (float)qg[i] * s;
+                }
+            } else {
+                const float s = rd_f32_le(sc_base + (size_t)row * 4u) * inv_sh;
+                for (uint32_t k = 0u; k < K; k++) out_row[k] = (float)qrow[k] * s;
+            }
+            return;
+        }
         const uint32_t tile_idx = row >> 5;
         const uint32_t r        = row & 31u;
         const size_t   tile_b   = (size_t)33u * K;
@@ -280,7 +397,36 @@ static void f32_gemm_worker(void *arg, uint32_t tid, uint32_t nt) {
             float c10 = b0, c11 = b1, c12 = b2, c13 = b3;
             float c20 = b0, c21 = b1, c22 = b2, c23 = b3;
             float c30 = b0, c31 = b1, c32 = b2, c33 = b3;
-            for (uint32_t k = 0u; k < K; k++) {
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            float32x4_t v00 = vdupq_n_f32(0.0f), v01 = v00, v02 = v00, v03 = v00;
+            float32x4_t v10 = v00, v11 = v00, v12 = v00, v13 = v00;
+            float32x4_t v20 = v00, v21 = v00, v22 = v00, v23 = v00;
+            float32x4_t v30 = v00, v31 = v00, v32 = v00, v33 = v00;
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t a0 = vld1q_f32(x0 + k);
+                const float32x4_t a1 = vld1q_f32(x1 + k);
+                const float32x4_t a2 = vld1q_f32(x2 + k);
+                const float32x4_t a3 = vld1q_f32(x3 + k);
+                const float32x4_t r0 = vld1q_f32(w0 + k);
+                const float32x4_t r1 = vld1q_f32(w1 + k);
+                const float32x4_t r2 = vld1q_f32(w2 + k);
+                const float32x4_t r3 = vld1q_f32(w3 + k);
+                v00 = vfmaq_f32(v00, a0, r0); v01 = vfmaq_f32(v01, a0, r1);
+                v02 = vfmaq_f32(v02, a0, r2); v03 = vfmaq_f32(v03, a0, r3);
+                v10 = vfmaq_f32(v10, a1, r0); v11 = vfmaq_f32(v11, a1, r1);
+                v12 = vfmaq_f32(v12, a1, r2); v13 = vfmaq_f32(v13, a1, r3);
+                v20 = vfmaq_f32(v20, a2, r0); v21 = vfmaq_f32(v21, a2, r1);
+                v22 = vfmaq_f32(v22, a2, r2); v23 = vfmaq_f32(v23, a2, r3);
+                v30 = vfmaq_f32(v30, a3, r0); v31 = vfmaq_f32(v31, a3, r1);
+                v32 = vfmaq_f32(v32, a3, r2); v33 = vfmaq_f32(v33, a3, r3);
+            }
+            c00 += vaddvq_f32(v00); c01 += vaddvq_f32(v01); c02 += vaddvq_f32(v02); c03 += vaddvq_f32(v03);
+            c10 += vaddvq_f32(v10); c11 += vaddvq_f32(v11); c12 += vaddvq_f32(v12); c13 += vaddvq_f32(v13);
+            c20 += vaddvq_f32(v20); c21 += vaddvq_f32(v21); c22 += vaddvq_f32(v22); c23 += vaddvq_f32(v23);
+            c30 += vaddvq_f32(v30); c31 += vaddvq_f32(v31); c32 += vaddvq_f32(v32); c33 += vaddvq_f32(v33);
+#endif
+            for (; k < K; k++) {
                 const float a0 = x0[k], a1 = x1[k], a2 = x2[k], a3 = x3[k];
                 const float v0 = w0[k], v1 = w1[k], v2 = w2[k], v3 = w3[k];
                 c00 += a0 * v0; c01 += a0 * v1; c02 += a0 * v2; c03 += a0 * v3;
@@ -307,7 +453,19 @@ static void f32_gemm_worker(void *arg, uint32_t tid, uint32_t nt) {
         for (; m < M; m++) {
             const float *xm = j->X + (size_t)m * K;
             float c0 = b0, c1 = b1, c2 = b2, c3 = b3;
-            for (uint32_t k = 0u; k < K; k++) {
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            float32x4_t q0 = vdupq_n_f32(0.0f), q1 = q0, q2 = q0, q3 = q0;
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t ax = vld1q_f32(xm + k);
+                q0 = vfmaq_f32(q0, ax, vld1q_f32(w0 + k));
+                q1 = vfmaq_f32(q1, ax, vld1q_f32(w1 + k));
+                q2 = vfmaq_f32(q2, ax, vld1q_f32(w2 + k));
+                q3 = vfmaq_f32(q3, ax, vld1q_f32(w3 + k));
+            }
+            c0 += vaddvq_f32(q0); c1 += vaddvq_f32(q1); c2 += vaddvq_f32(q2); c3 += vaddvq_f32(q3);
+#endif
+            for (; k < K; k++) {
                 const float ax = xm[k];
                 c0 += ax * w0[k]; c1 += ax * w1[k]; c2 += ax * w2[k]; c3 += ax * w3[k];
             }
@@ -322,7 +480,13 @@ static void f32_gemm_worker(void *arg, uint32_t tid, uint32_t nt) {
         for (uint32_t m = 0u; m < M; m++) {
             const float *xm = j->X + (size_t)m * K;
             float acc = bn;
-            for (uint32_t k = 0u; k < K; k++) acc += xm[k] * wn[k];
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            float32x4_t q = vdupq_n_f32(0.0f);
+            for (; k + 4u <= K; k += 4u) q = vfmaq_f32(q, vld1q_f32(xm + k), vld1q_f32(wn + k));
+            acc += vaddvq_f32(q);
+#endif
+            for (; k < K; k++) acc += xm[k] * wn[k];
             if (j->accum) j->Y[(size_t)m * ys + n] += acc;
             else          j->Y[(size_t)m * ys + n]  = acc;
         }
@@ -365,6 +529,43 @@ static void qgemm_worker(void *arg, uint32_t tid, uint32_t nt) {
     const uint32_t n_start = (uint32_t)(((uint64_t)N * tid) / nt);
     const uint32_t n_end   = (uint32_t)(((uint64_t)N * (tid + 1u)) / nt);
     if (n_start >= n_end) return;
+
+    /* Direct zero-scratch ARM64 NEON W4_G64 dot fast path for low-batch (M <= 4) */
+    if (j->td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 && M <= 4u && (K & 255u) == 0u) {
+        const float inv_sh = exp2_neg_bias(j->td->scale_exp_bias);
+        const uint32_t ng  = K >> 6;
+        const size_t tile_b = (size_t)17u * K;
+        for (uint32_t n = n_start; n < n_end; n++) {
+            const uint32_t tile_idx = n >> 5;
+            const uint32_t r        = n & 31u;
+            const uint8_t *tile     = j->w_bytes + (size_t)tile_idx * tile_b;
+            const uint8_t *qr       = tile + (size_t)r * (K >> 1);
+            const uint16_t *sr      = (const uint16_t *)(tile + (size_t)16u * K + (size_t)r * ng * 2u);
+            const float bn          = j->bias ? j->bias[n] : 0.0f;
+            for (uint32_t m = 0u; m < M; m++) {
+                float acc = bn + q4_arm64_dequant_w4g64_dot_f32(qr, sr, j->X + (size_t)m * K, K, inv_sh);
+                if (j->accum) j->Y[(size_t)m * ys + n] += acc;
+                else          j->Y[(size_t)m * ys + n]  = acc;
+            }
+        }
+        return;
+    }
+
+    /* Direct zero-scratch 8T ARM64 NEON BF16 matvec fast path for low-batch (M <= 4,
+     * e.g. Ming M=1 adaLN_w 15360x256: ~0.08 ms on 8T Oryon vs ~1.5 ms FastRPC BF16-HMX!) */
+    if (j->td->qtype == (uint16_t)Q4_QT_BF16 && M <= 4u) {
+        const uint16_t *w_rows = (const uint16_t *)j->w_bytes + (size_t)n_start * K;
+        const float    *b_rows = j->bias ? (j->bias + n_start) : NULL;
+        const uint32_t  nr     = n_end - n_start;
+        for (uint32_t m = 0u; m < M; m++) {
+            q4_arm64_bf16_matvec_f32(w_rows,
+                                     j->X + (size_t)m * K,
+                                     b_rows,
+                                     j->Y + (size_t)m * ys + n_start,
+                                     nr, K, j->accum ? 1u : 0u);
+        }
+        return;
+    }
 
     float *w_blk = (float *)malloc((size_t)4u * K * sizeof(float));
     if (!w_blk) return;
@@ -462,8 +663,12 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
     if (N == 0u || K == 0u) return Q4_IMG_ERR_ARG;
     if (y_stride < N) y_stride = N;
 
+    /* Tiny M<=4 W4_G64 MoE experts & M<=4 BF16 projections (e.g. M=1 adaLN_w 15360x256)
+     * run faster on 8T Oryon ARM64 NEON than 32-row padded FastRPC! */
+    const bool cpu_tiny_w4   = (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 && M <= 4u && (K & 255u) == 0u);
+    const bool cpu_tiny_bf16 = (td->qtype == (uint16_t)Q4_QT_BF16 && M <= 4u);
     /* Opportunistic Hexagon HMX dispatch when weight is already mapped in cDSP VA */
-    if (rpc && w_dsp_va != 0ULL) {
+    if (!cpu_tiny_w4 && !cpu_tiny_bf16 && rpc && w_dsp_va != 0ULL) {
         q4_img_dsp_caps_t caps;
         q4_img_fastrpc_get_caps(rpc, &caps);
         const bool k_ok = (td->qtype == (uint16_t)Q4_QT_BF16)
@@ -521,15 +726,95 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
         }
     }
 
-    qgemm_job_t job = { td, w_host, X, bias_f32, Y, M, N, K, y_stride, accum };
+    const float *x_cpu = X;
+    float *x_rot = NULL;
+    if ((td->flags & Q4_IMG_TFLAG_FWHT64) != 0u && (K & 63u) == 0u) {
+        x_rot = (float *)malloc((size_t)M * K * sizeof(float));
+        if (!x_rot) return Q4_IMG_ERR_OOM;
+        float signs[64];
+        const bool use_signs = (td->fwht_seed != 0u);
+        if (use_signs) {
+            if (td->fwht_seed == Q4_FWHT_SEED_CANONICAL) {
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    signs[i] = ((Q4_FWHT_SIGN_LO >> i) & 1ULL) ? -1.0f : 1.0f;
+                }
+            } else {
+                uint64_t st = (uint64_t)td->fwht_seed;
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                    z ^= (z >> 31);
+                    signs[i] = (z & 1ULL) ? -1.0f : 1.0f;
+                }
+            }
+        }
+        for (uint32_t m = 0u; m < M; m++) {
+            float *dst = x_rot + (size_t)m * K;
+            memcpy(dst, X + (size_t)m * K, (size_t)K * sizeof(float));
+            for (uint32_t b = 0u; b < K; b += 64u) {
+                float *p = dst + b;
+                if (use_signs) {
+                    for (uint32_t i = 0u; i < 64u; i++) p[i] *= signs[i];
+                }
+                for (uint32_t len = 1u; len < 64u; len <<= 1) {
+                    for (uint32_t i = 0u; i < 64u; i += (len << 1)) {
+                        for (uint32_t j = 0u; j < len; j++) {
+                            float a = p[i + j];
+                            float c = p[i + j + len];
+                            p[i + j]       = a + c;
+                            p[i + j + len] = a - c;
+                        }
+                    }
+                }
+                for (uint32_t i = 0u; i < 64u; i++) p[i] *= 0.125f;
+            }
+        }
+        x_cpu = x_rot;
+    }
+
+    qgemm_job_t job = { td, w_host, x_cpu, bias_f32, Y, M, N, K, y_stride, accum };
     const uint32_t work = (N >= 16u) ? (N / 4u) : 1u;
     run_parallel(work, qgemm_worker, &job);
+    free(x_rot);
     return Q4_IMG_OK;
 }
 
 /* =========================================================================
  * 5. Exact Norms, Activations, RoPE & Multi-Head / GQA Attention
  * ========================================================================= */
+
+typedef struct rms_rows_job {
+    const float *x;
+    const float *gamma;
+    float       *y;
+    uint32_t     n_rows;
+    uint32_t     dim;
+    float        eps;
+    double       inv_d;
+} rms_rows_job_t;
+
+static void rms_rows_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const rms_rows_job_t *j = (const rms_rows_job_t *)arg;
+    const uint32_t r0 = (uint32_t)(((uint64_t)j->n_rows * tid) / nt);
+    const uint32_t r1 = (uint32_t)(((uint64_t)j->n_rows * (tid + 1u)) / nt);
+    const uint32_t dim = j->dim;
+    for (uint32_t r = r0; r < r1; r++) {
+        const float *xr = j->x + (size_t)r * dim;
+        float       *yr = j->y + (size_t)r * dim;
+        double sum_sq = 0.0;
+        for (uint32_t i = 0u; i < dim; i++) {
+            double v = (double)xr[i];
+            sum_sq += v * v;
+        }
+        const float inv = (float)(1.0 / sqrt(sum_sq * j->inv_d + (double)j->eps));
+        if (j->gamma) {
+            for (uint32_t i = 0u; i < dim; i++) yr[i] = xr[i] * inv * j->gamma[i];
+        } else {
+            for (uint32_t i = 0u; i < dim; i++) yr[i] = xr[i] * inv;
+        }
+    }
+}
 
 void q4_img_rmsnorm_rows(const float *x,
                          const float *gamma,
@@ -538,22 +823,8 @@ void q4_img_rmsnorm_rows(const float *x,
                          uint32_t dim,
                          float eps) {
     if (!x || !y || n_rows == 0u || dim == 0u) return;
-    const double inv_d = 1.0 / (double)dim;
-    for (uint32_t r = 0u; r < n_rows; r++) {
-        const float *xr = x + (size_t)r * dim;
-        float       *yr = y + (size_t)r * dim;
-        double sum_sq = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) {
-            double v = (double)xr[i];
-            sum_sq += v * v;
-        }
-        const float inv = (float)(1.0 / sqrt(sum_sq * inv_d + (double)eps));
-        if (gamma) {
-            for (uint32_t i = 0u; i < dim; i++) yr[i] = xr[i] * inv * gamma[i];
-        } else {
-            for (uint32_t i = 0u; i < dim; i++) yr[i] = xr[i] * inv;
-        }
-    }
+    rms_rows_job_t job = { x, gamma, y, n_rows, dim, eps, 1.0 / (double)dim };
+    run_parallel((n_rows >= 32u) ? 8u : 1u, rms_rows_worker, &job);
 }
 
 void q4_img_layernorm_noaffine_rows(const float *x,
@@ -590,25 +861,198 @@ static void silu_worker(void *arg, uint32_t tid, uint32_t nt) {
     const silu_job_t *j = (const silu_job_t *)arg;
     const size_t i0 = (j->n * tid) / nt;
     const size_t i1 = (j->n * (tid + 1u)) / nt;
-    float *x = j->x;
-    for (size_t i = i0; i < i1; i++) {
-        float v = x[i];
-        x[i] = v / (1.0f + expf(-v));
-    }
+    q4_arm64_silu_f32(j->x + i0, i1 - i0);
 }
 
 void q4_img_silu_inplace(float *x, size_t n) {
     if (!x || n == 0u) return;
     if (n < 4096u) {
-        for (size_t i = 0u; i < n; i++) {
-            float v = x[i];
-            x[i] = v / (1.0f + expf(-v));
-        }
+        q4_arm64_silu_f32(x, n);
         return;
     }
     silu_job_t job = { x, n };
     run_parallel(8u, silu_worker, &job);
 }
+
+/* =========================================================================
+ * 5b. Portable C11 Fallbacks for ARM64 NEON Assembly Routines (non-aarch64)
+ * ========================================================================= */
+#if !defined(__aarch64__)
+
+void q4_arm64_wan_rmsnorm_chw_f32(const float *x,
+                                  const float *gamma,
+                                  float *y,
+                                  uint32_t C,
+                                  size_t sp,
+                                  size_t p_begin,
+                                  size_t p_end) {
+    if (!x || !gamma || !y || C == 0u || p_begin >= p_end) return;
+    const double sqrt_c = sqrt((double)C);
+    double sum_sq[64];
+    float  sc[64];
+    for (size_t pb = p_begin; pb < p_end; pb += 64u) {
+        const size_t n = (pb + 64u <= p_end) ? 64u : (p_end - pb);
+        for (size_t k = 0u; k < n; k++) sum_sq[k] = 0.0;
+        for (uint32_t c = 0u; c < C; c++) {
+            const float *xp = x + (size_t)c * sp + pb;
+            for (size_t k = 0u; k < n; k++) {
+                const double v = (double)xp[k];
+                sum_sq[k] += v * v;
+            }
+        }
+        for (size_t k = 0u; k < n; k++) {
+            double denom = sqrt(sum_sq[k]);
+            if (denom < 1e-12) denom = 1e-12;
+            sc[k] = (float)(sqrt_c / denom);
+        }
+        for (uint32_t c = 0u; c < C; c++) {
+            const float *xp = x + (size_t)c * sp + pb;
+            float       *yp = y + (size_t)c * sp + pb;
+            const float  gc = gamma[c];
+            for (size_t k = 0u; k < n; k++) {
+                yp[k] = xp[k] * sc[k] * gc;
+            }
+        }
+    }
+}
+
+void q4_arm64_silu_f32(float *x, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        float v = x[i];
+        x[i] = v / (1.0f + expf(-v));
+    }
+}
+
+void q4_arm64_im2col_3x3_f32(const float *r0,
+                             const float *r1,
+                             const float *r2,
+                             float *dst,
+                             size_t dst_stride_floats,
+                             uint32_t count) {
+    float *dc = dst;
+    for (uint32_t k = 0u; k < count; k++) {
+        dc[0] = r0[(int)k - 1]; dc[1] = r0[k]; dc[2] = r0[k + 1u];
+        dc[3] = r1[(int)k - 1]; dc[4] = r1[k]; dc[5] = r1[k + 1u];
+        dc[6] = r2[(int)k - 1]; dc[7] = r2[k]; dc[8] = r2[k + 1u];
+        dc += dst_stride_floats;
+    }
+}
+
+static uint16_t f32_to_bf16_rne(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+void q4_arm64_im2col_3x3_f32_to_bf16(const float *r0,
+                                     const float *r1,
+                                     const float *r2,
+                                     uint16_t *dst,
+                                     size_t dst_stride_u16,
+                                     uint32_t count) {
+    uint16_t *dc = dst;
+    for (uint32_t k = 0u; k < count; k++) {
+        dc[0] = f32_to_bf16_rne(r0[(int)k - 1]);
+        dc[1] = f32_to_bf16_rne(r0[k]);
+        dc[2] = f32_to_bf16_rne(r0[k + 1u]);
+        dc[3] = f32_to_bf16_rne(r1[(int)k - 1]);
+        dc[4] = f32_to_bf16_rne(r1[k]);
+        dc[5] = f32_to_bf16_rne(r1[k + 1u]);
+        dc[6] = f32_to_bf16_rne(r2[(int)k - 1]);
+        dc[7] = f32_to_bf16_rne(r2[k]);
+        dc[8] = f32_to_bf16_rne(r2[k + 1u]);
+        dc += dst_stride_u16;
+    }
+}
+
+void q4_arm64_scatter_add_f32(const float *y_blk,
+                              const float *res_chw,
+                              float *y_chw,
+                              size_t y_blk_stride,
+                              size_t chw_stride,
+                              uint32_t c_count,
+                              uint32_t m_count) {
+    for (uint32_t cb = 0u; cb < c_count; cb += 16u) {
+        const uint32_t ce = (cb + 16u <= c_count) ? (cb + 16u) : c_count;
+        for (uint32_t mb = 0u; mb < m_count; mb += 64u) {
+            const uint32_t me = (mb + 64u <= m_count) ? (mb + 64u) : m_count;
+            for (uint32_t co = cb; co < ce; co++) {
+                float *yo = y_chw + (size_t)co * chw_stride;
+                const float *ro = res_chw ? (res_chw + (size_t)co * chw_stride) : NULL;
+                if (ro) {
+                    for (uint32_t m = mb; m < me; m++) yo[m] = y_blk[(size_t)m * y_blk_stride + co] + ro[m];
+                } else {
+                    for (uint32_t m = mb; m < me; m++) yo[m] = y_blk[(size_t)m * y_blk_stride + co];
+                }
+            }
+        }
+    }
+}
+
+float q4_arm64_dequant_w4g64_dot_f32(const uint8_t *qr,
+                                     const uint16_t *sr_fp16,
+                                     const float *x,
+                                     uint32_t K,
+                                     float inv_sh) {
+    double acc = 0.0;
+    for (uint32_t c = 0u; c + 256u <= K; c += 256u) {
+        const uint8_t *blk = qr + (c >> 1);
+        const uint32_t g0  = c >> 6;
+        const float s0 = q4_img_fp16_to_f32(sr_fp16[g0 + 0u]) * inv_sh;
+        const float s1 = q4_img_fp16_to_f32(sr_fp16[g0 + 1u]) * inv_sh;
+        const float s2 = q4_img_fp16_to_f32(sr_fp16[g0 + 2u]) * inv_sh;
+        const float s3 = q4_img_fp16_to_f32(sr_fp16[g0 + 3u]) * inv_sh;
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint32_t i = 0u; i < 64u; i++) {
+            const uint8_t b0 = blk[i];
+            const uint8_t b1 = blk[i + 64u];
+            a0 += (double)(2 * (int)(b0 & 0x0Fu) - 15) * (double)x[c + i];
+            a1 += (double)(2 * (int)(b1 & 0x0Fu) - 15) * (double)x[c + 64u + i];
+            a2 += (double)(2 * (int)(b0 >> 4)    - 15) * (double)x[c + 128u + i];
+            a3 += (double)(2 * (int)(b1 >> 4)    - 15) * (double)x[c + 192u + i];
+        }
+        acc += a0 * (double)s0 + a1 * (double)s1 + a2 * (double)s2 + a3 * (double)s3;
+    }
+    return (float)acc;
+}
+
+void q4_arm64_fp8_e4m3_unpack_f32(const uint8_t *src_fp8,
+                                  float *dst_f32,
+                                  uint32_t n,
+                                  float scale) {
+    if (!g_fp8_lut_ready) init_fp8_e4m3_lut();
+    for (uint32_t i = 0u; i < n; i++) {
+        dst_f32[i] = g_fp8_e4m3_lut[src_fp8[i]] * scale;
+    }
+}
+
+void q4_arm64_bf16_matvec_f32(const uint16_t *w_bf16,
+                              const float *x,
+                              const float *bias_opt,
+                              float *y,
+                              uint32_t n_rows,
+                              uint32_t K,
+                              uint32_t accum) {
+    for (uint32_t r = 0u; r < n_rows; r++) {
+        const uint16_t *wr = w_bf16 + (size_t)r * K;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        uint32_t k = 0u;
+        for (; k + 4u <= K; k += 4u) {
+            s0 += q4_img_bf16_to_f32(wr[k + 0u]) * x[k + 0u];
+            s1 += q4_img_bf16_to_f32(wr[k + 1u]) * x[k + 1u];
+            s2 += q4_img_bf16_to_f32(wr[k + 2u]) * x[k + 2u];
+            s3 += q4_img_bf16_to_f32(wr[k + 3u]) * x[k + 3u];
+        }
+        float sum = (s0 + s1) + (s2 + s3);
+        for (; k < K; k++) sum += q4_img_bf16_to_f32(wr[k]) * x[k];
+        if (bias_opt) sum += bias_opt[r];
+        if (accum) y[r] += sum;
+        else       y[r]  = sum;
+    }
+}
+
+#endif /* !defined(__aarch64__) */
 
 void q4_img_apply_rope_interleaved(float *x,
                                    const float *cos_tab,

@@ -64,6 +64,7 @@ float    q4_img_fp16_to_f32(uint16_t h);
 float    q4_img_fp8_e4m3_to_f32(uint8_t code);
 uint32_t q4_img_num_cpu_threads(void);
 uint64_t q4_img_now_ns(void);
+uint64_t q4_img_mem_available_bytes(void);
 
 /* =========================================================================
  * 1. Q4IM Container Loader & Commercial License Guard (q4_img_loader.c)
@@ -320,6 +321,29 @@ int  q4_img_vae_decode_image(const q4_img_file_t *vae_file,
                              uint8_t *out_rgb_u8);        /* [out_h * out_w * 3] */
 
 /* Real 110-tensor AutoencoderKLQwenImage (WanVAE) FP32 RGBA [4, H*8, W*8] decoder (Gate P3) */
+typedef struct q4_img_vae_timing {
+    double im2col_ms;
+    double gemm_ms;
+    double other_ms;
+} q4_img_vae_timing_t;
+
+int  q4_img_wan_vae_decode_rgba_f32_ex(const q4_img_file_t *vae_file,
+                                       q4_img_fastrpc_t *rpc,
+                                       const float *latents_chw,  /* [16, h_lat, w_lat] */
+                                       uint32_t h_lat,
+                                       uint32_t w_lat,
+                                       bool divide_by_scaling_factor,
+                                       bool clamp_neg1_pos1,
+                                       float *out_rgba_f32,       /* [4, h_lat*8, w_lat*8] */
+                                       q4_img_vae_timing_t *out_timing);
+int  q4_img_wan_vae_decode_ocl_f32(const q4_img_file_t *vae_file,
+                                   const float *latents_chw,      /* [16, h_lat, w_lat] */
+                                   uint32_t h_lat,
+                                   uint32_t w_lat,
+                                   bool divide_by_scaling_factor,
+                                   bool clamp_neg1_pos1,
+                                   float *out_rgba_f32,           /* [4, h_lat*8, w_lat*8] */
+                                   q4_img_vae_timing_t *out_timing);
 int  q4_img_wan_vae_decode_rgba_f32(const q4_img_file_t *vae_file,
                                     q4_img_fastrpc_t *rpc,
                                     const float *latents_chw,  /* [16, h_lat, w_lat] */
@@ -328,6 +352,83 @@ int  q4_img_wan_vae_decode_rgba_f32(const q4_img_file_t *vae_file,
                                     bool divide_by_scaling_factor,
                                     bool clamp_neg1_pos1,
                                     float *out_rgba_f32);      /* [4, h_lat*8, w_lat*8] */
+
+/* Real AutoencoderKLFlux2 FP32 RGB [3, H, W] decoder (supports BOTH full [128,256,512,512]
+ * and FLUX.2-small-decoder [96,192,384,384] via dynamic shape dispatch!) */
+typedef struct q4_img_flux2_vae_resnet_idx {
+    uint32_t conv1_b, conv1_w;
+    uint32_t conv2_b, conv2_w;
+    bool     has_shortcut;
+    uint32_t sc_b, sc_w;
+    uint32_t norm1_b, norm1_w;
+    uint32_t norm2_b, norm2_w;
+    uint32_t c_in, c_out;
+} q4_img_flux2_vae_resnet_idx_t;
+
+typedef struct q4_img_flux2_vae_layout {
+    uint32_t                      c_stage[4]; /* [C0, C1, C2, C3] e.g. [96,192,384,384] or [128,256,512,512] */
+    uint32_t                      n_resnets;  /* resnets per up_block (2 or 3) */
+    bool                          has_post_quant;
+    uint32_t                      post_q_b, post_q_w;
+    uint32_t                      conv_in_b, conv_in_w;
+    uint32_t                      norm_out_b, norm_out_w;
+    uint32_t                      conv_out_b, conv_out_w;
+    /* mid_block.attentions.0 (alphabetical: gn, to_k, to_out.0, to_q, to_v) */
+    uint32_t                      mid_gn_b, mid_gn_w;
+    uint32_t                      mid_k_b, mid_k_w;
+    uint32_t                      mid_out_b, mid_out_w;
+    uint32_t                      mid_q_b, mid_q_w;
+    uint32_t                      mid_v_b, mid_v_w;
+    q4_img_flux2_vae_resnet_idx_t mid_r[2];
+    q4_img_flux2_vae_resnet_idx_t up_r[4][4];
+    uint32_t                      up_conv_b[3], up_conv_w[3];
+} q4_img_flux2_vae_layout_t;
+
+bool q4_img_flux2_vae_parse_layout(const q4_img_file_t *vae_file,
+                                   q4_img_flux2_vae_layout_t *out);
+bool q4_img_flux2_vae_file_valid(const q4_img_file_t *vae_file);
+int  q4_img_flux2_vae_decode_rgb_f32_ex(const q4_img_file_t *vae_file,
+                                        q4_img_fastrpc_t *rpc,
+                                        const float *latents_chw,  /* [128, h, w] if unpatch else [32, h, w] */
+                                        uint32_t h_lat,
+                                        uint32_t w_lat,
+                                        bool apply_bn_unpatchify,
+                                        bool clamp_neg1_pos1,
+                                        float *out_rgb_f32,        /* [3, H_out, W_out] */
+                                        q4_img_vae_timing_t *out_timing);
+int  q4_img_flux2_vae_decode_ocl_f32(const q4_img_file_t *vae_file,
+                                     const float *latents_chw,     /* [128, h, w] if unpatch else [32, h, w] */
+                                     uint32_t h_lat,
+                                     uint32_t w_lat,
+                                     bool apply_bn_unpatchify,
+                                     bool clamp_neg1_pos1,
+                                     float *out_rgb_f32,           /* [3, H_out, W_out] */
+                                     q4_img_vae_timing_t *out_timing);
+
+/* Persistent Adreno OpenCL v6 VAE weight/program cache (~1.6 ms warm init!) */
+typedef struct q4_img_vae_ocl_cache q4_img_vae_ocl_cache_t;
+q4_img_vae_ocl_cache_t *q4_img_vae_ocl_cache_create(void);
+void q4_img_vae_ocl_cache_destroy(q4_img_vae_ocl_cache_t *cache);
+int  q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
+                                      const q4_img_file_t *vae_file,
+                                      const float *latents_chw,
+                                      uint32_t h_lat,
+                                      uint32_t w_lat,
+                                      bool divide_by_scaling_factor,
+                                      bool clamp_neg1_pos1,
+                                      float *out_rgba_f32,
+                                      q4_img_vae_timing_t *out_timing);
+int  q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
+                                        const q4_img_file_t *vae_file,
+                                        const float *latents_chw,
+                                        uint32_t h_lat,
+                                        uint32_t w_lat,
+                                        bool apply_bn_unpatchify,
+                                        bool clamp_neg1_pos1,
+                                        float *out_rgb_f32,
+                                        q4_img_vae_timing_t *out_timing);
+/* Exact Winograd F(2x2, 3x3) host filter transform U = G g G^T (also unit-tested in CPU CI) */
+void q4_img_wino2x2_filter_transform_f32(const float g3x3[9], float u4x4[16]);
 
 /* Extended VAE decode accepting optional Hexagon FastRPC handle */
 int  q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
@@ -380,6 +481,52 @@ void q4_img_layernorm_noaffine_rows(const float *x,
                                     uint32_t dim,
                                     float eps);
 void q4_img_silu_inplace(float *x, size_t n);
+
+/* Hand-scheduled ARM64 NEON/FP16 assembly kernels (src_img/asm/arm64_img_neon.S
+ * on __aarch64__, portable C11 fallbacks in q4_img_math.c on non-aarch64 hosts) */
+void  q4_arm64_wan_rmsnorm_chw_f32(const float *x,
+                                   const float *gamma,
+                                   float *y,
+                                   uint32_t C,
+                                   size_t sp,
+                                   size_t p_begin,
+                                   size_t p_end);
+void  q4_arm64_silu_f32(float *x, size_t n);
+void  q4_arm64_im2col_3x3_f32(const float *r0,
+                              const float *r1,
+                              const float *r2,
+                              float *dst,
+                              size_t dst_stride_floats,
+                              uint32_t count);
+void  q4_arm64_im2col_3x3_f32_to_bf16(const float *r0,
+                                      const float *r1,
+                                      const float *r2,
+                                      uint16_t *dst,
+                                      size_t dst_stride_u16,
+                                      uint32_t count);
+void  q4_arm64_scatter_add_f32(const float *y_blk,
+                               const float *res_chw,
+                               float *y_chw,
+                               size_t y_blk_stride,
+                               size_t chw_stride,
+                               uint32_t c_count,
+                               uint32_t m_count);
+float q4_arm64_dequant_w4g64_dot_f32(const uint8_t *qr,
+                                     const uint16_t *sr_fp16,
+                                     const float *x,
+                                     uint32_t K,
+                                     float inv_sh);
+void  q4_arm64_fp8_e4m3_unpack_f32(const uint8_t *src_fp8,
+                                   float *dst_f32,
+                                   uint32_t n,
+                                   float scale);
+void  q4_arm64_bf16_matvec_f32(const uint16_t *w_bf16,
+                               const float *x,
+                               const float *bias_opt,
+                               float *y,
+                               uint32_t n_rows,
+                               uint32_t K,
+                               uint32_t accum);
 void q4_img_apply_rope_interleaved(float *x,
                                    const float *cos_tab,
                                    const float *sin_tab,
@@ -458,6 +605,21 @@ int               q4_img_fastrpc_alloc_buf(q4_img_fastrpc_t *rpc,
                                            int32_t *out_fd,
                                            uint64_t *out_dsp_va,
                                            bool *out_is_va40);
+int               q4_img_fastrpc_alloc_host_dmabuf(q4_img_fastrpc_t *rpc,
+                                                   size_t bytes,
+                                                   void **out_host_ptr,
+                                                   int32_t *out_fd);
+int               q4_img_fastrpc_map_dmabuf(q4_img_fastrpc_t *rpc,
+                                            void *host_ptr,
+                                            int32_t fd,
+                                            size_t bytes,
+                                            bool prefer_va40,
+                                            uint64_t *out_dsp_va,
+                                            bool *out_is_va40);
+void              q4_img_fastrpc_free_host_dmabuf(q4_img_fastrpc_t *rpc,
+                                                  void *host_ptr,
+                                                  int32_t fd);
+void              q4_img_fastrpc_sync_dmabuf_write(int32_t fd);
 void              q4_img_fastrpc_free_buf(q4_img_fastrpc_t *rpc,
                                           void *host_ptr,
                                           int32_t fd,
@@ -497,6 +659,9 @@ int               q4_img_fastrpc_te_layer(q4_img_fastrpc_t *rpc,
 int               q4_img_fastrpc_s3_block(q4_img_fastrpc_t *rpc,
                                           const q4_img_s3_block_params_t *p,
                                           uint64_t *out_pcycles);
+int               q4_img_fastrpc_moe_chunk(q4_img_fastrpc_t *rpc,
+                                           const q4_img_moe_chunk_params_t *p,
+                                           uint64_t *out_pcycles);
 
 /* =========================================================================
  * 5b. Real Ming-Image-0.2-Design S3-DiT & BailingMoeV2 TE Forward Passes
@@ -516,6 +681,15 @@ int  q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,
                                      const float *cap_feats_2,   /* [n_direct, 3840] */
                                      uint32_t n_direct,
                                      uint64_t *io_pcycles);
+int  q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
+                                   const float *latents_chw,        /* [16, h_lat, w_lat] */
+                                   uint32_t h_lat,
+                                   uint32_t w_lat,
+                                   float sigma,
+                                   uint32_t step_idx,
+                                   uint32_t total_steps,
+                                   float *out_vpred_chw,            /* [16, h_lat, w_lat] */
+                                   uint64_t *io_pcycles);
 int  q4_img_ming_dit_step_vpred(q4_img_ming_dit_t *d,
                                 const float *latents_chw,        /* [16, h_lat, w_lat] */
                                 uint32_t h_lat,
@@ -531,16 +705,46 @@ int  q4_img_ming_dit_run_single_block_test(q4_img_ming_dit_t *d,
                                            const float *pos_3,
                                            const uint8_t *mask,
                                            uint64_t *io_pcycles);
+typedef struct q4_img_dit_timing {
+    double   io_ms;
+    double   dsp_ms;
+    double   glue_ms;
+    uint32_t cached_blocks;
+    uint32_t fbcache_hits;
+} q4_img_dit_timing_t;
+
+typedef struct q4_img_te_timing {
+    double   io_ms;
+    double   compute_ms;
+} q4_img_te_timing_t;
+
+void q4_img_ming_dit_set_cache_budget_mb(q4_img_ming_dit_t *d, int32_t budget_mb);
+void q4_img_ming_dit_set_fbcache_thresh(q4_img_ming_dit_t *d, float thresh);
+void q4_img_ming_dit_get_timing(const q4_img_ming_dit_t *d, q4_img_dit_timing_t *out);
 void q4_img_ming_dit_get_stream_stats(const q4_img_ming_dit_t *d,
                                       q4_img_stream_stats_t *out);
 
 void q4_img_ming_build_expert_lex_rank(uint16_t out_rank[256]);
+int  q4_img_bpe_encode_ex(const char *tokenizer_json_path,
+                          const char *prompt,
+                          bool qwen_ws_nl_regex,
+                          int32_t *out_ids,
+                          uint32_t max_ids,
+                          uint32_t *out_count);
 int  q4_img_ming_bpe_encode(const char *tokenizer_json_path,
                             const char *prompt,
                             int32_t *out_ids,
                             uint32_t max_ids,
                             uint32_t *out_count);
 bool q4_img_ming_te_file_valid(const q4_img_file_t *te_file);
+int  q4_img_ming_te_encode_ex(const q4_img_file_t *te_file,
+                              q4_img_fastrpc_t *rpc,
+                              const int32_t *prompt_ids,
+                              uint32_t n_prompt,
+                              float **out_scale_embeds,  /* caller free: [256, 2560] */
+                              float **out_cap_feats_2,   /* caller free: [n_prompt, 3840] */
+                              uint64_t *io_pcycles,
+                              q4_img_te_timing_t *out_timing);
 int  q4_img_ming_te_encode(const q4_img_file_t *te_file,
                            q4_img_fastrpc_t *rpc,
                            const int32_t *prompt_ids,
@@ -548,6 +752,75 @@ int  q4_img_ming_te_encode(const q4_img_file_t *te_file,
                            float **out_scale_embeds,  /* caller free: [256, 2560] */
                            float **out_cap_feats_2,   /* caller free: [n_prompt, 3840] */
                            uint64_t *io_pcycles);
+
+/* =========================================================================
+ * 5c. Real FLUX.2-klein-4B DiT & Qwen3-4B 27L Text Encoder
+ *     (q4_img_te_qwen3.c / q4_img_dit_flux2.c)
+ * ========================================================================= */
+
+#define Q4_IMG_QWEN3_MAX_SEQ_LEN   512u
+#define Q4_IMG_QWEN3_PAD_TOKEN_ID  151643
+#define Q4_IMG_QWEN3_EOS_TOKEN_ID  151645
+
+int  q4_img_qwen3_format_prompt(const char *prompt, char *out_buf, size_t out_cap);
+int  q4_img_qwen3_bpe_encode_padded(const char *tokenizer_json_path,
+                                    const char *prompt,
+                                    int32_t out_ids[Q4_IMG_QWEN3_MAX_SEQ_LEN],
+                                    uint32_t *out_n_valid);
+bool q4_img_qwen3_te_file_valid(const q4_img_file_t *te_file);
+int  q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
+                               q4_img_fastrpc_t *rpc,
+                               const int32_t *token_ids,
+                               uint32_t n_tok,
+                               uint32_t n_valid,
+                               float **out_prompt_embeds, /* caller free: [n_tok, 7680] */
+                               uint64_t *io_pcycles,
+                               q4_img_te_timing_t *out_timing);
+
+typedef struct q4_img_flux2_dit q4_img_flux2_dit_t;
+
+bool q4_img_flux2_dit_file_valid(const q4_img_file_t *dit_file);
+int  q4_img_flux2_dit_create(const q4_img_file_t *dit_file,
+                             q4_img_fastrpc_t *rpc,
+                             q4_img_flux2_dit_t **out_dit);
+void q4_img_flux2_dit_destroy(q4_img_flux2_dit_t *d);
+void q4_img_flux2_dit_set_cache_budget_mb(q4_img_flux2_dit_t *d, int32_t budget_mb);
+void q4_img_flux2_dit_get_timing(const q4_img_flux2_dit_t *d, q4_img_dit_timing_t *out);
+void q4_img_flux2_dit_get_stream_stats(const q4_img_flux2_dit_t *d,
+                                       q4_img_stream_stats_t *out);
+int  q4_img_flux2_dit_prepare_caption(q4_img_flux2_dit_t *d,
+                                      const float *prompt_embeds, /* [n_txt, 7680] */
+                                      uint32_t n_txt,
+                                      uint64_t *io_pcycles);
+int  q4_img_flux2_dit_precompute_mods(q4_img_flux2_dit_t *d,
+                                      const float *sigmas,
+                                      uint32_t n_steps);
+int  q4_img_flux2_dit_export_pre_mods(const q4_img_flux2_dit_t *d,
+                                      float **out_buf,
+                                      size_t *out_floats);
+int  q4_img_flux2_dit_import_pre_mods(q4_img_flux2_dit_t *d,
+                                      const float *sigmas,
+                                      uint32_t n_steps,
+                                      const float *buf,
+                                      size_t n_floats);
+int  q4_img_flux2_dit_set_ref_latents(q4_img_flux2_dit_t *d,
+                                      const float *const *ref_128_chw_list,
+                                      const uint32_t *ref_h_list,
+                                      const uint32_t *ref_w_list,
+                                      uint32_t n_refs);
+int  q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
+                                 const float *latents_128_chw, /* [128, h_lat, w_lat] */
+                                 uint32_t h_lat,
+                                 uint32_t w_lat,
+                                 float sigma,
+                                 float *out_vpred_128_chw,     /* [128, h_lat, w_lat] */
+                                 uint64_t *io_pcycles);
+void q4_img_flux2_adaln_continuous_f32(const float *x,
+                                       const float *emb_2d,    /* [scale (0..dim), shift (dim..2*dim)] */
+                                       float *y,
+                                       uint32_t n_tok,
+                                       uint32_t dim,
+                                       float eps);
 
 /* =========================================================================
  * 6. End-to-End 3-Stage Heterogeneous Image Runtime (q4_img_runtime.c)
@@ -589,6 +862,10 @@ typedef struct q4_img_gen_req {
     const char        *token_ids_csv;       /* optional explicit CSV token IDs */
     const char        *dump_stage_dir;      /* optional dir to dump stage f32 bins */
     const char        *load_stage_dir;      /* optional dir to load stage f32 bins */
+    /* Additive v1.5.1/v1.5.2 speed controls (0=safe default) */
+    int32_t            dit_cache_mb;    /* <=0: Path A 2-slab default, >0: Path B MiB cap */
+    float              fbcache_thresh;  /* 0.0f: default 0.08f, <0: off, >0: explicit thresh */
+    bool               disable_gpu_vae; /* false: try Adreno OpenCL WanVAE w/ DSP/CPU fallback */
 } q4_img_gen_req_t;
 
 typedef struct q4_img_gen_stats {
@@ -602,6 +879,18 @@ typedef struct q4_img_gen_stats {
     q4_img_stream_stats_t stream;
     bool                  used_dsp;
     bool                  cancelled;
+    /* Additive v1.5.1/v1.5.2 per-phase breakdown timers */
+    double                te_io_ms;
+    double                te_compute_ms;
+    double                dit_io_ms;
+    double                dit_dsp_ms;
+    double                dit_glue_ms;
+    uint32_t              dit_cached_blocks;
+    uint32_t              fbcache_hits;
+    double                vae_im2col_ms;
+    double                vae_gemm_ms;
+    double                vae_other_ms;
+    bool                  vae_used_gpu;
 } q4_img_gen_stats_t;
 
 void             q4_img_open_cfg_default(q4_img_open_cfg_t *cfg);

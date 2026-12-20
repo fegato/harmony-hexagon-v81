@@ -1237,6 +1237,330 @@ class TestPackImageQ4Img(unittest.TestCase):
                     verbose=False,
                 )
 
+    def test_16_convrot_fwht64_q8_and_real_flux2_config_guards(self) -> None:
+        """Verify --fwht64 ConvRot on Q8_G64 (W8A8 INT8 HMX + BF16 AdaLN), plus real FLUX.2 config & VAE dir guards."""
+        rng = np.random.default_rng(1414)
+        h, mlp = 768, 1024  # h % 256 == 0 (mirrors real Ming D=3840)
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Ming-Image-0.2-Design with 18x channel outliers (post-AdaLN W8A8 stress)
+            ming_src = Path(td) / "ming02_q8_src.safetensors"
+            w_out = rng.normal(0.0, 0.04, size=(h, h)).astype(np.float32)
+            w_out[:, 5::64] *= 18.0
+            sd_ming = {
+                "all_x_embedder.2-1.weight": _seeded_bf16(rng, (h, 64)),
+                "cap_embedder.1.weight": _seeded_bf16(rng, (h, 512)),
+                "t_embedder.mlp.0.weight": _seeded_bf16(rng, (h, 256)),
+                "t_embedder.mlp.2.weight": _seeded_bf16(rng, (h, h)),
+                "all_final_layer.2-1.adaLN_modulation.1.weight": _seeded_bf16(rng, (h, 256)),
+                "all_final_layer.2-1.linear.weight": _seeded_bf16(rng, (64, h)),
+                "layers.0.adaLN_modulation.0.weight": _seeded_bf16(rng, (4 * h, 256)),
+                "layers.0.attention.to_q.weight": _seeded_bf16(rng, (h, h)),
+                "layers.0.attention.to_k.weight": _seeded_bf16(rng, (h, h)),
+                "layers.0.attention.to_v.weight": _seeded_bf16(rng, (h, h)),
+                "layers.0.attention.to_out.0.weight": torch.from_numpy(w_out).to(torch.bfloat16),
+                "layers.0.feed_forward.w1.weight": _seeded_bf16(rng, (mlp, h)),
+                "layers.0.feed_forward.w3.weight": _seeded_bf16(rng, (mlp, h)),
+                "layers.0.feed_forward.w2.weight": _seeded_bf16(rng, (h, mlp)),
+            }
+            save_file(sd_ming, str(ming_src))
+
+            # 1A. Plain q_max_w8: ALL 6 block linears (incl. adaLN) pack as Q8_G64, fwht_block_size=0
+            out_q8 = Path(td) / "ming_q8_plain.q4img"
+            m_q8 = pk.pack_q4img(
+                arch_name="ming_image_02",
+                profile_name="q_max_w8",
+                src_path=ming_src,
+                out_path=out_q8,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(m_q8["counts_by_fmt"]["Q8_G64"], 6)
+            by_q8 = {t["name"]: t for t in m_q8["tensors"]}
+            self.assertEqual(by_q8["layers.0.adaLN_modulation.0.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+            self.assertEqual(by_q8["layers.0.attention.to_out.0.weight"]["fwht_block_size"], 0)
+            self.assertTrue(bool(by_q8["layers.0.attention.to_out.0.weight"]["flags"] & pk.Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16))
+            self.assertEqual(pk.verify_q4img(out_q8, ref_src_path=ming_src, verbose=False)["status"], "PASS")
+
+            # 1B. ConvRot --fwht64 q_max_w8: 5 block GEMMs -> Q8_FWHT (FWHT64 + seed), per-block AdaLN -> BF16!
+            out_fw = Path(td) / "ming_q8_fwht64.q4img"
+            m_fw = pk.pack_q4img(
+                arch_name="ming_image_02",
+                profile_name="q_max_w8",
+                src_path=ming_src,
+                out_path=out_fw,
+                fwht64=True,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertTrue(m_fw["quant_profile"].endswith("-fwht64"))
+            self.assertEqual(m_fw["counts_by_fmt"]["Q8_FWHT"], 5)
+            by_fw = {t["name"]: t for t in m_fw["tensors"]}
+            ad = by_fw["layers.0.adaLN_modulation.0.weight"]
+            self.assertEqual(ad["qtype"], pk.Q4_QT_BF16)
+            self.assertEqual(ad["fwht_block_size"], 0)
+            self.assertTrue(bool(ad["flags"] & pk.Q4_IMG_TFLAG_BF16_PINNED))
+            self.assertTrue(bool(ad["flags"] & pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ))
+            op_fw = by_fw["layers.0.attention.to_out.0.weight"]
+            self.assertEqual(op_fw["qtype"], pk.Q4_QT_HVX_Q8_G64)
+            self.assertEqual(op_fw["fwht_block_size"], 64)
+            self.assertTrue(bool(op_fw["flags"] & pk.Q4_IMG_TFLAG_FWHT64))
+            self.assertTrue(bool(op_fw["flags"] & pk.Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16))
+            # FWHT-64 crushes 18x outliers -> substantially higher SQNR than plain Q8_G64!
+            self.assertGreater(op_fw["sqnr_db"], by_q8["layers.0.attention.to_out.0.weight"]["sqnr_db"] + 4.0)
+            v_fw = pk.verify_q4img(out_fw, ref_src_path=ming_src, verbose=False)
+            self.assertEqual(v_fw["status"], "PASS")
+            self.assertGreaterEqual(v_fw["ref_cos_min"], 0.9999)
+
+            # 2. Real Diffusers FLUX.2-klein-4B transformer/config.json (attention_head_dim/eps/mlp_ratio)
+            dit_dir = Path(td) / "flux2_transformer"
+            dit_dir.mkdir(parents=True)
+            save_file(
+                {
+                    "x_embedder.weight": _seeded_bf16(rng, (512, 128)),
+                    "single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight": _seeded_bf16(rng, (1024, 512)),
+                },
+                str(dit_dir / "diffusion_pytorch_model.safetensors"),
+            )
+            (dit_dir / "config.json").write_text(
+                json.dumps({
+                    "attention_head_dim": 128,
+                    "eps": 1e-6,
+                    "in_channels": 128,
+                    "joint_attention_dim": 7680,
+                    "mlp_ratio": 3.0,
+                    "num_attention_heads": 24,
+                    "rope_theta": 2000,
+                }),
+                encoding="utf-8",
+            )
+            out_f2 = Path(td) / "flux2_cfg.q4img"
+            pk.pack_q4img(
+                arch_name="flux2_klein_4b",
+                profile_name="q_max_w8",
+                src_path=dit_dir,
+                out_path=out_f2,
+                device_str="cpu",
+                verbose=False,
+            )
+            with open(out_f2, "rb") as f:
+                hdr_f2 = pk.unpack_img_header(f.read(4096))
+            self.assertEqual(hdr_f2["hidden_size"], 3072)
+            self.assertEqual(hdr_f2["mlp_dim"], 9216)
+            self.assertEqual(hdr_f2["head_dim"], 128)
+            self.assertEqual(hdr_f2["in_channels"], 128)
+            self.assertEqual(hdr_f2["txt_dim"], 7680)
+            self.assertAlmostEqual(hdr_f2["norm_eps"], 1e-6, places=9)
+
+            # 3. Real FLUX.2 VAE config.json (in_channels=3 RGB vs latent_channels=32, patch=[2,2] -> hdr.in_channels=128)
+            #    AND multi-file FLUX.2-small-decoder dir (diffusion_pytorch_model.safetensors + small_decoder.safetensors)
+            vae_dir = Path(td) / "flux2_small_vae"
+            vae_dir.mkdir(parents=True)
+            bn_m = rng.normal(0.0, 0.2, size=(128,)).astype(np.float32)
+            bn_v = rng.uniform(0.5, 2.0, size=(128,)).astype(np.float32)
+            save_file(
+                {
+                    "bn.running_mean": torch.from_numpy(bn_m).to(torch.bfloat16),
+                    "bn.running_var": torch.from_numpy(bn_v).to(torch.bfloat16),
+                    "bn.num_batches_tracked": torch.tensor(42, dtype=torch.int64),
+                    "decoder.conv_in.weight": _seeded_bf16(rng, (384, 32, 3, 3)),
+                },
+                str(vae_dir / "diffusion_pytorch_model.safetensors"),
+            )
+            # Sibling non-shard alternate file (must NOT collide when pointing --src at vae_dir!)
+            save_file(
+                {"conv_in.weight": _seeded_bf16(rng, (384, 32, 3, 3))},
+                str(vae_dir / "small_decoder.safetensors"),
+            )
+            (vae_dir / "config.json").write_text(
+                json.dumps({
+                    "in_channels": 3,
+                    "out_channels": 3,
+                    "latent_channels": 32,
+                    "patch_size": [2, 2],
+                    "batch_norm_eps": 0.0001,
+                }),
+                encoding="utf-8",
+            )
+            out_vae = Path(td) / "flux2_small_vae.q4img"
+            m_vae = pk.pack_q4img(
+                arch_name="vae_flux2",
+                profile_name="q_max_w8",
+                src_path=vae_dir,
+                out_path=out_vae,
+                device_str="cpu",
+                verbose=False,
+            )
+            with open(out_vae, "rb") as f:
+                hdr_v = pk.unpack_img_header(f.read(4096))
+            self.assertEqual(hdr_v["in_channels"], 128)  # 32 * 2 * 2, NOT clobbered to RGB 3!
+            self.assertEqual(hdr_v["vae_bn_channels"], 128)
+            self.assertAlmostEqual(m_vae["vae_bn_eps"], 1e-4, places=7)
+            self.assertEqual(m_vae["tensor_count"], 3)  # only diffusion_pytorch_model.safetensors ingested!
+            self.assertEqual(pk.verify_q4img(out_vae, verbose=False)["status"], "PASS")
+
+    def test_17_q_max_w8_row_chained_k_fwht64_across_ming_flux2_te(self) -> None:
+        """Verify --profile q_max_w8_row (+ --fwht64) chained-K W8A8 ABI on ming_image_02, flux2_klein_4b, and qwen3_4b_te."""
+        rng = np.random.default_rng(1515)
+        h, mlp = 768, 1024
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Ming-Image-0.2-Design with 18x post-AdaLN channel outliers
+            ming_src = Path(td) / "ming_w8row.safetensors"
+            w_out = rng.normal(0.0, 0.04, size=(h, h)).astype(np.float32)
+            w_out[:, 3::64] *= 18.0
+            save_file(
+                {
+                    "all_x_embedder.2-1.weight": _seeded_bf16(rng, (h, 64)),
+                    "cap_embedder.1.weight": _seeded_bf16(rng, (h, 512)),
+                    "t_embedder.mlp.0.weight": _seeded_bf16(rng, (h, 256)),
+                    "t_embedder.mlp.2.weight": _seeded_bf16(rng, (h, h)),
+                    "all_final_layer.2-1.adaLN_modulation.1.weight": _seeded_bf16(rng, (h, 256)),
+                    "all_final_layer.2-1.linear.weight": _seeded_bf16(rng, (64, h)),
+                    "layers.0.adaLN_modulation.0.weight": _seeded_bf16(rng, (4 * h, 256)),
+                    "layers.0.attention.to_q.weight": _seeded_bf16(rng, (h, h)),
+                    "layers.0.attention.to_k.weight": _seeded_bf16(rng, (h, h)),
+                    "layers.0.attention.to_v.weight": _seeded_bf16(rng, (h, h)),
+                    "layers.0.attention.to_out.0.weight": torch.from_numpy(w_out).to(torch.bfloat16),
+                    "layers.0.feed_forward.w1.weight": _seeded_bf16(rng, (mlp, h)),
+                    "layers.0.feed_forward.w3.weight": _seeded_bf16(rng, (mlp, h)),
+                    "layers.0.feed_forward.w2.weight": _seeded_bf16(rng, (h, mlp)),
+                },
+                str(ming_src),
+            )
+
+            # 1A. Plain q_max_w8_row (unrotated)
+            out_row = Path(td) / "ming_w8row.q4img"
+            m_row = pk.pack_q4img(
+                arch_name="ming_image_02",
+                profile_name="q_max_w8_row",
+                src_path=ming_src,
+                out_path=out_row,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(m_row["counts_by_fmt"]["Q8_ROW"], 6)
+            by_row = {t["name"]: t for t in m_row["tensors"]}
+            self.assertEqual(pk.verify_q4img(out_row, ref_src_path=ming_src, verbose=False)["status"], "PASS")
+
+            # 1B. q_max_w8_row + --fwht64 via CLI (--post-verify)
+            out_rfw = Path(td) / "ming_w8row_fwht64.q4img"
+            rc = pk.main([
+                "--arch", "ming_image_02",
+                "--profile", "q_max_w8_row",
+                "--fwht64",
+                "--src", str(ming_src),
+                "--out", str(out_rfw),
+                "--device", "cpu",
+                "--post-verify",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m_rfw = json.loads(Path(str(out_rfw) + ".json").read_text(encoding="utf-8"))
+            self.assertEqual(m_rfw["quant_profile"], "ming-image-02-w8row-bf16glob-v1-fwht64")
+            self.assertEqual(m_rfw["counts_by_fmt"]["Q8_ROW_FWHT"], 5)
+            by_rfw = {t["name"]: t for t in m_rfw["tensors"]}
+
+            # Verify exact #1199/#1200 binary descriptor ABI on raw .q4img bytes
+            with open(out_rfw, "rb") as f:
+                hdr = pk.unpack_img_header(f.read(4096))
+                descs = [pk.unpack_img_tensor_desc(f.read(128)) for _ in range(hdr["tensor_count"])]
+            op_idx = by_rfw["layers.0.attention.to_out.0.weight"]["index"]
+            op_d = descs[op_idx]
+            self.assertEqual(op_d["qtype"], pk.Q4_QT_HVX_Q8_G64)
+            self.assertEqual(op_d["layout_mode"], pk.Q4_LAYOUT_ROW_MAJOR)
+            self.assertEqual(op_d["swizzle_id"], pk.Q4_SWZ_NONE)
+            self.assertEqual(op_d["scale_exp_bias"], 0)
+            self.assertEqual(op_d["plane_off"], (0, pk.align_up(h * h, 128), 0, 0))
+            self.assertEqual(op_d["byte_size"], pk.align_up(h * h, 128) + h * 4)
+            self.assertEqual(op_d["fwht_block_size"], 64)
+            self.assertEqual(op_d["fwht_seed"], pk.Q4_FWHT_SEED_CANONICAL)
+            self.assertTrue(bool(op_d["flags"] & pk.Q4_IMG_TFLAG_FWHT64))
+            self.assertTrue(bool(op_d["flags"] & pk.Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16))
+
+            # Per-block AdaLN stays strictly BF16 (unrotated) under --fwht64
+            ad = by_rfw["layers.0.adaLN_modulation.0.weight"]
+            self.assertEqual(ad["qtype"], pk.Q4_QT_BF16)
+            self.assertEqual(ad["fwht_block_size"], 0)
+
+            # FWHT-64 crushes 18x outliers on Q8_ROW -> huge SQNR gain over plain Q8_ROW!
+            self.assertGreater(
+                by_rfw["layers.0.attention.to_out.0.weight"]["sqnr_db"],
+                by_row["layers.0.attention.to_out.0.weight"]["sqnr_db"] + 6.0,
+            )
+            self.assertGreaterEqual(by_rfw["layers.0.attention.to_out.0.weight"]["sqnr_db"], 42.0)
+            v_rfw = pk.verify_q4img(out_rfw, ref_src_path=ming_src, verbose=False)
+            self.assertEqual(v_rfw["status"], "PASS")
+            self.assertGreaterEqual(v_rfw["ref_cos_min"], 0.9999)
+
+            # 2. FLUX.2-klein-4B under q_max_w8_row + --fwht64
+            f2_src = Path(td) / "flux2_w8row.safetensors"
+            save_file(
+                {
+                    "x_embedder.weight": _seeded_bf16(rng, (512, 128)),
+                    "context_embedder.weight": _seeded_bf16(rng, (512, 768)),
+                    "double_stream_modulation_img.linear.weight": _seeded_bf16(rng, (3072, 512)),
+                    "proj_out.weight": _seeded_bf16(rng, (128, 512)),
+                    "transformer_blocks.0.attn.to_q.weight": _seeded_bf16(rng, (512, 512)),
+                    "transformer_blocks.0.attn.to_k.weight": _seeded_bf16(rng, (512, 512)),
+                    "transformer_blocks.0.attn.to_v.weight": _seeded_bf16(rng, (512, 512)),
+                    "transformer_blocks.0.ff.linear_out.weight": _seeded_bf16(rng, (512, 1024)),
+                    "single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight": _seeded_bf16(rng, (2560, 512)),
+                    "single_transformer_blocks.0.attn.to_out.weight": _seeded_bf16(rng, (512, 1536)),
+                },
+                str(f2_src),
+            )
+            out_f2 = Path(td) / "flux2_w8row_fwht64.q4img"
+            m_f2 = pk.pack_q4img(
+                arch_name="flux2_klein_4b",
+                profile_name="q_max_w8_row",
+                src_path=f2_src,
+                out_path=out_f2,
+                fwht64=True,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(m_f2["counts_by_fmt"]["Q8_ROW_FWHT"], 4)
+            self.assertEqual(m_f2["counts_by_fmt"]["BF16"], 4)
+            v_f2 = pk.verify_q4img(out_f2, ref_src_path=f2_src, verbose=False)
+            self.assertEqual(v_f2["status"], "PASS")
+            self.assertGreaterEqual(v_f2["ref_cos_min"], 0.9999)
+
+            # 3. Qwen3-4B TE under q_max_w8_row (+ --fwht64)
+            te_src = Path(td) / "qwen3_te_w8row.safetensors"
+            save_file(
+                {
+                    "model.embed_tokens.weight": _seeded_bf16(rng, (64, 512)),
+                    "model.norm.weight": _seeded_bf16(rng, (512,), std=0.2),
+                    "model.layers.0.self_attn.q_proj.weight": _seeded_bf16(rng, (512, 512)),
+                    "model.layers.0.mlp.down_proj.weight": _seeded_bf16(rng, (512, 1024)),
+                },
+                str(te_src),
+            )
+            out_te = Path(td) / "qwen3_te_w8row.q4img"
+            m_te = pk.pack_q4img(
+                arch_name="qwen3_4b_te",
+                profile_name="q_max_w8_row",
+                src_path=te_src,
+                out_path=out_te,
+                tap_layers=(9, 18, 27, 0),
+                fwht64=True,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(m_te["counts_by_fmt"]["Q8_ROW_FWHT"], 2)
+            v_te = pk.verify_q4img(out_te, ref_src_path=te_src, verbose=False)
+            self.assertEqual(v_te["status"], "PASS")
+            self.assertGreaterEqual(v_te["ref_cos_min"], 0.9999)
+
+            # 4. CUDA vs CPU parity for quantize_pack_q8_row (when CUDA available)
+            if torch.cuda.is_available():
+                wt = torch.from_numpy(w_out)
+                p_c, po_c, c_c, s_c = pk.quantize_pack_q8_row(wt, use_fwht=True, device=torch.device("cpu"))
+                p_g, po_g, c_g, s_g = pk.quantize_pack_q8_row(wt, use_fwht=True, device=torch.device("cuda"))
+                self.assertEqual(po_c, po_g)
+                self.assertEqual(len(p_c), len(p_g))
+                self.assertAlmostEqual(c_c, c_g, places=5)
+                self.assertLess(abs(s_c - s_g), 0.05)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

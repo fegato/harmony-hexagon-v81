@@ -1096,6 +1096,13 @@ static bool parse_chat_req(const char *body, size_t len,
             } else {
                 j_skip_value(&c, 1);
             }
+        } else if (strcmp(key, "ngram_first") == 0) {
+            bool b = false;
+            if (j_parse_bool(&c, &b)) {
+                r->gp.ngram_first = b;
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "loop_mode") == 0) {
             char *v = j_parse_string(&c);
             if (v) {
@@ -2448,17 +2455,25 @@ static bool parse_prewarm_req(const char *body, size_t len,
     return pr->chat.n_msgs > 0u && !pr->chat.img_error;
 }
 
+typedef struct prewarm_import_ctx {
+    q4_engine_t   *eng;
+    const int32_t *prompt_ids;
+} prewarm_import_ctx_t;
+
 static int prewarm_import_visit_cb(void *user,
                                    const q4_prefix_state_t *st,
                                    uint32_t matched_len,
                                    uint8_t anchor_kind,
                                    bool from_ram) {
-    (void)matched_len;
     (void)anchor_kind;
     (void)from_ram;
-    q4_engine_t *eng = (q4_engine_t *)user;
-    if (!eng || !st) return -1;
-    return q4_engine_import_state(eng, st);
+    prewarm_import_ctx_t *ctx = (prewarm_import_ctx_t *)user;
+    if (!ctx || !ctx->eng || !st) return -1;
+    int rc = q4_engine_import_state(ctx->eng, st);
+    if (rc == 0 && ctx->prompt_ids && matched_len > 0u) {
+        q4_engine_sync_live_hist(ctx->eng, ctx->prompt_ids, matched_len);
+    }
+    return rc;
 }
 
 static int32_t encode_prewarm_tokens(q4_tokenizer_t *tok, const chat_req_t *req, int32_t **out_ids) {
@@ -2620,21 +2635,48 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                 matched_len = target_len;
                 already = true;
             } else {
-                uint32_t mlen = 0u;
-                int lrc = q4_prefix_cache_load_best_cb(pc, prompt_ids, target_len, target_len,
-                                                       prewarm_import_visit_cb, srv->eng,
-                                                       &mlen, NULL, NULL);
-                if (lrc == 1 && mlen > 0u && mlen <= target_len) {
-                    matched_len = mlen;
-                } else {
-                    q4_engine_reset_kv(srv->eng);
-                    matched_len = 0u;
-                }
-
                 const q4_hw_info_t *hw = q4_engine_hw_info(srv->eng);
                 const bool cap_df2 = (hw != NULL && hw->has_dflash2);
+                const uint32_t pc_peek = q4_prefix_cache_peek_best_len(pc, prompt_ids, target_len, target_len);
+                const uint32_t live_len = (q4_engine_kv_pos(srv->eng) >= pc_peek)
+                    ? q4_engine_try_reuse_live_prefix(
+                          srv->eng, prompt_ids, target_len, target_len, cap_df2, false, 0u)
+                    : 0u;
+                if (live_len > 0u && live_len >= pc_peek) {
+                    matched_len = live_len;
+                    (void)q4_prefix_cache_note_live_hit(pc, prompt_ids, live_len);
+                } else {
+                    prewarm_import_ctx_t pctx;
+                    pctx.eng        = srv->eng;
+                    pctx.prompt_ids = prompt_ids;
+                    uint32_t mlen = 0u;
+                    int lrc = q4_prefix_cache_load_best_cb(pc, prompt_ids, target_len, target_len,
+                                                           prewarm_import_visit_cb, &pctx,
+                                                           &mlen, NULL, NULL);
+                    if (lrc == 1 && mlen > 0u && mlen <= target_len) {
+                        matched_len = mlen;
+                    } else {
+                        q4_engine_reset_kv(srv->eng);
+                        matched_len = 0u;
+                    }
+                }
+
                 uint32_t pos = matched_len;
-                while (pos < target_len) {
+                if (!pr.is_typing && pos < target_len && (target_len - pos) >= 128u &&
+                    q4_engine_supports_two_pass(srv->eng)) {
+                    if (q4_engine_prefill_two_pass_ex(srv->eng, prompt_ids + pos, target_len - pos, pos,
+                                                      prompt_ids, 0u, false, cap_df2, NULL) != 0) {
+                        cancelled = true;
+                    } else {
+                        pos = target_len;
+                        slices++;
+                    }
+                }
+                uint32_t pw_ck = q4_engine_prefill_chunk(srv->eng);
+                if (pw_ck < 32u) pw_ck = 32u;
+                if (pw_ck > Q4_LIVE_MAX_BATCH_K) pw_ck = Q4_LIVE_MAX_BATCH_K;
+                if (pr.is_typing && pw_ck > 64u) pw_ck = 64u;
+                while (!cancelled && pos < target_len) {
                     if (atomic_load_explicit(&srv->prewarm_cancel_seq, memory_order_acquire) != my_cancel ||
                         atomic_load_explicit(&srv->stop, memory_order_acquire) ||
                         q4_engine_abort_requested(srv->eng)) {
@@ -2642,7 +2684,7 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                         break;
                     }
                     uint32_t step = target_len - pos;
-                    if (step > 32u) step = 32u;
+                    if (step > pw_ck) step = pw_ck;
                     if (q4_engine_forward(srv->eng, prompt_ids + pos, step, pos,
                                           prompt_ids, (size_t)(pos + step),
                                           false, cap_df2, NULL) != 0) {
@@ -2726,13 +2768,13 @@ static bool check_bearer_auth(const char *hdr_start, const char *hdr_end, const 
                 const char *ve = line_end;
                 while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r' || ve[-1] == '\n')) ve--;
                 size_t got_len = (size_t)(ve - v);
-                if (got_len == elen) {
-                    unsigned char diff = 0u;
-                    for (size_t i = 0u; i < elen; i++) {
-                        diff |= (unsigned char)(v[i] ^ expected_key[i]);
-                    }
-                    return (diff == 0u);
+                /* Length- and byte-constant-time comparison (prevents timing/length oracle on LAN) */
+                volatile unsigned char diff = (got_len != elen) ? 1u : 0u;
+                for (size_t i = 0u; i < elen; i++) {
+                    unsigned char gc = (i < got_len) ? (unsigned char)v[i] : 0u;
+                    diff |= (unsigned char)(gc ^ (unsigned char)expected_key[i]);
                 }
+                return (diff == 0u);
             }
             return false;
         }

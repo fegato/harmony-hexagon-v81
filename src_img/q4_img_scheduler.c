@@ -33,6 +33,8 @@ void q4_img_sched_cfg_for_arch(uint32_t arch_id,
     out_cfg->nag_alpha         = 0.25f;
 
     if (arch_id == (uint32_t)Q4_IMG_ARCH_FLUX2_KLEIN_4B) {
+        /* FLUX.2-klein-4B: 4-step distilled FlowMatchEuler, empirical compute_empirical_mu, CFG=1.0 */
+        out_cfg->num_steps  = (steps > 0u && steps <= 64u) ? steps : 4u;
         out_cfg->shift_mode = Q4_IMG_SHIFT_EMPIRICAL;
         out_cfg->base_shift = (flow_base_shift > 0.0f) ? flow_base_shift : 0.5f;
         out_cfg->max_shift  = 1.15f;
@@ -68,13 +70,23 @@ int q4_img_sched_init(q4_img_sched_state_t *st, const q4_img_sched_cfg_t *cfg) {
     memset(st, 0, sizeof(*st));
     st->cfg = *cfg;
 
-    /* Empirical FLUX.2 resolution shift mu */
-    const float base_s = (cfg->base_shift > 0.0f) ? cfg->base_shift : 0.5f;
-    const float max_s  = (cfg->max_shift > base_s) ? cfg->max_shift : 1.15f;
-    const float slope  = (max_s - base_s) / (4096.0f - 256.0f);
-    const float seq_f  = (float)(cfg->img_seq_len > 0u ? cfg->img_seq_len : 1024u);
-    st->mu = base_s + slope * (seq_f - 256.0f);
-    if (st->mu < 0.0f) st->mu = 0.0f;
+    /* Exact FLUX.2-klein-4B compute_empirical_mu(image_seq_len, num_steps) (#1169) */
+    const double seq_d = (double)(cfg->img_seq_len > 0u ? cfg->img_seq_len : 1024u);
+    const double a1    = 8.73809524e-5;
+    const double b1    = 1.89833333;
+    const double a2    = 1.6927e-4;
+    const double b2    = 0.45666666;
+    double mu_d;
+    if (seq_d > 4300.0) {
+        mu_d = a2 * seq_d + b2;
+    } else {
+        const double m200 = a2 * seq_d + b2;
+        const double m10  = a1 * seq_d + b1;
+        const double a    = (m200 - m10) / 190.0;
+        const double b    = m200 - 200.0 * a;
+        mu_d = a * (double)cfg->num_steps + b;
+    }
+    st->mu = (mu_d > 0.0) ? (float)mu_d : 0.0f;
 
     const float exp_mu = expf(st->mu);
     const float s_lin  = (cfg->shift > 0.0f) ? cfg->shift : 1.0f;

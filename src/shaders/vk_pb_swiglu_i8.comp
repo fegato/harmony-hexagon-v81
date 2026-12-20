@@ -1,0 +1,229 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Stage-2 (#1247 v2-INT8): vk_pb_swiglu_i8.comp
+//   grid = {(m_pad_max + 3) >> 2, n_strips, 1}, local = {256, 1, 1} (4xWave64 = T=4 tokens/WG)
+// Single reused 9.0 KiB bank-conflict-free LDS tile (3 WGs/SP = 12 waves/SP!).
+// Coalesced ivec4 load + on-the-fly unswizzle of Gate & Up SINT32 C_gu^T (packed stride strip_m)
+// -> exact int64_t b256 bias cancellation (bit-exact with HMX_I8 / DP4A)
+// -> zero-LDS register+Wave64 FWHT(512) + out_signs + SiLU(gate)*up + Down in_signs + FWHT(512)
+// -> Wave64 amax -> RNE INT8 + exact int32 sum -> h_meta + coalesced uint32 packed H^T store
+// (ZERO pack32(i8vec4), ZERO Int8/8-bit storage capability -> Guardrail G1!).
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_pb_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+/* Unified HPM scratch_buf bound at binding=0 (C_gu^T ivec4) & binding=1 (H^T packed uint32) */
+layout(set = 0, binding = 0, std430) readonly buffer HpmI32v4Buf {
+    ivec4 v[];
+} hpm_i32v4;
+
+layout(set = 0, binding = 1, std430) writeonly buffer HpmU32Buf {
+    uint v[];
+} hpm_u32;
+
+/* 9.0 KiB single reused LDS tile: row -> idx = row + (row >> 3u) (3 WGs/SP = 12 waves!) */
+shared int s_tmp[4][576];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg    = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint col0  = gl_WorkGroupID.x * 4u;
+    const uint strip = gl_WorkGroupID.y;
+
+    QvkPbStripMetaBuf sms = QvkPbStripMetaBuf(pc.meta_bda);
+    QvkPbStripMeta    sm  = sms.v[strip];
+
+    const uint strip_m    = (sm.strip_m == 0u) ? 64u : sm.strip_m;
+    if (col0 >= strip_m) return;
+    const uint stride_v4  = strip_m >> 2u;
+    const uint h_base_u32 = sm.h_base_f16 + (col0 >> 2u); /* h_base_f16 is uint32 offset in v2-INT8 */
+
+    /* Workgroup-uniform fast path: all 4 tokens are padding columns (m_cnt <= col0 < strip_m) */
+    if (col0 >= sm.m_cnt) {
+        hpm_u32.v[h_base_u32 + (0u   + tid) * stride_v4] = 0u;
+        hpm_u32.v[h_base_u32 + (256u + tid) * stride_v4] = 0u;
+        if (tid < 4u) {
+            QvkPbUvec2Wo hm = QvkPbUvec2Wo(pc.aux1_bda);
+            hm.v[sm.h_meta_off + col0 + tid] = uvec2(0u, 0u);
+        }
+        return;
+    }
+
+    const uint col   = col0 + sg; /* 100% subgroup-uniform */
+    const uint p_off = lane * 9u;
+
+    /* 1. Coalesced ivec4 load + on-the-fly unswizzle of Gate C_gu^T into s_tmp */
+    const uint g_base_v4 = (sm.g_cbase_f16 >> 2u) + (col0 >> 2u); /* g_cbase_f16 is int32 offset */
+    for (uint k = 0u; k < 2u; k++) {
+        const uint sw  = k * 256u + tid;
+        const uint row = ((sw & 31u) << 4u) | (sw >> 5u);
+        const uint idx = row + (row >> 3u);
+        const ivec4 gv = hpm_i32v4.v[g_base_v4 + sw * stride_v4];
+        s_tmp[0][idx] = gv.x;
+        s_tmp[1][idx] = gv.y;
+        s_tmp[2][idx] = gv.z;
+        s_tmp[3][idx] = gv.w;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* 2. Pull per-wave Gate SINT32 8-vector into regs so s_tmp can be reused for Up */
+    const ivec4 g_raw_lo = ivec4(s_tmp[sg][p_off + 0u], s_tmp[sg][p_off + 1u],
+                                 s_tmp[sg][p_off + 2u], s_tmp[sg][p_off + 3u]);
+    const ivec4 g_raw_hi = ivec4(s_tmp[sg][p_off + 4u], s_tmp[sg][p_off + 5u],
+                                 s_tmp[sg][p_off + 6u], s_tmp[sg][p_off + 7u]);
+    memoryBarrierShared();
+    barrier();
+
+    /* 3. Coalesced ivec4 load + on-the-fly unswizzle of Up C_gu^T into reused s_tmp */
+    const uint u_base_v4 = (sm.u_cbase_f16 >> 2u) + (col0 >> 2u);
+    for (uint k = 0u; k < 2u; k++) {
+        const uint sw  = k * 256u + tid;
+        const uint row = ((sw & 31u) << 4u) | (sw >> 5u);
+        const uint idx = row + (row >> 3u);
+        const ivec4 uv = hpm_i32v4.v[u_base_v4 + sw * stride_v4];
+        s_tmp[0][idx] = uv.x;
+        s_tmp[1][idx] = uv.y;
+        s_tmp[2][idx] = uv.z;
+        s_tmp[3][idx] = uv.w;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* 4. Per-wave exact int64_t b256 dequant + SwiGLU + Down RNE INT8 prep */
+    if (col < sm.m_cnt) {
+        const ivec4 u_raw_lo = ivec4(s_tmp[sg][p_off + 0u], s_tmp[sg][p_off + 1u],
+                                     s_tmp[sg][p_off + 2u], s_tmp[sg][p_off + 3u]);
+        const ivec4 u_raw_hi = ivec4(s_tmp[sg][p_off + 4u], s_tmp[sg][p_off + 5u],
+                                     s_tmp[sg][p_off + 6u], s_tmp[sg][p_off + 7u]);
+
+        QvkPbU32Ro gsr = QvkPbU32Ro(sm.g_srow_bda);
+        const uint gw0 = gsr.v[lane * 4u + 0u], gw1 = gsr.v[lane * 4u + 1u];
+        const uint gw2 = gsr.v[lane * 4u + 2u], gw3 = gsr.v[lane * 4u + 3u];
+        const vec4 gs_lo = vec4(pb_f16_to_f32_exact(gw0 & 0xFFFFu), pb_f16_to_f32_exact(gw0 >> 16u),
+                                pb_f16_to_f32_exact(gw1 & 0xFFFFu), pb_f16_to_f32_exact(gw1 >> 16u));
+        const vec4 gs_hi = vec4(pb_f16_to_f32_exact(gw2 & 0xFFFFu), pb_f16_to_f32_exact(gw2 >> 16u),
+                                pb_f16_to_f32_exact(gw3 & 0xFFFFu), pb_f16_to_f32_exact(gw3 >> 16u));
+
+        QvkPbU32Ro usr = QvkPbU32Ro(sm.u_srow_bda);
+        const uint uw0 = usr.v[lane * 4u + 0u], uw1 = usr.v[lane * 4u + 1u];
+        const uint uw2 = usr.v[lane * 4u + 2u], uw3 = usr.v[lane * 4u + 3u];
+        const vec4 us_lo = vec4(pb_f16_to_f32_exact(uw0 & 0xFFFFu), pb_f16_to_f32_exact(uw0 >> 16u),
+                                pb_f16_to_f32_exact(uw1 & 0xFFFFu), pb_f16_to_f32_exact(uw1 >> 16u));
+        const vec4 us_hi = vec4(pb_f16_to_f32_exact(uw2 & 0xFFFFu), pb_f16_to_f32_exact(uw2 >> 16u),
+                                pb_f16_to_f32_exact(uw3 & 0xFFFFu), pb_f16_to_f32_exact(uw3 >> 16u));
+
+        const uint l_word = lane >> 2u;
+        const uint l_sh   = (lane & 3u) << 3u;
+        const uint gos_b = (sm.g_os_bda != uint64_t(0))     ? (QvkPbU32Ro(sm.g_os_bda).v[l_word] >> l_sh)     : 0u;
+        const uint uos_b = (sm.u_os_bda != uint64_t(0))     ? (QvkPbU32Ro(sm.u_os_bda).v[l_word] >> l_sh)     : 0u;
+        const uint dis_b = (sm.d_insign_bda != uint64_t(0)) ? (QvkPbU32Ro(sm.d_insign_bda).v[l_word] >> l_sh) : 0u;
+
+        const uint g_rot    = sm.rot_packed0 & 0xFFFFu;
+        const uint u_rot    = (sm.rot_packed0 >> 16u) & 0xFFFFu;
+        const uint d_rot_in = sm.rot_packed1 & 0xFFFFu;
+
+        QvkPbUvec2Ro xm_buf = QvkPbUvec2Ro(pc.aux0_bda);
+
+        /* Gate exact int64_t b256 bias cancellation (pure uint32 sum load -> 0 FTZ/NaN!) */
+        const uvec2   gxm    = xm_buf.v[sm.g_xmeta_off + col];
+        const int64_t g_b256 = int64_t(int(gxm.y)) * int64_t(sm.g_c256_eff);
+        const int     g_bri  = int(g_b256 & int64_t(255));
+        const int     g_bq   = int((g_b256 - int64_t(g_bri)) >> 8);
+        const float   g_br   = float(g_bri) * (1.0 / 256.0);
+        const float   g_sc   = uintBitsToFloat(gxm.x) * sm.g_unit;
+        vec4 glo = ((vec4(g_raw_lo - ivec4(g_bq)) - vec4(g_br)) * g_sc) * gs_lo;
+        vec4 ghi = ((vec4(g_raw_hi - ivec4(g_bq)) - vec4(g_br)) * g_sc) * gs_hi;
+        pb_fwht_reg8(glo, ghi, g_rot, lane);
+        if (sm.g_os_bda != uint64_t(0)) {
+            glo = pb_apply_sign4(glo, gos_b);
+            ghi = pb_apply_sign4(ghi, gos_b >> 4u);
+        }
+        glo = pb_silu4(glo);
+        ghi = pb_silu4(ghi);
+
+        /* Up exact int64_t b256 bias cancellation */
+        const uvec2   uxm    = xm_buf.v[sm.u_xmeta_off + col];
+        const int64_t u_b256 = int64_t(int(uxm.y)) * int64_t(sm.u_c256_eff);
+        const int     u_bri  = int(u_b256 & int64_t(255));
+        const int     u_bq   = int((u_b256 - int64_t(u_bri)) >> 8);
+        const float   u_br   = float(u_bri) * (1.0 / 256.0);
+        const float   u_sc   = uintBitsToFloat(uxm.x) * sm.u_unit;
+        vec4 ulo = ((vec4(u_raw_lo - ivec4(u_bq)) - vec4(u_br)) * u_sc) * us_lo;
+        vec4 uhi = ((vec4(u_raw_hi - ivec4(u_bq)) - vec4(u_br)) * u_sc) * us_hi;
+        pb_fwht_reg8(ulo, uhi, u_rot, lane);
+        if (sm.u_os_bda != uint64_t(0)) {
+            ulo = pb_apply_sign4(ulo, uos_b);
+            uhi = pb_apply_sign4(uhi, uos_b >> 4u);
+        }
+
+        glo *= ulo;
+        ghi *= uhi;
+        if (sm.d_insign_bda != uint64_t(0)) {
+            glo = pb_apply_sign4(glo, dis_b);
+            ghi = pb_apply_sign4(ghi, dis_b >> 4u);
+        }
+        pb_fwht_reg8(glo, ghi, d_rot_in, lane);
+
+        vec4 ma = max(abs(glo), abs(ghi));
+        float mx = max(max(ma.x, ma.y), max(ma.z, ma.w));
+        QVK_SG_REDUCE_MAX_F32(mx)
+
+        const float inv = (mx > 0.0) ? (127.0 / mx) : 0.0;
+        const float sc  = (mx > 0.0) ? (mx * (1.0 / 127.0)) : 0.0;
+
+        int q0 = clamp(int(roundEven(clamp(glo.x * inv, -127.0, 127.0))), -127, 127);
+        int q1 = clamp(int(roundEven(clamp(glo.y * inv, -127.0, 127.0))), -127, 127);
+        int q2 = clamp(int(roundEven(clamp(glo.z * inv, -127.0, 127.0))), -127, 127);
+        int q3 = clamp(int(roundEven(clamp(glo.w * inv, -127.0, 127.0))), -127, 127);
+        int q4 = clamp(int(roundEven(clamp(ghi.x * inv, -127.0, 127.0))), -127, 127);
+        int q5 = clamp(int(roundEven(clamp(ghi.y * inv, -127.0, 127.0))), -127, 127);
+        int q6 = clamp(int(roundEven(clamp(ghi.z * inv, -127.0, 127.0))), -127, 127);
+        int q7 = clamp(int(roundEven(clamp(ghi.w * inv, -127.0, 127.0))), -127, 127);
+
+        int my_sum = ((q0 + q1) + (q2 + q3)) + ((q4 + q5) + (q6 + q7));
+        QVK_SG_REDUCE_SUM_I32(my_sum)
+
+        if (lane == 0u) {
+            QvkPbUvec2Wo hm = QvkPbUvec2Wo(pc.aux1_bda);
+            hm.v[sm.h_meta_off + col] = uvec2(floatBitsToUint(sc), uint(my_sum));
+        }
+
+        s_tmp[sg][p_off + 0u] = q0 & 0xFF;
+        s_tmp[sg][p_off + 1u] = q1 & 0xFF;
+        s_tmp[sg][p_off + 2u] = q2 & 0xFF;
+        s_tmp[sg][p_off + 3u] = q3 & 0xFF;
+        s_tmp[sg][p_off + 4u] = q4 & 0xFF;
+        s_tmp[sg][p_off + 5u] = q5 & 0xFF;
+        s_tmp[sg][p_off + 6u] = q6 & 0xFF;
+        s_tmp[sg][p_off + 7u] = q7 & 0xFF;
+    } else {
+        if (lane == 0u) {
+            QvkPbUvec2Wo hm = QvkPbUvec2Wo(pc.aux1_bda);
+            hm.v[sm.h_meta_off + col] = uvec2(0u, 0u);
+        }
+        s_tmp[sg][p_off + 0u] = 0; s_tmp[sg][p_off + 1u] = 0;
+        s_tmp[sg][p_off + 2u] = 0; s_tmp[sg][p_off + 3u] = 0;
+        s_tmp[sg][p_off + 4u] = 0; s_tmp[sg][p_off + 5u] = 0;
+        s_tmp[sg][p_off + 6u] = 0; s_tmp[sg][p_off + 7u] = 0;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* 5. Pack 4 columns per uint32 via pure bit-OR -> coalesced store to packed HPM H^T */
+    for (uint k = 0u; k < 2u; k++) {
+        const uint row = k * 256u + tid;
+        const uint idx = row + (row >> 3u);
+        hpm_u32.v[h_base_u32 + row * stride_v4] =
+            uint(s_tmp[0][idx])
+          | (uint(s_tmp[1][idx]) <<  8u)
+          | (uint(s_tmp[2][idx]) << 16u)
+          | (uint(s_tmp[3][idx]) << 24u);
+    }
+}

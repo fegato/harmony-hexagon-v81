@@ -441,6 +441,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     }
 
     const q4_hw_info_t *hw = q4_engine_hw_info(eng);
+    q4_sys_info_t jsi;
+    q4_read_sys_info(&jsi);
     q4_http_config_t hcfg;
     memset(&hcfg, 0, sizeof(hcfg));
     hcfg.host          = ocfg.bind_host ? ocfg.bind_host : "127.0.0.1";
@@ -448,6 +450,10 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     hcfg.default_think = Q4_THINK_HIGH;
     hcfg.default_spec  = (hw && hw->has_dflash2) ? Q4_SPEC_DFLASH2
                        : ((hw && hw->has_mtp) ? Q4_SPEC_MTP : Q4_SPEC_OFF);
+    /* v2.0 M6: Auto-enable lossless K=8 spine tree on 16 GB RAM-resident devices (12 GB guarded) */
+    hcfg.default_draft_tree = (hw != NULL && hw->has_dflash2 &&
+                               q4_engine_supports_tree_verify(eng) &&
+                               jsi.mem_total_mb >= Q4_PREFIX_RAM_MIN_TOTAL_MB);
     hcfg.idle_power_ms = 15000u;
     hcfg.api_key       = ocfg.api_key;
 
@@ -636,6 +642,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeProbeNpuFastRpc(
             pr.mem_total_mb       = si.mem_total_mb;
             pr.mem_avail_mb       = si.mem_avail_mb;
             pr.swap_total_mb      = si.swap_total_mb;
+            pr.arch_ver           = hw->arch_ver;
             snprintf(pr.stage, sizeof(pr.stage), "%s", pr.dma40_ok ? "ok" : "ok_no_dma40");
             snprintf(pr.reason, sizeof(pr.reason), "%s",
                      pr.dma40_ok ? "OK" : "OK (40-bit extended VA unavailable; will use hybrid-cpu Tier-2)");

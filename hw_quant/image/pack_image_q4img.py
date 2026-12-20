@@ -637,6 +637,11 @@ PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
         "sens_fmt": "Q8_G64",
         "tag_suffix": "w8g64-bf16glob-v1",
     },
+    "q_max_w8_row": {
+        "base_fmt": "Q8_ROW",
+        "sens_fmt": "Q8_ROW",
+        "tag_suffix": "w8row-bf16glob-v1",
+    },
     "fp8_e4m3": {
         "base_fmt": "FP8_E4M3",
         "sens_fmt": "FP8_E4M3",
@@ -871,8 +876,12 @@ def quantize_tile32_tensor(
     if n_rows % Q4_TILE_ROWS != 0 or k_cols % Q4_GROUP_SIZE != 0:
         raise ValueError(f"TILE32 requires N%32==0 and K%64==0, got ({n_rows}, {k_cols})")
     ng = k_cols // Q4_GROUP_SIZE
-    use_fwht = fmt == "W4_FWHT"
-    base_fmt = "W4_G64" if use_fwht else fmt
+    use_fwht = fmt.endswith("_FWHT")
+    base_fmt = {
+        "Q8_FWHT": "Q8_G64",
+        "W6_FWHT": "W6_G64",
+        "W4_FWHT": "W4_G64",
+    }.get(fmt, fmt)
 
     if base_fmt == "Q8_G64":
         if k_cols % 256 != 0:
@@ -1232,6 +1241,123 @@ def dequant_fp8_e4m3(
     return (vals.reshape(n_rows, ng, scale_group) * scales.reshape(n_rows, ng, 1)).reshape(n_rows, k_cols)
 
 
+def q8_row_plane_off(n_rows: int, k_cols: int) -> Tuple[int, int, int, int]:
+    """Exact per-row INT8 (`Q8_ROW`) plane offsets (`qtype=Q8_G64, layout=ROW_MAJOR, scale_group=0`)."""
+    return (0, align_up(n_rows * k_cols, Q4_ALIGN_HVX), 0, 0)
+
+
+def q8_row_expected_bytes(n_rows: int, k_cols: int) -> int:
+    po = q8_row_plane_off(n_rows, k_cols)
+    return po[1] + n_rows * 4
+
+
+def quantize_pack_q8_row(
+    w: torch.Tensor,
+    *,
+    use_fwht: bool = False,
+    device: Optional[torch.device] = None,
+    chunk_rows: int = 4096,
+) -> Tuple[bytes, Tuple[int, int, int, int], float, float]:
+    """Quantize 2D `[N, K]` matrix to per-row signed `int8_t[N, K]` + `float32[N]` scales (`Q8_ROW`).
+
+    Designed for chained-`K` `54.8 TOPS` `W8A8` (`U8xS8`) HMX (`#1199`/`#1200`), optionally with
+    canonical Harmony `FWHT-64` (`ConvRot`) pre-rotation along `K` and 4-point per-row MSE clipping.
+    """
+    if w.ndim != 2:
+        raise ValueError(f"Q8_ROW requires 2D tensor, got {tuple(w.shape)}")
+    n_rows, k_cols = int(w.shape[0]), int(w.shape[1])
+    if use_fwht and (k_cols % Q4_GROUP_SIZE) != 0:
+        raise ValueError(f"Q8_ROW+FWHT64 requires K%64==0, got K={k_cols}")
+    po = q8_row_plane_off(n_rows, k_cols)
+    eff_dev = device if device is not None else w.device
+
+    q_out = np.empty((n_rows, k_cols), dtype=np.int8)
+    scales_out = np.empty((n_rows,), dtype=np.float32)
+    dot_sum = 0.0
+    w_norm2 = 0.0
+    wq_norm2 = 0.0
+    diff_norm2 = 0.0
+
+    step = max(32, (chunk_rows // 32) * 32)
+    with torch.no_grad():
+        for r0 in range(0, n_rows, step):
+            r1 = min(n_rows, r0 + step)
+            wf = w[r0:r1].to(device=eff_dev, dtype=torch.float32)
+            w_work = apply_fwht64(wf, inverse=False, use_signs=True) if use_fwht else wf
+            amax = w_work.abs().amax(dim=-1, keepdim=True)  # [rc, 1]
+            nz = amax > 0.0
+
+            best_err: Optional[torch.Tensor] = None
+            best_sc: Optional[torch.Tensor] = None
+            best_q: Optional[torch.Tensor] = None
+            best_dq: Optional[torch.Tensor] = None
+            for alpha in (1.00, 0.95, 0.90, 0.85):
+                sc = torch.where(nz, (alpha * amax) / 127.0, torch.zeros_like(amax))
+                inv_sc = torch.where(nz, 1.0 / sc.clamp_min(1e-30), torch.zeros_like(sc))
+                q_t = torch.where(nz, torch.round(w_work * inv_sc).clamp(-127.0, 127.0), torch.zeros_like(w_work))
+                dq_t = q_t * sc
+                err = (w_work - dq_t).pow(2).sum(dim=-1, keepdim=True)
+                if best_err is None:
+                    best_err, best_sc, best_q, best_dq = err, sc, q_t, dq_t
+                else:
+                    better = err < best_err
+                    best_err = torch.where(better, err, best_err)
+                    best_sc = torch.where(better, sc, best_sc)
+                    best_q = torch.where(better, q_t, best_q)
+                    best_dq = torch.where(better, dq_t, best_dq)
+
+            assert best_q is not None and best_sc is not None and best_dq is not None
+            q_out[r0:r1] = best_q.to(torch.int8).cpu().numpy()
+            scales_out[r0:r1] = best_sc.squeeze(-1).cpu().numpy().astype(np.float32)
+
+            dq_orig = apply_fwht64(best_dq, inverse=True, use_signs=True) if use_fwht else best_dq
+            w_flat = wf.reshape(-1).double()
+            dq_flat = dq_orig.reshape(-1).double()
+            dot_sum += float(torch.dot(w_flat, dq_flat).item())
+            w_norm2 += float(torch.dot(w_flat, w_flat).item())
+            wq_norm2 += float(torch.dot(dq_flat, dq_flat).item())
+            diff = w_flat - dq_flat
+            diff_norm2 += float(torch.dot(diff, diff).item())
+
+    pad_b = po[1] - (n_rows * k_cols)
+    payload = np.ascontiguousarray(q_out).tobytes() + (b"\x00" * pad_b) + np.ascontiguousarray(scales_out).tobytes()
+    assert len(payload) == q8_row_expected_bytes(n_rows, k_cols)
+
+    denom = math.sqrt(max(w_norm2, 1e-30) * max(wq_norm2, 1e-30))
+    cos_sim = float(dot_sum / denom) if denom > 0.0 else 1.0
+    sqnr_db = 10.0 * math.log10(max(w_norm2, 1e-30) / max(diff_norm2, 1e-30)) if diff_norm2 > 0.0 else 100.0
+    return payload, po, cos_sim, sqnr_db
+
+
+def dequant_q8_row(
+    blob: bytes,
+    n_rows: int,
+    k_cols: int,
+    plane_off: Sequence[int],
+    *,
+    fwht_block_size: int = 0,
+    fwht_seed: int = 0,
+) -> np.ndarray:
+    """Bit-exact decoder for per-row INT8 (`Q8_ROW`, optional canonical `FWHT-64`)."""
+    exp_po = q8_row_plane_off(n_rows, k_cols)
+    if tuple(plane_off) != exp_po:
+        raise VerifyError(f"Q8_ROW plane_off mismatch: got {tuple(plane_off)}, expected {exp_po}")
+    exp_len = q8_row_expected_bytes(n_rows, k_cols)
+    if len(blob) != exp_len:
+        raise VerifyError(f"Q8_ROW byte_size mismatch: got {len(blob)}, expected {exp_len}")
+    q_i8 = np.frombuffer(blob, dtype=np.int8, count=n_rows * k_cols).reshape(n_rows, k_cols)
+    scales = np.frombuffer(blob, dtype=np.float32, offset=exp_po[1])
+    if not np.all(np.isfinite(scales)) or bool(np.any(scales < 0.0)):
+        raise VerifyError("Q8_ROW scales contain NaN/Inf/negative values")
+    out = q_i8.astype(np.float32) * scales.reshape(n_rows, 1)
+    if fwht_block_size == 64:
+        use_signs = (fwht_seed == Q4_FWHT_SEED_CANONICAL)
+        out = apply_fwht64_np(out, inverse=True, use_signs=use_signs)
+    elif fwht_block_size != 0:
+        raise VerifyError(f"Unsupported Q8_ROW fwht_block_size={fwht_block_size}")
+    return out
+
+
 def quantize_w4_svdquant_a16(
     w: torch.Tensor,
     *,
@@ -1454,7 +1580,15 @@ class StreamingSafetensorsSource:
         idx_files = sorted(dir_path.glob("*.safetensors.index.json"))
         if idx_files:
             return self._shards_from_index(idx_files[0])
-        return sorted(dir_path.glob("*.safetensors"))
+        st_files = sorted(dir_path.glob("*.safetensors"))
+        # Repos like black-forest-labs/FLUX.2-small-decoder ship Diffusers diffusion_pytorch_model.safetensors
+        # alongside alternate non-shard single-file checkpoints (e.g. small_decoder.safetensors) in one dir.
+        if len(st_files) > 1:
+            canonical = dir_path / "diffusion_pytorch_model.safetensors"
+            has_numbered = any(re.search(r"-\d{5}-of-\d{5}\.safetensors$", p.name) for p in st_files)
+            if canonical.is_file() and not has_numbered:
+                return [canonical]
+        return st_files
 
     def _load_config_from_dir(self, dir_path: Path) -> None:
         cfg_path = dir_path / "config.json"
@@ -2004,6 +2138,7 @@ def _select_quant_format(
     block_id: int,
     shape: Tuple[int, ...],
     fp8_scale_group: int = 0,
+    fwht64: bool = False,
 ) -> Tuple[int, int, int, int, int, int, int, str, str, int, int]:
     """Choose `(qtype, layout, swizzle, exp_bias, tflags, fwht_bs, fwht_seed, fmt_label, reason, svd_rank, fp8_sg)`."""
     tflags = 0
@@ -2037,6 +2172,12 @@ def _select_quant_format(
         tflags |= Q4_IMG_TFLAG_BF16_PINNED
         return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "global_boundary_bf16", 0, 0)
 
+    # Under ConvRot --fwht64 (W8A8 INT8 HMX), keep ALL per-block AdaLN modulation linears strictly BF16/FP32
+    # (unrotated; AdaLN consumes 256-dim sinusoidal t_emb rather than post-AdaLN token activations, <0.01% FLOPs!)
+    if fwht64 and role_id in _ADALN_FP32_ROLES:
+        tflags |= Q4_IMG_TFLAG_BF16_PINNED
+        return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "adaln_convrot_bf16", 0, 0)
+
     # Non-2D tensors (norms, biases, convs) stay BF16
     if len(shape) != 2:
         tflags |= Q4_IMG_TFLAG_BF16_PINNED
@@ -2059,7 +2200,7 @@ def _select_quant_format(
             tflags |= Q4_IMG_TFLAG_BF16_PINNED
             return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "unaligned_bf16", 0, 0)
         if role_id == Q4_IMG_ROLE_TE_MOE_EXPERTS:
-            if profile_name == "q_hadamard_w4_byom":
+            if profile_name == "q_hadamard_w4_byom" or fwht64:
                 tflags |= Q4_IMG_TFLAG_FWHT64
                 return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                         Q4_CANONICAL_EXP_BIAS, tflags, 64, Q4_FWHT_SEED_CANONICAL, "W4_FWHT", "moe_routed_expert_w4", 0, 0)
@@ -2069,6 +2210,17 @@ def _select_quant_format(
             tflags |= Q4_IMG_TFLAG_FWHT64
             return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                     Q4_CANONICAL_EXP_BIAS, tflags, 64, Q4_FWHT_SEED_CANONICAL, "W4_FWHT", "moe_connector_w4", 0, 0)
+        if profile_name == "q_max_w8_row":
+            if fwht64:
+                tflags |= Q4_IMG_TFLAG_FWHT64
+                return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE,
+                        0, tflags, 64, Q4_FWHT_SEED_CANONICAL, "Q8_ROW_FWHT", "moe_shared_or_connector_w8_row", 0, 0)
+            return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE,
+                    0, tflags, 0, 0, "Q8_ROW", "moe_shared_or_connector_w8_row", 0, 0)
+        if fwht64:
+            tflags |= Q4_IMG_TFLAG_FWHT64
+            return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
+                    Q4_CANONICAL_EXP_BIAS, tflags, 64, Q4_FWHT_SEED_CANONICAL, "Q8_FWHT", "moe_shared_or_connector_w8", 0, 0)
         return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                 Q4_CANONICAL_EXP_BIAS, tflags, 0, 0, "Q8_G64", "moe_shared_or_connector_w8", 0, 0)
 
@@ -2078,7 +2230,7 @@ def _select_quant_format(
         or role_id in (Q4_IMG_ROLE_MOD_DOUBLE_IMG, Q4_IMG_ROLE_MOD_DOUBLE_TXT)
         or block_id == 0
         or block_id >= 1000  # Z-Image / Ming context_refiner / noise_refiner blocks
-        or (arch_name == "qwen3_4b_te" and block_id in (0, 34, 35))
+        or (arch_name == "qwen3_4b_te" and block_id in (0, 26, 34, 35))
     )
     fmt = prof["sens_fmt"] if is_sensitive else prof["base_fmt"]
     reason = "sensitive_block_proj" if is_sensitive else "bulk_block_linear"
@@ -2091,6 +2243,18 @@ def _select_quant_format(
             return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "unaligned_fp8_bf16", 0, 0)
         return (Q4_IMG_QT_FP8_E4M3, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "FP8_E4M3", reason, 0, sg)
 
+    # Per-row INT8 (`Q8_ROW`, chained-K 54.8 TOPS W8A8 HMX): ROW_MAJOR int8[N,K] + float32[N] scales
+    if fmt == "Q8_ROW":
+        if (n_rows % 32) != 0 or (k_cols % 64) != 0:
+            tflags |= Q4_IMG_TFLAG_BF16_PINNED
+            return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "unaligned_q8row_bf16", 0, 0)
+        if fwht64:
+            tflags |= Q4_IMG_TFLAG_FWHT64
+            return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE,
+                    0, tflags, 64, Q4_FWHT_SEED_CANONICAL, "Q8_ROW_FWHT", reason, 0, 0)
+        return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE,
+                0, tflags, 0, 0, "Q8_ROW", reason, 0, 0)
+
     # TILE32 formats require N%32==0 and K%256==0
     if (n_rows % 32) != 0 or (k_cols % 256) != 0:
         tflags |= Q4_IMG_TFLAG_BF16_PINNED
@@ -2102,12 +2266,24 @@ def _select_quant_format(
         reason = "k_mod_512_promote_q8"
 
     if fmt == "Q8_G64":
+        if fwht64:
+            tflags |= Q4_IMG_TFLAG_FWHT64
+            return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
+                    Q4_CANONICAL_EXP_BIAS, tflags, 64, Q4_FWHT_SEED_CANONICAL, "Q8_FWHT", reason, 0, 0)
         return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                 Q4_CANONICAL_EXP_BIAS, tflags, 0, 0, "Q8_G64", reason, 0, 0)
     if fmt == "W6_G64":
+        if fwht64:
+            tflags |= Q4_IMG_TFLAG_FWHT64
+            return (Q4_QT_HVX_W6_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
+                    Q4_CANONICAL_EXP_BIAS, tflags, 64, Q4_FWHT_SEED_CANONICAL, "W6_FWHT", reason, 0, 0)
         return (Q4_QT_HVX_W6_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                 Q4_CANONICAL_EXP_BIAS, tflags, 0, 0, "W6_G64", reason, 0, 0)
     if fmt == "W4_G64":
+        if fwht64:
+            tflags |= Q4_IMG_TFLAG_FWHT64
+            return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
+                    Q4_CANONICAL_EXP_BIAS, tflags, 64, Q4_FWHT_SEED_CANONICAL, "W4_FWHT", reason, 0, 0)
         return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                 Q4_CANONICAL_EXP_BIAS, tflags, 0, 0, "W4_G64", reason, 0, 0)
     if fmt == "W4_FWHT":
@@ -2131,6 +2307,7 @@ def build_pack_plan(
     keep_all_te_layers: bool = False,
     keep_vision: bool = False,
     fp8_scale_group: int = 0,
+    fwht64: bool = False,
 ) -> Tuple[List[LogicalTensorPlan], Dict[str, Any]]:
     """Inspect header-only safetensors metadata and build an ordered streaming pack plan."""
     all_keys = sorted(src.keys())
@@ -2169,6 +2346,7 @@ def build_pack_plan(
             block_id=block_id,
             shape=shape,
             fp8_scale_group=fp8_scale_group,
+            fwht64=fwht64,
         )
         plans.append(LogicalTensorPlan(
             logical_name=logical_name,
@@ -2621,6 +2799,7 @@ def pack_q4img(
     lora_scale: float = 1.0,
     fp8_scale_group: int = 0,
     svd_dtype: str = "fp16",
+    fwht64: bool = False,
     preview_proj_path: Optional[Path] = None,
     disable_preview_proj: bool = False,
     device_str: str = "auto",
@@ -2671,6 +2850,7 @@ def pack_q4img(
             keep_all_te_layers=keep_all_te_layers,
             keep_vision=keep_vision,
             fp8_scale_group=fp8_scale_group,
+            fwht64=fwht64,
         )
         if not plans:
             raise ValueError(f"No tensors planned for arch={arch_name} from {src_path}")
@@ -2765,6 +2945,12 @@ def pack_q4img(
                         w_dev, scale_group=plan.fp8_scale_group
                     )
                     del w_dev
+                    q_cos_list.append(cos_sim)
+                    q_sqnr_list.append(sqnr_db)
+                elif plan.qtype == Q4_QT_HVX_Q8_G64 and plan.layout_mode == Q4_LAYOUT_ROW_MAJOR:
+                    payload, plane_off, cos_sim, sqnr_db = quantize_pack_q8_row(
+                        t, use_fwht=(plan.fwht_block_size == 64), device=device
+                    )
                     q_cos_list.append(cos_sim)
                     q_sqnr_list.append(sqnr_db)
                 elif plan.layout_mode == Q4_LAYOUT_HVX_TILE32:
@@ -2976,30 +3162,67 @@ def pack_q4img(
             qprof_str = f"{arch.profile_prefix}-bf16-fp32-v1" if arch_name == "vae_qwen_wan" else f"{arch.profile_prefix}-bf16-fp32bn-v1"
         else:
             qprof_str = f"{arch.profile_prefix}-{PROFILE_SPECS[profile_name]['tag_suffix']}"
+            if fwht64 and "fwht64" not in qprof_str:
+                qprof_str = f"{qprof_str}-fwht64"
 
-        eff_mlp_dim = (
-            _cfg_int(src.config, "moe_intermediate_size", _cfg_int(src.config, "intermediate_size", arch.mlp_dim))
-            if arch_name == "ming_bailing_te"
-            else _cfg_int(src.config, "intermediate_size", arch.mlp_dim)
+        eff_n_heads = _cfg_int(src.config, "num_attention_heads", arch.n_heads)
+        eff_head_dim = _cfg_int(
+            src.config, "head_dim", _cfg_int(src.config, "attention_head_dim", arch.head_dim)
         )
+        eff_hidden = _cfg_int(
+            src.config,
+            "hidden_size",
+            (eff_n_heads * eff_head_dim)
+            if ("attention_head_dim" in src.config and "num_attention_heads" in src.config)
+            else arch.hidden_size,
+        )
+        if arch_name == "ming_bailing_te":
+            eff_mlp_dim = _cfg_int(
+                src.config, "moe_intermediate_size", _cfg_int(src.config, "intermediate_size", arch.mlp_dim)
+            )
+        elif src.config.get("intermediate_size") is not None:
+            eff_mlp_dim = int(src.config["intermediate_size"])
+        elif src.config.get("mlp_ratio") is not None:
+            eff_mlp_dim = int(round(eff_hidden * float(src.config["mlp_ratio"])))
+        else:
+            eff_mlp_dim = arch.mlp_dim
+
+        # For VAEs, Diffusers config.json sets "in_channels": 3 (RGB encoder input), whereas
+        # q4_img_header_t.in_channels stores latent channel count (128 for patchified Flux2 VAE, 16 for WanVAE).
+        if arch.component_kind == Q4_IMG_COMP_VAE:
+            lat_ch = src.config.get("latent_channels")
+            psize = src.config.get("patch_size")
+            if lat_ch is not None and isinstance(psize, (list, tuple)) and len(psize) == 2:
+                eff_in_channels = int(lat_ch) * int(psize[0]) * int(psize[1])
+            elif src.config.get("z_dim") is not None:
+                eff_in_channels = int(src.config["z_dim"])
+            else:
+                eff_in_channels = arch.in_channels
+        else:
+            eff_in_channels = _cfg_int(src.config, "in_channels", arch.in_channels)
+
+        eff_norm_eps = _cfg_float(
+            src.config, "rms_norm_eps", _cfg_float(src.config, "eps", arch.norm_eps)
+        )
+
         hdr_bytes = pack_img_header(
             arch_id=arch.arch_id,
             component_kind=arch.component_kind,
             flags=hdr_flags,
-            hidden_size=_cfg_int(src.config, "hidden_size", arch.hidden_size),
+            hidden_size=eff_hidden,
             mlp_dim=eff_mlp_dim,
             n_double_layers=n_dbl,
             n_single_layers=n_sgl,
             n_refiner_layers=n_ref,
-            n_heads=_cfg_int(src.config, "num_attention_heads", arch.n_heads),
+            n_heads=eff_n_heads,
             n_kv_heads=_cfg_int(src.config, "num_key_value_heads", arch.n_kv_heads),
-            head_dim=_cfg_int(src.config, "head_dim", arch.head_dim),
-            in_channels=_cfg_int(src.config, "in_channels", arch.in_channels),
+            head_dim=eff_head_dim,
+            in_channels=eff_in_channels,
             txt_dim=_cfg_int(src.config, "joint_attention_dim", arch.txt_dim),
             n_rope_axes=arch.n_rope_axes,
             rope_axes_dims=arch.rope_axes_dims,
             rope_theta=_cfg_float(src.config, "rope_theta", arch.rope_theta),
-            norm_eps=_cfg_float(src.config, "rms_norm_eps", arch.norm_eps),
+            norm_eps=eff_norm_eps,
             default_steps=arch.default_steps,
             default_cfg=arch.default_cfg,
             flow_base_shift=arch.flow_base_shift,
@@ -3057,6 +3280,7 @@ def pack_q4img(
             "preview_proj_bytes": preview_proj_bytes,
             "vae_bn_off": vae_bn_off,
             "vae_bn_channels": vae_bn_channels,
+            "vae_bn_eps": _cfg_float(src.config, "batch_norm_eps", 1e-4) if vae_bn_channels > 0 else None,
             "source_sha256": src_sha256.hex(),
             "payload_sha256": payload_sha256.hex(),
             "file_sha256": file_sha256,
@@ -3295,6 +3519,15 @@ def verify_q4img(
                 else:
                     if tuple(d["plane_off"]) != exp_poff:
                         raise VerifyError(f"TILE32 tensor #{i} plane_off={d['plane_off']} != {exp_poff}")
+                has_fwht = bool(d["flags"] & Q4_IMG_TFLAG_FWHT64)
+                if has_fwht:
+                    if int(d["fwht_block_size"]) != 64 or int(d["fwht_seed"]) != Q4_FWHT_SEED_CANONICAL:
+                        raise VerifyError(
+                            f"TILE32 tensor #{i} has FWHT64 flag with invalid params "
+                            f"bs={d['fwht_block_size']} seed=0x{d['fwht_seed']:08X}"
+                        )
+                elif int(d["fwht_block_size"]) != 0:
+                    raise VerifyError(f"TILE32 tensor #{i} has fwht_block_size={d['fwht_block_size']} without FWHT64 flag")
                 f.seek(foff)
                 blob = f.read(bsz)
                 s_u16 = extract_tile32_scales_u16(d["qtype"], blob, n_rows, k_cols)
@@ -3325,6 +3558,37 @@ def verify_q4img(
                     if not np.all(np.isfinite(dq)):
                         raise VerifyError(f"TILE32 tensor #{i} dequant produced NaN/Inf")
                     _record_ref_accuracy(dq, _load_ref_for_desc(i, d))
+            elif d["qtype"] == Q4_QT_HVX_Q8_G64 and d["layout_mode"] == Q4_LAYOUT_ROW_MAJOR:
+                quant_tensor_count += 1
+                if len(dims) != 2:
+                    raise VerifyError(f"Q8_ROW tensor #{i} must be 2D, got dims={dims}")
+                if d["swizzle_id"] != Q4_SWZ_NONE or int(d["scale_exp_bias"]) != 0:
+                    raise VerifyError(
+                        f"Q8_ROW tensor #{i} invalid swz={d['swizzle_id']} exp_bias={d['scale_exp_bias']}"
+                    )
+                has_fwht = bool(d["flags"] & Q4_IMG_TFLAG_FWHT64)
+                if has_fwht:
+                    if int(d["fwht_block_size"]) != 64 or int(d["fwht_seed"]) != Q4_FWHT_SEED_CANONICAL:
+                        raise VerifyError(
+                            f"Q8_ROW tensor #{i} has FWHT64 flag with invalid params "
+                            f"bs={d['fwht_block_size']} seed=0x{d['fwht_seed']:08X}"
+                        )
+                elif int(d["fwht_block_size"]) != 0:
+                    raise VerifyError(f"Q8_ROW tensor #{i} has fwht_block_size={d['fwht_block_size']} without FWHT64 flag")
+                n_rows, k_cols = dims[0], dims[1]
+                f.seek(foff)
+                blob = f.read(bsz)
+                dq = dequant_q8_row(
+                    blob,
+                    n_rows,
+                    k_cols,
+                    d["plane_off"],
+                    fwht_block_size=int(d["fwht_block_size"]),
+                    fwht_seed=int(d["fwht_seed"]),
+                )
+                if not np.all(np.isfinite(dq)):
+                    raise VerifyError(f"Q8_ROW tensor #{i} dequant produced NaN/Inf")
+                _record_ref_accuracy(dq, _load_ref_for_desc(i, d))
             elif d["qtype"] == Q4_IMG_QT_FP8_E4M3:
                 quant_tensor_count += 1
                 if d["layout_mode"] != Q4_LAYOUT_ROW_MAJOR or len(dims) != 2:
@@ -3490,6 +3754,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Storage dtype for SVDQuant companion A[N,r] and B[r,K] matrices (default: fp16)",
     )
     ap.add_argument(
+        "--fwht64",
+        action="store_true",
+        help="Enable ConvRot canonical group-64 Hadamard pre-rotation on TILE32 weights (Q8/W6/W4) for W8A8 INT8 HMX; pins AdaLN modulation to BF16",
+    )
+    ap.add_argument(
         "--preview-proj",
         type=Path,
         default=None,
@@ -3584,6 +3853,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lora_scale=args.lora_scale,
             fp8_scale_group=args.fp8_scale_group,
             svd_dtype=args.svd_dtype,
+            fwht64=args.fwht64,
             preview_proj_path=args.preview_proj,
             disable_preview_proj=args.no_preview_proj,
             device_str=args.device,

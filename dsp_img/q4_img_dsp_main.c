@@ -37,7 +37,7 @@ extern int HAP_mmap_put(int fd) __attribute__((weak));
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 79)
 #define Q4_IMG_HMX_POLL_COUNT     1u
 #else
-#define Q4_IMG_HMX_POLL_COUNT     2000u
+#define Q4_IMG_HMX_POLL_COUNT     200000u
 #endif
 
 typedef struct {
@@ -537,7 +537,8 @@ static float *img_arena_alloc_f32(img_arena_t *a, size_t n_floats) {
 }
 
 typedef struct {
-    float       *x;
+    float       *dst;
+    const float *src;
     const float *w;
     uint32_t     n_rows;
     uint32_t     d;
@@ -550,16 +551,50 @@ static void img_rmsnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
     const img_rmsnorm_job_t *j = (const img_rmsnorm_job_t *)arg;
     const float inv_d = 1.0f / (float)j->d;
     for (uint32_t r = wid; r < j->n_rows; r += nw) {
-        float *xr = j->x + (size_t)r * j->d;
+        float       *dr = j->dst + (size_t)r * j->d;
+        const float *sr = j->src + (size_t)r * j->d;
         if (!j->use_ref && (j->d & 31u) == 0u) {
-            if (j->plus_one) q4_hvx_rmsnorm_p1_f32_v81(xr, xr, j->w, j->d, inv_d, j->eps);
-            else             q4_hvx_rmsnorm_f32_v81(xr, xr, j->w, j->d, inv_d, j->eps);
+            if (j->plus_one) q4_hvx_rmsnorm_p1_f32_v81(dr, sr, j->w, j->d, inv_d, j->eps);
+            else             q4_hvx_rmsnorm_f32_v81(dr, sr, j->w, j->d, inv_d, j->eps);
             continue;
         }
         double ss = 0.0;
-        for (uint32_t i = 0u; i < j->d; i++) ss += (double)xr[i] * (double)xr[i];
+        for (uint32_t i = 0u; i < j->d; i++) ss += (double)sr[i] * (double)sr[i];
         float inv = 1.0f / sqrtf((float)(ss / (double)j->d) + j->eps);
         for (uint32_t i = 0u; i < j->d; i++) {
+            float wi = j->plus_one ? (1.0f + j->w[i]) : j->w[i];
+            dr[i] = sr[i] * inv * wi;
+        }
+    }
+}
+
+typedef struct {
+    float       *x;
+    const float *w;
+    uint32_t     n_heads;
+    float        eps;
+    uint32_t     plus_one;
+    int          use_ref;
+} img_qk_norm_job_t;
+
+static void img_qk_norm_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_qk_norm_job_t *j = (const img_qk_norm_job_t *)arg;
+    const uint32_t hpw = (j->n_heads + nw - 1u) / nw;
+    const uint32_t h0  = wid * hpw;
+    if (h0 >= j->n_heads) return;
+    const uint32_t h1  = (h0 + hpw < j->n_heads) ? (h0 + hpw) : j->n_heads;
+    const uint32_t cnt = h1 - h0;
+    if (!j->use_ref) {
+        q4_img_hvx_qk_rmsnorm_hd128_f32_v81(j->x + (size_t)h0 * 128u, j->w,
+                                            cnt, j->eps, j->plus_one);
+        return;
+    }
+    for (uint32_t h = h0; h < h1; h++) {
+        float *xr = j->x + (size_t)h * 128u;
+        double ss = 0.0;
+        for (uint32_t i = 0u; i < 128u; i++) ss += (double)xr[i] * (double)xr[i];
+        float inv = 1.0f / sqrtf((float)(ss / 128.0) + j->eps);
+        for (uint32_t i = 0u; i < 128u; i++) {
             float wi = j->plus_one ? (1.0f + j->w[i]) : j->w[i];
             xr[i] = xr[i] * inv * wi;
         }
@@ -594,16 +629,19 @@ typedef struct {
     uint32_t     src_stride;
     uint32_t     gate_off;
     uint32_t     up_off;
+    uint32_t     dst_stride;
+    uint32_t     dst_off;
     int          use_ref;
 } img_swiglu_job_t;
 
 static void img_swiglu_worker(void *arg, uint32_t wid, uint32_t nw) {
     const img_swiglu_job_t *j = (const img_swiglu_job_t *)arg;
+    const uint32_t d_str = j->dst_stride ? j->dst_stride : j->mlp_dim;
     for (uint32_t t = wid; t < j->n_tok; t += nw) {
         const float *g = j->gate_up + (size_t)t * j->src_stride + j->gate_off;
         const float *u = j->gate_up + (size_t)t * j->src_stride + j->up_off;
-        float       *o = j->out     + (size_t)t * j->mlp_dim;
-        memcpy(o, g, (size_t)j->mlp_dim * sizeof(float));
+        float       *o = j->out     + (size_t)t * d_str + j->dst_off;
+        if (o != g) memcpy(o, g, (size_t)j->mlp_dim * sizeof(float));
         if (!j->use_ref && (j->mlp_dim & 31u) == 0u &&
             (((uintptr_t)o | (uintptr_t)u) & 127u) == 0u) {
             q4_hvx_silu_mul_f32_v81(o, u, j->mlp_dim);
@@ -706,52 +744,76 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     const uint32_t op_f   = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
     int rc = Q4_OK;
 
-    /* 1. Text stream AdaLN-Zero(1) + QKV + split into [0 .. n_txt-1] */
+    /* 1. Text stream AdaLN-Zero(1) + zero-copy split3 QKV into [0 .. n_txt-1] */
     if (n_txt > 0u) {
         rc = img_run_adaln_helper(s, mod_buf, txt, mod_txt + 0u * H, mod_txt + 1u * H, NULL,
                                   n_txt, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_gemm_helper(s, &p->w_txt_qkv, mod_buf, qkv_tmp, n_txt, op_f);
-        if (rc != Q4_OK) return rc;
-        img_slice_copy_job_t cj = { qkv_tmp, q_all, n_txt, 3u * H, H, 0u * H, 0u, H };
-        q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
-        cj.dst = k_all; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
-        cj.dst = v_all; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        if ((H & 63u) == 0u && p->w_txt_qkv.n_rows == 3u * H) {
+            q4_img_gemm_params_t gp;
+            memset(&gp, 0, sizeof(gp));
+            gp.w        = p->w_txt_qkv;
+            gp.x_va     = (uint64_t)(uintptr_t)mod_buf;
+            gp.m_tokens = n_txt;
+            gp.y_stride = 3u * H;
+            gp.flags    = op_f;
+            rc = q4_img_gemm_run_split3(s, &gp, q_all, k_all, v_all, H);
+            if (rc != Q4_OK) return rc;
+        } else {
+            rc = img_run_gemm_helper(s, &p->w_txt_qkv, mod_buf, qkv_tmp, n_txt, op_f);
+            if (rc != Q4_OK) return rc;
+            img_slice_copy_job_t cj = { qkv_tmp, q_all, n_txt, 3u * H, H, 0u * H, 0u, H };
+            q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+            cj.dst = k_all; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+            cj.dst = v_all; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        }
         if (p->txt_q_norm_va) {
-            img_rmsnorm_job_t rj = { q_all, (const float *)(uintptr_t)p->txt_q_norm_va,
-                                     n_txt * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
-            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+            img_qk_norm_job_t rj = { q_all, (const float *)(uintptr_t)p->txt_q_norm_va,
+                                     n_txt * p->n_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_qk_norm_worker, &rj);
         }
         if (p->txt_k_norm_va) {
-            img_rmsnorm_job_t rj = { k_all, (const float *)(uintptr_t)p->txt_k_norm_va,
-                                     n_txt * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
-            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+            img_qk_norm_job_t rj = { k_all, (const float *)(uintptr_t)p->txt_k_norm_va,
+                                     n_txt * p->n_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_qk_norm_worker, &rj);
         }
     }
 
-    /* 2. Image stream AdaLN-Zero(1) + QKV + split into [n_txt .. n_tot-1] */
+    /* 2. Image stream AdaLN-Zero(1) + zero-copy split3 QKV into [n_txt .. n_tot-1] */
     if (n_img > 0u) {
         rc = img_run_adaln_helper(s, mod_buf, img, mod_img + 0u * H, mod_img + 1u * H, NULL,
                                   n_img, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_gemm_helper(s, &p->w_img_qkv, mod_buf, qkv_tmp, n_img, op_f);
-        if (rc != Q4_OK) return rc;
         float *q_img = q_all + (size_t)n_txt * H;
         float *k_img = k_all + (size_t)n_txt * H;
         float *v_img = v_all + (size_t)n_txt * H;
-        img_slice_copy_job_t cj = { qkv_tmp, q_img, n_img, 3u * H, H, 0u * H, 0u, H };
-        q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
-        cj.dst = k_img; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
-        cj.dst = v_img; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        if ((H & 63u) == 0u && p->w_img_qkv.n_rows == 3u * H) {
+            q4_img_gemm_params_t gp;
+            memset(&gp, 0, sizeof(gp));
+            gp.w        = p->w_img_qkv;
+            gp.x_va     = (uint64_t)(uintptr_t)mod_buf;
+            gp.m_tokens = n_img;
+            gp.y_stride = 3u * H;
+            gp.flags    = op_f;
+            rc = q4_img_gemm_run_split3(s, &gp, q_img, k_img, v_img, H);
+            if (rc != Q4_OK) return rc;
+        } else {
+            rc = img_run_gemm_helper(s, &p->w_img_qkv, mod_buf, qkv_tmp, n_img, op_f);
+            if (rc != Q4_OK) return rc;
+            img_slice_copy_job_t cj = { qkv_tmp, q_img, n_img, 3u * H, H, 0u * H, 0u, H };
+            q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+            cj.dst = k_img; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+            cj.dst = v_img; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        }
         if (p->img_q_norm_va) {
-            img_rmsnorm_job_t rj = { q_img, (const float *)(uintptr_t)p->img_q_norm_va,
-                                     n_img * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
-            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+            img_qk_norm_job_t rj = { q_img, (const float *)(uintptr_t)p->img_q_norm_va,
+                                     n_img * p->n_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_qk_norm_worker, &rj);
         }
         if (p->img_k_norm_va) {
-            img_rmsnorm_job_t rj = { k_img, (const float *)(uintptr_t)p->img_k_norm_va,
-                                     n_img * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
-            q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+            img_qk_norm_job_t rj = { k_img, (const float *)(uintptr_t)p->img_k_norm_va,
+                                     n_img * p->n_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+            q4_img_pool_dispatch(s, img_qk_norm_worker, &rj);
         }
     }
 
@@ -786,11 +848,11 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     att.n_kv_heads = p->n_heads;
     att.head_dim   = 128u;
     att.mode       = Q4_IMG_ATTN_FULL;
-    att.flags      = op_f;
+    att.flags      = op_f | (p->flags & IMG_ATTN_FLAG_SAGE_INT8_QK);
     rc = q4_img_attn_run(s, &att);
     if (rc != Q4_OK) return rc;
 
-    /* 5. Output proj + gate1 residual + AdaLN(2) + SwiGLU MLP + gate2 residual */
+    /* 5. Output proj + gate1 residual + AdaLN(2) + fused SwiGLU MLP + gate2 residual */
     if (n_txt > 0u) {
         rc = img_run_gemm_helper(s, &p->w_txt_proj, o_all, mod_buf, n_txt, op_f);
         if (rc != Q4_OK) return rc;
@@ -800,10 +862,30 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         rc = img_run_adaln_helper(s, mod_buf, txt, mod_txt + 3u * H, mod_txt + 4u * H, NULL,
                                   n_txt, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_gemm_helper(s, &p->w_txt_mlp_up, mod_buf, mlp_up, n_txt, op_f);
-        if (rc != Q4_OK) return rc;
-        img_swiglu_job_t sj = { mlp_up, mlp_act, n_txt, M_mlp, 2u * M_mlp, 0u, M_mlp, use_ref };
-        q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+        const int fuse_txt_up = ((M_mlp & 63u) == 0u && p->w_txt_mlp_up.n_rows == 2u * M_mlp &&
+                                 !(p->w_txt_mlp_up.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) &&
+                                 (p->w_txt_mlp_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
+                                  p->w_txt_mlp_up.qtype == Q4_QT_BF16         ||
+                                  p->w_txt_mlp_up.qtype == Q4_QT_F32          ||
+                                  (p->w_txt_mlp_up.qtype == Q4_QT_HVX_Q8_G64 &&
+                                   (p->w_txt_mlp_up.layout_mode == Q4_LAYOUT_ROW_MAJOR || n_txt >= 32u))))
+                                ? 1 : 0;
+        if (fuse_txt_up) {
+            q4_img_gemm_multi_out_t mouts[2];
+            memset(mouts, 0, sizeof(mouts));
+            rc = q4_img_gemm_prep_rowslice_out(&p->w_txt_mlp_up, 0u, M_mlp, &mouts[0]);
+            if (rc == Q4_OK) rc = q4_img_gemm_prep_rowslice_out(&p->w_txt_mlp_up, M_mlp, M_mlp, &mouts[1]);
+            if (rc != Q4_OK) return rc;
+            mouts[0].y = mlp_act; mouts[0].y_stride = M_mlp; mouts[0].epilogue_mul = 1.0f;
+            mouts[1].y = mlp_act; mouts[1].y_stride = M_mlp; mouts[1].swiglu_inplace = 1; mouts[1].epilogue_mul = 1.0f;
+            rc = q4_img_gemm_run_multi(s, mod_buf, n_txt, mouts, 2u, op_f);
+            if (rc != Q4_OK) return rc;
+        } else {
+            rc = img_run_gemm_helper(s, &p->w_txt_mlp_up, mod_buf, mlp_up, n_txt, op_f);
+            if (rc != Q4_OK) return rc;
+            img_swiglu_job_t sj = { mlp_up, mlp_act, n_txt, M_mlp, 2u * M_mlp, 0u, M_mlp, M_mlp, 0u, use_ref };
+            q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+        }
         rc = img_run_gemm_helper(s, &p->w_txt_mlp_down, mlp_act, mod_buf, n_txt, op_f);
         if (rc != Q4_OK) return rc;
         rc = img_run_adaln_helper(s, txt, mod_buf, NULL, NULL, mod_txt + 5u * H,
@@ -820,10 +902,30 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         rc = img_run_adaln_helper(s, mod_buf, img, mod_img + 3u * H, mod_img + 4u * H, NULL,
                                   n_img, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_gemm_helper(s, &p->w_img_mlp_up, mod_buf, mlp_up, n_img, op_f);
-        if (rc != Q4_OK) return rc;
-        img_swiglu_job_t sj = { mlp_up, mlp_act, n_img, M_mlp, 2u * M_mlp, 0u, M_mlp, use_ref };
-        q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+        const int fuse_img_up = ((M_mlp & 63u) == 0u && p->w_img_mlp_up.n_rows == 2u * M_mlp &&
+                                 !(p->w_img_mlp_up.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) &&
+                                 (p->w_img_mlp_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
+                                  p->w_img_mlp_up.qtype == Q4_QT_BF16         ||
+                                  p->w_img_mlp_up.qtype == Q4_QT_F32          ||
+                                  (p->w_img_mlp_up.qtype == Q4_QT_HVX_Q8_G64 &&
+                                   (p->w_img_mlp_up.layout_mode == Q4_LAYOUT_ROW_MAJOR || n_img >= 32u))))
+                                ? 1 : 0;
+        if (fuse_img_up) {
+            q4_img_gemm_multi_out_t mouts[2];
+            memset(mouts, 0, sizeof(mouts));
+            rc = q4_img_gemm_prep_rowslice_out(&p->w_img_mlp_up, 0u, M_mlp, &mouts[0]);
+            if (rc == Q4_OK) rc = q4_img_gemm_prep_rowslice_out(&p->w_img_mlp_up, M_mlp, M_mlp, &mouts[1]);
+            if (rc != Q4_OK) return rc;
+            mouts[0].y = mlp_act; mouts[0].y_stride = M_mlp; mouts[0].epilogue_mul = 1.0f;
+            mouts[1].y = mlp_act; mouts[1].y_stride = M_mlp; mouts[1].swiglu_inplace = 1; mouts[1].epilogue_mul = 1.0f;
+            rc = q4_img_gemm_run_multi(s, mod_buf, n_img, mouts, 2u, op_f);
+            if (rc != Q4_OK) return rc;
+        } else {
+            rc = img_run_gemm_helper(s, &p->w_img_mlp_up, mod_buf, mlp_up, n_img, op_f);
+            if (rc != Q4_OK) return rc;
+            img_swiglu_job_t sj = { mlp_up, mlp_act, n_img, M_mlp, 2u * M_mlp, 0u, M_mlp, M_mlp, 0u, use_ref };
+            q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+        }
         rc = img_run_gemm_helper(s, &p->w_img_mlp_down, mlp_act, mod_buf, n_img, op_f);
         if (rc != Q4_OK) return rc;
         rc = img_run_adaln_helper(s, img, mod_buf, NULL, NULL, mod_img + 5u * H,
@@ -834,9 +936,9 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
 }
 
 static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_params_t *p) {
-    const uint32_t H     = p->hidden_size;
-    const uint32_t M_mlp = p->mlp_dim;
-    const uint32_t n_tot = p->n_tot;
+    const uint32_t H      = p->hidden_size;
+    const uint32_t M_mlp  = p->mlp_dim;
+    const uint32_t n_tot  = p->n_tot;
     const uint32_t lin1_n = 3u * H + 2u * M_mlp;
     const uint32_t lin2_k = H + M_mlp;
     if (H == 0u || M_mlp == 0u || n_tot == 0u || p->head_dim != 128u ||
@@ -844,16 +946,17 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
         return Q4_ERR_INVALID_ARG;
     }
 
+    /* #1169 Bug #5 + #1199/#1200 Fix #3: Zero-lin1_tmp output-row-split FLUX.2 single_block!
+     * Slices w_linear1 into [0..3H) split3 -> (Q,K,V), [3H..3H+M_mlp) -> cat_in[:, H..],
+     * [3H+M_mlp..) swiglu_inplace -> cat_in[:, H..] (1.0x weight read, 0 lin1_tmp, 0 copy!).
+     * Aliases x_mod onto o_buf (dead before attention!) -> 144 MiB total scratch @ 1536 tok! */
     img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
-    float *x_mod   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *lin1    = img_arena_alloc_f32(&ar, (size_t)n_tot * lin1_n);
     float *q_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
     float *k_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
     float *v_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
     float *o_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *mlp_act = img_arena_alloc_f32(&ar, (size_t)n_tot * M_mlp);
     float *cat_in  = img_arena_alloc_f32(&ar, (size_t)n_tot * lin2_k);
-    if (!x_mod || !lin1 || !q_buf || !k_buf || !v_buf || !o_buf || !mlp_act || !cat_in) {
+    if (!q_buf || !k_buf || !v_buf || !o_buf || !cat_in) {
         return Q4_ERR_INVALID_ARG;
     }
 
@@ -862,28 +965,94 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
     const int    use_ref = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
     const int    norm_p1 = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
     const uint32_t op_f  = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
+    const int can_rowsplit = ((H & 63u) == 0u && (M_mlp & 63u) == 0u &&
+                              !(p->w_linear1.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) &&
+                              (p->w_linear1.qtype == Q4_IMG_QT_FP8_E4M3 ||
+                               p->w_linear1.qtype == Q4_QT_BF16         ||
+                               p->w_linear1.qtype == Q4_QT_F32          ||
+                               (p->w_linear1.qtype == Q4_QT_HVX_Q8_G64 &&
+                                (p->w_linear1.layout_mode == Q4_LAYOUT_ROW_MAJOR || n_tot >= 32u))))
+                             ? 1 : 0;
+    int rc = Q4_OK;
 
-    int rc = img_run_adaln_helper(s, x_mod, x, mod + 0u * H, mod + 1u * H, NULL,
+    if (can_rowsplit) {
+        /* 1. Shared-activation 3-slice linear1 (packs VTCM act_crot ONCE -> -67% act_pack & FWHT!) */
+        float *x_mod = o_buf;
+        rc = img_run_adaln_helper(s, x_mod, x, mod + 0u * H, mod + 1u * H, NULL,
                                   n_tot, H, p->norm_eps, 0u, op_f);
-    if (rc != Q4_OK) return rc;
+        if (rc != Q4_OK) return rc;
 
-    rc = img_run_gemm_helper(s, &p->w_linear1, x_mod, lin1, n_tot, op_f);
-    if (rc != Q4_OK) return rc;
+        q4_img_gemm_multi_out_t lin1_outs[3];
+        memset(lin1_outs, 0, sizeof(lin1_outs));
+        rc = q4_img_gemm_prep_rowslice_out(&p->w_linear1, 0u, 3u * H, &lin1_outs[0]);
+        if (rc == Q4_OK) rc = q4_img_gemm_prep_rowslice_out(&p->w_linear1, 3u * H, M_mlp, &lin1_outs[1]);
+        if (rc == Q4_OK) rc = q4_img_gemm_prep_rowslice_out(&p->w_linear1, 3u * H + M_mlp, M_mlp, &lin1_outs[2]);
+        if (rc != Q4_OK) return rc;
 
-    img_slice_copy_job_t cj = { lin1, q_buf, n_tot, lin1_n, H, 0u * H, 0u, H };
-    q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
-    cj.dst = k_buf; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
-    cj.dst = v_buf; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+        lin1_outs[0].y_split[0]     = q_buf;
+        lin1_outs[0].y_split[1]     = k_buf;
+        lin1_outs[0].y_split[2]     = v_buf;
+        lin1_outs[0].y_split_stride = H;
+        lin1_outs[0].epilogue_mul   = 1.0f;
 
+        lin1_outs[1].y              = cat_in + H;
+        lin1_outs[1].y_stride       = lin2_k;
+        lin1_outs[1].epilogue_mul   = 1.0f;
+
+        lin1_outs[2].y              = cat_in + H;
+        lin1_outs[2].y_stride       = lin2_k;
+        lin1_outs[2].swiglu_inplace = 1;
+        lin1_outs[2].epilogue_mul   = 1.0f;
+
+        rc = q4_img_gemm_run_multi(s, x_mod, n_tot, lin1_outs, 3u, op_f);
+        if (rc != Q4_OK) return rc;
+    } else {
+        const size_t lin1_tok_b = (size_t)(H + lin1_n) * sizeof(float);
+        const size_t rem_b      = (ar.cap > ar.off + 512u) ? (ar.cap - ar.off - 512u) : 0u;
+        const size_t cap_tok    = rem_b / lin1_tok_b;
+        if (cap_tok == 0u) return Q4_ERR_INVALID_ARG;
+        uint32_t lin1_chunk = (cap_tok < (size_t)n_tot) ? (uint32_t)cap_tok : n_tot;
+        if (lin1_chunk > 512u) lin1_chunk = 512u;
+        if (lin1_chunk > 64u && lin1_chunk < n_tot) lin1_chunk &= ~31u;
+
+        float *x_mod    = img_arena_alloc_f32(&ar, (size_t)lin1_chunk * H);
+        float *lin1_tmp = img_arena_alloc_f32(&ar, (size_t)lin1_chunk * lin1_n);
+        if (!x_mod || !lin1_tmp) return Q4_ERR_INVALID_ARG;
+
+        /* 1. Chunked fallback for W4/W6/SVD -> Q/K/V split + direct SwiGLU into cat_in[:, H..] */
+        for (uint32_t t0 = 0u; t0 < n_tot; t0 += lin1_chunk) {
+            const uint32_t tc = (t0 + lin1_chunk <= n_tot) ? lin1_chunk : (n_tot - t0);
+            rc = img_run_adaln_helper(s, x_mod, x + (size_t)t0 * H,
+                                      mod + 0u * H, mod + 1u * H, NULL,
+                                      tc, H, p->norm_eps, 0u, op_f);
+            if (rc != Q4_OK) return rc;
+
+            rc = img_run_gemm_helper(s, &p->w_linear1, x_mod, lin1_tmp, tc, op_f);
+            if (rc != Q4_OK) return rc;
+
+            img_slice_copy_job_t cj = { lin1_tmp, q_buf + (size_t)t0 * H, tc, lin1_n, H, 0u * H, 0u, H };
+            q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+            cj.dst = k_buf + (size_t)t0 * H; cj.src_off = 1u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+            cj.dst = v_buf + (size_t)t0 * H; cj.src_off = 2u * H; q4_img_pool_dispatch(s, img_slice_copy_worker, &cj);
+
+            img_swiglu_job_t sj = {
+                lin1_tmp, cat_in + (size_t)t0 * lin2_k, tc, M_mlp,
+                lin1_n, 3u * H, 3u * H + M_mlp, lin2_k, H, use_ref
+            };
+            q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
+        }
+    }
+
+    /* 2. Batched 128-dim QK-RMSNorm + N-axis mRoPE + Attention */
     if (p->q_norm_va) {
-        img_rmsnorm_job_t rj = { q_buf, (const float *)(uintptr_t)p->q_norm_va,
-                                 n_tot * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
-        q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+        img_qk_norm_job_t rj = { q_buf, (const float *)(uintptr_t)p->q_norm_va,
+                                 n_tot * p->n_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_qk_norm_worker, &rj);
     }
     if (p->k_norm_va) {
-        img_rmsnorm_job_t rj = { k_buf, (const float *)(uintptr_t)p->k_norm_va,
-                                 n_tot * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
-        q4_img_pool_dispatch(s, img_rmsnorm_worker, &rj);
+        img_qk_norm_job_t rj = { k_buf, (const float *)(uintptr_t)p->k_norm_va,
+                                 n_tot * p->n_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_qk_norm_worker, &rj);
     }
 
     if (p->cos_va && p->sin_va) {
@@ -903,12 +1072,13 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
         if (rc != Q4_OK) return rc;
     }
 
+    /* Direct-to-cat_in Attention (o_tok_stride = lin2_k -> kills 18.9 MB cat_o DDR copy!) */
     q4_img_attn_params_t att;
     memset(&att, 0, sizeof(att));
     att.q_va        = (uint64_t)(uintptr_t)q_buf;
     att.k_va        = (uint64_t)(uintptr_t)k_buf;
     att.v_va        = (uint64_t)(uintptr_t)v_buf;
-    att.o_va        = (uint64_t)(uintptr_t)o_buf;
+    att.o_va        = (uint64_t)(uintptr_t)cat_in;
     att.k_prefix_va = p->k_prefix_va;
     att.v_prefix_va = p->v_prefix_va;
     att.n_q         = n_tot;
@@ -918,77 +1088,91 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
     att.n_kv_heads  = p->n_heads;
     att.head_dim    = 128u;
     att.mode        = p->attn_mode;
-    att.flags       = op_f;
-    rc = q4_img_attn_run(s, &att);
+    att.flags       = op_f | (p->flags & IMG_ATTN_FLAG_SAGE_INT8_QK);
+    rc = q4_img_attn_run_ex(s, &att, NULL, lin2_k);
     if (rc != Q4_OK) return rc;
 
-    img_swiglu_job_t sj = { lin1, mlp_act, n_tot, M_mlp, lin1_n, 3u * H, 3u * H + M_mlp, use_ref };
-    q4_img_pool_dispatch(s, img_swiglu_worker, &sj);
-
-    /* Concat [o_buf || mlp_act] -> [n_tot, H + mlp_dim] (K up to 12,288!) */
-    img_slice_copy_job_t cat_o = { o_buf,   cat_in, n_tot, H,     lin2_k, 0u, 0u, H };
-    img_slice_copy_job_t cat_m = { mlp_act, cat_in, n_tot, M_mlp, lin2_k, 0u, H,  M_mlp };
-    q4_img_pool_dispatch(s, img_slice_copy_worker, &cat_o);
-    q4_img_pool_dispatch(s, img_slice_copy_worker, &cat_m);
-
-    rc = img_run_gemm_helper(s, &p->w_linear2, cat_in, x_mod, n_tot, op_f);
+    /* 3. linear2(cat_in -> q_buf) -> gated residual (0 cat_o copy!) */
+    rc = img_run_gemm_helper(s, &p->w_linear2, cat_in, q_buf, n_tot, op_f);
     if (rc != Q4_OK) return rc;
 
-    return img_run_adaln_helper(s, x, x_mod, NULL, NULL, mod + 2u * H,
+    return img_run_adaln_helper(s, x, q_buf, NULL, NULL, mod + 2u * H,
                                 n_tot, H, p->norm_eps, 1u, op_f);
 }
 
 static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t *p) {
-    const uint32_t H     = p->hidden_size;
-    const uint32_t M_mlp = p->mlp_dim;
-    const uint32_t n_tok = p->n_tok;
-    const uint32_t q_dim = p->n_heads * 128u;
-    const uint32_t kv_dim= p->n_kv_heads * 128u;
+    const uint32_t H      = p->hidden_size;
+    const uint32_t M_mlp  = p->mlp_dim;
+    const uint32_t n_tok  = p->n_tok;
+    const uint32_t q_dim  = p->n_heads * 128u;
+    const uint32_t kv_dim = p->n_kv_heads * 128u;
     if (H == 0u || M_mlp == 0u || n_tok == 0u || p->head_dim != 128u ||
         p->n_kv_heads == 0u || (p->n_heads % p->n_kv_heads) != 0u ||
         !p->scratch_va || !p->x_va || !p->in_norm_va || !p->post_norm_va) {
         return Q4_ERR_INVALID_ARG;
     }
 
+    /* #1182/#1187: optional right-padding valid KV count in flags[31:16] (0 => full n_tok). */
+    uint32_t n_kv = (p->flags & Q4_IMG_TE_VALID_KV_MASK) >> Q4_IMG_TE_VALID_KV_SHIFT;
+    if (n_kv == 0u || n_kv > n_tok) n_kv = n_tok;
+
+    const int use_ref     = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
+    const int norm_p1     = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
+    const int is_bidir    = (p->flags & Q4_IMG_TE_FLAG_BIDIRECTIONAL) ? 1 : 0;
+    const uint32_t op_f   = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
+    const int fuse_swiglu = ((p->w_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
+                              p->w_up.qtype == Q4_QT_HVX_Q8_G64   ||
+                              p->w_up.qtype == Q4_QT_BF16         ||
+                              p->w_up.qtype == Q4_QT_F32) &&
+                             !(p->w_up.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK)) ? 1 : 0;
+
     img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
     float *x_norm  = img_arena_alloc_f32(&ar, (size_t)n_tok * H);
+    const size_t phase_base = ar.off;
     float *q_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * q_dim);
-    float *k_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * kv_dim);
-    float *v_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * kv_dim);
+    float *k_buf   = img_arena_alloc_f32(&ar, (size_t)n_kv  * kv_dim);
+    float *v_buf   = img_arena_alloc_f32(&ar, (size_t)n_kv  * kv_dim);
     float *o_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * q_dim);
-    float *gate_b  = img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
-    float *up_b    = img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
-    if (!x_norm || !q_buf || !k_buf || !v_buf || !o_buf || !gate_b || !up_b) {
+    if (!x_norm || !q_buf || !k_buf || !v_buf || !o_buf) {
         return Q4_ERR_INVALID_ARG;
     }
 
-    float    *x       = (float *)(uintptr_t)p->x_va;
-    const int use_ref = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
-    const int norm_p1 = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
-    const uint32_t op_f = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
+    float *x = (float *)(uintptr_t)p->x_va;
 
-    /* 1. Input RMSNorm -> Q, K, V */
-    memcpy(x_norm, x, (size_t)n_tok * H * sizeof(float));
-    img_rmsnorm_job_t rn = { x_norm, (const float *)(uintptr_t)p->in_norm_va,
+    /* 1. Zero-memcpy Input RMSNorm -> Q (n_tok), K/V (n_kv) */
+    img_rmsnorm_job_t rn = { x_norm, x, (const float *)(uintptr_t)p->in_norm_va,
                              n_tok, H, p->norm_eps, norm_p1, use_ref };
     q4_img_pool_dispatch(s, img_rmsnorm_worker, &rn);
 
-    int rc = img_run_gemm_helper(s, &p->w_q, x_norm, q_buf, n_tok, op_f);
-    if (rc != Q4_OK) return rc;
-    rc = img_run_gemm_helper(s, &p->w_k, x_norm, k_buf, n_tok, op_f);
-    if (rc != Q4_OK) return rc;
-    rc = img_run_gemm_helper(s, &p->w_v, x_norm, v_buf, n_tok, op_f);
-    if (rc != Q4_OK) return rc;
+    int rc = Q4_OK;
+    if (n_kv == n_tok) {
+        q4_img_gemm_multi_out_t qkv_outs[3];
+        memset(qkv_outs, 0, sizeof(qkv_outs));
+        qkv_outs[0].w = p->w_q; qkv_outs[0].y = q_buf; qkv_outs[0].y_stride = p->w_q.n_rows; qkv_outs[0].epilogue_mul = 1.0f;
+        qkv_outs[1].w = p->w_k; qkv_outs[1].y = k_buf; qkv_outs[1].y_stride = p->w_k.n_rows; qkv_outs[1].epilogue_mul = 1.0f;
+        qkv_outs[2].w = p->w_v; qkv_outs[2].y = v_buf; qkv_outs[2].y_stride = p->w_v.n_rows; qkv_outs[2].epilogue_mul = 1.0f;
+        rc = q4_img_gemm_run_multi(s, x_norm, n_tok, qkv_outs, 3u, op_f);
+        if (rc != Q4_OK) return rc;
+    } else {
+        rc = img_run_gemm_helper(s, &p->w_q, x_norm, q_buf, n_tok, op_f);
+        if (rc != Q4_OK) return rc;
+        q4_img_gemm_multi_out_t kv_outs[2];
+        memset(kv_outs, 0, sizeof(kv_outs));
+        kv_outs[0].w = p->w_k; kv_outs[0].y = k_buf; kv_outs[0].y_stride = p->w_k.n_rows; kv_outs[0].epilogue_mul = 1.0f;
+        kv_outs[1].w = p->w_v; kv_outs[1].y = v_buf; kv_outs[1].y_stride = p->w_v.n_rows; kv_outs[1].epilogue_mul = 1.0f;
+        rc = q4_img_gemm_run_multi(s, x_norm, n_kv, kv_outs, 2u, op_f);
+        if (rc != Q4_OK) return rc;
+    }
 
     if (p->q_norm_va) {
-        img_rmsnorm_job_t qn = { q_buf, (const float *)(uintptr_t)p->q_norm_va,
-                                 n_tok * p->n_heads, 128u, p->norm_eps, norm_p1, use_ref };
-        q4_img_pool_dispatch(s, img_rmsnorm_worker, &qn);
+        img_qk_norm_job_t qn = { q_buf, (const float *)(uintptr_t)p->q_norm_va,
+                                 n_tok * p->n_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_qk_norm_worker, &qn);
     }
     if (p->k_norm_va) {
-        img_rmsnorm_job_t kn = { k_buf, (const float *)(uintptr_t)p->k_norm_va,
-                                 n_tok * p->n_kv_heads, 128u, p->norm_eps, norm_p1, use_ref };
-        q4_img_pool_dispatch(s, img_rmsnorm_worker, &kn);
+        img_qk_norm_job_t kn = { k_buf, (const float *)(uintptr_t)p->k_norm_va,
+                                 n_kv * p->n_kv_heads, p->norm_eps, (uint32_t)norm_p1, use_ref };
+        q4_img_pool_dispatch(s, img_qk_norm_worker, &kn);
     }
 
     if (p->cos_va && p->sin_va) {
@@ -996,20 +1180,21 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
         memset(&mp, 0, sizeof(mp));
         mp.cos_va  = p->cos_va;
         mp.sin_va  = p->sin_va;
-        mp.n_tok   = n_tok;
         mp.is_neox = 1u;
         mp.flags   = op_f;
         mp.x_va    = (uint64_t)(uintptr_t)q_buf;
+        mp.n_tok   = n_tok;
         mp.n_heads = p->n_heads;
         rc = q4_img_mrope_run(s, &mp);
         if (rc != Q4_OK) return rc;
         mp.x_va    = (uint64_t)(uintptr_t)k_buf;
+        mp.n_tok   = n_kv;
         mp.n_heads = p->n_kv_heads;
         rc = q4_img_mrope_run(s, &mp);
         if (rc != Q4_OK) return rc;
     }
 
-    /* 2. Causal GQA HMX FlashAttention -> O proj + residual */
+    /* 2. Causal / Bidirectional (#1179) GQA HMX FlashAttention -> O proj + residual */
     q4_img_attn_params_t att;
     memset(&att, 0, sizeof(att));
     att.q_va          = (uint64_t)(uintptr_t)q_buf;
@@ -1017,11 +1202,11 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     att.v_va          = (uint64_t)(uintptr_t)v_buf;
     att.o_va          = (uint64_t)(uintptr_t)o_buf;
     att.n_q           = n_tok;
-    att.n_kv          = n_tok;
+    att.n_kv          = n_kv;
     att.n_heads       = p->n_heads;
     att.n_kv_heads    = p->n_kv_heads;
     att.head_dim      = 128u;
-    att.mode          = Q4_IMG_ATTN_CAUSAL;
+    att.mode          = is_bidir ? Q4_IMG_ATTN_FULL : Q4_IMG_ATTN_CAUSAL;
     att.causal_offset = 0;
     att.flags         = op_f;
     rc = q4_img_attn_run(s, &att);
@@ -1032,24 +1217,40 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     img_vec_add_job_t aj = { x, x_norm, n_tok * H, use_ref };
     q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
 
-    /* 3. Post-Attn RMSNorm -> SwiGLU MLP -> residual */
-    memcpy(x_norm, x, (size_t)n_tok * H * sizeof(float));
+    /* 3. Zero-memcpy Post-Attn RMSNorm -> Fused SwiGLU MLP (reusing Phase A scratch!) -> residual */
+    ar.off = phase_base;
+    float *gate_b = img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
+    float *up_b   = fuse_swiglu ? NULL : img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
+    if (!gate_b || (!fuse_swiglu && !up_b)) return Q4_ERR_INVALID_ARG;
+
     rn.w = (const float *)(uintptr_t)p->post_norm_va;
     q4_img_pool_dispatch(s, img_rmsnorm_worker, &rn);
 
-    rc = img_run_gemm_helper(s, &p->w_gate, x_norm, gate_b, n_tok, op_f);
-    if (rc != Q4_OK) return rc;
-    rc = img_run_gemm_helper(s, &p->w_up, x_norm, up_b, n_tok, op_f);
-    if (rc != Q4_OK) return rc;
-
-    for (uint32_t t = 0u; t < n_tok; t++) {
-        float       *g = gate_b + (size_t)t * M_mlp;
-        const float *u = up_b   + (size_t)t * M_mlp;
-        if (!use_ref && (M_mlp & 31u) == 0u) {
-            q4_hvx_silu_mul_f32_v81(g, u, M_mlp);
-        } else {
-            for (uint32_t i = 0u; i < M_mlp; i++) {
-                g[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
+    {
+        q4_img_gemm_multi_out_t mlp_outs[2];
+        memset(mlp_outs, 0, sizeof(mlp_outs));
+        mlp_outs[0].w              = p->w_gate;
+        mlp_outs[0].y              = gate_b;
+        mlp_outs[0].y_stride       = M_mlp;
+        mlp_outs[0].epilogue_mul   = 1.0f;
+        mlp_outs[1].w              = p->w_up;
+        mlp_outs[1].y              = fuse_swiglu ? gate_b : up_b;
+        mlp_outs[1].y_stride       = M_mlp;
+        mlp_outs[1].swiglu_inplace = fuse_swiglu;
+        mlp_outs[1].epilogue_mul   = 1.0f;
+        rc = q4_img_gemm_run_multi(s, x_norm, n_tok, mlp_outs, 2u, op_f);
+        if (rc != Q4_OK) return rc;
+        if (!fuse_swiglu) {
+            for (uint32_t t = 0u; t < n_tok; t++) {
+                float       *g = gate_b + (size_t)t * M_mlp;
+                const float *u = up_b   + (size_t)t * M_mlp;
+                if (!use_ref && (M_mlp & 31u) == 0u) {
+                    q4_hvx_silu_mul_f32_v81(g, u, M_mlp);
+                } else {
+                    for (uint32_t i = 0u; i < M_mlp; i++) {
+                        g[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
+                    }
+                }
             }
         }
     }
@@ -1278,10 +1479,11 @@ static void img_dcache_inv_weight_meta(const q4_img_weight_ref_t *w) {
         q4_dcache_invalidate((const void *)(uintptr_t)w->bias_va64,
                              (size_t)w->n_rows * sizeof(float));
     }
-    if (w->qtype == Q4_IMG_QT_FP8_E4M3 && w->is_va40 == 0u &&
-        w->base_va64 != 0ULL && w->n_rows > 0u && w->k_cols > 0u) {
+    if ((w->qtype == Q4_IMG_QT_FP8_E4M3 ||
+         (w->qtype == Q4_QT_HVX_Q8_G64 && w->layout_mode == Q4_LAYOUT_ROW_MAJOR)) &&
+        w->is_va40 == 0u && w->base_va64 != 0ULL && w->n_rows > 0u && w->k_cols > 0u) {
         const uint64_t sc_off   = ((uint64_t)w->n_rows * (uint64_t)w->k_cols + 127ULL) & ~127ULL;
-        const size_t   sc_count = (w->scale_group == 64u)
+        const size_t   sc_count = (w->qtype == Q4_IMG_QT_FP8_E4M3 && w->scale_group == 64u)
                                 ? ((size_t)w->n_rows * (w->k_cols >> 6))
                                 : (size_t)w->n_rows;
         q4_dcache_invalidate((const void *)(uintptr_t)(w->base_va64 + sc_off),
@@ -1416,6 +1618,30 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
                                                   (size_t)p.n_img * p.hidden_size * sizeof(float));
     if (p.txt_va && p.n_txt) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_va,
                                                   (size_t)p.n_txt * p.hidden_size * sizeof(float));
+    if (p.mod_img_va && p.hidden_size) q4_dcache_invalidate((const void *)(uintptr_t)p.mod_img_va,
+                                                            6u * (size_t)p.hidden_size * sizeof(float));
+    if (p.mod_txt_va && p.hidden_size) q4_dcache_invalidate((const void *)(uintptr_t)p.mod_txt_va,
+                                                            6u * (size_t)p.hidden_size * sizeof(float));
+    if (p.cos_va && (p.n_txt + p.n_img)) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                             (size_t)(p.n_txt + p.n_img) * 64u * sizeof(float));
+    }
+    if (p.sin_va && (p.n_txt + p.n_img)) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                             (size_t)(p.n_txt + p.n_img) * 64u * sizeof(float));
+    }
+    if (p.img_q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.img_q_norm_va, 128u * sizeof(float));
+    if (p.img_k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.img_k_norm_va, 128u * sizeof(float));
+    if (p.txt_q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_q_norm_va, 128u * sizeof(float));
+    if (p.txt_k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_k_norm_va, 128u * sizeof(float));
+    img_dcache_inv_weight_meta(&p.w_img_qkv);
+    img_dcache_inv_weight_meta(&p.w_img_proj);
+    img_dcache_inv_weight_meta(&p.w_img_mlp_up);
+    img_dcache_inv_weight_meta(&p.w_img_mlp_down);
+    img_dcache_inv_weight_meta(&p.w_txt_qkv);
+    img_dcache_inv_weight_meta(&p.w_txt_proj);
+    img_dcache_inv_weight_meta(&p.w_txt_mlp_up);
+    img_dcache_inv_weight_meta(&p.w_txt_mlp_down);
     int rc = img_exec_double_block(s, &p);
     if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK) {
@@ -1443,6 +1669,16 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.x_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                                                 (size_t)p.n_tot * p.hidden_size * sizeof(float));
+    if (p.mod_va && p.hidden_size) q4_dcache_invalidate((const void *)(uintptr_t)p.mod_va,
+                                                        3u * (size_t)p.hidden_size * sizeof(float));
+    if (p.cos_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                                                  (size_t)p.n_tot * 64u * sizeof(float));
+    if (p.sin_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                                                  (size_t)p.n_tot * 64u * sizeof(float));
+    if (p.q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_norm_va, 128u * sizeof(float));
+    if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
+    img_dcache_inv_weight_meta(&p.w_linear1);
+    img_dcache_inv_weight_meta(&p.w_linear2);
     int rc = img_exec_single_block(s, &p);
     if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.x_va && p.n_tot) {
@@ -1468,6 +1704,25 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.x_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                                                 (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    if (p.in_norm_va && p.hidden_size) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.in_norm_va, (size_t)p.hidden_size * sizeof(float));
+    }
+    if (p.post_norm_va && p.hidden_size) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.post_norm_va, (size_t)p.hidden_size * sizeof(float));
+    }
+    if (p.q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_norm_va, 128u * sizeof(float));
+    if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
+    if (p.cos_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                                                  (size_t)p.n_tok * 64u * sizeof(float));
+    if (p.sin_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                                                  (size_t)p.n_tok * 64u * sizeof(float));
+    img_dcache_inv_weight_meta(&p.w_q);
+    img_dcache_inv_weight_meta(&p.w_k);
+    img_dcache_inv_weight_meta(&p.w_v);
+    img_dcache_inv_weight_meta(&p.w_o);
+    img_dcache_inv_weight_meta(&p.w_gate);
+    img_dcache_inv_weight_meta(&p.w_up);
+    img_dcache_inv_weight_meta(&p.w_down);
     int rc = img_exec_te_layer(s, &p);
     if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.x_va && p.n_tok) {
@@ -1526,6 +1781,65 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
     if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.x_va && p.n_tot && p.hidden_size) {
         q4_dcache_clean((const void *)(uintptr_t)p.x_va, (size_t)p.n_tot * hb);
+    }
+    uint64_t c1 = HAP_perf_get_pcycles();
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_moe_chunk(remote_handle64 h, const uint8 *params, int paramsLen,
+                         int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_moe_chunk_params_t) ||
+        !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    q4_img_moe_chunk_params_t p;
+    memcpy(&p, params, sizeof(p));
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    uint64_t c0 = HAP_perf_get_pcycles();
+    const size_t xy_b = (size_t)p.n_tok * (size_t)p.hidden_size * sizeof(float);
+    if (p.x_va && xy_b) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.x_va, xy_b);
+    }
+    if (p.y_va && xy_b && (p.flags & Q4_IMG_OP_FLAG_ACCUM_Y) != 0u) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.y_va, xy_b);
+    }
+    if (p.exp_meta_va && p.n_experts) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.exp_meta_va,
+                             (size_t)p.n_experts * sizeof(q4_img_moe_exp_desc_t));
+    }
+    if (p.tok_idx_va && p.total_pairs) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.tok_idx_va,
+                             (size_t)p.total_pairs * sizeof(uint32_t));
+    }
+    if (p.tok_w_va && p.total_pairs) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.tok_w_va,
+                             (size_t)p.total_pairs * sizeof(float));
+    }
+    if ((p.qtype == Q4_IMG_QT_FP8_E4M3 ||
+         (p.qtype == Q4_QT_HVX_Q8_G64 && p.layout_mode == Q4_LAYOUT_ROW_MAJOR)) &&
+        p.is_va40 == 0u && p.slab_va64 != 0ULL && p.exp_meta_va != 0ULL && p.n_experts <= 256u) {
+        const q4_img_moe_exp_desc_t *em =
+            (const q4_img_moe_exp_desc_t *)(uintptr_t)p.exp_meta_va;
+        const uint64_t gu_sc_off = ((uint64_t)p.inter_dim * (uint64_t)p.hidden_size + 127ULL) & ~127ULL;
+        for (uint32_t e = 0u; e < p.n_experts; e++) {
+            if (em[e].pair_count == 0u) continue;
+            q4_dcache_invalidate((const void *)(uintptr_t)(p.slab_va64 + em[e].gate_rel_off + gu_sc_off),
+                                 (size_t)p.inter_dim * sizeof(float));
+            q4_dcache_invalidate((const void *)(uintptr_t)(p.slab_va64 + em[e].up_rel_off + gu_sc_off),
+                                 (size_t)p.inter_dim * sizeof(float));
+            q4_dcache_invalidate((const void *)(uintptr_t)(p.slab_va64 + em[e].down_rel_off + gu_sc_off),
+                                 (size_t)p.hidden_size * sizeof(float));
+        }
+    }
+
+    int rc = q4_img_moe_chunk_run(s, &p);
+    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
+    if (rc == Q4_OK && p.y_va && xy_b) {
+        q4_dcache_clean((const void *)(uintptr_t)p.y_va, xy_b);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     if (hvx_locked) (void)qurt_hvx_unlock();

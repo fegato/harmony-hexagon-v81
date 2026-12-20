@@ -31,8 +31,10 @@ layout(push_constant) uniform QvkPbPush {
 
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer QvkPbU32Ro  { uint  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer QvkPbF32Ro  { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer QvkPbVec2Ro { vec2  v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8)  writeonly buffer QvkPbVec2Wo { vec2  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer QvkPbVec2Ro  { vec2  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  writeonly buffer QvkPbVec2Wo  { vec2  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer QvkPbUvec2Ro { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  writeonly buffer QvkPbUvec2Wo { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer QvkPbVec4Ro { vec4  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer QvkPbVec4Wo { vec4  v[]; };
 
@@ -41,8 +43,8 @@ struct QvkPbXSlotDesc {
     uint64_t insign_bda;  /* @0:  256B in_signs bitmask BDA or 0ULL */
     uint64_t tok_ids_bda; /* @8:  uint32_t tok_ids[m_cnt] BDA in d_fmeta */
     uint     m_cnt;       /* @16: active tokens in strip (1..64) */
-    uint     rot_in;      /* @20: FWHT block size (<=1 off, 2..512 pow2) */
-    uint     x_base_f16;  /* @24: FP16 element offset in HPM scratch_buf */
+    uint     rot_in;      /* @20: [15:0]=FWHT rot_in, [31:16]=strip_m (0->64, else 16/32/48/64) */
+    uint     x_base_f16;  /* @24: FP16 elem offset (v2-FP16) or uint32 elem offset (v2-INT8) in HPM */
     uint     x_meta_off;  /* @28: vec2 index offset in HPM x_meta */
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer QvkPbXSlotDescBuf {
@@ -90,13 +92,22 @@ struct QvkPbStripMeta {
     int      u_c256_eff;   /* @120 */
     float    d_unit;       /* @124 */
     int      d_c256_eff;   /* @128 */
-    uint     pad0;         /* @132 */
+    uint     strip_m;      /* @132 Packed strip column stride (0->64, else 16/32/48/64) */
     uint     pad1;         /* @136 */
     uint     pad2;         /* @140 */
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer QvkPbStripMetaBuf {
     QvkPbStripMeta v[];
 };
+
+uint pb_unpack_rot_in(uint packed) {
+    return packed & 0xFFFFu;
+}
+
+uint pb_unpack_strip_m(uint packed) {
+    uint sm = packed >> 16u;
+    return (sm == 0u) ? 64u : sm;
+}
 
 /* ---- Exact Non-FTZ IEEE-754 Binary16 -> Binary32 ---- */
 float pb_f16_to_f32_exact(uint h) {
@@ -135,6 +146,15 @@ float pb_silu(float x) {
 }
 
 #define QVK_SG_REDUCE_SUM_F32(VAL) { \
+    (VAL) += subgroupShuffleXor((VAL), 32u); \
+    (VAL) += subgroupShuffleXor((VAL), 16u); \
+    (VAL) += subgroupShuffleXor((VAL),  8u); \
+    (VAL) += subgroupShuffleXor((VAL),  4u); \
+    (VAL) += subgroupShuffleXor((VAL),  2u); \
+    (VAL) += subgroupShuffleXor((VAL),  1u); \
+}
+
+#define QVK_SG_REDUCE_SUM_I32(VAL) { \
     (VAL) += subgroupShuffleXor((VAL), 32u); \
     (VAL) += subgroupShuffleXor((VAL), 16u); \
     (VAL) += subgroupShuffleXor((VAL),  8u); \

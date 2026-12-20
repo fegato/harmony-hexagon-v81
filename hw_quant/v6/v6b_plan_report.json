@@ -1,0 +1,91 @@
+{
+  "active_moe_fw_delta_mib": 14.22,
+  "active_moe_fw_v5a_mib": 274.89,
+  "active_moe_fw_v6b_mib": 289.11,
+  "active_moe_unif_v6b_mib": 275.24,
+  "b1_net_ddr_saved_w_hi2_mib": 524.1,
+  "demoted_units_by_group": {
+    "hc_attn": 38,
+    "hc_ffn": 37,
+    "qsa_o": 2,
+    "shexp_dn": 19,
+    "shexp_gu": 32,
+    "ssm_out": 28
+  },
+  "dense_saved_mib": 296.86,
+  "dense_v5a_mib": 1304.72,
+  "dense_v6b_mib": 1007.86,
+  "dkl_dense_delta": 0.032006,
+  "domain_alphas": {
+    "agentic": 1.0,
+    "chat": 1.2,
+    "code": 1.0,
+    "long_context": 1.0,
+    "multilingual": 1.35,
+    "stem": 1.0,
+    "structured": 1.0
+  },
+  "freq_power": 0.85,
+  "l24_39_promoted_down_v6b": 989,
+  "l36_39_down_hist_v6b": {
+    "t2": 919,
+    "t2p5": 69,
+    "t3": 36,
+    "t4": 0
+  },
+  "macro_domain_expert_kl_delta_pct": -17.32,
+  "mat_totals_v5a": {
+    "t2": 22403,
+    "t2p5": 5986,
+    "t3": 2137,
+    "t4": 194
+  },
+  "mat_totals_v6b": {
+    "t2": 18902,
+    "t2p5": 7719,
+    "t3": 3676,
+    "t4": 423
+  },
+  "native_fitq_t4_dense_count": 105,
+  "net_total_kl_delta_pct": -5.67,
+  "per_domain_expert_kl_delta_pct": {
+    "agentic": -15.22,
+    "chat": -20.42,
+    "code": -1.22,
+    "long_context": -16.85,
+    "multilingual": -27.8,
+    "stem": -6.57,
+    "structured": -10.87
+  },
+  "projected_v6b_q4rm_bytes": 12168427776,
+  "ram_delta_vs_v5a_mib": -0.03,
+  "reinvested_moe_mib": 357.96,
+  "schema": "harmony_v6b_width_map_report_v1",
+  "stage3b_w4_repack_tensors": 233,
+  "tail_floor_pinned_count": 64,
+  "tail_share_floor": 0.02,
+  "v5a_macro_domain_expert_kl": 0.366203,
+  "v5a_per_domain_expert_kl": {
+    "agentic": 0.315624,
+    "chat": 0.348887,
+    "code": 0.144745,
+    "long_context": 0.516659,
+    "multilingual": 0.662544,
+    "stem": 0.250577,
+    "structured": 0.324388
+  },
+  "v5a_shipped_q4rm_bytes_cap": 12168454144,
+  "v5a_total_predicted_kl": 0.461689,
+  "v6b_macro_domain_expert_kl": 0.302771,
+  "v6b_per_domain_expert_kl": {
+    "agentic": 0.267598,
+    "chat": 0.277631,
+    "code": 0.142972,
+    "long_context": 0.429618,
+    "multilingual": 0.478331,
+    "stem": 0.234104,
+    "structured": 0.289143
+  },
+  "v6b_total_predicted_kl": 0.435517,
+  "w1_saved_mib": 61.11
+}

@@ -1317,6 +1317,328 @@ int q4_tree_build_spine_k8(uint32_t anchor_tok,
     return q4_tree_validate(out) ? 0 : -1;
 }
 
+/* ============================================================================
+ * v2.0 M6: Routing-Aware Lossless MoE-Spec Union Budgeting (B=4..12),
+ *          SoloSpec Prediction Carry, & Zero-Weight <think> Limit-Cycle Escape
+ *   - 100% pre-verify pruning/fork gating -> 100% lossless bit-exact target verify!
+ *   - NEVER mutates q4_dspark_* or q4_tree_build_spine_k8 (legacy unit locks intact).
+ * ============================================================================ */
+
+double q4_moe_spec_unique_experts_v5a(uint32_t k) {
+    /* Empirical Harmony V5-A unique experts/layer U(K) for K=8/256 MoE (#1216/#1225):
+     * K=1: 8.00, K=4: 18.26, K=8: 27.86, K=12: 35.60 (monotone sublinear!). */
+    static const double kV5aU[Q4_MOE_SPEC_MAX_B + 1u] = {
+        0.00,  /* K=0  */
+        8.00,  /* K=1  */
+        12.15, /* K=2  */
+        15.48, /* K=3  */
+        18.26, /* K=4  (measured V5-A) */
+        21.05, /* K=5  */
+        23.58, /* K=6  */
+        25.84, /* K=7  */
+        27.86, /* K=8  (measured V5-A) */
+        29.98, /* K=9  */
+        31.98, /* K=10 */
+        33.85, /* K=11 */
+        35.60  /* K=12 (measured V5-A) */
+    };
+    if (k <= Q4_MOE_SPEC_MAX_B) return kV5aU[k];
+    double u = kV5aU[Q4_MOE_SPEC_MAX_B] + 1.65 * (double)(k - Q4_MOE_SPEC_MAX_B);
+    return (u > 256.0) ? 256.0 : u;
+}
+
+void q4_moe_spec_budget_init(q4_moe_spec_budget_t *b, bool is_m1_m3_hmx) {
+    if (!b) return;
+    memset(b, 0, sizeof(*b));
+    for (uint32_t k = 0u; k <= Q4_MOE_SPEC_MAX_B; k++) {
+        b->ema_u_by_k[k] = q4_moe_spec_unique_experts_v5a(k);
+    }
+    b->is_m1_m3_hmx = is_m1_m3_hmx;
+}
+
+void q4_moe_spec_budget_record(q4_moe_spec_budget_t *b,
+                               uint32_t verify_k,
+                               double unique_exp_per_layer,
+                               double verify_ms) {
+    if (!b || verify_k == 0u || verify_k > Q4_MOE_SPEC_MAX_B) return;
+    if (isfinite(unique_exp_per_layer) && unique_exp_per_layer >= 1.0 && unique_exp_per_layer <= 256.0) {
+        if (b->n_u_by_k[verify_k] == 0u) {
+            b->ema_u_by_k[verify_k] = 0.5 * b->ema_u_by_k[verify_k] + 0.5 * unique_exp_per_layer;
+        } else {
+            b->ema_u_by_k[verify_k] = 0.8 * b->ema_u_by_k[verify_k] + 0.2 * unique_exp_per_layer;
+        }
+        b->n_u_by_k[verify_k]++;
+    }
+    if (isfinite(verify_ms) && verify_ms > 0.0) {
+        if (b->n_ver_by_k[verify_k] == 0u) {
+            b->ema_ver_ms_by_k[verify_k] = verify_ms;
+        } else {
+            b->ema_ver_ms_by_k[verify_k] = 0.8 * b->ema_ver_ms_by_k[verify_k] + 0.2 * verify_ms;
+        }
+        b->n_ver_by_k[verify_k]++;
+    }
+}
+
+double q4_moe_spec_budget_predict_u(const q4_moe_spec_budget_t *b, uint32_t k) {
+    if (!b || k > Q4_MOE_SPEC_MAX_B) return q4_moe_spec_unique_experts_v5a(k);
+    return b->ema_u_by_k[k];
+}
+
+uint32_t q4_moe_spec_budget_max_k(const q4_moe_spec_budget_t *b,
+                                  double cache_hit_pct,
+                                  double mem_total_mb,
+                                  bool allow_k12) {
+    double u_max = Q4_MOE_SPEC_U_MAX_16GB_DEF;
+    if (b && b->u_max_override > 0.0) {
+        u_max = b->u_max_override;
+    } else if (cache_hit_pct > 0.0 && cache_hit_pct < Q4_DF2_ADAPT_CACHE_HIT_MIN_PCT) {
+        u_max = Q4_MOE_SPEC_U_MAX_12GB_DEF;
+    } else if (mem_total_mb > 0.0 && mem_total_mb < Q4_PREFIX_RAM_MIN_TOTAL_MB) {
+        u_max = (cache_hit_pct >= 96.0) ? 24.5 : Q4_MOE_SPEC_U_MAX_12GB_DEF;
+    } else if (allow_k12 && b && b->is_m1_m3_hmx && (cache_hit_pct == 0.0 || cache_hit_pct >= 98.0)) {
+        u_max = 36.5;
+    }
+
+    const uint32_t top_k = allow_k12 ? Q4_MOE_SPEC_MAX_B : 8u;
+    for (uint32_t k = top_k; k >= 2u; k--) {
+        if (q4_moe_spec_budget_predict_u(b, k) <= u_max) return k;
+    }
+    return 1u;
+}
+
+bool q4_moe_spec_budget_admit_fork(const q4_moe_spec_budget_t *b,
+                                   uint32_t cur_k,
+                                   float p1,
+                                   float p2,
+                                   double cache_hit_pct) {
+    if (cur_k >= Q4_TREE_MAX_NODES || !isfinite(p1) || !isfinite(p2) || p2 <= 0.0f) return false;
+    if (b && b->u_max_override > 0.0 &&
+        q4_moe_spec_budget_predict_u(b, cur_k + 1u) > b->u_max_override) {
+        return false;
+    }
+    if (cache_hit_pct > 0.0 && cache_hit_pct < Q4_DF2_ADAPT_CACHE_HIT_MIN_PCT) {
+        /* Cold UFS miss regime: require strong runner-up payoff before adding extra MoE union */
+        return (p1 < 0.72f && p2 >= 0.28f);
+    }
+    const double u_cur  = q4_moe_spec_budget_predict_u(b, cur_k);
+    const double u_next = q4_moe_spec_budget_predict_u(b, cur_k + 1u);
+    const double du     = (u_next > u_cur) ? (u_next - u_cur) : 2.0;
+    const double fixed_eq = (b && b->is_m1_m3_hmx) ? 26.0 : 40.0;
+    const double cost_frac = du / (u_cur + fixed_eq);
+    return ((double)p2 >= cost_frac * 2.5);
+}
+
+void q4_pred_carry_init(q4_pred_carry_t *pc) {
+    if (!pc) return;
+    memset(pc, 0, sizeof(*pc));
+    pc->ema_accept_rate        = 0.65;
+    pc->ema_fork_rescue_rate   = 0.25;
+    pc->last_rejected_target   = -1;
+    pc->last_rejected_runnerup = -1;
+}
+
+void q4_pred_carry_record(q4_pred_carry_t *pc,
+                          uint32_t proposed,
+                          uint32_t accepted,
+                          bool took_fork,
+                          bool had_fork_opportunity,
+                          int32_t rejected_target_tok,
+                          int32_t runner_up_tok) {
+    if (!pc || proposed == 0u) return;
+    const double rate = (accepted > proposed) ? 1.0 : ((double)accepted / (double)proposed);
+    pc->ema_accept_rate = 0.75 * pc->ema_accept_rate + 0.25 * rate;
+    if (accepted >= 3u) {
+        pc->consec_high_accept++;
+        pc->consec_low_accept = 0u;
+    } else if (accepted == 0u) {
+        pc->consec_low_accept++;
+        pc->consec_high_accept = 0u;
+    } else {
+        pc->consec_high_accept = 0u;
+        pc->consec_low_accept  = 0u;
+    }
+    const bool runner_hit = (rejected_target_tok >= 0 && runner_up_tok >= 0 &&
+                             rejected_target_tok == runner_up_tok);
+    if (took_fork) pc->fork_rescues++;
+    if (runner_hit) pc->runnerup_matches++;
+    if (had_fork_opportunity || took_fork) {
+        const double rescue = (took_fork || runner_hit) ? 1.0 : 0.0;
+        pc->ema_fork_rescue_rate = 0.80 * pc->ema_fork_rescue_rate + 0.20 * rescue;
+    }
+    pc->last_rejected_target   = rejected_target_tok;
+    pc->last_rejected_runnerup = runner_up_tok;
+    pc->total_steps++;
+}
+
+void q4_pred_carry_fork_policy(const q4_pred_carry_t *pc,
+                               bool in_think,
+                               float *out_p1_max,
+                               float *out_p2_min,
+                               uint32_t *out_max_forks) {
+    float    p1_max    = Q4_TREE_FORK_P1_MAX;
+    float    p2_min    = Q4_TREE_FORK_P2_MIN;
+    uint32_t max_forks = Q4_TREE_MAX_FORKS;
+    if (pc && pc->total_steps >= 2u) {
+        if (pc->ema_fork_rescue_rate >= 0.30 || (in_think && pc->ema_accept_rate < 0.70)) {
+            p1_max    = 0.90f;
+            p2_min    = 0.10f;
+            max_forks = 2u;
+        } else if (pc->consec_high_accept >= 3u && pc->ema_accept_rate >= 0.88 &&
+                   pc->ema_fork_rescue_rate < 0.15) {
+            p1_max    = 0.72f;
+            p2_min    = 0.18f;
+            max_forks = 1u;
+        } else if (pc->consec_low_accept >= 2u) {
+            p1_max    = 0.80f;
+            p2_min    = 0.15f;
+            max_forks = 1u;
+        }
+    }
+    if (out_p1_max)    *out_p1_max    = p1_max;
+    if (out_p2_min)    *out_p2_min    = p2_min;
+    if (out_max_forks) *out_max_forks = max_forks;
+}
+
+int q4_tree_build_spine_budgeted(uint32_t anchor_tok,
+                                 const uint32_t tok1[7],
+                                 const uint32_t tok2[7],
+                                 const float p1[7],
+                                 const float p2[7],
+                                 uint32_t max_nodes,
+                                 q4_moe_spec_budget_t *budget,
+                                 const q4_pred_carry_t *carry,
+                                 double cache_hit_pct,
+                                 bool in_think,
+                                 q4_spec_tree_t *out) {
+    if (!tok1 || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    for (uint32_t i = 0u; i < Q4_TREE_MAX_NODES; i++) {
+        out->slot_idx[i] = 0xFFu;
+    }
+    if (max_nodes < 1u) return -1;
+    if (max_nodes > Q4_TREE_MAX_NODES) max_nodes = Q4_TREE_MAX_NODES;
+
+    out->tokens[0]        = (int32_t)anchor_tok;
+    out->parent_idx[0]    = 0xFFu;
+    out->depth[0]         = 0u;
+    out->is_fork_child[0] = 0u;
+    out->slot_idx[0]      = 0xFFu;
+    if (max_nodes == 1u) {
+        out->k_nodes = 1u;
+        out->n_forks = 0u;
+        return 0;
+    }
+
+    float    p1_max    = Q4_TREE_FORK_P1_MAX;
+    float    p2_min    = Q4_TREE_FORK_P2_MIN;
+    uint32_t max_forks = Q4_TREE_MAX_FORKS;
+    q4_pred_carry_fork_policy(carry, in_think, &p1_max, &p2_min, &max_forks);
+
+    bool     fork_at[7] = { false, false, false, false, false, false, false };
+    uint32_t n_forks    = 0u;
+
+    if (tok2 && p1 && p2 && max_nodes >= 3u && max_forks > 0u) {
+        uint32_t cand_slots[7];
+        float    cand_score[7];
+        uint32_t n_cand = 0u;
+        for (uint32_t d = 0u; d < 7u; d++) {
+            if (d + 2u > max_nodes) break;
+            if (!isfinite(p1[d]) || !isfinite(p2[d])) continue;
+            if (tok2[d] == tok1[d]) continue;
+            if (p1[d] < p1_max && p2[d] >= p2_min) {
+                cand_slots[n_cand] = d;
+                cand_score[n_cand] = p2[d] * (1.0f - p1[d]);
+                n_cand++;
+            }
+        }
+        /* Pick top-scoring candidate fork slots gated by MoE-Spec union ROI */
+        for (uint32_t f = 0u; f < max_forks && f < n_cand; f++) {
+            uint32_t best_ci = f;
+            for (uint32_t ci = f + 1u; ci < n_cand; ci++) {
+                if (cand_score[ci] > cand_score[best_ci] ||
+                    (cand_score[ci] == cand_score[best_ci] && cand_slots[ci] < cand_slots[best_ci])) {
+                    best_ci = ci;
+                }
+            }
+            if (best_ci != f) {
+                uint32_t ts = cand_slots[f]; cand_slots[f] = cand_slots[best_ci]; cand_slots[best_ci] = ts;
+                float    sc = cand_score[f]; cand_score[f] = cand_score[best_ci]; cand_score[best_ci] = sc;
+            }
+            const uint32_t sd = cand_slots[f];
+            const uint32_t cur_k = (max_nodes > 1u) ? (max_nodes - 1u) : 1u;
+            if (!q4_moe_spec_budget_admit_fork(budget, cur_k, p1[sd], p2[sd], cache_hit_pct)) {
+                if (budget) budget->budget_fork_skips++;
+                continue;
+            }
+            uint32_t cand_spine = max_nodes - 1u - (n_forks + 1u);
+            if (sd >= cand_spine) continue;
+            fork_at[sd] = true;
+            n_forks++;
+        }
+        /* Ensure every kept fork slot stays strictly within final spine_len */
+        uint32_t spine_cap = max_nodes - 1u - n_forks;
+        for (uint32_t d = spine_cap; d < 7u; d++) {
+            if (fork_at[d]) {
+                fork_at[d] = false;
+                n_forks--;
+            }
+        }
+    }
+
+    const uint32_t spine_len = max_nodes - 1u - n_forks;
+    uint32_t idx = 1u;
+    for (uint32_t d = 0u; d < spine_len; d++) {
+        out->tokens[idx]        = (int32_t)tok1[d];
+        out->parent_idx[idx]    = (uint8_t)d;
+        out->depth[idx]         = (uint8_t)(d + 1u);
+        out->is_fork_child[idx] = 0u;
+        out->slot_idx[idx]      = (uint8_t)d;
+        idx++;
+    }
+    for (int d = (int)spine_len - 1; d >= 0; d--) {
+        if (!fork_at[d]) continue;
+        out->tokens[idx]        = (int32_t)tok2[d];
+        out->parent_idx[idx]    = (uint8_t)d;
+        out->depth[idx]         = (uint8_t)(d + 1);
+        out->is_fork_child[idx] = 1u;
+        out->slot_idx[idx]      = (uint8_t)d;
+        idx++;
+    }
+    out->k_nodes = idx;
+    out->n_forks = n_forks;
+    return q4_tree_validate(out) ? 0 : -1;
+}
+
+bool q4_think_loop_escape_triggered(const int32_t *think_toks, size_t n_think) {
+    if (!think_toks || n_think < 12u) return false;
+    /* Rule 1: >= 3 consecutive repeats of any 4..32-token period span at tail */
+    const size_t max_p = (n_think / 3u < 32u) ? (n_think / 3u) : 32u;
+    for (size_t p = 4u; p <= max_p; p++) {
+        const int32_t *a = think_toks + n_think - p;
+        const int32_t *b = think_toks + n_think - 2u * p;
+        const int32_t *c = think_toks + n_think - 3u * p;
+        if (memcmp(a, b, p * sizeof(int32_t)) == 0 &&
+            memcmp(a, c, p * sizeof(int32_t)) == 0) {
+            return true;
+        }
+    }
+    /* Rule 2 (#1222): Exact non-overlapping 32-gram repeat anywhere within trailing 256 think tokens */
+    if (n_think >= 64u) {
+        const size_t gram = 32u;
+        const size_t win_start = (n_think > 256u) ? (n_think - 256u) : 0u;
+        const int32_t *tail = think_toks + (n_think - gram);
+        const size_t limit = n_think - 2u * gram;
+        for (size_t j = win_start; j <= limit; j++) {
+            if (think_toks[j] == tail[0] &&
+                think_toks[j + gram - 1u] == tail[gram - 1u] &&
+                memcmp(think_toks + j, tail, gram * sizeof(int32_t)) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 int q4_tree_extract_winning_path(const q4_spec_tree_t *tree,
                                  const int32_t *target_argmax,
                                  uint32_t max_draft_accept,
@@ -1484,11 +1806,12 @@ static bool tail_matches_stop(const char *tail, size_t tail_len,
 }
 
 typedef struct pc_import_ctx {
-    q4_engine_t *eng;
-    uint32_t     n_prompt;
-    q4_rng_t    *rng;
-    bool         warn_df2;
-    uint64_t     sync_ns;
+    q4_engine_t   *eng;
+    const int32_t *prompt_ids;
+    uint32_t       n_prompt;
+    q4_rng_t      *rng;
+    bool           warn_df2;
+    uint64_t       sync_ns;
 } pc_import_ctx_t;
 
 static int pc_import_visit_cb(void *user,
@@ -1504,6 +1827,9 @@ static int pc_import_visit_cb(void *user,
     int rc = q4_engine_import_state(ctx->eng, st);
     ctx->sync_ns = q4_now_ns() - ts0;
     if (rc != 0) return -1;
+    if (ctx->prompt_ids && matched_len > 0u) {
+        q4_engine_sync_live_hist(ctx->eng, ctx->prompt_ids, matched_len);
+    }
     if (st->has_rng && ctx->rng) {
         memcpy(ctx->rng->s, st->rng_state, sizeof(ctx->rng->s)); /* B11 */
     }
@@ -1609,16 +1935,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     const bool eff_sam_skip_df2 = gp.sam_skip_df2_explicit
         ? gp.sam_skip_df2
         : (gp.spec_mode == Q4_SPEC_AUTO || gp.ngram_first);
-    bool may_ngram = greedy && (gp.spec_mode == Q4_SPEC_NGRAM ||
-                                (gp.ngram_first && gp.spec_mode != Q4_SPEC_OFF) ||
-                                (eff_sam_skip_df2 && hw->has_dflash2 &&
-                                 (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO)));
+    bool may_ngram = (greedy && gp.spec_mode == Q4_SPEC_NGRAM) ||
+                     (gp.ngram_first && gp.spec_mode != Q4_SPEC_OFF &&
+                      (greedy || gp.spec_mode != Q4_SPEC_NGRAM)) ||
+                     (eff_sam_skip_df2 && hw->has_dflash2 &&
+                      (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO));
     bool may_model_spec = (gp.spec_mode != Q4_SPEC_OFF && gp.spec_mode != Q4_SPEC_NGRAM) && has_model_draft;
     bool may_spec = may_model_spec || may_ngram;
     bool sam_chained = (gp.spec_mode != Q4_SPEC_NGRAM);
     uint32_t alloc_sam_cap = gp.sam_max_k ? gp.sam_max_k
                            : (sam_chained ? 12u : Q4_SAM_MAX_DRAFT_K);
     if (alloc_sam_cap > Q4_SAM_MAX_DRAFT_K) alloc_sam_cap = Q4_SAM_MAX_DRAFT_K;
+    if (!greedy && alloc_sam_cap > Q4_MAX_DRAFT_K - 1u) alloc_sam_cap = Q4_MAX_DRAFT_K - 1u;
     size_t max_k = may_ngram ? (1u + (size_t)alloc_sam_cap) : (may_spec ? Q4_MAX_DRAFT_K : 1u);
     if (may_model_spec && max_k < Q4_MAX_DRAFT_K) max_k = Q4_MAX_DRAFT_K;
 
@@ -1630,9 +1958,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
     float *target_logits = (float *)malloc(max_k * (size_t)vocab * sizeof(float));
     float *draft_logits  = may_model_spec ? (float *)malloc((Q4_MAX_DRAFT_K - 1) * (size_t)vocab * sizeof(float)) : NULL;
-    float *p_probs       = (may_model_spec && !greedy) ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
+    float *p_probs       = (may_spec && !greedy) ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
     float *q_probs       = (may_model_spec && !greedy) ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
-    if (!target_logits || (may_model_spec && !draft_logits) || (may_model_spec && !greedy && (!p_probs || !q_probs))) {
+    if (!target_logits || (may_model_spec && !draft_logits) ||
+        (may_spec && !greedy && !p_probs) || (may_model_spec && !greedy && !q_probs)) {
         if (restored_loop_mode) (void)q4_engine_set_loop_mode(eng, prev_loop_mode);
         q4_sam_destroy(sam);
         free(hist); free(target_logits); free(draft_logits); free(p_probs); free(q_probs);
@@ -1648,9 +1977,60 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_turn_timings_t tm;
     memset(&tm, 0, sizeof(tm));
 
-    /* ---- Phase 1: Chunked / Layer-Major / Two-Pass Prefill ---- */
-    q4_engine_reset_kv(eng);
+    /* ---- Phase 1: BS-S1 v2 Live-Tape / DSP Slot / Q4PC Restore + Two-Pass / Chunked Prefill ---- */
     q4_engine_reset_two_pass_turn_stats(eng);
+
+    const bool has_visual_prompt = (gp.vis_spans != NULL && gp.n_vis_spans > 0u) ||
+                                   q4_prefix_tokens_have_visual_pad(prompt_ids, n_prompt);
+    q4_prefix_cache_t *pc = has_visual_prompt ? NULL : q4_engine_prefix_cache(eng);
+    const bool need_df2_prefill = may_spec && hw->has_dflash2 &&
+                                  (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO);
+    const bool need_mtp_prefill = may_spec && hw->has_mtp &&
+                                  (gp.spec_mode == Q4_SPEC_MTP || gp.spec_mode == Q4_SPEC_AUTO);
+
+    const uint32_t mtp_start = q4_mtp_catchup_start(n_prompt, gp.mtp_window);
+    uint32_t pos = 0;
+    uint32_t pc_restored_pos = 0u;
+    bool reused_live_or_slot = false;
+    if (!has_visual_prompt && active_loop_mode == Q4_LOOP_OFF && n_prompt > 1u) {
+        const uint32_t pc_peek_len = pc
+            ? q4_prefix_cache_peek_best_len(pc, prompt_ids, n_prompt, n_prompt - 1u) : 0u;
+        const uint32_t live_len = (q4_engine_kv_pos(eng) >= pc_peek_len)
+            ? q4_engine_try_reuse_live_prefix(
+                  eng, prompt_ids, n_prompt, n_prompt - 1u,
+                  need_df2_prefill, need_mtp_prefill, mtp_start)
+            : 0u;
+        if (live_len > 0u && live_len >= pc_peek_len) {
+            pos                 = live_len;
+            pc_restored_pos     = live_len;
+            reused_live_or_slot = true;
+            if (pc) (void)q4_prefix_cache_note_live_hit(pc, prompt_ids, live_len);
+            if (q4_engine_is_verbose(eng)) {
+                fprintf(stderr,
+                        "[q4-npu] bs_s1_live_tape: HIT matched=%u/%u (0.0 ms restore, 0 B copy)\n",
+                        live_len, n_prompt);
+            }
+        } else if (q4_engine_supports_q4pc_slot(eng)) {
+            uint32_t slot_len = 0u;
+            uint8_t  slot_kind = 0u;
+            uint32_t min_slot = (pc_peek_len > 0u) ? (pc_peek_len - 1u) : 0u;
+            if (q4_engine_q4pc_slot_try_restore(eng, prompt_ids, n_prompt, n_prompt - 1u,
+                                                min_slot, &slot_len, &slot_kind) == 1 &&
+                slot_len > 0u && slot_len >= pc_peek_len) {
+                pos                 = slot_len;
+                pc_restored_pos     = slot_len;
+                reused_live_or_slot = true;
+                if (q4_engine_is_verbose(eng)) {
+                    fprintf(stderr,
+                            "[q4-npu] bs_s1_dsp_slot: HIT kind=%s matched=%u/%u (uDMA restore)\n",
+                            q4_pc_anchor_kind_to_str(slot_kind), slot_len, n_prompt);
+                }
+            }
+        }
+    }
+    if (!reused_live_or_slot) {
+        q4_engine_reset_kv(eng);
+    }
 
     /* #260: transient multimodal vision context (0 bytes / untouched on text-only turns!) */
     const float **vis_rows = NULL;
@@ -1689,6 +2069,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_spec_hybrid_hyst_init(&hybrid_hyst);
     q4_df2_adapt_k_t df2_adapt;
     q4_df2_adapt_k_init(&df2_adapt);
+    q4_moe_spec_budget_t moe_budget;
+    q4_moe_spec_budget_init(&moe_budget, q4_engine_supports_m1_m3_hmx_verify(eng));
+    q4_pred_carry_t pred_carry;
+    q4_pred_carry_init(&pred_carry);
+    q4_sys_info_t init_sys;
+    q4_read_sys_info(&init_sys);
     const bool tree_cap_ok = (gp.draft_tree && greedy && !gp.want_logprobs &&
                               q4_engine_supports_tree_verify(eng));
     if (q4_engine_is_verbose(eng) && gp.draft_n > 0 && (tree_cap_ok || gp.draft_adaptive) &&
@@ -1715,7 +2101,6 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     if (max_ck > Q4_LIVE_MAX_BATCH_K) max_ck = Q4_LIVE_MAX_BATCH_K;
     uint32_t CHUNK = gp.prefill_chunk ? gp.prefill_chunk : eng_ck;
     if (CHUNK == 0u || CHUNK > max_ck) CHUNK = max_ck;
-    uint32_t pos = 0;
     bool prefill_ok = false;
     uint64_t prefill_miss_wait_ns = 0ULL;
     q4_finish_reason_t reason = Q4_FINISH_LENGTH;
@@ -1723,13 +2108,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     /* Stage-3b (#72/#83): optional whole-state prefix cache w/ interior pre-<think> anchor.
      * #432 (nefon PR #8): bypass prefix-cache save/load on visual prompts (identical image/video
      * pad token IDs carry distinct pixel embeddings across turns). */
-    const bool has_visual_prompt = (gp.vis_spans != NULL && gp.n_vis_spans > 0u) ||
-                                   q4_prefix_tokens_have_visual_pad(prompt_ids, n_prompt);
-    q4_prefix_cache_t *pc = has_visual_prompt ? NULL : q4_engine_prefix_cache(eng);
     uint32_t pc_anchors[32];
     uint8_t  pc_kinds[32];
     uint32_t pc_n_anchors = 0u, pc_next_a = 0u;
-    uint32_t pc_restored_pos = 0u;
     if (pc && n_prompt > 0) {
         int32_t think_id = tok ? q4_tok_special_id(tok, "<think>") : -1;
         if (think_id < 0) think_id = Q4_TOK_THINK_OPEN;
@@ -1748,14 +2129,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             pc_n_anchors = q4_prefix_insert_anchor(pc_anchors, pc_kinds, pc_n_anchors, 32u,
                                                    gp.system_anchor_pos, (uint8_t)Q4_PC_ANCHOR_SYSTEM);
         }
-        if (n_prompt > 1u) {
+        if (!reused_live_or_slot && n_prompt > 1u) {
             pc_import_ctx_t ictx;
             memset(&ictx, 0, sizeof(ictx));
-            ictx.eng      = eng;
-            ictx.n_prompt = n_prompt;
-            ictx.rng      = &rng;
-            ictx.warn_df2 = may_spec && hw->has_dflash2 &&
-                            (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO);
+            ictx.eng        = eng;
+            ictx.prompt_ids = prompt_ids;
+            ictx.n_prompt   = n_prompt;
+            ictx.rng        = &rng;
+            ictx.warn_df2   = need_df2_prefill;
             uint32_t mlen = 0u;
             uint8_t  mkind = 0u;
             bool     from_ram = false;
@@ -1777,28 +2158,70 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                             q4_pc_anchor_kind_to_str(mkind),
                             mlen, n_prompt, load_ms, sync_ms);
                 }
-                while (pc_next_a < pc_n_anchors && pc_anchors[pc_next_a] <= pos) pc_next_a++;
             }
         }
+        while (pc_next_a < pc_n_anchors && pc_anchors[pc_next_a] <= pos) pc_next_a++;
     }
 
-    const uint32_t mtp_start = q4_mtp_catchup_start(n_prompt, gp.mtp_window);
     {
-        bool lm_df = may_spec && hw->has_dflash2 &&
-                     (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO);
-        bool lm_mtp = may_spec && hw->has_mtp &&
-                      (gp.spec_mode == Q4_SPEC_MTP || gp.spec_mode == Q4_SPEC_AUTO);
-        if (!has_visual_prompt && !pc && n_prompt > pos && q4_engine_supports_two_pass(eng)) {
-            q4_engine_ple_prefetch_clear(eng);
-            int tprc = q4_engine_prefill_two_pass_ex(eng, prompt_ids + pos, n_prompt - pos, pos,
-                                                     hist, mtp_start, lm_mtp, lm_df, target_logits);
-            if (tprc != 0) {
-                prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
-                td0 = q4_now_ns();
-                reason = Q4_FINISH_ERROR;
-                goto cleanup;
+        bool lm_df  = need_df2_prefill;
+        bool lm_mtp = need_mtp_prefill;
+        /* v2.0 BS-S1: Unblock Wave-13C Two-Pass (212-500 tok/s!) WITH prefix_cache enabled
+         * by segmenting cleanly across pc_anchors[] & saving each anchor on completion! */
+        if (!has_visual_prompt && n_prompt > pos && q4_engine_supports_two_pass(eng)) {
+            while (pos < n_prompt) {
+                const uint32_t seg_end = (pc && pc_next_a < pc_n_anchors) ? pc_anchors[pc_next_a] : n_prompt;
+                const uint32_t seg_len = (seg_end > pos) ? (seg_end - pos) : 0u;
+                const bool is_final_seg = (seg_end == n_prompt);
+                /* Use Two-Pass when uncached (!pc) or segment >= 32 tokens; tiny post-hit
+                 * tails (<32 tok) fall through to fast chunked path (supports k1_greedy_inline!). */
+                if (seg_len == 0u || (pc != NULL && seg_len < 32u)) break;
+                q4_engine_ple_prefetch_clear(eng);
+                int tprc;
+                if (is_final_seg && k1_greedy_inline) {
+                    /* #1327: Greedy inline lm_head argmax fast path (OP=18 logits_out=0 -> ~10-15ms!) */
+                    tprc = q4_engine_prefill_two_pass_greedy(eng, prompt_ids + pos, seg_len, pos,
+                                                             hist, mtp_start, lm_mtp, lm_df,
+                                                             &prefill_inline_tok, NULL);
+                    if (tprc == 0) prefill_got_inline_tok = true;
+                } else {
+                    tprc = q4_engine_prefill_two_pass_ex(eng, prompt_ids + pos, seg_len, pos,
+                                                         hist, mtp_start, lm_mtp, lm_df,
+                                                         is_final_seg ? target_logits : NULL);
+                }
+                if (tprc != 0) {
+                    prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
+                    td0 = q4_now_ns();
+                    reason = Q4_FINISH_ERROR;
+                    goto cleanup;
+                }
+                if (lm_mtp && !is_final_seg && seg_end > mtp_start) {
+                    /* tp_live_on_super_done saved R[seg_end - 1] in r_trunk_save[0]; catch up boundary! */
+                    (void)q4_engine_mtp_catchup(eng, prompt_ids + seg_end, 1u, seg_end - 1u);
+                }
+                pos = seg_end;
+                if (pc && pc_next_a < pc_n_anchors && pos == pc_anchors[pc_next_a]) {
+                    uint8_t akind = pc_kinds[pc_next_a];
+                    bool tiny_post_hit = (pc_restored_pos > 0u &&
+                                          akind != (uint8_t)Q4_PC_ANCHOR_SYSTEM &&
+                                          pos > pc_restored_pos &&
+                                          (pos - pc_restored_pos) < 64u);
+                    if (!tiny_post_hit && !q4_prefix_cache_has_exact(pc, prompt_ids, pos)) {
+                        q4_prefix_state_t snap;
+                        if (q4_engine_export_state(eng, prompt_ids, pos, &snap) == 0) {
+                            snap.has_rng = true;
+                            memcpy(snap.rng_state, rng.s, sizeof(snap.rng_state));
+                            (void)q4_prefix_cache_save_move(pc, prompt_ids, pos,
+                                                            (q4_pc_anchor_kind_t)akind, &snap);
+                        }
+                    }
+                    if (q4_engine_supports_q4pc_slot(eng) && pos >= 64u) {
+                        uint32_t sid = (akind == (uint8_t)Q4_PC_ANCHOR_SYSTEM) ? 0u : 1u;
+                        (void)q4_engine_q4pc_slot_save(eng, sid, prompt_ids, pos, akind);
+                    }
+                    pc_next_a++;
+                }
             }
-            pos = n_prompt;
         } else if (!has_visual_prompt && !pc && !lm_df && n_prompt > pos + CHUNK && q4_engine_supports_layer_major(eng)) {
             uint32_t rem = n_prompt - pos;
             uint32_t max_nc = (rem + CHUNK - 1u) / CHUNK + 2u;
@@ -1920,6 +2343,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                     (q4_pc_anchor_kind_t)akind, &snap);
                 }
             }
+            if (q4_engine_supports_q4pc_slot(eng) && pos >= 64u) {
+                uint32_t sid = (akind == (uint8_t)Q4_PC_ANCHOR_SYSTEM) ? 0u : 1u;
+                (void)q4_engine_q4pc_slot_save(eng, sid, prompt_ids, pos, akind);
+            }
             pc_next_a++;
         }
     }
@@ -1973,6 +2400,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     }
     uint32_t ngram_consec_rej = 0u;
     uint32_t ngram_cooldown = 0u;
+    uint32_t prev_step_accepted = 0u;
     uint32_t think_toks = 0u;
     bool in_think = (gp.think_effort != Q4_THINK_OFF);
     int32_t think_close_id = tok ? q4_tok_special_id(tok, "</think>") : -1;
@@ -2132,10 +2560,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
             if (ecs.turn_lookups > 0) last_hit_pct = ecs.turn_hit_rate_pct;
         }
-        /* B8: force deterministic </think> transition cleanly when thinking budget expires */
-        bool force_think_close = (gp.thinking_budget > 0 && in_think &&
-                                  think_toks >= (uint32_t)gp.thinking_budget &&
-                                  think_close_id >= 0 && (uint32_t)think_close_id < vocab);
+        /* B8 + v2.0 (#1222): force deterministic </think> transition when thinking budget
+         * expires OR deterministic <think> limit-cycle loop escape triggers! */
+        bool think_loop_escape = (in_think && think_toks >= 48u &&
+                                  (gp.thinking_budget > 0 || gp.loop_guard >= 2u) &&
+                                  think_close_id >= 0 && (uint32_t)think_close_id < vocab &&
+                                  q4_think_loop_escape_triggered(hist + n_prompt, n_gen));
+        bool force_think_close = ((gp.thinking_budget > 0 && in_think &&
+                                   think_toks >= (uint32_t)gp.thinking_budget &&
+                                   think_close_id >= 0 && (uint32_t)think_close_id < vocab) ||
+                                  think_loop_escape);
         bool force_post_think  = (has_forced_pt && !in_think &&
                                   forced_pt_idx < gp.n_forced_post_think &&
                                   gp.forced_post_think_ids[forced_pt_idx] >= 0 &&
@@ -2145,6 +2579,20 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         else if (gp.thinking_budget > 0 && in_think) {
             uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
             if (dn >= trem) dn = (trem > 1u) ? (trem - 1u) : 0u;
+        }
+        /* v2.0 M6: Lossless pre-verify MoE-Spec expert-union budget cap (only in auto/adaptive
+         * budget mode when live cache telemetry is present; never overrides explicit --draft-n). */
+        if (dn > 0u && gp.draft_n == 0 && cur_hit_pct > 0.0) {
+            const bool allow_k12 = (cur_mode == Q4_SPEC_NGRAM);
+            uint32_t max_b = q4_moe_spec_budget_max_k(&moe_budget, cur_hit_pct,
+                                                      init_sys.mem_total_mb, allow_k12);
+            if (max_b <= 1u) {
+                dn = 0u;
+                moe_budget.budget_trims++;
+            } else if (dn > max_b - 1u) {
+                dn = max_b - 1u;
+                moe_budget.budget_trims++;
+            }
         }
 
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
@@ -2190,7 +2638,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         int32_t drafts[Q4_MAX_VERIFY_K];
         uint32_t actual_dn = 0;
         bool used_ngram = false;
+        bool used_tier0 = false;
         bool used_tree_verify = false;
+        bool had_fork_opp = false;
+        int32_t step_runner_up[7];
+        for (uint32_t ri = 0u; ri < 7u; ri++) step_runner_up[ri] = -1;
         q4_spec_tree_t step_tree;
         memset(&step_tree, 0, sizeof(step_tree));
         double step_draft_ms = 0.0;
@@ -2203,8 +2655,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
             }
             used_ngram = (actual_dn > 0u);
-        } else if (gp.ngram_first && greedy) {
+        } else if (gp.ngram_first && (greedy || cur_mode != Q4_SPEC_NGRAM)) {
             uint32_t ng_cap = sam_cap;
+            if (!greedy && ng_cap > Q4_MAX_DRAFT_K - 1u) ng_cap = Q4_MAX_DRAFT_K - 1u;
             if (ng_cap >= rem) ng_cap = (rem > 1u) ? (rem - 1u) : 0u;
             if (gp.thinking_budget > 0 && in_think) {
                 uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
@@ -2222,13 +2675,19 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
             }
             used_ngram = (actual_dn > 0u);
+            if (used_ngram) {
+                pf_df2_valid = false;
+                pf_df2_has_top2 = false;
+            }
             if (used_ngram && cur_mode == Q4_SPEC_DFLASH2 && sam &&
                 q4_sam_last_match_len(sam) >= Q4_SAM_SKIP_DF2_MIN_LEN) {
                 sam_df2_skips++;
             }
-        } else if (eff_sam_skip_df2 && greedy && sam && cur_mode == Q4_SPEC_DFLASH2) {
-            /* #432 (radbrad86 7afbfa4c): skip neural DFlash2 when SAM suffix match >= 8 tokens */
+        } else if (eff_sam_skip_df2 && sam && cur_mode == Q4_SPEC_DFLASH2) {
+            /* #432 (radbrad86 7afbfa4c) + #1307: lossless suffix copy-ahead (>= 8 tok) DFlash2 skip
+             * at BOTH T == 0 (greedy) and T > 0 (exact point-mass q = delta_d Leviathan-Chen verify!). */
             uint32_t ng_cap = (dn < sam_cap) ? dn : sam_cap;
+            if (!greedy && ng_cap > Q4_MAX_DRAFT_K - 1u) ng_cap = Q4_MAX_DRAFT_K - 1u;
             if (ng_cap >= rem) ng_cap = (rem > 1u) ? (rem - 1u) : 0u;
             if (gp.thinking_budget > 0 && in_think) {
                 uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
@@ -2242,25 +2701,68 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             }
             if (actual_dn > 0u) {
                 used_ngram = true;
+                pf_df2_valid = false;
+                pf_df2_has_top2 = false;
                 sam_df2_skips++;
             }
         }
 
-        if (!used_ngram && cur_mode == Q4_SPEC_MTP) {
+        /* v2.0 M6: Pluggable confidence-gated Tier-0 proposer cascade (SAM -> Tier-0 -> DF2/MTP -> Target).
+         * 0 B DDR when unregistered; thermal-gated & 100% lossless target verified when active! */
+        if (!used_ngram && greedy && dn > 0u) {
+            q4_spec_tier0_proposer_t t0p;
+            if (q4_engine_get_tier0_proposer(eng, &t0p) &&
+                q4_engine_get_thermal_status(eng) < t0p.max_thermal_status &&
+                prev_step_accepted >= t0p.min_prev_accept) {
+                uint32_t t0_cap = (dn < t0p.max_draft) ? dn : t0p.max_draft;
+                if (t0_cap > Q4_MAX_VERIFY_K - 1u) t0_cap = Q4_MAX_VERIFY_K - 1u;
+                int32_t t0_toks[Q4_MAX_VERIFY_K];
+                float   t0_probs[Q4_MAX_VERIFY_K];
+                uint32_t t0_got = 0u;
+                uint64_t t_t0 = q4_now_ns();
+                if (t0p.draft_fn(t0p.ctx, cur_tok, pos, hist, hist_len, t0_cap,
+                                 t0_toks, t0_probs, &t0_got) == 0 && t0_got > 0u) {
+                    if (t0_got > t0_cap) t0_got = t0_cap;
+                    double psum = 0.0;
+                    bool probs_ok = true;
+                    for (uint32_t d = 0u; d < t0_got; d++) {
+                        if (!isfinite(t0_probs[d]) || t0_probs[d] < 0.0f) { probs_ok = false; break; }
+                        psum += (double)t0_probs[d];
+                    }
+                    double mean_p = probs_ok ? (psum / (double)t0_got) : 0.0;
+                    if (probs_ok && mean_p >= (double)t0p.min_mean_prob) {
+                        for (uint32_t d = 0u; d < t0_got; d++) {
+                            if (t0_toks[d] < 0 || (uint32_t)t0_toks[d] >= vocab) break;
+                            drafts[actual_dn++] = t0_toks[d];
+                            if (!gp.ignore_eos && q4_tok_is_stop(tok, t0_toks[d])) break;
+                        }
+                        if (actual_dn > 0u) {
+                            used_tier0 = true;
+                            pf_df2_valid = false;
+                            pf_df2_has_top2 = false;
+                            step_draft_ms = (double)(q4_now_ns() - t_t0) * 1e-6;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!used_ngram && !used_tier0 && cur_mode == Q4_SPEC_MTP) {
             pf_df2_valid = false;
             uint64_t t_dr0 = q4_now_ns();
             int32_t dprev = cur_tok;
             for (uint32_t d = 0; d < dn; d++) {
                 float *drow = draft_logits + (size_t)d * vocab;
                 if (q4_engine_mtp_draft(eng, dprev, pos + d, d, drow) != 0) break;
-                int32_t dtok = q4_sample_token(drow, vocab, &draft_sample, hist, hist_len, &rng);
+                int32_t dtok = q4_sample_token(drow, vocab, &draft_sample, hist, hist_len + d, &rng);
                 drafts[d] = dtok;
+                hist[hist_len + d] = dtok;
                 dprev = dtok;
                 actual_dn++;
                 if (!gp.ignore_eos && q4_tok_is_stop(tok, dtok)) break;
             }
             step_draft_ms = (double)(q4_now_ns() - t_dr0) * 1e-6;
-        } else if (!used_ngram && cur_mode == Q4_SPEC_DFLASH2) {
+        } else if (!used_ngram && !used_tier0 && cur_mode == Q4_SPEC_DFLASH2) {
             /* DFlash2 parallel block draft (up to 7 proposals conditioned on target taps) */
             uint64_t t_dr0 = q4_now_ns();
             int32_t sel_toks[Q4_MAX_DRAFT_K];
@@ -2328,6 +2830,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         if (have_top2 && sel_toks2[d] >= 0 && (uint32_t)sel_toks2[d] < vocab) {
                             t2_u32[d] = (uint32_t)sel_toks2[d];
                             p2_arr[d] = sel_probs2[d];
+                            if (sel_toks2[d] != sel_toks[d]) {
+                                step_runner_up[d] = sel_toks2[d];
+                                if (sel_probs2[d] >= Q4_TREE_FORK_P2_MIN) had_fork_opp = true;
+                            }
                         } else {
                             t2_u32[d] = t1_u32[d];
                             p2_arr[d] = 0.0f;
@@ -2338,8 +2844,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     uint32_t tree_max_nodes = 1u + valid_slots;
                     if (tree_max_nodes > Q4_TREE_MAX_NODES) tree_max_nodes = Q4_TREE_MAX_NODES;
                     if (valid_slots > 0u &&
-                        q4_tree_build_spine_k8((uint32_t)cur_tok, t1_u32, t2_u32,
-                                               p1_arr, p2_arr, tree_max_nodes, &step_tree) == 0 &&
+                        q4_tree_build_spine_budgeted((uint32_t)cur_tok, t1_u32, t2_u32,
+                                                     p1_arr, p2_arr, tree_max_nodes,
+                                                     &moe_budget, &pred_carry, cur_hit_pct, in_think,
+                                                     &step_tree) == 0 &&
                         step_tree.k_nodes >= 2u) {
                         used_tree_verify = true;
                         actual_dn = step_tree.k_nodes - 1u;
@@ -2411,7 +2919,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 if (cum_prob * max_p_d < (double)eff_reach_min) break;
                             }
                         }
-                        drafts[d] = q4_sample_token(drow, vocab, &draft_sample, hist, hist_len, &rng);
+                        drafts[d] = q4_sample_token(drow, vocab, &draft_sample, hist, hist_len + d, &rng);
+                        hist[hist_len + d] = drafts[d];
                         actual_dn++;
                         if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
                         if (use_reach && have_norm) {
@@ -2602,11 +3111,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                 } else {
                     const float *trow = target_logits + (size_t)d * vocab;
-                    const float *drow = draft_logits + (size_t)d * vocab;
-                    q4_build_probs(trow, vocab, &gp.sample,    hist, hist_len + d, p_probs);
-                    q4_build_probs(drow, vocab, &draft_sample, hist, hist_len + d, q_probs);
+                    q4_build_probs(trow, vocab, &gp.sample, hist, hist_len + d, p_probs);
+                    const float *q_use = NULL;
+                    if (!used_ngram && !used_tier0) {
+                        const float *drow = draft_logits + (size_t)d * vocab;
+                        q4_build_probs(drow, vocab, &draft_sample, hist, hist_len + d, q_probs);
+                        q_use = q_probs;
+                    }
                     int32_t chosen = 0;
-                    if (q4_spec_reject_sample(p_probs, q_probs, vocab, drafts[d], &rng, &chosen)) {
+                    if (q4_spec_reject_sample(p_probs, q_use, vocab, drafts[d], &rng, &chosen)) {
                         accepted++;
                     } else {
                         next_tok = chosen;
@@ -2667,12 +3180,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             double step_rate = (double)accepted / (double)actual_dn;
             ema_acc = 0.7 * ema_acc + 0.3 * step_rate;
         }
-        if (!used_ngram &&
+        if (!used_ngram && !used_tier0 &&
             ((use_dspark && cur_mode == Q4_SPEC_DFLASH2) ||
              (active_loop_mode != Q4_LOOP_OFF && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP)))) {
             q4_adapt_spec_record(&adapt_ctrl, actual_dn, accepted);
         }
-        if (gp.draft_adaptive && !used_ngram && !used_tree_verify && cur_mode == Q4_SPEC_DFLASH2) {
+        if (gp.draft_adaptive && !used_ngram && !used_tier0 && !used_tree_verify && cur_mode == Q4_SPEC_DFLASH2) {
             q4_df2_adapt_k_record(&df2_adapt, actual_dn, accepted);
         }
 
@@ -2694,7 +3207,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
             /* Record non-timing hysteresis before predicting next_mode/next_dn */
             q4_spec_hybrid_hyst_t next_hyst = hybrid_hyst;
-            if (!used_ngram && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP) &&
+            if (!used_ngram && !used_tier0 && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP) &&
                 gp.spec_mode == Q4_SPEC_AUTO) {
                 q4_spec_hybrid_hyst_record(&next_hyst, cur_mode, actual_dn, accepted);
             }
@@ -2704,9 +3217,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (!finished && !q4_engine_abort_requested(eng) && greedy && hw->has_dflash2) {
                 uint32_t next_rem = (uint32_t)gp.max_tokens - n_gen;
                 if (next_rem > 1u) {
-                    bool n_force_tc = (gp.thinking_budget > 0 && in_think &&
-                                       think_toks >= (uint32_t)gp.thinking_budget &&
-                                       think_close_id >= 0 && (uint32_t)think_close_id < vocab);
+                    bool n_think_esc = (in_think && think_toks >= 48u &&
+                                        (gp.thinking_budget > 0 || gp.loop_guard >= 2u) &&
+                                        think_close_id >= 0 && (uint32_t)think_close_id < vocab &&
+                                        q4_think_loop_escape_triggered(hist + n_prompt, n_gen));
+                    bool n_force_tc = ((gp.thinking_budget > 0 && in_think &&
+                                        think_toks >= (uint32_t)gp.thinking_budget &&
+                                        think_close_id >= 0 && (uint32_t)think_close_id < vocab) ||
+                                       n_think_esc);
                     bool n_force_pt = (has_forced_pt && !in_think &&
                                        forced_pt_idx < gp.n_forced_post_think &&
                                        gp.forced_post_think_ids[forced_pt_idx] >= 0 &&
@@ -2874,24 +3392,34 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                       false, true, NULL) != 0) {
                     reason = Q4_FINISH_ERROR; break;
                 }
-                if (!used_ngram && cur_mode == Q4_SPEC_DFLASH2) {
+                if (!used_ngram && !used_tier0 && cur_mode == Q4_SPEC_DFLASH2) {
                     q4_engine_dflash2_rewind(eng, new_pos);
                 }
             }
-            if (used_ngram && hw->has_dflash2 &&
+            if ((used_ngram || used_tier0) && hw->has_dflash2 &&
                 (cur_mode == Q4_SPEC_DFLASH2 || (gp.spec_mode == Q4_SPEC_AUTO && !scost.df_disabled))) {
                 (void)q4_engine_dflash2_ingest(eng, n_keep, pos);
             }
         }
-        if (!used_ngram && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP)) {
+        {
             double step_ver_ms = (double)(q4_now_ns() - t_ver0) * 1e-6;
-            if (gp.spec_mode == Q4_SPEC_AUTO) {
-                q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);
-                q4_spec_hybrid_hyst_record(&hybrid_hyst, cur_mode, actual_dn, accepted);
+            const double u_step = q4_engine_last_step_unique_experts(eng);
+            q4_moe_spec_budget_record(&moe_budget, K, u_step, step_ver_ms);
+            int32_t rej_targ = rejected ? next_tok : -1;
+            int32_t rej_run  = (rejected && accepted < 7u) ? step_runner_up[accepted] : -1;
+            q4_pred_carry_record(&pred_carry, actual_dn, accepted,
+                                 used_tree_verify && tree_win.took_fork,
+                                 had_fork_opp, rej_targ, rej_run);
+            if (!used_ngram && !used_tier0 && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP)) {
+                if (gp.spec_mode == Q4_SPEC_AUTO) {
+                    q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);
+                    q4_spec_hybrid_hyst_record(&hybrid_hyst, cur_mode, actual_dn, accepted);
+                }
+                if (use_dspark && cur_mode == Q4_SPEC_DFLASH2) {
+                    q4_dspark_record_timing(&scost, K, step_draft_ms, step_ver_ms);
+                }
             }
-            if (use_dspark && cur_mode == Q4_SPEC_DFLASH2) {
-                q4_dspark_record_timing(&scost, K, step_draft_ms, step_ver_ms);
-            }
+            prev_step_accepted = accepted;
         }
         pos = new_pos;
 

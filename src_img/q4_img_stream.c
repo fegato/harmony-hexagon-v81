@@ -13,7 +13,6 @@
 
 #include <errno.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -93,9 +92,12 @@ static void slot_free_storage_locked(q4_img_stream_t *st, stream_slot_t *sl) {
 }
 
 static int slot_ensure_storage_locked(q4_img_stream_t *st, stream_slot_t *sl, size_t need_bytes) {
-    size_t aligned = align_up_sz(need_bytes, Q4_IMG_STREAM_ALIGN_BYTES);
+    size_t target = (need_bytes > st->default_slot_bytes) ? need_bytes : st->default_slot_bytes;
+    size_t aligned = align_up_sz(target, Q4_IMG_STREAM_ALIGN_BYTES);
     if (aligned == 0u) aligned = Q4_IMG_STREAM_ALIGN_BYTES;
-    if (sl->host_ptr && sl->cap_bytes >= aligned) return Q4_IMG_OK;
+    if (sl->host_ptr && sl->cap_bytes >= align_up_sz(need_bytes, Q4_IMG_STREAM_ALIGN_BYTES)) {
+        return Q4_IMG_OK;
+    }
 
     if (sl->host_ptr) slot_free_storage_locked(st, sl);
 
@@ -155,6 +157,7 @@ static int read_chunked_odirect_or_fallback(const q4_img_file_t *file,
     if (offset > file->file_size || (uint64_t)byte_size > (file->file_size - offset)) {
         return Q4_IMG_ERR_FORMAT;
     }
+    if (chunk_bytes < Q4_IMG_STREAM_ALIGN_BYTES) chunk_bytes = Q4_IMG_STREAM_CHUNK_BYTES;
 
     const bool can_odirect = file->odirect_ok && file->odirect_fd >= 0 &&
                              ((offset & 4095ULL) == 0ULL) &&
@@ -164,7 +167,9 @@ static int read_chunked_odirect_or_fallback(const q4_img_file_t *file,
     uint64_t chunks = 0ULL;
     bool od_ok = can_odirect && (full_aligned > 0u);
 
+    /* Sequential QD1 O_DIRECT pread (with 2 MiB heap bounce on Android 16 VM_PFNMAP EFAULT) */
     if (od_ok) {
+        bool use_bounce = false;
         while (done < full_aligned) {
             size_t step = full_aligned - done;
             if (step > chunk_bytes) step = chunk_bytes;
@@ -173,6 +178,7 @@ static int read_chunked_odirect_or_fallback(const q4_img_file_t *file,
             ssize_t r = pread(file->odirect_fd, dst + done, step, (off_t)(offset + (uint64_t)done));
             if (r < 0) {
                 if (errno == EINTR) continue;
+                if (errno == EFAULT) { use_bounce = true; break; }
                 /* Transparent fallback on filesystems rejecting O_DIRECT (e.g. tmpfs) */
                 od_ok = false;
                 break;
@@ -183,6 +189,34 @@ static int read_chunked_odirect_or_fallback(const q4_img_file_t *file,
             }
             done += (size_t)r;
             chunks++;
+            if ((done & 4095u) != 0u) { od_ok = false; break; }
+        }
+        if (use_bounce && done < full_aligned && (done & 4095u) == 0u) {
+            const size_t bcap = 4u * 1024u * 1024u;
+            void *bmem = NULL;
+            if (posix_memalign(&bmem, 4096u, bcap) == 0 && bmem) {
+                uint8_t *bounce = (uint8_t *)bmem;
+                while (done < full_aligned) {
+                    size_t step = full_aligned - done;
+                    if (step > bcap) step = bcap;
+                    step &= ~((size_t)4095u);
+                    if (step == 0u) break;
+                    ssize_t r = pread(file->odirect_fd, bounce, step, (off_t)(offset + (uint64_t)done));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        od_ok = false;
+                        break;
+                    }
+                    if (r == 0) { od_ok = false; break; }
+                    memcpy(dst + done, bounce, (size_t)r);
+                    done += (size_t)r;
+                    chunks++;
+                    if ((done & 4095u) != 0u) { od_ok = false; break; }
+                }
+                free(bmem);
+            } else {
+                od_ok = false;
+            }
         }
     }
 
@@ -230,12 +264,14 @@ static void *stream_worker_fn(void *arg) {
         uint64_t off   = sl->job_off;
         size_t   bytes = sl->job_bytes;
         uint8_t *dst   = sl->host_ptr;
+        int32_t  dfd   = sl->dmabuf_fd;
         size_t   chunk = st->chunk_bytes;
         pthread_mutex_unlock(&st->mu);
 
         bool used_od = false;
         uint64_t nchunks = 0ULL;
         int rc = read_chunked_odirect_or_fallback(file, off, dst, bytes, chunk, &used_od, &nchunks);
+        if (rc == Q4_IMG_OK && dfd >= 0) q4_img_fastrpc_sync_dmabuf_write(dfd);
 
         pthread_mutex_lock(&st->mu);
         sl->last_rc = rc;
@@ -321,12 +357,14 @@ int q4_img_stream_prefetch(q4_img_stream_t *st,
     }
     if (!st->worker_running) {
         uint8_t *dst = sl->host_ptr;
+        int32_t  dfd = sl->dmabuf_fd;
         size_t chunk = st->chunk_bytes;
         pthread_mutex_unlock(&st->mu);
         bool used_od = false;
         uint64_t nchunks = 0ULL;
         int rc = read_chunked_odirect_or_fallback(file, file_offset, dst, byte_size,
                                                   chunk, &used_od, &nchunks);
+        if (rc == Q4_IMG_OK && dfd >= 0) q4_img_fastrpc_sync_dmabuf_write(dfd);
         pthread_mutex_lock(&st->mu);
         sl->last_rc     = rc;
         sl->file_offset = file_offset;

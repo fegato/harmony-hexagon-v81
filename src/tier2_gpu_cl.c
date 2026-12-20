@@ -555,7 +555,7 @@ static const char k_t2_opencl_src[] =
 "            _d0 = dot4_ss_acc((char4)(_qa.s01, _qb.s01), _x0, _d0); \\\n"
 "            _d1 = dot4_ss_acc((char4)(_qa.s23, _qb.s23), _x1, _d1); \\\n"
 "        } \\\n"
-"        (OUT_SUM) = fma((float)_d0, (XD_B)[_seg], fma((float)_d1, (XD_B)[2u + _seg], (OUT_SUM))); \\\n"
+"        (OUT_SUM) = mad((float)_d0, (XD_B)[_seg], mad((float)_d1, (XD_B)[2u + _seg], (OUT_SUM))); \\\n"
 "    } \\\n"
 "} while (0)\n"
 "\n"
@@ -587,10 +587,10 @@ static const char k_t2_opencl_src[] =
 "            float s1 = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
 "            float s2 = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 2u)));\n"
 "            float s3 = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 3u)));\n"
-"            acc = fma((float)(2 * d0 - 15 * xsum[g0 + 0u]), s0 * xd[g0 + 0u], acc);\n"
-"            acc = fma((float)(2 * d1 - 15 * xsum[g0 + 1u]), s1 * xd[g0 + 1u], acc);\n"
-"            acc = fma((float)(2 * d2 - 15 * xsum[g0 + 2u]), s2 * xd[g0 + 2u], acc);\n"
-"            acc = fma((float)(2 * d3 - 15 * xsum[g0 + 3u]), s3 * xd[g0 + 3u], acc);\n"
+"            acc = mad((float)(2 * d0 - 15 * xsum[g0 + 0u]), s0 * xd[g0 + 0u], acc);\n"
+"            acc = mad((float)(2 * d1 - 15 * xsum[g0 + 1u]), s1 * xd[g0 + 1u], acc);\n"
+"            acc = mad((float)(2 * d2 - 15 * xsum[g0 + 2u]), s2 * xd[g0 + 2u], acc);\n"
+"            acc = mad((float)(2 * d3 - 15 * xsum[g0 + 3u]), s3 * xd[g0 + 3u], acc);\n"
 "        }\n"
 "    } else if (qt == QT_Q8) {\n"
 "        __global const uchar *tile = base + (ulong)t_idx * (ulong)(33u * K);\n"
@@ -604,7 +604,7 @@ static const char k_t2_opencl_src[] =
 "                d = dot4_ss_acc(vload4(0, wg + (i << 2)), as_char4(xm[i]), d);\n"
 "            }\n"
 "            float sw = f16_to_f32_exact(rd_u16(sr + 2u * g));\n"
-"            acc = fma((float)d, sw * xd[g], acc);\n"
+"            acc = mad((float)d, sw * xd[g], acc);\n"
 "        }\n"
 "    } else if (qt == QT_W6) {\n"
 "        __global const uchar *tile = base + (ulong)t_idx * (ulong)(25u * K);\n"
@@ -630,8 +630,8 @@ static const char k_t2_opencl_src[] =
 "                }\n"
 "                float sa = f16_to_f32_exact(rd_u16(sr + 2u * g0));\n"
 "                float sb = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
-"                acc = fma((float)(2 * da - 63 * xsum[g0]),      sa * xd[g0],      acc);\n"
-"                acc = fma((float)(2 * db - 63 * xsum[g0 + 1u]), sb * xd[g0 + 1u], acc);\n"
+"                acc = mad((float)(2 * da - 63 * xsum[g0]),      sa * xd[g0],      acc);\n"
+"                acc = mad((float)(2 * db - 63 * xsum[g0 + 1u]), sb * xd[g0 + 1u], acc);\n"
 "            }\n"
 "        }\n"
 "    } else if (qt == QT_W3) {\n"
@@ -659,8 +659,8 @@ static const char k_t2_opencl_src[] =
 "                }\n"
 "                float sa = f16_to_f32_exact(rd_u16(sr + 2u * g0));\n"
 "                float sb = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
-"                acc = fma((float)(2 * da - 7 * xsum[g0]),      sa * xd[g0],      acc);\n"
-"                acc = fma((float)(2 * db - 7 * xsum[g0 + 1u]), sb * xd[g0 + 1u], acc);\n"
+"                acc = mad((float)(2 * da - 7 * xsum[g0]),      sa * xd[g0],      acc);\n"
+"                acc = mad((float)(2 * db - 7 * xsum[g0 + 1u]), sb * xd[g0 + 1u], acc);\n"
 "            }\n"
 "        }\n"
 "    } else if (qt == QT_W2) {\n"
@@ -682,8 +682,8 @@ static const char k_t2_opencl_src[] =
 "                }\n"
 "                float sa = f16_to_f32_exact(rd_u16(sr + 2u * g0));\n"
 "                float sb = f16_to_f32_exact(rd_u16(sr + 2u * (g0 + 1u)));\n"
-"                acc = fma((float)(2 * da - 3 * xsum[g0]),      sa * xd[g0],      acc);\n"
-"                acc = fma((float)(2 * db - 3 * xsum[g0 + 1u]), sb * xd[g0 + 1u], acc);\n"
+"                acc = mad((float)(2 * da - 3 * xsum[g0]),      sa * xd[g0],      acc);\n"
+"                acc = mad((float)(2 * db - 3 * xsum[g0 + 1u]), sb * xd[g0 + 1u], acc);\n"
 "            }\n"
 "        }\n"
 "    } else if (qt >= QT_FNTI8_4 && qt <= QT_FNTI8_8) {\n"
@@ -710,7 +710,7 @@ static const char k_t2_opencl_src[] =
 "                    default: CL_FNT_HALF_K(8u, hp, xb, db, r, b_byte, b_sh0, cb_sum); break;\n"
 "                }\n"
 "            }\n"
-"            acc = fma(cb_sum, sw, acc);\n"
+"            acc = mad(cb_sum, sw, acc);\n"
 "        }\n"
 "    }\n"
 "    return acc;\n"
@@ -2564,7 +2564,7 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
     bool built_sg64 = false;
     err = -1;
     if (has_dp4a_ext) {
-        snprintf(opts, sizeof(opts), "-cl-std=CL3.0 -DQ4_CL_DP4A=1 %s %s",
+        snprintf(opts, sizeof(opts), "-cl-std=CL3.0 -cl-mad-enable -DQ4_CL_DP4A=1 %s %s",
                  has_qcom_sg_ext ? "-DQ4_CL_QCOM_SG=1" : "", base_defs);
         err = g->BuildProgram(g->prog, 1u, &dev, opts, NULL, NULL);
         if (err == QCL_SUCCESS) {
@@ -2578,7 +2578,7 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
             g->prog = g->CreateProgramWithSource(g->ctx, 1u, &src_ptr, &src_len, &err);
             if (!g->prog || err != QCL_SUCCESS) { qcl_destroy_impl(g); return NULL; }
         }
-        snprintf(opts, sizeof(opts), "-cl-std=CL1.2 -DQ4_CL_QCOM_SG=1 %s", base_defs);
+        snprintf(opts, sizeof(opts), "-cl-std=CL1.2 -cl-mad-enable -DQ4_CL_QCOM_SG=1 %s", base_defs);
         err = g->BuildProgram(g->prog, 1u, &dev, opts, NULL, NULL);
         if (err == QCL_SUCCESS) {
             built_sg64 = true;
@@ -2590,7 +2590,7 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
             g->prog = g->CreateProgramWithSource(g->ctx, 1u, &src_ptr, &src_len, &err);
             if (!g->prog || err != QCL_SUCCESS) { qcl_destroy_impl(g); return NULL; }
         }
-        snprintf(opts, sizeof(opts), "-cl-std=CL1.2 %s", base_defs);
+        snprintf(opts, sizeof(opts), "-cl-std=CL1.2 -cl-mad-enable %s", base_defs);
         err = g->BuildProgram(g->prog, 1u, &dev, opts, NULL, NULL);
     }
     if (err != QCL_SUCCESS) {
@@ -2628,8 +2628,8 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
             ferr = -1;
             if (has_dp4a_ext) {
                 const char *fopts = has_qcom_sg_ext
-                    ? "-cl-std=CL3.0 -DQ4_CL_DP4A=1 -DQ4_CL_QCOM_SG=1"
-                    : "-cl-std=CL3.0 -DQ4_CL_DP4A=1";
+                    ? "-cl-std=CL3.0 -cl-mad-enable -DQ4_CL_DP4A=1 -DQ4_CL_QCOM_SG=1"
+                    : "-cl-std=CL3.0 -cl-mad-enable -DQ4_CL_DP4A=1";
                 ferr = g->BuildProgram(g->prog_fitq, 1u, &dev, fopts, NULL, NULL);
                 if (ferr == QCL_SUCCESS) {
                     g->fitq_dp4a = true;
@@ -2651,7 +2651,7 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
                         g->prog_fitq = g->CreateProgramWithSource(g->ctx, 1u, &fsrc, &flen, &ferr);
                         if (g->prog_fitq) {
                             ferr = g->BuildProgram(g->prog_fitq, 1u, &dev,
-                                                   "-cl-std=CL3.0 -DQ4_CL_DP4A=1", NULL, NULL);
+                                                   "-cl-std=CL3.0 -cl-mad-enable -DQ4_CL_DP4A=1", NULL, NULL);
                             if (ferr == QCL_SUCCESS) {
                                 g->fitq_dp4a = true;
                                 g->fitq_sg   = false;
@@ -2666,7 +2666,7 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
                     g->prog_fitq = g->CreateProgramWithSource(g->ctx, 1u, &fsrc, &flen, &ferr);
                 }
                 if (g->prog_fitq) {
-                    ferr = g->BuildProgram(g->prog_fitq, 1u, &dev, "-cl-std=CL1.2 -DQ4_CL_QCOM_SG=1", NULL, NULL);
+                    ferr = g->BuildProgram(g->prog_fitq, 1u, &dev, "-cl-std=CL1.2 -cl-mad-enable -DQ4_CL_QCOM_SG=1", NULL, NULL);
                     if (ferr == QCL_SUCCESS) { g->fitq_dp4a = false; g->fitq_sg = true; }
                 }
             }
@@ -2676,7 +2676,7 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
                     g->prog_fitq = g->CreateProgramWithSource(g->ctx, 1u, &fsrc, &flen, &ferr);
                 }
                 if (g->prog_fitq) {
-                    ferr = g->BuildProgram(g->prog_fitq, 1u, &dev, "-cl-std=CL1.2", NULL, NULL);
+                    ferr = g->BuildProgram(g->prog_fitq, 1u, &dev, "-cl-std=CL1.2 -cl-mad-enable", NULL, NULL);
                     if (ferr == QCL_SUCCESS) { g->fitq_dp4a = false; g->fitq_sg = false; }
                 }
             }
@@ -4356,6 +4356,8 @@ static const q4_tier2_gpu_ops_t k_qcl_ops = {
     NULL,
     NULL,
     NULL,
+    NULL,
+    NULL,
     NULL
 };
 
@@ -4531,9 +4533,47 @@ int q4_tier2_gpu_submit_pass_b_async(q4_tier2_gpu_t *gpu,
     return gpu->ops->submit_pass_b_async(gpu->impl, s_tok, experts, n_experts, csr_tok, csr_w);
 }
 
+int q4_tier2_gpu_submit_pass_b_async_ex(q4_tier2_gpu_t *gpu,
+                                        uint32_t s_tok,
+                                        uint32_t x_moe_tok_off,
+                                        size_t   ygpu_byte_off,
+                                        const q4_pass_b_gpu_expert_t *experts,
+                                        uint32_t n_experts,
+                                        const uint16_t *csr_tok,
+                                        const float *csr_w) {
+    if (!gpu || !gpu->ops || !gpu->impl) return -1;
+    if (gpu->ops->submit_pass_b_async_ex) {
+        return gpu->ops->submit_pass_b_async_ex(gpu->impl, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                                experts, n_experts, csr_tok, csr_w);
+    }
+    if (x_moe_tok_off == 0u && ygpu_byte_off == 0u && gpu->ops->submit_pass_b_async) {
+        return gpu->ops->submit_pass_b_async(gpu->impl, s_tok, experts, n_experts, csr_tok, csr_w);
+    }
+    return -1;
+}
+
 int q4_tier2_gpu_wait_pass_b(q4_tier2_gpu_t *gpu) {
     if (!gpu || !gpu->ops || !gpu->ops->wait_pass_b || !gpu->impl) return -1;
     return gpu->ops->wait_pass_b(gpu->impl);
+}
+
+int q4_tier2_gpu_audit_pass_b_ex(q4_tier2_gpu_t *gpu,
+                                 uint32_t layer_id,
+                                 uint32_t s_tok,
+                                 uint32_t x_moe_tok_off,
+                                 size_t   ygpu_byte_off,
+                                 const float *x_moe_host,
+                                 const float *ygpu_host,
+                                 int32_t  ygpu_dmabuf_fd,
+                                 void   (*sync_dmabuf_read)(int32_t fd),
+                                 const q4_pass_b_gpu_expert_t *experts,
+                                 uint32_t n_experts,
+                                 const uint16_t *csr_tok,
+                                 const float *csr_w) {
+    if (!gpu || !gpu->ops || !gpu->ops->audit_pass_b_ex || !gpu->impl) return 0;
+    return gpu->ops->audit_pass_b_ex(gpu->impl, layer_id, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                     x_moe_host, ygpu_host, ygpu_dmabuf_fd, sync_dmabuf_read,
+                                     experts, n_experts, csr_tok, csr_w);
 }
 
 void q4_tier2_gpu_get_pass_b_prof(const q4_tier2_gpu_t *gpu, q4_pass_b_gpu_prof_t *out) {

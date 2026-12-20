@@ -33,8 +33,11 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_img_math.c"
     "${SCRIPT_DIR}/q4_img_scheduler.c"
     "${SCRIPT_DIR}/q4_img_vae.c"
+    "${SCRIPT_DIR}/q4_img_vae_ocl.c"
     "${SCRIPT_DIR}/q4_img_dit_ming.c"
     "${SCRIPT_DIR}/q4_img_te_ming.c"
+    "${SCRIPT_DIR}/q4_img_dit_flux2.c"
+    "${SCRIPT_DIR}/q4_img_te_qwen3.c"
     "${SCRIPT_DIR}/q4_img_fastrpc_dl.c"
     "${SCRIPT_DIR}/q4_img_fastrpc.c"
     "${SCRIPT_DIR}/q4_img_runtime.c"
@@ -82,9 +85,13 @@ case "${MODE}" in
             STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
             RPC_INC+=" -I${ROOT_DIR}/dsp_img/build"
             STUB_DEF="-DQ4_IMG_HAVE_DSP_STUB"
+            if grep -q "q4_img_dsp_moe_chunk" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
+                STUB_DEF+=" -DQ4_IMG_HAVE_DSP_MOE_CHUNK"
+            fi
         fi
         # Dynamic dlopen("libcdsprpc.so") so q4-img ALSO has 0 vendor DT_NEEDED!
         CFLAGS="${COMMON_FLAGS} ${RPC_INC} ${STUB_DEF} -DQ4_IMG_APK_DLOPEN -O3 -march=armv8.2-a+fp16+dotprod -fPIE"
+        ASM_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod -fPIE -Wall -Wextra -Werror"
         STUB_CFLAGS="-std=c11 ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types"
         echo "[build_img] ARM64 Android API 35 standalone CLI (q4-img, -Wall -Wextra -Werror)"
         OBJS=()
@@ -94,6 +101,11 @@ case "${MODE}" in
             "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
             OBJS+=("${obj}")
         done
+        if [[ -f "${SCRIPT_DIR}/asm/arm64_img_neon.S" ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${ASM_FLAGS} -c "${SCRIPT_DIR}/asm/arm64_img_neon.S" -o "${OBJ_DIR}/arm64_img_neon.S.o"
+            OBJS+=("${OBJ_DIR}/arm64_img_neon.S.o")
+        fi
         if [[ -n "${STUB_SRC}" ]]; then
             # shellcheck disable=SC2086
             "${CC}" ${STUB_CFLAGS} -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
@@ -120,9 +132,13 @@ case "${MODE}" in
             STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
             RPC_INC+=" -I${ROOT_DIR}/dsp_img/build"
             STUB_DEF="-DQ4_IMG_HAVE_DSP_STUB"
+            if grep -q "q4_img_dsp_moe_chunk" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
+                STUB_DEF+=" -DQ4_IMG_HAVE_DSP_MOE_CHUNK"
+            fi
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_image_jni.map"
         CFLAGS="${COMMON_FLAGS} ${RPC_INC} ${STUB_DEF} -DQ4_IMG_APK_DLOPEN -O3 -march=armv8.2-a+fp16+dotprod -fPIC"
+        ASM_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod -fPIC -Wall -Wextra -Werror"
         STUB_CFLAGS="-std=c11 ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types"
         echo "[build_img] ARM64 Android API 35 16KB JNI (libharmony_image_engine.so, -Wall -Wextra -Werror)"
         OBJS=()
@@ -132,6 +148,11 @@ case "${MODE}" in
             "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
             OBJS+=("${obj}")
         done
+        if [[ -f "${SCRIPT_DIR}/asm/arm64_img_neon.S" ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${ASM_FLAGS} -c "${SCRIPT_DIR}/asm/arm64_img_neon.S" -o "${OBJ_DIR}/arm64_img_neon.S.o"
+            OBJS+=("${OBJ_DIR}/arm64_img_neon.S.o")
+        fi
         if [[ -n "${STUB_SRC}" ]]; then
             # shellcheck disable=SC2086
             "${CC}" ${STUB_CFLAGS} -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"

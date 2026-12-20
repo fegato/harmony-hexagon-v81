@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 
 #include "q4_format.h"
 #include "q4_ipc.h"
@@ -296,6 +297,31 @@ typedef struct __attribute__((aligned(32))) q4_udma_desc0_s {
 
 _Static_assert(sizeof(q4_udma_desc0_t) == 32, "q4_udma_desc0_t must be 32 bytes");
 
+/* Exact Hexagon v68+/v79/v81 uDMA Type 1 2D descriptor (32-bit VA, 16-bit ROI/strides). */
+typedef struct __attribute__((aligned(32))) q4_udma_desc1_s {
+    uint32_t next;
+    uint32_t length         : 24;
+    uint32_t desctype       : 2;  /* 1 = TYPE1 2D */
+    uint32_t dstcomp        : 1;
+    uint32_t srccomp        : 1;
+    uint32_t dstbypass      : 1;
+    uint32_t srcbypass      : 1;
+    uint32_t order          : 1;
+    uint32_t dstate         : 1;
+    uint32_t src;
+    uint32_t dst;
+    uint32_t allocation     : 28;
+    uint32_t padding        : 4;
+    uint32_t roiwidth       : 16;
+    uint32_t roiheight      : 16;
+    uint32_t srcstride      : 16;
+    uint32_t dststride      : 16;
+    uint32_t srcwidthoffset : 16;
+    uint32_t dstwidthoffset : 16;
+} q4_udma_desc1_t;
+
+_Static_assert(sizeof(q4_udma_desc1_t) == 32, "q4_udma_desc1_t must be 32 bytes");
+
 /* Hexagon v81 2D 40-bit extended-VA User-DMA descriptor (desc_type=10, verified 62.46 GB/s
  * on SM8850 across 7.50 GiB simultaneous sid=13 VA in #129/#131!). MUST live in DDR (64B stride). */
 #define Q4_UDMA_DESC_TYPE_2D_VA40  10u
@@ -466,6 +492,13 @@ int      q4_dma_link_1d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_
                              void *dst_vtcm, uint64_t src_va64, uint32_t bytes, int bypass_l2);
 int      q4_dma_store_async_1d_va64(q4_dma_ctx_t *d, uint32_t slot, uint64_t dst_va64,
                                     const void *src_vtcm, uint32_t bytes, int bypass_l2);
+int      q4_dma_copy_async_2d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
+                                   uint64_t src_va64, uint32_t row_size, uint32_t nrows,
+                                   uint32_t src_stride, uint32_t dst_stride, int bypass_l2);
+int      q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
+                             void *dst_vtcm, uint64_t src_va64, uint32_t row_size,
+                             uint32_t nrows, uint32_t src_stride, uint32_t dst_stride,
+                             int bypass_l2);
 uint32_t q4_dma_poll(const q4_dma_ctx_t *d);
 uint32_t q4_dma_wait_all(q4_dma_ctx_t *d);
 void     q4_dma_l2fetch_1d(const void *ptr, uint32_t bytes);
@@ -691,6 +724,12 @@ typedef struct q4_vtcm_preload_s {
 #ifndef Q4_DSP_CAP_PREFETCH_D05
 #define Q4_DSP_CAP_PREFETCH_D05      (1u << 15)
 #endif
+#ifndef Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK
+#define Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK (1u << 18)
+#endif
+#ifndef Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK
+#define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK (1u << 19)
+#endif
 #ifndef Q4_STEP_FLAG_PREFETCH_D05
 #define Q4_STEP_FLAG_PREFETCH_D05    (1u << 27)
 #endif
@@ -867,9 +906,11 @@ typedef struct q4_engine_ctx_s {
     uint32_t                df_mask_embd_id;
     uint8_t                 df_mask_embd_valid; /* 0=none, 1=f32_va, 2=bf16_va, 3=embd_row */
     uint32_t                host_abort_req;     /* host-ref test hook for mid-op cancel */
-    /* L2/DMA coherence bitmasks across the 30 FP32 GDN layers (bits 0..29). */
+    /* L2/DMA coherence & transparent FP16 DDR storage bitmasks across 30 GDN layers (bits 0..29). */
     uint32_t                gdn_s_l2_dirty;
     uint32_t                gdn_s_dma_written;
+    uint32_t                gdn_s_f16_packed; /* Wave 3C-2 (D1a): bit g=1 => gslot g stored as FP16 in gdn_s_vaddr[0..1 MiB) */
+    uint32_t                gdn_s_f16_banned; /* Wave 3C-2 (D1a): bit g=1 => gslot g tripped max_abs>32768, stay FP32 */
     /* Guard: 1 while moe_fused.c owns vtcm->moe.expert_buf[0/1] + hw uDMA channel. */
     int                     dma_busy_moe;
     /* Per-command test-time calibrated MoE top-k overrides (Watch Your Norms Eq. 4). */
@@ -882,6 +923,7 @@ typedef struct q4_engine_ctx_s {
     uint8_t                 moe_disable_y_slots;   /* Wave-13: force y_slots=NULL deterministic y_routed path */
     uint8_t                 shadow_was_ref;
     uint8_t                 df2_mid_vocab_seen;    /* Arm 22a: 1 if any token in [131072, 248044) */
+    uint8_t                 df2_hi32k_seen;        /* v2.0: 1 if any token in [32768, 248044) */
     /* Wave-6 P1: Optional zero-LoRA Q4LP adaptive recurrent-depth runtime state (0 B when unbound). */
     struct {
         int              bound;
@@ -912,6 +954,53 @@ typedef struct q4_engine_ctx_s {
     } loop_rt;
     uint8_t                 loop_extra_pass;
     uint8_t                 tp_l1_ple_done;  /* Wave-13C: 1 if DENSE_PRE(l=1) already applied PLE */
+    /* Wave 3A (H2): Zero-ULP deferred mHC writebacks across OP=26 -> OP=17 & OP=18 -> OP=25(l+1). */
+    struct {
+        float       *r_all;
+        const float *x_moe;
+        const float *hp_mlp;
+        const float *y_shared;
+        uint32_t     layer_id;
+        uint32_t     s_tok;
+        uint8_t      valid;
+    } tp_sh;
+    struct {
+        float       *r_all;
+        const float *y_routed;
+        const float *y_gpu;
+        const float *hp_mlp;
+        uint32_t     layer_id;
+        uint32_t     s_tok;
+        uint8_t      valid;
+    } tp_ep;
+    struct {
+        const float *r_all;
+        uint32_t     layer_id;
+        uint32_t     s_tok;
+        uint8_t      valid;
+    } tp_last_op26;
+    /* Wave 3C-2 (W3C-3 G-IN & G-FUSE): Zero-ABI-change FP16 dense_qkv/aux & prepacked act_u8 handoff! */
+    struct {
+        const float *qkv_base;     /* original host dense_qkv float* base */
+        const float *aux_base;     /* original host dense_aux float* base */
+        uint32_t     layer_id;
+        uint32_t     s_tok;
+        uint32_t     qkv_stride_h; /* 8256 u16 (16,512 B, non-pow2!) */
+        uint32_t     aux_stride_h; /* 4224 u16 (8,448 B: 4096 FP16 z + 64 FP32 ba!) */
+        uint8_t      valid;
+    } tp_gdn_f16;
+    struct {
+        const float *o_gated_base; /* original host o_gated float* base */
+        uint32_t     layer_id;
+        uint32_t     s_tok;
+        uint32_t     k_cols;
+        uint32_t     k_acc;
+        uint32_t     fwht_flags;
+        uint32_t     fwht_seed;
+        uint16_t     fwht_blk;
+        uint8_t      valid;
+        uint8_t      act_cleaned;  /* 1 if act_u8_ddr already dcache-cleaned for uDMA */
+    } tp_gdn_u8;
     float                  *loop_core_s_override;
     float                  *loop_core_conv_override;
     const float            *loop_qsa_k_tmp;
@@ -982,6 +1071,7 @@ void q4_engine_destroy(q4_engine_ctx_t *ctx);
 int  q4_engine_reset_state(q4_engine_ctx_t *ctx);
 int  q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
                           void *aux_ptr, size_t aux_cap, uint32_t *out_written);
+int  q4_engine_q4pc_slot_op(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_two_pass_pass_a(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_two_pass_pass_b(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
@@ -999,13 +1089,26 @@ int  q4_engine_commit_state(q4_engine_ctx_t *ctx, uint32_t n_keep);
 int  q4_engine_commit_state_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path);
 int  q4_tree_validate_win_path(const q4_engine_ctx_t *ctx, uint32_t n_keep,
                                uint64_t packed_win_path, uint8_t out_win_path[8]);
-/* Arm 22a (#431): DFlash2 W1 shortlist vocab band [0, 131072) U [248044, V) (-47.1% W1 DDR,
- * lossless auto-fallback to full vocab whenever any token in [131072, 248044) is seen). */
+/* Arm 22a / v2.0 draft vocab-band: W1 uses [0, 131072) U [248044, V); SPLIT_W6_hi2 draft
+ * starts at [0, 32768) U [248044, V) (-124 MiB, lossless since target verifies full 248K) and
+ * auto-expands to 131K then full vocab whenever higher-band tokens appear. */
+#define Q4_DF2_VBAND_32K_END  32768u
 #define Q4_DF2_VBAND_LO_END   131072u
 #define Q4_DF2_VBAND_HI_START 248044u
 
 static inline int q4_tok_in_df2_mid_band(uint32_t tok) {
     return (tok >= Q4_DF2_VBAND_LO_END && tok < Q4_DF2_VBAND_HI_START);
+}
+static inline int q4_tok_in_df2_hi32k_band(uint32_t tok) {
+    return (tok >= Q4_DF2_VBAND_32K_END && tok < Q4_DF2_VBAND_HI_START);
+}
+static inline void q4_df2_observe_tok(q4_engine_ctx_t *ctx, uint32_t tok) {
+    if (q4_tok_in_df2_mid_band(tok)) {
+        ctx->df2_mid_vocab_seen = 1u;
+        ctx->df2_hi32k_seen     = 1u;
+    } else if (q4_tok_in_df2_hi32k_band(tok)) {
+        ctx->df2_hi32k_seen     = 1u;
+    }
 }
 
 int  q4_engine_lm_head(q4_engine_ctx_t *ctx, const float *x_final, uint32_t n_rows,
@@ -1129,6 +1232,177 @@ typedef struct {
     int    valid;
 } q4_hc_ws_vtcm_layout_t;
 int  q4_hc_ws_plan_vtcm(q4_hc_ws_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes);
+/* Drop 2C (G1): 4 MiB TLB page-safe VTCM layout planner for WS W8A8 64xK TILE32 slab (54.8 TOPS). */
+typedef struct {
+    size_t   off_act[2];      /* 2 x (k_tile * 64 B) HMX U8 act banks */
+    size_t   off_out[2];      /* 2 x (b_out * n_kblk * 8 KiB) HMX hi+lo out banks */
+    size_t   off_bias;        /* p_blk * n_kblk * 1 KiB HMX hi+lo bias bank */
+    size_t   off_wgt;         /* p_blk * (k_tile * 64 B) HMX S8 weight bank */
+    size_t   off_vbuf;        /* vbuf_p * pair_bytes raw uDMA weight buffer (HVX-only) */
+    size_t   hmx_end;
+    size_t   total_bytes;
+    uint32_t p_blk;           /* 64-row pairs resident simultaneously in VTCM */
+    uint32_t b_out;           /* pairs per HMX batch submission */
+    uint32_t k_acc;           /* full-K accumulation block (2048, 512, 256, or 128) */
+    uint32_t n_kblk;          /* k_tile / k_acc drains per pair */
+    uint32_t vbuf_p;          /* raw uDMA weight chunk pairs (<= p_blk) */
+    int      use_udma;
+    int      valid;
+} q4_t32_ws_u8_vtcm_layout_t;
+int  q4_t32_ws_u8_plan_vtcm(q4_t32_ws_u8_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes,
+                            uint32_t k_tile, uint32_t n_pairs, size_t pair_bytes, int want_udma);
+typedef struct {
+    const float *x_ptr;
+    uint32_t     s_tok;
+    uint32_t     k_cols;
+    uint32_t     k_acc;
+    uint32_t     fwht_flags;
+    uint32_t     fwht_seed;
+    uint16_t     fwht_blk;
+    uint8_t      valid;
+    uint8_t      pad;
+} q4_t32_ws_u8_act_t;
+/* Wave 3A (R1+P1) + Wave 3C (R3+P3): 4 MiB TLB page-safe VTCM planner & WS Scaled-FP16 Deep-HMX. */
+typedef struct {
+    size_t   off_wgt;         /* p_wgt0 * (k_tile * 128 B) HMX FP16 weight bank 0 (<= 2 MiB) */
+    size_t   off_wgt_hi;      /* (p_blk - p_wgt0) * (k_tile * 128 B) weight bank 1 (0 if p_wgt0==p_blk) */
+    size_t   off_act[2];      /* 2 x (m_sl * k_tile * 64 B) HMX FP16 act ping-pong */
+    size_t   off_out[2];      /* 2 x (p_blk * m_sl * 4096 B) HMX FP16 out ping-pong */
+    size_t   off_tmp_w;       /* 64 * k_tile * 2 B HVX-only unpack scratch */
+    size_t   off_p12_raw[2];  /* 2 x raw P12 (sm+ex) uDMA ping-pong banks (0 if unavailable) */
+    uint32_t p12_raw_rows;    /* rows per raw P12 uDMA chunk (256 or 128, 0 if disabled) */
+    size_t   hmx_end;
+    size_t   total_bytes;
+    uint32_t p_blk;           /* 64-row pairs resident simultaneously in VTCM (up to 16) */
+    uint32_t p_wgt0;          /* pairs in off_wgt bank 0 (<= 8 for K=2048) */
+    uint32_t m_sl;            /* 32-token blocks per slab (up to 16 -> 512 tok/slab for router) */
+    int      valid;
+} q4_p12_ws_hf_vtcm_layout_t;
+int  q4_p12_ws_hf_plan_vtcm(q4_p12_ws_hf_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes,
+                            uint32_t k_tile, uint32_t n_pairs,
+                            uint32_t max_p_blk, uint32_t max_m_sl);
+typedef struct {
+    const float *x_ptr;
+    uint32_t     s_tok;
+    uint32_t     k_cols;
+    uint8_t      valid;
+    uint8_t      pad[3];
+} q4_bf16_ws_act_t;
+typedef struct {
+    const uint16_t *q_eff_f16;/* [4][s_tok][2048] stream-major FP16 precomputed q_eff! */
+    float          *ss_h;     /* [s_tok * 4 * 2] per-half-stream sum(k^2) (0 atomics!) */
+    float          *dot_h;    /* [s_tok * 4 * 2] per-half-stream dot(k, q_eff) */
+    uint32_t        s_tok;    /* stream stride = s_tok * 2048 u16 */
+} q4_ple_gate_acc_t;
+void q4_linear_ws_bf16_p12_ex(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                              const float *X, uint32_t s_tok,
+                              uint32_t row_start, uint32_t row_count,
+                              uint32_t step_flags, float *Y, uint32_t y_stride,
+                              q4_bf16_ws_act_t *ws_act);
+int  q4_linear_ws_bf16_p12_ple_gate(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                                    const float *X, uint32_t s_tok,
+                                    uint32_t step_flags, q4_bf16_ws_act_t *ws_act,
+                                    const q4_ple_gate_acc_t *ple_acc);
+int  q4_moe_router_ws_p12_hmx(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_router,
+                              const float *x_in, uint32_t s_tok,
+                              uint32_t top_k, uint32_t k_train, uint32_t k_sel,
+                              int use_eq4_cal, float r_scale, uint32_t step_flags,
+                              uint16_t *router_idx_out, float *router_w_out);
+/* Wave 3A (S2) + Wave 3C (S3): Full-K W8A8 Dual-VTCM Shared Expert (K_acc=2048/512, 2 submits/slab). */
+typedef struct {
+    size_t   off_wg;          /* 1,024 KiB w_gate S8 croton (8 pairs x K_acc=2048) */
+    size_t   off_wu;          /* 1,024 KiB w_up S8 croton (8 pairs x K_acc=2048) */
+    size_t   off_wd;          /* 1,024 KiB w_down S8 croton (32 pairs x K_acc=512) */
+    size_t   off_out[2];      /* 2 x 256 KiB HMX hi+lo out ping-pong */
+    size_t   off_bg;          /*   8 KiB w_gate hi+lo bias (8 pairs x 1 KiB) */
+    size_t   off_bu;          /*   8 KiB w_up hi+lo bias (8 pairs x 1 KiB) */
+    size_t   off_bd;          /*  32 KiB w_down hi+lo bias (32 pairs x 1 KiB) */
+    size_t   off_act_gu;      /* 128 KiB 64x2048 U8 act bank 0 */
+    size_t   off_act_gu_hi;   /* 128 KiB 64x2048 U8 act bank 1 (ping-pong!) */
+    size_t   off_act_dn;      /*  32 KiB 64x512  U8 act bank */
+    size_t   out_slot_bytes;  /* 256 KiB */
+    size_t   bias_gu_bytes;   /*   8 KiB */
+    size_t   bias_dn_bytes;   /*  32 KiB */
+    uint32_t b_gu;            /*  8 pairs (ALL gate + ALL up in 1 submit!) */
+    uint32_t b_dn;            /* 32 pairs (ALL down in 1 submit!) */
+    size_t   total_bytes;
+    int      valid;
+} q4_sh_ws_w8a8_vtcm_layout_t;
+int  q4_sh_ws_w8a8_plan_vtcm(q4_sh_ws_w8a8_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes);
+/* Wave 3C-1B (HC-W3C): Single-Pass Dual-VTCM Full-K W8A8 mHC (w_down K_acc=2048 + w_up K_acc=256)
+ * with VTCM-resident FP16 hn_slab[0..1] (2 x 512 KiB HVX-only banks -> 0 DDR hn_slab thrash!). */
+typedef struct {
+    size_t   off_wdn[2];      /* 2 x 1,024 KiB w_down S8 crotons (pairs 0..1, 2..3) */
+    size_t   off_wup[2];      /* 2 x 1,024 KiB w_up S8 crotons (channel-interleaved g_d 0..15, 16..31) */
+    size_t   off_act_dn;      /*       512 KiB 64x8192 U8 act bank */
+    size_t   off_out_dn;      /*       128 KiB 4 pairs x 4 K_acc=2048 blocks x 8 KiB */
+    size_t   off_out_up[2];   /* 2 x   512 KiB 64 pairs x 8 KiB (also 1x weight uDMA ping-pong!) */
+    size_t   off_bias_up;     /*       128 KiB 128 pairs x 1 KiB */
+    size_t   off_bias_dn;     /*        16 KiB 4 pairs x 4 blocks x 1 KiB */
+    size_t   off_act_up;      /*        16 KiB 64x256 U8 act */
+    size_t   off_hn_f16[2];   /* Legacy alias: off_hn_tok[0][0], off_hn_tok[1][0] */
+    size_t   off_hn_tok[2][64]; /* 2 x 64 x 16 KiB HVX-only VTCM FP16 hn slabs (ping-pong!) */
+    size_t   total_bytes;
+    int      valid;
+} q4_hc_ws_w8a8_vtcm_layout_t;
+int  q4_hc_ws_w8a8_plan_vtcm(q4_hc_ws_w8a8_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes);
+int  q4_moe_eval_shared_ws_fused_w8a8(q4_engine_ctx_t *ctx,
+                                      const q4_tensor_view_t *w_sg,
+                                      const q4_tensor_view_t *w_gate,
+                                      const q4_tensor_view_t *w_up,
+                                      const q4_tensor_view_t *w_down,
+                                      const float *x_in, uint32_t s_tok,
+                                      uint32_t step_flags, float *y_shared_out);
+
+/* Wave 3A (R2): Exact shared softmax + Top-K + renormalization helper for 8T router paths. */
+static inline void q4_moe_router_topk_from_probs(const float *probs, uint32_t n_exp,
+                                                 uint32_t top_k, uint32_t k_train,
+                                                 uint32_t k_sel, int use_eq4_cal,
+                                                 float r_scale,
+                                                 uint16_t *idx_dst, float *w_dst) {
+    uint32_t best_id[Q4_MOE_MAX_TOP_K];
+    float    best_p[Q4_MOE_MAX_TOP_K];
+    for (uint32_t k = 0u; k < k_sel; ++k) { best_id[k] = 0xFFFFFFFFu; best_p[k] = -1.0f; }
+    for (uint32_t e = 0u; e < n_exp; ++e) {
+        const float pe = probs[e];
+        if (pe > best_p[k_sel - 1u] ||
+            (pe == best_p[k_sel - 1u] && e < best_id[k_sel - 1u])) {
+            uint32_t pos = k_sel - 1u;
+            while (pos > 0u &&
+                   (pe > best_p[pos - 1u] || (pe == best_p[pos - 1u] && e < best_id[pos - 1u]))) {
+                best_p[pos]  = best_p[pos - 1u];
+                best_id[pos] = best_id[pos - 1u];
+                pos--;
+            }
+            best_p[pos]  = pe;
+            best_id[pos] = e;
+        }
+    }
+    float wsum = 0.0f;
+    if (use_eq4_cal) {
+        for (uint32_t k = 0u; k < k_train; ++k) wsum += best_p[k];
+        if (wsum < 1.0e-8f) wsum = 1.0e-8f;
+    } else {
+        for (uint32_t k = 0u; k < top_k; ++k) wsum += best_p[k];
+        if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+    }
+    const float inv_w = r_scale / wsum;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        idx_dst[k] = (uint16_t)best_id[k];
+        w_dst[k]   = best_p[k] * inv_w;
+    }
+}
+
+/* Wave 3A (H2): Optional prev_bo2 (y_gpu) fused writeback into Weight-Stationary FP16 mHC! */
+int  q4_hc_read_ws_q8_hmx_ex(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
+                             const float *prev_bo, const float *prev_bo2,
+                             const float *prev_hp,
+                             const q4_tensor_view_t *w_norm,
+                             const q4_tensor_view_t *w_down,
+                             const q4_tensor_view_t *w_inj,
+                             const q4_tensor_view_t *w_up,
+                             float eps, int plus_one, uint32_t step_flags,
+                             float *mixed_out, float *hp_out);
 int  q4_hc_read_ws_q8_hmx(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
                           const float *prev_bo, const float *prev_hp,
                           const q4_tensor_view_t *w_norm,
@@ -1205,6 +1479,11 @@ typedef struct {
     uint8_t        pad[2];
 } q4_fitq_ws_act_t;
 
+void q4_linear_ws_f32_cached(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                             const float *X, uint32_t s_tok,
+                             uint32_t row_start, uint32_t row_count,
+                             uint32_t flags, float *Y, uint32_t y_stride,
+                             q4_fitq_ws_act_t *ws_act, q4_t32_ws_u8_act_t *t32_act);
 void q4_linear_ws_f32_ex(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                          const float *X, uint32_t s_tok,
                          uint32_t row_start, uint32_t row_count,
@@ -1218,6 +1497,18 @@ void q4_linear_pair_ws_f32(q4_engine_ctx_t *ctx,
                            const q4_tensor_view_t *W0, uint32_t rows0, float *Y0, uint32_t ys0,
                            const q4_tensor_view_t *W1, uint32_t rows1, float *Y1, uint32_t ys1,
                            const float *X, uint32_t s_tok, uint32_t flags);
+/* Wave 3C-2 (G-IN): Paired FITQ-t4 WS W8A8 emitting FP16 directly (0 B extra DDR bounce!). */
+int  q4_linear_pair_ws_fitq_f16_ex(q4_engine_ctx_t *ctx,
+                                   const q4_tensor_view_t *W0, uint32_t rows0,
+                                   uint16_t *Y0_f16, uint32_t ys0_h,
+                                   const q4_tensor_view_t *W1, uint32_t rows1,
+                                   uint16_t *Y1_f16, uint32_t ys1_h,
+                                   const float *X, uint32_t s_tok, uint32_t flags);
+/* Wave 3C-2 (G-FUSE): Consume pre-packed act_u8+sx in ctx->buf_qkvz (skips act worker on SSM_OUT!). */
+int  q4_linear_ws_tile32_prepacked_u8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                                      uint32_t s_tok, uint32_t row_start, uint32_t row_count,
+                                      uint32_t step_flags, float *Y, uint32_t y_stride,
+                                      int act_already_cleaned);
 void q4_linear_col_slice_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                              const float *X, uint32_t batch_k,
                              uint32_t col_start, uint32_t col_count,
@@ -1250,7 +1541,22 @@ int  q4_lm_head_shortlist_batch_f32_ex(q4_engine_ctx_t *ctx, const q4_tensor_vie
                                        float *logits_out, uint32_t *top16_ids_out,
                                        float *top16_vals_out, uint32_t *argmax_out,
                                        uint32_t band_lo_end, uint32_t band_hi_start);
-/* Wave-9 Pillar 3: Zero-DDR-logits fused streaming W6_G64 TILE32 greedy argmax (n_rows <= 8). */
+/* Wave-9 Pillar 3 / M1 + Wave 3A (P3): Zero-DDR-logits fused streaming W6_G64 / SPLIT_W6_hi2 top-k & argmax. */
+int  q4_linear_t32_w6_topk_f32_ex2(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                                   const float *x_final, uint32_t n_rows, uint32_t step_flags,
+                                   uint32_t *argmax_out, float *argmax_val_out,
+                                   uint32_t *top16_ids_out, float *top16_vals_out,
+                                   uint32_t band_lo_end, uint32_t band_hi_start,
+                                   uint32_t cand_cap_override);
+int  q4_linear_t32_w6_topk_f32_ex(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                                  const float *x_final, uint32_t n_rows, uint32_t step_flags,
+                                  uint32_t *argmax_out, float *argmax_val_out,
+                                  uint32_t *top16_ids_out, float *top16_vals_out,
+                                  uint32_t band_lo_end, uint32_t band_hi_start);
+int  q4_linear_t32_w6_topk_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                               const float *x_final, uint32_t n_rows, uint32_t step_flags,
+                               uint32_t *argmax_out, float *argmax_val_out,
+                               uint32_t *top16_ids_out, float *top16_vals_out);
 int  q4_linear_t32_w6_argmax_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                                  const float *x_final, uint32_t n_rows, uint32_t step_flags,
                                  uint32_t *argmax_out, float *argmax_val_out);
@@ -1275,6 +1581,19 @@ int      q4_deltanet_layer_causal_batched(q4_engine_ctx_t *ctx, uint32_t layer_i
                                           const float *pre_qkv, const float *pre_aux_4160,
                                           uint32_t batch_k, uint32_t step_flags,
                                           float *o_gated_out, q4_prof_t *prof);
+int      q4_deltanet_layer_causal_batched_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                             const float *pre_qkv, const float *pre_aux_4160,
+                                             uint32_t batch_k, uint32_t sub_off,
+                                             uint32_t total_s_tok, uint32_t step_flags,
+                                             float *o_gated_out, q4_prof_t *prof);
+/* Wave 3C-2 (D1a): Materialize any Hexagon-local FP16-packed GDN S layers back to FP32 in-place. */
+void     q4_deltanet_materialize_s_f32(q4_engine_ctx_t *ctx, uint32_t layer_mask);
+int      q4_deltanet_proj_ba_ws_f16(q4_engine_ctx_t *ctx,
+                                    const q4_tensor_view_t *w_beta,
+                                    const q4_tensor_view_t *w_alp,
+                                    const float *x_in, uint32_t s_tok,
+                                    uint32_t step_flags,
+                                    float *ba_out, uint32_t out_stride);
 int      q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep);
 int      q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path);
 int      q4_deltanet_state_save(const q4_state_desc_t *st, void *ckpt_dst);
@@ -1305,6 +1624,9 @@ int  q4_qsa_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_
 #define Q4_SYNC_IDX_FLAG_BF16 (1u << 1)
 size_t q4_qsa_idx_pack_state(q4_engine_ctx_t *ctx, uint8_t *dst, size_t cap);
 int    q4_qsa_idx_unpack_state(q4_engine_ctx_t *ctx, const uint8_t *src, size_t len);
+size_t q4_qsa_idx_pending_bytes(const q4_engine_ctx_t *ctx);
+size_t q4_qsa_idx_pack_pending(const q4_engine_ctx_t *ctx, uint8_t *dst, size_t cap);
+int    q4_qsa_idx_unpack_pending(q4_engine_ctx_t *ctx, const uint8_t *src, size_t len);
 
 /* Fused MoE inside 8 MB VTCM (moe_fused.c) */
 int  q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
@@ -1324,6 +1646,11 @@ int  q4_moe_eval_shared_ws(q4_engine_ctx_t *ctx, uint32_t layer_id,
                            const float *x_in, uint32_t s_tok,
                            uint32_t step_flags, float *scratch_3072_per_tok,
                            float *y_shared_out, q4_prof_t *prof);
+int  q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                const float *x_moe, uint32_t s_tok,
+                                const uint32_t *csr_off, const uint16_t *csr_tok_idx,
+                                const float *csr_w, uint32_t step_flags,
+                                const float *y_seed, float *y_routed, q4_prof_t *prof);
 int  q4_moe_layer_pass_b_csr(q4_engine_ctx_t *ctx, uint32_t layer_id,
                              const float *x_moe, uint32_t s_tok,
                              const uint32_t *csr_off, const uint16_t *csr_tok_idx,
@@ -1456,6 +1783,9 @@ void     q4_hvx_unpack_scatter_w6_s8_32x512_v81(int8_t *w_blk_8x2048_128b,
                                                 const uint8_t *src_lo_base,
                                                 const uint8_t *src_hi_base,
                                                 uint32_t k_cols);
+void     q4_hvx_unpack_scatter_w2_s8_32x512_v81(int8_t *w_blk_8x2048_128b,
+                                                const uint8_t *src_base,
+                                                uint32_t k_cols);
 void     q4_hvx_unpack_scatter_w4_s8_32x256_v81(int8_t *w_blk_4x2048_128b,
                                                 const uint8_t *src_base,
                                                 uint32_t k_cols);
@@ -1473,6 +1803,12 @@ void     q4_hvx_dot_t32_w6_2048_4rows_v81(const uint8_t *l4_0_128b, const uint8_
                                           int32_t *out_4x_ng_128b);
 void     q4_hvx_dot_t32_w2_2048_4rows_v81(const uint8_t *qr0_128b, const int8_t *xq_128b,
                                           uint32_t n_blocks_2048, int32_t *out_4x_ng);
+void     q4_hvx_dot_t32_w2_2048_2rows_k2_v81(const uint8_t *qr0_128b, const int8_t *xq0_128b,
+                                             uint32_t xq_stride_b, uint32_t n_blocks_2048,
+                                             int32_t *out_base);
+void     q4_hvx_dot_t32_w2_2048_2rows_k4_v81(const uint8_t *qr0_128b, const int8_t *xq0_128b,
+                                             uint32_t xq_stride_b, uint32_t n_blocks_2048,
+                                             int32_t *out_base);
 void     q4_hvx_dot_t32_w3_2048_4rows_v81(const uint8_t *lo0_128b, const uint8_t *hi_pair0_128b,
                                           const int8_t *xq_128b, uint32_t n_blocks_2048,
                                           int32_t *out_4x_ng);
@@ -1669,6 +2005,9 @@ void     q4_hvx_dequant_i8_g64_256_v81(const int8_t *ks_256, const float *sk_4,
 void     q4_hvx_dequant_v4_g64_256_v81(const uint8_t *vs_128, const float *sv_half_4,
                                        const float *vc_256_or_null, float *v_out_256_128b);
 void     q4_hvx_fwht64_f32_v81(float *x, uint32_t n_blocks);
+void     q4_hvx_fwht64_sign_f32_v81(float *dst_128b, const float *src_f32,
+                                    const uint32_t *sign_masks_64_or_null,
+                                    uint32_t n_blocks64);
 void     q4_hvx_hc_mix4_f32_v81(float *out, const float *hn, const float *u,
                                 uint32_t stride_bytes, uint32_t n_elems);
 void     q4_hvx_hc_mix4_tile32_batch_f32_v81(float *dst_t0, const float *hn_t0,
@@ -1764,6 +2103,8 @@ void     q4_hvx_qsa_idx_score_4h_q4_bf16_v81(const float *qi_4x4x128,
                                              uint32_t score_stride_floats);
 void     q4_hvx_qsa_gated_out_f32_v81(float *dst, const float *acc, const float *gate,
                                       float inv_l, uint32_t n_mult32);
+void     q4_hvx_qsa_gated_out_f16g_v81(float *dst, const float *acc, const uint16_t *gate_f16,
+                                       float inv_l, uint32_t n_mult64);
 void     q4_hvx_softmax_f32_v81(const float *logits, float *probs_out, uint32_t n_mult32);
 void     q4_hvx_kv_amax8_f32_v81(const float *x512, const float *vc_or_null,
                                  float *out_vc_or_null, float *amax8);
@@ -1827,9 +2168,11 @@ void     q4_hvx_rmsnorm_neox_rope_256_f32_v81(float *dst_256, const float *src_2
 void     q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(float *dst_256, const float *src_256,
                                                  const float *w_256, const float *cos32_128b,
                                                  const float *sin32_128b, float eps);
-/* Wave-9 Pillar 2: Fused scaled-FP16 Q8_G64 HMX + anti-aliased hn_t32 + 8T pack! */
+/* Wave-9 Pillar 2: Fused scaled-FP16 Q8_G64/W4_G64 HMX + anti-aliased hn_t32 + 8T pack! */
 float    q4_hvx_t32_q8_g64_to_f16_scaled_v81(const int8_t *q_row_128b, const uint16_t *sr_row_ddr,
                                              uint16_t *dst_f16_128b, uint32_t k_tile_mult128);
+float    q4_hvx_t32_w4_g64_to_f16_scaled_v81(const uint8_t *q_row_128b, const uint16_t *sr_row_ddr,
+                                             uint16_t *dst_f16_128b, uint32_t k_tile_mult256);
 void     q4_hvx_scale_dot_g64_k2048_4rows_nb_v81(const int32_t *dots_4xng_128b,
                                                  const int32_t *xsum_ng_128b,
                                                  const uint16_t *sr0_4xng_128b,
@@ -1837,6 +2180,9 @@ void     q4_hvx_scale_dot_g64_k2048_4rows_nb_v81(const int32_t *dots_4xng_128b,
                                                  uint32_t bias_and_nb2k, float *out4);
 void     q4_hvx_hc_mix4_contig32_batch_f32_v81(float *dst_t0, const float *hn_contig_t0,
                                                const float *u_t0, uint32_t n_tok);
+void     q4_hvx_hc_mix4_strided_batch_f32_v81(float *dst_t0, const float *hn_t0,
+                                              const float *u_t0, uint32_t n_tok,
+                                              uint32_t hn_tok_stride_bytes);
 void     q4_hvx_memcpy_128b_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
 void     q4_hvx_memcpy_128b_nt_dst_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
 void     q4_hvx_memcpy_128b_nt_src_v81(void *dst_128b, const void *src_128b, uint32_t n_vecs);
@@ -1877,6 +2223,25 @@ void     q4_hmx_gemm_64x64_g64_u8s8_dual_nop_v81(const void *act_ng4k, const voi
 void     q4_hmx_epi_u8s8_quad_half_f32_v81(const uint8_t *out_hi_g0_q, const float *sc_w_g0_32,
                                            const float *const sx_4ptrs[4],
                                            float *const y_4ptrs[4], uint32_t ng_and_acc);
+/* Wave 3B (Q3): Direct-VTCM QSA FlashAttention kernels (D=256 oacc + G=64 fused sm4_packp). */
+typedef struct {
+    const void     *s_out;      /* +0:  VTCM s_out + ti * 32768 (4 groups x 8 KiB) */
+    void           *p_crot;     /* +4:  VTCM p_crot + ti * 8192 (4 or 8 KiB) */
+    const float    *sc_w0;      /* +8:  &sc_w_eff[kh][0][0] (4 groups x 64 f32) */
+    const float    *sx_q;       /* +12: &sx_q[gr0 * 4] (64 rows x 4 f32) */
+    float          *m_state;    /* +16: &m_state[gr0] */
+    float          *l_state;    /* +20: &l_state[gr0] */
+    float          *alpha;      /* +24: &alpha[gr0] */
+    float          *beta;       /* +28: &beta[gr0] */
+    const uint64_t *q_mask64;   /* +32: [8] 64-bit valid col mask per query token */
+    uint32_t        n_quads;    /* +36: total quads (8 if n_rows<=32, else 16) */
+    uint32_t        qv;         /* +40: valid rows (8, 16, ..., 64) */
+} q4_qsa_sm4_arg_t;
+void     q4_hvx_qsa_oacc_slice_v81(const void *o_out_half, float *o_dst_base,
+                                   const float *alpha_rows, const float *beta_rows,
+                                   uint32_t n_pairs, float sc_v);
+void     q4_hvx_qsa_sm4_packp_v81(const q4_qsa_sm4_arg_t *arg);
+void     q4_hvx_qsa_sm4_packp_k256_v81(const q4_qsa_sm4_arg_t *arg);
 /* Wave-12 (Arm 30a, Harmony V5-A): Native FITQ-t4 (Q3, 4.0 bpw) Dense + W8A16 Deep-HMX kernels. */
 void     q4_hvx_fitq_t4_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
                                             uint32_t n_kt_packed, int32_t *sum_w_512,
@@ -1902,7 +2267,124 @@ void     q4_hmx_epi_fitq_w8a16_tile_v81(const uint16_t *out_u16_2k, const float 
 void     q4_hmx_epi_fitq_w8a16_rowpair_v81(const uint16_t *out_rp_tr0, const float *sc_dc_band,
                                            const float *sx_pair, const float *dc_pair,
                                            float *dst_swz_2);
+/* Wave-v2.0 (C2/M2 + BS-S3): Full-K chained 64x64 W8A8 (U8xS8, 54.8 TOPS!) FITQ Deep-HMX. */
+void     q4_hmx_gemm_64x64_k_u8s8_dual_v81(const void *act_64xK_u8_vtcm,
+                                           const void *wgt_Kx64_s8_vtcm,
+                                           void *out_8k_vtcm,
+                                           const void *bias_1k_vtcm,
+                                           uint32_t k_dim);
+void     q4_hmx_gemm_64x64_k_u8s8_dual_nop_v81(const void *act_64xK_u8_vtcm,
+                                               const void *wgt_Kx64_s8_vtcm,
+                                               void *out_8k_vtcm,
+                                               const void *bias_1k_vtcm,
+                                               uint32_t k_dim);
+void     q4_hmx_fill_i8_bias_hilo_f32sc_v81(uint32_t *dst_512b, const int32_t *sum_w_32,
+                                            const uint32_t *l1_w_32, float *sc_eff_32,
+                                            const float *sc_f32_32);
+void     q4_hvx_sr_blk_ratios_q15_v81(const uint32_t *sr_h32_ng, uint32_t ng_acc_even,
+                                      uint32_t scale_mul_bits, float *sc_f32_32,
+                                      int16_t *r_q15_ng_x32, float *tmp_f32_ng_x32);
+void     q4_hvx_t32_rescale_s8_32x64_v81(int8_t *w_32x64_inout, const int16_t *r_q15_32,
+                                         uint32_t shift_left);
+void     q4_hvx_t32_q8_rescale_32x128_strided_v81(const int8_t *src_r0, uint32_t stride_bytes,
+                                                  const int16_t *r_q15_g0, const int16_t *r_q15_g1,
+                                                  int8_t *dst_g0_2k, int8_t *dst_g1_2k);
+void     q4_hmx_quant_act_u8_full_v81(const float *src_f32, uint32_t k_mult128,
+                                      uint8_t *dst_u8, float *sx_out,
+                                      int32_t *sum_a8_out, float *l2_a_f32_out);
+void     q4_hmx_pack_act_quad_u8_v81(const uint8_t *src_4xK, void *dst_q,
+                                     uint32_t k_dim_mult128);
+void     q4_hmx_build_fitq_bias_w8a8_v81(uint32_t *bias_512b, const int32_t *sum_w_32,
+                                         const uint32_t *l2_w_32, const uint32_t *srow_h32,
+                                         float *sc_dc_64, const float *params_2);
+void     q4_hmx_epi_fitq_w8a8_quad_v81(const uint8_t *out_q_tr0, const float *sc_dc_band,
+                                       const float *sx_quad, const float *dc_quad,
+                                       float *dst_swz_4);
 void     q4_hvx_deswizzle_512_f32_v81(const float *src_swz_512, float *dst_512);
+/* Wave 3C-1B: Lean U8 quantizer, 0-frame ng=1 epilogue, fused FP16-VTCM HC mix4, f32->f16, 256-expert top-k! */
+void     q4_hmx_quant_act_u8_nosum_v81(const float *src_f32, uint32_t k_mult128,
+                                       uint8_t *dst_u8, float *sx_out);
+void     q4_hmx_epi_u8s8_quad_half_ng1_f32_v81(const uint8_t *out_hi_q, const float *sc_w_32,
+                                               const float *sx_q4, float *y_t0,
+                                               uint32_t y_stride_b, uint32_t nt_and_acc);
+void     q4_hmx_hc_epi_mix4_quad32_f16hn_v81(const uint8_t *out_c0_q, const float *sc_w_c0,
+                                             const float *sx_q4, const uint16_t *hn_f16_q0,
+                                             float *dst_t0, uint32_t cfg);
+void     q4_hvx_f32_to_f16_v81(const float *src_f32, uint16_t *dst_f16, uint32_t n_mult64);
+void     q4_hvx_f16_to_f32_v81(const uint16_t *src_f16, float *dst_f32, uint32_t n_mult64);
+float    q4_hvx_f32_to_f16_clamp_maxabs_v81(const float *src_f32, uint16_t *dst_f16, uint32_t n_mult64);
+void     q4_hvx_topk_f32_256_v81(const float *logits_256, uint32_t k_sel,
+                                 uint16_t *idx_out, float *val_out);
+/* Wave 3D (W3D-1b/1c): Fused 1-stream hc_write+RMSNorm & direct-to-mixed_out quad2048 epilogue! */
+typedef struct {
+    float       *out_hn;      /* +0:  [d] 128B-aligned (8 KiB L1D-hot) */
+    float       *rt_c;        /* +4:  [d] 128B-aligned R stream c */
+    const float *bo1;         /* +8:  [d] 128B-aligned prev_bo */
+    const float *bo2;         /* +12: [d] 128B-aligned prev_bo2 (add2 variant) */
+    const float *wn_c;        /* +16: [d] 128B-aligned wn_eff stream c */
+    uint32_t     d;           /* +20: 2048 */
+    float        g_c;         /* +24: prev_hp[t, c] */
+    float        inv_d;       /* +28: 1.0f / d */
+    float        eps;         /* +32: eps */
+} q4_hc_w1_rms_arg_t;
+typedef struct {
+    const uint8_t  *out_up0;      /* +0:  v_out_up[0] + q*128 */
+    const uint8_t  *out_up1;      /* +4:  v_out_up[1] + q*128 */
+    const float    *sc_wup;       /* +8:  sc_wup (128 pairs x 64 f32) */
+    const float    *sx_q4;        /* +12: sx_up + r0 (4 floats) */
+    const uint16_t *hn_tok[4];    /* +16..+28: 4 valid 128B VTCM FP16 hn pointers */
+    float          *dst_tok[4];   /* +32..+44: 4 valid 8 KiB output pointers */
+} q4_hc_epi2048_arg_t;
+void     q4_hvx_hc_write1_rmsnorm_f32_v81(const q4_hc_w1_rms_arg_t *arg);
+void     q4_hvx_hc_write1_add2_rmsnorm_f32_v81(const q4_hc_w1_rms_arg_t *arg);
+void     q4_hmx_hc_epi_mix4_quad2048_f16hn_v81(const q4_hc_epi2048_arg_t *arg);
+/* Wave 3E (W3E-2): Fused 128-dim GDN phase4_5 RMSNorm + sigmoid(z) * o (FP32 & non-FTZ FP16 z). */
+void     q4_hvx_gdn_norm_sigmul_f32_128_v81(float *dst, const float *o128, const float *z128,
+                                            const float *nw_eff128, float eps);
+void     q4_hvx_gdn_norm_sigmul_f16z_128_v81(float *dst, const float *o128, const uint16_t *z128_f16,
+                                             const float *nw_eff128, float eps);
+
+/* Wave 3C-1B (R3): Zero-ULP exact 256-expert HVX Top-K + k_sel-only expf renormalization
+ * (partition function Z cancels identically whenever any logit is finite!). */
+static inline void q4_moe_router_topk_from_logits_256_hvx(const float *logits,
+                                                          uint32_t top_k, uint32_t k_train,
+                                                          uint32_t k_sel, int use_eq4_cal,
+                                                          float r_scale,
+                                                          uint16_t *idx_dst, float *w_dst) {
+    uint16_t top_i[Q4_MOE_MAX_TOP_K];
+    float    top_v[Q4_MOE_MAX_TOP_K];
+    q4_hvx_topk_f32_256_v81(logits, k_sel, top_i, top_v);
+    if (top_v[0] <= -1.0e38f) {
+        /* Degenerate all-NaN / all-Inf row: identical fallback to uniform 1/256 probs. */
+        const float w_uni = use_eq4_cal
+            ? (r_scale / (float)k_train)
+            : (r_scale / (float)top_k);
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            idx_dst[k] = (uint16_t)k;
+            w_dst[k]   = w_uni;
+        }
+        return;
+    }
+    const float vmax = top_v[0];
+    float p_top[Q4_MOE_MAX_TOP_K];
+    for (uint32_t k = 0u; k < k_sel; ++k) {
+        const float d = top_v[k] - vmax;
+        p_top[k] = (d < -88.0f) ? 0.0f : expf(d);
+    }
+    float wsum = 0.0f;
+    if (use_eq4_cal) {
+        for (uint32_t k = 0u; k < k_train; ++k) wsum += p_top[k];
+        if (wsum < 1.0e-8f) wsum = 1.0e-8f;
+    } else {
+        for (uint32_t k = 0u; k < top_k; ++k) wsum += p_top[k];
+        if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+    }
+    const float inv_w = r_scale / wsum;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        idx_dst[k] = top_i[k];
+        w_dst[k]   = p_top[k] * inv_w;
+    }
+}
 #else
 /* Host-ref verification hook exercising the exact 8T/6T/1T BS-S2 HMX FlashAttention pipeline. */
 int      q4_qsa_bs_s2_host_verify(q4_engine_ctx_t *ctx, uint32_t slot,
@@ -1913,6 +2395,20 @@ int      q4_qsa_bs_s2_host_verify(q4_engine_ctx_t *ctx, uint32_t slot,
                                   const uint8_t  *sparse_cell_qmask,
                                   uint32_t n_sparse_cells,
                                   float *gated_all_out);
+/* Wave 3B (Q1-Q3): 4 MiB VTCM TLB page-safe layout verifier & prepacked KV HMX verifier. */
+int      q4_qsa_hmx_plan_vtcm_verify(uintptr_t base_va, size_t budget_bytes, uint32_t n_tiles_tot);
+int      q4_qsa_hmx_plan_vtcm_verify_ex(uintptr_t base_va, size_t budget_bytes,
+                                        uint32_t n_tiles_tot, int use_k256);
+int      q4_qsa_bs_s2_host_verify_prepacked(q4_engine_ctx_t *ctx, uint32_t slot,
+                                            const float *q_heads, const float *q_full,
+                                            const float *v_center, uint32_t pos_start,
+                                            uint32_t s_tok, float scale,
+                                            float *gated_all_out);
+int      q4_qsa_bs_s2_host_verify_k256(q4_engine_ctx_t *ctx, uint32_t slot,
+                                       const float *q_heads, const float *q_full,
+                                       const float *v_center, uint32_t pos_start,
+                                       uint32_t s_tok, float scale,
+                                       float *gated_all_out);
 #endif /* __hexagon__ */
 
 /* SM8850 4 MiB VTCM TLB page-safe layout planner for FITQ W8A16 Deep-HMX
@@ -1929,6 +2425,17 @@ typedef struct {
     int    valid;       /* 1 if all HMX buffers fit with 0 4 MiB page crossings */
 } q4_fitq_hmx_vtcm_layout_t;
 
+int      q4_fitq_hmx_plan_vtcm_ex(q4_fitq_hmx_vtcm_layout_t *L,
+                                  uintptr_t base_va, size_t budget_bytes,
+                                  uint32_t k_cols, uint32_t n_act_slots,
+                                  uint32_t act_slot_bytes, uint32_t out_slot_bytes,
+                                  uint32_t bias_band_bytes,
+                                  uint32_t raw_band_bytes, int want_udma);
+int      q4_fitq_hmx_plan_vtcm_1024(q4_fitq_hmx_vtcm_layout_t *L,
+                                    uintptr_t base_va, size_t budget_bytes,
+                                    uint32_t k_cols, uint32_t act_slot_bytes,
+                                    uint32_t out_slot_bytes, uint32_t bias_band_bytes,
+                                    uint32_t raw_band_bytes, int want_udma);
 int      q4_fitq_hmx_plan_vtcm(q4_fitq_hmx_vtcm_layout_t *L,
                                uintptr_t base_va, size_t budget_bytes,
                                uint32_t k_cols, uint32_t n_act_slots,

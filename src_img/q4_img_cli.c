@@ -45,6 +45,9 @@ static void print_usage(const char *prog) {
             "  --height <H>              Output height (default 512, 64..2048)\n"
             "  --steps <N>               Denoising steps (0 = container default)\n"
             "  --seed <S>                64-bit RNG seed (default 42)\n"
+            "  --dit-cache-mb <N>        DiT mmap RAM cache MiB (0=auto lmkd-safe, -1=off, >0=cap)\n"
+            "  --fbcache <F>             First-Block Cache rel_L1 thresh (default 0.08, 0=off)\n"
+            "  --no-gpu-vae              Disable Adreno OpenCL WanVAE offload (use Hexagon/CPU)\n"
             "  --dsp-lib-dir <dir>       Directory containing libq4_img_skel*.so\n"
             "  --allow-byom              Allow non-commercial BYOM .q4img containers\n"
             "  --no-verify               Skip full payload_sha256 check\n"
@@ -147,6 +150,13 @@ int main(int argc, char **argv) {
             greq.steps = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             greq.seed = (int64_t)strtoll(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--dit-cache-mb") == 0 && i + 1 < argc) {
+            greq.dit_cache_mb = (int32_t)strtol(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--fbcache") == 0 && i + 1 < argc) {
+            float ft = strtof(argv[++i], NULL);
+            greq.fbcache_thresh = (ft <= 0.0f) ? -1.0f : ft;
+        } else if (strcmp(argv[i], "--no-gpu-vae") == 0) {
+            greq.disable_gpu_vae = true;
         } else if (strcmp(argv[i], "--allow-byom") == 0) {
             ocfg.allow_byom = true;
         } else if (strcmp(argv[i], "--no-verify") == 0) {
@@ -180,12 +190,16 @@ int main(int argc, char **argv) {
             q4_img_file_close(vf);
             return 1;
         }
-        const uint32_t h_lat = greq.height / 8u;
-        const uint32_t w_lat = greq.width  / 8u;
-        const size_t expected = (size_t)16u * h_lat * w_lat * sizeof(float);
+        const bool is_flux2_vae = q4_img_flux2_vae_file_valid(vf);
+        const uint32_t out_ch   = is_flux2_vae ? 3u : 4u;
+        const uint32_t in_ch    = is_flux2_vae ? (vae_no_scale ? 32u : 128u) : 16u;
+        const uint32_t lat_div  = (is_flux2_vae && !vae_no_scale) ? 16u : 8u;
+        const uint32_t h_lat    = greq.height / lat_div;
+        const uint32_t w_lat    = greq.width  / lat_div;
+        const size_t expected   = (size_t)in_ch * h_lat * w_lat * sizeof(float);
         if (lat_sz != expected) {
-            fprintf(stderr, "[q4-img] latent size %zu != expected %zu (16x%ux%u f32)\n",
-                    lat_sz, expected, h_lat, w_lat);
+            fprintf(stderr, "[q4-img] latent size %zu != expected %zu (%ux%ux%u f32)\n",
+                    lat_sz, expected, in_ch, h_lat, w_lat);
             free(lat_raw); q4_img_file_close(vf);
             return 2;
         }
@@ -194,40 +208,68 @@ int main(int argc, char **argv) {
         snprintf(caps.backend_name, sizeof(caps.backend_name), "cpu-ref");
         q4_img_fastrpc_t *rpc = ocfg.force_cpu_ref ? NULL : q4_img_fastrpc_open(ocfg.dsp_lib_dir, &caps);
         const size_t sp_out = (size_t)greq.height * (size_t)greq.width;
-        float *rgba = (float *)malloc(4u * sp_out * sizeof(float));
-        if (!rgba) {
+        float *out_img = (float *)malloc((size_t)out_ch * sp_out * sizeof(float));
+        if (!out_img) {
             free(lat_raw); q4_img_fastrpc_close(rpc); q4_img_file_close(vf);
             return 1;
         }
+        q4_img_vae_timing_t vtm = {0};
+        bool vae_gpu = false;
         const uint64_t t0 = q4_img_now_ns();
-        rc = q4_img_wan_vae_decode_rgba_f32(vf, rpc, (const float *)lat_raw,
-                                            h_lat, w_lat, !vae_no_scale, true, rgba);
+        rc = Q4_IMG_ERR_DSP;
+        if (is_flux2_vae) {
+            if (!greq.disable_gpu_vae && !ocfg.force_cpu_ref) {
+                rc = q4_img_flux2_vae_decode_ocl_f32(vf, (const float *)lat_raw,
+                                                     h_lat, w_lat, !vae_no_scale, true, out_img, &vtm);
+                if (rc == Q4_IMG_OK) vae_gpu = true;
+            }
+            if (rc != Q4_IMG_OK) {
+                rc = q4_img_flux2_vae_decode_rgb_f32_ex(vf, rpc, (const float *)lat_raw,
+                                                        h_lat, w_lat, !vae_no_scale, true, out_img, &vtm);
+            }
+        } else {
+            if (!greq.disable_gpu_vae && !ocfg.force_cpu_ref) {
+                rc = q4_img_wan_vae_decode_ocl_f32(vf, (const float *)lat_raw,
+                                                   h_lat, w_lat, !vae_no_scale, true, out_img, &vtm);
+                if (rc == Q4_IMG_OK) vae_gpu = true;
+            }
+            if (rc != Q4_IMG_OK) {
+                rc = q4_img_wan_vae_decode_rgba_f32_ex(vf, rpc, (const float *)lat_raw,
+                                                       h_lat, w_lat, !vae_no_scale, true, out_img, &vtm);
+            }
+        }
         const double ms = (double)(q4_img_now_ns() - t0) * 1e-6;
         free(lat_raw);
         if (rc == Q4_IMG_OK) {
-            rc = write_raw_file(vae_only_out, rgba, 4u * sp_out * sizeof(float));
+            rc = write_raw_file(vae_only_out, out_img, (size_t)out_ch * sp_out * sizeof(float));
         }
         if (rc == Q4_IMG_OK && greq.out_png_path && greq.out_png_path[0]) {
             uint8_t *rgb = (uint8_t *)malloc(sp_out * 3u);
             if (rgb) {
                 for (size_t p = 0u; p < sp_out; p++) {
-                    rgb[p * 3u + 0u] = cli_f32_to_u8(rgba[0u * sp_out + p]);
-                    rgb[p * 3u + 1u] = cli_f32_to_u8(rgba[1u * sp_out + p]);
-                    rgb[p * 3u + 2u] = cli_f32_to_u8(rgba[2u * sp_out + p]);
+                    rgb[p * 3u + 0u] = cli_f32_to_u8(out_img[0u * sp_out + p]);
+                    rgb[p * 3u + 1u] = cli_f32_to_u8(out_img[1u * sp_out + p]);
+                    rgb[p * 3u + 2u] = cli_f32_to_u8(out_img[2u * sp_out + p]);
                 }
-                rc = q4_img_write_png_rgb(greq.out_png_path, rgb, greq.width, greq.height, "WanVAE-P3");
+                rc = q4_img_write_png_rgb(greq.out_png_path, rgb, greq.width, greq.height,
+                                          is_flux2_vae ? "Flux2VAE-P3" : "WanVAE-P3");
                 free(rgb);
             }
         }
-        free(rgba);
+        free(out_img);
         q4_img_fastrpc_close(rpc);
         q4_img_file_close(vf);
         if (rc != Q4_IMG_OK) {
-            fprintf(stderr, "[q4-img] standalone WanVAE decode failed (rc=%d)\n", rc);
+            fprintf(stderr, "[q4-img] standalone %s decode failed (rc=%d)\n",
+                    is_flux2_vae ? "Flux2VAE" : "WanVAE", rc);
             return 1;
         }
-        printf("{\"ok\":true,\"mode\":\"vae-only\",\"backend\":\"%s\",\"width\":%u,\"height\":%u,\"ms\":%.2f,\"out\":\"%s\"}\n",
-               caps.backend_name, greq.width, greq.height, ms, vae_only_out);
+        printf("{\"ok\":true,\"mode\":\"vae-only\",\"backend\":\"%s\",\"vae_gpu\":%s,\"width\":%u,\"height\":%u,"
+               "\"ms\":%.2f,\"im2col_ms\":%.2f,\"gemm_ms\":%.2f,\"other_ms\":%.2f,\"out\":\"%s\"}\n",
+               vae_gpu ? "opencl-gpu" : caps.backend_name,
+               vae_gpu ? "true" : "false",
+               greq.width, greq.height, ms,
+               vtm.im2col_ms, vtm.gemm_ms, vtm.other_ms, vae_only_out);
         return 0;
     }
 
@@ -282,6 +324,8 @@ int main(int argc, char **argv) {
                                                        (const float *)pos_raw,
                                                        (const uint8_t *)mask_raw, &pcycles);
         }
+        q4_img_dit_timing_t dtm = {0};
+        if (rc == Q4_IMG_OK) q4_img_ming_dit_get_timing(mdit, &dtm);
         const double ms = (double)(q4_img_now_ns() - t0) * 1e-6;
         if (rc == Q4_IMG_OK) rc = write_raw_file(po, x_raw, x_sz);
         q4_img_ming_dit_destroy(mdit);
@@ -292,8 +336,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[q4-img] single-block %d failed (rc=%d)\n", dit_single_blk, rc);
             return 1;
         }
-        printf("{\"ok\":true,\"mode\":\"dit-single-block\",\"block\":%d,\"n_tok\":%u,\"backend\":\"%s\",\"ms\":%.2f,\"pcycles\":%llu,\"out\":\"%s\"}\n",
-               dit_single_blk, n_tok, caps.backend_name, ms, (unsigned long long)pcycles, po);
+        printf("{\"ok\":true,\"mode\":\"dit-single-block\",\"block\":%d,\"n_tok\":%u,\"backend\":\"%s\","
+               "\"ms\":%.2f,\"io_ms\":%.2f,\"dsp_ms\":%.2f,\"glue_ms\":%.2f,\"pcycles\":%llu,\"out\":\"%s\"}\n",
+               dit_single_blk, n_tok, caps.backend_name, ms, dtm.io_ms, dtm.dsp_ms, dtm.glue_ms,
+               (unsigned long long)pcycles, po);
         return 0;
     }
 
@@ -324,14 +370,19 @@ int main(int argc, char **argv) {
     }
 
     printf("{\"ok\":true,\"backend\":\"%s\",\"steps\":%u,\"previews\":%u,"
-           "\"stage1_te_ms\":%.2f,\"stage2_dit_ms\":%.2f,\"stage3_vae_ms\":%.2f,"
+           "\"stage1_te_ms\":%.2f,\"te_io_ms\":%.2f,\"te_compute_ms\":%.2f,"
+           "\"stage2_dit_ms\":%.2f,\"dit_io_ms\":%.2f,\"dit_dsp_ms\":%.2f,\"dit_glue_ms\":%.2f,"
+           "\"dit_cached_blocks\":%u,\"fbcache_hits\":%u,"
+           "\"stage3_vae_ms\":%.2f,\"vae_gpu\":%s,\"vae_im2col_ms\":%.2f,\"vae_gemm_ms\":%.2f,\"vae_other_ms\":%.2f,"
            "\"total_ms\":%.2f,\"stream_bytes\":%llu,\"peak_staging_mb\":%.2f,\"out\":\"%s\"}\n",
            caps.backend_name,
            st.steps_completed,
            st.preview_frames_emitted,
-           st.stage1_te_ms,
-           st.stage2_dit_ms,
-           st.stage3_vae_ms,
+           st.stage1_te_ms, st.te_io_ms, st.te_compute_ms,
+           st.stage2_dit_ms, st.dit_io_ms, st.dit_dsp_ms, st.dit_glue_ms,
+           st.dit_cached_blocks, st.fbcache_hits,
+           st.stage3_vae_ms, st.vae_used_gpu ? "true" : "false",
+           st.vae_im2col_ms, st.vae_gemm_ms, st.vae_other_ms,
            st.total_ms,
            (unsigned long long)st.stream.bytes_read,
            (double)st.stream.peak_staging_bytes / (1024.0 * 1024.0),

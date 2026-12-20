@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -179,6 +180,24 @@ uint64_t q4_img_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+uint64_t q4_img_mem_available_bytes(void) {
+    FILE *fp = fopen("/proc/meminfo", "rb");
+    if (!fp) return 0ULL;
+    char line[256];
+    uint64_t avail_kb = 0ULL;
+    while (fgets(line, (int)sizeof(line), fp)) {
+        if (strncmp(line, "MemAvailable:", 13) == 0) {
+            unsigned long long kb = 0ULL;
+            if (sscanf(line + 13, "%llu", &kb) == 1) {
+                avail_kb = (uint64_t)kb;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return avail_kb * 1024ULL;
+}
+
 /* =========================================================================
  * Q4IM Commercial License Guard & Binary Loader
  * ========================================================================= */
@@ -225,6 +244,44 @@ int q4_img_file_read_exact(const q4_img_file_t *f,
     return pread_all(f->fd, offset, dst, bytes);
 }
 
+/* Reusable 4 MiB 4096B-aligned anonymous bounce buffer for Android 16 VM_PFNMAP
+ * DMA-BUF destinations (fixes NG-ODIR-DMABUF #91 EFAULT without page-cache bloat!). */
+#define Q4_IMG_OD_BOUNCE_BYTES (4u * 1024u * 1024u)
+static pthread_mutex_t g_od_bounce_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t        *g_od_bounce_buf = NULL;
+
+static uint8_t *od_acquire_bounce(bool *out_owned, size_t *out_cap) {
+    *out_owned = false;
+    *out_cap   = 0u;
+    if (pthread_mutex_trylock(&g_od_bounce_mu) == 0) {
+        if (!g_od_bounce_buf) {
+            void *mem = NULL;
+            if (posix_memalign(&mem, 4096u, Q4_IMG_OD_BOUNCE_BYTES) == 0 && mem) {
+                g_od_bounce_buf = (uint8_t *)mem;
+            }
+        }
+        if (g_od_bounce_buf) {
+            *out_cap = Q4_IMG_OD_BOUNCE_BYTES;
+            return g_od_bounce_buf;
+        }
+        pthread_mutex_unlock(&g_od_bounce_mu);
+    }
+    void *tmp = NULL;
+    const size_t fallback_sz = 2u * 1024u * 1024u;
+    if (posix_memalign(&tmp, 4096u, fallback_sz) == 0 && tmp) {
+        *out_owned = true;
+        *out_cap   = fallback_sz;
+        return (uint8_t *)tmp;
+    }
+    return NULL;
+}
+
+static void od_release_bounce(uint8_t *buf, bool owned) {
+    if (!buf) return;
+    if (owned) free(buf);
+    else       pthread_mutex_unlock(&g_od_bounce_mu);
+}
+
 int q4_img_file_read_direct(const q4_img_file_t *f,
                             uint64_t offset,
                             void *dst,
@@ -239,19 +296,51 @@ int q4_img_file_read_direct(const q4_img_file_t *f,
     size_t done = 0u;
     const size_t full_aligned = bytes & ~((size_t)4095u);
     if (f->odirect_ok && f->odirect_fd >= 0 && full_aligned > 0u &&
-        (offset & 4095ULL) == 0ULL && (((uintptr_t)dst & 4095u) == 0u)) {
-        while (done < full_aligned) {
-            size_t step = full_aligned - done;
-            if (step > Q4_IMG_STREAM_CHUNK_BYTES) step = Q4_IMG_STREAM_CHUNK_BYTES;
-            step &= ~((size_t)4095u);
-            if (step == 0u) break;
-            ssize_t r = pread(f->odirect_fd, p + done, step, (off_t)(offset + (uint64_t)done));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                break; /* transparent fallback to buffered fd */
+        (offset & 4095ULL) == 0ULL) {
+        bool use_bounce = ((((uintptr_t)dst) & 4095u) != 0u);
+        if (!use_bounce) {
+            while (done < full_aligned) {
+                size_t step = full_aligned - done;
+                if (step > Q4_IMG_STREAM_CHUNK_BYTES) step = Q4_IMG_STREAM_CHUNK_BYTES;
+                step &= ~((size_t)4095u);
+                if (step == 0u) break;
+                ssize_t r = pread(f->odirect_fd, p + done, step, (off_t)(offset + (uint64_t)done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EFAULT) {
+                        /* Android 16 VM_PFNMAP rpcmem DMA-BUF: switch to 4 MiB O_DIRECT bounce! */
+                        use_bounce = true;
+                        break;
+                    }
+                    break; /* transparent fallback to buffered fd (e.g. tmpfs EINVAL) */
+                }
+                if (r == 0) break;
+                done += (size_t)r;
+                if ((done & 4095u) != 0u) break;
             }
-            if (r == 0) break;
-            done += (size_t)r;
+        }
+        if (use_bounce && done < full_aligned && (done & 4095u) == 0u) {
+            bool owned = false;
+            size_t bcap = 0u;
+            uint8_t *bounce = od_acquire_bounce(&owned, &bcap);
+            if (bounce && bcap >= 4096u) {
+                while (done < full_aligned) {
+                    size_t step = full_aligned - done;
+                    if (step > bcap) step = bcap;
+                    step &= ~((size_t)4095u);
+                    if (step == 0u) break;
+                    ssize_t r = pread(f->odirect_fd, bounce, step, (off_t)(offset + (uint64_t)done));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (r == 0) break;
+                    memcpy(p + done, bounce, (size_t)r);
+                    done += (size_t)r;
+                    if ((done & 4095u) != 0u) break;
+                }
+                od_release_bounce(bounce, owned);
+            }
         }
     }
     if (done < bytes) {

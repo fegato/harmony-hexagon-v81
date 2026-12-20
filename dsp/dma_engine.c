@@ -92,12 +92,42 @@ static inline void q4_fill_desc0_flush(q4_udma_desc0_t *desc, void *dst, const v
                                QURT_MEM_CACHE_FLUSH_INVALIDATE, QURT_MEM_DCACHE);
 }
 
+static inline void q4_fill_desc1_2d_flush(q4_udma_desc1_t *desc, void *dst_vtcm,
+                                          const void *src_ddr, uint32_t row_size,
+                                          uint32_t nrows, uint32_t src_stride,
+                                          uint32_t dst_stride, int bypass_l2) {
+    memset(desc, 0, sizeof(*desc));
+    desc->next           = 0u;
+    desc->length         = 0u;
+    desc->desctype       = 1u; /* TYPE1 2D */
+    desc->dstcomp        = 0u;
+    desc->srccomp        = 0u;
+    desc->dstbypass      = 0u; /* dst is VTCM */
+    desc->srcbypass      = bypass_l2 ? 1u : 0u;
+    desc->order          = 1u;
+    desc->dstate         = 0u;
+    desc->src            = (uint32_t)(uintptr_t)src_ddr;
+    desc->dst            = (uint32_t)(uintptr_t)dst_vtcm;
+    desc->allocation     = 0u;
+    desc->padding        = 0u;
+    desc->roiwidth       = row_size & 0xFFFFu;
+    desc->roiheight      = nrows & 0xFFFFu;
+    desc->srcstride      = src_stride & 0xFFFFu;
+    desc->dststride      = dst_stride & 0xFFFFu;
+    desc->srcwidthoffset = 0u;
+    desc->dstwidthoffset = 0u;
+    (void)qurt_mem_cache_clean((qurt_addr_t)(uintptr_t)desc, (qurt_size_t)64u,
+                               QURT_MEM_CACHE_FLUSH_INVALIDATE, QURT_MEM_DCACHE);
+}
+
 #if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
-static inline void q4_fill_desc2d_va40_flush(q4_udma_desc2d_v81_t *desc, void *dst_vtcm,
-                                             uint64_t src_va64, uint32_t bytes, int bypass_l2) {
+static inline void q4_fill_desc2d_va40_2d_flush(q4_udma_desc2d_v81_t *desc, void *dst_vtcm,
+                                                uint64_t src_va64, uint32_t row_size,
+                                                uint32_t nrows, uint32_t src_stride,
+                                                uint32_t dst_stride, int bypass_l2) {
     memset(desc, 0, sizeof(*desc));
     desc->next       = 0u;
-    desc->dst_stride = bytes;
+    desc->dst_stride = dst_stride & 0x00FFFFFFu;
     desc->desc_size  = 1u; /* 2D 32-byte descriptor */
     desc->dst_comp   = 0u;
     desc->src_comp   = 0u;
@@ -113,14 +143,19 @@ static inline void q4_fill_desc2d_va40_flush(q4_udma_desc2d_v81_t *desc, void *d
     desc->allocation = 0u;
     desc->reserved0  = 0u;
     desc->transform  = 0u;
-    desc->row_size   = bytes;
-    desc->nrows_lo   = 1u; /* 1D contiguous transfer via 2D nrows=1 */
-    desc->nrows_hi   = 0u;
-    desc->src_stride = bytes;
+    desc->row_size   = row_size & 0x00FFFFFFu;
+    desc->nrows_lo   = nrows & 0xFFu;
+    desc->nrows_hi   = (nrows >> 8) & 0xFFu;
+    desc->src_stride = src_stride & 0x00FFFFFFu;
     desc->offset     = 0u;
     desc->reserved1  = 0u;
     (void)qurt_mem_cache_clean((qurt_addr_t)(uintptr_t)desc, (qurt_size_t)64u,
                                QURT_MEM_CACHE_FLUSH_INVALIDATE, QURT_MEM_DCACHE);
+}
+
+static inline void q4_fill_desc2d_va40_flush(q4_udma_desc2d_v81_t *desc, void *dst_vtcm,
+                                             uint64_t src_va64, uint32_t bytes, int bypass_l2) {
+    q4_fill_desc2d_va40_2d_flush(desc, dst_vtcm, src_va64, bytes, 1u, bytes, bytes, bypass_l2);
 }
 
 static inline void q4_fill_desc2d_store_va40_flush(q4_udma_desc2d_v81_t *desc, uint64_t dst_va64,
@@ -259,6 +294,93 @@ int q4_dma_store_async_1d_va64(q4_dma_ctx_t *d, uint32_t slot, uint64_t dst_va64
     Q6_dmstart_A(desc);
     return Q4_OK;
 #endif
+}
+
+int q4_dma_copy_async_2d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
+                              uint64_t src_va64, uint32_t row_size, uint32_t nrows,
+                              uint32_t src_stride, uint32_t dst_stride, int bypass_l2) {
+    if (!d || !dst_vtcm || src_va64 == 0ULL || row_size == 0u || nrows == 0u ||
+        nrows > 65535u || src_stride < row_size || dst_stride < row_size) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const int is_ext40 = q4_va_is_ext40(src_va64);
+    const int fits_t1  = (!is_ext40 && row_size <= 65535u &&
+                          src_stride <= 65535u && dst_stride <= 65535u) ? 1 : 0;
+
+    if (d->backend == Q4_DMA_BACKEND_UDMA && slot < d->max_descs) {
+        if (fits_t1) {
+            q4_udma_desc1_t *desc = (q4_udma_desc1_t *)q4_dma_slot_ptr(d, slot);
+            q4_fill_desc1_2d_flush(desc, dst_vtcm, (const void *)(uintptr_t)src_va64,
+                                   row_size, nrows, src_stride, dst_stride, bypass_l2);
+            q4_dma_release_line(desc);
+            Q6_dmstart_A(desc);
+            return Q4_OK;
+        }
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
+        if ((src_va64 >> 40) == 0ULL && row_size <= Q4_UDMA_VA40_MAX_BYTES &&
+            src_stride <= Q4_UDMA_VA40_MAX_BYTES && dst_stride <= Q4_UDMA_VA40_MAX_BYTES) {
+            q4_udma_desc2d_v81_t *desc = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, slot);
+            q4_fill_desc2d_va40_2d_flush(desc, dst_vtcm, src_va64, row_size, nrows,
+                                         src_stride, dst_stride, bypass_l2);
+            q4_dma_release_line(desc);
+            Q6_dmstart_A(desc);
+            return Q4_OK;
+        }
+#endif
+    }
+
+    if (is_ext40) return Q4_ERR_DMA_FAULT;
+    const uint8_t *sp = (const uint8_t *)(uintptr_t)src_va64;
+    uint8_t       *dp = (uint8_t *)dst_vtcm;
+    for (uint32_t r = 0u; r < nrows; ++r) {
+        memcpy(dp + (size_t)r * dst_stride, sp + (size_t)r * src_stride, row_size);
+    }
+    return Q4_OK;
+}
+
+int q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
+                        void *dst_vtcm, uint64_t src_va64, uint32_t row_size,
+                        uint32_t nrows, uint32_t src_stride, uint32_t dst_stride,
+                        int bypass_l2) {
+    if (!d || !dst_vtcm || src_va64 == 0ULL || row_size == 0u || nrows == 0u ||
+        nrows > 65535u || src_stride < row_size || dst_stride < row_size) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const int is_ext40 = q4_va_is_ext40(src_va64);
+    const int fits_t1  = (!is_ext40 && row_size <= 65535u &&
+                          src_stride <= 65535u && dst_stride <= 65535u) ? 1 : 0;
+
+    if (d->backend == Q4_DMA_BACKEND_UDMA &&
+        prev_slot < d->max_descs && next_slot < d->max_descs) {
+        void *prev = q4_dma_slot_ptr(d, prev_slot);
+        if (fits_t1) {
+            q4_udma_desc1_t *next = (q4_udma_desc1_t *)q4_dma_slot_ptr(d, next_slot);
+            q4_fill_desc1_2d_flush(next, dst_vtcm, (const void *)(uintptr_t)src_va64,
+                                   row_size, nrows, src_stride, dst_stride, bypass_l2);
+            q4_dma_release_line(next);
+            Q6_dmlink_AA(prev, next);
+            return Q4_OK;
+        }
+#if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
+        if ((src_va64 >> 40) == 0ULL && row_size <= Q4_UDMA_VA40_MAX_BYTES &&
+            src_stride <= Q4_UDMA_VA40_MAX_BYTES && dst_stride <= Q4_UDMA_VA40_MAX_BYTES) {
+            q4_udma_desc2d_v81_t *next = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, next_slot);
+            q4_fill_desc2d_va40_2d_flush(next, dst_vtcm, src_va64, row_size, nrows,
+                                         src_stride, dst_stride, bypass_l2);
+            q4_dma_release_line(next);
+            Q6_dmlink_AA(prev, next);
+            return Q4_OK;
+        }
+#endif
+    }
+
+    if (is_ext40) return Q4_ERR_DMA_FAULT;
+    const uint8_t *sp = (const uint8_t *)(uintptr_t)src_va64;
+    uint8_t       *dp = (uint8_t *)dst_vtcm;
+    for (uint32_t r = 0u; r < nrows; ++r) {
+        memcpy(dp + (size_t)r * dst_stride, sp + (size_t)r * src_stride, row_size);
+    }
+    return Q4_OK;
 }
 
 uint32_t q4_dma_poll(const q4_dma_ctx_t *d) {

@@ -366,14 +366,21 @@ int32_t q4_sample_token(const float *logits, size_t vocab,
     if (kept > 1 && rng) {
         float r = q4_rng_next_f32(rng);
         double cum = 0.0;
-        picked = cands[kept - 1].id;
+        int32_t last_nz = cands[0].id;
+        picked = cands[0].id;
+        bool matched = false;
         for (size_t i = 0; i < kept; i++) {
-            cum += (double)cands[i].val;
-            if ((double)r < cum) {
-                picked = cands[i].id;
-                break;
+            if (cands[i].val > 0.0f) {
+                last_nz = cands[i].id;
+                cum += (double)cands[i].val;
+                if ((double)r < cum) {
+                    picked = cands[i].id;
+                    matched = true;
+                    break;
+                }
             }
         }
+        if (!matched) picked = last_nz;
     }
     if (cands != stack_buf) free(cands);
     return picked;
@@ -410,14 +417,14 @@ bool q4_spec_reject_sample(const float *p_target_probs,
     float p = p_target_probs[draft_tok];
     float q = q_draft_probs ? q_draft_probs[draft_tok] : 1.0f;
 
-    /* Accept with probability min(1, p / q) */
+    /* Accept with exact probability min(1, p / q) (FP64 u*q < p is exact for 24-bit floats) */
     if (p > 0.0f && (q <= 0.0f || p >= q)) {
         *out_tok = draft_tok;
         return true;
     }
     if (p > 0.0f && q > 0.0f && rng) {
         float u = q4_rng_next_f32(rng);
-        if (u < (p / q)) {
+        if ((double)u * (double)q < (double)p) {
             *out_tok = draft_tok;
             return true;
         }

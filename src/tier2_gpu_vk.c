@@ -33,6 +33,7 @@
 
 #include <dlfcn.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -58,11 +59,18 @@
 #define QVK_FITQ_EXP_CACHE_SZ 16384u
 #define QVK_IO_META_BYTES     (1024u * 1024u) /* 1 MiB persistent mapped metadata arena (K=128 + top_k=16 safe) */
 #define QVK_PROF_QUERY_SLOTS  32u            /* 14 logical timestamp pairs = 28 <= 32 */
-#define QVK_PB_PROF_SLOTS     16u            /* Pass B: 6 stage pairs + 2 Half-1 pairs = 16 */
-#define QVK_PB_CAP_STRIPS     16u            /* Pass B CoopMat: 16 strips <= 64 tok each (1,024 pairs/sub-batch!) */
-#define QVK_PB_CAP_XSLOTS     24u            /* Pass B CoopMat (#944): 24 X slots (6.00 MiB X^T + 2.00 MiB C_gu^T = 8.00 MiB) */
-#define QVK_PB_CAP_HALF_PAIRS 512u           /* Pass B CoopMat: 512 pairs per half-reduce y_pair (4.00 MiB) */
-#define QVK_PB_CAP_PAIRS      1024u          /* Pass B CoopMat: up to 1,024 pairs/sub-batch across 2 reduce halves */
+#define QVK_PB_PROF_SLOTS     18u            /* Pass B: 6 sb0 pairs + 2 Half-1 pairs + 2 full-layer HW total [16..17] */
+#define QVK_PB_CAP_STRIPS     16u            /* Legacy v1 Pass B CoopMat fixed layout cap */
+#define QVK_PB_CAP_XSLOTS     24u            /* Legacy v1 Pass B CoopMat fixed layout cap */
+#define QVK_PB_CAP_HALF_PAIRS 512u           /* Max pairs per Stage-4 reduce chunk (4.00 MiB y_pair) */
+#define QVK_PB_CAP_PAIRS      1024u          /* Legacy v1 Pass B CoopMat pair cap */
+#define QVK_PB_V2_MAX_STRIPS  64u            /* #1247 Pass B v2 dynamic packed sub-batch strip cap */
+#define QVK_PB_V2_MAX_XSLOTS  64u            /* #1247 Pass B v2 dynamic packed sub-batch xslot cap */
+#define QVK_PB_V2_MAX_RCHUNKS 8u             /* #1247 Pass B v2 Stage-4 multi-chunk reduce cap */
+#define QVK_PB_V2_MAX_SB_PAIRS 2048u         /* #1247 Pass B v2 max pairs per sub-batch */
+#define QVK_PB_V2_MAX_SORT_EX 512u           /* #1247 stack sort buffer (> Q4_NUM_EXPERTS=256) */
+#define QVK_PB_V2_HPM_13_75M  (13u * 1024u * 1024u + 768u * 1024u) /* 13.75 MiB (Adreno 840v2 18 MiB HPM) */
+#define QVK_PB_V2_HPM_12_00M  (12u * 1024u * 1024u)                /* 12.00 MiB fallback tier */
 #define QVK_PB_STRIP_MAX_M    64u            /* Max tokens per Pass B CoopMat strip (M64_4W) */
 #define QVK_PB_META_BYTES     (2u * 1024u * 1024u) /* 2 MiB lazy type[6] UMA meta arena (0 B when --gpu-pass-b OFF) */
 
@@ -187,7 +195,8 @@ typedef struct qvk_pb_strip_meta_s {
     int32_t  u_c256_eff;   /* @120 */
     float    d_unit;       /* @124 */
     int32_t  d_c256_eff;   /* @128 */
-    uint32_t pad[3];       /* @132..143 */
+    uint32_t strip_m;      /* @132 Packed strip column stride (16/32/48/64) */
+    uint32_t pad[2];       /* @136..143 */
 } qvk_pb_strip_meta_t;
 _Static_assert(sizeof(qvk_pb_strip_meta_t) == 144, "qvk_pb_strip_meta_t must be 144 bytes");
 
@@ -353,6 +362,431 @@ int q4_tier2_gpu_vk_plan_pb_hpm_layout(uint32_t cap_strips, uint32_t cap_xslots,
     return 0;
 }
 
+bool q4_tier2_gpu_vk_parse_pb_int8_env(const char *env_val, bool default_enable) {
+    if (!env_val || !env_val[0]) return default_enable;
+    if (strcmp(env_val, "0") == 0 || strcmp(env_val, "off") == 0 ||
+        strcmp(env_val, "false") == 0 || strcmp(env_val, "no") == 0 ||
+        strcmp(env_val, "fp16") == 0) {
+        return false;
+    }
+    if (strcmp(env_val, "1") == 0 || strcmp(env_val, "on") == 0 ||
+        strcmp(env_val, "true") == 0 || strcmp(env_val, "yes") == 0 ||
+        strcmp(env_val, "int8") == 0) {
+        return true;
+    }
+    return default_enable;
+}
+
+int q4_tier2_gpu_vk_parse_pb_audit_env(const char *env_val) {
+    if (!env_val || !env_val[0]) return 0;
+    if (strcmp(env_val, "0") == 0 || strcmp(env_val, "off") == 0 ||
+        strcmp(env_val, "false") == 0 || strcmp(env_val, "no") == 0) {
+        return 0;
+    }
+    if (strcmp(env_val, "2") == 0 || strcmp(env_val, "all") == 0 ||
+        strcmp(env_val, "full") == 0) {
+        return 2;
+    }
+    if (strcmp(env_val, "1") == 0 || strcmp(env_val, "on") == 0 ||
+        strcmp(env_val, "true") == 0 || strcmp(env_val, "yes") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static float qvk_ref_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16u;
+    const uint32_t exp5 = (h >> 10u) & 0x1Fu;
+    const uint32_t man  = h & 0x03FFu;
+    uint32_t u = 0u;
+    if (exp5 == 0x1Fu) {
+        u = sign | 0x7F800000u | (man << 13u);
+    } else if (exp5 == 0u) {
+        if (man == 0u) {
+            u = sign;
+        } else {
+            const uint32_t su = 0x33800000u; /* 2^-24 exact */
+            float sf = 0.0f;
+            memcpy(&sf, &su, sizeof(sf));
+            float mag = (float)man * sf;
+            return sign ? -mag : mag;
+        }
+    } else {
+        u = sign | ((exp5 + 112u) << 23u) | (man << 13u);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static void qvk_ref_apply_signs(float *v, const uint8_t *bits, uint32_t n) {
+    if (!bits) return;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (((bits[i >> 3u] >> (i & 7u)) & 1u) != 0u) {
+            v[i] = -v[i];
+        }
+    }
+}
+
+static void qvk_ref_fwht_inplace(float *v, uint32_t n, uint32_t blk_sz) {
+    if (blk_sz <= 1u || blk_sz > 512u || (blk_sz & (blk_sz - 1u)) != 0u || (n % blk_sz) != 0u) {
+        return;
+    }
+    const float inv = (blk_sz == 512u) ? 0.04419417382415922f
+                    : ((blk_sz == 128u) ? 0.08838834764831845f
+                    : (1.0f / sqrtf((float)blk_sz)));
+    for (uint32_t b0 = 0u; b0 < n; b0 += blk_sz) {
+        float *p = v + b0;
+        for (uint32_t h = 1u; h < blk_sz; h <<= 1u) {
+            for (uint32_t i = 0u; i < blk_sz; i += (h << 1u)) {
+                for (uint32_t j = 0u; j < h; j++) {
+                    const float a = p[i + j];
+                    const float b = p[i + j + h];
+                    p[i + j]     = a + b;
+                    p[i + j + h] = a - b;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < blk_sz; i++) p[i] *= inv;
+    }
+}
+
+static float qvk_ref_silu(float x) {
+    if (x >= 0.0f) return x / (1.0f + expf(-x));
+    const float e = expf(x);
+    return x * (e / (1.0f + e));
+}
+
+static void qvk_ref_quant_i8(const float *x, uint32_t n, int8_t *q_out,
+                             float *out_sc, int32_t *out_sum) {
+    float amax = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) {
+        float a = fabsf(x[i]);
+        if (a > amax) amax = a;
+    }
+    if (!(amax > 0.0f)) {
+        memset(q_out, 0, n);
+        *out_sc  = 0.0f;
+        *out_sum = 0;
+        return;
+    }
+    const float sc  = amax * (1.0f / 127.0f);
+    const float inv = 127.0f / amax;
+    int32_t sum = 0;
+    for (uint32_t i = 0u; i < n; i++) {
+        float s = x[i] * inv;
+        if (s >  127.0f) s =  127.0f;
+        if (s < -127.0f) s = -127.0f;
+        int32_t q = (int32_t)nearbyintf(s);
+        if (q >  127) q =  127;
+        if (q < -127) q = -127;
+        q_out[i] = (int8_t)q;
+        sum += q;
+    }
+    *out_sc  = sc;
+    *out_sum = sum;
+}
+
+static int qvk_ref_read_hdr(const uint8_t *base, uint32_t cap,
+                            uint32_t exp_rows, uint32_t exp_cols,
+                            q4_fitq_mat_hdr_t *hdr) {
+    if (!base || cap < 128u || !hdr) return -1;
+    memcpy(hdr, base, sizeof(*hdr));
+    if (hdr->magic != Q4_FITQ_MAT_MAGIC) return -2;
+    const uint32_t nw = fitq_tile_words((int)hdr->code_id);
+    if (nw == 0u || hdr->n_rows != exp_rows || hdr->n_cols != exp_cols) return -3;
+    const uint64_t r_bands    = hdr->n_rows >> 9u;
+    const uint64_t n_kt       = hdr->n_cols >> 4u;
+    const uint64_t tile_bytes = r_bands * n_kt * (uint64_t)nw * 128ULL;
+    const uint64_t srow_bytes = (uint64_t)hdr->n_rows * 2ULL;
+    if (hdr->tiles_off < 128u || (hdr->tiles_off & 127u) != 0u ||
+        (uint64_t)hdr->tiles_off + tile_bytes > (uint64_t)cap) return -4;
+    if (hdr->srow_off < 128u || (hdr->srow_off & 127u) != 0u ||
+        (uint64_t)hdr->srow_off + srow_bytes > (uint64_t)cap) return -5;
+    if ((hdr->flags & Q4_FITQ_FLAG_IN_SIGNS) &&
+        (hdr->insign_off < 128u || (uint64_t)hdr->insign_off + (hdr->n_cols >> 3u) > (uint64_t)cap)) {
+        return -6;
+    }
+    if ((hdr->flags & Q4_FITQ_FLAG_OUT_SIGNS) &&
+        (hdr->outsign_off < 128u || (uint64_t)hdr->outsign_off + (hdr->n_rows >> 3u) > (uint64_t)cap)) {
+        return -7;
+    }
+    return 0;
+}
+
+static void qvk_ref_decode_mat_s8(const uint8_t *mat_base, const q4_fitq_mat_hdr_t *hdr, int8_t *w_s8) {
+    const uint32_t nw      = fitq_tile_words((int)hdr->code_id);
+    const uint32_t n_bands = hdr->n_rows >> 9u;
+    const uint32_t n_kt    = hdr->n_cols >> 4u;
+    const uint32_t *tiles  = (const uint32_t *)(const void *)(mat_base + hdr->tiles_off);
+    uint8_t u8_tmp[256];
+    int8_t  s8_tmp[256];
+    for (uint32_t b = 0u; b < n_bands; b++) {
+        for (uint32_t kt = 0u; kt < n_kt; kt++) {
+            const uint32_t *t32 = tiles + ((size_t)b * n_kt + kt) * (size_t)nw * 32u;
+            for (uint32_t lane = 0u; lane < 32u; lane++) {
+                (void)fitq_decode_tile32_lane(t32, lane, (int)hdr->code_id, u8_tmp, s8_tmp);
+                for (uint32_t r = 0u; r < 16u; r++) {
+                    const uint32_t row = b * 512u + lane * 16u + r;
+                    memcpy(w_s8 + (size_t)row * hdr->n_cols + kt * 16u, s8_tmp + r * 16u, 16u);
+                }
+            }
+        }
+    }
+}
+
+static void qvk_ref_matvec_i8(const int8_t *w_s8, uint32_t n_rows, uint32_t n_cols,
+                              const int8_t *x_q, float x_sc, int32_t x_sum,
+                              const q4_fitq_mat_hdr_t *hdr, const uint16_t *srow_f16,
+                              const uint8_t *out_signs, float *y_out) {
+    const int32_t c256_eff = (hdr->code_id == FITQ_CODE_T4) ? hdr->c256 : (hdr->c256 - 32768);
+    const int64_t b256     = (int64_t)x_sum * (int64_t)c256_eff;
+    const int32_t bri      = (int32_t)(b256 & 255LL);
+    const int32_t bq       = (int32_t)((b256 - (int64_t)bri) >> 8);
+    const float   br       = (float)bri * (1.0f / 256.0f);
+    const float   sc       = x_sc * hdr->unit_f32;
+    for (uint32_t r = 0u; r < n_rows; r++) {
+        const int8_t *wr = w_s8 + (size_t)r * n_cols;
+        int32_t acc = 0;
+        for (uint32_t k = 0u; k < n_cols; k++) {
+            acc += (int32_t)wr[k] * (int32_t)x_q[k];
+        }
+        y_out[r] = (((float)(acc - bq) - br) * sc) * qvk_ref_f16_to_f32(srow_f16[r]);
+    }
+    qvk_ref_fwht_inplace(y_out, n_rows, hdr->rot_out);
+    qvk_ref_apply_signs(y_out, out_signs, n_rows);
+}
+
+static void qvk_ref_matvec_fp32(const int8_t *w_s8, uint32_t n_rows, uint32_t n_cols,
+                                const float *x_f32, const q4_fitq_mat_hdr_t *hdr,
+                                const uint16_t *srow_f16, const uint8_t *out_signs,
+                                float *y_out) {
+    const int32_t c256_eff = (hdr->code_id == FITQ_CODE_T4) ? hdr->c256 : (hdr->c256 - 32768);
+    const double  c_bias   = (double)c256_eff * (1.0 / 256.0);
+    double x_sum = 0.0;
+    for (uint32_t k = 0u; k < n_cols; k++) x_sum += (double)x_f32[k];
+    const double row_bias = c_bias * x_sum;
+    for (uint32_t r = 0u; r < n_rows; r++) {
+        const int8_t *wr = w_s8 + (size_t)r * n_cols;
+        double acc = 0.0;
+        for (uint32_t k = 0u; k < n_cols; k++) {
+            acc += (double)wr[k] * (double)x_f32[k];
+        }
+        y_out[r] = (float)((acc - row_bias) * (double)hdr->unit_f32 * (double)qvk_ref_f16_to_f32(srow_f16[r]));
+    }
+    qvk_ref_fwht_inplace(y_out, n_rows, hdr->rot_out);
+    qvk_ref_apply_signs(y_out, out_signs, n_rows);
+}
+
+int q4_tier2_gpu_vk_cpu_ref_fitq_expert(const q4_expert_desc_t *ed,
+                                        const uint8_t *weights_ptr,
+                                        const float *x_moe_host,
+                                        uint32_t s_tok,
+                                        const uint16_t *tok_ids,
+                                        const float *router_w,
+                                        uint32_t m_cnt,
+                                        float *accum_i8,
+                                        float *accum_fp32,
+                                        float *accum_hyb) {
+    if (!ed || !weights_ptr || !x_moe_host || !tok_ids || !router_w || m_cnt == 0u ||
+        ed->layout_mode != Q4_LAYOUT_HVX_FITQ32 ||
+        ed->gate_off >= ed->total_bytes || ed->up_off >= ed->total_bytes || ed->down_off >= ed->total_bytes) {
+        return -1;
+    }
+    const uint8_t *gb = weights_ptr + ed->gate_off;
+    const uint8_t *ub = weights_ptr + ed->up_off;
+    const uint8_t *db = weights_ptr + ed->down_off;
+    q4_fitq_mat_hdr_t hg, hu, hd;
+    if (qvk_ref_read_hdr(gb, ed->total_bytes - ed->gate_off, 512u, 2048u, &hg) != 0 ||
+        qvk_ref_read_hdr(ub, ed->total_bytes - ed->up_off,   512u, 2048u, &hu) != 0 ||
+        qvk_ref_read_hdr(db, ed->total_bytes - ed->down_off, 2048u, 512u, &hd) != 0) {
+        return -2;
+    }
+
+    int8_t *wg = (int8_t *)malloc(512u * 2048u);
+    int8_t *wu = (int8_t *)malloc(512u * 2048u);
+    int8_t *wd = (int8_t *)malloc(2048u * 512u);
+    if (!wg || !wu || !wd) {
+        free(wg); free(wu); free(wd);
+        return -3;
+    }
+    qvk_ref_decode_mat_s8(gb, &hg, wg);
+    qvk_ref_decode_mat_s8(ub, &hu, wu);
+    qvk_ref_decode_mat_s8(db, &hd, wd);
+
+    const uint16_t *gsr = (const uint16_t *)(const void *)(gb + hg.srow_off);
+    const uint16_t *usr = (const uint16_t *)(const void *)(ub + hu.srow_off);
+    const uint16_t *dsr = (const uint16_t *)(const void *)(db + hd.srow_off);
+    const uint8_t  *gis = (hg.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (gb + hg.insign_off)  : NULL;
+    const uint8_t  *gos = (hg.flags & Q4_FITQ_FLAG_OUT_SIGNS) ? (gb + hg.outsign_off) : NULL;
+    const uint8_t  *uis = (hu.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (ub + hu.insign_off)  : NULL;
+    const uint8_t  *uos = (hu.flags & Q4_FITQ_FLAG_OUT_SIGNS) ? (ub + hu.outsign_off) : NULL;
+    const uint8_t  *dis = (hd.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (db + hd.insign_off)  : NULL;
+    const uint8_t  *dos = (hd.flags & Q4_FITQ_FLAG_OUT_SIGNS) ? (db + hd.outsign_off) : NULL;
+
+    float  xg[2048], xu[2048], gv[512], uv[512], hv[512], yv[2048];
+    int8_t qg[2048], qu[2048], qh[512];
+
+    for (uint32_t m = 0u; m < m_cnt; m++) {
+        const uint32_t tok = tok_ids[m];
+        if (tok >= s_tok) continue;
+        const float rw = router_w[m];
+        const float *xin = x_moe_host + (size_t)tok * 2048u;
+
+        memcpy(xg, xin, sizeof(xg));
+        qvk_ref_apply_signs(xg, gis, 2048u);
+        qvk_ref_fwht_inplace(xg, 2048u, hg.rot_in);
+
+        memcpy(xu, xin, sizeof(xu));
+        qvk_ref_apply_signs(xu, uis, 2048u);
+        qvk_ref_fwht_inplace(xu, 2048u, hu.rot_in);
+
+        if (accum_i8 || accum_hyb) {
+            float scg = 0.0f, scu = 0.0f;
+            int32_t sumg = 0, sumu = 0;
+            qvk_ref_quant_i8(xg, 2048u, qg, &scg, &sumg);
+            qvk_ref_quant_i8(xu, 2048u, qu, &scu, &sumu);
+            qvk_ref_matvec_i8(wg, 512u, 2048u, qg, scg, sumg, &hg, gsr, gos, gv);
+            qvk_ref_matvec_i8(wu, 512u, 2048u, qu, scu, sumu, &hu, usr, uos, uv);
+            for (uint32_t i = 0u; i < 512u; i++) hv[i] = qvk_ref_silu(gv[i]) * uv[i];
+            qvk_ref_apply_signs(hv, dis, 512u);
+            qvk_ref_fwht_inplace(hv, 512u, hd.rot_in);
+
+            if (accum_i8) {
+                float sch = 0.0f;
+                int32_t sumh = 0;
+                qvk_ref_quant_i8(hv, 512u, qh, &sch, &sumh);
+                qvk_ref_matvec_i8(wd, 2048u, 512u, qh, sch, sumh, &hd, dsr, dos, yv);
+                float *dst = accum_i8 + (size_t)tok * 2048u;
+                for (uint32_t i = 0u; i < 2048u; i++) dst[i] += yv[i] * rw;
+            }
+            if (accum_hyb) {
+                qvk_ref_matvec_fp32(wd, 2048u, 512u, hv, &hd, dsr, dos, yv);
+                float *dst = accum_hyb + (size_t)tok * 2048u;
+                for (uint32_t i = 0u; i < 2048u; i++) dst[i] += yv[i] * rw;
+            }
+        }
+        if (accum_fp32) {
+            qvk_ref_matvec_fp32(wg, 512u, 2048u, xg, &hg, gsr, gos, gv);
+            qvk_ref_matvec_fp32(wu, 512u, 2048u, xu, &hu, usr, uos, uv);
+            for (uint32_t i = 0u; i < 512u; i++) hv[i] = qvk_ref_silu(gv[i]) * uv[i];
+            qvk_ref_apply_signs(hv, dis, 512u);
+            qvk_ref_fwht_inplace(hv, 512u, hd.rot_in);
+            qvk_ref_matvec_fp32(wd, 2048u, 512u, hv, &hd, dsr, dos, yv);
+            float *dst = accum_fp32 + (size_t)tok * 2048u;
+            for (uint32_t i = 0u; i < 2048u; i++) dst[i] += yv[i] * rw;
+        }
+    }
+
+    free(wg); free(wu); free(wd);
+    return 0;
+}
+
+uint32_t q4_tier2_gpu_vk_pb_v2_pick_strip_m(uint32_t s_m, uint32_t *out_m_tier) {
+    uint32_t tier, m_pad;
+    if (s_m <= 16u)      { tier = 0u; m_pad = 16u; }
+    else if (s_m <= 32u) { tier = 1u; m_pad = 32u; }
+    else if (s_m <= 48u) { tier = 2u; m_pad = 48u; }
+    else                 { tier = 3u; m_pad = 64u; }
+    if (out_m_tier) *out_m_tier = tier;
+    return m_pad;
+}
+
+uint32_t q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(uint64_t tile_heap_bytes, uint32_t min_bytes) {
+    uint32_t target = min_bytes;
+    if (tile_heap_bytes >= (uint64_t)(14u * 1024u * 1024u)) {
+        target = QVK_PB_V2_HPM_13_75M;
+    } else if (tile_heap_bytes >= (uint64_t)(12u * 1024u * 1024u + 256u * 1024u)) {
+        target = QVK_PB_V2_HPM_12_00M;
+    }
+    if (target < min_bytes) target = min_bytes;
+    return qvk_align4k(target);
+}
+
+int q4_tier2_gpu_vk_plan_pb_v2_slab(uint32_t slab_bytes, bool mode_int8,
+                                    q4_vk_pb_v2_slab_plan_t *out) {
+    if (!out) return -1;
+    const uint32_t aligned_slab = slab_bytes & ~4095u;
+    if (aligned_slab < 6u * 1024u * 1024u) return -1;
+
+    memset(out, 0, sizeof(*out));
+    out->slab_bytes   = aligned_slab;
+    out->off_x_meta   = 0u;
+    out->sz_x_meta    = 32768u; /* 4,096 vec2 entries (sum_xs_cols <= 4096) */
+    out->off_h_meta   = 32768u;
+    out->sz_h_meta    = 32768u; /* 4,096 vec2 entries (sum_strip_cols <= 4096) */
+    out->meta_end     = 65536u;
+    out->x_elem_bytes = mode_int8 ? 1u : 2u;
+    out->c_elem_bytes = mode_int8 ? 4u : 2u;
+    out->max_strips   = QVK_PB_V2_MAX_STRIPS;
+    out->max_xslots   = QVK_PB_V2_MAX_XSLOTS;
+    out->mode_int8    = mode_int8;
+
+    /* Place y_pair at the TOP of the slab, aliasing H^T (100% disjoint: H^T dies after Stage 3,
+     * y_pair is written only in Stage 4a!). Use 2 MiB (256 pairs) when INT8 runs on < 11 MiB slab. */
+    out->y_pair_cap_pairs = (mode_int8 && aligned_slab < 11u * 1024u * 1024u) ? 256u : 512u;
+    out->sz_y_pair        = out->y_pair_cap_pairs * QVK_DIM * (uint32_t)sizeof(float);
+    if (out->meta_end + out->sz_y_pair + 1024u * 1024u > aligned_slab) return -2;
+    out->off_y_pair = aligned_slab - out->sz_y_pair;
+    return 0;
+}
+
+bool q4_tier2_gpu_vk_pb_v2_subbatch_fits(const q4_vk_pb_v2_slab_plan_t *plan,
+                                         uint32_t sum_xs_cols,
+                                         uint32_t sum_strip_cols,
+                                         uint32_t *out_off_x_t,
+                                         uint32_t *out_off_c_gu_t,
+                                         uint32_t *out_off_h_t,
+                                         uint32_t *out_off_c_dn_t) {
+    if (!plan || plan->slab_bytes == 0u ||
+        sum_xs_cols == 0u || sum_strip_cols == 0u ||
+        (sum_xs_cols & 15u) != 0u || (sum_strip_cols & 15u) != 0u ||
+        sum_xs_cols > 4096u || sum_strip_cols > 4096u) {
+        return false;
+    }
+    const uint64_t sz_x_t    = (uint64_t)sum_xs_cols    * (uint64_t)QVK_DIM * (uint64_t)plan->x_elem_bytes;
+    const uint64_t sz_c_gu_t = (uint64_t)sum_strip_cols * 1024ULL           * (uint64_t)plan->c_elem_bytes;
+    const uint64_t sz_h_t    = (uint64_t)sum_strip_cols * 512ULL            * (uint64_t)plan->x_elem_bytes;
+    const uint64_t sz_c_dn_t = (uint64_t)sum_strip_cols * (uint64_t)QVK_DIM * (uint64_t)plan->c_elem_bytes;
+
+    const uint64_t phase_a_end = (uint64_t)plan->meta_end + sz_x_t + sz_c_gu_t;
+    const uint64_t phase_b_end = (uint64_t)plan->meta_end + sz_c_dn_t;
+
+    /* 3 strict disjointness invariants:
+     *   1. Stage 0..2: [meta_end .. X^T .. C_gu^T) disjoint from top-anchored H^T
+     *   2. Stage 3:    [meta_end .. C_down^T)      disjoint from top-anchored H^T
+     *   3. Stage 4:    [meta_end .. C_down^T)      disjoint from top-anchored y_pair (H^T dead!) */
+    if (phase_a_end + sz_h_t > (uint64_t)plan->slab_bytes) return false;
+    if (phase_b_end + sz_h_t > (uint64_t)plan->slab_bytes) return false;
+    if (phase_b_end > (uint64_t)plan->off_y_pair)          return false;
+
+    if (out_off_x_t)    *out_off_x_t    = plan->meta_end;
+    if (out_off_c_gu_t) *out_off_c_gu_t = plan->meta_end + (uint32_t)sz_x_t;
+    if (out_off_h_t)    *out_off_h_t    = plan->slab_bytes - (uint32_t)sz_h_t;
+    if (out_off_c_dn_t) *out_off_c_dn_t = plan->meta_end;
+    return true;
+}
+
+void q4_tier2_gpu_vk_sort_pb_jobs(q4_pass_b_gpu_expert_t *jobs, uint32_t n_jobs) {
+    if (!jobs || n_jobs <= 1u) return;
+    /* Deterministic insertion sort: descending csr_cnt (pure M64/M48/M32/M16 sub-batches!),
+     * tie-break ascending expert_id. */
+    for (uint32_t i = 1u; i < n_jobs; i++) {
+        q4_pass_b_gpu_expert_t key = jobs[i];
+        uint32_t j = i;
+        while (j > 0u) {
+            const q4_pass_b_gpu_expert_t *prev = &jobs[j - 1u];
+            if (prev->csr_cnt > key.csr_cnt ||
+                (prev->csr_cnt == key.csr_cnt && prev->expert_id <= key.expert_id)) {
+                break;
+            }
+            jobs[j] = jobs[j - 1u];
+            j--;
+        }
+        jobs[j] = key;
+    }
+}
+
 uint32_t q4_tier2_gpu_vk_pb_shader_count(void) {
     return Q4_VK_PB_SPIRV_COUNT;
 }
@@ -381,7 +815,113 @@ int q4_tier2_gpu_vk_audit_pb_abi_sizes(void) {
     if (offsetof(qvk_pb_strip_meta_t, g_cbase_f16) != 64u)  return -8;
     if (offsetof(qvk_pb_strip_meta_t, m_cnt)       != 96u)  return -9;
     if (offsetof(qvk_pb_strip_meta_t, d_c256_eff)  != 128u) return -10;
+    if (offsetof(qvk_pb_strip_meta_t, strip_m)     != 132u) return -11;
     return 0;
+}
+
+/* #1316: Deterministic 1-strip M16 t2 (64x16x32) SINT8 CoopMat live silicon self-test helpers.
+ * Guardrail G7 (#1283) uses Adreno 840v2's byte-stride convention on uint32[] CoopMat loads.
+ * Running this <0.5 ms check once at Vulkan init catches any stride/layout change on future
+ * Adreno 845/850+ drivers and fails closed cleanly to Khronos spec-exact v2-FP16! */
+static inline uint32_t qvk_selftest_next_u32(uint32_t *st) {
+    uint32_t x = *st;
+    x ^= x << 13u;
+    x ^= x >> 17u;
+    x ^= x << 5u;
+    *st = x;
+    return x;
+}
+
+void q4_tier2_gpu_vk_i8_selftest_build_inputs(float *x_16x2048,
+                                              uint32_t *t2_tiles_2x512,
+                                              int32_t *c_ref_64x16) {
+    if (!x_16x2048 || !t2_tiles_2x512 || !c_ref_64x16) return;
+    memset(x_16x2048, 0, 16u * QVK_DIM * sizeof(float));
+
+    uint32_t rng = 0x51438450u;
+    int8_t qx[16][32];
+    for (uint32_t c = 0u; c < 16u; c++) {
+        float *row = x_16x2048 + (size_t)c * QVK_DIM;
+        for (uint32_t k = 0u; k < 32u; k++) {
+            int32_t mag = (int32_t)(qvk_selftest_next_u32(&rng) % 109u) + 7; /* 7..115 */
+            int32_t val = (qvk_selftest_next_u32(&rng) & 1u) ? -mag : mag;
+            row[k] = (float)val;
+        }
+        /* Pin exact amax = 127.0f at k=32 -> inv=1.0f exact -> 0-ULP CPU==GPU int8 quantization! */
+        row[32u] = (c & 1u) ? -127.0f : 127.0f;
+
+        int8_t q_full[QVK_DIM];
+        float sc = 0.0f;
+        int32_t xsum = 0;
+        qvk_ref_quant_i8(row, QVK_DIM, q_full, &sc, &xsum);
+        memcpy(qx[c], q_full, 32u);
+    }
+
+    for (uint32_t i = 0u; i < 1024u; i++) {
+        t2_tiles_2x512[i] = qvk_selftest_next_u32(&rng);
+    }
+
+    uint8_t u8_tmp[256];
+    int8_t  s8_t0[256], s8_t1[256];
+    for (uint32_t lane = 0u; lane < 32u; lane++) {
+        (void)fitq_decode_tile32_lane(t2_tiles_2x512 + 0u,   lane, FITQ_CODE_T2, u8_tmp, s8_t0);
+        (void)fitq_decode_tile32_lane(t2_tiles_2x512 + 512u, lane, FITQ_CODE_T2, u8_tmp, s8_t1);
+        for (uint32_t r = 0u; r < 2u; r++) {
+            const uint32_t sw = r * 32u + lane; /* exact vk_pb_coop_gemm_i8 M16 tile_x=0 row_loc */
+            const int8_t *w0 = s8_t0 + r * 16u;
+            const int8_t *w1 = s8_t1 + r * 16u;
+            for (uint32_t c = 0u; c < 16u; c++) {
+                int32_t acc = 0;
+                for (uint32_t k = 0u; k < 16u; k++) acc += (int32_t)w0[k] * (int32_t)qx[c][k];
+                for (uint32_t k = 0u; k < 16u; k++) acc += (int32_t)w1[k] * (int32_t)qx[c][16u + k];
+                c_ref_64x16[sw * 16u + c] = acc;
+            }
+        }
+    }
+}
+
+bool q4_tier2_gpu_vk_i8_selftest_eval(const int32_t *gpu_c,
+                                      const int32_t *cpu_ref,
+                                      uint32_t n,
+                                      double *out_cos,
+                                      int32_t *out_max_diff) {
+    if (out_cos)      *out_cos      = 0.0;
+    if (out_max_diff) *out_max_diff = 0;
+    if (!gpu_c || !cpu_ref || n == 0u) return false;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    int32_t max_d = 0;
+    for (uint32_t i = 0u; i < n; i++) {
+        const double a = (double)gpu_c[i];
+        const double b = (double)cpu_ref[i];
+        dot += a * b;
+        na  += a * a;
+        nb  += b * b;
+        int64_t diff = (int64_t)gpu_c[i] - (int64_t)cpu_ref[i];
+        if (diff < 0) diff = -diff;
+        if (diff > (int64_t)INT32_MAX) diff = (int64_t)INT32_MAX;
+        if ((int32_t)diff > max_d) max_d = (int32_t)diff;
+    }
+    const double cos_v = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 0.0;
+    if (out_cos)      *out_cos      = cos_v;
+    if (out_max_diff) *out_max_diff = max_d;
+    return (na > 0.0 && nb > 0.0 && isfinite(cos_v) && cos_v >= 0.9999);
+}
+
+void q4_tier2_gpu_vk_i8_selftest_resolve(bool requested_i8,
+                                         bool selftest_ok,
+                                         bool has_fp16,
+                                         bool *out_use_int8,
+                                         bool *out_use_coop) {
+    if (requested_i8 && selftest_ok) {
+        if (out_use_int8) *out_use_int8 = true;
+        if (out_use_coop) *out_use_coop = true;
+    } else if (has_fp16) {
+        if (out_use_int8) *out_use_int8 = false;
+        if (out_use_coop) *out_use_coop = true;
+    } else {
+        if (out_use_int8) *out_use_int8 = false;
+        if (out_use_coop) *out_use_coop = false;
+    }
 }
 
 /* ============================================================================
@@ -499,8 +1039,10 @@ typedef struct VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR {
 #define VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR               ((VkStructureType)1000506001)
 
 typedef enum VkComponentTypeKHR {
-    VK_COMPONENT_TYPE_FLOAT16_KHR = 0,
-    VK_COMPONENT_TYPE_FLOAT32_KHR = 1,
+    VK_COMPONENT_TYPE_FLOAT16_KHR  = 0,
+    VK_COMPONENT_TYPE_FLOAT32_KHR  = 1,
+    VK_COMPONENT_TYPE_SINT8_KHR    = 4,
+    VK_COMPONENT_TYPE_SINT32_KHR   = 6,
     VK_COMPONENT_TYPE_MAX_ENUM_KHR = 0x7FFFFFFF
 } VkComponentTypeKHR;
 
@@ -753,9 +1295,17 @@ typedef struct q4_tier2_gpu_vk {
     VkPipeline                       p_down_epi;
     VkPipeline                       p_reduce_y;
 
-    /* Engine v1.2.0 (#916/#939): Pass B CoopMat FP16 pipelines, descriptor set & zero-copy buffers */
+    /* Engine v1.2.0 / v2.0 (#916/#939/#1247): Pass B CoopMat FP16 + SINT8 pipelines, descriptor set & buffers */
     bool                             has_coop_pass_b;
+    bool                             has_coop_pass_b_fp16;
+    bool                             has_coop_pass_b_i8;
+    bool                             pb_use_int8;
+    int                              pb_audit_mode;
+    bool                             pb_audit_l0_done;
     q4_vk_pb_hpm_layout_t            pb_hpm_layout;
+    q4_vk_pb_v2_slab_plan_t          pb_v2_plan;
+    q4_vk_pb_v2_slab_plan_t          pb_v2_plan_fp16;
+    q4_vk_pb_v2_slab_plan_t          pb_v2_plan_i8;
     VkDescriptorSetLayout            pb_desc_layout;
     VkPipelineLayout                 pb_pipe_layout;
     VkDescriptorPool                 pb_desc_pool;
@@ -763,9 +1313,14 @@ typedef struct q4_tier2_gpu_vk {
     VkPipeline                       pb_p_prep_x;
     VkPipeline                       pb_p_zero_y;
     VkPipeline                       pb_p_reduce_y_act;
-    VkPipeline                       pb_p_coop[3][4]; /* [m_tier: 0=M16, 1=M32, 2=M64][code_id: 0..3] */
+    VkPipeline                       pb_p_audit_copy;
+    VkPipeline                       pb_p_coop[4][4];    /* FP16: [m_tier: 0=M16, 1=M32, 2=M48, 3=M64][code_id: 0..3] */
     VkPipeline                       pb_p_swiglu;
     VkPipeline                       pb_p_down_epi;
+    VkPipeline                       pb_p_prep_x_i8;
+    VkPipeline                       pb_p_coop_i8[4][4]; /* SINT8 64x16x32->SINT32: [m_tier: 0..3][code_id: 0..3] */
+    VkPipeline                       pb_p_swiglu_i8;
+    VkPipeline                       pb_p_down_epi_i8;
     VkQueryPool                      pb_qpool;
     VkBuffer                         pb_arena_buf;
     VkDeviceMemory                   pb_arena_mem;
@@ -784,6 +1339,7 @@ typedef struct q4_tier2_gpu_vk {
     int32_t                         *h_pb_tok_slot; /* [2048] -1 sentinel for O(n_act) active CSR */
     bool                             pb_buffers_bound;
     bool                             pb_has_inflight;
+    bool                             pb_inflight_hw_span;
     bool                             pb_inflight_hw_prof;
     bool                             pb_inflight_hw_h1;
     uint32_t                         pb_inflight_experts;
@@ -803,6 +1359,8 @@ typedef struct q4_tier2_gpu_vk {
     uint64_t                         pb_prof_wait_ns;
     uint64_t                         pb_prof_gpu_wall_ns;
     uint64_t                         pb_prof_hw_ns[6];
+    uint64_t                         pb_prof_hw_total_ns;
+    uint64_t                         pb_prof_total_pairs;
     uint32_t                         pb_prof_hw_samples;
     uint32_t                         pb_prof_mhz_start;
     uint32_t                         pb_prof_mhz_peak;
@@ -846,6 +1404,7 @@ typedef struct q4_tier2_gpu_vk {
 
     /* Domain 3: Single-slab HPM (VK_QCOM_tile_memory_heap) or DEV_LOCAL scratch */
     q4_vk_hpm_layout_t               hpm_layout;
+    uint32_t                         scratch_bytes;
     VkBuffer                         scratch_buf;
     VkDeviceMemory                   scratch_mem;
     uint64_t                         scratch_bda;
@@ -1072,97 +1631,118 @@ static int qvk_alloc_io_arena(q4_tier2_gpu_vk_t *vk) {
     return (vk->io_bda != 0ULL) ? 0 : -6;
 }
 
-static int qvk_alloc_scratch_slab(q4_tier2_gpu_vk_t *vk) {
+static int qvk_alloc_scratch_slab(q4_tier2_gpu_vk_t *vk, bool want_coop) {
     if (q4_tier2_gpu_vk_plan_hpm_layout(QVK_FITQ_CAP_XSLOTS, QVK_FITQ_CAP_PAIRS, &vk->hpm_layout) != 0) {
         return -1;
     }
-    const VkDeviceSize slab_sz = (VkDeviceSize)vk->hpm_layout.total_bytes;
+    const uint32_t min_slab_sz = vk->hpm_layout.total_bytes;
     const char *force_dev_env  = getenv("Q4_VK_FORCE_DEV_LOCAL");
     const bool force_dev_local = (force_dev_env && strcmp(force_dev_env, "1") == 0);
 
-    /* Attempt 1: On-chip VK_QCOM_tile_memory_heap (178 GB/s HPM SRAM, VUID-10764 allows BDA!) */
-    if (vk->has_tile_mem && vk->CmdBindTileMemoryQCOM && vk->tile_heap_idx >= 0 && !force_dev_local &&
-        vk->mem_props.memoryHeaps[vk->tile_heap_idx].size >= slab_sz) {
-        VkBufferCreateInfo bci;
-        memset(&bci, 0, sizeof(bci));
-        bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size        = slab_sz;
-        bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                          VK_BUFFER_USAGE_TILE_MEMORY_BIT_QCOM;
-        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-        VkBuffer tbuf = VK_NULL_HANDLE;
-        if (vk->CreateBuffer(vk->dev, &bci, NULL, &tbuf) == VK_SUCCESS && tbuf != VK_NULL_HANDLE) {
-            VkTileMemoryRequirementsQCOM tile_req;
-            VkMemoryRequirements2 req2;
-            memset(&tile_req, 0, sizeof(tile_req));
-            memset(&req2, 0, sizeof(req2));
-            tile_req.sType = VK_STRUCTURE_TYPE_TILE_MEMORY_REQUIREMENTS_QCOM;
-            req2.sType     = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
-            req2.pNext     = &tile_req;
-
-            VkBufferMemoryRequirementsInfo2 bmri;
-            memset(&bmri, 0, sizeof(bmri));
-            bmri.sType  = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
-            bmri.buffer = tbuf;
-            if (vk->GetBufferMemoryRequirements2) {
-                vk->GetBufferMemoryRequirements2(vk->dev, &bmri, &req2);
-            } else {
-                vk->GetBufferMemoryRequirements(vk->dev, tbuf, &req2.memoryRequirements);
+    /* Attempt 1: On-chip VK_QCOM_tile_memory_heap (178 GB/s HPM SRAM, VUID-10764 allows BDA!).
+     * #1247 Pass B v2: request up to 13.75 MiB on 18 MiB Adreno 840v2 HPM, stepping down
+     * gracefully to 12.0 MiB -> min_slab_sz (9.27 MiB) if driver limits single tile alloc. */
+    if (vk->has_tile_mem && vk->CmdBindTileMemoryQCOM && vk->tile_heap_idx >= 0 && !force_dev_local) {
+        const VkDeviceSize heap_sz = vk->mem_props.memoryHeaps[vk->tile_heap_idx].size;
+        uint32_t cands[3];
+        uint32_t n_cands = 0u;
+        if (want_coop) {
+            uint32_t tgt = q4_tier2_gpu_vk_pb_v2_target_hpm_bytes((uint64_t)heap_sz, min_slab_sz);
+            cands[n_cands++] = tgt;
+            if (tgt > QVK_PB_V2_HPM_12_00M && QVK_PB_V2_HPM_12_00M > min_slab_sz) {
+                cands[n_cands++] = QVK_PB_V2_HPM_12_00M;
             }
+        }
+        if (n_cands == 0u || cands[n_cands - 1u] != min_slab_sz) {
+            cands[n_cands++] = min_slab_sz;
+        }
 
-            int tile_mti = -1;
-            for (uint32_t t = 0u; t < vk->mem_props.memoryTypeCount; t++) {
-                if ((req2.memoryRequirements.memoryTypeBits & (1u << t)) &&
-                    (int)vk->mem_props.memoryTypes[t].heapIndex == vk->tile_heap_idx) {
-                    tile_mti = (int)t;
-                    break;
+        for (uint32_t ci = 0u; ci < n_cands; ci++) {
+            const VkDeviceSize slab_sz = (VkDeviceSize)cands[ci];
+            if (heap_sz < slab_sz) continue;
+
+            VkBufferCreateInfo bci;
+            memset(&bci, 0, sizeof(bci));
+            bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size        = slab_sz;
+            bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                              VK_BUFFER_USAGE_TILE_MEMORY_BIT_QCOM;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+            VkBuffer tbuf = VK_NULL_HANDLE;
+            if (vk->CreateBuffer(vk->dev, &bci, NULL, &tbuf) == VK_SUCCESS && tbuf != VK_NULL_HANDLE) {
+                VkTileMemoryRequirementsQCOM tile_req;
+                VkMemoryRequirements2 req2;
+                memset(&tile_req, 0, sizeof(tile_req));
+                memset(&req2, 0, sizeof(req2));
+                tile_req.sType = VK_STRUCTURE_TYPE_TILE_MEMORY_REQUIREMENTS_QCOM;
+                req2.sType     = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+                req2.pNext     = &tile_req;
+
+                VkBufferMemoryRequirementsInfo2 bmri;
+                memset(&bmri, 0, sizeof(bmri));
+                bmri.sType  = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+                bmri.buffer = tbuf;
+                if (vk->GetBufferMemoryRequirements2) {
+                    vk->GetBufferMemoryRequirements2(vk->dev, &bmri, &req2);
+                } else {
+                    vk->GetBufferMemoryRequirements(vk->dev, tbuf, &req2.memoryRequirements);
                 }
-            }
 
-            VkDeviceSize alloc_sz = req2.memoryRequirements.size;
-            if (tile_req.size > alloc_sz) alloc_sz = tile_req.size;
-            if (alloc_sz < slab_sz) alloc_sz = slab_sz;
-
-            if (tile_mti >= 0 && tile_req.size > 0u &&
-                alloc_sz <= vk->mem_props.memoryHeaps[vk->tile_heap_idx].size) {
-                VkMemoryAllocateFlagsInfo afi;
-                memset(&afi, 0, sizeof(afi));
-                afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-                afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-
-                VkMemoryAllocateInfo mai;
-                memset(&mai, 0, sizeof(mai));
-                mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-                mai.pNext           = &afi;
-                mai.allocationSize  = alloc_sz;
-                mai.memoryTypeIndex = (uint32_t)tile_mti;
-
-                VkDeviceMemory tmem = VK_NULL_HANDLE;
-                if (vk->AllocateMemory(vk->dev, &mai, NULL, &tmem) == VK_SUCCESS && tmem != VK_NULL_HANDLE) {
-                    if (vk->BindBufferMemory(vk->dev, tbuf, tmem, 0u) == VK_SUCCESS) {
-                        VkBufferDeviceAddressInfo bdai;
-                        memset(&bdai, 0, sizeof(bdai));
-                        bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-                        bdai.buffer = tbuf;
-                        uint64_t bda = (uint64_t)vk->GetBufferDeviceAddress(vk->dev, &bdai);
-                        if (bda != 0ULL) {
-                            vk->scratch_buf = tbuf;
-                            vk->scratch_mem = tmem;
-                            vk->scratch_bda = bda;
-                            vk->hpm_active  = true;
-                            return 0;
-                        }
+                int tile_mti = -1;
+                for (uint32_t t = 0u; t < vk->mem_props.memoryTypeCount; t++) {
+                    if ((req2.memoryRequirements.memoryTypeBits & (1u << t)) &&
+                        (int)vk->mem_props.memoryTypes[t].heapIndex == vk->tile_heap_idx) {
+                        tile_mti = (int)t;
+                        break;
                     }
-                    vk->FreeMemory(vk->dev, tmem, NULL);
                 }
+
+                VkDeviceSize alloc_sz = req2.memoryRequirements.size;
+                if (tile_req.size > alloc_sz) alloc_sz = tile_req.size;
+                if (alloc_sz < slab_sz) alloc_sz = slab_sz;
+
+                if (tile_mti >= 0 && tile_req.size > 0u && alloc_sz <= heap_sz) {
+                    VkMemoryAllocateFlagsInfo afi;
+                    memset(&afi, 0, sizeof(afi));
+                    afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+                    afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+                    VkMemoryAllocateInfo mai;
+                    memset(&mai, 0, sizeof(mai));
+                    mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                    mai.pNext           = &afi;
+                    mai.allocationSize  = alloc_sz;
+                    mai.memoryTypeIndex = (uint32_t)tile_mti;
+
+                    VkDeviceMemory tmem = VK_NULL_HANDLE;
+                    if (vk->AllocateMemory(vk->dev, &mai, NULL, &tmem) == VK_SUCCESS && tmem != VK_NULL_HANDLE) {
+                        if (vk->BindBufferMemory(vk->dev, tbuf, tmem, 0u) == VK_SUCCESS) {
+                            VkBufferDeviceAddressInfo bdai;
+                            memset(&bdai, 0, sizeof(bdai));
+                            bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                            bdai.buffer = tbuf;
+                            uint64_t bda = (uint64_t)vk->GetBufferDeviceAddress(vk->dev, &bdai);
+                            if (bda != 0ULL) {
+                                vk->scratch_buf   = tbuf;
+                                vk->scratch_mem   = tmem;
+                                vk->scratch_bda   = bda;
+                                vk->scratch_bytes = (uint32_t)slab_sz;
+                                vk->hpm_active    = true;
+                                return 0;
+                            }
+                        }
+                        vk->FreeMemory(vk->dev, tmem, NULL);
+                    }
+                }
+                vk->DestroyBuffer(vk->dev, tbuf, NULL);
             }
-            vk->DestroyBuffer(vk->dev, tbuf, NULL);
         }
     }
 
     /* Attempt 2: Automatic pure DEV_LOCAL fallback (0 shader changes!) */
+    const VkDeviceSize slab_sz = (VkDeviceSize)(want_coop ? QVK_PB_V2_HPM_13_75M : min_slab_sz);
     VkBufferCreateInfo bci;
     memset(&bci, 0, sizeof(bci));
     bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1213,8 +1793,9 @@ static int qvk_alloc_scratch_slab(q4_tier2_gpu_vk_t *vk) {
     memset(&bdai, 0, sizeof(bdai));
     bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     bdai.buffer = vk->scratch_buf;
-    vk->scratch_bda = (uint64_t)vk->GetBufferDeviceAddress(vk->dev, &bdai);
-    vk->hpm_active  = false;
+    vk->scratch_bda   = (uint64_t)vk->GetBufferDeviceAddress(vk->dev, &bdai);
+    vk->scratch_bytes = (uint32_t)slab_sz;
+    vk->hpm_active    = false;
     return (vk->scratch_bda != 0ULL) ? 0 : -6;
 }
 
@@ -1251,15 +1832,37 @@ static void qvk_release_pass_b_buffers(q4_tier2_gpu_vk_t *vk) {
     vk->h_pb_tok_slot    = NULL;
 }
 
+static void qvk_destroy_pass_b_i8_pipelines(q4_tier2_gpu_vk_t *vk) {
+    if (!vk || !vk->dev) return;
+    if (vk->DestroyPipeline) {
+        if (vk->pb_p_prep_x_i8)   vk->DestroyPipeline(vk->dev, vk->pb_p_prep_x_i8, NULL);
+        if (vk->pb_p_swiglu_i8)   vk->DestroyPipeline(vk->dev, vk->pb_p_swiglu_i8, NULL);
+        if (vk->pb_p_down_epi_i8) vk->DestroyPipeline(vk->dev, vk->pb_p_down_epi_i8, NULL);
+        for (int mt = 0; mt < 4; mt++) {
+            for (int c = 0; c < 4; c++) {
+                if (vk->pb_p_coop_i8[mt][c]) vk->DestroyPipeline(vk->dev, vk->pb_p_coop_i8[mt][c], NULL);
+                vk->pb_p_coop_i8[mt][c] = VK_NULL_HANDLE;
+            }
+        }
+    }
+    vk->pb_p_prep_x_i8     = VK_NULL_HANDLE;
+    vk->pb_p_swiglu_i8     = VK_NULL_HANDLE;
+    vk->pb_p_down_epi_i8   = VK_NULL_HANDLE;
+    vk->has_coop_pass_b_i8 = false;
+    vk->pb_use_int8        = false;
+}
+
 static void qvk_destroy_pass_b_pipelines(q4_tier2_gpu_vk_t *vk) {
     if (!vk || !vk->dev) return;
+    qvk_destroy_pass_b_i8_pipelines(vk);
     if (vk->DestroyPipeline) {
         if (vk->pb_p_prep_x)       vk->DestroyPipeline(vk->dev, vk->pb_p_prep_x, NULL);
         if (vk->pb_p_zero_y)       vk->DestroyPipeline(vk->dev, vk->pb_p_zero_y, NULL);
         if (vk->pb_p_reduce_y_act) vk->DestroyPipeline(vk->dev, vk->pb_p_reduce_y_act, NULL);
+        if (vk->pb_p_audit_copy)   vk->DestroyPipeline(vk->dev, vk->pb_p_audit_copy, NULL);
         if (vk->pb_p_swiglu)       vk->DestroyPipeline(vk->dev, vk->pb_p_swiglu, NULL);
         if (vk->pb_p_down_epi)     vk->DestroyPipeline(vk->dev, vk->pb_p_down_epi, NULL);
-        for (int mt = 0; mt < 3; mt++) {
+        for (int mt = 0; mt < 4; mt++) {
             for (int c = 0; c < 4; c++) {
                 if (vk->pb_p_coop[mt][c]) vk->DestroyPipeline(vk->dev, vk->pb_p_coop[mt][c], NULL);
                 vk->pb_p_coop[mt][c] = VK_NULL_HANDLE;
@@ -1269,6 +1872,7 @@ static void qvk_destroy_pass_b_pipelines(q4_tier2_gpu_vk_t *vk) {
     vk->pb_p_prep_x       = VK_NULL_HANDLE;
     vk->pb_p_zero_y       = VK_NULL_HANDLE;
     vk->pb_p_reduce_y_act = VK_NULL_HANDLE;
+    vk->pb_p_audit_copy   = VK_NULL_HANDLE;
     vk->pb_p_swiglu       = VK_NULL_HANDLE;
     vk->pb_p_down_epi     = VK_NULL_HANDLE;
     if (vk->pb_desc_pool && vk->DestroyDescriptorPool) {
@@ -2471,7 +3075,7 @@ static void qvk_get_stats_impl(const void *impl, q4_tier2_gpu_stats_t *out) {
     snprintf(out->device_name, sizeof(out->device_name), "%s", vk->props.deviceName);
     snprintf(out->backend_name, sizeof(out->backend_name), "%s", "vulkan-1.4");
     out->hpm_active       = vk->hpm_active;
-    out->hpm_bytes        = vk->hpm_active ? vk->hpm_layout.total_bytes : 0u;
+    out->hpm_bytes        = vk->hpm_active ? vk->scratch_bytes : 0u;
     out->sg_rotate        = vk->use_sg_rotate;
 }
 
@@ -2613,11 +3217,12 @@ static int qvk_bind_pass_b_buffers_impl(void *impl,
     if (verbose) {
         fprintf(stderr,
                 "[q4-npu] pass_b_gpu: bound zero-copy arena x_moe_bda=0x%016" PRIx64
-                " y_gpu_bda=0x%016" PRIx64 " (%.2f MiB) meta=2.00 MiB hpm=%s(%.2f MiB)\n",
+                " y_gpu_bda=0x%016" PRIx64 " (%.2f MiB) meta=2.00 MiB hpm=%s(%.2f MiB) mode=%s\n",
                 vk->pb_x_moe_bda, vk->pb_ygpu_bda,
                 (double)ygpu_size_bytes / (1024.0 * 1024.0),
                 vk->hpm_active ? "tile" : "dev_local",
-                (double)vk->pb_hpm_layout.total_bytes / (1024.0 * 1024.0));
+                (double)vk->scratch_bytes / (1024.0 * 1024.0),
+                vk->pb_use_int8 ? "v2-int8" : "v2-fp16");
     }
     return 0;
 
@@ -2793,20 +3398,58 @@ static uint32_t qvk_pb_build_active_csr(const uint16_t *pair_tok,
     return n_act;
 }
 
-static int qvk_submit_pass_b_async_impl(void *impl,
+static int qvk_submit_pass_b_async_mode(q4_tier2_gpu_vk_t *vk,
+                                        bool force_i8,
                                         uint32_t s_tok,
+                                        uint32_t x_moe_tok_off,
+                                        size_t   ygpu_byte_off,
                                         const q4_pass_b_gpu_expert_t *experts,
                                         uint32_t n_experts,
                                         const uint16_t *csr_tok,
                                         const float *csr_w) {
-    q4_tier2_gpu_vk_t *vk = (q4_tier2_gpu_vk_t *)impl;
     if (!vk || vk->device_lost || !vk->has_coop_pass_b || !vk->pb_buffers_bound ||
         vk->has_inflight || vk->pb_has_inflight ||
         !experts || n_experts == 0u || !csr_tok || !csr_w ||
         s_tok == 0u || s_tok > Q4_TWO_PASS_KSUPER_2048 ||
-        vk->pb_ygpu_size < (size_t)s_tok * QVK_DIM * sizeof(float)) {
+        (ygpu_byte_off & 127u) != 0u) {
         return -1;
     }
+    if (force_i8 && !vk->has_coop_pass_b_i8)   return -1;
+    if (!force_i8 && !vk->has_coop_pass_b_fp16) return -1;
+    const size_t slice_bytes = (size_t)s_tok * QVK_DIM * sizeof(float);
+    const uint64_t x_moe_base_off = vk->pb_x_moe_bda - vk->pb_arena_bda;
+    if ((uint64_t)x_moe_tok_off * QVK_DIM * sizeof(float) + (uint64_t)slice_bytes >
+        (uint64_t)vk->pb_arena_size - x_moe_base_off) {
+        return -1;
+    }
+    const uint64_t x_moe_bda = vk->pb_x_moe_bda + (uint64_t)x_moe_tok_off * QVK_DIM * sizeof(float);
+    uint64_t ygpu_bda = vk->pb_ygpu_bda + (uint64_t)ygpu_byte_off;
+    if (ygpu_byte_off == 0u) {
+        if (vk->pb_ygpu_size < slice_bytes) return -1;
+    } else if (vk->pb_ygpu_buf == VK_NULL_HANDLE) {
+        /* Aliased inside pb_arena_buf (dense_io_off + ygpu_byte_off): validate within arena! */
+        const uint64_t y_base_off = vk->pb_ygpu_bda - vk->pb_arena_bda;
+        if ((uint64_t)ygpu_byte_off > (uint64_t)vk->pb_arena_size - y_base_off ||
+            (uint64_t)slice_bytes > (uint64_t)vk->pb_arena_size - y_base_off - (uint64_t)ygpu_byte_off) {
+            return -1;
+        }
+    } else {
+        if (ygpu_byte_off > vk->pb_ygpu_size || slice_bytes > vk->pb_ygpu_size - ygpu_byte_off) {
+            return -1;
+        }
+    }
+
+    /* #1247 Phase 1: Sort Pass B expert jobs descending by csr_cnt for pure M64/M48/M32/M16 tiers */
+    q4_pass_b_gpu_expert_t sorted_stack[QVK_PB_V2_MAX_SORT_EX];
+    q4_pass_b_gpu_expert_t *sorted_heap = NULL;
+    q4_pass_b_gpu_expert_t *sorted_ex   = sorted_stack;
+    if (n_experts > QVK_PB_V2_MAX_SORT_EX) {
+        sorted_heap = (q4_pass_b_gpu_expert_t *)malloc((size_t)n_experts * sizeof(*sorted_heap));
+        if (!sorted_heap) return -1;
+        sorted_ex = sorted_heap;
+    }
+    memcpy(sorted_ex, experts, (size_t)n_experts * sizeof(*sorted_ex));
+    q4_tier2_gpu_vk_sort_pb_jobs(sorted_ex, n_experts);
 
     const uint64_t t0 = q4_now_ns();
     qvk_set_perf_hint(vk, true);
@@ -2825,10 +3468,13 @@ static int qvk_submit_pass_b_async_impl(void *impl,
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vk->BeginCommandBuffer(vk->cmd, &cbbi) != VK_SUCCESS) goto fail_submit;
 
-    const bool pb_prof_hw = (vk->pb_qpool != VK_NULL_HANDLE);
-    bool pb_prof_sb0_h1   = false;
-    if (pb_prof_hw) {
-        vk->CmdResetQueryPool(vk->cmd, vk->pb_qpool, 0u, QVK_PB_PROF_SLOTS);
+    const bool pb_prof_span = (vk->pb_qpool != VK_NULL_HANDLE);
+    const bool pb_prof_hw   = pb_prof_span && (vk->verbose || vk->prof_enabled);
+    bool pb_prof_sb0_h1     = false;
+    if (pb_prof_span) {
+        vk->CmdResetQueryPool(vk->cmd, vk->pb_qpool,
+                              pb_prof_hw ? 0u : 16u,
+                              pb_prof_hw ? QVK_PB_PROF_SLOTS : 2u);
     }
 
     if (vk->hpm_active && vk->CmdBindTileMemoryQCOM) {
@@ -2840,26 +3486,27 @@ static int qvk_submit_pass_b_async_impl(void *impl,
     }
 
     /* Zero y_gpu[s_tok, 2048] ONCE per layer via coalesced vec4 stores (0 RMW on inactive tokens!) */
+    if (pb_prof_span) {
+        vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk->pb_qpool, 16u);
+    }
     if (pb_prof_hw) {
         vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk->pb_qpool, 0u);
     }
     {
         qvk_fitq_push_t zpush;
         memset(&zpush, 0, sizeof(zpush));
-        zpush.buf1_bda = vk->pb_ygpu_bda;
+        zpush.buf1_bda = ygpu_bda;
         vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_zero_y);
         vk->CmdPushConstants(vk->cmd, vk->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(zpush), &zpush);
         vk->CmdDispatch(vk->cmd, QVK_DIM / 256u, s_tok, 1u);
     }
 
-    const q4_vk_pb_hpm_layout_t *hl = &vk->pb_hpm_layout;
-    const uint64_t bda_xmeta   = vk->scratch_bda + (uint64_t)hl->off_x_meta;
-    const uint64_t bda_hmeta   = vk->scratch_bda + (uint64_t)hl->off_h_meta;
-    const uint64_t bda_ypair   = vk->scratch_bda + (uint64_t)hl->off_y_pair;
-    const uint32_t f16_ht      = hl->off_h_t    >> 1u;
-    const uint32_t f16_xt      = hl->off_x_t    >> 1u;
-    const uint32_t f16_cgut    = hl->off_c_gu_t >> 1u;
-    const uint32_t f16_cdnt    = hl->off_c_dn_t >> 1u;
+    const bool     use_i8    = force_i8;
+    const q4_vk_pb_v2_slab_plan_t *v2p = use_i8 ? &vk->pb_v2_plan_i8 : &vk->pb_v2_plan_fp16;
+    const uint32_t elem_sh   = use_i8 ? 2u : 1u; /* FP16: byte>>1; INT8: u32/i32 byte>>2 */
+    const uint64_t bda_xmeta = vk->scratch_bda + (uint64_t)v2p->off_x_meta;
+    const uint64_t bda_hmeta = vk->scratch_bda + (uint64_t)v2p->off_h_meta;
+    const uint64_t bda_ypair = vk->scratch_bda + (uint64_t)v2p->off_y_pair;
 
     uint32_t meta_cursor  = 0u;
     uint32_t subbatch_idx = 0u;
@@ -2872,44 +3519,69 @@ static int qvk_submit_pass_b_async_impl(void *impl,
     uint64_t exp_hits     = 0ULL;
     uint64_t exp_misses   = 0ULL;
 
+    typedef struct qvk_pb_v2_strip_plan_s {
+        const qvk_fitq_exp_cache_entry_t *ce;
+        uint64_t tids_bda;
+        uint64_t rw_bda;
+        uint32_t s_m;
+        uint32_t m_pad;
+        uint32_t m_tier;
+        uint32_t g_xs;
+        uint32_t u_xs;
+        uint32_t g_xs_col_off;
+        uint32_t u_xs_col_off;
+        uint32_t strip_col_off;
+        uint32_t rchunk_pair_base;
+        bool     gu_same_x;
+    } qvk_pb_v2_strip_plan_t;
+
     while (ei_cur < n_experts) {
-        if (experts[ei_cur].csr_cnt == 0u) {
+        if (sorted_ex[ei_cur].csr_cnt == 0u) {
             ei_cur++;
             tok_sub_cur = 0u;
             continue;
         }
 
-        qvk_pb_xslot_desc_t sb_xdesc[QVK_PB_CAP_XSLOTS];
-        qvk_pb_strip_meta_t sb_smeta[QVK_PB_CAP_STRIPS];
-        qvk_pb_gemm_task_t  gu_raw[2u * QVK_PB_CAP_STRIPS];
-        uint8_t             gu_bkt[2u * QVK_PB_CAP_STRIPS];
-        qvk_pb_gemm_task_t  dn_raw[QVK_PB_CAP_STRIPS];
-        uint8_t             dn_bkt[QVK_PB_CAP_STRIPS];
-        uint16_t            h0_pair_tok[QVK_PB_CAP_HALF_PAIRS];
-        uint16_t            h1_pair_tok[QVK_PB_CAP_HALF_PAIRS];
-        uint32_t            gu_cnt[12];
-        uint32_t            dn_cnt[12];
+        qvk_pb_v2_strip_plan_t sb_plan[QVK_PB_V2_MAX_STRIPS];
+        qvk_pb_xslot_desc_t    sb_xdesc[QVK_PB_V2_MAX_XSLOTS];
+        qvk_pb_strip_meta_t    sb_smeta[QVK_PB_V2_MAX_STRIPS];
+        qvk_pb_gemm_task_t     gu_raw[2u * QVK_PB_V2_MAX_STRIPS];
+        uint8_t                gu_bkt[2u * QVK_PB_V2_MAX_STRIPS];
+        qvk_pb_gemm_task_t     dn_raw[QVK_PB_V2_MAX_STRIPS];
+        uint8_t                dn_bkt[QVK_PB_V2_MAX_STRIPS];
+        uint16_t               sb_pair_tok[QVK_PB_V2_MAX_SB_PAIRS];
+        uint32_t               gu_cnt[16];
+        uint32_t               dn_cnt[16];
+        uint32_t               rc_strip_start[QVK_PB_V2_MAX_RCHUNKS];
+        uint32_t               rc_strip_cnt[QVK_PB_V2_MAX_RCHUNKS];
+        uint32_t               rc_pair_start[QVK_PB_V2_MAX_RCHUNKS];
+        uint32_t               rc_pairs[QVK_PB_V2_MAX_RCHUNKS];
+        uint32_t               rc_m_max[QVK_PB_V2_MAX_RCHUNKS];
+        uint32_t               rc_off_csr[QVK_PB_V2_MAX_RCHUNKS];
+        uint32_t               rc_n_act[QVK_PB_V2_MAX_RCHUNKS];
         memset(gu_cnt, 0, sizeof(gu_cnt));
         memset(dn_cnt, 0, sizeof(dn_cnt));
+        memset(rc_strip_start, 0, sizeof(rc_strip_start));
+        memset(rc_strip_cnt,   0, sizeof(rc_strip_cnt));
+        memset(rc_pair_start,  0, sizeof(rc_pair_start));
+        memset(rc_pairs,       0, sizeof(rc_pairs));
+        memset(rc_m_max,       0, sizeof(rc_m_max));
+        memset(rc_off_csr,     0, sizeof(rc_off_csr));
+        memset(rc_n_act,       0, sizeof(rc_n_act));
 
-        uint32_t n_strips    = 0u;
-        uint32_t n_xs        = 0u;
-        uint32_t h0_strips   = 0u;
-        uint32_t h0_pairs    = 0u;
-        uint32_t h0_m_max    = 0u;
-        uint32_t h1_strips   = 0u;
-        uint32_t h1_pairs    = 0u;
-        uint32_t h1_m_max    = 0u;
-        bool     in_half1    = false;
-        uint32_t n_gu_raw    = 0u;
-        uint32_t n_dn_raw    = 0u;
-        uint32_t sb_mpad_max = 0u;
+        uint32_t n_strips       = 0u;
+        uint32_t n_xs           = 0u;
+        uint32_t sum_xs_cols    = 0u;
+        uint32_t sum_strip_cols = 0u;
+        uint32_t sb_pairs       = 0u;
+        uint32_t sb_mpad_max    = 0u;
+        uint32_t n_rchunks      = 0u;
 
-        /* Reserve space in persistent pb_meta_map for variable tok_ids + router_w slices first */
         uint32_t cur = qvk_align64(meta_cursor);
 
-        while (ei_cur < n_experts && n_strips < QVK_PB_CAP_STRIPS) {
-            const q4_pass_b_gpu_expert_t *ex = &experts[ei_cur];
+        /* Pass 1: Greedily pack strips into dynamic HPM slab (up to 64 strips / 64 xslots / 2048 pairs) */
+        while (ei_cur < n_experts && n_strips < v2p->max_strips) {
+            const q4_pass_b_gpu_expert_t *ex = &sorted_ex[ei_cur];
             if (tok_sub_cur >= ex->csr_cnt) {
                 ei_cur++;
                 tok_sub_cur = 0u;
@@ -2923,28 +3595,54 @@ static int qvk_submit_pass_b_async_impl(void *impl,
             const uint32_t need_xs   = gu_same_x ? 1u : 2u;
             const uint32_t rem_m     = ex->csr_cnt - tok_sub_cur;
             const uint32_t s_m       = (rem_m > QVK_PB_STRIP_MAX_M) ? QVK_PB_STRIP_MAX_M : rem_m;
+            uint32_t m_tier = 3u;
+            const uint32_t m_pad     = q4_tier2_gpu_vk_pb_v2_pick_strip_m(s_m, &m_tier);
 
-            if (n_strips > 0u && n_xs + need_xs > QVK_PB_CAP_XSLOTS) {
+            if (n_strips > 0u && n_xs + need_xs > v2p->max_xslots) {
                 break;
             }
-            bool use_half1 = in_half1;
-            if (!use_half1 && h0_pairs + s_m > QVK_PB_CAP_HALF_PAIRS) {
-                use_half1 = true;
-            }
-            if (use_half1 && h1_pairs + s_m > QVK_PB_CAP_HALF_PAIRS) {
+            if (n_strips > 0u && sb_pairs + s_m > QVK_PB_V2_MAX_SB_PAIRS) {
                 break;
+            }
+            const uint32_t next_xs_cols    = sum_xs_cols + need_xs * m_pad;
+            const uint32_t next_strip_cols = sum_strip_cols + m_pad;
+            if (!q4_tier2_gpu_vk_pb_v2_subbatch_fits(v2p, next_xs_cols, next_strip_cols,
+                                                     NULL, NULL, NULL, NULL)) {
+                if (n_strips == 0u) goto fail_record;
+                break;
+            }
+
+            /* Determine Stage-4 reduce chunk (<= y_pair_cap_pairs per chunk, <= 8 chunks) */
+            uint32_t rc_idx = (n_rchunks == 0u) ? 0u : (n_rchunks - 1u);
+            bool new_chunk  = (n_rchunks == 0u);
+            if (!new_chunk && rc_pairs[rc_idx] + s_m > v2p->y_pair_cap_pairs) {
+                if (n_rchunks >= QVK_PB_V2_MAX_RCHUNKS) {
+                    if (n_strips == 0u) goto fail_record;
+                    break;
+                }
+                rc_idx    = n_rchunks;
+                new_chunk = true;
             }
 
             const uint32_t off_tids = qvk_align64(cur);
             const uint32_t off_rw   = qvk_align64(off_tids + s_m * (uint32_t)sizeof(uint32_t));
             const uint32_t next_cur = qvk_align64(off_rw   + s_m * (uint32_t)sizeof(float));
-            if (next_cur + 32768u > QVK_PB_META_BYTES) goto fail_record;
+            if (next_cur + 65536u > QVK_PB_META_BYTES) {
+                if (n_strips == 0u) goto fail_record;
+                break;
+            }
             cur = next_cur;
 
-            in_half1 = use_half1;
-            const uint32_t half_pair_base = use_half1 ? h1_pairs : h0_pairs;
-            uint16_t      *half_ptok_dst  = use_half1 ? h1_pair_tok : h0_pair_tok;
+            if (new_chunk) {
+                rc_strip_start[rc_idx] = n_strips;
+                rc_strip_cnt[rc_idx]   = 0u;
+                rc_pair_start[rc_idx]  = sb_pairs;
+                rc_pairs[rc_idx]       = 0u;
+                rc_m_max[rc_idx]       = 0u;
+                n_rchunks              = rc_idx + 1u;
+            }
 
+            const uint32_t chunk_pair_base = rc_pairs[rc_idx];
             uint32_t *tids_dst = (uint32_t *)(void *)(vk->pb_meta_map + off_tids);
             float    *rw_dst   = (float    *)(void *)(vk->pb_meta_map + off_rw);
             const uint32_t csr_base = ex->csr_off + tok_sub_cur;
@@ -2953,77 +3651,119 @@ static int qvk_submit_pass_b_async_impl(void *impl,
                 if (tok >= s_tok) goto fail_record;
                 tids_dst[k] = tok;
                 rw_dst[k]   = csr_w[csr_base + k];
-                half_ptok_dst[half_pair_base + k] = (uint16_t)tok;
+                sb_pair_tok[sb_pairs + k] = (uint16_t)tok;
             }
 
-            const uint64_t tids_bda = vk->pb_meta_bda + (uint64_t)off_tids;
-            const uint64_t rw_bda   = vk->pb_meta_bda + (uint64_t)off_rw;
-            const uint32_t m_tier   = (s_m <= 16u) ? 0u : ((s_m <= 32u) ? 1u : 2u);
-            const uint32_t m_pad    = (m_tier == 0u) ? 16u : ((m_tier == 1u) ? 32u : 64u);
-            if (m_pad > sb_mpad_max) sb_mpad_max = m_pad;
-
-            /* #944: Fused Stage 0 writes directly to HPM X^T (Phase A[0..6 MiB], 0 xpose!) */
-            const uint32_t g_xs        = n_xs++;
-            const uint32_t g_xt_f16    = f16_xt + g_xs * (QVK_DIM * 64u);
-            const uint32_t g_xmeta_off = g_xs * 64u;
-            sb_xdesc[g_xs].insign_bda  = ce->g_ins_bda;
-            sb_xdesc[g_xs].tok_ids_bda = tids_bda;
-            sb_xdesc[g_xs].m_cnt       = s_m;
-            sb_xdesc[g_xs].rot_in      = ce->g_rot_in;
-            sb_xdesc[g_xs].x_base_f16  = g_xt_f16;
-            sb_xdesc[g_xs].x_meta_off  = g_xmeta_off;
-
-            uint32_t u_xs        = g_xs;
-            uint32_t u_xt_f16    = g_xt_f16;
-            uint32_t u_xmeta_off = g_xmeta_off;
+            const uint32_t si = n_strips++;
+            qvk_pb_v2_strip_plan_t *sp = &sb_plan[si];
+            sp->ce               = ce;
+            sp->tids_bda         = vk->pb_meta_bda + (uint64_t)off_tids;
+            sp->rw_bda           = vk->pb_meta_bda + (uint64_t)off_rw;
+            sp->s_m              = s_m;
+            sp->m_pad            = m_pad;
+            sp->m_tier           = m_tier;
+            sp->gu_same_x        = gu_same_x;
+            sp->g_xs             = n_xs++;
+            sp->g_xs_col_off     = sum_xs_cols;
+            sum_xs_cols         += m_pad;
             if (!gu_same_x) {
-                u_xs = n_xs++;
-                u_xt_f16    = f16_xt + u_xs * (QVK_DIM * 64u);
-                u_xmeta_off = u_xs * 64u;
-                sb_xdesc[u_xs].insign_bda  = ce->u_ins_bda;
-                sb_xdesc[u_xs].tok_ids_bda = tids_bda;
-                sb_xdesc[u_xs].m_cnt       = s_m;
-                sb_xdesc[u_xs].rot_in      = ce->u_rot_in;
-                sb_xdesc[u_xs].x_base_f16  = u_xt_f16;
-                sb_xdesc[u_xs].x_meta_off  = u_xmeta_off;
+                sp->u_xs         = n_xs++;
+                sp->u_xs_col_off = sum_xs_cols;
+                sum_xs_cols     += m_pad;
+            } else {
+                sp->u_xs         = sp->g_xs;
+                sp->u_xs_col_off = sp->g_xs_col_off;
+            }
+            sp->strip_col_off    = sum_strip_cols;
+            sum_strip_cols      += m_pad;
+            sp->rchunk_pair_base = chunk_pair_base;
+
+            if (m_pad > sb_mpad_max) sb_mpad_max = m_pad;
+            rc_strip_cnt[rc_idx]++;
+            rc_pairs[rc_idx] += s_m;
+            if (s_m > rc_m_max[rc_idx]) rc_m_max[rc_idx] = s_m;
+            sb_pairs += s_m;
+
+            tok_sub_cur += s_m;
+            if (tok_sub_cur >= ex->csr_cnt) {
+                sum_experts++;
+                sum_bytes += ex->desc->total_bytes;
+                ei_cur++;
+                tok_sub_cur = 0u;
+            }
+        }
+        if (n_strips == 0u || sb_pairs == 0u) break;
+
+        /* Pass 2: Finalize exact dynamic HPM byte bases & populate descriptors/tasks */
+        uint32_t off_x_t = 0u, off_c_gu_t = 0u, off_h_t = 0u, off_c_dn_t = 0u;
+        if (!q4_tier2_gpu_vk_pb_v2_subbatch_fits(v2p, sum_xs_cols, sum_strip_cols,
+                                                 &off_x_t, &off_c_gu_t, &off_h_t, &off_c_dn_t)) {
+            goto fail_record;
+        }
+
+        uint32_t n_gu_raw = 0u;
+        uint32_t n_dn_raw = 0u;
+        for (uint32_t si = 0u; si < n_strips; si++) {
+            const qvk_pb_v2_strip_plan_t     *sp = &sb_plan[si];
+            const qvk_fitq_exp_cache_entry_t *ce = sp->ce;
+
+            const uint32_t g_xt_byte   = off_x_t    + sp->g_xs_col_off  * QVK_DIM * v2p->x_elem_bytes;
+            const uint32_t u_xt_byte   = off_x_t    + sp->u_xs_col_off  * QVK_DIM * v2p->x_elem_bytes;
+            const uint32_t g_cgut_byte = off_c_gu_t + sp->strip_col_off * 1024u   * v2p->c_elem_bytes;
+            const uint32_t u_cgut_byte = g_cgut_byte + sp->m_pad        * 512u    * v2p->c_elem_bytes;
+            const uint32_t h_t_byte    = off_h_t    + sp->strip_col_off * 512u    * v2p->x_elem_bytes;
+            const uint32_t d_cdnt_byte = off_c_dn_t + sp->strip_col_off * QVK_DIM * v2p->c_elem_bytes;
+
+            const uint32_t g_xt_el   = g_xt_byte   >> elem_sh;
+            const uint32_t u_xt_el   = u_xt_byte   >> elem_sh;
+            const uint32_t g_cgut_el = g_cgut_byte >> elem_sh;
+            const uint32_t u_cgut_el = u_cgut_byte >> elem_sh;
+            const uint32_t h_t_el    = h_t_byte    >> elem_sh;
+            const uint32_t d_cdnt_el = d_cdnt_byte >> elem_sh;
+
+            sb_xdesc[sp->g_xs].insign_bda  = ce->g_ins_bda;
+            sb_xdesc[sp->g_xs].tok_ids_bda = sp->tids_bda;
+            sb_xdesc[sp->g_xs].m_cnt       = sp->s_m;
+            sb_xdesc[sp->g_xs].rot_in      = (uint32_t)ce->g_rot_in | (sp->m_pad << 16u);
+            sb_xdesc[sp->g_xs].x_base_f16  = g_xt_el;
+            sb_xdesc[sp->g_xs].x_meta_off  = sp->g_xs_col_off;
+
+            if (!sp->gu_same_x) {
+                sb_xdesc[sp->u_xs].insign_bda  = ce->u_ins_bda;
+                sb_xdesc[sp->u_xs].tok_ids_bda = sp->tids_bda;
+                sb_xdesc[sp->u_xs].m_cnt       = sp->s_m;
+                sb_xdesc[sp->u_xs].rot_in      = (uint32_t)ce->u_rot_in | (sp->m_pad << 16u);
+                sb_xdesc[sp->u_xs].x_base_f16  = u_xt_el;
+                sb_xdesc[sp->u_xs].x_meta_off  = sp->u_xs_col_off;
             }
 
-            const uint32_t si         = n_strips++;
-            const uint32_t g_cgut_f16 = f16_cgut + (2u * si + 0u) * (512u * 64u);
-            const uint32_t u_cgut_f16 = f16_cgut + (2u * si + 1u) * (512u * 64u);
-            const uint32_t h_t_f16    = f16_ht   + si * (512u * 64u);
-            const uint32_t d_cdnt_f16 = f16_cdnt + si * (QVK_DIM * 64u);
-            const uint32_t h_meta_off = si * 64u;
-
-            /* Stage 1 Gate + Up GEMM tasks: read X^T (Region B), write C_gu^T (Region A) */
             {
-                const uint8_t bk = (uint8_t)(m_tier * 4u + (ce->g_code_id & 3u));
+                const uint8_t bk = (uint8_t)(sp->m_tier * 4u + (ce->g_code_id & 3u));
                 qvk_pb_gemm_task_t *gt = &gu_raw[n_gu_raw];
                 memset(gt, 0, sizeof(*gt));
                 gt->tiles_bda  = ce->g_tiles_bda;
-                gt->x_base_f16 = g_xt_f16;
-                gt->c_base_f16 = g_cgut_f16;
+                gt->x_base_f16 = g_xt_el;
+                gt->c_base_f16 = g_cgut_el;
                 gu_bkt[n_gu_raw++] = bk;
                 gu_cnt[bk]++;
             }
             {
-                const uint8_t bk = (uint8_t)(m_tier * 4u + (ce->u_code_id & 3u));
+                const uint8_t bk = (uint8_t)(sp->m_tier * 4u + (ce->u_code_id & 3u));
                 qvk_pb_gemm_task_t *ut = &gu_raw[n_gu_raw];
                 memset(ut, 0, sizeof(*ut));
                 ut->tiles_bda  = ce->u_tiles_bda;
-                ut->x_base_f16 = u_xt_f16;
-                ut->c_base_f16 = u_cgut_f16;
+                ut->x_base_f16 = u_xt_el;
+                ut->c_base_f16 = u_cgut_el;
                 gu_bkt[n_gu_raw++] = bk;
                 gu_cnt[bk]++;
             }
-            /* Stage 3 Down GEMM task: read H^T (Perm), write C_down^T (Region A) */
             {
-                const uint8_t bk = (uint8_t)(m_tier * 4u + (ce->d_code_id & 3u));
+                const uint8_t bk = (uint8_t)(sp->m_tier * 4u + (ce->d_code_id & 3u));
                 qvk_pb_gemm_task_t *dt = &dn_raw[n_dn_raw];
                 memset(dt, 0, sizeof(*dt));
                 dt->tiles_bda  = ce->d_tiles_bda;
-                dt->x_base_f16 = h_t_f16;
-                dt->c_base_f16 = d_cdnt_f16;
+                dt->x_base_f16 = h_t_el;
+                dt->c_base_f16 = d_cdnt_el;
                 dn_bkt[n_dn_raw++] = bk;
                 dn_cnt[bk]++;
             }
@@ -3037,16 +3777,16 @@ static int qvk_submit_pass_b_async_impl(void *impl,
             sm->d_insign_bda = ce->d_ins_bda;
             sm->d_srow_bda   = ce->d_srow_bda;
             sm->d_os_bda     = ce->d_os_bda;
-            sm->router_w_bda = rw_bda;
-            sm->g_cbase_f16  = g_cgut_f16;
-            sm->u_cbase_f16  = u_cgut_f16;
-            sm->h_base_f16   = h_t_f16;
-            sm->d_cbase_f16  = d_cdnt_f16;
-            sm->g_xmeta_off  = g_xmeta_off;
-            sm->u_xmeta_off  = u_xmeta_off;
-            sm->h_meta_off   = h_meta_off;
-            sm->pair_base    = half_pair_base;
-            sm->m_cnt        = s_m;
+            sm->router_w_bda = sp->rw_bda;
+            sm->g_cbase_f16  = g_cgut_el;
+            sm->u_cbase_f16  = u_cgut_el;
+            sm->h_base_f16   = h_t_el;
+            sm->d_cbase_f16  = d_cdnt_el;
+            sm->g_xmeta_off  = sp->g_xs_col_off;
+            sm->u_xmeta_off  = sp->u_xs_col_off;
+            sm->h_meta_off   = sp->strip_col_off;
+            sm->pair_base    = sp->rchunk_pair_base;
+            sm->m_cnt        = sp->s_m;
             sm->rot_packed0  = (uint32_t)ce->g_rot_out | ((uint32_t)ce->u_rot_out << 16);
             sm->rot_packed1  = (uint32_t)ce->d_rot_in  | ((uint32_t)ce->d_rot_out << 16);
             sm->g_unit       = ce->g_unit;
@@ -3055,72 +3795,47 @@ static int qvk_submit_pass_b_async_impl(void *impl,
             sm->u_c256_eff   = ce->u_c256_eff;
             sm->d_unit       = ce->d_unit;
             sm->d_c256_eff   = ce->d_c256_eff;
-
-            if (use_half1) {
-                h1_strips++;
-                h1_pairs += s_m;
-                if (s_m > h1_m_max) h1_m_max = s_m;
-            } else {
-                h0_strips++;
-                h0_pairs += s_m;
-                if (s_m > h0_m_max) h0_m_max = s_m;
-            }
-
-            tok_sub_cur += s_m;
-            if (tok_sub_cur >= ex->csr_cnt) {
-                sum_experts++;
-                sum_bytes += ex->desc->total_bytes;
-                ei_cur++;
-                tok_sub_cur = 0u;
-            }
+            sm->strip_m      = sp->m_pad;
         }
-        const uint32_t sb_pairs = h0_pairs + h1_pairs;
-        if (n_strips == 0u || sb_pairs == 0u) break;
 
         /* Pack xdesc, gu_tasks, smeta, dn_tasks, and compact active-token CSRs into pb_meta_map */
-        const uint32_t off_xdesc    = qvk_align64(cur);
-        const uint32_t off_gu       = qvk_align64(off_xdesc + n_xs     * (uint32_t)sizeof(qvk_pb_xslot_desc_t));
-        const uint32_t off_smeta    = qvk_align64(off_gu    + n_gu_raw * (uint32_t)sizeof(qvk_pb_gemm_task_t));
-        const uint32_t off_dn       = qvk_align64(off_smeta + n_strips * (uint32_t)sizeof(qvk_pb_strip_meta_t));
-        const uint32_t off_csr0     = qvk_align64(off_dn    + n_dn_raw * (uint32_t)sizeof(qvk_pb_gemm_task_t));
-        const uint32_t csr_max_need = qvk_align64(4u * h0_pairs * (uint32_t)sizeof(uint32_t)) +
-                                      qvk_align64(4u * h1_pairs * (uint32_t)sizeof(uint32_t));
-        if (off_csr0 + csr_max_need > QVK_PB_META_BYTES) goto fail_record;
+        const uint32_t off_xdesc = qvk_align64(cur);
+        const uint32_t off_gu    = qvk_align64(off_xdesc + n_xs     * (uint32_t)sizeof(qvk_pb_xslot_desc_t));
+        const uint32_t off_smeta = qvk_align64(off_gu    + n_gu_raw * (uint32_t)sizeof(qvk_pb_gemm_task_t));
+        const uint32_t off_dn    = qvk_align64(off_smeta + n_strips * (uint32_t)sizeof(qvk_pb_strip_meta_t));
+        uint32_t csr_cur         = qvk_align64(off_dn    + n_dn_raw * (uint32_t)sizeof(qvk_pb_gemm_task_t));
+        const uint32_t csr_max_need = qvk_align64(4u * sb_pairs * (uint32_t)sizeof(uint32_t)) + n_rchunks * 64u;
+        if (csr_cur + csr_max_need > QVK_PB_META_BYTES) goto fail_record;
 
         uint8_t *mbase = vk->pb_meta_map;
         memcpy(mbase + off_xdesc, sb_xdesc, (size_t)n_xs     * sizeof(qvk_pb_xslot_desc_t));
         memcpy(mbase + off_smeta, sb_smeta, (size_t)n_strips * sizeof(qvk_pb_strip_meta_t));
 
         qvk_pb_gemm_task_t *gu_dst = (qvk_pb_gemm_task_t *)(void *)(mbase + off_gu);
-        uint32_t gu_off[12], gu_cur[12];
+        uint32_t gu_off[16], gu_cur[16];
         uint32_t gacc = 0u;
-        for (int bi = 0; bi < 12; bi++) { gu_off[bi] = gu_cur[bi] = gacc; gacc += gu_cnt[bi]; }
+        for (int bi = 0; bi < 16; bi++) { gu_off[bi] = gu_cur[bi] = gacc; gacc += gu_cnt[bi]; }
         for (uint32_t i = 0u; i < n_gu_raw; i++) {
             gu_dst[gu_cur[gu_bkt[i]]++] = gu_raw[i];
         }
 
         qvk_pb_gemm_task_t *dn_dst = (qvk_pb_gemm_task_t *)(void *)(mbase + off_dn);
-        uint32_t dn_off[12], dn_cur[12];
+        uint32_t dn_off[16], dn_cur[16];
         uint32_t dacc = 0u;
-        for (int bi = 0; bi < 12; bi++) { dn_off[bi] = dn_cur[bi] = dacc; dacc += dn_cnt[bi]; }
+        for (int bi = 0; bi < 16; bi++) { dn_off[bi] = dn_cur[bi] = dacc; dacc += dn_cnt[bi]; }
         for (uint32_t i = 0u; i < n_dn_raw; i++) {
             dn_dst[dn_cur[dn_bkt[i]]++] = dn_raw[i];
         }
 
-        const uint32_t n_act0 = qvk_pb_build_active_csr(
-            h0_pair_tok, h0_pairs, s_tok, vk->h_pb_tok_slot,
-            (uint32_t *)(void *)(mbase + off_csr0));
-        const uint32_t off_csr1 = qvk_align64(off_csr0 + (3u * n_act0 + h0_pairs) * (uint32_t)sizeof(uint32_t));
-        uint32_t n_act1 = 0u;
-        uint32_t end_meta = off_csr1;
-        if (h1_strips > 0u) {
-            n_act1 = qvk_pb_build_active_csr(
-                h1_pair_tok, h1_pairs, s_tok, vk->h_pb_tok_slot,
-                (uint32_t *)(void *)(mbase + off_csr1));
-            end_meta = qvk_align64(off_csr1 + (3u * n_act1 + h1_pairs) * (uint32_t)sizeof(uint32_t));
+        for (uint32_t rc = 0u; rc < n_rchunks; rc++) {
+            rc_off_csr[rc] = csr_cur;
+            rc_n_act[rc]   = qvk_pb_build_active_csr(
+                sb_pair_tok + rc_pair_start[rc], rc_pairs[rc], s_tok, vk->h_pb_tok_slot,
+                (uint32_t *)(void *)(mbase + csr_cur));
+            csr_cur = qvk_align64(csr_cur + (3u * rc_n_act[rc] + rc_pairs[rc]) * (uint32_t)sizeof(uint32_t));
         }
-        if (end_meta > QVK_PB_META_BYTES) goto fail_record;
-        meta_cursor = end_meta;
+        if (csr_cur > QVK_PB_META_BYTES) goto fail_record;
+        meta_cursor = csr_cur;
 
         /* Fence HPM reuse between consecutive sub-batches inside the single cmdbuf */
         if (subbatch_idx > 0u) {
@@ -3130,22 +3845,23 @@ static int qvk_submit_pass_b_async_impl(void *impl,
         }
 
         const bool prof_this_sb = pb_prof_hw && (subbatch_idx == 0u);
-        if (prof_this_sb) pb_prof_sb0_h1 = (h1_strips > 0u);
+        if (prof_this_sb) pb_prof_sb0_h1 = (n_rchunks > 1u);
 
-        /* Bind HPM scratch_buf descriptor set once for Stages 0a..4b Half 0 */
+        /* Bind HPM scratch_buf descriptor set once for Stages 0..4a chunk 0 */
         vk->CmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_pipe_layout,
                                   0u, 1u, &vk->pb_desc_set, 0u, NULL);
 
-        /* ---- Stage 0 (#944 Fused): vk_pb_prep_x_f16 (T=8/WG, REG8 FWHT -> direct HPM X^T + x_meta) ---- */
+        /* ---- Stage 0: prep_x (FP16: T=8/WG 9 KiB LDS; INT8: T=4/WG 9 KiB LDS) -> packed X^T + x_meta ---- */
         qvk_pb_push_t push;
         memset(&push, 0, sizeof(push));
         push.meta_bda = vk->pb_meta_bda + (uint64_t)off_xdesc;
-        push.buf0_bda = vk->pb_x_moe_bda;
+        push.buf0_bda = x_moe_bda;
         push.aux0_bda = bda_xmeta;
         push.param0   = n_xs;
-        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_prep_x);
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            use_i8 ? vk->pb_p_prep_x_i8 : vk->pb_p_prep_x);
         vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-        vk->CmdDispatch(vk->cmd, (sb_mpad_max + 7u) >> 3u, n_xs, 1u);
+        vk->CmdDispatch(vk->cmd, use_i8 ? ((sb_mpad_max + 3u) >> 2u) : ((sb_mpad_max + 7u) >> 3u), n_xs, 1u);
 
         qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         if (prof_this_sb) {
@@ -3153,19 +3869,20 @@ static int qvk_submit_pass_b_async_impl(void *impl,
             vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 2u);
         }
 
-        /* ---- Stage 1: Gate + Up Multi-Wave CoopMat FP16 GEMM (X^T -> C_gu^T in Phase A, 0 inter-bucket barriers!) ---- */
+        /* ---- Stage 1: Gate + Up Multi-Wave CoopMat GEMM (4 M-tiers M16/M32/M48/M64 x 4 codes) ---- */
         memset(&push, 0, sizeof(push));
         push.meta_bda = vk->pb_meta_bda + (uint64_t)off_gu;
-        push.param0   = 128u;        /* n_ktiles = 2048 / 16 */
-        push.param1   = 8u;          /* n_tiles_x = 512 / 64 */
-        push.param2   = 2048u;       /* k_elems */
-        push.param3   = 8u * 4096u;  /* c_stride */
-        for (uint32_t mt = 0u; mt < 3u; mt++) {
+        push.param0   = use_i8 ? 64u : 128u; /* K/32 (INT8) or K/16 (FP16) */
+        push.param1   = 8u;                  /* n_tiles_x = 512 / 64 */
+        push.param2   = 2048u;               /* k_elems */
+        push.param3   = 8u * 4096u;
+        for (uint32_t mt = 0u; mt < 4u; mt++) {
             for (uint32_t ci = 0u; ci < 4u; ci++) {
                 uint32_t bk = mt * 4u + ci;
                 if (gu_cnt[bk] == 0u) continue;
                 push.param4 = gu_off[bk];
-                vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop[mt][ci]);
+                vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    use_i8 ? vk->pb_p_coop_i8[mt][ci] : vk->pb_p_coop[mt][ci]);
                 vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                 vk->CmdDispatch(vk->cmd, 8u, gu_cnt[bk], 1u);
             }
@@ -3177,17 +3894,18 @@ static int qvk_submit_pass_b_async_impl(void *impl,
             vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 4u);
         }
 
-        /* ---- Stage 2 (#944 Fused): vk_pb_swiglu_f16 (T=8/WG, C_gu^T -> REG8 FWHT -> direct H^T + h_meta) ---- */
+        /* ---- Stage 2: swiglu (T=4/WG, single reused <=9 KiB LDS, 3 WGs/SP = 12 waves!) -> top-anchored H^T ---- */
         memset(&push, 0, sizeof(push));
         push.meta_bda = vk->pb_meta_bda + (uint64_t)off_smeta;
         push.aux0_bda = bda_xmeta;
         push.aux1_bda = bda_hmeta;
         push.param0   = n_strips;
-        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_swiglu);
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            use_i8 ? vk->pb_p_swiglu_i8 : vk->pb_p_swiglu);
         vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-        vk->CmdDispatch(vk->cmd, (sb_mpad_max + 7u) >> 3u, n_strips, 1u);
+        vk->CmdDispatch(vk->cmd, (sb_mpad_max + 3u) >> 2u, n_strips, 1u);
 
-        /* Phase A (X^T & C_gu^T) read done -> Phase B (C_down^T & y_pair) reuses perm_end.. */
+        /* Phase A (X^T & C_gu^T) read done -> Phase B (C_down^T) reuses [meta_end..) while H^T stays live at top */
         qvk_cmd_barrier(vk,
                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -3196,103 +3914,84 @@ static int qvk_submit_pass_b_async_impl(void *impl,
             vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 6u);
         }
 
-        /* ---- Stage 3: Down Multi-Wave CoopMat FP16 GEMM (H^T[Perm] -> C_down^T[Phase B], 0 inter-bucket barriers!) ---- */
+        /* ---- Stage 3: Down Multi-Wave CoopMat GEMM (H^T[top] -> C_down^T[meta_end..]) ---- */
         memset(&push, 0, sizeof(push));
         push.meta_bda = vk->pb_meta_bda + (uint64_t)off_dn;
-        push.param0   = 32u;          /* n_ktiles = 512 / 16 */
-        push.param1   = 32u;          /* n_tiles_x = 2048 / 64 */
-        push.param2   = 512u;         /* k_elems */
-        push.param3   = 32u * 4096u;  /* c_stride */
-        for (uint32_t mt = 0u; mt < 3u; mt++) {
+        push.param0   = use_i8 ? 16u : 32u; /* 512/32 (INT8) or 512/16 (FP16) */
+        push.param1   = 32u;                /* n_tiles_x = 2048 / 64 */
+        push.param2   = 512u;               /* k_elems */
+        push.param3   = 32u * 4096u;
+        for (uint32_t mt = 0u; mt < 4u; mt++) {
             for (uint32_t ci = 0u; ci < 4u; ci++) {
                 uint32_t bk = mt * 4u + ci;
                 if (dn_cnt[bk] == 0u) continue;
                 push.param4 = dn_off[bk];
-                vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop[mt][ci]);
+                vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    use_i8 ? vk->pb_p_coop_i8[mt][ci] : vk->pb_p_coop[mt][ci]);
                 vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                 vk->CmdDispatch(vk->cmd, 32u, dn_cnt[bk], 1u);
             }
         }
 
-        qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        /* H^T at slab top is now DEAD -> full READ|WRITE barrier before Stage 4a aliases y_pair at slab top! */
+        qvk_cmd_barrier(vk,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         if (prof_this_sb) {
             vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 7u);
             vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 8u);
         }
 
-        /* ---- Stage 4a + 4b (#944 Fused Half 0: strips 0..h0_strips-1, C_down^T -> y_pair -> y_gpu) ---- */
-        memset(&push, 0, sizeof(push));
-        push.meta_bda = vk->pb_meta_bda + (uint64_t)off_smeta;
-        push.buf0_bda = bda_ypair;
-        push.aux0_bda = bda_hmeta;
-        push.param0   = h0_strips;
-        push.param4   = 0u;
-        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_down_epi);
-        vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-        vk->CmdDispatch(vk->cmd, (h0_m_max + 7u) >> 3u, h0_strips, 4u);
-
-        qvk_cmd_barrier(vk,
-                        VK_ACCESS_SHADER_WRITE_BIT,
-                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        if (prof_this_sb) {
-            vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 9u);
-            vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 10u);
-        }
-
-        if (n_act0 > 0u) {
-            qvk_fitq_push_t rpush;
-            memset(&rpush, 0, sizeof(rpush));
-            rpush.meta_bda = vk->pb_meta_bda + (uint64_t)off_csr0;
-            rpush.buf0_bda = bda_ypair;
-            rpush.buf1_bda = vk->pb_ygpu_bda;
-            rpush.param0   = n_act0;
-            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_reduce_y_act);
-            vk->CmdPushConstants(vk->cmd, vk->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(rpush), &rpush);
-            vk->CmdDispatch(vk->cmd, QVK_DIM / 256u, n_act0, 1u);
-        }
-        if (prof_this_sb) {
-            vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 11u);
-        }
-
-        /* ---- Stage 4a + 4b (#944 Fused Half 1: strips h0_strips..n_strips-1, iff sub-batch > 512 pairs) ---- */
-        if (h1_strips > 0u) {
-            qvk_cmd_barrier(vk,
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-            if (prof_this_sb) {
-                vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 12u);
+        /* ---- Stage 4a + 4b: Multi-chunk Down Epilogue + Active Reduce (<= y_pair_cap_pairs/chunk) ---- */
+        for (uint32_t rc = 0u; rc < n_rchunks; rc++) {
+            if (rc > 0u) {
+                qvk_cmd_barrier(vk,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                if (prof_this_sb && rc == 1u) {
+                    vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 12u);
+                }
+                vk->CmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_pipe_layout,
+                                          0u, 1u, &vk->pb_desc_set, 0u, NULL);
             }
-            vk->CmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_pipe_layout,
-                                      0u, 1u, &vk->pb_desc_set, 0u, NULL);
             memset(&push, 0, sizeof(push));
             push.meta_bda = vk->pb_meta_bda + (uint64_t)off_smeta;
             push.buf0_bda = bda_ypair;
             push.aux0_bda = bda_hmeta;
-            push.param0   = h1_strips;
-            push.param4   = h0_strips;
-            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_down_epi);
+            push.param0   = rc_strip_cnt[rc];
+            push.param4   = rc_strip_start[rc];
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                use_i8 ? vk->pb_p_down_epi_i8 : vk->pb_p_down_epi);
             vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-            vk->CmdDispatch(vk->cmd, (h1_m_max + 7u) >> 3u, h1_strips, 4u);
+            vk->CmdDispatch(vk->cmd,
+                            use_i8 ? ((rc_m_max[rc] + 3u) >> 2u) : ((rc_m_max[rc] + 7u) >> 3u),
+                            rc_strip_cnt[rc], 4u);
 
             qvk_cmd_barrier(vk,
                             VK_ACCESS_SHADER_WRITE_BIT,
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-            if (prof_this_sb) {
+            if (prof_this_sb && rc == 0u) {
+                vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 9u);
+                vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 10u);
+            } else if (prof_this_sb && rc == 1u) {
                 vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 13u);
                 vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 14u);
             }
-            if (n_act1 > 0u) {
+
+            if (rc_n_act[rc] > 0u) {
                 qvk_fitq_push_t rpush;
                 memset(&rpush, 0, sizeof(rpush));
-                rpush.meta_bda = vk->pb_meta_bda + (uint64_t)off_csr1;
+                rpush.meta_bda = vk->pb_meta_bda + (uint64_t)rc_off_csr[rc];
                 rpush.buf0_bda = bda_ypair;
-                rpush.buf1_bda = vk->pb_ygpu_bda;
-                rpush.param0   = n_act1;
+                rpush.buf1_bda = ygpu_bda;
+                rpush.param0   = rc_n_act[rc];
                 vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_reduce_y_act);
                 vk->CmdPushConstants(vk->cmd, vk->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(rpush), &rpush);
-                vk->CmdDispatch(vk->cmd, QVK_DIM / 256u, n_act1, 1u);
+                vk->CmdDispatch(vk->cmd, QVK_DIM / 256u, rc_n_act[rc], 1u);
             }
-            if (prof_this_sb) {
+            if (prof_this_sb && rc == 0u) {
+                vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 11u);
+            } else if (prof_this_sb && rc == 1u) {
                 vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk->pb_qpool, 15u);
             }
         }
@@ -3318,6 +4017,9 @@ static int qvk_submit_pass_b_async_impl(void *impl,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                                0u, 1u, &ext_mb, 0u, NULL, 0u, NULL);
+    }
+    if (pb_prof_span) {
+        vk->CmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->pb_qpool, 17u);
     }
 
     const uint64_t t_prep = q4_now_ns();
@@ -3363,6 +4065,7 @@ static int qvk_submit_pass_b_async_impl(void *impl,
         goto fail_submit;
     }
 
+    free(sorted_heap);
     vk->pb_inflight_experts    = sum_experts;
     vk->pb_inflight_pairs      = sum_pairs;
     vk->pb_inflight_subbatches = subbatch_idx;
@@ -3371,6 +4074,7 @@ static int qvk_submit_pass_b_async_impl(void *impl,
     vk->pb_inflight_t0_ns      = t0;
     vk->pb_inflight_t_prep_ns  = t_prep;
     vk->pb_inflight_t_sub_ns   = q4_now_ns();
+    vk->pb_inflight_hw_span    = pb_prof_span;
     vk->pb_inflight_hw_prof    = pb_prof_hw;
     vk->pb_inflight_hw_h1      = pb_prof_sb0_h1;
     vk->pb_has_inflight        = true;
@@ -3379,8 +4083,33 @@ static int qvk_submit_pass_b_async_impl(void *impl,
 fail_record:
     (void)vk->EndCommandBuffer(vk->cmd);
 fail_submit:
+    free(sorted_heap);
     atomic_fetch_add_explicit(&vk->stat_fallbacks, 1ULL, memory_order_relaxed);
     return -1;
+}
+
+static int qvk_submit_pass_b_async_ex_impl(void *impl,
+                                           uint32_t s_tok,
+                                           uint32_t x_moe_tok_off,
+                                           size_t   ygpu_byte_off,
+                                           const q4_pass_b_gpu_expert_t *experts,
+                                           uint32_t n_experts,
+                                           const uint16_t *csr_tok,
+                                           const float *csr_w) {
+    q4_tier2_gpu_vk_t *vk = (q4_tier2_gpu_vk_t *)impl;
+    if (!vk) return -1;
+    return qvk_submit_pass_b_async_mode(vk, vk->pb_use_int8 && vk->has_coop_pass_b_i8,
+                                        s_tok, x_moe_tok_off, ygpu_byte_off,
+                                        experts, n_experts, csr_tok, csr_w);
+}
+
+static int qvk_submit_pass_b_async_impl(void *impl,
+                                        uint32_t s_tok,
+                                        const q4_pass_b_gpu_expert_t *experts,
+                                        uint32_t n_experts,
+                                        const uint16_t *csr_tok,
+                                        const float *csr_w) {
+    return qvk_submit_pass_b_async_ex_impl(impl, s_tok, 0u, 0u, experts, n_experts, csr_tok, csr_w);
 }
 
 static int qvk_wait_pass_b_impl(void *impl) {
@@ -3427,6 +4156,7 @@ static int qvk_wait_pass_b_impl(void *impl) {
     vk->pb_prof_calls       += 1ULL;
     vk->pb_prof_subbatches  += vk->pb_inflight_subbatches;
     vk->pb_prof_strips      += vk->pb_inflight_strips;
+    vk->pb_prof_total_pairs += vk->pb_inflight_pairs;
     vk->pb_prof_prep_ns     += prep_ns;
     vk->pb_prof_submit_ns   += submit_ns;
     vk->pb_prof_wait_ns     += wait_ns;
@@ -3438,25 +4168,40 @@ static int qvk_wait_pass_b_impl(void *impl) {
         if (mhz > 0u && vk->pb_prof_mhz_start == 0u) vk->pb_prof_mhz_start = mhz;
     }
 
-    if (vk->pb_inflight_hw_prof && vk->pb_qpool != VK_NULL_HANDLE &&
+    if (vk->pb_qpool != VK_NULL_HANDLE &&
         vk->GetQueryPoolResults && vk->timestamp_period_ns > 0.0) {
-        const uint32_t n_q = vk->pb_inflight_hw_h1 ? 16u : 12u;
-        uint64_t ts[QVK_PB_PROF_SLOTS];
-        memset(ts, 0, sizeof(ts));
-        if (vk->GetQueryPoolResults(vk->dev, vk->pb_qpool, 0u, n_q, sizeof(ts), ts,
-                                    sizeof(uint64_t),
-                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            const double p = vk->timestamp_period_ns;
-            for (uint32_t s = 0u; s < 6u; s++) {
-                const uint64_t a = ts[2u * s + 0u];
-                const uint64_t b = ts[2u * s + 1u];
-                if (b >= a) vk->pb_prof_hw_ns[s] += (uint64_t)((double)(b - a) * p);
+        if (vk->pb_inflight_hw_prof) {
+            const uint32_t n_q = vk->pb_inflight_hw_h1 ? 16u : 12u;
+            uint64_t ts[16];
+            memset(ts, 0, sizeof(ts));
+            if (vk->GetQueryPoolResults(vk->dev, vk->pb_qpool, 0u, n_q, sizeof(ts), ts,
+                                        sizeof(uint64_t),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                const double p = vk->timestamp_period_ns;
+                for (uint32_t s = 0u; s < 6u; s++) {
+                    const uint64_t a = ts[2u * s + 0u];
+                    const uint64_t b = ts[2u * s + 1u];
+                    if (b >= a) vk->pb_prof_hw_ns[s] += (uint64_t)((double)(b - a) * p);
+                }
+                if (vk->pb_inflight_hw_h1) {
+                    if (ts[13] >= ts[12]) vk->pb_prof_hw_ns[4] += (uint64_t)((double)(ts[13] - ts[12]) * p);
+                    if (ts[15] >= ts[14]) vk->pb_prof_hw_ns[5] += (uint64_t)((double)(ts[15] - ts[14]) * p);
+                }
+                vk->pb_prof_hw_samples++;
             }
-            if (vk->pb_inflight_hw_h1) {
-                if (ts[13] >= ts[12]) vk->pb_prof_hw_ns[4] += (uint64_t)((double)(ts[13] - ts[12]) * p);
-                if (ts[15] >= ts[14]) vk->pb_prof_hw_ns[5] += (uint64_t)((double)(ts[15] - ts[14]) * p);
+        }
+        /* #1247/#1327: Read full-layer true GPU HW span [slot 16 -> slot 17] separately
+         * (always active when ts_avail so #1327 adaptive frac gets exact hw_gpu_ms even without -v!) */
+        if (vk->pb_inflight_hw_span) {
+            uint64_t ts_tot[2] = { 0ULL, 0ULL };
+            if (vk->GetQueryPoolResults(vk->dev, vk->pb_qpool, 16u, 2u, sizeof(ts_tot), ts_tot,
+                                        sizeof(uint64_t),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                if (ts_tot[1] >= ts_tot[0]) {
+                    vk->pb_prof_hw_total_ns +=
+                        (uint64_t)((double)(ts_tot[1] - ts_tot[0]) * vk->timestamp_period_ns);
+                }
             }
-            vk->pb_prof_hw_samples++;
         }
     }
 
@@ -3467,6 +4212,1014 @@ static int qvk_wait_pass_b_impl(void *impl) {
     atomic_fetch_add_explicit(&vk->stat_prep_ns, prep_ns + submit_ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&vk->stat_gpu_ns,  gpu_ns, memory_order_relaxed);
     return 0;
+}
+
+static const char *qvk_code_name(uint8_t cid) {
+    switch (cid & 3u) {
+        case 0u: return "t2";
+        case 1u: return "t2p5";
+        case 2u: return "t3";
+        case 3u: return "t4";
+        default: return "?";
+    }
+}
+
+typedef struct qvk_vec_cmp_s {
+    double   cos_sim;
+    double   rel_l2;
+    double   max_err;
+    double   norm_a;
+    double   norm_b;
+    uint32_t max_tok;
+    uint32_t max_ch;
+    uint32_t nan_a;
+    uint32_t nan_b;
+} qvk_vec_cmp_t;
+
+static qvk_vec_cmp_t qvk_cmp_vecs(const float *a, const float *b, uint32_t s_tok) {
+    qvk_vec_cmp_t r;
+    memset(&r, 0, sizeof(r));
+    double dot = 0.0, na2 = 0.0, nb2 = 0.0, diff2 = 0.0;
+    for (uint32_t t = 0u; t < s_tok; t++) {
+        const float *pa = a + (size_t)t * QVK_DIM;
+        const float *pb = b + (size_t)t * QVK_DIM;
+        for (uint32_t c = 0u; c < QVK_DIM; c++) {
+            const float va = pa[c];
+            const float vb = pb[c];
+            const bool fa = isfinite(va);
+            const bool fb = isfinite(vb);
+            if (!fa) r.nan_a++;
+            if (!fb) r.nan_b++;
+            if (!fa || !fb) continue;
+            dot += (double)va * (double)vb;
+            na2 += (double)va * (double)va;
+            nb2 += (double)vb * (double)vb;
+            const double d = (double)va - (double)vb;
+            diff2 += d * d;
+            const double ad = fabs(d);
+            if (ad > r.max_err) {
+                r.max_err = ad;
+                r.max_tok = t;
+                r.max_ch  = c;
+            }
+        }
+    }
+    r.norm_a = sqrt(na2);
+    r.norm_b = sqrt(nb2);
+    r.cos_sim = (r.norm_a > 0.0 && r.norm_b > 0.0) ? (dot / (r.norm_a * r.norm_b)) : ((r.norm_a == 0.0 && r.norm_b == 0.0) ? 1.0 : 0.0);
+    r.rel_l2  = (r.norm_b > 0.0) ? (sqrt(diff2) / r.norm_b) : sqrt(diff2);
+    return r;
+}
+
+static int qvk_probe_submit_and_wait(q4_tier2_gpu_vk_t *vk) {
+    {
+        VkMemoryBarrier ext_mb;
+        ext_mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        ext_mb.pNext         = NULL;
+        ext_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        ext_mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        vk->CmdPipelineBarrier(vk->cmd,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                               0u, 1u, &ext_mb, 0u, NULL, 0u, NULL);
+    }
+    if (vk->EndCommandBuffer(vk->cmd) != VK_SUCCESS) return -1;
+    if (!vk->pb_meta_coherent && vk->FlushMappedMemoryRanges) {
+        VkMappedMemoryRange rng;
+        memset(&rng, 0, sizeof(rng));
+        rng.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rng.memory = vk->pb_meta_mem;
+        rng.offset = 0u;
+        rng.size   = VK_WHOLE_SIZE;
+        (void)vk->FlushMappedMemoryRanges(vk->dev, 1u, &rng);
+    }
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers    = &vk->cmd;
+    VkResult sr = VK_SUCCESS;
+    if (vk->has_timeline_sem && vk->tl_sem != VK_NULL_HANDLE) {
+        uint64_t next_val = vk->tl_val + 1ULL;
+        VkTimelineSemaphoreSubmitInfo tsi;
+        memset(&tsi, 0, sizeof(tsi));
+        tsi.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        tsi.signalSemaphoreValueCount = 1u;
+        tsi.pSignalSemaphoreValues    = &next_val;
+        si.pNext                      = &tsi;
+        si.signalSemaphoreCount       = 1u;
+        si.pSignalSemaphores          = &vk->tl_sem;
+        sr = vk->QueueSubmit(vk->queue, 1u, &si, VK_NULL_HANDLE);
+        if (sr != VK_SUCCESS) return -2;
+        vk->tl_val = next_val;
+        VkSemaphoreWaitInfo swi;
+        memset(&swi, 0, sizeof(swi));
+        swi.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        swi.semaphoreCount = 1u;
+        swi.pSemaphores    = &vk->tl_sem;
+        swi.pValues        = &vk->tl_val;
+        sr = vk->WaitSemaphores(vk->dev, &swi, 10000000000ULL);
+    } else {
+        (void)vk->ResetFences(vk->dev, 1u, &vk->fence);
+        sr = vk->QueueSubmit(vk->queue, 1u, &si, vk->fence);
+        if (sr != VK_SUCCESS) return -2;
+        sr = vk->WaitForFences(vk->dev, 1u, &vk->fence, VK_TRUE, 10000000000ULL);
+    }
+    return (sr == VK_SUCCESS) ? 0 : -3;
+}
+
+static void qvk_probe_emit_copy(q4_tier2_gpu_vk_t *vk, uint32_t src_u32_off,
+                                uint64_t dst_bda, uint32_t count_u32) {
+    if (count_u32 == 0u) return;
+    qvk_pb_push_t cp;
+    memset(&cp, 0, sizeof(cp));
+    cp.buf0_bda = dst_bda;
+    cp.param0   = count_u32;
+    cp.param1   = src_u32_off;
+    vk->CmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_pipe_layout,
+                              0u, 1u, &vk->pb_desc_set, 0u, NULL);
+    vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_audit_copy);
+    vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(cp), &cp);
+    vk->CmdDispatch(vk->cmd, (count_u32 + 63u) >> 6u, 1u, 1u);
+}
+
+static double qvk_probe_cos_i32(const int32_t *a, const int32_t *b, uint32_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        dot += (double)a[i] * (double)b[i];
+        na  += (double)a[i] * (double)a[i];
+        nb  += (double)b[i] * (double)b[i];
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 0.0;
+}
+
+static void qvk_probe_i8_single_strip(q4_tier2_gpu_vk_t *vk,
+                                      uint32_t layer_id,
+                                      uint32_t s_tok,
+                                      uint32_t x_moe_tok_off,
+                                      size_t   ygpu_byte_off,
+                                      const float *x_moe_host,
+                                      const float *ygpu_host,
+                                      int32_t  ygpu_dmabuf_fd,
+                                      void   (*sync_dmabuf_read)(int32_t fd),
+                                      const q4_pass_b_gpu_expert_t *ex,
+                                      const uint16_t *csr_tok,
+                                      const float *csr_w) {
+    if (!vk || !vk->pb_p_audit_copy || !vk->has_coop_pass_b_i8 || !ex || ex->csr_cnt == 0u) return;
+    const uint32_t s_m = (ex->csr_cnt > QVK_PB_STRIP_MAX_M) ? QVK_PB_STRIP_MAX_M : ex->csr_cnt;
+    uint32_t m_tier = 0u;
+    const uint32_t m_pad = q4_tier2_gpu_vk_pb_v2_pick_strip_m(s_m, &m_tier);
+    const size_t ygpu_cap = (size_t)s_tok * QVK_DIM * sizeof(float);
+    const size_t need_xt  = (size_t)2048u * m_pad;
+    const size_t need_c   = (size_t)512u * m_pad * sizeof(int32_t);
+    if (ygpu_cap < 4096u + need_xt || ygpu_cap < need_c) return;
+
+    const qvk_fitq_exp_cache_entry_t *ce = qvk_resolve_fitq_expert_pb(
+        vk, ex->desc, ex->weights_ptr, NULL, NULL);
+    if (!ce) return;
+
+    const q4_vk_pb_v2_slab_plan_t *v2p = &vk->pb_v2_plan_i8;
+    const bool     gu_same_x = (ce->flags & 4u) != 0u;
+    const uint32_t n_xs      = gu_same_x ? 1u : 2u;
+    uint32_t off_x_t = 0u, off_c_gu_t = 0u, off_h_t = 0u, off_c_dn_t = 0u;
+    if (!q4_tier2_gpu_vk_pb_v2_subbatch_fits(v2p, n_xs * m_pad, m_pad,
+                                             &off_x_t, &off_c_gu_t, &off_h_t, &off_c_dn_t)) {
+        return;
+    }
+
+    /* Populate 1-strip metadata in pb_meta_map */
+    uint8_t *mbase = vk->pb_meta_map;
+    uint32_t cur = 0u;
+    const uint32_t off_tids  = cur; cur = qvk_align64(cur + s_m * 4u);
+    const uint32_t off_rw    = cur; cur = qvk_align64(cur + s_m * 4u);
+    const uint32_t off_xdesc = cur; cur = qvk_align64(cur + n_xs * (uint32_t)sizeof(qvk_pb_xslot_desc_t));
+    const uint32_t off_gu    = cur; cur = qvk_align64(cur + 2u * (uint32_t)sizeof(qvk_pb_gemm_task_t));
+    const uint32_t off_smeta = cur; cur = qvk_align64(cur + (uint32_t)sizeof(qvk_pb_strip_meta_t));
+    const uint32_t off_dn    = cur;
+
+    uint32_t *tids_dst = (uint32_t *)(void *)(mbase + off_tids);
+    float    *rw_dst   = (float    *)(void *)(mbase + off_rw);
+    for (uint32_t k = 0u; k < s_m; k++) {
+        tids_dst[k] = csr_tok[ex->csr_off + k];
+        rw_dst[k]   = csr_w[ex->csr_off + k];
+    }
+
+    const uint32_t g_xt_el   = off_x_t >> 2u;
+    const uint32_t u_xt_el   = (off_x_t + (gu_same_x ? 0u : (m_pad * QVK_DIM))) >> 2u;
+    const uint32_t g_cgut_el = off_c_gu_t >> 2u;
+    const uint32_t u_cgut_el = (off_c_gu_t + m_pad * 512u * 4u) >> 2u;
+    const uint32_t h_t_el    = off_h_t >> 2u;
+    const uint32_t d_cdnt_el = off_c_dn_t >> 2u;
+
+    qvk_pb_xslot_desc_t *xd = (qvk_pb_xslot_desc_t *)(void *)(mbase + off_xdesc);
+    memset(xd, 0, n_xs * sizeof(*xd));
+    xd[0].insign_bda  = ce->g_ins_bda;
+    xd[0].tok_ids_bda = vk->pb_meta_bda + off_tids;
+    xd[0].m_cnt       = s_m;
+    xd[0].rot_in      = (uint32_t)ce->g_rot_in | (m_pad << 16u);
+    xd[0].x_base_f16  = g_xt_el;
+    xd[0].x_meta_off  = 0u;
+    if (!gu_same_x) {
+        xd[1].insign_bda  = ce->u_ins_bda;
+        xd[1].tok_ids_bda = vk->pb_meta_bda + off_tids;
+        xd[1].m_cnt       = s_m;
+        xd[1].rot_in      = (uint32_t)ce->u_rot_in | (m_pad << 16u);
+        xd[1].x_base_f16  = u_xt_el;
+        xd[1].x_meta_off  = m_pad;
+    }
+
+    qvk_pb_gemm_task_t *gt = (qvk_pb_gemm_task_t *)(void *)(mbase + off_gu);
+    memset(gt, 0, 2u * sizeof(*gt));
+    gt[0].tiles_bda  = ce->g_tiles_bda; gt[0].x_base_f16 = g_xt_el; gt[0].c_base_f16 = g_cgut_el;
+    gt[1].tiles_bda  = ce->u_tiles_bda; gt[1].x_base_f16 = u_xt_el; gt[1].c_base_f16 = u_cgut_el;
+
+    qvk_pb_gemm_task_t *dt = (qvk_pb_gemm_task_t *)(void *)(mbase + off_dn);
+    memset(dt, 0, sizeof(*dt));
+    dt[0].tiles_bda  = ce->d_tiles_bda; dt[0].x_base_f16 = h_t_el;  dt[0].c_base_f16 = d_cdnt_el;
+
+    qvk_pb_strip_meta_t *sm = (qvk_pb_strip_meta_t *)(void *)(mbase + off_smeta);
+    memset(sm, 0, sizeof(*sm));
+    sm->g_srow_bda   = ce->g_srow_bda;   sm->g_os_bda     = ce->g_os_bda;
+    sm->u_srow_bda   = ce->u_srow_bda;   sm->u_os_bda     = ce->u_os_bda;
+    sm->d_insign_bda = ce->d_ins_bda;    sm->d_srow_bda   = ce->d_srow_bda; sm->d_os_bda = ce->d_os_bda;
+    sm->router_w_bda = vk->pb_meta_bda + off_rw;
+    sm->g_cbase_f16  = g_cgut_el;        sm->u_cbase_f16  = u_cgut_el;
+    sm->h_base_f16   = h_t_el;           sm->d_cbase_f16  = d_cdnt_el;
+    sm->g_xmeta_off  = 0u;               sm->u_xmeta_off  = gu_same_x ? 0u : m_pad;
+    sm->h_meta_off   = 0u;               sm->pair_base    = 0u;
+    sm->m_cnt        = s_m;              sm->strip_m      = m_pad;
+    sm->rot_packed0  = (uint32_t)ce->g_rot_out | ((uint32_t)ce->u_rot_out << 16u);
+    sm->rot_packed1  = (uint32_t)ce->d_rot_in  | ((uint32_t)ce->d_rot_out << 16u);
+    sm->g_unit       = ce->g_unit;       sm->g_c256_eff   = ce->g_c256_eff;
+    sm->u_unit       = ce->u_unit;       sm->u_c256_eff   = ce->u_c256_eff;
+    sm->d_unit       = ce->d_unit;       sm->d_c256_eff   = ce->d_c256_eff;
+
+    /* Compute C11 reference intermediates for Gate/Up/Down */
+    const uint8_t *gb = ex->weights_ptr + ex->desc->gate_off;
+    const uint8_t *ub = ex->weights_ptr + ex->desc->up_off;
+    const uint8_t *db = ex->weights_ptr + ex->desc->down_off;
+    q4_fitq_mat_hdr_t hg, hu, hd;
+    if (qvk_ref_read_hdr(gb, ex->desc->total_bytes - ex->desc->gate_off, 512u, 2048u, &hg) != 0 ||
+        qvk_ref_read_hdr(ub, ex->desc->total_bytes - ex->desc->up_off,   512u, 2048u, &hu) != 0 ||
+        qvk_ref_read_hdr(db, ex->desc->total_bytes - ex->desc->down_off, 2048u, 512u, &hd) != 0) {
+        return;
+    }
+    int8_t  *wg_log = (int8_t  *)malloc(512u * 2048u);
+    int8_t  *wg_sw  = (int8_t  *)malloc(512u * 2048u);
+    int8_t  *wu_log = (int8_t  *)malloc(512u * 2048u);
+    int8_t  *wd_log = (int8_t  *)malloc(2048u * 512u);
+    int8_t  *wd_sw0 = (int8_t  *)malloc(512u * 512u);
+    int8_t  *xt_ref = (int8_t  *)calloc(2048u, m_pad);
+    int8_t  *ht_ref = (int8_t  *)calloc(512u,  m_pad);
+    int32_t *cg_ref = (int32_t *)calloc(512u,  m_pad * sizeof(int32_t));
+    int32_t *cd_ref = (int32_t *)calloc(512u,  m_pad * sizeof(int32_t));
+    float   xsc_ref[64], hsc_ref[64];
+    int32_t xsum_ref[64], hsum_ref[64];
+    memset(xsc_ref,  0, sizeof(xsc_ref));  memset(hsc_ref,  0, sizeof(hsc_ref));
+    memset(xsum_ref, 0, sizeof(xsum_ref)); memset(hsum_ref, 0, sizeof(hsum_ref));
+    if (!wg_log || !wg_sw || !wu_log || !wd_log || !wd_sw0 || !xt_ref || !ht_ref || !cg_ref || !cd_ref) {
+        free(wg_log); free(wg_sw); free(wu_log); free(wd_log); free(wd_sw0);
+        free(xt_ref); free(ht_ref); free(cg_ref); free(cd_ref);
+        return;
+    }
+    qvk_ref_decode_mat_s8(gb, &hg, wg_log);
+    qvk_ref_decode_mat_s8(ub, &hu, wu_log);
+    qvk_ref_decode_mat_s8(db, &hd, wd_log);
+    for (uint32_t sw = 0u; sw < 512u; sw++) {
+        const uint32_t row = ((sw & 31u) << 4u) | (sw >> 5u);
+        memcpy(wg_sw  + (size_t)sw * 2048u, wg_log + (size_t)row * 2048u, 2048u);
+        memcpy(wd_sw0 + (size_t)sw *  512u, wd_log + (size_t)row *  512u,  512u);
+    }
+
+    const uint16_t *gsr = (const uint16_t *)(const void *)(gb + hg.srow_off);
+    const uint16_t *usr = (const uint16_t *)(const void *)(ub + hu.srow_off);
+    const uint8_t  *gis = (hg.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (gb + hg.insign_off)  : NULL;
+    const uint8_t  *gos = (hg.flags & Q4_FITQ_FLAG_OUT_SIGNS) ? (gb + hg.outsign_off) : NULL;
+    const uint8_t  *uis = (hu.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (ub + hu.insign_off)  : NULL;
+    const uint8_t  *uos = (hu.flags & Q4_FITQ_FLAG_OUT_SIGNS) ? (ub + hu.outsign_off) : NULL;
+    const uint8_t  *dis = (hd.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (db + hd.insign_off)  : NULL;
+
+    for (uint32_t c = 0u; c < s_m; c++) {
+        float xg[2048], xu[2048], gv[512], uv[512], hv[512];
+        int8_t qg[2048], qu[2048], qh[512];
+        const uint32_t tok = tids_dst[c];
+        memcpy(xg, x_moe_host + (size_t)tok * 2048u, sizeof(xg));
+        qvk_ref_apply_signs(xg, gis, 2048u);
+        qvk_ref_fwht_inplace(xg, 2048u, hg.rot_in);
+        qvk_ref_quant_i8(xg, 2048u, qg, &xsc_ref[c], &xsum_ref[c]);
+        for (uint32_t k = 0u; k < 2048u; k++) xt_ref[(size_t)k * m_pad + c] = qg[k];
+
+        float scu = xsc_ref[c]; int32_t sumu = xsum_ref[c];
+        if (!gu_same_x) {
+            memcpy(xu, x_moe_host + (size_t)tok * 2048u, sizeof(xu));
+            qvk_ref_apply_signs(xu, uis, 2048u);
+            qvk_ref_fwht_inplace(xu, 2048u, hu.rot_in);
+            qvk_ref_quant_i8(xu, 2048u, qu, &scu, &sumu);
+        } else {
+            memcpy(qu, qg, sizeof(qu));
+        }
+        for (uint32_t sw = 0u; sw < 512u; sw++) {
+            int32_t acc = 0;
+            const int8_t *wr = wg_sw + (size_t)sw * 2048u;
+            for (uint32_t k = 0u; k < 2048u; k++) acc += (int32_t)wr[k] * (int32_t)qg[k];
+            cg_ref[(size_t)sw * m_pad + c] = acc;
+        }
+        qvk_ref_matvec_i8(wg_log, 512u, 2048u, qg, xsc_ref[c], xsum_ref[c], &hg, gsr, gos, gv);
+        qvk_ref_matvec_i8(wu_log, 512u, 2048u, qu, scu,        sumu,        &hu, usr, uos, uv);
+        for (uint32_t i = 0u; i < 512u; i++) hv[i] = qvk_ref_silu(gv[i]) * uv[i];
+        qvk_ref_apply_signs(hv, dis, 512u);
+        qvk_ref_fwht_inplace(hv, 512u, hd.rot_in);
+        qvk_ref_quant_i8(hv, 512u, qh, &hsc_ref[c], &hsum_ref[c]);
+        for (uint32_t k = 0u; k < 512u; k++) ht_ref[(size_t)k * m_pad + c] = qh[k];
+        for (uint32_t sw = 0u; sw < 512u; sw++) {
+            int32_t acc = 0;
+            const int8_t *wr = wd_sw0 + (size_t)sw * 512u;
+            for (uint32_t k = 0u; k < 512u; k++) acc += (int32_t)wr[k] * (int32_t)qh[k];
+            cd_ref[(size_t)sw * m_pad + c] = acc;
+        }
+    }
+
+    const uint64_t x_moe_bda = vk->pb_x_moe_bda + (uint64_t)x_moe_tok_off * QVK_DIM * sizeof(float);
+    const uint64_t ygpu_bda  = vk->pb_ygpu_bda + (uint64_t)ygpu_byte_off;
+    const uint64_t bda_xmeta = vk->scratch_bda + (uint64_t)v2p->off_x_meta;
+    const uint64_t bda_hmeta = vk->scratch_bda + (uint64_t)v2p->off_h_meta;
+
+    for (int stage_cap = 0; stage_cap <= 3; stage_cap++) {
+        if (vk->ResetCommandBuffer(vk->cmd, 0u) != VK_SUCCESS) break;
+        VkCommandBufferBeginInfo cbbi;
+        memset(&cbbi, 0, sizeof(cbbi));
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vk->BeginCommandBuffer(vk->cmd, &cbbi) != VK_SUCCESS) break;
+        if (vk->hpm_active && vk->CmdBindTileMemoryQCOM) {
+            VkTileMemoryBindInfoQCOM bi;
+            bi.sType  = VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM;
+            bi.pNext  = NULL;
+            bi.memory = vk->scratch_mem;
+            vk->CmdBindTileMemoryQCOM(vk->cmd, &bi);
+        }
+        vk->CmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_pipe_layout,
+                                  0u, 1u, &vk->pb_desc_set, 0u, NULL);
+
+        /* Stage 0: prep_x_i8 */
+        qvk_pb_push_t push;
+        memset(&push, 0, sizeof(push));
+        push.meta_bda = vk->pb_meta_bda + off_xdesc;
+        push.buf0_bda = x_moe_bda;
+        push.aux0_bda = bda_xmeta;
+        push.param0   = n_xs;
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_prep_x_i8);
+        vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vk->CmdDispatch(vk->cmd, (m_pad + 3u) >> 2u, n_xs, 1u);
+        qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+        if (stage_cap == 0) {
+            qvk_probe_emit_copy(vk, v2p->off_x_meta >> 2u, ygpu_bda, m_pad * 2u);
+            qvk_probe_emit_copy(vk, g_xt_el, ygpu_bda + 4096u, (uint32_t)(need_xt >> 2u));
+            if (qvk_probe_submit_and_wait(vk) != 0) break;
+            if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+            const uint32_t *g_xm = (const uint32_t *)(const void *)ygpu_host;
+            const int8_t   *g_xt = (const int8_t   *)(const void *)((const uint8_t *)ygpu_host + 4096u);
+            uint32_t sc_mism = 0u, sum_mism = 0u, xt_mism = 0u;
+            for (uint32_t c = 0u; c < m_pad; c++) {
+                float gsc = 0.0f; memcpy(&gsc, &g_xm[c * 2u + 0u], 4u);
+                int32_t gsum = (int32_t)g_xm[c * 2u + 1u];
+                if (fabsf(gsc - xsc_ref[c]) > 1e-6f * (fabsf(xsc_ref[c]) + 1e-6f)) sc_mism++;
+                if (abs(gsum - xsum_ref[c]) > 4) sum_mism++;
+            }
+            for (size_t i = 0u; i < need_xt; i++) {
+                if (abs((int)g_xt[i] - (int)xt_ref[i]) > 1) xt_mism++;
+            }
+            float gsc0 = 0.0f; memcpy(&gsc0, &g_xm[0], 4u);
+            fprintf(stderr,
+                    "[q4-npu] pb_probe L%u e=%u m=%u(M%u) S0_prep_x: sc_mism=%u/%u sum_mism=%u/%u "
+                    "xt_byte_mism=%u/%zu gpu_xm0=(%.6f,%d) cpu_xm0=(%.6f,%d) "
+                    "gpu_xt0=[%d,%d,%d,%d] cpu_xt0=[%d,%d,%d,%d]\n",
+                    layer_id, (unsigned)ex->expert_id, s_m, m_pad,
+                    sc_mism, m_pad, sum_mism, m_pad, xt_mism, need_xt,
+                    gsc0, (int32_t)g_xm[1], xsc_ref[0], xsum_ref[0],
+                    (int)g_xt[0], (int)g_xt[m_pad], (int)g_xt[2u * m_pad], (int)g_xt[3u * m_pad],
+                    (int)xt_ref[0], (int)xt_ref[m_pad], (int)xt_ref[2u * m_pad], (int)xt_ref[3u * m_pad]);
+            continue;
+        }
+
+        /* Stage 1: Gate + Up SINT8 CoopMat */
+        memset(&push, 0, sizeof(push));
+        push.meta_bda = vk->pb_meta_bda + off_gu;
+        push.param0   = 64u;
+        push.param1   = 8u;
+        push.param2   = 2048u;
+        push.param3   = 8u * 4096u;
+        push.param4   = 0u;
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop_i8[m_tier][ce->g_code_id & 3u]);
+        vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vk->CmdDispatch(vk->cmd, 8u, 1u, 1u);
+        if (stage_cap >= 2) {
+            push.param4 = 1u;
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop_i8[m_tier][ce->u_code_id & 3u]);
+            vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vk->CmdDispatch(vk->cmd, 8u, 1u, 1u);
+        }
+        qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+        if (stage_cap == 1) {
+            qvk_probe_emit_copy(vk, g_cgut_el, ygpu_bda, (uint32_t)(need_c >> 2u));
+            if (qvk_probe_submit_and_wait(vk) != 0) break;
+            if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+            const int32_t *g_cg = (const int32_t *)(const void *)ygpu_host;
+
+            const double cos_exact = qvk_probe_cos_i32(g_cg, cg_ref, 512u * m_pad);
+            int32_t max_diff = 0; uint32_t n_exact = 0u;
+            for (uint32_t sw = 0u; sw < 512u; sw++) {
+                for (uint32_t c = 0u; c < s_m; c++) {
+                    int32_t d = abs(g_cg[sw * m_pad + c] - cg_ref[sw * m_pad + c]);
+                    if (d > max_diff) max_diff = d;
+                    if (d == 0) n_exact++;
+                }
+            }
+            /* Scan gpu_C for cpu_C[0,0] to detect transpose/permutation immediately */
+            int hit_sw = -1, hit_c = -1;
+            const int32_t target0 = cg_ref[0];
+            for (uint32_t sw = 0u; sw < 512u && hit_sw < 0; sw++) {
+                for (uint32_t c = 0u; c < m_pad; c++) {
+                    if (abs(g_cg[sw * m_pad + c] - target0) <= 2) { hit_sw = (int)sw; hit_c = (int)c; break; }
+                }
+            }
+            /* Compute 6 diagnostic hypothesis cosines on tile 0 (sw=0..63, c=0..15) */
+            int32_t h_colc[1024], h_sw1[1024], h_xt1[1024], h_both1[1024], h_u8[1024], h_bswap[1024], g_t0[1024];
+            const uint32_t c_lim = (s_m < 16u) ? s_m : 16u;
+            for (uint32_t r = 0u; r < 64u; r++) {
+                for (uint32_t c = 0u; c < 16u; c++) {
+                    g_t0[r * 16u + c] = (c < c_lim) ? g_cg[r * m_pad + c] : 0;
+                    /* colC: what if mC stored column-major within 64x16 block? */
+                    uint32_t lin_cm = c * 64u + r;
+                    uint32_t cm_r   = lin_cm / 16u;
+                    uint32_t cm_c   = lin_cm % 16u;
+                    h_colc[r * 16u + c] = (cm_c < c_lim) ? cg_ref[cm_r * m_pad + cm_c] : 0;
+                }
+            }
+            memset(h_sw1, 0, sizeof(h_sw1)); memset(h_xt1, 0, sizeof(h_xt1));
+            memset(h_both1, 0, sizeof(h_both1)); memset(h_u8, 0, sizeof(h_u8));
+            memset(h_bswap, 0, sizeof(h_bswap));
+            for (uint32_t kt = 0u; kt < 64u; kt++) {
+                int8_t sw_tile[64u * 32u];
+                for (uint32_t r = 0u; r < 64u; r++) {
+                    memcpy(sw_tile + r * 32u, wg_sw + (size_t)r * 2048u + kt * 32u, 32u);
+                }
+                const int8_t *xt_tile = xt_ref + (size_t)kt * 32u * m_pad;
+                for (uint32_t r = 0u; r < 64u; r++) {
+                    for (uint32_t c = 0u; c < c_lim; c++) {
+                        int32_t s_sw1 = 0, s_xt1 = 0, s_b1 = 0, s_u8 = 0, s_bs = 0;
+                        for (uint32_t k = 0u; k < 32u; k++) {
+                            int32_t a_ex = (int32_t)sw_tile[r * 32u + k];
+                            int32_t b_ex = (int32_t)xt_tile[k * m_pad + c];
+                            int32_t a_s1 = (int32_t)sw_tile[(r * 8u + k) & 2047u];
+                            int32_t b_s1 = (int32_t)xt_tile[(k * (m_pad >> 2u) + c) % (32u * m_pad)];
+                            s_sw1 += a_s1 * b_ex;
+                            s_xt1 += a_ex * b_s1;
+                            s_b1  += a_s1 * b_s1;
+                            s_u8  += (int32_t)(uint8_t)sw_tile[r * 32u + k] * (int32_t)(uint8_t)xt_tile[k * m_pad + c];
+                            s_bs  += (int32_t)sw_tile[r * 32u + (k ^ 3u)] * (int32_t)xt_tile[k * m_pad + (c ^ 3u)];
+                        }
+                        h_sw1[r * 16u + c]   += s_sw1;
+                        h_xt1[r * 16u + c]   += s_xt1;
+                        h_both1[r * 16u + c] += s_b1;
+                        h_u8[r * 16u + c]    += s_u8;
+                        h_bswap[r * 16u + c] += s_bs;
+                    }
+                }
+            }
+            fprintf(stderr,
+                    "[q4-npu] pb_probe L%u e=%u S1_gate_i32: cos_exact=%.6f exact=%u/%u max_diff=%d hit0=(%d,%d)\n"
+                    "  hyp_cos: sW_s1=%.4f xT_s1=%.4f both_s1=%.4f colC=%.4f u8=%.4f bswap=%.4f\n"
+                    "  gpu_col0[0..7]=[%d,%d,%d,%d,%d,%d,%d,%d] cpu_col0[0..7]=[%d,%d,%d,%d,%d,%d,%d,%d]\n"
+                    "  gpu_row0[0..7]=[%d,%d,%d,%d,%d,%d,%d,%d] cpu_row0[0..7]=[%d,%d,%d,%d,%d,%d,%d,%d]\n",
+                    layer_id, (unsigned)ex->expert_id, cos_exact, n_exact, 512u * s_m, max_diff, hit_sw, hit_c,
+                    qvk_probe_cos_i32(g_t0, h_sw1, 1024u), qvk_probe_cos_i32(g_t0, h_xt1, 1024u),
+                    qvk_probe_cos_i32(g_t0, h_both1, 1024u), qvk_probe_cos_i32(g_t0, h_colc, 1024u),
+                    qvk_probe_cos_i32(g_t0, h_u8, 1024u), qvk_probe_cos_i32(g_t0, h_bswap, 1024u),
+                    g_cg[0*m_pad], g_cg[1*m_pad], g_cg[2*m_pad], g_cg[3*m_pad],
+                    g_cg[4*m_pad], g_cg[5*m_pad], g_cg[6*m_pad], g_cg[7*m_pad],
+                    cg_ref[0*m_pad], cg_ref[1*m_pad], cg_ref[2*m_pad], cg_ref[3*m_pad],
+                    cg_ref[4*m_pad], cg_ref[5*m_pad], cg_ref[6*m_pad], cg_ref[7*m_pad],
+                    g_cg[0], g_cg[1], g_cg[2], g_cg[3], g_cg[4], g_cg[5], g_cg[6], g_cg[7],
+                    cg_ref[0], cg_ref[1], cg_ref[2], cg_ref[3], cg_ref[4], cg_ref[5], cg_ref[6], cg_ref[7]);
+            continue;
+        }
+
+        /* Stage 2: swiglu_i8 */
+        memset(&push, 0, sizeof(push));
+        push.meta_bda = vk->pb_meta_bda + off_smeta;
+        push.aux0_bda = bda_xmeta;
+        push.aux1_bda = bda_hmeta;
+        push.param0   = 1u;
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_swiglu_i8);
+        vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vk->CmdDispatch(vk->cmd, (m_pad + 3u) >> 2u, 1u, 1u);
+        qvk_cmd_barrier(vk,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+        if (stage_cap == 2) {
+            const size_t need_ht = (size_t)512u * m_pad;
+            qvk_probe_emit_copy(vk, v2p->off_h_meta >> 2u, ygpu_bda, m_pad * 2u);
+            qvk_probe_emit_copy(vk, h_t_el, ygpu_bda + 4096u, (uint32_t)(need_ht >> 2u));
+            if (qvk_probe_submit_and_wait(vk) != 0) break;
+            if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+            const uint32_t *g_hm = (const uint32_t *)(const void *)ygpu_host;
+            const int8_t   *g_ht = (const int8_t   *)(const void *)((const uint8_t *)ygpu_host + 4096u);
+            uint32_t ht_mism = 0u;
+            for (size_t i = 0u; i < need_ht; i++) {
+                if (abs((int)g_ht[i] - (int)ht_ref[i]) > 2) ht_mism++;
+            }
+            float hsc0 = 0.0f; memcpy(&hsc0, &g_hm[0], 4u);
+            fprintf(stderr,
+                    "[q4-npu] pb_probe L%u e=%u S2_swiglu: ht_byte_mism=%u/%zu gpu_hm0=(%.6f,%d) cpu_hm0=(%.6f,%d)\n",
+                    layer_id, (unsigned)ex->expert_id, ht_mism, need_ht,
+                    hsc0, (int32_t)g_hm[1], hsc_ref[0], hsum_ref[0]);
+            continue;
+        }
+
+        /* Stage 3: Down SINT8 CoopMat */
+        memset(&push, 0, sizeof(push));
+        push.meta_bda = vk->pb_meta_bda + off_dn;
+        push.param0   = 16u;
+        push.param1   = 32u;
+        push.param2   = 512u;
+        push.param3   = 32u * 4096u;
+        push.param4   = 0u;
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop_i8[m_tier][ce->d_code_id & 3u]);
+        vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vk->CmdDispatch(vk->cmd, 32u, 1u, 1u);
+        qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+        qvk_probe_emit_copy(vk, d_cdnt_el, ygpu_bda, (uint32_t)(need_c >> 2u));
+        if (qvk_probe_submit_and_wait(vk) != 0) break;
+        if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+        const int32_t *g_cd = (const int32_t *)(const void *)ygpu_host;
+        fprintf(stderr,
+                "[q4-npu] pb_probe L%u e=%u S3_down_b0: cos=%.6f gpu_cd0=[%d,%d,%d,%d] cpu_cd0=[%d,%d,%d,%d]\n",
+                layer_id, (unsigned)ex->expert_id, qvk_probe_cos_i32(g_cd, cd_ref, 512u * m_pad),
+                g_cd[0], g_cd[m_pad], g_cd[2u * m_pad], g_cd[3u * m_pad],
+                cd_ref[0], cd_ref[m_pad], cd_ref[2u * m_pad], cd_ref[3u * m_pad]);
+    }
+
+    free(wg_log); free(wg_sw); free(wu_log); free(wd_log); free(wd_sw0);
+    free(xt_ref); free(ht_ref); free(cg_ref); free(cd_ref);
+}
+
+static bool qvk_run_pb_v2_int8_selftest(q4_tier2_gpu_vk_t *vk,
+                                        double *out_cos,
+                                        int32_t *out_max_diff) {
+    if (out_cos)      *out_cos      = 0.0;
+    if (out_max_diff) *out_max_diff = 0;
+    if (!vk || !vk->io_map || vk->io_bda == 0ULL || vk->scratch_bda == 0ULL ||
+        vk->pb_p_prep_x_i8 == VK_NULL_HANDLE || vk->pb_p_coop_i8[0][0] == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    uint32_t off_x_t = 0u, off_c_gu_t = 0u;
+    if (!q4_tier2_gpu_vk_pb_v2_subbatch_fits(&vk->pb_v2_plan_i8, 16u, 16u,
+                                             &off_x_t, &off_c_gu_t, NULL, NULL)) {
+        return false;
+    }
+    const size_t need_fxin  = 16u * QVK_DIM * sizeof(float);
+    const size_t need_fyout = 1024u * sizeof(int32_t);
+    const size_t need_fmeta = 256u + 1024u * sizeof(uint32_t);
+    if ((VkDeviceSize)vk->io_off_fxin  + need_fxin  > vk->io_total_bytes ||
+        (VkDeviceSize)vk->io_off_fyout + need_fyout > vk->io_total_bytes ||
+        (VkDeviceSize)vk->io_off_fmeta + need_fmeta > vk->io_total_bytes) {
+        return false;
+    }
+
+    VkPipeline copy_pipe = vk->pb_p_audit_copy;
+    bool owned_copy_pipe = false;
+    if (copy_pipe == VK_NULL_HANDLE) {
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_audit_copy_u32,
+                                              sizeof(spv_vk_pb_audit_copy_u32), false, &copy_pipe) != 0 ||
+            copy_pipe == VK_NULL_HANDLE) {
+            return false;
+        }
+        owned_copy_pipe = true;
+    }
+
+    int32_t *c_ref = (int32_t *)malloc(1024u * sizeof(int32_t));
+    if (!c_ref) {
+        if (owned_copy_pipe && vk->DestroyPipeline) vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+        return false;
+    }
+
+    uint8_t  *mbase = vk->io_map + vk->io_off_fmeta;
+    uint64_t  mbda  = vk->io_bda + (uint64_t)vk->io_off_fmeta;
+    const uint32_t off_tids  = 0u;
+    const uint32_t off_xdesc = 64u;
+    const uint32_t off_gt    = 128u;
+    const uint32_t off_tiles = 256u;
+
+    float    *x_dst     = (float    *)(void *)(vk->io_map + vk->io_off_fxin);
+    uint32_t *tiles_dst = (uint32_t *)(void *)(mbase + off_tiles);
+    q4_tier2_gpu_vk_i8_selftest_build_inputs(x_dst, tiles_dst, c_ref);
+
+    uint32_t *tids_dst = (uint32_t *)(void *)(mbase + off_tids);
+    for (uint32_t c = 0u; c < 16u; c++) tids_dst[c] = c;
+
+    qvk_pb_xslot_desc_t *xd = (qvk_pb_xslot_desc_t *)(void *)(mbase + off_xdesc);
+    memset(xd, 0, sizeof(*xd));
+    xd->insign_bda  = 0ULL;
+    xd->tok_ids_bda = mbda + off_tids;
+    xd->m_cnt       = 16u;
+    xd->rot_in      = (16u << 16u); /* rot_in = 0, strip_m = 16 */
+    xd->x_base_f16  = off_x_t >> 2u;
+    xd->x_meta_off  = 0u;
+
+    qvk_pb_gemm_task_t *gt = (qvk_pb_gemm_task_t *)(void *)(mbase + off_gt);
+    memset(gt, 0, sizeof(*gt));
+    gt->tiles_bda  = mbda + off_tiles;
+    gt->x_base_f16 = off_x_t >> 2u;
+    gt->c_base_f16 = off_c_gu_t >> 2u;
+
+    memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
+
+    bool ok = false;
+    if (!vk->io_coherent && vk->FlushMappedMemoryRanges) {
+        VkMappedMemoryRange rng;
+        memset(&rng, 0, sizeof(rng));
+        rng.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rng.memory = vk->io_mem;
+        rng.offset = 0u;
+        rng.size   = VK_WHOLE_SIZE;
+        (void)vk->FlushMappedMemoryRanges(vk->dev, 1u, &rng);
+    }
+
+    if (vk->ResetCommandBuffer(vk->cmd, 0u) == VK_SUCCESS) {
+        VkCommandBufferBeginInfo cbbi;
+        memset(&cbbi, 0, sizeof(cbbi));
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vk->BeginCommandBuffer(vk->cmd, &cbbi) == VK_SUCCESS) {
+            if (vk->hpm_active && vk->CmdBindTileMemoryQCOM) {
+                VkTileMemoryBindInfoQCOM bi;
+                bi.sType  = VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM;
+                bi.pNext  = NULL;
+                bi.memory = vk->scratch_mem;
+                vk->CmdBindTileMemoryQCOM(vk->cmd, &bi);
+            }
+            vk->CmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_pipe_layout,
+                                      0u, 1u, &vk->pb_desc_set, 0u, NULL);
+
+            qvk_pb_push_t push;
+            memset(&push, 0, sizeof(push));
+            push.meta_bda = mbda + off_xdesc;
+            push.buf0_bda = vk->io_bda + (uint64_t)vk->io_off_fxin;
+            push.aux0_bda = vk->scratch_bda + (uint64_t)vk->pb_v2_plan_i8.off_x_meta;
+            push.param0   = 1u;
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_prep_x_i8);
+            vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vk->CmdDispatch(vk->cmd, 4u, 1u, 1u);
+            qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+            memset(&push, 0, sizeof(push));
+            push.meta_bda = mbda + off_gt;
+            push.param0   = 1u;    /* n_ktiles = 1 (K = 32) */
+            push.param1   = 1u;    /* n_tiles_x = 1 (64 rows) */
+            push.param2   = 32u;   /* k_elems */
+            push.param3   = 1024u; /* c_stride = 64 * 16 */
+            push.param4   = 0u;    /* task_base */
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop_i8[0][0]);
+            vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vk->CmdDispatch(vk->cmd, 1u, 1u, 1u);
+            qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+            memset(&push, 0, sizeof(push));
+            push.buf0_bda = vk->io_bda + (uint64_t)vk->io_off_fyout;
+            push.param0   = 1024u;
+            push.param1   = off_c_gu_t >> 2u;
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipe);
+            vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vk->CmdDispatch(vk->cmd, 16u, 1u, 1u);
+
+            if (vk->EndCommandBuffer(vk->cmd) == VK_SUCCESS) {
+                VkSubmitInfo si;
+                memset(&si, 0, sizeof(si));
+                si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1u;
+                si.pCommandBuffers    = &vk->cmd;
+                VkResult sr = VK_ERROR_UNKNOWN;
+                if (vk->has_timeline_sem && vk->tl_sem != VK_NULL_HANDLE) {
+                    uint64_t next_val = vk->tl_val + 1ULL;
+                    VkTimelineSemaphoreSubmitInfo tsi;
+                    memset(&tsi, 0, sizeof(tsi));
+                    tsi.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                    tsi.signalSemaphoreValueCount = 1u;
+                    tsi.pSignalSemaphoreValues    = &next_val;
+                    si.pNext                      = &tsi;
+                    si.signalSemaphoreCount       = 1u;
+                    si.pSignalSemaphores          = &vk->tl_sem;
+                    sr = vk->QueueSubmit(vk->queue, 1u, &si, VK_NULL_HANDLE);
+                    if (sr == VK_SUCCESS) {
+                        vk->tl_val = next_val;
+                        VkSemaphoreWaitInfo swi;
+                        memset(&swi, 0, sizeof(swi));
+                        swi.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                        swi.semaphoreCount = 1u;
+                        swi.pSemaphores    = &vk->tl_sem;
+                        swi.pValues        = &vk->tl_val;
+                        sr = vk->WaitSemaphores(vk->dev, &swi, 10000000000ULL);
+                    }
+                } else {
+                    (void)vk->ResetFences(vk->dev, 1u, &vk->fence);
+                    sr = vk->QueueSubmit(vk->queue, 1u, &si, vk->fence);
+                    if (sr == VK_SUCCESS) {
+                        sr = vk->WaitForFences(vk->dev, 1u, &vk->fence, VK_TRUE, 10000000000ULL);
+                    }
+                }
+                if (sr == VK_SUCCESS) {
+                    if (!vk->io_coherent && vk->InvalidateMappedMemoryRanges) {
+                        VkMappedMemoryRange rng;
+                        memset(&rng, 0, sizeof(rng));
+                        rng.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                        rng.memory = vk->io_mem;
+                        rng.offset = 0u;
+                        rng.size   = VK_WHOLE_SIZE;
+                        (void)vk->InvalidateMappedMemoryRanges(vk->dev, 1u, &rng);
+                    }
+                    const int32_t *g_c = (const int32_t *)(const void *)(vk->io_map + vk->io_off_fyout);
+                    ok = q4_tier2_gpu_vk_i8_selftest_eval(g_c, c_ref, 1024u, out_cos, out_max_diff);
+                }
+            }
+        }
+    }
+
+    memset(vk->io_map + vk->io_off_fxin,  0, need_fxin);
+    memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
+    memset(vk->io_map + vk->io_off_fmeta, 0, need_fmeta);
+    free(c_ref);
+    if (owned_copy_pipe && vk->DestroyPipeline) {
+        vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+    }
+    return ok;
+}
+
+static int qvk_audit_pass_b_ex_impl(void *impl,
+                                    uint32_t layer_id,
+                                    uint32_t s_tok,
+                                    uint32_t x_moe_tok_off,
+                                    size_t   ygpu_byte_off,
+                                    const float *x_moe_host,
+                                    const float *ygpu_host,
+                                    int32_t  ygpu_dmabuf_fd,
+                                    void   (*sync_dmabuf_read)(int32_t fd),
+                                    const q4_pass_b_gpu_expert_t *experts,
+                                    uint32_t n_experts,
+                                    const uint16_t *csr_tok,
+                                    const float *csr_w) {
+    q4_tier2_gpu_vk_t *vk = (q4_tier2_gpu_vk_t *)impl;
+    if (!vk || vk->pb_audit_mode <= 0) return 0;
+    if (vk->pb_audit_mode == 1 && vk->pb_audit_l0_done) return 0;
+    if (!vk->has_coop_pass_b || !vk->pb_buffers_bound ||
+        !x_moe_host || !ygpu_host || !experts || n_experts == 0u || !csr_tok || !csr_w ||
+        s_tok == 0u || s_tok > Q4_TWO_PASS_KSUPER_2048) {
+        return 0;
+    }
+    if (!vk->has_coop_pass_b_fp16 || !vk->has_coop_pass_b_i8) {
+        if (!vk->pb_audit_l0_done) {
+            fprintf(stderr, "[q4-npu] pb_audit L%u: skipped (fp16=%d i8=%d)\n",
+                    layer_id, (int)vk->has_coop_pass_b_fp16, (int)vk->has_coop_pass_b_i8);
+            vk->pb_audit_l0_done = true;
+        }
+        return 0;
+    }
+
+    /* Save production profiler/stat counters so diagnostic runs never skew Pass B telemetry */
+    const uint64_t sv_calls      = vk->pb_prof_calls;
+    const uint64_t sv_sb         = vk->pb_prof_subbatches;
+    const uint64_t sv_strips     = vk->pb_prof_strips;
+    const uint64_t sv_pairs      = vk->pb_prof_total_pairs;
+    const uint64_t sv_prep       = vk->pb_prof_prep_ns;
+    const uint64_t sv_sub        = vk->pb_prof_submit_ns;
+    const uint64_t sv_wait       = vk->pb_prof_wait_ns;
+    const uint64_t sv_wall       = vk->pb_prof_gpu_wall_ns;
+    const uint64_t sv_hwtot      = vk->pb_prof_hw_total_ns;
+    const uint32_t sv_hwsamp     = vk->pb_prof_hw_samples;
+    uint64_t sv_hw[6];
+    memcpy(sv_hw, vk->pb_prof_hw_ns, sizeof(sv_hw));
+    const uint64_t st_calls      = atomic_load_explicit(&vk->stat_calls,   memory_order_relaxed);
+    const uint64_t st_experts    = atomic_load_explicit(&vk->stat_experts, memory_order_relaxed);
+    const uint64_t st_bytes      = atomic_load_explicit(&vk->stat_bytes,   memory_order_relaxed);
+    const uint64_t st_ns         = atomic_load_explicit(&vk->stat_ns,      memory_order_relaxed);
+    const uint64_t st_prep       = atomic_load_explicit(&vk->stat_prep_ns, memory_order_relaxed);
+    const uint64_t st_gpu        = atomic_load_explicit(&vk->stat_gpu_ns,  memory_order_relaxed);
+
+    const size_t vec_bytes = (size_t)s_tok * QVK_DIM * sizeof(float);
+    float *y_f16 = (float *)malloc(vec_bytes);
+    float *y_i8  = (float *)malloc(vec_bytes);
+    if (!y_f16 || !y_i8) {
+        free(y_f16); free(y_i8);
+        return -1;
+    }
+
+    int rc = 0;
+    if (qvk_submit_pass_b_async_mode(vk, false, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                     experts, n_experts, csr_tok, csr_w) != 0 ||
+        qvk_wait_pass_b_impl(vk) != 0) {
+        rc = -1;
+        goto done_audit;
+    }
+    if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+    memcpy(y_f16, ygpu_host, vec_bytes);
+
+    if (qvk_submit_pass_b_async_mode(vk, true, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                     experts, n_experts, csr_tok, csr_w) != 0 ||
+        qvk_wait_pass_b_impl(vk) != 0) {
+        rc = -1;
+        goto done_audit;
+    }
+    if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+    memcpy(y_i8, ygpu_host, vec_bytes);
+
+    {
+        const qvk_vec_cmp_t c = qvk_cmp_vecs(y_i8, y_f16, s_tok);
+        fprintf(stderr,
+                "[q4-npu] pb_audit L%u (s_tok=%u exp=%u): i8_vs_fp16 cos=%.6f rel_l2=%.5f max_err=%.5f "
+                "at(t=%u,ch=%u) n_nan=(f16:%u i8:%u) norm=(f16:%.3f i8:%.3f)\n",
+                layer_id, s_tok, n_experts, c.cos_sim, c.rel_l2, c.max_err,
+                c.max_tok, c.max_ch, c.nan_b, c.nan_a, c.norm_b, c.norm_a);
+    }
+
+    /* Detailed Layer-0 per-strip + full-layer C11 CPU reference comparison (runs ONCE) */
+    if (!vk->pb_audit_l0_done) {
+        vk->pb_audit_l0_done = true;
+
+        q4_pass_b_gpu_expert_t sorted_ex[QVK_PB_V2_MAX_SORT_EX];
+        const uint32_t n_sort = (n_experts <= QVK_PB_V2_MAX_SORT_EX) ? n_experts : QVK_PB_V2_MAX_SORT_EX;
+        memcpy(sorted_ex, experts, (size_t)n_sort * sizeof(sorted_ex[0]));
+        q4_tier2_gpu_vk_sort_pb_jobs(sorted_ex, n_sort);
+
+        /* Select up to 10 representative experts (first 4 + first unseen (m_tier, g, u, d, same_x)) */
+        uint32_t pick_idx[10];
+        uint32_t pick_sig[10];
+        uint32_t n_pick = 0u;
+        for (uint32_t ei = 0u; ei < n_sort && n_pick < 10u; ei++) {
+            const qvk_fitq_exp_cache_entry_t *ce = qvk_resolve_fitq_expert_pb(
+                vk, sorted_ex[ei].desc, sorted_ex[ei].weights_ptr, NULL, NULL);
+            if (!ce) continue;
+            uint32_t mt = 0u;
+            (void)q4_tier2_gpu_vk_pb_v2_pick_strip_m(sorted_ex[ei].csr_cnt, &mt);
+            const uint32_t same_x = (ce->flags & 4u) ? 1u : 0u;
+            const uint32_t sig = (mt << 8u) | ((uint32_t)(ce->g_code_id & 3u) << 6u)
+                               | ((uint32_t)(ce->u_code_id & 3u) << 4u)
+                               | ((uint32_t)(ce->d_code_id & 3u) << 2u) | same_x;
+            bool dup = false;
+            if (ei >= 4u) {
+                for (uint32_t p = 0u; p < n_pick; p++) {
+                    if (pick_sig[p] == sig) { dup = true; break; }
+                }
+            }
+            if (!dup) {
+                pick_idx[n_pick] = ei;
+                pick_sig[n_pick] = sig;
+                n_pick++;
+            }
+        }
+
+        float *s_f16g = (float *)malloc(vec_bytes);
+        float *s_i8g  = (float *)malloc(vec_bytes);
+        float *s_i8c  = (float *)malloc(vec_bytes);
+        float *s_f32c = (float *)malloc(vec_bytes);
+        float *s_hybc = (float *)malloc(vec_bytes);
+        if (s_f16g && s_i8g && s_i8c && s_f32c && s_hybc) {
+            for (uint32_t pi = 0u; pi < n_pick; pi++) {
+                const q4_pass_b_gpu_expert_t *ex = &sorted_ex[pick_idx[pi]];
+                const qvk_fitq_exp_cache_entry_t *ce = qvk_resolve_fitq_expert_pb(
+                    vk, ex->desc, ex->weights_ptr, NULL, NULL);
+                if (!ce) continue;
+                uint32_t mt = 0u;
+                const uint32_t m_pad = q4_tier2_gpu_vk_pb_v2_pick_strip_m(ex->csr_cnt, &mt);
+
+                memset(s_i8c,  0, vec_bytes);
+                memset(s_f32c, 0, vec_bytes);
+                memset(s_hybc, 0, vec_bytes);
+                if (q4_tier2_gpu_vk_cpu_ref_fitq_expert(
+                        ex->desc, ex->weights_ptr, x_moe_host, s_tok,
+                        csr_tok + ex->csr_off, csr_w + ex->csr_off, ex->csr_cnt,
+                        s_i8c, s_f32c, s_hybc) != 0) {
+                    continue;
+                }
+                if (qvk_submit_pass_b_async_mode(vk, false, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                                 ex, 1u, csr_tok, csr_w) != 0 ||
+                    qvk_wait_pass_b_impl(vk) != 0) {
+                    continue;
+                }
+                if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+                memcpy(s_f16g, ygpu_host, vec_bytes);
+
+                if (qvk_submit_pass_b_async_mode(vk, true, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                                 ex, 1u, csr_tok, csr_w) != 0 ||
+                    qvk_wait_pass_b_impl(vk) != 0) {
+                    continue;
+                }
+                if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+                memcpy(s_i8g, ygpu_host, vec_bytes);
+
+                const qvk_vec_cmp_t ci8  = qvk_cmp_vecs(s_i8g,  s_i8c,  s_tok);
+                const qvk_vec_cmp_t cf16 = qvk_cmp_vecs(s_f16g, s_f32c, s_tok);
+                const qvk_vec_cmp_t cq8  = qvk_cmp_vecs(s_i8c,  s_f32c, s_tok);
+                const qvk_vec_cmp_t chyb = qvk_cmp_vecs(s_hybc, s_f32c, s_tok);
+                fprintf(stderr,
+                        "[q4-npu] pb_audit_strip L%u #%u e=%u m=%u(M%u) codes=(%s,%s,%s) same_x=%u: "
+                        "i8g_vs_i8c cos=%.6f max=%.5f | f16g_vs_f32c cos=%.6f max=%.5f | "
+                        "i8c_vs_f32c cos=%.6f | hyb_vs_f32c cos=%.6f\n",
+                        layer_id, pi, (unsigned)ex->expert_id, ex->csr_cnt, m_pad,
+                        qvk_code_name(ce->g_code_id), qvk_code_name(ce->u_code_id),
+                        qvk_code_name(ce->d_code_id), (ce->flags & 4u) ? 1u : 0u,
+                        ci8.cos_sim, ci8.max_err, cf16.cos_sim, cf16.max_err,
+                        cq8.cos_sim, chyb.cos_sim);
+            }
+
+            /* #1280: Run 4-stage + 6-hypothesis HPM intermediate probe on first (t2,t2,t2) & first M16 strip */
+            {
+                int probe_t2 = -1, probe_m16 = -1;
+                for (uint32_t pi = 0u; pi < n_pick; pi++) {
+                    const q4_pass_b_gpu_expert_t *ex = &sorted_ex[pick_idx[pi]];
+                    const qvk_fitq_exp_cache_entry_t *ce = qvk_resolve_fitq_expert_pb(
+                        vk, ex->desc, ex->weights_ptr, NULL, NULL);
+                    if (!ce) continue;
+                    if (probe_t2 < 0 && ce->g_code_id == 0u && ce->u_code_id == 0u && ce->d_code_id == 0u) {
+                        probe_t2 = (int)pick_idx[pi];
+                    }
+                    if (probe_m16 < 0 && ex->csr_cnt <= 16u) {
+                        probe_m16 = (int)pick_idx[pi];
+                    }
+                }
+                if (probe_t2 < 0 && n_pick > 0u) probe_t2 = (int)pick_idx[0];
+                if (probe_t2 >= 0) {
+                    qvk_probe_i8_single_strip(vk, layer_id, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                              x_moe_host, ygpu_host, ygpu_dmabuf_fd, sync_dmabuf_read,
+                                              &sorted_ex[probe_t2], csr_tok, csr_w);
+                }
+                if (probe_m16 >= 0 && probe_m16 != probe_t2) {
+                    qvk_probe_i8_single_strip(vk, layer_id, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                              x_moe_host, ygpu_host, ygpu_dmabuf_fd, sync_dmabuf_read,
+                                              &sorted_ex[probe_m16], csr_tok, csr_w);
+                }
+            }
+
+            /* For short prompts (e.g. 38-tok 37*43), also verify FULL-LAYER multi-strip sum vs CPU ref! */
+            if (s_tok <= 64u && n_experts <= 256u) {
+                memset(s_i8c,  0, vec_bytes);
+                memset(s_f32c, 0, vec_bytes);
+                memset(s_hybc, 0, vec_bytes);
+                uint32_t n_ref_ok = 0u;
+                for (uint32_t ei = 0u; ei < n_experts; ei++) {
+                    const q4_pass_b_gpu_expert_t *ex = &experts[ei];
+                    if (q4_tier2_gpu_vk_cpu_ref_fitq_expert(
+                            ex->desc, ex->weights_ptr, x_moe_host, s_tok,
+                            csr_tok + ex->csr_off, csr_w + ex->csr_off, ex->csr_cnt,
+                            s_i8c, s_f32c, s_hybc) == 0) {
+                        n_ref_ok++;
+                    }
+                }
+                if (n_ref_ok == n_experts) {
+                    const qvk_vec_cmp_t ci8  = qvk_cmp_vecs(y_i8,   s_i8c,  s_tok);
+                    const qvk_vec_cmp_t cf16 = qvk_cmp_vecs(y_f16,  s_f32c, s_tok);
+                    const qvk_vec_cmp_t cq8  = qvk_cmp_vecs(s_i8c,  s_f32c, s_tok);
+                    const qvk_vec_cmp_t chyb = qvk_cmp_vecs(s_hybc, s_f32c, s_tok);
+                    fprintf(stderr,
+                            "[q4-npu] pb_audit_full L%u (s_tok=%u exp=%u): "
+                            "i8g_vs_i8c cos=%.6f max=%.5f at(t=%u,ch=%u) | "
+                            "f16g_vs_f32c cos=%.6f max=%.5f | "
+                            "i8c_vs_f32c cos=%.6f | hyb_vs_f32c cos=%.6f\n",
+                            layer_id, s_tok, n_experts,
+                            ci8.cos_sim, ci8.max_err, ci8.max_tok, ci8.max_ch,
+                            cf16.cos_sim, cf16.max_err, cq8.cos_sim, chyb.cos_sim);
+                }
+            }
+        }
+        free(s_f16g); free(s_i8g); free(s_i8c); free(s_f32c); free(s_hybc);
+    }
+
+done_audit:
+    free(y_f16);
+    free(y_i8);
+
+    vk->pb_prof_calls       = sv_calls;
+    vk->pb_prof_subbatches  = sv_sb;
+    vk->pb_prof_strips      = sv_strips;
+    vk->pb_prof_total_pairs = sv_pairs;
+    vk->pb_prof_prep_ns     = sv_prep;
+    vk->pb_prof_submit_ns   = sv_sub;
+    vk->pb_prof_wait_ns     = sv_wait;
+    vk->pb_prof_gpu_wall_ns = sv_wall;
+    vk->pb_prof_hw_total_ns = sv_hwtot;
+    vk->pb_prof_hw_samples  = sv_hwsamp;
+    memcpy(vk->pb_prof_hw_ns, sv_hw, sizeof(sv_hw));
+    atomic_store_explicit(&vk->stat_calls,   st_calls,   memory_order_relaxed);
+    atomic_store_explicit(&vk->stat_experts, st_experts, memory_order_relaxed);
+    atomic_store_explicit(&vk->stat_bytes,   st_bytes,   memory_order_relaxed);
+    atomic_store_explicit(&vk->stat_ns,      st_ns,      memory_order_relaxed);
+    atomic_store_explicit(&vk->stat_prep_ns, st_prep,    memory_order_relaxed);
+    atomic_store_explicit(&vk->stat_gpu_ns,  st_gpu,     memory_order_relaxed);
+    return rc;
 }
 
 static void qvk_get_pass_b_prof_impl(const void *impl, q4_pass_b_gpu_prof_t *out) {
@@ -3490,6 +5243,9 @@ static void qvk_get_pass_b_prof_impl(const void *impl, q4_pass_b_gpu_prof_t *out
     out->hw_samples    = vk->pb_prof_hw_samples;
     out->gpu_mhz_start = vk->pb_prof_mhz_start;
     out->gpu_mhz_peak  = vk->pb_prof_mhz_peak;
+    out->hw_total_ns   = vk->pb_prof_hw_total_ns;
+    out->total_pairs   = vk->pb_prof_total_pairs;
+    out->mode_int8     = vk->pb_use_int8;
 }
 
 static void qvk_reset_pass_b_prof_impl(void *impl) {
@@ -3503,6 +5259,8 @@ static void qvk_reset_pass_b_prof_impl(void *impl) {
     vk->pb_prof_wait_ns     = 0ULL;
     vk->pb_prof_gpu_wall_ns = 0ULL;
     memset(vk->pb_prof_hw_ns, 0, sizeof(vk->pb_prof_hw_ns));
+    vk->pb_prof_hw_total_ns = 0ULL;
+    vk->pb_prof_total_pairs = 0ULL;
     vk->pb_prof_hw_samples  = 0u;
     vk->pb_prof_mhz_start   = 0u;
     vk->pb_prof_mhz_peak    = 0u;
@@ -3522,7 +5280,9 @@ static const q4_tier2_gpu_ops_t k_qvk_ops = {
     qvk_supports_coop_pass_b_impl,
     qvk_bind_pass_b_buffers_impl,
     qvk_submit_pass_b_async_impl,
+    qvk_submit_pass_b_async_ex_impl,
     qvk_wait_pass_b_impl,
+    qvk_audit_pass_b_ex_impl,
     qvk_get_pass_b_prof_impl,
     qvk_reset_pass_b_prof_impl
 };
@@ -3732,14 +5492,19 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
     if (ext_coop)      { *ft = &coop_f; ft = &coop_f.pNext; }
     vk->GetPhysicalDeviceFeatures2(vk->phys, &f2);
 
-    /* Probe VK_KHR_cooperative_matrix 64x16x16 FP16xFP16->FP16 SUBGROUP shape for Pass B */
-    bool coop_shape_ok = false;
+    /* Probe VK_KHR_cooperative_matrix shapes for Pass B v2:
+     *   - v2-FP16: 64x16x16 FP16xFP16->FP16 SUBGROUP
+     *   - v2-INT8: 64x16x32 SINT8xSINT8->SINT32 SUBGROUP (7.06 TOPS on Adreno 840v2, 2x FP16!) */
+    bool coop_fp16_ok = false;
+    bool coop_i8_ok   = false;
     if (ext_coop && coop_f.cooperativeMatrix == VK_TRUE &&
         vk->GetPhysicalDeviceCooperativeMatrixPropertiesKHR &&
-        v11.storageBuffer16BitAccess == VK_TRUE &&
-        v12.shaderFloat16 == VK_TRUE &&
         v12.vulkanMemoryModel == VK_TRUE &&
         v12.vulkanMemoryModelDeviceScope == VK_TRUE) {
+        const bool fp16_feats = (v11.storageBuffer16BitAccess == VK_TRUE &&
+                                 v12.shaderFloat16 == VK_TRUE);
+        /* Guardrail G7 (#1283): SINT8 uint32-pointer stride quirk is Qualcomm Adreno-specific (0x5143) */
+        const bool i8_feats   = (v12.shaderInt8 == VK_TRUE && vk->props.vendorID == 0x5143u);
         uint32_t ncm = 0u;
         if (vk->GetPhysicalDeviceCooperativeMatrixPropertiesKHR(vk->phys, &ncm, NULL) == VK_SUCCESS &&
             ncm > 0u) {
@@ -3751,20 +5516,32 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
             }
             if (vk->GetPhysicalDeviceCooperativeMatrixPropertiesKHR(vk->phys, &ncm, cmps) == VK_SUCCESS) {
                 for (uint32_t ci = 0u; ci < ncm; ci++) {
-                    if (cmps[ci].MSize == 64u && cmps[ci].NSize == 16u && cmps[ci].KSize == 16u &&
+                    if (fp16_feats &&
+                        cmps[ci].MSize == 64u && cmps[ci].NSize == 16u && cmps[ci].KSize == 16u &&
                         cmps[ci].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                         cmps[ci].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                         cmps[ci].CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                         cmps[ci].ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                         cmps[ci].scope == VK_SCOPE_SUBGROUP_KHR) {
-                        coop_shape_ok = true;
-                        break;
+                        coop_fp16_ok = true;
+                    }
+                    if (i8_feats &&
+                        cmps[ci].MSize == 64u && cmps[ci].NSize == 16u && cmps[ci].KSize == 32u &&
+                        cmps[ci].AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                        cmps[ci].BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                        cmps[ci].CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                        cmps[ci].ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                        cmps[ci].scope == VK_SCOPE_SUBGROUP_KHR) {
+                        coop_i8_ok = true;
                     }
                 }
             }
         }
     }
-    const bool want_coop = coop_shape_ok;
+    vk->pb_audit_mode = q4_tier2_gpu_vk_parse_pb_audit_env(getenv("Q4_GPU_PB_AUDIT"));
+    const bool allow_pb_int8 = q4_tier2_gpu_vk_parse_pb_int8_env(getenv("Q4_GPU_PB_INT8"), true);
+    const bool want_coop_i8  = coop_i8_ok && (allow_pb_int8 || vk->pb_audit_mode > 0);
+    const bool want_coop     = coop_fp16_ok || want_coop_i8;
 
     const bool has_int64 = (f2.features.shaderInt64 == VK_TRUE);
     const bool has_bda   = (v12.bufferDeviceAddress == VK_TRUE);
@@ -3864,11 +5641,12 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
     en_f2.sType                        = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     en_f2.features.shaderInt64         = VK_TRUE;
     en_v11.sType                       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-    en_v11.storageBuffer16BitAccess    = want_coop ? VK_TRUE : VK_FALSE;
+    en_v11.storageBuffer16BitAccess    = coop_fp16_ok ? VK_TRUE : VK_FALSE;
     en_v12.sType                       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     en_v12.bufferDeviceAddress         = VK_TRUE;
     en_v12.timelineSemaphore           = vk->has_timeline_sem ? VK_TRUE : VK_FALSE;
-    en_v12.shaderFloat16               = want_coop ? VK_TRUE : VK_FALSE;
+    en_v12.shaderFloat16               = coop_fp16_ok ? VK_TRUE : VK_FALSE;
+    en_v12.shaderInt8                  = want_coop_i8 ? VK_TRUE : VK_FALSE;
     en_v12.vulkanMemoryModel           = want_coop ? VK_TRUE : VK_FALSE;
     en_v12.vulkanMemoryModelDeviceScope = want_coop ? VK_TRUE : VK_FALSE;
     en_v13.sType                       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -3886,7 +5664,7 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
     en_coop.cooperativeMatrix          = VK_TRUE;
 
     void **et = &en_f2.pNext;
-    if (want_coop)         { *et = &en_v11;  et = &en_v11.pNext;  }
+    if (coop_fp16_ok)      { *et = &en_v11;  et = &en_v11.pNext;  }
     *et = &en_v12; et = &en_v12.pNext;
     *et = &en_v13; et = &en_v13.pNext;
     if (vk->has_tile_mem)  { *et = &en_tile; et = &en_tile.pNext; }
@@ -4058,8 +5836,9 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
             vk->prof_enabled = true;
         }
     }
-    /* Engine v1.2.0 (#939): Pass B per-stage HW timestamp pool (active only when -v or HARMONY_GPU_PROF=1) */
-    if ((vk->verbose || vk->prof_enabled) && ts_avail) {
+    /* Engine v1.2.0 (#939/#1327): Pass B HW timestamp pool (2-slot total span always active when
+     * ts_avail for #1327 adaptive frac; full 16-slot per-stage breakdown only when -v / GPU_PROF=1) */
+    if (ts_avail) {
         VkQueryPoolCreateInfo pb_qpci;
         memset(&pb_qpci, 0, sizeof(pb_qpci));
         pb_qpci.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -4119,22 +5898,22 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
         return NULL;
     }
 
-    /* Allocate Domain 2 (persistent mapped type[6] I/O) & Domain 3 (HPM or DEV_LOCAL scratch) */
-    if (qvk_alloc_io_arena(vk) != 0 || qvk_alloc_scratch_slab(vk) != 0) {
+    /* Allocate Domain 2 (persistent mapped type[6] I/O) & Domain 3 (HPM up to 13.75 MiB or DEV_LOCAL) */
+    if (qvk_alloc_io_arena(vk) != 0 || qvk_alloc_scratch_slab(vk, want_coop) != 0) {
         if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: Vulkan Domain 2/3 allocation failed\n");
         qvk_destroy_impl(vk);
         return NULL;
     }
 
-    /* Engine v1.2.0 (#916/#939): Optional Pass B CoopMat FP16 pipelines (reuses vk->scratch_buf, +0 B HPM!).
-     * Graceful non-fatal fallback: if any driver fails CoopMat pipeline build, Wave-11A DP4A stays active. */
+    /* Engine v2.0 (#916/#939/#1247): Pass B v2 CoopMat FP16 + SINT8 pipelines (reuses vk->scratch_buf).
+     * Graceful non-fatal fallback: if SINT8 fails -> v2-FP16; if CoopMat fails -> Wave-11A DP4A. */
     if (want_coop &&
         vk->CreateDescriptorSetLayout && vk->DestroyDescriptorSetLayout &&
         vk->CreateDescriptorPool && vk->DestroyDescriptorPool &&
         vk->AllocateDescriptorSets && vk->UpdateDescriptorSets && vk->CmdBindDescriptorSets &&
         q4_tier2_gpu_vk_plan_pb_hpm_layout(QVK_PB_CAP_STRIPS, QVK_PB_CAP_XSLOTS, QVK_PB_CAP_HALF_PAIRS,
                                            &vk->pb_hpm_layout) == 0 &&
-        vk->pb_hpm_layout.total_bytes <= vk->hpm_layout.total_bytes) {
+        vk->scratch_bytes >= vk->hpm_layout.total_bytes) {
         VkDescriptorSetLayoutBinding dslb[2];
         memset(dslb, 0, sizeof(dslb));
         dslb[0].binding         = 0u;
@@ -4190,6 +5969,8 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
             dsai.pSetLayouts        = &vk->pb_desc_layout;
             pb_ok = (vk->AllocateDescriptorSets(vk->dev, &dsai, &vk->pb_desc_set) == VK_SUCCESS);
         }
+        bool fp16_ok = false;
+        bool i8_ok   = false;
         if (pb_ok) {
             VkDescriptorBufferInfo dbi;
             dbi.buffer = vk->scratch_buf;
@@ -4208,6 +5989,16 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
             }
             vk->UpdateDescriptorSets(vk->dev, 2u, wds, 0u, NULL);
 
+            pb_ok = (qvk_build_module_pipelines_layout(vk, vk->pipe_layout, spv_vk_pb_zero_f32,
+                                                       sizeof(spv_vk_pb_zero_f32), false, &vk->pb_p_zero_y) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pipe_layout, spv_vk_pb_reduce_y_active,
+                                                       sizeof(spv_vk_pb_reduce_y_active), false, &vk->pb_p_reduce_y_act) == 0);
+            if (pb_ok && vk->pb_audit_mode > 0) {
+                (void)qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_audit_copy_u32,
+                                                        sizeof(spv_vk_pb_audit_copy_u32), false, &vk->pb_p_audit_copy);
+            }
+        }
+        if (pb_ok && coop_fp16_ok) {
             const uint32_t *pb_px_spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_f16_rot       : spv_vk_pb_prep_x_f16_xor;
             const size_t    pb_px_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_f16_rot) : sizeof(spv_vk_pb_prep_x_f16_xor);
             const uint32_t *pb_sw_spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_f16_rot       : spv_vk_pb_swiglu_f16_xor;
@@ -4215,29 +6006,97 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
             const uint32_t *pb_ep_spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_f16_rot       : spv_vk_pb_down_epi_f16_xor;
             const size_t    pb_ep_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_f16_rot) : sizeof(spv_vk_pb_down_epi_f16_xor);
 
-            pb_ok = (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_px_spv, pb_px_sz, false, &vk->pb_p_prep_x) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pipe_layout,    spv_vk_pb_zero_f32,  sizeof(spv_vk_pb_zero_f32),  false, &vk->pb_p_zero_y) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pipe_layout,    spv_vk_pb_reduce_y_active, sizeof(spv_vk_pb_reduce_y_active), false, &vk->pb_p_reduce_y_act) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t2,   sizeof(spv_vk_pb_coop_m16_t2),   false, &vk->pb_p_coop[0][0]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t2p5, sizeof(spv_vk_pb_coop_m16_t2p5), false, &vk->pb_p_coop[0][1]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t3,   sizeof(spv_vk_pb_coop_m16_t3),   false, &vk->pb_p_coop[0][2]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t4,   sizeof(spv_vk_pb_coop_m16_t4),   false, &vk->pb_p_coop[0][3]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t2,   sizeof(spv_vk_pb_coop_m32_t2),   false, &vk->pb_p_coop[1][0]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t2p5, sizeof(spv_vk_pb_coop_m32_t2p5), false, &vk->pb_p_coop[1][1]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t3,   sizeof(spv_vk_pb_coop_m32_t3),   false, &vk->pb_p_coop[1][2]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t4,   sizeof(spv_vk_pb_coop_m32_t4),   false, &vk->pb_p_coop[1][3]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t2,   sizeof(spv_vk_pb_coop_m64_t2),   false, &vk->pb_p_coop[2][0]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t2p5, sizeof(spv_vk_pb_coop_m64_t2p5), false, &vk->pb_p_coop[2][1]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t3,   sizeof(spv_vk_pb_coop_m64_t3),   false, &vk->pb_p_coop[2][2]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t4,   sizeof(spv_vk_pb_coop_m64_t4),   false, &vk->pb_p_coop[2][3]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_sw_spv, pb_sw_sz, false, &vk->pb_p_swiglu) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_ep_spv, pb_ep_sz, false, &vk->pb_p_down_epi) == 0);
+            fp16_ok = (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_px_spv, pb_px_sz, false, &vk->pb_p_prep_x) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t2,   sizeof(spv_vk_pb_coop_m16_t2),   false, &vk->pb_p_coop[0][0]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t2p5, sizeof(spv_vk_pb_coop_m16_t2p5), false, &vk->pb_p_coop[0][1]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t3,   sizeof(spv_vk_pb_coop_m16_t3),   false, &vk->pb_p_coop[0][2]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t4,   sizeof(spv_vk_pb_coop_m16_t4),   false, &vk->pb_p_coop[0][3]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t2,   sizeof(spv_vk_pb_coop_m32_t2),   false, &vk->pb_p_coop[1][0]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t2p5, sizeof(spv_vk_pb_coop_m32_t2p5), false, &vk->pb_p_coop[1][1]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t3,   sizeof(spv_vk_pb_coop_m32_t3),   false, &vk->pb_p_coop[1][2]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t4,   sizeof(spv_vk_pb_coop_m32_t4),   false, &vk->pb_p_coop[1][3]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t2,   sizeof(spv_vk_pb_coop_m48_t2),   false, &vk->pb_p_coop[2][0]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t2p5, sizeof(spv_vk_pb_coop_m48_t2p5), false, &vk->pb_p_coop[2][1]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t3,   sizeof(spv_vk_pb_coop_m48_t3),   false, &vk->pb_p_coop[2][2]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t4,   sizeof(spv_vk_pb_coop_m48_t4),   false, &vk->pb_p_coop[2][3]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t2,   sizeof(spv_vk_pb_coop_m64_t2),   false, &vk->pb_p_coop[3][0]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t2p5, sizeof(spv_vk_pb_coop_m64_t2p5), false, &vk->pb_p_coop[3][1]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t3,   sizeof(spv_vk_pb_coop_m64_t3),   false, &vk->pb_p_coop[3][2]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t4,   sizeof(spv_vk_pb_coop_m64_t4),   false, &vk->pb_p_coop[3][3]) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_sw_spv, pb_sw_sz, false, &vk->pb_p_swiglu) == 0 &&
+                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_ep_spv, pb_ep_sz, false, &vk->pb_p_down_epi) == 0);
         }
-        if (pb_ok) {
-            vk->has_coop_pass_b = true;
+        if (pb_ok && want_coop_i8) {
+            const uint32_t *i8_px_spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_i8_rot       : spv_vk_pb_prep_x_i8_xor;
+            const size_t    i8_px_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_i8_rot) : sizeof(spv_vk_pb_prep_x_i8_xor);
+            const uint32_t *i8_sw_spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_i8_rot       : spv_vk_pb_swiglu_i8_xor;
+            const size_t    i8_sw_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_swiglu_i8_rot) : sizeof(spv_vk_pb_swiglu_i8_xor);
+            const uint32_t *i8_ep_spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_i8_rot       : spv_vk_pb_down_epi_i8_xor;
+            const size_t    i8_ep_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_i8_rot) : sizeof(spv_vk_pb_down_epi_i8_xor);
+
+            i8_ok = (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, i8_px_spv, i8_px_sz, false, &vk->pb_p_prep_x_i8) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t2,   sizeof(spv_vk_pb_coop_i8_m16_t2),   false, &vk->pb_p_coop_i8[0][0]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t2p5, sizeof(spv_vk_pb_coop_i8_m16_t2p5), false, &vk->pb_p_coop_i8[0][1]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t3,   sizeof(spv_vk_pb_coop_i8_m16_t3),   false, &vk->pb_p_coop_i8[0][2]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t4,   sizeof(spv_vk_pb_coop_i8_m16_t4),   false, &vk->pb_p_coop_i8[0][3]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t2,   sizeof(spv_vk_pb_coop_i8_m32_t2),   false, &vk->pb_p_coop_i8[1][0]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t2p5, sizeof(spv_vk_pb_coop_i8_m32_t2p5), false, &vk->pb_p_coop_i8[1][1]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t3,   sizeof(spv_vk_pb_coop_i8_m32_t3),   false, &vk->pb_p_coop_i8[1][2]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t4,   sizeof(spv_vk_pb_coop_i8_m32_t4),   false, &vk->pb_p_coop_i8[1][3]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t2,   sizeof(spv_vk_pb_coop_i8_m48_t2),   false, &vk->pb_p_coop_i8[2][0]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t2p5, sizeof(spv_vk_pb_coop_i8_m48_t2p5), false, &vk->pb_p_coop_i8[2][1]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t3,   sizeof(spv_vk_pb_coop_i8_m48_t3),   false, &vk->pb_p_coop_i8[2][2]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t4,   sizeof(spv_vk_pb_coop_i8_m48_t4),   false, &vk->pb_p_coop_i8[2][3]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t2,   sizeof(spv_vk_pb_coop_i8_m64_t2),   false, &vk->pb_p_coop_i8[3][0]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t2p5, sizeof(spv_vk_pb_coop_i8_m64_t2p5), false, &vk->pb_p_coop_i8[3][1]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t3,   sizeof(spv_vk_pb_coop_i8_m64_t3),   false, &vk->pb_p_coop_i8[3][2]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t4,   sizeof(spv_vk_pb_coop_i8_m64_t4),   false, &vk->pb_p_coop_i8[3][3]) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, i8_sw_spv, i8_sw_sz, false, &vk->pb_p_swiglu_i8) == 0 &&
+                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, i8_ep_spv, i8_ep_sz, false, &vk->pb_p_down_epi_i8) == 0);
+            if (!i8_ok) {
+                qvk_destroy_pass_b_i8_pipelines(vk);
+                if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: CoopMat SINT8 Pass B pipelines unavailable (v2-FP16 active)\n");
+            }
+        }
+        const bool fp16_plan_ok = fp16_ok &&
+            (q4_tier2_gpu_vk_plan_pb_v2_slab(vk->scratch_bytes, false, &vk->pb_v2_plan_fp16) == 0);
+        bool i8_plan_ok   = i8_ok &&
+            (q4_tier2_gpu_vk_plan_pb_v2_slab(vk->scratch_bytes, true,  &vk->pb_v2_plan_i8) == 0);
+        bool chosen_i8    = pb_ok && i8_plan_ok && allow_pb_int8;
+        if (chosen_i8 && vk->props.vendorID == 0x5143u) {
+            /* #1316: <0.5 ms live silicon M16 t2 SINT8 CoopMat self-test against exact C11 ref.
+             * Fails closed to Khronos spec-exact v2-FP16 if a future Adreno 845/850+ driver
+             * changes Guardrail G7's uint32[] CoopMat stride convention! */
+            double  st_cos  = 0.0;
+            int32_t st_diff = 0;
+            if (qvk_run_pb_v2_int8_selftest(vk, &st_cos, &st_diff)) {
+                if (verbose) {
+                    fprintf(stderr,
+                            "[q4-npu] vk_pb_v2_int8_selftest: PASS (cos=%.6f, max_diff=%d)\n",
+                            st_cos, st_diff);
+                }
+            } else {
+                fprintf(stderr,
+                        "[q4-npu] vk_pb_v2_int8_selftest: FAIL (cos=%.6f, max_diff=%d) — "
+                        "failing closed to spec-exact %s!\n",
+                        st_cos, st_diff, fp16_plan_ok ? "v2-FP16" : "DP4A");
+                qvk_destroy_pass_b_i8_pipelines(vk);
+                i8_plan_ok = false;
+                chosen_i8  = false;
+            }
+        }
+        bool eff_use_i8 = false, eff_use_coop = false;
+        q4_tier2_gpu_vk_i8_selftest_resolve(chosen_i8, i8_plan_ok, fp16_plan_ok,
+                                            &eff_use_i8, &eff_use_coop);
+        if (pb_ok && eff_use_coop) {
+            vk->has_coop_pass_b      = true;
+            vk->has_coop_pass_b_fp16 = fp16_plan_ok;
+            vk->has_coop_pass_b_i8   = i8_plan_ok;
+            vk->pb_use_int8          = eff_use_i8;
+            vk->pb_v2_plan           = eff_use_i8 ? vk->pb_v2_plan_i8 : vk->pb_v2_plan_fp16;
         } else {
             qvk_destroy_pass_b_pipelines(vk);
-            if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: CoopMat FP16 Pass B pipelines unavailable (DP4A active)\n");
+            if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: CoopMat Pass B pipelines unavailable (DP4A active)\n");
         }
     }
 
@@ -4262,10 +6121,12 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
         char hpm_str[32];
         if (vk->hpm_active) {
             snprintf(hpm_str, sizeof(hpm_str), "%.2fMiB",
-                     (double)vk->hpm_layout.total_bytes / (1024.0 * 1024.0));
+                     (double)vk->scratch_bytes / (1024.0 * 1024.0));
         } else {
             snprintf(hpm_str, sizeof(hpm_str), "off");
         }
+        const char *pb_str = !vk->has_coop_pass_b ? "no"
+                           : (vk->pb_use_int8 ? "v2-int8" : "v2-fp16");
         fprintf(stderr,
                 "[q4-npu] tier2_gpu: initialized backend=vulkan-1.4 device='%s' "
                 "(api=%u.%u.%u, qfam=%u%s, hpm=%s, sg=64, fwht=%s, bda=yes, "
@@ -4282,7 +6143,7 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
                 vk->has_timeline_sem ? "yes" : "fence",
                 vk->max_strip,
                 vk->prof_enabled ? "on" : "off",
-                vk->has_coop_pass_b ? "yes" : "no");
+                pb_str);
     }
 
     if (out_ops) *out_ops = &k_qvk_ops;
