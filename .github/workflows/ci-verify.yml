@@ -131,14 +131,12 @@ jobs:
           printf '%s\n' "${HOST_SRCS[@]}" | xargs -P "$(nproc)" -I{} bash -c '
             src="$1"
             base="$(basename "${src}" .c)"
-            opt="-O2"
-            if [[ "${base}" == "q4_matmul" ]]; then opt="-O1"; fi
-            clang "${opt}" -std=gnu11 -fPIC -pthread \
+            clang -O2 -std=gnu11 -fPIC -pthread \
               -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
               -Idsp -Iinclude -c "${src}" -o "dsp/build/host_obj/${base}.o"
           ' _ {}
           ar rcs dsp/build/libq4_host_ref.a dsp/build/host_obj/*.o
-          clang -O2 -std=gnu11 -pthread \
+          clang -O1 -std=gnu11 -pthread \
             -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             -Idsp -Iinclude dsp/tests_sim/test_golden_host.c \
             dsp/build/libq4_host_ref.a -lm -o dsp/build/test_golden_host
@@ -192,6 +190,8 @@ jobs:
           python3 -m pip install --no-cache-dir \
             numpy \
             safetensors \
+            scipy \
+            tokenizers \
             pillow \
             opencv-python-headless
           python3 -m pip install --no-cache-dir \
