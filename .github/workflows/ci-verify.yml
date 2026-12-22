@@ -192,6 +192,7 @@ jobs:
             safetensors \
             scipy \
             tokenizers \
+            transformers \
             pillow \
             opencv-python-headless
           python3 -m pip install --no-cache-dir \
