@@ -473,12 +473,14 @@ int q4_img_file_open(const char *path,
     }
 
     if (f->hdr.tensor_count > 0u) {
-        f->tensors = (q4_img_tensor_desc_t *)calloc(f->hdr.tensor_count, sizeof(q4_img_tensor_desc_t));
-        if (!f->tensors) {
+        void *t_mem = NULL;
+        if (posix_memalign(&t_mem, _Alignof(q4_img_tensor_desc_t), (size_t)tbl_bytes) != 0 || !t_mem) {
             set_err(err_buf, err_cap, "q4_img_file_open: OOM allocating tensor table");
             q4_img_file_close(f);
             return Q4_IMG_ERR_OOM;
         }
+        memset(t_mem, 0, (size_t)tbl_bytes);
+        f->tensors = (q4_img_tensor_desc_t *)t_mem;
         if (pread_all(fd, f->hdr.tensor_table_off, f->tensors, (size_t)tbl_bytes) != Q4_IMG_OK) {
             set_err(err_buf, err_cap, "q4_img_file_open: failed to read tensor descriptors");
             q4_img_file_close(f);

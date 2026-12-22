@@ -64,6 +64,15 @@ static int g_fail = 0;
     else { g_fail++; fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); } \
 } while (0)
 
+static void *test_aligned_calloc(size_t align, size_t size) {
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if (size == 0u) size = align;
+    void *p = NULL;
+    if (posix_memalign(&p, align, size) != 0 || !p) return NULL;
+    memset(p, 0, size);
+    return p;
+}
+
 static const char *test_fixture_path(char *buf, size_t cap, const char *rel) {
     const char *root = getenv("HARMONY_TEST_DATA_DIR");
     if (!root || !root[0]) root = ".";
@@ -2012,7 +2021,7 @@ static void test_stage3b_hyperflare(void) {
 
     /* 6. NG-FASTRPC-10S-WDOG (#104/#105): immediate abort on loop_exited / AEE_ECONNRESET */
     {
-        q4_ipc_ring_t *wr = (q4_ipc_ring_t *)calloc(1, sizeof(*wr));
+        q4_ipc_ring_t *wr = (q4_ipc_ring_t *)test_aligned_calloc(_Alignof(q4_ipc_ring_t), sizeof(*wr));
         q4_cmd_t cmd; q4_cpl_t cpl;
         memset(&cmd, 0, sizeof(cmd)); memset(&cpl, 0, sizeof(cpl));
         cmd.opcode = Q4_OP_PING;
@@ -8928,7 +8937,7 @@ static void test_wave9_1m_v79_and_a3(void) {
         size_t slab_sz = q4_layout_kv_slab_paged(&st_m, fake_va, 1048576u, 256u, 64u,
                                                  Q4_KV_FMT_K8V4_G64, false, 5u, &d_m, &hc_m);
         uint8_t *kv_slab = (uint8_t *)calloc(1u, slab_sz);
-        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1u, sizeof(q4_ipc_ring_t));
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)test_aligned_calloc(_Alignof(q4_ipc_ring_t), sizeof(q4_ipc_ring_t));
         char tmpdir2[] = "/tmp/q4_test_w9_mb_XXXXXX";
         char *td2 = mkdtemp(tmpdir2);
         char spath2[256];
@@ -9972,7 +9981,7 @@ static void test_v11_k128_q4pc_overlay_topk(void) {
         const size_t q4ix_len = 16u + 8192u * 4u + 11u * (16u + 128u * 4u + 3u * 128u * 4u + 4u * 128u * 4u);
         uint8_t *q4ix_ref = (uint8_t *)calloc(1, q4ix_len);
         uint8_t *aux_scr  = (uint8_t *)calloc(1, q4ix_len + 4096u);
-        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1, sizeof(*ring));
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)test_aligned_calloc(_Alignof(q4_ipc_ring_t), sizeof(*ring));
         CHECK(kv_slab && st_slab && q4ix_ref && aux_scr && ring, "#619 alloc BS-S1 sync loopback slabs");
 
         if (kv_slab && st_slab && q4ix_ref && aux_scr && ring) {
@@ -12600,7 +12609,7 @@ static void test_wave14c1_and_wave15b(void) {
         (void)q4_q4ix_transcode_v2_to_v1(q4ix_v2_ref, q4ix_v2_w, &q4ix_v1_ref, &q4ix_v1_len);
         free(p_tmp);
 
-        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1u, sizeof(q4_ipc_ring_t));
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)test_aligned_calloc(_Alignof(q4_ipc_ring_t), sizeof(q4_ipc_ring_t));
         uint8_t *kv_slab    = (uint8_t *)calloc(1u, kv_slab_b);
         uint8_t *st_slab    = (uint8_t *)calloc(1u, st_slab_b);
         size_t   aux_cap    = q4ix_v1_len + 4096u;
@@ -28608,7 +28617,7 @@ static void test_v310_1669_eg_b8_gdn_q8_compaction(void) {
         uint8_t *kv_slab = (uint8_t *)calloc(1, kv_slab_b);
         uint8_t *st_slab = (uint8_t *)malloc(st_slab_b);
         uint8_t *aux_scr = (uint8_t *)calloc(1, 8192u);
-        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1, sizeof(*ring));
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)test_aligned_calloc(_Alignof(q4_ipc_ring_t), sizeof(*ring));
         CHECK(kv_slab && st_slab && aux_scr && ring, "#1669-4b alloc full 60 MiB DSP sync loopback slabs");
         if (kv_slab && st_slab && aux_scr && ring) {
             memset(st_slab + full_fp, 0x3A, st_slab_b - full_fp);
@@ -31842,7 +31851,7 @@ static void test_v325_1752_dfly2_mb_embd_fetch(void) {
 
     if (engram && arc == 0) {
         /* 1. Direct q4_mb_serve_embd_fetch: valid read + fail-closed error paths (never hang!) */
-        q4_miss_mailbox_t *mb = (q4_miss_mailbox_t *)calloc(1u, sizeof(*mb));
+        q4_miss_mailbox_t *mb = (q4_miss_mailbox_t *)test_aligned_calloc(_Alignof(q4_miss_mailbox_t), sizeof(*mb));
         CHECK(mb != NULL, "#1752 alloc mailbox");
         if (mb) {
             /* 1a. Valid token read (tok=17, n_misses=2048) -> bit-exact FP32 in &mb->entries[0] */

@@ -126,10 +126,13 @@ float q4_vad_step(q4_aud_vad_state_t *st,
         e_tot  += (double)x_dc * (double)x_dc;
         e_diff += (double)dx * (double)dx;
 
-        /* Direct Form II transposed: 300 Hz HPF -> 3400 Hz LPF */
-        const float y_hp = hb0 * x_dc + hp_z1;
-        hp_z1 = hb1 * x_dc - ha1 * y_hp + hp_z2;
-        hp_z2 = hb2 * x_dc - ha2 * y_hp;
+        /* Direct Form II transposed: 300 Hz HPF -> 3400 Hz LPF
+         * Inject -360 dB (1e-18) 2 kHz in-band anti-denormal offset into the IIR chain
+         * so x86_64 CPUs without FTZ never hit subnormal microcode-assist stalls on silence. */
+        const float x_bp = x_dc + (((i & 4u) != 0u) ? 1e-18f : -1e-18f);
+        const float y_hp = hb0 * x_bp + hp_z1;
+        hp_z1 = hb1 * x_bp - ha1 * y_hp + hp_z2;
+        hp_z2 = hb2 * x_bp - ha2 * y_hp;
 
         const float y_bp = lb0 * y_hp + lp_z1;
         lp_z1 = lb1 * y_hp - la1 * y_bp + lp_z2;
@@ -138,6 +141,11 @@ float q4_vad_step(q4_aud_vad_state_t *st,
         e_speech += (double)y_bp * (double)y_bp;
     }
 
+    if (fabsf(dc_y1) < 1e-20f) dc_y1 = 0.0f;
+    if (fabsf(hp_z1) < 1e-16f) hp_z1 = 0.0f;
+    if (fabsf(hp_z2) < 1e-16f) hp_z2 = 0.0f;
+    if (fabsf(lp_z1) < 1e-16f) lp_z1 = 0.0f;
+    if (fabsf(lp_z2) < 1e-16f) lp_z2 = 0.0f;
     st->dc_x1 = dc_x1; st->dc_y1 = dc_y1;
     st->hp_z1 = hp_z1; st->hp_z2 = hp_z2;
     st->lp_z1 = lp_z1; st->lp_z2 = lp_z2;

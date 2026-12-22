@@ -24,6 +24,15 @@ static int g_fail = 0;
     }                                                                \
 } while (0)
 
+static void *test_img_aligned_calloc(size_t align, size_t size) {
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if (size == 0u) size = align;
+    void *p = NULL;
+    if (posix_memalign(&p, align, size) != 0 || !p) return NULL;
+    memset(p, 0, size);
+    return p;
+}
+
 /* Helper: build a valid synthetic .q4img container in /tmp for unit tests */
 static int write_mock_q4img(const char *path,
                             uint32_t arch_id,
@@ -58,7 +67,7 @@ static int write_mock_q4img(const char *path,
     }
 
     const uint64_t total_bytes = cur_off;
-    uint8_t *img = (uint8_t *)calloc(1u, (size_t)total_bytes);
+    uint8_t *img = (uint8_t *)test_img_aligned_calloc(64u, (size_t)total_bytes);
     if (!img) return -1;
 
     q4_img_header_t hdr;
@@ -3011,7 +3020,7 @@ static int write_synthetic_ming_te_pack(const char *path,
         cur_off = (cur_off + (uint64_t)specs[i].byte_size + 4095ULL) & ~4095ULL;
     }
     const uint64_t total_bytes = (cur_off + 4095ULL) & ~4095ULL;
-    uint8_t *img = (uint8_t *)calloc(1u, (size_t)total_bytes);
+    uint8_t *img = (uint8_t *)test_img_aligned_calloc(64u, (size_t)total_bytes);
     if (!img) { free(specs); return -1; }
 
     q4_img_header_t hdr;
@@ -3094,7 +3103,8 @@ static int write_synthetic_ming_dit_pack(const char *path,
     if (sz_w2_w4 > max_w4) max_w4 = sz_w2_w4;
 
     /* Layout global BF16 payloads sequentially starting at data_off */
-    q4_img_tensor_desc_t *descs = (q4_img_tensor_desc_t *)calloc(n_tensors, sizeof(*descs));
+    q4_img_tensor_desc_t *descs = (q4_img_tensor_desc_t *)test_img_aligned_calloc(_Alignof(q4_img_tensor_desc_t),
+                                                                                   (size_t)n_tensors * sizeof(*descs));
     if (!descs) return -1;
 
     uint64_t cur = data_off;
@@ -3195,7 +3205,7 @@ static int write_synthetic_ming_dit_pack(const char *path,
             .file_offset = off_w4, .byte_size = (uint64_t)sz_w2_w4 };
     }
 
-    uint8_t *img = (uint8_t *)calloc(1u, (size_t)total_sz);
+    uint8_t *img = (uint8_t *)test_img_aligned_calloc(64u, (size_t)total_sz);
     if (!img) { free(descs); return -1; }
 
     q4_img_header_t hdr;
@@ -3607,6 +3617,7 @@ static void test_v31_ming_vision_and_design_layer(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
     test_loader_sha_and_license_guard();
     test_async_stream_ping_pong_and_release();
