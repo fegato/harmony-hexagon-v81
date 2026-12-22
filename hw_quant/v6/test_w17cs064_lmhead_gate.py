@@ -117,6 +117,12 @@ class TestD2aW17CS064LmHeadGate(unittest.TestCase):
         self.assertEqual(rec["overall"]["exact_topk_match_pct"], 100.0)
         self.assertEqual(rec["overall"]["max_logit_abs_err"], 0.0)
 
+        # Explicit platform-invariant tie-break regression check on h == 0 (all-zero logits)
+        # where unstable torch.topk() drops token_id 0 on Linux libstdc++ std::nth_element.
+        res_zero = cs.query_w17cs064_exact_topk(cert, w, torch.zeros(d, dtype=torch.float32), top_k=8)
+        np.testing.assert_array_equal(res_zero["top_ids"], np.arange(8, dtype=np.int64))
+        np.testing.assert_array_equal(res_zero["top_vals"], np.zeros(8, dtype=np.float32))
+
     def test_04_binary_sidecar_roundtrip_and_tamper_detection(self) -> None:
         w, hot_ids, h_dom = cs.generate_synthetic_lmhead_problem(vocab_size=1024, hidden_dim=128, hot_size=64, tokens_per_domain=4)
         cert = cs.build_w17cs064_certificate(w, hot_ids=hot_ids, rank=32, basis_dtype="fp16")

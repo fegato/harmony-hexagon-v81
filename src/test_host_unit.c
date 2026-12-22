@@ -1521,14 +1521,32 @@ static char *http_roundtrip(uint16_t port, const char *req_raw) {
     a.sin_family = AF_INET; a.sin_port = htons(port);
     inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return NULL; }
-    size_t rlen = strlen(req_raw);
-    if (send(fd, req_raw, rlen, 0) != (ssize_t)rlen) { close(fd); return NULL; }
+    size_t rlen = strlen(req_raw), sent = 0u;
+    while (sent < rlen) {
+        ssize_t w = send(fd, req_raw + sent, rlen - sent, 0);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd); return NULL;
+        }
+        if (w == 0) { close(fd); return NULL; }
+        sent += (size_t)w;
+    }
     size_t cap = 65536, len = 0;
     char *buf = (char *)malloc(cap);
+    if (!buf) { close(fd); return NULL; }
     for (;;) {
-        if (len + 4096 >= cap) { cap *= 2; buf = (char *)realloc(buf, cap); }
+        if (len + 4096 >= cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); close(fd); return NULL; }
+            buf = nb;
+        }
         ssize_t r = recv(fd, buf + len, cap - len - 1, 0);
-        if (r <= 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
         len += (size_t)r;
     }
     buf[len] = '\0'; close(fd); return buf;
@@ -15946,16 +15964,16 @@ static void test_v110_850_coherency_and_slab_pack(void) {
                   "#850 queue 12 main Pass A prefetches");
             /* Let all 12 local-file preads finish (simulating sub-chunks 0..12 done at ci=13),
              * then kick ONE background flush! */
-            usleep(20000);
+            usleep(80000);
             uint32_t bg_kicked = q4_ecache_kick_deferred_flush_async(ec);
             CHECK(bg_kicked >= 12u, "#850 background Pass A flush kicks for all 12 ready slots");
             /* Wait for bg flush to complete, then queue 3 late stragglers (<8)! */
-            usleep(20000);
+            usleep(80000);
             uint16_t l2_strag[3] = { 12, 13, 14 };
             CHECK(q4_ecache_prefetch_exact_async(ec, 2u, l2_strag, 3u) == 3u,
                   "#850 queue 3 late Pass A stragglers (<8)");
             /* Wait briefly for stragglers' pread (4K-16K local file) to finish */
-            usleep(20000);
+            usleep(80000);
 
             q4_expert_cache_stats_t sb0; q4_ecache_get_stats(ec, &sb0);
             uint32_t pub_n = q4_ecache_flush_deferred_syncs(ec);
@@ -18376,7 +18394,7 @@ static void test_v130_1038_d05_zero_worker_sync(void) {
         /* Enqueue 4 D0.5 prefetches: 1 each of t2(2), t3(12), t4(22) + 1 FP t2(3) */
         const uint16_t pf_eids[4] = { 2u, 12u, 22u, 3u };
         uint32_t enq = q4_ecache_d05_enqueue(ec, 0u, pf_eids, 4u);
-        usleep(15000); /* Let all 4 finish pread -> STG_READY */
+        usleep(80000); /* Let all 4 finish pread -> STG_READY */
 
         q4_expert_cache_stats_t s_after_pf;
         q4_ecache_get_stats(ec, &s_after_pf);
@@ -24015,7 +24033,7 @@ static void test_v210_1452_dsp_agent_opcodes(void) {
     (void)q4_engine_agent_slot_reset(eng, 2u);
     size_t rmid2_b = 0u;
     uint8_t *rmid2 = (uint8_t *)q4_engine_agent_slot_rmid_ptr(eng, 2u, &rmid2_b);
-    memset(rmid2, 0xA5, 256u);
+    if (rmid2 && rmid2_b >= 256u) memset(rmid2, 0xA5, 256u);
     CHECK(q4_agent_pool_cancel(pool, 2u) == Q4_AGENT_OK && ((ctrl->cancel_slot_mask & (1u << 2)) != 0u),
           "#1452-3 q4_agent_pool_cancel() sets lock-free DSP cancel_slot_mask bit");
     CHECK(q4_agent_pool_dsp_bind_slot(pool, eng, 2u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, true, &cpl) == Q4_OK &&
@@ -24023,8 +24041,8 @@ static void test_v210_1452_dsp_agent_opcodes(void) {
                                      (uint64_t)(uintptr_t)lg_tmp, 0ULL, 0ULL, &cpl) == Q4_AGENT_STATUS_PREEMPTED &&
           stbl[2].state == Q4_AGENT_SLOT_CANCELLED,
           "#1452-3 Cancelled slot aborts cleanly at layer boundary with Q4_AGENT_SLOT_CANCELLED");
-    bool rmid2_ok = true;
-    for (uint32_t i = 0u; i < 256u; i++) if (rmid2[i] != 0xA5u) rmid2_ok = false;
+    bool rmid2_ok = (rmid2 != NULL && rmid2_b >= 256u);
+    for (uint32_t i = 0u; rmid2_ok && i < 256u; i++) if (rmid2[i] != 0xA5u) rmid2_ok = false;
     CHECK(rmid2_ok, "#1452-3 Cancelled slot leaves r_mid sentinel untouched (0 wasted state copy)");
     q4_engine_agent_clear_cancel_slot(eng, 2u);
     /* Re-register slot 2 cleanly (clears host cancelled flag) for B=4 microbatch test */

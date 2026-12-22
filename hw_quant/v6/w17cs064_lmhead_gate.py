@@ -518,28 +518,38 @@ def query_w17cs064_exact_topk(
         wn_t = torch.from_numpy(cert.cert4_f16[:, 3].astype(np.float32)).to(dev)
         w_hot_t = lm_head_w.index_select(0, hot_t).float() if hot_t.numel() > 0 else torch.empty((0, cert.hidden_dim), device=dev)
 
-    # 1. Exact hot set evaluation (deterministic row-count-invariant exact dot)
-    if hot_t.numel() >= k:
+    # 1. Exact hot set evaluation (deterministic tie-break: higher logit first, lower token_id on ties).
+    # Avoid torch.topk() here because CPU torch.topk uses std::nth_element, which is unstable on
+    # exact ties (e.g. h == 0 -> all-zero logits) and drops low token IDs on Linux libstdc++.
+    if hot_t.numel() > 0:
         hot_logits = exact_row_dots(w_hot_t, hf)  # [H]
-        hot_top_v, hot_top_li = torch.topk(hot_logits, k=k, sorted=True)
-        best_lower = float(hot_top_v[-1].item())
-        hot_top_ids = hot_t.index_select(0, hot_top_li)
-    elif hot_t.numel() > 0:
-        hot_logits = exact_row_dots(w_hot_t, hf)
-        hot_top_v, hot_top_li = torch.sort(hot_logits, descending=True)
-        hot_top_ids = hot_t.index_select(0, hot_top_li)
-        best_lower = float("-inf")
+        hot_id_ord = torch.argsort(hot_t, stable=True)
+        hot_ids_sorted = hot_t.index_select(0, hot_id_ord)
+        hot_logits_sorted = hot_logits.index_select(0, hot_id_ord)
+        hot_val_ord = torch.argsort(hot_logits_sorted, descending=True, stable=True)
+        if hot_t.numel() >= k:
+            hot_top_li = hot_val_ord[:k]
+            hot_top_v = hot_logits_sorted.index_select(0, hot_top_li)
+            hot_top_ids = hot_ids_sorted.index_select(0, hot_top_li)
+            best_lower = float(hot_top_v[-1].item())
+        else:
+            hot_top_v = hot_logits_sorted.index_select(0, hot_val_ord)
+            hot_top_ids = hot_ids_sorted.index_select(0, hot_val_ord)
+            best_lower = float("-inf")
     else:
         hot_top_v = torch.empty((0,), dtype=torch.float32, device=dev)
         hot_top_ids = torch.empty((0,), dtype=torch.int64, device=dev)
         best_lower = float("-inf")
 
-    # 2. Rank-64 projection & exact residual norm ||h_perp||_2 (outward-guarded!)
-    u_vec = torch.mv(u_t.T, hf)  # [R]
-    h_perp = hf - torch.mv(u_t, u_vec)  # [D] exact even when U_use is FP16!
-    h_norm = float(torch.linalg.vector_norm(hf.double()).item())
-    u_norm = float(torch.linalg.vector_norm(u_vec.double()).item())
-    hp_norm = float(torch.linalg.vector_norm(h_perp.double()).item())
+    # 2. Rank-64 projection & exact residual norm ||h_perp||_2 in float64 (BLAS-invariant!)
+    hf_f64 = hf.double()
+    u_t_f64 = _cached_dev_tensors["u_t_f64"] if (_cached_dev_tensors is not None and "u_t_f64" in _cached_dev_tensors) else u_t.double()
+    u_vec_f64 = torch.mv(u_t_f64.T, hf_f64)  # [R] exact U_use^T h
+    h_perp_f64 = hf_f64 - torch.mv(u_t_f64, u_vec_f64)  # [D] exact even when U_use is FP16!
+    u_vec = u_vec_f64.float()
+    h_norm = float(torch.linalg.vector_norm(hf_f64).item())
+    u_norm = float(torch.linalg.vector_norm(u_vec_f64).item())
+    hp_norm = float(torch.linalg.vector_norm(h_perp_f64).item())
 
     # 3. Cold-set Cauchy-Schwarz upper bound (INT8 dot + outward-rounded cert4 + ULP guard)
     if cold_t.numel() > 0:
@@ -643,6 +653,7 @@ def evaluate_w17cs064_gate(
         "hot_t": hot_t,
         "cold_t": torch.from_numpy(cert.cold_ids.astype(np.int64)).to(dev),
         "u_t": torch.from_numpy(cert.u_basis_f32).to(dev),
+        "u_t_f64": torch.from_numpy(cert.u_basis_f32).to(device=dev, dtype=torch.float64),
         "q_t": torch.from_numpy(cert.q_cold_i8.astype(np.float32)).to(dev),
         "s_row_t": torch.from_numpy(cert.cert4_f16[:, 0].astype(np.float32)).to(dev),
         "rho_t": torch.from_numpy(cert.cert4_f16[:, 1].astype(np.float32)).to(dev),

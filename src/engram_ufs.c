@@ -514,6 +514,7 @@ static int cmp_eng_p4k_item(const void *a, const void *b) {
 typedef struct eng_job {
     bool            active;
     bool            done;
+    uint32_t        in_flight;      /* workers currently referencing this slot outside ctx->mu */
     int             err;
     bool            use_cache;      /* true iff reading main Engram table w/ LRU/CLOCK enabled */
     bool            is_q4e2;        /* true iff reading Q4E2 4 KiB super-page container */
@@ -891,7 +892,11 @@ static void *engram_worker_main(void *p) {
                 }
             }
             if (!job) job = bg_job;
-            if (job || ctx->stop) break;
+            if (job) {
+                job->in_flight++;
+                break;
+            }
+            if (ctx->stop) break;
             pthread_cond_wait(&ctx->cv_work, &ctx->mu);
         }
         pthread_mutex_unlock(&ctx->mu);
@@ -1240,6 +1245,12 @@ static void *engram_worker_main(void *p) {
                 pthread_mutex_unlock(&ctx->mu);
             }
         }
+        pthread_mutex_lock(&ctx->mu);
+        if (job->in_flight > 0u) job->in_flight--;
+        if (job->done && job->in_flight == 0u) {
+            pthread_cond_broadcast(&ctx->cv_done);
+        }
+        pthread_mutex_unlock(&ctx->mu);
     }
     return NULL;
 }
@@ -2082,6 +2093,7 @@ static int submit_rows_job_masked(q4_engram_ctx_t *ctx,
     eng_job_t *j = &ctx->jobs[slot];
     j->active          = true;
     j->done            = false;
+    j->in_flight       = 0u;
     j->err             = 0;
     j->use_cache       = use_cache;
     j->is_q4e2         = is_q4e2;
@@ -2281,7 +2293,7 @@ int q4_engram_wait_ex(q4_engram_ctx_t *ctx, int job_id,
     pthread_mutex_lock(&ctx->mu);
     eng_job_t *j = &ctx->jobs[job_id];
     if (!j->active) { pthread_mutex_unlock(&ctx->mu); return -1; }
-    while (!j->done) pthread_cond_wait(&ctx->cv_done, &ctx->mu);
+    while (!j->done || j->in_flight > 0u) pthread_cond_wait(&ctx->cv_done, &ctx->mu);
     int err = j->err;
     uint64_t work_ns = (j->done_ns > j->submit_ns) ? (j->done_ns - j->submit_ns) : 0ULL;
     if (j->dup_src) {

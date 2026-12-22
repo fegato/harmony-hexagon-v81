@@ -1757,6 +1757,9 @@ struct q4_http_server {
     _Atomic uint32_t release_proof_bits; /* bit0=vtcm, bit1=hmx, bit2=vulkan, bit3=dmabuf */
     pthread_mutex_t  gen_mu;       /* serializes generation while /api/stats stays instant */
     pthread_rwlock_t eng_rwlock;   /* #1047: guards srv->eng swap (strict order: gen_mu -> eng_rwlock) */
+    pthread_mutex_t  conn_mu;      /* leaf lock tracking live detached conn_thread count */
+    pthread_cond_t   conn_cv;      /* signaled when active_conns drops to 0 for safe destroy */
+    uint32_t         active_conns;
     _Atomic uint64_t req_seq;
     _Atomic uint32_t active_requests;
     _Atomic uint64_t total_requests;
@@ -4099,12 +4102,7 @@ static bool chunked_body_has_terminator(const char *body, size_t body_len) {
     return false;
 }
 
-static void *conn_thread(void *p) {
-    conn_arg_t *ca = (conn_arg_t *)p;
-    q4_http_server_t *srv = ca->srv;
-    int fd = ca->fd;
-    free(ca);
-
+static void conn_handle_client(q4_http_server_t *srv, int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct timeval tv = { 10, 0 };
@@ -4116,7 +4114,7 @@ static void *conn_thread(void *p) {
     const size_t MAX_REQ = 64u * 1024u * 1024u;
     size_t cap = 8192u, len = 0u;
     char *buf = (char *)malloc(cap + 1u);
-    if (!buf) { close(fd); return NULL; }
+    if (!buf) { close(fd); return; }
     buf[0] = '\0';
 
     bool   has_hdr     = false;
@@ -4128,7 +4126,7 @@ static void *conn_thread(void *p) {
             size_t nc = cap * 2u;
             if (nc > MAX_REQ) nc = MAX_REQ;
             char *nb = (char *)realloc(buf, nc + 1u);
-            if (!nb) { free(buf); close(fd); return NULL; }
+            if (!nb) { free(buf); close(fd); return; }
             buf = nb;
             cap = nc;
         }
@@ -4170,14 +4168,14 @@ static void *conn_thread(void *p) {
                 if (!is_chunked) {
                     if (content_len > MAX_REQ || hbytes > MAX_REQ - content_len) {
                         send_http_resp(fd, 413, "Payload Too Large", "application/json", "{}", 2);
-                        free(buf); close(fd); return NULL;
+                        free(buf); close(fd); return;
                     }
                     /* Proactively grow once to exact hbytes + content_len so large 2K-32K+ prompts
                      * avoid repeated reallocs while streaming over loopback/TCP. */
                     const size_t need_cap = hbytes + content_len;
                     if (need_cap > cap) {
                         char *nb = (char *)realloc(buf, need_cap + 1u);
-                        if (!nb) { free(buf); close(fd); return NULL; }
+                        if (!nb) { free(buf); close(fd); return; }
                         buf = nb;
                         cap = need_cap;
                     }
@@ -4194,13 +4192,13 @@ static void *conn_thread(void *p) {
         }
     }
 
-    if (!has_hdr) { free(buf); close(fd); return NULL; }
+    if (!has_hdr) { free(buf); close(fd); return; }
 
     /* Derive hdr_end and body ONLY AFTER the recv/realloc loop has completed! */
     const char *hdr_end = buf + hdr_end_off;
     char method[16] = {0}, path[256] = {0};
     if (sscanf(buf, "%15s %255s", method, path) != 2) {
-        free(buf); close(fd); return NULL;
+        free(buf); close(fd); return;
     }
     char *q = strchr(path, '?');
     if (q) *q = '\0';
@@ -4216,7 +4214,7 @@ static void *conn_thread(void *p) {
             free(chunked_decoded);
             free(buf);
             close(fd);
-            return NULL;
+            return;
         }
         body      = chunked_decoded;
         have_body = dlen;
@@ -4529,6 +4527,20 @@ static void *conn_thread(void *p) {
     free(chunked_decoded);
     free(buf);
     close(fd);
+}
+
+static void *conn_thread(void *p) {
+    conn_arg_t *ca = (conn_arg_t *)p;
+    q4_http_server_t *srv = ca->srv;
+    int fd = ca->fd;
+    free(ca);
+
+    conn_handle_client(srv, fd);
+
+    pthread_mutex_lock(&srv->conn_mu);
+    if (srv->active_conns > 0u) srv->active_conns--;
+    if (srv->active_conns == 0u) pthread_cond_broadcast(&srv->conn_cv);
+    pthread_mutex_unlock(&srv->conn_mu);
     return NULL;
 }
 
@@ -4635,6 +4647,9 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     }
     pthread_mutex_init(&srv->gen_mu, NULL);
     pthread_rwlock_init(&srv->eng_rwlock, NULL);
+    pthread_mutex_init(&srv->conn_mu, NULL);
+    pthread_cond_init(&srv->conn_cv, NULL);
+    srv->active_conns = 0u;
     atomic_init(&srv->stop, false);
     atomic_init(&srv->suspended, false);
     atomic_init(&srv->lease_active, false);
@@ -4844,7 +4859,14 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_mutex_lock(&srv->conn_mu);
+        srv->active_conns++;
+        pthread_mutex_unlock(&srv->conn_mu);
         if (pthread_create(&th, &attr, conn_thread, ca) != 0) {
+            pthread_mutex_lock(&srv->conn_mu);
+            if (srv->active_conns > 0u) srv->active_conns--;
+            if (srv->active_conns == 0u) pthread_cond_broadcast(&srv->conn_cv);
+            pthread_mutex_unlock(&srv->conn_mu);
             free(ca);
             close(cfd);
         }
@@ -5152,6 +5174,16 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
 
 void q4_http_destroy(q4_http_server_t *srv) {
     if (!srv) return;
+    /* Ensure no detached conn_thread still touches srv or srv->eng before teardown. */
+    atomic_store_explicit(&srv->stop, true, memory_order_release);
+    http_wake_select(srv);
+    if (srv->listen_fd >= 0) shutdown(srv->listen_fd, SHUT_RDWR);
+    pthread_mutex_lock(&srv->conn_mu);
+    while (srv->active_conns > 0u) {
+        pthread_cond_wait(&srv->conn_cv, &srv->conn_mu);
+    }
+    pthread_mutex_unlock(&srv->conn_mu);
+
     if (srv->listen_fd >= 0) close(srv->listen_fd);
     if (srv->wake_pipe[0] >= 0) close(srv->wake_pipe[0]);
     if (srv->wake_pipe[1] >= 0) close(srv->wake_pipe[1]);
@@ -5161,5 +5193,7 @@ void q4_http_destroy(q4_http_server_t *srv) {
     srv->agent_pool = NULL;
     pthread_rwlock_destroy(&srv->eng_rwlock);
     pthread_mutex_destroy(&srv->gen_mu);
+    pthread_cond_destroy(&srv->conn_cv);
+    pthread_mutex_destroy(&srv->conn_mu);
     free(srv);
 }

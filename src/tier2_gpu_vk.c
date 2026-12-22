@@ -3984,7 +3984,8 @@ static void qvk_get_stats_impl(const void *impl, q4_tier2_gpu_stats_t *out) {
     out->prof_submit_ns   = atomic_load_explicit(&vk->stat_prof_submit_ns, memory_order_relaxed);
     out->prof_gap_ns      = atomic_load_explicit(&vk->stat_prof_gap_ns, memory_order_relaxed);
     out->chunks_bound     = vk->n_chunks;
-    snprintf(out->device_name, sizeof(out->device_name), "%s", vk->props.deviceName);
+    snprintf(out->device_name, sizeof(out->device_name), "%.*s",
+             (int)(sizeof(out->device_name) - 1u), vk->props.deviceName);
     snprintf(out->backend_name, sizeof(out->backend_name), "%s", "vulkan-1.4");
     out->hpm_active       = vk->hpm_active;
     out->hpm_bytes        = vk->hpm_active ? vk->scratch_bytes : 0u;

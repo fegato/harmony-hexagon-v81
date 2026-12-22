@@ -809,7 +809,8 @@ static void ec_publish_mb_entries(q4_expert_cache_t *ec, ec_mb_batch_t *b,
         __atomic_fetch_add(&mb->host_err_count, err_add, __ATOMIC_RELEASE);
     }
     uint32_t done_n = atomic_fetch_add_explicit(&b->completed, count, memory_order_acq_rel) + count;
-    if (done_n == b->total_entries) {
+    const bool is_last = (done_n == b->total_entries);
+    if (is_last) {
         mb->host_io_bytes = atomic_load_explicit(&b->io_bytes, memory_order_relaxed);
         mb->host_io_ns    = q4_now_ns() - b->start_ns;
         ec_arm64_dsb_osh();
@@ -824,7 +825,7 @@ static void ec_publish_mb_entries(q4_expert_cache_t *ec, ec_mb_batch_t *b,
     ec_arm64_dsb_osh();
     pthread_mutex_unlock(&b->pub_mu);
 
-    if (done_n == b->total_entries) {
+    if (is_last) {
         pthread_mutex_lock(&ec->done_mu);
         b->done = true;
         pthread_cond_broadcast(&ec->done_cv);
@@ -4514,6 +4515,11 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
         pthread_mutex_lock(&ec->done_mu);
         while (!batch.done) pthread_cond_wait(&ec->done_cv, &ec->done_mu);
         pthread_mutex_unlock(&ec->done_mu);
+        /* Synchronize with any peer worker finishing mutex_unlock before stack unwind. */
+        pthread_mutex_lock(&batch.flush_mu);
+        pthread_mutex_unlock(&batch.flush_mu);
+        pthread_mutex_lock(&batch.pub_mu);
+        pthread_mutex_unlock(&batch.pub_mu);
     }
     pthread_mutex_destroy(&batch.pub_mu);
     pthread_mutex_destroy(&batch.flush_mu);

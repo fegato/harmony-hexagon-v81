@@ -6672,7 +6672,7 @@ struct q4_engine {
     bool                has_loop_mapped;
     q4_loop_header_t    loop_hdr;
     uint64_t            loop_file_bytes;
-    q4_loop_mode_t      active_loop_mode;
+    _Atomic q4_loop_mode_t active_loop_mode;
     uint64_t            turn_loop_passes;
     uint64_t            turn_loop_p1;
     uint64_t            turn_loop_p2;
@@ -6776,7 +6776,7 @@ struct q4_engine {
     uint64_t                lm_head_w2_voff;
     bool                    has_lm_head_w2;
     /* #1541 V2.2-2: elastic RAM arena shrink/reclaim state */
-    bool                    elastic_shrunk;
+    _Atomic bool            elastic_shrunk;
     uint32_t                saved_engram_cache_mb;
     q4_kv_paging_host_ctx_t kv_mb_ctx;
     uint8_t                *idx_ext40_ptr;
@@ -21161,10 +21161,17 @@ void q4_engine_href_detach_external_ctx(q4_engine_t *eng) {
 
 int q4_engine_agent_dsp_init(q4_engine_t *eng, uint32_t max_hot_slots) {
     if (!eng) return Q4_ERR_INVALID_ARG;
-    q4_sys_info_t si;
-    q4_read_sys_info(&si);
-    const uint32_t budget = q4_agent_pool_select_hot_budget(
-        si.mem_total_mb, si.mem_avail_mb, max_hot_slots);
+    uint32_t budget;
+    if (eng->cfg.cpu_ref_mode && max_hot_slots > 0u) {
+        /* Synthetic cpu-ref arenas are tiny (~1-2 MiB); honor explicit test budgets
+         * regardless of CI runner RAM (e.g. 7 GB GitHub Actions runners). */
+        budget = (max_hot_slots > Q4_AGENT_MAX_SLOTS) ? Q4_AGENT_MAX_SLOTS : max_hot_slots;
+    } else {
+        q4_sys_info_t si;
+        q4_read_sys_info(&si);
+        budget = q4_agent_pool_select_hot_budget(
+            si.mem_total_mb, si.mem_avail_mb, max_hot_slots);
+    }
 
     if (eng->agent_dsp.initialized && eng->agent_dsp.ctrl_slab_host) {
         if (max_hot_slots > 0u) eng->agent_dsp.max_hot_slots = budget;
