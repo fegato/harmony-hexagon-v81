@@ -97,19 +97,13 @@ jobs:
           print(f"py_compile PASS: {count} Python files verified.")
           PYEOF
 
-  host-c11-units:
-    name: Host C11 Unit Suites (All 5 Pillars + Golden Ref + Formal Contracts)
+  dsp-golden-host:
+    name: DSP Golden Reference Unit Suite (test_golden_host)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Verify host toolchains
-        run: |
-          gcc --version | head -n 1
-          clang --version | head -n 1
-          python3 --version
 
       - name: Build & run dsp/tests_sim/test_golden_host (--unit-only, parallel single-pass)
         run: |
@@ -142,10 +136,31 @@ jobs:
             dsp/build/libq4_host_ref.a -lm -o dsp/build/test_golden_host
           ./dsp/build/test_golden_host --unit-only
 
+  host-c11-units:
+    name: Host C11 Unit Suites (All 5 Pillars + Formal Contracts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify host toolchains
+        run: |
+          gcc --version | head -n 1
+          clang --version | head -n 1
+          python3 --version
+
       - name: Build & run src/test_host_unit.c (LLM Host)
         run: |
           bash src/build_host.sh cpu
-          ./src/build/test_host_unit
+          if ! ./src/build/test_host_unit; then
+            rc=$?
+            echo "test_host_unit exited ${rc}"
+            if command -v gdb >/dev/null 2>&1; then
+              gdb -batch -ex "run" -ex "thread apply all bt 25" ./src/build/test_host_unit || true
+            fi
+            exit "${rc}"
+          fi
 
       - name: Build & run src_img/test_img_host_unit.c (Image Studio)
         run: |

@@ -1597,8 +1597,8 @@ static size_t suffix_prefix_len(const char *buf, size_t len, const char *pat, si
 
 /* Exact _partial_open_suffix("...<tool_call" prefix) in [0..10] bytes */
 static size_t q4_partial_open_suffix(const char *buf, size_t len) {
-    static const char kOpen[11] = "<tool_call>";
-    return suffix_prefix_len(buf, len, kOpen, 11);
+    static const char kOpen[] = "<tool_call>";
+    return suffix_prefix_len(buf, len, kOpen, sizeof(kOpen) - 1u);
 }
 
 static void trim_ascii_slice(const char *s, size_t len, const char **out_p, size_t *out_len) {

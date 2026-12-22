@@ -31936,6 +31936,7 @@ static void test_v325_1752_dfly2_mb_embd_fetch(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
     test_tokenizer();
