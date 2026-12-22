@@ -52,15 +52,17 @@ void main() {
 
     const uint strip_m = pb_unpack_strip_m(d.rot_in);
     if (col0 >= strip_m) return;
-    const uint rot_in     = pb_unpack_rot_in(d.rot_in);
-    const uint stride_u32 = strip_m >> 2u;
-    const uint xt_base_u32 = d.x_base_f16 + (col0 >> 2u); /* d.x_base_f16 is uint32 offset in v2-INT8 */
+    const uint rot_in          = pb_unpack_rot_in(d.rot_in);
+    /* #34616 Packed-B [tile_n][K/32][32][16] (K=2048 -> 8192 uint32s/tile, fixed stride 4 uint32s = 16 B) */
+    const uint tile_n          = col0 >> 4u;
+    const uint col_u32_in_tile = (col0 & 15u) >> 2u;
+    const uint xt_base_u32     = d.x_base_f16 + tile_n * 8192u + col_u32_in_tile;
 
     /* Workgroup-uniform fast path: all 4 tokens are padding columns (m_cnt <= col0 < strip_m) */
     if (col0 >= d.m_cnt) {
         for (uint k = 0u; k < 8u; k++) {
             const uint row = k * 256u + tid;
-            hpm_u32.v[xt_base_u32 + row * stride_u32] = 0u;
+            hpm_u32.v[xt_base_u32 + (row << 2u)] = 0u;
         }
         if (tid < 4u) {
             QvkPbUvec2Wo xm = QvkPbUvec2Wo(pc.aux0_bda);
@@ -147,7 +149,7 @@ void main() {
     for (uint k = 0u; k < 2u; k++) {
         const uint row = k * 256u + tid;
         const uint idx = row + (row >> 3u);
-        hpm_u32.v[xt_base_u32 + row * stride_u32] =
+        hpm_u32.v[xt_base_u32 + (row << 2u)] =
             s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
     }
     memoryBarrierShared();
@@ -167,7 +169,7 @@ void main() {
     for (uint k = 0u; k < 2u; k++) {
         const uint row = k * 256u + tid;
         const uint idx = row + (row >> 3u);
-        hpm_u32.v[xt_base_u32 + (512u + row) * stride_u32] =
+        hpm_u32.v[xt_base_u32 + ((512u + row) << 2u)] =
             s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
     }
     memoryBarrierShared();
@@ -187,7 +189,7 @@ void main() {
     for (uint k = 0u; k < 2u; k++) {
         const uint row = k * 256u + tid;
         const uint idx = row + (row >> 3u);
-        hpm_u32.v[xt_base_u32 + (1024u + row) * stride_u32] =
+        hpm_u32.v[xt_base_u32 + ((1024u + row) << 2u)] =
             s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
     }
     memoryBarrierShared();
@@ -207,7 +209,7 @@ void main() {
     for (uint k = 0u; k < 2u; k++) {
         const uint row = k * 256u + tid;
         const uint idx = row + (row >> 3u);
-        hpm_u32.v[xt_base_u32 + (1536u + row) * stride_u32] =
+        hpm_u32.v[xt_base_u32 + ((1536u + row) << 2u)] =
             s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
     }
 }

@@ -1,11 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * harmony_ocr_jni.c — Frozen 4-Method JNI Bridge for Harmony Day-One Arabic OCR
+ * harmony_ocr_jni.c — JNI Bridge for Harmony Day-One Arabic OCR
  *
- * Matches com.harmony.qwen4.ocr.WaraqaNativeBridge 1:1:
+ * Matches com.harmony.qwen4.ocr.WaraqaNativeBridge 1:1 (preserving all 8 existing
+ * ABI exports while adding searchable Arabic PDF export nativeExportSearchablePdf;
+ * keep com.harmony.qwen4.ocr.WaraqaNativeBridge { native <methods>; } in R8):
  *   - nativeInit(q4ocrPath, numThreads) -> handle
+ *   - nativeInitEx(q4ocrPath, numThreads, dspLibDir) -> handle
  *   - nativeRecognizePageRgba(handle, rgbaBytes, width, height, autoOrient) -> JSON
  *   - nativeRecognizeLineRgba(handle, rgbaBytes, width, height) -> JSON
+ *   - nativeSetUthmaniNormalize(handle, enable) -> void (nuqta-ocr#6 toggle)
+ *   - nativeExportSearchablePdf(handle, imageBytes, outputPdfPath) -> Int (waraqa#26 PDF)
  *   - nativeDestroy(handle)
  */
 
@@ -34,8 +39,36 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInit(
     const char *path = (*env)->GetStringUTFChars(env, q4ocrPath, NULL);
     if (!path) return (jlong)0;
 
+    q4_ocr_opts_t opts;
+    q4_ocr_resolve_jni_opts((int32_t)numThreads, NULL, false, &opts);
+
     q4_ocr_engine_t *eng = NULL;
-    int rc = q4_ocr_init(path, (int32_t)numThreads, &eng);
+    int rc = q4_ocr_init_ex(path, &opts, &eng);
+    (*env)->ReleaseStringUTFChars(env, q4ocrPath, path);
+    if (rc != Q4_OCR_OK || !eng) return (jlong)0;
+    return (jlong)(uintptr_t)eng;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInitEx(
+    JNIEnv *env, jclass clazz, jstring q4ocrPath, jint numThreads, jstring dspLibDir) {
+    (void)clazz;
+    if (!env || !q4ocrPath) return (jlong)0;
+    const char *path = (*env)->GetStringUTFChars(env, q4ocrPath, NULL);
+    if (!path) return (jlong)0;
+
+    const char *dsp_dir = NULL;
+    if (dspLibDir) {
+        dsp_dir = (*env)->GetStringUTFChars(env, dspLibDir, NULL);
+    }
+
+    q4_ocr_opts_t opts;
+    q4_ocr_resolve_jni_opts((int32_t)numThreads, dsp_dir, true, &opts);
+
+    q4_ocr_engine_t *eng = NULL;
+    int rc = q4_ocr_init_ex(path, &opts, &eng);
+
+    if (dsp_dir) (*env)->ReleaseStringUTFChars(env, dspLibDir, dsp_dir);
     (*env)->ReleaseStringUTFChars(env, q4ocrPath, path);
     if (rc != Q4_OCR_OK || !eng) return (jlong)0;
     return (jlong)(uintptr_t)eng;
@@ -118,8 +151,12 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba(
         return (*env)->NewStringUTF(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"ocr line recognition failed\"}");
     }
 
-    char *json = q4_ocr_format_line_json(&line, elapsed_ms,
-                                         q4_ocr_backend_name(q4_ocr_detect_cpu_backend()));
+    q4_ocr_stats_t stats;
+    q4_ocr_get_last_stats(eng, &stats);
+    const char *backend = (stats.read_backend && stats.read_backend[0])
+                        ? stats.read_backend
+                        : q4_ocr_backend_name(q4_ocr_detect_cpu_backend());
+    char *json = q4_ocr_format_line_json(&line, elapsed_ms, backend);
     q4_ocr_line_result_free(&line);
     if (!json) {
         return (*env)->NewStringUTF(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"json oom\"}");
@@ -127,6 +164,43 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba(
     jstring jout = (*env)->NewStringUTF(env, json);
     free(json);
     return jout;
+}
+
+JNIEXPORT void JNICALL
+Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeSetUthmaniNormalize(
+    JNIEnv *env, jclass clazz, jlong handle, jboolean enable) {
+    (void)env;
+    (void)clazz;
+    q4_ocr_engine_t *eng = (q4_ocr_engine_t *)(uintptr_t)handle;
+    if (eng) q4_ocr_set_uthmani_normalize(eng, enable != JNI_FALSE);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf(
+    JNIEnv *env, jclass clazz, jlong handle, jbyteArray imageBytes, jstring outputPdfPath) {
+    (void)clazz;
+    if (!env || !imageBytes || !outputPdfPath) return (jint)Q4_OCR_ERR_ARG;
+    q4_ocr_engine_t *eng = (q4_ocr_engine_t *)(uintptr_t)handle;
+    if (!eng) return (jint)Q4_OCR_ERR_ARG;
+
+    const jsize arr_len = (*env)->GetArrayLength(env, imageBytes);
+    if (arr_len <= 0) return (jint)Q4_OCR_ERR_ARG;
+
+    const char *out_path = (*env)->GetStringUTFChars(env, outputPdfPath, NULL);
+    if (!out_path) return (jint)Q4_OCR_ERR_OOM;
+
+    jbyte *ptr = (*env)->GetByteArrayElements(env, imageBytes, NULL);
+    if (!ptr) {
+        (*env)->ReleaseStringUTFChars(env, outputPdfPath, out_path);
+        return (jint)Q4_OCR_ERR_OOM;
+    }
+
+    int rc = q4_ocr_recognize_and_export_pdf(eng, (const uint8_t *)ptr, (size_t)arr_len,
+                                             true, out_path);
+
+    (*env)->ReleaseByteArrayElements(env, imageBytes, ptr, JNI_ABORT);
+    (*env)->ReleaseStringUTFChars(env, outputPdfPath, out_path);
+    return (jint)rc;
 }
 
 JNIEXPORT void JNICALL

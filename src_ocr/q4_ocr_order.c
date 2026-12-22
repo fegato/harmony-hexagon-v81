@@ -87,24 +87,6 @@ static void sort_ids_by_cy(uint32_t *ids, uint32_t n, const q4_ocr_box_t *boxes)
     }
 }
 
-static void sort_ids_by_y0_x1desc(uint32_t *ids, uint32_t n, const q4_ocr_box_t *boxes) {
-    for (uint32_t i = 1u; i < n; i++) {
-        uint32_t key = ids[i];
-        q4_ocr_box_t kb = boxes[key];
-        uint32_t j = i;
-        while (j > 0u) {
-            q4_ocr_box_t pb = boxes[ids[j - 1u]];
-            if (pb.y0 > kb.y0 || (pb.y0 == kb.y0 && pb.x1 < kb.x1)) {
-                ids[j] = ids[j - 1u];
-                j--;
-            } else {
-                break;
-            }
-        }
-        ids[j] = key;
-    }
-}
-
 static void sort_ids_by_cy_x1desc(uint32_t *ids, uint32_t n, const q4_ocr_box_t *boxes) {
     for (uint32_t i = 1u; i < n; i++) {
         uint32_t key = ids[i];
@@ -122,6 +104,124 @@ static void sort_ids_by_cy_x1desc(uint32_t *ids, uint32_t n, const q4_ocr_box_t 
             }
         }
         ids[j] = key;
+    }
+}
+
+/* Estimate small consistent horizontal row tilt (dy/dx) across multi-cell rows
+ * so slightly tilted tables (waraqa#21-#24) stay row-aligned without affecting
+ * upright layouts. Returns 0.0f when fewer than 2 consistent pairs agree. */
+static float estimate_row_slope(const uint32_t *ids, uint32_t n,
+                                const q4_ocr_box_t *boxes, float hm) {
+    if (n < 4u || hm <= 0.0f) return 0.0f;
+    float *slopes = (float *)malloc((size_t)n * sizeof(float));
+    if (!slopes) return 0.0f;
+    uint32_t ns = 0u;
+
+    for (uint32_t i = 0u; i < n; i++) {
+        const q4_ocr_box_t a = boxes[ids[i]];
+        const float acx = box_cx(a);
+        const float acy = box_cy(a);
+        float best_dy = 1.25f * hm;
+        float best_s  = 0.0f;
+        bool  found   = false;
+        for (uint32_t j = 0u; j < n; j++) {
+            if (j == i) continue;
+            const q4_ocr_box_t b = boxes[ids[j]];
+            if (b.x0 <= a.x1 + 0.1f * hm) continue; /* strictly to the right */
+            const float dx = box_cx(b) - acx;
+            if (dx < 2.0f * hm) continue;
+            const float dy = box_cy(b) - acy;
+            const float ady = fabsf(dy);
+            const float s = dy / dx;
+            if (ady <= best_dy && fabsf(s) <= 0.14f) {
+                best_dy = ady;
+                best_s  = s;
+                found   = true;
+            }
+        }
+        if (found) slopes[ns++] = best_s;
+    }
+
+    if (ns < 2u) { free(slopes); return 0.0f; }
+    qsort(slopes, ns, sizeof(float), cmp_f32);
+    const float med = (ns & 1u) ? slopes[ns / 2u] : (0.5f * (slopes[ns / 2u - 1u] + slopes[ns / 2u]));
+    uint32_t agree = 0u;
+    for (uint32_t i = 0u; i < ns; i++) {
+        if (fabsf(slopes[i] - med) <= 0.025f) agree++;
+    }
+    free(slopes);
+    if (agree < 2u || agree * 2u < ns || fabsf(med) < 0.008f) return 0.0f;
+    return med;
+}
+
+static float box_cy_deskew(q4_ocr_box_t b, float slope, float ref_x) {
+    return box_cy(b) - slope * (box_cx(b) - ref_x);
+}
+
+/* Row-first RTL ordering: group boxes into horizontal row bands whose vertical
+ * centers (compensated for small consistent table tilt) stay within 0.5 * hm,
+ * then order each row band right-to-left (x1 desc). */
+static void sort_ids_row_first_rtl(uint32_t *ids, uint32_t n,
+                                   const q4_ocr_box_t *boxes, float hm) {
+    if (n <= 1u) return;
+    const float slope = estimate_row_slope(ids, n, boxes, hm);
+    const q4_ocr_box_t ub = union_ids(ids, n, boxes);
+    const float ref_x = box_cx(ub);
+
+    for (uint32_t i = 1u; i < n; i++) {
+        const uint32_t key = ids[i];
+        const float kcy = box_cy_deskew(boxes[key], slope, ref_x);
+        const float kx1 = boxes[key].x1;
+        uint32_t j = i;
+        while (j > 0u) {
+            const uint32_t prev = ids[j - 1u];
+            const float pcy = box_cy_deskew(boxes[prev], slope, ref_x);
+            const float px1 = boxes[prev].x1;
+            if (pcy > kcy || (pcy == kcy && px1 < kx1)) {
+                ids[j] = prev;
+                j--;
+            } else {
+                break;
+            }
+        }
+        ids[j] = key;
+    }
+
+    const float row_tol = 0.5f * hm;
+    for (uint32_t i = 0u; i < n; ) {
+        float sum_cy = box_cy_deskew(boxes[ids[i]], slope, ref_x);
+        uint32_t cnt = 1u;
+        uint32_t j   = i + 1u;
+        while (j < n) {
+            const float cy = box_cy_deskew(boxes[ids[j]], slope, ref_x);
+            if (fabsf(cy - (sum_cy / (float)cnt)) <= row_tol) {
+                sum_cy += cy;
+                cnt++;
+                j++;
+            } else {
+                break;
+            }
+        }
+        /* Sort row [i..j) strictly right-to-left (descending x1, tie-break cx desc) */
+        for (uint32_t a = i + 1u; a < j; a++) {
+            const uint32_t key = ids[a];
+            const float kx1 = boxes[key].x1;
+            const float kcx = box_cx(boxes[key]);
+            uint32_t b = a;
+            while (b > i) {
+                const uint32_t prev = ids[b - 1u];
+                const float px1 = boxes[prev].x1;
+                const float pcx = box_cx(boxes[prev]);
+                if (px1 < kx1 || (px1 == kx1 && pcx < kcx)) {
+                    ids[b] = prev;
+                    b--;
+                } else {
+                    break;
+                }
+            }
+            ids[b] = key;
+        }
+        i = j;
     }
 }
 
@@ -191,6 +291,7 @@ static col_group_t *cluster_columns(const uint32_t *ids, uint32_t n,
 }
 
 static bool split_spread(const q4_ocr_box_t *boxes, uint32_t n, float width, float height,
+                         float hm,
                          uint32_t **out_right, uint32_t *out_nr,
                          uint32_t **out_left, uint32_t *out_nl) {
     if (width < 1.1f * height || n < 6u) return false;
@@ -262,9 +363,92 @@ static bool split_spread(const q4_ocr_box_t *boxes, uint32_t n, float width, flo
         if (box_cx(boxes[i]) >= g) right[nr++] = i;
         else                       left[nl++]  = i;
     }
+
+    /* Do not falsely split a landscape table (including tilted or merged-header
+     * tables) or narrow key-value price sheet as a two-page book spread
+     * (waraqa#11/#21-#24). */
+    {
+        uint32_t *all = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+        if (all) {
+            for (uint32_t i = 0u; i < n; i++) all[i] = i;
+            const float slope = estimate_row_slope(all, n, boxes, hm);
+            const q4_ocr_box_t ub = union_ids(all, n, boxes);
+            const float ref_x = box_cx(ub);
+            const float span_w = (box_w(ub) > 1.0f) ? box_w(ub) : width;
+
+            for (uint32_t i = 1u; i < n; i++) {
+                const uint32_t key = all[i];
+                const float kcy = box_cy_deskew(boxes[key], slope, ref_x);
+                uint32_t j = i;
+                while (j > 0u && box_cy_deskew(boxes[all[j - 1u]], slope, ref_x) > kcy) {
+                    all[j] = all[j - 1u];
+                    j--;
+                }
+                all[j] = key;
+            }
+            uint32_t paired_boxes = 0u, n_multi_rows = 0u, n_wide_rows = 0u, non_span_n = 0u;
+            for (uint32_t i = 0u; i < n; ) {
+                float sum_cy = box_cy_deskew(boxes[all[i]], slope, ref_x);
+                uint32_t cnt = 1u, j = i + 1u;
+                while (j < n && fabsf(box_cy_deskew(boxes[all[j]], slope, ref_x) - (sum_cy / (float)cnt)) <= 0.5f * hm) {
+                    sum_cy += box_cy_deskew(boxes[all[j]], slope, ref_x);
+                    cnt++;
+                    j++;
+                }
+                if (cnt >= 2u) {
+                    paired_boxes += cnt;
+                    non_span_n   += cnt;
+                    n_multi_rows++;
+                    if (cnt >= 3u) n_wide_rows++;
+                } else if (box_w(boxes[all[i]]) <= 0.72f * span_w) {
+                    non_span_n++;
+                }
+                i = j;
+            }
+            free(all);
+            const float denom = (non_span_n > 0u) ? (float)non_span_n : (float)n;
+            const float paired_frac = (float)paired_boxes / denom;
+            if ((n_wide_rows >= 2u && paired_frac >= 0.55f) ||
+                (n_wide_rows >= 1u && n_multi_rows >= 3u && paired_frac >= 0.65f)) {
+                free(right); free(left);
+                return false;
+            }
+            if (n_multi_rows >= 2u && paired_frac >= 0.65f && nr > 0u && nl > 0u) {
+                float *rw = (float *)malloc((size_t)nr * sizeof(float));
+                float *lw = (float *)malloc((size_t)nl * sizeof(float));
+                if (rw && lw) {
+                    for (uint32_t i = 0u; i < nr; i++) rw[i] = box_w(boxes[right[i]]);
+                    for (uint32_t i = 0u; i < nl; i++) lw[i] = box_w(boxes[left[i]]);
+                    qsort(rw, nr, sizeof(float), cmp_f32);
+                    qsort(lw, nl, sizeof(float), cmp_f32);
+                    const float mr = (nr & 1u) ? rw[nr / 2u] : 0.5f * (rw[nr / 2u - 1u] + rw[nr / 2u]);
+                    const float ml = (nl & 1u) ? lw[nl / 2u] : 0.5f * (lw[nl / 2u - 1u] + lw[nl / 2u]);
+                    const float min_mw = (mr < ml) ? mr : ml;
+                    const float max_mw = (mr > ml) ? mr : ml;
+                    free(rw); free(lw);
+                    if (min_mw < 5.5f * hm && (min_mw < 0.24f * width || min_mw < 0.48f * max_mw)) {
+                        free(right); free(left);
+                        return false;
+                    }
+                } else {
+                    free(rw); free(lw);
+                }
+            }
+        }
+    }
+
     *out_right = right; *out_nr = nr;
     *out_left  = left;  *out_nl = nl;
     return true;
+}
+
+static uint32_t emit_row_first(const uint32_t *band, uint32_t n,
+                               const q4_ocr_box_t *boxes, float hm,
+                               uint32_t *dst) {
+    if (n == 0u) return 0u;
+    memcpy(dst, band, (size_t)n * sizeof(uint32_t));
+    sort_ids_row_first_rtl(dst, n, boxes, hm);
+    return n;
 }
 
 static uint32_t emit_band(const uint32_t *band, uint32_t n,
@@ -275,11 +459,113 @@ static uint32_t emit_band(const uint32_t *band, uint32_t n,
     if (!cols) return 0u;
     uint32_t pos = 0u;
     for (uint32_t c = 0u; c < ng; c++) {
-        sort_ids_by_y0_x1desc(cols[c].ids, cols[c].len, boxes);
+        sort_ids_row_first_rtl(cols[c].ids, cols[c].len, boxes, hm);
         for (uint32_t k = 0u; k < cols[c].len; k++) dst[pos++] = cols[c].ids[k];
     }
     col_groups_free(cols, ng);
     return pos;
+}
+
+/* Distinguish tabular layouts (3+ column tables, tilted tables, merged-cell
+ * tables, or narrow-cell 2-col key/value tables with aligned rows) from
+ * multi-column book prose (waraqa#21-#24). */
+static bool is_tabular_layout(const uint32_t *ids, uint32_t n,
+                              const q4_ocr_box_t *boxes,
+                              const q4_ocr_box_t *cb, uint32_t n_cb,
+                              float span_w, float hm) {
+    if (n < 4u || n_cb < 2u) return false;
+    uint32_t *ord = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    if (!ord) return false;
+    memcpy(ord, ids, (size_t)n * sizeof(uint32_t));
+
+    const float slope = estimate_row_slope(ids, n, boxes, hm);
+    const q4_ocr_box_t ub = union_ids(ids, n, boxes);
+    const float ref_x = box_cx(ub);
+
+    for (uint32_t i = 1u; i < n; i++) {
+        const uint32_t key = ord[i];
+        const float kcy = box_cy_deskew(boxes[key], slope, ref_x);
+        uint32_t j = i;
+        while (j > 0u && box_cy_deskew(boxes[ord[j - 1u]], slope, ref_x) > kcy) {
+            ord[j] = ord[j - 1u];
+            j--;
+        }
+        ord[j] = key;
+    }
+
+    const float row_tol = 0.5f * hm;
+    uint32_t paired_boxes = 0u;
+    uint32_t non_span_n   = 0u;
+    uint32_t n_multi_rows = 0u;
+    uint32_t n_wide_rows  = 0u;
+    for (uint32_t i = 0u; i < n; ) {
+        float sum_cy = box_cy_deskew(boxes[ord[i]], slope, ref_x);
+        uint32_t cnt = 1u;
+        uint32_t j   = i + 1u;
+        while (j < n && fabsf(box_cy_deskew(boxes[ord[j]], slope, ref_x) - (sum_cy / (float)cnt)) <= row_tol) {
+            sum_cy += box_cy_deskew(boxes[ord[j]], slope, ref_x);
+            cnt++;
+            j++;
+        }
+        if (cnt >= 2u) {
+            paired_boxes += cnt;
+            non_span_n   += cnt;
+            n_multi_rows++;
+            if (cnt >= 3u) n_wide_rows++;
+        } else if (box_w(boxes[ord[i]]) <= 0.72f * span_w) {
+            non_span_n++;
+        }
+        i = j;
+    }
+    free(ord);
+
+    const float denom = (non_span_n > 0u) ? (float)non_span_n : (float)n;
+    const float paired_frac = (float)paired_boxes / denom;
+    if (n_cb >= 3u) {
+        return (n_wide_rows >= 2u && paired_frac >= 0.55f) ||
+               (n_wide_rows >= 1u && n_multi_rows >= 3u && paired_frac >= 0.65f);
+    }
+
+    /* n_cb == 2: check for 2-column key-value / price table (narrow value col + aligned rows) */
+    if (n_multi_rows < 2u || paired_frac < 0.65f) return false;
+    float *col_w[2] = { NULL, NULL };
+    uint32_t col_n[2] = { 0u, 0u };
+    col_w[0] = (float *)malloc((size_t)n * sizeof(float));
+    col_w[1] = (float *)malloc((size_t)n * sizeof(float));
+    if (!col_w[0] || !col_w[1]) {
+        free(col_w[0]); free(col_w[1]);
+        return false;
+    }
+    for (uint32_t k = 0u; k < n; k++) {
+        const q4_ocr_box_t b = boxes[ids[k]];
+        int hit = -1;
+        uint32_t hits = 0u;
+        for (uint32_t c = 0u; c < 2u; c++) {
+            const float ox1 = (b.x1 < cb[c].x1) ? b.x1 : cb[c].x1;
+            const float ox0 = (b.x0 > cb[c].x0) ? b.x0 : cb[c].x0;
+            if (ox1 - ox0 > 0.2f * hm) { hit = (int)c; hits++; }
+        }
+        if (hits == 1u && hit >= 0) {
+            col_w[hit][col_n[hit]++] = box_w(b);
+        }
+    }
+    float med[2] = { 0.0f, 0.0f };
+    for (uint32_t c = 0u; c < 2u; c++) {
+        if (col_n[c] > 0u) {
+            qsort(col_w[c], col_n[c], sizeof(float), cmp_f32);
+            med[c] = (col_n[c] & 1u) ? col_w[c][col_n[c] / 2u]
+                                     : 0.5f * (col_w[c][col_n[c] / 2u - 1u] + col_w[c][col_n[c] / 2u]);
+        }
+    }
+    free(col_w[0]);
+    free(col_w[1]);
+    if (med[0] <= 0.0f || med[1] <= 0.0f) return false;
+    const float min_mw = (med[0] < med[1]) ? med[0] : med[1];
+    const float max_mw = (med[0] > med[1]) ? med[0] : med[1];
+    if (min_mw < 5.5f * hm && (min_mw < 0.24f * span_w || min_mw < 0.48f * max_mw)) {
+        return true;
+    }
+    return false;
 }
 
 static q4_ocr_box_t *detect_columns(const uint32_t *cands, uint32_t nc,
@@ -456,13 +742,13 @@ static uint32_t order_page_part(const uint32_t *ids, uint32_t n,
                                 const q4_ocr_box_t *boxes, float hm,
                                 uint32_t *dst) {
     if (n == 0u) return 0u;
-    if (n < 3u) return emit_band(ids, n, boxes, hm, dst);
+    if (n < 3u) return emit_row_first(ids, n, boxes, hm, dst);
 
     const q4_ocr_box_t pb = union_ids(ids, n, boxes);
     const float span_w = (box_w(pb) > 1.0f) ? box_w(pb) : 1.0f;
 
     uint32_t *narrow = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
-    if (!narrow) return emit_band(ids, n, boxes, hm, dst);
+    if (!narrow) return emit_row_first(ids, n, boxes, hm, dst);
     uint32_t nn = 0u;
     for (uint32_t i = 0u; i < n; i++) {
         if (box_w(boxes[ids[i]]) < 0.58f * span_w) narrow[nn++] = ids[i];
@@ -501,9 +787,9 @@ static uint32_t order_page_part(const uint32_t *ids, uint32_t n,
     }
     free(narrow);
 
-    if (n_cb < 2u) {
+    if (n_cb < 2u || is_tabular_layout(ids, n, boxes, cb, n_cb, span_w, hm)) {
         free(cb);
-        return emit_band(ids, n, boxes, hm, dst);
+        return emit_row_first(ids, n, boxes, hm, dst);
     }
 
     /* Compute inter-column gutters from x0-sorted columns */
@@ -626,7 +912,7 @@ int q4_ocr_order_lines(const q4_ocr_box_t *boxes,
     const float hm = median_line_height(boxes, n_boxes);
     uint32_t *right = NULL, *left = NULL;
     uint32_t  nr = 0u, nl = 0u;
-    if (split_spread(boxes, n_boxes, page_w, page_h, &right, &nr, &left, &nl)) {
+    if (split_spread(boxes, n_boxes, page_w, page_h, hm, &right, &nr, &left, &nl)) {
         uint32_t p = order_page_part(right, nr, boxes, hm, out_order);
         (void)order_page_part(left, nl, boxes, hm, out_order + p);
         free(right);

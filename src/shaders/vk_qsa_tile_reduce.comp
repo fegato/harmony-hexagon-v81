@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// vk_qsa_tile_reduce.comp - Stage 2 (Decode / Split-KV): Numerically exact log-sum-exp
+// merge of Split-KV partials directly from on-chip VK_QCOM_tile_memory_heap GMEM SRAM!
+//
+// Grid: (H_q=16, M, 1), local_size_x = 64 (1 full Wave64 subgroup).
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "vk_qsa_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint h        = gl_WorkGroupID.x;
+    const uint m        = gl_WorkGroupID.y;
+    const uint lane     = gl_LocalInvocationID.x; /* 0..63 -> dims [lane*4..lane*4+3] */
+    const uint n_splits = pc.kv_cnt;
+
+    if (h >= QSA_HEADS_Q || m >= pc.m_tokens) return;
+
+    QsaVec4Ro op_buf = QsaVec4Ro(pc.tile_bda);
+    QsaVec2Rw ml_buf = QsaVec2Rw(pc.tile_bda + uint64_t(pc.aux_off_u32) * 4ul);
+
+    float m_max = -3.402823466e+38;
+    for (uint s = 0u; s < n_splits; s++) {
+        vec2 ml = ml_buf.v[(m * n_splits + s) * QSA_HEADS_Q + h];
+        if (ml.y > 0.0 && ml.x > m_max) {
+            m_max = ml.x;
+        }
+    }
+
+    vec4  o_acc = vec4(0.0);
+    float l_acc = 0.0;
+    for (uint s = 0u; s < n_splits; s++) {
+        const uint idx = (m * n_splits + s) * QSA_HEADS_Q + h;
+        vec2 ml = ml_buf.v[idx];
+        if (ml.y > 0.0) {
+            float w = exp(ml.x - m_max);
+            l_acc += ml.y * w;
+            o_acc += op_buf.v[idx * 64u + lane] * w;
+        }
+    }
+
+    QsaVec4Rw o_buf = QsaVec4Rw(pc.o_bda);
+    o_buf.v[(m * QSA_HEADS_Q + h) * 64u + lane] = (l_acc > 0.0) ? (o_acc / l_acc) : vec4(0.0);
+}

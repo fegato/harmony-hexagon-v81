@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * tier2_neon.c - In-place Oryon CPU 6T ARM64 NEON Tier-2 MoE engine
  *                (Plan v2 Path 3, verified by hw-gate #62 / locked by #64).
@@ -25,6 +26,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_prewake.h"
 
 #include <errno.h>
 #include <math.h>
@@ -2427,12 +2429,11 @@ struct q4_tier2_engine {
     t2_worker_scratch_t *ws[Q4_T2_MAX_THREADS];
 
     pthread_mutex_t      mu;
-    pthread_cond_t       cv_go;
     pthread_cond_t       cv_done;
+    q4_prewake_t         prewake;        /* #1519: lockless SYS_futex worker pre-wake (0 busy-spin) */
     _Atomic uint64_t     epoch;
     _Atomic uint32_t     done_cnt;
     _Atomic bool         stop;
-    _Atomic uint32_t     sleeping_cnt;
 
     /* Shared batch state */
     t2_phase_t           phase;
@@ -2545,8 +2546,12 @@ static void pin_worker_core(uint32_t wid) {
 #if defined(__linux__)
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu <= 0) return;
-    /* SM8850 Oryon verified #62 optimum: cores [2..7] (2P + 4p), avoiding core 0/1 IRQ noise */
-    int target = (ncpu >= 8) ? (int)(2u + (wid % 6u)) : (int)(wid % (uint32_t)ncpu);
+    /* SM8850 Oryon verified #62 optimum: cores [2..7] (2P + 4p), avoiding core 0/1 IRQ noise.
+     * #1519: On 4..7-core hosts, strictly avoid cpu0 (IRQ core) via [1..ncpu-1]; fallback <4. */
+    int target;
+    if (ncpu >= 8)      target = (int)(2u + (wid % 6u));
+    else if (ncpu >= 4) target = (int)(1u + (wid % (uint32_t)(ncpu - 1)));
+    else                target = (int)(wid % (uint32_t)ncpu);
     cpu_set_t cs;
     CPU_ZERO(&cs);
     CPU_SET(target, &cs);
@@ -2734,14 +2739,12 @@ static void *t2_worker_entry(void *vp) {
         while (cur == seen) {
             if (atomic_load_explicit(&eng->stop, memory_order_acquire)) return NULL;
             if (++sp >= Q4_T2_SPIN_ITERS) {
-                pthread_mutex_lock(&eng->mu);
-                atomic_fetch_add_explicit(&eng->sleeping_cnt, 1u, memory_order_seq_cst);
-                while (atomic_load_explicit(&eng->epoch, memory_order_seq_cst) == seen &&
-                       !atomic_load_explicit(&eng->stop, memory_order_acquire)) {
-                    pthread_cond_wait(&eng->cv_go, &eng->mu);
+                /* #1519: Capture futex prewake epoch BEFORE seq_cst epoch/stop recheck (0 lost wakes) */
+                uint32_t pw_ep = q4_prewake_epoch(&eng->prewake);
+                if (atomic_load_explicit(&eng->epoch, memory_order_seq_cst) == seen &&
+                    !atomic_load_explicit(&eng->stop, memory_order_acquire)) {
+                    (void)q4_prewake_wait(&eng->prewake, pw_ep, 0u, NULL);
                 }
-                atomic_fetch_sub_explicit(&eng->sleeping_cnt, 1u, memory_order_relaxed);
-                pthread_mutex_unlock(&eng->mu);
                 sp = 0;
             } else {
 #if defined(__aarch64__)
@@ -2769,11 +2772,7 @@ static void t2_dispatch(q4_tier2_engine_t *eng, t2_phase_t ph) {
     }
     atomic_store_explicit(&eng->done_cnt, 0u, memory_order_release);
     atomic_fetch_add_explicit(&eng->epoch, 1u, memory_order_seq_cst);
-    if (atomic_load_explicit(&eng->sleeping_cnt, memory_order_seq_cst) > 0u) {
-        pthread_mutex_lock(&eng->mu);
-        pthread_cond_broadcast(&eng->cv_go);
-        pthread_mutex_unlock(&eng->mu);
-    }
+    (void)q4_prewake_signal(&eng->prewake);
     run_worker_phase(eng, 0u);
     uint32_t want = eng->n_threads - 1u;
     uint32_t sp = 0;
@@ -2807,12 +2806,11 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
     eng->cur_nw    = n_threads;
     eng->inter_dim = inter_dim;
     pthread_mutex_init(&eng->mu, NULL);
-    pthread_cond_init(&eng->cv_go, NULL);
     pthread_cond_init(&eng->cv_done, NULL);
+    q4_prewake_init(&eng->prewake);
     atomic_init(&eng->epoch, 0ULL);
     atomic_init(&eng->done_cnt, 0u);
     atomic_init(&eng->stop, false);
-    atomic_init(&eng->sleeping_cnt, 0u);
     atomic_init(&eng->next_job, 0u);
     atomic_init(&eng->stat_fast_tile32, 0ULL);
     atomic_init(&eng->stat_fast_legacy, 0ULL);
@@ -2844,10 +2842,8 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
 
 void q4_tier2_destroy(q4_tier2_engine_t *eng) {
     if (!eng) return;
-    atomic_store_explicit(&eng->stop, true, memory_order_release);
-    pthread_mutex_lock(&eng->mu);
-    pthread_cond_broadcast(&eng->cv_go);
-    pthread_mutex_unlock(&eng->mu);
+    atomic_store_explicit(&eng->stop, true, memory_order_seq_cst);
+    q4_prewake_shutdown(&eng->prewake);
     for (uint32_t i = 1u; i < eng->n_threads; i++) {
         if (eng->threads[i]) pthread_join(eng->threads[i], NULL);
     }
@@ -2862,8 +2858,8 @@ void q4_tier2_destroy(q4_tier2_engine_t *eng) {
         eng->adpf_dl = NULL;
     }
 #endif
+    q4_prewake_destroy(&eng->prewake);
     pthread_mutex_destroy(&eng->mu);
-    pthread_cond_destroy(&eng->cv_go);
     pthread_cond_destroy(&eng->cv_done);
     free(eng);
 }
@@ -2894,6 +2890,11 @@ void q4_tier2_reset_stats(q4_tier2_engine_t *eng) {
     atomic_store_explicit(&eng->stat_fast_tile32, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&eng->stat_fast_legacy, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&eng->stat_scalar_fallback, 0ULL, memory_order_relaxed);
+}
+
+void q4_tier2_prewake(q4_tier2_engine_t *eng) {
+    if (!eng || eng->n_threads <= 1u) return;
+    (void)q4_prewake_signal(&eng->prewake);
 }
 
 #if defined(__ANDROID__)

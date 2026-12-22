@@ -761,6 +761,274 @@ class TestWaraqaQ4OCR(unittest.TestCase):
         self.golden_path.parent.mkdir(parents=True, exist_ok=True)
         self.golden_path.write_bytes((json.dumps(golden, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
+    def test_waraqa_turath_h96_arch_pack_and_parity(self) -> None:
+        """Verify --arch waraqa-turath-h96 (H=96, max_width=3072, d=512, 8H, 10L, 33.1M -> ~33 MB INT8)."""
+
+        def _varint(v: int) -> bytes:
+            if v < 0:
+                v &= (1 << 64) - 1
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _f_varint(field: int, val: int) -> bytes:
+            return _varint((field << 3) | 0) + _varint(val)
+
+        def _f_bytes(field: int, payload: bytes) -> bytes:
+            return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+        def _f_float(field: int, val: float) -> bytes:
+            import struct as _st
+
+            return _varint((field << 3) | 5) + _st.pack("<f", float(val))
+
+        def _pb_tensor(name: str, arr: np.ndarray) -> bytes:
+            a = np.ascontiguousarray(arr, dtype=np.float32)
+            parts = [_f_varint(1, int(d)) for d in a.shape]
+            parts.append(_f_varint(2, 1))  # FLOAT
+            parts.append(_f_bytes(8, name.encode("utf-8")))
+            parts.append(_f_bytes(9, a.astype("<f4", copy=False).tobytes()))
+            return b"".join(parts)
+
+        def _pb_attr_int(name: str, val: int) -> bytes:
+            return _f_bytes(1, name.encode("utf-8")) + _f_varint(3, val) + _f_varint(20, 2)
+
+        def _pb_attr_float(name: str, val: float) -> bytes:
+            return _f_bytes(1, name.encode("utf-8")) + _f_float(2, val) + _f_varint(20, 1)
+
+        def _pb_attr_ints(name: str, vals: list[int]) -> bytes:
+            packed = b"".join(_varint(v) for v in vals)
+            return _f_bytes(1, name.encode("utf-8")) + _f_bytes(8, packed) + _f_varint(20, 7)
+
+        def _pb_node(op: str, name: str, ins: list[str], outs: list[str], attrs: list[bytes] | None = None) -> bytes:
+            parts = [_f_bytes(1, s.encode("utf-8")) for s in ins]
+            parts += [_f_bytes(2, s.encode("utf-8")) for s in outs]
+            parts.append(_f_bytes(3, name.encode("utf-8")))
+            parts.append(_f_bytes(4, op.encode("utf-8")))
+            if attrs:
+                parts += [_f_bytes(5, a) for a in attrs]
+            return b"".join(parts)
+
+        def _pb_model(inits: list[bytes], nodes: list[bytes], meta: dict[str, str]) -> bytes:
+            graph = b"".join([_f_bytes(1, n) for n in nodes] + [_f_bytes(5, t) for t in inits])
+            parts = [_f_bytes(7, graph)]
+            for k, v in meta.items():
+                kv = _f_bytes(1, k.encode("utf-8")) + _f_bytes(2, v.encode("utf-8"))
+                parts.append(_f_bytes(14, kv))
+            return b"".join(parts)
+
+        rng = np.random.default_rng(20260417)
+        d_model, n_layers, ffn_dim, n_classes = 512, 10, 2048, 224
+        alphabet = [f"c{i}" for i in range(n_classes - 1)]
+
+        inits: list[bytes] = []
+        nodes: list[bytes] = []
+
+        def _add_t(name: str, shape: tuple[int, ...], scale: float = 0.05) -> str:
+            inits.append(_pb_tensor(name, rng.uniform(-scale, scale, size=shape).astype(np.float32)))
+            return name
+
+        # 8-conv Waraqa stem (exact channels: 1->32->64->96->Res96->128->Res128)
+        stem_cfgs = [
+            ("s0", 1, 32, (2, 2)),
+            ("s3", 32, 64, (1, 1)),
+            ("s6", 64, 96, (2, 2)),
+            ("s9a0", 96, 96, (1, 1)),
+            ("s9a3", 96, 96, (1, 1)),
+            ("s10", 96, 128, (2, 1)),
+            ("s13a0", 128, 128, (1, 1)),
+            ("s13a3", 128, 128, (1, 1)),
+        ]
+        prev = "x"
+        for idx, (tag, cin, cout, strides) in enumerate(stem_cfgs):
+            w = _add_t(f"{tag}.w", (cout, cin, 3, 3), 0.08)
+            b = _add_t(f"{tag}.b", (cout,), 0.02)
+            out = f"{tag}.out"
+            nodes.append(
+                _pb_node(
+                    "Conv",
+                    f"conv_{tag}",
+                    [prev, w, b],
+                    [out],
+                    [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_ints("strides", list(strides)), _pb_attr_ints("pads", [1, 1, 1, 1])],
+                )
+            )
+            # Attach unfolded BatchNorms on BOTH stem.6 (idx=2) and stem.10 (idx=5) to test multi-BN folding!
+            if idx in (2, 5):
+                g = f"{tag}.bn.g"
+                be = f"{tag}.bn.b"
+                mn = f"{tag}.bn.m"
+                vr = f"{tag}.bn.v"
+                inits.append(_pb_tensor(g, rng.uniform(0.8, 1.2, size=(cout,)).astype(np.float32)))
+                inits.append(_pb_tensor(be, rng.uniform(-0.1, 0.1, size=(cout,)).astype(np.float32)))
+                inits.append(_pb_tensor(mn, rng.uniform(-0.2, 0.2, size=(cout,)).astype(np.float32)))
+                inits.append(_pb_tensor(vr, rng.uniform(0.5, 1.5, size=(cout,)).astype(np.float32)))
+                bn_out = f"{tag}.bn.out"
+                nodes.append(_pb_node("BatchNormalization", f"bn_{tag}", [out, g, be, mn, vr], [bn_out], [_pb_attr_float("epsilon", 1e-5)]))
+                prev = bn_out
+            else:
+                prev = out
+
+        # proj: 128 * (96 // 8) = 1536 -> 512
+        pw = _add_t("proj.w", (1536, d_model), 0.04)
+        pb = _add_t("proj.b", (d_model,), 0.01)
+        nodes.append(_pb_node("MatMul", "mm_proj", [prev, pw], ["proj.mm"]))
+        nodes.append(_pb_node("Add", "add_proj", ["proj.mm", pb], ["proj.out"]))
+
+        # pos depthwise Conv1d [512, 1, 9]
+        posw = _add_t("pos.w", (d_model, 1, 9), 0.05)
+        posb = _add_t("pos.b", (d_model,), 0.01)
+        nodes.append(_pb_node("Conv", "conv_pos", ["proj.out", posw, posb], ["pos.out"], [_pb_attr_int("group", d_model)]))
+
+        cur = "pos.out"
+        for i in range(n_layers):
+            ln1w = f"l{i}.ln1.w"
+            ln1b = f"l{i}.ln1.b"
+            inits.append(_pb_tensor(ln1w, rng.uniform(0.9, 1.1, size=(d_model,)).astype(np.float32)))
+            inits.append(_pb_tensor(ln1b, rng.uniform(-0.05, 0.05, size=(d_model,)).astype(np.float32)))
+            nodes.append(_pb_node("LayerNormalization", f"ln1_{i}", [cur, ln1w, ln1b], [f"l{i}.ln1"], [_pb_attr_float("epsilon", 1e-5)]))
+
+            inw = _add_t(f"l{i}.in.w", (d_model, 3 * d_model), 0.04)
+            inb = _add_t(f"l{i}.in.b", (3 * d_model,), 0.01)
+            nodes.append(_pb_node("MatMul", f"mm_in_{i}", [f"l{i}.ln1", inw], [f"l{i}.in.mm"]))
+            nodes.append(_pb_node("Add", f"add_in_{i}", [f"l{i}.in.mm", inb], [f"l{i}.in.out"]))
+
+            outw = _add_t(f"l{i}.out.w", (d_model, d_model), 0.04)
+            outb = _add_t(f"l{i}.out.b", (d_model,), 0.01)
+            nodes.append(_pb_node("Gemm", f"gemm_out_{i}", [f"l{i}.in.out", outw, outb], [f"l{i}.out"], [_pb_attr_int("transB", 1)]))
+
+            ln2w = f"l{i}.ln2.w"
+            ln2b = f"l{i}.ln2.b"
+            inits.append(_pb_tensor(ln2w, rng.uniform(0.9, 1.1, size=(d_model,)).astype(np.float32)))
+            inits.append(_pb_tensor(ln2b, rng.uniform(-0.05, 0.05, size=(d_model,)).astype(np.float32)))
+            nodes.append(_pb_node("LayerNormalization", f"ln2_{i}", [f"l{i}.out", ln2w, ln2b], [f"l{i}.ln2"], [_pb_attr_float("epsilon", 1e-5)]))
+
+            l1w = _add_t(f"l{i}.l1.w", (d_model, ffn_dim), 0.04)
+            l1b = _add_t(f"l{i}.l1.b", (ffn_dim,), 0.01)
+            nodes.append(_pb_node("MatMul", f"mm_l1_{i}", [f"l{i}.ln2", l1w], [f"l{i}.l1.mm"]))
+            nodes.append(_pb_node("Add", f"add_l1_{i}", [f"l{i}.l1.mm", l1b], [f"l{i}.l1.out"]))
+
+            l2w = _add_t(f"l{i}.l2.w", (ffn_dim, d_model), 0.04)
+            l2b = _add_t(f"l{i}.l2.b", (d_model,), 0.01)
+            nodes.append(_pb_node("MatMul", f"mm_l2_{i}", [f"l{i}.l1.out", l2w], [f"l{i}.l2.mm"]))
+            nodes.append(_pb_node("Add", f"add_l2_{i}", [f"l{i}.l2.mm", l2b], [f"l{i}.l2.out"]))
+            cur = f"l{i}.l2.out"
+
+        # Final LayerNorm + CTC Head
+        inits.append(_pb_tensor("fn.w", rng.uniform(0.9, 1.1, size=(d_model,)).astype(np.float32)))
+        inits.append(_pb_tensor("fn.b", rng.uniform(-0.05, 0.05, size=(d_model,)).astype(np.float32)))
+        nodes.append(_pb_node("LayerNormalization", "ln_final", [cur, "fn.w", "fn.b"], ["fn.out"], [_pb_attr_float("epsilon", 1e-5)]))
+        hw = _add_t("head.w", (d_model, n_classes), 0.04)
+        hb = _add_t("head.b", (n_classes,), 0.01)
+        nodes.append(_pb_node("MatMul", "mm_head", ["fn.out", hw], ["head.mm"]))
+        nodes.append(_pb_node("Add", "add_head", ["head.mm", hb], ["logits"]))
+
+        reader_meta = {
+            "alphabet": json.dumps(alphabet, ensure_ascii=False),
+            "line_height": "96",
+            "max_width": "3072",
+        }
+        reader_bytes = _pb_model(inits, nodes, reader_meta)
+
+        # Minimal valid 1-op DBNet ONNX so the test is 100% self-contained
+        db_inits = [
+            _pb_tensor("db.w", rng.uniform(-0.1, 0.1, size=(1, 3, 3, 3)).astype(np.float32)),
+            _pb_tensor("db.b", np.zeros((1,), dtype=np.float32)),
+        ]
+        db_nodes = [
+            _pb_node(
+                "Conv",
+                "db_c0",
+                ["x", "db.w", "db.b"],
+                ["db_c0_out"],
+                [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_ints("strides", [1, 1]), _pb_attr_ints("pads", [1, 1, 1, 1])],
+            ),
+            _pb_node("Sigmoid", "db_sig", ["db_c0_out"], ["prob"]),
+        ]
+        db_bytes = _pb_model(db_inits, db_nodes, {})
+
+        with tempfile.TemporaryDirectory(prefix="q4ocr_turath_h96_") as td:
+            tdp = Path(td)
+            r_onnx = tdp / "waraqa-turath-h96-fp32.onnx"
+            l_onnx = tdp / "lines.onnx"
+            out_h96 = tdp / "waraqa_turath_h96_q8.q4ocr"
+            r_onnx.write_bytes(reader_bytes)
+            l_onnx.write_bytes(db_bytes)
+
+            # 1) Strict preset guard: --arch waraqa-v1 must REJECT H=96 / 10L ONNX
+            with self.assertRaises(ValueError):
+                packer.pack_q4ocr(r_onnx, l_onnx, out_h96, arch="waraqa-v1")
+
+            # 2) CLI --arch waraqa-turath-h96 pack + round-trip verification
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(THIS_DIR / "pack_waraqa_q4ocr.py"),
+                    "--arch",
+                    "waraqa-turath-h96",
+                    "--reader-onnx",
+                    str(r_onnx),
+                    "--lines-onnx",
+                    str(l_onnx),
+                    "--out",
+                    str(out_h96),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            summary = json.loads(res.stdout)
+            self.assertEqual(summary["arch"], "waraqa-turath-h96")
+            self.assertEqual(summary["model_version"], "waraqa-turath-h96-q8row")
+            self.assertTrue(summary["stats"]["all_q8_k_mod8_zero"])
+            # 33.1M params quantized to INT8 Q8_ROW -> ~33 MB compact container!
+            self.assertGreater(summary["total_mb"], 31.0)
+            self.assertLess(summary["total_mb"], 36.0)
+
+            loaded = packer.read_q4ocr(out_h96, verify_sha256=True)
+            rcfg = loaded["reader_cfg"]
+            self.assertEqual(rcfg["line_height"], 96)
+            self.assertEqual(rcfg["max_width"], 3072)
+            self.assertEqual(rcfg["d_model"], 512)
+            self.assertEqual(rcfg["n_heads"], 8)
+            self.assertEqual(rcfg["n_layers"], 10)
+            self.assertEqual(rcfg["ffn_dim"], 2048)
+            self.assertEqual(rcfg["n_classes"], 224)
+
+            # 3) --arch auto must also detect waraqa-turath-h96 identically
+            out_auto = tdp / "auto.q4ocr"
+            s_auto = packer.pack_q4ocr(r_onnx, l_onnx, out_auto, arch="auto")
+            self.assertEqual(s_auto["arch"], "waraqa-turath-h96")
+            self.assertEqual(s_auto["file_sha256"], summary["file_sha256"])
+
+            # 4) Numerical parity check on H=96 synthetic line: FP32 vs W8A32 vs W8A8
+            fp32_cfg, fp32_alpha, fp32_tensors = packer.extract_reader_tensors(r_onnx, arch="waraqa-turath-h96")
+            fp32_model = {
+                "reader_cfg": fp32_cfg,
+                "alphabet": fp32_alpha,
+                "tensors_by_name": {
+                    nm: {"name": nm, "dtype": packer.Q4OCR_DTYPE_FP32, "shape": arr.shape, "data": arr, "scales": None}
+                    for nm, arr, _dt in fp32_tensors
+                },
+            }
+            x_h96 = rng.uniform(0.0, 1.0, size=(1, 1, 96, 64)).astype(np.float32)
+            widths = np.array([56], dtype=np.int64)
+            _lp_f, lg_f, lens = run_reader_q4ocr(fp32_model, x_h96, widths, mode="w8a32")
+            _lp_a32, lg_a32, _ = run_reader_q4ocr(loaded, x_h96, widths, mode="w8a32")
+            _lp_a8, lg_a8, _ = run_reader_q4ocr(loaded, x_h96, widths, mode="w8a8")
+            self.assertEqual(lg_f.shape, (1, 16, 224))
+            n_t = int(lens[0])
+            self.assertGreaterEqual(cos_sim_f64(lg_f[0, :n_t], lg_a32[0, :n_t]), 0.999)
+            self.assertGreaterEqual(cos_sim_f64(lg_f[0, :n_t], lg_a8[0, :n_t]), 0.998)
+
     def test_hw_quant_ocr_hygiene_and_cli_help(self) -> None:
         leak_re = re.compile(r"C:\\Users|D:\\AI|192\.168\.|10\.\d+\.\d+\.\d+")
         for p in sorted(THIS_DIR.glob("*")):

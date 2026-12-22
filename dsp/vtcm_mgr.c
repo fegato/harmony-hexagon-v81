@@ -5,11 +5,14 @@
  *   - Graceful fallback if unsigned-PD VTCM quota is < 8 MB (e.g. 4 MB).
  */
 #include "q4_dsp_internal.h"
+#include "q4_vtcm_layout.h"
 
 #include <string.h>
 #include <math.h>
 #include <HAP_vtcm_mgr.h>
 #include <HAP_compute_res.h>
+
+#pragma weak HAP_compute_res_query_VTCM
 
 const uint16_t q4_fnt_bmask_64[64] __attribute__((aligned(128))) = {
     0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
@@ -85,128 +88,28 @@ void q4_hmx_fill_bias_per_ch(uint32_t *dst_256b, const uint16_t *scale_32, const
 /* Scalar f16/bf16 bit-exact conversion helpers live inline in q4_dsp_internal.h. */
 
 static void q4_vtcm_layout_overlays(q4_vtcm_arena_t *a) {
-    uint8_t *ov = a->overlay_base;
-    uint32_t sz = a->overlay_bytes;
-
-    /* ---- Mode A: Fused Routed MoE ---- */
-    memset(&a->moe, 0, sizeof(a->moe));
-    if (sz >= (8000u * 1024u)) {
-        /* Full 8 MB VTCM layout matching HEXAGON_V81_HMX_NOTES.md Sec. 7.2 */
-        uint32_t slot = Q4_VTCM_EXPERT_SLOT_FULL; /* 2,176 KiB */
-        a->moe.expert_buf[0]     = ov;
-        a->moe.expert_buf[1]     = ov + slot;
-        a->moe.expert_buf_bytes  = slot;
-        a->moe.whole_expert_mode = 1;
-        uint8_t *p = ov + 2u * slot;
-        a->moe.x_moe             = p; p += 512u * 1024u; a->moe.x_moe_bytes = 512u * 1024u;
-        a->moe.y_moe             = p; p += 512u * 1024u; a->moe.y_moe_bytes = 512u * 1024u;
-        a->moe.inter             = p; p += 384u * 1024u; a->moe.inter_bytes = 384u * 1024u;
-        a->moe.hmx_act           = p; p += 256u * 1024u;
-        a->moe.hmx_wgt           = p; p += 512u * 1024u;
-        a->moe.hmx_out           = p; p += 16u  * 1024u;
-        a->moe.worker_scratch    = p;
-        a->moe.worker_stride     = 20u  * 1024u; /* 12 * 20 KiB = 240 KiB <= 256 KiB */
-    } else {
-        /* Graceful fallback for < 8 MB VTCM (e.g. 4 MB -> per-matrix ping-pong) */
-        uint32_t slot = (sz / 4u) & ~(Q4_HMX_CROUTON_BYTES - 1u);
-        a->moe.expert_buf[0]     = ov;
-        a->moe.expert_buf[1]     = ov + slot;
-        a->moe.expert_buf_bytes  = slot;
-        a->moe.whole_expert_mode = (slot >= 1728u * 1024u) ? 1 : 0;
-        uint8_t *p = ov + 2u * slot;
-        uint32_t rem = (sz > 2u * slot) ? (sz - 2u * slot) : 0u;
-        uint32_t act_sz = (rem / 4u) & ~(Q4_HMX_CROUTON_BYTES - 1u);
-        a->moe.x_moe             = p; p += act_sz; a->moe.x_moe_bytes = act_sz;
-        a->moe.y_moe             = p; p += act_sz; a->moe.y_moe_bytes = act_sz;
-        a->moe.inter             = p; p += act_sz / 2u; a->moe.inter_bytes = act_sz / 2u;
-        a->moe.worker_scratch    = a->pinned_scratch;
-        a->moe.worker_stride     = a->pinned_stride;
-    }
-
-    /* ---- Mode B: Gated DeltaNet + Dense Projections ---- */
-    memset(&a->gdn, 0, sizeof(a->gdn));
-    if (sz >= (8000u * 1024u)) {
-        uint8_t *p = ov;
-        a->gdn.s_tile         = p; p += 2048u * 1024u; a->gdn.s_tile_bytes = 2048u * 1024u;
-        a->gdn.heads_per_tile = 32u;
-        a->gdn.wy_scratch     = p; p += 1024u * 1024u; a->gdn.wy_bytes = 1024u * 1024u;
-        a->gdn.wgt_buf[0]     = p; p += 1024u * 1024u;
-        a->gdn.wgt_buf[1]     = p; p += 1024u * 1024u; a->gdn.wgt_buf_bytes = 1024u * 1024u;
-        a->gdn.act_scratch    = p; p += 1024u * 1024u; a->gdn.act_bytes = 1024u * 1024u;
-        a->gdn.hmx_crotons    = p; p += 784u  * 1024u;
-        a->gdn.conv_hist      = p;
-    } else {
-        uint32_t q = (sz / 4u) & ~(Q4_HMX_CROUTON_BYTES - 1u);
-        a->gdn.s_tile         = ov;
-        a->gdn.s_tile_bytes   = (q >= 512u * 1024u) ? (512u * 1024u) : q;
-        a->gdn.heads_per_tile = (a->gdn.s_tile_bytes >= 512u * 1024u) ? 4u : 2u;
-        a->gdn.wgt_buf[0]     = ov + q;
-        a->gdn.wgt_buf[1]     = ov + 2u * q;
-        a->gdn.wgt_buf_bytes  = q;
-        a->gdn.act_scratch    = ov + 3u * q;
-        a->gdn.act_bytes      = sz - 3u * q;
-    }
-
-    /* ---- Mode C: QSA Sparse Attention ---- */
-    memset(&a->qsa, 0, sizeof(a->qsa));
-    if (sz >= (8000u * 1024u)) {
-        uint8_t *p = ov;
-        a->qsa.kv_buf[0]     = p; p += 1024u * 1024u;
-        a->qsa.kv_buf[1]     = p; p += 1024u * 1024u; a->qsa.kv_buf_bytes = 1024u * 1024u;
-        a->qsa.idx_scratch   = p; p += 512u  * 1024u; a->qsa.idx_bytes = 512u * 1024u;
-        a->qsa.wgt_buf[0]    = p; p += 1024u * 1024u;
-        a->qsa.wgt_buf[1]    = p; p += 1024u * 1024u; a->qsa.wgt_buf_bytes = 1024u * 1024u;
-        a->qsa.q_flash       = p; p += 1024u * 1024u; a->qsa.q_flash_bytes = 1024u * 1024u;
-        a->qsa.hmx_crotons   = p;
-    } else {
-        uint32_t q = (sz / 4u) & ~(Q4_HMX_CROUTON_BYTES - 1u);
-        a->qsa.kv_buf[0]     = ov;
-        a->qsa.kv_buf[1]     = ov + q; a->qsa.kv_buf_bytes = q;
-        a->qsa.wgt_buf[0]    = ov + 2u * q;
-        a->qsa.wgt_buf[1]    = ov + 3u * q; a->qsa.wgt_buf_bytes = q;
-    }
-
-    /* ---- Map 5.2A — Mode A2: INT8 Deep-HMX Prefill (exact 8,096 KiB overlay) ---- */
-    memset(&a->hmx_a2, 0, sizeof(a->hmx_a2));
-    if (sz >= (8000u * 1024u)) {
-        uint8_t *p = ov;
-        a->hmx_a2.wgt_raw[0]         = p; p += 2176u * 1024u;
-        a->hmx_a2.wgt_raw[1]         = p; p += 2176u * 1024u; a->hmx_a2.wgt_raw_bytes      = 2176u * 1024u;
-        a->hmx_a2.act_crot[0]        = p; p +=  512u * 1024u;
-        a->hmx_a2.act_crot[1]        = p; p +=  512u * 1024u; a->hmx_a2.act_crot_bytes     =  512u * 1024u;
-        a->hmx_a2.wgt_crot[0]        = p; p +=  512u * 1024u;
-        a->hmx_a2.wgt_crot[1]        = p; p +=  512u * 1024u; a->hmx_a2.wgt_crot_bytes     =  512u * 1024u;
-        a->hmx_a2.out_crot[0]        = p; p +=  256u * 1024u;
-        a->hmx_a2.out_crot[1]        = p; p +=  256u * 1024u; a->hmx_a2.out_crot_bytes     =  256u * 1024u;
-        a->hmx_a2.bias_banks         = p; p +=   64u * 1024u; a->hmx_a2.bias_banks_bytes   =   64u * 1024u;
-        a->hmx_a2.epilogue_f32       = p; p +=  512u * 1024u; a->hmx_a2.epilogue_f32_bytes =  512u * 1024u;
-        a->hmx_a2.worker_scratch     = p;                     a->hmx_a2.worker_stride      =   76u * 1024u;
-        a->hmx_a2.ready              = 1;
-    }
-
-    /* ---- Map 5.2B — Mode D: 27L Q8_0 Vision ViT (exact 8,096 KiB overlay) ---- */
-    memset(&a->vis, 0, sizeof(a->vis));
-    if (sz >= (8000u * 1024u)) {
-        uint8_t *p = ov;
-        a->vis.wgt_raw[0]            = p; p += 1536u * 1024u;
-        a->vis.wgt_raw[1]            = p; p += 1536u * 1024u; a->vis.wgt_raw_bytes   = 1536u * 1024u;
-        a->vis.wgt_crot[0]           = p; p +=  512u * 1024u;
-        a->vis.wgt_crot[1]           = p; p +=  512u * 1024u; a->vis.wgt_crot_bytes  =  512u * 1024u;
-        a->vis.act_crot              = p; p += 1152u * 1024u; a->vis.act_crot_bytes  = 1152u * 1024u;
-        a->vis.out_f32               = p; p += 1152u * 1024u; a->vis.out_f32_bytes   = 1152u * 1024u;
-        a->vis.attn_tile             = p; p += 1088u * 1024u; a->vis.attn_tile_bytes = 1088u * 1024u;
-        a->vis.misc                  = p;                     a->vis.misc_bytes      =  608u * 1024u;
-        a->vis.ready                 = 1;
-    }
+    q4_vtcm_layout_overlays_impl(a);
 }
 
 int q4_vtcm_acquire(q4_vtcm_arena_t *a, uint32_t want_bytes, uint32_t min_bytes, int request_hmx) {
     memset(a, 0, sizeof(*a));
 
     unsigned int avail = 0, max_page = 0, num_pages = 0;
-    HAP_query_avail_VTCM(&avail, &max_page, &num_pages);
+    unsigned int total_vtcm = 0, avail_vtcm_q = 0;
+    if (HAP_compute_res_query_VTCM &&
+        HAP_compute_res_query_VTCM(0u, &total_vtcm, NULL, &avail_vtcm_q, NULL) == 0 &&
+        avail_vtcm_q > 0u) {
+        avail = avail_vtcm_q;
+    } else {
+        HAP_query_avail_VTCM(&avail, &max_page, &num_pages);
+    }
     if (want_bytes == 0u) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 85)
+        want_bytes = avail ? avail : (12u * 1024u * 1024u);
+#else
+        /* Runtime probing: if running on 12 MiB v85 hardware, automatically unlock 12 MiB! */
         want_bytes = avail ? avail : (8u * 1024u * 1024u);
+#endif
     }
     if (avail && want_bytes > avail) {
         want_bytes = avail;

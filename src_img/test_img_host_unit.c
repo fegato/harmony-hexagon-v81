@@ -222,6 +222,58 @@ static void test_loader_sha_and_license_guard(void) {
               "Payload bit-flip rejected with Q4_IMG_ERR_SHA256");
     }
 
+    /* Malformed header unsigned-add wrap & offset-ordering guards (tensor_table_off near UINT64_MAX) */
+    {
+        char p_mal[256];
+        snprintf(p_mal, sizeof(p_mal), "/tmp/q4img_t_malhdr_%ld.q4img", (long)getpid());
+        bool mal_ok = (write_mock_q4img(p_mal, Q4_IMG_ARCH_MING_IMAGE_02, Q4_IMG_COMP_DIT,
+                                        Q4_IMG_FLAG_COMMERCIAL_OK, "MIT", 16u, 4u, 4096u, false, false) == 0);
+        q4_img_header_t orig_hdr;
+        memset(&orig_hdr, 0, sizeof(orig_hdr));
+        if (mal_ok) {
+            FILE *fp = fopen(p_mal, "rb");
+            if (!fp || fread(&orig_hdr, 1u, sizeof(orig_hdr), fp) != sizeof(orig_hdr)) mal_ok = false;
+            if (fp) fclose(fp);
+        }
+        /* 4 malformed header cases:
+         *  0: exact 64-bit unsigned wrap: tensor_table_off = UINT64_MAX - 4095, tensor_count = 64 -> off+4096 wraps to 0
+         *  1: table overlaps data_off (tensor_table_off == data_off, tensor_count = 1)
+         *  2: tensor_table_off > data_off with tensor_count = 0
+         *  3: data_off < sizeof(q4_img_header_t) (data_off = 0) */
+        for (int tc = 0; tc < 4 && mal_ok; tc++) {
+            q4_img_header_t bad = orig_hdr;
+            if (tc == 0) {
+                bad.tensor_table_off = 0xFFFFFFFFFFFFF000ULL;
+                bad.tensor_count     = 64u;
+            } else if (tc == 1) {
+                bad.tensor_table_off = bad.data_off;
+                bad.tensor_count     = 1u;
+            } else if (tc == 2) {
+                bad.tensor_table_off = bad.data_off + 4096ULL;
+                bad.tensor_count     = 0u;
+            } else {
+                bad.data_off         = 0ULL;
+                bad.tensor_table_off = 4096ULL;
+                bad.tensor_count     = 0u;
+            }
+            FILE *fp = fopen(p_mal, "r+b");
+            if (!fp || fwrite(&bad, 1u, sizeof(bad), fp) != sizeof(bad)) {
+                if (fp) fclose(fp);
+                mal_ok = false;
+                break;
+            }
+            fclose(fp);
+            q4_img_file_t *fm_bad = NULL;
+            int mrc = q4_img_file_open(p_mal, false, false, &fm_bad, err, sizeof(err));
+            if (mrc != Q4_IMG_ERR_FORMAT || fm_bad != NULL) {
+                mal_ok = false;
+                if (fm_bad) q4_img_file_close(fm_bad);
+            }
+        }
+        unlink(p_mal);
+        CHECK(mal_ok, "Malformed Q4IM header unsigned-add wrap (UINT64_MAX-4095) & offset bounds rejected with Q4_IMG_ERR_FORMAT");
+    }
+
     q4_img_file_close(fa);
     q4_img_file_close(fm);
     q4_img_file_close(fb);
@@ -277,22 +329,25 @@ static void test_async_stream_ping_pong_and_release(void) {
 static void test_scheduler_nag_mrope_and_preview(void) {
     printf("[test] 3. FlowMatchEuler trajectories, CFG-Zero*, NAG, 3D/4D mRoPE & HexAnima preview...\n");
 
-    /* 3a. Ming-Image-0.2-Design 12-step shift=6.0, FireRed-1.1 8-step shift=3.0, FLUX.2 4-step empirical */
+    /* 3a. Ming-Image-0.2-Design 12-step dynamic exp (active=11, mu=1.35 @ 4096), FireRed-1.1 8-step shift=3.0, FLUX.2 4-step empirical */
     q4_img_sched_cfg_t c_ming, c_fire, c_flux;
     q4_img_sched_cfg_for_arch(Q4_IMG_ARCH_MING_IMAGE_02, 0u, 4096u, 0.0f, 1.0f, &c_ming);
     q4_img_sched_cfg_for_arch(Q4_IMG_ARCH_FIRERED_EDIT_11, 8u, 4096u, 0.0f, 1.0f, &c_fire);
     q4_img_sched_cfg_for_arch(Q4_IMG_ARCH_FLUX2_KLEIN_4B, 4u, 4096u, 0.5f, 1.0f, &c_flux);
     q4_img_sched_state_t s_ming, s_fire, s_flux;
-    CHECK(c_ming.num_steps == 12u && fabsf(c_ming.shift - 6.0f) < 1e-6f &&
+    CHECK(c_ming.num_steps == 12u && c_ming.shift_mode == Q4_IMG_SHIFT_MING_DYNAMIC &&
+          fabsf(c_ming.shift - 6.0f) < 1e-6f &&
           c_fire.num_steps == 8u  && fabsf(c_fire.shift - 3.0f) < 1e-6f &&
           q4_img_sched_init(&s_ming, &c_ming) == Q4_IMG_OK &&
+          s_ming.active_steps == 11u && fabsf(s_ming.mu - 1.35f) < 1e-4f &&
           q4_img_sched_init(&s_fire, &c_fire) == Q4_IMG_OK &&
           q4_img_sched_init(&s_flux, &c_flux) == Q4_IMG_OK,
-          "init Ming-0.2 (12-step shift=6.0), FireRed-1.1 (8-step shift=3.0) & FLUX.2 empirical schedulers");
+          "init Ming-0.2 (12-step dynamic exp default, active=11), FireRed-1.1 (8-step shift=3.0) & FLUX.2 empirical schedulers");
 
-    bool mono_ok = (fabsf(s_ming.sigmas[0] - 1.0f) < 1e-6f && s_ming.sigmas[12] == 0.0f &&
+    bool mono_ok = (fabsf(s_ming.sigmas[0] - 1.0f) < 1e-6f &&
+                    s_ming.sigmas[s_ming.active_steps] == 0.0f && s_ming.sigmas[12] == 0.0f &&
                     fabsf(s_flux.sigmas[0] - 1.0f) < 1e-6f && s_flux.sigmas[4] == 0.0f);
-    for (uint32_t i = 0u; i < 12u; i++) {
+    for (uint32_t i = 0u; i < s_ming.active_steps; i++) {
         if (!(s_ming.sigmas[i] > s_ming.sigmas[i + 1u])) mono_ok = false;
     }
     /* Exact linear velocity integration recovers exact x_0 target */
@@ -301,7 +356,7 @@ static void test_scheduler_nag_mrope_and_preview(void) {
         x0_ref[i] = -0.8f + 0.1f * (float)i;
         x[i]      = 1.5f - 0.15f * (float)i;
     }
-    for (uint32_t step = 0u; step < 12u; step++) {
+    for (uint32_t step = 0u; step < s_ming.active_steps; step++) {
         float sig = s_ming.sigmas[step];
         for (int i = 0; i < 16; i++) v[i] = (x[i] - x0_ref[i]) / sig;
         q4_img_sched_step(&s_ming, step, x, v, NULL, 16u, x0_hat);
@@ -1785,6 +1840,1772 @@ static void test_v153_flux2_klein_4b_all_gates(void) {
     }
 }
 
+typedef struct v21_cb_ctx {
+    q4_img_engine_t *eng;
+    const char      *nested_png_path;
+    uint32_t         boundary_calls;
+    uint32_t         yielded_calls;
+    uint32_t         preempt_at_step;
+    uint32_t         yield_at_step_a;
+    uint32_t         yield_at_step_b;
+    bool             abort_in_yielded;
+    bool             saw_yielded_state;
+    bool             nested_rejected_yielded;
+    bool             saw_checkpoint_z;
+    uint32_t         last_step_completed;
+    float            last_sigma_next;
+    uint32_t         async_preempt_at_step;
+} v21_cb_ctx_t;
+
+static q4_img_step_action_t v21_step_boundary_cb(const q4_img_step_boundary_info_t *info, void *user) {
+    v21_cb_ctx_t *ctx = (v21_cb_ctx_t *)user;
+    ctx->boundary_calls++;
+    ctx->last_step_completed = info->step_completed;
+    ctx->last_sigma_next     = info->sigma_next;
+    if (info->latents_z && info->latents_elems > 0u &&
+        info->latents_c > 0u && info->latents_h > 0u && info->latents_w > 0u &&
+        isfinite(info->latents_z[0])) {
+        ctx->saw_checkpoint_z = true;
+    }
+    if (ctx->preempt_at_step > 0u && info->step_completed >= ctx->preempt_at_step) {
+        return Q4_IMG_STEP_PREEMPT;
+    }
+    if ((ctx->yield_at_step_a > 0u && info->step_completed == ctx->yield_at_step_a) ||
+        (ctx->yield_at_step_b > 0u && info->step_completed == ctx->yield_at_step_b)) {
+        return Q4_IMG_STEP_YIELD_RESUME;
+    }
+    return Q4_IMG_STEP_CONTINUE;
+}
+
+static bool v21_on_yielded_cb(const q4_img_step_boundary_info_t *info,
+                              uint32_t vtcm_released_bytes,
+                              void *user) {
+    (void)info;
+    (void)vtcm_released_bytes;
+    v21_cb_ctx_t *ctx = (v21_cb_ctx_t *)user;
+    ctx->yielded_calls++;
+    q4_img_dsp_caps_t caps;
+    q4_img_engine_get_caps(ctx->eng, &caps);
+    if (q4_img_engine_is_yielded(ctx->eng) && caps.vtcm_yielded && caps.vtcm_locked_bytes == 0u) {
+        ctx->saw_yielded_state = true;
+    }
+    if (ctx->nested_png_path) {
+        q4_img_gen_req_t nreq;
+        memset(&nreq, 0, sizeof(nreq));
+        nreq.prompt       = "nested compute while yielded";
+        nreq.width        = 256u;
+        nreq.height       = 256u;
+        nreq.steps        = 2u;
+        nreq.seed         = 1LL;
+        nreq.out_png_path = ctx->nested_png_path;
+        q4_img_gen_stats_t nst;
+        int nrc = q4_img_engine_generate(ctx->eng, &nreq, &nst);
+        if (nrc == Q4_IMG_ERR_YIELDED) {
+            ctx->nested_rejected_yielded = true;
+        }
+    }
+    return !ctx->abort_in_yielded;
+}
+
+static bool v21_async_preempt_progress_cb(uint32_t step, uint32_t total_steps,
+                                          const uint8_t *preview_rgb, uint32_t pw, uint32_t ph,
+                                          void *user) {
+    (void)total_steps; (void)preview_rgb; (void)pw; (void)ph;
+    v21_cb_ctx_t *ctx = (v21_cb_ctx_t *)user;
+    if (ctx->async_preempt_at_step > 0u && step >= ctx->async_preempt_at_step) {
+        (void)q4_img_engine_request_preempt(ctx->eng, true);
+    }
+    return true;
+}
+
+static void test_v21_preempt_yield_resume(void) {
+    printf("[test] 9. v2.1 Step-boundary VTCM yield/resume, preemption (-14) & fail-closed guards...\n");
+
+    /* 9a. Exact ABI constants, NULL guards & set_preempt_ctrl VA/flag validation */
+    {
+        uint32_t rel = 99u, lck = 99u, prev = 99u;
+        int32_t  hrc = 99;
+        const bool null_ok = (
+            Q4_IMG_ERR_PREEMPTED == -14 &&
+            Q4_IMG_ERR_YIELDED   == -10 &&
+            q4_img_fastrpc_yield_vtcm(NULL, 0u, &rel) == Q4_IMG_ERR_ARG && rel == 0u &&
+            q4_img_fastrpc_resume_vtcm(NULL, 0u, &lck, &hrc) == Q4_IMG_ERR_ARG && lck == 0u && hrc == 0 &&
+            q4_img_fastrpc_set_preempt_ctrl(NULL, 0ULL, 0u, &prev) == Q4_IMG_ERR_ARG && prev == 0u &&
+            q4_img_fastrpc_request_preempt(NULL, false) == Q4_IMG_ERR_ARG &&
+            q4_img_fastrpc_clear_preempt(NULL) == Q4_IMG_ERR_ARG &&
+            !q4_img_fastrpc_is_yielded(NULL) &&
+            !q4_img_fastrpc_is_preempt_requested(NULL) &&
+            !q4_img_fastrpc_auto_yield_requested(NULL) &&
+            q4_img_fastrpc_get_preempt_ctrl_va(NULL) == 0ULL &&
+            q4_img_engine_yield_vtcm(NULL, 0u, &rel) == Q4_IMG_ERR_ARG &&
+            q4_img_engine_resume_vtcm(NULL, 0u, &lck, &hrc) == Q4_IMG_ERR_ARG &&
+            q4_img_engine_set_preempt_ctrl(NULL, 0ULL, 0u, &prev) == Q4_IMG_ERR_ARG &&
+            q4_img_engine_request_preempt(NULL, false) == Q4_IMG_ERR_ARG &&
+            q4_img_engine_clear_preempt(NULL) == Q4_IMG_ERR_ARG &&
+            !q4_img_engine_is_yielded(NULL)
+        );
+        CHECK(null_ok, "v2.1 exact ABI constants (PREEMPTED=-14, YIELDED=-10) & NULL guards");
+    }
+
+    /* 9b. FastRPC transport state machine: idempotent yield/resume, ctrl_va validation & 9/9 fail-closed RPCs */
+    {
+        q4_img_dsp_caps_t caps;
+        q4_img_fastrpc_t *rpc = q4_img_fastrpc_open(NULL, &caps);
+        CHECK(rpc != NULL && !caps.vtcm_yielded && !q4_img_fastrpc_is_yielded(rpc),
+              "v2.1 FastRPC opens in active non-yielded state");
+
+        if (rpc) {
+            uint32_t prev = 0xDEADBEEFu;
+            const bool va_ok = (
+                q4_img_fastrpc_set_preempt_ctrl(rpc, 0x1002ULL, 0u, &prev) == Q4_IMG_ERR_ARG &&
+                prev == 0u &&
+                q4_img_fastrpc_set_preempt_ctrl(rpc, 0x100000004ULL, 0u, &prev) == Q4_IMG_ERR_ARG &&
+                q4_img_fastrpc_set_preempt_ctrl(rpc, 0x20001000ULL, Q4_IMG_PREEMPT_CANCEL, &prev) == Q4_IMG_OK &&
+                prev == 0u &&
+                q4_img_fastrpc_get_preempt_ctrl_va(rpc) == 0x20001000ULL &&
+                q4_img_fastrpc_is_preempt_requested(rpc) &&
+                !q4_img_fastrpc_auto_yield_requested(rpc) &&
+                q4_img_fastrpc_set_preempt_ctrl(rpc, 0xDEADBEEFULL,
+                                                Q4_IMG_PREEMPT_KEEP_CTRL_VA | Q4_IMG_PREEMPT_AUTO_YIELD,
+                                                &prev) == Q4_IMG_OK &&
+                prev == Q4_IMG_PREEMPT_CANCEL &&
+                q4_img_fastrpc_get_preempt_ctrl_va(rpc) == 0x20001000ULL &&
+                !q4_img_fastrpc_is_preempt_requested(rpc) &&
+                q4_img_fastrpc_auto_yield_requested(rpc) &&
+                q4_img_fastrpc_clear_preempt(rpc) == Q4_IMG_OK &&
+                !q4_img_fastrpc_auto_yield_requested(rpc)
+            );
+            CHECK(va_ok, "v2.1 set_preempt_ctrl validates 32-bit 4B-aligned ctrl_va, KEEP_CTRL_VA & prev_flags");
+
+            /* Idempotent yield -> 9/9 compute RPCs fail closed with Q4_IMG_ERR_YIELDED -> idempotent resume */
+            uint32_t rel1 = 1u, rel2 = 1u, lck1 = 1u, lck2 = 1u;
+            int32_t  hrc1 = -1, hrc2 = -1;
+            int y1 = q4_img_fastrpc_yield_vtcm(rpc, 0u, &rel1);
+            int y2 = q4_img_fastrpc_yield_vtcm(rpc, 0u, &rel2);
+            q4_img_dsp_caps_t ycaps;
+            q4_img_fastrpc_get_caps(rpc, &ycaps);
+
+            q4_img_gemm_params_t         p_gemm; memset(&p_gemm, 0, sizeof(p_gemm));
+            q4_img_attn_params_t         p_attn; memset(&p_attn, 0, sizeof(p_attn));
+            q4_img_mrope_params_t        p_mr;   memset(&p_mr,   0, sizeof(p_mr));
+            q4_img_adaln_params_t        p_ad;   memset(&p_ad,   0, sizeof(p_ad));
+            q4_img_double_block_params_t p_db;   memset(&p_db,   0, sizeof(p_db));
+            q4_img_single_block_params_t p_sb;   memset(&p_sb,   0, sizeof(p_sb));
+            q4_img_te_layer_params_t     p_te;   memset(&p_te,   0, sizeof(p_te));
+            q4_img_s3_block_params_t     p_s3;   memset(&p_s3,   0, sizeof(p_s3));
+            q4_img_moe_chunk_params_t    p_mc;   memset(&p_mc,   0, sizeof(p_mc));
+            uint64_t pc = 123ULL;
+
+            const bool all9_yielded = (
+                q4_img_fastrpc_gemm(rpc, &p_gemm, &pc) == Q4_IMG_ERR_YIELDED && pc == 0ULL &&
+                q4_img_fastrpc_attn(rpc, &p_attn, &pc) == Q4_IMG_ERR_YIELDED &&
+                q4_img_fastrpc_mrope(rpc, &p_mr, &pc) == Q4_IMG_ERR_YIELDED &&
+                q4_img_fastrpc_adaln(rpc, &p_ad, &pc) == Q4_IMG_ERR_YIELDED &&
+                q4_img_fastrpc_double_block(rpc, &p_db, &pc) == Q4_IMG_ERR_YIELDED &&
+                q4_img_fastrpc_single_block(rpc, &p_sb, &pc) == Q4_IMG_ERR_YIELDED &&
+                q4_img_fastrpc_te_layer(rpc, &p_te, &pc) == Q4_IMG_ERR_YIELDED &&
+                q4_img_fastrpc_s3_block(rpc, &p_s3, &pc) == Q4_IMG_ERR_YIELDED &&
+                q4_img_fastrpc_moe_chunk(rpc, &p_mc, &pc) == Q4_IMG_ERR_YIELDED
+            );
+
+            int r1 = q4_img_fastrpc_resume_vtcm(rpc, 0u, &lck1, &hrc1);
+            int r2 = q4_img_fastrpc_resume_vtcm(rpc, 0u, &lck2, &hrc2);
+            q4_img_dsp_caps_t rcaps;
+            q4_img_fastrpc_get_caps(rpc, &rcaps);
+            const bool post_resume_ok = (
+                q4_img_fastrpc_gemm(rpc, &p_gemm, &pc) == Q4_IMG_ERR_DSP &&
+                q4_img_fastrpc_s3_block(rpc, &p_s3, &pc) == Q4_IMG_ERR_DSP
+            );
+            CHECK(y1 == Q4_IMG_OK && y2 == Q4_IMG_OK && rel2 == 0u &&
+                  ycaps.vtcm_yielded && ycaps.vtcm_locked_bytes == 0u &&
+                  all9_yielded &&
+                  r1 == Q4_IMG_OK && r2 == Q4_IMG_OK && hrc1 == 0 && hrc2 == 0 &&
+                  !rcaps.vtcm_yielded && !q4_img_fastrpc_is_yielded(rpc) && post_resume_ok,
+                  "v2.1 idempotent yield/resume & 9/9 compute RPC fail-closed rejection while yielded");
+
+            /* 9c. Preempt CANCEL + AUTO_YIELD -> -14 + auto-yield -> fail-closed YIELDED -> resume clears */
+            int prc1 = q4_img_fastrpc_request_preempt(rpc, true);
+            int dr1  = q4_img_fastrpc_double_block(rpc, &p_db, &pc);
+            bool auto_yielded = q4_img_fastrpc_is_yielded(rpc);
+            int dr2  = q4_img_fastrpc_s3_block(rpc, &p_s3, &pc);
+            int rr   = q4_img_fastrpc_resume_vtcm(rpc, 0u, NULL, NULL);
+            bool cleared_after_resume = (!q4_img_fastrpc_is_yielded(rpc) &&
+                                         !q4_img_fastrpc_is_preempt_requested(rpc) &&
+                                         !q4_img_fastrpc_auto_yield_requested(rpc));
+            /* Also check YIELD_FLAG_FORCE_CANCEL latches CANCEL and resume clears it */
+            int yf = q4_img_fastrpc_yield_vtcm(rpc, Q4_IMG_YIELD_FLAG_FORCE_CANCEL, NULL);
+            bool force_latched = (q4_img_fastrpc_is_yielded(rpc) && q4_img_fastrpc_is_preempt_requested(rpc));
+            int rf = q4_img_fastrpc_resume_vtcm(rpc, 0u, NULL, NULL);
+            CHECK(prc1 == Q4_IMG_OK && dr1 == Q4_IMG_ERR_PREEMPTED && auto_yielded &&
+                  dr2 == Q4_IMG_ERR_YIELDED && rr == Q4_IMG_OK && cleared_after_resume &&
+                  yf == Q4_IMG_OK && force_latched && rf == Q4_IMG_OK &&
+                  !q4_img_fastrpc_is_yielded(rpc) && !q4_img_fastrpc_is_preempt_requested(rpc),
+                  "v2.1 preempt CANCEL+AUTO_YIELD (-14 -> YIELDED -> resume clear) & FORCE_CANCEL exact");
+
+            q4_img_fastrpc_close(rpc);
+        }
+    }
+
+    /* 9d-9f. E2E engine step-boundary yield/resume, preemption (-14), fail-closed & recovery */
+    {
+        char p_dit[256], p_te[256], p_vae[256], p_base[256], p_yr[256], p_pre[256], p_nest[256];
+        snprintf(p_dit,  sizeof(p_dit),  "/tmp/q4img_v21_dit_%ld.q4img",  (long)getpid());
+        snprintf(p_te,   sizeof(p_te),   "/tmp/q4img_v21_te_%ld.q4img",   (long)getpid());
+        snprintf(p_vae,  sizeof(p_vae),  "/tmp/q4img_v21_vae_%ld.q4img",  (long)getpid());
+        snprintf(p_base, sizeof(p_base), "/tmp/q4img_v21_base_%ld.png",   (long)getpid());
+        snprintf(p_yr,   sizeof(p_yr),   "/tmp/q4img_v21_yr_%ld.png",     (long)getpid());
+        snprintf(p_pre,  sizeof(p_pre),  "/tmp/q4img_v21_pre_%ld.png",    (long)getpid());
+        snprintf(p_nest, sizeof(p_nest), "/tmp/q4img_v21_nest_%ld.png",   (long)getpid());
+
+        bool mk_ok = (
+            write_mock_q4img(p_dit, Q4_IMG_ARCH_FLUX2_KLEIN_4B, Q4_IMG_COMP_DIT,
+                             Q4_IMG_FLAG_COMMERCIAL_OK | Q4_IMG_FLAG_IS_DISTILLED,
+                             "Apache-2.0", 128u, 4u, 8192u, true, false) == 0 &&
+            write_mock_q4img(p_te, Q4_IMG_ARCH_QWEN3_4B_TE, Q4_IMG_COMP_TE,
+                             Q4_IMG_FLAG_COMMERCIAL_OK, "Apache-2.0", 16u, 2u, 4096u, false, false) == 0 &&
+            write_mock_q4img(p_vae, Q4_IMG_ARCH_VAE_FLUX2, Q4_IMG_COMP_VAE,
+                             Q4_IMG_FLAG_COMMERCIAL_OK, "Apache-2.0", 128u, 2u, 4096u, false, true) == 0
+        );
+        CHECK(mk_ok, "v2.1 write mock DiT+TE+VAE pack for E2E yield/preempt tests");
+
+        for (int mode = 0; mode < 2 && mk_ok; mode++) {
+            q4_img_open_cfg_t ocfg;
+            q4_img_open_cfg_default(&ocfg);
+            ocfg.dit_path      = p_dit;
+            ocfg.te_path       = p_te;
+            ocfg.vae_path      = p_vae;
+            ocfg.force_cpu_ref = (mode == 1); /* mode 0: eng->rpc != NULL, mode 1: eng->rpc == NULL */
+
+            q4_img_engine_t *eng = NULL;
+            char err[256] = {0};
+            if (q4_img_engine_open(&ocfg, &eng, err, sizeof(err)) != Q4_IMG_OK || !eng) {
+                CHECK(false, "v2.1 open image engine");
+                continue;
+            }
+
+            /* Baseline uninterrupted 4-step PNG */
+            q4_img_gen_req_t req;
+            memset(&req, 0, sizeof(req));
+            req.prompt       = "Step-boundary yield/resume parity probe";
+            req.width        = 256u;
+            req.height       = 256u;
+            req.steps        = 4u;
+            req.seed         = 4242LL;
+            req.out_png_path = p_base;
+            q4_img_gen_stats_t st_base;
+            int brc = q4_img_engine_generate(eng, &req, &st_base);
+            uint8_t *rgb_base = NULL;
+            uint32_t bw = 0u, bh = 0u;
+            int rdb = q4_img_read_png_rgb(p_base, &rgb_base, &bw, &bh);
+
+            /* 9d. Step-boundary Q4_IMG_STEP_YIELD_RESUME at steps 1 & 3 -> bit-exact PNG + nested fail-closed */
+            v21_cb_ctx_t yr_ctx;
+            memset(&yr_ctx, 0, sizeof(yr_ctx));
+            yr_ctx.eng             = eng;
+            yr_ctx.nested_png_path = p_nest;
+            yr_ctx.yield_at_step_a = 1u;
+            yr_ctx.yield_at_step_b = 3u;
+
+            req.out_png_path       = p_yr;
+            req.step_boundary_cb   = v21_step_boundary_cb;
+            req.on_yielded_cb      = v21_on_yielded_cb;
+            req.step_boundary_user = &yr_ctx;
+            q4_img_gen_stats_t st_yr;
+            int yrc = q4_img_engine_generate(eng, &req, &st_yr);
+            uint8_t *rgb_yr = NULL;
+            uint32_t yw = 0u, yh = 0u;
+            int rdy = q4_img_read_png_rgb(p_yr, &rgb_yr, &yw, &yh);
+            CHECK(brc == Q4_IMG_OK && rdb == Q4_IMG_OK && yrc == Q4_IMG_OK && rdy == Q4_IMG_OK &&
+                  bw == yw && bh == yh && rgb_base && rgb_yr &&
+                  memcmp(rgb_base, rgb_yr, (size_t)bw * bh * 3u) == 0 &&
+                  yr_ctx.boundary_calls == 4u && yr_ctx.yielded_calls == 2u &&
+                  yr_ctx.saw_yielded_state && yr_ctx.nested_rejected_yielded &&
+                  yr_ctx.saw_checkpoint_z && st_yr.vtcm_yield_count == 2u &&
+                  !st_yr.preempted && !st_yr.cancelled && !q4_img_engine_is_yielded(eng),
+                  (mode == 0)
+                      ? "v2.1 (rpc) step-boundary YIELD_RESUME bit-exact PNG + nested fail-closed YIELDED"
+                      : "v2.1 (cpu-ref) step-boundary YIELD_RESUME bit-exact PNG + nested fail-closed YIELDED");
+            free(rgb_yr);
+
+            /* 9e. Step-boundary Q4_IMG_STEP_PREEMPT at step 2/6 + yield_on_preempt + fail-closed + resume */
+            v21_cb_ctx_t pr_ctx;
+            memset(&pr_ctx, 0, sizeof(pr_ctx));
+            pr_ctx.eng             = eng;
+            pr_ctx.preempt_at_step = 2u;
+
+            memset(&req, 0, sizeof(req));
+            req.prompt             = "Step-boundary preempt probe";
+            req.width              = 256u;
+            req.height             = 256u;
+            req.steps              = 6u;
+            req.seed               = 4242LL;
+            req.out_png_path       = p_pre;
+            req.step_boundary_cb   = v21_step_boundary_cb;
+            req.step_boundary_user = &pr_ctx;
+            req.yield_on_preempt   = true;
+            q4_img_gen_stats_t st_pre;
+            int prc = q4_img_engine_generate(eng, &req, &st_pre);
+            /* Next generate while yielded MUST fail closed with Q4_IMG_ERR_YIELDED */
+            req.step_boundary_cb   = NULL;
+            req.yield_on_preempt   = false;
+            q4_img_gen_stats_t st_fc;
+            int fc_rc = q4_img_engine_generate(eng, &req, &st_fc);
+            /* Resume VTCM -> subsequent run succeeds bit-identically */
+            int res_rc = q4_img_engine_resume_vtcm(eng, 0u, NULL, NULL);
+            req.prompt       = "Step-boundary yield/resume parity probe";
+            req.steps        = 4u;
+            req.out_png_path = p_yr;
+            q4_img_gen_stats_t st_rec;
+            int rec_rc = q4_img_engine_generate(eng, &req, &st_rec);
+            uint8_t *rgb_rec = NULL;
+            uint32_t rw = 0u, rh = 0u;
+            int rdr = q4_img_read_png_rgb(p_yr, &rgb_rec, &rw, &rh);
+            CHECK(prc == Q4_IMG_ERR_PREEMPTED && st_pre.preempted && !st_pre.cancelled &&
+                  st_pre.steps_completed == 2u && st_pre.vtcm_yield_count == 1u &&
+                  st_pre.stream.active_staging_bytes == 0ULL &&
+                  pr_ctx.saw_checkpoint_z && pr_ctx.last_sigma_next > 0.0f &&
+                  q4_img_engine_is_yielded(eng) == false && /* resumed above */
+                  fc_rc == Q4_IMG_ERR_YIELDED && res_rc == Q4_IMG_OK &&
+                  rec_rc == Q4_IMG_OK && rdr == Q4_IMG_OK && rgb_rec && rgb_base &&
+                  memcmp(rgb_base, rgb_rec, (size_t)bw * bh * 3u) == 0,
+                  (mode == 0)
+                      ? "v2.1 (rpc) step-boundary PREEMPT (-14) + yield_on_preempt + fail-closed + clean recovery"
+                      : "v2.1 (cpu-ref) step-boundary PREEMPT (-14) + yield_on_preempt + fail-closed + clean recovery");
+            free(rgb_rec);
+            free(rgb_base);
+
+            /* 9f. Async request_preempt(eng, true) mid-run, pre-armed preempt & abort-in-on_yielded */
+            v21_cb_ctx_t ap_ctx;
+            memset(&ap_ctx, 0, sizeof(ap_ctx));
+            ap_ctx.eng                   = eng;
+            ap_ctx.async_preempt_at_step = 2u;
+
+            memset(&req, 0, sizeof(req));
+            req.prompt        = "Async request_preempt probe";
+            req.width         = 256u;
+            req.height        = 256u;
+            req.steps         = 6u;
+            req.seed          = 77LL;
+            req.out_png_path  = p_pre;
+            req.progress_cb   = v21_async_preempt_progress_cb;
+            req.progress_user = &ap_ctx;
+            q4_img_gen_stats_t st_ap;
+            int ap_rc = q4_img_engine_generate(eng, &req, &st_ap);
+            bool ap_yielded = q4_img_engine_is_yielded(eng);
+            int  ap_res     = q4_img_engine_resume_vtcm(eng, 0u, NULL, NULL);
+
+            /* Pre-armed preempt (auto_yield=false) -> immediate -14 without running steps */
+            int pa_set = q4_img_engine_request_preempt(eng, false);
+            req.progress_cb = NULL;
+            q4_img_gen_stats_t st_pa;
+            int pa_rc  = q4_img_engine_generate(eng, &req, &st_pa);
+            bool pa_not_yielded = !q4_img_engine_is_yielded(eng);
+            int pa_clr = q4_img_engine_clear_preempt(eng);
+
+            /* on_yielded_cb returning false stays yielded & returns Q4_IMG_ERR_PREEMPTED (-14) */
+            v21_cb_ctx_t ab_ctx;
+            memset(&ab_ctx, 0, sizeof(ab_ctx));
+            ab_ctx.eng              = eng;
+            ab_ctx.yield_at_step_a  = 1u;
+            ab_ctx.abort_in_yielded = true;
+            req.step_boundary_cb    = v21_step_boundary_cb;
+            req.on_yielded_cb       = v21_on_yielded_cb;
+            req.step_boundary_user  = &ab_ctx;
+            q4_img_gen_stats_t st_ab;
+            int ab_rc = q4_img_engine_generate(eng, &req, &st_ab);
+            bool ab_stayed_yielded = q4_img_engine_is_yielded(eng);
+            int ab_res = q4_img_engine_resume_vtcm(eng, 0u, NULL, NULL);
+
+            CHECK(ap_rc == Q4_IMG_ERR_PREEMPTED && st_ap.preempted && !st_ap.cancelled &&
+                  st_ap.steps_completed == 2u && ap_yielded && ap_res == Q4_IMG_OK &&
+                  pa_set == Q4_IMG_OK && pa_rc == Q4_IMG_ERR_PREEMPTED &&
+                  st_pa.preempted && st_pa.steps_completed == 0u && pa_not_yielded && pa_clr == Q4_IMG_OK &&
+                  ab_rc == Q4_IMG_ERR_PREEMPTED && st_ab.preempted && st_ab.steps_completed == 1u &&
+                  ab_stayed_yielded && ab_res == Q4_IMG_OK && !q4_img_engine_is_yielded(eng),
+                  (mode == 0)
+                      ? "v2.1 (rpc) async request_preempt + pre-armed preempt + on_yielded abort exact"
+                      : "v2.1 (cpu-ref) async request_preempt + pre-armed preempt + on_yielded abort exact");
+
+            q4_img_engine_close(eng);
+        }
+
+        unlink(p_dit); unlink(p_te); unlink(p_vae);
+        unlink(p_base); unlink(p_yr); unlink(p_pre); unlink(p_nest);
+    }
+}
+
+static uint32_t test_crc32_chunk(const uint8_t *tag4, const uint8_t *data, size_t len) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < 4u; i++) {
+        c ^= (uint32_t)tag4[i];
+        for (int b = 0; b < 8; b++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    }
+    for (size_t i = 0u; i < len; i++) {
+        c ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void test_put_be32(FILE *fp, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
+    (void)fwrite(b, 1u, 4u, fp);
+}
+
+static void test_write_png_chunk(FILE *fp, const char tag[4], const uint8_t *data, size_t len) {
+    test_put_be32(fp, (uint32_t)len);
+    (void)fwrite(tag, 1u, 4u, fp);
+    if (len > 0u && data) (void)fwrite(data, 1u, len, fp);
+    test_put_be32(fp, test_crc32_chunk((const uint8_t *)tag, data, len));
+}
+
+static uint8_t test_paeth_pred(int a, int b, int c) {
+    const int p  = a + b - c;
+    const int pa = abs(p - a);
+    const int pb = abs(p - b);
+    const int pc = abs(p - c);
+    if (pa <= pb && pa <= pc) return (uint8_t)a;
+    if (pb <= pc)             return (uint8_t)b;
+    return (uint8_t)c;
+}
+
+/* Build a valid RFC 1950/1951 fixed-Huffman (btype=1) RGBA PNG exercising all 5 PNG filters 0..4 */
+static bool test_write_fixed_huff_5filter_rgba_png(const char *path,
+                                                   const uint8_t *rgba,
+                                                   uint32_t w,
+                                                   uint32_t h) {
+    const size_t stride = (size_t)w * 4u;
+    const size_t raw_sz = (size_t)h * (1u + stride);
+    uint8_t *raw = (uint8_t *)malloc(raw_sz);
+    uint8_t *zbuf = (uint8_t *)malloc(raw_sz * 2u + 64u);
+    if (!raw || !zbuf) {
+        free(raw); free(zbuf);
+        return false;
+    }
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint8_t ftype = (uint8_t)(y % 5u);
+        uint8_t *dst = raw + (size_t)y * (1u + stride);
+        const uint8_t *cur  = rgba + (size_t)y * stride;
+        const uint8_t *prev = (y > 0u) ? (rgba + (size_t)(y - 1u) * stride) : NULL;
+        dst[0] = ftype;
+        for (size_t i = 0u; i < stride; i++) {
+            const int a = (i >= 4u) ? (int)cur[i - 4u] : 0;
+            const int b = prev ? (int)prev[i] : 0;
+            const int c = (prev && i >= 4u) ? (int)prev[i - 4u] : 0;
+            uint8_t pred = 0u;
+            if      (ftype == 1u) pred = (uint8_t)a;
+            else if (ftype == 2u) pred = (uint8_t)b;
+            else if (ftype == 3u) pred = (uint8_t)((a + b) >> 1);
+            else if (ftype == 4u) pred = test_paeth_pred(a, b, c);
+            dst[1u + i] = (uint8_t)((cur[i] - pred) & 0xFFu);
+        }
+    }
+    /* Encode zlib header + fixed-Huffman (btype=1) DEFLATE stream + Adler32 */
+    size_t zpos = 0u;
+    zbuf[zpos++] = 0x78u;
+    zbuf[zpos++] = 0x01u;
+    uint32_t bitbuf = 0u;
+    int      nbits  = 0;
+    /* BFINAL=1 (1 bit), BTYPE=01 (2 bits LSB-first -> 0x03) */
+    bitbuf |= (1u << nbits); nbits += 1;
+    bitbuf |= (1u << nbits); nbits += 2;
+    for (size_t i = 0u; i < raw_sz; i++) {
+        const uint32_t v = raw[i];
+        const uint32_t code = (v <= 143u) ? (0x30u + v) : (0x190u + (v - 144u));
+        const int      clen = (v <= 143u) ? 8 : 9;
+        for (int b = clen - 1; b >= 0; b--) {
+            bitbuf |= (((code >> b) & 1u) << nbits);
+            nbits++;
+            while (nbits >= 8) {
+                zbuf[zpos++] = (uint8_t)(bitbuf & 0xFFu);
+                bitbuf >>= 8;
+                nbits -= 8;
+            }
+        }
+    }
+    /* EOB symbol 256: 7 zero bits */
+    nbits += 7;
+    while (nbits >= 8) {
+        zbuf[zpos++] = (uint8_t)(bitbuf & 0xFFu);
+        bitbuf >>= 8;
+        nbits -= 8;
+    }
+    if (nbits > 0) {
+        zbuf[zpos++] = (uint8_t)(bitbuf & 0xFFu);
+    }
+    /* Adler-32 over raw */
+    uint32_t s1 = 1u, s2 = 0u;
+    for (size_t i = 0u; i < raw_sz; i++) {
+        s1 = (s1 + raw[i]) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    const uint32_t adler = (s2 << 16) | s1;
+    zbuf[zpos++] = (uint8_t)(adler >> 24);
+    zbuf[zpos++] = (uint8_t)(adler >> 16);
+    zbuf[zpos++] = (uint8_t)(adler >> 8);
+    zbuf[zpos++] = (uint8_t)adler;
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        free(raw); free(zbuf);
+        return false;
+    }
+    static const uint8_t k_sig[8] = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+    (void)fwrite(k_sig, 1u, 8u, fp);
+    uint8_t ihdr[13] = {
+        (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+        (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h,
+        8u, 6u, 0u, 0u, 0u
+    };
+    test_write_png_chunk(fp, "IHDR", ihdr, sizeof(ihdr));
+    /* Split IDAT into 2 chunks to verify multi-IDAT reassembly too */
+    const size_t split = zpos / 2u;
+    test_write_png_chunk(fp, "IDAT", zbuf, split);
+    test_write_png_chunk(fp, "IDAT", zbuf + split, zpos - split);
+    test_write_png_chunk(fp, "IEND", NULL, 0u);
+    fclose(fp);
+    free(raw); free(zbuf);
+    return true;
+}
+
+static void test_v22_ming02_p0_p1_upgrades(void) {
+    printf("[test] 10. Ming-Image-0.2-Design P0-1..P0-5 & P1-1 WanVAE Encoder / Compressed PNG...\n");
+
+    /* 10a. [P0-1] MultiRouter mlp.image_gate vs mlp.gate (contiguous + interleaved + sum==2.5) */
+    {
+        const uint32_t dim = 64u, n_tok = 8u;
+        float *h_buf   = (float *)calloc((size_t)n_tok * dim, sizeof(float));
+        float *txt_w   = (float *)calloc(256u * dim, sizeof(float));
+        float *txt_b   = (float *)calloc(256u, sizeof(float));
+        float *img_w   = (float *)calloc(256u * dim, sizeof(float));
+        float *img_b   = (float *)calloc(256u, sizeof(float));
+        uint16_t eidx[8u * 8u];
+        float    ew[8u * 8u];
+        bool ok_mr = (h_buf && txt_w && txt_b && img_w && img_b);
+        if (ok_mr) {
+            for (uint32_t t = 0u; t < n_tok; t++) {
+                for (uint32_t d = 0u; d < dim; d++) h_buf[t * dim + d] = 0.5f + 0.01f * (float)((t + d) & 7u);
+            }
+            for (uint32_t e = 0u; e < 256u; e++) {
+                txt_b[e] = (e < 8u) ? (6.0f - 0.05f * (float)e) : -6.0f;
+                img_b[e] = (e >= 128u && e < 136u) ? (6.0f - 0.05f * (float)(e - 128u)) : -6.0f;
+                for (uint32_t d = 0u; d < dim; d++) {
+                    txt_w[e * dim + d] = (e < 8u) ? 0.1f : -0.1f;
+                    img_w[e * dim + d] = (e >= 128u && e < 136u) ? 0.1f : -0.1f;
+                }
+            }
+            /* Case 1: contiguous [text x 4, image x 4] (fast split GEMM path) */
+            const bool mask_contig[8] = { false, false, false, false, true, true, true, true };
+            q4_img_ming_route_tokens(h_buf, mask_contig, txt_w, txt_b, img_w, img_b,
+                                     n_tok, dim, eidx, ew);
+            for (uint32_t t = 0u; t < n_tok; t++) {
+                float wsum = 0.0f;
+                for (uint32_t k = 0u; k < 8u; k++) {
+                    const uint16_t id = eidx[t * 8u + k];
+                    wsum += ew[t * 8u + k];
+                    if (mask_contig[t]) {
+                        if (id < 128u || id >= 136u) ok_mr = false;
+                    } else {
+                        if (id >= 8u) ok_mr = false;
+                    }
+                }
+                if (fabsf(wsum - 2.5f) > 1e-4f) ok_mr = false;
+            }
+            /* Case 2: interleaved [img, txt, img, txt, txt, img, txt, img] */
+            const bool mask_inter[8] = { true, false, true, false, false, true, false, true };
+            q4_img_ming_route_tokens(h_buf, mask_inter, txt_w, txt_b, img_w, img_b,
+                                     n_tok, dim, eidx, ew);
+            for (uint32_t t = 0u; t < n_tok; t++) {
+                float wsum = 0.0f;
+                for (uint32_t k = 0u; k < 8u; k++) {
+                    const uint16_t id = eidx[t * 8u + k];
+                    wsum += ew[t * 8u + k];
+                    if (mask_inter[t]) {
+                        if (id < 128u || id >= 136u) ok_mr = false;
+                    } else {
+                        if (id >= 8u) ok_mr = false;
+                    }
+                }
+                if (fabsf(wsum - 2.5f) > 1e-4f) ok_mr = false;
+            }
+        }
+        free(h_buf); free(txt_w); free(txt_b); free(img_w); free(img_b);
+        CHECK(ok_mr, "[P0-1] MultiRouter routes text->mlp.gate & queries->mlp.image_gate (sum==2.5)");
+    }
+
+    /* 10b. [P0-2] BailingMM2 chat template + <image> 157158 + get_t_scale_rope_index + video_rope 3D mRoPE */
+    {
+        char fmt[512], fmt2[512];
+        static const char k_expected[] =
+            "<role>SYSTEM</role>"
+            "\xe4\xbd\xa0\xe6\x98\xaf\xe4\xb8\x80\xe4\xb8\xaa\xe5\x8f\x8b\xe5\xa5\xbd\xe7\x9a\x84"
+            "AI\xe5\x8a\xa9\xe6\x89\x8b\xe3\x80\x82"
+            "\n\ndetailed thinking off<|role_end|><role>HUMAN</role>draw a red apple<|role_end|><role>ASSISTANT</role>";
+        const int rc1 = q4_img_ming_format_chat_prompt("draw a red apple", fmt, sizeof(fmt));
+        const int rc2 = q4_img_ming_format_chat_prompt(fmt, fmt2, sizeof(fmt2));
+        const bool tmpl_ok = (rc1 == Q4_IMG_OK && rc2 == Q4_IMG_OK &&
+                              strcmp(fmt, k_expected) == 0 && strcmp(fmt, fmt2) == 0 &&
+                              Q4_IMG_MING_TOK_IMG_START == 157158 &&
+                              Q4_IMG_MING_TOK_ROLE_END == 156895 &&
+                              Q4_IMG_MING_TOK_ROLE_START == 157151 &&
+                              Q4_IMG_MING_TOK_ROLE_CLOSE == 157152);
+
+        /* get_t_scale_rope_index: n_prompt=10 + <image> + 256 queries -> 267 tokens */
+        float pos_thw[267u * 3u];
+        q4_img_ming_build_t_scale_pos_ids(10u, 256u, true, pos_thw);
+        bool pos_ok = true;
+        for (uint32_t i = 0u; i <= 10u; i++) {
+            if (pos_thw[i * 3u + 0u] != (float)i ||
+                pos_thw[i * 3u + 1u] != (float)i ||
+                pos_thw[i * 3u + 2u] != (float)i) pos_ok = false;
+        }
+        /* query k=0 (idx 11): (t=11, h=11, w=-116), k=127 (idx 138): (11,11,11), k=255 (idx 266): (11,11,139) */
+        if (pos_thw[11u * 3u + 0u] != 11.0f || pos_thw[11u * 3u + 1u] != 11.0f || pos_thw[11u * 3u + 2u] != -116.0f) pos_ok = false;
+        if (pos_thw[138u * 3u + 0u] != 11.0f || pos_thw[138u * 3u + 1u] != 11.0f || pos_thw[138u * 3u + 2u] != 11.0f) pos_ok = false;
+        if (pos_thw[266u * 3u + 0u] != 11.0f || pos_thw[266u * 3u + 1u] != 11.0f || pos_thw[266u * 3u + 2u] != 139.0f) pos_ok = false;
+
+        /* video_rope 3D mRoPE: (i) 1D text parity vs neox_partial; (ii) 3D query interleaved h/w/t + untouch 64..127 */
+        const uint32_t n_h = 2u, hd = 128u, rd = 64u;
+        const float theta = 600000.0f;
+        float x_1d_a[4u * 2u * 128u], x_1d_b[4u * 2u * 128u];
+        float pos_1d[4u * 3u];
+        for (uint32_t i = 0u; i < 4u * 2u * 128u; i++) {
+            x_1d_a[i] = sinf((float)i * 0.17f);
+            x_1d_b[i] = x_1d_a[i];
+        }
+        for (uint32_t t = 0u; t < 4u; t++) {
+            pos_1d[t * 3u + 0u] = (float)t;
+            pos_1d[t * 3u + 1u] = (float)t;
+            pos_1d[t * 3u + 2u] = (float)t;
+        }
+        q4_img_apply_ming_video_rope_partial(x_1d_a, pos_1d, 4u, n_h, hd, rd, theta);
+        q4_img_apply_rope_neox_partial(x_1d_b, 4u, n_h, hd, rd, theta);
+        float max_1d_err = 0.0f;
+        for (uint32_t i = 0u; i < 4u * 2u * 128u; i++) {
+            float d = fabsf(x_1d_a[i] - x_1d_b[i]);
+            if (d > max_1d_err) max_1d_err = d;
+        }
+
+        /* 3D distinct (t=11, h=23, w=-116) verification */
+        float x_3d[128u], x_3d_orig[128u];
+        for (uint32_t i = 0u; i < 128u; i++) {
+            x_3d[i] = cosf((float)i * 0.23f);
+            x_3d_orig[i] = x_3d[i];
+        }
+        const float pos_3d[3] = { 11.0f, 23.0f, -116.0f };
+        q4_img_apply_ming_video_rope_partial(x_3d, pos_3d, 1u, 1u, hd, rd, theta);
+        float max_3d_err = 0.0f;
+        for (uint32_t j = 0u; j < 32u; j++) {
+            const float inv_f = powf(theta, -((float)(2u * j) / (float)rd));
+            const float p_use = (j < 24u) ? ((j & 1u) ? pos_3d[2] : pos_3d[1]) : pos_3d[0];
+            const float ang = p_use * inv_f;
+            const float ca = cosf(ang), sa = sinf(ang);
+            const float exp0 = x_3d_orig[j] * ca - x_3d_orig[j + 32u] * sa;
+            const float exp1 = x_3d_orig[j + 32u] * ca + x_3d_orig[j] * sa;
+            float e0 = fabsf(x_3d[j] - exp0);
+            float e1 = fabsf(x_3d[j + 32u] - exp1);
+            if (e0 > max_3d_err) max_3d_err = e0;
+            if (e1 > max_3d_err) max_3d_err = e1;
+        }
+        for (uint32_t i = 64u; i < 128u; i++) {
+            float e = fabsf(x_3d[i] - x_3d_orig[i]);
+            if (e > max_3d_err) max_3d_err = e;
+        }
+        CHECK(tmpl_ok && pos_ok && max_1d_err < 1e-5f && max_3d_err < 1e-5f,
+              "[P0-2] BailingMM2 template + <image> 157158 + get_t_scale_rope_index + video_rope 3D mRoPE");
+    }
+
+    /* 10c. [P0-3] 2048-token Figma-JSON BPE without 512 truncation + punctuation grouping + added_tokens */
+    {
+        char p_tok[256];
+        snprintf(p_tok, sizeof(p_tok), "/tmp/q4img_v22_tok_%ld.json", (long)getpid());
+        FILE *fp = fopen(p_tok, "wb");
+        bool tok_ok = (fp != NULL);
+        if (fp) {
+            fputs("{\"added_tokens\":["
+                  "{\"id\":156895,\"content\":\"<|role_end|>\",\"special\":true},"
+                  "{\"id\":157151,\"content\":\"<role>\",\"special\":true},"
+                  "{\"id\":157152,\"content\":\"</role>\",\"special\":true},"
+                  "{\"id\":157158,\"content\":\"<image>\",\"special\":true}"
+                  "],\"model\":{\"vocab\":{", fp);
+            /* Printable ASCII 33..126 + GPT-2 space \u0120 */
+            for (int c = 33; c <= 126; c++) {
+                if (c == '"')       fprintf(fp, "\"\\\"\":%d,", c);
+                else if (c == '\\') fprintf(fp, "\"\\\\\":%d,", c);
+                else                fprintf(fp, "\"%c\":%d,", c, c);
+            }
+            /* Merged punctuation runs & words */
+            fputs("\"\\u0120\":200,"
+                  "\"{\\\"\":300,"
+                  "\"\\\":\":301,"
+                  "\"\\\",\":302,"
+                  "\"\\\"}\":303,"
+                  "\"\\u0120\\\"\":304,"
+                  "\"ti\":400,\"tit\":401,\"titl\":402,\"title\":403,"
+                  "\"bo\":410,\"box\":411,"
+                  "\"re\":420,\"red\":421"
+                  "},\"merges\":["
+                  "\"{ \\\"\",\"\\\" :\",\"\\\" ,\",\"\\\" }\",\"\\u0120 \\\"\","
+                  "\"t i\",\"ti t\",\"tit l\",\"titl e\","
+                  "\"b o\",\"bo x\",\"r e\",\"re d\""
+                  "]}}\n", fp);
+            fclose(fp);
+        }
+        int32_t ids_short[64];
+        uint32_t n_short = 0u;
+        const int rc_s = tok_ok
+            ? q4_img_ming_bpe_encode(p_tok, "<role>HUMAN</role>{\"title\": \"box\", \"red\": 1}<|role_end|>",
+                                     ids_short, 64u, &n_short)
+            : Q4_IMG_ERR_IO;
+        bool has_open_brq = false, has_q_col = false, has_sp_q = false, has_q_com = false;
+        bool has_title = false, has_box = false, has_red = false;
+        if (rc_s == Q4_IMG_OK) {
+            for (uint32_t i = 0u; i < n_short; i++) {
+                if (ids_short[i] == 300) has_open_brq = true;
+                if (ids_short[i] == 301) has_q_col    = true;
+                if (ids_short[i] == 304) has_sp_q     = true;
+                if (ids_short[i] == 302) has_q_com    = true;
+                if (ids_short[i] == 403) has_title    = true;
+                if (ids_short[i] == 411) has_box      = true;
+                if (ids_short[i] == 421) has_red      = true;
+            }
+        }
+        const bool short_ok = (rc_s == Q4_IMG_OK && n_short >= 12u &&
+                               ids_short[0] == 157151 && ids_short[n_short - 1u] == 156895 &&
+                               has_open_brq && has_q_col && has_sp_q && has_q_com &&
+                               has_title && has_box && has_red);
+
+        /* Long Figma-JSON prompt > 650 tokens -> verifies 512-token cap is lifted to 2048! */
+        char *long_json = (char *)malloc(8192u);
+        int32_t *ids_long = (int32_t *)malloc(Q4_IMG_MING_MAX_PROMPT_TOKENS * sizeof(int32_t));
+        uint32_t n_long = 0u;
+        bool long_ok = false;
+        if (long_json && ids_long && tok_ok) {
+            size_t pos = 0u;
+            pos += (size_t)snprintf(long_json + pos, 8192u - pos, "<role>HUMAN</role>[");
+            for (int k = 0; k < 65 && pos + 80u < 8192u; k++) {
+                pos += (size_t)snprintf(long_json + pos, 8192u - pos,
+                                        "%s{\"title\": \"box\", \"red\": %d}",
+                                        (k > 0) ? ", " : "", k);
+            }
+            pos += (size_t)snprintf(long_json + pos, 8192u - pos, "]<|role_end|>");
+            int rc_l = q4_img_ming_bpe_encode(p_tok, long_json, ids_long,
+                                              Q4_IMG_MING_MAX_PROMPT_TOKENS, &n_long);
+            long_ok = (rc_l == Q4_IMG_OK && n_long > 600u && n_long < Q4_IMG_MING_MAX_PROMPT_TOKENS &&
+                       ids_long[0] == 157151 && ids_long[n_long - 1u] == 156895);
+        }
+        free(long_json);
+        free(ids_long);
+        unlink(p_tok);
+        CHECK(short_ok && long_ok,
+              "[P0-3] 2048-tok Figma-JSON BPE (no 512 truncation) + punctuation runs + added_tokens guard");
+    }
+
+    /* 10d. [P0-4] & [P1-1a] 4-ch RGBA PNG write + fixed-Huffman 5-filter PNG read (+ optional zlib suite) */
+    {
+        char p_rgba[256], p_huff[256];
+        snprintf(p_rgba, sizeof(p_rgba), "/tmp/q4img_v22_rgba_%ld.png", (long)getpid());
+        snprintf(p_huff, sizeof(p_huff), "/tmp/q4img_v22_huff5_%ld.png", (long)getpid());
+        const uint32_t W = 32u, H = 24u;
+        uint8_t *src = (uint8_t *)malloc((size_t)W * H * 4u);
+        bool ok_png = (src != NULL);
+        if (ok_png) {
+            for (uint32_t y = 0u; y < H; y++) {
+                for (uint32_t x = 0u; x < W; x++) {
+                    const size_t i = ((size_t)y * W + x) * 4u;
+                    src[i + 0u] = (uint8_t)((x * 8u + y * 3u) & 0xFFu);
+                    src[i + 1u] = (uint8_t)((y * 10u + 17u) & 0xFFu);
+                    src[i + 2u] = (uint8_t)((x * 5u ^ y * 7u) & 0xFFu);
+                    src[i + 3u] = (x < 8u) ? 0u : ((x < 16u) ? 128u : 255u);
+                }
+            }
+            int wrc = q4_img_write_png_rgba(p_rgba, src, W, H, "Ming-Image-0.2-Design");
+            /* Verify PNG IHDR color_type == 6 & iTXt IPTC chunk present */
+            bool hdr_ok = false;
+            FILE *fp = fopen(p_rgba, "rb");
+            if (fp) {
+                fseek(fp, 0, SEEK_END);
+                long fsz = ftell(fp);
+                fseek(fp, 0, SEEK_SET);
+                uint8_t *rawf = (fsz > 32) ? (uint8_t *)malloc((size_t)fsz) : NULL;
+                if (rawf && fread(rawf, 1u, (size_t)fsz, fp) == (size_t)fsz) {
+                    const bool ct6 = (rawf[24] == 8u && rawf[25] == 6u);
+                    bool found_itxt = false;
+                    for (long k = 0; k + 4 <= fsz; k++) {
+                        if (memcmp(rawf + k, "iTXt", 4u) == 0) { found_itxt = true; break; }
+                    }
+                    hdr_ok = ct6 && found_itxt;
+                }
+                free(rawf);
+                fclose(fp);
+            }
+            uint8_t *got_rgba = NULL, *got_rgb = NULL;
+            uint32_t gw = 0u, gh = 0u, rw = 0u, rh = 0u;
+            bool has_alpha = false;
+            int rrc = q4_img_read_png_rgba(p_rgba, &got_rgba, &gw, &gh, &has_alpha);
+            int rrb = q4_img_read_png_rgb(p_rgba, &got_rgb, &rw, &rh);
+            bool rgb_exact = (rrb == Q4_IMG_OK && rw == W && rh == H && got_rgb != NULL);
+            if (rgb_exact) {
+                for (size_t p = 0u; p < (size_t)W * H; p++) {
+                    if (got_rgb[p * 3u + 0u] != src[p * 4u + 0u] ||
+                        got_rgb[p * 3u + 1u] != src[p * 4u + 1u] ||
+                        got_rgb[p * 3u + 2u] != src[p * 4u + 2u]) {
+                        rgb_exact = false;
+                        break;
+                    }
+                }
+            }
+            /* Fixed-Huffman (btype=1) multi-IDAT PNG with ALL 5 PNG filters 0..4 */
+            bool huff_ok = test_write_fixed_huff_5filter_rgba_png(p_huff, src, W, H);
+            uint8_t *got_h5 = NULL;
+            uint32_t hw = 0u, hh = 0u;
+            bool h_alpha = false;
+            if (huff_ok) {
+                int hrc = q4_img_read_png_rgba(p_huff, &got_h5, &hw, &hh, &h_alpha);
+                huff_ok = (hrc == Q4_IMG_OK && hw == W && hh == H && h_alpha && got_h5 &&
+                           memcmp(got_h5, src, (size_t)W * H * 4u) == 0);
+            }
+            ok_png = (wrc == Q4_IMG_OK && hdr_ok && rrc == Q4_IMG_OK &&
+                      gw == W && gh == H && has_alpha && got_rgba &&
+                      memcmp(got_rgba, src, (size_t)W * H * 4u) == 0 &&
+                      rgb_exact && huff_ok);
+            free(got_rgba); free(got_rgb); free(got_h5);
+        }
+        free(src);
+        unlink(p_rgba); unlink(p_huff);
+        CHECK(ok_png, "[P0-4/P1-1a] 4-ch RGBA PNG write (color_type=6 + iTXt) + fixed-Huffman 5-filter read");
+
+        /* Optional dynamic-Huffman (btype=2) zlib PNG suite across filters 0..4 & color types 0/2/4/6 */
+        const char *png_dir = getenv("Q4_IMG_TEST_PNG_DIR");
+        if (png_dir && png_dir[0] != '\0') {
+            static const char *const k_cases[] = {
+                "rgba_f0", "rgba_f1", "rgba_f2", "rgba_f3", "rgba_f4", "rgba_mixed",
+                "rgb_mixed", "gray_mixed", "graya_mixed"
+            };
+            bool z_all_ok = true;
+            for (size_t c = 0u; c < sizeof(k_cases) / sizeof(k_cases[0]); c++) {
+                char p_in[512], p_ref[512];
+                snprintf(p_in,  sizeof(p_in),  "%s/%s.png",  png_dir, k_cases[c]);
+                snprintf(p_ref, sizeof(p_ref), "%s/%s.rgba", png_dir, k_cases[c]);
+                uint8_t *got = NULL;
+                uint32_t dw = 0u, dh = 0u;
+                bool da = false;
+                int rc = q4_img_read_png_rgba(p_in, &got, &dw, &dh, &da);
+                FILE *rf = fopen(p_ref, "rb");
+                const size_t nbytes = (size_t)dw * dh * 4u;
+                uint8_t *ref = (rf && nbytes > 0u) ? (uint8_t *)malloc(nbytes) : NULL;
+                bool case_ok = (rc == Q4_IMG_OK && got && rf && ref &&
+                                fread(ref, 1u, nbytes, rf) == nbytes &&
+                                memcmp(got, ref, nbytes) == 0);
+                if (!case_ok) {
+                    fprintf(stderr, "  [PNG-ZLIB] mismatch on %s (rc=%d w=%u h=%u)\n", k_cases[c], rc, dw, dh);
+                    z_all_ok = false;
+                }
+                if (rf) fclose(rf);
+                free(ref); free(got);
+            }
+            CHECK(z_all_ok, "[P1-1a] Real zlib dynamic-Huffman (btype=2) PNG decode across filters 0..4 & CT 0/2/4/6");
+        }
+    }
+
+    /* 10e. [P0-5/#1481] Upstream Dynamic Exponential Flow-Matching Scheduler (default for Ming-0.2) */
+    {
+        q4_img_sched_cfg_t cfg_def;
+        q4_img_sched_state_t st_def;
+        q4_img_sched_cfg_for_arch(Q4_IMG_ARCH_MING_IMAGE_02, 12u, 1024u, 6.0f, 1.0f, &cfg_def);
+        q4_img_sched_cfg_t cfg_lin = cfg_def;
+        cfg_lin.shift_mode = Q4_IMG_SHIFT_LINEAR;
+        q4_img_sched_state_t st_lin;
+        const bool def_ok = (q4_img_sched_init(&st_def, &cfg_def) == Q4_IMG_OK &&
+                             cfg_def.shift_mode == Q4_IMG_SHIFT_MING_DYNAMIC &&
+                             st_def.active_steps == 11u &&
+                             fabsf(st_def.mu - 0.63f) < 1e-4f &&
+                             q4_img_sched_init(&st_lin, &cfg_lin) == Q4_IMG_OK &&
+                             st_lin.active_steps == 12u);
+
+        /* Q4_IMG_SHIFT_MING_DYNAMIC @ 512x512 (seq=1024), 1024x1024 (seq=4096), 1024x576 (seq=2304) */
+        q4_img_sched_cfg_t cfg512 = cfg_def;
+        cfg512.shift_mode  = Q4_IMG_SHIFT_MING_DYNAMIC;
+        cfg512.img_seq_len = 1024u;
+        q4_img_sched_state_t st512;
+        const bool ok512 = (q4_img_sched_init(&st512, &cfg512) == Q4_IMG_OK &&
+                            fabsf(st512.mu - 0.63f) < 1e-4f &&
+                            st512.active_steps == 11u &&
+                            fabsf(st512.sigmas[0] - 1.0f) < 1e-6f &&
+                            fabsf(st512.sigmas[1] - 0.949434f) < 1e-3f &&
+                            fabsf(st512.sigmas[10] - 0.158080f) < 1e-3f &&
+                            st512.sigmas[11] == 0.0f && st512.sigmas[12] == 0.0f);
+
+        q4_img_sched_cfg_t cfg1024 = cfg_def;
+        cfg1024.shift_mode  = Q4_IMG_SHIFT_MING_DYNAMIC;
+        cfg1024.img_seq_len = 4096u;
+        q4_img_sched_state_t st1024;
+        const bool ok1024 = (q4_img_sched_init(&st1024, &cfg1024) == Q4_IMG_OK &&
+                             fabsf(st1024.mu - 1.35f) < 1e-4f &&
+                             st1024.active_steps == 11u &&
+                             fabsf(st1024.sigmas[1] - 0.974731f) < 1e-3f &&
+                             fabsf(st1024.sigmas[10] - 0.278365f) < 1e-3f &&
+                             st1024.sigmas[11] == 0.0f && st1024.sigmas[12] == 0.0f);
+
+        q4_img_sched_cfg_t cfg_wide = cfg_def;
+        cfg_wide.shift_mode  = Q4_IMG_SHIFT_MING_DYNAMIC;
+        cfg_wide.img_seq_len = 2304u;
+        q4_img_sched_state_t st_wide;
+        const bool ok_wide = (q4_img_sched_init(&st_wide, &cfg_wide) == Q4_IMG_OK &&
+                              fabsf(st_wide.mu - 0.846667f) < 1e-3f &&
+                              st_wide.active_steps == 11u);
+
+        /* Q4_IMG_SHIFT_MING_DYN_FULL: 12 active non-degenerate steps */
+        q4_img_sched_cfg_t cfg_f512 = cfg512;
+        cfg_f512.shift_mode = Q4_IMG_SHIFT_MING_DYN_FULL;
+        q4_img_sched_state_t st_f512;
+        q4_img_sched_cfg_t cfg_f1024 = cfg1024;
+        cfg_f1024.shift_mode = Q4_IMG_SHIFT_MING_DYN_FULL;
+        q4_img_sched_state_t st_f1024;
+        const bool ok_full = (q4_img_sched_init(&st_f512, &cfg_f512) == Q4_IMG_OK &&
+                              st_f512.active_steps == 12u &&
+                              fabsf(st_f512.sigmas[11] - 0.145804f) < 1e-3f &&
+                              st_f512.sigmas[12] == 0.0f &&
+                              q4_img_sched_init(&st_f1024, &cfg_f1024) == Q4_IMG_OK &&
+                              st_f1024.active_steps == 12u &&
+                              fabsf(st_f1024.sigmas[11] - 0.259629f) < 1e-3f &&
+                              st_f1024.sigmas[12] == 0.0f);
+
+        CHECK(def_ok && ok512 && ok1024 && ok_wide && ok_full,
+              "[P0-5] Dynamic exponential scheduler (mu=0.63/1.35/0.847, active_steps=11 vs full=12)");
+    }
+
+    /* 10f. [P1-1b/c] WanVAE Encoder guards/fallback + F=2 ref-latent guards + optional real WanVAE round-trip */
+    {
+        uint8_t rgba64[64u * 64u * 4u];
+        for (uint32_t i = 0u; i < 64u * 64u; i++) {
+            rgba64[i * 4u + 0u] = (uint8_t)((i * 3u) & 0xFFu);
+            rgba64[i * 4u + 1u] = (uint8_t)((i * 5u + 40u) & 0xFFu);
+            rgba64[i * 4u + 2u] = (uint8_t)((i * 7u + 90u) & 0xFFu);
+            rgba64[i * 4u + 3u] = (i & 1u) ? 255u : 64u;
+        }
+        float lat_fb[16u * 8u * 8u];
+        int fb_rc = q4_img_vae_encode_rgba_u8(NULL, NULL, rgba64, 64u, 64u, 8u, 8u, lat_fb, NULL);
+        bool fb_finite = (fb_rc == Q4_IMG_OK);
+        float fb_abs_sum = 0.0f;
+        for (uint32_t i = 0u; i < 16u * 8u * 8u; i++) {
+            if (!isfinite(lat_fb[i])) fb_finite = false;
+            fb_abs_sum += fabsf(lat_fb[i]);
+        }
+        uint32_t hl = 99u, wl = 99u;
+        const bool guards_ok = (!q4_img_wan_vae_file_has_encoder(NULL) &&
+                                q4_img_wan_vae_encode_rgba_f32_ex(NULL, NULL, lat_fb, 64u, 64u, true, lat_fb, NULL) == Q4_IMG_ERR_ARG &&
+                                q4_img_ming_dit_set_ref_latent(NULL, lat_fb, 8u, 8u) == Q4_IMG_ERR_ARG &&
+                                !q4_img_ming_dit_has_ref_latent(NULL, &hl, &wl) &&
+                                fb_finite && fb_abs_sum > 1.0f);
+        CHECK(guards_ok, "[P1-1b/c] WanVAE encoder fallback/guards & Ming S3-DiT F=2 ref-latent NULL guards");
+
+        const char *vae_path = getenv("Q4_IMG_TEST_WAN_VAE");
+        if (vae_path && vae_path[0] != '\0') {
+            q4_img_file_t *vf = NULL;
+            char errb[256] = {0};
+            int orc = q4_img_file_open(vae_path, false, false, &vf, errb, sizeof(errb));
+            bool live_ok = (orc == Q4_IMG_OK && vf != NULL && q4_img_wan_vae_file_has_encoder(vf));
+            if (live_ok) {
+                const uint32_t W = 64u, H = 64u, SP = W * H;
+                float *in_rgba  = (float *)malloc(4u * SP * sizeof(float));
+                float *lat_chw  = (float *)malloc(16u * 8u * 8u * sizeof(float));
+                float *out_rgba = (float *)malloc(4u * SP * sizeof(float));
+                if (in_rgba && lat_chw && out_rgba) {
+                    for (uint32_t y = 0u; y < H; y++) {
+                        for (uint32_t x = 0u; x < W; x++) {
+                            const float fx = ((float)x / (float)(W - 1u)) * 2.0f - 1.0f;
+                            const float fy = ((float)y / (float)(H - 1u)) * 2.0f - 1.0f;
+                            const size_t p = (size_t)y * W + x;
+                            in_rgba[0u * SP + p] = 0.7f * fx;
+                            in_rgba[1u * SP + p] = 0.7f * fy;
+                            in_rgba[2u * SP + p] = 0.5f * cosf(fx * 2.0f) * cosf(fy * 2.0f);
+                            in_rgba[3u * SP + p] = 1.0f; /* opaque */
+                        }
+                    }
+                    q4_img_vae_timing_t et, dt;
+                    int erc = q4_img_wan_vae_encode_rgba_f32_ex(vf, NULL, in_rgba, H, W, true, lat_chw, &et);
+                    int drc = (erc == Q4_IMG_OK)
+                            ? q4_img_wan_vae_decode_rgba_f32_ex(vf, NULL, lat_chw, H / 8u, W / 8u, true, true, out_rgba, &dt)
+                            : erc;
+                    bool all_fin = (erc == Q4_IMG_OK && drc == Q4_IMG_OK);
+                    double dot_rgb = 0.0, na_rgb = 0.0, nb_rgb = 0.0, mse_opq = 0.0;
+                    for (size_t i = 0u; i < 16u * 8u * 8u && all_fin; i++) {
+                        if (!isfinite(lat_chw[i])) all_fin = false;
+                    }
+                    for (uint32_t c = 0u; c < 4u && all_fin; c++) {
+                        for (size_t p = 0u; p < SP; p++) {
+                            const float a = in_rgba[c * SP + p];
+                            const float b = out_rgba[c * SP + p];
+                            if (!isfinite(b)) { all_fin = false; break; }
+                            const double diff = (double)(a - b) * 0.5;
+                            mse_opq += diff * diff;
+                            if (c < 3u) {
+                                dot_rgb += (double)a * (double)b;
+                                na_rgb  += (double)a * (double)a;
+                                nb_rgb  += (double)b * (double)b;
+                            }
+                        }
+                    }
+                    mse_opq /= (double)(4u * SP);
+                    const double opq_cos  = (na_rgb > 0.0 && nb_rgb > 0.0) ? (dot_rgb / sqrt(na_rgb * nb_rgb)) : 0.0;
+                    const double opq_psnr = (mse_opq > 1e-12) ? (10.0 * log10(1.0 / mse_opq)) : 99.0;
+
+                    /* Also test transparent RGBA cutout (opaque colorful disk on transparent alpha=-1 bg) */
+                    for (uint32_t y = 0u; y < H; y++) {
+                        for (uint32_t x = 0u; x < W; x++) {
+                            const float fx = ((float)x / (float)(W - 1u)) * 2.0f - 1.0f;
+                            const float fy = ((float)y / (float)(H - 1u)) * 2.0f - 1.0f;
+                            const float r2 = fx * fx + fy * fy;
+                            const size_t p = (size_t)y * W + x;
+                            const bool inside = (r2 < 0.45f);
+                            in_rgba[0u * SP + p] = inside ? (0.7f * fx) : -1.0f;
+                            in_rgba[1u * SP + p] = inside ? (0.7f * fy) : -1.0f;
+                            in_rgba[2u * SP + p] = inside ? (0.5f * cosf(fx * 2.0f) * cosf(fy * 2.0f)) : -1.0f;
+                            in_rgba[3u * SP + p] = inside ? 1.0f : -1.0f;
+                        }
+                    }
+                    int erc2 = q4_img_wan_vae_encode_rgba_f32_ex(vf, NULL, in_rgba, H, W, true, lat_chw, NULL);
+                    int drc2 = (erc2 == Q4_IMG_OK)
+                             ? q4_img_wan_vae_decode_rgba_f32_ex(vf, NULL, lat_chw, H / 8u, W / 8u, true, true, out_rgba, NULL)
+                             : erc2;
+                    if (erc2 != Q4_IMG_OK || drc2 != Q4_IMG_OK) all_fin = false;
+                    double dot_a = 0.0, na_a = 0.0, nb_a = 0.0, dot_in = 0.0, na_in = 0.0, nb_in = 0.0;
+                    for (size_t p = 0u; p < SP && all_fin; p++) {
+                        const float ia = in_rgba[3u * SP + p];
+                        const float oa = out_rgba[3u * SP + p];
+                        if (!isfinite(oa)) { all_fin = false; break; }
+                        dot_a += (double)ia * (double)oa;
+                        na_a  += (double)ia * (double)ia;
+                        nb_a  += (double)oa * (double)oa;
+                        if (ia > 0.0f) {
+                            for (uint32_t c = 0u; c < 3u; c++) {
+                                const float a = in_rgba[c * SP + p];
+                                const float b = out_rgba[c * SP + p];
+                                dot_in += (double)a * (double)b;
+                                na_in  += (double)a * (double)a;
+                                nb_in  += (double)b * (double)b;
+                            }
+                        }
+                    }
+                    const double a_cos   = (na_a > 0.0 && nb_a > 0.0) ? (dot_a / sqrt(na_a * nb_a)) : 0.0;
+                    const double fg_cos  = (na_in > 0.0 && nb_in > 0.0) ? (dot_in / sqrt(na_in * nb_in)) : 0.0;
+                    printf("  [WAN-VAE-LIVE] 64x64 opaque: rgb_cos=%.4f psnr=%.2f dB | cutout: fg_rgb_cos=%.4f alpha_cos=%.4f "
+                           "(enc=%.1f ms, dec=%.1f ms)\n",
+                           opq_cos, opq_psnr, fg_cos, a_cos,
+                           et.im2col_ms + et.gemm_ms + et.other_ms,
+                           dt.im2col_ms + dt.gemm_ms + dt.other_ms);
+                    live_ok = (all_fin && opq_cos > 0.95 && opq_psnr > 24.0 && fg_cos > 0.90 && a_cos > 0.95);
+                } else {
+                    live_ok = false;
+                }
+                free(in_rgba); free(lat_chw); free(out_rgba);
+            }
+            if (vf) q4_img_file_close(vf);
+            CHECK(live_ok, "[P1-1b] Real 86-tensor qwen_wan_vae_bf16.q4img 64x64 RGBA encode->decode round-trip");
+        }
+    }
+}
+
+/* =========================================================================
+ * 11. v3.1 IMG-01: Ming-Image-0.2-Design Stage-1 Qwen2_5_VisionTransformer +
+ *     linear_proj & Ming-Image-0.2-Design-Layer (g_cnt + cap/x_pad_token)
+ * ========================================================================= */
+
+static uint16_t test_f32_to_bf16(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+typedef struct syn_tensor_spec {
+    uint32_t role_id;
+    int16_t  block_id;
+    uint16_t qtype;
+    uint8_t  layout_mode;
+    uint32_t dims[4];
+    size_t   byte_size;
+    uint64_t forced_offset; /* 0 => allocate sequentially; >0 => alias existing offset */
+    float    fill_scale;
+    uint32_t fill_seed;
+} syn_tensor_spec_t;
+
+static int write_synthetic_ming_te_pack(const char *path,
+                                        bool with_vision,
+                                        uint32_t depth,
+                                        uint32_t dv,
+                                        uint32_t dmlp,
+                                        uint32_t dout,
+                                        uint32_t lp_hid,
+                                        uint32_t dllm,
+                                        uint32_t patch_sz) {
+    const uint32_t max_t = 128u;
+    syn_tensor_spec_t *specs = (syn_tensor_spec_t *)calloc(max_t, sizeof(*specs));
+    if (!specs) return -1;
+    uint32_t nt = 0u;
+
+    /* 1. Absent-or-present linear_proj under role=76 (Q4_IMG_ROLE_TE_CONNECTOR), blk=-1 */
+    specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_CONNECTOR, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                       { lp_hid, 0u, 0u, 0u }, (size_t)lp_hid * 2u, 0ULL, 0.02f, 101u };
+    specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_CONNECTOR, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                       { lp_hid, dout, 0u, 0u }, (size_t)lp_hid * dout * 2u, 0ULL, 0.08f, 102u };
+    specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_CONNECTOR, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                       { dllm, 0u, 0u, 0u }, (size_t)dllm * 2u, 0ULL, 0.01f, 103u };
+    specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_CONNECTOR, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                       { dllm, lp_hid, 0u, 0u }, (size_t)dllm * lp_hid * 2u, 0ULL, 0.08f, 104u };
+
+    if (with_vision) {
+        /* 2. Vision globals (role=77, blk=-1) in canonical alphabetical order */
+        const uint32_t m_in = 4u * dv;
+        specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                           { dv, 0u, 0u, 0u }, (size_t)dv * 2u, 0ULL, 1.0f, 201u }; /* merger.ln_q */
+        specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                           { m_in, 0u, 0u, 0u }, (size_t)m_in * 2u, 0ULL, 0.02f, 202u }; /* merger.mlp.0.b */
+        specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                           { m_in, m_in, 0u, 0u }, (size_t)m_in * m_in * 2u, 0ULL, 0.06f, 203u }; /* merger.mlp.0.w */
+        specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                           { dout, 0u, 0u, 0u }, (size_t)dout * 2u, 0ULL, 0.02f, 204u }; /* merger.mlp.2.b */
+        specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                           { dout, m_in, 0u, 0u }, (size_t)dout * m_in * 2u, 0ULL, 0.07f, 205u }; /* merger.mlp.2.w */
+        /* 4D flattened Conv3D patch_embed.proj.weight [dv, 6, P, P] */
+        specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, -1, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                           { dv, 6u, patch_sz, patch_sz },
+                                           (size_t)dv * 6u * patch_sz * patch_sz * 2u, 0ULL, 0.09f, 206u };
+
+        /* 3. depth x Qwen2_5_VLVisionBlock (role=77, blk=0..depth-1, canonical 12-tensor order) */
+        for (uint32_t b = 0u; b < depth; b++) {
+            const uint32_t sd = 300u + b * 20u;
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dv, 0u, 0u, 0u }, (size_t)dv * 2u, 0ULL, 0.01f, sd + 1u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dv, dv, 0u, 0u }, (size_t)dv * dv * 2u, 0ULL, 0.08f, sd + 2u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { 3u * dv, 0u, 0u, 0u }, (size_t)3u * dv * 2u, 0ULL, 0.01f, sd + 3u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { 3u * dv, dv, 0u, 0u }, (size_t)3u * dv * dv * 2u, 0ULL, 0.08f, sd + 4u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dv, 0u, 0u, 0u }, (size_t)dv * 2u, 0ULL, 0.01f, sd + 5u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dv, dmlp, 0u, 0u }, (size_t)dv * dmlp * 2u, 0ULL, 0.07f, sd + 6u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dmlp, 0u, 0u, 0u }, (size_t)dmlp * 2u, 0ULL, 0.01f, sd + 7u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dmlp, dv, 0u, 0u }, (size_t)dmlp * dv * 2u, 0ULL, 0.07f, sd + 8u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dmlp, 0u, 0u, 0u }, (size_t)dmlp * 2u, 0ULL, 0.01f, sd + 9u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dmlp, dv, 0u, 0u }, (size_t)dmlp * dv * 2u, 0ULL, 0.07f, sd + 10u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dv, 0u, 0u, 0u }, (size_t)dv * 2u, 0ULL, 1.0f, sd + 11u };
+            specs[nt++] = (syn_tensor_spec_t){ Q4_IMG_ROLE_TE_VISION, (int16_t)b, Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR,
+                                               { dv, 0u, 0u, 0u }, (size_t)dv * 2u, 0ULL, 1.0f, sd + 12u };
+        }
+    }
+
+    const uint64_t tbl_off  = 4096ULL;
+    const uint64_t tbl_sz   = (uint64_t)nt * (uint64_t)sizeof(q4_img_tensor_desc_t);
+    const uint64_t data_off = (tbl_off + tbl_sz + 4095ULL) & ~4095ULL;
+    uint64_t cur_off = data_off;
+    for (uint32_t i = 0u; i < nt; i++) {
+        specs[i].forced_offset = cur_off;
+        cur_off = (cur_off + (uint64_t)specs[i].byte_size + 4095ULL) & ~4095ULL;
+    }
+    const uint64_t total_bytes = (cur_off + 4095ULL) & ~4095ULL;
+    uint8_t *img = (uint8_t *)calloc(1u, (size_t)total_bytes);
+    if (!img) { free(specs); return -1; }
+
+    q4_img_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic            = Q4_MAGIC_IMG;
+    hdr.version          = Q4_IMG_FMT_VERSION;
+    hdr.header_bytes     = (uint32_t)sizeof(q4_img_header_t);
+    hdr.arch_id          = Q4_IMG_ARCH_MING_BAILING_TE;
+    hdr.component_kind   = Q4_IMG_COMP_TE;
+    hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK;
+    hdr.hidden_size      = dllm;
+    hdr.tensor_table_off = tbl_off;
+    hdr.tensor_count     = nt;
+    hdr.data_off         = data_off;
+    hdr.total_file_bytes = total_bytes;
+    snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "MIT");
+    snprintf(hdr.quant_profile, sizeof(hdr.quant_profile), "unit-test-ming-vision");
+
+    q4_img_tensor_desc_t *descs = (q4_img_tensor_desc_t *)(img + tbl_off);
+    for (uint32_t i = 0u; i < nt; i++) {
+        descs[i].role_id     = specs[i].role_id;
+        descs[i].block_id    = specs[i].block_id;
+        descs[i].qtype       = specs[i].qtype;
+        descs[i].layout_mode = specs[i].layout_mode;
+        memcpy(descs[i].dims, specs[i].dims, sizeof(descs[i].dims));
+        descs[i].file_offset = specs[i].forced_offset;
+        descs[i].byte_size   = (uint64_t)specs[i].byte_size;
+        uint16_t *dst = (uint16_t *)(img + specs[i].forced_offset);
+        const size_t nel = specs[i].byte_size / 2u;
+        const bool is_norm = (specs[i].fill_scale > 0.5f);
+        uint64_t rng_st = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)specs[i].fill_seed * 0xBF58476D1CE4E5B9ULL);
+        const float eff_sc = is_norm ? 0.02f : (specs[i].fill_scale * 3.0f);
+        for (size_t j = 0u; j < nel; j++) {
+            uint64_t z = (rng_st += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+            z ^= (z >> 31u);
+            const float u = ((float)(z >> 40u) * (1.0f / 8388608.0f)) - 1.0f; /* [-1, 1] */
+            const float v = is_norm ? (1.0f + eff_sc * u) : (eff_sc * u);
+            dst[j] = test_f32_to_bf16(v);
+        }
+    }
+
+    q4_img_sha256_buf(img + tbl_off, (size_t)(total_bytes - tbl_off), hdr.payload_sha256);
+    memcpy(img, &hdr, sizeof(hdr));
+    FILE *fp = fopen(path, "wb");
+    int rc = -1;
+    if (fp) {
+        if (fwrite(img, 1u, (size_t)total_bytes, fp) == (size_t)total_bytes) rc = 0;
+        fclose(fp);
+    }
+    free(img);
+    free(specs);
+    return rc;
+}
+
+/* Build a valid 34-block Ming-Image-0.2-Design (13 globals) or Design-Layer (15 globals with
+ * cap_pad_token [1,3840] & x_pad_token [3840]) synthetic .q4img file sharing one compact W4_G64
+ * block slab so full create + prepare_caption + step_vpred_layers runs cleanly under ASan/UBSan! */
+static int write_synthetic_ming_dit_pack(const char *path,
+                                         bool with_pad_tokens,
+                                         float cap_pad_val,
+                                         float x_pad_val) {
+    const uint32_t H = 3840u, MLP = 10240u, HD = 128u, TD = 256u, TH = 1024u, CD = 2560u, PD = 64u;
+    const uint32_t n_globals = with_pad_tokens ? 15u : 13u;
+    const uint32_t n_tensors = n_globals + 2u * 11u + 32u * 13u; /* 451 or 453 */
+
+    const uint64_t tbl_off  = 4096ULL;
+    const uint64_t tbl_sz   = (uint64_t)n_tensors * (uint64_t)sizeof(q4_img_tensor_desc_t);
+    const uint64_t data_off = (tbl_off + tbl_sz + 4095ULL) & ~4095ULL;
+
+    /* Helper lambda via macro: exact W4_G64 packed byte size = 17 * K * (N / 32) */
+    const size_t sz_adaln_w = (size_t)(4u * H) * TD * 2u; /* BF16 */
+    const size_t sz_qkv_w4  = (size_t)17u * H   * ((3u * H) / 32u);
+    const size_t sz_out_w4  = (size_t)17u * H   * (H / 32u);
+    const size_t sz_w1_w4   = (size_t)17u * H   * (MLP / 32u);
+    const size_t sz_w2_w4   = (size_t)17u * MLP * (H / 32u);
+    size_t max_w4 = sz_qkv_w4;
+    if (sz_w1_w4 > max_w4) max_w4 = sz_w1_w4;
+    if (sz_w2_w4 > max_w4) max_w4 = sz_w2_w4;
+
+    /* Layout global BF16 payloads sequentially starting at data_off */
+    q4_img_tensor_desc_t *descs = (q4_img_tensor_desc_t *)calloc(n_tensors, sizeof(*descs));
+    if (!descs) return -1;
+
+    uint64_t cur = data_off;
+    uint32_t gi  = 0u;
+#define ADD_G(role, d0, d1) do {                                         \
+    const size_t _nel = ((d1) > 0u) ? ((size_t)(d0) * (size_t)(d1)) : (size_t)(d0); \
+    descs[gi].role_id     = (uint32_t)(role);                            \
+    descs[gi].block_id    = -1;                                          \
+    descs[gi].qtype       = Q4_QT_BF16;                                  \
+    descs[gi].layout_mode = Q4_LAYOUT_ROW_MAJOR;                         \
+    descs[gi].dims[0]     = (d0);                                        \
+    descs[gi].dims[1]     = (d1);                                        \
+    descs[gi].file_offset = cur;                                         \
+    descs[gi].byte_size   = (uint64_t)(_nel * 2u);                       \
+    cur = (cur + descs[gi].byte_size + 4095ULL) & ~4095ULL;              \
+    gi++;                                                                \
+} while (0)
+
+    /* Canonical role=0 alphabetical order (13 standard, or 15 with cap_pad_token + x_pad_token) */
+    ADD_G(Q4_IMG_ROLE_UNKNOWN, H,  0u); /* final_adaln_b */
+    ADD_G(Q4_IMG_ROLE_UNKNOWN, PD, 0u); /* final_lin_b */
+    ADD_G(Q4_IMG_ROLE_UNKNOWN, H,  0u); /* x_emb_b */
+    ADD_G(Q4_IMG_ROLE_UNKNOWN, H,  0u); /* cap_lin_b */
+    const uint32_t cap_pad_gi = with_pad_tokens ? gi : UINT32_MAX;
+    if (with_pad_tokens) {
+        ADD_G(Q4_IMG_ROLE_UNKNOWN, 1u, H); /* cap_pad_token stored as [1, 3840] */
+    }
+    ADD_G(Q4_IMG_ROLE_UNKNOWN, TH, 0u); /* t_mlp0_b */
+    ADD_G(Q4_IMG_ROLE_UNKNOWN, TD, 0u); /* t_mlp2_b */
+    const uint32_t x_pad_gi = with_pad_tokens ? gi : UINT32_MAX;
+    if (with_pad_tokens) {
+        ADD_G(Q4_IMG_ROLE_UNKNOWN, H,  0u); /* x_pad_token stored as [3840] */
+    }
+    /* Canonical role>0 weighted globals */
+    ADD_G(Q4_IMG_ROLE_IMG_IN,       H,  PD); /* x_emb_w */
+    ADD_G(Q4_IMG_ROLE_TXT_IN,       CD, 0u); /* cap_norm_w */
+    ADD_G(Q4_IMG_ROLE_TXT_IN,       H,  CD); /* cap_lin_w */
+    ADD_G(Q4_IMG_ROLE_TIME_IN_0,    TH, TD); /* t_mlp0_w */
+    ADD_G(Q4_IMG_ROLE_TIME_IN_1,    TD, TH); /* t_mlp2_w */
+    ADD_G(Q4_IMG_ROLE_FINAL_ADALN,  H,  TD); /* final_adaln_w */
+    ADD_G(Q4_IMG_ROLE_FINAL_LINEAR, PD, H);  /* final_lin_w */
+#undef ADD_G
+
+    /* Shared 4096B-aligned block slab for all 34 blocks (2 ctx_ref + 2 noise_ref + 30 main layers) */
+    const uint64_t blk_base  = (cur + 4095ULL) & ~4095ULL;
+    const uint64_t off_n1    = blk_base;
+    const uint64_t off_nh    = (off_n1 + (uint64_t)H * 2u + 4095ULL) & ~4095ULL;
+    const uint64_t off_adb   = (off_nh + (uint64_t)HD * 2u + 4095ULL) & ~4095ULL;
+    const uint64_t off_adw   = (off_adb + (uint64_t)(4u * H) * 2u + 4095ULL) & ~4095ULL;
+    const uint64_t off_w4    = (off_adw + (uint64_t)sz_adaln_w + 4095ULL) & ~4095ULL;
+    const uint64_t total_sz  = (off_w4 + (uint64_t)max_w4 + 4095ULL) & ~4095ULL;
+
+    int16_t blk_ids[34];
+    bool    blk_ada[34];
+    uint32_t nb = 0u;
+    for (uint32_t i = 0u; i < 30u; i++) { blk_ids[nb] = (int16_t)i;          blk_ada[nb++] = true;  }
+    for (uint32_t i = 0u; i < 2u;  i++) { blk_ids[nb] = (int16_t)(1000 + i); blk_ada[nb++] = false; }
+    for (uint32_t i = 0u; i < 2u;  i++) { blk_ids[nb] = (int16_t)(2000 + i); blk_ada[nb++] = true;  }
+
+    for (uint32_t bi = 0u; bi < nb; bi++) {
+        const int16_t bid = blk_ids[bi];
+        const bool    ada = blk_ada[bi];
+        /* [0..3] attn_norm1/2, ffn_norm1/2 */
+        for (uint32_t k = 0u; k < 4u; k++) {
+            descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_UNKNOWN, .block_id = bid,
+                .qtype = Q4_QT_BF16, .layout_mode = Q4_LAYOUT_ROW_MAJOR, .dims = { H, 0u, 0u, 0u },
+                .file_offset = off_n1, .byte_size = (uint64_t)H * 2u };
+        }
+        /* [4..5] norm_q, norm_k */
+        for (uint32_t k = 0u; k < 2u; k++) {
+            descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_UNKNOWN, .block_id = bid,
+                .qtype = Q4_QT_BF16, .layout_mode = Q4_LAYOUT_ROW_MAJOR, .dims = { HD, 0u, 0u, 0u },
+                .file_offset = off_nh, .byte_size = (uint64_t)HD * 2u };
+        }
+        if (ada) {
+            descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_UNKNOWN, .block_id = bid,
+                .qtype = Q4_QT_BF16, .layout_mode = Q4_LAYOUT_ROW_MAJOR, .dims = { 4u * H, 0u, 0u, 0u },
+                .file_offset = off_adb, .byte_size = (uint64_t)(4u * H) * 2u };
+            descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_SGL_ADALN, .block_id = bid,
+                .qtype = Q4_QT_BF16, .layout_mode = Q4_LAYOUT_ROW_MAJOR, .dims = { 4u * H, TD, 0u, 0u },
+                .file_offset = off_adw, .byte_size = (uint64_t)sz_adaln_w };
+        }
+        /* tail 5: qkv, to_out, w1, w3, w2 (W4_G64) */
+        descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_SGL_LINEAR1, .block_id = bid,
+            .qtype = Q4_QT_HVX_W4_G64, .layout_mode = Q4_LAYOUT_HVX_TILE32, .dims = { 3u * H, H, 0u, 0u },
+            .file_offset = off_w4, .byte_size = (uint64_t)sz_qkv_w4 };
+        descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_SGL_LINEAR2, .block_id = bid,
+            .qtype = Q4_QT_HVX_W4_G64, .layout_mode = Q4_LAYOUT_HVX_TILE32, .dims = { H, H, 0u, 0u },
+            .file_offset = off_w4, .byte_size = (uint64_t)sz_out_w4 };
+        descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_SGL_LINEAR1, .block_id = bid,
+            .qtype = Q4_QT_HVX_W4_G64, .layout_mode = Q4_LAYOUT_HVX_TILE32, .dims = { MLP, H, 0u, 0u },
+            .file_offset = off_w4, .byte_size = (uint64_t)sz_w1_w4 };
+        descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_SGL_LINEAR1, .block_id = bid,
+            .qtype = Q4_QT_HVX_W4_G64, .layout_mode = Q4_LAYOUT_HVX_TILE32, .dims = { MLP, H, 0u, 0u },
+            .file_offset = off_w4, .byte_size = (uint64_t)sz_w1_w4 };
+        descs[gi++] = (q4_img_tensor_desc_t){ .role_id = Q4_IMG_ROLE_SGL_LINEAR2, .block_id = bid,
+            .qtype = Q4_QT_HVX_W4_G64, .layout_mode = Q4_LAYOUT_HVX_TILE32, .dims = { H, MLP, 0u, 0u },
+            .file_offset = off_w4, .byte_size = (uint64_t)sz_w2_w4 };
+    }
+
+    uint8_t *img = (uint8_t *)calloc(1u, (size_t)total_sz);
+    if (!img) { free(descs); return -1; }
+
+    q4_img_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic            = Q4_MAGIC_IMG;
+    hdr.version          = Q4_IMG_FMT_VERSION;
+    hdr.header_bytes     = (uint32_t)sizeof(q4_img_header_t);
+    hdr.arch_id          = Q4_IMG_ARCH_MING_IMAGE_02;
+    hdr.component_kind   = Q4_IMG_COMP_DIT;
+    hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK;
+    hdr.hidden_size      = H;
+    hdr.mlp_dim          = MLP;
+    hdr.n_single_layers  = 30u;
+    hdr.n_heads          = 30u;
+    hdr.n_kv_heads       = 30u;
+    hdr.head_dim         = HD;
+    hdr.in_channels      = 16u;
+    hdr.txt_dim          = CD;
+    hdr.n_rope_axes      = 3u;
+    hdr.rope_axes_dims[0] = 32u; hdr.rope_axes_dims[1] = 48u; hdr.rope_axes_dims[2] = 48u;
+    hdr.rope_theta       = 256.0f;
+    hdr.norm_eps         = 1e-5f;
+    hdr.default_steps    = 12u;
+    hdr.default_cfg      = 1.0f;
+    hdr.flow_base_shift  = 6.0f;
+    hdr.tensor_table_off = tbl_off;
+    hdr.tensor_count     = n_tensors;
+    hdr.data_off         = data_off;
+    hdr.total_file_bytes = total_sz;
+    snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "MIT");
+    snprintf(hdr.quant_profile, sizeof(hdr.quant_profile),
+             with_pad_tokens ? "Ming-Image-0.2-Design-Layer-unit" : "Ming-Image-0.2-Design-unit");
+
+    /* Fill global BF16 tensors with small deterministic non-zero values */
+    for (uint32_t i = 0u; i < n_globals; i++) {
+        uint16_t *dst = (uint16_t *)(img + descs[i].file_offset);
+        const size_t nel = (size_t)(descs[i].byte_size / 2u);
+        if (i == cap_pad_gi) {
+            for (size_t j = 0u; j < nel; j++) dst[j] = test_f32_to_bf16(cap_pad_val + 0.01f * (float)(j & 7u));
+        } else if (i == x_pad_gi) {
+            for (size_t j = 0u; j < nel; j++) dst[j] = test_f32_to_bf16(x_pad_val + 0.01f * (float)(j & 7u));
+        } else if (descs[i].role_id == (uint32_t)Q4_IMG_ROLE_TXT_IN && descs[i].dims[1] == 0u) {
+            for (size_t j = 0u; j < nel; j++) dst[j] = test_f32_to_bf16(1.0f);
+        } else {
+            const float sc = (descs[i].dims[1] > 0u) ? 0.015f : 0.02f;
+            for (size_t j = 0u; j < nel; j++) {
+                dst[j] = test_f32_to_bf16(sc * sinf((float)(j * 5u + i * 19u + 3u) * 0.13f));
+            }
+        }
+    }
+    /* Fill shared block norms (1.0), adaLN_b (0.05), adaLN_w (0.01), W4_G64 slab (small valid groups) */
+    {
+        uint16_t *n1 = (uint16_t *)(img + off_n1);
+        for (uint32_t j = 0u; j < H; j++) n1[j] = test_f32_to_bf16(1.0f);
+        uint16_t *nh = (uint16_t *)(img + off_nh);
+        for (uint32_t j = 0u; j < HD; j++) nh[j] = test_f32_to_bf16(1.0f);
+        uint16_t *ab = (uint16_t *)(img + off_adb);
+        for (uint32_t j = 0u; j < 4u * H; j++) ab[j] = test_f32_to_bf16(0.05f);
+        uint16_t *aw = (uint16_t *)(img + off_adw);
+        for (size_t j = 0u; j < sz_adaln_w / 2u; j++) aw[j] = test_f32_to_bf16(0.005f * sinf((float)j * 0.11f));
+        /* W4_G64 block layout: 16B nibbles + 1B e8m0 scale per 32 weights; scale exp=120 (~2^-7) */
+        uint8_t *w4 = img + off_w4;
+        for (size_t off = 0u; off + 17u <= max_w4; off += 17u) {
+            for (size_t b = 0u; b < 16u; b++) w4[off + b] = (uint8_t)(((off + b) & 1u) ? 0x97u : 0x79u);
+            w4[off + 16u] = 119u;
+        }
+    }
+
+    memcpy(img + tbl_off, descs, (size_t)tbl_sz);
+    memcpy(img, &hdr, sizeof(hdr));
+    FILE *fp = fopen(path, "wb");
+    int rc = -1;
+    if (fp) {
+        if (fwrite(img, 1u, (size_t)total_sz, fp) == (size_t)total_sz) rc = 0;
+        fclose(fp);
+    }
+    free(img);
+    free(descs);
+    return rc;
+}
+
+static void test_v31_ming_vision_and_design_layer(void) {
+    printf("[test] 11. v3.1 Ming Stage-1 Qwen2_5_VisionTransformer + linear_proj & Design-Layer (g_cnt + pad tokens)...\n");
+
+    /* 11a. Absent-vision fallback: 0 B extra RAM, exact existing TE detection */
+    {
+        char p_novis[256];
+        snprintf(p_novis, sizeof(p_novis), "/tmp/q4img_v31_te_novis_%ld.q4img", (long)getpid());
+        int wrc = write_synthetic_ming_te_pack(p_novis, false, 0u, 32u, 48u, 40u, 48u, 64u, 4u);
+        q4_img_file_t *tf = NULL;
+        char err[256] = {0};
+        int orc = (wrc == 0) ? q4_img_file_open(p_novis, true, false, &tf, err, sizeof(err)) : Q4_IMG_ERR_IO;
+        q4_img_ming_vision_info_t vi;
+        int irc = (orc == Q4_IMG_OK) ? q4_img_ming_te_inspect_vision(tf, &vi) : orc;
+        uint8_t dummy_rgba[8u * 8u * 4u];
+        memset(dummy_rgba, 128, sizeof(dummy_rgba));
+        float *vembs = NULL;
+        uint32_t nvis = 99u;
+        int vrc = (orc == Q4_IMG_OK)
+                ? q4_img_ming_te_encode_vision_rgba(tf, NULL, dummy_rgba, 8u, 8u, 0u,
+                                                    &vembs, &nvis, NULL, NULL, NULL)
+                : Q4_IMG_ERR_IO;
+        const bool ok_novis = (orc == Q4_IMG_OK && !q4_img_ming_te_has_vision(tf) &&
+                               irc == Q4_IMG_OK && !vi.has_vision && !vi.has_linear_proj &&
+                               vrc == Q4_IMG_ERR_FORMAT && vembs == NULL && nvis == 0u &&
+                               !q4_img_ming_te_has_vision(NULL));
+        free(vembs);
+        if (tf) q4_img_file_close(tf);
+        unlink(p_novis);
+        CHECK(ok_novis, "[v3.1-A1] Absent-vision Ming TE pack reports has_vision=false with 0 B overhead");
+    }
+
+    /* 11b. Synthetic Qwen2_5_VisionTransformer (2L window+full attn + 2x2 merger) + 2L linear_proj forward */
+    {
+        char p_vis[256];
+        snprintf(p_vis, sizeof(p_vis), "/tmp/q4img_v31_te_vis_%ld.q4img", (long)getpid());
+        const uint32_t depth = 2u, dv = 32u, dmlp = 48u, dout = 40u, lp_hid = 48u, dllm = 64u, psz = 4u;
+        int wrc = write_synthetic_ming_te_pack(p_vis, true, depth, dv, dmlp, dout, lp_hid, dllm, psz);
+        q4_img_file_t *tf = NULL;
+        char err[256] = {0};
+        int orc = (wrc == 0) ? q4_img_file_open(p_vis, true, false, &tf, err, sizeof(err)) : Q4_IMG_ERR_IO;
+        q4_img_ming_vision_info_t vi;
+        int irc = (orc == Q4_IMG_OK) ? q4_img_ming_te_inspect_vision(tf, &vi) : orc;
+        const bool meta_ok = (orc == Q4_IMG_OK && q4_img_ming_te_has_vision(tf) && irc == Q4_IMG_OK &&
+                              vi.has_vision && vi.has_linear_proj &&
+                              vi.depth == depth && vi.embed_dim == dv && vi.mlp_dim == dmlp &&
+                              vi.out_dim == dout && vi.llm_dim == dllm &&
+                              vi.patch_size == psz && vi.spatial_merge_size == 2u);
+
+        /* 32x32 RGBA image -> 8x8 patches -> 4x4=16 merged visual tokens across 4 attention windows! */
+        const uint32_t W = 32u, H = 32u;
+        uint8_t *imgA = (uint8_t *)malloc((size_t)W * H * 4u);
+        uint8_t *imgB = (uint8_t *)malloc((size_t)W * H * 4u);
+        bool fwd_ok = false;
+        if (meta_ok && imgA && imgB) {
+            for (uint32_t y = 0u; y < H; y++) {
+                for (uint32_t x = 0u; x < W; x++) {
+                    const size_t i = ((size_t)y * W + x) * 4u;
+                    imgA[i + 0u] = (uint8_t)((x * 7u + y * 3u) & 0xFFu);
+                    imgA[i + 1u] = (uint8_t)((y * 8u + 15u) & 0xFFu);
+                    imgA[i + 2u] = (uint8_t)(((x ^ y) * 5u + 40u) & 0xFFu);
+                    imgA[i + 3u] = 255u;
+                    imgB[i + 0u] = (uint8_t)(255u - imgA[i + 0u]);
+                    imgB[i + 1u] = (uint8_t)(255u - imgA[i + 1u]);
+                    imgB[i + 2u] = (uint8_t)(255u - imgA[i + 2u]);
+                    imgB[i + 3u] = 255u;
+                }
+            }
+            float *eA1 = NULL, *eA2 = NULL, *eB = NULL;
+            uint32_t nA1 = 0u, gh1 = 0u, gw1 = 0u, nA2 = 0u, nB = 0u;
+            int rc1 = q4_img_ming_te_encode_vision_rgba(tf, NULL, imgA, W, H, 0u, &eA1, &nA1, &gh1, &gw1, NULL);
+            int rc2 = q4_img_ming_te_encode_vision_rgba(tf, NULL, imgA, W, H, 0u, &eA2, &nA2, NULL, NULL, NULL);
+            int rc3 = q4_img_ming_te_encode_vision_rgba(tf, NULL, imgB, W, H, 0u, &eB,  &nB,  NULL, NULL, NULL);
+            if (rc1 == Q4_IMG_OK && rc2 == Q4_IMG_OK && rc3 == Q4_IMG_OK &&
+                nA1 == 16u && gh1 == 4u && gw1 == 4u && nA2 == 16u && nB == 16u && eA1 && eA2 && eB) {
+                const size_t nel = (size_t)nA1 * dllm;
+                bool finite_ok = true;
+                bool det_ok    = (memcmp(eA1, eA2, nel * sizeof(float)) == 0);
+                float max_abs  = 0.0f, max_diff = 0.0f;
+                for (size_t k = 0u; k < nel; k++) {
+                    if (!isfinite(eA1[k]) || !isfinite(eB[k])) finite_ok = false;
+                    const float a = fabsf(eA1[k]);
+                    const float d = fabsf(eA1[k] - eB[k]);
+                    if (a > max_abs)  max_abs  = a;
+                    if (d > max_diff) max_diff = d;
+                }
+                fwd_ok = (finite_ok && det_ok && max_abs > 1e-4f && max_diff > 1e-4f);
+            }
+            free(eA1); free(eA2); free(eB);
+        }
+        free(imgA); free(imgB);
+        if (tf) q4_img_file_close(tf);
+        unlink(p_vis);
+        CHECK(meta_ok && fwd_ok,
+              "[v3.1-A2] Synthetic Qwen2_5_VisionTransformer (window+full+2D RoPE+merger) + linear_proj forward");
+    }
+
+    /* 11c. Multimodal visual token splicing, 3D video_rope positions & MultiRouter interleaved dispatch */
+    {
+        /* Mode 1: Auto-insert after <role>HUMAN</role> (2nd </role> token 157152) */
+        const int32_t chat_ids[10] = {
+            Q4_IMG_MING_TOK_ROLE_START, 100, Q4_IMG_MING_TOK_ROLE_CLOSE, 200, Q4_IMG_MING_TOK_ROLE_END,
+            Q4_IMG_MING_TOK_ROLE_START, 101, Q4_IMG_MING_TOK_ROLE_CLOSE, 300, Q4_IMG_MING_TOK_ROLE_END
+        };
+        int32_t *sp1 = NULL;
+        uint32_t n1 = 0u, vs1 = 0u;
+        bool    *im1 = NULL;
+        float   *pos1 = NULL;
+        int rc1 = q4_img_ming_splice_vision_tokens(chat_ids, 10u, 6u, 2u, 3u, 8u,
+                                                   &sp1, &n1, &vs1, &im1, &pos1);
+        /* Expected: 10 + 6 + 2 = 18 prompt tokens; ins_pos=8 -> sp1[8]=<image>, sp1[9..14]=<imagePatch>, sp1[15]=</image> */
+        bool ok1 = (rc1 == Q4_IMG_OK && n1 == 18u && vs1 == 9u && sp1 && im1 && pos1 &&
+                    sp1[8] == Q4_IMG_MING_TOK_IMG_START && sp1[15] == Q4_IMG_MING_TOK_IMG_END &&
+                    sp1[16] == 300 && sp1[17] == Q4_IMG_MING_TOK_ROLE_END);
+        if (ok1) {
+            for (uint32_t k = 0u; k < 6u; k++) {
+                if (sp1[9u + k] != Q4_IMG_MING_TOK_IMG_PATCH || !im1[9u + k]) ok1 = false;
+                /* 2x3 ref grid at cur_pos=9: t=9, h=9+r, w=9+c */
+                const float er = (float)(9u + k / 3u);
+                const float ec = (float)(9u + k % 3u);
+                if (pos1[(9u + k) * 3u + 0u] != 9.0f ||
+                    pos1[(9u + k) * 3u + 1u] != er   ||
+                    pos1[(9u + k) * 3u + 2u] != ec) ok1 = false;
+            }
+            /* After 2x3 image, cur_pos advances by max(2,3)=3 -> 12 for </image>, 13 for 300, 14 for role_end, 15 for <image> */
+            if (pos1[15u * 3u + 0u] != 12.0f || pos1[18u * 3u + 0u] != 15.0f) ok1 = false;
+            /* Trailing 8 query tokens at indices 19..26 -> is_img=true, t=h=16, w=16+k-3 */
+            if (im1[8] || im1[15] || im1[16] || im1[18]) ok1 = false;
+            for (uint32_t k = 0u; k < 8u; k++) {
+                if (!im1[19u + k] || pos1[(19u + k) * 3u + 0u] != 16.0f ||
+                    pos1[(19u + k) * 3u + 2u] != (float)(16 + (int32_t)k - 3)) ok1 = false;
+            }
+        }
+
+        /* Mode 2: Explicit <imagePatch> placeholder expansion (1 placeholder -> 4 visual tokens) */
+        const int32_t ph_ids[5] = { 50, Q4_IMG_MING_TOK_IMG_START, Q4_IMG_MING_TOK_IMG_PATCH, Q4_IMG_MING_TOK_IMG_END, 60 };
+        int32_t *sp2 = NULL;
+        uint32_t n2 = 0u, vs2 = 0u;
+        bool    *im2 = NULL;
+        float   *pos2 = NULL;
+        int rc2 = q4_img_ming_splice_vision_tokens(ph_ids, 5u, 4u, 2u, 2u, 4u,
+                                                   &sp2, &n2, &vs2, &im2, &pos2);
+        bool ok2 = (rc2 == Q4_IMG_OK && n2 == 8u && vs2 == 2u && sp2 && im2 && pos2 &&
+                    sp2[1] == Q4_IMG_MING_TOK_IMG_START && sp2[2] == Q4_IMG_MING_TOK_IMG_PATCH &&
+                    sp2[5] == Q4_IMG_MING_TOK_IMG_PATCH && sp2[6] == Q4_IMG_MING_TOK_IMG_END && sp2[7] == 60 &&
+                    !im2[1] && im2[2] && im2[5] && !im2[6] && !im2[8] && im2[9] && im2[12]);
+
+        /* Verify MultiRouter interleaved routing using spliced is_img mask (im2, T_tot=13) */
+        bool ok_route = false;
+        if (ok2) {
+            const uint32_t T = 13u, D = 16u;
+            float *h  = (float *)malloc((size_t)T * D * sizeof(float));
+            float *tw = (float *)calloc((size_t)256u * D, sizeof(float));
+            float *tb = (float *)calloc(256u, sizeof(float));
+            float *iw = (float *)calloc((size_t)256u * D, sizeof(float));
+            float *ib = (float *)calloc(256u, sizeof(float));
+            uint16_t eidx[13u * 8u];
+            float    ew[13u * 8u];
+            if (h && tw && tb && iw && ib) {
+                for (size_t i = 0u; i < (size_t)T * D; i++) h[i] = 1.0f;
+                /* Text router favors experts 0..7; image router favors experts 248..255 */
+                for (uint32_t e = 0u; e < 8u; e++) { tw[e * D] = 5.0f; tb[e] = 2.0f; }
+                for (uint32_t e = 248u; e < 256u; e++) { iw[e * D] = 5.0f; ib[e] = 2.0f; }
+                q4_img_ming_route_tokens(h, im2, tw, tb, iw, ib, T, D, eidx, ew);
+                ok_route = true;
+                for (uint32_t t = 0u; t < T; t++) {
+                    const uint16_t top0 = eidx[t * 8u];
+                    if (im2[t] && top0 < 248u) ok_route = false;
+                    if (!im2[t] && top0 >= 8u) ok_route = false;
+                }
+            }
+            free(h); free(tw); free(tb); free(iw); free(ib);
+        }
+        free(sp1); free(im1); free(pos1);
+        free(sp2); free(im2); free(pos2);
+        CHECK(ok1 && ok2 && ok_route,
+              "[v3.1-A3] Visual token splicing (auto-insert + <imagePatch> replace), 3D pos_thw & MultiRouter routing");
+    }
+
+    /* 11d. Ming-Image-0.2-Design-Layer: 13-global vs 15-global (cap_pad_token/x_pad_token),
+     *      g_cnt=1..8 validation, pad-token injection, multi-layer RGBA step & g_cnt=1 equivalence */
+    {
+        char p_base[256], p_layer[256];
+        snprintf(p_base,  sizeof(p_base),  "/tmp/q4img_v31_dit_base_%ld.q4img",  (long)getpid());
+        snprintf(p_layer, sizeof(p_layer), "/tmp/q4img_v31_dit_layer_%ld.q4img", (long)getpid());
+        int wb = write_synthetic_ming_dit_pack(p_base,  false, 0.0f,  0.0f);
+        int wl = write_synthetic_ming_dit_pack(p_layer, true,  0.35f, -0.25f);
+
+        q4_img_file_t *fb = NULL, *fl = NULL;
+        char err[256] = {0};
+        int ob = (wb == 0) ? q4_img_file_open(p_base,  false, false, &fb, err, sizeof(err)) : Q4_IMG_ERR_IO;
+        int ol = (wl == 0) ? q4_img_file_open(p_layer, false, false, &fl, err, sizeof(err)) : Q4_IMG_ERR_IO;
+
+        q4_img_ming_dit_layer_info_t ib, il;
+        int i_rc_b = (ob == Q4_IMG_OK) ? q4_img_ming_dit_inspect_layer_pack(fb, &ib) : ob;
+        int i_rc_l = (ol == Q4_IMG_OK) ? q4_img_ming_dit_inspect_layer_pack(fl, &il) : ol;
+        const bool inspect_ok = (i_rc_b == Q4_IMG_OK && ib.global_count == 13u &&
+                                 !ib.has_cap_pad_token && !ib.has_x_pad_token &&
+                                 i_rc_l == Q4_IMG_OK && il.global_count == 15u &&
+                                 il.has_cap_pad_token && il.has_x_pad_token);
+        CHECK(inspect_ok, "[v3.1-B1] Ming-Image-0.2-Design (13 globals) vs Design-Layer (15 globals + pad tokens) detection");
+
+        q4_img_ming_dit_t *db = NULL, *dl = NULL;
+        int cb = (ob == Q4_IMG_OK) ? q4_img_ming_dit_create(fb, NULL, &db) : ob;
+        int cl = (ol == Q4_IMG_OK) ? q4_img_ming_dit_create(fl, NULL, &dl) : ol;
+
+        const float *b_cp = (const float *)0x1, *b_xp = (const float *)0x1;
+        const float *l_cp = NULL, *l_xp = NULL;
+        if (cb == Q4_IMG_OK) q4_img_ming_dit_get_pad_tokens(db, &b_cp, &b_xp);
+        if (cl == Q4_IMG_OK) q4_img_ming_dit_get_pad_tokens(dl, &l_cp, &l_xp);
+
+        bool gcnt_ok = (cb == Q4_IMG_OK && cl == Q4_IMG_OK &&
+                        !q4_img_ming_dit_has_layer_pad_tokens(db) && b_cp == NULL && b_xp == NULL &&
+                        q4_img_ming_dit_has_layer_pad_tokens(dl) && l_cp != NULL && l_xp != NULL &&
+                        fabsf(l_cp[0] - 0.35f) < 0.02f && fabsf(l_xp[0] - (-0.25f)) < 0.02f &&
+                        q4_img_ming_dit_get_layer_count(dl) == 1u &&
+                        q4_img_ming_dit_set_layer_count(dl, 4u) == Q4_IMG_OK &&
+                        q4_img_ming_dit_get_layer_count(dl) == 4u &&
+                        q4_img_ming_dit_set_layer_count(dl, 0u) == Q4_IMG_OK &&
+                        q4_img_ming_dit_get_layer_count(dl) == 1u &&
+                        q4_img_ming_dit_set_layer_count(dl, Q4_IMG_MING_MAX_LAYERS + 1u) == Q4_IMG_ERR_ARG);
+        CHECK(gcnt_ok, "[v3.1-B2] Design-Layer pad-token loading ([1,3840] & [3840]) & g_cnt=1..8 range guards");
+
+        /* Prepare caption with n_scale=2, n_direct=2 -> n_cap=4, n_cap_pad=32 (28 pad slots!) */
+        bool cap_ok = false;
+        bool step_ok = false;
+        if (cb == Q4_IMG_OK && cl == Q4_IMG_OK) {
+            /* Disable mmap cache in unit test so peak staging stays tiny under ASan */
+            q4_img_ming_dit_set_cache_budget_mb(db, -1);
+            q4_img_ming_dit_set_cache_budget_mb(dl, -1);
+            q4_img_ming_dit_set_fbcache_thresh(db, -1.0f);
+            q4_img_ming_dit_set_fbcache_thresh(dl, -1.0f);
+
+            float *sc_e = (float *)malloc(2u * 2560u * sizeof(float));
+            float *cf_2 = (float *)malloc(2u * 3840u * sizeof(float));
+            if (sc_e && cf_2) {
+                for (uint32_t i = 0u; i < 2u * 2560u; i++) sc_e[i] = 0.2f * sinf((float)i * 0.07f);
+                for (uint32_t i = 0u; i < 2u * 3840u; i++) cf_2[i] = 0.15f * cosf((float)i * 0.05f);
+                int rcb = q4_img_ming_dit_prepare_caption(db, sc_e, 2u, cf_2, 2u, NULL);
+                int rcl = q4_img_ming_dit_prepare_caption(dl, sc_e, 2u, cf_2, 2u, NULL);
+                const float *cb_ref = NULL, *cl_ref = NULL;
+                const uint8_t *cb_m = NULL, *cl_m = NULL;
+                uint32_t nb_v = 0u, nb_p = 0u, nl_v = 0u, nl_p = 0u;
+                q4_img_ming_dit_get_caption_state(db, &cb_ref, &cb_m, &nb_v, &nb_p);
+                q4_img_ming_dit_get_caption_state(dl, &cl_ref, &cl_m, &nl_v, &nl_p);
+                if (rcb == Q4_IMG_OK && rcl == Q4_IMG_OK &&
+                    nb_v == 4u && nb_p == 32u && nl_v == 4u && nl_p == 32u &&
+                    cb_ref && cl_ref && cb_m && cl_m) {
+                    /* Base pack: pad slots [4..31] have mask=0 and exact 0.0f */
+                    bool base_zero = true;
+                    for (uint32_t t = 4u; t < 32u; t++) {
+                        if (cb_m[t] != 0u) base_zero = false;
+                        for (uint32_t d = 0u; d < 3840u; d++) {
+                            if (cb_ref[(size_t)t * 3840u + d] != 0.0f) { base_zero = false; break; }
+                        }
+                    }
+                    /* Layer pack: pad slots [4..31] have mask=1 and finite non-zero cap_pad_token features */
+                    bool layer_pad_active = true;
+                    float pad_energy = 0.0f;
+                    for (uint32_t t = 4u; t < 32u; t++) {
+                        if (cl_m[t] != 1u) layer_pad_active = false;
+                        for (uint32_t d = 0u; d < 3840u; d++) {
+                            const float v = cl_ref[(size_t)t * 3840u + d];
+                            if (!isfinite(v)) layer_pad_active = false;
+                            pad_energy += fabsf(v);
+                        }
+                    }
+                    cap_ok = (base_zero && layer_pad_active && pad_energy > 10.0f);
+                }
+
+                /* Multi-layer g_cnt=3 RGBA step (3 target layers + 1 clean ref latent) & g_cnt=1 bit-equivalence */
+                if (cap_ok) {
+                    const uint32_t hl = 2u, wl = 2u;
+                    const size_t l1_el = 16u * (size_t)hl * wl; /* 64 floats per layer */
+                    float lat1[64], vp1_ex[64], vp1_ly[64], vp1_pad[64];
+                    float lat3[3u * 64u], ref_lat[64], vp3[3u * 64u];
+                    for (size_t i = 0u; i < l1_el; i++) {
+                        lat1[i]    = 0.3f * sinf((float)i * 0.21f + 0.1f);
+                        ref_lat[i] = 0.25f * cosf((float)i * 0.19f + 0.4f);
+                        lat3[0u * l1_el + i] = lat1[i];
+                        lat3[1u * l1_el + i] = -0.4f * cosf((float)i * 0.17f + 0.5f);
+                        lat3[2u * l1_el + i] =  0.5f * sinf((float)i * 0.31f - 0.7f);
+                    }
+                    int s_ex  = q4_img_ming_dit_step_vpred_ex(db, lat1, hl, wl, 0.8f, 0u, 1u, vp1_ex, NULL);
+                    int s_ly1 = q4_img_ming_dit_step_vpred_layers(db, lat1, 1u, hl, wl, 0.8f, 0u, 1u, vp1_ly, NULL);
+                    int s_pad = q4_img_ming_dit_step_vpred_layers(dl, lat1, 1u, hl, wl, 0.8f, 0u, 1u, vp1_pad, NULL);
+                    int s_ref = q4_img_ming_dit_set_ref_latent(dl, ref_lat, hl, wl);
+                    int s_ly3 = (s_ref == Q4_IMG_OK)
+                              ? q4_img_ming_dit_step_vpred_layers(dl, lat3, 3u, hl, wl, 0.8f, 0u, 1u, vp3, NULL)
+                              : s_ref;
+                    int s_bad = q4_img_ming_dit_step_vpred_layers(dl, lat3, 9u, hl, wl, 0.8f, 0u, 1u, vp3, NULL);
+
+                    bool eq_g1 = (s_ex == Q4_IMG_OK && s_ly1 == Q4_IMG_OK &&
+                                  memcmp(vp1_ex, vp1_ly, sizeof(vp1_ex)) == 0);
+                    float diff_pad = 0.0f;
+                    bool  fin_all  = (s_pad == Q4_IMG_OK && s_ly3 == Q4_IMG_OK && s_bad == Q4_IMG_ERR_ARG);
+                    for (size_t i = 0u; i < l1_el; i++) {
+                        if (!isfinite(vp1_ex[i]) || !isfinite(vp1_pad[i])) fin_all = false;
+                        const float d = fabsf(vp1_ex[i] - vp1_pad[i]);
+                        if (d > diff_pad) diff_pad = d;
+                    }
+                    float diff_01 = 0.0f, diff_12 = 0.0f, diff_02 = 0.0f;
+                    for (size_t i = 0u; i < 3u * l1_el; i++) {
+                        if (!isfinite(vp3[i])) fin_all = false;
+                    }
+                    for (size_t i = 0u; i < l1_el; i++) {
+                        const float d01 = fabsf(vp3[0u * l1_el + i] - vp3[1u * l1_el + i]);
+                        const float d12 = fabsf(vp3[1u * l1_el + i] - vp3[2u * l1_el + i]);
+                        const float d02 = fabsf(vp3[0u * l1_el + i] - vp3[2u * l1_el + i]);
+                        if (d01 > diff_01) diff_01 = d01;
+                        if (d12 > diff_12) diff_12 = d12;
+                        if (d02 > diff_02) diff_02 = d02;
+                    }
+                    step_ok = (eq_g1 && fin_all && diff_pad > 1e-6f &&
+                               diff_01 > 1e-5f && diff_12 > 1e-5f && diff_02 > 1e-5f);
+                }
+            }
+            free(sc_e); free(cf_2);
+        }
+        q4_img_ming_dit_destroy(db);
+        q4_img_ming_dit_destroy(dl);
+        if (fb) q4_img_file_close(fb);
+        if (fl) q4_img_file_close(fl);
+        unlink(p_base);
+        unlink(p_layer);
+        CHECK(cap_ok,  "[v3.1-B3] cap_pad_token active inner-pad injection vs 13-global zero-masked pad slots");
+        CHECK(step_ok, "[v3.1-B4] Design-Layer g_cnt=3+ref multi-layer layout, x_pad_token effect & g_cnt=1 bit-equivalence");
+    }
+}
+
 int main(void) {
     printf("=== q4-img standalone host image engine unit tests ===\n");
     test_loader_sha_and_license_guard();
@@ -1795,6 +3616,9 @@ int main(void) {
     test_v150_ming_math_tokenizer_and_guards();
     test_v152_arm64_kernels_fbcache_and_ocl_guards();
     test_v153_flux2_klein_4b_all_gates();
+    test_v21_preempt_yield_resume();
+    test_v22_ming02_p0_p1_upgrades();
+    test_v31_ming_vision_and_design_layer();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

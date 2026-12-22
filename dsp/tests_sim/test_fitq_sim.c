@@ -411,11 +411,37 @@ int main(void) {
         q4_hvx_fitq_t4_tile32_k8_v81(t4_tiles, g_xq8, 512u, raw_got8, 0u);
         for (uint32_t i = 0u; i < 8u * 512u; ++i) if (raw_got8[i] != 0) m_k8++;
         if (m_k8 != 0) fails++;
-        printf("[RAW A4 t4 kt=%lu] k1=%.2f pcyc/128w (mism=%ld) | k2=%.2f (mism=%ld) | k4=%.2f (mism=%ld) | k8=%.2f (2xk4/k8=%.2fx, mism=%ld) | ref t2 k1=%.2f k4=%.2f\n",
+
+        /* Mastery Wave (#1493): 6-token t4_tile32_k6_v81 bit-exact parity + kt=1/kt=0 edges! */
+        int32_t m_k6 = 0;
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_fitq_t4_tile32_k6_v81(t4_tiles, g_xq8, 512u, raw_got8, kt);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_t4_k6 = c1 - c0;
+        q4_hvx_fitq_t4_tile32_k4_v81(t4_tiles, g_xq8,             512u, raw_ref8,             kt);
+        q4_hvx_fitq_t4_tile32_k2_v81(t4_tiles, g_xq8 + 4u * 512u, 512u, raw_ref8 + 4u * 512u, kt);
+        for (uint32_t i = 0u; i < 6u * 512u; ++i) {
+            int32_t d = raw_got8[i] - raw_ref8[i]; if (d < 0) d = -d;
+            if (d > m_k6) m_k6 = d;
+        }
+        q4_hvx_fitq_t4_tile32_k4_v81(t4_tiles, g_xq8,             512u, raw_ref8,             1u);
+        q4_hvx_fitq_t4_tile32_k2_v81(t4_tiles, g_xq8 + 4u * 512u, 512u, raw_ref8 + 4u * 512u, 1u);
+        memset(raw_got8, 0x5A, sizeof(raw_got8));
+        q4_hvx_fitq_t4_tile32_k6_v81(t4_tiles, g_xq8, 512u, raw_got8, 1u);
+        for (uint32_t i = 0u; i < 6u * 512u; ++i) {
+            int32_t d = raw_got8[i] - raw_ref8[i]; if (d < 0) d = -d;
+            if (d > m_k6) m_k6 = d;
+        }
+        memset(raw_got8, 0x5A, sizeof(raw_got8));
+        q4_hvx_fitq_t4_tile32_k6_v81(t4_tiles, g_xq8, 512u, raw_got8, 0u);
+        for (uint32_t i = 0u; i < 6u * 512u; ++i) if (raw_got8[i] != 0) m_k6++;
+        if (m_k6 != 0) fails++;
+        printf("[RAW A4 t4 kt=%lu] k1=%.2f pcyc/128w (mism=%ld) | k2=%.2f (mism=%ld) | k4=%.2f (mism=%ld) | k6=%.2f (k8/k6=%.2fx, mism=%ld) | k8=%.2f (2xk4/k8=%.2fx, mism=%ld) | ref t2 k1=%.2f k4=%.2f\n",
                (unsigned long)kt,
                (double)cyc_t4_k1 / n128, (long)m_k1,
                (double)cyc_t4_k2 / (2.0 * n128), (long)m_k2,
                (double)cyc_t4_k4 / (4.0 * n128), (long)m_k4,
+               (double)cyc_t4_k6 / (6.0 * n128), (double)cyc_t4_k8 / (double)(cyc_t4_k6 ? cyc_t4_k6 : 1), (long)m_k6,
                (double)cyc_t4_k8 / (8.0 * n128), (double)cyc_t4_2xk4 / (double)(cyc_t4_k8 ? cyc_t4_k8 : 1), (long)m_k8,
                (double)cyc_t2_k1 / n128, (double)cyc_t2_k4 / (4.0 * n128));
 

@@ -218,6 +218,9 @@ bool q4_img_license_is_commercial(const q4_img_header_t *hdr) {
 }
 
 static int pread_all(int fd, uint64_t off, void *dst, size_t len) {
+    if (off > (uint64_t)INT64_MAX || (uint64_t)len > ((uint64_t)INT64_MAX - off)) {
+        return Q4_IMG_ERR_FORMAT;
+    }
     uint8_t *p = (uint8_t *)dst;
     size_t done = 0u;
     while (done < len) {
@@ -412,12 +415,14 @@ int q4_img_file_open(const char *path,
         return Q4_IMG_ERR_FORMAT;
     }
 
-    q4_img_file_t *f = (q4_img_file_t *)calloc(1u, sizeof(*f));
-    if (!f) {
+    void *f_mem = NULL;
+    if (posix_memalign(&f_mem, 4096u, sizeof(q4_img_file_t)) != 0 || !f_mem) {
         close(fd);
         set_err(err_buf, err_cap, "q4_img_file_open: out of memory");
         return Q4_IMG_ERR_OOM;
     }
+    memset(f_mem, 0, sizeof(q4_img_file_t));
+    q4_img_file_t *f = (q4_img_file_t *)f_mem;
     snprintf(f->path, sizeof(f->path), "%s", path);
     f->fd         = fd;
     f->odirect_fd = -1;
@@ -439,7 +444,9 @@ int q4_img_file_open(const char *path,
 
     if (f->hdr.tensor_table_off < (uint64_t)sizeof(q4_img_header_t) ||
         (f->hdr.tensor_table_off & 4095ULL) != 0ULL ||
+        f->hdr.data_off < (uint64_t)sizeof(q4_img_header_t) ||
         (f->hdr.data_off & 4095ULL) != 0ULL ||
+        f->hdr.tensor_table_off > f->hdr.data_off ||
         f->hdr.total_file_bytes < f->hdr.data_off ||
         f->hdr.total_file_bytes > f->file_size ||
         f->hdr.tensor_count > 65536u) {
@@ -449,7 +456,8 @@ int q4_img_file_open(const char *path,
     }
 
     const uint64_t tbl_bytes = (uint64_t)f->hdr.tensor_count * (uint64_t)sizeof(q4_img_tensor_desc_t);
-    if (f->hdr.tensor_table_off + tbl_bytes > f->hdr.data_off) {
+    if (f->hdr.tensor_table_off > f->hdr.data_off ||
+        tbl_bytes > (f->hdr.data_off - f->hdr.tensor_table_off)) {
         set_err(err_buf, err_cap, "q4_img_file_open: tensor table overlaps data section");
         q4_img_file_close(f);
         return Q4_IMG_ERR_FORMAT;

@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# build_audio.sh — Build Bare-Metal Pure-C11/ARM64-NEON Bilingual Offline Audio Engine
+#
+# Modes:
+#   ./build_audio.sh cpu [--clean]          Host gcc CLI (q4-audio-host) + unit tests (-Werror)
+#   ./build_audio.sh android [--clean]      ARM64 Android 35 standalone CLI (q4-audio, 16KB PT_LOAD)
+#   ./build_audio.sh android-jni [--clean]  ARM64 Android 35 16KB JNI (libharmony_audio_engine.so)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD_DIR="${SCRIPT_DIR}/build"
+MODE="cpu"
+CLEAN="${Q4_CLEAN:-0}"
+
+for arg in "$@"; do
+    case "${arg}" in
+        --clean) CLEAN=1 ;;
+        cpu|android|android-jni) MODE="${arg}" ;;
+        *)
+            echo "Usage: $0 [cpu|android|android-jni] [--clean]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+mkdir -p "${BUILD_DIR}"
+
+CORE_SRCS=(
+    "${SCRIPT_DIR}/q4_audio_loader.c"
+    "${SCRIPT_DIR}/q4_audio_dsp.c"
+    "${SCRIPT_DIR}/q4_audio_vad.c"
+    "${SCRIPT_DIR}/q4_asr_qwen3.c"
+    "${SCRIPT_DIR}/q4_asr_cohere2.c"
+    "${SCRIPT_DIR}/q4_tts_silma.c"
+    "${SCRIPT_DIR}/q4_tts_audar.c"
+)
+
+COMMON_FLAGS="-std=c11 -Wall -Wextra -Werror -I${SCRIPT_DIR}"
+
+case "${MODE}" in
+    cpu)
+        CC="${CC:-gcc}"
+        OBJ_DIR="${BUILD_DIR}/obj_cpu"
+        [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
+        mkdir -p "${OBJ_DIR}"
+        CFLAGS="${COMMON_FLAGS} -O2 -g"
+        echo "[build_audio] Host CPU build (${CC}, -Wall -Wextra -Werror)"
+        OBJS=()
+        for s in "${CORE_SRCS[@]}"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            # shellcheck disable=SC2086
+            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            OBJS+=("${obj}")
+        done
+        # shellcheck disable=SC2086
+        "${CC}" ${CFLAGS} -c "${SCRIPT_DIR}/q4_audio_cli.c" -o "${OBJ_DIR}/q4_audio_cli.c.o"
+        # shellcheck disable=SC2086
+        "${CC}" ${CFLAGS} -c "${SCRIPT_DIR}/test_audio_unit.c" -o "${OBJ_DIR}/test_audio_unit.c.o"
+        "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/q4_audio_cli.c.o" \
+            -o "${BUILD_DIR}/q4-audio-host" -pthread -lm
+        "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_audio_unit.c.o" \
+            -o "${BUILD_DIR}/test_audio_unit" -pthread -lm
+        ls -lh "${BUILD_DIR}/q4-audio-host" "${BUILD_DIR}/test_audio_unit"
+        ;;
+
+    android)
+        NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+        OBJ_DIR="${BUILD_DIR}/obj_android"
+        [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
+        mkdir -p "${OBJ_DIR}"
+        CFLAGS="${COMMON_FLAGS} -O3 -fno-math-errno -fno-trapping-math -march=armv8.2-a+fp16+dotprod -fPIE"
+        ASM_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod+i8mm -fPIE -Wall -Wextra -Werror"
+        echo "[build_audio] ARM64 Android API 35 standalone CLI (q4-audio, -Wall -Wextra -Werror)"
+        OBJS=()
+        for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_audio_cli.c"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            # shellcheck disable=SC2086
+            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            OBJS+=("${obj}")
+        done
+        if [[ -f "${SCRIPT_DIR}/asm/audio_gemm_aarch64.S" ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${ASM_FLAGS} -c "${SCRIPT_DIR}/asm/audio_gemm_aarch64.S" -o "${OBJ_DIR}/audio_gemm_aarch64.S.o"
+            OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
+        fi
+        "${CC}" -O3 -march=armv8.2-a+fp16+dotprod -fPIE -pie -Wl,-z,max-page-size=16384 \
+            "${OBJS[@]}" -lm -o "${BUILD_DIR}/q4-audio.tmp.$$"
+        "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-audio.tmp.$$" || true
+        mv -f "${BUILD_DIR}/q4-audio.tmp.$$" "${BUILD_DIR}/q4-audio"
+        ls -lh "${BUILD_DIR}/q4-audio"
+        ;;
+
+    android-jni)
+        NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+        OBJ_DIR="${BUILD_DIR}/obj_android_jni"
+        [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
+        mkdir -p "${OBJ_DIR}"
+        VERSION_MAP="${SCRIPT_DIR}/harmony_audio_jni.map"
+        CFLAGS="${COMMON_FLAGS} -O3 -fno-math-errno -fno-trapping-math -march=armv8.2-a+fp16+dotprod -fPIC"
+        ASM_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod+i8mm -fPIC -Wall -Wextra -Werror"
+        echo "[build_audio] ARM64 Android API 35 16KB JNI (libharmony_audio_engine.so, -Wall -Wextra -Werror)"
+        OBJS=()
+        for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_audio_jni.c"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            # shellcheck disable=SC2086
+            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            OBJS+=("${obj}")
+        done
+        if [[ -f "${SCRIPT_DIR}/asm/audio_gemm_aarch64.S" ]]; then
+            # shellcheck disable=SC2086
+            "${CC}" ${ASM_FLAGS} -c "${SCRIPT_DIR}/asm/audio_gemm_aarch64.S" -o "${OBJ_DIR}/audio_gemm_aarch64.S.o"
+            OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
+        fi
+        "${CC}" -shared -fPIC -O3 -march=armv8.2-a+fp16+dotprod \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--soname,libharmony_audio_engine.so \
+            -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,--exclude-libs,ALL \
+            "${OBJS[@]}" -lc -lm -llog \
+            -o "${BUILD_DIR}/libharmony_audio_engine.so.tmp.$$"
+        "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+            "${BUILD_DIR}/libharmony_audio_engine.so.tmp.$$" || true
+        mv -f "${BUILD_DIR}/libharmony_audio_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_audio_engine.so"
+        ls -lh "${BUILD_DIR}/libharmony_audio_engine.so"
+        ;;
+esac

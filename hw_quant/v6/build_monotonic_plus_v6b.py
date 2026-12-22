@@ -152,7 +152,7 @@ def build_monotonic_plus_v6b(
 
     alphas = dict(domain_alphas or p6b.DEFAULT_DOMAIN_ALPHAS)
     domains = list(sens["domains"])
-    du = sens["domain_units"]
+    du = sens.get("domain_units") or {domains[0]: sens["units"]}
     probs = p6.compute_macro_routing_probs(sens)
 
     # 1) Dense candidate plan:
@@ -259,9 +259,10 @@ def build_monotonic_plus_v6b(
     # 3) L36-39 `>= 2%` tail-floor pins (strictly upward: only promotes "2" -> "2.5")
     tail_floor_pinned: list[tuple[int, int]] = []
     re_dn = sens["routed_energy"]["down"]
+    tail_doms = tuple(d for d in ("multilingual", "chat") if d in re_dn) or tuple(domains)
     for lid in (36, 37, 38, 39):
         shares_by_dom = []
-        for dom in ("multilingual", "chat"):
+        for dom in tail_doms:
             if dom not in re_dn:
                 continue
             arr = [float(v) for v in re_dn[dom][str(lid)]]

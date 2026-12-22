@@ -622,8 +622,12 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             qwen3_fill_wref(&te_file->tensors[ly->down_proj], s_va + (te_file->tensors[ly->down_proj].file_offset - ly->span_off), s_va40, &tp.w_down);
 
             uint64_t pc = 0ULL;
-            if (q4_img_fastrpc_te_layer(rpc, &tp, &pc) == Q4_IMG_OK) {
+            int trc = q4_img_fastrpc_te_layer(rpc, &tp, &pc);
+            if (trc == Q4_IMG_OK) {
                 if (io_pcycles) *io_pcycles += pc;
+                layer_done_dsp = true;
+            } else if (trc == Q4_IMG_ERR_PREEMPTED || trc == Q4_IMG_ERR_YIELDED) {
+                rc = trc;
                 layer_done_dsp = true;
             } else {
                 /* Seamless fallback: pull current X back to host and continue via split path */

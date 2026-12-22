@@ -8,6 +8,8 @@
  *   GET  /health              -> {"status":"ok"}
  *   GET  /v1/models           -> OpenAI model list
  *   GET  /api/stats           -> live telemetry JSON (concurrent w/ active SSE!)
+ *   GET  /api/v1/agents       -> live multi-slot Q4State agent pool telemetry JSON (#1431)
+ *   POST /api/v1/agents/{id}/cancel -> instant per-agent or background kill switch (#1431)
  *   POST /api/abort           -> abort active generation immediately
  *   POST /api/prewarm         -> non-blocking RAM-only speculative prefix pre-warm (0 B flash wear!)
  *   POST /v1/chat/completions -> SSE streaming & non-streaming OpenAI chat API
@@ -19,6 +21,8 @@
 #define _GNU_SOURCE
 #include "q4_runtime.h"
 #include "adpf_hint.h"
+#include "agent_pool.h"
+#include "visual_cache.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -26,6 +30,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,11 +70,16 @@ typedef struct sbuf {
 static void sbuf_free(sbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
 
 static bool sbuf_reserve(sbuf_t *b, size_t extra) {
+    if (extra > SIZE_MAX - 1u - b->len) return false;
     if (b->len + extra + 1 <= b->cap) return true;
     size_t nc = b->cap ? b->cap * 2 : 512;
-    while (nc < b->len + extra + 1) nc *= 2;
+    while (nc < b->len + extra + 1) {
+        if (nc > SIZE_MAX / 2u) { nc = b->len + extra + 1; break; }
+        nc *= 2;
+    }
     char *nd = (char *)realloc(b->data, nc);
     if (!nd) return false;
+    if (b->len == 0u) nd[0] = '\0';
     b->data = nd;
     b->cap = nc;
     return true;
@@ -255,6 +265,7 @@ static char *j_parse_string(jcur_t *c) {
         char ch = *c->p++;
         if (ch == '"') {
             if (!b.data) return strdup("");
+            b.data[b.len] = '\0';
             return b.data;
         }
         if (ch == '\\' && c->p < c->end) {
@@ -413,6 +424,8 @@ typedef struct chat_req {
     bool                  has_vision_max_pixels;
     bool                  vision_max_pixels_explicit;
     uint32_t              vision_max_pixels;
+    bool                  has_video_max_pixels;
+    uint64_t              video_max_pixels;
     bool                  has_thinking_budget;
     bool                  want_logprobs; /* #638: OpenAI logprobs=true (0% overhead when false) */
     uint8_t               top_logprobs;  /* #638: OpenAI top_logprobs in 0..5 */
@@ -619,13 +632,75 @@ static void parse_msg_tool_calls(jcur_t *c, owned_msg_t *m) {
     }
 }
 
+static void req_append_msg_direct(chat_req_t *r, owned_msg_t m) {
+    if (!r) {
+        free(m.role); free(m.content); free(m.reasoning); free(m.tool_call_id);
+        owned_msg_free_parts(&m); owned_msg_free_tool_calls(&m);
+        return;
+    }
+    owned_msg_t *nm = (owned_msg_t *)realloc(r->msgs, (r->n_msgs + 1u) * sizeof(owned_msg_t));
+    if (!nm) {
+        free(m.role); free(m.content); free(m.reasoning); free(m.tool_call_id);
+        owned_msg_free_parts(&m); owned_msg_free_tool_calls(&m);
+        return;
+    }
+    r->msgs = nm;
+    r->msgs[r->n_msgs++] = m;
+}
+
+static void msg_append_tool_call_item(owned_msg_t *m, char *id, char *name, char *args) {
+    if (!m || !name) { free(id); free(name); free(args); return; }
+    owned_tool_call_t *nt = (owned_tool_call_t *)realloc(
+        m->tool_calls, (m->n_tool_calls + 1u) * sizeof(owned_tool_call_t));
+    if (!nt) { free(id); free(name); free(args); return; }
+    m->tool_calls = nt;
+    m->tool_calls[m->n_tool_calls].id        = id;
+    m->tool_calls[m->n_tool_calls].name      = name;
+    m->tool_calls[m->n_tool_calls].arguments = args ? args : strdup("{}");
+    m->n_tool_calls++;
+}
+
+static char *parse_anthropic_image_source(jcur_t *c) {
+    j_ws(c);
+    if (c->p >= c->end || *c->p != '{') { j_skip_value(c, 3); return NULL; }
+    c->p++;
+    char *stype = NULL, *mtype = NULL, *data = NULL, *url = NULL;
+    while (c->p < c->end) {
+        j_ws(c);
+        if (*c->p == '}') { c->p++; break; }
+        char *k = j_parse_string(c);
+        if (!k) break;
+        j_ws(c);
+        if (c->p < c->end && *c->p == ':') c->p++;
+        j_ws(c);
+        if (strcmp(k, "type") == 0)            { free(stype); stype = j_parse_string(c); }
+        else if (strcmp(k, "media_type") == 0) { free(mtype); mtype = j_parse_string(c); }
+        else if (strcmp(k, "data") == 0)       { free(data);  data  = j_parse_string(c); }
+        else if (strcmp(k, "url") == 0)        { free(url);   url   = j_parse_string(c); }
+        else j_skip_value(c, 4);
+        free(k);
+        j_ws(c);
+        if (c->p < c->end && *c->p == ',') c->p++;
+    }
+    char *out = NULL;
+    if (stype && strcmp(stype, "base64") == 0 && mtype && data) {
+        size_t ml = strlen(mtype), dl = strlen(data);
+        out = (char *)malloc(5u + ml + 8u + dl + 1u);
+        if (out) snprintf(out, 5u + ml + 8u + dl + 1u, "data:%s;base64,%s", mtype, data);
+    } else if (url) {
+        out = url; url = NULL;
+    }
+    free(stype); free(mtype); free(data); free(url);
+    return out;
+}
+
 static char *parse_msg_content_mm(jcur_t *c, owned_msg_t *m_out, chat_req_t *req_out) {
     j_ws(c);
     if (c->p >= c->end) return NULL;
     if (*c->p == '"') return j_parse_string(c);
     if (c->end - c->p >= 4 && memcmp(c->p, "null", 4) == 0) { c->p += 4; return strdup(""); }
     if (*c->p == '[') {
-        /* Parse OpenAI multimodal content array: text, image_url, video, video_url; reject audio */
+        /* Parse OpenAI/Responses/Anthropic multimodal content array */
         c->p++;
         sbuf_t b = {0};
         j_ws(c);
@@ -642,6 +717,8 @@ static char *parse_msg_content_mm(jcur_t *c, owned_msg_t *m_out, chat_req_t *req
             } else if (*c->p == '{') {
                 c->p++;
                 char *ptype = NULL, *ptext = NULL, *purl = NULL, *vurl = NULL;
+                char *pthink = NULL, *p_id = NULL, *p_name = NULL, *p_input = NULL;
+                char *p_tu_id = NULL, *p_tr_content = NULL;
                 char **f_uris = NULL;
                 size_t n_furis = 0u;
                 bool has_fps = false;
@@ -658,6 +735,33 @@ static char *parse_msg_content_mm(jcur_t *c, owned_msg_t *m_out, chat_req_t *req
                         free(ptype); ptype = j_parse_string(c);
                     } else if (strcmp(k, "text") == 0) {
                         free(ptext); ptext = j_parse_string(c);
+                    } else if (strcmp(k, "thinking") == 0) {
+                        free(pthink); pthink = j_parse_string(c);
+                    } else if (strcmp(k, "id") == 0) {
+                        free(p_id); p_id = j_parse_string(c);
+                    } else if (strcmp(k, "name") == 0) {
+                        free(p_name); p_name = j_parse_string(c);
+                    } else if (strcmp(k, "tool_use_id") == 0) {
+                        free(p_tu_id); p_tu_id = j_parse_string(c);
+                    } else if (strcmp(k, "input") == 0) {
+                        free(p_input);
+                        if (c->p < c->end && *c->p == '"') {
+                            p_input = j_parse_string(c);
+                        } else {
+                            const char *as = c->p;
+                            if (j_skip_value(c, 3) && c->p > as) {
+                                p_input = (char *)malloc((size_t)(c->p - as) + 1u);
+                                if (p_input) {
+                                    memcpy(p_input, as, (size_t)(c->p - as));
+                                    p_input[c->p - as] = '\0';
+                                }
+                            }
+                        }
+                    } else if (strcmp(k, "content") == 0) {
+                        free(p_tr_content);
+                        p_tr_content = parse_msg_content_mm(c, NULL, NULL);
+                    } else if (strcmp(k, "source") == 0) {
+                        free(purl); purl = parse_anthropic_image_source(c);
                     } else if (strcmp(k, "image_url") == 0) {
                         free(purl); purl = parse_url_obj(c);
                     } else if (strcmp(k, "video_url") == 0) {
@@ -694,6 +798,31 @@ static char *parse_msg_content_mm(jcur_t *c, owned_msg_t *m_out, chat_req_t *req
                 if (ptype && (strcmp(ptype, "audio") == 0 || strcmp(ptype, "audio_url") == 0 ||
                               strcmp(ptype, "input_audio") == 0)) {
                     req_set_err(req_out, "Audio input is not supported by Qwen4-35B-A3B (no audio encoder weights)");
+                } else if (ptype && strcmp(ptype, "thinking") == 0 && pthink) {
+                    if (m_out) {
+                        if (!m_out->reasoning) { m_out->reasoning = pthink; pthink = NULL; }
+                        else {
+                            size_t l1 = strlen(m_out->reasoning), l2 = strlen(pthink);
+                            char *cat = (char *)realloc(m_out->reasoning, l1 + l2 + 2u);
+                            if (cat) {
+                                cat[l1] = '\n';
+                                memcpy(cat + l1 + 1u, pthink, l2 + 1u);
+                                m_out->reasoning = cat;
+                            }
+                        }
+                    }
+                } else if (ptype && strcmp(ptype, "tool_use") == 0 && p_name) {
+                    if (m_out) {
+                        msg_append_tool_call_item(m_out, p_id, p_name, p_input);
+                        p_id = NULL; p_name = NULL; p_input = NULL;
+                    }
+                } else if (ptype && strcmp(ptype, "tool_result") == 0 && p_tu_id && req_out) {
+                    owned_msg_t tm_res = {0};
+                    tm_res.role         = strdup("tool");
+                    tm_res.tool_call_id = p_tu_id; p_tu_id = NULL;
+                    tm_res.content      = p_tr_content ? p_tr_content : strdup("");
+                    p_tr_content        = NULL;
+                    req_append_msg_direct(req_out, tm_res);
                 } else if ((ptype && strcmp(ptype, "video_url") == 0) || vurl != NULL) {
                     if (!vurl || !validate_data_uri(vurl, "data:video/", 11, Q4_VIS_MAX_VIDEO_FILE_BYTES, NULL)) {
                         req_set_err(req_out, "Only data:video/<subtype>;base64,... URIs <= 32 MiB are permitted for video_url");
@@ -742,7 +871,8 @@ static char *parse_msg_content_mm(jcur_t *c, owned_msg_t *m_out, chat_req_t *req
                             }
                         }
                     }
-                } else if (purl && (!ptype || strcmp(ptype, "image_url") == 0)) {
+                } else if (purl && (!ptype || strcmp(ptype, "image_url") == 0 ||
+                                    strcmp(ptype, "input_image") == 0 || strcmp(ptype, "image") == 0)) {
                     const char *b64p = NULL;
                     if (!validate_data_uri(purl, "data:image/", 11, Q4_VIS_MAX_FILE_BYTES, &b64p)) {
                         const char *comma = (strncasecmp(purl, "data:image/", 11) == 0) ? strchr(purl + 11, ',') : NULL;
@@ -766,6 +896,12 @@ static char *parse_msg_content_mm(jcur_t *c, owned_msg_t *m_out, chat_req_t *req
                 free(vurl);
                 free(ptext);
                 free(ptype);
+                free(pthink);
+                free(p_id);
+                free(p_name);
+                free(p_input);
+                free(p_tu_id);
+                free(p_tr_content);
                 for (size_t fi = 0; fi < n_furis; fi++) free(f_uris[fi]);
                 free(f_uris);
             } else {
@@ -786,9 +922,16 @@ static char *parse_msg_content(jcur_t *c) {
     return parse_msg_content_mm(c, NULL, NULL);
 }
 
-static bool parse_chat_req(const char *body, size_t len,
-                           const q4_http_config_t *hcfg,
-                           chat_req_t *r) {
+typedef enum http_api_proto {
+    PROTO_OPENAI_CHAT        = 0,
+    PROTO_OPENAI_RESPONSES   = 1,
+    PROTO_ANTHROPIC_MESSAGES = 2
+} http_api_proto_t;
+
+static bool parse_chat_req_ex(const char *body, size_t len,
+                              const q4_http_config_t *hcfg,
+                              http_api_proto_t proto,
+                              chat_req_t *r) {
     memset(r, 0, sizeof(*r));
     q4_gen_params_default(&r->gp);
     r->gp.think_effort     = hcfg->default_think;
@@ -804,6 +947,8 @@ static bool parse_chat_req(const char *body, size_t len,
     r->mm_fps              = Q4_VIS_DEFAULT_VIDEO_FPS;
     r->mm_do_sample_frames = true;
 
+    char *sys_prepend = NULL;
+
     jcur_t c = { body, body + len };
     j_ws(&c);
     if (c.p >= c.end || *c.p != '{') return false;
@@ -813,15 +958,92 @@ static bool parse_chat_req(const char *body, size_t len,
         j_ws(&c);
         if (c.p < c.end && *c.p == '}') { c.p++; break; }
         char *key = j_parse_string(&c);
-        if (!key) return false;
+        if (!key) { free(sys_prepend); return false; }
         j_ws(&c);
-        if (c.p >= c.end || *c.p != ':') { free(key); return false; }
+        if (c.p >= c.end || *c.p != ':') { free(key); free(sys_prepend); return false; }
         c.p++;
         j_ws(&c);
 
-        if (strcmp(key, "messages") == 0 && c.p < c.end && *c.p == '[') {
+        if ((strcmp(key, "system") == 0 && proto == PROTO_ANTHROPIC_MESSAGES) ||
+            (strcmp(key, "instructions") == 0 && proto == PROTO_OPENAI_RESPONSES)) {
+            free(sys_prepend);
+            sys_prepend = parse_msg_content(&c);
+        } else if (strcmp(key, "input") == 0 && proto == PROTO_OPENAI_RESPONSES) {
+            if (c.p < c.end && *c.p == '"') {
+                char *txt = j_parse_string(&c);
+                if (txt) {
+                    owned_msg_t m = {0};
+                    m.role    = strdup("user");
+                    m.content = txt;
+                    req_append_msg_direct(r, m);
+                }
+            } else if (c.p < c.end && *c.p == '[') {
+                c.p++;
+                while (c.p < c.end) {
+                    j_ws(&c);
+                    if (*c.p == ']') { c.p++; break; }
+                    if (*c.p != '{') { j_skip_value(&c, 1); }
+                    else {
+                        c.p++;
+                        owned_msg_t m = {0};
+                        char *itype = NULL, *call_id = NULL, *fn_name = NULL, *fn_args = NULL, *fn_out = NULL;
+                        while (c.p < c.end) {
+                            j_ws(&c);
+                            if (*c.p == '}') { c.p++; break; }
+                            char *mk = j_parse_string(&c);
+                            if (!mk) break;
+                            j_ws(&c);
+                            if (c.p < c.end && *c.p == ':') c.p++;
+                            j_ws(&c);
+                            if (strcmp(mk, "type") == 0) {
+                                free(itype); itype = j_parse_string(&c);
+                            } else if (strcmp(mk, "role") == 0) {
+                                free(m.role); m.role = j_parse_string(&c);
+                            } else if (strcmp(mk, "content") == 0) {
+                                free(m.content); owned_msg_free_parts(&m);
+                                m.content = parse_msg_content_mm(&c, &m, r);
+                            } else if (strcmp(mk, "call_id") == 0) {
+                                free(call_id); call_id = j_parse_string(&c);
+                            } else if (strcmp(mk, "name") == 0) {
+                                free(fn_name); fn_name = j_parse_string(&c);
+                            } else if (strcmp(mk, "arguments") == 0) {
+                                free(fn_args); fn_args = j_parse_string(&c);
+                            } else if (strcmp(mk, "output") == 0) {
+                                free(fn_out); fn_out = parse_msg_content(&c);
+                            } else {
+                                j_skip_value(&c, 2);
+                            }
+                            free(mk);
+                            j_ws(&c);
+                            if (c.p < c.end && *c.p == ',') c.p++;
+                        }
+                        if (itype && strcmp(itype, "function_call_output") == 0) {
+                            free(m.role); m.role = strdup("tool");
+                            free(m.tool_call_id); m.tool_call_id = call_id; call_id = NULL;
+                            free(m.content); m.content = fn_out ? fn_out : strdup(""); fn_out = NULL;
+                            req_append_msg_direct(r, m);
+                        } else if (itype && strcmp(itype, "function_call") == 0 && fn_name) {
+                            free(m.role); m.role = strdup("assistant");
+                            msg_append_tool_call_item(&m, call_id, fn_name, fn_args);
+                            call_id = NULL; fn_name = NULL; fn_args = NULL;
+                            req_append_msg_direct(r, m);
+                        } else if (m.role || m.content || m.n_parts > 0u) {
+                            if (!m.role) m.role = strdup("user");
+                            req_append_msg_direct(r, m);
+                        } else {
+                            free(m.role); free(m.content); free(m.reasoning); free(m.tool_call_id);
+                            owned_msg_free_parts(&m); owned_msg_free_tool_calls(&m);
+                        }
+                        free(itype); free(call_id); free(fn_name); free(fn_args); free(fn_out);
+                    }
+                    j_ws(&c);
+                    if (c.p < c.end && *c.p == ',') c.p++;
+                }
+            } else {
+                j_skip_value(&c, 1);
+            }
+        } else if (strcmp(key, "messages") == 0 && c.p < c.end && *c.p == '[') {
             c.p++;
-            size_t cap = 0;
             while (c.p < c.end) {
                 j_ws(&c);
                 if (*c.p == ']') { c.p++; break; }
@@ -830,6 +1052,7 @@ static bool parse_chat_req(const char *body, size_t len,
                     c.p++;
                     owned_msg_t m = {0};
                     char *fallback_id = NULL;
+                    const size_t before_n = r->n_msgs;
                     while (c.p < c.end) {
                         j_ws(&c);
                         if (*c.p == '}') { c.p++; break; }
@@ -862,17 +1085,16 @@ static bool parse_chat_req(const char *body, size_t len,
                         m.tool_call_id = fallback_id; fallback_id = NULL;
                     }
                     free(fallback_id);
-                    if (r->n_msgs >= cap) {
-                        cap = cap ? cap * 2 : 8;
-                        owned_msg_t *nm = (owned_msg_t *)realloc(r->msgs, cap * sizeof(owned_msg_t));
-                        if (!nm) {
-                            free(m.role); free(m.content); free(m.reasoning); free(m.tool_call_id);
-                            owned_msg_free_parts(&m); owned_msg_free_tool_calls(&m);
-                            free(key); return false;
-                        }
-                        r->msgs = nm;
+                    /* Skip empty Anthropic user shell when content[] held only tool_result blocks */
+                    const bool only_tool_results =
+                        (r->n_msgs > before_n && m.n_parts == 0u && m.n_tool_calls == 0u &&
+                         (!m.content || m.content[0] == '\0') && (!m.reasoning || m.reasoning[0] == '\0'));
+                    if (only_tool_results) {
+                        free(m.role); free(m.content); free(m.reasoning); free(m.tool_call_id);
+                        owned_msg_free_parts(&m); owned_msg_free_tool_calls(&m);
+                    } else {
+                        req_append_msg_direct(r, m);
                     }
-                    r->msgs[r->n_msgs++] = m;
                 }
                 j_ws(&c);
                 if (c.p < c.end && *c.p == ',') c.p++;
@@ -976,7 +1198,7 @@ static bool parse_chat_req(const char *body, size_t len,
                         else req_set_err(r, "Invalid reasoning_effort in chat_template_kwargs");
                         free(v);
                     } else j_skip_value(&c, 2);
-                } else if (strcmp(ck, "thinking_budget") == 0) {
+                } else if (strcmp(ck, "thinking_budget") == 0 || strcmp(ck, "max_think_tokens") == 0) {
                     double d = 0.0;
                     if (j_parse_number(&c, &d)) {
                         if (d < 0.0) d = 0.0;
@@ -986,6 +1208,10 @@ static bool parse_chat_req(const char *body, size_t len,
                             r->has_thinking_budget = true;
                         }
                     } else j_skip_value(&c, 2);
+                } else if (strcmp(ck, "think_eos_ban") == 0) {
+                    bool b = true;
+                    if (j_parse_bool(&c, &b)) r->gp.think_eos_ban = b;
+                    else j_skip_value(&c, 2);
                 } else {
                     j_skip_value(&c, 2);
                 }
@@ -1130,7 +1356,9 @@ static bool parse_chat_req(const char *body, size_t len,
             double d = 1.0; if (j_parse_number(&c, &d)) r->gp.sample.repetition_penalty = (float)d; else j_skip_value(&c, 1);
         } else if (strcmp(key, "presence_penalty") == 0) {
             double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.presence_penalty = (float)d; else j_skip_value(&c, 1);
-        } else if (strcmp(key, "thinking_budget") == 0) {
+        } else if (strcmp(key, "frequency_penalty") == 0) {
+            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.frequency_penalty = (float)d; else j_skip_value(&c, 1);
+        } else if (strcmp(key, "thinking_budget") == 0 || strcmp(key, "max_think_tokens") == 0) {
             double d = 0.0;
             if (j_parse_number(&c, &d)) {
                 if (d < 0.0) d = 0.0;
@@ -1140,6 +1368,10 @@ static bool parse_chat_req(const char *body, size_t len,
             } else {
                 j_skip_value(&c, 1);
             }
+        } else if (strcmp(key, "think_eos_ban") == 0) {
+            bool b = true;
+            if (j_parse_bool(&c, &b)) r->gp.think_eos_ban = b;
+            else j_skip_value(&c, 1);
         } else if (strcmp(key, "loop_guard") == 0) {
             double d = 0.0;
             if (j_parse_number(&c, &d)) {
@@ -1160,6 +1392,16 @@ static bool parse_chat_req(const char *body, size_t len,
             } else {
                 j_skip_value(&c, 1);
             }
+        } else if (strcmp(key, "video_max_pixels") == 0) {
+            double d = 0.0;
+            if (j_parse_number(&c, &d)) {
+                if (d < 65536.0) d = 65536.0;
+                if (d > (double)Q4_VIS_MOBILE_VID_MAX_PIXELS) d = (double)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+                r->video_max_pixels     = (uint64_t)d;
+                r->has_video_max_pixels = true;
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "vision_max_tokens") == 0) {
             double d = 0.0;
             if (j_parse_number(&c, &d)) {
@@ -1174,7 +1416,70 @@ static bool parse_chat_req(const char *body, size_t len,
             } else {
                 j_skip_value(&c, 1);
             }
-        } else if (strcmp(key, "max_tokens") == 0 || strcmp(key, "max_completion_tokens") == 0) {
+        } else if (strcmp(key, "thinking") == 0 && c.p < c.end && *c.p == '{') {
+            /* Anthropic Messages thinking: {"type":"enabled","budget_tokens":N} | {"type":"disabled"} */
+            c.p++;
+            while (c.p < c.end) {
+                j_ws(&c);
+                if (*c.p == '}') { c.p++; break; }
+                char *tk = j_parse_string(&c);
+                if (!tk) break;
+                j_ws(&c);
+                if (c.p < c.end && *c.p == ':') c.p++;
+                j_ws(&c);
+                if (strcmp(tk, "type") == 0) {
+                    char *tv = j_parse_string(&c);
+                    if (tv) {
+                        if (strcmp(tv, "enabled") == 0 || strcmp(tv, "adaptive") == 0) {
+                            r->has_enable_thinking = true; r->enable_thinking = true;
+                        } else if (strcmp(tv, "disabled") == 0) {
+                            r->has_enable_thinking = true; r->enable_thinking = false;
+                        }
+                        free(tv);
+                    } else j_skip_value(&c, 2);
+                } else if (strcmp(tk, "budget_tokens") == 0) {
+                    double d = 0.0;
+                    if (j_parse_number(&c, &d)) {
+                        if (d < 0.0) d = 0.0;
+                        if (d > 32768.0) d = 32768.0;
+                        r->gp.thinking_budget  = (int32_t)d;
+                        r->has_thinking_budget = true;
+                    } else j_skip_value(&c, 2);
+                } else {
+                    j_skip_value(&c, 2);
+                }
+                free(tk);
+                j_ws(&c);
+                if (c.p < c.end && *c.p == ',') c.p++;
+            }
+        } else if (strcmp(key, "reasoning") == 0 && c.p < c.end && *c.p == '{') {
+            /* OpenAI Responses reasoning: {"effort":"low"|"medium"|"high"|"none"} */
+            c.p++;
+            while (c.p < c.end) {
+                j_ws(&c);
+                if (*c.p == '}') { c.p++; break; }
+                char *rk = j_parse_string(&c);
+                if (!rk) break;
+                j_ws(&c);
+                if (c.p < c.end && *c.p == ':') c.p++;
+                j_ws(&c);
+                if (strcmp(rk, "effort") == 0) {
+                    char *rv = j_parse_string(&c);
+                    if (rv) {
+                        q4_think_effort_t ef;
+                        if (q4_think_from_str(rv, &ef)) { r->effort = ef; r->has_effort = true; }
+                        else req_set_err(r, "Invalid reasoning.effort");
+                        free(rv);
+                    } else j_skip_value(&c, 2);
+                } else {
+                    j_skip_value(&c, 2);
+                }
+                free(rk);
+                j_ws(&c);
+                if (c.p < c.end && *c.p == ',') c.p++;
+            }
+        } else if (strcmp(key, "max_tokens") == 0 || strcmp(key, "max_completion_tokens") == 0 ||
+                   strcmp(key, "max_output_tokens") == 0) {
             double d = 1024.0;
             if (j_parse_number(&c, &d) && d > 0) r->gp.max_tokens = (int32_t)d;
             else j_skip_value(&c, 1);
@@ -1184,9 +1489,54 @@ static bool parse_chat_req(const char *body, size_t len,
             bool b = false; if (j_parse_bool(&c, &b)) r->gp.draft_adaptive = b; else j_skip_value(&c, 1);
         } else if (strcmp(key, "draft_tree") == 0) {
             bool b = false; if (j_parse_bool(&c, &b)) r->gp.draft_tree = b; else j_skip_value(&c, 1);
+        } else if (strcmp(key, "grammar") == 0) {
+            char *v = j_parse_string(&c);
+            if (v) {
+                q4_grammar_mode_t gm = Q4_GRAMMAR_OFF;
+                if (q4_grammar_mode_from_str(v, &gm)) r->gp.grammar_mode = gm;
+                else req_set_err(r, "Invalid grammar (use off|json|cua)");
+                free(v);
+            } else {
+                j_skip_value(&c, 1);
+            }
+        } else if (strcmp(key, "response_format") == 0) {
+            if (c.p < c.end && *c.p == '{') {
+                c.p++;
+                while (c.p < c.end) {
+                    j_ws(&c);
+                    if (*c.p == '}') { c.p++; break; }
+                    char *sk = j_parse_string(&c);
+                    if (!sk) break;
+                    j_ws(&c);
+                    if (c.p < c.end && *c.p == ':') c.p++;
+                    j_ws(&c);
+                    if (strcmp(sk, "type") == 0) {
+                        char *tv = j_parse_string(&c);
+                        if (tv) {
+                            if (strcmp(tv, "json_object") == 0 || strcmp(tv, "json_schema") == 0) {
+                                r->gp.grammar_mode = Q4_GRAMMAR_JSON;
+                            } else if (strcmp(tv, "cua_action") == 0) {
+                                r->gp.grammar_mode = Q4_GRAMMAR_CUA;
+                            } else if (strcmp(tv, "text") == 0) {
+                                r->gp.grammar_mode = Q4_GRAMMAR_OFF;
+                            }
+                            free(tv);
+                        } else {
+                            j_skip_value(&c, 2);
+                        }
+                    } else {
+                        j_skip_value(&c, 2);
+                    }
+                    free(sk);
+                    j_ws(&c);
+                    if (c.p < c.end && *c.p == ',') c.p++;
+                }
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "seed") == 0) {
             double d = 0.0; if (j_parse_number(&c, &d) && d >= 0) r->gp.sample.seed = (uint64_t)d; else j_skip_value(&c, 1);
-        } else if (strcmp(key, "stop") == 0) {
+        } else if (strcmp(key, "stop") == 0 || strcmp(key, "stop_sequences") == 0) {
             if (c.p < c.end && *c.p == '"') {
                 char *s = j_parse_string(&c);
                 if (s && s[0] && r->gp.num_stop_strs < 8) {
@@ -1232,10 +1582,29 @@ static bool parse_chat_req(const char *body, size_t len,
         r->gp.sam_skip_df2          = true;
         r->gp.sam_skip_df2_explicit = true;
     }
+    if (sys_prepend && sys_prepend[0]) {
+        owned_msg_t *nm = (owned_msg_t *)realloc(r->msgs, (r->n_msgs + 1u) * sizeof(owned_msg_t));
+        if (nm) {
+            memmove(nm + 1u, nm, r->n_msgs * sizeof(owned_msg_t));
+            memset(&nm[0], 0, sizeof(owned_msg_t));
+            nm[0].role    = strdup("system");
+            nm[0].content = sys_prepend;
+            sys_prepend   = NULL;
+            r->msgs       = nm;
+            r->n_msgs++;
+        }
+    }
+    free(sys_prepend);
     if (r->top_logprobs > 0u && !r->want_logprobs) {
         req_set_err(r, "top_logprobs requires logprobs=true");
     }
     return r->n_msgs > 0;
+}
+
+static bool parse_chat_req(const char *body, size_t len,
+                           const q4_http_config_t *hcfg,
+                           chat_req_t *r) {
+    return parse_chat_req_ex(body, len, hcfg, PROTO_OPENAI_CHAT, r);
 }
 
 /* ---- Socket send helpers ---- */
@@ -1253,6 +1622,36 @@ static bool send_all(int fd, const void *buf, size_t len) {
     return true;
 }
 
+/* #1469: Non-blocking sub-millisecond socket peer-disconnect detector (POLLRDHUP / MSG_PEEK). */
+bool q4_http_socket_peer_disconnected(int fd) {
+    if (fd < 0) return true;
+    struct pollfd pfd;
+    pfd.fd      = fd;
+    pfd.events  = POLLIN | POLLERR | POLLHUP
+#ifdef POLLRDHUP
+                | POLLRDHUP
+#endif
+                ;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 0);
+    if (pr > 0) {
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL
+#ifdef POLLRDHUP
+                           | POLLRDHUP
+#endif
+                           )) {
+            return true;
+        }
+        if (pfd.revents & POLLIN) {
+            char peek = 0;
+            ssize_t r = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0) return true;
+            if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+        }
+    }
+    return false;
+}
+
 static void send_http_resp(int fd, int status, const char *status_txt,
                            const char *ctype, const void *body, size_t blen) {
     char hdr[512];
@@ -1261,7 +1660,7 @@ static void send_http_resp(int fd, int status, const char *status_txt,
                       "Content-Type: %s\r\n"
                       "Content-Length: %zu\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                       "Cache-Control: no-cache\r\n"
                       "Connection: close\r\n\r\n",
@@ -1293,6 +1692,7 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
              "\"quant_profile\":\"%s\",\"kv_fmt\":\"%s\","
              "\"moe_top_k\":%u,\"moe_norm_cal\":\"%s\","
              "\"loop_mode\":\"%s\",\"loop_mean_t\":%.3f,\"loop_p1_pct\":%.1f,"
+             "\"think_loop_broken\":%s,\"visual_cache_hits\":%llu,\"visual_cache_misses\":%llu,"
              "\"power_mode\":\"%s\",\"busy\":%s,\"backend\":\"%s\"}",
              t->read_tok_s, t->prompt_tokens, t->prompt_s,
              t->write_tok_s, t->zero_miss_tok_s, t->miss_stall_s,
@@ -1327,6 +1727,9 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
              t->loop_mode[0] ? t->loop_mode : "off",
              (t->loop_mean_t > 0.0) ? t->loop_mean_t : 1.0,
              t->loop_p1_pct,
+             t->think_loop_broken ? "true" : "false",
+             (unsigned long long)t->visual_cache_hits,
+             (unsigned long long)t->visual_cache_misses,
              power_mode ? "turbo" : "idle",
              busy ? "true" : "false",
              backend ? backend : "cpu-ref");
@@ -1335,8 +1738,10 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
 
 /* ---- Server state ---- */
 struct q4_http_server {
-    q4_engine_t     *eng;
-    q4_adpf_hint_t  *adpf; /* BS-A1: optional Android 16 ADPF CPU+GPU session (non-owning) */
+    q4_engine_t       *eng;
+    q4_adpf_hint_t    *adpf;       /* BS-A1: optional Android 16 ADPF CPU+GPU session (non-owning) */
+    q4_agent_pool_t   *agent_pool; /* #1431: multi-slot Q4State pool & P0-preempting scheduler */
+    q4_visual_cache_t *vis_cache;  /* #1469: bounded content-hashed LRU Q4V1 embedding cache */
     q4_http_config_t cfg;
     char             host_copy[128];
     char             model_copy[128];
@@ -1398,6 +1803,16 @@ void q4_http_cancel_prewarm(q4_http_server_t *srv) {
     }
 }
 
+static void http_agent_abort_cb(void *user) {
+    q4_http_server_t *srv = (q4_http_server_t *)user;
+    if (!srv) return;
+    pthread_rwlock_rdlock(&srv->eng_rwlock);
+    if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
+        q4_engine_request_abort(srv->eng);
+    }
+    pthread_rwlock_unlock(&srv->eng_rwlock);
+}
+
 static void send_http_503_suspended(const q4_http_server_t *srv, int fd) {
     static const char k_body[] =
         "{\"error\":{\"message\":\"engine_suspended\",\"code\":\"engine_suspended\",\"dispatched\":false}}";
@@ -1412,7 +1827,7 @@ static void send_http_503_suspended(const q4_http_server_t *srv, int fd) {
                       "X-Harmony-Dispatch: not-dispatched\r\n"
                       "X-Harmony-Engine-Epoch: %llu\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                       "Cache-Control: no-cache\r\n"
                       "Connection: close\r\n\r\n",
@@ -1438,6 +1853,8 @@ void q4_http_get_prewarm_stats(const q4_http_server_t *srv, q4_http_prewarm_stat
 
 typedef struct sse_cb_ctx {
     int                   fd;
+    http_api_proto_t      proto;
+    q4_engine_t          *eng;
     const char           *model;
     const char           *backend;
     const q4_tokenizer_t *tok;
@@ -1446,6 +1863,7 @@ typedef struct sse_cb_ctx {
     long                  created;
     uint32_t              emitted;
     bool                  ok;
+    bool                  peer_disconnected;
     bool                  stream;
     bool                  want_logprobs;
     uint8_t               top_logprobs;
@@ -1455,7 +1873,23 @@ typedef struct sse_cb_ctx {
     size_t                cur_lp_delta_len;
     q4_tool_detector_t   *tool_det;
     q4_adpf_hint_t       *adpf;
+    q4_agent_pool_t      *agent_pool;
+    uint32_t              agent_slot_id;
+    bool                  yielded_for_p0;
     const q4_turn_timings_t *cur_tm;
+    int                   anth_open_block_idx;
+    int                   anth_open_block_kind;
+    uint32_t              anth_next_block_idx;
+    bool                  resp_reason_open;
+    uint32_t              resp_reason_out_idx;
+    bool                  resp_text_open;
+    uint32_t              resp_text_out_idx;
+    bool                  resp_fc_open;
+    uint32_t              resp_fc_out_idx;
+    uint32_t              resp_fc_call_idx;
+    char                  resp_fc_name[128];
+    uint32_t              resp_next_out_idx;
+    sbuf_t                resp_cur_fc_args;
     sbuf_t                acc_reason;
     sbuf_t                acc_content;
     sbuf_t                acc_logprobs;
@@ -1571,12 +2005,316 @@ static void sse_send_delta_json(sse_cb_ctx_t *sc, const char *delta_body, size_t
     sbuf_free(&b);
 }
 
+static void sse_send_event_json(sse_cb_ctx_t *sc, const char *event_name,
+                                const char *json_data, size_t json_len) {
+    if (!sc->ok || !sc->stream) return;
+    sbuf_t b = {0};
+    sbuf_puts(&b, "event: ");
+    sbuf_puts(&b, event_name);
+    sbuf_puts(&b, "\ndata: ");
+    sbuf_append(&b, json_data, json_len);
+    sbuf_puts(&b, "\n\n");
+    sc->ok = send_all(sc->fd, b.data, b.len);
+    sbuf_free(&b);
+}
+
+static void anth_close_open_block(sse_cb_ctx_t *sc) {
+    if (!sc || !sc->stream || sc->proto != PROTO_ANTHROPIC_MESSAGES) return;
+    if (sc->anth_open_block_idx < 0) return;
+    char jb[128];
+    int n = snprintf(jb, sizeof(jb), "{\"type\":\"content_block_stop\",\"index\":%d}",
+                     sc->anth_open_block_idx);
+    if (n > 0) sse_send_event_json(sc, "content_block_stop", jb, (size_t)n);
+    sc->anth_open_block_idx  = -1;
+    sc->anth_open_block_kind = 0;
+}
+
+static void anth_ensure_block(sse_cb_ctx_t *sc, int kind) {
+    if (!sc || !sc->stream || sc->proto != PROTO_ANTHROPIC_MESSAGES) return;
+    if (sc->anth_open_block_idx >= 0 && sc->anth_open_block_kind == kind) return;
+    anth_close_open_block(sc);
+    if (!sc->ok) return;
+    uint32_t idx = sc->anth_next_block_idx++;
+    char jb[192];
+    int n = 0;
+    if (kind == 1) {
+        n = snprintf(jb, sizeof(jb),
+                     "{\"type\":\"content_block_start\",\"index\":%u,"
+                     "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}", idx);
+    } else {
+        n = snprintf(jb, sizeof(jb),
+                     "{\"type\":\"content_block_start\",\"index\":%u,"
+                     "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}", idx);
+    }
+    if (n > 0) sse_send_event_json(sc, "content_block_start", jb, (size_t)n);
+    sc->anth_open_block_idx  = (int)idx;
+    sc->anth_open_block_kind = kind;
+}
+
+static void anth_emit_delta(sse_cb_ctx_t *sc, int kind, const char *delta, size_t len) {
+    if (!sc || !sc->ok || !sc->stream || !delta || len == 0u) return;
+    anth_ensure_block(sc, kind);
+    if (!sc->ok || sc->anth_open_block_idx < 0) return;
+    sbuf_t j = {0};
+    char pfx[160];
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"%s\",\"%s\":",
+             sc->anth_open_block_idx,
+             (kind == 1) ? "thinking_delta" : "text_delta",
+             (kind == 1) ? "thinking" : "text");
+    sbuf_puts(&j, pfx);
+    sbuf_json_str(&j, delta, len);
+    sbuf_puts(&j, "}}");
+    sse_send_event_json(sc, "content_block_delta", j.data, j.len);
+    sbuf_free(&j);
+}
+
+static void resp_close_reason_item(sse_cb_ctx_t *sc) {
+    if (!sc || !sc->stream || sc->proto != PROTO_OPENAI_RESPONSES || !sc->resp_reason_open) return;
+    uint32_t idx = sc->resp_reason_out_idx;
+    sbuf_t j = {0};
+    char pfx[192];
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.reasoning_text.done\",\"item_id\":\"rs_q4_%llu_%u\","
+             "\"output_index\":%u,\"content_index\":0,\"text\":",
+             (unsigned long long)sc->req_seq, idx, idx);
+    sbuf_puts(&j, pfx);
+    sbuf_json_str(&j, sc->acc_reason.data ? sc->acc_reason.data : "", sc->acc_reason.len);
+    sbuf_puts(&j, "}");
+    sse_send_event_json(sc, "response.reasoning_text.done", j.data, j.len);
+    sbuf_free(&j);
+
+    sbuf_t d = {0};
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.output_item.done\",\"output_index\":%u,"
+             "\"item\":{\"id\":\"rs_q4_%llu_%u\",\"type\":\"reasoning\",\"status\":\"completed\","
+             "\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":",
+             idx, (unsigned long long)sc->req_seq, idx);
+    sbuf_puts(&d, pfx);
+    sbuf_json_str(&d, sc->acc_reason.data ? sc->acc_reason.data : "", sc->acc_reason.len);
+    sbuf_puts(&d, "}]}}");
+    sse_send_event_json(sc, "response.output_item.done", d.data, d.len);
+    sbuf_free(&d);
+    sc->resp_reason_open = false;
+}
+
+static void resp_close_text_item(sse_cb_ctx_t *sc) {
+    if (!sc || !sc->stream || sc->proto != PROTO_OPENAI_RESPONSES || !sc->resp_text_open) return;
+    uint32_t idx = sc->resp_text_out_idx;
+    sbuf_t j = {0};
+    char pfx[192];
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.output_text.done\",\"item_id\":\"msg_q4_%llu_%u\","
+             "\"output_index\":%u,\"content_index\":0,\"text\":",
+             (unsigned long long)sc->req_seq, idx, idx);
+    sbuf_puts(&j, pfx);
+    sbuf_json_str(&j, sc->acc_content.data ? sc->acc_content.data : "", sc->acc_content.len);
+    sbuf_puts(&j, "}");
+    sse_send_event_json(sc, "response.output_text.done", j.data, j.len);
+    sbuf_free(&j);
+
+    sbuf_t d = {0};
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.output_item.done\",\"output_index\":%u,"
+             "\"item\":{\"id\":\"msg_q4_%llu_%u\",\"type\":\"message\",\"status\":\"completed\","
+             "\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
+             idx, (unsigned long long)sc->req_seq, idx);
+    sbuf_puts(&d, pfx);
+    sbuf_json_str(&d, sc->acc_content.data ? sc->acc_content.data : "", sc->acc_content.len);
+    sbuf_puts(&d, ",\"annotations\":[]}]}}");
+    sse_send_event_json(sc, "response.output_item.done", d.data, d.len);
+    sbuf_free(&d);
+    sc->resp_text_open = false;
+}
+
+static void resp_close_fc_item(sse_cb_ctx_t *sc) {
+    if (!sc || !sc->stream || sc->proto != PROTO_OPENAI_RESPONSES || !sc->resp_fc_open) return;
+    uint32_t idx  = sc->resp_fc_out_idx;
+    uint32_t cidx = sc->resp_fc_call_idx;
+    const char *args_s = (sc->resp_cur_fc_args.data && sc->resp_cur_fc_args.len > 0u)
+                       ? sc->resp_cur_fc_args.data : "{}";
+    size_t args_l = (sc->resp_cur_fc_args.data && sc->resp_cur_fc_args.len > 0u)
+                  ? sc->resp_cur_fc_args.len : 2u;
+    sbuf_t j = {0};
+    char pfx[192];
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_q4_%llu_%u\","
+             "\"output_index\":%u,\"arguments\":",
+             (unsigned long long)sc->req_seq, cidx, idx);
+    sbuf_puts(&j, pfx);
+    sbuf_json_str(&j, args_s, args_l);
+    sbuf_puts(&j, "}");
+    sse_send_event_json(sc, "response.function_call_arguments.done", j.data, j.len);
+    sbuf_free(&j);
+
+    sbuf_t d = {0};
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.output_item.done\",\"output_index\":%u,"
+             "\"item\":{\"id\":\"fc_q4_%llu_%u\",\"type\":\"function_call\","
+             "\"status\":\"completed\",\"call_id\":\"call_q4_%llu_%u\",\"name\":",
+             idx, (unsigned long long)sc->req_seq, cidx,
+             (unsigned long long)sc->req_seq, cidx);
+    sbuf_puts(&d, pfx);
+    sbuf_json_str(&d, sc->resp_fc_name, strlen(sc->resp_fc_name));
+    sbuf_puts(&d, ",\"arguments\":");
+    sbuf_json_str(&d, args_s, args_l);
+    sbuf_puts(&d, "}}");
+    sse_send_event_json(sc, "response.output_item.done", d.data, d.len);
+    sbuf_free(&d);
+    sc->resp_fc_open = false;
+    sc->resp_cur_fc_args.len = 0u;
+    if (sc->resp_cur_fc_args.data) sc->resp_cur_fc_args.data[0] = '\0';
+}
+
+static void resp_close_open_items(sse_cb_ctx_t *sc) {
+    resp_close_reason_item(sc);
+    resp_close_text_item(sc);
+    resp_close_fc_item(sc);
+}
+
+static void resp_emit_reason_delta(sse_cb_ctx_t *sc, const char *delta, size_t len) {
+    if (!sc || !sc->ok || !sc->stream || !delta || len == 0u) return;
+    if (!sc->resp_reason_open) {
+        resp_close_text_item(sc);
+        resp_close_fc_item(sc);
+        if (!sc->ok) return;
+        uint32_t idx = sc->resp_next_out_idx++;
+        sc->resp_reason_out_idx = idx;
+        sc->resp_reason_open    = true;
+        char jb[256];
+        int n = snprintf(jb, sizeof(jb),
+                         "{\"type\":\"response.output_item.added\",\"output_index\":%u,"
+                         "\"item\":{\"id\":\"rs_q4_%llu_%u\",\"type\":\"reasoning\","
+                         "\"status\":\"in_progress\",\"summary\":[],"
+                         "\"content\":[{\"type\":\"reasoning_text\",\"text\":\"\"}]}}",
+                         idx, (unsigned long long)sc->req_seq, idx);
+        if (n > 0) sse_send_event_json(sc, "response.output_item.added", jb, (size_t)n);
+    }
+    if (!sc->ok) return;
+    sbuf_append(&sc->acc_reason, delta, len);
+    sbuf_t j = {0};
+    char pfx[192];
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.reasoning_text.delta\",\"item_id\":\"rs_q4_%llu_%u\","
+             "\"output_index\":%u,\"content_index\":0,\"delta\":",
+             (unsigned long long)sc->req_seq, sc->resp_reason_out_idx, sc->resp_reason_out_idx);
+    sbuf_puts(&j, pfx);
+    sbuf_json_str(&j, delta, len);
+    sbuf_puts(&j, "}");
+    sse_send_event_json(sc, "response.reasoning_text.delta", j.data, j.len);
+    sbuf_free(&j);
+}
+
+static void resp_emit_text_delta(sse_cb_ctx_t *sc, const char *delta, size_t len) {
+    if (!sc || !sc->ok || !sc->stream || !delta || len == 0u) return;
+    if (!sc->resp_text_open) {
+        resp_close_reason_item(sc);
+        resp_close_fc_item(sc);
+        if (!sc->ok) return;
+        uint32_t idx = sc->resp_next_out_idx++;
+        sc->resp_text_out_idx = idx;
+        sc->resp_text_open    = true;
+        char jb[256];
+        int n = snprintf(jb, sizeof(jb),
+                         "{\"type\":\"response.output_item.added\",\"output_index\":%u,"
+                         "\"item\":{\"id\":\"msg_q4_%llu_%u\",\"type\":\"message\","
+                         "\"status\":\"in_progress\",\"role\":\"assistant\","
+                         "\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}}",
+                         idx, (unsigned long long)sc->req_seq, idx);
+        if (n > 0) sse_send_event_json(sc, "response.output_item.added", jb, (size_t)n);
+    }
+    if (!sc->ok) return;
+    sbuf_append(&sc->acc_content, delta, len);
+    sbuf_t j = {0};
+    char pfx[192];
+    snprintf(pfx, sizeof(pfx),
+             "{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_q4_%llu_%u\","
+             "\"output_index\":%u,\"content_index\":0,\"delta\":",
+             (unsigned long long)sc->req_seq, sc->resp_text_out_idx, sc->resp_text_out_idx);
+    sbuf_puts(&j, pfx);
+    sbuf_json_str(&j, delta, len);
+    sbuf_puts(&j, "}");
+    sse_send_event_json(sc, "response.output_text.delta", j.data, j.len);
+    sbuf_free(&j);
+}
+
+static void append_responses_object_json(sbuf_t *out, const sse_cb_ctx_t *sc,
+                                         const char *model_name, q4_finish_reason_t fr,
+                                         const q4_tool_detector_t *det, size_t n_tcalls,
+                                         int32_t n_prompt, uint32_t n_gen,
+                                         const q4_turn_timings_t *tm, uint32_t end_pmode) {
+    const char *status_s = (fr == Q4_FINISH_LENGTH) ? "incomplete" : "completed";
+    char head[320];
+    snprintf(head, sizeof(head),
+             "{\"id\":\"%s\",\"object\":\"response\",\"created_at\":%ld,"
+             "\"status\":\"%s\",\"model\":\"%s\",\"output\":[",
+             sc->id, sc->created, status_s, model_name);
+    sbuf_puts(out, head);
+    uint32_t out_n = 0u;
+    if (sc->acc_reason.len > 0u) {
+        char rpfx[224];
+        snprintf(rpfx, sizeof(rpfx),
+                 "{\"id\":\"rs_q4_%llu_%u\",\"type\":\"reasoning\",\"status\":\"completed\","
+                 "\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":",
+                 (unsigned long long)sc->req_seq, out_n);
+        sbuf_puts(out, rpfx);
+        sbuf_json_str(out, sc->acc_reason.data, sc->acc_reason.len);
+        sbuf_puts(out, "}]}");
+        out_n++;
+    }
+    if (sc->acc_content.len > 0u || n_tcalls == 0u) {
+        if (out_n > 0u) sbuf_puts(out, ",");
+        char mpfx[224];
+        snprintf(mpfx, sizeof(mpfx),
+                 "{\"id\":\"msg_q4_%llu_%u\",\"type\":\"message\",\"status\":\"completed\","
+                 "\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
+                 (unsigned long long)sc->req_seq, out_n);
+        sbuf_puts(out, mpfx);
+        sbuf_json_str(out, sc->acc_content.data ? sc->acc_content.data : "", sc->acc_content.len);
+        sbuf_puts(out, ",\"annotations\":[]}]}");
+        out_n++;
+    }
+    if (n_tcalls > 0u && det) {
+        for (size_t ci = 0u; ci < n_tcalls; ci++) {
+            const q4_tool_call_item_t *it = q4_tool_detector_call(det, ci);
+            if (!it) continue;
+            if (out_n > 0u) sbuf_puts(out, ",");
+            char fpfx[224];
+            snprintf(fpfx, sizeof(fpfx),
+                     "{\"id\":\"fc_q4_%llu_%u\",\"type\":\"function_call\",\"status\":\"completed\","
+                     "\"call_id\":\"call_q4_%llu_%u\",\"name\":",
+                     (unsigned long long)sc->req_seq, it->tool_index,
+                     (unsigned long long)sc->req_seq, it->tool_index);
+            sbuf_puts(out, fpfx);
+            sbuf_json_str(out, it->name ? it->name : "", it->name ? strlen(it->name) : 0u);
+            sbuf_puts(out, ",\"arguments\":");
+            sbuf_json_str(out, it->arguments_json ? it->arguments_json : "{}",
+                          it->arguments_json ? strlen(it->arguments_json) : 2u);
+            sbuf_puts(out, "}");
+            out_n++;
+        }
+    }
+    sbuf_puts(out, "],\"output_text\":");
+    sbuf_json_str(out, sc->acc_content.data ? sc->acc_content.data : "", sc->acc_content.len);
+    char tail[256];
+    snprintf(tail, sizeof(tail),
+             ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%u,\"total_tokens\":%u},\"timings\":",
+             n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+    sbuf_puts(out, tail);
+    format_timings_json(out, tm, sc->backend, false, end_pmode);
+    sbuf_puts(out, "}");
+}
+
 static void http_tool_evt_cb(void *user, const q4_tool_evt_t *ev) {
     sse_cb_ctx_t *sc = (sse_cb_ctx_t *)user;
     if (ev->kind == Q4_TEVT_NORMAL_TEXT) {
         if (ev->text && ev->text_len > 0) {
             if (!sc->stream) {
                 sbuf_append(&sc->acc_content, ev->text, ev->text_len);
+            } else if (sc->proto == PROTO_ANTHROPIC_MESSAGES) {
+                anth_emit_delta(sc, 2, ev->text, ev->text_len);
+            } else if (sc->proto == PROTO_OPENAI_RESPONSES) {
+                resp_emit_text_delta(sc, ev->text, ev->text_len);
             } else {
                 sbuf_t d = {0};
                 sbuf_puts(&d, "\"content\":");
@@ -1586,32 +2324,163 @@ static void http_tool_evt_cb(void *user, const q4_tool_evt_t *ev) {
             }
         }
     } else if (ev->kind == Q4_TEVT_CALL_OPEN && sc->stream) {
-        sbuf_t d = {0};
-        char cid[64];
-        snprintf(cid, sizeof(cid), "call_q4_%llu_%u",
-                 (unsigned long long)sc->req_seq, ev->call_index);
-        char pfx[160];
-        snprintf(pfx, sizeof(pfx),
-                 "\"tool_calls\":[{\"index\":%u,\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":",
-                 ev->call_index, cid);
-        sbuf_puts(&d, pfx);
-        sbuf_json_str(&d, ev->name ? ev->name : "", ev->name ? strlen(ev->name) : 0);
-        sbuf_puts(&d, ",\"arguments\":");
-        sbuf_json_str(&d, ev->text ? ev->text : "{", ev->text ? ev->text_len : 1);
-        sbuf_puts(&d, "}}]");
-        sse_send_delta_json(sc, d.data, d.len);
-        sbuf_free(&d);
+        if (sc->proto == PROTO_ANTHROPIC_MESSAGES) {
+            anth_close_open_block(sc);
+            if (!sc->ok) return;
+            uint32_t idx = sc->anth_next_block_idx++;
+            sc->anth_open_block_idx  = (int)idx;
+            sc->anth_open_block_kind = 3;
+            sbuf_t j = {0};
+            char pfx[192];
+            snprintf(pfx, sizeof(pfx),
+                     "{\"type\":\"content_block_start\",\"index\":%u,"
+                     "\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_q4_%llu_%u\",\"name\":",
+                     idx, (unsigned long long)sc->req_seq, ev->call_index);
+            sbuf_puts(&j, pfx);
+            sbuf_json_str(&j, ev->name ? ev->name : "", ev->name ? strlen(ev->name) : 0u);
+            sbuf_puts(&j, ",\"input\":{}}}");
+            sse_send_event_json(sc, "content_block_start", j.data, j.len);
+            sbuf_free(&j);
+            if (sc->ok && ev->text && ev->text_len > 0u) {
+                sbuf_t dj = {0};
+                snprintf(pfx, sizeof(pfx),
+                         "{\"type\":\"content_block_delta\",\"index\":%u,"
+                         "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":", idx);
+                sbuf_puts(&dj, pfx);
+                sbuf_json_str(&dj, ev->text, ev->text_len);
+                sbuf_puts(&dj, "}}");
+                sse_send_event_json(sc, "content_block_delta", dj.data, dj.len);
+                sbuf_free(&dj);
+            }
+        } else if (sc->proto == PROTO_OPENAI_RESPONSES) {
+            resp_close_open_items(sc);
+            if (!sc->ok) return;
+            uint32_t idx = sc->resp_next_out_idx++;
+            sc->resp_fc_open     = true;
+            sc->resp_fc_out_idx  = idx;
+            sc->resp_fc_call_idx = ev->call_index;
+            snprintf(sc->resp_fc_name, sizeof(sc->resp_fc_name), "%s", ev->name ? ev->name : "");
+            sc->resp_cur_fc_args.len = 0u;
+            if (sc->resp_cur_fc_args.data) sc->resp_cur_fc_args.data[0] = '\0';
+            sbuf_t j = {0};
+            char pfx[224];
+            snprintf(pfx, sizeof(pfx),
+                     "{\"type\":\"response.output_item.added\",\"output_index\":%u,"
+                     "\"item\":{\"id\":\"fc_q4_%llu_%u\",\"type\":\"function_call\","
+                     "\"status\":\"in_progress\",\"call_id\":\"call_q4_%llu_%u\",\"name\":",
+                     idx, (unsigned long long)sc->req_seq, ev->call_index,
+                     (unsigned long long)sc->req_seq, ev->call_index);
+            sbuf_puts(&j, pfx);
+            sbuf_json_str(&j, sc->resp_fc_name, strlen(sc->resp_fc_name));
+            sbuf_puts(&j, ",\"arguments\":\"\"}}");
+            sse_send_event_json(sc, "response.output_item.added", j.data, j.len);
+            sbuf_free(&j);
+            if (sc->ok && ev->text && ev->text_len > 0u) {
+                sbuf_append(&sc->resp_cur_fc_args, ev->text, ev->text_len);
+                sbuf_t dj = {0};
+                snprintf(pfx, sizeof(pfx),
+                         "{\"type\":\"response.function_call_arguments.delta\","
+                         "\"item_id\":\"fc_q4_%llu_%u\",\"output_index\":%u,\"delta\":",
+                         (unsigned long long)sc->req_seq, ev->call_index, idx);
+                sbuf_puts(&dj, pfx);
+                sbuf_json_str(&dj, ev->text, ev->text_len);
+                sbuf_puts(&dj, "}");
+                sse_send_event_json(sc, "response.function_call_arguments.delta", dj.data, dj.len);
+                sbuf_free(&dj);
+            }
+        } else {
+            sbuf_t d = {0};
+            char cid[64];
+            snprintf(cid, sizeof(cid), "call_q4_%llu_%u",
+                     (unsigned long long)sc->req_seq, ev->call_index);
+            char pfx[160];
+            snprintf(pfx, sizeof(pfx),
+                     "\"tool_calls\":[{\"index\":%u,\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":",
+                     ev->call_index, cid);
+            sbuf_puts(&d, pfx);
+            sbuf_json_str(&d, ev->name ? ev->name : "", ev->name ? strlen(ev->name) : 0);
+            sbuf_puts(&d, ",\"arguments\":");
+            sbuf_json_str(&d, ev->text ? ev->text : "{", ev->text ? ev->text_len : 1);
+            sbuf_puts(&d, "}}]");
+            sse_send_delta_json(sc, d.data, d.len);
+            sbuf_free(&d);
+        }
     } else if (ev->kind == Q4_TEVT_ARGS_DELTA && sc->stream && ev->text && ev->text_len > 0) {
-        sbuf_t d = {0};
-        char pfx[96];
-        snprintf(pfx, sizeof(pfx), "\"tool_calls\":[{\"index\":%u,\"function\":{\"arguments\":",
-                 ev->call_index);
-        sbuf_puts(&d, pfx);
-        sbuf_json_str(&d, ev->text, ev->text_len);
-        sbuf_puts(&d, "}}]");
-        sse_send_delta_json(sc, d.data, d.len);
-        sbuf_free(&d);
+        if (sc->proto == PROTO_ANTHROPIC_MESSAGES) {
+            if (sc->anth_open_block_idx >= 0 && sc->anth_open_block_kind == 3) {
+                sbuf_t dj = {0};
+                char pfx[160];
+                snprintf(pfx, sizeof(pfx),
+                         "{\"type\":\"content_block_delta\",\"index\":%d,"
+                         "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":",
+                         sc->anth_open_block_idx);
+                sbuf_puts(&dj, pfx);
+                sbuf_json_str(&dj, ev->text, ev->text_len);
+                sbuf_puts(&dj, "}}");
+                sse_send_event_json(sc, "content_block_delta", dj.data, dj.len);
+                sbuf_free(&dj);
+            }
+        } else if (sc->proto == PROTO_OPENAI_RESPONSES) {
+            if (sc->resp_fc_open) {
+                sbuf_append(&sc->resp_cur_fc_args, ev->text, ev->text_len);
+                sbuf_t dj = {0};
+                char pfx[192];
+                snprintf(pfx, sizeof(pfx),
+                         "{\"type\":\"response.function_call_arguments.delta\","
+                         "\"item_id\":\"fc_q4_%llu_%u\",\"output_index\":%u,\"delta\":",
+                         (unsigned long long)sc->req_seq, sc->resp_fc_call_idx, sc->resp_fc_out_idx);
+                sbuf_puts(&dj, pfx);
+                sbuf_json_str(&dj, ev->text, ev->text_len);
+                sbuf_puts(&dj, "}");
+                sse_send_event_json(sc, "response.function_call_arguments.delta", dj.data, dj.len);
+                sbuf_free(&dj);
+            }
+        } else {
+            sbuf_t d = {0};
+            char pfx[96];
+            snprintf(pfx, sizeof(pfx), "\"tool_calls\":[{\"index\":%u,\"function\":{\"arguments\":",
+                     ev->call_index);
+            sbuf_puts(&d, pfx);
+            sbuf_json_str(&d, ev->text, ev->text_len);
+            sbuf_puts(&d, "}}]");
+            sse_send_delta_json(sc, d.data, d.len);
+            sbuf_free(&d);
+        }
+    } else if (ev->kind == Q4_TEVT_CALL_DONE && sc->stream) {
+        if (sc->proto == PROTO_ANTHROPIC_MESSAGES && sc->anth_open_block_kind == 3) {
+            anth_close_open_block(sc);
+        } else if (sc->proto == PROTO_OPENAI_RESPONSES && sc->resp_fc_open) {
+            resp_close_fc_item(sc);
+        }
     }
+}
+
+static bool chat_check_agent_yield(sse_cb_ctx_t *sc) {
+    if (!sc) return false;
+    /* #1469: Sub-millisecond peer-disconnect cancellation (releases Hexagon DSP immediately!) */
+    if (!sc->ok || (sc->fd >= 0 && q4_http_socket_peer_disconnected(sc->fd))) {
+        sc->ok = false;
+        sc->peer_disconnected = true;
+        if (sc->eng) {
+            q4_engine_request_abort(sc->eng);
+            if (sc->agent_slot_id != Q4_AGENT_SLOT_INVALID) {
+                q4_engine_agent_signal_cancel_slot(sc->eng, sc->agent_slot_id);
+            }
+        }
+        return true;
+    }
+    if (sc->agent_pool && sc->agent_slot_id != Q4_AGENT_SLOT_INVALID &&
+        q4_agent_pool_should_yield(sc->agent_pool, sc->agent_slot_id)) {
+        sc->yielded_for_p0 = !q4_agent_pool_is_cancelled(sc->agent_pool, sc->agent_slot_id);
+        return true;
+    }
+    return false;
+}
+
+static bool chat_should_continue(sse_cb_ctx_t *sc) {
+    if (!sc) return false;
+    if (chat_check_agent_yield(sc)) return false;
+    return sc->ok;
 }
 
 static bool chat_token_cb(void *user, int32_t token_id, int kind,
@@ -1619,37 +2488,49 @@ static bool chat_token_cb(void *user, int32_t token_id, int kind,
                           const q4_turn_timings_t *tm) {
     sse_cb_ctx_t *sc = (sse_cb_ctx_t *)user;
     if (sc->adpf) q4_adpf_hint_report_work(sc->adpf, 0);
-    if (kind == 0 || len == 0) return true;
+    if (kind == 0 || len == 0) return chat_should_continue(sc);
     sc->cur_tm = tm;
 
     if (kind == 1) {
         if (!sc->stream) {
             sbuf_append(&sc->acc_reason, delta, len);
-            return true;
+            return chat_should_continue(sc);
         }
-        sbuf_t d = {0};
-        sbuf_puts(&d, "\"reasoning_content\":");
-        sbuf_json_str(&d, delta, len);
-        sse_send_delta_json(sc, d.data, d.len);
-        sbuf_free(&d);
-        return sc->ok;
+        if (sc->proto == PROTO_ANTHROPIC_MESSAGES) {
+            anth_emit_delta(sc, 1, delta, len);
+        } else if (sc->proto == PROTO_OPENAI_RESPONSES) {
+            resp_emit_reason_delta(sc, delta, len);
+        } else {
+            sbuf_t d = {0};
+            sbuf_puts(&d, "\"reasoning_content\":");
+            sbuf_json_str(&d, delta, len);
+            sse_send_delta_json(sc, d.data, d.len);
+            sbuf_free(&d);
+        }
+        return chat_should_continue(sc);
     }
 
     if (sc->tool_det) {
         bool keep_going = q4_tool_detector_push_token(sc->tool_det, token_id, kind, delta, len);
-        return sc->ok && keep_going;
+        return chat_should_continue(sc) && keep_going;
     }
 
     if (!sc->stream) {
         sbuf_append(&sc->acc_content, delta, len);
-        return true;
+        return chat_should_continue(sc);
     }
-    sbuf_t d = {0};
-    sbuf_puts(&d, "\"content\":");
-    sbuf_json_str(&d, delta, len);
-    sse_send_delta_json(sc, d.data, d.len);
-    sbuf_free(&d);
-    return sc->ok;
+    if (sc->proto == PROTO_ANTHROPIC_MESSAGES) {
+        anth_emit_delta(sc, 2, delta, len);
+    } else if (sc->proto == PROTO_OPENAI_RESPONSES) {
+        resp_emit_text_delta(sc, delta, len);
+    } else {
+        sbuf_t d = {0};
+        sbuf_puts(&d, "\"content\":");
+        sbuf_json_str(&d, delta, len);
+        sse_send_delta_json(sc, d.data, d.len);
+        sbuf_free(&d);
+    }
+    return chat_should_continue(sc);
 }
 
 static const char *finish_str(q4_finish_reason_t r) {
@@ -1794,19 +2675,30 @@ static int32_t encode_http_chat_ex(q4_tokenizer_t *tok, const chat_req_t *req,
     return np;
 }
 
-static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t blen) {
+static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size_t blen,
+                           http_api_proto_t proto,
+                           const char *agent_id_hdr, bool has_agent_hdr, q4_agent_prio_t agent_prio) {
     if (atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
         send_http_503_suspended(srv, fd);
         return;
     }
 
     chat_req_t req;
-    if (!parse_chat_req(body, blen, &srv->cfg, &req)) {
+    if (!parse_chat_req_ex(body, blen, &srv->cfg, proto, &req)) {
         send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
-                           "Invalid JSON or empty messages array");
+                           (proto == PROTO_OPENAI_RESPONSES)
+                               ? "Invalid JSON or empty input/messages"
+                               : "Invalid JSON or empty messages array");
         chat_req_free(&req);
         return;
     }
+
+    uint32_t slot_id = Q4_AGENT_SLOT_INVALID;
+    const bool have_slot = (srv->agent_pool != NULL) &&
+        (q4_agent_pool_register_or_get(srv->agent_pool,
+                                       has_agent_hdr ? agent_id_hdr : "default",
+                                       agent_prio, &slot_id) == Q4_AGENT_OK);
+    bool turn_held = false;
 
     if (req.img_error) {
         send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", req.img_err_msg);
@@ -1835,6 +2727,8 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
 
     q4_vis_span_t *vis_spans = NULL;
     uint32_t       n_vis_spans = 0u;
+    uint64_t       req_vis_hits = 0ULL;
+    uint64_t       req_vis_misses = 0ULL;
     int32_t       *prompt_ids = NULL;
     int32_t        n_prompt   = 0;
     bool           gen_locked = false;
@@ -1876,6 +2770,11 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
                 vopts.min_pixels = vopts.max_pixels;
             }
         }
+        /* #1476: Propagate user/Android VisionPreset budget into video pixel volume cap */
+        vopts.vid_max_pixels = q4_http_resolve_vid_max_pixels(
+            req.has_video_max_pixels, req.video_max_pixels,
+            req.has_vision_max_pixels, req.vision_max_pixels,
+            vopts.vid_max_pixels);
         bool all_predicted = true;
 
         for (size_t i = 0; i < req.n_msgs; i++) {
@@ -1996,9 +2895,22 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         pthread_rwlock_unlock(&srv->eng_rwlock);
 
         q4_http_cancel_prewarm(srv);
+        if (have_slot) {
+            int trc = q4_agent_pool_acquire_turn(srv->agent_pool, slot_id, agent_prio);
+            if (trc == Q4_AGENT_ERR_CANCELLED) {
+                for (uint32_t k = 0; k < n_dec_img; k++) q4_vis_image_free(&dec_imgs[k]);
+                for (uint32_t k = 0; k < n_dec_vid; k++) { q4_vis_video_frames_free(&dec_vids[k]); free(vid_ts[k]); }
+                free(prompt_ids);
+                chat_req_free(&req);
+                send_http_err_json(fd, 409, "Conflict", "agent_cancelled", "Agent request cancelled");
+                return;
+            }
+            if (trc == Q4_AGENT_OK) turn_held = true;
+        }
         pthread_mutex_lock(&srv->gen_mu);
         if (atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng) {
             pthread_mutex_unlock(&srv->gen_mu);
+            if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
             for (uint32_t k = 0; k < n_dec_img; k++) q4_vis_image_free(&dec_imgs[k]);
             for (uint32_t k = 0; k < n_dec_vid; k++) { q4_vis_video_frames_free(&dec_vids[k]); free(vid_ts[k]); }
             free(prompt_ids);
@@ -2009,6 +2921,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         gen_locked = true;
         tok = q4_engine_tokenizer(srv->eng);
         q4_engine_clear_abort(srv->eng);
+        if (have_slot) q4_engine_agent_clear_cancel_slot(srv->eng, slot_id);
         q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
         if (prompt_ids && n_prompt > 0) {
@@ -2019,10 +2932,33 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         uint32_t total_spans = 0u;
         bool enc_ok = true;
         for (uint32_t k = 0u; k < n_dec_img && enc_ok; k++) {
-            int erc = q4_engine_encode_vision_rgb(srv->eng, vp, dec_imgs[k].rgb,
-                                                  dec_imgs[k].w, dec_imgs[k].h, &vopts, &img_embs[k]);
+            q4_visual_cache_key_t vkey;
+            bool have_vkey = false;
+            bool cache_hit = false;
+            if (srv->vis_cache && dec_imgs[k].rgb && dec_imgs[k].w > 0u && dec_imgs[k].h > 0u) {
+                size_t rgb_len = (size_t)dec_imgs[k].w * (size_t)dec_imgs[k].h * 3u;
+                q4_visual_cache_make_key(dec_imgs[k].rgb, rgb_len, vp,
+                                         dec_imgs[k].w, dec_imgs[k].h, &vopts, &vkey);
+                have_vkey = true;
+                if (q4_visual_cache_get(srv->vis_cache, &vkey, &img_embs[k])) {
+                    cache_hit = true;
+                    req_vis_hits++;
+                }
+            }
+            if (!cache_hit) {
+                int erc = q4_engine_encode_vision_rgb(srv->eng, vp, dec_imgs[k].rgb,
+                                                      dec_imgs[k].w, dec_imgs[k].h, &vopts, &img_embs[k]);
+                if (erc != 0) {
+                    q4_vis_image_free(&dec_imgs[k]);
+                    enc_ok = false;
+                    break;
+                }
+                if (have_vkey && srv->vis_cache) {
+                    req_vis_misses++;
+                    (void)q4_visual_cache_put(srv->vis_cache, &vkey, &img_embs[k]);
+                }
+            }
             q4_vis_image_free(&dec_imgs[k]);
-            if (erc != 0) { enc_ok = false; break; }
             if (img_embs[k].n_tokens != img_descs[k].frame_seqlen) pred_match = false;
             img_descs[k].is_video     = false;
             img_descs[k].grid_t       = 1u;
@@ -2051,6 +2987,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
             q4_engine_ple_prefetch_clear(srv->eng);
             q4_adpf_hint_end_work(srv->adpf);
             pthread_mutex_unlock(&srv->gen_mu);
+            if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
             for (uint32_t r = 0u; r < n_dec_img; r++) q4_vis_image_free(&dec_imgs[r]);
             for (uint32_t r = 0u; r < n_dec_vid; r++) { q4_vis_video_frames_free(&dec_vids[r]); free(vid_ts[r]); }
             for (uint32_t r = 0u; r < n_enc_img; r++) q4_vis_emb_free(&img_embs[r]);
@@ -2065,17 +3002,18 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
             return;
         }
 
-        /* Dynamic heap vis_spans allocation (fixes F3 stack overflow on >16-frame videos!) */
+        /* Dynamic heap vis_spans allocation + independent image[]/video[] queues (#1476) */
         vis_spans = (q4_vis_span_t *)calloc(total_spans, sizeof(q4_vis_span_t));
         bool span_ok = (vis_spans != NULL);
         uint32_t sp_pos = 0u;
+        uint32_t n_img_spans = 0u, n_vid_spans = 0u;
         for (uint32_t k = 0u; k < n_enc_img && span_ok; k++) {
             int added = q4_vis_expand_emb_to_spans(&img_embs[k], vis_spans + sp_pos, total_spans - sp_pos);
-            if (added < 0) span_ok = false; else sp_pos += (uint32_t)added;
+            if (added < 0) span_ok = false; else { sp_pos += (uint32_t)added; n_img_spans += (uint32_t)added; }
         }
         for (uint32_t k = 0u; k < n_enc_vid && span_ok; k++) {
             int added = q4_vis_expand_emb_to_spans(&vid_embs[k], vis_spans + sp_pos, total_spans - sp_pos);
-            if (added < 0) span_ok = false; else sp_pos += (uint32_t)added;
+            if (added < 0) span_ok = false; else { sp_pos += (uint32_t)added; n_vid_spans += (uint32_t)added; }
         }
         n_vis_spans = sp_pos;
 
@@ -2088,8 +3026,12 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
                 n_prompt = encode_http_chat_ex(tok, &req, img_descs, n_enc_img, vid_descs, n_enc_vid, &prompt_ids);
             }
         }
-        req.gp.vis_spans   = vis_spans;
-        req.gp.n_vis_spans = n_vis_spans;
+        req.gp.vis_spans         = vis_spans;
+        req.gp.n_vis_spans       = n_vis_spans;
+        req.gp.vis_image_spans   = (n_img_spans > 0u) ? vis_spans : NULL;
+        req.gp.n_vis_image_spans = n_img_spans;
+        req.gp.vis_video_spans   = (n_vid_spans > 0u) ? (vis_spans + n_img_spans) : NULL;
+        req.gp.n_vis_video_spans = n_vid_spans;
     } else {
         n_prompt = encode_http_chat_ex(tok, &req, NULL, 0u, NULL, 0u, &prompt_ids);
         pthread_rwlock_unlock(&srv->eng_rwlock);
@@ -2104,6 +3046,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
             q4_adpf_hint_end_work(srv->adpf);
             pthread_mutex_unlock(&srv->gen_mu);
         }
+        if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
         free(vis_spans);
         for (uint32_t k = 0u; k < n_enc_img; k++) q4_vis_emb_free(&img_embs[k]);
         for (uint32_t k = 0u; k < n_enc_vid; k++) q4_vis_emb_free(&vid_embs[k]);
@@ -2116,9 +3059,23 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
 
     if (!gen_locked) {
         q4_http_cancel_prewarm(srv);
+        if (have_slot) {
+            int trc = q4_agent_pool_acquire_turn(srv->agent_pool, slot_id, agent_prio);
+            if (trc == Q4_AGENT_ERR_CANCELLED) {
+                free(vis_spans);
+                for (uint32_t k = 0u; k < n_enc_img; k++) q4_vis_emb_free(&img_embs[k]);
+                for (uint32_t k = 0u; k < n_enc_vid; k++) q4_vis_emb_free(&vid_embs[k]);
+                free(prompt_ids);
+                chat_req_free(&req);
+                send_http_err_json(fd, 409, "Conflict", "agent_cancelled", "Agent request cancelled");
+                return;
+            }
+            if (trc == Q4_AGENT_OK) turn_held = true;
+        }
         pthread_mutex_lock(&srv->gen_mu);
         if (atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng) {
             pthread_mutex_unlock(&srv->gen_mu);
+            if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
             free(vis_spans);
             for (uint32_t k = 0u; k < n_enc_img; k++) q4_vis_emb_free(&img_embs[k]);
             for (uint32_t k = 0u; k < n_enc_vid; k++) q4_vis_emb_free(&vid_embs[k]);
@@ -2128,7 +3085,11 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
             return;
         }
         tok = q4_engine_tokenizer(srv->eng);
+        if (turn_held && have_slot && n_vis_spans == 0u) {
+            (void)q4_agent_pool_switch_to_slot(srv->agent_pool, srv->eng, slot_id, NULL);
+        }
         q4_engine_clear_abort(srv->eng);
+        if (have_slot) q4_engine_agent_clear_cancel_slot(srv->eng, slot_id);
         /* Tandem wake (#72/#83): restore MAX turbo DCVS corner before active generation */
         q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
@@ -2185,23 +3146,36 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
 
     sse_cb_ctx_t sc;
     memset(&sc, 0, sizeof(sc));
-    sc.fd            = fd;
-    sc.model         = srv->model_copy;
-    sc.backend       = hw ? hw->backend : "cpu-ref";
-    sc.tok           = tok;
-    sc.created       = (long)time(NULL);
-    sc.ok            = true;
-    sc.stream        = req.stream;
-    sc.want_logprobs = req.want_logprobs;
-    sc.top_logprobs  = req.top_logprobs;
-    sc.adpf          = srv->adpf;
+    sc.fd                   = fd;
+    sc.proto                = proto;
+    sc.eng                  = srv->eng;
+    sc.model                = srv->model_copy;
+    sc.backend              = hw ? hw->backend : "cpu-ref";
+    sc.tok                  = tok;
+    sc.created              = (long)time(NULL);
+    sc.ok                   = !q4_http_socket_peer_disconnected(fd);
+    sc.peer_disconnected    = !sc.ok;
+    sc.stream               = req.stream;
+    sc.want_logprobs        = req.want_logprobs;
+    sc.top_logprobs         = req.top_logprobs;
+    sc.adpf                 = srv->adpf;
+    sc.agent_pool           = have_slot ? srv->agent_pool : NULL;
+    sc.agent_slot_id        = have_slot ? slot_id : Q4_AGENT_SLOT_INVALID;
+    sc.anth_open_block_idx  = -1;
+    sc.anth_open_block_kind = 0;
     if (req.want_logprobs) {
         req.gp.logprob_cb      = chat_logprob_cb;
         req.gp.logprob_cb_user = &sc;
     }
     uint64_t seq = atomic_fetch_add_explicit(&srv->req_seq, 1, memory_order_relaxed) + 1;
     sc.req_seq = seq;
-    snprintf(sc.id, sizeof(sc.id), "chatcmpl-q4-%llu", (unsigned long long)seq);
+    if (proto == PROTO_ANTHROPIC_MESSAGES) {
+        snprintf(sc.id, sizeof(sc.id), "msg_q4_%llu", (unsigned long long)seq);
+    } else if (proto == PROTO_OPENAI_RESPONSES) {
+        snprintf(sc.id, sizeof(sc.id), "resp_q4_%llu", (unsigned long long)seq);
+    } else {
+        snprintf(sc.id, sizeof(sc.id), "chatcmpl-q4-%llu", (unsigned long long)seq);
+    }
 
     q4_tool_detector_t *det = NULL;
     if (active_tools) {
@@ -2222,7 +3196,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         sc.tool_det = det;
     }
 
-    if (req.stream) {
+    if (req.stream && sc.ok) {
         const char *shdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -2231,6 +3205,24 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
             "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
         sc.ok = send_all(fd, shdr, strlen(shdr));
+        if (sc.ok && proto == PROTO_ANTHROPIC_MESSAGES) {
+            char ms[384];
+            int mn = snprintf(ms, sizeof(ms),
+                              "{\"type\":\"message_start\",\"message\":{\"id\":\"%s\","
+                              "\"type\":\"message\",\"role\":\"assistant\",\"model\":\"%s\","
+                              "\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,"
+                              "\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}}",
+                              sc.id, srv->model_copy, n_prompt);
+            if (mn > 0) sse_send_event_json(&sc, "message_start", ms, (size_t)mn);
+        } else if (sc.ok && proto == PROTO_OPENAI_RESPONSES) {
+            char rc[384];
+            int rn = snprintf(rc, sizeof(rc),
+                              "{\"type\":\"response.created\",\"response\":{\"id\":\"%s\","
+                              "\"object\":\"response\",\"created_at\":%ld,"
+                              "\"status\":\"in_progress\",\"model\":\"%s\",\"output\":[]}}",
+                              sc.id, sc.created, srv->model_copy);
+            if (rn > 0) sse_send_event_json(&sc, "response.created", rc, (size_t)rn);
+        }
     }
 
     if (det && sc.ok && req.gp.think_effort == Q4_THINK_OFF &&
@@ -2243,10 +3235,82 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
     q4_turn_timings_t tm;
     memset(&tm, 0, sizeof(tm));
     q4_finish_reason_t fr = Q4_FINISH_ABORT;
-    if (sc.ok) {
-        fr = q4_generate(srv->eng, prompt_ids, (uint32_t)n_prompt, &req.gp,
-                         chat_token_cb, &sc, NULL, &n_gen, &tm);
+    bool gen_still_locked = true;
+    const uint32_t orig_max_tokens = (req.gp.max_tokens > 0) ? (uint32_t)req.gp.max_tokens : 512u;
+    uint32_t cur_n_prompt = (uint32_t)n_prompt;
+    int32_t *slice_out = (turn_held && have_slot && agent_prio != Q4_AGENT_PRIO_P0_USER_VOICE)
+                       ? (int32_t *)malloc((size_t)orig_max_tokens * sizeof(int32_t))
+                       : NULL;
+    if (have_slot && srv->agent_pool) {
+        (void)q4_agent_pool_set_prefix_lineage(srv->agent_pool, slot_id,
+                                               q4_agent_hash_l0_prefix(prompt_ids, cur_n_prompt),
+                                               0u, cur_n_prompt);
     }
+    for (;;) {
+        uint32_t rem_toks = (orig_max_tokens > n_gen) ? (orig_max_tokens - n_gen) : 0u;
+        if (rem_toks == 0u) { fr = Q4_FINISH_LENGTH; break; }
+        req.gp.max_tokens = rem_toks;
+        sc.yielded_for_p0 = false;
+        uint32_t slice_gen = 0u;
+        q4_turn_timings_t slice_tm;
+        memset(&slice_tm, 0, sizeof(slice_tm));
+        if (sc.ok) {
+            fr = q4_generate(srv->eng, prompt_ids, cur_n_prompt, &req.gp,
+                             chat_token_cb, &sc, slice_out, &slice_gen, &slice_tm);
+        }
+        n_gen += slice_gen;
+        tm = slice_tm;
+        tm.gen_tokens          = n_gen;
+        tm.visual_cache_hits   = req_vis_hits;
+        tm.visual_cache_misses = req_vis_misses;
+        if (!sc.yielded_for_p0 || !sc.ok || !turn_held || !have_slot ||
+            fr != Q4_FINISH_ABORT || n_gen >= orig_max_tokens ||
+            q4_agent_pool_is_cancelled(srv->agent_pool, slot_id) ||
+            atomic_load_explicit(&srv->stop, memory_order_acquire) ||
+            atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
+            break;
+        }
+        /* #1431 P0 preemption yield: append generated tokens, export Q4State, yield runner to P0! */
+        if (slice_out && slice_gen > 0u) {
+            int32_t *grown = (int32_t *)realloc(prompt_ids, (size_t)(cur_n_prompt + slice_gen) * sizeof(int32_t));
+            if (!grown) break;
+            memcpy(grown + cur_n_prompt, slice_out, (size_t)slice_gen * sizeof(int32_t));
+            prompt_ids    = grown;
+            cur_n_prompt += slice_gen;
+        }
+        q4_prefix_state_t pre_snap;
+        memset(&pre_snap, 0, sizeof(pre_snap));
+        bool have_snap = (q4_engine_export_state(srv->eng, prompt_ids, cur_n_prompt, &pre_snap) == 0);
+        (void)q4_agent_pool_mark_preempted(srv->agent_pool, slot_id, prompt_ids, cur_n_prompt,
+                                           have_snap ? &pre_snap : NULL);
+        turn_held = false;
+        q4_adpf_hint_end_work(srv->adpf);
+        pthread_mutex_unlock(&srv->gen_mu);
+        gen_still_locked = false;
+
+        int rrc = q4_agent_pool_acquire_turn(srv->agent_pool, slot_id, agent_prio);
+        if (rrc != Q4_AGENT_OK) {
+            fr = Q4_FINISH_ABORT;
+            break;
+        }
+        turn_held = true;
+        pthread_mutex_lock(&srv->gen_mu);
+        gen_still_locked = true;
+        if (atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng) {
+            fr = Q4_FINISH_ABORT;
+            break;
+        }
+        tok = q4_engine_tokenizer(srv->eng);
+        sc.tok = tok;
+        sc.eng = srv->eng;
+        (void)q4_agent_pool_switch_to_slot(srv->agent_pool, srv->eng, slot_id, NULL);
+        q4_engine_clear_abort(srv->eng);
+        if (have_slot) q4_engine_agent_clear_cancel_slot(srv->eng, slot_id);
+        q4_engine_touch_activity(srv->eng);
+        q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
+    }
+    free(slice_out);
+    const uint32_t end_pmode = (gen_still_locked && srv->eng) ? q4_engine_get_power_mode(srv->eng) : 0u;
     if (det) {
         q4_tool_detector_finish(det, fr == Q4_FINISH_LENGTH);
     }
@@ -2256,117 +3320,243 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
 
     size_t n_tcalls = det ? q4_tool_detector_call_count(det) : 0u;
     const char *eff_finish = finish_str(fr);
-    if (n_tcalls > 0u &&
-        (fr == Q4_FINISH_STOP || (fr == Q4_FINISH_ABORT && det && q4_tool_detector_stopped_parallel(det)))) {
+    const bool stopped_for_tools = (n_tcalls > 0u &&
+        (fr == Q4_FINISH_STOP ||
+         (fr == Q4_FINISH_ABORT && det &&
+          (q4_tool_detector_stopped_parallel(det) || q4_tool_detector_stopped_dup_loop(det)))));
+    if (stopped_for_tools) {
         eff_finish = "tool_calls";
     }
+    const char *anth_stop = stopped_for_tools ? "tool_use"
+                          : ((fr == Q4_FINISH_LENGTH) ? "max_tokens" : "end_turn");
 
     if (req.stream && sc.ok) {
-        sbuf_t endb = {0};
-        char tail[512];
-        if (req.stream_include_usage) {
-            /* #442: OpenAI stream_options.include_usage=true: finish chunk (usage:null)
-             * followed by a dedicated final usage chunk (choices:[]) right before [DONE]. */
-            snprintf(tail, sizeof(tail),
-                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
-                     "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
-                     "\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":null,\"timings\":",
-                     sc.id, sc.created, srv->model_copy, eff_finish);
-            sbuf_puts(&endb, tail);
-            format_timings_json(&endb, &tm, sc.backend, false, q4_engine_get_power_mode(srv->eng));
-            sbuf_puts(&endb, "}\n\n");
-            char uchunk[384];
-            snprintf(uchunk, sizeof(uchunk),
-                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
-                     "\"created\":%ld,\"model\":\"%s\",\"choices\":[],"
-                     "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%u,\"total_tokens\":%u}}\n\n"
-                     "data: [DONE]\n\n",
-                     sc.id, sc.created, srv->model_copy,
-                     n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
-            sbuf_puts(&endb, uchunk);
-        } else {
-            snprintf(tail, sizeof(tail),
-                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
-                     "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
-                     "\"delta\":{},\"finish_reason\":\"%s\"}],"
-                     "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%u,\"total_tokens\":%u},"
-                     "\"timings\":",
-                     sc.id, sc.created, srv->model_copy, eff_finish,
-                     n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
-            sbuf_puts(&endb, tail);
-            format_timings_json(&endb, &tm, sc.backend, false, q4_engine_get_power_mode(srv->eng));
-            sbuf_puts(&endb, "}\n\ndata: [DONE]\n\n");
-        }
-        (void)send_all(fd, endb.data, endb.len);
-        sbuf_free(&endb);
-    } else if (!req.stream) {
-        sbuf_t resp = {0};
-        char head[320];
-        snprintf(head, sizeof(head),
-                 "{\"id\":\"%s\",\"object\":\"chat.completion\","
-                 "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
-                 "\"message\":{\"role\":\"assistant\",\"content\":",
-                 sc.id, sc.created, srv->model_copy);
-        sbuf_puts(&resp, head);
-        if (n_tcalls > 0u && sc.acc_content.len == 0u) {
-            sbuf_puts(&resp, "null");
-        } else {
-            sbuf_json_str(&resp, sc.acc_content.data ? sc.acc_content.data : "", sc.acc_content.len);
-        }
-        if (sc.acc_reason.len > 0) {
-            sbuf_puts(&resp, ",\"reasoning_content\":");
-            sbuf_json_str(&resp, sc.acc_reason.data, sc.acc_reason.len);
-        }
-        if (n_tcalls > 0u && det) {
-            sbuf_puts(&resp, ",\"tool_calls\":[");
-            for (size_t ci = 0; ci < n_tcalls; ci++) {
-                const q4_tool_call_item_t *it = q4_tool_detector_call(det, ci);
-                char cid[64];
-                snprintf(cid, sizeof(cid), "call_q4_%llu_%u",
-                         (unsigned long long)seq, it->tool_index);
-                if (ci > 0) sbuf_puts(&resp, ",");
-                sbuf_puts(&resp, "{\"id\":\"");
-                sbuf_puts(&resp, cid);
-                sbuf_puts(&resp, "\",\"type\":\"function\",\"function\":{\"name\":");
-                sbuf_json_str(&resp, it->name ? it->name : "", it->name ? strlen(it->name) : 0);
-                sbuf_puts(&resp, ",\"arguments\":");
-                sbuf_json_str(&resp, it->arguments_json ? it->arguments_json : "{}",
-                              it->arguments_json ? strlen(it->arguments_json) : 2);
-                sbuf_puts(&resp, "}}");
+        if (proto == PROTO_ANTHROPIC_MESSAGES) {
+            anth_close_open_block(&sc);
+            if (sc.ok) {
+                sbuf_t md = {0};
+                char pfx[256];
+                snprintf(pfx, sizeof(pfx),
+                         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\","
+                         "\"stop_sequence\":null},\"usage\":{\"output_tokens\":%u},\"timings\":",
+                         anth_stop, n_gen);
+                sbuf_puts(&md, pfx);
+                format_timings_json(&md, &tm, sc.backend, false, end_pmode);
+                sbuf_puts(&md, "}");
+                sse_send_event_json(&sc, "message_delta", md.data, md.len);
+                sbuf_free(&md);
             }
-            sbuf_puts(&resp, "]");
-        }
-        if (req.want_logprobs) {
-            sbuf_puts(&resp, "},\"logprobs\":{\"content\":[");
-            if (sc.acc_logprobs.data && sc.acc_logprobs.len > 0u) {
-                sbuf_append(&resp, sc.acc_logprobs.data, sc.acc_logprobs.len);
+            if (sc.ok) {
+                const char *ms = "{\"type\":\"message_stop\"}";
+                sse_send_event_json(&sc, "message_stop", ms, strlen(ms));
             }
-            sbuf_puts(&resp, "]}");
+        } else if (proto == PROTO_OPENAI_RESPONSES) {
+            resp_close_open_items(&sc);
+            if (sc.ok) {
+                sbuf_t rc = {0};
+                sbuf_puts(&rc, "{\"type\":\"response.completed\",\"response\":");
+                append_responses_object_json(&rc, &sc, srv->model_copy, fr, det, n_tcalls,
+                                             n_prompt, n_gen, &tm, end_pmode);
+                sbuf_puts(&rc, "}");
+                sse_send_event_json(&sc, "response.completed", rc.data, rc.len);
+                sbuf_free(&rc);
+            }
+        } else {
+            sbuf_t endb = {0};
+            char tail[512];
+            if (req.stream_include_usage) {
+                /* #442: OpenAI stream_options.include_usage=true: finish chunk (usage:null)
+                 * followed by a dedicated final usage chunk (choices:[]) right before [DONE]. */
+                snprintf(tail, sizeof(tail),
+                         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                         "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
+                         "\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":null,\"timings\":",
+                         sc.id, sc.created, srv->model_copy, eff_finish);
+                sbuf_puts(&endb, tail);
+                format_timings_json(&endb, &tm, sc.backend, false, end_pmode);
+                sbuf_puts(&endb, "}\n\n");
+                char uchunk[384];
+                snprintf(uchunk, sizeof(uchunk),
+                         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                         "\"created\":%ld,\"model\":\"%s\",\"choices\":[],"
+                         "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%u,\"total_tokens\":%u}}\n\n"
+                         "data: [DONE]\n\n",
+                         sc.id, sc.created, srv->model_copy,
+                         n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+                sbuf_puts(&endb, uchunk);
+            } else {
+                snprintf(tail, sizeof(tail),
+                         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                         "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
+                         "\"delta\":{},\"finish_reason\":\"%s\"}],"
+                         "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%u,\"total_tokens\":%u},"
+                         "\"timings\":",
+                         sc.id, sc.created, srv->model_copy, eff_finish,
+                         n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+                sbuf_puts(&endb, tail);
+                format_timings_json(&endb, &tm, sc.backend, false, end_pmode);
+                sbuf_puts(&endb, "}\n\ndata: [DONE]\n\n");
+            }
+            (void)send_all(fd, endb.data, endb.len);
+            sbuf_free(&endb);
+        }
+    } else if (!req.stream && sc.ok) {
+        if (proto == PROTO_ANTHROPIC_MESSAGES) {
+            sbuf_t resp = {0};
+            char head[256];
+            snprintf(head, sizeof(head),
+                     "{\"id\":\"%s\",\"type\":\"message\",\"role\":\"assistant\","
+                     "\"model\":\"%s\",\"content\":[",
+                     sc.id, srv->model_copy);
+            sbuf_puts(&resp, head);
+            uint32_t bn = 0u;
+            if (sc.acc_reason.len > 0u) {
+                sbuf_puts(&resp, "{\"type\":\"thinking\",\"thinking\":");
+                sbuf_json_str(&resp, sc.acc_reason.data, sc.acc_reason.len);
+                sbuf_puts(&resp, "}");
+                bn++;
+            }
+            if (sc.acc_content.len > 0u || (bn == 0u && n_tcalls == 0u)) {
+                if (bn > 0u) sbuf_puts(&resp, ",");
+                sbuf_puts(&resp, "{\"type\":\"text\",\"text\":");
+                sbuf_json_str(&resp, sc.acc_content.data ? sc.acc_content.data : "", sc.acc_content.len);
+                sbuf_puts(&resp, "}");
+                bn++;
+            }
+            if (n_tcalls > 0u && det) {
+                for (size_t ci = 0u; ci < n_tcalls; ci++) {
+                    const q4_tool_call_item_t *it = q4_tool_detector_call(det, ci);
+                    if (!it) continue;
+                    if (bn > 0u) sbuf_puts(&resp, ",");
+                    char cid[64];
+                    snprintf(cid, sizeof(cid), "toolu_q4_%llu_%u",
+                             (unsigned long long)seq, it->tool_index);
+                    sbuf_puts(&resp, "{\"type\":\"tool_use\",\"id\":\"");
+                    sbuf_puts(&resp, cid);
+                    sbuf_puts(&resp, "\",\"name\":");
+                    sbuf_json_str(&resp, it->name ? it->name : "", it->name ? strlen(it->name) : 0u);
+                    sbuf_puts(&resp, ",\"input\":");
+                    const char *aj = (it->arguments_json && it->arguments_json[0] == '{')
+                                   ? it->arguments_json : "{}";
+                    sbuf_puts(&resp, aj);
+                    sbuf_puts(&resp, "}");
+                    bn++;
+                }
+            }
             char tail[256];
             snprintf(tail, sizeof(tail),
-                     ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
-                     "\"completion_tokens\":%u,\"total_tokens\":%u},\"timings\":",
-                     eff_finish, n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+                     "],\"stop_reason\":\"%s\",\"stop_sequence\":null,"
+                     "\"usage\":{\"input_tokens\":%d,\"output_tokens\":%u},\"timings\":",
+                     anth_stop, n_prompt, n_gen);
             sbuf_puts(&resp, tail);
+            format_timings_json(&resp, &tm, sc.backend, false, end_pmode);
+            sbuf_puts(&resp, "}");
+            send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", resp.data, resp.len);
+            sbuf_free(&resp);
+        } else if (proto == PROTO_OPENAI_RESPONSES) {
+            sbuf_t resp = {0};
+            append_responses_object_json(&resp, &sc, srv->model_copy, fr, det, n_tcalls,
+                                         n_prompt, n_gen, &tm, end_pmode);
+            send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", resp.data, resp.len);
+            sbuf_free(&resp);
         } else {
-            char tail[256];
-            snprintf(tail, sizeof(tail),
-                     "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
-                     "\"completion_tokens\":%u,\"total_tokens\":%u},\"timings\":",
-                     eff_finish, n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
-            sbuf_puts(&resp, tail);
+            sbuf_t resp = {0};
+            char head[320];
+            snprintf(head, sizeof(head),
+                     "{\"id\":\"%s\",\"object\":\"chat.completion\","
+                     "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
+                     "\"message\":{\"role\":\"assistant\",\"content\":",
+                     sc.id, sc.created, srv->model_copy);
+            sbuf_puts(&resp, head);
+            if (n_tcalls > 0u && sc.acc_content.len == 0u) {
+                sbuf_puts(&resp, "null");
+            } else {
+                sbuf_json_str(&resp, sc.acc_content.data ? sc.acc_content.data : "", sc.acc_content.len);
+            }
+            if (sc.acc_reason.len > 0) {
+                sbuf_puts(&resp, ",\"reasoning_content\":");
+                sbuf_json_str(&resp, sc.acc_reason.data, sc.acc_reason.len);
+            }
+            if (n_tcalls > 0u && det) {
+                sbuf_puts(&resp, ",\"tool_calls\":[");
+                for (size_t ci = 0; ci < n_tcalls; ci++) {
+                    const q4_tool_call_item_t *it = q4_tool_detector_call(det, ci);
+                    char cid[64];
+                    snprintf(cid, sizeof(cid), "call_q4_%llu_%u",
+                             (unsigned long long)seq, it->tool_index);
+                    if (ci > 0) sbuf_puts(&resp, ",");
+                    sbuf_puts(&resp, "{\"id\":\"");
+                    sbuf_puts(&resp, cid);
+                    sbuf_puts(&resp, "\",\"type\":\"function\",\"function\":{\"name\":");
+                    sbuf_json_str(&resp, it->name ? it->name : "", it->name ? strlen(it->name) : 0);
+                    sbuf_puts(&resp, ",\"arguments\":");
+                    sbuf_json_str(&resp, it->arguments_json ? it->arguments_json : "{}",
+                                  it->arguments_json ? strlen(it->arguments_json) : 2);
+                    sbuf_puts(&resp, "}}");
+                }
+                sbuf_puts(&resp, "]");
+            }
+            if (req.want_logprobs) {
+                sbuf_puts(&resp, "},\"logprobs\":{\"content\":[");
+                if (sc.acc_logprobs.data && sc.acc_logprobs.len > 0u) {
+                    sbuf_append(&resp, sc.acc_logprobs.data, sc.acc_logprobs.len);
+                }
+                sbuf_puts(&resp, "]}");
+                char tail[256];
+                snprintf(tail, sizeof(tail),
+                         ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
+                         "\"completion_tokens\":%u,\"total_tokens\":%u},\"timings\":",
+                         eff_finish, n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+                sbuf_puts(&resp, tail);
+            } else {
+                char tail[256];
+                snprintf(tail, sizeof(tail),
+                         "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
+                         "\"completion_tokens\":%u,\"total_tokens\":%u},\"timings\":",
+                         eff_finish, n_prompt, n_gen, (uint32_t)n_prompt + n_gen);
+                sbuf_puts(&resp, tail);
+            }
+            format_timings_json(&resp, &tm, sc.backend, false, end_pmode);
+            sbuf_puts(&resp, "}");
+            send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", resp.data, resp.len);
+            sbuf_free(&resp);
         }
-        format_timings_json(&resp, &tm, sc.backend, false, q4_engine_get_power_mode(srv->eng));
-        sbuf_puts(&resp, "}");
-        send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", resp.data, resp.len);
-        sbuf_free(&resp);
     }
 
-    q4_engine_touch_activity(srv->eng);
-    q4_adpf_hint_end_work(srv->adpf);
-    pthread_mutex_unlock(&srv->gen_mu);
+    if (gen_still_locked) {
+        if (srv->eng && sc.peer_disconnected) {
+            if (have_slot) q4_engine_agent_clear_cancel_slot(srv->eng, slot_id);
+            q4_engine_clear_abort(srv->eng);
+        }
+        if (turn_held && have_slot && srv->agent_pool) {
+            bool keep_hot = false;
+            if (!sc.peer_disconnected && has_agent_hdr && srv->eng && n_vis_spans == 0u) {
+                q4_agent_pool_stats_t ps;
+                q4_agent_pool_get_stats(srv->agent_pool, &ps);
+                if (ps.active_slots >= 2u) {
+                    q4_prefix_state_t end_snap;
+                    memset(&end_snap, 0, sizeof(end_snap));
+                    if (q4_engine_export_state(srv->eng, prompt_ids, cur_n_prompt, &end_snap) == 0) {
+                        if (q4_agent_pool_save_slot_state(srv->agent_pool, slot_id,
+                                                          prompt_ids, cur_n_prompt,
+                                                          &end_snap) == Q4_AGENT_OK) {
+                            keep_hot = true;
+                        }
+                    }
+                }
+            }
+            (void)q4_agent_pool_release_turn(srv->agent_pool, slot_id, keep_hot);
+            turn_held = false;
+        }
+        if (srv->eng) q4_engine_touch_activity(srv->eng);
+        q4_adpf_hint_end_work(srv->adpf);
+        pthread_mutex_unlock(&srv->gen_mu);
+    } else if (turn_held && have_slot && srv->agent_pool) {
+        (void)q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
+    }
     q4_tool_detector_destroy(det);
     free(forced_pt);
+    sbuf_free(&sc.resp_cur_fc_args);
     sbuf_free(&sc.acc_reason);
     sbuf_free(&sc.acc_content);
     sbuf_free(&sc.acc_logprobs);
@@ -2662,14 +3852,35 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                 }
 
                 uint32_t pos = matched_len;
+                const uint32_t pw_coarse_pos = q4_prefix_plan_coarse_anchor(
+                    target_len, q4_prefix_cache_get_coarse_stride(pc));
+                bool pw_coarse_saved = (pw_coarse_pos == 0u || pos >= pw_coarse_pos ||
+                                        q4_prefix_cache_has_exact(pc, prompt_ids, pw_coarse_pos));
                 if (!pr.is_typing && pos < target_len && (target_len - pos) >= 128u &&
                     q4_engine_supports_two_pass(srv->eng)) {
-                    if (q4_engine_prefill_two_pass_ex(srv->eng, prompt_ids + pos, target_len - pos, pos,
-                                                      prompt_ids, 0u, false, cap_df2, NULL) != 0) {
-                        cancelled = true;
-                    } else {
-                        pos = target_len;
-                        slices++;
+                    if (!pw_coarse_saved && pw_coarse_pos > pos && (pw_coarse_pos - pos) >= 128u) {
+                        if (q4_engine_prefill_two_pass_ex(srv->eng, prompt_ids + pos, pw_coarse_pos - pos, pos,
+                                                          prompt_ids, 0u, false, cap_df2, NULL) != 0) {
+                            cancelled = true;
+                        } else {
+                            pos = pw_coarse_pos;
+                            slices++;
+                            q4_prefix_state_t cst;
+                            if (q4_engine_export_state(srv->eng, prompt_ids, pos, &cst) == 0) {
+                                (void)q4_prefix_cache_save_move_ram_only(pc, prompt_ids, pos,
+                                                                         Q4_PC_ANCHOR_COARSE, &cst);
+                            }
+                            pw_coarse_saved = true;
+                        }
+                    }
+                    if (!cancelled && pos < target_len && (target_len - pos) >= 128u) {
+                        if (q4_engine_prefill_two_pass_ex(srv->eng, prompt_ids + pos, target_len - pos, pos,
+                                                          prompt_ids, 0u, false, cap_df2, NULL) != 0) {
+                            cancelled = true;
+                        } else {
+                            pos = target_len;
+                            slices++;
+                        }
                     }
                 }
                 uint32_t pw_ck = q4_engine_prefill_chunk(srv->eng);
@@ -2685,6 +3896,9 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                     }
                     uint32_t step = target_len - pos;
                     if (step > pw_ck) step = pw_ck;
+                    if (!pw_coarse_saved && pw_coarse_pos > pos && pos + step > pw_coarse_pos) {
+                        step = pw_coarse_pos - pos;
+                    }
                     if (q4_engine_forward(srv->eng, prompt_ids + pos, step, pos,
                                           prompt_ids, (size_t)(pos + step),
                                           false, cap_df2, NULL) != 0) {
@@ -2696,6 +3910,14 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                     }
                     pos += step;
                     slices++;
+                    if (!pw_coarse_saved && pos == pw_coarse_pos) {
+                        q4_prefix_state_t cst;
+                        if (q4_engine_export_state(srv->eng, prompt_ids, pos, &cst) == 0) {
+                            (void)q4_prefix_cache_save_move_ram_only(pc, prompt_ids, pos,
+                                                                     Q4_PC_ANCHOR_COARSE, &cst);
+                        }
+                        pw_coarse_saved = true;
+                    }
                 }
                 warmed_toks = (pos > matched_len) ? (pos - matched_len) : 0u;
 
@@ -2751,15 +3973,25 @@ typedef struct conn_arg {
     int fd;
 } conn_arg_t;
 
+static bool ct_api_key_eq(const char *got, size_t got_len, const char *expected, size_t elen) {
+    volatile unsigned char diff = (got_len != elen) ? 1u : 0u;
+    for (size_t i = 0u; i < elen; i++) {
+        unsigned char gc = (i < got_len) ? (unsigned char)got[i] : 0u;
+        diff |= (unsigned char)(gc ^ (unsigned char)expected[i]);
+    }
+    return (diff == 0u);
+}
+
 static bool check_bearer_auth(const char *hdr_start, const char *hdr_end, const char *expected_key) {
-    /* #442: When no --api-key is configured, accept any optional Authorization: Bearer header cleanly! */
+    /* #442/#1469: When no --api-key is configured, accept any optional Authorization/x-api-key header. */
     if (!expected_key || !expected_key[0]) return true;
     const size_t elen = strlen(expected_key);
     const char *h = hdr_start;
     while (h < hdr_end) {
         const char *nl = strstr(h, "\r\n");
         const char *line_end = (nl && nl <= hdr_end) ? nl : hdr_end;
-        if ((size_t)(line_end - h) >= 14u && strncasecmp(h, "Authorization:", 14) == 0) {
+        const size_t llen = (size_t)(line_end - h);
+        if (llen >= 14u && strncasecmp(h, "Authorization:", 14) == 0) {
             const char *v = h + 14;
             while (v < line_end && (*v == ' ' || *v == '\t')) v++;
             if ((size_t)(line_end - v) >= 7u && strncasecmp(v, "Bearer ", 7) == 0) {
@@ -2767,16 +3999,14 @@ static bool check_bearer_auth(const char *hdr_start, const char *hdr_end, const 
                 while (v < line_end && (*v == ' ' || *v == '\t')) v++;
                 const char *ve = line_end;
                 while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r' || ve[-1] == '\n')) ve--;
-                size_t got_len = (size_t)(ve - v);
-                /* Length- and byte-constant-time comparison (prevents timing/length oracle on LAN) */
-                volatile unsigned char diff = (got_len != elen) ? 1u : 0u;
-                for (size_t i = 0u; i < elen; i++) {
-                    unsigned char gc = (i < got_len) ? (unsigned char)v[i] : 0u;
-                    diff |= (unsigned char)(gc ^ (unsigned char)expected_key[i]);
-                }
-                return (diff == 0u);
+                if (ct_api_key_eq(v, (size_t)(ve - v), expected_key, elen)) return true;
             }
-            return false;
+        } else if (llen >= 10u && strncasecmp(h, "x-api-key:", 10) == 0) {
+            const char *v = h + 10;
+            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+            const char *ve = line_end;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r' || ve[-1] == '\n')) ve--;
+            if (ct_api_key_eq(v, (size_t)(ve - v), expected_key, elen)) return true;
         }
         if (!nl || nl >= hdr_end) break;
         h = nl + 2;
@@ -2795,7 +4025,7 @@ static void send_http_401(int fd) {
                       "WWW-Authenticate: Bearer\r\n"
                       "Content-Length: %zu\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                       "Connection: close\r\n\r\n",
                       strlen(body));
@@ -2994,6 +4224,42 @@ static void *conn_thread(void *p) {
         if (have_body > content_len) have_body = content_len;
     }
 
+    /* #1431: Parse optional X-Harmony-Agent-Id & X-Harmony-Priority headers for multi-agent slot routing */
+    char agent_id_hdr[Q4_AGENT_ID_MAX];
+    agent_id_hdr[0] = '\0';
+    bool has_agent_hdr = false;
+    q4_agent_prio_t agent_prio = Q4_AGENT_PRIO_P0_USER_VOICE; /* default P0: 100% backward-compatible */
+    {
+        const char *h = buf;
+        while (h < hdr_end) {
+            const char *nl = strstr(h, "\r\n");
+            const char *line_end = (nl && nl <= hdr_end) ? nl : hdr_end;
+            size_t llen = (size_t)(line_end - h);
+            if (llen >= 19u && strncasecmp(h, "X-Harmony-Agent-Id:", 19) == 0) {
+                const char *v = h + 19;
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                size_t vl = (size_t)(line_end - v);
+                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+                if (vl >= sizeof(agent_id_hdr)) vl = sizeof(agent_id_hdr) - 1u;
+                memcpy(agent_id_hdr, v, vl);
+                agent_id_hdr[vl] = '\0';
+                has_agent_hdr = (vl > 0u);
+            } else if (llen >= 19u && strncasecmp(h, "X-Harmony-Priority:", 19) == 0) {
+                const char *v = h + 19;
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                char pv[32];
+                size_t vl = (size_t)(line_end - v);
+                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+                if (vl >= sizeof(pv)) vl = sizeof(pv) - 1u;
+                memcpy(pv, v, vl);
+                pv[vl] = '\0';
+                agent_prio = q4_agent_parse_prio(pv, Q4_AGENT_PRIO_P0_USER_VOICE);
+            }
+            if (!nl || nl >= hdr_end) break;
+            h = nl + 2;
+        }
+    }
+
     if (strcmp(method, "OPTIONS") == 0) {
         send_http_resp(fd, 204, "No Content", "text/plain", "", 0);
     } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
@@ -3070,6 +4336,12 @@ static void *conn_thread(void *p) {
             snprintf(t.loop_mode, sizeof(t.loop_mode), "off");
         }
         pthread_rwlock_unlock(&srv->eng_rwlock);
+        if (srv->vis_cache) {
+            q4_visual_cache_stats_t vcs;
+            q4_visual_cache_get_stats(srv->vis_cache, &vcs);
+            t.visual_cache_hits   = vcs.hits;
+            t.visual_cache_misses = vcs.misses;
+        }
         t.vm_rss_mb    = si.vm_rss_mb;
         t.mem_avail_mb = si.mem_avail_mb;
         t.thermal_c    = si.thermal_c;
@@ -3104,13 +4376,148 @@ static void *conn_thread(void *p) {
         pthread_rwlock_unlock(&srv->eng_rwlock);
         const char *ok = "{\"aborted\":true}";
         send_http_resp(fd, 200, "OK", "application/json", ok, strlen(ok));
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/trim") == 0) {
+        int trim_level = Q4_TRIM_MODERATE;
+        if (body && have_body > 0u) {
+            if (strstr(body, "critical") != NULL || strstr(body, "CRITICAL") != NULL ||
+                strstr(body, ":2") != NULL || strstr(body, ": 2") != NULL) {
+                trim_level = Q4_TRIM_CRITICAL;
+            } else if (strstr(body, "ui_hidden") != NULL || strstr(body, "UI_HIDDEN") != NULL ||
+                       strstr(body, ":3") != NULL || strstr(body, ": 3") != NULL) {
+                trim_level = Q4_TRIM_UI_HIDDEN;
+            }
+        }
+        const uint64_t t0_trim = q4_now_ns();
+        q4_trim_result_t tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.level = trim_level;
+        pthread_rwlock_rdlock(&srv->eng_rwlock);
+        if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
+            (void)q4_engine_trim_memory(srv->eng, trim_level, &tr);
+        }
+        pthread_rwlock_unlock(&srv->eng_rwlock);
+        if (srv->vis_cache && (trim_level == Q4_TRIM_CRITICAL || trim_level == Q4_TRIM_UI_HIDDEN)) {
+            q4_visual_cache_stats_t vcs;
+            q4_visual_cache_get_stats(srv->vis_cache, &vcs);
+            tr.visual_cache_freed = (uint64_t)vcs.bytes_used;
+            q4_visual_cache_clear(srv->vis_cache);
+            tr.bytes_reclaimed += tr.visual_cache_freed;
+        }
+        tr.elapsed_ms = (double)(q4_now_ns() - t0_trim) * 1e-6;
+        char tjson[512];
+        int tn = snprintf(tjson, sizeof(tjson),
+                          "{\"ok\":true,\"level\":%d,\"bytes_reclaimed\":%llu,"
+                          "\"prefix_ram_freed\":%llu,\"kv_streamer_freed\":%llu,"
+                          "\"visual_cache_freed\":%llu,\"engram_cache_freed\":%llu,"
+                          "\"prefix_slots_evicted\":%u,\"elapsed_ms\":%.3f}",
+                          tr.level,
+                          (unsigned long long)tr.bytes_reclaimed,
+                          (unsigned long long)tr.prefix_ram_freed,
+                          (unsigned long long)tr.kv_streamer_freed,
+                          (unsigned long long)tr.visual_cache_freed,
+                          (unsigned long long)tr.engram_cache_freed,
+                          tr.prefix_slots_evicted,
+                          tr.elapsed_ms);
+        send_http_resp(fd, 200, "OK", "application/json", tjson, (tn > 0) ? (size_t)tn : 0u);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/harmony/shrink") == 0 || strcmp(path, "/v1/harmony/reclaim") == 0)) {
+        const bool is_reclaim = (strcmp(path, "/v1/harmony/reclaim") == 0) ||
+                                (body && have_body > 0u &&
+                                 (strstr(body, "\"reclaim\"") != NULL ||
+                                  strstr(body, "\"restore\"") != NULL));
+        const uint64_t t0_el = q4_now_ns();
+        q4_elastic_result_t er;
+        memset(&er, 0, sizeof(er));
+        int erc = 0;
+        pthread_rwlock_rdlock(&srv->eng_rwlock);
+        if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
+            if (is_reclaim) erc = q4_engine_elastic_reclaim(srv->eng, &er);
+            else            erc = q4_engine_elastic_shrink(srv->eng, &er);
+        }
+        pthread_rwlock_unlock(&srv->eng_rwlock);
+        if (!is_reclaim && srv->vis_cache) {
+            q4_visual_cache_stats_t vcs;
+            q4_visual_cache_get_stats(srv->vis_cache, &vcs);
+            er.visual_cache_freed = (uint64_t)vcs.bytes_used;
+            q4_visual_cache_clear(srv->vis_cache);
+            er.bytes_reclaimed += er.visual_cache_freed;
+        }
+        er.elapsed_ms = (double)(q4_now_ns() - t0_el) * 1e-6;
+        char ejson[640];
+        int en = snprintf(ejson, sizeof(ejson),
+                          "{\"ok\":%s,\"action\":\"%s\",\"shrunk\":%s,"
+                          "\"bytes_reclaimed\":%llu,\"t2_madvise_bytes\":%llu,"
+                          "\"kv_spill_madvise_bytes\":%llu,\"prefix_ram_freed\":%llu,"
+                          "\"kv_streamer_freed\":%llu,\"visual_cache_freed\":%llu,"
+                          "\"engram_cache_freed\":%llu,\"t2_slots_evicted\":%u,"
+                          "\"prefix_slots_evicted\":%u,\"elapsed_ms\":%.3f}",
+                          (erc == 0) ? "true" : "false",
+                          is_reclaim ? "reclaim" : "shrink",
+                          er.shrunk ? "true" : "false",
+                          (unsigned long long)er.bytes_reclaimed,
+                          (unsigned long long)er.t2_madvise_bytes,
+                          (unsigned long long)er.kv_spill_madvise_bytes,
+                          (unsigned long long)er.prefix_ram_freed,
+                          (unsigned long long)er.kv_streamer_freed,
+                          (unsigned long long)er.visual_cache_freed,
+                          (unsigned long long)er.engram_cache_freed,
+                          er.t2_slots_evicted,
+                          er.prefix_slots_evicted,
+                          er.elapsed_ms);
+        send_http_resp(fd, (erc == 0) ? 200 : 500, (erc == 0) ? "OK" : "Internal Server Error",
+                       "application/json", ejson, (en > 0) ? (size_t)en : 0u);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/v1/agents") == 0) {
+        char ajson[8192];
+        int an = q4_agent_pool_format_json(srv->agent_pool, ajson, sizeof(ajson));
+        if (an > 0) {
+            send_http_resp(fd, 200, "OK", "application/json", ajson, (size_t)an);
+        } else {
+            const char *fb = "{\"max_slots\":8,\"active_slots\":0,\"slots\":[]}";
+            send_http_resp(fd, 200, "OK", "application/json", fb, strlen(fb));
+        }
+    } else if (strcmp(method, "POST") == 0 &&
+               strncmp(path, "/api/v1/agents/", 15) == 0 &&
+               strlen(path) > 22u &&
+               strcmp(path + strlen(path) - 7u, "/cancel") == 0) {
+        size_t id_len = strlen(path) - 15u - 7u;
+        char target_id[Q4_AGENT_ID_MAX];
+        if (id_len >= sizeof(target_id)) id_len = sizeof(target_id) - 1u;
+        memcpy(target_id, path + 15, id_len);
+        target_id[id_len] = '\0';
+        http_touch_activity(srv);
+        if (strcmp(target_id, "background") == 0 || strcmp(target_id, "all-background") == 0) {
+            uint32_t cnt = q4_agent_pool_cancel_all_background(srv->agent_pool);
+            char cjson[160];
+            snprintf(cjson, sizeof(cjson),
+                     "{\"cancelled\":true,\"scope\":\"background\",\"count\":%u}", cnt);
+            send_http_resp(fd, 200, "OK", "application/json", cjson, strlen(cjson));
+        } else {
+            uint32_t cslot = Q4_AGENT_SLOT_INVALID;
+            int crc = q4_agent_pool_cancel_by_agent_id(srv->agent_pool, target_id, &cslot);
+            if (crc == Q4_AGENT_OK) {
+                char cjson[192];
+                snprintf(cjson, sizeof(cjson),
+                         "{\"cancelled\":true,\"agent_id\":\"%s\",\"slot_id\":%u}",
+                         target_id, cslot);
+                send_http_resp(fd, 200, "OK", "application/json", cjson, strlen(cjson));
+            } else {
+                const char *nf = "{\"cancelled\":false,\"error\":\"agent_not_found\"}";
+                send_http_resp(fd, 404, "Not Found", "application/json", nf, strlen(nf));
+            }
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/prewarm") == 0) {
         handle_prewarm(srv, fd, body, have_body);
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/chat/completions") == 0 ||
+                strcmp(path, "/v1/responses") == 0 ||
+                strcmp(path, "/v1/messages") == 0)) {
+        http_api_proto_t proto = PROTO_OPENAI_CHAT;
+        if (strcmp(path, "/v1/responses") == 0) proto = PROTO_OPENAI_RESPONSES;
+        else if (strcmp(path, "/v1/messages") == 0) proto = PROTO_ANTHROPIC_MESSAGES;
         atomic_fetch_add_explicit(&srv->active_requests, 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&srv->total_requests, 1ULL, memory_order_relaxed);
         http_touch_activity(srv);
-        handle_chat(srv, fd, body, have_body);
+        handle_chat_ex(srv, fd, body, have_body, proto, agent_id_hdr, has_agent_hdr, agent_prio);
         http_touch_activity(srv);
         atomic_fetch_sub_explicit(&srv->active_requests, 1u, memory_order_relaxed);
         if (srv->cfg.idle_power_ms > 0u) http_wake_select(srv);
@@ -3156,6 +4563,23 @@ int q4_http_extract_image_uris(const char *json_body, size_t json_len,
     return 0;
 }
 
+uint64_t q4_http_resolve_vid_max_pixels(bool has_video_max_px, uint64_t video_max_px,
+                                        bool has_vision_max_px, uint32_t vision_max_px,
+                                        uint64_t base_vid_max_px) {
+    uint64_t eff = base_vid_max_px;
+    if (has_video_max_px && video_max_px > 0ULL) {
+        eff = video_max_px;
+    } else if (has_vision_max_px && vision_max_px > 0u) {
+        /* Video temporal patch = 2 frames -> 2 * (32*32) = 2048 vol-px per merged token = 2x image px. */
+        eff = (uint64_t)vision_max_px * 2ULL;
+    } else {
+        return eff;
+    }
+    if (eff < 65536ULL) eff = 65536ULL;
+    if (eff > (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS) eff = (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+    return eff;
+}
+
 int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
                                 const q4_http_config_t *hcfg,
                                 q4_http_chat_controls_t *out) {
@@ -3174,12 +4598,17 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     out->loop_guard            = req.gp.loop_guard;
     out->has_vision_max_pixels = req.has_vision_max_pixels;
     out->vision_max_pixels     = req.vision_max_pixels;
+    out->vid_max_pixels        = q4_http_resolve_vid_max_pixels(
+        req.has_video_max_pixels, req.video_max_pixels,
+        req.has_vision_max_pixels, req.vision_max_pixels, 0ULL);
     out->stream                = req.stream;
     out->sam_skip_df2          = req.gp.sam_skip_df2;
     out->logprobs              = req.want_logprobs;
     out->top_logprobs          = req.top_logprobs;
     out->draft_adaptive        = req.gp.draft_adaptive;
     out->draft_tree            = req.gp.draft_tree;
+    out->preserve_thinking     = req.preserve_thinking;
+    out->think_eos_ban         = req.gp.think_eos_ban;
     out->parse_error           = (!ok || req.img_error);
     chat_req_free(&req);
     return ok ? 0 : -1;
@@ -3282,6 +4711,20 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
         srv->bound_port = ntohs(addr.sin_port);
     }
     srv->listen_fd = fd;
+    {
+        q4_sys_info_t si;
+        q4_read_sys_info(&si);
+        const q4_gdn_state_q8_mode_t gdn_q8_mode = q4_engine_gdn_state_q8_mode(eng);
+        uint32_t hot_budget = q4_agent_pool_select_hot_budget_ex(si.mem_total_mb, si.mem_avail_mb,
+                                                                 0u, gdn_q8_mode);
+        srv->agent_pool = q4_agent_pool_create(hot_budget, q4_engine_prefix_cache(eng));
+        if (srv->agent_pool) {
+            q4_agent_pool_set_gdn_q8_mode(srv->agent_pool, gdn_q8_mode);
+            q4_agent_pool_set_abort_cb(srv->agent_pool, http_agent_abort_cb, srv);
+            q4_agent_pool_attach_dsp(srv->agent_pool, eng);
+        }
+    }
+    srv->vis_cache = q4_visual_cache_create(Q4_VIS_CACHE_DEFAULT_ENTRIES, Q4_VIS_CACHE_DEFAULT_BYTES);
     return srv;
 }
 
@@ -3303,6 +4746,14 @@ struct q4_adpf_hint *q4_http_get_adpf(const q4_http_server_t *srv) {
     struct q4_adpf_hint *adpf = msrv->adpf;
     pthread_rwlock_unlock(&msrv->eng_rwlock);
     return adpf;
+}
+
+struct q4_agent_pool *q4_http_agent_pool(q4_http_server_t *srv) {
+    return srv ? srv->agent_pool : NULL;
+}
+
+struct q4_visual_cache *q4_http_visual_cache(q4_http_server_t *srv) {
+    return srv ? srv->vis_cache : NULL;
 }
 
 int q4_http_serve_blocking(q4_http_server_t *srv) {
@@ -3509,6 +4960,12 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
     }
     pthread_rwlock_unlock(&srv->eng_rwlock);
     pthread_mutex_unlock(&srv->gen_mu);
+    if (srv->agent_pool) {
+        q4_agent_pool_set_spill_cache(srv->agent_pool,
+                                      new_eng ? q4_engine_prefix_cache(new_eng) : NULL);
+        q4_agent_pool_attach_dsp(srv->agent_pool, new_eng);
+    }
+    if (srv->vis_cache) q4_visual_cache_clear(srv->vis_cache);
     http_wake_select(srv);
     return 0;
 }
@@ -3698,6 +5155,10 @@ void q4_http_destroy(q4_http_server_t *srv) {
     if (srv->listen_fd >= 0) close(srv->listen_fd);
     if (srv->wake_pipe[0] >= 0) close(srv->wake_pipe[0]);
     if (srv->wake_pipe[1] >= 0) close(srv->wake_pipe[1]);
+    q4_visual_cache_destroy(srv->vis_cache);
+    srv->vis_cache = NULL;
+    q4_agent_pool_destroy(srv->agent_pool);
+    srv->agent_pool = NULL;
     pthread_rwlock_destroy(&srv->eng_rwlock);
     pthread_mutex_destroy(&srv->gen_mu);
     free(srv);

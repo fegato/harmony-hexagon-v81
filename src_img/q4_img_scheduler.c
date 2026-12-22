@@ -40,9 +40,11 @@ void q4_img_sched_cfg_for_arch(uint32_t arch_id,
         out_cfg->max_shift  = 1.15f;
         out_cfg->shift      = 1.0f;
     } else if (arch_id == (uint32_t)Q4_IMG_ARCH_MING_IMAGE_02) {
-        /* Ming-Image-0.2-Design: 12-step FlowMatchEuler, linear shift=6.0, CFG=1.0 */
+        /* Ming-Image-0.2-Design (#1481 verified default): 12-step upstream dynamic exponential
+         * shift (mu=0.63 @ 512^2, 1.35 @ >=1024^2, active_steps=11), CFG=1.0.
+         * Keeps shift=6.0f populated for optional --sched-mode linear A/B override. */
         out_cfg->num_steps  = (steps > 0u && steps <= 64u) ? steps : 12u;
-        out_cfg->shift_mode = Q4_IMG_SHIFT_LINEAR;
+        out_cfg->shift_mode = Q4_IMG_SHIFT_MING_DYNAMIC;
         out_cfg->shift      = (flow_base_shift > 1.0f) ? flow_base_shift : 6.0f;
         out_cfg->base_shift = 0.5f;
         out_cfg->max_shift  = 1.15f;
@@ -70,32 +72,63 @@ int q4_img_sched_init(q4_img_sched_state_t *st, const q4_img_sched_cfg_t *cfg) {
     memset(st, 0, sizeof(*st));
     st->cfg = *cfg;
 
-    /* Exact FLUX.2-klein-4B compute_empirical_mu(image_seq_len, num_steps) (#1169) */
     const double seq_d = (double)(cfg->img_seq_len > 0u ? cfg->img_seq_len : 1024u);
-    const double a1    = 8.73809524e-5;
-    const double b1    = 1.89833333;
-    const double a2    = 1.6927e-4;
-    const double b2    = 0.45666666;
-    double mu_d;
-    if (seq_d > 4300.0) {
-        mu_d = a2 * seq_d + b2;
+    if (cfg->shift_mode == Q4_IMG_SHIFT_MING_DYNAMIC ||
+        cfg->shift_mode == Q4_IMG_SHIFT_MING_DYN_FULL) {
+        /* Official inclusionAI/Ming-Image diffusion/pipeline.py:522-546 calculate_shift():
+         *   image_seq_len >= 4096 -> max_shift = 1.35 (mu = 1.35, exp(mu) = 3.8574)
+         *   image_seq_len <  4096 -> linear interp from (256, 0.5) to (4096, 1.15)
+         *                            (e.g. 512x512 seq=1024 -> mu=0.63, exp(mu)=1.8776) */
+        const double base_seq = 256.0;
+        const double base_sh  = (cfg->base_shift > 0.0f) ? (double)cfg->base_shift : 0.5;
+        double mu_d;
+        if (seq_d >= 4096.0) {
+            const double max_sh = (cfg->max_shift > 1.20f) ? (double)cfg->max_shift : 1.35;
+            mu_d = max_sh;
+        } else {
+            const double max_sh = (cfg->max_shift > 0.0f && cfg->max_shift <= 1.20f)
+                                ? (double)cfg->max_shift : 1.15;
+            const double m = (max_sh - base_sh) / (4096.0 - base_seq);
+            const double b = base_sh - m * base_seq;
+            mu_d = seq_d * m + b;
+        }
+        st->mu = (mu_d > 0.0) ? (float)mu_d : 0.0f;
     } else {
-        const double m200 = a2 * seq_d + b2;
-        const double m10  = a1 * seq_d + b1;
-        const double a    = (m200 - m10) / 190.0;
-        const double b    = m200 - 200.0 * a;
-        mu_d = a * (double)cfg->num_steps + b;
+        /* Exact FLUX.2-klein-4B compute_empirical_mu(image_seq_len, num_steps) (#1169) */
+        const double a1 = 8.73809524e-5;
+        const double b1 = 1.89833333;
+        const double a2 = 1.6927e-4;
+        const double b2 = 0.45666666;
+        double mu_d;
+        if (seq_d > 4300.0) {
+            mu_d = a2 * seq_d + b2;
+        } else {
+            const double m200 = a2 * seq_d + b2;
+            const double m10  = a1 * seq_d + b1;
+            const double a    = (m200 - m10) / 190.0;
+            const double b    = m200 - 200.0 * a;
+            mu_d = a * (double)cfg->num_steps + b;
+        }
+        st->mu = (mu_d > 0.0) ? (float)mu_d : 0.0f;
     }
-    st->mu = (mu_d > 0.0) ? (float)mu_d : 0.0f;
 
     const float exp_mu = expf(st->mu);
     const float s_lin  = (cfg->shift > 0.0f) ? cfg->shift : 1.0f;
     const uint32_t N   = cfg->num_steps;
 
     for (uint32_t i = 0u; i < N; i++) {
-        float t = 1.0f - ((float)i / (float)N); /* strictly in (0, 1] */
+        float t;
+        if (cfg->shift_mode == Q4_IMG_SHIFT_MING_DYNAMIC) {
+            /* Exact diffusers np.linspace(1.0, 0.0, N) when sigma_min=0.0:
+             * trailing index N-1 has t=0 -> sigma=0 -> dt=0 (11 active steps for N=12!) */
+            t = (N > 1u) ? (1.0f - ((float)i / (float)(N - 1u))) : 1.0f;
+        } else {
+            t = 1.0f - ((float)i / (float)N); /* strictly in (0, 1] */
+        }
         float sig = t;
-        if (cfg->shift_mode == Q4_IMG_SHIFT_EMPIRICAL) {
+        if (cfg->shift_mode == Q4_IMG_SHIFT_EMPIRICAL ||
+            cfg->shift_mode == Q4_IMG_SHIFT_MING_DYNAMIC ||
+            cfg->shift_mode == Q4_IMG_SHIFT_MING_DYN_FULL) {
             if (t >= 1.0f) {
                 sig = 1.0f;
             } else if (t <= 0.0f) {
@@ -110,6 +143,12 @@ int q4_img_sched_init(q4_img_sched_state_t *st, const q4_img_sched_cfg_t *cfg) {
         st->sigmas[i] = sig;
     }
     st->sigmas[N] = 0.0f;
+
+    uint32_t active = N;
+    while (active > 0u && fabsf(st->sigmas[active] - st->sigmas[active - 1u]) < 1e-7f) {
+        active--;
+    }
+    st->active_steps = active;
     return Q4_IMG_OK;
 }
 

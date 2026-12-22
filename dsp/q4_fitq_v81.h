@@ -134,6 +134,14 @@ void q4_hvx_fitq_t4_tile32_k8_v81(const uint32_t *tiles,
                                   int32_t *acc_out_8,
                                   uint32_t n_ktiles);
 
+/* Pure-Assembly Mastery Wave: 1x-weight-read Lockstep 6-token t4 GEMV (M=5..6 verify, 0 dummy toks).
+ * acc_out_6 stores 6 contiguous 512-int32 slices (128B aligned, 12,288 B). */
+void q4_hvx_fitq_t4_tile32_k6_v81(const uint32_t *tiles,
+                                  const int8_t *a_s8_6,
+                                  uint32_t a_stride,
+                                  int32_t *acc_out_6,
+                                  uint32_t n_ktiles);
+
 /* Deswizzle acc_swz[r * 32 + lane] -> contiguous y_out[lane * 16 + r] (512 rows):
  *   y_out[row] = ((float)(acc - bias_q) - bias_r) * scale_mul * fp16_nonftz(s_row_f16[row])
  * where (int64_t)sum_a * c256 == 256 * bias_q + round(256 * bias_r), avoiding

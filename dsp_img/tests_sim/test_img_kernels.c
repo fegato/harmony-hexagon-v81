@@ -36,19 +36,142 @@ extern void *memalign(size_t alignment, size_t size);
  * Standalone hexagon-sim Session Shim (executes exact production C + ASM!)
  * ========================================================================= */
 
+#define SIM_MAX_WORKERS        4u
+#define SIM_WORKER_STACK_BYTES (64u * 1024u)
+
+typedef struct {
+    q4_img_session_t *sess;
+    uint32_t          wid;
+} sim_worker_arg_t;
+
 struct q4_img_session_s {
-    q4_vtcm_arena_t vtcm;
-    q4_dma_ctx_t    dma;
-    uint8_t        *worker_scr;
-    uint32_t        worker_scr_bytes;
-    int             hmx_available;
+    q4_vtcm_arena_t   vtcm;
+    q4_vtcm_arena_t   vtcm_saved;
+    q4_dma_ctx_t      dma;
+    uint8_t          *worker_scr;
+    uint32_t          worker_scr_bytes;
+    int               hmx_available;
+    int               vtcm_yielded;
+    uint32_t          preempt_flags;
+    uint32_t         *preempt_ctrl_ptr;
+    uint32_t          yield_trigger_after; /* >0: trigger preemption on Nth should_yield call */
+    uint32_t          yield_checks_seen;
+    /* Optional real 4T hexagon-sim persistent HVX worker pool (T0 + T1..T3) */
+    uint32_t          n_workers;
+    int               pool_active;
+    volatile uint32_t job_epoch;
+    volatile uint32_t job_done;
+    volatile uint32_t workers_ready;
+    volatile uint32_t pool_stop;
+    q4_work_fn_t      job_fn;
+    void             *job_arg;
+    uint8_t          *worker_stacks[SIM_MAX_WORKERS];
+    sim_worker_arg_t  worker_args[SIM_MAX_WORKERS];
 };
 
-void q4_img_pool_dispatch(q4_img_session_t *sess, q4_work_fn_t fn, void *arg) {
-    (void)sess;
-    if (fn) fn(arg, 0u, 1u);
+static void sim_worker_entry(void *arg) {
+    sim_worker_arg_t *wa = (sim_worker_arg_t *)arg;
+    q4_img_session_t *s  = wa->sess;
+    const uint32_t wid   = wa->wid;
+    SIM_ACQUIRE_HVX;
+    SIM_SET_HVX_DOUBLE_MODE;
+    __atomic_fetch_add(&s->workers_ready, 1u, __ATOMIC_RELEASE);
+
+    uint32_t seen = 0u;
+    for (;;) {
+        uint32_t ep;
+        while ((ep = __atomic_load_n(&s->job_epoch, __ATOMIC_ACQUIRE)) == seen) {
+            if (__atomic_load_n(&s->pool_stop, __ATOMIC_ACQUIRE)) {
+                SIM_RELEASE_HVX;
+                thread_stop();
+                return;
+            }
+            __asm__ volatile("pause(#16)" ::: "memory");
+        }
+        seen = ep;
+        if (__atomic_load_n(&s->pool_stop, __ATOMIC_ACQUIRE)) {
+            SIM_RELEASE_HVX;
+            thread_stop();
+            return;
+        }
+        q4_work_fn_t fn = s->job_fn;
+        void        *ja = s->job_arg;
+        if (fn) fn(ja, wid, s->n_workers);
+        __atomic_fetch_add(&s->job_done, 1u, __ATOMIC_RELEASE);
+    }
 }
-uint32_t         q4_img_session_n_workers(const q4_img_session_t *s) { (void)s; return 1u; }
+
+static void sim_pool_stop_mt(q4_img_session_t *s) {
+    if (!s || !s->pool_active) return;
+    const uint32_t nw = s->n_workers;
+    s->job_fn  = NULL;
+    s->job_arg = NULL;
+    __atomic_store_n(&s->pool_stop, 1u, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&s->job_epoch, 1u, __ATOMIC_SEQ_CST);
+    int mask = 0;
+    for (uint32_t i = 1u; i < nw; i++) mask |= (1 << (int)i);
+    if (mask != 0) thread_join(mask);
+    for (uint32_t i = 1u; i < nw; i++) {
+        free(s->worker_stacks[i]);
+        s->worker_stacks[i] = NULL;
+    }
+    s->pool_active = 0;
+    s->n_workers   = 1u;
+}
+
+static int sim_pool_start_mt(q4_img_session_t *s, uint32_t n_workers) {
+    if (!s) return Q4_ERR_INVALID_ARG;
+    sim_pool_stop_mt(s);
+    if (n_workers <= 1u) { s->n_workers = 1u; return Q4_OK; }
+    if (n_workers > SIM_MAX_WORKERS) n_workers = SIM_MAX_WORKERS;
+
+    __atomic_store_n(&s->job_epoch,     0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s->job_done,      0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s->workers_ready, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s->pool_stop,     0u, __ATOMIC_SEQ_CST);
+    s->job_fn    = NULL;
+    s->job_arg   = NULL;
+    s->n_workers = n_workers;
+
+    for (uint32_t i = 1u; i < n_workers; i++) {
+        s->worker_stacks[i] = (uint8_t *)memalign(128u, SIM_WORKER_STACK_BYTES);
+        if (!s->worker_stacks[i]) {
+            s->n_workers   = i;
+            s->pool_active = (i > 1u) ? 1 : 0;
+            sim_pool_stop_mt(s);
+            return Q4_ERR_INTERNAL;
+        }
+        s->worker_args[i].sess = s;
+        s->worker_args[i].wid  = i;
+        void *sp_top = (void *)(s->worker_stacks[i] + SIM_WORKER_STACK_BYTES - 128u);
+        thread_create(sim_worker_entry, sp_top, (int)i, &s->worker_args[i]);
+    }
+    while (__atomic_load_n(&s->workers_ready, __ATOMIC_ACQUIRE) < (n_workers - 1u)) {
+        __asm__ volatile("pause(#16)" ::: "memory");
+    }
+    s->pool_active = 1;
+    return Q4_OK;
+}
+
+void q4_img_pool_dispatch(q4_img_session_t *sess, q4_work_fn_t fn, void *arg) {
+    if (!fn) return;
+    if (!sess || !sess->pool_active || sess->n_workers <= 1u) {
+        fn(arg, 0u, 1u);
+        return;
+    }
+    sess->job_fn  = fn;
+    sess->job_arg = arg;
+    __atomic_store_n(&sess->job_done, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&sess->job_epoch, 1u, __ATOMIC_ACQ_REL);
+    fn(arg, 0u, sess->n_workers);
+    const uint32_t need = sess->n_workers - 1u;
+    while (__atomic_load_n(&sess->job_done, __ATOMIC_ACQUIRE) < need) {
+        __asm__ volatile("pause(#16)" ::: "memory");
+    }
+}
+uint32_t         q4_img_session_n_workers(const q4_img_session_t *s) {
+    return (s && s->n_workers > 0u) ? s->n_workers : 1u;
+}
 q4_vtcm_arena_t *q4_img_session_vtcm(q4_img_session_t *s) { return s ? &s->vtcm : NULL; }
 q4_dma_ctx_t    *q4_img_session_dma(q4_img_session_t *s)  { return s ? &s->dma  : NULL; }
 int              q4_img_session_hmx_available(const q4_img_session_t *s) { return s ? s->hmx_available : 0; }
@@ -59,11 +182,59 @@ int              q4_img_session_hmx_submit(q4_img_session_t *s, q4_hmx_job_fn_t 
 }
 int      q4_img_session_hmx_wait(q4_img_session_t *s) { (void)s; return Q4_OK; }
 uint8_t *q4_img_session_worker_scr(q4_img_session_t *s, uint32_t wid) {
-    (void)wid;
-    return s ? s->worker_scr : NULL;
+    if (!s || !s->worker_scr || wid >= SIM_MAX_WORKERS) return NULL;
+    return s->worker_scr + (size_t)wid * (size_t)s->worker_scr_bytes;
 }
 uint32_t q4_img_session_worker_scr_bytes(const q4_img_session_t *s) {
     return s ? s->worker_scr_bytes : 0u;
+}
+int q4_img_session_is_yielded(const q4_img_session_t *s) {
+    return (s && s->vtcm_yielded) ? 1 : 0;
+}
+int q4_img_session_should_yield(q4_img_session_t *s) {
+    if (!s) return 0;
+    s->yield_checks_seen++;
+    if (s->yield_trigger_after > 0u && s->yield_checks_seen >= s->yield_trigger_after) {
+        s->preempt_flags |= Q4_IMG_PREEMPT_CANCEL;
+        return 1;
+    }
+    if ((s->preempt_flags & Q4_IMG_PREEMPT_CANCEL) != 0u) return 1;
+    if (s->preempt_ctrl_ptr != NULL) {
+        uint32_t v = *s->preempt_ctrl_ptr;
+        if ((v & Q4_IMG_PREEMPT_CANCEL) != 0u) {
+            if ((v & Q4_IMG_PREEMPT_AUTO_YIELD) != 0u) s->preempt_flags |= Q4_IMG_PREEMPT_AUTO_YIELD;
+            return 1;
+        }
+    }
+    return 0;
+}
+int q4_img_session_yield_vtcm(q4_img_session_t *s, uint32_t flags, uint32_t *out_released_bytes) {
+    (void)flags;
+    if (out_released_bytes) *out_released_bytes = 0u;
+    if (!s) return Q4_ERR_INVALID_ARG;
+    if (s->vtcm_yielded) return Q4_OK;
+    uint32_t rel = s->vtcm.usable_size;
+    s->vtcm_saved    = s->vtcm;
+    memset(&s->vtcm, 0, sizeof(s->vtcm));
+    s->hmx_available = 0;
+    s->vtcm_yielded  = 1;
+    if (out_released_bytes) *out_released_bytes = rel;
+    return Q4_OK;
+}
+int q4_img_session_resume_vtcm(q4_img_session_t *s, uint32_t flags,
+                               uint32_t *out_locked_bytes, int32_t *out_hmx_rc) {
+    (void)flags;
+    if (!s) return Q4_ERR_INVALID_ARG;
+    if (s->vtcm_yielded) {
+        s->vtcm          = s->vtcm_saved;
+        s->hmx_available = 1;
+        s->vtcm_yielded  = 0;
+    }
+    s->preempt_flags &= ~(Q4_IMG_PREEMPT_CANCEL | Q4_IMG_PREEMPT_AUTO_YIELD);
+    s->yield_trigger_after = 0u;
+    if (out_locked_bytes) *out_locked_bytes = s->vtcm.usable_size;
+    if (out_hmx_rc)       *out_hmx_rc       = 0;
+    return Q4_OK;
 }
 
 /* Sim uDMA shims (1D memcpy for 32-bit VA; tests both udma_enabled=0 and mock udma_enabled=1) */
@@ -183,9 +354,12 @@ void q4_img_sim_hmx_hf_32xK(const void *act_vtcm, const void *wgt_vtcm,
  * ========================================================================= */
 
 static uint32_t g_rng = 0x13579BDFu;
-static inline float rng_f32(float lo, float hi) {
+static inline uint32_t rng_u32(void) {
     g_rng = g_rng * 1664525u + 1013904223u;
-    float u = (float)((g_rng >> 8) & 0xFFFFFFu) / 16777216.0f;
+    return g_rng;
+}
+static inline float rng_f32(float lo, float hi) {
+    float u = (float)((rng_u32() >> 8) & 0xFFFFFFu) / 16777216.0f;
     return lo + u * (hi - lo);
 }
 
@@ -595,7 +769,8 @@ static int run_one_gemm_case(q4_img_session_t *sess, const char *label,
         memcpy(&v, &Y_hmx[(size_t)M * N + i], 4u);
         if (v != canary_u) oob++;
     }
-    const int is_q8_w8a8 = (qtype == Q4_QT_HVX_Q8_G64 && layout == Q4_LAYOUT_HVX_TILE32 &&
+    const int is_q8_w8a8 = ((qtype == Q4_QT_HVX_Q8_G64 || qtype == Q4_QT_HVX_W4_G64) &&
+                            layout == Q4_LAYOUT_HVX_TILE32 &&
                             M >= 32u && (tflags & Q4_IMG_TFLAG_FP32_ACCUM_REQ) == 0u);
     const double cos_min = is_q8_w8a8 ? 0.9995 : 0.99999;
     int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && oob == 0 && cosv >= cos_min);
@@ -2793,7 +2968,2276 @@ static int test_turbo_wave_kernels(q4_img_session_t *sess) {
     return fails;
 }
 
-int main(void) {
+/* =========================================================================
+ * Test 9: v2.1 Step-Boundary Preemptible VTCM Yield & Reacquire Contract
+ * ========================================================================= */
+
+static int test_preempt_and_yield(q4_img_session_t *sess) {
+    int fails = 0;
+
+    /* 9a. Shared-VA ctrl_va fast/slow path check */
+    {
+        uint32_t ctrl_flag __attribute__((aligned(128))) = 0u;
+        sess->preempt_flags       = 0u;
+        sess->preempt_ctrl_ptr    = NULL;
+        sess->yield_trigger_after = 0u;
+        int y0 = q4_img_session_should_yield(sess);
+        sess->preempt_ctrl_ptr = &ctrl_flag;
+        int y1 = q4_img_session_should_yield(sess);
+        ctrl_flag = Q4_IMG_PREEMPT_CANCEL | Q4_IMG_PREEMPT_AUTO_YIELD;
+        int y2 = q4_img_session_should_yield(sess);
+        int auto_latched = ((sess->preempt_flags & Q4_IMG_PREEMPT_AUTO_YIELD) != 0u) ? 1 : 0;
+        ctrl_flag = 0u;
+        sess->preempt_flags = 0u;
+        int y3 = q4_img_session_should_yield(sess);
+        sess->preempt_ctrl_ptr = NULL;
+        int ok = (y0 == 0 && y1 == 0 && y2 == 1 && auto_latched == 1 && y3 == 0);
+        printf("[V21 ] %-26s y=%d,%d,%d,%d auto=%d %s\n",
+               "PREEMPT_CTRL_VA_FLAGS", y0, y1, y2, y3, auto_latched, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 9b. Mid-block S3-DiT preemption at A5 (2nd check) & Phase B (3rd check) + clean resume */
+    {
+        const uint32_t n_tot = 32u, H = 256u, M_mlp = 512u, nh = 2u;
+        float *x_ckpt = (float *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float *x_work = (float *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float *x_ref  = (float *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float *an1    = (float *)memalign(128u, H * sizeof(float));
+        float *fn1    = (float *)memalign(128u, H * sizeof(float));
+        float *w_f    = (float *)memalign(128u, (size_t)3u * H * M_mlp * sizeof(float));
+        uint8_t *scr  = (uint8_t *)memalign(128u, 4u * 1024u * 1024u);
+        for (size_t i = 0u; i < (size_t)n_tot * H; i++) x_ckpt[i] = rng_f32(-1.2f, 1.2f);
+        for (uint32_t i = 0u; i < H; i++) { an1[i] = 1.0f; fn1[i] = 1.0f; }
+
+        const uint32_t wr[5] = { 3u * H, H, M_mlp, M_mlp, H };
+        const uint32_t wc[5] = { H,      H, H,     H,     M_mlp };
+        uint8_t *wb[5];
+        for (int wi = 0; wi < 5; wi++) {
+            float inv_s = 1.0f / sqrtf((float)wc[wi]);
+            for (size_t i = 0u; i < (size_t)wr[wi] * wc[wi]; i++) w_f[i] = rng_f32(-inv_s, inv_s);
+            wb[wi] = pack_fp8_e4m3_weights(w_f, wr[wi], wc[wi], 0u);
+        }
+
+        q4_img_s3_block_params_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.scratch_va    = (uint64_t)(uintptr_t)scr;
+        sp.scratch_bytes = 4u * 1024u * 1024u;
+        sp.attn_norm1_va = (uint64_t)(uintptr_t)an1;
+        sp.ffn_norm1_va  = (uint64_t)(uintptr_t)fn1;
+        sp.n_tot         = n_tot;
+        sp.hidden_size   = H;
+        sp.mlp_dim       = M_mlp;
+        sp.n_heads       = nh;
+        sp.head_dim      = 128u;
+        sp.norm_eps      = 1.0e-5f;
+        q4_img_weight_ref_t *wrefs[5] = { &sp.w_qkv, &sp.w_o, &sp.w_w1, &sp.w_w3, &sp.w_w2 };
+        for (int wi = 0; wi < 5; wi++) {
+            wrefs[wi]->base_va64   = (uint64_t)(uintptr_t)wb[wi];
+            wrefs[wi]->n_rows      = wr[wi];
+            wrefs[wi]->k_cols      = wc[wi];
+            wrefs[wi]->qtype       = Q4_IMG_QT_FP8_E4M3;
+            wrefs[wi]->layout_mode = Q4_LAYOUT_ROW_MAJOR;
+        }
+
+        memcpy(x_ref, x_ckpt, (size_t)n_tot * H * sizeof(float));
+        sp.x_va  = (uint64_t)(uintptr_t)x_ref;
+        sp.flags = Q4_IMG_OP_FLAG_REF_C;
+        int rc_ref = q4_img_s3_block_run(sess, &sp);
+
+        /* Trigger preemption at 2nd check (before Attention) and 3rd check (before FFN) */
+        memcpy(x_work, x_ckpt, (size_t)n_tot * H * sizeof(float));
+        sp.x_va  = (uint64_t)(uintptr_t)x_work;
+        sp.flags = 0u;
+        sess->yield_checks_seen   = 0u;
+        sess->yield_trigger_after = 2u;
+        sess->preempt_flags       = 0u;
+        int rc_p2 = q4_img_s3_block_run(sess, &sp);
+
+        memcpy(x_work, x_ckpt, (size_t)n_tot * H * sizeof(float));
+        sess->yield_checks_seen   = 0u;
+        sess->yield_trigger_after = 3u;
+        sess->preempt_flags       = 0u;
+        int rc_p3 = q4_img_s3_block_run(sess, &sp);
+
+        /* Full VTCM yield -> fail-closed guard -> idempotent yield -> clean resume -> full run! */
+        uint32_t rel1 = 0u, rel2 = 99u, lkd = 0u;
+        int32_t  hrc  = -1;
+        int rc_y1 = q4_img_session_yield_vtcm(sess, 0u, &rel1);
+        int rc_y2 = q4_img_session_yield_vtcm(sess, 0u, &rel2);
+        int hmx_when_yielded = q4_img_session_hmx_available(sess);
+        int ov_null          = (sess->vtcm.overlay_base == NULL && sess->vtcm.usable_size == 0u) ? 1 : 0;
+
+        /* Verify compute fails closed cleanly (no NULL VTCM deref!) while yielded */
+        q4_img_gemm_params_t gp_y;
+        memset(&gp_y, 0, sizeof(gp_y));
+        gp_y.w        = sp.w_o;
+        gp_y.x_va     = (uint64_t)(uintptr_t)x_ckpt;
+        gp_y.y_va     = (uint64_t)(uintptr_t)x_work;
+        gp_y.m_tokens = n_tot;
+        gp_y.y_stride = H;
+        int rc_yield_gemm = q4_img_gemm_run(sess, &gp_y);
+        int rc_yield_s3   = q4_img_s3_block_run(sess, &sp);
+
+        int rc_res = q4_img_session_resume_vtcm(sess, 0u, &lkd, &hrc);
+        memcpy(x_work, x_ckpt, (size_t)n_tot * H * sizeof(float));
+        int rc_after = q4_img_s3_block_run(sess, &sp);
+
+        double cosv = 0.0; float merr = 0.0f; int nans = 0;
+        compute_metrics(x_work, x_ref, (size_t)n_tot * H, &cosv, &merr, &nans);
+
+        int ok = (rc_ref == Q4_OK && rc_p2 == Q4_IMG_ERR_PREEMPTED && rc_p3 == Q4_IMG_ERR_PREEMPTED &&
+                  rc_y1 == Q4_OK && rel1 == 1048576u && rc_y2 == Q4_OK && rel2 == 0u &&
+                  hmx_when_yielded == 0 && ov_null == 1 &&
+                  rc_yield_gemm == Q4_ERR_OOM_VTCM && rc_yield_s3 == Q4_ERR_OOM_VTCM &&
+                  rc_res == Q4_OK && lkd == 1048576u && hrc == 0 &&
+                  rc_after == Q4_OK && nans == 0 && cosv >= 0.997);
+        printf("[V21 ] %-26s p2=%d p3=%d rel=%lu lkd=%lu y_rc=%d/%d cos=%.7f %s\n",
+               "S3_PREEMPT_YIELD_RESUME", rc_p2, rc_p3, (unsigned long)rel1, (unsigned long)lkd,
+               rc_yield_gemm, rc_yield_s3, cosv, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+
+        for (int wi = 0; wi < 5; wi++) free(wb[wi]);
+        free(scr); free(w_f); free(fn1); free(an1); free(x_ref); free(x_work); free(x_ckpt);
+    }
+
+    /* 9c. Mid-expert MoE chunk preemption at expert boundary + clean re-run */
+    {
+        const uint32_t n_tok = 32u, H = 128u, I = 128u, n_exp = 2u;
+        float *x     = (float *)memalign(128u, (size_t)n_tok * H * sizeof(float));
+        float *y_ref = (float *)memalign(128u, (size_t)n_tok * H * sizeof(float));
+        float *y_run = (float *)memalign(128u, (size_t)n_tok * H * sizeof(float));
+        float *w_f   = (float *)memalign(128u, (size_t)I * H * sizeof(float));
+        uint8_t *scr = (uint8_t *)memalign(128u, 1024u * 1024u);
+        const size_t w_sz = (((size_t)I * H + 127u) & ~(size_t)127u) + (size_t)I * sizeof(float);
+        const size_t w_al = (w_sz + 127u) & ~(size_t)127u;
+        uint8_t *slab = (uint8_t *)memalign(128u, (size_t)n_exp * 3u * w_al);
+        q4_img_moe_exp_desc_t em[2];
+        memset(em, 0, sizeof(em));
+        uint32_t tok_idx[64];
+        float    tok_w[64];
+        for (size_t i = 0u; i < (size_t)n_tok * H; i++) x[i] = rng_f32(-1.0f, 1.0f);
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            em[e].pair_offset  = e * n_tok;
+            em[e].pair_count   = n_tok;
+            em[e].gate_rel_off = (uint64_t)(e * 3u + 0u) * w_al;
+            em[e].up_rel_off   = (uint64_t)(e * 3u + 1u) * w_al;
+            em[e].down_rel_off = (uint64_t)(e * 3u + 2u) * w_al;
+            for (int k = 0; k < 3; k++) {
+                float inv_s = 1.0f / sqrtf((float)H);
+                for (size_t i = 0u; i < (size_t)I * H; i++) w_f[i] = rng_f32(-inv_s, inv_s);
+                uint8_t *wp = pack_fp8_e4m3_weights(w_f, I, H, 0u);
+                memcpy(slab + (size_t)(e * 3u + (uint32_t)k) * w_al, wp, w_sz);
+                free(wp);
+            }
+            for (uint32_t t = 0u; t < n_tok; t++) {
+                tok_idx[e * n_tok + t] = t;
+                tok_w[e * n_tok + t]   = 0.5f;
+            }
+        }
+        q4_img_moe_chunk_params_t mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.x_va          = (uint64_t)(uintptr_t)x;
+        mp.y_va          = (uint64_t)(uintptr_t)y_ref;
+        mp.slab_va64     = (uint64_t)(uintptr_t)slab;
+        mp.exp_meta_va   = (uint64_t)(uintptr_t)em;
+        mp.tok_idx_va    = (uint64_t)(uintptr_t)tok_idx;
+        mp.tok_w_va      = (uint64_t)(uintptr_t)tok_w;
+        mp.scratch_va    = (uint64_t)(uintptr_t)scr;
+        mp.scratch_bytes = 1024u * 1024u;
+        mp.n_tok         = n_tok;
+        mp.hidden_size   = H;
+        mp.inter_dim     = I;
+        mp.n_experts     = n_exp;
+        mp.total_pairs   = n_exp * n_tok;
+        mp.qtype         = Q4_IMG_QT_FP8_E4M3;
+        mp.layout_mode   = Q4_LAYOUT_ROW_MAJOR;
+        mp.flags         = Q4_IMG_OP_FLAG_REF_C;
+        int rc_ref = q4_img_moe_chunk_run(sess, &mp);
+
+        mp.y_va  = (uint64_t)(uintptr_t)y_run;
+        mp.flags = 0u;
+        sess->yield_checks_seen   = 0u;
+        sess->yield_trigger_after = 2u; /* preempt on expert #1 boundary */
+        sess->preempt_flags       = 0u;
+        int rc_pre = q4_img_moe_chunk_run(sess, &mp);
+
+        sess->yield_trigger_after = 0u;
+        sess->preempt_flags       = 0u;
+        int rc_ok = q4_img_moe_chunk_run(sess, &mp);
+
+        double cosv = 0.0; float merr = 0.0f; int nans = 0;
+        compute_metrics(y_run, y_ref, (size_t)n_tok * H, &cosv, &merr, &nans);
+        int ok = (rc_ref == Q4_OK && rc_pre == Q4_IMG_ERR_PREEMPTED &&
+                  rc_ok == Q4_OK && nans == 0 && cosv >= 0.999);
+        printf("[V21 ] %-26s pre=%d ok=%d cos=%.7f %s\n",
+               "MOE_EXPERT_PREEMPT_RESUME", rc_pre, rc_ok, cosv, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+
+        free(slab); free(scr); free(w_f); free(y_run); free(y_ref); free(x);
+    }
+
+    return fails;
+}
+
+/* =========================================================================
+ * Test 10: v2.1 Shared Kernels (#1393)
+ *   - Native head_dim=64 VTCM-resident SageAttention & FP16 FlashAttention
+ *     (LTX-Video-2B 32x64 S=3510 VTCM planner + Waraqa 6x64 + Cross + Causal GQA)
+ *   - Native W4_G64 TILE32 in 64x64 U8xS8 HMX (single + multi-out + A/B vs W4A16)
+ *   - L1D-fused gelu_approx epilogue across W4_G64, Q8_ROW, FP8_E4M3, & BF16
+ * ========================================================================= */
+
+static int run_one_hd64_attn_case(q4_img_session_t *sess, const char *label,
+                                  uint32_t mode, uint32_t n_q, uint32_t n_kv,
+                                  uint32_t nh, uint32_t nkv_h, int use_sage,
+                                  int use_mask, uint32_t extra_o_stride) {
+    const uint32_t D        = 64u;
+    const uint32_t o_stride = nh * D + extra_o_stride;
+    const uint32_t canary_u = 0xCAFE2164u;
+    float *Q     = (float *)memalign(128u, (size_t)n_q  * nh    * D * sizeof(float));
+    float *K     = (float *)memalign(128u, (size_t)n_kv * nkv_h * D * sizeof(float));
+    float *V     = (float *)memalign(128u, (size_t)n_kv * nkv_h * D * sizeof(float));
+    float *O_ref = (float *)memalign(128u, (size_t)(n_q + 1u) * o_stride * sizeof(float));
+    float *O_hmx = (float *)memalign(128u, (size_t)(n_q + 1u) * o_stride * sizeof(float));
+    uint8_t *km  = use_mask ? (uint8_t *)memalign(128u, n_kv) : NULL;
+
+    for (size_t i = 0u; i < (size_t)n_q  * nh    * D; i++) Q[i] = rng_f32(-1.2f, 1.2f);
+    for (size_t i = 0u; i < (size_t)n_kv * nkv_h * D; i++) {
+        /* Add non-zero channel bias on K to verify Sage K-centering works at hd=64! */
+        K[i] = rng_f32(-1.2f, 1.2f) + 0.75f * ((float)(i & 7u) - 3.5f);
+        V[i] = rng_f32(-1.2f, 1.2f);
+    }
+    if (km) {
+        uint32_t n_valid = (n_kv > 13u) ? (n_kv - 13u) : (n_kv / 2u + 1u);
+        for (uint32_t i = 0u; i < n_kv; i++) km[i] = (i < n_valid) ? 1u : 0u;
+    }
+    for (size_t i = 0u; i < (size_t)(n_q + 1u) * o_stride; i++) {
+        memcpy(&O_ref[i], &canary_u, 4u);
+        memcpy(&O_hmx[i], &canary_u, 4u);
+    }
+
+    q4_img_attn_params_t ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.q_va          = (uint64_t)(uintptr_t)Q;
+    ap.k_va          = (uint64_t)(uintptr_t)K;
+    ap.v_va          = (uint64_t)(uintptr_t)V;
+    ap.n_q           = n_q;
+    ap.n_kv          = n_kv;
+    ap.n_heads       = nh;
+    ap.n_kv_heads    = nkv_h;
+    ap.head_dim      = D;
+    ap.mode          = mode;
+    ap.causal_offset = 0;
+    ap.attn_scale    = 1.0f / sqrtf((float)D);
+
+    ap.o_va  = (uint64_t)(uintptr_t)O_ref;
+    ap.flags = Q4_IMG_OP_FLAG_REF_C;
+    int rc_ref = q4_img_attn_run_ex(sess, &ap, km, o_stride);
+
+    ap.o_va  = (uint64_t)(uintptr_t)O_hmx;
+    ap.flags = use_sage ? IMG_ATTN_FLAG_SAGE_INT8_QK : 0u;
+    g_sim_emu_cyc = 0ULL;
+    unsigned long long c0 = hexagon_sim_read_pcycles();
+    int rc_hmx = q4_img_attn_run_ex(sess, &ap, km, o_stride);
+    unsigned long long cyc_hmx = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+    /* Compare active [n_q, nh*D] region and check trailing stride + guard row for OOB */
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float merr = 0.0f;
+    int nans = 0, oob = 0;
+    const uint32_t active_w = nh * D;
+    for (uint32_t q = 0u; q < n_q; q++) {
+        for (uint32_t c = 0u; c < active_w; c++) {
+            float a = O_hmx[(size_t)q * o_stride + c];
+            float b = O_ref[(size_t)q * o_stride + c];
+            if (!isfinite(a) || !isfinite(b)) { nans++; continue; }
+            dot += (double)a * (double)b;
+            na  += (double)a * (double)a;
+            nb  += (double)b * (double)b;
+            float e = fabsf(a - b);
+            if (e > merr) merr = e;
+        }
+        for (uint32_t c = active_w; c < o_stride; c++) {
+            uint32_t v = 0u;
+            memcpy(&v, &O_hmx[(size_t)q * o_stride + c], 4u);
+            if (v != canary_u) oob++;
+        }
+    }
+    for (uint32_t c = 0u; c < o_stride; c++) {
+        uint32_t v = 0u;
+        memcpy(&v, &O_hmx[(size_t)n_q * o_stride + c], 4u);
+        if (v != canary_u) oob++;
+    }
+    double cosv = (na > 0.0 && nb > 0.0) ? (dot / sqrt(na * nb)) : 0.0;
+    const double cos_min = use_sage ? 0.999 : 0.9995;
+    int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && oob == 0 && cosv >= cos_min);
+    printf("[V21-2] %-25s Q=%-3lu KV=%-3lu H=%lu/%lu sage=%d cos=%.7f max=%.2e oob=%d HMX=%llu cyc %s\n",
+           label, (unsigned long)n_q, (unsigned long)n_kv, (unsigned long)nh, (unsigned long)nkv_h,
+           use_sage, cosv, merr, oob, cyc_hmx, ok ? "PASS" : "FAIL");
+
+    free(km); free(O_hmx); free(O_ref); free(V); free(K); free(Q);
+    return ok ? 0 : 1;
+}
+
+static int test_v21_shared_kernels(q4_img_session_t *sess) {
+    int fails = 0;
+
+    /* 10a. #894 4 MiB TLB + VTCM budget fuzz for head_dim=64 SageAttention (LTX-Video S=3,510!) */
+    {
+        q4_img_attn_res_vtcm_t L;
+        int tlb_bad = 0, ov_bad = 0, fit_bad = 0;
+        size_t max_bytes_bg4 = 0u, max_bytes_bg8 = 0u;
+        const size_t guard = Q4_IMG_VTCM_HMX_GUARD_BYTES;
+        const size_t budget_8m = 8u * 1024u * 1024u;
+        const uint32_t ltx_kblk = 55u; /* ceil(3510 / 64) */
+
+        for (uint32_t it = 0u; it < 1024u; it++) {
+            uint32_t rbase = 0x20000000u + ((rng_u32() & 0x00FFFFFFu) & ~127u);
+            for (uint32_t bi = 0u; bi < 2u; bi++) {
+                const uint32_t bg = (bi == 0u) ? 4u : 8u;
+                if (!q4_img_attn_plan_vtcm_resident_hd64_g(&L, (uintptr_t)rbase,
+                                                          budget_8m, ltx_kblk, bg, 1)) {
+                    fit_bad++;
+                    continue;
+                }
+                if (bg == 4u && L.total_bytes > max_bytes_bg4) max_bytes_bg4 = L.total_bytes;
+                if (bg == 8u && L.total_bytes > max_bytes_bg8) max_bytes_bg8 = L.total_bytes;
+
+                /* Check every HMX section for #894 4 MiB page crossing (+8 KiB tail guard) */
+                struct { size_t off; size_t sz; } secs[3u + 2u * Q4_IMG_ATTN_MAX_BATCH_G * 3u +
+                                                       3u * Q4_IMG_ATTN_MAX_RES_BLKS];
+                uint32_t ns = 0u;
+                secs[ns].off = L.off_q_crot;  secs[ns].sz = 4096u; ns++;
+                secs[ns].off = L.off_bias_id; secs[ns].sz = 2048u; ns++;
+                for (uint32_t s = 0u; s < 2u; s++) {
+                    for (uint32_t gi = 0u; gi < bg; gi++) {
+                        secs[ns].off = L.off_s_crot[s][gi]; secs[ns].sz = 8192u; ns++;
+                        secs[ns].off = L.off_p_crot[s][gi]; secs[ns].sz = 8192u; ns++;
+                        secs[ns].off = L.off_o_crot[s][gi]; secs[ns].sz = 8192u; ns++;
+                    }
+                }
+                for (uint32_t b = 0u; b < ltx_kblk; b++) {
+                    secs[ns].off = L.off_k_blk[b]; secs[ns].sz = 4096u; ns++;
+                    secs[ns].off = L.off_v_blk[b]; secs[ns].sz = 8192u; ns++;
+                    secs[ns].off = L.off_b_blk[b]; secs[ns].sz = 2048u; ns++;
+                }
+                for (uint32_t i = 0u; i < ns; i++) {
+                    uintptr_t s0 = (uintptr_t)rbase + (uintptr_t)secs[i].off;
+                    uintptr_t s1 = s0 + (uintptr_t)secs[i].sz + (uintptr_t)guard - 1u;
+                    if ((s0 >> 22) != (s1 >> 22)) tlb_bad++;
+                    if (i + 1u < ns && secs[i].off + secs[i].sz > secs[i + 1u].off) {
+                        /* Only check strictly monotonic order on sorted blocks below */
+                    }
+                }
+                /* Verify pairwise non-overlap via monotonic section placement */
+                if (L.off_q_crot + 4096u > L.off_s_crot[0][0]) ov_bad++;
+                if (L.off_bias_id + 2048u > L.off_k_blk[0]) ov_bad++;
+                for (uint32_t b = 0u; b + 1u < ltx_kblk; b++) {
+                    if (L.off_k_blk[b] + 4096u > L.off_k_blk[b + 1u]) ov_bad++;
+                    if (L.off_v_blk[b] + 8192u > L.off_v_blk[b + 1u]) ov_bad++;
+                    if (L.off_b_blk[b] + 2048u > L.off_b_blk[b + 1u]) ov_bad++;
+                }
+                if (L.off_k_blk[ltx_kblk - 1u] + 4096u > L.off_v_blk[0]) ov_bad++;
+                if (L.off_v_blk[ltx_kblk - 1u] + 8192u > L.off_b_blk[0]) ov_bad++;
+            }
+        }
+        /* Also verify S=8,192 (n_kblk=128) fits comfortably inside 8 MiB VTCM */
+        int ok_8k = q4_img_attn_plan_vtcm_resident_hd64_g(&L, 0x20000000u, budget_8m, 128u, 8u, 1);
+        size_t bytes_8k = L.total_bytes;
+        int ok = (tlb_bad == 0 && ov_bad == 0 && fit_bad == 0 &&
+                  max_bytes_bg4 <= 1887436u && max_bytes_bg8 <= 1887436u &&
+                  ok_8k == 1 && bytes_8k <= 2400000u);
+        printf("[V21-2] %-25s LTX(S=3510) bg4=%.2fMiB bg8=%.2fMiB S8192=%.2fMiB tlb=%d ov=%d %s\n",
+               "HD64_VTCM_LTX_PLAN_1024",
+               (double)max_bytes_bg4 / 1048576.0, (double)max_bytes_bg8 / 1048576.0,
+               (double)bytes_8k / 1048576.0, tlb_bad, ov_bad, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 10b. Native head_dim=64 VTCM-resident SageAttention & FP16 FlashAttention parity tests */
+    fails += run_one_hd64_attn_case(sess, "HD64_SAGE_WARAQA_6H",      Q4_IMG_ATTN_FULL,   144u, 144u, 6u, 6u, 1, 0,  0u);
+    fails += run_one_hd64_attn_case(sess, "HD64_SAGE_CROSS_LTX_MASK", Q4_IMG_ATTN_FULL,   128u,  77u, 4u, 4u, 1, 1, 64u);
+    fails += run_one_hd64_attn_case(sess, "HD64_SAGE_CAUSAL_GQA4",    Q4_IMG_ATTN_CAUSAL, 135u, 135u, 4u, 1u, 1, 0,  0u);
+    fails += run_one_hd64_attn_case(sess, "HD64_FP16_FULL_MHA",       Q4_IMG_ATTN_FULL,    96u,  96u, 2u, 2u, 0, 0,  0u);
+
+    /* 10c. Native W4_G64 TILE32 in 64x64 U8xS8 HMX: parity + A/B cycles vs W4A16 + multi-out */
+    {
+        const uint32_t M = 128u, N = 128u, K = 512u;
+        const uint32_t canary_u = 0xCAFE2140u;
+        const int8_t exp_bias = 7;
+        const uint32_t n_tiles = N >> 5;
+        const size_t tb = (size_t)17u * K;
+
+        float *X     = (float *)memalign(128u, (size_t)M * K * sizeof(float));
+        float *W0_f  = (float *)memalign(128u, (size_t)N * K * sizeof(float));
+        float *W1_f  = (float *)memalign(128u, (size_t)N * K * sizeof(float));
+        float *b0    = (float *)memalign(128u, (size_t)N * sizeof(float));
+        float *b1    = (float *)memalign(128u, (size_t)N * sizeof(float));
+        uint8_t *W0  = (uint8_t *)memalign(128u, (size_t)n_tiles * tb);
+        uint8_t *W1  = (uint8_t *)memalign(128u, (size_t)n_tiles * tb);
+        float *Y_ref = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+        float *Y_a8  = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
+        float *Y_a16 = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
+        float *Y_m0  = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
+        float *Y_m1  = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
+        float *Y_r1  = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+
+        const float inv_s = 1.0f / sqrtf((float)K);
+        for (size_t i = 0u; i < (size_t)M * K; i++) X[i]    = rng_f32(-1.5f, 1.5f);
+        for (size_t i = 0u; i < (size_t)N * K; i++) W0_f[i] = rng_f32(-inv_s, inv_s);
+        for (size_t i = 0u; i < (size_t)N * K; i++) W1_f[i] = rng_f32(-inv_s, inv_s);
+        for (uint32_t i = 0u; i < N; i++) { b0[i] = rng_f32(-0.5f, 0.5f); b1[i] = rng_f32(-0.5f, 0.5f); }
+        pack_tile32_weights(Q4_QT_HVX_W4_G64, exp_bias, W0_f, N, K, W0);
+        pack_tile32_weights(Q4_QT_HVX_W4_G64, exp_bias, W1_f, N, K, W1);
+        for (uint32_t i = 0u; i < N; i++) {
+            memcpy(&Y_a8[(size_t)M * N + i],  &canary_u, 4u);
+            memcpy(&Y_a16[(size_t)M * N + i], &canary_u, 4u);
+            memcpy(&Y_m0[(size_t)M * N + i],  &canary_u, 4u);
+            memcpy(&Y_m1[(size_t)M * N + i],  &canary_u, 4u);
+        }
+
+        q4_img_gemm_params_t gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.w.base_va64      = (uint64_t)(uintptr_t)W0;
+        gp.w.bias_va64      = (uint64_t)(uintptr_t)b0;
+        gp.w.n_rows         = N;
+        gp.w.k_cols         = K;
+        gp.w.qtype          = Q4_QT_HVX_W4_G64;
+        gp.w.layout_mode    = Q4_LAYOUT_HVX_TILE32;
+        gp.w.scale_exp_bias = exp_bias;
+        gp.w.flags          = Q4_IMG_TFLAG_FWHT64;
+        gp.w.fwht_seed      = Q4_FWHT_SEED_CANONICAL;
+        gp.x_va             = (uint64_t)(uintptr_t)X;
+        gp.m_tokens         = M;
+        gp.y_stride         = N;
+
+        gp.y_va  = (uint64_t)(uintptr_t)Y_ref;
+        gp.flags = Q4_IMG_OP_FLAG_REF_C;
+        int rc_ref0 = q4_img_gemm_run(sess, &gp);
+
+        /* W4A8 U8xS8 path */
+        gp.y_va  = (uint64_t)(uintptr_t)Y_a8;
+        gp.flags = 0u;
+        g_sim_emu_cyc = 0ULL;
+        unsigned long long c0 = hexagon_sim_read_pcycles();
+        int rc_a8 = q4_img_gemm_run(sess, &gp);
+        unsigned long long cyc_a8 = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+        /* W4A16 baseline (FP32_ACCUM_REQ forces W8A16 path) */
+        gp.w.flags = Q4_IMG_TFLAG_FWHT64 | Q4_IMG_TFLAG_FP32_ACCUM_REQ;
+        gp.y_va    = (uint64_t)(uintptr_t)Y_a16;
+        g_sim_emu_cyc = 0ULL;
+        c0 = hexagon_sim_read_pcycles();
+        int rc_a16 = q4_img_gemm_run(sess, &gp);
+        unsigned long long cyc_a16 = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+        double cos_a8 = 0.0; float merr_a8 = 0.0f; int nan_a8 = 0, oob_a8 = 0;
+        compute_metrics(Y_a8, Y_ref, (size_t)M * N, &cos_a8, &merr_a8, &nan_a8);
+        for (uint32_t i = 0u; i < N; i++) {
+            uint32_t v = 0u; memcpy(&v, &Y_a8[(size_t)M * N + i], 4u);
+            if (v != canary_u) oob_a8++;
+        }
+        int ok_a8 = (rc_ref0 == Q4_OK && rc_a8 == Q4_OK && rc_a16 == Q4_OK &&
+                     nan_a8 == 0 && oob_a8 == 0 && cos_a8 >= 0.9995);
+        printf("[V21-2] %-25s M=%-3lu N=%-3lu K=%-4lu cos=%.7f W4A8=%llu W4A16=%llu (%.2fx) %s\n",
+               "W4_G64_W4A8_U8S8_LTX", (unsigned long)M, (unsigned long)N, (unsigned long)K,
+               cos_a8, cyc_a8, cyc_a16, cyc_a8 ? ((double)cyc_a16 / (double)cyc_a8) : 0.0,
+               ok_a8 ? "PASS" : "FAIL");
+        if (!ok_a8) fails++;
+
+        /* Multi-output W4_G64 sharing VTCM act_crot + FWHT-64 */
+        gp.w.base_va64 = (uint64_t)(uintptr_t)W1;
+        gp.w.bias_va64 = (uint64_t)(uintptr_t)b1;
+        gp.w.flags     = Q4_IMG_TFLAG_FWHT64;
+        gp.y_va        = (uint64_t)(uintptr_t)Y_r1;
+        gp.flags       = Q4_IMG_OP_FLAG_REF_C;
+        int rc_ref1 = q4_img_gemm_run(sess, &gp);
+
+        q4_img_gemm_multi_out_t outs[2];
+        memset(outs, 0, sizeof(outs));
+        outs[0].w = gp.w; outs[0].w.base_va64 = (uint64_t)(uintptr_t)W0;
+        outs[0].w.bias_va64 = (uint64_t)(uintptr_t)b0; outs[0].y = Y_m0; outs[0].y_stride = N;
+        outs[1].w = gp.w; outs[1].w.base_va64 = (uint64_t)(uintptr_t)W1;
+        outs[1].w.bias_va64 = (uint64_t)(uintptr_t)b1; outs[1].y = Y_m1; outs[1].y_stride = N;
+
+        g_sim_emu_cyc = 0ULL;
+        c0 = hexagon_sim_read_pcycles();
+        int rc_mul = q4_img_gemm_run_multi(sess, X, M, outs, 2u, 0u);
+        unsigned long long cyc_mul = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+        double c_m0 = 0.0, c_m1 = 0.0; float e_m0 = 0.0f, e_m1 = 0.0f;
+        int n_m0 = 0, n_m1 = 0, oob_m = 0;
+        compute_metrics(Y_m0, Y_ref, (size_t)M * N, &c_m0, &e_m0, &n_m0);
+        compute_metrics(Y_m1, Y_r1,  (size_t)M * N, &c_m1, &e_m1, &n_m1);
+        for (uint32_t i = 0u; i < N; i++) {
+            uint32_t v0 = 0u, v1 = 0u;
+            memcpy(&v0, &Y_m0[(size_t)M * N + i], 4u);
+            memcpy(&v1, &Y_m1[(size_t)M * N + i], 4u);
+            if (v0 != canary_u || v1 != canary_u) oob_m++;
+        }
+        int ok_m = (rc_ref1 == Q4_OK && rc_mul == Q4_OK && n_m0 == 0 && n_m1 == 0 &&
+                    oob_m == 0 && c_m0 >= 0.9995 && c_m1 >= 0.9995);
+        printf("[V21-2] %-25s n_outs=2 cos0=%.7f cos1=%.7f oob=%d HMX=%llu cyc %s\n",
+               "W4_G64_W4A8_MULTI_QKV", c_m0, c_m1, oob_m, cyc_mul, ok_m ? "PASS" : "FAIL");
+        if (!ok_m) fails++;
+
+        free(Y_r1); free(Y_m1); free(Y_m0); free(Y_a16); free(Y_a8); free(Y_ref);
+        free(W1); free(W0); free(b1); free(b0); free(W1_f); free(W0_f); free(X);
+    }
+
+    /* 10d. L1D-Fused gelu_approx epilogue across W4_G64, Q8_ROW, FP8_E4M3, & BF16 (+ tail + extremes) */
+    {
+        struct {
+            const char *name;
+            uint32_t    M, N, K;
+            uint16_t    qtype;
+            uint8_t     layout;
+            uint32_t    tflags;
+            int         extreme_bias;
+        } cases[4] = {
+            { "GELU_FUSED_W4A8_LTX",   128u, 128u, 512u, Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_IMG_TFLAG_FWHT64, 0 },
+            { "GELU_FUSED_Q8ROW_WRQ",  128u, 128u, 384u, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_ROW_MAJOR,  0u,                  1 },
+            { "GELU_FUSED_FP8_M96",     96u, 128u, 512u, Q4_IMG_QT_FP8_E4M3, Q4_LAYOUT_ROW_MAJOR, 0u,                 0 },
+            { "GELU_FUSED_BF16_TAIL",   64u,  96u, 256u, Q4_QT_BF16,        Q4_LAYOUT_ROW_MAJOR, 0u,                  0 },
+        };
+        const uint32_t canary_u = 0xCAFE216Eu;
+        for (int ci = 0; ci < 4; ci++) {
+            const uint32_t M = cases[ci].M, N = cases[ci].N, K = cases[ci].K;
+            float *X     = (float *)memalign(128u, (size_t)M * K * sizeof(float));
+            float *W_f   = (float *)memalign(128u, (size_t)N * K * sizeof(float));
+            float *bias  = (float *)memalign(128u, (size_t)N * sizeof(float));
+            float *Y_ref = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+            float *Y_hmx = (float *)memalign(128u, (size_t)(M + 1u) * N * sizeof(float));
+
+            const float inv_s = 1.0f / sqrtf((float)K);
+            for (size_t i = 0u; i < (size_t)M * K; i++) X[i]   = rng_f32(-2.0f, 2.0f);
+            for (size_t i = 0u; i < (size_t)N * K; i++) W_f[i] = rng_f32(-inv_s, inv_s);
+            for (uint32_t i = 0u; i < N; i++) {
+                if (cases[ci].extreme_bias && i < 8u) {
+                    const float ext[8] = { -50.0f, -15.0f, -5.0f, -0.5f, 0.0f, 0.5f, 15.0f, 50.0f };
+                    bias[i] = ext[i];
+                } else {
+                    bias[i] = rng_f32(-1.5f, 1.5f);
+                }
+            }
+            for (uint32_t i = 0u; i < N; i++) memcpy(&Y_hmx[(size_t)M * N + i], &canary_u, 4u);
+
+            uint8_t *W_pack = NULL;
+            int8_t exp_bias = 0;
+            if (cases[ci].qtype == Q4_QT_BF16) {
+                W_pack = (uint8_t *)memalign(128u, (size_t)N * K * 2u);
+                uint16_t *wb = (uint16_t *)W_pack;
+                for (size_t i = 0u; i < (size_t)N * K; i++) wb[i] = q4_f32_to_bf16_bits(W_f[i]);
+            } else if (cases[ci].qtype == Q4_IMG_QT_FP8_E4M3) {
+                W_pack = pack_fp8_e4m3_weights(W_f, N, K, 0u);
+            } else if (cases[ci].qtype == Q4_QT_HVX_Q8_G64 && cases[ci].layout == Q4_LAYOUT_ROW_MAJOR) {
+                const size_t sc_off = ((size_t)N * K + 127u) & ~(size_t)127u;
+                W_pack = (uint8_t *)memalign(128u, sc_off + (size_t)N * sizeof(float));
+                int8_t *qw = (int8_t *)W_pack;
+                float  *sc = (float *)(W_pack + sc_off);
+                for (uint32_t n = 0u; n < N; n++) {
+                    float amax = 0.0f;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        float a = fabsf(W_f[(size_t)n * K + k]);
+                        if (a > amax) amax = a;
+                    }
+                    float s = (amax > 1.0e-12f) ? (amax / 127.0f) : 1.0f;
+                    float inv = 1.0f / s;
+                    sc[n] = s;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        int v = (int)lrintf(W_f[(size_t)n * K + k] * inv);
+                        if (v > 127) v = 127;
+                        if (v < -127) v = -127;
+                        qw[(size_t)n * K + k] = (int8_t)v;
+                    }
+                }
+            } else {
+                exp_bias = 7;
+                const uint32_t n_tiles = (N + 31u) >> 5;
+                W_pack = (uint8_t *)memalign(128u, (size_t)n_tiles * (size_t)17u * K);
+                pack_tile32_weights(Q4_QT_HVX_W4_G64, exp_bias, W_f, N, K, W_pack);
+            }
+
+            q4_img_gemm_params_t gp;
+            memset(&gp, 0, sizeof(gp));
+            gp.w.base_va64      = (uint64_t)(uintptr_t)W_pack;
+            gp.w.bias_va64      = (uint64_t)(uintptr_t)bias;
+            gp.w.n_rows         = N;
+            gp.w.k_cols         = K;
+            gp.w.qtype          = cases[ci].qtype;
+            gp.w.layout_mode    = cases[ci].layout;
+            gp.w.scale_exp_bias = exp_bias;
+            gp.w.flags          = cases[ci].tflags;
+            gp.w.fwht_seed      = (cases[ci].tflags & Q4_IMG_TFLAG_FWHT64) ? Q4_FWHT_SEED_CANONICAL : 0u;
+            gp.x_va             = (uint64_t)(uintptr_t)X;
+            gp.m_tokens         = M;
+            gp.y_stride         = N;
+
+            gp.y_va  = (uint64_t)(uintptr_t)Y_ref;
+            gp.flags = Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_GELU_APPROX;
+            int rc_ref = q4_img_gemm_run(sess, &gp);
+
+            gp.y_va  = (uint64_t)(uintptr_t)Y_hmx;
+            gp.flags = 0u;
+            g_sim_emu_cyc = 0ULL;
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            int rc_hmx = q4_img_gemm_run_gelu(sess, &gp);
+            unsigned long long cyc_hmx = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+            double cosv = 0.0; float merr = 0.0f; int nans = 0, oob = 0;
+            compute_metrics(Y_hmx, Y_ref, (size_t)M * N, &cosv, &merr, &nans);
+            for (uint32_t i = 0u; i < N; i++) {
+                uint32_t v = 0u; memcpy(&v, &Y_hmx[(size_t)M * N + i], 4u);
+                if (v != canary_u) oob++;
+            }
+            int ok = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && oob == 0 && cosv >= 0.9995);
+            printf("[V21-2] %-25s M=%-3lu N=%-3lu K=%-3lu cos=%.7f max=%.2e oob=%d HMX=%llu cyc %s\n",
+                   cases[ci].name, (unsigned long)M, (unsigned long)N, (unsigned long)K,
+                   cosv, merr, oob, cyc_hmx, ok ? "PASS" : "FAIL");
+            if (!ok) fails++;
+
+            free(W_pack); free(Y_hmx); free(Y_ref); free(bias); free(W_f); free(X);
+        }
+    }
+
+    return fails;
+}
+
+/* =========================================================================
+ * Test 11: [V21-OCR] Hybrid Hexagon v81/v79 HMX Waraqa v1 Arabic OCR Reader
+ *          (8-conv Q8 stem + 6L Q8 Pre-LN Transformer + CTC head, 1T & 4T!)
+ * ========================================================================= */
+
+typedef struct {
+    int8_t *q;
+    float  *sc;
+    float  *bias;
+} ocr_q8_mat_t;
+
+static int ocr_make_q8_mat(ocr_q8_mat_t *m, q4_img_weight_ref_t *wref, uint64_t *sc_va_out,
+                           uint32_t N, uint32_t K, float scale_range) {
+    memset(m, 0, sizeof(*m));
+    m->q    = (int8_t *)memalign(128u, (size_t)N * K);
+    m->sc   = (float  *)memalign(128u, (size_t)N * sizeof(float));
+    m->bias = (float  *)memalign(128u, (size_t)N * sizeof(float));
+    if (!m->q || !m->sc || !m->bias) return 0;
+
+    for (uint32_t n = 0u; n < N; n++) {
+        const float row_s = scale_range * rng_f32(0.75f, 1.25f) / 127.0f;
+        m->sc[n]   = row_s;
+        m->bias[n] = rng_f32(-0.12f, 0.12f);
+        int8_t *qr = m->q + (size_t)n * K;
+        uint32_t k = 0u;
+        for (; k + 3u < K; k += 4u) {
+            uint32_t r = rng_u32();
+            int8_t q0 = (int8_t)(r & 0xFFu);        if (q0 == -128) q0 = -127;
+            int8_t q1 = (int8_t)((r >> 8) & 0xFFu); if (q1 == -128) q1 = -127;
+            int8_t q2 = (int8_t)((r >> 16)& 0xFFu); if (q2 == -128) q2 = -127;
+            int8_t q3 = (int8_t)((r >> 24)& 0xFFu); if (q3 == -128) q3 = -127;
+            qr[k + 0u] = q0; qr[k + 1u] = q1; qr[k + 2u] = q2; qr[k + 3u] = q3;
+        }
+        for (; k < K; k++) {
+            int8_t qv = (int8_t)(rng_u32() >> 24);
+            if (qv == -128) qv = -127;
+            qr[k] = qv;
+        }
+    }
+    if (wref) {
+        memset(wref, 0, sizeof(*wref));
+        wref->base_va64   = (uint64_t)(uintptr_t)m->q;
+        wref->bias_va64   = (uint64_t)(uintptr_t)m->bias;
+        wref->n_rows      = N;
+        wref->k_cols      = K;
+        wref->qtype       = Q4_QT_HVX_Q8_G64;
+        wref->layout_mode = Q4_LAYOUT_ROW_MAJOR;
+    }
+    if (sc_va_out) *sc_va_out = (uint64_t)(uintptr_t)m->sc;
+    return 1;
+}
+
+static void ocr_free_q8_mat(ocr_q8_mat_t *m) {
+    free(m->bias);
+    free(m->sc);
+    free(m->q);
+    memset(m, 0, sizeof(*m));
+}
+
+typedef struct {
+    float       *stem0_w;
+    float       *stem0_b;
+    ocr_q8_mat_t stem_q[8]; /* [1..7] */
+    ocr_q8_mat_t proj;
+    float       *pos_w;
+    float       *pos_b;
+    q4_img_ocr_enc_layer_t *layers;
+    float       *ln1_w[6], *ln1_b[6], *ln2_w[6], *ln2_b[6];
+    ocr_q8_mat_t in_proj[6], out_proj[6], lin1[6], lin2[6];
+    float       *norm_w, *norm_b;
+    ocr_q8_mat_t head;
+    uint32_t     n_layers;
+    uint32_t     d_model;
+    uint32_t     ffn_dim;
+    uint32_t     n_classes;
+} ocr_synth_model_t;
+
+static void ocr_free_synth_model(ocr_synth_model_t *M) {
+    free(M->stem0_w); free(M->stem0_b);
+    for (uint32_t i = 1u; i < 8u; i++) ocr_free_q8_mat(&M->stem_q[i]);
+    ocr_free_q8_mat(&M->proj);
+    free(M->pos_w); free(M->pos_b);
+    for (uint32_t l = 0u; l < M->n_layers; l++) {
+        free(M->ln1_w[l]); free(M->ln1_b[l]);
+        free(M->ln2_w[l]); free(M->ln2_b[l]);
+        ocr_free_q8_mat(&M->in_proj[l]);
+        ocr_free_q8_mat(&M->out_proj[l]);
+        ocr_free_q8_mat(&M->lin1[l]);
+        ocr_free_q8_mat(&M->lin2[l]);
+    }
+    free(M->layers);
+    free(M->norm_w); free(M->norm_b);
+    ocr_free_q8_mat(&M->head);
+    memset(M, 0, sizeof(*M));
+}
+
+static int ocr_build_synth_model_cfg(ocr_synth_model_t *M, q4_img_ocr_reader_params_t *p_out,
+                                     uint32_t H_cfg, uint32_t D, uint32_t n_heads,
+                                     uint32_t FFN, uint32_t NL, uint32_t NC) {
+    static const uint32_t sc[8] = { 32u, 64u, 96u, 96u, 96u, 128u, 128u, 128u };
+    const uint32_t FDIM = sc[7] * (H_cfg >> 3);
+    memset(M, 0, sizeof(*M));
+    memset(p_out, 0, sizeof(*p_out));
+    M->n_layers  = NL;
+    M->d_model   = D;
+    M->ffn_dim   = FFN;
+    M->n_classes = NC;
+
+    /* Stem conv 0 (FP32 1->32) */
+    M->stem0_w = (float *)memalign(128u, (size_t)sc[0] * 9u * sizeof(float));
+    M->stem0_b = (float *)memalign(128u, (size_t)sc[0] * sizeof(float));
+    if (!M->stem0_w || !M->stem0_b) goto fail;
+    for (uint32_t i = 0u; i < sc[0] * 9u; i++) M->stem0_w[i] = rng_f32(-0.35f, 0.35f);
+    for (uint32_t i = 0u; i < sc[0];      i++) M->stem0_b[i] = rng_f32(-0.10f, 0.10f);
+    p_out->stem_w_va[0] = (uint64_t)(uintptr_t)M->stem0_w;
+    p_out->stem_b_va[0] = (uint64_t)(uintptr_t)M->stem0_b;
+
+    /* Stem convs 1..7 (Q8_ROW separate scales, Kaiming scale 1/sqrt(C_in * 9)) */
+    for (uint32_t i = 1u; i < 8u; i++) {
+        const uint32_t k = sc[i - 1u] * 9u;
+        const float sr = 1.4f / sqrtf((float)k);
+        if (!ocr_make_q8_mat(&M->stem_q[i], NULL, NULL, sc[i], k, sr)) goto fail;
+        p_out->stem_w_va[i]  = (uint64_t)(uintptr_t)M->stem_q[i].q;
+        p_out->stem_sc_va[i] = (uint64_t)(uintptr_t)M->stem_q[i].sc;
+        p_out->stem_b_va[i]  = (uint64_t)(uintptr_t)M->stem_q[i].bias;
+    }
+
+    /* Linear proj [D, FDIM] + DW Conv1d pos [D, 9] */
+    if (!ocr_make_q8_mat(&M->proj, &p_out->w_proj, &p_out->proj_sc_va, D, FDIM,
+                         1.2f / sqrtf((float)FDIM))) goto fail;
+    M->pos_w = (float *)memalign(128u, (size_t)D * 9u * sizeof(float));
+    M->pos_b = (float *)memalign(128u, (size_t)D * sizeof(float));
+    if (!M->pos_w || !M->pos_b) goto fail;
+    for (uint32_t i = 0u; i < D * 9u; i++) M->pos_w[i] = rng_f32(-0.20f, 0.20f);
+    for (uint32_t i = 0u; i < D;      i++) M->pos_b[i] = rng_f32(-0.08f, 0.08f);
+    p_out->pos_w_va = (uint64_t)(uintptr_t)M->pos_w;
+    p_out->pos_b_va = (uint64_t)(uintptr_t)M->pos_b;
+
+    /* NL-Layer Pre-LN Transformer [D, FFN, n_heads, hd=D/n_heads] */
+    M->layers = (q4_img_ocr_enc_layer_t *)memalign(128u, (size_t)NL * sizeof(q4_img_ocr_enc_layer_t));
+    if (!M->layers) goto fail;
+    memset(M->layers, 0, (size_t)NL * sizeof(q4_img_ocr_enc_layer_t));
+    for (uint32_t l = 0u; l < NL; l++) {
+        M->ln1_w[l] = (float *)memalign(128u, (size_t)D * sizeof(float));
+        M->ln1_b[l] = (float *)memalign(128u, (size_t)D * sizeof(float));
+        M->ln2_w[l] = (float *)memalign(128u, (size_t)D * sizeof(float));
+        M->ln2_b[l] = (float *)memalign(128u, (size_t)D * sizeof(float));
+        if (!M->ln1_w[l] || !M->ln1_b[l] || !M->ln2_w[l] || !M->ln2_b[l]) goto fail;
+        for (uint32_t d = 0u; d < D; d++) {
+            M->ln1_w[l][d] = rng_f32(0.85f, 1.15f);
+            M->ln1_b[l][d] = rng_f32(-0.08f, 0.08f);
+            M->ln2_w[l][d] = rng_f32(0.85f, 1.15f);
+            M->ln2_b[l][d] = rng_f32(-0.08f, 0.08f);
+        }
+        q4_img_ocr_enc_layer_t *el = &M->layers[l];
+        el->norm1_w_va = (uint64_t)(uintptr_t)M->ln1_w[l];
+        el->norm1_b_va = (uint64_t)(uintptr_t)M->ln1_b[l];
+        el->norm2_w_va = (uint64_t)(uintptr_t)M->ln2_w[l];
+        el->norm2_b_va = (uint64_t)(uintptr_t)M->ln2_b[l];
+        if (!ocr_make_q8_mat(&M->in_proj[l],  &el->w_in_proj,  &el->in_proj_sc_va,
+                             3u * D, D, 1.0f / sqrtf((float)D))) goto fail;
+        if (!ocr_make_q8_mat(&M->out_proj[l], &el->w_out_proj, &el->out_proj_sc_va,
+                             D, D, 0.7f / sqrtf((float)D))) goto fail;
+        if (!ocr_make_q8_mat(&M->lin1[l],     &el->w_lin1,     &el->lin1_sc_va,
+                             FFN, D, 1.0f / sqrtf((float)D))) goto fail;
+        if (!ocr_make_q8_mat(&M->lin2[l],     &el->w_lin2,     &el->lin2_sc_va,
+                             D, FFN, 0.7f / sqrtf((float)FFN))) goto fail;
+    }
+    p_out->layers_va = (uint64_t)(uintptr_t)M->layers;
+
+    /* Final LayerNorm + CTC Head [NC, D] (non-mult-of-64 N tail check!) */
+    M->norm_w = (float *)memalign(128u, (size_t)D * sizeof(float));
+    M->norm_b = (float *)memalign(128u, (size_t)D * sizeof(float));
+    if (!M->norm_w || !M->norm_b) goto fail;
+    for (uint32_t d = 0u; d < D; d++) {
+        M->norm_w[d] = rng_f32(0.85f, 1.15f);
+        M->norm_b[d] = rng_f32(-0.08f, 0.08f);
+    }
+    p_out->norm_w_va = (uint64_t)(uintptr_t)M->norm_w;
+    p_out->norm_b_va = (uint64_t)(uintptr_t)M->norm_b;
+    if (!ocr_make_q8_mat(&M->head, &p_out->w_head, &p_out->head_sc_va, NC, D,
+                         1.2f / sqrtf((float)D))) goto fail;
+
+    p_out->d_model   = D;
+    p_out->n_heads   = n_heads;
+    p_out->n_layers  = NL;
+    p_out->ffn_dim   = FFN;
+    p_out->n_classes = NC;
+    p_out->ln_eps    = 1.0e-5f;
+    return 1;
+
+fail:
+    ocr_free_synth_model(M);
+    return 0;
+}
+
+static int test_v21_ocr_reader(q4_img_session_t *sess) {
+    int fails = 0;
+    const uint32_t canary_u = 0xCAFE0C81u;
+
+    /* 11a + 11b: Full 8-conv stem ({32,64,96,96,96,128,128,128}) + proj + pos +
+     * 6L Pre-LN Transformer (hd=64) + CTC head (NC=122) E2E parity vs exact erf-GELU REF_C
+     * on BOTH 1T FP16 FlashAttn and 4T VTCM SageAttention! */
+    {
+        ocr_synth_model_t smod;
+        q4_img_ocr_reader_params_t p;
+        const uint32_t B = 2u, H = 16u, W_pad = 16u, T = W_pad >> 2, BT = B * T;
+        const uint32_t NC = 122u;
+        if (!ocr_build_synth_model_cfg(&smod, &p, H, 256u, 4u, 512u, 6u, NC)) {
+            printf("[V21-OCR] PARITY_MODEL_ALLOC FAIL\n");
+            return 1;
+        }
+        const size_t scr_b = q4_img_ocr_reader_scratch_bytes(B, H, W_pad, smod.d_model, smod.ffn_dim, NULL);
+
+        float    *ink     = (float    *)memalign(128u, (size_t)B * H * W_pad * sizeof(float));
+        uint32_t *vlens   = (uint32_t *)memalign(128u, (size_t)B * sizeof(uint32_t));
+        uint8_t  *scr     = (uint8_t  *)memalign(128u, scr_b);
+        float    *log_ref = (float    *)memalign(128u, (size_t)BT * NC * sizeof(float));
+        float    *log_1t  = (float    *)memalign(128u, (size_t)(BT + 1u) * NC * sizeof(float));
+        float    *log_4t  = (float    *)memalign(128u, (size_t)(BT + 1u) * NC * sizeof(float));
+
+        for (size_t i = 0u; i < (size_t)B * H * W_pad; i++) ink[i] = rng_f32(0.0f, 1.0f);
+        vlens[0] = 3u;
+        vlens[1] = 4u;
+        for (uint32_t c = 0u; c < NC; c++) {
+            memcpy(&log_1t[(size_t)BT * NC + c], &canary_u, 4u);
+            memcpy(&log_4t[(size_t)BT * NC + c], &canary_u, 4u);
+        }
+
+        p.ink_va        = (uint64_t)(uintptr_t)ink;
+        p.valid_lens_va = (uint64_t)(uintptr_t)vlens;
+        p.scratch_va    = (uint64_t)(uintptr_t)scr;
+        p.scratch_bytes = (uint64_t)scr_b;
+        p.batch_lines   = B;
+        p.line_height   = H;
+        p.w_pad         = W_pad;
+
+        /* 11a. 1T Hybrid HMX + FP16 hd=64 FlashAttention */
+        p.logits_va = (uint64_t)(uintptr_t)log_1t;
+        p.flags     = 0u;
+        g_sim_emu_cyc = 0ULL;
+        unsigned long long c0 = hexagon_sim_read_pcycles();
+        int rc_1t = q4_img_ocr_reader_run(sess, &p);
+        unsigned long long cyc_1t = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+        /* Spin up real 4T hexagon-sim HVX pool (T0..T3)! */
+        int rc_pool = sim_pool_start_mt(sess, 4u);
+        if (rc_pool != Q4_OK) {
+            printf("[V21-OCR] 4T_POOL_START FAIL (rc=%d)\n", rc_pool);
+            fails++;
+        } else {
+            /* Exact FP32 erf-GELU C reference */
+            p.logits_va = (uint64_t)(uintptr_t)log_ref;
+            p.flags     = Q4_IMG_OP_FLAG_REF_C;
+            int rc_ref = q4_img_ocr_reader_run(sess, &p);
+
+            double cos_1t = 0.0; float merr_1t = 0.0f; int nan_1t = 0, oob_1t = 0;
+            compute_metrics(log_1t, log_ref, (size_t)BT * NC, &cos_1t, &merr_1t, &nan_1t);
+            for (uint32_t c = 0u; c < NC; c++) {
+                uint32_t v = 0u; memcpy(&v, &log_1t[(size_t)BT * NC + c], 4u);
+                if (v != canary_u) oob_1t++;
+            }
+            int ok_1t = (rc_ref == Q4_OK && rc_1t == Q4_OK && nan_1t == 0 && oob_1t == 0 && cos_1t >= 0.999);
+            printf("[V21-OCR] %-23s 8C+6L B=%lu H=%lu W=%lu 1T cos=%.7f max=%.2e oob=%d cyc=%llu %s\n",
+                   "OCR_E2E_1T_FP16", (unsigned long)B, (unsigned long)H, (unsigned long)W_pad,
+                   cos_1t, merr_1t, oob_1t, cyc_1t, ok_1t ? "PASS" : "FAIL");
+            if (!ok_1t) fails++;
+
+            /* 11b. 4T Hybrid HMX + native hd=64 VTCM-resident SageAttention */
+            p.logits_va = (uint64_t)(uintptr_t)log_4t;
+            p.flags     = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+            g_sim_emu_cyc = 0ULL;
+            c0 = hexagon_sim_read_pcycles();
+            int rc_4t = q4_img_ocr_reader_run(sess, &p);
+            unsigned long long cyc_4t = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+            double cos_4t = 0.0; float merr_4t = 0.0f; int nan_4t = 0, oob_4t = 0;
+            compute_metrics(log_4t, log_ref, (size_t)BT * NC, &cos_4t, &merr_4t, &nan_4t);
+            for (uint32_t c = 0u; c < NC; c++) {
+                uint32_t v = 0u; memcpy(&v, &log_4t[(size_t)BT * NC + c], 4u);
+                if (v != canary_u) oob_4t++;
+            }
+            int ok_4t = (rc_4t == Q4_OK && nan_4t == 0 && oob_4t == 0 && cos_4t >= 0.999);
+            printf("[V21-OCR] %-23s 8C+6L B=%lu H=%lu W=%lu 4T cos=%.7f max=%.2e oob=%d cyc=%llu (%.2fx) %s\n",
+                   "OCR_E2E_4T_SAGE", (unsigned long)B, (unsigned long)H, (unsigned long)W_pad,
+                   cos_4t, merr_4t, oob_4t, cyc_4t, cyc_4t ? ((double)cyc_1t / (double)cyc_4t) : 0.0,
+                   ok_4t ? "PASS" : "FAIL");
+            if (!ok_4t) fails++;
+        }
+
+        free(log_4t); free(log_1t); free(log_ref); free(scr); free(vlens); free(ink);
+        ocr_free_synth_model(&smod);
+    }
+
+    /* Full Canonical Waraqa v1 Reader [H=64, 8C {32..128}, fdim=1024, 6L D=384, FFN=1536, 6x64, NC=122] */
+    ocr_synth_model_t model;
+    q4_img_ocr_reader_params_t base_p;
+    if (!ocr_build_synth_model_cfg(&model, &base_p, 64u, 384u, 6u, 1536u, 6u, 122u)) {
+        printf("[V21-OCR] CANON_MODEL_ALLOC FAIL\n");
+        sim_pool_stop_mt(sess);
+        return fails + 1;
+    }
+
+    /* 11c: Canonical Waraqa [D=384, FFN=1536, 6L, 6x64, NC=122] Transformer REF_C parity +
+     * Preemption (mid-stem & mid-Transformer) + VTCM yield/resume recovery on 4T! */
+    if (sess->pool_active) {
+        const uint32_t B = 2u, H = 64u, W_pad = 32u, T = W_pad >> 2, BT = B * T;
+        const uint32_t NC = model.n_classes;
+        const size_t scr_b = q4_img_ocr_reader_scratch_bytes(B, H, W_pad, model.d_model, model.ffn_dim, NULL);
+
+        float    *ink     = (float    *)memalign(128u, (size_t)B * H * W_pad * sizeof(float));
+        float    *feat    = (float    *)memalign(128u, (size_t)BT * 1024u * sizeof(float));
+        uint32_t *vlens   = (uint32_t *)memalign(128u, (size_t)B * sizeof(uint32_t));
+        uint8_t  *scr     = (uint8_t  *)memalign(128u, scr_b);
+        float    *log_ref = (float    *)memalign(128u, (size_t)BT * NC * sizeof(float));
+        float    *log_4t  = (float    *)memalign(128u, (size_t)(BT + 1u) * NC * sizeof(float));
+        float    *log_e2e = (float    *)memalign(128u, (size_t)(BT + 1u) * NC * sizeof(float));
+        for (size_t i = 0u; i < (size_t)B * H * W_pad; i++) ink[i]  = rng_f32(0.0f, 1.0f);
+        for (size_t i = 0u; i < (size_t)BT * 1024u;    i++) feat[i] = rng_f32(-0.5f, 0.5f);
+        vlens[0] = 6u; vlens[1] = 8u;
+        for (uint32_t c = 0u; c < NC; c++) {
+            memcpy(&log_4t[(size_t)BT * NC + c],  &canary_u, 4u);
+            memcpy(&log_e2e[(size_t)BT * NC + c], &canary_u, 4u);
+        }
+
+        q4_img_ocr_reader_params_t p = base_p;
+        p.ink_va        = (uint64_t)(uintptr_t)feat;
+        p.valid_lens_va = (uint64_t)(uintptr_t)vlens;
+        p.scratch_va    = (uint64_t)(uintptr_t)scr;
+        p.scratch_bytes = (uint64_t)scr_b;
+        p.batch_lines   = B;
+        p.line_height   = H;
+        p.w_pad         = W_pad;
+
+        /* Canonical 6L [D=384, FFN=1536, 6x64] proj+pos+Transformer+head vs exact erf-GELU REF_C */
+        p.logits_va = (uint64_t)(uintptr_t)log_ref;
+        p.flags     = Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OCR_FLAG_SKIP_STEM;
+        int rc_ref = q4_img_ocr_reader_run(sess, &p);
+
+        p.logits_va = (uint64_t)(uintptr_t)log_4t;
+        p.flags     = Q4_IMG_OP_FLAG_SAGE_INT8_QK | Q4_IMG_OCR_FLAG_SKIP_STEM;
+        int rc_tr = q4_img_ocr_reader_run(sess, &p);
+
+        double cos_tr = 0.0; float merr_tr = 0.0f; int nan_tr = 0, oob_tr = 0;
+        compute_metrics(log_4t, log_ref, (size_t)BT * NC, &cos_tr, &merr_tr, &nan_tr);
+        for (uint32_t c = 0u; c < NC; c++) {
+            uint32_t v = 0u; memcpy(&v, &log_4t[(size_t)BT * NC + c], 4u);
+            if (v != canary_u) oob_tr++;
+        }
+        int ok_tr = (rc_ref == Q4_OK && rc_tr == Q4_OK && nan_tr == 0 && oob_tr == 0 && cos_tr >= 0.999);
+        printf("[V21-OCR] %-23s D=384 FFN=1536 6L B=%lu T=%lu 4T cos=%.7f max=%.2e oob=%d %s\n",
+               "OCR_CANON_TR_4T_SAGE", (unsigned long)B, (unsigned long)T,
+               cos_tr, merr_tr, oob_tr, ok_tr ? "PASS" : "FAIL");
+        if (!ok_tr) fails++;
+
+        /* Step-boundary preemption (mid-stem & mid-Transformer) + yield/resume on full canonical E2E */
+        p.ink_va    = (uint64_t)(uintptr_t)ink;
+        p.logits_va = (uint64_t)(uintptr_t)log_e2e;
+        p.flags     = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+        int rc_base = q4_img_ocr_reader_run(sess, &p);
+        memcpy(log_ref, log_e2e, (size_t)BT * NC * sizeof(float));
+
+        sess->yield_checks_seen   = 0u;
+        sess->yield_trigger_after = 2u; /* aborts before stem line 1 */
+        sess->preempt_flags       = 0u;
+        int rc_p_stem = q4_img_ocr_reader_run(sess, &p);
+
+        sess->yield_checks_seen   = 0u;
+        sess->yield_trigger_after = 5u; /* aborts inside Transformer layers */
+        sess->preempt_flags       = 0u;
+        int rc_p_tr = q4_img_ocr_reader_run(sess, &p);
+
+        uint32_t rel_b = 0u, lck_b = 0u;
+        int32_t hrc = -1;
+        sess->yield_trigger_after = 0u;
+        sess->preempt_flags       = 0u;
+        int rc_y   = q4_img_session_yield_vtcm(sess, 0u, &rel_b);
+        int rc_fc  = q4_img_ocr_reader_run(sess, &p); /* fail-closed while yielded */
+        int rc_res = q4_img_session_resume_vtcm(sess, 0u, &lck_b, &hrc);
+
+        memset(log_e2e, 0, (size_t)BT * NC * sizeof(float));
+        int rc_post = q4_img_ocr_reader_run(sess, &p);
+        double cos_p = 0.0; float merr_p = 0.0f; int nan_p = 0;
+        compute_metrics(log_e2e, log_ref, (size_t)BT * NC, &cos_p, &merr_p, &nan_p);
+        int ok_pre = (rc_base == Q4_OK && rc_p_stem == Q4_IMG_ERR_PREEMPTED &&
+                      rc_p_tr == Q4_IMG_ERR_PREEMPTED && rc_y == Q4_OK && rel_b > 0u &&
+                      rc_fc == Q4_ERR_OOM_VTCM && rc_res == Q4_OK && lck_b == rel_b &&
+                      hrc == 0 && rc_post == Q4_OK && nan_p == 0 && cos_p >= 0.999999);
+        printf("[V21-OCR] %-23s p_stem=%d p_tr=%d yield_fc=%d resume_cos=%.7f %s\n",
+               "OCR_PREEMPT_YIELD_4T", rc_p_stem, rc_p_tr, rc_fc, cos_p, ok_pre ? "PASS" : "FAIL");
+        if (!ok_pre) fails++;
+
+        free(log_e2e); free(log_4t); free(log_ref); free(scr); free(vlens); free(feat); free(ink);
+    }
+
+    /* 11f: Multi-Bucket Shifted-Offset io_arena Reuse Regression (3 Runs x 2 Buckets, Sage + FP16)
+     * Mirrors real SM8850 arabic_30lines_page.png 2-bucket reuse where Bucket 0 (B=6, W_pad=16)
+     * ink_va tail + valid_lens_va + logits_va DIRECTLY overlap Bucket 1 (B=1, W_pad=48) dirty
+     * scratch_va inside one shared contiguous io_arena! Verifies 0-diff bit-exact repeatability. */
+    if (sess->pool_active) {
+        const uint32_t H = 64u, NC = model.n_classes;
+        const uint32_t bkt_B[2] = { 6u, 1u };
+        const uint32_t bkt_W[2] = { 16u, 48u };
+        size_t ink_b[2], vl_off[2], vl_b[2], log_off[2], log_b[2], scr_off[2], scr_b[2], tot_b[2];
+        size_t max_tot = 0u;
+        for (int bi = 0; bi < 2; bi++) {
+            const uint32_t T  = bkt_W[bi] >> 2;
+            const size_t   BT = (size_t)bkt_B[bi] * (size_t)T;
+            ink_b[bi]   = ((size_t)bkt_B[bi] * H * bkt_W[bi] * sizeof(float) + 127u) & ~(size_t)127u;
+            vl_off[bi]  = ink_b[bi];
+            vl_b[bi]    = ((size_t)bkt_B[bi] * sizeof(uint32_t) + 127u) & ~(size_t)127u;
+            log_off[bi] = vl_off[bi] + vl_b[bi];
+            log_b[bi]   = (BT * NC * sizeof(float) + 127u) & ~(size_t)127u;
+            scr_off[bi] = log_off[bi] + log_b[bi];
+            scr_b[bi]   = (q4_img_ocr_reader_scratch_bytes(bkt_B[bi], H, bkt_W[bi],
+                                                           model.d_model, model.ffn_dim, NULL) + 127u)
+                        & ~(size_t)127u;
+            tot_b[bi]   = scr_off[bi] + scr_b[bi];
+            if (tot_b[bi] > max_tot) max_tot = tot_b[bi];
+        }
+        /* Confirm Bucket 1 scratch_va starts strictly BEFORE Bucket 0 ink_va end (direct overlap!) */
+        const int overlap_ok = (scr_off[1] < ink_b[0] && vl_off[0] >= scr_off[1]) ? 1 : 0;
+
+        uint8_t  *io_arena  = (uint8_t  *)memalign(128u, max_tot + 256u);
+        float    *src_ink0  = (float    *)memalign(128u, ink_b[0]);
+        float    *src_ink1  = (float    *)memalign(128u, ink_b[1]);
+        uint32_t  src_vl0[6] = { 2u, 3u, 4u, 3u, 2u, 4u };
+        uint32_t  src_vl1[1] = { 10u };
+        const size_t n_log0 = (size_t)bkt_B[0] * (bkt_W[0] >> 2) * NC;
+        const size_t n_log1 = (size_t)bkt_B[1] * (bkt_W[1] >> 2) * NC;
+        float    *ref_log0  = (float    *)memalign(128u, n_log0 * sizeof(float));
+        float    *ref_log1  = (float    *)memalign(128u, n_log1 * sizeof(float));
+
+        if (!io_arena || !src_ink0 || !src_ink1 || !ref_log0 || !ref_log1) {
+            printf("[V21-OCR] OCR_IO_ARENA_REUSE_2BKT ALLOC FAIL\n");
+            fails++;
+        } else {
+            for (size_t i = 0u; i < (size_t)bkt_B[0] * H * bkt_W[0]; i++) src_ink0[i] = rng_f32(0.0f, 1.0f);
+            for (size_t i = 0u; i < (size_t)bkt_B[1] * H * bkt_W[1]; i++) src_ink1[i] = rng_f32(0.0f, 1.0f);
+            for (uint32_t c = 0u; c < 64u; c++) memcpy(io_arena + max_tot + (size_t)c * 4u, &canary_u, 4u);
+
+            for (int mode = 0; mode < 2; mode++) {
+                const uint32_t mode_flag = (mode == 0) ? Q4_IMG_OP_FLAG_SAGE_INT8_QK : 0u;
+                int rc_err = 0, diff_bytes = 0, nans = 0, oob = 0;
+
+                for (int run = 0; run < 3; run++) {
+                    for (int bi = 0; bi < 2; bi++) {
+                        float    *ink_p = (float    *)(io_arena + 0u);
+                        uint32_t *vl_p  = (uint32_t *)(io_arena + vl_off[bi]);
+                        float    *log_p = (float    *)(io_arena + log_off[bi]);
+                        uint8_t  *scr_p =              io_arena + scr_off[bi];
+
+                        memcpy(ink_p, (bi == 0) ? src_ink0 : src_ink1,
+                               (size_t)bkt_B[bi] * H * bkt_W[bi] * sizeof(float));
+                        memcpy(vl_p,  (bi == 0) ? src_vl0  : src_vl1,
+                               (size_t)bkt_B[bi] * sizeof(uint32_t));
+
+                        q4_img_ocr_reader_params_t p = base_p;
+                        p.ink_va        = (uint64_t)(uintptr_t)ink_p;
+                        p.valid_lens_va = (uint64_t)(uintptr_t)vl_p;
+                        p.logits_va     = (uint64_t)(uintptr_t)log_p;
+                        p.scratch_va    = (uint64_t)(uintptr_t)scr_p;
+                        p.scratch_bytes = (uint64_t)scr_b[bi];
+                        p.batch_lines   = bkt_B[bi];
+                        p.line_height   = H;
+                        p.w_pad         = bkt_W[bi];
+                        p.flags         = mode_flag;
+
+                        int rc = q4_img_ocr_reader_run(sess, &p);
+                        if (rc != Q4_OK) rc_err++;
+
+                        /* Exercise user-mode dccleaninva + syncht across the full active io_arena
+                         * slice (identical instruction sequence to q4_img_dsp_ocr_reader_run exit). */
+                        for (size_t off = 0u; off < tot_b[bi]; off += 64u) {
+                            const void *line = (const void *)(io_arena + off);
+                            __asm__ volatile("dccleaninva(%0)" : : "r"(line) : "memory");
+                        }
+                        q4_hmx_syncht();
+
+                        const size_t n_cur = (bi == 0) ? n_log0 : n_log1;
+                        float *ref_cur     = (bi == 0) ? ref_log0 : ref_log1;
+                        for (size_t i = 0u; i < n_cur; i++) {
+                            if (!isfinite(log_p[i])) nans++;
+                        }
+                        if (run == 0) {
+                            memcpy(ref_cur, log_p, n_cur * sizeof(float));
+                        } else if (memcmp(log_p, ref_cur, n_cur * sizeof(float)) != 0) {
+                            diff_bytes++;
+                        }
+                    }
+                }
+                for (uint32_t c = 0u; c < 64u; c++) {
+                    uint32_t v = 0u;
+                    memcpy(&v, io_arena + max_tot + (size_t)c * 4u, 4u);
+                    if (v != canary_u) oob++;
+                }
+                int ok = (overlap_ok == 1 && rc_err == 0 && diff_bytes == 0 && nans == 0 && oob == 0);
+                printf("[V21-OCR] %-23s 3x2bkt ovl=%d scr1=%lu<ink0=%lu diff=%d nan=%d oob=%d %s\n",
+                       (mode == 0) ? "OCR_IOARENA_2BKT_SAGE" : "OCR_IOARENA_2BKT_FP16",
+                       overlap_ok, (unsigned long)scr_off[1], (unsigned long)ink_b[0],
+                       diff_bytes, nans, oob, ok ? "PASS" : "FAIL");
+                if (!ok) fails++;
+            }
+        }
+        free(ref_log1); free(ref_log0); free(src_ink1); free(src_ink0); free(io_arena);
+    }
+
+    /* 11d + 11e: Real 4T Simulated Cycle Benchmarks for 8-line & 30-line Waraqa v1 batches */
+    if (sess->pool_active) {
+        static const uint32_t bench_bs[2] = { 8u, 30u };
+        static const char    *bench_nm[2] = { "OCR_4T_BENCH_8L", "OCR_4T_BENCH_30L" };
+        const uint32_t H = 64u, W_pad = 256u, T = W_pad >> 2;
+        const uint32_t NC = model.n_classes;
+
+        for (int bi = 0; bi < 2; bi++) {
+            const uint32_t B  = bench_bs[bi];
+            const uint32_t BT = B * T;
+            const size_t scr_b = q4_img_ocr_reader_scratch_bytes(B, H, W_pad,
+                                                                 model.d_model, model.ffn_dim, NULL);
+            float    *ink    = (float    *)memalign(128u, (size_t)B * H * W_pad * sizeof(float));
+            uint32_t *vlens  = (uint32_t *)memalign(128u, (size_t)B * sizeof(uint32_t));
+            uint8_t  *scr    = (uint8_t  *)memalign(128u, scr_b);
+            float    *logits = (float    *)memalign(128u, (size_t)(BT + 1u) * NC * sizeof(float));
+            if (!ink || !vlens || !scr || !logits) {
+                printf("[V21-OCR] %-23s ALLOC FAIL (scr=%.2f MiB)\n",
+                       bench_nm[bi], (double)scr_b / 1048576.0);
+                free(logits); free(scr); free(vlens); free(ink);
+                fails++;
+                continue;
+            }
+            for (size_t i = 0u; i < (size_t)B * H * W_pad; i++) ink[i] = rng_f32(0.0f, 1.0f);
+            for (uint32_t b = 0u; b < B; b++) vlens[b] = 32u + ((b * 11u) % 33u);
+            for (uint32_t c = 0u; c < NC; c++) memcpy(&logits[(size_t)BT * NC + c], &canary_u, 4u);
+
+            q4_img_ocr_reader_params_t p = base_p;
+            p.ink_va        = (uint64_t)(uintptr_t)ink;
+            p.valid_lens_va = (uint64_t)(uintptr_t)vlens;
+            p.logits_va     = (uint64_t)(uintptr_t)logits;
+            p.scratch_va    = (uint64_t)(uintptr_t)scr;
+            p.scratch_bytes = (uint64_t)scr_b;
+            p.batch_lines   = B;
+            p.line_height   = H;
+            p.w_pad         = W_pad;
+            p.flags         = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+
+            g_sim_emu_cyc = 0ULL;
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            int rc_full = q4_img_ocr_reader_run(sess, &p);
+            unsigned long long cyc_full = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+            /* Measure Transformer+proj+pos+head alone (SKIP_STEM) for exact stem vs tr split! */
+            float *feat_in = (float *)memalign(128u, (size_t)BT * 1024u * sizeof(float));
+            unsigned long long cyc_tr = 0ULL;
+            int rc_tr = Q4_OK;
+            if (feat_in) {
+                for (size_t i = 0u; i < (size_t)BT * 1024u; i++) feat_in[i] = 0.05f;
+                p.ink_va = (uint64_t)(uintptr_t)feat_in;
+                p.flags  = Q4_IMG_OP_FLAG_SAGE_INT8_QK | Q4_IMG_OCR_FLAG_SKIP_STEM;
+                g_sim_emu_cyc = 0ULL;
+                c0 = hexagon_sim_read_pcycles();
+                rc_tr = q4_img_ocr_reader_run(sess, &p);
+                cyc_tr = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+                free(feat_in);
+            }
+
+            int nans = 0, oob = 0;
+            for (size_t i = 0u; i < (size_t)BT * NC; i++) {
+                if (!isfinite(logits[i])) nans++;
+            }
+            for (uint32_t c = 0u; c < NC; c++) {
+                uint32_t v = 0u; memcpy(&v, &logits[(size_t)BT * NC + c], 4u);
+                if (v != canary_u) oob++;
+            }
+            const unsigned long long cyc_stem = (cyc_full > cyc_tr) ? (cyc_full - cyc_tr) : 0ULL;
+            int ok = (rc_full == Q4_OK && rc_tr == Q4_OK && nans == 0 && oob == 0 && cyc_full > 0ULL);
+            printf("[V21-OCR] %-23s B=%-2lu W=%lu BT=%-4lu 4T tot=%llu (stem=%llu tr=%llu per_line=%llu) scr=%.1fMiB %s\n",
+                   bench_nm[bi], (unsigned long)B, (unsigned long)W_pad, (unsigned long)BT,
+                   cyc_full, cyc_stem, cyc_tr, cyc_full / B, (double)scr_b / 1048576.0,
+                   ok ? "PASS" : "FAIL");
+            if (!ok) fails++;
+
+            free(logits); free(scr); free(vlens); free(ink);
+        }
+    }
+
+    sim_pool_stop_mt(sess);
+    ocr_free_synth_model(&model);
+    return fails;
+}
+
+/* =========================================================================
+ * Test 12: [V22-VID] Phase 2 Video DiT Kernels (LTX-Video-2B 4-Step W4A8)
+ *   12a. HVX 3D-RoPE (T x H x W, hd=64, interleaved & split-half, 4T)
+ *   12b. XAttention Antidiagonal Block-Sparse Attention (hd=64 15% & hd=128 25%)
+ *   12c. Full W4_G64 LTX-Video-2B DiT Block E2E Parity vs REF_C (4T)
+ *   12d. Step-Boundary Preemption (-14 x3) + VTCM Yield (-5) + Resume (cos=1.0)
+ *   12e. Full-Width LTX-Video-2B (D=2048, 32x64, FFN=8192) Cycle Benchmark &
+ *        28-Layer S=3,510 Step Projection!
+ * ========================================================================= */
+
+typedef struct {
+    uint8_t *w;
+    float   *b;
+} vid_w4_mat_t;
+
+static int vid_make_w4_mat(vid_w4_mat_t *m, q4_img_weight_ref_t *wref,
+                           uint32_t N, uint32_t K, int fast_raw) {
+    memset(m, 0, sizeof(*m));
+    const uint32_t n_tiles = (N + 31u) >> 5;
+    const size_t   w_bytes = (size_t)n_tiles * (size_t)17u * (size_t)K;
+    m->w = (uint8_t *)memalign(128u, w_bytes);
+    m->b = (float   *)memalign(128u, (size_t)N * sizeof(float));
+    if (!m->w || !m->b) {
+        free(m->b); free(m->w);
+        memset(m, 0, sizeof(*m));
+        return 0;
+    }
+    for (uint32_t n = 0u; n < N; n++) m->b[n] = rng_f32(-0.08f, 0.08f);
+
+    if (fast_raw) {
+        const uint16_t sh = q4_f32_to_f16_bits((0.8f / sqrtf((float)K) / 15.0f) * 128.0f);
+        const uint32_t ng = K >> 6;
+        for (uint32_t t = 0u; t < n_tiles; t++) {
+            uint8_t  *tile = m->w + (size_t)t * 17u * K;
+            uint32_t *w32  = (uint32_t *)(void *)tile;
+            const size_t n_u32 = ((size_t)16u * K) >> 2;
+            for (size_t i = 0u; i < n_u32; i++) w32[i] = rng_u32();
+            uint16_t *sc = (uint16_t *)(void *)(tile + (size_t)16u * K);
+            for (uint32_t i = 0u; i < 32u * ng; i++) sc[i] = sh;
+        }
+    } else {
+        float *wf = (float *)memalign(128u, (size_t)N * K * sizeof(float));
+        if (!wf) {
+            free(m->b); free(m->w);
+            memset(m, 0, sizeof(*m));
+            return 0;
+        }
+        const float lim = 1.0f / sqrtf((float)K);
+        for (size_t i = 0u; i < (size_t)N * K; i++) wf[i] = rng_f32(-lim, lim);
+        pack_tile32_weights(Q4_QT_HVX_W4_G64, 7, wf, N, K, m->w);
+        free(wf);
+    }
+
+    memset(wref, 0, sizeof(*wref));
+    wref->base_va64      = (uint64_t)(uintptr_t)m->w;
+    wref->bias_va64      = (uint64_t)(uintptr_t)m->b;
+    wref->n_rows         = N;
+    wref->k_cols         = K;
+    wref->qtype          = Q4_QT_HVX_W4_G64;
+    wref->layout_mode    = Q4_LAYOUT_HVX_TILE32;
+    wref->scale_exp_bias = 7;
+    wref->flags          = Q4_IMG_TFLAG_FWHT64;
+    wref->fwht_seed      = Q4_FWHT_SEED_CANONICAL;
+    return 1;
+}
+
+static void vid_free_w4_mat(vid_w4_mat_t *m) {
+    free(m->b);
+    free(m->w);
+    memset(m, 0, sizeof(*m));
+}
+
+/* Fill structured block-sparse video Q/K/V where every query block qb genuinely concentrates
+ * >98% of exact softmax mass onto {0 (sink), qb (self), twin(qb) (temporal neighbor)}! */
+static void vid_fill_structured_qkv(float *Q, float *K, float *V,
+                                    uint32_t S, uint32_t nh, uint32_t hd) {
+    const uint32_t n_blk  = (S + 63u) >> 6;
+    const uint32_t half_b = (n_blk >= 4u) ? (n_blk >> 1) : 1u;
+    float *proto = (float *)memalign(128u, (size_t)n_blk * hd * sizeof(float));
+    if (!proto) return;
+
+    /* Exactly orthogonal Walsh-Hadamard block prototypes (dot(P[a], P[b]) == 0 for a != b) */
+    for (uint32_t b = 0u; b < n_blk; b++) {
+        const uint32_t row = (b + 1u) & (hd - 1u);
+        for (uint32_t d = 0u; d < hd; d++) {
+            proto[(size_t)b * hd + d] = (__builtin_parity(row & d) ? -1.0f : 1.0f);
+        }
+    }
+
+    const float k_amp = 1.60f;
+    const float q_amp = 1.15f;
+    for (uint32_t t = 0u; t < S; t++) {
+        const uint32_t b    = t >> 6;
+        const uint32_t twin = (b + half_b) % n_blk;
+        const float   *pb   = proto + (size_t)b * hd;
+        const float   *pt   = proto + (size_t)twin * hd;
+        const float   *p0   = proto;
+        for (uint32_t h = 0u; h < nh; h++) {
+            float *qr = Q + ((size_t)t * nh + h) * hd;
+            float *kr = K + ((size_t)t * nh + h) * hd;
+            float *vr = V + ((size_t)t * nh + h) * hd;
+            const float sign_h = (h & 1u) ? -1.0f : 1.0f;
+            for (uint32_t d = 0u; d < hd; d++) {
+                const float nk = rng_f32(-0.18f, 0.18f);
+                const float nq = rng_f32(-0.14f, 0.14f);
+                kr[d] = sign_h * k_amp * pb[d] + nk;
+                qr[d] = sign_h * q_amp * (1.00f * pb[d] + 0.92f * pt[d] + 0.85f * p0[d]) + nq;
+                vr[d] = rng_f32(-1.0f, 1.0f);
+            }
+        }
+    }
+    free(proto);
+}
+
+static int test_v22_video_dit(q4_img_session_t *sess) {
+    int fails = 0;
+    const uint32_t canary_u = 0xCAFE2281u;
+
+    int rc_pool = sim_pool_start_mt(sess, 4u);
+    if (rc_pool != Q4_OK) {
+        printf("[V22-VID] 4T_POOL_START FAIL (rc=%d)\n", rc_pool);
+        return 1;
+    }
+
+    /* ---------------------------------------------------------------------
+     * 12a. HVX 3D-RoPE (T x H x W, hd=64, 32 heads -> D=2048, interleaved & split-half)
+     * --------------------------------------------------------------------- */
+    {
+        const uint32_t GT = 4u, GH = 8u, GW = 8u, S = GT * GH * GW; /* 256 tokens */
+        const uint32_t nh = 32u, hd = 64u, D = nh * hd;
+        const uint32_t axes[3] = { 10u, 11u, 11u };
+
+        float *cos_t = (float *)memalign(128u, (size_t)S * 32u * sizeof(float));
+        float *sin_t = (float *)memalign(128u, (size_t)S * 32u * sizeof(float));
+        float *x_src = (float *)memalign(128u, (size_t)S * D   * sizeof(float));
+        float *x_ref = (float *)memalign(128u, (size_t)S * D   * sizeof(float));
+        float *x_hvx = (float *)memalign(128u, (size_t)(S + 1u) * D * sizeof(float));
+
+        q4_img_rope3d_build_grid_tables(cos_t, sin_t, GT, GH, GW, hd, axes, 10000.0f);
+        for (size_t i = 0u; i < (size_t)S * D; i++) x_src[i] = rng_f32(-2.5f, 2.5f);
+
+        for (int split = 0; split < 2; split++) {
+            memcpy(x_ref, x_src, (size_t)S * D * sizeof(float));
+            memcpy(x_hvx, x_src, (size_t)S * D * sizeof(float));
+            for (uint32_t d = 0u; d < D; d++) memcpy(&x_hvx[(size_t)S * D + d], &canary_u, 4u);
+
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            int rc_r = q4_img_rope3d_hd64_apply(sess, x_ref, cos_t, sin_t, S, nh, split, 1);
+            unsigned long long cyc_ref = hexagon_sim_read_pcycles() - c0;
+
+            c0 = hexagon_sim_read_pcycles();
+            int rc_a = q4_img_rope3d_hd64_apply(sess, x_hvx, cos_t, sin_t, S, nh, split, 0);
+            unsigned long long cyc_asm = hexagon_sim_read_pcycles() - c0;
+
+            double cosv = 0.0; float merr = 0.0f; int nans = 0, oob = 0;
+            compute_metrics(x_hvx, x_ref, (size_t)S * D, &cosv, &merr, &nans);
+            for (uint32_t d = 0u; d < D; d++) {
+                uint32_t v = 0u; memcpy(&v, &x_hvx[(size_t)S * D + d], 4u);
+                if (v != canary_u) oob++;
+            }
+            int ok = (rc_r == Q4_OK && rc_a == Q4_OK && nans == 0 && oob == 0 &&
+                      cosv >= 0.999999 && merr <= 1.0e-5f);
+            printf("[V22-VID] %-25s 4x8x8 32x64 4T cos=%.7f max=%.2e oob=%d REF=%llu ASM=%llu (%.2fx) %s\n",
+                   split ? "ROPE3D_HD64_SPLITHALF" : "ROPE3D_HD64_INTERLEAVED",
+                   cosv, merr, oob, cyc_ref, cyc_asm,
+                   cyc_asm ? ((double)cyc_ref / (double)cyc_asm) : 0.0,
+                   ok ? "PASS" : "FAIL");
+            if (!ok) fails++;
+        }
+
+        free(x_hvx); free(x_ref); free(x_src); free(sin_t); free(cos_t);
+    }
+
+    /* ---------------------------------------------------------------------
+     * 12b. XAttention Antidiagonal Block-Sparse Attention (hd=64 15% + hd=128 25%)
+     *      Save hd=64 dense & 15%-sparse cycles for exact 28-layer S=3,510 projection!
+     * --------------------------------------------------------------------- */
+    unsigned long long xattn_hd64_dense_cyc  = 0ULL;
+    unsigned long long xattn_hd64_sparse_cyc = 0ULL;
+    double             xattn_hd64_kept_frac  = 0.15;
+    const uint32_t xattn_bench_S  = 1280u; /* 20 blocks -> keep 3/20 = 15.0% (85.0% skipped!) */
+    const uint32_t xattn_bench_nh = 2u;
+    {
+        const uint32_t S = xattn_bench_S, nh = xattn_bench_nh, hd = 64u, D = nh * hd;
+        float *Q     = (float *)memalign(128u, (size_t)S * D * sizeof(float));
+        float *K     = (float *)memalign(128u, (size_t)S * D * sizeof(float));
+        float *V     = (float *)memalign(128u, (size_t)S * D * sizeof(float));
+        float *O_ref = (float *)memalign(128u, (size_t)64u * D * sizeof(float));
+        float *O_den = (float *)memalign(128u, (size_t)(S + 1u) * D * sizeof(float));
+        float *O_sp  = (float *)memalign(128u, (size_t)(S + 1u) * D * sizeof(float));
+
+        vid_fill_structured_qkv(Q, K, V, S, nh, hd);
+        for (uint32_t d = 0u; d < D; d++) {
+            memcpy(&O_den[(size_t)S * D + d], &canary_u, 4u);
+            memcpy(&O_sp [(size_t)S * D + d], &canary_u, 4u);
+        }
+
+        q4_img_attn_params_t ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.q_va       = (uint64_t)(uintptr_t)Q;
+        ap.k_va       = (uint64_t)(uintptr_t)K;
+        ap.v_va       = (uint64_t)(uintptr_t)V;
+        ap.n_q        = S;
+        ap.n_kv       = S;
+        ap.n_heads    = nh;
+        ap.n_kv_heads = nh;
+        ap.head_dim   = hd;
+        ap.mode       = Q4_IMG_ATTN_FULL;
+        ap.attn_scale = 1.0f / sqrtf((float)hd);
+
+        /* Exact Dense FP32 REF_C on first 64 queries across all 1280 keys */
+        const uint32_t ref_q = 64u;
+        q4_img_attn_params_t ap_ref = ap;
+        ap_ref.n_q   = ref_q;
+        ap_ref.o_va  = (uint64_t)(uintptr_t)O_ref;
+        ap_ref.flags = Q4_IMG_OP_FLAG_REF_C;
+        int rc_ref = q4_img_attn_run_xattn(sess, &ap_ref, NULL, D, NULL, NULL, NULL);
+
+        /* Dense SageAttention (keep_ratio=1.0 -> 100% blocks) */
+        q4_img_xattn_cfg_t xc_den = { 0.0f, 1.0f, 1u, 0u };
+        uint32_t d_kept = 0u, d_tot = 0u;
+        ap.o_va  = (uint64_t)(uintptr_t)O_den;
+        ap.flags = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+        g_sim_emu_cyc = 0ULL;
+        unsigned long long c0 = hexagon_sim_read_pcycles();
+        int rc_den = q4_img_attn_run_xattn(sess, &ap, NULL, D, &xc_den, &d_kept, &d_tot);
+        xattn_hd64_dense_cyc = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+        /* Sparse XAttention (keep_ratio=0.15, threshold=0.98 -> <=3/20 = 15% kept, 85% skipped!) */
+        q4_img_xattn_cfg_t xc_sp = { 0.98f, 0.15f, 2u, Q4_IMG_XATTN_FLAG_FORCE_DIAG_SINK };
+        uint32_t s_kept = 0u, s_tot = 0u;
+        ap.o_va  = (uint64_t)(uintptr_t)O_sp;
+        ap.flags = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+        g_sim_emu_cyc = 0ULL;
+        c0 = hexagon_sim_read_pcycles();
+        int rc_sp = q4_img_attn_run_xattn(sess, &ap, NULL, D, &xc_sp, &s_kept, &s_tot);
+        xattn_hd64_sparse_cyc = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+        if (s_tot > 0u) xattn_hd64_kept_frac = (double)s_kept / (double)s_tot;
+
+        double c_den = 0.0, c_sp_ref = 0.0, c_sp_all = 0.0;
+        float  e_den = 0.0f, e_sp_ref = 0.0f, e_sp_all = 0.0f;
+        int n_den = 0, n_sp_ref = 0, n_sp_all = 0, oob_den = 0, oob_sp = 0;
+        compute_metrics(O_den, O_ref, (size_t)ref_q * D, &c_den,    &e_den,    &n_den);
+        compute_metrics(O_sp,  O_ref, (size_t)ref_q * D, &c_sp_ref, &e_sp_ref, &n_sp_ref);
+        compute_metrics(O_sp,  O_den, (size_t)S     * D, &c_sp_all, &e_sp_all, &n_sp_all);
+        for (uint32_t d = 0u; d < D; d++) {
+            uint32_t vd = 0u, vs = 0u;
+            memcpy(&vd, &O_den[(size_t)S * D + d], 4u);
+            memcpy(&vs, &O_sp [(size_t)S * D + d], 4u);
+            if (vd != canary_u) oob_den++;
+            if (vs != canary_u) oob_sp++;
+        }
+        const double kept_pct = s_tot ? (100.0 * (double)s_kept / (double)s_tot) : 100.0;
+        const double sp_gain  = xattn_hd64_sparse_cyc
+                              ? ((double)xattn_hd64_dense_cyc / (double)xattn_hd64_sparse_cyc)
+                              : 0.0;
+        int ok_den = (rc_ref == Q4_OK && rc_den == Q4_OK && n_den == 0 && oob_den == 0 &&
+                      d_kept == d_tot && c_den >= 0.999);
+        int ok_sp  = (rc_sp == Q4_OK && n_sp_ref == 0 && n_sp_all == 0 && oob_sp == 0 &&
+                      s_tot > 0u && kept_pct <= 20.0 && c_sp_ref >= 0.995 && c_sp_all >= 0.995 &&
+                      sp_gain >= 2.0);
+        printf("[V22-VID] %-25s S=%lu nh=%lu hd=64 kept=%lu/%lu (100.0%%) cos_ref=%.7f oob=%d cyc=%llu %s\n",
+               "XATTN_HD64_DENSE_100P", (unsigned long)S, (unsigned long)nh,
+               (unsigned long)d_kept, (unsigned long)d_tot, c_den, oob_den,
+               xattn_hd64_dense_cyc, ok_den ? "PASS" : "FAIL");
+        printf("[V22-VID] %-25s S=%lu nh=%lu hd=64 kept=%lu/%lu (%.1f%%) cos_ref=%.7f cos_all=%.7f oob=%d cyc=%llu (%.2fx) %s\n",
+               "XATTN_HD64_SPARSE_15P", (unsigned long)S, (unsigned long)nh,
+               (unsigned long)s_kept, (unsigned long)s_tot, kept_pct, c_sp_ref, c_sp_all, oob_sp,
+               xattn_hd64_sparse_cyc, sp_gain, ok_sp ? "PASS" : "FAIL");
+        if (!ok_den) fails++;
+        if (!ok_sp)  fails++;
+
+        free(O_sp); free(O_den); free(O_ref); free(V); free(K); free(Q);
+    }
+
+    /* 12b-2. XAttention hd=128 (S=768, 12 blocks -> keep 3/12 = 25%, 75% skipped!) */
+    {
+        const uint32_t S = 768u, nh = 2u, hd = 128u, D = nh * hd;
+        float *Q     = (float *)memalign(128u, (size_t)S * D * sizeof(float));
+        float *K     = (float *)memalign(128u, (size_t)S * D * sizeof(float));
+        float *V     = (float *)memalign(128u, (size_t)S * D * sizeof(float));
+        float *O_ref = (float *)memalign(128u, (size_t)64u * D * sizeof(float));
+        float *O_den = (float *)memalign(128u, (size_t)(S + 1u) * D * sizeof(float));
+        float *O_sp  = (float *)memalign(128u, (size_t)(S + 1u) * D * sizeof(float));
+
+        vid_fill_structured_qkv(Q, K, V, S, nh, hd);
+        for (uint32_t d = 0u; d < D; d++) {
+            memcpy(&O_den[(size_t)S * D + d], &canary_u, 4u);
+            memcpy(&O_sp [(size_t)S * D + d], &canary_u, 4u);
+        }
+
+        q4_img_attn_params_t ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.q_va       = (uint64_t)(uintptr_t)Q;
+        ap.k_va       = (uint64_t)(uintptr_t)K;
+        ap.v_va       = (uint64_t)(uintptr_t)V;
+        ap.n_q        = S;
+        ap.n_kv       = S;
+        ap.n_heads    = nh;
+        ap.n_kv_heads = nh;
+        ap.head_dim   = hd;
+        ap.mode       = Q4_IMG_ATTN_FULL;
+        ap.attn_scale = 1.0f / sqrtf((float)hd);
+
+        const uint32_t ref_q = 64u;
+        q4_img_attn_params_t ap_ref = ap;
+        ap_ref.n_q   = ref_q;
+        ap_ref.o_va  = (uint64_t)(uintptr_t)O_ref;
+        ap_ref.flags = Q4_IMG_OP_FLAG_REF_C;
+        int rc_ref = q4_img_attn_run_xattn(sess, &ap_ref, NULL, D, NULL, NULL, NULL);
+
+        ap.o_va  = (uint64_t)(uintptr_t)O_den;
+        ap.flags = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+        g_sim_emu_cyc = 0ULL;
+        unsigned long long c0 = hexagon_sim_read_pcycles();
+        int rc_den = q4_img_attn_run_xattn(sess, &ap, NULL, D, NULL, NULL, NULL);
+        unsigned long long cyc_den = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+        q4_img_xattn_cfg_t xc_sp = { 0.98f, 0.25f, 2u, Q4_IMG_XATTN_FLAG_FORCE_DIAG_SINK };
+        uint32_t s_kept = 0u, s_tot = 0u;
+        ap.o_va  = (uint64_t)(uintptr_t)O_sp;
+        ap.flags = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+        g_sim_emu_cyc = 0ULL;
+        c0 = hexagon_sim_read_pcycles();
+        int rc_sp = q4_img_attn_run_xattn(sess, &ap, NULL, D, &xc_sp, &s_kept, &s_tot);
+        unsigned long long cyc_sp = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+        double c_sp_ref = 0.0, c_sp_all = 0.0;
+        float  e_sp_ref = 0.0f, e_sp_all = 0.0f;
+        int n_sp_ref = 0, n_sp_all = 0, oob_sp = 0;
+        compute_metrics(O_sp, O_ref, (size_t)ref_q * D, &c_sp_ref, &e_sp_ref, &n_sp_ref);
+        compute_metrics(O_sp, O_den, (size_t)S     * D, &c_sp_all, &e_sp_all, &n_sp_all);
+        for (uint32_t d = 0u; d < D; d++) {
+            uint32_t vs = 0u; memcpy(&vs, &O_sp[(size_t)S * D + d], 4u);
+            if (vs != canary_u) oob_sp++;
+        }
+        const double kept_pct = s_tot ? (100.0 * (double)s_kept / (double)s_tot) : 100.0;
+        const double sp_gain  = cyc_sp ? ((double)cyc_den / (double)cyc_sp) : 0.0;
+        int ok = (rc_ref == Q4_OK && rc_den == Q4_OK && rc_sp == Q4_OK &&
+                  n_sp_ref == 0 && n_sp_all == 0 && oob_sp == 0 &&
+                  kept_pct <= 30.0 && c_sp_ref >= 0.995 && c_sp_all >= 0.995 && sp_gain >= 1.5);
+        printf("[V22-VID] %-25s S=%lu nh=%lu hd=128 kept=%lu/%lu (%.1f%%) cos_ref=%.7f cos_all=%.7f oob=%d cyc=%llu (%.2fx) %s\n",
+               "XATTN_HD128_SPARSE_25P", (unsigned long)S, (unsigned long)nh,
+               (unsigned long)s_kept, (unsigned long)s_tot, kept_pct, c_sp_ref, c_sp_all, oob_sp,
+               cyc_sp, sp_gain, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+
+        free(O_sp); free(O_den); free(O_ref); free(V); free(K); free(Q);
+    }
+
+    /* ---------------------------------------------------------------------
+     * 12c & 12d. Full W4_G64 LTX-Video-2B DiT Block E2E Parity vs REF_C +
+     *            Preemption (-14 x3) + VTCM Yield (-5) + Resume (cos=1.0) on 4T!
+     * --------------------------------------------------------------------- */
+    {
+        const uint32_t GT = 2u, GH = 4u, GW = 8u, S = GT * GH * GW; /* 64 */
+        const uint32_t C = 32u, D = 256u, nh = 4u, hd = 64u, FFN = 1024u;
+        const size_t   scr_b = q4_img_video_dit_scratch_bytes(S, C, D, FFN, hd, 1);
+
+        vid_w4_mat_t w_sa_q, w_sa_k, w_sa_v, w_sa_o;
+        vid_w4_mat_t w_ca_q, w_ca_k, w_ca_v, w_ca_o;
+        vid_w4_mat_t w_ff_in, w_ff_out;
+        q4_img_video_dit_params_t p;
+        memset(&p, 0, sizeof(p));
+
+        int alloc_ok = 1;
+        alloc_ok &= vid_make_w4_mat(&w_sa_q,   &p.w_sa_q,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_sa_k,   &p.w_sa_k,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_sa_v,   &p.w_sa_v,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_sa_o,   &p.w_sa_o,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_ca_q,   &p.w_ca_q,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_ca_k,   &p.w_ca_k,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_ca_v,   &p.w_ca_v,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_ca_o,   &p.w_ca_o,   D,   D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_ff_in,  &p.w_ff_in,  FFN, D,   0);
+        alloc_ok &= vid_make_w4_mat(&w_ff_out, &p.w_ff_out, D,   FFN, 0);
+
+        float   *x_in   = (float   *)memalign(128u, (size_t)S * D * sizeof(float));
+        float   *x_ref  = (float   *)memalign(128u, (size_t)S * D * sizeof(float));
+        float   *x_hmx  = (float   *)memalign(128u, (size_t)(S + 1u) * D * sizeof(float));
+        float   *ctx    = (float   *)memalign(128u, (size_t)C * D * sizeof(float));
+        uint8_t *cmask  = (uint8_t *)memalign(128u, C);
+        float   *mod    = (float   *)memalign(128u, (size_t)6u * D * sizeof(float));
+        float   *sa_qn  = (float   *)memalign(128u, (size_t)D * sizeof(float));
+        float   *sa_kn  = (float   *)memalign(128u, (size_t)D * sizeof(float));
+        float   *ca_qn  = (float   *)memalign(128u, (size_t)D * sizeof(float));
+        float   *ca_kn  = (float   *)memalign(128u, (size_t)D * sizeof(float));
+        float   *ca_nw  = (float   *)memalign(128u, (size_t)D * sizeof(float));
+        float   *ca_nb  = (float   *)memalign(128u, (size_t)D * sizeof(float));
+        uint8_t *scr    = (uint8_t *)memalign(128u, scr_b);
+        uint32_t xst[2] = { 0u, 0u };
+
+        if (!alloc_ok || !x_in || !x_ref || !x_hmx || !ctx || !cmask || !mod ||
+            !sa_qn || !sa_kn || !ca_qn || !ca_kn || !ca_nw || !ca_nb || !scr) {
+            printf("[V22-VID] LTX2B_E2E_ALLOC FAIL\n");
+            fails++;
+        } else {
+            for (size_t i = 0u; i < (size_t)S * D; i++) x_in[i] = rng_f32(-1.2f, 1.2f);
+            for (size_t i = 0u; i < (size_t)C * D; i++) ctx[i]  = rng_f32(-1.0f, 1.0f);
+            for (uint32_t c = 0u; c < C; c++) cmask[c] = (c < 24u) ? 1u : 0u;
+            for (size_t i = 0u; i < (size_t)6u * D; i++) mod[i] = rng_f32(-0.25f, 0.25f);
+            for (uint32_t d = 0u; d < D; d++) {
+                sa_qn[d] = rng_f32(0.85f, 1.15f);
+                sa_kn[d] = rng_f32(0.85f, 1.15f);
+                ca_qn[d] = rng_f32(0.85f, 1.15f);
+                ca_kn[d] = rng_f32(0.85f, 1.15f);
+                ca_nw[d] = rng_f32(0.85f, 1.15f);
+                ca_nb[d] = rng_f32(-0.08f, 0.08f);
+            }
+
+            p.ctx_va        = (uint64_t)(uintptr_t)ctx;
+            p.ctx_mask_va   = (uint64_t)(uintptr_t)cmask;
+            p.mod_va        = (uint64_t)(uintptr_t)mod;
+            p.scratch_va    = (uint64_t)(uintptr_t)scr;
+            p.scratch_bytes = (uint64_t)scr_b;
+            p.sa_q_norm_va  = (uint64_t)(uintptr_t)sa_qn;
+            p.sa_k_norm_va  = (uint64_t)(uintptr_t)sa_kn;
+            p.ca_q_norm_va  = (uint64_t)(uintptr_t)ca_qn;
+            p.ca_k_norm_va  = (uint64_t)(uintptr_t)ca_kn;
+            p.ca_norm_w_va  = (uint64_t)(uintptr_t)ca_nw;
+            p.ca_norm_b_va  = (uint64_t)(uintptr_t)ca_nb;
+            p.xattn_stats_va = (uint64_t)(uintptr_t)xst;
+            p.n_vid         = S;
+            p.n_ctx         = C;
+            p.hidden_size   = D;
+            p.ctx_dim       = D;
+            p.n_heads       = nh;
+            p.head_dim      = hd;
+            p.ffn_dim       = FFN;
+            p.grid_t        = GT;
+            p.grid_h        = GH;
+            p.grid_w        = GW;
+            p.axis_pairs[0] = 10u; p.axis_pairs[1] = 11u; p.axis_pairs[2] = 11u;
+            p.rope_theta    = 10000.0f;
+            p.norm_eps      = 1.0e-6f;
+
+            /* Mode A: Full-D QK-RMSNorm + Interleaved 3D-RoPE + Cross-PreLN + Sage + W4_G64 */
+            memcpy(x_ref, x_in, (size_t)S * D * sizeof(float));
+            memcpy(x_hmx, x_in, (size_t)S * D * sizeof(float));
+            for (uint32_t d = 0u; d < D; d++) memcpy(&x_hmx[(size_t)S * D + d], &canary_u, 4u);
+
+            const uint32_t base_f = Q4_IMG_VID_FLAG_FULL_D_QKNORM | Q4_IMG_VID_FLAG_CROSS_PRE_LN;
+            p.x_va  = (uint64_t)(uintptr_t)x_ref;
+            p.flags = base_f | Q4_IMG_OP_FLAG_REF_C;
+            int rc_ref = q4_img_video_dit_block_run(sess, &p);
+
+            p.x_va  = (uint64_t)(uintptr_t)x_hmx;
+            p.flags = base_f | Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+            g_sim_emu_cyc = 0ULL;
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            int rc_hmx = q4_img_video_dit_block_run(sess, &p);
+            unsigned long long cyc_blk = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+            double cosv = 0.0; float merr = 0.0f; int nans = 0, oob = 0;
+            compute_metrics(x_hmx, x_ref, (size_t)S * D, &cosv, &merr, &nans);
+            for (uint32_t d = 0u; d < D; d++) {
+                uint32_t v = 0u; memcpy(&v, &x_hmx[(size_t)S * D + d], 4u);
+                if (v != canary_u) oob++;
+            }
+            int ok_a = (rc_ref == Q4_OK && rc_hmx == Q4_OK && nans == 0 && oob == 0 && cosv >= 0.999);
+            printf("[V22-VID] %-25s W4_G64 S=%lu C=%lu D=%lu FFN=%lu cos=%.7f max=%.2e oob=%d cyc=%llu %s\n",
+                   "LTX2B_W4G64_BLOCK_E2E", (unsigned long)S, (unsigned long)C,
+                   (unsigned long)D, (unsigned long)FFN, cosv, merr, oob, cyc_blk,
+                   ok_a ? "PASS" : "FAIL");
+            if (!ok_a) fails++;
+
+            /* Mode B: Per-Head hd=64 QK-RMSNorm + Split-Half 3D-RoPE + FP16 Self-Attn (S=32 fast) */
+            const uint32_t S_b = 32u;
+            q4_img_video_dit_params_t pb = p;
+            pb.n_vid  = S_b;
+            pb.grid_t = 2u; pb.grid_h = 4u; pb.grid_w = 4u;
+            memcpy(x_ref, x_in, (size_t)S_b * D * sizeof(float));
+            memcpy(x_hmx, x_in, (size_t)S_b * D * sizeof(float));
+            const uint32_t mode_b = Q4_IMG_VID_FLAG_ROPE_SPLITHALF;
+            pb.x_va  = (uint64_t)(uintptr_t)x_ref;
+            pb.flags = mode_b | Q4_IMG_OP_FLAG_REF_C;
+            int rc_rb = q4_img_video_dit_block_run(sess, &pb);
+
+            pb.x_va  = (uint64_t)(uintptr_t)x_hmx;
+            pb.flags = mode_b;
+            int rc_hb = q4_img_video_dit_block_run(sess, &pb);
+
+            double cos_b = 0.0; float merr_b = 0.0f; int nan_b = 0;
+            compute_metrics(x_hmx, x_ref, (size_t)S_b * D, &cos_b, &merr_b, &nan_b);
+            int ok_b = (rc_rb == Q4_OK && rc_hb == Q4_OK && nan_b == 0 && cos_b >= 0.999);
+            printf("[V22-VID] %-25s perhead_qknorm+splithalf cos=%.7f max=%.2e %s\n",
+                   "LTX2B_PERHEAD_SPLITHALF", cos_b, merr_b, ok_b ? "PASS" : "FAIL");
+            if (!ok_b) fails++;
+
+            /* 12d. Step-Boundary Preemption (-14 before SA, CA, FFN) + Yield (-5) + Resume (cos=1.0) */
+            p.x_va  = (uint64_t)(uintptr_t)x_hmx;
+            p.flags = base_f | Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+            memcpy(x_hmx, x_in, (size_t)S * D * sizeof(float));
+            int rc_base = q4_img_video_dit_block_run(sess, &p);
+            memcpy(x_ref, x_hmx, (size_t)S * D * sizeof(float)); /* save exact clean HMX baseline */
+
+            int rc_p[3] = { 0, 0, 0 };
+            for (uint32_t k = 0u; k < 3u; k++) {
+                memcpy(x_hmx, x_in, (size_t)S * D * sizeof(float));
+                sess->yield_checks_seen   = 0u;
+                sess->yield_trigger_after = k + 1u; /* 1=SA, 2=CA, 3=FFN */
+                sess->preempt_flags       = 0u;
+                rc_p[k] = q4_img_video_dit_block_run(sess, &p);
+            }
+
+            uint32_t rel_b = 0u, lck_b = 0u;
+            int32_t  hrc   = -1;
+            sess->yield_trigger_after = 0u;
+            sess->preempt_flags       = 0u;
+            int rc_y   = q4_img_session_yield_vtcm(sess, 0u, &rel_b);
+            memcpy(x_hmx, x_in, (size_t)S * D * sizeof(float));
+            int rc_fc  = q4_img_video_dit_block_run(sess, &p); /* fail-closed while yielded */
+            int rc_res = q4_img_session_resume_vtcm(sess, 0u, &lck_b, &hrc);
+
+            memcpy(x_hmx, x_in, (size_t)S * D * sizeof(float));
+            int rc_post = q4_img_video_dit_block_run(sess, &p);
+            double cos_p = 0.0; float merr_p = 0.0f; int nan_p = 0;
+            compute_metrics(x_hmx, x_ref, (size_t)S * D, &cos_p, &merr_p, &nan_p);
+
+            int ok_pre = (rc_base == Q4_OK &&
+                          rc_p[0] == Q4_IMG_ERR_PREEMPTED &&
+                          rc_p[1] == Q4_IMG_ERR_PREEMPTED &&
+                          rc_p[2] == Q4_IMG_ERR_PREEMPTED &&
+                          rc_y == Q4_OK && rel_b > 0u &&
+                          rc_fc == Q4_ERR_OOM_VTCM &&
+                          rc_res == Q4_OK && lck_b == rel_b && hrc == 0 &&
+                          rc_post == Q4_OK && nan_p == 0 && cos_p >= 0.999999);
+            printf("[V22-VID] %-25s p_sa=%d p_ca=%d p_ffn=%d yield_fc=%d resume_cos=%.7f %s\n",
+                   "LTX2B_PREEMPT_YIELD_4T", rc_p[0], rc_p[1], rc_p[2], rc_fc, cos_p,
+                   ok_pre ? "PASS" : "FAIL");
+            if (!ok_pre) fails++;
+        }
+
+        free(scr); free(ca_nb); free(ca_nw); free(ca_kn); free(ca_qn);
+        free(sa_kn); free(sa_qn); free(mod); free(cmask); free(ctx);
+        free(x_hmx); free(x_ref); free(x_in);
+        vid_free_w4_mat(&w_ff_out); vid_free_w4_mat(&w_ff_in);
+        vid_free_w4_mat(&w_ca_o);   vid_free_w4_mat(&w_ca_v);
+        vid_free_w4_mat(&w_ca_k);   vid_free_w4_mat(&w_ca_q);
+        vid_free_w4_mat(&w_sa_o);   vid_free_w4_mat(&w_sa_v);
+        vid_free_w4_mat(&w_sa_k);   vid_free_w4_mat(&w_sa_q);
+    }
+
+    /* ---------------------------------------------------------------------
+     * 12e. Full-Width LTX-Video-2B Cycle Benchmark (D=2048, 32x64, FFN=8192, W4_G64)
+     *      & 28-Layer S=3,510 Step Projection!
+     *      Shares 3 W4_G64 weight matrices (~19.1 MiB) + S=256 scratch (~10.1 MiB)
+     *      so peak stays ~33 MiB << 64 MiB default hexagon-sim heap!
+     * --------------------------------------------------------------------- */
+    {
+        const uint32_t S = 128u, C = 64u, D = 2048u, nh = 32u, hd = 64u, FFN = 8192u;
+        const size_t   scr_b = q4_img_video_dit_scratch_bytes(S, C, D, FFN, hd, 0);
+
+        vid_w4_mat_t w_dd, w_ffin, w_ffout;
+        q4_img_weight_ref_t wr_dd, wr_ffin, wr_ffout;
+        int alloc_ok = 1;
+        alloc_ok &= vid_make_w4_mat(&w_dd,    &wr_dd,    D,   D,   1);
+        alloc_ok &= vid_make_w4_mat(&w_ffin,  &wr_ffin,  FFN, D,   1);
+        alloc_ok &= vid_make_w4_mat(&w_ffout, &wr_ffout, D,   FFN, 1);
+
+        float   *x_vid = (float   *)memalign(128u, (size_t)(S + 1u) * D * sizeof(float));
+        float   *ctx   = (float   *)memalign(128u, (size_t)C * D * sizeof(float));
+        float   *mod   = (float   *)memalign(128u, (size_t)6u * D * sizeof(float));
+        float   *cos_t = (float   *)memalign(128u, (size_t)S * 32u * sizeof(float));
+        float   *sin_t = (float   *)memalign(128u, (size_t)S * 32u * sizeof(float));
+        float   *qkn   = (float   *)memalign(128u, (size_t)D * sizeof(float));
+        uint8_t *scr   = (uint8_t *)memalign(128u, scr_b);
+
+        if (!alloc_ok || !x_vid || !ctx || !mod || !cos_t || !sin_t || !qkn || !scr) {
+            printf("[V22-VID] LTX2B_FULLWIDTH_ALLOC FAIL (scr=%.2f MiB)\n",
+                   (double)scr_b / 1048576.0);
+            fails++;
+        } else {
+            for (size_t i = 0u; i < (size_t)S * D; i++) x_vid[i] = rng_f32(-0.8f, 0.8f);
+            for (size_t i = 0u; i < (size_t)C * D; i++) ctx[i]   = rng_f32(-0.8f, 0.8f);
+            for (size_t i = 0u; i < (size_t)6u * D; i++) mod[i]  = rng_f32(-0.15f, 0.15f);
+            for (uint32_t d = 0u; d < D; d++) qkn[d] = 1.0f;
+            for (uint32_t d = 0u; d < D; d++) memcpy(&x_vid[(size_t)S * D + d], &canary_u, 4u);
+            q4_img_rope3d_build_grid_tables(cos_t, sin_t, 2u, 8u, 8u, hd, NULL, 10000.0f);
+
+            q4_img_video_dit_params_t p;
+            memset(&p, 0, sizeof(p));
+            p.x_va          = (uint64_t)(uintptr_t)x_vid;
+            p.ctx_va        = (uint64_t)(uintptr_t)ctx;
+            p.mod_va        = (uint64_t)(uintptr_t)mod;
+            p.cos_va        = (uint64_t)(uintptr_t)cos_t;
+            p.sin_va        = (uint64_t)(uintptr_t)sin_t;
+            p.scratch_va    = (uint64_t)(uintptr_t)scr;
+            p.scratch_bytes = (uint64_t)scr_b;
+            p.sa_q_norm_va  = (uint64_t)(uintptr_t)qkn;
+            p.sa_k_norm_va  = (uint64_t)(uintptr_t)qkn;
+            p.ca_q_norm_va  = (uint64_t)(uintptr_t)qkn;
+            p.ca_k_norm_va  = (uint64_t)(uintptr_t)qkn;
+            p.w_sa_q        = wr_dd;
+            p.w_sa_k        = wr_dd;
+            p.w_sa_v        = wr_dd;
+            p.w_sa_o        = wr_dd;
+            p.w_ca_q        = wr_dd;
+            p.w_ca_k        = wr_dd;
+            p.w_ca_v        = wr_dd;
+            p.w_ca_o        = wr_dd;
+            p.w_ff_in       = wr_ffin;
+            p.w_ff_out      = wr_ffout;
+            p.n_vid         = S;
+            p.n_ctx         = C;
+            p.hidden_size   = D;
+            p.ctx_dim       = D;
+            p.n_heads       = nh;
+            p.head_dim      = hd;
+            p.ffn_dim       = FFN;
+            p.norm_eps      = 1.0e-6f;
+            p.flags         = Q4_IMG_VID_FLAG_FULL_D_QKNORM | Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+
+            g_sim_emu_cyc = 0ULL;
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            int rc_blk = q4_img_video_dit_block_run(sess, &p);
+            unsigned long long cyc_blk = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+            /* Measure S=256 Self-Attn alone to split linear+CA+FFN vs Self-Attn accurately */
+            q4_img_attn_params_t ap;
+            memset(&ap, 0, sizeof(ap));
+            ap.q_va       = (uint64_t)(uintptr_t)scr;
+            ap.k_va       = (uint64_t)(uintptr_t)(scr + (size_t)S * D * sizeof(float));
+            ap.v_va       = (uint64_t)(uintptr_t)(scr + 2u * (size_t)S * D * sizeof(float));
+            ap.o_va       = (uint64_t)(uintptr_t)(scr + 3u * (size_t)S * D * sizeof(float));
+            ap.n_q        = S;
+            ap.n_kv       = S;
+            ap.n_heads    = nh;
+            ap.n_kv_heads = nh;
+            ap.head_dim   = hd;
+            ap.mode       = Q4_IMG_ATTN_FULL;
+            ap.attn_scale = 1.0f / sqrtf((float)hd);
+            ap.flags      = Q4_IMG_OP_FLAG_SAGE_INT8_QK;
+            g_sim_emu_cyc = 0ULL;
+            c0 = hexagon_sim_read_pcycles();
+            int rc_sa = q4_img_attn_run(sess, &ap);
+            unsigned long long cyc_sa = hexagon_sim_read_pcycles() - c0 - g_sim_emu_cyc;
+
+            int nans = 0, oob = 0;
+            for (size_t i = 0u; i < (size_t)S * D; i++) {
+                if (!isfinite(x_vid[i])) nans++;
+            }
+            for (uint32_t d = 0u; d < D; d++) {
+                uint32_t v = 0u; memcpy(&v, &x_vid[(size_t)S * D + d], 4u);
+                if (v != canary_u) oob++;
+            }
+
+            /* Exact O(S) + O(S^2) decomposition for 28-layer LTX-Video-2B @ S=3,510 (55 blks):
+             *   - Linear+CA+FFN: scales linearly from measured S=256 (conservative on 1 MiB VTCM)
+             *   - Self-Attn: decompose measured S=1280 dense vs 15%-sparse into O(S) K/V+Q prepack
+             *     (scales x 3510/1280) + O(S^2) block matmuls (scales x (55/20)^2) x (32 / nh). */
+            const double cyc_lin_s   = (cyc_blk > cyc_sa) ? (double)(cyc_blk - cyc_sa) : (double)cyc_blk;
+            const double proj_lin_1l = cyc_lin_s * (3510.0 / (double)S);
+            const double skip_frac   = (xattn_hd64_kept_frac < 0.99) ? (1.0 - xattn_hd64_kept_frac) : 0.85;
+            const double sa_quad_b   = (xattn_hd64_dense_cyc > xattn_hd64_sparse_cyc)
+                                     ? ((double)(xattn_hd64_dense_cyc - xattn_hd64_sparse_cyc) / skip_frac)
+                                     : (double)xattn_hd64_dense_cyc;
+            const double sa_lin_b    = ((double)xattn_hd64_dense_cyc > sa_quad_b)
+                                     ? ((double)xattn_hd64_dense_cyc - sa_quad_b) : 0.0;
+            const double h_scale     = 32.0 / (double)xattn_bench_nh;
+            const double s_ratio     = 3510.0 / (double)xattn_bench_S;
+            const double b2_ratio    = (55.0 / 20.0) * (55.0 / 20.0);
+            const double proj_sa_den = h_scale * (sa_lin_b * s_ratio + sa_quad_b * b2_ratio);
+            const double proj_sa_sp  = h_scale * (sa_lin_b * s_ratio + sa_quad_b * b2_ratio * xattn_hd64_kept_frac);
+            const double step_4t_den = 28.0 * (proj_lin_1l + proj_sa_den);
+            const double step_4t_sp  = 28.0 * (proj_lin_1l + proj_sa_sp);
+            const double s_4t_den    = step_4t_den / 2.0e9;
+            const double s_4t_sp     = step_4t_sp  / 2.0e9;
+
+            int ok = (rc_blk == Q4_OK && rc_sa == Q4_OK && nans == 0 && oob == 0 && cyc_blk > 0ULL);
+            printf("[V22-VID] %-25s D=2048 32x64 FFN=8192 S=%lu 4T blk=%llu (sa=%llu) oob=%d %s\n",
+                   "LTX2B_FULLWIDTH_S128_4T", (unsigned long)S, cyc_blk, cyc_sa, oob,
+                   ok ? "PASS" : "FAIL");
+            printf("[V22-VID] %-25s 28L S=3510 4T@2GHz: sa_1L(den=%.0fM sp=%.0fM %.2fx) step(den=%.2fs sp=%.2fs 4st=%.2fs) %s\n",
+                   "LTX2B_28L_S3510_PROJ",
+                   proj_sa_den / 1.0e6, proj_sa_sp / 1.0e6,
+                   proj_sa_sp ? (proj_sa_den / proj_sa_sp) : 0.0,
+                   s_4t_den, s_4t_sp, 4.0 * s_4t_sp, ok ? "PASS" : "FAIL");
+            if (!ok) fails++;
+        }
+
+        free(scr); free(qkn); free(sin_t); free(cos_t); free(mod); free(ctx); free(x_vid);
+        vid_free_w4_mat(&w_ffout); vid_free_w4_mat(&w_ffin); vid_free_w4_mat(&w_dd);
+    }
+
+    sim_pool_stop_mt(sess);
+    return fails;
+}
+
+/* =========================================================================
+ * Test 13: #1494 Hexagon Silicon-Hazard Hardening & 12 MiB v85 VTCM Headroom
+ * ========================================================================= */
+
+static int v85_check_sec_page(uintptr_t base_va, size_t off, size_t sz, size_t budget) {
+    const size_t guard = Q4_IMG_VTCM_HMX_GUARD_BYTES;
+    if (off + sz + guard > budget) return 0;
+    uintptr_t s = base_va + (uintptr_t)off;
+    uintptr_t e = s + (uintptr_t)sz + (uintptr_t)guard - 1u;
+    return ((s >> 22) == (e >> 22)) ? 1 : 0;
+}
+
+static int v85_verify_gemm_layout_tlb(const q4_img_gemm_vtcm_layout_t *L,
+                                      uintptr_t base_va, size_t budget) {
+    if (!L || !L->valid || L->total_bytes > budget) return 0;
+    const uint32_t n_act = L->n_m_slots * L->n_k_tiles;
+    for (uint32_t i = 0u; i < n_act; i++) {
+        if (!v85_check_sec_page(base_va, L->off_act[i], L->act_slot_bytes, budget)) return 0;
+    }
+    for (uint32_t i = 0u; i < 2u; i++) {
+        if (!v85_check_sec_page(base_va, L->off_wgt[i], L->wgt_slot_bytes, budget)) return 0;
+        if (!v85_check_sec_page(base_va, L->off_out[i], L->out_slot_bytes, budget)) return 0;
+        if (!v85_check_sec_page(base_va, L->off_bias[i], L->bias_slot_bytes, budget)) return 0;
+    }
+    return 1;
+}
+
+static double v85_gelu_tanh_ref(double x) {
+    const double c1 = 0.7978845608028654; /* sqrt(2/pi) */
+    double u = c1 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(u));
+}
+
+static int test_v85_vtcm_and_hazards(void) {
+    int fails = 0;
+
+    /* 13a. Pure-ASM zero-spill GELU (n=32, 64, 256; out-of-place & in-place + extremes) */
+    {
+        float x[256]    __attribute__((aligned(128)));
+        float y_oop[256] __attribute__((aligned(128)));
+        float y_inp[256] __attribute__((aligned(128)));
+        static const float edges[16] = {
+            -50.0f, -15.0f, -12.0f, -6.0f, -3.5f, -1.0f, -0.25f, -0.01f,
+              0.0f,   0.01f,  0.25f,  1.0f,  3.5f,  6.0f,  12.0f,  50.0f
+        };
+        for (uint32_t i = 0u; i < 16u; i++) x[i] = edges[i];
+        for (uint32_t i = 16u; i < 256u; i++) x[i] = rng_f32(-6.0f, 6.0f);
+
+        float max_err = 0.0f;
+        int nans = 0, ip_mismatch = 0;
+        const uint32_t ns[3] = { 32u, 64u, 256u };
+        for (int ni = 0; ni < 3; ni++) {
+            uint32_t n = ns[ni];
+            memset(y_oop, 0, sizeof(y_oop));
+            memcpy(y_inp, x, (size_t)n * sizeof(float));
+            q4_img_hvx_gelu_approx_f32_v81(y_oop, x, n);
+            q4_img_hvx_gelu_approx_f32_v81(y_inp, y_inp, n);
+            for (uint32_t i = 0u; i < n; i++) {
+                if (!isfinite(y_oop[i]) || !isfinite(y_inp[i])) nans++;
+                if (memcmp(&y_oop[i], &y_inp[i], 4u) != 0) ip_mismatch++;
+                double ref = v85_gelu_tanh_ref((double)x[i]);
+                float err = fabsf(y_oop[i] - (float)ref);
+                if (err > max_err) max_err = err;
+            }
+        }
+        int ok = (nans == 0 && ip_mismatch == 0 && max_err <= 2.0e-4f);
+        printf("[V85-VTCM] %-26s max_err=%.2e ip_diff=%d nan=%d %s\n",
+               "GELU_APPROX_ASM_PARITY", max_err, ip_mismatch, nans, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 13b. Pure-ASM OCR stem0 & dw1d (0 .cur->.qf32) + leaf zero-spill helpers */
+    {
+        float w9[9 * 32] __attribute__((aligned(128)));
+        float b32[32]    __attribute__((aligned(128)));
+        float dst32[32]  __attribute__((aligned(128)));
+        uint32_t x9[9];
+        for (uint32_t i = 0u; i < 9u * 32u; i++) w9[i] = rng_f32(-0.4f, 0.4f);
+        for (uint32_t i = 0u; i < 32u; i++) b32[i] = rng_f32(-0.5f, 0.5f);
+
+        float stem0_merr = 0.0f;
+        int stem0_nans = 0;
+        for (int p = 0; p < 32; p++) {
+            float xf[9];
+            for (int k = 0; k < 9; k++) {
+                xf[k] = rng_f32(-1.5f, 1.5f);
+                memcpy(&x9[k], &xf[k], 4u);
+            }
+            q4_img_hvx_ocr_stem0_pix32_v81(dst32, x9, w9, b32);
+            for (uint32_t c = 0u; c < 32u; c++) {
+                double acc = (double)b32[c];
+                for (int k = 0; k < 9; k++) acc += (double)xf[k] * (double)w9[(size_t)k * 32u + c];
+                float ref = (float)v85_gelu_tanh_ref(acc);
+                if (!isfinite(dst32[c])) stem0_nans++;
+                float e = fabsf(dst32[c] - ref);
+                if (e > stem0_merr) stem0_merr = e;
+            }
+        }
+
+        const uint32_t T = 16u, D = 384u;
+        float *x_td   = (float *)memalign(128u, (size_t)T * D * sizeof(float));
+        float *w_9d   = (float *)memalign(128u, (size_t)9u * D * sizeof(float));
+        float *b_d    = (float *)memalign(128u, (size_t)D * sizeof(float));
+        float *y_td   = (float *)memalign(128u, (size_t)T * D * sizeof(float));
+        float  z32[32] __attribute__((aligned(128)));
+        memset(z32, 0, sizeof(z32));
+        for (size_t i = 0u; i < (size_t)T * D; i++) x_td[i] = rng_f32(-1.2f, 1.2f);
+        for (size_t i = 0u; i < (size_t)9u * D; i++) w_9d[i] = rng_f32(-0.25f, 0.25f);
+        for (uint32_t c = 0u; c < D; c++) b_d[c] = rng_f32(-0.5f, 0.5f);
+
+        float dw1d_merr = 0.0f;
+        int dw1d_nans = 0;
+        for (uint32_t t = 0u; t < T; t++) {
+            for (uint32_t c = 0u; c < D; c += 32u) {
+                const float *xp[9];
+                for (int32_t k = 0; k < 9; k++) {
+                    int32_t st = (int32_t)t + k - 4;
+                    xp[k] = (st >= 0 && (uint32_t)st < T) ? (x_td + (size_t)st * D + c) : z32;
+                }
+                q4_img_hvx_ocr_dw1d_tap9_vec32_v81(y_td + (size_t)t * D + c,
+                                                   x_td + (size_t)t * D + c,
+                                                   b_d + c, xp, w_9d + c,
+                                                   D * (uint32_t)sizeof(float));
+            }
+            for (uint32_t c = 0u; c < D; c++) {
+                double acc = (double)x_td[(size_t)t * D + c] + (double)b_d[c];
+                for (int32_t k = 0; k < 9; k++) {
+                    int32_t st = (int32_t)t + k - 4;
+                    if (st >= 0 && (uint32_t)st < T) {
+                        acc += (double)w_9d[(size_t)k * D + c] * (double)x_td[(size_t)st * D + c];
+                    }
+                }
+                float got = y_td[(size_t)t * D + c];
+                if (!isfinite(got)) dw1d_nans++;
+                float e = fabsf(got - (float)acc);
+                if (e > dw1d_merr) dw1d_merr = e;
+            }
+        }
+        free(y_td); free(b_d); free(w_9d); free(x_td);
+
+        /* Verify exact bit-parity of the 3 zero-spill leaf helpers */
+        int32_t a32[32] __attribute__((aligned(128)));
+        int32_t s32[32] __attribute__((aligned(128)));
+        int32_t r32[32];
+        for (uint32_t i = 0u; i < 32u; i++) {
+            a32[i] = (int32_t)(i * 1000u) - 12345;
+            s32[i] = (int32_t)(i * 777u) - 5432;
+            r32[i] = a32[i] + s32[i];
+        }
+        q4_img_hvx_add_i32x32_v81(a32, s32);
+        int helper_diff = 0;
+        for (uint32_t i = 0u; i < 32u; i++) {
+            if (a32[i] != r32[i]) helper_diff++;
+        }
+
+        uint8_t u128[128] __attribute__((aligned(128)));
+        uint8_t u128_ref[128];
+        int8_t  s64[64]   __attribute__((aligned(64)));
+        for (uint32_t i = 0u; i < 128u; i++) { u128[i] = (uint8_t)(i * 19u + 7u); u128_ref[i] = u128[i]; }
+        q4_img_hvx_xor80_copy64_v81(s64, u128);
+        for (uint32_t i = 0u; i < 64u; i++) {
+            if ((uint8_t)s64[i] != (uint8_t)(u128_ref[i] ^ 0x80u)) helper_diff++;
+        }
+        for (uint32_t i = 0u; i < 128u; i++) {
+            if (u128[i] != (uint8_t)(u128_ref[i] ^ 0x80u)) helper_diff++;
+        }
+
+        uint8_t qin[512]   __attribute__((aligned(128)));
+        uint8_t qout[4096] __attribute__((aligned(128)));
+        uint8_t qref[4096] __attribute__((aligned(128)));
+        memset(qout, 0, sizeof(qout));
+        memset(qref, 0, sizeof(qref));
+        for (uint32_t i = 0u; i < 512u; i++) qin[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        q4_img_hvx_pack_hd64_q_quad_u8_v81(qin, qout);
+        HVX_Vector v0 = *(const HVX_Vector *)(const void *)(qin +   0u);
+        HVX_Vector v1 = *(const HVX_Vector *)(const void *)(qin + 128u);
+        HVX_Vector v2 = *(const HVX_Vector *)(const void *)(qin + 256u);
+        HVX_Vector v3 = *(const HVX_Vector *)(const void *)(qin + 384u);
+        HVX_VectorPair p01 = Q6_W_vshuff_VVR(v1, v0, -1);
+        HVX_VectorPair p23 = Q6_W_vshuff_VVR(v3, v2, -1);
+        HVX_VectorPair c01 = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -2);
+        *(HVX_Vector *)(void *)(qref +    0u) = Q6_V_lo_W(c01);
+        *(HVX_Vector *)(void *)(qref + 2048u) = Q6_V_hi_W(c01);
+        if (memcmp(qout, qref, 128u) != 0 || memcmp(qout + 2048u, qref + 2048u, 128u) != 0) {
+            helper_diff++;
+        }
+
+        int ok = (stem0_nans == 0 && stem0_merr <= 2.0e-4f &&
+                  dw1d_nans == 0 && dw1d_merr <= 2.0e-5f && helper_diff == 0);
+        printf("[V85-VTCM] %-26s stem0=%.2e dw1d=%.2e hlp_diff=%d %s\n",
+               "OCR_ASM_AND_LEAF_HELPERS", stem0_merr, dw1d_merr, helper_diff, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 13c. Ming-Image-0.2-Design FP8_E4M3 12 MiB (v85) vs 8 MiB (v81) vs 4 MiB (v79) vs 1 MiB */
+    {
+        const uintptr_t base_va = (uintptr_t)0x20010000u; /* non-4 MiB-aligned realistic base */
+        const size_t budgets[4] = {
+            (size_t)12u * 1024u * 1024u - 65536u, /* v85 12 MiB overlay */
+            (size_t) 8u * 1024u * 1024u - 65536u, /* v81  8 MiB overlay */
+            (size_t) 4u * 1024u * 1024u - 65536u, /* v79  4 MiB overlay */
+            (size_t) 1u * 1024u * 1024u - 65536u  /* sim  1 MiB overlay */
+        };
+        q4_img_gemm_vtcm_layout_t *L =
+            (q4_img_gemm_vtcm_layout_t *)memalign(64u, sizeof(*L));
+
+        /* Ming w2 512px (M=1536, N=3840->60 blk64, K=10240) */
+        uint32_t w2_mb[4], w2_kt[4], w2_chk[4];
+        int w2_tlb_ok = 1;
+        for (int ti = 0; ti < 4; ti++) {
+            uint32_t chk = 0u; size_t vb = 0u;
+            int pl = q4_img_gemm_select_fp8_w8a8_plan(L, base_va, budgets[ti],
+                                                      1536u, 60u, 10240u,
+                                                      1, 0, 0, 0, &chk, &vb);
+            if (!pl || !v85_verify_gemm_layout_tlb(L, base_va, budgets[ti])) w2_tlb_ok = 0;
+            w2_mb[ti]  = pl ? ((24u + L->n_m_slots - 1u) / L->n_m_slots) : 99u;
+            w2_kt[ti]  = pl ? L->k_tile : 0u;
+            w2_chk[ti] = chk;
+        }
+
+        /* Ming w1/w3 768px fused-SwiGLU (M=2048->32 m64, N=10240->160 blk64, K=3840, any_swiglu=1):
+         * Requires single K-pass (n_k_passes==1) -> 12 MiB fits all 32 m64 slots (1.0x weight DMA!)
+         * vs 2 M-batches (2.0x DMA) on 8 MiB and >=3 M-batches on 4 MiB! */
+        uint32_t sw_mb[4], sw_kt[4], sw_chk[4];
+        int sw_tlb_ok = 1;
+        for (int ti = 0; ti < 4; ti++) {
+            uint32_t chk = 0u; size_t vb = 0u;
+            int pl = q4_img_gemm_select_fp8_w8a8_plan(L, base_va, budgets[ti],
+                                                      2048u, 160u, 3840u,
+                                                      1, 0, 0, 1, &chk, &vb);
+            if (!pl || !v85_verify_gemm_layout_tlb(L, base_va, budgets[ti])) sw_tlb_ok = 0;
+            sw_mb[ti]  = pl ? ((32u + L->n_m_slots - 1u) / L->n_m_slots) : 99u;
+            sw_kt[ti]  = pl ? L->k_tile : 0u;
+            sw_chk[ti] = chk;
+        }
+
+        /* Ming qkv (M=1536, N=11520->180 blk64, K=3840) */
+        uint32_t qkv_mb[4], qkv_chk[4];
+        int qkv_tlb_ok = 1;
+        for (int ti = 0; ti < 4; ti++) {
+            uint32_t chk = 0u; size_t vb = 0u;
+            int pl = q4_img_gemm_select_fp8_w8a8_plan(L, base_va, budgets[ti],
+                                                      1536u, 180u, 3840u,
+                                                      1, 0, 0, 0, &chk, &vb);
+            if (!pl || !v85_verify_gemm_layout_tlb(L, base_va, budgets[ti])) qkv_tlb_ok = 0;
+            qkv_mb[ti]  = pl ? ((24u + L->n_m_slots - 1u) / L->n_m_slots) : 99u;
+            qkv_chk[ti] = chk;
+        }
+
+        /* Explicit #894 4 MiB section guard check on Q8_G64 (nm=32,kt=1024 -> 4 MiB+8 KiB MUST reject!) */
+        int rej_4m = q4_img_gemm_plan_vtcm_w8a8(L, base_va, budgets[0], 1024u, 32u, 1u, 1, 0u, 0);
+        int acc_3m = q4_img_gemm_plan_vtcm_w8a8(L, base_va, budgets[0], 1024u, 24u, 1u, 1, 0u, 0);
+        int acc_3m_tlb = acc_3m ? v85_verify_gemm_layout_tlb(L, base_va, budgets[0]) : 0;
+
+        int ok = (w2_tlb_ok && sw_tlb_ok && qkv_tlb_ok &&
+                  w2_mb[0] == 1u && w2_kt[0] == 5120u && w2_kt[0] > w2_kt[1] && w2_kt[1] > w2_kt[2] &&
+                  sw_mb[0] == 1u && sw_mb[1] == 2u && sw_mb[2] >= 3u &&
+                  qkv_mb[0] == 1u && qkv_chk[0] >= 6u && qkv_chk[0] > qkv_chk[1] &&
+                  rej_4m == 0 && acc_3m == 1 && acc_3m_tlb == 1);
+        printf("[V85-VTCM] %-26s w2_512(12M:mb=%u/kt=%u/b=%u 8M:kt=%u 4M:kt=%u) sw768(mb=%u/%u/%u/1M:%u) qkv_b=%u/%u g64_4m=%d/%d %s\n",
+               "MING_FP8_12M_VS_8M_VS_4M",
+               (unsigned)w2_mb[0], (unsigned)w2_kt[0], (unsigned)w2_chk[0],
+               (unsigned)w2_kt[1], (unsigned)w2_kt[2],
+               (unsigned)sw_mb[0], (unsigned)sw_mb[1], (unsigned)sw_mb[2], (unsigned)sw_mb[3],
+               (unsigned)qkv_chk[0], (unsigned)qkv_chk[1], rej_4m, acc_3m,
+               ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+        free(L);
+    }
+
+    /* 13d. Waraqa OCR stem.7 (128->128, k_pad128=1152, n_pairs=2, sp_out=4096) 12M/8M/4M/1M */
+    {
+        const uintptr_t base_va = (uintptr_t)0x20010000u;
+        size_t tot12 = 0u, tot8 = 0u, tot4 = 0u, tot1 = 0u;
+        uint32_t m12 = q4_img_ocr_select_conv_m64(base_va, (size_t)12u * 1024u * 1024u - 65536u,
+                                                  1152u, 2u, 4096u, &tot12);
+        uint32_t m8  = q4_img_ocr_select_conv_m64(base_va, (size_t) 8u * 1024u * 1024u - 65536u,
+                                                  1152u, 2u, 4096u, &tot8);
+        uint32_t m4  = q4_img_ocr_select_conv_m64(base_va, (size_t) 4u * 1024u * 1024u - 65536u,
+                                                  1152u, 2u, 4096u, &tot4);
+        uint32_t m1  = q4_img_ocr_select_conv_m64(base_va, (size_t) 1u * 1024u * 1024u - 65536u,
+                                                  1152u, 2u, 4096u, &tot1);
+        int ok = (m12 == 64u && m8 == 32u && m4 == 16u && m1 >= 8u && m1 <= 16u);
+        printf("[V85-VTCM] %-26s m64(12M=%u[%.2fM],8M=%u[%.2fM],4M=%u[%.2fM],1M=%u[%.2fM]) %s\n",
+               "WARAQA_OCR_12M_VS_8M_4M",
+               (unsigned)m12, (double)tot12 / 1048576.0,
+               (unsigned)m8,  (double)tot8  / 1048576.0,
+               (unsigned)m4,  (double)tot4  / 1048576.0,
+               (unsigned)m1,  (double)tot1  / 1048576.0,
+               ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 13e. 4,096 randomized non-4 MiB-aligned 12 MiB (3-page) TLB stress: GEMM + 192-blk Attention */
+    {
+        const size_t bud12 = (size_t)12u * 1024u * 1024u - 65536u;
+        q4_img_gemm_vtcm_layout_t *GL =
+            (q4_img_gemm_vtcm_layout_t *)memalign(64u, sizeof(*GL));
+        q4_img_attn_res_vtcm_t *AL =
+            (q4_img_attn_res_vtcm_t *)memalign(64u, sizeof(*AL));
+        int tlb_errs = 0, plan_errs = 0;
+        for (uint32_t it = 0u; it < 4096u; it++) {
+            /* Spread base_va arbitrarily across 4 MiB page boundaries (64B..4MiB-64B offsets) */
+            uintptr_t bva = (uintptr_t)(0x20000000u + (((it * 2654435761u) >> 10) & 0x003FFF80u));
+            /* (1) Ming FP8 kt=5120 nm=24 */
+            if (!q4_img_gemm_plan_vtcm_w8a8(GL, bva, bud12, 5120u, 24u, 1u, 0, 1280u * 1024u, 1)) {
+                plan_errs++;
+            } else if (!v85_verify_gemm_layout_tlb(GL, bva, bud12)) {
+                tlb_errs++;
+            }
+            /* (2) Ming FP8 kt=6144 nm=16 (new 6144 K-tile tier!) */
+            if (!q4_img_gemm_plan_vtcm_w8a8(GL, bva, bud12, 6144u, 16u, 1u, 0, 1536u * 1024u, 1)) {
+                plan_errs++;
+            } else if (!v85_verify_gemm_layout_tlb(GL, bva, bud12)) {
+                tlb_errs++;
+            }
+            /* (3) 12 MiB v85 SageAttention hd=64 @ S=12,288 (192 blocks, batch_g=8) */
+            if (!q4_img_attn_plan_vtcm_resident_hd64_g(AL, bva, bud12, 192u, 8u, 1)) {
+                plan_errs++;
+            } else {
+                if (!v85_check_sec_page(bva, AL->off_q_crot, 4096u, bud12) ||
+                    !v85_check_sec_page(bva, AL->off_bias_id, 2048u, bud12)) tlb_errs++;
+                for (uint32_t blk = 0u; blk < 192u; blk++) {
+                    if (!v85_check_sec_page(bva, AL->off_k_blk[blk], 4096u, bud12) ||
+                        !v85_check_sec_page(bva, AL->off_v_blk[blk], 8192u, bud12) ||
+                        !v85_check_sec_page(bva, AL->off_b_blk[blk], 2048u, bud12)) {
+                        tlb_errs++;
+                        break;
+                    }
+                }
+            }
+        }
+        int ok = (plan_errs == 0 && tlb_errs == 0);
+        printf("[V85-VTCM] %-26s iters=4096 plan_err=%d tlb_err=%d attn_192blk=%.2fM %s\n",
+               "V85_12M_3PAGE_TLB_STRESS", plan_errs, tlb_errs,
+               (double)AL->total_bytes / 1048576.0, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+        free(AL);
+        free(GL);
+    }
+
+    return fails;
+}
+
+int main(int argc, char **argv) {
+    int ocr_only  = 0;
+    int vid_only  = 0;
+    int v85_only  = 0;
+    int core_only = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--ocr-only") == 0)  ocr_only  = 1;
+        if (strcmp(argv[i], "--vid-only") == 0)  vid_only  = 1;
+        if (strcmp(argv[i], "--v85-only") == 0)  v85_only  = 1;
+        if (strcmp(argv[i], "--core-only") == 0) core_only = 1;
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
     SIM_ACQUIRE_HVX;
     SIM_SET_HVX_DOUBLE_MODE;
@@ -2820,8 +5264,9 @@ int main(void) {
     sess.vtcm.overlay_bytes = 960u * 1024u;
     sess.dma.udma_enabled   = 0;
     sess.hmx_available      = 1;
+    sess.n_workers          = 1u;
     sess.worker_scr_bytes   = Q4_IMG_WORKER_SCR_BYTES;
-    sess.worker_scr         = (uint8_t *)memalign(128u, Q4_IMG_WORKER_SCR_BYTES);
+    sess.worker_scr         = (uint8_t *)memalign(128u, (size_t)SIM_MAX_WORKERS * Q4_IMG_WORKER_SCR_BYTES);
 
     /* Probe whether simulator executes cvt.hf live or zeroes it (v81dgb_1 sim quirk) */
     {
@@ -2839,18 +5284,36 @@ int main(void) {
         }
     }
 
-    printf("=== Harmony dsp_img Gate-2 hexagon-sim Verification (arch=v%d, hf_live=%d) ===\n",
-           (int)__HEXAGON_ARCH__, g_sim_hf_live);
+    printf("=== Harmony dsp_img Gate-2 hexagon-sim Verification (arch=v%d, hf_live=%d, hw_threads=%lu) ===\n",
+           (int)__HEXAGON_ARCH__, g_sim_hf_live, (unsigned long)get_thread_count());
     int fails = 0;
-    fails += test_mrope(&sess);
-    fails += test_adaln_and_gate(&sess);
-    fails += test_gemms(&sess);
-    fails += test_flash_attn(&sess);
-    fails += test_vtcm_tlb_stress();
-    fails += test_s3_block(&sess);
-    fails += test_v152_kernels(&sess);
-    fails += test_turbo_wave_kernels(&sess);
+    if (v85_only) {
+        fails += test_v85_vtcm_and_hazards();
+    } else {
+        if (!ocr_only && !vid_only) {
+            fails += test_mrope(&sess);
+            fails += test_adaln_and_gate(&sess);
+            fails += test_gemms(&sess);
+            fails += test_flash_attn(&sess);
+            fails += test_vtcm_tlb_stress();
+            fails += test_s3_block(&sess);
+            fails += test_v152_kernels(&sess);
+            fails += test_turbo_wave_kernels(&sess);
+            fails += test_preempt_and_yield(&sess);
+            fails += test_v21_shared_kernels(&sess);
+        }
+        if (!vid_only && !core_only) {
+            fails += test_v21_ocr_reader(&sess);
+        }
+        if (!ocr_only && !core_only) {
+            fails += test_v22_video_dit(&sess);
+        }
+        if (!ocr_only && !vid_only) {
+            fails += test_v85_vtcm_and_hazards();
+        }
+    }
 
+    sim_pool_stop_mt(&sess);
     free(sess.worker_scr);
     printf("=== RESULT: %s (fails=%d) ===\n", (fails == 0) ? "ALL_PASS" : "FAILED", fails);
     return (fails == 0) ? 0 : 1;

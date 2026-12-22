@@ -722,6 +722,9 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
                     if (io_pcycles) *io_pcycles += pc;
                     return Q4_IMG_OK;
                 }
+                if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
+                    return drc;
+                }
             }
         }
     }
@@ -1238,10 +1241,14 @@ int q4_img_gqa_attention(q4_img_fastrpc_t *rpc,
                 ap.attn_scale = scale;
                 ap.flags      = use_sage_int8 ? IMG_ATTN_FLAG_SAGE_INT8_QK : 0u;
                 uint64_t pc = 0ULL;
-                if (q4_img_fastrpc_attn(rpc, &ap, &pc) == Q4_IMG_OK) {
+                int arc = q4_img_fastrpc_attn(rpc, &ap, &pc);
+                if (arc == Q4_IMG_OK) {
                     memcpy(O, b + q_al + 2u * k_al, q_b);
                     if (io_pcycles) *io_pcycles += pc;
                     return Q4_IMG_OK;
+                }
+                if (arc == Q4_IMG_ERR_PREEMPTED || arc == Q4_IMG_ERR_YIELDED) {
+                    return arc;
                 }
             }
         }

@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+{
+  global:
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeOpen;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeClose;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribeWav;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizeToWav;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeGetCapabilities;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadStep;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadReset;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort;
+  local:
+    *;
+};

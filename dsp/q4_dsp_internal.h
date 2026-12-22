@@ -12,7 +12,11 @@
 
 #include "q4_format.h"
 #include "q4_ipc.h"
+#include "q4_agent_pool.h"
 #include "q4_iq_tables.h"
+#include "q4_dma_pace.h"
+#include "q4_lmhead_w2.h"
+#include "q4_dfly2.h"
 
 #ifndef Q4_STEP_FLAG_EMBD_OVERRIDE
 #define Q4_STEP_FLAG_EMBD_OVERRIDE  (1u << 18)
@@ -455,6 +459,10 @@ typedef struct {
 
     uint8_t           *overlay_base;
     uint32_t           overlay_bytes;
+    uint8_t            is_v85_12mb;         /* 1 iff >= 12 MiB VTCM granted (v85 / SM8975) */
+    uint8_t            vtcm_tier_pad[3];
+    uint32_t           prefetch_ring_slots; /* 32 on 12 MiB v85 vs 16 on <= 8 MiB */
+    uint32_t           hmx_overlap_min_k;   /* 2048 on 12 MiB v85 vs 4096 on <= 8 MiB */
     q4_vtcm_mode_moe_t    moe;
     q4_vtcm_mode_gdn_t    gdn;
     q4_vtcm_mode_qsa_t    qsa;
@@ -478,6 +486,7 @@ typedef struct {
     int              udma_enabled;
     q4_udma_desc0_t *desc_ring; /* DDR-resident 64B aligned on SM8850! */
     uint32_t         max_descs;
+    q4_dma_pace_t    pace;      /* Decode-only adaptive bus-master pacing (default OFF!) */
 } q4_dma_ctx_t;
 
 void     q4_dma_init(q4_dma_ctx_t *d, uint32_t max_descs, int enable_udma);
@@ -500,6 +509,7 @@ int      q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_
                              uint32_t nrows, uint32_t src_stride, uint32_t dst_stride,
                              int bypass_l2);
 uint32_t q4_dma_poll(const q4_dma_ctx_t *d);
+uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot);
 uint32_t q4_dma_wait_all(q4_dma_ctx_t *d);
 void     q4_dma_l2fetch_1d(const void *ptr, uint32_t bytes);
 void     q4_dma_l2fetch_2d(const void *ptr, uint32_t width, uint32_t height, uint32_t stride);
@@ -557,11 +567,17 @@ typedef struct {
     float     ix_dead[Q4_QSA_IDX_DIM];
     uint16_t  ix_dead_bf16[Q4_QSA_IDX_DIM];
     uint32_t  ix_len;             /* Number of cells committed to indexer */
+    int32_t   ix_tail_pos3d[3];   /* Exact (pt, ph, pw) of token t0 = 4*blk */
+    uint8_t   ix_tail_pos3d_valid;/* 1 once rem==0 recorded t0's pos_3d */
+    uint8_t   ix_tail_pos3d_pad[3];
     /* Snapshot for non-mutating speculative verify */
     float     snap_tail[3 * Q4_QSA_IDX_DIM];
     float     snap_dead[Q4_QSA_IDX_DIM];
     uint16_t  snap_dead_bf16[Q4_QSA_IDX_DIM];
     uint32_t  snap_len;
+    int32_t   snap_tail_pos3d[3];
+    uint8_t   snap_tail_pos3d_valid;
+    uint8_t   snap_tail_pos3d_pad[3];
     int       owns_pooled;
     int       pooled_is_fp16;     /* 1 if external qsa_k_idx_vaddr stores FP16 blocks */
     /* Wave-9 Pillar 1: 4-block recent BF16 mirror for EXT_VA40 causal tail scoring */
@@ -580,19 +596,20 @@ typedef struct {
     float   *gdn_gb;       /* [30, max_k, 64] (g[32], beta[32]) */
     /* PLE layer-1 normd[K, 8192] for ple_hist commit */
     float   *ple_normd;    /* [max_k, 8192] */
-    /* QSA indexer incoming raw keys (FP16-rounded) [10, max_k, 128] */
+    /* QSA indexer incoming raw keys (FP16-rounded) [10, max_k, 128] + 3D M-RoPE [max_k, 3] */
     float   *qsa_ki;       /* [10, max_k, 128] */
+    int32_t *qsa_pos3d;    /* [max_k, 3] for MROPE_3D speculative commit replay */
     uint32_t max_k;
     /* Wave-14C-2: Verified DFS spine-tree topology + tap/residual capture flags */
     uint8_t  is_tree;
     uint8_t  captured_taps;
     uint8_t  saved_r_trunk;
-    uint8_t  pad_tree;
+    uint8_t  qsa_is_mr;
     uint8_t  tree_parent[8];
     uint8_t  tree_depth[8];
 } q4_verify_shadow_t;
 
-/* Wave-14C-2: Active K<=8 confidence-adaptive 1-2 fork DFS spine-tree verify descriptor (+0 B heap). */
+/* Wave-14C-2 + EG-B3: Active K<=8 ancestor-closed tree verify descriptor (+0 B heap). */
 typedef struct {
     uint8_t active;
     uint8_t k;
@@ -602,6 +619,7 @@ typedef struct {
     uint8_t depth[8];     /* depth[0]=0; depth[t] = depth[parent[t]] + 1 */
     uint8_t out_deg[8];   /* child count of node t */
     uint8_t attn_mask[8]; /* bit j set iff j is ancestor of t or j == t */
+    uint8_t dfs_ord[8];   /* EG-B3: light-first DFS execution schedule (proven fork stack <= 2 for all K<=14) */
     int8_t  anc[8][9];    /* anc[t][d] = ancestor index at lag (d+1), or -(m) for hist[HIST_LEN - m] */
 } q4_tree_verify_t;
 
@@ -729,6 +747,9 @@ typedef struct q4_vtcm_preload_s {
 #endif
 #ifndef Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK
 #define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK (1u << 19)
+#endif
+#ifndef Q4_DSP_CAP_V85_12MB_VTCM
+#define Q4_DSP_CAP_V85_12MB_VTCM          (1u << 20)
 #endif
 #ifndef Q4_STEP_FLAG_PREFETCH_D05
 #define Q4_STEP_FLAG_PREFETCH_D05    (1u << 27)
@@ -891,6 +912,12 @@ typedef struct q4_engine_ctx_s {
     void                   *host_kv_mb_user;
     /* Wave-9 Pillar 1: Per-slot count of 64-tok pages evicted from hot ring (ring_min_pos = *64) */
     uint32_t                qsa_evicted_pages[Q4_QSA_LAYERS + 1u];
+    /* Wave 2A-3 (EG-B9 GO_FP16_TAIL): Lazy 2.50 MiB rolling FP16 recent-token KV tail (W=128) */
+    uint16_t               *qsa_fp16_tail;        /* [10][128][1024]: k_f16[512] | v_f16[512] */
+    uint64_t               *qsa_fp16_tail_tags;   /* [10][128]: (epoch << 32) | pos */
+    uint32_t                qsa_fp16_tail_epoch;  /* >= 1u; bumped on reset/sync/restore/slot-switch */
+    uint32_t                qsa_fp16_tail_high_pos[Q4_QSA_LAYERS];
+    uint8_t                 qsa_fp16_tail_alloc_failed;
     /* Wave-9 Pillar 2: Deferred FFN->next-Attn HC writeback fusion state + Arm 28a stack offload */
     float                   hc_pend_inj[Q4_MAX_BATCH_K * Q4_HC_STREAMS];
     float                   hc_inj_buf[Q4_MAX_BATCH_K * Q4_HC_STREAMS];
@@ -924,6 +951,20 @@ typedef struct q4_engine_ctx_s {
     uint8_t                 shadow_was_ref;
     uint8_t                 df2_mid_vocab_seen;    /* Arm 22a: 1 if any token in [131072, 248044) */
     uint8_t                 df2_hi32k_seen;        /* v2.0: 1 if any token in [32768, 248044) */
+    /* EG-A5: Scoped on-DSP DFlash2 grammar bitmask (NULL when disabled; 0 B overhead). */
+    const uint64_t         *active_grammar_mask;
+    uint8_t                 active_grammar_mask_pos0_only;
+    /* Wave 4A (W4A-3): FR-Spec Stratified + Prompt-Dynamic Draft LM-Head (60K + V_prompt).
+     * Target verification (use_df2_vband == 0) ALWAYS remains 100% lossless full-248K! */
+    struct {
+        uint32_t *prompt_ids;        /* [Q4_FRSPEC_MAX_PROMPT] lazy dynamic OOV token IDs */
+        uint32_t *prompt_seen_bits;  /* [Q4_FRSPEC_BITSET_WORDS] O(1) dedup bitset */
+        uint32_t  static_prefix_end; /* e.g. 60000 (or 29984 lean), TILE32-aligned */
+        uint32_t  tail_hi_start;     /* e.g. 248044 (Q4_DF2_VBAND_HI_START) */
+        uint32_t  n_prompt;          /* active count in prompt_ids[0..n_prompt-1] */
+        uint8_t   enabled;           /* 1 = active for draft-only LM-head */
+        uint8_t   overflow;          /* 1 = >Q4_FRSPEC_MAX_PROMPT OOV => fail-closed full vocab */
+    } df2_frspec;
     /* Wave-6 P1: Optional zero-LoRA Q4LP adaptive recurrent-depth runtime state (0 B when unbound). */
     struct {
         int              bound;
@@ -990,16 +1031,22 @@ typedef struct q4_engine_ctx_s {
         uint8_t      valid;
     } tp_gdn_f16;
     struct {
-        const float *o_gated_base; /* original host o_gated float* base */
-        uint32_t     layer_id;
-        uint32_t     s_tok;
-        uint32_t     k_cols;
-        uint32_t     k_acc;
-        uint32_t     fwht_flags;
-        uint32_t     fwht_seed;
-        uint16_t     fwht_blk;
-        uint8_t      valid;
-        uint8_t      act_cleaned;  /* 1 if act_u8_ddr already dcache-cleaned for uDMA */
+        const float   *o_gated_base;     /* original host o_gated float* base */
+        const uint8_t *fitq_in_signs;    /* FITQ-t4 W->data + hdr.insign_off (NULL if !has_in_signs) */
+        float          fitq_max_norm_a;  /* FITQ-t4 max L2 norm of quantized U8 activations */
+        uint32_t       layer_id;
+        uint32_t       s_tok;
+        uint32_t       k_cols;
+        uint32_t       k_acc;
+        uint32_t       fwht_flags;
+        uint32_t       fwht_seed;
+        uint16_t       fwht_blk;
+        uint16_t       fitq_rot_in;
+        uint16_t       fitq_c256;
+        uint8_t        fitq_has_in_signs;
+        uint8_t        is_fitq;          /* 1 if FITQ-t4 W8A8 prepacked in buf_qkvz + buf_fwht_rot */
+        uint8_t        valid;
+        uint8_t        act_cleaned;      /* 1 if act_u8_ddr already dcache-cleaned for uDMA */
     } tp_gdn_u8;
     float                  *loop_core_s_override;
     float                  *loop_core_conv_override;
@@ -1023,8 +1070,55 @@ typedef struct q4_engine_ctx_s {
     uint32_t                d05_short_circuits;
     const void             *d05_cached_chdr;
     q4_d05_mailbox_t       *d05_cached_mb;
+    /* Wave 4E (W4E-3): Phase 3 Parallel Multi-Agent Core (0 B heap until first multi-slot op!). */
+    struct {
+        uint32_t              active_slot_id; /* 0..7 or Q4_AGENT_SLOT_NONE */
+        uint32_t              mb_scratch_cap_k;
+        q4_preempt_ctrl_t    *preempt_ctrl;
+        q4_agent_slot_desc_t *slot_table;     /* optional bound slot_table[8] */
+        q4_agent_slot_desc_t *active_slot;    /* currently bound slot descriptor */
+        q4_qsa_idx_state_t  (*slot_qsa_idx)[Q4_QSA_LAYERS + 1u];
+        uint32_t              slot_qsa_evicted[Q4_AGENT_MAX_SLOTS][Q4_QSA_LAYERS + 1u];
+        uint32_t              slot_gdn_l2_dirty[Q4_AGENT_MAX_SLOTS];
+        uint32_t              slot_gdn_dma_written[Q4_AGENT_MAX_SLOTS];
+        uint32_t              slot_gdn_f16_packed[Q4_AGENT_MAX_SLOTS];
+        uint32_t              slot_gdn_f16_banned[Q4_AGENT_MAX_SLOTS];
+        uint8_t               slot_initialized[Q4_AGENT_MAX_SLOTS];
+        uint8_t               saved_legacy_valid;
+        q4_qsa_idx_state_t    saved_legacy_idx[Q4_QSA_LAYERS + 1u];
+        float                *mb_scratch;     /* [cap_k * (8192 + 4160 + 4096)] lazy microbatch scratch */
+    } agent_rt;
+    /* EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter runtime (0 B heap when unloaded!). */
+    q4_dfly2_rt_t           dfly2;
     int                     ready;
 } q4_engine_ctx_t;
+
+#if defined(__cplusplus)
+static_assert(offsetof(q4_cmd_t, grammar_mask_vaddr) == 248u,
+              "q4_cmd_t.grammar_mask_vaddr must be at byte offset 248");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(offsetof(q4_cmd_t, grammar_mask_vaddr) == 248u,
+               "q4_cmd_t.grammar_mask_vaddr must be at byte offset 248");
+#endif
+
+/* EG-A5: Packed uint64_t valid-token bitmask helpers (0 overhead when mask == NULL). */
+static inline int q4_gmask_allow(const uint64_t *mask, uint32_t vid) {
+    return ((mask[vid >> 6] >> (vid & 63u)) & 1ULL) != 0ULL;
+}
+static inline int q4_gmask_row_allow(const uint64_t *mask, uint8_t pos0_only,
+                                     uint32_t row, uint32_t vid) {
+    if (!mask || (pos0_only && row != 0u)) return 1;
+    return q4_gmask_allow(mask, vid);
+}
+
+/* EG-A4 (tvm-tirx#34): Explicit Hexagon syncht before/after HMX VTCM dispatch
+ * so all prior HVX/scalar VTCM stores retire before HMX mxmem reads and HMX
+ * mxmem=cvt outputs retire before HVX consumers read them. */
+static inline void q4_hmx_syncht(void) {
+#ifdef __hexagon__
+    __asm__ volatile("syncht" ::: "memory");
+#endif
+}
 
 /* Session & worker helpers (q4_dsp_main.c on DSP, shim in q4_engine.c on host) */
 typedef void (*q4_hmx_job_fn_t)(void *arg);
@@ -1072,6 +1166,10 @@ int  q4_engine_reset_state(q4_engine_ctx_t *ctx);
 int  q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
                           void *aux_ptr, size_t aux_cap, uint32_t *out_written);
 int  q4_engine_q4pc_slot_op(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+/* Wave 4E (W4E-3): Phase 3 Parallel Multi-Agent Core (opcodes 40, 41, 42 against q4_agent_pool.h). */
+int  q4_engine_agent_slot_bind(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_agent_microbatch(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
+int  q4_engine_agent_resume_layer(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_two_pass_pass_a(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_engine_two_pass_pass_b(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
@@ -1092,9 +1190,18 @@ int  q4_tree_validate_win_path(const q4_engine_ctx_t *ctx, uint32_t n_keep,
 /* Arm 22a / v2.0 draft vocab-band: W1 uses [0, 131072) U [248044, V); SPLIT_W6_hi2 draft
  * starts at [0, 32768) U [248044, V) (-124 MiB, lossless since target verifies full 248K) and
  * auto-expands to 131K then full vocab whenever higher-band tokens appear. */
-#define Q4_DF2_VBAND_32K_END  32768u
-#define Q4_DF2_VBAND_LO_END   131072u
-#define Q4_DF2_VBAND_HI_START 248044u
+#define Q4_DF2_VBAND_32K_END     32768u
+#define Q4_DF2_VBAND_LO_END      131072u
+#define Q4_DF2_VBAND_HI_START    248044u
+#define Q4_FRSPEC_MAX_PROMPT     5536u   /* Primary V_eff=65536: 60000 static + <=5536 V_prompt */
+#define Q4_FRSPEC_DEFAULT_STATIC 60000u  /* TILE32-aligned (1875 * 32) stratified static prefix */
+#define Q4_FRSPEC_BITSET_WORDS   8192u   /* Covers token IDs [0 .. 262143] */
+
+void q4_engine_frspec_reset_prompt(q4_engine_ctx_t *ctx);
+void q4_engine_frspec_observe_tokens(q4_engine_ctx_t *ctx, const uint32_t *toks, uint32_t n);
+int  q4_engine_set_df2_frspec(q4_engine_ctx_t *ctx, int enabled,
+                              uint32_t static_prefix_end, uint32_t tail_hi_start,
+                              const uint32_t *extra_prompt_ids, uint32_t n_extra);
 
 static inline int q4_tok_in_df2_mid_band(uint32_t tok) {
     return (tok >= Q4_DF2_VBAND_LO_END && tok < Q4_DF2_VBAND_HI_START);
@@ -1102,12 +1209,18 @@ static inline int q4_tok_in_df2_mid_band(uint32_t tok) {
 static inline int q4_tok_in_df2_hi32k_band(uint32_t tok) {
     return (tok >= Q4_DF2_VBAND_32K_END && tok < Q4_DF2_VBAND_HI_START);
 }
+static inline int q4_df2_should_observe(const q4_engine_ctx_t *ctx) {
+    return (!ctx->df2_mid_vocab_seen || (ctx->df2_frspec.enabled && !ctx->df2_frspec.overflow));
+}
 static inline void q4_df2_observe_tok(q4_engine_ctx_t *ctx, uint32_t tok) {
     if (q4_tok_in_df2_mid_band(tok)) {
         ctx->df2_mid_vocab_seen = 1u;
         ctx->df2_hi32k_seen     = 1u;
     } else if (q4_tok_in_df2_hi32k_band(tok)) {
         ctx->df2_hi32k_seen     = 1u;
+    }
+    if (ctx->df2_frspec.enabled && !ctx->df2_frspec.overflow) {
+        q4_engine_frspec_observe_tokens(ctx, &tok, 1u);
     }
 }
 
@@ -1451,6 +1564,12 @@ void q4_linear_pair_shared_x(q4_engine_ctx_t *ctx,
                              const q4_tensor_view_t *W0, uint32_t rows0, float *Y0, uint32_t ys0,
                              const q4_tensor_view_t *W1, uint32_t rows1, float *Y1, uint32_t ys1,
                              const float *X, uint32_t batch_k, uint32_t flags);
+/* Wave 2B-2 (MUL_MAT_NX_GLU): N-way shared-activation HMX/HVX prefill packing (q+k+v, gate+up)! */
+void q4_linear_multi_shared_x(q4_engine_ctx_t *ctx, uint32_t n_dst,
+                              const q4_tensor_view_t *const *W_arr,
+                              const uint32_t *rows_arr,
+                              float *const *Y_arr, const uint32_t *ys_arr,
+                              const float *X, uint32_t batch_k, uint32_t flags);
 /* Phase-2 (#895 / #867): DSP Two-Pass K_super=2048 capability bit & max s_tok */
 #ifndef Q4_DSP_CAP_TWO_PASS_K2048
 #define Q4_DSP_CAP_TWO_PASS_K2048   (1u << 11)
@@ -1541,7 +1660,57 @@ int  q4_lm_head_shortlist_batch_f32_ex(q4_engine_ctx_t *ctx, const q4_tensor_vie
                                        float *logits_out, uint32_t *top16_ids_out,
                                        float *top16_vals_out, uint32_t *argmax_out,
                                        uint32_t band_lo_end, uint32_t band_hi_start);
-/* Wave-9 Pillar 3 / M1 + Wave 3A (P3): Zero-DDR-logits fused streaming W6_G64 / SPLIT_W6_hi2 top-k & argmax. */
+int  q4_lm_head_shortlist_batch_f32_frspec(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_full,
+                                           const q4_tensor_view_t *W_1bit,
+                                           const q4_tensor_view_t *W_rnorm,
+                                           const float *x_rows, uint32_t n_rows,
+                                           uint32_t step_flags, uint32_t top_m,
+                                           float *logits_out, uint32_t *top16_ids_out,
+                                           float *top16_vals_out, uint32_t *argmax_out,
+                                           uint32_t band_lo_end, uint32_t band_hi_start,
+                                           const uint32_t *scatter_ids, uint32_t n_scatter);
+/* Wave v2.2 (#1533): 2-bit Gaussian Lloyd-Max FWHT-128 V6_vlutvvb LM-head shortlist (M=1..8). */
+int  q4_lm_head_shortlist_w2_batch_f32_v(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_full,
+                                         const q4_tensor_view_t *W_2bit,
+                                         const float *x_rows, uint32_t n_rows,
+                                         uint32_t step_flags, uint32_t top_m,
+                                         float *logits_out, uint32_t *top16_ids_out,
+                                         float *top16_vals_out, uint32_t *argmax_out,
+                                         float *argmax_val_out,
+                                         uint32_t band_lo_end, uint32_t band_hi_start,
+                                         const uint32_t *scatter_ids, uint32_t n_scatter);
+int  q4_lm_head_shortlist_w2_batch_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_full,
+                                       const q4_tensor_view_t *W_2bit,
+                                       const float *x_rows, uint32_t n_rows,
+                                       uint32_t step_flags, uint32_t top_m,
+                                       float *logits_out, uint32_t *top16_ids_out,
+                                       float *top16_vals_out, uint32_t *argmax_out,
+                                       uint32_t band_lo_end, uint32_t band_hi_start,
+                                       const uint32_t *scatter_ids, uint32_t n_scatter);
+int  q4_lm_head_shortlist_w2_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_full,
+                                 const q4_tensor_view_t *W_2bit,
+                                 const float *x_row, uint32_t step_flags,
+                                 uint32_t top_m, float *logits_out,
+                                 uint32_t *top16_ids, float *top16_vals,
+                                 uint32_t *argmax_out);
+/* EG-B5 DFly2: Stage-B 1x batched C2A W2 top-M shortlist IDs only (M<=128) + Stage-C exact row rerank. */
+int  q4_lm_head_w2_shortlist_ids_only(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_2bit,
+                                      const float *x_rows, uint32_t n_rows,
+                                      uint32_t step_flags, uint32_t top_m,
+                                      uint32_t *cand_ids_out, float *cand_scores_out,
+                                      uint32_t *cand_cnt_out);
+int  q4_lm_head_rerank_rows_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_full,
+                                const float *x_row, const uint32_t *cand_ids,
+                                uint32_t n_cands, uint32_t step_flags,
+                                float *scores_out);
+/* Wave-9 Pillar 3 / M1 + Wave 3A (P3) + Wave 4A (W4A-3): Zero-DDR-logits fused streaming W6_G64 / SPLIT_W6_hi2. */
+int  q4_linear_t32_w6_topk_f32_frspec(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
+                                      const float *x_final, uint32_t n_rows, uint32_t step_flags,
+                                      uint32_t *argmax_out, float *argmax_val_out,
+                                      uint32_t *top16_ids_out, float *top16_vals_out,
+                                      uint32_t band_lo_end, uint32_t band_hi_start,
+                                      const uint32_t *scatter_ids, uint32_t n_scatter,
+                                      uint32_t cand_cap_override);
 int  q4_linear_t32_w6_topk_f32_ex2(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                                    const float *x_final, uint32_t n_rows, uint32_t step_flags,
                                    uint32_t *argmax_out, float *argmax_val_out,
@@ -1562,7 +1731,17 @@ int  q4_linear_t32_w6_argmax_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W
                                  uint32_t *argmax_out, float *argmax_val_out);
 
 /* Engine v1.1.0 Upgrade B: Runtime A/B toggle for 2-Group Ping-Pong HMX FP16 GDN (0 ABI change). */
-#define Q4_STEP_FLAG_GDN_HMX_PP (1u << 30)
+#define Q4_STEP_FLAG_GDN_HMX_PP        (1u << 30)
+
+/* Wave v2.2 (#1517): Opt-out of DCVS_v3 turbo sleep-latency vote (latency=2 us) for silicon A/B.
+ * Bit 31 (0x80000000) avoids collision with Q4_STEP_FLAG_* (0..24), PREFETCH_D05 (27),
+ * Q4_SESSION_FLAG_DMA_PACE_{AUTO,AGGR} (28/29), and default-ON Q4_STEP_FLAG_GDN_HMX_PP (30). */
+#define Q4_DSP_SFLAG_NO_DCVS_LATENCY   (1u << 31)
+#define Q4_DSP_DCVS_TURBO_LATENCY_US   2u /* Strictly > 1 us per Hexagon SDK 6.7.0.0 HAP_power.h */
+
+static inline int q4_power_dcvs_want_latency(int turbo_active, uint32_t session_flags) {
+    return (turbo_active && ((session_flags & Q4_DSP_SFLAG_NO_DCVS_LATENCY) == 0u)) ? 1 : 0;
+}
 
 /* Gated DeltaNet (deltanet_hmx.c) */
 int      q4_deltanet_hmx_pp_run(q4_engine_ctx_t *ctx, float *layer_s_f32,
@@ -1665,10 +1844,20 @@ int  q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *
                           float *x_head_out, float *logits_out, q4_prof_t *prof);
 int  q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_spec_mtp_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
-typedef struct {
+typedef struct q4_df2_top2_out_s {
     uint32_t tok2[Q4_DF_MAX_DRAFT];
     float    p2[Q4_DF_MAX_DRAFT];
 } q4_df2_top2_out_t;
+
+/* EG-B3: On-DSP ancestor-closed K<=8 Astra-Tree output (0 B heap) */
+typedef struct {
+    uint32_t n_nodes;        /* 1..8 total nodes including root anchor 0 */
+    uint32_t token_id[8];    /* [0]=anchor_tok, [1..n_nodes-1]=drafted nodes */
+    uint8_t  parent[8];      /* [0]=0xFF, [i]<i for 1..n_nodes-1, 0xFF pad */
+    uint8_t  depth[8];       /* [0]=0, [i]=depth[parent[i]]+1, 0 pad */
+    float    reach_prob[8];  /* Cumulative reach prob from root ([0]=1.0f) */
+    float    edge_prob[8];   /* Conditional edge prob given parent ([0]=1.0f) */
+} q4_df2_astra_tree_t;
 
 int  q4_spec_dflash2_context(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
@@ -1687,6 +1876,56 @@ int  q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
                                   float *fn_out, uint32_t *draft_toks_out,
                                   float *draft_probs_out, q4_df2_top2_out_t *top2_out,
                                   float *unary_logits_out);
+int  q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
+                                   uint32_t anchor_pos, uint32_t anchor_tok,
+                                   uint32_t ndraft, uint32_t step_flags,
+                                   float *fn_out, uint32_t *draft_toks_out,
+                                   float *draft_probs_out, q4_df2_top2_out_t *top2_out,
+                                   q4_df2_astra_tree_t *astra_out,
+                                   float *unary_logits_out);
+/* Wave 1K/150 D4a: Exact backward Bellman DP over [ndraft][16][16] transition table. */
+void q4_df2_bellman_dp_solve(const float *p_trans, uint32_t ndraft, float *v_dp);
+
+/* Wave 2A-3 (EG-B9 + Bitonic Argsort + Zero-Dequant INT8 vrmpy K8 QSA + 4H Lockstep PV) */
+#define Q4_QSA_FP16_TAIL_W     128u
+#define Q4_QSA_FP16_TAIL_MASK  (Q4_QSA_FP16_TAIL_W - 1u)
+void     q4_qsa_fp16_tail_invalidate_all(q4_engine_ctx_t *ctx);
+void     q4_qsa_fp16_tail_invalidate_from(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos_from);
+void     q4_qsa_fp16_tail_invalidate_all_from(q4_engine_ctx_t *ctx, uint32_t pos_from);
+uint32_t q4_qsa_finalize_sel_512_test(float *scores_in, uint32_t *blks_in, uint32_t hsz,
+                                      uint32_t n_bid, uint32_t tail, uint32_t width,
+                                      uint32_t *sel_buf);
+typedef struct {
+    const int8_t *qq_8x256;    /* +0:  [8][256] 128B aligned INT8 quantized Q (g=64) */
+    const float  *qd_sc_32;    /* +4:  [4][8]   128B aligned dq[g][h]*scale (g=0..3, h=0..7) */
+    const int8_t *k_i8;        /* +8:  [256]    INT8 K8 cell (0 FP32 dequant!) */
+    const float  *k_sc_4;      /* +12: [4]      FP32 K group scales sk[0..3] */
+    const float  *v_256;       /* +16: [256]    128B aligned FP32 V cell */
+    float        *ml_buf_256b; /* +20: [0..7]=m, [8..15]=l, [32..47]=ab scratch (128B) */
+    float        *acc_8x256;   /* +24: [8][256] 128B aligned accumulators */
+} q4_qsa_k8_step_arg_t;
+typedef struct {
+    const int8_t *qq_8x256;    /* +0:  [8][256] 128B aligned INT8 quantized Q (g=64) */
+    const float  *qd_sc_32;    /* +4:  [4][8]   128B aligned dq[g][h]*scale */
+    const int8_t *k4_i8[4];    /* +8..+20:  4 ptrs to [256] INT8 K cells */
+    const float  *k4_sc_16;    /* +24: [4][4]   FP32 K group scales k_sc[c][g] */
+    const float  *v4_256;      /* +28: [4][256] 128B aligned FP32 V cells */
+    float        *ml_buf_512b; /* +32: [0..7]=m, [8..15]=l, [32..127]=scratch (128B) */
+    float        *acc_8x256;   /* +36: [8][256] 128B aligned accumulators */
+    uint32_t      cmask_4bit;  /* +40: bits [0..3] = valid cells (0x1..0xF) */
+} q4_qsa_k8_blk4_arg_t;
+void     q4_qsa_k8_vrmpy_step_ref(const q4_qsa_k8_step_arg_t *arg);
+void     q4_qsa_quant_q8_g64_8h(const float *q_8x256, float scale, int8_t *qq_out, float *qd_sc_32);
+/* EG-B5 DFly2: Shared target QSA KV reader + GQA-8:1 (16Q/2KV, D=256) cross-attention into target KV. */
+void     q4_qsa_kv_load_head_pub(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
+                                 uint32_t kh, const float *v_center,
+                                 float *k_out, float *v_out, int use_ref);
+void     q4_qsa_cross_attn_gqa8(q4_engine_ctx_t *ctx, uint32_t slot,
+                                const float *q_heads, uint32_t q_cnt,
+                                const float *v_center,
+                                const uint32_t *sel_ids, uint32_t n_ctx,
+                                const float *k_local, const float *v_local, uint32_t n_local,
+                                float scale, int use_ref, float *out_heads);
 
 /* ---- Hand-scheduled Hexagon v81 VLIW assembly kernel prototypes ---- */
 #ifdef __hexagon__
@@ -1803,6 +2042,10 @@ void     q4_hvx_dot_t32_w6_2048_4rows_v81(const uint8_t *l4_0_128b, const uint8_
                                           int32_t *out_4x_ng_128b);
 void     q4_hvx_dot_t32_w2_2048_4rows_v81(const uint8_t *qr0_128b, const int8_t *xq_128b,
                                           uint32_t n_blocks_2048, int32_t *out_4x_ng);
+/* Wave 4C (W4C-L1): Fused Tile32 W2_G64 (K=2048) dot + scale + reduce (up to 32 rows/call, 0 dots4 L1D)! */
+void     q4_hvx_dot_scale_t32_w2_2048_tile_v81(const uint8_t *tile_18432b, const int8_t *xq_2048,
+                                               const int32_t *xsum_32, const float *xd_32,
+                                               float *out_f32, uint32_t n_quads);
 void     q4_hvx_dot_t32_w2_2048_2rows_k2_v81(const uint8_t *qr0_128b, const int8_t *xq0_128b,
                                              uint32_t xq_stride_b, uint32_t n_blocks_2048,
                                              int32_t *out_base);
@@ -1823,6 +2066,9 @@ void     q4_hvx_dot_t32_w4_2048_2rows_k2_v81(const uint8_t *qr0_128b, uint32_t r
                                              const int8_t *xq0_128b, uint32_t xq_stride_bytes,
                                              uint32_t n_blocks_2048, int32_t *out_base_128b);
 void     q4_hvx_dot_t32_w4_2048_2rows_k4_v81(const uint8_t *qr0_128b, uint32_t row_stride_bytes,
+                                             const int8_t *xq0_128b, uint32_t xq_stride_bytes,
+                                             uint32_t n_blocks_2048, int32_t *out_base_128b);
+void     q4_hvx_dot_t32_w4_2048_2rows_k8_v81(const uint8_t *qr0_128b, uint32_t row_stride_bytes,
                                              const int8_t *xq0_128b, uint32_t xq_stride_bytes,
                                              uint32_t n_blocks_2048, int32_t *out_base_128b);
 void     q4_hvx_dot_t32_w6_2048_2rows_k2_v81(const uint8_t *l4_0_128b, const uint8_t *h2_0_128b,
@@ -1873,6 +2119,20 @@ void     q4_hvx_gemv_t32_w4_k256_32rows_v81(const uint8_t *tile_q0_128b,
                                             const void *const xds_2ptrs[2],
                                             float inv_sh,
                                             float *y_out_32);
+void     q4_hvx_gemv_t32_w4_k256_32rows_k2_v81(const uint8_t *tile_q0_128b,
+                                               const uint16_t *tile_sr0_128b,
+                                               const int8_t *xq_2x256_128b,
+                                               const void *const xds_2ptrs[2],
+                                               float inv_sh,
+                                               float *y_out_0,
+                                               uint32_t out_stride_bytes);
+void     q4_hvx_gemv_t32_w4_k256_32rows_k4_v81(const uint8_t *tile_q0_128b,
+                                               const uint16_t *tile_sr0_128b,
+                                               const int8_t *xq_4x256_128b,
+                                               const void *const xds_2ptrs[2],
+                                               float inv_sh,
+                                               float *y_out_0,
+                                               uint32_t out_stride_bytes);
 void     q4_hvx_gemv_t32_w4_k512_32rows_v81(const uint8_t *tile_q0_128b,
                                             const uint16_t *tile_sr0_128b,
                                             const int8_t *xq_512_128b,
@@ -1997,6 +2257,7 @@ void     q4_hvx_rmsnorm_scale_p1_f32_v81(float *out, const float *x, const float
                                          float inv_rms, uint32_t n_elems);
 void     q4_hvx_vec_add_f32_v81(float *out, const float *a, const float *b, uint32_t n_elems);
 void     q4_hvx_vec_axpy_f32_v81(float *y, const float *x, float alpha, uint32_t n_elems);
+void     q4_hvx_scale_copy_nt_f32_v81(float *dst_128b, const float *src_128b, float scale, uint32_t n_elems);
 void     q4_hvx_vec_scale_f32_v81(float *y, float alpha, uint32_t n_elems);
 void     q4_hvx_vec_scale_axpy_f32_v81(float *acc, const float *v, float alpha, float beta,
                                        uint32_t n_elems);
@@ -2147,6 +2408,9 @@ void     q4_hvx_df_conv2_f32_v81(float *ob, const float *const ptrs[5],
                                  const float *d0, const float *d1);
 void     q4_hvx_layernorm_f32_v81(float *out, const float *x, const float *w,
                                   const float *b, uint32_t d_mult32, float eps);
+void     q4_hvx_layernorm_f32_4row_v81(float *out_4xD, const float *x_4xD,
+                                       const float *w, const float *b,
+                                       uint32_t d_mult32, float eps);
 void     q4_hvx_gelu_tanh_f32_v81(float *x_inout, uint32_t n_mult32);
 void     q4_hvx_vit_qk_8q_32k_hd72_v81(const float *qt_72x8_ddr, const float *kt_72x32_vtcm,
                                        float scale, float *scores_8x32_128b);
@@ -2180,6 +2444,8 @@ void     q4_hvx_scale_dot_g64_k2048_4rows_nb_v81(const int32_t *dots_4xng_128b,
                                                  uint32_t bias_and_nb2k, float *out4);
 void     q4_hvx_hc_mix4_contig32_batch_f32_v81(float *dst_t0, const float *hn_contig_t0,
                                                const float *u_t0, uint32_t n_tok);
+void     q4_hvx_hc_mix4_contig32_batch_f16hn_v81(float *dst_t0, const uint16_t *hn_f16_t0,
+                                                 const float *u_t0, uint32_t n_tok);
 void     q4_hvx_hc_mix4_strided_batch_f32_v81(float *dst_t0, const float *hn_t0,
                                               const float *u_t0, uint32_t n_tok,
                                               uint32_t hn_tok_stride_bytes);
@@ -2312,6 +2578,11 @@ void     q4_hmx_hc_epi_mix4_quad32_f16hn_v81(const uint8_t *out_c0_q, const floa
                                              float *dst_t0, uint32_t cfg);
 void     q4_hvx_f32_to_f16_v81(const float *src_f32, uint16_t *dst_f16, uint32_t n_mult64);
 void     q4_hvx_f16_to_f32_v81(const uint16_t *src_f16, float *dst_f32, uint32_t n_mult64);
+/* Wave 2A-3 HVX assembly prototypes (Bitonic Sort/Argsort + Zero-Dequant INT8 vrmpy K8 QSA) */
+void     q4_hvx_bitonic_sort_u32_asc_v81(uint32_t *keys, uint32_t n_pow2);
+void     q4_hvx_bitonic_argsort_s32_v81(int32_t *keys, int32_t *vals, uint32_t n_pow2);
+void     q4_hvx_qsa_gqa8_k8_vrmpy_step_v81(const q4_qsa_k8_step_arg_t *arg);
+void     q4_hvx_qsa_gqa8_k8_blk4_vrmpy_step_v81(const q4_qsa_k8_blk4_arg_t *arg);
 float    q4_hvx_f32_to_f16_clamp_maxabs_v81(const float *src_f32, uint16_t *dst_f16, uint32_t n_mult64);
 void     q4_hvx_topk_f32_256_v81(const float *logits_256, uint32_t k_sel,
                                  uint16_t *idx_out, float *val_out);
@@ -2343,6 +2614,84 @@ void     q4_hvx_gdn_norm_sigmul_f32_128_v81(float *dst, const float *o128, const
                                             const float *nw_eff128, float eps);
 void     q4_hvx_gdn_norm_sigmul_f16z_128_v81(float *dst, const float *o128, const uint16_t *z128_f16,
                                              const float *nw_eff128, float eps);
+/* Wave 4A (W4A-1): Fused f16shuff mHC write+RMSNorm+maxabs, 64-lane FP16-sigmoid epilogue,
+ * native f16shuff dot4, FWHT64+maxabs, and single-pass U8 quantizer! */
+typedef struct {
+    float       *out_hn;         /* +0:  [d] 128B-aligned FP32 (8 KiB L1D-hot) */
+    uint16_t    *out_f16_shuff;  /* +4:  [d] 128B-aligned VTCM f16shuff archive */
+    float       *rt_c;           /* +8:  [d] 128B-aligned R stream c */
+    const float *bo1;            /* +12: [d] 128B-aligned prev_bo (NULL for pure rmsnorm) */
+    const float *bo2;            /* +16: [d] 128B-aligned prev_bo2 (add2 variant) */
+    const float *wn_c;           /* +20: [d] 128B-aligned wn_eff stream c */
+    uint32_t     d;              /* +24: mult of 64, >= 128 (2048) */
+    float        g_c;            /* +28: prev_hp[t, c] */
+    float        inv_d;          /* +32: 1.0f / d */
+    float        eps;            /* +36: rms_norm_eps */
+} q4_hc_w1_rms_f16_arg_t;
+float    q4_hvx_hc_write1_rmsnorm_f16shuff_v81(const q4_hc_w1_rms_f16_arg_t *arg);
+float    q4_hvx_hc_write1_add2_rmsnorm_f16shuff_v81(const q4_hc_w1_rms_f16_arg_t *arg);
+float    q4_hvx_rmsnorm_f16shuff_v81(const q4_hc_w1_rms_f16_arg_t *arg);
+void     q4_hmx_hc_epi_mix4_quad2048_f16shuff_v81(const q4_hc_epi2048_arg_t *arg);
+void     q4_hvx_dot4_f16_f16shuff_v81(const uint16_t *w4_rows_shuff, const uint16_t *x_shuff,
+                                      uint32_t k_mult64, float *out4);
+float    q4_hvx_fwht64_sign_maxabs_f32_v81(float *dst_128b, const float *src_f32,
+                                           const uint32_t *sign_masks_64_or_null,
+                                           uint32_t n_blocks64);
+void     q4_hvx_fwht64_sign_f16shuff_to_u8_v81(uint8_t *dst_u8_128b,
+                                               const uint16_t *src_f16shuff,
+                                               const uint32_t *sign_masks_64_or_null,
+                                               uint32_t n_blocks64,
+                                               float *sx_out,
+                                               uint16_t *tmp_f16_l1d);
+/* Wave 2B-2 (MobiInfer#220 / Strata#10533): Single-pass fused w_inj 4-row dot + FWHT64 + U8 quant! */
+typedef struct {
+    uint8_t        *dst_u8_128b;    /* +0:  128B aligned output [n_blocks64 * 64] */
+    const uint16_t *src_f16shuff;   /* +4:  128B aligned VTCM f16shuff (read ONCE!) */
+    const uint16_t *w_inj_4rows;    /* +8:  128B aligned [4][n_blocks64 * 64] f16shuff */
+    const uint32_t *sign_masks_64;  /* +12: NULL or 128B aligned [64] */
+    uint32_t        n_blocks64;     /* +16: mult of 8, >= 8 (32 for 2048) */
+    float          *sx_out;         /* +20: output scale = amax / 127.0f */
+    uint16_t       *tmp_f16_l1d;    /* +24: 128B aligned L1D scratch [n_blocks64 * 64] */
+    float          *inj4_acc;       /* +28: [4] float accumulator (inj4_acc += dot4) */
+} q4_hc_fwht_inj4_arg_t;
+void     q4_hvx_fwht64_sign_inj4_f16shuff_to_u8_v81(const q4_hc_fwht_inj4_arg_t *arg);
+void     q4_hmx_quant_act_u8_given_amax_v81(const float *src_f32, uint32_t k_mult128,
+                                            uint8_t *dst_u8, float *sx_out, float amax);
+/* Wave 4A (W4A-2): Single-call per-head GDN Conv1d+SiLU+L2Norm -> paired croton FP16 &
+ * single-call per-head Phase-5 VTCM O_inter+O_intra + RMSNorm + FP16-sigmoid(z_f16)! */
+typedef struct {
+    uint16_t       *dst_f16_pairs; /* +0:  [32][4][64] = 16 KiB paired-row croton FP16 (128B) */
+    const uint16_t *qkv_f16_h;     /* +4:  qkv_c_f16 + hb*128 */
+    const float    *chist_h;       /* +8:  chist + hb*128 (3 rows, stride 32768 B) */
+    const float    *cw_h;          /* +12: cw + hb*128*4 (512 floats) */
+    float          *l1_tmp;        /* +16: 4 KiB 128B-aligned L1D scratch (W[4][4] + ring[4][4]) */
+    uint32_t        qkv_stride_b;  /* +20: qkv_stride_h * 2 bytes */
+    uint32_t        bt;            /* +24: 1..64 */
+    uint32_t        do_l2norm;     /* +28: 1 for Q/K (hb < 32), 0 for V (hb >= 32) */
+    float           eps;           /* +32: l2norm eps */
+} q4_gdn_conv_f16_arg_t;
+typedef struct {
+    float          *o_dst;         /* +0:  o_out + o_t0*o_stride + vh*128 */
+    const uint16_t *o_inter_tiles; /* +4:  h->o_inter_tiles (8 tiles x 2048 B) */
+    const uint16_t *o_intra_tiles; /* +8:  h->o_intra_tiles (8 tiles x 2048 B) */
+    const uint16_t *z_f16;         /* +12: z_aux_f16 + z_t0*z_stride + vh*128 */
+    const float    *nw_eff128;     /* +16: 128B-aligned effective norm weight [128] */
+    uint32_t        o_stride_b;    /* +20: o_stride * 4 bytes */
+    uint32_t        z_stride_b;    /* +24: z_stride * 2 bytes */
+    uint32_t        bt;            /* +28: 1..64 */
+    float           eps;           /* +32: rms_norm_eps */
+} q4_gdn_p5_f16z_arg_t;
+void     q4_hvx_gdn_conv1d4_silu_chunk_f16in_v81(const q4_gdn_conv_f16_arg_t *arg);
+void     q4_hvx_gdn_conv1d4_silu_chunk_f32in_v81(const q4_gdn_conv_f16_arg_t *arg);
+void     q4_hvx_gdn_phase5_norm_sigmul_chunk_f16z_v81(const q4_gdn_p5_f16z_arg_t *arg);
+/* Wave 4C (W4C-G2): 4-row interleaved exact FP32->FP16 lower-triangular 64x64 decay matrix (0 B frame!) */
+void     q4_hvx_gdn_decay_a_64x64_v81(uint16_t *decay_a_128b, const float *gamma_f32_128b);
+/* Wave 2B-1: Dual-halfword lockstep L00+L11 triangular inverse + strictly-FP32 Phase-6 state update! */
+void     q4_hvx_gdn_invert_dual32x32_v81(uint16_t *dst0_tile, uint16_t *dst1_tile,
+                                         uint16_t *neg1_tile, uint16_t *spad_4x1088);
+void     q4_hvx_gdn_phase6_update_s_v81(float *s_state_vtcm, float *dst_f32,
+                                        uint16_t *s_col_tiles_or_null,
+                                        const uint16_t *s_update_tiles, float decay_end);
 
 /* Wave 3C-1B (R3): Zero-ULP exact 256-expert HVX Top-K + k_sel-only expf renormalization
  * (partition function Z cancels identically whenever any logit is finite!). */
@@ -2409,7 +2758,44 @@ int      q4_qsa_bs_s2_host_verify_k256(q4_engine_ctx_t *ctx, uint32_t slot,
                                        const float *v_center, uint32_t pos_start,
                                        uint32_t s_tok, float scale,
                                        float *gated_all_out);
+int      q4_qsa_w4e1_host_verify_sparse(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                        const float *pre_q, const float *pre_aux_1664,
+                                        uint32_t pos_start, uint32_t s_tok,
+                                        float *gated_all_out);
+int      q4_qsa_w2b3_host_verify_union2(q4_engine_ctx_t *ctx, uint32_t slot,
+                                        const float *q_heads_pair, const float *q_full_pair,
+                                        const float *v_center, float scale,
+                                        const uint32_t *sel0, uint32_t n0,
+                                        const uint32_t *sel1, uint32_t n1,
+                                        float *gated_pair_out, uint32_t *out_n_ublk);
 #endif /* __hexagon__ */
+
+static inline const uint32_t *q4_fwht64_fill_sign_mask(uint32_t tflags, uint32_t fwht_seed,
+                                                       uint32_t sm_128b[64]) {
+    if (tflags & Q4_TFLAG_FWHT_RUDIN_SHAPIRO) {
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            sm_128b[i] = (__builtin_popcount(i & (i >> 1)) & 1) ? 0x80000000u : 0u;
+        }
+        return sm_128b;
+    }
+    if ((tflags & Q4_TFLAG_FWHT_SIGNS) && fwht_seed == Q4_FWHT_SEED_CANONICAL) {
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            sm_128b[i] = ((Q4_FWHT_SIGN_LO >> i) & 1ULL) ? 0x80000000u : 0u;
+        }
+        return sm_128b;
+    }
+    if ((tflags & Q4_TFLAG_FWHT_SIGNS) && fwht_seed != 0u) {
+        uint64_t st = (uint64_t)fwht_seed;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            sm_128b[i] = ((z ^ (z >> 31)) & 1ULL) ? 0x80000000u : 0u;
+        }
+        return sm_128b;
+    }
+    return NULL;
+}
 
 /* SM8850 4 MiB VTCM TLB page-safe layout planner for FITQ W8A16 Deep-HMX
  * (shared by dense chunked, dense weight-stationary slab, and MoE FITQ HMX). */

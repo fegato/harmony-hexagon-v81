@@ -35,6 +35,7 @@ void q4_dma_init(q4_dma_ctx_t *d, uint32_t max_descs, int enable_udma) {
     d->max_descs    = ring ? max_descs : 0u;
     d->udma_enabled = (enable_udma && ring != NULL) ? 1 : 0;
     d->backend      = d->udma_enabled ? Q4_DMA_BACKEND_UDMA : Q4_DMA_BACKEND_L2FETCH;
+    q4_dma_pace_init(&d->pace);
 }
 
 void q4_dma_destroy(q4_dma_ctx_t *d) {
@@ -133,7 +134,7 @@ static inline void q4_fill_desc2d_va40_2d_flush(q4_udma_desc2d_v81_t *desc, void
     desc->src_comp   = 0u;
     desc->dst_bypass = 0u; /* dst is VTCM */
     desc->src_bypass = bypass_l2 ? 1u : 0u;
-    desc->order      = 0u;
+    desc->order      = 1u; /* strict write-before-done ordering for per-slot dmpoll */
     desc->done       = 0u;
     desc->src        = (uint32_t)(src_va64 & 0xFFFFFFFFULL);
     desc->dst        = (uint32_t)(uintptr_t)dst_vtcm;
@@ -198,6 +199,7 @@ int q4_dma_copy_async_1d(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
         q4_udma_desc0_t *desc = (q4_udma_desc0_t *)q4_dma_slot_ptr(d, slot);
         q4_fill_desc0_flush(desc, dst_vtcm, src_ddr, bytes, bypass_l2);
         /* Rule #1: caller thread MUST hold qurt_hvx_lock(QURT_HVX_MODE_128B). */
+        q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, bytes));
         q4_dma_release_line(desc);
         Q6_dmstart_A(desc);
         return Q4_OK;
@@ -217,6 +219,7 @@ int q4_dma_link_1d(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
         void *prev = q4_dma_slot_ptr(d, prev_slot);
         q4_udma_desc0_t *next = (q4_udma_desc0_t *)q4_dma_slot_ptr(d, next_slot);
         q4_fill_desc0_flush(next, dst_vtcm, src_ddr, bytes, bypass_l2);
+        q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, bytes));
         q4_dma_release_line(next);
         Q6_dmlink_AA(prev, next);
         return Q4_OK;
@@ -244,6 +247,7 @@ int q4_dma_copy_async_1d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
     }
     q4_udma_desc2d_v81_t *desc = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, slot);
     q4_fill_desc2d_va40_flush(desc, dst_vtcm, src_va64, bytes, bypass_l2);
+    q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, bytes));
     q4_dma_release_line(desc);
     Q6_dmstart_A(desc);
     return Q4_OK;
@@ -268,6 +272,7 @@ int q4_dma_link_1d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
     void *prev = q4_dma_slot_ptr(d, prev_slot);
     q4_udma_desc2d_v81_t *next = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, next_slot);
     q4_fill_desc2d_va40_flush(next, dst_vtcm, src_va64, bytes, bypass_l2);
+    q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, bytes));
     q4_dma_release_line(next);
     Q6_dmlink_AA(prev, next);
     return Q4_OK;
@@ -290,6 +295,7 @@ int q4_dma_store_async_1d_va64(q4_dma_ctx_t *d, uint32_t slot, uint64_t dst_va64
     }
     q4_udma_desc2d_v81_t *desc = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, slot);
     q4_fill_desc2d_store_va40_flush(desc, dst_va64, src_vtcm, bytes, bypass_l2);
+    q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, bytes));
     q4_dma_release_line(desc);
     Q6_dmstart_A(desc);
     return Q4_OK;
@@ -312,6 +318,7 @@ int q4_dma_copy_async_2d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
             q4_udma_desc1_t *desc = (q4_udma_desc1_t *)q4_dma_slot_ptr(d, slot);
             q4_fill_desc1_2d_flush(desc, dst_vtcm, (const void *)(uintptr_t)src_va64,
                                    row_size, nrows, src_stride, dst_stride, bypass_l2);
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
             q4_dma_release_line(desc);
             Q6_dmstart_A(desc);
             return Q4_OK;
@@ -322,6 +329,7 @@ int q4_dma_copy_async_2d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
             q4_udma_desc2d_v81_t *desc = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, slot);
             q4_fill_desc2d_va40_2d_flush(desc, dst_vtcm, src_va64, row_size, nrows,
                                          src_stride, dst_stride, bypass_l2);
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
             q4_dma_release_line(desc);
             Q6_dmstart_A(desc);
             return Q4_OK;
@@ -357,6 +365,7 @@ int q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
             q4_udma_desc1_t *next = (q4_udma_desc1_t *)q4_dma_slot_ptr(d, next_slot);
             q4_fill_desc1_2d_flush(next, dst_vtcm, (const void *)(uintptr_t)src_va64,
                                    row_size, nrows, src_stride, dst_stride, bypass_l2);
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
             q4_dma_release_line(next);
             Q6_dmlink_AA(prev, next);
             return Q4_OK;
@@ -367,6 +376,7 @@ int q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
             q4_udma_desc2d_v81_t *next = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, next_slot);
             q4_fill_desc2d_va40_2d_flush(next, dst_vtcm, src_va64, row_size, nrows,
                                          src_stride, dst_stride, bypass_l2);
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
             q4_dma_release_line(next);
             Q6_dmlink_AA(prev, next);
             return Q4_OK;
@@ -390,10 +400,50 @@ uint32_t q4_dma_poll(const q4_dma_ctx_t *d) {
     return 0u;
 }
 
+/* Wave 1K/150 2A-2: Non-draining per-slot completion wait (MobiInfer#230 concept).
+ * Polls Q6_R_dmpoll() + descriptor bit 31 (dstate/done) on slot's dedicated 64B line
+ * so a linked successor (dmlink) keeps streaming DDR->VTCM without draining to idle! */
+uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot) {
+    if (!d || d->backend != Q4_DMA_BACKEND_UDMA) return 0u;
+    if (slot >= d->max_descs) return q4_dma_wait_all(d);
+    const int pace_time = q4_dma_pace_want_timing(&d->pace);
+    const uint64_t t0   = pace_time ? q4_read_pcycles() : 0ULL;
+    void *desc_line = q4_dma_slot_ptr(d, slot);
+    volatile const uint32_t *w1 = (volatile const uint32_t *)((const uint8_t *)desc_line + 4u);
+    uint32_t st = 0u;
+    for (;;) {
+        st = (uint32_t)Q6_R_dmpoll();
+        const uint32_t engine_st = st & 3u;
+        if (engine_st == 0u || engine_st == 3u) {
+            /* Engine idle (all queued descriptors done) or hardware error */
+            break;
+        }
+        (void)qurt_mem_cache_clean((qurt_addr_t)(uintptr_t)desc_line, (qurt_size_t)64u,
+                                   QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+        if ((*w1 & 0x80000000u) != 0u) {
+            /* Target slot completed (order=1 guarantees data visible before done=1) */
+            break;
+        }
+        __asm__ volatile("pause(#16)" ::: "memory");
+    }
+    __asm__ volatile("syncht" ::: "memory");
+    if (pace_time) {
+        const uint64_t t1 = q4_read_pcycles();
+        (void)q4_dma_pace_on_wait_done(&d->pace, (t1 >= t0) ? (t1 - t0) : 0ULL);
+    }
+    return st;
+}
+
 uint32_t q4_dma_wait_all(q4_dma_ctx_t *d) {
     if (d && d->backend == Q4_DMA_BACKEND_UDMA) {
+        const int pace_time = q4_dma_pace_want_timing(&d->pace);
+        const uint64_t t0   = pace_time ? q4_read_pcycles() : 0ULL;
         uint32_t st = (uint32_t)Q6_R_dmwait();
         (void)qurt_user_dma_dmsyncht();
+        if (pace_time) {
+            const uint64_t t1 = q4_read_pcycles();
+            (void)q4_dma_pace_on_wait_done(&d->pace, (t1 >= t0) ? (t1 - t0) : 0ULL);
+        }
         return st;
     }
     return 0u;

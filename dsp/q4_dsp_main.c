@@ -8,6 +8,7 @@
  *   - Caller thread MUST hold qurt_hvx_lock(QURT_HVX_MODE_128B) before launching uDMA!
  */
 #include "q4_dsp_internal.h"
+#include "q4_smmu_quarantine.h"
 #include "q4_dsp.h"
 
 #include <stdlib.h>
@@ -35,7 +36,8 @@ typedef struct {
     uint8_t  in_use;
     uint8_t  needs_unmap; /* 1 = mapped via HAP_MEM_MAP (DELAYED_EXT=18), 0 = GET_FD_INFO (EXT=17) */
     uint8_t  is_wb;       /* 1 = HAP_MEM_CACHE_WRITEBACK, 0 = HAP_MEM_CACHE_NON_SHARED */
-    uint8_t  pad;
+    uint8_t  quarantined; /* 1 = unconfirmed unmap; NEVER clear or reuse VA/fd until reclaimed! */
+    int32_t  last_unmap_rc;
     uint64_t dsp_va;
     uint64_t len;
 } q4_ext_map_entry_t;
@@ -94,6 +96,7 @@ struct q4_dsp_session {
     uint32_t         hvx_128b_units;
     uint32_t         hmx_units;
     uint32_t         session_flags;
+    uint32_t         dcvs_latency_voted; /* 1 when client holds active DCVS_v3 latency=2 us vote */
     int              initialized;
 
     q4_vtcm_arena_t  vtcm;
@@ -101,10 +104,11 @@ struct q4_dsp_session {
     q4_engine_ctx_t  engine;
 
     /* Multi-fd RPCMEM DMA-BUF region table (mirrored from q4_ipc_ring_t.regions) */
-    q4_mem_region_t    regions[Q4_MAX_MEM_REGIONS];
-    q4_ext_map_entry_t ext_maps[Q4_MAX_MEM_REGIONS];
-    q4_state_desc_t    state;
-    q4_prof_t          cum_prof;
+    q4_mem_region_t      regions[Q4_MAX_MEM_REGIONS];
+    q4_ext_map_entry_t   ext_maps[Q4_MAX_MEM_REGIONS];
+    q4_smmu_quarantine_t smmu_q; /* Unconfirmed-unmap SMMU SSR quarantine guard */
+    q4_state_desc_t      state;
+    q4_prof_t            cum_prof;
 
     /* Persistent QuRT HVX 128B worker pool (64B cacheline-separated to prevent false sharing!) */
     uint32_t         n_workers;
@@ -126,9 +130,12 @@ struct q4_dsp_session {
     _Atomic uint32_t ring_stop;
 };
 
-/* Tandem power-mode switching (#72 / #84):
- *   turbo_active = 1: DCVS_v3(MAX) + CENG_bus(MAX) + HVX(TRUE) + HMX_v2(EXP_MAX) -> 2,112 / 1,785 MHz.
- *   turbo_active = 0: DCVS_v3(SVS2, dcvs_enable=TRUE, sleep_disable=FALSE) + CENG_bus(SVS2)
+/* Tandem power-mode switching (#72 / #84 / #1517):
+ *   turbo_active = 1: DCVS_v3(MAX, LPM_LEVEL1, latency=2 us unless NO_DCVS_LATENCY)
+ *                     + CENG_bus(MAX, HAP_CLK_PERF_HIGH) + HVX(TRUE)
+ *                     + HMX_v2(EXP_MAX, HAP_CLK_PERF_HIGH) -> 2,112 / 1,785 MHz.
+ *   turbo_active = 0: DCVS_v3(SVS2, dcvs_enable=TRUE, LPM_ENABLE_ALL, set_latency=FALSE +
+ *                     reset any prior latency vote to 65535 us) + CENG_bus(SVS2)
  *                     + HMX_v2(pick_default=TRUE, min=MIN) -> standby ~0.22 W (down from ~0.76 W).
  *   NEVER call HAP_power_set_mips_bw without MIPS (drops core 2,112 -> 1,824 MHz per #25!). */
 static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
@@ -141,6 +148,7 @@ static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
         (void)HAP_power_set(s->pwr_ctx, &req);
     }
 #endif
+    const int want_latency = q4_power_dcvs_want_latency(turbo_active, s->session_flags);
     memset(&req, 0, sizeof(req));
     req.type = HAP_power_set_DCVS_v3;
     req.dcvs_v3.set_dcvs_enable = TRUE;
@@ -158,13 +166,27 @@ static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
     req.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_MAX;
     req.dcvs_v3.core_params.target_corner= corner;
     req.dcvs_v3.set_sleep_disable        = TRUE;
-    req.dcvs_v3.sleep_disable            = turbo_active ? TRUE : FALSE;
+    req.dcvs_v3.sleep_disable            = turbo_active ? HAP_DCVS_LPM_LEVEL1
+                                                        : HAP_DCVS_LPM_ENABLE_ALL;
+    if (want_latency) {
+        req.dcvs_v3.set_latency          = TRUE;
+        req.dcvs_v3.latency              = Q4_DSP_DCVS_TURBO_LATENCY_US;
+        s->dcvs_latency_voted            = 1u;
+    } else {
+        req.dcvs_v3.set_latency          = FALSE;
+    }
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     (void)HAP_set_dcvs_v3_protected_bus_corners(&req, turbo_active ? 1u : 0u);
     (void)HAP_set_ddr_perf_mode(&req, turbo_active ? 1u : 0u);
 #endif
     int32_t rc = (int32_t)HAP_power_set(s->pwr_ctx, &req);
     s->dcvs_corner = (uint32_t)corner;
+    if (!want_latency && s->dcvs_latency_voted) {
+        /* Release prior latency=2 us client vote cleanly back to default (65535 us per HAP_power.h)
+         * so idle standby drops to ~0.22 W and NO_DCVS_LATENCY A/B runs without sticky latency. */
+        (void)HAP_power_set_sleep_latency(s->pwr_ctx, 65535u);
+        s->dcvs_latency_voted = 0u;
+    }
 
     if (turbo_active) {
         /* Vote max CENG bus corner (also lifts CPU 6T NEON 54->73 GB/s per #62!). */
@@ -173,6 +195,7 @@ static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
         req.ceng_bus.min_corner    = HAP_DCVS_VCORNER_MAX;
         req.ceng_bus.max_corner    = HAP_DCVS_VCORNER_MAX;
         req.ceng_bus.target_corner = HAP_DCVS_VCORNER_MAX;
+        req.ceng_bus.perf_mode     = HAP_CLK_PERF_HIGH;
         (void)HAP_power_set(s->pwr_ctx, &req);
 
         memset(&req, 0, sizeof(req));
@@ -180,7 +203,7 @@ static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
         req.hvx.power_up = TRUE;
         (void)HAP_power_set(s->pwr_ctx, &req);
 
-        /* HMX_v2 with EXP_MAX locks HMX to 1,785 MHz on SM8850 (fallback to legacy HMX). */
+        /* HMX_v2 with EXP_MAX + HAP_CLK_PERF_HIGH locks HMX to 1,785 MHz on SM8850 (fallback to legacy HMX). */
         memset(&req, 0, sizeof(req));
         req.type = HAP_power_set_HMX_v2;
         req.hmx_v2.set_power     = TRUE;
@@ -190,6 +213,7 @@ static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
         req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
         req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
         req.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        req.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
         if (HAP_power_set(s->pwr_ctx, &req) != 0) {
             memset(&req, 0, sizeof(req));
             req.type = HAP_power_set_HMX;
@@ -324,7 +348,9 @@ static void q4_session_hmx_thread_entry(void *arg) {
                 atomic_store_explicit(&q->holding_hmx, 1u, memory_order_release);
             }
             if (slot.fn) {
+                q4_hmx_syncht();
                 slot.fn(slot.arg);
+                q4_hmx_syncht();
             }
             tail++;
             atomic_store_explicit(&q->tail, tail, memory_order_release);
@@ -425,7 +451,9 @@ int q4_session_hmx_available(const q4_dsp_session_t *s) {
 int q4_session_hmx_submit(q4_dsp_session_t *s, q4_hmx_job_fn_t fn, void *arg) {
     if (!s || !fn || !s->hmx_available) return Q4_ERR_HMX_LOCK;
     if (s->hmx_lock_depth > 0) {
+        q4_hmx_syncht();
         fn(arg);
+        q4_hmx_syncht();
         return Q4_OK;
     }
     int rc = q4_hmx_queue_ensure_started(s);
@@ -438,6 +466,7 @@ int q4_session_hmx_submit(q4_dsp_session_t *s, q4_hmx_job_fn_t fn, void *arg) {
     }
     q->slots[h & Q4_HMX_QUEUE_MASK].fn  = fn;
     q->slots[h & Q4_HMX_QUEUE_MASK].arg = arg;
+    q4_hmx_syncht();
     atomic_fetch_add_explicit(&q->inflight, 1u, memory_order_release);
     atomic_store_explicit(&q->head, h + 1u, memory_order_seq_cst);
     __asm__ volatile("barrier" ::: "memory");
@@ -919,28 +948,47 @@ static void q4_accum_prof(q4_prof_t *dst, const q4_prof_t *src) {
     }
 }
 
+static int q4_smmu_reclaim_cb(void *user, int32_t fd, uint64_t dsp_va,
+                              uint64_t len, uint8_t is_ext40) {
+    (void)user;
+    if (is_ext40) {
+        if (!HAP_mem_request || dsp_va == 0ULL || len == 0ULL) return -99;
+        HAP_mem_req_payload_t p;
+        memset(&p, 0, sizeof(p));
+        p.request_id    = HAP_MEM_UNMAP;
+        p.munmap.dsp_va = dsp_va;
+        p.munmap.len    = len;
+        return HAP_mem_request(&p);
+    }
+    if (!HAP_mmap_put || fd < 0) return -98;
+    return HAP_mmap_put((int)fd);
+}
+
 static void q4_ext_map_record(q4_dsp_session_t *s, int32_t fd, uint64_t va,
                               uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
     if (!s || fd < 0 || va == 0ULL) return;
     int free_idx = -1;
     for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
-        if (s->ext_maps[i].in_use && s->ext_maps[i].fd == fd) {
-            s->ext_maps[i].dsp_va      = va;
-            s->ext_maps[i].len         = len;
-            s->ext_maps[i].needs_unmap = needs_unmap;
-            s->ext_maps[i].is_wb       = is_wb;
+        if (s->ext_maps[i].in_use && !s->ext_maps[i].quarantined && s->ext_maps[i].fd == fd) {
+            s->ext_maps[i].dsp_va        = va;
+            s->ext_maps[i].len           = len;
+            s->ext_maps[i].needs_unmap   = needs_unmap;
+            s->ext_maps[i].is_wb         = is_wb;
+            s->ext_maps[i].last_unmap_rc = 0;
             return;
         }
         if (!s->ext_maps[i].in_use && free_idx < 0) free_idx = (int)i;
     }
     if (free_idx >= 0) {
         q4_ext_map_entry_t *e = &s->ext_maps[free_idx];
-        e->fd          = fd;
-        e->in_use      = 1u;
-        e->needs_unmap = needs_unmap;
-        e->is_wb       = is_wb;
-        e->dsp_va      = va;
-        e->len         = len;
+        e->fd            = fd;
+        e->in_use        = 1u;
+        e->needs_unmap   = needs_unmap;
+        e->is_wb         = is_wb;
+        e->quarantined   = 0u;
+        e->last_unmap_rc = 0;
+        e->dsp_va        = va;
+        e->len           = len;
     }
 }
 
@@ -960,6 +1008,13 @@ static int q4_ext_map_fd_va(q4_dsp_session_t *s, int32_t fd, uint64_t hint_len,
     return (int)Q4_ERR_DMA_FAULT;
 #else
     if (!HAP_mem_request) return -99;
+    if (s && q4_smmu_quarantine_is_fd_blocked(&s->smmu_q, fd)) {
+        (void)q4_smmu_quarantine_try_reclaim(&s->smmu_q, q4_smmu_reclaim_cb, s);
+        if (q4_smmu_quarantine_is_fd_blocked(&s->smmu_q, fd)) {
+            *out_rc = (int32_t)Q4_ERR_DMA_FAULT;
+            return (int)Q4_ERR_DMA_FAULT;
+        }
+    }
 
     HAP_mem_req_payload_t g;
     memset(&g, 0, sizeof(g));
@@ -1001,6 +1056,10 @@ static int q4_ext_map_fd_va(q4_dsp_session_t *s, int32_t fd, uint64_t hint_len,
         p.mmap.flags  = HAP_MEM_FLAGS_EXTENDED_MAP;
         mrc = HAP_mem_request(&p);
         if (mrc == 0 && p.mmap.dsp_va != 0ULL) {
+            if (s && q4_smmu_quarantine_is_va_blocked(&s->smmu_q, p.mmap.dsp_va, map_len)) {
+                *out_rc = (int32_t)Q4_ERR_DMA_FAULT;
+                return (int)Q4_ERR_DMA_FAULT;
+            }
             uint64_t pa = p.mmap.dsp_pa;
             if (pa == 0ULL) {
                 memset(&g, 0, sizeof(g));
@@ -1022,18 +1081,28 @@ static int q4_ext_map_fd_va(q4_dsp_session_t *s, int32_t fd, uint64_t hint_len,
 
 static void q4_ext_unmap_all(q4_dsp_session_t *s) {
     if (!s) return;
+    /* Retry any previously quarantined unmaps first before walking active mappings. */
+    (void)q4_smmu_quarantine_try_reclaim(&s->smmu_q, q4_smmu_reclaim_cb, s);
     for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
         q4_ext_map_entry_t *e = &s->ext_maps[i];
         if (!e->in_use) continue;
+        int urc = 0;
         if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
             HAP_mem_req_payload_t p;
             memset(&p, 0, sizeof(p));
             p.request_id    = HAP_MEM_UNMAP;
             p.munmap.dsp_va = e->dsp_va;
             p.munmap.len    = e->len;
-            (void)HAP_mem_request(&p);
+            urc = HAP_mem_request(&p);
         }
-        memset(e, 0, sizeof(*e));
+        if (urc == 0) {
+            memset(e, 0, sizeof(*e));
+        } else {
+            /* SMMU SSR guard: NEVER clear a slot whose HAP_MEM_UNMAP failed! */
+            e->quarantined   = 1u;
+            e->last_unmap_rc = (int32_t)urc;
+            (void)q4_smmu_quarantine_add(&s->smmu_q, e->fd, e->dsp_va, e->len, (int32_t)urc, 1u);
+        }
     }
 }
 
@@ -1073,6 +1142,27 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
         __atomic_store_n(&s->engine.scalar_fallbacks, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&s->engine.tile32_scalar_fallbacks, 0u, __ATOMIC_RELAXED);
     }
+    /* Decode-only DMA pacing guard (0 overhead when mode==0; hard bypass on prefill/ViT!). */
+    if (__builtin_expect(s->dma.pace.mode != Q4_DMA_PACE_MODE_OFF, 0)) {
+        uint32_t pace_tok = 0u;
+        switch (cmd->opcode) {
+            case Q4_OP_FORWARD_TRUNK:
+            case Q4_OP_LM_HEAD_ONLY:
+            case Q4_OP_MTP_CATCHUP:
+            case Q4_OP_DFLY2_DRAFT:
+                pace_tok = (cmd->batch_k > 0u) ? cmd->batch_k : Q4_DFLY2_BLOCK_SIZE;
+                break;
+            case Q4_OP_DFLASH2_DRAFT:
+            case Q4_OP_SPEC_COMMIT_AND_DRAFT:
+                pace_tok = (cmd->batch_k > 0u) ? cmd->batch_k : 1u;
+                break;
+            default:
+                /* TWO_PASS_PREFILL, TWO_PASS_EPILOGUE, VISION_VIT_ENCODE, etc. => 0 (bypass!) */
+                pace_tok = 0u;
+                break;
+        }
+        q4_dma_pace_set_batch(&s->dma.pace, pace_tok);
+    }
 
     switch (cmd->opcode) {
         case Q4_OP_NOP:
@@ -1087,7 +1177,12 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                               Q4_DSP_CAP_TWO_PASS_GPU_FUSE | Q4_DSP_CAP_PREFETCH_D05 |
                               Q4_DSP_CAP_Q4PC_SLOT | Q4_DSP_CAP_M1_M3_HMX_VERIFY |
                               Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK |
-                              Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK;
+                              Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK |
+                              Q4_DSP_CAP_DF2_GRAMMAR_MASK |
+                              Q4_DSP_CAP_ASTRA_TREE_K8 |
+                              Q4_DSP_CAP_HC_FFN_PREFETCH |
+                              Q4_DSP_CAP_DFLY2 |
+                              (s->vtcm.is_v85_12mb ? Q4_DSP_CAP_V85_12MB_VTCM : 0u);
             break;
         case Q4_OP_INIT: {
             if (ring) {
@@ -1320,7 +1415,15 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                         !(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD)) {
                         const uint32_t out_rows = (cmd->flags & Q4_STEP_FLAG_ALL_LOGITS) ? K : 1u;
                         const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
-                        if (cmd->logits_out_vaddr && V > 0u) {
+                        const q4_tensor_view_t *w2v = &s->engine.global_t[Q4_TID_LM_HEAD_2BIT];
+                        const int w2_greedy_skip_logits = (
+                            (cmd->flags & Q4_STEP_FLAG_GREEDY_ARGMAX) &&
+                            !(cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) &&
+                            !s->engine.dbg.on_tensor && !s->engine.dbg.buf &&
+                            w2v->data != NULL && w2v->qtype == Q4_QT_HVX_W2_LMHEAD &&
+                            w2v->layout_mode == Q4_LAYOUT_HVX_TILE128_W2 &&
+                            w2v->n_rows == V && (V & 127u) == 0u) ? 1 : 0;
+                        if (cmd->logits_out_vaddr && V > 0u && !w2_greedy_skip_logits) {
                             q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
                                             (size_t)out_rows * V * sizeof(float));
                         }
@@ -1415,7 +1518,16 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                         }
                     }
                     const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
-                    if (cmd->logits_out_vaddr && V > 0u) {
+                    const q4_tensor_view_t *w2v = &s->engine.global_t[Q4_TID_LM_HEAD_2BIT];
+                    const int w2_greedy_skip_logits = (
+                        (cmd->flags & Q4_STEP_FLAG_GREEDY_ARGMAX) &&
+                        !(cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) &&
+                        !s->engine.dbg.on_tensor && !s->engine.dbg.buf &&
+                        am_ptr != NULL &&
+                        w2v->data != NULL && w2v->qtype == Q4_QT_HVX_W2_LMHEAD &&
+                        w2v->layout_mode == Q4_LAYOUT_HVX_TILE128_W2 &&
+                        w2v->n_rows == V && (V & 127u) == 0u) ? 1 : 0;
+                    if (cmd->logits_out_vaddr && V > 0u && !w2_greedy_skip_logits) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
                                         (size_t)nr * V * sizeof(float));
                     }
@@ -1497,7 +1609,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                                                  (size_t)sk * Q4_HIDDEN_SIZE * el_b);
                         }
                     }
-                    if ((cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) && cmd->pos_3d_vaddr) {
+                    if (is_qsa_pa && is_mr_pa && cmd->pos_3d_vaddr) {
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->pos_3d_vaddr,
                                              (size_t)sk * 3u * sizeof(int32_t));
                     }
@@ -1741,11 +1853,29 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1],
                                              (size_t)Q4_HIDDEN_SIZE * el);
                     }
+                    if (cmd->grammar_mask_vaddr != 0ULL) {
+                        const uint32_t Vg = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                        if (Vg > 0u) {
+                            q4_dcache_invalidate((const void *)(uintptr_t)cmd->grammar_mask_vaddr,
+                                                 (size_t)Q4_GRAMMAR_MASK_BYTES(Vg));
+                        }
+                    }
+                    if (((cmd->arg[7] & Q4_DF2_ARG7_ASTRA_TREE_K8) != 0ULL) &&
+                        !(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) &&
+                        cmd->aux_vaddr != 0ULL) {
+                        /* Preserve host-written hdr fields & verified_tokens before DSP updates hdr/draft slots */
+                        q4_dcache_invalidate((const uint8_t *)(uintptr_t)cmd->aux_vaddr, 128u);
+                        q4_dcache_invalidate((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
+                    }
                 }
                 st = q4_engine_spec_commit_and_draft(&s->engine, cmd, cpl);
                 if (s->engine.dbg.captured && s->engine.dbg.buf && s->engine.dbg.written > 0u) {
                     q4_dcache_clean(s->engine.dbg.buf, s->engine.dbg.written);
                     s->engine.dbg.buf = NULL;
+                }
+                if (st == Q4_OK && (cpl->flags & Q4_CPL_FLAG_ASTRA_TREE) && cmd->aux_vaddr != 0ULL) {
+                    q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr, 256u);
+                    q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
                 }
                 if (st == Q4_OK && cpl->n_out > 0u) {
                     const uint32_t nd = cpl->n_out;
@@ -1870,22 +2000,37 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;
             } else {
+                const int want_astra = (!(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) &&
+                                        ((cmd->arg[7] & Q4_DF2_ARG7_ASTRA_TREE_K8) != 0ULL));
                 const int want_top2 = (!(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) &&
+                                       !want_astra &&
                                        (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
                                        cmd->aux_vaddr != 0ULL);
+                const int single_row = (want_top2 || (want_astra && cmd->arg[1] != 0ULL));
                 if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
                     const size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
-                    const size_t rows_inv = want_top2 ? 1u : (size_t)Q4_DF_BLOCK_SIZE;
+                    const size_t rows_inv = single_row ? 1u : (size_t)Q4_DF_BLOCK_SIZE;
                     q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
                                          rows_inv * Q4_HIDDEN_SIZE * el);
                 }
-                if (want_top2 && cmd->arg[1] != 0ULL) {
+                if (single_row && cmd->arg[1] != 0ULL) {
                     const size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
                     const uint8_t want_mode = (cmd->arg[7] & 1ULL) ? 2u : 1u;
                     if (s->engine.df_mask_embd_valid != want_mode ||
                         s->engine.df_mask_embd_va != cmd->arg[1]) {
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1],
                                              (size_t)Q4_HIDDEN_SIZE * el);
+                    }
+                }
+                if (want_astra && cmd->aux_vaddr != 0ULL) {
+                    q4_dcache_invalidate((const uint8_t *)(uintptr_t)cmd->aux_vaddr, 128u);
+                    q4_dcache_invalidate((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
+                }
+                if (cmd->grammar_mask_vaddr != 0ULL) {
+                    const uint32_t Vg = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                    if (Vg > 0u) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->grammar_mask_vaddr,
+                                             (size_t)Q4_GRAMMAR_MASK_BYTES(Vg));
                     }
                 }
                 st = q4_spec_dflash2_draft(&s->engine, cmd, cpl);
@@ -1897,7 +2042,10 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                     uint32_t nd = cmd->draft_steps ? cmd->draft_steps : Q4_DF_MAX_DRAFT;
                     if (nd > Q4_DF_MAX_DRAFT) nd = Q4_DF_MAX_DRAFT;
                     const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
-                    if ((cpl->flags & Q4_CPL_FLAG_DRAFT_TOP2) && cmd->aux_vaddr != 0ULL) {
+                    if ((cpl->flags & Q4_CPL_FLAG_ASTRA_TREE) && cmd->aux_vaddr != 0ULL) {
+                        q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr, 256u);
+                        q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
+                    } else if ((cpl->flags & Q4_CPL_FLAG_DRAFT_TOP2) && cmd->aux_vaddr != 0ULL) {
                         q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
                     }
                     if (cmd->hidden_out_vaddr) {
@@ -1922,9 +2070,86 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             }
             q4_sync_ring_state(ring, &s->state);
             break;
+        case Q4_OP_DFLY2_LOAD:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const void *q4dy_ptr = cmd->aux_vaddr ? (const void *)(uintptr_t)cmd->aux_vaddr : NULL;
+                const size_t q4dy_sz = (size_t)cmd->arg[0];
+                if (q4dy_ptr && q4dy_sz >= Q4DY_HEADER_BYTES &&
+                    q4dy_sz <= (512ULL * 1024ULL * 1024ULL)) {
+                    q4_dcache_invalidate(q4dy_ptr, q4dy_sz);
+                }
+                st = q4_dfly2_load(&s->engine, q4dy_ptr, q4dy_sz, cmd->arg[1]);
+                if (st == Q4_OK) {
+                    if (s->engine.dfly2.loaded) {
+                        const q4_dfly2_header_t *dh = &s->engine.dfly2.hdr;
+                        cpl->out_val[0] = (uint64_t)dh->variant_id;
+                        cpl->out_val[1] = (uint64_t)dh->n_layers | ((uint64_t)dh->tensor_count << 32);
+                        cpl->out_val[2] = (uint64_t)dh->block_size | ((uint64_t)dh->n_draft_tokens << 32);
+                        cpl->out_val[3] = (uint64_t)dh->flags;
+                    } else {
+                        cpl->out_val[0] = 0ULL;
+                        cpl->out_val[1] = 0ULL;
+                        cpl->out_val[2] = 0ULL;
+                        cpl->out_val[3] = 0ULL;
+                    }
+                }
+            }
+            break;
+        case Q4_OP_DFLY2_DRAFT:
+            if (!s->initialized || !s->engine.ready || !s->engine.dfly2.loaded) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t H = s->engine.dfly2.hdr.hidden_size;
+                const size_t el = (cmd->arg[7] & Q4_DF2_ARG7_EMBD_BF16) ? sizeof(uint16_t) : sizeof(float);
+                if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr, (size_t)H * el);
+                }
+                if (cmd->arg[1] != 0ULL) {
+                    const size_t ph_fl = (s->engine.dfly2.hdr.variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L)
+                                       ? ((size_t)4u * H) : (size_t)H;
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1], ph_fl * sizeof(float));
+                }
+                if (cmd->arg[2] != 0ULL) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[2], (size_t)H * el);
+                }
+                if (cmd->grammar_mask_vaddr != 0ULL) {
+                    const uint32_t Vg = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                    if (Vg > 0u) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->grammar_mask_vaddr,
+                                             (size_t)Q4_GRAMMAR_MASK_BYTES(Vg));
+                    }
+                }
+                st = q4_dfly2_draft_cmd(&s->engine, cmd, cpl);
+                if (st == Q4_OK) {
+                    uint32_t nd = cpl->n_out ? cpl->n_out : Q4_DFLY2_MAX_DRAFT;
+                    if (nd > Q4_DFLY2_MAX_DRAFT) nd = Q4_DFLY2_MAX_DRAFT;
+                    if ((cpl->flags & Q4_CPL_FLAG_DRAFT_TOP2) && cmd->aux_vaddr != 0ULL) {
+                        q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
+                    }
+                    if (cmd->hidden_out_vaddr != 0ULL) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                        (size_t)nd * H * sizeof(float));
+                    }
+                    if (cmd->out_tokens_vaddr != 0ULL) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                        (size_t)nd * sizeof(uint32_t));
+                    }
+                    if (cmd->top16_vals_vaddr != 0ULL) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->top16_vals_vaddr,
+                                        (size_t)nd * sizeof(float));
+                    }
+                }
+            }
+            q4_sync_ring_state(ring, &s->state);
+            break;
         case Q4_OP_SET_POWER_MODE: {
             int turbo = (cmd->power_mode != 0u) ? 1 : 0;
             s->power_rc = q4_set_power(s, turbo);
+            if ((uint32_t)cmd->arg[1] == Q4_DMA_PACE_CTRL_MAGIC) {
+                q4_dma_pace_set_mode(&s->dma.pace, (uint32_t)(cmd->arg[0] & 0x3u));
+            }
             uint32_t clk_now = q4_get_clk_mhz(s);
             if (ring) {
                 ring->dsp_clk_mhz = clk_now;
@@ -1934,6 +2159,8 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             cpl->out_val[0]  = (uint64_t)clk_now;
             cpl->out_val[1]  = (uint64_t)s->dcvs_corner;
             cpl->out_val[2]  = (uint64_t)turbo;
+            cpl->out_val[3]  = ((uint64_t)s->dma.pace.mode << 32) |
+                               (uint64_t)s->dma.pace.ewma_cyc_per_kib;
             break;
         }
         case Q4_OP_GET_TELEMETRY:
@@ -1998,6 +2225,147 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             }
             break;
         }
+        case Q4_OP_AGENT_SLOT_BIND:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                if (cmd->aux_vaddr != 0ULL) {
+                    const size_t inv_b = ((cmd->arg[2] & 1ULL) != 0ULL)
+                                       ? ((size_t)Q4_AGENT_MAX_SLOTS * sizeof(q4_agent_slot_desc_t))
+                                       : sizeof(q4_agent_slot_desc_t);
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr, inv_b);
+                }
+                if (cmd->arg[1] != 0ULL && cmd->arg[1] != 0xFFFFFFFFFFFFFFFFULL) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1], sizeof(q4_preempt_ctrl_t));
+                }
+                st = q4_engine_agent_slot_bind(&s->engine, cmd, cpl);
+                q4_sync_ring_state(ring, &s->state);
+            }
+            break;
+        case Q4_OP_AGENT_MICROBATCH:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                if (cmd->aux_vaddr != 0ULL) {
+                    const q4_microbatch_req_t *mreq =
+                        (const q4_microbatch_req_t *)(uintptr_t)cmd->aux_vaddr;
+                    q4_dcache_invalidate(mreq, sizeof(*mreq));
+                    if (mreq->magic == Q4_AGENT_POOL_MAGIC &&
+                        mreq->batch_b >= 1u && mreq->batch_b <= Q4_AGENT_MAX_MICROBATCH) {
+                        if (mreq->slot_table_va != 0ULL) {
+                            q4_dcache_invalidate((const void *)(uintptr_t)mreq->slot_table_va,
+                                                 (size_t)Q4_AGENT_MAX_SLOTS * sizeof(q4_agent_slot_desc_t));
+                        }
+                        if (mreq->preempt_ctrl_va != 0ULL) {
+                            q4_dcache_invalidate((const void *)(uintptr_t)mreq->preempt_ctrl_va,
+                                                 sizeof(q4_preempt_ctrl_t));
+                        }
+                        for (uint32_t b = 0u; b < mreq->batch_b; b++) {
+                            const q4_microbatch_entry_t *e = &mreq->entries[b];
+                            const uint32_t kb = e->k_tokens;
+                            if (kb == 0u || kb > Q4_AGENT_MAX_PREFILL_KTOT) continue;
+                            if (e->token_ids_va != 0ULL) {
+                                q4_dcache_invalidate((const void *)(uintptr_t)e->token_ids_va,
+                                                     (size_t)kb * sizeof(uint32_t));
+                            }
+                            if (e->embd_in_va != 0ULL) {
+                                const size_t eb = (cmd->arg[7] & 5ULL) ? sizeof(uint16_t) : sizeof(float);
+                                q4_dcache_invalidate((const void *)(uintptr_t)e->embd_in_va,
+                                                     (size_t)kb * Q4_HIDDEN_SIZE * eb);
+                            }
+                            if (e->ple_emb_va != 0ULL) {
+                                const size_t pb = (cmd->arg[7] & 2ULL) ? sizeof(uint16_t) : sizeof(float);
+                                q4_dcache_invalidate((const void *)(uintptr_t)e->ple_emb_va,
+                                                     (size_t)kb * Q4_HIDDEN_SIZE * pb);
+                            }
+                            if (((e->entry_flags & Q4_MB_ENTRY_FLAG_RESUME_MID_LAYER) ||
+                                 mreq->start_layer > 0u) &&
+                                mreq->slot_table_va != 0ULL && e->slot_id < Q4_AGENT_MAX_SLOTS) {
+                                const q4_agent_slot_desc_t *stbl =
+                                    (const q4_agent_slot_desc_t *)(uintptr_t)mreq->slot_table_va;
+                                if (stbl[e->slot_id].r_mid_vaddr != 0ULL) {
+                                    q4_dcache_invalidate((const void *)(uintptr_t)stbl[e->slot_id].r_mid_vaddr,
+                                                         (size_t)kb * 8192u * sizeof(float));
+                                }
+                            }
+                        }
+                    }
+                }
+                st = q4_engine_agent_microbatch(&s->engine, cmd, cpl);
+                q4_sync_ring_state(ring, &s->state);
+            }
+            break;
+        case Q4_OP_AGENT_RESUME_LAYER:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                if (cmd->aux_vaddr != 0ULL) {
+                    const size_t inv_b = ((cmd->arg[2] & 1ULL) != 0ULL)
+                                       ? ((size_t)Q4_AGENT_MAX_SLOTS * sizeof(q4_agent_slot_desc_t))
+                                       : sizeof(q4_agent_slot_desc_t);
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr, inv_b);
+                    uint32_t maybe_magic = 0u;
+                    memcpy(&maybe_magic, (const void *)(uintptr_t)cmd->aux_vaddr, sizeof(maybe_magic));
+                    if (maybe_magic == Q4_AGENT_POOL_MAGIC) {
+                        const q4_microbatch_req_t *mreq =
+                            (const q4_microbatch_req_t *)(uintptr_t)cmd->aux_vaddr;
+                        if (mreq->slot_table_va != 0ULL) {
+                            q4_dcache_invalidate((const void *)(uintptr_t)mreq->slot_table_va,
+                                                 (size_t)Q4_AGENT_MAX_SLOTS * sizeof(q4_agent_slot_desc_t));
+                            const q4_agent_slot_desc_t *stbl =
+                                (const q4_agent_slot_desc_t *)(uintptr_t)mreq->slot_table_va;
+                            for (uint32_t b = 0u; b < mreq->batch_b && b < Q4_AGENT_MAX_MICROBATCH; b++) {
+                                const uint32_t sid = mreq->entries[b].slot_id;
+                                const uint32_t kb  = mreq->entries[b].k_tokens;
+                                if (sid < Q4_AGENT_MAX_SLOTS && kb > 0u &&
+                                    kb <= Q4_AGENT_MAX_PREFILL_KTOT &&
+                                    stbl[sid].r_mid_vaddr != 0ULL) {
+                                    q4_dcache_invalidate((const void *)(uintptr_t)stbl[sid].r_mid_vaddr,
+                                                         (size_t)kb * 8192u * sizeof(float));
+                                }
+                            }
+                        }
+                        if (mreq->preempt_ctrl_va != 0ULL) {
+                            q4_dcache_invalidate((const void *)(uintptr_t)mreq->preempt_ctrl_va,
+                                                 sizeof(q4_preempt_ctrl_t));
+                        }
+                    }
+                }
+                if (cmd->arg[1] != 0ULL && cmd->arg[1] != 0xFFFFFFFFFFFFFFFFULL) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[1], sizeof(q4_preempt_ctrl_t));
+                }
+                st = q4_engine_agent_resume_layer(&s->engine, cmd, cpl);
+                if (st == Q4_OK && cmd->batch_k > 0u && cmd->batch_k <= s->engine.max_batch_k) {
+                    const uint32_t K = cmd->batch_k;
+                    if (cmd->hidden_out_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                        (size_t)K * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                    if ((cmd->flags & Q4_STEP_FLAG_COMPUTE_LOGITS) &&
+                        !(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD)) {
+                        const uint32_t out_rows = (cmd->flags & Q4_STEP_FLAG_ALL_LOGITS) ? K : 1u;
+                        const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                        const q4_tensor_view_t *w2v = &s->engine.global_t[Q4_TID_LM_HEAD_2BIT];
+                        const int w2_greedy_skip_logits = (
+                            (cmd->flags & Q4_STEP_FLAG_GREEDY_ARGMAX) &&
+                            !(cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) &&
+                            !s->engine.dbg.on_tensor && !s->engine.dbg.buf &&
+                            w2v->data != NULL && w2v->qtype == Q4_QT_HVX_W2_LMHEAD &&
+                            w2v->layout_mode == Q4_LAYOUT_HVX_TILE128_W2 &&
+                            w2v->n_rows == V && (V & 127u) == 0u) ? 1 : 0;
+                        if (cmd->logits_out_vaddr && V > 0u && !w2_greedy_skip_logits) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
+                                            (size_t)out_rows * V * sizeof(float));
+                        }
+                        if (cmd->out_tokens_vaddr) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                            (size_t)out_rows * sizeof(uint32_t));
+                        }
+                    }
+                }
+                q4_sync_ring_state(ring, &s->state);
+            }
+            break;
         case Q4_OP_SHUTDOWN:
             atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
             break;
@@ -2047,9 +2415,10 @@ int q4_dsp_open(const char *uri, remote_handle64 *h) {
     s->hvx_128b_units = (hvx_raw >> 8) & 0xFFu;
     s->hmx_units      = 1u;
 
+    q4_smmu_quarantine_init(&s->smmu_q);
     (void)q4_vtcm_acquire(&s->vtcm, 0u, 1024u * 1024u, 1);
-    /* Enable real-silicon 75.36 GB/s hardware uDMA (DDR-resident descriptor ring!). */
-    q4_dma_init(&s->dma, 128u, 1);
+    /* Enable real-silicon 75.36 GB/s hardware uDMA (2x deeper ring on 12 MiB v85!). */
+    q4_dma_init(&s->dma, s->vtcm.is_v85_12mb ? 256u : 128u, 1);
 
     /* SM8850 reports HMX_SUPPORT_DEPTH=0 even though HMX works at 27.41 TFLOPS. */
     if (s->vtcm.res_ctx_id && HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id) == 0) {
@@ -2120,6 +2489,17 @@ int q4_dsp_init_session(
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_EBADPARM;
     s->session_flags = flags;
+    if ((flags & Q4_DSP_SFLAG_NO_DCVS_LATENCY) != 0u && s->dcvs_latency_voted != 0u) {
+        /* Opt-out arrived after q4_dsp_open() voted latency=2 us: release cleanly for A/B! */
+        s->power_rc = q4_set_power(s, 1);
+    }
+    if (flags & Q4_SESSION_FLAG_DMA_PACE_AGGR) {
+        q4_dma_pace_set_mode(&s->dma.pace, Q4_DMA_PACE_MODE_AGGRESSIVE);
+    } else if (flags & Q4_SESSION_FLAG_DMA_PACE_AUTO) {
+        q4_dma_pace_set_mode(&s->dma.pace, Q4_DMA_PACE_MODE_AUTO);
+    } else {
+        q4_dma_pace_set_mode(&s->dma.pace, Q4_DMA_PACE_MODE_OFF);
+    }
 
     if (ring_dsp_va != 0u) {
         if (ring_bytes < sizeof(q4_ipc_ring_t)) return AEE_EBADPARM;
@@ -2150,7 +2530,9 @@ int q4_dsp_init_session(
     }
 
     if (s->ring) {
-#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 85)
+        s->ring->dsp_arch_rev  = 0x85u;
+#elif defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
         s->ring->dsp_arch_rev  = 0x79u;
 #else
         s->ring->dsp_arch_rev  = 0x81u;
@@ -2194,6 +2576,9 @@ int q4_dsp_register_slab(
 ) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s || slab_id >= Q4_MAX_MEM_REGIONS || size_bytes == 0u) return AEE_EBADPARM;
+    if (q4_smmu_quarantine_is_va_blocked(&s->smmu_q, dsp_va, size_bytes)) {
+        return AEE_EBADPARM;
+    }
     s->regions[slab_id].region_id  = slab_id;
     s->regions[slab_id].dsp_vaddr  = dsp_va;
     s->regions[slab_id].size_bytes = size_bytes;
@@ -2219,6 +2604,15 @@ int q4_dsp_map_fd_va(
     if (!map_rc || !dsp_va || !dsp_pa) return AEE_EBADPARM;
     *dsp_va = 0ULL;
     *dsp_pa = 0ULL;
+
+    /* SMMU SSR guard: refuse remapping an fd that failed a prior unmap unless reclaim succeeds. */
+    if (s && q4_smmu_quarantine_is_fd_blocked(&s->smmu_q, fd)) {
+        (void)q4_smmu_quarantine_try_reclaim(&s->smmu_q, q4_smmu_reclaim_cb, s);
+        if (q4_smmu_quarantine_is_fd_blocked(&s->smmu_q, fd)) {
+            *map_rc = (int32)Q4_ERR_DMA_FAULT;
+            return AEE_SUCCESS;
+        }
+    }
 
     /* Check HAP_GET_FD_INFO first (no refcount change!) so 40-bit FASTRPC_MAP_FD_EXTENDED=17
      * mappings are NEVER truncated by 32-bit HAP_mmap_get(void **). (v81+ only!) */
@@ -2260,6 +2654,10 @@ int q4_dsp_map_fd_va(
             }
 #endif
             if (full_va != 0ULL) {
+                if (s && q4_smmu_quarantine_is_va_blocked(&s->smmu_q, full_va, 4096ULL)) {
+                    *map_rc = (int32)Q4_ERR_DMA_FAULT;
+                    return AEE_SUCCESS;
+                }
                 *map_rc = 0;
                 *dsp_va = full_va;
                 *dsp_pa = pa;
@@ -2311,7 +2709,14 @@ int q4_dsp_unmap_fd_va(
                 p.munmap.len    = e->len;
                 rc = HAP_mem_request(&p);
             }
-            memset(e, 0, sizeof(*e));
+            if (rc == 0) {
+                memset(e, 0, sizeof(*e));
+            } else {
+                /* SMMU SSR guard: keep slot occupied & quarantine VA/fd until reclaim succeeds! */
+                e->quarantined   = 1u;
+                e->last_unmap_rc = (int32_t)rc;
+                (void)q4_smmu_quarantine_add(&s->smmu_q, fd, e->dsp_va, e->len, (int32_t)rc, 1u);
+            }
             *unmap_rc = (int32)rc;
             return AEE_SUCCESS;
         }
@@ -2321,7 +2726,11 @@ int q4_dsp_unmap_fd_va(
         *unmap_rc = -98;
         return AEE_EUNSUPPORTED;
     }
-    *unmap_rc = (int32)HAP_mmap_put((int)fd);
+    int rc32 = HAP_mmap_put((int)fd);
+    if (rc32 != 0 && s) {
+        (void)q4_smmu_quarantine_add(&s->smmu_q, fd, 0ULL, 0ULL, (int32_t)rc32, 0u);
+    }
+    *unmap_rc = (int32)rc32;
     return AEE_SUCCESS;
 }
 

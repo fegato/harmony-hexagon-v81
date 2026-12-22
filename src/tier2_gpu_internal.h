@@ -77,6 +77,23 @@ typedef struct q4_tier2_gpu_ops {
                                 const float *csr_w);
     void     (*get_pass_b_prof)(const void *impl, q4_pass_b_gpu_prof_t *out);
     void     (*reset_pass_b_prof)(void *impl);
+    /* #1718 EG-B11: Adreno 840 VK_QCOM_tile_memory_heap On-Chip GMEM QSA FlashAttention (NULL on OpenCL) */
+    bool     (*supports_qsa_tile)(const void *impl, bool *out_tile_heap_active);
+    int      (*run_qsa_attn)(void *impl,
+                             const float *q_f32,
+                             const void *k_raw,
+                             const void *v_raw,
+                             const uint16_t *scales_f16,
+                             const float *v_center,
+                             uint32_t m_tokens,
+                             uint32_t n_kv,
+                             uint32_t pos_start,
+                             uint32_t kv_fmt,
+                             bool causal,
+                             float attn_scale,
+                             float *o_f32,
+                             double *out_gpu_ms,
+                             bool *out_tile_heap_active);
 } q4_tier2_gpu_ops_t;
 
 struct q4_tier2_gpu {

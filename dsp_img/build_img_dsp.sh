@@ -123,6 +123,8 @@ C_SRCS=(
     "${SCRIPT_DIR}/img_gemm.c"
     "${SCRIPT_DIR}/img_attn.c"
     "${SCRIPT_DIR}/img_s3_block.c"
+    "${SCRIPT_DIR}/img_ocr_reader.c"
+    "${SCRIPT_DIR}/img_video_dit.c"
     "${SCRIPT_DIR}/q4_img_dsp_main.c"
 )
 
@@ -266,6 +268,8 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_img_kernels.c" ]]; 
         "${SCRIPT_DIR}/img_gemm.c" \
         "${SCRIPT_DIR}/img_attn.c" \
         "${SCRIPT_DIR}/img_s3_block.c" \
+        "${SCRIPT_DIR}/img_ocr_reader.c" \
+        "${SCRIPT_DIR}/img_video_dit.c" \
         "${SCRIPT_DIR}/asm/hvx_img_ops_v81.S" \
         "${DSP_DIR}/asm/hvx_dequant_iq.S" \
         "${DSP_DIR}/asm/hmx_gemm_v81.S" \

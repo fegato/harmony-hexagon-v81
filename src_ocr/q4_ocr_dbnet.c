@@ -221,16 +221,50 @@ static void unclip_rect_quad(const pt2f_t q_in[4], float unclip_ratio,
     *out_short_side = (nw < nh) ? nw : nh;
 }
 
-int q4_ocr_db_boxes_from_map(const float *prob,
-                             uint32_t map_w,
-                             uint32_t map_h,
-                             uint32_t orig_w,
-                             uint32_t orig_h,
-                             const q4_ocr_db_settings_t *settings,
-                             q4_ocr_box_t **out_boxes,
-                             uint32_t *out_n_boxes) {
-    if (out_boxes)   *out_boxes   = NULL;
-    if (out_n_boxes) *out_n_boxes = 0u;
+typedef struct skew_sample {
+    float deg;
+    float weight;
+} skew_sample_t;
+
+static int cmp_skew_sample(const void *a, const void *b) {
+    const skew_sample_t *sa = (const skew_sample_t *)a;
+    const skew_sample_t *sb = (const skew_sample_t *)b;
+    return (sa->deg < sb->deg) ? -1 : ((sa->deg > sb->deg) ? 1 : 0);
+}
+
+static float weighted_median_skew(skew_sample_t *samps, uint32_t n) {
+    if (n == 0u) return 0.0f;
+    if (n == 1u) return samps[0].deg;
+    qsort(samps, n, sizeof(skew_sample_t), cmp_skew_sample);
+    float tot_w = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) tot_w += samps[i].weight;
+    if (tot_w <= 0.0f) return samps[n / 2u].deg;
+    const float half = 0.5f * tot_w;
+    float acc = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) {
+        acc += samps[i].weight;
+        if (acc >= half) {
+            if (fabsf(acc - half) < 1e-4f && i + 1u < n) {
+                return 0.5f * (samps[i].deg + samps[i + 1u].deg);
+            }
+            return samps[i].deg;
+        }
+    }
+    return samps[n - 1u].deg;
+}
+
+int q4_ocr_db_boxes_from_map_ex(const float *prob,
+                                uint32_t map_w,
+                                uint32_t map_h,
+                                uint32_t orig_w,
+                                uint32_t orig_h,
+                                const q4_ocr_db_settings_t *settings,
+                                q4_ocr_box_t **out_boxes,
+                                uint32_t *out_n_boxes,
+                                float *out_skew_deg) {
+    if (out_boxes)    *out_boxes    = NULL;
+    if (out_n_boxes)  *out_n_boxes  = 0u;
+    if (out_skew_deg) *out_skew_deg = 0.0f;
     if (!prob || map_w == 0u || map_h == 0u || orig_w == 0u || orig_h == 0u ||
         !out_boxes || !out_n_boxes) {
         return Q4_OCR_ERR_ARG;
@@ -251,8 +285,13 @@ int q4_ocr_db_boxes_from_map(const float *prob,
     }
 
     uint32_t cap = 64u, nb = 0u, cand = 0u;
-    q4_ocr_box_t *boxes = (q4_ocr_box_t *)malloc((size_t)cap * sizeof(q4_ocr_box_t));
-    if (!boxes) { free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
+    q4_ocr_box_t  *boxes = (q4_ocr_box_t *)malloc((size_t)cap * sizeof(q4_ocr_box_t));
+    skew_sample_t *skews = out_skew_deg ? (skew_sample_t *)malloc((size_t)cap * sizeof(skew_sample_t)) : NULL;
+    uint32_t       n_skews = 0u;
+    if (!boxes || (out_skew_deg && !skews)) {
+        free(boxes); free(skews); free(vis); free(q); free(pts); free(hul);
+        return Q4_OCR_ERR_OOM;
+    }
 
     const float sx = (float)orig_w / (float)map_w;
     const float sy = (float)orig_h / (float)map_h;
@@ -329,14 +368,248 @@ int q4_ocr_db_boxes_from_map(const float *prob,
         if (nb == cap) {
             cap *= 2u;
             q4_ocr_box_t *nbuf = (q4_ocr_box_t *)realloc(boxes, (size_t)cap * sizeof(q4_ocr_box_t));
-            if (!nbuf) { free(boxes); free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
+            if (!nbuf) { free(boxes); free(skews); free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
             boxes = nbuf;
+            if (skews) {
+                skew_sample_t *sbuf = (skew_sample_t *)realloc(skews, (size_t)cap * sizeof(skew_sample_t));
+                if (!sbuf) { free(boxes); free(skews); free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
+                skews = sbuf;
+            }
         }
         boxes[nb++] = (q4_ocr_box_t){ bx0, by0, bx1, by1 };
+
+        /* Record oriented quad slope in original image pixels for deskew (waraqa#35) */
+        if (skews) {
+            pt2f_t qp[4];
+            for (int k = 0; k < 4; k++) {
+                qp[k].x = quad[k].x * sx;
+                qp[k].y = quad[k].y * sy;
+            }
+            const float ax = 0.5f * ((qp[1].x - qp[0].x) + (qp[2].x - qp[3].x));
+            const float ay = 0.5f * ((qp[1].y - qp[0].y) + (qp[2].y - qp[3].y));
+            const float bx = 0.5f * ((qp[2].x - qp[1].x) + (qp[3].x - qp[0].x));
+            const float by = 0.5f * ((qp[2].y - qp[1].y) + (qp[3].y - qp[0].y));
+            const float la = hypotf(ax, ay);
+            const float lb = hypotf(bx, by);
+            float vx = (la >= lb) ? ax : bx;
+            float vy = (la >= lb) ? ay : by;
+            const float l_long  = (la >= lb) ? la : lb;
+            const float l_short = (la >= lb) ? lb : la;
+            if (vx < 0.0f) { vx = -vx; vy = -vy; }
+            if (l_long >= 2.0f * l_short && l_long >= 16.0f && vx > 1e-4f) {
+                const float deg = atan2f(vy, vx) * (180.0f / 3.14159265358979323846f);
+                if (fabsf(deg) <= 15.0f) {
+                    skews[n_skews].deg    = deg;
+                    skews[n_skews].weight = l_long;
+                    n_skews++;
+                }
+            }
+        }
     }
 
+    if (out_skew_deg) {
+        *out_skew_deg = weighted_median_skew(skews, n_skews);
+    }
+    free(skews);
     free(vis); free(q); free(pts); free(hul);
     *out_boxes   = boxes;
     *out_n_boxes = nb;
+    return Q4_OCR_OK;
+}
+
+int q4_ocr_db_boxes_from_map(const float *prob,
+                             uint32_t map_w,
+                             uint32_t map_h,
+                             uint32_t orig_w,
+                             uint32_t orig_h,
+                             const q4_ocr_db_settings_t *settings,
+                             q4_ocr_box_t **out_boxes,
+                             uint32_t *out_n_boxes) {
+    return q4_ocr_db_boxes_from_map_ex(prob, map_w, map_h, orig_w, orig_h,
+                                       settings, out_boxes, out_n_boxes, NULL);
+}
+
+static int cmp_f32_db(const void *a, const void *b) {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa < fb) ? -1 : ((fa > fb) ? 1 : 0);
+}
+
+static float box_overlap_frac_weak(q4_ocr_box_t weak, q4_ocr_box_t strong) {
+    const float wa = fmaxf(0.0f, weak.x1 - weak.x0) * fmaxf(0.0f, weak.y1 - weak.y0);
+    if (wa <= 1e-6f) return 0.0f;
+    const float ix0 = (weak.x0 > strong.x0) ? weak.x0 : strong.x0;
+    const float iy0 = (weak.y0 > strong.y0) ? weak.y0 : strong.y0;
+    const float ix1 = (weak.x1 < strong.x1) ? weak.x1 : strong.x1;
+    const float iy1 = (weak.y1 < strong.y1) ? weak.y1 : strong.y1;
+    if (ix1 <= ix0 || iy1 <= iy0) return 0.0f;
+    return ((ix1 - ix0) * (iy1 - iy0)) / wa;
+}
+
+int q4_ocr_db_recover_weak_lines(const float *prob,
+                                 uint32_t map_w,
+                                 uint32_t map_h,
+                                 uint32_t orig_w,
+                                 uint32_t orig_h,
+                                 const q4_ocr_db_settings_t *settings,
+                                 const q4_ocr_box_t *strong_boxes,
+                                 uint32_t n_strong,
+                                 q4_ocr_box_t **out_recovered,
+                                 uint32_t *out_n_recovered) {
+    if (out_recovered)   *out_recovered   = NULL;
+    if (out_n_recovered) *out_n_recovered = 0u;
+    if (!prob || map_w == 0u || map_h == 0u || orig_w == 0u || orig_h == 0u ||
+        !out_recovered || !out_n_recovered) {
+        return Q4_OCR_ERR_ARG;
+    }
+
+    q4_ocr_db_settings_t def;
+    q4_ocr_db_settings_default(&def);
+    const q4_ocr_db_settings_t *s = settings ? settings : &def;
+
+    const float weak_box_thr = fmaxf(0.35f, s->box_threshold - 0.22f);
+    const float weak_peak_thr = fmaxf(0.45f, s->threshold + 0.15f);
+    if (weak_box_thr >= s->box_threshold) return Q4_OCR_OK;
+
+    float med_h = 0.0f;
+    if (strong_boxes && n_strong > 0u) {
+        float *hs = (float *)malloc((size_t)n_strong * sizeof(float));
+        if (!hs) return Q4_OCR_ERR_OOM;
+        for (uint32_t i = 0u; i < n_strong; i++) {
+            const float bh = strong_boxes[i].y1 - strong_boxes[i].y0;
+            hs[i] = (bh > 1.0f) ? bh : 1.0f;
+        }
+        qsort(hs, n_strong, sizeof(float), cmp_f32_db);
+        med_h = (n_strong & 1u) ? hs[n_strong / 2u]
+                                : (0.5f * (hs[n_strong / 2u - 1u] + hs[n_strong / 2u]));
+        free(hs);
+    }
+
+    const size_t n = (size_t)map_w * map_h;
+    uint8_t  *vis = (uint8_t *)calloc(n, 1u);
+    uint32_t *q   = (uint32_t *)malloc(n * sizeof(uint32_t));
+    pt2f_t   *pts = (pt2f_t *)malloc(n * sizeof(pt2f_t));
+    pt2f_t   *hul = (pt2f_t *)malloc((n + 2u) * sizeof(pt2f_t));
+    if (!vis || !q || !pts || !hul) {
+        free(vis); free(q); free(pts); free(hul);
+        return Q4_OCR_ERR_OOM;
+    }
+
+    uint32_t cap = 16u, nb = 0u, cand = 0u;
+    q4_ocr_box_t *boxes = (q4_ocr_box_t *)malloc((size_t)cap * sizeof(q4_ocr_box_t));
+    if (!boxes) {
+        free(vis); free(q); free(pts); free(hul);
+        return Q4_OCR_ERR_OOM;
+    }
+
+    const float sx = (float)orig_w / (float)map_w;
+    const float sy = (float)orig_h / (float)map_h;
+    static const int dx[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
+    static const int dy[8] = { -1,-1,-1,  0, 0,  1, 1, 1 };
+
+    for (size_t i = 0u; i < n && cand < s->max_candidates; i++) {
+        if (vis[i] || prob[i] <= s->threshold) continue;
+        cand++;
+
+        size_t head = 0u, tail = 0u;
+        uint32_t n_bpts = 0u;
+        float peak = prob[i];
+        q[tail++] = (uint32_t)i;
+        vis[i]    = 1u;
+
+        while (head < tail) {
+            const uint32_t cur = q[head++];
+            if (prob[cur] > peak) peak = prob[cur];
+            const uint32_t cy = cur / map_w;
+            const uint32_t cx = cur % map_w;
+            bool is_edge = (cx == 0u || cy == 0u || cx + 1u == map_w || cy + 1u == map_h);
+            for (int d = 0; d < 8; d++) {
+                const int nx = (int)cx + dx[d];
+                const int ny = (int)cy + dy[d];
+                if (nx < 0 || ny < 0 || nx >= (int)map_w || ny >= (int)map_h) continue;
+                const size_t ni = (size_t)ny * map_w + (size_t)nx;
+                if (prob[ni] > s->threshold) {
+                    if (!vis[ni]) {
+                        vis[ni] = 1u;
+                        q[tail++] = (uint32_t)ni;
+                    }
+                } else {
+                    is_edge = true;
+                }
+            }
+            if (is_edge) {
+                pts[n_bpts].x = (float)cx;
+                pts[n_bpts].y = (float)cy;
+                n_bpts++;
+            }
+        }
+
+        if (tail < 6u || n_bpts < 3u || peak < weak_peak_thr) continue;
+        const uint32_t nh = convex_hull(pts, n_bpts, hul);
+        pt2f_t quad[4];
+        float rw = 0.0f, rh = 0.0f;
+        min_area_rect_hull(hul, nh, quad, &rw, &rh);
+        const float short_side = (rw < rh) ? rw : rh;
+        if (short_side < s->min_size) continue;
+
+        order_quad_cw(quad);
+        const float score = quad_mean_score(prob, map_w, map_h, quad);
+        if (score >= s->box_threshold || score < weak_box_thr) continue;
+
+        pt2f_t exp_q[4];
+        float exp_short = 0.0f;
+        unclip_rect_quad(quad, s->unclip_ratio, exp_q, &exp_short);
+        if (exp_short < s->min_size + 2.0f) continue;
+
+        float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+        for (int k = 0; k < 4; k++) {
+            float px = rintf(exp_q[k].x * sx);
+            float py = rintf(exp_q[k].y * sy);
+            if (px < 0.0f) px = 0.0f;
+            if (px > (float)orig_w) px = (float)orig_w;
+            if (py < 0.0f) py = 0.0f;
+            if (py > (float)orig_h) py = (float)orig_h;
+            if (px < bx0) bx0 = px;
+            if (px > bx1) bx1 = px;
+            if (py < by0) by0 = py;
+            if (py > by1) by1 = py;
+        }
+        const float bw = bx1 - bx0;
+        const float bh = by1 - by0;
+        if (bw < 6.0f || bh < 6.0f) continue;
+
+        const q4_ocr_box_t wb = { bx0, by0, bx1, by1 };
+        if (med_h > 0.0f) {
+            /* Line-rhythm geometry check against strong page detections */
+            if (bh < 0.35f * med_h || bh > 1.85f * med_h || bw < 0.40f * med_h) continue;
+        } else {
+            /* Faint full-page recovery: require horizontal line-like aspect & clear peak */
+            if (bw < 1.5f * bh || bh < 8.0f || peak < 0.48f) continue;
+        }
+
+        bool overlaps_strong = false;
+        for (uint32_t j = 0u; j < n_strong; j++) {
+            if (box_overlap_frac_weak(wb, strong_boxes[j]) >= 0.25f) {
+                overlaps_strong = true;
+                break;
+            }
+        }
+        if (overlaps_strong) continue;
+
+        if (nb == cap) {
+            cap *= 2u;
+            q4_ocr_box_t *nbuf = (q4_ocr_box_t *)realloc(boxes, (size_t)cap * sizeof(q4_ocr_box_t));
+            if (!nbuf) { free(boxes); free(vis); free(q); free(pts); free(hul); return Q4_OCR_ERR_OOM; }
+            boxes = nbuf;
+        }
+        boxes[nb++] = wb;
+    }
+
+    free(vis); free(q); free(pts); free(hul);
+    if (nb == 0u) {
+        free(boxes);
+        boxes = NULL;
+    }
+    *out_recovered   = boxes;
+    *out_n_recovered = nb;
     return Q4_OCR_OK;
 }

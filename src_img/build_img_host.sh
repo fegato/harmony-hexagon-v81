@@ -43,7 +43,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_img_runtime.c"
 )
 
-COMMON_FLAGS="-std=c11 -Wall -Wextra -Werror -I${SCRIPT_DIR} -I${ROOT_DIR}/include"
+COMMON_FLAGS="-std=c11 -Wall -Wextra -Werror -I${SCRIPT_DIR} -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
 
 case "${MODE}" in
     cpu)
@@ -87,6 +87,12 @@ case "${MODE}" in
             STUB_DEF="-DQ4_IMG_HAVE_DSP_STUB"
             if grep -q "q4_img_dsp_moe_chunk" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
                 STUB_DEF+=" -DQ4_IMG_HAVE_DSP_MOE_CHUNK"
+            fi
+            if grep -q "q4_img_dsp_yield_vtcm" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
+                STUB_DEF+=" -DQ4_IMG_HAVE_DSP_PREEMPT"
+            fi
+            if grep -q "q4_img_dsp_ocr_reader_run" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
+                STUB_DEF+=" -DQ4_IMG_HAVE_DSP_OCR_READER"
             fi
         fi
         # Dynamic dlopen("libcdsprpc.so") so q4-img ALSO has 0 vendor DT_NEEDED!
@@ -134,6 +140,12 @@ case "${MODE}" in
             STUB_DEF="-DQ4_IMG_HAVE_DSP_STUB"
             if grep -q "q4_img_dsp_moe_chunk" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
                 STUB_DEF+=" -DQ4_IMG_HAVE_DSP_MOE_CHUNK"
+            fi
+            if grep -q "q4_img_dsp_yield_vtcm" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
+                STUB_DEF+=" -DQ4_IMG_HAVE_DSP_PREEMPT"
+            fi
+            if grep -q "q4_img_dsp_ocr_reader_run" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
+                STUB_DEF+=" -DQ4_IMG_HAVE_DSP_OCR_READER"
             fi
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_image_jni.map"

@@ -120,6 +120,10 @@ struct q4_img_ming_dit {
     float *t_mlp0_w;       /* [1024, 256] */
     float *t_mlp2_b;       /* [256] */
     float *t_mlp2_w;       /* [256, 1024] */
+    /* Optional Ming-Image-0.2-Design-Layer learnable pad tokens (NULL when absent -> 0 B RAM) */
+    float *cap_pad_token;  /* [3840] or NULL */
+    float *x_pad_token;    /* [3840] or NULL */
+    uint32_t layer_count;  /* g_cnt: 1 (default single image) .. Q4_IMG_MING_MAX_LAYERS (8) */
 
     /* Canonical validated block index tables */
     ming_blk_indices_t ctx_ref[MING_DIT_N_REFINER];
@@ -131,6 +135,11 @@ struct q4_img_ming_dit {
     uint8_t *cap_mask;      /* [n_cap_pad] */
     uint32_t n_cap_valid;
     uint32_t n_cap_pad;
+
+    /* Optional F=2 clean reference latent for Ming-Image-0.2-Design Image Edit */
+    float   *ref_latent_chw; /* [16, ref_h_lat, ref_w_lat] or NULL */
+    uint32_t ref_h_lat;
+    uint32_t ref_w_lat;
 
     /* Strictly 2 dma40 ping-pong slabs (384 MiB ION, 2 ext_maps!) +
      * anonymous mmap/MADV_HUGEPAGE host RAM cache (bypasses 4 GiB FastRPC & 32 ext_maps limits!) */
@@ -501,11 +510,132 @@ static int bind_ming_block(const q4_img_file_t *f, int16_t blk_id, bool has_adal
     return Q4_IMG_OK;
 }
 
+static bool is_dit_1d_or_1xD(const q4_img_tensor_desc_t *td, uint32_t dim) {
+    if (!td || dim == 0u || td->dims[2] != 0u || td->dims[3] != 0u) return false;
+    return (td->dims[0] == dim && td->dims[1] == 0u) ||
+           (td->dims[0] == 1u  && td->dims[1] == dim) ||
+           (td->dims[0] == dim && td->dims[1] == 1u);
+}
+
+static int load_bf16_pad_token_f32(const q4_img_file_t *f, uint32_t idx, uint32_t dim, float **out) {
+    *out = NULL;
+    if (!f || idx >= f->tensor_count) return Q4_IMG_ERR_FORMAT;
+    const q4_img_tensor_desc_t *td = &f->tensors[idx];
+    if (td->qtype != (uint16_t)Q4_QT_BF16 || !is_dit_1d_or_1xD(td, dim) ||
+        td->byte_size != (uint64_t)dim * sizeof(uint16_t)) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+    uint16_t *tmp = (uint16_t *)malloc((size_t)dim * sizeof(uint16_t));
+    float    *dst = (float *)malloc((size_t)dim * sizeof(float));
+    if (!tmp || !dst) { free(tmp); free(dst); return Q4_IMG_ERR_OOM; }
+    int rc = q4_img_file_read_exact(f, td->file_offset, tmp, (size_t)dim * sizeof(uint16_t));
+    if (rc != Q4_IMG_OK) { free(tmp); free(dst); return rc; }
+    for (uint32_t i = 0u; i < dim; i++) dst[i] = q4_img_bf16_to_f32(tmp[i]);
+    free(tmp);
+    *out = dst;
+    return Q4_IMG_OK;
+}
+
+typedef struct ming_dit_global_bind {
+    uint32_t global_count;
+    uint32_t final_adaln_b;
+    uint32_t final_lin_b;
+    uint32_t x_emb_b;
+    uint32_t cap_lin_b;
+    uint32_t cap_pad_token; /* UINT32_MAX if absent */
+    uint32_t t_mlp0_b;
+    uint32_t t_mlp2_b;
+    uint32_t x_pad_token;   /* UINT32_MAX if absent */
+    uint32_t x_emb_w;
+    uint32_t cap_norm_w;
+    uint32_t cap_lin_w;
+    uint32_t t_mlp0_w;
+    uint32_t t_mlp2_w;
+    uint32_t final_adaln_w;
+    uint32_t final_lin_w;
+} ming_dit_global_bind_t;
+
+static int bind_ming_dit_globals(const q4_img_file_t *f, ming_dit_global_bind_t *gb) {
+    memset(gb, 0, sizeof(*gb));
+    gb->cap_pad_token = UINT32_MAX;
+    gb->x_pad_token   = UINT32_MAX;
+    if (!f) return Q4_IMG_ERR_FORMAT;
+
+    uint32_t r0[12];
+    uint32_t n_r0 = 0u;
+    uint32_t rw[12];
+    uint32_t n_rw = 0u;
+    for (uint32_t i = 0u; i < f->tensor_count; i++) {
+        if (f->tensors[i].block_id != -1) continue;
+        gb->global_count++;
+        if (f->tensors[i].role_id == (uint32_t)Q4_IMG_ROLE_UNKNOWN) {
+            if (n_r0 >= 12u) return Q4_IMG_ERR_FORMAT;
+            r0[n_r0++] = i;
+        } else {
+            if (n_rw >= 12u) return Q4_IMG_ERR_FORMAT;
+            rw[n_rw++] = i;
+        }
+    }
+    /* Standard Ming-Image-0.2-Design has 6 role=0 biases + 7 weighted globals = 13.
+     * Ming-Image-0.2-Design-Layer adds optional cap_pad_token & x_pad_token (role=0) -> 14 or 15. */
+    if (n_r0 < 6u || n_r0 > 8u || n_rw != 7u) return Q4_IMG_ERR_FORMAT;
+
+    /* Canonical alphabetical order within role=0 (Q4_IMG_ROLE_UNKNOWN):
+     *   all_final_layer.2-1.adaLN_modulation.1.bias [3840]
+     *   all_final_layer.2-1.linear.bias             [64]
+     *   all_x_embedder.2-1.bias                     [3840]
+     *   cap_embedder.1.bias                         [3840]
+     *   (optional) cap_pad_token                    [1, 3840] or [3840]
+     *   t_embedder.mlp.0.bias                       [1024]
+     *   t_embedder.mlp.2.bias                       [256]
+     *   (optional) x_pad_token                      [1, 3840] or [3840] */
+    gb->final_adaln_b = r0[0];
+    gb->final_lin_b   = r0[1];
+    gb->x_emb_b       = r0[2];
+    gb->cap_lin_b     = r0[3];
+    uint32_t k = 4u;
+    if (k < n_r0 && is_dit_1d_or_1xD(&f->tensors[r0[k]], MING_DIT_DIM)) {
+        gb->cap_pad_token = r0[k++];
+    }
+    if (k + 2u > n_r0) return Q4_IMG_ERR_FORMAT;
+    gb->t_mlp0_b = r0[k++];
+    gb->t_mlp2_b = r0[k++];
+    if (k < n_r0 && is_dit_1d_or_1xD(&f->tensors[r0[k]], MING_DIT_DIM)) {
+        gb->x_pad_token = r0[k++];
+    }
+    if (k != n_r0) return Q4_IMG_ERR_FORMAT;
+
+    gb->x_emb_w       = rw[0];
+    gb->cap_norm_w    = rw[1];
+    gb->cap_lin_w     = rw[2];
+    gb->t_mlp0_w      = rw[3];
+    gb->t_mlp2_w      = rw[4];
+    gb->final_adaln_w = rw[5];
+    gb->final_lin_w   = rw[6];
+    return Q4_IMG_OK;
+}
+
 bool q4_img_ming_dit_file_valid(const q4_img_file_t *dit_file) {
     if (!dit_file || dit_file->hdr.arch_id != (uint32_t)Q4_IMG_ARCH_MING_IMAGE_02) return false;
     return (dit_file->tensor_count >= 451u &&
             dit_file->hdr.hidden_size == MING_DIT_DIM &&
             dit_file->hdr.in_channels == 16u);
+}
+
+int q4_img_ming_dit_inspect_layer_pack(const q4_img_file_t *dit_file,
+                                       q4_img_ming_dit_layer_info_t *out_info) {
+    if (!out_info) return Q4_IMG_ERR_ARG;
+    memset(out_info, 0, sizeof(*out_info));
+    if (!dit_file || dit_file->hdr.arch_id != (uint32_t)Q4_IMG_ARCH_MING_IMAGE_02) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+    ming_dit_global_bind_t gb;
+    int rc = bind_ming_dit_globals(dit_file, &gb);
+    if (rc != Q4_IMG_OK) return rc;
+    out_info->global_count      = gb.global_count;
+    out_info->has_cap_pad_token = (gb.cap_pad_token != UINT32_MAX);
+    out_info->has_x_pad_token   = (gb.x_pad_token   != UINT32_MAX);
+    return Q4_IMG_OK;
 }
 
 int q4_img_ming_dit_create(const q4_img_file_t *dit_file,
@@ -516,38 +646,39 @@ int q4_img_ming_dit_create(const q4_img_file_t *dit_file,
 
     q4_img_ming_dit_t *d = (q4_img_ming_dit_t *)calloc(1u, sizeof(*d));
     if (!d) return Q4_IMG_ERR_OOM;
-    d->file      = dit_file;
-    d->rpc       = rpc;
-    d->dsp_t1_fd = -1;
-    d->fb_thresh = 0.08f; /* default FBCache threshold (<=0 disables) */
+    d->file        = dit_file;
+    d->rpc         = rpc;
+    d->dsp_t1_fd   = -1;
+    d->fb_thresh   = 0.08f; /* default FBCache threshold (<=0 disables) */
+    d->layer_count = 1u;    /* default single image (g_cnt=1) */
     slab_init(&d->ping[0]);
     slab_init(&d->ping[1]);
 
-    /* Bind & validate global blk=-1 tensors [0..12] */
-    uint32_t g_idx[16];
-    uint32_t g_cnt = 0u;
-    for (uint32_t i = 0u; i < dit_file->tensor_count; i++) {
-        if (dit_file->tensors[i].block_id == -1) {
-            if (g_cnt >= 16u) { q4_img_ming_dit_destroy(d); return Q4_IMG_ERR_FORMAT; }
-            g_idx[g_cnt++] = i;
-        }
-    }
-    if (g_cnt != 13u) { q4_img_ming_dit_destroy(d); return Q4_IMG_ERR_FORMAT; }
+    /* Bind & validate global blk=-1 tensors (13 standard, or 14..15 with cap_pad_token/x_pad_token) */
+    ming_dit_global_bind_t gb;
+    int rc = bind_ming_dit_globals(dit_file, &gb);
+    if (rc != Q4_IMG_OK) goto fail;
 
-    int rc = Q4_IMG_OK;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[0],  MING_DIT_DIM,       0u,                 &d->final_adaln_b)) != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[1],  MING_DIT_PATCH_DIM, 0u,                 &d->final_lin_b))   != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[2],  MING_DIT_DIM,       0u,                 &d->x_emb_b))       != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[3],  MING_DIT_DIM,       0u,                 &d->cap_lin_b))     != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[4],  MING_DIT_T_HID,     0u,                 &d->t_mlp0_b))      != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[5],  MING_DIT_T_DIM,     0u,                 &d->t_mlp2_b))      != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[6],  MING_DIT_DIM,       MING_DIT_PATCH_DIM, &d->x_emb_w))       != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[7],  MING_DIT_CAP_DIM,   0u,                 &d->cap_norm_w))    != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[8],  MING_DIT_DIM,       MING_DIT_CAP_DIM,   &d->cap_lin_w))     != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[9],  MING_DIT_T_HID,     MING_DIT_T_DIM,     &d->t_mlp0_w))      != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[10], MING_DIT_T_DIM,     MING_DIT_T_HID,     &d->t_mlp2_w))      != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[11], MING_DIT_DIM,       MING_DIT_T_DIM,     &d->final_adaln_w)) != Q4_IMG_OK) goto fail;
-    if ((rc = load_bf16_tensor_f32(dit_file, g_idx[12], MING_DIT_PATCH_DIM, MING_DIT_DIM,       &d->final_lin_w))   != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.final_adaln_b, MING_DIT_DIM,       0u,                 &d->final_adaln_b)) != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.final_lin_b,   MING_DIT_PATCH_DIM, 0u,                 &d->final_lin_b))   != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.x_emb_b,       MING_DIT_DIM,       0u,                 &d->x_emb_b))       != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.cap_lin_b,     MING_DIT_DIM,       0u,                 &d->cap_lin_b))     != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.t_mlp0_b,      MING_DIT_T_HID,     0u,                 &d->t_mlp0_b))      != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.t_mlp2_b,      MING_DIT_T_DIM,     0u,                 &d->t_mlp2_b))      != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.x_emb_w,       MING_DIT_DIM,       MING_DIT_PATCH_DIM, &d->x_emb_w))       != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.cap_norm_w,    MING_DIT_CAP_DIM,   0u,                 &d->cap_norm_w))    != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.cap_lin_w,     MING_DIT_DIM,       MING_DIT_CAP_DIM,   &d->cap_lin_w))     != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.t_mlp0_w,      MING_DIT_T_HID,     MING_DIT_T_DIM,     &d->t_mlp0_w))      != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.t_mlp2_w,      MING_DIT_T_DIM,     MING_DIT_T_HID,     &d->t_mlp2_w))      != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.final_adaln_w, MING_DIT_DIM,       MING_DIT_T_DIM,     &d->final_adaln_w)) != Q4_IMG_OK) goto fail;
+    if ((rc = load_bf16_tensor_f32(dit_file, gb.final_lin_w,   MING_DIT_PATCH_DIM, MING_DIT_DIM,       &d->final_lin_w))   != Q4_IMG_OK) goto fail;
+
+    if (gb.cap_pad_token != UINT32_MAX) {
+        if ((rc = load_bf16_pad_token_f32(dit_file, gb.cap_pad_token, MING_DIT_DIM, &d->cap_pad_token)) != Q4_IMG_OK) goto fail;
+    }
+    if (gb.x_pad_token != UINT32_MAX) {
+        if ((rc = load_bf16_pad_token_f32(dit_file, gb.x_pad_token, MING_DIT_DIM, &d->x_pad_token)) != Q4_IMG_OK) goto fail;
+    }
 
     /* Validate all 34 transformer blocks */
     for (uint32_t i = 0u; i < MING_DIT_N_REFINER; i++) {
@@ -579,6 +710,44 @@ void q4_img_ming_dit_set_fbcache_thresh(q4_img_ming_dit_t *d, float thresh) {
     else d->fb_thresh = thresh;
 }
 
+bool q4_img_ming_dit_has_layer_pad_tokens(const q4_img_ming_dit_t *d) {
+    return (d != NULL && (d->cap_pad_token != NULL || d->x_pad_token != NULL));
+}
+
+void q4_img_ming_dit_get_pad_tokens(const q4_img_ming_dit_t *d,
+                                    const float **out_cap_pad,
+                                    const float **out_x_pad) {
+    if (out_cap_pad) *out_cap_pad = d ? d->cap_pad_token : NULL;
+    if (out_x_pad)   *out_x_pad   = d ? d->x_pad_token   : NULL;
+}
+
+void q4_img_ming_dit_get_caption_state(const q4_img_ming_dit_t *d,
+                                       const float **out_cap_refined,
+                                       const uint8_t **out_cap_mask,
+                                       uint32_t *out_n_valid,
+                                       uint32_t *out_n_pad) {
+    if (out_cap_refined) *out_cap_refined = d ? d->cap_refined : NULL;
+    if (out_cap_mask)    *out_cap_mask    = d ? d->cap_mask    : NULL;
+    if (out_n_valid)     *out_n_valid     = d ? d->n_cap_valid : 0u;
+    if (out_n_pad)       *out_n_pad       = d ? d->n_cap_pad   : 0u;
+}
+
+int q4_img_ming_dit_set_layer_count(q4_img_ming_dit_t *d, uint32_t g_cnt) {
+    if (!d) return Q4_IMG_ERR_ARG;
+    if (g_cnt == 0u) g_cnt = 1u;
+    if (g_cnt > Q4_IMG_MING_MAX_LAYERS) return Q4_IMG_ERR_ARG;
+    if (d->layer_count != g_cnt) {
+        d->layer_count   = g_cnt;
+        d->fb_prev_valid = false;
+        d->fb_has_deriv  = false;
+    }
+    return Q4_IMG_OK;
+}
+
+uint32_t q4_img_ming_dit_get_layer_count(const q4_img_ming_dit_t *d) {
+    return (d && d->layer_count > 0u) ? d->layer_count : 1u;
+}
+
 void q4_img_ming_dit_destroy(q4_img_ming_dit_t *d) {
     if (!d) return;
     ming_io_destroy(&d->io);
@@ -599,7 +768,9 @@ void q4_img_ming_dit_destroy(q4_img_ming_dit_t *d) {
     free(d->cap_norm_w);    free(d->cap_lin_b); free(d->cap_lin_w);
     free(d->t_mlp0_b);      free(d->t_mlp0_w);
     free(d->t_mlp2_b);      free(d->t_mlp2_w);
+    free(d->cap_pad_token); free(d->x_pad_token);
     free(d->cap_refined);   free(d->cap_mask);
+    free(d->ref_latent_chw);
     free(d);
 }
 
@@ -1117,6 +1288,9 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
                         }
                     }
                     block_done_dsp = true;
+                } else if (s3_rc == Q4_IMG_ERR_PREEMPTED || s3_rc == Q4_IMG_ERR_YIELDED) {
+                    rc = s3_rc;
+                    block_done_dsp = true;
                 } else {
                     fprintf(stderr, "[q4-img] WARNING: s3_block DSP fallback to CPU at block %u (s3_rc=%d, va40=%d)\n",
                             b, s3_rc, cur_slab->is_va40 ? 1 : 0);
@@ -1263,6 +1437,17 @@ int q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,
         pos[i * 3u + 1u] = 0.0f;
         pos[i * 3u + 2u] = 0.0f;
     }
+    /* Ming-Image-0.2-Design-Layer: inject learnable cap_pad_token into inner-pad slots
+     * [n_cap..n_cap_pad-1] when present; zero-fill & mask=0 when absent (bit-identical). */
+    if (d->cap_pad_token) {
+        for (uint32_t i = n_cap; i < n_cap_pad; i++) {
+            memcpy(cap + (size_t)i * MING_DIT_DIM, d->cap_pad_token, MING_DIT_DIM * sizeof(float));
+            mask[i]          = 1u;
+            pos[i * 3u + 0u] = (float)(i + 1u);
+            pos[i * 3u + 1u] = 0.0f;
+            pos[i * 3u + 2u] = 0.0f;
+        }
+    }
 
     float *rcos = NULL, *rsin = NULL;
     int rc = build_ming_3d_rope(pos, n_cap_pad, &rcos, &rsin);
@@ -1288,34 +1473,80 @@ int q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,
     return Q4_IMG_OK;
 }
 
-int q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
-                                  const float *latents_chw, /* [16, h_lat, w_lat] */
-                                  uint32_t h_lat,
-                                  uint32_t w_lat,
-                                  float sigma,
-                                  uint32_t step_idx,
-                                  uint32_t total_steps,
-                                  float *out_vpred_chw,     /* [16, h_lat, w_lat] */
-                                  uint64_t *io_pcycles) {
-    if (!d || !d->cap_refined || !latents_chw || !out_vpred_chw ||
+int q4_img_ming_dit_set_ref_latent(q4_img_ming_dit_t *d,
+                                   const float *ref_latents_chw,
+                                   uint32_t h_lat,
+                                   uint32_t w_lat) {
+    if (!d) return Q4_IMG_ERR_ARG;
+    free(d->ref_latent_chw);
+    d->ref_latent_chw = NULL;
+    d->ref_h_lat      = 0u;
+    d->ref_w_lat      = 0u;
+    d->fb_prev_valid  = false;
+    d->fb_has_deriv   = false;
+
+    if (!ref_latents_chw) return Q4_IMG_OK;
+    if ((h_lat & 1u) != 0u || (w_lat & 1u) != 0u || h_lat == 0u || w_lat == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    const size_t nel = 16u * (size_t)h_lat * (size_t)w_lat;
+    float *copy = (float *)malloc(nel * sizeof(float));
+    if (!copy) return Q4_IMG_ERR_OOM;
+    memcpy(copy, ref_latents_chw, nel * sizeof(float));
+    d->ref_latent_chw = copy;
+    d->ref_h_lat      = h_lat;
+    d->ref_w_lat      = w_lat;
+    return Q4_IMG_OK;
+}
+
+bool q4_img_ming_dit_has_ref_latent(const q4_img_ming_dit_t *d,
+                                    uint32_t *out_h_lat,
+                                    uint32_t *out_w_lat) {
+    if (out_h_lat) *out_h_lat = (d && d->ref_latent_chw) ? d->ref_h_lat : 0u;
+    if (out_w_lat) *out_w_lat = (d && d->ref_latent_chw) ? d->ref_w_lat : 0u;
+    return (d != NULL && d->ref_latent_chw != NULL && d->ref_h_lat > 0u && d->ref_w_lat > 0u);
+}
+
+int q4_img_ming_dit_step_vpred_layers(q4_img_ming_dit_t *d,
+                                      const float *latents_gchw, /* [g_cnt, 16, h_lat, w_lat] */
+                                      uint32_t g_cnt,
+                                      uint32_t h_lat,
+                                      uint32_t w_lat,
+                                      float sigma,
+                                      uint32_t step_idx,
+                                      uint32_t total_steps,
+                                      float *out_vpred_gchw,     /* [g_cnt, 16, h_lat, w_lat] */
+                                      uint64_t *io_pcycles) {
+    if (!d || !d->cap_refined || !latents_gchw || !out_vpred_gchw ||
         (h_lat & 1u) != 0u || (w_lat & 1u) != 0u || h_lat == 0u || w_lat == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    const uint32_t eff_g = (g_cnt == 0u) ? (d->layer_count ? d->layer_count : 1u) : g_cnt;
+    if (eff_g == 0u || eff_g > Q4_IMG_MING_MAX_LAYERS) {
         return Q4_IMG_ERR_ARG;
     }
 
     const uint64_t tg0 = q4_img_now_ns();
     const uint32_t hp = h_lat / 2u;
     const uint32_t wp = w_lat / 2u;
-    const uint32_t n_img = hp * wp;
-    const uint32_t n_img_pad = (n_img + 31u) & ~31u;
-    const uint32_t n_cap_pad = d->n_cap_pad;
-    const uint32_t n_tot = n_img_pad + n_cap_pad;
-    const size_t   lat_sp = (size_t)h_lat * (size_t)w_lat;
+    const bool     has_ref      = (d->ref_latent_chw != NULL && d->ref_h_lat == h_lat && d->ref_w_lat == w_lat);
+    const uint32_t n_frames     = eff_g + (has_ref ? 1u : 0u);
+    const uint32_t n_img_frame  = hp * wp;
+    const uint32_t n_target_tok = eff_g * n_img_frame;
+    const uint32_t n_img        = n_frames * n_img_frame;
+    const uint32_t n_img_pad    = (n_img + 31u) & ~31u;
+    const uint32_t n_cap_pad    = d->n_cap_pad;
+    const uint32_t n_tot        = n_img_pad + n_cap_pad;
+    const size_t   lat_sp       = (size_t)h_lat * (size_t)w_lat;
 
     /* 1. Timestep embedding: t_in = (1 - sigma) * 1000 */
     float t_emb[MING_DIT_T_DIM];
     compute_timestep_emb(d, sigma, t_emb);
 
-    /* 2. 2x2 Patchify [16, h_lat, w_lat] -> [n_img, 64] in (pH, pW, C) order */
+    /* 2. 2x2 Patchify [F, 16, h_lat, w_lat] -> [F * n_img_frame, 64] in (pH, pW, C) order.
+     *    Exact upstream diffusion/transformer.py + Ming-Image-0.2-Design-Layer multi-layer layout:
+     *      Frames 0..eff_g-1 = noisy target RGBA layers (t = n_cap_pad + 1 + g)
+     *      Frame  eff_g      = clean ref_latent         (t = n_cap_pad + 1 + eff_g, when editing/decomposing) */
     float *patches = (float *)malloc((size_t)n_img * MING_DIT_PATCH_DIM * sizeof(float));
     float *x_img   = (float *)calloc((size_t)n_img_pad * MING_DIT_DIM, sizeof(float));
     uint8_t *imask = (uint8_t *)calloc(n_img_pad, 1u);
@@ -1325,29 +1556,42 @@ int q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
         return Q4_IMG_ERR_OOM;
     }
 
-    for (uint32_t py = 0u; py < hp; py++) {
-        for (uint32_t px = 0u; px < wp; px++) {
-            const uint32_t tok = py * wp + px;
-            float *dst = patches + (size_t)tok * MING_DIT_PATCH_DIM;
-            for (uint32_t dy = 0u; dy < 2u; dy++) {
-                for (uint32_t dx = 0u; dx < 2u; dx++) {
-                    const size_t pos2d = (size_t)(py * 2u + dy) * w_lat + (size_t)(px * 2u + dx);
-                    float *sub = dst + (size_t)(dy * 2u + dx) * 16u;
-                    for (uint32_t c = 0u; c < 16u; c++) {
-                        sub[c] = latents_chw[(size_t)c * lat_sp + pos2d];
+    for (uint32_t f = 0u; f < n_frames; f++) {
+        const float *f_lat = (f < eff_g) ? (latents_gchw + (size_t)f * 16u * lat_sp) : d->ref_latent_chw;
+        const float  t_pos = (float)(n_cap_pad + 1u + f);
+        for (uint32_t py = 0u; py < hp; py++) {
+            for (uint32_t px = 0u; px < wp; px++) {
+                const uint32_t tok = f * n_img_frame + py * wp + px;
+                float *dst = patches + (size_t)tok * MING_DIT_PATCH_DIM;
+                for (uint32_t dy = 0u; dy < 2u; dy++) {
+                    for (uint32_t dx = 0u; dx < 2u; dx++) {
+                        const size_t pos2d = (size_t)(py * 2u + dy) * w_lat + (size_t)(px * 2u + dx);
+                        float *sub = dst + (size_t)(dy * 2u + dx) * 16u;
+                        for (uint32_t c = 0u; c < 16u; c++) {
+                            sub[c] = f_lat[(size_t)c * lat_sp + pos2d];
+                        }
                     }
                 }
+                imask[tok]          = 1u;
+                ipos[tok * 3u + 0u] = t_pos;
+                ipos[tok * 3u + 1u] = (float)py;
+                ipos[tok * 3u + 2u] = (float)px;
             }
-            imask[tok]          = 1u;
-            ipos[tok * 3u + 0u] = (float)(n_cap_pad + 1u);
-            ipos[tok * 3u + 1u] = (float)py;
-            ipos[tok * 3u + 2u] = (float)px;
         }
     }
 
     q4_img_gemm_f32_mt(patches, d->x_emb_w, d->x_emb_b, x_img,
                        n_img, MING_DIT_DIM, MING_DIT_PATCH_DIM, MING_DIT_DIM, false);
     free(patches);
+
+    /* Ming-Image-0.2-Design-Layer: inject learnable x_pad_token into inner-pad slots
+     * [n_img..n_img_pad-1] when present; zero-fill & mask=0 when absent (bit-identical). */
+    if (d->x_pad_token) {
+        for (uint32_t tok = n_img; tok < n_img_pad; tok++) {
+            memcpy(x_img + (size_t)tok * MING_DIT_DIM, d->x_pad_token, MING_DIT_DIM * sizeof(float));
+            imask[tok] = 1u;
+        }
+    }
 
     float *icos = NULL, *isin = NULL;
     int rc = build_ming_3d_rope(ipos, n_img_pad, &icos, &isin);
@@ -1376,7 +1620,8 @@ int q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
     memcpy(umask, imask, n_img_pad);
     memcpy(umask + n_img_pad, d->cap_mask, n_cap_pad);
     memcpy(upos, ipos, (size_t)n_img_pad * 3u * sizeof(float));
-    for (uint32_t i = 0u; i < d->n_cap_valid; i++) {
+    const uint32_t cap_pos_lim = d->cap_pad_token ? n_cap_pad : d->n_cap_valid;
+    for (uint32_t i = 0u; i < cap_pos_lim; i++) {
         upos[(size_t)(n_img_pad + i) * 3u + 0u] = (float)(i + 1u);
     }
     free(x_img); free(imask); free(ipos);
@@ -1394,7 +1639,8 @@ int q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
     free(ucos); free(usin); free(umask);
     if (rc != Q4_IMG_OK) { free(U); return rc; }
 
-    /* 6. all_final_layer.2-1 on U[0..n_img-1] + unpatchify + velocity flip */
+    /* 6. all_final_layer.2-1 on target layer frames 0..eff_g-1 U[0..n_target_tok-1]
+     *    + unpatchify + velocity flip into out_vpred_gchw[g * 16 * lat_sp] */
     const uint64_t tg2 = q4_img_now_ns();
     float t_silu[MING_DIT_T_DIM];
     memcpy(t_silu, t_emb, sizeof(t_silu));
@@ -1405,32 +1651,35 @@ int q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
                        1u, MING_DIT_DIM, MING_DIT_T_DIM, MING_DIT_DIM, false);
     for (uint32_t i = 0u; i < MING_DIT_DIM; i++) f_scale[i] += 1.0f;
 
-    float *u_norm = (float *)malloc((size_t)n_img * MING_DIT_DIM * sizeof(float));
-    float *p_out  = (float *)malloc((size_t)n_img * MING_DIT_PATCH_DIM * sizeof(float));
+    float *u_norm = (float *)malloc((size_t)n_target_tok * MING_DIT_DIM * sizeof(float));
+    float *p_out  = (float *)malloc((size_t)n_target_tok * MING_DIT_PATCH_DIM * sizeof(float));
     if (!u_norm || !p_out) {
         free(u_norm); free(p_out); free(U);
         return Q4_IMG_ERR_OOM;
     }
-    q4_img_layernorm_noaffine_rows(U, u_norm, n_img, MING_DIT_DIM, MING_DIT_FINAL_EPS);
+    q4_img_layernorm_noaffine_rows(U, u_norm, n_target_tok, MING_DIT_DIM, MING_DIT_FINAL_EPS);
     free(U);
-    for (uint32_t t = 0u; t < n_img; t++) {
+    for (uint32_t t = 0u; t < n_target_tok; t++) {
         float *ur = u_norm + (size_t)t * MING_DIT_DIM;
         for (uint32_t i = 0u; i < MING_DIT_DIM; i++) ur[i] *= f_scale[i];
     }
     q4_img_gemm_f32_mt(u_norm, d->final_lin_w, d->final_lin_b, p_out,
-                       n_img, MING_DIT_PATCH_DIM, MING_DIT_DIM, MING_DIT_PATCH_DIM, false);
+                       n_target_tok, MING_DIT_PATCH_DIM, MING_DIT_DIM, MING_DIT_PATCH_DIM, false);
     free(u_norm);
 
-    for (uint32_t py = 0u; py < hp; py++) {
-        for (uint32_t px = 0u; px < wp; px++) {
-            const uint32_t tok = py * wp + px;
-            const float *src = p_out + (size_t)tok * MING_DIT_PATCH_DIM;
-            for (uint32_t dy = 0u; dy < 2u; dy++) {
-                for (uint32_t dx = 0u; dx < 2u; dx++) {
-                    const size_t pos2d = (size_t)(py * 2u + dy) * w_lat + (size_t)(px * 2u + dx);
-                    const float *sub = src + (size_t)(dy * 2u + dx) * 16u;
-                    for (uint32_t c = 0u; c < 16u; c++) {
-                        out_vpred_chw[(size_t)c * lat_sp + pos2d] = -sub[c];
+    for (uint32_t g = 0u; g < eff_g; g++) {
+        float *dst_layer = out_vpred_gchw + (size_t)g * 16u * lat_sp;
+        for (uint32_t py = 0u; py < hp; py++) {
+            for (uint32_t px = 0u; px < wp; px++) {
+                const uint32_t tok = g * n_img_frame + py * wp + px;
+                const float *src = p_out + (size_t)tok * MING_DIT_PATCH_DIM;
+                for (uint32_t dy = 0u; dy < 2u; dy++) {
+                    for (uint32_t dx = 0u; dx < 2u; dx++) {
+                        const size_t pos2d = (size_t)(py * 2u + dy) * w_lat + (size_t)(px * 2u + dx);
+                        const float *sub = src + (size_t)(dy * 2u + dx) * 16u;
+                        for (uint32_t c = 0u; c < 16u; c++) {
+                            dst_layer[(size_t)c * lat_sp + pos2d] = -sub[c];
+                        }
                     }
                 }
             }
@@ -1439,6 +1688,19 @@ int q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
     free(p_out);
     d->glue_ms += (double)(q4_img_now_ns() - tg2) * 1e-6;
     return Q4_IMG_OK;
+}
+
+int q4_img_ming_dit_step_vpred_ex(q4_img_ming_dit_t *d,
+                                  const float *latents_chw, /* [16, h_lat, w_lat] */
+                                  uint32_t h_lat,
+                                  uint32_t w_lat,
+                                  float sigma,
+                                  uint32_t step_idx,
+                                  uint32_t total_steps,
+                                  float *out_vpred_chw,     /* [16, h_lat, w_lat] */
+                                  uint64_t *io_pcycles) {
+    return q4_img_ming_dit_step_vpred_layers(d, latents_chw, 1u, h_lat, w_lat, sigma,
+                                             step_idx, total_steps, out_vpred_chw, io_pcycles);
 }
 
 int q4_img_ming_dit_step_vpred(q4_img_ming_dit_t *d,

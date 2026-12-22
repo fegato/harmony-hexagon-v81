@@ -110,6 +110,11 @@ for _p in (str(HW_QUANT_DIR), str(HW_QUANT_V5_DIR), str(TOOLS_DIR)):
 import gate4_dflash2_v5_ceiling as g4  # noqa: E402
 import pack_swift_attn_overlay as swift_io  # noqa: E402
 
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+import dflash2_v6b_align as v6a  # noqa: E402
+
 # =============================================================================
 # 1. Constants, Hyperparameters & Exact Gradient-Checkpointed DFlash2 Forward
 # =============================================================================
@@ -186,10 +191,30 @@ class CodistillConfig:
     cache_teacher_ram: bool = False
     dump_final_hidden: Optional[str] = None
     dump_final_hidden_count: int = 2048
+    # Harmony V6-B Clean-Room Alignment Upgrades (#1488, all cleanly toggleable!)
+    rkl_mode: str = "clipped"           # "clipped" | "skewed"
+    skew_alpha: float = 0.10            # skewed-reverse KL mixture weight
+    eal_weight: float = 0.0             # differentiable Expected Accepted Length surrogate weight
+    eal_temp: float = 1.0
+    margin_weight: float = 0.0          # top-1 vs hardest-negative pairwise margin weight
+    margin_delta: float = 1.0
+    l2sp_weight: float = 0.0            # L2-SP anchoring to base draft weights
+    ema_decay: float = 0.0              # EMA shadow weights decay (0.0 disables, e.g. 0.995)
+    w4q8_qat: bool = False              # exact Harmony W4Q8 per-group STE QAT
+    qat_act_q8: bool = True
+    qat_fwht_signs: bool = True
+    on_policy_rollout: bool = False     # on-policy quantized verifier greedy rollouts
+    on_policy_gen_tokens: int = 32
+    on_policy_eos_id: Optional[int] = None
+    on_policy_cache_pt: Optional[str] = None
+    use_compile: bool = False           # optional torch.compile on A100
+    resume_from: Optional[str] = None   # optional checkpoint dir to resume from
 
     def __post_init__(self) -> None:
         if self.amp_dtype not in ("bf16", "fp16", "fp32"):
             raise ValueError(f"Unsupported amp_dtype={self.amp_dtype!r}; expected 'bf16', 'fp16', or 'fp32'")
+        if self.rkl_mode not in ("clipped", "skewed"):
+            raise ValueError(f"Unsupported rkl_mode={self.rkl_mode!r}; expected 'clipped' or 'skewed'")
         if not self.bf16 and self.amp_dtype == "bf16":
             self.amp_dtype = "fp32"
 
@@ -335,6 +360,7 @@ def forward_block_from_kv_train(
     *,
     ndraft: int = 3,
     grad_checkpoint: bool = False,
+    layer_runner: Callable[..., torch.Tensor] = _run_dflash2_layer,
 ) -> torch.Tensor:
     """
     Gradient-checkpointed equivalent of `DFlash2DraftNet.forward_block_from_kv`.
@@ -357,10 +383,10 @@ def forward_block_from_kv_train(
         vc = vc_full[:, start_pos:anchor_pos]
         if use_ckpt:
             def _fn(h_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor, _l=layer) -> torch.Tensor:
-                return _run_dflash2_layer(_l, h_in, k_in, v_in, pos_blk, cfg)
+                return layer_runner(_l, h_in, k_in, v_in, pos_blk, cfg)
             H = torch_ckpt(_fn, H, kc, vc, use_reentrant=False)
         else:
-            H = _run_dflash2_layer(layer, H, kc, vc, pos_blk, cfg)
+            H = layer_runner(layer, H, kc, vc, pos_blk, cfg)
 
     return g4.rms_norm_df(H[1:1 + ndraft], model.norm, cfg.rms_norm_eps, cfg.use_gemma_norm)
 
@@ -1130,16 +1156,21 @@ def compute_adaflash_hybrid_loss(
     rkl_clip: float = 5.0,
     kl_temp: float = 1.0,
     ada_conf_gate: bool = True,
+    rkl_mode: str = "clipped",
+    skew_alpha: float = 0.10,
+    eal_weight: float = 0.0,
+    eal_temp: float = 1.0,
+    margin_weight: float = 0.0,
+    margin_delta: float = 1.0,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
-    Compute `dpace`-weighted `AdaFlash` clipped reverse-KL + forward-KL hybrid loss:
-      - `L_ce`:  full-vocab cross-entropy on exact V5-A teacher greedy token
-      - `L_fkl`: full-vocab forward KL `KL(p_T || q_S)` over teacher top-K support
-                 (using full-vocab `log_softmax` on student so out-of-support mass is penalized!)
-      - `L_rkl`: clipped reverse KL `E_{v ~ q_S_sub}[clamp(log q_S_sub(v) - log p_T(v), -c, +c)]`
-                 with optional teacher-confidence adaptive gate `beta_eff = rkl_weight * p_T(top1)`
-                 (sharpens greedy top-k acceptance on deterministic steps while staying mode-covering
-                 on high-entropy branching steps!).
+    Compute `dpace`-weighted acceptance-oriented composite loss:
+      - `L_ce`:     full-vocab cross-entropy on exact verifier greedy token
+      - `L_fkl`:    full-vocab forward KL `KL(p_T || q_S)` over teacher top-K support
+      - `L_rkl`:    clipped reverse KL (`rkl_mode="clipped"`) OR smooth skewed-reverse KL
+                    (`rkl_mode="skewed"`, `KL(q_S || alpha*p_T + (1-alpha)*q_S)`)
+      - `L_eal`:    optional differentiable Expected Accepted Length surrogate (`eal_weight`)
+      - `L_margin`: optional top-1 vs hardest-negative pairwise margin loss (`margin_weight`)
     """
     t = max(float(kl_temp), 1e-4)
     z_s = student_logits.float()
@@ -1162,16 +1193,16 @@ def compute_adaflash_hybrid_loss(
     fkl_slot = (p_t * (log_p_t - log_q_on_t)).sum(dim=-1).clamp(min=0.0) * (t * t)
     loss_fkl = (fkl_slot * slot_weights).sum()
 
-    # 3. AdaFlash Clipped Reverse KL (mode-seeking, bounded log-ratio prevents NaN/collapse!)
+    # 3. Reverse KL (`clipped` AdaFlash or smooth `skewed` reverse KL)
     z_s_sub = z_s.gather(-1, target_top_ids) / t
     log_q_sub = F.log_softmax(z_s_sub, dim=-1)
-    q_sub = torch.exp(log_q_sub)
-    log_ratio = torch.clamp(log_q_sub - log_p_t, min=-float(rkl_clip), max=float(rkl_clip))
-    # Schulman k3-style strictly non-negative clipped reverse KL surrogate:
-    # (exp(-r) - 1 + r) >= 0 everywhere and equals r + O(r^2) around 0, OR linear clipped q * r;
-    # we use standard clipped reverse KL shifted cleanly by non-negativity guard for stable logging:
-    rkl_raw = (q_sub * log_ratio).sum(dim=-1) * (t * t)
-    rkl_slot = torch.where(rkl_raw > 0.0, rkl_raw, F.softplus(rkl_raw, beta=4.0))
+    if rkl_mode == "skewed":
+        rkl_slot = v6a.compute_skewed_reverse_kl_slot(log_q_sub, log_p_t, skew_alpha=skew_alpha, temp=t)
+    else:
+        q_sub = torch.exp(log_q_sub)
+        log_ratio = torch.clamp(log_q_sub - log_p_t, min=-float(rkl_clip), max=float(rkl_clip))
+        rkl_raw = (q_sub * log_ratio).sum(dim=-1) * (t * t)
+        rkl_slot = torch.where(rkl_raw > 0.0, rkl_raw, F.softplus(rkl_raw, beta=4.0))
 
     if ada_conf_gate:
         conf = p_t[:, 0].detach().clamp(0.10, 1.0)  # teacher top-1 confidence per slot
@@ -1184,10 +1215,33 @@ def compute_adaflash_hybrid_loss(
     loss_rkl = (rkl_slot * slot_weights).sum()
 
     total = float(ce_weight) * loss_ce + float(kl_weight) * loss_kl
+
+    # 4. Optional Differentiable EAL Surrogate
+    eal_val = 0.0
+    eal_toks = 0.0
+    if float(eal_weight) > 0.0:
+        loss_eal, eal_toks = v6a.compute_eal_surrogate_loss(z_s, target_greedy_toks, eal_temp=eal_temp)
+        total = total + float(eal_weight) * loss_eal
+        eal_val = float(loss_eal.detach().item())
+
+    # 5. Optional Top-1 vs Hardest-Negative Pairwise Margin Loss
+    margin_val = 0.0
+    gap_val = 0.0
+    if float(margin_weight) > 0.0:
+        loss_margin, gap_val = v6a.compute_top1_margin_loss(
+            z_s, target_greedy_toks, slot_weights, margin_delta=margin_delta
+        )
+        total = total + float(margin_weight) * loss_margin
+        margin_val = float(loss_margin.detach().item())
+
     metrics = {
         "loss_ce": float(loss_ce.detach().item()),
         "loss_fkl": float(loss_fkl.detach().item()),
         "loss_rkl": float(loss_rkl.detach().item()),
+        "loss_eal": eal_val,
+        "eal_tokens": eal_toks,
+        "loss_margin": margin_val,
+        "mean_margin": gap_val,
     }
     return total, metrics
 
@@ -1830,6 +1884,8 @@ def chunked_lm_loss_backward(
     ce_sum = 0.0
     fkl_sum = 0.0
     rkl_sum = 0.0
+    eal_sum = 0.0
+    margin_sum = 0.0
     sel_sum = 0.0
     inv_norm = 1.0 / float(max(1, n_anc) * max(1.0, float(loss_scale_denom)))
 
@@ -1853,6 +1909,9 @@ def chunked_lm_loss_backward(
                     ce_weight=cfg.ce_weight, kl_weight=cfg.kl_weight,
                     rkl_weight=cfg.rkl_weight, rkl_clip=cfg.rkl_clip,
                     kl_temp=cfg.kl_temp, ada_conf_gate=cfg.ada_conf_gate,
+                    rkl_mode=cfg.rkl_mode, skew_alpha=cfg.skew_alpha,
+                    eal_weight=cfg.eal_weight, eal_temp=cfg.eal_temp,
+                    margin_weight=cfg.margin_weight, margin_delta=cfg.margin_delta,
                 )
                 l_sel = (
                     compute_selector_bigram_loss(model, fn_c[j], logits_c[j], anchor_toks[ai], tgt_gr, slot_weights)
@@ -1865,6 +1924,8 @@ def chunked_lm_loss_backward(
                 ce_sum += m_sub["loss_ce"] / float(n_anc)
                 fkl_sum += m_sub["loss_fkl"] / float(n_anc)
                 rkl_sum += m_sub["loss_rkl"] / float(n_anc)
+                eal_sum += m_sub["loss_eal"] / float(n_anc)
+                margin_sum += m_sub["loss_margin"] / float(n_anc)
                 sel_sum += float(l_sel.detach().item()) / float(n_anc)
 
             scaled_chunk = chunk_loss * inv_norm
@@ -1875,7 +1936,14 @@ def chunked_lm_loss_backward(
 
     assert fn_leaf.grad is not None, "chunked_lm_loss_backward produced None gradient on fn_leaf"
     all_fn.backward(fn_leaf.grad.to(dtype=all_fn.dtype))
-    return tot_loss_val, {"loss_ce": ce_sum, "loss_fkl": fkl_sum, "loss_rkl": rkl_sum, "loss_sel": sel_sum}
+    return tot_loss_val, {
+        "loss_ce": ce_sum,
+        "loss_fkl": fkl_sum,
+        "loss_rkl": rkl_sum,
+        "loss_eal": eal_sum,
+        "loss_margin": margin_sum,
+        "loss_sel": sel_sum,
+    }
 
 
 def _train_step_on_replay_item(
@@ -1889,6 +1957,7 @@ def _train_step_on_replay_item(
     use_autocast: bool,
     amp_dtype: torch.dtype,
     model_dtype: torch.dtype,
+    layer_runner: Callable[..., torch.Tensor] = _run_dflash2_layer,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Run one forward (AMP) + exact FP32 loss computation on a replayed Draft-OPD hard anchor."""
     dcfg = model.cfg
@@ -1901,6 +1970,7 @@ def _train_step_on_replay_item(
         fn = forward_block_from_kv_train(
             model, kvs, item.local_anchor_pos, blk_embs,
             ndraft=ndraft, grad_checkpoint=cfg.grad_checkpoint,
+            layer_runner=layer_runner,
         )
     # Force strict FP32 outside autocast for lm_head, AdaFlash KL, dpace, and CandidateSelector!
     with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -1914,6 +1984,9 @@ def _train_step_on_replay_item(
             ce_weight=cfg.ce_weight, kl_weight=cfg.kl_weight,
             rkl_weight=cfg.rkl_weight, rkl_clip=cfg.rkl_clip,
             kl_temp=cfg.kl_temp, ada_conf_gate=cfg.ada_conf_gate,
+            rkl_mode=cfg.rkl_mode, skew_alpha=cfg.skew_alpha,
+            eal_weight=cfg.eal_weight, eal_temp=cfg.eal_temp,
+            margin_weight=cfg.margin_weight, margin_delta=cfg.margin_delta,
         )
         loss_sel = (
             compute_selector_bigram_loss(model, fn_f32, logits, item.anchor_tok, tgt_gr, slot_weights)
@@ -1936,17 +2009,20 @@ def run_codistill_training(
     tcfg: CodistillConfig,
     out_dir: Path,
     base_config_dict: Optional[Dict[str, Any]] = None,
+    anchor_state_cpu: Optional[Dict[str, torch.Tensor]] = None,
     quiet: bool = False,
 ) -> Dict[str, Any]:
     """
-    Full Track-2 Online Base+Swift Co-Distillation pipeline:
-      1. Captures compact held-out `val_base` + `val_swift` taps in RAM once (0 GiB disk).
-      2. Saves initial `OceanZ` `init_state_cpu` for exact decoupled `WiSE-FT` sweep.
-      3. Runs `tcfg.steps` optimizer updates (`grad_accum=8`, cosine LR, BF16 autocast,
-         gradient checkpointing) streaming fresh online `60% Base / 40% Swift` batches
-         through the co-resident `V5-A` teacher with `dpace` + `AdaFlash` + `Draft-OPD`!
-      4. Runs periodic dual `Base + Swift` exact `AL(K=4)` & `AL(K=8)` evals & checkpoints.
-      5. Runs the 2D Decoupled `WiSE-FT` sweep (`alpha_bb x alpha_fc`) and saves the
+    Full Track-2 / Harmony V6-B Online Base+Swift Co-Distillation pipeline:
+      1. Captures compact held-out `val_base` + `val_swift` taps in RAM once (0 GiB disk),
+         optionally generating 100% bit-exact on-policy greedy verifier rollouts.
+      2. Snapshots initial base weights `init_state_cpu` for L2-SP anchoring & decoupled WiSE-FT.
+      3. Optionally enables exact Harmony `W4Q8` per-group STE QAT + `ModelEMA` + `torch.compile`.
+      4. Runs `tcfg.steps` optimizer updates (`grad_accum=8`, cosine LR, BF16 autocast,
+         gradient checkpointing) with `dpace` + mixed CE/FKL/skewed-RKL + EAL + Top-1 margin +
+         `Draft-OPD` + `L2-SP` anchoring.
+      5. Runs periodic dual `Base + Swift` exact `AL(K=4)` & `AL(K=8)` evals & checkpoints.
+      6. Runs the 2D Decoupled `WiSE-FT` sweep (`alpha_bb x alpha_fc`) and saves the
          Pareto-optimal winning HF checkpoint maximizing `min(AL_base, AL_swift)` & mean `AL`.
     """
     t0 = time.perf_counter()
@@ -1969,6 +2045,49 @@ def run_codistill_training(
     lm_store_dt = amp_dtype if (dev.type == "cuda" and amp_dtype in (torch.float16, torch.bfloat16)) else torch.float32
     lm_w_dev = teacher.lm_head_weight(dev, lm_store_dt)
 
+    # Optional on-policy quantized verifier greedy rollout dispatcher (speculative-accelerated, 100% bit-exact!)
+    spec_propose_fn = (
+        v6a.build_drafter_spec_propose_fn(model, embed_fn, lm_w_dev, amp_dtype=amp_dtype)
+        if (tcfg.on_policy_rollout and tcfg.on_policy_gen_tokens > 0)
+        else None
+    )
+
+    def _fetch_teacher_batch(
+        ids_req: torch.Tensor,
+        doms_req: Sequence[str],
+        modes_req: Sequence[str],
+        *,
+        dump_h: Optional[Path] = None,
+        dump_c: int = 2048,
+    ) -> OnlineTeacherBatch:
+        if tcfg.on_policy_rollout and tcfg.on_policy_gen_tokens > 0:
+            s_cur = int(ids_req.shape[1])
+            g_toks = int(tcfg.on_policy_gen_tokens)
+            prefix_len = max(8, s_cur - g_toks) if s_cur > g_toks + 8 else s_cur
+            return v6a.generate_onpolicy_greedy_rollouts(
+                teacher,
+                ids_req[:, :prefix_len],
+                doms_req,
+                modes_req,
+                gen_tokens=g_toks,
+                top_k=tcfg.teacher_top_k,
+                micro_bs=tcfg.teacher_micro_bs,
+                eos_token_id=tcfg.on_policy_eos_id,
+                spec_propose_fn=spec_propose_fn,
+                spec_k=min(3, model.cfg.block_size - 1),
+                dump_final_hidden=dump_h,
+                dump_final_hidden_count=dump_c,
+            )
+        return teacher.generate_batch(
+            ids_req,
+            doms_req,
+            modes_req,
+            top_k=tcfg.teacher_top_k,
+            micro_bs=tcfg.teacher_micro_bs,
+            dump_final_hidden=dump_h,
+            dump_final_hidden_count=dump_c,
+        )
+
     # 1. Capture teacher taps & top-K logits:
     #    - --cache-teacher-ram: ONE 40-layer sweep over ALL val+train Base+Swift seqs into CPU RAM
     #      (~11.8 GiB for 588 seqs), then free teacher trunk VRAM -> ~40x faster (0 sweeps in steps 1..N)!
@@ -1990,17 +2109,45 @@ def run_codistill_training(
             parts_doms.extend(train_domains)
             parts_modes.extend(["swift"] * n_tr)
         all_ids = torch.cat(parts_ids, dim=0)
-        if not quiet:
-            print(
-                f"[codistill] --cache-teacher-ram: running ONE 40-layer sweep over {all_ids.shape[0]} seqs "
-                f"(val={n_va}B+{n_va}S, train={n_tr}B+{n_tr if include_tr_swift else 0}S, micro_bs={tcfg.teacher_micro_bs}) ...",
-                flush=True,
+        cache_pt = Path(tcfg.on_policy_cache_pt) if tcfg.on_policy_cache_pt else None
+        if cache_pt is not None and cache_pt.is_file():
+            cached_obj = torch.load(str(cache_pt), map_location="cpu", weights_only=False)
+            c_ids = cached_obj["input_ids"].long().contiguous()
+            if int(c_ids.shape[0]) != int(all_ids.shape[0]):
+                raise ValueError(
+                    f"--on-policy-cache-pt row mismatch: cached={int(c_ids.shape[0])} vs current={int(all_ids.shape[0])}"
+                )
+            if not quiet:
+                print(
+                    f"[codistill] Loaded cached on-policy trajectories {tuple(c_ids.shape)} from {cache_pt}; "
+                    f"running ONE verifier tap/logit sweep ...",
+                    flush=True,
+                )
+            all_batch = teacher.generate_batch(
+                c_ids, parts_doms, parts_modes,
+                top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
+                dump_final_hidden=dump_path, dump_final_hidden_count=dump_cnt,
             )
-        all_batch = teacher.generate_batch(
-            all_ids, parts_doms, parts_modes,
-            top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
-            dump_final_hidden=dump_path, dump_final_hidden_count=dump_cnt,
-        )
+        else:
+            if not quiet:
+                mode_tag = f"on-policy greedy(+{tcfg.on_policy_gen_tokens} tok)" if tcfg.on_policy_rollout else "teacher-forced"
+                print(
+                    f"[codistill] --cache-teacher-ram ({mode_tag}): capturing {all_ids.shape[0]} seqs "
+                    f"(val={n_va}B+{n_va}S, train={n_tr}B+{n_tr if include_tr_swift else 0}S, micro_bs={tcfg.teacher_micro_bs}) ...",
+                    flush=True,
+                )
+            all_batch = _fetch_teacher_batch(
+                all_ids, parts_doms, parts_modes,
+                dump_h=dump_path, dump_c=dump_cnt,
+            )
+            if cache_pt is not None:
+                cache_pt.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {"input_ids": all_batch.input_ids.cpu().long(), "domains": list(parts_doms), "modes": list(parts_modes)},
+                    str(cache_pt),
+                )
+                if not quiet:
+                    print(f"[codistill] Saved on-policy rollout trajectories -> {cache_pt}", flush=True)
         val_base = slice_teacher_batch(all_batch, 0, n_va)
         val_swift = slice_teacher_batch(all_batch, n_va, 2 * n_va)
         train_base_cache = slice_teacher_batch(all_batch, 2 * n_va, 2 * n_va + n_tr)
@@ -2021,340 +2168,414 @@ def run_codistill_training(
                 flush=True,
             )
     else:
-        val_base = teacher.generate_batch(
+        val_base = _fetch_teacher_batch(
             val_ids, val_domains, ["base"] * n_va,
-            top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
-            dump_final_hidden=dump_path, dump_final_hidden_count=dump_cnt,
+            dump_h=dump_path, dump_c=dump_cnt,
         )
-        val_swift = teacher.generate_batch(
+        val_swift = _fetch_teacher_batch(
             val_ids, val_domains, ["swift"] * n_va,
-            top_k=tcfg.teacher_top_k, micro_bs=tcfg.teacher_micro_bs,
         )
 
-    # Snapshot initial weights on CPU for exact decoupled WiSE-FT sweep
-    init_state_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    eval_before = evaluate_dual_base_swift(
-        model, val_base, val_swift, embed_fn, lm_w_dev,
-        anchor_stride=tcfg.val_anchor_stride, max_anchors_per_seq=tcfg.val_anchors_per_seq,
-        amp_dtype=amp_dtype,
-    )
-    if not quiet:
-        print(
-            f"[codistill] BEFORE (drafter={dev}, amp={amp_name}, scaler={scaler.is_enabled()}) | "
-            f"AL_base={eval_before['al_k4_base']:.4f} AL_swift={eval_before['al_k4_swift']:.4f} "
-            f"min={eval_before['min_al_k4']:.4f} mean={eval_before['mean_al_k4']:.4f}",
-            flush=True,
-        )
-
-    # 2. Decoupled optimizer parameter groups (`attn_mlp`, `fc`, `selector`) + Cosine LR with warmup
-    bb_params = [p for n, p in model.named_parameters() if param_group_kind(n) == "attn_mlp"]
-    fc_params = [p for n, p in model.named_parameters() if param_group_kind(n) == "fc"]
-    sel_params = [p for n, p in model.named_parameters() if param_group_kind(n) == "selector"]
-    opt = torch.optim.AdamW(
-        [
-            {"params": bb_params, "lr": tcfg.lr_bb, "weight_decay": tcfg.weight_decay},
-            {"params": fc_params, "lr": tcfg.lr_fc, "weight_decay": tcfg.weight_decay},
-            {"params": sel_params, "lr": tcfg.lr_sel, "weight_decay": 0.0},
-        ]
+    # Snapshot anchor weights on CPU for exact L2-SP anchoring & decoupled WiSE-FT sweep
+    init_state_cpu = (
+        {k: v.detach().cpu().clone() for k, v in anchor_state_cpu.items()}
+        if anchor_state_cpu is not None
+        else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     )
 
-    def _lr_lambda(step_idx: int) -> float:
-        if tcfg.warmup_steps > 0 and step_idx < tcfg.warmup_steps:
-            return float(step_idx + 1) / float(max(1, tcfg.warmup_steps))
-        prog = float(step_idx - tcfg.warmup_steps) / float(max(1, tcfg.steps - tcfg.warmup_steps))
-        prog = min(max(prog, 0.0), 1.0)
-        return float(tcfg.min_lr_ratio) + 0.5 * (1.0 - float(tcfg.min_lr_ratio)) * (1.0 + math.cos(math.pi * prog))
-
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
-
-    ndraft = min(tcfg.ndraft_train, model.cfg.block_size - 1)
-    slot_w = compute_dpace_weights(ndraft, gamma=tcfg.dpace_gamma, device=dev)
-    replay_buf = DraftOPDReplayBuffer(max_cap=tcfg.opd_replay_cap)
-
-    train_order: List[int] = []
-    train_cursor = 0
-    base_cache_order: List[int] = []
-    base_cache_cursor = 0
-    swift_cache_order: List[int] = []
-    swift_cache_cursor = 0
-
-    def _next_cached_row(mode_req: str) -> Tuple[OnlineTeacherBatch, int]:
-        nonlocal base_cache_order, base_cache_cursor, swift_cache_order, swift_cache_cursor
-        if mode_req == "swift" and train_swift_cache is not None:
-            if swift_cache_cursor >= len(swift_cache_order):
-                swift_cache_order = list(range(int(train_swift_cache.input_ids.shape[0])))
-                rng.shuffle(swift_cache_order)
-                swift_cache_cursor = 0
-            idx = swift_cache_order[swift_cache_cursor]
-            swift_cache_cursor += 1
-            return train_swift_cache, idx
-        assert train_base_cache is not None
-        if base_cache_cursor >= len(base_cache_order):
-            base_cache_order = list(range(int(train_base_cache.input_ids.shape[0])))
-            rng.shuffle(base_cache_order)
-            base_cache_cursor = 0
-        idx = base_cache_order[base_cache_cursor]
-        base_cache_cursor += 1
-        return train_base_cache, idx
-
-    def _next_online_sweep() -> OnlineTeacherBatch:
-        nonlocal train_order, train_cursor
-        want = max(2, int(tcfg.seqs_per_sweep))
-        idxs: List[int] = []
-        for _ in range(want):
-            if train_cursor >= len(train_order):
-                train_order = list(range(n_tr))
-                rng.shuffle(train_order)
-                train_cursor = 0
-            idxs.append(train_order[train_cursor])
-            train_cursor += 1
-        n_sw = max(1, int(round(want * float(tcfg.swift_ratio)))) if tcfg.swift_ratio > 0.0 else 0
-        n_sw = min(n_sw, want - 1) if want > 1 and tcfg.swift_ratio < 1.0 else n_sw
-        modes = ["swift"] * n_sw + ["base"] * (want - n_sw)
-        rng.shuffle(modes)
-        return teacher.generate_batch(
-            train_ids[idxs],
-            [train_domains[i] for i in idxs],
-            modes,
-            top_k=tcfg.teacher_top_k,
-            micro_bs=tcfg.teacher_micro_bs,
+    # Optional Harmony W4Q8 per-group STE QAT + EMA + torch.compile
+    qat_session: Optional[v6a.W4Q8QATSession] = (
+        v6a.W4Q8QATSession(
+            model,
+            use_fwht_signs=tcfg.qat_fwht_signs,
+            quantize_activations=tcfg.qat_act_q8,
         )
+        if tcfg.w4q8_qat
+        else None
+    )
+    ema: Optional[v6a.ModelEMA] = (
+        v6a.ModelEMA(model, decay=tcfg.ema_decay, store_on_cpu=True)
+        if float(tcfg.ema_decay) > 0.0
+        else None
+    )
+    layer_runner: Callable[..., torch.Tensor] = _run_dflash2_layer
+    compiled_active = False
+    if tcfg.use_compile and dev.type == "cuda" and hasattr(torch, "compile"):
+        try:
+            layer_runner = torch.compile(_run_dflash2_layer, dynamic=True)
+            compiled_active = True
+        except Exception as exc:  # pragma: no cover
+            if not quiet:
+                print(f"[codistill] WARNING: torch.compile unavailable ({exc}); using eager forward.", flush=True)
 
-    sweep_batch: Optional[OnlineTeacherBatch] = None
-    sweep_pos = 0
-    history: List[Dict[str, Any]] = []
-    val_history: List[Dict[str, Any]] = []
-    best_live_score = -1.0
-    best_live_state_cpu: Optional[Dict[str, torch.Tensor]] = None
-
-    model.train()
-    for step in range(1, tcfg.steps + 1):
-        opt.zero_grad(set_to_none=True)
-        step_loss_sum = 0.0
-        step_ce_sum = 0.0
-        step_fkl_sum = 0.0
-        step_rkl_sum = 0.0
-        step_sel_sum = 0.0
-        step_base_cnt = 0
-        step_swift_cnt = 0
-        opd_err_rates: Dict[str, List[float]] = {"base": [], "swift": []}
-
-        # Accumulate `grad_accum` sequences (alternating Base & Swift)
-        micro_count = max(1, int(tcfg.grad_accum))
-        replay_items = replay_buf.sample(tcfg.opd_replay_per_step, rng, swift_ratio=tcfg.swift_ratio)
-        total_micro_units = micro_count + (1 if replay_items else 0)
-
-        cached_step_modes: List[str] = []
-        if train_base_cache is not None:
-            n_sw_step = (
-                max(1, int(round(micro_count * float(tcfg.swift_ratio))))
-                if (tcfg.swift_ratio > 0.0 and train_swift_cache is not None)
-                else 0
-            )
-            if micro_count > 1 and tcfg.swift_ratio < 1.0:
-                n_sw_step = min(n_sw_step, micro_count - 1)
-            cached_step_modes = ["swift"] * n_sw_step + ["base"] * (micro_count - n_sw_step)
-            rng.shuffle(cached_step_modes)
-
-        for m_idx in range(micro_count):
-            if train_base_cache is not None:
-                active_batch, row_i = _next_cached_row(cached_step_modes[m_idx])
-            else:
-                if sweep_batch is None or sweep_pos >= int(sweep_batch.input_ids.shape[0]):
-                    sweep_batch = _next_online_sweep()
-                    sweep_pos = 0
-                active_batch = sweep_batch
-                row_i = sweep_pos
-                sweep_pos += 1
-
-            mode_i = active_batch.modes[row_i]
-            dom_i = active_batch.domains[row_i]
-            if mode_i == "swift":
-                step_swift_cnt += 1
-            else:
-                step_base_cnt += 1
-
-            inp_row = active_batch.input_ids[row_i]
-            tgt_gr_row = active_batch.target_greedy[row_i]
-            tgt_tid_row = active_batch.target_top_ids[row_i]
-            tgt_tlg_row = active_batch.target_top_logits[row_i]
-            ctx_taps_dev = active_batch.taps[row_i].to(device=dev, dtype=model_dtype, non_blocking=(dev.type == "cuda"))
-            S = int(inp_row.shape[0])
-
-            min_p = min(32, max(4, S // 4))
-            cand_pos = list(range(min_p, S - model.cfg.block_size, max(4, tcfg.anchor_stride)))
-            if not cand_pos:
-                cand_pos = [max(1, min(min_p, S - ndraft - 1))]
-
-            # Draft-OPD: probe current drafter disagreement & oversample error positions (chunked <= lm_chunk_tokens!)
-            with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_autocast):
-                chosen_anchors, hard_scored, err_rate = select_draft_opd_anchors(
-                    model, ctx_taps_dev, inp_row, tgt_gr_row, embed_fn, lm_w_dev,
-                    cand_pos, n_select=tcfg.anchors_per_seq, ndraft=ndraft,
-                    error_frac=tcfg.opd_error_frac, rng=rng,
-                    lm_chunk_tokens=tcfg.lm_chunk_tokens,
-                )
-            opd_err_rates[mode_i].append(err_rate)
-
-            # Enqueue top-2 hardest disagreement anchors into bounded in-RAM replay ring
-            for h_pos, h_score in hard_scored[:2]:
-                w_lo = max(0, h_pos - tcfg.opd_ctx_window)
-                replay_buf.add(HardAnchorReplayItem(
-                    mode=mode_i,
-                    domain=dom_i,
-                    ctx_taps_win=active_batch.taps[row_i, w_lo:h_pos].clone(),
-                    local_anchor_pos=h_pos - w_lo,
-                    anchor_tok=int(inp_row[h_pos].item()),
-                    target_greedy=tgt_gr_row[h_pos:h_pos + ndraft].clone(),
-                    target_top_ids=tgt_tid_row[h_pos:h_pos + ndraft].clone(),
-                    target_top_logits=tgt_tlg_row[h_pos:h_pos + ndraft].clone(),
-                    disagreement_score=h_score,
-                ))
-
-            # Forward in AMP (FP16/BF16 Tensor Cores) + exact <=256-tok chunked FP32 lm_head CE/KL backward!
-            with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_autocast):
-                kvs = model.precompute_ctx_kv(ctx_taps_dev)
-                fn_list: List[torch.Tensor] = []
-                anc_toks: List[int] = []
-                for pos in chosen_anchors:
-                    anchor_tok = int(inp_row[pos].item())
-                    blk_toks = [anchor_tok] + [model.cfg.mask_token_id] * (model.cfg.block_size - 1)
-                    blk_embs = embed_fn(blk_toks)
-                    fn = forward_block_from_kv_train(
-                        model, kvs, pos, blk_embs,
-                        ndraft=ndraft, grad_checkpoint=tcfg.grad_checkpoint,
-                    )
-                    fn_list.append(fn)
-                    anc_toks.append(anchor_tok)
-                all_fn = torch.stack(fn_list, dim=0)  # [N_anc, ndraft, D]
-
-            tgt_gr_b = torch.stack([tgt_gr_row[p:p + ndraft] for p in chosen_anchors], dim=0)
-            tgt_id_b = torch.stack([tgt_tid_row[p:p + ndraft] for p in chosen_anchors], dim=0)
-            tgt_lg_b = torch.stack([tgt_tlg_row[p:p + ndraft] for p in chosen_anchors], dim=0)
-
-            seq_loss_val, m_seq = chunked_lm_loss_backward(
-                model, all_fn, anc_toks, tgt_gr_b, tgt_id_b, tgt_lg_b,
-                lm_w_dev, slot_w, tcfg, scaler, float(total_micro_units),
-            )
-            step_loss_sum += seq_loss_val / float(total_micro_units)
-            step_ce_sum += m_seq["loss_ce"]
-            step_fkl_sum += m_seq["loss_fkl"]
-            step_rkl_sum += m_seq["loss_rkl"]
-            step_sel_sum += m_seq["loss_sel"]
-            del all_fn, fn_list, kvs
-
-        # Cross-step Draft-OPD hard-anchor replay micro-batch (backward per item so logit VRAM stays <= 1 anchor!)
-        if replay_items:
-            rep_denom = float(len(replay_items) * total_micro_units)
-            for r_item in replay_items:
-                l_r, _ = _train_step_on_replay_item(
-                    model, r_item, embed_fn, lm_w_dev, slot_w, tcfg, dev, use_autocast, amp_dtype, model_dtype
-                )
-                scaled_r = l_r / rep_denom
-                if not torch.isfinite(scaled_r):
-                    raise FloatingPointError(f"Non-finite Draft-OPD replay loss at step {step}")
-                scaler.scale(scaled_r).backward()
-                step_loss_sum += float(l_r.detach().item()) / rep_denom
-                del l_r, scaled_r
-
-        # Clean GradScaler unscale -> clip_grad_norm_ -> step -> update (safe for V100 FP16!)
-        scaler.unscale_(opt)
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip).item())
-        scaler_skipped = False
-        if scaler.is_enabled():
-            scale_before = float(scaler.get_scale())
-            scaler.step(opt)
-            scaler.update()
-            scale_after = float(scaler.get_scale())
-            scaler_skipped = (not math.isfinite(grad_norm)) or (scale_after < scale_before)
-            if not scaler_skipped:
-                sched.step()
-        else:
-            if not math.isfinite(grad_norm):
-                raise FloatingPointError(f"Non-finite gradient norm at step {step}: {grad_norm}")
-            opt.step()
-            sched.step()
-
-        step_rec = {
-            "step": step,
-            "loss": round(step_loss_sum, 5),
-            "loss_ce": round(step_ce_sum / micro_count, 5),
-            "loss_fkl": round(step_fkl_sum / micro_count, 5),
-            "loss_rkl": round(step_rkl_sum / micro_count, 5),
-            "loss_sel": round(step_sel_sum / micro_count, 5),
-            "grad_norm": round(grad_norm, 4) if math.isfinite(grad_norm) else None,
-            "scaler_scale": float(scaler.get_scale()) if scaler.is_enabled() else 1.0,
-            "scaler_skipped": bool(scaler_skipped),
-            "lr_bb": float(opt.param_groups[0]["lr"]),
-            "lr_fc": float(opt.param_groups[1]["lr"]),
-            "lr_sel": float(opt.param_groups[2]["lr"]),
-            "n_base": step_base_cnt,
-            "n_swift": step_swift_cnt,
-            "opd_err_base": round(float(np.mean(opd_err_rates["base"])), 4) if opd_err_rates["base"] else None,
-            "opd_err_swift": round(float(np.mean(opd_err_rates["swift"])), 4) if opd_err_rates["swift"] else None,
-            "opd_replay_len": len(replay_buf),
-        }
-        history.append(step_rec)
-
-        if not quiet and (step == 1 or step % max(1, min(10, tcfg.eval_every)) == 0 or step == tcfg.steps):
-            gn_str = f"{step_rec['grad_norm']:.2f}" if step_rec["grad_norm"] is not None else "SKIP"
+    qat_patched_count = 0
+    if qat_session is not None:
+        qat_patched_count = len(qat_session.enable())
+        if not quiet:
             print(
-                f"  [step {step:4d}/{tcfg.steps}] loss={step_rec['loss']:.4f} "
-                f"(ce={step_rec['loss_ce']:.3f} fkl={step_rec['loss_fkl']:.3f} rkl={step_rec['loss_rkl']:.3f}) "
-                f"gnorm={gn_str} mix={step_base_cnt}B/{step_swift_cnt}S "
-                f"opd_buf={len(replay_buf)}",
+                f"[codistill] Enabled exact Harmony W4Q8 STE QAT on {qat_patched_count} backbone linears "
+                f"(act_q8={tcfg.qat_act_q8}, fwht_signs={tcfg.qat_fwht_signs})",
                 flush=True,
             )
 
-        if (tcfg.eval_every > 0 and step % tcfg.eval_every == 0) or step == tcfg.steps:
-            ev = evaluate_dual_base_swift(
-                model, val_base, val_swift, embed_fn, lm_w_dev,
-                anchor_stride=tcfg.val_anchor_stride, max_anchors_per_seq=tcfg.val_anchors_per_seq,
-                amp_dtype=amp_dtype,
+    try:
+        eval_before = evaluate_dual_base_swift(
+            model, val_base, val_swift, embed_fn, lm_w_dev,
+            anchor_stride=tcfg.val_anchor_stride, max_anchors_per_seq=tcfg.val_anchors_per_seq,
+            amp_dtype=amp_dtype,
+        )
+        if not quiet:
+            print(
+                f"[codistill] BEFORE (drafter={dev}, amp={amp_name}, scaler={scaler.is_enabled()}, "
+                f"w4q8_qat={tcfg.w4q8_qat}, rkl={tcfg.rkl_mode}, ema={tcfg.ema_decay}) | "
+                f"AL_base={eval_before['al_k4_base']:.4f} AL_swift={eval_before['al_k4_swift']:.4f} "
+                f"min={eval_before['min_al_k4']:.4f} mean={eval_before['mean_al_k4']:.4f}",
+                flush=True,
             )
-            score = float(ev["min_al_k4"]) + float(tcfg.wise_mean_tiebreak) * float(ev["mean_al_k4"])
-            val_history.append({"step": step, **ev, "score": round(score, 5)})
-            if score > best_live_score:
-                best_live_score = score
-                best_live_state_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            if not quiet:
+
+        # 2. Decoupled optimizer parameter groups (`attn_mlp`, `fc`, `selector`) + Cosine LR with warmup
+        bb_params = [p for n, p in model.named_parameters() if param_group_kind(n) == "attn_mlp"]
+        fc_params = [p for n, p in model.named_parameters() if param_group_kind(n) == "fc"]
+        sel_params = [p for n, p in model.named_parameters() if param_group_kind(n) == "selector"]
+        opt = torch.optim.AdamW(
+            [
+                {"params": bb_params, "lr": tcfg.lr_bb, "weight_decay": tcfg.weight_decay},
+                {"params": fc_params, "lr": tcfg.lr_fc, "weight_decay": tcfg.weight_decay},
+                {"params": sel_params, "lr": tcfg.lr_sel, "weight_decay": 0.0},
+            ]
+        )
+
+        def _lr_lambda(step_idx: int) -> float:
+            if tcfg.warmup_steps > 0 and step_idx < tcfg.warmup_steps:
+                return float(step_idx + 1) / float(max(1, tcfg.warmup_steps))
+            prog = float(step_idx - tcfg.warmup_steps) / float(max(1, tcfg.steps - tcfg.warmup_steps))
+            prog = min(max(prog, 0.0), 1.0)
+            return float(tcfg.min_lr_ratio) + 0.5 * (1.0 - float(tcfg.min_lr_ratio)) * (1.0 + math.cos(math.pi * prog))
+
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
+
+        ndraft = min(tcfg.ndraft_train, model.cfg.block_size - 1)
+        slot_w = compute_dpace_weights(ndraft, gamma=tcfg.dpace_gamma, device=dev)
+        replay_buf = DraftOPDReplayBuffer(max_cap=tcfg.opd_replay_cap)
+
+        train_order: List[int] = []
+        train_cursor = 0
+        base_cache_order: List[int] = []
+        base_cache_cursor = 0
+        swift_cache_order: List[int] = []
+        swift_cache_cursor = 0
+
+        def _next_cached_row(mode_req: str) -> Tuple[OnlineTeacherBatch, int]:
+            nonlocal base_cache_order, base_cache_cursor, swift_cache_order, swift_cache_cursor
+            if mode_req == "swift" and train_swift_cache is not None:
+                if swift_cache_cursor >= len(swift_cache_order):
+                    swift_cache_order = list(range(int(train_swift_cache.input_ids.shape[0])))
+                    rng.shuffle(swift_cache_order)
+                    swift_cache_cursor = 0
+                idx = swift_cache_order[swift_cache_cursor]
+                swift_cache_cursor += 1
+                return train_swift_cache, idx
+            assert train_base_cache is not None
+            if base_cache_cursor >= len(base_cache_order):
+                base_cache_order = list(range(int(train_base_cache.input_ids.shape[0])))
+                rng.shuffle(base_cache_order)
+                base_cache_cursor = 0
+            idx = base_cache_order[base_cache_cursor]
+            base_cache_cursor += 1
+            return train_base_cache, idx
+
+        def _next_online_sweep() -> OnlineTeacherBatch:
+            nonlocal train_order, train_cursor
+            want = max(2, int(tcfg.seqs_per_sweep))
+            idxs: List[int] = []
+            for _ in range(want):
+                if train_cursor >= len(train_order):
+                    train_order = list(range(n_tr))
+                    rng.shuffle(train_order)
+                    train_cursor = 0
+                idxs.append(train_order[train_cursor])
+                train_cursor += 1
+            n_sw = max(1, int(round(want * float(tcfg.swift_ratio)))) if tcfg.swift_ratio > 0.0 else 0
+            n_sw = min(n_sw, want - 1) if want > 1 and tcfg.swift_ratio < 1.0 else n_sw
+            modes = ["swift"] * n_sw + ["base"] * (want - n_sw)
+            rng.shuffle(modes)
+            return _fetch_teacher_batch(
+                train_ids[idxs],
+                [train_domains[i] for i in idxs],
+                modes,
+            )
+
+        sweep_batch: Optional[OnlineTeacherBatch] = None
+        sweep_pos = 0
+        history: List[Dict[str, Any]] = []
+        val_history: List[Dict[str, Any]] = []
+        best_live_score = -1.0
+        best_live_state_cpu: Optional[Dict[str, torch.Tensor]] = None
+
+        model.train()
+        for step in range(1, tcfg.steps + 1):
+            opt.zero_grad(set_to_none=True)
+            step_loss_sum = 0.0
+            step_ce_sum = 0.0
+            step_fkl_sum = 0.0
+            step_rkl_sum = 0.0
+            step_eal_sum = 0.0
+            step_margin_sum = 0.0
+            step_l2sp_val = 0.0
+            step_sel_sum = 0.0
+            step_base_cnt = 0
+            step_swift_cnt = 0
+            opd_err_rates: Dict[str, List[float]] = {"base": [], "swift": []}
+
+            # Accumulate `grad_accum` sequences (alternating Base & Swift)
+            micro_count = max(1, int(tcfg.grad_accum))
+            replay_items = replay_buf.sample(tcfg.opd_replay_per_step, rng, swift_ratio=tcfg.swift_ratio)
+            total_micro_units = micro_count + (1 if replay_items else 0)
+
+            cached_step_modes: List[str] = []
+            if train_base_cache is not None:
+                n_sw_step = (
+                    max(1, int(round(micro_count * float(tcfg.swift_ratio))))
+                    if (tcfg.swift_ratio > 0.0 and train_swift_cache is not None)
+                    else 0
+                )
+                if micro_count > 1 and tcfg.swift_ratio < 1.0:
+                    n_sw_step = min(n_sw_step, micro_count - 1)
+                cached_step_modes = ["swift"] * n_sw_step + ["base"] * (micro_count - n_sw_step)
+                rng.shuffle(cached_step_modes)
+
+            for m_idx in range(micro_count):
+                if train_base_cache is not None:
+                    active_batch, row_i = _next_cached_row(cached_step_modes[m_idx])
+                else:
+                    if sweep_batch is None or sweep_pos >= int(sweep_batch.input_ids.shape[0]):
+                        sweep_batch = _next_online_sweep()
+                        sweep_pos = 0
+                    active_batch = sweep_batch
+                    row_i = sweep_pos
+                    sweep_pos += 1
+
+                mode_i = active_batch.modes[row_i]
+                dom_i = active_batch.domains[row_i]
+                if mode_i == "swift":
+                    step_swift_cnt += 1
+                else:
+                    step_base_cnt += 1
+
+                inp_row = active_batch.input_ids[row_i]
+                tgt_gr_row = active_batch.target_greedy[row_i]
+                tgt_tid_row = active_batch.target_top_ids[row_i]
+                tgt_tlg_row = active_batch.target_top_logits[row_i]
+                ctx_taps_dev = active_batch.taps[row_i].to(device=dev, dtype=model_dtype, non_blocking=(dev.type == "cuda"))
+                S = int(inp_row.shape[0])
+
+                min_p = min(32, max(4, S // 4))
+                cand_pos = list(range(min_p, S - model.cfg.block_size, max(4, tcfg.anchor_stride)))
+                if not cand_pos:
+                    cand_pos = [max(1, min(min_p, S - ndraft - 1))]
+
+                # Draft-OPD: probe current drafter disagreement & oversample error positions (chunked <= lm_chunk_tokens!)
+                with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_autocast):
+                    chosen_anchors, hard_scored, err_rate = select_draft_opd_anchors(
+                        model, ctx_taps_dev, inp_row, tgt_gr_row, embed_fn, lm_w_dev,
+                        cand_pos, n_select=tcfg.anchors_per_seq, ndraft=ndraft,
+                        error_frac=tcfg.opd_error_frac, rng=rng,
+                        lm_chunk_tokens=tcfg.lm_chunk_tokens,
+                    )
+                opd_err_rates[mode_i].append(err_rate)
+
+                # Enqueue top-2 hardest disagreement anchors into bounded in-RAM replay ring
+                for h_pos, h_score in hard_scored[:2]:
+                    w_lo = max(0, h_pos - tcfg.opd_ctx_window)
+                    replay_buf.add(HardAnchorReplayItem(
+                        mode=mode_i,
+                        domain=dom_i,
+                        ctx_taps_win=active_batch.taps[row_i, w_lo:h_pos].clone(),
+                        local_anchor_pos=h_pos - w_lo,
+                        anchor_tok=int(inp_row[h_pos].item()),
+                        target_greedy=tgt_gr_row[h_pos:h_pos + ndraft].clone(),
+                        target_top_ids=tgt_tid_row[h_pos:h_pos + ndraft].clone(),
+                        target_top_logits=tgt_tlg_row[h_pos:h_pos + ndraft].clone(),
+                        disagreement_score=h_score,
+                    ))
+
+                # Forward in AMP (FP16/BF16 Tensor Cores) + exact <=256-tok chunked FP32 lm_head CE/KL/EAL/Margin backward!
+                with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_autocast):
+                    kvs = model.precompute_ctx_kv(ctx_taps_dev)
+                    fn_list: List[torch.Tensor] = []
+                    anc_toks: List[int] = []
+                    for pos in chosen_anchors:
+                        anchor_tok = int(inp_row[pos].item())
+                        blk_toks = [anchor_tok] + [model.cfg.mask_token_id] * (model.cfg.block_size - 1)
+                        blk_embs = embed_fn(blk_toks)
+                        fn = forward_block_from_kv_train(
+                            model, kvs, pos, blk_embs,
+                            ndraft=ndraft, grad_checkpoint=tcfg.grad_checkpoint,
+                            layer_runner=layer_runner,
+                        )
+                        fn_list.append(fn)
+                        anc_toks.append(anchor_tok)
+                    all_fn = torch.stack(fn_list, dim=0)  # [N_anc, ndraft, D]
+
+                tgt_gr_b = torch.stack([tgt_gr_row[p:p + ndraft] for p in chosen_anchors], dim=0)
+                tgt_id_b = torch.stack([tgt_tid_row[p:p + ndraft] for p in chosen_anchors], dim=0)
+                tgt_lg_b = torch.stack([tgt_tlg_row[p:p + ndraft] for p in chosen_anchors], dim=0)
+
+                seq_loss_val, m_seq = chunked_lm_loss_backward(
+                    model, all_fn, anc_toks, tgt_gr_b, tgt_id_b, tgt_lg_b,
+                    lm_w_dev, slot_w, tcfg, scaler, float(total_micro_units),
+                )
+                step_loss_sum += seq_loss_val / float(total_micro_units)
+                step_ce_sum += m_seq["loss_ce"]
+                step_fkl_sum += m_seq["loss_fkl"]
+                step_rkl_sum += m_seq["loss_rkl"]
+                step_eal_sum += m_seq["loss_eal"]
+                step_margin_sum += m_seq["loss_margin"]
+                step_sel_sum += m_seq["loss_sel"]
+                del all_fn, fn_list, kvs
+
+            # Cross-step Draft-OPD hard-anchor replay micro-batch (backward per item so logit VRAM stays <= 1 anchor!)
+            if replay_items:
+                rep_denom = float(len(replay_items) * total_micro_units)
+                for r_item in replay_items:
+                    l_r, _ = _train_step_on_replay_item(
+                        model, r_item, embed_fn, lm_w_dev, slot_w, tcfg, dev, use_autocast, amp_dtype, model_dtype,
+                        layer_runner=layer_runner,
+                    )
+                    scaled_r = l_r / rep_denom
+                    if not torch.isfinite(scaled_r):
+                        raise FloatingPointError(f"Non-finite Draft-OPD replay loss at step {step}")
+                    scaler.scale(scaled_r).backward()
+                    step_loss_sum += float(l_r.detach().item()) / rep_denom
+                    del l_r, scaled_r
+
+            # Optional L2-SP anchoring penalty keeping fine-tuned draft close to base anchor weights
+            if float(tcfg.l2sp_weight) > 0.0:
+                l_l2sp = v6a.compute_l2sp_penalty(model, init_state_cpu, l2sp_weight=tcfg.l2sp_weight)
+                if not torch.isfinite(l_l2sp):
+                    raise FloatingPointError(f"Non-finite L2-SP penalty at step {step}")
+                scaler.scale(l_l2sp).backward()
+                step_l2sp_val = float(l_l2sp.detach().item())
+                step_loss_sum += step_l2sp_val
+                del l_l2sp
+
+            # Clean GradScaler unscale -> clip_grad_norm_ -> step -> update (safe for V100 FP16!)
+            scaler.unscale_(opt)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip).item())
+            scaler_skipped = False
+            ema_eff = 0.0
+            if scaler.is_enabled():
+                scale_before = float(scaler.get_scale())
+                scaler.step(opt)
+                scaler.update()
+                scale_after = float(scaler.get_scale())
+                scaler_skipped = (not math.isfinite(grad_norm)) or (scale_after < scale_before)
+                if not scaler_skipped:
+                    sched.step()
+                    if ema is not None:
+                        ema_eff = ema.update(model)
+            else:
+                if not math.isfinite(grad_norm):
+                    raise FloatingPointError(f"Non-finite gradient norm at step {step}: {grad_norm}")
+                opt.step()
+                sched.step()
+                if ema is not None:
+                    ema_eff = ema.update(model)
+
+            step_rec = {
+                "step": step,
+                "loss": round(step_loss_sum, 5),
+                "loss_ce": round(step_ce_sum / micro_count, 5),
+                "loss_fkl": round(step_fkl_sum / micro_count, 5),
+                "loss_rkl": round(step_rkl_sum / micro_count, 5),
+                "loss_eal": round(step_eal_sum / micro_count, 5),
+                "loss_margin": round(step_margin_sum / micro_count, 5),
+                "loss_l2sp": round(step_l2sp_val, 6),
+                "loss_sel": round(step_sel_sum / micro_count, 5),
+                "ema_decay_eff": round(ema_eff, 6),
+                "grad_norm": round(grad_norm, 4) if math.isfinite(grad_norm) else None,
+                "scaler_scale": float(scaler.get_scale()) if scaler.is_enabled() else 1.0,
+                "scaler_skipped": bool(scaler_skipped),
+                "lr_bb": float(opt.param_groups[0]["lr"]),
+                "lr_fc": float(opt.param_groups[1]["lr"]),
+                "lr_sel": float(opt.param_groups[2]["lr"]),
+                "n_base": step_base_cnt,
+                "n_swift": step_swift_cnt,
+                "opd_err_base": round(float(np.mean(opd_err_rates["base"])), 4) if opd_err_rates["base"] else None,
+                "opd_err_swift": round(float(np.mean(opd_err_rates["swift"])), 4) if opd_err_rates["swift"] else None,
+                "opd_replay_len": len(replay_buf),
+            }
+            history.append(step_rec)
+
+            if not quiet and (step == 1 or step % max(1, min(10, tcfg.eval_every)) == 0 or step == tcfg.steps):
+                gn_str = f"{step_rec['grad_norm']:.2f}" if step_rec["grad_norm"] is not None else "SKIP"
                 print(
-                    f"  [VAL step {step:4d}] AL_base={ev['al_k4_base']:.4f} AL_swift={ev['al_k4_swift']:.4f} "
-                    f"min={ev['min_al_k4']:.4f} mean={ev['mean_al_k4']:.4f} (best_score={best_live_score:.4f})",
+                    f"  [step {step:4d}/{tcfg.steps}] loss={step_rec['loss']:.4f} "
+                    f"(ce={step_rec['loss_ce']:.3f} fkl={step_rec['loss_fkl']:.3f} rkl={step_rec['loss_rkl']:.3f} "
+                    f"eal={step_rec['loss_eal']:.3f} mgn={step_rec['loss_margin']:.3f}) "
+                    f"gnorm={gn_str} mix={step_base_cnt}B/{step_swift_cnt}S "
+                    f"opd_buf={len(replay_buf)}",
                     flush=True,
                 )
-            model.train()
 
-        if tcfg.save_every > 0 and step % tcfg.save_every == 0 and step < tcfg.steps:
-            save_hf_drafter_checkpoint(
-                model, out_dir / f"ckpt_step_{step:04d}",
-                base_config_dict=base_config_dict,
-                metadata={"step": step, "last_step_rec": step_rec},
+            if (tcfg.eval_every > 0 and step % tcfg.eval_every == 0) or step == tcfg.steps:
+                eval_ctx = ema.swap_into(model) if ema is not None else contextlib.nullcontext()
+                with eval_ctx:
+                    ev = evaluate_dual_base_swift(
+                        model, val_base, val_swift, embed_fn, lm_w_dev,
+                        anchor_stride=tcfg.val_anchor_stride, max_anchors_per_seq=tcfg.val_anchors_per_seq,
+                        amp_dtype=amp_dtype,
+                    )
+                    score = float(ev["min_al_k4"]) + float(tcfg.wise_mean_tiebreak) * float(ev["mean_al_k4"])
+                    val_history.append({"step": step, **ev, "score": round(score, 5), "used_ema": bool(ema is not None)})
+                    if score > best_live_score:
+                        best_live_score = score
+                        best_live_state_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                if not quiet:
+                    print(
+                        f"  [VAL step {step:4d}] AL_base={ev['al_k4_base']:.4f} AL_swift={ev['al_k4_swift']:.4f} "
+                        f"min={ev['min_al_k4']:.4f} mean={ev['mean_al_k4']:.4f} (best_score={best_live_score:.4f})",
+                        flush=True,
+                    )
+                model.train()
+
+            if tcfg.save_every > 0 and step % tcfg.save_every == 0 and step < tcfg.steps:
+                save_ctx = ema.swap_into(model) if ema is not None else contextlib.nullcontext()
+                with save_ctx:
+                    save_hf_drafter_checkpoint(
+                        model, out_dir / f"ckpt_step_{step:04d}",
+                        base_config_dict=base_config_dict,
+                        metadata={"step": step, "last_step_rec": step_rec, "used_ema": bool(ema is not None)},
+                    )
+
+        # 3. Run Decoupled 2D WiSE-FT Sweep (`alpha_bb x alpha_fc`, `alpha_sel`) using best live (or EMA) weights!
+        if best_live_state_cpu is not None:
+            ft_state_cpu = best_live_state_cpu
+        elif ema is not None:
+            ft_state_cpu = ema.state_dict_cpu()
+        else:
+            ft_state_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+        if not quiet:
+            print(
+                f"[codistill] Running Decoupled WiSE-FT 2D Sweep "
+                f"(alpha_bb={list(tcfg.wise_alpha_bb)} x alpha_fc={list(tcfg.wise_alpha_fc)}) ...",
+                flush=True,
             )
-
-    # 3. Run Decoupled 2D WiSE-FT Sweep (`alpha_bb x alpha_fc`, `alpha_sel`) using best live FT weights!
-    ft_state_cpu = (
-        best_live_state_cpu
-        if best_live_state_cpu is not None
-        else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    )
-    if not quiet:
-        print(
-            f"[codistill] Running Decoupled WiSE-FT 2D Sweep "
-            f"(alpha_bb={list(tcfg.wise_alpha_bb)} x alpha_fc={list(tcfg.wise_alpha_fc)}) ...",
-            flush=True,
+        best_wise_sd_cpu, wise_report = run_decoupled_wise_ft_sweep(
+            model, init_state_cpu, ft_state_cpu, val_base, val_swift, embed_fn, lm_w_dev,
+            alpha_bb_grid=tcfg.wise_alpha_bb,
+            alpha_fc_grid=tcfg.wise_alpha_fc,
+            alpha_sel_grid=tcfg.wise_alpha_sel,
+            mean_tiebreak=tcfg.wise_mean_tiebreak,
+            anchor_stride=tcfg.val_anchor_stride,
+            max_anchors_per_seq=tcfg.val_anchors_per_seq,
+            amp_dtype=amp_dtype,
+            quiet=quiet,
         )
-    best_wise_sd_cpu, wise_report = run_decoupled_wise_ft_sweep(
-        model, init_state_cpu, ft_state_cpu, val_base, val_swift, embed_fn, lm_w_dev,
-        alpha_bb_grid=tcfg.wise_alpha_bb,
-        alpha_fc_grid=tcfg.wise_alpha_fc,
-        alpha_sel_grid=tcfg.wise_alpha_sel,
-        mean_tiebreak=tcfg.wise_mean_tiebreak,
-        anchor_stride=tcfg.val_anchor_stride,
-        max_anchors_per_seq=tcfg.val_anchors_per_seq,
-        amp_dtype=amp_dtype,
-        quiet=quiet,
-    )
+    finally:
+        if qat_session is not None:
+            qat_session.disable()
 
     # 4. Save winning Pareto-optimal HF checkpoint + full JSON training & WiSE-FT report
     win_dir = out_dir / "best_wise_ft_hf"
@@ -2370,6 +2591,10 @@ def run_codistill_training(
         "grad_scaler_enabled": bool(scaler.is_enabled()),
         "drafter_device": str(dev),
         "teacher_device": str(getattr(teacher, "device", dev)),
+        "w4q8_qat_patched_modules": qat_patched_count,
+        "ema_updates": int(ema.num_updates) if ema is not None else 0,
+        "torch_compile_active": bool(compiled_active),
+        "on_policy_rollout": bool(tcfg.on_policy_rollout),
         "vram_accounting": estimate_a100_vram_gib(
             grad_checkpoint=tcfg.grad_checkpoint,
             seqs_per_sweep=tcfg.seqs_per_sweep,
@@ -2404,19 +2629,23 @@ def load_5domain_prompt_ids(
     max_rows: int = 256,
     val_frac: float = 0.15,
     seed: int = 20261214,
+    domain_scheme: str = "v5",
 ) -> Tuple[torch.Tensor, List[str], torch.Tensor, List[str]]:
     """
-    Load balanced 5-domain (`code`, `math`, `reasoning`, `chat`, `agentic`) token sequences
-    and perform a strict document-level stratified train/val split (zero leakage!).
+    Load balanced 5-domain token sequences (`v5`: code/math/reasoning/chat/agentic,
+    `v6b`: code/math/json/arabic/general) and perform a strict document-level stratified
+    train/val split (zero leakage!).
     """
+    classify_fn = v6a.classify_domain_v6b if domain_scheme == "v6b" else classify_domain_5
+    dom_palette = v6a.V6B_DOMAINS if domain_scheme == "v6b" else DOMAINS_5
     if tokens_pt is not None and tokens_pt.is_file():
         obj = torch.load(str(tokens_pt), map_location="cpu", weights_only=False)
         ids = (obj["ids"] if isinstance(obj, dict) else obj)[:max_rows, :seq_len].long().contiguous()
         raw_doms = obj.get("domains") if isinstance(obj, dict) else None
         domains = (
-            [classify_domain_5(raw_doms[i], i) for i in range(ids.shape[0])]
+            [classify_fn(raw_doms[i], i) for i in range(ids.shape[0])]
             if raw_doms is not None
-            else [DOMAINS_5[i % len(DOMAINS_5)] for i in range(ids.shape[0])]
+            else [dom_palette[i % len(dom_palette)] for i in range(ids.shape[0])]
         )
     elif prompts_jsonl is not None and prompts_jsonl.is_file():
         from transformers import AutoTokenizer  # type: ignore[import-not-found]
@@ -2440,7 +2669,7 @@ def load_5domain_prompt_ids(
                 if len(arr) < seq_len:
                     continue
                 rows_ids.append(torch.tensor(arr[:seq_len], dtype=torch.long))
-                domains.append(classify_domain_5(rec.get("domain", rec.get("source", "")), idx))
+                domains.append(classify_fn(rec.get("domain", rec.get("source", "")), idx))
                 if len(rows_ids) >= max_rows:
                     break
         if not rows_ids:
@@ -2471,7 +2700,7 @@ def load_5domain_prompt_ids(
                     if isinstance(_v, (list, tuple)) and _v:
                         raw_meta = _v
                         break
-            doms = [classify_domain_5(raw_meta[i] if i < len(raw_meta) else "", i) for i in range(tok_ids.shape[0])]
+            doms = [classify_fn(raw_meta[i] if i < len(raw_meta) else "", i) for i in range(tok_ids.shape[0])]
             return tok_ids, doms
 
         calib_gz = fitq_repo_dir / "fitq" / "text" / "default_calib.jsonl.gz"
@@ -2584,6 +2813,45 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--opd-replay-cap", type=int, default=64)
     p.add_argument("--opd-replay-per-step", type=int, default=4)
     p.add_argument("--opd-ctx-window", type=int, default=128)
+    # Harmony V6-B Clean-Room Draft Aligner Upgrades (all cleanly toggleable!)
+    p.add_argument("--v6b-align", action="store_true", default=False,
+                   help="Enable Harmony V6-B alignment preset (skewed-RKL, EAL=0.15, margin=0.10, L2-SP=1e-3, EMA=0.995, W4Q8 QAT, v6b domains)")
+    p.add_argument("--rkl-mode", choices=("clipped", "skewed"), default=None,
+                   help="Reverse KL mode: 'clipped' (AdaFlash) or 'skewed' (KL(q||alpha*p+(1-alpha)*q))")
+    p.add_argument("--skew-alpha", type=float, default=0.10,
+                   help="Mixture weight alpha for skewed-reverse KL (default: 0.10)")
+    p.add_argument("--eal-weight", type=float, default=None,
+                   help="Differentiable Expected Accepted Length (EAL) surrogate loss weight (default: 0.0; 0.15 with --v6b-align)")
+    p.add_argument("--eal-temp", type=float, default=1.0,
+                   help="Softmax temperature for differentiable EAL surrogate (default: 1.0)")
+    p.add_argument("--margin-weight", type=float, default=None,
+                   help="Top-1 vs hardest-negative pairwise margin loss weight (default: 0.0; 0.10 with --v6b-align)")
+    p.add_argument("--margin-delta", type=float, default=1.0,
+                   help="Target logit margin between verifier greedy token and hardest negative (default: 1.0)")
+    p.add_argument("--l2sp-weight", type=float, default=None,
+                   help="L2-SP anchor penalty weight toward base draft weights (default: 0.0; 1e-3 with --v6b-align)")
+    p.add_argument("--ema-decay", type=float, default=None,
+                   help="EMA shadow parameter decay (0.0 disables; default: 0.0, 0.995 with --v6b-align)")
+    p.add_argument("--w4q8-qat", dest="w4q8_qat", action="store_true", default=None,
+                   help="Enable exact Harmony W4Q8 per-group STE QAT (W4_G64+FWHT64 + Q8 activations)")
+    p.add_argument("--no-w4q8-qat", dest="w4q8_qat", action="store_false",
+                   help="Disable Harmony W4Q8 STE QAT even when --v6b-align is set")
+    p.add_argument("--no-qat-act-q8", dest="qat_act_q8", action="store_false", default=True,
+                   help="Disable per-token Q8 activation STE inside W4Q8 QAT (weight-only W4 STE)")
+    p.add_argument("--on-policy-rollout", action="store_true", default=False,
+                   help="Generate 100%% bit-exact on-policy greedy verifier rollouts (zero train/test exposure bias)")
+    p.add_argument("--on-policy-gen-tokens", type=int, default=32,
+                   help="Greedy rollout continuation tokens per prompt when --on-policy-rollout is enabled (default: 32)")
+    p.add_argument("--on-policy-eos-id", type=int, default=None,
+                   help="Optional EOS token ID stopping early during on-policy greedy rollouts")
+    p.add_argument("--on-policy-cache-pt", default=None,
+                   help="Optional .pt path to cache/reuse on-policy rollout token trajectories across 2-arm soup runs")
+    p.add_argument("--domain-scheme", choices=("v5", "v6b"), default=None,
+                   help="5-domain stratification bucket scheme: 'v5' or 'v6b' (code/math/json/arabic/general)")
+    p.add_argument("--compile", dest="use_compile", action="store_true", default=False,
+                   help="Enable optional torch.compile acceleration for DFlash2 layers on A100")
+    p.add_argument("--resume-from", default=None,
+                   help="Optional HF checkpoint dir (or model.safetensors) to resume drafter weights from")
     # Precision, Multi-GPU Split, Checkpointing, WiSE-FT Sweep & Export
     p.add_argument("--amp-dtype", choices=("bf16", "fp16", "fp32"), default=None,
                    help="AMP compute dtype: 'bf16' (A100+, auto-falls back to 'fp16' on sm_<80 V100), 'fp16' (+GradScaler), or 'fp32'")
@@ -2653,6 +2921,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Resolve Harmony V6-B alignment toggles (--v6b-align preset cleanly overridden by explicit flags!)
+    v6b_preset = bool(args.v6b_align)
+    rkl_mode = args.rkl_mode if args.rkl_mode is not None else ("skewed" if v6b_preset else "clipped")
+    eal_weight = float(args.eal_weight) if args.eal_weight is not None else (0.15 if v6b_preset else 0.0)
+    margin_weight = float(args.margin_weight) if args.margin_weight is not None else (0.10 if v6b_preset else 0.0)
+    l2sp_weight = float(args.l2sp_weight) if args.l2sp_weight is not None else (1e-3 if v6b_preset else 0.0)
+    ema_decay = float(args.ema_decay) if args.ema_decay is not None else (0.995 if v6b_preset else 0.0)
+    w4q8_qat = bool(args.w4q8_qat) if args.w4q8_qat is not None else v6b_preset
+    domain_scheme = args.domain_scheme if args.domain_scheme is not None else ("v6b" if (v6b_preset or args.on_policy_rollout) else "v5")
+
     tcfg = CodistillConfig(
         steps=args.steps,
         grad_accum=args.grad_accum,
@@ -2697,6 +2975,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cache_teacher_ram=bool(args.cache_teacher_ram),
         dump_final_hidden=args.dump_final_hidden,
         dump_final_hidden_count=int(args.dump_final_hidden_count),
+        rkl_mode=rkl_mode,
+        skew_alpha=float(args.skew_alpha),
+        eal_weight=eal_weight,
+        eal_temp=float(args.eal_temp),
+        margin_weight=margin_weight,
+        margin_delta=float(args.margin_delta),
+        l2sp_weight=l2sp_weight,
+        ema_decay=ema_decay,
+        w4q8_qat=w4q8_qat,
+        qat_act_q8=bool(args.qat_act_q8),
+        qat_fwht_signs=bool(args.fwht_signs),
+        on_policy_rollout=bool(args.on_policy_rollout),
+        on_policy_gen_tokens=int(args.on_policy_gen_tokens),
+        on_policy_eos_id=args.on_policy_eos_id,
+        on_policy_cache_pt=args.on_policy_cache_pt,
+        use_compile=bool(args.use_compile),
+        resume_from=args.resume_from,
     )
 
     split_2gpu = (str(teacher_dev) != str(drafter_dev))
@@ -2751,8 +3046,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_rows=args.max_rows,
         val_frac=args.val_frac,
         seed=tcfg.seed,
+        domain_scheme=domain_scheme,
     )
-    print(f"[codistill] Loaded train={tuple(tr_ids.shape)} val={tuple(va_ids.shape)} (5-domain stratified)", flush=True)
+    print(f"[codistill] Loaded train={tuple(tr_ids.shape)} val={tuple(va_ids.shape)} ({domain_scheme} 5-domain stratified)", flush=True)
 
     # 3. Initialize 5-layer OceanZ DFlash2 drafter on `drafter_dev` (FP32 master weights for FP16 GradScaler & clean updates!)
     from safetensors.torch import load_file  # noqa: WPS433
@@ -2761,11 +3057,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     d_cfg = g4.DFlash2Config.from_json_dict(raw_cfg_dict)
     drafter = g4.DFlash2DraftNet(d_cfg).to(drafter_dev)
     drafter.load_hf_state_dict(load_file(str(st_p), device="cpu"))
+    # Snapshot true base draft anchor weights BEFORE applying optional --resume-from checkpoint!
+    anchor_state_cpu = {k: v.detach().cpu().clone() for k, v in drafter.state_dict().items()}
+    if args.resume_from:
+        res_p = Path(args.resume_from)
+        res_st = res_p / "model.safetensors" if res_p.is_dir() else res_p
+        if not res_st.is_file():
+            raise FileNotFoundError(f"--resume-from checkpoint not found: {res_st}")
+        drafter.load_hf_state_dict(load_file(str(res_st), device="cpu"))
+        print(f"[codistill] Resumed drafter weights from {res_st} (L2-SP/WiSE-FT anchored to {args.drafter_repo})", flush=True)
     # Keep FP32 master weights when FP16/FP32 (mandatory for GradScaler) and even on BF16 (~1.47 GiB)
     master_dt = torch.float32 if (use_scaler or drafter_amp_name == "fp32") else torch.bfloat16
     drafter.to(device=drafter_dev, dtype=master_dt)
 
-    # 4. Initialize Track-2 Online Co-Resident V5-A Teacher on `teacher_dev`
+    # 4. Initialize Track-2 Online Co-Resident V5-A/V6-B Teacher on `teacher_dev`
     teacher = FitqOnlineCoResidentTeacher(
         fitq_repo_dir=Path(args.fitq_repo),
         model_dir=Path(args.model_dir),
@@ -2790,6 +3095,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tcfg=tcfg,
             out_dir=out_dir,
             base_config_dict=raw_cfg_dict,
+            anchor_state_cpu=anchor_state_cpu,
         )
 
         # 5. Export winning WiSE-FT checkpoint to W4Q8 .q4d (+ optional W3_G64 GPTQ/GSQ gate)

@@ -5,11 +5,17 @@
 #   + static v81/G0/pic/libgcc.a libm.a => ZERO NEEDED shared libs (fixes 0x80000406!).
 #
 # Runs inside Docker: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
-# Usage: HEXAGON_ARCH=v81|v79 bash /work/dsp/build_dsp.sh [all|sim|host-ref|clean]
+# Usage: HEXAGON_ARCH=v81|v79|v85 bash /work/dsp/build_dsp.sh [all|sim|host-ref|clean]
 set -euo pipefail
 
 HEXAGON_ARCH="${HEXAGON_ARCH:-v81}"
 case "${HEXAGON_ARCH}" in
+    v85)
+        ARCH_MFLAG="-mv85"
+        SIM_MFLAG="--mv85"
+        QURT_COMPUTE="computev85"
+        ELF_EFLAG="0x85"
+        ;;
     v81)
         ARCH_MFLAG="-mv81"
         SIM_MFLAG="--mv81"
@@ -23,7 +29,7 @@ case "${HEXAGON_ARCH}" in
         ELF_EFLAG="0x79"
         ;;
     *)
-        echo "ERROR: unsupported HEXAGON_ARCH=${HEXAGON_ARCH} (expected v81 or v79)" >&2
+        echo "ERROR: unsupported HEXAGON_ARCH=${HEXAGON_ARCH} (expected v85, v81, or v79)" >&2
         exit 1
         ;;
 esac
@@ -79,6 +85,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/qsa_attn.c"
         "${SCRIPT_DIR}/moe_fused.c"
         "${SCRIPT_DIR}/spec_draft.c"
+        "${SCRIPT_DIR}/spec_dfly2.c"
         "${SCRIPT_DIR}/vision_vit.c"
     )
     "${HOST_CC}" -O3 -std=gnu11 -fPIC -shared -pthread \
@@ -169,6 +176,7 @@ C_SRCS=(
     "${SCRIPT_DIR}/deltanet_hmx.c"
     "${SCRIPT_DIR}/qsa_attn.c"
     "${SCRIPT_DIR}/spec_draft.c"
+    "${SCRIPT_DIR}/spec_dfly2.c"
     "${SCRIPT_DIR}/vision_vit.c"
 )
 
@@ -177,6 +185,7 @@ ASM_SRCS=(
     "${SCRIPT_DIR}/asm/hmx_gemm_v81.S"
     "${SCRIPT_DIR}/asm/hvx_elem_v81.S"
     "${SCRIPT_DIR}/asm/hvx_fitq_v81.S"
+    "${SCRIPT_DIR}/asm/hvx_lmhead_w2_v81.S"
 )
 
 OBJS=()
@@ -215,7 +224,7 @@ echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking $(basename "${SK
 
 echo "[5/5] Auditing ELF e_flags, NEEDED libs, inner-loop spills, calls & Tools 21.0.04 errata..."
 python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" "${HEXAGON_ARCH}" "${ELF_EFLAG}" \
-    "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" "${OBJ_DIR}/hvx_fitq_v81.o" <<'PYEOF'
+    "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" "${OBJ_DIR}/hvx_fitq_v81.o" "${OBJ_DIR}/hvx_lmhead_w2_v81.o" <<'PYEOF'
 import re, subprocess, sys
 
 objdump, readelf, skel_so, report_path, arch_name, elf_eflag, *objs = sys.argv[1:]
@@ -235,7 +244,7 @@ if needed:
     errors += 1
 
 for obj in objs:
-    dis = subprocess.check_output([objdump, "-d", obj], text=True)
+    dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", obj], text=True)
     fn = "<unknown>"
     in_loop = False
     loop_count = 0
@@ -272,7 +281,7 @@ for obj in objs:
     lines_out.append(f"[OK={ok}] {obj}: hw_loops={loop_count}, spills={fn_spills}, calls={fn_calls}, banned_ieee={fn_ieee}")
 
 # Also audit the linked shared library for NG-ISA-01 banned .sf opcodes in C-compiled HVX helpers.
-skel_dis = subprocess.check_output([objdump, "-d", skel_so], text=True)
+skel_dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", skel_so], text=True)
 skel_fn = "<unknown>"
 skel_ieee = 0
 for line in skel_dis.splitlines():
@@ -296,6 +305,21 @@ PYEOF
 
 ls -lh "${SKEL_SO}" "${BUILD_DIR}/q4_dsp_stub.c" "${BUILD_DIR}/q4_dsp.h" "${REPORT}"
 
+if [[ -f "${ROOT_DIR}/tests/check_asm.py" ]] && command -v python3 >/dev/null 2>&1; then
+    echo "[5b/5] Running permanent post-link 4-hazard ELF audit (tests/check_asm.py --arch ${HEXAGON_ARCH})..."
+    PATH="${PATH}:${TOOLS_BIN}" python3 "${ROOT_DIR}/tests/check_asm.py" \
+        "${SKEL_SO}" \
+        --arch "${HEXAGON_ARCH}" \
+        --no-docker \
+        --asm-dir "${SCRIPT_DIR}/asm" \
+        --src-dir "${SCRIPT_DIR}" \
+        --strict-needed \
+        --strict-qf32-phi \
+        --json "${BUILD_DIR}/check_asm_${HEXAGON_ARCH}.json" \
+        --markdown "${BUILD_DIR}/check_asm_${HEXAGON_ARCH}.md" >/dev/null
+    echo "[5b/5] PASS: ${SKEL_SO} passed 4-hazard static ELF audit (${HEXAGON_ARCH})."
+fi
+
 if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_kernels_sim.c" ]]; then
     echo "[sim] Building & running offline hexagon-sim ${SIM_MFLAG} parity suite..."
     "${CC}" "${ARCH_FLAGS[@]}" -O2 -std=gnu11 \
@@ -307,8 +331,43 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_kernels_sim.c" ]]; 
         "${SCRIPT_DIR}/asm/hvx_dequant_iq.S" \
         "${SCRIPT_DIR}/asm/hmx_gemm_v81.S" \
         "${SCRIPT_DIR}/asm/hvx_elem_v81.S" \
+        "${SCRIPT_DIR}/asm/hvx_fitq_v81.S" \
+        "${SCRIPT_DIR}/asm/hvx_lmhead_w2_v81.S" \
         -lhexagon -lm -o "${SIM_ELF}"
     SIM_OUT="$("${SIM}" "${SIM_MFLAG}" "${SIM_ELF}" 2>&1)"
     echo "${SIM_OUT}"
     echo "${SIM_OUT}" | grep -q "SIM SUMMARY: fails=0 "
+fi
+
+if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_sim.c" ]]; then
+    echo "[sim-reg] Building & running Hexagon ${SIM_MFLAG} engine decode+W2+DFlash2 regression suite..."
+    REG_ELF="${BUILD_DIR}/test_decode_regression_sim_${HEXAGON_ARCH}.elf"
+    REG_OBJS=(
+        "${OBJ_DIR}/q4_iq_tables.o"
+        "${OBJ_DIR}/q4_dequant_ref.o"
+        "${OBJ_DIR}/q4_fitq_ops.o"
+        "${OBJ_DIR}/q4_matmul.o"
+        "${OBJ_DIR}/q4_engine.o"
+        "${OBJ_DIR}/moe_fused.o"
+        "${OBJ_DIR}/deltanet_hmx.o"
+        "${OBJ_DIR}/qsa_attn.o"
+        "${OBJ_DIR}/spec_draft.o"
+        "${OBJ_DIR}/spec_dfly2.o"
+        "${OBJ_DIR}/vision_vit.o"
+        "${OBJ_DIR}/hvx_dequant_iq.o"
+        "${OBJ_DIR}/hmx_gemm_v81.o"
+        "${OBJ_DIR}/hvx_elem_v81.o"
+        "${OBJ_DIR}/hvx_fitq_v81.o"
+        "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
+    )
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 \
+        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+        "-I${SCRIPT_DIR}" \
+        "-I${ROOT_DIR}/include" \
+        "${SCRIPT_DIR}/tests_sim/test_decode_regression_sim.c" \
+        "${REG_OBJS[@]}" \
+        -lhexagon -lm -o "${REG_ELF}"
+    REG_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${REG_ELF}" 2>&1)"
+    echo "${REG_OUT}"
+    echo "${REG_OUT}" | grep -q "DECODE REG SIM SUMMARY: fails=0"
 fi

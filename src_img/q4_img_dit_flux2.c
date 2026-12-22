@@ -2060,8 +2060,12 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 f2_fill_wref(&d->file->tensors[db->txt_mlp_down], s_va + (d->file->tensors[db->txt_mlp_down].file_offset - db->span_off), s_va40, &dp.w_txt_mlp_down);
 
                 uint64_t pc = 0ULL;
-                if (q4_img_fastrpc_double_block(d->rpc, &dp, &pc) == Q4_IMG_OK) {
+                int drc = q4_img_fastrpc_double_block(d->rpc, &dp, &pc);
+                if (drc == Q4_IMG_OK) {
                     if (io_pcycles) *io_pcycles += pc;
+                    blk_done_fused = true;
+                } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
+                    rc = drc;
                     blk_done_fused = true;
                 } else {
                     if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
@@ -2106,8 +2110,12 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 f2_fill_wref(&d->file->tensors[sb->linear2], s_va + (d->file->tensors[sb->linear2].file_offset - sb->span_off), s_va40, &sp.w_linear2);
 
                 uint64_t pc = 0ULL;
-                if (q4_img_fastrpc_single_block(d->rpc, &sp, &pc) == Q4_IMG_OK) {
+                int src_rc = q4_img_fastrpc_single_block(d->rpc, &sp, &pc);
+                if (src_rc == Q4_IMG_OK) {
                     if (io_pcycles) *io_pcycles += pc;
+                    blk_done_fused = true;
+                } else if (src_rc == Q4_IMG_ERR_PREEMPTED || src_rc == Q4_IMG_ERR_YIELDED) {
+                    rc = src_rc;
                     blk_done_fused = true;
                 } else {
                     if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));

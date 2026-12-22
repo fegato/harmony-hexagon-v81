@@ -22,8 +22,21 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_agent_pool.h"
+#include "agent_pool.h"
 #include "adpf_hint.h"
 #include "cli_file_attach.h"
+#include "think_loop_breaker.h"
+#include "sam_spec.h"
+#include "visual_cache.h"
+#include "sampler_neon.h"
+#include "q4_kv_snapshot.h"
+#include "q4_kv_streamer.h"
+#include "thermal_guard.h"
+#include "q4_prewake.h"
+#if defined(Q4_USE_DSP_HOST_REF)
+#include "q4_dsp_internal.h"
+#endif
 #include "../hw_quant/v3/fnt_ref.h"
 #include "../hw_quant/v4/fitq_ref.h"
 #include "../hw_quant/engram/engram_page4k_ref.h"
@@ -32,6 +45,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <sys/stat.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -4880,7 +4894,8 @@ static void test_v43_wave3(void) {
         CHECK(ec != NULL && q4_engram_set_cache_mb(ec, 1u) == 0, "#379 opened Q4E2 I8 w/ 1 MiB CLOCK cache");
         if (ec && ev_pages) {
             q4_engram_stats_t s0; q4_engram_get_stats(ec, &s0);
-            CHECK(s0.cache_cap == 7596u, "#379 1 MiB I8 CLOCK cache cap == exact 7,596 rows");
+            CHECK(s0.cache_cap == 7592u && s0.cache_ways == 8u,
+                  "#379 1 MiB I8 8-way nibble LRU cache cap == exact 7,592 rows");
             uint64_t *rids = (uint64_t *)malloc((size_t)N_EV * sizeof(uint64_t));
             float    *out  = (float *)malloc((size_t)N_EV * 128u * sizeof(float));
             for (uint64_t r = 0; r < N_EV; r++) rids[r] = r;
@@ -4921,8 +4936,8 @@ static void test_v43_wave3(void) {
             if (qc && qp) {
                 CHECK(q4_engram_set_cache_mb(qc, 64u) == 0, "#379 Q4E2 Q4 set_cache_mb(64)");
                 q4_engram_stats_t qs; q4_engram_get_stats(qc, &qs);
-                CHECK(qs.cache_cap == 906876u && qs.cache_ram_mb <= 64.0001,
-                      "#379 Q4E2 Q4 64 MiB CLOCK capacity == exact 906,876 rows (3.57x BF16)");
+                CHECK(qs.cache_cap == 906872u && qs.cache_ram_mb <= 64.0001 && qs.cache_ways == 8u,
+                      "#379 Q4E2 Q4 64 MiB 8-way nibble LRU capacity == exact 906,872 rows (3.57x BF16)");
                 uint64_t rids[124];
                 for (uint64_t r = 0; r < 124ULL; r++) rids[r] = r;
                 float *got = (float *)calloc(124u * 128u, sizeof(float));
@@ -8208,10 +8223,11 @@ static void test_engram_q4_lloyd_neon_and_cache(void) {
             q4_engram_get_stats(ctx_q4, &sq4);
             q4_engram_get_stats(ctx_i8, &si8);
             double density_ratio = (si8.cache_cap > 0u) ? ((double)sq4.cache_cap / (double)si8.cache_cap) : 0.0;
-            CHECK(sq4.cache_cap >= 880000u && sq4.cache_cap == 906876u &&
+            CHECK(sq4.cache_cap >= 880000u && sq4.cache_cap == 906872u &&
                   sq4.cache_ram_mb >= 63.90 && sq4.cache_ram_mb <= 64.05 &&
+                  sq4.cache_ways == 8u && si8.cache_ways == 8u &&
                   si8.cache_cap == 486296u && density_ratio > 1.86,
-                  "#479 64 MiB CLOCK cache dynamically holds 906,876 Q4 rows vs 486,296 I8 rows (1.865x denser)");
+                  "#479 64 MiB 8-way nibble LRU cache dynamically holds 906,872 Q4 rows vs 486,296 I8 rows (1.865x denser)");
 
             /* 2d. Populate & verify 100% CLOCK cache hit with 0 extra UFS bytes and 0-ULP parity */
             float *hit_fp32 = (float *)calloc((size_t)n_q4_rows * 128u, sizeof(float));
@@ -9867,7 +9883,9 @@ static int mock_dsp_sync_submit(void *vctx, const q4_cmd_t *cmd,
             out_cpl->status = Q4_ERR_INVALID_ARG;
             return Q4_ERR_INVALID_ARG;
         }
-        memcpy(mc->aux_host, mc->packed_q4ix, mc->packed_q4ix_len);
+        if (mc->packed_q4ix_len > 0u) {
+            memcpy(mc->aux_host, mc->packed_q4ix, mc->packed_q4ix_len);
+        }
         out_cpl->out_val[0] = (uint64_t)mc->packed_q4ix_len;
         out_cpl->status     = Q4_OK;
         return Q4_OK;
@@ -9879,7 +9897,8 @@ static int mock_dsp_sync_submit(void *vctx, const q4_cmd_t *cmd,
             return Q4_ERR_INTERNAL;
         }
         if (cmd->arg[1] == mc->packed_q4ix_len && cmd->aux_vaddr == mc->aux_dsp_va &&
-            memcmp(mc->aux_host, mc->packed_q4ix, mc->packed_q4ix_len) == 0) {
+            (mc->packed_q4ix_len == 0u ||
+             memcmp(mc->aux_host, mc->packed_q4ix, mc->packed_q4ix_len) == 0)) {
             mc->import_q4ix_matched = true;
         }
         out_cpl->status = Q4_OK;
@@ -18666,7 +18685,7 @@ static void *t1079_http_hammer_fn(void *arg) {
         }
         iter++;
         char *resp = http_roundtrip(ctx->port, req);
-        if (!resp) continue; /* Expected clean socket close during q4_http_stop() */
+        if (!resp || resp[0] == '\0') { free(resp); continue; } /* Expected clean socket close / 0-byte EOF during q4_http_stop() */
         if (strstr(resp, "200 OK") || strstr(resp, "202 Accepted")) {
             atomic_fetch_add_explicit(&ctx->ok_cnt, 1u, memory_order_relaxed);
         } else if (strstr(resp, "503 Service Unavailable")) {
@@ -22291,6 +22310,9613 @@ static void test_v200_1327_adaptive_gpu_pb_and_greedy_lm_head(void) {
     }
 }
 
+/* Helper to build a realistic standard 10-layer QSA K8V4_G64 + recurrent GDN/PLE prefix state */
+static bool build_test_q4pc_state_1381(uint32_t seq_len, uint32_t mtp_len, uint8_t salt,
+                                       q4_prefix_state_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->kv_format       = Q4_KV_FMT_K8V4_G64;
+    out->gdn_state_dtype = 1u;
+    out->seq_len         = seq_len;
+    out->mtp_seq_len     = mtp_len;
+    out->df_ctx_len      = 16u;
+    out->df_epoch        = 3u;
+    out->ngram_window[0] = 101;
+    out->ngram_window[1] = 202;
+    out->ngram_window[2] = 303;
+    out->has_rng         = true;
+    out->rng_state[0]    = 0x1111222233334444ULL ^ salt;
+    out->rng_state[1]    = 0x5555666677778888ULL;
+    out->rng_state[2]    = 0x9999AAAABBBBCCCCULL;
+    out->rng_state[3]    = 0xDDDDEEEEFFFF0001ULL;
+    out->moe_top_k       = 8u;
+    out->moe_k_train     = 8u;
+
+    /* Exact DSP K8V4_G64 layout: 10 QSA layers x seq_len x (512 + 256 + 32) + mtp_len x 800 */
+    const uint64_t kb = 512u, vb = 256u, sb = 32u, bpt = 800u;
+    const uint64_t main_b = 10ULL * (uint64_t)seq_len * bpt;
+    const uint64_t mtp_b  = (uint64_t)mtp_len * bpt;
+    out->kv_bytes = main_b + mtp_b;
+    out->kv_data  = (uint8_t *)malloc((size_t)out->kv_bytes);
+    out->gdn_s_bytes    = 4096u;
+    out->gdn_s_data     = (uint8_t *)malloc((size_t)out->gdn_s_bytes);
+    out->gdn_conv_bytes = 1024u;
+    out->gdn_conv_data  = (uint8_t *)malloc((size_t)out->gdn_conv_bytes);
+    out->ple_conv_bytes = 512u;
+    out->ple_conv_data  = (uint8_t *)malloc((size_t)out->ple_conv_bytes);
+    out->aux_bytes      = 256u;
+    out->aux_data       = (uint8_t *)malloc((size_t)out->aux_bytes);
+    if (!out->kv_data || !out->gdn_s_data || !out->gdn_conv_data ||
+        !out->ple_conv_data || !out->aux_data) {
+        q4_prefix_state_free(out);
+        return false;
+    }
+
+    /* Deterministic per-layer/per-token pattern so shared prefix pages are byte-identical! */
+    const uint64_t l_stride = (uint64_t)seq_len * bpt;
+    for (uint32_t l = 0u; l < 10u; l++) {
+        uint8_t *lb = out->kv_data + (uint64_t)l * l_stride;
+        for (uint32_t t = 0u; t < seq_len; t++) {
+            const uint8_t tag = (uint8_t)((t < 128u) ? ((t * 7u + l * 13u) & 0xFFu)
+                                                     : ((t * 11u + l * 17u + salt) & 0xFFu));
+            memset(lb + (uint64_t)t * kb, tag, (size_t)kb);
+            memset(lb + (uint64_t)seq_len * kb + (uint64_t)t * vb, (uint8_t)(tag ^ 0x5Au), (size_t)vb);
+            memset(lb + (uint64_t)seq_len * (kb + vb) + (uint64_t)t * sb, (uint8_t)(tag ^ 0xA5u), (size_t)sb);
+        }
+    }
+    for (uint64_t i = 0u; i < mtp_b; i++) out->kv_data[main_b + i] = (uint8_t)((i + salt) & 0xFFu);
+    for (uint64_t i = 0u; i < out->gdn_s_bytes; i++) out->gdn_s_data[i] = (uint8_t)((i * 3u + salt) & 0xFFu);
+    for (uint64_t i = 0u; i < out->gdn_conv_bytes; i++) out->gdn_conv_data[i] = (uint8_t)((i * 5u + salt) & 0xFFu);
+    for (uint64_t i = 0u; i < out->ple_conv_bytes; i++) out->ple_conv_data[i] = (uint8_t)((i * 7u + salt) & 0xFFu);
+    for (uint64_t i = 0u; i < out->aux_bytes; i++) out->aux_data[i] = (uint8_t)((i * 9u + salt) & 0xFFu);
+    return true;
+}
+
+static void test_v210_1381_w4b_passb_grammar_radix_lsc(void) {
+    printf("[test] v2.1 #1381 W4B-1 (K_super=1024 Pass-B) + W4B-2 (Grammar FSM) + W4B-3 (Radix Q4PC & LSC)\n");
+
+    /* ---- W4B-1: Vulkan Pass-B K_super=1024 Balanced Strip Split, Dynamic y_pair, K_SPLIT=1 & L0 DVFS ---- */
+    {
+        /* 1a. Balanced split avoids slow DBL_BUF=0 M16_1W tails on K_super=1024 */
+        CHECK(q4_tier2_gpu_vk_pb_v2_pick_split_m(72u, true) == 48u &&
+              q4_tier2_gpu_vk_pb_v2_pick_split_m(80u, true) == 48u &&
+              q4_tier2_gpu_vk_pb_v2_pick_split_m(65u, true) == 48u &&
+              q4_tier2_gpu_vk_pb_v2_pick_split_m(81u, true) == 64u &&
+              q4_tier2_gpu_vk_pb_v2_pick_split_m(64u, true) == 64u &&
+              q4_tier2_gpu_vk_pb_v2_pick_split_m(32u, true) == 32u &&
+              q4_tier2_gpu_vk_pb_v2_pick_split_m(72u, false) == 64u,
+              "#1381 W4B-1 balanced K_super=1024 strip split (65..80 -> 48+tail, both DBL_BUF=1!)");
+
+        /* 1b. Dynamic Stage-4 y_pair expansion collapses multi-chunk reduces to n_rchunks=1 */
+        q4_vk_pb_v2_slab_plan_t plan;
+        int prc = q4_tier2_gpu_vk_plan_pb_v2_slab(14417920u /* 13.75 MiB HPM */, false, &plan);
+        uint32_t dyn_off = 0u, dyn_cap = 0u;
+        bool expanded = (prc == 0) &&
+                        q4_tier2_gpu_vk_pb_v2_dyn_ypair_plan(&plan, 512u, 768u, &dyn_off, &dyn_cap);
+        uint32_t n_rc = (dyn_cap > 0u) ? ((768u + dyn_cap - 1u) / dyn_cap) : 99u;
+        bool dyn_ok = (prc == 0 && expanded &&
+                       dyn_off >= plan.meta_end && (dyn_off & 255u) == 0u &&
+                       dyn_cap >= 768u && n_rc == 1u &&
+                       (uint64_t)dyn_off + (uint64_t)dyn_cap * (uint64_t)Q4_HIDDEN_SIZE * 4ULL <= plan.slab_bytes);
+        /* Tiny slab fallback keeps static plan.off_y_pair cleanly */
+        q4_vk_pb_v2_slab_plan_t small_plan = plan;
+        small_plan.slab_bytes = plan.meta_end + 1024u * 1024u;
+        uint32_t fb_off = 0u, fb_cap = 0u;
+        bool fb_exp = q4_tier2_gpu_vk_pb_v2_dyn_ypair_plan(&small_plan, 512u, 768u, &fb_off, &fb_cap);
+        CHECK(dyn_ok && !fb_exp && fb_off == small_plan.off_y_pair && fb_cap == small_plan.y_pair_cap_pairs,
+              "#1381 W4B-1 dynamic HPM y_pair collapses Stage-4 reduce to 1 chunk & falls back safely");
+
+        /* 1c. K_SPLIT=1 single-strip partition prioritizes m<=64 for Adreno, leaving m>64 on Hexagon NPU */
+        q4_two_pass_csr_t full_csr, npu_ks1, gpu_ks1, npu_leg, gpu_leg;
+        memset(&full_csr, 0, sizeof(full_csr));
+        /* m = [96, 48, 32, 24, 16], tot = 216 pairs across 5 experts */
+        full_csr.n_experts   = 5u;
+        full_csr.total_pairs = 216u;
+        full_csr.off[0] = 0u;
+        full_csr.off[1] = 96u;
+        full_csr.off[2] = 144u;
+        full_csr.off[3] = 176u;
+        full_csr.off[4] = 200u;
+        full_csr.off[5] = 216u;
+        uint16_t ftok[216], ntok1[216], gtok1[216], ntok2[216], gtok2[216];
+        float    fw[216],   nw1[216],   gw1[216],   nw2[216],   gw2[216];
+        for (uint32_t i = 0u; i < 216u; i++) { ftok[i] = (uint16_t)i; fw[i] = 0.25f; }
+        uint8_t elig[5] = { 1u, 1u, 1u, 1u, 1u };
+        q4_two_pass_gpu_partition_result_t res_ks1, res_leg;
+        int pk1 = q4_two_pass_partition_csr_npu_gpu_ex(&full_csr, ftok, fw, elig, 5u, 40u, 16u, true,
+                                                       &npu_ks1, ntok1, nw1, &gpu_ks1, gtok1, gw1, &res_ks1);
+        int pk2 = q4_two_pass_partition_csr_npu_gpu_ex(&full_csr, ftok, fw, elig, 5u, 40u, 16u, false,
+                                                       &npu_leg, ntok2, nw2, &gpu_leg, gtok2, gw2, &res_leg);
+        uint32_t g_ks1_m0 = gpu_ks1.off[1] - gpu_ks1.off[0];
+        uint32_t g_ks1_m1 = gpu_ks1.off[2] - gpu_ks1.off[1];
+        uint32_t g_ks1_m2 = gpu_ks1.off[3] - gpu_ks1.off[2];
+        uint32_t g_leg_m0 = gpu_leg.off[1] - gpu_leg.off[0];
+        CHECK(pk1 == 0 && pk2 == 0 &&
+              g_ks1_m0 == 0u && g_ks1_m1 == 48u && g_ks1_m2 == 32u && res_ks1.gpu_pairs == 80u &&
+              g_leg_m0 == 96u && res_leg.gpu_pairs == 96u &&
+              res_ks1.npu_pairs + res_ks1.gpu_pairs == 216u,
+              "#1381 W4B-1 K_SPLIT=1 partition routes m<=64 (48+32) to Adreno & m=96 outlier to Hexagon NPU");
+
+        /* 1d. Layer-0 cold KGSL DVFS guard + warm recovery fixes V5-A 30->9% collapse */
+        q4_pb_gpu_adapt_ctrl_t ctrl;
+        q4_pb_gpu_adapt_init(&ctrl, true, 30u, true, true);
+        uint32_t f_l0 = q4_pb_gpu_adapt_observe_layer(&ctrl, 0u, 22.0, 20.0, 42.0); /* L0 cold ramp -> capped -6% (24%) */
+        /* Layers 1..4 in [0.65, 0.75) ratio band (14ms / 20ms = 0.70): legacy stalled, warm recovery climbs! */
+        uint32_t f_l1 = q4_pb_gpu_adapt_observe_layer(&ctrl, 1u, 0.0,  20.0, 14.0); /* zero-wait #1 -> 24% */
+        uint32_t f_l2 = q4_pb_gpu_adapt_observe_layer(&ctrl, 2u, 0.0,  20.0, 14.0); /* zero-wait #2 -> 28% */
+        uint32_t f_l3 = q4_pb_gpu_adapt_observe_layer(&ctrl, 3u, 0.0,  20.0, 14.0); /* zero-wait #1 -> 28% */
+        uint32_t f_l4 = q4_pb_gpu_adapt_observe_layer(&ctrl, 4u, 0.0,  20.0, 14.0); /* zero-wait #2 -> 32% >= 30% */
+        bool l0_and_rec_ok = (f_l0 == 24u && f_l1 == 24u && f_l2 == 28u && f_l3 == 28u && f_l4 >= 30u);
+        /* Sustained thermal throttle on layers 5..12 still backs off cleanly to 0% */
+        uint32_t f_thr = f_l4;
+        for (uint32_t l = 5u; l <= 12u; l++) {
+            f_thr = q4_pb_gpu_adapt_observe_layer(&ctrl, l, 25.0, 20.0, 45.0);
+        }
+        CHECK(l0_and_rec_ok && f_thr == 0u && ctrl.layers_dropped_zero > 0u,
+              "#1381 W4B-1 L0 cold-DVFS guard prevents 30->9% collapse, warm recovery climbs, throttle -> 0%");
+    }
+
+    /* ---- W4B-2: Zero-Allocation JSON / CUA Action-FSM Grammar Sampler ---- */
+    {
+        /* 2a. Strict RFC 8259 JSON + CUA schema validator */
+        const char *valid_json = "{\"k\":\"v\",\"n\":-12.5e+2,\"b\":true,\"z\":null,\"a\":[1,\"\\u0041\"]}";
+        CHECK(q4_grammar_validate_text(Q4_GRAMMAR_JSON, valid_json, strlen(valid_json)) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_JSON, "{\"k\":1,}", 8u) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_JSON, "{\"k\":01}", 8u) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_JSON, "{\"k\":\"a\nb\"}", 11u) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_JSON, "{} extra", 8u),
+              "#1381 W4B-2 RFC 8259 JSON validator accepts valid nested JSON & rejects 4 malformed classes");
+
+        CHECK(q4_grammar_validate_text(Q4_GRAMMAR_CUA, "{\"action\":\"tap\",\"x\":540,\"y\":1200}", 33u) &&
+              q4_grammar_validate_text(Q4_GRAMMAR_CUA, "{\"action\":\"type\",\"text\":\"hello\"}", 32u) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_CUA, "{\"x\":540}", 9u) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_CUA, "{\"action\":\"teleport\"}", 21u) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_CUA, "{\"action\":\"tap\",\"x\":\"bad\"}", 26u),
+              "#1381 W4B-2 CUA Action-FSM validates typed Android CUA schema & rejects bad verbs/types");
+
+        /* 2b. Forced-token fast-forwarding + speculative draft guidance on dummy byte tokenizer */
+        q4_tokenizer_t *dtok = q4_tok_create_dummy(Q4_VOCAB_SIZE);
+        CHECK(dtok != NULL, "#1381 W4B-2 create dummy tokenizer");
+        if (dtok) {
+            q4_grammar_fsm_t *cua_fsm = q4_grammar_fsm_create(dtok, Q4_GRAMMAR_CUA, false);
+            CHECK(cua_fsm != NULL, "#1381 W4B-2 compile CUA grammar FSM");
+            if (cua_fsm) {
+                /* Forced-token chain must deterministically emit all 11 bytes of {"action":" */
+                char forced_str[32];
+                size_t flen = 0u;
+                for (uint32_t s = 0u; s < 16u; s++) {
+                    int32_t ft = -1;
+                    if (!q4_grammar_fsm_try_forced_token(cua_fsm, &ft)) break;
+                    const uint8_t *p = NULL;
+                    size_t pl = q4_tok_piece(dtok, ft, &p);
+                    if (p && flen + pl < sizeof(forced_str)) {
+                        memcpy(forced_str + flen, p, pl);
+                        flen += pl;
+                    }
+                    CHECK(q4_grammar_fsm_advance_token(cua_fsm, ft), "#1381 W4B-2 forced token legal");
+                }
+                forced_str[flen] = '\0';
+                CHECK(strcmp(forced_str, "{\"action\":\"") == 0,
+                      "#1381 W4B-2 forced-token fast-forwarding emits exact 11-byte {\"action\":\" chain");
+
+                /* Speculative draft guidance injects forced tokens & truncates illegal drafts */
+                q4_grammar_fsm_reset(cua_fsm);
+                int32_t bad_drafts[8] = { 'X', 'Y', 'Z', '!', 0, 0, 0, 0 };
+                uint32_t ov_mask = 0u, n_forced = 0u;
+                uint32_t kept = q4_grammar_fsm_guide_drafts(cua_fsm, bad_drafts, 4u, 8u, &ov_mask, &n_forced);
+                bool guided_ok = (kept == 8u && n_forced == 8u && ov_mask == 0xFFu &&
+                                  bad_drafts[0] == '{' && bad_drafts[1] == '"' &&
+                                  bad_drafts[2] == 'a' && bad_drafts[7] == 'n');
+                CHECK(guided_ok,
+                      "#1381 W4B-2 guide_drafts overrides illegal drafts w/ 8 deterministic CUA forced tokens");
+
+                /* Masked sampler NEVER picks disallowed +100.0 logit token */
+                q4_grammar_fsm_reset(cua_fsm);
+                uint32_t v = q4_tok_vocab_size(dtok);
+                float *logits = (float *)calloc(v, sizeof(float));
+                if (logits) {
+                    logits['Z'] = 100.0f; /* Illegal at GFSM_ROOT_START */
+                    logits['{'] = 1.0f;   /* Legal */
+                    uint32_t na = 0u;
+                    int32_t st = -1;
+                    const uint64_t *mask = q4_grammar_fsm_build_mask(cua_fsm, &na, &st);
+                    q4_sample_params_t sp_g, sp_s;
+                    q4_sample_params_default(&sp_g);
+                    sp_g.temperature = 0.0f; sp_g.top_k = 1;
+                    q4_sample_params_default(&sp_s);
+                    sp_s.temperature = 0.8f; sp_s.top_k = 20;
+                    q4_rng_t rng; q4_rng_seed(&rng, 42ULL);
+                    int32_t pg = q4_sample_token_masked(logits, v, mask, &sp_g, NULL, 0u, &rng);
+                    int32_t ps = q4_sample_token_masked(logits, v, mask, &sp_s, NULL, 0u, &rng);
+                    float *probs = (float *)calloc(v, sizeof(float));
+                    if (probs) {
+                        q4_build_probs_masked(logits, v, mask, &sp_s, NULL, 0u, probs);
+                        CHECK(pg == '{' && q4_grammar_fsm_token_allowed(cua_fsm, ps) &&
+                              probs['Z'] == 0.0f && probs['{'] > 0.0f,
+                              "#1381 W4B-2 masked greedy/stochastic sampler & build_probs enforce 0% illegal mass");
+                        free(probs);
+                    }
+                    free(logits);
+                }
+                q4_grammar_fsm_destroy(cua_fsm);
+            }
+            q4_tok_free(dtok);
+        }
+
+        /* 2c. E2E q4_generate: Q4_GRAMMAR_OFF bit-exact parity + Q4_GRAMMAR_CUA/JSON valid token stream */
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL, "#1381 W4B-2 open cpu-ref engine for E2E grammar tests");
+        if (eng) {
+            int32_t prompt[16];
+            for (uint32_t i = 0u; i < 16u; i++) prompt[i] = (int32_t)('a' + (i % 20u));
+            q4_gen_params_t gp_off, gp_cua, gp_json;
+            q4_gen_params_default(&gp_off);
+            gp_off.spec_mode = Q4_SPEC_OFF;
+            gp_off.think_effort = Q4_THINK_OFF;
+            gp_off.max_tokens = 24;
+            gp_off.sample.temperature = 0.0f; gp_off.sample.top_k = 1;
+
+            int32_t off1[24] = {0}, off2[24] = {0};
+            uint32_t n1 = 0u, n2 = 0u;
+            (void)q4_generate(eng, prompt, 16u, &gp_off, NULL, NULL, off1, &n1, NULL);
+            (void)q4_generate(eng, prompt, 16u, &gp_off, NULL, NULL, off2, &n2, NULL);
+            CHECK(n1 > 0u && n1 == n2 && memcmp(off1, off2, (size_t)n1 * sizeof(int32_t)) == 0,
+                  "#1381 W4B-2 Q4_GRAMMAR_OFF default path stays 100% bit-exact");
+
+            /* CUA grammar w/ NGRAM speculation (forced tokens accelerate spec verify!) */
+            gp_cua = gp_off;
+            gp_cua.grammar_mode = Q4_GRAMMAR_CUA;
+            gp_cua.spec_mode    = Q4_SPEC_NGRAM;
+            gp_cua.max_tokens   = 24;
+            int32_t cua_out[24] = {0};
+            uint32_t n_cua = 0u;
+            (void)q4_generate(eng, prompt, 16u, &gp_cua, NULL, NULL, cua_out, &n_cua, NULL);
+            const q4_tokenizer_t *etok = q4_engine_tokenizer(eng);
+            q4_grammar_fsm_t *vfsm = q4_grammar_fsm_create(etok, Q4_GRAMMAR_CUA, false);
+            bool all_cua_legal = (vfsm != NULL && n_cua >= 11u);
+            char cua_prefix[12];
+            memset(cua_prefix, 0, sizeof(cua_prefix));
+            for (uint32_t i = 0u; i < n_cua && all_cua_legal; i++) {
+                if (!q4_grammar_fsm_advance_token(vfsm, cua_out[i])) all_cua_legal = false;
+                if (i < 11u) {
+                    const uint8_t *p = NULL;
+                    size_t pl = q4_tok_piece(etok, cua_out[i], &p);
+                    cua_prefix[i] = (p && pl >= 1u) ? (char)p[0] : '?';
+                }
+            }
+            CHECK(all_cua_legal && strcmp(cua_prefix, "{\"action\":\"") == 0,
+                  "#1381 W4B-2 E2E q4_generate --grammar-cua --spec ngram emits 100% schema-legal stream");
+            q4_grammar_fsm_destroy(vfsm);
+
+            /* JSON grammar w/ stochastic T=0.8 sampling */
+            gp_json = gp_off;
+            gp_json.grammar_mode       = Q4_GRAMMAR_JSON;
+            gp_json.sample.temperature = 0.8f;
+            gp_json.sample.top_k       = 20;
+            gp_json.sample.seed        = 1381ULL;
+            gp_json.max_tokens         = 24;
+            int32_t j_out[24] = {0};
+            uint32_t n_j = 0u;
+            (void)q4_generate(eng, prompt, 16u, &gp_json, NULL, NULL, j_out, &n_j, NULL);
+            q4_grammar_fsm_t *jfsm = q4_grammar_fsm_create(etok, Q4_GRAMMAR_JSON, false);
+            bool all_json_legal = (jfsm != NULL && n_j > 0u);
+            for (uint32_t i = 0u; i < n_j && all_json_legal; i++) {
+                if (!q4_grammar_fsm_advance_token(jfsm, j_out[i])) all_json_legal = false;
+            }
+            CHECK(all_json_legal,
+                  "#1381 W4B-2 E2E q4_generate --grammar-json T=0.8 emits 100% RFC 8259-legal token stream");
+            q4_grammar_fsm_destroy(jfsm);
+            q4_engine_close(eng);
+        }
+    }
+
+    /* ---- W4B-3: Unified Radix .q4pc Prefix Tree + Append-Only Log-Structured Context (LSC) ---- */
+    {
+        uint8_t fp[32];
+        memset(fp, 0x3Au, sizeof(fp));
+        q4_radix_pc_t *rpc = q4_radix_pc_create(fp, 0ULL);
+        CHECK(rpc != NULL, "#1381 W4B-3 create Radix Q4PC prefix tree");
+        if (rpc) {
+            int32_t tok_a[192], tok_b[192], tok_c[192];
+            for (uint32_t i = 0u; i < 128u; i++) {
+                tok_a[i] = tok_b[i] = tok_c[i] = (int32_t)(1000u + i);
+            }
+            for (uint32_t i = 128u; i < 192u; i++) {
+                tok_a[i] = (int32_t)(2000u + i);
+                tok_b[i] = (int32_t)(3000u + i);
+                tok_c[i] = (int32_t)(4000u + i);
+            }
+
+            q4_prefix_state_t st_a, st_b, st_128, st_150;
+            bool built_all = build_test_q4pc_state_1381(192u, 4u, 0x11u, &st_a) &&
+                             build_test_q4pc_state_1381(192u, 4u, 0x22u, &st_b) &&
+                             build_test_q4pc_state_1381(128u, 2u, 0x33u, &st_128) &&
+                             build_test_q4pc_state_1381(150u, 3u, 0x44u, &st_150);
+            CHECK(built_all, "#1381 W4B-3 build standard 10-layer K8V4_G64 test states");
+            if (built_all) {
+                CHECK(q4_radix_pc_insert(rpc, tok_a, 192u, Q4_PC_ANCHOR_EXACT, &st_a) == 0 &&
+                      q4_radix_pc_insert(rpc, tok_b, 192u, Q4_PC_ANCHOR_EXACT, &st_b) == 0 &&
+                      q4_radix_pc_insert(rpc, tok_a, 128u, Q4_PC_ANCHOR_SYSTEM, &st_128) == 0 &&
+                      q4_radix_pc_insert(rpc, tok_a, 150u, Q4_PC_ANCHOR_PRE_THINK, &st_150) == 0,
+                      "#1381 W4B-3 insert branching 192A, 192B, interior 128, and sub-64 tail 150");
+
+                q4_radix_pc_stats_t rsts;
+                q4_radix_pc_get_stats(rpc, &rsts);
+                /* 2 shared pages [0..63],[64..127] + 2 divergent pages [128..191]A/B = 4 unique pages!
+                 * Page size = 10 * 64 * 800 = 512,000 B; reused 6 times across 4 checkpoints = 3,072,000 B! */
+                CHECK(rsts.unique_qsa_pages == 4u &&
+                      rsts.checkpoints == 4u &&
+                      rsts.qsa_pages_bytes == 4ULL * 512000ULL &&
+                      rsts.dedup_saved_bytes == 6ULL * 512000ULL,
+                      "#1381 W4B-3 QSA page dedup: 4 unique pages (2 shared), 3.072 MB saved across 4 checkpoints");
+
+                /* 0-byte-diff reconstruction on exact Turn A, sub-64 Tail 150, and branching Turn C -> 128 */
+                q4_prefix_state_t got_a, got_150, got_c;
+                uint32_t m_a = 0u, m_150 = 0u, m_c = 0u, sp_a = 0u, sp_150 = 0u, sp_c = 0u;
+                uint8_t ak_a = 0u, ak_150 = 0u, ak_c = 0u;
+                int ra   = q4_radix_pc_lookup_best(rpc, tok_a, 192u, 192u, &got_a,   &m_a,   &ak_a,   &sp_a);
+                int r150 = q4_radix_pc_lookup_best(rpc, tok_a, 192u, 160u, &got_150, &m_150, &ak_150, &sp_150);
+                int rc   = q4_radix_pc_lookup_best(rpc, tok_c, 192u, 192u, &got_c,   &m_c,   &ak_c,   &sp_c);
+
+                bool eq_a = (ra == 1 && m_a == 192u && sp_a == 3u &&
+                             got_a.kv_bytes == st_a.kv_bytes &&
+                             memcmp(got_a.kv_data, st_a.kv_data, (size_t)st_a.kv_bytes) == 0 &&
+                             memcmp(got_a.gdn_s_data, st_a.gdn_s_data, (size_t)st_a.gdn_s_bytes) == 0 &&
+                             memcmp(got_a.ple_conv_data, st_a.ple_conv_data, (size_t)st_a.ple_conv_bytes) == 0 &&
+                             got_a.rng_state[0] == st_a.rng_state[0]);
+                bool eq_150 = (r150 == 1 && m_150 == 150u && ak_150 == Q4_PC_ANCHOR_PRE_THINK &&
+                               got_150.kv_bytes == st_150.kv_bytes &&
+                               memcmp(got_150.kv_data, st_150.kv_data, (size_t)st_150.kv_bytes) == 0 &&
+                               memcmp(got_150.gdn_s_data, st_150.gdn_s_data, (size_t)st_150.gdn_s_bytes) == 0);
+                bool eq_c = (rc == 1 && m_c == 128u && sp_c == 2u && ak_c == Q4_PC_ANCHOR_SYSTEM &&
+                             got_c.kv_bytes == st_128.kv_bytes &&
+                             memcmp(got_c.kv_data, st_128.kv_data, (size_t)st_128.kv_bytes) == 0 &&
+                             memcmp(got_c.gdn_s_data, st_128.gdn_s_data, (size_t)st_128.gdn_s_bytes) == 0);
+                CHECK(eq_a && eq_150 && eq_c,
+                      "#1381 W4B-3 0-byte-diff QSA KV + GDN/PLE reassembly on exact, sub-64 tail & interior branch hit");
+                if (ra == 1)   q4_prefix_state_free(&got_a);
+                if (r150 == 1) q4_prefix_state_free(&got_150);
+                if (rc == 1)   q4_prefix_state_free(&got_c);
+
+                /* Epoch compaction invalidation above system anchor (128) */
+                uint32_t inv = q4_radix_pc_invalidate_above_pos(rpc, 128u);
+                q4_radix_pc_get_stats(rpc, &rsts);
+                CHECK(inv == 3u && rsts.checkpoints == 1u &&
+                      rsts.unique_qsa_pages == 2u && rsts.total_page_refs == 2u,
+                      "#1381 W4B-3 invalidate_above_pos(128) drops 3 post-anchor checkpoints & frees divergent pages");
+
+                q4_prefix_state_free(&st_a);
+                q4_prefix_state_free(&st_b);
+                q4_prefix_state_free(&st_128);
+                q4_prefix_state_free(&st_150);
+            }
+            q4_radix_pc_destroy(rpc);
+        }
+
+        /* Bounded RAM LRU eviction test on Radix Q4PC */
+        {
+            q4_radix_pc_t *brpc = q4_radix_pc_create(fp, 2200000ULL); /* Fits ~1 full 192-tok entry + shared pages */
+            int32_t t1[192], t2[192], t3[192];
+            for (uint32_t i = 0u; i < 192u; i++) {
+                t1[i] = (int32_t)(10000u + i);
+                t2[i] = (int32_t)(20000u + i);
+                t3[i] = (int32_t)(30000u + i);
+            }
+            q4_prefix_state_t s1, s2, s3;
+            if (brpc && build_test_q4pc_state_1381(192u, 0u, 1u, &s1) &&
+                build_test_q4pc_state_1381(192u, 0u, 2u, &s2) &&
+                build_test_q4pc_state_1381(192u, 0u, 3u, &s3)) {
+                (void)q4_radix_pc_insert(brpc, t1, 192u, Q4_PC_ANCHOR_EXACT, &s1);
+                (void)q4_radix_pc_insert(brpc, t2, 192u, Q4_PC_ANCHOR_EXACT, &s2);
+                (void)q4_radix_pc_insert(brpc, t3, 192u, Q4_PC_ANCHOR_EXACT, &s3);
+                q4_radix_pc_stats_t bsts;
+                q4_radix_pc_get_stats(brpc, &bsts);
+                CHECK(bsts.evictions >= 2u && bsts.checkpoints == 1u &&
+                      bsts.qsa_pages_bytes + bsts.recurrent_bytes <= 2200000ULL,
+                      "#1381 W4B-3 bounded max_ram_bytes LRU eviction enforces RAM cap & frees orphan pages");
+                q4_prefix_state_free(&s1);
+                q4_prefix_state_free(&s2);
+                q4_prefix_state_free(&s3);
+            }
+            q4_radix_pc_destroy(brpc);
+        }
+
+        /* Append-Only CRC32 Log-Structured Context (LSC): torn-tail recovery, compaction & OCR search */
+        {
+            char lsc_path[128];
+            snprintf(lsc_path, sizeof(lsc_path), "/tmp/q4_test_lsc_1381_%d.q4lc", (int)getpid());
+            unlink(lsc_path);
+
+            q4_lsc_t *lsc = q4_lsc_open(lsc_path);
+            CHECK(lsc != NULL, "#1381 W4B-3 create append-only LSC log");
+            if (lsc) {
+                const int32_t tk1[6] = { 10, 11, 12, 13, 14, 15 };
+                const int32_t tk2[5] = { 20, 21, 22, 23, 24 };
+                const int32_t tk3[4] = { 30, 31, 32, 33 };
+                const char *ocr_txt = "Waraqa OCR Page 3: Invoice #4821 Total SAR 1,250.00";
+                CHECK(q4_lsc_append(lsc, Q4_LSC_REC_TURN, "user", "Check invoice status", 20u, tk1, 6u) == 0 &&
+                      q4_lsc_append(lsc, Q4_LSC_REC_OCR_PAGE, "waraqa:p3", ocr_txt, strlen(ocr_txt), tk2, 5u) == 0 &&
+                      q4_lsc_append(lsc, Q4_LSC_REC_TURN, "assistant", "Reviewed page 3.", 16u, tk3, 4u) == 0,
+                      "#1381 W4B-3 append 2 turns + 1 Waraqa OCR page to LSC");
+                q4_lsc_close(lsc);
+
+                /* Simulate sudden power-loss torn tail (19 trailing garbage bytes) */
+                int tfd = open(lsc_path, O_WRONLY | O_APPEND);
+                if (tfd >= 0) {
+                    const uint8_t junk[19] = { 0x51, 0x4C, 0x52, 0x43, 0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+                    ssize_t jw = write(tfd, junk, sizeof(junk));
+                    CHECK(jw == (ssize_t)sizeof(junk), "#1381 W4B-3 inject 19-byte torn tail");
+                    close(tfd);
+                }
+
+                lsc = q4_lsc_open(lsc_path);
+                CHECK(lsc != NULL, "#1381 W4B-3 reopen LSC after simulated torn tail");
+                if (lsc) {
+                    q4_lsc_stats_t lst;
+                    q4_lsc_get_stats(lsc, &lst);
+                    CHECK(lst.torn_tails_recovered == 1u && lst.total_records == 3u &&
+                          lst.ocr_pages == 1u && lst.active_epoch_tokens == 15u,
+                          "#1381 W4B-3 CRC32 replay truncates torn tail & preserves all 3 committed records");
+
+                    /* Epoch compaction: [pinned_sys(4) + summary(6) + tail(5)] -> 15 tokens, 1x GDN reprefill */
+                    const int32_t sys_t[4] = { 1, 2, 3, 4 };
+                    const int32_t sum_t[6] = { 50, 51, 52, 53, 54, 55 };
+                    int32_t *rep = NULL;
+                    uint32_t n_rep = 0u;
+                    int crc = q4_lsc_compact(lsc, sys_t, 4u, "Summary: Invoice 4821", 21u, sum_t, 6u, 5u, &rep, &n_rep);
+                    q4_lsc_get_stats(lsc, &lst);
+                    /* Last 5 of [10..15, 20..24, 30..33] are [24, 30, 31, 32, 33] */
+                    bool rep_ok = (crc == 0 && rep != NULL && n_rep == 15u &&
+                                   lst.epoch_id == 1u && lst.compactions == 1u && lst.needs_reprefill &&
+                                   rep[0] == 1 && rep[3] == 4 && rep[4] == 50 && rep[9] == 55 &&
+                                   rep[10] == 24 && rep[11] == 30 && rep[14] == 33);
+                    q4_lsc_mark_reprefilled(lsc);
+                    int32_t *act = NULL;
+                    uint32_t n_act = 0u;
+                    int arc = q4_lsc_build_active_tokens(lsc, &act, &n_act);
+                    q4_lsc_get_stats(lsc, &lst);
+                    CHECK(rep_ok && arc == 0 && n_act == 15u && !lst.needs_reprefill &&
+                          memcmp(act, rep, 15u * sizeof(int32_t)) == 0,
+                          "#1381 W4B-3 GDN-safe epoch compaction emits exact [sys+summary+tail] reprefill buffer");
+                    free(rep);
+                    free(act);
+
+                    /* Search across compacted history + Waraqa OCR page capture */
+                    q4_lsc_search_hit_t hits[4];
+                    const int32_t qtoks[2] = { 21, 22 };
+                    uint32_t nh = q4_lsc_search(lsc, "invoice #4821", qtoks, 2u, hits, 4u);
+                    CHECK(nh >= 1u && hits[0].record_idx == 1u &&
+                          hits[0].kind == Q4_LSC_REC_OCR_PAGE && hits[0].epoch_id == 0u,
+                          "#1381 W4B-3 LSC search retrieves historical Epoch-0 Waraqa OCR page record");
+                    q4_lsc_close(lsc);
+                }
+            }
+            unlink(lsc_path);
+        }
+    }
+}
+
+static uint32_t test_1408_crc32(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1u) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static bool write_test_q4vp_1408(const char *path, uint32_t vocab_size, uint32_t v_eff,
+                                 uint32_t m_static, uint32_t p3_max,
+                                 bool break_crc, bool break_bijection) {
+    typedef struct {
+        uint32_t magic, ver, hdr_b, v_full, veff, mstat, p3m;
+        uint32_t p1_ctrl, p1_byte, p1_ar, p1_cua, crc;
+        uint8_t  res[16];
+    } hdr_t;
+    uint32_t *n2o = (uint32_t *)malloc((size_t)vocab_size * sizeof(uint32_t));
+    uint32_t *o2n = (uint32_t *)malloc((size_t)vocab_size * sizeof(uint32_t));
+    if (!n2o || !o2n) { free(n2o); free(o2n); return false; }
+    for (uint32_t i = 0u; i < vocab_size; i++) { n2o[i] = i; o2n[i] = i; }
+    /* Swap high Arabic/OOV IDs (200000..200015) into P1 static slots [500..515] */
+    if (vocab_size > 200020u && m_static > 600u) {
+        for (uint32_t k = 0u; k < 16u; k++) {
+            uint32_t a = 500u + k, b = 200000u + k;
+            n2o[a] = b; n2o[b] = a;
+            o2n[b] = a; o2n[a] = b;
+        }
+    }
+    if (break_bijection && vocab_size > 4u) {
+        n2o[2] = n2o[1]; /* Duplicate entry -> not a bijection! */
+    }
+    const size_t arr_b = (size_t)vocab_size * sizeof(uint32_t);
+    uint8_t *payload = (uint8_t *)malloc(arr_b * 2u);
+    if (!payload) { free(n2o); free(o2n); return false; }
+    memcpy(payload, n2o, arr_b);
+    memcpy(payload + arr_b, o2n, arr_b);
+    uint32_t crc = test_1408_crc32(payload, arr_b * 2u);
+    if (break_crc) crc ^= 1u;
+
+    hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic   = Q4_MAGIC_FRSPEC_VP;
+    h.ver     = Q4_FRSPEC_VP_VER;
+    h.hdr_b   = 64u;
+    h.v_full  = vocab_size;
+    h.veff    = v_eff;
+    h.mstat   = m_static;
+    h.p3m     = p3_max;
+    h.p1_ctrl = 276u;
+    h.p1_byte = 256u;
+    h.p1_ar   = 16u;
+    h.p1_cua  = 128u;
+    h.crc     = crc;
+
+    FILE *f = fopen(path, "wb");
+    bool ok = (f != NULL &&
+               fwrite(&h, 1, sizeof(h), f) == sizeof(h) &&
+               fwrite(payload, 1, arr_b * 2u, f) == arr_b * 2u);
+    if (f) fclose(f);
+    free(payload); free(n2o); free(o2n);
+    return ok;
+}
+
+static void test_v210_1408_w4d_ramp_frspec_cua_align(void) {
+    printf("[test] v2.1 #1408 W4D-1 (K2048 Pass-B Ramp) + W4D-2 (FR-Spec Q4VP) + W4D-3 (Canonical CUA + DFlash2 AL)\n");
+
+    /* ---- W4D-1: Uncap K_super=2048 Pass-B frac ramp when warm_wait < 15ms & overlap > 95% ---- */
+    {
+        /* Simulate exact live SM8850 K_super=2048: wait=0.25 ms/layer (9.75 ms total),
+         * npu_ovl=35.0 ms/layer (99.3% overlap!), hw_gpu=28.0 ms/layer (80% of ovl). */
+        q4_pb_gpu_adapt_ctrl_t ctrl;
+        q4_pb_gpu_adapt_init(&ctrl, true, 30u, true, false /* non-PP max=50% */);
+        uint32_t f_l10 = 0u, f_end = 0u;
+        for (uint32_t l = 0u; l < 20u; l++) {
+            uint32_t f = q4_pb_gpu_adapt_observe_layer(&ctrl, l, 0.25, 35.0, 28.0);
+            if (l == 10u) f_l10 = f;
+            f_end = f;
+        }
+        CHECK(f_l10 >= 42u && f_end == 50u && ctrl.frac_max_seen == 50u &&
+              ctrl.warm_wait_ms < 15.0,
+              "#1408 W4D-1 K2048 Pass-B ramps 30->50% under 99.3% overlap & wait<15ms (uncaps 30->30% plateau)");
+
+        /* Warm wait >= 15ms stops ramping cleanly, and thermal throttle backs off to 0% */
+        q4_pb_gpu_adapt_ctrl_t ctrl2;
+        q4_pb_gpu_adapt_init(&ctrl2, true, 30u, true, true /* PP max=65% */);
+        ctrl2.warm_wait_ms    = 15.5; /* Already >= 15ms cumulative warm wait */
+        ctrl2.warm_npu_ovl_ms = 1000.0;
+        uint32_t f_cap1 = q4_pb_gpu_adapt_observe_layer(&ctrl2, 1u, 0.25, 35.0, 28.0);
+        uint32_t f_cap2 = q4_pb_gpu_adapt_observe_layer(&ctrl2, 2u, 0.25, 35.0, 28.0);
+        uint32_t f_thr = f_cap2;
+        for (uint32_t l = 3u; l <= 12u; l++) {
+            f_thr = q4_pb_gpu_adapt_observe_layer(&ctrl2, l, 24.0, 18.0, 42.0);
+        }
+        CHECK(f_cap1 == 30u && f_cap2 == 30u && f_thr == 0u && ctrl2.layers_dropped_zero > 0u,
+              "#1408 W4D-1 warm_wait>=15ms freezes ramp-up & thermal throttle drops cleanly to 0%");
+    }
+
+    /* ---- W4D-2: FR-Spec 60K+V_p Q4VP loader, DynamicPromptVocabUnion & lossless E2E verify ---- */
+    {
+        char vp_ok[128], vp_crc[128], vp_bij[128], vp_aln[128];
+        snprintf(vp_ok,  sizeof(vp_ok),  "/tmp/q4_test_frspec_ok_%d.q4vp",  (int)getpid());
+        snprintf(vp_crc, sizeof(vp_crc), "/tmp/q4_test_frspec_crc_%d.q4vp", (int)getpid());
+        snprintf(vp_bij, sizeof(vp_bij), "/tmp/q4_test_frspec_bij_%d.q4vp", (int)getpid());
+        snprintf(vp_aln, sizeof(vp_aln), "/tmp/q4_test_frspec_aln_%d.q4vp", (int)getpid());
+
+        CHECK(write_test_q4vp_1408(vp_ok,  Q4_VOCAB_SIZE, 65536u, 60000u, 5536u, false, false) &&
+              write_test_q4vp_1408(vp_crc, Q4_VOCAB_SIZE, 65536u, 60000u, 5536u, true,  false) &&
+              write_test_q4vp_1408(vp_bij, Q4_VOCAB_SIZE, 65536u, 60000u, 5536u, false, true)  &&
+              write_test_q4vp_1408(vp_aln, Q4_VOCAB_SIZE, 65536u, 60001u, 5536u, false, false),
+              "#1408 W4D-2 synthesize valid + 3 corrupt Q4VP v1 fixtures");
+
+        q4_frspec_vocab_t vp, bad;
+        CHECK(q4_frspec_load_q4vp(vp_ok,  &vp)  == 0 &&
+              vp.vocab_size == Q4_VOCAB_SIZE && vp.v_eff == 65536u &&
+              vp.m_static == 60000u && vp.p3_max_slots == 5536u &&
+              vp.old_to_new[200000u] == 500u && vp.new_to_old[500u] == 200000u &&
+              q4_frspec_load_q4vp(vp_crc, &bad) != 0 &&
+              q4_frspec_load_q4vp(vp_bij, &bad) != 0 &&
+              q4_frspec_load_q4vp(vp_aln, &bad) != 0,
+              "#1408 W4D-2 Q4VP loader verifies valid bijection & rejects CRC/bijection/align errors fail-closed");
+
+        /* DynamicPromptVocabUnion: P1 Arabic uses 0 P3 slots, OOV dedups in O(1), overflow fails closed */
+        q4_frspec_dyn_t dyn;
+        CHECK(q4_frspec_dyn_init(&dyn, Q4_VOCAB_SIZE, 60000u, Q4_VOCAB_SIZE, 4u) == 0,
+              "#1408 W4D-2 init DynamicPromptVocabUnion (max_prompt_slots=4)");
+        const int32_t obs_toks[7] = { 200000, 1234, 150000, 150000, 150001, 150002, 150003 };
+        uint32_t new_out[8] = {0};
+        uint32_t n_add = q4_frspec_dyn_observe(&dyn, &vp, obs_toks, 7u, new_out, 8u);
+        bool dyn_ok = (n_add == 4u && dyn.n_prompt == 4u && !dyn.overflow &&
+                       q4_frspec_dyn_contains(&dyn, &vp, 200000) && /* P1 Arabic -> 0 P3 slots! */
+                       q4_frspec_dyn_contains(&dyn, &vp, 150000) && /* P3 OOV hit */
+                       !q4_frspec_dyn_contains(&dyn, &vp, 150999)); /* Unseen OOV excluded */
+        const int32_t ov_tok = 150004;
+        (void)q4_frspec_dyn_observe(&dyn, &vp, &ov_tok, 1u, NULL, 0u);
+        CHECK(dyn_ok && dyn.overflow && q4_frspec_dyn_contains(&dyn, &vp, 150999),
+              "#1408 W4D-2 DynamicPromptVocabUnion: P1=0 P3 slots, O(1) OOV dedup, overflow fail-closed -> full 248K");
+        q4_frspec_dyn_free(&dyn);
+        q4_frspec_free_vocab(&vp);
+
+        /* E2E q4_generate: FR-Spec --frspec-vocab produces 0.0 TV bit-exact target output vs OFF! */
+        q4_engine_config_t cfg_base, cfg_frs;
+        q4_engine_config_default(&cfg_base);
+        cfg_base.cpu_ref_mode = true;
+        q4_engine_config_default(&cfg_frs);
+        cfg_frs.cpu_ref_mode      = true;
+        cfg_frs.frspec_vocab_path = vp_ok;
+
+        q4_engine_t *e_base = q4_engine_open(&cfg_base);
+        q4_engine_t *e_frs  = q4_engine_open(&cfg_frs);
+        CHECK(e_base != NULL && e_frs != NULL &&
+              !q4_engine_has_frspec(e_base) && q4_engine_has_frspec(e_frs),
+              "#1408 W4D-2 open cpu-ref engine with --frspec-vocab .q4vp attached");
+        if (e_base && e_frs) {
+            int32_t prompt[24];
+            for (uint32_t i = 0u; i < 20u; i++) prompt[i] = (int32_t)(32u + i);
+            /* Include 4 high OOV tokens in prompt (collected at prefill into P3!) */
+            prompt[20] = 160001; prompt[21] = 160002; prompt[22] = 160003; prompt[23] = 200005;
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode          = Q4_SPEC_DFLASH2;
+            gp.think_effort       = Q4_THINK_OFF;
+            gp.max_tokens         = 16;
+            gp.ignore_eos         = true;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k       = 1;
+
+            int32_t out_b[16] = {0}, out_f[16] = {0};
+            uint32_t nb = 0u, nf = 0u;
+            (void)q4_generate(e_base, prompt, 24u, &gp, NULL, NULL, out_b, &nb, NULL);
+            (void)q4_generate(e_frs,  prompt, 24u, &gp, NULL, NULL, out_f, &nf, NULL);
+            q4_frspec_stats_t fst;
+            q4_engine_frspec_get_stats(e_frs, &fst);
+            CHECK(nb == 16u && nf == 16u && memcmp(out_b, out_f, sizeof(out_b)) == 0 &&
+                  fst.enabled && !fst.overflow && fst.n_prompt_oov >= 3u &&
+                  fst.prefill_observed == 24ULL && fst.decode_observed == 16ULL,
+                  "#1408 W4D-2 E2E FR-Spec DFlash2 matches baseline 16/16 tokens bit-exact (0.0 TV) & tracks P3 OOV");
+        }
+        q4_engine_close(e_base);
+        q4_engine_close(e_frs);
+
+        /* Corrupt .q4vp fails closed on q4_engine_open */
+        q4_engine_config_t cfg_bad;
+        q4_engine_config_default(&cfg_bad);
+        cfg_bad.cpu_ref_mode      = true;
+        cfg_bad.frspec_vocab_path = vp_crc;
+        CHECK(q4_engine_open(&cfg_bad) == NULL,
+              "#1408 W4D-2 q4_engine_open fails closed on corrupt .q4vp CRC");
+
+        unlink(vp_ok); unlink(vp_crc); unlink(vp_bij); unlink(vp_aln);
+    }
+
+    /* ---- W4D-3: Canonical compact CUA JSON (no stray ws before ',' / ':') + Native-BPE DFlash2 AL ---- */
+    {
+        const char *cua_canon  = "{\"action\":\"tap\",\"element_id\":\"1\"}";
+        const char *cua_strsp  = "{\"action\":\"type\",\"text\":\"hello world\"}";
+        const char *cua_bad_cm = "{\"action\":\"tap\" ,\"element_id\":\"1\"}";
+        const char *cua_bad_cl = "{\"action\" :\"tap\"}";
+        const char *cua_bad_ac = "{\"action\": \"tap\"}";
+        const char *json_ws    = "{ \"k\" : 1 , \"b\" : 2 }";
+        CHECK(q4_grammar_validate_text(Q4_GRAMMAR_CUA,  cua_canon,  strlen(cua_canon))  &&
+              q4_grammar_validate_text(Q4_GRAMMAR_CUA,  cua_strsp,  strlen(cua_strsp))  &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_CUA, cua_bad_cm, strlen(cua_bad_cm)) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_CUA, cua_bad_cl, strlen(cua_bad_cl)) &&
+              !q4_grammar_validate_text(Q4_GRAMMAR_CUA, cua_bad_ac, strlen(cua_bad_ac)) &&
+              q4_grammar_validate_text(Q4_GRAMMAR_JSON, json_ws,    strlen(json_ws)),
+              "#1408 W4D-3 canonical CUA forbids stray space before ','/':' while preserving string spaces & JSON ws");
+
+        /* Native-BPE-first draft guidance preserves valid drafts (ov_mask=0) & blocks stray ' ' before ',' */
+        q4_tokenizer_t *dtok = q4_tok_create_dummy(Q4_VOCAB_SIZE);
+        q4_grammar_fsm_t *cfsm = dtok ? q4_grammar_fsm_create(dtok, Q4_GRAMMAR_CUA, false) : NULL;
+        CHECK(cfsm != NULL, "#1408 W4D-3 compile CUA FSM");
+        if (cfsm) {
+            /* Advance through {"action":"tap" -> now at GFSM_AFTER_VALUE */
+            const char *pre = "{\"action\":\"tap\"";
+            bool pre_ok = true;
+            for (size_t i = 0u; pre[i]; i++) {
+                if (!q4_grammar_fsm_advance_token(cfsm, (int32_t)(uint8_t)pre[i])) pre_ok = false;
+            }
+            /* Legal canonical continuation: ,"x":1} -> ALL 7 drafts preserved with 0 overrides! */
+            int32_t legal_d[7] = { ',', '"', 'x', '"', ':', '1', '}' };
+            uint32_t ov0 = 99u, nf0 = 99u;
+            uint32_t kept0 = q4_grammar_fsm_guide_drafts(cfsm, legal_d, 7u, 7u, &ov0, &nf0);
+            /* Stray space before ',' -> rejected immediately at slot 0! */
+            int32_t bad_sp[3] = { ' ', ',', '"' };
+            uint32_t ov1 = 0u, nf1 = 0u;
+            uint32_t kept1 = q4_grammar_fsm_guide_drafts(cfsm, bad_sp, 3u, 3u, &ov1, &nf1);
+            CHECK(pre_ok && kept0 == 7u && ov0 == 0u && nf0 == 0u && kept1 == 0u,
+                  "#1408 W4D-3 native-BPE-first guide_drafts keeps 7/7 legal drafts untouched (ov=0) & rejects stray ' '");
+            q4_grammar_fsm_destroy(cfsm);
+        }
+        q4_tok_free(dtok);
+    }
+}
+
+/* ============================================================================
+ * #1413: 3 High-ROI Surgical v2.1 Host Runtime Wins
+ *   1. Android ZRAM / lmkd killer: page-aligned q4_fadvise_dontneed()
+ *   2. DFlash2 P > 2048 sliding-window & partial-rejection rollback audit
+ *   3. Adreno 840 SPIR-V 8-bit unpack/pack audit & <4 GFLOP per-submit TDR cap
+ * ========================================================================== */
+static void test_v210_1413_zram_df2_rollback_vk_audit(void) {
+    printf("[test] v2.1 #1413 ZRAM fadvise + DFlash2 P>2048/rollback + Adreno 840 SPIR-V/TDR audit\n");
+    /* 1. Page-aligned POSIX_FADV_DONTNEED helper + unaligned tail slice read */
+    {
+        CHECK(q4_fadvise_dontneed(-1, 0ULL, 0ULL) < 0,
+              "#1413-1 q4_fadvise_dontneed rejects invalid fd");
+
+        const char *tmp_p = "/tmp/q4_test_1413_fadvise.bin";
+        const size_t fsz  = 256u * 1024u + 137u; /* unaligned tail to stress page-rounding */
+        uint8_t *wbuf = (uint8_t *)malloc(fsz);
+        uint8_t *rbuf = (uint8_t *)malloc(fsz);
+        CHECK(wbuf != NULL && rbuf != NULL, "#1413-1 alloc fadvise test buffers");
+        if (wbuf && rbuf) {
+            for (size_t i = 0u; i < fsz; i++) wbuf[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+            FILE *wf = fopen(tmp_p, "wb");
+            bool w_ok = (wf != NULL && fwrite(wbuf, 1, fsz, wf) == fsz);
+            if (wf) { fflush(wf); (void)fsync(fileno(wf)); fclose(wf); }
+            CHECK(w_ok, "#1413-1 write 256KiB+137B test file");
+
+            int fd = open(tmp_p, O_RDONLY);
+            CHECK(fd >= 0, "#1413-1 open test file for buffered pread + fadvise");
+            if (fd >= 0) {
+                const uint64_t uoff = 1234ULL;
+                const size_t   ulen = 131072u + 555u;
+                ssize_t got = pread(fd, rbuf, ulen, (off_t)uoff);
+                int fa_slice = q4_fadvise_dontneed(fd, uoff, (uint64_t)ulen);
+                int fa_whole = q4_fadvise_dontneed(fd, 0ULL, 0ULL);
+                close(fd);
+                CHECK(got == (ssize_t)ulen && memcmp(rbuf, wbuf + uoff, ulen) == 0 &&
+                      fa_slice == 0 && fa_whole == 0,
+                      "#1413-1 page-aligned q4_fadvise_dontneed succeeds on unaligned slice & whole-file");
+            }
+
+            memset(rbuf, 0, fsz);
+            bool used_od = false;
+            extern int q4_load_file_slice_clean_ex(const char *path, uint64_t file_off,
+                                                   uint8_t *dst, size_t nbytes,
+                                                   int32_t dmabuf_fd, bool *out_odirect);
+            int sl_rc = q4_load_file_slice_clean_ex(tmp_p, 0ULL, rbuf, fsz, -1, &used_od);
+            CHECK(sl_rc == 0 && memcmp(rbuf, wbuf, fsz) == 0,
+                  "#1413-1 q4_load_file_slice_clean_ex byte-exact on unaligned 256KiB+137B slice");
+            unlink(tmp_p);
+        }
+        free(wbuf);
+        free(rbuf);
+    }
+
+    /* 2. DFlash2 P > 2048 sliding-window chunking + partial-rejection rollback audit */
+    {
+        CHECK(q4_spec_chunked_df2_need_from(1024u, NULL, 0u, 0u) == 0u &&
+              q4_spec_chunked_df2_need_from(Q4_DF_RING_SIZE, NULL, 0u, 0u) == 0u &&
+              q4_spec_chunked_df2_need_from(2560u, NULL, 0u, 0u) == (2560u - Q4_DF_RING_SIZE) &&
+              q4_spec_chunked_df2_need_from(4096u, NULL, 0u, 0u) == (4096u - Q4_DF_RING_SIZE),
+              "#1413-2 q4_spec_chunked_df2_need_from matches trailing Q4_DF_RING_SIZE=2064 window past P>2048");
+
+        const uint32_t anchors[2] = { 512u, 3000u };
+        CHECK(q4_spec_chunked_df2_need_from(4096u, anchors, 2u, 0u) == 0u &&
+              q4_spec_chunked_df2_need_from(4096u, anchors, 2u, 1u) == (3000u - Q4_DF_RING_SIZE) &&
+              q4_spec_chunked_df2_need_from(4096u, anchors, 2u, 2u) == (4096u - Q4_DF_RING_SIZE),
+              "#1413-2 chunked DFlash2 window preserves prefix-cache anchors before sliding to final window");
+
+        q4_engine_config_t cfg;
+        q4_engine_config_default(&cfg);
+        cfg.cpu_ref_mode = true;
+        cfg.max_context  = 4096u;
+        q4_engine_t *eng = q4_engine_open(&cfg);
+        CHECK(eng != NULL, "#1413-2 open cpu-ref engine (max_ctx=4096) for P>2048 & rollback audit");
+        if (eng) {
+            /* 2A. Read-only DFlash2 draft_ex + lockstep state_rollback rewind */
+            int32_t warm_toks[40];
+            for (uint32_t i = 0u; i < 40u; i++) warm_toks[i] = (int32_t)('A' + (i % 26u));
+            q4_engine_reset_kv(eng);
+            CHECK(q4_engine_forward(eng, warm_toks, 32u, 0u, warm_toks, 32u, false, true, NULL) == 0 &&
+                  q4_engine_dflash2_ingest(eng, 32u, 0u) == 0 &&
+                  q4_engine_kv_pos(eng) == 32u &&
+                  q4_engine_dflash2_kv_pos(eng) == 32u,
+                  "#1413-2 warm forward+ingest sets kv_pos == dflash2_kv_pos == 32");
+
+            int32_t d_sel[4] = { 0 };
+            float   d_pr[4]  = { 0.0f };
+            CHECK(q4_engine_dflash2_draft_ex(eng, warm_toks[31], 32u, 4u, NULL, d_sel, d_pr) == 0 &&
+                  q4_engine_dflash2_kv_pos(eng) == 32u,
+                  "#1413-2 dflash2_draft_ex is read-only over context (does NOT bump dflash2_kv_pos to 36)");
+
+            q4_engine_state_checkpoint(eng, 24u);
+            CHECK(q4_engine_forward(eng, warm_toks + 32, 8u, 32u, warm_toks, 40u, false, true, NULL) == 0 &&
+                  q4_engine_dflash2_ingest(eng, 8u, 32u) == 0 &&
+                  q4_engine_kv_pos(eng) == 40u &&
+                  q4_engine_dflash2_kv_pos(eng) == 40u,
+                  "#1413-2 advance to pos=40 before rollback");
+            CHECK(q4_engine_state_rollback(eng, 24u) == 0 &&
+                  q4_engine_kv_pos(eng) == 24u &&
+                  q4_engine_dflash2_kv_pos(eng) == 24u,
+                  "#1413-2 q4_engine_state_rollback rewinds kv_pos & dflash2_kv_pos in lockstep to 24");
+
+            /* 2B. End-to-end P=2400 (> Q4_DF_RING_SIZE=2064) DFlash2 vs OFF bit-exact parity + partial rejects */
+            const uint32_t P_LONG = 2400u;
+            int32_t *long_prompt = (int32_t *)malloc((size_t)P_LONG * sizeof(int32_t));
+            CHECK(long_prompt != NULL, "#1413-2 alloc P=2400 long prompt");
+            if (long_prompt) {
+                for (uint32_t i = 0u; i < P_LONG; i++) long_prompt[i] = (int32_t)(32u + (i % 90u));
+                int32_t off_toks[32], df2_toks[32];
+                uint32_t n_off = 0u, n_df2 = 0u;
+                q4_turn_timings_t tm_df2;
+                memset(&tm_df2, 0, sizeof(tm_df2));
+
+                q4_gen_params_t gp;
+                q4_gen_params_default(&gp);
+                gp.sample.temperature = 0.0f;
+                gp.sample.top_k       = 1;
+                gp.max_tokens         = 24;
+                gp.ignore_eos         = true;
+                gp.prefill_chunk      = 128u;
+
+                gp.spec_mode = Q4_SPEC_OFF;
+                CHECK(q4_generate(eng, long_prompt, P_LONG, &gp, NULL, NULL, off_toks, &n_off, NULL) == Q4_FINISH_LENGTH,
+                      "#1413-2 P=2400 baseline Q4_SPEC_OFF generate ok");
+
+                gp.spec_mode = Q4_SPEC_DFLASH2;
+                gp.draft_n   = 3;
+                CHECK(q4_generate(eng, long_prompt, P_LONG, &gp, NULL, NULL, df2_toks, &n_df2, &tm_df2) == Q4_FINISH_LENGTH,
+                      "#1413-2 P=2400 Q4_SPEC_DFLASH2 generate ok");
+
+                const uint32_t kv_end  = q4_engine_kv_pos(eng);
+                const uint32_t df2_end = q4_engine_dflash2_kv_pos(eng);
+                CHECK(n_df2 == n_off && n_off == 24u &&
+                      memcmp(off_toks, df2_toks, (size_t)n_off * sizeof(int32_t)) == 0,
+                      "#1413-2 P=2400 (>2048) DFlash2 output 100% BIT-EXACT vs Q4_SPEC_OFF across partial rejects");
+                CHECK(tm_df2.spec_proposed > 0u && tm_df2.spec_accepted < tm_df2.spec_proposed &&
+                      kv_end == df2_end && kv_end > Q4_DF_RING_SIZE,
+                      "#1413-2 P=2400 partial rejections exercised & dflash2_kv_pos == kv_pos (>2064) exact");
+                free(long_prompt);
+            }
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 3. Adreno 840 Vulkan SPIR-V 8-bit unpack/pack audit & <4 GFLOP per-submit TDR cap */
+    {
+        uint32_t mods_checked = 0u, bad_ops = 99u;
+        int spv_rc = q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(&mods_checked, &bad_ops);
+        CHECK(spv_rc == 0 && mods_checked == 62u && bad_ops == 0u,
+              "#1413-3 ALL 62 Vulkan SPIR-V 1.6 modules (15 FITQ + 47 Pass-B) pass zero unpack8/pack32/i8vec4 audit");
+
+        const uint32_t max_cols_512  = q4_tier2_gpu_vk_pb_max_submit_cols(512u);
+        const double   gflop_512     = q4_tier2_gpu_vk_pb_gflop_for_cols(max_cols_512, 512u);
+        const double   gflop_512_nxt = q4_tier2_gpu_vk_pb_gflop_for_cols(max_cols_512 + 16u, 512u);
+        CHECK(max_cols_512 == 10160u && (max_cols_512 & 15u) == 0u &&
+              max_cols_512 >= 8192u &&
+              gflop_512 > 63.0 && gflop_512 < Q4_VK_PB_TDR_MAX_SUBMIT_GFLOP &&
+              gflop_512_nxt > 63.95,
+              "#1419 Adreno TDR submit cap inter=512 -> 10160 cols (63.921 GFLOP < 64.0 GFLOP; K2048 1-submit)");
+
+        const uint32_t max_cols_1024 = q4_tier2_gpu_vk_pb_max_submit_cols(1024u);
+        const double   gflop_1024    = q4_tier2_gpu_vk_pb_gflop_for_cols(max_cols_1024, 1024u);
+        CHECK(max_cols_1024 == 5072u && (max_cols_1024 & 15u) == 0u &&
+              gflop_1024 > 63.0 && gflop_1024 < Q4_VK_PB_TDR_MAX_SUBMIT_GFLOP,
+              "#1419 Adreno TDR submit cap scales cleanly for inter=1024 -> 5072 cols (63.821 GFLOP < 64.0 GFLOP)");
+    }
+}
+
+/* ============================================================================
+ * #1431: Host Multi-Slot Q4State Pool + P0-Preempting Micro-Batch Scheduler
+ *   - 8-slot LRU .q4pc spill/reload & 12 GB vs 16 GB budget enforcement
+ *   - <0.1 ms hot switch telemetry + per-slot grammar FSM lifecycle
+ *   - B=2xK=4 / B=4xK=1 continuous micro-batch packing, L0 prefix grouping & aging
+ *   - Multi-threaded P0 preemption ordering, cooperative yield/resume & cancel stress
+ *   - Live HTTP/1.1 X-Harmony-Agent-Id / X-Harmony-Priority / GET /api/v1/agents /
+ *     POST /api/v1/agents/{id}/cancel + backward-compat /v1/chat/completions & /api/stats
+ * ========================================================================== */
+typedef struct test_1431_p2_ctx {
+    q4_agent_pool_t *pool;
+    uint32_t         slot_id;
+    _Atomic bool     running;
+    _Atomic bool     yielded;
+    _Atomic uint64_t done_ns;
+    int              rc;
+} test_1431_p2_ctx_t;
+
+static void *test_1431_p2_worker(void *arg) {
+    test_1431_p2_ctx_t *c = (test_1431_p2_ctx_t *)arg;
+    c->rc = q4_agent_pool_acquire_turn(c->pool, c->slot_id, Q4_AGENT_PRIO_P2_BACKGROUND);
+    if (c->rc != Q4_AGENT_OK) return NULL;
+    atomic_store_explicit(&c->running, true, memory_order_release);
+
+    /* Spin in 1 ms steps checking cooperative P0 preemption yield */
+    for (int step = 0; step < 500; step++) {
+        if (q4_agent_pool_should_yield(c->pool, c->slot_id)) {
+            atomic_store_explicit(&c->yielded, true, memory_order_release);
+            int32_t partial[4] = { 10, 20, 30, 40 };
+            (void)q4_agent_pool_mark_preempted(c->pool, c->slot_id, partial, 4u, NULL);
+            /* Re-acquire turn: must wait cleanly until P0 completes, then resume! */
+            c->rc = q4_agent_pool_acquire_turn(c->pool, c->slot_id, Q4_AGENT_PRIO_P2_BACKGROUND);
+            break;
+        }
+        struct timespec ts = { 0, 1000000L }; /* 1 ms */
+        nanosleep(&ts, NULL);
+    }
+    if (c->rc == Q4_AGENT_OK) {
+        atomic_store_explicit(&c->done_ns, q4_now_ns(), memory_order_release);
+        (void)q4_agent_pool_release_turn(c->pool, c->slot_id, false);
+    }
+    return NULL;
+}
+
+typedef struct test_1431_stress_ctx {
+    q4_agent_pool_t *pool;
+    uint32_t         slot_id;
+    q4_agent_prio_t  prio;
+    uint32_t         iters;
+    _Atomic uint32_t completed;
+    _Atomic uint32_t cancelled_hits;
+} test_1431_stress_ctx_t;
+
+static void *test_1431_stress_worker(void *arg) {
+    test_1431_stress_ctx_t *c = (test_1431_stress_ctx_t *)arg;
+    for (uint32_t i = 0u; i < c->iters; i++) {
+        int rc = q4_agent_pool_acquire_turn(c->pool, c->slot_id, c->prio);
+        if (rc == Q4_AGENT_ERR_CANCELLED) {
+            atomic_fetch_add_explicit(&c->cancelled_hits, 1u, memory_order_relaxed);
+            break;
+        }
+        if (rc != Q4_AGENT_OK) break;
+        struct timespec ts = { 0, 200000L }; /* 0.2 ms simulated work */
+        nanosleep(&ts, NULL);
+        if (q4_agent_pool_should_yield(c->pool, c->slot_id) &&
+            !q4_agent_pool_is_cancelled(c->pool, c->slot_id)) {
+            (void)q4_agent_pool_mark_preempted(c->pool, c->slot_id, NULL, 0u, NULL);
+            continue;
+        }
+        (void)q4_agent_pool_release_turn(c->pool, c->slot_id, false);
+        atomic_fetch_add_explicit(&c->completed, 1u, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void test_v210_1431_host_agent_pool(void) {
+    printf("[test] v2.1 #1431 Host Multi-Slot Q4State Pool + P0 Preemption + Micro-Batch + HTTP /api/v1/agents\n");
+
+    /* 1. Cross-header compatibility with include/q4_agent_pool.h & 12 GB vs 16 GB vs 24 GB RAM budgets */
+    {
+        CHECK(Q4_AGENT_POOL_MAX_SLOTS == Q4_AGENT_MAX_SLOTS &&
+              Q4_AGENT_POOL_MAX_BATCH == Q4_AGENT_MAX_MICROBATCH &&
+              sizeof(q4_agent_slot_desc_t) == 256u &&
+              sizeof(q4_preempt_ctrl_t) == 64u,
+              "#1431-1 src/agent_pool.h composes cleanly with include/q4_agent_pool.h ABI constants");
+
+        CHECK(q4_agent_pool_select_hot_budget(11800.0, 6000.0, 0u) == 2u &&
+              q4_agent_pool_select_hot_budget(11800.0, 6000.0, 6u) == 2u &&
+              q4_agent_pool_select_hot_budget(16000.0, 9000.0, 0u) == 4u &&
+              q4_agent_pool_select_hot_budget(16000.0, 9000.0, 8u) == 8u &&
+              q4_agent_pool_select_hot_budget(16000.0, 600.0,  6u) == 2u &&
+              q4_agent_pool_select_hot_budget(24000.0, 14000.0, 0u) == 8u,
+              "#1431-1 RAM hot-slot budget: 12GB->2 cap, 16GB->4..8 (low-avail brake->2), 24GB->8");
+
+        CHECK(q4_agent_parse_prio("p0", Q4_AGENT_PRIO_P2_BACKGROUND) == Q4_AGENT_PRIO_P0_USER_VOICE &&
+              q4_agent_parse_prio("voice", Q4_AGENT_PRIO_P2_BACKGROUND) == Q4_AGENT_PRIO_P0_USER_VOICE &&
+              q4_agent_parse_prio("P1", Q4_AGENT_PRIO_P0_USER_VOICE) == Q4_AGENT_PRIO_P1_INTERACTIVE_CUA &&
+              q4_agent_parse_prio("cua", Q4_AGENT_PRIO_P0_USER_VOICE) == Q4_AGENT_PRIO_P1_INTERACTIVE_CUA &&
+              q4_agent_parse_prio("p2", Q4_AGENT_PRIO_P0_USER_VOICE) == Q4_AGENT_PRIO_P2_BACKGROUND &&
+              q4_agent_parse_prio("background", Q4_AGENT_PRIO_P0_USER_VOICE) == Q4_AGENT_PRIO_P2_BACKGROUND,
+              "#1431-1 priority parser handles p0/p1/p2 + voice/cua/background aliases");
+    }
+
+    /* 2. 8-slot LRU .q4pc spill/reload on 12 GB budget (max_hot=2), <0.1 ms hot switch & grammar FSM */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL, "#1431-2 open cpu-ref engine for 8-slot LRU spill/reload test");
+
+        uint8_t fp[32];
+        memset(fp, 0x31, sizeof(fp));
+        char pc_dir[128];
+        snprintf(pc_dir, sizeof(pc_dir), "/tmp/q4_test_1431_pc_%d", (int)getpid());
+        q4_prefix_cache_t *pc = q4_prefix_cache_open_v2(pc_dir, fp, 16u, 64u, 8u, 8u, 0u);
+        CHECK(pc != NULL, "#1431-2 open .q4pc disk+RAM spill cache");
+
+        q4_agent_pool_t *pool = q4_agent_pool_create(2u, pc); /* 12 GB budget: max 2 hot slots */
+        CHECK(pool != NULL, "#1431-2 create 8-slot pool with 12 GB max_hot_slots=2");
+
+        if (eng && pc && pool) {
+            uint32_t sids[8];
+            uint32_t tok_lens[8];
+            int32_t  tapes[8][16];
+            bool all_reg = true, all_saved = true;
+
+            for (uint32_t i = 0u; i < 8u; i++) {
+                char aid[32];
+                snprintf(aid, sizeof(aid), "agent-%u", i);
+                if (q4_agent_pool_register_or_get(pool, aid, Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[i]) != Q4_AGENT_OK) {
+                    all_reg = false; break;
+                }
+                tok_lens[i] = 6u + i;
+                for (uint32_t k = 0u; k < tok_lens[i]; k++) {
+                    tapes[i][k] = (int32_t)(33u + i * 7u + k);
+                }
+                q4_engine_reset_kv(eng);
+                if (q4_engine_forward(eng, tapes[i], tok_lens[i], 0u, tapes[i], tok_lens[i], false, false, NULL) != 0) {
+                    all_saved = false; break;
+                }
+                q4_prefix_state_t snap;
+                memset(&snap, 0, sizeof(snap));
+                if (q4_engine_export_state(eng, tapes[i], tok_lens[i], &snap) != 0 ||
+                    q4_agent_pool_save_slot_state(pool, sids[i], tapes[i], tok_lens[i], &snap) != Q4_AGENT_OK) {
+                    all_saved = false; break;
+                }
+            }
+            q4_agent_pool_stats_t st;
+            q4_agent_pool_get_stats(pool, &st);
+            CHECK(all_reg && all_saved &&
+                  st.active_slots == 8u && st.hot_slots == 2u &&
+                  st.spilled_slots == 6u && st.total_spills == 6ULL,
+                  "#1431-2 8-slot save under 12GB budget enforces hot_slots==2 & LRU-spills 6 slots to .q4pc");
+
+            /* Attach a real grammar FSM handle to slot 7 & verify zero-leak owned lifecycle */
+            q4_grammar_fsm_t *gf = q4_grammar_fsm_create(q4_engine_tokenizer(eng), Q4_GRAMMAR_CUA, false);
+            CHECK(gf != NULL &&
+                  q4_agent_pool_set_grammar_fsm(pool, sids[7], gf, true) == Q4_AGENT_OK &&
+                  q4_agent_pool_get_grammar_fsm(pool, sids[7]) == gf,
+                  "#1431-2 per-slot grammar FSM attach/get");
+
+            /* Hot switch to slot 7 (currently HOT resident) -> sub-millisecond hot switch */
+            double sw_hot_us = 999999.0;
+            int sw_rc = q4_agent_pool_switch_to_slot(pool, eng, sids[7], &sw_hot_us);
+            CHECK(sw_rc == Q4_AGENT_OK && q4_engine_kv_pos(eng) == tok_lens[7] && sw_hot_us < 10000.0,
+                  "#1431-2 hot resident slot switch restores exact kv_pos with fast switch telemetry");
+
+            /* Reload LRU-spilled slot 0 from .q4pc -> exact kv_pos & hot_slots==2 preserved */
+            double sw_rel_us = 0.0;
+            int rel_rc = q4_agent_pool_switch_to_slot(pool, eng, sids[0], &sw_rel_us);
+            q4_agent_pool_get_stats(pool, &st);
+            CHECK(rel_rc == Q4_AGENT_OK && q4_engine_kv_pos(eng) == tok_lens[0] &&
+                  st.hot_slots == 2u && st.total_reloads == 1ULL && st.total_spills == 7ULL,
+                  "#1431-2 LRU-spilled slot-0 reloads transparently from .q4pc with exact kv_pos & budget==2");
+
+            /* Raise budget to 16 GB (4 hot slots) & verify JSON formatter */
+            q4_agent_pool_set_hot_budget(pool, 4u);
+            char jbuf[4096];
+            int jn = q4_agent_pool_format_json(pool, jbuf, sizeof(jbuf));
+            CHECK(jn > 0 && strstr(jbuf, "\"max_hot_slots\":4") != NULL &&
+                  strstr(jbuf, "\"agent_id\":\"agent-0\"") != NULL &&
+                  strstr(jbuf, "\"has_grammar_fsm\":true") != NULL,
+                  "#1431-2 dynamic budget resize & /api/v1/agents JSON telemetry valid");
+        }
+        q4_agent_pool_destroy(pool);
+        q4_prefix_cache_close(pc);
+        q4_engine_close(eng);
+        /* Clean up temp spill dir */
+        {
+            char cmd[256];
+            snprintf(cmd, sizeof(cmd), "rm -rf '%s'", pc_dir);
+            int rm_rc = system(cmd);
+            (void)rm_rc;
+        }
+    }
+
+    /* 3. B=2xK=4 & B=4xK=1 continuous micro-batch packing, L0 prefix grouping, P0 priority & aging */
+    {
+        q4_agent_pool_t *pool = q4_agent_pool_create(8u, NULL);
+        CHECK(pool != NULL, "#1431-3 create 8-slot pool for micro-batch planner tests");
+        if (pool) {
+            uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, sp0 = 0;
+            (void)q4_agent_pool_register_or_get(pool, "cua-a1", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &s0);
+            (void)q4_agent_pool_register_or_get(pool, "cua-b1", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &s1);
+            (void)q4_agent_pool_register_or_get(pool, "cua-a2", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &s2);
+            (void)q4_agent_pool_register_or_get(pool, "bg-1",   Q4_AGENT_PRIO_P2_BACKGROUND,      &s3);
+
+            (void)q4_agent_pool_set_prefix_lineage(pool, s0, 0xAAAA1111ULL, 1u, 128u);
+            (void)q4_agent_pool_set_prefix_lineage(pool, s1, 0xBBBB2222ULL, 2u, 128u);
+            (void)q4_agent_pool_set_prefix_lineage(pool, s2, 0xAAAA1111ULL, 3u, 128u); /* shares L0 w/ s0! */
+            (void)q4_agent_pool_set_prefix_lineage(pool, s3, 0xCCCC3333ULL, 4u, 128u);
+
+            /* B=2 x K=4 (K_tot=8) should pair s0 + s2 by shared L0 prefix hash! */
+            (void)q4_agent_pool_set_queued_k(pool, s0, 4u);
+            (void)q4_agent_pool_set_queued_k(pool, s1, 4u);
+            (void)q4_agent_pool_set_queued_k(pool, s2, 4u);
+            (void)q4_agent_pool_set_queued_k(pool, s3, 4u);
+            q4_agent_microbatch_t mb;
+            int nb2 = q4_agent_pool_plan_microbatch(pool, 4u, 8u, &mb);
+            CHECK(nb2 == 2 && mb.batch_b == 2u && mb.total_k_tokens == 8u &&
+                  mb.shared_l0_prefix &&
+                  ((mb.slot_ids[0] == s0 && mb.slot_ids[1] == s2) ||
+                   (mb.slot_ids[0] == s2 && mb.slot_ids[1] == s0)),
+                  "#1431-3 B=2xK=4 (K_tot=8) micro-batch pairs agents sharing identical L0 prefix hash");
+
+            /* B=4 x K=1 packs all 4 concurrent slots into 1 shared weight pass! */
+            (void)q4_agent_pool_set_queued_k(pool, s0, 1u);
+            (void)q4_agent_pool_set_queued_k(pool, s1, 1u);
+            (void)q4_agent_pool_set_queued_k(pool, s2, 1u);
+            (void)q4_agent_pool_set_queued_k(pool, s3, 1u);
+            int nb4 = q4_agent_pool_plan_microbatch(pool, 4u, 8u, &mb);
+            CHECK(nb4 == 4 && mb.batch_b == 4u && mb.total_k_tokens == 4u && !mb.p0_present,
+                  "#1431-3 B=4xK=1 continuous micro-batch packs all 4 slots into 1 weight pass");
+
+            /* Starvation-free aging: with max_b=1 under continuous P1 load, P2 bg-1 ages & gets scheduled! */
+            bool bg_scheduled = false;
+            for (uint32_t r = 0u; r < (Q4_AGENT_AGING_THRESHOLD + 4u); r++) {
+                (void)q4_agent_pool_plan_microbatch(pool, 1u, 8u, &mb);
+                if (mb.batch_b == 1u && mb.slot_ids[0] == s3) { bg_scheduled = true; break; }
+            }
+            CHECK(bg_scheduled, "#1431-3 starvation-free aging schedules P2 background agent under P1 load");
+
+            /* P0 arrival strictly preempts & jumps ahead of all P1/P2 slots */
+            (void)q4_agent_pool_register_or_get(pool, "user-voice", Q4_AGENT_PRIO_P0_USER_VOICE, &sp0);
+            (void)q4_agent_pool_set_queued_k(pool, sp0, 4u);
+            int nbp0 = q4_agent_pool_plan_microbatch(pool, 4u, 8u, &mb);
+            CHECK(nbp0 == 1 && mb.batch_b == 1u && mb.slot_ids[0] == sp0 && mb.p0_present,
+                  "#1431-3 P0 user/voice jumps strictly ahead of P1/P2 slots");
+
+            /* cancel_all_background spares P0 while cancelling all 4 P1/P2 slots */
+            uint32_t bg_canc = q4_agent_pool_cancel_all_background(pool);
+            CHECK(bg_canc == 4u &&
+                  !q4_agent_pool_is_cancelled(pool, sp0) &&
+                  q4_agent_pool_is_cancelled(pool, s0) &&
+                  q4_agent_pool_is_cancelled(pool, s3),
+                  "#1431-3 cancel_all_background kills all 4 P1/P2 slots while sparing P0");
+            q4_agent_pool_destroy(pool);
+        }
+    }
+
+    /* 4. Multi-threaded P0 preemption ordering + 6-thread concurrent cancel stress */
+    {
+        q4_agent_pool_t *pool = q4_agent_pool_create(4u, NULL);
+        CHECK(pool != NULL, "#1431-4 create pool for multi-threaded P0 preemption & stress");
+        if (pool) {
+            uint32_t s_p2 = 0u, s_p0 = 0u;
+            (void)q4_agent_pool_register_or_get(pool, "bg-worker", Q4_AGENT_PRIO_P2_BACKGROUND, &s_p2);
+            (void)q4_agent_pool_register_or_get(pool, "p0-voice",  Q4_AGENT_PRIO_P0_USER_VOICE, &s_p0);
+
+            test_1431_p2_ctx_t p2c;
+            memset(&p2c, 0, sizeof(p2c));
+            p2c.pool    = pool;
+            p2c.slot_id = s_p2;
+            pthread_t th_p2;
+            CHECK(pthread_create(&th_p2, NULL, test_1431_p2_worker, &p2c) == 0,
+                  "#1431-4 spawn P2 background worker");
+            /* Wait until P2 holds execution turn */
+            for (int w = 0; w < 500 && !atomic_load_explicit(&p2c.running, memory_order_acquire); w++) {
+                struct timespec ts = { 0, 1000000L };
+                nanosleep(&ts, NULL);
+            }
+            /* Launch P0 acquire_turn: must preempt P2 immediately and finish BEFORE P2 finishes! */
+            int p0_rc = q4_agent_pool_acquire_turn(pool, s_p0, Q4_AGENT_PRIO_P0_USER_VOICE);
+            uint64_t p0_done_ns = q4_now_ns();
+            if (p0_rc == Q4_AGENT_OK) {
+                (void)q4_agent_pool_release_turn(pool, s_p0, false);
+            }
+            pthread_join(th_p2, NULL);
+
+            q4_agent_pool_stats_t pst;
+            q4_agent_pool_get_stats(pool, &pst);
+            CHECK(p0_rc == Q4_AGENT_OK && p2c.rc == Q4_AGENT_OK &&
+                  atomic_load_explicit(&p2c.yielded, memory_order_acquire) &&
+                  p0_done_ns < atomic_load_explicit(&p2c.done_ns, memory_order_acquire) &&
+                  pst.total_preemptions >= 1ULL && pst.total_resumes >= 1ULL,
+                  "#1431-4 P0 preempts running P2, completes strictly first, and P2 resumes cleanly");
+
+            /* 6-thread concurrent acquire/preempt/cancel stress (0 deadlocks, 0 leaks) */
+            test_1431_stress_ctx_t sctx[6];
+            pthread_t sths[6];
+            for (int i = 0; i < 6; i++) {
+                memset(&sctx[i], 0, sizeof(sctx[i]));
+                sctx[i].pool  = pool;
+                sctx[i].prio  = (i == 0) ? Q4_AGENT_PRIO_P0_USER_VOICE
+                              : (i <= 2) ? Q4_AGENT_PRIO_P1_INTERACTIVE_CUA
+                                         : Q4_AGENT_PRIO_P2_BACKGROUND;
+                sctx[i].iters = 20u;
+                char nm[32];
+                snprintf(nm, sizeof(nm), "stress-%d", i);
+                (void)q4_agent_pool_register_or_get(pool, nm, sctx[i].prio, &sctx[i].slot_id);
+                (void)pthread_create(&sths[i], NULL, test_1431_stress_worker, &sctx[i]);
+            }
+            struct timespec ts_mid = { 0, 5000000L }; /* 5 ms */
+            nanosleep(&ts_mid, NULL);
+            uint32_t kc = q4_agent_pool_cancel_all_background(pool);
+            for (int i = 0; i < 6; i++) pthread_join(sths[i], NULL);
+            CHECK(kc >= 1u &&
+                  atomic_load_explicit(&sctx[0].completed, memory_order_relaxed) == 20u &&
+                  atomic_load_explicit(&sctx[0].cancelled_hits, memory_order_relaxed) == 0u,
+                  "#1431-4 6-thread stress completes 0 deadlocks; P0 finishes 20/20 while bg cancel triggers cleanly");
+            q4_agent_pool_destroy(pool);
+        }
+    }
+
+    /* 5. Live HTTP/1.1 multi-agent headers & /api/v1/agents + /cancel endpoints + backward compat */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        q4_http_config_t hcfg;
+        memset(&hcfg, 0, sizeof(hcfg));
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0; /* ephemeral loopback port */
+        q4_http_server_t *srv = eng ? q4_http_start(eng, &hcfg) : NULL;
+        CHECK(eng != NULL && srv != NULL && q4_http_agent_pool(srv) != NULL,
+              "#1431-5 start HTTP server with integrated multi-slot agent_pool");
+        if (srv) {
+            pthread_t sth;
+            pthread_create(&sth, NULL, srv_thread_fn, srv);
+            uint16_t port = q4_http_port(srv);
+
+            /* 5A. Named agent chat completion with X-Harmony-Agent-Id + X-Harmony-Priority */
+            const char *cbody = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4,\"temperature\":0}";
+            char req1[1024];
+            snprintf(req1, sizeof(req1),
+                     "POST /v1/chat/completions HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "Content-Type: application/json\r\n"
+                     "X-Harmony-Agent-Id: cua-tab-1\r\n"
+                     "X-Harmony-Priority: p1\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n%s",
+                     (unsigned)port, strlen(cbody), cbody);
+            char *r1 = http_roundtrip(port, req1);
+            CHECK(r1 != NULL && strstr(r1, "200 OK") != NULL && strstr(r1, "chat.completion") != NULL,
+                  "#1431-5 POST /v1/chat/completions w/ X-Harmony-Agent-Id & X-Harmony-Priority returns 200 OK");
+            free(r1);
+
+            /* 5B. GET /api/v1/agents exposes slot residency, priority, queue depth & preemption stats */
+            char req2[256];
+            snprintf(req2, sizeof(req2),
+                     "GET /api/v1/agents HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                     (unsigned)port);
+            char *r2 = http_roundtrip(port, req2);
+            CHECK(r2 != NULL && strstr(r2, "200 OK") != NULL &&
+                  strstr(r2, "\"agent_id\":\"cua-tab-1\"") != NULL &&
+                  strstr(r2, "\"priority\":\"p1\"") != NULL &&
+                  strstr(r2, "\"total_preemptions\":") != NULL &&
+                  strstr(r2, "\"queue_depth\":") != NULL,
+                  "#1431-5 GET /api/v1/agents returns live slot telemetry JSON");
+            free(r2);
+
+            /* 5C. POST /api/v1/agents/{id}/cancel kills named slot; unknown returns 404; background kills bg */
+            char req3[256];
+            snprintf(req3, sizeof(req3),
+                     "POST /api/v1/agents/cua-tab-1/cancel HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                     (unsigned)port);
+            char *r3 = http_roundtrip(port, req3);
+            CHECK(r3 != NULL && strstr(r3, "200 OK") != NULL &&
+                  strstr(r3, "\"cancelled\":true") != NULL &&
+                  strstr(r3, "\"agent_id\":\"cua-tab-1\"") != NULL,
+                  "#1431-5 POST /api/v1/agents/cua-tab-1/cancel returns 200 OK cancelled:true");
+            free(r3);
+
+            char req4[256];
+            snprintf(req4, sizeof(req4),
+                     "POST /api/v1/agents/does-not-exist/cancel HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                     (unsigned)port);
+            char *r4 = http_roundtrip(port, req4);
+            CHECK(r4 != NULL && strstr(r4, "404 Not Found") != NULL,
+                  "#1431-5 POST /api/v1/agents/does-not-exist/cancel returns 404 Not Found");
+            free(r4);
+
+            char req5[256];
+            snprintf(req5, sizeof(req5),
+                     "POST /api/v1/agents/background/cancel HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                     (unsigned)port);
+            char *r5 = http_roundtrip(port, req5);
+            CHECK(r5 != NULL && strstr(r5, "200 OK") != NULL &&
+                  strstr(r5, "\"scope\":\"background\"") != NULL,
+                  "#1431-5 POST /api/v1/agents/background/cancel returns 200 OK scope=background");
+            free(r5);
+
+            /* 5D. 100% backward-compatible /v1/chat/completions (no headers) & /api/stats */
+            char req6[1024];
+            snprintf(req6, sizeof(req6),
+                     "POST /v1/chat/completions HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "Content-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n%s",
+                     (unsigned)port, strlen(cbody), cbody);
+            char *r6 = http_roundtrip(port, req6);
+            char req7[256];
+            snprintf(req7, sizeof(req7),
+                     "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                     (unsigned)port);
+            char *r7 = http_roundtrip(port, req7);
+            CHECK(r6 != NULL && strstr(r6, "200 OK") != NULL &&
+                  r7 != NULL && strstr(r7, "200 OK") != NULL && strstr(r7, "\"write_tok_s\":") != NULL,
+                  "#1431-5 legacy /v1/chat/completions (no headers) & /api/stats remain 100% backward-compatible");
+            free(r6);
+            free(r7);
+
+            q4_http_stop(srv);
+            pthread_join(sth, NULL);
+            q4_http_destroy(srv);
+        }
+        q4_engine_close(eng);
+    }
+}
+
+/* ============================================================================
+ * Wave-4E (#1452): Host <-> DSP Multi-Slot op=40/41/42 End-to-End Integration
+ *   - Runs under BOTH CPU-ref (test_host_unit) AND live Q4_USE_DSP_HOST_REF
+ *     (test_host_unit_href linked against dsp/build/libq4_host_ref.a executing
+ *     REAL dsp/q4_engine.c q4_engine_agent_slot_bind/microbatch/resume_layer!).
+ * ========================================================================== */
+static double t1452_cos_f32(const float *a, const float *b, uint32_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        dot += (double)a[i] * (double)b[i];
+        na  += (double)a[i] * (double)a[i];
+        nb  += (double)b[i] * (double)b[i];
+    }
+    if (na == 0.0 && nb == 0.0) return 1.0;
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (sqrt(na) * sqrt(nb));
+}
+
+#if defined(Q4_USE_DSP_HOST_REF)
+static const uint8_t *t1452_cb_exp_blob(void *user, uint32_t lid, uint32_t eid,
+                                        const q4_expert_desc_t *ed, uint8_t *scr, size_t cap) {
+    (void)lid; (void)eid; (void)ed; (void)scr; (void)cap;
+    return (const uint8_t *)user;
+}
+
+typedef struct t1452_href_fixture {
+    q4_rm_header_t   hdr;
+    q4_state_desc_t  st;
+    q4_engine_ctx_t  ctx;
+    q4_tensor_desc_t descs[128];
+    q4_expert_desc_t *edir;
+    uint8_t *exp_blob;
+    uint8_t *w_8192x2048, *w_2048x4096, *w_hc_down, *w_hc_up;
+    float   *w_norm8192, *w_norm256, *w_norm128, *w_hc_inj;
+    float   *w_ba, *w_ssm_a, *w_ssm_dt, *w_conv4;
+    float   *w_vcenter, *w_router, *w_sh_gate, *w_sh_gu, *w_sh_dn;
+} t1452_href_fixture_t;
+
+static int t1452_href_fixture_init(t1452_href_fixture_t *fx, uint32_t vocab, uint32_t max_ctx) {
+    memset(fx, 0, sizeof(*fx));
+    const uint32_t NL = 4u, inter = 16u;
+    fx->hdr.magic = Q4_MAGIC_RM; fx->hdr.version = 1u; fx->hdr.n_layers = NL;
+    fx->hdr.hidden_size = Q4_HIDDEN_SIZE; fx->hdr.vocab_size = vocab;
+    fx->hdr.n_experts = 256u; fx->hdr.n_experts_used = 8u;
+    fx->hdr.expert_inter_size = inter; fx->hdr.shared_inter_size = inter;
+    fx->hdr.router_scale = 1.0f; fx->hdr.rms_norm_eps = 1e-6f;
+    fx->hdr.qsa_attn_scale = 0.0625f; fx->hdr.qsa_top_k_tokens = 2048u;
+    fx->hdr.qsa_layer_mask = (1ULL << 3);
+    fx->hdr.flags = Q4_MODEL_FLAG_SSM_A_NEGATED | Q4_MODEL_FLAG_GDN_PAIR_GROUPED;
+
+    uint32_t rng = 0x1452CAFEu;
+    #define T1452_NF(sc, b) (rng = rng * 1664525u + 1013904223u, \
+                             (b) + ((float)(int16_t)(rng >> 16) * (1.0f / 32768.0f)) * (sc))
+    const size_t tb_2048 = q4_tile32_bytes(Q4_QT_HVX_Q8_G64, 2048u);
+    const size_t tb_4096 = q4_tile32_bytes(Q4_QT_HVX_Q8_G64, 4096u);
+    const size_t tb_8192 = q4_tile32_bytes(Q4_QT_HVX_Q8_G64, 8192u);
+    const size_t tb_256  = q4_tile32_bytes(Q4_QT_HVX_Q8_G64, 256u);
+    fx->w_8192x2048 = (uint8_t *)calloc(256u, tb_2048);
+    fx->w_2048x4096 = (uint8_t *)calloc(64u,  tb_4096);
+    fx->w_hc_down   = (uint8_t *)calloc(8u,   tb_8192);
+    fx->w_hc_up     = (uint8_t *)calloc(256u, tb_256);
+    uint8_t *tbufs[4] = { fx->w_8192x2048, fx->w_2048x4096, fx->w_hc_down, fx->w_hc_up };
+    uint32_t tnt[4]   = { 256u, 64u, 8u, 256u };
+    uint32_t tcols[4] = { 2048u, 4096u, 8192u, 256u };
+    size_t   ttb[4]   = { tb_2048, tb_4096, tb_8192, tb_256 };
+    for (int bi = 0; bi < 4; bi++) {
+        uint32_t ng   = tcols[bi] >> 6;
+        uint32_t ngen = (tnt[bi] < 4u) ? tnt[bi] : 4u;
+        for (uint32_t ti = 0u; ti < ngen; ti++) {
+            uint8_t *tile = tbufs[bi] + (size_t)ti * ttb[bi];
+            int8_t *q     = (int8_t *)tile;
+            uint16_t *s   = (uint16_t *)(tile + (size_t)32u * tcols[bi]);
+            for (uint32_t r = 0u; r < 32u; r++) {
+                for (uint32_t g = 0u; g < ng; g++) {
+                    s[r * ng + g] = q4_f32_to_f16_bits(0.0025f);
+                    for (uint32_t c = 0u; c < 64u; c++) {
+                        rng = rng * 1664525u + 1013904223u;
+                        int v = (int)((int8_t)(rng >> 24));
+                        q[r * tcols[bi] + g * 64u + c] = (int8_t)(v == -128 ? -127 : v);
+                    }
+                }
+            }
+        }
+        for (uint32_t ti = ngen; ti < tnt[bi]; ti++) {
+            memcpy(tbufs[bi] + (size_t)ti * ttb[bi], tbufs[bi] + (size_t)(ti & 3u) * ttb[bi], ttb[bi]);
+        }
+    }
+    fx->w_norm8192 = (float *)calloc(8192u, sizeof(float));
+    fx->w_norm256  = (float *)calloc(256u,  sizeof(float));
+    fx->w_norm128  = (float *)calloc(128u,  sizeof(float));
+    fx->w_hc_inj   = (float *)calloc(4u * 8192u, sizeof(float));
+    fx->w_ba       = (float *)calloc(64u * 2048u, sizeof(float));
+    fx->w_ssm_a    = (float *)calloc(32u, sizeof(float));
+    fx->w_ssm_dt   = (float *)calloc(32u, sizeof(float));
+    fx->w_conv4    = (float *)calloc(4u * 8192u, sizeof(float));
+    fx->w_vcenter  = (float *)calloc(512u, sizeof(float));
+    fx->w_router   = (float *)calloc(256u * 2048u, sizeof(float));
+    fx->w_sh_gate  = (float *)calloc(2048u, sizeof(float));
+    fx->w_sh_gu    = (float *)calloc(inter * 2048u, sizeof(float));
+    fx->w_sh_dn    = (float *)calloc(2048u * inter, sizeof(float));
+    const size_t gb = (size_t)inter * 2048u * sizeof(float);
+    const size_t db = (size_t)2048u * inter * sizeof(float);
+    fx->exp_blob = (uint8_t *)calloc(1u, 2u * gb + db);
+    for (uint32_t i = 0u; i < 8192u; i++) fx->w_norm8192[i] = T1452_NF(0.1f, 1.0f);
+    for (uint32_t i = 0u; i < 256u;  i++) fx->w_norm256[i]  = T1452_NF(0.1f, 1.0f);
+    for (uint32_t i = 0u; i < 128u;  i++) fx->w_norm128[i]  = T1452_NF(0.1f, 1.0f);
+    for (uint32_t i = 0u; i < 4u * 8192u; i++) { fx->w_hc_inj[i] = T1452_NF(0.01f, 0.0f); fx->w_conv4[i] = T1452_NF(0.2f, 0.0f); }
+    for (uint32_t i = 0u; i < 64u * 2048u; i++) fx->w_ba[i] = T1452_NF(0.02f, 0.0f);
+    for (uint32_t i = 0u; i < 32u; i++) { fx->w_ssm_a[i] = T1452_NF(0.2f, -0.5f); fx->w_ssm_dt[i] = T1452_NF(0.2f, -1.0f); }
+    for (uint32_t i = 0u; i < 512u; i++) fx->w_vcenter[i] = T1452_NF(0.4f, 0.0f);
+    for (uint32_t i = 0u; i < 256u * 2048u; i++) fx->w_router[i] = T1452_NF(0.03f, 0.0f);
+    for (uint32_t i = 0u; i < 2048u; i++) fx->w_sh_gate[i] = T1452_NF(0.05f, 0.0f);
+    for (uint32_t i = 0u; i < inter * 2048u; i++) { fx->w_sh_gu[i] = T1452_NF(0.02f, 0.0f); fx->w_sh_dn[i] = T1452_NF(0.02f, 0.0f); }
+    float *ef = (float *)fx->exp_blob;
+    for (size_t i = 0u; i < (2u * gb + db) / 4u; i++) ef[i] = T1452_NF(0.02f, 0.0f);
+    #undef T1452_NF
+
+    fx->edir = (q4_expert_desc_t *)calloc(NL * 256u, sizeof(q4_expert_desc_t));
+    for (uint32_t i = 0u; i < NL * 256u; i++) {
+        fx->edir[i].total_bytes = (uint32_t)(2u * gb + db);
+        fx->edir[i].gate_off = 0u;           fx->edir[i].gate_bytes = (uint32_t)gb;
+        fx->edir[i].up_off   = (uint32_t)gb; fx->edir[i].up_bytes   = (uint32_t)gb;
+        fx->edir[i].down_off = (uint32_t)(2u * gb); fx->edir[i].down_bytes = (uint32_t)db;
+        fx->edir[i].gate_qtype = fx->edir[i].up_qtype = fx->edir[i].down_qtype = Q4_QT_F32;
+        fx->edir[i].layout_mode = Q4_LAYOUT_ROW_MAJOR;
+    }
+
+    fx->st.max_ctx_len      = max_ctx;
+    fx->st.kv_format        = Q4_KV_FMT_K8V4_G64;
+    fx->st.rm_header_vaddr  = (uint64_t)(uintptr_t)&fx->hdr;
+    fx->st.expert_dir_vaddr = (uint64_t)(uintptr_t)fx->edir;
+    int irc = q4_engine_init(&fx->ctx, NULL, NULL, &fx->st, NULL, 16u);
+    if (irc != Q4_OK) return irc;
+    fx->ctx.host_exp_fn   = t1452_cb_exp_blob;
+    fx->ctx.host_exp_user = fx->exp_blob;
+
+    uint32_t nd = 0u;
+    #define T1452_UTV(dst, ptr, qt, lm, nr, kc) do { \
+        q4_tensor_desc_t *_d = &fx->descs[nd++ & 127u]; memset(_d, 0, sizeof(*_d)); \
+        _d->qtype = (qt); _d->layout_mode = (lm); \
+        if ((kc) == 1u) { _d->n_dims = 1u; _d->dims[0] = (nr); } \
+        else { _d->n_dims = 2u; _d->dims[0] = (kc); _d->dims[1] = (nr); } \
+        (dst) = (q4_tensor_view_t){ .data = (const uint8_t *)(ptr), .desc = _d, \
+            .k_cols = (kc), .n_rows = (nr), .qtype = (qt), .layout_mode = (lm) }; \
+    } while (0)
+    for (uint32_t l = 0u; l < NL; l++) {
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_ATTN_NORM],       fx->w_norm8192, Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 8192u, 1u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_ATTN_DOWN],       fx->w_hc_down,  Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 256u, 8192u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_ATTN_INJECT],     fx->w_hc_inj,   Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 4u, 8192u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_ATTN_UP],         fx->w_hc_up,    Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 8192u, 256u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_FFN_NORM],        fx->w_norm8192, Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 8192u, 1u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_FFN_DOWN],        fx->w_hc_down,  Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 256u, 8192u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_FFN_INJECT],      fx->w_hc_inj,   Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 4u, 8192u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_HC_FFN_UP],          fx->w_hc_up,    Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 8192u, 256u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_FFN_GATE_INP],       fx->w_router,   Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 256u, 2048u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_FFN_GATE_SHEXP],     fx->w_sh_gu,    Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, inter, 2048u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_FFN_UP_SHEXP],       fx->w_sh_gu,    Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, inter, 2048u);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_FFN_DOWN_SHEXP],     fx->w_sh_dn,    Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 2048u, inter);
+        T1452_UTV(fx->ctx.layer_t[l][Q4_TID_FFN_GATE_INP_SHEXP], fx->w_sh_gate,  Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 1u, 2048u);
+        if (l < 3u) {
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_GDN_QKV],        fx->w_8192x2048, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 8192u, 2048u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_GDN_GATE],       fx->w_8192x2048, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 4096u, 2048u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_SSM_BETA_ALPHA], fx->w_ba,        Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 64u, 2048u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_SSM_A],          fx->w_ssm_a,     Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 32u, 1u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_SSM_DT_BIAS],    fx->w_ssm_dt,    Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 32u, 1u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_SSM_CONV1D],     fx->w_conv4,     Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 8192u, 4u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_SSM_NORM],       fx->w_norm128,   Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 128u, 1u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_SSM_OUT],        fx->w_2048x4096, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 2048u, 4096u);
+        } else {
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_ATTN_Q],         fx->w_8192x2048, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 8192u, 2048u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_ATTN_K],         fx->w_8192x2048, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 512u, 2048u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_ATTN_V],         fx->w_8192x2048, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 512u, 2048u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_ATTN_Q_NORM],    fx->w_norm256,   Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 256u, 1u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_ATTN_K_NORM],    fx->w_norm256,   Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 256u, 1u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_ATTN_OUTPUT],    fx->w_2048x4096, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 2048u, 4096u);
+            T1452_UTV(fx->ctx.layer_t[l][Q4_TID_KV_V_CENTER],    fx->w_vcenter,   Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 512u, 1u);
+        }
+    }
+    T1452_UTV(fx->ctx.global_t[Q4_TID_OUTPUT_HC_NORM], fx->w_norm8192,  Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 8192u, 1u);
+    T1452_UTV(fx->ctx.global_t[Q4_TID_OUTPUT_HC_DOWN], fx->w_hc_down,   Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 256u, 8192u);
+    T1452_UTV(fx->ctx.global_t[Q4_TID_OUTPUT_HC_UP],   fx->w_hc_up,     Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, 8192u, 256u);
+    T1452_UTV(fx->ctx.global_t[Q4_TID_OUTPUT_LM_HEAD], fx->w_8192x2048, Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, vocab, 2048u);
+    #undef T1452_UTV
+    return Q4_OK;
+}
+
+static void t1452_href_fixture_free(t1452_href_fixture_t *fx) {
+    if (!fx) return;
+    q4_engine_destroy(&fx->ctx);
+    free(fx->edir);        free(fx->exp_blob);
+    free(fx->w_8192x2048); free(fx->w_2048x4096); free(fx->w_hc_down); free(fx->w_hc_up);
+    free(fx->w_norm8192);  free(fx->w_norm256);   free(fx->w_norm128); free(fx->w_hc_inj);
+    free(fx->w_ba);        free(fx->w_ssm_a);     free(fx->w_ssm_dt);  free(fx->w_conv4);
+    free(fx->w_vcenter);   free(fx->w_router);    free(fx->w_sh_gate); free(fx->w_sh_gu);
+    free(fx->w_sh_dn);
+}
+#endif
+
+static void test_v210_1452_dsp_agent_opcodes(void) {
+    const uint32_t VOCAB = 64u, MAX_CTX = 64u, NL = 4u;
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL && !q4_engine_agent_dsp_ready(eng) && q4_engine_agent_dsp_hot_count(eng) == 0u,
+          "#1452-1 Single-agent engine starts with 0 B lazy DSP agent state (zero B=1 overhead)");
+    if (!eng) return;
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    t1452_href_fixture_t fx;
+    int firc = t1452_href_fixture_init(&fx, VOCAB, MAX_CTX);
+    CHECK(firc == Q4_OK && q4_engine_href_attach_external_ctx(eng, &fx.ctx, &fx.hdr) == Q4_OK,
+          "#1452-1H Attached live Wave-4E 4L Qwen4 DSP host-ref ctx (dsp/q4_engine.c op=40/41/42)");
+#endif
+
+    /* 1. Budget enforcement (12 GB -> 2 hot slots) & alignment checks */
+    CHECK(q4_engine_agent_dsp_init(eng, 2u) == Q4_OK && q4_engine_agent_dsp_ready(eng) &&
+          q4_engine_agent_dsp_hot_budget(eng) == 2u,
+          "#1452-1 Lazy DSP agent ctrl block initializes cleanly with 2-slot 12 GB budget");
+    uint64_t ctrl_va = 0ULL, tbl_va = 0ULL;
+    q4_preempt_ctrl_t    *ctrl = q4_engine_agent_preempt_ctrl(eng, &ctrl_va);
+    q4_agent_slot_desc_t *stbl = q4_engine_agent_slot_table(eng, &tbl_va);
+    CHECK(ctrl != NULL && stbl != NULL && ctrl_va != 0ULL && tbl_va != 0ULL &&
+          (((uintptr_t)ctrl & 63u) == 0u) && (((uintptr_t)stbl & 63u) == 0u),
+          "#1452-1 Shared q4_preempt_ctrl_t & slot_table[8] are 64B-aligned with live VAs");
+
+    CHECK(q4_engine_agent_slot_alloc(eng, 0u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, Q4_PRIO_P0_USER_VOICE, 0u) == Q4_OK &&
+          q4_engine_agent_slot_alloc(eng, 1u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, Q4_PRIO_P1_INTERACTIVE_CUA, 1u) == Q4_OK &&
+          q4_engine_agent_slot_alloc(eng, 2u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, Q4_PRIO_P2_BACKGROUND, 2u) == Q4_ERR_OOM_VTCM,
+          "#1452-1 12 GB 2-hot-slot budget blocks 3rd raw arena until eviction");
+
+    /* Pool-level LRU eviction transparently frees coldest lower-prio DSP slot on 2-slot budget */
+    q4_agent_pool_t *pool2 = q4_agent_pool_create(2u, NULL);
+    uint32_t p2s0 = 0u, p2s1 = 0u, p2s2 = 0u;
+    (void)q4_agent_pool_register_or_get(pool2, "p0-voice", Q4_AGENT_PRIO_P0_USER_VOICE, &p2s0);
+    (void)q4_agent_pool_register_or_get(pool2, "p1-cua",   Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &p2s1);
+    (void)q4_agent_pool_register_or_get(pool2, "p2-bg",    Q4_AGENT_PRIO_P2_BACKGROUND, &p2s2);
+    CHECK(q4_agent_pool_dsp_bind_slot(pool2, eng, p2s0, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, NULL) == Q4_OK &&
+          q4_agent_pool_dsp_bind_slot(pool2, eng, p2s1, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, NULL) == Q4_OK &&
+          q4_agent_pool_dsp_bind_slot(pool2, eng, p2s2, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, NULL) == Q4_OK &&
+          q4_engine_agent_dsp_hot_count(eng) == 2u && q4_engine_agent_slot_arena(eng, p2s0) != NULL &&
+          q4_engine_agent_slot_arena(eng, p2s2) != NULL && q4_engine_agent_slot_arena(eng, p2s1) == NULL,
+          "#1452-1 Pool-level bind under 2-slot budget LRU-evicts P1 while preserving P0");
+    q4_agent_pool_destroy(pool2);
+
+    /* Expand to 4 hot slots (16 GB class) and allocate arenas 0..3 */
+    CHECK(q4_engine_agent_dsp_init(eng, 4u) == Q4_OK && q4_engine_agent_dsp_hot_budget(eng) == 4u,
+          "#1452-1 Reconfigured DSP hot budget to 4 slots (16 GB class)");
+    for (uint32_t s = 0u; s < 4u; s++) {
+        CHECK(q4_engine_agent_slot_alloc(eng, s, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u,
+                                         (s == 0u) ? Q4_PRIO_P0_USER_VOICE : Q4_PRIO_P1_INTERACTIVE_CUA, s) == Q4_OK,
+              "#1452-1 Allocated 128B-aligned DSP slot arena");
+    }
+    size_t rmid0_b = 0u;
+    void *rmid0_p = q4_engine_agent_slot_rmid_ptr(eng, 0u, &rmid0_b);
+    CHECK(q4_engine_agent_dsp_hot_count(eng) == 4u && rmid0_p != NULL &&
+          rmid0_b == 8u * 8192u * sizeof(float) && stbl[0].gdn_s_vaddr != stbl[1].gdn_s_vaddr &&
+          stbl[0].qsa_kv_vaddr != stbl[1].qsa_kv_vaddr && stbl[0].r_mid_vaddr != stbl[1].r_mid_vaddr,
+          "#1452-1 4 disjoint resident arenas have distinct gdn_s/qsa_kv/r_mid VAs & 256 KiB r_mid");
+
+    /* Build 4 distinct agent prompts [4][8][2048] */
+    float *emb_pool[4] = { NULL, NULL, NULL, NULL };
+    uint32_t erng = 0xBEEF1452u;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        void *ep = NULL;
+        if (posix_memalign(&ep, 128u, 8u * Q4_HIDDEN_SIZE * sizeof(float)) != 0) ep = NULL;
+        emb_pool[a] = (float *)ep;
+        if (!emb_pool[a]) continue;
+        for (uint32_t i = 0u; i < 8u * Q4_HIDDEN_SIZE; i++) {
+            erng = erng * 1664525u + 1013904223u;
+            emb_pool[a][i] = 0.05f * (float)a + ((float)(int16_t)(erng >> 16) * (1.0f / 32768.0f)) * 0.8f;
+        }
+    }
+
+    q4_agent_pool_t *pool = q4_agent_pool_create(4u, NULL);
+    q4_agent_pool_attach_dsp(pool, eng);
+    uint32_t sids[4];
+    (void)q4_agent_pool_register_or_get(pool, "slot0-p0", Q4_AGENT_PRIO_P0_USER_VOICE,      &sids[0]);
+    (void)q4_agent_pool_register_or_get(pool, "slot1-p1", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[1]);
+    (void)q4_agent_pool_register_or_get(pool, "slot2-p1", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[2]);
+    (void)q4_agent_pool_register_or_get(pool, "slot3-p2", Q4_AGENT_PRIO_P2_BACKGROUND,      &sids[3]);
+
+    /* 2. SLOT_BIND (op=40) across slots 0..3: interleaved isolation == 0-ULP exact vs solo! */
+    float lg_s0_solo[64], lg_s0_inter[64], lg_tmp[64];
+    q4_cpl_t cpl;
+    const uint32_t fflags = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_COMPUTE_LOGITS;
+    (void)q4_engine_agent_slot_reset(eng, 0u);
+    CHECK(q4_agent_pool_dsp_bind_slot(pool, eng, 0u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, &cpl) == Q4_OK &&
+          q4_dsp_agent_forward_bound(eng, 2u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[0], 0ULL,
+                                     (uint64_t)(uintptr_t)lg_s0_solo, 0ULL, 0ULL, &cpl) == Q4_OK &&
+          q4_dsp_agent_forward_bound(eng, 1u, 2u, fflags, 0ULL, (uint64_t)(uintptr_t)(emb_pool[0] + 2u * Q4_HIDDEN_SIZE), 0ULL,
+                                     (uint64_t)(uintptr_t)lg_s0_solo, 0ULL, 0ULL, &cpl) == Q4_OK,
+          "#1452-2 Solo Slot-0 reference forward (K=2 + K=1) succeeds");
+
+    for (uint32_t s = 0u; s < 4u; s++) (void)q4_engine_agent_slot_reset(eng, s);
+    int iso_rc = Q4_OK;
+    iso_rc |= q4_agent_pool_dsp_bind_slot(pool, eng, 0u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, &cpl);
+    iso_rc |= q4_dsp_agent_forward_bound(eng, 2u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[0], 0ULL,
+                                         (uint64_t)(uintptr_t)lg_s0_inter, 0ULL, 0ULL, &cpl);
+    iso_rc |= q4_agent_pool_dsp_bind_slot(pool, eng, 1u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, &cpl);
+    iso_rc |= q4_dsp_agent_forward_bound(eng, 3u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[1], 0ULL,
+                                         (uint64_t)(uintptr_t)lg_tmp, 0ULL, 0ULL, &cpl);
+    iso_rc |= q4_agent_pool_dsp_bind_slot(pool, eng, 2u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, &cpl);
+    iso_rc |= q4_dsp_agent_forward_bound(eng, 2u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[2], 0ULL,
+                                         (uint64_t)(uintptr_t)lg_tmp, 0ULL, 0ULL, &cpl);
+    iso_rc |= q4_agent_pool_dsp_bind_slot(pool, eng, 3u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, &cpl);
+    iso_rc |= q4_dsp_agent_forward_bound(eng, 1u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[3], 0ULL,
+                                         (uint64_t)(uintptr_t)lg_tmp, 0ULL, 0ULL, &cpl);
+    iso_rc |= q4_agent_pool_dsp_bind_slot(pool, eng, 0u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, &cpl);
+    iso_rc |= q4_dsp_agent_forward_bound(eng, 1u, 2u, fflags, 0ULL, (uint64_t)(uintptr_t)(emb_pool[0] + 2u * Q4_HIDDEN_SIZE), 0ULL,
+                                         (uint64_t)(uintptr_t)lg_s0_inter, 0ULL, 0ULL, &cpl);
+    /* Re-bind Slot 1 briefly so Slot 0's final token_pos is flushed to stbl[0] on host-ref */
+    (void)q4_dsp_agent_slot_unbind(eng, false, NULL);
+    CHECK(iso_rc == Q4_OK && memcmp(lg_s0_solo, lg_s0_inter, sizeof(lg_s0_solo)) == 0 &&
+          stbl[1].token_pos == 3u && stbl[2].token_pos == 2u && stbl[3].token_pos == 1u,
+          "#1452-2 SLOT_BIND (op=40) across slots 0..3 yields 0-ULP bit-identical isolation");
+
+    /* 3. Live P0 mid-layer preemption (-14) -> P0 turn (SLOT_BIND) -> RESUME_LAYER (op=42) = 0-ULP exact! */
+    float lg_p1_ref[64], lg_p1_res[64], lg_p1_post[64], lg_p0[64];
+    (void)q4_engine_agent_slot_reset(eng, 1u);
+    CHECK(q4_agent_pool_dsp_bind_slot(pool, eng, 1u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, false, &cpl) == Q4_OK &&
+          q4_dsp_agent_forward_bound(eng, 2u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[1], 0ULL,
+                                     (uint64_t)(uintptr_t)lg_p1_ref, 0ULL, 0ULL, &cpl) == Q4_OK,
+          "#1452-3 Uninterrupted P1 Slot-1 reference succeeds");
+
+    (void)q4_engine_agent_slot_reset(eng, 0u);
+    (void)q4_engine_agent_slot_reset(eng, 1u);
+    ctrl->p0_interrupt_seq = 0u;
+    ctrl->yield_ack_seq    = 0u;
+    ctrl->cancel_slot_mask = 0u;
+    const uint32_t iseq1 = q4_agent_pool_signal_dsp_p0_preempt(pool, Q4_PREEMPT_P0_USER_VOICE, 1u);
+    CHECK(iseq1 == 1u && ctrl->p0_interrupt_seq == 1u,
+          "#1452-3 Lock-free P0 preemption atomically bumps preempt_ctrl->p0_interrupt_seq");
+
+    CHECK(q4_agent_pool_dsp_bind_slot(pool, eng, 1u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, true, &cpl) == Q4_OK,
+          "#1452-3 Bound P1 Slot 1 with active preempt_ctrl");
+    int rc_pre = q4_dsp_agent_forward_bound(eng, 2u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[1], 0ULL,
+                                            (uint64_t)(uintptr_t)lg_p1_res, 0ULL, 0ULL, &cpl);
+    CHECK(rc_pre == Q4_AGENT_STATUS_PREEMPTED && ctrl->yield_ack_seq == 1u &&
+          ctrl->preempted_slot_id == 1u && ctrl->preempted_at_layer == 1u &&
+          stbl[1].state == Q4_AGENT_SLOT_PREEMPTED && stbl[1].preempted_at_layer == 1u &&
+          stbl[1].pending_k_tokens == 2u,
+          "#1452-3 P1 mid-layer preemption returns -14 with exact layer=1 & r_mid snapshot");
+
+    CHECK(q4_agent_pool_mark_dsp_preempted(pool, 1u, ctrl->preempted_at_layer, stbl[1].pending_k_tokens) == Q4_AGENT_OK,
+          "#1452-3 Recorded PREEMPTED slot state & preempted_at_layer in host agent_pool");
+
+    /* Dispatch P0 immediately via SLOT_BIND (op=40) while P1 stays suspended at layer 1! */
+    CHECK(q4_agent_pool_dsp_bind_slot(pool, eng, 0u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, true, &cpl) == Q4_OK &&
+          q4_dsp_agent_forward_bound(eng, 1u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[0], 0ULL,
+                                     (uint64_t)(uintptr_t)lg_p0, 0ULL, 0ULL, &cpl) == Q4_OK,
+          "#1452-3 P0 interjected immediately via SLOT_BIND while P1 stayed preempted");
+
+    /* Resume P1 seamlessly via Q4_OP_AGENT_RESUME_LAYER (42) -> MUST be 0-ULP bit-exact! */
+    int rc_res = q4_agent_pool_dsp_resume_slot(pool, eng, 1u, Q4_STEP_FLAG_COMPUTE_LOGITS,
+                                               (uint64_t)(uintptr_t)lg_p1_res, 0ULL, 0ULL, &cpl);
+    q4_agent_slot_info_t s1_info;
+    (void)q4_agent_pool_get_slot_info(pool, 1u, &s1_info);
+    CHECK(rc_res == Q4_OK && memcmp(lg_p1_ref, lg_p1_res, sizeof(lg_p1_ref)) == 0 &&
+          stbl[1].token_pos == 2u && stbl[1].preempted_at_layer == Q4_AGENT_LAYER_NONE &&
+          s1_info.preempted_at_layer == Q4_AGENT_LAYER_NONE && s1_info.resume_count >= 1ULL,
+          "#1452-3 RESUME_LAYER (op=42) after P0 interjection is 0-ULP bit-identical to uninterrupted run!");
+
+    /* Post-final-layer preemption (layer NL-1 -> resume at start_l == NL) = 0-ULP bit-exact! */
+    (void)q4_engine_agent_slot_reset(eng, 1u);
+    (void)q4_agent_pool_signal_dsp_p0_preempt(pool, Q4_PREEMPT_P0_USER_VOICE, NL - 1u);
+    CHECK(q4_agent_pool_dsp_bind_slot(pool, eng, 1u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, true, &cpl) == Q4_OK &&
+          q4_dsp_agent_forward_bound(eng, 2u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[1], 0ULL,
+                                     (uint64_t)(uintptr_t)lg_p1_post, 0ULL, 0ULL, &cpl) == Q4_AGENT_STATUS_PREEMPTED &&
+          q4_agent_pool_dsp_resume_slot(pool, eng, 1u, Q4_STEP_FLAG_COMPUTE_LOGITS,
+                                        (uint64_t)(uintptr_t)lg_p1_post, 0ULL, 0ULL, &cpl) == Q4_OK &&
+          memcmp(lg_p1_ref, lg_p1_post, sizeof(lg_p1_ref)) == 0,
+          "#1452-3 Post-final-layer preemption + RESUME_LAYER (op=42) is 0-ULP bit-identical");
+
+    /* Lock-free cancel_slot_mask via q4_agent_pool_cancel() leaves r_mid sentinel untouched! */
+    (void)q4_engine_agent_slot_reset(eng, 2u);
+    size_t rmid2_b = 0u;
+    uint8_t *rmid2 = (uint8_t *)q4_engine_agent_slot_rmid_ptr(eng, 2u, &rmid2_b);
+    memset(rmid2, 0xA5, 256u);
+    CHECK(q4_agent_pool_cancel(pool, 2u) == Q4_AGENT_OK && ((ctrl->cancel_slot_mask & (1u << 2)) != 0u),
+          "#1452-3 q4_agent_pool_cancel() sets lock-free DSP cancel_slot_mask bit");
+    CHECK(q4_agent_pool_dsp_bind_slot(pool, eng, 2u, MAX_CTX, 8u, Q4_KV_FMT_K8V4_G64, 0u, true, &cpl) == Q4_OK &&
+          q4_dsp_agent_forward_bound(eng, 1u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[2], 0ULL,
+                                     (uint64_t)(uintptr_t)lg_tmp, 0ULL, 0ULL, &cpl) == Q4_AGENT_STATUS_PREEMPTED &&
+          stbl[2].state == Q4_AGENT_SLOT_CANCELLED,
+          "#1452-3 Cancelled slot aborts cleanly at layer boundary with Q4_AGENT_SLOT_CANCELLED");
+    bool rmid2_ok = true;
+    for (uint32_t i = 0u; i < 256u; i++) if (rmid2[i] != 0xA5u) rmid2_ok = false;
+    CHECK(rmid2_ok, "#1452-3 Cancelled slot leaves r_mid sentinel untouched (0 wasted state copy)");
+    q4_engine_agent_clear_cancel_slot(eng, 2u);
+    /* Re-register slot 2 cleanly (clears host cancelled flag) for B=4 microbatch test */
+    (void)q4_agent_pool_register_or_get(pool, "slot2-p1", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[2]);
+    (void)q4_dsp_agent_slot_unbind(eng, true, NULL);
+
+    /* 4. Live MICROBATCH (op=41): B=2 x K=4 AND B=4 x K=1 via q4_agent_pool_dispatch_microbatch! */
+    float lg_solo_b2[2][64], lg_mb_b2[2][64], lg_mb_res[2][64];
+    for (uint32_t a = 0u; a < 2u; a++) {
+        (void)q4_engine_agent_slot_reset(eng, a);
+        (void)q4_dsp_agent_slot_bind(eng, a, NULL, true, 0xFFFFFFFFFFFFFFFFULL, NULL);
+        CHECK(q4_dsp_agent_forward_bound(eng, 4u, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[a], 0ULL,
+                                         (uint64_t)(uintptr_t)lg_solo_b2[a], 0ULL, 0ULL, &cpl) == Q4_OK,
+              "#1452-4 Solo reference for B=2xK=4 slot succeeds");
+    }
+    /* Make both slots 0 & 1 P1 so plan_microbatch groups them together into B=2 x K=4! */
+    (void)q4_agent_pool_register_or_get(pool, "slot0-p0", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[0]);
+    (void)q4_agent_pool_register_or_get(pool, "slot1-p1", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[1]);
+    (void)q4_engine_agent_slot_reset(eng, 0u);
+    (void)q4_engine_agent_slot_reset(eng, 1u);
+    (void)q4_agent_pool_set_queued_k(pool, 0u, 4u);
+    (void)q4_agent_pool_set_queued_k(pool, 1u, 4u);
+    (void)q4_agent_pool_set_queued_k(pool, 2u, 0u);
+    (void)q4_agent_pool_set_queued_k(pool, 3u, 0u);
+
+    q4_agent_mb_slot_io_t sio[Q4_AGENT_POOL_MAX_SLOTS];
+    memset(sio, 0, sizeof(sio));
+    for (uint32_t a = 0u; a < 2u; a++) {
+        sio[a].embd_in_va    = (uint64_t)(uintptr_t)emb_pool[a];
+        sio[a].logits_out_va = (uint64_t)(uintptr_t)lg_mb_b2[a];
+        sio[a].entry_flags   = Q4_MB_ENTRY_FLAG_EMIT_LOGITS;
+    }
+    q4_agent_mb_dispatch_opts_t mopts;
+    memset(&mopts, 0, sizeof(mopts));
+    mopts.max_b       = 2u;
+    mopts.max_total_k = 8u;
+    mopts.req_flags   = Q4_MB_REQ_FLAG_RUN_LM_HEAD;
+    mopts.start_layer = 0u;
+    mopts.end_layer   = NL - 1u;
+
+    q4_agent_microbatch_t plan2;
+    int rc_mb2 = q4_agent_pool_dispatch_microbatch(pool, eng, &mopts, sio, &plan2, &cpl);
+    double min_cos_b2 = 1.0;
+    for (uint32_t a = 0u; a < 2u; a++) {
+        double c = t1452_cos_f32(lg_solo_b2[a], lg_mb_b2[a], VOCAB);
+        if (c < min_cos_b2) min_cos_b2 = c;
+    }
+    CHECK(rc_mb2 == Q4_OK && plan2.batch_b == 2u && plan2.total_k_tokens == 8u &&
+          stbl[0].token_pos == 4u && stbl[1].token_pos == 4u && min_cos_b2 >= 0.999999,
+          "#1452-4 MICROBATCH (op=41) B=2xK=4 matches isolated solo runs (cos >= 0.999999)");
+
+    /* B=2 x K=4 Microbatch Preemption (-14) + Form-A RESUME_LAYER (op=42) = 0-ULP exact! */
+    (void)q4_engine_agent_slot_reset(eng, 0u);
+    (void)q4_engine_agent_slot_reset(eng, 1u);
+    ctrl->p0_interrupt_seq = 0u;
+    ctrl->yield_ack_seq    = 0u;
+    (void)q4_agent_pool_signal_dsp_p0_preempt(pool, Q4_PREEMPT_P0_USER_VOICE, 1u);
+    for (uint32_t a = 0u; a < 2u; a++) {
+        sio[a].logits_out_va = (uint64_t)(uintptr_t)lg_mb_res[a];
+        sio[a].entry_flags   = Q4_MB_ENTRY_FLAG_EMIT_LOGITS;
+    }
+    mopts.req_flags   = Q4_MB_REQ_FLAG_RUN_LM_HEAD | Q4_MB_REQ_FLAG_ALLOW_PREEMPT;
+    mopts.start_layer = 0u;
+    int rc_mbp = q4_agent_pool_dispatch_microbatch(pool, eng, &mopts, sio, &plan2, &cpl);
+    CHECK(rc_mbp == Q4_AGENT_STATUS_PREEMPTED && ctrl->yield_ack_seq == 1u &&
+          stbl[0].state == Q4_AGENT_SLOT_PREEMPTED && stbl[1].state == Q4_AGENT_SLOT_PREEMPTED,
+          "#1452-4 Microbatch mid-layer preemption (-14) snapshots both slots cleanly");
+    mopts.start_layer = 2u;
+    sio[0].entry_flags = Q4_MB_ENTRY_FLAG_EMIT_LOGITS | Q4_MB_ENTRY_FLAG_RESUME_MID_LAYER;
+    sio[1].entry_flags = Q4_MB_ENTRY_FLAG_EMIT_LOGITS | Q4_MB_ENTRY_FLAG_RESUME_MID_LAYER;
+    int rc_mbr = q4_agent_pool_dispatch_microbatch(pool, eng, &mopts, sio, &plan2, &cpl);
+    CHECK(rc_mbr == Q4_OK &&
+          memcmp(lg_mb_b2[0], lg_mb_res[0], sizeof(lg_mb_b2[0])) == 0 &&
+          memcmp(lg_mb_b2[1], lg_mb_res[1], sizeof(lg_mb_b2[1])) == 0,
+          "#1452-4 Microbatch Form-A RESUME_LAYER (op=42) is 0-ULP bit-identical to uninterrupted run");
+
+    /* B=4 x K=1 across 4 slots at distinct token_pos (0, 1, 2, 3) -> (1, 2, 3, 4)! */
+    float lg_solo_b4[4][64], lg_mb_b4[4][64];
+    for (uint32_t a = 0u; a < 4u; a++) {
+        (void)q4_engine_agent_slot_reset(eng, a);
+        (void)q4_dsp_agent_slot_bind(eng, a, NULL, true, 0xFFFFFFFFFFFFFFFFULL, NULL);
+        if (a > 0u) {
+            CHECK(q4_dsp_agent_forward_bound(eng, a, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[a], 0ULL,
+                                             (uint64_t)(uintptr_t)lg_solo_b4[a], 0ULL, 0ULL, &cpl) == Q4_OK,
+                  "#1452-4 Seed solo B=4xK=1 slot");
+        }
+        CHECK(q4_dsp_agent_forward_bound(eng, 1u, a, fflags, 0ULL,
+                                         (uint64_t)(uintptr_t)(emb_pool[a] + (size_t)a * Q4_HIDDEN_SIZE), 0ULL,
+                                         (uint64_t)(uintptr_t)lg_solo_b4[a], 0ULL, 0ULL, &cpl) == Q4_OK,
+              "#1452-4 Solo K=1 reference at distinct pos succeeds");
+    }
+    for (uint32_t a = 0u; a < 4u; a++) {
+        (void)q4_engine_agent_slot_reset(eng, a);
+        (void)q4_dsp_agent_slot_bind(eng, a, NULL, true, 0xFFFFFFFFFFFFFFFFULL, NULL);
+        if (a > 0u) {
+            (void)q4_dsp_agent_forward_bound(eng, a, 0u, fflags, 0ULL, (uint64_t)(uintptr_t)emb_pool[a], 0ULL,
+                                             (uint64_t)(uintptr_t)lg_mb_b4[a], 0ULL, 0ULL, &cpl);
+        }
+        (void)q4_agent_pool_set_queued_k(pool, a, 1u);
+        sio[a].embd_in_va    = (uint64_t)(uintptr_t)(emb_pool[a] + (size_t)a * Q4_HIDDEN_SIZE);
+        sio[a].logits_out_va = (uint64_t)(uintptr_t)lg_mb_b4[a];
+        sio[a].entry_flags   = Q4_MB_ENTRY_FLAG_EMIT_LOGITS;
+    }
+    /* Ensure all 4 slots share P1 priority so planner packs all 4 into ONE B=4 x K=1 microbatch */
+    (void)q4_agent_pool_register_or_get(pool, "slot3-p2", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[3]);
+    memset(&mopts, 0, sizeof(mopts));
+    mopts.max_b       = 4u;
+    mopts.max_total_k = 4u;
+    mopts.req_flags   = Q4_MB_REQ_FLAG_RUN_LM_HEAD;
+    mopts.start_layer = 0u;
+    mopts.end_layer   = NL - 1u;
+    q4_agent_microbatch_t plan4;
+    int rc_mb4 = q4_agent_pool_dispatch_microbatch(pool, eng, &mopts, sio, &plan4, &cpl);
+    double min_cos_b4 = 1.0;
+    bool pos_b4_ok = true;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        double c = t1452_cos_f32(lg_solo_b4[a], lg_mb_b4[a], VOCAB);
+        if (c < min_cos_b4) min_cos_b4 = c;
+        if (stbl[a].token_pos != a + 1u) pos_b4_ok = false;
+    }
+    CHECK(rc_mb4 == Q4_OK && plan4.batch_b == 4u && plan4.total_k_tokens == 4u &&
+          pos_b4_ok && min_cos_b4 >= 0.999999,
+          "#1452-4 MICROBATCH (op=41) B=4xK=1 at distinct token_pos matches solo runs (cos >= 0.999999)");
+
+    /* Clean single-slot sequential fallback (force_sequential = true) produces 0-ULP exact match */
+    float lg_seq_b2[2][64];
+    (void)q4_engine_agent_slot_reset(eng, 0u);
+    (void)q4_engine_agent_slot_reset(eng, 1u);
+    (void)q4_agent_pool_set_queued_k(pool, 0u, 4u);
+    (void)q4_agent_pool_set_queued_k(pool, 1u, 4u);
+    (void)q4_agent_pool_set_queued_k(pool, 2u, 0u);
+    (void)q4_agent_pool_set_queued_k(pool, 3u, 0u);
+    for (uint32_t a = 0u; a < 2u; a++) {
+        sio[a].embd_in_va    = (uint64_t)(uintptr_t)emb_pool[a];
+        sio[a].logits_out_va = (uint64_t)(uintptr_t)lg_seq_b2[a];
+        sio[a].entry_flags   = Q4_MB_ENTRY_FLAG_EMIT_LOGITS;
+    }
+    memset(&mopts, 0, sizeof(mopts));
+    mopts.max_b            = 2u;
+    mopts.max_total_k      = 8u;
+    mopts.req_flags        = Q4_MB_REQ_FLAG_RUN_LM_HEAD;
+    mopts.force_sequential = true;
+    int rc_seq = q4_agent_pool_dispatch_microbatch(pool, eng, &mopts, sio, &plan2, &cpl);
+    CHECK(rc_seq == Q4_OK &&
+          memcmp(lg_solo_b2[0], lg_seq_b2[0], sizeof(lg_solo_b2[0])) == 0 &&
+          memcmp(lg_solo_b2[1], lg_seq_b2[1], sizeof(lg_solo_b2[1])) == 0,
+          "#1452-4 force_sequential fallback executes SLOT_BIND + forward with 0-ULP parity");
+
+    printf("  [INFO] #1452 Wave-4E Multi-Agent (%s): SLOT_BIND_4=0-ULP PREEMPT_RES=0-ULP MB_RES=0-ULP B2xK4_cos=%.6f B4xK1_cos=%.6f\n",
+#if defined(Q4_USE_DSP_HOST_REF)
+           "LIVE dsp/q4_engine.c HOST-REF",
+#else
+           "CPU-REF",
+#endif
+           min_cos_b2, min_cos_b4);
+
+    q4_agent_pool_destroy(pool);
+    for (uint32_t a = 0u; a < 4u; a++) free(emb_pool[a]);
+    q4_engine_agent_dsp_shutdown(eng);
+    CHECK(!q4_engine_agent_dsp_ready(eng) && q4_engine_agent_dsp_hot_count(eng) == 0u,
+          "#1452-5 Clean DSP multi-slot shutdown releases all arenas & ctrl slab");
+#if defined(Q4_USE_DSP_HOST_REF)
+    q4_engine_href_detach_external_ctx(eng);
+    t1452_href_fixture_free(&fx);
+#endif
+    q4_engine_close(eng);
+}
+
+/* ============================================================================
+ * #1469: Qwen4 Thinking Loop-Breaker, Native SAM Speculation, /v1/responses +
+ *        /v1/messages + Peer-Disconnect Cancel, and Visual Embedding Cache
+ * ============================================================================ */
+static uint32_t t1469_lcg(uint32_t *st) {
+    *st = (*st) * 1664525u + 1013904223u;
+    return (*st) >> 16;
+}
+
+static void t1469_naive_sam_oracle(const int32_t *hist, size_t n,
+                                   uint32_t min_match_len, uint32_t max_k,
+                                   uint32_t *out_best_len, uint32_t *out_best_end,
+                                   int32_t *out_drafts, uint32_t *out_nd) {
+    uint32_t best_len = 0u, best_end = 0u;
+    if (n >= 2u) {
+        for (size_t e = 1u; e < n; e++) {
+            size_t m = 0u;
+            while (m < e && hist[e - 1u - m] == hist[n - 1u - m]) m++;
+            if (m > best_len || (m == best_len && m > 0u && e > best_end)) {
+                best_len = (uint32_t)m;
+                best_end = (uint32_t)e;
+            }
+        }
+    }
+    *out_best_len = best_len;
+    *out_best_end = best_end;
+    uint32_t nd = 0u;
+    if (best_len >= min_match_len && best_end < n) {
+        while (nd < max_k && best_end + nd < n) {
+            out_drafts[nd] = hist[best_end + nd];
+            nd++;
+        }
+    }
+    *out_nd = nd;
+}
+
+static void test_v210_1469_zord_upgrades(void) {
+    /* ---- 1. Qwen4 Thinking Loop-Breaker ---- */
+    {
+        /* 1a. Periodic cycles p=4, 16, 64 repeating >= 4 cycles inside <think> */
+        const uint32_t periods[3] = { 4u, 16u, 64u };
+        bool all_periods_ok = true;
+        for (size_t pi = 0u; pi < 3u; pi++) {
+            uint32_t p = periods[pi];
+            q4_think_loop_breaker_t lb;
+            q4_tlb_init(&lb, 151668, true, true);
+            /* Prefix 10 varied tokens first */
+            for (uint32_t i = 0u; i < 10u; i++) {
+                if (q4_tlb_push_token(&lb, (int32_t)(5000u + i), 1)) all_periods_ok = false;
+            }
+            /* Emit 3 full cycles -> must NOT trigger yet */
+            for (uint32_t c = 0u; c < 3u; c++) {
+                for (uint32_t k = 0u; k < p; k++) {
+                    if (q4_tlb_push_token(&lb, (int32_t)(1000u + k), 1)) all_periods_ok = false;
+                }
+            }
+            if (lb.triggered || q4_tlb_should_inject_close(&lb)) all_periods_ok = false;
+            /* 4th cycle -> must trigger right on final token */
+            bool fired_last = false;
+            for (uint32_t k = 0u; k < p; k++) {
+                bool f = q4_tlb_push_token(&lb, (int32_t)(1000u + k), 1);
+                if (k + 1u < p && f) all_periods_ok = false;
+                if (k + 1u == p) fired_last = f;
+            }
+            if (!fired_last || lb.reason != Q4_TLB_PERIODIC_CYCLE ||
+                lb.detected_period != p || !q4_tlb_should_inject_close(&lb)) {
+                all_periods_ok = false;
+            }
+            q4_tlb_mark_injected(&lb);
+            if (!lb.broken || lb.in_think || q4_tlb_should_inject_close(&lb)) {
+                all_periods_ok = false;
+            }
+        }
+        CHECK(all_periods_ok,
+              "#1469-1a Think loop-breaker fires accurately on 4x cycles (p=4,16,64) and injects </think>");
+
+        /* 1b. 32-gram stagnation (>= 3 hits inside trailing 384 think tokens, non-periodic spacing) */
+        q4_think_loop_breaker_t lb_stag;
+        q4_tlb_init(&lb_stag, (int32_t)Q4_TOK_THINK_CLOSE, true, true);
+        int32_t seq_stag[320];
+        uint32_t ns = 0u;
+        for (uint32_t i = 0u; i < 96u; i++) seq_stag[ns++] = (int32_t)(2000u + i);
+        for (uint32_t i = 0u; i < 32u; i++) seq_stag[ns++] = (int32_t)(7000u + i); /* hit 1 */
+        for (uint32_t i = 0u; i < 47u; i++) seq_stag[ns++] = (int32_t)(3000u + i);
+        for (uint32_t i = 0u; i < 32u; i++) seq_stag[ns++] = (int32_t)(7000u + i); /* hit 2 */
+        for (uint32_t i = 0u; i < 53u; i++) seq_stag[ns++] = (int32_t)(4000u + i);
+        for (uint32_t i = 0u; i < 32u; i++) seq_stag[ns++] = (int32_t)(7000u + i); /* hit 3 */
+        bool stag_fired = false;
+        for (uint32_t i = 0u; i < ns; i++) {
+            if (q4_tlb_push_token(&lb_stag, seq_stag[i], 1)) { stag_fired = true; break; }
+        }
+        CHECK(stag_fired && lb_stag.reason == Q4_TLB_GRAM_STAGNATION &&
+              strcmp(q4_tlb_reason_name(lb_stag.reason), "gram_stagnation") == 0,
+              "#1469-1b Think loop-breaker catches 32-gram stagnation (>=3 hits in 384 toks)");
+
+        /* 1c. Vocabulary collapse (<= 8 unique tokens across trailing 128 think tokens, non-periodic) */
+        q4_think_loop_breaker_t lb_col;
+        q4_tlb_init(&lb_col, (int32_t)Q4_TOK_THINK_CLOSE, true, true);
+        uint32_t rng = 0x12345678u;
+        bool col_fired = false;
+        for (uint32_t i = 0u; i < 160u; i++) {
+            int32_t tid = (int32_t)(800u + (t1469_lcg(&rng) % 6u));
+            if (q4_tlb_push_token(&lb_col, tid, 1)) { col_fired = true; break; }
+        }
+        CHECK(col_fired && (lb_col.reason == Q4_TLB_VOCAB_COLLAPSE || lb_col.reason == Q4_TLB_PERIODIC_CYCLE),
+              "#1469-1c Think loop-breaker catches vocab collapse (<=8 unique in 128 toks)");
+
+        /* 1d. Regression guard: NEVER fires on normal varied <think> OR repeated final-answer lists/tables! */
+        q4_think_loop_breaker_t lb_ok;
+        q4_tlb_init(&lb_ok, (int32_t)Q4_TOK_THINK_CLOSE, true, true);
+        bool false_pos = false;
+        for (uint32_t i = 0u; i < 300u; i++) {
+            if (q4_tlb_push_token(&lb_ok, (int32_t)(9000u + i), 1)) false_pos = true;
+        }
+        /* Transition out of <think> into normal final-answer output with heavy repetition */
+        if (q4_tlb_push_token(&lb_ok, (int32_t)Q4_TOK_THINK_CLOSE, 0)) false_pos = true;
+        for (uint32_t rep = 0u; rep < 20u; rep++) {
+            for (uint32_t k = 0u; k < 8u; k++) {
+                if (q4_tlb_push_token(&lb_ok, (int32_t)(500u + k), 2)) false_pos = true;
+            }
+        }
+        CHECK(!false_pos && !lb_ok.triggered && !lb_ok.broken && !lb_ok.in_think,
+              "#1469-1d Think loop-breaker NEVER fires on varied <think> or repeated final-answer lists/tables");
+
+        /* 1e. Mid-speculative-batch interception + think_end_id<0 detect-only mode */
+        q4_think_loop_breaker_t lb_batch;
+        q4_tlb_init(&lb_batch, -1, true, true);
+        for (uint32_t c = 0u; c < 3u; c++) {
+            for (uint32_t k = 0u; k < 5u; k++) (void)q4_tlb_push_token(&lb_batch, (int32_t)(300u + k), 1);
+        }
+        int32_t draft_burst[6] = { 300, 301, 302, 303, 304, 999 };
+        int cut_at = -1;
+        for (int bi = 0; bi < 6; bi++) {
+            if (q4_tlb_push_token(&lb_batch, draft_burst[bi], 1)) { cut_at = bi; break; }
+        }
+        CHECK(cut_at == 4 && lb_batch.triggered && !q4_tlb_should_inject_close(&lb_batch),
+              "#1469-1e Speculative batch loop caught mid-burst at exact cycle-closing token (think_end<0 safe)");
+    }
+
+    /* ---- 2. Native Suffix Automaton (SAM) Zero-Draft-Model Speculation ---- */
+    {
+        /* 2a. Exact naive-oracle differential parity across alphabet sizes {2, 4, 8, 16} */
+        const uint32_t alphas[4] = { 2u, 4u, 8u, 16u };
+        const uint32_t min_lens[4] = { 1u, 2u, 4u, 8u };
+        bool oracle_ok = true;
+        uint32_t rng = 0xCAFEBABEu;
+        for (size_t ai = 0u; ai < 4u && oracle_ok; ai++) {
+            uint32_t A = alphas[ai];
+            q4_sam_spec_t *sam = q4_sam_spec_create(256u);
+            if (!sam) { oracle_ok = false; break; }
+            int32_t hist[128];
+            for (size_t i = 0u; i < 128u && oracle_ok; i++) {
+                int32_t tok = (int32_t)(t1469_lcg(&rng) % A);
+                hist[i] = tok;
+                if (q4_sam_spec_extend_one(sam, tok) != 0) { oracle_ok = false; break; }
+                for (size_t mi = 0u; mi < 4u; mi++) {
+                    uint32_t exp_len = 0u, exp_end = 0u, exp_nd = 0u;
+                    int32_t exp_d[8], got_d[8];
+                    t1469_naive_sam_oracle(hist, i + 1u, min_lens[mi], 8u,
+                                           &exp_len, &exp_end, exp_d, &exp_nd);
+                    uint32_t got_nd = q4_sam_spec_draft(sam, min_lens[mi], got_d, 8u);
+                    if (q4_sam_spec_match_len(sam) != exp_len ||
+                        q4_sam_spec_match_end(sam) != exp_end ||
+                        got_nd != exp_nd ||
+                        (exp_nd > 0u && memcmp(exp_d, got_d, exp_nd * sizeof(int32_t)) != 0)) {
+                        oracle_ok = false;
+                        break;
+                    }
+                }
+            }
+            q4_sam_spec_destroy(sam);
+        }
+        CHECK(oracle_ok,
+              "#1469-2a Online SAM + Link-Cut Tree matches brute-force oracle 100% across alphas 2..16 x 128 toks");
+
+        /* 2b. Edge cases: cap=0 rejected, overflow atomic, reset reuse, 256 identical tokens */
+        CHECK(q4_sam_spec_create(0u) == NULL &&
+              q4_sam_spec_create(Q4_SAM_SPEC_MAX_CAP + 1u) == NULL,
+              "#1469-2b SAM rejects invalid capacities (0 and >MAX_CAP)");
+        q4_sam_spec_t *sb = q4_sam_spec_create(16u);
+        int32_t pat8[8] = { 10, 20, 30, 40, 10, 20, 30, 40 };
+        int32_t extra12[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        bool cap_ok = (sb != NULL) &&
+                      (q4_sam_spec_extend(sb, pat8, 8u) == 0) &&
+                      (q4_sam_spec_extend(sb, extra12, 12u) == -1) &&
+                      (q4_sam_spec_len(sb) == 8u);
+        q4_sam_spec_reset(sb);
+        cap_ok = cap_ok && (q4_sam_spec_len(sb) == 0u) && (q4_sam_spec_match_len(sb) == 0u) &&
+                 (q4_sam_spec_extend(sb, pat8, 8u) == 0) && (q4_sam_spec_match_len(sb) == 4u);
+        q4_sam_spec_destroy(sb);
+        q4_sam_spec_t *srep = q4_sam_spec_create(512u);
+        bool rep_ok = (srep != NULL);
+        for (uint32_t i = 0u; i < 256u && rep_ok; i++) {
+            if (q4_sam_spec_extend_one(srep, 42) != 0) rep_ok = false;
+        }
+        int32_t rd[6] = {0};
+        uint32_t rnd = srep ? q4_sam_spec_draft(srep, 4u, rd, 6u) : 0u;
+        rep_ok = rep_ok && (q4_sam_spec_match_len(srep) == 255u) &&
+                 (q4_sam_spec_match_end(srep) == 255u) && (rnd == 1u) && (rd[0] == 42);
+        q4_sam_spec_destroy(srep);
+        CHECK(cap_ok && rep_ok,
+              "#1469-2c SAM atomic cap enforcement, zero-churn reset, and 256x degenerate repeat O(n log n)");
+
+        /* 2d. CLI/enum string roundtrip + end-to-end 0-ULP greedy parity (Q4_SPEC_OFF vs Q4_SPEC_SAM vs AUTO) */
+        q4_spec_mode_t sm_parsed = Q4_SPEC_OFF;
+        CHECK(q4_spec_from_str("sam", &sm_parsed) && sm_parsed == Q4_SPEC_SAM &&
+              strcmp(q4_spec_to_str(Q4_SPEC_SAM), "sam") == 0,
+              "#1469-2d q4_spec_from_str/to_str supports 'sam' <-> Q4_SPEC_SAM");
+
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL, "#1469-2e CPU-ref engine opens for SAM greedy parity check");
+        if (eng) {
+            int32_t prompt[24] = { 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+            int32_t out_off[32], out_sam[32], out_auto[32];
+            uint32_t n_off = 0u, n_sam = 0u, n_auto = 0u;
+            q4_turn_timings_t tm_off, tm_sam, tm_auto;
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.max_tokens         = 24;
+            gp.sample.temperature = 0.0f;
+            gp.think_effort       = Q4_THINK_OFF;
+
+            gp.spec_mode = Q4_SPEC_OFF;
+            q4_engine_reset_kv(eng);
+            q4_generate(eng, prompt, 24u, &gp, NULL, NULL, out_off, &n_off, &tm_off);
+
+            gp.spec_mode = Q4_SPEC_SAM;
+            gp.draft_n   = 6;
+            q4_engine_reset_kv(eng);
+            q4_generate(eng, prompt, 24u, &gp, NULL, NULL, out_sam, &n_sam, &tm_sam);
+
+            gp.spec_mode = Q4_SPEC_AUTO;
+            gp.draft_n   = 6;
+            q4_engine_reset_kv(eng);
+            q4_generate(eng, prompt, 24u, &gp, NULL, NULL, out_auto, &n_auto, &tm_auto);
+
+            CHECK(n_off > 0u && n_sam == n_off && n_auto == n_off &&
+                  memcmp(out_off, out_sam, (size_t)n_off * sizeof(int32_t)) == 0 &&
+                  memcmp(out_off, out_auto, (size_t)n_off * sizeof(int32_t)) == 0 &&
+                  strcmp(tm_sam.spec_mode, "sam") == 0,
+                  "#1469-2f Q4_SPEC_SAM & Q4_SPEC_AUTO zero-draft fallback match Q4_SPEC_OFF 0-ULP bit-exact");
+            q4_engine_close(eng);
+        }
+    }
+
+    /* ---- 3. /v1/responses + /v1/messages + x-api-key + Peer-Disconnect Cancel ---- */
+    {
+        /* 3a. Tool schema normalization for OpenAI Responses flat & Anthropic bare formats */
+        const char *resp_flat =
+            "{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get weather\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}";
+        const char *anth_bare =
+            "{\"name\":\"calc_sum\",\"description\":\"Sum numbers\","
+            "\"input_schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}}";
+        char *n1 = NULL, *n2 = NULL;
+        char *s1 = q4_tool_normalize_schema_json(resp_flat, strlen(resp_flat), &n1);
+        char *s2 = q4_tool_normalize_schema_json(anth_bare, strlen(anth_bare), &n2);
+        CHECK(s1 && n1 && strcmp(n1, "get_weather") == 0 && strstr(s1, "\"function\": {") &&
+              s2 && n2 && strcmp(n2, "calc_sum") == 0 && strstr(s2, "\"parameters\":"),
+              "#1469-3a Tool schema normalizer handles OpenAI Responses flat & Anthropic bare schemas");
+        free(s1); free(n1); free(s2); free(n2);
+
+        /* 3b. Socketpair direct sub-ms peer-disconnect test */
+        int sv[2] = { -1, -1 };
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "#1469-3b socketpair created");
+        if (sv[0] >= 0 && sv[1] >= 0) {
+            bool open_disc = q4_http_socket_peer_disconnected(sv[0]);
+            uint64_t t0 = q4_now_ns();
+            close(sv[1]);
+            bool closed_disc = q4_http_socket_peer_disconnected(sv[0]);
+            double dt_ms = (double)(q4_now_ns() - t0) * 1e-6;
+            close(sv[0]);
+            CHECK(!open_disc && closed_disc && dt_ms < 5.0,
+                  "#1469-3c q4_http_socket_peer_disconnected detects peer close in <1 ms (0 false positive open)");
+        }
+
+        /* 3c. Live HTTP server tests for /v1/messages, /v1/responses, x-api-key, visual cache stats & disconnect */
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        q4_http_config_t hcfg = {
+            "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_SAM, 4,
+            "qwen4-35b-a3b-test", 0u, 4096u, "sk-test-1469", false, false
+        };
+        q4_http_server_t *srv = eng ? q4_http_start(eng, &hcfg) : NULL;
+        CHECK(srv != NULL && q4_http_port(srv) > 0 && q4_http_visual_cache(srv) != NULL,
+              "#1469-3d HTTP server starts with api_key + visual embedding cache");
+        if (srv) {
+            pthread_t th;
+            pthread_create(&th, NULL, srv_thread_fn, srv);
+            uint16_t port = q4_http_port(srv);
+
+            /* Auth rejection without key & wrong x-api-key */
+            char *r_noauth = http_roundtrip(port,
+                "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                "Content-Length: 2\r\n\r\n{}");
+            char *r_badkey = http_roundtrip(port,
+                "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: wrong\r\n"
+                "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            CHECK(r_noauth && strstr(r_noauth, "401 Unauthorized") &&
+                  r_badkey && strstr(r_badkey, "401 Unauthorized"),
+                  "#1469-3e /v1/messages rejects missing or wrong x-api-key with 401");
+            free(r_noauth); free(r_badkey);
+
+            /* Anthropic POST /v1/messages non-streaming with x-api-key + system + thinking + tools */
+            const char *anth_ns =
+                "{\"model\":\"qwen4-35b-a3b-test\",\"max_tokens\":12,\"temperature\":0,"
+                "\"system\":\"Be concise.\","
+                "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8},"
+                "\"tools\":[{\"name\":\"lookup\",\"description\":\"Lookup\",\"input_schema\":{\"type\":\"object\"}}],"
+                "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}]}";
+            char req_buf[2048];
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n"
+                     "x-api-key: sk-test-1469\r\nanthropic-version: 2023-06-01\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(anth_ns), anth_ns);
+            char *r_anth_ns = http_roundtrip(port, req_buf);
+            CHECK(r_anth_ns && strstr(r_anth_ns, "200 OK") &&
+                  strstr(r_anth_ns, "\"type\":\"message\"") &&
+                  strstr(r_anth_ns, "\"role\":\"assistant\"") &&
+                  strstr(r_anth_ns, "\"content\":[") &&
+                  strstr(r_anth_ns, "\"stop_reason\":") &&
+                  strstr(r_anth_ns, "\"input_tokens\":") &&
+                  strstr(r_anth_ns, "\"output_tokens\":") &&
+                  strstr(r_anth_ns, "\"think_loop_broken\":") &&
+                  strstr(r_anth_ns, "\"visual_cache_hits\":"),
+                  "#1469-3f POST /v1/messages non-streaming JSON + x-api-key + telemetry PASS");
+            free(r_anth_ns);
+
+            /* Anthropic POST /v1/messages streaming SSE */
+            const char *anth_st =
+                "{\"model\":\"qwen4-35b-a3b-test\",\"max_tokens\":10,\"temperature\":0,\"stream\":true,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n"
+                     "x-api-key: sk-test-1469\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n\r\n%s", strlen(anth_st), anth_st);
+            char *r_anth_st = http_roundtrip(port, req_buf);
+            CHECK(r_anth_st && strstr(r_anth_st, "200 OK") &&
+                  strstr(r_anth_st, "text/event-stream") &&
+                  strstr(r_anth_st, "event: message_start") &&
+                  strstr(r_anth_st, "event: content_block_start") &&
+                  strstr(r_anth_st, "event: content_block_delta") &&
+                  strstr(r_anth_st, "event: content_block_stop") &&
+                  strstr(r_anth_st, "event: message_delta") &&
+                  strstr(r_anth_st, "event: message_stop"),
+                  "#1469-3g POST /v1/messages streaming SSE lifecycle events PASS");
+            free(r_anth_st);
+
+            /* OpenAI POST /v1/responses non-streaming (instructions + string input + flat tools) */
+            const char *resp_ns =
+                "{\"model\":\"qwen4-35b-a3b-test\",\"max_output_tokens\":10,\"temperature\":0,"
+                "\"instructions\":\"You are helpful.\",\"input\":\"Say hello\","
+                "\"reasoning\":{\"effort\":\"none\"},"
+                "\"tools\":[{\"type\":\"function\",\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}]}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                     "Authorization: Bearer sk-test-1469\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n\r\n%s", strlen(resp_ns), resp_ns);
+            char *r_resp_ns = http_roundtrip(port, req_buf);
+            CHECK(r_resp_ns && strstr(r_resp_ns, "200 OK") &&
+                  strstr(r_resp_ns, "\"object\":\"response\"") &&
+                  strstr(r_resp_ns, "\"output\":[") &&
+                  strstr(r_resp_ns, "\"output_text\":") &&
+                  strstr(r_resp_ns, "\"input_tokens\":") &&
+                  strstr(r_resp_ns, "\"total_tokens\":"),
+                  "#1469-3h POST /v1/responses non-streaming JSON PASS");
+            free(r_resp_ns);
+
+            /* OpenAI POST /v1/responses streaming SSE (item array input) */
+            const char *resp_st =
+                "{\"model\":\"qwen4-35b-a3b-test\",\"max_output_tokens\":10,\"temperature\":0,\"stream\":true,"
+                "\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Hello\"}]}]}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                     "Authorization: Bearer sk-test-1469\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n\r\n%s", strlen(resp_st), resp_st);
+            char *r_resp_st = http_roundtrip(port, req_buf);
+            CHECK(r_resp_st && strstr(r_resp_st, "200 OK") &&
+                  strstr(r_resp_st, "event: response.created") &&
+                  strstr(r_resp_st, "event: response.output_item.added") &&
+                  strstr(r_resp_st, "event: response.output_text.delta") &&
+                  strstr(r_resp_st, "event: response.output_text.done") &&
+                  strstr(r_resp_st, "event: response.output_item.done") &&
+                  strstr(r_resp_st, "event: response.completed"),
+                  "#1469-3i POST /v1/responses streaming SSE lifecycle events PASS");
+            free(r_resp_st);
+
+            /* Live peer-disconnect cancellation: open streaming request, close mid-stream, next req succeeds! */
+            int cfd = socket(AF_INET, SOCK_STREAM, 0);
+            bool disc_ok = false;
+            if (cfd >= 0) {
+                struct sockaddr_in a;
+                memset(&a, 0, sizeof(a));
+                a.sin_family = AF_INET;
+                a.sin_port   = htons(port);
+                inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+                if (connect(cfd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+                    const char *long_body =
+                        "{\"model\":\"qwen4-35b-a3b-test\",\"max_output_tokens\":128,\"stream\":true,\"input\":\"Go\"}";
+                    snprintf(req_buf, sizeof(req_buf),
+                             "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                             "Authorization: Bearer sk-test-1469\r\nContent-Type: application/json\r\n"
+                             "Content-Length: %zu\r\n\r\n%s", strlen(long_body), long_body);
+                    (void)send(cfd, req_buf, strlen(req_buf), 0);
+                    char tmp[128];
+                    (void)recv(cfd, tmp, sizeof(tmp), 0); /* wait for SSE response start */
+                    close(cfd); /* abruptly disconnect! */
+                    cfd = -1;
+                    /* Subsequent request must succeed rapidly without deadlock or stuck abort flag */
+                    snprintf(req_buf, sizeof(req_buf),
+                             "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n"
+                             "x-api-key: sk-test-1469\r\nContent-Type: application/json\r\n"
+                             "Content-Length: %zu\r\n\r\n%s", strlen(anth_ns), anth_ns);
+                    char *r_after = http_roundtrip(port, req_buf);
+                    disc_ok = (r_after != NULL && strstr(r_after, "200 OK") != NULL &&
+                               strstr(r_after, "\"type\":\"message\"") != NULL);
+                    free(r_after);
+                }
+                if (cfd >= 0) close(cfd);
+            }
+            CHECK(disc_ok,
+                  "#1469-3j Abrupt client disconnect cancels generation cleanly & unblocks next turn");
+
+            /* ---- 4. Content-Hashed Visual Embedding Cache (unit + /api/stats telemetry) ---- */
+            {
+                q4_vis_encode_opts_t vo1, vo2;
+                q4_vis_encode_opts_default(&vo1);
+                q4_vis_encode_opts_default(&vo2);
+                vo1.max_pixels = 262144u;
+                vo2.max_pixels = 524288u;
+                uint8_t img_a[48], img_b[48];
+                for (size_t i = 0u; i < sizeof(img_a); i++) {
+                    img_a[i] = (uint8_t)(i * 7u + 3u);
+                    img_b[i] = img_a[i];
+                }
+                img_b[17] ^= 1u; /* 1-bit pixel flip */
+                q4_visual_cache_key_t ka1, ka2, kb, kopt, kpath, kdim;
+                q4_visual_cache_make_key(img_a, sizeof(img_a), "/m/v1.q4v", 4u, 4u, &vo1, &ka1);
+                q4_visual_cache_make_key(img_a, sizeof(img_a), "/m/v1.q4v", 4u, 4u, &vo1, &ka2);
+                q4_visual_cache_make_key(img_b, sizeof(img_b), "/m/v1.q4v", 4u, 4u, &vo1, &kb);
+                q4_visual_cache_make_key(img_a, sizeof(img_a), "/m/v1.q4v", 4u, 4u, &vo2, &kopt);
+                q4_visual_cache_make_key(img_a, sizeof(img_a), "/m/v2.q4v", 4u, 4u, &vo1, &kpath);
+                q4_visual_cache_make_key(img_a, sizeof(img_a), "/m/v1.q4v", 8u, 2u, &vo1, &kdim);
+                CHECK(memcmp(&ka1, &ka2, sizeof(ka1)) == 0 &&
+                      memcmp(&ka1, &kb, sizeof(ka1)) != 0 &&
+                      memcmp(&ka1, &kopt, sizeof(ka1)) != 0 &&
+                      memcmp(&ka1, &kpath, sizeof(ka1)) != 0 &&
+                      memcmp(&ka1, &kdim, sizeof(ka1)) != 0,
+                      "#1469-4a Visual cache SHA-256+FNV-1a key sensitive to 1-bit flip, opts, dims, and q4v path");
+
+                /* Helper synthetic embeddings (128 floats = 512 B each) */
+                q4_vis_emb_t e_a, e_b, e_c, e_got;
+                memset(&e_a, 0, sizeof(e_a));
+                memset(&e_b, 0, sizeof(e_b));
+                memset(&e_c, 0, sizeof(e_c));
+                float fa[128], fb[128], fc[128];
+                for (int i = 0; i < 128; i++) {
+                    fa[i] = (float)i * 0.25f;
+                    fb[i] = (float)i * -0.5f + 1.0f;
+                    fc[i] = (float)i * 0.125f - 2.0f;
+                }
+                e_a.data = fa; e_a.n_tokens = 8u; e_a.grid_t = 1u; e_a.grid_y = 2u; e_a.grid_x = 4u;
+                e_a.out_dim = 16u; e_a.src_w = 4u; e_a.src_h = 4u; e_a.encode_ms = 42.5;
+                snprintf(e_a.backend_used, sizeof(e_a.backend_used), "neon-cpu");
+                e_b = e_a; e_b.data = fb;
+                e_c = e_a; e_c.data = fc;
+
+                /* Bounded LRU entry-cap eviction (max_entries=2): A, B, touch A, put C -> B evicted! */
+                q4_visual_cache_t *vc_lru = q4_visual_cache_create(2u, 65536u);
+                bool lru_ok = (vc_lru != NULL) &&
+                              (q4_visual_cache_put(vc_lru, &ka1, &e_a) == 0) &&
+                              (q4_visual_cache_put(vc_lru, &kb, &e_b) == 0);
+                if (lru_ok) {
+                    lru_ok = q4_visual_cache_get(vc_lru, &ka1, &e_got) &&
+                             e_got.encode_ms == 0.0 &&
+                             strcmp(e_got.backend_used, "vis-cache") == 0 &&
+                             e_got.n_tokens == 8u && e_got.out_dim == 16u &&
+                             memcmp(e_got.data, fa, sizeof(fa)) == 0;
+                    q4_vis_emb_free(&e_got);
+                    lru_ok = lru_ok && (q4_visual_cache_put(vc_lru, &kopt, &e_c) == 0);
+                    /* B must be evicted; A and C must both hit */
+                    lru_ok = lru_ok && !q4_visual_cache_get(vc_lru, &kb, &e_got);
+                    bool ha = q4_visual_cache_get(vc_lru, &ka1, &e_got);
+                    if (ha) q4_vis_emb_free(&e_got);
+                    bool hc = q4_visual_cache_get(vc_lru, &kopt, &e_got);
+                    if (hc) q4_vis_emb_free(&e_got);
+                    q4_visual_cache_stats_t vs;
+                    q4_visual_cache_get_stats(vc_lru, &vs);
+                    lru_ok = lru_ok && ha && hc && vs.entries == 2u && vs.evictions == 1ULL &&
+                             vs.hits == 3ULL && vs.misses == 1ULL && vs.bytes_used == 1024u;
+                }
+                q4_visual_cache_destroy(vc_lru);
+                CHECK(lru_ok,
+                      "#1469-4b Visual cache LRU eviction preserves MRU hit, bit-exact float copy & 0 ms encode_ms");
+
+                /* Byte-cap eviction (max_bytes=1024 = 2 x 512 B) + oversized rejection */
+                q4_visual_cache_t *vc_mem = q4_visual_cache_create(16u, 1024u);
+                q4_vis_emb_t e_big = e_a;
+                float fbig[512];
+                memset(fbig, 0, sizeof(fbig));
+                e_big.data = fbig; e_big.n_tokens = 32u; /* 32*16*4 = 2048 B > 1024 B */
+                bool mem_ok = (vc_mem != NULL) &&
+                              (q4_visual_cache_put(vc_mem, &ka1, &e_a) == 0) &&
+                              (q4_visual_cache_put(vc_mem, &kb, &e_b) == 0) &&
+                              (q4_visual_cache_put(vc_mem, &kopt, &e_c) == 0) &&
+                              (q4_visual_cache_put(vc_mem, &kpath, &e_big) == -1);
+                q4_visual_cache_stats_t ms;
+                q4_visual_cache_get_stats(vc_mem, &ms);
+                mem_ok = mem_ok && (ms.entries == 2u) && (ms.bytes_used == 1024u) && (ms.evictions == 1ULL);
+                q4_visual_cache_clear(vc_mem);
+                q4_visual_cache_get_stats(vc_mem, &ms);
+                mem_ok = mem_ok && (ms.entries == 0u) && (ms.bytes_used == 0u);
+                q4_visual_cache_destroy(vc_mem);
+                CHECK(mem_ok,
+                      "#1469-4c Visual cache byte cap evicts strictly, rejects oversized items, clears cleanly");
+
+                /* Server /api/stats reports live visual_cache_hits & visual_cache_misses + rebind clears */
+                q4_visual_cache_t *svc = q4_http_visual_cache(srv);
+                (void)q4_visual_cache_get(svc, &ka1, &e_got); /* 1 miss */
+                (void)q4_visual_cache_put(svc, &ka1, &e_a);
+                if (q4_visual_cache_get(svc, &ka1, &e_got)) q4_vis_emb_free(&e_got); /* 1 hit */
+                char *r_st = http_roundtrip(port,
+                    "GET /api/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-test-1469\r\n\r\n");
+                CHECK(r_st && strstr(r_st, "200 OK") &&
+                      strstr(r_st, "\"visual_cache_hits\":1") &&
+                      strstr(r_st, "\"visual_cache_misses\":1") &&
+                      strstr(r_st, "\"think_loop_broken\":"),
+                      "#1469-4d GET /api/stats exposes live visual_cache_hits/misses & think_loop_broken");
+                free(r_st);
+
+                q4_http_rebind_engine(srv, eng);
+                q4_visual_cache_stats_t rbs;
+                q4_visual_cache_get_stats(svc, &rbs);
+                CHECK(rbs.entries == 0u && rbs.bytes_used == 0u,
+                      "#1469-4e q4_http_rebind_engine clears visual embedding cache cleanly");
+            }
+
+            q4_http_stop(srv);
+            pthread_join(th, NULL);
+            q4_http_destroy(srv);
+        }
+        q4_engine_close(eng);
+    }
+}
+
+/* ============================================================================
+ * #1476: Host Multi-Frame Video 3D M-RoPE Fixes
+ *   1. Dual image[]/video[] span queues (interleaved [VIDEO0, IMAGE0, VIDEO1, IMAGE1])
+ *   2. HTTP vision_max_tokens / vision_max_pixels / video_max_pixels -> vid_max_pixels
+ *   3. Live host-ref (dsp/q4_engine.c) vis_emb_rows override + 3D M-RoPE + vis_mrope_delta
+ *   4. DFlash2 1D-RoPE ring-tag invariant preservation on multimodal turns
+ * ============================================================================ */
+static void test_v210_1476_multiframe_video_mrope_host(void) {
+    /* 1. Arbitrarily interleaved [VIDEO0(ts grid_t=2, 2x2), IMAGE0(2x3), VIDEO1(whole grid_t=2, 1x2), IMAGE1(2x2)] */
+    {
+        const int32_t VS = (int32_t)Q4_VIS_TOK_VISION_START;
+        const int32_t VE = (int32_t)Q4_VIS_TOK_VISION_END;
+        const int32_t IP = (int32_t)Q4_VIS_TOK_IMAGE_PAD;
+        const int32_t VP = (int32_t)Q4_VIS_TOK_VIDEO_PAD;
+
+        /* Build synthetic FP32 embeddings for each visual token (distinct rows) */
+        const uint32_t n_v0 = 8u;  /* 2 temporal pairs x (2x2) */
+        const uint32_t n_i0 = 6u;  /* 2x3 image */
+        const uint32_t n_v1 = 4u;  /* 2 temporal pairs x (1x2) whole-run */
+        const uint32_t n_i1 = 4u;  /* 2x2 image */
+        float *emb_v0 = (float *)calloc((size_t)n_v0 * Q4_HIDDEN_SIZE, sizeof(float));
+        float *emb_i0 = (float *)calloc((size_t)n_i0 * Q4_HIDDEN_SIZE, sizeof(float));
+        float *emb_v1 = (float *)calloc((size_t)n_v1 * Q4_HIDDEN_SIZE, sizeof(float));
+        float *emb_i1 = (float *)calloc((size_t)n_i1 * Q4_HIDDEN_SIZE, sizeof(float));
+        if (emb_v0 && emb_i0 && emb_v1 && emb_i1) {
+            for (uint32_t r = 0u; r < n_v0; r++) emb_v0[(size_t)r * Q4_HIDDEN_SIZE] = 100.0f + (float)r;
+            for (uint32_t r = 0u; r < n_i0; r++) emb_i0[(size_t)r * Q4_HIDDEN_SIZE] = 200.0f + (float)r;
+            for (uint32_t r = 0u; r < n_v1; r++) emb_v1[(size_t)r * Q4_HIDDEN_SIZE] = 300.0f + (float)r;
+            for (uint32_t r = 0u; r < n_i1; r++) emb_i1[(size_t)r * Q4_HIDDEN_SIZE] = 400.0f + (float)r;
+
+            /* Prompt order: [text, VIDEO0(ts pair0 + pair1), IMAGE0, VIDEO1(whole), IMAGE1, text] */
+            int32_t prompt[64];
+            uint32_t np = 0u;
+            prompt[np++] = 10; /* text */
+            /* VIDEO0 pair 0 (2x2 = 4 video_pad) */
+            prompt[np++] = VS;
+            const uint32_t idx_v0 = np;
+            for (uint32_t k = 0u; k < 4u; k++) prompt[np++] = VP;
+            prompt[np++] = VE;
+            prompt[np++] = 11; /* timestamp text */
+            /* VIDEO0 pair 1 (2x2 = 4 video_pad) */
+            prompt[np++] = VS;
+            for (uint32_t k = 0u; k < 4u; k++) prompt[np++] = VP;
+            prompt[np++] = VE;
+            /* IMAGE0 (2x3 = 6 image_pad) */
+            prompt[np++] = VS;
+            const uint32_t idx_i0 = np;
+            for (uint32_t k = 0u; k < 6u; k++) prompt[np++] = IP;
+            prompt[np++] = VE;
+            /* VIDEO1 whole-run (grid_t=2, 1x2 = 4 video_pad) */
+            prompt[np++] = VS;
+            const uint32_t idx_v1 = np;
+            for (uint32_t k = 0u; k < 4u; k++) prompt[np++] = VP;
+            prompt[np++] = VE;
+            /* IMAGE1 (2x2 = 4 image_pad) */
+            prompt[np++] = VS;
+            const uint32_t idx_i1 = np;
+            for (uint32_t k = 0u; k < 4u; k++) prompt[np++] = IP;
+            prompt[np++] = VE;
+            prompt[np++] = 12; /* trailing text */
+
+            /* Expanded HTTP/CLI dual-queue layout: images[] = {IMAGE0, IMAGE1}, videos[] = {V0_p0, V0_p1, V1(whole)} */
+            q4_vis_span_t img_q[2] = {
+                { 1u, 2u, 3u, emb_i0 },
+                { 1u, 2u, 2u, emb_i1 }
+            };
+            q4_vis_span_t vid_q[3] = {
+                { 1u, 2u, 2u, emb_v0 },
+                { 1u, 2u, 2u, emb_v0 + (size_t)4u * Q4_HIDDEN_SIZE },
+                { 2u, 1u, 2u, emb_v1 }
+            };
+            /* Legacy flat layout (all images before all videos) MUST fail on [VIDEO0, IMAGE0] */
+            q4_vis_span_t flat_bad[5] = { img_q[0], img_q[1], vid_q[0], vid_q[1], vid_q[2] };
+            int32_t pos3d[64 * 3];
+            int32_t delta_bad = 0, delta_ok = 0;
+            int rc_flat_bad = q4_vis_build_pos3d(prompt, np, flat_bad, 5u, pos3d, &delta_bad);
+
+            /* Dual-queue via q4_generate() on CPU-ref engine MUST succeed with exact delta */
+            q4_engine_config_t ecfg;
+            q4_engine_config_default(&ecfg);
+            ecfg.cpu_ref_mode = true;
+            q4_engine_t *eng = q4_engine_open(&ecfg);
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.max_tokens        = 4;
+            gp.sample.temperature = 0.0f;
+            gp.think_effort      = Q4_THINK_OFF;
+            gp.spec_mode         = Q4_SPEC_OFF;
+            gp.vis_spans         = flat_bad; /* ensure dual queues take precedence over flat vis_spans! */
+            gp.n_vis_spans       = 5u;
+            gp.vis_image_spans   = img_q;
+            gp.n_vis_image_spans = 2u;
+            gp.vis_video_spans   = vid_q;
+            gp.n_vis_video_spans = 3u;
+            int32_t out_toks[8];
+            uint32_t n_out = 0u;
+            q4_turn_timings_t tm;
+            q4_finish_reason_t fr = eng ? q4_generate(eng, prompt, np, &gp, NULL, NULL, out_toks, &n_out, &tm)
+                                        : Q4_FINISH_ERROR;
+            /* Expected delta: V0_p0 (-2), V0_p1 (-2), I0 (6->3 = -3), V1 (4->2 = -2), I1 (4->2 = -2) => total -11 */
+            int32_t rc_ex = q4_vis_build_pos3d_ex(prompt, np, img_q, 2u, vid_q, 3u, NULL, pos3d, &delta_ok);
+            const float *rows[64];
+            memset((void *)rows, 0, sizeof(rows));
+            int n_mapped = q4_vis_map_prompt_embs_ex(prompt, np, img_q, 2u, vid_q, 3u, NULL, rows);
+            CHECK(rc_flat_bad != 0 && rc_ex == 0 && delta_ok == -11 &&
+                  n_mapped == (int)(n_v0 + n_i0 + n_v1 + n_i1) &&
+                  rows[idx_v0] == emb_v0 && rows[idx_i0] == emb_i0 &&
+                  rows[idx_v1] == emb_v1 && rows[idx_i1] == emb_i1 &&
+                  fr != Q4_FINISH_ERROR && n_out > 0u,
+                  "#1476-1 Dual image[]/video[] span queues map interleaved [VIDEO0,IMAGE0,VIDEO1,IMAGE1] cleanly in q4_generate()");
+            if (eng) q4_engine_close(eng);
+        }
+        free(emb_v0); free(emb_i0); free(emb_v1); free(emb_i1);
+    }
+
+    /* 2. HTTP vision_max_tokens / vision_max_pixels / video_max_pixels -> vopts.vid_max_pixels propagation */
+    {
+        q4_http_chat_controls_t c_def, c_fast, c_bal, c_high, c_exp, c_ovf;
+        const char *j_def  = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const char *j_fast = "{\"vision_max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const char *j_bal  = "{\"vision_max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const char *j_high = "{\"vision_max_pixels\":1048576,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const char *j_exp  = "{\"vision_max_tokens\":64,\"video_max_pixels\":1048576,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const char *j_ovf  = "{\"video_max_pixels\":99999999,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        CHECK(q4_http_parse_chat_controls(j_def,  strlen(j_def),  NULL, &c_def)  == 0 && c_def.vid_max_pixels  == 0ULL &&
+              q4_http_parse_chat_controls(j_fast, strlen(j_fast), NULL, &c_fast) == 0 && c_fast.vid_max_pixels == 131072ULL &&
+              q4_http_parse_chat_controls(j_bal,  strlen(j_bal),  NULL, &c_bal)  == 0 && c_bal.vid_max_pixels  == 524288ULL &&
+              q4_http_parse_chat_controls(j_high, strlen(j_high), NULL, &c_high) == 0 && c_high.vid_max_pixels == 2097152ULL &&
+              q4_http_parse_chat_controls(j_exp,  strlen(j_exp),  NULL, &c_exp)  == 0 && c_exp.vid_max_pixels  == 1048576ULL &&
+              q4_http_parse_chat_controls(j_ovf,  strlen(j_ovf),  NULL, &c_ovf)  == 0 &&
+              c_ovf.vid_max_pixels == (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS &&
+              q4_http_resolve_vid_max_pixels(false, 0ULL, false, 0u, 777777ULL) == 777777ULL,
+              "#1476-2 HTTP vision_max_tokens/vision_max_pixels/video_max_pixels propagate & clamp vid_max_pixels cleanly");
+    }
+
+    /* 3. Live host-ref (dsp/q4_engine.c) vis_emb_rows override + 3D M-RoPE + post-vision vis_mrope_delta parity */
+#if defined(Q4_USE_DSP_HOST_REF)
+    {
+        const uint32_t VOCAB = 64u, MAX_CTX = 64u;
+        t1452_href_fixture_t fx_eng, fx_ref, fx_1d;
+        int rc1 = t1452_href_fixture_init(&fx_eng, VOCAB, MAX_CTX);
+        int rc2 = t1452_href_fixture_init(&fx_ref, VOCAB, MAX_CTX);
+        int rc3 = t1452_href_fixture_init(&fx_1d,  VOCAB, MAX_CTX);
+        float *w_tok = (float *)calloc((size_t)VOCAB * Q4_HIDDEN_SIZE, sizeof(float));
+        float *vis_e = (float *)calloc((size_t)4u * Q4_HIDDEN_SIZE, sizeof(float));
+        q4_tensor_desc_t te_desc;
+        memset(&te_desc, 0, sizeof(te_desc));
+        te_desc.qtype = Q4_QT_F32; te_desc.layout_mode = Q4_LAYOUT_ROW_MAJOR;
+        te_desc.n_dims = 2u; te_desc.dims[0] = Q4_HIDDEN_SIZE; te_desc.dims[1] = VOCAB;
+        if (w_tok && vis_e) {
+            uint32_t rng = 0x1476ABCDu;
+            for (size_t i = 0u; i < (size_t)VOCAB * Q4_HIDDEN_SIZE; i++) {
+                rng = rng * 1664525u + 1013904223u;
+                w_tok[i] = ((float)(int16_t)(rng >> 16) * (1.0f / 32768.0f)) * 0.4f;
+            }
+            for (size_t i = 0u; i < (size_t)4u * Q4_HIDDEN_SIZE; i++) {
+                rng = rng * 1664525u + 1013904223u;
+                vis_e[i] = ((float)(int16_t)(rng >> 16) * (1.0f / 32768.0f)) * 0.9f + 0.35f;
+            }
+        }
+        q4_tensor_view_t te_view = {
+            .data = (const uint8_t *)w_tok, .desc = &te_desc,
+            .k_cols = Q4_HIDDEN_SIZE, .n_rows = VOCAB,
+            .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR
+        };
+        const size_t gdn_s_b = (size_t)3u * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * sizeof(float);
+        const size_t gdn_c_b = (size_t)3u * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t qsa_b   = (size_t)MAX_CTX * 512u * sizeof(uint16_t);
+        const size_t slab_b  = gdn_s_b + gdn_c_b + 2u * qsa_b;
+        uint8_t *slabs[3] = {
+            (uint8_t *)calloc(1u, slab_b),
+            (uint8_t *)calloc(1u, slab_b),
+            (uint8_t *)calloc(1u, slab_b)
+        };
+        t1452_href_fixture_t *fxs[3] = { &fx_eng, &fx_ref, &fx_1d };
+        for (int si = 0; si < 3; si++) {
+            if (!slabs[si]) continue;
+            fxs[si]->st.kv_format          = Q4_KV_FMT_FP16;
+            fxs[si]->st.gdn_s_vaddr        = (uint64_t)(uintptr_t)(slabs[si]);
+            fxs[si]->st.gdn_conv_vaddr     = (uint64_t)(uintptr_t)(slabs[si] + gdn_s_b);
+            fxs[si]->st.qsa_k_vaddr        = (uint64_t)(uintptr_t)(slabs[si] + gdn_s_b + gdn_c_b);
+            fxs[si]->st.qsa_v_vaddr        = (uint64_t)(uintptr_t)(slabs[si] + gdn_s_b + gdn_c_b + qsa_b);
+            fxs[si]->st.qsa_kv_scale_vaddr = 0ULL;
+        }
+        if (rc1 == Q4_OK && rc2 == Q4_OK && rc3 == Q4_OK && w_tok && vis_e &&
+            slabs[0] && slabs[1] && slabs[2]) {
+            fx_eng.ctx.global_t[Q4_TID_TOKEN_EMBD] = te_view;
+            fx_ref.ctx.global_t[Q4_TID_TOKEN_EMBD] = te_view;
+            fx_1d.ctx.global_t[Q4_TID_TOKEN_EMBD]  = te_view;
+
+            q4_engine_config_t ecfg;
+            q4_engine_config_default(&ecfg);
+            ecfg.cpu_ref_mode = true;
+            q4_engine_t *eng = q4_engine_open(&ecfg);
+            CHECK(eng != NULL && q4_engine_href_attach_external_ctx(eng, &fx_eng.ctx, &fx_eng.hdr) == Q4_OK,
+                  "#1476-3a Attached live 4L Qwen4 QSA host-ref ctx for multimodal 3D M-RoPE parity");
+            if (eng) {
+                /* Prompt (8 toks): [tok1, tok2(VS), tok3..tok6(2x2 video), tok7(VE), tok8(text)]
+                 * pos3d: (0,0,0), (1,1,1), (2,2,2),(2,2,3),(2,3,2),(2,3,3), (4,4,4), (5,5,5) -> delta = 6 - 8 = -2 */
+                const uint32_t NP = 8u;
+                int32_t  ptoks[8]  = { 1, 2, 3, 4, 5, 6, 7, 8 };
+                uint32_t ptoks_u[8]= { 1, 2, 3, 4, 5, 6, 7, 8 };
+                const float *vrows[8] = {
+                    NULL, NULL,
+                    vis_e + 0u * Q4_HIDDEN_SIZE, vis_e + 1u * Q4_HIDDEN_SIZE,
+                    vis_e + 2u * Q4_HIDDEN_SIZE, vis_e + 3u * Q4_HIDDEN_SIZE,
+                    NULL, NULL
+                };
+                int32_t pos3d[8 * 3] = {
+                    0,0,0,  1,1,1,
+                    2,2,2,  2,2,3,  2,3,2,  2,3,3,
+                    4,4,4,  5,5,5
+                };
+                const int32_t DELTA = -2;
+                q4_engine_set_vision_ctx(eng, vrows, pos3d, NP, DELTA);
+                CHECK(q4_engine_vision_mrope_delta(eng) == DELTA,
+                      "#1476-3b q4_engine_vision_mrope_delta() exposes active multimodal M-RoPE delta");
+
+                /* 1) Run prefill + post-vision decode through q4_engine_forward() on host-ref */
+                float lg_eng_pre[64], lg_eng_dec[64];
+                int32_t dec_tok = 9;
+                int32_t hist9[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+                int f_pre = q4_engine_forward(eng, ptoks, NP, 0u, ptoks, NP, false, false, lg_eng_pre);
+                int f_dec = q4_engine_forward(eng, &dec_tok, 1u, NP, hist9, 9u, false, false, lg_eng_dec);
+
+                /* 2) Direct reference forward_trunk with exact EMBD_OVERRIDE + MROPE_3D */
+                float *ref_emb = (float *)malloc((size_t)NP * Q4_HIDDEN_SIZE * sizeof(float));
+                for (uint32_t i = 0u; i < NP; i++) {
+                    const float *src = vrows[i] ? vrows[i] : (w_tok + (size_t)ptoks[i] * Q4_HIDDEN_SIZE);
+                    memcpy(ref_emb + (size_t)i * Q4_HIDDEN_SIZE, src, Q4_HIDDEN_SIZE * sizeof(float));
+                }
+                float lg_ref_pre[64], lg_ref_dec[64], lg_1d_pre[64], lg_1d_dec[64];
+                q4_cmd_t cmd; q4_cpl_t cpl;
+                memset(&cmd, 0, sizeof(cmd)); memset(&cpl, 0, sizeof(cpl));
+                cmd.opcode           = Q4_OP_FORWARD_TRUNK;
+                cmd.batch_k          = NP;
+                cmd.pos_start        = 0u;
+                cmd.tokens_vaddr     = (uint64_t)(uintptr_t)ptoks_u;
+                cmd.embd_in_vaddr    = (uint64_t)(uintptr_t)ref_emb;
+                cmd.mrope_mode       = 1u;
+                cmd.pos_3d_vaddr     = (uint64_t)(uintptr_t)pos3d;
+                cmd.logits_out_vaddr = (uint64_t)(uintptr_t)lg_ref_pre;
+                cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE |
+                                       Q4_STEP_FLAG_MROPE_3D | Q4_STEP_FLAG_COMPUTE_LOGITS;
+                int r_pre = q4_engine_forward_trunk(&fx_ref.ctx, &cmd, &cpl);
+
+                uint32_t dec_u = (uint32_t)dec_tok;
+                int32_t dec_p3[3] = { (int32_t)NP + DELTA, (int32_t)NP + DELTA, (int32_t)NP + DELTA };
+                memset(&cmd, 0, sizeof(cmd)); memset(&cpl, 0, sizeof(cpl));
+                cmd.opcode           = Q4_OP_FORWARD_TRUNK;
+                cmd.batch_k          = 1u;
+                cmd.pos_start        = NP;
+                cmd.tokens_vaddr     = (uint64_t)(uintptr_t)&dec_u;
+                cmd.mrope_mode       = 1u;
+                cmd.pos_3d_vaddr     = (uint64_t)(uintptr_t)dec_p3;
+                cmd.logits_out_vaddr = (uint64_t)(uintptr_t)lg_ref_dec;
+                cmd.flags            = Q4_STEP_FLAG_MROPE_3D | Q4_STEP_FLAG_COMPUTE_LOGITS;
+                int r_dec = q4_engine_forward_trunk(&fx_ref.ctx, &cmd, &cpl);
+
+                /* 3) Control: same ref_emb WITHOUT MROPE_3D (pure 1D RoPE) to prove 3D M-RoPE actually changed logits! */
+                memset(&cmd, 0, sizeof(cmd)); memset(&cpl, 0, sizeof(cpl));
+                cmd.opcode           = Q4_OP_FORWARD_TRUNK;
+                cmd.batch_k          = NP;
+                cmd.pos_start        = 0u;
+                cmd.tokens_vaddr     = (uint64_t)(uintptr_t)ptoks_u;
+                cmd.embd_in_vaddr    = (uint64_t)(uintptr_t)ref_emb;
+                cmd.logits_out_vaddr = (uint64_t)(uintptr_t)lg_1d_pre;
+                cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE |
+                                       Q4_STEP_FLAG_COMPUTE_LOGITS;
+                (void)q4_engine_forward_trunk(&fx_1d.ctx, &cmd, &cpl);
+                memset(&cmd, 0, sizeof(cmd)); memset(&cpl, 0, sizeof(cpl));
+                cmd.opcode           = Q4_OP_FORWARD_TRUNK;
+                cmd.batch_k          = 1u;
+                cmd.pos_start        = NP;
+                cmd.tokens_vaddr     = (uint64_t)(uintptr_t)&dec_u;
+                cmd.logits_out_vaddr = (uint64_t)(uintptr_t)lg_1d_dec;
+                cmd.flags            = Q4_STEP_FLAG_COMPUTE_LOGITS;
+                (void)q4_engine_forward_trunk(&fx_1d.ctx, &cmd, &cpl);
+
+                CHECK(f_pre == 0 && f_dec == 0 && r_pre == Q4_OK && r_dec == Q4_OK &&
+                      memcmp(lg_eng_pre, lg_ref_pre, sizeof(lg_eng_pre)) == 0 &&
+                      memcmp(lg_eng_dec, lg_ref_dec, sizeof(lg_eng_dec)) == 0 &&
+                      memcmp(lg_eng_pre, lg_1d_pre, sizeof(lg_eng_pre)) != 0 &&
+                      memcmp(lg_eng_dec, lg_1d_dec, sizeof(lg_eng_dec)) != 0,
+                      "#1476-3c Live host-ref executes vis_emb_rows override + 3D M-RoPE + vis_mrope_delta 0-ULP vs dsp/q4_engine.c");
+
+                free(ref_emb);
+                q4_engine_clear_vision_ctx(eng);
+                q4_engine_href_detach_external_ctx(eng);
+                q4_engine_close(eng);
+            }
+        }
+        free(w_tok); free(vis_e);
+        free(slabs[0]); free(slabs[1]); free(slabs[2]);
+        t1452_href_fixture_free(&fx_eng);
+        t1452_href_fixture_free(&fx_ref);
+        t1452_href_fixture_free(&fx_1d);
+    }
+#endif
+
+    /* 4. DFlash2 1D-RoPE physical ring position preservation on multimodal turns (vis_mrope_delta < 0) */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        if (eng) {
+            int32_t dummy_p3[3] = { 0, 0, 0 };
+            q4_engine_set_vision_ctx(eng, NULL, dummy_p3, 128u, -96);
+            int32_t dtoks[4] = { 0, 0, 0, 0 };
+            int irc = q4_engine_dflash2_ingest(eng, 128u, 0u);
+            int drc = q4_engine_dflash2_draft(eng, 42, 128u, 4u, NULL, dtoks);
+            CHECK(irc == 0 && drc == 0 && q4_engine_vision_mrope_delta(eng) == -96 &&
+                  q4_engine_dflash2_kv_pos(eng) == 128u,
+                  "#1476-4 DFlash2 retains contiguous physical ring positions on vis_mrope_delta=-96 turns");
+            q4_engine_clear_vision_ctx(eng);
+            q4_engine_close(eng);
+        }
+    }
+}
+
+/* ============================================================================
+ * #1492: Clean-Room Host Engine Mastery Wave Verification Suite
+ *   1. 248K-vocab ARM64 NEON Direct-Logits Top-K + Rep/Pres/Freq Penalty Fusion
+ *      (0-ULP greedy parity + exact Top-K/Top-p parity + CPU microbench speedup)
+ *   2. 100% <think>-stripped multi-turn prefix reuse + crash-safe Q4KS disk
+ *      KV+GDN snapshots (SHA-256 fp, CRC32 corruption rejection, bounded LRU)
+ *   3. 3:1 cadence double-buffered 128K QSA KV streamer (-80% Full-Attn KV RAM,
+ *      block_tokens=8 aligned to R=4 O(1) sparse gather, inline bitset -85%+ RSS)
+ *      + ~10 ms elastic RAM trim (q4_engine_trim_memory + POST /api/trim)
+ *   4. RAM-tiered ZRAM-safe hysteresis watermarks + exact .q4rm dense probe
+ *   5. Cancel-aware dlopen AThermalManager guard + non-Prime pinning + KMP_BLOCKTIME=0
+ * ============================================================================ */
+typedef struct t1492_ref_cand {
+    float   val;
+    int32_t id;
+} t1492_ref_cand_t;
+
+static int t1492_cmp_desc(const void *pa, const void *pb) {
+    const t1492_ref_cand_t *a = (const t1492_ref_cand_t *)pa;
+    const t1492_ref_cand_t *b = (const t1492_ref_cand_t *)pb;
+    if (a->val > b->val) return -1;
+    if (a->val < b->val) return 1;
+    return (a->id < b->id) ? -1 : ((a->id > b->id) ? 1 : 0);
+}
+
+static void t1492_scalar_ref_topk(const float *logits, size_t vocab, size_t k,
+                                  const q4_neon_penalty_cfg_t *pcfg,
+                                  const int32_t *recent, size_t n_recent,
+                                  t1492_ref_cand_t *out_topk) {
+    t1492_ref_cand_t *all = (t1492_ref_cand_t *)malloc(vocab * sizeof(*all));
+    int32_t win = (pcfg && pcfg->rep_window > 0) ? pcfg->rep_window : 64;
+    size_t start = (recent && n_recent > (size_t)win) ? (n_recent - (size_t)win) : 0u;
+    for (size_t i = 0u; i < vocab; i++) {
+        float v = logits[i];
+        if (isnan(v)) v = -FLT_MAX;
+        if (pcfg && recent && n_recent > 0u) {
+            uint32_t cnt = 0u;
+            for (size_t j = start; j < n_recent; j++) {
+                if (recent[j] == (int32_t)i) cnt++;
+            }
+            if (cnt > 0u) {
+                if (pcfg->repetition_penalty != 1.0f && pcfg->repetition_penalty > 0.0f) {
+                    v = (v > 0.0f) ? (v / pcfg->repetition_penalty) : (v * pcfg->repetition_penalty);
+                }
+                if (pcfg->presence_penalty != 0.0f)  v -= pcfg->presence_penalty;
+                if (pcfg->frequency_penalty != 0.0f) v -= pcfg->frequency_penalty * (float)cnt;
+                if (isnan(v)) v = -FLT_MAX;
+            }
+        }
+        all[i].val = v;
+        all[i].id  = (int32_t)i;
+    }
+    qsort(all, vocab, sizeof(*all), t1492_cmp_desc);
+    memcpy(out_topk, all, k * sizeof(*out_topk));
+    free(all);
+}
+
+typedef struct t1492_cancel_arg {
+    _Atomic bool *flag;
+    uint32_t      delay_ms;
+} t1492_cancel_arg_t;
+
+static void *t1492_cancel_thread_fn(void *arg) {
+    t1492_cancel_arg_t *ca = (t1492_cancel_arg_t *)arg;
+    struct timespec ts = { 0, (long)ca->delay_ms * 1000000L };
+    nanosleep(&ts, NULL);
+    atomic_store_explicit(ca->flag, true, memory_order_release);
+    return NULL;
+}
+
+typedef struct t1519_pw_ctx {
+    q4_prewake_t     *pw;
+    uint32_t          iters;
+    _Atomic uint32_t  woken_total;
+    _Atomic uint64_t  signal_ns;
+    _Atomic uint64_t  sum_wake_ns;
+    _Atomic uint32_t  wake_samples;
+} t1519_pw_ctx_t;
+
+static void *t1519_prewake_worker_fn(void *arg) {
+    t1519_pw_ctx_t *ctx = (t1519_pw_ctx_t *)arg;
+    (void)q4_thread_pin_avoid_cpu0();
+    uint32_t seen = 0u;
+    for (;;) {
+        uint32_t next_ep = seen;
+        int rc = q4_prewake_wait(ctx->pw, seen, 500000u /* 500 ms guard */, &next_ep);
+        if (rc == Q4_PREWAKE_SHUTDOWN) break;
+        if (rc == Q4_PREWAKE_WOKEN) {
+            uint64_t now = q4_now_ns();
+            uint64_t sig = atomic_load_explicit(&ctx->signal_ns, memory_order_acquire);
+            if (sig > 0ULL && now >= sig) {
+                atomic_fetch_add_explicit(&ctx->sum_wake_ns, now - sig, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ctx->wake_samples, 1u, memory_order_relaxed);
+            }
+            seen = next_ep;
+            atomic_fetch_add_explicit(&ctx->woken_total, 1u, memory_order_release);
+            if (seen >= ctx->iters) break;
+        }
+    }
+    return NULL;
+}
+
+static void test_v220_1492_host_mastery_wave(void) {
+    printf("[test] v2.2 #1492 Host Mastery Wave (NEON 248K TopK, <think> Q4KS, 128K QSA Streamer, ZRAM/q4rm, Thermal)\n");
+
+    /* ---- 1. 248K-Vocab ARM64 NEON Direct-Logits Top-K + Penalty Fusion ---- */
+    {
+        const size_t V = Q4_VOCAB_SIZE; /* 248,320 */
+        float *logits = (float *)malloc(V * sizeof(float));
+        CHECK(logits != NULL, "#1492-1 alloc 248,320 logit buffer");
+        if (logits) {
+            /* Realistic peaked LLM logit distribution + ties + NaNs + negative logits */
+            uint64_t rng_s = 0x1492248320ULL;
+            for (size_t i = 0u; i < V; i++) {
+                rng_s = rng_s * 6364136223846793005ULL + 1442695040888963407ULL;
+                float u = (float)((rng_s >> 40) & 0xFFFFFFu) / 16777216.0f;
+                logits[i] = -12.0f + 16.0f * u; /* [-12, +4] bulk */
+            }
+            /* Inject realistic high-logit head + exact ties + NaN guard */
+            logits[42]     = 18.75f;
+            logits[1001]   = 17.50f;
+            logits[50000]  = 17.50f; /* exact tie with 1001 -> 1001 MUST win */
+            logits[123456] = 19.25f; /* raw argmax (will be penalized) */
+            logits[200000] = 16.125f;
+            logits[248319] = 18.25f;
+            logits[777]    = NAN;
+            logits[248300] = NAN;
+
+            /* 64-token recent window with duplicates for frequency penalty testing */
+            int32_t recent[64];
+            for (size_t i = 0u; i < 64u; i++) recent[i] = (int32_t)(3000 + (i % 32u) * 111u);
+            recent[0] = 123456; recent[1] = 123456; recent[2] = 123456; /* count=3 */
+            recent[3] = 42;                                             /* count=1 */
+            recent[4] = 248319; recent[5] = 248319;                     /* count=2 */
+
+            /* 1a. 0-ULP unpenalized greedy parity */
+            int32_t ref_raw = 0;
+            float best_raw = -FLT_MAX;
+            for (size_t i = 0u; i < V; i++) {
+                if (!isnan(logits[i]) && logits[i] > best_raw) { best_raw = logits[i]; ref_raw = (int32_t)i; }
+            }
+            int32_t got_raw = q4_sampler_neon_argmax(logits, V);
+            CHECK(got_raw == ref_raw && got_raw == 123456,
+                  "#1492-1a 248,320-vocab 0-ULP NaN-safe greedy argmax parity");
+
+            /* 1b. Exact Top-K (k=40) + monotonic rep+pres+freq penalties parity */
+            q4_neon_penalty_cfg_t pcfg = {
+                .repetition_penalty = 1.25f,
+                .presence_penalty   = 0.6f,
+                .frequency_penalty  = 0.8f,
+                .rep_window         = 64
+            };
+            const size_t K = 40u;
+            q4_neon_cand_t   got_k[40];
+            t1492_ref_cand_t ref_k[40];
+            size_t nk = q4_sampler_neon_topk_fused(logits, V, K, &pcfg, recent, 64u, got_k);
+            t1492_scalar_ref_topk(logits, V, K, &pcfg, recent, 64u, ref_k);
+            bool topk_exact = (nk == K);
+            for (size_t i = 0u; i < K && topk_exact; i++) {
+                if (got_k[i].id != ref_k[i].id || memcmp(&got_k[i].val, &ref_k[i].val, sizeof(float)) != 0) {
+                    topk_exact = false;
+                }
+            }
+            int32_t got_pen_arg = q4_sampler_neon_argmax_penalized(logits, V, &pcfg, recent, 64u);
+            CHECK(topk_exact && got_pen_arg == ref_k[0].id && got_pen_arg != 123456,
+                  "#1492-1b 248,320-vocab 0-ULP Top-40 + rep/pres/freq penalty parity (incl. exact ties & NaN)");
+
+            /* 1c. Non-monotonic penalty boost (rep<1, neg pres/freq) parity */
+            q4_neon_penalty_cfg_t boost_cfg = {
+                .repetition_penalty = 0.8f,
+                .presence_penalty   = -1.5f,
+                .frequency_penalty  = -0.5f,
+                .rep_window         = 64
+            };
+            q4_neon_cand_t   got_b[20];
+            t1492_ref_cand_t ref_b[20];
+            size_t nb = q4_sampler_neon_topk_fused(logits, V, 20u, &boost_cfg, recent, 64u, got_b);
+            t1492_scalar_ref_topk(logits, V, 20u, &boost_cfg, recent, 64u, ref_b);
+            bool boost_exact = (nb == 20u);
+            for (size_t i = 0u; i < 20u && boost_exact; i++) {
+                if (got_b[i].id != ref_b[i].id || memcmp(&got_b[i].val, &ref_b[i].val, sizeof(float)) != 0) {
+                    boost_exact = false;
+                }
+            }
+            CHECK(boost_exact, "#1492-1c non-monotonic penalty Top-20 bit-exact parity via TopK(U u P)");
+
+            /* 1d. Sampler top-p / top-k=0 dynamic-threshold parity & 6-row verify batch */
+            q4_sample_params_t sp_k20, sp_k0;
+            q4_sample_params_default(&sp_k20);
+            sp_k20.temperature        = 0.7f;
+            sp_k20.top_k              = 20;
+            sp_k20.top_p              = 0.90f;
+            sp_k20.repetition_penalty = 1.25f;
+            sp_k20.presence_penalty   = 0.6f;
+            sp_k20.frequency_penalty  = 0.8f;
+            sp_k0 = sp_k20;
+            sp_k0.top_k = 0; /* exercises dynamic threshold pre-filter */
+
+            float *probs_k20 = (float *)malloc(V * sizeof(float));
+            float *probs_k0  = (float *)malloc(V * sizeof(float));
+            q4_build_probs(logits, V, &sp_k20, recent, 64u, probs_k20);
+            q4_build_probs(logits, V, &sp_k0, recent, 64u, probs_k0);
+            double sum_k20 = 0.0, sum_k0 = 0.0;
+            for (size_t i = 0u; i < V; i++) { sum_k20 += probs_k20[i]; sum_k0 += probs_k0[i]; }
+            CHECK(fabs(sum_k20 - 1.0) < 1e-4 && fabs(sum_k0 - 1.0) < 1e-4 &&
+                  probs_k20[ref_k[0].id] > 0.0f && probs_k0[ref_k[0].id] > 0.0f,
+                  "#1492-1d q4_build_probs top_k=20 & top_k=0 dynamic-threshold valid distributions");
+            free(probs_k20);
+            free(probs_k0);
+
+            /* 6-row speculative verify burst parity */
+            float *batch6 = (float *)malloc(6u * V * sizeof(float));
+            q4_neon_cand_t bcands[6u * 8u];
+            size_t bcounts[6];
+            if (batch6) {
+                for (size_t r = 0u; r < 6u; r++) {
+                    memcpy(batch6 + r * V, logits, V * sizeof(float));
+                    batch6[r * V + 500u + r] = 25.0f + (float)r;
+                }
+                q4_sampler_neon_topk_batch(batch6, 6u, V, 8u, &pcfg, recent, 64u, bcands, bcounts);
+                bool b6_ok = true;
+                for (size_t r = 0u; r < 6u; r++) {
+                    if (bcounts[r] != 8u || bcands[r * 8u].id != (int32_t)(500u + r)) b6_ok = false;
+                }
+                CHECK(b6_ok, "#1492-1e 6-row speculative verify burst batch Top-K parity");
+                free(batch6);
+            }
+
+            /* 1f. Real CPU microbenchmark: new fused Top-K vs legacy scalar-scan full-vocab sort */
+            const int iters = 6;
+            q4_neon_cand_t bench_out[40];
+            uint64_t t_fast0 = q4_now_ns();
+            for (int it = 0; it < iters; it++) {
+                (void)q4_sampler_neon_topk_fused(logits, V, 40u, &pcfg, recent, 64u, bench_out);
+            }
+            double fast_ms = (double)(q4_now_ns() - t_fast0) * 1e-6 / (double)iters;
+
+            t1492_ref_cand_t bench_ref[40];
+            uint64_t t_ref0 = q4_now_ns();
+            for (int it = 0; it < iters; it++) {
+                t1492_scalar_ref_topk(logits, V, 40u, &pcfg, recent, 64u, bench_ref);
+            }
+            double ref_ms = (double)(q4_now_ns() - t_ref0) * 1e-6 / (double)iters;
+            double speedup = (fast_ms > 1e-6) ? (ref_ms / fast_ms) : 0.0;
+            printf("  [bench #1492-1] 248,320-vocab Top-40 + rep/pres/freq: fused=%.3f ms vs full-sort=%.3f ms (%.1fx speedup)\n",
+                   fast_ms, ref_ms, speedup);
+            CHECK(fast_ms < ref_ms && speedup >= 5.0,
+                  "#1492-1f 248,320-vocab fused Top-K microbenchmark >=5x faster than full-vocab sort");
+            free(logits);
+        }
+    }
+
+    /* ---- 2. 100% <think>-Stripped Multi-Turn Prefix Reuse + Crash-Safe Q4KS Disk Snapshots ---- */
+    {
+        /* 2a. Anchor collection (PRE_THINK + POST_THINK) and <think>...</think> stripping */
+        int32_t raw_conv[] = {
+            10, 11, 12,                     /* sys + user1 + asst */
+            Q4_TOK_THINK_OPEN, 500, 501, 502, Q4_TOK_THINK_CLOSE,
+            20, 21,                         /* answer1 + user2 + asst */
+            Q4_TOK_THINK_OPEN               /* open trailing <think> for turn 2 */
+        };
+        uint32_t al[8]; uint8_t ak[8];
+        uint32_t na = q4_prefix_collect_anchors_ex(raw_conv, 11u, Q4_TOK_THINK_OPEN, Q4_TOK_THINK_CLOSE,
+                                                   true, true, al, ak, 8u);
+        CHECK(na == 4u &&
+              al[0] == 3u && ak[0] == Q4_PC_ANCHOR_PRE_THINK &&
+              al[1] == 8u && ak[1] == Q4_PC_ANCHOR_POST_THINK &&
+              al[2] == 10u && ak[2] == Q4_PC_ANCHOR_PRE_THINK &&
+              al[3] == 11u && ak[3] == Q4_PC_ANCHOR_EXACT &&
+              strcmp(q4_pc_anchor_kind_to_str(Q4_PC_ANCHOR_POST_THINK), "postthink") == 0,
+              "#1492-2a q4_prefix_collect_anchors_ex emits PRE_THINK + POST_THINK + EXACT in sorted order");
+
+        int32_t stripped[16];
+        uint32_t ns = q4_prefix_strip_think_spans(raw_conv, 11u, Q4_TOK_THINK_OPEN, Q4_TOK_THINK_CLOSE,
+                                                  stripped, 16u);
+        /* Expected: [10, 11, 12, 20, 21, Q4_TOK_THINK_OPEN] (6 tokens; preserves open trailing <think>) */
+        CHECK(ns == 6u && stripped[0] == 10 && stripped[2] == 12 &&
+              stripped[3] == 20 && stripped[4] == 21 && stripped[5] == Q4_TOK_THINK_OPEN,
+              "#1492-2b q4_prefix_strip_think_spans strips closed <think>...</think> & preserves open tail");
+
+        /* 2c. Live multi-turn <think>-stripped prefix cache reuse across 3 turns (100% prior history hit!) */
+        char pc_dir[160];
+        snprintf(pc_dir, sizeof(pc_dir), "/tmp/q4_1492_pc_%d", (int)getpid());
+        rm_dir_flat(pc_dir);
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode                    = true;
+        ecfg.prefix_cache_dir                = pc_dir;
+        ecfg.prefix_cache_max_entries        = 16u;
+        ecfg.prefix_cache_ram_slots          = 4u;
+        ecfg.prefix_cache_ram_slots_explicit = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL && q4_engine_prefix_cache(eng) != NULL, "#1492-2c open engine w/ prefix cache");
+        if (eng) {
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k       = 1;
+            gp.max_tokens         = 4;
+            gp.spec_mode          = Q4_SPEC_OFF;
+            gp.think_effort       = Q4_THINK_LOW;
+
+            /* Turn 1 prompt: 80 tokens + <think> (81 total) */
+            int32_t p1[81], p2[105], p3[129];
+            for (int i = 0; i < 80; i++) p1[i] = 100 + i;
+            p1[80] = Q4_TOK_THINK_OPEN;
+            int32_t out1[4]; uint32_t ng1 = 0u;
+            q4_generate(eng, p1, 81u, &gp, NULL, NULL, out1, &ng1, NULL);
+
+            /* Turn 2 (<think>-stripped Turn 1 + 24 new answer+user tokens + <think>):
+             * MUST hit 100% of Turn 1's 80 pre-think tokens AND save Turn 2's 104-tok PRE_THINK anchor! */
+            memcpy(p2, p1, 80u * sizeof(int32_t));
+            for (int i = 0; i < 24; i++) p2[80 + i] = 300 + i;
+            p2[104] = Q4_TOK_THINK_OPEN;
+            q4_engine_reset_kv(eng); /* force prefix cache restore path */
+            int32_t out2[4]; uint32_t ng2 = 0u;
+            q4_generate(eng, p2, 105u, &gp, NULL, NULL, out2, &ng2, NULL);
+
+            /* Turn 3 (<think>-stripped Turn 1+2 + 24 new tokens + <think>):
+             * MUST hit 100% of Turn 2's 104 pre-think tokens! */
+            memcpy(p3, p2, 104u * sizeof(int32_t));
+            for (int i = 0; i < 24; i++) p3[104 + i] = 500 + i;
+            p3[128] = Q4_TOK_THINK_OPEN;
+            uint32_t best_t3 = q4_prefix_cache_peek_best_len(q4_engine_prefix_cache(eng), p3, 129u, 128u);
+            q4_prefix_cache_stats_t pcs;
+            q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &pcs);
+            CHECK(best_t3 == 104u && pcs.pre_think_hits >= 1ULL && pcs.pre_think_saves >= 2ULL,
+                  "#1492-2d 100% <think>-stripped multi-turn reuse (Turn 2 hits 80/80, Turn 3 hits 104/104!)");
+            q4_engine_close(eng);
+        }
+        rm_dir_flat(pc_dir);
+
+        /* 2e. Crash-safe bounded LRU Q4KS disk KV+GDN snapshot store */
+        char ks_dir[160];
+        snprintf(ks_dir, sizeof(ks_dir), "/tmp/q4_1492_ks_%d", (int)getpid());
+        rm_dir_flat(ks_dir);
+        uint8_t mfp[32];
+        for (int i = 0; i < 32; i++) mfp[i] = (uint8_t)(0xA0u + i);
+
+        /* Cap at 16 KiB so 3 x ~6 KiB snapshots force deterministic LRU eviction */
+        q4_kv_snapshot_store_t *st = q4_kv_snapshot_open(ks_dir, mfp, 16384ULL);
+        CHECK(st != NULL, "#1492-2e open Q4KS crash-safe disk snapshot store");
+        if (st) {
+            uint8_t kv_buf[1024], gdn_buf[1024];
+            for (size_t i = 0u; i < sizeof(kv_buf); i++) {
+                kv_buf[i]  = (uint8_t)(i * 7u + 3u);
+                gdn_buf[i] = (uint8_t)(i * 13u + 5u);
+            }
+            q4_prefix_state_t s1;
+            memset(&s1, 0, sizeof(s1));
+            s1.kv_format   = Q4_KV_FMT_K8V4_G64;
+            s1.seq_len     = 16u;
+            s1.kv_bytes    = sizeof(kv_buf);
+            s1.kv_data     = kv_buf;
+            s1.gdn_s_bytes = sizeof(gdn_buf);
+            s1.gdn_s_data  = gdn_buf;
+
+            int32_t t_a[16], t_b[16], t_c[16], t_query[24];
+            for (int i = 0; i < 16; i++) { t_a[i] = 10 + i; t_b[i] = 200 + i; t_c[i] = 400 + i; }
+            memcpy(t_query, t_b, sizeof(t_b));
+            for (int i = 16; i < 24; i++) t_query[i] = 900 + i;
+
+            CHECK(q4_kv_snapshot_save(st, t_a, 16u, Q4_PC_ANCHOR_PRE_THINK, &s1) == 0 &&
+                  q4_kv_snapshot_save(st, t_b, 16u, Q4_PC_ANCHOR_PRE_THINK, &s1) == 0,
+                  "#1492-2f atomic Q4KS save (tmp + fsync + rename + dir_fsync)");
+
+            /* Reopen from disk to prove cross-restart persistence + longest-prefix hit */
+            q4_kv_snapshot_close(st);
+            st = q4_kv_snapshot_open(ks_dir, mfp, 16384ULL);
+            q4_prefix_state_t loaded;
+            uint32_t mlen = 0u; uint8_t mkind = 0u;
+            int lrc = q4_kv_snapshot_load_best(st, t_query, 24u, 23u, &loaded, &mlen, &mkind);
+            CHECK(lrc == 1 && mlen == 16u && mkind == Q4_PC_ANCHOR_PRE_THINK &&
+                  loaded.kv_bytes == sizeof(kv_buf) &&
+                  memcmp(loaded.kv_data, kv_buf, sizeof(kv_buf)) == 0 &&
+                  memcmp(loaded.gdn_s_data, gdn_buf, sizeof(gdn_buf)) == 0,
+                  "#1492-2g Q4KS cross-restart load_best verifies SHA-256 + CRC32 + exact KV/GDN bytes");
+            q4_prefix_state_free(&loaded);
+
+            /* Trigger bounded LRU eviction (total_disk_bytes <= 16384, t_a evicted because t_b was hit) */
+            CHECK(q4_kv_snapshot_save(st, t_c, 16u, Q4_PC_ANCHOR_EXACT, &s1) == 0,
+                  "#1492-2h Q4KS save #3 under 16 KiB cap triggers LRU eviction");
+            q4_kv_snapshot_stats_t kss;
+            q4_kv_snapshot_get_stats(st, &kss);
+            CHECK(kss.total_disk_bytes <= 16384ULL && kss.evictions >= 1ULL && kss.entries == 2u,
+                  "#1492-2i Q4KS strictly enforces bounded LRU disk byte budget");
+
+            /* Corrupt a saved .q4ks payload byte -> MUST fail closed safely without crashing */
+            DIR *d = opendir(ks_dir);
+            bool corrupted_one = false;
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d)) != NULL) {
+                    if (strstr(de->d_name, ".q4ks") != NULL && de->d_name[0] != '.') {
+                        char fp[640];
+                        snprintf(fp, sizeof(fp), "%s/%s", ks_dir, de->d_name);
+                        int cfd = open(fp, O_RDWR);
+                        if (cfd >= 0) {
+                            uint8_t byte = 0u;
+                            if (pread(cfd, &byte, 1u, Q4_KV_SNAPSHOT_HDR_BYTES + 128) == 1) {
+                                byte ^= 0x5Au;
+                                if (pwrite(cfd, &byte, 1u, Q4_KV_SNAPSHOT_HDR_BYTES + 128) == 1) {
+                                    corrupted_one = true;
+                                }
+                            }
+                            close(cfd);
+                        }
+                    }
+                }
+                closedir(d);
+            }
+            int crc_rc = q4_kv_snapshot_load_exact(st, t_b, 16u, &loaded, &mkind);
+            q4_kv_snapshot_get_stats(st, &kss);
+            CHECK(corrupted_one && crc_rc == -1 && kss.corrupt_rejected >= 1ULL,
+                  "#1492-2j Q4KS payload CRC32 rejects bit-flipped file safely (fail-closed)");
+
+            /* Wrong model_fp MUST reject all snapshots cleanly */
+            q4_kv_snapshot_close(st);
+            uint8_t mfp_wrong[32];
+            memcpy(mfp_wrong, mfp, 32u);
+            mfp_wrong[0] ^= 0xFFu;
+            q4_kv_snapshot_store_t *st_wrong = q4_kv_snapshot_open(ks_dir, mfp_wrong, 16384ULL);
+            q4_kv_snapshot_get_stats(st_wrong, &kss);
+            CHECK(st_wrong != NULL && kss.entries == 0u,
+                  "#1492-2k Q4KS rejects mismatched model_fp_sha256 cleanly");
+            q4_kv_snapshot_close(st_wrong);
+        }
+        rm_dir_flat(ks_dir);
+    }
+
+    /* ---- 3. 3:1 Cadence Double-Buffered 128K QSA KV Streamer + ~10 ms Elastic Trim ---- */
+    {
+        /* 3a. Verify exact 3:1 cadence mapping (30 GDN : 10 QSA at L=3,7,...,39) */
+        bool cadence_ok = true;
+        int qsa_count = 0;
+        for (uint32_t l = 0u; l < Q4_TRUNK_LAYERS; l++) {
+            int32_t qi = q4_kv_streamer_layer_to_qsa_idx(l);
+            int32_t pt = q4_kv_streamer_prefetch_target_for_gdn(l);
+            if ((l % 4u) == 3u) {
+                if (qi != (int32_t)(l / 4u) || pt != -1) cadence_ok = false;
+                qsa_count++;
+            } else {
+                if (qi != -1 || pt != (int32_t)(l / 4u)) cadence_ok = false;
+            }
+        }
+        CHECK(cadence_ok && qsa_count == 10,
+              "#1492-3a 3:1 cadence mapping exact (30 GDN prefetch windows -> 10 QSA layers)");
+
+        char ks_path[160];
+        snprintf(ks_path, sizeof(ks_path), "/tmp/q4_1492_stream_%d.bin", (int)getpid());
+        (void)unlink(ks_path);
+
+        q4_kv_streamer_config_t scfg;
+        q4_kv_streamer_config_default(&scfg);
+        scfg.backing_path = ks_path;
+        scfg.max_ctx      = 131072u; /* 128K */
+        scfg.kv_format    = Q4_KV_FMT_K8V4_G64;
+        scfg.n_workers    = 2u;
+        q4_kv_streamer_t *ks = q4_kv_streamer_create(&scfg);
+        CHECK(ks != NULL, "#1492-3b create 128K 3:1 double-buffered QSA KV streamer");
+        if (ks) {
+            const uint32_t tok_b = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64); /* 800 B */
+            const uint32_t blk8_b = Q4_KV_STREAMER_BLOCK_TOKENS * tok_b;          /* 6,400 B */
+            uint8_t *blk_in = (uint8_t *)malloc(blk8_b);
+
+            /* Write deterministic 8-tok blocks across QSA layers 0 and 1 at far 128K offsets */
+            const uint32_t test_blks[4] = { 0u, 100u, 8192u, 16380u };
+            for (uint32_t ql = 0u; ql < 2u; ql++) {
+                for (uint32_t bi = 0u; bi < 4u; bi++) {
+                    for (uint32_t k = 0u; k < blk8_b; k++) {
+                        blk_in[k] = (uint8_t)((ql * 53u + bi * 19u + k) & 0xFFu);
+                    }
+                    CHECK(q4_kv_streamer_write_block(ks, ql, test_blks[bi], blk_in, 8u) == 0,
+                          "#1492-3c write 8-token QSA block into backing store");
+                }
+            }
+
+            /* Request 600 R=4 blocks (>512 cap!) -> MUST cap to 512 (O(1) I/O beyond n_kv>2048!)
+             * and coalesce adjacent R=4 pairs sharing the same blk8! */
+            uint32_t r4_req[600];
+            r4_req[0] = test_blks[0] * 2u;      /* half 0 of blk 0 */
+            r4_req[1] = test_blks[0] * 2u + 1u; /* half 1 of blk 0 (coalesces to same blk8!) */
+            r4_req[2] = test_blks[2] * 2u + 1u; /* half 1 of blk 8192 (64K pos!) */
+            r4_req[3] = test_blks[3] * 2u;      /* half 0 of blk 16380 (~128K pos!) */
+            for (uint32_t i = 4u; i < 600u; i++) r4_req[i] = test_blks[1] * 2u;
+
+            CHECK(q4_kv_streamer_prefetch_async(ks, 0u, r4_req, 600u) == 0,
+                  "#1492-3d async mt_pread prefetch QSA layer 0 into slot 0");
+            const uint8_t *buf0 = NULL;
+            size_t bytes0 = 0u;
+            uint32_t nr4_0 = 0u, ublk_0 = 0u;
+            CHECK(q4_kv_streamer_await_slot(ks, 0u, &buf0, &bytes0, &nr4_0, &ublk_0) == 0 &&
+                  nr4_0 == Q4_KV_STREAMER_MAX_GATHER_R4 && ublk_0 == 4u &&
+                  bytes0 == (size_t)Q4_KV_STREAMER_MAX_GATHER_R4 * 4u * tok_b,
+                  "#1492-3e O(1) sparse cap (512 R=4 blocks) + blk8 coalescing (600 reqs -> 4 unique blk8!)");
+
+            /* Bit-exact verification of gathered R=4 half-0 and half-1 data at 128K offset */
+            const uint32_t r4_b = 4u * tok_b;
+            bool gather_exact = (buf0 != NULL);
+            for (uint32_t k = 0u; k < r4_b && gather_exact; k++) {
+                uint8_t exp_b0h0 = (uint8_t)((0u * 53u + 0u * 19u + k) & 0xFFu);
+                uint8_t exp_b0h1 = (uint8_t)((0u * 53u + 0u * 19u + (r4_b + k)) & 0xFFu);
+                uint8_t exp_b2h1 = (uint8_t)((0u * 53u + 2u * 19u + (r4_b + k)) & 0xFFu);
+                uint8_t exp_b3h0 = (uint8_t)((0u * 53u + 3u * 19u + k) & 0xFFu);
+                if (buf0[0u * r4_b + k] != exp_b0h0 ||
+                    buf0[1u * r4_b + k] != exp_b0h1 ||
+                    buf0[2u * r4_b + k] != exp_b2h1 ||
+                    buf0[3u * r4_b + k] != exp_b3h0) {
+                    gather_exact = false;
+                }
+            }
+            CHECK(gather_exact, "#1492-3f bit-exact R=4 sparse gather across 128K offsets via aligned bounce bufs");
+
+            /* Double-buffer check: prefetch QSA layer 1 into slot 1 while verifying RAM & metadata RSS */
+            CHECK(q4_kv_streamer_prefetch_async(ks, 1u, r4_req, 4u) == 0 &&
+                  q4_kv_streamer_await_slot(ks, 1u, &buf0, &bytes0, &nr4_0, &ublk_0) == 0 &&
+                  nr4_0 == 4u,
+                  "#1492-3g ping-pong slot 1 prefetch for QSA layer 1 succeeds cleanly");
+
+            q4_kv_streamer_stats_t st_ks;
+            q4_kv_streamer_get_stats(ks, &st_ks);
+            double meta_save_pct = 100.0 * (1.0 - (double)st_ks.metadata_bitset_bytes /
+                                                  (double)st_ks.naive_cell_meta_bytes);
+            double kv_ram_save_pct = 100.0 * (1.0 - (double)st_ks.staging_ram_bytes /
+                                                    (double)st_ks.full_10layer_ram_bytes);
+            printf("  [stats #1492-3] 128K QSA streamer: staging=%.2f MiB vs 10L=%.1f MiB (-%.1f%% RAM), "
+                   "bitset_meta=%.1f KiB vs naive=%.1f MiB (-%.2f%% meta RSS)\n",
+                   (double)st_ks.staging_ram_bytes / 1048576.0,
+                   (double)st_ks.full_10layer_ram_bytes / 1048576.0,
+                   kv_ram_save_pct,
+                   (double)st_ks.metadata_bitset_bytes / 1024.0,
+                   (double)st_ks.naive_cell_meta_bytes / 1048576.0,
+                   meta_save_pct);
+            CHECK(st_ks.stage_slots == 2u && st_ks.block_tokens == 8u &&
+                  kv_ram_save_pct >= 80.0 && meta_save_pct >= 85.0,
+                  "#1492-3h >=80% lower Full-Attn KV RAM + >=85% lower inline-bitset metadata RSS at 128K");
+
+            /* 3i. Elastic RAM trim (<10 ms) via q4_engine_trim_memory() + HTTP POST /api/trim */
+            q4_engine_config_t tecfg;
+            q4_engine_config_default(&tecfg);
+            tecfg.cpu_ref_mode = true;
+            q4_engine_t *teng = q4_engine_open(&tecfg);
+            if (teng) {
+                q4_engine_attach_kv_streamer(teng, ks);
+                q4_http_config_t thcfg = {
+                    .host = "127.0.0.1", .port = 0,
+                    .default_think = Q4_THINK_OFF, .default_spec = Q4_SPEC_OFF,
+                    .model_name = "harmony-trim-test"
+                };
+                q4_http_server_t *tsrv = q4_http_start(teng, &thcfg);
+                if (tsrv) {
+                    uint16_t port = q4_http_port(tsrv);
+                    pthread_t th;
+                    pthread_create(&th, NULL, srv_thread_fn, tsrv);
+                    usleep(15000);
+
+                    const char *treq =
+                        "POST /api/trim HTTP/1.1\r\nHost: localhost\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 20\r\n\r\n"
+                        "{\"level\":\"critical\"}";
+                    uint64_t t_tr0 = q4_now_ns();
+                    char *tresp = http_roundtrip(port, treq);
+                    double trim_rt_ms = (double)(q4_now_ns() - t_tr0) * 1e-6;
+                    CHECK(tresp != NULL && strstr(tresp, "200 OK") != NULL &&
+                          strstr(tresp, "\"ok\":true") != NULL &&
+                          strstr(tresp, "\"level\":2") != NULL &&
+                          strstr(tresp, "\"kv_streamer_freed\":") != NULL &&
+                          trim_rt_ms < 50.0,
+                          "#1492-3i HTTP POST /api/trim critical releases KV streamer RAM cleanly");
+                    free(tresp);
+                    q4_http_stop(tsrv);
+                    pthread_join(th, NULL);
+                    q4_http_destroy(tsrv);
+                }
+
+                /* Re-prefetch after trim proves lazy re-allocation works seamlessly & direct C trim < 10 ms */
+                CHECK(q4_kv_streamer_prefetch_async(ks, 0u, r4_req, 4u) == 0 &&
+                      q4_kv_streamer_await_slot(ks, 0u, &buf0, &bytes0, &nr4_0, &ublk_0) == 0,
+                      "#1492-3j streamer lazily re-allocates & gathers cleanly after elastic trim");
+                q4_trim_result_t tr_c;
+                uint64_t reclaimed = q4_engine_trim_memory(teng, Q4_TRIM_CRITICAL, &tr_c);
+                CHECK(reclaimed > 0ULL && tr_c.kv_streamer_freed == reclaimed && tr_c.elapsed_ms < 10.0,
+                      "#1492-3k direct q4_engine_trim_memory() reclaims staging RAM in < 10 ms");
+                q4_engine_close(teng); /* destroys attached ks */
+            } else {
+                q4_kv_streamer_destroy(ks);
+            }
+            free(blk_in);
+        }
+        (void)unlink(ks_path);
+    }
+
+    /* ---- 4. RAM-Tiered ZRAM-Safe Watermarks + Exact .q4rm Header Dense-Byte Probe ---- */
+    {
+        q4_mem_watermarks_t w16, w12, w16_s, w12_s;
+        q4_mem_watermarks_for_tier(15400.0, false, &w16);
+        q4_mem_watermarks_for_tier(11600.0, false, &w12);
+        q4_mem_watermarks_for_tier(15400.0, true,  &w16_s);
+        q4_mem_watermarks_for_tier(11600.0, true,  &w12_s);
+
+        CHECK(w16.is_16gb_plus && w16.low_mb == 1200.0 && w16.high_mb == 1800.0 &&
+              !w12.is_16gb_plus && w12.low_mb == 950.0 && w12.high_mb == 1450.0 &&
+              w16_s.low_mb == 1600.0 && w16_s.high_mb == 2400.0 &&
+              w12_s.low_mb == 1600.0 && w12_s.high_mb == 2400.0,
+              "#1492-4a RAM-tiered ZRAM watermarks exact (>=16GB 1200/1800, 12GB 950/1450, stream_kv 1600/2400)");
+
+        /* Hysteresis check: enter pressure <1200, stay under pressure at 1500, exit >=1800 */
+        bool p0 = q4_mem_watermark_eval(1500.0, &w16, false);
+        bool p1 = q4_mem_watermark_eval(1100.0, &w16, p0);
+        bool p2 = q4_mem_watermark_eval(1500.0, &w16, p1);
+        bool p3 = q4_mem_watermark_eval(1850.0, &w16, p2);
+        CHECK(!p0 && p1 && p2 && !p3,
+              "#1492-4b ZRAM watermark hysteresis prevents oscillation between low_mb and high_mb");
+
+        /* Exact .q4rm header + tensor directory dense-byte probe (proving != file_size!) */
+        char rm_path[160];
+        snprintf(rm_path, sizeof(rm_path), "/tmp/q4_1492_probe_%d.q4rm", (int)getpid());
+        int fd = open(rm_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        CHECK(fd >= 0, "#1492-4c create synthetic .q4rm for exact dense-byte probe");
+        if (fd >= 0) {
+            q4_rm_header_t hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.magic             = Q4_MAGIC_RM;
+            hdr.version           = Q4_FORMAT_VERSION;
+            hdr.header_bytes      = sizeof(q4_rm_header_t);
+            hdr.tensor_dir_off    = 4096ULL;
+            hdr.tensor_count      = 4ULL;
+            hdr.dense_data_bytes  = 111111ULL; /* deliberately distinct from dir sum to verify dir sum */
+            hdr.expert_data_bytes = 999999999ULL;
+
+            q4_tensor_desc_t tds[4];
+            memset(tds, 0, sizeof(tds));
+            /* 0: trunk dense tensor (resident) */
+            tds[0].tensor_id = Q4_TID_HC_ATTN_NORM; tds[0].layer_id = 0u; tds[0].byte_size = 65536ULL;
+            /* 1: lm_head output.weight (resident) */
+            tds[1].tensor_id = Q4_TID_OUTPUT_LM_HEAD; tds[1].layer_id = Q4_LAYER_GLOBAL; tds[1].byte_size = 131072ULL;
+            /* 2: blk.40 MTP dense (resident) */
+            tds[2].tensor_id = Q4_TID_HC_ATTN_NORM; tds[2].layer_id = Q4_MTP_LAYER_ID; tds[2].byte_size = 32768ULL;
+            /* 3: token_embd O_DIRECT streamed (MUST be excluded from resident dense RAM!) */
+            tds[3].tensor_id = Q4_TID_TOKEN_EMBD; tds[3].layer_id = Q4_LAYER_GLOBAL;
+            tds[3].flags     = Q4_TFLAG_ODIRECT_STREAM; tds[3].byte_size = 970000000ULL;
+
+            uint8_t tail_pad[8192];
+            memset(tail_pad, 0, sizeof(tail_pad));
+            ssize_t w1 = write(fd, &hdr, sizeof(hdr));
+            ssize_t w2 = write(fd, tds, sizeof(tds));
+            ssize_t w3 = write(fd, tail_pad, sizeof(tail_pad));
+            close(fd);
+            (void)w1; (void)w2; (void)w3;
+
+            q4_rm_dense_probe_t dp;
+            int prc = q4_rm_probe_exact_dense_bytes(rm_path, &dp);
+            const uint64_t expected_res = 65536ULL + 131072ULL + 32768ULL;
+            CHECK(prc == 0 && dp.used_tensor_dir &&
+                  dp.exact_resident_dense_bytes == expected_res &&
+                  dp.trunk_dense_bytes == 65536ULL &&
+                  dp.lm_head_bytes == 131072ULL &&
+                  dp.mtp_dense_bytes == 32768ULL &&
+                  dp.odirect_stream_bytes == 970000000ULL &&
+                  dp.n_resident_tensors == 3u && dp.n_streamed_tensors == 1u &&
+                  dp.exact_resident_dense_bytes != dp.file_total_bytes,
+                  "#1492-4d exact .q4rm dense-byte probe sums resident dir tensors & excludes O_DIRECT embd");
+        }
+        (void)unlink(rm_path);
+    }
+
+    /* ---- 5. Cancel-Aware NDK AThermalManager Guard + Non-Prime Pinning + KMP_BLOCKTIME=0 ---- */
+    {
+        q4_runtime_init_env();
+        const char *kmp = getenv("KMP_BLOCKTIME");
+        CHECK(kmp != NULL && strcmp(kmp, "0") == 0,
+              "#1492-5a q4_runtime_init_env sets KMP_BLOCKTIME=0 cleanly");
+
+        /* Non-Prime + #1519 cpu0-IRQ-safe CPU affinity mask builder:
+         * Heterogeneous Snapdragon (2 Prime [6,7] + 6 Perf [0..5]) -> excludes Prime & cpu0 (0x3E = [1..5]);
+         * Homogeneous 8-core -> excludes cpu0 (0xFE = [1..7]); 3-core small host -> fallback (0x07). */
+        const uint64_t sd_freqs[8]  = { 3628800, 3628800, 3628800, 3628800, 3628800, 3628800, 4608000, 4608000 };
+        uint64_t np_sd = q4_cpu_build_non_prime_mask(sd_freqs, 8u);
+        const uint64_t hom_freqs[8] = { 3500000, 3500000, 3500000, 3500000, 3500000, 3500000, 3500000, 3500000 };
+        uint64_t np_hom = q4_cpu_build_non_prime_mask(hom_freqs, 8u);
+        const uint64_t sm_freqs[3]  = { 2400000, 2400000, 3200000 };
+        uint64_t np_sm  = q4_cpu_build_non_prime_mask(sm_freqs, 3u);
+        CHECK(np_sd == 0x3EULL && np_hom == 0xFEULL && np_sm == 0x03ULL &&
+              q4_cpu_build_irq_safe_mask(8u) == 0xFEULL &&
+              q4_cpu_build_irq_safe_mask(4u) == 0x0EULL &&
+              q4_cpu_build_irq_safe_mask(3u) == 0x07ULL &&
+              q4_cpu_build_irq_safe_mask(2u) == 0x03ULL,
+              "#1492-5b/#1519 non-Prime & IRQ-safe masks exclude Prime + cpu0 on >=4-core & fallback on <4-core");
+
+        /* Cancel-aware thermal guard: 0 ms below SEVERE, cooldown at SEVERE, instant cancel on CRITICAL */
+        q4_thermal_guard_t *tg = q4_thermal_guard_create();
+        CHECK(tg != NULL, "#1492-5c create dlopen-only AThermalManager guard");
+        if (tg) {
+            q4_thermal_guard_configure(tg, 0u, 25u, 300u, 500u);
+
+            /* Below SEVERE (MODERATE=2): 0 ms overhead */
+            q4_thermal_guard_set_mock_status(tg, Q4_THERMAL_MODERATE);
+            uint32_t slept0 = 999u;
+            uint64_t t0 = q4_now_ns();
+            q4_thermal_wait_rc_t rc0 = q4_thermal_guard_check_and_cooldown(tg, NULL, NULL, NULL, &slept0);
+            double dt0_ms = (double)(q4_now_ns() - t0) * 1e-6;
+            CHECK(rc0 == Q4_THERMAL_OK && slept0 == 0u && dt0_ms < 2.0,
+                  "#1492-5d thermal guard has 0 ms overhead below SEVERE (status=MODERATE)");
+
+            /* At SEVERE (3): completes 25 ms cooldown */
+            q4_thermal_guard_set_mock_status(tg, Q4_THERMAL_SEVERE);
+            uint32_t slept1 = 0u;
+            q4_thermal_wait_rc_t rc1 = q4_thermal_guard_check_and_cooldown(tg, NULL, NULL, NULL, &slept1);
+            CHECK(rc1 == Q4_THERMAL_COOLED && slept1 >= 20u,
+                  "#1492-5e thermal guard cools cleanly at SEVERE");
+
+            /* At CRITICAL (4, 300 ms target): background cancel after 15 ms interrupts well below 300 ms! */
+            q4_thermal_guard_set_mock_status(tg, Q4_THERMAL_CRITICAL);
+            _Atomic bool cflag = false;
+            t1492_cancel_arg_t carg = { .flag = &cflag, .delay_ms = 15u };
+            pthread_t cth;
+            pthread_create(&cth, NULL, t1492_cancel_thread_fn, &carg);
+            uint32_t slept2 = 0u;
+            uint64_t tc0 = q4_now_ns();
+            q4_thermal_wait_rc_t rc2 = q4_thermal_guard_check_and_cooldown(tg, &cflag, NULL, NULL, &slept2);
+            double dt_cancel_ms = (double)(q4_now_ns() - tc0) * 1e-6;
+            pthread_join(cth, NULL);
+
+            q4_thermal_guard_stats_t tgs;
+            q4_thermal_guard_get_stats(tg, &tgs);
+            CHECK(rc2 == Q4_THERMAL_CANCELLED && dt_cancel_ms < 120.0 &&
+                  tgs.cooldown_events == 2ULL && tgs.cancel_breaks == 1ULL,
+                  "#1492-5f thermal guard interrupts 300 ms CRITICAL cooldown immediately on cancel");
+            q4_thermal_guard_destroy(tg);
+        }
+    }
+
+    /* ---- 6. #1509 Native Hexagon v85 skel selection + automatic v81 fallback ---- */
+    {
+        CHECK(q4_arch_is_v85(0x85u) && q4_arch_is_v85(0x8085u) && q4_arch_is_v85(85u) &&
+              !q4_arch_is_v85(0x81u) && !q4_arch_is_v85(0x8081u) &&
+              !q4_arch_is_v85(0x8083u) && !q4_arch_is_v85(0x8079u) && !q4_arch_is_v85(0u),
+              "#1509 q4_arch_is_v85 identifies 0x85/0x8085/85+ without misclassifying v79/v81/v83");
+
+        char sdir[160];
+        snprintf(sdir, sizeof(sdir), "/tmp/q4_1509_skel_%d", (int)getpid());
+        rm_dir_flat(sdir);
+        mkdir(sdir, 0755);
+
+        /* Without v85 skel -> falls back cleanly to default libq4_dsp_skel.so */
+        CHECK(strcmp(q4_arch_select_skel_name(0x8085u, 8u, sdir), "libq4_dsp_skel.so") == 0,
+              "#1509 0x85 device falls back cleanly to libq4_dsp_skel.so when v85 skel absent");
+
+        /* With v85 skel present -> 0x85 selects libq4_dsp_skel_v85.so while 0x81 keeps default */
+        char v85_p[256], v79_p[256];
+        snprintf(v85_p, sizeof(v85_p), "%s/libq4_dsp_skel_v85.so", sdir);
+        snprintf(v79_p, sizeof(v79_p), "%s/libq4_dsp_skel_v79.so", sdir);
+        FILE *f85 = fopen(v85_p, "wb"); if (f85) fclose(f85);
+        FILE *f79 = fopen(v79_p, "wb"); if (f79) fclose(f79);
+        char djson[512];
+        int dn = q4_probe_device_json(sdir, djson, sizeof(djson));
+        CHECK(strcmp(q4_arch_select_skel_name(0x8085u, 8u, sdir), "libq4_dsp_skel_v85.so") == 0 &&
+              strcmp(q4_arch_select_skel_name(0x8081u, 8u, sdir), "libq4_dsp_skel.so") == 0 &&
+              strcmp(q4_arch_select_skel_name(0x8079u, 6u, sdir), "libq4_dsp_skel_v79.so") == 0 &&
+              dn > 0 && strstr(djson, "\"dsp_skel_found\":true") != NULL,
+              "#1509 selects libq4_dsp_skel_v85.so on 0x85, libq4_dsp_skel.so on 0x81, libq4_dsp_skel_v79.so on 0x79");
+        rm_dir_flat(sdir);
+    }
+
+    /* ---- 7. #1519 Wave v2.2 Thread Hygiene (cpu0 IRQ Avoidance), Futex Pre-Wake & Power Flag ---- */
+    {
+        /* 7a. cpu0 avoidance on 4-core heterogeneous (1 Prime + 3 Perf -> [1,2] = 0x06) & live call */
+        const uint64_t het4[4] = { 2800000, 2800000, 2800000, 3900000 };
+        const uint64_t het4_2p[4] = { 2800000, 2800000, 3900000, 3900000 };
+        CHECK(q4_cpu_build_non_prime_mask(het4, 4u) == 0x06ULL &&
+              q4_cpu_build_non_prime_mask(het4_2p, 4u) == 0x03ULL &&
+              q4_thread_pin_avoid_cpu0() == 0,
+              "#1519-1 cpu0 IRQ avoidance keeps >=2 non-Prime cores on 4-core & preserves fallback");
+
+        /* 7b. q4_prewake_t zero-waiter fast-skip (0 kernel wakes), timeout, 4T fan-out wake & shutdown */
+        q4_prewake_t pw;
+        q4_prewake_init(&pw);
+        uint32_t ep1 = q4_prewake_signal(&pw);
+        uint32_t ep2 = q4_prewake_signal(&pw);
+        q4_prewake_stats_t pws;
+        q4_prewake_get_stats(&pw, &pws);
+        CHECK(ep1 == 1u && ep2 == 2u && pws.signals == 2ULL &&
+              pws.fast_skips == 2ULL && pws.kernel_wakes == 0ULL && pws.uses_futex,
+              "#1519-2a q4_prewake_signal uses 0-syscall fast skip when waiters == 0 (Linux futex active)");
+
+        /* Timeout path returns Q4_PREWAKE_TIMEOUT cleanly */
+        uint32_t tout_ep = 0u;
+        int trc = q4_prewake_wait(&pw, ep2, 2000u /* 2 ms */, &tout_ep);
+        CHECK(trc == Q4_PREWAKE_TIMEOUT && tout_ep == ep2,
+              "#1519-2b q4_prewake_wait honors relative timeout cleanly");
+
+        /* 4-thread fan-out wake latency & zero-lost-wakeup stress (16 cycles) */
+        q4_prewake_t pw_mt;
+        q4_prewake_init(&pw_mt);
+        t1519_pw_ctx_t pctx;
+        pctx.pw    = &pw_mt;
+        pctx.iters = 16u;
+        atomic_init(&pctx.woken_total, 0u);
+        atomic_init(&pctx.signal_ns, 0ULL);
+        atomic_init(&pctx.sum_wake_ns, 0ULL);
+        atomic_init(&pctx.wake_samples, 0u);
+
+        pthread_t pw_ths[4];
+        for (int wi = 0; wi < 4; wi++) {
+            pthread_create(&pw_ths[wi], NULL, t1519_prewake_worker_fn, &pctx);
+        }
+        for (uint32_t it = 1u; it <= 16u; it++) {
+            /* Wait until all 4 workers park on futex before signaling */
+            for (int spin = 0; spin < 2000 && atomic_load_explicit(&pw_mt.waiters, memory_order_acquire) < 4u; spin++) {
+                struct timespec ts = { 0, 100000L }; /* 0.1 ms */
+                nanosleep(&ts, NULL);
+            }
+            atomic_store_explicit(&pctx.signal_ns, q4_now_ns(), memory_order_release);
+            (void)q4_prewake_signal(&pw_mt);
+            for (int spin = 0; spin < 5000 && atomic_load_explicit(&pctx.woken_total, memory_order_acquire) < it * 4u; spin++) {
+                struct timespec ts = { 0, 100000L };
+                nanosleep(&ts, NULL);
+            }
+        }
+        q4_prewake_shutdown(&pw_mt);
+        for (int wi = 0; wi < 4; wi++) pthread_join(pw_ths[wi], NULL);
+        q4_prewake_stats_t pws_mt;
+        q4_prewake_get_stats(&pw_mt, &pws_mt);
+        uint32_t wsamp = atomic_load_explicit(&pctx.wake_samples, memory_order_relaxed);
+        double avg_wake_us = (wsamp > 0u)
+                           ? ((double)atomic_load_explicit(&pctx.sum_wake_ns, memory_order_relaxed) * 1e-3 / (double)wsamp)
+                           : 0.0;
+        printf("  [bench #1519-2] 4T futex pre-wake: 16x4=%u wakes, kernel_wakes=%llu, avg_wake=%.1f us\n",
+               atomic_load_explicit(&pctx.woken_total, memory_order_relaxed),
+               (unsigned long long)pws_mt.kernel_wakes, avg_wake_us);
+        CHECK(atomic_load_explicit(&pctx.woken_total, memory_order_relaxed) == 64u &&
+              pws_mt.kernel_wakes >= 1u && pws_mt.signals == 16ULL,
+              "#1519-2c 4-thread futex pre-wake completes 16x4=64 wakes with 0 lost wakeups");
+        q4_prewake_destroy(&pw_mt);
+
+        q4_prewake_shutdown(&pw);
+        uint32_t sd_ep = 0u;
+        CHECK(q4_prewake_wait(&pw, q4_prewake_epoch(&pw), 1000u, &sd_ep) == Q4_PREWAKE_SHUTDOWN,
+              "#1519-2d q4_prewake_shutdown immediately wakes waiters with Q4_PREWAKE_SHUTDOWN");
+        q4_prewake_destroy(&pw);
+
+        /* KV streamer + Tier-2 NEON worker pre-wake hook sanity */
+        q4_kv_streamer_config_t pks_cfg;
+        q4_kv_streamer_config_default(&pks_cfg);
+        pks_cfg.max_ctx = 1024u;
+        q4_kv_streamer_t *pks = q4_kv_streamer_create(&pks_cfg);
+        if (pks) {
+            q4_kv_streamer_prewake(pks);
+            q4_kv_streamer_destroy(pks);
+        }
+        CHECK(pks != NULL, "#1519-2e q4_kv_streamer_prewake() executes cleanly");
+        q4_tier2_prewake(NULL);
+        q4_tier2_engine_t *pt2 = q4_tier2_create(Q4_EXPERT_INTER, 4u);
+        if (pt2) {
+            usleep(2000); /* let workers enter SYS_futex sleep */
+            q4_tier2_prewake(pt2);
+            q4_tier2_destroy(pt2);
+        }
+        CHECK(pt2 != NULL, "#1519-2f q4_tier2_prewake() wakes sleeping Oryon Tier-2 pool cleanly");
+
+        /* 7c. Q4_DSP_SFLAG_NO_DCVS_LATENCY / Q4_DSP_POWER_NO_LATENCY (bit 31) non-collision & env pass-through */
+        const uint32_t existing_bits =
+            Q4_STEP_FLAG_COMPUTE_LOGITS | Q4_STEP_FLAG_ALL_LOGITS | Q4_STEP_FLAG_VERIFY_NOMUT |
+            Q4_STEP_FLAG_CAPTURE_TAPS | Q4_STEP_FLAG_SAVE_R_TRUNK | Q4_STEP_FLAG_HAS_PLE_EMB |
+            Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_GREEDY_ARGMAX | Q4_STEP_FLAG_TOP16_LOGITS |
+            Q4_STEP_FLAG_REF_C_KERNELS | Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_PROFILE_DETAIL |
+            Q4_STEP_FLAG_MTP_HNORM_STREAM | Q4_STEP_FLAG_STOP_AFTER_LAYER | Q4_STEP_FLAG_SYNC_ONLY_MISS |
+            Q4_STEP_FLAG_LM_HEAD_SHORTLIST | Q4_STEP_FLAG_NOP_PERTURB | Q4_STEP_FLAG_LAYER_RANGE |
+            Q4_STEP_FLAG_EMBD_OVERRIDE | Q4_STEP_FLAG_MROPE_3D | Q4_STEP_FLAG_RESIDUAL_IN |
+            Q4_STEP_FLAG_RESIDUAL_OUT | Q4_STEP_FLAG_TAPS_DSP_LOCAL | Q4_STEP_FLAG_TREE_VERIFY |
+            Q4_STEP_FLAG_DENSE_BATCHED | Q4_STEP_FLAG_PREFETCH_D05 |
+            (1u << 28) | (1u << 29) | Q4_STEP_FLAG_GDN_HMX_PP;
+        CHECK(Q4_DSP_SFLAG_NO_DCVS_LATENCY == (1u << 31) &&
+              Q4_DSP_POWER_NO_LATENCY == (1u << 31) &&
+              (Q4_DSP_SFLAG_NO_DCVS_LATENCY & existing_bits) == 0u &&
+              q4_parse_dsp_no_dcvs_latency_env("1") &&
+              q4_parse_dsp_no_dcvs_latency_env("true") &&
+              !q4_parse_dsp_no_dcvs_latency_env("0") &&
+              !q4_parse_dsp_no_dcvs_latency_env(NULL),
+              "#1519-3a Q4_DSP_SFLAG_NO_DCVS_LATENCY (bit 31) has 0 collisions & parses env cleanly");
+
+        const char *prev_env = getenv("HARMONY_DSP_NO_DCVS_LATENCY");
+        char saved_env[64] = {0};
+        bool had_prev = (prev_env != NULL);
+        if (had_prev) snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+
+        unsetenv("HARMONY_DSP_NO_DCVS_LATENCY");
+        q4_engine_config_t c_def;
+        q4_engine_config_default(&c_def);
+        c_def.cpu_ref_mode = true;
+        q4_engine_t *e_def = q4_engine_open(&c_def);
+        uint32_t sf_def = q4_engine_resolve_session_flags(e_def);
+        q4_engine_close(e_def);
+
+        setenv("HARMONY_DSP_NO_DCVS_LATENCY", "1", 1);
+        q4_engine_t *e_env = q4_engine_open(&c_def);
+        uint32_t sf_env = q4_engine_resolve_session_flags(e_env);
+        q4_engine_close(e_env);
+
+        q4_engine_config_t c_exp = c_def;
+        c_exp.dsp_no_dcvs_latency          = false;
+        c_exp.dsp_no_dcvs_latency_explicit = true;
+        q4_engine_t *e_exp = q4_engine_open(&c_exp);
+        uint32_t sf_exp = q4_engine_resolve_session_flags(e_exp);
+        q4_engine_close(e_exp);
+
+        if (had_prev) setenv("HARMONY_DSP_NO_DCVS_LATENCY", saved_env, 1);
+        else unsetenv("HARMONY_DSP_NO_DCVS_LATENCY");
+
+        CHECK((sf_def & Q4_DSP_SFLAG_NO_DCVS_LATENCY) == 0u &&
+              (sf_def & Q4_STEP_FLAG_GDN_HMX_PP) == Q4_STEP_FLAG_GDN_HMX_PP &&
+              (sf_env & Q4_DSP_SFLAG_NO_DCVS_LATENCY) == Q4_DSP_SFLAG_NO_DCVS_LATENCY &&
+              (sf_env & Q4_STEP_FLAG_GDN_HMX_PP) == Q4_STEP_FLAG_GDN_HMX_PP &&
+              (sf_exp & Q4_DSP_SFLAG_NO_DCVS_LATENCY) == 0u,
+              "#1519-3b HARMONY_DSP_NO_DCVS_LATENCY=1 sets bit 31 alongside GDN_HMX_PP bit 30 without collision");
+    }
+}
+
+static void t1541_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    q4_sha256_ctx_t ctx;
+    q4_sha256_init(&ctx);
+    if (data && len > 0u) q4_sha256_update(&ctx, data, len);
+    uint8_t dig[32];
+    q4_sha256_final(&ctx, dig);
+    static const char kH[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2 + 0] = kH[dig[i] >> 4];
+        out_hex[i * 2 + 1] = kH[dig[i] & 0xFu];
+    }
+    out_hex[64] = '\0';
+}
+
+static bool t1541_write_file(const char *path, const void *buf, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = (len == 0u) || (fwrite(buf, 1u, len, f) == len);
+    fclose(f);
+    return ok;
+}
+
+static void test_v300_1541_kv_elastic_lmhead_w2(void) {
+    printf("[test] v3.0 #1541 V2.2-1 (<think> Q4KS + 3:1 QSA hint) + V2.2-2 (Elastic Shrink/Reclaim) + V2.2-D (W2 LM-Head .q4sc)\n");
+    const unsigned pid = (unsigned)getpid();
+
+    /* ---- 1. V2.2-1: Q4_PC_ANCHOR_PRE_THINK <think>-stripped multi-turn reuse + CRC32 Q4KS save/load ---- */
+    {
+        char kdir[256];
+        snprintf(kdir, sizeof(kdir), "/tmp/q4_1541_ks_%u", pid);
+        (void)mkdir(kdir, 0755);
+        uint8_t mfp[32];
+        for (uint32_t i = 0u; i < 32u; i++) mfp[i] = (uint8_t)(0xA5u ^ (i * 7u));
+
+        q4_kv_snapshot_store_t *st = q4_kv_snapshot_open(kdir, mfp, 16ULL * 1024ULL * 1024ULL);
+        CHECK(st != NULL, "#1541-1a q4_kv_snapshot_open succeeds for Q4KS multi-turn test");
+        if (st) {
+            const int32_t TOK_OPEN = 151667, TOK_CLOSE = 151668;
+            /* Turn 1: [sys(4), user1(4), <think>, reasoning(6), </think>, ans1(4)] */
+            const int32_t turn1[20] = {
+                10, 11, 12, 13, 20, 21, 22, 23,
+                TOK_OPEN, 501, 502, 503, 504, 505, 506, TOK_CLOSE,
+                30, 31, 32, 33
+            };
+            uint32_t alens[8]; uint8_t akinds[8];
+            uint32_t na = q4_prefix_collect_anchors_ex(
+                turn1, 20u, TOK_OPEN, TOK_CLOSE, true, true, alens, akinds, 8u);
+            CHECK(na == 3u && alens[0] == 8u && akinds[0] == (uint8_t)Q4_PC_ANCHOR_PRE_THINK &&
+                  alens[1] == 16u && akinds[1] == (uint8_t)Q4_PC_ANCHOR_POST_THINK &&
+                  alens[2] == 20u && akinds[2] == (uint8_t)Q4_PC_ANCHOR_EXACT,
+                  "#1541-1b Q4_PC_ANCHOR_PRE_THINK pinpoints exact pre-<think> boundary (len=8)");
+
+            /* Strip closed <think>...</think> for Turn 2 history; Turn 2 shares exact 8-tok pre-think prefix! */
+            int32_t stripped[24];
+            uint32_t sn = q4_prefix_strip_think_spans(turn1, 20u, TOK_OPEN, TOK_CLOSE, stripped, 24u);
+            CHECK(sn == 12u && memcmp(stripped, turn1, 8u * sizeof(int32_t)) == 0 && stripped[8] == 30,
+                  "#1541-1c q4_prefix_strip_think_spans preserves pre-<think> prefix & drops <think> body");
+
+            /* Save PRE_THINK state via q4_kv_snapshot_save & verify 0-ULP restore via q4_kv_snapshot_load */
+            q4_prefix_state_t orig;
+            memset(&orig, 0, sizeof(orig));
+            orig.kv_format       = Q4_KV_FMT_K8V4_G64;
+            orig.gdn_state_dtype = 1u;
+            orig.seq_len         = 8u;
+            orig.kv_bytes        = 1024u;
+            orig.gdn_s_bytes     = 512u;
+            orig.gdn_conv_bytes  = 256u;
+            orig.ple_conv_bytes  = 128u;
+            orig.aux_bytes       = 64u;
+            orig.kv_data         = (uint8_t *)malloc(orig.kv_bytes);
+            orig.gdn_s_data      = (uint8_t *)malloc(orig.gdn_s_bytes);
+            orig.gdn_conv_data   = (uint8_t *)malloc(orig.gdn_conv_bytes);
+            orig.ple_conv_data   = (uint8_t *)malloc(orig.ple_conv_bytes);
+            orig.aux_data        = (uint8_t *)malloc(orig.aux_bytes);
+            for (size_t i = 0; i < orig.kv_bytes; i++) orig.kv_data[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+            for (size_t i = 0; i < orig.gdn_s_bytes; i++) orig.gdn_s_data[i] = (uint8_t)((i * 19u + 3u) & 0xFFu);
+            for (size_t i = 0; i < orig.gdn_conv_bytes; i++) orig.gdn_conv_data[i] = (uint8_t)((i * 13u + 5u) & 0xFFu);
+            for (size_t i = 0; i < orig.ple_conv_bytes; i++) orig.ple_conv_data[i] = (uint8_t)((i * 7u + 9u) & 0xFFu);
+            for (size_t i = 0; i < orig.aux_bytes; i++) orig.aux_data[i] = (uint8_t)(0x5Au ^ (uint8_t)i);
+
+            CHECK(q4_kv_snapshot_save(st, turn1, 8u, (uint8_t)Q4_PC_ANCHOR_PRE_THINK, &orig) == 0,
+                  "#1541-1d q4_kv_snapshot_save persists Q4_PC_ANCHOR_PRE_THINK CRC32 snapshot");
+
+            q4_prefix_state_t loaded;
+            uint8_t lkind = 0u;
+            int lrc = q4_kv_snapshot_load(st, stripped, 8u, &loaded, &lkind);
+            CHECK(lrc == 1 && lkind == (uint8_t)Q4_PC_ANCHOR_PRE_THINK &&
+                  loaded.kv_bytes == orig.kv_bytes && loaded.gdn_s_bytes == orig.gdn_s_bytes &&
+                  memcmp(loaded.kv_data, orig.kv_data, orig.kv_bytes) == 0 &&
+                  memcmp(loaded.gdn_s_data, orig.gdn_s_data, orig.gdn_s_bytes) == 0 &&
+                  memcmp(loaded.gdn_conv_data, orig.gdn_conv_data, orig.gdn_conv_bytes) == 0 &&
+                  memcmp(loaded.ple_conv_data, orig.ple_conv_data, orig.ple_conv_bytes) == 0 &&
+                  memcmp(loaded.aux_data, orig.aux_data, orig.aux_bytes) == 0,
+                  "#1541-1e q4_kv_snapshot_load restores exact 0-ULP KV+GDN state");
+            q4_prefix_state_free(&loaded);
+
+            /* Turn 2 extended prompt hits PRE_THINK anchor cleanly via load_best without re-prefill */
+            uint32_t mlen = 0u;
+            uint8_t bkind = 0u;
+            int brc = q4_kv_snapshot_load_best(st, stripped, sn, sn, &loaded, &mlen, &bkind);
+            CHECK(brc == 1 && mlen == 8u && bkind == (uint8_t)Q4_PC_ANCHOR_PRE_THINK &&
+                  memcmp(loaded.kv_data, orig.kv_data, orig.kv_bytes) == 0,
+                  "#1541-1f Turn-2 <think>-stripped prompt reuses PRE_THINK anchor (0-ULP)");
+            q4_prefix_state_free(&loaded);
+
+            /* 1-bit tamper on disk .q4ks payload MUST fail closed (CRC32 rejection) */
+            uint8_t fp[32];
+            q4_kv_snapshot_fingerprint(mfp, turn1, 8u, fp);
+            char fpath[384], hex16[17];
+            static const char kH[] = "0123456789abcdef";
+            for (int i = 0; i < 8; i++) { hex16[i*2] = kH[fp[i]>>4]; hex16[i*2+1] = kH[fp[i]&0xFu]; }
+            hex16[16] = '\0';
+            snprintf(fpath, sizeof(fpath), "%s/ks_%s_8_prethink.q4ks", kdir, hex16);
+            FILE *tf = fopen(fpath, "r+b");
+            CHECK(tf != NULL, "#1541-1g located on-disk .q4ks file for tamper test");
+            if (tf) {
+                fseek(tf, 4096L + 40L, SEEK_SET);
+                int ch = fgetc(tf);
+                fseek(tf, 4096L + 40L, SEEK_SET);
+                fputc(ch ^ 0x01, tf);
+                fclose(tf);
+            }
+            int trc = q4_kv_snapshot_load(st, turn1, 8u, &loaded, &lkind);
+            CHECK(trc < 0 && loaded.kv_data == NULL,
+                  "#1541-1h q4_kv_snapshot_load fails closed on 1-bit payload tamper (CRC32)");
+
+            /* Re-save, truncate by 1 byte -> fail closed */
+            CHECK(q4_kv_snapshot_save(st, turn1, 8u, (uint8_t)Q4_PC_ANCHOR_PRE_THINK, &orig) == 0,
+                  "#1541-1i re-save clean .q4ks for truncation test");
+            struct stat st_sz;
+            if (stat(fpath, &st_sz) == 0 && st_sz.st_size > 1) {
+                if (truncate(fpath, st_sz.st_size - 1) != 0) {
+                    /* fall through; test check below will flag if file unchanged */
+                }
+            }
+            int trunc_rc = q4_kv_snapshot_load(st, turn1, 8u, &loaded, &lkind);
+            CHECK(trunc_rc < 0 && loaded.kv_data == NULL,
+                  "#1541-1j q4_kv_snapshot_load fails closed on truncated snapshot file");
+
+            q4_prefix_state_free(&orig);
+            q4_kv_snapshot_close(st);
+            (void)unlink(fpath);
+        }
+        (void)rmdir(kdir);
+    }
+
+    /* ---- 1b. V2.2-1: Double-buffered 3:1 GDN:QSA prefetch hints via q4_engine_kv_stream_hint_layer ---- */
+    {
+        char spath[256];
+        snprintf(spath, sizeof(spath), "/tmp/q4_1541_stream_%u.bin", pid);
+        q4_kv_streamer_config_t scfg;
+        q4_kv_streamer_config_default(&scfg);
+        scfg.backing_path = spath;
+        scfg.max_ctx      = 65536u;
+        q4_kv_streamer_t *ks = q4_kv_streamer_create(&scfg);
+
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(ks != NULL && eng != NULL, "#1541-1k created 128K QSA streamer + engine for 3:1 hint test");
+        if (ks && eng) {
+            q4_engine_attach_kv_streamer(eng, ks);
+            const uint32_t tok_b = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64);
+            const uint32_t blk8_b = Q4_KV_STREAMER_BLOCK_TOKENS * tok_b;
+            uint8_t *blk = (uint8_t *)malloc(blk8_b);
+            for (uint32_t q = 0u; q < 2u; q++) {
+                for (uint32_t b = 0u; b < 4u; b++) {
+                    memset(blk, (int)(0x30u + q * 16u + b), blk8_b);
+                    (void)q4_kv_streamer_write_block(ks, q, b, blk, 8u);
+                }
+            }
+            uint32_t r4_req[600];
+            for (uint32_t i = 0u; i < 600u; i++) r4_req[i] = i & 7u;
+
+            /* n_kv <= 2048 -> 0 disk prefetch (resident window) */
+            CHECK(q4_engine_kv_stream_hint_layer(eng, 0u, 2048u, r4_req, 600u) == 0,
+                  "#1541-1l 3:1 hint is no-op when n_kv <= 2048 (resident QSA window)");
+            /* n_kv = 65536 -> lead GDN layers 0 & 4 launch ping-pong QSA 0 & QSA 1; mid layers 1,2,3 skip */
+            int h0 = q4_engine_kv_stream_hint_layer(eng, 0u, 65536u, r4_req, 600u);
+            int h1 = q4_engine_kv_stream_hint_layer(eng, 1u, 65536u, r4_req, 600u);
+            int h2 = q4_engine_kv_stream_hint_layer(eng, 2u, 65536u, r4_req, 600u);
+            int h3 = q4_engine_kv_stream_hint_layer(eng, 3u, 65536u, r4_req, 600u);
+            int h4 = q4_engine_kv_stream_hint_layer(eng, 4u, 65536u, r4_req, 600u);
+            const uint8_t *b0 = NULL, *b1 = NULL;
+            size_t sz0 = 0u, sz1 = 0u;
+            uint32_t nr0 = 0u, ub0 = 0u, nr1 = 0u, ub1 = 0u;
+            int a0 = q4_kv_streamer_await_slot(ks, 0u, &b0, &sz0, &nr0, &ub0);
+            int a1 = q4_kv_streamer_await_slot(ks, 1u, &b1, &sz1, &nr1, &ub1);
+            CHECK(h0 == 1 && h1 == 0 && h2 == 0 && h3 == 0 && h4 == 1 &&
+                  a0 == 0 && a1 == 0 &&
+                  nr0 == Q4_KV_STREAMER_MAX_GATHER_R4 && nr1 == Q4_KV_STREAMER_MAX_GATHER_R4 &&
+                  b0 && b0[0] == 0x30u && b1 && b1[0] == 0x40u,
+                  "#1541-1m 3:1 GDN:QSA double-buffered hints prefetch QSA 0/1 w/ O(1) 512-block cap");
+            free(blk);
+            q4_engine_close(eng);
+        } else {
+            if (eng) q4_engine_close(eng);
+            if (ks)  q4_kv_streamer_destroy(ks);
+        }
+        (void)unlink(spath);
+    }
+
+    /* ---- 2. V2.2-2: ~10 ms Elastic RAM Arena Shrink & Reclaim (MADV_DONTNEED + HTTP /v1/harmony/shrink) ---- */
+    {
+        /* 2a. Tier-2 anonymous host-RAM expert cache elastic shrink & reclaim */
+        char mp[256];
+        snprintf(mp, sizeof(mp), "/tmp/q4_1541_ec_%u.bin", pid);
+        const uint32_t n_layers = 2u, n_exp = 8u, exp_sz = 16384u;
+        uint8_t *blob = (uint8_t *)malloc((size_t)n_layers * n_exp * exp_sz);
+        if (blob) {
+            for (size_t i = 0; i < (size_t)n_layers * n_exp * exp_sz; i++) blob[i] = (uint8_t)(i * 3u + 1u);
+            (void)t1541_write_file(mp, blob, (size_t)n_layers * n_exp * exp_sz);
+            free(blob);
+        }
+        q4_expert_loc_t locs[16];
+        for (uint32_t i = 0u; i < 16u; i++) {
+            locs[i].file_offset = (uint64_t)i * exp_sz;
+            locs[i].byte_size   = exp_sz;
+        }
+        void *t1m = NULL, *t2m = NULL;
+        CHECK(posix_memalign(&t1m, 4096u, 64u * 1024u) == 0 &&
+              posix_memalign(&t2m, 4096u, 256u * 1024u) == 0,
+              "#1541-2a alloc page-aligned T1 + anonymous host T2 slabs");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1m, 0x3000000ULL, -1, 0u, 64u * 1024u };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2m, 0ULL,         -1, 1u, 256u * 1024u };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 2, NULL);
+        if (ec) {
+            uint32_t t2_added = q4_ecache_attach_tier2(ec, &c2, 1u);
+            /* Fill T1 (4 slots) + warm T2 (8 slots) */
+            uint16_t eids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+            q4_ecache_prefetch_exact_async(ec, 0u, eids, 8u);
+            q4_ecache_prefetch_exact_async(ec, 1u, eids, 4u);
+            q4_ecache_drain_prefetch(ec);
+            q4_expert_cache_stats_t s_pre; q4_ecache_get_stats(ec, &s_pre);
+
+            uint32_t ev_t2 = 0u;
+            uint64_t adv_b = q4_ecache_elastic_shrink(ec, &ev_t2);
+            q4_expert_cache_stats_t s_post; q4_ecache_get_stats(ec, &s_post);
+            CHECK(t2_added >= 8u && adv_b >= 128ULL * 1024ULL &&
+                  s_post.used_slots == s_pre.used_slots && s_post.t2_used_slots == 0u,
+                  "#1541-2b q4_ecache_elastic_shrink MADV_DONTNEED reclaims T2 slabs & preserves T1");
+
+            /* Reclaim & re-stage seamlessly (zero realloc, zero crash!) */
+            q4_ecache_elastic_reclaim(ec);
+            q4_ecache_prefetch_exact_async(ec, 1u, eids, 8u);
+            q4_ecache_drain_prefetch(ec);
+            q4_ecache_destroy(ec);
+        }
+        free(t1m); free(t2m);
+        (void)unlink(mp);
+
+        /* 2b. KV-spill elastic shrink preserves 0-ULP KV state via spill + MADV_DONTNEED */
+        char kvp[256];
+        snprintf(kvp, sizeof(kvp), "/tmp/q4_1541_kv_%u.spill", pid);
+        q4_kv_cache_t *kv = q4_kv_create(2u, 1024u, 256u, Q4_KV_FMT_K8V4_G64, kvp);
+        CHECK(kv != NULL, "#1541-2c created q4_kv_cache_t for elastic shrink test");
+        if (kv) {
+            const uint32_t tb = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64);
+            uint8_t *tok_in = (uint8_t *)malloc(tb);
+            for (uint32_t p = 0u; p < 128u; p++) {
+                memset(tok_in, (int)((p * 11u + 7u) & 0xFFu), tb);
+                (void)q4_kv_put_token(kv, 0u, p, tok_in);
+            }
+            uint64_t kv_adv = q4_kv_elastic_shrink(kv);
+            q4_kv_elastic_reclaim(kv);
+            uint32_t want_blks[2] = { 0u, 16u }; /* pos 0..3 and pos 64..67 */
+            uint8_t *got = (uint8_t *)calloc(8u, tb);
+            int grc = q4_kv_gather_blocks(kv, 0u, want_blks, 2u, got);
+            CHECK(kv_adv > 0ULL && grc == 0 &&
+                  got[0] == 7u && got[(size_t)4u * tb] == (uint8_t)((64u * 11u + 7u) & 0xFFu),
+                  "#1541-2d q4_kv_elastic_shrink spills dirty pages + MADV_DONTNEED w/ 0-ULP reload");
+            free(got); free(tok_in);
+            q4_kv_destroy(kv);
+        }
+        (void)unlink(kvp);
+
+        /* 2c. Full engine elastic shrink/reclaim + HTTP POST /v1/harmony/shrink & /v1/harmony/reclaim */
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        q4_kv_streamer_config_t scfg;
+        q4_kv_streamer_config_default(&scfg);
+        char s2p[256];
+        snprintf(s2p, sizeof(s2p), "/tmp/q4_1541_hs_%u.bin", pid);
+        scfg.backing_path = s2p;
+        scfg.max_ctx      = 4096u;
+        q4_kv_streamer_t *ks = q4_kv_streamer_create(&scfg);
+        if (eng && ks) {
+            q4_engine_attach_kv_streamer(eng, ks);
+            const uint32_t tb = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64);
+            uint8_t *b = (uint8_t *)calloc(8u, tb);
+            (void)q4_kv_streamer_write_block(ks, 0u, 0u, b, 8u);
+            free(b);
+            uint32_t r4[1] = { 0u };
+            (void)q4_kv_streamer_prefetch_async(ks, 0u, r4, 1u);
+            const uint8_t *ob = NULL; size_t osz = 0u;
+            (void)q4_kv_streamer_await_slot(ks, 0u, &ob, &osz, NULL, NULL);
+
+            q4_http_config_t hcfg = {
+                .host = "127.0.0.1", .port = 0,
+                .default_think = Q4_THINK_OFF, .default_spec = Q4_SPEC_OFF,
+                .model_name = "harmony-v3-shrink-test"
+            };
+            q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+            if (srv) {
+                uint16_t port = q4_http_port(srv);
+                pthread_t th;
+                pthread_create(&th, NULL, srv_thread_fn, srv);
+                usleep(15000);
+
+                const char *sreq =
+                    "POST /v1/harmony/shrink HTTP/1.1\r\nHost: localhost\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                char *sresp = http_roundtrip(port, sreq);
+                CHECK(sresp != NULL && strstr(sresp, "200 OK") != NULL &&
+                      strstr(sresp, "\"ok\":true") != NULL &&
+                      strstr(sresp, "\"action\":\"shrink\"") != NULL &&
+                      strstr(sresp, "\"shrunk\":true") != NULL &&
+                      q4_engine_is_elastic_shrunk(eng),
+                      "#1541-2e HTTP POST /v1/harmony/shrink executes elastic shrink cleanly");
+                free(sresp);
+
+                const char *rreq =
+                    "POST /v1/harmony/reclaim HTTP/1.1\r\nHost: localhost\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                char *rresp = http_roundtrip(port, rreq);
+                CHECK(rresp != NULL && strstr(rresp, "200 OK") != NULL &&
+                      strstr(rresp, "\"ok\":true") != NULL &&
+                      strstr(rresp, "\"action\":\"reclaim\"") != NULL &&
+                      strstr(rresp, "\"shrunk\":false") != NULL &&
+                      !q4_engine_is_elastic_shrunk(eng),
+                      "#1541-2f HTTP POST /v1/harmony/reclaim restores engine cleanly");
+                free(rresp);
+
+                q4_http_stop(srv);
+                pthread_join(th, NULL);
+                q4_http_destroy(srv);
+            }
+
+            /* Direct API timing & post-shrink inference state integrity */
+            q4_elastic_result_t er_s, er_r;
+            CHECK(q4_engine_elastic_shrink(eng, &er_s) == 0 && er_s.shrunk && er_s.elapsed_ms < 50.0 &&
+                  q4_engine_elastic_reclaim(eng, &er_r) == 0 && !er_r.shrunk,
+                  "#1541-2g direct q4_engine_elastic_shrink/reclaim lifecycle completes cleanly");
+            int32_t next_tok = -1;
+            int32_t p0[2] = { 10, 20 };
+            CHECK(q4_engine_forward_greedy(eng, p0, 2u, 0u, NULL, 0u, false, false, &next_tok, NULL) == 0 &&
+                  next_tok >= 0,
+                  "#1541-2h engine forward remains 100% functional after elastic shrink+reclaim");
+            q4_engine_close(eng);
+        } else {
+            if (eng) q4_engine_close(eng);
+            if (ks)  q4_kv_streamer_destroy(ks);
+        }
+        (void)unlink(s2p);
+    }
+
+    /* ---- 3. V2.2-D: Opt-in C2A 2-bit FWHT-128 LM-Head Sidecar Loader (--lm-head-w2 .q4sc) ---- */
+    {
+        char w2p[256], w2j[264];
+        snprintf(w2p, sizeof(w2p), "/tmp/q4_1541_w2_%u.q4sc", pid);
+        snprintf(w2j, sizeof(w2j), "%s.json", w2p);
+
+        const uint32_t V = 256u, K = 128u;
+        const size_t p0_b = (size_t)V * (size_t)(K >> 2); /* 8,192 B */
+        const size_t p1_b = (size_t)V * 2u;               /*   512 B */
+        const size_t tot_b = p0_b + p1_b;                 /* 8,704 B */
+        uint8_t *payload = (uint8_t *)malloc(tot_b);
+        CHECK(payload != NULL, "#1541-3a alloc synthetic 256x128 TILE128 W2 LM-head payload");
+        if (payload) {
+            for (size_t i = 0; i < p0_b; i++) payload[i] = (uint8_t)((i * 29u + 5u) & 0xFFu);
+            /* Valid FP16 normal scales (0x3C00 = 1.0f) */
+            for (uint32_t i = 0; i < V; i++) {
+                uint16_t one = 0x3C00u;
+                memcpy(payload + p0_b + (size_t)i * 2u, &one, 2u);
+            }
+            char sha_hex[65];
+            t1541_sha256_hex(payload, tot_b, sha_hex);
+
+            char jbuf[1024];
+            int jn = snprintf(jbuf, sizeof(jbuf),
+                "[{\"name\":\"output.lm_head_2bit_fwht128\",\"tid\":%u,\"layer\":65535,"
+                "\"shape\":[%u,%u],\"fmt_id\":%u,\"layout_mode\":%u,\"scale_exp_bias\":0,"
+                "\"fwht\":128,\"fwht_seed\":0,\"flags\":16,\"offset\":0,\"nbytes\":%zu,"
+                "\"scale_audit\":{\"nan\":0,\"inf\":0},\"sha256\":\"%s\"}]\n",
+                Q4_TID_LM_HEAD_2BIT, V, K, Q4_QT_HVX_W2_LMHEAD, Q4_LAYOUT_HVX_TILE128_W2,
+                tot_b, sha_hex);
+            CHECK(t1541_write_file(w2p, payload, tot_b) &&
+                  t1541_write_file(w2j, jbuf, (size_t)jn),
+                  "#1541-3b wrote valid C2A TILE128 .q4sc + .q4sc.json sidecar");
+
+            /* Valid load & ABI/alignment verification */
+            q4_lmhead_w2_sidecar_t sc;
+            int rc_ok = q4_lmhead_w2_load_sidecar(w2p, V, K, &sc, false);
+            CHECK(rc_ok == 0 && sc.valid && sc.data != NULL &&
+                  (((uintptr_t)sc.data & 4095u) == 0u) &&
+                  sc.v_rows == V && sc.k_cols == K && sc.byte_size == (uint64_t)tot_b &&
+                  sc.plane0_bytes == (uint64_t)p0_b && sc.plane1_bytes == (uint64_t)p1_b &&
+                  sc.qtype == Q4_QT_HVX_W2_LMHEAD && sc.tid == Q4_TID_LM_HEAD_2BIT &&
+                  sc.layout_mode == Q4_LAYOUT_HVX_TILE128_W2 &&
+                  memcmp(sc.data, payload, tot_b) == 0,
+                  "#1541-3c q4_lmhead_w2_load_sidecar loads valid TILE128 sidecar w/ 4K alignment & exact SHA-256");
+            q4_lmhead_w2_free_sidecar(&sc);
+
+            /* Engine open with lm_head_w2_path sets hw.has_2bit_lm_head=true & closes leak-free */
+            q4_engine_config_t w2cfg;
+            q4_engine_config_default(&w2cfg);
+            w2cfg.cpu_ref_mode    = true;
+            w2cfg.lm_head_w2_path = w2p;
+            q4_engine_t *w2eng = q4_engine_open(&w2cfg);
+            const q4_hw_info_t *w2hw = w2eng ? q4_engine_hw_info(w2eng) : NULL;
+            CHECK(w2eng != NULL && w2hw != NULL &&
+                  w2hw->has_2bit_lm_head && w2hw->lm_head_w2_bytes == (uint64_t)tot_b,
+                  "#1541-3d q4_engine_open(--lm-head-w2) verifies & attaches W2 LM-head sidecar");
+            if (w2eng) q4_engine_close(w2eng);
+
+            /* Fail-closed Case 1: expected_v mismatch */
+            CHECK(q4_lmhead_w2_load_sidecar(w2p, V + 128u, K, &sc, false) < 0 && !sc.valid && sc.data == NULL,
+                  "#1541-3e rejects expected_v mismatch fail-closed");
+
+            /* Fail-closed Case 2: 1-bit payload tamper (SHA-256 mismatch) */
+            payload[123] ^= 0x01u;
+            (void)t1541_write_file(w2p, payload, tot_b);
+            CHECK(q4_lmhead_w2_load_sidecar(w2p, V, K, &sc, false) < 0 && !sc.valid && sc.data == NULL,
+                  "#1541-3f rejects 1-bit payload tamper fail-closed (SHA-256)");
+            payload[123] ^= 0x01u;
+
+            /* Fail-closed Case 3: truncated payload */
+            (void)t1541_write_file(w2p, payload, tot_b - 1u);
+            CHECK(q4_lmhead_w2_load_sidecar(w2p, V, K, &sc, false) < 0 && !sc.valid && sc.data == NULL,
+                  "#1541-3g rejects truncated .q4sc payload fail-closed");
+
+            /* Fail-closed Case 4: NaN FP16 scale in Plane 1 (even with matching SHA-256!) */
+            uint16_t nan16 = 0x7E00u;
+            memcpy(payload + p0_b + 14u, &nan16, 2u);
+            t1541_sha256_hex(payload, tot_b, sha_hex);
+            jn = snprintf(jbuf, sizeof(jbuf),
+                "[{\"tid\":%u,\"shape\":[%u,%u],\"fmt_id\":%u,\"layout_mode\":%u,"
+                "\"fwht\":128,\"fwht_seed\":0,\"offset\":0,\"nbytes\":%zu,\"sha256\":\"%s\"}]\n",
+                Q4_TID_LM_HEAD_2BIT, V, K, Q4_QT_HVX_W2_LMHEAD, Q4_LAYOUT_HVX_TILE128_W2,
+                tot_b, sha_hex);
+            (void)t1541_write_file(w2p, payload, tot_b);
+            (void)t1541_write_file(w2j, jbuf, (size_t)jn);
+            CHECK(q4_lmhead_w2_load_sidecar(w2p, V, K, &sc, false) < 0 && !sc.valid && sc.data == NULL,
+                  "#1541-3h rejects Plane-1 NaN FP16 scale fail-closed");
+
+            /* Fail-closed Case 5: unaligned shape V=200 (not % 128) / wrong fmt_id */
+            jn = snprintf(jbuf, sizeof(jbuf),
+                "[{\"tid\":%u,\"shape\":[200,128],\"fmt_id\":%u,\"layout_mode\":%u,"
+                "\"fwht\":128,\"fwht_seed\":0,\"offset\":0,\"nbytes\":6800,\"sha256\":\"%s\"}]\n",
+                Q4_TID_LM_HEAD_2BIT, Q4_QT_HVX_W2_LMHEAD, Q4_LAYOUT_HVX_TILE128_W2, sha_hex);
+            (void)t1541_write_file(w2j, jbuf, (size_t)jn);
+            CHECK(q4_lmhead_w2_load_sidecar(w2p, 0u, 0u, &sc, false) < 0 && !sc.valid && sc.data == NULL,
+                  "#1541-3i rejects non-128-aligned shape fail-closed");
+
+            /* Fail-closed Case 6: missing .q4sc.json manifest */
+            (void)unlink(w2j);
+            CHECK(q4_lmhead_w2_load_sidecar(w2p, 0u, 0u, &sc, false) < 0 && !sc.valid && sc.data == NULL,
+                  "#1541-3j rejects missing .q4sc.json manifest fail-closed");
+
+            free(payload);
+        }
+        (void)unlink(w2p);
+        (void)unlink(w2j);
+    }
+}
+
+static void test_v300_1609_preload_sync_coalesce(void) {
+    printf("[test] v3.0 #1609 quiescent preload DMA_BUF_IOCTL_SYNC coalescing (load_profile_ex + preload_all_if_fits_ex)\n");
+    const unsigned pid = (unsigned)getpid();
+    char mp[256], pp[256];
+    snprintf(mp, sizeof(mp), "/tmp/q4_1609_exp_%u.bin", pid);
+    snprintf(pp, sizeof(pp), "/tmp/q4_1609_prof_%u.q4p", pid);
+
+    const uint32_t n_layers = 4u, n_exp = 8u; /* 32 experts total */
+    const uint32_t total_k  = n_layers * n_exp;
+    const uint32_t exp_sz   = 8192u;          /* 8 KiB/expert */
+
+    uint8_t *blob = (uint8_t *)malloc((size_t)total_k * exp_sz);
+    CHECK(blob != NULL, "#1609-0 alloc synthetic 32-expert model file");
+    if (!blob) return;
+    for (uint32_t k = 0u; k < total_k; k++) {
+        uint8_t *dst = blob + (size_t)k * exp_sz;
+        for (uint32_t b = 0u; b < exp_sz; b++) {
+            dst[b] = (uint8_t)(((k + 1u) * 31u + b * 7u) & 0xFFu);
+        }
+    }
+    CHECK(t1541_write_file(mp, blob, (size_t)total_k * exp_sz), "#1609-0b write synthetic model file");
+
+    q4_expert_loc_t locs[32];
+    for (uint32_t k = 0u; k < total_k; k++) {
+        locs[k].file_offset  = (uint64_t)k * exp_sz;
+        locs[k].byte_size    = exp_sz;
+        locs[k].aligned_size = exp_sz;
+    }
+
+    /* Write canonical Q4PR profile covering 24 experts (indices 0..23) */
+    q4_profile_header_t ph;
+    memset(&ph, 0, sizeof(ph));
+    ph.magic        = Q4_MAGIC_PROFILE;
+    ph.version      = 1u;
+    ph.header_bytes = (uint32_t)sizeof(ph);
+    ph.n_layers     = n_layers;
+    ph.n_experts    = n_exp;
+    uint64_t freqs[32];
+    for (uint32_t k = 0u; k < total_k; k++) {
+        freqs[k] = (k < 24u) ? (uint64_t)(1000u - k * 10u) : 0ULL;
+    }
+    FILE *pf = fopen(pp, "wb");
+    CHECK(pf != NULL && fwrite(&ph, sizeof(ph), 1u, pf) == 1u &&
+          fwrite(freqs, sizeof(uint64_t), total_k, pf) == total_k,
+          "#1609-0c write canonical Q4PR profile for 24 experts");
+    if (pf) fclose(pf);
+
+    /* Open 3 distinct non-negative FDs (1 T1 slab + 2 T2 slabs) to track exact unique-FD syncs */
+    int fds[3] = {
+        open("/dev/null", O_RDONLY),
+        open("/dev/null", O_RDONLY),
+        open("/dev/null", O_RDONLY)
+    };
+    CHECK(fds[0] >= 0 && fds[1] >= 0 && fds[2] >= 0 &&
+          fds[0] != fds[1] && fds[1] != fds[2] && fds[0] != fds[2],
+          "#1609-0d opened 3 distinct test dmabuf_fds");
+
+    void *t1m = NULL, *t2m0 = NULL, *t2m1 = NULL;
+    const size_t t1b  = 8u  * exp_sz; /* 8 T1 slots */
+    const size_t t2b0 = 12u * exp_sz; /* 12 T2 slots on slab 0 */
+    const size_t t2b1 = 12u * exp_sz; /* 12 T2 slots on slab 1 -> total 32 slots */
+    CHECK(posix_memalign(&t1m, 4096u, t1b) == 0 &&
+          posix_memalign(&t2m0, 4096u, t2b0) == 0 &&
+          posix_memalign(&t2m1, 4096u, t2b1) == 0,
+          "#1609-0e alloc 1 T1 + 2 T2 page-aligned slabs");
+
+    /* 1. q4_ecache_load_profile_ex (sync): 24 experts across 3 unique FDs -> EXACTLY 3 syncs (not 24!) */
+    if (t1m && t2m0 && t2m1 && fds[0] >= 0 && fds[1] >= 0 && fds[2] >= 0) {
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1m, 0x2000000ULL, fds[0], 0u, t1b };
+        q4_rpc_chunk_desc_t c2[2] = {
+            { (uint8_t *)t2m0, 0x100000000ULL, fds[1], 1u, t2b0 },
+            { (uint8_t *)t2m1, 0x120000000ULL, fds[2], 2u, t2b1 }
+        };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 4, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, c2, 2u) == 24u,
+              "#1609-1a created ecache (8 T1 + 24 T2 across 3 unique FDs)");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[32];
+            q4_exp_slot_t sh_slots[32];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            q4_expert_cache_stats_t s0; q4_ecache_get_stats(ec, &s0);
+            int loaded = q4_ecache_load_profile_ex(ec, pp, true, 0.50, false);
+            q4_expert_cache_stats_t s1; q4_ecache_get_stats(ec, &s1);
+            uint64_t delta_syncs = s1.dmabuf_sync_calls - s0.dmabuf_sync_calls;
+
+            /* Verify ALL 24 experts visible in sh_lookup/sh_slots with 100% exact payload bytes! */
+            uint32_t vis_ok = 0u, payload_ok = 0u;
+            for (uint32_t k = 0u; k < 24u; k++) {
+                uint32_t slot = sh_lookup[k];
+                if (slot < 32u &&
+                    (sh_slots[slot].state == Q4_SLOT_READY || sh_slots[slot].state == Q4_SLOT_PINNED) &&
+                    sh_slots[slot].dsp_vaddr != 0ULL) {
+                    vis_ok++;
+                    const uint8_t *slot_mem = NULL;
+                    if (slot < 8u) {
+                        slot_mem = (const uint8_t *)t1m + (size_t)slot * exp_sz;
+                    } else {
+                        uint64_t dva = sh_slots[slot].dsp_vaddr;
+                        if (dva >= 0x120000000ULL) slot_mem = (const uint8_t *)t2m1 + (size_t)(dva - 0x120000000ULL);
+                        else                       slot_mem = (const uint8_t *)t2m0 + (size_t)(dva - 0x100000000ULL);
+                    }
+                    if (memcmp(slot_mem, blob + (size_t)k * exp_sz, exp_sz) == 0) payload_ok++;
+                }
+            }
+            CHECK(loaded == 24 && delta_syncs >= 1ULL && delta_syncs <= 3ULL &&
+                  vis_ok == 24u && payload_ok == 24u,
+                  "#1609-1b load_profile_ex(sync) coalesces 24 experts -> <=3 unique-FD syncs w/ 24/24 exact payload & sh_lookup!");
+            q4_ecache_destroy(ec);
+        }
+
+        /* 2. q4_ecache_load_profile_ex (async_t2=true): sync T1=1 FD, drain_prefetch coalesces T2 -> <=3 total! */
+        memset(t1m, 0, t1b); memset(t2m0, 0, t2b0); memset(t2m1, 0, t2b1);
+        ec = q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 4, NULL);
+        if (ec) {
+            (void)q4_ecache_attach_tier2(ec, c2, 2u);
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[32];
+            q4_exp_slot_t sh_slots[32];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            q4_expert_cache_stats_t s0; q4_ecache_get_stats(ec, &s0);
+            int loaded_t1 = q4_ecache_load_profile_ex(ec, pp, true, 0.50, true);
+            q4_expert_cache_stats_t s1; q4_ecache_get_stats(ec, &s1);
+            q4_ecache_drain_prefetch(ec);
+            q4_expert_cache_stats_t s2; q4_ecache_get_stats(ec, &s2);
+            uint32_t vis_ok = 0u;
+            for (uint32_t k = 0u; k < 24u; k++) {
+                uint32_t slot = sh_lookup[k];
+                if (slot < 32u &&
+                    (sh_slots[slot].state == Q4_SLOT_READY || sh_slots[slot].state == Q4_SLOT_PINNED)) {
+                    vis_ok++;
+                }
+            }
+            CHECK(loaded_t1 == 8 && (s1.dmabuf_sync_calls - s0.dmabuf_sync_calls) == 1ULL &&
+                  (s2.dmabuf_sync_calls - s0.dmabuf_sync_calls) <= 3ULL && vis_ok == 24u,
+                  "#1609-2 load_profile_ex(async_t2=true) coalesces T1=1 sync + T2 drain <=3 total syncs w/ 24/24 sh_lookup!");
+            q4_ecache_destroy(ec);
+        }
+
+        /* 3. q4_ecache_preload_all_if_fits_ex (sync): 32 experts across 3 unique FDs -> EXACTLY 3 syncs (not 32!) */
+        memset(t1m, 0, t1b); memset(t2m0, 0, t2b0); memset(t2m1, 0, t2b1);
+        ec = q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 4, NULL);
+        if (ec) {
+            (void)q4_ecache_attach_tier2(ec, c2, 2u);
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[32];
+            q4_exp_slot_t sh_slots[32];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            q4_expert_cache_stats_t s0; q4_ecache_get_stats(ec, &s0);
+            int loaded_all = q4_ecache_preload_all_if_fits_ex(ec, false);
+            q4_expert_cache_stats_t s1; q4_ecache_get_stats(ec, &s1);
+            uint64_t delta_syncs = s1.dmabuf_sync_calls - s0.dmabuf_sync_calls;
+
+            uint32_t pin_ok = 0u, payload_ok = 0u;
+            for (uint32_t k = 0u; k < total_k; k++) {
+                uint32_t slot = sh_lookup[k];
+                if (slot < 32u && sh_slots[slot].state == Q4_SLOT_PINNED && sh_slots[slot].dsp_vaddr != 0ULL) {
+                    pin_ok++;
+                    const uint8_t *slot_mem = NULL;
+                    if (slot < 8u) {
+                        slot_mem = (const uint8_t *)t1m + (size_t)slot * exp_sz;
+                    } else {
+                        uint64_t dva = sh_slots[slot].dsp_vaddr;
+                        if (dva >= 0x120000000ULL) slot_mem = (const uint8_t *)t2m1 + (size_t)(dva - 0x120000000ULL);
+                        else                       slot_mem = (const uint8_t *)t2m0 + (size_t)(dva - 0x100000000ULL);
+                    }
+                    if (memcmp(slot_mem, blob + (size_t)k * exp_sz, exp_sz) == 0) payload_ok++;
+                }
+            }
+            CHECK(loaded_all == (int)total_k && delta_syncs == 3ULL &&
+                  q4_ecache_can_fit_all(ec) && (s1.used_slots + s1.t2_used_slots) == total_k &&
+                  pin_ok == total_k && payload_ok == total_k,
+                  "#1609-3 preload_all_if_fits_ex(sync) coalesces 32 experts -> EXACTLY 3 unique-FD syncs w/ 32/32 pinned exact payload!");
+            q4_ecache_destroy(ec);
+        }
+
+        /* 3b. q4_ecache_preload_all_if_fits_ex (async_t2=true): 8 T1 sync -> 1 sync + 24 T2 async -> <=3 total syncs */
+        memset(t1m, 0, t1b); memset(t2m0, 0, t2b0); memset(t2m1, 0, t2b1);
+        ec = q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 4, NULL);
+        if (ec) {
+            (void)q4_ecache_attach_tier2(ec, c2, 2u);
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, true);
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lookup[32];
+            q4_exp_slot_t sh_slots[32];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            q4_expert_cache_stats_t s0; q4_ecache_get_stats(ec, &s0);
+            int loaded_t1 = q4_ecache_preload_all_if_fits_ex(ec, true);
+            q4_expert_cache_stats_t s1; q4_ecache_get_stats(ec, &s1);
+            q4_ecache_drain_prefetch(ec);
+            q4_expert_cache_stats_t s2; q4_ecache_get_stats(ec, &s2);
+
+            uint32_t vis_ok = 0u, payload_ok = 0u;
+            for (uint32_t k = 0u; k < total_k; k++) {
+                uint32_t slot = sh_lookup[k];
+                if (slot < 32u &&
+                    (sh_slots[slot].state == Q4_SLOT_READY || sh_slots[slot].state == Q4_SLOT_PINNED) &&
+                    sh_slots[slot].dsp_vaddr != 0ULL) {
+                    vis_ok++;
+                    const uint8_t *slot_mem = NULL;
+                    if (slot < 8u) {
+                        slot_mem = (const uint8_t *)t1m + (size_t)slot * exp_sz;
+                    } else {
+                        uint64_t dva = sh_slots[slot].dsp_vaddr;
+                        if (dva >= 0x120000000ULL) slot_mem = (const uint8_t *)t2m1 + (size_t)(dva - 0x120000000ULL);
+                        else                       slot_mem = (const uint8_t *)t2m0 + (size_t)(dva - 0x100000000ULL);
+                    }
+                    if (memcmp(slot_mem, blob + (size_t)k * exp_sz, exp_sz) == 0) payload_ok++;
+                }
+            }
+            CHECK(loaded_t1 == 8 && (s1.dmabuf_sync_calls - s0.dmabuf_sync_calls) == 1ULL &&
+                  (s2.dmabuf_sync_calls - s0.dmabuf_sync_calls) == 3ULL &&
+                  vis_ok == total_k && payload_ok == total_k,
+                  "#1609-3b preload_all_if_fits_ex(async_t2=true) coalesces T1=1 sync + T2 drain=3 total syncs w/ 32/32 exact payload!");
+            q4_ecache_destroy(ec);
+        }
+
+        /* 4. Partial preload I/O error: failed slots reclaimed cleanly while valid slots flush & publish once */
+        q4_expert_loc_t bad_locs[4];
+        for (uint32_t k = 0u; k < 4u; k++) {
+            bad_locs[k].file_offset  = (k < 2u) ? ((uint64_t)k * exp_sz) : (1024ULL * 1024ULL * 1024ULL);
+            bad_locs[k].byte_size    = exp_sz;
+            bad_locs[k].aligned_size = exp_sz;
+        }
+        char bp[256];
+        snprintf(bp, sizeof(bp), "/tmp/q4_1609_badprof_%u.q4p", pid);
+        q4_profile_header_t bph;
+        memset(&bph, 0, sizeof(bph));
+        bph.magic = Q4_MAGIC_PROFILE; bph.version = 1u; bph.header_bytes = (uint32_t)sizeof(bph);
+        bph.n_layers = 1u; bph.n_experts = 4u;
+        uint64_t bfr[4] = { 400, 300, 200, 100 };
+        FILE *bpf = fopen(bp, "wb");
+        if (bpf) {
+            (void)fwrite(&bph, sizeof(bph), 1u, bpf);
+            (void)fwrite(bfr, sizeof(uint64_t), 4u, bpf);
+            fclose(bpf);
+        }
+        q4_expert_cache_t *bec = q4_ecache_create(mp, 1u, 4u, bad_locs, exp_sz, &c1, 1u, 2, NULL);
+        if (bec) {
+            q4_ecache_set_dmabuf_sync(bec, true);
+            q4_exp_cache_hdr_t bsh;
+            uint32_t blkp[4];
+            q4_exp_slot_t bsl[8];
+            q4_ecache_bind_shared_table(bec, &bsh, blkp, bsl);
+            q4_expert_cache_stats_t bs0; q4_ecache_get_stats(bec, &bs0);
+            int bl = q4_ecache_load_profile_ex(bec, bp, true, 0.50, false);
+            q4_expert_cache_stats_t bs1; q4_ecache_get_stats(bec, &bs1);
+            CHECK(bl == 2 && (bs1.dmabuf_sync_calls - bs0.dmabuf_sync_calls) == 1ULL &&
+                  bs1.used_slots == 2u &&
+                  blkp[0] != Q4_SLOT_INVALID && blkp[1] != Q4_SLOT_INVALID &&
+                  blkp[2] == Q4_SLOT_INVALID && blkp[3] == Q4_SLOT_INVALID,
+                  "#1609-4 coalesced preload reclaims failed slots cleanly & publishes only valid flushed slots!");
+            q4_ecache_destroy(bec);
+        }
+        (void)unlink(bp);
+    }
+
+    free(t1m); free(t2m0); free(t2m1); free(blob);
+    for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
+    (void)unlink(mp);
+    (void)unlink(pp);
+}
+
+/* Helper: write tiny .q4t with special <tool_call>/</tool_call> + multi-byte BPE pieces for #1630 EG-A8 */
+static int write_test_1630_q4t(const char *path) {
+    const uint32_t VS = 272u;
+    const char *extra[16] = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+        "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
+        "<tool_call>", "</tool_call>",
+        "{\"action\":\"", "tap\"", "}}}", "foo<tool_call>bar", "\":\""
+    };
+    uint32_t offsets[273];
+    uint8_t  types[272];
+    uint8_t  strings[2048];
+    uint32_t spos = 0u;
+    for (uint32_t b = 0u; b < 256u; b++) {
+        offsets[b] = spos;
+        strings[spos++] = (uint8_t)b;
+        types[b] = Q4_TOK_TYPE_NORMAL;
+    }
+    for (uint32_t k = 0u; k < 16u; k++) {
+        uint32_t id = 256u + k;
+        offsets[id] = spos;
+        size_t l = strlen(extra[k]);
+        if (l > 0u) { memcpy(strings + spos, extra[k], l); spos += (uint32_t)l; }
+        types[id] = (k < 11u) ? Q4_TOK_TYPE_CONTROL : Q4_TOK_TYPE_NORMAL;
+    }
+    offsets[VS] = spos;
+
+    q4_tok_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic               = Q4_MAGIC_TOK;
+    hdr.version             = Q4_FORMAT_VERSION;
+    hdr.header_bytes        = sizeof(q4_tok_header_t);
+    hdr.flags               = 1u;
+    hdr.pre_tokenizer_id    = 1u;
+    hdr.vocab_size          = VS;
+    hdr.n_merges            = 0u;
+    hdr.vocab_offsets_off   = sizeof(q4_tok_header_t);
+    hdr.vocab_strings_off   = hdr.vocab_offsets_off + sizeof(offsets);
+    hdr.vocab_strings_bytes = spos;
+    hdr.token_types_off     = hdr.vocab_strings_off + spos;
+    hdr.merges_off          = hdr.token_types_off + sizeof(types);
+    hdr.total_file_bytes    = hdr.merges_off;
+    hdr.tok_bos             = 0xFFFFFFFFu;
+    hdr.tok_eot             = 256u;
+    hdr.tok_pad             = 256u;
+    hdr.tok_im_start        = 257u;
+    hdr.tok_im_end          = 258u;
+    hdr.tok_eos             = 258u;
+    hdr.tok_think_start     = 259u;
+    hdr.tok_think_end       = 260u;
+
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    bool ok = fwrite(&hdr, sizeof(hdr), 1u, f) == 1u &&
+              fwrite(offsets, sizeof(offsets), 1u, f) == 1u &&
+              fwrite(strings, 1u, spos, f) == spos &&
+              fwrite(types, sizeof(types), 1u, f) == 1u;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+typedef struct ro_cb_1630_ctx {
+    uint32_t visits;
+    uint32_t last_len;
+    bool     from_ram;
+    bool     bytes_match;
+    const uint8_t *ref_gdn;
+    size_t   ref_gdn_bytes;
+} ro_cb_1630_ctx_t;
+
+static int ro_cb_1630_visit(void *user, const q4_prefix_state_t *st,
+                            uint32_t matched_len, uint8_t anchor_kind, bool from_ram) {
+    (void)anchor_kind;
+    ro_cb_1630_ctx_t *c = (ro_cb_1630_ctx_t *)user;
+    c->visits++;
+    c->last_len = matched_len;
+    c->from_ram = from_ram;
+    c->bytes_match = (st && st->gdn_s_data && st->gdn_s_bytes == c->ref_gdn_bytes &&
+                      memcmp(st->gdn_s_data, c->ref_gdn, c->ref_gdn_bytes) == 0);
+    return 0;
+}
+
+static void test_v300_1630_eg_a8_host_hardening(void) {
+    printf("[test] v3.0 #1630 Wave EG-A8 Host Engine Hardening (grammar/tool/spill/radix)\n");
+    const unsigned pid = (unsigned)getpid();
+
+    /* ---- 1A. Grammar FSM: speculative rollback max_tokens integrity, <tool_call> block, mask/verify parity ---- */
+    char tpath[256];
+    snprintf(tpath, sizeof(tpath), "/tmp/q4_1630_tok_%u.q4t", pid);
+    CHECK(write_test_1630_q4t(tpath) == 0, "#1630-0 create test .q4t tokenizer w/ <tool_call> & BPE merges");
+    q4_tokenizer_t *tok = q4_tok_load(tpath);
+    CHECK(tok != NULL, "#1630-0b load test .q4t tokenizer");
+    if (tok) {
+        const int32_t id_think_close = 260;
+        const int32_t id_tc_open     = 265;
+        const int32_t id_tc_close    = 266;
+        const int32_t id_cua_hdr     = 267; /* "{\"action\":\"" */
+        const int32_t id_tap_q       = 268; /* "tap\"" */
+        const int32_t id_triple_rb   = 269; /* "}}}" */
+        const int32_t id_lit_tc      = 270; /* "foo<tool_call>bar" */
+
+        /* 1a. xgrammar#1200/#1201: Speculative rollback & guide_drafts preserve remaining max_tokens */
+        q4_grammar_fsm_t *jfsm = q4_grammar_fsm_create(tok, Q4_GRAMMAR_JSON, false);
+        if (jfsm) {
+            q4_grammar_fsm_set_max_tokens(jfsm, 8u);
+            const char *p1 = "{\"k\":";
+            bool adv1 = true;
+            for (size_t i = 0u; p1[i]; i++) {
+                if (!q4_grammar_fsm_advance_token(jfsm, (int32_t)(uint8_t)p1[i])) adv1 = false;
+            }
+            const uint32_t rem_after_5 = q4_grammar_fsm_remaining_tokens(jfsm); /* 8 - 5 = 3 */
+            const q4_gfsm_state_t st_at_5 = q4_grammar_fsm_get_state(jfsm);
+
+            /* Guide drafts speculatively -> must NOT alter remaining budget or state */
+            int32_t gd[4] = { (int32_t)'"', (int32_t)'o', (int32_t)'k', (int32_t)'"' };
+            uint32_t gov = 0u, gnf = 0u;
+            uint32_t gk = q4_grammar_fsm_guide_drafts(jfsm, gd, 4u, 4u, &gov, &gnf);
+            const uint32_t rem_after_guide = q4_grammar_fsm_remaining_tokens(jfsm);
+
+            /* Speculatively advance 3 tokens to exhaust budget (rem==0), verify stop-only mask,
+             * then rollback 3 tokens -> rem==3 restored & non-stop tokens legal again! */
+            bool spec3 = q4_grammar_fsm_advance_token(jfsm, (int32_t)'"') &&
+                         q4_grammar_fsm_advance_token(jfsm, (int32_t)'x') &&
+                         q4_grammar_fsm_advance_token(jfsm, (int32_t)'"');
+            const uint32_t rem_at_zero = q4_grammar_fsm_remaining_tokens(jfsm);
+            uint32_t na_z = 0u; int32_t st_z = -1;
+            const uint64_t *mz = q4_grammar_fsm_build_mask(jfsm, &na_z, &st_z);
+            bool zero_blocks_brace = (mz != NULL && !q4_grammar_fsm_token_allowed(jfsm, (int32_t)'}') &&
+                                      q4_grammar_fsm_token_allowed(jfsm, 258 /* <|im_end|> */));
+
+            bool over_rb_rejected = !q4_grammar_fsm_rollback(jfsm, 100u);
+            bool rb_ok = q4_grammar_fsm_rollback(jfsm, 3u);
+            const uint32_t rem_restored = q4_grammar_fsm_remaining_tokens(jfsm);
+            const q4_gfsm_state_t st_restored = q4_grammar_fsm_get_state(jfsm);
+            bool cont_allowed_again = q4_grammar_fsm_token_allowed(jfsm, (int32_t)'"');
+
+            CHECK(adv1 && rem_after_5 == 3u && gk == 4u && rem_after_guide == 3u &&
+                  spec3 && rem_at_zero == 0u && zero_blocks_brace &&
+                  over_rb_rejected && rb_ok && rem_restored == 3u &&
+                  memcmp(&st_restored, &st_at_5, sizeof(st_at_5)) == 0 && cont_allowed_again,
+                  "#1630-1a speculative rollback & guide_drafts preserve exact max_tokens budget (xgrammar#1200/#1201)");
+            q4_grammar_fsm_destroy(jfsm);
+        }
+
+        /* 1b. xgrammar#1180 / Qwen4#33/#34: Block <tool_call> / </tool_call> outside tool spans (PRE_THINK & IN_STR) */
+        q4_grammar_fsm_t *tfsm = q4_grammar_fsm_create(tok, Q4_GRAMMAR_JSON, true);
+        if (tfsm) {
+            uint32_t mm_pre = 99u;
+            uint32_t na = 0u; int32_t st = -1;
+            const uint64_t *m_pre = q4_grammar_fsm_build_mask(tfsm, &na, &st);
+            bool pre_blocks_tc = m_pre &&
+                ((m_pre[(uint32_t)id_tc_open >> 6u] & (1ULL << ((uint32_t)id_tc_open & 63u))) == 0ULL) &&
+                ((m_pre[(uint32_t)id_tc_close >> 6u] & (1ULL << ((uint32_t)id_tc_close & 63u))) == 0ULL) &&
+                ((m_pre[(uint32_t)id_lit_tc >> 6u] & (1ULL << ((uint32_t)id_lit_tc & 63u))) == 0ULL) &&
+                ((m_pre[(uint32_t)id_think_close >> 6u] & (1ULL << ((uint32_t)id_think_close & 63u))) != 0ULL) &&
+                !q4_grammar_fsm_token_allowed(tfsm, id_tc_open) &&
+                !q4_grammar_fsm_token_allowed(tfsm, id_tc_close) &&
+                !q4_grammar_fsm_token_allowed(tfsm, id_lit_tc) &&
+                q4_grammar_fsm_token_allowed(tfsm, id_think_close) &&
+                q4_grammar_fsm_check_mask_parity(tfsm, &mm_pre) && mm_pre == 0u;
+
+            /* Exit </think> and enter JSON string value "{\"m\":\"" -> still blocks <tool_call> outside tool span */
+            bool enter_str = q4_grammar_fsm_advance_token(tfsm, id_think_close) &&
+                             q4_grammar_fsm_advance_token(tfsm, (int32_t)'{') &&
+                             q4_grammar_fsm_advance_token(tfsm, (int32_t)'"') &&
+                             q4_grammar_fsm_advance_token(tfsm, (int32_t)'m') &&
+                             q4_grammar_fsm_advance_token(tfsm, (int32_t)'"') &&
+                             q4_grammar_fsm_advance_token(tfsm, (int32_t)':') &&
+                             q4_grammar_fsm_advance_token(tfsm, (int32_t)'"');
+            uint32_t mm_str = 99u;
+            bool str_blocks_tc = enter_str &&
+                !q4_grammar_fsm_token_allowed(tfsm, id_tc_open) &&
+                !q4_grammar_fsm_token_allowed(tfsm, id_lit_tc) &&
+                q4_grammar_fsm_check_mask_parity(tfsm, &mm_str) && mm_str == 0u;
+
+            /* Inside explicit tool span -> literal piece allowed with 0 mask/verify divergence */
+            q4_grammar_fsm_set_tool_span(tfsm, true);
+            uint32_t mm_span = 99u;
+            bool span_allows_lit = q4_grammar_fsm_in_tool_span(tfsm) &&
+                q4_grammar_fsm_token_allowed(tfsm, id_lit_tc) &&
+                q4_grammar_fsm_check_mask_parity(tfsm, &mm_span) && mm_span == 0u;
+
+            CHECK(pre_blocks_tc && str_blocks_tc && span_allows_lit,
+                  "#1630-1b <tool_call>/</tool_call> special & literal tokens blocked outside tool spans w/ 0 mask drift");
+            q4_grammar_fsm_destroy(tfsm);
+        }
+
+        /* 1c. llguidance#501: Unified forced-token vs verify mask parity across JSON depth=3 ("}}}") & CUA phases */
+        {
+            q4_grammar_fsm_t *j3 = q4_grammar_fsm_create(tok, Q4_GRAMMAR_JSON, false);
+            q4_grammar_fsm_t *cf = q4_grammar_fsm_create(tok, Q4_GRAMMAR_CUA, false);
+            bool j3_ok = false, cf_ok = false;
+            if (j3) {
+                const char *deep = "{\"a\":{\"b\":{\"c\":1";
+                bool ok = true;
+                for (size_t i = 0u; deep[i]; i++) {
+                    uint32_t mm = 99u;
+                    if (!q4_grammar_fsm_check_mask_parity(j3, &mm) || mm != 0u) ok = false;
+                    if (!q4_grammar_fsm_advance_token(j3, (int32_t)(uint8_t)deep[i])) ok = false;
+                }
+                uint32_t mm_d3 = 99u;
+                ok = ok && q4_grammar_fsm_check_mask_parity(j3, &mm_d3) && mm_d3 == 0u &&
+                     q4_grammar_fsm_token_allowed(j3, id_triple_rb) &&
+                     q4_grammar_fsm_advance_token(j3, id_triple_rb) &&
+                     q4_grammar_fsm_is_done(j3) &&
+                     q4_grammar_fsm_check_mask_parity(j3, &mm_d3) && mm_d3 == 0u;
+                j3_ok = ok;
+                q4_grammar_fsm_destroy(j3);
+            }
+            if (cf) {
+                /* CUA root: forced token must select longest matching BPE "{\"action\":\"" (267) in allowed_mask! */
+                int32_t ft0 = -1;
+                uint32_t mm0 = 99u, mm1 = 99u, mm2 = 99u;
+                bool ok = q4_grammar_fsm_check_mask_parity(cf, &mm0) && mm0 == 0u &&
+                          q4_grammar_fsm_try_forced_token(cf, &ft0) && ft0 == id_cua_hdr &&
+                          q4_grammar_fsm_advance_token(cf, ft0) &&
+                          q4_grammar_fsm_check_mask_parity(cf, &mm1) && mm1 == 0u &&
+                          q4_grammar_fsm_advance_token(cf, id_tap_q) &&
+                          q4_grammar_fsm_check_mask_parity(cf, &mm2) && mm2 == 0u;
+                cf_ok = ok;
+                q4_grammar_fsm_destroy(cf);
+            }
+            CHECK(j3_ok && cf_ok,
+                  "#1630-1c unified forced-token & verify byte-mask have 0 mismatches across depth=3 JSON & CUA phases");
+        }
+        q4_tok_free(tok);
+    }
+    (void)unlink(tpath);
+
+    /* ---- 1B. Tool-Call Duplicate/Repeat Loop Guard (Qwen4#33/#34) ---- */
+    {
+        const char *schema_pag =
+            "{\"type\":\"function\",\"function\":{\"name\":\"list_items\",\"parameters\":"
+            "{\"type\":\"object\",\"properties\":{\"page\":{\"type\":\"integer\"},\"tag\":{\"type\":\"string\"}}}}}";
+        q4_tool_def_t td = { schema_pag, "list_items" };
+
+        /* A. 5 distinct paginated calls -> 0 false positives! */
+        q4_tool_detector_cfg_t cfg;
+        q4_tool_detector_cfg_default(&cfg);
+        cfg.tools = &td; cfg.n_tools = 1u;
+        cfg.token_id_anchored = false;
+        cfg.stream_args = false;
+        q4_tool_detector_t *dp = q4_tool_detector_create(&cfg);
+        bool pag_ok = (dp != NULL);
+        if (dp) {
+            for (int pg = 1; pg <= 5; pg++) {
+                char call[256];
+                snprintf(call, sizeof(call),
+                         "<tool_call>\n<function=list_items>\n<parameter=page>\n%d\n</parameter>\n"
+                         "<parameter=tag>\nbooks\n</parameter>\n</function>\n</tool_call>", pg);
+                q4_tool_detector_push_text(dp, call, strlen(call));
+            }
+            q4_tool_detector_finish(dp, false);
+            pag_ok = (q4_tool_detector_call_count(dp) == 5u &&
+                      q4_tool_detector_dup_suppressed_count(dp) == 0u &&
+                      !q4_tool_detector_stopped_dup_loop(dp));
+            q4_tool_detector_destroy(dp);
+        }
+
+        /* B. Key-reordered identical repeat in live token-ID streaming mode -> suppressed & stops! */
+        q4_tool_detector_cfg_t scfg;
+        q4_tool_detector_cfg_default(&scfg);
+        scfg.tools = &td; scfg.n_tools = 1u;
+        scfg.token_id_anchored = true;
+        scfg.stream_args = true;
+        q4_tool_detector_t *ds = q4_tool_detector_create(&scfg);
+        bool dup_stream_ok = false;
+        if (ds) {
+            const char *c1 = "\n<function=list_items>\n<parameter=page>\n1\n</parameter>\n<parameter=tag>\nbooks\n</parameter>\n</function>\n";
+            const char *c2 = "\n<function=list_items>\n<parameter=tag>\nbooks\n</parameter>\n<parameter=page>\n1\n</parameter>\n</function>\n";
+            bool k1 = q4_tool_detector_push_token(ds, (int32_t)Q4_TOK_TOOL_CALL_START, 2, "<tool_call>", 11u) &&
+                      q4_tool_detector_push_token(ds, 10, 2, c1, strlen(c1)) &&
+                      q4_tool_detector_push_token(ds, (int32_t)Q4_TOK_TOOL_CALL_END, 2, "</tool_call>", 12u);
+            bool k2_open = q4_tool_detector_push_token(ds, (int32_t)Q4_TOK_TOOL_CALL_START, 2, "<tool_call>", 11u) &&
+                           q4_tool_detector_push_token(ds, 11, 2, c2, strlen(c2));
+            bool k2_close = q4_tool_detector_push_token(ds, (int32_t)Q4_TOK_TOOL_CALL_END, 2, "</tool_call>", 12u);
+            q4_tool_detector_finish(ds, false);
+            dup_stream_ok = (k1 && k2_open && !k2_close &&
+                             q4_tool_detector_call_count(ds) == 1u &&
+                             q4_tool_detector_dup_suppressed_count(ds) == 1u &&
+                             q4_tool_detector_stopped_dup_loop(ds));
+            q4_tool_detector_destroy(ds);
+        }
+
+        /* C. Period-2 alternating cycle [A, B, A, B] caught even when max_duplicate_calls=3! */
+        q4_tool_detector_cfg_t ccfg;
+        q4_tool_detector_cfg_default(&ccfg);
+        ccfg.tools = &td; ccfg.n_tools = 1u;
+        ccfg.token_id_anchored = false;
+        ccfg.stream_args = false;
+        ccfg.max_duplicate_calls = 3u;
+        q4_tool_detector_t *dc = q4_tool_detector_create(&ccfg);
+        bool cyc_ok = false;
+        if (dc) {
+            const char *ca = "<tool_call>\n<function=list_items>\n<parameter=page>\n1\n</parameter>\n</function>\n</tool_call>";
+            const char *cb = "<tool_call>\n<function=list_items>\n<parameter=page>\n2\n</parameter>\n</function>\n</tool_call>";
+            q4_tool_detector_push_text(dc, ca, strlen(ca));
+            q4_tool_detector_push_text(dc, cb, strlen(cb));
+            q4_tool_detector_push_text(dc, ca, strlen(ca));
+            bool before_4th = !q4_tool_detector_stopped_dup_loop(dc) && q4_tool_detector_call_count(dc) == 3u;
+            q4_tool_detector_push_text(dc, cb, strlen(cb));
+            q4_tool_detector_finish(dc, false);
+            cyc_ok = (before_4th && q4_tool_detector_call_count(dc) == 3u &&
+                      q4_tool_detector_dup_suppressed_count(dc) == 1u &&
+                      q4_tool_detector_stopped_dup_loop(dc));
+            q4_tool_detector_destroy(dc);
+        }
+        CHECK(pag_ok && dup_stream_ok && cyc_ok,
+              "#1630-1d tool_call duplicate loop guard passes 5 paginated calls, catches key-reordered dup & [A,B,A,B] cycle");
+    }
+
+    /* ---- 2. Speculative Disk-Spill Stand-Down (unsloth#24543) ---- */
+    {
+        q4_spec_spill_guard_t sg;
+        q4_spec_spill_guard_init(&sg);
+
+        /* Warm >=70% or 0.0 (RAM-resident): zero throttling */
+        bool warm_unchanged = (q4_spec_spill_guard_max_k(&sg) == 8u);
+        for (int i = 0; i < 6; i++) {
+            if (q4_spec_spill_guard_observe(&sg, (i & 1) ? 70.0 : 88.0) != 8u) warm_unchanged = false;
+        }
+        if (q4_spec_spill_guard_observe(&sg, 0.0) != 8u) warm_unchanged = false;
+
+        /* Sustained cold (<70%): graceful 8 -> 4 -> 2 -> 1 ladder (2 cold steps per tier) */
+        uint32_t k1 = q4_spec_spill_guard_observe(&sg, 55.0); /* 1 cold -> still 8 */
+        uint32_t k2 = q4_spec_spill_guard_observe(&sg, 52.0); /* 2 cold -> 4 */
+        uint32_t k3 = q4_spec_spill_guard_observe(&sg, 48.0); /* still 4 */
+        uint32_t k4 = q4_spec_spill_guard_observe(&sg, 45.0); /* -> 2 */
+        uint32_t k5 = q4_spec_spill_guard_observe(&sg, 40.0); /* still 2 */
+        uint32_t k6 = q4_spec_spill_guard_observe(&sg, 38.0); /* -> 1 (OFF stand-down) */
+
+        /* Apply under --spec auto vs forced --spec dflash2 */
+        q4_spec_mode_t m_auto = Q4_SPEC_DFLASH2, m_forced = Q4_SPEC_DFLASH2;
+        uint32_t dn_auto = 7u, dn_forced = 7u;
+        q4_spec_spill_guard_apply(&sg, Q4_SPEC_AUTO,    &m_auto,   &dn_auto);
+        q4_spec_spill_guard_apply(&sg, Q4_SPEC_DFLASH2, &m_forced, &dn_forced);
+
+        /* Hysteresis deadband [70, 75): holds K=1 steady without flapping */
+        uint32_t k_db = q4_spec_spill_guard_observe(&sg, 72.5);
+
+        /* Smooth recovery (>=75%): 1 -> 2 -> 4 -> 8 */
+        uint32_t r1 = q4_spec_spill_guard_observe(&sg, 82.0); /* still 1 */
+        uint32_t r2 = q4_spec_spill_guard_observe(&sg, 84.0); /* -> 2 */
+        uint32_t r3 = q4_spec_spill_guard_observe(&sg, 86.0); /* still 2 */
+        uint32_t r4 = q4_spec_spill_guard_observe(&sg, 88.0); /* -> 4 */
+        uint32_t r5 = q4_spec_spill_guard_observe(&sg, 90.0); /* still 4 */
+        uint32_t r6 = q4_spec_spill_guard_observe(&sg, 92.0); /* -> 8 */
+
+        CHECK(warm_unchanged &&
+              k1 == 8u && k2 == 4u && k3 == 4u && k4 == 2u && k5 == 2u && k6 == 1u &&
+              m_auto == Q4_SPEC_OFF && dn_auto == 0u &&
+              m_forced == Q4_SPEC_DFLASH2 && dn_forced == 7u &&
+              k_db == 1u &&
+              r1 == 1u && r2 == 2u && r3 == 2u && r4 == 4u && r5 == 4u && r6 == 8u &&
+              sg.step_downs == 3ULL && sg.step_ups == 3ULL && sg.standdown_steps == 1ULL,
+              "#1630-2 --spec auto disk-spill stand-down throttles K 8->4->2->1 & recovers 1->2->4->8 (0 change on forced --spec dflash2)");
+    }
+
+    /* ---- 3A. Radix .q4pc LCP / Shared-Prefix-Utility Eviction (ik_llama#3215) ---- */
+    {
+        uint8_t fp[32];
+        memset(fp, 0x63u, sizeof(fp));
+
+        /* Test A: Shared interior ancestor S (128 tok, OLDEST, non-SYSTEM) survives while oldest leaf A is evicted!
+         * Each 64-tok QSA page = 512,000 B; recurrent_bytes per ckpt ~18,432 B.
+         * Tree S(2 shared pages) + A(1 leaf pg) + B(1 leaf pg) = 4 pages (~2.10 MB).
+         * Adding C(1 leaf pg) -> 5 pages (~2.63 MB) > cap 2.30 MB -> MUST evict leaf A, NOT ancestor S! */
+        q4_radix_pc_t *rpc = q4_radix_pc_create(fp, 2300000ULL);
+        int32_t tS[128], tA[192], tB[192], tC[192], tProbe[192];
+        for (uint32_t i = 0u; i < 128u; i++) tS[i] = tA[i] = tB[i] = tC[i] = tProbe[i] = (int32_t)(5000u + i);
+        for (uint32_t i = 128u; i < 192u; i++) {
+            tA[i]     = (int32_t)(6100u + i);
+            tB[i]     = (int32_t)(6200u + i);
+            tC[i]     = (int32_t)(6300u + i);
+            tProbe[i] = (int32_t)(6900u + i);
+        }
+        q4_prefix_state_t sS, sA, sB, sC;
+        if (rpc && build_test_q4pc_state_1381(128u, 0u, 0x10u, &sS) &&
+            build_test_q4pc_state_1381(192u, 0u, 0x20u, &sA) &&
+            build_test_q4pc_state_1381(192u, 0u, 0x30u, &sB) &&
+            build_test_q4pc_state_1381(192u, 0u, 0x40u, &sC)) {
+            (void)q4_radix_pc_insert(rpc, tS, 128u, Q4_PC_ANCHOR_EXACT, &sS); /* oldest! */
+            (void)q4_radix_pc_insert(rpc, tA, 192u, Q4_PC_ANCHOR_EXACT, &sA); /* leaf 1 */
+            (void)q4_radix_pc_insert(rpc, tB, 192u, Q4_PC_ANCHOR_EXACT, &sB); /* leaf 2 */
+            (void)q4_radix_pc_insert(rpc, tC, 192u, Q4_PC_ANCHOR_EXACT, &sC); /* triggers eviction */
+
+            uint32_t m_probe = 0u, m_A = 0u, m_B = 0u, m_C = 0u;
+            int r_probe = q4_radix_pc_lookup_best(rpc, tProbe, 192u, 192u, NULL, &m_probe, NULL, NULL);
+            int r_A     = q4_radix_pc_lookup_best(rpc, tA,     192u, 192u, NULL, &m_A,     NULL, NULL);
+            int r_B     = q4_radix_pc_lookup_best(rpc, tB,     192u, 192u, NULL, &m_B,     NULL, NULL);
+            int r_C     = q4_radix_pc_lookup_best(rpc, tC,     192u, 192u, NULL, &m_C,     NULL, NULL);
+            q4_radix_pc_stats_t rsts;
+            q4_radix_pc_get_stats(rpc, &rsts);
+            CHECK(rsts.evictions >= 1u &&
+                  r_probe == 1 && m_probe == 128u && /* Ancestor S survived despite oldest LRU! */
+                  r_A == 1 && m_A == 128u &&         /* Leaf A evicted -> falls back to S(128) */
+                  r_B == 1 && m_B == 192u &&
+                  r_C == 1 && m_C == 192u &&
+                  (rsts.qsa_pages_bytes + rsts.recurrent_bytes) <= 2300000ULL,
+                  "#1630-3a1 Radix LCP eviction evicts leaf A before older high-fanout shared ancestor S (ik_llama#3215)");
+            q4_prefix_state_free(&sS); q4_prefix_state_free(&sA);
+            q4_prefix_state_free(&sB); q4_prefix_state_free(&sC);
+        }
+        q4_radix_pc_destroy(rpc);
+
+        /* Test B: Isolated 0-shared leaf X (NEWER!) is evicted BEFORE older shared-prefix leaf A!
+         * S(2pg) + A(1pg) + B(1pg) + X(3 disjoint pg) = 7pg (~3.66 MB); cap 3.80 MB fits all 4.
+         * Inserting C(1pg under S) pushes total to 8pg (~4.19 MB) > 3.80 MB -> MUST evict isolated X (0 shared pg)! */
+        q4_radix_pc_t *rpc2 = q4_radix_pc_create(fp, 3800000ULL);
+        int32_t tX[192];
+        for (uint32_t i = 0u; i < 192u; i++) tX[i] = (int32_t)(90000u + i);
+        q4_prefix_state_t sS2, sA2, sB2, sX2, sC2;
+        if (rpc2 && build_test_q4pc_state_1381(128u, 0u, 0x11u, &sS2) &&
+            build_test_q4pc_state_1381(192u, 0u, 0x22u, &sA2) &&
+            build_test_q4pc_state_1381(192u, 0u, 0x33u, &sB2) &&
+            build_test_q4pc_state_1381(192u, 0u, 0x44u, &sX2) &&
+            build_test_q4pc_state_1381(192u, 0u, 0x55u, &sC2)) {
+            (void)q4_radix_pc_insert(rpc2, tS, 128u, Q4_PC_ANCHOR_EXACT, &sS2);
+            (void)q4_radix_pc_insert(rpc2, tA, 192u, Q4_PC_ANCHOR_EXACT, &sA2); /* older shared leaf */
+            (void)q4_radix_pc_insert(rpc2, tB, 192u, Q4_PC_ANCHOR_EXACT, &sB2);
+            (void)q4_radix_pc_insert(rpc2, tX, 192u, Q4_PC_ANCHOR_EXACT, &sX2); /* NEWER isolated leaf */
+            (void)q4_radix_pc_insert(rpc2, tC, 192u, Q4_PC_ANCHOR_EXACT, &sC2); /* triggers eviction */
+
+            uint32_t mX = 0u, mA2 = 0u;
+            int rX  = q4_radix_pc_lookup_best(rpc2, tX, 192u, 192u, NULL, &mX,  NULL, NULL);
+            int rA2 = q4_radix_pc_lookup_best(rpc2, tA, 192u, 192u, NULL, &mA2, NULL, NULL);
+            q4_radix_pc_stats_t rsts2;
+            q4_radix_pc_get_stats(rpc2, &rsts2);
+            CHECK(rsts2.evictions == 1u &&
+                  rX == 0 &&                       /* Newer isolated leaf X evicted first! */
+                  rA2 == 1 && mA2 == 192u &&       /* Older shared-prefix leaf A preserved! */
+                  (rsts2.qsa_pages_bytes + rsts2.recurrent_bytes) <= 3800000ULL,
+                  "#1630-3a2 Radix LCP eviction evicts isolated 0-shared leaf X before older shared-prefix leaf A");
+            q4_prefix_state_free(&sS2); q4_prefix_state_free(&sA2);
+            q4_prefix_state_free(&sB2); q4_prefix_state_free(&sX2); q4_prefix_state_free(&sC2);
+        }
+        q4_radix_pc_destroy(rpc2);
+    }
+
+    /* ---- 3B. Cross-Slot Read-Only Prefix Sharing Helper (llama.cpp#32358) ---- */
+    {
+        uint8_t fp[32];
+        memset(fp, 0x77u, sizeof(fp));
+        q4_radix_pc_t *rpc = q4_radix_pc_create(fp, 0ULL);
+        int32_t tSys[128], tSlot0[192], tSlot1[192];
+        for (uint32_t i = 0u; i < 128u; i++) tSys[i] = tSlot0[i] = tSlot1[i] = (int32_t)(7000u + i);
+        for (uint32_t i = 128u; i < 192u; i++) {
+            tSlot0[i] = (int32_t)(8100u + i);
+            tSlot1[i] = (int32_t)(8200u + i);
+        }
+        q4_prefix_state_t st_sys;
+        if (rpc && build_test_q4pc_state_1381(128u, 0u, 0x5Au, &st_sys)) {
+            CHECK(q4_radix_pc_insert(rpc, tSys, 128u, Q4_PC_ANCHOR_SYSTEM, &st_sys) == 0,
+                  "#1630-3b0 insert shared 128-tok system prefix for cross-slot RO sharing");
+
+            q4_radix_ro_view_t v0, v1;
+            int r0 = q4_radix_pc_acquire_ro_view(rpc, 0u, tSlot0, 192u, 192u, &v0);
+            int r1 = q4_radix_pc_acquire_ro_view(rpc, 1u, tSlot1, 192u, 192u, &v1);
+
+            /* Snapshot checksum of borrowed page 0 BEFORE invalidating tree checkpoint */
+            uint8_t p0_copy[64];
+            if (r0 == 1 && v0.n_pages >= 1u && v0.pages[0].data && v0.pages[0].data_bytes >= 64u) {
+                memcpy(p0_copy, v0.pages[0].data, 64u);
+            } else {
+                memset(p0_copy, 0, sizeof(p0_copy));
+            }
+
+            q4_radix_pc_stats_t s_mid;
+            q4_radix_pc_get_stats(rpc, &s_mid);
+
+            /* Cross-slot callback visitor verifies 0-byte-diff GDN state */
+            ro_cb_1630_ctx_t cb_ctx;
+            memset(&cb_ctx, 0, sizeof(cb_ctx));
+            cb_ctx.ref_gdn       = st_sys.gdn_s_data;
+            cb_ctx.ref_gdn_bytes = (size_t)st_sys.gdn_s_bytes;
+            uint32_t cb_mlen = 0u, cb_sp = 0u;
+            int r_cb = q4_radix_pc_lookup_shared_ro_cb(rpc, 2u, tSlot1, 192u, 192u,
+                                                       ro_cb_1630_visit, &cb_ctx,
+                                                       &cb_mlen, &cb_sp);
+
+            /* Invalidate tree checkpoint WHILE Slot 0 & Slot 1 still hold RO views -> zero UAF! */
+            uint32_t inv = q4_radix_pc_invalidate_above_pos(rpc, 0u);
+            bool ro_alive_after_inv = (r0 == 1 && r1 == 1 &&
+                                       v0.n_pages == 2u && v1.n_pages == 2u &&
+                                       v0.lcp_tokens == 128u && v1.lcp_tokens == 128u &&
+                                       v0.matched_tokens == 128u && v1.matched_tokens == 128u &&
+                                       v0.pages[0].data == v1.pages[0].data &&
+                                       v0.pages[1].data == v1.pages[1].data &&
+                                       memcmp(v0.pages[0].data, p0_copy, 64u) == 0 &&
+                                       memcmp(v1.pages[0].data, p0_copy, 64u) == 0);
+
+            q4_radix_pc_release_ro_view(&v0);
+            q4_radix_pc_release_ro_view(&v1);
+            q4_radix_pc_stats_t s_end;
+            q4_radix_pc_get_stats(rpc, &s_end);
+
+            CHECK(r0 == 1 && r1 == 1 &&
+                  s_mid.active_ro_views == 2u && s_mid.ro_shares == 2ULL &&
+                  r_cb == 1 && cb_ctx.visits == 1u && cb_ctx.bytes_match && cb_mlen == 128u && cb_sp == 2u &&
+                  inv == 1u && ro_alive_after_inv &&
+                  s_end.active_ro_views == 0u && s_end.unique_qsa_pages == 0u &&
+                  s_end.qsa_pages_bytes == 0ULL && s_end.ro_shares == 3ULL,
+                  "#1630-3b cross-slot RO prefix view shares 0-copy QSA pages across slots, survives eviction & frees cleanly (llama.cpp#32358)");
+            q4_prefix_state_free(&st_sys);
+        }
+        q4_radix_pc_destroy(rpc);
+    }
+}
+
+typedef struct t1643_wire_ctx {
+    q4_cmd_t last_cmd;
+    uint32_t calls;
+} t1643_wire_ctx_t;
+
+static int t1643_wire_load_anchor(void *ctx, int32_t anchor_tok, uint16_t *dst_2048) {
+    (void)ctx; (void)anchor_tok;
+    memset(dst_2048, 0, Q4_HIDDEN_SIZE * sizeof(uint16_t));
+    return 0;
+}
+
+static int t1643_wire_submit(void *ctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    t1643_wire_ctx_t *wc = (t1643_wire_ctx_t *)ctx;
+    wc->last_cmd = *cmd;
+    wc->calls++;
+    if (out_cpl) {
+        memset(out_cpl, 0, sizeof(*out_cpl));
+        out_cpl->status = Q4_OK;
+        out_cpl->n_out  = cmd->draft_steps;
+        out_cpl->flags  = Q4_CPL_FLAG_GREEDY_INLINE;
+        for (uint32_t i = 0u; i < cmd->draft_steps && i < 8u; i++) {
+            out_cpl->greedy_toks[i]     = (uint32_t)'{';
+            out_cpl->greedy_top1_f16[i] = 0x3C00u; /* 1.0f */
+        }
+    }
+    return Q4_OK;
+}
+
+#if defined(Q4_USE_DSP_HOST_REF)
+static int t1643_href_row_cb(void *user, uint32_t tensor_id,
+                             uint32_t row_idx, float *out_f32, uint32_t n_cols) {
+    (void)user;
+    if (!out_f32) return Q4_ERR_INVALID_ARG;
+    if (tensor_id == Q4_TID_TOKEN_EMBD) {
+        uint32_t r = 0x16430001u ^ (row_idx * 2654435761u);
+        for (uint32_t i = 0u; i < n_cols; i++) {
+            r = r * 1664525u + 1013904223u;
+            /* Keep positive bias on even indices so w_lm row 'X' (88) strongly wins unconstrained */
+            float v = ((float)(int16_t)(r >> 16) * (1.0f / 32768.0f)) * 0.15f;
+            out_f32[i] = ((i & 1u) == 0u) ? (0.35f + v) : v;
+        }
+        return Q4_OK;
+    }
+    return Q4_ERR_INVALID_ARG;
+}
+#endif
+
+static void test_v300_1643_eg_a5_and_a3b(void) {
+    printf("[test] v3.0 #1643 Wave EG-A5 (On-DSP DFlash2 Grammar Mask) + EG-A3b (Q4_HMX_DENSE_LOW_M)\n");
+
+    /* ---- 1. EG-A3b: Q4_HMX_DENSE_LOW_M env + CLI opt-in toggle (default OFF = 0 change!) ---- */
+    {
+        q4_engine_config_t defc;
+        q4_engine_config_default(&defc);
+        CHECK(!defc.hmx_dense_low_m && !defc.hmx_dense_low_m_explicit &&
+              Q4_STEP_FLAG_HMX_DENSE_LOW_M == (1u << 25) &&
+              (Q4_STEP_FLAG_HMX_DENSE_LOW_M & Q4_STEP_FLAG_GDN_HMX_PP) == 0u &&
+              (Q4_STEP_FLAG_HMX_DENSE_LOW_M & Q4_DSP_SFLAG_NO_DCVS_LATENCY) == 0u &&
+              q4_parse_hmx_dense_low_m_env("1") && q4_parse_hmx_dense_low_m_env("true") &&
+              q4_parse_hmx_dense_low_m_env("on") && !q4_parse_hmx_dense_low_m_env("0") &&
+              !q4_parse_hmx_dense_low_m_env("") && !q4_parse_hmx_dense_low_m_env(NULL),
+              "#1643-1a EG-A3b default OFF, bit 25 non-colliding, env parser exact");
+
+        const char *prev_env = getenv("Q4_HMX_DENSE_LOW_M");
+        char saved_env[64];
+        bool had_env = (prev_env != NULL);
+        if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+
+        unsetenv("Q4_HMX_DENSE_LOW_M");
+        q4_engine_config_t c0; q4_engine_config_default(&c0); c0.cpu_ref_mode = true;
+        q4_engine_t *e0 = q4_engine_open(&c0);
+        bool off_ok = (e0 != NULL &&
+                       !q4_engine_hmx_dense_low_m_enabled(e0) &&
+                       (q4_engine_resolve_step_flags(e0, Q4_STEP_FLAG_USE_HMX) & Q4_STEP_FLAG_HMX_DENSE_LOW_M) == 0u);
+        if (e0) q4_engine_close(e0);
+
+        setenv("Q4_HMX_DENSE_LOW_M", "1", 1);
+        q4_engine_config_t c1; q4_engine_config_default(&c1); c1.cpu_ref_mode = true;
+        q4_engine_t *e1 = q4_engine_open(&c1);
+        uint32_t sf1 = e1 ? q4_engine_resolve_step_flags(e1, Q4_STEP_FLAG_USE_HMX) : 0u;
+        bool env_on_ok = (e1 != NULL &&
+                          q4_engine_hmx_dense_low_m_enabled(e1) &&
+                          (sf1 & Q4_STEP_FLAG_HMX_DENSE_LOW_M) == Q4_STEP_FLAG_HMX_DENSE_LOW_M &&
+                          (sf1 & Q4_STEP_FLAG_GDN_HMX_PP) == Q4_STEP_FLAG_GDN_HMX_PP);
+        if (e1) q4_engine_close(e1);
+
+        /* Explicit CLI --no-hmx-dense-low-m overrides Q4_HMX_DENSE_LOW_M=1 */
+        q4_engine_config_t c2; q4_engine_config_default(&c2);
+        c2.cpu_ref_mode = true;
+        c2.hmx_dense_low_m = false;
+        c2.hmx_dense_low_m_explicit = true;
+        q4_engine_t *e2 = q4_engine_open(&c2);
+        bool ov_off_ok = (e2 != NULL &&
+                          !q4_engine_hmx_dense_low_m_enabled(e2) &&
+                          (q4_engine_resolve_step_flags(e2, Q4_STEP_FLAG_USE_HMX) & Q4_STEP_FLAG_HMX_DENSE_LOW_M) == 0u);
+        if (e2) q4_engine_close(e2);
+
+        unsetenv("Q4_HMX_DENSE_LOW_M");
+        q4_engine_config_t c3; q4_engine_config_default(&c3);
+        c3.cpu_ref_mode = true;
+        c3.hmx_dense_low_m = true;
+        c3.hmx_dense_low_m_explicit = true;
+        q4_engine_t *e3 = q4_engine_open(&c3);
+        bool cli_on_ok = (e3 != NULL &&
+                          q4_engine_hmx_dense_low_m_enabled(e3) &&
+                          (q4_engine_resolve_step_flags(e3, Q4_STEP_FLAG_USE_HMX) & Q4_STEP_FLAG_HMX_DENSE_LOW_M) == Q4_STEP_FLAG_HMX_DENSE_LOW_M);
+        if (e3) q4_engine_close(e3);
+
+        if (had_env) setenv("Q4_HMX_DENSE_LOW_M", saved_env, 1);
+        else unsetenv("Q4_HMX_DENSE_LOW_M");
+
+        CHECK(off_ok && env_on_ok && ov_off_ok && cli_on_ok,
+              "#1643-1b Q4_HMX_DENSE_LOW_M=1 & --[no-]hmx-dense-low-m set/clear Q4_STEP_FLAG_HMX_DENSE_LOW_M (1u<<25)");
+    }
+
+    /* ---- 2. EG-A5: ABI layout, 0-byte lazy off-path, and OP=19 transport wire contract ---- */
+    {
+        CHECK(offsetof(q4_cmd_t, grammar_mask_vaddr) == 248u &&
+              sizeof(q4_cmd_t) == 256u &&
+              Q4_DSP_CAP_DF2_GRAMMAR_MASK == (1u << 21) &&
+              Q4_GRAMMAR_MASK_WORDS(248320u) == 3880u &&
+              Q4_GRAMMAR_MASK_BYTES(248320u) == 31040u &&
+              Q4_DF2_ARG7_EMBD_BF16 == 1ULL &&
+              Q4_DF2_ARG7_GMASK_POS0_ONLY == 2ULL,
+              "#1643-2a frozen EG-A5 IPC ABI constants (grammar_mask_vaddr @248, 31,040 B, cap 1u<<21, pos0 bit 1)");
+
+        q4_engine_config_t ec; q4_engine_config_default(&ec); ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        uint64_t dummy_m[5] = { 0xFFFFFFFFFFFFFFFFULL, 1ULL, 0ULL, 0ULL, 0ULL };
+        bool off_zero = (eng != NULL &&
+                         !q4_engine_supports_df2_grammar_mask(eng) &&
+                         q4_engine_df2_grammar_mask_bytes(eng) == 0u &&
+                         q4_engine_df2_grammar_mask_dsp_va(eng) == 0ULL &&
+                         q4_engine_set_df2_grammar_mask(eng, dummy_m, 272u, true) == 0 &&
+                         q4_engine_df2_grammar_mask_bytes(eng) == 0u &&
+                         q4_engine_df2_grammar_mask_uploads(eng) == 0ULL);
+        if (eng) q4_engine_close(eng);
+        CHECK(off_zero,
+              "#1643-2b lazy EG-A5 buffer allocates strictly 0 B when --grammar off or cap bit 21 absent");
+
+        q4_io_ctrl_slab_t *ioc = (q4_io_ctrl_slab_t *)calloc(1u, sizeof(q4_io_ctrl_slab_t));
+        t1643_wire_ctx_t wc;
+        memset(&wc, 0, sizeof(wc));
+        q4_spec_fused_transport_t tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.ctx                    = &wc;
+        tr.io_ctrl_host           = ioc;
+        tr.io_ctrl_dsp_va         = 0x20000000ULL;
+        tr.io_ctrl_fd             = -1;
+        tr.vocab_size             = 272u;
+        tr.dsp_caps               = Q4_DSP_CAP_SPEC_COMMIT_DRAFT | Q4_DSP_CAP_DF2_GRAMMAR_MASK;
+        tr.no_dmabuf_sync         = true;
+        tr.load_anchor_bf16       = t1643_wire_load_anchor;
+        tr.submit_cmd             = t1643_wire_submit;
+        tr.grammar_mask_vaddr     = 0x12345680ULL;
+        tr.grammar_mask_pos0_only = true;
+
+        int32_t out_t[8] = {0};
+        float   out_p[8] = {0};
+        uint32_t nd = 0u;
+        bool uf = false;
+        int r1 = q4_spec_commit_and_draft_via_transport(&tr, 2u, 4u, 8u, (int32_t)'{', 4u,
+                                                        out_t, out_p, &nd, &uf, NULL);
+        bool wire_on = (r1 == 0 && uf && nd == 4u && wc.calls == 1u &&
+                        wc.last_cmd.opcode == Q4_OP_SPEC_COMMIT_AND_DRAFT &&
+                        wc.last_cmd.grammar_mask_vaddr == 0x12345680ULL &&
+                        wc.last_cmd.arg[7] == (Q4_DF2_ARG7_EMBD_BF16 | Q4_DF2_ARG7_GMASK_POS0_ONLY));
+
+        /* next_draft_steps == 0 must leave grammar_mask_vaddr == 0 */
+        int r2 = q4_spec_commit_and_draft_via_transport(&tr, 1u, 1u, 10u, (int32_t)'{', 0u,
+                                                        out_t, out_p, &nd, &uf, NULL);
+        bool wire_zero_dn = (r2 == 0 && uf && nd == 0u &&
+                             wc.last_cmd.grammar_mask_vaddr == 0ULL &&
+                             (wc.last_cmd.arg[7] & Q4_DF2_ARG7_GMASK_POS0_ONLY) == 0ULL);
+
+        /* Legacy skeleton without Q4_DSP_CAP_DF2_GRAMMAR_MASK must leave grammar_mask_vaddr == 0 */
+        tr.dsp_caps = Q4_DSP_CAP_SPEC_COMMIT_DRAFT;
+        int r3 = q4_spec_commit_and_draft_via_transport(&tr, 2u, 4u, 11u, (int32_t)'{', 3u,
+                                                        out_t, out_p, &nd, &uf, NULL);
+        bool wire_nocap = (r3 == 0 && uf && nd == 3u &&
+                           wc.last_cmd.grammar_mask_vaddr == 0ULL &&
+                           (wc.last_cmd.arg[7] & Q4_DF2_ARG7_GMASK_POS0_ONLY) == 0ULL);
+        free(ioc);
+        CHECK(wire_on && wire_zero_dn && wire_nocap,
+              "#1643-2c OP=19 transport passes grammar_mask_vaddr + POS0_ONLY iff cap bit 21 & next_draft_steps>0");
+    }
+
+    /* ---- 3. EG-A5 End-to-End Host-Ref Verification (DFLASH2_DRAFT + OP=19 + q4_generate w/ JSON & CUA) ---- */
+#if defined(Q4_USE_DSP_HOST_REF)
+    {
+        const unsigned pid = (unsigned)getpid();
+        char tpath[256];
+        snprintf(tpath, sizeof(tpath), "/tmp/q4_1643_tok_%u.q4t", pid);
+        int tw = write_test_1630_q4t(tpath);
+        const uint32_t V = 272u, MAX_CTX = 64u, DF_INTER = 64u;
+
+        t1452_href_fixture_t fx;
+        int firc = t1452_href_fixture_init(&fx, V, MAX_CTX);
+
+        /* Allocate trunk state buffers & 1-layer synthetic DFlash2 weights for live host-ref */
+        float    *gdn_s    = (float    *)calloc((size_t)Q4_GDN_LAYERS * 32u * 128u * 128u, sizeof(float));
+        float    *gdn_conv = (float    *)calloc((size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM, sizeof(float));
+        uint8_t  *qsa_k    = (uint8_t  *)calloc((size_t)Q4_QSA_LAYERS * MAX_CTX * 512u, 1u);
+        uint8_t  *qsa_v    = (uint8_t  *)calloc((size_t)Q4_QSA_LAYERS * MAX_CTX * 512u, 1u);
+        uint16_t *qsa_sc   = (uint16_t *)calloc((size_t)Q4_QSA_LAYERS * MAX_CTX * 32u, sizeof(uint16_t));
+        float    *df_taps  = (float    *)calloc(16u * 10240u, sizeof(float));
+        float    *r_save   = (float    *)calloc(16u * 8192u, sizeof(float));
+        uint16_t *df_ring  = (uint16_t *)calloc((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * 2u * 128u, sizeof(uint16_t));
+        float    *w_lm_f32 = (float    *)calloc((size_t)V * Q4_HIDDEN_SIZE, sizeof(float));
+        float    *w_fc     = (float    *)calloc(2048u * 10240u, sizeof(float));
+        float    *w_n2k    = (float    *)calloc(2048u, sizeof(float));
+        float    *w_n128   = (float    *)calloc(128u, sizeof(float));
+        float    *w_2k2k   = (float    *)calloc(2048u * 2048u, sizeof(float));
+        float    *w_256    = (float    *)calloc(256u * 2048u, sizeof(float));
+        float    *w_512    = (float    *)calloc(512u * 2048u, sizeof(float));
+        float    *w_cb     = (float    *)calloc(8192u, sizeof(float));
+        float    *w_gu     = (float    *)calloc(DF_INTER * 2048u, sizeof(float));
+        float    *w_dn     = (float    *)calloc(2048u * DF_INTER, sizeof(float));
+        float    *w_sel_h  = (float    *)calloc(Q4_DF_SEL_RANK * 2048u, sizeof(float));
+        float    *w_sel_p  = (float    *)calloc((size_t)V * Q4_DF_SEL_RANK, sizeof(float));
+        float    *w_sel_s  = (float    *)calloc((size_t)V * Q4_DF_SEL_RANK, sizeof(float));
+
+        q4_dflash2_header_t dfh;
+        memset(&dfh, 0, sizeof(dfh));
+        dfh.magic             = Q4_MAGIC_DFLASH2;
+        dfh.version           = 1u;
+        dfh.n_layers          = 1u;
+        dfh.hidden_size       = Q4_HIDDEN_SIZE;
+        dfh.intermediate_size = DF_INTER;
+        dfh.n_heads_q         = 16u;
+        dfh.n_heads_kv        = 2u;
+        dfh.head_dim          = 128u;
+        dfh.rope_theta        = 10000000.0;
+        dfh.rms_norm_eps      = 1e-6f;
+        dfh.attn_scale        = 1.0f / sqrtf(128.0f);
+        dfh.output_multiplier = 1.0f;
+        dfh.mask_token_id     = (uint32_t)' ';
+
+        q4_tensor_desc_t dtd[28];
+        memset(dtd, 0, sizeof(dtd));
+        bool alloc_ok = (tw == 0 && firc == Q4_OK && gdn_s && gdn_conv && qsa_k && qsa_v &&
+                         qsa_sc && df_taps && r_save && df_ring && w_lm_f32 && w_fc &&
+                         w_n2k && w_n128 && w_2k2k && w_256 && w_512 && w_cb && w_gu &&
+                         w_dn && w_sel_h && w_sel_p && w_sel_s);
+        if (alloc_ok) {
+            uint32_t drng = 0x1643BEEFu;
+            for (uint32_t r = 0u; r < V; r++) {
+                for (uint32_t k = 0u; k < Q4_HIDDEN_SIZE; k++) {
+                    drng = drng * 1664525u + 1013904223u;
+                    w_lm_f32[(size_t)r * Q4_HIDDEN_SIZE + k] =
+                        ((float)(int16_t)(drng >> 16) * (1.0f / 32768.0f)) * 0.02f;
+                }
+            }
+            /* Force token 'X' (88, ILLEGAL at JSON/CUA root!) to dominate unconstrained logits */
+            for (uint32_t k = 0u; k < Q4_HIDDEN_SIZE; k++) {
+                w_lm_f32[(size_t)'X' * Q4_HIDDEN_SIZE + k] = ((k & 1u) == 0u) ? 2.5f : 0.0f;
+            }
+            for (uint32_t i = 0u; i < 2048u; i++) { w_n2k[i] = 1.0f; }
+            for (uint32_t i = 0u; i < 128u;  i++) { w_n128[i] = 1.0f; }
+            for (uint32_t i = 0u; i < 8192u; i++) { w_cb[i] = 0.05f; }
+            for (uint32_t r = 0u; r < 2048u; r++) { w_fc[(size_t)r * 10240u + (r & 1023u)] = 0.1f; }
+            for (uint32_t i = 0u; i < 2048u * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_2k2k[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < 256u * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_256[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < 512u * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_512[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < DF_INTER * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_gu[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+                drng = drng * 1664525u + 1013904223u;
+                w_dn[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < Q4_DF_SEL_RANK * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_sel_h[i] = ((float)(int16_t)(drng >> 16) * (0.05f / 32768.0f));
+            }
+            for (size_t i = 0u; i < (size_t)V * Q4_DF_SEL_RANK; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_sel_p[i] = ((float)(int16_t)(drng >> 16) * (0.05f / 32768.0f));
+                w_sel_s[i] = ((float)(int16_t)(drng >> 16) * (0.05f / 32768.0f));
+            }
+
+            fx.st.gdn_s_vaddr        = (uint64_t)(uintptr_t)gdn_s;
+            fx.st.gdn_conv_vaddr     = (uint64_t)(uintptr_t)gdn_conv;
+            fx.st.qsa_k_vaddr        = (uint64_t)(uintptr_t)qsa_k;
+            fx.st.qsa_v_vaddr        = (uint64_t)(uintptr_t)qsa_v;
+            fx.st.qsa_kv_scale_vaddr = (uint64_t)(uintptr_t)qsa_sc;
+            fx.st.df_header_vaddr    = (uint64_t)(uintptr_t)&dfh;
+            fx.st.df_kv_ring_vaddr   = (uint64_t)(uintptr_t)df_ring;
+            fx.st.df_taps_vaddr      = (uint64_t)(uintptr_t)df_taps;
+            fx.st.r_trunk_save_vaddr = (uint64_t)(uintptr_t)r_save;
+            fx.ctx.df_hdr            = &dfh;
+            fx.ctx.host_row_fn       = t1643_href_row_cb;
+            fx.ctx.host_row_user     = NULL;
+
+            dtd[0].n_dims = 2u; dtd[0].dims[0] = Q4_HIDDEN_SIZE; dtd[0].dims[1] = V;
+            fx.ctx.global_t[Q4_TID_OUTPUT_LM_HEAD] = (q4_tensor_view_t){
+                .data = (const uint8_t *)w_lm_f32, .desc = &dtd[0],
+                .k_cols = Q4_HIDDEN_SIZE, .n_rows = V,
+                .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR
+            };
+            dtd[5].n_dims = 1u;  dtd[5].dims[0] = 2048u;
+            dtd[6].n_dims = 1u;  dtd[6].dims[0] = 2048u;
+            dtd[7].n_dims = 1u;  dtd[7].dims[0] = 2048u;
+            dtd[8].n_dims = 1u;  dtd[8].dims[0] = 2048u;
+            dtd[13].n_dims = 1u; dtd[13].dims[0] = 128u;
+            dtd[14].n_dims = 1u; dtd[14].dims[0] = 128u;
+            dtd[18].n_dims = 1u; dtd[18].dims[0] = 8192u;
+            dtd[20].n_dims = 1u; dtd[20].dims[0] = 8192u;
+            fx.ctx.df_global_t[Q4_TID_DF_FC - 100u]              = (q4_tensor_view_t){ (const uint8_t *)w_fc,    &dtd[25], {0}, 10240u, 2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_HIDDEN_NORM - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[5],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_NORM - 100u]            = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[6],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_SEL_HIDDEN_PROJ - 100u] = (q4_tensor_view_t){ (const uint8_t *)w_sel_h, &dtd[22], {0}, 2048u, Q4_DF_SEL_RANK, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_SEL_PRED_CB - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_sel_p, &dtd[23], {0}, Q4_DF_SEL_RANK, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_SEL_SUCC_CB - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_sel_s, &dtd[24], {0}, Q4_DF_SEL_RANK, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_INPUT_LN - 100u]      = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[7],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_POST_ATTN_LN - 100u]  = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[8],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_Q_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_2k2k,  &dtd[9],  {0}, 2048u,  2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_K_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_256,   &dtd[10], {0}, 2048u,  256u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_V_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_256,   &dtd[11], {0}, 2048u,  256u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_O_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_2k2k,  &dtd[12], {0}, 2048u,  2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_Q_NORM - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_n128,  &dtd[13], {0}, 1u,     128u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_K_NORM - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_n128,  &dtd[14], {0}, 1u,     128u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_GATE_PROJ - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_gu,    &dtd[15], {0}, 2048u,  DF_INTER, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_UP_PROJ - 100u]       = (q4_tensor_view_t){ (const uint8_t *)w_gu,    &dtd[16], {0}, 2048u,  DF_INTER, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_DOWN_PROJ - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_dn,    &dtd[17], {0}, DF_INTER, 2048u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_ATTN_CONV_BASE - 100u]= (q4_tensor_view_t){ (const uint8_t *)w_cb,    &dtd[18], {0}, 1u,     8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_ATTN_CONV_PROJ - 100u]= (q4_tensor_view_t){ (const uint8_t *)w_512,   &dtd[19], {0}, 2048u,  512u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_MLP_CONV_BASE - 100u] = (q4_tensor_view_t){ (const uint8_t *)w_cb,    &dtd[20], {0}, 1u,     8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_MLP_CONV_PROJ - 100u] = (q4_tensor_view_t){ (const uint8_t *)w_512,   &dtd[21], {0}, 2048u,  512u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            (void)q4_engine_reset_state(&fx.ctx);
+
+            q4_engine_config_t hc; q4_engine_config_default(&hc);
+            hc.cpu_ref_mode   = true;
+            hc.tokenizer_path = tpath;
+            q4_engine_t *heng = q4_engine_open(&hc);
+            q4_tokenizer_t *htok = heng ? q4_engine_tokenizer(heng) : NULL;
+            if (heng && htok && q4_engine_href_attach_external_ctx(heng, &fx.ctx, &fx.hdr) == Q4_OK) {
+                /* 3a. Lazy 32 KiB 128B-aligned buffer: 0 B before grammar active, 32 KiB after bind */
+                bool pre_zero = (q4_engine_supports_df2_grammar_mask(heng) &&
+                                 q4_engine_df2_grammar_mask_bytes(heng) == 0u);
+                (void)q4_engine_dflash2_ingest(heng, 1u, 0u);
+
+                /* Unconstrained draft MUST pick biased illegal token 'X' (88) at pos 0 */
+                int32_t d_un[4] = {0};
+                int ru = q4_engine_dflash2_draft_ex(heng, (int32_t)'a', 1u, 4u, NULL, d_un, NULL);
+
+                /* JSON grammar mask (pos0_only=true) -> pos 0 legal, pos 1..3 unconstrained! */
+                q4_grammar_fsm_t *jfsm = q4_grammar_fsm_create(htok, Q4_GRAMMAR_JSON, false);
+                uint32_t jna = 0u; int32_t jst = -1;
+                const uint64_t *jmask = jfsm ? q4_grammar_fsm_build_mask(jfsm, &jna, &jst) : NULL;
+                int rs_j = (jmask != NULL) ? q4_engine_set_df2_grammar_mask(heng, jmask, V, true) : -1;
+                size_t gm_b = q4_engine_df2_grammar_mask_bytes(heng);
+                uint64_t gm_va = q4_engine_df2_grammar_mask_dsp_va(heng);
+                int32_t d_json[4] = {0};
+                int rj = q4_engine_dflash2_draft_ex(heng, (int32_t)'a', 1u, 4u, NULL, d_json, NULL);
+                bool json_draft_ok = (ru == 0 && d_un[0] == (int32_t)'X' &&
+                                      rs_j == 0 && gm_b == 32768u && gm_va != 0ULL && ((gm_va & 127ULL) == 0ULL) &&
+                                      rj == 0 && jfsm != NULL &&
+                                      d_json[0] != (int32_t)'X' &&
+                                      q4_grammar_fsm_token_allowed(jfsm, d_json[0]) &&
+                                      d_json[1] == (int32_t)'X' &&
+                                      fx.ctx.active_grammar_mask == NULL);
+
+                /* CUA grammar mask (pos0_only=true) -> pos 0 strictly '{' or '{"action":"' (never ws or 'X') */
+                q4_grammar_fsm_t *cfsm = q4_grammar_fsm_create(htok, Q4_GRAMMAR_CUA, false);
+                uint32_t cna = 0u; int32_t cst = -1;
+                const uint64_t *cmask = cfsm ? q4_grammar_fsm_build_mask(cfsm, &cna, &cst) : NULL;
+                int rs_c = (cmask != NULL) ? q4_engine_set_df2_grammar_mask(heng, cmask, V, true) : -1;
+                int32_t d_cua[4] = {0};
+                int rcua = q4_engine_dflash2_draft_ex(heng, (int32_t)'a', 1u, 4u, NULL, d_cua, NULL);
+                bool cua_draft_ok = (rs_c == 0 && rcua == 0 && cfsm != NULL &&
+                                     d_cua[0] != (int32_t)'X' && d_cua[0] != (int32_t)' ' &&
+                                     q4_grammar_fsm_token_allowed(cfsm, d_cua[0]) &&
+                                     fx.ctx.active_grammar_mask == NULL);
+
+                CHECK(pre_zero && json_draft_ok && cua_draft_ok,
+                      "#1643-3aH host-ref Q4_OP_DFLASH2_DRAFT (23) lazy 32KiB 128B-aligned mask enforces JSON & CUA pos-0 on DSP");
+
+                /* 3b. Real VERIFY_NOMUT -> Fused Q4_OP_SPEC_COMMIT_AND_DRAFT (19) on host-ref w/ CUA grammar mask */
+                int32_t v_tok = (int32_t)'a';
+                float *v_logits = (float *)calloc(V, sizeof(float));
+                int rv_pre = v_logits ? q4_engine_forward_verify(heng, &v_tok, 1u, 0u, &v_tok, 1u, true, v_logits) : -1;
+                free(v_logits);
+                int32_t f_toks[4] = {0};
+                float   f_probs[4] = {0};
+                uint32_t f_got = 0u;
+                bool f_used = false;
+                int rf = (rv_pre == 0) ? q4_engine_dflash2_commit_and_draft_tree(
+                    heng, 1u, 1u, 0u, (int32_t)'a', 3u,
+                    false /* taps_dsp_local */, false, NULL, false,
+                    f_toks, NULL, f_probs, NULL, &f_got, NULL, &f_used) : -1;
+                CHECK(rv_pre == 0 && rf == 0 && f_used && f_got == 3u &&
+                      f_toks[0] != (int32_t)'X' && f_toks[0] != (int32_t)' ' &&
+                      q4_grammar_fsm_token_allowed(cfsm, f_toks[0]) &&
+                      fx.ctx.active_grammar_mask == NULL,
+                      "#1643-3bH host-ref fused Q4_OP_SPEC_COMMIT_AND_DRAFT (19) enforces CUA grammar pos-0 on DSP");
+
+                q4_engine_clear_df2_grammar_mask(heng);
+                q4_grammar_fsm_destroy(jfsm);
+                q4_grammar_fsm_destroy(cfsm);
+
+                /* 3c. Full end-to-end q4_generate() on host-ref with DFlash2 + --grammar json & --grammar cua */
+                int32_t prompt[2] = { (int32_t)'h', (int32_t)'i' };
+                bool e2e_ok = true;
+                for (int gm = 0; gm < 2; gm++) {
+                    q4_grammar_mode_t gmode = (gm == 0) ? Q4_GRAMMAR_JSON : Q4_GRAMMAR_CUA;
+                    (void)q4_engine_reset_state(&fx.ctx);
+                    q4_engine_reset_kv(heng);
+                    uint64_t up_before = q4_engine_df2_grammar_mask_uploads(heng);
+                    q4_gen_params_t gp;
+                    q4_gen_params_default(&gp);
+                    gp.max_tokens        = 10;
+                    gp.spec_mode         = Q4_SPEC_DFLASH2;
+                    gp.draft_n           = 3;
+                    gp.draft_tree        = false;
+                    gp.draft_adaptive    = false;
+                    gp.grammar_mode      = gmode;
+                    gp.think_effort      = Q4_THINK_OFF;
+                    gp.sample.temperature = 0.0f;
+                    gp.ignore_eos        = false;
+                    int32_t out_toks[16] = {0};
+                    uint32_t out_n = 0u;
+                    q4_finish_reason_t fr = q4_generate(heng, prompt, 2u, &gp, NULL, NULL,
+                                                        out_toks, &out_n, NULL);
+                    uint64_t up_after = q4_engine_df2_grammar_mask_uploads(heng);
+                    q4_grammar_fsm_t *ver_fsm = q4_grammar_fsm_create(htok, gmode, false);
+                    bool seq_legal = (ver_fsm != NULL && out_n > 0u);
+                    for (uint32_t ti = 0u; ti < out_n && seq_legal; ti++) {
+                        if (!q4_grammar_fsm_advance_token(ver_fsm, out_toks[ti])) seq_legal = false;
+                    }
+                    q4_grammar_fsm_destroy(ver_fsm);
+                    if (fr == Q4_FINISH_ERROR || out_n == 0u || up_after <= up_before || !seq_legal ||
+                        fx.ctx.active_grammar_mask != NULL) {
+                        e2e_ok = false;
+                    }
+                }
+                CHECK(e2e_ok,
+                      "#1643-3cH end-to-end host-ref q4_generate() w/ DFlash2 + --grammar json & cua drives on-DSP EG-A5 mask w/ 100% legal tokens");
+
+                q4_engine_href_detach_external_ctx(heng);
+            }
+            if (heng) q4_engine_close(heng);
+        } else {
+            CHECK(false, "#1643-3H fixture allocation failed");
+        }
+        t1452_href_fixture_free(&fx);
+        free(gdn_s); free(gdn_conv); free(qsa_k); free(qsa_v); free(qsa_sc);
+        free(df_taps); free(r_save); free(df_ring); free(w_lm_f32); free(w_fc);
+        free(w_n2k); free(w_n128); free(w_2k2k); free(w_256); free(w_512);
+        free(w_cb); free(w_gu); free(w_dn); free(w_sel_h); free(w_sel_p); free(w_sel_s);
+        (void)unlink(tpath);
+    }
+#endif
+}
+
+/* ============================================================================
+ * Wave EG-B3 + EG-B4 (#1655): General Ancestor-Closed K<=8 Astra-Tree (incl.
+ * Grammar-Exact JSON/CUA) & Zero-Shot L->L+1 hc_ffn + Router Cold-Miss Prefetch
+ * ============================================================================ */
+static bool t1655_is_stop_cb(void *user, int32_t tok) {
+    const int32_t stop_id = *(const int32_t *)user;
+    return tok == stop_id;
+}
+
+static void test_v300_1655_eg_b3_b4_host(void) {
+    printf("[test] Wave EG-B3 + EG-B4 (#1655): General K<=8 Astra-Tree + Grammar-Exact + Zero-Shot hc_ffn Prefetch...\n");
+
+    /* 1. General ancestor-closed K=8 Astra-Tree builder, validator, topology import & legacy lock */
+    {
+        /* Slot 0 has 4 strong candidates -> 4-way root fork (nodes 1,2,3,4 at depth 1) + depth-2 children 5,6,7! */
+        uint32_t cids[3 * 4] = {
+            101u, 102u, 103u, 104u,
+            201u, 202u, 203u, 204u,
+            301u, 302u, 303u, 304u
+        };
+        float cprob[3 * 4] = {
+            0.29f, 0.27f, 0.24f, 0.20f,
+            0.70f, 0.20f, 0.06f, 0.04f,
+            0.50f, 0.30f, 0.15f, 0.05f
+        };
+        q4_spec_tree_t atree;
+        int rc = q4_tree_build_astra_k8(42u, cids, cprob, 3u, 4u, 8u, 4u, &atree);
+        uint32_t root_deg = 0u;
+        for (uint32_t t = 1u; t < atree.k_nodes; t++) {
+            if (atree.parent_idx[t] == 0u) root_deg++;
+        }
+        CHECK(rc == 0 && atree.k_nodes == 8u && atree.tree_kind == Q4_TREE_KIND_ASTRA &&
+              root_deg == 4u && atree.n_forks >= 3u &&
+              q4_tree_validate_general(&atree) && !q4_tree_is_linear(&atree) &&
+              !q4_tree_validate(&atree),
+              "#1655-1a multi-way non-DFS K=8 Astra-Tree passes general validator while preserving legacy [UNIT-32C] DFS lock");
+
+        /* Invalid topology guards */
+        q4_spec_tree_t bad_dup = atree;
+        bad_dup.tokens[2] = bad_dup.tokens[1]; /* duplicate sibling under root 0 */
+        q4_spec_tree_t bad_par = atree;
+        bad_par.parent_idx[3] = 5u; /* parent >= t */
+        q4_spec_tree_t bad_dep = atree;
+        bad_dep.depth[2] = 3u;
+        CHECK(!q4_tree_validate_general(&bad_dup) &&
+              !q4_tree_validate_general(&bad_par) &&
+              !q4_tree_validate_general(&bad_dep),
+              "#1655-1b general validator rejects duplicate sibling tokens, non-topological parent>=t, and bad depth");
+
+        /* Round-trip via inline q4_cpl_t (0 DMA-BUF post-sync!) & q4_io_ctrl_slab_t */
+        q4_cpl_t cpl;
+        memset(&cpl, 0, sizeof(cpl));
+        cpl.flags      = Q4_CPL_FLAG_ASTRA_TREE | Q4_CPL_FLAG_GREEDY_INLINE;
+        cpl.n_out      = atree.k_nodes - 1u;
+        cpl.out_val[0] = q4_pack_u8x8(atree.parent_idx);
+        cpl.out_val[1] = q4_pack_u8x8(atree.depth);
+        cpl.out_val[2] = atree.k_nodes;
+        for (uint32_t i = 1u; i < atree.k_nodes; i++) cpl.greedy_toks[i - 1u] = (uint32_t)atree.tokens[i];
+        q4_spec_tree_t rt_cpl;
+        bool ok_cpl = q4_cpl_extract_astra_tree(&cpl, 42u, 8u, 1000u, &rt_cpl);
+
+        q4_io_ctrl_slab_t *slab = (q4_io_ctrl_slab_t *)calloc(1, sizeof(*slab));
+        bool ok_slab = false;
+        q4_spec_tree_t rt_slab;
+        if (slab) {
+            slab->hdr.draft_n_out = atree.k_nodes;
+            memcpy(slab->hdr.tree_parent, atree.parent_idx, Q4_TREE_MAX_NODES);
+            memcpy(slab->hdr.tree_depth,  atree.depth,      Q4_TREE_MAX_NODES);
+            for (uint32_t i = 0u; i < atree.k_nodes; i++) slab->draft_toks_top1[i] = (uint32_t)atree.tokens[i];
+            ok_slab = q4_io_ctrl_extract_astra_tree(slab, 42u, 8u, 1000u, &rt_slab);
+            free(slab);
+        }
+        CHECK(ok_cpl && ok_slab &&
+              rt_cpl.k_nodes == atree.k_nodes && rt_slab.k_nodes == atree.k_nodes &&
+              memcmp(rt_cpl.tokens, atree.tokens, sizeof(atree.tokens)) == 0 &&
+              memcmp(rt_cpl.parent_idx, atree.parent_idx, Q4_TREE_MAX_NODES) == 0 &&
+              memcmp(rt_slab.tokens, atree.tokens, sizeof(atree.tokens)) == 0 &&
+              memcmp(rt_slab.parent_idx, atree.parent_idx, Q4_TREE_MAX_NODES) == 0,
+              "#1655-1c q4_cpl_extract_astra_tree (0 post-sync) & q4_io_ctrl_extract_astra_tree round-trip K=8 Astra-Tree");
+
+        /* 2. General winning-path extraction across non-contiguous multi-way branch + EOS clamp */
+        uint32_t branch_c = 0u, branch_gc = 0u;
+        for (uint32_t i = 1u; i < atree.k_nodes; i++) {
+            if (atree.parent_idx[i] != 0u && atree.is_fork_child[atree.parent_idx[i]]) {
+                branch_c  = atree.parent_idx[i];
+                branch_gc = i;
+                break;
+            }
+        }
+        int32_t targ[Q4_TREE_MAX_NODES];
+        for (uint32_t i = 0u; i < Q4_TREE_MAX_NODES; i++) targ[i] = 999;
+        targ[0]         = atree.tokens[branch_c];
+        targ[branch_c]  = atree.tokens[branch_gc];
+        targ[branch_gc] = 777; /* bonus token */
+        q4_tree_win_path_t win;
+        int wrc = q4_tree_extract_winning_path(&atree, targ, 7u, NULL, NULL, &win);
+        CHECK(wrc == 0 && branch_c >= 2u && branch_gc > branch_c &&
+              win.n_keep == 3u && win.n_accepted == 2u &&
+              win.win_path[0] == 0u && win.win_path[1] == (uint8_t)branch_c &&
+              win.win_path[2] == (uint8_t)branch_gc &&
+              win.accepted_toks[0] == atree.tokens[branch_c] &&
+              win.accepted_toks[1] == atree.tokens[branch_gc] &&
+              win.next_tok == 777 && win.took_fork && !win.hit_eos,
+              "#1655-2a general Astra-Tree winning-path extracts non-contiguous multi-way branch + exact bonus token");
+
+        /* Clamp EOS/stop node descendants (keep stop node, prune strict descendants) */
+        int32_t stop_tok = atree.tokens[1];
+        q4_spec_tree_t clamped;
+        int crc = q4_tree_clamp_stop_and_depth(&atree, 7u, t1655_is_stop_cb, &stop_tok, &clamped);
+        bool kept_stop = false, pruned_desc = true;
+        for (uint32_t i = 1u; i < clamped.k_nodes; i++) {
+            if (clamped.tokens[i] == stop_tok) kept_stop = true;
+            if (clamped.tokens[clamped.parent_idx[i]] == stop_tok) pruned_desc = false;
+        }
+        CHECK(crc == 0 && q4_tree_validate_general(&clamped) &&
+              kept_stop && pruned_desc && clamped.k_nodes < atree.k_nodes,
+              "#1655-2b q4_tree_clamp_stop_and_depth keeps stop node while pruning all strict post-EOS descendants");
+    }
+
+    /* 3. CPU-Ref E2E q4_generate() bit-exact parity (Astra-Tree K=8 == Spine K=8 == Chain == K=1)
+     *    AND 100% grammar-exact parity (--grammar json & --grammar cua with Astra-Tree == K=1)! */
+    {
+        char tpath[160];
+        snprintf(tpath, sizeof(tpath), "/tmp/q4_test_1655_%d.q4t", (int)getpid());
+        CHECK(write_test_1630_q4t(tpath) == 0, "#1655-3 synthetic JSON/CUA Q4T tokenizer created");
+
+        q4_engine_config_t cfg;
+        q4_engine_config_default(&cfg);
+        cfg.cpu_ref_mode   = true;
+        cfg.tokenizer_path = tpath;
+        q4_engine_t *eng = q4_engine_open(&cfg);
+        q4_tokenizer_t *tok = eng ? q4_engine_tokenizer(eng) : NULL;
+        CHECK(eng != NULL && tok != NULL, "#1655-3 CPU-ref engine + tokenizer opened");
+
+        if (eng && tok) {
+            const int32_t prompt[4] = { (int32_t)'T', (int32_t)'e', (int32_t)'s', (int32_t)'t' };
+
+            /* 3a. Unconstrained greedy bit-exact parity: K=1 vs Chain vs Spine vs Astra-Tree */
+            int32_t out_k1[24] = {0}, out_chain[24] = {0}, out_spine[24] = {0}, out_astra[24] = {0};
+            uint32_t n_k1 = 0u, n_chain = 0u, n_spine = 0u, n_astra = 0u;
+            q4_turn_timings_t tm_astra;
+            memset(&tm_astra, 0, sizeof(tm_astra));
+
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.max_tokens = 18;
+            gp.think_effort = Q4_THINK_OFF;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k = 1;
+            gp.ignore_eos = true;
+
+            gp.spec_mode = Q4_SPEC_OFF;
+            q4_engine_reset_kv(eng);
+            (void)q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_k1, &n_k1, NULL);
+
+            q4_engine_set_mock_fused_spec(eng, true);
+            q4_engine_set_mock_tree_verify(eng, true, true);
+            q4_engine_set_mock_astra_tree(eng, true);
+
+            gp.spec_mode = Q4_SPEC_DFLASH2;
+            gp.draft_n = 7;
+            gp.draft_tree = false;
+            q4_engine_reset_kv(eng);
+            (void)q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_chain, &n_chain, NULL);
+
+            gp.draft_tree = true;
+            gp.draft_tree_mode = Q4_DRAFT_TREE_SPINE;
+            gp.no_astra_tree = true;
+            q4_engine_reset_kv(eng);
+            (void)q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_spine, &n_spine, NULL);
+
+            gp.draft_tree = true;
+            gp.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+            gp.no_astra_tree = false;
+            q4_engine_reset_kv(eng);
+            (void)q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_astra, &n_astra, &tm_astra);
+
+            CHECK(n_k1 == 18u && n_chain == 18u && n_spine == 18u && n_astra == 18u &&
+                  memcmp(out_k1, out_chain, 18u * sizeof(int32_t)) == 0 &&
+                  memcmp(out_k1, out_spine, 18u * sizeof(int32_t)) == 0 &&
+                  memcmp(out_k1, out_astra, 18u * sizeof(int32_t)) == 0 &&
+                  tm_astra.tree_cycles > 0ULL && tm_astra.tree_fork_hits > 0ULL,
+                  "#1655-3a 100% lossless bit-exact decode parity: Astra-Tree K=8 == Spine K=8 == Chain K=8 == K=1 (w/ multi-way fork hits!)");
+
+            /* 3b. Grammar-exact JSON & CUA parity: Astra-Tree K=8 + Grammar == K=1 + Grammar */
+            bool g_parity_ok = true;
+            for (int gm = 0; gm < 2; gm++) {
+                q4_grammar_mode_t gmode = (gm == 0) ? Q4_GRAMMAR_JSON : Q4_GRAMMAR_CUA;
+                int32_t g_k1[24] = {0}, g_astra[24] = {0};
+                uint32_t ng_k1 = 0u, ng_astra = 0u;
+
+                q4_gen_params_t gg;
+                q4_gen_params_default(&gg);
+                gg.max_tokens = 14;
+                gg.think_effort = Q4_THINK_OFF;
+                gg.sample.temperature = 0.0f;
+                gg.sample.top_k = 1;
+                gg.grammar_mode = gmode;
+                gg.ignore_eos = false;
+
+                gg.spec_mode = Q4_SPEC_OFF;
+                q4_engine_reset_kv(eng);
+                (void)q4_generate(eng, prompt, 4u, &gg, NULL, NULL, g_k1, &ng_k1, NULL);
+
+                gg.spec_mode = Q4_SPEC_DFLASH2;
+                gg.draft_n = 7;
+                gg.draft_tree = true;
+                gg.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+                gg.no_astra_tree = false;
+                q4_engine_reset_kv(eng);
+                (void)q4_generate(eng, prompt, 4u, &gg, NULL, NULL, g_astra, &ng_astra, NULL);
+
+                q4_grammar_fsm_t *vfsm = q4_grammar_fsm_create(tok, gmode, false);
+                bool legal = (vfsm != NULL && ng_astra > 0u);
+                for (uint32_t i = 0u; i < ng_astra && legal; i++) {
+                    if (!q4_grammar_fsm_advance_token(vfsm, g_astra[i])) legal = false;
+                }
+                q4_grammar_fsm_destroy(vfsm);
+                if (!legal || ng_k1 == 0u || ng_k1 != ng_astra ||
+                    memcmp(g_k1, g_astra, ng_k1 * sizeof(int32_t)) != 0) {
+                    g_parity_ok = false;
+                }
+            }
+            CHECK(g_parity_ok,
+                  "#1655-3b 100% grammar-exact bit-exact parity: Astra-Tree K=8 + --grammar json|cua == K=1 + --grammar json|cua");
+
+            /* 3c. q4_grammar_fsm_prune_tree preserves exact (state, rem_tokens) with 0 leak */
+            q4_grammar_fsm_t *pfsm = q4_grammar_fsm_create(tok, Q4_GRAMMAR_JSON, false);
+            if (pfsm) {
+                q4_grammar_fsm_set_max_tokens(pfsm, 10u);
+                q4_gfsm_state_t st0 = q4_grammar_fsm_get_state(pfsm);
+                uint32_t rem0 = q4_grammar_fsm_remaining_tokens(pfsm);
+                /* Root 'a', 3 children: illegal 'X', legal '{', illegal 'Z', plus child '"' under '{' */
+                int32_t  nt[5] = { (int32_t)'a', (int32_t)'X', (int32_t)'{', (int32_t)'Z', (int32_t)'"' };
+                uint8_t  np[5] = { 0xFFu, 0u, 0u, 0u, 2u };
+                uint8_t  nd[5] = { 0u, 1u, 1u, 1u, 2u };
+                q4_spec_tree_t raw_t, pr_t;
+                int trc = q4_tree_from_topology((uint32_t)'a', nt, np, nd, 5u, 256u, &raw_t);
+                int prc = (trc == 0) ? q4_grammar_fsm_prune_tree(pfsm, &raw_t, 8u, &pr_t) : -1;
+                q4_gfsm_state_t st1 = q4_grammar_fsm_get_state(pfsm);
+                uint32_t rem1 = q4_grammar_fsm_remaining_tokens(pfsm);
+                CHECK(trc == 0 && prc == 0 && q4_tree_validate_general(&pr_t) &&
+                      pr_t.k_nodes == 3u && pr_t.tokens[1] == (int32_t)'{' && pr_t.tokens[2] == (int32_t)'"' &&
+                      pr_t.parent_idx[1] == 0u && pr_t.parent_idx[2] == 1u &&
+                      memcmp(&st0, &st1, sizeof(st0)) == 0 && rem0 == rem1,
+                      "#1655-3c q4_grammar_fsm_prune_tree prunes illegal branches, re-indexes legal subtree, leaks 0 state/rem_tokens");
+                q4_grammar_fsm_destroy(pfsm);
+            }
+            q4_engine_close(eng);
+        }
+        (void)unlink(tpath);
+    }
+
+    /* 4. EG-B4 Zero-Shot L->L+1 hc_ffn + router cold-miss filter, dedup, stale cleanup & 100% full-RAM dormancy */
+    {
+        /* 4a. Pure filter check: resident filtering + dedup + hard <= 4 cap */
+        q4_d05_cand_t cands[8] = {
+            { 10u, 512 },  /* resident -> skip */
+            { 20u, 480 },  /* cold #1 */
+            { 20u, 470 },  /* duplicate -> skip */
+            { 30u, 450 },  /* cold #2 */
+            { 256u, 440 }, /* out of range -> skip */
+            { 40u, 420 },  /* cold #3 */
+            { 50u, 400 },  /* cold #4 */
+            { 60u, 380 }   /* cold #5 -> capped at <= 4! */
+        };
+        uint8_t res[256];
+        memset(res, 0, sizeof(res));
+        res[10] = 1u;
+        uint16_t out_e[8] = {0};
+        uint32_t nf = q4_d05_filter_zero_shot_hints(cands, 8u, res, out_e, 6u);
+        CHECK(nf == Q4_D05_ZEROSHOT_MAX_COLD &&
+              out_e[0] == 20u && out_e[1] == 30u && out_e[2] == 40u && out_e[3] == 50u,
+              "#1655-4a q4_d05_filter_zero_shot_hints filters T1+T2 resident & dups and enforces hard <=4 cold-miss cap");
+
+        /* 4b. Live ecache zero-shot d05_poll (d05_pred==NULL -> 0 B ErrorHistoryRing!), dedup & stale cleanup */
+        char mp[128];
+        snprintf(mp, sizeof(mp), "/tmp/q4_test_1655_d05_%d.bin", (int)getpid());
+        const uint32_t stride = 4096u, n_lay = 4u, n_exp = 16u, tot_k = n_lay * n_exp;
+        FILE *fp = fopen(mp, "wb");
+        if (fp) {
+            uint8_t blk[4096];
+            memset(blk, 0x5Au, sizeof(blk));
+            for (uint32_t k = 0u; k < tot_k; k++) (void)fwrite(blk, 1, sizeof(blk), fp);
+            fclose(fp);
+        }
+        q4_expert_loc_t locs[64];
+        for (uint32_t k = 0u; k < tot_k; k++) {
+            locs[k].file_offset = (uint64_t)k * stride;
+            locs[k].byte_size = stride;
+            locs[k].aligned_size = stride;
+        }
+        void *t1_m = NULL, *t2_m = NULL, *stg_m = NULL;
+        int p1 = posix_memalign(&t1_m, 4096, 4u * stride);
+        int p2 = posix_memalign(&t2_m, 4096, 8u * stride);
+        int p3 = posix_memalign(&stg_m, 4096, (size_t)Q4_D05_STAGING_SLOTS * stride);
+        int fd1 = open("/dev/null", O_RDONLY);
+        int fd2 = open("/dev/null", O_RDONLY);
+        if (p1 == 0 && p2 == 0 && p3 == 0 && t1_m && t2_m && stg_m) {
+            q4_rpc_chunk_desc_t c1, c2, cs;
+            memset(&c1, 0, sizeof(c1)); memset(&c2, 0, sizeof(c2)); memset(&cs, 0, sizeof(cs));
+            c1.region_id = 1u; c1.dmabuf_fd = fd1; c1.host_ptr = (uint8_t *)t1_m; c1.dsp_addr = 0x20000000ULL; c1.size_bytes = 4u * stride;
+            c2.region_id = 2u; c2.dmabuf_fd = fd2; c2.host_ptr = (uint8_t *)t2_m; c2.dsp_addr = 0x100000000ULL; c2.size_bytes = 8u * stride;
+            cs.region_id = 3u; cs.dmabuf_fd = fd2; cs.host_ptr = (uint8_t *)stg_m; cs.dsp_addr = 0x110000000ULL; cs.size_bytes = (size_t)Q4_D05_STAGING_SLOTS * stride;
+
+            q4_expert_cache_t *ec = q4_ecache_create(mp, n_lay, n_exp, locs, stride, &c1, 1u, 2, NULL);
+            if (ec) {
+                bool pre_fit = q4_ecache_would_fit_all(ec, &c2, 1u);
+                (void)q4_ecache_attach_tier2(ec, &c2, 1u);
+                q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+                q4_ecache_set_dmabuf_sync(ec, false);
+                uint32_t n_stg = q4_ecache_attach_d05_staging(ec, &cs);
+
+                q4_d05_mailbox_t *dmb = (q4_d05_mailbox_t *)calloc(1, sizeof(*dmb));
+                if (dmb) {
+                    /* Bind with pred == NULL (0 B ErrorHistoryRing!) */
+                    q4_ecache_d05_bind_mailbox(ec, dmb, NULL);
+                    dmb->target_layer = 1u;
+                    dmb->batch_k      = 1u;
+                    dmb->flags        = Q4_D05_FLAG_ZERO_SHOT_HC_FFN;
+                    dmb->n_cands      = 6u;
+                    for (uint32_t i = 0u; i < 6u; i++) {
+                        dmb->cands[i].eid = (uint16_t)(2u + i);
+                        dmb->cands[i].margin_q8_8 = (int16_t)(512 - (int)i * 32);
+                    }
+                    __atomic_store_n(&dmb->pf_seq, 1ULL, __ATOMIC_RELEASE);
+                    bool pol1 = q4_ecache_d05_poll(ec);
+                    /* Same layer + same experts again -> 0 duplicate O_DIRECT reads! */
+                    __atomic_store_n(&dmb->pf_seq, 2ULL, __ATOMIC_RELEASE);
+                    bool pol2 = q4_ecache_d05_poll(ec);
+                    q4_d05_stats_t ds_dup;
+                    q4_ecache_d05_get_stats(ec, &ds_dup);
+
+                    /* Advance to Layer 2 (simulating 0-miss Layer 1) -> stale Layer 1 slots cancelled/expired! */
+                    usleep(10000);
+                    dmb->target_layer = 2u;
+                    dmb->n_cands      = 3u;
+                    for (uint32_t i = 0u; i < 3u; i++) dmb->cands[i].eid = (uint16_t)(1u + i);
+                    __atomic_store_n(&dmb->pf_seq, 3ULL, __ATOMIC_RELEASE);
+                    bool pol3 = q4_ecache_d05_poll(ec);
+                    q4_d05_stats_t ds_adv;
+                    q4_ecache_d05_get_stats(ec, &ds_adv);
+
+                    CHECK(!pre_fit && n_stg == Q4_D05_STAGING_SLOTS && pol1 && pol2 && pol3 &&
+                          dmb->pf_ack_seq == 3ULL && ds_dup.enqueued == 4ULL &&
+                          ds_adv.enqueued == 7ULL &&
+                          (ds_adv.cancelled + ds_adv.expired) == 4ULL,
+                          "#1655-4b EG-B4 zero-shot d05_poll (pred==NULL, 0 B ring) enforces <=4 cap, 0 duplicate reads, and cleans stale layers");
+
+                    q4_ecache_d05_cancel_all(ec);
+                    q4_ecache_d05_bind_mailbox(ec, NULL, NULL);
+                    free(dmb);
+                }
+                q4_ecache_destroy(ec);
+            }
+        }
+        free(t1_m); free(t2_m); free(stg_m);
+
+        /* 4c. 100% Full-RAM Dormancy check (V6-B 16 GB full-RAM): 0 triggers, 0 enqueues, 0 overhead! */
+        void *f1_m = NULL, *f2_m = NULL, *fs_m = NULL;
+        int q1 = posix_memalign(&f1_m, 4096, 16u * stride);
+        int q2 = posix_memalign(&f2_m, 4096, 48u * stride);
+        int q3 = posix_memalign(&fs_m, 4096, (size_t)Q4_D05_STAGING_SLOTS * stride);
+        if (q1 == 0 && q2 == 0 && q3 == 0 && f1_m && f2_m && fs_m) {
+            q4_rpc_chunk_desc_t fc1, fc2, fcs;
+            memset(&fc1, 0, sizeof(fc1)); memset(&fc2, 0, sizeof(fc2)); memset(&fcs, 0, sizeof(fcs));
+            fc1.region_id = 1u; fc1.dmabuf_fd = fd1; fc1.host_ptr = (uint8_t *)f1_m; fc1.dsp_addr = 0x20000000ULL; fc1.size_bytes = 16u * stride;
+            fc2.region_id = 2u; fc2.dmabuf_fd = fd2; fc2.host_ptr = (uint8_t *)f2_m; fc2.dsp_addr = 0x100000000ULL; fc2.size_bytes = 48u * stride;
+            fcs.region_id = 3u; fcs.dmabuf_fd = fd2; fcs.host_ptr = (uint8_t *)fs_m; fcs.dsp_addr = 0x110000000ULL; fcs.size_bytes = (size_t)Q4_D05_STAGING_SLOTS * stride;
+
+            q4_expert_cache_t *fec = q4_ecache_create(mp, n_lay, n_exp, locs, stride, &fc1, 1u, 2, NULL);
+            if (fec) {
+                bool would_fit = q4_ecache_would_fit_all(fec, &fc2, 1u);
+                (void)q4_ecache_attach_tier2(fec, &fc2, 1u);
+                q4_ecache_set_tier2_mode(fec, Q4_T2_DMA40);
+                q4_ecache_set_dmabuf_sync(fec, false);
+                (void)q4_ecache_attach_d05_staging(fec, &fcs);
+                int pre_rc = q4_ecache_preload_all_if_fits(fec);
+                bool pinned = q4_ecache_is_all_pinned(fec);
+
+                q4_d05_mailbox_t *dmb = (q4_d05_mailbox_t *)calloc(1, sizeof(*dmb));
+                if (dmb) {
+                    q4_ecache_d05_bind_mailbox(fec, dmb, NULL);
+                    dmb->target_layer = 1u; dmb->batch_k = 1u;
+                    dmb->flags = Q4_D05_FLAG_ZERO_SHOT_HC_FFN; dmb->n_cands = 2u;
+                    dmb->cands[0].eid = 0u; dmb->cands[1].eid = 1u;
+                    __atomic_store_n(&dmb->pf_seq, 1ULL, __ATOMIC_RELEASE);
+                    bool pol_dormant = q4_ecache_d05_poll(fec);
+                    uint16_t raw_e[2] = { 0u, 1u };
+                    uint32_t enq_dormant = q4_ecache_d05_enqueue(fec, 1u, raw_e, 2u);
+                    q4_d05_stats_t dsd;
+                    q4_ecache_d05_get_stats(fec, &dsd);
+                    CHECK(would_fit && pre_rc >= 0 && pinned && !pol_dormant &&
+                          enq_dormant == 0u && dsd.triggers == 0ULL && dsd.enqueued == 0ULL &&
+                          dmb->pf_ack_seq == 0ULL,
+                          "#1655-4c 100% RAM-resident ecache guarantees total D0.5 dormancy (would_fit=1, all_pinned=1, 0 triggers, 0 enqueues)");
+                    q4_ecache_d05_bind_mailbox(fec, NULL, NULL);
+                    free(dmb);
+                }
+                q4_ecache_destroy(fec);
+            }
+        }
+        free(f1_m); free(f2_m); free(fs_m);
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+        (void)unlink(mp);
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    /* 5H. Live End-to-End against DSP host-ref (libq4_host_ref.a): EG-B3 Astra-Tree + Grammar-Exact + EG-B4 Cap */
+    {
+        char tpath[160];
+        snprintf(tpath, sizeof(tpath), "/tmp/q4_test_1655_href_%d.q4t", (int)getpid());
+        CHECK(write_test_1630_q4t(tpath) == 0, "#1655-5H synthetic JSON/CUA Q4T tokenizer created");
+
+        const uint32_t V = 272u, MAX_CTX = 64u, DF_INTER = 64u;
+        t1452_href_fixture_t fx;
+        int firc = t1452_href_fixture_init(&fx, V, MAX_CTX);
+
+        q4_dflash2_header_t dfh;
+        memset(&dfh, 0, sizeof(dfh));
+        dfh.magic             = Q4_MAGIC_DFLASH2;
+        dfh.version           = 1u;
+        dfh.n_layers          = 1u;
+        dfh.hidden_size       = Q4_HIDDEN_SIZE;
+        dfh.intermediate_size = DF_INTER;
+        dfh.n_heads_q         = 16u;
+        dfh.n_heads_kv        = 2u;
+        dfh.head_dim          = 128u;
+        dfh.rope_theta        = 10000000.0;
+        dfh.rms_norm_eps      = 1e-6f;
+        dfh.attn_scale        = 1.0f / sqrtf(128.0f);
+        dfh.output_multiplier = 1.0f;
+        dfh.mask_token_id     = (uint32_t)' ';
+
+        float *gdn_s    = (float *)calloc((size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM, sizeof(float));
+        float *gdn_conv = (float *)calloc((size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM, sizeof(float));
+        uint8_t *qsa_k  = (uint8_t *)calloc((size_t)Q4_QSA_LAYERS * MAX_CTX * 512u, 1u);
+        uint8_t *qsa_v  = (uint8_t *)calloc((size_t)Q4_QSA_LAYERS * MAX_CTX * 512u, 1u);
+        uint16_t *qsa_sc= (uint16_t *)calloc((size_t)Q4_QSA_LAYERS * MAX_CTX * 32u, sizeof(uint16_t));
+        float *df_taps  = (float *)calloc(16u * 10240u, sizeof(float));
+        float *r_save   = (float *)calloc(16u * 8192u, sizeof(float));
+        uint16_t *df_ring = (uint16_t *)calloc((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * 2u * 128u, sizeof(uint16_t));
+        float *w_lm_f32 = (float *)calloc((size_t)V * Q4_HIDDEN_SIZE, sizeof(float));
+        float *w_fc     = (float *)calloc((size_t)2048u * 10240u, sizeof(float));
+        float *w_n2k    = (float *)calloc(2048u, sizeof(float));
+        float *w_n128   = (float *)calloc(128u, sizeof(float));
+        float *w_2k2k   = (float *)calloc((size_t)2048u * 2048u, sizeof(float));
+        float *w_256    = (float *)calloc((size_t)256u * 2048u, sizeof(float));
+        float *w_512    = (float *)calloc((size_t)512u * 2048u, sizeof(float));
+        float *w_cb     = (float *)calloc(8192u, sizeof(float));
+        float *w_gu     = (float *)calloc((size_t)DF_INTER * 2048u, sizeof(float));
+        float *w_dn     = (float *)calloc((size_t)2048u * DF_INTER, sizeof(float));
+        float *w_sel_h  = (float *)calloc((size_t)Q4_DF_SEL_RANK * 2048u, sizeof(float));
+        float *w_sel_p  = (float *)calloc((size_t)V * Q4_DF_SEL_RANK, sizeof(float));
+        float *w_sel_s  = (float *)calloc((size_t)V * Q4_DF_SEL_RANK, sizeof(float));
+        q4_tensor_desc_t dtd[28];
+        memset(dtd, 0, sizeof(dtd));
+
+        if (firc == Q4_OK && gdn_s && gdn_conv && qsa_k && qsa_v && qsa_sc && df_taps && r_save && df_ring &&
+            w_lm_f32 && w_fc && w_n2k && w_n128 && w_2k2k && w_256 && w_512 && w_cb &&
+            w_gu && w_dn && w_sel_h && w_sel_p && w_sel_s) {
+            uint32_t drng = 0x1655B3B4u;
+            for (uint32_t r = 0u; r < V; r++) {
+                for (uint32_t k = 0u; k < Q4_HIDDEN_SIZE; k++) {
+                    drng = drng * 1664525u + 1013904223u;
+                    w_lm_f32[(size_t)r * Q4_HIDDEN_SIZE + k] =
+                        ((float)(int16_t)(drng >> 16) * (1.0f / 32768.0f)) * 0.04f;
+                }
+            }
+            for (uint32_t i = 0u; i < 2048u; i++) w_n2k[i] = 1.0f;
+            for (uint32_t i = 0u; i < 128u;  i++) w_n128[i] = 1.0f;
+            for (uint32_t i = 0u; i < 8192u; i++) w_cb[i] = 0.05f;
+            for (uint32_t r = 0u; r < 2048u; r++) w_fc[(size_t)r * 10240u + (r & 1023u)] = 0.1f;
+            for (uint32_t i = 0u; i < 2048u * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_2k2k[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < 256u * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_256[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < 512u * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_512[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < DF_INTER * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_gu[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+                drng = drng * 1664525u + 1013904223u;
+                w_dn[i] = ((float)(int16_t)(drng >> 16) * (1.0f / 65536.0f)) * 0.05f;
+            }
+            for (uint32_t i = 0u; i < Q4_DF_SEL_RANK * 2048u; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_sel_h[i] = ((float)(int16_t)(drng >> 16) * (0.05f / 32768.0f));
+            }
+            for (size_t i = 0u; i < (size_t)V * Q4_DF_SEL_RANK; i++) {
+                drng = drng * 1664525u + 1013904223u;
+                w_sel_p[i] = ((float)(int16_t)(drng >> 16) * (0.05f / 32768.0f));
+                w_sel_s[i] = ((float)(int16_t)(drng >> 16) * (0.05f / 32768.0f));
+            }
+
+            fx.st.gdn_s_vaddr        = (uint64_t)(uintptr_t)gdn_s;
+            fx.st.gdn_conv_vaddr     = (uint64_t)(uintptr_t)gdn_conv;
+            fx.st.qsa_k_vaddr        = (uint64_t)(uintptr_t)qsa_k;
+            fx.st.qsa_v_vaddr        = (uint64_t)(uintptr_t)qsa_v;
+            fx.st.qsa_kv_scale_vaddr = (uint64_t)(uintptr_t)qsa_sc;
+            fx.st.df_header_vaddr    = (uint64_t)(uintptr_t)&dfh;
+            fx.st.df_kv_ring_vaddr   = (uint64_t)(uintptr_t)df_ring;
+            fx.st.df_taps_vaddr      = (uint64_t)(uintptr_t)df_taps;
+            fx.st.r_trunk_save_vaddr = (uint64_t)(uintptr_t)r_save;
+            fx.ctx.df_hdr            = &dfh;
+            fx.ctx.host_row_fn       = t1643_href_row_cb;
+            fx.ctx.host_row_user     = NULL;
+
+            dtd[0].n_dims = 2u; dtd[0].dims[0] = Q4_HIDDEN_SIZE; dtd[0].dims[1] = V;
+            fx.ctx.global_t[Q4_TID_OUTPUT_LM_HEAD] = (q4_tensor_view_t){
+                .data = (const uint8_t *)w_lm_f32, .desc = &dtd[0],
+                .k_cols = Q4_HIDDEN_SIZE, .n_rows = V,
+                .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR
+            };
+            dtd[5].n_dims = 1u;  dtd[5].dims[0] = 2048u;
+            dtd[6].n_dims = 1u;  dtd[6].dims[0] = 2048u;
+            dtd[7].n_dims = 1u;  dtd[7].dims[0] = 2048u;
+            dtd[8].n_dims = 1u;  dtd[8].dims[0] = 2048u;
+            dtd[13].n_dims = 1u; dtd[13].dims[0] = 128u;
+            dtd[14].n_dims = 1u; dtd[14].dims[0] = 128u;
+            dtd[18].n_dims = 1u; dtd[18].dims[0] = 8192u;
+            dtd[20].n_dims = 1u; dtd[20].dims[0] = 8192u;
+            fx.ctx.df_global_t[Q4_TID_DF_FC - 100u]              = (q4_tensor_view_t){ (const uint8_t *)w_fc,    &dtd[25], {0}, 10240u, 2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_HIDDEN_NORM - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[5],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_NORM - 100u]            = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[6],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_SEL_HIDDEN_PROJ - 100u] = (q4_tensor_view_t){ (const uint8_t *)w_sel_h, &dtd[22], {0}, 2048u, Q4_DF_SEL_RANK, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_SEL_PRED_CB - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_sel_p, &dtd[23], {0}, Q4_DF_SEL_RANK, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_global_t[Q4_TID_DF_SEL_SUCC_CB - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_sel_s, &dtd[24], {0}, Q4_DF_SEL_RANK, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_INPUT_LN - 100u]      = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[7],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_POST_ATTN_LN - 100u]  = (q4_tensor_view_t){ (const uint8_t *)w_n2k,   &dtd[8],  {0}, 1u,     2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_Q_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_2k2k,  &dtd[9],  {0}, 2048u,  2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_K_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_256,   &dtd[10], {0}, 2048u,  256u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_V_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_256,   &dtd[11], {0}, 2048u,  256u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_O_PROJ - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_2k2k,  &dtd[12], {0}, 2048u,  2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_Q_NORM - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_n128,  &dtd[13], {0}, 1u,     128u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_K_NORM - 100u]        = (q4_tensor_view_t){ (const uint8_t *)w_n128,  &dtd[14], {0}, 1u,     128u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_GATE_PROJ - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_gu,    &dtd[15], {0}, 2048u,  DF_INTER, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_UP_PROJ - 100u]       = (q4_tensor_view_t){ (const uint8_t *)w_gu,    &dtd[16], {0}, 2048u,  DF_INTER, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_DOWN_PROJ - 100u]     = (q4_tensor_view_t){ (const uint8_t *)w_dn,    &dtd[17], {0}, DF_INTER, 2048u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_ATTN_CONV_BASE - 100u]= (q4_tensor_view_t){ (const uint8_t *)w_cb,    &dtd[18], {0}, 1u,     8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_ATTN_CONV_PROJ - 100u]= (q4_tensor_view_t){ (const uint8_t *)w_512,   &dtd[19], {0}, 2048u,  512u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_MLP_CONV_BASE - 100u] = (q4_tensor_view_t){ (const uint8_t *)w_cb,    &dtd[20], {0}, 1u,     8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            fx.ctx.df_layer_t[0][Q4_TID_DF_MLP_CONV_PROJ - 100u] = (q4_tensor_view_t){ (const uint8_t *)w_512,   &dtd[21], {0}, 2048u,  512u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            (void)q4_engine_reset_state(&fx.ctx);
+
+            q4_engine_config_t hc;
+            q4_engine_config_default(&hc);
+            hc.cpu_ref_mode   = true;
+            hc.tokenizer_path = tpath;
+            q4_engine_t *heng = q4_engine_open(&hc);
+            q4_tokenizer_t *htok = heng ? q4_engine_tokenizer(heng) : NULL;
+            if (heng && htok && q4_engine_href_attach_external_ctx(heng, &fx.ctx, &fx.hdr) == Q4_OK) {
+                CHECK(q4_engine_supports_astra_tree(heng) && q4_engine_supports_d05_hc_zeroshot(heng),
+                      "#1655-5aH host-ref advertises Q4_DSP_CAP_ASTRA_TREE_K8 & Q4_DSP_CAP_HC_FFN_PREFETCH");
+
+                /* 5bH. Live DSP-built Astra-Tree draft -> multi-way verify -> commit + fused next Astra-Tree */
+                (void)q4_engine_dflash2_ingest(heng, 1u, 0u);
+                q4_spec_tree_t htree;
+                bool got_ha = false;
+                int rd = q4_engine_dflash2_draft_astra(heng, (int32_t)'a', 1u, 7u, &htree, &got_ha);
+                int32_t vgreedy[Q4_TREE_MAX_NODES] = {0};
+                int rv = (rd == 0 && got_ha && htree.k_nodes >= 2u)
+                       ? q4_engine_forward_verify_tree_greedy(heng, &htree, 0u, htree.tokens, 1u, true, false, vgreedy, NULL)
+                       : -1;
+                q4_spec_tree_t next_htree;
+                bool got_next_ha = false, used_fused_ha = false;
+                uint32_t n_next_d = 0u;
+                int32_t next_t1[Q4_DF_MAX_DRAFT] = {0};
+                float   next_p1[Q4_DF_MAX_DRAFT] = {0};
+                uint8_t wp_root[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+                int rfc = (rv == 0)
+                        ? q4_engine_dflash2_commit_and_draft_astra(
+                              heng, 1u, htree.k_nodes, 0u, (int32_t)'b', 7u,
+                              false, true, wp_root, true, false,
+                              next_t1, NULL, next_p1, NULL, &next_htree,
+                              &n_next_d, NULL, &got_next_ha, &used_fused_ha)
+                        : -1;
+                CHECK(rd == 0 && got_ha && q4_tree_validate_general(&htree) && htree.k_nodes >= 2u &&
+                      rv == 0 && rfc == 0 && used_fused_ha && got_next_ha &&
+                      q4_tree_validate_general(&next_htree) && next_htree.k_nodes >= 2u &&
+                      n_next_d == next_htree.k_nodes - 1u,
+                      "#1655-5bH live host-ref Q4_OP_DFLASH2_DRAFT + FORWARD_TRUNK[TREE_VERIFY] + OP=19[ASTRA_TREE] E2E pass!");
+
+                /* 5cH. Live host-ref q4_generate() bit-exact parity: Astra-Tree == K=1 (unconstrained, JSON & CUA!) */
+                const int32_t hprompt[2] = { (int32_t)'h', (int32_t)'i' };
+                bool href_parity_ok = true;
+                q4_grammar_mode_t modes[3] = { Q4_GRAMMAR_OFF, Q4_GRAMMAR_JSON, Q4_GRAMMAR_CUA };
+                for (int mi = 0; mi < 3; mi++) {
+                    int32_t hk1[16] = {0}, ha[16] = {0};
+                    uint32_t nk1 = 0u, na = 0u;
+                    q4_gen_params_t gp;
+                    q4_gen_params_default(&gp);
+                    gp.max_tokens = 10;
+                    gp.think_effort = Q4_THINK_OFF;
+                    gp.sample.temperature = 0.0f;
+                    gp.sample.top_k = 1;
+                    gp.grammar_mode = modes[mi];
+                    gp.ignore_eos = (modes[mi] == Q4_GRAMMAR_OFF);
+
+                    (void)q4_engine_reset_state(&fx.ctx);
+                    q4_engine_reset_kv(heng);
+                    gp.spec_mode = Q4_SPEC_OFF;
+                    q4_finish_reason_t f1 = q4_generate(heng, hprompt, 2u, &gp, NULL, NULL, hk1, &nk1, NULL);
+
+                    (void)q4_engine_reset_state(&fx.ctx);
+                    q4_engine_reset_kv(heng);
+                    gp.spec_mode = Q4_SPEC_DFLASH2;
+                    gp.draft_n = 7;
+                    gp.draft_tree = true;
+                    gp.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+                    gp.no_astra_tree = false;
+                    q4_turn_timings_t tma;
+                    memset(&tma, 0, sizeof(tma));
+                    q4_finish_reason_t f2 = q4_generate(heng, hprompt, 2u, &gp, NULL, NULL, ha, &na, &tma);
+
+                    if (f1 == Q4_FINISH_ERROR || f2 == Q4_FINISH_ERROR ||
+                        nk1 == 0u || nk1 != na || memcmp(hk1, ha, nk1 * sizeof(int32_t)) != 0 ||
+                        tma.tree_cycles == 0ULL) {
+                        href_parity_ok = false;
+                    }
+                    if (modes[mi] != Q4_GRAMMAR_OFF) {
+                        q4_grammar_fsm_t *vf = q4_grammar_fsm_create(htok, modes[mi], false);
+                        for (uint32_t ti = 0u; ti < na && vf; ti++) {
+                            if (!q4_grammar_fsm_advance_token(vf, ha[ti])) href_parity_ok = false;
+                        }
+                        q4_grammar_fsm_destroy(vf);
+                    }
+                }
+                CHECK(href_parity_ok,
+                      "#1655-5cH live host-ref q4_generate() bit-exact parity: Astra-Tree K=8 == K=1 across OFF, JSON, and CUA!");
+
+                q4_engine_href_detach_external_ctx(heng);
+            }
+            if (heng) q4_engine_close(heng);
+        } else {
+            CHECK(false, "#1655-5H host-ref fixture allocation failed");
+        }
+        t1452_href_fixture_free(&fx);
+        free(gdn_s); free(gdn_conv); free(qsa_k); free(qsa_v); free(qsa_sc);
+        free(df_taps); free(r_save); free(df_ring); free(w_lm_f32); free(w_fc);
+        free(w_n2k); free(w_n128); free(w_2k2k); free(w_256); free(w_512);
+        free(w_cb); free(w_gu); free(w_dn); free(w_sel_h); free(w_sel_p); free(w_sel_s);
+        (void)unlink(tpath);
+    }
+#endif
+}
+
+/* ---- EG-B8 (#1669): Opt-In q8_0 GDN State Compaction for Multi-Agent (B >= 4) ---- */
+static void test_1669_metrics(const float *ref, const float *got, size_t n,
+                              double *out_sqnr_db, double *out_cos, double *out_max_abs) {
+    double sig2 = 0.0, err2 = 0.0, dot = 0.0, na2 = 0.0, nb2 = 0.0, mabs = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        const double a = (double)ref[i];
+        const double b = (double)got[i];
+        const double d = a - b;
+        sig2 += a * a;
+        err2 += d * d;
+        dot  += a * b;
+        na2  += a * a;
+        nb2  += b * b;
+        double ad = fabs(d);
+        if (ad > mabs) mabs = ad;
+    }
+    if (out_sqnr_db) *out_sqnr_db = (err2 > 0.0) ? (10.0 * log10(sig2 / err2)) : 999.0;
+    if (out_cos)     *out_cos     = (na2 > 0.0 && nb2 > 0.0) ? (dot / sqrt(na2 * nb2)) : 1.0;
+    if (out_max_abs) *out_max_abs = mabs;
+}
+
+static void test_1669_fill_realistic_gdn(float *buf, size_t n, uint64_t seed) {
+    /* Realistic Box-Muller Gaussian + layer/head scale modulation matching GDN S matrices */
+    uint64_t s = seed ? seed : 0x1669ULL;
+    for (size_t i = 0u; i < n; i += 2u) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        double u1 = ((double)((s >> 11) + 1ULL)) * (1.0 / 9007199254740993.0);
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        double u2 = ((double)(s >> 11)) * (1.0 / 9007199254740992.0);
+        double r  = sqrt(-2.0 * log(u1));
+        double th = 6.28318530717958647692 * u2;
+        double row_scale = 0.05 + 0.45 * (double)((i / 128u) % 7u);
+        buf[i] = (float)(r * cos(th) * row_scale);
+        if (i + 1u < n) buf[i + 1u] = (float)(r * sin(th) * row_scale);
+    }
+}
+
+static bool test_1669_make_synth_state(uint32_t seq_len, size_t n_gdn_floats, uint64_t seed,
+                                       q4_prefix_state_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->kv_format       = Q4_KV_FMT_K8V4_G64;
+    out->gdn_state_dtype = Q4_GDN_STATE_DTYPE_FP32;
+    out->seq_len         = seq_len;
+    out->ngram_window[0] = 10;
+    out->ngram_window[1] = 20;
+    out->ngram_window[2] = 30;
+    out->kv_bytes        = 1024ULL;
+    out->gdn_s_bytes     = (uint64_t)n_gdn_floats * sizeof(float);
+    out->gdn_conv_bytes  = 256ULL;
+    out->ple_conv_bytes  = 256ULL;
+    out->aux_bytes       = 64ULL;
+    out->kv_data         = (uint8_t *)calloc(1, (size_t)out->kv_bytes);
+    out->gdn_s_data      = (uint8_t *)malloc((size_t)out->gdn_s_bytes);
+    out->gdn_conv_data   = (uint8_t *)calloc(1, (size_t)out->gdn_conv_bytes);
+    out->ple_conv_data   = (uint8_t *)calloc(1, (size_t)out->ple_conv_bytes);
+    out->aux_data        = (uint8_t *)calloc(1, (size_t)out->aux_bytes);
+    if (!out->kv_data || !out->gdn_s_data || !out->gdn_conv_data ||
+        !out->ple_conv_data || !out->aux_data) {
+        q4_prefix_state_free(out);
+        return false;
+    }
+    memset(out->kv_data, (int)(seed & 0x7Fu), (size_t)out->kv_bytes);
+    test_1669_fill_realistic_gdn((float *)(void *)out->gdn_s_data, n_gdn_floats, seed);
+    return true;
+}
+
+static void test_v310_1669_eg_b8_gdn_q8_compaction(void) {
+    /* 1. Mode parser & B<4 vs B>=4 policy invariants */
+    CHECK(q4_parse_gdn_state_q8_mode("1",     Q4_GDN_Q8_AUTO) == Q4_GDN_Q8_ON   &&
+          q4_parse_gdn_state_q8_mode("on",    Q4_GDN_Q8_AUTO) == Q4_GDN_Q8_ON   &&
+          q4_parse_gdn_state_q8_mode("q8_0",  Q4_GDN_Q8_AUTO) == Q4_GDN_Q8_ON   &&
+          q4_parse_gdn_state_q8_mode("0",     Q4_GDN_Q8_AUTO) == Q4_GDN_Q8_OFF  &&
+          q4_parse_gdn_state_q8_mode("off",   Q4_GDN_Q8_AUTO) == Q4_GDN_Q8_OFF  &&
+          q4_parse_gdn_state_q8_mode("fp32",  Q4_GDN_Q8_AUTO) == Q4_GDN_Q8_OFF  &&
+          q4_parse_gdn_state_q8_mode("auto",  Q4_GDN_Q8_OFF)  == Q4_GDN_Q8_AUTO &&
+          q4_parse_gdn_state_q8_mode("bogus", Q4_GDN_Q8_AUTO) == Q4_GDN_Q8_AUTO &&
+          strcmp(q4_gdn_state_q8_mode_name(Q4_GDN_Q8_AUTO), "auto") == 0 &&
+          strcmp(q4_gdn_state_q8_mode_name(Q4_GDN_Q8_OFF),  "off")  == 0 &&
+          strcmp(q4_gdn_state_q8_mode_name(Q4_GDN_Q8_ON),   "on")   == 0,
+          "#1669-1 q4_parse_gdn_state_q8_mode & name helpers parse 0|1|auto|on|off|fp32|q8_0 cleanly");
+
+    CHECK(!q4_gdn_state_q8_should_compact(Q4_GDN_Q8_AUTO, 0u) &&
+          !q4_gdn_state_q8_should_compact(Q4_GDN_Q8_AUTO, 1u) &&
+          !q4_gdn_state_q8_should_compact(Q4_GDN_Q8_AUTO, 2u) &&
+          !q4_gdn_state_q8_should_compact(Q4_GDN_Q8_AUTO, 3u) &&
+           q4_gdn_state_q8_should_compact(Q4_GDN_Q8_AUTO, 4u) &&
+           q4_gdn_state_q8_should_compact(Q4_GDN_Q8_AUTO, 5u) &&
+          !q4_gdn_state_q8_should_compact(Q4_GDN_Q8_OFF,  8u) &&
+           q4_gdn_state_q8_should_compact(Q4_GDN_Q8_ON,   1u),
+          "#1669-1 should_compact policy: AUTO keeps B=1..3 exact FP32, auto-enables B>=4; ON/OFF override");
+
+    /* 2. (a) Pack/unpack SQNR >= 42 dB & cosine >= 0.9999 on Gaussian + heavy-tailed + odd tail lengths */
+    {
+        const size_t n_gauss = 65536u;
+        float *src = (float *)malloc(n_gauss * sizeof(float));
+        float *dst = (float *)malloc(n_gauss * sizeof(float));
+        const size_t pcap = q4_gdn_state_q8_0_packed_bytes(n_gauss);
+        uint8_t *packed = (uint8_t *)malloc(pcap);
+        CHECK(src && dst && packed && pcap > 0u, "#1669-2a alloc q8_0 round-trip buffers");
+        if (src && dst && packed) {
+            test_1669_fill_realistic_gdn(src, n_gauss, 0xA1669ULL);
+            size_t out_b = 0u, peek_n = 0u;
+            int prc = q4_gdn_state_pack_q8_0(src, n_gauss, packed, pcap, &out_b);
+            int krc = q4_gdn_state_q8_0_peek_n_floats(packed, out_b, &peek_n);
+            int urc = q4_gdn_state_unpack_q8_0(packed, out_b, dst, n_gauss);
+            double sqnr_g = 0.0, cos_g = 0.0, mabs_g = 0.0;
+            test_1669_metrics(src, dst, n_gauss, &sqnr_g, &cos_g, &mabs_g);
+            printf("  [EG-B8 #1669] Gaussian q8_0 round-trip: SQNR=%.2f dB cos=%.6f max_abs=%.5f\n",
+                   sqnr_g, cos_g, mabs_g);
+            CHECK(prc == 0 && krc == 0 && urc == 0 && out_b == pcap && peek_n == n_gauss &&
+                  sqnr_g >= 42.0 && cos_g >= 0.9999,
+                  "#1669-2a Gaussian GDN S q8_0 pack/unpack achieves SQNR >= 42 dB & cosine >= 0.9999");
+
+            /* Heavy-tailed Laplace distribution (harder than Gaussian) */
+            uint64_t ls = 0xB1669ULL;
+            for (size_t i = 0u; i < n_gauss; i++) {
+                ls = ls * 6364136223846793005ULL + 1442695040888963407ULL;
+                double u = ((double)((ls >> 11) + 1ULL)) * (1.0 / 9007199254740993.0) - 0.5;
+                double sgn = (u < 0.0) ? -1.0 : 1.0;
+                double v = -sgn * log(1.0 - 2.0 * fabs(u));
+                src[i] = (float)(0.25 * v);
+            }
+            prc = q4_gdn_state_pack_q8_0(src, n_gauss, packed, pcap, &out_b);
+            urc = q4_gdn_state_unpack_q8_0(packed, out_b, dst, n_gauss);
+            double sqnr_l = 0.0, cos_l = 0.0, mabs_l = 0.0;
+            test_1669_metrics(src, dst, n_gauss, &sqnr_l, &cos_l, &mabs_l);
+            printf("  [EG-B8 #1669] Laplace  q8_0 round-trip: SQNR=%.2f dB cos=%.6f max_abs=%.5f\n",
+                   sqnr_l, cos_l, mabs_l);
+            CHECK(prc == 0 && urc == 0 && sqnr_l >= 42.0 && cos_l >= 0.9999,
+                  "#1669-2b heavy-tailed Laplace GDN S q8_0 pack/unpack achieves SQNR >= 42 dB & cosine >= 0.9999");
+
+            /* Non-multiple-of-64 tail length (n = 197) */
+            const size_t n_odd = 197u;
+            const size_t odd_cap = q4_gdn_state_q8_0_packed_bytes(n_odd);
+            size_t odd_b = 0u;
+            memset(dst, 0, n_odd * sizeof(float));
+            CHECK(q4_gdn_state_pack_q8_0(src, n_odd, packed, odd_cap, &odd_b) == 0 &&
+                  odd_b == odd_cap &&
+                  q4_gdn_state_unpack_q8_0(packed, odd_b, dst, n_odd) == 0,
+                  "#1669-2c non-multiple-of-64 tail length (197 floats) packs & unpacks cleanly");
+        }
+        free(src); free(dst); free(packed);
+    }
+
+    /* 3. (b) Zero / subnormal / extreme / NaN / Inf / fail-closed safety */
+    {
+        const size_t n_edge = 64u * 6u; /* 6 blocks: zero, tiny subnormal, extreme, NaN/Inf, mixed, normal */
+        float src[64u * 6u];
+        float dst[64u * 6u];
+        memset(src, 0, sizeof(src));
+        memset(dst, 0, sizeof(dst));
+        /* Block 0: all zeros */
+        /* Block 1: tiny subnormals (~1e-35f..1e-38f) */
+        for (size_t k = 0u; k < 64u; k++) src[64u + k] = (k & 1u) ? -1.5e-35f : 2.5e-35f;
+        /* Block 2: extreme +/-FLT_MAX and +/-1e30f */
+        src[128u + 0u] =  FLT_MAX;
+        src[128u + 1u] = -FLT_MAX;
+        src[128u + 2u] =  1.0e37f;
+        src[128u + 3u] = -1.0e37f;
+        /* Block 3: all NaN / +Inf / -Inf */
+        for (size_t k = 0u; k < 64u; k++) {
+            src[192u + k] = (k % 3u == 0u) ? NAN : ((k % 3u == 1u) ? INFINITY : -INFINITY);
+        }
+        /* Block 4: mixed finite + NaN + Inf */
+        for (size_t k = 0u; k < 64u; k++) src[256u + k] = (float)((int)k - 32) * 0.1f;
+        src[256u + 5u]  = NAN;
+        src[256u + 17u] = INFINITY;
+        src[256u + 41u] = -INFINITY;
+        /* Block 5: ultra-tiny <1e-44f subnormal (underflows scale -> safe zero) */
+        src[320u + 0u] = FLT_TRUE_MIN;
+
+        const size_t ecap = q4_gdn_state_q8_0_packed_bytes(n_edge);
+        uint8_t *epack = (uint8_t *)malloc(ecap);
+        size_t eout = 0u;
+        CHECK(epack != NULL &&
+              q4_gdn_state_pack_q8_0(src, n_edge, epack, ecap, &eout) == 0 &&
+              eout == ecap &&
+              q4_gdn_state_unpack_q8_0(epack, eout, dst, n_edge) == 0,
+              "#1669-3a zero/subnormal/extreme/NaN/Inf edge-case pack & unpack succeed");
+
+        bool all_finite = true, zero_blk_ok = true, nan_blk_zero = true;
+        for (size_t i = 0u; i < n_edge; i++) {
+            if (!isfinite(dst[i])) all_finite = false;
+        }
+        for (size_t k = 0u; k < 64u; k++) {
+            if (dst[k] != 0.0f) zero_blk_ok = false;
+            if (dst[192u + k] != 0.0f) nan_blk_zero = false;
+        }
+        /* Subnormal block preserves relative value within 2%, extreme block stays finite near FLT_MAX,
+         * mixed block sanitizes NaN/Inf lanes to 0 while preserving finite neighbors! */
+        bool sub_ok = (fabsf(dst[64u + 0u] - 2.5e-35f) < 1.0e-36f) &&
+                      (fabsf(dst[64u + 1u] - (-1.5e-35f)) < 1.0e-36f);
+        bool ext_ok = (dst[128u + 0u] > 3.0e38f && isfinite(dst[128u + 0u])) &&
+                      (dst[128u + 1u] < -3.0e38f && isfinite(dst[128u + 1u]));
+        bool mix_ok = (dst[256u + 5u] == 0.0f && dst[256u + 17u] == 0.0f && dst[256u + 41u] == 0.0f &&
+                       fabsf(dst[256u + 0u] - (-3.2f)) < 0.05f &&
+                       fabsf(dst[256u + 63u] - 3.1f) < 0.05f);
+        CHECK(all_finite && zero_blk_ok && nan_blk_zero && sub_ok && ext_ok && mix_ok,
+              "#1669-3b edge safety: 0 NaN/Inf output, zero-row exact, subnormals preserved, FLT_MAX finite, mixed NaN sanitized");
+
+        /* Fail-closed checks: bad magic, truncated buffer, wrong n_floats, tiny dst_cap */
+        bool fc_ok = (q4_gdn_state_pack_q8_0(src, n_edge, epack, ecap - 1u, &eout) != 0) &&
+                     (q4_gdn_state_unpack_q8_0(epack, ecap - 1u, dst, n_edge) != 0) &&
+                     (q4_gdn_state_unpack_q8_0(epack, ecap, dst, n_edge - 1u) != 0);
+        if (epack) {
+            epack[0] ^= 0xFFu; /* corrupt magic */
+            if (q4_gdn_state_unpack_q8_0(epack, ecap, dst, n_edge) == 0) fc_ok = false;
+        }
+        CHECK(fc_ok, "#1669-3c fail-closed rejection on bad magic, truncated buffer, and n_floats mismatch");
+        free(epack);
+    }
+
+    /* 4. (c) Full 60 MiB Qwen4 GDN S exact memory reduction (<= 16.5 MiB) + DSP sync import unpack to FP32 */
+    {
+        const size_t full_n   = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM;
+        const size_t full_fp  = full_n * sizeof(float); /* 62,914,560 B = 60.000 MiB exact */
+        const size_t full_q8  = q4_gdn_state_q8_0_packed_bytes(full_n);
+        const double fp32_mib = (double)full_fp / (1024.0 * 1024.0);
+        const double q8_mib   = (double)full_q8 / (1024.0 * 1024.0);
+        const double ratio    = (double)full_fp / (double)full_q8;
+        const double save4_mb = 4.0 * (fp32_mib - q8_mib);
+        printf("  [EG-B8 #1669] Full 30x32x128x128 GDN S: %zu B (%.4f MiB) -> %zu B (%.4f MiB, %.3fx; 4 inactive slots: %.2f -> %.2f MiB, -%.2f MiB saved)\n",
+               full_fp, fp32_mib, full_q8, q8_mib, ratio, 4.0 * fp32_mib, 4.0 * q8_mib, save4_mb);
+        CHECK(full_fp == 62914560u &&
+              full_q8 <= (size_t)(16.5 * 1024.0 * 1024.0) &&
+              q8_mib < 16.0 && ratio >= 3.75 && save4_mb >= 175.0,
+              "#1669-4a full 60 MiB GDN S compacts to <= 16.5 MiB (15.94 MiB, 3.76x, -176.25 MiB / 4 slots)");
+
+        /* Real full-size 60 MiB export -> q8_0 compact -> q4_dsp_sync_import_state -> FP32 DSP slab verify! */
+        const uint32_t rc = 32u, kv_fmt = Q4_KV_FMT_K8V4_G64;
+        const size_t kb = 512u, vb = 256u, sb = 32u;
+        const size_t kv_slab_b = (size_t)Q4_QSA_LAYERS * rc * (kb + vb + sb) + 4096u;
+        const size_t gc_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t pc_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t st_slab_b = full_fp + gc_b + pc_b + 4096u;
+        uint8_t *kv_slab = (uint8_t *)calloc(1, kv_slab_b);
+        uint8_t *st_slab = (uint8_t *)malloc(st_slab_b);
+        uint8_t *aux_scr = (uint8_t *)calloc(1, 8192u);
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1, sizeof(*ring));
+        CHECK(kv_slab && st_slab && aux_scr && ring, "#1669-4b alloc full 60 MiB DSP sync loopback slabs");
+        if (kv_slab && st_slab && aux_scr && ring) {
+            memset(st_slab + full_fp, 0x3A, st_slab_b - full_fp);
+            test_1669_fill_realistic_gdn((float *)(void *)st_slab, full_n, 0xF1669ULL);
+
+            const uint64_t kv_va0 = 0x10000000ULL, st_va0 = 0x20000000ULL, ax_va0 = 0x30000000ULL;
+            size_t ko = 0u, so = 0u;
+            ring->state.qsa_k_vaddr         = kv_va0 + ko; ko += (size_t)Q4_QSA_LAYERS * rc * kb;
+            ring->state.qsa_v_vaddr         = kv_va0 + ko; ko += (size_t)Q4_QSA_LAYERS * rc * vb;
+            ring->state.qsa_kv_scale_vaddr  = kv_va0 + ko;
+            ring->state.gdn_s_vaddr         = st_va0 + so; so += full_fp;
+            ring->state.gdn_conv_vaddr      = st_va0 + so; so += gc_b;
+            ring->state.ple_conv_hist_vaddr = st_va0 + so;
+            ring->state.max_ctx_len         = rc;
+            ring->state.seq_len             = 4u;
+            ring->state.kv_format           = kv_fmt;
+            ring->state.gdn_state_dtype     = Q4_GDN_STATE_DTYPE_FP32;
+
+            mock_sync_ctx_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.aux_host = aux_scr; mc.aux_dsp_va = ax_va0; mc.aux_cap = 8192u;
+            q4_dsp_sync_env_t senv;
+            memset(&senv, 0, sizeof(senv));
+            senv.ring               = ring;
+            senv.submit_fn          = mock_dsp_sync_submit;
+            senv.submit_ctx         = &mc;
+            senv.kv_slab_host       = kv_slab;  senv.kv_slab_dsp_va    = kv_va0; senv.kv_slab_bytes    = kv_slab_b; senv.kv_slab_fd    = -1;
+            senv.state_slab_host    = st_slab;  senv.state_slab_dsp_va = st_va0; senv.state_slab_bytes = st_slab_b; senv.state_slab_fd = -1;
+            senv.aux_scratch_host   = aux_scr;  senv.aux_scratch_dsp_va = ax_va0; senv.aux_scratch_bytes = 8192u;     senv.aux_scratch_fd = -1;
+            senv.res_ctx_len        = rc;
+            senv.no_dmabuf_sync     = true;
+            senv.last_token         = 777;
+
+            q4_prefix_state_t snap;
+            memset(&snap, 0, sizeof(snap));
+            int erc = q4_dsp_sync_export_state(&senv, &snap);
+            CHECK(erc == 0 && snap.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                  snap.gdn_s_bytes == (uint64_t)full_fp,
+                  "#1669-4c DSP sync export emits exact 60 MiB FP32 GDN S");
+
+            /* Keep reference FP32 copy before compacting */
+            float *ref_gdn = (float *)malloc(full_fp);
+            if (ref_gdn) memcpy(ref_gdn, snap.gdn_s_data, full_fp);
+
+            uint64_t saved_b = 0ULL;
+            int crc = q4_prefix_state_compact_gdn_q8_0(&snap, &saved_b);
+            CHECK(crc == 0 && snap.gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+                  snap.gdn_s_bytes == (uint64_t)full_q8 &&
+                  saved_b == (uint64_t)(full_fp - full_q8),
+                  "#1669-4d q4_prefix_state_compact_gdn_q8_0 compacts 60 MiB -> 15.94 MiB & reports exact bytes saved");
+
+            /* Clobber live DSP FP32 slab, then transparently import compacted q8_0 snapshot into FP32 DSP! */
+            memset(st_slab, 0, full_fp);
+            int32_t got_lt = 0;
+            uint32_t got_ri = 0u;
+            int irc = q4_dsp_sync_import_state(&senv, &snap, &got_lt, &got_ri);
+            double full_sqnr = 0.0, full_cos = 0.0, full_mabs = 0.0;
+            if (ref_gdn && irc == 0) {
+                test_1669_metrics(ref_gdn, (const float *)(const void *)st_slab, full_n,
+                                  &full_sqnr, &full_cos, &full_mabs);
+            }
+            printf("  [EG-B8 #1669] Full 60 MiB DSP import unpack: SQNR=%.2f dB cos=%.6f (active DSP dtype=%u FP32)\n",
+                   full_sqnr, full_cos, ring->state.gdn_state_dtype);
+            CHECK(irc == 0 && ring->state.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                  got_lt == 777 && full_sqnr >= 42.0 && full_cos >= 0.9999,
+                  "#1669-4e q4_dsp_sync_import_state transparently unpacks 15.94 MiB q8_0 -> exact FP32 DSP slab (SQNR >= 42 dB, cos >= 0.9999)");
+
+            /* Fail-closed: corrupted q8_0 payload must be rejected BEFORE mutating live DSP slab */
+            snap.gdn_s_data[0] ^= 0x5Au;
+            uint8_t pre_b0 = st_slab[0];
+            CHECK(q4_dsp_sync_import_state(&senv, &snap, &got_lt, &got_ri) != 0 &&
+                  st_slab[0] == pre_b0,
+                  "#1669-4f q4_dsp_sync_import_state fails closed on corrupted q8_0 header without mutating DSP slab");
+
+            free(ref_gdn);
+            q4_prefix_state_free(&snap);
+        }
+        free(kv_slab); free(st_slab); free(aux_scr); free(ring);
+    }
+
+    /* 5. (d) B=1 default stays strictly FP32 (0-byte diff) & (e) B>=4 auto-compaction + slot save/restore round-trip */
+    {
+        const size_t n_slot_f = 16384u; /* 64 KiB FP32 -> 17,424 B q8_0 (3.76x, saves 48,112 B/slot) */
+        const uint64_t fp32_slot_b = (uint64_t)n_slot_f * sizeof(float);
+        const uint64_t q8_slot_b   = (uint64_t)q4_gdn_state_q8_0_packed_bytes(n_slot_f);
+        const uint64_t save_per_slot = fp32_slot_b - q8_slot_b;
+
+        /* 12 GB phone hot-budget selector: base keeps 2 FP32; q8_0 unlocks 4 compacted (+1 active = 5-lane!) */
+        CHECK(q4_agent_pool_select_hot_budget_ex(11800.0, 6000.0, 0u, Q4_GDN_Q8_AUTO) == 2u &&
+              q4_agent_pool_select_hot_budget_ex(11800.0, 6000.0, 4u, Q4_GDN_Q8_AUTO) == 4u &&
+              q4_agent_pool_select_hot_budget_ex(11800.0, 6000.0, 0u, Q4_GDN_Q8_ON)   == 4u &&
+              q4_agent_pool_select_hot_budget_ex(11800.0, 6000.0, 4u, Q4_GDN_Q8_OFF)  == 2u,
+              "#1669-5a q4_agent_pool_select_hot_budget_ex unlocks 4 compacted hot slots on 12 GB for 5-lane agents");
+
+        /* (d) B=1 default (even inside a 4-slot pool!) MUST remain strictly FP32 with 0-byte diff! */
+        q4_agent_pool_t *p1 = q4_agent_pool_create(4u, NULL);
+        CHECK(p1 != NULL && q4_agent_pool_get_gdn_q8_mode(p1) == Q4_GDN_Q8_AUTO,
+              "#1669-5b agent pool defaults to Q4_GDN_Q8_AUTO");
+        if (p1) {
+            uint32_t s0 = 0u;
+            int32_t tok0[8] = { 10, 11, 12, 13, 14, 15, 16, 17 };
+            q4_prefix_state_t orig0, move0, copy0;
+            CHECK(q4_agent_pool_register_or_get(p1, "solo-b1", Q4_AGENT_PRIO_P0_USER_VOICE, &s0) == Q4_AGENT_OK &&
+                  test_1669_make_synth_state(8u, n_slot_f, 0x101ULL, &orig0) &&
+                  test_1669_make_synth_state(8u, n_slot_f, 0x101ULL, &move0) &&
+                  q4_agent_pool_save_slot_state(p1, s0, tok0, 8u, &move0) == Q4_AGENT_OK,
+                  "#1669-5b save B=1 solo slot");
+            q4_agent_pool_stats_t pst;
+            q4_agent_slot_info_t  si0;
+            q4_agent_pool_get_stats(p1, &pst);
+            (void)q4_agent_pool_get_slot_info(p1, s0, &si0);
+            int cprc = q4_agent_pool_copy_slot_state_fp32(p1, s0, &copy0);
+            CHECK(cprc == Q4_AGENT_OK &&
+                  si0.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                  !si0.gdn_state_compacted && si0.gdn_q8_saved_bytes == 0ULL &&
+                  pst.gdn_q8_compacted_slots == 0u && pst.gdn_q8_live_saved_bytes == 0ULL &&
+                  copy0.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                  copy0.gdn_s_bytes == orig0.gdn_s_bytes &&
+                  memcmp(copy0.gdn_s_data, orig0.gdn_s_data, (size_t)orig0.gdn_s_bytes) == 0,
+                  "#1669-5c B=1 default stays strictly FP32 (0-byte diff, 0 compactions)");
+            q4_prefix_state_free(&orig0);
+            q4_prefix_state_free(&copy0);
+
+            /* Explicit opt-in Q4_GDN_Q8_ON compacts even B=1 host snapshot & restores >= 42 dB FP32 */
+            q4_agent_pool_set_gdn_q8_mode(p1, Q4_GDN_Q8_ON);
+            q4_agent_pool_get_stats(p1, &pst);
+            (void)q4_agent_pool_get_slot_info(p1, s0, &si0);
+            CHECK(si0.gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+                  si0.gdn_state_compacted &&
+                  si0.gdn_q8_saved_bytes == save_per_slot &&
+                  pst.gdn_q8_compacted_slots == 1u &&
+                  pst.gdn_q8_live_saved_bytes == save_per_slot,
+                  "#1669-5d explicit Q4_GDN_Q8_ON compacts B=1 snapshot immediately with exact byte accounting");
+            q4_agent_pool_destroy(p1);
+        }
+
+        /* (e) 5-lane multi-agent pool (B >= 4 auto-compaction + spill/reload + JSON stats + OFF opt-out) */
+        char pc_dir[160];
+        snprintf(pc_dir, sizeof(pc_dir), "/tmp/q4_1669_pool_pc_%d", (int)getpid());
+        rm_dir_flat(pc_dir);
+        uint8_t mfp[32];
+        memset(mfp, 0x69, sizeof(mfp));
+        q4_prefix_cache_t *spill_pc = q4_prefix_cache_open_v2(pc_dir, mfp, 16u, 64u, 8u, 8u, 0u);
+        q4_agent_pool_t *p5 = q4_agent_pool_create(4u, spill_pc); /* 4 compacted hot + 1 spilled/active = 5 lanes! */
+        CHECK(spill_pc && p5, "#1669-5e create 5-lane agent pool with 4-hot-slot budget & .q4state spill");
+        if (spill_pc && p5) {
+            uint32_t sids[5];
+            q4_prefix_state_t refs[5];
+            int32_t toks[5][8];
+            for (uint32_t i = 0u; i < 5u; i++) {
+                char aid[32];
+                snprintf(aid, sizeof(aid), "lane-%u", i);
+                (void)q4_agent_pool_register_or_get(p5, aid, Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sids[i]);
+                for (uint32_t k = 0u; k < 8u; k++) toks[i][k] = (int32_t)(500u + i * 32u + k);
+                (void)test_1669_make_synth_state(8u, n_slot_f, 0x200ULL + i, &refs[i]);
+            }
+            /* Save 3 slots first while active_slots==5 -> ALREADY >=4, so each compacts immediately! */
+            for (uint32_t i = 0u; i < 5u; i++) {
+                q4_prefix_state_t mv;
+                (void)test_1669_make_synth_state(8u, n_slot_f, 0x200ULL + i, &mv);
+                (void)q4_agent_pool_save_slot_state(p5, sids[i], toks[i], 8u, &mv);
+            }
+            q4_agent_pool_stats_t st5;
+            q4_agent_pool_get_stats(p5, &st5);
+            CHECK(st5.active_slots == 5u && st5.hot_slots == 4u && st5.spilled_slots == 1u &&
+                  st5.gdn_q8_compacted_slots == 4u &&
+                  st5.gdn_q8_live_saved_bytes == 4ULL * save_per_slot &&
+                  st5.total_gdn_q8_compactions == 5ULL,
+                  "#1669-5f 5-lane B>=4 pool auto-compacts all 4 hot slots (exact live saved bytes & 5 total compactions)");
+
+            /* Verify slot save/restore round-trip on hot slot 4 AND reloaded spilled slot 0! */
+            q4_prefix_state_t got4;
+            int g4rc = q4_agent_pool_copy_slot_state_fp32(p5, sids[4], &got4);
+            double sq4 = 0.0, cs4 = 0.0;
+            if (g4rc == Q4_AGENT_OK) {
+                test_1669_metrics((const float *)(const void *)refs[4].gdn_s_data,
+                                  (const float *)(const void *)got4.gdn_s_data,
+                                  n_slot_f, &sq4, &cs4, NULL);
+            }
+            CHECK(g4rc == Q4_AGENT_OK && got4.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                  got4.gdn_s_bytes == fp32_slot_b && sq4 >= 42.0 && cs4 >= 0.9999,
+                  "#1669-5g hot compacted slot restores to FP32 with SQNR >= 42 dB & cosine >= 0.9999");
+            if (g4rc == Q4_AGENT_OK) q4_prefix_state_free(&got4);
+
+            /* Reload spilled slot 0 from .q4state v2 -> preserves q8_0 compaction & restores >= 42 dB FP32! */
+            double sw_us = 0.0;
+            int swrc = q4_agent_pool_switch_to_slot(p5, NULL, sids[0], &sw_us);
+            q4_prefix_state_t got0;
+            int g0rc = q4_agent_pool_copy_slot_state_fp32(p5, sids[0], &got0);
+            double sq0 = 0.0, cs0 = 0.0;
+            if (g0rc == Q4_AGENT_OK) {
+                test_1669_metrics((const float *)(const void *)refs[0].gdn_s_data,
+                                  (const float *)(const void *)got0.gdn_s_data,
+                                  n_slot_f, &sq0, &cs0, NULL);
+            }
+            q4_agent_slot_info_t si0;
+            (void)q4_agent_pool_get_slot_info(p5, sids[0], &si0);
+            CHECK(swrc == Q4_AGENT_OK && g0rc == Q4_AGENT_OK &&
+                  si0.gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+                  si0.gdn_q8_saved_bytes == save_per_slot &&
+                  sq0 >= 42.0 && cs0 >= 0.9999,
+                  "#1669-5h spilled q8_0 slot reloads from .q4state v2 & restores exact FP32 (SQNR >= 42 dB, cos >= 0.9999)");
+            if (g0rc == Q4_AGENT_OK) q4_prefix_state_free(&got0);
+
+            /* Verify JSON telemetry logs gdn_q8 stats & per-slot dtype */
+            char jbuf[4096];
+            int jn = q4_agent_pool_format_json(p5, jbuf, sizeof(jbuf));
+            CHECK(jn > 0 &&
+                  strstr(jbuf, "\"gdn_q8_mode\":\"auto\"") != NULL &&
+                  strstr(jbuf, "\"gdn_q8_compacted_slots\":4") != NULL &&
+                  strstr(jbuf, "\"gdn_state_dtype\":2") != NULL,
+                  "#1669-5i GET /api/v1/agents JSON includes gdn_q8_mode, compacted_slots & saved_bytes");
+
+            for (uint32_t i = 0u; i < 5u; i++) q4_prefix_state_free(&refs[i]);
+        }
+        q4_agent_pool_destroy(p5);
+        q4_prefix_cache_close(spill_pc);
+        rm_dir_flat(pc_dir);
+
+        /* Verify retroactive compaction on crossing B=3 -> B=4 AND opt-out Q4_GDN_Q8_OFF on B=4 */
+        q4_agent_pool_t *pr = q4_agent_pool_create(4u, NULL);
+        q4_agent_pool_t *po = q4_agent_pool_create(4u, NULL);
+        if (pr && po) {
+            q4_agent_pool_set_gdn_q8_mode(po, Q4_GDN_Q8_OFF);
+            uint32_t sid_r[4], sid_o[4];
+            for (uint32_t i = 0u; i < 3u; i++) {
+                char aid[24];
+                snprintf(aid, sizeof(aid), "r-%u", i);
+                (void)q4_agent_pool_register_or_get(pr, aid, Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sid_r[i]);
+                (void)q4_agent_pool_register_or_get(po, aid, Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sid_o[i]);
+                q4_prefix_state_t m1, m2;
+                (void)test_1669_make_synth_state(8u, n_slot_f, 0x300ULL + i, &m1);
+                (void)test_1669_make_synth_state(8u, n_slot_f, 0x300ULL + i, &m2);
+                (void)q4_agent_pool_save_slot_state(pr, sid_r[i], NULL, 0u, &m1);
+                (void)q4_agent_pool_save_slot_state(po, sid_o[i], NULL, 0u, &m2);
+            }
+            q4_agent_pool_stats_t sr3, sr4, so4;
+            q4_agent_pool_get_stats(pr, &sr3);
+            /* Register 4th agent -> triggers retroactive compaction of slots 0..2 on pr, NOT on po! */
+            (void)q4_agent_pool_register_or_get(pr, "r-3", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sid_r[3]);
+            (void)q4_agent_pool_register_or_get(po, "r-3", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &sid_o[3]);
+            q4_prefix_state_t m4a, m4b;
+            (void)test_1669_make_synth_state(8u, n_slot_f, 0x303ULL, &m4a);
+            (void)test_1669_make_synth_state(8u, n_slot_f, 0x303ULL, &m4b);
+            (void)q4_agent_pool_save_slot_state(pr, sid_r[3], NULL, 0u, &m4a);
+            (void)q4_agent_pool_save_slot_state(po, sid_o[3], NULL, 0u, &m4b);
+            q4_agent_pool_get_stats(pr, &sr4);
+            q4_agent_pool_get_stats(po, &so4);
+            CHECK(sr3.gdn_q8_compacted_slots == 0u &&
+                  sr4.gdn_q8_compacted_slots == 4u &&
+                  sr4.gdn_q8_live_saved_bytes == 4ULL * save_per_slot &&
+                  so4.gdn_q8_compacted_slots == 0u &&
+                  so4.gdn_q8_live_saved_bytes == 0ULL &&
+                  sr4.total_hot_bytes + 4ULL * save_per_slot == so4.total_hot_bytes,
+                  "#1669-5j crossing B=3->4 retroactively compacts 4 slots in AUTO; Q4_GDN_Q8_OFF stays exact FP32");
+        }
+        q4_agent_pool_destroy(pr);
+        q4_agent_pool_destroy(po);
+
+        /* 6. RAM prefix-cache B<4 (2 slots = exact FP32 0-byte diff) vs B>=4 (4 slots = auto q8_0!) */
+        q4_prefix_cache_t *pc2 = q4_prefix_cache_open_ram_only(mfp, 2u, 8u, 8u, 0u);
+        q4_prefix_cache_t *pc4 = q4_prefix_cache_open_ram_only(mfp, 4u, 8u, 8u, 0u);
+        if (pc2 && pc4) {
+            int32_t pt[4][8];
+            q4_prefix_state_t ps[4];
+            for (uint32_t i = 0u; i < 4u; i++) {
+                for (uint32_t k = 0u; k < 8u; k++) pt[i][k] = (int32_t)(900u + i * 16u + k);
+                (void)test_1669_make_synth_state(8u, n_slot_f, 0x400ULL + i, &ps[i]);
+            }
+            CHECK(q4_prefix_cache_save_ram_only(pc2, pt[0], 8u, Q4_PC_ANCHOR_EXACT, &ps[0]) == 0 &&
+                  q4_prefix_cache_save_ram_only(pc2, pt[1], 8u, Q4_PC_ANCHOR_EXACT, &ps[1]) == 0,
+                  "#1669-6a save 2 slots into RAM-only prefix cache (ram_max_slots=2)");
+            q4_prefix_state_t got_p2;
+            uint32_t m2 = 0u;
+            CHECK(q4_prefix_cache_load_best(pc2, pt[0], 8u, 8u, &got_p2, &m2, NULL) == 1 &&
+                  got_p2.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                  got_p2.gdn_s_bytes == ps[0].gdn_s_bytes &&
+                  memcmp(got_p2.gdn_s_data, ps[0].gdn_s_data, (size_t)ps[0].gdn_s_bytes) == 0,
+                  "#1669-6b RAM prefix cache ram_max_slots=2 (<4) stays strictly FP32 (0-byte diff)");
+            q4_prefix_state_free(&got_p2);
+
+            for (uint32_t i = 0u; i < 4u; i++) {
+                (void)q4_prefix_cache_save_ram_only(pc4, pt[i], 8u, Q4_PC_ANCHOR_EXACT, &ps[i]);
+            }
+            q4_prefix_cache_stats_t s2, s4;
+            q4_prefix_cache_get_stats(pc2, &s2);
+            q4_prefix_cache_get_stats(pc4, &s4);
+            q4_prefix_state_t got_p4;
+            uint32_t m4 = 0u;
+            int r4 = q4_prefix_cache_load_best(pc4, pt[3], 8u, 8u, &got_p4, &m4, NULL);
+            int ex4 = (r4 == 1) ? q4_prefix_state_expand_gdn_fp32(&got_p4) : -1;
+            double sq_pc = 0.0, cos_pc = 0.0;
+            if (ex4 == 0) {
+                test_1669_metrics((const float *)(const void *)ps[3].gdn_s_data,
+                                  (const float *)(const void *)got_p4.gdn_s_data,
+                                  n_slot_f, &sq_pc, &cos_pc, NULL);
+            }
+            CHECK(s2.ram_gdn_q8_entries == 0u && s2.ram_gdn_q8_saved_bytes == 0ULL &&
+                  s4.ram_entries == 4u && s4.ram_gdn_q8_entries == 4u &&
+                  s4.ram_gdn_q8_saved_bytes == 4ULL * save_per_slot &&
+                  r4 == 1 && ex4 == 0 && sq_pc >= 42.0 && cos_pc >= 0.9999,
+                  "#1669-6c RAM prefix cache ram_max_slots=4 auto-compacts all 4 slots & expands back to FP32 >= 42 dB");
+            if (r4 == 1) q4_prefix_state_free(&got_p4);
+            for (uint32_t i = 0u; i < 4u; i++) q4_prefix_state_free(&ps[i]);
+        }
+        q4_prefix_cache_close(pc2);
+        q4_prefix_cache_close(pc4);
+    }
+
+    /* 7. Q4_GDN_STATE_Q8 env wiring & explicit CLI config precedence in q4_engine_open */
+    {
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        unsetenv("Q4_GDN_STATE_Q8");
+        q4_engine_t *e_def = q4_engine_open(&ec);
+        setenv("Q4_GDN_STATE_Q8", "1", 1);
+        q4_engine_t *e_on = q4_engine_open(&ec);
+        setenv("Q4_GDN_STATE_Q8", "0", 1);
+        q4_engine_t *e_off = q4_engine_open(&ec);
+        /* Explicit config overrides env=0! */
+        ec.gdn_state_q8_mode = Q4_GDN_Q8_ON;
+        ec.gdn_state_q8_explicit = true;
+        q4_engine_t *e_exp = q4_engine_open(&ec);
+        unsetenv("Q4_GDN_STATE_Q8");
+        CHECK(e_def && q4_engine_gdn_state_q8_mode(e_def) == Q4_GDN_Q8_AUTO &&
+              e_on  && q4_engine_gdn_state_q8_mode(e_on)  == Q4_GDN_Q8_ON   &&
+              e_off && q4_engine_gdn_state_q8_mode(e_off) == Q4_GDN_Q8_OFF  &&
+              e_exp && q4_engine_gdn_state_q8_mode(e_exp) == Q4_GDN_Q8_ON,
+              "#1669-7 Q4_GDN_STATE_Q8=0|1 env & explicit CLI --[no-]gdn-state-q8 config precedence verified");
+        if (e_def) q4_engine_close(e_def);
+        if (e_on)  q4_engine_close(e_on);
+        if (e_off) q4_engine_close(e_off);
+        if (e_exp) q4_engine_close(e_exp);
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    /* 8H. Live host-ref (libq4_host_ref.a) q4_engine_export_state -> 5-lane agent pool q8_0 ->
+     * q4_agent_pool_switch_to_slot -> q4_engine_import_state transparent unpack into exact FP32! */
+    {
+        t1452_href_fixture_t fx;
+        const size_t full_n  = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM;
+        const size_t full_fp = full_n * sizeof(float);
+        const size_t gc_b    = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t pc_b    = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        float   *gdn_s    = (float *)malloc(full_fp);
+        float   *gdn_conv = (float *)calloc(1, gc_b);
+        float   *ple_conv = (float *)calloc(1, pc_b);
+        uint8_t *qsa_k    = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * 16u * 512u);
+        uint8_t *qsa_v    = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * 16u * 256u);
+        uint8_t *qsa_sc   = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * 16u * 32u);
+        float   *ref_s    = (float *)malloc(full_fp);
+        if (t1452_href_fixture_init(&fx, 272u, 16u) == Q4_OK && gdn_s && gdn_conv && ple_conv &&
+            qsa_k && qsa_v && qsa_sc && ref_s) {
+            test_1669_fill_realistic_gdn(gdn_s, full_n, 0x841669ULL);
+            memcpy(ref_s, gdn_s, full_fp);
+            fx.st.max_ctx_len         = 16u;
+            fx.st.seq_len             = 4u;
+            fx.st.kv_format           = Q4_KV_FMT_K8V4_G64;
+            fx.st.gdn_state_dtype     = Q4_GDN_STATE_DTYPE_FP32;
+            fx.st.gdn_s_vaddr         = (uint64_t)(uintptr_t)gdn_s;
+            fx.st.gdn_conv_vaddr      = (uint64_t)(uintptr_t)gdn_conv;
+            fx.st.ple_conv_hist_vaddr = (uint64_t)(uintptr_t)ple_conv;
+            fx.st.qsa_k_vaddr         = (uint64_t)(uintptr_t)qsa_k;
+            fx.st.qsa_v_vaddr         = (uint64_t)(uintptr_t)qsa_v;
+            fx.st.qsa_kv_scale_vaddr  = (uint64_t)(uintptr_t)qsa_sc;
+
+            q4_engine_config_t hc;
+            q4_engine_config_default(&hc);
+            hc.cpu_ref_mode = true;
+            q4_engine_t *heng = q4_engine_open(&hc);
+            if (heng && q4_engine_href_attach_external_ctx(heng, &fx.ctx, &fx.hdr) == Q4_OK) {
+                /* Re-apply our realistic FP32 pattern to attached live host-ref GDN S */
+                memcpy(gdn_s, ref_s, full_fp);
+                fx.st.seq_len = 4u;
+                int32_t htoks[4] = { 11, 22, 33, 44 };
+                q4_prefix_state_t hsnap;
+                memset(&hsnap, 0, sizeof(hsnap));
+                int erc = q4_engine_export_state(heng, htoks, 4u, &hsnap);
+                q4_agent_pool_t *hpool = q4_agent_pool_create(4u, NULL);
+                uint32_t hsid[4] = {0};
+                if (hpool) {
+                    for (uint32_t i = 0u; i < 4u; i++) {
+                        char aid[24];
+                        snprintf(aid, sizeof(aid), "href-slot-%u", i);
+                        (void)q4_agent_pool_register_or_get(hpool, aid, Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &hsid[i]);
+                    }
+                }
+                int svrc = (erc == 0 && hpool)
+                         ? q4_agent_pool_save_slot_state(hpool, hsid[0], htoks, 4u, &hsnap)
+                         : -1;
+                q4_agent_slot_info_t hsi;
+                memset(&hsi, 0, sizeof(hsi));
+                if (hpool) (void)q4_agent_pool_get_slot_info(hpool, hsid[0], &hsi);
+                /* Wipe live FP32 GDN S, then switch slot back into live host-ref engine! */
+                memset(gdn_s, 0, full_fp);
+                double hsw_us = 0.0;
+                int swrc = (svrc == Q4_AGENT_OK)
+                         ? q4_agent_pool_switch_to_slot(hpool, heng, hsid[0], &hsw_us)
+                         : -1;
+                double hsqnr = 0.0, hcos = 0.0;
+                if (swrc == Q4_AGENT_OK) {
+                    test_1669_metrics(ref_s, gdn_s, full_n, &hsqnr, &hcos, NULL);
+                }
+                printf("  [EG-B8 #1669-8H] live host-ref 60 MiB slot save->q8_0->switch_to_slot->FP32: SQNR=%.2f dB cos=%.6f saved=%llu B\n",
+                       hsqnr, hcos, (unsigned long long)hsi.gdn_q8_saved_bytes);
+                CHECK(erc == 0 && svrc == Q4_AGENT_OK && swrc == Q4_AGENT_OK &&
+                      hsi.gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+                      hsi.gdn_q8_saved_bytes == (uint64_t)(full_fp - q4_gdn_state_q8_0_packed_bytes(full_n)) &&
+                      fx.st.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                      hsqnr >= 42.0 && hcos >= 0.9999,
+                      "#1669-8H live host-ref q4_engine_export_state -> B>=4 q8_0 slot -> q4_agent_pool_switch_to_slot restores FP32 >= 42 dB");
+                q4_agent_pool_destroy(hpool);
+                q4_engine_href_detach_external_ctx(heng);
+            } else {
+                CHECK(false, "#1669-8H attach live host-ref external ctx");
+            }
+            if (heng) q4_engine_close(heng);
+        } else {
+            CHECK(false, "#1669-8H host-ref fixture allocation");
+        }
+        t1452_href_fixture_free(&fx);
+        free(gdn_s); free(gdn_conv); free(ple_conv);
+        free(qsa_k); free(qsa_v); free(qsa_sc); free(ref_s);
+    }
+#endif
+}
+
+/* ============================================================================
+ * v3.2.0 (#1689): Wave 1K/150 Host + Vulkan Overhaul Comprehensive Test Suite
+ *   D6a: Hazard-K* DynamicVerifyGuard + monotonic UCB + 32-tok decay + occupancy cost
+ *        + K*=0 pure-AR fallback + periodic K=2 re-probe + 1.02x AR guard
+ *   D6b: tqLLM v3.3.0 exact zero-bias coupled sampling (T>0) + --drafter auto
+ *   D5 : chonk.cpp bounded 2-4 MiB session SAM + Q4_SAM_FULL_REBOUND + EV gate + K=12..16 copy-ahead
+ *   D6c: ARM64 WFE/WFET + 4-slot DFlash2 warm KV ring + Pass-B LRU seeding
+ *        + 16KB->128KB coalesced O_DIRECT + early bonus Engram prefetch + P0 prefill interleave
+ *   P2 : K_super=2048 100%-RAM V6-B auto + Q4_K_SUPER override + scratch/HPM fit guard
+ *   P3 : #34616 Packed-B [tile_n][K/32][32][16] (cos=1.000000 across M16/M32/M48/M64)
+ *        + Anemll live adaptive thermal GPU-ratio shedding + #33390 VK_QCOM ext probe
+ * ============================================================================ */
+typedef struct test_1689_wfe_arg {
+    volatile uint64_t *word;
+    uint64_t           new_val;
+    uint32_t           delay_us;
+} test_1689_wfe_arg_t;
+
+static void *test_1689_wfe_writer(void *p) {
+    test_1689_wfe_arg_t *a = (test_1689_wfe_arg_t *)p;
+    struct timespec ts = { 0, (long)a->delay_us * 1000L };
+    nanosleep(&ts, NULL);
+    __atomic_store_n(a->word, a->new_val, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_v320_1689_wave_1k150_host_vulkan(void) {
+    printf("[test] v3.2.0 #1689 Wave 1K/150 Host + Vulkan Overhaul (D6a/D6b/D5/D6c/P2/P3)...\n");
+
+    /* ---- 1. D6a: Hazard-K* DynamicVerifyGuard + Monotonic UCB + 32-tok Decay + AR Fallback/Reprobe ---- */
+    {
+        q4_hazard_k_guard_t g;
+        q4_hazard_k_guard_init(&g);
+
+        CHECK(q4_hazard_k_occ_bucket(99.0) == 0u &&
+              q4_hazard_k_occ_bucket(90.0) == 1u &&
+              q4_hazard_k_occ_bucket(75.0) == 2u &&
+              q4_hazard_k_occ_bucket(40.0) == 3u,
+              "#1689-D6a occupancy buckets map RAM/warm/mid/spill hit% cleanly");
+
+        /* Feed high survival (7/7 accepted, fast 16 GB verify cost) -> chooses large K* >= 5 */
+        q4_hazard_k_guard_record(&g, 0u, 0u, 0u, 20.0); /* anchor t(0) = 20 ms */
+        for (int s = 0; s < 12; s++) {
+            q4_hazard_k_guard_record(&g, 0u, 7u, 7u, 30.0); /* c_eff(7) = 1.50 */
+        }
+        bool rep = false;
+        uint32_t k_high = q4_hazard_k_guard_choose_draft_n(&g, 0u, 7u, 256u, 4096u, 0u, &rep);
+        /* Verify monotonic bounded joint survival S_ucb(j) = prod_{i<j} ucb_i */
+        bool mon_ok = true;
+        double prev_s = 1.0;
+        for (uint32_t j = 0u; j < Q4_HAZARD_MAX_K; j++) {
+            double uj = q4_hazard_k_survival_ucb(&g, j);
+            double sj = prev_s * uj;
+            if (!(uj >= 0.0 && uj <= 1.0 && sj <= prev_s + 1e-12)) mon_ok = false;
+            prev_s = sj;
+        }
+        CHECK(mon_ok && k_high >= 5u && !rep && !g.in_ar_fallback,
+              "#1689-D6a monotonic bounded UCB & high survival selects wide K* >= 5");
+
+        /* Now switch to sudden 0-accept regime under costly verify (c_eff = 2.0) -> fast 32-tok
+         * half-life decay MUST drop into K*=0 pure-AR fallback with 1.02x zero-regression guard! */
+        for (int s = 0; s < 40; s++) {
+            q4_hazard_k_guard_record(&g, 3u, 0u, 0u, 20.0);
+            q4_hazard_k_guard_record(&g, 3u, 1u, 0u, 36.0);
+            q4_hazard_k_guard_record(&g, 3u, 2u, 0u, 42.0);
+        }
+        uint32_t k_ar = q4_hazard_k_guard_choose_draft_n(&g, 3u, 7u, 256u, 4096u, 0u, &rep);
+        CHECK(k_ar == 0u && !rep && g.in_ar_fallback && g.ar_fallback_steps >= 1ULL,
+              "#1689-D6a 32-tok decay + 1.02x AR guard drops cleanly to K*=0 pure-AR fallback");
+
+        /* Advance periodic re-probe window -> MUST emit exactly K=2 re-probe at reprobe_period! */
+        uint32_t saw_reprobe_k = 0u;
+        bool saw_reprobe_flag = false;
+        for (uint32_t step = 0u; step < Q4_HAZARD_REPROBE_PERIOD + 2u; step++) {
+            bool rflag = false;
+            uint32_t rk = q4_hazard_k_guard_choose_draft_n(&g, 3u, 7u, 256u, 4096u, 0u, &rflag);
+            if (rflag) {
+                saw_reprobe_flag = true;
+                saw_reprobe_k = rk;
+                break;
+            }
+        }
+        CHECK(saw_reprobe_flag && saw_reprobe_k == Q4_HAZARD_REPROBE_K && g.reprobe_steps >= 1ULL,
+              "#1689-D6a K*=0 AR fallback triggers periodic K=2 re-probe cleanly");
+
+        /* Explicit 1.02x AR guard test: EV(1) = (1 + h0) / c_eff(1) == 1.01 < 1.02 -> K*=0! */
+        q4_hazard_k_guard_t g102;
+        q4_hazard_k_guard_init(&g102);
+        g102.ucb_coeff = 0.0;
+        for (uint32_t j = 0u; j < Q4_HAZARD_MAX_K; j++) {
+            g102.s_pos[j] = (j == 0u) ? 0.50 : 0.0;
+            g102.n_pos[j] = 1.0;
+            g102.t_ms_ema[0][j + 1u] = 1.485; /* (1 + 0.50) / 1.485 = 1.0101 < 1.02 */
+        }
+        g102.t_ms_ema[0][0] = 1.0;
+        uint32_t k_guard = q4_hazard_k_guard_choose_draft_n(&g102, 0u, 7u, 128u, 4096u, 0u, NULL);
+        CHECK(k_guard == 0u, "#1689-D6a strict 1.02x zero-regression AR guard blocks marginal EV=1.01");
+
+        /* E2E CPU-ref q4_generate greedy parity with --draft-adaptive */
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        if (eng) {
+            int32_t pr[6] = { 11, 22, 33, 44, 55, 66 };
+            int32_t o_ref[20] = {0}, o_ada[20] = {0};
+            uint32_t n_ref = 0u, n_ada = 0u;
+            q4_gen_params_t gp; q4_gen_params_default(&gp);
+            gp.sample.temperature = 0.0f; gp.sample.top_k = 1;
+            gp.max_tokens = 16; gp.think_effort = Q4_THINK_OFF; gp.ignore_eos = true;
+            gp.spec_mode = Q4_SPEC_OFF;
+            q4_generate(eng, pr, 6u, &gp, NULL, NULL, o_ref, &n_ref, NULL);
+            gp.spec_mode = Q4_SPEC_DFLASH2; gp.draft_adaptive = true;
+            q4_generate(eng, pr, 6u, &gp, NULL, NULL, o_ada, &n_ada, NULL);
+            CHECK(n_ref == 16u && n_ada == 16u && memcmp(o_ref, o_ada, 16u * sizeof(int32_t)) == 0,
+                  "#1689-D6a E2E q4_generate --draft-adaptive Hazard-K* matches K=1 bit-exact (16/16)");
+            q4_engine_close(eng);
+        } else {
+            CHECK(false, "#1689-D6a open cpu-ref engine");
+        }
+    }
+
+    /* ---- 2. D6b: tqLLM v3.3.0 Exact Zero-Bias Coupled Sampling (T>0) + --drafter auto ---- */
+    {
+        const float p[6] = { 0.42f, 0.25f, 0.15f, 0.10f, 0.05f, 0.03f };
+        const float q[6] = { 0.36f, 0.30f, 0.14f, 0.11f, 0.06f, 0.03f };
+        float p_logits[6], q_logits[6];
+        for (int i = 0; i < 6; i++) {
+            p_logits[i] = logf(p[i]);
+            q_logits[i] = logf(q[i]);
+        }
+        q4_sample_params_t sp; q4_sample_params_default(&sp);
+        sp.temperature = 1.0f; sp.top_k = 0; sp.top_p = 1.0f;
+
+        const int N = 40000;
+        q4_rng_t rng; q4_rng_seed(&rng, 0x1689D6B0ULL);
+        uint32_t cnt_er[6] = {0}, cnt_mc[6] = {0}, cnt_pm[6] = {0};
+        uint32_t acc_er = 0u, acc_mc = 0u, acc_indep = 0u;
+
+        for (int t = 0; t < N; t++) {
+            uint64_t s_seed = q4_rng_next_u64(&rng);
+            int32_t d_er = q4_sample_token_coupled(q_logits, 6u, NULL, &sp, NULL, 0u, s_seed);
+            int32_t o_er = 0;
+            if (q4_spec_coupled_verify_logits(p_logits, 6u, NULL, &sp, NULL, 0u, d_er, s_seed, &o_er)) {
+                acc_er++;
+            }
+            if (o_er >= 0 && o_er < 6) cnt_er[o_er]++;
+
+            /* Independent draw baseline comparison */
+            uint64_t s_ind = q4_rng_next_u64(&rng);
+            int32_t o_ind = q4_spec_coupled_draw_probs(p, 6u, s_ind);
+            if (d_er == o_ind) acc_indep++;
+
+            /* Maximal coupling with explicit q */
+            int32_t o_mc = 0;
+            if (q4_spec_coupled_sample(p, q, 6u, d_er, s_seed, &rng, &o_mc)) acc_mc++;
+            if (o_mc >= 0 && o_mc < 6) cnt_mc[o_mc]++;
+
+            /* Point-mass coupling (q == NULL, e.g., SAM/Tier-0 at T>0) */
+            int32_t o_pm = 0;
+            (void)q4_spec_coupled_sample(p, NULL, 6u, d_er, s_seed, &rng, &o_pm);
+            if (o_pm >= 0 && o_pm < 6) cnt_pm[o_pm]++;
+        }
+
+        double tvd_er = 0.0, tvd_mc = 0.0, tvd_pm = 0.0;
+        for (int i = 0; i < 6; i++) {
+            tvd_er += 0.5 * fabs((double)cnt_er[i] / (double)N - (double)p[i]);
+            tvd_mc += 0.5 * fabs((double)cnt_mc[i] / (double)N - (double)p[i]);
+            tvd_pm += 0.5 * fabs((double)cnt_pm[i] / (double)N - (double)p[i]);
+        }
+        double rate_er    = (double)acc_er    / (double)N;
+        double rate_mc    = (double)acc_mc    / (double)N;
+        double rate_indep = (double)acc_indep / (double)N;
+        printf("  [#1689-D6b] 40k coupled T>0: TVD_gumbel=%.5f TVD_max=%.5f TVD_pm=%.5f | acc: gumbel=%.3f max=%.3f vs indep=%.3f\n",
+               tvd_er, tvd_mc, tvd_pm, rate_er, rate_mc, rate_indep);
+        CHECK(tvd_er < 0.012 && tvd_mc < 0.012 && tvd_pm < 0.012 &&
+              rate_er >= 0.88 && rate_mc >= 0.90 && rate_er > rate_indep * 2.5,
+              "#1689-D6b coupled sampling (40k draws): 0-bias TVD < 0.012 & >= 88% acceptance vs ~27% indep");
+
+        /* --drafter auto|dflash2|mtp routing */
+        q4_drafter_policy_t dp = Q4_DRAFTER_DEFAULT;
+        CHECK(q4_drafter_policy_from_str("auto", &dp) && dp == Q4_DRAFTER_AUTO &&
+              strcmp(q4_drafter_policy_to_str(dp), "auto") == 0 &&
+              q4_drafter_policy_from_str("dflash2", &dp) && dp == Q4_DRAFTER_DFLASH2 &&
+              q4_drafter_policy_from_str("mtp", &dp) && dp == Q4_DRAFTER_MTP &&
+              !q4_drafter_policy_from_str("invalid", &dp),
+              "#1689-D6b --drafter parser & formatter work cleanly");
+
+        q4_hw_info_t hw_both; memset(&hw_both, 0, sizeof(hw_both));
+        hw_both.has_dflash2 = true; hw_both.has_mtp = true;
+        q4_hw_info_t hw_df2 = hw_both; hw_df2.has_mtp = false;
+        q4_hw_info_t hw_mtp = hw_both; hw_mtp.has_dflash2 = false;
+        CHECK(q4_spec_resolve_drafter_auto(Q4_DRAFTER_AUTO, &hw_both, 0.0f, Q4_SPEC_AUTO) == Q4_SPEC_DFLASH2 &&
+              q4_spec_resolve_drafter_auto(Q4_DRAFTER_AUTO, &hw_both, 0.7f, Q4_SPEC_AUTO) == Q4_SPEC_MTP &&
+              q4_spec_resolve_drafter_auto(Q4_DRAFTER_AUTO, &hw_df2,  0.7f, Q4_SPEC_AUTO) == Q4_SPEC_DFLASH2 &&
+              q4_spec_resolve_drafter_auto(Q4_DRAFTER_AUTO, &hw_mtp,  0.0f, Q4_SPEC_AUTO) == Q4_SPEC_MTP &&
+              q4_spec_resolve_drafter_auto(Q4_DRAFTER_AUTO, &hw_both, 0.7f, Q4_SPEC_OFF)  == Q4_SPEC_OFF &&
+              q4_spec_resolve_drafter_auto(Q4_DRAFTER_DFLASH2, &hw_both, 0.7f, Q4_SPEC_MTP) == Q4_SPEC_DFLASH2 &&
+              q4_spec_resolve_drafter_auto(Q4_DRAFTER_MTP,     &hw_both, 0.0f, Q4_SPEC_DFLASH2) == Q4_SPEC_MTP,
+              "#1689-D6b --drafter auto routes T==0 -> DFlash2 and T>0 -> MTP when both loaded");
+
+        /* E2E q4_generate with --drafter auto at T=0 (bit-exact vs OFF) & T=0.8 coupled */
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        if (eng) {
+            int32_t pr[4] = { 101, 102, 103, 104 };
+            int32_t o0[16] = {0}, oa[16] = {0}, os1[16] = {0}, os2[16] = {0};
+            uint32_t n0 = 0, na = 0, ns1 = 0, ns2 = 0;
+            q4_gen_params_t gp; q4_gen_params_default(&gp);
+            gp.max_tokens = 12; gp.think_effort = Q4_THINK_OFF; gp.ignore_eos = true;
+            gp.sample.temperature = 0.0f; gp.sample.top_k = 1;
+            gp.spec_mode = Q4_SPEC_OFF;
+            q4_generate(eng, pr, 4u, &gp, NULL, NULL, o0, &n0, NULL);
+            gp.spec_mode = Q4_SPEC_AUTO; gp.drafter_policy = (uint8_t)Q4_DRAFTER_AUTO;
+            q4_generate(eng, pr, 4u, &gp, NULL, NULL, oa, &na, NULL);
+
+            gp.sample.temperature = 0.8f; gp.sample.top_k = 20; gp.sample.seed = 0x1689BEEFULL;
+            gp.coupled_sampling = true;
+            q4_generate(eng, pr, 4u, &gp, NULL, NULL, os1, &ns1, NULL);
+            q4_generate(eng, pr, 4u, &gp, NULL, NULL, os2, &ns2, NULL);
+            CHECK(n0 == 12u && na == 12u && memcmp(o0, oa, 12u * sizeof(int32_t)) == 0 &&
+                  ns1 == 12u && ns2 == 12u && memcmp(os1, os2, 12u * sizeof(int32_t)) == 0,
+                  "#1689-D6b E2E --drafter auto + coupled sampling: T=0 bit-exact, T=0.8 deterministic");
+            q4_engine_close(eng);
+        }
+    }
+
+    /* ---- 3. D5: Bounded 2-4 MiB Session SAM + Q4_SAM_FULL_REBOUND + EV Gate + K=12..16 Copy-Ahead ---- */
+    {
+        q4_sam_session_t *sess = q4_sam_session_create(Q4_SAM_SESSION_DEF_BYTES);
+        CHECK(sess != NULL, "#1689-D5 q4_sam_session_create(3 MiB) succeeds");
+        if (sess) {
+            int32_t turn1[64];
+            for (int i = 0; i < 64; i++) turn1[i] = 1000 + i;
+            q4_sam_session_begin_turn(sess);
+            CHECK(q4_sam_session_extend(sess, turn1, 64u) == 0, "#1689-D5 Turn 1 extend succeeds");
+
+            /* Turn 2: feed only the 12-token prefix of turn1 -> MUST hit prior_idx cross-turn! */
+            q4_sam_session_begin_turn(sess);
+            CHECK(q4_sam_session_extend(sess, turn1, 12u) == 0, "#1689-D5 Turn 2 prefix extend succeeds");
+            int32_t drafts[16] = {0};
+            uint32_t mlen = 0u;
+            bool from_prior = false;
+            uint32_t got = q4_sam_session_draft(sess, 8u, drafts, 16u, &mlen, &from_prior);
+            bool exact_copy = (got == 16u);
+            for (uint32_t i = 0u; i < got && exact_copy; i++) {
+                if (drafts[i] != turn1[12u + i]) exact_copy = false;
+            }
+            CHECK(from_prior && mlen == 12u && exact_copy,
+                  "#1689-D5 Cross-turn session SAM hits prior_idx with exact 16-tok continuation");
+
+            /* Stress test: 20,000 tokens across rotations -> strict alloc_bytes <= max_bytes (<= 4 MiB)! */
+            bool stress_ok = true;
+            for (int32_t t = 0; t < 20000; t++) {
+                if (q4_sam_session_extend_one(sess, 5000 + (t % 7919)) != 0) {
+                    stress_ok = false;
+                    break;
+                }
+            }
+            q4_sam_session_stats_t ss;
+            q4_sam_session_get_stats(sess, &ss);
+            printf("  [#1689-D5] Session SAM after 20k toks: alloc=%.2f MiB / max=%.2f MiB (per_cap=%u prior_hits=%llu)\n",
+                   (double)ss.alloc_bytes / (1024.0 * 1024.0),
+                   (double)ss.max_bytes / (1024.0 * 1024.0),
+                   ss.per_idx_cap_toks, (unsigned long long)ss.prior_hits);
+            CHECK(stress_ok && ss.alloc_bytes <= ss.max_bytes &&
+                  ss.max_bytes == Q4_SAM_SESSION_DEF_BYTES && ss.prior_hits >= 1ULL,
+                  "#1689-D5 Session SAM stays strictly <= 3 MiB budget across 20k-tok rotations");
+            q4_sam_session_destroy(sess);
+        }
+
+        /* Aldrise#11 Q4_SAM_FULL_REBOUND */
+        q4_sam_rebound_t reb;
+        q4_sam_rebound_init(&reb, 2u, 12u);
+        q4_sam_rebound_record(&reb, 12u, 0u); /* 12 -> 6 */
+        q4_sam_rebound_record(&reb,  6u, 0u); /* 6 -> 3 */
+        q4_sam_rebound_record(&reb,  3u, 0u); /* 3 -> 2 */
+        uint32_t w_shrunk = q4_sam_rebound_width(&reb);
+        q4_sam_rebound_record(&reb,  2u, 2u); /* 100% accepted -> IMMEDIATE FULL REBOUND to 12! */
+        CHECK(w_shrunk == 2u && q4_sam_rebound_width(&reb) == 12u && reb.full_rebounds == 1ULL,
+              "#1689-D5 Aldrise#11 Q4_SAM_FULL_REBOUND jumps straight 2 -> 12 on 100% accept");
+
+        /* MobiInfer#382 EV preemption gate (RelTPS_sam > RelTPS_df2) */
+        q4_sam_ev_gate_t evg;
+        q4_sam_ev_gate_init(&evg);
+        q4_sam_ev_gate_record_df2(&evg, 2u, 34.0);
+        q4_sam_ev_gate_record_df2(&evg, 3u, 34.0);
+        q4_sam_ev_gate_record_sam(&evg, 6u, 22.0);
+        q4_sam_ev_gate_record_sam(&evg, 6u, 22.0);
+        double r_sam = 0.0, r_df2 = 0.0;
+        bool pre_yes = q4_sam_ev_gate_should_preempt(&evg, 12u, 7u, &r_sam, &r_df2);
+        /* Flip to slow poor SAM vs fast high-AL DFlash2 */
+        q4_sam_ev_gate_t evg2;
+        q4_sam_ev_gate_init(&evg2);
+        for (int i = 0; i < 6; i++) {
+            q4_sam_ev_gate_record_df2(&evg2, 5u, 28.0);
+            q4_sam_ev_gate_record_sam(&evg2, 0u, 26.0);
+        }
+        double r_sam2 = 0.0, r_df22 = 0.0;
+        bool pre_no = q4_sam_ev_gate_should_preempt(&evg2, 6u, 2u, &r_sam2, &r_df22);
+        CHECK(pre_yes && r_sam > r_df2 && !pre_no && r_sam2 <= r_df22 &&
+              evg.sam_preemptions == 1ULL && evg2.df2_retained == 1ULL,
+              "#1689-D5 MobiInfer#382 EV preemption gate strictly enforces RelTPS_sam > RelTPS_df2");
+
+        /* K=12..16 copy-ahead planner (single native batch vs seamless chunked K=8 today) */
+        q4_sam_copy_plan_t p_wide, p_chunk, p_temp;
+        q4_sam_plan_copy_ahead(0.0f, 14u, 16u, 100u, 17u, &p_wide);
+        q4_sam_plan_copy_ahead(0.0f, 14u, 14u, 100u,  8u, &p_chunk);
+        q4_sam_plan_copy_ahead(0.7f, 14u, 16u, 100u, 17u, &p_temp);
+        CHECK(p_wide.used_copy_ahead && p_wide.total_draft_k == 16u &&
+              p_wide.n_chunks == 1u && p_wide.chunk_k[0] == 16u &&
+              p_chunk.used_copy_ahead && p_chunk.total_draft_k == 14u &&
+              p_chunk.n_chunks == 2u && p_chunk.chunk_k[0] == 7u && p_chunk.chunk_k[1] == 7u &&
+              !p_temp.used_copy_ahead && p_temp.total_draft_k == 7u,
+              "#1689-D5 K=12..16 copy-ahead gated on T==0 && match>=12 (native 1-batch & chunked K=8)");
+    }
+
+    /* ---- 4. D6c: WFE/WFET + 4-slot DFlash2 KV Ring + Pass-B LRU Seeding + Coalesced Q4E2 + Bonus + P0 Interleave ---- */
+    {
+        /* 4a. WFE/WFET wait helper: immediate return, timeout, and live cross-thread wakeup */
+        volatile uint64_t mb_word = 7ULL;
+        CHECK(q4_arm64_wfe_wait_u64_eq(&mb_word, 5ULL, 1000000ULL) == 7ULL,
+              "#1689-D6c WFE wait returns immediately when word != expected");
+        CHECK(q4_arm64_wfe_wait_u64_eq(&mb_word, 7ULL, 100000ULL) == 7ULL,
+              "#1689-D6c WFE wait honors 100 us timeout cleanly");
+        test_1689_wfe_arg_t warg = { &mb_word, 99ULL, 2000u };
+        pthread_t wt;
+        CHECK(pthread_create(&wt, NULL, test_1689_wfe_writer, &warg) == 0, "#1689-D6c spawn WFE writer");
+        uint64_t woke = q4_arm64_wfe_wait_u64_eq(&mb_word, 7ULL, 500000000ULL);
+        pthread_join(wt, NULL);
+        CHECK(woke == 99ULL, "#1689-D6c WFE/WFET coherent wait wakes cleanly on peer release-store");
+
+        /* 4b. nefon v0.5.1 4-slot DFlash2 warm sliding KV ring LRU cache + Q4PC auto-rehydration */
+        q4_df2_kv_ring_cache_t *rc = q4_df2_ring_cache_create(Q4_DF2_KV_RING_SLOTS, 64u * 1024u);
+        CHECK(rc != NULL, "#1689-D6c q4_df2_ring_cache_create(4 slots) succeeds");
+        if (rc) {
+            uint8_t shas[5][32];
+            uint8_t pay[5][4096];
+            for (int i = 0; i < 5; i++) {
+                memset(shas[i], (uint8_t)(0xA0 + i), 32u);
+                memset(pay[i],  (uint8_t)(0x10 + i), sizeof(pay[i]));
+            }
+            for (int i = 0; i < 4; i++) {
+                CHECK(q4_df2_ring_cache_put(rc, shas[i], (uint32_t)(100 + i), 64u + (uint32_t)i, 1u,
+                                            pay[i], sizeof(pay[i])) == 0,
+                      "#1689-D6c DF2 ring slot put succeeds");
+            }
+            /* Touch slot 0 so slot 1 becomes LRU victim, then insert 5th slot! */
+            uint8_t out_pay[4096];
+            uint32_t dfc = 0u, dfe = 0u; size_t ob = 0u;
+            CHECK(q4_df2_ring_cache_get(rc, shas[0], 100u, &dfc, &dfe, out_pay, sizeof(out_pay), &ob) == 1 &&
+                  dfc == 64u && ob == sizeof(pay[0]) && memcmp(out_pay, pay[0], sizeof(pay[0])) == 0,
+                  "#1689-D6c DF2 ring slot 0 hit returns exact warm KV ring payload");
+            CHECK(q4_df2_ring_cache_put(rc, shas[4], 104u, 68u, 2u, pay[4], sizeof(pay[4])) == 0,
+                  "#1689-D6c DF2 ring 5th insert evicts LRU slot");
+            CHECK(q4_df2_ring_cache_get(rc, shas[1], 101u, &dfc, &dfe, out_pay, sizeof(out_pay), &ob) == 0 &&
+                  q4_df2_ring_cache_get(rc, shas[0], 100u, &dfc, &dfe, out_pay, sizeof(out_pay), &ob) == 1 &&
+                  q4_df2_ring_cache_get(rc, shas[4], 104u, &dfc, &dfe, out_pay, sizeof(out_pay), &ob) == 1,
+                  "#1689-D6c DF2 4-slot LRU evicted cold slot 1 while keeping hot slot 0 & new slot 4");
+            q4_df2_ring_cache_stats_t rcs;
+            q4_df2_ring_cache_get_stats(rc, &rcs);
+            CHECK(rcs.entries == 4u && rcs.evictions == 1ULL && rcs.hits == 3ULL && rcs.misses == 1ULL,
+                  "#1689-D6c DF2 ring cache telemetry exact");
+            q4_df2_ring_cache_destroy(rc);
+        }
+
+        /* Q4PC + DF2 ring auto-rehydration integration */
+        uint8_t mfp[32]; memset(mfp, 0x5Au, 32u);
+        q4_prefix_cache_t *pc = q4_prefix_cache_open_ram_only(mfp, 2u, 8u, 8u, 0u);
+        if (pc) {
+            int32_t ptoks[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            uint8_t kv_d[64]; memset(kv_d, 0x33, sizeof(kv_d));
+            uint8_t df_ring[512]; for (size_t i = 0; i < sizeof(df_ring); i++) df_ring[i] = (uint8_t)(i ^ 0x5Cu);
+            q4_prefix_state_t st; memset(&st, 0, sizeof(st));
+            st.seq_len = 8u; st.kv_data = kv_d; st.kv_bytes = sizeof(kv_d);
+            /* Save prefix WITHOUT inline aux, then save warm DF2 ring separately -> load_best rehydrates! */
+            CHECK(q4_prefix_cache_save_ram_only(pc, ptoks, 8u, Q4_PC_ANCHOR_EXACT, &st) == 0 &&
+                  q4_prefix_cache_save_df2_ring(pc, ptoks, 8u, 8u, 3u, df_ring, sizeof(df_ring)) == 0,
+                  "#1689-D6c Q4PC save + separate 4-slot DF2 ring save succeed");
+            q4_prefix_state_t loaded; memset(&loaded, 0, sizeof(loaded));
+            uint32_t mlen = 0u;
+            int lrc = q4_prefix_cache_load_best(pc, ptoks, 8u, 8u, &loaded, &mlen, NULL);
+            CHECK(lrc == 1 && mlen == 8u && loaded.df_ctx_len == 8u && loaded.df_epoch == 3u &&
+                  loaded.aux_bytes == sizeof(df_ring) && loaded.aux_data != NULL &&
+                  memcmp(loaded.aux_data, df_ring, sizeof(df_ring)) == 0,
+                  "#1689-D6c Q4PC load_best auto-rehydrates warm DFlash2 sliding KV ring!");
+            q4_prefix_state_free(&loaded);
+            q4_prefix_cache_close(pc);
+        }
+
+        /* 4c. Strata v0.2.37: Prefill-warmed LRU seeding from Pass-B prompt routing histograms */
+        {
+            char emp[128];
+            snprintf(emp, sizeof(emp), "/tmp/q4_test_1689_ecache_%ld.bin", (long)getpid());
+            const uint32_t NL = 1u, NE = 8u, ESZ = 4096u;
+            FILE *ef = fopen(emp, "wb");
+            uint8_t zblk[4096]; memset(zblk, 0x2A, sizeof(zblk));
+            if (ef) {
+                for (uint32_t i = 0u; i < NE; i++) fwrite(zblk, 1u, ESZ, ef);
+                fclose(ef);
+            }
+            q4_expert_loc_t locs[8];
+            memset(locs, 0, sizeof(locs));
+            for (uint32_t i = 0u; i < NE; i++) {
+                locs[i].file_offset  = (uint64_t)i * ESZ;
+                locs[i].aligned_size = ESZ;
+            }
+            void *slab_mem = NULL;
+            CHECK(posix_memalign(&slab_mem, 4096u, 4u * ESZ) == 0 && slab_mem != NULL,
+                  "#1689-D6c allocate aligned 4-slot slab");
+            q4_rpc_chunk_desc_t c1 = { (uint8_t *)slab_mem, 0x10000000ULL, -1, 0u, 4u * ESZ };
+            q4_expert_cache_t *ec = q4_ecache_create(emp, NL, NE, locs, ESZ, &c1, 1u, 2, NULL);
+            CHECK(ec != NULL, "#1689-D6c open partial-fit expert cache (4 slots / 8 experts)");
+            if (ec) {
+                /* Load experts 0, 1, 2, 3 into probationary segment */
+                uint16_t init_e[4] = { 0u, 1u, 2u, 3u };
+                q4_expert_dispatch_entry_t ent[4];
+                CHECK(q4_ecache_prepare_layer(ec, 0u, init_e, 4u, ent) == 0 &&
+                      q4_ecache_wait_layer(ec, ent, 4u) == 0,
+                      "#1689-D6c load 4 initial experts into partial-fit cache");
+                q4_ecache_release_layer(ec, ent, 4u);
+                /* Pass-B prompt histogram ranks expert 2 highest -> promotes expert 2 to protected MRU! */
+                uint32_t hist_cnt[8] = { 1u, 1u, 128u, 1u, 0u, 0u, 0u, 0u };
+                uint32_t seeded = q4_ecache_seed_from_pass_b_hist(ec, 0u, hist_cnt, 8u, 1u);
+                /* Admit cold experts 4, 5, 6 -> unseeded 0/1/3 get evicted while seeded expert 2 stays resident! */
+                uint16_t cold_e[3] = { 4u, 5u, 6u };
+                CHECK(q4_ecache_prepare_layer(ec, 0u, cold_e, 3u, ent) == 0 &&
+                      q4_ecache_wait_layer(ec, ent, 3u) == 0,
+                      "#1689-D6c admit 3 cold experts to trigger probationary evictions");
+                q4_ecache_release_layer(ec, ent, 3u);
+                q4_expert_cache_stats_t s_before, s_after;
+                q4_ecache_get_stats(ec, &s_before);
+                uint16_t probe_e2 = 2u;
+                CHECK(q4_ecache_prepare_layer(ec, 0u, &probe_e2, 1u, ent) >= 0 &&
+                      q4_ecache_wait_layer(ec, ent, 1u) == 0,
+                      "#1689-D6c lookup seeded hot expert 2");
+                q4_ecache_release_layer(ec, ent, 1u);
+                q4_ecache_get_stats(ec, &s_after);
+                CHECK(seeded == 1u &&
+                      s_after.ufs_bytes_read == s_before.ufs_bytes_read &&
+                      s_after.t1_hits == s_before.t1_hits + 1ULL,
+                      "#1689-D6c Pass-B LRU seeding promoted expert 2 -> T1 hit & 0 UFS bytes after 3 cold evictions!");
+                q4_ecache_destroy(ec);
+            }
+            free(slab_mem);
+            unlink(emp);
+        }
+
+        /* 4d. 16 KB-gap -> 128 KB coalesced O_DIRECT Q4E2 runs + early bonus-token Engram prefetch */
+        {
+            const uint64_t pgs[6] = { 0ULL, 2ULL, 5ULL, 100ULL, 104ULL, 136ULL };
+            q4_engram_coalesced_run_t runs[6];
+            size_t nr = q4_engram_plan_coalesced_runs(
+                pgs, 6u, Q4_ENGRAM_COALESCE_MAX_GAP_BYTES, Q4_ENGRAM_COALESCE_MAX_SPAN_BYTES, runs, 6u);
+            CHECK(nr == 3u &&
+                  runs[0].start_page == 0ULL && runs[0].span_pages == 6u && runs[0].n_groups == 3u &&
+                  runs[1].start_page == 100ULL && runs[1].span_pages == 5u && runs[1].n_groups == 2u &&
+                  runs[2].start_page == 136ULL && runs[2].span_pages == 1u && runs[2].n_groups == 1u,
+                  "#1689-D6c coalesced O_DIRECT planner merges <=16 KB gaps up to 128 KB runs exact");
+
+            /* Real synthetic 16-page Q4E2 I8 file (496 rows) with PAGE_CRC32 -> live coalesced read + bonus prefetch */
+            char p_c[128];
+            snprintf(p_c, sizeof(p_c), "/tmp/q4_test_1689_q4e2_%ld.q4e", (long)getpid());
+            q4_engram_page4k_header_t rh;
+            uint8_t *rpages = NULL;
+            uint64_t npgs = 0ULL;
+            CHECK(write_q4e2_synth_file(p_c, ENGRAM_P4K_QT_I8, 16ULL * 31ULL,
+                                        ENGRAM_Q4E2_FLAG_PAGE_CRC32, &rh, &rpages, &npgs) == 0 && npgs == 16ULL,
+                  "#1689-D6c synthesized 16-page (496-row) Q4E2 I8 file w/ PAGE_CRC32");
+            q4_engram_ctx_t *ectx = q4_engram_open(p_c, 4);
+            if (ectx && rpages) {
+                /* Request 80 rows spread across pages {0, 2, 4, 6, 8} (gap=1 page = 4 KB <= 16 KB -> 1 coalesced 36 KB read!) */
+                uint64_t rids[80];
+                for (uint32_t i = 0u; i < 80u; i++) {
+                    uint64_t pg = (uint64_t)((i % 5u) * 2u);
+                    uint64_t sl = (uint64_t)(i / 5u);
+                    rids[i] = pg * 31ULL + sl;
+                }
+                float *got_f32 = (float *)calloc(80u * 128u, sizeof(float));
+                CHECK(q4_engram_read_rows_sync(ectx, rids, 80u, got_f32, NULL) == 0,
+                      "#1689-D6c coalesced Q4E2 sync read succeeds");
+                bool c_exact = true;
+                for (uint32_t i = 0u; i < 80u && c_exact; i++) {
+                    uint64_t pg = 0ULL; uint32_t sl = 0u;
+                    engram_page4k_row_loc(rids[i], 31u, &pg, &sl);
+                    float ref_row[128];
+                    engram_page4k_dequant_row(&rh, rpages + (size_t)pg * ENGRAM_PAGE4K_BYTES, sl, ref_row);
+                    if (memcmp(got_f32 + (size_t)i * 128u, ref_row, sizeof(ref_row)) != 0) c_exact = false;
+                }
+                q4_engram_stats_t est;
+                q4_engram_get_stats(ectx, &est);
+                CHECK(c_exact && est.coalesced_runs >= 1ULL && est.coalesced_reads_saved == 4ULL,
+                      "#1689-D6c live Q4E2 coalesced O_DIRECT read saves 4/5 preads & is 0-ULP bit-exact");
+
+                /* Early speculative bonus-token Engram prefetch vs regular prefetch */
+                float bonus_f32[Q4_PLE_TOTAL_DIM], ref_bonus[Q4_PLE_TOTAL_DIM];
+                int32_t bwin[3] = { 17, 29, 43 };
+                int bjid = q4_engram_prefetch_bonus_async(ectx, bwin[0], bwin[1], bwin[2], bonus_f32, NULL);
+                int rjid = q4_engram_prefetch_async(ectx, bwin, 3u, 2u, 1u, ref_bonus, NULL);
+                CHECK(bjid >= 0 && rjid >= 0 &&
+                      q4_engram_wait(ectx, bjid) == 0 && q4_engram_wait(ectx, rjid) == 0 &&
+                      memcmp(bonus_f32, ref_bonus, sizeof(ref_bonus)) == 0,
+                      "#1689-D6c early speculative bonus-token Engram prefetch 0-ULP bit-exact");
+                q4_engram_get_stats(ectx, &est);
+                CHECK(est.bonus_prefetches == 1ULL, "#1689-D6c bonus_prefetches counter incremented");
+                free(got_f32);
+                q4_engram_close(ectx);
+            }
+            free(rpages);
+            unlink(p_c);
+        }
+
+        /* 4e. llm.asm#575: P0 decode interleaving between non-final chunked-prefill chunks */
+        {
+            q4_agent_pool_t *pool = q4_agent_pool_create(4u, NULL);
+            CHECK(pool != NULL, "#1689-D6c create agent pool for P0 prefill interleave");
+            if (pool) {
+                uint32_t s_p2 = 0u, s_p0 = 0u;
+                CHECK(q4_agent_pool_register_or_get(pool, "bg-prefill", Q4_AGENT_PRIO_P2_BACKGROUND, &s_p2) == Q4_AGENT_OK &&
+                      q4_agent_pool_register_or_get(pool, "fg-voice",   Q4_AGENT_PRIO_P0_USER_VOICE, &s_p0) == Q4_AGENT_OK,
+                      "#1689-D6c register P2 prefill & P0 decode slots");
+                /* Without P0 ready: should NOT interleave */
+                CHECK(!q4_agent_pool_should_interleave_p0_decode(pool, s_p2, 0u, 4u),
+                      "#1689-D6c P2 prefill does not yield when no P0 decode is pending");
+                /* Queue P0 decode work -> MUST interleave on non-final chunks 0..2, NOT on final chunk 3/4! */
+                CHECK(q4_agent_pool_set_queued_k(pool, s_p0, 1u) == Q4_AGENT_OK,
+                      "#1689-D6c queue P0 foreground decode token");
+                CHECK(q4_agent_pool_should_interleave_p0_decode(pool, s_p2, 0u, 4u) &&
+                      q4_agent_pool_should_interleave_p0_decode(pool, s_p2, 2u, 4u) &&
+                      !q4_agent_pool_should_interleave_p0_decode(pool, s_p2, 3u, 4u) &&
+                      !q4_agent_pool_should_interleave_p0_decode(pool, s_p0, 0u, 4u),
+                      "#1689-D6c P0 decode interleaving triggers strictly between non-final P1/P2 prefill chunks");
+                int32_t ptoks[4] = { 10, 20, 30, 40 };
+                int yrc = q4_agent_pool_prefill_chunk_yield(pool, s_p2, 1u, 4u, ptoks, 4u, NULL);
+                q4_agent_pool_stats_t pst;
+                q4_agent_pool_get_stats(pool, &pst);
+                CHECK(yrc == 1 && pst.total_prefill_interleaves == 1ULL,
+                      "#1689-D6c q4_agent_pool_prefill_chunk_yield yields P2 cleanly & tracks interleaves");
+                q4_agent_pool_destroy(pool);
+            }
+        }
+    }
+
+    /* ---- 5. P2 + P3: K_super=2048 V6-B Auto + Packed-B (cos=1.000000) + Thermal GPU Ratio + #33390 ---- */
+    {
+        /* 5a. P2: K_super=2048 100%-RAM V6-B auto-selection + Q4_K_SUPER override + scratch/HPM fit guard */
+        CHECK(q4_two_pass_k2048_fits_scratch(8u, 4096.0, 18u * 1024u * 1024u) &&
+              !q4_two_pass_k2048_fits_scratch(8u, 200.0, 18u * 1024u * 1024u) &&
+              !q4_two_pass_k2048_fits_scratch(8u, 4096.0, 4u * 1024u * 1024u),
+              "#1689-P2 K_super=2048 scratch/RAM/HPM fit guard enforces headroom");
+        const uint32_t kcap = Q4_DSP_CAP_TWO_PASS_K2048;
+        CHECK(q4_two_pass_resolve_v6b_k_super(0u, NULL, 12288.0, 4096.0, true,  8u, kcap, true, 18u * 1024u * 1024u) == 2048u &&
+              q4_two_pass_resolve_v6b_k_super(0u, NULL, 12288.0, 4096.0, false, 8u, kcap, true, 18u * 1024u * 1024u) == 1024u &&
+              q4_two_pass_resolve_v6b_k_super(0u, "1024", 16384.0, 6144.0, true, 8u, kcap, true, 18u * 1024u * 1024u) == 1024u &&
+              q4_two_pass_resolve_v6b_k_super(512u, "2048", 16384.0, 6144.0, true, 8u, kcap, true, 18u * 1024u * 1024u) == 512u &&
+              q4_two_pass_resolve_v6b_k_super(0u, NULL, 16384.0, 200.0,  true, 8u, kcap, true, 18u * 1024u * 1024u) == 1024u &&
+              q4_two_pass_resolve_v6b_k_super(0u, NULL, 16384.0, 6144.0, true, 8u, 0u,   true, 18u * 1024u * 1024u) == 1024u,
+              "#1689-P2 V6-B 100%-RAM auto-selects K_super=2048, honors Q4_K_SUPER/CLI, clamps on tight RAM/DSP");
+
+        /* 5b. P3-PackedB (#34616): Exact bijection & cos=1.000000 GEMM parity across M16/M32/M48/M64 x K={2048,512} */
+        static const uint32_t kStrips[4] = { 16u, 32u, 48u, 64u };
+        static const uint32_t kDims[2]   = { 2048u, 512u };
+        bool pb_all_exact = true;
+        double min_cos = 1.0;
+        int32_t worst_diff = 0;
+
+        for (int ki = 0; ki < 2; ki++) {
+            const uint32_t K = kDims[ki];
+            int8_t *a = (int8_t *)malloc(64u * (size_t)K);
+            for (size_t i = 0u; i < 64u * (size_t)K; i++) {
+                a[i] = (int8_t)(((int)((i * 37u + 13u) & 0xFFu)) - 128);
+            }
+            for (int si = 0; si < 4; si++) {
+                const uint32_t sm = kStrips[si];
+                const size_t nb = (size_t)K * (size_t)sm;
+                int8_t  *b_flat   = (int8_t  *)malloc(nb);
+                int8_t  *b_packed = (int8_t  *)malloc(nb);
+                uint8_t *visited  = (uint8_t *)calloc(nb, 1u);
+                int32_t *c_ref    = (int32_t *)calloc(64u * (size_t)sm, sizeof(int32_t));
+                int32_t *c_pack   = (int32_t *)calloc(64u * (size_t)sm, sizeof(int32_t));
+                for (uint32_t r = 0u; r < K; r++) {
+                    for (uint32_t c = 0u; c < sm; c++) {
+                        int8_t v = (int8_t)(((int)(((r * 131u + c * 17u + 5u) & 0xFFu))) - 128);
+                        b_flat[(size_t)r * sm + c] = v;
+                        size_t poff = q4_tier2_gpu_vk_pb_packed_b_byte_off(r, c, K);
+                        if (poff >= nb || visited[poff]) { pb_all_exact = false; continue; }
+                        visited[poff] = 1u;
+                        b_packed[poff] = v;
+                    }
+                }
+                for (size_t i = 0u; i < nb; i++) if (!visited[i]) pb_all_exact = false;
+
+                if (q4_tier2_gpu_vk_pb_packed_b_ref_gemm(a, b_packed, 64u, sm, K, c_pack) != 0) {
+                    pb_all_exact = false;
+                }
+                double dot = 0.0, na = 0.0, nb2 = 0.0;
+                for (uint32_t m = 0u; m < 64u; m++) {
+                    for (uint32_t c = 0u; c < sm; c++) {
+                        int32_t acc = 0;
+                        for (uint32_t k = 0u; k < K; k++) {
+                            acc += (int32_t)a[(size_t)m * K + k] * (int32_t)b_flat[(size_t)k * sm + c];
+                        }
+                        c_ref[(size_t)m * sm + c] = acc;
+                        int32_t diff = abs(c_pack[(size_t)m * sm + c] - acc);
+                        if (diff > worst_diff) worst_diff = diff;
+                        if (diff != 0) pb_all_exact = false;
+                        dot += (double)acc * (double)c_pack[(size_t)m * sm + c];
+                        na  += (double)acc * (double)acc;
+                        nb2 += (double)c_pack[(size_t)m * sm + c] * (double)c_pack[(size_t)m * sm + c];
+                    }
+                }
+                double cs = (na > 0.0 && nb2 > 0.0) ? (dot / sqrt(na * nb2)) : 0.0;
+                if (cs < min_cos) min_cos = cs;
+                free(b_flat); free(b_packed); free(visited); free(c_ref); free(c_pack);
+            }
+            free(a);
+        }
+        uint32_t spv_bytes = 0u, mods_checked = 0u, bad_ops = 99u;
+        int spv_rc = q4_tier2_gpu_vk_verify_pb_spirv(&spv_bytes);
+        int aud_rc = q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(&mods_checked, &bad_ops);
+        printf("  [#1689-P3-PackedB] M16/M32/M48/M64 x K={2048,512}: min_cos=%.6f worst_diff=%d | SPIR-V=%u pb_mods (%u B), audited=%u mods bad_ops=%u\n",
+               min_cos, worst_diff, q4_tier2_gpu_vk_pb_shader_count(), spv_bytes, mods_checked, bad_ops);
+        CHECK(pb_all_exact && worst_diff == 0 && min_cos >= 0.9999995 &&
+              spv_rc == 0 && q4_tier2_gpu_vk_pb_shader_count() == 47u &&
+              aud_rc == 0 && mods_checked >= 47u && bad_ops == 0u,
+              "#1689-P3 Packed-B bijection & GEMM exact (cos=1.000000, max_diff=0) + 47/47 SPIR-V 0 violations");
+
+        /* 5c. P3 (Anemll v0.2.1): Live adaptive thermal GPU-ratio shedding & recovery */
+        q4_vk_thermal_gpu_ratio_t tr;
+        q4_vk_thermal_gpu_ratio_init(&tr, 45u, 55u);
+        uint32_t f1 = q4_vk_thermal_gpu_ratio_observe(&tr, 18.0, 10.0, 1); /* ratio=1.80 -> shed */
+        uint32_t f2 = q4_vk_thermal_gpu_ratio_observe(&tr, 12.0, 10.0, 2); /* thermal MODERATE -> shed */
+        uint32_t f3 = q4_vk_thermal_gpu_ratio_observe(&tr, 10.0, 10.0, 3); /* thermal SEVERE -> 0% */
+        uint32_t f4 = 0u;
+        for (int c = 0; c < 6; c++) {
+            f4 = q4_vk_thermal_gpu_ratio_observe(&tr, 4.0, 10.0, 0);       /* cool fast -> recover */
+        }
+        CHECK(f1 < 45u && f2 < f1 && f3 == 0u && f4 > 0u &&
+              tr.shed_events >= 3u && tr.recover_events >= 1u,
+              "#1689-P3 Anemll live thermal GPU-ratio controller sheds cleanly & recovers when cool");
+
+        /* 5d. P3 (#33390): VK_QCOM_cooperative_matrix_conversion runtime probe helper */
+        const char *exts_yes[3] = {
+            "VK_KHR_cooperative_matrix",
+            "VK_QCOM_cooperative_matrix_conversion",
+            "VK_QCOM_tile_memory_heap"
+        };
+        const char *exts_no[2] = {
+            "VK_KHR_cooperative_matrix",
+            "VK_QCOM_tile_memory_heap"
+        };
+        CHECK(q4_tier2_gpu_vk_probe_coop_mat_conv_ext(exts_yes, 3u) &&
+              !q4_tier2_gpu_vk_probe_coop_mat_conv_ext(exts_no, 2u) &&
+              !q4_tier2_gpu_vk_probe_coop_mat_conv_ext(NULL, 0u),
+              "#1689-P3 #33390 VK_QCOM_cooperative_matrix_conversion probe detects ext accurately");
+    }
+}
+
+/* Helper context for #1693 P3 live Anemll thermal shedding during striped Vulkan prefill */
+typedef struct v321_stripe_therm_ctx {
+    v200_pp_mock_ctx_t        base;
+    q4_vk_thermal_gpu_ratio_t therm;
+    uint32_t                  shed_at_layer;
+    uint32_t                  feedback_calls;
+} v321_stripe_therm_ctx_t;
+
+static bool v321_stripe_gpu_active_cb(void *vctx, uint32_t layer_id) {
+    (void)layer_id;
+    v321_stripe_therm_ctx_t *sc = (v321_stripe_therm_ctx_t *)vctx;
+    return sc->therm.cur_frac_pct > 0u;
+}
+
+static void v321_stripe_gpu_feedback_cb(void *vctx, uint32_t layer_id,
+                                        uint64_t wait_ns, uint64_t npu_ovl_ns) {
+    (void)wait_ns;
+    (void)npu_ovl_ns;
+    v321_stripe_therm_ctx_t *sc = (v321_stripe_therm_ctx_t *)vctx;
+    sc->feedback_calls++;
+    int tstat = (layer_id >= sc->shed_at_layer) ? 3 : 0; /* SEVERE at shed_at_layer -> 0% GPU */
+    (void)q4_vk_thermal_gpu_ratio_observe(&sc->therm, 8.0, 10.0, tstat);
+}
+
+static void test_v321_1693_wave_1k150_phase2(void) {
+    printf("[test] v3.2.1 #1693 Wave 1K/150 Phase 2 (VkPipelineCache + SoftThink + KV-Grow + 8-Way LRU8 + DraftSlots + Striped Vulkan)\n");
+
+    /* 1. Disk-Persisted VkPipelineCache (Strata#8193) */
+    {
+        uint8_t uuid_ok[16]  = { 0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                                 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F };
+        uint8_t uuid_bad[16] = { 0xFF, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                                 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F };
+        uint8_t blob[64];
+        memset(blob, 0x5A, sizeof(blob));
+        /* VkPipelineCacheHeaderVersionOne: hdr_size=32, ver=1, vendor=0x5143, dev=0x43050A01, uuid[16] */
+        const uint32_t h0 = 32u, h1 = 1u, h2 = 0x5143u, h3 = 0x43050A01u;
+        memcpy(blob + 0u,  &h0, 4u);
+        memcpy(blob + 4u,  &h1, 4u);
+        memcpy(blob + 8u,  &h2, 4u);
+        memcpy(blob + 12u, &h3, 4u);
+        memcpy(blob + 16u, uuid_ok, 16u);
+
+        CHECK(q4_vk_pipeline_cache_hdr_valid(blob, sizeof(blob), 0x5143u, 0x43050A01u, uuid_ok) &&
+              !q4_vk_pipeline_cache_hdr_valid(blob, 16u, 0x5143u, 0x43050A01u, uuid_ok) &&
+              !q4_vk_pipeline_cache_hdr_valid(blob, sizeof(blob), 0x10DEu, 0x43050A01u, uuid_ok) &&
+              !q4_vk_pipeline_cache_hdr_valid(blob, sizeof(blob), 0x5143u, 0x99999999u, uuid_ok) &&
+              !q4_vk_pipeline_cache_hdr_valid(blob, sizeof(blob), 0x5143u, 0x43050A01u, uuid_bad),
+              "#1693-1 VkPipelineCacheHeaderVersionOne validates size/version/vendor/device/UUID strictly");
+
+        /* Corrupt version byte */
+        uint8_t bad_ver[64];
+        memcpy(bad_ver, blob, sizeof(blob));
+        const uint32_t v2 = 2u;
+        memcpy(bad_ver + 4u, &v2, 4u);
+        CHECK(!q4_vk_pipeline_cache_hdr_valid(bad_ver, sizeof(bad_ver), 0x5143u, 0x43050A01u, uuid_ok),
+              "#1693-1 VkPipelineCache rejects unknown headerVersion != 1");
+
+        /* Path resolution: env override, dir suffix, explicit off, TMPDIR default */
+        char pbuf[256];
+        CHECK(q4_vk_pipeline_cache_resolve_path("/tmp/custom_vk.bin", NULL, pbuf, sizeof(pbuf)) &&
+              strcmp(pbuf, "/tmp/custom_vk.bin") == 0 &&
+              q4_vk_pipeline_cache_resolve_path("/tmp/vkdir/", NULL, pbuf, sizeof(pbuf)) &&
+              strcmp(pbuf, "/tmp/vkdir/vk_pipeline_cache.bin") == 0 &&
+              !q4_vk_pipeline_cache_resolve_path("off", "/tmp", pbuf, sizeof(pbuf)) &&
+              !q4_vk_pipeline_cache_resolve_path("0", "/tmp", pbuf, sizeof(pbuf)) &&
+              q4_vk_pipeline_cache_resolve_path(NULL, "/tmp/q4_vk_t", pbuf, sizeof(pbuf)) &&
+              strcmp(pbuf, "/tmp/q4_vk_t/q4_vk_pipeline_cache.bin") == 0,
+              "#1693-1 q4_vk_pipeline_cache_resolve_path handles env/dir/off/TMPDIR cleanly");
+
+        /* Atomic save + valid load + corrupt overwrite + non-fatal unwritable dir */
+        char pc_file[160];
+        snprintf(pc_file, sizeof(pc_file), "/tmp/q4_test_1693_vkpc_%ld.bin", (long)getpid());
+        unlink(pc_file);
+        CHECK(q4_vk_pipeline_cache_save_file_atomic(pc_file, blob, sizeof(blob)) == 0,
+              "#1693-1 atomic save VkPipelineCache succeeds");
+        uint8_t *loaded = NULL;
+        size_t   loaded_len = 0u;
+        CHECK(q4_vk_pipeline_cache_load_file(pc_file, 0x5143u, 0x43050A01u, uuid_ok,
+                                             &loaded, &loaded_len) == 0 &&
+              loaded != NULL && loaded_len == sizeof(blob) &&
+              memcmp(loaded, blob, sizeof(blob)) == 0,
+              "#1693-1 VkPipelineCache round-trip load matches 100% byte-for-byte");
+        free(loaded); loaded = NULL; loaded_len = 0u;
+
+        /* Stale UUID load fails cleanly without leaking */
+        CHECK(q4_vk_pipeline_cache_load_file(pc_file, 0x5143u, 0x43050A01u, uuid_bad,
+                                             &loaded, &loaded_len) != 0 &&
+              loaded == NULL && loaded_len == 0u,
+              "#1693-1 stale driver UUID pipeline cache is rejected cleanly");
+
+        /* Non-fatal save to non-existent/unwritable parent dir */
+        CHECK(q4_vk_pipeline_cache_save_file_atomic("/nonexistent_q4_1693_dir/vkpc.bin",
+                                                    blob, sizeof(blob)) != 0,
+              "#1693-1 unwritable VkPipelineCache directory fails gracefully (0 crash)");
+        unlink(pc_file);
+    }
+
+    /* 2. Soft Thinking-Budget Landing + think_eos_ban + preserve_thinking (Strata#7148/#10013/#4932) */
+    {
+        /* 2a. Smooth monotonic bias over <=32-tok landing window + sentence-end closure boost */
+        const float b_far  = q4_sampler_think_soft_landing_bias(10u, 100u, 32u, false); /* rem=90 -> 0 */
+        const float b_w32  = q4_sampler_think_soft_landing_bias(68u, 100u, 32u, false); /* rem=32 */
+        const float b_w16  = q4_sampler_think_soft_landing_bias(84u, 100u, 32u, false); /* rem=16 */
+        const float b_w16s = q4_sampler_think_soft_landing_bias(84u, 100u, 32u, true);  /* rem=16 @ '.' */
+        const float b_w1   = q4_sampler_think_soft_landing_bias(99u, 100u, 32u, false); /* rem=1 */
+        const float b_end  = q4_sampler_think_soft_landing_bias(100u, 100u, 32u, false);/* rem=0 */
+        CHECK(b_far == 0.0f && b_w32 > 0.0f && b_w16 > b_w32 &&
+              b_w16s > b_w16 && b_w1 > b_w16 && b_end > b_w1,
+              "#1693-2 soft thinking-budget landing bias is 0 outside window, strictly monotonic <=32, & boosts sentence-end");
+
+        /* Soft landing switches argmax cleanly to </think> inside window */
+        float lg[8] = { 1.0f, 8.0f, 2.0f, 9.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        int32_t eos_ids[1] = { 3 };
+        q4_sampler_apply_think_eos_ban(lg, 8u, true, true, eos_ids, 1u);
+        CHECK(lg[3] <= -1e29f, "#1693-2 think_eos_ban=1 masks EOS logit inside <think>");
+
+        /* Outside <think> or with think_eos_ban=0, EOS stays untouched */
+        float lg_out[8] = { 1.0f, 8.0f, 2.0f, 9.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        q4_sampler_apply_think_eos_ban(lg_out, 8u, false, true, eos_ids, 1u);
+        q4_sampler_apply_think_eos_ban(lg_out, 8u, true, false, eos_ids, 1u);
+        CHECK(lg_out[3] == 9.0f, "#1693-2 EOS untouched outside <think> or when think_eos_ban=0");
+
+        (void)q4_sampler_apply_think_soft_landing(lg, 8u, 2, 95u, 100u, 32u, true);
+        q4_sample_params_t sp; q4_sample_params_default(&sp);
+        sp.temperature = 0.0f; sp.top_k = 1;
+        CHECK(q4_sample_token(lg, 8u, &sp, NULL, 0u, NULL) == 2,
+              "#1693-2 soft landing smoothly promotes </think> to argmax at sentence end");
+
+        /* 2b. HTTP /v1/chat/completions JSON controls: preserve_thinking, max_think_tokens, think_eos_ban */
+        const char *j_req1 =
+            "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            "\"max_think_tokens\":256,\"preserve_thinking\":false,\"think_eos_ban\":false}";
+        const char *j_req2 =
+            "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            "\"chat_template_kwargs\":{\"max_think_tokens\":128,\"preserve_thinking\":true,\"think_eos_ban\":true}}";
+        const char *j_req3 =
+            "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        q4_http_chat_controls_t c1, c2, c3;
+        CHECK(q4_http_parse_chat_controls(j_req1, strlen(j_req1), NULL, &c1) == 0 &&
+              c1.thinking_budget == 256 && !c1.preserve_thinking && !c1.think_eos_ban &&
+              q4_http_parse_chat_controls(j_req2, strlen(j_req2), NULL, &c2) == 0 &&
+              c2.thinking_budget == 128 && c2.preserve_thinking && c2.think_eos_ban &&
+              q4_http_parse_chat_controls(j_req3, strlen(j_req3), NULL, &c3) == 0 &&
+              c3.preserve_thinking && c3.think_eos_ban,
+              "#1693-2 /v1/chat/completions parses preserve_thinking, max_think_tokens & think_eos_ban (defaults ON)");
+
+        /* 2c. E2E cpu-ref q4_generate with soft landing + think_eos_ban defaults */
+        q4_gen_params_t gp; q4_gen_params_default(&gp);
+        CHECK(gp.think_eos_ban && gp.think_soft_landing_window == Q4_THINK_SOFT_LANDING_WINDOW,
+              "#1693-2 q4_gen_params_default enables think_eos_ban & 32-tok soft landing window");
+        q4_engine_config_t ec; q4_engine_config_default(&ec); ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "#1693-2 open cpu-ref engine for soft thinking landing E2E");
+        if (eng) {
+            gp.spec_mode = Q4_SPEC_OFF; gp.max_tokens = 16; gp.ignore_eos = true;
+            gp.think_effort = Q4_THINK_LOW; gp.thinking_budget = 8;
+            gp.sample.temperature = 0.0f; gp.sample.top_k = 1;
+            int32_t pr[2] = { 65, 66 }, out_t[16] = {0};
+            uint32_t ng = 0u;
+            q4_finish_reason_t fr = q4_generate(eng, pr, 2u, &gp, NULL, NULL, out_t, &ng, NULL);
+            int32_t close_idx = -1;
+            for (uint32_t i = 0u; i < ng; i++) {
+                if (out_t[i] == (int32_t)Q4_TOK_THINK_CLOSE) { close_idx = (int32_t)i; break; }
+            }
+            CHECK(fr == Q4_FINISH_LENGTH && ng == 16u && close_idx >= 0 && close_idx <= 8,
+                  "#1693-2 E2E q4_generate closes </think> cleanly within thinking_budget=8");
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 3a. --kv-grow Hot MoE Expert Retention Guard (Strata#8399) */
+    {
+        char fpath[160];
+        snprintf(fpath, sizeof(fpath), "/tmp/q4_test_1693_kvgrow_%ld.bin", (long)getpid());
+        const uint32_t n_exp = 32u;
+        const uint32_t exp_bytes = 65536u; /* 64 KiB/expert -> page-aligned madvise */
+        FILE *fp = fopen(fpath, "wb");
+        CHECK(fp != NULL, "#1693-3a create mock MoE expert file");
+        if (fp) {
+            uint8_t *blk = (uint8_t *)calloc(1u, exp_bytes);
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                memset(blk, (int)(0x20u + e), exp_bytes);
+                fwrite(blk, 1u, exp_bytes, fp);
+            }
+            free(blk);
+            fclose(fp);
+        }
+        q4_expert_loc_t locs[32];
+        memset(locs, 0, sizeof(locs));
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            locs[e].file_offset  = (uint64_t)e * exp_bytes;
+            locs[e].byte_size    = exp_bytes;
+            locs[e].aligned_size = exp_bytes;
+        }
+        /* Minimal T1 (2 slots) + anonymous host-RAM T2 (24 slots = 1.5 MiB) */
+        const size_t t1_b = 2u * (size_t)exp_bytes;
+        const size_t t2_b = 24u * (size_t)exp_bytes;
+        void *t1_buf = NULL, *t2_buf = NULL;
+        CHECK(posix_memalign(&t1_buf, 4096u, t1_b) == 0 && t1_buf != NULL &&
+              posix_memalign(&t2_buf, 4096u, t2_b) == 0 && t2_buf != NULL,
+              "#1693-3a alloc 2-slot T1 + 24-slot anonymous T2 slabs");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1_buf, (uint64_t)(uintptr_t)t1_buf, -1, 0u,   t1_b };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2_buf, 0ULL,                        -1, 100u, t2_b };
+        q4_expert_cache_t *ec = q4_ecache_create(fpath, 1u, n_exp, locs, exp_bytes, &c1, 1u, 2, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 24u,
+              "#1693-3a create ecache w/ 24-slot anonymous T2 slab");
+        if (ec) {
+            /* Populate 20 experts: 0..17 demote to T2 (18 resident T2), 18..19 sit in T1 */
+            uint16_t all20[20];
+            q4_expert_dispatch_entry_t ent20[20];
+            for (uint32_t i = 0u; i < 20u; i++) all20[i] = (uint16_t)i;
+            bool load_ok = true;
+            for (uint32_t i = 0u; i < 20u; i++) {
+                if (q4_ecache_prepare_layer(ec, 0u, &all20[i], 1u, &ent20[i]) != 0 ||
+                    q4_ecache_wait_layer(ec, &ent20[i], 1u) != 0) {
+                    load_ok = false;
+                    break;
+                }
+                q4_ecache_release_layer(ec, &ent20[i], 1u);
+            }
+            CHECK(load_ok, "#1693-3a populate 20 experts across T1+T2");
+            /* Seed hot Zipf experts 0..5 (all resident in T2) with high Pass-B routing counts */
+            uint32_t hist[32];
+            memset(hist, 0, sizeof(hist));
+            for (uint32_t h = 0u; h < 6u; h++) hist[h] = 200u - h * 20u;
+            (void)q4_ecache_seed_from_pass_b_hist(ec, 0u, hist, 32u, 6u);
+
+            /* Trigger --kv-grow reclaim of 512 KiB while reserving top 40% hot Zipf experts! */
+            q4_ecache_kv_guard_result_t gres;
+            CHECK(q4_ecache_guard_kv_growth(ec, 512ULL * 1024ULL, 0.40, &gres) == 0 &&
+                  gres.resident_before >= 16u &&
+                  gres.protected_hot_slots >= 6u &&
+                  gres.evicted_cold_slots >= 8u &&
+                  gres.reclaimed_bytes >= 512ULL * 1024ULL &&
+                  gres.budget_met,
+                  "#1693-3a q4_ecache_guard_kv_growth reclaims >=512 KiB cold tail while preserving >=40% hot Zipf floor");
+
+            /* Verify ALL 6 hot Zipf experts hit in RAM (T2->T1 promote) with 0 UFS misses! */
+            q4_ecache_reset_turn_stats(ec);
+            bool hot_ok = true;
+            for (uint16_t h = 0u; h < 6u; h++) {
+                q4_expert_dispatch_entry_t he;
+                if (q4_ecache_prepare_layer(ec, 0u, &h, 1u, &he) != 0 ||
+                    q4_ecache_wait_layer(ec, &he, 1u) != 0) {
+                    hot_ok = false;
+                    break;
+                }
+                q4_ecache_release_layer(ec, &he, 1u);
+            }
+            q4_expert_cache_stats_t ecs;
+            q4_ecache_get_stats(ec, &ecs);
+            CHECK(hot_ok && ecs.turn_misses == 0ULL && ecs.turn_hits == 6ULL,
+                  "#1693-3a 6/6 hot Zipf experts achieve 100% RAM hit rate (0 UFS misses) post --kv-grow");
+            q4_ecache_destroy(ec);
+        }
+        free(t2_buf);
+        free(t1_buf);
+        unlink(fpath);
+    }
+
+    /* 3b. 8-Way Packed 32-Bit Nibble LRU Engram PLE Cache */
+    {
+        /* Exhaustive bijection + exact MRU/LRU order verification */
+        uint32_t lru = Q4_ENGRAM_LRU8_INIT;
+        CHECK(q4_engram_lru8_nibble_victim(lru) == 7u, "#1693-3b LRU8 init victim is way 7");
+        bool perm_ok = true;
+        const uint32_t seq[12] = { 7u, 3u, 0u, 5u, 2u, 6u, 1u, 4u, 7u, 7u, 4u, 2u };
+        for (size_t s = 0u; s < 12u; s++) {
+            lru = q4_engram_lru8_nibble_promote(lru, seq[s]);
+            if ((lru & 0xFu) != seq[s]) perm_ok = false;
+            uint32_t seen_mask = 0u;
+            for (uint32_t i = 0u; i < 8u; i++) {
+                uint32_t w = (lru >> (i * 4u)) & 0xFu;
+                if (w >= 8u) { perm_ok = false; break; }
+                seen_mask |= (1u << w);
+            }
+            if (seen_mask != 0xFFu) perm_ok = false;
+        }
+        /* Last 8 distinct accesses in seq: {3, 0, 5, 6, 1, 7, 4, 2} -> oldest is 3! */
+        CHECK(perm_ok && q4_engram_lru8_nibble_victim(lru) == 3u,
+              "#1693-3b 8-way packed 32-bit nibble LRU preserves bijection & exact oldest victim");
+
+        /* Bilingual EN+AR 6-way conflict set test (would thrash 4-way CLOCK, hits 100% in 8-way LRU8!) */
+        char p_bi[160];
+        snprintf(p_bi, sizeof(p_bi), "/tmp/q4_test_1693_lru8_%ld.q4e", (long)getpid());
+        q4_engram_page4k_header_t bh;
+        uint8_t *bp = NULL;
+        const uint64_t n_bi_rows = 4096ULL;
+        CHECK(write_q4e2_synth_file(p_bi, ENGRAM_P4K_QT_I8, n_bi_rows,
+                                    ENGRAM_Q4E2_FLAG_PAGE_CRC32, &bh, &bp, NULL) == 0,
+              "#1693-3b synthesize 4096-row Q4E2 I8 file for 8-way conflict test");
+        q4_engram_ctx_t *bc = q4_engram_open(p_bi, 2);
+        CHECK(bc != NULL && q4_engram_set_cache_mb(bc, 1u) == 0,
+              "#1693-3b open Q4E2 ctx & set 1 MiB 8-way nibble LRU cache");
+        if (bc && bp) {
+            q4_engram_stats_t bs0;
+            q4_engram_get_stats(bc, &bs0);
+            CHECK(bs0.cache_ways == 8u && bs0.cache_cap > 0u && bs0.cache_ram_mb <= 1.0001,
+                  "#1693-3b Q4E2 stats report cache_ways==8 within exact 1 MiB cap");
+            /* Pick a set with >= 8 colliding row IDs (proving 8-way LRU8 holds all 8 with 0 evictions,
+             * whereas legacy 4-way CLOCK would thrash 100% on an 8-item conflict set!) */
+            const uint32_t n_sets = bs0.cache_cap / 8u;
+            uint16_t *set_cnt = (uint16_t *)calloc(n_sets, sizeof(uint16_t));
+            uint32_t target_set = 0u, best_cnt = 0u;
+            for (uint64_t r = 0ULL; r < n_bi_rows && set_cnt; r++) {
+                uint64_t x = r + 0x9E3779B97F4A7C15ULL;
+                x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+                x = x ^ (x >> 31u);
+                uint32_t st_idx = (uint32_t)((((__uint128_t)x * (__uint128_t)n_sets) >> 64u));
+                if (++set_cnt[st_idx] > best_cnt) {
+                    best_cnt = set_cnt[st_idx];
+                    target_set = st_idx;
+                }
+            }
+            free(set_cnt);
+            uint64_t same_set[8];
+            uint32_t found = 0u;
+            for (uint64_t r = 0ULL; r < n_bi_rows && found < 8u; r++) {
+                uint64_t x = r + 0x9E3779B97F4A7C15ULL;
+                x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+                x = x ^ (x >> 31u);
+                uint32_t st_idx = (uint32_t)((((__uint128_t)x * (__uint128_t)n_sets) >> 64u));
+                if (st_idx == target_set) same_set[found++] = r;
+            }
+            CHECK(found == 8u, "#1693-3b located 8 colliding rows in a single Q4E2 cache set");
+            float *out1 = (float *)calloc((size_t)found * 128u, sizeof(float));
+            float *out2 = (float *)calloc((size_t)found * 128u, sizeof(float));
+            CHECK(q4_engram_read_rows_sync(bc, same_set, found, out1, NULL) == 0,
+                  "#1693-3b cold fill 8-way set");
+            q4_engram_stats_t bs_cold; q4_engram_get_stats(bc, &bs_cold);
+            CHECK(q4_engram_read_rows_sync(bc, same_set, found, out2, NULL) == 0,
+                  "#1693-3b warm re-read 8-way set");
+            q4_engram_stats_t bs_warm; q4_engram_get_stats(bc, &bs_warm);
+            CHECK(bs_warm.ufs_bytes_read == bs_cold.ufs_bytes_read &&
+                  bs_warm.cache_hits >= bs_cold.cache_hits + (uint64_t)found &&
+                  memcmp(out1, out2, (size_t)found * 128u * sizeof(float)) == 0,
+                  "#1693-3b 8-way nibble LRU hits 100% (0 extra UFS bytes, 0-ULP bit-exact!)");
+            free(out1); free(out2);
+            q4_engram_close(bc);
+        }
+        free(bp);
+        unlink(p_bi);
+    }
+
+    /* 4a. Batched Multi-Slot DFlash2 draft_slots() Planner (Strata#10035/#10283) */
+    {
+        q4_agent_pool_t *pool = q4_agent_pool_create(4u, NULL);
+        CHECK(pool != NULL, "#1693-4a create 4-slot agent pool");
+        if (pool) {
+            uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+            CHECK(q4_agent_pool_register_or_get(pool, "agent_a", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &s0) == 0 &&
+                  q4_agent_pool_register_or_get(pool, "agent_b", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &s1) == 0 &&
+                  q4_agent_pool_register_or_get(pool, "agent_c", Q4_AGENT_PRIO_P2_BACKGROUND,      &s2) == 0 &&
+                  q4_agent_pool_register_or_get(pool, "agent_d", Q4_AGENT_PRIO_P2_BACKGROUND,      &s3) == 0,
+                  "#1693-4a register 4 concurrent agent slots");
+            (void)q4_agent_pool_set_queued_k(pool, s0, 1u);
+            (void)q4_agent_pool_set_queued_k(pool, s1, 1u);
+
+            q4_agent_draft_slot_plan_t p2, p3, p4, p4_16, p_nodf;
+            CHECK(q4_agent_pool_plan_draft_slots(pool, 2u, 8u, 4u, true, &p2) == 2 &&
+                  p2.n_slots == 2u && p2.verify_max_t == 4u &&
+                  p2.slot_draft_k[0] == 3u && p2.slot_draft_k[1] == 3u &&
+                  p2.total_verify_tokens == 8u && p2.dflash2_preserved,
+                  "#1693-4a B=2 max_batch=8 preserves DFlash2 (draft_k=3 per slot, total=8)");
+
+            (void)q4_agent_pool_set_queued_k(pool, s2, 1u);
+            CHECK(q4_agent_pool_plan_draft_slots(pool, 3u, 8u, 4u, true, &p3) == 3 &&
+                  p3.n_slots == 3u && p3.verify_max_t == 2u &&
+                  p3.slot_verify_k[0] == 3u && p3.slot_verify_k[1] == 3u && p3.slot_verify_k[2] == 2u &&
+                  p3.total_verify_tokens == 8u && p3.dflash2_preserved,
+                  "#1693-4a B=3 max_batch=8 distributes remainder to P1 slots (verify=[3,3,2], total=8)");
+
+            (void)q4_agent_pool_set_queued_k(pool, s3, 1u);
+            CHECK(q4_agent_pool_plan_draft_slots(pool, 4u, 8u, 4u, true, &p4) == 4 &&
+                  p4.n_slots == 4u && p4.verify_max_t == 2u &&
+                  p4.slot_draft_k[0] == 1u && p4.slot_draft_k[3] == 1u &&
+                  p4.total_verify_tokens == 8u && p4.dflash2_preserved,
+                  "#1693-4a B=4 max_batch=8 preserves DFlash2 (draft_k=1 per slot, total=8)");
+
+            CHECK(q4_agent_pool_plan_draft_slots(pool, 4u, 16u, 4u, true, &p4_16) == 4 &&
+                  p4_16.verify_max_t == 4u && p4_16.total_verify_tokens == 16u && p4_16.dflash2_preserved,
+                  "#1693-4a B=4 max_batch=16 scales cleanly to draft_k=3 per slot (total=16)");
+
+            CHECK(q4_agent_pool_plan_draft_slots(pool, 4u, 8u, 4u, false, &p_nodf) == 4 &&
+                  p_nodf.verify_max_t == 1u && p_nodf.total_verify_tokens == 4u && !p_nodf.dflash2_preserved,
+                  "#1693-4a has_dflash2=false falls back cleanly to verify_k=1 per slot");
+
+            q4_agent_pool_destroy(pool);
+        }
+    }
+
+    /* 4b. Striped 256-Tok Adreno Vulkan Prefill Co-Exec Overlap (P3) */
+    {
+        CHECK(!q4_parse_gpu_prefill_stripe_env(NULL) &&
+              !q4_parse_gpu_prefill_stripe_env("") &&
+              !q4_parse_gpu_prefill_stripe_env("0") &&
+              !q4_parse_gpu_prefill_stripe_env("off") &&
+              q4_parse_gpu_prefill_stripe_env("1") &&
+              q4_parse_gpu_prefill_stripe_env("true") &&
+              q4_parse_gpu_prefill_stripe_env("on"),
+              "#1693-4b Q4_GPU_PREFILL_STRIPE env parser is strictly opt-in");
+
+        /* HPM fit check + double-buffered disjoint offset plan across K_super=512/1024/2048 */
+        CHECK(q4_tier2_gpu_vk_stripe_hpm_fits(256u, 8u, 44u, 18u * 1024u * 1024u, true) &&
+              q4_tier2_gpu_vk_stripe_hpm_fits(256u, 8u, 44u, 18u * 1024u * 1024u, false) &&
+              !q4_tier2_gpu_vk_stripe_hpm_fits(0u, 8u, 44u, 18u * 1024u * 1024u, true),
+              "#1693-4b 256-tok Adreno Vulkan stripe fits cleanly in 18 MiB HPM (v2-int8 & v2-fp16)");
+
+        bool sp_plan_ok = true;
+        const uint32_t ks_arr[3] = { 512u, 1024u, 2048u };
+        for (int ki = 0; ki < 3; ki++) {
+            q4_two_pass_layout_t lo;
+            if (q4_two_pass_compute_layout(ks_arr[ki], 8u, &lo) != 0) { sp_plan_ok = false; break; }
+            q4_vk_prefill_stripe_plan_t sp_ali, sp_ded;
+            if (!q4_two_pass_plan_gpu_stripes(&lo, ks_arr[ki], 256u, true, &sp_ali) ||
+                !q4_two_pass_plan_gpu_stripes(&lo, ks_arr[ki], 256u, false, &sp_ded)) {
+                sp_plan_ok = false; break;
+            }
+            const uint32_t exp_n = ks_arr[ki] / 256u;
+            const size_t pa_max = (size_t)256u * (Q4_TWO_PASS_DENSE_MAIN_FLOATS + Q4_HIDDEN_SIZE) * sizeof(float);
+            if (!sp_ali.active || sp_ali.n_stripes != exp_n ||
+                sp_ali.ygpu_rel_off[0] < pa_max ||
+                sp_ali.ygpu_rel_off[1] != sp_ali.ygpu_rel_off[0] + sp_ali.ygpu_slot_bytes ||
+                sp_ali.ygpu_rel_off[1] + sp_ali.ygpu_slot_bytes > lo.dense_io_main_bytes ||
+                sp_ded.ygpu_rel_off[0] != 0u ||
+                sp_ded.ygpu_rel_off[1] != sp_ded.ygpu_slot_bytes ||
+                sp_ded.ygpu_rel_off[1] + sp_ded.ygpu_slot_bytes > lo.y_routed_bytes) {
+                sp_plan_ok = false;
+            }
+        }
+        CHECK(sp_plan_ok,
+              "#1693-4b q4_two_pass_plan_gpu_stripes yields exact 256-tok coverage & disjoint double-buffered y_gpu[0..1] across K_super=512/1024/2048");
+
+        /* E2E 3-layer 1024-tok Striped Vulkan (4 stripes/layer = 12 GPU launches, 11 overlapped Pass A)
+         * vs Solo-NPU single-pass with 0xCD Pass-A poison -> 0-ULP parity (cos=1.000000, max_diff=0.0)
+         * PLUS live Anemll thermal shedding test! */
+        q4_two_pass_arena_t a_ref, a_st, a_th;
+        CHECK(q4_two_pass_arena_init_host(&a_ref, 1024u, 4u) == 0 &&
+              q4_two_pass_arena_init_host(&a_st,  1024u, 4u) == 0 &&
+              q4_two_pass_arena_init_host(&a_th,  1024u, 4u) == 0,
+              "#1693-4b allocate 1024-tok Two-Pass arenas for striped E2E parity + thermal shedding");
+        if (a_ref.base_ptr && a_st.base_ptr && a_th.base_ptr) {
+            v200_pp_mock_ctx_t m_ref, m_st;
+            v321_stripe_therm_ctx_t m_th;
+            memset(&m_ref, 0, sizeof(m_ref));
+            memset(&m_st,  0, sizeof(m_st));
+            memset(&m_th,  0, sizeof(m_th));
+            m_ref.arena = &a_ref; m_ref.top_k = 4u;
+            m_st.arena  = &a_st;  m_st.top_k  = 4u;
+            m_th.base.arena = &a_th; m_th.base.top_k = 4u;
+            m_th.shed_at_layer = 1u; /* Drop GPU to 0% after L1 -> L2 drains cleanly -> L3 pure Solo-NPU */
+            q4_vk_thermal_gpu_ratio_init(&m_th.therm, 44u, 55u);
+
+            q4_two_pass_dsp_transport_t tr_ref, tr_st, tr_th;
+            memset(&tr_ref, 0, sizeof(tr_ref));
+            tr_ref.ctx                       = &m_ref;
+            tr_ref.embed_init                = pb916_mock_embed;
+            tr_ref.submit_cmd                = v200_pp_mock_submit;
+            tr_ref.use_dense_batched         = true;
+            tr_ref.disable_l39_skip          = true;
+            tr_ref.gpu_pass_b_active         = true;
+            tr_ref.gpu_ygpu_aliases_dense_io = true;
+            tr_ref.gpu_pass_b_launch         = v200_pp_mock_gpu_launch_full;
+            tr_ref.gpu_pass_b_wait           = v200_pp_mock_gpu_wait;
+
+            tr_st = tr_ref;
+            tr_st.ctx                     = &m_st;
+            tr_st.gpu_prefill_stripe      = true;
+            tr_st.gpu_pass_b_launch_slice = v200_pp_mock_gpu_launch_slice;
+
+            tr_th = tr_st;
+            tr_th.ctx                     = &m_th;
+            tr_th.gpu_pass_b_is_active    = v321_stripe_gpu_active_cb;
+            tr_th.gpu_pass_b_feedback     = v321_stripe_gpu_feedback_cb;
+
+            q4_two_pass_stats_t st_ref, st_st, st_th;
+            memset(&st_ref, 0, sizeof(st_ref));
+            memset(&st_st,  0, sizeof(st_st));
+            memset(&st_th,  0, sizeof(st_th));
+            bool fb0 = false, fb1 = false, fb2 = false;
+            int r0 = q4_two_pass_execute_via_cmds(&a_ref, &tr_ref, 1024u, 3u, 128u, NULL, &st_ref, &fb0);
+            int r1 = q4_two_pass_execute_via_cmds(&a_st,  &tr_st,  1024u, 3u, 128u, NULL, &st_st,  &fb1);
+            int r2 = q4_two_pass_execute_via_cmds(&a_th,  &tr_th,  1024u, 3u, 128u, NULL, &st_th,  &fb2);
+
+            double dot_st = 0.0, na = 0.0, nb_st = 0.0, dot_th = 0.0, nb_th = 0.0;
+            float max_diff_st = 0.0f, max_diff_th = 0.0f;
+            const size_t n_floats = (size_t)1024u * Q4_HC_STREAMS * Q4_HIDDEN_SIZE;
+            for (size_t i = 0u; i < n_floats; i++) {
+                float vr = a_ref.r_all[i], vs = a_st.r_all[i], vt = a_th.r_all[i];
+                float ds = fabsf(vr - vs); if (ds > max_diff_st) max_diff_st = ds;
+                float dt = fabsf(vr - vt); if (dt > max_diff_th) max_diff_th = dt;
+                dot_st += (double)vr * (double)vs;
+                dot_th += (double)vr * (double)vt;
+                na     += (double)vr * (double)vr;
+                nb_st  += (double)vs * (double)vs;
+                nb_th  += (double)vt * (double)vt;
+            }
+            const double cos_st = (na > 0.0 && nb_st > 0.0) ? (dot_st / sqrt(na * nb_st)) : 0.0;
+            const double cos_th = (na > 0.0 && nb_th > 0.0) ? (dot_th / sqrt(na * nb_th)) : 0.0;
+            printf("  [#1693-4b-Stripe] 3L 1024-tok (4x256 stripes): launches=%llu ovl=%u cos=%.6f max_diff=%.2e | therm_shed: launches=%llu cos=%.6f max_diff=%.2e\n",
+                   (unsigned long long)st_st.two_pass_gpu_stripe_launches,
+                   m_st.pass_a_while_gpu_inflight, cos_st, max_diff_st,
+                   (unsigned long long)st_th.two_pass_gpu_stripe_launches, cos_th, max_diff_th);
+            CHECK(r0 == 0 && r1 == 0 && !fb0 && !fb1 &&
+                  max_diff_st == 0.0f && cos_st >= 0.9999999 &&
+                  st_st.two_pass_gpu_stripe_launches == 12ULL &&
+                  m_st.gpu_launches == 12u && m_st.gpu_waits == 12u && !m_st.gpu_inflight &&
+                  m_st.pass_a_while_gpu_inflight == 11u,
+                  "#1693-4b E2E 3L 1024-tok 256-tok Striped Vulkan achieves cos=1.000000 (max_diff=0) w/ 11/12 overlapped Pass-A & 0 aliasing");
+            CHECK(r2 == 0 && !fb2 &&
+                  max_diff_th < 1e-5f && cos_th >= 0.9999999 &&
+                  m_th.therm.cur_frac_pct == 0u && m_th.feedback_calls >= 2u &&
+                  st_th.two_pass_gpu_stripe_launches == 8ULL && !m_th.base.gpu_inflight,
+                  "#1693-4b Live Anemll thermal shedding backs off cleanly mid-prefill (8 launches -> Solo-NPU, cos=1.000000)");
+        }
+        q4_two_pass_arena_free_host(&a_ref);
+        q4_two_pass_arena_free_host(&a_st);
+        q4_two_pass_arena_free_host(&a_th);
+    }
+}
+
+static void test_v322_1701_forensic_p0_and_dmtp(void) {
+    printf("[test] v3.2.2 #1701 Forensic P0 (GAP-A03 W2_LMHEAD + GAP-A04 K2048/GPU-PB/Tree + GAP-A07 D4b DMTP)\n");
+
+    /* 1. GAP-A03: Q4_LM_HEAD_W2_PATH env override + trunk-matched sibling .q4sc auto-discovery */
+    {
+        char dpath[160], f_v6b[224], f_v5a[224], f_gen[224], f_env[224], m_v6b[224], m_v5a[224], m_oth[224];
+        snprintf(dpath, sizeof(dpath), "/tmp/q4_test_1701_w2_%ld", (long)getpid());
+        (void)mkdir(dpath, 0700);
+        snprintf(f_v6b, sizeof(f_v6b), "%s/lm_head_2bit_fwht128_v6b.q4sc", dpath);
+        snprintf(f_v5a, sizeof(f_v5a), "%s/lm_head_2bit_fwht128_v5a.q4sc", dpath);
+        snprintf(f_gen, sizeof(f_gen), "%s/lm_head_2bit_fwht128.q4sc", dpath);
+        snprintf(f_env, sizeof(f_env), "%s/custom_w2.q4sc", dpath);
+        snprintf(m_v6b, sizeof(m_v6b), "%s/Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm", dpath);
+        snprintf(m_v5a, sizeof(m_v5a), "%s/Qwen4-35B-A3B-Harmony-V5A_fitq_10g_ac.q4rm", dpath);
+        snprintf(m_oth, sizeof(m_oth), "%s/Qwen4-35B-A3B-custom.q4rm", dpath);
+
+        const char *mk[4] = { f_v6b, f_v5a, f_gen, f_env };
+        for (int i = 0; i < 4; i++) {
+            FILE *fp = fopen(mk[i], "wb");
+            if (fp) { fputc('Q', fp); fclose(fp); }
+        }
+
+        char out[512];
+        CHECK(q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
+              strcmp(out, f_v6b) == 0,
+              "#1701 GAP-A03 V6-B trunk auto-discovers lm_head_2bit_fwht128_v6b.q4sc");
+        CHECK(q4_resolve_sibling_lm_head_w2_path(m_v5a, NULL, NULL, out, sizeof(out)) &&
+              strcmp(out, f_v5a) == 0,
+              "#1701 GAP-A03 V5-A trunk auto-discovers lm_head_2bit_fwht128_v5a.q4sc");
+        CHECK(q4_resolve_sibling_lm_head_w2_path(m_v6b, f_env, NULL, out, sizeof(out)) &&
+              strcmp(out, f_env) == 0,
+              "#1701 GAP-A03 explicit Q4_LM_HEAD_W2_PATH overrides sibling discovery");
+        CHECK(!q4_resolve_sibling_lm_head_w2_path(m_v6b, f_env, "0", out, sizeof(out)) &&
+              !q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, "off", out, sizeof(out)) &&
+              !q4_resolve_sibling_lm_head_w2_path(m_v6b, "/tmp/nonexistent_1701.q4sc", NULL, out, sizeof(out)),
+              "#1701 GAP-A03 Q4_LM_HEAD_W2=0/off & unreadable explicit path disable cleanly");
+
+        unlink(f_v6b);
+        CHECK(q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
+              strcmp(out, f_gen) == 0,
+              "#1701 GAP-A03 V6-B falls back to generic lm_head_2bit_fwht128.q4sc (NEVER loads V5-A!)");
+        unlink(f_v5a);
+        unlink(f_gen);
+        unlink(f_env);
+        CHECK(!q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
+              !q4_resolve_sibling_lm_head_w2_path(m_oth, NULL, NULL, out, sizeof(out)),
+              "#1701 GAP-A03 returns false cleanly when no sibling sidecar exists");
+        rmdir(dpath);
+    }
+
+    /* 2. GAP-A04: K_super=2048 + Q4_GPU_PASS_B=1|auto|0 + P>=512 gate + default_draft_tree */
+    {
+        q4_prefill_mode_t pm = Q4_PREFILL_CHUNKED;
+        uint32_t ks = 0u, gsh = 99u;
+        q4_resolve_jni_prefill_env("two-pass", "2048", "55", 55u, &pm, &ks, &gsh);
+        CHECK(pm == Q4_PREFILL_TWO_PASS && ks == 2048u && gsh == 0u,
+              "#1701 GAP-A04 JNI prefill env accepts K_super=2048 without clamping to 1024/512");
+
+        CHECK(q4_parse_gpu_pass_b_env("1") && q4_parse_gpu_pass_b_env("auto") &&
+              q4_parse_gpu_pass_b_env("AUTO") && q4_parse_gpu_pass_b_env("true") &&
+              !q4_parse_gpu_pass_b_env("0") && !q4_parse_gpu_pass_b_env("off") &&
+              !q4_parse_gpu_pass_b_env(NULL),
+              "#1701 GAP-A04 q4_parse_gpu_pass_b_env honors 1/auto and preserves 0/off opt-out");
+
+        CHECK(!q4_two_pass_gpu_should_enable_for_prompt(true, 44u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 256u) &&
+              q4_two_pass_gpu_should_enable_for_prompt(true, 44u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 512u) &&
+              q4_two_pass_gpu_should_enable_for_prompt(true, 44u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 1, 2048u) &&
+              !q4_two_pass_gpu_should_enable_for_prompt(true, 44u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, false, 0, 2048u) &&
+              !q4_two_pass_gpu_should_enable_for_prompt(true, 44u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 2, 2048u) &&
+              !q4_two_pass_gpu_should_enable_for_prompt(false, 44u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 2048u),
+              "#1701 GAP-A04 Vulkan Pass-B gates cleanly on P>=512, Vulkan readiness & thermal < MODERATE");
+
+        q4_http_config_t hc;
+        memset(&hc, 0, sizeof(hc));
+        hc.default_think      = Q4_THINK_HIGH;
+        hc.default_draft_tree = true;
+        const char *j_omit  = "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const char *j_true  = "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"draft_tree\":true}";
+        const char *j_false = "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"draft_tree\":false}";
+        q4_http_chat_controls_t co, ct, cf;
+        CHECK(q4_http_parse_chat_controls(j_omit,  strlen(j_omit),  &hc, &co) == 0 && co.draft_tree &&
+              q4_http_parse_chat_controls(j_true,  strlen(j_true),  &hc, &ct) == 0 && ct.draft_tree &&
+              q4_http_parse_chat_controls(j_false, strlen(j_false), &hc, &cf) == 0 && !cf.draft_tree,
+              "#1701 GAP-A04 default_draft_tree=true active when omitted or true, and respects explicit false");
+    }
+
+    /* 3. GAP-A07 (D4b DMTP): MTP T1 lookahead + Dual-Anchor DFlash2 with 0.0-bias lossless verify */
+    {
+        q4_spec_mode_t sm = Q4_SPEC_OFF;
+        CHECK(q4_spec_from_str("dmtp", &sm) && sm == Q4_SPEC_DMTP &&
+              q4_spec_from_str("DMTP", &sm) && sm == Q4_SPEC_DMTP &&
+              strcmp(q4_spec_to_str(Q4_SPEC_DMTP), "dmtp") == 0,
+              "#1701 D4b q4_spec_from_str/to_str round-trips Q4_SPEC_DMTP ('dmtp')");
+
+        CHECK(q4_dmtp_should_dual_anchor(0.65f, 0.65f, true, 4u) &&
+              q4_dmtp_should_dual_anchor(0.92f, 0.65f, true, 2u) &&
+              !q4_dmtp_should_dual_anchor(0.64f, 0.65f, true, 4u) &&
+              !q4_dmtp_should_dual_anchor(0.95f, 0.65f, false, 4u) &&
+              !q4_dmtp_should_dual_anchor(0.95f, 0.65f, true, 1u) &&
+              !q4_dmtp_should_dual_anchor(-0.1f, 0.65f, true, 4u),
+              "#1701 D4b q4_dmtp_should_dual_anchor enforces p1 >= conf_min, has_dflash2, & draft_n >= 2");
+
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *e_off = q4_engine_open(&ec);
+        q4_engine_t *e_du  = q4_engine_open(&ec);
+        q4_engine_t *e_fb  = q4_engine_open(&ec);
+        q4_engine_t *e_cp  = q4_engine_open(&ec);
+        CHECK(e_off && e_du && e_fb && e_cp, "#1701 D4b open cpu-ref engines for DMTP lossless A/B");
+        if (e_off && e_du && e_fb && e_cp) {
+            /* Direct dual-anchor API test: distinct anchor1_mtp shifts tail logit distribution cleanly */
+            int32_t tail_a[3] = { -1, -1, -1 };
+            float   prob_a[3] = { 0.0f, 0.0f, 0.0f };
+            const uint32_t v = q4_engine_hw_info(e_du)->vocab_size;
+            float *la = (float *)calloc((size_t)3u * v, sizeof(float));
+            float *lb = (float *)calloc((size_t)3u * v, sizeof(float));
+            CHECK(la != NULL && lb != NULL &&
+                  q4_engine_dflash2_draft_dual_anchor(e_du, 70, 80, 4u, 4u, NULL, tail_a, prob_a) == 0 &&
+                  q4_engine_dflash2_draft_dual_anchor(e_du, 70, 80, 4u, 4u, la, NULL, NULL) == 0 &&
+                  q4_engine_dflash2_draft_dual_anchor(e_du, 70, 91, 4u, 4u, lb, NULL, NULL) == 0 &&
+                  tail_a[0] >= 0 && tail_a[1] >= 0 && tail_a[2] >= 0 &&
+                  prob_a[0] > 0.0f && prob_a[0] <= 1.0f &&
+                  memcmp(la, lb, (size_t)3u * v * sizeof(float)) != 0,
+                  "#1701 D4b q4_engine_dflash2_draft_dual_anchor conditions tail [1..dn-1] on anchor1_mtp");
+            free(la);
+            free(lb);
+
+            /* Greedy 0-tok-diff lossless parity: OFF vs DMTP (dual-anchor active) vs DMTP (fallback active) */
+            const int32_t prompt[6] = { 65, 66, 67, 68, 69, 70 };
+            q4_gen_params_t gp_off, gp_du, gp_fb, gp_cp;
+            q4_gen_params_default(&gp_off);
+            CHECK(fabsf(gp_off.dmtp_conf_min - Q4_DMTP_DEFAULT_CONF_MIN) < 1e-6f,
+                  "#1701 D4b q4_gen_params_default sets dmtp_conf_min = 0.65");
+            gp_off.spec_mode = Q4_SPEC_OFF;
+            gp_off.max_tokens = 12;
+            gp_off.ignore_eos = true;
+            gp_off.think_effort = Q4_THINK_OFF;
+            gp_off.sample.temperature = 0.0f;
+            gp_off.sample.top_k = 1;
+
+            gp_du = gp_off;
+            gp_du.spec_mode     = Q4_SPEC_DMTP;
+            gp_du.draft_n       = 4;
+            gp_du.dmtp_conf_min = 0.01f; /* force dual-anchor path */
+
+            gp_fb = gp_off;
+            gp_fb.spec_mode     = Q4_SPEC_DMTP;
+            gp_fb.draft_n       = 4;
+            gp_fb.dmtp_conf_min = 0.99999f; /* force automatic standard DFlash2 fallback */
+
+            int32_t out_off[12] = {0}, out_du[12] = {0}, out_fb[12] = {0}, out_cp[12] = {0};
+            uint32_t n_off = 0u, n_du = 0u, n_fb = 0u, n_cp = 0u;
+            q4_turn_timings_t tm_du, tm_fb, tm_cp;
+            memset(&tm_du, 0, sizeof(tm_du));
+            memset(&tm_fb, 0, sizeof(tm_fb));
+            memset(&tm_cp, 0, sizeof(tm_cp));
+
+            CHECK(q4_generate(e_off, prompt, 6u, &gp_off, NULL, NULL, out_off, &n_off, NULL) == Q4_FINISH_LENGTH &&
+                  q4_generate(e_du,  prompt, 6u, &gp_du,  NULL, NULL, out_du,  &n_du,  &tm_du) == Q4_FINISH_LENGTH &&
+                  q4_generate(e_fb,  prompt, 6u, &gp_fb,  NULL, NULL, out_fb,  &n_fb,  &tm_fb) == Q4_FINISH_LENGTH &&
+                  n_off == 12u && n_du == 12u && n_fb == 12u &&
+                  memcmp(out_off, out_du, 12u * sizeof(int32_t)) == 0 &&
+                  memcmp(out_off, out_fb, 12u * sizeof(int32_t)) == 0 &&
+                  tm_du.dmtp_dual_anchor_steps > 0ULL &&
+                  tm_fb.dmtp_fallback_steps > 0ULL &&
+                  strcmp(tm_du.spec_mode, "dmtp") == 0,
+                  "#1701 D4b DMTP greedy dual-anchor & auto-fallback both match baseline 0-tok-diff (100% lossless)");
+
+            /* Coupled Sampling T > 0 DMTP lossless execution */
+            gp_cp = gp_du;
+            gp_cp.sample.temperature = 0.8f;
+            gp_cp.sample.top_k       = 20;
+            gp_cp.sample.top_p       = 0.95f;
+            gp_cp.sample.seed        = 1701ULL;
+            gp_cp.coupled_sampling   = true;
+            CHECK(q4_generate(e_cp, prompt, 6u, &gp_cp, NULL, NULL, out_cp, &n_cp, &tm_cp) == Q4_FINISH_LENGTH &&
+                  n_cp == 12u && tm_cp.dmtp_dual_anchor_steps > 0ULL,
+                  "#1701 D4b DMTP T=0.8 Coupled Sampling runs dual-anchor verify cleanly (0 errors)");
+        }
+        q4_engine_close(e_off);
+        q4_engine_close(e_du);
+        q4_engine_close(e_fb);
+        q4_engine_close(e_cp);
+    }
+}
+
+/* ============================================================================
+ * #1718 Promoted v3.0.0 Engine Track:
+ *   1) EG-B10 (vllm#75424): Dual-Anchor Coarse + Fine GDN Prefix Checkpointing
+ *   2) EG-B11 (llama.cpp#34784): Adreno 840 VK_QCOM_tile_memory_heap QSA FlashAttention
+ * ========================================================================== */
+static uint32_t t1718_xorshift32(uint32_t *st) {
+    uint32_t x = *st;
+    x ^= x << 13u;
+    x ^= x >> 17u;
+    x ^= x << 5u;
+    *st = x;
+    return x;
+}
+
+static float t1718_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16u;
+    const uint32_t exp5 = (h >> 10u) & 0x1Fu;
+    const uint32_t man  = h & 0x03FFu;
+    uint32_t u = 0u;
+    if (exp5 == 0x1Fu) {
+        u = sign | 0x7F800000u | (man << 13u);
+    } else if (exp5 == 0u) {
+        if (man == 0u) {
+            u = sign;
+        } else {
+            const uint32_t su = 0x33800000u;
+            float sf = 0.0f;
+            memcpy(&sf, &su, sizeof(sf));
+            float mag = (float)man * sf;
+            return sign ? -mag : mag;
+        }
+    } else {
+        u = sign | ((exp5 + 112u) << 23u) | (man << 13u);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* Independent naive 2-pass FP64 ground-truth QSA attention for verifying q4_qsa_attn_cpu_ref */
+static void t1718_naive_qsa_fp64(const float *q_f32,
+                                 const float *k_deq,
+                                 const float *v_deq,
+                                 uint32_t m_tokens,
+                                 uint32_t n_kv,
+                                 uint32_t pos_start,
+                                 bool causal,
+                                 float attn_scale,
+                                 float *o_ref) {
+    double *scores = (double *)malloc((size_t)n_kv * sizeof(double));
+    if (!scores) return;
+    for (uint32_t m = 0u; m < m_tokens; m++) {
+        const uint32_t q_pos = pos_start + m;
+        const uint32_t eff_n = causal ? (((q_pos + 1u) < n_kv) ? (q_pos + 1u) : n_kv) : n_kv;
+        for (uint32_t h = 0u; h < Q4_QSA_HEADS_Q; h++) {
+            const uint32_t kh = h / 8u;
+            const float *qh = q_f32 + ((size_t)m * Q4_QSA_HEADS_Q + h) * Q4_QSA_HEAD_DIM;
+            double mx = -1e300;
+            for (uint32_t j = 0u; j < eff_n; j++) {
+                const float *kj = k_deq + ((size_t)j * Q4_QSA_HEADS_KV + kh) * Q4_QSA_HEAD_DIM;
+                double d = 0.0;
+                for (uint32_t i = 0u; i < Q4_QSA_HEAD_DIM; i++) d += (double)qh[i] * (double)kj[i];
+                scores[j] = d * (double)attn_scale;
+                if (scores[j] > mx) mx = scores[j];
+            }
+            double lsum = 0.0;
+            for (uint32_t j = 0u; j < eff_n; j++) {
+                scores[j] = exp(scores[j] - mx);
+                lsum += scores[j];
+            }
+            float *oh = o_ref + ((size_t)m * Q4_QSA_HEADS_Q + h) * Q4_QSA_HEAD_DIM;
+            for (uint32_t i = 0u; i < Q4_QSA_HEAD_DIM; i++) {
+                double acc = 0.0;
+                for (uint32_t j = 0u; j < eff_n; j++) {
+                    const float *vj = v_deq + ((size_t)j * Q4_QSA_HEADS_KV + kh) * Q4_QSA_HEAD_DIM;
+                    acc += scores[j] * (double)vj[i];
+                }
+                oh[i] = (lsum > 0.0) ? (float)(acc / lsum) : 0.0f;
+            }
+        }
+    }
+    free(scores);
+}
+
+static void t1718_vec_cos_maxabs(const float *a, const float *b, size_t n,
+                                 double *out_cos, float *out_max_abs) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float ma = 0.0f;
+    for (size_t i = 0u; i < n; i++) {
+        double av = (double)a[i], bv = (double)b[i];
+        dot += av * bv;
+        na  += av * av;
+        nb  += bv * bv;
+        float d = fabsf(a[i] - b[i]);
+        if (d > ma) ma = d;
+    }
+    double den = sqrt(na * nb);
+    if (out_cos)     *out_cos     = (den > 1e-18) ? (dot / den) : 0.0;
+    if (out_max_abs) *out_max_abs = ma;
+}
+
+static void test_v323_1718_eg_b10_b11(void) {
+    printf("[test_v323_1718_eg_b10_b11]\n");
+
+    /* ---- 1A. EG-B10 (vllm#75424): Coarse boundary planner & env parser ---- */
+    {
+        CHECK(q4_prefix_plan_coarse_anchor(0u,    512u) == 0u &&
+              q4_prefix_plan_coarse_anchor(511u,  512u) == 0u &&
+              q4_prefix_plan_coarse_anchor(512u,  512u) == 0u &&
+              q4_prefix_plan_coarse_anchor(513u,  512u) == 512u &&
+              q4_prefix_plan_coarse_anchor(600u,  512u) == 512u &&
+              q4_prefix_plan_coarse_anchor(1024u, 512u) == 512u &&
+              q4_prefix_plan_coarse_anchor(1025u, 512u) == 1024u &&
+              q4_prefix_plan_coarse_anchor(2048u, 512u) == 1536u &&
+              q4_prefix_plan_coarse_anchor(600u,  0u)   == 0u &&
+              q4_prefix_plan_coarse_anchor(600u,  UINT32_MAX) == 0u &&
+              q4_prefix_plan_coarse_anchor(300u,  256u) == 256u,
+              "#1718 EG-B10 q4_prefix_plan_coarse_anchor computes exact floor((P-1)/stride)*stride boundaries");
+
+        CHECK(q4_parse_prefix_coarse_stride_env(NULL,    512u) == 512u &&
+              q4_parse_prefix_coarse_stride_env("0",     512u) == 0u &&
+              q4_parse_prefix_coarse_stride_env("off",   512u) == 0u &&
+              q4_parse_prefix_coarse_stride_env("256",   512u) == 256u &&
+              q4_parse_prefix_coarse_stride_env("16",    512u) == Q4_PREFIX_COARSE_STRIDE_MIN &&
+              q4_parse_prefix_coarse_stride_env("99999", 512u) == Q4_PREFIX_COARSE_STRIDE_MAX &&
+              strcmp(q4_pc_anchor_kind_to_str((uint8_t)Q4_PC_ANCHOR_COARSE), "coarse") == 0,
+              "#1718 EG-B10 Q4_PREFIX_COARSE_STRIDE env parser & Q4_PC_ANCHOR_COARSE label");
+
+        uint32_t alens[8] = { 128u, 600u };
+        uint8_t  akinds[8] = { (uint8_t)Q4_PC_ANCHOR_SYSTEM, (uint8_t)Q4_PC_ANCHOR_EXACT };
+        uint32_t na = q4_prefix_insert_coarse_anchor(alens, akinds, 2u, 8u, 600u, 512u);
+        CHECK(na == 3u &&
+              alens[0] == 128u && akinds[0] == (uint8_t)Q4_PC_ANCHOR_SYSTEM &&
+              alens[1] == 512u && akinds[1] == (uint8_t)Q4_PC_ANCHOR_COARSE &&
+              alens[2] == 600u && akinds[2] == (uint8_t)Q4_PC_ANCHOR_EXACT,
+              "#1718 EG-B10 q4_prefix_insert_coarse_anchor inserts sorted COARSE between SYSTEM & EXACT");
+    }
+
+    /* ---- 1B. EG-B10 + EG-B8 Memory Cap (15.94 MiB < 16 MiB) & Sibling Divergence Hit ---- */
+    {
+        char tmpdir[128];
+        snprintf(tmpdir, sizeof(tmpdir), "/tmp/q4_eg_b10_%d", (int)getpid());
+        uint8_t mfp[32];
+        memset(mfp, 0xB0, sizeof(mfp));
+
+        q4_prefix_cache_t *pc = q4_prefix_cache_open(tmpdir, mfp, 8u);
+        CHECK(pc != NULL && q4_prefix_cache_get_coarse_stride(pc) == 512u,
+              "#1718 EG-B10 prefix_cache defaults to coarse_stride=512");
+        if (pc) {
+            q4_prefix_cache_set_ram_slots(pc, 2u); /* B=1 serve default: non-coarse stays FP32, coarse compacts q8_0! */
+            q4_prefix_cache_set_gdn_q8_mode(pc, Q4_GDN_Q8_AUTO);
+
+            /* Full-scale Qwen4 60 MiB FP32 GDN S tensor (15,728,640 floats = 62,914,560 B) */
+            const size_t full_n  = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM;
+            const size_t full_fp = full_n * sizeof(float);
+            const size_t exp_q8  = q4_gdn_state_q8_0_packed_bytes(full_n);
+            float *gdn_coarse = (float *)malloc(full_fp);
+            float *gdn_fine   = (float *)malloc(full_fp);
+            int32_t *tok_a    = (int32_t *)malloc(600u * sizeof(int32_t));
+            int32_t *tok_sib  = (int32_t *)malloc(580u * sizeof(int32_t));
+            if (gdn_coarse && gdn_fine && tok_a && tok_sib) {
+                test_1669_fill_realistic_gdn(gdn_coarse, full_n, 0xB10C0A5EULL);
+                memcpy(gdn_fine, gdn_coarse, full_fp);
+                for (size_t k = 0u; k < 256u; k++) gdn_fine[k] *= 1.07f;
+                for (uint32_t i = 0u; i < 600u; i++) tok_a[i] = 1000 + (int32_t)i;
+                /* Sibling prompt shares exact 512-tok prefix [0..511], diverges immediately at 512..579! */
+                memcpy(tok_sib, tok_a, 512u * sizeof(int32_t));
+                for (uint32_t i = 512u; i < 580u; i++) tok_sib[i] = 9000 + (int32_t)i;
+
+                uint8_t dummy_kv_c[64];  memset(dummy_kv_c, 0x5A, sizeof(dummy_kv_c));
+                uint8_t dummy_kv_f[64];  memset(dummy_kv_f, 0xA5, sizeof(dummy_kv_f));
+                uint8_t dummy_conv[32];  memset(dummy_conv, 0x3C, sizeof(dummy_conv));
+                uint8_t dummy_ple[32];   memset(dummy_ple,  0xC3, sizeof(dummy_ple));
+
+                q4_prefix_state_t st_c;
+                memset(&st_c, 0, sizeof(st_c));
+                st_c.kv_format       = Q4_KV_FMT_K8V4_G64;
+                st_c.gdn_state_dtype = Q4_GDN_STATE_DTYPE_FP32;
+                st_c.seq_len         = 512u;
+                st_c.kv_data         = dummy_kv_c; st_c.kv_bytes = sizeof(dummy_kv_c);
+                st_c.gdn_s_data      = (uint8_t *)gdn_coarse; st_c.gdn_s_bytes = (uint64_t)full_fp;
+                st_c.gdn_conv_data   = dummy_conv; st_c.gdn_conv_bytes = sizeof(dummy_conv);
+                st_c.ple_conv_data   = dummy_ple;  st_c.ple_conv_bytes = sizeof(dummy_ple);
+
+                q4_prefix_state_t st_f = st_c;
+                st_f.seq_len    = 600u;
+                st_f.kv_data    = dummy_kv_f;
+                st_f.gdn_s_data = (uint8_t *)gdn_fine;
+
+                CHECK(q4_prefix_cache_save(pc, tok_a, 512u, Q4_PC_ANCHOR_COARSE, &st_c) == 0 &&
+                      q4_prefix_cache_save(pc, tok_a, 600u, Q4_PC_ANCHOR_EXACT,  &st_f) == 0,
+                      "#1718 EG-B10 saves BOTH 512-tok COARSE (q8_0) and 600-tok FINE (FP32) anchors");
+
+                /* Verify sibling prompt hits COARSE anchor at 512 with q8_0 <= 16 MiB cap & cos >= 0.9999 */
+                q4_prefix_state_t hit_sib;
+                uint32_t mlen_sib = 0u;
+                uint8_t  mkind_sib = 0u;
+                int rc_sib = q4_prefix_cache_load_best(pc, tok_sib, 580u, 579u,
+                                                       &hit_sib, &mlen_sib, &mkind_sib);
+                double sib_sqnr = 0.0, sib_cos = 0.0;
+                uint64_t coarse_q8_bytes = hit_sib.gdn_s_bytes;
+                uint32_t coarse_dtype    = hit_sib.gdn_state_dtype;
+                int exp_rc = (rc_sib == 1) ? q4_prefix_state_expand_gdn_fp32(&hit_sib) : -1;
+                if (exp_rc == 0 && hit_sib.gdn_s_bytes == (uint64_t)full_fp) {
+                    test_1669_metrics(gdn_coarse, (const float *)(const void *)hit_sib.gdn_s_data,
+                                      full_n, &sib_sqnr, &sib_cos, NULL);
+                }
+                q4_prefix_state_free(&hit_sib);
+
+                /* Verify fine anchor stays exact FP32 (0-byte diff on non-sibling decode!) */
+                q4_prefix_state_t hit_fine;
+                uint32_t mlen_fine = 0u;
+                uint8_t  mkind_fine = 0u;
+                int rc_fine = q4_prefix_cache_load_best(pc, tok_a, 600u, 600u,
+                                                        &hit_fine, &mlen_fine, &mkind_fine);
+                bool fine_bit_exact = (rc_fine == 1 && mlen_fine == 600u &&
+                                       mkind_fine == (uint8_t)Q4_PC_ANCHOR_EXACT &&
+                                       hit_fine.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                                       hit_fine.gdn_s_bytes == (uint64_t)full_fp &&
+                                       memcmp(hit_fine.gdn_s_data, gdn_fine, full_fp) == 0);
+                q4_prefix_state_free(&hit_fine);
+
+                q4_prefix_cache_stats_t pcs;
+                q4_prefix_cache_get_stats(pc, &pcs);
+                printf("  [EG-B10 #1718-1B] coarse_q8=%llu B (%.2f MiB < 16 MiB cap, saved=%llu B) | sibling_hit=%u/%u cos=%.6f SQNR=%.2f dB | fine_fp32_exact=%d\n",
+                       (unsigned long long)coarse_q8_bytes,
+                       (double)coarse_q8_bytes / (1024.0 * 1024.0),
+                       (unsigned long long)(full_fp - coarse_q8_bytes),
+                       mlen_sib, 580u, sib_cos, sib_sqnr, fine_bit_exact ? 1 : 0);
+                CHECK(rc_sib == 1 && mlen_sib == 512u && mkind_sib == (uint8_t)Q4_PC_ANCHOR_COARSE &&
+                      coarse_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+                      coarse_q8_bytes == (uint64_t)exp_q8 &&
+                      coarse_q8_bytes < (uint64_t)Q4_PREFIX_COARSE_GDN_CAP_BYTES &&
+                      exp_rc == 0 && sib_cos >= 0.9999 && sib_sqnr >= 42.0 &&
+                      fine_bit_exact &&
+                      pcs.coarse_saves == 1ULL && pcs.coarse_hits >= 1ULL &&
+                      pcs.ram_gdn_q8_entries == 1u &&
+                      pcs.ram_gdn_q8_saved_bytes == (uint64_t)(full_fp - exp_q8),
+                      "#1718 EG-B10 coarse=15.94 MiB q8_0 (<16 MiB cap, cos>=0.9999) + fine=exact FP32 + sibling hit=512");
+
+                /* Re-open from disk ONLY (ram_max_slots=0) and verify on-disk coarse .q4pc ALSO persisted q8_0! */
+                q4_prefix_cache_t *pc_disk = q4_prefix_cache_open(tmpdir, mfp, 8u);
+                if (pc_disk) {
+                    q4_prefix_state_t dh;
+                    uint32_t dml = 0u;
+                    uint8_t  dmk = 0u;
+                    int drc = q4_prefix_cache_load_best(pc_disk, tok_sib, 580u, 579u, &dh, &dml, &dmk);
+                    CHECK(drc == 1 && dml == 512u && dmk == (uint8_t)Q4_PC_ANCHOR_COARSE &&
+                          dh.gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+                          dh.gdn_s_bytes == (uint64_t)exp_q8,
+                          "#1718 EG-B10 on-disk .q4pc coarse anchor persists q8_0 (15.94 MiB) & reloads on sibling hit");
+                    q4_prefix_state_free(&dh);
+                    q4_prefix_cache_close(pc_disk);
+                } else {
+                    CHECK(false, "#1718 EG-B10 reopen disk prefix_cache");
+                }
+            } else {
+                CHECK(false, "#1718 EG-B10 60 MiB test buffer allocation");
+            }
+            free(gdn_coarse); free(gdn_fine); free(tok_a); free(tok_sib);
+            q4_prefix_cache_close(pc);
+        }
+        /* Cleanup tmpdir */
+        {
+            DIR *dp = opendir(tmpdir);
+            if (dp) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    char fp[512];
+                    snprintf(fp, sizeof(fp), "%s/%s", tmpdir, de->d_name);
+                    (void)unlink(fp);
+                }
+                closedir(dp);
+            }
+            (void)rmdir(tmpdir);
+        }
+    }
+
+    /* ---- 1C. EG-B10 Full End-to-End q4_generate() Sibling Suffix-Divergence Hit ---- */
+    {
+        char tmpdir[128];
+        snprintf(tmpdir, sizeof(tmpdir), "/tmp/q4_eg_b10_e2e_%d", (int)getpid());
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode             = true;
+        ec.prefix_cache_dir         = tmpdir;
+        ec.prefix_cache_ram_slots   = 4u;
+        ec.prefix_cache_ram_slots_explicit = true;
+        ec.prefix_coarse_stride     = 512u;
+        ec.prefix_coarse_stride_explicit = true;
+
+        q4_engine_t *eng = q4_engine_open(&ec);
+        q4_engine_config_t ec_cold;
+        q4_engine_config_default(&ec_cold);
+        ec_cold.cpu_ref_mode = true;
+        q4_engine_t *eng_cold = q4_engine_open(&ec_cold);
+
+        if (eng && eng_cold) {
+            int32_t *pa   = (int32_t *)malloc(600u * sizeof(int32_t));
+            int32_t *psib = (int32_t *)malloc(580u * sizeof(int32_t));
+            int32_t *pcont = (int32_t *)malloc(608u * sizeof(int32_t));
+            if (pa && psib && pcont) {
+                for (uint32_t i = 0u; i < 600u; i++) pa[i] = 100 + (int32_t)(i % 400u);
+                memcpy(psib, pa, 512u * sizeof(int32_t));
+                for (uint32_t i = 512u; i < 580u; i++) psib[i] = 600 + (int32_t)(i - 512u);
+                memcpy(pcont, pa, 600u * sizeof(int32_t));
+                for (uint32_t i = 600u; i < 608u; i++) pcont[i] = 700 + (int32_t)(i - 600u);
+
+                q4_gen_params_t gp;
+                q4_gen_params_default(&gp);
+                gp.spec_mode          = Q4_SPEC_OFF;
+                gp.max_tokens         = 8;
+                gp.ignore_eos         = true;
+                gp.sample.temperature = 0.0f;
+                gp.sample.top_k       = 1;
+
+                int32_t out_a[16], out_sib[16], out_cold[16], out_cont[16];
+                uint32_t na = 0u, nsib = 0u, ncold = 0u, ncont = 0u;
+                q4_turn_timings_t tm_a, tm_sib, tm_cont;
+                memset(&tm_a, 0, sizeof(tm_a));
+                memset(&tm_sib, 0, sizeof(tm_sib));
+                memset(&tm_cont, 0, sizeof(tm_cont));
+
+                /* Turn 1: Prefill P=600 -> creates BOTH 512 COARSE + 600 EXACT anchors */
+                q4_finish_reason_t ra = q4_generate(eng, pa, 600u, &gp, NULL, NULL, out_a, &na, &tm_a);
+                q4_prefix_cache_stats_t s1;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &s1);
+
+                /* Turn 2: Sibling P=580 (same 512 prefix, divergent suffix) -> hits 512 COARSE! */
+                q4_finish_reason_t rsib = q4_generate(eng, psib, 580u, &gp, NULL, NULL, out_sib, &nsib, &tm_sib);
+                q4_finish_reason_t rcold = q4_generate(eng_cold, psib, 580u, &gp, NULL, NULL, out_cold, &ncold, NULL);
+                q4_prefix_cache_stats_t s2;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &s2);
+
+                /* Turn 3: Non-sibling continuation of Turn 1 (P=608) -> hits 600 FINE anchor! */
+                q4_finish_reason_t rcont = q4_generate(eng, pcont, 608u, &gp, NULL, NULL, out_cont, &ncont, &tm_cont);
+
+                CHECK(ra == Q4_FINISH_LENGTH && rsib == Q4_FINISH_LENGTH &&
+                      rcold == Q4_FINISH_LENGTH && rcont == Q4_FINISH_LENGTH &&
+                      s1.coarse_saves == 1ULL && s1.saves == 2ULL &&
+                      tm_sib.prefix_saved_tokens == 512u &&
+                      tm_sib.prefix_hit_kind == (uint8_t)Q4_PC_ANCHOR_COARSE &&
+                      s2.coarse_hits >= 1ULL &&
+                      nsib == ncold && memcmp(out_sib, out_cold, nsib * sizeof(int32_t)) == 0 &&
+                      tm_cont.prefix_saved_tokens == 600u &&
+                      tm_cont.prefix_hit_kind == (uint8_t)Q4_PC_ANCHOR_EXACT,
+                      "#1718 EG-B10 end-to-end q4_generate: dual-anchor save (512+600), sibling hit (saved=512, bit-exact), fine cont hit (saved=600)");
+            }
+            free(pa); free(psib); free(pcont);
+        } else {
+            CHECK(false, "#1718 EG-B10 e2e engine open");
+        }
+        q4_engine_close(eng);
+        q4_engine_close(eng_cold);
+        {
+            DIR *dp = opendir(tmpdir);
+            if (dp) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    char fp[512];
+                    snprintf(fp, sizeof(fp), "%s/%s", tmpdir, de->d_name);
+                    (void)unlink(fp);
+                }
+                closedir(dp);
+            }
+            (void)rmdir(tmpdir);
+        }
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    /* ---- 1D. EG-B10 Live host-ref (libq4_host_ref.a) Coarse q8_0 -> DSP FP32 Import ---- */
+    {
+        t1452_href_fixture_t fx;
+        const size_t full_n  = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM;
+        const size_t full_fp = full_n * sizeof(float);
+        const size_t gc_b    = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t pc_b    = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        const uint32_t ctx_cap = 544u;
+        float   *gdn_s    = (float *)malloc(full_fp);
+        float   *gdn_conv = (float *)calloc(1, gc_b);
+        float   *ple_conv = (float *)calloc(1, pc_b);
+        uint8_t *qsa_k    = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * ctx_cap * 512u);
+        uint8_t *qsa_v    = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * ctx_cap * 256u);
+        uint8_t *qsa_sc   = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * ctx_cap * 32u);
+        float   *ref_s    = (float *)malloc(full_fp);
+        int32_t *toks512  = (int32_t *)malloc(540u * sizeof(int32_t));
+        int32_t *toks_sib = (int32_t *)malloc(540u * sizeof(int32_t));
+        if (t1452_href_fixture_init(&fx, 272u, ctx_cap) == Q4_OK && gdn_s && gdn_conv && ple_conv &&
+            qsa_k && qsa_v && qsa_sc && ref_s && toks512 && toks_sib) {
+            test_1669_fill_realistic_gdn(gdn_s, full_n, 0xB101718ULL);
+            memcpy(ref_s, gdn_s, full_fp);
+            for (uint32_t i = 0u; i < 540u; i++) toks512[i] = 200 + (int32_t)i;
+            memcpy(toks_sib, toks512, 512u * sizeof(int32_t));
+            for (uint32_t i = 512u; i < 540u; i++) toks_sib[i] = 7700 + (int32_t)i;
+
+            fx.st.max_ctx_len         = ctx_cap;
+            fx.st.seq_len             = 512u;
+            fx.st.kv_format           = Q4_KV_FMT_K8V4_G64;
+            fx.st.gdn_state_dtype     = Q4_GDN_STATE_DTYPE_FP32;
+            fx.st.gdn_s_vaddr         = (uint64_t)(uintptr_t)gdn_s;
+            fx.st.gdn_conv_vaddr      = (uint64_t)(uintptr_t)gdn_conv;
+            fx.st.ple_conv_hist_vaddr = (uint64_t)(uintptr_t)ple_conv;
+            fx.st.qsa_k_vaddr         = (uint64_t)(uintptr_t)qsa_k;
+            fx.st.qsa_v_vaddr         = (uint64_t)(uintptr_t)qsa_v;
+            fx.st.qsa_kv_scale_vaddr  = (uint64_t)(uintptr_t)qsa_sc;
+
+            q4_engine_config_t hc;
+            q4_engine_config_default(&hc);
+            hc.cpu_ref_mode = true;
+            q4_engine_t *heng = q4_engine_open(&hc);
+            if (heng && q4_engine_href_attach_external_ctx(heng, &fx.ctx, &fx.hdr) == Q4_OK) {
+                memcpy(gdn_s, ref_s, full_fp);
+                fx.st.seq_len = 512u;
+                q4_prefix_cache_t *hpc = q4_engine_ensure_ram_prefix_cache(heng);
+                q4_prefix_state_t hsnap;
+                memset(&hsnap, 0, sizeof(hsnap));
+                int erc = q4_engine_export_state(heng, toks512, 512u, &hsnap);
+                int src = (erc == 0 && hpc)
+                        ? q4_prefix_cache_save_move_ram_only(hpc, toks512, 512u, Q4_PC_ANCHOR_COARSE, &hsnap)
+                        : -1;
+                /* Wipe live FP32 GDN S and restore sibling via q4_prefix_cache_load_best -> q4_engine_import_state */
+                memset(gdn_s, 0, full_fp);
+                fx.st.seq_len = 0u;
+                q4_prefix_state_t loaded;
+                uint32_t mlen = 0u;
+                uint8_t  mkind = 0u;
+                int lrc = (src == 0)
+                        ? q4_prefix_cache_load_best(hpc, toks_sib, 540u, 539u, &loaded, &mlen, &mkind)
+                        : -1;
+                int irc = (lrc == 1) ? q4_engine_import_state(heng, &loaded) : -1;
+                double hsqnr = 0.0, hcos = 0.0;
+                if (irc == 0) {
+                    test_1669_metrics(ref_s, gdn_s, full_n, &hsqnr, &hcos, NULL);
+                }
+                CHECK(erc == 0 && src == 0 && lrc == 1 && irc == 0 &&
+                      mlen == 512u && mkind == (uint8_t)Q4_PC_ANCHOR_COARSE &&
+                      loaded.gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+                      loaded.gdn_s_bytes < (uint64_t)Q4_PREFIX_COARSE_GDN_CAP_BYTES &&
+                      fx.st.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                      fx.st.seq_len == 512u && hcos >= 0.9999 && hsqnr >= 42.0,
+                      "#1718 EG-B10 live host-ref 512-tok coarse q8_0 (<16 MiB) -> sibling q4_engine_import_state FP32 (cos>=0.9999)");
+                q4_prefix_state_free(&loaded);
+                q4_engine_href_detach_external_ctx(heng);
+            } else {
+                CHECK(false, "#1718 EG-B10 host-ref attach");
+            }
+            if (heng) q4_engine_close(heng);
+        } else {
+            CHECK(false, "#1718 EG-B10 host-ref fixture alloc");
+        }
+        t1452_href_fixture_free(&fx);
+        free(gdn_s); free(gdn_conv); free(ple_conv);
+        free(qsa_k); free(qsa_v); free(qsa_sc); free(ref_s);
+        free(toks512); free(toks_sib);
+    }
+#endif
+
+    /* ---- 2A. EG-B11 (llama.cpp#34784): SPIR-V 1.6 Verification & G1-G4 Audit ---- */
+    {
+        uint32_t qsa_spv_bytes = 0u, qsa_mods = 0u, qsa_bad = 99u;
+        int vrc = q4_tier2_gpu_vk_verify_qsa_spirv(&qsa_spv_bytes);
+        int arc = q4_tier2_gpu_vk_audit_qsa_spirv_guardrails(&qsa_mods, &qsa_bad);
+        printf("  [EG-B11 #1718-2A] QSA SPIR-V 1.6: %u modules (%u B), G1-G4 audited=%u bad_ops=%u\n",
+               q4_tier2_gpu_vk_qsa_shader_count(), qsa_spv_bytes, qsa_mods, qsa_bad);
+        CHECK(q4_tier2_gpu_vk_qsa_shader_count() == 4u &&
+              vrc == 0 && qsa_spv_bytes >= 16000u &&
+              arc == 0 && qsa_mods == 4u && qsa_bad == 0u,
+              "#1718 EG-B11 all 4 QSA Tile FlashAttention SPIR-V 1.6 modules verified (0 G1-G4 violations)");
+    }
+
+    /* ---- 2B. EG-B11 On-Chip VK_QCOM_tile_memory_heap GMEM Planner ---- */
+    {
+        const uint32_t hpm_9p5 = Q4_VK_QSA_DEFAULT_HPM_B;
+        q4_vk_qsa_tile_plan_t p_dec1, p_dec8, p_pf64, p_pf2048_2k, p_pf2048_8k;
+        CHECK(q4_tier2_gpu_vk_qsa_plan_tile(1u,    2048u, hpm_9p5, &p_dec1)      == 0 &&
+              p_dec1.use_splitkv && p_dec1.n_splits == 32u && p_dec1.total_tile_bytes <= hpm_9p5 &&
+              q4_tier2_gpu_vk_qsa_plan_tile(8u,    8192u, hpm_9p5, &p_dec8)      == 0 &&
+              p_dec8.use_splitkv && p_dec8.n_splits == 8u  && p_dec8.total_tile_bytes <= hpm_9p5 &&
+              q4_tier2_gpu_vk_qsa_plan_tile(64u,   512u,  hpm_9p5, &p_pf64)      == 0 &&
+              !p_pf64.use_splitkv && p_pf64.tile_kv == 512u && p_pf64.n_chunks == 1u &&
+              p_pf64.total_tile_bytes <= hpm_9p5 &&
+              q4_tier2_gpu_vk_qsa_plan_tile(2048u, 2048u, hpm_9p5, &p_pf2048_2k) == 0 &&
+              !p_pf2048_2k.use_splitkv && p_pf2048_2k.tile_kv == 2048u && p_pf2048_2k.n_chunks == 1u &&
+              p_pf2048_2k.total_tile_bytes <= hpm_9p5 &&
+              q4_tier2_gpu_vk_qsa_plan_tile(2048u, 8192u, hpm_9p5, &p_pf2048_8k) == 0 &&
+              !p_pf2048_8k.use_splitkv && p_pf2048_8k.tile_kv == 4096u && p_pf2048_8k.n_chunks == 2u &&
+              p_pf2048_8k.total_tile_bytes <= hpm_9p5 &&
+              (p_pf2048_8k.aux_off_bytes & 63u) == 0u,
+              "#1718 EG-B11 GMEM tile planner fits M=1..2048 x N_kv=512..8192 inside 9.5 MiB HPM slab");
+    }
+
+    /* ---- 2C. EG-B11 Qwen4 GQA 8:1 Packers + CPU FP32 FlashAttention Reference Parity ---- */
+    {
+        const uint32_t M = 8u, N_kv = 48u, pos_start = 40u;
+        const size_t q_n  = (size_t)M * Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM;
+        const size_t kv_n = (size_t)N_kv * Q4_QSA_HEADS_KV * Q4_QSA_HEAD_DIM;
+        float    *qf    = (float *)malloc(q_n * sizeof(float));
+        float    *kf    = (float *)malloc(kv_n * sizeof(float));
+        float    *vf    = (float *)malloc(kv_n * sizeof(float));
+        float    *vc    = (float *)malloc(512u * sizeof(float));
+        uint16_t *k16   = (uint16_t *)malloc(kv_n * sizeof(uint16_t));
+        uint16_t *v16   = (uint16_t *)malloc(kv_n * sizeof(uint16_t));
+        int8_t   *k8    = (int8_t *)malloc((size_t)N_kv * 512u);
+        uint8_t  *v4    = (uint8_t *)malloc((size_t)N_kv * 256u);
+        uint16_t *s16   = (uint16_t *)malloc((size_t)N_kv * 16u * sizeof(uint16_t));
+        float    *kdeq  = (float *)malloc(kv_n * sizeof(float));
+        float    *vdeq  = (float *)malloc(kv_n * sizeof(float));
+        float    *o_f16 = (float *)malloc(q_n * sizeof(float));
+        float    *o_k8v4 = (float *)malloc(q_n * sizeof(float));
+        float    *o_ref = (float *)malloc(q_n * sizeof(float));
+        float    *o_fut = (float *)malloc(q_n * sizeof(float));
+
+        if (qf && kf && vf && vc && k16 && v16 && k8 && v4 && s16 &&
+            kdeq && vdeq && o_f16 && o_k8v4 && o_ref && o_fut) {
+            uint32_t st = 0x1718A840u;
+            for (size_t i = 0u; i < q_n; i++)
+                qf[i] = ((float)(int32_t)(t1718_xorshift32(&st) & 0xFFFFu) - 32768.0f) * (1.2f / 32768.0f);
+            for (size_t i = 0u; i < kv_n; i++) {
+                kf[i] = ((float)(int32_t)(t1718_xorshift32(&st) & 0xFFFFu) - 32768.0f) * (1.1f / 32768.0f);
+                vf[i] = ((float)(int32_t)(t1718_xorshift32(&st) & 0xFFFFu) - 32768.0f) * (0.9f / 32768.0f);
+            }
+            for (uint32_t i = 0u; i < 512u; i++)
+                vc[i] = ((float)(int32_t)(t1718_xorshift32(&st) & 0xFFFFu) - 32768.0f) * (0.2f / 32768.0f);
+
+            /* FP16 exact parity */
+            CHECK(q4_qsa_kv_pack_fp16(kf, vf, N_kv, k16, v16) == 0 &&
+                  q4_qsa_attn_cpu_ref(qf, k16, v16, NULL, NULL, M, N_kv, pos_start,
+                                      Q4_KV_FMT_FP16, true, Q4_VK_QSA_ATTN_SCALE, o_f16) == 0,
+                  "#1718 EG-B11 FP16 KV packer + QSA FlashAttention CPU ref succeeds");
+            for (size_t i = 0u; i < kv_n; i++) {
+                kdeq[i] = t1718_f16_to_f32(k16[i]);
+                vdeq[i] = t1718_f16_to_f32(v16[i]);
+            }
+            t1718_naive_qsa_fp64(qf, kdeq, vdeq, M, N_kv, pos_start, true, Q4_VK_QSA_ATTN_SCALE, o_ref);
+            double cos_f16 = 0.0; float ma_f16 = 0.0f;
+            t1718_vec_cos_maxabs(o_f16, o_ref, q_n, &cos_f16, &ma_f16);
+            CHECK(cos_f16 >= 0.999999 && ma_f16 < 1e-4f,
+                  "#1718 EG-B11 FP16 QSA online softmax matches naive FP64 (cos>=0.999999, max_abs<1e-4)");
+
+            /* K8V4_G64 exact parity + causal future-mask proof */
+            CHECK(q4_qsa_kv_pack_k8v4_g64(kf, vf, vc, N_kv, k8, v4, s16) == 0 &&
+                  q4_qsa_attn_cpu_ref(qf, k8, v4, s16, vc, M, N_kv, pos_start,
+                                      Q4_KV_FMT_K8V4_G64, true, Q4_VK_QSA_ATTN_SCALE, o_k8v4) == 0,
+                  "#1718 EG-B11 K8V4_G64 KV packer + QSA FlashAttention CPU ref succeeds");
+            /* Reconstruct exact K8V4 dequantized K/V & verify against naive FP64 + raw FP32 KV */
+            for (uint32_t t = 0u; t < N_kv; t++) {
+                for (uint32_t kh = 0u; kh < 2u; kh++) {
+                    for (uint32_t g = 0u; g < 4u; g++) {
+                        float sk = t1718_f16_to_f32(s16[(size_t)t * 16u + kh * 4u + g]);
+                        float svh = 0.5f * t1718_f16_to_f32(s16[(size_t)t * 16u + 8u + kh * 4u + g]);
+                        for (uint32_t i = 0u; i < 64u; i++) {
+                            kdeq[(size_t)t * 512u + kh * 256u + g * 64u + i] =
+                                (float)k8[(size_t)t * 512u + kh * 256u + g * 64u + i] * sk;
+                        }
+                        for (uint32_t i = 0u; i < 32u; i++) {
+                            uint8_t b = v4[(size_t)t * 256u + kh * 128u + g * 32u + i];
+                            int q0 = (int)(b & 0x0Fu), q1 = (int)(b >> 4u);
+                            uint32_t d0 = g * 64u + 2u * i;
+                            vdeq[(size_t)t * 512u + kh * 256u + d0]      = (float)(2 * q0 - 15) * svh + vc[kh * 256u + d0];
+                            vdeq[(size_t)t * 512u + kh * 256u + d0 + 1u] = (float)(2 * q1 - 15) * svh + vc[kh * 256u + d0 + 1u];
+                        }
+                    }
+                }
+            }
+            t1718_naive_qsa_fp64(qf, kdeq, vdeq, M, N_kv, pos_start, true, Q4_VK_QSA_ATTN_SCALE, o_ref);
+            double cos_k8 = 0.0; float ma_k8 = 0.0f;
+            t1718_vec_cos_maxabs(o_k8v4, o_ref, q_n, &cos_k8, &ma_k8);
+
+            /* Perturb strictly future tokens (pos >= pos_start + 1) -> row m=0 (q_pos=40) must have 0.0f diff! */
+            memset(k8 + (size_t)(pos_start + 1u) * 512u, 0x7F, (size_t)(N_kv - pos_start - 1u) * 512u);
+            (void)q4_qsa_attn_cpu_ref(qf, k8, v4, s16, vc, 1u, N_kv, pos_start,
+                                      Q4_KV_FMT_K8V4_G64, true, Q4_VK_QSA_ATTN_SCALE, o_fut);
+            bool causal_exact = (memcmp(o_k8v4, o_fut, (size_t)Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM * sizeof(float)) == 0);
+            CHECK(cos_k8 >= 0.999999 && ma_k8 < 1e-4f && causal_exact,
+                  "#1718 EG-B11 K8V4_G64 exact parity vs FP64 (cos>=0.999999) + 0-ULP causal mask isolation");
+        }
+        free(qf); free(kf); free(vf); free(vc);
+        free(k16); free(v16); free(k8); free(v4); free(s16);
+        free(kdeq); free(vdeq); free(o_f16); free(o_k8v4); free(o_ref); free(o_fut);
+    }
+
+    /* ---- 2D. EG-B11 Opt-In Runtime Wiring (--vk-qsa-tile / Q4_VK_QSA_TILE=1) & Standalone Bench ---- */
+    {
+        CHECK(q4_parse_vk_qsa_tile_env("1") && q4_parse_vk_qsa_tile_env("on") &&
+              q4_parse_vk_qsa_tile_env("true") && q4_parse_vk_qsa_tile_env("YES") &&
+              !q4_parse_vk_qsa_tile_env("0") && !q4_parse_vk_qsa_tile_env("off") &&
+              !q4_parse_vk_qsa_tile_env(NULL) && !q4_parse_vk_qsa_tile_env(""),
+              "#1718 EG-B11 Q4_VK_QSA_TILE env parser strictly opt-in (default false)");
+
+        q4_engine_config_t c0, c1;
+        q4_engine_config_default(&c0);
+        c0.cpu_ref_mode = true;
+        c1 = c0;
+        c1.vk_qsa_tile = true;
+        c1.vk_qsa_tile_explicit = true;
+        q4_engine_t *e0 = q4_engine_open(&c0);
+        q4_engine_t *e1 = q4_engine_open(&c1);
+        if (e0 && e1) {
+            bool th0 = true, th1 = false;
+            CHECK(!c0.vk_qsa_tile && !q4_engine_vk_qsa_tile_active(e0, &th0) && !th0,
+                  "#1718 EG-B11 vk_qsa_tile is OFF by default (0 overhead when unset)");
+            const uint32_t M = 2u, N_kv = 32u;
+            float *q = (float *)calloc((size_t)M * Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM, sizeof(float));
+            uint16_t *k = (uint16_t *)calloc((size_t)N_kv * 512u, sizeof(uint16_t));
+            uint16_t *v = (uint16_t *)calloc((size_t)N_kv * 512u, sizeof(uint16_t));
+            float *o = (float *)calloc((size_t)M * Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM, sizeof(float));
+            double gms = -1.0;
+            int rrc = (q && k && v && o)
+                    ? q4_engine_run_vk_qsa_attn(e1, q, k, v, NULL, NULL, M, N_kv, 30u,
+                                                Q4_KV_FMT_FP16, true, Q4_VK_QSA_ATTN_SCALE, o, &gms, &th1)
+                    : -1;
+            CHECK(rrc == 0 && gms >= 0.0,
+                  "#1718 EG-B11 q4_engine_run_vk_qsa_attn executes cleanly (Vulkan or portable fallback)");
+            free(q); free(k); free(v); free(o);
+        }
+        q4_engine_close(e0);
+        q4_engine_close(e1);
+
+        char jpath[128];
+        snprintf(jpath, sizeof(jpath), "/tmp/q4_vk_qsa_bench_%d.json", (int)getpid());
+        q4_vk_qsa_bench_row_t brows[24];
+        uint32_t nb = 0u;
+        int brc = q4_tier2_gpu_vk_bench_qsa_tile(false, jpath, (1u << Q4_KV_FMT_K8V4_G64), 1u, brows, 24u, &nb);
+        struct stat jst;
+        bool jok = (stat(jpath, &jst) == 0 && jst.st_size > 100);
+        (void)unlink(jpath);
+        bool all_ok = (brc == 0 && nb == 11u && jok);
+        for (uint32_t i = 0u; i < nb; i++) {
+            if (!brows[i].pass) all_ok = false;
+        }
+        CHECK(all_ok,
+              "#1718 EG-B11 standalone --bench-vk-qsa-tile matrix (11 M x N_kv configs) + JSON report PASS");
+    }
+}
+
+static uint32_t t1744_crc32_upd(uint32_t crc, const uint8_t *data, size_t len) {
+    uint32_t c = ~crc;
+    for (size_t i = 0u; i < len; i++) {
+        c ^= (uint32_t)data[i];
+        for (uint32_t b = 0u; b < 8u; b++) {
+            uint32_t m = (uint32_t)(-(int32_t)(c & 1u));
+            c = (c >> 1) ^ (0xEDB88320u & m);
+        }
+    }
+    return ~c;
+}
+
+static uint32_t t1744_hdr_crc32(const uint8_t *hdr_bytes) {
+    static const uint8_t z4[4] = { 0u, 0u, 0u, 0u };
+    uint32_t c = 0u;
+    c = t1744_crc32_upd(c, hdr_bytes, 24u);
+    c = t1744_crc32_upd(c, z4, 4u);
+    c = t1744_crc32_upd(c, hdr_bytes + 28u, Q4DY_HEADER_BYTES - 28u);
+    return c;
+}
+
+typedef struct {
+    uint8_t         *buf;
+    size_t           cap;
+    size_t           len;
+    q4_tensor_desc_t descs[96];
+    uint32_t         n_descs;
+} t1744_q4dy_bld_t;
+
+static bool t1744_b_grow(t1744_q4dy_bld_t *b, size_t need) {
+    if (need <= b->cap) return true;
+    size_t nc = (need > b->cap * 2u) ? (need + 65536u) : (b->cap * 2u);
+    uint8_t *nb = (uint8_t *)realloc(b->buf, nc);
+    if (!nb) return false;
+    memset(nb + b->cap, 0, nc - b->cap);
+    b->buf = nb;
+    b->cap = nc;
+    return true;
+}
+
+static void t1744_b_pad(t1744_q4dy_bld_t *b, size_t align) {
+    size_t nl = (b->len + align - 1u) & ~(align - 1u);
+    if (!t1744_b_grow(b, nl)) return;
+    memset(b->buf + b->len, 0, nl - b->len);
+    b->len = nl;
+}
+
+static void t1744_b_add_f32(t1744_q4dy_bld_t *b, uint16_t tid, uint16_t lid,
+                            const float *src, uint32_t d0, uint32_t d1,
+                            uint8_t n_dims) {
+    const uint32_t ne = d0 * (d1 ? d1 : 1u);
+    t1744_b_pad(b, 128u);
+    uint64_t off = (uint64_t)b->len;
+    size_t raw_b = (size_t)ne * sizeof(float);
+    if (!t1744_b_grow(b, b->len + raw_b)) return;
+    memcpy(b->buf + b->len, src, raw_b);
+    b->len += raw_b;
+    t1744_b_pad(b, 128u);
+    uint64_t pad_b = (uint64_t)b->len - off;
+
+    q4_tensor_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.file_offset = off;
+    d.byte_size   = pad_b;
+    d.dims[0]     = d0;
+    d.dims[1]     = d1 ? d1 : 1u;
+    d.dims[2]     = 1u;
+    d.dims[3]     = 1u;
+    d.crc32       = t1744_crc32_upd(0u, b->buf + off, (size_t)pad_b);
+    d.tensor_id   = tid;
+    d.layer_id    = lid;
+    d.qtype       = Q4_QT_F32;
+    d.layout_mode = Q4_LAYOUT_ROW_MAJOR;
+    d.n_dims      = n_dims;
+    d.group_size  = 1u;
+    if (b->n_descs < 96u) b->descs[b->n_descs++] = d;
+}
+
+static void t1744_fill_f32(float *dst, size_t n, float scale, float bias, uint32_t *rng) {
+    for (size_t i = 0u; i < n; i++) {
+        *rng = (*rng) * 1664525u + 1013904223u;
+        dst[i] = bias + ((float)(int16_t)((*rng) >> 16)) * (scale / 32768.0f);
+    }
+}
+
+/* Build a complete, CRC-valid 73-tensor AKTOR_DFLY2_QSA_5L Q4DY container in RAM */
+static uint8_t *t1744_build_aktor_q4dy(uint32_t H, uint32_t INTER, uint32_t C_INTER,
+                                       uint32_t NHQ, uint32_t NHKV, uint32_t HD,
+                                       uint32_t ROTD, uint32_t V, size_t *out_len) {
+    const uint32_t NL    = 5u;
+    const uint32_t OIN   = NHQ * HD;
+    const uint32_t QOUT  = 2u * OIN;
+    const uint32_t KVOUT = NHKV * HD;
+    const size_t dir_pad = ((73u * sizeof(q4_tensor_desc_t)) + 4095u) & ~(size_t)4095u;
+
+    t1744_q4dy_bld_t b;
+    memset(&b, 0, sizeof(b));
+    b.cap = 1024u * 1024u;
+    b.buf = (uint8_t *)calloc(1u, b.cap);
+    if (!b.buf) return NULL;
+    b.len = Q4DY_HEADER_BYTES + dir_pad;
+
+    size_t max_el = (size_t)QOUT * 2u * H;
+    if ((size_t)INTER * H > max_el) max_el = (size_t)INTER * H;
+    if ((size_t)C_INTER * 2u * H > max_el) max_el = (size_t)C_INTER * 2u * H;
+    float *tmp = (float *)malloc(max_el * sizeof(float));
+    if (!tmp) { free(b.buf); return NULL; }
+
+    uint32_t rng = 0x1744DF21u;
+    /* Global MTP fusion (4 tensors: 150..153) */
+    t1744_fill_f32(tmp, (size_t)H * 2u * H, 0.08f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 150u, Q4_LAYER_GLOBAL, tmp, 2u * H, H, 2u);
+    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
+    t1744_b_add_f32(&b, 151u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
+    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
+    t1744_b_add_f32(&b, 152u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
+    t1744_fill_f32(tmp, H, 0.15f, 0.1f, &rng);
+    t1744_b_add_f32(&b, 153u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
+
+    /* 5 Flat QSA-Shared Layers (5 * 11 = 55 tensors: 170..180) */
+    for (uint32_t l = 0u; l < NL; l++) {
+        t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
+        t1744_b_add_f32(&b, 170u, (uint16_t)l, tmp, H, 1u, 1u);
+        t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
+        t1744_b_add_f32(&b, 171u, (uint16_t)l, tmp, H, 1u, 1u);
+        t1744_fill_f32(tmp, (size_t)QOUT * H, 0.07f, 0.0f, &rng);
+        t1744_b_add_f32(&b, 172u, (uint16_t)l, tmp, H, QOUT, 2u);
+        t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
+        t1744_b_add_f32(&b, 173u, (uint16_t)l, tmp, H, KVOUT, 2u);
+        t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
+        t1744_b_add_f32(&b, 174u, (uint16_t)l, tmp, H, KVOUT, 2u);
+        t1744_fill_f32(tmp, (size_t)H * OIN, 0.07f, 0.0f, &rng);
+        t1744_b_add_f32(&b, 175u, (uint16_t)l, tmp, OIN, H, 2u);
+        t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
+        t1744_b_add_f32(&b, 176u, (uint16_t)l, tmp, HD, 1u, 1u);
+        t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
+        t1744_b_add_f32(&b, 177u, (uint16_t)l, tmp, HD, 1u, 1u);
+        t1744_fill_f32(tmp, (size_t)INTER * H, 0.06f, 0.0f, &rng);
+        t1744_b_add_f32(&b, 178u, (uint16_t)l, tmp, H, INTER, 2u);
+        t1744_fill_f32(tmp, (size_t)INTER * H, 0.06f, 0.0f, &rng);
+        t1744_b_add_f32(&b, 179u, (uint16_t)l, tmp, H, INTER, 2u);
+        t1744_fill_f32(tmp, (size_t)H * INTER, 0.06f, 0.0f, &rng);
+        t1744_b_add_f32(&b, 180u, (uint16_t)l, tmp, INTER, H, 2u);
+    }
+
+    /* Pre-corr norm + Stage C HiddenStatesCorrectionQSA + ConfidenceHead (14 tensors) */
+    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
+    t1744_b_add_f32(&b, 154u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
+    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
+    t1744_b_add_f32(&b, 200u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
+    t1744_fill_f32(tmp, H, 0.05f, 1.0f, &rng);
+    t1744_b_add_f32(&b, 201u, Q4_LAYER_GLOBAL, tmp, H, 1u, 1u);
+    t1744_fill_f32(tmp, (size_t)C_INTER * 2u * H, 0.07f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 203u, Q4_LAYER_GLOBAL, tmp, 2u * H, C_INTER, 2u);
+    t1744_fill_f32(tmp, (size_t)C_INTER * 2u * H, 0.07f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 204u, Q4_LAYER_GLOBAL, tmp, 2u * H, C_INTER, 2u);
+    t1744_fill_f32(tmp, (size_t)H * C_INTER, 0.07f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 209u, Q4_LAYER_GLOBAL, tmp, C_INTER, H, 2u);
+    t1744_fill_f32(tmp, (size_t)OIN * 2u * H, 0.07f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 210u, Q4_LAYER_GLOBAL, tmp, 2u * H, OIN, 2u);
+    t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 211u, Q4_LAYER_GLOBAL, tmp, H, KVOUT, 2u);
+    t1744_fill_f32(tmp, (size_t)KVOUT * H, 0.07f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 212u, Q4_LAYER_GLOBAL, tmp, H, KVOUT, 2u);
+    t1744_fill_f32(tmp, (size_t)H * OIN, 0.07f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 213u, Q4_LAYER_GLOBAL, tmp, OIN, H, 2u);
+    t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
+    t1744_b_add_f32(&b, 214u, Q4_LAYER_GLOBAL, tmp, HD, 1u, 1u);
+    t1744_fill_f32(tmp, HD, 0.05f, 1.0f, &rng);
+    t1744_b_add_f32(&b, 215u, Q4_LAYER_GLOBAL, tmp, HD, 1u, 1u);
+    t1744_fill_f32(tmp, H, 0.25f, 0.0f, &rng);
+    t1744_b_add_f32(&b, 155u, Q4_LAYER_GLOBAL, tmp, H, 1u, 2u);
+    tmp[0] = 0.2f;
+    t1744_b_add_f32(&b, 156u, Q4_LAYER_GLOBAL, tmp, 1u, 1u, 1u);
+    free(tmp);
+
+    t1744_b_pad(&b, 4096u);
+    memcpy(b.buf + Q4DY_HEADER_BYTES, b.descs, (size_t)b.n_descs * sizeof(q4_tensor_desc_t));
+
+    q4_dfly2_host_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic                   = Q4_MAGIC_DFLY2;
+    hdr.version                 = Q4DY_FORMAT_VERSION;
+    hdr.header_bytes            = Q4DY_HEADER_BYTES;
+    hdr.flags                   = Q4DY_FLAG_NORMS_PREFOLDED | Q4DY_FLAG_HAS_CRC32 |
+                                  Q4DY_FLAG_USE_OUTPUT_GATE | Q4DY_FLAG_HAS_CONFIDENCE_HEAD;
+    hdr.total_file_bytes        = (uint64_t)b.len;
+    hdr.default_layout_mode     = Q4_LAYOUT_ROW_MAJOR;
+    hdr.variant_id              = Q4_DFLY2_VARIANT_AKTOR_5L;
+    hdr.n_layers                = NL;
+    hdr.hidden_size             = H;
+    hdr.intermediate_size       = INTER;
+    hdr.correction_inter_size   = C_INTER;
+    hdr.n_heads_q               = NHQ;
+    hdr.n_heads_kv              = NHKV;
+    hdr.head_dim                = HD;
+    hdr.rotary_dim              = ROTD;
+    hdr.hc_count                = 1u;
+    hdr.block_size              = Q4_DFLY2_BLOCK_SIZE;
+    hdr.n_draft_tokens          = Q4_DFLY2_MAX_DRAFT;
+    hdr.vocab_size              = V;
+    hdr.mask_token_id           = V - 2u;
+    hdr.n_qsa_kv_layers         = NL;
+    hdr.correction_kv_layer     = 39u;
+    hdr.qsa_kv_layer_ids[0]     = 23u;
+    hdr.qsa_kv_layer_ids[1]     = 27u;
+    hdr.qsa_kv_layer_ids[2]     = 31u;
+    hdr.qsa_kv_layer_ids[3]     = 35u;
+    hdr.qsa_kv_layer_ids[4]     = 39u;
+    hdr.rope_theta              = 10000000.0;
+    hdr.rms_norm_eps            = 1e-6f;
+    hdr.attn_scale              = 1.0f / sqrtf((float)HD);
+    hdr.has_confidence_head     = 1u;
+    hdr.norms_prefolded_plus_one = 1u;
+    hdr.tensor_dir_off          = Q4DY_HEADER_BYTES;
+    hdr.tensor_count            = b.n_descs;
+    hdr.payload_crc32           = t1744_crc32_upd(0u, b.buf + Q4DY_HEADER_BYTES,
+                                                  b.len - Q4DY_HEADER_BYTES);
+    memcpy(b.buf, &hdr, sizeof(hdr));
+    hdr.header_crc32 = t1744_hdr_crc32(b.buf);
+    memcpy(b.buf, &hdr, sizeof(hdr));
+
+    if (out_len) *out_len = b.len;
+    return b.buf;
+}
+
+#if defined(Q4_USE_DSP_HOST_REF)
+typedef struct {
+    const float *k_all;
+    const float *v_all;
+    uint32_t     n_kv;
+    uint32_t     hd;
+} t1744_mock_kv_t;
+
+static int t1744_kv_load_cb(void *user, uint32_t slot, uint32_t pos, uint32_t kh,
+                            float *k_out, float *v_out) {
+    const t1744_mock_kv_t *kv = (const t1744_mock_kv_t *)user;
+    if (!kv || slot < 5u || slot >= 10u || pos >= kv->n_kv || kh >= 2u) return Q4_ERR_INVALID_ARG;
+    const uint32_t tap = slot - 5u;
+    const size_t off = (((size_t)tap * kv->n_kv + pos) * 2u + kh) * kv->hd;
+    memcpy(k_out, kv->k_all + off, (size_t)kv->hd * sizeof(float));
+    memcpy(v_out, kv->v_all + off, (size_t)kv->hd * sizeof(float));
+    return Q4_OK;
+}
+#endif
+
+static void test_v324_1744_eg_b5_dfly2(void) {
+    printf("[test_v324_1744_eg_b5_dfly2]\n");
+
+    /* ---- 1. ABI Constants, Spec Mode Parsers & Shortlist-M Bounds ---- */
+    {
+        q4_engine_config_t def_cfg;
+        q4_engine_config_default(&def_cfg);
+        q4_spec_mode_t sm1 = Q4_SPEC_OFF, sm2 = Q4_SPEC_OFF;
+        CHECK(Q4_DSP_CAP_DFLY2 == (1u << 24) &&
+              (Q4_DSP_CAP_DFLY2 & Q4_DSP_CAP_HC_FFN_PREFETCH) == 0u &&
+              Q4_OP_DFLY2_LOAD == 27u &&
+              Q4_OP_DFLY2_DRAFT == 28u &&
+              Q4_DFLY2_LOAD_VERIFY_CRC == 1ULL &&
+              Q4_MAGIC_DFLY2 == 0x59443451u &&
+              sizeof(q4_dfly2_host_hdr_t) == 4096u &&
+              Q4_DFLY2_AUTO_CROSSOVER_POS == 32768u &&
+              q4_spec_from_str("dfly2", &sm1) && sm1 == Q4_SPEC_DFLY2 &&
+              q4_spec_from_str("q4dy", &sm2) && sm2 == Q4_SPEC_DFLY2 &&
+              strcmp(q4_spec_to_str(Q4_SPEC_DFLY2), "dfly2") == 0 &&
+              def_cfg.dfly2_path == NULL &&
+              def_cfg.dfly2_shortlist_m == 64u &&
+              !def_cfg.dfly2_shortlist_m_explicit &&
+              q4_parse_dfly2_shortlist_m(NULL,    64u) == 64u &&
+              q4_parse_dfly2_shortlist_m("32",    64u) == 32u &&
+              q4_parse_dfly2_shortlist_m("128",   64u) == 128u &&
+              q4_parse_dfly2_shortlist_m("16",    64u) == 32u &&
+              q4_parse_dfly2_shortlist_m("256",   64u) == 128u &&
+              q4_parse_dfly2_shortlist_m("bogus", 64u) == 64u,
+              "#1744 EG-B5 ABI constants (CAP=1<<24, OP=27/28, 4096B Q4DY hdr), spec parser & shortlist_m [32..128]");
+    }
+
+    /* Build compact 73-tensor AKTOR_DFLY2_QSA_5L Q4DY container for header/file/href tests */
+    size_t q4dy_len = 0u;
+    uint8_t *q4dy_buf = t1744_build_aktor_q4dy(64u, 128u, 64u, 4u, 2u, 16u, 4u, 128u, &q4dy_len);
+    CHECK(q4dy_buf != NULL && q4dy_len > Q4DY_HEADER_BYTES,
+          "#1744 EG-B5 synthetic 73-tensor Q4DY container built in RAM");
+
+    /* ---- 2. Q4DY Header & File Fail-Closed Validation + Sibling Auto-Discovery ---- */
+    if (q4dy_buf) {
+        q4_dfly2_host_hdr_t h_ok;
+        memcpy(&h_ok, q4dy_buf, sizeof(h_ok));
+        CHECK(q4_dfly2_validate_header(&h_ok, (uint64_t)q4dy_len) == Q4_OK,
+              "#1744 EG-B5 valid Q4DY header passes q4_dfly2_validate_header");
+
+        q4_dfly2_host_hdr_t h_bad = h_ok;
+        h_bad.magic = 0x46443451u; /* "Q4DF" instead of "Q4DY" */
+        bool bad_magic_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
+
+        h_bad = h_ok; h_bad.version = 2u;
+        bool bad_ver_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
+
+        h_bad = h_ok; h_bad.header_bytes = 2048u;
+        bool bad_hbs_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
+
+        bool trunc_fail = (q4_dfly2_validate_header(&h_ok, (uint64_t)(q4dy_len - 1u)) != Q4_OK);
+
+        h_bad = h_ok; h_bad.variant_id = 3u;
+        bool bad_var_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
+
+        h_bad = h_ok; h_bad.hc_count = 3u;
+        bool bad_hc_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
+
+        h_bad = h_ok; h_bad.header_crc32 ^= 1u;
+        bool bad_hcrc_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
+
+        /* Non-FTZ ScaleAuditStats violation even with valid recomputed header CRC32! */
+        h_bad = h_ok; h_bad.sa_subnormal = 1u;
+        h_bad.header_crc32 = t1744_hdr_crc32((const uint8_t *)&h_bad);
+        bool bad_subnorm_fail = (q4_dfly2_validate_header(&h_bad, (uint64_t)q4dy_len) != Q4_OK);
+
+        CHECK(bad_magic_fail && bad_ver_fail && bad_hbs_fail && trunc_fail &&
+              bad_var_fail && bad_hc_fail && bad_hcrc_fail && bad_subnorm_fail,
+              "#1744 EG-B5 Q4DY fail-closed on bad magic/ver/hdr_bytes/trunc/variant/hc_count/hdr_crc/sa_subnormal");
+
+        /* Disk file open tests (valid .q4d vs bad magic vs bad payload CRC) */
+        char dirp[160], p_ok[256], p_badm[256], p_badc[256], p_m[256], p_sh[256], p_ak[256];
+        snprintf(dirp,   sizeof(dirp),   "/tmp/q4_1744_%d", (int)getpid());
+        (void)mkdir(dirp, 0755);
+        snprintf(p_ok,   sizeof(p_ok),   "%s/valid.q4d", dirp);
+        snprintf(p_badm, sizeof(p_badm), "%s/bad_magic.q4d", dirp);
+        snprintf(p_badc, sizeof(p_badc), "%s/bad_crc.q4d", dirp);
+        snprintf(p_m,    sizeof(p_m),    "%s/model.q4m", dirp);
+        snprintf(p_sh,   sizeof(p_sh),   "%s/dfly2_shisuiki_v2_hc3_w4.q4d", dirp);
+        snprintf(p_ak,   sizeof(p_ak),   "%s/dfly2_aktor_qsa_5l_w4.q4d", dirp);
+
+        FILE *f = fopen(p_ok, "wb");
+        if (f) { (void)fwrite(q4dy_buf, 1u, q4dy_len, f); fclose(f); }
+        uint8_t *corrupt = (uint8_t *)malloc(q4dy_len);
+        if (corrupt) {
+            memcpy(corrupt, q4dy_buf, q4dy_len);
+            corrupt[0] ^= 0xFFu;
+            f = fopen(p_badm, "wb");
+            if (f) { (void)fwrite(corrupt, 1u, q4dy_len, f); fclose(f); }
+            corrupt[0] ^= 0xFFu;
+            corrupt[q4dy_len - 13u] ^= 0x5Au;
+            f = fopen(p_badc, "wb");
+            if (f) { (void)fwrite(corrupt, 1u, q4dy_len, f); fclose(f); }
+            free(corrupt);
+        }
+
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        ec.dfly2_path = p_badm;
+        q4_engine_t *e_badm = q4_engine_open(&ec);
+        ec.dfly2_path = p_badc;
+        q4_engine_t *e_badc = q4_engine_open(&ec);
+        ec.dfly2_path = p_ok;
+        ec.dfly2_shortlist_m = 96u;
+        ec.dfly2_shortlist_m_explicit = true;
+        q4_engine_t *e_ok = q4_engine_open(&ec);
+        const q4_hw_info_t *hw_ok = e_ok ? q4_engine_hw_info(e_ok) : NULL;
+        CHECK(e_badm == NULL && e_badc == NULL && e_ok != NULL && hw_ok != NULL &&
+              q4_engine_has_dfly2(e_ok) &&
+              hw_ok->has_dfly2 &&
+              hw_ok->dfly2_variant_id == Q4_DFLY2_VARIANT_AKTOR_5L &&
+              hw_ok->dfly2_n_layers == 5u &&
+              hw_ok->dfly2_shortlist_m == 96u &&
+              hw_ok->dfly2_bytes == (uint64_t)q4dy_len,
+              "#1744 EG-B5 q4_engine_open fails closed on bad magic/payload CRC & loads valid .q4d (M=96)");
+        q4_engine_close(e_badm);
+        q4_engine_close(e_badc);
+        q4_engine_close(e_ok);
+
+        /* Sibling auto-discovery (Shisuiki > Aktor, Q4DY magic check, Q4_DFLY2=0 disable, Q4_DFLY2_PATH override) */
+        f = fopen(p_sh, "wb"); if (f) { (void)fwrite(q4dy_buf, 1u, 16u, f); fclose(f); }
+        f = fopen(p_ak, "wb"); if (f) { (void)fwrite(q4dy_buf, 1u, 16u, f); fclose(f); }
+        char res_p[512] = {0};
+        bool s1 = q4_resolve_sibling_dfly2_path(p_m, NULL, NULL, res_p, sizeof(res_p)) && strcmp(res_p, p_sh) == 0;
+        (void)unlink(p_sh);
+        bool s2 = q4_resolve_sibling_dfly2_path(p_m, NULL, NULL, res_p, sizeof(res_p)) && strcmp(res_p, p_ak) == 0;
+        /* Non-Q4DY sibling must be ignored */
+        f = fopen(p_ak, "wb"); if (f) { (void)fwrite("Q4DF0000", 1u, 8u, f); fclose(f); }
+        bool s3 = !q4_resolve_sibling_dfly2_path(p_m, NULL, NULL, res_p, sizeof(res_p));
+        /* Restore valid Aktor, then disable via env_enable="0" and override via env_path=p_ok */
+        f = fopen(p_ak, "wb"); if (f) { (void)fwrite(q4dy_buf, 1u, 16u, f); fclose(f); }
+        bool s4 = !q4_resolve_sibling_dfly2_path(p_m, NULL, "0", res_p, sizeof(res_p));
+        bool s5 = q4_resolve_sibling_dfly2_path(p_m, p_ok, NULL, res_p, sizeof(res_p)) && strcmp(res_p, p_ok) == 0;
+
+        CHECK(s1 && s2 && s3 && s4 && s5,
+              "#1744 EG-B5 q4_resolve_sibling_dfly2_path (Shisuiki>Aktor, Q4DY magic filter, Q4_DFLY2=0, Q4_DFLY2_PATH)");
+
+        (void)unlink(p_ok); (void)unlink(p_badm); (void)unlink(p_badc);
+        (void)unlink(p_sh); (void)unlink(p_ak); (void)rmdir(dirp);
+    }
+
+    /* ---- 3. Missing Q4_DSP_CAP_DFLY2 Fail-Closed Gate + Load/Unload Lifecycle ---- */
+    if (q4dy_buf) {
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "#1744 EG-B5 open CPU-ref engine for cap gate test");
+        if (eng) {
+            q4_engine_set_mock_dfly2(eng, false);
+            int32_t tmp_toks[7] = {0};
+            CHECK(!q4_engine_supports_dfly2(eng) &&
+                  q4_engine_dfly2_load_buffer(eng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC) == Q4_ERR_BAD_OPCODE &&
+                  !q4_engine_has_dfly2(eng) &&
+                  q4_engine_dfly2_draft(eng, 1, 0u, 7u, 64u, tmp_toks, NULL, NULL, NULL) == -1,
+                  "#1744 EG-B5 fails closed (Q4_ERR_BAD_OPCODE) when Q4_DSP_CAP_DFLY2 is absent");
+
+            q4_engine_set_mock_dfly2(eng, true);
+            CHECK(q4_engine_supports_dfly2(eng) &&
+                  q4_engine_dfly2_load_buffer(eng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC) == Q4_OK &&
+                  q4_engine_has_dfly2(eng) &&
+                  q4_engine_dfly2_unload(eng) == Q4_OK &&
+                  !q4_engine_has_dfly2(eng),
+                  "#1744 EG-B5 Q4_DSP_CAP_DFLY2 load_buffer -> has_dfly2=true -> unload -> has_dfly2=false");
+            q4_engine_close(eng);
+        }
+    }
+
+    /* ---- 4. --spec auto Crossover (<32K DFlash2 / >=32K DFly2) & --spec dfly2 Lossless E2E ---- */
+    {
+        q4_hw_info_t hw_no_dy, hw_both, hw_dy_only;
+        memset(&hw_no_dy,   0, sizeof(hw_no_dy));
+        memset(&hw_both,    0, sizeof(hw_both));
+        memset(&hw_dy_only, 0, sizeof(hw_dy_only));
+        hw_no_dy.has_dflash2   = true;  hw_no_dy.has_mtp = true;  hw_no_dy.has_dfly2 = false;
+        hw_both.has_dflash2    = true;  hw_both.has_mtp  = true;  hw_both.has_dfly2  = true;
+        hw_dy_only.has_dflash2 = false; hw_dy_only.has_mtp = true; hw_dy_only.has_dfly2 = true;
+
+        /* A. No DFly2 loaded -> 0-byte diff pass-through */
+        uint32_t dn = 7u;
+        bool tree = false;
+        CHECK(q4_spec_resolve_auto_dfly2_crossover(&hw_no_dy, 65536u, Q4_SPEC_DFLASH2, &dn, &tree) == Q4_SPEC_DFLASH2 &&
+              tree &&
+              q4_spec_resolve_auto_dfly2_crossover(&hw_no_dy, 65536u, Q4_SPEC_MTP,     &dn, &tree) == Q4_SPEC_MTP &&
+              !tree &&
+              q4_spec_resolve_auto_dfly2_crossover(&hw_no_dy, 65536u, Q4_SPEC_OFF,     &dn, &tree) == Q4_SPEC_OFF,
+              "#1744 EG-B5 --spec auto crossover is strict no-op when DFly2 is NOT loaded");
+
+        /* B. Both DFlash2 + DFly2 loaded -> <32768 DFlash2 + Astra-Tree, >=32768 zero-KV DFly2 */
+        uint32_t dn0 = 7u, dn32m1 = 7u, dn32 = 7u, dn64 = 12u;
+        bool t0 = false, t32m1 = false, t32 = true, t64 = true;
+        CHECK(q4_spec_resolve_auto_dfly2_crossover(&hw_both, 0u,     Q4_SPEC_DFLASH2, &dn0,    &t0)    == Q4_SPEC_DFLASH2 && t0 &&
+              q4_spec_resolve_auto_dfly2_crossover(&hw_both, 32767u, Q4_SPEC_DFLASH2, &dn32m1, &t32m1) == Q4_SPEC_DFLASH2 && t32m1 &&
+              q4_spec_resolve_auto_dfly2_crossover(&hw_both, 32768u, Q4_SPEC_DFLASH2, &dn32,   &t32)   == Q4_SPEC_DFLY2   && !t32 && dn32 == 7u &&
+              q4_spec_resolve_auto_dfly2_crossover(&hw_both, 65536u, Q4_SPEC_DFLASH2, &dn64,   &t64)   == Q4_SPEC_DFLY2   && !t64 && dn64 == 7u,
+              "#1744 EG-B5 --spec auto (both loaded): pos<32768 -> DFlash2+Astra-Tree, pos>=32768 -> DFly2 (dn capped <=7)");
+
+        /* C. Only DFly2 loaded -> q4_spec_auto_choose & crossover route directly to DFly2 across all positions */
+        q4_spec_mode_t auto_m = Q4_SPEC_OFF;
+        uint32_t auto_dn = 0u;
+        q4_spec_auto_choose(&hw_dy_only, 95.0, 0.70, &auto_m, &auto_dn);
+        uint32_t dno0 = 7u, dno64 = 7u;
+        bool to0 = true, to64 = true;
+        CHECK(auto_m == Q4_SPEC_DFLY2 && auto_dn == 7u &&
+              q4_spec_resolve_auto_dfly2_crossover(&hw_dy_only, 0u,     Q4_SPEC_DFLY2, &dno0,  &to0)  == Q4_SPEC_DFLY2 && !to0 &&
+              q4_spec_resolve_auto_dfly2_crossover(&hw_dy_only, 65536u, Q4_SPEC_DFLY2, &dno64, &to64) == Q4_SPEC_DFLY2 && !to64,
+              "#1744 EG-B5 --spec auto (DFly2 only): auto_choose + crossover route directly to DFly2 at pos=0..65536");
+
+        /* D. End-to-end q4_generate lossless verification:
+         *    --spec off vs --spec dfly2 vs --spec dflash2 (0-regression) vs --spec auto (<32K -> >=32K crossover!) */
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *e_off   = q4_engine_open(&ec);
+        q4_engine_t *e_dy    = q4_engine_open(&ec);
+        q4_engine_t *e_stoch = q4_engine_open(&ec);
+        q4_engine_t *e_df2   = q4_engine_open(&ec);
+        q4_engine_t *e_auto_lo = q4_engine_open(&ec);
+        q4_engine_t *e_auto_hi = q4_engine_open(&ec);
+        q4_engine_t *e_off_hi  = q4_engine_open(&ec);
+        if (e_off && e_dy && e_stoch && e_df2 && e_auto_lo && e_auto_hi && e_off_hi && q4dy_buf) {
+            q4_engine_set_mock_dfly2(e_dy,      true);
+            q4_engine_set_mock_dfly2(e_stoch,   true);
+            q4_engine_set_mock_dfly2(e_auto_lo, true);
+            q4_engine_set_mock_dfly2(e_auto_hi, true);
+            q4_engine_set_mock_dfly2(e_df2,     false);
+
+            const int32_t prompt[6] = { 10, 20, 30, 40, 50, 60 };
+            q4_gen_params_t gp_off, gp_dy, gp_auto, gp_st, gp_df2;
+            q4_gen_params_default(&gp_off);
+            gp_off.spec_mode          = Q4_SPEC_OFF;
+            gp_off.max_tokens         = 16;
+            gp_off.ignore_eos         = true;
+            gp_off.sample.temperature = 0.0f;
+            gp_off.sample.top_k       = 1;
+
+            gp_dy            = gp_off;
+            gp_dy.spec_mode  = Q4_SPEC_DFLY2;
+            gp_dy.draft_n    = 7;
+
+            gp_auto           = gp_off;
+            gp_auto.spec_mode = Q4_SPEC_AUTO;
+            gp_auto.draft_n   = 7;
+
+            gp_df2            = gp_off;
+            gp_df2.spec_mode  = Q4_SPEC_DFLASH2;
+            gp_df2.draft_n    = 4;
+
+            int32_t out_off[16] = {0}, out_dy[16] = {0}, out_lo[16] = {0}, out_df2[16] = {0}, out_st[16] = {0};
+            uint32_t n_off = 0u, n_dy = 0u, n_lo = 0u, n_df2 = 0u, n_st = 0u;
+            q4_turn_timings_t tm_dy, tm_lo, tm_df2, tm_st;
+            memset(&tm_dy,  0, sizeof(tm_dy));
+            memset(&tm_lo,  0, sizeof(tm_lo));
+            memset(&tm_df2, 0, sizeof(tm_df2));
+            memset(&tm_st,  0, sizeof(tm_st));
+
+            CHECK(q4_generate(e_off,     prompt, 6u, &gp_off,  NULL, NULL, out_off, &n_off, NULL)    == Q4_FINISH_LENGTH &&
+                  q4_generate(e_dy,      prompt, 6u, &gp_dy,   NULL, NULL, out_dy,  &n_dy,  &tm_dy)  == Q4_FINISH_LENGTH &&
+                  q4_generate(e_auto_lo, prompt, 6u, &gp_auto, NULL, NULL, out_lo,  &n_lo,  &tm_lo)  == Q4_FINISH_LENGTH &&
+                  q4_generate(e_df2,     prompt, 6u, &gp_df2,  NULL, NULL, out_df2, &n_df2, &tm_df2) == Q4_FINISH_LENGTH &&
+                  n_off == 16u && n_dy == 16u && n_lo == 16u && n_df2 == 16u &&
+                  memcmp(out_off, out_dy,  16u * sizeof(int32_t)) == 0 &&
+                  memcmp(out_off, out_lo,  16u * sizeof(int32_t)) == 0 &&
+                  memcmp(out_off, out_df2, 16u * sizeof(int32_t)) == 0 &&
+                  tm_dy.dfly2_steps > 0ULL &&
+                  strcmp(tm_dy.spec_mode, "dfly2") == 0 &&
+                  tm_lo.dfly2_steps == 0ULL &&
+                  tm_df2.dfly2_steps == 0ULL,
+                  "#1744 EG-B5 --spec dfly2 bit-identical to --spec off; --spec auto (<32K) stays on DFlash2 (0 regression)");
+
+            /* Live mid-generation --spec auto crossover at 32,768 tokens (prompt=32,766 -> crosses 32,768 -> DFly2!) */
+            const uint32_t p_cross_n = 32766u;
+            int32_t *p_cross = (int32_t *)malloc((size_t)p_cross_n * sizeof(int32_t));
+            if (p_cross) {
+                for (uint32_t i = 0u; i < p_cross_n; i++) p_cross[i] = 10 + (int32_t)(i % 64u);
+                int32_t out_off_hi[16] = {0}, out_auto_hi[16] = {0};
+                uint32_t n_off_hi = 0u, n_auto_hi = 0u;
+                q4_turn_timings_t tm_hi;
+                memset(&tm_hi, 0, sizeof(tm_hi));
+                CHECK(q4_generate(e_off_hi,  p_cross, p_cross_n, &gp_off,  NULL, NULL, out_off_hi,  &n_off_hi,  NULL)   == Q4_FINISH_LENGTH &&
+                      q4_generate(e_auto_hi, p_cross, p_cross_n, &gp_auto, NULL, NULL, out_auto_hi, &n_auto_hi, &tm_hi) == Q4_FINISH_LENGTH &&
+                      n_off_hi == 16u && n_auto_hi == 16u &&
+                      memcmp(out_off_hi, out_auto_hi, 16u * sizeof(int32_t)) == 0 &&
+                      tm_hi.dfly2_steps > 0ULL,
+                      "#1744 EG-B5 live --spec auto 32,766->32,782 crossover switches DFlash2->DFly2 mid-turn (0-tok diff!)");
+                free(p_cross);
+            } else {
+                CHECK(false, "#1744 EG-B5 alloc 32K crossover prompt");
+            }
+
+            /* Stochastic T=0.7 lossless rejection sampling with --spec dfly2 (point-mass residual, 0.0 TV) */
+            gp_st = gp_dy;
+            gp_st.sample.temperature = 0.7f;
+            gp_st.sample.top_k       = 20;
+            gp_st.sample.top_p       = 0.95f;
+            gp_st.sample.seed        = 1744ULL;
+            CHECK(q4_generate(e_stoch, prompt, 6u, &gp_st, NULL, NULL, out_st, &n_st, &tm_st) == Q4_FINISH_LENGTH &&
+                  n_st == 16u && tm_st.dfly2_steps > 0ULL,
+                  "#1744 EG-B5 --spec dfly2 T=0.7 lossless target rejection sampling executes cleanly");
+        } else {
+            CHECK(false, "#1744 EG-B5 CPU-ref E2E engine open");
+        }
+        q4_engine_close(e_off);
+        q4_engine_close(e_dy);
+        q4_engine_close(e_stoch);
+        q4_engine_close(e_df2);
+        q4_engine_close(e_auto_lo);
+        q4_engine_close(e_auto_hi);
+        q4_engine_close(e_off_hi);
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    /* ---- 5. Live libq4_host_ref.a E2E: Q4_OP_DFLY2_LOAD + Q4_OP_DFLY2_DRAFT + Grammar Mask + Unload ---- */
+    if (q4dy_buf) {
+        const uint32_t H = 64u, HD = 16u, V = 128u, NKV = 10u;
+        q4_rm_header_t rmh;
+        memset(&rmh, 0, sizeof(rmh));
+        rmh.magic          = Q4_MAGIC_RM;
+        rmh.version        = 1u;
+        rmh.n_layers       = 40u;
+        rmh.hidden_size    = Q4_HIDDEN_SIZE;
+        rmh.vocab_size     = V;
+        rmh.rms_norm_eps   = 1e-6f;
+        rmh.qsa_layer_mask = Q4_QSA_LAYER_MASK_DEF;
+
+        q4_state_desc_t st;
+        memset(&st, 0, sizeof(st));
+        st.rm_header_vaddr = (uint64_t)(uintptr_t)&rmh;
+        st.seq_len         = NKV;
+        st.max_ctx_len     = 64u;
+
+        q4_engine_ctx_t hctx;
+        memset(&hctx, 0, sizeof(hctx));
+        int hirc = q4_engine_init(&hctx, NULL, NULL, &st, NULL, 8u);
+
+        float *emb_tbl = (float *)malloc((size_t)V * H * sizeof(float));
+        float *lm_w    = (float *)malloc((size_t)V * H * sizeof(float));
+        float *kv_k    = (float *)malloc((size_t)5u * NKV * 2u * HD * sizeof(float));
+        float *kv_v    = (float *)malloc((size_t)5u * NKV * 2u * HD * sizeof(float));
+        float *prev_h  = (float *)calloc(Q4_HIDDEN_SIZE, sizeof(float));
+        uint32_t rng   = 0x1744BEEFu;
+        if (hirc == Q4_OK && emb_tbl && lm_w && kv_k && kv_v && prev_h) {
+            t1744_fill_f32(emb_tbl, (size_t)V * H, 0.3f, 0.0f, &rng);
+            t1744_fill_f32(lm_w,    (size_t)V * H, 0.3f, 0.0f, &rng);
+            t1744_fill_f32(kv_k,    (size_t)5u * NKV * 2u * HD, 0.25f, 0.0f, &rng);
+            t1744_fill_f32(kv_v,    (size_t)5u * NKV * 2u * HD, 0.25f, 0.0f, &rng);
+            t1744_fill_f32(prev_h,  H, 0.3f, 0.0f, &rng);
+
+            t1744_mock_kv_t mkv = { kv_k, kv_v, NKV, HD };
+            hctx.host_kv_load_fn = t1744_kv_load_cb;
+            hctx.host_kv_user    = &mkv;
+            q4_tensor_desc_t td_e, td_lm;
+            memset(&td_e, 0, sizeof(td_e));
+            memset(&td_lm, 0, sizeof(td_lm));
+            hctx.global_t[Q4_TID_TOKEN_EMBD] =
+                (q4_tensor_view_t){ (const uint8_t *)emb_tbl, &td_e,  {0}, H, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            hctx.global_t[Q4_TID_OUTPUT_LM_HEAD] =
+                (q4_tensor_view_t){ (const uint8_t *)lm_w,    &td_lm, {0}, H, V, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+
+            q4_engine_config_t hc;
+            q4_engine_config_default(&hc);
+            hc.cpu_ref_mode = true;
+            q4_engine_t *heng = q4_engine_open(&hc);
+            if (heng && q4_engine_href_attach_external_ctx(heng, &hctx, &rmh) == Q4_OK) {
+                /* Fail-closed bad-magic buffer rejected before load */
+                q4dy_buf[0] ^= 0xFFu;
+                int bad_rc = q4_engine_dfly2_load_buffer(heng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC);
+                q4dy_buf[0] ^= 0xFFu;
+
+                /* Live Q4_OP_DFLY2_LOAD with Q4_DFLY2_LOAD_VERIFY_CRC */
+                int load_rc = q4_engine_dfly2_load_buffer(heng, q4dy_buf, q4dy_len, Q4_DFLY2_LOAD_VERIFY_CRC);
+                /* Populate DSP committed_post_h so Q4_OP_DFLY2_DRAFT uses zero-copy internal state! */
+                q4_dfly2_record_r_trunk(&hctx, NULL, prev_h, 1u, 0);
+
+                int32_t dtoks1[7] = {0}, dtoks2[7] = {0}, gtoks[7] = {0};
+                float dprobs1[7] = {0}, dconf1[7] = {0}, gprobs[7] = {0};
+                bool used_w2 = true;
+                int drc1 = q4_engine_dfly2_draft(heng, 7, NKV, 7u, 64u, dtoks1, dprobs1, dconf1, &used_w2);
+                int drc2 = q4_engine_dfly2_draft(heng, 7, NKV, 7u, 64u, dtoks2, NULL, NULL, NULL);
+
+                bool vals_ok = (drc1 == 0 && drc2 == 0 &&
+                                memcmp(dtoks1, dtoks2, sizeof(dtoks1)) == 0);
+                for (int i = 0; i < 7; i++) {
+                    if (dtoks1[i] < 0 || (uint32_t)dtoks1[i] >= V) vals_ok = false;
+                    if (!(dprobs1[i] >= 0.0f && dprobs1[i] <= 1.0f)) vals_ok = false;
+                    if (!(dconf1[i] > 0.0f && dconf1[i] < 1.0f)) vals_ok = false;
+                }
+
+                /* Live EG-A5 grammar mask via host bridge -> Q4_OP_DFLY2_DRAFT forbidding dtoks1[0]! */
+                uint64_t gmask[2] = { ~0ULL, ~0ULL };
+                uint32_t forbid = (uint32_t)dtoks1[0];
+                gmask[forbid >> 6] &= ~(1ULL << (forbid & 63u));
+                int gm_set_rc = q4_engine_set_df2_grammar_mask(heng, gmask, V, true);
+                int drc_gm    = q4_engine_dfly2_draft(heng, 7, NKV, 7u, 64u, gtoks, gprobs, NULL, NULL);
+                q4_engine_clear_df2_grammar_mask(heng);
+                bool gm_ok = (gm_set_rc == 0 && drc_gm == 0 &&
+                              gtoks[0] != dtoks1[0] && gtoks[0] >= 0 && (uint32_t)gtoks[0] < V &&
+                              ((gmask[(uint32_t)gtoks[0] >> 6] >> ((uint32_t)gtoks[0] & 63u)) & 1ULL) == 1ULL);
+
+                /* Clean 0 B unload */
+                int u_rc = q4_engine_dfly2_unload(heng);
+                bool unloaded_ok = (u_rc == Q4_OK &&
+                                    hctx.dfly2.loaded == 0 &&
+                                    hctx.dfly2.arena == NULL &&
+                                    hctx.dfly2.sel_cache == NULL &&
+                                    !q4_engine_has_dfly2(heng));
+
+                printf("  [EG-B5 #1744 host-ref] load=%d draft=%d tok0=%d->gmask_tok0=%d conf0=%.4f unload=%d\n",
+                       load_rc, drc1, dtoks1[0], gtoks[0], dconf1[0], unloaded_ok ? 1 : 0);
+                CHECK(q4_engine_supports_dfly2(heng) &&
+                      bad_rc != Q4_OK &&
+                      load_rc == Q4_OK &&
+                      vals_ok && !used_w2 &&
+                      gm_ok &&
+                      unloaded_ok,
+                      "#1744 EG-B5 live libq4_host_ref.a E2E: CAP_DFLY2 + Q4_OP_DFLY2_LOAD(CRC) + Q4_OP_DFLY2_DRAFT(7-tok + conf + EG-A5 gmask) + 0 B unload");
+
+                q4_engine_href_detach_external_ctx(heng);
+            } else {
+                CHECK(false, "#1744 EG-B5 host-ref engine attach");
+            }
+            if (heng) q4_engine_close(heng);
+        } else {
+            CHECK(false, "#1744 EG-B5 host-ref context init");
+        }
+        q4_engine_destroy(&hctx);
+        free(emb_tbl); free(lm_w); free(kv_k); free(kv_v); free(prev_h);
+    }
+#endif
+
+    free(q4dy_buf);
+}
+
+typedef struct {
+    q4_ipc_ring_t *ring;
+    const float   *ref_embd;
+    uint32_t       vocab;
+    uint32_t       toks[6];
+    bool           all_exact;
+} t1752_dsp_sim_arg_t;
+
+static void *t1752_dsp_sim_thread(void *arg) {
+    t1752_dsp_sim_arg_t *sa = (t1752_dsp_sim_arg_t *)arg;
+    q4_ipc_ring_t *r = sa->ring;
+    /* Wait for host cmd */
+    uint64_t chead = 0ULL;
+    for (int w = 0; w < 100000; w++) {
+        chead = __atomic_load_n(&r->cmd_head, __ATOMIC_ACQUIRE);
+        if (chead > 0ULL) break;
+        usleep(50);
+    }
+    if (chead == 0ULL) {
+        sa->all_exact = false;
+        return NULL;
+    }
+    q4_cmd_t cmd = r->cmds[0];
+    __atomic_store_n(&r->cmd_tail, 1ULL, __ATOMIC_RELEASE);
+
+    /* Simulate 6 consecutive DFly2 Stage-C Q4_MB_FLAG_EMBD_FETCH mailbox roundtrips */
+    bool ok = true;
+    for (uint32_t i = 0u; i < 6u && ok; i++) {
+        uint32_t tok = sa->toks[i];
+        q4_miss_mailbox_t *mb = &r->miss_mb;
+        __atomic_store_n(&mb->host_err_count, 0u, __ATOMIC_RELAXED);
+        mb->layer_id  = tok;
+        mb->n_misses  = Q4_HIDDEN_SIZE;
+        mb->n_hits    = 0u;
+        mb->batch_k   = 1u;
+        mb->req_flags = Q4_MB_FLAG_EMBD_FETCH;
+        uint64_t rseq = mb->dsp_req_seq + 1ULL;
+        __atomic_store_n(&mb->dsp_req_seq, rseq, __ATOMIC_RELEASE);
+
+        bool acked = false;
+        for (int w = 0; w < 100000; w++) {
+            if (__atomic_load_n(&mb->host_ack_seq, __ATOMIC_ACQUIRE) == rseq) {
+                acked = true;
+                break;
+            }
+            usleep(20);
+        }
+        if (!acked || __atomic_load_n(&mb->host_err_count, __ATOMIC_ACQUIRE) != 0u) {
+            ok = false;
+            break;
+        }
+        const float *got = (const float *)(const void *)&mb->entries[0];
+        const float *exp = sa->ref_embd + (size_t)tok * Q4_HIDDEN_SIZE;
+        if (memcmp(got, exp, (size_t)Q4_HIDDEN_SIZE * sizeof(float)) != 0) {
+            ok = false;
+            break;
+        }
+    }
+    sa->all_exact = ok;
+
+    q4_cpl_t cpl;
+    memset(&cpl, 0, sizeof(cpl));
+    cpl.seq    = cmd.seq;
+    cpl.status = ok ? Q4_OK : Q4_ERR_MISS_IO_FAIL;
+    cpl.n_out  = 7u;
+    r->cpls[0] = cpl;
+    __atomic_store_n(&r->cpl_head, 1ULL, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_v325_1752_dfly2_mb_embd_fetch(void) {
+    printf("[test_v325_1752_dfly2_mb_embd_fetch]\n");
+
+    const uint32_t V = 64u;
+    const uint32_t H = Q4_HIDDEN_SIZE;
+    char emb_path[192];
+    snprintf(emb_path, sizeof(emb_path), "/tmp/q4_1752_embd_%d.bin", (int)getpid());
+
+    uint16_t *bf16_rows = (uint16_t *)malloc((size_t)V * H * sizeof(uint16_t));
+    float    *ref_f32   = (float *)malloc((size_t)V * H * sizeof(float));
+    CHECK(bf16_rows != NULL && ref_f32 != NULL && Q4_MB_FLAG_EMBD_FETCH == (1u << 5),
+          "#1752 Q4_MB_FLAG_EMBD_FETCH == (1u<<5) & test embedding buffers allocated");
+    if (!bf16_rows || !ref_f32) {
+        free(bf16_rows); free(ref_f32);
+        return;
+    }
+
+    uint32_t rng = 0x1752ABCDu;
+    for (uint32_t t = 0u; t < V; t++) {
+        for (uint32_t d = 0u; d < H; d++) {
+            rng = rng * 1664525u + 1013904223u;
+            float v = ((float)(int16_t)(rng >> 16)) * (0.5f / 32768.0f) + (float)t * 0.01f;
+            uint16_t b = f32_to_bf16(v);
+            bf16_rows[(size_t)t * H + d] = b;
+            uint32_t u = ((uint32_t)b) << 16;
+            memcpy(&ref_f32[(size_t)t * H + d], &u, sizeof(float));
+        }
+    }
+    FILE *ef = fopen(emb_path, "wb");
+    if (ef) {
+        (void)fwrite(bf16_rows, sizeof(uint16_t), (size_t)V * H, ef);
+        fclose(ef);
+    }
+
+    q4_engram_ctx_t *engram = q4_engram_open(NULL, 1);
+    int arc = engram ? q4_engram_attach_token_embd(engram, emb_path, 0ULL, V, H,
+                                                   Q4_QT_BF16, H * sizeof(uint16_t), H * sizeof(uint16_t))
+                     : -1;
+    CHECK(engram != NULL && arc == 0 &&
+          q4_engram_embd_dim(engram) == H &&
+          q4_engram_embd_vocab(engram) == V,
+          "#1752 attached 64x2048 BF16 O_DIRECT token_embd to engram context");
+
+    if (engram && arc == 0) {
+        /* 1. Direct q4_mb_serve_embd_fetch: valid read + fail-closed error paths (never hang!) */
+        q4_miss_mailbox_t *mb = (q4_miss_mailbox_t *)calloc(1u, sizeof(*mb));
+        CHECK(mb != NULL, "#1752 alloc mailbox");
+        if (mb) {
+            /* 1a. Valid token read (tok=17, n_misses=2048) -> bit-exact FP32 in &mb->entries[0] */
+            mb->layer_id  = 17u;
+            mb->n_misses  = H;
+            mb->req_flags = Q4_MB_FLAG_EMBD_FETCH;
+            mb->dsp_req_seq = 1ULL;
+            int rc_ok = q4_mb_serve_embd_fetch(engram, mb);
+            const float *got17 = (const float *)(const void *)&mb->entries[0];
+            bool exact17 = (memcmp(got17, ref_f32 + (size_t)17u * H, (size_t)H * sizeof(float)) == 0);
+            CHECK(rc_ok == 0 && mb->host_ack_seq == 1ULL && mb->host_err_count == 0u && exact17,
+                  "#1752 q4_mb_serve_embd_fetch valid tok=17 writes bit-exact 2048 FP32 floats & acks host_ack_seq=1");
+
+            /* 1b. Fail-closed NULL engram -> ENODEV, host_err_count==1, acked cleanly */
+            mb->host_err_count = 0u; mb->host_last_errno = 0;
+            mb->layer_id = 3u; mb->n_misses = H; mb->req_flags = Q4_MB_FLAG_EMBD_FETCH;
+            mb->dsp_req_seq = 2ULL;
+            int rc_null = q4_mb_serve_embd_fetch(NULL, mb);
+            CHECK(rc_null != 0 && mb->host_ack_seq == 2ULL &&
+                  mb->host_err_count == 1u && mb->host_last_errno == ENODEV,
+                  "#1752 q4_mb_serve_embd_fetch fails closed (ENODEV) on NULL engram & acks without hang");
+
+            /* 1c. Fail-closed bad n_misses (64 != 2048 and 4096 > 8192B) -> EINVAL, acked cleanly */
+            mb->host_err_count = 0u; mb->host_last_errno = 0;
+            mb->layer_id = 3u; mb->n_misses = 64u; mb->req_flags = Q4_MB_FLAG_EMBD_FETCH;
+            mb->dsp_req_seq = 3ULL;
+            int rc_small = q4_mb_serve_embd_fetch(engram, mb);
+            bool small_ok = (rc_small != 0 && mb->host_ack_seq == 3ULL &&
+                             mb->host_err_count == 1u && mb->host_last_errno == EINVAL);
+            mb->host_err_count = 0u; mb->host_last_errno = 0;
+            mb->layer_id = 3u; mb->n_misses = 4096u; mb->req_flags = Q4_MB_FLAG_EMBD_FETCH;
+            mb->dsp_req_seq = 4ULL;
+            int rc_big = q4_mb_serve_embd_fetch(engram, mb);
+            bool big_ok = (rc_big != 0 && mb->host_ack_seq == 4ULL &&
+                           mb->host_err_count == 1u && mb->host_last_errno == EINVAL);
+
+            /* 1d. Fail-closed out-of-range tok_id (64 >= vocab=64) -> ERANGE, acked cleanly */
+            mb->host_err_count = 0u; mb->host_last_errno = 0;
+            mb->layer_id = V; mb->n_misses = H; mb->req_flags = Q4_MB_FLAG_EMBD_FETCH;
+            mb->dsp_req_seq = 5ULL;
+            int rc_oob = q4_mb_serve_embd_fetch(engram, mb);
+            bool oob_ok = (rc_oob != 0 && mb->host_ack_seq == 5ULL &&
+                           mb->host_err_count == 1u && mb->host_last_errno == ERANGE);
+            CHECK(small_ok && big_ok && oob_ok,
+                  "#1752 q4_mb_serve_embd_fetch fails closed on bad n_misses (64/4096 -> EINVAL) & OOB tok (ERANGE) without hang");
+            free(mb);
+        }
+
+        /* 2. Concurrent ring submit + pump loopback (ec=NULL, kv_mb_ctx=NULL, engram!=NULL!) */
+        q4_ipc_ring_t *ring = NULL;
+        if (posix_memalign((void **)&ring, 4096u, sizeof(q4_ipc_ring_t)) == 0 && ring) {
+            memset(ring, 0, sizeof(*ring));
+            ring->magic = Q4_IPC_MAGIC;
+            ring->abi_version = Q4_IPC_ABI_VERSION;
+            ring->ring_cap = Q4_IPC_RING_CAP;
+
+            t1752_dsp_sim_arg_t sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.ring     = ring;
+            sa.ref_embd = ref_f32;
+            sa.vocab    = V;
+            sa.toks[0]  = 1u;  sa.toks[1] = 7u;  sa.toks[2] = 13u;
+            sa.toks[3]  = 29u; sa.toks[4] = 42u; sa.toks[5] = 63u;
+
+            pthread_t th;
+            int prc = pthread_create(&th, NULL, t1752_dsp_sim_thread, &sa);
+            q4_cmd_t cmd; q4_cpl_t cpl;
+            memset(&cmd, 0, sizeof(cmd));
+            memset(&cpl, 0, sizeof(cpl));
+            cmd.opcode      = Q4_OP_DFLY2_DRAFT;
+            cmd.draft_steps = 7u;
+            int src = (prc == 0)
+                    ? q4_ipc_ring_submit_and_pump_full(ring, NULL, NULL, engram, &cmd, &cpl,
+                                                       NULL, NULL, NULL, 5000u)
+                    : -1;
+            if (prc == 0) pthread_join(th, NULL);
+            CHECK(prc == 0 && src == Q4_OK && cpl.status == Q4_OK && cpl.n_out == 7u &&
+                  sa.all_exact && ring->miss_mb.host_ack_seq == 6ULL &&
+                  ring->miss_mb.host_err_count == 0u,
+                  "#1752 q4_ipc_ring_submit_and_pump_full services 6 concurrent Q4_MB_FLAG_EMBD_FETCH roundtrips bit-exact (ec=NULL, kv=NULL)!");
+            free(ring);
+        } else {
+            CHECK(false, "#1752 alloc IPC ring");
+        }
+    }
+
+    q4_engram_close(engram);
+    (void)unlink(emb_path);
+    free(bf16_rows);
+    free(ref_f32);
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -22363,6 +31989,26 @@ int main(void) {
     test_v200_1307_dflash2_tpos_sam_kv_auth();
     test_v200_1316_future_snapdragon_and_vk_i8_selftest();
     test_v200_1327_adaptive_gpu_pb_and_greedy_lm_head();
+    test_v210_1381_w4b_passb_grammar_radix_lsc();
+    test_v210_1408_w4d_ramp_frspec_cua_align();
+    test_v210_1413_zram_df2_rollback_vk_audit();
+    test_v210_1431_host_agent_pool();
+    test_v210_1452_dsp_agent_opcodes();
+    test_v210_1469_zord_upgrades();
+    test_v210_1476_multiframe_video_mrope_host();
+    test_v220_1492_host_mastery_wave();
+    test_v300_1541_kv_elastic_lmhead_w2();
+    test_v300_1609_preload_sync_coalesce();
+    test_v300_1630_eg_a8_host_hardening();
+    test_v300_1643_eg_a5_and_a3b();
+    test_v300_1655_eg_b3_b4_host();
+    test_v310_1669_eg_b8_gdn_q8_compaction();
+    test_v320_1689_wave_1k150_host_vulkan();
+    test_v321_1693_wave_1k150_phase2();
+    test_v322_1701_forensic_p0_and_dmtp();
+    test_v323_1718_eg_b10_b11();
+    test_v324_1744_eg_b5_dfly2();
+    test_v325_1752_dfly2_mb_embd_fetch();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

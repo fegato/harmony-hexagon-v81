@@ -96,6 +96,7 @@ struct q4_img_session_s {
     uint32_t            worker_scr_stride;
 
     uint32_t            n_workers;
+    uint32_t            target_workers;
     int                 pool_started;
     q4_img_worker_t     workers[Q4_IMG_MAX_WORKERS];
     _Atomic uint32_t    job_epoch  __attribute__((aligned(64)));
@@ -104,6 +105,12 @@ struct q4_img_session_s {
     void               *job_arg;
     _Atomic uint32_t    job_done   __attribute__((aligned(64)));
     _Atomic uint32_t    n_sleepers __attribute__((aligned(64)));
+
+    /* v2.1 step-boundary VTCM yield & zero-overhead preemption state */
+    _Atomic uint32_t    yield_state       __attribute__((aligned(64))); /* 0=ACTIVE, 1=TRANS, 2=YIELDED */
+    _Atomic uint32_t    active_ops        __attribute__((aligned(64)));
+    _Atomic uint32_t    preempt_flags     __attribute__((aligned(64)));
+    _Atomic uint32_t    preempt_ctrl_va32;
 
     q4_img_hmx_queue_t  hmx_q;
 };
@@ -134,7 +141,9 @@ static int32_t img_set_power_turbo(q4_img_session_t *s) {
     req.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_MAX;
     req.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_MAX;
     req.dcvs_v3.set_sleep_disable        = TRUE;
-    req.dcvs_v3.sleep_disable            = TRUE;
+    req.dcvs_v3.sleep_disable            = HAP_DCVS_LPM_LEVEL1;
+    req.dcvs_v3.set_latency              = TRUE;
+    req.dcvs_v3.latency                  = 2u; /* strictly > 1 per HAP_power.h */
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     (void)HAP_set_dcvs_v3_protected_bus_corners(&req, 1u);
     (void)HAP_set_ddr_perf_mode(&req, 1u);
@@ -163,6 +172,7 @@ static int32_t img_set_power_turbo(q4_img_session_t *s) {
     req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
     req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
     req.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    req.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
     if (HAP_power_set(s->pwr_ctx, &req) != 0) {
         memset(&req, 0, sizeof(req));
         req.type         = HAP_power_set_HMX;
@@ -170,6 +180,76 @@ static int32_t img_set_power_turbo(q4_img_session_t *s) {
         (void)HAP_power_set(s->pwr_ctx, &req);
     }
     return rc;
+}
+
+static void img_set_power_idle(q4_img_session_t *s, uint32_t flags) {
+    HAP_power_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.type                             = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable          = TRUE;
+    req.dcvs_v3.dcvs_enable              = TRUE;
+    req.dcvs_v3.dcvs_option              = HAP_DCVS_V2_POWER_SAVER_MODE;
+    req.dcvs_v3.set_bus_params           = TRUE;
+    req.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_SVS2;
+    req.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_SVS2;
+    req.dcvs_v3.set_core_params          = TRUE;
+    req.dcvs_v3.core_params.min_corner   = HAP_DCVS_VCORNER_SVS2;
+    req.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_SVS2;
+    req.dcvs_v3.set_sleep_disable        = TRUE;
+    req.dcvs_v3.sleep_disable            = HAP_DCVS_LPM_ENABLE_ALL;
+    req.dcvs_v3.set_latency              = FALSE;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    (void)HAP_set_dcvs_v3_protected_bus_corners(&req, 0u);
+    (void)HAP_set_ddr_perf_mode(&req, 0u);
+#endif
+    (void)HAP_power_set(s->pwr_ctx, &req);
+    s->dcvs_corner = (uint32_t)HAP_DCVS_VCORNER_SVS2;
+
+    memset(&req, 0, sizeof(req));
+    req.type                   = HAP_power_set_CENG_bus;
+    req.ceng_bus.min_corner    = HAP_DCVS_VCORNER_SVS2;
+    req.ceng_bus.max_corner    = HAP_DCVS_VCORNER_MAX;
+    req.ceng_bus.target_corner = HAP_DCVS_VCORNER_SVS2;
+    (void)HAP_power_set(s->pwr_ctx, &req);
+
+    memset(&req, 0, sizeof(req));
+    req.type                 = HAP_power_set_HMX_v2;
+    req.hmx_v2.set_power     = (flags & Q4_IMG_YIELD_FLAG_POWER_DOWN_COPR) ? TRUE : FALSE;
+    req.hmx_v2.power_up      = FALSE;
+    req.hmx_v2.set_clock     = TRUE;
+    req.hmx_v2.pick_default  = TRUE;
+    req.hmx_v2.target_corner = (HAP_dcvs_exp_voltage_corner_t)0;
+    req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MIN;
+    req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+    (void)HAP_power_set(s->pwr_ctx, &req);
+
+    if (flags & Q4_IMG_YIELD_FLAG_POWER_DOWN_COPR) {
+        memset(&req, 0, sizeof(req));
+        req.type         = HAP_power_set_HVX;
+        req.hvx.power_up = FALSE;
+        (void)HAP_power_set(s->pwr_ctx, &req);
+    }
+}
+
+static void img_probe_hmx_lock(q4_img_session_t *s) {
+    s->hmx_available    = 0;
+    s->hmx_lock_via_hap = 0;
+    s->hmx_lock_rc      = Q4_ERR_HMX_LOCK;
+    if (s->vtcm.res_ctx_id && HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id) == 0) {
+        s->hmx_lock_rc      = 0;
+        s->hmx_lock_via_hap = 1;
+        s->hmx_available    = 1;
+        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
+    } else {
+        s->hmx_lock_rc = qurt_hmx_lock();
+        if (s->hmx_lock_rc == QURT_EOK) {
+            s->hmx_lock_via_hap = 0;
+            s->hmx_available    = 1;
+            (void)qurt_hmx_unlock();
+        }
+    }
 }
 
 static uint32_t img_get_clk_mhz(const q4_img_session_t *s) {
@@ -225,7 +305,11 @@ static void img_hmx_thread_entry(void *arg) {
                 have_hmx = 1;
                 atomic_store_explicit(&q->holding_hmx, 1u, memory_order_release);
             }
-            if (slot.fn) slot.fn(slot.arg);
+            if (slot.fn) {
+                q4_hmx_syncht();
+                slot.fn(slot.arg);
+                q4_hmx_syncht();
+            }
             tail++;
             atomic_store_explicit(&q->tail, tail, memory_order_release);
             atomic_fetch_sub_explicit(&q->inflight, 1u, memory_order_release);
@@ -453,6 +537,7 @@ int q4_img_session_hmx_submit(q4_img_session_t *s, q4_hmx_job_fn_t fn, void *arg
     }
     q->slots[h & Q4_IMG_HMX_QUEUE_MASK].fn  = fn;
     q->slots[h & Q4_IMG_HMX_QUEUE_MASK].arg = arg;
+    q4_hmx_syncht();
     atomic_fetch_add_explicit(&q->inflight, 1u, memory_order_release);
     atomic_store_explicit(&q->head, h + 1u, memory_order_seq_cst);
     __asm__ volatile("barrier" ::: "memory");
@@ -469,6 +554,138 @@ int q4_img_session_hmx_wait(q4_img_session_t *s) {
         __asm__ volatile("pause(#8)" ::: "memory");
     }
     return atomic_exchange_explicit(&q->last_err, Q4_OK, memory_order_acq_rel);
+}
+
+int q4_img_session_is_yielded(const q4_img_session_t *s) {
+    return (s && atomic_load_explicit(&s->yield_state, memory_order_acquire) != 0u) ? 1 : 0;
+}
+
+int q4_img_session_should_yield(q4_img_session_t *s) {
+    if (!s) return 0;
+    uint32_t pf = atomic_load_explicit(&s->preempt_flags, memory_order_relaxed);
+    if (__builtin_expect((pf & Q4_IMG_PREEMPT_CANCEL) != 0u, 0)) return 1;
+    uint32_t va32 = atomic_load_explicit(&s->preempt_ctrl_va32, memory_order_acquire);
+    if (__builtin_expect(va32 == 0u, 1)) return 0;
+    const void *p = (const void *)(uintptr_t)va32;
+    q4_dcache_invalidate(p, 128u);
+    q4_hmx_syncht();
+    uint32_t v = __atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((v & Q4_IMG_PREEMPT_CANCEL) != 0u, 0)) {
+        if ((v & Q4_IMG_PREEMPT_AUTO_YIELD) != 0u) {
+            atomic_fetch_or_explicit(&s->preempt_flags, Q4_IMG_PREEMPT_AUTO_YIELD,
+                                     memory_order_release);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+int q4_img_session_yield_vtcm(q4_img_session_t *s, uint32_t flags,
+                              uint32_t *out_released_bytes) {
+    if (out_released_bytes) *out_released_bytes = 0u;
+    if (!s) return Q4_ERR_INVALID_ARG;
+
+    for (;;) {
+        uint32_t st = atomic_load_explicit(&s->yield_state, memory_order_acquire);
+        if (st == 2u) return Q4_OK; /* Already cleanly yielded (idempotent) */
+        if (st == 1u) {
+            __asm__ volatile("pause(#32)" ::: "memory");
+            continue;
+        }
+        if (atomic_compare_exchange_weak_explicit(&s->yield_state, &st, 1u,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            break;
+        }
+    }
+
+    if ((flags & Q4_IMG_YIELD_FLAG_FORCE_CANCEL) != 0u ||
+        atomic_load_explicit(&s->active_ops, memory_order_acquire) > 0u) {
+        atomic_fetch_or_explicit(&s->preempt_flags, Q4_IMG_PREEMPT_CANCEL,
+                                 memory_order_release);
+    }
+
+    /* Wait for any in-flight compute RPC to retire at its outer sub-stage boundary
+     * before reclaiming VTCM/HMX/HVX (bounded ~1 s pcycle watchdog, never strands). */
+    const uint64_t t0 = HAP_perf_get_pcycles();
+    while (atomic_load_explicit(&s->active_ops, memory_order_acquire) != 0u) {
+        if ((HAP_perf_get_pcycles() - t0) > 2000000000ULL) {
+            atomic_store_explicit(&s->yield_state, 0u, memory_order_release);
+            return Q4_ERR_TIMEOUT;
+        }
+        __asm__ volatile("pause(#64)" ::: "memory");
+    }
+
+    /* Deterministic zero-leak teardown: unlock HMX, unlock worker HVX, drain/destroy uDMA,
+     * release 8 MiB VTCM, drop clocks to idle; preserve all DMA-BUF ext_maps & worker_scr! */
+    img_hmx_queue_stop(s);
+    img_pool_stop(s);
+    if (s->dma.udma_enabled && qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK) {
+        (void)q4_dma_wait_all(&s->dma);
+        (void)qurt_hvx_unlock();
+    }
+    q4_dma_destroy(&s->dma);
+
+    const uint32_t rel = s->vtcm.usable_size;
+    q4_vtcm_release(&s->vtcm);
+    s->hmx_available    = 0;
+    s->hmx_lock_via_hap = 0;
+    s->hmx_lock_rc      = Q4_ERR_HMX_LOCK;
+    img_set_power_idle(s, flags);
+
+    atomic_store_explicit(&s->yield_state, 2u, memory_order_release);
+    if (out_released_bytes) *out_released_bytes = rel;
+    return Q4_OK;
+}
+
+int q4_img_session_resume_vtcm(q4_img_session_t *s, uint32_t flags,
+                               uint32_t *out_locked_bytes, int32_t *out_hmx_rc) {
+    (void)flags;
+    if (out_locked_bytes) *out_locked_bytes = 0u;
+    if (out_hmx_rc)       *out_hmx_rc       = Q4_ERR_HMX_LOCK;
+    if (!s) return Q4_ERR_INVALID_ARG;
+
+    for (;;) {
+        uint32_t st = atomic_load_explicit(&s->yield_state, memory_order_acquire);
+        if (st == 0u) {
+            atomic_fetch_and_explicit(&s->preempt_flags,
+                                      ~(Q4_IMG_PREEMPT_CANCEL | Q4_IMG_PREEMPT_AUTO_YIELD),
+                                      memory_order_release);
+            if (out_locked_bytes) *out_locked_bytes = s->vtcm.usable_size;
+            if (out_hmx_rc)       *out_hmx_rc       = s->hmx_lock_rc;
+            return Q4_OK;
+        }
+        if (st == 1u) {
+            __asm__ volatile("pause(#32)" ::: "memory");
+            continue;
+        }
+        if (atomic_compare_exchange_weak_explicit(&s->yield_state, &st, 1u,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            break;
+        }
+    }
+
+    s->power_rc = img_set_power_turbo(s);
+    int vrc = q4_vtcm_acquire(&s->vtcm, 0u, 1024u * 1024u, 1);
+    if (vrc != Q4_OK || s->vtcm.usable_size == 0u || !s->vtcm.overlay_base) {
+        q4_vtcm_release(&s->vtcm);
+        img_set_power_idle(s, 0u);
+        atomic_store_explicit(&s->yield_state, 2u, memory_order_release);
+        return Q4_ERR_OOM_VTCM;
+    }
+
+    q4_dma_init(&s->dma, 128u, 1);
+    img_probe_hmx_lock(s);
+    (void)img_pool_start(s, s->target_workers ? s->target_workers : 8u);
+    atomic_fetch_and_explicit(&s->preempt_flags,
+                              ~(Q4_IMG_PREEMPT_CANCEL | Q4_IMG_PREEMPT_AUTO_YIELD),
+                              memory_order_release);
+    atomic_store_explicit(&s->yield_state, 0u, memory_order_release);
+
+    if (out_locked_bytes) *out_locked_bytes = s->vtcm.usable_size;
+    if (out_hmx_rc)       *out_hmx_rc       = s->hmx_lock_rc;
+    return Q4_OK;
 }
 
 /* =========================================================================
@@ -780,6 +997,7 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     }
 
     /* 2. Image stream AdaLN-Zero(1) + zero-copy split3 QKV into [n_txt .. n_tot-1] */
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     if (n_img > 0u) {
         rc = img_run_adaln_helper(s, mod_buf, img, mod_img + 0u * H, mod_img + 1u * H, NULL,
                                   n_img, H, p->norm_eps, 0u, op_f);
@@ -836,6 +1054,7 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     }
 
     /* 4. Joint Bidirectional HMX FlashAttention */
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     q4_img_attn_params_t att;
     memset(&att, 0, sizeof(att));
     att.q_va       = (uint64_t)(uintptr_t)q_all;
@@ -853,6 +1072,7 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     if (rc != Q4_OK) return rc;
 
     /* 5. Output proj + gate1 residual + AdaLN(2) + fused SwiGLU MLP + gate2 residual */
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     if (n_txt > 0u) {
         rc = img_run_gemm_helper(s, &p->w_txt_proj, o_all, mod_buf, n_txt, op_f);
         if (rc != Q4_OK) return rc;
@@ -893,6 +1113,7 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         if (rc != Q4_OK) return rc;
     }
 
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     if (n_img > 0u) {
         rc = img_run_gemm_helper(s, &p->w_img_proj, o_all + (size_t)n_txt * H, mod_buf, n_img, op_f);
         if (rc != Q4_OK) return rc;
@@ -1021,6 +1242,7 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
 
         /* 1. Chunked fallback for W4/W6/SVD -> Q/K/V split + direct SwiGLU into cat_in[:, H..] */
         for (uint32_t t0 = 0u; t0 < n_tot; t0 += lin1_chunk) {
+            if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
             const uint32_t tc = (t0 + lin1_chunk <= n_tot) ? lin1_chunk : (n_tot - t0);
             rc = img_run_adaln_helper(s, x_mod, x + (size_t)t0 * H,
                                       mod + 0u * H, mod + 1u * H, NULL,
@@ -1073,6 +1295,7 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
     }
 
     /* Direct-to-cat_in Attention (o_tok_stride = lin2_k -> kills 18.9 MB cat_o DDR copy!) */
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     q4_img_attn_params_t att;
     memset(&att, 0, sizeof(att));
     att.q_va        = (uint64_t)(uintptr_t)q_buf;
@@ -1093,6 +1316,7 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
     if (rc != Q4_OK) return rc;
 
     /* 3. linear2(cat_in -> q_buf) -> gated residual (0 cat_o copy!) */
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     rc = img_run_gemm_helper(s, &p->w_linear2, cat_in, q_buf, n_tot, op_f);
     if (rc != Q4_OK) return rc;
 
@@ -1195,6 +1419,7 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     }
 
     /* 2. Causal / Bidirectional (#1179) GQA HMX FlashAttention -> O proj + residual */
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     q4_img_attn_params_t att;
     memset(&att, 0, sizeof(att));
     att.q_va          = (uint64_t)(uintptr_t)q_buf;
@@ -1218,6 +1443,7 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
 
     /* 3. Zero-memcpy Post-Attn RMSNorm -> Fused SwiGLU MLP (reusing Phase A scratch!) -> residual */
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     ar.off = phase_base;
     float *gate_b = img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
     float *up_b   = fuse_swiglu ? NULL : img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
@@ -1285,20 +1511,7 @@ int q4_img_dsp_open(const char *uri, remote_handle64 *h) {
 
     (void)q4_vtcm_acquire(&s->vtcm, 0u, 1024u * 1024u, 1);
     q4_dma_init(&s->dma, 128u, 1);
-
-    if (s->vtcm.res_ctx_id && HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id) == 0) {
-        s->hmx_lock_rc      = 0;
-        s->hmx_lock_via_hap = 1;
-        s->hmx_available    = 1;
-        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
-    } else {
-        s->hmx_lock_rc = qurt_hmx_lock();
-        if (s->hmx_lock_rc == QURT_EOK) {
-            s->hmx_lock_via_hap = 0;
-            s->hmx_available    = 1;
-            (void)qurt_hmx_unlock();
-        }
-    }
+    img_probe_hmx_lock(s);
 
     s->worker_scr_stride = Q4_IMG_WORKER_SCR_BYTES;
     s->worker_scr_pool   = (uint8_t *)memalign(128u, (size_t)Q4_IMG_MAX_WORKERS * s->worker_scr_stride);
@@ -1315,6 +1528,11 @@ int q4_img_dsp_open(const char *uri, remote_handle64 *h) {
 #else
     uint32_t nw = s->hvx_128b_units ? s->hvx_128b_units : 8u;
 #endif
+    s->target_workers = nw;
+    atomic_store_explicit(&s->yield_state,       0u, memory_order_relaxed);
+    atomic_store_explicit(&s->active_ops,        0u, memory_order_relaxed);
+    atomic_store_explicit(&s->preempt_flags,     0u, memory_order_relaxed);
+    atomic_store_explicit(&s->preempt_ctrl_va32, 0u, memory_order_relaxed);
     (void)img_pool_start(s, nw);
 
     *h = (remote_handle64)(uintptr_t)s;
@@ -1344,6 +1562,8 @@ int q4_img_dsp_get_caps(remote_handle64 h, uint32 *abi_version, uint32 *arch_rev
     *abi_version       = Q4_IMG_ABI_VERSION;
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
     *arch_rev          = 0x79u;
+#elif defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 85)
+    *arch_rev          = 0x85u;
 #else
     *arch_rev          = 0x81u;
 #endif
@@ -1473,6 +1693,13 @@ int q4_img_dsp_unmap_fd_va(remote_handle64 h, int32 fd, int32 *unmap_rc) {
     return AEE_SUCCESS;
 }
 
+/* Hexagon QuRT qurt_mem_cache_clean(..., QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE)
+ * runs dcinva(r2) and returns without syncht; enforce explicit syncht before any worker
+ * or scalar load dereferences invalidated DDR buffers. */
+static inline void img_dcache_inv_sync(void) {
+    q4_hmx_syncht();
+}
+
 static void img_dcache_inv_weight_meta(const q4_img_weight_ref_t *w) {
     if (!w) return;
     if (w->bias_va64 != 0ULL && w->n_rows > 0u) {
@@ -1491,6 +1718,47 @@ static void img_dcache_inv_weight_meta(const q4_img_weight_ref_t *w) {
     }
 }
 
+static int img_rpc_enter(q4_img_session_t *s, int *out_hvx_locked) {
+    *out_hvx_locked = 0;
+    if (__builtin_expect(atomic_load_explicit(&s->yield_state, memory_order_acquire) != 0u, 0)) {
+        return Q4_ERR_OOM_VTCM;
+    }
+    atomic_fetch_add_explicit(&s->active_ops, 1u, memory_order_acq_rel);
+    if (__builtin_expect(atomic_load_explicit(&s->yield_state, memory_order_acquire) != 0u, 0)) {
+        atomic_fetch_sub_explicit(&s->active_ops, 1u, memory_order_release);
+        return Q4_ERR_OOM_VTCM;
+    }
+    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) {
+        atomic_fetch_sub_explicit(&s->active_ops, 1u, memory_order_release);
+        if ((atomic_load_explicit(&s->preempt_flags, memory_order_acquire) &
+             Q4_IMG_PREEMPT_AUTO_YIELD) != 0u &&
+            atomic_load_explicit(&s->yield_state, memory_order_acquire) == 0u) {
+            (void)q4_img_session_yield_vtcm(s, 0u, NULL);
+        }
+        return Q4_IMG_ERR_PREEMPTED;
+    }
+    *out_hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK) ? 1 : 0;
+    return Q4_OK;
+}
+
+static void img_rpc_leave(q4_img_session_t *s, int hvx_locked, int rc) {
+    if (rc != Q4_OK) {
+        (void)q4_img_session_hmx_wait(s);
+        if (hvx_locked && s->dma.udma_enabled) {
+            (void)q4_dma_wait_all(&s->dma);
+        }
+    }
+    if (hvx_locked) (void)qurt_hvx_unlock();
+    atomic_fetch_sub_explicit(&s->active_ops, 1u, memory_order_release);
+    if (__builtin_expect(rc == Q4_IMG_ERR_PREEMPTED, 0)) {
+        if ((atomic_load_explicit(&s->preempt_flags, memory_order_acquire) &
+             Q4_IMG_PREEMPT_AUTO_YIELD) != 0u &&
+            atomic_load_explicit(&s->yield_state, memory_order_acquire) == 0u) {
+            (void)q4_img_session_yield_vtcm(s, 0u, NULL);
+        }
+    }
+}
+
 int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
                     int32 *status, uint64 *pcycles) {
     q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
@@ -1498,30 +1766,44 @@ int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
         !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_gemm_params_t p;
     memset(&p, 0, sizeof(p));
     size_t copy_len = ((size_t)paramsLen < sizeof(p)) ? (size_t)paramsLen : sizeof(p);
     memcpy(&p, params, copy_len);
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.x_va && p.m_tokens && p.w.k_cols) {
         q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                              (size_t)p.m_tokens * p.w.k_cols * sizeof(float));
     }
+    if (p.y_va && p.m_tokens && (p.flags & Q4_IMG_OP_FLAG_ACCUM_Y) != 0u) {
+        uint32_t ys = p.y_stride ? p.y_stride : p.w.n_rows;
+        if (ys > 0u) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.y_va,
+                                 (size_t)p.m_tokens * ys * sizeof(float));
+        }
+    }
     img_dcache_inv_weight_meta(&p.w);
+    img_dcache_inv_sync();
     int rc = q4_img_gemm_run(s, &p);
-    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.y_va && p.m_tokens) {
         uint32_t ys = p.y_stride ? p.y_stride : p.w.n_rows;
         q4_dcache_clean((const void *)(uintptr_t)p.y_va,
                         (size_t)p.m_tokens * ys * sizeof(float));
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_attn(remote_handle64 h, const uint8 *params, int paramsLen,
                     int32 *status, uint64 *pcycles) {
@@ -1529,9 +1811,15 @@ int q4_img_dsp_attn(remote_handle64 h, const uint8 *params, int paramsLen,
     if (!s || !params || paramsLen < (int)sizeof(q4_img_attn_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_attn_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.q_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_va,
                                      (size_t)p.n_q * p.n_heads * p.head_dim * sizeof(float));
@@ -1539,18 +1827,19 @@ int q4_img_dsp_attn(remote_handle64 h, const uint8 *params, int paramsLen,
                                                (size_t)p.n_kv * p.n_kv_heads * p.head_dim * sizeof(float));
     if (p.v_va && p.n_kv) q4_dcache_invalidate((const void *)(uintptr_t)p.v_va,
                                                (size_t)p.n_kv * p.n_kv_heads * p.head_dim * sizeof(float));
+    img_dcache_inv_sync();
     int rc = q4_img_attn_run(s, &p);
-    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.o_va) {
         q4_dcache_clean((const void *)(uintptr_t)p.o_va,
                         (size_t)p.n_q * p.n_heads * p.head_dim * sizeof(float));
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_mrope(remote_handle64 h, const uint8 *params, int paramsLen,
                      int32 *status, uint64 *pcycles) {
@@ -1558,9 +1847,15 @@ int q4_img_dsp_mrope(remote_handle64 h, const uint8 *params, int paramsLen,
     if (!s || !params || paramsLen < (int)sizeof(q4_img_mrope_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_mrope_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.x_va) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                                      (size_t)p.n_tok * p.n_heads * 128u * sizeof(float));
@@ -1568,17 +1863,19 @@ int q4_img_dsp_mrope(remote_handle64 h, const uint8 *params, int paramsLen,
                                                   (size_t)p.n_tok * 64u * sizeof(float));
     if (p.sin_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
                                                   (size_t)p.n_tok * 64u * sizeof(float));
+    img_dcache_inv_sync();
     int rc = q4_img_mrope_run(s, &p);
     if (rc == Q4_OK && p.x_va) {
         q4_dcache_clean((const void *)(uintptr_t)p.x_va,
                         (size_t)p.n_tok * p.n_heads * 128u * sizeof(float));
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_adaln(remote_handle64 h, const uint8 *params, int paramsLen,
                      int32 *status, uint64 *pcycles) {
@@ -1586,23 +1883,31 @@ int q4_img_dsp_adaln(remote_handle64 h, const uint8 *params, int paramsLen,
     if (!s || !params || paramsLen < (int)sizeof(q4_img_adaln_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_adaln_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.x_va) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                                      (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    img_dcache_inv_sync();
     int rc = q4_img_adaln_run(s, &p);
     if (rc == Q4_OK && p.dst_va) {
         q4_dcache_clean((const void *)(uintptr_t)p.dst_va,
                         (size_t)p.n_tok * p.hidden_size * sizeof(float));
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLen,
                             int32 *status, uint64 *pcycles) {
@@ -1610,9 +1915,15 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (!s || !params || paramsLen < (int)sizeof(q4_img_double_block_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_double_block_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.img_va && p.n_img) q4_dcache_invalidate((const void *)(uintptr_t)p.img_va,
                                                   (size_t)p.n_img * p.hidden_size * sizeof(float));
@@ -1642,8 +1953,8 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
     img_dcache_inv_weight_meta(&p.w_txt_proj);
     img_dcache_inv_weight_meta(&p.w_txt_mlp_up);
     img_dcache_inv_weight_meta(&p.w_txt_mlp_down);
+    img_dcache_inv_sync();
     int rc = img_exec_double_block(s, &p);
-    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK) {
         if (p.img_va && p.n_img) q4_dcache_clean((const void *)(uintptr_t)p.img_va,
                                                  (size_t)p.n_img * p.hidden_size * sizeof(float));
@@ -1651,11 +1962,12 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
                                                  (size_t)p.n_txt * p.hidden_size * sizeof(float));
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLen,
                             int32 *status, uint64 *pcycles) {
@@ -1663,9 +1975,15 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (!s || !params || paramsLen < (int)sizeof(q4_img_single_block_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_single_block_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.x_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                                                 (size_t)p.n_tot * p.hidden_size * sizeof(float));
@@ -1679,18 +1997,19 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
     img_dcache_inv_weight_meta(&p.w_linear1);
     img_dcache_inv_weight_meta(&p.w_linear2);
+    img_dcache_inv_sync();
     int rc = img_exec_single_block(s, &p);
-    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.x_va && p.n_tot) {
         q4_dcache_clean((const void *)(uintptr_t)p.x_va,
                         (size_t)p.n_tot * p.hidden_size * sizeof(float));
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
                         int32 *status, uint64 *pcycles) {
@@ -1698,9 +2017,15 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     if (!s || !params || paramsLen < (int)sizeof(q4_img_te_layer_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_te_layer_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     if (p.x_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                                                 (size_t)p.n_tok * p.hidden_size * sizeof(float));
@@ -1723,18 +2048,19 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     img_dcache_inv_weight_meta(&p.w_gate);
     img_dcache_inv_weight_meta(&p.w_up);
     img_dcache_inv_weight_meta(&p.w_down);
+    img_dcache_inv_sync();
     int rc = img_exec_te_layer(s, &p);
-    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.x_va && p.n_tok) {
         q4_dcache_clean((const void *)(uintptr_t)p.x_va,
                         (size_t)p.n_tok * p.hidden_size * sizeof(float));
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
                         int32 *status, uint64 *pcycles) {
@@ -1743,9 +2069,15 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
         !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_s3_block_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     const size_t hb = (size_t)p.hidden_size * sizeof(float);
     if (p.x_va && p.n_tot && p.hidden_size) {
@@ -1776,18 +2108,19 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
     img_dcache_inv_weight_meta(&p.w_w1);
     img_dcache_inv_weight_meta(&p.w_w3);
     img_dcache_inv_weight_meta(&p.w_w2);
+    img_dcache_inv_sync();
 
     int rc = q4_img_s3_block_run(s, &p);
-    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.x_va && p.n_tot && p.hidden_size) {
         q4_dcache_clean((const void *)(uintptr_t)p.x_va, (size_t)p.n_tot * hb);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
 
 int q4_img_dsp_moe_chunk(remote_handle64 h, const uint8 *params, int paramsLen,
                          int32 *status, uint64 *pcycles) {
@@ -1796,9 +2129,15 @@ int q4_img_dsp_moe_chunk(remote_handle64 h, const uint8 *params, int paramsLen,
         !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
     q4_img_moe_chunk_params_t p;
     memcpy(&p, params, sizeof(p));
-    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
     uint64_t c0 = HAP_perf_get_pcycles();
     const size_t xy_b = (size_t)p.n_tok * (size_t)p.hidden_size * sizeof(float);
     if (p.x_va && xy_b) {
@@ -1810,6 +2149,7 @@ int q4_img_dsp_moe_chunk(remote_handle64 h, const uint8 *params, int paramsLen,
     if (p.exp_meta_va && p.n_experts) {
         q4_dcache_invalidate((const void *)(uintptr_t)p.exp_meta_va,
                              (size_t)p.n_experts * sizeof(q4_img_moe_exp_desc_t));
+        img_dcache_inv_sync();
     }
     if (p.tok_idx_va && p.total_pairs) {
         q4_dcache_invalidate((const void *)(uintptr_t)p.tok_idx_va,
@@ -1836,14 +2176,297 @@ int q4_img_dsp_moe_chunk(remote_handle64 h, const uint8 *params, int paramsLen,
         }
     }
 
+    img_dcache_inv_sync();
+
     int rc = q4_img_moe_chunk_run(s, &p);
-    if (rc != Q4_OK) (void)q4_img_session_hmx_wait(s);
     if (rc == Q4_OK && p.y_va && xy_b) {
         q4_dcache_clean((const void *)(uintptr_t)p.y_va, xy_b);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
-    if (hvx_locked) (void)qurt_hvx_unlock();
+    img_rpc_leave(s, hvx_locked, rc);
     *status  = (int32)rc;
     *pcycles = c1 - c0;
     return AEE_SUCCESS;
 }
+
+
+int q4_img_dsp_yield_vtcm(remote_handle64 h, uint32 flags, int32 *status,
+                          uint32 *vtcm_released_bytes) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !status || !vtcm_released_bytes) return AEE_EBADPARM;
+    uint32_t rel = 0u;
+    int rc = q4_img_session_yield_vtcm(s, (uint32_t)flags, &rel);
+    *status              = (int32)rc;
+    *vtcm_released_bytes = (uint32)rel;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_resume_vtcm(remote_handle64 h, uint32 flags, int32 *status,
+                           uint32 *vtcm_locked_bytes, int32 *hmx_lock_rc) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !status || !vtcm_locked_bytes || !hmx_lock_rc) return AEE_EBADPARM;
+    uint32_t locked = 0u;
+    int32_t  hrc    = Q4_ERR_HMX_LOCK;
+    int rc = q4_img_session_resume_vtcm(s, (uint32_t)flags, &locked, &hrc);
+    *status            = (int32)rc;
+    *vtcm_locked_bytes = (uint32)locked;
+    *hmx_lock_rc       = (int32)hrc;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_set_preempt_ctrl(remote_handle64 h, uint64 ctrl_va, uint32 ctrl_flags,
+                                int32 *status, uint32 *prev_flags) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !status || !prev_flags) return AEE_EBADPARM;
+    if ((ctrl_flags & Q4_IMG_PREEMPT_KEEP_CTRL_VA) == 0u) {
+        if (ctrl_va != 0ULL && ((ctrl_va >> 32) != 0ULL || (ctrl_va & 3ULL) != 0ULL)) {
+            *prev_flags = (uint32)atomic_load_explicit(&s->preempt_flags, memory_order_acquire);
+            *status     = (int32)Q4_ERR_INVALID_ARG;
+            return AEE_SUCCESS;
+        }
+        atomic_store_explicit(&s->preempt_ctrl_va32, (uint32_t)ctrl_va, memory_order_release);
+    }
+    const uint32_t new_f = (uint32_t)(ctrl_flags & ~Q4_IMG_PREEMPT_KEEP_CTRL_VA);
+    uint32_t old_f = atomic_exchange_explicit(&s->preempt_flags, new_f, memory_order_acq_rel);
+    *prev_flags = (uint32)old_f;
+    *status     = (int32)Q4_OK;
+    return AEE_SUCCESS;
+}
+
+static void img_dcache_inv_ocr_w(const q4_img_weight_ref_t *w, uint64_t override_sc_va) {
+    if (!w) return;
+    if (override_sc_va != 0ULL && w->n_rows > 0u) {
+        if (w->bias_va64 != 0ULL) {
+            q4_dcache_invalidate((const void *)(uintptr_t)w->bias_va64,
+                                 (size_t)w->n_rows * sizeof(float));
+        }
+        if ((override_sc_va >> 32) == 0ULL) {
+            q4_dcache_invalidate((const void *)(uintptr_t)override_sc_va,
+                                 (size_t)w->n_rows * sizeof(float));
+        }
+    } else {
+        img_dcache_inv_weight_meta(w);
+    }
+}
+
+int q4_img_dsp_ocr_reader_run(remote_handle64 h, const uint8 *params, int paramsLen,
+                              int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_ocr_reader_params_t) ||
+        !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
+
+    q4_img_ocr_reader_params_t p;
+    memcpy(&p, params, sizeof(p));
+    uint64_t c0 = HAP_perf_get_pcycles();
+
+    static const uint32_t def_sc[8] = { 32u, 64u, 96u, 96u, 96u, 128u, 128u, 128u };
+    uint32_t sc[8];
+    for (uint32_t i = 0u; i < 8u; i++) sc[i] = p.stem_c[i] ? p.stem_c[i] : def_sc[i];
+
+    const uint32_t T         = p.w_pad >> 2;
+    const uint32_t BT        = p.batch_lines * T;
+    const uint32_t D         = p.d_model;
+    const size_t   d_bytes   = (size_t)D * sizeof(float);
+    const int      skip_stem = (p.flags & Q4_IMG_OCR_FLAG_SKIP_STEM) ? 1 : 0;
+    const int      skip_head = (p.flags & Q4_IMG_OCR_FLAG_SKIP_HEAD) ? 1 : 0;
+    const size_t   ink_bytes = (p.ink_va && p.batch_lines && p.line_height && p.w_pad)
+                             ? (skip_stem
+                                ? ((size_t)BT * (size_t)(sc[7] * (p.line_height >> 3)) * sizeof(float))
+                                : ((size_t)p.batch_lines * p.line_height * p.w_pad * sizeof(float)))
+                             : 0u;
+    const size_t   vl_bytes  = (p.valid_lens_va && p.batch_lines)
+                             ? ((size_t)p.batch_lines * sizeof(uint32_t))
+                             : 0u;
+    const uint32_t out_cols  = skip_head ? D : p.n_classes;
+    const size_t   out_bytes = (p.logits_va && BT && out_cols)
+                             ? ((size_t)BT * (size_t)out_cols * sizeof(float))
+                             : 0u;
+    const size_t   min_scr   = q4_img_ocr_reader_scratch_bytes(
+                                   p.batch_lines, p.line_height, p.w_pad, D, p.ffn_dim, p.stem_c);
+
+    if (ink_bytes) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.ink_va, ink_bytes);
+    }
+    if (vl_bytes) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.valid_lens_va, vl_bytes);
+    }
+    if (!skip_stem) {
+        if (p.stem_w_va[0]) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.stem_w_va[0],
+                                 (size_t)sc[0] * 9u * sizeof(float));
+        }
+        if (p.stem_b_va[0]) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.stem_b_va[0],
+                                 (size_t)sc[0] * sizeof(float));
+        }
+        for (uint32_t i = 1u; i < 8u; i++) {
+            if (p.stem_w_va[i]) {
+                q4_dcache_invalidate((const void *)(uintptr_t)p.stem_w_va[i],
+                                     (size_t)sc[i] * (size_t)sc[i - 1u] * 9u);
+            }
+            if (p.stem_sc_va[i]) {
+                q4_dcache_invalidate((const void *)(uintptr_t)p.stem_sc_va[i],
+                                     (size_t)sc[i] * sizeof(float));
+            }
+            if (p.stem_b_va[i]) {
+                q4_dcache_invalidate((const void *)(uintptr_t)p.stem_b_va[i],
+                                     (size_t)sc[i] * sizeof(float));
+            }
+        }
+    }
+    img_dcache_inv_ocr_w(&p.w_proj, p.proj_sc_va);
+    if (p.pos_w_va && d_bytes) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.pos_w_va, 9u * d_bytes);
+    }
+    if (p.pos_b_va && d_bytes) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.pos_b_va, d_bytes);
+    }
+    if (p.layers_va && p.n_layers > 0u && p.n_layers <= Q4_IMG_OCR_MAX_LAYERS) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.layers_va,
+                             (size_t)p.n_layers * sizeof(q4_img_ocr_enc_layer_t));
+        img_dcache_inv_sync();
+        const q4_img_ocr_enc_layer_t *ls =
+            (const q4_img_ocr_enc_layer_t *)(uintptr_t)p.layers_va;
+        for (uint32_t l = 0u; l < p.n_layers; l++) {
+            if (ls[l].norm1_w_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)ls[l].norm1_w_va, d_bytes);
+            if (ls[l].norm1_b_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)ls[l].norm1_b_va, d_bytes);
+            if (ls[l].norm2_w_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)ls[l].norm2_w_va, d_bytes);
+            if (ls[l].norm2_b_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)ls[l].norm2_b_va, d_bytes);
+            img_dcache_inv_ocr_w(&ls[l].w_in_proj,  ls[l].in_proj_sc_va);
+            img_dcache_inv_ocr_w(&ls[l].w_out_proj, ls[l].out_proj_sc_va);
+            img_dcache_inv_ocr_w(&ls[l].w_lin1,     ls[l].lin1_sc_va);
+            img_dcache_inv_ocr_w(&ls[l].w_lin2,     ls[l].lin2_sc_va);
+        }
+    }
+    if (p.norm_w_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)p.norm_w_va, d_bytes);
+    if (p.norm_b_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)p.norm_b_va, d_bytes);
+    if (!skip_head) img_dcache_inv_ocr_w(&p.w_head, p.head_sc_va);
+    img_dcache_inv_sync();
+
+    int rc = q4_img_ocr_reader_run(s, &p);
+
+    /* Multi-bucket / multi-page io_arena cache teardown (NG-ISA-10):
+     * Host reuses one contiguous DMA-BUF across variable-shape OCR buckets with shifted
+     * vl_off/log_off/scr_off. Because Hexagon QuRT dcinva flushes dirty lines back to DDR
+     * before invalidating, ANY dirty scratch_va line left resident in Hexagon L1D/L2 after
+     * Bucket 1 overwrites ARM64's fresh Bucket 0 ink_va/valid_lens_va on the next call.
+     * Unconditionally flush+invalidate logits, scratch, ink, and valid_lens before exit
+     * (covering both Q4_OK and preemption/runtime errors) so 0 io_arena lines linger in L2. */
+    if (rc != Q4_ERR_INVALID_ARG && min_scr > 0u && (size_t)p.scratch_bytes >= min_scr) {
+        if (out_bytes) {
+            q4_dcache_flush_inv((const void *)(uintptr_t)p.logits_va, out_bytes);
+        }
+        if (p.scratch_va && (p.scratch_va >> 32) == 0ULL) {
+            const size_t min_scr_128 = (min_scr + 127u) & ~(size_t)127u;
+            const size_t scr_clean   = (min_scr_128 < (size_t)p.scratch_bytes)
+                                     ? min_scr_128 : (size_t)p.scratch_bytes;
+            if (scr_clean > 0u) {
+                q4_dcache_flush_inv((const void *)(uintptr_t)p.scratch_va, scr_clean);
+            }
+        }
+        if (ink_bytes) {
+            q4_dcache_flush_inv((const void *)(uintptr_t)p.ink_va, ink_bytes);
+        }
+        if (vl_bytes) {
+            q4_dcache_flush_inv((const void *)(uintptr_t)p.valid_lens_va, vl_bytes);
+        }
+    }
+
+    uint64_t c1 = HAP_perf_get_pcycles();
+    img_rpc_leave(s, hvx_locked, rc);
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_img_dsp_video_dit_block_run(remote_handle64 h, const uint8 *params, int paramsLen,
+                                   int32 *status, uint64 *pcycles) {
+    q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
+    if (!s || !params || paramsLen < (int)sizeof(q4_img_video_dit_params_t) ||
+        !status || !pcycles) {
+        return AEE_EBADPARM;
+    }
+    int hvx_locked = 0;
+    int enter_rc = img_rpc_enter(s, &hvx_locked);
+    if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        *status  = (int32)enter_rc;
+        *pcycles = 0ULL;
+        return AEE_SUCCESS;
+    }
+
+    q4_img_video_dit_params_t p;
+    memcpy(&p, params, sizeof(p));
+    uint64_t c0 = HAP_perf_get_pcycles();
+
+    const uint32_t D       = p.hidden_size;
+    const uint32_t ctx_dim = p.ctx_dim ? p.ctx_dim : D;
+    const size_t   d_bytes = (size_t)D * sizeof(float);
+    const size_t   qn_b    = ((p.flags & Q4_IMG_VID_FLAG_FULL_D_QKNORM) ? (size_t)D : (size_t)p.head_dim)
+                           * sizeof(float);
+    if (p.x_va && p.n_vid && d_bytes) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.x_va, (size_t)p.n_vid * d_bytes);
+    }
+    if (p.ctx_va && p.n_ctx && ctx_dim) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.ctx_va,
+                             (size_t)p.n_ctx * ctx_dim * sizeof(float));
+    }
+    if (p.ctx_mask_va && p.n_ctx) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.ctx_mask_va, (size_t)p.n_ctx);
+    }
+    if (p.mod_va && d_bytes) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.mod_va, 6u * d_bytes);
+    }
+    if (p.cos_va && p.n_vid && p.head_dim) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                             (size_t)p.n_vid * (p.head_dim >> 1) * sizeof(float));
+    }
+    if (p.sin_va && p.n_vid && p.head_dim) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                             (size_t)p.n_vid * (p.head_dim >> 1) * sizeof(float));
+    }
+    if (p.sa_q_norm_va && qn_b) q4_dcache_invalidate((const void *)(uintptr_t)p.sa_q_norm_va, qn_b);
+    if (p.sa_k_norm_va && qn_b) q4_dcache_invalidate((const void *)(uintptr_t)p.sa_k_norm_va, qn_b);
+    if (p.ca_q_norm_va && qn_b) q4_dcache_invalidate((const void *)(uintptr_t)p.ca_q_norm_va, qn_b);
+    if (p.ca_k_norm_va && qn_b) q4_dcache_invalidate((const void *)(uintptr_t)p.ca_k_norm_va, qn_b);
+    if (p.ca_norm_w_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)p.ca_norm_w_va, d_bytes);
+    if (p.ca_norm_b_va && d_bytes) q4_dcache_invalidate((const void *)(uintptr_t)p.ca_norm_b_va, d_bytes);
+    img_dcache_inv_weight_meta(&p.w_sa_q);
+    img_dcache_inv_weight_meta(&p.w_sa_k);
+    img_dcache_inv_weight_meta(&p.w_sa_v);
+    img_dcache_inv_weight_meta(&p.w_sa_o);
+    if (p.n_ctx && !(p.flags & Q4_IMG_VID_FLAG_SKIP_CROSS_ATTN)) {
+        img_dcache_inv_weight_meta(&p.w_ca_q);
+        img_dcache_inv_weight_meta(&p.w_ca_k);
+        img_dcache_inv_weight_meta(&p.w_ca_v);
+        img_dcache_inv_weight_meta(&p.w_ca_o);
+    }
+    img_dcache_inv_weight_meta(&p.w_ff_in);
+    img_dcache_inv_weight_meta(&p.w_ff_out);
+    img_dcache_inv_sync();
+
+    int rc = q4_img_video_dit_block_run(s, &p);
+    if (rc == Q4_OK) {
+        if (p.x_va && p.n_vid && d_bytes) {
+            q4_dcache_clean((const void *)(uintptr_t)p.x_va, (size_t)p.n_vid * d_bytes);
+        }
+        if (p.xattn_stats_va) {
+            q4_dcache_clean((const void *)(uintptr_t)p.xattn_stats_va, 2u * sizeof(uint32_t));
+        }
+    }
+
+    uint64_t c1 = HAP_perf_get_pcycles();
+    img_rpc_leave(s, hvx_locked, rc);
+    *status  = (int32)rc;
+    *pcycles = c1 - c0;
+    return AEE_SUCCESS;
+}
+

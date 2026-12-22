@@ -1,0 +1,2312 @@
+{
+  "schema": "harmony_v21_draft_vocab_pruning_ceiling_v1",
+  "mode": "real_qwen4_data",
+  "vocab_summary": {
+    "vocab_size": 248320,
+    "base_bpe_size": 248044,
+    "ctrl_count": 276,
+    "byte_count": 256,
+    "arabic_count": 8826,
+    "ascii_count": 128730,
+    "latin_nonascii_count": 44533,
+    "cjk_count": 65681,
+    "arabic_below_id_cutoff": {
+      "16384": {
+        "count": 14,
+        "pct": 0.16
+      },
+      "32768": {
+        "count": 31,
+        "pct": 0.35
+      },
+      "49152": {
+        "count": 50,
+        "pct": 0.57
+      },
+      "65536": {
+        "count": 69,
+        "pct": 0.78
+      },
+      "131072": {
+        "count": 108,
+        "pct": 1.22
+      }
+    }
+  },
+  "corpus_stats": {
+    "english": {
+      "train_docs": 102,
+      "train_tokens": 522819,
+      "eval_docs": 54,
+      "eval_tokens": 210590,
+      "eval_unique_tokens": 19326
+    },
+    "code": {
+      "train_docs": 34,
+      "train_tokens": 378982,
+      "eval_docs": 17,
+      "eval_tokens": 75065,
+      "eval_unique_tokens": 11540
+    },
+    "math": {
+      "train_docs": 21,
+      "train_tokens": 234870,
+      "eval_docs": 12,
+      "eval_tokens": 108532,
+      "eval_unique_tokens": 9040
+    },
+    "arabic": {
+      "train_docs": 46,
+      "train_tokens": 271362,
+      "eval_docs": 26,
+      "eval_tokens": 66794,
+      "eval_unique_tokens": 6559
+    }
+  },
+  "golden_counts": {
+    "dflash2_logit_rows": 21,
+    "trunk_logit_rows": 4,
+    "arabic_teacher_top1_rows": 160
+  },
+  "sweep_results": {
+    "16384": {
+      "best_static_policy": "bilingual_stratified_freq",
+      "policies": {
+        "naive_bpe_prefix": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 174072,
+              "coverage_pct": 82.659
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 61645,
+              "coverage_pct": 82.122
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 89499,
+              "coverage_pct": 82.463
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 11740,
+              "coverage_pct": 17.576
+            }
+          },
+          "min_domain_coverage_pct": 17.576,
+          "mean_domain_coverage_pct": 66.205,
+          "arabic_teacher_top1_recall_pct": 13.125,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 89.881,
+            "top16_recall_pct": 90.179,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 87.5,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "en_freq_only": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 184975,
+              "coverage_pct": 87.837
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 62144,
+              "coverage_pct": 82.787
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 86303,
+              "coverage_pct": 79.518
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 8545,
+              "coverage_pct": 12.793
+            }
+          },
+          "min_domain_coverage_pct": 12.793,
+          "mean_domain_coverage_pct": 65.734,
+          "arabic_teacher_top1_recall_pct": 5.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 92.262,
+            "top16_recall_pct": 93.75,
+            "mean_top1_logit_regret": 0.151289
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 85.938,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_stratified_freq": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 178629,
+              "coverage_pct": 84.823
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 62287,
+              "coverage_pct": 82.977
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 97168,
+              "coverage_pct": 89.529
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 58247,
+              "coverage_pct": 87.204
+            }
+          },
+          "min_domain_coverage_pct": 82.977,
+          "mean_domain_coverage_pct": 86.133,
+          "arabic_teacher_top1_recall_pct": 93.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 89.881,
+            "top16_recall_pct": 91.369,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 89.062,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_pin_all_arabic": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 161062,
+              "coverage_pct": 76.481
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 56568,
+              "coverage_pct": 75.359
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 92285,
+              "coverage_pct": 85.03
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66310,
+              "coverage_pct": 99.275
+            }
+          },
+          "min_domain_coverage_pct": 75.359,
+          "mean_domain_coverage_pct": 84.036,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 89.881,
+            "top16_recall_pct": 90.774,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 87.5,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "oracle_static_upper_bound": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 192785,
+              "coverage_pct": 91.545
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 71698,
+              "coverage_pct": 95.515
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 104110,
+              "coverage_pct": 95.926
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 65257,
+              "coverage_pct": 97.699
+            }
+          },
+          "min_domain_coverage_pct": 91.545,
+          "mean_domain_coverage_pct": 95.171,
+          "arabic_teacher_top1_recall_pct": 97.5,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 91.071,
+            "top16_recall_pct": 91.071,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 85.938,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_plus_vprompt_online": {
+          "m_static": 15008,
+          "p3_cap": 1376,
+          "domains": {
+            "english": {
+              "continuation_tokens": 105311,
+              "hits": 93746,
+              "coverage_pct": 89.018,
+              "p3_cap": 1376,
+              "mean_prompt_oov_slots": 219.5
+            },
+            "code": {
+              "continuation_tokens": 37538,
+              "hits": 33898,
+              "coverage_pct": 90.303,
+              "p3_cap": 1376,
+              "mean_prompt_oov_slots": 216.3
+            },
+            "math": {
+              "continuation_tokens": 54269,
+              "hits": 52335,
+              "coverage_pct": 96.436,
+              "p3_cap": 1376,
+              "mean_prompt_oov_slots": 284.1
+            },
+            "arabic": {
+              "continuation_tokens": 33406,
+              "hits": 30444,
+              "coverage_pct": 91.133,
+              "p3_cap": 1376,
+              "mean_prompt_oov_slots": 139.8
+            }
+          },
+          "min_domain_coverage_pct": 89.018,
+          "mean_domain_coverage_pct": 91.722,
+          "golden_dflash2_static_base": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 89.881,
+            "top16_recall_pct": 91.369,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "passes_98pct_all4_gate": false
+        }
+      },
+      "hardware_accounting": {
+        "v_draft": 16384,
+        "vocab_fraction_pct": 6.6,
+        "head_size_mib": {
+          "W6_G64": 25.0,
+          "W4_G64": 17.0,
+          "SPLIT_W6_hi2": 9.0,
+          "W2_LMHEAD_C2A": 8.031,
+          "W1_SIGN": 4.031,
+          "DF2_codebook_single_Q8_G64": 4.125,
+          "DF2_codebook_pair_Q8_G64": 8.25
+        },
+        "vtcm_residency": {
+          "fits_target_7p6mib_W2": false,
+          "fits_target_7p6mib_W1": true,
+          "fits_v81_8mib_W2": false,
+          "fits_v85_12mib_W2": true,
+          "fits_v81_decode_4mib_W1": false
+        },
+        "dram_savings_vs_full_248k": {
+          "W6_G64_saved_mib": 353.906,
+          "W6_G64_saved_ms_eff": 5.727,
+          "SPLIT_W6_hi2_saved_mib": 127.406,
+          "SPLIT_W6_hi2_saved_ms_dma40": 2.139,
+          "SPLIT_W6_hi2_saved_ms_eff": 2.062,
+          "SPLIT_W6_hi2_saved_ms_udma32": 1.773,
+          "SPLIT_W6_hi2_saved_mcycles_hvx": 4.355,
+          "W2_LMHEAD_saved_mib": 113.692,
+          "W2_LMHEAD_saved_ms_eff": 1.84,
+          "W2_LMHEAD_saved_mcycles_hvx": 3.886,
+          "DF2_codebook_pair_saved_mib": 116.789
+        },
+        "amdahl_k8_speculative": {
+          "mean_4dom": {
+            "recall_pct": 91.722,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.055,
+            "al_delta_pct": -20.84,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.55,
+            "net_tps_delta_vs_hi2_pct": -17.17,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.32,
+            "net_tps_delta_vs_c2a_w2_pct": -17.55
+          },
+          "worst_dom": {
+            "recall_pct": 89.018,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 3.775,
+            "al_delta_pct": -26.3,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.55,
+            "net_tps_delta_vs_hi2_pct": -22.89,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.32,
+            "net_tps_delta_vs_c2a_w2_pct": -23.24
+          }
+        }
+      }
+    },
+    "32768": {
+      "best_static_policy": "bilingual_stratified_freq",
+      "policies": {
+        "naive_bpe_prefix": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 190991,
+              "coverage_pct": 90.693
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 66736,
+              "coverage_pct": 88.904
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 96002,
+              "coverage_pct": 88.455
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 14346,
+              "coverage_pct": 21.478
+            }
+          },
+          "min_domain_coverage_pct": 21.478,
+          "mean_domain_coverage_pct": 72.382,
+          "arabic_teacher_top1_recall_pct": 23.125,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 89.881,
+            "top16_recall_pct": 91.369,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.875,
+            "top16_recall_pct": 92.188,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "en_freq_only": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 196946,
+              "coverage_pct": 93.521
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 67012,
+              "coverage_pct": 89.272
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 94922,
+              "coverage_pct": 87.46
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 8671,
+              "coverage_pct": 12.982
+            }
+          },
+          "min_domain_coverage_pct": 12.982,
+          "mean_domain_coverage_pct": 70.809,
+          "arabic_teacher_top1_recall_pct": 5.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 97.619,
+            "top16_recall_pct": 97.321,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 93.75,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_stratified_freq": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 192761,
+              "coverage_pct": 91.534
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 67615,
+              "coverage_pct": 90.075
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 101535,
+              "coverage_pct": 93.553
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 63581,
+              "coverage_pct": 95.19
+            }
+          },
+          "min_domain_coverage_pct": 90.075,
+          "mean_domain_coverage_pct": 92.588,
+          "arabic_teacher_top1_recall_pct": 96.25,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 97.619,
+            "top16_recall_pct": 97.321,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 92.188,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_pin_all_arabic": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 189666,
+              "coverage_pct": 90.064
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 66533,
+              "coverage_pct": 88.634
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 100769,
+              "coverage_pct": 92.847
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66544,
+              "coverage_pct": 99.626
+            }
+          },
+          "min_domain_coverage_pct": 88.634,
+          "mean_domain_coverage_pct": 92.793,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 89.881,
+            "top16_recall_pct": 91.369,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 93.75,
+            "top16_recall_pct": 89.062,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "oracle_static_upper_bound": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 208418,
+              "coverage_pct": 98.969
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 75065,
+              "coverage_pct": 100.0
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 108532,
+              "coverage_pct": 100.0
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66794,
+              "coverage_pct": 100.0
+            }
+          },
+          "min_domain_coverage_pct": 98.969,
+          "mean_domain_coverage_pct": 99.742,
+          "arabic_teacher_top1_recall_pct": 98.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.429,
+            "top16_recall_pct": 95.238,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.875,
+            "top16_recall_pct": 92.188,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "bilingual_plus_vprompt_online": {
+          "m_static": 29984,
+          "p3_cap": 2784,
+          "domains": {
+            "english": {
+              "continuation_tokens": 105311,
+              "hits": 98202,
+              "coverage_pct": 93.25,
+              "p3_cap": 2784,
+              "mean_prompt_oov_slots": 127.8
+            },
+            "code": {
+              "continuation_tokens": 37538,
+              "hits": 35139,
+              "coverage_pct": 93.609,
+              "p3_cap": 2784,
+              "mean_prompt_oov_slots": 132.6
+            },
+            "math": {
+              "continuation_tokens": 54269,
+              "hits": 53108,
+              "coverage_pct": 97.861,
+              "p3_cap": 2784,
+              "mean_prompt_oov_slots": 199.9
+            },
+            "arabic": {
+              "continuation_tokens": 33406,
+              "hits": 32448,
+              "coverage_pct": 97.132,
+              "p3_cap": 2784,
+              "mean_prompt_oov_slots": 46.0
+            }
+          },
+          "min_domain_coverage_pct": 93.25,
+          "mean_domain_coverage_pct": 95.463,
+          "golden_dflash2_static_base": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 89.881,
+            "top16_recall_pct": 91.369,
+            "mean_top1_logit_regret": 0.163589
+          },
+          "passes_98pct_all4_gate": false
+        }
+      },
+      "hardware_accounting": {
+        "v_draft": 32768,
+        "vocab_fraction_pct": 13.2,
+        "head_size_mib": {
+          "W6_G64": 50.0,
+          "W4_G64": 34.0,
+          "SPLIT_W6_hi2": 18.0,
+          "W2_LMHEAD_C2A": 16.062,
+          "W1_SIGN": 8.062,
+          "DF2_codebook_single_Q8_G64": 8.25,
+          "DF2_codebook_pair_Q8_G64": 16.5
+        },
+        "vtcm_residency": {
+          "fits_target_7p6mib_W2": false,
+          "fits_target_7p6mib_W1": false,
+          "fits_v81_8mib_W2": false,
+          "fits_v85_12mib_W2": false,
+          "fits_v81_decode_4mib_W1": false
+        },
+        "dram_savings_vs_full_248k": {
+          "W6_G64_saved_mib": 328.906,
+          "W6_G64_saved_ms_eff": 5.322,
+          "SPLIT_W6_hi2_saved_mib": 118.406,
+          "SPLIT_W6_hi2_saved_ms_dma40": 1.988,
+          "SPLIT_W6_hi2_saved_ms_eff": 1.916,
+          "SPLIT_W6_hi2_saved_ms_udma32": 1.648,
+          "SPLIT_W6_hi2_saved_mcycles_hvx": 4.047,
+          "W2_LMHEAD_saved_mib": 105.661,
+          "W2_LMHEAD_saved_ms_eff": 1.71,
+          "W2_LMHEAD_saved_mcycles_hvx": 3.612,
+          "DF2_codebook_pair_saved_mib": 108.539
+        },
+        "amdahl_k8_speculative": {
+          "mean_4dom": {
+            "recall_pct": 95.463,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.494,
+            "al_delta_pct": -12.26,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.69,
+            "net_tps_delta_vs_hi2_pct": -8.5,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.45,
+            "net_tps_delta_vs_c2a_w2_pct": -8.89
+          },
+          "worst_dom": {
+            "recall_pct": 93.25,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.227,
+            "al_delta_pct": -17.49,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.69,
+            "net_tps_delta_vs_hi2_pct": -13.95,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.45,
+            "net_tps_delta_vs_c2a_w2_pct": -14.31
+          }
+        }
+      }
+    },
+    "49152": {
+      "best_static_policy": "bilingual_stratified_freq",
+      "policies": {
+        "naive_bpe_prefix": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 197975,
+              "coverage_pct": 94.01
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 69192,
+              "coverage_pct": 92.176
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 100519,
+              "coverage_pct": 92.617
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 16585,
+              "coverage_pct": 24.83
+            }
+          },
+          "min_domain_coverage_pct": 24.83,
+          "mean_domain_coverage_pct": 75.908,
+          "arabic_teacher_top1_recall_pct": 29.375,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 85.714,
+            "top8_recall_pct": 94.643,
+            "top16_recall_pct": 96.131,
+            "mean_top1_logit_regret": 0.151289
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 95.312,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "en_freq_only": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 202477,
+              "coverage_pct": 96.147
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 69461,
+              "coverage_pct": 92.534
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 99217,
+              "coverage_pct": 91.417
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 8724,
+              "coverage_pct": 13.061
+            }
+          },
+          "min_domain_coverage_pct": 13.061,
+          "mean_domain_coverage_pct": 73.29,
+          "arabic_teacher_top1_recall_pct": 5.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 97.619,
+            "top16_recall_pct": 97.321,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.875,
+            "top16_recall_pct": 96.875,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_stratified_freq": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 199907,
+              "coverage_pct": 94.927
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 70266,
+              "coverage_pct": 93.607
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 103556,
+              "coverage_pct": 95.415
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 65299,
+              "coverage_pct": 97.762
+            }
+          },
+          "min_domain_coverage_pct": 93.607,
+          "mean_domain_coverage_pct": 95.428,
+          "arabic_teacher_top1_recall_pct": 98.125,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 98.81,
+            "top16_recall_pct": 98.214,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.875,
+            "top16_recall_pct": 96.875,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_pin_all_arabic": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 198711,
+              "coverage_pct": 94.359
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 69941,
+              "coverage_pct": 93.174
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 103334,
+              "coverage_pct": 95.211
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66644,
+              "coverage_pct": 99.775
+            }
+          },
+          "min_domain_coverage_pct": 93.174,
+          "mean_domain_coverage_pct": 95.63,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 98.81,
+            "top16_recall_pct": 98.214,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.875,
+            "top16_recall_pct": 95.312,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "oracle_static_upper_bound": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210590,
+              "coverage_pct": 100.0
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 75065,
+              "coverage_pct": 100.0
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 108532,
+              "coverage_pct": 100.0
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66794,
+              "coverage_pct": 100.0
+            }
+          },
+          "min_domain_coverage_pct": 100.0,
+          "mean_domain_coverage_pct": 100.0,
+          "arabic_teacher_top1_recall_pct": 98.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.429,
+            "top16_recall_pct": 95.238,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 96.875,
+            "top16_recall_pct": 93.75,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "bilingual_plus_vprompt_online": {
+          "m_static": 44992,
+          "p3_cap": 4160,
+          "domains": {
+            "english": {
+              "continuation_tokens": 105311,
+              "hits": 100835,
+              "coverage_pct": 95.75,
+              "p3_cap": 4160,
+              "mean_prompt_oov_slots": 79.3
+            },
+            "code": {
+              "continuation_tokens": 37538,
+              "hits": 35844,
+              "coverage_pct": 95.487,
+              "p3_cap": 4160,
+              "mean_prompt_oov_slots": 84.3
+            },
+            "math": {
+              "continuation_tokens": 54269,
+              "hits": 53563,
+              "coverage_pct": 98.699,
+              "p3_cap": 4160,
+              "mean_prompt_oov_slots": 154.1
+            },
+            "arabic": {
+              "continuation_tokens": 33406,
+              "hits": 32952,
+              "coverage_pct": 98.641,
+              "p3_cap": 4160,
+              "mean_prompt_oov_slots": 21.5
+            }
+          },
+          "min_domain_coverage_pct": 95.487,
+          "mean_domain_coverage_pct": 97.144,
+          "golden_dflash2_static_base": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 97.619,
+            "top16_recall_pct": 97.321,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        }
+      },
+      "hardware_accounting": {
+        "v_draft": 49152,
+        "vocab_fraction_pct": 19.79,
+        "head_size_mib": {
+          "W6_G64": 75.0,
+          "W4_G64": 51.0,
+          "SPLIT_W6_hi2": 27.0,
+          "W2_LMHEAD_C2A": 24.094,
+          "W1_SIGN": 12.094,
+          "DF2_codebook_single_Q8_G64": 12.375,
+          "DF2_codebook_pair_Q8_G64": 24.75
+        },
+        "vtcm_residency": {
+          "fits_target_7p6mib_W2": false,
+          "fits_target_7p6mib_W1": false,
+          "fits_v81_8mib_W2": false,
+          "fits_v85_12mib_W2": false,
+          "fits_v81_decode_4mib_W1": false
+        },
+        "dram_savings_vs_full_248k": {
+          "W6_G64_saved_mib": 303.906,
+          "W6_G64_saved_ms_eff": 4.918,
+          "SPLIT_W6_hi2_saved_mib": 109.406,
+          "SPLIT_W6_hi2_saved_ms_dma40": 1.837,
+          "SPLIT_W6_hi2_saved_ms_eff": 1.77,
+          "SPLIT_W6_hi2_saved_ms_udma32": 1.522,
+          "SPLIT_W6_hi2_saved_mcycles_hvx": 3.738,
+          "W2_LMHEAD_saved_mib": 97.63,
+          "W2_LMHEAD_saved_ms_eff": 1.58,
+          "W2_LMHEAD_saved_mcycles_hvx": 3.337,
+          "DF2_codebook_pair_saved_mib": 100.289
+        },
+        "amdahl_k8_speculative": {
+          "mean_4dom": {
+            "recall_pct": 97.144,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.714,
+            "al_delta_pct": -7.97,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.84,
+            "net_tps_delta_vs_hi2_pct": -4.34,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.58,
+            "net_tps_delta_vs_c2a_w2_pct": -4.71
+          },
+          "worst_dom": {
+            "recall_pct": 95.487,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.497,
+            "al_delta_pct": -12.2,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.84,
+            "net_tps_delta_vs_hi2_pct": -8.74,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.58,
+            "net_tps_delta_vs_c2a_w2_pct": -9.09
+          }
+        }
+      }
+    },
+    "65536": {
+      "best_static_policy": "bilingual_stratified_freq",
+      "policies": {
+        "naive_bpe_prefix": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 202343,
+              "coverage_pct": 96.084
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 70712,
+              "coverage_pct": 94.201
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 102973,
+              "coverage_pct": 94.878
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 18793,
+              "coverage_pct": 28.136
+            }
+          },
+          "min_domain_coverage_pct": 28.136,
+          "mean_domain_coverage_pct": 78.325,
+          "arabic_teacher_top1_recall_pct": 33.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 99.107,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 98.438,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "en_freq_only": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 205350,
+              "coverage_pct": 97.512
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 71065,
+              "coverage_pct": 94.671
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 102786,
+              "coverage_pct": 94.706
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 8828,
+              "coverage_pct": 13.217
+            }
+          },
+          "min_domain_coverage_pct": 13.217,
+          "mean_domain_coverage_pct": 75.026,
+          "arabic_teacher_top1_recall_pct": 5.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 98.438,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_stratified_freq": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 204256,
+              "coverage_pct": 96.992
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 72054,
+              "coverage_pct": 95.989
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 104693,
+              "coverage_pct": 96.463
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 65948,
+              "coverage_pct": 98.733
+            }
+          },
+          "min_domain_coverage_pct": 95.989,
+          "mean_domain_coverage_pct": 97.044,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 98.81,
+            "top16_recall_pct": 98.214,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_pin_all_arabic": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 203862,
+              "coverage_pct": 96.805
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 71869,
+              "coverage_pct": 95.742
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 104565,
+              "coverage_pct": 96.345
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66682,
+              "coverage_pct": 99.832
+            }
+          },
+          "min_domain_coverage_pct": 95.742,
+          "mean_domain_coverage_pct": 97.181,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 98.81,
+            "top16_recall_pct": 98.214,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "oracle_static_upper_bound": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210590,
+              "coverage_pct": 100.0
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 75065,
+              "coverage_pct": 100.0
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 108532,
+              "coverage_pct": 100.0
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66794,
+              "coverage_pct": 100.0
+            }
+          },
+          "min_domain_coverage_pct": 100.0,
+          "mean_domain_coverage_pct": 100.0,
+          "arabic_teacher_top1_recall_pct": 98.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 99.107,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 98.438,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "bilingual_plus_vprompt_online": {
+          "m_static": 60000,
+          "p3_cap": 5536,
+          "domains": {
+            "english": {
+              "continuation_tokens": 105311,
+              "hits": 102485,
+              "coverage_pct": 97.317,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 48.3
+            },
+            "code": {
+              "continuation_tokens": 37538,
+              "hits": 36352,
+              "coverage_pct": 96.841,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 55.4
+            },
+            "math": {
+              "continuation_tokens": 54269,
+              "hits": 53837,
+              "coverage_pct": 99.204,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 127.8
+            },
+            "arabic": {
+              "continuation_tokens": 33406,
+              "hits": 33163,
+              "coverage_pct": 99.273,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 12.1
+            }
+          },
+          "min_domain_coverage_pct": 96.841,
+          "mean_domain_coverage_pct": 98.159,
+          "golden_dflash2_static_base": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 98.81,
+            "top16_recall_pct": 98.214,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        }
+      },
+      "hardware_accounting": {
+        "v_draft": 65536,
+        "vocab_fraction_pct": 26.39,
+        "head_size_mib": {
+          "W6_G64": 100.0,
+          "W4_G64": 68.0,
+          "SPLIT_W6_hi2": 36.0,
+          "W2_LMHEAD_C2A": 32.125,
+          "W1_SIGN": 16.125,
+          "DF2_codebook_single_Q8_G64": 16.5,
+          "DF2_codebook_pair_Q8_G64": 33.0
+        },
+        "vtcm_residency": {
+          "fits_target_7p6mib_W2": false,
+          "fits_target_7p6mib_W1": false,
+          "fits_v81_8mib_W2": false,
+          "fits_v85_12mib_W2": false,
+          "fits_v81_decode_4mib_W1": false
+        },
+        "dram_savings_vs_full_248k": {
+          "W6_G64_saved_mib": 278.906,
+          "W6_G64_saved_ms_eff": 4.513,
+          "SPLIT_W6_hi2_saved_mib": 100.406,
+          "SPLIT_W6_hi2_saved_ms_dma40": 1.686,
+          "SPLIT_W6_hi2_saved_ms_eff": 1.625,
+          "SPLIT_W6_hi2_saved_ms_udma32": 1.397,
+          "SPLIT_W6_hi2_saved_mcycles_hvx": 3.432,
+          "W2_LMHEAD_saved_mib": 89.599,
+          "W2_LMHEAD_saved_ms_eff": 1.45,
+          "W2_LMHEAD_saved_mcycles_hvx": 3.062,
+          "DF2_codebook_pair_saved_mib": 92.039
+        },
+        "amdahl_k8_speculative": {
+          "mean_4dom": {
+            "recall_pct": 98.159,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.854,
+            "al_delta_pct": -5.24,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.98,
+            "net_tps_delta_vs_hi2_pct": -1.82,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.71,
+            "net_tps_delta_vs_c2a_w2_pct": -2.17
+          },
+          "worst_dom": {
+            "recall_pct": 96.841,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.673,
+            "al_delta_pct": -8.77,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 44.98,
+            "net_tps_delta_vs_hi2_pct": -5.47,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.71,
+            "net_tps_delta_vs_c2a_w2_pct": -5.81
+          }
+        }
+      }
+    },
+    "81920": {
+      "best_static_policy": "bilingual_stratified_freq",
+      "policies": {
+        "naive_bpe_prefix": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 205586,
+              "coverage_pct": 97.624
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 71878,
+              "coverage_pct": 95.754
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 104347,
+              "coverage_pct": 96.144
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 21924,
+              "coverage_pct": 32.823
+            }
+          },
+          "min_domain_coverage_pct": 32.823,
+          "mean_domain_coverage_pct": 80.586,
+          "arabic_teacher_top1_recall_pct": 37.5,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 99.107,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 98.438,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "en_freq_only": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 207593,
+              "coverage_pct": 98.577
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 72160,
+              "coverage_pct": 96.13
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 103972,
+              "coverage_pct": 95.798
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 9549,
+              "coverage_pct": 14.296
+            }
+          },
+          "min_domain_coverage_pct": 14.296,
+          "mean_domain_coverage_pct": 76.2,
+          "arabic_teacher_top1_recall_pct": 6.25,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 98.438,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_stratified_freq": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 206740,
+              "coverage_pct": 98.172
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 73058,
+              "coverage_pct": 97.326
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 105634,
+              "coverage_pct": 97.33
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66535,
+              "coverage_pct": 99.612
+            }
+          },
+          "min_domain_coverage_pct": 97.326,
+          "mean_domain_coverage_pct": 98.11,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_pin_all_arabic": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 206717,
+              "coverage_pct": 98.161
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 73045,
+              "coverage_pct": 97.309
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 105398,
+              "coverage_pct": 97.112
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66751,
+              "coverage_pct": 99.936
+            }
+          },
+          "min_domain_coverage_pct": 97.112,
+          "mean_domain_coverage_pct": 98.13,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "oracle_static_upper_bound": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210590,
+              "coverage_pct": 100.0
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 75065,
+              "coverage_pct": 100.0
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 108532,
+              "coverage_pct": 100.0
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66794,
+              "coverage_pct": 100.0
+            }
+          },
+          "min_domain_coverage_pct": 100.0,
+          "mean_domain_coverage_pct": 100.0,
+          "arabic_teacher_top1_recall_pct": 98.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 99.107,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 98.438,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "bilingual_plus_vprompt_online": {
+          "m_static": 76384,
+          "p3_cap": 5536,
+          "domains": {
+            "english": {
+              "continuation_tokens": 105311,
+              "hits": 103715,
+              "coverage_pct": 98.484,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 27.1
+            },
+            "code": {
+              "continuation_tokens": 37538,
+              "hits": 36719,
+              "coverage_pct": 97.818,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 33.5
+            },
+            "math": {
+              "continuation_tokens": 54269,
+              "hits": 54014,
+              "coverage_pct": 99.53,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 112.5
+            },
+            "arabic": {
+              "continuation_tokens": 33406,
+              "hits": 33179,
+              "coverage_pct": 99.32,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 11.6
+            }
+          },
+          "min_domain_coverage_pct": 97.818,
+          "mean_domain_coverage_pct": 98.788,
+          "golden_dflash2_static_base": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        }
+      },
+      "hardware_accounting": {
+        "v_draft": 81920,
+        "vocab_fraction_pct": 32.99,
+        "head_size_mib": {
+          "W6_G64": 125.0,
+          "W4_G64": 85.0,
+          "SPLIT_W6_hi2": 45.0,
+          "W2_LMHEAD_C2A": 40.156,
+          "W1_SIGN": 20.156,
+          "DF2_codebook_single_Q8_G64": 20.625,
+          "DF2_codebook_pair_Q8_G64": 41.25
+        },
+        "vtcm_residency": {
+          "fits_target_7p6mib_W2": false,
+          "fits_target_7p6mib_W1": false,
+          "fits_v81_8mib_W2": false,
+          "fits_v85_12mib_W2": false,
+          "fits_v81_decode_4mib_W1": false
+        },
+        "dram_savings_vs_full_248k": {
+          "W6_G64_saved_mib": 253.906,
+          "W6_G64_saved_ms_eff": 4.109,
+          "SPLIT_W6_hi2_saved_mib": 91.406,
+          "SPLIT_W6_hi2_saved_ms_dma40": 1.535,
+          "SPLIT_W6_hi2_saved_ms_eff": 1.479,
+          "SPLIT_W6_hi2_saved_ms_udma32": 1.272,
+          "SPLIT_W6_hi2_saved_mcycles_hvx": 3.124,
+          "W2_LMHEAD_saved_mib": 81.567,
+          "W2_LMHEAD_saved_ms_eff": 1.32,
+          "W2_LMHEAD_saved_mcycles_hvx": 2.788,
+          "DF2_codebook_pair_saved_mib": 83.789
+        },
+        "amdahl_k8_speculative": {
+          "mean_4dom": {
+            "recall_pct": 98.788,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.944,
+            "al_delta_pct": -3.49,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 45.13,
+            "net_tps_delta_vs_hi2_pct": -0.33,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.84,
+            "net_tps_delta_vs_c2a_w2_pct": -0.65
+          },
+          "worst_dom": {
+            "recall_pct": 97.818,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.806,
+            "al_delta_pct": -6.17,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 45.13,
+            "net_tps_delta_vs_hi2_pct": -3.1,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.84,
+            "net_tps_delta_vs_c2a_w2_pct": -3.41
+          }
+        }
+      }
+    },
+    "98304": {
+      "best_static_policy": "bilingual_stratified_freq",
+      "policies": {
+        "naive_bpe_prefix": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 207552,
+              "coverage_pct": 98.557
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 72695,
+              "coverage_pct": 96.843
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 106317,
+              "coverage_pct": 97.959
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 22835,
+              "coverage_pct": 34.187
+            }
+          },
+          "min_domain_coverage_pct": 34.187,
+          "mean_domain_coverage_pct": 81.886,
+          "arabic_teacher_top1_recall_pct": 39.375,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "en_freq_only": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 209280,
+              "coverage_pct": 99.378
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 72941,
+              "coverage_pct": 97.17
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 104818,
+              "coverage_pct": 96.578
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 9580,
+              "coverage_pct": 14.343
+            }
+          },
+          "min_domain_coverage_pct": 14.343,
+          "mean_domain_coverage_pct": 76.867,
+          "arabic_teacher_top1_recall_pct": 6.25,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_stratified_freq": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 208453,
+              "coverage_pct": 98.985
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 73912,
+              "coverage_pct": 98.464
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 106190,
+              "coverage_pct": 97.842
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66555,
+              "coverage_pct": 99.642
+            }
+          },
+          "min_domain_coverage_pct": 97.842,
+          "mean_domain_coverage_pct": 98.733,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_pin_all_arabic": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 208281,
+              "coverage_pct": 98.904
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 73838,
+              "coverage_pct": 98.365
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 106071,
+              "coverage_pct": 97.732
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66777,
+              "coverage_pct": 99.975
+            }
+          },
+          "min_domain_coverage_pct": 97.732,
+          "mean_domain_coverage_pct": 98.744,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "oracle_static_upper_bound": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210590,
+              "coverage_pct": 100.0
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 75065,
+              "coverage_pct": 100.0
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 108532,
+              "coverage_pct": 100.0
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66794,
+              "coverage_pct": 100.0
+            }
+          },
+          "min_domain_coverage_pct": 100.0,
+          "mean_domain_coverage_pct": 100.0,
+          "arabic_teacher_top1_recall_pct": 98.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 99.107,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "bilingual_plus_vprompt_online": {
+          "m_static": 92768,
+          "p3_cap": 5536,
+          "domains": {
+            "english": {
+              "continuation_tokens": 105311,
+              "hits": 104329,
+              "coverage_pct": 99.068,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 16.6
+            },
+            "code": {
+              "continuation_tokens": 37538,
+              "hits": 36942,
+              "coverage_pct": 98.412,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 20.1
+            },
+            "math": {
+              "continuation_tokens": 54269,
+              "hits": 54115,
+              "coverage_pct": 99.716,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 95.8
+            },
+            "arabic": {
+              "continuation_tokens": 33406,
+              "hits": 33333,
+              "coverage_pct": 99.781,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 3.8
+            }
+          },
+          "min_domain_coverage_pct": 98.412,
+          "mean_domain_coverage_pct": 99.244,
+          "golden_dflash2_static_base": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        }
+      },
+      "hardware_accounting": {
+        "v_draft": 98304,
+        "vocab_fraction_pct": 39.59,
+        "head_size_mib": {
+          "W6_G64": 150.0,
+          "W4_G64": 102.0,
+          "SPLIT_W6_hi2": 54.0,
+          "W2_LMHEAD_C2A": 48.188,
+          "W1_SIGN": 24.188,
+          "DF2_codebook_single_Q8_G64": 24.75,
+          "DF2_codebook_pair_Q8_G64": 49.5
+        },
+        "vtcm_residency": {
+          "fits_target_7p6mib_W2": false,
+          "fits_target_7p6mib_W1": false,
+          "fits_v81_8mib_W2": false,
+          "fits_v85_12mib_W2": false,
+          "fits_v81_decode_4mib_W1": false
+        },
+        "dram_savings_vs_full_248k": {
+          "W6_G64_saved_mib": 228.906,
+          "W6_G64_saved_ms_eff": 3.704,
+          "SPLIT_W6_hi2_saved_mib": 82.406,
+          "SPLIT_W6_hi2_saved_ms_dma40": 1.383,
+          "SPLIT_W6_hi2_saved_ms_eff": 1.333,
+          "SPLIT_W6_hi2_saved_ms_udma32": 1.147,
+          "SPLIT_W6_hi2_saved_mcycles_hvx": 2.815,
+          "W2_LMHEAD_saved_mib": 73.536,
+          "W2_LMHEAD_saved_ms_eff": 1.19,
+          "W2_LMHEAD_saved_mcycles_hvx": 2.513,
+          "DF2_codebook_pair_saved_mib": 75.539
+        },
+        "amdahl_k8_speculative": {
+          "mean_4dom": {
+            "recall_pct": 99.244,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 5.01,
+            "al_delta_pct": -2.2,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 45.28,
+            "net_tps_delta_vs_hi2_pct": 0.68,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.97,
+            "net_tps_delta_vs_c2a_w2_pct": 0.39
+          },
+          "worst_dom": {
+            "recall_pct": 98.412,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 4.89,
+            "al_delta_pct": -4.55,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 45.28,
+            "net_tps_delta_vs_hi2_pct": -1.74,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 44.97,
+            "net_tps_delta_vs_c2a_w2_pct": -2.02
+          }
+        }
+      }
+    },
+    "131072": {
+      "best_static_policy": "bilingual_stratified_freq",
+      "policies": {
+        "naive_bpe_prefix": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 207555,
+              "coverage_pct": 98.559
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 72723,
+              "coverage_pct": 96.88
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 107465,
+              "coverage_pct": 99.017
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 22835,
+              "coverage_pct": 34.187
+            }
+          },
+          "min_domain_coverage_pct": 34.187,
+          "mean_domain_coverage_pct": 82.161,
+          "arabic_teacher_top1_recall_pct": 39.375,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "en_freq_only": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210280,
+              "coverage_pct": 99.853
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 73620,
+              "coverage_pct": 98.075
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 105023,
+              "coverage_pct": 96.767
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 9588,
+              "coverage_pct": 14.355
+            }
+          },
+          "min_domain_coverage_pct": 14.355,
+          "mean_domain_coverage_pct": 77.263,
+          "arabic_teacher_top1_recall_pct": 6.25,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": false
+        },
+        "bilingual_stratified_freq": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210057,
+              "coverage_pct": 99.747
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 74706,
+              "coverage_pct": 99.522
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 106673,
+              "coverage_pct": 98.287
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66563,
+              "coverage_pct": 99.654
+            }
+          },
+          "min_domain_coverage_pct": 98.287,
+          "mean_domain_coverage_pct": 99.303,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "bilingual_pin_all_arabic": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210037,
+              "coverage_pct": 99.737
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 74689,
+              "coverage_pct": 99.499
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 106656,
+              "coverage_pct": 98.271
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66785,
+              "coverage_pct": 99.987
+            }
+          },
+          "min_domain_coverage_pct": 98.271,
+          "mean_domain_coverage_pct": 99.373,
+          "arabic_teacher_top1_recall_pct": 100.0,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "oracle_static_upper_bound": {
+          "domains": {
+            "english": {
+              "tokens": 210590,
+              "hits": 210590,
+              "coverage_pct": 100.0
+            },
+            "code": {
+              "tokens": 75065,
+              "hits": 75065,
+              "coverage_pct": 100.0
+            },
+            "math": {
+              "tokens": 108532,
+              "hits": 108532,
+              "coverage_pct": 100.0
+            },
+            "arabic": {
+              "tokens": 66794,
+              "hits": 66794,
+              "coverage_pct": 100.0
+            }
+          },
+          "min_domain_coverage_pct": 100.0,
+          "mean_domain_coverage_pct": 100.0,
+          "arabic_teacher_top1_recall_pct": 98.75,
+          "golden_dflash2": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "golden_trunk": {
+            "rows": 4,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        },
+        "bilingual_plus_vprompt_online": {
+          "m_static": 125536,
+          "p3_cap": 5536,
+          "domains": {
+            "english": {
+              "continuation_tokens": 105311,
+              "hits": 105096,
+              "coverage_pct": 99.796,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 3.7
+            },
+            "code": {
+              "continuation_tokens": 37538,
+              "hits": 37295,
+              "coverage_pct": 99.353,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 4.4
+            },
+            "math": {
+              "continuation_tokens": 54269,
+              "hits": 54241,
+              "coverage_pct": 99.948,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 84.3
+            },
+            "arabic": {
+              "continuation_tokens": 33406,
+              "hits": 33337,
+              "coverage_pct": 99.793,
+              "p3_cap": 5536,
+              "mean_prompt_oov_slots": 3.5
+            }
+          },
+          "min_domain_coverage_pct": 99.353,
+          "mean_domain_coverage_pct": 99.722,
+          "golden_dflash2_static_base": {
+            "rows": 21,
+            "top1_match_pct": 100.0,
+            "top8_recall_pct": 100.0,
+            "top16_recall_pct": 100.0,
+            "mean_top1_logit_regret": 0.0
+          },
+          "passes_98pct_all4_gate": true
+        }
+      },
+      "hardware_accounting": {
+        "v_draft": 131072,
+        "vocab_fraction_pct": 52.78,
+        "head_size_mib": {
+          "W6_G64": 200.0,
+          "W4_G64": 136.0,
+          "SPLIT_W6_hi2": 72.0,
+          "W2_LMHEAD_C2A": 64.25,
+          "W1_SIGN": 32.25,
+          "DF2_codebook_single_Q8_G64": 33.0,
+          "DF2_codebook_pair_Q8_G64": 66.0
+        },
+        "vtcm_residency": {
+          "fits_target_7p6mib_W2": false,
+          "fits_target_7p6mib_W1": false,
+          "fits_v81_8mib_W2": false,
+          "fits_v85_12mib_W2": false,
+          "fits_v81_decode_4mib_W1": false
+        },
+        "dram_savings_vs_full_248k": {
+          "W6_G64_saved_mib": 178.906,
+          "W6_G64_saved_ms_eff": 2.895,
+          "SPLIT_W6_hi2_saved_mib": 64.406,
+          "SPLIT_W6_hi2_saved_ms_dma40": 1.081,
+          "SPLIT_W6_hi2_saved_ms_eff": 1.042,
+          "SPLIT_W6_hi2_saved_ms_udma32": 0.896,
+          "SPLIT_W6_hi2_saved_mcycles_hvx": 2.201,
+          "W2_LMHEAD_saved_mib": 57.474,
+          "W2_LMHEAD_saved_ms_eff": 0.93,
+          "W2_LMHEAD_saved_mcycles_hvx": 1.964,
+          "DF2_codebook_pair_saved_mib": 59.039
+        },
+        "amdahl_k8_speculative": {
+          "mean_4dom": {
+            "recall_pct": 99.722,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 5.081,
+            "al_delta_pct": -0.82,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 45.57,
+            "net_tps_delta_vs_hi2_pct": 1.45,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 45.23,
+            "net_tps_delta_vs_c2a_w2_pct": 1.22
+          },
+          "worst_dom": {
+            "recall_pct": 99.353,
+            "al_base_k8": 5.123,
+            "al_eff_k8": 5.026,
+            "al_delta_pct": -1.89,
+            "step_ms_vs_hi2_base": 46.61,
+            "step_ms_pruned_hi2": 45.57,
+            "net_tps_delta_vs_hi2_pct": 0.36,
+            "step_ms_vs_c2a_w2_base": 46.16,
+            "step_ms_pruned_w2": 45.23,
+            "net_tps_delta_vs_c2a_w2_pct": 0.13
+          }
+        }
+      }
+    }
+  },
+  "rule1_verdict": {
+    "gate_recall_pct": 98.0,
+    "target_7p6mib_vtcm_16k_verdict": "HARD_NO_GO",
+    "primary_16k_to_64k_verdict": "NO-GO_FOR_16K_TO_64K",
+    "primary_sweep_static_passing_v": [],
+    "primary_sweep_vprompt_passing_v": [],
+    "min_v_draft_static_98pct_all4": 131072,
+    "min_v_draft_static_policy": "bilingual_stratified_freq",
+    "min_v_draft_vprompt_98pct_all4": 98304,
+    "lossless_target_verification_vocab": 248320,
+    "recommendation": "None of V_draft in {16384, 32768, 49152, 65536} meets >=98.0% recall across English+Code+Math+Arabic simultaneously, and SM8850 K=8 Amdahl OOV AL loss exceeds draft-head DDR savings at every size <=65,536. Keep full-248,320 C2A 2-bit FWHT-128 W2_LMHEAD (121.72 MiB, 0.00% OOV, 3.10x DRAM BW win) instead of custom pruned-vocab draft LM-head DSP kernels. Minimum V_draft clearing >=98.0% on all 4 domains is 98304 (with V_prompt) / 131072 (pure static, bilingual_stratified_freq)."
+  },
+  "elapsed_s": 5.281
+}

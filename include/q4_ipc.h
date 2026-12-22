@@ -107,6 +107,14 @@ typedef enum q4_op_e {
     Q4_OP_TWO_PASS_DENSE_PRE  = 25, /* Pre-causal weight-stationary dense (mHC_attn + GDN/QSA proj) */
     Q4_OP_TWO_PASS_DENSE_POST = 26, /* Post-causal weight-stationary dense (o_proj + mHC_mlp + router + shared) */
 
+    /* EG-B5 DFly2 Zero-KV QSA Speculative Drafter (Q4DY: shisuiki HC3 4L + aktor 5L):
+     *   - Q4_OP_DFLY2_LOAD  (27): bind host-mapped 4 KiB-aligned Q4DY blob (aux_vaddr, arg[0]=bytes, arg[1]=flags);
+     *                             aux_vaddr==0 unloads & frees all lazy DFly2 scratch/index state (0 B overhead).
+     *   - Q4_OP_DFLY2_DRAFT (28): draft 1..7 tokens reusing target QSA KV [23,27,31,35,39] + 1x Stage-B C2A W2
+     *                             top-M shortlist (arg[0]=M, default 64, 32..128) + 7x hoisted Stage-C rerank. */
+    Q4_OP_DFLY2_LOAD          = 27,
+    Q4_OP_DFLY2_DRAFT         = 28,
+
     /* BS-S1 v2 DSP-local uDMA Q4PC multi-slot checkpoint save/restore (#1226/#1227):
      * arg[0]=Q4_PC_SLOT_SAVE(0)/RESTORE(1), arg[1]=slot_id(0..1), arg[2]=slot_cap_bytes,
      * aux_vaddr=4096B-aligned slot DSP VA (32b T1 or 40b dma40 EXT_VA40);
@@ -122,7 +130,9 @@ typedef enum q4_op_e {
     Q4_OP_SHUTDOWN          = 255 /* Cleanly unlock HMX/VTCM, exit persistent loop */
 } q4_op_t;
 
-/* Self-macro so #ifndef Q4_OP_Q4PC_SLOT_OP guards in host/DSP headers evaluate false cleanly */
+/* Self-macro so #ifndef guards in host/DSP headers evaluate false cleanly */
+#define Q4_OP_DFLY2_LOAD   Q4_OP_DFLY2_LOAD
+#define Q4_OP_DFLY2_DRAFT  Q4_OP_DFLY2_DRAFT
 #define Q4_OP_Q4PC_SLOT_OP Q4_OP_Q4PC_SLOT_OP
 
 /* Completion status codes (stored in int32_t status) */
@@ -235,8 +245,10 @@ typedef enum q4_region_kind_e {
                                                   * and end_layer < n_layers, store ctx->buf_R float[batch_k, 8192] FP32
                                                   * verbatim to hidden_out_vaddr (@96) upon completing end_layer - 1. */
 #define Q4_STEP_FLAG_TAPS_DSP_LOCAL    (1u << 22)/* Wave-15A-2: Keep df_taps hot in DSP L2 (0 clean in verify, 0 inval in context) */
-#define Q4_STEP_FLAG_TREE_VERIFY       (1u << 23)/* Wave-14C-2: K<=8 DFS spine-tree verify (arg[5..6]) & winning-path commit (arg[0]) */
+#define Q4_STEP_FLAG_TREE_VERIFY       (1u << 23)/* Wave-14C-2 + EG-B3: K<=8 ancestor-closed tree verify (arg[5..6]) & winning-path commit (arg[0]) */
 #define Q4_STEP_FLAG_DENSE_BATCHED     (1u << 24)/* Wave-13C: PASS_A consumes pre-projected dense_io (causal Phase A2 only) */
+#define Q4_STEP_FLAG_HMX_DENSE_LOW_M   (1u << 25)/* EG-A3(b): Opt-in A/B lowering dense W4/Q8 HMX gate from batch_k>=16 to >=4 (default OFF) */
+#define Q4_STEP_FLAG_D05_HC_ZEROSHOT   (1u << 26)/* EG-B4: Zero-shot L->L+1 hc_ffn + router top-16 cold-miss (<=4/layer) prefetch via d05_mb */
 /* Reserved internal Q4_STEP_FLAG bits (do NOT collide):
  *   bit 27: Q4_STEP_FLAG_PREFETCH_D05 (src/q4_runtime.h)
  *   bit 30: Q4_STEP_FLAG_GDN_HMX_PP   (dsp/q4_dsp_internal.h, default-ON GDN C=64 PP HMX) */
@@ -374,6 +386,7 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_exp_cache_hdr_t) == 128, "q4_exp_cache_hdr_t must
 #define Q4_MB_FLAG_KV_EVICT    (1u << 2) /* Wave-9 1M KV: evict 64-tok ring page to host spill */
 #define Q4_MB_FLAG_KV_FETCH    (1u << 3) /* Wave-9 1M KV: gather cold R=4 blocks into Gather Arena */
 #define Q4_MB_FLAG_PREFILL_GPU (1u << 4) /* Wave-10 V5: entries include peeled T2 dma40 FITQ experts for Adreno GPU (K=1..64 via cw[]) */
+#define Q4_MB_FLAG_EMBD_FETCH  (1u << 5) /* EG-B5 DFly2: host reads FP32 token_embd[layer_id][0..n_misses-1] into &mb->entries[0] */
 
 /* Wave-9 1M QSA KV Paging Descriptor (128 B, stored inside Q4_RGN_KV_CACHE;
  * DSP VA placed in q4_state_desc_t.qsa_k_idx_pending @72 when max_ctx > 16384) */
@@ -406,6 +419,7 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 /* Completion flags (q4_cpl_t.flags) */
 #define Q4_CPL_FLAG_GREEDY_INLINE    (1u << 0)  /* greedy_toks[0..7] & greedy_top1_f16[0..7] populated inline */
 #define Q4_CPL_FLAG_DRAFT_TOP2       (1u << 1)  /* Wave-14C-2: Q4_RGN_IO_CTRL holds draft_toks_top2 + draft_p{1,2}_f16 */
+#define Q4_CPL_FLAG_ASTRA_TREE       (1u << 2)  /* EG-B3: DSP built ancestor-closed K<=8 Astra-Tree (cpl->out_val[0..2] + io_ctrl) */
 
 /* Q4_OP_PING capability bits advertised non-destructively in cpl->flags (0 on legacy skels) */
 #define Q4_DSP_CAP_SPEC_COMMIT_DRAFT (1u << 8)  /* Wave-15A-2: Q4_OP_SPEC_COMMIT_AND_DRAFT (19) + Q4_RGN_IO_CTRL */
@@ -414,6 +428,38 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 /* bit 15 reserved by Q4_DSP_CAP_PREFETCH_D05 (src/q4_runtime.h) */
 #define Q4_DSP_CAP_Q4PC_SLOT         (1u << 16) /* v2.0 BS-S1: Q4_OP_Q4PC_SLOT_OP (29) uDMA multi-slot L0/L1 save/restore */
 #define Q4_DSP_CAP_M1_M3_HMX_VERIFY  (1u << 17) /* v2.0 M1+M2+M3: HMX lm_head + FITQ-t4 W8A8 + nt>=3 HMX MoE verify */
+/* bits 18..20: TWO_PASS_GDN_FULL_STOK (18), TWO_PASS_QSA_FULL_STOK (19), V85_12MB_VTCM (20) */
+#define Q4_DSP_CAP_DF2_GRAMMAR_MASK  (1u << 21) /* EG-A5: cmd->grammar_mask_vaddr on-DSP valid-token bitmasking before DFlash2 top-16 */
+#define Q4_DSP_CAP_ASTRA_TREE_K8     (1u << 22) /* EG-B3: General ancestor-closed K<=8 Astra-Tree draft + multi-way verify */
+#define Q4_DSP_CAP_HC_FFN_PREFETCH   (1u << 23) /* EG-B4: Zero-shot L->L+1 hc_ffn + router top-16 cold-miss (<=4/layer) prefetch */
+#define Q4_DSP_CAP_DFLY2             (1u << 24) /* EG-B5: Q4DY Zero-KV QSA DFly2 drafter (Q4_OP_DFLY2_LOAD=27 / DRAFT=28) */
+
+/* EG-B5 DFly2 Q4_OP_DFLY2_LOAD (arg[1]) & Q4_OP_DFLY2_DRAFT (arg[0], arg[3]) constants */
+#define Q4_DFLY2_LOAD_VERIFY_CRC     (1ULL << 0) /* Verify full Q4DY payload CRC32 at load time (header CRC always verified) */
+#define Q4_DFLY2_DRAFT_SKIP_STAGE_C  (1ULL << 0) /* Debug/A-B: emit Stage-B shortlist argmax without Stage-C correction */
+#define Q4_DFLY2_DRAFT_EXACT_LMHEAD  (1ULL << 1) /* Debug/A-B: bypass Stage-B W2 shortlist and run exact full lm_head per slot */
+#define Q4_DFLY2_DEFAULT_SHORTLIST_M 64u         /* Validated 100.00% AL retention @ M=64 (EG-B5 Rule-1 GO gate) */
+#define Q4_DFLY2_MIN_SHORTLIST_M     32u
+#define Q4_DFLY2_MAX_SHORTLIST_M     128u
+
+/* EG-A5: On-DSP DFlash2 grammar FSM bitmask contract (cmd->grammar_mask_vaddr @248, cmd->arg[7]).
+ *   Layout:   packed little-endian uint64_t[Q4_GRAMMAR_MASK_WORDS(V)] (matches q4_grammar_fsm_build_mask()).
+ *             V=248,320 -> 3,880 words = 31,040 B (~30.3 KiB), 8B-aligned (128B recommended).
+ *   Polarity: ((mask[v >> 6] >> (v & 63u)) & 1ULL) != 0ULL => token v ALLOWED;
+ *             0 => token v ILLEGAL (masked to -inf / excluded BEFORE top-16 selection).
+ *   Zero VA:  grammar_mask_vaddr == 0ULL disables masking with 0 B overhead & 0-ULP unchanged output.
+ *   Scope:    default (arg[7] bit 1 == 0) masks ALL draft rows 0..ndraft-1;
+ *             set Q4_DF2_ARG7_GMASK_POS0_ONLY to mask ONLY draft position 0 (leaving pos 1..ndraft-1 unconstrained). */
+#define Q4_GRAMMAR_MASK_WORDS(V)     (((uint32_t)(V) + 63u) >> 6)
+#define Q4_GRAMMAR_MASK_BYTES(V)     (Q4_GRAMMAR_MASK_WORDS(V) * 8u)
+#define Q4_DF2_ARG7_EMBD_BF16        (1ULL << 0) /* embd_in_vaddr / arg[1] mask_embd are BF16 instead of FP32 */
+#define Q4_DF2_ARG7_GMASK_POS0_ONLY  (1ULL << 1) /* Apply grammar_mask_vaddr to draft pos 0 ONLY (else all 0..ndraft-1) */
+#define Q4_DF2_ARG7_ASTRA_TREE_K8    (1ULL << 2) /* EG-B3: Build optimal ancestor-closed K<=8 Astra-Tree on DSP */
+
+/* EG-B4: Zero-shot L->L+1 hc_ffn + router cold-miss prefetch constants (q4_d05_mailbox_t.flags bit 3) */
+#define Q4_D05_FLAG_ZERO_SHOT_HC_FFN (1u << 3)   /* cands[0..n_cands-1] are zero-shot top-16 cold misses (<=4), no MLP/payload */
+#define Q4_D05_ZEROSHOT_TOP_K        16u         /* Top-16 candidate pool from layer L+1 router logits */
+#define Q4_D05_ZEROSHOT_MAX_COLD     4u          /* Hard cap <= 4 cold-miss prefetch hints per layer to protect UFS IOPS */
 
 /* =========================================================================
  * BS-S1 v2 DSP-Local Q4PC Checkpoint Slot Header (128 B @ aux_vaddr + 0)
@@ -460,6 +506,7 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_pc_slot_hdr_t) == 128, "q4_pc_slot_hdr_t must be 
 #define Q4_IO_CTRL_TOTAL_BYTES       131072u     /* Exact 128 KiB */
 #define Q4_IO_CTRL_FLAG_MASK_VALID   (1u << 0)
 #define Q4_IO_CTRL_FLAG_WANT_TOP2    (1u << 1)
+#define Q4_IO_CTRL_FLAG_ASTRA_TREE   (1u << 2) /* EG-B3: io_ctrl populated with ancestor-closed K<=8 Astra-Tree */
 
 typedef struct q4_io_ctrl_hdr_s {
     uint32_t magic;            /* @0   Q4_IO_CTRL_MAGIC ("4IOC") */
@@ -716,7 +763,7 @@ typedef struct q4_cmd_s {
     uint8_t  moe_norm_cal;         /* offset 245: Q4_MOE_CAL_OFF (0) | Q4_MOE_CAL_TOKEN_ALPHA (1) */
     uint8_t  moe_k_train;          /* offset 246: 0 => model default (8); 1..16 => training k_train */
     uint8_t  prefill_gpu_pct;      /* offset 247: Wave-10 V5: 0=off, 1..80 => % of K>=16 T2 dma40 FITQ experts peeled to GPU */
-    uint8_t  reserved[8];          /* offset 248..255: must be zero */
+    uint64_t grammar_mask_vaddr;   /* offset 248..255: EG-A5 optional DSP VA of uint64_t[ceil(V/64)] valid-token bitmask (0=off) */
 } q4_cmd_t;
 
 Q4_IPC_STATIC_ASSERT(sizeof(q4_cmd_t) == 256, "q4_cmd_t must be 256 bytes");

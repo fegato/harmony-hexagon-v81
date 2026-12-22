@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Static Hexagon v81 assembly & ELF quality auditor for libq4_dsp_skel.so.
+"""Static Hexagon v79/v81/v85 assembly & ELF quality auditor for libq4_dsp_skel*.so.
 
 Disassembles a Hexagon ELF (`.so`, `.o`, `.a`) via `hexagon-llvm-objdump`
 (locally or inside WSL2 Docker `ghcr.io/snapdragon-toolchain/arm64-android:v0.8`),
 or parses a pre-generated disassembly text file, and audits:
-  1. Target ELF architecture (Hexagon v81 / EF_HEXAGON_MACH_V81 = 0x81).
+  1. Target ELF architecture (Hexagon v79=0x79, v81=0x81, v85=0x85 via `--arch`).
   2. Hardware loop structure (`loop0`/`sp[1-3]loop0`/`loop1` -> `:endloop0`/`:endloop1`/`:endloop01`)
      plus advisory detection of backwards-branch software loops in hot kernels.
-  3. ZERO stack spills inside innermost loops (and reporting of outer-loop spills):
-     flags any `mem[bwdh](r29`, `memu[bh](r29`, `vmem[u]?(r29`, `qmem(r29`, `mxmem(r29`,
-     and negative frame-pointer `r30+#-` memory ops, plus unexpected `call` inside inner loops.
+  3. Permanent 4-Hazard Hexagon LLVM 21 Silicon Audit Gate across all 3 skels:
+     (a) ZERO HVX stack spills (`allocframe < 0xf80` on hot kernels + 0 `vmem(r29...)`
+         inner-loop vector spills across the entire ELF + 0 inner-loop scalar spills in hot kernels).
+     (b) ZERO `XQF32` untyped hazards (untyped permute/mux/combine/vmem spill reading a live
+         `.qf32`/`.qf16` register without prior `.sf`/`.hf` conversion).
+     (c) ZERO `<v81` (v79) `.cur->.qf32` spill hazards (`vX.cur = vmem(r29...)` stack reload
+         or `.cur` reload paired with `.qf32`/`.qf16` arithmetic on `arch < 0x81`).
+     (d) ZERO raw `0x5082` `qf16` constant miscompile traps (LLVM 21 `V6_vmpy_qf16_mix_hf`).
   4. Required ISA signatures for hot kernel families:
      - `hvx_dequant_iq` / IQ LUT dequant + GEMV: `loop0`+`:endloop0`, HVX `vmem`,
        `vgather` (for LUT kernels), `vrmpy`/`vdmpy`/`vmpy`/`vmpa`/`qf32`.
@@ -21,9 +26,13 @@ or parses a pre-generated disassembly text file, and audits:
      `l2fetch` prefetch count, `allocframe` stack frame size).
 
 Usage:
-  python tests/check_asm.py dsp/build/libq4_dsp_skel.so --asm-dir dsp/asm --json tests/results/asm_audit.json
+  python tests/check_asm.py dsp/build/libq4_dsp_skel.so --arch v81 --asm-dir dsp/asm --strict-needed --strict-qf32-phi
+  python tests/check_asm.py dsp/build/libq4_dsp_skel_v79.so --arch v79 --asm-dir dsp/asm --strict-needed --strict-qf32-phi
+  python tests/check_asm.py dsp/build/libq4_dsp_skel_v85.so --arch v85 --asm-dir dsp/asm --strict-needed --strict-qf32-phi
   python tests/check_asm.py --disasm dump.asm
   python tests/check_asm.py --self-test
+
+SPDX-License-Identifier: Apache-2.0
 """
 
 from __future__ import annotations
@@ -42,6 +51,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 DOCKER_IMAGE = "ghcr.io/snapdragon-toolchain/arm64-android:v0.8"
 DOCKER_HEXAGON_BIN = "/opt/hexagon/6.7.0.0/tools/HEXAGON_Tools/21.0.04/Tools/bin"
 WSL_DISTRO = "Ubuntu"
+
+SUPPORTED_ARCHES: Dict[str, int] = {"v79": 0x79, "v81": 0x81, "v85": 0x85}
+ARCH_CODE_TO_NAME: Dict[int, str] = {v: k for k, v in SUPPORTED_ARCHES.items()}
+HOT_ALLOCFRAME_LIMIT_BYTES = 0xF80  # 3968 B: HVX spill-frame guard on hot kernels
 
 # Regexes tuned to LLVM 21 hexagon-llvm-objdump -d output:
 #   00000000 <demo_loop>:
@@ -91,7 +104,7 @@ RE_VSCATTER = re.compile(r"\bvscatter\s*\(", re.IGNORECASE)
 RE_VRMPY = re.compile(r"\bv(?:r|d)?mpy(?:a|i|ie|ieo|io|acc|u)?\b|\bvmpa\b|\bvdmpy\b|\bvtmpy\b", re.IGNORECASE)
 RE_HVX_OP = re.compile(
     r"\b(?:vmemu?|vgather|vscatter|vrmpy|vdmpy|vmpy|vmpa|vadd|vsub|vxor|vand|vor|"
-    r"vshuff|vshuffe|vshuffo|vdeal|vpack|vunpack|vdelta|vrdelta|vror|vlut|vcvt|"
+    r"vshuff|vshuffe|vshuffo|vdeal|vpack|vunpacko?|vdelta|vrdelta|vror|vlut(?:16|32)?|vcvt|"
     r"vrnd|vmax|vmin|vcmp|vmux|vsplat|vextract|vinsert|vasr|vasl|vlsr|vcombine|"
     r"vswap|vabs|vavg|vnavg|vnormamt|vrsqrt|vrcp|vqf32|vqf16|vsf|vhf)\b",
     re.IGNORECASE,
@@ -132,6 +145,31 @@ RE_HMX_WGT_MXMEM = re.compile(r"\bweight\.[a-z0-9]+\s*=\s*mxmem\s*\(\s*r\d+\s*,\
 # 4. SM8850 clock drop trap (#25): HAP_power_set_mips_bw without MIPS drops core 2112 -> 1824 MHz
 RE_CALL_MIPS_BW = re.compile(r"\bcall\s+.*<HAP_power_set_mips_bw>", re.IGNORECASE)
 RE_ELF_NEEDED = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", re.IGNORECASE)
+
+# 5. Permanent LLVM 21 4-Hazard Silicon Audit Regexes:
+#    - XQF32 untyped hazards: untyped vector ops reading live qf32/qf16 registers without .sf/.hf cvt
+RE_QF_PAIR_WRITE = re.compile(r"\bv(\d+):(\d+)\.qf(?:32|16)\s*[+-]?=", re.IGNORECASE)
+RE_QF_SINGLE_WRITE = re.compile(r"\b(v\d+)\.qf(?:32|16)\s*[+-]?=", re.IGNORECASE)
+RE_QF_TO_IEEE = re.compile(r"\b(v\d+)\.(?:sf|hf)\s*=\s*(v\d+)\.qf(?:32|16)\b", re.IGNORECASE)
+RE_VREG_PAIR_DEF = re.compile(r"\bv(\d+):(\d+)(?:\.[a-z0-9]+)?\s*[+-]?=", re.IGNORECASE)
+RE_VREG_SINGLE_DEF = re.compile(r"\b(v\d+)(?:\.[a-z0-9]+)?\s*[+-]?=", re.IGNORECASE)
+RE_UNTYPED_VOP_RHS = re.compile(
+    r"=\s*(?:vror|vmux|vshuff|vshuffe|vshuffo|vdeal|vpack|vcombine|vswap|"
+    r"vlalign|valign|vdelta|vrdelta)\s*\(([^)]*)\)",
+    re.IGNORECASE,
+)
+RE_VMEM_SPILL_STORE = re.compile(
+    r"\bvmemu?\s*\(\s*(?:r29\b|r30\s*\+\s*#-)[^)]*\)\s*=\s*(v\d+)(\.new)?\b",
+    re.IGNORECASE,
+)
+RE_VREG_TOK = re.compile(r"\b(v\d+)(?::(\d+))?(?:\.[a-z0-9]+)?\b", re.IGNORECASE)
+#    - <v81 (v79) .cur -> .qf32 spill hazard
+RE_VCUR_LOAD = re.compile(r"\b(v\d+)\.cur\s*=\s*vmemu?\s*\(([^)]*)\)", re.IGNORECASE)
+RE_QF_PRODUCER = re.compile(r"\.qf(?:32|16)\s*[+-]?=", re.IGNORECASE)
+RE_QF_CONSUMER = re.compile(r"\.qf(?:32|16)\b", re.IGNORECASE)
+#    - Raw 0x5082 qf16 constant miscompile trap (LLVM 21 V6_vmpy_qf16_mix_hf)
+RE_RAW_QF16_5082 = re.compile(r"#(?:#)?0x(?:50825082|0*5082)\b", re.IGNORECASE)
+RE_VREG_ZERO_INIT = re.compile(r"\b(v\d+)\s*=\s*#0\b", re.IGNORECASE)
 
 # Default required hot kernel families (matched by regex against function names)
 @dataclass
@@ -251,6 +289,9 @@ class FunctionAudit:
     ieee_fp_errata: List[Dict[str, str]]
     wgt_ctrl_overflow: List[Dict[str, str]]
     qf32_vror_errata: List[Dict[str, str]]
+    xqf32_untyped_hazards: List[Dict[str, str]]
+    cur_qf32_hazards: List[Dict[str, str]]
+    raw_qf16_5082_traps: List[Dict[str, str]]
     qf32_branch_risks: int
     calls_mips_bw: bool
     inner_spills: int
@@ -305,25 +346,27 @@ def find_local_tool(candidates: Sequence[str]) -> Optional[str]:
     return None
 
 
-def disassemble_elf(elf_path: Path, use_docker: Optional[bool] = None) -> Tuple[str, str]:
-    """Return (disasm_text, readelf_header_text)."""
+def _detect_mcpu_from_readelf(readelf_text: str, requested_arch: str = "auto") -> str:
+    if requested_arch in SUPPORTED_ARCHES:
+        return f"hexagon{requested_arch}"
+    _, _, code = check_elf_arch(readelf_text, expected_arch="auto")
+    if code in ARCH_CODE_TO_NAME:
+        return f"hexagon{ARCH_CODE_TO_NAME[code]}"
+    return "hexagonv81"
+
+
+def disassemble_elf(
+    elf_path: Path,
+    use_docker: Optional[bool] = None,
+    arch: str = "auto",
+) -> Tuple[str, str]:
+    """Return (disasm_text, readelf_header_text) using arch-matched --mcpu=hexagonv{79,81,85}."""
     local_objdump = find_local_tool(["hexagon-llvm-objdump", "hexagon-objdump"])
     local_readelf = find_local_tool(["hexagon-llvm-readelf", "hexagon-readelf", "llvm-readelf", "readelf"])
 
     if use_docker is False or (use_docker is None and local_objdump is not None):
         if not local_objdump:
             raise RuntimeError("No local hexagon-llvm-objdump/hexagon-objdump found; omit --no-docker.")
-        rc_d = subprocess.run(
-            [local_objdump, "-d", "--mcpu=hexagonv81", "--mattr=+hvx-length128b,+hmx", str(elf_path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
-        )
-        if rc_d.returncode != 0:
-            rc_d = subprocess.run(
-                [local_objdump, "-d", "--mcpu=hexagonv81", str(elf_path)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
-            )
-        if rc_d.returncode != 0:
-            raise RuntimeError(f"objdump failed ({rc_d.returncode}): {rc_d.stderr.strip()}")
         hdr = ""
         if local_readelf:
             rc_h = subprocess.run(
@@ -331,20 +374,32 @@ def disassemble_elf(elf_path: Path, use_docker: Optional[bool] = None) -> Tuple[
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
             )
             hdr = rc_h.stdout
+        mcpu = _detect_mcpu_from_readelf(hdr, arch)
+        rc_d = subprocess.run(
+            [local_objdump, "-d", f"--mcpu={mcpu}", "--mattr=+hvx-length128b,+hmx", str(elf_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if rc_d.returncode != 0:
+            rc_d = subprocess.run(
+                [local_objdump, "-d", f"--mcpu={mcpu}", str(elf_path)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+        if rc_d.returncode != 0:
+            raise RuntimeError(f"objdump failed ({rc_d.returncode}): {rc_d.stderr.strip()}")
         return rc_d.stdout, hdr
 
     fname = elf_path.name
-    # Query ELF header + dynamic section (for Android 16 0x80000406 zero-NEEDED check per #25)
+    # Query ELF header + dynamic section FIRST so objdump uses the exact matching --mcpu!
     rc_h, hdr_out, _ = run_tool_in_docker(
         elf_path,
         f"{DOCKER_HEXAGON_BIN}/hexagon-llvm-readelf -h -d \"/target/{fname}\" 2>&1 || true\n",
     )
-    # Disassemble (try explicit v81+hvx+hmx flags first, fallback to --mcpu=hexagonv81, then plain -d)
+    mcpu = _detect_mcpu_from_readelf(hdr_out, arch)
     dis_script = f"""
 OBJ={DOCKER_HEXAGON_BIN}/hexagon-llvm-objdump
 if [ ! -x "$OBJ" ]; then OBJ=$(command -v hexagon-objdump || command -v hexagon-llvm-objdump); fi
-"$OBJ" -d --mcpu=hexagonv81 --mattr=+hvx-length128b,+hmx "/target/{fname}" 2>/tmp/err.txt || \
-"$OBJ" -d --mcpu=hexagonv81 "/target/{fname}" 2>/tmp/err.txt || \
+"$OBJ" -d --mcpu={mcpu} --mattr=+hvx-length128b,+hmx "/target/{fname}" 2>/tmp/err.txt || \
+"$OBJ" -d --mcpu={mcpu} "/target/{fname}" 2>/tmp/err.txt || \
 "$OBJ" -d "/target/{fname}" 2>/tmp/err.txt || {{ cat /tmp/err.txt >&2; exit 1; }}
 """
     rc_d, dis_out, dis_err = run_tool_in_docker(elf_path, dis_script)
@@ -353,22 +408,46 @@ if [ ! -x "$OBJ" ]; then OBJ=$(command -v hexagon-objdump || command -v hexagon-
     return dis_out, hdr_out
 
 
-def check_elf_v81(readelf_text: str) -> Tuple[Optional[bool], str]:
-    """Verify ELF header indicates Hexagon v81 (EF_HEXAGON_MACH_V81 = 0x81)."""
+def check_elf_arch(
+    readelf_text: str,
+    expected_arch: str = "auto",
+) -> Tuple[Optional[bool], str, Optional[int]]:
+    """Verify ELF header indicates Hexagon v79 (0x79), v81 (0x81), or v85 (0x85)."""
     if not readelf_text.strip():
-        return None, "ELF header unavailable (--disasm mode)"
+        code = SUPPORTED_ARCHES.get(expected_arch) if expected_arch in SUPPORTED_ARCHES else None
+        return None, "ELF header unavailable (--disasm mode)", code
     machine_ok = bool(re.search(r"Machine:\s+.*Hexagon", readelf_text, re.IGNORECASE))
     flags_m = re.search(r"Flags:\s+0x([0-9a-fA-F]+)(.*)", readelf_text, re.IGNORECASE)
     if not machine_ok:
-        return False, "ELF Machine is not Qualcomm Hexagon"
+        return False, "ELF Machine is not Qualcomm Hexagon", None
     if not flags_m:
-        return None, "Hexagon ELF confirmed, Flags field not parsed"
+        return None, "Hexagon ELF confirmed, Flags field not parsed", None
     flags_val = int(flags_m.group(1), 16)
     mach_bits = flags_val & 0x3FF
     extra = flags_m.group(2).strip()
-    if mach_bits == 0x81 or "v81" in extra.lower():
-        return True, f"Hexagon v81 confirmed (Flags=0x{flags_val:x} {extra})".strip()
-    return False, f"Expected Hexagon v81 (0x81), got Flags=0x{flags_val:x} (mach=0x{mach_bits:x} {extra})"
+    if expected_arch in SUPPORTED_ARCHES:
+        want = SUPPORTED_ARCHES[expected_arch]
+        if mach_bits == want or expected_arch in extra.lower():
+            return True, f"Hexagon {expected_arch} confirmed (Flags=0x{flags_val:x} {extra})".strip(), want
+        return False, f"Expected Hexagon {expected_arch} (0x{want:x}), got Flags=0x{flags_val:x} (mach=0x{mach_bits:x} {extra})", mach_bits
+    # auto mode: accept supported triple-ELF targets (v79, v81, v85)
+    if mach_bits in ARCH_CODE_TO_NAME:
+        aname = ARCH_CODE_TO_NAME[mach_bits]
+        return True, f"Hexagon {aname} confirmed (Flags=0x{flags_val:x} {extra})".strip(), mach_bits
+    for aname, code in SUPPORTED_ARCHES.items():
+        if aname in extra.lower():
+            return True, f"Hexagon {aname} confirmed (Flags=0x{flags_val:x} {extra})".strip(), code
+    return (
+        False,
+        f"Expected Hexagon v79/v81/v85 (0x79/0x81/0x85), got Flags=0x{flags_val:x} (mach=0x{mach_bits:x} {extra})",
+        mach_bits,
+    )
+
+
+def check_elf_v81(readelf_text: str) -> Tuple[Optional[bool], str]:
+    """Backwards-compatible wrapper verifying Hexagon v81."""
+    ok, msg, _ = check_elf_arch(readelf_text, expected_arch="v81")
+    return ok, msg
 
 
 def check_elf_needed(readelf_text: str) -> List[str]:
@@ -552,12 +631,23 @@ def parse_disassembly(text: str) -> List[Tuple[str, int, List[Packet]]]:
     return functions
 
 
+def _expand_vregs(expr: str) -> List[str]:
+    regs: List[str] = []
+    for m in RE_VREG_TOK.finditer(expr):
+        r0 = m.group(1).lower()
+        regs.append(r0)
+        if m.group(2):
+            regs.append(f"v{m.group(2)}")
+    return regs
+
+
 def audit_function(
     name: str,
     addr: int,
     packets: List[Packet],
     asm_syms: Dict[str, str],
     rules: Sequence[KernelFamilyRule],
+    arch_code: Optional[int] = None,
 ) -> FunctionAudit:
     # Map packet indices
     alloc_bytes = 0
@@ -575,8 +665,12 @@ def audit_function(
     ieee_fp_errata: List[Dict[str, str]] = []
     wgt_ctrl_overflow: List[Dict[str, str]] = []
     qf32_vror_errata: List[Dict[str, str]] = []
+    xqf32_untyped_hazards: List[Dict[str, str]] = []
+    cur_qf32_hazards: List[Dict[str, str]] = []
+    raw_qf16_5082_traps: List[Dict[str, str]] = []
     known_reg_imm: Dict[str, int] = {}
     live_qf32: set[str] = set()
+    live_qf_any: set[str] = set()  # Intra-block live qf32/qf16 regs for XQF32 hazard audit
     vror_raw_regs: set[str] = set()
     qf32_branch_risks = 0
     calls_mips_bw = False
@@ -587,7 +681,23 @@ def audit_function(
     endloop1_addrs: List[int] = []
     sw_backedges: List[Tuple[int, int]] = []  # (target_addr, branch_addr)
 
+    # Pre-scan branch targets so intra-block live_qf_any resets at CFG merge points (zero false positives)
+    branch_targets: set[int] = set()
     for pkt in packets:
+        for _, insn in pkt.insns:
+            mb = RE_BRANCH_TARGET.search(insn)
+            if mb:
+                branch_targets.add(int(mb.group(1), 16))
+            m0 = RE_LOOP0.search(insn)
+            if m0:
+                branch_targets.add(int(m0.group(1), 16))
+            m1 = RE_LOOP1.search(insn)
+            if m1:
+                branch_targets.add(int(m1.group(1), 16))
+
+    for pkt in packets:
+        if pkt.start_addr in branch_targets:
+            live_qf_any.clear()
         total_insns += pkt.n_insns
         if pkt.n_vmem_loads >= 2:
             dual_vmem += 1
@@ -597,6 +707,14 @@ def audit_function(
             endloop0_addrs.append(pkt.end_addr)
         if pkt.endloop1:
             endloop1_addrs.append(pkt.end_addr)
+
+        # VLIW packet semantics: check all source reads against pre-packet live_qf_any BEFORE updates!
+        pkt_qf_add: set[str] = set()
+        pkt_qf_clear: set[str] = set()
+        pkt_has_call_or_jump = False
+        pkt_cur_loads: List[Tuple[int, str, str, bool]] = []  # (addr, vreg, mem_expr, is_stack)
+        pkt_qf_ops: List[Tuple[int, str]] = []
+        pkt_new_spill_stores: List[Tuple[int, str, str]] = []  # (addr, vreg, insn)
 
         pkt_cond_jmp = False
         for iaddr, insn in pkt.insns:
@@ -614,8 +732,14 @@ def audit_function(
                 tgt = int(mb.group(1), 16)
                 if addr <= tgt <= iaddr:
                     sw_backedges.append((tgt, iaddr))
+                pkt_has_call_or_jump = True
+            if RE_CALL.search(insn):
+                pkt_has_call_or_jump = True
             if RE_ERRATA_HVX_IEEE_FP.search(insn):
                 ieee_fp_errata.append({"addr": f"0x{iaddr:x}", "insn": insn})
+            # Hazard 4: raw 0x5082 qf16 constant miscompile trap (LLVM 21 V6_vmpy_qf16_mix_hf)
+            if RE_RAW_QF16_5082.search(insn):
+                raw_qf16_5082_traps.append({"addr": f"0x{iaddr:x}", "insn": insn})
             # Track simple constant loads into scalar regs to catch HMX wgt_ctrl > 65535 (#25)
             mr = RE_IMM_REG_LOAD.search(insn)
             if mr and "mem" not in insn.lower():
@@ -634,6 +758,66 @@ def audit_function(
                     })
             if RE_CALL_MIPS_BW.search(insn):
                 calls_mips_bw = True
+
+            # Hazard 2: XQF32 untyped ops reading pre-packet live qf32/qf16 regs
+            m_untyped = RE_UNTYPED_VOP_RHS.search(insn)
+            if m_untyped:
+                src_regs = _expand_vregs(m_untyped.group(1))
+                bad_regs = [r for r in src_regs if r in live_qf_any]
+                if bad_regs:
+                    xqf32_untyped_hazards.append({
+                        "addr": f"0x{iaddr:x}",
+                        "regs": ",".join(sorted(set(bad_regs))),
+                        "insn": insn,
+                    })
+            m_vsp = RE_VMEM_SPILL_STORE.search(insn)
+            if m_vsp:
+                sreg = m_vsp.group(1).lower()
+                is_new = bool(m_vsp.group(2))
+                if is_new:
+                    pkt_new_spill_stores.append((iaddr, sreg, insn))
+                elif sreg in live_qf_any:
+                    xqf32_untyped_hazards.append({
+                        "addr": f"0x{iaddr:x}",
+                        "regs": sreg,
+                        "insn": insn,
+                    })
+
+            # Hazard 3: collect .cur loads & .qf32/.qf16 ops in this packet for <v81 check
+            m_cur = RE_VCUR_LOAD.search(insn)
+            if m_cur:
+                creg = m_cur.group(1).lower()
+                mexpr = m_cur.group(2)
+                is_stk = bool(re.search(r"\br29\b|\br30\s*\+\s*#-", mexpr, re.IGNORECASE))
+                pkt_cur_loads.append((iaddr, creg, mexpr, is_stk))
+            if RE_QF_PRODUCER.search(insn) or RE_QF_CONSUMER.search(insn):
+                pkt_qf_ops.append((iaddr, insn))
+
+            # Queue destination updates for live_qf_any (applied at end of packet)
+            m_qcvt = RE_QF_TO_IEEE.search(insn)
+            if m_qcvt:
+                pkt_qf_clear.add(m_qcvt.group(1).lower())
+            else:
+                m_qp = RE_QF_PAIR_WRITE.search(insn)
+                if m_qp:
+                    pkt_qf_add.add(f"v{m_qp.group(1)}")
+                    pkt_qf_add.add(f"v{m_qp.group(2)}")
+                else:
+                    m_qs = RE_QF_SINGLE_WRITE.search(insn)
+                    if m_qs:
+                        pkt_qf_add.add(m_qs.group(1).lower())
+                    else:
+                        m_vp = RE_VREG_PAIR_DEF.search(insn)
+                        if m_vp:
+                            pkt_qf_clear.add(f"v{m_vp.group(1)}")
+                            pkt_qf_clear.add(f"v{m_vp.group(2)}")
+                        else:
+                            m_vs = RE_VREG_SINGLE_DEF.search(insn)
+                            if m_vs:
+                                pkt_qf_clear.add(m_vs.group(1).lower())
+                            elif RE_VREG_ZERO_INIT.search(insn):
+                                pkt_qf_clear.add(RE_VREG_ZERO_INIT.search(insn).group(1).lower())
+
             mc = RE_QF32_TO_SF.search(insn)
             if mc:
                 live_qf32.discard(mc.group(2).lower())
@@ -675,6 +859,53 @@ def audit_function(
                 total_l2fetch += 1
             if RE_DMA.search(insn):
                 total_dma += 1
+
+        # Check .new spill stores against same-packet qf32/qf16 producers (VLIW .new reads same-pkt write!)
+        for sp_addr, sp_reg, sp_insn in pkt_new_spill_stores:
+            if sp_reg in pkt_qf_add:
+                xqf32_untyped_hazards.append({
+                    "addr": f"0x{sp_addr:x}",
+                    "regs": sp_reg,
+                    "insn": sp_insn,
+                })
+
+        # Apply packet-end live_qf_any updates
+        live_qf_any.difference_update(pkt_qf_clear)
+        live_qf_any.update(pkt_qf_add)
+        if pkt_has_call_or_jump:
+            live_qf_any.clear()
+
+        # Hazard 3 (<v81 / v79): .cur -> .qf32/.qf16 spill/forward hazard (LLVM #204825):
+        #   (a) ANY .cur load feeding a .qf32/.qf16 INPUT operand in the same packet (e.g. vadd(vN.qf32, ...), vM.sf = vN.qf32), OR
+        #   (b) Stack-spill .cur reload (vN.cur = vmem(r29/r30#-)) consumed by ANY .qf32/.qf16 op in the same packet.
+        # Note: non-stack IEEE .cur loads feeding .sf/.hf inputs (e.g. v4.cur = vmem(r1++#1) | v6.qf32 = vmpy(v4.sf, v10.sf))
+        # and non-qf predicate reloads across calls are valid on v79 and MUST NOT false-positive.
+        if arch_code is not None and arch_code < 0x81 and pkt_cur_loads and pkt_qf_ops:
+            for c_addr, c_reg, c_mexpr, is_stk in pkt_cur_loads:
+                c_num = c_reg[1:]
+                qf_in_re = re.compile(
+                    rf"\b(?:v{c_num}|v\d+:{c_num}|v{c_num}:\d+)\.qf(?:32|16)\b",
+                    re.IGNORECASE,
+                )
+                any_in_re = re.compile(
+                    rf"\b(?:v{c_num}|v\d+:{c_num}|v{c_num}:\d+)(?:\.(?:qf32|qf16|hf|sf))?\b",
+                    re.IGNORECASE,
+                )
+                for q_addr, q_insn in pkt_qf_ops:
+                    rhs = q_insn.split("=", 1)[1] if "=" in q_insn else q_insn
+                    if qf_in_re.search(rhs):
+                        cur_qf32_hazards.append({
+                            "addr": f"0x{q_addr:x}",
+                            "kind": "cur_to_qf32",
+                            "insn": f"{c_reg}.cur = vmem({c_mexpr}) | {q_insn}",
+                        })
+                    elif is_stk and any_in_re.search(rhs):
+                        cur_qf32_hazards.append({
+                            "addr": f"0x{q_addr:x}",
+                            "kind": "cur_stack_to_qf",
+                            "insn": f"{c_reg}.cur = vmem({c_mexpr}) | {q_insn}",
+                        })
+
         if pkt_cond_jmp and live_qf32:
             qf32_branch_risks += 1
 
@@ -814,6 +1045,9 @@ def audit_function(
         ieee_fp_errata=ieee_fp_errata,
         wgt_ctrl_overflow=wgt_ctrl_overflow,
         qf32_vror_errata=qf32_vror_errata,
+        xqf32_untyped_hazards=xqf32_untyped_hazards,
+        cur_qf32_hazards=cur_qf32_hazards,
+        raw_qf16_5082_traps=raw_qf16_5082_traps,
         qf32_branch_risks=qf32_branch_risks,
         calls_mips_bw=calls_mips_bw,
         inner_spills=len(inner_spill_addrs),
@@ -841,6 +1075,23 @@ def audit_function(
             f"horizontal reduction(s) without intervening `V*.sf = V*.qf32` "
             f"(first @ {qf32_vror_errata[0]['addr']}: 0x00000080 zero-poison -> 1e31/1e33 on v79/v81!)"
         )
+    if xqf32_untyped_hazards:
+        fa.issues.append(
+            f"{len(xqf32_untyped_hazards)} XQF32 untyped hazard(s) on live qf32/qf16 register(s) "
+            f"(first @ {xqf32_untyped_hazards[0]['addr']} [{xqf32_untyped_hazards[0]['regs']}]: "
+            f"{xqf32_untyped_hazards[0]['insn']})"
+        )
+    if cur_qf32_hazards:
+        fa.issues.append(
+            f"{len(cur_qf32_hazards)} <v81 .cur->.qf32/spill hazard(s) "
+            f"(first @ {cur_qf32_hazards[0]['addr']} [{cur_qf32_hazards[0]['kind']}]: "
+            f"{cur_qf32_hazards[0]['insn']})"
+        )
+    if raw_qf16_5082_traps:
+        fa.issues.append(
+            f"{len(raw_qf16_5082_traps)} raw 0x5082 qf16 constant miscompile trap(s) "
+            f"(first @ {raw_qf16_5082_traps[0]['addr']}: {raw_qf16_5082_traps[0]['insn']})"
+        )
     if calls_mips_bw:
         fa.issues.append(
             "Calls `HAP_power_set_mips_bw` — drops SM8850 core clock 2112 -> 1824 MHz (#25)!"
@@ -850,10 +1101,14 @@ def audit_function(
             f"{qf32_branch_risks} cond-branch(es) with live qf32 reg (Tools 21.0.04 #34016 PHI errata)"
         )
     if is_hot:
-        # Check rules: enforce zero inner-loop spills on EVERY hot / .S function!
+        # Check rules: enforce zero inner-loop spills & <0xf80 frame on EVERY hot / .S function!
         if fa.inner_spills > 0:
             fa.issues.append(
                 f"{fa.inner_spills} stack spill(s) inside inner loop ({fa.inner_vector_spills} HVX vector spills)"
+            )
+        if fa.allocframe_bytes >= HOT_ALLOCFRAME_LIMIT_BYTES:
+            fa.issues.append(
+                f"hot-kernel allocframe=0x{fa.allocframe_bytes:x} ({fa.allocframe_bytes} B) >= 0xf80 HVX spill guard"
             )
         if fa.outer_spills > 0:
             fa.warnings.append(f"{fa.outer_spills} stack access(es) in outer loop")
@@ -865,8 +1120,11 @@ def audit_function(
             fa.warnings.append(f"Low VLIW density ({fa.avg_insns_per_pkt:.2f} insns/pkt)")
         fa.status = "FAIL" if fa.issues else "PASS"
     else:
+        # Hazard 1: enforce ZERO HVX vector stack spills inside inner loops across ALL functions!
         if fa.inner_vector_spills > 0:
-            fa.warnings.append(f"{fa.inner_vector_spills} HVX vector spill(s) in non-hot inner loop")
+            fa.issues.append(
+                f"{fa.inner_vector_spills} HVX vector stack spill(s) inside inner loop (vmem r29/r30#-)"
+            )
         fa.status = "FAIL" if fa.issues else "INFO"
 
     return fa
@@ -997,8 +1255,9 @@ def run_audit(
     strict_needed: bool = False,
     max_frame_bytes: int = 16384,
     extra_hot_patterns: Optional[Sequence[str]] = None,
+    expected_arch: str = "auto",
 ) -> Tuple[bool, Dict[str, object], str]:
-    elf_ok, elf_msg = check_elf_v81(readelf_text)
+    elf_ok, elf_msg, arch_code = check_elf_arch(readelf_text, expected_arch=expected_arch)
     needed_libs = check_elf_needed(readelf_text)
     src_errors, src_warnings = audit_dsp_sources_errata(src_dir)
     asm_syms = scan_asm_source_symbols(asm_dir)
@@ -1015,7 +1274,7 @@ def run_audit(
             )
         )
 
-    func_audits = [audit_function(n, a, pkts, asm_syms, rules) for n, a, pkts in parsed]
+    func_audits = [audit_function(n, a, pkts, asm_syms, rules, arch_code=arch_code) for n, a, pkts in parsed]
     found_names = {f.name for f in func_audits}
     missing_asm_syms = sorted(s for s in asm_syms if s not in found_names)
 
@@ -1055,12 +1314,25 @@ def run_audit(
     report = {
         "target": target_label,
         "passed": passed,
+        "elf_arch_ok": elf_ok,
+        "elf_arch_code": f"0x{arch_code:x}" if arch_code is not None else None,
         "elf_v81_ok": elf_ok,
         "elf_message": elf_msg,
         "elf_needed_libs": needed_libs,
         "src_errata_errors": src_errors,
         "src_errata_warnings": src_warnings,
         "total_functions": len(func_audits),
+        "total_l2fetch": sum(f.total_l2fetch for f in func_audits),
+        "hazard_summary": {
+            "inner_hvx_spills": sum(f.inner_vector_spills for f in func_audits),
+            "hot_allocframe_ge_0xf80": sum(
+                1 for f in func_audits
+                if (f.families or f.from_asm_source) and f.allocframe_bytes >= HOT_ALLOCFRAME_LIMIT_BYTES
+            ),
+            "xqf32_untyped": sum(len(f.xqf32_untyped_hazards) for f in func_audits),
+            "cur_qf32_lt_v81": sum(len(f.cur_qf32_hazards) for f in func_audits),
+            "raw_qf16_5082": sum(len(f.raw_qf16_5082_traps) for f in func_audits),
+        },
         "missing_asm_symbols": missing_asm_syms,
         "failures": failures,
         "families": family_reports,
@@ -1182,13 +1454,118 @@ Disassembly of section .text:
     ok_bf, rep_bf, _ = run_audit(big_frame, hdr_v81, "synthetic_bigframe.so")
     assert not ok_bf and any("allocframe=" in f for f in rep_bf["failures"]), rep_bf["failures"]
 
-    print("[PASS] check_asm.py self-test: all 12 assertions passed (incl. #25/#71/#76 SM8850 silicon errata).")
+    # Triple-ELF arch checks: v79 (0x79), v81 (0x81), and v85 (0x85) MUST all pass in auto & explicit modes!
+    hdr_v79 = "  Machine:                           Qualcomm Hexagon\n  Flags:                             0x79\n"
+    hdr_v85 = "  Machine:                           Qualcomm Hexagon\n  Flags:                             0x85\n"
+    for aname, hdr in (("v79", hdr_v79), ("v81", hdr_v81), ("v85", hdr_v85)):
+        ok_a, rep_a, _ = run_audit(clean_disasm, hdr, f"synthetic_{aname}.so", expected_arch=aname)
+        assert ok_a, f"Expected clean {aname} to pass: {rep_a['failures']}"
+        ok_auto, rep_auto, _ = run_audit(clean_disasm, hdr, f"synthetic_{aname}_auto.so", expected_arch="auto")
+        assert ok_auto, f"Expected clean {aname} auto to pass: {rep_auto['failures']}"
+    ok_mm, rep_mm, _ = run_audit(clean_disasm, hdr_v79, "synthetic_mismatch.so", expected_arch="v85")
+    assert not ok_mm and any("v85" in f for f in rep_mm["failures"]), rep_mm["failures"]
+
+    # Hazard 1a: hot kernel allocframe >= 0xf80 (HVX spill frame guard)
+    hot_bigf = clean_disasm.replace(
+        "1200:\t04 c0 02 60\t6002c004 { \tloop0(0x1204,r2) }",
+        "11fc:\t00 00 00 00\t00000000 { \tallocframe(#0xf80) }\n    1200:\t04 c0 02 60\t6002c004 { \tloop0(0x1204,r2) }",
+    )
+    ok_h1a, rep_h1a, _ = run_audit(hot_bigf, hdr_v81, "synthetic_h1a.so", expected_arch="v81")
+    assert not ok_h1a and any("0xf80" in f for f in rep_h1a["failures"]), rep_h1a["failures"]
+
+    # Hazard 1b: non-hot C function with inner-loop HVX vector spill MUST FAIL
+    cold_vspill = clean_disasm + (
+        "\n00001500 <cold_c_helper>:\n"
+        "    1500:\t04 c0 02 60\t6002c004 { \tloop0(0x1504,r2) }\n"
+        "    1504:\t02 c1 3d 28\t283dc102 { \tvmem(r29+#0x0) = v2 }  :endloop0\n"
+        "    1508:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h1b, rep_h1b, _ = run_audit(cold_vspill, hdr_v81, "synthetic_h1b.so", expected_arch="v81")
+    assert not ok_h1b and any("HVX vector stack spill" in f for f in rep_h1b["failures"]), rep_h1b["failures"]
+
+    # Hazard 2: XQF32 untyped hazard (vmux/vror reading live qf32 without .sf conversion!)
+    xqf_bad = clean_disasm + (
+        "\n00001600 <xqf32_bug>:\n"
+        "    1600:\t00 00 00 00\t00000000 { \tv4.qf32 = vmpy(v0.sf,v1.sf) }\n"
+        "    1604:\t00 00 00 00\t00000000 { \tv5 = vmux(q0,v4,v2) }\n"
+        "    1608:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h2, rep_h2, _ = run_audit(xqf_bad, hdr_v81, "synthetic_xqf32.so", expected_arch="v81")
+    assert not ok_h2 and any("XQF32 untyped hazard" in f for f in rep_h2["failures"]), rep_h2["failures"]
+    # Valid: converting v4.sf = v4.qf32 before vmux MUST PASS
+    xqf_ok = xqf_bad.replace(
+        "1604:\t00 00 00 00\t00000000 { \tv5 = vmux(q0,v4,v2) }",
+        "1602:\t00 00 00 00\t00000000 { \tv4.sf = v4.qf32 }\n    1604:\t00 00 00 00\t00000000 { \tv5 = vmux(q0,v4,v2) }",
+    )
+    ok_h2p, rep_h2p, _ = run_audit(xqf_ok, hdr_v81, "synthetic_xqf32_ok.so", expected_arch="v81")
+    assert ok_h2p, f"Valid qf32->sf before vmux falsely flagged: {rep_h2p['failures']}"
+
+    # Valid: .new store of same-packet non-qf vector overwriting old qf32 MUST PASS;
+    #        .new store of same-packet qf32 MUST FAIL!
+    xqf_new_ok = clean_disasm + (
+        "\n00001640 <xqf32_new_ok>:\n"
+        "    1640:\t00 00 00 00\t00000000 { \tv4.qf32 = vmpy(v0.sf,v1.sf) }\n"
+        "    1644:\t00 00 00 00\t00000000 { \tv4 = vand(q0,r2)\n"
+        "    1648:\t00 00 00 00\t00000000   \tvmem(r29+#0x1) = v4.new }\n"
+        "    164c:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h2n, rep_h2n, _ = run_audit(xqf_new_ok, hdr_v79, "synthetic_xqf32_new_ok.so", expected_arch="v79")
+    assert ok_h2n, f"Valid .new store of overwritten non-qf reg falsely flagged: {rep_h2n['failures']}"
+    xqf_new_bad = clean_disasm + (
+        "\n00001680 <xqf32_new_bad>:\n"
+        "    1680:\t00 00 00 00\t00000000 { \tv4.qf32 = vmpy(v0.sf,v1.sf)\n"
+        "    1684:\t00 00 00 00\t00000000   \tvmem(r29+#0x1) = v4.new }\n"
+        "    1688:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h2nb, rep_h2nb, _ = run_audit(xqf_new_bad, hdr_v79, "synthetic_xqf32_new_bad.so", expected_arch="v79")
+    assert not ok_h2nb and any("XQF32 untyped hazard" in f for f in rep_h2nb["failures"]), rep_h2nb["failures"]
+
+    # Hazard 3: <v81 (v79) .cur->.qf32 spill hazard MUST FAIL on v79 (both stack .cur->qf and any .cur->.qf32 input)!
+    cur_bad = clean_disasm + (
+        "\n00001700 <cur_qf32_bug>:\n"
+        "    1700:\t00 00 00 00\t00000000 { \tv1:0.qf32 = vmpy(v3.hf,v20.hf)\n"
+        "    1704:\t00 00 00 00\t00000000   \tv20.cur = vmem(r29+#0x2) }\n"
+        "    1708:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h3, rep_h3, _ = run_audit(cur_bad, hdr_v79, "synthetic_cur_v79.so", expected_arch="v79")
+    assert not ok_h3 and any(".cur->.qf32/spill hazard" in f for f in rep_h3["failures"]), rep_h3["failures"]
+    cur_qf_in = clean_disasm + (
+        "\n00001740 <cur_qf32_input_bug>:\n"
+        "    1740:\t00 00 00 00\t00000000 { \tv4.cur = vmem(r1++#0x1)\n"
+        "    1744:\t00 00 00 00\t00000000   \tv6.qf32 = vadd(v4.qf32,v5.sf) }\n"
+        "    1748:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h3b, rep_h3b, _ = run_audit(cur_qf_in, hdr_v79, "synthetic_cur_qfin_v79.so", expected_arch="v79")
+    assert not ok_h3b and any(".cur->.qf32/spill hazard" in f for f in rep_h3b["failures"]), rep_h3b["failures"]
+    # Valid on v79: non-stack IEEE .sf .cur load feeding vmpy(.sf,.sf) MUST PASS!
+    cur_sf_ok = clean_disasm + (
+        "\n00001780 <cur_ieee_sf_ok>:\n"
+        "    1780:\t00 00 00 00\t00000000 { \tv4.cur = vmem(r1++#0x1)\n"
+        "    1784:\t00 00 00 00\t00000000   \tv6.qf32 = vmpy(v4.sf,v5.sf) }\n"
+        "    1788:\t00 00 00 00\t00000000 { \tv6.sf = v6.qf32 }\n"
+        "    178c:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h3p, rep_h3p, _ = run_audit(cur_sf_ok, hdr_v79, "synthetic_cur_sf_ok_v79.so", expected_arch="v79")
+    assert ok_h3p, f"Valid non-stack .cur IEEE .sf load falsely flagged on v79: {rep_h3p['failures']}"
+
+    # Hazard 4: Raw 0x5082 qf16 constant miscompile trap MUST FAIL on all arches!
+    trap_5082 = clean_disasm + (
+        "\n00001800 <qf16_5082_bug>:\n"
+        "    1800:\t00 00 00 00\t00000000 { \tr2 = ##0x50825082 }\n"
+        "    1804:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_h4, rep_h4, _ = run_audit(trap_5082, hdr_v85, "synthetic_5082.so", expected_arch="v85")
+    assert not ok_h4 and any("0x5082" in f for f in rep_h4["failures"]), rep_h4["failures"]
+
+    print("[PASS] check_asm.py self-test: all 26 assertions passed (v79/v81/v85 + 4 LLVM-21 silicon hazards + #25/#71/#76).")
     return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Static Hexagon v81 assembly & spill auditor.")
+    ap = argparse.ArgumentParser(description="Static Hexagon v79/v81/v85 assembly & 4-hazard ELF auditor.")
     ap.add_argument("elf", nargs="?", help="Path to Hexagon ELF (.so / .o / .a)")
+    ap.add_argument("--arch", choices=["auto", "v79", "v81", "v85"], default="auto",
+                    help="Expected Hexagon architecture (auto accepts v79/v81/v85 and auto-selects --mcpu)")
     ap.add_argument("--disasm", help="Path to existing hexagon-llvm-objdump -d text file")
     ap.add_argument("--asm-dir", help="Path to dsp/asm directory to verify all .globl symbols appear in ELF")
     ap.add_argument("--src-dir", help="Path to dsp/ source directory for #25 SM8850 uDMA/power/errata static checks")
@@ -1221,7 +1598,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not p.exists():
             print(f"[ERROR] File not found: {p}", file=sys.stderr)
             return 2
-        disasm_text, readelf_text = disassemble_elf(p, use_docker=args.use_docker)
+        disasm_text, readelf_text = disassemble_elf(p, use_docker=args.use_docker, arch=args.arch)
         target_label = str(p)
         if args.dump_disasm:
             dp = Path(args.dump_disasm)
@@ -1241,6 +1618,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         strict_needed=args.strict_needed,
         max_frame_bytes=args.max_frame_bytes,
         extra_hot_patterns=args.hot,
+        expected_arch=args.arch,
     )
 
     print(md)

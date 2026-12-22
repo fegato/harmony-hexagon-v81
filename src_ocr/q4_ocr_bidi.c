@@ -625,3 +625,462 @@ char *q4_ocr_bidi_logical_from_visual(const char *visual_utf8) {
     free(cands[2]);
     return res;
 }
+
+static bool is_arabic_indic_digit_utf8(const uint8_t *p) {
+    /* U+0660..U+0669 in UTF-8: 0xD9 0xA0..0xA9 */
+    return (p[0] == 0xD9u && p[1] >= 0xA0u && p[1] <= 0xA9u);
+}
+
+static bool is_arabic_sep_utf8(const uint8_t *p) {
+    /* U+060C (0xD8 0x8C), U+066B (0xD9 0xAB), U+066C (0xD9 0xAC) */
+    return (p[0] == 0xD8u && p[1] == 0x8Cu) ||
+           (p[0] == 0xD9u && (p[1] == 0xABu || p[1] == 0xACu));
+}
+
+void q4_ocr_normalize_arabic_decimals(char *utf8_inplace) {
+    if (!utf8_inplace) return;
+    uint8_t *s = (uint8_t *)utf8_inplace;
+    const size_t len = strlen(utf8_inplace);
+    /* Both U+060C (Arabic comma: 0xD8 0x8C) and U+066B (Arabic decimal: 0xD9 0xAB)
+     * are exact 2-byte UTF-8 sequences. Preserve existing U+066B/U+066C untouched,
+     * and recover U+060C sandwiched directly between Arabic-Indic digits with
+     * 1..2 fractional digits (not spaced lists "١، ٢" and not 3-digit thousands
+     * groups "١،٠٠٠") into U+066B. */
+    for (size_t i = 2u; i + 3u < len; i++) {
+        if (s[i] != 0xD8u || s[i + 1u] != 0x8Cu) continue;
+        if (!is_arabic_indic_digit_utf8(s + i - 2u)) continue;
+        if (!is_arabic_indic_digit_utf8(s + i + 2u)) continue;
+
+        /* Allow preceding U+066C thousands separator, but stop on prior comma/decimal */
+        bool prev_sep = false;
+        size_t b = i - 2u;
+        while (b >= 2u) {
+            if (is_arabic_indic_digit_utf8(s + b - 2u) ||
+                (s[b - 2u] == 0xD9u && s[b - 1u] == 0xACu)) {
+                b -= 2u;
+            } else if (is_arabic_sep_utf8(s + b - 2u)) {
+                prev_sep = true;
+                break;
+            } else {
+                break;
+            }
+        }
+        if (prev_sep) continue;
+
+        /* Count trailing Arabic-Indic digits immediately after U+060C */
+        size_t f = i + 2u;
+        uint32_t frac_digits = 0u;
+        while (f + 1u < len && is_arabic_indic_digit_utf8(s + f)) {
+            frac_digits++;
+            f += 2u;
+        }
+        const bool next_sep = (f + 1u < len && is_arabic_sep_utf8(s + f));
+        if (!next_sep && frac_digits >= 1u && frac_digits <= 2u) {
+            s[i]      = 0xD9u;
+            s[i + 1u] = 0xABu;
+        }
+    }
+}
+
+/* =========================================================================
+ * Opt-in Uthmani -> Imla'i Arabic Script Normalizer (nuqta-ocr#6)
+ * ========================================================================= */
+
+static bool is_arabic_diacritic_cp(uint32_t cp) {
+    return (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u;
+}
+
+static bool is_uthmani_ignorable_mark(uint32_t cp) {
+    if (cp >= 0x06D6u && cp <= 0x06DCu) return true; /* Quranic waqf / pause marks */
+    if (cp == 0x06DDu || cp == 0x06DEu) return true; /* End of ayah / Rub el Hizb */
+    if (cp == 0x06DFu || cp == 0x06E0u) return true; /* Small high rounded/upright zero */
+    if (cp >= 0x06E2u && cp <= 0x06EDu) return true; /* Small high/low Quranic signs (excl. 0x06E1 sukun) */
+    return false;
+}
+
+static bool is_arabic_word_cp(uint32_t cp) {
+    return (cp >= 0x0621u && cp <= 0x064Au) ||
+           (cp >= 0x064Bu && cp <= 0x065Fu) ||
+           cp == 0x0670u || cp == 0x0671u ||
+           cp == 0x06A9u || cp == 0x06C0u || cp == 0x06C1u || cp == 0x06C3u || cp == 0x06CCu ||
+           (cp >= 0x06D6u && cp <= 0x06EDu);
+}
+
+/* Strip diacritics & tatweel from a normalized word skeleton to check defective-alef
+ * modern Imla'i spellings (where U+0670 dagger alef is silent/omitted in Imla'i,
+ * e.g. الرحمن, هذا, هذه, هؤلاء, ذلك, لكن, اله, الله, طه). */
+static bool is_defective_alef_imlai_word(const uint32_t *word, size_t wlen) {
+    uint32_t skel[32];
+    size_t sl = 0u;
+    for (size_t i = 0u; i < wlen && sl < 31u; i++) {
+        uint32_t c = word[i];
+        if (c == 0x0671u) c = 0x0627u;
+        if (c == 0x0640u || is_arabic_diacritic_cp(c) || is_uthmani_ignorable_mark(c) || c == 0x06E1u) {
+            continue;
+        }
+        if (c == 0x0623u || c == 0x0625u || c == 0x0622u) c = 0x0627u;
+        skel[sl++] = c;
+    }
+    /* Optional single-letter prefixed clitics: و (0648), ف (0641), ب (0628), ك (0643), ل (0644) */
+    size_t off = 0u;
+    if (sl >= 3u && (skel[0] == 0x0648u || skel[0] == 0x0641u || skel[0] == 0x0628u ||
+                     skel[0] == 0x0643u || skel[0] == 0x0644u)) {
+        /* Check both raw and clitic-stripped forms below */
+    }
+    static const uint32_t k_rhmn[]  = { 0x0627u, 0x0644u, 0x0631u, 0x062Du, 0x0645u, 0x0646u }; /* الرحمن */
+    static const uint32_t k_rhmn2[] = { 0x0631u, 0x062Du, 0x0645u, 0x0646u };                   /* رحمن */
+    static const uint32_t k_haza[]  = { 0x0647u, 0x0630u, 0x0627u };                            /* هذا */
+    static const uint32_t k_hazi[]  = { 0x0647u, 0x0630u, 0x0647u };                            /* هذه */
+    static const uint32_t k_hzn[]   = { 0x0647u, 0x0630u, 0x0646u };                            /* هذن */
+    static const uint32_t k_haul[]  = { 0x0647u, 0x0624u, 0x0644u, 0x0627u, 0x0621u };          /* هؤلاء */
+    static const uint32_t k_zalik[] = { 0x0630u, 0x0644u, 0x0643u };                            /* ذلك */
+    static const uint32_t k_zalkm[] = { 0x0630u, 0x0644u, 0x0643u, 0x0645u };                   /* ذلكم */
+    static const uint32_t k_lkn[]   = { 0x0644u, 0x0643u, 0x0646u };                            /* لكن */
+    static const uint32_t k_ilah[]  = { 0x0627u, 0x0644u, 0x0647u };                            /* اله */
+    static const uint32_t k_allah[] = { 0x0627u, 0x0644u, 0x0644u, 0x0647u };                   /* الله */
+    static const uint32_t k_lilah[] = { 0x0644u, 0x0644u, 0x0647u };                            /* لله */
+    static const uint32_t k_taha[]  = { 0x0637u, 0x0647u };                                     /* طه */
+
+    struct { const uint32_t *seq; size_t len; } tbl[] = {
+        { k_rhmn, 6u }, { k_rhmn2, 4u }, { k_haza, 3u }, { k_hazi, 3u }, { k_hzn, 3u },
+        { k_haul, 5u }, { k_zalik, 3u }, { k_zalkm, 4u }, { k_lkn, 3u },
+        { k_ilah, 3u }, { k_allah, 4u }, { k_lilah, 3u }, { k_taha, 2u }
+    };
+
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            if (sl >= 3u && (skel[0] == 0x0648u || skel[0] == 0x0641u || skel[0] == 0x0628u ||
+                             skel[0] == 0x0643u || skel[0] == 0x0644u)) {
+                off = 1u;
+            } else {
+                break;
+            }
+        }
+        const size_t rem = sl - off;
+        for (size_t t = 0u; t < sizeof(tbl) / sizeof(tbl[0]); t++) {
+            if (rem == tbl[t].len && memcmp(skel + off, tbl[t].seq, rem * sizeof(uint32_t)) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+char *q4_ocr_normalize_uthmani_to_imlai(const char *utf8) {
+    if (!utf8) return NULL;
+    size_t n = 0u;
+    uint32_t *cps = utf8_to_cps(utf8, &n);
+    if (!cps) return NULL;
+
+    uint32_t *out = (uint32_t *)malloc((n * 2u + 4u) * sizeof(uint32_t));
+    if (!out) { free(cps); return NULL; }
+    size_t m = 0u;
+
+    size_t i = 0u;
+    while (i < n) {
+        if (!is_arabic_word_cp(cps[i])) {
+            uint32_t cp = cps[i++];
+            if (cp == ' ') {
+                if (m > 0u && out[m - 1u] != ' ') out[m++] = ' ';
+            } else {
+                out[m++] = cp;
+            }
+            continue;
+        }
+
+        const size_t wstart = i;
+        while (i < n && is_arabic_word_cp(cps[i])) i++;
+        const size_t wlen = i - wstart;
+        const uint32_t *w = cps + wstart;
+        const bool keep_defective = is_defective_alef_imlai_word(w, wlen);
+
+        for (size_t k = 0u; k < wlen; k++) {
+            uint32_t cp = w[k];
+            if (is_uthmani_ignorable_mark(cp)) continue;
+            if (cp == 0x0640u) continue; /* Tatweel / kashida carrier */
+
+            /* Uthmani small-high-khah sukun -> standard Imla'i sukun */
+            if (cp == 0x06E1u) { out[m++] = 0x0652u; continue; }
+            /* Alef Wasla -> standard Alef */
+            if (cp == 0x0671u) { out[m++] = 0x0627u; continue; }
+            /* Persian/Uthmani variants -> standard Arabic */
+            if (cp == 0x06A9u) { out[m++] = 0x0643u; continue; }
+            if (cp == 0x06C0u || cp == 0x06C1u) { out[m++] = 0x0647u; continue; }
+            if (cp == 0x06C3u) { out[m++] = 0x0629u; continue; }
+            if (cp == 0x06CCu) {
+                /* Farsi/dotless yeh: if followed by U+0670 -> Alef Maksura, else Yeh */
+                const bool next_dagger = (k + 1u < wlen && w[k + 1u] == 0x0670u);
+                out[m++] = next_dagger ? 0x0649u : 0x064Au;
+                continue;
+            }
+            if (cp == 0x0656u) { out[m++] = 0x0650u; continue; } /* subscript alef -> kasra */
+            if (cp == 0x0657u) { out[m++] = 0x064Fu; continue; } /* inverted damma -> damma */
+
+            /* Combining Maddah / Hamza above / Hamza below composition onto previous carrier */
+            if (cp == 0x0653u && m > 0u && out[m - 1u] == 0x0627u) {
+                out[m - 1u] = 0x0622u; /* ا + ٓ -> آ */
+                continue;
+            }
+            if (cp == 0x0654u && m > 0u) {
+                if (out[m - 1u] == 0x0627u) { out[m - 1u] = 0x0623u; continue; }
+                if (out[m - 1u] == 0x0648u) { out[m - 1u] = 0x0624u; continue; }
+                if (out[m - 1u] == 0x0649u || out[m - 1u] == 0x064Au) { out[m - 1u] = 0x0626u; continue; }
+            }
+            if (cp == 0x0655u && m > 0u && out[m - 1u] == 0x0627u) {
+                out[m - 1u] = 0x0625u; /* ا + ٕ -> إ */
+                continue;
+            }
+
+            /* Superscript Dagger Alef (U+0670) context-aware Imla'i resolution */
+            if (cp == 0x0670u) {
+                /* Find most recent base letter before diacritics in out[] */
+                size_t pb = m;
+                while (pb > 0u && is_arabic_diacritic_cp(out[pb - 1u])) pb--;
+                const uint32_t prev_base = (pb > 0u) ? out[pb - 1u] : 0u;
+
+                /* Find next base letter in w[] */
+                size_t nb = k + 1u;
+                while (nb < wlen && (is_arabic_diacritic_cp(w[nb]) || w[nb] == 0x0640u ||
+                                     is_uthmani_ignorable_mark(w[nb]))) {
+                    nb++;
+                }
+                const uint32_t next_base = (nb < wlen) ? w[nb] : 0u;
+
+                if (prev_base == 0x0649u || prev_base == 0x0627u) {
+                    /* مُوسَىٰ -> مُوسَى : keep Alef Maksura / Alef, drop dagger alef */
+                    continue;
+                }
+                if (prev_base == 0x0648u && (next_base == 0x0629u || next_base == 0x062Au)) {
+                    /* صَلَوٰة -> صَلَاة : replace carrier Waw with Alef */
+                    out[pb - 1u] = 0x0627u;
+                    continue;
+                }
+                if (keep_defective) {
+                    /* Defective-alef modern Imla'i word (الرحمن, هذا, ذلك, الله, etc.): drop dagger alef */
+                    continue;
+                }
+                /* General Uthmani dagger alef (العـٰلمين -> العالمين, كتـٰب -> كتاب, مـٰلك -> مالك) */
+                out[m++] = 0x0627u;
+                continue;
+            }
+
+            out[m++] = cp;
+        }
+    }
+
+    /* Trim leading/trailing ASCII spaces */
+    size_t s0 = 0u;
+    while (s0 < m && out[s0] == ' ') s0++;
+    while (m > s0 && out[m - 1u] == ' ') m--;
+
+    char *res = cps_to_utf8(out + s0, m - s0);
+    free(out);
+    free(cps);
+    return res;
+}
+
+/* =========================================================================
+ * 3-Margin Crop Consensus & Isolated Dash Helpers (waraqa#21-#24)
+ * ========================================================================= */
+
+static bool is_dash_or_rule_cp(uint32_t cp) {
+    return cp == '-' || cp == '_' || cp == '=' ||
+           cp == 0x0640u || cp == 0x2212u ||
+           (cp >= 0x2010u && cp <= 0x2015u);
+}
+
+bool q4_ocr_is_isolated_dash(const char *utf8) {
+    if (!utf8 || !utf8[0]) return false;
+    size_t n = 0u;
+    uint32_t *cps = utf8_to_cps(utf8, &n);
+    if (!cps) return false;
+    uint32_t n_dash = 0u;
+    bool ok = true;
+    for (size_t i = 0u; i < n; i++) {
+        const uint32_t cp = cps[i];
+        if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n') continue;
+        if (is_dash_or_rule_cp(cp)) {
+            n_dash++;
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    free(cps);
+    return ok && (n_dash >= 1u && n_dash <= 4u);
+}
+
+bool q4_ocr_text_needs_margin_reread(const char *utf8, float conf) {
+    if (!utf8 || !utf8[0]) return false;
+    if (q4_ocr_is_isolated_dash(utf8)) return true;
+
+    size_t n = 0u;
+    uint32_t *cps = utf8_to_cps(utf8, &n);
+    if (!cps) return false;
+    bool has_digit = false;
+    bool has_sep_or_dash = false;
+    uint32_t n_nonws = 0u;
+    uint32_t n_letters = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const uint32_t cp = cps[i];
+        if (cp == ' ' || cp == '\t') continue;
+        n_nonws++;
+        if ((cp >= '0' && cp <= '9') || (cp >= 0x0660u && cp <= 0x0669u)) {
+            has_digit = true;
+        } else if (cp == 0x066Bu || cp == 0x066Cu || cp == 0x060Cu ||
+                   cp == '.' || cp == ',' || is_dash_or_rule_cp(cp)) {
+            has_sep_or_dash = true;
+        } else if ((cp >= 0x0621u && cp <= 0x064Au) ||
+                   (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
+            n_letters++;
+        }
+    }
+    free(cps);
+
+    /* Short numeric/decimal cells are sensitive to crop margin clipping of U+066B */
+    if (has_digit && n_nonws <= 18u && n_letters <= 6u && (has_sep_or_dash || conf < 0.96f)) {
+        return true;
+    }
+    /* Borderline short crops (never trigger on low-conf <0.72 upside-down garbage) */
+    if (conf >= 0.72f && conf < 0.88f && n_nonws <= 18u) {
+        return true;
+    }
+    return false;
+}
+
+static bool has_arabic_decimal_cp(const char *utf8) {
+    if (!utf8) return false;
+    const uint8_t *p = (const uint8_t *)utf8;
+    for (; *p; p++) {
+        if (p[0] == 0xD9u && p[1] == 0xABu) return true; /* U+066B */
+    }
+    return false;
+}
+
+static bool has_any_decimal_sep(const char *utf8) {
+    if (!utf8) return false;
+    const uint8_t *p = (const uint8_t *)utf8;
+    for (; *p; p++) {
+        if (p[0] == 0xD9u && p[1] == 0xABu) return true; /* U+066B */
+        if (p[0] == 0xD8u && p[1] == 0x8Cu) return true; /* U+060C */
+        if (p[0] == '.' || p[0] == ',') return true;
+    }
+    return false;
+}
+
+static void extract_digits_only(const char *utf8, char *out, size_t cap) {
+    size_t pos = 0u;
+    if (!utf8 || cap == 0u) { if (cap > 0u) out[0] = '\0'; return; }
+    const uint8_t *p = (const uint8_t *)utf8;
+    while (*p && pos + 1u < cap) {
+        if (*p >= '0' && *p <= '9') {
+            out[pos++] = (char)*p;
+            p++;
+        } else if (p[0] == 0xD9u && p[1] >= 0xA0u && p[1] <= 0xA9u) {
+            out[pos++] = (char)('0' + (p[1] - 0xA0u));
+            p += 2u;
+        } else {
+            p++;
+        }
+    }
+    out[pos] = '\0';
+}
+
+int q4_ocr_select_3margin_consensus(const char *texts[3],
+                                    const float confs[3],
+                                    int *out_best_idx,
+                                    bool *out_drop_dash) {
+    if (out_best_idx)  *out_best_idx  = 0;
+    if (out_drop_dash) *out_drop_dash = false;
+    if (!texts || !confs || !out_best_idx || !out_drop_dash) return Q4_OCR_ERR_ARG;
+
+    const char *t[3] = {
+        texts[0] ? texts[0] : "",
+        texts[1] ? texts[1] : "",
+        texts[2] ? texts[2] : ""
+    };
+
+    /* 1. Count exact text agreement & decimal separator presence */
+    int votes[3] = { 0, 0, 0 };
+    uint32_t n_dash = 0u;
+    uint32_t n_dec_any = 0u;
+    int best_u066b = -1;
+    char digs[3][32];
+    for (int i = 0; i < 3; i++) {
+        extract_digits_only(t[i], digs[i], sizeof(digs[i]));
+        if (q4_ocr_is_isolated_dash(t[i])) n_dash++;
+        if (has_any_decimal_sep(t[i])) n_dec_any++;
+        if (has_arabic_decimal_cp(t[i])) {
+            if (best_u066b < 0 || confs[i] > confs[best_u066b]) best_u066b = i;
+        }
+        for (int j = 0; j < 3; j++) {
+            if (t[i][0] != '\0' && strcmp(t[i], t[j]) == 0) votes[i]++;
+        }
+    }
+
+    /* 2. Arabic decimal separator (U+066B) protection when >=2 margins see a decimal
+     *    separator on identical digit payloads (e.g. tight clipped to ١٢٥٠, std/loose read ١٢٫٥٠). */
+    int best_idx = -1;
+    if (best_u066b >= 0 && n_dec_any >= 2u && digs[best_u066b][0] != '\0') {
+        uint32_t same_dig_dec = 0u;
+        for (int i = 0; i < 3; i++) {
+            if (has_any_decimal_sep(t[i]) && strcmp(digs[i], digs[best_u066b]) == 0) {
+                same_dig_dec++;
+            }
+        }
+        if (same_dig_dec >= 2u && confs[best_u066b] >= 0.72f) {
+            best_idx = best_u066b;
+        }
+    }
+
+    /* 3. Exact 2-of-3 or 3-of-3 text majority */
+    if (best_idx < 0) {
+        for (int i = 0; i < 3; i++) {
+            if (votes[i] >= 2 && t[i][0] != '\0') {
+                if (best_idx < 0 || confs[i] > confs[best_idx]) best_idx = i;
+            }
+        }
+    }
+
+    /* 4. No strict majority: prefer highest-confidence non-dash non-empty candidate */
+    if (best_idx < 0) {
+        for (int i = 0; i < 3; i++) {
+            if (t[i][0] == '\0' || q4_ocr_is_isolated_dash(t[i])) continue;
+            if (best_idx < 0 || confs[i] > confs[best_idx]) best_idx = i;
+        }
+    }
+    if (best_idx < 0) {
+        best_idx = 0;
+        for (int i = 1; i < 3; i++) {
+            if (confs[i] > confs[best_idx]) best_idx = i;
+        }
+    }
+
+    /* 5. Isolated-dash filter: suppress phantom horizontal rule artifacts (<2 dash votes
+     *    or low mean confidence < 0.75), while preserving real high-conf table dashes! */
+    if (q4_ocr_is_isolated_dash(t[best_idx])) {
+        float dash_csum = 0.0f;
+        for (int i = 0; i < 3; i++) {
+            if (q4_ocr_is_isolated_dash(t[i])) dash_csum += confs[i];
+        }
+        const float dash_mean = n_dash ? (dash_csum / (float)n_dash) : 0.0f;
+        if (n_dash < 2u || dash_mean < 0.75f) {
+            /* Fall back to strong non-dash candidate if available, else drop phantom dash */
+            int alt = -1;
+            for (int i = 0; i < 3; i++) {
+                if (t[i][0] != '\0' && !q4_ocr_is_isolated_dash(t[i]) && confs[i] >= 0.65f) {
+                    if (alt < 0 || confs[i] > confs[alt]) alt = i;
+                }
+            }
+            if (alt >= 0) {
+                best_idx = alt;
+                *out_drop_dash = false;
+            } else {
+                *out_drop_dash = true;
+            }
+        }
+    }
+
+    *out_best_idx = best_idx;
+    return Q4_OCR_OK;
+}

@@ -1943,6 +1943,8 @@ static void gpu_pin_fast_cores_begin(qcl_affinity_guard_t *gd) {
     for (int i = 0; i < 64 && i < CPU_SETSIZE; i++) {
         if (((mask >> i) & 1ULL) && CPU_ISSET(i, &gd->prev)) CPU_SET(i, &target);
     }
+    /* #1519: Keep hot GPU dispatch off cpu0 (IRQ core) whenever >= 2 target cores remain */
+    if (CPU_ISSET(0, &target) && CPU_COUNT(&target) >= 2) CPU_CLR(0, &target);
     if (CPU_COUNT(&target) == 0 || CPU_EQUAL(&target, &gd->prev)) return;
     if (sched_setaffinity(0, sizeof(target), &target) == 0) gd->active = true;
 }
@@ -4358,6 +4360,8 @@ static const q4_tier2_gpu_ops_t k_qcl_ops = {
     NULL,
     NULL,
     NULL,
+    NULL,
+    NULL,
     NULL
 };
 
@@ -4586,4 +4590,33 @@ void q4_tier2_gpu_get_pass_b_prof(const q4_tier2_gpu_t *gpu, q4_pass_b_gpu_prof_
 void q4_tier2_gpu_reset_pass_b_prof(q4_tier2_gpu_t *gpu) {
     if (!gpu || !gpu->ops || !gpu->ops->reset_pass_b_prof || !gpu->impl) return;
     gpu->ops->reset_pass_b_prof(gpu->impl);
+}
+
+bool q4_tier2_gpu_supports_qsa_tile(const q4_tier2_gpu_t *gpu, bool *out_tile_heap_active) {
+    if (out_tile_heap_active) *out_tile_heap_active = false;
+    if (!gpu || !gpu->ops || !gpu->ops->supports_qsa_tile || !gpu->impl) return false;
+    return gpu->ops->supports_qsa_tile(gpu->impl, out_tile_heap_active);
+}
+
+int q4_tier2_gpu_run_qsa_attn(q4_tier2_gpu_t *gpu,
+                              const float *q_f32,
+                              const void *k_raw,
+                              const void *v_raw,
+                              const uint16_t *scales_f16,
+                              const float *v_center,
+                              uint32_t m_tokens,
+                              uint32_t n_kv,
+                              uint32_t pos_start,
+                              uint32_t kv_fmt,
+                              bool causal,
+                              float attn_scale,
+                              float *o_f32,
+                              double *out_gpu_ms,
+                              bool *out_tile_heap_active) {
+    if (out_gpu_ms) *out_gpu_ms = 0.0;
+    if (out_tile_heap_active) *out_tile_heap_active = false;
+    if (!gpu || !gpu->ops || !gpu->ops->run_qsa_attn || !gpu->impl) return -1;
+    return gpu->ops->run_qsa_attn(gpu->impl, q_f32, k_raw, v_raw, scales_f16, v_center,
+                                  m_tokens, n_kv, pos_start, kv_fmt, causal, attn_scale,
+                                  o_f32, out_gpu_ms, out_tile_heap_active);
 }

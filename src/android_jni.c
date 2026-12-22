@@ -20,6 +20,7 @@
 #define _GNU_SOURCE
 #include "q4_runtime.h"
 #include "adpf_hint.h"
+#include "thermal_guard.h"
 
 #include <jni.h>
 #include <android/log.h>
@@ -45,12 +46,14 @@ typedef struct harmony_owned_cfg {
     char *engram_path;
     char *tokenizer_path;
     char *dflash2_path;
+    char *dfly2_path;
     char *vision_path;
     char *profile_path;
     char *kv_spill_path;
     char *prefix_cache_dir;
     char *state_cache_dir;
     char *dense_overlay_path;
+    char *lm_head_w2_path;
     char *dsp_lib_dir;
     char *bind_host;
     char *api_key;
@@ -63,12 +66,14 @@ static void harmony_owned_cfg_free(harmony_owned_cfg_t *c) {
     free(c->engram_path);
     free(c->tokenizer_path);
     free(c->dflash2_path);
+    free(c->dfly2_path);
     free(c->vision_path);
     free(c->profile_path);
     free(c->kv_spill_path);
     free(c->prefix_cache_dir);
     free(c->state_cache_dir);
     free(c->dense_overlay_path);
+    free(c->lm_head_w2_path);
     free(c->dsp_lib_dir);
     free(c->bind_host);
     free(c->api_key);
@@ -295,6 +300,36 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
             ocfg.dense_overlay_path = strdup(ov_env);
         }
     }
+    /* #1701 GAP-A03: Wire W2_LMHEAD (.q4sc) via Q4_LM_HEAD_W2_PATH env or trunk-matched sibling auto-discovery */
+    {
+        char w2_path_buf[1024];
+        const char *w2_env = getenv("Q4_LM_HEAD_W2_PATH");
+        const char *w2_en  = getenv("Q4_LM_HEAD_W2");
+        if (q4_resolve_sibling_lm_head_w2_path(ocfg.model_path, w2_env, w2_en,
+                                               w2_path_buf, sizeof(w2_path_buf))) {
+            ocfg.lm_head_w2_path = strdup(w2_path_buf);
+            LOGI("W2_LMHEAD sidecar enabled: %s", ocfg.lm_head_w2_path ? ocfg.lm_head_w2_path : "(oom)");
+        } else {
+            LOGI("W2_LMHEAD sidecar absent/disabled (Q4_LM_HEAD_W2_PATH=%s, Q4_LM_HEAD_W2=%s)",
+                 (w2_env && w2_env[0]) ? w2_env : "unset",
+                 (w2_en && w2_en[0]) ? w2_en : "unset");
+        }
+    }
+    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter via Q4_DFLY2_PATH or sibling discovery (JNI_COUNT=11 frozen!) */
+    bool dfly2_auto_discovered = false;
+    {
+        char dy_path_buf[1024];
+        const char *dy_env = getenv("Q4_DFLY2_PATH");
+        const char *dy_en  = getenv("Q4_DFLY2");
+        if (q4_resolve_sibling_dfly2_path(ocfg.model_path, dy_env, dy_en,
+                                          dy_path_buf, sizeof(dy_path_buf))) {
+            ocfg.dfly2_path       = strdup(dy_path_buf);
+            dfly2_auto_discovered = !(dy_env && dy_env[0]);
+            LOGI("EG-B5 Q4DY DFly2 enabled (%s): %s",
+                 dfly2_auto_discovered ? "sibling" : "env",
+                 ocfg.dfly2_path ? ocfg.dfly2_path : "(oom)");
+        }
+    }
 
     if (!ocfg.model_path) {
         LOGE("nativeStartServer: modelPath is null or empty");
@@ -315,6 +350,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.engram_path       = ocfg.engram_path;
     ecfg.tokenizer_path    = ocfg.tokenizer_path;
     ecfg.dflash2_path      = ocfg.dflash2_path;
+    ecfg.dfly2_path        = ocfg.dfly2_path;
     ecfg.vision_path       = ocfg.vision_path;
     ecfg.expert_profile_in = ocfg.profile_path;
     ecfg.max_context       = q4_clamp_max_context((int32_t)maxContext);
@@ -351,15 +387,25 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
         ecfg.prefill_chunk = jni_prefill_chunk;
     }
-    /* #722 Android v0.4.0: resolve HARMONY_PREFILL_MODE + HARMONY_K_SUPER + HARMONY_PREFILL_GPU_SHARE
-     * (forces prefill_gpu_share=0 Solo NPU when two-pass is selected; preserves K=128 gpu=55% default!) */
-    q4_resolve_jni_prefill_env(getenv("HARMONY_PREFILL_MODE"),
-                               getenv("HARMONY_K_SUPER"),
-                               getenv("HARMONY_PREFILL_GPU_SHARE"),
-                               55u,
-                               &ecfg.prefill_mode,
-                               &ecfg.k_super,
-                               &ecfg.prefill_gpu_share);
+    /* #722 Android v0.4.0 + #1701 GAP-A04: resolve HARMONY_PREFILL_MODE + HARMONY_K_SUPER/Q4_K_SUPER (incl. 2048!)
+     * + HARMONY_PREFILL_GPU_SHARE + Q4_GPU_PASS_B ("1"|"auto" -> Vulkan Pass-B for P>=512, "0" -> opt-out). */
+    {
+        const char *ks_env = getenv("HARMONY_K_SUPER");
+        if (!ks_env || !ks_env[0]) ks_env = getenv("Q4_K_SUPER");
+        q4_resolve_jni_prefill_env(getenv("HARMONY_PREFILL_MODE"),
+                                   ks_env,
+                                   getenv("HARMONY_PREFILL_GPU_SHARE"),
+                                   55u,
+                                   &ecfg.prefill_mode,
+                                   &ecfg.k_super,
+                                   &ecfg.prefill_gpu_share);
+        const char *gpb_env = getenv("Q4_GPU_PASS_B");
+        if (!gpb_env || !gpb_env[0]) gpb_env = getenv("HARMONY_GPU_PASS_B");
+        if (gpb_env && gpb_env[0]) {
+            ecfg.gpu_pass_b          = q4_parse_gpu_pass_b_env(gpb_env);
+            ecfg.gpu_pass_b_explicit = true;
+        }
+    }
     /* Wave-15B: Opt-in .q4state v2 UFS prefix cache via HARMONY_STATE_CACHE_DIR/MAX_MB (0 B when unset!) */
     if (ocfg.state_cache_dir) {
         ecfg.state_cache_dir    = ocfg.state_cache_dir;
@@ -371,6 +417,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.prefix_cache_max_entries = 8u;
     /* BS-A5: Optional runtime .q4sc dense attention overlay (+0 B RAM, fail-closed). */
     ecfg.dense_overlay_path       = ocfg.dense_overlay_path;
+    /* #1701 GAP-A03: Optional C2A 2-bit FWHT-128 LM-head shortlist sidecar (+0 B RAM when absent). */
+    ecfg.lm_head_w2_path          = ocfg.lm_head_w2_path;
     /* BS-S4: 16 GB RAM (>= 14.5 GiB) + 100%-RAM-resident guard for optional HARMONY_MOE_TOP_K > 8.
      * #638/#643: Enable 2-slot in-RAM Q4PC LRU in Play APK when MemTotal >= 14.5 GiB & MemAvail >= 640 MiB
      * (override via HARMONY_PREFIX_CACHE_RAM_SLOTS=0..4; auto-evicts on memory pressure). */
@@ -402,21 +450,31 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_mode=%s(K=%u), prefill_chunk=%u, prefill_gpu_share=%u%%)",
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, dfly2=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%)",
          ecfg.max_context, ecfg.kv_resident_toks,
          ecfg.kv_spill_file ? "lazy" : "off",
          ecfg.prefix_cache_dir ? "on(8)" : "off",
          ecfg.state_cache_dir ? "v2" : "off",
          ecfg.state_cache_max_mb,
          ecfg.dense_overlay_path ? "on" : "off",
+         ecfg.lm_head_w2_path ? "on" : "off",
+         ecfg.dfly2_path ? "on" : "off",
          (unsigned)ecfg.moe_top_k,
          ecfg.ram_budget_mb, ecfg.lm_head_shortlist ? 1 : 0,
          ecfg.tier2_mode_explicit ? q4_tier2_mode_to_str(ecfg.tier2_mode) : "auto",
          q4_prefill_mode_to_str(ecfg.prefill_mode),
          ecfg.k_super,
+         ecfg.gpu_pass_b ? "on" : "off",
          ecfg.prefill_chunk, ecfg.prefill_gpu_share);
 
     q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (!eng && ecfg.dfly2_path && dfly2_auto_discovered) {
+        LOGW("EG-B5: auto-discovered Q4DY DFly2 refused (missing DSP cap or VA); retrying cleanly without DFly2");
+        free(ocfg.dfly2_path);
+        ocfg.dfly2_path   = NULL;
+        ecfg.dfly2_path   = NULL;
+        eng = q4_engine_open(&ecfg);
+    }
     if (!eng && ecfg.moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
         /* BS-S4 safe fallback: if UFS-offloaded model refused top_k > 8, retry cleanly with stock top-8 */
         LOGW("BS-S4: moe_top_k=%u refused (likely UFS-offloaded model); retrying cleanly with stock top-8",
@@ -448,12 +506,28 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     hcfg.host          = ocfg.bind_host ? ocfg.bind_host : "127.0.0.1";
     hcfg.port          = (port >= 0 && port <= 65535) ? (uint16_t)port : 8080u;
     hcfg.default_think = Q4_THINK_HIGH;
-    hcfg.default_spec  = (hw && hw->has_dflash2) ? Q4_SPEC_DFLASH2
-                       : ((hw && hw->has_mtp) ? Q4_SPEC_MTP : Q4_SPEC_OFF);
-    /* v2.0 M6: Auto-enable lossless K=8 spine tree on 16 GB RAM-resident devices (12 GB guarded) */
-    hcfg.default_draft_tree = (hw != NULL && hw->has_dflash2 &&
-                               q4_engine_supports_tree_verify(eng) &&
-                               jsi.mem_total_mb >= Q4_PREFIX_RAM_MIN_TOTAL_MB);
+    hcfg.default_spec  = (hw && hw->has_dflash2 && hw->has_dfly2) ? Q4_SPEC_AUTO
+                       : ((hw && hw->has_dflash2) ? Q4_SPEC_DFLASH2
+                       : ((hw && hw->has_dfly2) ? Q4_SPEC_DFLY2
+                       : ((hw && hw->has_mtp) ? Q4_SPEC_MTP : Q4_SPEC_OFF)));
+    /* v2.0 M6 + #1701 GAP-A04: Auto-enable lossless K=8 Astra/Spine tree on 16 GB RAM-resident devices
+     * (12 GB guarded unless HARMONY_DRAFT_TREE=1/true/on/auto; HARMONY_DRAFT_TREE=0/off opts out). */
+    {
+        bool def_tree = (hw != NULL && hw->has_dflash2 &&
+                         q4_engine_supports_tree_verify(eng) &&
+                         jsi.mem_total_mb >= Q4_PREFIX_RAM_MIN_TOTAL_MB);
+        const char *dt_env = getenv("HARMONY_DRAFT_TREE");
+        if (dt_env && dt_env[0]) {
+            if (strcmp(dt_env, "0") == 0 || strcasecmp(dt_env, "false") == 0 ||
+                strcasecmp(dt_env, "off") == 0 || strcasecmp(dt_env, "no") == 0) {
+                def_tree = false;
+            } else if (strcmp(dt_env, "1") == 0 || strcasecmp(dt_env, "true") == 0 ||
+                       strcasecmp(dt_env, "on") == 0 || strcasecmp(dt_env, "auto") == 0) {
+                def_tree = (hw != NULL && hw->has_dflash2 && q4_engine_supports_tree_verify(eng));
+            }
+        }
+        hcfg.default_draft_tree = def_tree;
+    }
     hcfg.idle_power_ms = 15000u;
     hcfg.api_key       = ocfg.api_key;
 
@@ -901,6 +975,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeIsSuspended(JNIEnv *env, jclas
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)vm;
     (void)reserved;
+    q4_runtime_init_env();
     return JNI_VERSION_1_6;
 }
 

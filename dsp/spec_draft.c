@@ -576,6 +576,52 @@ static void df_rmsnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+/* Wave 1K/150 D2b Part 1: Fused df_conv2_finish + residual add into H + next RMSNorm
+ * per row b while H[b, 0..2047] (8 KiB) stays hot in L1D! Eliminates 10 pool barriers
+ * and 10 [8x2048] DDR round-trips per 5-layer draft step (0-ULP bit-exact!). */
+typedef struct {
+    const float *X;
+    const float *dyn;
+    const float *base_w;
+    float       *H;
+    float       *norm_dst;    /* may alias H for final layer norm */
+    const float *lnw;
+    uint32_t     dyn_col_off;
+    uint32_t     blk_sz;
+    float        eps;
+    int          p1;
+    int          use_r;
+} df_conv2_rmsnorm_job_t;
+
+static void df_conv2_rmsnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const df_conv2_rmsnorm_job_t *j = (const df_conv2_rmsnorm_job_t *)arg;
+    for (uint32_t b = wid; b < j->blk_sz; b += nw) {
+        const float *db = j->dyn + (size_t)b * 512u + j->dyn_col_off;
+        float       *hb = j->H   + (size_t)b * 2048u;
+        const float *x0 = j->X   + (size_t)b * 2048u;
+        const float *x1 = (b >= 1u) ? (j->X + (size_t)(b - 1u) * 2048u) : NULL;
+#ifdef __hexagon__
+        if (!j->use_r) {
+            const float *const ptrs[5] = { x0, x1, j->base_w, j->base_w + 2048u, hb };
+            q4_hvx_df_conv2_f32_v81(hb, ptrs, db, db + 128u);
+        } else
+#endif
+        {
+            const float *b0 = j->base_w;
+            const float *b1 = j->base_w + 2048u;
+            const float *d0 = db;
+            const float *d1 = db + 128u;
+            for (uint32_t c = 0u; c < 2048u; c++) {
+                uint32_t g = c >> 4;
+                float acc = (b0[c] + d0[g]) * x0[c];
+                if (x1) acc += (b1[c] + d1[g]) * x1[c];
+                hb[c] += acc;
+            }
+        }
+        q4_rms_norm_f32(j->norm_dst + (size_t)b * 2048u, hb, j->lnw, 2048u, j->eps, j->p1, j->use_r);
+    }
+}
+
 int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                const uint32_t *positions, uint32_t n_toks,
                                uint32_t step_flags) {
@@ -962,9 +1008,15 @@ static void df_sel_succ_worker(void *arg, uint32_t wid, uint32_t nw) {
     const q4_tensor_view_t *cb = j->cb_s;
     const uint32_t qmode = cb->flags & Q4_QMODE_MASK;
     for (uint32_t idx = wid; idx < j->n_succ; idx += nw) {
+        const uint32_t cid = j->t16_ids[idx];
+        if (cid >= cb->n_rows) {
+            memset(j->succ_all + (size_t)idx * Q4_DF_SEL_RANK, 0,
+                   (size_t)Q4_DF_SEL_RANK * sizeof(float));
+            continue;
+        }
         int rc = q4_dequant_row_ref(cb->qtype, cb->layout_mode, qmode,
                                     cb->scale_exp_bias, cb->data, cb->plane_off,
-                                    j->t16_ids[idx], Q4_DF_SEL_RANK,
+                                    cid, Q4_DF_SEL_RANK,
                                     j->succ_all + (size_t)idx * Q4_DF_SEL_RANK);
         if (rc != Q4_OK) {
             int32_t zero = 0;
@@ -998,12 +1050,503 @@ static inline size_t df_arena_floats(const q4_engine_ctx_t *ctx) {
          + 512u + (size_t)Q4_DF_MAX_DRAFT * Q4_DF_SEL_RANK + 896u + n_b2k;
 }
 
-int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
-                                 uint32_t anchor_pos, uint32_t anchor_tok,
-                                 uint32_t ndraft, uint32_t step_flags,
-                                 float *fn_out, uint32_t *draft_toks_out,
-                                 float *draft_probs_out, q4_df2_top2_out_t *top2_out,
-                                 float *unary_logits_out) {
+/* Wave 1K/150 D4a (CHONK_DFLASH2_BELLMAN):
+ * Exact backward Bellman DP over [ndraft][16][16] CandidateSelector transition table:
+ *   V[ndraft][k] = 0.0f
+ *   V[i][p]      = max_k P[i][p][k] * (1.0f + V[i + 1][k])   for i = ndraft-1 .. 1
+ * Computes optimal expected future accepted draft tokens for every predecessor state
+ * (~1,792 FMAs < 5 us, 0 B extra RAM, 0.0 TV distance). */
+void q4_df2_bellman_dp_solve(const float *p_trans, uint32_t ndraft, float *v_dp) {
+    const uint32_t K = Q4_DF_SEL_TOP_K;
+    if (!p_trans || !v_dp || ndraft == 0u || ndraft > Q4_DF_MAX_DRAFT) return;
+    for (uint32_t k = 0u; k < K; k++) {
+        v_dp[(size_t)ndraft * K + k] = 0.0f;
+    }
+    for (uint32_t step = ndraft; step > 1u; step--) {
+        const uint32_t i = step - 1u; /* i = ndraft-1 .. 1 */
+        const float *v_nxt = v_dp + (size_t)(i + 1u) * K;
+        float       *v_cur = v_dp + (size_t)i * K;
+        for (uint32_t p = 0u; p < K; p++) {
+            const float *p_row = p_trans + ((size_t)i * K + p) * K;
+            float best_q = 0.0f;
+            for (uint32_t k = 0u; k < K; k++) {
+                const float pk = p_row[k];
+                if (pk > 0.0f) {
+                    const float qv = pk * (1.0f + v_nxt[k]);
+                    if (qv > best_q) best_q = qv;
+                }
+            }
+            v_cur[p] = best_q;
+        }
+    }
+}
+
+static int df_bellman_row_prob(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t prev_tok,
+                               uint32_t V_lm, int has_cb, int use_r,
+                               const uint32_t *t16_ids, const float *t16_vals,
+                               const float *hp, const float *succ_all,
+                               float *pred_row, float *succ_row, float *vp,
+                               float *p_out_16) {
+    const uint32_t K = Q4_DF_SEL_TOP_K;
+    if (has_cb) {
+        int rc = df_load_codebook_row(ctx, Q4_TID_DF_SEL_PRED_CB, prev_tok, pred_row);
+        if (rc != Q4_OK) return rc;
+        const float *hps = hp + (size_t)slot * Q4_DF_SEL_RANK;
+        for (uint32_t r = 0u; r < Q4_DF_SEL_RANK; r++) vp[r] = pred_row[r] * hps[r];
+    }
+    float sc[Q4_DF_SEL_TOP_K];
+    uint8_t valid[Q4_DF_SEL_TOP_K];
+    float max_sc = -FLT_MAX;
+    uint32_t nv = 0u;
+    for (uint32_t j = 0u; j < K; j++) {
+        const uint32_t idx  = slot * K + j;
+        const uint32_t cand = t16_ids[idx];
+        if (cand >= V_lm || !isfinite(t16_vals[idx]) || t16_vals[idx] <= -FLT_MAX) {
+            sc[j] = -FLT_MAX;
+            valid[j] = 0u;
+            p_out_16[j] = 0.0f;
+            continue;
+        }
+        float bi = 0.0f;
+        if (has_cb) {
+            const float *srow;
+            if (succ_all) {
+                srow = succ_all + (size_t)idx * Q4_DF_SEL_RANK;
+            } else {
+                int rc = df_load_codebook_row(ctx, Q4_TID_DF_SEL_SUCC_CB, cand, succ_row);
+                if (rc != Q4_OK) return rc;
+                srow = succ_row;
+            }
+#ifdef __hexagon__
+            if (!use_r) {
+                bi = q4_hvx_dot_f32_f32_v81(srow, vp, Q4_DF_SEL_RANK);
+            } else
+#endif
+            {
+                for (uint32_t r = 0u; r < Q4_DF_SEL_RANK; r++) bi += srow[r] * vp[r];
+            }
+        }
+        sc[j] = t16_vals[idx] + bi;
+        valid[j] = 1u;
+        if (nv == 0u || sc[j] > max_sc) max_sc = sc[j];
+        nv++;
+    }
+    if (nv > 0u) {
+        float z = 0.0f;
+        for (uint32_t j = 0u; j < K; j++) {
+            if (valid[j]) {
+                p_out_16[j] = expf(sc[j] - max_sc);
+                z += p_out_16[j];
+            }
+        }
+        const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+        for (uint32_t j = 0u; j < K; j++) {
+            if (valid[j]) p_out_16[j] *= inv_z;
+        }
+    }
+    return Q4_OK;
+}
+
+typedef struct {
+    q4_engine_ctx_t        *ctx;
+    const q4_tensor_view_t *cb_p;
+    const uint32_t         *t16_ids;
+    const float            *t16_vals;
+    const float            *hp;
+    const float            *succ_all;
+    float                  *p_trans;
+    uint32_t                ndraft;
+    uint32_t                V_lm;
+    int                     use_r;
+    int32_t                 err;
+} df_bellman_trans_job_t;
+
+static void df_bellman_trans_worker(void *arg, uint32_t wid, uint32_t nw) {
+    df_bellman_trans_job_t *j = (df_bellman_trans_job_t *)arg;
+    const uint32_t K = Q4_DF_SEL_TOP_K;
+    const uint32_t n_tasks = (j->ndraft > 1u) ? ((j->ndraft - 1u) * K) : 0u;
+    float *wbase    = j->ctx->worker_dq + (size_t)wid * 12288u;
+    float *pred_row = wbase;
+    float *vp       = wbase + Q4_DF_SEL_RANK;
+    const uint32_t qmode = j->cb_p->flags & Q4_QMODE_MASK;
+
+    for (uint32_t task = wid; task < n_tasks; task += nw) {
+        const uint32_t slot = 1u + (task / K);
+        const uint32_t p    = task % K;
+        float *p_out = j->p_trans + ((size_t)slot * K + p) * K;
+        const uint32_t prev_idx = (slot - 1u) * K + p;
+        const uint32_t prev_tok = j->t16_ids[prev_idx];
+        if (prev_tok >= j->V_lm || !isfinite(j->t16_vals[prev_idx]) || j->t16_vals[prev_idx] <= -FLT_MAX) {
+            memset(p_out, 0, (size_t)K * sizeof(float));
+            continue;
+        }
+        int rc = q4_dequant_row_ref(j->cb_p->qtype, j->cb_p->layout_mode, qmode,
+                                    j->cb_p->scale_exp_bias, j->cb_p->data, j->cb_p->plane_off,
+                                    prev_tok, Q4_DF_SEL_RANK, pred_row);
+        if (rc != Q4_OK) {
+            int32_t zero = 0;
+            (void)__atomic_compare_exchange_n(&j->err, &zero, rc, 0,
+                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            return;
+        }
+        const float *hps = j->hp + (size_t)slot * Q4_DF_SEL_RANK;
+        for (uint32_t r = 0u; r < Q4_DF_SEL_RANK; r++) vp[r] = pred_row[r] * hps[r];
+
+        float sc[Q4_DF_SEL_TOP_K];
+        uint8_t valid[Q4_DF_SEL_TOP_K];
+        float max_sc = -FLT_MAX;
+        uint32_t nv = 0u;
+        for (uint32_t k = 0u; k < K; k++) {
+            const uint32_t idx  = slot * K + k;
+            const uint32_t cand = j->t16_ids[idx];
+            if (cand >= j->V_lm || !isfinite(j->t16_vals[idx]) || j->t16_vals[idx] <= -FLT_MAX) {
+                sc[k] = -FLT_MAX;
+                valid[k] = 0u;
+                p_out[k] = 0.0f;
+                continue;
+            }
+            const float *srow = j->succ_all + (size_t)idx * Q4_DF_SEL_RANK;
+            float bi;
+#ifdef __hexagon__
+            if (!j->use_r) {
+                bi = q4_hvx_dot_f32_f32_v81(srow, vp, Q4_DF_SEL_RANK);
+            } else
+#endif
+            {
+                bi = 0.0f;
+                for (uint32_t r = 0u; r < Q4_DF_SEL_RANK; r++) bi += srow[r] * vp[r];
+            }
+            sc[k] = j->t16_vals[idx] + bi;
+            valid[k] = 1u;
+            if (nv == 0u || sc[k] > max_sc) max_sc = sc[k];
+            nv++;
+        }
+        if (nv > 0u) {
+            float z = 0.0f;
+            for (uint32_t k = 0u; k < K; k++) {
+                if (valid[k]) {
+                    p_out[k] = expf(sc[k] - max_sc);
+                    z += p_out[k];
+                }
+            }
+            const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+            for (uint32_t k = 0u; k < K; k++) {
+                if (valid[k]) p_out[k] *= inv_z;
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) int df_bellman_build_tables(
+    q4_engine_ctx_t *ctx, uint32_t anchor_tok, uint32_t ndraft, uint32_t V_lm,
+    int has_cb, int use_r, uint32_t nw,
+    const uint32_t *t16_ids, const float *t16_vals,
+    const float *hp, const float *succ_all,
+    float *pred_row, float *succ_row, float *vp,
+    float *p_trans, float *v_dp) {
+    const uint32_t K = Q4_DF_SEL_TOP_K;
+    if (ndraft == 0u) return Q4_OK;
+
+    /* Slot 0: single predecessor p=0 (anchor_tok) */
+    int rc = df_bellman_row_prob(ctx, 0u, anchor_tok, V_lm, has_cb, use_r,
+                                 t16_ids, t16_vals, hp, succ_all,
+                                 pred_row, succ_row, vp, p_trans);
+    if (rc != Q4_OK) return rc;
+
+    if (ndraft > 1u) {
+        const q4_tensor_view_t *cb_p = df_glob(ctx, Q4_TID_DF_SEL_PRED_CB);
+        if (!has_cb) {
+            /* Unary-only: transition probs independent of predecessor p */
+            for (uint32_t slot = 1u; slot < ndraft; slot++) {
+                float row0[Q4_DF_SEL_TOP_K];
+                memset(row0, 0, sizeof(row0));
+                rc = df_bellman_row_prob(ctx, slot, 0u, V_lm, 0, use_r,
+                                         t16_ids, t16_vals, hp, succ_all,
+                                         pred_row, succ_row, vp, row0);
+                if (rc != Q4_OK) return rc;
+                for (uint32_t p = 0u; p < K; p++) {
+                    const uint32_t pidx = (slot - 1u) * K + p;
+                    float *dst = p_trans + ((size_t)slot * K + p) * K;
+                    if (t16_ids[pidx] < V_lm && isfinite(t16_vals[pidx]) && t16_vals[pidx] > -FLT_MAX) {
+                        memcpy(dst, row0, (size_t)K * sizeof(float));
+                    } else {
+                        memset(dst, 0, (size_t)K * sizeof(float));
+                    }
+                }
+            }
+        } else if (!use_r && nw > 1u && cb_p->data && succ_all && ctx->worker_dq) {
+            df_bellman_trans_job_t tj;
+            tj.ctx      = ctx;
+            tj.cb_p     = cb_p;
+            tj.t16_ids  = t16_ids;
+            tj.t16_vals = t16_vals;
+            tj.hp       = hp;
+            tj.succ_all = succ_all;
+            tj.p_trans  = p_trans;
+            tj.ndraft   = ndraft;
+            tj.V_lm     = V_lm;
+            tj.use_r    = use_r;
+            tj.err      = Q4_OK;
+            q4_pool_dispatch(ctx->sess, df_bellman_trans_worker, &tj);
+            if (tj.err != Q4_OK) return tj.err;
+        } else {
+            for (uint32_t slot = 1u; slot < ndraft; slot++) {
+                for (uint32_t p = 0u; p < K; p++) {
+                    const uint32_t pidx = (slot - 1u) * K + p;
+                    const uint32_t ptok = t16_ids[pidx];
+                    float *dst = p_trans + ((size_t)slot * K + p) * K;
+                    if (ptok >= V_lm || !isfinite(t16_vals[pidx]) || t16_vals[pidx] <= -FLT_MAX) {
+                        memset(dst, 0, (size_t)K * sizeof(float));
+                        continue;
+                    }
+                    int reused = 0;
+                    for (uint32_t p0 = 0u; p0 < p; p0++) {
+                        const uint32_t pidx0 = (slot - 1u) * K + p0;
+                        if (t16_ids[pidx0] == ptok && isfinite(t16_vals[pidx0]) && t16_vals[pidx0] > -FLT_MAX) {
+                            memcpy(dst, p_trans + ((size_t)slot * K + p0) * K, (size_t)K * sizeof(float));
+                            reused = 1;
+                            break;
+                        }
+                    }
+                    if (!reused) {
+                        rc = df_bellman_row_prob(ctx, slot, ptok, V_lm, 1, use_r,
+                                                 t16_ids, t16_vals, hp, succ_all,
+                                                 pred_row, succ_row, vp, dst);
+                        if (rc != Q4_OK) return rc;
+                    }
+                }
+            }
+        }
+    }
+
+    q4_df2_bellman_dp_solve(p_trans, ndraft, v_dp);
+    return Q4_OK;
+}
+
+/* EG-B3 + Wave 1K/150 D4a: Exact ancestor-closed K<=8 Astra-Tree continuation-weighted
+ * Bellman expansion: priority = reach_prob[u] * P(u->k) * (1 + V[d+1][k])!
+ * Max expansions <= 7, max branch <= 8 -> <= 56 frontier entries (~1.5 KiB stack, 0 B heap). */
+typedef struct {
+    float    ev_score;
+    float    reach_prob;
+    float    edge_prob;
+    uint32_t token_id;
+    uint8_t  depth;
+    uint8_t  parent_id;
+    uint8_t  cand_rank;
+    uint8_t  used;
+} df_astra_cand_t;
+
+static inline uint64_t df_pack_u8x8(const uint8_t v[8]) {
+    uint64_t r = 0ULL;
+    for (uint32_t i = 0u; i < 8u; i++) r |= ((uint64_t)v[i]) << (8u * i);
+    return r;
+}
+
+static __attribute__((noinline)) int df_build_astra_tree(
+    uint32_t anchor_tok, uint32_t ndraft, uint32_t V_lm,
+    const uint32_t *t16_ids, const float *t16_vals,
+    const float *p_trans, const float *v_dp,
+    q4_df2_astra_tree_t *out) {
+    memset(out, 0, sizeof(*out));
+    for (uint32_t i = 0u; i < 8u; i++) out->parent[i] = 0xFFu;
+    out->n_nodes       = 1u;
+    out->token_id[0]   = anchor_tok;
+    out->parent[0]     = 0xFFu;
+    out->depth[0]      = 0u;
+    out->reach_prob[0] = 1.0f;
+    out->edge_prob[0]  = 1.0f;
+
+    uint32_t k_lim = 1u + ndraft;
+    if (k_lim > 8u) k_lim = 8u;
+    if (ndraft == 0u || k_lim <= 1u) return Q4_OK;
+
+    const uint32_t K = Q4_DF_SEL_TOP_K;
+    const uint32_t b_lim = 8u; /* Matches max_branch=8 in build_astra_tree */
+    df_astra_cand_t front[64];
+    uint8_t node_cand[8];
+    memset(node_cand, 0, sizeof(node_cand));
+    uint32_t n_front = 0u;
+    uint32_t expand_u = 0u;
+    int need_expand = 1;
+
+    while (1) {
+        if (need_expand) {
+            const uint32_t slot = (uint32_t)out->depth[expand_u];
+            if (slot < ndraft) {
+                const uint32_t p_idx = (slot == 0u) ? 0u : (uint32_t)node_cand[expand_u];
+                const float *pr      = p_trans + ((size_t)slot * K + p_idx) * K;
+                const float *v_nxt   = v_dp    + (size_t)(slot + 1u) * K;
+                float   ev[Q4_DF_SEL_TOP_K];
+                uint8_t ord[Q4_DF_SEL_TOP_K];
+                uint32_t nv = 0u;
+                for (uint32_t j = 0u; j < K; j++) {
+                    const uint32_t idx  = slot * K + j;
+                    const uint32_t cand = t16_ids[idx];
+                    if (cand >= V_lm || !isfinite(t16_vals[idx]) || t16_vals[idx] <= -FLT_MAX) {
+                        ev[j] = -1.0f;
+                        continue;
+                    }
+                    ev[j] = out->reach_prob[expand_u] * pr[j] * (1.0f + v_nxt[j]);
+                    ord[nv++] = (uint8_t)j;
+                }
+                if (nv > 0u) {
+                    /* Stable descending sort by Bellman continuation EV (tie-break: pr[j], smaller j) */
+                    for (uint32_t i = 1u; i < nv; i++) {
+                        const uint8_t key = ord[i];
+                        uint32_t pos = i;
+                        while (pos > 0u &&
+                               (ev[ord[pos - 1u]] < ev[key] ||
+                                (ev[ord[pos - 1u]] == ev[key] && pr[ord[pos - 1u]] < pr[key]))) {
+                            ord[pos] = ord[pos - 1u];
+                            pos--;
+                        }
+                        ord[pos] = key;
+                    }
+
+                    uint32_t seen[8];
+                    uint32_t n_seen = 0u;
+                    const uint32_t lim = (nv < b_lim) ? nv : b_lim;
+                    for (uint32_t oi = 0u; oi < lim && n_front < 64u; oi++) {
+                        const uint32_t j   = (uint32_t)ord[oi];
+                        const uint32_t tok = t16_ids[slot * K + j];
+                        int dup = 0;
+                        for (uint32_t si = 0u; si < n_seen; si++) {
+                            if (seen[si] == tok) { dup = 1; break; }
+                        }
+                        if (dup) continue;
+                        if (n_seen < 8u) seen[n_seen++] = tok;
+                        df_astra_cand_t *fc = &front[n_front++];
+                        fc->ev_score   = ev[j];
+                        fc->edge_prob  = pr[j];
+                        fc->reach_prob = out->reach_prob[expand_u] * pr[j];
+                        fc->token_id   = tok;
+                        fc->depth      = (uint8_t)(slot + 1u);
+                        fc->parent_id  = (uint8_t)expand_u;
+                        fc->cand_rank  = (uint8_t)j;
+                        fc->used       = 0u;
+                    }
+                }
+            }
+            need_expand = 0;
+        }
+
+        if (out->n_nodes >= k_lim) break;
+
+        /* Continuation-weighted best-first pop: key = (-ev_score, -reach_prob, depth, parent_id, cand_rank) */
+        int best_i = -1;
+        for (uint32_t fi = 0u; fi < n_front; fi++) {
+            if (front[fi].used) continue;
+            if (best_i < 0) {
+                best_i = (int)fi;
+            } else {
+                const df_astra_cand_t *a = &front[fi];
+                const df_astra_cand_t *b = &front[best_i];
+                int better = 0;
+                if (a->ev_score > b->ev_score) {
+                    better = 1;
+                } else if (a->ev_score == b->ev_score) {
+                    if (a->reach_prob > b->reach_prob) {
+                        better = 1;
+                    } else if (a->reach_prob == b->reach_prob) {
+                        if (a->depth < b->depth) better = 1;
+                        else if (a->depth == b->depth) {
+                            if (a->parent_id < b->parent_id) better = 1;
+                            else if (a->parent_id == b->parent_id && a->cand_rank < b->cand_rank) better = 1;
+                        }
+                    }
+                }
+                if (better) best_i = (int)fi;
+            }
+        }
+        if (best_i < 0) break;
+
+        df_astra_cand_t *pick = &front[best_i];
+        pick->used = 1u;
+        const uint32_t nid = out->n_nodes++;
+        out->token_id[nid]   = pick->token_id;
+        out->parent[nid]     = pick->parent_id;
+        out->depth[nid]      = pick->depth;
+        out->reach_prob[nid] = pick->reach_prob;
+        out->edge_prob[nid]  = pick->edge_prob;
+        node_cand[nid]       = pick->cand_rank;
+
+        if (out->n_nodes < k_lim && (uint32_t)pick->depth < ndraft) {
+            expand_u    = nid;
+            need_expand = 1;
+        }
+    }
+    return Q4_OK;
+}
+
+static void sp_write_astra_outputs(const q4_cmd_t *cmd, q4_cpl_t *cpl,
+                                   const q4_df2_astra_tree_t *astra, uint32_t ndraft) {
+    const uint32_t k_tree = (astra->n_nodes >= 1u && astra->n_nodes <= 8u) ? astra->n_nodes : 1u;
+    const uint32_t n_out  = k_tree - 1u;
+
+    if (cmd->out_tokens_vaddr != 0ULL) {
+        uint32_t *dst = (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr;
+        for (uint32_t i = 0u; i < ndraft; i++) {
+            dst[i] = (i < n_out) ? astra->token_id[i + 1u] : 0u;
+        }
+    }
+    if (cmd->top16_vals_vaddr != 0ULL) {
+        float *dst = (float *)(uintptr_t)cmd->top16_vals_vaddr;
+        for (uint32_t i = 0u; i < ndraft; i++) {
+            dst[i] = (i < n_out) ? astra->reach_prob[i + 1u] : 0.0f;
+        }
+    }
+    if (cmd->aux_vaddr != 0ULL) {
+        q4_io_ctrl_slab_t *ioc = (q4_io_ctrl_slab_t *)(uintptr_t)cmd->aux_vaddr;
+        ioc->hdr.flags      |= Q4_IO_CTRL_FLAG_ASTRA_TREE;
+        ioc->hdr.draft_n_out = k_tree;
+        for (uint32_t i = 0u; i < 8u; i++) {
+            if (i < k_tree) {
+                ioc->hdr.tree_parent[i] = astra->parent[i];
+                ioc->hdr.tree_depth[i]  = astra->depth[i];
+                ioc->tokens_in[i]       = astra->token_id[i];
+                ioc->draft_toks_top1[i] = astra->token_id[i];
+                ioc->draft_toks_top2[i] = 0u;
+                ioc->draft_p1_f16[i]    = q4_f32_to_f16_bits(astra->reach_prob[i]);
+                ioc->draft_p2_f16[i]    = q4_f32_to_f16_bits(astra->edge_prob[i]);
+            } else {
+                ioc->hdr.tree_parent[i] = 0xFFu;
+                ioc->hdr.tree_depth[i]  = 0u;
+                ioc->tokens_in[i]       = 0u;
+                ioc->draft_toks_top1[i] = 0u;
+                ioc->draft_toks_top2[i] = 0u;
+                ioc->draft_p1_f16[i]    = 0u;
+                ioc->draft_p2_f16[i]    = 0u;
+            }
+        }
+    }
+    if (cpl) {
+        cpl->n_out       = n_out;
+        cpl->flags      |= Q4_CPL_FLAG_GREEDY_INLINE | Q4_CPL_FLAG_ASTRA_TREE;
+        cpl->out_val[0]  = df_pack_u8x8(astra->parent);
+        cpl->out_val[1]  = df_pack_u8x8(astra->depth);
+        cpl->out_val[2]  = (uint64_t)k_tree;
+        cpl->out_val[3]  = (n_out > 0u) ? (uint64_t)astra->token_id[n_out]
+                                        : (uint64_t)astra->token_id[0];
+        for (uint32_t i = 0u; i < 8u; i++) {
+            if (i < n_out) {
+                cpl->greedy_toks[i]     = astra->token_id[i + 1u];
+                cpl->greedy_top1_f16[i] = q4_f32_to_f16_bits(astra->reach_prob[i + 1u]);
+            } else {
+                cpl->greedy_toks[i]     = 0u;
+                cpl->greedy_top1_f16[i] = 0u;
+            }
+        }
+    }
+}
+
+int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
+                                  uint32_t anchor_pos, uint32_t anchor_tok,
+                                  uint32_t ndraft, uint32_t step_flags,
+                                  float *fn_out, uint32_t *draft_toks_out,
+                                  float *draft_probs_out, q4_df2_top2_out_t *top2_out,
+                                  q4_df2_astra_tree_t *astra_out,
+                                  float *unary_logits_out) {
     if (!ctx || !ctx->ready || !ctx->df_hdr || !ctx->state->df_kv_ring_vaddr || !blk_embd) {
         return Q4_ERR_NOT_INIT;
     }
@@ -1062,9 +1605,9 @@ int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
     const int64_t s = (int64_t)anchor_pos;
     const int64_t j_lo = (s - (win - 1) > 0) ? (s - (win - 1)) : 0;
 
-    for (uint32_t l = 0u; l < n_layers; l++) {
-        /* 1. input_layernorm (8T parallel!) */
-        q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_INPUT_LN), lnw, 2048u);
+    /* Layer 0 input_layernorm (subsequent layers + final norm are fused into prior conv2_finish!) */
+    if (n_layers > 0u) {
+        q4_tensor_load_f32(df_lay(ctx, 0u, Q4_TID_DF_INPUT_LN), lnw, 2048u);
         if (!use_r && nw > 1u) {
             df_rmsnorm_job_t nj = { xn, H, lnw, B, 2048u, eps, p1, 0 };
             q4_pool_dispatch(ctx->sess, df_rmsnorm_worker, &nj);
@@ -1073,7 +1616,9 @@ int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
                 q4_rms_norm_f32(xn + (size_t)b * 2048u, H + (size_t)b * 2048u, lnw, 2048u, eps, p1, use_r);
             }
         }
+    }
 
+    for (uint32_t l = 0u; l < n_layers; l++) {
         /* 2. attention_conv prepare */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_BASE), base_w, 8192u);
@@ -1210,30 +1755,15 @@ int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
             }
         }
 
-        /* 5. o_proj + attention_conv finish (residual add into H!) */
+        /* 5+6. Wave 1K/150 D2b: o_proj + FUSED (attention_conv finish + residual H + post_attention_layernorm -> xn)! */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_O_PROJ), ao, B, 0u, 2048u, step_flags, o_proj, 2048u);
-#ifdef __hexagon__
-        if (!use_r) {
-            df_conv2_job_t cj = { o_proj, dyn, base_w + 4096u, H, H, 256u, B };
-            if (nw > 1u) {
-                q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
-            } else {
-                df_conv2_worker(&cj, 0u, 1u);
-            }
-        } else
-#endif
-        {
-            df_conv2(o_proj, dyn, 256u, base_w + 4096u, H, H, B);
-        }
-
-        /* 6. post_attention_layernorm (8T parallel!) + mlp_conv prepare */
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_POST_ATTN_LN), lnw, 2048u);
-        if (!use_r && nw > 1u) {
-            df_rmsnorm_job_t nj = { xn, H, lnw, B, 2048u, eps, p1, 0 };
-            q4_pool_dispatch(ctx->sess, df_rmsnorm_worker, &nj);
-        } else {
-            for (uint32_t b = 0u; b < B; b++) {
-                q4_rms_norm_f32(xn + (size_t)b * 2048u, H + (size_t)b * 2048u, lnw, 2048u, eps, p1, use_r);
+        {
+            df_conv2_rmsnorm_job_t fj = { o_proj, dyn, base_w + 4096u, H, xn, lnw, 256u, B, eps, p1, use_r };
+            if (!use_r && nw > 1u) {
+                q4_pool_dispatch(ctx->sess, df_conv2_rmsnorm_worker, &fj);
+            } else {
+                df_conv2_rmsnorm_worker(&fj, 0u, 1u);
             }
         }
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_MLP_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
@@ -1270,27 +1800,25 @@ int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
             for (size_t i = 0; i < (size_t)B * inter; i++) mg[i] = sp_silu(mg[i]) * mu[i];
         }
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_DOWN_PROJ), mg, B, 0u, 2048u, step_flags, o_proj, 2048u);
-#ifdef __hexagon__
-        if (!use_r) {
-            df_conv2_job_t cj = { o_proj, dyn, base_w + 4096u, H, H, 256u, B };
-            if (nw > 1u) {
-                q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
-            } else {
-                df_conv2_worker(&cj, 0u, 1u);
-            }
-        } else
-#endif
+        /* Wave 1K/150 D2b: FUSED (mlp_conv finish + residual H + next input_layernorm / final DF_NORM)! */
         {
-            df_conv2(o_proj, dyn, 256u, base_w + 4096u, H, H, B);
+            const int is_last_layer = (l + 1u == n_layers) ? 1 : 0;
+            q4_tensor_load_f32(is_last_layer ? df_glob(ctx, Q4_TID_DF_NORM)
+                                             : df_lay(ctx, l + 1u, Q4_TID_DF_INPUT_LN),
+                               lnw, 2048u);
+            df_conv2_rmsnorm_job_t fj = {
+                o_proj, dyn, base_w + 4096u, H, is_last_layer ? H : xn,
+                lnw, 256u, B, eps, p1, use_r
+            };
+            if (!use_r && nw > 1u) {
+                q4_pool_dispatch(ctx->sess, df_conv2_rmsnorm_worker, &fj);
+            } else {
+                df_conv2_rmsnorm_worker(&fj, 0u, 1u);
+            }
         }
     }
-
-    /* Final norm across all 8 rows (8T parallel!) */
-    q4_tensor_load_f32(df_glob(ctx, Q4_TID_DF_NORM), lnw, 2048u);
-    if (!use_r && nw > 1u) {
-        df_rmsnorm_job_t nj = { H, H, lnw, B, 2048u, eps, p1, 0 };
-        q4_pool_dispatch(ctx->sess, df_rmsnorm_worker, &nj);
-    } else {
+    if (n_layers == 0u) {
+        q4_tensor_load_f32(df_glob(ctx, Q4_TID_DF_NORM), lnw, 2048u);
         for (uint32_t b = 0u; b < B; b++) {
             q4_rms_norm_f32(H + (size_t)b * 2048u, H + (size_t)b * 2048u, lnw, 2048u, eps, p1, use_r);
         }
@@ -1305,10 +1833,12 @@ int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
      * full-vocab fallback whenever any mid-band token [131072, 248044) is seen! */
     int rc = Q4_OK;
     q4_df2_observe_tok(ctx, anchor_tok);
-    if (draft_toks_out || unary_logits_out) {
+    if (draft_toks_out || astra_out || unary_logits_out) {
         const float *fn_draft = H + 2048u; /* rows 1..ndraft */
         uint32_t lm_flags = step_flags;
-        if (!unary_logits_out && !use_r && ctx->global_t[Q4_TID_LM_HEAD_1BIT].data != NULL) {
+        if (!unary_logits_out && !use_r &&
+            (ctx->global_t[Q4_TID_LM_HEAD_2BIT].data != NULL ||
+             ctx->global_t[Q4_TID_LM_HEAD_1BIT].data != NULL)) {
             lm_flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
         }
         /* Wave 3A (P3): Draft-only top_m=128 (use_vband=1: vband+top128, use_vband=2: full-vocab+top128).
@@ -1318,117 +1848,203 @@ int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
                             : 0;
         rc = q4_engine_lm_head_ex(ctx, fn_draft, ndraft, lm_flags,
                                   unary_logits_out, NULL, t16_ids, t16_vals, NULL, use_vband);
+        const uint32_t V_lm = ctx->global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
         if (rc == Q4_OK && omul != 1.0f) {
-            for (uint32_t i = 0u; i < ndraft * Q4_DF_SEL_TOP_K; i++) t16_vals[i] *= omul;
+            for (uint32_t i = 0u; i < ndraft * Q4_DF_SEL_TOP_K; i++) {
+                if (t16_ids[i] < V_lm && isfinite(t16_vals[i])) t16_vals[i] *= omul;
+            }
             if (unary_logits_out) {
-                const uint32_t V = ctx->global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
-                for (size_t i = 0; i < (size_t)ndraft * V; i++) unary_logits_out[i] *= omul;
+                for (size_t i = 0; i < (size_t)ndraft * V_lm; i++) {
+                    if (isfinite(unary_logits_out[i])) unary_logits_out[i] *= omul;
+                }
             }
         }
-        if (rc == Q4_OK && draft_toks_out) {
+        if (rc == Q4_OK && (draft_toks_out || astra_out)) {
             const q4_tensor_view_t *w_hp = df_glob(ctx, Q4_TID_DF_SEL_HIDDEN_PROJ);
             const q4_tensor_view_t *cb_p = df_glob(ctx, Q4_TID_DF_SEL_PRED_CB);
             const q4_tensor_view_t *cb_s = df_glob(ctx, Q4_TID_DF_SEL_SUCC_CB);
-            if (w_hp->data && ((cb_p->data && cb_s->data) || ctx->host_row_fn)) {
+            const int has_cb = (w_hp->data && ((cb_p->data && cb_s->data) || ctx->host_row_fn)) ? 1 : 0;
+            float *succ_all = NULL;
+            if (has_cb) {
                 q4_linear_f32(ctx, w_hp, fn_draft, ndraft, 0u, Q4_DF_SEL_RANK,
                               step_flags, hp, Q4_DF_SEL_RANK);
-                /* Wave 3A (P3): Pre-dequant all ndraft*16 <= 112 SUCC_CB rows in 8T parallel into
-                 * dead xn+xc region of df_arena (32,768 floats >= 28,672 needed, 128B aligned, 0 aliasing!). */
-                float *succ_all = NULL;
+                /* Wave 3A (P3) + D4a: Pre-dequant all ndraft*16 <= 112 SUCC_CB rows into dead
+                 * xn+xc region of df_arena (32,768 floats >= 28,672 needed, 128B aligned, 0 aliasing!). */
                 const uint32_t n_succ = ndraft * Q4_DF_SEL_TOP_K;
-                if (!use_r && cb_s->data && nw > 1u &&
-                    (size_t)n_succ * Q4_DF_SEL_RANK <= 2u * n_b2k) {
+                if (cb_s->data && (size_t)n_succ * Q4_DF_SEL_RANK <= 2u * n_b2k) {
                     df_sel_succ_job_t sj = { cb_s, t16_ids, xn, n_succ, Q4_OK };
-                    q4_pool_dispatch(ctx->sess, df_sel_succ_worker, &sj);
+                    if (!use_r && nw > 1u) {
+                        q4_pool_dispatch(ctx->sess, df_sel_succ_worker, &sj);
+                    } else {
+                        df_sel_succ_worker(&sj, 0u, 1u);
+                    }
                     if (sj.err != Q4_OK) {
                         rc = sj.err;
                     } else {
                         succ_all = xn;
                     }
                 }
-                uint32_t prev = anchor_tok;
-                for (uint32_t i = 0u; rc == Q4_OK && i < ndraft; i++) {
-                    rc = df_load_codebook_row(ctx, Q4_TID_DF_SEL_PRED_CB, prev, pred_row);
-                    if (rc != Q4_OK) break;
-                    const float *hpi = hp + (size_t)i * Q4_DF_SEL_RANK;
-                    for (uint32_t r = 0u; r < Q4_DF_SEL_RANK; r++) vp[r] = pred_row[r] * hpi[r];
-
-                    float sc[Q4_DF_SEL_TOP_K];
-                    float best_v = -FLT_MAX;
-                    uint32_t best_j = 0u;
-                    for (uint32_t j = 0u; j < Q4_DF_SEL_TOP_K; j++) {
-                        const uint32_t idx = i * Q4_DF_SEL_TOP_K + j;
-                        const float *srow;
-                        if (succ_all) {
-                            srow = succ_all + (size_t)idx * Q4_DF_SEL_RANK;
-                        } else {
-                            uint32_t cand = t16_ids[idx];
-                            rc = df_load_codebook_row(ctx, Q4_TID_DF_SEL_SUCC_CB, cand, succ_row);
-                            if (rc != Q4_OK) break;
-                            srow = succ_row;
+            }
+            /* Wave 1K/150 D4a (CHONK_DFLASH2_BELLMAN): Place P[7][16][16] (1,792f) + V[8][16] (128f)
+             * inside dead q_blk region of df_arena (16,384f, disjoint from xn+xc succ_all -> 0 B RAM/stack!). */
+            float *p_trans = q_blk;
+            float *v_dp    = q_blk + (size_t)Q4_DF_MAX_DRAFT * Q4_DF_SEL_TOP_K * Q4_DF_SEL_TOP_K;
+            if (rc == Q4_OK && (astra_out != NULL || has_cb)) {
+                rc = df_bellman_build_tables(ctx, anchor_tok, ndraft, V_lm, has_cb, use_r, nw,
+                                             t16_ids, t16_vals, hp, succ_all,
+                                             pred_row, succ_row, vp, p_trans, v_dp);
+            }
+            if (rc == Q4_OK && astra_out != NULL) {
+                rc = df_build_astra_tree(anchor_tok, ndraft, V_lm,
+                                         t16_ids, t16_vals, p_trans, v_dp, astra_out);
+                if (rc == Q4_OK) {
+                    const uint32_t n_out = (astra_out->n_nodes > 0u) ? (astra_out->n_nodes - 1u) : 0u;
+                    if (draft_toks_out) {
+                        for (uint32_t i = 0u; i < ndraft; i++) {
+                            draft_toks_out[i] = (i < n_out) ? astra_out->token_id[i + 1u] : 0u;
                         }
-                        float bi;
-#ifdef __hexagon__
-                        if (!use_r) {
-                            bi = q4_hvx_dot_f32_f32_v81(srow, vp, Q4_DF_SEL_RANK);
-                        } else
-#endif
-                        {
-                            bi = 0.0f;
-                            for (uint32_t r = 0u; r < Q4_DF_SEL_RANK; r++) bi += srow[r] * vp[r];
-                        }
-                        sc[j] = t16_vals[idx] + bi;
-                        if (sc[j] > best_v) { best_v = sc[j]; best_j = j; }
                     }
-                    if (rc != Q4_OK) break;
-                    uint32_t sec_j = (best_j == 0u) ? 1u : 0u;
-                    float sec_v = -FLT_MAX;
+                    if (draft_probs_out) {
+                        for (uint32_t i = 0u; i < ndraft; i++) {
+                            draft_probs_out[i] = (i < n_out) ? astra_out->reach_prob[i + 1u] : 0.0f;
+                        }
+                    }
+                    if (q4_df2_should_observe(ctx)) {
+                        for (uint32_t i = 0u; i < n_out; i++) {
+                            q4_df2_observe_tok(ctx, astra_out->token_id[i + 1u]);
+                            if (!q4_df2_should_observe(ctx)) break;
+                        }
+                    }
+                }
+            } else if (rc == Q4_OK && draft_toks_out && has_cb) {
+                const uint32_t K = Q4_DF_SEL_TOP_K;
+                uint32_t p_idx = 0u;
+                int prev_fallback_zero = 0;
+                for (uint32_t i = 0u; rc == Q4_OK && i < ndraft; i++) {
+                    float fb_row[Q4_DF_SEL_TOP_K];
+                    const float *p_row;
+                    if (prev_fallback_zero) {
+                        memset(fb_row, 0, sizeof(fb_row));
+                        rc = df_bellman_row_prob(ctx, i, 0u, V_lm, 1, use_r,
+                                                 t16_ids, t16_vals, hp, succ_all,
+                                                 pred_row, succ_row, vp, fb_row);
+                        if (rc != Q4_OK) break;
+                        p_row = fb_row;
+                    } else {
+                        p_row = p_trans + ((size_t)i * K + p_idx) * K;
+                    }
+                    const float *v_nxt = v_dp + (size_t)(i + 1u) * K;
+                    float best_ev = -1.0f;
+                    float best_p  = -1.0f;
+                    uint32_t best_j = 0u;
+                    int has_valid = 0;
+                    for (uint32_t j = 0u; j < K; j++) {
+                        const uint32_t idx  = i * K + j;
+                        const uint32_t cand = t16_ids[idx];
+                        if (cand >= V_lm || !isfinite(t16_vals[idx]) || t16_vals[idx] <= -FLT_MAX) {
+                            continue;
+                        }
+                        const float pj = p_row[j];
+                        const float ev = pj * (1.0f + v_nxt[j]);
+                        if (!has_valid || ev > best_ev || (ev == best_ev && pj > best_p)) {
+                            best_ev = ev;
+                            best_p  = pj;
+                            best_j  = j;
+                            has_valid = 1;
+                        }
+                    }
+                    if (!has_valid) {
+                        /* All-zero grammar mask fail-safe: never emit 0xFFFFFFFFu or OOB token ID. */
+                        draft_toks_out[i] = 0u;
+                        if (draft_probs_out) draft_probs_out[i] = 0.0f;
+                        if (top2_out) { top2_out->tok2[i] = 0u; top2_out->p2[i] = 0.0f; }
+                        prev_fallback_zero = 1;
+                        continue;
+                    }
+                    prev_fallback_zero = 0;
+                    uint32_t sec_j = best_j;
+                    float sec_ev = -1.0f;
+                    float sec_p  = -1.0f;
+                    int has_sec = 0;
                     if (top2_out) {
-                        for (uint32_t j = 0u; j < Q4_DF_SEL_TOP_K; j++) {
-                            if (j != best_j && sc[j] > sec_v) {
-                                sec_v = sc[j];
-                                sec_j = j;
+                        for (uint32_t j = 0u; j < K; j++) {
+                            const uint32_t idx = i * K + j;
+                            if (j != best_j && t16_ids[idx] < V_lm && isfinite(t16_vals[idx]) &&
+                                t16_vals[idx] > -FLT_MAX) {
+                                const float pj = p_row[j];
+                                const float ev = pj * (1.0f + v_nxt[j]);
+                                if (!has_sec || ev > sec_ev || (ev == sec_ev && pj > sec_p)) {
+                                    sec_ev = ev;
+                                    sec_p  = pj;
+                                    sec_j  = j;
+                                    has_sec = 1;
+                                }
                             }
                         }
                     }
-                    float z = 0.0f;
-                    for (uint32_t j = 0u; j < Q4_DF_SEL_TOP_K; j++) z += expf(sc[j] - best_v);
-                    draft_toks_out[i] = t16_ids[i * Q4_DF_SEL_TOP_K + best_j];
-                    if (draft_probs_out) draft_probs_out[i] = (z > 0.0f) ? (1.0f / z) : 1.0f;
+                    draft_toks_out[i] = t16_ids[i * K + best_j];
+                    if (draft_probs_out) draft_probs_out[i] = p_row[best_j];
                     if (top2_out) {
-                        top2_out->tok2[i] = t16_ids[i * Q4_DF_SEL_TOP_K + sec_j];
-                        top2_out->p2[i]   = (z > 0.0f && sec_v > -FLT_MAX)
-                                          ? (expf(sec_v - best_v) / z) : 0.0f;
+                        top2_out->tok2[i] = has_sec ? t16_ids[i * K + sec_j] : draft_toks_out[i];
+                        top2_out->p2[i]   = has_sec ? p_row[sec_j] : 0.0f;
                     }
-                    prev = draft_toks_out[i];
+                    p_idx = best_j;
                 }
-            } else {
+            } else if (rc == Q4_OK && draft_toks_out) {
                 /* Fallback if codebooks absent: pure unary argmax */
                 for (uint32_t i = 0u; i < ndraft; i++) {
-                    draft_toks_out[i] = t16_ids[i * Q4_DF_SEL_TOP_K];
+                    const uint32_t id0 = t16_ids[i * Q4_DF_SEL_TOP_K];
+                    if (id0 >= V_lm) {
+                        draft_toks_out[i] = 0u;
+                        if (draft_probs_out) draft_probs_out[i] = 0.0f;
+                        if (top2_out) { top2_out->tok2[i] = 0u; top2_out->p2[i] = 0.0f; }
+                        continue;
+                    }
+                    draft_toks_out[i] = id0;
                     if (draft_probs_out) draft_probs_out[i] = 1.0f;
                     if (top2_out) {
-                        top2_out->tok2[i] = t16_ids[i * Q4_DF_SEL_TOP_K + 1u];
-                        float v0 = t16_vals[i * Q4_DF_SEL_TOP_K];
-                        float v1 = t16_vals[i * Q4_DF_SEL_TOP_K + 1u];
+                        const uint32_t id1 = t16_ids[i * Q4_DF_SEL_TOP_K + 1u];
+                        const float v0 = t16_vals[i * Q4_DF_SEL_TOP_K];
+                        const float v1 = t16_vals[i * Q4_DF_SEL_TOP_K + 1u];
                         float z  = 0.0f;
                         for (uint32_t j = 0u; j < Q4_DF_SEL_TOP_K; j++) {
-                            z += expf(t16_vals[i * Q4_DF_SEL_TOP_K + j] - v0);
+                            if (t16_ids[i * Q4_DF_SEL_TOP_K + j] < V_lm &&
+                                isfinite(t16_vals[i * Q4_DF_SEL_TOP_K + j]) &&
+                                t16_vals[i * Q4_DF_SEL_TOP_K + j] > -FLT_MAX) {
+                                z += expf(t16_vals[i * Q4_DF_SEL_TOP_K + j] - v0);
+                            }
                         }
-                        top2_out->p2[i] = (z > 0.0f) ? (expf(v1 - v0) / z) : 0.0f;
+                        if (id1 < V_lm && isfinite(v1) && v1 > -FLT_MAX) {
+                            top2_out->tok2[i] = id1;
+                            top2_out->p2[i]   = (z > 0.0f) ? (expf(v1 - v0) / z) : 0.0f;
+                        } else {
+                            top2_out->tok2[i] = id0;
+                            top2_out->p2[i]   = 0.0f;
+                        }
                     }
                 }
             }
-            if (rc == Q4_OK && !ctx->df2_mid_vocab_seen) {
+            if (rc == Q4_OK && !astra_out && draft_toks_out && q4_df2_should_observe(ctx)) {
                 for (uint32_t i = 0u; i < ndraft; i++) {
                     q4_df2_observe_tok(ctx, draft_toks_out[i]);
-                    if (ctx->df2_mid_vocab_seen) break;
+                    if (!q4_df2_should_observe(ctx)) break;
                 }
             }
         }
     }
 
     return rc;
+}
+
+int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
+                                 uint32_t anchor_pos, uint32_t anchor_tok,
+                                 uint32_t ndraft, uint32_t step_flags,
+                                 float *fn_out, uint32_t *draft_toks_out,
+                                 float *draft_probs_out, q4_df2_top2_out_t *top2_out,
+                                 float *unary_logits_out) {
+    return q4_spec_dflash2_block_ref_ex2(ctx, blk_embd, anchor_pos, anchor_tok,
+                                         ndraft, step_flags, fn_out, draft_toks_out,
+                                         draft_probs_out, top2_out, NULL, unary_logits_out);
 }
 
 int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
@@ -1471,12 +2087,14 @@ int q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *c
     if (!arena) return Q4_ERR_INTERNAL;
     float *blk_embd = arena + (need_fl - n_b2k);
     const size_t blk_bytes = n_b2k * sizeof(float);
-    const int gpu_lm    = ((cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) != 0u);
-    const int want_top2 = (!gpu_lm && (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
-                           cmd->aux_vaddr != 0ULL);
+    const int gpu_lm     = ((cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) != 0u);
+    const int want_astra = (!gpu_lm && ((cmd->arg[7] & Q4_DF2_ARG7_ASTRA_TREE_K8) != 0ULL));
+    const int want_top2  = (!gpu_lm && !want_astra && (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
+                            cmd->aux_vaddr != 0ULL);
+    const int single_row = (want_top2 || (want_astra && cmd->arg[1] != 0ULL));
 
-    if (want_top2) {
-        /* Wave-14C-2 standalone top-2 draft via 128 KiB Q4_RGN_IO_CTRL (1 anchor row + mask row). */
+    if (single_row) {
+        /* Wave-14C-2 / EG-B3 standalone draft via 128 KiB Q4_RGN_IO_CTRL (1 anchor row + mask row). */
         if ((cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) &&
             cmd->embd_in_vaddr != 0ULL) {
             if ((cmd->arg[7] & 1ULL) != 0ULL) {
@@ -1525,22 +2143,38 @@ int q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *c
                        : (cmd->logits_out_vaddr ? (float *)(uintptr_t)cmd->logits_out_vaddr : NULL);
     uint32_t  draft_toks[Q4_DF_MAX_DRAFT];
     float     draft_p1[Q4_DF_MAX_DRAFT];
-    q4_df2_top2_out_t top2;
+    q4_df2_top2_out_t   top2;
+    q4_df2_astra_tree_t astra;
     memset(draft_toks, 0, sizeof(draft_toks));
     memset(draft_p1, 0, sizeof(draft_p1));
     memset(&top2, 0, sizeof(top2));
+    memset(&astra, 0, sizeof(astra));
 
     uint32_t *tok_dst = gpu_lm ? NULL
-                      : (want_top2 ? draft_toks
-                                   : (cmd->out_tokens_vaddr ? (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr : NULL));
+                      : ((want_top2 || want_astra) ? draft_toks
+                                                   : (cmd->out_tokens_vaddr ? (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr : NULL));
     float    *p1_dst  = gpu_lm ? NULL
-                      : (want_top2 ? draft_p1
-                                   : (cmd->top16_vals_vaddr ? (float *)(uintptr_t)cmd->top16_vals_vaddr : NULL));
+                      : ((want_top2 || want_astra) ? draft_p1
+                                                   : (cmd->top16_vals_vaddr ? (float *)(uintptr_t)cmd->top16_vals_vaddr : NULL));
 
-    int rc = q4_spec_dflash2_block_ref_ex(ctx, blk_embd, cmd->pos_start, cmd->anchor_token_id,
-                                          ndraft, cmd->flags, fn_out, tok_dst, p1_dst,
-                                          want_top2 ? &top2 : NULL, logits);
+    const uint64_t *prev_gmask = ctx->active_grammar_mask;
+    const uint8_t   prev_gpos0 = ctx->active_grammar_mask_pos0_only;
+    ctx->active_grammar_mask = (!gpu_lm && cmd->grammar_mask_vaddr != 0ULL)
+                             ? (const uint64_t *)(uintptr_t)cmd->grammar_mask_vaddr : NULL;
+    ctx->active_grammar_mask_pos0_only = ((cmd->arg[7] & Q4_DF2_ARG7_GMASK_POS0_ONLY) != 0ULL) ? 1u : 0u;
+    int rc = q4_spec_dflash2_block_ref_ex2(ctx, blk_embd, cmd->pos_start, cmd->anchor_token_id,
+                                           ndraft, cmd->flags, fn_out, tok_dst, p1_dst,
+                                           want_top2 ? &top2 : NULL,
+                                           want_astra ? &astra : NULL, logits);
+    ctx->active_grammar_mask           = prev_gmask;
+    ctx->active_grammar_mask_pos0_only = prev_gpos0;
     if (rc != Q4_OK) return rc;
+
+    if (want_astra) {
+        sp_write_astra_outputs(cmd, cpl, &astra, ndraft);
+        if (cpl) cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
+        return Q4_OK;
+    }
 
     if (want_top2) {
         if (cmd->out_tokens_vaddr != 0ULL) {
@@ -1725,24 +2359,46 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
     float    *fn_out = cmd->hidden_out_vaddr ? (float *)(uintptr_t)cmd->hidden_out_vaddr : NULL;
     float    *logits = (cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) ? NULL
                      : (cmd->logits_out_vaddr ? (float *)(uintptr_t)cmd->logits_out_vaddr : NULL);
-    const int gpu_lm = ((cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) != 0u);
-    const int want_top2 = (!gpu_lm && (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
-                           cmd->aux_vaddr != 0ULL);
+    const int gpu_lm     = ((cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) != 0u);
+    const int want_astra = (!gpu_lm && ((cmd->arg[7] & Q4_DF2_ARG7_ASTRA_TREE_K8) != 0ULL));
+    const int want_top2  = (!gpu_lm && !want_astra && (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) &&
+                            cmd->aux_vaddr != 0ULL);
 
-    uint32_t          draft_toks[Q4_DF_MAX_DRAFT];
-    float             draft_p1[Q4_DF_MAX_DRAFT];
-    q4_df2_top2_out_t top2;
+    uint32_t            draft_toks[Q4_DF_MAX_DRAFT];
+    float               draft_p1[Q4_DF_MAX_DRAFT];
+    q4_df2_top2_out_t   top2;
+    q4_df2_astra_tree_t astra;
     memset(draft_toks, 0, sizeof(draft_toks));
     memset(draft_p1, 0, sizeof(draft_p1));
     memset(&top2, 0, sizeof(top2));
+    memset(&astra, 0, sizeof(astra));
 
-    rc = q4_spec_dflash2_block_ref_ex(ctx, blk_embd, draft_pos, cmd->anchor_token_id,
-                                      ndraft, cmd->flags, fn_out,
-                                      gpu_lm ? NULL : draft_toks,
-                                      gpu_lm ? NULL : draft_p1,
-                                      want_top2 ? &top2 : NULL,
-                                      logits);
+    const uint64_t *prev_gmask = ctx->active_grammar_mask;
+    const uint8_t   prev_gpos0 = ctx->active_grammar_mask_pos0_only;
+    ctx->active_grammar_mask = (!gpu_lm && cmd->grammar_mask_vaddr != 0ULL)
+                             ? (const uint64_t *)(uintptr_t)cmd->grammar_mask_vaddr : NULL;
+    ctx->active_grammar_mask_pos0_only = ((cmd->arg[7] & Q4_DF2_ARG7_GMASK_POS0_ONLY) != 0ULL) ? 1u : 0u;
+    rc = q4_spec_dflash2_block_ref_ex2(ctx, blk_embd, draft_pos, cmd->anchor_token_id,
+                                       ndraft, cmd->flags, fn_out,
+                                       gpu_lm ? NULL : draft_toks,
+                                       gpu_lm ? NULL : draft_p1,
+                                       want_top2 ? &top2 : NULL,
+                                       want_astra ? &astra : NULL,
+                                       logits);
+    ctx->active_grammar_mask           = prev_gmask;
+    ctx->active_grammar_mask_pos0_only = prev_gpos0;
     if (rc != Q4_OK) return rc;
+
+    if (want_astra) {
+        sp_write_astra_outputs(cmd, cpl, &astra, ndraft);
+        if (cpl) {
+            cpl->out_seq_len     = ctx->state->seq_len;
+            cpl->out_mtp_seq_len = ctx->state->mtp_seq_len;
+            cpl->out_df_ctx_len  = ctx->state->df_ctx_len;
+            cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
+        }
+        return Q4_OK;
+    }
 
     if (!gpu_lm) {
         if (cmd->out_tokens_vaddr != 0ULL) {

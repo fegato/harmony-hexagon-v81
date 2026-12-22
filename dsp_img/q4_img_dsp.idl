@@ -99,4 +99,41 @@ interface q4_img_dsp : remote_handle64 {
         rout int32         status,
         rout uint64        pcycles
     );
+
+    /* v2.1: Step-boundary preemptible VTCM/HMX/HVX/clock yield (keeps DMA-BUF maps alive). */
+    AEEResult yield_vtcm(
+        in uint32   flags,
+        rout int32  status,
+        rout uint32 vtcm_released_bytes
+    );
+
+    /* v2.1: Re-acquire 8 MiB VTCM + HMX + HVX worker pool + turbo clocks after yield_vtcm. */
+    AEEResult resume_vtcm(
+        in uint32   flags,
+        rout int32  status,
+        rout uint32 vtcm_locked_bytes,
+        rout int32  hmx_lock_rc
+    );
+
+    /* v2.1: Bind 128B-aligned shared-memory preempt flag VA (0 = unbind) and/or update flags. */
+    AEEResult set_preempt_ctrl(
+        in uint64   ctrl_va,
+        in uint32   ctrl_flags,
+        rout int32  status,
+        rout uint32 prev_flags
+    );
+
+    /* v2.1: Full Waraqa v1 Arabic OCR Reader (8-conv Q8 stem + 6L Q8 Transformer + CTC head). */
+    AEEResult ocr_reader_run(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
+
+    /* v2.2: Preemptible Video DiT block (LTX-Video-2B: 3D-RoPE + XAttention + W4A8 FFN). */
+    AEEResult video_dit_block_run(
+        in sequence<octet> params,
+        rout int32         status,
+        rout uint64        pcycles
+    );
 };

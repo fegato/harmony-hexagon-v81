@@ -243,15 +243,31 @@ typedef struct {
 static void vis_ln_worker(void *arg, uint32_t wid, uint32_t nw) {
     const vis_ln_job_t *j = (const vis_ln_job_t *)arg;
     const uint32_t D = j->D;
+#ifdef __hexagon__
+    if (!j->use_ref && (D & 31u) == 0u && D >= 32u) {
+        const uint32_t n4 = j->N >> 2;
+        const uint32_t blk_bytes = 4u * D * (uint32_t)sizeof(float);
+        for (uint32_t b = wid; b < n4; b += nw) {
+            const uint32_t t = b << 2;
+            const uint32_t b_next = b + nw;
+            if (b_next < n4) {
+                q4_dma_l2fetch_1d(j->x + (size_t)(b_next << 2) * D, blk_bytes);
+            }
+            q4_hvx_layernorm_f32_4row_v81(j->out + (size_t)t * D,
+                                          j->x   + (size_t)t * D,
+                                          j->w, j->b, D, j->eps);
+        }
+        for (uint32_t t = (n4 << 2) + wid; t < j->N; t += nw) {
+            q4_hvx_layernorm_f32_v81(j->out + (size_t)t * D,
+                                     j->x   + (size_t)t * D,
+                                     j->w, j->b, D, j->eps);
+        }
+        return;
+    }
+#endif
     for (uint32_t t = wid; t < j->N; t += nw) {
         const float *xr = j->x + (size_t)t * D;
         float *yr = j->out + (size_t)t * D;
-#ifdef __hexagon__
-        if (!j->use_ref && (D & 31u) == 0u) {
-            q4_hvx_layernorm_f32_v81(yr, xr, j->w, j->b, D, j->eps);
-            continue;
-        }
-#endif
         double sum = 0.0;
         for (uint32_t d = 0u; d < D; d++) sum += (double)xr[d];
         double mean = sum / (double)D;

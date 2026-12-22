@@ -42,12 +42,15 @@ void main() {
     const uint strip_m    = (sm.strip_m == 0u) ? 64u : sm.strip_m;
     if (col0 >= strip_m) return;
     const uint stride_v4  = strip_m >> 2u;
-    const uint h_base_u32 = sm.h_base_f16 + (col0 >> 2u); /* h_base_f16 is uint32 offset in v2-INT8 */
+    /* #34616 Packed-B [tile_n][K/32][32][16] for H^T (K=512 -> 2048 uint32s/tile, fixed stride 4 uint32s = 16 B) */
+    const uint h_tile_n   = col0 >> 4u;
+    const uint h_col_u32  = (col0 & 15u) >> 2u;
+    const uint h_base_u32 = sm.h_base_f16 + h_tile_n * 2048u + h_col_u32; /* h_base_f16 is uint32 offset in v2-INT8 */
 
     /* Workgroup-uniform fast path: all 4 tokens are padding columns (m_cnt <= col0 < strip_m) */
     if (col0 >= sm.m_cnt) {
-        hpm_u32.v[h_base_u32 + (0u   + tid) * stride_v4] = 0u;
-        hpm_u32.v[h_base_u32 + (256u + tid) * stride_v4] = 0u;
+        hpm_u32.v[h_base_u32 + ((0u   + tid) << 2u)] = 0u;
+        hpm_u32.v[h_base_u32 + ((256u + tid) << 2u)] = 0u;
         if (tid < 4u) {
             QvkPbUvec2Wo hm = QvkPbUvec2Wo(pc.aux1_bda);
             hm.v[sm.h_meta_off + col0 + tid] = uvec2(0u, 0u);
@@ -216,11 +219,11 @@ void main() {
     memoryBarrierShared();
     barrier();
 
-    /* 5. Pack 4 columns per uint32 via pure bit-OR -> coalesced store to packed HPM H^T */
+    /* 5. Pack 4 columns per uint32 via pure bit-OR -> coalesced #34616 Packed-B store to HPM H^T */
     for (uint k = 0u; k < 2u; k++) {
         const uint row = k * 256u + tid;
         const uint idx = row + (row >> 3u);
-        hpm_u32.v[h_base_u32 + row * stride_v4] =
+        hpm_u32.v[h_base_u32 + (row << 2u)] =
             uint(s_tmp[0][idx])
           | (uint(s_tmp[1][idx]) <<  8u)
           | (uint(s_tmp[2][idx]) << 16u)

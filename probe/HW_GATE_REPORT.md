@@ -5,7 +5,7 @@
 - **Kernel / OS:** `Linux 6.12.38-android16-5-g665eafb62659-ab14778838-4k` (Android 16, SDK 36, SELinux `enforcing=1`, unrooted `uid=2000(shell)`)
 - **RAM / Storage:** `15,600,416 kB` (`14.88 GiB` usable of 16 GB LPDDR5X, `8.27–10.08 GiB MemAvailable`, `12.0 GiB` zRAM swap) | `/data` `295 GB` free of `454 GB` (`/dev/block/dm-59`, UFS 4.1)
 - **Thermal / Idle Preflight:** Battery temp `25.0 °C` (`250` decideg) before and after full runs, charge `75%`, GPU idle (`gpubusy: 26815/1002464` ≈ `2.7%` UI).
-- **ADB Transport:** Persistent daemon on port 5037 (mDNS service `adb-<DEVICE_SERIAL>-<ADB_TLS_ID>._adb-tls-connect._tcp`, discovered IP `<LAN_IP>:40603`; earlier `<LAN_IP>:<ADB_TLS_PORT>` was stale after DHCP lease change).
+- **ADB Transport:** Persistent daemon on port 5037 (mDNS service `adb-<DEVICE_SERIAL>-<ADB_TLS_ID>._adb-tls-connect._tcp`, discovered IP `<LAN_IP>:<ADB_TLS_PORT>`; earlier `<LAN_IP>:<ADB_TLS_PORT_PREV>` was stale after DHCP lease change).
 - **Toolchain:** Docker `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` — Hexagon SDK `6.7.0.0`, `hexagon-clang` `21.0.04`, Android NDK `r29` (`aarch64-linux-android35-clang`).
 - **Build Script & Sources:** `probe\build_probe.sh`, `npu_probe.idl`, `npu_probe_skel.c`, `hvx_bw.S`, `hmx_extra.S`, `npu_probe_host.c`, `map_udma_probe.c`, `soc_noc_bench.c`, `sme_probe.c`.
 

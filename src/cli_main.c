@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #include "q4_runtime.h"
 #include "cli_file_attach.h"
+#include "thermal_guard.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -33,12 +34,15 @@ static void print_usage(const char *prog) {
         "  --engram <path.q4e>         20B BF16/Q8_0/IQ4_NL Engram table (0-RAM O_DIRECT)\n"
         "  --tokenizer <path.q4t>      Binary BPE tokenizer\n"
         "  --dflash2 <path.q4d>        Optional RadixArk DFlash2 draft model\n"
+        "  --dfly2 <path.q4d>          Optional EG-B5 Q4DY DFly2 zero-KV QSA drafter (env Q4_DFLY2_PATH)\n"
+        "  --dfly2-shortlist-m <32..128> DFly2 Stage-B C2A W2 shortlist M (def: 64; env Q4_DFLY2_SHORTLIST_M)\n"
         "  --mtp <path.q4m>            Optional standalone MTP sidecar\n"
         "  --loop <path.q4lp>          Optional Q4LP zero-LoRA recurrent-depth sidecar\n"
         "  --loop-mode off|auto|t2|t3  Q4LP recurrent-depth mode (default: auto w/ --loop, else off)\n"
         "  --loop-tau1 <f>             Optional Q4LP Pass 0->1 HC syndrome threshold override\n"
         "  --loop-tau2 <f>             Optional Q4LP Pass 1->2 HC syndrome threshold override\n"
         "  --dense-overlay <file.q4sc> Optional runtime dense attention overlay (+0 B RAM, fail-closed)\n"
+        "  --lm-head-w2 <file.q4sc>    Optional C2A 2-bit FWHT-128 LM-head shortlist sidecar (~121.7 MiB)\n"
         "  --expert-profile <path>     Load & preload warm expert frequency profile\n"
         "  --save-profile <path>       Save updated expert frequency profile on exit\n"
         "  --ram-budget-mb <N>         RPCMEM RAM budget in MiB (0 = auto w/ lmkd guard)\n"
@@ -56,6 +60,10 @@ static void print_usage(const char *prog) {
         "  --k-super <512|1024|2048>   Two-pass layer-major super-chunk tokens (def: auto 2048 >=13GiB / 1024 12GB)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
         "  --prefix-cache-ram-slots <0..4> In-RAM Q4PC LRU slots (def: 0 CLI, 2 --serve on >=14.5GiB RAM)\n"
+        "  --prefix-coarse-stride <0|64..8192> Dual-anchor coarse prefix boundary stride (def: 512, 0=off; env Q4_PREFIX_COARSE_STRIDE)\n"
+        "  --no-prefix-coarse          Disable EG-B10 coarse shared-prefix checkpointing\n"
+        "  --gdn-state-q8 [auto|on|off] Compact inactive B>=4 GDN S snapshots to q8_0 (~15.94 vs 60 MiB; env Q4_GDN_STATE_Q8, def: auto; B=1 exact FP32)\n"
+        "  --no-gdn-state-q8           Disable q8_0 GDN snapshot compaction (force exact FP32 even for B>=4)\n"
         "  --state-cache-dir <dir>     Opt-in .q4state v2 UFS prefix tree persistence (def: off, 0 B disk)\n"
         "  --state-cache-max-mb <N>    Max disk MiB for .q4state v2 LRU eviction (def: 2048)\n"
         "  --idle-power-ms <ms>        Tandem idle DCVS release (default: 15000 --serve, 0 --bench)\n"
@@ -106,8 +114,15 @@ static void print_usage(const char *prog) {
         "  --diag-noplewait            Diagnostic A/B: skip Engram UFS wait (0ms PLE stall check)\n"
         "  --no-dmabuf-sync            Skip DMA_BUF_IOCTL_SYNC (SM8850 coherent A/B flag)\n"
         "  --gdn-hmx-pp / --no-gdn-hmx-pp Enable/disable Engine v1.1.0 2-Group Ping-Pong HMX GDN (env Q4_GDN_HMX_PP=0|1, def: on)\n"
+        "  --hmx-dense-low-m / --no-hmx-dense-low-m Opt-in EG-A3b low-M (>=4) dense W4/Q8 HMX gate (env Q4_HMX_DENSE_LOW_M=0|1, def: off)\n"
+        "  --no-dcvs-latency           Opt-out Hexagon DCVS_v3 latency=2 (env HARMONY_DSP_NO_DCVS_LATENCY=1, A/B power)\n"
         "  --gpu-pass-b / --no-gpu-pass-b Enable/disable Engine v1.2.0 Pass B NPU||Adreno CoopMat FP16 (env Q4_GPU_PASS_B=0|1, def: off)\n"
         "  --gpu-pass-b-frac <0..85>   %% of Pass B routed pairs offloaded to Adreno CoopMat FP16 (env Q4_GPU_PASS_B_FRAC, def: 65 pingpong / 34 legacy)\n"
+        "  --gpu-prefill-stripe        Opt-in 256-tok striped Adreno Vulkan prefill co-exec overlap (env Q4_GPU_PREFILL_STRIPE=1, def: off)\n"
+        "  --no-gpu-prefill-stripe     Disable 256-tok striped Adreno Vulkan prefill overlap\n"
+        "  --vk-qsa-tile / --no-vk-qsa-tile Opt-in EG-B11 Adreno VK_QCOM_tile_memory_heap QSA FlashAttention (env Q4_VK_QSA_TILE=1, def: off)\n"
+        "  --bench-vk-qsa-tile         Standalone EG-B11 live Vulkan QSA tile-heap vs dev-local vs CPU microbench\n"
+        "  --kv-grow-reserve <15..85>  Hot MoE Zipf retention floor %% protected during --kv-grow reclaim (def: 35)\n"
         "  --prefetch-d05 off|on|auto  Engine v1.3.0 Harmony D0.5 adaptive UFS 4.1 MoE prefetch (env Q4_PREFETCH_D05, def: off)\n"
         "  --bench-gdn-hmx-pp          Run live DSP kernel_id=12 GDN A/B microbench (K=64 & K=128, HVX bt32 vs HMX PP + cos)\n"
         "  --bench-kernel <id>         Run live DSP bench_kernel <id> (use_ref=1 vs 0; opt --bench-kernel-k <K> --bench-kernel-iters <N>)\n"
@@ -125,8 +140,14 @@ static void print_usage(const char *prog) {
         "  --tokenize <text>           Print token IDs for <text> (supports --allow-special)\n\n"
         "Decoding & Speculation:\n"
         "  --think off|low|high|xhigh  Qwen4 reasoning effort (default: low, B8)\n"
-        "  --thinking-budget <N>       Max reasoning tokens before forcing </think> (0=unlimited)\n"
-        "  --spec off|mtp|dflash2|ngram|auto Speculative decoding mode (default: mtp; ngram=O(1) SAM)\n"
+        "  --thinking-budget <N>       Max reasoning tokens w/ 32-tok soft landing before </think> (alias: --max-think-tokens, 0=unlimited)\n"
+        "  --think-eos-ban / --no-think-eos-ban Ban EOS inside <think> so reasoning never exits without an answer (default: on)\n"
+        "  --no-preserve-thinking      Strip historical <think> traces from multi-turn prompts (default: preserve)\n"
+        "  --spec off|mtp|dflash2|dfly2|dmtp|sam|ngram|auto Speculative decoding mode (default: mtp; auto: <32K DF2+Astra / >=32K DFly2)\n"
+        "  --dmtp-conf-min <0.0..1.0>  DMTP MTP T1 confidence gate for dual-anchor DFlash2 (default: 0.65)\n"
+        "  --drafter auto|dflash2|mtp  Drafter policy (auto: DFlash2 for T==0, MTP for T>0 when both loaded)\n"
+        "  --coupled-sampling          Exact zero-bias coupled speculative sampling for T>0 (default: on)\n"
+        "  --no-coupled-sampling       Use legacy independent Leviathan-Chen rejection sampling for T>0\n"
         "  --ngram-first               Try lossless greedy O(1) SAM suffix draft before MTP/DFlash2/auto\n"
         "  --sam-skip-df2              Skip neural DFlash2 on SAM suffix >= 8 (def ON w/ auto/ngram-first)\n"
         "  --no-sam-skip-df2           Disable lossless SAM >= 8 DFlash2 skip\n"
@@ -134,10 +155,14 @@ static void print_usage(const char *prog) {
         "  --hybrid-spec               HybridSpec dynamic draft depth m in {1,2,3,4,6,7} (arXiv:2611.04055)\n"
         "  --draft-n <1..15>           Draft tokens per step (default: 2 MTP [1..7] / 7 DF2 / 15 SAM)\n"
         "  --draft-adaptive            EMA-adaptive DFlash2 K in {4, 6, 8} (def: off; fixed K=4 when off)\n"
-        "  --draft-tree                Confidence-adaptive 1-2 fork K=8 spine tree (def: off; auto-gated on DSP cap)\n"
+        "  --draft-tree [auto|spine|astra|off] Speculative tree verify (def: off; auto=Astra-Tree K=8 when DSP cap set)\n"
+        "  --no-draft-tree             Disable speculative tree verify (force linear Chain K=8 for ABBA)\n"
+        "  --astra-tree                Enable EG-B3 general ancestor-closed K=8 Astra-Tree verify\n"
+        "  --no-astra-tree             Disable EG-B3 Astra-Tree (with --draft-tree: force Wave-14C-2 Spine K=8 for ABBA)\n"
         "  --draft-temp-scale <f>      Draft temperature multiplier [0.0..4.0] (def: 1.0; <1 sharper, 0=greedy draft)\n"
         "  --draft-reach-min <f>       DFlash2 cumulative-reach cutoff [0.0..0.95] (def: 0.0 = off)\n"
         "  --spec-schedule off|dspark  DSpark MoE-aware causal verify truncation (def: off)\n"
+        "  --frspec-vocab <file.q4vp>  FR-Spec 60K+V_p stratified draft vocab permutation (def: off)\n"
         "  --mtp-window <N>            Trailing prompt MTP catch-up cap (default: 4096, 0=unlimited)\n"
         "  --temp <f>                  Sampling temperature (default: 1.0, 0 = greedy)\n"
         "  --top-p <f>                 Nucleus top-p (default: 0.95)\n"
@@ -146,6 +171,9 @@ static void print_usage(const char *prog) {
         "  --rep-penalty <f>           Repetition penalty (default: 1.0)\n"
         "  --presence-penalty <f>      OpenAI flat presence penalty (default: 0.0, B8)\n"
         "  --loop-guard <0..64>        Stop on >=N repeats of a 4..32-tok tail (default: 0 = off)\n"
+        "  --grammar off|json|cua      Zero-alloc JSON / CUA Action-FSM grammar sampler (default: off)\n"
+        "  --grammar-json              Shortcut for --grammar json (RFC 8259 JSON object)\n"
+        "  --grammar-cua               Shortcut for --grammar cua (Android CUA action schema)\n"
         "  --greedy                    Shortcut for --temp 0 --top-k 1\n"
         "  --seed <u64>                Deterministic PRNG seed (0 = random)\n"
         "  --max-tokens <N>            Max generated tokens (default: 1024)\n"
@@ -483,7 +511,7 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
             if (q4_spec_from_str(line + 6, &sm)) {
                 gp->spec_mode = sm;
                 printf("[spec = %s]\n", q4_spec_to_str(sm));
-            } else printf("[usage: /spec off|mtp|dflash2|auto]\n");
+            } else printf("[usage: /spec off|mtp|dflash2|sam|ngram|auto]\n");
             continue;
         }
         if (strcmp(line, "/stats") == 0) {
@@ -872,6 +900,7 @@ static int run_test_suspend_resume(const q4_engine_config_t *ecfg,
 }
 
 int main(int argc, char **argv) {
+    q4_runtime_init_env();
     q4_install_signal_handlers();
 
     q4_engine_config_t ecfg;
@@ -882,6 +911,7 @@ int main(int argc, char **argv) {
     bool mode_serve = false, mode_bench = false, mode_inter = false;
     bool mode_info = false, mode_abba = false, mode_nop_check = false, allow_special = false;
     bool mode_bench_gdn_pp = false;
+    bool mode_bench_vk_qsa_tile = false;
     uint32_t test_suspend_iters = 0u;
     const char *suspend_state_path = "/data/local/tmp/q4_suspend_test.q4state";
     int  bench_kernel_id = -1;
@@ -928,6 +958,27 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--engram") == 0) { NEED_ARG(); ecfg.engram_path = argv[++i]; }
         else if (strcmp(a, "--tokenizer") == 0) { NEED_ARG(); ecfg.tokenizer_path = argv[++i]; }
         else if (strcmp(a, "--dflash2") == 0) { NEED_ARG(); ecfg.dflash2_path = argv[++i]; }
+        else if (strcmp(a, "--dfly2") == 0) { NEED_ARG(); ecfg.dfly2_path = argv[++i]; }
+        else if (strcmp(a, "--dfly2-shortlist-m") == 0) {
+            NEED_ARG();
+            const char *mv = argv[++i];
+            char *endp = NULL;
+            if (!mv[0] || mv[0] == '-') {
+                fprintf(stderr, "Invalid --dfly2-shortlist-m (use %u..%u)\n",
+                        Q4_DFLY2_MIN_SHORTLIST_M, Q4_DFLY2_MAX_SHORTLIST_M);
+                return 2;
+            }
+            unsigned long m = strtoul(mv, &endp, 10);
+            if (!endp || *endp != '\0' ||
+                m < (unsigned long)Q4_DFLY2_MIN_SHORTLIST_M ||
+                m > (unsigned long)Q4_DFLY2_MAX_SHORTLIST_M) {
+                fprintf(stderr, "Invalid --dfly2-shortlist-m (use %u..%u)\n",
+                        Q4_DFLY2_MIN_SHORTLIST_M, Q4_DFLY2_MAX_SHORTLIST_M);
+                return 2;
+            }
+            ecfg.dfly2_shortlist_m          = (uint32_t)m;
+            ecfg.dfly2_shortlist_m_explicit = true;
+        }
         else if (strcmp(a, "--mtp") == 0) { NEED_ARG(); ecfg.mtp_path = argv[++i]; }
         else if (strcmp(a, "--vision") == 0) { NEED_ARG(); ecfg.vision_path = argv[++i]; }
         else if (strcmp(a, "--image") == 0) {
@@ -1021,6 +1072,7 @@ int main(int argc, char **argv) {
             else if (strcmp(pv, "false") == 0 || strcmp(pv, "0") == 0 || strcmp(pv, "off") == 0) preserve_thinking = false;
             else { fprintf(stderr, "Invalid --preserve-thinking (use true|false|on|off)\n"); return 2; }
         }
+        else if (strcmp(a, "--no-preserve-thinking") == 0) { preserve_thinking = false; }
         else if (strcmp(a, "--json") == 0) { cli_json_tools = true; }
         else if (strcmp(a, "--expert-profile") == 0) { NEED_ARG(); ecfg.expert_profile_in = argv[++i]; }
         else if (strcmp(a, "--save-profile") == 0) { NEED_ARG(); ecfg.expert_profile_out = argv[++i]; }
@@ -1086,6 +1138,7 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "--loop") == 0) { NEED_ARG(); ecfg.loop_path = argv[++i]; }
         else if (strcmp(a, "--dense-overlay") == 0) { NEED_ARG(); ecfg.dense_overlay_path = argv[++i]; }
+        else if (strcmp(a, "--lm-head-w2") == 0) { NEED_ARG(); ecfg.lm_head_w2_path = argv[++i]; }
         else if (strcmp(a, "--loop-mode") == 0) {
             NEED_ARG();
             if (!q4_loop_mode_from_str(argv[++i], &ecfg.loop_mode)) {
@@ -1163,6 +1216,30 @@ int main(int argc, char **argv) {
             ecfg.prefix_cache_ram_slots          = (uint32_t)rs;
             ecfg.prefix_cache_ram_slots_explicit = true;
         }
+        else if (strcmp(a, "--prefix-coarse-stride") == 0) {
+            NEED_ARG();
+            const char *sv = argv[++i];
+            char *endp = NULL;
+            if (!sv[0] || sv[0] == '-') {
+                fprintf(stderr, "Invalid --prefix-coarse-stride (use 0 or %u..%u)\n",
+                        Q4_PREFIX_COARSE_STRIDE_MIN, Q4_PREFIX_COARSE_STRIDE_MAX);
+                return 2;
+            }
+            unsigned long st = strtoul(sv, &endp, 10);
+            if (!endp || *endp != '\0' ||
+                (st != 0ul && (st < (unsigned long)Q4_PREFIX_COARSE_STRIDE_MIN ||
+                               st > (unsigned long)Q4_PREFIX_COARSE_STRIDE_MAX))) {
+                fprintf(stderr, "Invalid --prefix-coarse-stride (use 0 or %u..%u)\n",
+                        Q4_PREFIX_COARSE_STRIDE_MIN, Q4_PREFIX_COARSE_STRIDE_MAX);
+                return 2;
+            }
+            ecfg.prefix_coarse_stride          = (st == 0ul) ? UINT32_MAX : (uint32_t)st;
+            ecfg.prefix_coarse_stride_explicit = true;
+        }
+        else if (strcmp(a, "--no-prefix-coarse") == 0) {
+            ecfg.prefix_coarse_stride          = UINT32_MAX;
+            ecfg.prefix_coarse_stride_explicit = true;
+        }
         else if (strcmp(a, "--prefetch-experts") == 0) {
             NEED_ARG();
             unsigned long pf = strtoul(argv[++i], NULL, 10);
@@ -1176,8 +1253,54 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--nop-perturb") == 0) { ecfg.nop_perturb = true; }
         else if (strcmp(a, "--gdn-hmx-pp") == 0) { ecfg.gdn_hmx_pp = true; ecfg.gdn_hmx_pp_explicit = true; }
         else if (strcmp(a, "--no-gdn-hmx-pp") == 0) { ecfg.gdn_hmx_pp = false; ecfg.gdn_hmx_pp_explicit = true; }
+        else if (strcmp(a, "--gdn-state-q8") == 0) {
+            ecfg.gdn_state_q8_explicit = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const char *gv = argv[i + 1];
+                if (strcmp(gv, "0") == 0 || strcasecmp(gv, "off") == 0 ||
+                    strcasecmp(gv, "false") == 0 || strcasecmp(gv, "no") == 0 ||
+                    strcasecmp(gv, "fp32") == 0) {
+                    ecfg.gdn_state_q8_mode = Q4_GDN_Q8_OFF;
+                    i++;
+                } else if (strcmp(gv, "1") == 0 || strcasecmp(gv, "on") == 0 ||
+                           strcasecmp(gv, "true") == 0 || strcasecmp(gv, "yes") == 0 ||
+                           strcasecmp(gv, "q8") == 0 || strcasecmp(gv, "q8_0") == 0) {
+                    ecfg.gdn_state_q8_mode = Q4_GDN_Q8_ON;
+                    i++;
+                } else if (strcasecmp(gv, "auto") == 0) {
+                    ecfg.gdn_state_q8_mode = Q4_GDN_Q8_AUTO;
+                    i++;
+                } else {
+                    ecfg.gdn_state_q8_mode = Q4_GDN_Q8_ON;
+                }
+            } else {
+                ecfg.gdn_state_q8_mode = Q4_GDN_Q8_ON;
+            }
+        }
+        else if (strcmp(a, "--no-gdn-state-q8") == 0) {
+            ecfg.gdn_state_q8_mode     = Q4_GDN_Q8_OFF;
+            ecfg.gdn_state_q8_explicit = true;
+        }
+        else if (strcmp(a, "--hmx-dense-low-m") == 0) { ecfg.hmx_dense_low_m = true; ecfg.hmx_dense_low_m_explicit = true; }
+        else if (strcmp(a, "--no-hmx-dense-low-m") == 0) { ecfg.hmx_dense_low_m = false; ecfg.hmx_dense_low_m_explicit = true; }
+        else if (strcmp(a, "--no-dcvs-latency") == 0) { ecfg.dsp_no_dcvs_latency = true; ecfg.dsp_no_dcvs_latency_explicit = true; }
         else if (strcmp(a, "--gpu-pass-b") == 0) { ecfg.gpu_pass_b = true; ecfg.gpu_pass_b_explicit = true; }
         else if (strcmp(a, "--no-gpu-pass-b") == 0) { ecfg.gpu_pass_b = false; ecfg.gpu_pass_b_explicit = true; }
+        else if (strcmp(a, "--gpu-prefill-stripe") == 0) { ecfg.gpu_prefill_stripe = true; ecfg.gpu_prefill_stripe_explicit = true; }
+        else if (strcmp(a, "--no-gpu-prefill-stripe") == 0) { ecfg.gpu_prefill_stripe = false; ecfg.gpu_prefill_stripe_explicit = true; }
+        else if (strcmp(a, "--vk-qsa-tile") == 0) { ecfg.vk_qsa_tile = true; ecfg.vk_qsa_tile_explicit = true; }
+        else if (strcmp(a, "--no-vk-qsa-tile") == 0) { ecfg.vk_qsa_tile = false; ecfg.vk_qsa_tile_explicit = true; }
+        else if (strcmp(a, "--bench-vk-qsa-tile") == 0) { mode_bench_vk_qsa_tile = true; }
+        else if (strcmp(a, "--kv-grow-reserve") == 0) {
+            NEED_ARG();
+            char *endp = NULL;
+            long pct = strtol(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || pct < 15L || pct > 85L) {
+                fprintf(stderr, "Invalid --kv-grow-reserve (use 15..85)\n");
+                return 2;
+            }
+            ecfg.kv_grow_hot_reserve_frac = (double)pct / 100.0;
+        }
         else if (strcmp(a, "--gpu-pass-b-frac") == 0) {
             NEED_ARG();
             char *endp = NULL;
@@ -1350,11 +1473,30 @@ int main(int argc, char **argv) {
             if (!q4_think_from_str(argv[++i], &gp.think_effort)) {
                 fprintf(stderr, "Invalid --think value (use off|low|high|xhigh)\n"); return 2;
             }
-        } else if (strcmp(a, "--spec") == 0) {
+        } else if (strcmp(a, "--spec") == 0 || strcmp(a, "--speculative") == 0) {
             NEED_ARG();
             if (!q4_spec_from_str(argv[++i], &gp.spec_mode)) {
-                fprintf(stderr, "Invalid --spec value (use off|mtp|dflash2|ngram|auto)\n"); return 2;
+                fprintf(stderr, "Invalid --spec/--speculative value (use off|mtp|dflash2|dfly2|dmtp|sam|ngram|auto)\n"); return 2;
             }
+        } else if (strcmp(a, "--dmtp-conf-min") == 0) {
+            NEED_ARG();
+            char *endp = NULL;
+            float v = strtof(argv[++i], &endp);
+            if (!endp || *endp != '\0' || !isfinite(v) || v < 0.0f || v > 1.0f) {
+                fprintf(stderr, "Invalid --dmtp-conf-min (use 0.0..1.0)\n"); return 2;
+            }
+            gp.dmtp_conf_min = v;
+        } else if (strcmp(a, "--drafter") == 0) {
+            NEED_ARG();
+            q4_drafter_policy_t dp = Q4_DRAFTER_DEFAULT;
+            if (!q4_drafter_policy_from_str(argv[++i], &dp)) {
+                fprintf(stderr, "Invalid --drafter value (use auto|dflash2|mtp)\n"); return 2;
+            }
+            gp.drafter_policy = (uint8_t)dp;
+        } else if (strcmp(a, "--coupled-sampling") == 0) {
+            gp.coupled_sampling = true;
+        } else if (strcmp(a, "--no-coupled-sampling") == 0) {
+            gp.coupled_sampling = false;
         } else if (strcmp(a, "--ngram-first") == 0) { gp.ngram_first = true; }
         else if (strcmp(a, "--sam-skip-df2") == 0) {
             gp.sam_skip_df2 = true;
@@ -1375,7 +1517,44 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "--draft-n") == 0) { NEED_ARG(); gp.draft_n = atoi(argv[++i]); }
         else if (strcmp(a, "--draft-adaptive") == 0) { gp.draft_adaptive = true; }
-        else if (strcmp(a, "--draft-tree") == 0) { gp.draft_tree = true; }
+        else if (strcmp(a, "--draft-tree") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const char *tv = argv[i + 1];
+                if (strcmp(tv, "off") == 0 || strcmp(tv, "none") == 0 ||
+                    strcmp(tv, "0") == 0 || strcmp(tv, "false") == 0) {
+                    gp.draft_tree = false;
+                    i++;
+                } else if (strcmp(tv, "on") == 0 || strcmp(tv, "auto") == 0 ||
+                           strcmp(tv, "1") == 0 || strcmp(tv, "true") == 0) {
+                    gp.draft_tree = true;
+                    gp.draft_tree_mode = Q4_DRAFT_TREE_AUTO;
+                    i++;
+                } else if (strcmp(tv, "spine") == 0) {
+                    gp.draft_tree = true;
+                    gp.draft_tree_mode = Q4_DRAFT_TREE_SPINE;
+                    i++;
+                } else if (strcmp(tv, "astra") == 0) {
+                    gp.draft_tree = true;
+                    gp.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+                    gp.no_astra_tree = false;
+                    i++;
+                } else {
+                    /* Bare --draft-tree followed by positional arg (backward compatible!) */
+                    gp.draft_tree = true;
+                    gp.draft_tree_mode = Q4_DRAFT_TREE_AUTO;
+                }
+            } else {
+                gp.draft_tree = true;
+                gp.draft_tree_mode = Q4_DRAFT_TREE_AUTO;
+            }
+        }
+        else if (strcmp(a, "--no-draft-tree") == 0) { gp.draft_tree = false; }
+        else if (strcmp(a, "--astra-tree") == 0) {
+            gp.draft_tree = true;
+            gp.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+            gp.no_astra_tree = false;
+        }
+        else if (strcmp(a, "--no-astra-tree") == 0) { gp.no_astra_tree = true; }
         else if (strcmp(a, "--draft-temp-scale") == 0) {
             NEED_ARG();
             const char *ds = argv[++i];
@@ -1403,14 +1582,31 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Invalid --spec-schedule (use off|dspark)\n"); return 2;
             }
         }
+        else if (strcmp(a, "--frspec-vocab") == 0) {
+            NEED_ARG();
+            ecfg.frspec_vocab_path = argv[++i];
+        }
         else if (strcmp(a, "--mtp-window") == 0) { NEED_ARG(); gp.mtp_window = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (strcmp(a, "--temp") == 0) { NEED_ARG(); gp.sample.temperature = strtof(argv[++i], NULL); }
         else if (strcmp(a, "--top-p") == 0) { NEED_ARG(); gp.sample.top_p = strtof(argv[++i], NULL); }
         else if (strcmp(a, "--top-k") == 0) { NEED_ARG(); gp.sample.top_k = atoi(argv[++i]); }
         else if (strcmp(a, "--min-p") == 0) { NEED_ARG(); gp.sample.min_p = strtof(argv[++i], NULL); }
-        else if (strcmp(a, "--thinking-budget") == 0) { NEED_ARG(); gp.thinking_budget = atoi(argv[++i]); }
+        else if (strcmp(a, "--thinking-budget") == 0 || strcmp(a, "--max-think-tokens") == 0) {
+            NEED_ARG(); gp.thinking_budget = atoi(argv[++i]);
+        }
+        else if (strcmp(a, "--think-eos-ban") == 0) { gp.think_eos_ban = true; }
+        else if (strcmp(a, "--no-think-eos-ban") == 0) { gp.think_eos_ban = false; }
         else if (strcmp(a, "--rep-penalty") == 0) { NEED_ARG(); gp.sample.repetition_penalty = strtof(argv[++i], NULL); }
         else if (strcmp(a, "--presence-penalty") == 0) { NEED_ARG(); gp.sample.presence_penalty = strtof(argv[++i], NULL); }
+        else if (strcmp(a, "--frequency-penalty") == 0) { NEED_ARG(); gp.sample.frequency_penalty = strtof(argv[++i], NULL); }
+        else if (strcmp(a, "--grammar-json") == 0) { gp.grammar_mode = Q4_GRAMMAR_JSON; }
+        else if (strcmp(a, "--grammar-cua") == 0) { gp.grammar_mode = Q4_GRAMMAR_CUA; }
+        else if (strcmp(a, "--grammar") == 0) {
+            NEED_ARG();
+            if (!q4_grammar_mode_from_str(argv[++i], &gp.grammar_mode)) {
+                fprintf(stderr, "Invalid --grammar (use off|json|cua)\n"); return 2;
+            }
+        }
         else if (strcmp(a, "--greedy") == 0) { gp.sample.temperature = 0.0f; gp.sample.top_k = 1; }
         else if (strcmp(a, "--seed") == 0) { NEED_ARG(); gp.sample.seed = strtoull(argv[++i], NULL, 10); }
         else if (strcmp(a, "--max-tokens") == 0 || strcmp(a, "-n") == 0) { NEED_ARG(); gp.max_tokens = atoi(argv[++i]); }
@@ -1429,6 +1625,13 @@ int main(int argc, char **argv) {
         ecfg.prefix_cache_ram_slots = q4_prefix_select_default_ram_slots(
             mode_serve, ecfg.prefix_cache_ram_slots_explicit,
             ecfg.prefix_cache_ram_slots, si.mem_total_mb, si.mem_avail_mb);
+    }
+
+    /* #1718 EG-B11: standalone --bench-vk-qsa-tile runs with 0 MB model RAM! */
+    if (mode_bench_vk_qsa_tile) {
+        return q4_tier2_gpu_vk_bench_qsa_tile(ecfg.verbose, bench_json, 0u,
+                                              bench_kernel_iters ? bench_kernel_iters : 5u,
+                                              NULL, 0u, NULL);
     }
 
     /* #260/#383/v47: standalone --vision-dump-emb works without loading 14 GB .q4rm (0 MB LLM RAM!) */
@@ -1886,7 +2089,7 @@ int main(int argc, char **argv) {
         int32_t *pids = NULL;
         int32_t np = 0;
         q4_vis_span_t *vis_spans = NULL;
-        uint32_t n_vis_spans = 0u;
+        uint32_t n_vis_spans = 0u, n_img_spans = 0u, n_vid_spans = 0u;
 
         if (!vis_fail) {
             if (n_images > 0u || n_videos > 0u) {
@@ -1945,7 +2148,7 @@ int main(int argc, char **argv) {
                         if (n_enc_vid > 0u)      (void)q4_vis_save_q4ve(vis_dump_emb, &vid_embs[0]);
                         else if (n_enc_img > 0u) (void)q4_vis_save_q4ve(vis_dump_emb, &img_embs[0]);
                     }
-                    /* Dynamically allocate vis_spans (fixes F3 stack overflow on >16 frames!) */
+                    /* Dynamically allocate vis_spans + independent image[]/video[] queues (#1476) */
                     vis_spans = (q4_vis_span_t *)calloc(total_spans, sizeof(q4_vis_span_t));
                     if (!vis_spans) { vis_fail = true; }
                     else {
@@ -1953,12 +2156,12 @@ int main(int argc, char **argv) {
                         for (uint32_t ii = 0u; ii < n_enc_img && !vis_fail; ii++) {
                             int added = q4_vis_expand_emb_to_spans(&img_embs[ii], vis_spans + sp_pos, total_spans - sp_pos);
                             if (added < 0) vis_fail = true;
-                            else sp_pos += (uint32_t)added;
+                            else { sp_pos += (uint32_t)added; n_img_spans += (uint32_t)added; }
                         }
                         for (uint32_t vi = 0u; vi < n_enc_vid && !vis_fail; vi++) {
                             int added = q4_vis_expand_emb_to_spans(&vid_embs[vi], vis_spans + sp_pos, total_spans - sp_pos);
                             if (added < 0) vis_fail = true;
-                            else sp_pos += (uint32_t)added;
+                            else { sp_pos += (uint32_t)added; n_vid_spans += (uint32_t)added; }
                         }
                         n_vis_spans = sp_pos;
                     }
@@ -1984,8 +2187,12 @@ int main(int argc, char **argv) {
         } else {
             q4_gen_params_t run_gp = gp;
             if (n_vis_spans > 0u && vis_spans) {
-                run_gp.vis_spans   = vis_spans;
-                run_gp.n_vis_spans = n_vis_spans;
+                run_gp.vis_spans         = vis_spans;
+                run_gp.n_vis_spans       = n_vis_spans;
+                run_gp.vis_image_spans   = (n_img_spans > 0u) ? vis_spans : NULL;
+                run_gp.n_vis_image_spans = n_img_spans;
+                run_gp.vis_video_spans   = (n_vid_spans > 0u) ? (vis_spans + n_img_spans) : NULL;
+                run_gp.n_vis_video_spans = n_vid_spans;
             }
             int32_t *forced_pt = NULL;
             uint32_t n_forced_pt = 0u;

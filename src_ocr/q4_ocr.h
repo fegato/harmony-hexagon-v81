@@ -22,12 +22,13 @@ extern "C" {
  * Status Codes & CPU Backend Flags
  * ========================================================================= */
 
-#define Q4_OCR_OK          0
-#define Q4_OCR_ERR_ARG    -1
-#define Q4_OCR_ERR_IO     -2
-#define Q4_OCR_ERR_FORMAT -3
-#define Q4_OCR_ERR_OOM    -4
-#define Q4_OCR_ERR_UNSUP  -5
+#define Q4_OCR_OK             0
+#define Q4_OCR_ERR_ARG       -1
+#define Q4_OCR_ERR_IO        -2
+#define Q4_OCR_ERR_FORMAT    -3
+#define Q4_OCR_ERR_OOM       -4
+#define Q4_OCR_ERR_UNSUP     -5
+#define Q4_OCR_ERR_PREEMPTED (-14) /* Matches dsp_img Q4_IMG_ERR_PREEMPTED */
 
 typedef enum q4_ocr_backend {
     Q4_OCR_BACKEND_SCALAR     = 0,
@@ -53,21 +54,52 @@ typedef struct q4_ocr_page_result {
     char                 *text;       /* newline-joined logical page text */
     q4_ocr_line_result_t *lines;      /* ordered line array */
     uint32_t              n_lines;
-    int32_t               rotation;   /* applied CCW rotation in degrees (0, 90, 270) */
+    int32_t               rotation;   /* applied CCW rotation in degrees (0, 90, 180, 270) */
     double                elapsed_ms;
     const char           *backend;    /* "arm64_i8mm", "arm64_sdot", "cpu_scalar" */
 } q4_ocr_page_result_t;
 
+typedef enum q4_ocr_dsp_mode {
+    Q4_OCR_DSP_AUTO = 0, /* Route Reader to Hexagon HMX when available & n_lines >= dsp_min_lines */
+    Q4_OCR_DSP_ON   = 1, /* Always prefer Hexagon HMX (fail-closed fallback to CPU on error/preempt) */
+    Q4_OCR_DSP_OFF  = 2  /* Force ARM64 I8MM/SDOT CPU Reader */
+} q4_ocr_dsp_mode_t;
+
+typedef struct q4_ocr_opts {
+    int32_t           num_threads;       /* CPU worker threads (<= 0 => 4) */
+    q4_ocr_dsp_mode_t dsp_mode;          /* Default Q4_OCR_DSP_AUTO */
+    uint32_t          dsp_min_lines;     /* Auto-routing line threshold (default 4) */
+    bool              dsp_use_fp16_attn; /* false => SageAttention INT8 QK; true => FP16 FlashAttn */
+    const char       *dsp_lib_dir;       /* Optional dir holding libq4_img_skel[_v79].so */
+    bool              normalize_uthmani; /* Opt-in Uthmani -> Imla'i normalizer (default false!) */
+} q4_ocr_opts_t;
+
 typedef struct q4_ocr_profile {
-    double   init_sha_ms;
-    double   init_pack_ms;
-    double   db_ms;
-    double   db_post_ms;
-    double   cc_ms;
-    double   stem_ms;
-    double   xformer_ms;
-    uint32_t n_lines;
+    double      init_sha_ms;
+    double      init_pack_ms;
+    double      db_ms;
+    double      db_post_ms;
+    double      cc_ms;
+    double      stem_ms;
+    double      xformer_ms;
+    uint32_t    n_lines;
+    uint64_t    dsp_pcycles;
+    const char *read_backend;
+    uint32_t    n_dsp_buckets;
+    uint32_t    n_dsp_fallbacks;
+    int32_t     last_dsp_rc;
 } q4_ocr_profile_t;
+
+typedef struct q4_ocr_stats {
+    const char *read_backend;     /* "hexagon_v81_hmx", "hexagon_v79_hmx", "arm64_i8mm", "arm64_sdot", "cpu_scalar" */
+    uint64_t    dsp_pcycles;      /* Hexagon cDSP pcycles across Reader buckets (0 if CPU) */
+    double      detect_ms;        /* DBNet + post-processing ms */
+    double      read_ms;          /* Reader (stem + Transformer + CTC) ms */
+    uint32_t    n_lines;          /* Recognized lines on last page/snippet */
+    uint32_t    n_dsp_buckets;    /* Number of DSP buckets executed on last call */
+    uint32_t    n_dsp_fallbacks;  /* Number of buckets that fell back to CPU */
+    int32_t     last_dsp_rc;      /* 0 on success, -14 on Q4_OCR_ERR_PREEMPTED, etc. */
+} q4_ocr_stats_t;
 
 typedef enum q4_ocr_act {
     Q4_OCR_ACT_NONE             = 0,
@@ -84,11 +116,87 @@ typedef struct q4_ocr_engine q4_ocr_engine_t;
  * Public Engine Lifecycle & Recognition API
  * ========================================================================= */
 
+void q4_ocr_opts_default(q4_ocr_opts_t *opts);
 int  q4_ocr_init(const char *q4ocr_path, int32_t num_threads, q4_ocr_engine_t **out_eng);
+int  q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts, q4_ocr_engine_t **out_eng);
 void q4_ocr_destroy(q4_ocr_engine_t *eng);
 void q4_ocr_get_last_profile(const q4_ocr_engine_t *eng, q4_ocr_profile_t *out_prof);
+void q4_ocr_get_last_stats(const q4_ocr_engine_t *eng, q4_ocr_stats_t *out_stats);
+void q4_ocr_set_uthmani_normalize(q4_ocr_engine_t *eng, bool enable);
+bool q4_ocr_get_uthmani_normalize(const q4_ocr_engine_t *eng);
 const char *q4_ocr_backend_name(q4_ocr_backend_t b);
 q4_ocr_backend_t q4_ocr_detect_cpu_backend(void);
+
+/* =========================================================================
+ * Hybrid Hexagon HMX Reader Width-Bucketing, Scratch Parity & CLI Config
+ * ========================================================================= */
+
+#define Q4_OCR_DSP_DEFAULT_MIN_LINES  4u
+#define Q4_OCR_DSP_MAX_SCRATCH_BYTES  (24u * 1024u * 1024u)
+
+typedef struct q4_ocr_width_bucket {
+    uint32_t start;         /* Starting index inside sorted order[] */
+    uint32_t count;         /* Number of lines in this bucket (B >= 1) */
+    uint32_t w_pad;         /* Padded bucket width (multiple of 4) */
+    size_t   scratch_bytes; /* Exact DSP scratch arena bytes required */
+} q4_ocr_width_bucket_t;
+
+/* Exact mirror of dsp_img/img_ocr_reader.c q4_img_ocr_reader_scratch_bytes() */
+size_t   q4_ocr_dsp_scratch_bytes(uint32_t batch_lines, uint32_t line_height,
+                                  uint32_t w_pad, uint32_t d_model, uint32_t ffn_dim,
+                                  const uint32_t stem_c_opt[8]);
+
+/* Sort lines by padded width and partition into scratch-bounded tight buckets */
+uint32_t q4_ocr_plan_width_buckets(const uint32_t *widths, uint32_t n_lines,
+                                   uint32_t pad_right, uint32_t line_height,
+                                   uint32_t d_model, uint32_t ffn_dim,
+                                   const uint32_t stem_c_opt[8],
+                                   size_t max_scratch_bytes,
+                                   uint32_t *out_order,
+                                   q4_ocr_width_bucket_t *out_buckets,
+                                   uint32_t max_buckets);
+
+/* Optional mock DSP runner hook for deterministic host x86_64 unit testing */
+typedef int (*q4_ocr_dsp_mock_fn)(void *ctx,
+                                  const float *ink_bhw,
+                                  const uint32_t *valid_lens,
+                                  uint32_t batch_lines,
+                                  uint32_t line_height,
+                                  uint32_t w_pad,
+                                  uint32_t n_classes,
+                                  float *out_logits,
+                                  uint64_t *out_pcycles);
+void q4_ocr_dsp_set_mock_runner(q4_ocr_engine_t *eng,
+                                q4_ocr_dsp_mock_fn fn,
+                                void *ctx,
+                                const char *mock_backend_name);
+
+/* Shared CLI argument configuration & parser (used by q4_ocr_cli.c & unit tests) */
+typedef struct q4_ocr_cli_cfg {
+    const char       *model_path;
+    const char       *image_path;
+    int32_t           threads;
+    int32_t           runs;
+    bool              line_mode;
+    bool              auto_orient;
+    bool              json_out;
+    bool              show_help;
+    q4_ocr_dsp_mode_t dsp_mode;
+    uint32_t          dsp_min_lines;
+    bool              dsp_use_fp16_attn;
+    const char       *dsp_lib_dir;
+    bool              normalize_uthmani;
+    const char       *pdf_out_path;
+} q4_ocr_cli_cfg_t;
+
+int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg);
+
+/* Resolve Android JNI init options (nativeInit & nativeInitEx) honoring explicit
+ * dsp_lib_dir and optional HARMONY_OCR_DSP_* / ADSP_LIBRARY_PATH environment overrides. */
+void q4_ocr_resolve_jni_opts(int32_t num_threads,
+                             const char *dsp_lib_dir_opt,
+                             bool explicit_ex,
+                             q4_ocr_opts_t *out_opts);
 
 int  q4_ocr_recognize_page_rgba(q4_ocr_engine_t *eng,
                                 const uint8_t *rgba,
@@ -112,6 +220,29 @@ char *q4_ocr_format_page_json(const q4_ocr_page_result_t *page);
 char *q4_ocr_format_line_json(const q4_ocr_line_result_t *line,
                               double elapsed_ms,
                               const char *backend);
+
+/* Searchable stacked-diacritic Arabic PDF 1.4 export (q4_ocr_pdf.c, waraqa#26) */
+int  q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
+                                  const uint8_t *img_bytes,
+                                  size_t img_len,
+                                  int img_w,
+                                  int img_h,
+                                  const char *out_pdf_path);
+int  q4_ocr_recognize_and_export_pdf(q4_ocr_engine_t *eng,
+                                     const uint8_t *img_bytes,
+                                     size_t img_len,
+                                     bool auto_orient,
+                                     const char *out_pdf_path);
+int  q4_ocr_parse_jpeg_header(const uint8_t *jpg_bytes,
+                              size_t jpg_len,
+                              uint32_t *out_w,
+                              uint32_t *out_h,
+                              uint32_t *out_n_comp);
+int  q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
+                            size_t jpg_len,
+                            uint8_t **out_rgba,
+                            uint32_t *out_w,
+                            uint32_t *out_h);
 
 /* =========================================================================
  * Thread Pool & Timing (q4_ocr_math.c)
@@ -346,6 +477,19 @@ void q4_ocr_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]);
 
 char *q4_ocr_bidi_logical_from_visual(const char *visual_utf8);
 char *q4_ocr_bidi_visual_from_logical(const char *logical_utf8, int base_level);
+void  q4_ocr_normalize_arabic_decimals(char *utf8_inplace);
+
+/* Opt-in Uthmani -> Imla'i Arabic script normalizer (nuqta-ocr#6, default OFF).
+ * Returns heap-allocated UTF-8 string (caller frees), or NULL on error. */
+char *q4_ocr_normalize_uthmani_to_imlai(const char *utf8);
+
+/* 3-margin crop consensus & isolated-dash helpers (waraqa#21-#24) */
+bool q4_ocr_is_isolated_dash(const char *utf8);
+bool q4_ocr_text_needs_margin_reread(const char *utf8, float conf);
+int  q4_ocr_select_3margin_consensus(const char *texts[3],
+                                     const float confs[3],
+                                     int *out_best_idx,
+                                     bool *out_drop_dash);
 
 /* =========================================================================
  * RTL / Two-Page Spread / Multi-Column Line Ordering (q4_ocr_order.c)
@@ -361,6 +505,9 @@ int q4_ocr_order_lines(const q4_ocr_box_t *boxes,
  * Image Processing & Zero-Dep PNG Decoder (q4_ocr_img.c)
  * ========================================================================= */
 
+/* Maximum long-side resolution for DBNet layout analysis on mobile camera photos */
+#define Q4_OCR_MAX_ANALYSIS_SIDE 2200u
+
 int  q4_ocr_decode_png_mem(const uint8_t *png_bytes,
                            size_t png_len,
                            uint8_t **out_rgba,
@@ -371,9 +518,20 @@ int  q4_ocr_decode_png_file(const char *path,
                             uint32_t *out_w,
                             uint32_t *out_h);
 
+void q4_ocr_rgba_composite_white(uint8_t *rgba, uint32_t w, uint32_t h);
 void q4_ocr_rgba_to_gray(const uint8_t *rgba, uint32_t w, uint32_t h, uint8_t *out_gray);
 void q4_ocr_rotate_gray_90ccw(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *dst);
 void q4_ocr_rotate_gray_90cw(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *dst);
+void q4_ocr_rotate_gray_180(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *dst);
+void q4_ocr_rotate_gray_deg(const uint8_t *src, uint32_t w, uint32_t h,
+                            float angle_deg_ccw, uint8_t fill_val, uint8_t *dst);
+int  q4_ocr_rotate_gray_deg_expand(const uint8_t *src, uint32_t w, uint32_t h,
+                                   float angle_deg_ccw, uint8_t fill_val,
+                                   uint8_t **out_dst, uint32_t *out_w, uint32_t *out_h);
+void q4_ocr_compute_analysis_dims(uint32_t w, uint32_t h, uint32_t max_side,
+                                  uint32_t *out_w, uint32_t *out_h);
+void q4_ocr_scale_boxes(q4_ocr_box_t *boxes, uint32_t n_boxes,
+                        float sx, float sy, float max_w, float max_h);
 void q4_ocr_resize_u8_linear(const uint8_t *src, uint32_t sw, uint32_t sh,
                              uint8_t *dst, uint32_t dw, uint32_t dh);
 void q4_ocr_resize_u8_cubic(const uint8_t *src, uint32_t sw, uint32_t sh,
@@ -383,6 +541,49 @@ void q4_ocr_resize_u8_area(const uint8_t *src, uint32_t sw, uint32_t sh,
 
 int  q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
                                bool gentle, uint8_t *out_gray);
+
+/* Zero-binarization scan border cleaner, nuqat-preserving despeckle & Bulaq
+ * double-rule border frame splitter (waraqa#37). */
+int  q4_ocr_clean_scan_borders(const uint8_t *gray, uint32_t w, uint32_t h,
+                               uint8_t *out_gray);
+int  q4_ocr_despeckle_preserve_nuqat(const uint8_t *gray, uint32_t w, uint32_t h,
+                                     uint8_t *out_gray);
+int  q4_ocr_split_bulaq_frame(const uint8_t *gray, uint32_t w, uint32_t h,
+                              q4_ocr_box_t *out_inner_box,
+                              bool *out_has_frame,
+                              uint8_t *out_cleaned_opt);
+
+/* Dense merged-line midpoint split retry (waraqa#31) */
+int  q4_ocr_try_split_box_midpoint(const uint8_t *gray, uint32_t w, uint32_t h,
+                                   q4_ocr_box_t box, float ref_line_h,
+                                   q4_ocr_box_t out_pair[2],
+                                   bool *out_did_split);
+int  q4_ocr_split_dense_lines(const uint8_t *gray, uint32_t w, uint32_t h,
+                              const q4_ocr_box_t *in_boxes, uint32_t n_in,
+                              q4_ocr_box_t **out_boxes, uint32_t *out_n_out);
+
+/* Low-RAM page-level contrast model for >2200 px mobile photos (avoids full-page morph buffers) */
+typedef struct q4_ocr_page_norm {
+    bool     invert_dark;
+    bool     flatten_bg;
+    bool     stretch;
+    float    stretch_lo;
+    float    stretch_scale;
+    uint8_t *bg_map;
+    uint32_t bg_w;
+    uint32_t bg_h;
+    uint32_t page_w;
+    uint32_t page_h;
+} q4_ocr_page_norm_t;
+
+int  q4_ocr_page_norm_init(const uint8_t *gray, uint32_t w, uint32_t h,
+                           bool gentle, q4_ocr_page_norm_t *out_pn);
+void q4_ocr_page_norm_apply_crop(const q4_ocr_page_norm_t *pn,
+                                 const uint8_t *page_gray,
+                                 uint32_t x0, uint32_t y0,
+                                 uint32_t cw, uint32_t ch,
+                                 uint8_t *out_crop);
+void q4_ocr_page_norm_free(q4_ocr_page_norm_t *pn);
 int  q4_ocr_scale_to_height(const uint8_t *gray, uint32_t w, uint32_t h,
                             uint32_t line_height, uint32_t max_width,
                             float **out_ink_f32, uint32_t *out_w);
@@ -423,6 +624,29 @@ int  q4_ocr_db_boxes_from_map(const float *prob,
                               const q4_ocr_db_settings_t *settings,
                               q4_ocr_box_t **out_boxes,
                               uint32_t *out_n_boxes);
+int  q4_ocr_db_boxes_from_map_ex(const float *prob,
+                                 uint32_t map_w,
+                                 uint32_t map_h,
+                                 uint32_t orig_w,
+                                 uint32_t orig_h,
+                                 const q4_ocr_db_settings_t *settings,
+                                 q4_ocr_box_t **out_boxes,
+                                 uint32_t *out_n_boxes,
+                                 float *out_skew_deg);
+
+/* Weak-contour reflected line recovery (waraqa#34): recovers faint/short lines
+ * above prob threshold whose mean score sits just below strict box_threshold
+ * without duplicating strong detections. */
+int  q4_ocr_db_recover_weak_lines(const float *prob,
+                                  uint32_t map_w,
+                                  uint32_t map_h,
+                                  uint32_t orig_w,
+                                  uint32_t orig_h,
+                                  const q4_ocr_db_settings_t *settings,
+                                  const q4_ocr_box_t *strong_boxes,
+                                  uint32_t n_strong,
+                                  q4_ocr_box_t **out_recovered,
+                                  uint32_t *out_n_recovered);
 
 #ifdef __cplusplus
 }

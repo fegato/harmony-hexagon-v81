@@ -1,0 +1,24 @@
+{
+  global:
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeOpen;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeReset;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSetBusPace;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSetCoreAffinity;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeCancel;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativePrefill;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeStep;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeGenerate;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeGetStatsJson;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeClose;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotCreate;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotReset;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotSelect;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSlotDestroy;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeSetTpsCap;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeClearCancel;
+    Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeRouteIntentJson;
+    JNI_OnLoad;
+    JNI_OnUnload;
+  local:
+    *;
+};

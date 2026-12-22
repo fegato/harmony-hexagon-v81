@@ -18,6 +18,7 @@
 
 #include "q4_format.h"
 #include "q4_ipc.h"
+#include "q4_agent_pool.h"
 #include "vision_enc.h"
 
 #ifdef __cplusplus
@@ -77,8 +78,16 @@ int  q4_parse_meminfo_buf(const char *buf,
 
 /* ---- Platform hardware capability, 16 KB page alignment & APK device probe ---- */
 bool        q4_arm64_has_i8mm(void);
+bool        q4_arm64_has_evtstrm(void);
+bool        q4_arm64_has_wfxt(void);
+/* #1689 D6c (hyperflare#1293): ARM64 WFE/WFET + HWCAP_EVTSTRM low-power coherent mailbox wait */
+uint64_t    q4_arm64_wfe_wait_u64_eq(const volatile uint64_t *addr,
+                                     uint64_t expected_val,
+                                     uint64_t max_wait_ns);
 bool        q4_fastrpc_dl_available(void);
 size_t      q4_page_align_bytes(void);
+/* #1413 (ggml-org/llama.cpp#32992): page-aligned POSIX_FADV_DONTNEED to prevent Android page-cache ZRAM/lmkd bloat */
+int         q4_fadvise_dontneed(int fd, uint64_t off, uint64_t len);
 bool        q4_probe_dsp_device_paths(const char *const *paths, size_t n_paths);
 int         q4_probe_device_json(const char *dsp_lib_dir, char *out, size_t cap);
 const char *q4_fastrpc_err_reason(int rc);
@@ -296,8 +305,121 @@ typedef enum q4_spec_mode {
     Q4_SPEC_MTP     = 1,
     Q4_SPEC_DFLASH2 = 2,
     Q4_SPEC_AUTO    = 3,
-    Q4_SPEC_NGRAM   = 4   /* #204: lossless greedy prompt/output suffix n-gram self-speculation */
+    Q4_SPEC_NGRAM   = 4,  /* #204: lossless greedy prompt/output suffix n-gram self-speculation */
+    Q4_SPEC_SAM     = 5,  /* #1469: native online O(n) LCT Suffix Automaton zero-draft speculation */
+    Q4_SPEC_DMTP    = 6,  /* #1701 D4b (sglang#55468): MTP T1 lookahead + dual-anchor DFlash2 */
+    Q4_SPEC_DFLY2   = 7   /* #1744 EG-B5: Q4DY DFly2 zero-KV QSA drafter (Shisuiki HC3-4L / Aktor 5L) */
 } q4_spec_mode_t;
+
+/* #1744 EG-B5: Q4DY DFly2 host binary ABI mirror (1:1 with dsp/q4_dfly2.h, zero header collision) */
+#ifndef Q4_MAGIC_DFLY2
+#define Q4_MAGIC_DFLY2                   0x59443451u /* "Q4DY" little-endian */
+#endif
+#ifndef Q4DY_FORMAT_VERSION
+#define Q4DY_FORMAT_VERSION              0x00010000u /* v1.0 */
+#endif
+#ifndef Q4DY_HEADER_BYTES
+#define Q4DY_HEADER_BYTES                4096u
+#endif
+#ifndef Q4_DFLY2_VARIANT_AKTOR_5L
+#define Q4_DFLY2_VARIANT_AKTOR_5L        1u /* aktor-lab/DFly2-QSA-Qwen4-35B-A3B (73 tensors) */
+#endif
+#ifndef Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L
+#define Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L 2u /* shisuiki/Qwen4-35B-A3B-DFly2 v2   (99 tensors) */
+#endif
+#ifndef Q4DY_FLAG_HAS_CRC32
+#define Q4DY_FLAG_NORMS_PREFOLDED        (1u << 0)
+#define Q4DY_FLAG_HAS_CRC32              (1u << 1)
+#define Q4DY_FLAG_HAS_PAYLOAD_SHA256     (1u << 2)
+#define Q4DY_FLAG_USE_OUTPUT_GATE        (1u << 3)
+#define Q4DY_FLAG_HC3_NATIVE             (1u << 4)
+#define Q4DY_FLAG_STAGE_C_HOISTED        (1u << 5)
+#define Q4DY_FLAG_HAS_CONFIDENCE_HEAD    (1u << 6)
+#endif
+#ifndef Q4_DFLY2_MAX_LAYERS
+#define Q4_DFLY2_MAX_LAYERS              5u
+#endif
+#ifndef Q4_DFLY2_BLOCK_SIZE
+#define Q4_DFLY2_BLOCK_SIZE              8u
+#endif
+#ifndef Q4_DFLY2_MAX_DRAFT
+#define Q4_DFLY2_MAX_DRAFT               7u
+#endif
+#define Q4_DFLY2_AUTO_CROSSOVER_POS      32768u /* --spec auto: <32K DFlash2+Astra-Tree, >=32K DFly2 */
+
+typedef struct q4_dfly2_host_hdr_s {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t header_bytes;
+    uint32_t flags;
+    uint64_t total_file_bytes;
+    uint32_t header_crc32;
+    uint32_t default_layout_mode;
+
+    uint32_t variant_id;
+    uint32_t n_layers;
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t correction_inter_size;
+    uint32_t n_heads_q;
+    uint32_t n_heads_kv;
+    uint32_t head_dim;
+    uint32_t rotary_dim;
+    uint32_t hc_count;
+    uint32_t hc_lowrank;
+    uint32_t stage_a_rank;
+    uint32_t block_size;
+    uint32_t n_draft_tokens;
+    uint32_t vocab_size;
+    uint32_t mask_token_id;
+    uint32_t n_qsa_kv_layers;
+    uint32_t correction_kv_layer;
+    uint32_t qsa_kv_layer_ids[8];
+    uint32_t mrope_sections[4];
+    double   rope_theta;
+    float    rms_norm_eps;
+    float    attn_scale;
+    uint32_t has_confidence_head;
+    uint32_t norms_prefolded_plus_one;
+    uint32_t fwht_block_size;
+    uint32_t fwht_seed;
+    uint32_t rsv_geom[2];
+
+    uint64_t tensor_dir_off;
+    uint64_t tensor_count;
+    uint64_t quant_slab_off;
+    uint64_t quant_slab_bytes;
+    uint64_t ctrl_slab_off;
+    uint64_t ctrl_slab_bytes;
+    uint64_t stage_c_slab_off;
+    uint64_t stage_c_slab_bytes;
+    uint64_t meta_json_off;
+    uint64_t meta_json_bytes;
+    uint32_t payload_crc32;
+    uint32_t rsv_dir;
+
+    char     model_name[128];
+    char     quant_profile[64];
+    uint8_t  source_sha256[32];
+    uint8_t  payload_sha256[32];
+
+    uint32_t sa_nan;
+    uint32_t sa_inf;
+    uint32_t sa_overflow;
+    uint32_t sa_subnormal;
+    uint32_t sa_zero;
+    uint32_t sa_flags;
+    float    sa_min_abs_nonzero;
+    float    sa_max_abs_scale;
+
+    uint8_t  reserved[3528];
+} q4_dfly2_host_hdr_t;
+_Static_assert(sizeof(q4_dfly2_host_hdr_t) == Q4DY_HEADER_BYTES, "q4_dfly2_host_hdr_t must be 4096 bytes");
+_Static_assert(offsetof(q4_dfly2_host_hdr_t, variant_id) == 32u, "variant_id offset");
+_Static_assert(offsetof(q4_dfly2_host_hdr_t, rope_theta) == 152u, "rope_theta offset");
+_Static_assert(offsetof(q4_dfly2_host_hdr_t, tensor_dir_off) == 192u, "tensor_dir_off offset");
+_Static_assert(offsetof(q4_dfly2_host_hdr_t, sa_nan) == 536u, "sa_nan offset");
+_Static_assert(offsetof(q4_dfly2_host_hdr_t, reserved) == 568u, "reserved offset");
 
 /* #407: Zero-training DSpark (arXiv:2607.05147 §3.2 + App. A) MoE-aware causal verify scheduler */
 typedef enum q4_spec_schedule {
@@ -509,6 +631,21 @@ typedef struct q4_d05_hot_gate {
 void     q4_d05_hot_gate_init(q4_d05_hot_gate_t *g);
 bool     q4_d05_hot_gate_observe(q4_d05_hot_gate_t *g, uint32_t layer_misses);
 bool     q4_d05_hot_gate_is_paused(const q4_d05_hot_gate_t *g);
+
+/* EG-B4 (#1655): Zero-shot L->L+1 hc_ffn + router cold-miss prefetch filter (<= 4 cold misses/L,
+ * filtered against live T1+T2 resident mask & deduplicated -> 0 extra RAM, 0 UFS queue bloat!) */
+#ifndef Q4_D05_FLAG_ZERO_SHOT_HC_FFN
+#define Q4_D05_FLAG_ZERO_SHOT_HC_FFN     (1u << 3)
+#endif
+#ifndef Q4_D05_ZEROSHOT_MAX_COLD
+#define Q4_D05_ZEROSHOT_MAX_COLD         4u
+#endif
+#define Q4_D05_ZERO_SHOT_MAX_MISSES      Q4_D05_ZEROSHOT_MAX_COLD
+uint32_t q4_d05_filter_zero_shot_hints(const q4_d05_cand_t *cands,
+                                       uint32_t n_cands,
+                                       const uint8_t resident_mask256[256],
+                                       uint16_t *out_eids,
+                                       uint32_t max_out);
 #define Q4_GPU_PASS_B_FRAC_DEFAULT          34u     /* #944 balanced split (non-pingpong: 34% GPU / 66% NPU) */
 #define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT 65u     /* #1240 v2.0 C6 pingpong=1 default (65% GPU / 35% NPU) */
 #define Q4_GPU_PASS_B_FRAC_MAX              85u     /* #1240 lifted upper bound (0..85%) */
@@ -553,6 +690,7 @@ typedef struct q4_sample_params {
     float    min_p;               /* [0, 1), default 0.0 */
     float    repetition_penalty;  /* 1.0 disabled */
     float    presence_penalty;    /* 0.0 disabled (OpenAI flat penalty for present tokens, B8) */
+    float    frequency_penalty;   /* 0.0 disabled (OpenAI count-scaled frequency penalty) */
     int32_t  rep_window;          /* default 64 */
     uint64_t seed;                /* 0 -> clock entropy */
 } q4_sample_params_t;
@@ -573,10 +711,100 @@ int32_t  q4_sample_token(const float *logits, size_t vocab,
                          const int32_t *recent, size_t n_recent,
                          q4_rng_t *rng);
 
+int32_t  q4_sample_token_masked(const float *logits, size_t vocab,
+                                const uint64_t *allowed_mask,
+                                const q4_sample_params_t *params,
+                                const int32_t *recent, size_t n_recent,
+                                q4_rng_t *rng);
+
 void     q4_build_probs(const float *logits, size_t vocab,
                         const q4_sample_params_t *params,
                         const int32_t *recent, size_t n_recent,
                         float *out_probs);
+
+void     q4_build_probs_masked(const float *logits, size_t vocab,
+                               const uint64_t *allowed_mask,
+                               const q4_sample_params_t *params,
+                               const int32_t *recent, size_t n_recent,
+                               float *out_probs);
+
+/* ============================================================================
+ * 1b. Zero-Allocation JSON / CUA Action-FSM Grammar Sampler (src/grammar_fsm.c)
+ *     v2.1 W4B-2 (#1381): Compiled token-class bitsets + strict RFC 8259 JSON /
+ *     CUA tool-call PDA + forced-token fast-forwarding (<100 us/tok, 0 malloc/tok!)
+ * ============================================================================ */
+typedef enum q4_grammar_mode {
+    Q4_GRAMMAR_OFF  = 0, /* Default: disabled (0 overhead, 100% bit-identical legacy output) */
+    Q4_GRAMMAR_JSON = 1, /* Strict RFC 8259 JSON object (--grammar-json) */
+    Q4_GRAMMAR_CUA  = 2  /* Strict CUA Action-FSM JSON {"action":"<verb>",...} (--grammar-cua) */
+} q4_grammar_mode_t;
+
+const char *q4_grammar_mode_to_str(q4_grammar_mode_t m);
+bool        q4_grammar_mode_from_str(const char *s, q4_grammar_mode_t *out);
+
+#define Q4_GFSM_MAX_DEPTH 32u
+
+typedef struct q4_gfsm_state {
+    uint8_t  phase;           /* Internal PDA phase enum */
+    uint8_t  depth;           /* Active container nesting depth (0..Q4_GFSM_MAX_DEPTH) */
+    uint8_t  stack[Q4_GFSM_MAX_DEPTH]; /* 1=OBJECT, 2=ARRAY */
+    uint8_t  str_is_key;      /* 1 when inside object key string */
+    uint8_t  uhex_rem;        /* Remaining hex digits inside \uXXXX (0..4) */
+    uint8_t  lit_id;          /* 0=true, 1=false, 2=null */
+    uint8_t  lit_pos;         /* Next byte index in literal */
+    uint8_t  ws_run;          /* Consecutive whitespace cap (prevents infinite ws) */
+    uint8_t  cua_mode;        /* 1 when CUA Action-FSM schema active */
+    uint8_t  cua_has_action;  /* 1 once root "action":"<verb>" has been emitted */
+    uint8_t  cua_expect_kind; /* 0=any, 1=action_enum, 2=num, 3=str, 4=obj */
+    uint8_t  cua_buf_len;     /* Active CUA key/action prefix length (0..23) */
+    char     cua_buf[24];     /* Fixed inline CUA key/action prefix buffer (0 heap!) */
+} q4_gfsm_state_t;
+
+typedef struct q4_grammar_fsm q4_grammar_fsm_t;
+typedef struct q4_tokenizer   q4_tokenizer_t;
+
+q4_grammar_fsm_t *q4_grammar_fsm_create(const q4_tokenizer_t *tok,
+                                        q4_grammar_mode_t mode,
+                                        bool allow_think_passthrough);
+void              q4_grammar_fsm_destroy(q4_grammar_fsm_t *fsm);
+void              q4_grammar_fsm_reset(q4_grammar_fsm_t *fsm);
+q4_gfsm_state_t   q4_grammar_fsm_get_state(const q4_grammar_fsm_t *fsm);
+void              q4_grammar_fsm_set_state(q4_grammar_fsm_t *fsm, const q4_gfsm_state_t *st);
+bool              q4_grammar_fsm_is_done(const q4_grammar_fsm_t *fsm);
+bool              q4_grammar_fsm_in_think(const q4_grammar_fsm_t *fsm);
+
+/* Zero-allocation per-token mask construction (<100 us/tok on 248K vocab).
+ * Populates internal bitmask and returns pointer to uint64_t[(vocab+63)/64] + allowed count. */
+const uint64_t   *q4_grammar_fsm_build_mask(q4_grammar_fsm_t *fsm,
+                                            uint32_t *out_n_allowed,
+                                            int32_t *out_single_tok);
+/* Deterministic forced-token fast-forward (returns true when a unique literal/structural
+ * token is forced at current state — e.g. "{\"action\":\"", "\":", "true", "false", "null"). */
+bool              q4_grammar_fsm_try_forced_token(q4_grammar_fsm_t *fsm, int32_t *out_tok);
+/* Test whether a single token ID is legal from current state (0 alloc). */
+bool              q4_grammar_fsm_token_allowed(const q4_grammar_fsm_t *fsm, int32_t tok_id);
+/* Advance FSM state by one emitted token (0 alloc). Returns false only if illegal. */
+bool              q4_grammar_fsm_advance_token(q4_grammar_fsm_t *fsm, int32_t tok_id);
+/* Speculative decode draft assistant (0 alloc): injects forced structural tokens into drafts[]
+ * and truncates illegal trailing drafts before target verify (marks overridden_mask bit d). */
+uint32_t          q4_grammar_fsm_guide_drafts(q4_grammar_fsm_t *fsm,
+                                              int32_t *io_drafts,
+                                              uint32_t n_drafts,
+                                              uint32_t max_drafts,
+                                              uint32_t *out_overridden_mask,
+                                              uint32_t *out_n_forced);
+/* #1630 EG-A8: Speculative rollback + max_tokens budget preservation & tool-span gating */
+void              q4_grammar_fsm_set_max_tokens(q4_grammar_fsm_t *fsm, uint32_t max_tokens);
+uint32_t          q4_grammar_fsm_remaining_tokens(const q4_grammar_fsm_t *fsm);
+bool              q4_grammar_fsm_rollback(q4_grammar_fsm_t *fsm, uint32_t num_tokens);
+void              q4_grammar_fsm_set_tool_span(q4_grammar_fsm_t *fsm, bool in_tool_span);
+bool              q4_grammar_fsm_in_tool_span(const q4_grammar_fsm_t *fsm);
+/* Exhaustive mask-vs-verify parity audit over all vocab IDs (0 mismatches guaranteed!). */
+bool              q4_grammar_fsm_check_mask_parity(q4_grammar_fsm_t *fsm, uint32_t *out_mismatches);
+/* Direct byte-level validator (strict RFC 8259 JSON or CUA schema; 0 alloc). */
+bool              q4_grammar_validate_text(q4_grammar_mode_t mode,
+                                           const char *text,
+                                           size_t len);
 
 bool     q4_spec_reject_sample(const float *p_target_probs,
                                const float *q_draft_probs,
@@ -584,6 +812,43 @@ bool     q4_spec_reject_sample(const float *p_target_probs,
                                int32_t draft_tok,
                                q4_rng_t *rng,
                                int32_t *out_tok);
+/* #1689 D6b (tqLLM v3.3.0): Exact zero-bias coupled speculative sampling for T > 0 */
+int32_t  q4_sample_token_coupled(const float *logits, size_t vocab,
+                                 const uint64_t *allowed_mask,
+                                 const q4_sample_params_t *params,
+                                 const int32_t *recent, size_t n_recent,
+                                 uint64_t step_seed);
+int32_t  q4_spec_coupled_draw_probs(const float *probs, size_t vocab,
+                                    uint64_t step_seed);
+bool     q4_spec_coupled_verify_logits(const float *target_logits, size_t vocab,
+                                       const uint64_t *allowed_mask,
+                                       const q4_sample_params_t *params,
+                                       const int32_t *recent, size_t n_recent,
+                                       int32_t draft_tok,
+                                       uint64_t step_seed,
+                                       int32_t *out_tok);
+bool     q4_spec_coupled_sample(const float *p_target_probs,
+                                const float *q_draft_probs,
+                                size_t vocab,
+                                int32_t draft_tok,
+                                uint64_t step_seed,
+                                q4_rng_t *rng,
+                                int32_t *out_tok);
+/* #1693 (Strata#7148/#10013): Soft thinking-budget landing (<=32 tok) & think_eos_ban */
+#define Q4_THINK_SOFT_LANDING_WINDOW 32u
+void     q4_sampler_apply_think_eos_ban(float *logits, size_t vocab,
+                                        bool in_think, bool think_eos_ban,
+                                        const int32_t *eos_ids, size_t n_eos);
+float    q4_sampler_think_soft_landing_bias(uint32_t think_toks,
+                                            uint32_t thinking_budget,
+                                            uint32_t window,
+                                            bool at_sentence_end);
+float    q4_sampler_apply_think_soft_landing(float *logits, size_t vocab,
+                                             int32_t tok_think_close,
+                                             uint32_t think_toks,
+                                             uint32_t thinking_budget,
+                                             uint32_t window,
+                                             bool at_sentence_end);
 
 /* AArch64 NEON kernels (src/engram_neon.S, C fallback on non-arm64) */
 void     q4_bf16_to_fp32(const uint16_t *src, float *dst, size_t n);
@@ -745,6 +1010,7 @@ typedef struct q4_tool_detector_cfg {
     int32_t              tok_tool_close;      /* default Q4_TOK_TOOL_CALL_END (248059) */
     q4_tool_evt_cb_t     on_evt;
     void                *on_evt_user;
+    uint32_t             max_duplicate_calls; /* #1630 EG-A8: 0 -> default 2 (stop on repeat identical name+args); UINT32_MAX = off */
 } q4_tool_detector_cfg_t;
 
 typedef struct q4_tool_detector q4_tool_detector_t;
@@ -776,6 +1042,8 @@ const q4_tool_call_item_t *q4_tool_detector_call(const q4_tool_detector_t *det, 
 const char          *q4_tool_detector_normal_text(const q4_tool_detector_t *det, size_t *out_len);
 bool                 q4_tool_detector_incomplete(const q4_tool_detector_t *det);
 bool                 q4_tool_detector_stopped_parallel(const q4_tool_detector_t *det);
+bool                 q4_tool_detector_stopped_dup_loop(const q4_tool_detector_t *det);
+size_t               q4_tool_detector_dup_suppressed_count(const q4_tool_detector_t *det);
 void                 q4_tool_calls_free(q4_tool_call_item_t *calls, size_t n_calls);
 
 int                  q4_tools_parse_json_array(const char *json, size_t len,
@@ -864,7 +1132,40 @@ typedef struct q4_engram_stats {
     double   cache_ram_mb;     /* 0.0 when --engram-cache-mb 0 (default strict 0-RAM) */
     uint64_t page_dedup_saved; /* #442: 4 KiB Q4E2 preads saved by offset-sorted page dedup */
     uint64_t inline_fast_jobs; /* #811: 100%-hit jobs served inline on calling thread (0 wakeups) */
+    /* #1689 D6c: 16 KB-gap -> 128 KB coalesced O_DIRECT runs & early bonus-token prefetches */
+    uint64_t coalesced_runs;
+    uint64_t coalesced_reads_saved;
+    uint64_t bonus_prefetches;
+    /* #1693: 8-way packed 32-bit nibble LRU associativity (8 for Q4E2 LRU8, 1 when uncached/DM) */
+    uint32_t cache_ways;
 } q4_engram_stats_t;
+
+#define Q4_ENGRAM_COALESCE_MAX_GAP_BYTES  (16u * 1024u)
+#define Q4_ENGRAM_COALESCE_MAX_SPAN_BYTES (128u * 1024u)
+
+typedef struct q4_engram_coalesced_run {
+    uint64_t start_page;
+    uint32_t span_pages;
+    uint32_t first_group;
+    uint32_t n_groups;
+} q4_engram_coalesced_run_t;
+
+size_t q4_engram_plan_coalesced_runs(const uint64_t *sorted_page_idxs,
+                                     size_t n_pages,
+                                     uint32_t max_gap_bytes,
+                                     uint32_t max_span_bytes,
+                                     q4_engram_coalesced_run_t *out_runs,
+                                     size_t max_runs);
+int    q4_engram_prefetch_bonus_async(q4_engram_ctx_t *ctx,
+                                      int32_t t_m2,
+                                      int32_t t_m1,
+                                      int32_t bonus_tok,
+                                      float *out_fp32,
+                                      uint8_t *out_raw);
+/* #1693: 8-way packed 32-bit nibble LRU helpers (8 x 4-bit order in tag bits [62:59], +0 B RAM) */
+#define Q4_ENGRAM_LRU8_INIT 0x76543210u
+uint32_t q4_engram_lru8_nibble_promote(uint32_t lru32, uint32_t way);
+uint32_t q4_engram_lru8_nibble_victim(uint32_t lru32);
 
 /* Canonical default Qwen4 PLE primes & offsets (from QWEN4_MATH_SPEC.md §4.1) */
 void q4_engram_default_params(uint64_t out_mult[3],
@@ -954,6 +1255,8 @@ int              q4_engram_read_token_embd_bf16(q4_engram_ctx_t *ctx,
                                                 const int32_t *token_ids,
                                                 size_t n_tok,
                                                 uint16_t *out_bf16);
+uint32_t         q4_engram_embd_dim(const q4_engram_ctx_t *ctx);
+uint32_t         q4_engram_embd_vocab(const q4_engram_ctx_t *ctx);
 
 void             q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out);
 void             q4_engram_reset_turn_stats(q4_engram_ctx_t *ctx);
@@ -1090,6 +1393,9 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
                                     _Atomic uint32_t *shared_ready_words);
 
 void     q4_ecache_destroy(q4_expert_cache_t *ec);
+/* #1541 V2.2-2: Elastic ~10 ms Tier-2 warm host-RAM shrink/reclaim via madvise(MADV_DONTNEED) */
+uint64_t q4_ecache_elastic_shrink(q4_expert_cache_t *ec, uint32_t *out_slots_evicted);
+void     q4_ecache_elastic_reclaim(q4_expert_cache_t *ec);
 
 /* Attach Tier-2 warm host RAM chunks (unmapped from 32-bit DSP VA!).
  * On SM8850 (3.5 GiB DSP VA cap vs 7.5-8.5 GiB safe RAM), Tier-2 holds ~4,000-5,800
@@ -1231,6 +1537,8 @@ uint32_t           q4_tier2_get_active_threads(const q4_tier2_engine_t *eng);
 bool               q4_tier2_supports_expert(const q4_expert_desc_t *ed, uint32_t inter_dim);
 void               q4_tier2_get_stats(const q4_tier2_engine_t *eng, q4_tier2_stats_t *out);
 void               q4_tier2_reset_stats(q4_tier2_engine_t *eng);
+/* #1519: Lockless futex pre-wake of sleeping Oryon Tier-2 workers (0 syscalls if already awake) */
+void               q4_tier2_prewake(q4_tier2_engine_t *eng);
 int                q4_tier2_eval_batch(q4_tier2_engine_t *eng,
                                        const float *x_in,
                                        const float *weights_in,
@@ -1426,6 +1734,7 @@ int             q4_tier2_gpu_vk_cpu_ref_fitq_expert(const q4_expert_desc_t *ed,
                                                     float *accum_fp32,
                                                     float *accum_hyb);
 uint32_t        q4_tier2_gpu_vk_pb_v2_pick_strip_m(uint32_t s_m, uint32_t *out_m_tier);
+uint32_t        q4_tier2_gpu_vk_pb_v2_pick_split_m(uint32_t rem_m, bool prefer_balanced_k1024);
 uint32_t        q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(uint64_t tile_heap_bytes, uint32_t min_bytes);
 int             q4_tier2_gpu_vk_plan_pb_v2_slab(uint32_t slab_bytes, bool mode_int8,
                                                 q4_vk_pb_v2_slab_plan_t *out);
@@ -1436,10 +1745,22 @@ bool            q4_tier2_gpu_vk_pb_v2_subbatch_fits(const q4_vk_pb_v2_slab_plan_
                                                     uint32_t *out_off_c_gu_t,
                                                     uint32_t *out_off_h_t,
                                                     uint32_t *out_off_c_dn_t);
+bool            q4_tier2_gpu_vk_pb_v2_dyn_ypair_plan(const q4_vk_pb_v2_slab_plan_t *plan,
+                                                     uint32_t sum_strip_cols,
+                                                     uint32_t sb_pairs,
+                                                     uint32_t *out_off_ypair,
+                                                     uint32_t *out_cap_pairs);
 void            q4_tier2_gpu_vk_sort_pb_jobs(q4_pass_b_gpu_expert_t *jobs, uint32_t n_jobs);
 uint32_t        q4_tier2_gpu_vk_pb_shader_count(void);
 int             q4_tier2_gpu_vk_verify_pb_spirv(uint32_t *out_total_bytes);
 int             q4_tier2_gpu_vk_audit_pb_abi_sizes(void);
+/* #1413/#1419 (llama.cpp#30821 / #35275): Adreno 840 SPIR-V 8-bit unpack/pack audit & 64 GFLOP TDR submit cap
+ * (Live SM8850: K_super=2048 layer is ~22 ms = 90x below ~2s TDR; 64 GFLOP keeps K_super=1024/2048 at 1 submit!) */
+#define Q4_VK_PB_TDR_MAX_SUBMIT_GFLOP 64.0
+double          q4_tier2_gpu_vk_pb_gflop_for_cols(uint32_t strip_cols, uint32_t inter_dim);
+uint32_t        q4_tier2_gpu_vk_pb_max_submit_cols(uint32_t inter_dim);
+int             q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(uint32_t *out_modules_checked,
+                                                             uint32_t *out_bad_ops);
 void            q4_tier2_gpu_vk_i8_selftest_build_inputs(float *x_16x2048,
                                                          uint32_t *t2_tiles_2x512,
                                                          int32_t *c_ref_64x16);
@@ -1453,6 +1774,155 @@ void            q4_tier2_gpu_vk_i8_selftest_resolve(bool requested_i8,
                                                     bool has_fp16,
                                                     bool *out_use_int8,
                                                     bool *out_use_coop);
+/* #1689 P3-PackedB (#34616): Packed-B [tile_n][K/32][32][16] layout & exact CPU ref verifier */
+size_t          q4_tier2_gpu_vk_pb_packed_b_byte_off(uint32_t row, uint32_t col, uint32_t k_elems);
+int             q4_tier2_gpu_vk_pb_packed_b_ref_gemm(const int8_t *a_64xk,
+                                                     const int8_t *b_packed,
+                                                     uint32_t m_rows,
+                                                     uint32_t strip_m,
+                                                     uint32_t k_elems,
+                                                     int32_t *out_c_mxn);
+/* #1689 P3 (#33390): Runtime probe helper for VK_QCOM_cooperative_matrix_conversion */
+bool            q4_tier2_gpu_vk_probe_coop_mat_conv_ext(const char *const *ext_names, uint32_t n_exts);
+/* #1689 P3 (Anemll v0.2.1): Live adaptive thermal GPU-ratio shedding based on gpu_ms / npu_ms */
+typedef struct q4_vk_thermal_gpu_ratio {
+    uint32_t cur_frac_pct;
+    uint32_t max_frac_pct;
+    uint32_t min_active_frac_pct;
+    double   ema_ratio;
+    double   target_ratio;
+    double   recover_ratio;
+    uint32_t cool_streak;
+    uint32_t shed_events;
+    uint32_t recover_events;
+    uint32_t updates;
+} q4_vk_thermal_gpu_ratio_t;
+
+void            q4_vk_thermal_gpu_ratio_init(q4_vk_thermal_gpu_ratio_t *st,
+                                             uint32_t init_frac_pct,
+                                             uint32_t max_frac_pct);
+uint32_t        q4_vk_thermal_gpu_ratio_observe(q4_vk_thermal_gpu_ratio_t *st,
+                                                double gpu_ms,
+                                                double npu_ms,
+                                                int thermal_status);
+/* #1693 (Strata#8193): Disk-persisted VkPipelineCache header validation & atomic I/O */
+#define Q4_VK_PIPELINE_CACHE_HDR_MIN 32u
+bool            q4_vk_pipeline_cache_hdr_valid(const uint8_t *buf, size_t len,
+                                               uint32_t expected_vendor_id,
+                                               uint32_t expected_device_id,
+                                               const uint8_t expected_uuid[16]);
+bool            q4_vk_pipeline_cache_resolve_path(const char *env_override,
+                                                  const char *tmpdir,
+                                                  char *out_path,
+                                                  size_t out_cap);
+int             q4_vk_pipeline_cache_load_file(const char *path,
+                                               uint32_t expected_vendor_id,
+                                               uint32_t expected_device_id,
+                                               const uint8_t expected_uuid[16],
+                                               uint8_t **out_data,
+                                               size_t *out_len);
+int             q4_vk_pipeline_cache_save_file_atomic(const char *path,
+                                                      const uint8_t *data,
+                                                      size_t len);
+/* #1693 P3: Verify a 256-tok Adreno Vulkan prefill stripe fits inside 18 MiB HPM budget */
+bool            q4_tier2_gpu_vk_stripe_hpm_fits(uint32_t stripe_toks,
+                                                uint32_t top_k,
+                                                uint32_t gpu_frac_pct,
+                                                uint32_t vk_hpm_bytes,
+                                                bool mode_int8);
+/* #1718 EG-B11 (llama.cpp#34784): Adreno 840 VK_QCOM_tile_memory_heap On-Chip GMEM QSA FlashAttention */
+#define Q4_VK_QSA_ATTN_SCALE     0.0625f /* 1.0f / sqrt(256.0f) */
+#define Q4_VK_QSA_SPLITKV_MAX_M  8u      /* Decode / low-M split-KV threshold */
+#define Q4_VK_QSA_MAX_SPLITS     32u     /* Max Split-KV slices for decode */
+#define Q4_VK_QSA_DEFAULT_HPM_B  (9u * 1024u * 1024u + 512u * 1024u) /* 9.5 MiB conservative GMEM */
+
+typedef struct q4_vk_qsa_tile_plan {
+    bool     use_splitkv;        /* true when m_tokens <= 8 (decode / verify) */
+    uint32_t n_splits;           /* Split-KV slices (1..32) when use_splitkv == true */
+    uint32_t tile_kv;            /* KV tokens staged per GMEM chunk (prefill: 1024/2048/4096) */
+    uint32_t n_chunks;           /* ceil(n_kv / tile_kv) (prefill) or 1 (splitkv) */
+    uint32_t kv_tile_bytes;      /* Packed FP16 K+V bytes inside GMEM (prefill) or O_part bytes (splitkv) */
+    uint32_t aux_off_bytes;      /* 64B-aligned byte offset of ml_state / ml_part inside tile_bda */
+    uint32_t aux_bytes;          /* Running (m, l) bytes inside GMEM */
+    uint32_t total_tile_bytes;   /* Total GMEM scratch footprint (always <= slab_bytes) */
+} q4_vk_qsa_tile_plan_t;
+
+typedef struct q4_vk_qsa_bench_row {
+    uint32_t m_tokens;
+    uint32_t n_kv;
+    uint32_t kv_fmt;             /* Q4_KV_FMT_K8V4_G64 (3) or Q4_KV_FMT_FP16 (0) */
+    int      tile_heap_active;   /* 1 if VK_QCOM_tile_memory_heap active, else 0 */
+    bool     vk_available;       /* true if Vulkan device ran; false if CPU-only host */
+    double   tile_ms;
+    double   tile_gbps;
+    double   tile_cos;
+    float    tile_max_abs;
+    double   dev_ms;
+    double   dev_gbps;
+    double   dev_cos;
+    float    dev_max_abs;
+    double   cpu_ms;
+    double   speedup_tile_vs_dev;
+    bool     pass;
+} q4_vk_qsa_bench_row_t;
+
+uint32_t        q4_tier2_gpu_vk_qsa_shader_count(void);
+int             q4_tier2_gpu_vk_verify_qsa_spirv(uint32_t *out_total_bytes);
+int             q4_tier2_gpu_vk_audit_qsa_spirv_guardrails(uint32_t *out_modules_checked,
+                                                           uint32_t *out_bad_ops);
+int             q4_tier2_gpu_vk_qsa_plan_tile(uint32_t m_tokens,
+                                              uint32_t n_kv,
+                                              uint32_t slab_bytes,
+                                              q4_vk_qsa_tile_plan_t *out);
+int             q4_qsa_kv_pack_fp16(const float *k_f32,
+                                    const float *v_f32,
+                                    uint32_t n_kv,
+                                    uint16_t *k_f16,
+                                    uint16_t *v_f16);
+int             q4_qsa_kv_pack_k8v4_g64(const float *k_f32,
+                                        const float *v_f32,
+                                        const float *v_center,
+                                        uint32_t n_kv,
+                                        int8_t *k_i8,
+                                        uint8_t *v_i4,
+                                        uint16_t *scales_f16);
+int             q4_qsa_attn_cpu_ref(const float *q_f32,
+                                    const void *k_raw,
+                                    const void *v_raw,
+                                    const uint16_t *scales_f16,
+                                    const float *v_center,
+                                    uint32_t m_tokens,
+                                    uint32_t n_kv,
+                                    uint32_t pos_start,
+                                    uint32_t kv_fmt,
+                                    bool causal,
+                                    float attn_scale,
+                                    float *o_f32);
+bool            q4_parse_vk_qsa_tile_env(const char *env_val);
+bool            q4_tier2_gpu_supports_qsa_tile(const q4_tier2_gpu_t *gpu,
+                                               bool *out_tile_heap_active);
+int             q4_tier2_gpu_run_qsa_attn(q4_tier2_gpu_t *gpu,
+                                          const float *q_f32,
+                                          const void *k_raw,
+                                          const void *v_raw,
+                                          const uint16_t *scales_f16,
+                                          const float *v_center,
+                                          uint32_t m_tokens,
+                                          uint32_t n_kv,
+                                          uint32_t pos_start,
+                                          uint32_t kv_fmt,
+                                          bool causal,
+                                          float attn_scale,
+                                          float *o_f32,
+                                          double *out_gpu_ms,
+                                          bool *out_tile_heap_active);
+int             q4_tier2_gpu_vk_bench_qsa_tile(bool verbose,
+                                               const char *json_out_path,
+                                               uint32_t kv_fmt_mask,
+                                               uint32_t iters,
+                                               q4_vk_qsa_bench_row_t *out_rows,
+                                               uint32_t max_rows,
+                                               uint32_t *out_n_rows);
 bool            q4_tier2_gpu_supports_coop_pass_b(const q4_tier2_gpu_t *gpu);
 int             q4_tier2_gpu_bind_pass_b_buffers(q4_tier2_gpu_t *gpu,
                                                  int32_t arena_dmabuf_fd,
@@ -1561,6 +2031,12 @@ uint32_t q4_ecache_total_slots(const q4_expert_cache_t *ec);
 uint32_t q4_ecache_shared_slot_count(const q4_expert_cache_t *ec);
 /* #417: True iff T1+T2 capacity holds 100% of num_experts_total across all size classes */
 bool     q4_ecache_can_fit_all(const q4_expert_cache_t *ec);
+/* EG-B4 (#1655): True iff 100% of experts are pinned in RAM (0-overhead D0.5 dormancy guard!) */
+bool     q4_ecache_is_all_pinned(const q4_expert_cache_t *ec);
+/* EG-B4 (#1655): Pre-attach check whether T1 + uncarved T2 chunks hold 100% of experts */
+bool     q4_ecache_would_fit_all(const q4_expert_cache_t *ec,
+                                 const q4_rpc_chunk_desc_t *t2_chunks,
+                                 uint32_t n_t2_chunks);
 /* #1239: Guaranteed single-wave simultaneous miss capacity for `layer_id` across unpinned T1+T2 */
 uint32_t q4_ecache_layer_wave_cap(const q4_expert_cache_t *ec, uint32_t layer_id);
 /* #1239: Max MTP_CATCHUP batch_k guaranteed to fit in `wave_cap` slots without ENOSPC */
@@ -1568,6 +2044,25 @@ uint32_t q4_mtp_catchup_safe_batch_k(uint32_t wave_cap, uint32_t top_k, uint32_t
 /* #417: Auto-preload & pin 100% of experts across T1+T2 dma40 when full-fit (no-op on partial-fit) */
 int      q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec);
 int      q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2);
+/* #1689 D6c (Strata v0.2.37): Seed hot-LRU priorities from Pass-B prompt routing histograms */
+uint32_t q4_ecache_seed_from_pass_b_hist(q4_expert_cache_t *ec,
+                                         uint32_t layer_id,
+                                         const uint32_t *expert_counts,
+                                         uint32_t n_experts,
+                                         uint32_t top_m_promote);
+/* #1693 (Strata#8399): --kv-grow Hot MoE Expert Retention Guard (protects top-hot Zipf experts!) */
+typedef struct q4_ecache_kv_guard_result {
+    uint32_t resident_before;
+    uint32_t protected_hot_slots;
+    uint32_t evicted_cold_slots;
+    uint64_t reclaimed_bytes;
+    uint64_t protected_bytes;
+    bool     budget_met;
+} q4_ecache_kv_guard_result_t;
+int      q4_ecache_guard_kv_growth(q4_expert_cache_t *ec,
+                                   uint64_t kv_grow_bytes,
+                                   double hot_zipf_reserve_frac,
+                                   q4_ecache_kv_guard_result_t *out);
 double   q4_ecache_zero_miss_tps(uint64_t gen_tokens, double decode_s, uint64_t miss_wait_ns);
 
 /* ============================================================================
@@ -1630,6 +2125,9 @@ q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
                             uint32_t resident_toks, uint32_t kv_format,
                             const char *spill_path);
 void           q4_kv_destroy(q4_kv_cache_t *kv);
+/* #1541 V2.2-2: Elastic KV-spill RAM arena shrink/reclaim via madvise(MADV_DONTNEED) */
+uint64_t       q4_kv_elastic_shrink(q4_kv_cache_t *kv);
+void           q4_kv_elastic_reclaim(q4_kv_cache_t *kv);
 void           q4_kv_reset(q4_kv_cache_t *kv);
 int            q4_kv_set_v_center(q4_kv_cache_t *kv, uint32_t layer, const float *center_512);
 int            q4_kv_put_token(q4_kv_cache_t *kv, uint32_t layer, uint32_t pos, const void *tok_bytes_in);
@@ -1666,14 +2164,44 @@ char          *q4_build_sibling_kv_spill_path(const char *model_path);
 #define Q4_STATE_CACHE_MAX_MB  16384u
 
 typedef enum q4_pc_anchor_kind {
-    Q4_PC_ANCHOR_EXACT     = 0,
-    Q4_PC_ANCHOR_PRE_THINK = 1, /* Interior anchor immediately before <think> */
-    Q4_PC_ANCHOR_SYSTEM    = 2  /* #643: L0 anchor right after >=64-tok system prompt block */
+    Q4_PC_ANCHOR_EXACT      = 0,
+    Q4_PC_ANCHOR_PRE_THINK  = 1, /* Interior anchor immediately before <think> */
+    Q4_PC_ANCHOR_SYSTEM     = 2, /* #643: L0 anchor right after >=64-tok system prompt block */
+    Q4_PC_ANCHOR_POST_THINK = 3, /* #1492: Anchor immediately after </think> for multi-turn reuse */
+    Q4_PC_ANCHOR_COARSE     = 4  /* #1718 EG-B10 (vllm#75424): Coarse shared-prefix anchor (q8_0 GDN!) */
 } q4_pc_anchor_kind_t;
+
+#define Q4_PREFIX_COARSE_STRIDE_DEFAULT 512u
+#define Q4_PREFIX_COARSE_STRIDE_MIN     64u
+#define Q4_PREFIX_COARSE_STRIDE_MAX     8192u
+#define Q4_PREFIX_COARSE_GDN_CAP_BYTES  (16u * 1024u * 1024u) /* 16.0 MiB ceiling (> 15.94 MiB q8_0 GDN S) */
+
+/* EG-B8 (#1669): GDN S recurrent state snapshot dtypes & opt-in q8_0 compaction.
+ * CRITICAL PRECISION INVARIANT (NG-GDN-FP16):
+ *   Active on-DSP GDN S state & B=1 default snapshots ALWAYS stay exact FP32 (0).
+ *   Q4_GDN_STATE_DTYPE_Q8_0 (2) is strictly host-side snapshot compaction for
+ *   inactive multi-agent slots (B >= 4) & RAM prefix-cache entries, transparently
+ *   unpacked back to FP32 before DSP import/resume. */
+#define Q4_GDN_STATE_DTYPE_FP32  0u
+#define Q4_GDN_STATE_DTYPE_FP16  1u
+#define Q4_GDN_STATE_DTYPE_Q8_0  2u
+
+#define Q4_GDN_Q8_MAGIC          0x44473851u /* "Q8GD" */
+#define Q4_GDN_Q8_VERSION        1u
+#define Q4_GDN_Q8_BLOCK_ELEMS    64u
+#define Q4_GDN_Q8_HDR_BYTES      16u
+#define Q4_GDN_Q8_BLOCK_BYTES    (4u + Q4_GDN_Q8_BLOCK_ELEMS) /* 68 B / 64 floats (~15.94 MiB for 60 MiB GDN S) */
+#define Q4_GDN_Q8_AUTO_MIN_SLOTS 4u
+
+typedef enum q4_gdn_state_q8_mode {
+    Q4_GDN_Q8_AUTO = 0, /* B=1 strictly FP32 (0-byte diff); B >= 4 multi-slot auto-compact */
+    Q4_GDN_Q8_OFF  = 1, /* Always exact FP32 (--no-gdn-state-q8 / Q4_GDN_STATE_Q8=0) */
+    Q4_GDN_Q8_ON   = 2  /* Explicit opt-in compaction (--gdn-state-q8 / Q4_GDN_STATE_Q8=1) */
+} q4_gdn_state_q8_mode_t;
 
 typedef struct q4_prefix_state {
     uint32_t kv_format;
-    uint32_t gdn_state_dtype;     /* 0=F32, 1=F16 */
+    uint32_t gdn_state_dtype;     /* 0=F32, 1=F16, 2=Q8_0 host snapshot (unpacked to F32 on DSP import) */
     uint32_t seq_len;
     uint32_t mtp_seq_len;
     uint32_t df_ctx_len;
@@ -1721,6 +2249,16 @@ typedef struct q4_prefix_cache_stats {
     uint64_t disk_evictions;
     bool     state_v2_mode;
     bool     ram_only_mode;
+    /* EG-B8 (#1669): Opt-in q8_0 GDN state snapshot compaction telemetry */
+    uint32_t gdn_q8_mode;            /* q4_gdn_state_q8_mode_t */
+    uint32_t ram_gdn_q8_entries;     /* Currently resident RAM entries stored in q8_0 */
+    uint64_t gdn_q8_compactions;     /* Cumulative FP32 -> q8_0 compactions performed */
+    uint64_t gdn_q8_bytes_saved;     /* Cumulative bytes saved across compactions */
+    uint64_t ram_gdn_q8_saved_bytes; /* Live RAM bytes saved across resident q8_0 slots */
+    /* #1718 EG-B10 (vllm#75424): Dual-anchor coarse + fine prefix checkpointing telemetry */
+    uint64_t coarse_saves;
+    uint64_t coarse_hits;
+    uint32_t coarse_stride;
 } q4_prefix_cache_stats_t;
 
 #define Q4_PREFIX_CACHE_MAX_RAM_SLOTS 4u
@@ -1733,8 +2271,43 @@ uint32_t q4_prefix_select_default_ram_slots(bool serve_mode,
                                             double mem_total_mb,
                                             double mem_avail_mb);
 void     q4_prefix_cache_set_ram_slots(q4_prefix_cache_t *pc, uint32_t max_ram_slots);
+void     q4_prefix_cache_set_gdn_q8_mode(q4_prefix_cache_t *pc, q4_gdn_state_q8_mode_t mode);
+q4_gdn_state_q8_mode_t q4_prefix_cache_get_gdn_q8_mode(const q4_prefix_cache_t *pc);
+void     q4_prefix_cache_set_coarse_stride(q4_prefix_cache_t *pc, uint32_t stride);
+uint32_t q4_prefix_cache_get_coarse_stride(const q4_prefix_cache_t *pc);
+uint32_t q4_parse_prefix_coarse_stride_env(const char *env_val, uint32_t default_stride);
+uint32_t q4_prefix_plan_coarse_anchor(uint32_t n_tok, uint32_t coarse_stride);
+uint32_t q4_prefix_insert_coarse_anchor(uint32_t *lens, uint8_t *kinds,
+                                        uint32_t cnt, uint32_t max_anchors,
+                                        uint32_t n_tok, uint32_t coarse_stride);
 void     q4_prefix_cache_set_mem_guard_mb(q4_prefix_cache_t *pc, double min_avail_mb);
 uint32_t q4_prefix_cache_check_mem_pressure(q4_prefix_cache_t *pc, double mem_avail_mb);
+uint32_t q4_prefix_cache_evict_ram_selective(q4_prefix_cache_t *pc,
+                                             bool keep_system,
+                                             uint64_t *out_bytes_freed);
+
+/* EG-B8 (#1669): Symmetric per-block q8_0 GDN S state compaction helpers
+ * (ARM64 NEON fast path + portable C11 fallback; exact NaN/Inf/zero/subnormal safety). */
+q4_gdn_state_q8_mode_t q4_parse_gdn_state_q8_mode(const char *s, q4_gdn_state_q8_mode_t def_val);
+const char            *q4_gdn_state_q8_mode_name(q4_gdn_state_q8_mode_t mode);
+bool                   q4_gdn_state_q8_should_compact(q4_gdn_state_q8_mode_t mode,
+                                                      uint32_t multi_slot_count);
+size_t                 q4_gdn_state_q8_0_packed_bytes(size_t n_floats);
+int                    q4_gdn_state_q8_0_peek_n_floats(const uint8_t *src,
+                                                       size_t src_bytes,
+                                                       size_t *out_n_floats);
+int                    q4_gdn_state_pack_q8_0(const float *src,
+                                              size_t n_floats,
+                                              uint8_t *dst,
+                                              size_t dst_cap,
+                                              size_t *out_bytes);
+int                    q4_gdn_state_unpack_q8_0(const uint8_t *src,
+                                                size_t src_bytes,
+                                                float *dst,
+                                                size_t n_floats);
+int                    q4_prefix_state_compact_gdn_q8_0(q4_prefix_state_t *st,
+                                                        uint64_t *out_bytes_saved);
+int                    q4_prefix_state_expand_gdn_fp32(q4_prefix_state_t *st);
 
 void q4_prefix_state_free(q4_prefix_state_t *st);
 
@@ -1747,6 +2320,22 @@ uint32_t q4_prefix_collect_anchors(const int32_t *tokens, uint32_t n_tok,
                                    bool include_full_end,
                                    uint32_t *out_lens, uint8_t *out_kinds,
                                    uint32_t max_anchors);
+/* #1492: Extended anchor collector supporting both PRE_THINK (before <think>) and
+ * optional POST_THINK (immediately after </think>) boundaries in strictly increasing order. */
+uint32_t q4_prefix_collect_anchors_ex(const int32_t *tokens, uint32_t n_tok,
+                                      int32_t tok_think_open,
+                                      int32_t tok_think_close,
+                                      bool include_post_think,
+                                      bool include_full_end,
+                                      uint32_t *out_lens, uint8_t *out_kinds,
+                                      uint32_t max_anchors);
+/* #1492: Strip <think>...</think> token spans from a multi-turn token sequence into out_tokens.
+ * Returns number of tokens written to out_tokens (always <= n_tok). */
+uint32_t q4_prefix_strip_think_spans(const int32_t *tokens, uint32_t n_tok,
+                                     int32_t tok_think_open,
+                                     int32_t tok_think_close,
+                                     int32_t *out_tokens,
+                                     uint32_t out_cap);
 /* #643: Find exact system-prompt boundary right after n_system_blocks leading <|im_start|>
  * turns (effort header + optional tools + leading system/developer messages). Returns index
  * if >= min_sys_toks && < n_tok, else 0. */
@@ -1862,6 +2451,60 @@ int  q4_prefix_cache_load_best_cb(q4_prefix_cache_t *pc,
 
 void q4_prefix_cache_get_stats(const q4_prefix_cache_t *pc, q4_prefix_cache_stats_t *out);
 
+/* #1689 D6c (nefon v0.5.1): 4-slot DFlash2 warm sliding KV ring LRU cache (~10 MiB/slot) */
+#define Q4_DF2_KV_RING_SLOTS         4u
+#define Q4_DF2_KV_RING_DEF_MAX_BYTES (48ULL * 1024ULL * 1024ULL)
+
+typedef struct q4_df2_kv_ring_cache q4_df2_kv_ring_cache_t;
+
+typedef struct q4_df2_ring_cache_stats {
+    uint32_t entries;
+    uint32_t max_slots;
+    uint64_t total_bytes;
+    uint64_t max_bytes;
+    uint64_t puts;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+} q4_df2_ring_cache_stats_t;
+
+q4_df2_kv_ring_cache_t *q4_df2_ring_cache_create(uint32_t max_slots, size_t max_total_bytes);
+void                    q4_df2_ring_cache_destroy(q4_df2_kv_ring_cache_t *c);
+int                     q4_df2_ring_cache_put(q4_df2_kv_ring_cache_t *c,
+                                              const uint8_t prefix_sha256[32],
+                                              uint32_t n_tokens,
+                                              uint32_t df_ctx_len,
+                                              uint32_t df_epoch,
+                                              const void *ring_data,
+                                              size_t ring_bytes);
+int                     q4_df2_ring_cache_get(q4_df2_kv_ring_cache_t *c,
+                                              const uint8_t prefix_sha256[32],
+                                              uint32_t n_tokens,
+                                              uint32_t *out_df_ctx_len,
+                                              uint32_t *out_df_epoch,
+                                              void *dst_buf,
+                                              size_t dst_cap,
+                                              size_t *out_ring_bytes);
+void                    q4_df2_ring_cache_get_stats(const q4_df2_kv_ring_cache_t *c,
+                                                    q4_df2_ring_cache_stats_t *out);
+int                     q4_prefix_cache_save_df2_ring(q4_prefix_cache_t *pc,
+                                                      const int32_t *tokens,
+                                                      uint32_t n_tokens,
+                                                      uint32_t df_ctx_len,
+                                                      uint32_t df_epoch,
+                                                      const void *ring_data,
+                                                      size_t ring_bytes);
+int                     q4_prefix_cache_restore_df2_ring(q4_prefix_cache_t *pc,
+                                                         const int32_t *tokens,
+                                                         uint32_t n_tokens,
+                                                         uint32_t *out_df_ctx_len,
+                                                         uint32_t *out_df_epoch,
+                                                         void *dst_buf,
+                                                         size_t dst_cap,
+                                                         size_t *out_ring_bytes);
+void                    q4_prefix_cache_df2_ring_stats(const q4_prefix_cache_t *pc,
+                                                       q4_df2_ring_cache_stats_t *out);
+
 /* #1047 Phase A: Standalone .q4state v2 atomic file I/O (1 MiB O_DIRECT chunking +
  * FIPS 180-4 SHA-256 verification) for zero-OOM engine suspend/resume spill. */
 int  q4_state_file_write_atomic(const char *path,
@@ -1878,6 +2521,142 @@ int  q4_state_file_read_verified(const char *path,
                                  q4_prefix_state_t *out_st,
                                  int32_t **out_tokens,
                                  uint32_t *out_n_tokens);
+
+/* ============================================================================
+ * 4d. v2.1 W4B-3 (#1381): Unified Radix .q4pc Prefix Tree + Append-Only LSC
+ *     - Separates immutable, refcounted, sliceable 64-tok QSA KV pages from
+ *       checkpoint-only 63.09 MiB recurrent GDN+PLE state (0-ULP round-trip!).
+ *     - Append-only CRC32-verified Log-Structured Context (LSC) store w/ torn-
+ *       write recovery, GDN-safe epoch compaction ([Summary + tail] 1x reprefill),
+ *       and lexical+token retrieval across chat & Waraqa OCR page captures.
+ * ============================================================================ */
+#define Q4_RADIX_PAGE_TOKS 64u
+#define Q4_MAGIC_LSC       0x434C3451u /* "Q4LC" */
+#define Q4_LSC_VER         1u
+
+typedef struct q4_radix_pc q4_radix_pc_t;
+
+typedef struct q4_radix_pc_stats {
+    uint32_t unique_qsa_pages;    /* Distinct refcounted 64-tok QSA KV pages in RAM */
+    uint32_t total_page_refs;     /* Sum of page refcounts across all tree nodes */
+    uint32_t checkpoints;         /* Nodes holding a full recurrent GDN+PLE checkpoint */
+    uint32_t nodes;               /* Total active radix nodes */
+    uint64_t qsa_pages_bytes;     /* Physical RAM held by unique QSA pages */
+    uint64_t recurrent_bytes;     /* Physical RAM held by GDN+PLE checkpoints */
+    uint64_t dedup_saved_bytes;   /* QSA KV bytes saved via shared immutable pages */
+    uint64_t lookups;
+    uint64_t hits;
+    uint64_t evictions;
+    uint32_t active_ro_views;     /* #1630 EG-A8 (llama.cpp#32358): currently pinned cross-slot RO views */
+    uint64_t ro_shares;           /* #1630 EG-A8: cumulative cross-slot read-only prefix shares */
+} q4_radix_pc_stats_t;
+
+/* #1630 EG-A8 (llama.cpp#32358): Cross-slot read-only shared QSA KV prefix view (0-copy, pinned!) */
+typedef struct q4_radix_ro_page_ref {
+    const uint8_t *data;          /* Immutable shared 64-tok QSA KV page buffer (read-only!) */
+    uint64_t       data_bytes;
+    uint32_t       kv_format;
+    uint8_t        page_sha[32];
+} q4_radix_ro_page_ref_t;
+
+typedef struct q4_radix_ro_view {
+    uint32_t                slot_id;
+    uint32_t                matched_tokens;   /* Matched checkpoint depth (0 if page-only LCP match) */
+    uint32_t                lcp_tokens;       /* Shared full-page prefix length (n_pages * 64) */
+    uint8_t                 anchor_kind;
+    uint32_t                n_pages;
+    q4_radix_ro_page_ref_t *pages;
+    void                   *_internal_pages;
+    q4_radix_pc_t          *_owner;
+    bool                    has_ckpt;
+} q4_radix_ro_view_t;
+
+q4_radix_pc_t *q4_radix_pc_create(const uint8_t model_fp_sha256[32],
+                                  uint64_t max_ram_bytes);
+void           q4_radix_pc_destroy(q4_radix_pc_t *rpc);
+int            q4_radix_pc_insert(q4_radix_pc_t *rpc,
+                                  const int32_t *tokens, uint32_t n_tokens,
+                                  uint8_t anchor_kind,
+                                  const q4_prefix_state_t *state);
+int            q4_radix_pc_lookup_best(q4_radix_pc_t *rpc,
+                                       const int32_t *tokens, uint32_t n_tokens,
+                                       uint32_t max_match_len,
+                                       q4_prefix_state_t *out_state,
+                                       uint32_t *out_matched_len,
+                                       uint8_t *out_anchor_kind,
+                                       uint32_t *out_shared_pages_matched);
+/* #1630 EG-A8 (llama.cpp#32358): Acquire/release pinned 0-copy read-only cross-slot prefix view.
+ * Returns 1 on hit (n_pages > 0 or matched_tokens > 0), 0 on miss, -1 on error. */
+int            q4_radix_pc_acquire_ro_view(q4_radix_pc_t *rpc,
+                                           uint32_t slot_id,
+                                           const int32_t *tokens, uint32_t n_tokens,
+                                           uint32_t max_match_len,
+                                           q4_radix_ro_view_t *out_view);
+void           q4_radix_pc_release_ro_view(q4_radix_ro_view_t *view);
+int            q4_radix_pc_lookup_shared_ro_cb(q4_radix_pc_t *rpc,
+                                               uint32_t slot_id,
+                                               const int32_t *tokens, uint32_t n_tokens,
+                                               uint32_t max_match_len,
+                                               q4_prefix_visit_fn visit_fn,
+                                               void *visit_user,
+                                               uint32_t *out_matched_len,
+                                               uint32_t *out_shared_pages_matched);
+uint32_t       q4_radix_pc_invalidate_above_pos(q4_radix_pc_t *rpc,
+                                                uint32_t keep_prefix_len);
+void           q4_radix_pc_get_stats(const q4_radix_pc_t *rpc,
+                                     q4_radix_pc_stats_t *out);
+
+typedef enum q4_lsc_record_kind {
+    Q4_LSC_REC_TURN     = 1, /* Chat / agent turn tokens + UTF-8 text */
+    Q4_LSC_REC_OCR_PAGE = 2, /* Waraqa OCR page capture linked to context */
+    Q4_LSC_REC_COMPACT  = 3  /* Epoch compaction boundary [Summary + tail] -> 1x GDN reprefill */
+} q4_lsc_record_kind_t;
+
+typedef struct q4_lsc q4_lsc_t;
+
+typedef struct q4_lsc_stats {
+    uint32_t epoch_id;
+    uint32_t total_records;
+    uint32_t active_epoch_records;
+    uint32_t active_epoch_tokens;
+    uint32_t ocr_pages;
+    uint32_t compactions;
+    uint32_t torn_tails_recovered;
+    uint64_t log_bytes;
+    bool     needs_reprefill; /* Set true on epoch compaction (GDN S cannot be RoPE-shifted!) */
+} q4_lsc_stats_t;
+
+typedef struct q4_lsc_search_hit {
+    uint32_t record_idx;
+    uint32_t epoch_id;
+    uint8_t  kind;
+    uint32_t n_tokens;
+    float    score;
+} q4_lsc_search_hit_t;
+
+q4_lsc_t *q4_lsc_open(const char *path);
+void      q4_lsc_close(q4_lsc_t *lsc);
+int       q4_lsc_append(q4_lsc_t *lsc,
+                        q4_lsc_record_kind_t kind,
+                        const char *role_or_tag,
+                        const char *text_utf8, size_t text_len,
+                        const int32_t *tokens, uint32_t n_tokens);
+int       q4_lsc_compact(q4_lsc_t *lsc,
+                         const int32_t *pinned_sys_tokens, uint32_t n_sys_tokens,
+                         const char *summary_utf8, size_t summary_len,
+                         const int32_t *summary_tokens, uint32_t n_summary_tokens,
+                         uint32_t keep_tail_tokens,
+                         int32_t **out_reprefill_tokens,
+                         uint32_t *out_n_reprefill_tokens);
+int       q4_lsc_build_active_tokens(const q4_lsc_t *lsc,
+                                     int32_t **out_tokens,
+                                     uint32_t *out_n_tokens);
+void      q4_lsc_mark_reprefilled(q4_lsc_t *lsc);
+uint32_t  q4_lsc_search(const q4_lsc_t *lsc,
+                        const char *query_utf8,
+                        const int32_t *query_tokens, uint32_t n_query_tokens,
+                        q4_lsc_search_hit_t *out_hits, uint32_t max_hits);
+void      q4_lsc_get_stats(const q4_lsc_t *lsc, q4_lsc_stats_t *out);
 
 /* ============================================================================
  * 5. FastRPC Bridge & Engine Session (src/fastrpc_bridge.c)
@@ -1924,13 +2703,26 @@ typedef struct q4_engine_config {
     bool        nop_perturb;      /* Q4_STEP_FLAG_NOP_PERTURB (5-layer safety net!) */
     bool        gdn_hmx_pp;       /* #829/#900: Engine v1.1.0 2-Group Ping-Pong HMX GDN (1u<<30, def ON) */
     bool        gdn_hmx_pp_explicit; /* #829: true when caller explicitly set --gdn-hmx-pp / --no-gdn-hmx-pp */
+    bool        hmx_dense_low_m;  /* #1643 EG-A3b: Opt-in Q4_STEP_FLAG_HMX_DENSE_LOW_M (1u<<25, def OFF) */
+    bool        hmx_dense_low_m_explicit; /* #1643: true when caller explicitly set --[no-]hmx-dense-low-m */
     bool        gpu_pass_b;       /* #916: Engine v1.2.0 Pass B NPU || Adreno CoopMat FP16 (def OFF) */
     bool        gpu_pass_b_explicit;
     uint32_t    gpu_pass_b_frac;  /* #916: % of Pass B routed pairs peeled to Adreno (0..60, def 44) */
     bool        gpu_pass_b_frac_explicit;
+#ifndef Q4_STEP_FLAG_HMX_DENSE_LOW_M
+#define Q4_STEP_FLAG_HMX_DENSE_LOW_M (1u << 25)
+#endif
 #ifndef Q4_STEP_FLAG_GDN_HMX_PP
 #define Q4_STEP_FLAG_GDN_HMX_PP (1u << 30)
 #endif
+#ifndef Q4_DSP_SFLAG_NO_DCVS_LATENCY
+#define Q4_DSP_SFLAG_NO_DCVS_LATENCY (1u << 31) /* #1517/#1519: opt-out DCVS_v3 latency=2 (bit 30 is GDN_HMX_PP!) */
+#endif
+#ifndef Q4_DSP_POWER_NO_LATENCY
+#define Q4_DSP_POWER_NO_LATENCY Q4_DSP_SFLAG_NO_DCVS_LATENCY
+#endif
+    bool        dsp_no_dcvs_latency;          /* #1519: HARMONY_DSP_NO_DCVS_LATENCY=1 -> bit 31 opt-out */
+    bool        dsp_no_dcvs_latency_explicit; /* true when caller explicitly set config/CLI */
 #define Q4_SHORTLIST_K_MIN      256u
 #define Q4_SHORTLIST_K_MAX      4096u
 #define Q4_SHORTLIST_K_DEFAULT  512u   /* #246 real A100 Probe (b): 100.0% R@1 @ K=512 */
@@ -1974,6 +2766,8 @@ typedef struct q4_engine_config {
     float       loop_tau2;               /* 0.0f = use .q4lp header tau_p2 (2.607781f) */
     /* BS-A5: optional .q4sc runtime dense attention overlay (+0 B RAM, fail-closed!) */
     const char *dense_overlay_path;      /* NULL = disabled */
+    /* #1541 V2.2-D: optional C2A 2-bit FWHT-128 LM-head shortlist sidecar (--lm-head-w2) */
+    const char *lm_head_w2_path;         /* NULL = disabled (+0 B RAM!) */
     /* Wave-13B (v0.8.0): opt-in host layer-major two-pass K_super=512/1024 prefill */
     q4_prefill_mode_t prefill_mode;      /* default Q4_PREFILL_CHUNKED (0) */
     uint32_t          k_super;           /* 0 -> default 512; explicit 512 or 1024 */
@@ -1982,8 +2776,67 @@ typedef struct q4_engine_config {
     uint32_t          state_cache_max_mb;/* 0 -> 2048 MiB when state_cache_dir is set */
     /* #1047 Phase A: stream warm T2 experts asynchronously on background workers after open (<1.4s resume) */
     bool        fast_resume_async_t2;
+    /* #1408 W4D-2: optional FR-Spec Q4VP stratified vocab permutation file (default NULL = off!) */
+    const char *frspec_vocab_path;
+    /* EG-B8 (#1669): Opt-in q8_0 GDN state compaction for inactive B>=4 snapshots (def AUTO = B=1 exact FP32!) */
+    q4_gdn_state_q8_mode_t gdn_state_q8_mode;
+    bool                   gdn_state_q8_explicit;
+    /* #1693 (Strata#8399): --kv-grow hot MoE Zipf retention floor [0.15..0.85] (0 -> default 0.35) */
+    double                 kv_grow_hot_reserve_frac;
+    /* #1693 P3: Opt-in 256-tok striped Adreno Vulkan prefill co-exec (--gpu-prefill-stripe / Q4_GPU_PREFILL_STRIPE=1) */
+    bool                   gpu_prefill_stripe;
+    bool                   gpu_prefill_stripe_explicit;
+    /* #1718 EG-B10 (vllm#75424): Dual-anchor coarse prefix stride (default 512; 0/UINT32_MAX=off) */
+    uint32_t               prefix_coarse_stride;
+    bool                   prefix_coarse_stride_explicit;
+    /* #1718 EG-B11 (llama.cpp#34784): Opt-in Vulkan VK_QCOM_tile_memory_heap QSA FlashAttention (--vk-qsa-tile / Q4_VK_QSA_TILE=1) */
+    bool                   vk_qsa_tile;
+    bool                   vk_qsa_tile_explicit;
+    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter (--dfly2 / Q4_DFLY2_PATH, shortlist M=32..128 def 64) */
+    const char            *dfly2_path;
+    uint32_t               dfly2_shortlist_m;
+    bool                   dfly2_shortlist_m_explicit;
     bool        verbose;
 } q4_engine_config_t;
+
+/* #1541 V2.2-D: Opt-in C2A 2-bit Gaussian Lloyd-Max FWHT-128 LM-head shortlist ABI
+ * (1:1 with dsp/q4_lmhead_w2.h & hw_quant/pack_lmhead_w2_fwht128_sidecar.py; guarded
+ * with #ifndef until include/q4_format.h adds these canonical IDs). */
+#ifndef Q4_QT_HVX_W2_LMHEAD
+#define Q4_QT_HVX_W2_LMHEAD      65u
+#endif
+#ifndef Q4_TID_LM_HEAD_2BIT
+#define Q4_TID_LM_HEAD_2BIT      8u
+#endif
+#ifndef Q4_LAYOUT_HVX_TILE128_W2
+#define Q4_LAYOUT_HVX_TILE128_W2 9u
+#endif
+#define Q4_W2_LMHEAD_TILE_ROWS   128u
+#define Q4_W2_LMHEAD_FWHT_BLK    128u
+
+typedef struct q4_lmhead_w2_sidecar {
+    uint8_t *data;              /* 4 KiB-aligned Plane 0 + Plane 1 payload */
+    uint64_t byte_size;         /* Exact V*(K/4) + V*2 (127,636,480 B @ 248320x2048) */
+    uint64_t plane0_bytes;      /* V * (K / 4) */
+    uint64_t plane1_bytes;      /* V * 2 */
+    uint32_t v_rows;            /* V (% 128 == 0) */
+    uint32_t k_cols;            /* K (% 128 == 0) */
+    uint32_t qtype;             /* Q4_QT_HVX_W2_LMHEAD (65) */
+    uint32_t tid;               /* Q4_TID_LM_HEAD_2BIT (8) */
+    uint32_t layout_mode;       /* Q4_LAYOUT_HVX_TILE128_W2 (9) */
+    uint32_t fwht_block_size;   /* 128 */
+    uint32_t fwht_seed;         /* 0 */
+    int32_t  scale_exp_bias;    /* 0 */
+    uint8_t  sha256[32];        /* Verified FIPS 180-4 SHA-256 of payload */
+    bool     valid;
+} q4_lmhead_w2_sidecar_t;
+
+int  q4_lmhead_w2_load_sidecar(const char *q4sc_path,
+                               uint32_t expected_v,
+                               uint32_t expected_k,
+                               q4_lmhead_w2_sidecar_t *out,
+                               bool verbose);
+void q4_lmhead_w2_free_sidecar(q4_lmhead_w2_sidecar_t *sc);
 
 typedef struct q4_hw_info {
     char     backend[32];         /* "hexagon-v81" or "cpu-ref" */
@@ -2002,6 +2855,8 @@ typedef struct q4_hw_info {
     bool     has_dflash2;
     bool     has_engram;
     bool     has_1bit_lm_head;
+    bool     has_2bit_lm_head;    /* #1541 V2.2-D: opt-in C2A 2-bit FWHT-128 LM-head sidecar */
+    uint64_t lm_head_w2_bytes;    /* Exact payload bytes (127,636,480 B @ 248320x2048) */
     bool     has_lm_head_rnorm;
     bool     has_kv_v_center;
     uint8_t  default_layout_mode;
@@ -2037,6 +2892,12 @@ typedef struct q4_hw_info {
     uint32_t fitq_dense_tensor_count;
     bool     has_loop;
     uint64_t loop_bytes;
+    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter metadata */
+    bool     has_dfly2;
+    uint32_t dfly2_variant_id;
+    uint32_t dfly2_n_layers;
+    uint32_t dfly2_shortlist_m;
+    uint64_t dfly2_bytes;
 } q4_hw_info_t;
 
 typedef struct q4_turn_timings {
@@ -2110,6 +2971,18 @@ typedef struct q4_turn_timings {
     uint64_t tree_cycles;
     uint64_t tree_fork_hits;
     double   tree_mean_forks;
+    /* #1469: Think loop-breaker & content-hashed visual embedding cache telemetry */
+    bool     think_loop_broken;
+    uint64_t visual_cache_hits;
+    uint64_t visual_cache_misses;
+    /* #1701 D4b (DMTP): MTP T1 + dual-anchor DFlash2 telemetry */
+    uint64_t dmtp_dual_anchor_steps;
+    uint64_t dmtp_fallback_steps;
+    /* #1718 EG-B10 (vllm#75424): Dual-anchor coarse + fine prefix cache telemetry */
+    uint32_t prefix_saved_tokens;
+    uint8_t  prefix_hit_kind;
+    /* #1744 EG-B5: Q4DY DFly2 zero-KV QSA draft steps in turn */
+    uint64_t dfly2_steps;
 } q4_turn_timings_t;
 
 void         q4_install_signal_handlers(void);
@@ -2257,6 +3130,24 @@ q4_expert_cache_t   *q4_engine_ecache(q4_engine_t *eng);
 q4_engram_ctx_t     *q4_engine_engram(q4_engine_t *eng);
 q4_prefix_cache_t   *q4_engine_prefix_cache(q4_engine_t *eng);
 q4_prefix_cache_t   *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng);
+uint32_t             q4_engine_prefix_coarse_stride(const q4_engine_t *eng);
+bool                 q4_engine_vk_qsa_tile_active(const q4_engine_t *eng,
+                                                  bool *out_tile_heap_active);
+int                  q4_engine_run_vk_qsa_attn(q4_engine_t *eng,
+                                               const float *q_f32,
+                                               const void *k_raw,
+                                               const void *v_raw,
+                                               const uint16_t *scales_f16,
+                                               const float *v_center,
+                                               uint32_t m_tokens,
+                                               uint32_t n_kv,
+                                               uint32_t pos_start,
+                                               uint32_t kv_fmt,
+                                               bool causal,
+                                               float attn_scale,
+                                               float *o_f32,
+                                               double *out_gpu_ms,
+                                               bool *out_tile_heap_active);
 bool                 q4_engine_is_verbose(const q4_engine_t *eng);
 
 /* Tandem idle DCVS_v3 power-vote control (#72/#83): 0=idle (~0.22W), 1=MAX turbo */
@@ -2325,6 +3216,54 @@ void                 q4_engine_get_last_ngram(const q4_engine_t *eng,
                                               int32_t out_ngram[3],
                                               uint32_t *out_hist_len);
 void                 q4_purge_allocator_memory(void);
+
+/* #1492: Elastic ~10 ms RAM trim levels + telemetry + thermal guard / KV streamer hooks */
+#define Q4_TRIM_MODERATE  1
+#define Q4_TRIM_CRITICAL  2
+#define Q4_TRIM_UI_HIDDEN 3
+
+typedef struct q4_trim_result {
+    int      level;
+    uint64_t bytes_reclaimed;
+    uint64_t prefix_ram_freed;
+    uint64_t kv_streamer_freed;
+    uint64_t engram_cache_freed;
+    uint64_t visual_cache_freed;
+    uint32_t prefix_slots_evicted;
+    double   elapsed_ms;
+} q4_trim_result_t;
+
+/* #1541 V2.2-2: ~10 ms Elastic RAM Arena Shrink & Reclaim (madvise MADV_DONTNEED) */
+typedef struct q4_elastic_result {
+    bool     shrunk;                 /* true after shrink, false after reclaim */
+    uint64_t bytes_reclaimed;        /* Total bytes advised/freed */
+    uint64_t t2_madvise_bytes;       /* Tier-2 anonymous warm slabs MADV_DONTNEED */
+    uint64_t kv_spill_madvise_bytes; /* KV-spill RAM slots & scratch MADV_DONTNEED */
+    uint64_t prefix_ram_freed;       /* Prefix cache RAM slots evicted */
+    uint64_t kv_streamer_freed;      /* 128K QSA streamer staging freed */
+    uint64_t engram_cache_freed;     /* Engram CLOCK cache dropped */
+    uint64_t visual_cache_freed;     /* Visual embedding cache cleared (HTTP route) */
+    uint32_t t2_slots_evicted;       /* Tier-2 warm slots invalidated */
+    uint32_t prefix_slots_evicted;
+    double   elapsed_ms;
+} q4_elastic_result_t;
+
+struct q4_thermal_guard;
+struct q4_kv_streamer;
+
+uint64_t                 q4_engine_trim_memory(q4_engine_t *eng, int level, q4_trim_result_t *out);
+int                      q4_engine_elastic_shrink(q4_engine_t *eng, q4_elastic_result_t *out);
+int                      q4_engine_elastic_reclaim(q4_engine_t *eng, q4_elastic_result_t *out);
+bool                     q4_engine_is_elastic_shrunk(const q4_engine_t *eng);
+int                      q4_engine_kv_stream_hint_layer(q4_engine_t *eng,
+                                                        uint32_t trunk_layer,
+                                                        uint32_t n_kv_tokens,
+                                                        const uint32_t *r4_blk_ids,
+                                                        uint32_t n_r4_blocks);
+struct q4_thermal_guard *q4_engine_thermal_guard(q4_engine_t *eng);
+const _Atomic bool      *q4_engine_abort_flag_ptr(const q4_engine_t *eng);
+void                     q4_engine_attach_kv_streamer(q4_engine_t *eng, struct q4_kv_streamer *ks);
+struct q4_kv_streamer   *q4_engine_kv_streamer(const q4_engine_t *eng);
 
 int          q4_engine_reset_kv(q4_engine_t *eng);
 uint32_t     q4_engine_kv_pos(const q4_engine_t *eng);
@@ -2520,6 +3459,7 @@ typedef struct q4_two_pass_stats {
     uint64_t          two_pass_gpu_npu_ovl_ns;        /* #939: OP=17 wall ns overlapped with concurrent GPU */
     uint64_t          two_pass_gpu_sync_ns;           /* #939: before_pass_b + sync_ctrl wall ns */
     uint64_t          two_pass_gpu_pingpong_layers;   /* v2.0 C6: layers run via 2x1024 Ping-Pong Pass A || GPU Pass B */
+    uint64_t          two_pass_gpu_stripe_launches;   /* #1693 P3: 256-tok micro-stripe Vulkan Pass B overlapped launches */
     uint64_t          two_pass_gdn_full_stok_cmds;    /* v2.0 G2 (#1279/#1288): full-s_tok / full-half OP=16|DENSE_BATCHED GDN cmds */
     uint64_t          two_pass_qsa_full_stok_cmds;    /* v2.0 Q1 (#1298/#1300): full-s_tok / full-half OP=16|DENSE_BATCHED QSA cmds */
     double            moe_avg_m_per_expert;
@@ -2703,6 +3643,8 @@ typedef struct q4_two_pass_dsp_transport {
                                uint64_t *out_y_gpu_dsp_va);
     /* v2.0 C6 (#1225/#1227): 2x1024 Ping-Pong Pass A || GPU Pass B (+0 B T1 VA, 0 DSP changes) */
     bool      gpu_pass_b_pingpong;
+    /* #1693 P3: Opt-in 256-tok striped Adreno Vulkan Pass-B(stripe s) || NPU Pass-A(stripe s+1) */
+    bool      gpu_prefill_stripe;
     /* v2.0 M3 (#1298/#1300): Optional per-layer-type GPU skip when Q4_GPU_PASS_B_FRAC_{GDN,QSA}=0 */
     bool      gpu_pass_b_skip_gdn;
     bool      gpu_pass_b_skip_qsa;
@@ -2735,6 +3677,9 @@ typedef struct q4_pb_gpu_adapt_ctrl {
     uint32_t min_active_frac;
     uint32_t layers_updated;
     uint32_t layers_dropped_zero;
+    uint32_t consec_zero_wait; /* #1381 W4B-1: warm recovery counter after L0 cold DVFS ramp */
+    double   warm_wait_ms;     /* #1408 W4D-1: cumulative warm-layer (L>0) GPU blocked wait ms */
+    double   warm_npu_ovl_ms;  /* #1408 W4D-1: cumulative warm-layer (L>0) NPU||GPU overlap ms */
 } q4_pb_gpu_adapt_ctrl_t;
 
 typedef struct q4_two_pass_gpu_partition_result {
@@ -2768,6 +3713,12 @@ uint32_t q4_pb_gpu_adapt_update(q4_pb_gpu_adapt_ctrl_t *ctrl,
                                 double wait_ms,
                                 double npu_ovl_ms,
                                 double hw_gpu_ms);
+uint32_t q4_pb_gpu_adapt_observe_layer(q4_pb_gpu_adapt_ctrl_t *ctrl,
+                                       uint32_t layer_id,
+                                       double wait_ms,
+                                       double npu_ovl_ms,
+                                       double hw_gpu_ms);
+bool     q4_parse_gpu_pass_b_ksplit1_env(const char *env_val);
 int32_t  q4_parse_gpu_pass_b_layer_frac_env(const char *env_val);
 uint32_t q4_two_pass_resolve_layer_gpu_frac(bool is_qsa_layer,
                                             uint32_t base_frac,
@@ -2780,6 +3731,24 @@ bool     q4_two_pass_plan_pingpong_halves(uint32_t s_tok, uint32_t k_super,
 size_t   q4_two_pass_pingpong_ygpu_rel_off(const q4_two_pass_layout_t *lo,
                                            uint32_t max_half_tok,
                                            bool ygpu_aliases_dense_io);
+/* #1693 P3: 256-tok striped Adreno Vulkan prefill co-exec planner (0 data races, 0 B extra RAM) */
+#define Q4_GPU_PREFILL_STRIPE_TOKS   256u
+#define Q4_GPU_PREFILL_MAX_STRIPES   8u
+typedef struct q4_vk_prefill_stripe_plan {
+    bool     active;
+    uint32_t n_stripes;
+    uint32_t stripe_max_toks;
+    uint32_t stripe_off[Q4_GPU_PREFILL_MAX_STRIPES];
+    uint32_t stripe_len[Q4_GPU_PREFILL_MAX_STRIPES];
+    size_t   ygpu_slot_bytes;
+    size_t   ygpu_rel_off[2];
+} q4_vk_prefill_stripe_plan_t;
+bool     q4_parse_gpu_prefill_stripe_env(const char *env_val);
+bool     q4_two_pass_plan_gpu_stripes(const q4_two_pass_layout_t *lo,
+                                      uint32_t s_tok,
+                                      uint32_t stripe_toks,
+                                      bool ygpu_aliases_dense_io,
+                                      q4_vk_prefill_stripe_plan_t *out);
 /* v2.0 BS-S1: Compute exact 4 KiB-aligned Q4_OP_Q4PC_SLOT_OP slot capacity (128 B hdr + 128B-aligned sections) */
 uint64_t q4_pc_slot_compute_total_bytes(uint32_t gdn_s_b, uint32_t gdn_conv_b,
                                         uint32_t ple_conv_b, uint32_t qsa_pend_b,
@@ -2789,6 +3758,20 @@ bool     q4_two_pass_gpu_should_enable(bool cfg_enabled,
                                        uint32_t dsp_caps,
                                        bool vk_coop_ready,
                                        int thermal_status);
+/* #1701 GAP-A04: Prompt-length-gated (P >= 512) Vulkan Pass-B enable helper */
+#define Q4_GPU_PASS_B_MIN_PROMPT_TOKS 512u
+bool     q4_two_pass_gpu_should_enable_for_prompt(bool cfg_enabled,
+                                                  uint32_t frac_pct,
+                                                  uint32_t dsp_caps,
+                                                  bool vk_coop_ready,
+                                                  int thermal_status,
+                                                  uint32_t prompt_toks);
+/* #1701 GAP-A03: Resolve Q4_LM_HEAD_W2_PATH env or trunk-matched sibling .q4sc file */
+bool     q4_resolve_sibling_lm_head_w2_path(const char *model_path,
+                                            const char *env_path,
+                                            const char *env_enable,
+                                            char *out_buf,
+                                            size_t out_cap);
 bool     q4_two_pass_gpu_layer_allowed(bool gpu_pass_b_active,
                                        bool ygpu_aliases_dense_io,
                                        bool super_use_dense,
@@ -2797,6 +3780,21 @@ bool     q4_two_pass_gpu_layer_allowed(bool gpu_pass_b_active,
                                        uint32_t layer_id,
                                        uint32_t df2_min_tap_layer,
                                        q4_two_pass_l39_skip_mode_t l39_mode);
+int      q4_two_pass_partition_csr_npu_gpu_ex(const q4_two_pass_csr_t *full_csr,
+                                              const uint16_t *full_tok,
+                                              const float *full_w,
+                                              const uint8_t *gpu_eligible_mask,
+                                              uint32_t n_experts,
+                                              uint32_t gpu_frac_pct,
+                                              uint32_t min_m_gpu,
+                                              bool prefer_single_strip,
+                                              q4_two_pass_csr_t *out_npu_csr,
+                                              uint16_t *out_npu_tok,
+                                              float *out_npu_w,
+                                              q4_two_pass_csr_t *out_gpu_csr,
+                                              uint16_t *out_gpu_tok,
+                                              float *out_gpu_w,
+                                              q4_two_pass_gpu_partition_result_t *out_res);
 int      q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
                                            const uint16_t *full_tok,
                                            const float *full_w,
@@ -2821,6 +3819,19 @@ uint32_t q4_two_pass_resolve_auto_k_super(uint32_t requested_k_super,
                                           double   mem_total_mb,
                                           uint32_t dsp_caps,
                                           bool     require_dsp_cap);
+/* #1689 P2: 100%-RAM V6-B K_super=2048 1-pass prefill auto-selector + Q4_K_SUPER + scratch/HPM fit */
+bool     q4_two_pass_k2048_fits_scratch(uint32_t top_k,
+                                        double mem_avail_mb,
+                                        uint32_t vk_hpm_bytes);
+uint32_t q4_two_pass_resolve_v6b_k_super(uint32_t requested_k_super,
+                                         const char *q4_k_super_env,
+                                         double mem_total_mb,
+                                         double mem_avail_mb,
+                                         bool full_ram_fit,
+                                         uint32_t top_k,
+                                         uint32_t dsp_caps,
+                                         bool require_dsp_cap,
+                                         uint32_t vk_hpm_bytes);
 
 int      q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                       const q4_two_pass_dsp_transport_t *tr,
@@ -2910,20 +3921,30 @@ int          q4_engine_forward_verify_greedy(q4_engine_t *eng,
                                              int32_t *out_greedy_toks,
                                              bool *out_used_inline);
 
-/* Wave-14C-2: Confidence-Adaptive 1-2 Fork K=8 Spine Tree (strict DFS pre-order) */
+/* Wave-14C-2: Confidence-Adaptive 1-2 Fork K=8 Spine Tree (strict DFS pre-order)
+ * EG-B3 (#1655): General Ancestor-Closed K=8 Astra-Tree (multi-way branching, 0-TV lossless!) */
 #define Q4_TREE_MAX_NODES   8u
 #define Q4_TREE_MAX_FORKS   2u
 #define Q4_TREE_FORK_P1_MAX 0.70f
 #define Q4_TREE_FORK_P2_MIN 0.20f
+#define Q4_TREE_KIND_SPINE  0u
+#define Q4_TREE_KIND_ASTRA  1u
+
+typedef enum q4_draft_tree_mode {
+    Q4_DRAFT_TREE_AUTO  = 0, /* Prefer EG-B3 Astra-Tree K=8 when DSP cap advertised, else Spine K=8 */
+    Q4_DRAFT_TREE_SPINE = 1, /* Force Wave-14C-2 1-2 fork Spine K=8 (clean SM8850 ABBA) */
+    Q4_DRAFT_TREE_ASTRA = 2  /* Request EG-B3 Astra-Tree K=8 (graceful fallback to Spine if no cap) */
+} q4_draft_tree_mode_t;
 
 typedef struct q4_spec_tree {
     uint32_t k_nodes;                          /* Total nodes K in [1..8] (root 0 + drafts) */
-    uint32_t n_forks;                          /* Fork nodes (out_degree >= 2) in [0..2] */
+    uint32_t n_forks;                          /* Fork branches (spine: 0..2; astra: sum(out_deg-1)) */
     int32_t  tokens[Q4_TREE_MAX_NODES];        /* Node token IDs (tokens[0] = anchor_tok) */
     uint8_t  parent_idx[Q4_TREE_MAX_NODES];    /* parent_idx[0] = 0xFF; parent_idx[t] < t for t >= 1 */
     uint8_t  depth[Q4_TREE_MAX_NODES];         /* depth[0] = 0; depth[t] == depth[parent_idx[t]] + 1 */
-    uint8_t  is_fork_child[Q4_TREE_MAX_NODES]; /* 1 if node t is a tok2 alternate fork branch */
+    uint8_t  is_fork_child[Q4_TREE_MAX_NODES]; /* 1 if node t is an alternate fork branch */
     uint8_t  slot_idx[Q4_TREE_MAX_NODES];      /* Draft slot d in [0..6] (0xFF for root 0) */
+    uint8_t  tree_kind;                        /* Q4_TREE_KIND_SPINE (0) | Q4_TREE_KIND_ASTRA (1) */
 } q4_spec_tree_t;
 
 typedef bool (*q4_tree_is_stop_fn)(void *user, int32_t token_id);
@@ -2946,20 +3967,64 @@ int          q4_tree_build_spine_k8(uint32_t anchor_tok,
                                     uint32_t max_nodes,
                                     q4_spec_tree_t *out);
 bool         q4_tree_validate(const q4_spec_tree_t *tree);
+/* EG-B3 (#1655): General ancestor-closed K<=8 Astra-Tree validator, builder, pruner & verifier */
+bool         q4_tree_validate_general(const q4_spec_tree_t *tree);
+bool         q4_tree_is_linear(const q4_spec_tree_t *tree);
+int          q4_tree_from_topology(uint32_t anchor_tok,
+                                   const int32_t *node_toks,
+                                   const uint8_t *parent_idx,
+                                   const uint8_t *depth,
+                                   uint32_t k_nodes,
+                                   uint32_t vocab_size,
+                                   q4_spec_tree_t *out);
+int          q4_tree_build_astra_k8(uint32_t anchor_tok,
+                                    const uint32_t *cand_ids,
+                                    const float *cand_probs,
+                                    uint32_t n_slots,
+                                    uint32_t top_c,
+                                    uint32_t max_nodes,
+                                    uint32_t max_branch,
+                                    q4_spec_tree_t *out);
+int          q4_tree_clamp_stop_and_depth(const q4_spec_tree_t *in,
+                                          uint32_t max_depth,
+                                          q4_tree_is_stop_fn is_stop_fn,
+                                          void *is_stop_user,
+                                          q4_spec_tree_t *out);
+int          q4_grammar_fsm_prune_tree(q4_grammar_fsm_t *fsm,
+                                       const q4_spec_tree_t *in,
+                                       uint32_t max_nodes,
+                                       q4_spec_tree_t *out);
 int          q4_tree_extract_winning_path(const q4_spec_tree_t *tree,
                                           const int32_t *target_argmax,
                                           uint32_t max_draft_accept,
                                           q4_tree_is_stop_fn is_stop_fn,
                                           void *is_stop_user,
                                           q4_tree_win_path_t *out);
+int          q4_tree_extract_winning_path_logits(const q4_spec_tree_t *tree,
+                                                 const float *target_logits,
+                                                 uint32_t vocab,
+                                                 q4_grammar_fsm_t *fsm,
+                                                 const q4_sample_params_t *sample,
+                                                 const int32_t *hist,
+                                                 size_t hist_len,
+                                                 q4_rng_t *rng,
+                                                 uint32_t max_draft_accept,
+                                                 q4_tree_is_stop_fn is_stop_fn,
+                                                 void *is_stop_user,
+                                                 q4_tree_win_path_t *out);
 
 /* Wave-15A-2 & Wave-14C-2: Q4_OP_PING capability bits, 128 KiB Q4_RGN_IO_CTRL fast-sync verify,
  * fused Q4_OP_SPEC_COMMIT_AND_DRAFT (19) & K<=8 DFS Spine Tree Verify/Commit */
 uint32_t     q4_engine_dsp_caps(const q4_engine_t *eng);
 bool         q4_engine_supports_spec_commit_and_draft(const q4_engine_t *eng);
 bool         q4_engine_supports_tree_verify(const q4_engine_t *eng);
+/* EG-B3 (#1655): General ancestor-closed K<=8 Astra-Tree capability & mock control */
+bool         q4_engine_supports_astra_tree(const q4_engine_t *eng);
 void         q4_engine_set_mock_fused_spec(q4_engine_t *eng, bool enable);
 void         q4_engine_set_mock_tree_verify(q4_engine_t *eng, bool enable, bool force_bimodal_draft);
+void         q4_engine_set_mock_astra_tree(q4_engine_t *eng, bool enable);
+/* EG-B4 (#1655): Zero-shot L->L+1 hc_ffn + router prefetch capability query */
+bool         q4_engine_supports_d05_hc_zeroshot(const q4_engine_t *eng);
 void         q4_engine_get_spec_fused_stats(const q4_engine_t *eng,
                                             uint64_t *out_fused_calls,
                                             uint64_t *out_zero_draft_calls,
@@ -2974,6 +4039,14 @@ int          q4_engine_forward_verify_greedy_ex(q4_engine_t *eng,
                                                 bool taps_dsp_local,
                                                 int32_t *out_greedy_toks,
                                                 bool *out_used_inline);
+int          q4_engine_forward_verify_tree(q4_engine_t *eng,
+                                           const q4_spec_tree_t *tree,
+                                           uint32_t start_pos,
+                                           const int32_t *hist_tokens,
+                                           size_t hist_len,
+                                           bool capture_taps,
+                                           bool taps_dsp_local,
+                                           float *out_logits);
 int          q4_engine_forward_verify_tree_greedy(q4_engine_t *eng,
                                                   const q4_spec_tree_t *tree,
                                                   uint32_t start_pos,
@@ -2993,6 +4066,16 @@ bool         q4_cpl_extract_draft_inline(const q4_cpl_t *cpl,
                                          int32_t *out_toks,
                                          float *out_probs,
                                          uint32_t *out_n_drafted);
+bool         q4_cpl_extract_astra_tree(const q4_cpl_t *cpl,
+                                       uint32_t anchor_tok,
+                                       uint32_t max_nodes,
+                                       uint32_t vocab,
+                                       q4_spec_tree_t *out_tree);
+bool         q4_io_ctrl_extract_astra_tree(const q4_io_ctrl_slab_t *slab,
+                                           uint32_t anchor_tok,
+                                           uint32_t max_nodes,
+                                           uint32_t vocab,
+                                           q4_spec_tree_t *out_tree);
 bool         q4_io_ctrl_extract_draft_top2(const q4_io_ctrl_slab_t *slab,
                                            uint32_t max_ndraft,
                                            uint32_t vocab,
@@ -3078,6 +4161,13 @@ typedef struct q4_spec_fused_transport {
                          uint32_t next_draft_steps,
                          int32_t *out_sel_tokens, float *out_sel_probs,
                          uint32_t *out_n_drafted);
+    /* EG-A5 (#1643): optional on-DSP DFlash2 valid-token grammar bitmask (0 = disabled) */
+    uint64_t           grammar_mask_vaddr;
+    bool               grammar_mask_pos0_only;
+    /* EG-B3 (#1655): optional on-DSP general ancestor-closed K<=8 Astra-Tree request/output */
+    bool               want_astra_tree;
+    q4_spec_tree_t    *out_astra_tree;
+    bool              *out_has_astra_tree;
 } q4_spec_fused_transport_t;
 int          q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
                                                     uint32_t n_keep,
@@ -3127,6 +4217,33 @@ int          q4_engine_dflash2_draft_top2(q4_engine_t *eng,
                                           float *out_p1,
                                           float *out_p2,
                                           bool *out_has_top2);
+/* EG-B3 (#1655): Direct DSP-built K<=8 ancestor-closed Astra-Tree draft + fused commit-and-draft */
+int          q4_engine_dflash2_draft_astra(q4_engine_t *eng,
+                                           int32_t anchor_token,
+                                           uint32_t anchor_pos,
+                                           uint32_t n_draft,
+                                           q4_spec_tree_t *out_tree,
+                                           bool *out_has_astra);
+int          q4_engine_dflash2_commit_and_draft_astra(q4_engine_t *eng,
+                                                      uint32_t n_keep,
+                                                      uint32_t verify_k,
+                                                      uint32_t pos_start,
+                                                      int32_t next_anchor_tok,
+                                                      uint32_t next_draft_steps,
+                                                      bool taps_dsp_local,
+                                                      bool tree_verify,
+                                                      const uint8_t win_path[8],
+                                                      bool want_astra_tree,
+                                                      bool want_top2,
+                                                      int32_t *out_tok1,
+                                                      int32_t *out_tok2,
+                                                      float *out_p1,
+                                                      float *out_p2,
+                                                      q4_spec_tree_t *out_astra_tree,
+                                                      uint32_t *out_n_drafted,
+                                                      bool *out_has_top2,
+                                                      bool *out_has_astra,
+                                                      bool *out_used_fused);
 
 int          q4_engine_mtp_catchup(q4_engine_t *eng,
                                    const int32_t *next_tokens,
@@ -3156,7 +4273,57 @@ int          q4_engine_dflash2_draft_ex(q4_engine_t *eng,
                                         float *out_logits,
                                         int32_t *out_sel_tokens,
                                         float *out_sel_probs);
+/* #1701 D4b (sglang#55468): Dual-anchor DFlash2 draft conditioned on [anchor0, anchor1_mtp, MASK...]
+ * Populates ONLY tail slots [1..n_draft-1] (n_draft - 1 items) so caller keeps slot 0 = anchor1_mtp + MTP logits! */
+int          q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
+                                                 int32_t anchor0_token,
+                                                 int32_t anchor1_mtp_token,
+                                                 uint32_t anchor_pos,
+                                                 uint32_t n_draft,
+                                                 float *out_tail_logits,
+                                                 int32_t *out_tail_tokens,
+                                                 float *out_tail_probs);
 int          q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos);
+uint32_t     q4_engine_dflash2_kv_pos(const q4_engine_t *eng);
+
+/* #1744 EG-B5: Q4DY DFly2 zero-KV QSA drafter host validation, sibling discovery, load/unload & draft */
+int          q4_dfly2_validate_header(const q4_dfly2_host_hdr_t *hdr, uint64_t file_bytes);
+uint32_t     q4_parse_dfly2_shortlist_m(const char *s, uint32_t def_val);
+bool         q4_resolve_sibling_dfly2_path(const char *model_path,
+                                           const char *env_path,
+                                           const char *env_enable,
+                                           char *out_buf,
+                                           size_t out_cap);
+bool         q4_engine_supports_dfly2(const q4_engine_t *eng);
+bool         q4_engine_has_dfly2(const q4_engine_t *eng);
+uint32_t     q4_engine_dfly2_shortlist_m(const q4_engine_t *eng);
+void         q4_engine_set_mock_dfly2(q4_engine_t *eng, bool enable);
+int          q4_engine_dfly2_load_buffer(q4_engine_t *eng,
+                                         const void *q4dy_buf,
+                                         size_t q4dy_bytes,
+                                         uint64_t load_flags);
+int          q4_engine_dfly2_unload(q4_engine_t *eng);
+int          q4_engine_dfly2_draft(q4_engine_t *eng,
+                                   int32_t anchor_token,
+                                   uint32_t anchor_pos,
+                                   uint32_t n_draft,
+                                   uint32_t shortlist_m,
+                                   int32_t *out_sel_tokens,
+                                   float *out_sel_probs,
+                                   float *out_conf_probs,
+                                   bool *out_used_w2);
+
+/* EG-A5 (#1643): On-DSP DFlash2 grammar FSM valid-token bitmasking (32 KiB lazy rpcmem,
+ * strictly 0 B allocated when --grammar off or Q4_DSP_CAP_DF2_GRAMMAR_MASK unavailable!) */
+bool         q4_engine_supports_df2_grammar_mask(const q4_engine_t *eng);
+int          q4_engine_set_df2_grammar_mask(q4_engine_t *eng,
+                                            const uint64_t *mask_bits,
+                                            uint32_t vocab_size,
+                                            bool pos0_only);
+void         q4_engine_clear_df2_grammar_mask(q4_engine_t *eng);
+uint64_t     q4_engine_df2_grammar_mask_dsp_va(const q4_engine_t *eng);
+size_t       q4_engine_df2_grammar_mask_bytes(const q4_engine_t *eng);
+uint64_t     q4_engine_df2_grammar_mask_uploads(const q4_engine_t *eng);
 
 int          q4_engine_verify_golden(q4_engine_t *eng,
                                      const char *out_dir,
@@ -3166,7 +4333,11 @@ int          q4_engine_verify_golden(q4_engine_t *eng,
 /* Toggle DSP A/B step flags at runtime (for --bench --abba & --nop-perturb-check) */
 void         q4_engine_set_step_flags(q4_engine_t *eng, bool ref_c_kernels, bool nop_perturb);
 bool         q4_parse_gdn_hmx_pp_env(const char *env_val);
+bool         q4_parse_hmx_dense_low_m_env(const char *env_val);
+bool         q4_parse_dsp_no_dcvs_latency_env(const char *env_val);
 bool         q4_engine_gdn_hmx_pp_enabled(const q4_engine_t *eng);
+bool         q4_engine_hmx_dense_low_m_enabled(const q4_engine_t *eng);
+q4_gdn_state_q8_mode_t q4_engine_gdn_state_q8_mode(const q4_engine_t *eng);
 uint32_t     q4_engine_resolve_session_flags(const q4_engine_t *eng);
 uint32_t     q4_engine_resolve_step_flags(const q4_engine_t *eng, uint32_t base_flags);
 /* #260: transient per-turn vision context (0 bytes / NULL on text-only turns!) */
@@ -3176,6 +4347,7 @@ void         q4_engine_set_vision_ctx(q4_engine_t *eng,
                                       uint32_t n_prompt,
                                       int32_t mrope_delta);
 void         q4_engine_clear_vision_ctx(q4_engine_t *eng);
+int32_t      q4_engine_vision_mrope_delta(const q4_engine_t *eng);
 const char  *q4_engine_vision_path(const q4_engine_t *eng);
 void         q4_engine_vision_opts(const q4_engine_t *eng, q4_vis_encode_opts_t *out);
 
@@ -3279,6 +4451,19 @@ int          q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
                                             const _Atomic bool *loop_exited,
                                             const _Atomic int *loop_rc,
                                             uint64_t timeout_ms);
+/* #1752 EG-B5 DFly2: Serve single Q4_MB_FLAG_EMBD_FETCH mailbox request into &mb->entries[0] */
+int          q4_mb_serve_embd_fetch(q4_engram_ctx_t *engram, q4_miss_mailbox_t *mb);
+/* #1752 EG-B5 DFly2: Full ring submit + pump servicing MoE misses, 1M KV EVICT/FETCH & EMBD_FETCH */
+int          q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
+                                              q4_expert_cache_t *ec,
+                                              q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                              q4_engram_ctx_t *engram,
+                                              const q4_cmd_t *cmd,
+                                              q4_cpl_t *out_cpl,
+                                              _Atomic bool *abort_flag,
+                                              const _Atomic bool *loop_exited,
+                                              const _Atomic int *loop_rc,
+                                              uint64_t timeout_ms);
 /* Wave-9 Pillar 1: Partition Q4_RGN_KV_CACHE into Hot Ring + Shared Gather Arena + 4KVP desc */
 size_t       q4_layout_kv_slab_paged(q4_state_desc_t *st,
                                      uint64_t base_va,
@@ -3351,6 +4536,12 @@ typedef struct q4_gen_params {
     /* #260 / v47: optional encoded image/video spans matching pad runs in prompt_ids */
     const q4_vis_span_t *vis_spans;
     uint32_t             n_vis_spans;
+    /* #1476: optional independent image[] & video[] span queues (takes precedence over flat
+     * vis_spans when non-empty, supporting arbitrarily interleaved [VIDEO, IMAGE] prompts!). */
+    const q4_vis_span_t *vis_image_spans;
+    uint32_t             n_vis_image_spans;
+    const q4_vis_span_t *vis_video_spans;
+    uint32_t             n_vis_video_spans;
     /* v47: optional forced token prefix emitted right after </think> for tool_choice required/function */
     const int32_t       *forced_post_think_ids;
     uint32_t             n_forced_post_think;
@@ -3371,7 +4562,44 @@ typedef struct q4_gen_params {
     bool                 draft_adaptive;
     /* Wave-14C-2: Opt-in Confidence-Adaptive 1-2 Fork K=8 Spine Tree (def: false; gated on CAP_TREE_VERIFY_K8) */
     bool                 draft_tree;
+    /* EG-B3 (#1655): Tree mode selector (auto|spine|astra) + explicit --no-astra-tree opt-out for ABBA */
+    q4_draft_tree_mode_t draft_tree_mode;
+    bool                 no_astra_tree;
+    /* v2.1 W4B-2 (#1381): Opt-in Zero-Alloc JSON / CUA Action-FSM Grammar (def: OFF = 0) */
+    q4_grammar_mode_t    grammar_mode;
+    /* #1689 D6b: --drafter auto|dflash2|mtp (DFlash2 for T==0, MTP for T>0) + exact coupled T>0 sampling */
+    uint8_t              drafter_policy;   /* q4_drafter_policy_t (0=default, 1=auto, 2=dflash2, 3=mtp) */
+    bool                 coupled_sampling; /* true -> exact zero-bias coupled sampling at T>0 */
+    /* #1693 (Strata#7148/#10013): Soft thinking-budget landing & think_eos_ban */
+    bool                 think_eos_ban;             /* default true: mask EOS while inside <think> */
+    uint32_t             think_soft_landing_window; /* default 32: smooth </think> landing window */
+    /* #1701 D4b (DMTP): MTP T1 confidence gate for dual-anchor DFlash2 (default 0.65f) */
+    float                dmtp_conf_min;
 } q4_gen_params_t;
+
+#define Q4_DMTP_DEFAULT_CONF_MIN 0.65f
+bool q4_dmtp_should_dual_anchor(float mtp_p1,
+                                float conf_min,
+                                bool has_dflash2,
+                                uint32_t draft_n);
+
+typedef enum q4_drafter_policy {
+    Q4_DRAFTER_DEFAULT = 0,
+    Q4_DRAFTER_AUTO    = 1, /* DFlash2 for T == 0 greedy; MTP for T > 0 sampled when both loaded */
+    Q4_DRAFTER_DFLASH2 = 2,
+    Q4_DRAFTER_MTP     = 3
+} q4_drafter_policy_t;
+
+const char    *q4_drafter_policy_to_str(q4_drafter_policy_t p);
+bool           q4_drafter_policy_from_str(const char *s, q4_drafter_policy_t *out);
+q4_spec_mode_t q4_spec_resolve_drafter_auto(q4_drafter_policy_t policy,
+                                            const q4_hw_info_t *hw,
+                                            float temperature,
+                                            q4_spec_mode_t requested_spec_mode);
+
+/* #1689 D5: Session-persistent bounded 2-4 MiB SAM handle owned by engine (lazy-init) */
+struct q4_sam_session;
+struct q4_sam_session *q4_engine_sam_session(q4_engine_t *eng);
 
 void q4_gen_params_default(q4_gen_params_t *p);
 const char *q4_spec_schedule_to_str(q4_spec_schedule_t s);
@@ -3413,6 +4641,12 @@ void q4_spec_auto_choose(const q4_hw_info_t *hw,
                          double ema_accept_rate,
                          q4_spec_mode_t *out_mode,
                          uint32_t *out_draft_n);
+/* #1744 EG-B5: --spec auto long-context crossover (<32768 DFlash2+Astra-Tree, >=32768 DFly2, or DFly2 standalone) */
+q4_spec_mode_t q4_spec_resolve_auto_dfly2_crossover(const q4_hw_info_t *hw,
+                                                    uint32_t pos,
+                                                    q4_spec_mode_t base_mode,
+                                                    uint32_t *io_draft_n,
+                                                    bool *out_use_tree);
 
 /* Stage-4 HeteroSpec (#134): dynamic K in {0, 2, 4, 8} DFlash2 throttling
  * via cumulative draft-logit entropy / confidence (returns total K; draft_n = K ? K-1 : 0). */
@@ -3475,6 +4709,32 @@ typedef struct q4_adapt_spec_ctrl {
 void     q4_adapt_spec_reset(q4_adapt_spec_ctrl_t *c);
 uint32_t q4_adapt_spec_cap_draft_n(const q4_adapt_spec_ctrl_t *c, uint32_t req_dn);
 void     q4_adapt_spec_record(q4_adapt_spec_ctrl_t *c, uint32_t actual_dn, uint32_t accepted);
+
+/* #1630 EG-A8 (unsloth#24543): --spec auto Disk-Spill Stand-Down Controller.
+ * Under sustained MoE cache hit rate < 70%, progressively steps K down (8 -> 4 -> 2 -> 1)
+ * to stop K=8 union UFS miss storms, and smoothly recovers (1 -> 2 -> 4 -> 8) once >= 75%.
+ * Guaranteed 0 change when --spec dflash2/--spec mtp is explicit or cache hit >= 70%. */
+#define Q4_SPEC_SPILL_LOW_HIT_PCT      70.0
+#define Q4_SPEC_SPILL_RECOVER_HIT_PCT  75.0
+#define Q4_SPEC_SPILL_DECAY_STEPS      2u
+#define Q4_SPEC_SPILL_RECOVER_STEPS    2u
+
+typedef struct q4_spec_spill_guard {
+    uint32_t level;           /* 0:K<=8, 1:K<=4, 2:K<=2, 3:K<=1 (stand-down to OFF) */
+    uint32_t cold_streak;
+    uint32_t warm_streak;
+    uint64_t step_downs;
+    uint64_t step_ups;
+    uint64_t standdown_steps;
+} q4_spec_spill_guard_t;
+
+void     q4_spec_spill_guard_init(q4_spec_spill_guard_t *g);
+uint32_t q4_spec_spill_guard_max_k(const q4_spec_spill_guard_t *g);
+uint32_t q4_spec_spill_guard_observe(q4_spec_spill_guard_t *g, double cache_hit_pct);
+void     q4_spec_spill_guard_apply(q4_spec_spill_guard_t *g,
+                                   q4_spec_mode_t requested_spec_mode,
+                                   q4_spec_mode_t *io_mode,
+                                   uint32_t *io_draft_n);
 /* Wave-6 §2.3: Loop-Aware Strict margin draft gating (reach>=0.35, T3<=2/AUTO<=4, <0.65 backoff, <0.45 K=1) */
 void     q4_loop_apply_spec_gate(q4_loop_mode_t loop_mode,
                                  double ema_accept_rate,
@@ -3544,11 +4804,14 @@ bool      q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_
 /* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
                                              bool has_trellis32);
-/* Wave-9 Pillar 2 (#549 P0-1) + #1316: Hexagon v79/v81/v83/v85+ arch probe & fail-closed guard */
+/* Wave-9 Pillar 2 (#549 P0-1) + #1316 + #1509: Hexagon v79/v81/v83/v85+ arch probe & skel selector */
 bool            q4_arch_is_v79(uint32_t arch_ver, uint32_t hvx_128b_units);
+bool            q4_arch_is_v85(uint32_t arch_ver);
 bool            q4_arch_is_supported_npu(uint32_t arch_ver);
 uint32_t        q4_arch_canonical_ver(uint32_t arch_ver, bool is_v79);
 void            q4_arch_format_backend(uint32_t arch_ver, bool is_v79, char *out, size_t cap);
+const char     *q4_arch_select_skel_name(uint32_t arch_ver, uint32_t hvx_128b_units,
+                                         const char *dsp_lib_dir);
 q4_tier2_mode_t q4_select_default_tier2_mode_arch(bool explicit_mode, q4_tier2_mode_t requested,
                                                   bool has_trellis32, bool is_v79);
 
@@ -3617,6 +4880,114 @@ uint32_t        q4_spec_choose_df2_draft_n(const q4_gen_params_t *gp,
                                            double ema_acc,
                                            double cur_hit_pct,
                                            uint32_t default_dn);
+/* #1413 (llama.cpp#35260): earliest prompt pos requiring DFlash2 tap capture in chunked prefill (P > Q4_DF_RING_SIZE) */
+uint32_t        q4_spec_chunked_df2_need_from(uint32_t n_prompt,
+                                              const uint32_t *anchors,
+                                              size_t n_anchors,
+                                              size_t next_a);
+
+/* ============================================================================
+ * #1689 D6a (tarkh DynamicVerifyGuard Hazard-K* + hyperflare#1241/#1288 UCB):
+ *   - Per-position conditional survival h_j = P(acc_j | acc_{1..j-1}) with fast
+ *     32-token half-life + monotonic bounded UCB (prod_{i<=j} ucb_i).
+ *   - Live wall-clock step cost c_eff(K) = t(K)/t(0) tagged by active occupancy.
+ *   - Closed-form K* = argmax_{K in 0..K_max} (1 + sum_{j=1}^K prod_{i=1}^j h_i) / c_eff(K).
+ *   - K*=0 pure-AR fallback with periodic K=2 re-probe + 1.02x zero-regression AR guard!
+ * ============================================================================ */
+#define Q4_HAZARD_MAX_K              8u
+#define Q4_HAZARD_OCC_BUCKETS        4u
+#define Q4_HAZARD_HALF_LIFE_TOKS     32.0
+#define Q4_HAZARD_AR_GUARD_MIN_GAIN  1.02
+#define Q4_HAZARD_REPROBE_PERIOD     16u
+#define Q4_HAZARD_REPROBE_K          2u
+
+typedef struct q4_hazard_k_guard {
+    double   s_pos[Q4_HAZARD_MAX_K];                          /* Decayed survival successes at pos j */
+    double   n_pos[Q4_HAZARD_MAX_K];                          /* Decayed conditional trials at pos j */
+    double   t_ms_ema[Q4_HAZARD_OCC_BUCKETS][Q4_HAZARD_MAX_K + 1u]; /* Live t(K) per occupancy bucket */
+    uint32_t t_samples[Q4_HAZARD_OCC_BUCKETS][Q4_HAZARD_MAX_K + 1u];
+    double   ucb_coeff;
+    double   ar_guard_min_gain;
+    uint32_t reprobe_period;
+    uint32_t ar_steps_since_probe;
+    uint32_t last_chosen_k;
+    bool     in_ar_fallback;
+    uint64_t total_steps;
+    uint64_t ar_fallback_steps;
+    uint64_t reprobe_steps;
+    uint64_t k_hist[Q4_HAZARD_MAX_K + 1u];
+} q4_hazard_k_guard_t;
+
+void     q4_hazard_k_guard_init(q4_hazard_k_guard_t *g);
+uint32_t q4_hazard_k_occ_bucket(double cache_hit_pct);
+double   q4_hazard_k_survival_ucb(const q4_hazard_k_guard_t *g, uint32_t pos_idx);
+double   q4_hazard_k_cost_ratio(const q4_hazard_k_guard_t *g, uint32_t occ_bucket, uint32_t k);
+uint32_t q4_hazard_k_guard_choose_draft_n(q4_hazard_k_guard_t *g,
+                                          uint32_t occ_bucket,
+                                          uint32_t k_max,
+                                          uint32_t rem_tokens,
+                                          uint32_t ctx_rem,
+                                          uint32_t df_ctx_rem,
+                                          bool *out_is_reprobe);
+void     q4_hazard_k_guard_record(q4_hazard_k_guard_t *g,
+                                  uint32_t occ_bucket,
+                                  uint32_t actual_dn,
+                                  uint32_t accepted,
+                                  double step_ms);
+
+/* ============================================================================
+ * #1689 D5 (Aldrise#11 Q4_SAM_FULL_REBOUND + MobiInfer#382 EV Preemption Gate
+ *           + K=12..16 Copy-Ahead / Seamless Chunked K=8 Verify Planner)
+ * ============================================================================ */
+#define Q4_SAM_FULL_REBOUND       1u
+#define Q4_SAM_COPY_AHEAD_MIN_LEN 12u
+#define Q4_SAM_COPY_AHEAD_MAX_K   16u
+
+typedef struct q4_sam_rebound {
+    uint32_t cur_width;
+    uint32_t min_width;
+    uint32_t full_width;
+    uint32_t consec_rejects;
+    uint32_t cooldown_rem;
+    uint64_t full_rebounds;
+} q4_sam_rebound_t;
+
+typedef struct q4_sam_ev_gate {
+    double   ema_sam_al;
+    double   ema_sam_step_ms;
+    double   ema_df2_al;
+    double   ema_df2_step_ms;
+    uint32_t n_sam;
+    uint32_t n_df2;
+    uint64_t sam_preemptions;
+    uint64_t df2_retained;
+} q4_sam_ev_gate_t;
+
+typedef struct q4_sam_copy_plan {
+    uint32_t total_draft_k;   /* 0..16 total copy-ahead tokens planned */
+    uint32_t n_chunks;        /* 1 (native K=12..16 DSP) or 2 (chunked K=8 waves today) */
+    uint32_t chunk_k[4];      /* Per-wave verify draft widths */
+    bool     used_copy_ahead; /* true iff temp == 0 && match_len >= 12 unlocked K=12..16 */
+} q4_sam_copy_plan_t;
+
+void     q4_sam_rebound_init(q4_sam_rebound_t *r, uint32_t min_width, uint32_t full_width);
+uint32_t q4_sam_rebound_width(const q4_sam_rebound_t *r);
+void     q4_sam_rebound_record(q4_sam_rebound_t *r, uint32_t proposed, uint32_t accepted);
+
+void     q4_sam_ev_gate_init(q4_sam_ev_gate_t *g);
+void     q4_sam_ev_gate_record_sam(q4_sam_ev_gate_t *g, uint32_t accepted, double step_ms);
+void     q4_sam_ev_gate_record_df2(q4_sam_ev_gate_t *g, uint32_t accepted, double step_ms);
+bool     q4_sam_ev_gate_should_preempt(q4_sam_ev_gate_t *g,
+                                       uint32_t match_len,
+                                       uint32_t sam_draft_k,
+                                       double *out_rel_tps_sam,
+                                       double *out_rel_tps_df2);
+void     q4_sam_plan_copy_ahead(float temperature,
+                                uint32_t match_len,
+                                uint32_t avail_continuation,
+                                uint32_t rem_tokens,
+                                uint32_t dsp_max_verify_k,
+                                q4_sam_copy_plan_t *out);
 
 /* v2.0 M6: Routing-Aware Lossless MoE-Spec Union Budgeting (B=4..12) + SoloSpec Prediction Carry
  * (100% pre-verify pruning/fork gating -> 100% bit-exact target rejection sampling & greedy match!) */
@@ -3695,6 +5066,186 @@ int      q4_tree_build_spine_budgeted(uint32_t anchor_tok,
 bool     q4_think_loop_escape_triggered(const int32_t *think_toks, size_t n_think);
 
 /* ============================================================================
+ * 6e. v2.1 W4D-2 (#1408): FR-Spec 60K + V_p Q4VP Loader & DynamicPromptVocabUnion
+ *     - Matches hw_quant/v7/build_stratified_frspec_vocab.py Q4VP v1 binary format
+ *       (64B header + IEEE CRC32 + bijection proof) and dsp/ W4A-3 df2_frspec contract.
+ *     - Strictly draft-only (0.0 TV lossless full-248K target verify; 0 overhead when OFF!).
+ * ============================================================================ */
+#define Q4_MAGIC_FRSPEC_VP        0x50563451u /* "Q4VP" LE */
+#define Q4_FRSPEC_VP_VER          1u
+#define Q4_FRSPEC_MAX_PROMPT      5536u       /* Primary V_eff=65536: 60000 static + <=5536 OOV */
+#define Q4_FRSPEC_DEFAULT_STATIC  60000u      /* TILE32-aligned (1875 * 32) stratified static prefix */
+#define Q4_FRSPEC_TAIL_HI_START   248044u     /* Control token band [248044..248320) */
+#define Q4_FRSPEC_BITSET_WORDS    8192u       /* Covers token IDs [0..262143] */
+
+typedef struct q4_frspec_vocab {
+    uint32_t  vocab_size;
+    uint32_t  v_eff;
+    uint32_t  m_static;
+    uint32_t  p3_max_slots;
+    uint32_t  p1_ctrl;
+    uint32_t  p1_byte;
+    uint32_t  p1_arabic;
+    uint32_t  p1_cua_json_digits;
+    uint32_t  payload_crc32;
+    uint32_t *new_to_old; /* [vocab_size] */
+    uint32_t *old_to_new; /* [vocab_size] */
+} q4_frspec_vocab_t;
+
+typedef struct q4_frspec_dyn {
+    uint32_t  vocab_size;
+    uint32_t  m_static;
+    uint32_t  tail_hi_start;
+    uint32_t  max_prompt_slots;
+    uint32_t  n_prompt;
+    bool      overflow;
+    uint32_t *prompt_ids;       /* [max_prompt_slots] unique OOV token IDs */
+    uint32_t *prompt_seen_bits; /* [Q4_FRSPEC_BITSET_WORDS] O(1) dedup bitset */
+    uint64_t  prefill_observed;
+    uint64_t  decode_observed;
+} q4_frspec_dyn_t;
+
+typedef struct q4_frspec_stats {
+    bool     enabled;
+    bool     overflow;
+    uint32_t vocab_size;
+    uint32_t v_eff;
+    uint32_t m_static;
+    uint32_t max_prompt_slots;
+    uint32_t n_prompt_oov;
+    uint64_t prefill_observed;
+    uint64_t decode_observed;
+} q4_frspec_stats_t;
+
+int      q4_frspec_load_q4vp(const char *path, q4_frspec_vocab_t *out);
+void     q4_frspec_free_vocab(q4_frspec_vocab_t *vp);
+int      q4_frspec_dyn_init(q4_frspec_dyn_t *d, uint32_t vocab_size,
+                            uint32_t m_static, uint32_t tail_hi_start,
+                            uint32_t max_prompt_slots);
+void     q4_frspec_dyn_free(q4_frspec_dyn_t *d);
+void     q4_frspec_dyn_reset(q4_frspec_dyn_t *d);
+uint32_t q4_frspec_dyn_observe(q4_frspec_dyn_t *d,
+                               const q4_frspec_vocab_t *vp,
+                               const int32_t *toks, uint32_t n_toks,
+                               uint32_t *out_new_ids, uint32_t out_cap);
+bool     q4_frspec_dyn_contains(const q4_frspec_dyn_t *d,
+                                const q4_frspec_vocab_t *vp,
+                                int32_t tok_id);
+
+int      q4_engine_frspec_attach_vocab(q4_engine_t *eng, const q4_frspec_vocab_t *vp);
+bool     q4_engine_has_frspec(const q4_engine_t *eng);
+void     q4_engine_frspec_reset_turn(q4_engine_t *eng);
+uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
+                                  uint32_t n_toks, bool is_prefill);
+void     q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out);
+
+/* ============================================================================
+ * 6f. v2.1 Wave-4E (#1452): Host <-> DSP Multi-Slot Q4State Arenas,
+ *     Uncached Preempt Control Block, and FastRPC Ring Wrappers (op=40/41/42)
+ *     - 100% lazy allocation: +0 B RAM / +0 B 32-bit DSP VA for B=1 single-agent!
+ *     - Respects q4_agent_pool_select_hot_budget() (12 GB -> 2 hot, 16 GB -> 4..8).
+ * ============================================================================ */
+typedef struct q4_dsp_agent_slot_arena {
+    bool     allocated;
+    uint32_t slot_id;
+    uint8_t *host_ptr;
+    uint64_t dsp_va;
+    size_t   total_bytes;
+    int32_t  dmabuf_fd;
+    bool     is_rpcmem;
+    bool     dsp_mapped;
+    bool     va_mapped;
+    uint64_t gdn_s_off;
+    uint64_t conv_hist_off;
+    uint64_t qsa_kv_off;
+    uint64_t qsa_kv_scale_off;
+    uint64_t df_kv_ring_off;
+    uint64_t r_mid_off;
+    uint32_t max_k_tokens;
+    uint32_t max_ctx_len;
+    uint32_t kv_format;
+    uint32_t slot_flags;
+} q4_dsp_agent_slot_arena_t;
+
+int      q4_engine_agent_dsp_init(q4_engine_t *eng, uint32_t max_hot_slots);
+void     q4_engine_agent_dsp_shutdown(q4_engine_t *eng);
+bool     q4_engine_agent_dsp_ready(const q4_engine_t *eng);
+uint32_t q4_engine_agent_dsp_hot_budget(const q4_engine_t *eng);
+uint32_t q4_engine_agent_dsp_hot_count(const q4_engine_t *eng);
+
+int      q4_engine_agent_slot_alloc(q4_engine_t *eng,
+                                    uint32_t slot_id,
+                                    uint32_t max_ctx_len,
+                                    uint32_t max_k_tokens,
+                                    uint32_t kv_format,
+                                    uint32_t slot_flags,
+                                    uint32_t priority,
+                                    uint32_t agent_id);
+void     q4_engine_agent_slot_free(q4_engine_t *eng, uint32_t slot_id);
+int      q4_engine_agent_slot_reset(q4_engine_t *eng, uint32_t slot_id);
+
+q4_preempt_ctrl_t    *q4_engine_agent_preempt_ctrl(q4_engine_t *eng, uint64_t *out_dsp_va);
+q4_agent_slot_desc_t *q4_engine_agent_slot_table(q4_engine_t *eng, uint64_t *out_dsp_va);
+q4_agent_slot_desc_t *q4_engine_agent_slot_desc(q4_engine_t *eng, uint32_t slot_id, uint64_t *out_dsp_va);
+const q4_dsp_agent_slot_arena_t *q4_engine_agent_slot_arena(const q4_engine_t *eng, uint32_t slot_id);
+void    *q4_engine_agent_slot_rmid_ptr(q4_engine_t *eng, uint32_t slot_id, size_t *out_bytes);
+
+/* Lock-free atomic P0 preemption & slot cancellation signals (0 blocking locks!) */
+uint32_t q4_engine_agent_signal_p0_preempt(q4_engine_t *eng,
+                                           uint32_t preempt_reason,
+                                           uint32_t preempt_after_layer);
+void     q4_engine_agent_signal_cancel_slot(q4_engine_t *eng, uint32_t slot_id);
+void     q4_engine_agent_clear_cancel_slot(q4_engine_t *eng, uint32_t slot_id);
+
+/* Live FastRPC SPSC ring wrappers (op=40/41/42) + Q4_USE_DSP_HOST_REF + CPU-ref fallback */
+int      q4_dsp_agent_slot_bind(q4_engine_t *eng,
+                                uint32_t slot_id,
+                                const q4_agent_slot_desc_t *slot_or_table_opt,
+                                bool is_full_table,
+                                uint64_t preempt_ctrl_va,
+                                q4_cpl_t *out_cpl);
+int      q4_dsp_agent_slot_unbind(q4_engine_t *eng,
+                                  bool clear_preempt_ctrl,
+                                  q4_cpl_t *out_cpl);
+int      q4_dsp_agent_microbatch(q4_engine_t *eng,
+                                 const q4_microbatch_req_t *req,
+                                 uint32_t step_flags,
+                                 uint64_t extra_arg7,
+                                 uint64_t hidden_out_va,
+                                 q4_cpl_t *out_cpl);
+int      q4_dsp_agent_resume_layer(q4_engine_t *eng,
+                                   uint32_t slot_id,
+                                   const void *slot_or_mreq_opt,
+                                   bool is_microbatch,
+                                   uint32_t batch_k,
+                                   uint32_t pos_start,
+                                   uint32_t end_layer,
+                                   uint32_t step_flags,
+                                   uint64_t logits_out_va,
+                                   uint64_t hidden_out_va,
+                                   uint64_t out_tokens_va,
+                                   q4_cpl_t *out_cpl);
+int      q4_dsp_agent_forward_bound(q4_engine_t *eng,
+                                    uint32_t batch_k,
+                                    uint32_t pos_start,
+                                    uint32_t step_flags,
+                                    uint64_t tokens_va,
+                                    uint64_t embd_in_va,
+                                    uint64_t ple_emb_va,
+                                    uint64_t logits_out_va,
+                                    uint64_t hidden_out_va,
+                                    uint64_t out_tokens_va,
+                                    q4_cpl_t *out_cpl);
+
+#if defined(Q4_USE_DSP_HOST_REF)
+/* Attach an external initialized q4_engine_ctx_t for in-process host-ref parity tests */
+int      q4_engine_href_attach_external_ctx(q4_engine_t *eng,
+                                            void *ext_q4_engine_ctx,
+                                            const q4_rm_header_t *hdr);
+void     q4_engine_href_detach_external_ctx(q4_engine_t *eng);
+#endif
+
+/* ============================================================================
  * 7. OpenAI-Compatible HTTP / SSE Server (src/http_server.c)
  * ============================================================================ */
 typedef struct q4_http_server q4_http_server_t;
@@ -3739,10 +5290,15 @@ typedef struct q4_http_live_stats {
 } q4_http_live_stats_t;
 
 struct q4_adpf_hint;
-q4_http_server_t    *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg);
-uint16_t             q4_http_port(const q4_http_server_t *srv);
-void                 q4_http_set_adpf(q4_http_server_t *srv, struct q4_adpf_hint *adpf);
-struct q4_adpf_hint *q4_http_get_adpf(const q4_http_server_t *srv);
+struct q4_agent_pool;
+struct q4_visual_cache;
+q4_http_server_t        *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg);
+uint16_t                 q4_http_port(const q4_http_server_t *srv);
+void                     q4_http_set_adpf(q4_http_server_t *srv, struct q4_adpf_hint *adpf);
+struct q4_adpf_hint     *q4_http_get_adpf(const q4_http_server_t *srv);
+struct q4_agent_pool    *q4_http_agent_pool(q4_http_server_t *srv);
+struct q4_visual_cache  *q4_http_visual_cache(q4_http_server_t *srv);
+bool                     q4_http_socket_peer_disconnected(int fd);
 int                  q4_http_serve_blocking(q4_http_server_t *srv);
 void              q4_http_stop(q4_http_server_t *srv);
 void              q4_http_destroy(q4_http_server_t *srv);
@@ -3782,8 +5338,14 @@ typedef struct q4_http_chat_controls {
     bool              draft_adaptive;
     bool              draft_tree;
     bool              parse_error;
+    uint64_t          vid_max_pixels;    /* #1476: resolved video pixel budget (0 = engine/mobile default) */
+    bool              preserve_thinking; /* #1693 (Strata#4932): preserve_thinking JSON flag (def true) */
+    bool              think_eos_ban;     /* #1693 (Strata#10013): mask EOS inside <think> (def true) */
 } q4_http_chat_controls_t;
 
+uint64_t q4_http_resolve_vid_max_pixels(bool has_video_max_px, uint64_t video_max_px,
+                                        bool has_vision_max_px, uint32_t vision_max_px,
+                                        uint64_t base_vid_max_px);
 int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
                                 const q4_http_config_t *hcfg,
                                 q4_http_chat_controls_t *out);

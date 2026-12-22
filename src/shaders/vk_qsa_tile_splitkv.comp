@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// vk_qsa_tile_splitkv.comp - Decode / Low-M (M <= 8) Split-KV FlashAttention:
+//   - Streams raw KV cache (K8V4_G64 or FP16) ONCE across all 8 GQA Q heads per KV head!
+//   - Writes Split-KV partials (O_part[8, 256] + (m, l)[8]) directly into on-chip
+//     VK_QCOM_tile_memory_heap GMEM SRAM (zero DDR spill of partials!).
+//
+// Grid: (n_splits, H_kv=2, M), local_size_x = 128 (2 Wave64 subgroups).
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "vk_qsa_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float sh_k[QSA_HEAD_DIM];
+shared float sh_v[QSA_HEAD_DIM];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;           /* 0 or 1 */
+    const uint lane = gl_SubgroupInvocationID; /* 0..63 */
+
+    const uint split_id = gl_WorkGroupID.x;
+    const uint kh       = gl_WorkGroupID.y;
+    const uint m        = gl_WorkGroupID.z;
+    const uint n_splits = pc.kv_cnt;
+
+    if (split_id >= n_splits || kh >= QSA_HEADS_KV || m >= pc.m_tokens) return;
+
+    const uint h_base = kh * QSA_GQA + sg * 4u;
+    const bool causal = ((pc.flags & QSA_FLAG_CAUSAL) != 0u);
+    const uint q_pos  = pc.pos_start + m;
+
+    /* Compute KV slice [j0, j1) for this split */
+    const uint eff_nkv = causal ? min(pc.n_kv, q_pos + 1u) : pc.n_kv;
+    const uint per_sp  = (eff_nkv + n_splits - 1u) / n_splits;
+    const uint j0      = min(split_id * per_sp, eff_nkv);
+    const uint j1      = min(j0 + per_sp, eff_nkv);
+
+    QsaVec4Ro q_buf = QsaVec4Ro(pc.q_bda);
+    const uint q_row0 = (m * QSA_HEADS_Q + h_base + 0u) * 64u + lane;
+    const vec4 q0 = q_buf.v[q_row0];
+    const vec4 q1 = q_buf.v[q_row0 + 64u];
+    const vec4 q2 = q_buf.v[q_row0 + 128u];
+    const vec4 q3 = q_buf.v[q_row0 + 192u];
+
+    vec4  o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+    float rm0 = -3.402823466e+38, rm1 = -3.402823466e+38;
+    float rm2 = -3.402823466e+38, rm3 = -3.402823466e+38;
+    float rl0 = 0.0, rl1 = 0.0, rl2 = 0.0, rl3 = 0.0;
+
+    const float scale = pc.attn_scale;
+    const uint  d0_my = lane * 4u;
+
+    for (uint j = j0; j < j1; j++) {
+        /* All 128 threads cooperatively dequantize 1 KV token (2 dims/thread) into LDS */
+        vec2 kp, vp;
+        qsa_load_kv_pair(j, kh, tid, kp, vp);
+        sh_k[tid * 2u]      = kp.x;
+        sh_k[tid * 2u + 1u] = kp.y;
+        sh_v[tid * 2u]      = vp.x;
+        sh_v[tid * 2u + 1u] = vp.y;
+        memoryBarrierShared();
+        barrier();
+
+        const vec4 kv = vec4(sh_k[d0_my + 0u], sh_k[d0_my + 1u],
+                             sh_k[d0_my + 2u], sh_k[d0_my + 3u]);
+        const vec4 vv = vec4(sh_v[d0_my + 0u], sh_v[d0_my + 1u],
+                             sh_v[d0_my + 2u], sh_v[d0_my + 3u]);
+
+        float s0 = qsa_sg64_sum(dot(q0, kv)) * scale;
+        float s1 = qsa_sg64_sum(dot(q1, kv)) * scale;
+        float s2 = qsa_sg64_sum(dot(q2, kv)) * scale;
+        float s3 = qsa_sg64_sum(dot(q3, kv)) * scale;
+
+        float mn0 = max(rm0, s0);
+        float a0  = (rl0 > 0.0) ? exp(rm0 - mn0) : 0.0;
+        float p0  = exp(s0 - mn0);
+        rl0 = rl0 * a0 + p0;
+        o0  = o0  * a0 + vv * p0;
+        rm0 = mn0;
+
+        float mn1 = max(rm1, s1);
+        float a1  = (rl1 > 0.0) ? exp(rm1 - mn1) : 0.0;
+        float p1  = exp(s1 - mn1);
+        rl1 = rl1 * a1 + p1;
+        o1  = o1  * a1 + vv * p1;
+        rm1 = mn1;
+
+        float mn2 = max(rm2, s2);
+        float a2  = (rl2 > 0.0) ? exp(rm2 - mn2) : 0.0;
+        float p2  = exp(s2 - mn2);
+        rl2 = rl2 * a2 + p2;
+        o2  = o2  * a2 + vv * p2;
+        rm2 = mn2;
+
+        float mn3 = max(rm3, s3);
+        float a3  = (rl3 > 0.0) ? exp(rm3 - mn3) : 0.0;
+        float p3  = exp(s3 - mn3);
+        rl3 = rl3 * a3 + p3;
+        o3  = o3  * a3 + vv * p3;
+        rm3 = mn3;
+
+        barrier();
+    }
+
+    /* Store split partials directly into on-chip GMEM tile memory */
+    const uint part_h_base = (m * n_splits + split_id) * QSA_HEADS_Q + h_base;
+    QsaVec4Rw op_buf = QsaVec4Rw(pc.tile_bda);
+    op_buf.v[(part_h_base + 0u) * 64u + lane] = o0;
+    op_buf.v[(part_h_base + 1u) * 64u + lane] = o1;
+    op_buf.v[(part_h_base + 2u) * 64u + lane] = o2;
+    op_buf.v[(part_h_base + 3u) * 64u + lane] = o3;
+
+    if (lane == 0u) {
+        QsaVec2Rw ml_buf = QsaVec2Rw(pc.tile_bda + uint64_t(pc.aux_off_u32) * 4ul);
+        ml_buf.v[part_h_base + 0u] = vec2(rm0, rl0);
+        ml_buf.v[part_h_base + 1u] = vec2(rm1, rl1);
+        ml_buf.v[part_h_base + 2u] = vec2(rm2, rl2);
+        ml_buf.v[part_h_base + 3u] = vec2(rm3, rl3);
+    }
+}

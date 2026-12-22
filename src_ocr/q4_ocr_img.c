@@ -420,6 +420,13 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
     free(raw);
 
     const uint32_t step = bit_depth / 8u;
+    const bool has_trns_gray = (color_type == 0u && trns_n >= 2u);
+    const bool has_trns_rgb  = (color_type == 2u && trns_n >= 6u);
+    const uint16_t trns_g16  = has_trns_gray ? (uint16_t)(((uint16_t)trns[0] << 8) | trns[1]) : 0u;
+    const uint16_t trns_r16  = has_trns_rgb  ? (uint16_t)(((uint16_t)trns[0] << 8) | trns[1]) : 0u;
+    const uint16_t trns_gr16 = has_trns_rgb  ? (uint16_t)(((uint16_t)trns[2] << 8) | trns[3]) : 0u;
+    const uint16_t trns_b16  = has_trns_rgb  ? (uint16_t)(((uint16_t)trns[4] << 8) | trns[5]) : 0u;
+
     for (uint32_t y = 0u; y < height; y++) {
         const uint8_t *row = recon + (size_t)y * stride;
         uint8_t       *out = rgba + (size_t)y * width * 4u;
@@ -428,8 +435,26 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
             uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
             if (color_type == 0u) {
                 r = g = b = p[0];
+                if (has_trns_gray) {
+                    const uint16_t s16 = (bit_depth == 16u)
+                        ? (uint16_t)(((uint16_t)p[0] << 8) | p[1])
+                        : (uint16_t)p[0];
+                    if (s16 == trns_g16) a = 0u;
+                }
             } else if (color_type == 2u) {
                 r = p[0]; g = p[step]; b = p[2u * step];
+                if (has_trns_rgb) {
+                    const uint16_t sr = (bit_depth == 16u)
+                        ? (uint16_t)(((uint16_t)p[0] << 8) | p[1])
+                        : (uint16_t)p[0];
+                    const uint16_t sg = (bit_depth == 16u)
+                        ? (uint16_t)(((uint16_t)p[2] << 8) | p[3])
+                        : (uint16_t)p[1];
+                    const uint16_t sb = (bit_depth == 16u)
+                        ? (uint16_t)(((uint16_t)p[4] << 8) | p[5])
+                        : (uint16_t)p[2];
+                    if (sr == trns_r16 && sg == trns_gr16 && sb == trns_b16) a = 0u;
+                }
             } else if (color_type == 3u) {
                 uint32_t idx = p[0];
                 if (idx < plte_n) {
@@ -451,6 +476,10 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
         }
     }
     free(recon);
+
+    /* Alpha-composite transparent PNGs onto white paper (255,255,255) so
+     * transparent screenshots/scans never render black in downstream ops. */
+    q4_ocr_rgba_composite_white(rgba, width, height);
 
     *out_rgba = rgba;
     *out_w    = width;
@@ -481,6 +510,22 @@ int q4_ocr_decode_png_file(const char *path,
 /* =========================================================================
  * 2. Grayscale Conversion, Rotation & Resizers (Linear / Cubic / Area)
  * ========================================================================= */
+
+void q4_ocr_rgba_composite_white(uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (!rgba || w == 0u || h == 0u) return;
+    const size_t n = (size_t)w * h;
+    for (size_t i = 0u; i < n; i++) {
+        uint8_t *px = rgba + i * 4u;
+        const uint32_t a = px[3];
+        if (a < 255u) {
+            const uint32_t inv_a = 255u - a;
+            px[0] = (uint8_t)((px[0] * a + 255u * inv_a + 127u) / 255u);
+            px[1] = (uint8_t)((px[1] * a + 255u * inv_a + 127u) / 255u);
+            px[2] = (uint8_t)((px[2] * a + 255u * inv_a + 127u) / 255u);
+            px[3] = 255u;
+        }
+    }
+}
 
 void q4_ocr_rgba_to_gray(const uint8_t *rgba, uint32_t w, uint32_t h, uint8_t *out_gray) {
     const size_t n = (size_t)w * h;
@@ -520,6 +565,125 @@ void q4_ocr_rotate_gray_90cw(const uint8_t *src, uint32_t w, uint32_t h, uint8_t
             const uint32_t nx = h - 1u - y;
             dst[(size_t)ny * h + nx] = src[(size_t)y * w + x];
         }
+    }
+}
+
+void q4_ocr_rotate_gray_180(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *dst) {
+    if (!src || !dst || w == 0u || h == 0u) return;
+    const size_t n = (size_t)w * h;
+    for (size_t i = 0u; i < n; i++) {
+        dst[i] = src[n - 1u - i];
+    }
+}
+
+static void rotate_gray_affine(const uint8_t *src, uint32_t sw, uint32_t sh,
+                               uint8_t *dst, uint32_t dw, uint32_t dh,
+                               float angle_deg_ccw, uint8_t fill_val) {
+    const float rad = angle_deg_ccw * (3.14159265358979323846f / 180.0f);
+    const float cs  = cosf(rad);
+    const float sn  = sinf(rad);
+    const float scx = 0.5f * (float)(sw - 1u);
+    const float scy = 0.5f * (float)(sh - 1u);
+    const float dcx = 0.5f * (float)(dw - 1u);
+    const float dcy = 0.5f * (float)(dh - 1u);
+    const float max_x = (float)(sw - 1u);
+    const float max_y = (float)(sh - 1u);
+
+    for (uint32_t y = 0u; y < dh; y++) {
+        const float dy = (float)y - dcy;
+        const float row_sx = scx - dy * sn;
+        const float row_sy = scy + dy * cs;
+        uint8_t *dr = dst + (size_t)y * dw;
+        for (uint32_t x = 0u; x < dw; x++) {
+            const float dx = (float)x - dcx;
+            const float sx = row_sx + dx * cs;
+            const float sy = row_sy + dx * sn;
+            if (sx < 0.0f || sx > max_x || sy < 0.0f || sy > max_y) {
+                dr[x] = fill_val;
+                continue;
+            }
+            const uint32_t x0 = (uint32_t)sx;
+            const uint32_t y0 = (uint32_t)sy;
+            const uint32_t x1 = (x0 + 1u < sw) ? (x0 + 1u) : x0;
+            const uint32_t y1 = (y0 + 1u < sh) ? (y0 + 1u) : y0;
+            const float fx = sx - (float)x0;
+            const float fy = sy - (float)y0;
+            const uint8_t *r0 = src + (size_t)y0 * sw;
+            const uint8_t *r1 = src + (size_t)y1 * sw;
+            const float v0 = (1.0f - fx) * (float)r0[x0] + fx * (float)r0[x1];
+            const float v1 = (1.0f - fx) * (float)r1[x0] + fx * (float)r1[x1];
+            float val = (1.0f - fy) * v0 + fy * v1 + 0.5f;
+            if (val < 0.0f) val = 0.0f;
+            if (val > 255.0f) val = 255.0f;
+            dr[x] = (uint8_t)val;
+        }
+    }
+}
+
+void q4_ocr_rotate_gray_deg(const uint8_t *src, uint32_t w, uint32_t h,
+                            float angle_deg_ccw, uint8_t fill_val, uint8_t *dst) {
+    if (!src || !dst || w == 0u || h == 0u) return;
+    rotate_gray_affine(src, w, h, dst, w, h, angle_deg_ccw, fill_val);
+}
+
+int q4_ocr_rotate_gray_deg_expand(const uint8_t *src, uint32_t w, uint32_t h,
+                                  float angle_deg_ccw, uint8_t fill_val,
+                                  uint8_t **out_dst, uint32_t *out_w, uint32_t *out_h) {
+    if (out_dst) *out_dst = NULL;
+    if (out_w)   *out_w   = 0u;
+    if (out_h)   *out_h   = 0u;
+    if (!src || w == 0u || h == 0u || !out_dst || !out_w || !out_h) return Q4_OCR_ERR_ARG;
+
+    const float rad = fabsf(angle_deg_ccw) * (3.14159265358979323846f / 180.0f);
+    const float cs  = cosf(rad);
+    const float sn  = sinf(rad);
+    uint32_t dw = (uint32_t)ceilf((float)w * cs + (float)h * sn);
+    uint32_t dh = (uint32_t)ceilf((float)w * sn + (float)h * cs);
+    if (dw < w) dw = w;
+    if (dh < h) dh = h;
+
+    uint8_t *dst = (uint8_t *)malloc((size_t)dw * dh);
+    if (!dst) return Q4_OCR_ERR_OOM;
+    rotate_gray_affine(src, w, h, dst, dw, dh, angle_deg_ccw, fill_val);
+    *out_dst = dst;
+    *out_w   = dw;
+    *out_h   = dh;
+    return Q4_OCR_OK;
+}
+
+void q4_ocr_compute_analysis_dims(uint32_t w, uint32_t h, uint32_t max_side,
+                                  uint32_t *out_w, uint32_t *out_h) {
+    const uint32_t long_s = (w > h) ? w : h;
+    uint32_t aw = w, ah = h;
+    if (max_side > 0u && long_s > max_side) {
+        const float sc = (float)max_side / (float)long_s;
+        aw = (uint32_t)lrintf((float)w * sc);
+        ah = (uint32_t)lrintf((float)h * sc);
+        if (aw < 1u) aw = 1u;
+        if (ah < 1u) ah = 1u;
+        if (aw > max_side) aw = max_side;
+        if (ah > max_side) ah = max_side;
+    }
+    if (out_w) *out_w = aw;
+    if (out_h) *out_h = ah;
+}
+
+void q4_ocr_scale_boxes(q4_ocr_box_t *boxes, uint32_t n_boxes,
+                        float sx, float sy, float max_w, float max_h) {
+    if (!boxes || n_boxes == 0u) return;
+    for (uint32_t i = 0u; i < n_boxes; i++) {
+        float x0 = boxes[i].x0 * sx;
+        float y0 = boxes[i].y0 * sy;
+        float x1 = boxes[i].x1 * sx;
+        float y1 = boxes[i].y1 * sy;
+        if (x0 < 0.0f) x0 = 0.0f;
+        if (y0 < 0.0f) y0 = 0.0f;
+        if (x1 > max_w) x1 = max_w;
+        if (y1 > max_h) y1 = max_h;
+        boxes[i].x0 = x0;
+        boxes[i].y0 = y0;
+        boxes[i].x1 = x1;
+        boxes[i].y1 = y1;
     }
 }
 
@@ -965,6 +1129,156 @@ int q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
         }
     }
     return Q4_OCR_OK;
+}
+
+int q4_ocr_page_norm_init(const uint8_t *gray, uint32_t w, uint32_t h,
+                          bool gentle, q4_ocr_page_norm_t *out_pn) {
+    if (!gray || !out_pn || w == 0u || h == 0u) return Q4_OCR_ERR_ARG;
+    memset(out_pn, 0, sizeof(*out_pn));
+    out_pn->page_w = w;
+    out_pn->page_h = h;
+
+    uint32_t sw = w, sh = h;
+    q4_ocr_compute_analysis_dims(w, h, 960u, &sw, &sh);
+    const size_t sn = (size_t)sw * sh;
+    uint8_t *small = (uint8_t *)malloc(sn);
+    if (!small) return Q4_OCR_ERR_OOM;
+    if (sw == w && sh == h) {
+        memcpy(small, gray, sn);
+    } else {
+        q4_ocr_resize_u8_area(gray, w, h, small, sw, sh);
+    }
+
+    const uint32_t min_dim = (sw < sh) ? sw : sh;
+    if (min_dim < 4u) {
+        free(small);
+        return Q4_OCR_OK;
+    }
+
+    /* 1. Dark-mode detection */
+    float lo = percentile_u8(small, sn, 1.0f);
+    float hi = percentile_u8(small, sn, 99.0f);
+    if (hi - lo >= 25.0f) {
+        const float mid = 0.5f * (lo + hi);
+        size_t bright = 0u;
+        for (size_t i = 0u; i < sn; i++) {
+            if ((float)small[i] > mid) bright++;
+        }
+        if ((double)bright < 0.5 * (double)sn) {
+            out_pn->invert_dark = true;
+            for (size_t i = 0u; i < sn; i++) small[i] = (uint8_t)(255u - small[i]);
+        }
+    }
+
+    /* 2. Low-frequency paper illumination estimate on <=960 px thumbnail */
+    if (min_dim >= 8u) {
+        uint32_t k = (min_dim / 3u) | 1u;
+        if (k < 3u) k = 3u;
+        const int rad = (int)((k > 41u ? 41u : k) / 2u);
+        uint8_t *tmp1 = (uint8_t *)malloc(sn);
+        uint8_t *tmp2 = (uint8_t *)malloc(sn);
+        if (!tmp1 || !tmp2) {
+            free(tmp1); free(tmp2); free(small);
+            return Q4_OCR_ERR_OOM;
+        }
+        morph_1d_h(small, tmp1, sw, sh, rad, true);
+        morph_1d_v(tmp1, tmp2, sw, sh, rad, true);
+        morph_1d_h(tmp2, tmp1, sw, sh, rad, false);
+        morph_1d_v(tmp1, tmp2, sw, sh, rad, false);
+        box_blur_u8(tmp2, tmp1, tmp2, sw, sh, rad);
+        free(tmp2);
+
+        const float p_lo = percentile_u8(tmp1, sn, 5.0f);
+        const float p_hi = percentile_u8(tmp1, sn, 95.0f);
+        if (!gentle || (p_hi - p_lo > 40.0f)) {
+            out_pn->flatten_bg = true;
+            out_pn->bg_map     = tmp1;
+            out_pn->bg_w       = sw;
+            out_pn->bg_h       = sh;
+            for (size_t i = 0u; i < sn; i++) {
+                const float denom = (tmp1[i] > 1u) ? (float)tmp1[i] : 1.0f;
+                float flat = ((float)small[i] / denom) * 255.0f;
+                if (flat < 0.0f) flat = 0.0f;
+                if (flat > 255.0f) flat = 255.0f;
+                small[i] = (uint8_t)flat;
+            }
+        } else {
+            free(tmp1);
+        }
+    }
+
+    /* 3. Faint-page contrast stretch */
+    lo = percentile_u8(small, sn, 1.0f);
+    hi = percentile_u8(small, sn, 99.0f);
+    if ((!gentle || (hi - lo < 100.0f)) && (hi - lo >= 25.0f)) {
+        out_pn->stretch       = true;
+        out_pn->stretch_lo    = lo;
+        out_pn->stretch_scale = 255.0f / (hi - lo);
+    }
+
+    free(small);
+    return Q4_OCR_OK;
+}
+
+void q4_ocr_page_norm_apply_crop(const q4_ocr_page_norm_t *pn,
+                                 const uint8_t *page_gray,
+                                 uint32_t x0, uint32_t y0,
+                                 uint32_t cw, uint32_t ch,
+                                 uint8_t *out_crop) {
+    if (!pn || !page_gray || !out_crop || cw == 0u || ch == 0u) return;
+    const uint32_t pw = pn->page_w;
+    if (!pn->invert_dark && !pn->flatten_bg && !pn->stretch) {
+        for (uint32_t y = 0u; y < ch; y++) {
+            memcpy(out_crop + (size_t)y * cw,
+                   page_gray + (size_t)(y0 + y) * pw + x0, cw);
+        }
+        return;
+    }
+
+    const float sx = pn->bg_map ? ((float)pn->bg_w / (float)pn->page_w) : 0.0f;
+    const float sy = pn->bg_map ? ((float)pn->bg_h / (float)pn->page_h) : 0.0f;
+    for (uint32_t y = 0u; y < ch; y++) {
+        const uint8_t *sr = page_gray + (size_t)(y0 + y) * pw + x0;
+        uint8_t       *dr = out_crop + (size_t)y * cw;
+        float bgy = pn->bg_map ? (((float)(y0 + y) + 0.5f) * sy - 0.5f) : 0.0f;
+        if (bgy < 0.0f) bgy = 0.0f;
+        uint32_t by0 = pn->bg_map ? (uint32_t)bgy : 0u;
+        if (pn->bg_map && by0 >= pn->bg_h) by0 = pn->bg_h - 1u;
+        uint32_t by1 = (pn->bg_map && by0 + 1u < pn->bg_h) ? (by0 + 1u) : by0;
+        const float fy = bgy - (float)by0;
+
+        for (uint32_t x = 0u; x < cw; x++) {
+            float v = pn->invert_dark ? (float)(255u - sr[x]) : (float)sr[x];
+            if (pn->flatten_bg && pn->bg_map) {
+                float bgx = ((float)(x0 + x) + 0.5f) * sx - 0.5f;
+                if (bgx < 0.0f) bgx = 0.0f;
+                uint32_t bx0 = (uint32_t)bgx;
+                if (bx0 >= pn->bg_w) bx0 = pn->bg_w - 1u;
+                uint32_t bx1 = (bx0 + 1u < pn->bg_w) ? (bx0 + 1u) : bx0;
+                const float fx = bgx - (float)bx0;
+                const uint8_t *br0 = pn->bg_map + (size_t)by0 * pn->bg_w;
+                const uint8_t *br1 = pn->bg_map + (size_t)by1 * pn->bg_w;
+                const float r0 = (1.0f - fx) * (float)br0[bx0] + fx * (float)br0[bx1];
+                const float r1 = (1.0f - fx) * (float)br1[bx0] + fx * (float)br1[bx1];
+                const float denom = fmaxf(1.0f, (1.0f - fy) * r0 + fy * r1);
+                v = (v / denom) * 255.0f;
+                if (v < 0.0f) v = 0.0f;
+                if (v > 255.0f) v = 255.0f;
+            }
+            if (pn->stretch) {
+                v = (v - pn->stretch_lo) * pn->stretch_scale;
+                if (v < 0.0f) v = 0.0f;
+                if (v > 255.0f) v = 255.0f;
+            }
+            dr[x] = (uint8_t)v;
+        }
+    }
+}
+
+void q4_ocr_page_norm_free(q4_ocr_page_norm_t *pn) {
+    if (!pn) return;
+    free(pn->bg_map);
+    memset(pn, 0, sizeof(*pn));
 }
 
 int q4_ocr_scale_to_height(const uint8_t *gray, uint32_t w, uint32_t h,
@@ -1539,4 +1853,755 @@ void q4_ocr_free_gray_crops(q4_ocr_gray_crop_t *crops, uint32_t n_crops) {
     if (!crops) return;
     for (uint32_t i = 0u; i < n_crops; i++) free(crops[i].gray);
     free(crops);
+}
+
+/* =========================================================================
+ * 4. waraqa#37 Zero-Binarization Scan Border Cleaner, Nuqat-Preserving
+ *    Despeckle, Bulaq Double-Rule Border Frame Splitter & waraqa#31 Split
+ * ========================================================================= */
+
+static uint8_t interior_paper_p90(const uint8_t *gray, uint32_t w, uint32_t h) {
+    uint64_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    const uint32_t x0 = w / 8u, x1 = w - w / 8u;
+    const uint32_t y0 = h / 8u, y1 = h - h / 8u;
+    uint64_t total = 0ULL;
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *row = gray + (size_t)y * w;
+        for (uint32_t x = x0; x < x1; x++) {
+            hist[row[x]]++;
+            total++;
+        }
+    }
+    if (total == 0ULL) return 255u;
+    const uint64_t target = (total * 90ULL) / 100ULL;
+    uint64_t acc = 0ULL;
+    for (int v = 0; v < 256; v++) {
+        acc += hist[v];
+        if (acc >= target) return (uint8_t)v;
+    }
+    return 255u;
+}
+
+int q4_ocr_clean_scan_borders(const uint8_t *gray, uint32_t w, uint32_t h,
+                              uint8_t *out_gray) {
+    if (!gray || !out_gray || w == 0u || h == 0u) return Q4_OCR_ERR_ARG;
+    const size_t n = (size_t)w * h;
+    if (out_gray != gray) memcpy(out_gray, gray, n);
+    if (w < 32u || h < 32u) return Q4_OCR_OK;
+
+    const uint8_t paper = interior_paper_p90(out_gray, w, h);
+    if (paper < 130u) return Q4_OCR_OK; /* dark-mode page: do not treat borders as scan shadows */
+    const uint8_t dark_thr = (uint8_t)(((int)paper - 45 < 165) ? ((int)paper - 45) : 165);
+    if (dark_thr < 20u) return Q4_OCR_OK;
+
+    uint32_t max_bx = (w * 18u) / 100u;
+    uint32_t max_by = (h * 18u) / 100u;
+    if (max_bx > 120u) max_bx = 120u;
+    if (max_by > 120u) max_by = 120u;
+    if (max_bx < 4u) max_bx = 4u;
+    if (max_by < 4u) max_by = 4u;
+
+    /* Stage 1: Edge-connected dark border & gutter-shadow flood-fill strictly within
+     * outer 18% margin band. Runs BEFORE strip erasure so curved/wedge gutter shadows
+     * attached to a dark photocopy border stay connected to the page perimeter! */
+    uint32_t perim_dark = 0u;
+    for (uint32_t x = 0u; x < w; x++) {
+        if (out_gray[x] <= dark_thr) perim_dark++;
+        if (out_gray[(size_t)(h - 1u) * w + x] <= dark_thr) perim_dark++;
+    }
+    for (uint32_t y = 1u; y + 1u < h; y++) {
+        if (out_gray[(size_t)y * w] <= dark_thr) perim_dark++;
+        if (out_gray[(size_t)y * w + (w - 1u)] <= dark_thr) perim_dark++;
+    }
+    if (perim_dark >= 8u) {
+        uint8_t  *vis = (uint8_t *)calloc(n, 1u);
+        uint32_t *q   = (uint32_t *)malloc(n * sizeof(uint32_t));
+        if (!vis || !q) {
+            free(vis); free(q);
+            return Q4_OCR_ERR_OOM;
+        }
+
+        const uint32_t min_dim  = (w < h) ? w : h;
+        const size_t   min_area = (min_dim / 3u > 32u) ? (size_t)(min_dim / 3u) : 32u;
+        const uint32_t min_edge = (min_dim / 8u > 12u) ? (min_dim / 8u) : 12u;
+        static const int dx[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
+        static const int dy[8] = { -1,-1,-1,  0, 0,  1, 1, 1 };
+
+        for (uint32_t side = 0u; side < 4u; side++) {
+            const uint32_t lim = (side < 2u) ? w : h;
+            for (uint32_t k = 0u; k < lim; k++) {
+                uint32_t sx = 0u, sy = 0u;
+                if (side == 0u)      { sx = k; sy = 0u; }
+                else if (side == 1u) { sx = k; sy = h - 1u; }
+                else if (side == 2u) { sx = 0u; sy = k; }
+                else                 { sx = w - 1u; sy = k; }
+                const size_t si = (size_t)sy * w + sx;
+                if (vis[si] || out_gray[si] > dark_thr) continue;
+
+                size_t head = 0u, tail = 0u;
+                uint32_t edge_cnt = 0u;
+                q[tail++] = (uint32_t)si;
+                vis[si]   = 1u;
+                while (head < tail) {
+                    const uint32_t cur = q[head++];
+                    const uint32_t cy  = cur / w, cx = cur % w;
+                    if (cx == 0u || cy == 0u || cx + 1u == w || cy + 1u == h) edge_cnt++;
+                    for (int d = 0; d < 8; d++) {
+                        const int nx = (int)cx + dx[d];
+                        const int ny = (int)cy + dy[d];
+                        if (nx < 0 || ny < 0 || nx >= (int)w || ny >= (int)h) continue;
+                        const bool in_band = ((uint32_t)nx < max_bx || (uint32_t)nx >= w - max_bx ||
+                                              (uint32_t)ny < max_by || (uint32_t)ny >= h - max_by);
+                        if (!in_band) continue;
+                        const size_t ni = (size_t)ny * w + (size_t)nx;
+                        if (!vis[ni] && out_gray[ni] <= dark_thr) {
+                            vis[ni]   = 1u;
+                            q[tail++] = (uint32_t)ni;
+                        }
+                    }
+                }
+                if (tail >= min_area || edge_cnt >= min_edge) {
+                    for (size_t t = 0u; t < tail; t++) out_gray[q[t]] = paper;
+                }
+            }
+        }
+        free(vis);
+        free(q);
+    }
+
+    /* Stage 2: Inward edge-strip scan on all 4 sides for any remaining dotted/noisy dark margins */
+    uint32_t strip_top = 0u, strip_bot = 0u, strip_left = 0u, strip_right = 0u;
+    for (uint32_t y = 0u; y < max_by; y++) {
+        const uint8_t *r = out_gray + (size_t)y * w;
+        uint32_t dk = 0u;
+        uint64_t sum = 0ULL;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (r[x] <= dark_thr) dk++;
+            sum += r[x];
+        }
+        if (dk * 100u >= w * 55u || (dk * 100u >= w * 35u && sum < (uint64_t)w * (uint64_t)(paper - 50u))) {
+            strip_top = y + 1u;
+        } else {
+            break;
+        }
+    }
+    for (uint32_t d = 0u; d < max_by; d++) {
+        const uint32_t y = h - 1u - d;
+        const uint8_t *r = out_gray + (size_t)y * w;
+        uint32_t dk = 0u;
+        uint64_t sum = 0ULL;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (r[x] <= dark_thr) dk++;
+            sum += r[x];
+        }
+        if (dk * 100u >= w * 55u || (dk * 100u >= w * 35u && sum < (uint64_t)w * (uint64_t)(paper - 50u))) {
+            strip_bot = d + 1u;
+        } else {
+            break;
+        }
+    }
+    for (uint32_t x = 0u; x < max_bx; x++) {
+        uint32_t dk = 0u;
+        uint64_t sum = 0ULL;
+        for (uint32_t y = 0u; y < h; y++) {
+            const uint8_t v = out_gray[(size_t)y * w + x];
+            if (v <= dark_thr) dk++;
+            sum += v;
+        }
+        if (dk * 100u >= h * 55u || (dk * 100u >= h * 35u && sum < (uint64_t)h * (uint64_t)(paper - 50u))) {
+            strip_left = x + 1u;
+        } else {
+            break;
+        }
+    }
+    for (uint32_t d = 0u; d < max_bx; d++) {
+        const uint32_t x = w - 1u - d;
+        uint32_t dk = 0u;
+        uint64_t sum = 0ULL;
+        for (uint32_t y = 0u; y < h; y++) {
+            const uint8_t v = out_gray[(size_t)y * w + x];
+            if (v <= dark_thr) dk++;
+            sum += v;
+        }
+        if (dk * 100u >= h * 55u || (dk * 100u >= h * 35u && sum < (uint64_t)h * (uint64_t)(paper - 50u))) {
+            strip_right = d + 1u;
+        } else {
+            break;
+        }
+    }
+
+    if (strip_top > 0u) {
+        for (uint32_t y = 0u; y < strip_top; y++) memset(out_gray + (size_t)y * w, paper, w);
+        if (strip_top < h) {
+            uint8_t *r = out_gray + (size_t)strip_top * w;
+            for (uint32_t x = 0u; x < w; x++) if (r[x] <= dark_thr + 20u) r[x] = paper;
+        }
+    }
+    if (strip_bot > 0u) {
+        for (uint32_t d = 0u; d < strip_bot; d++) memset(out_gray + (size_t)(h - 1u - d) * w, paper, w);
+        if (strip_bot < h) {
+            uint8_t *r = out_gray + (size_t)(h - 1u - strip_bot) * w;
+            for (uint32_t x = 0u; x < w; x++) if (r[x] <= dark_thr + 20u) r[x] = paper;
+        }
+    }
+    if (strip_left > 0u) {
+        for (uint32_t y = 0u; y < h; y++) {
+            uint8_t *r = out_gray + (size_t)y * w;
+            memset(r, paper, strip_left);
+            if (strip_left < w && r[strip_left] <= dark_thr + 20u) r[strip_left] = paper;
+        }
+    }
+    if (strip_right > 0u) {
+        for (uint32_t y = 0u; y < h; y++) {
+            uint8_t *r = out_gray + (size_t)y * w;
+            memset(r + (w - strip_right), paper, strip_right);
+            if (strip_right < w && r[w - 1u - strip_right] <= dark_thr + 20u) {
+                r[w - 1u - strip_right] = paper;
+            }
+        }
+    }
+    return Q4_OCR_OK;
+}
+
+typedef struct speck_cand {
+    uint32_t comp_id;
+    uint32_t x0, y0, x1, y1;
+    uint32_t area;
+    uint32_t pix[4];
+} speck_cand_t;
+
+int q4_ocr_despeckle_preserve_nuqat(const uint8_t *gray, uint32_t w, uint32_t h,
+                                    uint8_t *out_gray) {
+    if (!gray || !out_gray || w == 0u || h == 0u) return Q4_OCR_ERR_ARG;
+    const size_t n = (size_t)w * h;
+    if (out_gray != gray) memcpy(out_gray, gray, n);
+    if (w < 16u || h < 16u) return Q4_OCR_OK;
+
+    const uint8_t paper = interior_paper_p90(out_gray, w, h);
+    if (paper < 120u) return Q4_OCR_OK;
+    const uint8_t otsu = otsu_threshold_u8(out_gray, n);
+    const uint8_t p_thr = (paper > 40u) ? (uint8_t)(paper - 40u) : 0u;
+    const uint8_t thr   = (otsu < p_thr) ? otsu : p_thr;
+    if (thr < 10u || (int)paper - (int)thr < 25) return Q4_OCR_OK;
+
+    uint32_t *cid      = (uint32_t *)calloc(n, sizeof(uint32_t));
+    uint8_t  *body_map = (uint8_t *)calloc(n, 1u);
+    uint32_t *q        = (uint32_t *)malloc(n * sizeof(uint32_t));
+    if (!cid || !body_map || !q) {
+        free(cid); free(body_map); free(q);
+        return Q4_OCR_ERR_OOM;
+    }
+
+    uint32_t speck_cap = 64u, n_specks = 0u;
+    speck_cand_t *specks = (speck_cand_t *)malloc((size_t)speck_cap * sizeof(speck_cand_t));
+    uint32_t body_h_cap = 64u, n_body_h = 0u;
+    uint32_t *body_hs = (uint32_t *)malloc((size_t)body_h_cap * sizeof(uint32_t));
+    if (!specks || !body_hs) {
+        free(specks); free(body_hs); free(cid); free(body_map); free(q);
+        return Q4_OCR_ERR_OOM;
+    }
+
+    static const int dx[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
+    static const int dy[8] = { -1,-1,-1,  0, 0,  1, 1, 1 };
+    uint32_t cur_id = 0u;
+
+    for (size_t i = 0u; i < n; i++) {
+        if (cid[i] != 0u || out_gray[i] > thr) continue;
+        cur_id++;
+        size_t head = 0u, tail = 0u;
+        q[tail++] = (uint32_t)i;
+        cid[i]    = cur_id;
+        uint32_t x0 = (uint32_t)(i % w), x1 = x0;
+        uint32_t y0 = (uint32_t)(i / w), y1 = y0;
+
+        while (head < tail) {
+            const uint32_t cur = q[head++];
+            const uint32_t cy  = cur / w, cx = cur % w;
+            if (cx < x0) x0 = cx;
+            if (cx > x1) x1 = cx;
+            if (cy < y0) y0 = cy;
+            if (cy > y1) y1 = cy;
+            for (int d = 0; d < 8; d++) {
+                const int nx = (int)cx + dx[d];
+                const int ny = (int)cy + dy[d];
+                if (nx < 0 || ny < 0 || nx >= (int)w || ny >= (int)h) continue;
+                const size_t ni = (size_t)ny * w + (size_t)nx;
+                if (cid[ni] == 0u && out_gray[ni] <= thr) {
+                    cid[ni]   = cur_id;
+                    q[tail++] = (uint32_t)ni;
+                }
+            }
+        }
+
+        const uint32_t bw = x1 - x0 + 1u;
+        const uint32_t bh = y1 - y0 + 1u;
+        if (tail >= 12u || bw >= 5u || bh >= 5u) {
+            for (size_t k = 0u; k < tail; k++) body_map[q[k]] = 1u;
+            if (bh >= 6u && bh <= 120u) {
+                if (n_body_h == body_h_cap) {
+                    body_h_cap *= 2u;
+                    uint32_t *nbh = (uint32_t *)realloc(body_hs, (size_t)body_h_cap * sizeof(uint32_t));
+                    if (nbh) body_hs = nbh;
+                }
+                if (n_body_h < body_h_cap) body_hs[n_body_h++] = bh;
+            }
+        } else if (tail <= 3u && bw <= 2u && bh <= 2u) {
+            if (n_specks == speck_cap) {
+                speck_cap *= 2u;
+                speck_cand_t *nsp = (speck_cand_t *)realloc(specks, (size_t)speck_cap * sizeof(speck_cand_t));
+                if (!nsp) {
+                    free(specks); free(body_hs); free(cid); free(body_map); free(q);
+                    return Q4_OCR_ERR_OOM;
+                }
+                specks = nsp;
+            }
+            speck_cand_t *sc = &specks[n_specks++];
+            sc->comp_id = cur_id;
+            sc->x0 = x0; sc->y0 = y0; sc->x1 = x1; sc->y1 = y1;
+            sc->area = (uint32_t)tail;
+            for (uint32_t k = 0u; k < sc->area; k++) sc->pix[k] = q[k];
+        }
+    }
+
+    uint32_t med_h = 24u;
+    if (n_body_h > 0u) {
+        for (uint32_t i = 1u; i < n_body_h; i++) {
+            uint32_t key = body_hs[i];
+            uint32_t j = i;
+            while (j > 0u && body_hs[j - 1u] > key) { body_hs[j] = body_hs[j - 1u]; j--; }
+            body_hs[j] = key;
+        }
+        med_h = body_hs[n_body_h / 2u];
+        if (med_h < 12u) med_h = 12u;
+        if (med_h > 80u) med_h = 80u;
+    }
+
+    const uint32_t body_rx = (med_h / 2u > 10u) ? (med_h / 2u) : 10u;
+    const uint32_t body_ry = ((med_h * 85u) / 100u > 16u) ? ((med_h * 85u) / 100u) : 16u;
+    const uint32_t dot_r   = ((med_h * 40u) / 100u > 10u) ? ((med_h * 40u) / 100u) : 10u;
+
+    for (uint32_t s = 0u; s < n_specks; s++) {
+        const speck_cand_t *sc = &specks[s];
+        bool preserve = false;
+
+        /* 1. Strict Nuqat / Tashkeel proximity guard near any Arabic letter body */
+        const uint32_t bx0 = (sc->x0 > body_rx) ? (sc->x0 - body_rx) : 0u;
+        const uint32_t bx1 = (sc->x1 + body_rx < w) ? (sc->x1 + body_rx) : (w - 1u);
+        const uint32_t by0 = (sc->y0 > body_ry) ? (sc->y0 - body_ry) : 0u;
+        const uint32_t by1 = (sc->y1 + body_ry < h) ? (sc->y1 + body_ry) : (h - 1u);
+        for (uint32_t y = by0; y <= by1 && !preserve; y++) {
+            const uint8_t *bm = body_map + (size_t)y * w;
+            for (uint32_t x = bx0; x <= bx1; x++) {
+                if (bm[x]) { preserve = true; break; }
+            }
+        }
+
+        /* 2. Strict 2-dot / 3-dot Arabic nuqat cluster guard */
+        if (!preserve) {
+            const uint32_t nx0 = (sc->x0 > dot_r) ? (sc->x0 - dot_r) : 0u;
+            const uint32_t nx1 = (sc->x1 + dot_r < w) ? (sc->x1 + dot_r) : (w - 1u);
+            const uint32_t ny0 = (sc->y0 > dot_r) ? (sc->y0 - dot_r) : 0u;
+            const uint32_t ny1 = (sc->y1 + dot_r < h) ? (sc->y1 + dot_r) : (h - 1u);
+            for (uint32_t y = ny0; y <= ny1 && !preserve; y++) {
+                const uint32_t *cr = cid + (size_t)y * w;
+                for (uint32_t x = nx0; x <= nx1; x++) {
+                    if (cr[x] != 0u && cr[x] != sc->comp_id) { preserve = true; break; }
+                }
+            }
+        }
+
+        if (preserve) continue;
+
+        /* Truly isolated 1..3 px dust speck -> fill smoothly from surrounding paper */
+        for (uint32_t k = 0u; k < sc->area; k++) {
+            const uint32_t idx = sc->pix[k];
+            const uint32_t cy  = idx / w, cx = idx % w;
+            uint8_t nbv[8];
+            uint32_t ncnt = 0u;
+            for (int d = 0; d < 8; d++) {
+                const int nx = (int)cx + dx[d];
+                const int ny = (int)cy + dy[d];
+                if (nx < 0 || ny < 0 || nx >= (int)w || ny >= (int)h) continue;
+                const size_t ni = (size_t)ny * w + (size_t)nx;
+                if (cid[ni] == 0u) nbv[ncnt++] = out_gray[ni];
+            }
+            if (ncnt == 0u) {
+                out_gray[idx] = paper;
+            } else {
+                for (uint32_t a = 1u; a < ncnt; a++) {
+                    uint8_t kv = nbv[a];
+                    uint32_t b = a;
+                    while (b > 0u && nbv[b - 1u] > kv) { nbv[b] = nbv[b - 1u]; b--; }
+                    nbv[b] = kv;
+                }
+                out_gray[idx] = nbv[ncnt / 2u];
+            }
+        }
+    }
+
+    free(specks);
+    free(body_hs);
+    free(cid);
+    free(body_map);
+    free(q);
+    return Q4_OCR_OK;
+}
+
+typedef struct rule_band {
+    uint32_t pos0;
+    uint32_t pos1;
+    uint32_t span0;
+    uint32_t span1;
+} rule_band_t;
+
+static uint32_t find_horiz_rules(const uint8_t *gray, uint32_t w, uint32_t y_lo, uint32_t y_hi,
+                                 uint8_t thr, uint32_t min_span, uint32_t max_thick,
+                                 rule_band_t *out, uint32_t max_out) {
+    uint32_t nr = 0u;
+    bool in_band = false;
+    rule_band_t cur = { 0u, 0u, 0u, 0u };
+    for (uint32_t y = y_lo; y < y_hi; y++) {
+        const uint8_t *row = gray + (size_t)y * w;
+        uint32_t best_len = 0u, best_s = 0u, best_e = 0u;
+        uint32_t run_s = 0u, run_e = 0u, gap = 0u;
+        bool active = false;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (row[x] <= thr) {
+                if (!active) { active = true; run_s = x; }
+                run_e = x + 1u;
+                gap = 0u;
+            } else if (active) {
+                gap++;
+                if (gap > 3u) {
+                    if (run_e - run_s > best_len) {
+                        best_len = run_e - run_s; best_s = run_s; best_e = run_e;
+                    }
+                    active = false;
+                }
+            }
+        }
+        if (active && run_e - run_s > best_len) {
+            best_len = run_e - run_s; best_s = run_s; best_e = run_e;
+        }
+        const bool is_rule = (best_len >= min_span);
+        if (is_rule) {
+            if (!in_band) {
+                in_band = true;
+                cur = (rule_band_t){ y, y + 1u, best_s, best_e };
+            } else {
+                cur.pos1 = y + 1u;
+                if (best_s < cur.span0) cur.span0 = best_s;
+                if (best_e > cur.span1) cur.span1 = best_e;
+            }
+        } else if (in_band) {
+            if (cur.pos1 - cur.pos0 <= max_thick && nr < max_out) out[nr++] = cur;
+            in_band = false;
+        }
+    }
+    if (in_band && cur.pos1 - cur.pos0 <= max_thick && nr < max_out) out[nr++] = cur;
+    return nr;
+}
+
+static uint32_t find_vert_rules(const uint8_t *gray, uint32_t w, uint32_t h,
+                                uint32_t x_lo, uint32_t x_hi,
+                                uint8_t thr, uint32_t min_span, uint32_t max_thick,
+                                rule_band_t *out, uint32_t max_out) {
+    uint32_t nr = 0u;
+    bool in_band = false;
+    rule_band_t cur = { 0u, 0u, 0u, 0u };
+    for (uint32_t x = x_lo; x < x_hi; x++) {
+        uint32_t best_len = 0u, best_s = 0u, best_e = 0u;
+        uint32_t run_s = 0u, run_e = 0u, gap = 0u;
+        bool active = false;
+        for (uint32_t y = 0u; y < h; y++) {
+            if (gray[(size_t)y * w + x] <= thr) {
+                if (!active) { active = true; run_s = y; }
+                run_e = y + 1u;
+                gap = 0u;
+            } else if (active) {
+                gap++;
+                if (gap > 3u) {
+                    if (run_e - run_s > best_len) {
+                        best_len = run_e - run_s; best_s = run_s; best_e = run_e;
+                    }
+                    active = false;
+                }
+            }
+        }
+        if (active && run_e - run_s > best_len) {
+            best_len = run_e - run_s; best_s = run_s; best_e = run_e;
+        }
+        const bool is_rule = (best_len >= min_span);
+        if (is_rule) {
+            if (!in_band) {
+                in_band = true;
+                cur = (rule_band_t){ x, x + 1u, best_s, best_e };
+            } else {
+                cur.pos1 = x + 1u;
+                if (best_s < cur.span0) cur.span0 = best_s;
+                if (best_e > cur.span1) cur.span1 = best_e;
+            }
+        } else if (in_band) {
+            if (cur.pos1 - cur.pos0 <= max_thick && nr < max_out) out[nr++] = cur;
+            in_band = false;
+        }
+    }
+    if (in_band && cur.pos1 - cur.pos0 <= max_thick && nr < max_out) out[nr++] = cur;
+    return nr;
+}
+
+int q4_ocr_split_bulaq_frame(const uint8_t *gray, uint32_t w, uint32_t h,
+                             q4_ocr_box_t *out_inner_box,
+                             bool *out_has_frame,
+                             uint8_t *out_cleaned_opt) {
+    if (out_inner_box) *out_inner_box = (q4_ocr_box_t){ 0.0f, 0.0f, (float)w, (float)h };
+    if (out_has_frame) *out_has_frame = false;
+    if (!gray || w == 0u || h == 0u) return Q4_OCR_ERR_ARG;
+    if (out_cleaned_opt && out_cleaned_opt != gray) {
+        memcpy(out_cleaned_opt, gray, (size_t)w * h);
+    }
+    if (w < 80u || h < 80u) return Q4_OCR_OK;
+
+    const uint8_t paper = interior_paper_p90(gray, w, h);
+    if (paper < 120u) return Q4_OCR_OK;
+    const uint8_t rule_thr = (uint8_t)(((int)paper - 35 < 185) ? ((int)paper - 35) : 185);
+    const uint32_t min_dim = (w < h) ? w : h;
+    const uint32_t max_thick = (min_dim / 35u > 10u) ? (min_dim / 35u) : 10u;
+
+    const uint32_t y_band = (h * 28u) / 100u;
+    const uint32_t x_band = (w * 28u) / 100u;
+    rule_band_t top_r[8], bot_r[8], left_r[8], right_r[8];
+    const uint32_t n_top   = find_horiz_rules(gray, w, 0u, y_band, rule_thr, (w * 50u) / 100u, max_thick, top_r, 8u);
+    const uint32_t n_bot   = find_horiz_rules(gray, w, h - y_band, h, rule_thr, (w * 50u) / 100u, max_thick, bot_r, 8u);
+    const uint32_t n_left  = find_vert_rules(gray, w, h, 0u, x_band, rule_thr, (h * 50u) / 100u, max_thick, left_r, 8u);
+    const uint32_t n_right = find_vert_rules(gray, w, h, w - x_band, w, rule_thr, (h * 50u) / 100u, max_thick, right_r, 8u);
+
+    if (n_top == 0u || n_bot == 0u || n_left == 0u || n_right == 0u) return Q4_OCR_OK;
+
+    /* Validate closed rectangular frame geometry (supports single or double Bulaq rules) */
+    const rule_band_t outer_top   = top_r[0];
+    const rule_band_t inner_top   = top_r[n_top - 1u];
+    const rule_band_t inner_bot   = bot_r[0];
+    const rule_band_t outer_bot   = bot_r[n_bot - 1u];
+    const rule_band_t outer_left  = left_r[0];
+    const rule_band_t inner_left  = left_r[n_left - 1u];
+    const rule_band_t inner_right = right_r[0];
+    const rule_band_t outer_right = right_r[n_right - 1u];
+
+    if (inner_right.pos0 <= inner_left.pos1 + 16u || inner_bot.pos0 <= inner_top.pos1 + 16u) {
+        return Q4_OCR_OK;
+    }
+    const uint32_t iw = inner_right.pos0 - inner_left.pos1;
+    const uint32_t ih = inner_bot.pos0 - inner_top.pos1;
+    if (iw * 100u < w * 38u || ih * 100u < h * 38u) return Q4_OCR_OK;
+
+    const int32_t tol_x = (int32_t)((w * 8u) / 100u + 4u);
+    const int32_t tol_y = (int32_t)((h * 8u) / 100u + 4u);
+    if (abs((int32_t)outer_top.span0 - (int32_t)outer_left.pos0) > tol_x ||
+        abs((int32_t)outer_top.span1 - (int32_t)outer_right.pos1) > tol_x ||
+        abs((int32_t)outer_left.span0 - (int32_t)outer_top.pos0) > tol_y ||
+        abs((int32_t)outer_left.span1 - (int32_t)outer_bot.pos1) > tol_y) {
+        return Q4_OCR_OK;
+    }
+
+    const uint32_t in_x0 = (inner_left.pos1 + 2u < inner_right.pos0) ? (inner_left.pos1 + 2u) : inner_left.pos1;
+    const uint32_t in_y0 = (inner_top.pos1  + 2u < inner_bot.pos0)   ? (inner_top.pos1  + 2u) : inner_top.pos1;
+    const uint32_t in_x1 = (inner_right.pos0 > in_x0 + 2u) ? (inner_right.pos0 - 2u) : inner_right.pos0;
+    const uint32_t in_y1 = (inner_bot.pos0   > in_y0 + 2u) ? (inner_bot.pos0   - 2u) : inner_bot.pos0;
+
+    if (out_has_frame) *out_has_frame = true;
+    if (out_inner_box) {
+        *out_inner_box = (q4_ocr_box_t){ (float)in_x0, (float)in_y0, (float)in_x1, (float)in_y1 };
+    }
+
+    if (out_cleaned_opt) {
+        const uint8_t erase_thr = (uint8_t)(((int)rule_thr + 25 < 245) ? ((int)rule_thr + 25) : 245);
+        const rule_band_t *hsets[2] = { top_r, bot_r };
+        const uint32_t hcnts[2]     = { n_top, n_bot };
+        for (int s = 0; s < 2; s++) {
+            for (uint32_t i = 0u; i < hcnts[s]; i++) {
+                const uint32_t y0 = (hsets[s][i].pos0 > 0u) ? (hsets[s][i].pos0 - 1u) : 0u;
+                const uint32_t y1 = (hsets[s][i].pos1 + 1u <= h) ? (hsets[s][i].pos1 + 1u) : h;
+                const uint32_t x0 = hsets[s][i].span0;
+                const uint32_t x1 = (hsets[s][i].span1 <= w) ? hsets[s][i].span1 : w;
+                for (uint32_t y = y0; y < y1; y++) {
+                    uint8_t *r = out_cleaned_opt + (size_t)y * w;
+                    for (uint32_t x = x0; x < x1; x++) {
+                        if (r[x] <= erase_thr) r[x] = paper;
+                    }
+                }
+            }
+        }
+        const rule_band_t *vsets[2] = { left_r, right_r };
+        const uint32_t vcnts[2]     = { n_left, n_right };
+        for (int s = 0; s < 2; s++) {
+            for (uint32_t i = 0u; i < vcnts[s]; i++) {
+                const uint32_t x0 = (vsets[s][i].pos0 > 0u) ? (vsets[s][i].pos0 - 1u) : 0u;
+                const uint32_t x1 = (vsets[s][i].pos1 + 1u <= w) ? (vsets[s][i].pos1 + 1u) : w;
+                const uint32_t y0 = vsets[s][i].span0;
+                const uint32_t y1 = (vsets[s][i].span1 <= h) ? vsets[s][i].span1 : h;
+                for (uint32_t y = y0; y < y1; y++) {
+                    uint8_t *r = out_cleaned_opt + (size_t)y * w;
+                    for (uint32_t x = x0; x < x1; x++) {
+                        if (r[x] <= erase_thr) r[x] = paper;
+                    }
+                }
+            }
+        }
+    }
+    return Q4_OCR_OK;
+}
+
+int q4_ocr_try_split_box_midpoint(const uint8_t *gray, uint32_t w, uint32_t h,
+                                  q4_ocr_box_t box, float ref_line_h,
+                                  q4_ocr_box_t out_pair[2],
+                                  bool *out_did_split) {
+    if (out_did_split) *out_did_split = false;
+    if (!gray || w == 0u || h == 0u || !out_pair || !out_did_split) return Q4_OCR_ERR_ARG;
+
+    int32_t x0 = (int32_t)floorf(box.x0); if (x0 < 0) x0 = 0;
+    int32_t y0 = (int32_t)floorf(box.y0); if (y0 < 0) y0 = 0;
+    int32_t x1 = (int32_t)ceilf(box.x1);  if (x1 > (int32_t)w) x1 = (int32_t)w;
+    int32_t y1 = (int32_t)ceilf(box.y1);  if (y1 > (int32_t)h) y1 = (int32_t)h;
+    if (x1 <= x0 + 4 || y1 <= y0 + 16) return Q4_OCR_OK;
+
+    const uint32_t cw = (uint32_t)(x1 - x0);
+    const uint32_t ch = (uint32_t)(y1 - y0);
+    const float min_half = (ref_line_h > 0.0f && 0.45f * ref_line_h > 8.0f) ? (0.45f * ref_line_h) : 8.0f;
+    if ((float)ch < 2.0f * min_half) return Q4_OCR_OK;
+
+    /* Estimate local paper p90 inside box */
+    uint64_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    for (uint32_t y = 0u; y < ch; y++) {
+        const uint8_t *r = gray + (size_t)(y0 + (int32_t)y) * w + (size_t)x0;
+        for (uint32_t x = 0u; x < cw; x++) hist[r[x]]++;
+    }
+    const uint64_t target = ((uint64_t)cw * (uint64_t)ch * 90ULL) / 100ULL;
+    uint64_t acc = 0ULL;
+    uint8_t paper = 255u;
+    for (int v = 0; v < 256; v++) {
+        acc += hist[v];
+        if (acc >= target) { paper = (uint8_t)v; break; }
+    }
+
+    float *proj = (float *)malloc((size_t)ch * sizeof(float));
+    float *sm   = (float *)malloc((size_t)ch * sizeof(float));
+    if (!proj || !sm) { free(proj); free(sm); return Q4_OCR_ERR_OOM; }
+
+    for (uint32_t y = 0u; y < ch; y++) {
+        const uint8_t *r = gray + (size_t)(y0 + (int32_t)y) * w + (size_t)x0;
+        double s = 0.0;
+        for (uint32_t x = 0u; x < cw; x++) {
+            if (r[x] < paper) s += (double)(paper - r[x]);
+        }
+        proj[y] = (float)(s / (double)cw);
+    }
+    for (uint32_t y = 0u; y < ch; y++) {
+        const float p0 = proj[(y > 0u) ? (y - 1u) : 0u];
+        const float p1 = proj[y];
+        const float p2 = proj[(y + 1u < ch) ? (y + 1u) : (ch - 1u)];
+        sm[y] = 0.25f * p0 + 0.5f * p1 + 0.25f * p2;
+    }
+
+    const uint32_t top_lo = (ch * 8u) / 100u;
+    const uint32_t top_hi = (ch * 42u) / 100u;
+    const uint32_t bot_lo = (ch * 58u) / 100u;
+    const uint32_t bot_hi = (ch * 92u) / 100u;
+    const uint32_t mid_lo = (ch * 34u) / 100u;
+    const uint32_t mid_hi = (ch * 66u) / 100u;
+
+    float peak_top = 0.0f, peak_bot = 0.0f;
+    for (uint32_t y = top_lo; y < top_hi && y < ch; y++) if (sm[y] > peak_top) peak_top = sm[y];
+    for (uint32_t y = bot_lo; y < bot_hi && y < ch; y++) if (sm[y] > peak_bot) peak_bot = sm[y];
+
+    uint32_t best_y = ch / 2u;
+    float best_v = 1e30f;
+    for (uint32_t y = mid_lo; y <= mid_hi && y < ch; y++) {
+        if (sm[y] < best_v) { best_v = sm[y]; best_y = y; }
+    }
+    free(proj);
+    free(sm);
+
+    const float min_peak = (peak_top < peak_bot) ? peak_top : peak_bot;
+    if (min_peak >= 8.0f && best_v <= 0.42f * min_peak) {
+        const float split_y = (float)y0 + (float)best_y + 0.5f;
+        if (split_y - box.y0 >= min_half && box.y1 - split_y >= min_half) {
+            out_pair[0] = (q4_ocr_box_t){ box.x0, box.y0, box.x1, split_y };
+            out_pair[1] = (q4_ocr_box_t){ box.x0, split_y, box.x1, box.y1 };
+            *out_did_split = true;
+        }
+    }
+    return Q4_OCR_OK;
+}
+
+static int cmp_f32_img(const void *a, const void *b) {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa < fb) ? -1 : ((fa > fb) ? 1 : 0);
+}
+
+int q4_ocr_split_dense_lines(const uint8_t *gray, uint32_t w, uint32_t h,
+                             const q4_ocr_box_t *in_boxes, uint32_t n_in,
+                             q4_ocr_box_t **out_boxes, uint32_t *out_n_out) {
+    if (out_boxes) *out_boxes = NULL;
+    if (out_n_out) *out_n_out = 0u;
+    if (!gray || w == 0u || h == 0u || !out_boxes || !out_n_out) return Q4_OCR_ERR_ARG;
+    if (n_in == 0u || !in_boxes) return Q4_OCR_OK;
+
+    float *hs = (float *)malloc((size_t)n_in * sizeof(float));
+    if (!hs) return Q4_OCR_ERR_OOM;
+    for (uint32_t i = 0u; i < n_in; i++) {
+        const float bh = in_boxes[i].y1 - in_boxes[i].y0;
+        hs[i] = (bh > 1.0f) ? bh : 1.0f;
+    }
+    qsort(hs, n_in, sizeof(float), cmp_f32_img);
+    const float med_h = (n_in & 1u) ? hs[n_in / 2u] : (0.5f * (hs[n_in / 2u - 1u] + hs[n_in / 2u]));
+    free(hs);
+
+    uint32_t cap = n_in * 2u + 8u;
+    q4_ocr_box_t *res = (q4_ocr_box_t *)malloc((size_t)cap * sizeof(q4_ocr_box_t));
+    if (!res) return Q4_OCR_ERR_OOM;
+    uint32_t n_out = 0u;
+
+    for (uint32_t i = 0u; i < n_in; i++) {
+        q4_ocr_box_t stack[4];
+        int depth[4];
+        uint32_t sp = 0u;
+        stack[sp] = in_boxes[i];
+        depth[sp] = 0;
+        sp++;
+
+        while (sp > 0u) {
+            sp--;
+            const q4_ocr_box_t cur = stack[sp];
+            const int d = depth[sp];
+            const float bh = cur.y1 - cur.y0;
+            const float bw = cur.x1 - cur.x0;
+            bool did_split = false;
+            q4_ocr_box_t pair[2];
+
+            if (d < 2 && n_in >= 2u && bh >= 1.78f * med_h && bh >= 24.0f && bw >= 1.5f * med_h) {
+                int rc = q4_ocr_try_split_box_midpoint(gray, w, h, cur, med_h, pair, &did_split);
+                if (rc != Q4_OCR_OK) { free(res); return rc; }
+            }
+            if (did_split && sp + 2u <= 4u) {
+                /* Push bottom first so top pops first */
+                stack[sp] = pair[1]; depth[sp] = d + 1; sp++;
+                stack[sp] = pair[0]; depth[sp] = d + 1; sp++;
+            } else {
+                if (n_out == cap) {
+                    cap *= 2u;
+                    q4_ocr_box_t *nr = (q4_ocr_box_t *)realloc(res, (size_t)cap * sizeof(q4_ocr_box_t));
+                    if (!nr) { free(res); return Q4_OCR_ERR_OOM; }
+                    res = nr;
+                }
+                res[n_out++] = cur;
+            }
+        }
+    }
+
+    *out_boxes = res;
+    *out_n_out = n_out;
+    return Q4_OCR_OK;
 }

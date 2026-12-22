@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Verify & OIDC Provenance Attestation
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Published GitHub release tag to verify and attest (blank = latest published release)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: release-attest-${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  verify-and-attest:
+    name: Verify SHA256SUMS.txt & Generate Sigstore OIDC Attestations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve target release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${INPUT_TAG:-}}"
+          if [[ -z "${TAG}" ]]; then
+            TAG="$(gh release view --json tagName --jq '.tagName')"
+          fi
+          if [[ -z "${TAG}" ]]; then
+            echo "ERROR: Could not resolve a published release tag." >&2
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Download published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          gh release download "${RELEASE_TAG}" --dir release-assets
+          ls -la release-assets
+
+      - name: Strictly verify SHA256SUMS.txt against all release assets
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ ! -s "release-assets/SHA256SUMS.txt" ]]; then
+            echo "ERROR: Published release '${RELEASE_TAG}' is missing a non-empty SHA256SUMS.txt asset." >&2
+            exit 1
+          fi
+
+          python3 -B - <<'PYEOF'
+          import hashlib
+          import os
+          import pathlib
+          import re
+          import sys
+
+          assets_dir = pathlib.Path("release-assets").resolve()
+          sums_path = assets_dir / "SHA256SUMS.txt"
+          raw_lines = sums_path.read_text(encoding="utf-8").splitlines()
+
+          line_re = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+          expected: dict[str, str] = {}
+          for lineno, raw in enumerate(raw_lines, 1):
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              m = line_re.match(line)
+              if not m:
+                  print(f"ERROR: Malformed SHA256SUMS.txt line {lineno}: {raw}", file=sys.stderr)
+                  sys.exit(1)
+              digest = m.group(1).lower()
+              fname = m.group(2)
+              if "/" in fname or "\\" in fname or fname in {".", ".."}:
+                  print(f"ERROR: Unsafe filename in SHA256SUMS.txt line {lineno}: {fname}", file=sys.stderr)
+                  sys.exit(1)
+              if fname in expected:
+                  print(f"ERROR: Duplicate entry in SHA256SUMS.txt: {fname}", file=sys.stderr)
+                  sys.exit(1)
+              expected[fname] = digest
+
+          if not expected:
+              print("ERROR: SHA256SUMS.txt contains zero verifiable artifact entries.", file=sys.stderr)
+              sys.exit(1)
+
+          actual_files = sorted(
+              p.name for p in assets_dir.iterdir()
+              if p.is_file() and p.name != "SHA256SUMS.txt"
+          )
+
+          missing = sorted(set(expected) - set(actual_files))
+          unlisted = sorted(set(actual_files) - set(expected))
+          if missing:
+              print(f"ERROR: Release assets listed in SHA256SUMS.txt but missing from release: {missing}", file=sys.stderr)
+              sys.exit(1)
+          if unlisted:
+              print(f"ERROR: Release assets missing from SHA256SUMS.txt: {unlisted}", file=sys.stderr)
+              sys.exit(1)
+
+          rows: list[tuple[str, int, str]] = []
+          for fname in actual_files:
+              fp = assets_dir / fname
+              h = hashlib.sha256()
+              with fp.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              got = h.hexdigest()
+              want = expected[fname]
+              if got != want:
+                  print(f"ERROR: SHA-256 mismatch for {fname}: expected {want}, got {got}", file=sys.stderr)
+                  sys.exit(1)
+              size = fp.stat().st_size
+              rows.append((fname, size, got))
+              print(f"OK  {got}  {fname} ({size:,} B)")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              tag = os.environ.get("RELEASE_TAG", "")
+              owner = os.environ.get("REPO_OWNER", "")
+              lines = [
+                  f"## Release `{tag}` — `SHA256SUMS.txt` Verification & OIDC Attestation",
+                  "",
+                  f"Verified **{len(rows)}** release assets against `SHA256SUMS.txt` (`0` mismatches, `0` unlisted assets).",
+                  "",
+                  "| Asset | Bytes | Verified SHA-256 |",
+                  "| :--- | ---: | :--- |",
+              ]
+              for fname, size, digest in rows:
+                  lines.append(f"| `{fname}` | `{size:,}` | `{digest}` |")
+              lines += [
+                  "",
+                  "### Local Verification Command",
+                  "```bash",
+                  f"gh attestation verify <asset-filename> --owner {owner}",
+                  "```",
+                  "",
+              ]
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines))
+          PYEOF
+
+      - name: Generate keyless Sigstore OIDC build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*

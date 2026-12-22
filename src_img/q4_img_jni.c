@@ -187,19 +187,20 @@ Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageOpen(
     return 0;
 }
 
-JNIEXPORT jint JNICALL
-Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerate(
-    JNIEnv *env,
-    jclass  clazz,
-    jstring jPrompt,
-    jstring jRefImagePath,
-    jint    width,
-    jint    height,
-    jint    steps,
-    jlong   seed,
-    jstring jOutPngPath,
-    jobject jCallback) {
-    (void)clazz;
+static jint jni_image_generate_impl(JNIEnv  *env,
+                                    jstring  jPrompt,
+                                    jstring  jRefImagePath,
+                                    jint     width,
+                                    jint     height,
+                                    jint     steps,
+                                    jlong    seed,
+                                    jint     layerCount,
+                                    jboolean outputRgba,
+                                    jstring  jOutPngPath,
+                                    jobject  jCallback) {
+    if (layerCount < 0 || (uint32_t)layerCount > Q4_IMG_MING_MAX_LAYERS) {
+        return (jint)Q4_IMG_ERR_ARG;
+    }
 
     pthread_mutex_lock(&g_img_mu);
     if (!g_img_eng || g_img_opening || g_img_generating || g_img_closing) {
@@ -241,6 +242,8 @@ Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerate(
     req.height         = (height > 0) ? (uint32_t)height : 1024u;
     req.steps          = (steps  > 0) ? (uint32_t)steps  : 0u;
     req.seed           = (int64_t)seed;
+    req.layer_count    = (layerCount > 0) ? (uint32_t)layerCount : 1u;
+    req.output_rgba    = (outputRgba == JNI_TRUE) || (req.layer_count > 1u);
     req.out_png_path   = out_path;
     req.progress_cb    = has_cb ? jni_progress_trampoline : NULL;
     req.progress_user  = has_cb ? &jctx : NULL;
@@ -257,10 +260,50 @@ Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerate(
     pthread_cond_broadcast(&g_img_cv);
     pthread_mutex_unlock(&g_img_mu);
 
-    IMG_LOGI("nativeImageGenerate rc=%d steps=%u total=%.1f ms (te=%.1f dit=%.1f vae=%.1f)",
-             rc, stats.steps_completed, stats.total_ms,
-             stats.stage1_te_ms, stats.stage2_dit_ms, stats.stage3_vae_ms);
+    IMG_LOGI("nativeImageGenerate rc=%d steps=%u layers=%u vis=%d total=%.1f ms (te=%.1f dit=%.1f vae=%.1f)",
+             rc, stats.steps_completed,
+             (stats.layers_generated > 0u) ? stats.layers_generated : 1u,
+             stats.te_used_vision ? 1 : 0,
+             stats.total_ms, stats.stage1_te_ms, stats.stage2_dit_ms, stats.stage3_vae_ms);
     return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerate(
+    JNIEnv *env,
+    jclass  clazz,
+    jstring jPrompt,
+    jstring jRefImagePath,
+    jint    width,
+    jint    height,
+    jint    steps,
+    jlong   seed,
+    jstring jOutPngPath,
+    jobject jCallback) {
+    (void)clazz;
+    return jni_image_generate_impl(env, jPrompt, jRefImagePath, width, height, steps, seed,
+                                   1, JNI_FALSE, jOutPngPath, jCallback);
+}
+
+/* Additive v3.1 optional JNI entry for Ming-Image-0.2-Design-Layer (g_cnt=1..8 RGBA layers).
+ * All 4 frozen Play JNI exports above/below stay 100% signature-untouched. */
+JNIEXPORT jint JNICALL
+Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerateLayered(
+    JNIEnv  *env,
+    jclass   clazz,
+    jstring  jPrompt,
+    jstring  jRefImagePath,
+    jint     width,
+    jint     height,
+    jint     steps,
+    jlong    seed,
+    jint     layerCount,
+    jboolean outputRgba,
+    jstring  jOutPngPath,
+    jobject  jCallback) {
+    (void)clazz;
+    return jni_image_generate_impl(env, jPrompt, jRefImagePath, width, height, steps, seed,
+                                   layerCount, outputRgba, jOutPngPath, jCallback);
 }
 
 JNIEXPORT void JNICALL

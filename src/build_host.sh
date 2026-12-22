@@ -145,9 +145,12 @@ link_needs_rebuild() {
 }
 
 CORE_SRCS=(
+    "${SCRIPT_DIR}/sampler_neon.c"
     "${SCRIPT_DIR}/sampler.c"
+    "${SCRIPT_DIR}/grammar_fsm.c"
     "${SCRIPT_DIR}/tokenizer.c"
     "${SCRIPT_DIR}/tool_call.c"
+    "${SCRIPT_DIR}/thermal_guard.c"
     "${SCRIPT_DIR}/engram_ufs.c"
     "${SCRIPT_DIR}/tier2_neon.c"
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
@@ -155,7 +158,13 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/d05_prefetch.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
+    "${SCRIPT_DIR}/q4_kv_streamer.c"
     "${SCRIPT_DIR}/prefix_cache.c"
+    "${SCRIPT_DIR}/q4_kv_snapshot.c"
+    "${SCRIPT_DIR}/agent_pool.c"
+    "${SCRIPT_DIR}/think_loop_breaker.c"
+    "${SCRIPT_DIR}/sam_spec.c"
+    "${SCRIPT_DIR}/visual_cache.c"
     "${SCRIPT_DIR}/spec_decode.c"
     "${SCRIPT_DIR}/vision_enc.c"
     "${SCRIPT_DIR}/adpf_hint.c"
@@ -323,15 +332,23 @@ case "${MODE}" in
         CFLAGS="${COMMON_FLAGS} -I${ROOT_DIR}/dsp -O2 -g -DQ4_CPU_REF -DQ4_NO_ASM -DQ4_USE_DSP_HOST_REF"
         echo "[build] Host CPU parity binary linking ${DSP_REF_LIB} (-MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}"
-        OBJS=()
-        for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/cli_main.c"; do
+        CORE_OBJS=()
+        for s in "${CORE_SRCS[@]}"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${s}"
-            OBJS+=("${COMPILED_OBJ}")
+            CORE_OBJS+=("${COMPILED_OBJ}")
         done
-        if link_needs_rebuild "${BUILD_DIR}/q4-npu-host-ref" "${OBJS[@]}" "${DSP_REF_LIB}"; then
-            "${CC}" -O2 -g "${OBJS[@]}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" -pthread -lm -ldl
+        compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${SCRIPT_DIR}/cli_main.c"
+        CLI_OBJ="${COMPILED_OBJ}"
+        compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${SCRIPT_DIR}/test_host_unit.c"
+        TEST_OBJ="${COMPILED_OBJ}"
+        if link_needs_rebuild "${BUILD_DIR}/q4-npu-host-ref" "${CORE_OBJS[@]}" "${CLI_OBJ}" "${DSP_REF_LIB}"; then
+            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CLI_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" "${BUILD_DIR}/q4-npu-host-ref"
         fi
-        ls -lh "${BUILD_DIR}/q4-npu-host-ref"
+        if link_needs_rebuild "${BUILD_DIR}/test_host_unit_href" "${CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}"; then
+            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/test_host_unit_href.tmp.$$" -pthread -lm -ldl
+            mv -f "${BUILD_DIR}/test_host_unit_href.tmp.$$" "${BUILD_DIR}/test_host_unit_href"
+        fi
+        ls -lh "${BUILD_DIR}/q4-npu-host-ref" "${BUILD_DIR}/test_host_unit_href"
         ;;
 esac

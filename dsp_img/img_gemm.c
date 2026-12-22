@@ -137,6 +137,15 @@ int q4_img_gemm_plan_vtcm_k(q4_img_gemm_vtcm_layout_t *L,
         L->bias_slot_bytes = ((size_t)ng * 512u + 2047u) & ~(size_t)2047u;
     }
 
+    /* #894 4 MiB TLB guard: no single HMX operand (+8 KiB tail guard) may exceed one 4 MiB page */
+    if (L->act_slot_bytes  + guard > Q4_IMG_VTCM_PAGE_BYTES ||
+        L->wgt_slot_bytes  + guard > Q4_IMG_VTCM_PAGE_BYTES ||
+        L->out_slot_bytes  + guard > Q4_IMG_VTCM_PAGE_BYTES ||
+        L->bias_slot_bytes + guard > Q4_IMG_VTCM_PAGE_BYTES) {
+        memset(L, 0, sizeof(*L));
+        return 0;
+    }
+
     size_t off = 0u;
     const uint32_t n_act = n_m_slots * n_k_tiles;
     for (uint32_t i = 0u; i < n_act; i++) {
@@ -229,7 +238,7 @@ int q4_img_gemm_plan_vtcm(q4_img_gemm_vtcm_layout_t *L,
 }
 
 /* Wave v1.5.2 #894 4 MiB VTCM TLB Page-Safe Planner for W8A8 (64x64 U8xS8, 54.8 TOPS):
- *   is_g64_q8 == 0: FP8_E4M3 chained-K (k_tile mult-128, 128..5120, 1 HI+LO drain per kt!)
+ *   is_g64_q8 == 0: FP8_E4M3 chained-K (k_tile mult-128, 128..6144, 1 HI+LO drain per kt!)
  *   is_g64_q8 == 1: Q8_G64 TILE32 per-group-64 (k_tile mult-256, 256..1024, ng=k_tile/64) */
 int q4_img_gemm_plan_vtcm_w8a8(q4_img_gemm_vtcm_layout_t *L,
                                uintptr_t base_va, size_t budget_bytes,
@@ -238,7 +247,7 @@ int q4_img_gemm_plan_vtcm_w8a8(q4_img_gemm_vtcm_layout_t *L,
     if (!L) return 0;
     memset(L, 0, sizeof(*L));
     const uint32_t kt_align_mask = is_g64_q8 ? 255u : 127u;
-    const uint32_t kt_max_cap    = is_g64_q8 ? 1024u : 5120u;
+    const uint32_t kt_max_cap    = is_g64_q8 ? 1024u : 6144u;
     if (k_tile == 0u || (k_tile & kt_align_mask) != 0u || k_tile > kt_max_cap ||
         n_m64_slots == 0u || n_m64_slots > Q4_IMG_GEMM_MAX_M_SLOTS ||
         n_k_tiles == 0u || n_k_tiles > Q4_IMG_GEMM_MAX_K_TILES ||
@@ -261,6 +270,15 @@ int q4_img_gemm_plan_vtcm_w8a8(q4_img_gemm_vtcm_layout_t *L,
         L->wgt_slot_bytes  = (size_t)k_tile * 64u;
         L->out_slot_bytes  = (size_t)n_m64_slots * 8192u;
         L->bias_slot_bytes = 2048u;
+    }
+
+    /* #894 4 MiB TLB guard: no single HMX operand (+8 KiB tail guard) may exceed one 4 MiB page */
+    if (L->act_slot_bytes  + guard > Q4_IMG_VTCM_PAGE_BYTES ||
+        L->wgt_slot_bytes  + guard > Q4_IMG_VTCM_PAGE_BYTES ||
+        L->out_slot_bytes  + guard > Q4_IMG_VTCM_PAGE_BYTES ||
+        L->bias_slot_bytes + guard > Q4_IMG_VTCM_PAGE_BYTES) {
+        memset(L, 0, sizeof(*L));
+        return 0;
     }
 
     size_t off = 0u;
@@ -306,6 +324,154 @@ int q4_img_gemm_plan_vtcm_w8a8(q4_img_gemm_vtcm_layout_t *L,
     }
 
     L->valid = 1;
+    return 1;
+}
+
+/* Dynamic VTCM-Tier Cost-Model Optimal #894 W8A8 Planner (v85 12 MiB / v81 8 MiB / v79 4 MiB):
+ * Scales M-slot residency (up to 48x64 = 3,072 tokens/batch), k_tile (up to 6,144), and uDMA
+ * ping-pong burst depth (up to 8x blk64 / 2 MiB slot on 12 MiB VTCM) with strict 4 MiB TLB
+ * page safety across all 3 pages and exact fallback on 8 MiB / 4 MiB / 1 MiB. */
+int q4_img_gemm_select_fp8_w8a8_plan(q4_img_gemm_vtcm_layout_t *vlay,
+                                     uintptr_t base_va, size_t budget_bytes,
+                                     uint32_t M, uint32_t max_n_blk64, uint32_t K,
+                                     int want_udma, int any_va40, int any_unaligned128,
+                                     int any_swiglu, uint32_t *out_chkb,
+                                     size_t *out_vbuf_blk64_bytes) {
+    if (!vlay || M == 0u || max_n_blk64 == 0u || K == 0u || (K & 127u) != 0u) return 0;
+    q4_img_gemm_vtcm_layout_t *cand =
+        (q4_img_gemm_vtcm_layout_t *)img_alloc_aligned(64u, sizeof(*cand));
+    if (!cand) return 0;
+
+    const uint32_t tier      = q4_img_vtcm_tier(budget_bytes);
+    const uint32_t max_b_cap = (tier >= Q4_IMG_VTCM_TIER_12M) ? 8u
+                             : ((tier >= Q4_IMG_VTCM_TIER_8M) ? 4u : 2u);
+    const size_t   vbuf_cap  = (tier >= Q4_IMG_VTCM_TIER_12M) ? (2u * 1024u * 1024u)
+                             : ((tier >= Q4_IMG_VTCM_TIER_8M) ? (1u * 1024u * 1024u)
+                                                              : (512u * 1024u));
+    const uint32_t m64_tiles = (M + 63u) >> 6;
+    static const uint32_t kt_cands[14] = {
+        6144u, 5120u, 4608u, 4096u, 3840u, 3584u, 3072u,
+        2560u, 2048u, 1536u, 1024u, 512u, 256u, 128u
+    };
+    static const uint32_t nm_cands[14] = {
+        48u, 36u, 32u, 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 3u, 2u, 1u
+    };
+
+    int      planned       = 0;
+    uint32_t best_dma      = 0xFFFFFFFFu;
+    uint32_t best_mb       = 0xFFFFFFFFu;
+    uint32_t best_ovl      = 0xFFFFFFFFu;
+    uint32_t best_nkt      = 0xFFFFFFFFu;
+    uint32_t best_kpass    = 0xFFFFFFFFu;
+    uint32_t best_chkb     = 0u;
+    size_t   best_vbuf_b64 = (size_t)64u * (size_t)K;
+    uint32_t prev_kt       = 0u;
+
+    for (int ki = 0; ki < 14; ki++) {
+        uint32_t kt = kt_cands[ki];
+        if (kt > K) kt = K;
+        if ((kt & 127u) != 0u || kt == prev_kt) continue;
+        prev_kt = kt;
+
+        const uint32_t n_kt_full = (K + kt - 1u) / kt;
+        const uint32_t n_kt_hi   = (n_kt_full <= Q4_IMG_GEMM_MAX_K_TILES)
+                                 ? n_kt_full : Q4_IMG_GEMM_MAX_K_TILES;
+        const uint32_t nkt_opts[2] = { n_kt_hi, 1u };
+        const int      n_nkt_opts  = (n_kt_hi > 1u) ? 2 : 1;
+
+        for (int nki = 0; nki < n_nkt_opts; nki++) {
+            const uint32_t n_kt       = nkt_opts[nki];
+            const uint32_t n_k_passes = (n_kt_full + n_kt - 1u) / n_kt;
+            if (any_swiglu && n_k_passes > 1u) continue;
+            const uint32_t k_pass_span_c = ((uint64_t)n_kt * (uint64_t)kt < (uint64_t)K)
+                                         ? (n_kt * kt) : K;
+            const size_t   vbuf_blk64_c  = (size_t)64u * (size_t)k_pass_span_c;
+
+            uint32_t prev_nm = 0u;
+            for (int nmi = 0; nmi < 14; nmi++) {
+                uint32_t nm = nm_cands[nmi];
+                if (nm > m64_tiles) nm = m64_tiles;
+                if (nm == 0u || nm == prev_nm) continue;
+                prev_nm = nm;
+                if ((size_t)nm * (size_t)n_kt > Q4_IMG_GEMM_MAX_ACT_SLOTS) continue;
+
+                const uint32_t n_m_batches = (m64_tiles + nm - 1u) / nm;
+                const uint32_t dma_mult    = n_m_batches;
+                if (planned) {
+                    if (dma_mult > best_dma) continue;
+                    if (dma_mult == best_dma && n_m_batches > best_mb) continue;
+                    if (dma_mult == best_dma && n_m_batches == best_mb && best_ovl == 0u) {
+                        if (n_kt_full > best_nkt) continue;
+                        if (n_kt_full == best_nkt && n_k_passes > best_kpass) continue;
+                    }
+                }
+
+                uint32_t max_b = 1u;
+                if (want_udma) {
+                    max_b = (max_n_blk64 < max_b_cap) ? max_n_blk64 : max_b_cap;
+                    while (max_b > 1u && (size_t)max_b * vbuf_blk64_c > vbuf_cap) max_b--;
+                }
+                for (uint32_t try_b = max_b; try_b >= 1u; try_b--) {
+                    size_t raw_slot = want_udma ? ((size_t)try_b * vbuf_blk64_c) : 0u;
+                    if (!q4_img_gemm_plan_vtcm_w8a8(cand, base_va, budget_bytes, kt, nm, n_kt,
+                                                    0, raw_slot, want_udma)) {
+                        if (!want_udma) break;
+                        continue;
+                    }
+                    if (any_va40 && !cand->use_udma) {
+                        if (!want_udma) break;
+                        continue;
+                    }
+                    if (any_unaligned128 && !cand->use_udma) {
+                        if (!want_udma) break;
+                        continue;
+                    }
+                    if (want_udma && !cand->use_udma && try_b > 1u) continue;
+                    uint32_t chkb = cand->use_udma
+                                  ? (uint32_t)(cand->vbuf_slot_bytes / vbuf_blk64_c) : max_n_blk64;
+                    if (cand->use_udma && chkb == 0u) {
+                        if (!want_udma) break;
+                        continue;
+                    }
+                    const uint32_t ovl_pen =
+                        (cand->use_udma && chkb < 2u && max_n_blk64 >= 2u && n_kt == 1u) ? 1u : 0u;
+                    int better = 0;
+                    if (!planned) better = 1;
+                    else if (dma_mult < best_dma) better = 1;
+                    else if (dma_mult == best_dma && n_m_batches < best_mb) better = 1;
+                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
+                             ovl_pen < best_ovl) better = 1;
+                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
+                             ovl_pen == best_ovl && n_kt_full < best_nkt) better = 1;
+                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
+                             ovl_pen == best_ovl && n_kt_full == best_nkt &&
+                             n_k_passes < best_kpass) better = 1;
+                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
+                             ovl_pen == best_ovl && n_kt_full == best_nkt &&
+                             n_k_passes == best_kpass && chkb > best_chkb) better = 1;
+                    if (better) {
+                        *vlay         = *cand;
+                        planned       = 1;
+                        best_dma      = dma_mult;
+                        best_mb       = n_m_batches;
+                        best_ovl      = ovl_pen;
+                        best_nkt      = n_kt_full;
+                        best_kpass    = n_k_passes;
+                        best_chkb     = chkb;
+                        best_vbuf_b64 = vbuf_blk64_c;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    free(cand);
+    if (!planned) {
+        memset(vlay, 0, sizeof(*vlay));
+        return 0;
+    }
+    if (out_chkb)             *out_chkb             = best_chkb;
+    if (out_vbuf_blk64_bytes) *out_vbuf_blk64_bytes = best_vbuf_b64;
     return 1;
 }
 
@@ -549,6 +715,21 @@ static void img_prescale_worker(void *arg, uint32_t wid, uint32_t nw) {
     for (uint32_t i = i0; i < i1; i++) j->x_out[i] = j->x_in[i] * a;
 }
 
+static inline float img_gelu_approx_f32_scalar(float x) {
+    const float x3 = x * x * x;
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x3)));
+}
+
+typedef struct {
+    float       *Y;
+    float       *Y_split[3];
+    uint32_t     y_split_stride;
+    uint32_t     M;
+    uint32_t     N;
+    uint32_t     y_stride;
+    int          use_ref;
+} img_gelu_post_job_t;
+
 typedef struct {
     q4_img_session_t *sess;
     const float      *X;
@@ -571,6 +752,7 @@ typedef struct {
     int               accum;
     int               use_ref;
     int               swiglu_inplace;
+    int               gelu_approx;
     const float      *bias;
 } img_gemm_ref_job_t;
 
@@ -670,6 +852,9 @@ static void img_gemm_ref_worker(void *arg, uint32_t wid, uint32_t nw) {
                 float val = dot + (j->bias ? j->bias[n] : 0.0f);
                 float gv  = *dst_p;
                 *dst_p = (gv / (1.0f + expf(-gv))) * val;
+            } else if (j->gelu_approx) {
+                float val = dot + (j->bias ? j->bias[n] : 0.0f) + (j->accum ? *dst_p : 0.0f);
+                *dst_p = img_gelu_approx_f32_scalar(val);
             } else if (j->accum) {
                 *dst_p += dot;
             } else {
@@ -684,8 +869,8 @@ static int img_gemm_rows_ref(q4_img_session_t *sess, const q4_img_weight_ref_t *
                              const float *X, float *Y, float *const y_split[3],
                              uint32_t y_split_stride, uint32_t M, uint32_t y_stride,
                              uint32_t row_start, uint32_t row_cnt, int accum, int use_ref,
-                             float epilogue_mul, int swiglu_inplace, const float *bias,
-                             uint64_t override_scales_va64) {
+                             float epilogue_mul, int swiglu_inplace, int gelu_approx,
+                             const float *bias, uint64_t override_scales_va64) {
     if (row_cnt == 0u) return Q4_OK;
     const uint32_t K = w->k_cols;
     const uint32_t N = w->n_rows;
@@ -773,6 +958,7 @@ static int img_gemm_rows_ref(q4_img_session_t *sess, const q4_img_weight_ref_t *
     j.accum          = accum;
     j.use_ref        = use_ref;
     j.swiglu_inplace = swiglu_inplace;
+    j.gelu_approx    = gelu_approx;
     j.bias           = bias;
     q4_img_pool_dispatch(sess, img_gemm_ref_worker, &j);
     free(sc_alloc);
@@ -1171,9 +1357,14 @@ static void img_bf16_act_pack_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
-/* L1D/L2 -> DDR write-once row64 epilogue flush with optional fused bias & in-place SwiGLU */
+/* L1D-fused branchless HVX tanh-approx GELU over 64 FP32 elements (pure-ASM leaf: 0 B frame, 0 spills). */
+static inline void img_gelu_approx_row64_f32(float *dst64, const float *x64) {
+    q4_img_hvx_gelu_approx_f32_v81(dst64, x64, 64u);
+}
+
+/* L1D/L2 -> DDR write-once row64 epilogue flush with optional fused bias, SwiGLU, & GELU_approx */
 static inline void img_flush_row64_f32(float *dst, float *acc64, const float *bias64,
-                                       int do_accum, int swiglu_inplace) {
+                                       int do_accum, int swiglu_inplace, int gelu_approx) {
     if (bias64) {
         if ((((uintptr_t)bias64) & 127u) == 0u) {
             q4_hvx_vec_add_f32_v81(acc64, acc64, bias64, 64u);
@@ -1189,6 +1380,22 @@ static inline void img_flush_row64_f32(float *dst, float *acc64, const float *bi
                 float gv = dst[j];
                 dst[j] = (gv / (1.0f + expf(-gv))) * acc64[j];
             }
+        }
+        return;
+    }
+    if (gelu_approx) {
+        if (do_accum) {
+            if ((((uintptr_t)dst) & 127u) == 0u) {
+                q4_hvx_vec_add_f32_v81(acc64, acc64, dst, 64u);
+            } else {
+                for (uint32_t j = 0u; j < 64u; j++) acc64[j] += dst[j];
+            }
+        }
+        img_gelu_approx_row64_f32(acc64, acc64);
+        if ((((uintptr_t)dst | (uintptr_t)acc64) & 127u) == 0u) {
+            q4_img_hvx_copy_row64_nt_v81(dst, acc64);
+        } else {
+            memcpy(dst, acc64, 64u * sizeof(float));
         }
         return;
     }
@@ -1947,6 +2154,7 @@ struct __attribute__((aligned(64))) img_bf16_pipe_s {
     const float      *bias_ddr;        /* optional FP32 bias[N] (fused on last k_pass) */
     int               is_last_k_pass;
     int               swiglu_inplace;
+    int               gelu_approx;
     uint32_t          k_pass;
     size_t            blk64_bytes;     /* 64 * K * (is_fp8 ? 1 : 2) */
     uint32_t          y_stride;
@@ -2084,6 +2292,7 @@ static inline void img_bf16_epi_rows(const img_bf16_pipe_t *p, uint32_t b_global
     const float   *bias_n0   = (is_end_ki && p->is_last_k_pass && p->bias_ddr)
                              ? (p->bias_ddr + n0) : NULL;
     const int      do_swiglu = (is_end_ki && p->is_last_k_pass && p->swiglu_inplace) ? 1 : 0;
+    const int      do_gelu   = (is_end_ki && p->is_last_k_pass && p->gelu_approx) ? 1 : 0;
     uint8_t       *scr       = q4_img_session_worker_scr(p->sess, wid);
     uint16_t      *o_loc     = (uint16_t *)(scr +    0u); /* 4 KiB L1D */
     float         *f_loc     = (float    *)(scr + 4096u); /* 256 B L1D */
@@ -2112,12 +2321,12 @@ static inline void img_bf16_epi_rows(const img_bf16_pipe_t *p, uint32_t b_global
                     q4_hvx_f16_unscale_64_v81(acc_r, o_loc + (size_t)r * 64u,
                                               sw, sx_m[r], (ki > 0u) ? 1u : 0u);
                     if (is_end_ki) {
-                        img_flush_row64_f32(dst, acc_r, bias_n0, do_acc_y, do_swiglu);
+                        img_flush_row64_f32(dst, acc_r, bias_n0, do_acc_y, do_swiglu, do_gelu);
                     }
-                } else if (do_swiglu || bias_n0 != NULL) {
+                } else if (do_swiglu || do_gelu || bias_n0 != NULL) {
                     q4_hvx_f16_unscale_64_v81(f_loc, o_loc + (size_t)r * 64u,
                                               sw, sx_m[r], 0u);
-                    img_flush_row64_f32(dst, f_loc, bias_n0, do_acc_y, do_swiglu);
+                    img_flush_row64_f32(dst, f_loc, bias_n0, do_acc_y, do_swiglu, do_gelu);
                 } else {
                     q4_hvx_f16_unscale_64_v81(dst, o_loc + (size_t)r * 64u,
                                               sw, sx_m[r], (uint32_t)do_acc_y);
@@ -2148,12 +2357,12 @@ static inline void img_bf16_epi_rows(const img_bf16_pipe_t *p, uint32_t b_global
             q4_hvx_f16_unscale_64_v81(acc_r, o_loc + (size_t)r * 64u,
                                       sw, sx_m[r], (ki > 0u) ? 1u : 0u);
             if (is_end_ki) {
-                img_flush_row64_f32(dst, acc_r, bias_n0, do_acc_y, do_swiglu);
+                img_flush_row64_f32(dst, acc_r, bias_n0, do_acc_y, do_swiglu, do_gelu);
             }
-        } else if (do_swiglu || bias_n0 != NULL) {
+        } else if (do_swiglu || do_gelu || bias_n0 != NULL) {
             q4_hvx_f16_unscale_64_v81(f_loc, o_loc + (size_t)r * 64u,
                                       sw, sx_m[r], 0u);
-            img_flush_row64_f32(dst, f_loc, bias_n0, do_acc_y, do_swiglu);
+            img_flush_row64_f32(dst, f_loc, bias_n0, do_acc_y, do_swiglu, do_gelu);
         } else {
             q4_hvx_f16_unscale_64_v81(dst, o_loc + (size_t)r * 64u,
                                       sw, sx_m[r], (uint32_t)do_acc_y);
@@ -2275,7 +2484,7 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
                              const float *X, float *Y, float *const y_split[3],
                              uint32_t y_split_stride, uint32_t M, uint32_t y_stride,
                              int orig_accum, float epilogue_mul, int prescale_1_16,
-                             int swiglu_inplace, const float *bias_ddr,
+                             int swiglu_inplace, int gelu_approx, const float *bias_ddr,
                              uint64_t override_scales_va64) {
     q4_vtcm_arena_t *vtcm = q4_img_session_vtcm(sess);
     q4_dma_ctx_t    *dma  = q4_img_session_dma(sess);
@@ -2333,7 +2542,13 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
                                     : (is_fp8 ? kt_cands_fp8 : kt_cands_bf16);
     const int       n_kt_cands      = (is_fp8 && fp8_sg == 64u) ? 1
                                     : (is_fp8 ? 5 : 6);
-    const uint32_t  nm_cands[12]    = { 32u, 28u, 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 2u, 1u };
+    const uint32_t  tier            = q4_img_vtcm_tier(vtcm->overlay_bytes);
+    const uint32_t  max_b_cap       = (tier >= Q4_IMG_VTCM_TIER_12M) ? 8u
+                                    : ((tier >= Q4_IMG_VTCM_TIER_8M) ? 4u : 2u);
+    const size_t    vbuf_cap        = (tier >= Q4_IMG_VTCM_TIER_12M) ? (2u * 1024u * 1024u)
+                                    : ((tier >= Q4_IMG_VTCM_TIER_8M) ? (1u * 1024u * 1024u)
+                                                                     : (512u * 1024u));
+    const uint32_t  nm_cands[14]    = { 48u, 36u, 32u, 28u, 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 2u, 1u };
 
     int      planned   = 0;
     uint32_t best_dma  = 0xFFFFFFFFu;
@@ -2359,7 +2574,7 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
             const uint32_t n_k_passes = (n_kt_full + n_kt - 1u) / n_kt;
             if (swiglu_inplace && n_k_passes > 1u) continue;
             uint32_t prev_nm = 0u;
-            for (int nmi = 0; nmi < 12; nmi++) {
+            for (int nmi = 0; nmi < 14; nmi++) {
                 uint32_t nm = nm_cands[nmi];
                 if (nm > m_tiles) nm = m_tiles;
                 if (nm == 0u || nm == prev_nm) continue;
@@ -2376,8 +2591,8 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
 
                 uint32_t max_b = 1u;
                 if (want_udma) {
-                    max_b = (n_blk64 < 4u) ? n_blk64 : 4u;
-                    while (max_b > 1u && (size_t)max_b * blk64_bytes > 1024u * 1024u) max_b--;
+                    max_b = (n_blk64 < max_b_cap) ? n_blk64 : max_b_cap;
+                    while (max_b > 1u && (size_t)max_b * blk64_bytes > vbuf_cap) max_b--;
                 }
                 for (uint32_t try_b = max_b; try_b >= 1u; try_b = (try_b > 1u) ? 1u : 0u) {
                     size_t raw_slot = want_udma ? ((size_t)try_b * blk64_bytes) : 0u;
@@ -2541,6 +2756,7 @@ static int img_gemm_bf16_hmx(q4_img_session_t *sess, const q4_img_weight_ref_t *
             pipe->bias_ddr        = bias_ddr;
             pipe->is_last_k_pass  = (k_pass + k_pass_span >= K) ? 1 : 0;
             pipe->swiglu_inplace  = swiglu_inplace;
+            pipe->gelu_approx     = gelu_approx;
             pipe->k_pass          = k_pass;
             pipe->blk64_bytes     = blk64_bytes;
             pipe->y_stride        = y_stride;
@@ -2687,8 +2903,8 @@ static void img_w8a8_act_pack_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t n_slots = j->n_kt_pass * n_m64;
     const uint32_t n_tasks = n_slots * 16u;
     uint8_t *scr     = q4_img_session_worker_scr(j->sess, wid);
-    float   *l1_f32  = (float   *)(scr +     0u); /* <= 20 KiB (kt <= 5120) */
-    uint8_t *quad_u8 =            (scr + 24576u); /* <= 20 KiB (4 * 5120) */
+    float   *l1_f32  = (float   *)(scr +     0u); /* <= 24 KiB (kt <= 6144) */
+    uint8_t *quad_u8 =            (scr + 24576u); /* <= 24 KiB (4 * 6144, end 48 KiB <= 64 KiB) */
     const uint32_t *sm_ptr = (j->use_fwht && j->fwht_seed != 0u) ? j->fwht_sign_masks : NULL;
 
     for (uint32_t tid = wid; tid < n_tasks; tid += nw) {
@@ -2768,6 +2984,7 @@ struct __attribute__((aligned(64))) img_fp8_w8a8_pipe_s {
     const float      *bias_ddr;
     int               is_last_k_pass;
     int               swiglu_inplace;
+    int               gelu_approx;
     uint32_t          k_pass;
     uint32_t          vbuf_k_stride;   /* active K-slice width inside VTCM vbuf (<= K) */
     size_t            vbuf_blk64_bytes;/* 64 * vbuf_k_stride */
@@ -2821,22 +3038,22 @@ static inline void img_fp8_w8a8_prep_chunks(const img_fp8_w8a8_pipe_t *p, const 
     const uint8_t *blk     = vcur + (size_t)bi * blk_b;
     uint8_t       *wgt_dst = p->wgt_crot[hslot];
 
-    uint8_t  *scr      = q4_img_session_worker_scr(p->sess, wid);
-    HVX_Vector vsum0 = Q6_V_vzero(), vsum1 = Q6_V_vzero();
-    HVX_Vector vl1_0 = Q6_V_vzero(), vl1_1 = Q6_V_vzero();
+    uint8_t      *scr      = q4_img_session_worker_scr(p->sess, wid);
+    const size_t  off0     = (((size_t)hslot * 2u + 0u) * (size_t)Q4_IMG_MAX_WORKERS + (size_t)wid) * 32u;
+    const size_t  off1     = (((size_t)hslot * 2u + 1u) * (size_t)Q4_IMG_MAX_WORKERS + (size_t)wid) * 32u;
+    int32_t      *sum_out0 = p->w_sum_part + off0;
+    uint32_t     *l1_out0  = p->w_l1_part  + off0;
+    int32_t      *sum_out1 = p->w_sum_part + off1;
+    uint32_t     *l1_out1  = p->w_l1_part  + off1;
+    memset(sum_out0, 0, 128u);
+    memset(l1_out0,  0, 128u);
+    memset(sum_out1, 0, 128u);
+    memset(l1_out1,  0, 128u);
 
-    /* Turbo Wave 2 Fix #3: Paired 32x128 S8 packer (1x VTCM load pass, 0 C-side vadd!). */
+    /* Turbo Wave 2 Fix #3: Paired 32x128 S8 packer (1x VTCM load pass, 0 HVX stack spills!). */
     if (p->is_s8_raw && (n_k64 & 1u) == 0u && (row_str & 127u) == 0u &&
         ((((uintptr_t)blk | (uintptr_t)col_off) & 127u) == 0u)) {
-        int32_t  *sum_acc0 = (int32_t  *)(scr +  512u); /* [32] = 128 B */
-        int32_t  *sum_acc1 = (int32_t  *)(scr +  640u); /* [32] = 128 B */
-        uint32_t *l1_acc0  = (uint32_t *)(scr +  768u); /* [32] = 128 B */
-        uint32_t *l1_acc1  = (uint32_t *)(scr +  896u); /* [32] = 128 B */
-        void     *stage_2k = (void     *)(scr + 2048u); /* 2048 B L1D staging */
-        *(HVX_Vector *)(void *)sum_acc0 = Q6_V_vzero();
-        *(HVX_Vector *)(void *)sum_acc1 = Q6_V_vzero();
-        *(HVX_Vector *)(void *)l1_acc0  = Q6_V_vzero();
-        *(HVX_Vector *)(void *)l1_acc1  = Q6_V_vzero();
+        void *stage_2k = (void *)(scr + 2048u); /* 2048 B L1D staging */
         const uint32_t n_pair_tasks = n_k64; /* (n_k64 / 2) * 2 halves */
         for (uint32_t tid = wid; tid < n_pair_tasks; tid += nw) {
             const uint32_t half = tid & 1u;
@@ -2844,14 +3061,10 @@ static inline void img_fp8_w8a8_prep_chunks(const img_fp8_w8a8_pipe_t *p, const 
             const uint8_t *src  = blk + (size_t)half * 32u * row_str + col_off + (size_t)gp * 128u;
             uint8_t       *dst  = wgt_dst + (size_t)half * whb + (size_t)gp * 4096u;
             q4_img_hmx_pack_wgt_32x128_s8_strided_v81((const int8_t *)src, row_str, dst,
-                                                      half ? sum_acc1 : sum_acc0,
-                                                      half ? l1_acc1  : l1_acc0,
+                                                      half ? sum_out1 : sum_out0,
+                                                      half ? l1_out1  : l1_out0,
                                                       stage_2k);
         }
-        vsum0 = *(const HVX_Vector *)(const void *)sum_acc0;
-        vl1_0 = *(const HVX_Vector *)(const void *)l1_acc0;
-        vsum1 = *(const HVX_Vector *)(const void *)sum_acc1;
-        vl1_1 = *(const HVX_Vector *)(const void *)l1_acc1;
     } else {
         int32_t  *tmp_sum  = (int32_t  *)(scr + 512u); /* [32] = 128 B */
         uint32_t *tmp_l1   = (uint32_t *)(scr + 640u); /* [32] = 128 B */
@@ -2865,24 +3078,10 @@ static inline void img_fp8_w8a8_prep_chunks(const img_fp8_w8a8_pipe_t *p, const 
             } else {
                 q4_img_hvx_fp8_to_wgt_32x64_s8_v81(src, row_str, dst, tmp_sum, tmp_l1, g_fp8_to_s8_vlut);
             }
-            HVX_Vector ts = *(const HVX_Vector *)(const void *)tmp_sum;
-            HVX_Vector tl = *(const HVX_Vector *)(const void *)tmp_l1;
-            if (half == 0u) {
-                vsum0 = Q6_Vw_vadd_VwVw(vsum0, ts);
-                vl1_0 = Q6_Vw_vadd_VwVw(vl1_0, tl);
-            } else {
-                vsum1 = Q6_Vw_vadd_VwVw(vsum1, ts);
-                vl1_1 = Q6_Vw_vadd_VwVw(vl1_1, tl);
-            }
+            q4_img_hvx_add_i32x32_v81(half ? sum_out1 : sum_out0, tmp_sum);
+            q4_img_hvx_add_i32x32_v81(half ? l1_out1  : l1_out0,  tmp_l1);
         }
     }
-
-    const size_t off0 = (((size_t)hslot * 2u + 0u) * (size_t)Q4_IMG_MAX_WORKERS + (size_t)wid) * 32u;
-    const size_t off1 = (((size_t)hslot * 2u + 1u) * (size_t)Q4_IMG_MAX_WORKERS + (size_t)wid) * 32u;
-    *(HVX_Vector *)(void *)(p->w_sum_part + off0) = vsum0;
-    *(HVX_Vector *)(void *)(p->w_l1_part  + off0) = vl1_0;
-    *(HVX_Vector *)(void *)(p->w_sum_part + off1) = vsum1;
-    *(HVX_Vector *)(void *)(p->w_l1_part  + off1) = vl1_1;
 }
 
 /* Worker 0 finalizes 2x32 column sum_w/l1_w -> VTCM hilo bias + DDR sc_w_eff (~120 cycles!) */
@@ -2921,6 +3120,7 @@ static inline void img_fp8_w8a8_epi_rows(const img_fp8_w8a8_pipe_t *p, uint32_t 
     const float   *bias_n0   = (is_end_ki && p->is_last_k_pass && p->bias_ddr)
                              ? (p->bias_ddr + n0) : NULL;
     const int      do_swiglu = (is_end_ki && p->is_last_k_pass && p->swiglu_inplace) ? 1 : 0;
+    const int      do_gelu   = (is_end_ki && p->is_last_k_pass && p->gelu_approx) ? 1 : 0;
     float         *u_quad    = (float *)q4_img_session_worker_scr(p->sess, wid); /* 4 x 64 = 1 KiB */
     float         *Y_n0;
     uint32_t       y_str;
@@ -2954,22 +3154,23 @@ static inline void img_fp8_w8a8_epi_rows(const img_fp8_w8a8_pipe_t *p, uint32_t 
         const uint8_t *om     = out_base + (size_t)mi * 8192u + (size_t)q * 128u;
         float         *y_r0   = Y_n0 + (size_t)(mi * 64u + r0) * y_str;
 
-        if (!use_l2 && !do_swiglu) {
+        if (!use_l2 && !do_swiglu && !do_gelu) {
             /* Turbo Wave 2 Fix #4: single-call quad64 for BOTH :nt overwrite & bit-30 accum! */
             q4_img_hmx_epi_u8s8_quad64_f32_nt_v81(om, sc_w, sx_m + r0, y_r0,
                                                   y_str_b, n_rows | dir_flag, bias_n0);
             continue;
         }
         if (!use_l2) {
-            /* Turbo Wave 2 Fix #4: single-call quad64 (+ fused bias!) into L1D u_quad -> silu_mul! */
+            /* L1D-fused quad64 (+ fused bias!) -> SwiGLU OR gelu_approx (0 extra DDR pass!) */
             q4_img_hmx_epi_u8s8_quad64_f32_nt_v81(om, sc_w, sx_m + r0, u_quad,
                                                   64u * (uint32_t)sizeof(float), n_rows, bias_n0);
-            if (y_al128) {
+            if (do_swiglu && y_al128) {
                 q4_img_hvx_silu_mul_quad64_v81(y_r0, y_str_b, u_quad, NULL, n_rows);
             } else {
                 for (uint32_t s = 0u; s < n_rows; s++) {
                     img_flush_row64_f32(y_r0 + (size_t)s * y_str,
-                                        u_quad + (size_t)s * 64u, NULL, do_acc_y, 1);
+                                        u_quad + (size_t)s * 64u, NULL,
+                                        do_acc_y, do_swiglu, do_gelu);
                 }
             }
             continue;
@@ -2985,7 +3186,8 @@ static inline void img_fp8_w8a8_epi_rows(const img_fp8_w8a8_pipe_t *p, uint32_t 
             } else {
                 for (uint32_t s = 0u; s < n_rows; s++) {
                     img_flush_row64_f32(y_r0 + (size_t)s * y_str,
-                                        acc0 + (size_t)s * 64u, bias_n0, do_acc_y, do_swiglu);
+                                        acc0 + (size_t)s * 64u, bias_n0,
+                                        do_acc_y, do_swiglu, do_gelu);
                 }
             }
         }
@@ -3164,136 +3366,18 @@ static int img_gemm_fp8_w8a8_hmx_multi(q4_img_session_t *sess, const float *X, u
 
     q4_img_gemm_vtcm_layout_t *vlay =
         (q4_img_gemm_vtcm_layout_t *)img_alloc_aligned(64u, sizeof(*vlay));
-    q4_img_gemm_vtcm_layout_t *cand =
-        (q4_img_gemm_vtcm_layout_t *)img_alloc_aligned(64u, sizeof(*cand));
-    if (!vlay || !cand) {
-        free(cand); free(vlay);
+    if (!vlay) {
         for (uint32_t j = 0u; j < n_outs; j++) free(fp8_sc_alloc[j]);
         return Q4_ERR_INTERNAL;
     }
 
-    /* Fix #3 Cost-Model Optimal #894 W8A8 VTCM Planner with 2D K-Slice uDMA:
-     * Each k_pass DMAs ONLY k_pass_span columns (64 * k_pass_span B per blk64) ->
-     * total weight DMA is 1.0x per M-batch even for K=10240/12288!
-     * Minimizes (dma_mult=n_m_batches, n_m_batches, n_kt_full, n_k_passes, -chunk_b). */
-    const uint32_t m64_tiles    = (M + 63u) >> 6;
-    const uint32_t kt_cands[13] = {
-        5120u, 4608u, 4096u, 3840u, 3584u, 3072u, 2560u,
-        2048u, 1536u, 1024u, 512u, 256u, 128u
-    };
-    const uint32_t nm_cands[11] = { 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 3u, 2u, 1u };
-
-    int      planned       = 0;
-    uint32_t best_dma      = 0xFFFFFFFFu;
-    uint32_t best_mb       = 0xFFFFFFFFu;
-    uint32_t best_ovl      = 0xFFFFFFFFu;
-    uint32_t best_nkt      = 0xFFFFFFFFu;
-    uint32_t best_kpass    = 0xFFFFFFFFu;
     uint32_t best_chkb     = 0u;
     size_t   best_vbuf_b64 = blk64_bytes;
-    uint32_t prev_kt       = 0u;
-
-    for (int ki = 0; ki < 13; ki++) {
-        uint32_t kt = kt_cands[ki];
-        if (kt > K) kt = K;
-        if ((kt & 127u) != 0u || kt == prev_kt) continue;
-        prev_kt = kt;
-
-        const uint32_t n_kt_full = (K + kt - 1u) / kt;
-        const uint32_t n_kt_hi   = (n_kt_full <= Q4_IMG_GEMM_MAX_K_TILES)
-                                 ? n_kt_full : Q4_IMG_GEMM_MAX_K_TILES;
-        const uint32_t nkt_opts[2] = { n_kt_hi, 1u };
-        const int      n_nkt_opts  = (n_kt_hi > 1u) ? 2 : 1;
-
-        for (int nki = 0; nki < n_nkt_opts; nki++) {
-            const uint32_t n_kt       = nkt_opts[nki];
-            const uint32_t n_k_passes = (n_kt_full + n_kt - 1u) / n_kt;
-            if (any_swiglu && n_k_passes > 1u) continue;
-            const uint32_t k_pass_span_c = ((uint64_t)n_kt * (uint64_t)kt < (uint64_t)K)
-                                         ? (n_kt * kt) : K;
-            const size_t   vbuf_blk64_c  = (size_t)64u * (size_t)k_pass_span_c;
-
-            uint32_t prev_nm = 0u;
-            for (int nmi = 0; nmi < 11; nmi++) {
-                uint32_t nm = nm_cands[nmi];
-                if (nm > m64_tiles) nm = m64_tiles;
-                if (nm == 0u || nm == prev_nm) continue;
-                prev_nm = nm;
-                if ((size_t)nm * (size_t)n_kt > Q4_IMG_GEMM_MAX_ACT_SLOTS) continue;
-
-                const uint32_t n_m_batches = (m64_tiles + nm - 1u) / nm;
-                const uint32_t dma_mult    = n_m_batches;
-                if (planned) {
-                    if (dma_mult > best_dma) continue;
-                    if (dma_mult == best_dma && n_m_batches > best_mb) continue;
-                    if (dma_mult == best_dma && n_m_batches == best_mb && best_ovl == 0u) {
-                        if (n_kt_full > best_nkt) continue;
-                        if (n_kt_full == best_nkt && n_k_passes > best_kpass) continue;
-                    }
-                }
-
-                uint32_t max_b = 1u;
-                if (want_udma) {
-                    max_b = (max_n_blk64 < 4u) ? max_n_blk64 : 4u;
-                    while (max_b > 1u && (size_t)max_b * vbuf_blk64_c > 1024u * 1024u) max_b--;
-                }
-                for (uint32_t try_b = max_b; try_b >= 1u; try_b--) {
-                    size_t raw_slot = want_udma ? ((size_t)try_b * vbuf_blk64_c) : 0u;
-                    if (!q4_img_gemm_plan_vtcm_w8a8(cand, (uintptr_t)vtcm->overlay_base,
-                                                    vtcm->overlay_bytes, kt, nm, n_kt,
-                                                    0, raw_slot, want_udma)) {
-                        if (!want_udma) break;
-                        continue;
-                    }
-                    if (any_va40 && !cand->use_udma) {
-                        if (!want_udma) break;
-                        continue;
-                    }
-                    if (any_unaligned128 && !cand->use_udma) {
-                        if (!want_udma) break;
-                        continue;
-                    }
-                    if (want_udma && !cand->use_udma && try_b > 1u) continue;
-                    uint32_t chkb = cand->use_udma
-                                  ? (uint32_t)(cand->vbuf_slot_bytes / vbuf_blk64_c) : max_n_blk64;
-                    if (cand->use_udma && chkb == 0u) {
-                        if (!want_udma) break;
-                        continue;
-                    }
-                    /* Turbo Wave 2 Fix #1: penalize chkb < 2 (total_st == 1 -> 0% HVX/HMX overlap!) */
-                    const uint32_t ovl_pen =
-                        (cand->use_udma && chkb < 2u && max_n_blk64 >= 2u && n_kt == 1u) ? 1u : 0u;
-                    int better = 0;
-                    if (!planned) better = 1;
-                    else if (dma_mult < best_dma) better = 1;
-                    else if (dma_mult == best_dma && n_m_batches < best_mb) better = 1;
-                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
-                             ovl_pen < best_ovl) better = 1;
-                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
-                             ovl_pen == best_ovl && n_kt_full < best_nkt) better = 1;
-                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
-                             ovl_pen == best_ovl && n_kt_full == best_nkt &&
-                             n_k_passes < best_kpass) better = 1;
-                    else if (dma_mult == best_dma && n_m_batches == best_mb &&
-                             ovl_pen == best_ovl && n_kt_full == best_nkt &&
-                             n_k_passes == best_kpass && chkb > best_chkb) better = 1;
-                    if (better) {
-                        *vlay         = *cand;
-                        planned       = 1;
-                        best_dma      = dma_mult;
-                        best_mb       = n_m_batches;
-                        best_ovl      = ovl_pen;
-                        best_nkt      = n_kt_full;
-                        best_kpass    = n_k_passes;
-                        best_chkb     = chkb;
-                        best_vbuf_b64 = vbuf_blk64_c;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    free(cand);
+    int planned = q4_img_gemm_select_fp8_w8a8_plan(vlay, (uintptr_t)vtcm->overlay_base,
+                                                   vtcm->overlay_bytes, M, max_n_blk64, K,
+                                                   want_udma, any_va40, any_unaligned128,
+                                                   any_swiglu, &best_chkb, &best_vbuf_b64);
+    (void)best_chkb;
     if (!planned) {
         free(vlay);
         for (uint32_t j = 0u; j < n_outs; j++) free(fp8_sc_alloc[j]);
@@ -3440,6 +3524,7 @@ static int img_gemm_fp8_w8a8_hmx_multi(q4_img_session_t *sess, const float *X, u
                 pipe->bias_ddr         = bias_ddr;
                 pipe->is_last_k_pass   = is_last_kp;
                 pipe->swiglu_inplace   = mo->swiglu_inplace;
+                pipe->gelu_approx      = mo->gelu_approx;
                 pipe->k_pass           = k_pass;
                 pipe->vbuf_k_stride    = vbuf_k_str;
                 pipe->vbuf_blk64_bytes = vbuf_blk64_b;
@@ -3489,7 +3574,7 @@ static int img_gemm_fp8_w8a8_hmx(q4_img_session_t *sess, const q4_img_weight_ref
                                  const float *X, float *Y, float *const y_split[3],
                                  uint32_t y_split_stride, uint32_t M, uint32_t y_stride,
                                  int orig_accum, float epilogue_mul, int use_fwht,
-                                 int swiglu_inplace, const float *bias_ddr,
+                                 int swiglu_inplace, int gelu_approx, const float *bias_ddr,
                                  int is_s8_raw, uint64_t override_scales_va64) {
     q4_img_gemm_multi_out_t single;
     memset(&single, 0, sizeof(single));
@@ -3505,14 +3590,15 @@ static int img_gemm_fp8_w8a8_hmx(q4_img_session_t *sess, const q4_img_weight_ref
         single.y_split_stride = y_split_stride;
     }
     single.swiglu_inplace       = swiglu_inplace;
+    single.gelu_approx          = gelu_approx;
     single.accum                = orig_accum;
     single.epilogue_mul         = epilogue_mul;
     return img_gemm_fp8_w8a8_hmx_multi(sess, X, M, &single, 1u, use_fwht, is_s8_raw);
 }
 
 /* =========================================================================
- * 5C. Wave v1.5.2 Native Q8_G64 TILE32 W8A8 (64x64 U8xS8, 54.8 TOPS)
- *     w/ L1D-Fused FWHT-64 ConvRot, Full-K Resident, & L2 y_acc_blk
+ * 5C. Wave v1.5.2 / v2.1 Native Q8_G64 & W4_G64 TILE32 W8A8/W4A8
+ *     (64x64 U8xS8, 54.8 TOPS) w/ L1D-Fused FWHT-64, Full-K Resident, & L2 y_acc_blk
  * ========================================================================= */
 
 typedef struct img_q8_w8a8_pipe_s img_q8_w8a8_pipe_t;
@@ -3543,6 +3629,8 @@ struct __attribute__((aligned(64))) img_q8_w8a8_pipe_s {
     const float      *bias_ddr;
     int               is_last_k_pass;
     int               swiglu_inplace;
+    int               gelu_approx;
+    uint16_t          qtype;
     uint32_t          k_pass;
     size_t            tbytes;
     size_t            pair_bytes;
@@ -3590,18 +3678,22 @@ static inline void img_q8_w8a8_prep_wgt(const img_q8_w8a8_pipe_t *p, const uint8
     const uint32_t ng_tile   = p->ng_arr[ki];
     const uint32_t ng_full   = K >> 6;
     const uint32_t g_base    = k0 >> 6;
-    const size_t   sr_off    = (size_t)32u * K;
+    const int      is_w4     = (p->qtype == Q4_QT_HVX_W4_G64) ? 1 : 0;
+    const size_t   sr_off    = is_w4 ? ((size_t)16u * K) : ((size_t)32u * K);
     const size_t   sr_stride = (size_t)ng_full * 2u;
-    const uint32_t n_tasks   = ng_tile * 2u;
+    const uint32_t n_tasks   = is_w4 ? ((ng_tile >> 2) * 2u) : (ng_tile * 2u);
 
     uint8_t  *scr    = q4_img_session_worker_scr(p->sess, wid);
-    int32_t  *sum_w  = (int32_t  *)(scr +     0u); /* 128 B */
-    uint32_t *l1_w   = (uint32_t *)(scr +   128u); /* 128 B */
-    uint32_t *h32    = (uint32_t *)(scr +   256u); /* 128 B */
-    uint8_t  *sr_ddr =             (scr +   512u); /* 24 KiB (covers K up to 24,576!) */
+    int8_t   *w_blk  = (int8_t   *)(scr +     0u); /*  8 KiB (4 x 2048 B for W4_G64 32x256 unpack) */
+    uint8_t  *u_tmp  =             (scr +  8192u); /* 512 B  (W4 unaligned fallback) */
+    int8_t   *s_tmp  = (int8_t   *)(scr +  8704u); /* 512 B  (W4 unaligned fallback) */
+    int32_t  *sum_w  = (int32_t  *)(scr +  9216u); /* 128 B  */
+    uint32_t *l1_w   = (uint32_t *)(scr +  9344u); /* 128 B  */
+    uint32_t *h32    = (uint32_t *)(scr +  9472u); /* 128 B  */
+    uint8_t  *sr_ddr =             (scr +  9728u); /* 24 KiB (covers K up to 24,576!) */
     uint32_t *sr_h32[2] = {
-        (uint32_t *)(scr + 26624u),                /* 4 KiB half 0 transposed scales */
-        (uint32_t *)(scr + 30720u)                 /* 4 KiB half 1 transposed scales */
+        (uint32_t *)(scr + 34816u),                /*  4 KiB half 0 transposed scales */
+        (uint32_t *)(scr + 38912u)                 /*  4 KiB half 1 transposed scales */
     };
     int sr_h32_ready[2] = { 0, 0 };
     const uint8_t *sr_cached_tile = NULL;
@@ -3613,8 +3705,7 @@ static inline void img_q8_w8a8_prep_wgt(const img_q8_w8a8_pipe_t *p, const uint8
 
     for (uint32_t tid = wid; tid < n_tasks; tid += nw) {
         const uint32_t half = tid & 1u;
-        const uint32_t gl   = tid >> 1;
-        const uint32_t c0   = k0 + (gl << 6);
+        const uint32_t unit = tid >> 1;
         const uint8_t *tile = tile_pair + (size_t)half * p->tbytes;
 
         if (sr_cached_tile != tile) {
@@ -3632,22 +3723,63 @@ static inline void img_q8_w8a8_prep_wgt(const img_q8_w8a8_pipe_t *p, const uint8
             }
         }
 
-        uint8_t  *dst_crot = wgt_crot + (size_t)gl * 4096u + (size_t)half * 2048u;
-        uint32_t *dst_bias = bias_buf + (size_t)gl * 256u  + (size_t)half * 128u;
-        float    *dst_sc   = sc_w_eff + (size_t)gl * 64u   + (size_t)half * 32u;
-        q4_hmx_pack_wgt_32x64_s8_strided_v81((const int8_t *)(tile + c0), K,
-                                             dst_crot, sum_w, l1_w);
-        const uint32_t *h32_ptr;
-        if (sr_h32_ready[half]) {
-            h32_ptr = sr_h32[half] + (size_t)gl * 32u;
-        } else {
-            const uint8_t *sp = sr_cached_ptr + (size_t)(g_base + gl) * 2u;
-            for (uint32_t c = 0u; c < 32u; c++) {
-                h32[c] = (uint32_t)img_rd_u16(sp + (size_t)c * sr_stride);
+        if (!is_w4) {
+            const uint32_t gl = unit;
+            const uint32_t c0 = k0 + (gl << 6);
+            uint8_t  *dst_crot = wgt_crot + (size_t)gl * 4096u + (size_t)half * 2048u;
+            uint32_t *dst_bias = bias_buf + (size_t)gl * 256u  + (size_t)half * 128u;
+            float    *dst_sc   = sc_w_eff + (size_t)gl * 64u   + (size_t)half * 32u;
+            q4_hmx_pack_wgt_32x64_s8_strided_v81((const int8_t *)(tile + c0), K,
+                                                 dst_crot, sum_w, l1_w);
+            const uint32_t *h32_ptr;
+            if (sr_h32_ready[half]) {
+                h32_ptr = sr_h32[half] + (size_t)gl * 32u;
+            } else {
+                const uint8_t *sp = sr_cached_ptr + (size_t)(g_base + gl) * 2u;
+                for (uint32_t c = 0u; c < 32u; c++) {
+                    h32[c] = (uint32_t)img_rd_u16(sp + (size_t)c * sr_stride);
+                }
+                h32_ptr = h32;
             }
-            h32_ptr = h32;
+            q4_hmx_fill_i8_bias_hilo_v81(dst_bias, sum_w, l1_w, dst_sc, h32_ptr, p->inv_sh_bits);
+            continue;
         }
-        q4_hmx_fill_i8_bias_hilo_v81(dst_bias, sum_w, l1_w, dst_sc, h32_ptr, p->inv_sh_bits);
+
+        /* v2.1 Native W4_G64 TILE32 -> 4x32x64 centered odd S8 -> 64x64 U8xS8 HMX (54.8 TOPS!) */
+        const uint32_t gl0    = unit * 4u;
+        const uint32_t c0     = k0 + (gl0 << 6);
+        const uint8_t *src_w4 = tile + (c0 >> 1);
+        if (((K >> 1) & 127u) == 0u && (((uintptr_t)src_w4) & 127u) == 0u) {
+            q4_hvx_unpack_scatter_w4_s8_32x256_v81(w_blk, src_w4, K);
+        } else {
+            #pragma clang loop unroll(disable) vectorize(disable)
+            for (uint32_t r = 0u; r < 32u; r++) {
+                q4_hvx_unpack_tile32_w4_u8_v81(u_tmp, tile + (size_t)r * (K >> 1) + (c0 >> 1));
+                q4_hvx_u8_to_sym_s8_v81(s_tmp, u_tmp, 15, 2u);
+                for (uint32_t s = 0u; s < 4u; s++) {
+                    img_copy_64b(w_blk + (size_t)s * 2048u + (size_t)r * 64u, s_tmp + s * 64u);
+                }
+            }
+        }
+        #pragma clang loop unroll(disable) vectorize(disable)
+        for (uint32_t s = 0u; s < 4u; s++) {
+            const uint32_t gl  = gl0 + s;
+            uint8_t  *dst_crot = wgt_crot + (size_t)gl * 4096u + (size_t)half * 2048u;
+            uint32_t *dst_bias = bias_buf + (size_t)gl * 256u  + (size_t)half * 128u;
+            float    *dst_sc   = sc_w_eff + (size_t)gl * 64u   + (size_t)half * 32u;
+            q4_hmx_pack_wgt_32x64_s8_v81(w_blk + (size_t)s * 2048u, dst_crot, sum_w, l1_w);
+            const uint32_t *h32_ptr;
+            if (sr_h32_ready[half]) {
+                h32_ptr = sr_h32[half] + (size_t)gl * 32u;
+            } else {
+                const uint8_t *sp = sr_cached_ptr + (size_t)(g_base + gl) * 2u;
+                for (uint32_t c = 0u; c < 32u; c++) {
+                    h32[c] = (uint32_t)img_rd_u16(sp + (size_t)c * sr_stride);
+                }
+                h32_ptr = h32;
+            }
+            q4_hmx_fill_i8_bias_hilo_v81(dst_bias, sum_w, l1_w, dst_sc, h32_ptr, p->inv_sh_bits);
+        }
     }
 }
 
@@ -3666,7 +3798,8 @@ static inline void img_q8_w8a8_epi_rows(const img_q8_w8a8_pipe_t *p, uint32_t pa
     const float   *bias_n0   = (is_end_ki && p->is_last_k_pass && p->bias_ddr)
                              ? (p->bias_ddr + n0) : NULL;
     const int      do_swiglu = (is_end_ki && p->is_last_k_pass && p->swiglu_inplace) ? 1 : 0;
-    const int      use_l1tmp = (!use_l2 && (do_swiglu || bias_n0 != NULL)) ? 1 : 0;
+    const int      do_gelu   = (is_end_ki && p->is_last_k_pass && p->gelu_approx) ? 1 : 0;
+    const int      use_l1tmp = (!use_l2 && (do_swiglu || do_gelu || bias_n0 != NULL)) ? 1 : 0;
     float         *u_quad    = (float *)q4_img_session_worker_scr(p->sess, wid);
     float         *Y_n0;
     uint32_t       y_str;
@@ -3735,7 +3868,7 @@ static inline void img_q8_w8a8_epi_rows(const img_q8_w8a8_pipe_t *p, uint32_t pa
                     float *dst   = Y_n0 + (size_t)(mi * 64u + r) * y_str;
                     float *acc64 = use_l2 ? (p->y_acc_blk + (size_t)(mi * 64u + r) * 64u)
                                           : (u_quad + (size_t)s * 64u);
-                    img_flush_row64_f32(dst, acc64, bias_n0, do_acc_y, do_swiglu);
+                    img_flush_row64_f32(dst, acc64, bias_n0, do_acc_y, do_swiglu, do_gelu);
                 }
             }
         }
@@ -3888,9 +4021,15 @@ static int img_gemm_q8_w8a8_hmx_multi(q4_img_session_t *sess, const float *X, ui
         (q4_img_gemm_vtcm_layout_t *)img_alloc_aligned(64u, sizeof(*cand));
     if (!vlay || !cand) { free(cand); free(vlay); return Q4_ERR_INTERNAL; }
 
+    const uint32_t tier        = q4_img_vtcm_tier(vtcm->overlay_bytes);
+    const uint32_t max_p_cap   = (tier >= Q4_IMG_VTCM_TIER_12M) ? 8u
+                               : ((tier >= Q4_IMG_VTCM_TIER_8M) ? 4u : 2u);
+    const size_t   vbuf_cap    = (tier >= Q4_IMG_VTCM_TIER_12M) ? (2u * 1024u * 1024u)
+                               : ((tier >= Q4_IMG_VTCM_TIER_8M) ? (1u * 1024u * 1024u)
+                                                                : (512u * 1024u));
     const uint32_t m64_tiles   = (M + 63u) >> 6;
     const uint32_t kt_cands[3] = { 1024u, 512u, 256u };
-    const uint32_t nm_cands[9] = { 16u, 12u, 10u, 8u, 6u, 4u, 3u, 2u, 1u };
+    const uint32_t nm_cands[12] = { 32u, 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 3u, 2u, 1u };
 
     int      planned   = 0;
     uint32_t best_dma  = 0xFFFFFFFFu;
@@ -3916,7 +4055,7 @@ static int img_gemm_q8_w8a8_hmx_multi(q4_img_session_t *sess, const float *X, ui
             const uint32_t n_k_passes = (n_kt_full + n_kt - 1u) / n_kt;
             if (any_swiglu && n_k_passes > 1u) continue;
             uint32_t prev_nm = 0u;
-            for (int nmi = 0; nmi < 9; nmi++) {
+            for (int nmi = 0; nmi < 12; nmi++) {
                 uint32_t nm = nm_cands[nmi];
                 if (nm > m64_tiles) nm = m64_tiles;
                 if (nm == 0u || nm == prev_nm) continue;
@@ -3933,8 +4072,8 @@ static int img_gemm_q8_w8a8_hmx_multi(q4_img_session_t *sess, const float *X, ui
 
                 uint32_t max_p = 1u;
                 if (want_udma) {
-                    max_p = (max_n_pairs < 4u) ? max_n_pairs : 4u;
-                    while (max_p > 1u && (size_t)max_p * pair_bytes > 1024u * 1024u) max_p--;
+                    max_p = (max_n_pairs < max_p_cap) ? max_n_pairs : max_p_cap;
+                    while (max_p > 1u && (size_t)max_p * pair_bytes > vbuf_cap) max_p--;
                 }
                 for (uint32_t try_p = max_p; try_p >= 1u; try_p--) {
                     size_t raw_slot = want_udma ? ((size_t)try_p * pair_bytes) : 0u;
@@ -4108,6 +4247,8 @@ static int img_gemm_q8_w8a8_hmx_multi(q4_img_session_t *sess, const float *X, ui
                 pipe->bias_ddr       = bias_ddr;
                 pipe->is_last_k_pass = is_last_kp;
                 pipe->swiglu_inplace = mo->swiglu_inplace;
+                pipe->gelu_approx    = mo->gelu_approx;
+                pipe->qtype          = mo->w.qtype;
                 pipe->k_pass         = k_pass;
                 pipe->tbytes         = tbytes;
                 pipe->pair_bytes     = pair_bytes;
@@ -4154,7 +4295,7 @@ static int img_gemm_q8_w8a8_hmx(q4_img_session_t *sess, const q4_img_weight_ref_
                                 const float *X, float *Y, float *const y_split[3],
                                 uint32_t y_split_stride, uint32_t M, uint32_t y_stride,
                                 int orig_accum, float epilogue_mul, int use_fwht,
-                                int swiglu_inplace, const float *bias_ddr) {
+                                int swiglu_inplace, int gelu_approx, const float *bias_ddr) {
     q4_img_gemm_multi_out_t single;
     memset(&single, 0, sizeof(single));
     single.w              = *w;
@@ -4168,11 +4309,44 @@ static int img_gemm_q8_w8a8_hmx(q4_img_session_t *sess, const q4_img_weight_ref_
         single.y_split_stride = y_split_stride;
     }
     single.swiglu_inplace = swiglu_inplace;
+    single.gelu_approx    = gelu_approx;
     single.accum          = orig_accum;
     single.epilogue_mul   = epilogue_mul;
     return img_gemm_q8_w8a8_hmx_multi(sess, X, M, &single, 1u, use_fwht);
 }
 #endif /* __hexagon__ */
+
+static void img_gelu_approx_post_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_gelu_post_job_t *j = (const img_gelu_post_job_t *)arg;
+    for (uint32_t m = wid; m < j->M; m += nw) {
+        if (j->y_split_stride > 0u) {
+            const uint32_t sn = j->y_split_stride;
+            for (uint32_t seg = 0u; seg < 3u; seg++) {
+                float *row = j->Y_split[seg] + (size_t)m * sn;
+                uint32_t n = 0u;
+#ifdef __hexagon__
+                if (!j->use_ref && (((uintptr_t)row) & 127u) == 0u) {
+                    for (; n + 64u <= sn; n += 64u) {
+                        img_gelu_approx_row64_f32(row + n, row + n);
+                    }
+                }
+#endif
+                for (; n < sn; n++) row[n] = img_gelu_approx_f32_scalar(row[n]);
+            }
+        } else {
+            float *row = j->Y + (size_t)m * j->y_stride;
+            uint32_t n = 0u;
+#ifdef __hexagon__
+            if (!j->use_ref && (((uintptr_t)row) & 127u) == 0u) {
+                for (; n + 64u <= j->N; n += 64u) {
+                    img_gelu_approx_row64_f32(row + n, row + n);
+                }
+            }
+#endif
+            for (; n < j->N; n++) row[n] = img_gelu_approx_f32_scalar(row[n]);
+        }
+    }
+}
 
 /* =========================================================================
  * 6. Public Entry Points: q4_img_gemm_run(), _ex(), _swiglu_inplace(), _split3()
@@ -4185,6 +4359,9 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
     if (!sess || !p || p->m_tokens == 0u || p->w.n_rows == 0u || p->w.k_cols == 0u ||
         p->x_va == 0ULL || (!y_split && p->y_va == 0ULL) || p->w.base_va64 == 0ULL) {
         return Q4_ERR_INVALID_ARG;
+    }
+    if (__builtin_expect(q4_img_session_is_yielded(sess) != 0, 0)) {
+        return Q4_ERR_OOM_VTCM;
     }
     if (y_split) {
         if (!y_split[0] || !y_split[1] || !y_split[2] ||
@@ -4205,6 +4382,8 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
 
     const int use_ref    = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
     const int accum      = (p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) ? 1 : 0;
+    const int do_gelu    = (p->flags & Q4_IMG_OP_FLAG_GELU_APPROX) ? 1 : 0;
+    if (do_gelu && swiglu_inplace) return Q4_ERR_INVALID_ARG;
     const int prescale16 = ((p->w.flags & Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16) != 0u) ? 1 : 0;
     const int use_fwht   = ((p->w.flags & Q4_IMG_TFLAG_FWHT64) != 0u) ? 1 : 0;
     const float epi_mul  = (prescale16 ? 16.0f : 1.0f) * extra_epilogue_mul;
@@ -4244,8 +4423,8 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
                        ((p->w.qtype == Q4_IMG_QT_FP8_E4M3 &&
                          p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
                          p->w.scale_group == 0u && (K & 127u) == 0u) ||
-                        (p->w.qtype == Q4_QT_HVX_Q8_G64 &&
-                         p->w.layout_mode == Q4_LAYOUT_HVX_TILE32))) {
+                        ((p->w.qtype == Q4_QT_HVX_Q8_G64 || p->w.qtype == Q4_QT_HVX_W4_G64) &&
+                         p->w.layout_mode == Q4_LAYOUT_HVX_TILE32 && (K & 255u) == 0u))) {
                 w8a8_eligible = 1;
             }
         }
@@ -4335,6 +4514,7 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
     uint32_t rows_done = 0u;
     uint32_t svd_done  = 0u;
     int bias_done_hmx  = 0;
+    int gelu_done_hmx  = 0;
 
 #ifdef __hexagon__
     if (!use_ref && N >= 64u && q4_img_session_hmx_available(sess)) {
@@ -4350,34 +4530,39 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
             /* Wave v1.5.2 (#1199/#1200): Full-K Chained W8A8 (FP8_E4M3 & Q8_ROW, 54.8 TOPS!) */
             rc = img_gemm_fp8_w8a8_hmx(sess, &p->w, X, Y, y_split, y_split_stride,
                                        M, y_stride, accum, w8a8_epi, l1_fwht64,
-                                       swiglu_inplace, bias_p, is_q8_row, override_scales_va64);
+                                       swiglu_inplace, do_gelu, bias_p, is_q8_row,
+                                       override_scales_va64);
             if (rc == Q4_OK) {
                 rows_done     = n_hmx;
                 bias_done_hmx = 1;
+                gelu_done_hmx = do_gelu;
             } else if (rc == Q4_ERR_HMX_LOCK || rc == Q4_ERR_OOM_VTCM) {
                 /* Graceful fallback to FP16 HMX for FP8 (if not Q8_ROW and not l1_fwht64) */
                 rc = Q4_OK;
                 if (!is_q8_row && !l1_fwht64) {
                     rc = img_gemm_bf16_hmx(sess, &p->w, X, Y, y_split, y_split_stride,
                                            M, y_stride, accum, epi_mul, l1_prescale16,
-                                           swiglu_inplace, bias_p, override_scales_va64);
+                                           swiglu_inplace, do_gelu, bias_p, override_scales_va64);
                     if (rc == Q4_OK) {
                         rows_done     = n_hmx;
                         bias_done_hmx = 1;
+                        gelu_done_hmx = do_gelu;
                     } else if (rc == Q4_ERR_HMX_LOCK || rc == Q4_ERR_OOM_VTCM) {
                         rc = Q4_OK;
                     }
                 }
             }
-        } else if (p->w.qtype == Q4_QT_HVX_Q8_G64 &&
-                   p->w.layout_mode == Q4_LAYOUT_HVX_TILE32 && M >= 32u && allow_w8a8) {
-            /* Wave v1.5.2: Native Q8_G64 TILE32 W8A8 (L1D-fused FWHT-64!) */
+        } else if ((p->w.qtype == Q4_QT_HVX_Q8_G64 || p->w.qtype == Q4_QT_HVX_W4_G64) &&
+                   p->w.layout_mode == Q4_LAYOUT_HVX_TILE32 && (K & 255u) == 0u &&
+                   M >= 32u && allow_w8a8) {
+            /* Wave v1.5.2 / v2.1: Native Q8_G64 & W4_G64 TILE32 W8A8/W4A8 (L1D-fused FWHT-64!) */
             rc = img_gemm_q8_w8a8_hmx(sess, &p->w, X, Y, y_split, y_split_stride,
                                       M, y_stride, accum, w8a8_epi, l1_fwht64,
-                                      swiglu_inplace, bias_p);
+                                      swiglu_inplace, do_gelu, bias_p);
             if (rc == Q4_OK) {
                 rows_done     = n_hmx;
                 bias_done_hmx = 1;
+                gelu_done_hmx = do_gelu;
             } else if (rc == Q4_ERR_HMX_LOCK || rc == Q4_ERR_OOM_VTCM) {
                 rc = Q4_OK;
                 if (!l1_fwht64 && !l1_prescale16 && !swiglu_inplace) {
@@ -4408,10 +4593,11 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
                     (p->w.qtype == Q4_IMG_QT_FP8_E4M3 && (K & 63u) == 0u))) {
             rc = img_gemm_bf16_hmx(sess, &p->w, X, Y, y_split, y_split_stride,
                                    M, y_stride, accum, epi_mul, l1_prescale16,
-                                   swiglu_inplace, bias_p, override_scales_va64);
+                                   swiglu_inplace, do_gelu, bias_p, override_scales_va64);
             if (rc == Q4_OK) {
                 rows_done     = n_hmx;
                 bias_done_hmx = 1;
+                gelu_done_hmx = do_gelu;
             } else if (rc == Q4_ERR_HMX_LOCK || rc == Q4_ERR_OOM_VTCM) {
                 rc = Q4_OK;
                 rows_done = 0u;
@@ -4419,6 +4605,9 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
         }
     }
 #endif
+
+    /* When gelu_approx is fused in HMX (or full REF_C with !has_svd), rows_ref fuses bias+GELU too. */
+    const int ref_fuse_gelu = (do_gelu && !has_svd && (gelu_done_hmx || rows_done == 0u)) ? 1 : 0;
 
     /* If L1-fused prescale/FWHT fell back to REF/HVX tail, materialize DDR X cleanly */
     if (rc == Q4_OK && rows_done < N) {
@@ -4446,7 +4635,7 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
         }
         rc = img_gemm_rows_ref(sess, &p->w, X, Y, y_split, y_split_stride, M, y_stride,
                                rows_done, N - rows_done, accum, use_ref, epi_mul,
-                               swiglu_inplace, bias_p, override_scales_va64);
+                               swiglu_inplace, ref_fuse_gelu, bias_p, override_scales_va64);
     }
 
     if (rc == Q4_OK && has_svd && svd_done < N) {
@@ -4455,8 +4644,8 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
                                   p->svd_rank, p->svd_qtype, epi_mul);
     }
 
-    /* Optional FP32 bias addition (skipped when fused in HMX epilogue or swiglu_inplace!) */
-    if (rc == Q4_OK && bias_p != NULL && !swiglu_inplace) {
+    /* Optional FP32 bias addition (skipped when fused in HMX epilogue, swiglu, or ref_fuse_gelu!) */
+    if (rc == Q4_OK && bias_p != NULL && !swiglu_inplace && !ref_fuse_gelu) {
         if (!bias_done_hmx) {
             img_bias_add_job_t bj;
             bj.Y              = Y;
@@ -4479,6 +4668,21 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
         }
     }
 
+    /* Fallback post-pass GELU_approx only for W8A16/has_svd paths that did not fuse it in L1D. */
+    if (rc == Q4_OK && do_gelu && !gelu_done_hmx && !ref_fuse_gelu) {
+        img_gelu_post_job_t gj;
+        gj.Y              = Y;
+        gj.Y_split[0]     = y_split ? y_split[0] : NULL;
+        gj.Y_split[1]     = y_split ? y_split[1] : NULL;
+        gj.Y_split[2]     = y_split ? y_split[2] : NULL;
+        gj.y_split_stride = y_split_stride;
+        gj.M              = M;
+        gj.N              = N;
+        gj.y_stride       = y_stride;
+        gj.use_ref        = use_ref;
+        q4_img_pool_dispatch(sess, img_gelu_approx_post_worker, &gj);
+    }
+
     free(X_rot);
     free(X_scaled);
     return rc;
@@ -4495,6 +4699,19 @@ int q4_img_gemm_run_ex(q4_img_session_t *sess, const q4_img_gemm_params_t *p,
 
 int q4_img_gemm_run_swiglu_inplace(q4_img_session_t *sess, const q4_img_gemm_params_t *p) {
     return img_gemm_run_impl(sess, p, NULL, 0u, 1.0f, 1, 0ULL);
+}
+
+int q4_img_gemm_run_gelu(q4_img_session_t *sess, const q4_img_gemm_params_t *p) {
+    if (!sess || !p) return Q4_ERR_INVALID_ARG;
+    q4_img_gemm_params_t gp = *p;
+    gp.flags |= Q4_IMG_OP_FLAG_GELU_APPROX;
+    return img_gemm_run_impl(sess, &gp, NULL, 0u, 1.0f, 0, 0ULL);
+}
+
+int q4_img_gemm_run_ovsc(q4_img_session_t *sess, const q4_img_gemm_params_t *p,
+                         float *const y_split[3], uint32_t y_split_stride,
+                         uint64_t override_scales_va64) {
+    return img_gemm_run_impl(sess, p, y_split, y_split_stride, 1.0f, 0, override_scales_va64);
 }
 
 int q4_img_gemm_run_split3(q4_img_session_t *sess, const q4_img_gemm_params_t *p,
@@ -4566,6 +4783,7 @@ int q4_img_gemm_run_multi(q4_img_session_t *sess, const float *X, uint32_t M,
                           const q4_img_gemm_multi_out_t *outs, uint32_t n_outs,
                           uint32_t op_flags) {
     if (!sess || !X || M == 0u || !outs || n_outs == 0u) return Q4_ERR_INVALID_ARG;
+    if (__builtin_expect(q4_img_session_is_yielded(sess) != 0, 0)) return Q4_ERR_OOM_VTCM;
 #ifdef __hexagon__
     const int use_ref = (op_flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
     if (!use_ref && n_outs >= 2u && n_outs <= Q4_IMG_GEMM_MAX_MULTI_OUTS &&
@@ -4579,8 +4797,8 @@ int q4_img_gemm_run_multi(q4_img_session_t *sess, const float *X, uint32_t M,
                                 outs[0].w.scale_group == 0u) ? 1 : 0;
         const int is_fp8_rm  = (qt0 == Q4_IMG_QT_FP8_E4M3 && lm0 == Q4_LAYOUT_ROW_MAJOR &&
                                 outs[0].w.scale_group == 0u && M >= 32u) ? 1 : 0;
-        const int is_q8_t32  = (qt0 == Q4_QT_HVX_Q8_G64 && lm0 == Q4_LAYOUT_HVX_TILE32 &&
-                                M >= 32u) ? 1 : 0;
+        const int is_q8_t32  = ((qt0 == Q4_QT_HVX_Q8_G64 || qt0 == Q4_QT_HVX_W4_G64) &&
+                                lm0 == Q4_LAYOUT_HVX_TILE32 && M >= 32u) ? 1 : 0;
         int can_share = 0;
         if ((is_q8_row || is_fp8_rm) && (K0 & 127u) == 0u) can_share = 1;
         else if (is_q8_t32 && (K0 & 255u) == 0u)           can_share = 2;
@@ -4591,6 +4809,7 @@ int q4_img_gemm_run_multi(q4_img_session_t *sess, const float *X, uint32_t M,
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
                 if (w->is_va40 != 0u) return Q4_ERR_DMA_FAULT;
 #endif
+                if (outs[oi].swiglu_inplace && outs[oi].gelu_approx) return Q4_ERR_INVALID_ARG;
                 if (w->k_cols != K0 || w->qtype != qt0 || w->layout_mode != lm0 ||
                     w->scale_group != 0u || w->base_va64 == 0ULL ||
                     w->n_rows < 64u || (w->n_rows & 63u) != 0u ||
@@ -4633,7 +4852,9 @@ int q4_img_gemm_run_multi(q4_img_session_t *sess, const float *X, uint32_t M,
         gp.y_va     = (uint64_t)(uintptr_t)outs[oi].y;
         gp.m_tokens = M;
         gp.y_stride = outs[oi].y_stride ? outs[oi].y_stride : outs[oi].w.n_rows;
-        gp.flags    = op_flags | (outs[oi].accum ? Q4_IMG_OP_FLAG_ACCUM_Y : 0u);
+        gp.flags    = op_flags
+                    | (outs[oi].accum ? Q4_IMG_OP_FLAG_ACCUM_Y : 0u)
+                    | (outs[oi].gelu_approx ? Q4_IMG_OP_FLAG_GELU_APPROX : 0u);
         const float epi = (outs[oi].epilogue_mul != 0.0f) ? outs[oi].epilogue_mul : 1.0f;
         float *const *ys = (outs[oi].y_split_stride > 0u) ? outs[oi].y_split : NULL;
         int rc = img_gemm_run_impl(sess, &gp, ys, outs[oi].y_split_stride,

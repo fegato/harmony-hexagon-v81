@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// vk_qsa_tile_prefill.comp - Stage 2 (Prefill): GQA 8:1 Online-Softmax FlashAttention
+// streaming staged FP16 K & V 100% from on-chip VK_QCOM_tile_memory_heap GMEM SRAM!
+//
+// Workgroup organization (local_size_x = 256 = 4 Wave64 subgroups, requiredSubgroupSize=64):
+//   - Grid: ((M + 1) / 2, H_kv=2, 1)
+//   - 2 query tokens (m0, m1) x 8 GQA heads = 16 Q vectors per workgroup sharing ONE
+//     BK=4 LDS tile loaded cooperatively from on-chip GMEM -> 16x GMEM reuse!
+//   - Subgroup 0: m0, heads [0..3]; Subgroup 1: m0, heads [4..7]
+//   - Subgroup 2: m1, heads [0..3]; Subgroup 3: m1, heads [4..7]
+//   - Each Wave64 lane owns 4 dims (lane*4 .. lane*4+3) -> 40 float GPRs/thread (0 spills!).
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "vk_qsa_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint BK = 4u;
+
+shared float sh_k[BK][QSA_HEAD_DIM];
+shared float sh_v[BK][QSA_HEAD_DIM];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;           /* 0..3 */
+    const uint lane = gl_SubgroupInvocationID; /* 0..63 */
+
+    const uint kh     = gl_WorkGroupID.y;
+    const uint m_base = gl_WorkGroupID.x * 2u;
+    if (m_base >= pc.m_tokens || kh >= QSA_HEADS_KV) return;
+
+    const uint my_m_rel  = sg >> 1u; /* 0 or 1 */
+    const uint my_m_raw  = m_base + my_m_rel;
+    const bool my_m_valid = (my_m_raw < pc.m_tokens);
+    const uint my_m      = my_m_valid ? my_m_raw : (pc.m_tokens - 1u);
+    const uint h_base    = kh * QSA_GQA + (sg & 1u) * 4u;
+
+    const bool causal   = ((pc.flags & QSA_FLAG_CAUSAL)   != 0u);
+    const bool is_first = ((pc.flags & QSA_FLAG_IS_FIRST) != 0u);
+    const bool is_last  = ((pc.flags & QSA_FLAG_IS_LAST)  != 0u);
+
+    const uint my_q_pos  = pc.pos_start + my_m;
+    const uint max_m_wg  = min(m_base + 1u, pc.m_tokens - 1u);
+    const uint max_q_pos = pc.pos_start + max_m_wg;
+
+    /* Load 4 Q vectors (each vec4 at lane*4) into registers */
+    QsaVec4Ro q_buf = QsaVec4Ro(pc.q_bda);
+    const uint q_row0 = (my_m * QSA_HEADS_Q + h_base + 0u) * 64u + lane;
+    const uint q_row1 = q_row0 + 64u;
+    const uint q_row2 = q_row0 + 128u;
+    const uint q_row3 = q_row0 + 192u;
+
+    const vec4 q0 = q_buf.v[q_row0];
+    const vec4 q1 = q_buf.v[q_row1];
+    const vec4 q2 = q_buf.v[q_row2];
+    const vec4 q3 = q_buf.v[q_row3];
+
+    vec4  o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+    float rm0 = -3.402823466e+38, rm1 = -3.402823466e+38;
+    float rm2 = -3.402823466e+38, rm3 = -3.402823466e+38;
+    float rl0 = 0.0, rl1 = 0.0, rl2 = 0.0, rl3 = 0.0;
+
+    QsaVec4Rw o_buf  = QsaVec4Rw(pc.o_bda);
+    QsaVec2Rw ml_buf = QsaVec2Rw(pc.tile_bda + uint64_t(pc.aux_off_u32) * 4ul);
+
+    if (!is_first) {
+        o0 = o_buf.v[q_row0];
+        o1 = o_buf.v[q_row1];
+        o2 = o_buf.v[q_row2];
+        o3 = o_buf.v[q_row3];
+        const uint ml_base = my_m * QSA_HEADS_Q + h_base;
+        vec2 ml0 = ml_buf.v[ml_base + 0u]; rm0 = ml0.x; rl0 = ml0.y;
+        vec2 ml1 = ml_buf.v[ml_base + 1u]; rm1 = ml1.x; rl1 = ml1.y;
+        vec2 ml2 = ml_buf.v[ml_base + 2u]; rm2 = ml2.x; rl2 = ml2.y;
+        vec2 ml3 = ml_buf.v[ml_base + 3u]; rm3 = ml3.x; rl3 = ml3.y;
+    }
+
+    /* Causal workgroup-uniform early exit / loop bound */
+    uint t_limit = pc.kv_cnt;
+    if (causal) {
+        if (max_q_pos < pc.kv_off) {
+            t_limit = 0u;
+        } else {
+            uint max_t = (max_q_pos - pc.kv_off) + 1u;
+            if (max_t < t_limit) t_limit = max_t;
+        }
+    }
+
+    const uint tile_stride = pc.tile_stride;
+    const uint k_head_u32  = kh * tile_stride * 128u;
+    const uint v_head_u32  = (QSA_HEADS_KV + kh) * tile_stride * 128u;
+    QsaU32Ro   tile_u32    = QsaU32Ro(pc.tile_bda);
+
+    /* Each of 256 threads loads 2 uint32 pairs (= 4 dims) for 1 token in BK=4:
+     * tid in 0..255 -> bk_ld = tid >> 6 (0..3), d_quad = tid & 63 (0..63 -> dims [4*q..4*q+3]) */
+    const uint bk_ld    = tid >> 6u;
+    const uint dq_ld    = tid & 63u;
+    const uint d0_ld    = dq_ld * 4u;
+    const uint pair0_ld = dq_ld * 2u;
+
+    const float scale = pc.attn_scale;
+    const uint  d0_my = lane * 4u;
+
+    for (uint t0 = 0u; t0 < t_limit; t0 += BK) {
+        const uint t_ld = t0 + bk_ld;
+        if (t_ld < t_limit) {
+            const uint k_idx = k_head_u32 + t_ld * 128u + pair0_ld;
+            const uint v_idx = v_head_u32 + t_ld * 128u + pair0_ld;
+            const vec2 ka = unpackHalf2x16(tile_u32.v[k_idx]);
+            const vec2 kb = unpackHalf2x16(tile_u32.v[k_idx + 1u]);
+            const vec2 va = unpackHalf2x16(tile_u32.v[v_idx]);
+            const vec2 vb = unpackHalf2x16(tile_u32.v[v_idx + 1u]);
+            sh_k[bk_ld][d0_ld + 0u] = ka.x;
+            sh_k[bk_ld][d0_ld + 1u] = ka.y;
+            sh_k[bk_ld][d0_ld + 2u] = kb.x;
+            sh_k[bk_ld][d0_ld + 3u] = kb.y;
+            sh_v[bk_ld][d0_ld + 0u] = va.x;
+            sh_v[bk_ld][d0_ld + 1u] = va.y;
+            sh_v[bk_ld][d0_ld + 2u] = vb.x;
+            sh_v[bk_ld][d0_ld + 3u] = vb.y;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        const uint bn = min(BK, t_limit - t0);
+        for (uint bk = 0u; bk < bn; bk++) {
+            const uint kv_pos = pc.kv_off + t0 + bk;
+            /* Uniform across all 64 lanes of this subgroup! */
+            if (!causal || kv_pos <= my_q_pos) {
+                const vec4 kv = vec4(sh_k[bk][d0_my + 0u], sh_k[bk][d0_my + 1u],
+                                     sh_k[bk][d0_my + 2u], sh_k[bk][d0_my + 3u]);
+                const vec4 vv = vec4(sh_v[bk][d0_my + 0u], sh_v[bk][d0_my + 1u],
+                                     sh_v[bk][d0_my + 2u], sh_v[bk][d0_my + 3u]);
+
+                float s0 = qsa_sg64_sum(dot(q0, kv)) * scale;
+                float s1 = qsa_sg64_sum(dot(q1, kv)) * scale;
+                float s2 = qsa_sg64_sum(dot(q2, kv)) * scale;
+                float s3 = qsa_sg64_sum(dot(q3, kv)) * scale;
+
+                float mn0 = max(rm0, s0);
+                float a0  = (rl0 > 0.0) ? exp(rm0 - mn0) : 0.0;
+                float p0  = exp(s0 - mn0);
+                rl0 = rl0 * a0 + p0;
+                o0  = o0  * a0 + vv * p0;
+                rm0 = mn0;
+
+                float mn1 = max(rm1, s1);
+                float a1  = (rl1 > 0.0) ? exp(rm1 - mn1) : 0.0;
+                float p1  = exp(s1 - mn1);
+                rl1 = rl1 * a1 + p1;
+                o1  = o1  * a1 + vv * p1;
+                rm1 = mn1;
+
+                float mn2 = max(rm2, s2);
+                float a2  = (rl2 > 0.0) ? exp(rm2 - mn2) : 0.0;
+                float p2  = exp(s2 - mn2);
+                rl2 = rl2 * a2 + p2;
+                o2  = o2  * a2 + vv * p2;
+                rm2 = mn2;
+
+                float mn3 = max(rm3, s3);
+                float a3  = (rl3 > 0.0) ? exp(rm3 - mn3) : 0.0;
+                float p3  = exp(s3 - mn3);
+                rl3 = rl3 * a3 + p3;
+                o3  = o3  * a3 + vv * p3;
+                rm3 = mn3;
+            }
+        }
+        barrier();
+    }
+
+    if (my_m_valid) {
+        if (is_last) {
+            o_buf.v[q_row0] = (rl0 > 0.0) ? (o0 / rl0) : vec4(0.0);
+            o_buf.v[q_row1] = (rl1 > 0.0) ? (o1 / rl1) : vec4(0.0);
+            o_buf.v[q_row2] = (rl2 > 0.0) ? (o2 / rl2) : vec4(0.0);
+            o_buf.v[q_row3] = (rl3 > 0.0) ? (o3 / rl3) : vec4(0.0);
+        } else {
+            o_buf.v[q_row0] = o0;
+            o_buf.v[q_row1] = o1;
+            o_buf.v[q_row2] = o2;
+            o_buf.v[q_row3] = o3;
+            if (lane == 0u) {
+                const uint ml_base = my_m * QSA_HEADS_Q + h_base;
+                ml_buf.v[ml_base + 0u] = vec2(rm0, rl0);
+                ml_buf.v[ml_base + 1u] = vec2(rm1, rl1);
+                ml_buf.v[ml_base + 2u] = vec2(rm2, rl2);
+                ml_buf.v[ml_base + 3u] = vec2(rm3, rl3);
+            }
+        }
+    }
+}

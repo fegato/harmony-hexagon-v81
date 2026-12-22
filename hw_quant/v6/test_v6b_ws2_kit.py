@@ -244,6 +244,51 @@ class TestBuildMonotonicPlusV6B(unittest.TestCase):
             self.assertEqual(rep["monotonic_downgrades_vs_v5a"], 0)
             self.assertLessEqual(rep["projected_v6b_q4rm_bytes"], p6b.V5A_SHIPPED_Q4RM_BYTES)
 
+    def test_single_domain_sensitivity_without_domain_units_key(self) -> None:
+        v5a_wm = V5_DIR / "auto_width_map_v5a.json"
+        self.assertTrue(v5a_wm.is_file(), f"Missing real V5-A floor: {v5a_wm}")
+
+        sens = tv6._make_synthetic_sens()
+        sens["domains"] = ["general"]
+        sens.pop("domain_units", None)
+        base_rc = next(iter(sens["route_counts"].values()))
+        sens["route_counts"] = {"general": {lid: list(c) for lid, c in base_rc.items()}}
+
+        v5_floor, _ = bmp._load_v5a_expert_floor(v5a_wm)
+        spiked: list[tuple[int, int]] = []
+        re_map: dict[str, dict[str, dict[str, list[float]]]] = {
+            "gate_up": {"general": {}},
+            "down": {"general": {}},
+        }
+        for lid in range(40):
+            re_map["gate_up"]["general"][str(lid)] = [1.0] * 256
+            re_map["down"]["general"][str(lid)] = [1.0] * 256
+            if lid >= 36:
+                picked = [e for e in range(256) if v5_floor[(lid, "down", e)] == "2"][:2]
+                for e in picked:
+                    spiked.append((lid, e))
+                    re_map["down"]["general"][str(lid)][e] = 12.0
+        sens["routed_energy"] = re_map
+
+        fitq_wm, repack_map, rep = bmp.build_monotonic_plus_v6b(
+            sens,
+            v5a_width_map_path=v5a_wm,
+            v5a_report_path=None,
+            drop_w1_sign=True,
+        )
+        self.assertEqual(fitq_wm["format"], "qf-widthmap/1")
+        self.assertEqual(len(fitq_wm["groups"]), 20_902)
+        self.assertEqual(rep["monotonic_downgrades_vs_v5a"], 0)
+        self.assertGreater(rep["promoted_over_v5a_count"], 0)
+        self.assertLessEqual(rep["projected_v6b_q4rm_bytes"], p6b.V5A_SHIPPED_Q4RM_BYTES)
+        self.assertGreaterEqual(rep["tail_floor_pinned_count"], len(spiked))
+        for lid, e in spiked:
+            tok = fitq_wm["groups"][f"model.language_model.layers.{lid}.mlp.experts.{e}.down"]
+            self.assertGreaterEqual(bmp.CODE_RANK[tok], bmp.CODE_RANK["2.5"])
+        self.assertIn("general", rep["per_domain_expert_kl_delta_pct"])
+        self.assertLess(rep["per_domain_expert_kl_delta_pct"]["general"], 0.0)
+        self.assertGreater(repack_map["demoted_tensor_count"], 100)
+
 
 class TestPatchFitqAcWs28xV100(unittest.TestCase):
     @staticmethod

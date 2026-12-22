@@ -77,7 +77,7 @@ typedef struct q4_vis_encode_opts_s {
     bool             override_min_pixels; /* true allows min_pixels=0 (e.g. 224x224 golden!) */
     bool             verify_crc;          /* verify header+dir CRC (default true via defaults) */
     bool             verify_tensor_crc;   /* additionally verify all 333 tensor CRCs */
-    bool             merger_gelu_tanh;    /* #383: set Q4_VIS_ENC_FLAG_GELU_TANH on NPU (default false = exact erf GELU) */
+    bool             merger_gelu_tanh;    /* #383: use gelu_pytorch_tanh in merger on CPU & NPU (default false = exact erf GELU) */
     bool             dsp_ref_c;           /* #383: set Q4_STEP_FLAG_REF_C_KERNELS on NPU ViT */
     bool             cpu_ref_mode;        /* #383: disable NPU dispatch (force CPU ref) */
     bool             verbose;
@@ -154,22 +154,74 @@ typedef struct q4_vis_span_s {
 } q4_vis_span_t;
 
 /*
+ * Options for q4_vis_build_pos3d_ex() / q4_vis_map_prompt_embs_ex() matching
+ * Qwen4 official 3D M-RoPE semantics (dual image/video queues, <|vision_start|>
+ * enforcement, whole-run and timestamp-delimited per-temporal-patch video runs).
+ */
+typedef struct q4_vis_mrope_opts_s {
+    int32_t  tok_vision_start;   /* default Q4_VIS_TOK_VISION_START (248053) */
+    int32_t  tok_image_pad;      /* default Q4_VIS_TOK_IMAGE_PAD    (248056) */
+    int32_t  tok_video_pad;      /* default Q4_VIS_TOK_VIDEO_PAD    (248057) */
+    uint32_t out_dim;            /* embedding row stride in floats; 0 -> Q4_VIS_OUT_HIDDEN_SIZE */
+    bool     allow_trailing_pad; /* false enforces QWEN4_VISION_SPEC §5.2 (no trailing pad) */
+} q4_vis_mrope_opts_t;
+
+void q4_vis_mrope_opts_default(q4_vis_mrope_opts_t *opts);
+
+/*
  * Populate `out_pos3d[n_tok * 3]` ({t, h, w} per token) and `*out_mrope_delta` (= p_end - n_tok).
- * Validates: exact `ny * nx` run length per image, count of runs == n_spans,
- * and `tokens[n_tok - 1] != Q4_VIS_TOK_IMAGE_PAD`. Returns 0 on success, -1 on error.
+ * Supports both <|image_pad|> (248056) and <|video_pad|> (248057), whole-run (grid_t > 1) and
+ * timestamp-delimited per-temporal-patch video runs, enforces <|vision_start|> before every
+ * visual run, rejects interrupted video runs, and rejects prompts ending in a pad token.
+ * Returns 0 on success, -1 on error.
  */
 int q4_vis_build_pos3d(const int32_t *tokens, uint32_t n_tok,
                        const q4_vis_span_t *spans, uint32_t n_spans,
                        int32_t *out_pos3d, int32_t *out_mrope_delta);
 
 /*
+ * Extended 3D M-RoPE position builder with independent image_spans[] and video_spans[] queues
+ * (safe for arbitrarily interleaved image + video prompts, whole-run & timestamped video runs,
+ * custom token IDs, and optional trailing-pad handling via `opts`). Returns 0 on success, -1 on error.
+ */
+int q4_vis_build_pos3d_ex(const int32_t *tokens, uint32_t n_tok,
+                          const q4_vis_span_t *image_spans, uint32_t n_image_spans,
+                          const q4_vis_span_t *video_spans, uint32_t n_video_spans,
+                          const q4_vis_mrope_opts_t *opts,
+                          int32_t *out_pos3d, int32_t *out_mrope_delta);
+
+/*
  * Build flat per-prompt override array for prefill: maps each prompt index `i` where
- * `tokens[i] == Q4_VIS_TOK_IMAGE_PAD` to the matching row pointer in `spans[s].emb`,
- * leaving text positions NULL. Returns total image tokens matched, or -1 on mismatch.
+ * `tokens[i]` is <|image_pad|> or <|video_pad|> to the matching row pointer in `spans[s].emb`,
+ * supporting both whole-run and timestamp-delimited per-temporal-patch video runs and
+ * leaving text positions NULL. Returns total visual tokens matched, or -1 on mismatch.
  */
 int q4_vis_map_prompt_embs(const int32_t *tokens, uint32_t n_tok,
                            const q4_vis_span_t *spans, uint32_t n_spans,
                            const float **out_row_ptrs);
+
+/*
+ * Extended per-prompt embedding mapper paired with q4_vis_build_pos3d_ex(): consumes independent
+ * image_spans[] and video_spans[] queues in placeholder order, supports unexpanded grid_t > 1
+ * video spans across both whole-run and timestamped runs, and uses `opts->out_dim` stride.
+ * Returns total visual tokens matched, or -1 on error/mismatch.
+ */
+int q4_vis_map_prompt_embs_ex(const int32_t *tokens, uint32_t n_tok,
+                              const q4_vis_span_t *image_spans, uint32_t n_image_spans,
+                              const q4_vis_span_t *video_spans, uint32_t n_video_spans,
+                              const q4_vis_mrope_opts_t *opts,
+                              const float **out_row_ptrs);
+
+/*
+ * Qwen4 interleaved 3D M-RoPE phase & head rotation (rotary_dim=64, section=[11,11,10],
+ * theta=10,000,000.0): pair%3==0 -> pos_t (11), pair%3==1 -> pos_h (11), pair%3==2 -> pos_w (10).
+ * q4_vis_mrope_rotate_head() applies NeoX split-half rotation to head[0..63], leaving [64..head_dim)
+ * untouched. Rejects negative coordinates or head_dim < 64. Returns 0 on success, -1 on error.
+ */
+int q4_vis_mrope_phase(int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                       float out_cos[32], float out_sin[32]);
+int q4_vis_mrope_rotate_head(float *head, uint32_t head_dim,
+                             int32_t pos_t, int32_t pos_h, int32_t pos_w);
 
 /* ============================================================================
  * Native Video Encoding & Zero-DT_NEEDED Frame Extraction (v47)
@@ -207,6 +259,10 @@ int  q4_vis_prepare_video_patches(const char *q4v_path,
                                   const q4_vis_image_t *frames, uint32_t n_frames,
                                   const q4_vis_encode_opts_t *opts,
                                   q4_vis_patches_t *out);
+int  q4_vis_encode_video_patches(const char *q4v_path,
+                                 const q4_vis_patches_t *vp,
+                                 const q4_vis_encode_opts_t *opts,
+                                 q4_vis_emb_t *out);
 int  q4_vis_encode_video_frames(const char *q4v_path,
                                 const q4_vis_image_t *frames, uint32_t n_frames,
                                 const q4_vis_encode_opts_t *opts,

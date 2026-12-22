@@ -28,6 +28,10 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "agent_pool.h"
+#include "sam_spec.h"
+#include "thermal_guard.h"
+#include "q4_kv_streamer.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -90,6 +94,11 @@ extern int q4_engine_two_pass_dense_post(q4_engine_ctx_t *ctx, const q4_cmd_t *c
 /* Wave-15A-2 (#728/#731): weak-bound fused COMMIT_STATE + DFLASH2_CONTEXT + DFLASH2_DRAFT (OP=19).
  * Resolves NULL on older libq4_host_ref.a (automatic 3-op fallback) and auto-activates once arm32a links. */
 extern int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) __attribute__((weak));
+/* Wave-4E (#1452): weak-bound multi-agent DSP entry points (OP=40/41/42).
+ * Links cleanly with 0 errors against older libq4_host_ref.a and auto-activates live W4E-3. */
+extern int q4_engine_agent_slot_bind(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) __attribute__((weak));
+extern int q4_engine_agent_microbatch(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) __attribute__((weak));
+extern int q4_engine_agent_resume_layer(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) __attribute__((weak));
 #endif
 
 /* Safe margin under verified 3.50 GiB simultaneous 32-bit DSP VA limit */
@@ -325,6 +334,9 @@ const char *q4_spec_to_str(q4_spec_mode_t m) {
         case Q4_SPEC_MTP:     return "mtp";
         case Q4_SPEC_DFLASH2: return "dflash2";
         case Q4_SPEC_NGRAM:   return "ngram";
+        case Q4_SPEC_SAM:     return "sam";
+        case Q4_SPEC_DMTP:    return "dmtp";
+        case Q4_SPEC_DFLY2:   return "dfly2";
         case Q4_SPEC_AUTO:
         default:              return "auto";
     }
@@ -338,6 +350,15 @@ bool q4_spec_from_str(const char *s, q4_spec_mode_t *out) {
     if (strcasecmp(s, "mtp") == 0) { *out = Q4_SPEC_MTP; return true; }
     if (strcasecmp(s, "dflash2") == 0 || strcasecmp(s, "dflash") == 0) {
         *out = Q4_SPEC_DFLASH2; return true;
+    }
+    if (strcasecmp(s, "dmtp") == 0) {
+        *out = Q4_SPEC_DMTP; return true;
+    }
+    if (strcasecmp(s, "dfly2") == 0 || strcasecmp(s, "q4dy") == 0) {
+        *out = Q4_SPEC_DFLY2; return true;
+    }
+    if (strcasecmp(s, "sam") == 0) {
+        *out = Q4_SPEC_SAM; return true;
     }
     if (strcasecmp(s, "ngram") == 0 || strcasecmp(s, "suffix") == 0) {
         *out = Q4_SPEC_NGRAM; return true;
@@ -503,6 +524,106 @@ bool q4_arm64_has_i8mm(void) {
 #endif
 }
 
+/* #1689 D6c (hyperflare#1293): ARM64 HWCAP_EVTSTRM / HWCAP2_WFXT detection + WFE/WFET wait */
+bool q4_arm64_has_evtstrm(void) {
+#if defined(__aarch64__) && !defined(Q4_NO_ASM) && (defined(__linux__) || defined(__ANDROID__))
+    static _Atomic int s_has_evtstrm = -1;
+    int v = atomic_load_explicit(&s_has_evtstrm, memory_order_relaxed);
+    if (v < 0) {
+        unsigned long hw = getauxval(16 /* AT_HWCAP */);
+        v = ((hw & (1UL << 2 /* HWCAP_EVTSTRM */)) != 0UL) ? 1 : 0;
+        atomic_store_explicit(&s_has_evtstrm, v, memory_order_relaxed);
+    }
+    return v != 0;
+#else
+    return false;
+#endif
+}
+
+bool q4_arm64_has_wfxt(void) {
+#if defined(__aarch64__) && !defined(Q4_NO_ASM) && (defined(__linux__) || defined(__ANDROID__))
+    static _Atomic int s_has_wfxt = -1;
+    int v = atomic_load_explicit(&s_has_wfxt, memory_order_relaxed);
+    if (v < 0) {
+        unsigned long hw2 = getauxval(26 /* AT_HWCAP2 */);
+        v = ((hw2 & (1UL << 31 /* HWCAP2_WFXT */)) != 0UL) ? 1 : 0;
+        atomic_store_explicit(&s_has_wfxt, v, memory_order_relaxed);
+    }
+    return v != 0;
+#else
+    return false;
+#endif
+}
+
+uint64_t q4_arm64_wfe_wait_u64_eq(const volatile uint64_t *addr,
+                                  uint64_t expected_val,
+                                  uint64_t max_wait_ns) {
+    if (!addr) return expected_val;
+    uint64_t cur = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+    if (cur != expected_val || max_wait_ns == 0ULL) return cur;
+
+    const uint64_t t0 = q4_now_ns();
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+    if (q4_arm64_has_wfxt()) {
+        uint64_t freq = 0ULL;
+        uint64_t cnt0 = 0ULL;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt0));
+        if (freq > 0ULL) {
+            uint64_t ticks = (max_wait_ns / 1000000000ULL) * freq
+                           + ((max_wait_ns % 1000000000ULL) * freq + 999999999ULL) / 1000000000ULL;
+            if (ticks == 0ULL) ticks = 1ULL;
+            const uint64_t deadline = cnt0 + ticks;
+            for (;;) {
+                uint64_t val = 0ULL;
+                __asm__ volatile("ldaxr %0, [%1]" : "=&r"(val) : "r"(addr) : "memory");
+                if (val != expected_val) {
+                    __asm__ volatile("clrex" ::: "memory");
+                    return val;
+                }
+                uint64_t now_cnt = 0ULL;
+                __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now_cnt));
+                if (now_cnt >= deadline) {
+                    __asm__ volatile("clrex" ::: "memory");
+                    return __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+                }
+                register uint64_t x0 __asm__("x0") = deadline;
+                /* ARMv8.7-A WFET X0 encoding: 0xd5031000 (runtime-gated by HWCAP2_WFXT) */
+                __asm__ volatile(".inst 0xd5031000" : : "r"(x0) : "memory");
+            }
+        }
+    }
+    if (q4_arm64_has_evtstrm()) {
+        __asm__ volatile("sevl" ::: "memory");
+        for (;;) {
+            uint64_t val = 0ULL;
+            __asm__ volatile("ldaxr %0, [%1]" : "=&r"(val) : "r"(addr) : "memory");
+            if (val != expected_val) {
+                __asm__ volatile("clrex" ::: "memory");
+                return val;
+            }
+            if (q4_now_ns() - t0 >= max_wait_ns) {
+                __asm__ volatile("clrex" ::: "memory");
+                return __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+            }
+            __asm__ volatile("wfe" ::: "memory");
+        }
+    }
+#endif
+    for (;;) {
+        cur = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+        if (cur != expected_val) return cur;
+        uint64_t elapsed = q4_now_ns() - t0;
+        if (elapsed >= max_wait_ns) return cur;
+        uint64_t rem = max_wait_ns - elapsed;
+        if (rem > 25000ULL) rem = 25000ULL;
+        struct timespec ts;
+        ts.tv_sec  = (time_t)(rem / 1000000000ULL);
+        ts.tv_nsec = (long)(rem % 1000000000ULL);
+        nanosleep(&ts, NULL);
+    }
+}
+
 #if !defined(Q4_ANDROID_APK_DLOPEN)
 bool q4_fastrpc_dl_available(void) {
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
@@ -522,6 +643,31 @@ size_t q4_page_align_bytes(void) {
         atomic_store_explicit(&s_align, a, memory_order_relaxed);
     }
     return a;
+}
+
+/* #1413 (ggml-org/llama.cpp#32992): page-aligned POSIX_FADV_DONTNEED so buffered weight/metadata
+ * reads never pin multi-GB copies in Linux page cache and trigger Android ZRAM / lmkd. */
+int q4_fadvise_dontneed(int fd, uint64_t off, uint64_t len) {
+    if (fd < 0) return -1;
+#if defined(POSIX_FADV_DONTNEED)
+    if (len == 0ULL) {
+        return posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+    const uint64_t pa = (uint64_t)q4_page_align_bytes();
+    const uint64_t mask = (pa >= 4096ULL && (pa & (pa - 1ULL)) == 0ULL) ? (pa - 1ULL) : 4095ULL;
+    const uint64_t a_off = off & ~mask;
+    const uint64_t end = off + len;
+    if (end < off) {
+        return posix_fadvise(fd, (off_t)a_off, 0, POSIX_FADV_DONTNEED);
+    }
+    const uint64_t a_end = (end + mask) & ~mask;
+    const uint64_t a_len = (a_end > a_off) ? (a_end - a_off) : 0ULL;
+    return posix_fadvise(fd, (off_t)a_off, (off_t)a_len, POSIX_FADV_DONTNEED);
+#else
+    (void)off;
+    (void)len;
+    return 0;
+#endif
 }
 
 const char *q4_loop_mode_to_str(q4_loop_mode_t m) {
@@ -771,14 +917,17 @@ int q4_probe_device_json(const char *dsp_lib_dir, char *out, size_t cap) {
     const bool dsp_dev     = q4_probe_dsp_device_paths(kDspDevs, 4u);
     bool skel_found = false;
     if (dsp_lib_dir && dsp_lib_dir[0]) {
+        static const char *const kSkelNames[3] = {
+            "libq4_dsp_skel.so",
+            "libq4_dsp_skel_v79.so",
+            "libq4_dsp_skel_v85.so"
+        };
         char skel_path[512];
-        int pn = snprintf(skel_path, sizeof(skel_path), "%s/libq4_dsp_skel.so", dsp_lib_dir);
-        if (pn > 0 && (size_t)pn < sizeof(skel_path) && access(skel_path, R_OK) == 0) {
-            skel_found = true;
-        } else {
-            pn = snprintf(skel_path, sizeof(skel_path), "%s/libq4_dsp_skel_v79.so", dsp_lib_dir);
+        for (size_t si_i = 0u; si_i < 3u; si_i++) {
+            int pn = snprintf(skel_path, sizeof(skel_path), "%s/%s", dsp_lib_dir, kSkelNames[si_i]);
             if (pn > 0 && (size_t)pn < sizeof(skel_path) && access(skel_path, R_OK) == 0) {
                 skel_found = true;
+                break;
             }
         }
     }
@@ -971,18 +1120,22 @@ int q4_probe_npu_fastrpc(const char *dsp_lib_dir, char *out, size_t cap) {
         (void)setenv("ADSP_LIBRARY_PATH", envbuf, 1);
         (void)setenv("CDSP_LIBRARY_PATH", envbuf, 1);
 
+        static const char *const kSkelNames[3] = {
+            "libq4_dsp_skel.so",
+            "libq4_dsp_skel_v79.so",
+            "libq4_dsp_skel_v85.so"
+        };
         char skel_path[512];
-        int pn = snprintf(skel_path, sizeof(skel_path), "%s/libq4_dsp_skel.so", dsp_lib_dir);
-        if (pn > 0 && (size_t)pn < sizeof(skel_path) && access(skel_path, R_OK) == 0) {
-            r.dsp_skel_found = true;
-        } else {
-            pn = snprintf(skel_path, sizeof(skel_path), "%s/libq4_dsp_skel_v79.so", dsp_lib_dir);
+        for (size_t si_i = 0u; si_i < 3u; si_i++) {
+            int pn = snprintf(skel_path, sizeof(skel_path), "%s/%s", dsp_lib_dir, kSkelNames[si_i]);
             if (pn > 0 && (size_t)pn < sizeof(skel_path) && access(skel_path, R_OK) == 0) {
                 r.dsp_skel_found = true;
+                break;
             }
         }
     } else if (access("/vendor/dsp/cdsp/libq4_dsp_skel.so", R_OK) == 0 ||
-               access("/vendor/dsp/cdsp/libq4_dsp_skel_v79.so", R_OK) == 0) {
+               access("/vendor/dsp/cdsp/libq4_dsp_skel_v79.so", R_OK) == 0 ||
+               access("/vendor/dsp/cdsp/libq4_dsp_skel_v85.so", R_OK) == 0) {
         r.dsp_skel_found = true;
     }
 
@@ -1065,17 +1218,17 @@ int q4_probe_npu_fastrpc(const char *dsp_lib_dir, char *out, size_t cap) {
         }
 
         const char *probe_uri = q4_dsp_URI "&_dom=cdsp";
-        bool tried_v79_uri = false;
-        if (probe_is_v79 && dsp_lib_dir && dsp_lib_dir[0]) {
-            char v79_p[512];
-            int vn = snprintf(v79_p, sizeof(v79_p), "%s/libq4_dsp_skel_v79.so", dsp_lib_dir);
-            if (vn > 0 && (size_t)vn < sizeof(v79_p) && access(v79_p, R_OK) == 0) {
-                probe_uri = "file:///libq4_dsp_skel_v79.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
-                tried_v79_uri = true;
-            }
+        bool tried_alt_uri = false;
+        const char *sel_skel = q4_arch_select_skel_name(probe_arch, probe_hvx, dsp_lib_dir);
+        if (strcmp(sel_skel, "libq4_dsp_skel_v79.so") == 0) {
+            probe_uri = "file:///libq4_dsp_skel_v79.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+            tried_alt_uri = true;
+        } else if (strcmp(sel_skel, "libq4_dsp_skel_v85.so") == 0) {
+            probe_uri = "file:///libq4_dsp_skel_v85.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+            tried_alt_uri = true;
         }
         rc = q4_dsp_open(probe_uri, &h);
-        if (rc != 0 && tried_v79_uri) {
+        if (rc != 0 && tried_alt_uri) {
             rc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &h);
         }
         if (rc != 0) {
@@ -1301,9 +1454,23 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->prefill_mode      = Q4_PREFILL_CHUNKED; /* Wave-13B: opt-in two-pass; 0% change to default */
     cfg->k_super           = 0u;                 /* #900: 0 = auto (2048 on >=13 GiB w/ K2048 cap, else 1024) */
     cfg->gdn_hmx_pp        = true;               /* #900: Engine v1.1.0 GDN HMX PP ON by default (--no-gdn-hmx-pp to disable) */
+    cfg->hmx_dense_low_m   = false;              /* #1643 EG-A3b: Opt-in low-M (>=4) dense HMX gate (def OFF = 0 change!) */
+    cfg->hmx_dense_low_m_explicit = false;
     cfg->gpu_pass_b        = false;              /* #916: Engine v1.2.0 Pass B NPU||Adreno CoopMat FP16 (opt-in, def OFF) */
     cfg->gpu_pass_b_frac   = Q4_GPU_PASS_B_FRAC_DEFAULT; /* #944: 34% GPU / 66% NPU balanced split */
     cfg->prefetch_d05      = Q4_D05_OFF;         /* #965: Engine v1.3.0 D0.5 adaptive UFS prefetch (def OFF until silicon gate) */
+    cfg->gdn_state_q8_mode = Q4_GDN_Q8_AUTO;     /* #1669 EG-B8: B=1 strictly FP32; B>=4 multi-slot auto q8_0 compaction */
+    cfg->gdn_state_q8_explicit = false;
+    cfg->kv_grow_hot_reserve_frac = 0.35;        /* #1693 (Strata#8399): --kv-grow hot MoE Zipf retention floor (35%) */
+    cfg->gpu_prefill_stripe = false;             /* #1693 P3: opt-in 256-tok striped Vulkan prefill overlap */
+    cfg->gpu_prefill_stripe_explicit = false;
+    cfg->prefix_coarse_stride = Q4_PREFIX_COARSE_STRIDE_DEFAULT; /* #1718 EG-B10: 512-tok coarse boundary */
+    cfg->prefix_coarse_stride_explicit = false;
+    cfg->vk_qsa_tile = false;                    /* #1718 EG-B11: opt-in VK_QCOM_tile_memory_heap QSA */
+    cfg->vk_qsa_tile_explicit = false;
+    cfg->dfly2_path = NULL;                      /* #1744 EG-B5: optional Q4DY DFly2 zero-KV QSA drafter */
+    cfg->dfly2_shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M; /* 64 (validated 100.00% AL retention) */
+    cfg->dfly2_shortlist_m_explicit = false;
 }
 
 int q4_moe_resolve_routing(uint8_t req_top_k, uint8_t req_cal, bool cal_explicit,
@@ -1436,6 +1603,7 @@ static void od_slice_run_loop(od_slice_job_t *j, uint8_t *bounce) {
 }
 
 static void *od_slice_worker_fn(void *arg) {
+    (void)q4_thread_pin_non_prime(true);
     od_slice_job_t *j = (od_slice_job_t *)arg;
     void *mem = NULL;
     if (posix_memalign(&mem, q4_page_align_bytes(), j->chunk_bytes) != 0 || !mem) {
@@ -1519,10 +1687,7 @@ int q4_load_file_slice_clean_ex(const char *path, uint64_t file_off,
                                     if (tr == 0) { body_ok = false; break; }
                                     tdone += (size_t)tr;
                                 }
-#if defined(POSIX_FADV_DONTNEED)
-                                (void)posix_fadvise(fd_t, (off_t)(file_off + aligned_bytes),
-                                                    (off_t)rem, POSIX_FADV_DONTNEED);
-#endif
+                                (void)q4_fadvise_dontneed(fd_t, file_off + aligned_bytes, rem);
                                 close(fd_t);
                             } else {
                                 body_ok = false;
@@ -1555,9 +1720,7 @@ int q4_load_file_slice_clean_ex(const char *path, uint64_t file_off,
                 close(fd); return -1;
             }
             if (r == 0) { close(fd); return -1; }
-#if defined(POSIX_FADV_DONTNEED)
-            (void)posix_fadvise(fd, (off_t)(file_off + done), r, POSIX_FADV_DONTNEED);
-#endif
+            (void)q4_fadvise_dontneed(fd, file_off + done, (uint64_t)r);
             done += (size_t)r;
         }
         close(fd);
@@ -1581,18 +1744,68 @@ static int load_file_slice_clean(const char *path, uint64_t file_off,
 }
 
 /* ============================================================================
- * Persistent SPSC IPC Ring Submit + Concurrent Miss-Mailbox / KV Paging Pump
+ * #1752 EG-B5 DFly2: Host O_DIRECT token_embd Mailbox Service (Q4_MB_FLAG_EMBD_FETCH)
+ * Reads FP32 token_embd[mb->layer_id][0..Q4_HIDDEN_SIZE-1] into &mb->entries[0]
+ * (8,192 B == sizeof(mb->entries)) and release-acks host_ack_seq with DSB OSH.
+ * ============================================================================ */
+int q4_mb_serve_embd_fetch(q4_engram_ctx_t *engram, q4_miss_mailbox_t *mb) {
+    if (!mb) return -1;
+    const uint64_t rseq = __atomic_load_n(&mb->dsp_req_seq, __ATOMIC_ACQUIRE);
+    const uint64_t aseq = __atomic_load_n(&mb->host_ack_seq, __ATOMIC_RELAXED);
+    if (rseq == aseq) return 0;
+
+    const uint32_t tok_u = mb->layer_id;
+    const uint32_t h_dim = mb->n_misses;
+    int rc     = -1;
+    int err_no = 0;
+
+    if (!engram) {
+        err_no = ENODEV;
+    } else if (h_dim != Q4_HIDDEN_SIZE ||
+               (size_t)h_dim * sizeof(float) > sizeof(mb->entries) ||
+               tok_u > (uint32_t)INT32_MAX) {
+        err_no = EINVAL;
+    } else {
+        const uint32_t edim   = q4_engram_embd_dim(engram);
+        const uint32_t evocab = q4_engram_embd_vocab(engram);
+        if (edim == 0u) {
+            err_no = ENODEV;
+        } else if (edim != h_dim) {
+            err_no = EINVAL;
+        } else if (evocab > 0u && tok_u >= evocab) {
+            err_no = ERANGE;
+        } else {
+            const int32_t tok_id = (int32_t)tok_u;
+            float *dst = (float *)(void *)&mb->entries[0];
+            rc = q4_engram_read_token_embd(engram, &tok_id, 1u, dst, NULL);
+            if (rc != 0) err_no = EIO;
+        }
+    }
+
+    if (rc != 0) {
+        __atomic_fetch_add(&mb->host_err_count, 1u, __ATOMIC_RELAXED);
+        mb->host_last_errno = err_no ? err_no : EIO;
+    }
+    q4_arm64_dsb_osh();
+    __atomic_store_n(&mb->host_ack_seq, rseq, __ATOMIC_RELEASE);
+    q4_arm64_dsb_osh();
+    return rc;
+}
+
+/* ============================================================================
+ * Persistent SPSC IPC Ring Submit + Concurrent Miss-Mailbox / KV / EmbD Pump
  * Used by BOTH live Hexagon DSP AND in-process unit-test loopback!
  * ============================================================================ */
-int q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
-                                   q4_expert_cache_t *ec,
-                                   q4_kv_paging_host_ctx_t *kv_mb_ctx,
-                                   const q4_cmd_t *cmd,
-                                   q4_cpl_t *out_cpl,
-                                   _Atomic bool *abort_flag,
-                                   const _Atomic bool *loop_exited,
-                                   const _Atomic int *loop_rc,
-                                   uint64_t timeout_ms) {
+int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
+                                     q4_expert_cache_t *ec,
+                                     q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                     q4_engram_ctx_t *engram,
+                                     const q4_cmd_t *cmd,
+                                     q4_cpl_t *out_cpl,
+                                     _Atomic bool *abort_flag,
+                                     const _Atomic bool *loop_exited,
+                                     const _Atomic int *loop_rc,
+                                     uint64_t timeout_ms) {
     if (!ring || !cmd) return Q4_ERR_INVALID_ARG;
     if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
         int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
@@ -1635,12 +1848,14 @@ int q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
     uint32_t spins = 0;
     for (;;) {
         bool did_work = false;
-        if (ec || kv_mb_ctx) {
+        if (ec || kv_mb_ctx || engram) {
             uint64_t rseq = __atomic_load_n(&ring->miss_mb.dsp_req_seq, __ATOMIC_ACQUIRE);
             uint64_t aseq = __atomic_load_n(&ring->miss_mb.host_ack_seq, __ATOMIC_RELAXED);
             if (rseq != aseq) {
                 uint32_t rflags = __atomic_load_n(&ring->miss_mb.req_flags, __ATOMIC_ACQUIRE);
-                if (rflags & (Q4_MB_FLAG_KV_EVICT | Q4_MB_FLAG_KV_FETCH)) {
+                if (rflags & Q4_MB_FLAG_EMBD_FETCH) {
+                    (void)q4_mb_serve_embd_fetch(engram, &ring->miss_mb);
+                } else if (rflags & (Q4_MB_FLAG_KV_EVICT | Q4_MB_FLAG_KV_FETCH)) {
                     (void)q4_kv_serve_mailbox(kv_mb_ctx, &ring->miss_mb);
                 } else if (ec) {
                     (void)q4_ecache_serve_mailbox(ec, &ring->miss_mb);
@@ -1722,10 +1937,28 @@ int q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
         }
 
         if (++spins > 2000u) {
-            struct timespec ts = { 0, 25000 }; /* 25 us gentle backoff when idle */
-            nanosleep(&ts, NULL);
+            if (q4_arm64_has_wfxt() || q4_arm64_has_evtstrm()) {
+                /* #1689 D6c (hyperflare#1293): Low-power coherent WFE/WFET wait (25 us cap) */
+                (void)q4_arm64_wfe_wait_u64_eq(&ring->cpl_head, chead, 25000ULL);
+            } else {
+                struct timespec ts = { 0, 25000 }; /* 25 us gentle backoff when idle */
+                nanosleep(&ts, NULL);
+            }
         }
     }
+}
+
+int q4_ipc_ring_submit_and_pump_kv(q4_ipc_ring_t *ring,
+                                   q4_expert_cache_t *ec,
+                                   q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                   const q4_cmd_t *cmd,
+                                   q4_cpl_t *out_cpl,
+                                   _Atomic bool *abort_flag,
+                                   const _Atomic bool *loop_exited,
+                                   const _Atomic int *loop_rc,
+                                   uint64_t timeout_ms) {
+    return q4_ipc_ring_submit_and_pump_full(ring, ec, kv_mb_ctx, NULL, cmd, out_cpl,
+                                            abort_flag, loop_exited, loop_rc, timeout_ms);
 }
 
 int q4_ipc_ring_submit_and_pump_ex(q4_ipc_ring_t *ring,
@@ -2149,6 +2382,7 @@ static int sc_pread_all(int fd, uint64_t off, uint8_t *dst, size_t len) {
         if (r == 0) return -1;
         got += (size_t)r;
     }
+    if (got > 0u) (void)q4_fadvise_dontneed(fd, off, (uint64_t)got);
     return 0;
 }
 
@@ -2245,7 +2479,7 @@ int q4_dense_overlay_apply_slabs(const char *q4sc_path,
         if (e->tid < 0 || e->tid > (int64_t)Q4_TID_MAX || e->layer < 0 || e->layer > 0xFFFF) {
             vrc = -11; break;
         }
-        if (e->tid == 1 || e->tid == 2 || e->tid == 6 || e->tid == 7) {
+        if (e->tid == 1 || e->tid == 2 || e->tid == 6 || e->tid == 7 || e->tid == (int64_t)Q4_TID_LM_HEAD_2BIT) {
             vrc = -12; break; /* Strictly dense trunk tensors (never token_embd / lm_head) */
         }
         if (e->offset < 0 || e->nbytes <= 0 ||
@@ -2451,6 +2685,207 @@ int q4_dense_overlay_apply_slabs(const char *q4sc_path,
     return vrc;
 }
 
+/* ============================================================================
+ * #1541 V2.2-D: Opt-In C2A 2-Bit Gaussian Lloyd-Max FWHT-128 LM-Head Sidecar
+ * Loader (--lm-head-w2 <path.q4sc>, fail-closed manifest + SHA-256 + FP16 audit)
+ * ============================================================================ */
+void q4_lmhead_w2_free_sidecar(q4_lmhead_w2_sidecar_t *sc) {
+    if (!sc) return;
+    free(sc->data);
+    memset(sc, 0, sizeof(*sc));
+}
+
+static bool sc_hex_eq_ci(const char *a, const char *b, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    }
+    return true;
+}
+
+int q4_lmhead_w2_load_sidecar(const char *q4sc_path,
+                              uint32_t expected_v,
+                              uint32_t expected_k,
+                              q4_lmhead_w2_sidecar_t *out,
+                              bool verbose) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!q4sc_path || !q4sc_path[0]) return -1;
+
+    /* 1. Read and strictly parse companion <q4sc_path>.json manifest */
+    size_t plen = strlen(q4sc_path);
+    char *json_path = (char *)malloc(plen + 6u);
+    if (!json_path) return -3;
+    snprintf(json_path, plen + 6u, "%s.json", q4sc_path);
+
+    int jfd = open(json_path, O_RDONLY);
+    free(json_path);
+    if (jfd < 0) {
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: missing manifest '%s.json'\n", q4sc_path);
+        return -2;
+    }
+    struct stat jst;
+    if (fstat(jfd, &jst) != 0 || !S_ISREG(jst.st_mode) ||
+        jst.st_size <= 0 || (uint64_t)jst.st_size > (1ULL << 20)) {
+        close(jfd);
+        return -2;
+    }
+    size_t jlen = (size_t)jst.st_size;
+    char *jbuf = (char *)malloc(jlen + 1u);
+    if (!jbuf) { close(jfd); return -3; }
+    if (sc_pread_all(jfd, 0ULL, (uint8_t *)jbuf, jlen) != 0) {
+        free(jbuf); close(jfd); return -2;
+    }
+    jbuf[jlen] = '\0';
+    close(jfd);
+
+    q4_sc_entry_t *entries = NULL;
+    uint32_t n_entries = 0u;
+    bool parsed = sc_parse_manifest(jbuf, jlen, &entries, &n_entries);
+    free(jbuf);
+    if (!parsed || !entries || n_entries != 1u) {
+        free(entries);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: invalid manifest '%s.json'\n", q4sc_path);
+        return -4;
+    }
+
+    const q4_sc_entry_t *e = &entries[0];
+    if (!e->has_tid || e->tid != (int64_t)Q4_TID_LM_HEAD_2BIT ||
+        !e->has_fmt_id || e->fmt_id != (int64_t)Q4_QT_HVX_W2_LMHEAD ||
+        !e->has_layout_mode || e->layout_mode != (int64_t)Q4_LAYOUT_HVX_TILE128_W2 ||
+        !e->has_shape || e->shape_ndims != 2u ||
+        !e->has_offset || e->offset != 0 ||
+        !e->has_nbytes || e->nbytes <= 0 ||
+        !e->has_sha256) {
+        free(entries);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: ABI metadata mismatch in '%s.json'\n", q4sc_path);
+        return -10;
+    }
+    if ((e->has_fwht_block && e->fwht_block != (int64_t)Q4_W2_LMHEAD_FWHT_BLK) ||
+        (e->has_fwht_seed && e->fwht_seed != 0) ||
+        (e->has_scale_exp_bias && e->scale_exp_bias != 0) ||
+        (e->has_scale_audit && (e->sa_nan != 0 || e->sa_inf != 0))) {
+        free(entries);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: invalid FWHT/scale parameters in '%s.json'\n", q4sc_path);
+        return -11;
+    }
+
+    const int64_t v64 = e->shape[0];
+    const int64_t k64 = e->shape[1];
+    if (v64 <= 0 || k64 <= 0 || v64 > 4194304 || k64 > 65536 ||
+        (v64 % (int64_t)Q4_W2_LMHEAD_TILE_ROWS) != 0 ||
+        (k64 % (int64_t)Q4_W2_LMHEAD_FWHT_BLK) != 0) {
+        free(entries);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: invalid shape [%lld,%lld] (must be multiples of 128)\n",
+                             (long long)v64, (long long)k64);
+        return -12;
+    }
+    const uint32_t v_rows = (uint32_t)v64;
+    const uint32_t k_cols = (uint32_t)k64;
+    if ((expected_v > 0u && v_rows != expected_v) ||
+        (expected_k > 0u && k_cols != expected_k)) {
+        free(entries);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: shape [%u,%u] != model lm_head [%u,%u]\n",
+                             v_rows, k_cols, expected_v, expected_k);
+        return -13;
+    }
+
+    const uint64_t p0_bytes = (uint64_t)v_rows * ((uint64_t)k_cols >> 2);
+    const uint64_t p1_bytes = (uint64_t)v_rows * 2ULL;
+    const uint64_t tot_bytes = p0_bytes + p1_bytes;
+    if (p0_bytes > (uint64_t)UINT32_MAX || p1_bytes > (uint64_t)UINT32_MAX ||
+        tot_bytes < p0_bytes || (uint64_t)e->nbytes != tot_bytes) {
+        int64_t got_nb = e->nbytes;
+        free(entries);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: byte_size mismatch (manifest=%lld expected=%llu)\n",
+                             (long long)got_nb, (unsigned long long)tot_bytes);
+        return -14;
+    }
+
+    char want_hex[65];
+    memcpy(want_hex, e->sha256_hex, 65u);
+    free(entries);
+
+    /* 2. Open payload file and enforce exact byte_size == V*(K/4) + V*2 */
+    int dfd = open(q4sc_path, O_RDONLY);
+    if (dfd < 0) {
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: cannot open '%s'\n", q4sc_path);
+        return -5;
+    }
+    struct stat dst;
+    if (fstat(dfd, &dst) != 0 || !S_ISREG(dst.st_mode) || (uint64_t)dst.st_size != tot_bytes) {
+        close(dfd);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: file size mismatch on '%s'\n", q4sc_path);
+        return -15;
+    }
+
+    void *raw = NULL;
+    if (posix_memalign(&raw, q4_page_align_bytes(), (size_t)tot_bytes) != 0 || !raw) {
+        close(dfd);
+        return -3;
+    }
+    uint8_t *buf = (uint8_t *)raw;
+
+    /* 3. Stream-read payload (with POSIX_FADV_DONTNEED) + compute exact FIPS 180-4 SHA-256 */
+    q4_sha256_ctx_t sha;
+    q4_sha256_init(&sha);
+    const size_t chunk = 4u * 1024u * 1024u;
+    uint64_t done = 0ULL;
+    while (done < tot_bytes) {
+        size_t take = (tot_bytes - done > (uint64_t)chunk) ? chunk : (size_t)(tot_bytes - done);
+        if (sc_pread_all(dfd, done, buf + done, take) != 0) {
+            free(buf);
+            close(dfd);
+            return -16;
+        }
+        q4_sha256_update(&sha, buf + done, take);
+        done += (uint64_t)take;
+    }
+    close(dfd);
+
+    uint8_t digest[32];
+    q4_sha256_final(&sha, digest);
+    char got_hex[65];
+    sc_digest_to_hex(digest, got_hex);
+    if (!sc_hex_eq_ci(got_hex, want_hex, 64u)) {
+        free(buf);
+        if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: SHA-256 mismatch on '%s' (tampered/corrupt)\n", q4sc_path);
+        return -17;
+    }
+
+    /* 4. Audit Plane 1 FP16 row scales: fail-closed on any NaN or Inf */
+    const uint8_t *p1_ptr = buf + p0_bytes;
+    for (uint32_t i = 0u; i < v_rows; i++) {
+        uint16_t h = 0u;
+        memcpy(&h, p1_ptr + (size_t)i * 2u, 2u);
+        if ((h & 0x7C00u) == 0x7C00u) {
+            free(buf);
+            if (verbose) fprintf(stderr, "[q4-npu] lm_head_w2: NaN/Inf FP16 scale at row %u\n", i);
+            return -18;
+        }
+    }
+
+    out->data            = buf;
+    out->byte_size       = tot_bytes;
+    out->plane0_bytes    = p0_bytes;
+    out->plane1_bytes    = p1_bytes;
+    out->v_rows          = v_rows;
+    out->k_cols          = k_cols;
+    out->qtype           = Q4_QT_HVX_W2_LMHEAD;
+    out->tid             = Q4_TID_LM_HEAD_2BIT;
+    out->layout_mode     = Q4_LAYOUT_HVX_TILE128_W2;
+    out->fwht_block_size = Q4_W2_LMHEAD_FWHT_BLK;
+    out->fwht_seed       = 0u;
+    out->scale_exp_bias  = 0;
+    memcpy(out->sha256, digest, 32u);
+    out->valid           = true;
+
+    if (verbose) {
+        fprintf(stderr, "[q4-npu] lm_head_w2: verified %ux%u TILE128 sidecar (%.2f MiB, sha256=%.16s...)\n",
+                v_rows, k_cols, (double)tot_bytes / 1048576.0, got_hex);
+    }
+    return 0;
+}
+
 /* ---- Shared IO_SCRATCH sub-offsets (128B-aligned, shared host <-> DSP) ---- */
 typedef struct q4_io_layout {
     size_t tokens_off;      /* uint32_t[Q4_LIVE_MAX_BATCH_K] */
@@ -2512,6 +2947,58 @@ bool q4_arch_is_v79(uint32_t arch_ver, uint32_t hvx_128b_units) {
     if (arch_ver == 0u) return (hvx_128b_units == 6u);
     if (arch_ver < 100u) return (arch_ver == 79u);
     return ((arch_ver & 0xFFu) == 0x79u);
+}
+
+bool q4_arch_is_v85(uint32_t arch_ver) {
+    if (arch_ver == 0u) return false;
+    if (arch_ver < 100u) return (arch_ver >= 85u);
+    return ((arch_ver & 0xFFu) >= 0x85u);
+}
+
+static bool path_has_named_skel(const char *path_list, const char *skel_name) {
+    if (!path_list || !path_list[0] || !skel_name || !skel_name[0]) return false;
+    const char *p = path_list;
+    while (*p) {
+        const char *sep = p;
+        while (*sep && *sep != ';' && *sep != ':') sep++;
+        size_t len = (size_t)(sep - p);
+        if (len > 0u && len < 440u) {
+            char cand[512];
+            int n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)len, p, skel_name);
+            if (n > 0 && (size_t)n < sizeof(cand) && access(cand, R_OK) == 0) {
+                return true;
+            }
+        }
+        p = (*sep) ? (sep + 1) : sep;
+    }
+    return false;
+}
+
+static bool skel_available_for_dir(const char *skel_name, const char *dsp_lib_dir) {
+    if (dsp_lib_dir && dsp_lib_dir[0]) {
+        return path_has_named_skel(dsp_lib_dir, skel_name);
+    }
+    char local_cand[128], vendor_cand[128];
+    snprintf(local_cand, sizeof(local_cand), "./%s", skel_name);
+    snprintf(vendor_cand, sizeof(vendor_cand), "/vendor/dsp/cdsp/%s", skel_name);
+    return path_has_named_skel(getenv("ADSP_LIBRARY_PATH"), skel_name) ||
+           path_has_named_skel(getenv("CDSP_LIBRARY_PATH"), skel_name) ||
+           access(local_cand, R_OK) == 0 ||
+           access(vendor_cand, R_OK) == 0;
+}
+
+const char *q4_arch_select_skel_name(uint32_t arch_ver, uint32_t hvx_128b_units,
+                                     const char *dsp_lib_dir) {
+    if (q4_arch_is_v79(arch_ver, hvx_128b_units)) {
+        if (skel_available_for_dir("libq4_dsp_skel_v79.so", dsp_lib_dir)) {
+            return "libq4_dsp_skel_v79.so";
+        }
+    } else if (q4_arch_is_v85(arch_ver)) {
+        if (skel_available_for_dir("libq4_dsp_skel_v85.so", dsp_lib_dir)) {
+            return "libq4_dsp_skel_v85.so";
+        }
+    }
+    return "libq4_dsp_skel.so";
 }
 
 uint32_t q4_arch_canonical_ver(uint32_t arch_ver, bool is_v79) {
@@ -2654,6 +3141,50 @@ uint32_t q4_two_pass_resolve_auto_k_super(uint32_t requested_k_super,
                  ? requested_k_super
                  : q4_two_pass_resolve_default_k_super(mem_total_mb);
     return q4_two_pass_resolve_effective_k_super(req, dsp_caps, require_dsp_cap);
+}
+
+/* #1689 P2: Exact K_super=2048 scratch + RAM + Vulkan HPM fit guard & V6-B auto-selector */
+bool q4_two_pass_k2048_fits_scratch(uint32_t top_k,
+                                    double mem_avail_mb,
+                                    uint32_t vk_hpm_bytes) {
+    q4_two_pass_layout_t lo;
+    if (q4_two_pass_compute_layout(Q4_TWO_PASS_KSUPER_2048, top_k, &lo) != 0) return false;
+    if (lo.total_bytes > Q4_TWO_PASS_MAX_BUF_BYTES) return false;
+    if (lo.ctrl_total_bytes > Q4_TWO_PASS_CTRL_MAX_BYTES) return false;
+    const double need_mib = (double)lo.total_bytes / (1024.0 * 1024.0) + 256.0;
+    if (mem_avail_mb > 0.0 && mem_avail_mb < need_mib) return false;
+    /* When Vulkan HPM is active (>0), require >= 12 MiB tile/scratch for M64 strips */
+    if (vk_hpm_bytes > 0u && vk_hpm_bytes < (12u * 1024u * 1024u)) return false;
+    return true;
+}
+
+uint32_t q4_two_pass_resolve_v6b_k_super(uint32_t requested_k_super,
+                                         const char *q4_k_super_env,
+                                         double mem_total_mb,
+                                         double mem_avail_mb,
+                                         bool full_ram_fit,
+                                         uint32_t top_k,
+                                         uint32_t dsp_caps,
+                                         bool require_dsp_cap,
+                                         uint32_t vk_hpm_bytes) {
+    uint32_t env_ks = q4_parse_k_super_env(q4_k_super_env, 0u);
+    uint32_t req = 0u;
+    if (q4_k_super_is_valid(requested_k_super)) {
+        req = requested_k_super;
+    } else if (q4_k_super_is_valid(env_ks)) {
+        req = env_ks;
+    } else if (full_ram_fit || mem_total_mb >= Q4_TWO_PASS_AUTO_K2048_MIN_TOTAL_MIB) {
+        /* 100%-RAM V6-B auto-selects K_super=2048 1-pass prefill when scratch/DSP allow! */
+        req = Q4_TWO_PASS_KSUPER_2048;
+    } else {
+        req = Q4_TWO_PASS_KSUPER_1024;
+    }
+    uint32_t eff = q4_two_pass_resolve_effective_k_super(req, dsp_caps, require_dsp_cap);
+    if (eff == Q4_TWO_PASS_KSUPER_2048 &&
+        !q4_two_pass_k2048_fits_scratch(top_k, mem_avail_mb, vk_hpm_bytes)) {
+        eff = Q4_TWO_PASS_KSUPER_1024;
+    }
+    return eff;
 }
 
 /* ---- #722: Android v0.4.0 zero-JNI-break env-var parsers ---- */
@@ -3115,7 +3646,8 @@ bool q4_parse_gpu_pass_b_env(const char *env_val) {
     return (strcmp(env_val, "1") == 0 ||
             strcasecmp(env_val, "true") == 0 ||
             strcasecmp(env_val, "on") == 0 ||
-            strcasecmp(env_val, "yes") == 0);
+            strcasecmp(env_val, "yes") == 0 ||
+            strcasecmp(env_val, "auto") == 0);
 }
 
 bool q4_parse_gpu_pass_b_pingpong_env(const char *env_val) {
@@ -3187,6 +3719,67 @@ size_t q4_two_pass_pingpong_ygpu_rel_off(const q4_two_pass_layout_t *lo,
         return 0u;
     }
     return lo->dense_io_main_bytes - y_half_b;
+}
+
+/* #1693 P3: Opt-in 256-tok striped Adreno Vulkan prefill co-exec planner (0 races, 0 B extra RAM) */
+bool q4_parse_gpu_prefill_stripe_env(const char *env_val) {
+    if (!env_val || !env_val[0]) return false;
+    return (strcmp(env_val, "1") == 0 ||
+            strcasecmp(env_val, "true") == 0 ||
+            strcasecmp(env_val, "on") == 0 ||
+            strcasecmp(env_val, "yes") == 0);
+}
+
+bool q4_two_pass_plan_gpu_stripes(const q4_two_pass_layout_t *lo,
+                                  uint32_t s_tok,
+                                  uint32_t stripe_toks,
+                                  bool ygpu_aliases_dense_io,
+                                  q4_vk_prefill_stripe_plan_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!lo || s_tok == 0u) return false;
+
+    const uint32_t st = (stripe_toks > 0u) ? stripe_toks : Q4_GPU_PREFILL_STRIPE_TOKS;
+    if (st < 64u || st > 512u || s_tok <= st) return false;
+
+    uint32_t n = 0u;
+    uint32_t off = 0u;
+    uint32_t max_len = 0u;
+    while (off < s_tok) {
+        if (n >= Q4_GPU_PREFILL_MAX_STRIPES) return false;
+        uint32_t len = s_tok - off;
+        if (len > st) len = st;
+        out->stripe_off[n] = off;
+        out->stripe_len[n] = len;
+        if (len > max_len) max_len = len;
+        off += len;
+        n++;
+    }
+    if (n < 2u) return false;
+
+    const size_t y_slot_b = (size_t)q4_align_up_u64(
+        (uint64_t)max_len * (uint64_t)Q4_HIDDEN_SIZE * sizeof(float), 4096ULL);
+    if (ygpu_aliases_dense_io) {
+        const size_t pa_max_b = (size_t)max_len *
+                                ((size_t)Q4_TWO_PASS_DENSE_MAIN_FLOATS + (size_t)Q4_HIDDEN_SIZE) *
+                                sizeof(float);
+        if (lo->dense_io_main_bytes < 2u * y_slot_b ||
+            lo->dense_io_main_bytes - 2u * y_slot_b < pa_max_b) {
+            return false;
+        }
+        out->ygpu_rel_off[0] = lo->dense_io_main_bytes - 2u * y_slot_b;
+        out->ygpu_rel_off[1] = lo->dense_io_main_bytes - y_slot_b;
+    } else {
+        if (lo->y_routed_bytes < 2u * y_slot_b) return false;
+        out->ygpu_rel_off[0] = 0u;
+        out->ygpu_rel_off[1] = y_slot_b;
+    }
+
+    out->active          = true;
+    out->n_stripes       = n;
+    out->stripe_max_toks = max_len;
+    out->ygpu_slot_bytes = y_slot_b;
+    return true;
 }
 
 uint64_t q4_pc_slot_compute_total_bytes(uint32_t gdn_s_b, uint32_t gdn_conv_b,
@@ -3323,6 +3916,75 @@ uint32_t q4_pb_gpu_adapt_update(q4_pb_gpu_adapt_ctrl_t *ctrl,
     return ctrl->frac_cur;
 }
 
+uint32_t q4_pb_gpu_adapt_observe_layer(q4_pb_gpu_adapt_ctrl_t *ctrl,
+                                       uint32_t layer_id,
+                                       double wait_ms,
+                                       double npu_ovl_ms,
+                                       double hw_gpu_ms) {
+    /* #1381 W4B-1 + #1408 W4D-1:
+     * 1. Layer-0 cold KGSL DVFS warmup guard (caps L0 drop to -6% unless severe throttle).
+     * 2. High-overlap adaptive ramp-up toward 40-50% (max_frac) when warm-layer wait_ms < 15 ms
+     *    and NPU||GPU overlap > 95% (fixes live K_super=2048 30->30% flat plateau at 9.7ms / 99.3%
+     *    overlap while preserving immediate backoff on wait_ms > 1.0 & thermal drop -> 0%!). */
+    if (!ctrl || !ctrl->enabled || ctrl->frac_cur == 0u) return ctrl ? ctrl->frac_cur : 0u;
+    if (!isfinite(wait_ms)    || wait_ms < 0.0)    wait_ms    = 0.0;
+    if (!isfinite(npu_ovl_ms) || npu_ovl_ms < 0.0) npu_ovl_ms = 0.0;
+    if (!isfinite(hw_gpu_ms)  || hw_gpu_ms < 0.0)  hw_gpu_ms  = 0.0;
+
+    const uint32_t prev_f = ctrl->frac_cur;
+    if (layer_id == 0u && wait_ms > 1.0 && !(wait_ms > 25.0 && npu_ovl_ms < 15.0)) {
+        /* Cap Layer-0 cold-ramp downward step to at most -6% while still honoring severe throttle */
+        const uint32_t floor_l0 = (prev_f > 6u) ? (prev_f - 6u) : ctrl->min_active_frac;
+        uint32_t f = q4_pb_gpu_adapt_update(ctrl, wait_ms, npu_ovl_ms, hw_gpu_ms);
+        if (f < floor_l0 && prev_f >= ctrl->min_active_frac) {
+            if (f == 0u && ctrl->layers_dropped_zero > 0u) ctrl->layers_dropped_zero--;
+            ctrl->frac_cur = floor_l0;
+            if (ctrl->frac_cur < ctrl->frac_min_seen || ctrl->layers_updated == 1u) {
+                ctrl->frac_min_seen = ctrl->frac_cur;
+            }
+        }
+        ctrl->consec_zero_wait = 0u;
+        return ctrl->frac_cur;
+    }
+
+    if (layer_id > 0u) {
+        ctrl->warm_wait_ms    += wait_ms;
+        ctrl->warm_npu_ovl_ms += npu_ovl_ms;
+    }
+
+    uint32_t f = q4_pb_gpu_adapt_update(ctrl, wait_ms, npu_ovl_ms, hw_gpu_ms);
+    const double eff_gpu_ms   = (hw_gpu_ms > 0.05) ? hw_gpu_ms : (npu_ovl_ms + wait_ms);
+    const double layer_den    = npu_ovl_ms + wait_ms;
+    const double layer_ovl    = (layer_den > 0.05) ? (npu_ovl_ms / layer_den) : 0.0;
+    const double warm_den     = ctrl->warm_npu_ovl_ms + ctrl->warm_wait_ms;
+    const double warm_ovl     = (warm_den > 0.05) ? (ctrl->warm_npu_ovl_ms / warm_den) : 1.0;
+
+    if (wait_ms <= 0.75 && npu_ovl_ms > 0.05 &&
+        layer_ovl > 0.95 && ctrl->warm_wait_ms < 15.0 && warm_ovl > 0.95 &&
+        eff_gpu_ms > 0.0 && eff_gpu_ms < 0.92 * npu_ovl_ms) {
+        ctrl->consec_zero_wait++;
+        if (f == prev_f && ctrl->consec_zero_wait >= 2u && f > 0u && f < ctrl->max_frac) {
+            uint32_t next_f = f + Q4_GPU_PASS_B_ADAPT_STEP_UP;
+            if (next_f > ctrl->max_frac) next_f = ctrl->max_frac;
+            ctrl->frac_cur = next_f;
+            if (next_f > ctrl->frac_max_seen) ctrl->frac_max_seen = next_f;
+            ctrl->consec_zero_wait = 0u;
+            f = next_f;
+        }
+    } else {
+        ctrl->consec_zero_wait = 0u;
+    }
+    return f;
+}
+
+bool q4_parse_gpu_pass_b_ksplit1_env(const char *env_val) {
+    if (!env_val || !env_val[0]) return true;
+    return !(strcmp(env_val, "0") == 0 ||
+             strcasecmp(env_val, "false") == 0 ||
+             strcasecmp(env_val, "off") == 0 ||
+             strcasecmp(env_val, "no") == 0);
+}
+
 int32_t q4_parse_gpu_pass_b_layer_frac_env(const char *env_val) {
     /* v2.0 M3 (#1298/#1300): Returns -1 when unset/invalid (inherit default frac),
      * else clamped 0..Q4_GPU_PASS_B_FRAC_MAX (0 disables GPU strictly for that layer type). */
@@ -3368,6 +4030,260 @@ bool q4_two_pass_gpu_should_enable(bool cfg_enabled,
     return true;
 }
 
+bool q4_two_pass_gpu_should_enable_for_prompt(bool cfg_enabled,
+                                              uint32_t frac_pct,
+                                              uint32_t dsp_caps,
+                                              bool vk_coop_ready,
+                                              int thermal_status,
+                                              uint32_t prompt_toks) {
+    if (prompt_toks < Q4_GPU_PASS_B_MIN_PROMPT_TOKS) return false;
+    return q4_two_pass_gpu_should_enable(cfg_enabled, frac_pct, dsp_caps, vk_coop_ready, thermal_status);
+}
+
+static bool fb_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    const size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i]) {
+            unsigned char ca = (unsigned char)p[i];
+            unsigned char cb = (unsigned char)needle[i];
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+            if (ca != cb) break;
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool q4_resolve_sibling_lm_head_w2_path(const char *model_path,
+                                        const char *env_path,
+                                        const char *env_enable,
+                                        char *out_buf,
+                                        size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return false;
+    out_buf[0] = '\0';
+
+    if (env_enable && env_enable[0]) {
+        if (strcmp(env_enable, "0") == 0 ||
+            strcasecmp(env_enable, "off") == 0 ||
+            strcasecmp(env_enable, "false") == 0 ||
+            strcasecmp(env_enable, "no") == 0) {
+            return false;
+        }
+    }
+
+    if (env_path && env_path[0]) {
+        if (strcmp(env_path, "0") == 0 ||
+            strcasecmp(env_path, "off") == 0 ||
+            strcasecmp(env_path, "none") == 0 ||
+            strcasecmp(env_path, "false") == 0) {
+            return false;
+        }
+        if (access(env_path, R_OK) == 0) {
+            int wr = snprintf(out_buf, out_cap, "%s", env_path);
+            if (wr > 0 && (size_t)wr < out_cap) return true;
+        }
+        out_buf[0] = '\0';
+        return false;
+    }
+
+    if (!model_path || !model_path[0]) return false;
+    const char *slash = strrchr(model_path, '/');
+    if (!slash) return false;
+    const size_t dlen = (size_t)(slash - model_path);
+    const char  *base = slash + 1;
+
+    const bool is_v6b = fb_contains_ci(base, "v6b") ||
+                        fb_contains_ci(base, "v6-b") ||
+                        fb_contains_ci(base, "v6_b");
+    const bool is_v5a = !is_v6b &&
+                        (fb_contains_ci(base, "v5a") ||
+                         fb_contains_ci(base, "v5-a") ||
+                         fb_contains_ci(base, "v5_a"));
+
+    const char *cands[3] = { NULL, NULL, NULL };
+    if (is_v6b) {
+        cands[0] = "lm_head_2bit_fwht128_v6b.q4sc";
+        cands[1] = "lm_head_2bit_fwht128.q4sc";
+    } else if (is_v5a) {
+        cands[0] = "lm_head_2bit_fwht128_v5a.q4sc";
+        cands[1] = "lm_head_2bit_fwht128.q4sc";
+    } else {
+        cands[0] = "lm_head_2bit_fwht128_v6b.q4sc";
+        cands[1] = "lm_head_2bit_fwht128_v5a.q4sc";
+        cands[2] = "lm_head_2bit_fwht128.q4sc";
+    }
+
+    for (size_t i = 0u; i < 3u; i++) {
+        if (!cands[i]) continue;
+        int wr = snprintf(out_buf, out_cap, "%.*s/%s", (int)dlen, model_path, cands[i]);
+        if (wr > 0 && (size_t)wr < out_cap && access(out_buf, R_OK) == 0) {
+            return true;
+        }
+    }
+    out_buf[0] = '\0';
+    return false;
+}
+
+static uint32_t dfly2_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+    uint32_t c = ~crc;
+    for (size_t i = 0u; i < len; i++) {
+        c ^= (uint32_t)data[i];
+        for (uint32_t b = 0u; b < 8u; b++) {
+            uint32_t m = (uint32_t)(-(int32_t)(c & 1u));
+            c = (c >> 1) ^ (0xEDB88320u & m);
+        }
+    }
+    return ~c;
+}
+
+static uint32_t dfly2_header_crc32(const q4_dfly2_host_hdr_t *hdr) {
+    const uint8_t *raw = (const uint8_t *)hdr;
+    const uint8_t z4[4] = { 0u, 0u, 0u, 0u };
+    uint32_t c = dfly2_crc32_update(0u, raw, 24u);
+    c = dfly2_crc32_update(c, z4, 4u);
+    c = dfly2_crc32_update(c, raw + 28u, Q4DY_HEADER_BYTES - 28u);
+    return c;
+}
+
+int q4_dfly2_validate_header(const q4_dfly2_host_hdr_t *hdr, uint64_t file_bytes) {
+    if (!hdr || file_bytes < (uint64_t)Q4DY_HEADER_BYTES) return Q4_ERR_INVALID_ARG;
+    if (file_bytes > (512ULL * 1024ULL * 1024ULL)) return Q4_ERR_INVALID_ARG;
+    if (hdr->magic != Q4_MAGIC_DFLY2) return Q4_ERR_BAD_MAGIC;
+    if (hdr->version != Q4DY_FORMAT_VERSION ||
+        hdr->header_bytes != Q4DY_HEADER_BYTES ||
+        hdr->total_file_bytes < (uint64_t)Q4DY_HEADER_BYTES ||
+        hdr->total_file_bytes > file_bytes) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->variant_id != Q4_DFLY2_VARIANT_AKTOR_5L &&
+        hdr->variant_id != Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->n_layers == 0u || hdr->n_layers > Q4_DFLY2_MAX_LAYERS ||
+        hdr->hidden_size < 64u || hdr->hidden_size > Q4_HIDDEN_SIZE ||
+        (hdr->hidden_size & 63u) != 0u ||
+        hdr->intermediate_size == 0u || hdr->correction_inter_size == 0u ||
+        hdr->n_heads_q == 0u || hdr->n_heads_q > 16u ||
+        hdr->n_heads_kv == 0u || hdr->n_heads_kv > 4u ||
+        (hdr->n_heads_q % hdr->n_heads_kv) != 0u ||
+        hdr->head_dim < 16u || hdr->head_dim > 256u ||
+        hdr->rotary_dim < 2u || hdr->rotary_dim > 64u ||
+        (hdr->rotary_dim & 1u) != 0u || hdr->rotary_dim > hdr->head_dim ||
+        hdr->block_size != Q4_DFLY2_BLOCK_SIZE ||
+        hdr->n_draft_tokens == 0u || hdr->n_draft_tokens > Q4_DFLY2_MAX_DRAFT ||
+        hdr->n_qsa_kv_layers != hdr->n_layers ||
+        hdr->rope_theta <= 0.0 || !isfinite(hdr->rope_theta) ||
+        hdr->rms_norm_eps <= 0.0f || !isfinite(hdr->rms_norm_eps)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L && hdr->hc_count != 3u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->variant_id == Q4_DFLY2_VARIANT_AKTOR_5L && hdr->hc_count != 1u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    /* Strict non-FTZ ScaleAuditStats gate */
+    if (hdr->sa_nan != 0u || hdr->sa_inf != 0u ||
+        hdr->sa_overflow != 0u || hdr->sa_subnormal != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    /* Wrap-safe tensor directory bounds check */
+    if (hdr->tensor_dir_off < (uint64_t)Q4DY_HEADER_BYTES ||
+        hdr->tensor_dir_off > hdr->total_file_bytes ||
+        hdr->tensor_count == 0ULL || hdr->tensor_count > 256ULL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint64_t dir_bytes = hdr->tensor_count * (uint64_t)sizeof(q4_tensor_desc_t);
+    if (dir_bytes > (hdr->total_file_bytes - hdr->tensor_dir_off)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if ((hdr->flags & Q4DY_FLAG_HAS_CRC32) != 0u) {
+        if (dfly2_header_crc32(hdr) != hdr->header_crc32) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    return Q4_OK;
+}
+
+uint32_t q4_parse_dfly2_shortlist_m(const char *s, uint32_t def_val) {
+    uint32_t fallback = (def_val >= Q4_DFLY2_MIN_SHORTLIST_M && def_val <= Q4_DFLY2_MAX_SHORTLIST_M)
+                      ? def_val : Q4_DFLY2_DEFAULT_SHORTLIST_M;
+    if (!s || !s[0] || s[0] == '-') return fallback;
+    char *endp = NULL;
+    unsigned long v = strtoul(s, &endp, 10);
+    if (!endp || *endp != '\0') return fallback;
+    if (v < (unsigned long)Q4_DFLY2_MIN_SHORTLIST_M) return Q4_DFLY2_MIN_SHORTLIST_M;
+    if (v > (unsigned long)Q4_DFLY2_MAX_SHORTLIST_M) return Q4_DFLY2_MAX_SHORTLIST_M;
+    return (uint32_t)v;
+}
+
+static bool dfly2_file_has_magic(const char *path) {
+    if (!path || !path[0]) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint32_t magic = 0u;
+    bool ok = (fread(&magic, sizeof(magic), 1u, f) == 1u) && (magic == Q4_MAGIC_DFLY2);
+    fclose(f);
+    return ok;
+}
+
+bool q4_resolve_sibling_dfly2_path(const char *model_path,
+                                   const char *env_path,
+                                   const char *env_enable,
+                                   char *out_buf,
+                                   size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return false;
+    out_buf[0] = '\0';
+
+    if (env_enable && env_enable[0]) {
+        if (strcmp(env_enable, "0") == 0 ||
+            strcasecmp(env_enable, "off") == 0 ||
+            strcasecmp(env_enable, "false") == 0 ||
+            strcasecmp(env_enable, "no") == 0) {
+            return false;
+        }
+    }
+
+    if (env_path && env_path[0]) {
+        if (strcmp(env_path, "0") == 0 ||
+            strcasecmp(env_path, "off") == 0 ||
+            strcasecmp(env_path, "none") == 0 ||
+            strcasecmp(env_path, "false") == 0) {
+            return false;
+        }
+        if (access(env_path, R_OK) == 0) {
+            int wr = snprintf(out_buf, out_cap, "%s", env_path);
+            if (wr > 0 && (size_t)wr < out_cap) return true;
+        }
+        out_buf[0] = '\0';
+        return false;
+    }
+
+    if (!model_path || !model_path[0]) return false;
+    const char *slash = strrchr(model_path, '/');
+    if (!slash) return false;
+    const size_t dlen = (size_t)(slash - model_path);
+
+    /* Match Android ModelCatalog.kt resolveLongContextDfly2Drafter(): prefer Shisuiki v2 HC3-4L, fallback Aktor 5L */
+    static const char *const cands[2] = {
+        "dfly2_shisuiki_v2_hc3_w4.q4d",
+        "dfly2_aktor_qsa_5l_w4.q4d"
+    };
+    for (size_t i = 0u; i < 2u; i++) {
+        int wr = snprintf(out_buf, out_cap, "%.*s/%s", (int)dlen, model_path, cands[i]);
+        if (wr > 0 && (size_t)wr < out_cap &&
+            access(out_buf, R_OK) == 0 && dfly2_file_has_magic(out_buf)) {
+            return true;
+        }
+    }
+    out_buf[0] = '\0';
+    return false;
+}
+
 bool q4_two_pass_gpu_layer_allowed(bool gpu_pass_b_active,
                                    bool ygpu_aliases_dense_io,
                                    bool super_use_dense,
@@ -3405,20 +4321,35 @@ static int cmp_tp_gpu_cand_desc(const void *a, const void *b) {
     return 0;
 }
 
-int q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
-                                      const uint16_t *full_tok,
-                                      const float *full_w,
-                                      const uint8_t *gpu_eligible_mask,
-                                      uint32_t n_experts,
-                                      uint32_t gpu_frac_pct,
-                                      uint32_t min_m_gpu,
-                                      q4_two_pass_csr_t *out_npu_csr,
-                                      uint16_t *out_npu_tok,
-                                      float *out_npu_w,
-                                      q4_two_pass_csr_t *out_gpu_csr,
-                                      uint16_t *out_gpu_tok,
-                                      float *out_gpu_w,
-                                      q4_two_pass_gpu_partition_result_t *out_res) {
+static int cmp_tp_gpu_cand_ksplit1(const void *a, const void *b) {
+    /* #1381 W4B-1: Prioritize single-strip (K_SPLIT=1: m <= 64, 1x zero-copy DMA-BUF weight read!)
+     * experts descending (64 -> 48 -> 32 -> 16) for Adreno CoopMat; heavy m > 64 outliers stay on
+     * Hexagon NPU OP=17 which already streams each expert weight 1x in VTCM for any m! */
+    const tp_gpu_cand_t *pa = (const tp_gpu_cand_t *)a;
+    const tp_gpu_cand_t *pb = (const tp_gpu_cand_t *)b;
+    const int sa = (pa->m_cnt <= 64u) ? 1 : 0;
+    const int sb = (pb->m_cnt <= 64u) ? 1 : 0;
+    if (sa != sb) return (sa > sb) ? -1 : 1;
+    if (pa->m_cnt != pb->m_cnt) return (pa->m_cnt > pb->m_cnt) ? -1 : 1;
+    if (pa->expert_id != pb->expert_id) return (pa->expert_id < pb->expert_id) ? -1 : 1;
+    return 0;
+}
+
+int q4_two_pass_partition_csr_npu_gpu_ex(const q4_two_pass_csr_t *full_csr,
+                                         const uint16_t *full_tok,
+                                         const float *full_w,
+                                         const uint8_t *gpu_eligible_mask,
+                                         uint32_t n_experts,
+                                         uint32_t gpu_frac_pct,
+                                         uint32_t min_m_gpu,
+                                         bool prefer_single_strip,
+                                         q4_two_pass_csr_t *out_npu_csr,
+                                         uint16_t *out_npu_tok,
+                                         float *out_npu_w,
+                                         q4_two_pass_csr_t *out_gpu_csr,
+                                         uint16_t *out_gpu_tok,
+                                         float *out_gpu_w,
+                                         q4_two_pass_gpu_partition_result_t *out_res) {
     if (!full_csr || !full_tok || !full_w ||
         !out_npu_csr || !out_npu_tok || !out_npu_w ||
         !out_gpu_csr || !out_gpu_tok || !out_gpu_w ||
@@ -3445,7 +4376,8 @@ int q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
             }
         }
         if (n_cands > 1u) {
-            qsort(cands, n_cands, sizeof(tp_gpu_cand_t), cmp_tp_gpu_cand_desc);
+            qsort(cands, n_cands, sizeof(tp_gpu_cand_t),
+                  prefer_single_strip ? cmp_tp_gpu_cand_ksplit1 : cmp_tp_gpu_cand_desc);
         }
         const uint32_t target_pairs =
             (uint32_t)(((uint64_t)full_csr->total_pairs * (uint64_t)frac + 50ULL) / 100ULL);
@@ -3526,6 +4458,25 @@ int q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
         out_res->gpu_pairs   = gpu_run;
     }
     return 0;
+}
+
+int q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
+                                      const uint16_t *full_tok,
+                                      const float *full_w,
+                                      const uint8_t *gpu_eligible_mask,
+                                      uint32_t n_experts,
+                                      uint32_t gpu_frac_pct,
+                                      uint32_t min_m_gpu,
+                                      q4_two_pass_csr_t *out_npu_csr,
+                                      uint16_t *out_npu_tok,
+                                      float *out_npu_w,
+                                      q4_two_pass_csr_t *out_gpu_csr,
+                                      uint16_t *out_gpu_tok,
+                                      float *out_gpu_w,
+                                      q4_two_pass_gpu_partition_result_t *out_res) {
+    return q4_two_pass_partition_csr_npu_gpu_ex(
+        full_csr, full_tok, full_w, gpu_eligible_mask, n_experts, gpu_frac_pct, min_m_gpu,
+        false, out_npu_csr, out_npu_tok, out_npu_w, out_gpu_csr, out_gpu_tok, out_gpu_w, out_res);
 }
 
 int q4_two_pass_execute_with_ops(q4_two_pass_arena_t *arena,
@@ -4395,7 +5346,17 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
         }
 
         uint32_t pp_h0 = 0u, pp_h1 = 0u;
-        const bool super_pp_ok = tr->gpu_pass_b_pingpong &&
+        q4_vk_prefill_stripe_plan_t st_plan;
+        const bool super_stripe_ok = tr->gpu_prefill_stripe &&
+                                     (tr->gpu_pass_b_launch_slice != NULL) &&
+                                     (tr->gpu_pass_b_wait != NULL) &&
+                                     q4_two_pass_plan_gpu_stripes(
+                                         &arena->layout, s_tok, Q4_GPU_PREFILL_STRIPE_TOKS,
+                                         tr->gpu_ygpu_aliases_dense_io, &st_plan);
+        bool st_s0_prefetched = false;
+        bool st_s0_ran_dense  = false;
+        const bool super_pp_ok = !super_stripe_ok &&
+                                 tr->gpu_pass_b_pingpong &&
                                  (tr->gpu_pass_b_launch_slice != NULL) &&
                                  (tr->gpu_pass_b_wait != NULL) &&
                                  q4_two_pass_plan_pingpong_halves(s_tok, k_super, &pp_h0, &pp_h1);
@@ -4428,6 +5389,307 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                           l,
                                           min_df_l,
                                           l39_mode);
+
+            /* #1693 P3: Opt-in 256-tok Striped Adreno Vulkan Prefill Co-Exec Overlap!
+             * Stripes K_super into <=256-tok micro-stripes with double-buffered disjoint
+             * y_gpu[s & 1] slots so Adreno Vulkan v2-int8 executes Pass-B(stripe s)
+             * concurrently while Hexagon NPU runs Pass-B(stripe s) + Pass-A(stripe s+1)
+             * (or Pass-A(l+1, 0) on the final stripe). Preserves cos=1.000000, 0 data
+             * races, and full live Anemll thermal shedding backoff via gpu_pass_b_feedback! */
+            if (super_stripe_ok && (layer_gpu_pb || st_s0_prefetched) && l39_mode == Q4_TWO_PASS_L39_SKIP_OFF) {
+                bool any_dense_st = st_s0_ran_dense;
+                if (!st_s0_prefetched) {
+                    rc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
+                                              st_plan.stripe_off[0], st_plan.stripe_len[0],
+                                              sub_cap, super_use_dense, &dense_unsupported,
+                                              super_df_va, df2_local_flag, layer_gpu_pb, io_stats,
+                                              &any_dense_st, &bad_opcode_two_pass);
+                    if (rc != 0) break;
+                }
+                st_s0_prefetched = false;
+                st_s0_ran_dense  = false;
+
+                uint64_t st_layer_ovl_ns  = 0ULL;
+                uint64_t st_layer_wait_ns = 0ULL;
+                uint64_t st_gpu_exp_sum   = 0ULL;
+                uint64_t st_gpu_pair_sum  = 0ULL;
+                uint64_t st_act_exp_sum   = 0ULL;
+                uint64_t st_tot_pair_sum  = 0ULL;
+                uint64_t st_hmx_pair_sum  = 0ULL;
+                bool     st_any_gpu_l     = false;
+                const uint32_t n_st       = st_plan.n_stripes;
+
+                for (uint32_t si = 0u; si < n_st && rc == 0; si++) {
+                    const uint32_t soff = st_plan.stripe_off[si];
+                    const uint32_t slen = st_plan.stripe_len[si];
+                    const size_t   yg_off = st_plan.ygpu_rel_off[si & 1u];
+
+                    if (tr->sync_ctrl) {
+                        tr->sync_ctrl(tr->ctx, false);
+                        if (io_stats) io_stats->two_pass_ctrl_sync_calls++;
+                    } else if (tr->sync_arena) {
+                        tr->sync_arena(tr->ctx, false);
+                        if (io_stats) io_stats->two_pass_arena_sync_calls++;
+                    }
+
+                    q4_two_pass_csr_t csrs;
+                    if (q4_two_pass_build_csr(arena->router_idx + (size_t)soff * top_k,
+                                              arena->router_w   + (size_t)soff * top_k,
+                                              slen, top_k, Q4_NUM_EXPERTS,
+                                              arena->csr_tok_idx, arena->csr_weights, &csrs) != 0) {
+                        rc = -1;
+                        break;
+                    }
+                    if (arena->csr_offsets) {
+                        memcpy(arena->csr_offsets, csrs.off, (Q4_NUM_EXPERTS + 1u) * sizeof(uint32_t));
+                    }
+                    if (tr->before_pass_b) {
+                        const uint64_t t_bs0 = (layer_gpu_pb && io_stats) ? q4_now_ns() : 0ULL;
+                        tr->before_pass_b(tr->ctx, l);
+                        if (layer_gpu_pb && io_stats) {
+                            const uint64_t t_bs1 = q4_now_ns();
+                            if (t_bs1 >= t_bs0) io_stats->two_pass_gpu_sync_ns += (t_bs1 - t_bs0);
+                        }
+                    }
+
+                    bool gpu_ls = false;
+                    uint32_t npu_ps = csrs.total_pairs, gpu_es = 0u, gpu_ps = 0u;
+                    if (layer_gpu_pb && csrs.total_pairs > 0u) {
+                        const uint64_t t_gl0 = io_stats ? q4_now_ns() : 0ULL;
+                        int glrc = tr->gpu_pass_b_launch_slice(
+                            tr->ctx, l, slen, soff, yg_off,
+                            &csrs, arena->csr_tok_idx, arena->csr_weights,
+                            arena->csr_offsets, arena->csr_tok_idx, arena->csr_weights,
+                            &npu_ps, &gpu_es, &gpu_ps, &gpu_ls);
+                        if (glrc != 0) {
+                            gpu_ls = false; npu_ps = csrs.total_pairs; gpu_es = 0u; gpu_ps = 0u;
+                            if (io_stats) io_stats->two_pass_gpu_fallbacks++;
+                        } else if (gpu_ls) {
+                            st_any_gpu_l = true;
+                            if (io_stats) {
+                                const uint64_t t_gl1 = q4_now_ns();
+                                if (t_gl1 >= t_gl0) io_stats->two_pass_gpu_launch_ns += (t_gl1 - t_gl0);
+                                io_stats->two_pass_gpu_stripe_launches++;
+                            }
+                        }
+                    }
+                    const bool need_ts = gpu_ls && (io_stats != NULL || tr->gpu_pass_b_feedback != NULL);
+                    if (!arena->is_rpcmem) {
+                        memset(arena->y_routed + (size_t)soff * Q4_HIDDEN_SIZE, 0,
+                               (size_t)slen * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                    if (npu_ps > 0u || !gpu_ls) {
+                        if (tr->sync_ctrl) {
+                            const uint64_t t_sc0 = (gpu_ls && io_stats) ? q4_now_ns() : 0ULL;
+                            tr->sync_ctrl(tr->ctx, true);
+                            if (io_stats) {
+                                io_stats->two_pass_ctrl_sync_calls++;
+                                if (gpu_ls) {
+                                    const uint64_t t_sc1 = q4_now_ns();
+                                    if (t_sc1 >= t_sc0) io_stats->two_pass_gpu_sync_ns += (t_sc1 - t_sc0);
+                                }
+                            }
+                        } else if (tr->sync_arena) {
+                            tr->sync_arena(tr->ctx, true);
+                            if (io_stats) io_stats->two_pass_arena_sync_calls++;
+                        }
+                        q4_cmd_t cbs;
+                        q4_cpl_t bcs;
+                        memset(&bcs, 0, sizeof(bcs));
+                        if (tp_build_cmd_pass_b_slice(arena, l, soff, slen,
+                                                      tr->start_pos + tok_off + soff, tr->base_flags,
+                                                      tr->moe_top_k, tr->moe_norm_cal,
+                                                      tr->moe_k_train, &cbs) != 0) {
+                            if (gpu_ls) { uint64_t d = 0ULL; (void)tr->gpu_pass_b_wait(tr->ctx, l, slen, &d); }
+                            rc = -1;
+                            break;
+                        }
+                        const uint64_t t_ov0 = need_ts ? q4_now_ns() : 0ULL;
+                        int brc = tr->submit_cmd(tr->ctx, &cbs, &bcs);
+                        if (need_ts) {
+                            const uint64_t t_ov1 = q4_now_ns();
+                            if (t_ov1 >= t_ov0) {
+                                st_layer_ovl_ns += (t_ov1 - t_ov0);
+                                if (io_stats) io_stats->two_pass_gpu_npu_ovl_ns += (t_ov1 - t_ov0);
+                            }
+                        }
+                        if (brc == Q4_ERR_BAD_OPCODE || bcs.status == Q4_ERR_BAD_OPCODE) {
+                            if (gpu_ls) { uint64_t d = 0ULL; (void)tr->gpu_pass_b_wait(tr->ctx, l, slen, &d); }
+                            bad_opcode_two_pass = true;
+                            rc = Q4_ERR_BAD_OPCODE;
+                            break;
+                        }
+                        if (brc != Q4_OK || bcs.status != Q4_OK) {
+                            if (gpu_ls) { uint64_t d = 0ULL; (void)tr->gpu_pass_b_wait(tr->ctx, l, slen, &d); }
+                            rc = -1;
+                            break;
+                        }
+                    }
+
+                    /* Overlap next stripe Pass A (same layer si+1, or next layer stripe 0 on final stripe) */
+                    if (si + 1u < n_st) {
+                        bool nxt_dense = false;
+                        const uint64_t t_ov0 = need_ts ? q4_now_ns() : 0ULL;
+                        int parc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
+                                                        st_plan.stripe_off[si + 1u],
+                                                        st_plan.stripe_len[si + 1u],
+                                                        sub_cap, super_use_dense,
+                                                        &dense_unsupported, super_df_va, df2_local_flag,
+                                                        layer_gpu_pb, io_stats, &nxt_dense,
+                                                        &bad_opcode_two_pass);
+                        if (nxt_dense) any_dense_st = true;
+                        if (need_ts) {
+                            const uint64_t t_ov1 = q4_now_ns();
+                            if (t_ov1 >= t_ov0) {
+                                st_layer_ovl_ns += (t_ov1 - t_ov0);
+                                if (io_stats) io_stats->two_pass_gpu_npu_ovl_ns += (t_ov1 - t_ov0);
+                            }
+                        }
+                        if (parc != 0) {
+                            if (gpu_ls) { uint64_t d = 0ULL; (void)tr->gpu_pass_b_wait(tr->ctx, l, slen, &d); }
+                            rc = parc;
+                            break;
+                        }
+                    } else if (l + 1u < n_layers) {
+                        const uint32_t nl = l + 1u;
+                        const q4_two_pass_l39_skip_mode_t nl39 = q4_two_pass_resolve_l39_skip(
+                            nl, n_layers, is_last_super, s_tok, super_pos,
+                            tr->base_flags, tr->disable_l39_skip, tr->loop_active,
+                            tr->has_l39_tap, tr->save_r_trunk_last, tr->mtp_start_pos);
+                        const bool next_qsa  = (q4_layer_is_qsa(qsa_mask, nl) != 0u);
+                        const bool next_skip = next_qsa ? tr->gpu_pass_b_skip_qsa : tr->gpu_pass_b_skip_gdn;
+                        const bool next_adapt_on = (!tr->gpu_pass_b_is_active || tr->gpu_pass_b_is_active(tr->ctx, nl));
+                        const bool next_gpu_pb = !next_skip && next_adapt_on && q4_two_pass_gpu_layer_allowed(
+                            tr->gpu_pass_b_active, tr->gpu_ygpu_aliases_dense_io,
+                            super_use_dense, super_need_df2, tr->df2_taps_va,
+                            nl, min_df_l, nl39);
+                        if (next_gpu_pb && nl39 == Q4_TWO_PASS_L39_SKIP_OFF) {
+                            const uint64_t t_ov0 = need_ts ? q4_now_ns() : 0ULL;
+                            int parc = tp_exec_pass_a_slice(arena, tr, tok_off, nl, next_qsa,
+                                                            st_plan.stripe_off[0],
+                                                            st_plan.stripe_len[0],
+                                                            sub_cap, super_use_dense,
+                                                            &dense_unsupported, super_df_va, df2_local_flag,
+                                                            true, io_stats, &st_s0_ran_dense,
+                                                            &bad_opcode_two_pass);
+                            if (need_ts) {
+                                const uint64_t t_ov1 = q4_now_ns();
+                                if (t_ov1 >= t_ov0) {
+                                    st_layer_ovl_ns += (t_ov1 - t_ov0);
+                                    if (io_stats) io_stats->two_pass_gpu_npu_ovl_ns += (t_ov1 - t_ov0);
+                                }
+                            }
+                            if (parc != 0) {
+                                if (gpu_ls) { uint64_t d = 0ULL; (void)tr->gpu_pass_b_wait(tr->ctx, l, slen, &d); }
+                                rc = parc;
+                                break;
+                            }
+                            st_s0_prefetched = true;
+                        }
+                    }
+
+                    uint64_t y_gpu_vas = 0ULL;
+                    if (gpu_ls) {
+                        const uint64_t t_gw0 = need_ts ? q4_now_ns() : 0ULL;
+                        if (tr->gpu_pass_b_wait(tr->ctx, l, slen, &y_gpu_vas) != 0 || y_gpu_vas == 0ULL) {
+                            if (io_stats) io_stats->two_pass_gpu_fallbacks++;
+                            rc = -1;
+                            break;
+                        }
+                        if (need_ts) {
+                            const uint64_t t_gw1 = q4_now_ns();
+                            if (t_gw1 >= t_gw0) {
+                                st_layer_wait_ns += (t_gw1 - t_gw0);
+                                if (io_stats) io_stats->two_pass_gpu_wait_ns += (t_gw1 - t_gw0);
+                            }
+                        }
+                    }
+
+                    {
+                        const bool is_last_layer  = (l + 1u == n_layers);
+                        const bool is_last_stripe = (si + 1u == n_st);
+                        uint32_t eflags = tr->base_flags;
+                        uint64_t h_va = 0ULL, l_va = 0ULL, ot_va = 0ULL;
+                        bool want_greedy_ep = false;
+                        if (is_last_layer && is_last_super && is_last_stripe) {
+                            if (out_logits && tr->logits_out_va != 0ULL) {
+                                eflags |= Q4_STEP_FLAG_COMPUTE_LOGITS;
+                                h_va    = tr->hidden_out_va;
+                                l_va    = tr->logits_out_va;
+                                ot_va   = tr->out_tokens_va;
+                            } else if (!out_logits && tr->out_greedy_tok != NULL) {
+                                eflags        |= Q4_STEP_FLAG_COMPUTE_LOGITS | Q4_STEP_FLAG_GREEDY_ARGMAX;
+                                h_va           = 0ULL;
+                                l_va           = 0ULL;
+                                ot_va          = tr->out_tokens_va;
+                                want_greedy_ep = true;
+                            }
+                            if (tr->save_r_trunk_last) eflags |= Q4_STEP_FLAG_SAVE_R_TRUNK;
+                        }
+                        q4_cmd_t ces;
+                        q4_cpl_t ecs;
+                        memset(&ecs, 0, sizeof(ecs));
+                        if (tp_build_cmd_epilogue_slice(arena, l, soff, slen,
+                                                        tr->start_pos + tok_off + soff, eflags,
+                                                        h_va, l_va, ot_va, &ces) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        if (y_gpu_vas != 0ULL) {
+                            ces.arg[3]      = y_gpu_vas;
+                            ces.accel_mask |= Q4_ACCEL_GPU_PREFILL_MOE;
+                            if (npu_ps == 0u) ces.arg[1] = 0ULL;
+                        }
+                        if (super_df_va != 0ULL) {
+                            ces.aux_vaddr = super_df_va + (uint64_t)soff * 10240ULL * sizeof(float);
+                            ces.flags    |= Q4_STEP_FLAG_CAPTURE_TAPS | df2_local_flag;
+                        }
+                        int erc = tr->submit_cmd(tr->ctx, &ces, &ecs);
+                        if (erc == Q4_ERR_BAD_OPCODE || ecs.status == Q4_ERR_BAD_OPCODE) {
+                            bad_opcode_two_pass = true;
+                            rc = Q4_ERR_BAD_OPCODE;
+                            break;
+                        }
+                        if (erc != Q4_OK || ecs.status != Q4_OK) { rc = -1; break; }
+                        if (want_greedy_ep && tp_extract_greedy_tok(&ecs, tr) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        if (is_last_layer && is_last_stripe && tr->on_super_done) {
+                            int sdc = tr->on_super_done(tr->ctx, tok_off, s_tok, is_last_super, &ecs);
+                            if (sdc != 0) { rc = sdc; break; }
+                        }
+                    }
+
+                    st_gpu_exp_sum  += (uint64_t)gpu_es;
+                    st_gpu_pair_sum += (uint64_t)gpu_ps;
+                    st_act_exp_sum  += csrs.n_active_experts;
+                    st_tot_pair_sum += csrs.total_pairs;
+                    st_hmx_pair_sum += csrs.hmx_pairs;
+                }
+                if (rc != 0) break;
+
+                if (st_any_gpu_l && tr->gpu_pass_b_feedback) {
+                    tr->gpu_pass_b_feedback(tr->ctx, l, st_layer_wait_ns, st_layer_ovl_ns);
+                }
+                if (io_stats) {
+                    if (any_dense_st) io_stats->two_pass_dense_layers++;
+                    if (st_any_gpu_l) io_stats->two_pass_gpu_layers++;
+                    io_stats->two_pass_gpu_pingpong_layers++;
+                    io_stats->two_pass_gpu_experts    += st_gpu_exp_sum;
+                    io_stats->two_pass_gpu_pairs      += st_gpu_pair_sum;
+                    io_stats->two_pass_csr_layers++;
+                    io_stats->two_pass_active_experts += st_act_exp_sum;
+                    io_stats->two_pass_routed_pairs   += st_tot_pair_sum;
+                    io_stats->two_pass_hmx_pairs      += st_hmx_pair_sum;
+                    if (io_stats->two_pass_active_experts > 0ULL) {
+                        io_stats->moe_avg_m_per_expert =
+                            (double)io_stats->two_pass_routed_pairs /
+                            (double)io_stats->two_pass_active_experts;
+                    }
+                }
+                continue;
+            }
 
             /* v2.0 C6 (#1225/#1227): 2x1024 Ping-Pong Pass A || GPU Pass B co-execution!
              * Hides GPU Pass B(L, h0) behind NPU Pass B(L, h0) + Pass A(L, h1), and hides
@@ -5387,6 +6649,21 @@ struct q4_engine {
     q4_dflash2_header_t df_hdr;
     q4_tensor_desc_t   *df_tensors;
 
+    /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter (0 B when unset!) */
+    bool                has_dfly2_file;
+    bool                has_dfly2_mapped;
+    bool                dfly2_load_failed;
+    bool                mock_dfly2;
+    q4_dfly2_host_hdr_t dfly2_hdr;
+    uint64_t            dfly2_file_bytes;
+    uint8_t            *dfly2_host;
+    uint64_t            dfly2_dsp_va;
+    size_t              dfly2_alloc_bytes;
+    int32_t             dfly2_fd;
+    bool                dfly2_is_rpcmem;
+    bool                dfly2_dsp_mapped;
+    bool                dfly2_va_mapped;
+
     bool                has_mtp_file;
     q4_mtp_header_t     mtp_hdr;
 
@@ -5424,6 +6701,12 @@ struct q4_engine {
     uint32_t            n_t2_chunks;
     bool                t2_is_rpcmem;
     bool                prefill_gpu_ready; /* Wave-10 V5: Adreno 840 OpenCL FITQ32 prefill bound */
+    /* #1718 EG-B11: Opt-in Vulkan VK_QCOM_tile_memory_heap QSA FlashAttention runtime handle */
+    q4_tier2_gpu_t     *vk_qsa_gpu_owned;
+    bool                vk_qsa_tile_active;
+    bool                vk_qsa_tile_heap_active;
+    uint64_t            vk_qsa_calls;
+    double              vk_qsa_total_ms;
 
     /* Uncached 64 KiB persistent IPC ring */
     q4_ipc_ring_t      *ring;
@@ -5451,11 +6734,26 @@ struct q4_engine {
     bool                tree_verify_unsupported;
     bool                mock_tree_verify;
     bool                mock_tree_bimodal;
+    bool                mock_astra_tree;
     uint64_t            cpu_ref_verify_hashes[Q4_MAX_VERIFY_K];
     uint32_t            cpu_ref_verify_k;
     uint64_t            spec_fused_calls;
     uint64_t            spec_fused_zero_draft_calls;
     uint64_t            spec_fused_fallback_calls;
+    /* EG-A5 (#1643): Lazy 32 KiB 128B-aligned DMA-BUF / rpcmem DFlash2 grammar FSM valid-token bitmask
+     * (strictly 0 B allocated unless --grammar json|cua active & Q4_DSP_CAP_DF2_GRAMMAR_MASK advertised!) */
+    uint64_t           *df_gmask_host;
+    uint64_t            df_gmask_dsp;
+    size_t              df_gmask_bytes;
+    int32_t             df_gmask_fd;
+    bool                df_gmask_is_rpcmem;
+    bool                df_gmask_dsp_mapped;
+    bool                df_gmask_va_mapped;
+    bool                df_gmask_alloc_failed;
+    bool                df_gmask_active;
+    bool                df_gmask_pos0_only;
+    uint64_t            df_gmask_active_va;
+    uint64_t            df_gmask_uploads;
     int                 exp_slot_slab_idx;
     uint32_t            res_ctx_len;
     uint32_t            r_trunk_last_idx;
@@ -5473,6 +6771,13 @@ struct q4_engine {
     bool                    dense_overlay_failed;
     uint32_t                dense_overlay_count;
     uint8_t                 dense_overlay_sha256[32];
+    /* #1541 V2.2-D: opt-in C2A 2-bit FWHT-128 LM-head sidecar */
+    q4_lmhead_w2_sidecar_t  lm_head_w2;
+    uint64_t                lm_head_w2_voff;
+    bool                    has_lm_head_w2;
+    /* #1541 V2.2-2: elastic RAM arena shrink/reclaim state */
+    bool                    elastic_shrunk;
+    uint32_t                saved_engram_cache_mb;
     q4_kv_paging_host_ctx_t kv_mb_ctx;
     uint8_t                *idx_ext40_ptr;
     int32_t                 idx_ext40_fd;
@@ -5493,6 +6798,7 @@ struct q4_engine {
 #if defined(Q4_USE_DSP_HOST_REF)
     bool                href_active;
     q4_engine_ctx_t     href_ctx;
+    q4_engine_ctx_t    *href_ext_ctx; /* Optional non-owning external synthetic ctx (#1452 tests) */
     q4_mem_region_t     href_regions[Q4_MAX_MEM_REGIONS];
     q4_state_desc_t     href_state;
     uint8_t            *href_dense;
@@ -5503,6 +6809,7 @@ struct q4_engine {
     uint8_t            *href_kv_buf;
     uint8_t            *href_ckpt_buf;
     uint8_t            *href_loop_slab;
+    uint8_t            *href_dfly2_blob;
     size_t              href_ckpt_bytes;
     float               href_r_mtp[8192];
     int                 href_rm_fd;
@@ -5602,10 +6909,16 @@ struct q4_engine {
     int32_t             gpu_pass_b_frac_gdn; /* v2.0 M3 (#1300): -1=inherit default, 0..85 override */
     int32_t             gpu_pass_b_frac_qsa; /* v2.0 M3 (#1300): -1=inherit default, 0..85 override */
 
-    /* Engine v1.3.0 (#963/#965): Harmony D0.5 Adaptive UFS 4.1 MoE Prefetch (+0 B when OFF!) */
+    /* Engine v1.3.0 (#963/#965) + EG-B4 (#1655): Harmony D0.5 Adaptive & Zero-Shot hc_ffn Prefetch (+0 B when OFF/full-RAM!) */
     q4_d05_predictor_t *d05_pred;
     q4_d05_mailbox_t   *d05_mb;
     bool                d05_active;
+    bool                d05_zeroshot_active;
+
+    /* v2.1 W4D-2 (#1408): FR-Spec 60K+V_p Q4VP vocab perm + DynamicPromptVocabUnion (+0 B when OFF!) */
+    bool                frspec_active;
+    q4_frspec_vocab_t   frspec_vocab;
+    q4_frspec_dyn_t     frspec_dyn;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
     bool                     hist_has_visual;
@@ -5632,6 +6945,28 @@ struct q4_engine {
     } dsp_ckpt_slots[2];
     q4_spec_tier0_proposer_t tier0_proposer;
     bool                     has_tier0_proposer;
+    /* #1689 D5: Session-persistent bounded 2-4 MiB cross-turn SAM (lazy-init) */
+    q4_sam_session_t        *sam_session;
+
+    /* Wave-4E (#1452): Lazy DSP Multi-Slot Q4State Arenas + Uncached Preempt Ctrl (+0 B for B=1!) */
+    struct {
+        bool                      initialized;
+        uint32_t                  max_hot_slots;
+        uint8_t                  *ctrl_slab_host;
+        uint64_t                  ctrl_slab_dsp_va;
+        size_t                    ctrl_slab_bytes;
+        int32_t                   ctrl_slab_fd;
+        bool                      ctrl_slab_is_rpcmem;
+        bool                      ctrl_slab_dsp_mapped;
+        bool                      ctrl_slab_va_mapped;
+        q4_dsp_agent_slot_arena_t arenas[Q4_AGENT_MAX_SLOTS];
+        uint32_t                  active_slot_id;
+        uint32_t                  req_seq;
+        /* Pure CPU-ref deterministic simulation state (inactive on DSP / host-ref) */
+        uint32_t                  cpu_ref_bound_slot;
+        q4_preempt_ctrl_t        *cpu_ref_preempt_ctrl;
+        q4_agent_slot_desc_t     *cpu_ref_slot_table;
+    } agent_dsp;
 
     pthread_mutex_t     stat_mu;
     q4_turn_timings_t   live_timings;
@@ -5645,6 +6980,9 @@ struct q4_engine {
     _Atomic int         thermal_status;
     _Atomic uint32_t    thermal_cpu_cap;
     _Atomic uint64_t    last_thermal_ns;
+    /* #1492: Cancel-aware dlopen AThermalManager guard + optional 128K 3:1 QSA KV streamer */
+    q4_thermal_guard_t *thermal_guard;
+    q4_kv_streamer_t   *kv_streamer;
 };
 
 static int load_rm_metadata(q4_engine_t *eng, const char *path) {
@@ -5656,7 +6994,13 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
         eng->rm_hdr.header_bytes != sizeof(q4_rm_header_t)) {
         fclose(f); return -1;
     }
-    if (eng->rm_hdr.tensor_count > 0 && eng->rm_hdr.tensor_count <= 65536u) {
+    /* #1554 ASan/Fuzz hardening: fail closed on out-of-range counts or off_t overflow */
+    if (eng->rm_hdr.tensor_count > 65536u || eng->rm_hdr.expert_count > 65536u ||
+        eng->rm_hdr.tensor_dir_off > (uint64_t)INT64_MAX ||
+        eng->rm_hdr.expert_dir_off > (uint64_t)INT64_MAX) {
+        fclose(f); return -1;
+    }
+    if (eng->rm_hdr.tensor_count > 0) {
         size_t nb = (size_t)eng->rm_hdr.tensor_count * sizeof(q4_tensor_desc_t);
         eng->rm_tensors = (q4_tensor_desc_t *)malloc(nb);
         if (!eng->rm_tensors ||
@@ -5666,7 +7010,7 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             fclose(f); return -1;
         }
     }
-    if (eng->rm_hdr.expert_count > 0 && eng->rm_hdr.expert_count <= 65536u) {
+    if (eng->rm_hdr.expert_count > 0) {
         size_t nb = (size_t)eng->rm_hdr.expert_count * sizeof(q4_expert_desc_t);
         eng->rm_experts = (q4_expert_desc_t *)malloc(nb);
         if (!eng->rm_experts ||
@@ -5682,6 +7026,12 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
     uint32_t fitq_dense_cnt = 0u;
     for (uint64_t i = 0; i < eng->rm_hdr.tensor_count; i++) {
         const q4_tensor_desc_t *td = &eng->rm_tensors[i];
+        if (td->file_offset > (uint64_t)INT64_MAX ||
+            td->byte_size > (uint64_t)INT64_MAX - td->file_offset) {
+            free(eng->rm_experts); eng->rm_experts = NULL;
+            free(eng->rm_tensors); eng->rm_tensors = NULL;
+            fclose(f); return -1;
+        }
         if (td->layout_mode == Q4_LAYOUT_HVX_FITQ32 ||
             (td->qtype >= Q4_QT_HVX_FITQ_T2 && td->qtype <= Q4_QT_HVX_FITQ_T4)) {
             if (td->layout_mode != Q4_LAYOUT_HVX_FITQ32 || td->n_dims != 2u ||
@@ -5694,7 +7044,8 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             if (fseeko(f, (off_t)td->file_offset, SEEK_SET) != 0 ||
                 fread(&fh, sizeof(fh), 1, f) != 1 ||
                 q4_host_fitq_validate_hdr(&fh, (size_t)td->byte_size, td->qtype,
-                                          td->dims[1], td->dims[0]) != Q4_OK) {
+                                          td->dims[1], td->dims[0]) != Q4_OK ||
+                (uint64_t)fh.srow_off > (uint64_t)INT64_MAX - td->file_offset) {
                 free(eng->rm_experts); eng->rm_experts = NULL;
                 free(eng->rm_tensors); eng->rm_tensors = NULL;
                 fclose(f); return -1;
@@ -5779,6 +7130,7 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
         }
         p12_cnt++;
     }
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
     eng->has_rm = true;
     eng->hw.has_p12_dense           = (p12_cnt > 0u);
@@ -5800,6 +7152,7 @@ static int load_loop_header(q4_engine_t *eng, const char *path) {
     if (fread(&hdr, sizeof(hdr), 1, f) != 1) {
         fclose(f); return -1;
     }
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
     uint64_t fbytes = (uint64_t)st.st_size;
     if (q4_loop_validate_header(&hdr, fbytes) != Q4_OK) {
@@ -5818,7 +7171,11 @@ static int load_dflash2_header(q4_engine_t *eng, const char *path) {
               (eng->df_hdr.magic == Q4_MAGIC_DFLASH2) &&
               (eng->df_hdr.version == Q4_FORMAT_VERSION) &&
               (eng->df_hdr.header_bytes == sizeof(q4_dflash2_header_t));
-    if (ok && eng->df_hdr.tensor_count > 0 && eng->df_hdr.tensor_count <= 4096u) {
+    if (ok && (eng->df_hdr.tensor_count > 4096u ||
+               eng->df_hdr.tensor_dir_off > (uint64_t)INT64_MAX)) {
+        ok = false;
+    }
+    if (ok && eng->df_hdr.tensor_count > 0) {
         size_t nb = (size_t)eng->df_hdr.tensor_count * sizeof(q4_tensor_desc_t);
         eng->df_tensors = (q4_tensor_desc_t *)malloc(nb);
         if (!eng->df_tensors ||
@@ -5829,9 +7186,62 @@ static int load_dflash2_header(q4_engine_t *eng, const char *path) {
             ok = false;
         }
     }
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
     if (ok) eng->has_df = true;
     return ok ? 0 : -1;
+}
+
+static int verify_dfly2_file_payload_crc32(const char *path, const q4_dfly2_host_hdr_t *hdr) {
+    if (!path || !hdr) return Q4_ERR_INVALID_ARG;
+    if ((hdr->flags & Q4DY_FLAG_HAS_CRC32) == 0u) return Q4_OK;
+    if (hdr->total_file_bytes < (uint64_t)Q4DY_HEADER_BYTES) return Q4_ERR_INVALID_ARG;
+    FILE *f = fopen(path, "rb");
+    if (!f) return Q4_ERR_INVALID_ARG;
+    if (fseeko(f, (off_t)Q4DY_HEADER_BYTES, SEEK_SET) != 0) {
+        fclose(f);
+        return Q4_ERR_INVALID_ARG;
+    }
+    uint8_t buf[65536];
+    uint64_t rem = hdr->total_file_bytes - (uint64_t)Q4DY_HEADER_BYTES;
+    uint32_t crc = 0u;
+    while (rem > 0ULL) {
+        size_t want = (rem > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)rem;
+        size_t got  = fread(buf, 1u, want, f);
+        if (got != want) {
+            fclose(f);
+            return Q4_ERR_INVALID_ARG;
+        }
+        crc = dfly2_crc32_update(crc, buf, got);
+        rem -= (uint64_t)got;
+    }
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+    fclose(f);
+    return (crc == hdr->payload_crc32) ? Q4_OK : Q4_ERR_INVALID_ARG;
+}
+
+static int load_dfly2_header(q4_engine_t *eng, const char *path) {
+    if (!eng || !path || !path[0]) return Q4_ERR_INVALID_ARG;
+    FILE *f = fopen(path, "rb");
+    if (!f) return Q4_ERR_INVALID_ARG;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < (off_t)Q4DY_HEADER_BYTES) {
+        fclose(f);
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint64_t file_b = (uint64_t)st.st_size;
+    q4_dfly2_host_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    bool read_ok = (fread(&hdr, sizeof(hdr), 1u, f) == 1u);
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+    fclose(f);
+    if (!read_ok) return Q4_ERR_INVALID_ARG;
+    int vrc = q4_dfly2_validate_header(&hdr, file_b);
+    if (vrc != Q4_OK) return vrc;
+    eng->dfly2_hdr        = hdr;
+    eng->dfly2_file_bytes = hdr.total_file_bytes;
+    eng->has_dfly2_file   = true;
+    return Q4_OK;
 }
 
 /* Compute exact blk.40 MTP DENSE span (excludes the 256 routed Q4_K experts = ~432 MiB!). */
@@ -6047,6 +7457,7 @@ static int load_mtp_header(q4_engine_t *eng, const char *path) {
               (eng->mtp_hdr.magic == Q4_MAGIC_MTP) &&
               (eng->mtp_hdr.version == Q4_FORMAT_VERSION) &&
               (eng->mtp_hdr.header_bytes == sizeof(q4_mtp_header_t));
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
     if (ok) eng->has_mtp_file = true;
     return ok ? 0 : -1;
@@ -6112,9 +7523,7 @@ static const uint8_t *href_load_expert_cb(void *user, uint32_t layer_id,
         if (r == 0) break;
         done += (size_t)r;
     }
-#if defined(POSIX_FADV_DONTNEED)
-    if (done > 0) (void)posix_fadvise(eng->href_rm_fd, (off_t)ed->file_offset, (off_t)done, POSIX_FADV_DONTNEED);
-#endif
+    if (done > 0) (void)q4_fadvise_dontneed(eng->href_rm_fd, ed->file_offset, (uint64_t)done);
     return (done == want) ? scratch_buf : NULL;
 }
 
@@ -6155,6 +7564,7 @@ static int href_load_row_cb(void *user, uint32_t tensor_id,
             uint8_t raw[8192];
             uint64_t foff = td->file_offset + (uint64_t)row_idx * rb;
             ssize_t got = pread(eng->href_df_fd, raw, rb, (off_t)foff);
+            if (got > 0) (void)q4_fadvise_dontneed(eng->href_df_fd, foff, (uint64_t)got);
             if (got != (ssize_t)rb) return Q4_ERR_MISS_IO_FAIL;
             uint32_t zoff[Q4_MAX_PLANES] = {0};
             return q4_dequant_row_ref(td->qtype, td->layout_mode, td->flags & Q4_QMODE_MASK,
@@ -6178,6 +7588,7 @@ static int href_load_row_cb(void *user, uint32_t tensor_id,
                 if (r == 0) break;
                 done += (size_t)r;
             }
+            if (done > 0u) (void)q4_fadvise_dontneed(eng->href_df_fd, foff, (uint64_t)done);
             uint32_t zoff[Q4_MAX_PLANES] = {0};
             int rc = (done == tb)
                    ? q4_dequant_row_ref(td->qtype, td->layout_mode, td->flags & Q4_QMODE_MASK,
@@ -6257,6 +7668,16 @@ static int init_host_ref_session(q4_engine_t *eng) {
         mr->host_vaddr = mr->dsp_vaddr = (uint64_t)(uintptr_t)eng->href_lm_head;
         mr->size_bytes = eng->rm_hdr.lm_head_data_bytes;
         mr->file_base_off = eng->rm_hdr.lm_head_data_off;
+    }
+    if (eng->has_lm_head_w2 && eng->lm_head_w2.valid && eng->lm_head_w2.data && ri < Q4_MAX_MEM_REGIONS) {
+        q4_mem_region_t *mr = &eng->href_regions[ri];
+        mr->region_id     = ri++;
+        mr->kind          = Q4_RGN_LM_HEAD;
+        mr->flags         = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_READONLY;
+        mr->host_vaddr    = (uint64_t)(uintptr_t)eng->lm_head_w2.data;
+        mr->dsp_vaddr     = mr->host_vaddr;
+        mr->size_bytes    = eng->lm_head_w2.byte_size;
+        mr->file_base_off = eng->lm_head_w2_voff;
     }
     uint64_t mtp_off = 0, mtp_b = 0;
     if (compute_mtp_dense_span(eng, &mtp_off, &mtp_b)) {
@@ -6359,8 +7780,32 @@ static int init_host_ref_session(q4_engine_t *eng) {
     if (q4_engine_spec_commit_and_draft != NULL) {
         eng->dsp_caps |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT;
     }
+    eng->dsp_caps |= Q4_DSP_CAP_DF2_GRAMMAR_MASK |
+                     Q4_DSP_CAP_TREE_VERIFY_K8 |
+                     Q4_DSP_CAP_ASTRA_TREE_K8 |
+                     Q4_DSP_CAP_HC_FFN_PREFETCH |
+                     Q4_DSP_CAP_DFLY2;
     if (q4_engine_two_pass_dense_pre != NULL && q4_engine_two_pass_dense_post != NULL) {
         eng->dsp_caps |= Q4_DSP_CAP_TWO_PASS_DENSE;
+    }
+    if (eng->has_dfly2_file && eng->cfg.dfly2_path && eng->dfly2_file_bytes >= Q4DY_HEADER_BYTES) {
+        eng->href_dfly2_blob = href_alloc_zero((size_t)eng->dfly2_file_bytes);
+        if (!eng->href_dfly2_blob ||
+            load_file_slice_clean(eng->cfg.dfly2_path, 0ULL,
+                                  eng->href_dfly2_blob, (size_t)eng->dfly2_file_bytes, -1) != 0 ||
+            q4_dfly2_load(&eng->href_ctx, eng->href_dfly2_blob,
+                          (size_t)eng->dfly2_file_bytes, Q4_DFLY2_LOAD_VERIFY_CRC) != Q4_OK) {
+            free(eng->href_dfly2_blob);
+            eng->href_dfly2_blob   = NULL;
+            eng->dfly2_load_failed = true;
+            return -1;
+        }
+        eng->has_dfly2_mapped     = true;
+        eng->hw.has_dfly2         = true;
+        eng->hw.dfly2_variant_id  = eng->href_ctx.dfly2.hdr.variant_id;
+        eng->hw.dfly2_n_layers    = eng->href_ctx.dfly2.hdr.n_layers;
+        eng->hw.dfly2_bytes       = eng->dfly2_file_bytes;
+        eng->hw.dfly2_shortlist_m = eng->cfg.dfly2_shortlist_m;
     }
     eng->hw.has_mtp      = eng->has_mtp_mapped;
     eng->hw.has_dflash2  = eng->has_df_mapped;
@@ -6376,6 +7821,7 @@ static int init_host_ref_session(q4_engine_t *eng) {
  * exact 10.0s (AEE_ECONNRESET 0x8000040d). Park in cond_wait while idle (0 wasted
  * RPCs in --serve!) and re-enter cooperative 4.0s DSP ring slices on demand. */
 static void *dsp_ring_worker_fn(void *arg) {
+    (void)q4_thread_pin_avoid_cpu0();
     q4_engine_t *eng = (q4_engine_t *)arg;
     pthread_mutex_lock(&eng->ring_mu);
     for (;;) {
@@ -6431,8 +7877,8 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
     if (!eng->ring_in_rpc) pthread_cond_signal(&eng->ring_cv);
     pthread_mutex_unlock(&eng->ring_mu);
 
-    int rc = q4_ipc_ring_submit_and_pump_kv(
-        eng->ring, eng->ecache, eng->kv_paged ? &eng->kv_mb_ctx : NULL,
+    int rc = q4_ipc_ring_submit_and_pump_full(
+        eng->ring, eng->ecache, eng->kv_paged ? &eng->kv_mb_ctx : NULL, eng->engram,
         cmd, out_cpl, &eng->abort_flag,
         &eng->ring_loop_exited, &eng->ring_loop_rc, timeout_ms);
 
@@ -6619,35 +8065,18 @@ static int load_segment_into_t1(q4_engine_t *eng, const char *path, uint32_t kin
     return 0;
 }
 
-static bool path_has_v79_skel(const char *path_list) {
-    if (!path_list || !path_list[0]) return false;
-    const char *p = path_list;
-    while (*p) {
-        const char *sep = p;
-        while (*sep && *sep != ';' && *sep != ':') sep++;
-        size_t len = (size_t)(sep - p);
-        if (len > 0u && len < 460u) {
-            char cand[512];
-            int n = snprintf(cand, sizeof(cand), "%.*s/libq4_dsp_skel_v79.so", (int)len, p);
-            if (n > 0 && (size_t)n < sizeof(cand) && access(cand, R_OK) == 0) {
-                return true;
-            }
-        }
-        p = (*sep) ? (sep + 1) : sep;
+static const char *select_dsp_open_uri(uint32_t probed_arch, uint32_t probed_hvx,
+                                       bool *out_used_alt_uri, const char **out_skel_name) {
+    if (out_used_alt_uri) *out_used_alt_uri = false;
+    const char *sname = q4_arch_select_skel_name(probed_arch, probed_hvx, NULL);
+    if (out_skel_name) *out_skel_name = sname;
+    if (strcmp(sname, "libq4_dsp_skel_v79.so") == 0) {
+        if (out_used_alt_uri) *out_used_alt_uri = true;
+        return "file:///libq4_dsp_skel_v79.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
     }
-    return false;
-}
-
-static const char *select_dsp_open_uri(bool is_v79, bool *out_used_v79_uri) {
-    if (out_used_v79_uri) *out_used_v79_uri = false;
-    if (is_v79) {
-        if (path_has_v79_skel(getenv("ADSP_LIBRARY_PATH")) ||
-            path_has_v79_skel(getenv("CDSP_LIBRARY_PATH")) ||
-            access("./libq4_dsp_skel_v79.so", R_OK) == 0 ||
-            access("/vendor/dsp/cdsp/libq4_dsp_skel_v79.so", R_OK) == 0) {
-            if (out_used_v79_uri) *out_used_v79_uri = true;
-            return "file:///libq4_dsp_skel_v79.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
-        }
+    if (strcmp(sname, "libq4_dsp_skel_v85.so") == 0) {
+        if (out_used_alt_uri) *out_used_alt_uri = true;
+        return "file:///libq4_dsp_skel_v85.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
     }
     return q4_dsp_URI "&_dom=cdsp";
 }
@@ -6815,13 +8244,14 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
     }
     eng->hw.unsigned_pd = true;
 
-    bool used_v79_uri = false;
-    const char *uri = select_dsp_open_uri(is_v79, &used_v79_uri);
+    bool used_alt_uri = false;
+    const char *sel_skel = NULL;
+    const char *uri = select_dsp_open_uri(probed_arch, probed_hvx, &used_alt_uri, &sel_skel);
     rc = q4_dsp_open(uri, &eng->dsp_h);
-    if (rc != 0 && used_v79_uri) {
+    if (rc != 0 && used_alt_uri) {
         if (eng->cfg.verbose) {
-            fprintf(stderr, "[q4-npu] libq4_dsp_skel_v79.so open rc=0x%x; retrying default libq4_dsp_skel.so\n",
-                    (unsigned)rc);
+            fprintf(stderr, "[q4-npu] %s open rc=0x%x; retrying default libq4_dsp_skel.so\n",
+                    sel_skel ? sel_skel : "alt skel", (unsigned)rc);
         }
         rc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &eng->dsp_h);
     }
@@ -7001,6 +8431,26 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
             if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] failed mapping LM_HEAD into Tier-1 VA\n");
             return -1;
         }
+        /* 2c-ii. #1541 V2.2-D: Optional C2A 2-bit FWHT-128 LM-head sidecar (+0 B when unset!) */
+        if (eng->has_lm_head_w2 && eng->lm_head_w2.valid && eng->lm_head_w2.data) {
+            size_t w2_slab_b = (size_t)q4_align_up_u64(eng->lm_head_w2.byte_size, 4096ULL);
+            int sw2 = alloc_t1_slab(eng, Q4_RGN_LM_HEAD, w2_slab_b, eng->lm_head_w2_voff,
+                                    RPCMEM_DEFAULT_FLAGS, Q4_RGN_FLAG_READONLY,
+                                    &t1_used, t1_cap, &tot_alloc);
+            if (sw2 < 0) {
+                if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] failed mapping W2 LM_HEAD sidecar (%.2f MiB) into Tier-1 VA\n",
+                                              (double)w2_slab_b / 1048576.0);
+                return -1;
+            }
+            memcpy(eng->slabs[sw2].host_ptr, eng->lm_head_w2.data, (size_t)eng->lm_head_w2.byte_size);
+            if (w2_slab_b > (size_t)eng->lm_head_w2.byte_size) {
+                memset(eng->slabs[sw2].host_ptr + eng->lm_head_w2.byte_size, 0,
+                       w2_slab_b - (size_t)eng->lm_head_w2.byte_size);
+            }
+            dmabuf_sync_dir(eng->slabs[sw2].dmabuf_fd, true);
+            /* Free host staging copy after Tier-1 DMA-BUF copy (zero duplicate RAM!) */
+            q4_lmhead_w2_free_sidecar(&eng->lm_head_w2);
+        }
 
         /* 2d. MTP blk.40 DENSE ONLY (~32.24 MiB — excludes 432 MiB routed experts!) */
         uint64_t mtp_off = 0, mtp_b = 0;
@@ -7037,6 +8487,63 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
             }
         }
         eng->hw.has_dflash2 = eng->has_df_mapped;
+
+        /* 2e2. Optional EG-B5 Q4DY DFly2 slab in 32-bit Tier-1 DSP VA (0 B when --dfly2 unset!) */
+        if (eng->has_dfly2_file && eng->cfg.dfly2_path) {
+            const size_t dy_alloc = (size_t)q4_align_up_u64(eng->dfly2_file_bytes, 4096ULL);
+            if (t1_used + (uint64_t)dy_alloc + (256ULL << 20) > t1_cap) {
+                if (eng->cfg.verbose) {
+                    fprintf(stderr, "[q4-npu] ERROR: insufficient Tier-1 DSP VA for Q4DY DFly2 (%.2f MiB)\n",
+                            (double)dy_alloc / 1048576.0);
+                }
+                eng->dfly2_load_failed = true;
+                return -1;
+            }
+            void *dy_p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, dy_alloc);
+            if (!dy_p) {
+                eng->dfly2_load_failed = true;
+                return -1;
+            }
+            int dy_fd = rpcmem_to_fd(dy_p);
+            int32_t dymrc = -1;
+            uint64 dy_va = 0ULL, dy_pa = 0ULL;
+            if (dy_fd < 0 ||
+                fastrpc_mmap(CDSP_DOMAIN_ID, dy_fd, dy_p, 0, dy_alloc, FASTRPC_MAP_FD) != 0) {
+                rpcmem_free(dy_p);
+                eng->dfly2_load_failed = true;
+                return -1;
+            }
+            if (q4_dsp_map_fd_va(eng->dsp_h, dy_fd, &dymrc, &dy_va, &dy_pa) != 0 ||
+                dymrc != 0 || dy_va == 0ULL || dy_va > 0xFFFFFFFFULL) {
+                (void)fastrpc_munmap(CDSP_DOMAIN_ID, dy_fd, dy_p, dy_alloc);
+                rpcmem_free(dy_p);
+                eng->dfly2_load_failed = true;
+                return -1;
+            }
+            if (load_file_slice_clean(eng->cfg.dfly2_path, 0ULL,
+                                      (uint8_t *)dy_p, (size_t)eng->dfly2_file_bytes, -1) != 0) {
+                int32_t urc = 0;
+                (void)q4_dsp_unmap_fd_va(eng->dsp_h, dy_fd, &urc);
+                (void)fastrpc_munmap(CDSP_DOMAIN_ID, dy_fd, dy_p, dy_alloc);
+                rpcmem_free(dy_p);
+                eng->dfly2_load_failed = true;
+                return -1;
+            }
+            if (dy_alloc > (size_t)eng->dfly2_file_bytes) {
+                memset((uint8_t *)dy_p + eng->dfly2_file_bytes, 0,
+                       dy_alloc - (size_t)eng->dfly2_file_bytes);
+            }
+            dmabuf_sync_dir(dy_fd, true);
+            eng->dfly2_host        = (uint8_t *)dy_p;
+            eng->dfly2_dsp_va      = dy_va;
+            eng->dfly2_alloc_bytes = dy_alloc;
+            eng->dfly2_fd          = dy_fd;
+            eng->dfly2_is_rpcmem   = true;
+            eng->dfly2_dsp_mapped  = true;
+            eng->dfly2_va_mapped   = true;
+            t1_used   += (uint64_t)dy_alloc;
+            tot_alloc += (uint64_t)dy_alloc;
+        }
 
         /* 2f. GDN + PLE + r_trunk_save (+ DFlash2 KV ring & taps) state slab */
         size_t st_b = layout_state_slab(NULL, 0ULL, eng->has_df_mapped);
@@ -7691,6 +9198,9 @@ dma40_fallback:
         if (eng->tp_ygpu_is_rpcmem && eng->tp_ygpu_ptr) {
             db_t1 += eng->tp_ygpu_bytes;
         }
+        if (eng->dfly2_is_rpcmem && eng->dfly2_host) {
+            db_t1 += eng->dfly2_alloc_bytes;
+        }
         for (uint32_t i = 0; i < eng->n_t2_chunks; i++) {
             if (eng->t2_chunk_is_rpcmem[i]) db_t2 += eng->t2_chunks[i].size_bytes;
         }
@@ -7715,7 +9225,10 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
         uint32_t max_slots = q4_ecache_shared_slot_count(eng->ecache);
         size_t off_lkp = (size_t)q4_align_up_u64(sizeof(q4_exp_cache_hdr_t), 128u);
         size_t off_slt = (size_t)q4_align_up_u64(off_lkp + (size_t)n_exp_tot * sizeof(uint32_t), 128u);
-        const bool want_d05_mb = (eng->cfg.prefetch_d05 != Q4_D05_OFF) && (eng->d05_pred != NULL);
+        const bool d05_full_ram = q4_ecache_is_all_pinned(eng->ecache) || q4_ecache_can_fit_all(eng->ecache);
+        const bool want_d05_mb = !d05_full_ram &&
+                                 (eng->cfg.prefetch_d05 != Q4_D05_OFF) &&
+                                 (q4_ecache_d05_staging_count(eng->ecache) > 0u);
         size_t off_d05 = (size_t)q4_align_up_u64(off_slt + (size_t)max_slots * sizeof(q4_exp_slot_t), 4096u);
         size_t tbl_b   = want_d05_mb ? (off_d05 + Q4_D05_MB_SIZE) : off_d05;
         int st = alloc_t1_slab(eng, Q4_RGN_EXP_SLOT_TABLE, tbl_b, 0ULL,
@@ -7784,33 +9297,53 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     if (cpl.out_val[0] > 0) eng->hw.clk_mhz = (uint32_t)cpl.out_val[0];
     /* Wave-15A-2: non-destructive Q4_OP_PING capability bits (0 on legacy skels, 0 extra RTTs) */
     eng->dsp_caps = cpl.flags;
-    eng->d05_active = (eng->cfg.prefetch_d05 != Q4_D05_OFF) &&
-                      (eng->d05_mb != NULL) && (eng->d05_pred != NULL) &&
-                      (eng->ecache != NULL) && (q4_ecache_d05_staging_count(eng->ecache) > 0u) &&
-                      ((eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05) != 0u);
-    if (!eng->d05_active && eng->d05_pred) {
-        if (eng->ecache) q4_ecache_d05_bind_mailbox(eng->ecache, NULL, NULL);
-        q4_d05_predictor_destroy(eng->d05_pred);
-        eng->d05_pred = NULL;
+    {
+        const bool d05_full_ram = (eng->ecache != NULL) &&
+                                  (q4_ecache_is_all_pinned(eng->ecache) || q4_ecache_can_fit_all(eng->ecache));
+        const bool has_d05_zs   = ((eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH) != 0u);
+        const bool has_d05_mlp  = ((eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05) != 0u);
+        const bool d05_base_ok  = !d05_full_ram &&
+                                  (eng->cfg.prefetch_d05 != Q4_D05_OFF) &&
+                                  (eng->d05_mb != NULL) &&
+                                  (eng->ecache != NULL) &&
+                                  (q4_ecache_d05_staging_count(eng->ecache) > 0u);
+        eng->d05_zeroshot_active = d05_base_ok && has_d05_zs;
+        eng->d05_active          = d05_base_ok && (has_d05_zs || (has_d05_mlp && eng->d05_pred != NULL));
+        if (eng->d05_zeroshot_active && eng->d05_pred) {
+            /* EG-B4: Zero-shot hc_ffn+router needs 0 B ErrorHistoryRing -> free 2.82 MiB MLP predictor! */
+            q4_ecache_d05_bind_mailbox(eng->ecache, eng->d05_mb, NULL);
+            q4_d05_predictor_destroy(eng->d05_pred);
+            eng->d05_pred = NULL;
+        } else if (!eng->d05_active && eng->d05_pred) {
+            if (eng->ecache) q4_ecache_d05_bind_mailbox(eng->ecache, NULL, NULL);
+            q4_d05_predictor_destroy(eng->d05_pred);
+            eng->d05_pred = NULL;
+        }
     }
     if (eng->cfg.verbose && eng->dsp_caps != 0u) {
         fprintf(stderr,
-                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s)\n",
+                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s)\n",
                 eng->dsp_caps,
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_DENSE)    ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TREE_VERIFY_K8)    ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8)     ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_K2048)    ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_GPU_FUSE) ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05)      ? "yes" : "no");
+                (eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05)      ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH)   ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK)  ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_DFLY2)             ? "yes" : "no");
     }
     if (eng->cfg.verbose && eng->cfg.prefetch_d05 != Q4_D05_OFF) {
         fprintf(stderr,
-                "[q4-npu] d05_pf: mode=%s active=%s stg_slots=%u dsp_cap=%s\n",
+                "[q4-npu] d05_pf: mode=%s active=%s zeroshot=%s stg_slots=%u dsp_cap=%s hc_cap=%s\n",
                 q4_prefetch_d05_mode_name(eng->cfg.prefetch_d05),
                 eng->d05_active ? "yes" : "no",
+                eng->d05_zeroshot_active ? "yes" : "no",
                 eng->ecache ? q4_ecache_d05_staging_count(eng->ecache) : 0u,
-                (eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05) ? "yes" : "no");
+                (eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05) ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH) ? "yes" : "no");
     }
     {
         uint32_t dsp_rev = __atomic_load_n(&eng->ring->dsp_arch_rev, __ATOMIC_ACQUIRE);
@@ -7839,6 +9372,46 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
             return -1;
         }
         eng->dsp_ring_active = true;
+
+        /* EG-B5: Fail-closed Q4_OP_DFLY2_LOAD (27) gated strictly on Q4_DSP_CAP_DFLY2 (1<<24) */
+        if (eng->has_dfly2_file) {
+            if ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) == 0u ||
+                !eng->dfly2_host || !eng->dfly2_va_mapped || eng->dfly2_dsp_va == 0ULL) {
+                fprintf(stderr,
+                        "[q4-npu] ERROR: Q4DY DFly2 load refused (dsp_cap_dfly2=%u va_mapped=%u)\n",
+                        (unsigned)((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u),
+                        (unsigned)eng->dfly2_va_mapped);
+                eng->dfly2_load_failed = true;
+                return -1;
+            }
+            memset(&cmd, 0, sizeof(cmd));
+            memset(&cpl, 0, sizeof(cpl));
+            cmd.opcode    = Q4_OP_DFLY2_LOAD;
+            cmd.aux_vaddr = eng->dfly2_dsp_va;
+            cmd.arg[0]    = eng->dfly2_file_bytes;
+            cmd.arg[1]    = Q4_DFLY2_LOAD_VERIFY_CRC;
+            int dyrc = eng_ring_submit(eng, &cmd, &cpl, 15000u);
+            if (dyrc != Q4_OK || cpl.status != Q4_OK ||
+                (uint32_t)cpl.out_val[0] != eng->dfly2_hdr.variant_id) {
+                if (eng->cfg.verbose) log_ring_diag(eng, "Q4_OP_DFLY2_LOAD", dyrc, cpl.status);
+                eng->dfly2_load_failed = true;
+                return -1;
+            }
+            eng->has_dfly2_mapped     = true;
+            eng->hw.has_dfly2         = true;
+            eng->hw.dfly2_variant_id  = (uint32_t)cpl.out_val[0];
+            eng->hw.dfly2_n_layers    = (uint32_t)(cpl.out_val[1] & 0xFFFFFFFFULL);
+            eng->hw.dfly2_bytes       = eng->dfly2_file_bytes;
+            eng->hw.dfly2_shortlist_m = eng->cfg.dfly2_shortlist_m;
+            if (eng->cfg.verbose) {
+                fprintf(stderr,
+                        "[q4-npu] dfly2: LOADED Q4DY variant=%u layers=%u tensors=%u M=%u bytes=%.2f MiB va=0x%08llx\n",
+                        eng->hw.dfly2_variant_id, eng->hw.dfly2_n_layers,
+                        (unsigned)(cpl.out_val[1] >> 32), eng->hw.dfly2_shortlist_m,
+                        (double)eng->dfly2_file_bytes / 1048576.0,
+                        (unsigned long long)eng->dfly2_dsp_va);
+            }
+        }
     }
     return 0;
 }
@@ -7985,6 +9558,33 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
                              &va_cnt, &mm_cnt, &errs);
         }
     }
+    for (uint32_t ai = 0u; ai < Q4_AGENT_MAX_SLOTS; ai++) {
+        q4_dsp_agent_slot_arena_t *ar = &eng->agent_dsp.arenas[ai];
+        if (ar->host_ptr) {
+            char lbl[32];
+            snprintf(lbl, sizeof(lbl), "agent_slot[%u]", ai);
+            dsp_unmap_one_fd(eng, lbl, ar->dmabuf_fd, ar->host_ptr, ar->total_bytes,
+                             &ar->va_mapped, &ar->dsp_mapped, &va_cnt, &mm_cnt, &errs);
+        }
+    }
+    if (eng->agent_dsp.ctrl_slab_host) {
+        dsp_unmap_one_fd(eng, "agent_ctrl", eng->agent_dsp.ctrl_slab_fd,
+                         eng->agent_dsp.ctrl_slab_host, eng->agent_dsp.ctrl_slab_bytes,
+                         &eng->agent_dsp.ctrl_slab_va_mapped, &eng->agent_dsp.ctrl_slab_dsp_mapped,
+                         &va_cnt, &mm_cnt, &errs);
+    }
+    if (eng->df_gmask_host) {
+        dsp_unmap_one_fd(eng, "df_gmask", eng->df_gmask_fd,
+                         eng->df_gmask_host, eng->df_gmask_bytes,
+                         &eng->df_gmask_va_mapped, &eng->df_gmask_dsp_mapped,
+                         &va_cnt, &mm_cnt, &errs);
+    }
+    if (eng->dfly2_host) {
+        dsp_unmap_one_fd(eng, "dfly2", eng->dfly2_fd,
+                         eng->dfly2_host, eng->dfly2_alloc_bytes,
+                         &eng->dfly2_va_mapped, &eng->dfly2_dsp_mapped,
+                         &va_cnt, &mm_cnt, &errs);
+    }
     if (eng->ring) {
         dsp_unmap_one_fd(eng, "ipc_ring", eng->ring_fd,
                          eng->ring, 65536u,
@@ -8105,6 +9705,55 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
             eng->dsp_ckpt_slots[si].valid      = false;
         }
     }
+    for (uint32_t ai = 0u; ai < Q4_AGENT_MAX_SLOTS; ai++) {
+        q4_dsp_agent_slot_arena_t *ar = &eng->agent_dsp.arenas[ai];
+        if (ar->host_ptr) {
+            if (ar->is_rpcmem) { rpcmem_free(ar->host_ptr); free_rpc_cnt++; }
+            else free(ar->host_ptr);
+        }
+        memset(ar, 0, sizeof(*ar));
+        ar->dmabuf_fd = -1;
+    }
+    if (eng->agent_dsp.ctrl_slab_host) {
+        if (eng->agent_dsp.ctrl_slab_is_rpcmem) { rpcmem_free(eng->agent_dsp.ctrl_slab_host); free_rpc_cnt++; }
+        else free(eng->agent_dsp.ctrl_slab_host);
+        eng->agent_dsp.ctrl_slab_host       = NULL;
+        eng->agent_dsp.ctrl_slab_dsp_va     = 0ULL;
+        eng->agent_dsp.ctrl_slab_bytes      = 0u;
+        eng->agent_dsp.ctrl_slab_fd         = -1;
+        eng->agent_dsp.ctrl_slab_is_rpcmem  = false;
+        eng->agent_dsp.ctrl_slab_dsp_mapped = false;
+        eng->agent_dsp.ctrl_slab_va_mapped  = false;
+    }
+    if (eng->df_gmask_host) {
+        if (eng->df_gmask_is_rpcmem) { rpcmem_free(eng->df_gmask_host); free_rpc_cnt++; }
+        else free(eng->df_gmask_host);
+        eng->df_gmask_host         = NULL;
+        eng->df_gmask_dsp          = 0ULL;
+        eng->df_gmask_bytes        = 0u;
+        eng->df_gmask_fd           = -1;
+        eng->df_gmask_is_rpcmem    = false;
+        eng->df_gmask_dsp_mapped   = false;
+        eng->df_gmask_va_mapped    = false;
+        eng->df_gmask_active       = false;
+        eng->df_gmask_pos0_only    = false;
+        eng->df_gmask_active_va    = 0ULL;
+    }
+    if (eng->dfly2_host) {
+        if (eng->dfly2_is_rpcmem) { rpcmem_free(eng->dfly2_host); free_rpc_cnt++; }
+        else free(eng->dfly2_host);
+        eng->dfly2_host        = NULL;
+        eng->dfly2_dsp_va      = 0ULL;
+        eng->dfly2_alloc_bytes = 0u;
+        eng->dfly2_fd          = -1;
+        eng->dfly2_is_rpcmem   = false;
+        eng->dfly2_dsp_mapped  = false;
+        eng->dfly2_va_mapped   = false;
+    }
+    eng->has_dfly2_mapped = false;
+    eng->hw.has_dfly2     = false;
+    eng->agent_dsp.initialized    = false;
+    eng->agent_dsp.active_slot_id = Q4_AGENT_SLOT_NONE;
 
     eng->io_scratch_host      = NULL;
     eng->io_scratch_dsp       = 0ULL;
@@ -8148,10 +9797,11 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
 static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
                            q4_cpl_t *out_cpl, uint64_t timeout_ms) {
     if (!eng || !eng->ring || !cmd) return Q4_ERR_INVALID_ARG;
-    return q4_ipc_ring_submit_and_pump_kv(eng->ring, eng->ecache,
-                                          eng->kv_paged ? &eng->kv_mb_ctx : NULL,
-                                          cmd, out_cpl,
-                                          &eng->abort_flag, NULL, NULL, timeout_ms);
+    return q4_ipc_ring_submit_and_pump_full(eng->ring, eng->ecache,
+                                            eng->kv_paged ? &eng->kv_mb_ctx : NULL,
+                                            eng->engram,
+                                            cmd, out_cpl,
+                                            &eng->abort_flag, NULL, NULL, timeout_ms);
 }
 #endif
 
@@ -8327,8 +9977,12 @@ static void init_engine_prefix_cache(q4_engine_t *eng, const q4_engine_config_t 
         uint32_t max_mb = local->state_cache_max_mb ? local->state_cache_max_mb : Q4_STATE_CACHE_DEF_MB;
         eng->prefix_cache = q4_prefix_cache_open_v2(local->state_cache_dir, fp_sha, pc_max, max_mb,
                                                     eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal);
-        if (eng->prefix_cache && local->prefix_cache_ram_slots > 0u) {
-            q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
+        if (eng->prefix_cache) {
+            q4_prefix_cache_set_gdn_q8_mode(eng->prefix_cache, local->gdn_state_q8_mode);
+            q4_prefix_cache_set_coarse_stride(eng->prefix_cache, local->prefix_coarse_stride);
+            if (local->prefix_cache_ram_slots > 0u) {
+                q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
+            }
         }
         if (!eng->prefix_cache && local->verbose) {
             fprintf(stderr, "[q4-npu] WARN: failed to open state cache v2 dir '%s'\n",
@@ -8338,8 +9992,12 @@ static void init_engine_prefix_cache(q4_engine_t *eng, const q4_engine_config_t 
         uint32_t pc_max = local->prefix_cache_max_entries ? local->prefix_cache_max_entries : 32u;
         eng->prefix_cache = q4_prefix_cache_open_ex(local->prefix_cache_dir, fp_sha, pc_max,
                                                     eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal);
-        if (eng->prefix_cache && local->prefix_cache_ram_slots > 0u) {
-            q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
+        if (eng->prefix_cache) {
+            q4_prefix_cache_set_gdn_q8_mode(eng->prefix_cache, local->gdn_state_q8_mode);
+            q4_prefix_cache_set_coarse_stride(eng->prefix_cache, local->prefix_coarse_stride);
+            if (local->prefix_cache_ram_slots > 0u) {
+                q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
+            }
         }
         if (!eng->prefix_cache && local->verbose) {
             fprintf(stderr, "[q4-npu] WARN: failed to open prefix cache dir '%s'\n",
@@ -8349,6 +10007,7 @@ static void init_engine_prefix_cache(q4_engine_t *eng, const q4_engine_config_t 
 }
 
 q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
+    q4_runtime_init_env();
     q4_engine_config_t local;
     if (cfg) local = *cfg;
     else q4_engine_config_default(&local);
@@ -8359,10 +10018,28 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             local.gdn_hmx_pp = q4_parse_gdn_hmx_pp_env(env_pp);
         }
     }
+    if (!local.hmx_dense_low_m_explicit) {
+        const char *env_hdlm = getenv("Q4_HMX_DENSE_LOW_M");
+        if (env_hdlm && env_hdlm[0]) {
+            local.hmx_dense_low_m = q4_parse_hmx_dense_low_m_env(env_hdlm);
+        }
+    }
+    if (!local.dsp_no_dcvs_latency_explicit) {
+        const char *env_ndl = getenv("HARMONY_DSP_NO_DCVS_LATENCY");
+        if (env_ndl && env_ndl[0]) {
+            local.dsp_no_dcvs_latency = q4_parse_dsp_no_dcvs_latency_env(env_ndl);
+        }
+    }
     if (!local.gpu_pass_b_explicit) {
         const char *env_gpb = getenv("Q4_GPU_PASS_B");
         if (env_gpb && env_gpb[0]) {
             local.gpu_pass_b = q4_parse_gpu_pass_b_env(env_gpb);
+        }
+    }
+    if (!local.gpu_prefill_stripe_explicit) {
+        const char *env_gps = getenv("Q4_GPU_PREFILL_STRIPE");
+        if (env_gps && env_gps[0]) {
+            local.gpu_prefill_stripe = q4_parse_gpu_prefill_stripe_env(env_gps);
         }
     }
     bool gpu_frac_locked = local.gpu_pass_b_frac_explicit;
@@ -8389,6 +10066,50 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             local.prefetch_d05 = q4_parse_prefetch_d05_mode(env_d05, local.prefetch_d05);
         }
     }
+    if (!local.gdn_state_q8_explicit) {
+        const char *env_gq8 = getenv("Q4_GDN_STATE_Q8");
+        if (env_gq8 && env_gq8[0]) {
+            local.gdn_state_q8_mode = q4_parse_gdn_state_q8_mode(env_gq8, local.gdn_state_q8_mode);
+        }
+    }
+    if (!local.prefix_coarse_stride_explicit) {
+        const char *env_pcs = getenv("Q4_PREFIX_COARSE_STRIDE");
+        if (env_pcs && env_pcs[0]) {
+            local.prefix_coarse_stride = q4_parse_prefix_coarse_stride_env(
+                env_pcs, Q4_PREFIX_COARSE_STRIDE_DEFAULT);
+        } else if (local.prefix_coarse_stride == 0u) {
+            local.prefix_coarse_stride = Q4_PREFIX_COARSE_STRIDE_DEFAULT;
+        }
+    }
+    if (!local.vk_qsa_tile_explicit) {
+        const char *env_vqt = getenv("Q4_VK_QSA_TILE");
+        if (env_vqt && env_vqt[0]) {
+            local.vk_qsa_tile = q4_parse_vk_qsa_tile_env(env_vqt);
+        }
+    }
+    if (!local.dfly2_path || !local.dfly2_path[0]) {
+        const char *env_dy = getenv("Q4_DFLY2_PATH");
+        if (env_dy && env_dy[0] &&
+            strcmp(env_dy, "0") != 0 &&
+            strcasecmp(env_dy, "off") != 0 &&
+            strcasecmp(env_dy, "none") != 0 &&
+            strcasecmp(env_dy, "false") != 0) {
+            local.dfly2_path = env_dy;
+        }
+    }
+    if (!local.dfly2_shortlist_m_explicit) {
+        const char *env_dym = getenv("Q4_DFLY2_SHORTLIST_M");
+        if (env_dym && env_dym[0]) {
+            local.dfly2_shortlist_m = q4_parse_dfly2_shortlist_m(env_dym, Q4_DFLY2_DEFAULT_SHORTLIST_M);
+        } else if (local.dfly2_shortlist_m == 0u) {
+            local.dfly2_shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M;
+        }
+    }
+    if (local.dfly2_shortlist_m < Q4_DFLY2_MIN_SHORTLIST_M) {
+        local.dfly2_shortlist_m = Q4_DFLY2_MIN_SHORTLIST_M;
+    } else if (local.dfly2_shortlist_m > Q4_DFLY2_MAX_SHORTLIST_M) {
+        local.dfly2_shortlist_m = Q4_DFLY2_MAX_SHORTLIST_M;
+    }
 
     if (local.shortlist_k == 0u)                 local.shortlist_k = Q4_SHORTLIST_K_DEFAULT;
     else if (local.shortlist_k < Q4_SHORTLIST_K_MIN) local.shortlist_k = Q4_SHORTLIST_K_MIN;
@@ -8407,6 +10128,8 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->tp_ygpu_fd = -1;
     eng->dsp_ckpt_slots[0].dmabuf_fd = -1;
     eng->dsp_ckpt_slots[1].dmabuf_fd = -1;
+    eng->df_gmask_fd = -1;
+    eng->dfly2_fd    = -1;
     pthread_mutex_init(&eng->stat_mu, NULL);
     atomic_init(&eng->abort_flag, false);
     atomic_init(&eng->power_mode, 1u);
@@ -8415,6 +10138,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     atomic_init(&eng->thermal_status, 0);
     atomic_init(&eng->thermal_cpu_cap, 6u);
     atomic_init(&eng->last_thermal_ns, 0ULL);
+    eng->thermal_guard = q4_thermal_guard_create();
 
     q4_sys_info_t sys;
     q4_read_sys_info(&sys);
@@ -8437,6 +10161,16 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (local.dflash2_path && local.dflash2_path[0]) {
         if (load_dflash2_header(eng, local.dflash2_path) != 0 && local.verbose) {
             fprintf(stderr, "[q4-npu] WARN: invalid .q4d '%s'\n", local.dflash2_path);
+        }
+    }
+    if (local.dfly2_path && local.dfly2_path[0]) {
+        int dy_hrc = load_dfly2_header(eng, local.dfly2_path);
+        if (dy_hrc != Q4_OK) {
+            fprintf(stderr,
+                    "[q4-npu] ERROR: invalid or rejected Q4DY DFly2 file '%s' (rc=%d; requires Q4DY v1.0 header, valid CRC32 & non-FTZ scales)\n",
+                    local.dfly2_path, dy_hrc);
+            q4_engine_close(eng);
+            return NULL;
         }
     }
     if (local.mtp_path && local.mtp_path[0]) {
@@ -8464,6 +10198,114 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             return NULL;
         }
         eng->active_loop_mode = Q4_LOOP_OFF;
+    }
+
+    /* #1541 V2.2-D / #1752: Optional C2A 2-bit FWHT-128 LM-head sidecar (--lm-head-w2).
+     * When --dfly2 is active and --lm-head-w2 was not explicitly given, auto-discover
+     * trunk-matched sibling lm_head_2bit_fwht128_*.q4sc (respecting Q4_LM_HEAD_W2=0/off;
+     * 0 change to default behavior when --dfly2 is absent!). */
+    char auto_w2_path_buf[1024];
+    bool w2_auto_discovered = false;
+    if ((!local.lm_head_w2_path || !local.lm_head_w2_path[0]) &&
+        local.dfly2_path && local.dfly2_path[0] &&
+        local.model_path && local.model_path[0]) {
+        if (q4_resolve_sibling_lm_head_w2_path(local.model_path,
+                                               getenv("Q4_LM_HEAD_W2_PATH"),
+                                               getenv("Q4_LM_HEAD_W2"),
+                                               auto_w2_path_buf,
+                                               sizeof(auto_w2_path_buf))) {
+            local.lm_head_w2_path = auto_w2_path_buf;
+            w2_auto_discovered    = true;
+        }
+    }
+    if (local.lm_head_w2_path && local.lm_head_w2_path[0]) {
+        uint32_t exp_v = 0u, exp_k = 0u;
+        if (eng->has_rm && eng->rm_tensors) {
+            for (uint64_t ti = 0ULL; ti < eng->rm_hdr.tensor_count; ti++) {
+                if (eng->rm_tensors[ti].tensor_id == Q4_TID_OUTPUT_LM_HEAD) {
+                    exp_k = eng->rm_tensors[ti].dims[0];
+                    exp_v = eng->rm_tensors[ti].dims[1];
+                    break;
+                }
+            }
+        }
+        int w2rc = q4_lmhead_w2_load_sidecar(local.lm_head_w2_path, exp_v, exp_k,
+                                             &eng->lm_head_w2, local.verbose);
+        if (w2rc != 0) {
+            if (!w2_auto_discovered) {
+                fprintf(stderr, "[q4-npu] ERROR: invalid or rejected W2 LM-head sidecar '%s' (rc=%d)\n",
+                        local.lm_head_w2_path, w2rc);
+                q4_engine_close(eng);
+                return NULL;
+            }
+            if (local.verbose) {
+                fprintf(stderr, "[q4-npu] WARN: auto-discovered W2 LM-head sidecar '%s' rejected (rc=%d); continuing without W2\n",
+                        local.lm_head_w2_path, w2rc);
+            }
+        } else {
+            if (w2_auto_discovered && local.verbose) {
+                fprintf(stderr, "[q4-npu] info: auto-discovered sibling W2 LM-head sidecar for DFly2: '%s'\n",
+                        local.lm_head_w2_path);
+            }
+            eng->has_lm_head_w2      = true;
+            eng->hw.has_2bit_lm_head = true;
+            eng->hw.lm_head_w2_bytes = eng->lm_head_w2.byte_size;
+
+            /* Synthesize canonical Q4_TID_LM_HEAD_2BIT tensor descriptor for DSP/host-ref lookup */
+            if (eng->has_rm && eng->rm_tensors) {
+                uint64_t max_end = eng->rm_hdr.lm_head_data_off + eng->rm_hdr.lm_head_data_bytes;
+                uint64_t d_end   = eng->rm_hdr.dense_data_off + eng->rm_hdr.dense_data_bytes;
+                if (d_end > max_end) max_end = d_end;
+                int64_t existing_idx = -1;
+                for (uint64_t ti = 0ULL; ti < eng->rm_hdr.tensor_count; ti++) {
+                    uint64_t te = eng->rm_tensors[ti].file_offset + eng->rm_tensors[ti].byte_size;
+                    if (te > max_end) max_end = te;
+                    if (eng->rm_tensors[ti].tensor_id == Q4_TID_LM_HEAD_2BIT &&
+                        eng->rm_tensors[ti].layer_id == Q4_LAYER_GLOBAL) {
+                        existing_idx = (int64_t)ti;
+                    }
+                }
+                eng->lm_head_w2_voff = q4_align_up_u64(max_end + 4096ULL, 4096ULL);
+
+            q4_tensor_desc_t w2td;
+            memset(&w2td, 0, sizeof(w2td));
+            w2td.tensor_id       = Q4_TID_LM_HEAD_2BIT;
+            w2td.layer_id        = Q4_LAYER_GLOBAL;
+            w2td.qtype           = Q4_QT_HVX_W2_LMHEAD;
+            w2td.n_dims          = 2u;
+            w2td.dims[0]         = eng->lm_head_w2.k_cols;
+            w2td.dims[1]         = eng->lm_head_w2.v_rows;
+            w2td.dims[2]         = 1u;
+            w2td.dims[3]         = 1u;
+            w2td.file_offset     = eng->lm_head_w2_voff;
+            w2td.byte_size       = eng->lm_head_w2.byte_size;
+            w2td.region_hint     = Q4_MHINT_LM_HEAD;
+            w2td.flags           = Q4_TFLAG_PAGE_ALIGNED;
+            w2td.layout_mode     = Q4_LAYOUT_HVX_TILE128_W2;
+            w2td.fwht_block_size = (uint16_t)eng->lm_head_w2.fwht_block_size;
+            w2td.fwht_seed       = eng->lm_head_w2.fwht_seed;
+            w2td.scale_exp_bias  = (int8_t)eng->lm_head_w2.scale_exp_bias;
+            w2td.plane_off[0]    = 0u;
+            w2td.plane_off[1]    = (uint32_t)eng->lm_head_w2.plane0_bytes;
+            w2td.plane_size[0]   = (uint32_t)eng->lm_head_w2.plane0_bytes;
+            w2td.plane_size[1]   = (uint32_t)eng->lm_head_w2.plane1_bytes;
+
+            if (existing_idx >= 0) {
+                eng->rm_tensors[existing_idx] = w2td;
+            } else {
+                uint64_t new_cnt = eng->rm_hdr.tensor_count + 1ULL;
+                q4_tensor_desc_t *ntd = (q4_tensor_desc_t *)realloc(
+                    eng->rm_tensors, (size_t)new_cnt * sizeof(q4_tensor_desc_t));
+                if (!ntd) {
+                    q4_engine_close(eng);
+                    return NULL;
+                }
+                eng->rm_tensors = ntd;
+                eng->rm_tensors[eng->rm_hdr.tensor_count] = w2td;
+                eng->rm_hdr.tensor_count = new_cnt;
+            }
+            }
+        }
     }
 
     if (local.tokenizer_path && local.tokenizer_path[0]) {
@@ -8540,6 +10382,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         for (uint64_t i = 0; i < eng->rm_hdr.tensor_count; i++) {
             uint16_t tid = eng->rm_tensors[i].tensor_id;
             if (tid == Q4_TID_LM_HEAD_1BIT)  eng->hw.has_1bit_lm_head  = true;
+            if (tid == Q4_TID_LM_HEAD_2BIT)  eng->hw.has_2bit_lm_head  = true;
             if (tid == Q4_TID_LM_HEAD_RNORM) eng->hw.has_lm_head_rnorm = true;
             if (tid == Q4_TID_KV_V_CENTER)   eng->hw.has_kv_v_center   = true;
         }
@@ -8640,6 +10483,14 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     (void)load_file_slice_clean;
 #endif
 
+    if (eng->dfly2_load_failed) {
+        fprintf(stderr,
+                "[q4-npu] ERROR: Q4DY DFly2 '%s' failed DSP/host-ref load (failing closed)\n",
+                local.dfly2_path ? local.dfly2_path : "(null)");
+        q4_engine_close(eng);
+        return NULL;
+    }
+
     /* Wave-15A-2: 4 KiB-aligned 128 KiB host Q4_RGN_IO_CTRL fallback (host-ref / cpu-ref / tight VA)
      * plus ONE-TIME DFlash2 mask_token_id embedding upload into io_ctrl->mask_embd_bf16[2048]! */
     if (!eng->io_ctrl_host) {
@@ -8727,7 +10578,10 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 memcpy(t2_attach, eng->t2_chunks, (size_t)eng->n_t2_chunks * sizeof(q4_rpc_chunk_desc_t));
                 q4_rpc_chunk_desc_t d05_stg_desc;
                 bool carved_d05_stg = false;
-                if (eng->cfg.prefetch_d05 != Q4_D05_OFF && eng->cfg.tier2_mode == Q4_T2_DMA40) {
+                /* EG-B4 (#1655): Guarantee 100% dormancy (0 B carved, 0 B d05_mb, 0 DSP flag)
+                 * whenever uncarved T1+T2 already holds 100% of experts (e.g. V6-B 16 GB full-RAM)! */
+                const bool t2_fits_all = q4_ecache_would_fit_all(eng->ecache, eng->t2_chunks, eng->n_t2_chunks);
+                if (!t2_fits_all && eng->cfg.prefetch_d05 != Q4_D05_OFF && eng->cfg.tier2_mode == Q4_T2_DMA40) {
                     uint32_t max_exp_al = 4096u;
                     for (uint32_t ei = 0u; ei < total_exp; ei++) {
                         if (eng->rm_experts[ei].total_bytes > max_exp_al) {
@@ -8907,27 +10761,66 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         eng->d05_pred   = NULL;
         eng->d05_mb     = NULL;
         eng->d05_active = false;
+        eng->d05_zeroshot_active = false;
         unmap_and_free_dsp_slabs(eng, NULL, NULL);
         q4_purge_allocator_memory();
         snprintf(eng->hw.backend, sizeof(eng->hw.backend), "cpu-ref");
     }
 #endif
 
+    /* EG-B5: Fail closed if DSP lacked Q4_DSP_CAP_DFLY2 or rejected Q4_OP_DFLY2_LOAD;
+     * otherwise in pure cpu-ref mode, verify full payload CRC32 before activating DFly2! */
+    if (eng->dfly2_load_failed) {
+        fprintf(stderr,
+                "[q4-npu] ERROR: Q4DY DFly2 '%s' rejected by DSP (missing Q4_DSP_CAP_DFLY2 or Q4_OP_DFLY2_LOAD fail; failing closed)\n",
+                local.dfly2_path ? local.dfly2_path : "(null)");
+        q4_engine_close(eng);
+        return NULL;
+    }
+    if (eng->has_dfly2_file && !eng->has_dfly2_mapped) {
+        if (verify_dfly2_file_payload_crc32(local.dfly2_path, &eng->dfly2_hdr) != Q4_OK) {
+            fprintf(stderr,
+                    "[q4-npu] ERROR: Q4DY DFly2 '%s' payload CRC32 mismatch (failing closed)\n",
+                    local.dfly2_path ? local.dfly2_path : "(null)");
+            q4_engine_close(eng);
+            return NULL;
+        }
+        eng->has_dfly2_mapped     = true;
+        eng->hw.has_dfly2         = true;
+        eng->hw.dfly2_variant_id  = eng->dfly2_hdr.variant_id;
+        eng->hw.dfly2_n_layers    = eng->dfly2_hdr.n_layers;
+        eng->hw.dfly2_bytes       = eng->dfly2_file_bytes;
+        eng->hw.dfly2_shortlist_m = eng->cfg.dfly2_shortlist_m;
+        eng->dsp_caps            |= Q4_DSP_CAP_DFLY2;
+    }
+
     /* Wave-13B (v0.8.0): Reusable two-pass arena (already mapped 32-bit DSP VA in Step 2k on
      * Hexagon v81/v79; allocate 4KB-aligned host arena on host-ref / cpu-ref / tight VA fallback).
      * Strictly 0 B when --prefill-mode chunked (default -> V4 & V5-A 100% unchanged!). */
     eng->two_pass_stats.prefill_mode = eng->cfg.prefill_mode;
     {
+        const char *k_env = getenv("Q4_K_SUPER");
+        if (!k_env || !k_env[0]) k_env = getenv("HARMONY_K_SUPER");
+        const bool full_ram_fit = (eng->ecache != NULL) && q4_ecache_can_fit_all(eng->ecache);
+        const uint32_t tk = eng->moe_top_k ? (uint32_t)eng->moe_top_k : Q4_TOP_K_EXPERTS;
         uint32_t req_ks = q4_k_super_is_valid(eng->cfg.k_super)
-                        ? eng->cfg.k_super : q4_two_pass_resolve_default_k_super(sys.mem_total_mb);
-        uint32_t eff_ks = q4_two_pass_resolve_effective_k_super(req_ks, eng->dsp_caps, eng->dsp_ring_active);
+                        ? eng->cfg.k_super
+                        : (q4_parse_k_super_env(k_env, 0u)
+                           ? q4_parse_k_super_env(k_env, 0u)
+                           : (full_ram_fit ? Q4_TWO_PASS_KSUPER_2048
+                                           : q4_two_pass_resolve_default_k_super(sys.mem_total_mb)));
+        uint32_t eff_ks = q4_two_pass_resolve_v6b_k_super(
+            eng->cfg.k_super, k_env,
+            sys.mem_total_mb, sys.mem_avail_mb,
+            full_ram_fit, tk,
+            eng->dsp_caps, eng->dsp_ring_active, 0u);
         if (eng->two_pass_arena.base_ptr && eng->two_pass_arena.layout.k_super < eff_ks) {
             eff_ks = eng->two_pass_arena.layout.k_super;
         }
         if (eng->cfg.prefill_mode == Q4_PREFILL_TWO_PASS && req_ks != eff_ks) {
             fprintf(stderr,
                     "[q4-npu] info: k_super=%u requested/auto-selected but DSP lacks Q4_DSP_CAP_TWO_PASS_K2048 "
-                    "or arena clamped (dsp_caps=0x%08x); auto-clamping effective k_super -> %u\n",
+                    "or arena/scratch clamped (dsp_caps=0x%08x); auto-clamping effective k_super -> %u\n",
                     req_ks, eng->dsp_caps, eff_ks);
         }
         eng->two_pass_effective_k_super = eff_ks;
@@ -9039,6 +10932,60 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 
     init_engine_prefix_cache(eng, &local);
 
+    /* #1718 EG-B11: Opt-in Vulkan VK_QCOM_tile_memory_heap On-Chip GMEM QSA FlashAttention */
+    if (local.vk_qsa_tile) {
+        bool th_act = false;
+        q4_tier2_gpu_t *qgpu = eng->tp_gpu_vk;
+        if (qgpu && q4_tier2_gpu_supports_qsa_tile(qgpu, &th_act)) {
+            eng->vk_qsa_tile_active      = true;
+            eng->vk_qsa_tile_heap_active = th_act;
+        } else {
+            uint32_t inter = eng->rm_hdr.expert_inter_size
+                           ? eng->rm_hdr.expert_inter_size : Q4_EXPERT_INTER;
+            q4_tier2_gpu_t *gvk = q4_tier2_gpu_create(inter, local.verbose);
+            if (gvk && q4_tier2_gpu_supports_qsa_tile(gvk, &th_act)) {
+                eng->vk_qsa_gpu_owned        = gvk;
+                eng->vk_qsa_tile_active      = true;
+                eng->vk_qsa_tile_heap_active = th_act;
+            } else if (gvk) {
+                q4_tier2_gpu_destroy(gvk);
+            }
+        }
+        if (local.verbose) {
+            fprintf(stderr,
+                    "[q4-npu] vk_qsa_tile: %s (tile_heap_active=%d, mode=%s)\n",
+                    eng->vk_qsa_tile_active ? "ENABLED" : "unavailable (CPU/DSP fallback)",
+                    eng->vk_qsa_tile_heap_active ? 1 : 0,
+                    eng->vk_qsa_gpu_owned ? "dedicated-vk" : (eng->tp_gpu_vk ? "shared-vk" : "none"));
+        }
+    }
+
+    /* #1408 W4D-2: Optional FR-Spec 60K+V_p Q4VP stratified draft vocab loader (fail-closed!) */
+    if (local.frspec_vocab_path && local.frspec_vocab_path[0]) {
+        q4_frspec_vocab_t vp;
+        if (q4_frspec_load_q4vp(local.frspec_vocab_path, &vp) != 0) {
+            fprintf(stderr, "[q4-npu] ERROR: invalid or corrupt FR-Spec .q4vp '%s'\n",
+                    local.frspec_vocab_path);
+            q4_engine_close(eng);
+            return NULL;
+        }
+        int frc = q4_engine_frspec_attach_vocab(eng, &vp);
+        q4_frspec_free_vocab(&vp);
+        if (frc != 0) {
+            fprintf(stderr, "[q4-npu] ERROR: failed to attach FR-Spec vocab '%s'\n",
+                    local.frspec_vocab_path);
+            q4_engine_close(eng);
+            return NULL;
+        }
+        if (local.verbose) {
+            fprintf(stderr,
+                    "[q4-npu] frspec: ENABLED (V=%u V_eff=%u m_static=%u p3_max=%u p1_ar=%u)\n",
+                    eng->frspec_vocab.vocab_size, eng->frspec_vocab.v_eff,
+                    eng->frspec_vocab.m_static, eng->frspec_vocab.p3_max_slots,
+                    eng->frspec_vocab.p1_arabic);
+        }
+    }
+
     eng->cur_state_hash  = 0x517cc1b727220a95ULL;
     eng->ckpt_state_hash = eng->cur_state_hash;
 
@@ -9083,9 +11030,13 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             (double)hw->dma_buf_t1_bytes / 1048576.0,
             (double)hw->dma_buf_t2_bytes / 1048576.0,
             hw->has_engram ? "0-RAM O_DIRECT" : "none");
-    fprintf(f, "  features      : mtp=%s dflash2=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u gdn_hmx_pp=%s loop=%s\n",
+    fprintf(f, "  features      : mtp=%s dflash2=%s dfly2=%s(v%u,M=%u) w2_lm_head=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u gdn_hmx_pp=%s loop=%s\n",
             hw->has_mtp ? "yes" : "no",
             hw->has_dflash2 ? "yes" : "no",
+            hw->has_dfly2 ? "yes" : "no",
+            hw->dfly2_variant_id,
+            hw->dfly2_shortlist_m ? hw->dfly2_shortlist_m : eng->cfg.dfly2_shortlist_m,
+            hw->has_2bit_lm_head ? "yes" : "no",
             hw->has_1bit_lm_head ? "yes" : "no",
             eng->cfg.shortlist_k,
             hw->has_lm_head_rnorm ? "yes" : "no",
@@ -9097,12 +11048,15 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             hw->fitq_dense_tensor_count,
             eng->cfg.gdn_hmx_pp ? "on" : "off",
             hw->has_loop ? q4_loop_mode_to_str(eng->active_loop_mode) : "none");
-    if (eng->cfg.engram_cache_mb || eng->cfg.prefetch_experts || eng->cfg.idle_power_ms || eng->prefix_cache || eng->has_dense_overlay) {
-        fprintf(f, "  stage3b       : engram_cache_mb=%u prefetch_experts=%u idle_power_ms=%u prefix_cache=%s dense_overlay=%s(%u)\n",
+    if (eng->cfg.engram_cache_mb || eng->cfg.prefetch_experts || eng->cfg.idle_power_ms || eng->prefix_cache || eng->has_dense_overlay || eng->cfg.vk_qsa_tile) {
+        fprintf(f, "  stage3b       : engram_cache_mb=%u prefetch_experts=%u idle_power_ms=%u prefix_cache=%s(coarse=%u) dense_overlay=%s(%u) vk_qsa_tile=%s(hpm=%d)\n",
                 eng->cfg.engram_cache_mb, eng->cfg.prefetch_experts, eng->cfg.idle_power_ms,
                 eng->prefix_cache ? "on" : "off",
+                q4_engine_prefix_coarse_stride(eng),
                 eng->has_dense_overlay ? "on" : "off",
-                eng->dense_overlay_count);
+                eng->dense_overlay_count,
+                eng->vk_qsa_tile_active ? "on" : (eng->cfg.vk_qsa_tile ? "req-unavail" : "off"),
+                eng->vk_qsa_tile_heap_active ? 1 : 0);
     }
     fprintf(f, "  moe_routing   : moe_top_k=%u moe_norm_cal=%s (k_train=%u, allow_ufs_expand=%s)\n",
             (unsigned)eng->moe_top_k,
@@ -9171,12 +11125,35 @@ bool q4_parse_gdn_hmx_pp_env(const char *env_val) {
             strcasecmp(env_val, "yes") == 0);
 }
 
+bool q4_parse_hmx_dense_low_m_env(const char *env_val) {
+    return q4_parse_gdn_hmx_pp_env(env_val);
+}
+
+bool q4_parse_dsp_no_dcvs_latency_env(const char *env_val) {
+    if (!env_val || !env_val[0]) return false;
+    return (strcmp(env_val, "1") == 0 ||
+            strcasecmp(env_val, "true") == 0 ||
+            strcasecmp(env_val, "on") == 0 ||
+            strcasecmp(env_val, "yes") == 0);
+}
+
 bool q4_engine_gdn_hmx_pp_enabled(const q4_engine_t *eng) {
     return eng && eng->cfg.gdn_hmx_pp;
 }
 
+bool q4_engine_hmx_dense_low_m_enabled(const q4_engine_t *eng) {
+    return eng && eng->cfg.hmx_dense_low_m;
+}
+
+q4_gdn_state_q8_mode_t q4_engine_gdn_state_q8_mode(const q4_engine_t *eng) {
+    return eng ? eng->cfg.gdn_state_q8_mode : Q4_GDN_Q8_AUTO;
+}
+
 uint32_t q4_engine_resolve_session_flags(const q4_engine_t *eng) {
-    return (eng && eng->cfg.gdn_hmx_pp) ? Q4_STEP_FLAG_GDN_HMX_PP : 0u;
+    if (!eng) return 0u;
+    uint32_t f = eng->cfg.gdn_hmx_pp ? Q4_STEP_FLAG_GDN_HMX_PP : 0u;
+    if (eng->cfg.dsp_no_dcvs_latency) f |= Q4_DSP_SFLAG_NO_DCVS_LATENCY;
+    return f;
 }
 
 uint32_t q4_engine_resolve_step_flags(const q4_engine_t *eng, uint32_t base_flags) {
@@ -9185,6 +11162,7 @@ uint32_t q4_engine_resolve_step_flags(const q4_engine_t *eng, uint32_t base_flag
     if (eng->cfg.dsp_ref_c_kernels) f |= Q4_STEP_FLAG_REF_C_KERNELS;
     if (eng->cfg.nop_perturb)       f |= Q4_STEP_FLAG_NOP_PERTURB;
     if (eng->cfg.gdn_hmx_pp)        f |= Q4_STEP_FLAG_GDN_HMX_PP;
+    if (eng->cfg.hmx_dense_low_m)   f |= Q4_STEP_FLAG_HMX_DENSE_LOW_M;
     return f;
 }
 
@@ -9227,6 +11205,159 @@ int q4_engine_get_thermal_status(const q4_engine_t *eng) {
 uint32_t q4_engine_get_thermal_cpu_cap(const q4_engine_t *eng) {
     if (!eng) return 6u;
     return atomic_load_explicit(&eng->thermal_cpu_cap, memory_order_acquire);
+}
+
+struct q4_thermal_guard *q4_engine_thermal_guard(q4_engine_t *eng) {
+    return eng ? eng->thermal_guard : NULL;
+}
+
+const _Atomic bool *q4_engine_abort_flag_ptr(const q4_engine_t *eng) {
+    return eng ? &eng->abort_flag : NULL;
+}
+
+void q4_engine_attach_kv_streamer(q4_engine_t *eng, struct q4_kv_streamer *ks) {
+    if (!eng) return;
+    if (eng->kv_streamer && eng->kv_streamer != ks) {
+        q4_kv_streamer_destroy(eng->kv_streamer);
+    }
+    eng->kv_streamer = ks;
+}
+
+struct q4_kv_streamer *q4_engine_kv_streamer(const q4_engine_t *eng) {
+    return eng ? eng->kv_streamer : NULL;
+}
+
+uint64_t q4_engine_trim_memory(q4_engine_t *eng, int level, q4_trim_result_t *out) {
+    q4_trim_result_t res;
+    memset(&res, 0, sizeof(res));
+    res.level = level;
+    const uint64_t t0 = q4_now_ns();
+    if (!eng) {
+        if (out) *out = res;
+        return 0ULL;
+    }
+
+    const bool is_critical = (level == Q4_TRIM_CRITICAL);
+
+    /* 1. Evict reclaimable prefix cache RAM slots (keep L0 SYSTEM on MODERATE/UI_HIDDEN) */
+    if (eng->prefix_cache) {
+        uint64_t pc_freed = 0ULL;
+        res.prefix_slots_evicted = q4_prefix_cache_evict_ram_selective(
+            eng->prefix_cache, !is_critical, &pc_freed);
+        res.prefix_ram_freed = pc_freed;
+    }
+
+    /* 2. Release 128K QSA KV streamer staging buffers (all slots on CRITICAL/UI_HIDDEN) */
+    if (eng->kv_streamer) {
+        res.kv_streamer_freed = q4_kv_streamer_trim(
+            eng->kv_streamer, is_critical || (level == Q4_TRIM_UI_HIDDEN));
+    }
+
+    /* 3. Drop optional Engram CLOCK LRU cache on CRITICAL trim */
+    if (is_critical && eng->engram) {
+        q4_engram_stats_t egs;
+        q4_engram_get_stats(eng->engram, &egs);
+        if (egs.cache_ram_mb > 0.0) {
+            uint64_t eg_b = (uint64_t)(egs.cache_ram_mb * 1024.0 * 1024.0);
+            if (q4_engram_set_cache_mb(eng->engram, 0u) == 0) {
+                res.engram_cache_freed = eg_b;
+            }
+        }
+    }
+
+    /* 4. Release idle allocator pages back to OS cleanly (~<1 ms) */
+    q4_purge_allocator_memory();
+
+    res.bytes_reclaimed = res.prefix_ram_freed + res.kv_streamer_freed + res.engram_cache_freed;
+    res.elapsed_ms      = (double)(q4_now_ns() - t0) * 1e-6;
+    if (out) *out = res;
+    return res.bytes_reclaimed;
+}
+
+/* #1541 V2.2-1: 3:1 GDN:QSA double-buffered 128K QSA KV prefetch hint */
+int q4_engine_kv_stream_hint_layer(q4_engine_t *eng,
+                                   uint32_t trunk_layer,
+                                   uint32_t n_kv_tokens,
+                                   const uint32_t *r4_blk_ids,
+                                   uint32_t n_r4_blocks) {
+    if (!eng || !eng->kv_streamer) return 0;
+    return q4_kv_streamer_hint_gdn_layer(eng->kv_streamer, trunk_layer,
+                                         n_kv_tokens, r4_blk_ids, n_r4_blocks);
+}
+
+/* #1541 V2.2-2: ~10 ms Elastic RAM Arena Shrink & Reclaim (madvise MADV_DONTNEED) */
+int q4_engine_elastic_shrink(q4_engine_t *eng, q4_elastic_result_t *out) {
+    q4_elastic_result_t res;
+    memset(&res, 0, sizeof(res));
+    const uint64_t t0 = q4_now_ns();
+    if (!eng) {
+        if (out) *out = res;
+        return -1;
+    }
+
+    /* Remember Engram LRU cache budget before CRITICAL drop so reclaim can restore it */
+    if (!eng->elastic_shrunk && eng->engram) {
+        q4_engram_stats_t egs;
+        q4_engram_get_stats(eng->engram, &egs);
+        if (egs.cache_ram_mb > 0.0) {
+            eng->saved_engram_cache_mb = (uint32_t)(egs.cache_ram_mb + 0.5);
+        }
+    }
+
+    /* 1. Evict reclaimable prefix cache slots, release 128K QSA staging, drop Engram cache */
+    q4_trim_result_t tr;
+    (void)q4_engine_trim_memory(eng, Q4_TRIM_CRITICAL, &tr);
+    res.prefix_ram_freed     = tr.prefix_ram_freed;
+    res.kv_streamer_freed    = tr.kv_streamer_freed;
+    res.engram_cache_freed   = tr.engram_cache_freed;
+    res.prefix_slots_evicted = tr.prefix_slots_evicted;
+
+    /* 2. MADV_DONTNEED anonymous host-RAM Tier-2 warm expert slabs (immutable weights untouched!) */
+    if (eng->ecache) {
+        res.t2_madvise_bytes = q4_ecache_elastic_shrink(eng->ecache, &res.t2_slots_evicted);
+    }
+
+    /* 3. Spill dirty KV pages & MADV_DONTNEED released KV-spill RAM slots + scratch */
+    if (eng->kv_spill) {
+        res.kv_spill_madvise_bytes = q4_kv_elastic_shrink(eng->kv_spill);
+    }
+
+    /* 4. Return freed heap arenas back to OS cleanly */
+    q4_purge_allocator_memory();
+
+    eng->elastic_shrunk = true;
+    res.shrunk = true;
+    res.bytes_reclaimed = res.prefix_ram_freed + res.kv_streamer_freed +
+                          res.engram_cache_freed + res.t2_madvise_bytes +
+                          res.kv_spill_madvise_bytes;
+    res.elapsed_ms = (double)(q4_now_ns() - t0) * 1e-6;
+    if (out) *out = res;
+    return 0;
+}
+
+int q4_engine_elastic_reclaim(q4_engine_t *eng, q4_elastic_result_t *out) {
+    q4_elastic_result_t res;
+    memset(&res, 0, sizeof(res));
+    const uint64_t t0 = q4_now_ns();
+    if (!eng) {
+        if (out) *out = res;
+        return -1;
+    }
+    if (eng->ecache)   q4_ecache_elastic_reclaim(eng->ecache);
+    if (eng->kv_spill) q4_kv_elastic_reclaim(eng->kv_spill);
+    if (eng->engram && eng->saved_engram_cache_mb > 0u) {
+        (void)q4_engram_set_cache_mb(eng->engram, eng->saved_engram_cache_mb);
+        eng->saved_engram_cache_mb = 0u;
+    }
+    eng->elastic_shrunk = false;
+    res.shrunk          = false;
+    res.elapsed_ms      = (double)(q4_now_ns() - t0) * 1e-6;
+    if (out) *out = res;
+    return 0;
+}
+
+bool q4_engine_is_elastic_shrunk(const q4_engine_t *eng) {
+    return eng ? eng->elastic_shrunk : false;
 }
 
 uint32_t q4_engine_resolve_dsp_max_batch_k(q4_prefill_mode_t prefill_mode, uint32_t prefill_chunk) {
@@ -9594,6 +11725,12 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
         q4_ecache_d05_cancel_all(eng->ecache);
         q4_ecache_d05_bind_mailbox(eng->ecache, NULL, NULL);
     }
+    if (eng->vk_qsa_gpu_owned) {
+        q4_tier2_gpu_destroy(eng->vk_qsa_gpu_owned);
+        eng->vk_qsa_gpu_owned = NULL;
+    }
+    eng->vk_qsa_tile_active      = false;
+    eng->vk_qsa_tile_heap_active = false;
     if (eng->tp_gpu_vk) {
         if (eng->ecache) q4_ecache_set_gpu_iocoherent(eng->ecache, false);
         q4_tier2_gpu_destroy(eng->tp_gpu_vk);
@@ -9602,6 +11739,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     }
 
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    /* EG-B5: Unload Q4DY DFly2 cleanly (aux_vaddr=0) BEFORE stopping the persistent DSP ring */
+    if (eng->dsp_ring_active && eng->has_dfly2_mapped) {
+        (void)q4_engine_dfly2_unload(eng);
+    }
     /* Stop DSP ring worker + shutdown session FIRST so DSP never touches shared slot table while ecache tears down */
     stop_dsp_ring_and_session(eng);
 #endif
@@ -9652,7 +11793,11 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     eng->d05_active = false;
 
 #if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active) q4_engine_destroy(&eng->href_ctx);
+    if (eng->href_active && eng->has_dfly2_mapped) {
+        (void)q4_engine_dfly2_unload(eng);
+    }
+    if (eng->href_active && !eng->href_ext_ctx) q4_engine_destroy(&eng->href_ctx);
+    eng->href_ext_ctx = NULL;
     if (eng->href_rm_fd >= 0) close(eng->href_rm_fd);
     if (eng->href_df_fd >= 0) close(eng->href_df_fd);
     free(eng->href_dense);
@@ -9663,12 +11808,23 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     free(eng->href_kv_buf);
     free(eng->href_ckpt_buf);
     free(eng->href_loop_slab);
+    free(eng->href_dfly2_blob);
+    eng->href_dfly2_blob = NULL;
 #endif
 
     q4_prefix_cache_close(eng->prefix_cache);
+    q4_kv_streamer_destroy(eng->kv_streamer);
+    eng->kv_streamer = NULL;
+    q4_thermal_guard_destroy(eng->thermal_guard);
+    eng->thermal_guard = NULL;
     q4_kv_destroy(eng->kv_spill);
     q4_engram_close(eng->engram);
     q4_tok_free(eng->tok);
+    q4_frspec_dyn_free(&eng->frspec_dyn);
+    q4_frspec_free_vocab(&eng->frspec_vocab);
+    eng->frspec_active = false;
+    q4_lmhead_w2_free_sidecar(&eng->lm_head_w2);
+    eng->has_lm_head_w2 = false;
 
     uint32_t unmap_errs = 0u;
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
@@ -9713,9 +11869,21 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
         if (eng->tp_ygpu_is_rpcmem) rpcmem_free(eng->tp_ygpu_ptr);
         else free(eng->tp_ygpu_ptr);
     }
+    if (eng->df_gmask_host) {
+        if (eng->df_gmask_is_rpcmem) rpcmem_free(eng->df_gmask_host);
+        else free(eng->df_gmask_host);
+        eng->df_gmask_host = NULL;
+    }
+    if (eng->dfly2_host) {
+        if (eng->dfly2_is_rpcmem) rpcmem_free(eng->dfly2_host);
+        else free(eng->dfly2_host);
+        eng->dfly2_host = NULL;
+    }
+    q4_engine_agent_dsp_shutdown(eng);
 #else
     proof.vtcm_released = 1u;
     proof.hmx_released  = 1u;
+    q4_engine_agent_dsp_shutdown(eng);
     free(eng->ring);
     for (uint32_t i = 0; i < eng->n_slabs; i++) free(eng->slabs[i].host_ptr);
     for (uint32_t i = 0; i < eng->n_t2_chunks; i++) free(eng->t2_chunks[i].host_ptr);
@@ -9725,6 +11893,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     if (eng->tp_ygpu_ptr && !eng->tp_ygpu_aliases_dense_io) {
         free(eng->tp_ygpu_ptr);
     }
+    free(eng->df_gmask_host);
+    eng->df_gmask_host = NULL;
+    free(eng->dfly2_host);
+    eng->dfly2_host = NULL;
 #endif
 
     if (eng->io_ctrl_owned_host) {
@@ -9742,6 +11914,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     eng->hist_tokens = NULL;
     eng->hist_len    = 0u;
     eng->hist_cap    = 0u;
+    if (eng->sam_session) {
+        q4_sam_session_destroy(eng->sam_session);
+        eng->sam_session = NULL;
+    }
     free(eng->rm_tensors);
     free(eng->rm_experts);
     free(eng->df_tensors);
@@ -9804,6 +11980,17 @@ q4_expert_cache_t  *q4_engine_ecache(q4_engine_t *eng)        { return eng ? eng
 q4_engram_ctx_t    *q4_engine_engram(q4_engine_t *eng)        { return eng ? eng->engram : NULL; }
 q4_prefix_cache_t  *q4_engine_prefix_cache(q4_engine_t *eng)  { return eng ? eng->prefix_cache : NULL; }
 
+q4_sam_session_t *q4_engine_sam_session(q4_engine_t *eng) {
+    if (!eng) return NULL;
+    pthread_mutex_lock(&eng->stat_mu);
+    if (!eng->sam_session) {
+        eng->sam_session = q4_sam_session_create(Q4_SAM_SESSION_DEF_BYTES);
+    }
+    q4_sam_session_t *sess = eng->sam_session;
+    pthread_mutex_unlock(&eng->stat_mu);
+    return sess;
+}
+
 q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
     if (!eng) return NULL;
     pthread_mutex_lock(&eng->stat_mu);
@@ -9813,6 +12000,10 @@ q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
         eng->prefix_cache = q4_prefix_cache_open_ram_only(fp_sha, 2u,
                                                           eng->moe_top_k, eng->moe_k_train,
                                                           eng->moe_norm_cal);
+        if (eng->prefix_cache) {
+            q4_prefix_cache_set_gdn_q8_mode(eng->prefix_cache, eng->cfg.gdn_state_q8_mode);
+            q4_prefix_cache_set_coarse_stride(eng->prefix_cache, eng->cfg.prefix_coarse_stride);
+        }
     } else {
         q4_prefix_cache_stats_t pcs;
         q4_prefix_cache_get_stats(eng->prefix_cache, &pcs);
@@ -9823,6 +12014,59 @@ q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
     q4_prefix_cache_t *ret = eng->prefix_cache;
     pthread_mutex_unlock(&eng->stat_mu);
     return ret;
+}
+
+uint32_t q4_engine_prefix_coarse_stride(const q4_engine_t *eng) {
+    if (!eng) return Q4_PREFIX_COARSE_STRIDE_DEFAULT;
+    if (eng->prefix_cache) return q4_prefix_cache_get_coarse_stride(eng->prefix_cache);
+    return (eng->cfg.prefix_coarse_stride == UINT32_MAX) ? 0u : eng->cfg.prefix_coarse_stride;
+}
+
+bool q4_engine_vk_qsa_tile_active(const q4_engine_t *eng, bool *out_tile_heap_active) {
+    if (out_tile_heap_active) *out_tile_heap_active = (eng && eng->vk_qsa_tile_active && eng->vk_qsa_tile_heap_active);
+    return (eng != NULL && eng->vk_qsa_tile_active);
+}
+
+int q4_engine_run_vk_qsa_attn(q4_engine_t *eng,
+                              const float *q_f32,
+                              const void *k_raw,
+                              const void *v_raw,
+                              const uint16_t *scales_f16,
+                              const float *v_center,
+                              uint32_t m_tokens,
+                              uint32_t n_kv,
+                              uint32_t pos_start,
+                              uint32_t kv_fmt,
+                              bool causal,
+                              float attn_scale,
+                              float *o_f32,
+                              double *out_gpu_ms,
+                              bool *out_tile_heap_active) {
+    if (out_gpu_ms) *out_gpu_ms = 0.0;
+    if (out_tile_heap_active) *out_tile_heap_active = false;
+    if (!eng || !q_f32 || !k_raw || !v_raw || !o_f32 || m_tokens == 0u || n_kv == 0u) return -1;
+
+    q4_tier2_gpu_t *qgpu = eng->vk_qsa_gpu_owned ? eng->vk_qsa_gpu_owned : eng->tp_gpu_vk;
+    if (eng->vk_qsa_tile_active && qgpu) {
+        double gms = 0.0;
+        bool   th  = false;
+        int rc = q4_tier2_gpu_run_qsa_attn(qgpu, q_f32, k_raw, v_raw, scales_f16, v_center,
+                                           m_tokens, n_kv, pos_start, kv_fmt, causal, attn_scale,
+                                           o_f32, &gms, &th);
+        if (rc == 0) {
+            eng->vk_qsa_calls++;
+            eng->vk_qsa_total_ms += gms;
+            if (out_gpu_ms) *out_gpu_ms = gms;
+            if (out_tile_heap_active) *out_tile_heap_active = th;
+            return 0;
+        }
+    }
+    /* Portable fallback to exact FP32 CPU reference */
+    const uint64_t t0 = q4_now_ns();
+    int crc = q4_qsa_attn_cpu_ref(q_f32, k_raw, v_raw, scales_f16, v_center,
+                                  m_tokens, n_kv, pos_start, kv_fmt, causal, attn_scale, o_f32);
+    if (out_gpu_ms) *out_gpu_ms = (double)(q4_now_ns() - t0) * 1e-6;
+    return crc;
 }
 
 bool                q4_engine_is_verbose(const q4_engine_t *eng) { return eng ? eng->cfg.verbose : false; }
@@ -10691,8 +12935,10 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
     const uint32_t max_safe = dsp_sync_max_safe_ctx(env, st.kv_format);
     const uint32_t sl  = state->seq_len;
     const uint32_t msl = env->has_mtp_mapped ? state->mtp_seq_len : 0u;
+    const bool gdn_from_q8 = (st.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                              state->gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0);
     if (state->kv_format != st.kv_format ||
-        state->gdn_state_dtype != st.gdn_state_dtype ||
+        (!gdn_from_q8 && state->gdn_state_dtype != st.gdn_state_dtype) ||
         sl > max_safe || msl > max_safe) {
         return -1;
     }
@@ -10701,17 +12947,26 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
     kv_bpt_for_dsp(st.kv_format, &kb, &vb, &sb);
     const uint64_t kv_tot = (uint64_t)Q4_QSA_LAYERS * sl * (kb + vb + sb)
                           + (env->has_mtp_mapped ? (uint64_t)msl * (kb + vb + sb) : 0ULL);
-    const size_t el   = (st.gdn_state_dtype == 1u) ? 2u : 4u;
-    const size_t gs_b = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * el;
-    const size_t gc_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
-    const size_t pc_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+    const size_t el       = (st.gdn_state_dtype == 1u) ? 2u : 4u;
+    const size_t gdn_n    = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM;
+    const size_t gs_b     = gdn_n * el;
+    const size_t gs_src_b = gdn_from_q8 ? q4_gdn_state_q8_0_packed_bytes(gdn_n) : gs_b;
+    const size_t gc_b     = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+    const size_t pc_b     = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
 
     if (state->kv_bytes != kv_tot ||
         (kv_tot > 0ULL && !state->kv_data) ||
-        state->gdn_s_bytes != gs_b || !state->gdn_s_data ||
+        state->gdn_s_bytes != gs_src_b || !state->gdn_s_data ||
         state->gdn_conv_bytes != gc_b || !state->gdn_conv_data ||
         state->ple_conv_bytes != pc_b || !state->ple_conv_data) {
         return -1;
+    }
+    if (gdn_from_q8) {
+        size_t hdr_n = 0u;
+        if (q4_gdn_state_q8_0_peek_n_floats(state->gdn_s_data, (size_t)state->gdn_s_bytes, &hdr_n) != 0 ||
+            hdr_n != gdn_n) {
+            return -1;
+        }
     }
 
     if (!state->aux_data || state->aux_bytes < sizeof(q4_dsp_pc_aux_hdr_t)) {
@@ -10850,7 +13105,14 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
             }
         }
     }
-    memcpy(gs_h, state->gdn_s_data, gs_b);
+    if (gdn_from_q8) {
+        if (q4_gdn_state_unpack_q8_0(state->gdn_s_data, (size_t)state->gdn_s_bytes,
+                                     (float *)(void *)gs_h, gdn_n) != 0) {
+            return -1;
+        }
+    } else {
+        memcpy(gs_h, state->gdn_s_data, gs_b);
+    }
     memcpy(gc_h, state->gdn_conv_data, gc_b);
     memcpy(pc_h, state->ple_conv_data, pc_b);
 
@@ -11007,10 +13269,12 @@ static int engine_export_state_impl(q4_engine_t *eng,
 
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active) {
-        const q4_state_desc_t *st = &eng->href_state;
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        const q4_state_desc_t *st = (eng->href_ext_ctx && eng->href_ext_ctx->state)
+                                  ? eng->href_ext_ctx->state : &eng->href_state;
         uint32_t sl  = st->seq_len;
         uint32_t msl = st->mtp_seq_len;
-        uint32_t rc  = eng->res_ctx_len;
+        uint32_t rc  = eng->res_ctx_len ? eng->res_ctx_len : st->max_ctx_len;
         if (sl > rc || msl > rc) return -1;
         out_state->seq_len         = sl;
         out_state->mtp_seq_len     = msl;
@@ -11072,7 +13336,7 @@ static int engine_export_state_impl(q4_engine_t *eng,
         size_t df_kv_b = (!skip_df_ring && eng->has_df_mapped)
             ? ((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t))
             : 0u;
-        size_t df_tags_b = (df_kv_b && eng->href_ctx.df_ring_tags)
+        size_t df_tags_b = (df_kv_b && hctx->df_ring_tags)
             ? ((size_t)Q4_DF_RING_SIZE * sizeof(uint64_t))
             : 0u;
         size_t aux_b = sizeof(q4_cpu_ref_pc_aux_t) + sizeof(eng->href_r_mtp) + df_kv_b + df_tags_b;
@@ -11088,9 +13352,9 @@ static int engine_export_state_impl(q4_engine_t *eng,
             memcpy(out_state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp),
                    (const void *)(uintptr_t)st->df_kv_ring_vaddr, df_kv_b);
         }
-        if (df_tags_b && eng->href_ctx.df_ring_tags) {
+        if (df_tags_b && hctx->df_ring_tags) {
             memcpy(out_state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b,
-                   eng->href_ctx.df_ring_tags, df_tags_b);
+                   hctx->df_ring_tags, df_tags_b);
         }
         out_state->aux_bytes = aux_b;
         return 0;
@@ -11165,12 +13429,16 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
     }
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active) {
-        q4_state_desc_t *st = &eng->href_state;
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        q4_state_desc_t *st = (eng->href_ext_ctx && eng->href_ext_ctx->state)
+                            ? eng->href_ext_ctx->state : &eng->href_state;
         uint32_t sl  = state->seq_len;
         uint32_t msl = state->mtp_seq_len;
-        uint32_t rc  = eng->res_ctx_len;
+        uint32_t rc  = eng->res_ctx_len ? eng->res_ctx_len : st->max_ctx_len;
+        const bool gdn_from_q8 = (st->gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+                                  state->gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0);
         if (state->kv_format != st->kv_format ||
-            state->gdn_state_dtype != st->gdn_state_dtype ||
+            (!gdn_from_q8 && state->gdn_state_dtype != st->gdn_state_dtype) ||
             sl > rc || msl > rc) {
             return -1;
         }
@@ -11178,15 +13446,26 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
         kv_bpt_for_dsp(st->kv_format, &kb, &vb, &sb);
         uint64_t kv_tot = (uint64_t)Q4_QSA_LAYERS * sl * (kb + vb + sb)
                         + (eng->has_mtp_mapped ? (uint64_t)msl * (kb + vb + sb) : 0ULL);
-        size_t el = (st->gdn_state_dtype == 1u) ? 2u : 4u;
-        size_t gs_b = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * el;
-        size_t gc_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
-        size_t pc_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
-        if (state->kv_bytes != kv_tot || state->gdn_s_bytes != gs_b ||
-            state->gdn_conv_bytes != gc_b || state->ple_conv_bytes != pc_b) {
+        size_t el       = (st->gdn_state_dtype == 1u) ? 2u : 4u;
+        size_t gdn_n    = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM;
+        size_t gs_b     = gdn_n * el;
+        size_t gs_src_b = gdn_from_q8 ? q4_gdn_state_q8_0_packed_bytes(gdn_n) : gs_b;
+        size_t gc_b     = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        size_t pc_b     = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        if (state->kv_bytes != kv_tot || state->gdn_s_bytes != gs_src_b ||
+            (gs_src_b > 0u && !state->gdn_s_data) ||
+            state->gdn_conv_bytes != gc_b || (gc_b > 0u && !state->gdn_conv_data) ||
+            state->ple_conv_bytes != pc_b || (pc_b > 0u && !state->ple_conv_data)) {
             return -1;
         }
-        (void)q4_engine_reset_state(&eng->href_ctx);
+        if (gdn_from_q8) {
+            size_t hdr_n = 0u;
+            if (q4_gdn_state_q8_0_peek_n_floats(state->gdn_s_data, (size_t)state->gdn_s_bytes, &hdr_n) != 0 ||
+                hdr_n != gdn_n) {
+                return -1;
+            }
+        }
+        (void)q4_engine_reset_state(hctx);
         if (kv_tot > 0 && state->kv_data) {
             size_t p = 0;
             uint8_t *qk = (uint8_t *)(uintptr_t)st->qsa_k_vaddr;
@@ -11210,7 +13489,14 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
                 }
             }
         }
-        memcpy((void *)(uintptr_t)st->gdn_s_vaddr,         state->gdn_s_data, gs_b);
+        if (gdn_from_q8) {
+            if (q4_gdn_state_unpack_q8_0(state->gdn_s_data, (size_t)state->gdn_s_bytes,
+                                         (float *)(uintptr_t)st->gdn_s_vaddr, gdn_n) != 0) {
+                return -1;
+            }
+        } else {
+            memcpy((void *)(uintptr_t)st->gdn_s_vaddr, state->gdn_s_data, gs_b);
+        }
         memcpy((void *)(uintptr_t)st->gdn_conv_vaddr,      state->gdn_conv_data, gc_b);
         memcpy((void *)(uintptr_t)st->ple_conv_hist_vaddr, state->ple_conv_data, pc_b);
         st->seq_len     = sl;
@@ -11239,10 +13525,10 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
                 state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b) {
                 memcpy((void *)(uintptr_t)st->df_kv_ring_vaddr,
                        state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp), df_kv_b);
-                if (eng->href_ctx.df_ring_tags) {
+                if (hctx->df_ring_tags) {
                     if (state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b + df_tags_b) {
                         /* #337/#351: restore exact DFlash2 epoch/position ring validity tags */
-                        memcpy(eng->href_ctx.df_ring_tags,
+                        memcpy(hctx->df_ring_tags,
                                state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b,
                                df_tags_b);
                     } else if (st->df_ctx_len > 0u) {
@@ -11252,7 +13538,7 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
                         const uint32_t win_start = (st->df_ctx_len > Q4_DF_RING_SIZE)
                                                  ? (st->df_ctx_len - Q4_DF_RING_SIZE) : 0u;
                         for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
-                            eng->href_ctx.df_ring_tags[p % Q4_DF_RING_SIZE] = ep_hi | (uint64_t)p;
+                            hctx->df_ring_tags[p % Q4_DF_RING_SIZE] = ep_hi | (uint64_t)p;
                         }
                     }
                 }
@@ -11422,6 +13708,10 @@ void q4_engine_clear_vision_ctx(q4_engine_t *eng) {
     eng->vis_pos3d       = NULL;
     eng->vis_n_prompt    = 0u;
     eng->vis_mrope_delta = 0;
+}
+
+int32_t q4_engine_vision_mrope_delta(const q4_engine_t *eng) {
+    return (eng && eng->vis_active) ? eng->vis_mrope_delta : 0;
 }
 
 const char *q4_engine_vision_path(const q4_engine_t *eng) {
@@ -13234,15 +15524,91 @@ bool q4_engine_supports_tree_verify(const q4_engine_t *eng) {
     if (!eng || eng->tree_verify_unsupported) return false;
     if (eng->dsp_ring_active) {
         return eng->has_df_mapped && eng->io_ctrl_host != NULL && eng->io_ctrl_dsp != 0ULL &&
-               ((eng->dsp_caps & Q4_DSP_CAP_TREE_VERIFY_K8) != 0u);
+               ((eng->dsp_caps & (Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_ASTRA_TREE_K8)) != 0u);
     }
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active) {
         return eng->has_df_mapped && eng->io_ctrl_host != NULL &&
-               ((eng->dsp_caps & Q4_DSP_CAP_TREE_VERIFY_K8) != 0u);
+               ((eng->dsp_caps & (Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_ASTRA_TREE_K8)) != 0u);
     }
 #endif
-    return eng->mock_tree_verify && eng->hw.has_dflash2;
+    return (eng->mock_tree_verify || eng->mock_astra_tree) && eng->hw.has_dflash2;
+}
+
+bool q4_engine_supports_astra_tree(const q4_engine_t *eng) {
+    if (!eng || eng->tree_verify_unsupported) return false;
+    if (eng->dsp_ring_active) {
+        return eng->has_df_mapped && eng->io_ctrl_host != NULL && eng->io_ctrl_dsp != 0ULL &&
+               ((eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) != 0u);
+    }
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        return eng->has_df_mapped &&
+               ((eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) != 0u);
+    }
+#endif
+    return eng->mock_astra_tree && eng->hw.has_dflash2;
+}
+
+bool q4_engine_supports_d05_hc_zeroshot(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return ((eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH) != 0u);
+}
+
+bool q4_engine_supports_dfly2(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u);
+}
+
+bool q4_engine_has_dfly2(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return eng->hw.has_dfly2 && eng->has_dfly2_mapped &&
+           ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u);
+}
+
+uint32_t q4_engine_dfly2_shortlist_m(const q4_engine_t *eng) {
+    if (!eng) return Q4_DFLY2_DEFAULT_SHORTLIST_M;
+    uint32_t m = eng->cfg.dfly2_shortlist_m;
+    if (m < Q4_DFLY2_MIN_SHORTLIST_M) m = Q4_DFLY2_DEFAULT_SHORTLIST_M;
+    if (m > Q4_DFLY2_MAX_SHORTLIST_M) m = Q4_DFLY2_MAX_SHORTLIST_M;
+    return m;
+}
+
+void q4_engine_set_mock_dfly2(q4_engine_t *eng, bool enable) {
+    if (!eng) return;
+    eng->mock_dfly2 = enable;
+    if (enable) {
+        eng->dsp_caps            |= Q4_DSP_CAP_DFLY2;
+        eng->has_dfly2_mapped     = true;
+        eng->hw.has_dfly2         = true;
+        if (eng->hw.dfly2_variant_id == 0u) eng->hw.dfly2_variant_id = Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L;
+        if (eng->hw.dfly2_n_layers == 0u)   eng->hw.dfly2_n_layers   = 4u;
+        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
+    } else if (!eng->dsp_ring_active
+#if defined(Q4_USE_DSP_HOST_REF)
+               && !eng->href_active
+#endif
+              ) {
+        eng->dsp_caps        &= ~Q4_DSP_CAP_DFLY2;
+        eng->has_dfly2_mapped = false;
+        eng->hw.has_dfly2     = false;
+    }
+}
+
+void q4_engine_set_mock_astra_tree(q4_engine_t *eng, bool enable) {
+    if (!eng) return;
+    eng->mock_astra_tree = enable;
+    if (enable) {
+        eng->mock_tree_verify = true;
+        eng->dsp_caps |= (Q4_DSP_CAP_TREE_VERIFY_K8 | Q4_DSP_CAP_ASTRA_TREE_K8);
+        eng->tree_verify_unsupported = false;
+    } else if (!eng->dsp_ring_active
+#if defined(Q4_USE_DSP_HOST_REF)
+               && !eng->href_active
+#endif
+              ) {
+        eng->dsp_caps &= ~Q4_DSP_CAP_ASTRA_TREE_K8;
+    }
 }
 
 void q4_engine_set_mock_fused_spec(q4_engine_t *eng, bool enable) {
@@ -13322,6 +15688,8 @@ int q4_engine_state_rollback(q4_engine_t *eng, uint32_t target_pos) {
         if (target_pos == eng->ckpt_pos) eng->cur_state_hash = eng->ckpt_state_hash;
         eng->rollback_count++;
     }
+    /* #1413 (llama.cpp#35260 / cera#561): always keep DFlash2 ring/cursor rewound in lockstep */
+    (void)q4_engine_dflash2_rewind(eng, target_pos);
     return 0;
 }
 
@@ -13340,8 +15708,9 @@ int q4_engine_state_commit(q4_engine_t *eng, uint32_t n_keep, uint32_t total_k) 
     }
 #if defined(Q4_USE_DSP_HOST_REF)
     else if (eng->href_active) {
-        rc = (q4_engine_commit_state(&eng->href_ctx, n_keep) == Q4_OK) ? 0 : -1;
-        if (rc == 0) eng->kv_pos = eng->href_state.seq_len;
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        rc = (q4_engine_commit_state(hctx, n_keep) == Q4_OK) ? 0 : -1;
+        if (rc == 0) eng->kv_pos = (hctx && hctx->state) ? hctx->state->seq_len : eng->href_state.seq_len;
     }
 #endif
     else if ((eng->mock_fused_spec || eng->mock_tree_verify) && eng->cpu_ref_verify_k > 0u) {
@@ -13409,14 +15778,9 @@ int q4_engine_state_commit_tree(q4_engine_t *eng,
     }
 #if defined(Q4_USE_DSP_HOST_REF)
     else if (eng->href_active) {
-        /* Host-ref linear fallback when path is contiguous [0..n_keep-1]; non-linear requires DSP tree support */
-        bool is_linear = true;
-        for (uint32_t i = 0u; i < n_keep; i++) {
-            if (win_path[i] != (uint8_t)i) { is_linear = false; break; }
-        }
-        if (!is_linear) return -1;
-        rc = (q4_engine_commit_state(&eng->href_ctx, n_keep) == Q4_OK) ? 0 : -1;
-        if (rc == 0) eng->kv_pos = eng->href_state.seq_len;
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        rc = (q4_engine_commit_state_ex(hctx, n_keep, win_path) == Q4_OK) ? 0 : -1;
+        if (rc == 0) eng->kv_pos = (hctx && hctx->state) ? hctx->state->seq_len : eng->href_state.seq_len;
     }
 #endif
     else if ((eng->mock_tree_verify || eng->mock_fused_spec) && eng->cpu_ref_verify_k > 0u) {
@@ -13456,8 +15820,10 @@ static int engine_forward_impl(q4_engine_t *eng,
     if (out_used_inline) *out_used_inline = false;
     if (!eng || !tokens || n_tok == 0) return -1;
     if (tree != NULL) {
-        if (!verify_nomut || n_tok != tree->k_nodes || n_tok > Q4_TREE_MAX_NODES ||
-            !q4_tree_validate(tree)) {
+        const bool tree_ok = (eng->dsp_ring_active && ((eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) == 0u))
+                           ? q4_tree_validate(tree)
+                           : q4_tree_validate_general(tree);
+        if (!verify_nomut || n_tok != tree->k_nodes || n_tok > Q4_TREE_MAX_NODES || !tree_ok) {
             return -1;
         }
     }
@@ -13502,7 +15868,7 @@ static int engine_forward_impl(q4_engine_t *eng,
          * 100%-hit calling-thread CLOCK fast-path, reusable 64 KiB buffer, and async overlap! */
         if (!eng->cfg.diag_noplewait && eng->engram && q4_engram_header(eng->engram) &&
             hist_tokens && hist_len >= 1u) {
-            if (tree->n_forks == 0u && hist_len == (size_t)start_pos + 1u) {
+            if (q4_tree_is_linear(tree) && hist_len == (size_t)start_pos + 1u) {
                 eng_buf = ple_try_consume_prefetched(eng, start_pos, n_tok, hist_tokens, hist_len,
                                                      tree->tokens, &ple_slot_kind, &eng_job);
             }
@@ -13590,7 +15956,7 @@ static int engine_forward_impl(q4_engine_t *eng,
         bool has_vis_emb = false;
         if (eng->vis_active && eng->vis_emb_rows && start_pos < eng->vis_n_prompt) {
             for (uint32_t i = 0; i < n_tok; i++) {
-                uint32_t c = start_pos + i;
+                uint32_t c = tree ? (start_pos + (uint32_t)tree->depth[i]) : (start_pos + i);
                 if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) {
                     has_vis_emb = true;
                     break;
@@ -13646,7 +16012,7 @@ static int engine_forward_impl(q4_engine_t *eng,
             if (eng->vis_active) {
                 if (eng->vis_emb_rows && start_pos < eng->vis_n_prompt) {
                     for (uint32_t i = 0; i < n_tok; i++) {
-                        uint32_t c = start_pos + i;
+                        uint32_t c = tree ? (start_pos + (uint32_t)tree->depth[i]) : (start_pos + i);
                         if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) {
                             if (!has_emb) {
                                 memset(e_dst, 0, (size_t)n_tok * Q4_HIDDEN_SIZE * sizeof(float));
@@ -13662,7 +16028,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                 if (start_pos < eng->vis_n_prompt || eng->vis_mrope_delta != 0) {
                     int32_t *p3 = (int32_t *)(eng->io_scratch_host + eng->io_lo.pos_3d_off);
                     for (uint32_t i = 0; i < n_tok; i++) {
-                        uint32_t c = start_pos + i;
+                        uint32_t c = tree ? (start_pos + (uint32_t)tree->depth[i]) : (start_pos + i);
                         if (c < eng->vis_n_prompt && eng->vis_pos3d) {
                             p3[3u*i + 0u] = eng->vis_pos3d[3u*c + 0u];
                             p3[3u*i + 1u] = eng->vis_pos3d[3u*c + 1u];
@@ -13862,8 +16228,9 @@ static int engine_forward_impl(q4_engine_t *eng,
                 cmd.arg[6] = q4_pack_u8x8(tree->depth);
             }
             if (has_ple_layer && ple_synced)  cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
-            if (eng->d05_active && n_tok >= 1u && n_tok <= Q4_D05_MAX_K) {
-                cmd.flags |= Q4_STEP_FLAG_PREFETCH_D05;
+            if (eng->d05_active && n_tok >= 1u && n_tok <= Q4_D05_MAX_K &&
+                !(eng->ecache && (q4_ecache_is_all_pinned(eng->ecache) || q4_ecache_can_fit_all(eng->ecache)))) {
+                cmd.flags |= eng->d05_zeroshot_active ? Q4_STEP_FLAG_D05_HC_ZEROSHOT : Q4_STEP_FLAG_PREFETCH_D05;
             }
             cmd.flags = q4_engine_resolve_step_flags(eng, cmd.flags);
             if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
@@ -13899,7 +16266,9 @@ static int engine_forward_impl(q4_engine_t *eng,
                 eng->turn_loop_tokens += (verify_nomut ? (uint64_t)n_tok : 1ULL);
             }
             if (rc != Q4_OK) {
-                log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK", &cmd, rc, &cpl);
+                if (rc != Q4_AGENT_STATUS_PREEMPTED) {
+                    log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK", &cmd, rc, &cpl);
+                }
                 break;
             }
             if (is_last) {
@@ -13916,6 +16285,7 @@ static int engine_forward_impl(q4_engine_t *eng,
         if (eng_job >= 0) { (void)q4_engram_wait(eng->engram, eng_job); eng_job = -1; }
         if (eng_buf_owned) free(eng_buf);
         ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
+        if (rc == Q4_AGENT_STATUS_PREEMPTED) return Q4_AGENT_STATUS_PREEMPTED;
         if (rc != Q4_OK) return -1;
         if (want_greedy && out_rows > 0u) {
             if (q4_cpl_extract_greedy_inline(&last_cpl, out_rows, vocab, out_greedy_toks)) {
@@ -13960,10 +16330,73 @@ static int engine_forward_impl(q4_engine_t *eng,
             ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
             return -1;
         }
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
         uint32_t toks_u32[Q4_LIVE_MAX_BATCH_K];
         uint32_t href_am_toks[8];
         memset(href_am_toks, 0, sizeof(href_am_toks));
         for (uint32_t i = 0; i < n_tok; i++) toks_u32[i] = (uint32_t)tokens[i];
+        /* #1476: Mirror live DSP vision embedding overrides & 3D M-RoPE pos_3d on host-ref! */
+        float   *href_embd_in = NULL;
+        bool     href_has_emb = false;
+        bool     href_use_emb_ov = false;
+        int32_t  href_pos3d[Q4_LIVE_MAX_BATCH_K * 3u];
+        bool     href_use_mrope_3d = false;
+        if (eng->vis_active) {
+            if (eng->vis_emb_rows && start_pos < eng->vis_n_prompt) {
+                bool need_vis_ov = false;
+                for (uint32_t i = 0u; i < n_tok; i++) {
+                    uint32_t c = tree ? (start_pos + (uint32_t)tree->depth[i]) : (start_pos + i);
+                    if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) { need_vis_ov = true; break; }
+                }
+                if (need_vis_ov) {
+                    href_embd_in = (float *)calloc((size_t)n_tok * Q4_HIDDEN_SIZE, sizeof(float));
+                    if (!href_embd_in) {
+                        if (eng_job >= 0) (void)q4_engram_wait(eng->engram, eng_job);
+                        if (eng_buf_owned) free(eng_buf);
+                        ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
+                        return -1;
+                    }
+                    if (eng->engram &&
+                        q4_engram_read_token_embd(eng->engram, tokens, n_tok, href_embd_in, NULL) == 0) {
+                        href_has_emb = true;
+                    } else {
+                        q4_cmd_t ecmd;
+                        memset(&ecmd, 0, sizeof(ecmd));
+                        ecmd.tokens_vaddr = (uint64_t)(uintptr_t)toks_u32;
+                        if (q4_load_token_embd_f32(hctx, &ecmd, n_tok, href_embd_in) == Q4_OK) {
+                            href_has_emb = true;
+                        }
+                    }
+                    for (uint32_t i = 0u; i < n_tok; i++) {
+                        uint32_t c = tree ? (start_pos + (uint32_t)tree->depth[i]) : (start_pos + i);
+                        if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) {
+                            memcpy(href_embd_in + (size_t)i * Q4_HIDDEN_SIZE,
+                                   eng->vis_emb_rows[c],
+                                   Q4_HIDDEN_SIZE * sizeof(float));
+                            href_has_emb    = true;
+                            href_use_emb_ov = true;
+                        }
+                    }
+                }
+            }
+            if (start_pos < eng->vis_n_prompt || eng->vis_mrope_delta != 0) {
+                for (uint32_t i = 0u; i < n_tok; i++) {
+                    uint32_t c = tree ? (start_pos + (uint32_t)tree->depth[i]) : (start_pos + i);
+                    if (c < eng->vis_n_prompt && eng->vis_pos3d) {
+                        href_pos3d[3u * i + 0u] = eng->vis_pos3d[3u * c + 0u];
+                        href_pos3d[3u * i + 1u] = eng->vis_pos3d[3u * c + 1u];
+                        href_pos3d[3u * i + 2u] = eng->vis_pos3d[3u * c + 2u];
+                    } else {
+                        int32_t sp = (int32_t)c + eng->vis_mrope_delta;
+                        if (sp < 0) sp = 0;
+                        href_pos3d[3u * i + 0u] = sp;
+                        href_pos3d[3u * i + 1u] = sp;
+                        href_pos3d[3u * i + 2u] = sp;
+                    }
+                }
+                href_use_mrope_3d = true;
+            }
+        }
         const uint32_t n_layers = eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS;
         /* #1047 fast resume: publish any async T2 preloaded slots that finished in background (0 wait) */
         if (eng->ecache) (void)q4_ecache_flush_deferred_syncs(eng->ecache);
@@ -13988,6 +16421,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                 }
                 if (s1 > n_layers) s1 = n_layers;
             }
+            const bool is_first = (s0 == 0u);
             const bool is_last = (s1 == n_layers);
             const bool has_ple_layer = (s0 <= Q4_PLE_LAYER_ID && s1 > Q4_PLE_LAYER_ID);
             if ((has_ple_layer || !use_slices) && eng_job >= 0) {
@@ -14004,10 +16438,18 @@ static int engine_forward_impl(q4_engine_t *eng,
             cmd.pos_start        = start_pos;
             cmd.accel_mask       = Q4_ACCEL_NPU_DEFAULT;
             cmd.tokens_vaddr     = (uint64_t)(uintptr_t)toks_u32;
+            cmd.embd_in_vaddr    = (is_first && href_has_emb && href_embd_in) ? (uint64_t)(uintptr_t)href_embd_in : 0ULL;
             cmd.ple_emb_vaddr    = (has_ple_layer && eng_buf) ? (uint64_t)(uintptr_t)eng_buf : 0ULL;
             cmd.logits_out_vaddr = (is_last && out_logits) ? (uint64_t)(uintptr_t)out_logits : 0ULL;
             cmd.out_tokens_vaddr = (is_last && want_greedy) ? (uint64_t)(uintptr_t)href_am_toks : 0ULL;
             cmd.flags            = 0u;
+            if (is_first && href_has_emb && href_embd_in) cmd.flags |= Q4_STEP_FLAG_HAS_EMBD_IN;
+            if (is_first && href_use_emb_ov)              cmd.flags |= Q4_STEP_FLAG_EMBD_OVERRIDE;
+            if (href_use_mrope_3d) {
+                cmd.mrope_mode   = 1u;
+                cmd.pos_3d_vaddr = (uint64_t)(uintptr_t)href_pos3d;
+                cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
+            }
             if (use_slices) {
                 cmd.flags      |= Q4_STEP_FLAG_LAYER_RANGE;
                 cmd.start_layer = (uint16_t)s0;
@@ -14030,6 +16472,10 @@ static int engine_forward_impl(q4_engine_t *eng,
                 cmd.arg[6] = q4_pack_u8x8(tree->depth);
             }
             if (has_ple_layer && eng_buf)   cmd.flags |= Q4_STEP_FLAG_HAS_PLE_EMB;
+            if (eng->d05_active && n_tok >= 1u && n_tok <= Q4_D05_MAX_K &&
+                !(eng->ecache && (q4_ecache_is_all_pinned(eng->ecache) || q4_ecache_can_fit_all(eng->ecache)))) {
+                cmd.flags |= eng->d05_zeroshot_active ? Q4_STEP_FLAG_D05_HC_ZEROSHOT : Q4_STEP_FLAG_PREFETCH_D05;
+            }
             cmd.flags = q4_engine_resolve_step_flags(eng, cmd.flags);
             if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
                 eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
@@ -14053,21 +16499,25 @@ static int engine_forward_impl(q4_engine_t *eng,
                 q4_ecache_set_gpu_idle(eng->ecache);
             }
             q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
-            rc = q4_engine_forward_trunk(&eng->href_ctx, &cmd, &cpl);
+            rc = q4_engine_forward_trunk(hctx, &cmd, &cpl);
             accum_dsp_prof(eng, &cpl.prof);
             if (rc == Q4_OK && is_last && eng->has_loop && eng->active_loop_mode != Q4_LOOP_OFF) {
                 eng->turn_loop_tokens += (verify_nomut ? (uint64_t)n_tok : 1ULL);
             }
             if (rc != Q4_OK) {
-                log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK", &cmd, rc, &cpl);
+                if (rc != Q4_AGENT_STATUS_PREEMPTED) {
+                    log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK", &cmd, rc, &cpl);
+                }
                 break;
             }
             if (is_last) last_cpl = cpl;
             s0 = s1;
         }
+        free(href_embd_in);
         if (eng_job >= 0) { (void)q4_engram_wait(eng->engram, eng_job); eng_job = -1; }
         if (eng_buf_owned) free(eng_buf);
         ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
+        if (rc == Q4_AGENT_STATUS_PREEMPTED) return Q4_AGENT_STATUS_PREEMPTED;
         if (rc != Q4_OK) return -1;
         if (want_greedy && out_rows > 0u) {
             if (q4_cpl_extract_greedy_inline(&last_cpl, out_rows, vocab, out_greedy_toks)) {
@@ -14079,7 +16529,7 @@ static int engine_forward_impl(q4_engine_t *eng,
             }
         }
         if (!verify_nomut) {
-            eng->kv_pos = eng->href_state.seq_len;
+            eng->kv_pos = (hctx && hctx->state) ? hctx->state->seq_len : eng->href_state.seq_len;
             eng->r_trunk_last_idx = n_tok - 1u;
             eng_hist_record(eng, start_pos, tokens, n_tok, hist_tokens, hist_len);
         } else {
@@ -14521,6 +16971,7 @@ typedef struct tp_live_run_ctx {
     uint64_t       pb_inflight_ygpu_va;
     /* #1327: Adaptive Pass-B GPU fraction controller + per-layer timing snapshot */
     q4_pb_gpu_adapt_ctrl_t pb_adapt;
+    q4_vk_thermal_gpu_ratio_t pb_therm_ratio; /* #1689 P3 (Anemll v0.2.1): live thermal gpu/npu shedding */
     uint64_t       pb_last_hw_ns;
     uint64_t       pb_last_wall_ns;
     bool           pb_layer_snap_valid;
@@ -14841,10 +17292,19 @@ static void tp_live_on_pass_a_flush_hint(void *vctx, uint32_t layer_id) {
 
 static void tp_live_before_pass_b(void *vctx, uint32_t layer_id) {
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
-    q4_engine_t *eng = c->eng;
-    (void)layer_id;
+    q4_engine_t *eng = c ? c->eng : NULL;
     if (eng && eng->ecache) {
         (void)q4_ecache_flush_deferred_syncs(eng->ecache);
+        /* #1689 D6c (Strata v0.2.37): Seed hot-LRU priorities from Pass-B prompt routing histogram
+         * on partial-fit configs (instant no-op on 100%-RAM pinned caches!). */
+        if (!q4_ecache_is_all_pinned(eng->ecache) && eng->two_pass_arena.csr_offsets) {
+            uint32_t counts[Q4_NUM_EXPERTS];
+            const uint32_t *off = eng->two_pass_arena.csr_offsets;
+            for (uint32_t e = 0u; e < Q4_NUM_EXPERTS; e++) {
+                counts[e] = (off[e + 1u] >= off[e]) ? (off[e + 1u] - off[e]) : 0u;
+            }
+            (void)q4_ecache_seed_from_pass_b_hist(eng->ecache, layer_id, counts, Q4_NUM_EXPERTS, 24u);
+        }
     }
 }
 
@@ -14918,13 +17378,16 @@ static int tp_live_gpu_pass_b_launch_impl(void *vctx, uint32_t layer_id, uint32_
     q4_two_pass_csr_t npu_csr, gpu_csr;
     q4_two_pass_gpu_partition_result_t pres;
     memset(&pres, 0, sizeof(pres));
-    if (q4_two_pass_partition_csr_npu_gpu(full_csr, full_csr_tok, full_csr_w,
-                                          elig, n_exp,
-                                          eff_frac,
-                                          Q4_GPU_PASS_B_MIN_M_DEFAULT,
-                                          &npu_csr, c->pb_npu_tok, c->pb_npu_w,
-                                          &gpu_csr, c->pb_gpu_tok, c->pb_gpu_w,
-                                          &pres) != 0 ||
+    const bool prefer_ksplit1 = (s_tok <= 1024u) &&
+                                q4_parse_gpu_pass_b_ksplit1_env(getenv("HARMONY_GPU_PASS_B_KSPLIT1"));
+    if (q4_two_pass_partition_csr_npu_gpu_ex(full_csr, full_csr_tok, full_csr_w,
+                                             elig, n_exp,
+                                             eff_frac,
+                                             Q4_GPU_PASS_B_MIN_M_DEFAULT,
+                                             prefer_ksplit1,
+                                             &npu_csr, c->pb_npu_tok, c->pb_npu_w,
+                                             &gpu_csr, c->pb_gpu_tok, c->pb_gpu_w,
+                                             &pres) != 0 ||
         pres.gpu_experts == 0u || pres.gpu_pairs == 0u) {
         return 0;
     }
@@ -15090,7 +17553,17 @@ static void tp_live_gpu_pass_b_feedback(void *vctx, uint32_t layer_id,
     const double ovl_ms  = (double)npu_ovl_ns * 1e-6;
     const double gpu_ms  = (d_hw_ns > 0ULL) ? ((double)d_hw_ns * 1e-6)
                          : ((d_wall_ns > 0ULL) ? ((double)d_wall_ns * 1e-6) : 0.0);
-    (void)q4_pb_gpu_adapt_update(&c->pb_adapt, wait_ms, ovl_ms, gpu_ms);
+    (void)q4_pb_gpu_adapt_observe_layer(&c->pb_adapt, layer_id, wait_ms, ovl_ms, gpu_ms);
+    /* #1689 P3 (Anemll v0.2.1): Live adaptive thermal GPU-ratio shedding based on gpu_ms / npu_ms */
+    const int cur_therm = atomic_load_explicit(&eng->thermal_status, memory_order_relaxed);
+    const double eff_gpu_ms = (gpu_ms > 0.05) ? gpu_ms : (ovl_ms + wait_ms);
+    const uint32_t therm_cap = q4_vk_thermal_gpu_ratio_observe(
+        &c->pb_therm_ratio, eff_gpu_ms, ovl_ms, cur_therm);
+    if (therm_cap < c->pb_adapt.frac_cur) {
+        c->pb_adapt.frac_cur = therm_cap;
+        if (therm_cap < c->pb_adapt.frac_min_seen) c->pb_adapt.frac_min_seen = therm_cap;
+        if (therm_cap == 0u) c->pb_adapt.layers_dropped_zero++;
+    }
 }
 
 static int tp_live_read_greedy_tok(void *vctx, int32_t *out_tok) {
@@ -15329,11 +17802,11 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
         const bool live_gpu_pb = live_dsp_ok && eng->tp_gpu_pass_b_ready && eng->tp_gpu_vk &&
                                  eng->tp_ygpu_va_mapped && eng->tp_ygpu_va != 0ULL &&
                                  eng->tp_ygpu_bytes >= (size_t)k_super * Q4_HIDDEN_SIZE * sizeof(float) &&
-                                 q4_two_pass_gpu_should_enable(
+                                 q4_two_pass_gpu_should_enable_for_prompt(
                                      eng->cfg.gpu_pass_b, live_max_frac,
                                      eng->dsp_caps,
                                      q4_tier2_gpu_supports_coop_pass_b(eng->tp_gpu_vk),
-                                     cur_therm);
+                                     cur_therm, total_tok);
         if (live_gpu_pb) {
             const size_t cap_pairs = (size_t)eng->two_pass_arena.csr_cap_pairs;
             lctx.pb_npu_tok = (uint16_t *)malloc(cap_pairs * sizeof(uint16_t));
@@ -15348,6 +17821,8 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
                     getenv("HARMONY_GPU_PASS_B_LOCK_FRAC"));
                 q4_pb_gpu_adapt_init(&lctx.pb_adapt, adapt_on,
                                      eng->cfg.gpu_pass_b_frac, eng->gpu_pass_b_frac_locked, pp_on);
+                q4_vk_thermal_gpu_ratio_init(&lctx.pb_therm_ratio,
+                                             lctx.pb_adapt.frac_cur, lctx.pb_adapt.max_frac);
                 lctx.gpu_pb_enabled        = true;
                 tr.gpu_pass_b_active       = true;
                 tr.gpu_pass_b_launch       = tp_live_gpu_pass_b_launch;
@@ -15356,6 +17831,7 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
                 tr.gpu_pass_b_is_active    = tp_live_gpu_pass_b_is_active;
                 tr.gpu_pass_b_feedback     = adapt_on ? tp_live_gpu_pass_b_feedback : NULL;
                 tr.gpu_pass_b_pingpong     = pp_on;
+                tr.gpu_prefill_stripe      = eng->cfg.gpu_prefill_stripe;
                 tr.gpu_pass_b_skip_gdn     = (eng->gpu_pass_b_frac_gdn == 0);
                 tr.gpu_pass_b_skip_qsa     = (eng->gpu_pass_b_frac_qsa == 0);
             }
@@ -15691,6 +18167,19 @@ int q4_engine_forward_verify_greedy_ex(q4_engine_t *eng,
                                true, capture_taps, true, taps_dsp_local, NULL, NULL, out_greedy_toks, out_used_inline);
 }
 
+int q4_engine_forward_verify_tree(q4_engine_t *eng,
+                                  const q4_spec_tree_t *tree,
+                                  uint32_t start_pos,
+                                  const int32_t *hist_tokens,
+                                  size_t hist_len,
+                                  bool capture_taps,
+                                  bool taps_dsp_local,
+                                  float *out_logits) {
+    if (!tree || !out_logits || !q4_tree_validate_general(tree)) return -1;
+    return engine_forward_impl(eng, tree->tokens, tree->k_nodes, start_pos, hist_tokens, hist_len,
+                               true, capture_taps, true, taps_dsp_local, tree, out_logits, NULL, NULL);
+}
+
 int q4_engine_forward_verify_tree_greedy(q4_engine_t *eng,
                                          const q4_spec_tree_t *tree,
                                          uint32_t start_pos,
@@ -15700,7 +18189,7 @@ int q4_engine_forward_verify_tree_greedy(q4_engine_t *eng,
                                          bool taps_dsp_local,
                                          int32_t *out_greedy_toks,
                                          bool *out_used_inline) {
-    if (!tree || !q4_tree_validate(tree)) return -1;
+    if (!tree || !q4_tree_validate_general(tree)) return -1;
     return engine_forward_impl(eng, tree->tokens, tree->k_nodes, start_pos, hist_tokens, hist_len,
                                true, capture_taps, true, taps_dsp_local, tree, NULL, out_greedy_toks, out_used_inline);
 }
@@ -15791,17 +18280,80 @@ static int engine_mtp_catchup_at(q4_engine_t *eng,
     }
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active && eng->has_mtp_mapped) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
         if (n_tok > Q4_LIVE_MAX_BATCH_K) n_tok = Q4_LIVE_MAX_BATCH_K;
         uint32_t toks_u32[Q4_LIVE_MAX_BATCH_K];
         for (uint32_t i = 0; i < n_tok; i++) toks_u32[i] = (uint32_t)next_tokens[i];
+        float  *href_emb = NULL;
+        bool    use_mtp_emb = false, use_mtp_ov = false, use_mtp_mrope = false;
+        int32_t href_p3[Q4_LIVE_MAX_BATCH_K * 3u];
+        if (eng->vis_active) {
+            if (eng->vis_emb_rows) {
+                bool need_ov = false;
+                for (uint32_t i = 0u; i < n_tok; i++) {
+                    uint32_t c = start_pos + 1u + i;
+                    if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) { need_ov = true; break; }
+                }
+                if (need_ov) {
+                    href_emb = (float *)calloc((size_t)n_tok * Q4_HIDDEN_SIZE, sizeof(float));
+                    if (!href_emb) return -1;
+                    if (eng->engram &&
+                        q4_engram_read_token_embd(eng->engram, next_tokens, n_tok, href_emb, NULL) == 0) {
+                        use_mtp_emb = true;
+                    } else {
+                        q4_cmd_t ecmd;
+                        memset(&ecmd, 0, sizeof(ecmd));
+                        ecmd.tokens_vaddr = (uint64_t)(uintptr_t)toks_u32;
+                        if (q4_load_token_embd_f32(hctx, &ecmd, n_tok, href_emb) == Q4_OK) {
+                            use_mtp_emb = true;
+                        }
+                    }
+                    for (uint32_t i = 0u; i < n_tok; i++) {
+                        uint32_t c = start_pos + 1u + i;
+                        if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) {
+                            memcpy(href_emb + (size_t)i * Q4_HIDDEN_SIZE,
+                                   eng->vis_emb_rows[c], Q4_HIDDEN_SIZE * sizeof(float));
+                            use_mtp_emb = true;
+                            use_mtp_ov  = true;
+                        }
+                    }
+                }
+            }
+            if (start_pos < eng->vis_n_prompt || eng->vis_mrope_delta != 0) {
+                for (uint32_t i = 0u; i < n_tok; i++) {
+                    uint32_t c = start_pos + i;
+                    if (c < eng->vis_n_prompt && eng->vis_pos3d) {
+                        href_p3[3u * i + 0u] = eng->vis_pos3d[3u * c + 0u];
+                        href_p3[3u * i + 1u] = eng->vis_pos3d[3u * c + 1u];
+                        href_p3[3u * i + 2u] = eng->vis_pos3d[3u * c + 2u];
+                    } else {
+                        int32_t sp = (int32_t)c + eng->vis_mrope_delta;
+                        if (sp < 0) sp = 0;
+                        href_p3[3u * i + 0u] = href_p3[3u * i + 1u] = href_p3[3u * i + 2u] = sp;
+                    }
+                }
+                use_mtp_mrope = true;
+            }
+        }
         q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
         cmd.opcode       = Q4_OP_MTP_CATCHUP;
         cmd.batch_k      = n_tok;
         cmd.pos_start    = start_pos;
         cmd.tokens_vaddr = (uint64_t)(uintptr_t)toks_u32;
-        cmd.aux_vaddr    = r_trunk_va ? r_trunk_va : eng->href_state.r_trunk_save_vaddr;
+        cmd.aux_vaddr    = r_trunk_va ? r_trunk_va : (hctx->state ? hctx->state->r_trunk_save_vaddr : eng->href_state.r_trunk_save_vaddr);
+        if (use_mtp_emb && href_emb) {
+            cmd.embd_in_vaddr = (uint64_t)(uintptr_t)href_emb;
+            cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
+            if (use_mtp_ov) cmd.flags |= Q4_STEP_FLAG_EMBD_OVERRIDE;
+        }
+        if (use_mtp_mrope) {
+            cmd.mrope_mode   = 1u;
+            cmd.pos_3d_vaddr = (uint64_t)(uintptr_t)href_p3;
+            cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
+        }
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
-        int mrc = (q4_spec_mtp_catchup(&eng->href_ctx, &cmd, NULL) == Q4_OK) ? 0 : -1;
+        int mrc = (q4_spec_mtp_catchup(hctx, &cmd, NULL) == Q4_OK) ? 0 : -1;
+        free(href_emb);
         if (mrc == 0 && start_pos + n_tok > eng->mtp_live_pos) eng->mtp_live_pos = start_pos + n_tok;
         return mrc;
     }
@@ -15876,21 +18428,41 @@ int q4_engine_mtp_draft(q4_engine_t *eng,
 
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active) {
-        if (!eng->has_mtp_mapped || !eng->engram) return -1;
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        if (!eng->has_mtp_mapped) return -1;
         float emb[Q4_HIDDEN_SIZE];
-        if (q4_engram_read_token_embd(eng->engram, &prev_token, 1, emb, NULL) != 0) return -1;
-        const float *r_in = (step_idx == 0u)
-                          ? ((const float *)(uintptr_t)eng->href_state.r_trunk_save_vaddr
-                             + (size_t)eng->r_trunk_last_idx * 8192u)
-                          : eng->href_r_mtp;
-        float r_out[8192];
-        uint32_t sflags = 0u;
-        if (eng->cfg.dsp_ref_c_kernels) sflags |= Q4_STEP_FLAG_REF_C_KERNELS;
-        if (eng->cfg.lm_head_shortlist) sflags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
-        int rc = q4_spec_mtp_step_ref(&eng->href_ctx, r_in, emb, mtp_pos, sflags,
-                                      r_out, NULL, out_logits, NULL);
+        bool have_emb = false;
+        if (eng->engram && q4_engram_read_token_embd(eng->engram, &prev_token, 1, emb, NULL) == 0) {
+            have_emb = true;
+        }
+        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_MTP_DRAFT;
+        cmd.draft_steps      = 1u;
+        cmd.pos_start        = mtp_pos;
+        cmd.anchor_token_id  = (uint32_t)prev_token;
+        if (have_emb) {
+            cmd.embd_in_vaddr = (uint64_t)(uintptr_t)emb;
+            cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
+        }
+        const uint64_t r_base = (hctx->state ? hctx->state->r_trunk_save_vaddr : eng->href_state.r_trunk_save_vaddr);
+        cmd.aux_vaddr        = (step_idx == 0u)
+                             ? (r_base + (uint64_t)eng->r_trunk_last_idx * 8192ULL * sizeof(float))
+                             : 0xFFFFFFFFULL;
+        cmd.logits_out_vaddr = (uint64_t)(uintptr_t)out_logits;
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+        int32_t p3[3];
+        if (eng->vis_active && eng->vis_mrope_delta != 0) {
+            int32_t sp = (int32_t)mtp_pos + eng->vis_mrope_delta;
+            if (sp < 0) sp = 0;
+            p3[0] = p3[1] = p3[2] = sp;
+            cmd.mrope_mode   = 1u;
+            cmd.pos_3d_vaddr = (uint64_t)(uintptr_t)p3;
+            cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
+        }
+        int rc = q4_spec_mtp_draft(hctx, &cmd, NULL);
         if (rc != Q4_OK) return -1;
-        memcpy(eng->href_r_mtp, r_out, sizeof(r_out));
+        if (hctx->buf_r_mtp) memcpy(eng->href_r_mtp, hctx->buf_r_mtp, sizeof(eng->href_r_mtp));
         return 0;
     }
 #endif
@@ -15928,11 +18500,15 @@ static int engine_dflash2_ingest_at(q4_engine_t *eng,
     }
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active && eng->has_df_mapped) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
         if (n_tok > Q4_LIVE_MAX_BATCH_K) n_tok = Q4_LIVE_MAX_BATCH_K;
+        /* #1476 invariant: DFlash2 is a 1D-RoPE ring model (dsp/spec_draft.c:628-653, 1166-1168)
+         * coupling ring slot & df_ring_tags[pos % 4096] == (ep_hi | pos) directly to physical pos.
+         * Never subtract negative vis_mrope_delta here (would collide prompt slots / drop context!). */
         uint32_t positions[Q4_LIVE_MAX_BATCH_K];
         for (uint32_t i = 0u; i < n_tok; i++) positions[i] = start_pos + i;
-        uint64_t tva = taps_va ? taps_va : eng->href_state.df_taps_vaddr;
-        int rc = q4_spec_dflash2_ingest_ref(&eng->href_ctx,
+        uint64_t tva = taps_va ? taps_va : (hctx->state ? hctx->state->df_taps_vaddr : eng->href_state.df_taps_vaddr);
+        int rc = q4_spec_dflash2_ingest_ref(hctx,
                                             (const float *)(uintptr_t)tva,
                                             positions, n_tok,
                                             eng->cfg.dsp_ref_c_kernels ? Q4_STEP_FLAG_REF_C_KERNELS : 0u);
@@ -15949,6 +18525,142 @@ static int engine_dflash2_ingest_at(q4_engine_t *eng,
 
 int q4_engine_dflash2_ingest(q4_engine_t *eng, uint32_t n_tok, uint32_t start_pos) {
     return engine_dflash2_ingest_at(eng, n_tok, start_pos, 0ULL, false);
+}
+
+/* ============================================================================
+ * EG-A5 (#1643): Lazy 32 KiB 128B-aligned DMA-BUF / rpcmem On-DSP DFlash2
+ * Grammar FSM Valid-Token Bitmask (0 B overhead when --grammar off!)
+ * ============================================================================ */
+bool q4_engine_supports_df2_grammar_mask(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u);
+}
+
+static int ensure_df_gmask_buf(q4_engine_t *eng, size_t need_bytes) {
+    if (!eng) return -1;
+    const size_t min_b = 32768u; /* 32 KiB covers V <= 262,144 (> Qwen4 248,320 @ 31,040 B) */
+    const size_t req_b = (need_bytes < min_b) ? min_b : need_bytes;
+    const size_t alloc_b = (size_t)q4_align_up_u64((uint64_t)req_b, 4096ULL);
+    if (eng->df_gmask_host && eng->df_gmask_bytes >= alloc_b && eng->df_gmask_dsp != 0ULL) {
+        return 0;
+    }
+    if (eng->df_gmask_host) {
+        /* Already allocated smaller buffer (only possible in synthetic vocab resize): fail-safe */
+        return -1;
+    }
+    if (eng->df_gmask_alloc_failed) return -1;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->dsp_open) {
+        void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, alloc_b);
+        if (!rp) {
+            eng->df_gmask_alloc_failed = true;
+            return -1;
+        }
+        int rfd = rpcmem_to_fd(rp);
+        if (rfd < 0 || fastrpc_mmap(CDSP_DOMAIN_ID, rfd, rp, 0, alloc_b, FASTRPC_MAP_FD) != 0) {
+            rpcmem_free(rp);
+            eng->df_gmask_alloc_failed = true;
+            return -1;
+        }
+        int32_t mrc = -1;
+        uint64 sva = 0ULL, spa = 0ULL;
+        if (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) != 0 ||
+            mrc != 0 || sva == 0ULL || q4_va_is_ext40(sva)) {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, alloc_b);
+            rpcmem_free(rp);
+            eng->df_gmask_alloc_failed = true;
+            return -1;
+        }
+        memset(rp, 0, alloc_b);
+        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(rfd, true);
+        q4_arm64_dsb_osh();
+        eng->df_gmask_host       = (uint64_t *)rp;
+        eng->df_gmask_dsp        = (uint64_t)sva;
+        eng->df_gmask_bytes      = alloc_b;
+        eng->df_gmask_fd         = rfd;
+        eng->df_gmask_is_rpcmem  = true;
+        eng->df_gmask_dsp_mapped = true;
+        eng->df_gmask_va_mapped  = true;
+        return 0;
+    }
+#endif
+
+    void *hp = NULL;
+    if (posix_memalign(&hp, 128u, alloc_b) != 0 || !hp) {
+        eng->df_gmask_alloc_failed = true;
+        return -1;
+    }
+    memset(hp, 0, alloc_b);
+    eng->df_gmask_host       = (uint64_t *)hp;
+    eng->df_gmask_dsp        = (uint64_t)(uintptr_t)hp;
+    eng->df_gmask_bytes      = alloc_b;
+    eng->df_gmask_fd         = -1;
+    eng->df_gmask_is_rpcmem  = false;
+    eng->df_gmask_dsp_mapped = false;
+    eng->df_gmask_va_mapped  = false;
+    return 0;
+}
+
+void q4_engine_clear_df2_grammar_mask(q4_engine_t *eng) {
+    if (!eng) return;
+    eng->df_gmask_active    = false;
+    eng->df_gmask_pos0_only = false;
+    eng->df_gmask_active_va = 0ULL;
+}
+
+int q4_engine_set_df2_grammar_mask(q4_engine_t *eng,
+                                   const uint64_t *mask_bits,
+                                   uint32_t vocab_size,
+                                   bool pos0_only) {
+    if (!eng) return -1;
+    if (!mask_bits || vocab_size == 0u) {
+        q4_engine_clear_df2_grammar_mask(eng);
+        return 0;
+    }
+    if (!q4_engine_supports_df2_grammar_mask(eng)) {
+        q4_engine_clear_df2_grammar_mask(eng);
+        return 0; /* 0 B overhead on legacy skeletons / cpu-ref without capability */
+    }
+    const uint32_t model_v = (eng->hw.vocab_size > vocab_size) ? eng->hw.vocab_size : vocab_size;
+    const size_t   copy_b  = (size_t)Q4_GRAMMAR_MASK_BYTES(vocab_size);
+    const size_t   need_b  = (size_t)Q4_GRAMMAR_MASK_BYTES(model_v);
+    if (ensure_df_gmask_buf(eng, need_b) != 0) {
+        q4_engine_clear_df2_grammar_mask(eng);
+        return -1;
+    }
+    memcpy(eng->df_gmask_host, mask_bits, copy_b);
+    const uint32_t tail_bits = vocab_size & 63u;
+    if (tail_bits != 0u) {
+        const uint32_t words = Q4_GRAMMAR_MASK_WORDS(vocab_size);
+        eng->df_gmask_host[words - 1u] &= (1ULL << tail_bits) - 1ULL;
+    }
+    if (need_b > copy_b) {
+        memset((uint8_t *)eng->df_gmask_host + copy_b, 0, need_b - copy_b);
+    }
+    if (eng->df_gmask_fd >= 0 && !eng->cfg.no_dmabuf_sync) {
+        dmabuf_sync_dir(eng->df_gmask_fd, true);
+    }
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active) q4_arm64_dsb_osh();
+#endif
+    eng->df_gmask_active    = true;
+    eng->df_gmask_pos0_only = pos0_only;
+    eng->df_gmask_active_va = eng->df_gmask_dsp;
+    eng->df_gmask_uploads++;
+    return 0;
+}
+
+uint64_t q4_engine_df2_grammar_mask_dsp_va(const q4_engine_t *eng) {
+    return eng ? eng->df_gmask_dsp : 0ULL;
+}
+
+size_t q4_engine_df2_grammar_mask_bytes(const q4_engine_t *eng) {
+    return eng ? eng->df_gmask_bytes : 0u;
+}
+
+uint64_t q4_engine_df2_grammar_mask_uploads(const q4_engine_t *eng) {
+    return eng ? eng->df_gmask_uploads : 0ULL;
 }
 
 int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
@@ -15994,6 +18706,11 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
         q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
         int prc = eng_ring_submit(eng, &cmd, &cpl, 60000u);
         accum_dsp_prof(eng, &cpl.prof);
@@ -16021,26 +18738,46 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
 
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active) {
-        if (!eng->has_df_mapped || !eng->engram) return -1;
-        int32_t mask_id = eng->df_hdr.mask_token_id ? (int32_t)eng->df_hdr.mask_token_id
-                                                    : (int32_t)Q4_TOK_DFLASH_MASK;
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        const bool href_has_df = (hctx && hctx->df_hdr != NULL);
+        if ((!eng->has_df_mapped && !href_has_df) || (!eng->engram && !href_has_df)) return -1;
         float blk_embd[Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE];
-        int32_t pair[2] = { anchor_token, mask_id };
-        if (q4_engram_read_token_embd(eng->engram, pair, 2, blk_embd, NULL) != 0) return -1;
-        for (uint32_t b = 2; b < Q4_DF_BLOCK_SIZE; b++) {
-            memcpy(blk_embd + (size_t)b * Q4_HIDDEN_SIZE, blk_embd + Q4_HIDDEN_SIZE,
-                   Q4_HIDDEN_SIZE * sizeof(float));
+        bool have_host_embd = false;
+        if (eng->engram) {
+            int32_t mask_id = eng->df_hdr.mask_token_id ? (int32_t)eng->df_hdr.mask_token_id
+                                                        : (int32_t)Q4_TOK_DFLASH_MASK;
+            int32_t pair[2] = { anchor_token, mask_id };
+            if (q4_engram_read_token_embd(eng->engram, pair, 2, blk_embd, NULL) != 0) return -1;
+            for (uint32_t b = 2; b < Q4_DF_BLOCK_SIZE; b++) {
+                memcpy(blk_embd + (size_t)b * Q4_HIDDEN_SIZE, blk_embd + Q4_HIDDEN_SIZE,
+                       Q4_HIDDEN_SIZE * sizeof(float));
+            }
+            have_host_embd = true;
         }
         uint32_t dtoks[Q4_DF_MAX_DRAFT] = {0};
         float    dprobs[Q4_DF_MAX_DRAFT];
         for (uint32_t i = 0; i < Q4_DF_MAX_DRAFT; i++) dprobs[i] = 1.0f;
-        uint32_t sflags = 0u;
-        if (eng->cfg.dsp_ref_c_kernels) sflags |= Q4_STEP_FLAG_REF_C_KERNELS;
-        if (eng->cfg.lm_head_shortlist) sflags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
-        int rc = q4_spec_dflash2_block_ref(&eng->href_ctx, blk_embd, anchor_pos,
-                                           (uint32_t)anchor_token, n_draft, sflags,
-                                           NULL, dtoks, out_sel_probs ? dprobs : NULL,
-                                           out_sel_tokens ? NULL : out_logits);
+        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
+        cmd.draft_steps      = n_draft;
+        cmd.pos_start        = anchor_pos;
+        cmd.anchor_token_id  = (uint32_t)anchor_token;
+        if (have_host_embd) {
+            cmd.embd_in_vaddr = (uint64_t)(uintptr_t)blk_embd;
+            cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
+        }
+        cmd.logits_out_vaddr = out_sel_tokens ? 0ULL : (uint64_t)(uintptr_t)out_logits;
+        cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
+        cmd.top16_vals_vaddr = out_sel_probs ? (uint64_t)(uintptr_t)dprobs : 0ULL;
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
+        q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
+        int rc = q4_spec_dflash2_draft(hctx, &cmd, &cpl);
         if (rc != Q4_OK) return -1;
         if (out_sel_tokens) {
             for (uint32_t i = 0; i < n_draft; i++) out_sel_tokens[i] = (int32_t)dtoks[i];
@@ -16057,18 +18794,26 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
 
     float *tmp_row = out_logits ? NULL : (float *)malloc((size_t)vocab * sizeof(float));
     if (!out_logits && !tmp_row) return -1;
+    const bool frs_filter = (eng->frspec_active && !eng->frspec_dyn.overflow);
     int32_t prev = anchor_token;
     for (uint32_t i = 0; i < n_draft; i++) {
         uint32_t p = anchor_pos + i;
         uint64_t sim_st = mix64(eng->cur_state_hash ^ ((uint64_t)(uint32_t)prev + i));
         float *row = out_logits ? (out_logits + (size_t)i * vocab) : tmp_row;
         cpu_ref_fill_logits(eng->ascii_tok, sim_st, prev, p, vocab, row, true, 5u);
+        if (frs_filter) {
+            for (uint32_t vi = 0u; vi < vocab; vi++) {
+                if (!q4_frspec_dyn_contains(&eng->frspec_dyn, &eng->frspec_vocab, (int32_t)vi)) {
+                    row[vi] = -1e30f;
+                }
+            }
+        }
         prev = q4_argmax_f32(row, vocab);
         if (out_sel_tokens) out_sel_tokens[i] = prev;
         if (out_sel_probs)  out_sel_probs[i]  = q4_spec_logit_prob(row, vocab, prev, 1.0f);
     }
     free(tmp_row);
-    eng->dflash2_kv_pos = anchor_pos + n_draft;
+    /* #1413: DFlash2 drafting is read-only over committed context; dflash2_kv_pos advances only on ingest/commit */
     return 0;
 }
 
@@ -16080,6 +18825,168 @@ int q4_engine_dflash2_draft(q4_engine_t *eng,
                             int32_t *out_sel_tokens) {
     return q4_engine_dflash2_draft_ex(eng, anchor_token, anchor_pos, n_draft,
                                       out_logits, out_sel_tokens, NULL);
+}
+
+/* #1701 D4b (sglang#55468): Dual-anchor DFlash2 draft conditioned on [anchor0, anchor1_mtp, MASK...]
+ * Uses zero-DSP-edit Q4_STEP_FLAG_HAS_EMBD_IN 8-row embedding input:
+ *   blk_embd[0] = embd(anchor0_token), blk_embd[1] = embd(anchor1_mtp_token), blk_embd[2..7] = embd(MASK).
+ * Outputs ONLY tail slots [1 .. n_draft-1] (n_draft - 1 tokens/logit rows) so caller keeps slot 0 = anchor1_mtp! */
+int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
+                                        int32_t anchor0_token,
+                                        int32_t anchor1_mtp_token,
+                                        uint32_t anchor_pos,
+                                        uint32_t n_draft,
+                                        float *out_tail_logits,
+                                        int32_t *out_tail_tokens,
+                                        float *out_tail_probs) {
+    if (!eng || (!out_tail_logits && !out_tail_tokens) || n_draft < 2u) return -1;
+    if (n_draft > Q4_DF_MAX_DRAFT) n_draft = Q4_DF_MAX_DRAFT;
+    const uint32_t n_tail = n_draft - 1u;
+    const uint32_t vocab  = eng->hw.vocab_size;
+
+    if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
+        if (!eng->has_df_mapped || !eng->engram) return -1;
+        int32_t mask_id = eng->df_hdr.mask_token_id ? (int32_t)eng->df_hdr.mask_token_id
+                                                    : (int32_t)Q4_TOK_DFLASH_MASK;
+        int32_t trio[3] = { anchor0_token, anchor1_mtp_token, mask_id };
+        float *e_dst = (float *)(eng->io_scratch_host + eng->io_lo.embd_in_off);
+        if (q4_engram_read_token_embd(eng->engram, trio, 3u, e_dst, NULL) != 0) return -1;
+        for (uint32_t b = 3u; b < Q4_DF_BLOCK_SIZE; b++) {
+            memcpy(e_dst + (size_t)b * Q4_HIDDEN_SIZE, e_dst + 2u * (size_t)Q4_HIDDEN_SIZE,
+                   Q4_HIDDEN_SIZE * sizeof(float));
+        }
+        if (out_tail_probs) {
+            float *op_init = (float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
+            for (uint32_t i = 0u; i < n_draft; i++) op_init[i] = 1.0f;
+        }
+        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+
+        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
+        cmd.draft_steps      = n_draft;
+        cmd.pos_start        = anchor_pos;
+        cmd.anchor_token_id  = (uint32_t)anchor0_token;
+        cmd.embd_in_vaddr    = eng->io_scratch_dsp + eng->io_lo.embd_in_off;
+        cmd.logits_out_vaddr = out_tail_tokens ? 0ULL : (eng->io_scratch_dsp + eng->io_lo.logits_out_off);
+        cmd.out_tokens_vaddr = eng->io_scratch_dsp + eng->io_lo.out_tokens_off;
+        cmd.top16_vals_vaddr = eng->io_scratch_dsp + eng->io_lo.top16_vals_off;
+        cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_USE_HMX;
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+        if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
+        q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
+        int prc = eng_ring_submit(eng, &cmd, &cpl, 60000u);
+        accum_dsp_prof(eng, &cpl.prof);
+        if (prc != Q4_OK) {
+            log_dsp_cmd_fail(eng, "Q4_OP_DFLASH2_DRAFT(DMTP)", &cmd, prc, &cpl);
+            return -1;
+        }
+        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+        if (out_tail_tokens) {
+            const uint32_t *ot = (const uint32_t *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
+            for (uint32_t i = 0u; i < n_tail; i++) out_tail_tokens[i] = (int32_t)ot[1u + i];
+        } else {
+            const float *src_l = (const float *)(eng->io_scratch_host + eng->io_lo.logits_out_off);
+            memcpy(out_tail_logits, src_l + (size_t)vocab,
+                   (size_t)n_tail * vocab * sizeof(float));
+        }
+        if (out_tail_probs) {
+            const float *op = (const float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
+            for (uint32_t i = 0u; i < n_tail; i++) {
+                float p = op[1u + i];
+                out_tail_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+            }
+        }
+        return 0;
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        const bool href_has_df = (hctx && hctx->df_hdr != NULL);
+        if ((!eng->has_df_mapped && !href_has_df) || (!eng->engram && !href_has_df)) return -1;
+        float blk_embd[Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE];
+        bool have_host_embd = false;
+        if (eng->engram) {
+            int32_t mask_id = eng->df_hdr.mask_token_id ? (int32_t)eng->df_hdr.mask_token_id
+                                                        : (int32_t)Q4_TOK_DFLASH_MASK;
+            int32_t trio[3] = { anchor0_token, anchor1_mtp_token, mask_id };
+            if (q4_engram_read_token_embd(eng->engram, trio, 3u, blk_embd, NULL) != 0) return -1;
+            for (uint32_t b = 3u; b < Q4_DF_BLOCK_SIZE; b++) {
+                memcpy(blk_embd + (size_t)b * Q4_HIDDEN_SIZE,
+                       blk_embd + 2u * (size_t)Q4_HIDDEN_SIZE,
+                       Q4_HIDDEN_SIZE * sizeof(float));
+            }
+            have_host_embd = true;
+        }
+        float *full_logits = out_tail_logits
+            ? (float *)malloc((size_t)n_draft * vocab * sizeof(float)) : NULL;
+        if (out_tail_logits && !full_logits) return -1;
+        uint32_t dtoks[Q4_DF_MAX_DRAFT] = {0};
+        float    dprobs[Q4_DF_MAX_DRAFT];
+        for (uint32_t i = 0u; i < Q4_DF_MAX_DRAFT; i++) dprobs[i] = 1.0f;
+        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
+        cmd.draft_steps      = n_draft;
+        cmd.pos_start        = anchor_pos;
+        cmd.anchor_token_id  = (uint32_t)anchor0_token;
+        if (have_host_embd) {
+            cmd.embd_in_vaddr = (uint64_t)(uintptr_t)blk_embd;
+            cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
+        }
+        cmd.logits_out_vaddr = out_tail_tokens ? 0ULL : (uint64_t)(uintptr_t)full_logits;
+        cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
+        cmd.top16_vals_vaddr = out_tail_probs ? (uint64_t)(uintptr_t)dprobs : 0ULL;
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+        q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
+        int rc = q4_spec_dflash2_draft(hctx, &cmd, &cpl);
+        if (rc != Q4_OK) { free(full_logits); return -1; }
+        if (out_tail_tokens) {
+            for (uint32_t i = 0u; i < n_tail; i++) out_tail_tokens[i] = (int32_t)dtoks[1u + i];
+        } else if (out_tail_logits && full_logits) {
+            memcpy(out_tail_logits, full_logits + (size_t)vocab,
+                   (size_t)n_tail * vocab * sizeof(float));
+        }
+        if (out_tail_probs) {
+            for (uint32_t i = 0u; i < n_tail; i++) {
+                float p = dprobs[1u + i];
+                out_tail_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+            }
+        }
+        free(full_logits);
+        return 0;
+    }
+#endif
+
+    /* CPU-ref mock dual-anchor chain starting at slot 1 from anchor1_mtp_token */
+    float *tmp_row = out_tail_logits ? NULL : (float *)malloc((size_t)vocab * sizeof(float));
+    if (!out_tail_logits && !tmp_row) return -1;
+    const bool frs_filter = (eng->frspec_active && !eng->frspec_dyn.overflow);
+    int32_t prev = anchor1_mtp_token;
+    for (uint32_t i = 0u; i < n_tail; i++) {
+        uint32_t p = anchor_pos + 1u + i;
+        uint64_t sim_st = mix64(eng->cur_state_hash ^ ((uint64_t)(uint32_t)prev + 1u + i));
+        float *row = out_tail_logits ? (out_tail_logits + (size_t)i * vocab) : tmp_row;
+        cpu_ref_fill_logits(eng->ascii_tok, sim_st, prev, p, vocab, row, true, 5u);
+        if (frs_filter) {
+            for (uint32_t vi = 0u; vi < vocab; vi++) {
+                if (!q4_frspec_dyn_contains(&eng->frspec_dyn, &eng->frspec_vocab, (int32_t)vi)) {
+                    row[vi] = -1e30f;
+                }
+            }
+        }
+        prev = q4_argmax_f32(row, vocab);
+        if (out_tail_tokens) out_tail_tokens[i] = prev;
+        if (out_tail_probs)  out_tail_probs[i]  = q4_spec_logit_prob(row, vocab, prev, 1.0f);
+    }
+    free(tmp_row);
+    return 0;
 }
 
 /* ============================================================================
@@ -16136,6 +19043,340 @@ bool q4_cpl_extract_draft_inline(const q4_cpl_t *cpl,
     return true;
 }
 
+/* ============================================================================
+ * #1744 EG-B5: Q4DY DFly2 Zero-KV QSA Drafter Host Load / Unload / Draft
+ * ============================================================================ */
+
+int q4_engine_dfly2_unload(q4_engine_t *eng) {
+    if (!eng) return Q4_ERR_INVALID_ARG;
+    int rc = Q4_OK;
+    if (eng->dsp_ring_active && eng->ring && ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) != 0u)) {
+        q4_cmd_t cmd; q4_cpl_t cpl;
+        memset(&cmd, 0, sizeof(cmd));
+        memset(&cpl, 0, sizeof(cpl));
+        cmd.opcode    = Q4_OP_DFLY2_LOAD;
+        cmd.aux_vaddr = 0ULL;
+        cmd.arg[0]    = 0ULL;
+        cmd.arg[1]    = 0ULL;
+        rc = eng_ring_submit(eng, &cmd, &cpl, 5000u);
+        if (rc == Q4_OK && cpl.status != Q4_OK) rc = cpl.status;
+    }
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        if (hctx) {
+            rc = q4_dfly2_load(hctx, NULL, 0u, 0ULL);
+        }
+    }
+#endif
+    eng->has_dfly2_mapped    = false;
+    eng->hw.has_dfly2        = false;
+    eng->hw.dfly2_variant_id = 0u;
+    eng->hw.dfly2_n_layers   = 0u;
+    eng->hw.dfly2_bytes      = 0ULL;
+    return rc;
+}
+
+int q4_engine_dfly2_load_buffer(q4_engine_t *eng,
+                                const void *q4dy_buf,
+                                size_t q4dy_bytes,
+                                uint64_t load_flags) {
+    if (!eng) return Q4_ERR_INVALID_ARG;
+    if (!q4dy_buf) return q4_engine_dfly2_unload(eng);
+    if (q4dy_bytes < Q4DY_HEADER_BYTES) return Q4_ERR_INVALID_ARG;
+    if ((eng->dsp_caps & Q4_DSP_CAP_DFLY2) == 0u) return Q4_ERR_BAD_OPCODE;
+
+    q4_dfly2_host_hdr_t hdr;
+    memcpy(&hdr, q4dy_buf, sizeof(hdr));
+    int vrc = q4_dfly2_validate_header(&hdr, (uint64_t)q4dy_bytes);
+    if (vrc != Q4_OK) return vrc;
+
+    if ((load_flags & Q4_DFLY2_LOAD_VERIFY_CRC) != 0ULL &&
+        (hdr.flags & Q4DY_FLAG_HAS_CRC32) != 0u) {
+        const uint8_t *raw = (const uint8_t *)q4dy_buf;
+        uint32_t pcrc = dfly2_crc32_update(0u, raw + Q4DY_HEADER_BYTES,
+                                           (size_t)(hdr.total_file_bytes - Q4DY_HEADER_BYTES));
+        if (pcrc != hdr.payload_crc32) return Q4_ERR_INVALID_ARG;
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        if (!hctx) return Q4_ERR_NOT_INIT;
+        int rc = q4_dfly2_load(hctx, q4dy_buf, q4dy_bytes, load_flags);
+        if (rc != Q4_OK) {
+            eng->has_dfly2_mapped = false;
+            eng->hw.has_dfly2     = false;
+            return rc;
+        }
+        eng->dfly2_hdr            = hdr;
+        eng->dfly2_file_bytes     = hdr.total_file_bytes;
+        eng->has_dfly2_mapped     = true;
+        eng->hw.has_dfly2         = true;
+        eng->hw.dfly2_variant_id  = hdr.variant_id;
+        eng->hw.dfly2_n_layers    = hdr.n_layers;
+        eng->hw.dfly2_bytes       = hdr.total_file_bytes;
+        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
+        return Q4_OK;
+    }
+#endif
+
+    if (eng->dsp_ring_active && eng->ring) {
+        /* Live DSP requires a 32-bit mapped RPCMEM slab (loaded at open via dfly2_path). */
+        if (!eng->dfly2_host || !eng->dfly2_va_mapped ||
+            eng->dfly2_dsp_va == 0ULL || q4dy_bytes > eng->dfly2_alloc_bytes) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        memcpy(eng->dfly2_host, q4dy_buf, q4dy_bytes);
+        if (eng->dfly2_alloc_bytes > q4dy_bytes) {
+            memset(eng->dfly2_host + q4dy_bytes, 0, eng->dfly2_alloc_bytes - q4dy_bytes);
+        }
+        if (!eng->cfg.no_dmabuf_sync && eng->dfly2_fd >= 0) {
+            dmabuf_sync_dir(eng->dfly2_fd, true);
+        }
+        q4_cmd_t cmd; q4_cpl_t cpl;
+        memset(&cmd, 0, sizeof(cmd));
+        memset(&cpl, 0, sizeof(cpl));
+        cmd.opcode    = Q4_OP_DFLY2_LOAD;
+        cmd.aux_vaddr = eng->dfly2_dsp_va;
+        cmd.arg[0]    = (uint64_t)q4dy_bytes;
+        cmd.arg[1]    = load_flags;
+        int prc = eng_ring_submit(eng, &cmd, &cpl, 15000u);
+        if (prc != Q4_OK || cpl.status != Q4_OK) {
+            eng->has_dfly2_mapped = false;
+            eng->hw.has_dfly2     = false;
+            return (prc != Q4_OK) ? prc : cpl.status;
+        }
+        eng->dfly2_hdr            = hdr;
+        eng->dfly2_file_bytes     = hdr.total_file_bytes;
+        eng->has_dfly2_mapped     = true;
+        eng->hw.has_dfly2         = true;
+        eng->hw.dfly2_variant_id  = (uint32_t)cpl.out_val[0];
+        eng->hw.dfly2_n_layers    = (uint32_t)(cpl.out_val[1] & 0xFFFFFFFFULL);
+        eng->hw.dfly2_bytes       = hdr.total_file_bytes;
+        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
+        return Q4_OK;
+    }
+
+    /* Pure CPU-ref validated mock load */
+    eng->dfly2_hdr            = hdr;
+    eng->dfly2_file_bytes     = hdr.total_file_bytes;
+    eng->has_dfly2_mapped     = true;
+    eng->hw.has_dfly2         = true;
+    eng->hw.dfly2_variant_id  = hdr.variant_id;
+    eng->hw.dfly2_n_layers    = hdr.n_layers;
+    eng->hw.dfly2_bytes       = hdr.total_file_bytes;
+    eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
+    return Q4_OK;
+}
+
+static void dfly2_unpack_conf_probs(const q4_cpl_t *cpl, uint32_t n_draft, float *out_conf_probs) {
+    if (!cpl || !out_conf_probs) return;
+    for (uint32_t i = 0u; i < n_draft && i < Q4_DFLY2_MAX_DRAFT; i++) {
+        uint16_t h16 = (i < 4u)
+                     ? (uint16_t)((cpl->out_val[1] >> (i * 16u)) & 0xFFFFu)
+                     : (uint16_t)((cpl->out_val[2] >> ((i - 4u) * 16u)) & 0xFFFFu);
+        float p = spec_f16_bits_to_f32(h16);
+        out_conf_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 0.0f;
+    }
+}
+
+int q4_engine_dfly2_draft(q4_engine_t *eng,
+                          int32_t anchor_token,
+                          uint32_t anchor_pos,
+                          uint32_t n_draft,
+                          uint32_t shortlist_m,
+                          int32_t *out_sel_tokens,
+                          float *out_sel_probs,
+                          float *out_conf_probs,
+                          bool *out_used_w2) {
+    if (out_used_w2) *out_used_w2 = false;
+    if (!eng || !out_sel_tokens || n_draft == 0u) return -1;
+    if (!eng->has_dfly2_mapped || !eng->hw.has_dfly2 ||
+        (eng->dsp_caps & Q4_DSP_CAP_DFLY2) == 0u) {
+        return -1;
+    }
+    if (n_draft > Q4_DFLY2_MAX_DRAFT) n_draft = Q4_DFLY2_MAX_DRAFT;
+    uint32_t eff_m = shortlist_m ? shortlist_m : q4_engine_dfly2_shortlist_m(eng);
+    if (eff_m < Q4_DFLY2_MIN_SHORTLIST_M) eff_m = Q4_DFLY2_MIN_SHORTLIST_M;
+    if (eff_m > Q4_DFLY2_MAX_SHORTLIST_M) eff_m = Q4_DFLY2_MAX_SHORTLIST_M;
+    const uint32_t vocab = eng->hw.vocab_size;
+
+    if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
+        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_DFLY2_DRAFT;
+        cmd.anchor_token_id  = (uint32_t)anchor_token;
+        cmd.pos_start        = anchor_pos;
+        cmd.draft_steps      = n_draft;
+        cmd.arg[0]           = (uint64_t)eff_m;
+        cmd.arg[1]           = 0ULL; /* zero-copy internal DSP committed_r_trunk / committed_post_h */
+        cmd.arg[2]           = 0ULL;
+        cmd.arg[3]           = 0ULL;
+        cmd.flags            = Q4_STEP_FLAG_USE_HMX;
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+
+        bool need_io_pre_sync = false;
+        if (eng->engram && eng->dfly2_hdr.hidden_size == Q4_HIDDEN_SIZE) {
+            float *e_dst = (float *)(eng->io_scratch_host + eng->io_lo.embd_in_off);
+            if (q4_engram_read_token_embd(eng->engram, &anchor_token, 1u, e_dst, NULL) == 0) {
+                cmd.embd_in_vaddr = eng->io_scratch_dsp + eng->io_lo.embd_in_off;
+                cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
+                need_io_pre_sync  = true;
+            }
+            if (eng->dfly2_hdr.variant_id == Q4_DFLY2_VARIANT_AKTOR_5L &&
+                eng->dfly2_hdr.mask_token_id < vocab) {
+                int32_t mid = (int32_t)eng->dfly2_hdr.mask_token_id;
+                float *m_dst = e_dst + Q4_HIDDEN_SIZE;
+                if (q4_engram_read_token_embd(eng->engram, &mid, 1u, m_dst, NULL) == 0) {
+                    cmd.arg[2]       = eng->io_scratch_dsp + eng->io_lo.embd_in_off +
+                                       (uint64_t)Q4_HIDDEN_SIZE * sizeof(float);
+                    need_io_pre_sync = true;
+                }
+            }
+        }
+        cmd.out_tokens_vaddr = eng->io_scratch_dsp + eng->io_lo.out_tokens_off;
+        cmd.top16_vals_vaddr = out_sel_probs ? (eng->io_scratch_dsp + eng->io_lo.top16_vals_off) : 0ULL;
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
+        if (need_io_pre_sync && !eng->cfg.no_dmabuf_sync) {
+            dmabuf_sync_dir(eng->io_scratch_fd, true);
+        }
+
+        q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
+        int prc = eng_ring_submit(eng, &cmd, &cpl, 60000u);
+        accum_dsp_prof(eng, &cpl.prof);
+        if (prc != Q4_OK || cpl.status != Q4_OK) {
+            log_dsp_cmd_fail(eng, "Q4_OP_DFLY2_DRAFT", &cmd, prc, &cpl);
+            return -1;
+        }
+        if (out_used_w2) *out_used_w2 = (((cpl.out_val[0] >> 40) & 1ULL) != 0ULL);
+        dfly2_unpack_conf_probs(&cpl, n_draft, out_conf_probs);
+
+        uint32_t nd_in = 0u;
+        if (q4_cpl_extract_draft_inline(&cpl, n_draft, vocab, out_sel_tokens, out_sel_probs, &nd_in) &&
+            nd_in == n_draft) {
+            return 0;
+        }
+        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+        const uint32_t *ot = (const uint32_t *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
+        for (uint32_t i = 0u; i < n_draft; i++) out_sel_tokens[i] = (int32_t)ot[i];
+        if (out_sel_probs) {
+            const float *op = (const float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
+            for (uint32_t i = 0u; i < n_draft; i++) {
+                float p = op[i];
+                out_sel_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+            }
+        }
+        return 0;
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        if (!hctx || !hctx->dfly2.loaded) return -1;
+        float anchor_embd[Q4_HIDDEN_SIZE];
+        float mask_embd[Q4_HIDDEN_SIZE];
+        bool have_anchor_embd = false;
+        bool have_mask_embd   = false;
+        if (eng->engram && hctx->dfly2.hdr.hidden_size == Q4_HIDDEN_SIZE) {
+            if (q4_engram_read_token_embd(eng->engram, &anchor_token, 1u, anchor_embd, NULL) == 0) {
+                have_anchor_embd = true;
+            }
+            if (hctx->dfly2.hdr.variant_id == Q4_DFLY2_VARIANT_AKTOR_5L &&
+                hctx->dfly2.hdr.mask_token_id < vocab) {
+                int32_t mid = (int32_t)hctx->dfly2.hdr.mask_token_id;
+                if (q4_engram_read_token_embd(eng->engram, &mid, 1u, mask_embd, NULL) == 0) {
+                    have_mask_embd = true;
+                }
+            }
+        }
+        uint32_t dtoks[Q4_DFLY2_MAX_DRAFT];
+        float    dprobs[Q4_DFLY2_MAX_DRAFT];
+        memset(dtoks, 0, sizeof(dtoks));
+        for (uint32_t i = 0u; i < Q4_DFLY2_MAX_DRAFT; i++) dprobs[i] = 1.0f;
+
+        q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_DFLY2_DRAFT;
+        cmd.anchor_token_id  = (uint32_t)anchor_token;
+        cmd.pos_start        = anchor_pos;
+        cmd.draft_steps      = n_draft;
+        cmd.arg[0]           = (uint64_t)eff_m;
+        cmd.arg[1]           = 0ULL;
+        cmd.arg[2]           = have_mask_embd ? (uint64_t)(uintptr_t)mask_embd : 0ULL;
+        cmd.arg[3]           = 0ULL;
+        cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
+        cmd.top16_vals_vaddr = out_sel_probs ? (uint64_t)(uintptr_t)dprobs : 0ULL;
+        if (have_anchor_embd) {
+            cmd.embd_in_vaddr = (uint64_t)(uintptr_t)anchor_embd;
+            cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
+        }
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
+        q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
+        int rc = q4_dfly2_draft_cmd(hctx, &cmd, &cpl);
+        if (rc != Q4_OK) return -1;
+        if (out_used_w2) *out_used_w2 = (((cpl.out_val[0] >> 40) & 1ULL) != 0ULL);
+        dfly2_unpack_conf_probs(&cpl, n_draft, out_conf_probs);
+        uint32_t nd_in = 0u;
+        if (q4_cpl_extract_draft_inline(&cpl, n_draft, vocab, out_sel_tokens, out_sel_probs, &nd_in) &&
+            nd_in == n_draft) {
+            return 0;
+        }
+        for (uint32_t i = 0u; i < n_draft; i++) out_sel_tokens[i] = (int32_t)dtoks[i];
+        if (out_sel_probs) {
+            for (uint32_t i = 0u; i < n_draft; i++) {
+                float p = dprobs[i];
+                out_sel_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+            }
+        }
+        return 0;
+    }
+#endif
+
+    /* Pure CPU-ref deterministic DFly2 proposal path (honors grammar_mask when active) */
+    float *tmp_row = (float *)malloc((size_t)vocab * sizeof(float));
+    if (!tmp_row) return -1;
+    const uint64_t *gm = (eng->df_gmask_active && eng->df_gmask_host &&
+                          ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u))
+                       ? eng->df_gmask_host : NULL;
+    int32_t prev = anchor_token;
+    for (uint32_t i = 0u; i < n_draft; i++) {
+        uint32_t p = anchor_pos + i;
+        uint64_t sim_st = mix64(eng->cur_state_hash ^ ((uint64_t)(uint32_t)prev + i));
+        cpu_ref_fill_logits(eng->ascii_tok, sim_st, prev, p, vocab, tmp_row, true, 5u);
+        if (gm && (!eng->df_gmask_pos0_only || i == 0u)) {
+            bool any_allowed = false;
+            for (uint32_t vi = 0u; vi < vocab; vi++) {
+                if (((gm[vi >> 6] >> (vi & 63u)) & 1ULL) != 0ULL) {
+                    any_allowed = true;
+                    break;
+                }
+            }
+            if (any_allowed) {
+                for (uint32_t vi = 0u; vi < vocab; vi++) {
+                    if (((gm[vi >> 6] >> (vi & 63u)) & 1ULL) == 0ULL) {
+                        tmp_row[vi] = -1e30f;
+                    }
+                }
+            }
+        }
+        prev = q4_argmax_f32(tmp_row, vocab);
+        out_sel_tokens[i] = prev;
+        if (out_sel_probs)  out_sel_probs[i]  = q4_spec_logit_prob(tmp_row, vocab, prev, 1.0f);
+        if (out_conf_probs) out_conf_probs[i] = 0.85f;
+    }
+    free(tmp_row);
+    return 0;
+}
+
 bool q4_io_ctrl_extract_draft_top2(const q4_io_ctrl_slab_t *slab,
                                    uint32_t max_ndraft,
                                    uint32_t vocab,
@@ -16164,6 +19405,58 @@ bool q4_io_ctrl_extract_draft_top2(const q4_io_ctrl_slab_t *slab,
     }
     if (out_n_drafted) *out_n_drafted = n;
     return true;
+}
+
+/* EG-B3 (#1655): Extract DSP-built ancestor-closed K<=8 Astra-Tree directly from inline q4_cpl_t
+ * (0 DMA-BUF post-sync on live SM8850!). Verifies parent/depth/token invariants via q4_tree_from_topology. */
+bool q4_cpl_extract_astra_tree(const q4_cpl_t *cpl,
+                               uint32_t anchor_tok,
+                               uint32_t max_nodes,
+                               uint32_t vocab,
+                               q4_spec_tree_t *out_tree) {
+    if (!cpl || !out_tree || vocab == 0u || anchor_tok >= vocab) return false;
+    if ((cpl->flags & Q4_CPL_FLAG_ASTRA_TREE) == 0u) return false;
+    uint32_t k_tree = (uint32_t)cpl->out_val[2];
+    if (k_tree == 0u || k_tree > Q4_TREE_MAX_NODES) return false;
+    if (cpl->n_out + 1u < k_tree) return false;
+    if (max_nodes > 0u && k_tree > max_nodes) k_tree = max_nodes;
+
+    uint8_t parent_u8[Q4_TREE_MAX_NODES];
+    uint8_t depth_u8[Q4_TREE_MAX_NODES];
+    q4_unpack_u8x8(cpl->out_val[0], parent_u8);
+    q4_unpack_u8x8(cpl->out_val[1], depth_u8);
+
+    int32_t toks[Q4_TREE_MAX_NODES];
+    memset(toks, 0, sizeof(toks));
+    toks[0] = (int32_t)anchor_tok;
+    for (uint32_t i = 1u; i < k_tree; i++) {
+        uint32_t t = cpl->greedy_toks[i - 1u];
+        if (t >= vocab) return false;
+        toks[i] = (int32_t)t;
+    }
+    return (q4_tree_from_topology(anchor_tok, toks, parent_u8, depth_u8, k_tree, vocab, out_tree) == 0);
+}
+
+bool q4_io_ctrl_extract_astra_tree(const q4_io_ctrl_slab_t *slab,
+                                   uint32_t anchor_tok,
+                                   uint32_t max_nodes,
+                                   uint32_t vocab,
+                                   q4_spec_tree_t *out_tree) {
+    if (!slab || !out_tree || vocab == 0u || anchor_tok >= vocab) return false;
+    uint32_t k_tree = slab->hdr.draft_n_out;
+    if (k_tree == 0u || k_tree > Q4_TREE_MAX_NODES) return false;
+    if (max_nodes > 0u && k_tree > max_nodes) k_tree = max_nodes;
+
+    int32_t toks[Q4_TREE_MAX_NODES];
+    memset(toks, 0, sizeof(toks));
+    toks[0] = (int32_t)anchor_tok;
+    for (uint32_t i = 1u; i < k_tree; i++) {
+        uint32_t t = slab->draft_toks_top1[i];
+        if (t >= vocab) return false;
+        toks[i] = (int32_t)t;
+    }
+    return (q4_tree_from_topology(anchor_tok, toks, slab->hdr.tree_parent, slab->hdr.tree_depth,
+                                  k_tree, vocab, out_tree) == 0);
 }
 
 int q4_spec_build_cmd_commit_and_draft_tree(uint64_t io_ctrl_dsp_va,
@@ -16316,7 +19609,7 @@ int q4_spec_stage_verify_tree_io_ctrl(q4_io_ctrl_slab_t *slab,
                                       bool taps_dsp_local,
                                       uint32_t extra_step_flags,
                                       q4_cmd_t *out_cmd) {
-    if (!tree || !q4_tree_validate(tree)) return -1;
+    if (!tree || !q4_tree_validate_general(tree)) return -1;
     int rc = q4_spec_stage_verify_io_ctrl(slab, slab_dsp_va, tree->tokens, tree->k_nodes,
                                           embd_bf16, ple_f32, ple_zero_fill, pos_3d,
                                           start_pos, capture_taps, taps_dsp_local,
@@ -16343,7 +19636,8 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
                                            q4_cpl_t *out_cpl) {
     if (out_n_drafted)  *out_n_drafted  = 0u;
     if (out_used_fused) *out_used_fused = false;
-    if (tr && tr->out_has_top2) *tr->out_has_top2 = false;
+    if (tr && tr->out_has_top2)       *tr->out_has_top2       = false;
+    if (tr && tr->out_has_astra_tree) *tr->out_has_astra_tree = false;
     if (out_cpl) memset(out_cpl, 0, sizeof(*out_cpl));
     if (!tr || n_keep == 0u || n_keep > 8u || next_draft_steps > Q4_DF_MAX_DRAFT) return -1;
 
@@ -16361,10 +19655,13 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
                                 out_sel_tokens, out_sel_probs, out_n_drafted);
     }
 
+    const bool req_astra = (tr->want_astra_tree && next_draft_steps > 0u &&
+                            ((tr->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) != 0u));
+    const bool req_top2  = (!req_astra && tr->want_top2 && next_draft_steps > 0u);
     q4_io_ctrl_slab_t *ioc = tr->io_ctrl_host;
     ioc->hdr.magic           = Q4_IO_CTRL_MAGIC;
     ioc->hdr.version         = Q4_IO_CTRL_VER;
-    if (tr->want_top2 && next_draft_steps > 0u) {
+    if (req_top2) {
         ioc->hdr.flags |= Q4_IO_CTRL_FLAG_WANT_TOP2;
     } else {
         ioc->hdr.flags &= ~Q4_IO_CTRL_FLAG_WANT_TOP2;
@@ -16397,9 +19694,20 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
                                                 tr->taps_dsp_local, tr->mask_embd_valid,
                                                 tr->tree_verify,
                                                 tr->tree_verify ? tr->win_path : NULL,
-                                                tr->want_top2,
+                                                req_top2,
                                                 tr->base_step_flags, &cmd) != 0) {
         return -1;
+    }
+    if (req_astra) {
+        cmd.arg[7] |= Q4_DF2_ARG7_ASTRA_TREE_K8;
+    }
+    if (next_draft_steps > 0u &&
+        tr->grammar_mask_vaddr != 0ULL &&
+        ((tr->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+        cmd.grammar_mask_vaddr = tr->grammar_mask_vaddr;
+        if (tr->grammar_mask_pos0_only) {
+            cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
     }
 
     q4_cpl_t cpl;
@@ -16426,8 +19734,28 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
         return 0;
     }
 
+    /* EG-B3 Astra-Tree inline readback: 0 DMA-BUF post-sync (cpl.out_val[0..2] + cpl.greedy_toks)! */
+    if (req_astra && tr->out_astra_tree && ((cpl.flags & Q4_CPL_FLAG_ASTRA_TREE) != 0u)) {
+        q4_spec_tree_t atree;
+        if (q4_cpl_extract_astra_tree(&cpl, (uint32_t)next_anchor_tok,
+                                      Q4_TREE_MAX_NODES, tr->vocab_size, &atree)) {
+            *tr->out_astra_tree = atree;
+            if (tr->out_has_astra_tree) *tr->out_has_astra_tree = true;
+            uint32_t nd_a = (atree.k_nodes > 1u) ? (atree.k_nodes - 1u) : 0u;
+            for (uint32_t i = 0u; i < nd_a; i++) {
+                if (out_sel_tokens) out_sel_tokens[i] = atree.tokens[1u + i];
+                if (out_sel_probs) {
+                    float p = spec_f16_bits_to_f32(cpl.greedy_top1_f16[i]);
+                    out_sel_probs[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+                }
+            }
+            if (out_n_drafted) *out_n_drafted = nd_a;
+            return 0;
+        }
+    }
+
     /* Wave-14C-2 top-2 draft readback: ONLY syncs 128 KiB io_ctrl_fd when DSP sets Q4_CPL_FLAG_DRAFT_TOP2! */
-    if (tr->want_top2 && ((cpl.flags & Q4_CPL_FLAG_DRAFT_TOP2) != 0u)) {
+    if (req_top2 && ((cpl.flags & Q4_CPL_FLAG_DRAFT_TOP2) != 0u)) {
         if (!tr->no_dmabuf_sync && tr->sync_fd && tr->io_ctrl_fd >= 0) {
             tr->sync_fd(tr->ctx, tr->io_ctrl_fd, false);
         }
@@ -16480,8 +19808,27 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
 
 static int eng_spec_load_anchor_bf16(void *ctx, int32_t anchor_tok, uint16_t *dst_2048) {
     q4_engine_t *eng = (q4_engine_t *)ctx;
-    if (!eng || !eng->engram || !dst_2048) return -1;
-    return q4_engram_read_token_embd_bf16(eng->engram, &anchor_tok, 1u, dst_2048);
+    if (!eng || !dst_2048) return -1;
+    if (eng->engram) {
+        return q4_engram_read_token_embd_bf16(eng->engram, &anchor_tok, 1u, dst_2048);
+    }
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        float tmp_f32[Q4_HIDDEN_SIZE];
+        if (hctx->host_row_fn &&
+            hctx->host_row_fn(hctx->host_row_user, Q4_TID_TOKEN_EMBD,
+                              (uint32_t)anchor_tok, tmp_f32, Q4_HIDDEN_SIZE) == Q4_OK) {
+            for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
+                dst_2048[d] = q4ix_fp32_to_bf16_rne(tmp_f32[d]);
+            }
+            return 0;
+        }
+        memset(dst_2048, 0, Q4_HIDDEN_SIZE * sizeof(uint16_t));
+        return 0;
+    }
+#endif
+    return -1;
 }
 
 static void eng_spec_sync_fd(void *ctx, int32_t fd, bool is_write) {
@@ -16502,20 +19849,24 @@ static int eng_spec_submit_dsp(void *ctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl
 static int eng_spec_submit_href(void *ctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
     q4_engine_t *eng = (q4_engine_t *)ctx;
     if (!eng || !eng->href_active || !q4_engine_spec_commit_and_draft) return Q4_ERR_BAD_OPCODE;
-    int rc = q4_engine_spec_commit_and_draft(&eng->href_ctx, cmd, out_cpl);
+    q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+    int rc = q4_engine_spec_commit_and_draft(hctx, cmd, out_cpl);
     if (out_cpl) out_cpl->status = rc;
     return rc;
 }
 #endif
 
 typedef struct eng_spec_fb_ctx {
-    q4_engine_t   *eng;
-    bool           tree_verify;
-    uint8_t        win_path[8];
-    bool           want_top2;
-    int32_t       *out_tok2;
-    float         *out_p2;
-    bool          *out_has_top2;
+    q4_engine_t    *eng;
+    bool            tree_verify;
+    uint8_t         win_path[8];
+    bool            want_astra_tree;
+    bool            want_top2;
+    int32_t        *out_tok2;
+    float          *out_p2;
+    q4_spec_tree_t *out_astra_tree;
+    bool           *out_has_top2;
+    bool           *out_has_astra;
 } eng_spec_fb_ctx_t;
 
 static int eng_spec_load_anchor_bf16_fb(void *ctx, int32_t anchor_tok, uint16_t *dst_2048) {
@@ -16547,7 +19898,8 @@ static int eng_spec_fallback_3op_tree(void *ctx,
     eng_spec_fb_ctx_t *fc = (eng_spec_fb_ctx_t *)ctx;
     q4_engine_t *eng = fc ? fc->eng : NULL;
     if (out_n_drafted) *out_n_drafted = 0u;
-    if (fc && fc->out_has_top2) *fc->out_has_top2 = false;
+    if (fc && fc->out_has_top2)  *fc->out_has_top2  = false;
+    if (fc && fc->out_has_astra) *fc->out_has_astra = false;
     if (!eng) return -1;
     if (fc->tree_verify) {
         if (q4_engine_state_commit_tree(eng, fc->win_path, n_keep, verify_k) != 0) return -1;
@@ -16556,6 +19908,25 @@ static int eng_spec_fallback_3op_tree(void *ctx,
     }
     (void)q4_engine_dflash2_ingest(eng, n_keep, pos_start);
     if (next_draft_steps > 0u) {
+        if (fc->want_astra_tree && fc->out_astra_tree) {
+            bool got_a = false;
+            if (q4_engine_dflash2_draft_astra(eng, next_anchor_tok, pos_start + n_keep,
+                                              next_draft_steps, fc->out_astra_tree, &got_a) != 0) {
+                return -1;
+            }
+            if (fc->out_has_astra) *fc->out_has_astra = got_a;
+            if (got_a && fc->out_astra_tree->k_nodes >= 2u) {
+                uint32_t nd = fc->out_astra_tree->k_nodes - 1u;
+                for (uint32_t i = 0u; i < nd; i++) {
+                    if (out_sel_tokens) out_sel_tokens[i] = fc->out_astra_tree->tokens[1u + i];
+                    if (out_sel_probs)  out_sel_probs[i]  = 1.0f;
+                }
+                if (out_n_drafted) *out_n_drafted = nd;
+                return 0;
+            }
+            if (out_n_drafted) *out_n_drafted = 0u;
+            return 0;
+        }
         if (fc->want_top2) {
             bool got_t2 = false;
             if (q4_engine_dflash2_draft_top2(eng, next_anchor_tok, pos_start + n_keep,
@@ -16621,7 +19992,12 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
         cmd.arg[1]           = eng->io_ctrl_mask_valid
                              ? (eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
                              : 0ULL;
-        cmd.arg[7]           = 1ULL; /* BF16 anchor & mask */
+        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16; /* BF16 anchor & mask */
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
         cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_TOP16_LOGITS;
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
@@ -16713,30 +20089,213 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
         }
     }
     free(tmp_row);
-    eng->dflash2_kv_pos = anchor_pos + n_draft;
+    /* #1413: DFlash2 top-2 drafting is read-only over committed context; dflash2_kv_pos advances only on ingest/commit */
     if (out_has_top2) *out_has_top2 = true;
     return 0;
 }
 
-int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
-                                            uint32_t n_keep,
-                                            uint32_t verify_k,
-                                            uint32_t pos_start,
-                                            int32_t next_anchor_tok,
-                                            uint32_t next_draft_steps,
-                                            bool taps_dsp_local,
-                                            bool tree_verify,
-                                            const uint8_t win_path[8],
-                                            bool want_top2,
-                                            int32_t *out_tok1,
-                                            int32_t *out_tok2,
-                                            float *out_p1,
-                                            float *out_p2,
-                                            uint32_t *out_n_drafted,
-                                            bool *out_has_top2,
-                                            bool *out_used_fused) {
+/* EG-B3 (#1655): Request general ancestor-closed K<=8 Astra-Tree directly from DSP / host-ref / mock! */
+int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
+                                  int32_t anchor_token,
+                                  uint32_t anchor_pos,
+                                  uint32_t n_draft,
+                                  q4_spec_tree_t *out_tree,
+                                  bool *out_has_astra) {
+    if (out_has_astra) *out_has_astra = false;
+    if (!eng || !out_tree || n_draft == 0u) return -1;
+    if (n_draft > Q4_DF_MAX_DRAFT) n_draft = Q4_DF_MAX_DRAFT;
+    const uint32_t vocab = eng->hw.vocab_size;
+    if (anchor_token < 0 || (uint32_t)anchor_token >= vocab) return -1;
+
+    /* 1. Live Hexagon DSP path: 128 KiB Q4_RGN_IO_CTRL + inline q4_cpl_t extraction (0 post-sync!) */
+    if (eng->dsp_ring_active && eng->ring && eng->has_df_mapped && eng->engram &&
+        eng->io_ctrl_host && eng->io_ctrl_dsp != 0ULL &&
+        ((eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) != 0u)) {
+        q4_io_ctrl_slab_t *ioc = eng->io_ctrl_host;
+        ioc->hdr.magic           = Q4_IO_CTRL_MAGIC;
+        ioc->hdr.version         = Q4_IO_CTRL_VER;
+        ioc->hdr.flags          &= ~Q4_IO_CTRL_FLAG_WANT_TOP2;
+        ioc->hdr.draft_steps     = n_draft;
+        ioc->hdr.anchor_token_id = (uint32_t)anchor_token;
+        if (q4_engram_read_token_embd_bf16(eng->engram, &anchor_token, 1u,
+                                           ioc->anchor_embd_bf16) != 0) {
+            return -1;
+        }
+        if (!eng->cfg.no_dmabuf_sync && eng->io_ctrl_fd >= 0) {
+            dmabuf_sync_dir(eng->io_ctrl_fd, true);
+        }
+
+        q4_cmd_t cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
+        cmd.draft_steps      = n_draft;
+        cmd.pos_start        = anchor_pos;
+        cmd.anchor_token_id  = (uint32_t)anchor_token;
+        cmd.embd_in_vaddr    = eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, anchor_embd_bf16);
+        cmd.aux_vaddr        = eng->io_ctrl_dsp;
+        cmd.out_tokens_vaddr = eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, out_tokens);
+        cmd.arg[1]           = eng->io_ctrl_mask_valid
+                             ? (eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
+                             : 0ULL;
+        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16 | Q4_DF2_ARG7_ASTRA_TREE_K8;
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
+        cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_USE_HMX;
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
+        if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+
+        q4_cpl_t cpl;
+        memset(&cpl, 0, sizeof(cpl));
+        int prc = eng_ring_submit(eng, &cmd, &cpl, 60000u);
+        accum_dsp_prof(eng, &cpl.prof);
+        if (prc != Q4_OK) {
+            log_dsp_cmd_fail(eng, "Q4_OP_DFLASH2_DRAFT[ASTRA]", &cmd, prc, &cpl);
+            return -1;
+        }
+        if (q4_cpl_extract_astra_tree(&cpl, (uint32_t)anchor_token, Q4_TREE_MAX_NODES, vocab, out_tree)) {
+            if (out_has_astra) *out_has_astra = true;
+            return 0;
+        }
+        return 0;
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    /* 2. Host-ref path: direct q4_spec_dflash2_draft() with Q4_DF2_ARG7_ASTRA_TREE_K8! */
+    if (eng->href_active && ((eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) != 0u)) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        const bool href_has_df = (hctx && hctx->df_hdr != NULL);
+        if ((!eng->has_df_mapped && !href_has_df) || (!eng->engram && !href_has_df)) return -1;
+
+        float blk_embd[Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE];
+        bool have_host_embd = false;
+        if (eng->engram) {
+            int32_t mask_id = eng->df_hdr.mask_token_id ? (int32_t)eng->df_hdr.mask_token_id
+                                                        : (int32_t)Q4_TOK_DFLASH_MASK;
+            int32_t pair[2] = { anchor_token, mask_id };
+            if (q4_engram_read_token_embd(eng->engram, pair, 2, blk_embd, NULL) != 0) return -1;
+            for (uint32_t b = 2; b < Q4_DF_BLOCK_SIZE; b++) {
+                memcpy(blk_embd + (size_t)b * Q4_HIDDEN_SIZE, blk_embd + Q4_HIDDEN_SIZE,
+                       Q4_HIDDEN_SIZE * sizeof(float));
+            }
+            have_host_embd = true;
+        }
+        uint32_t dtoks[Q4_DF_MAX_DRAFT] = {0};
+        q4_cmd_t cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
+        cmd.draft_steps      = n_draft;
+        cmd.pos_start        = anchor_pos;
+        cmd.anchor_token_id  = (uint32_t)anchor_token;
+        if (have_host_embd) {
+            cmd.embd_in_vaddr = (uint64_t)(uintptr_t)blk_embd;
+            cmd.flags        |= Q4_STEP_FLAG_HAS_EMBD_IN;
+        }
+        cmd.aux_vaddr        = (uint64_t)(uintptr_t)eng->io_ctrl_host;
+        cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
+        cmd.arg[7]           = Q4_DF2_ARG7_ASTRA_TREE_K8;
+        if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+        if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+            if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
+        q4_cpl_t cpl;
+        memset(&cpl, 0, sizeof(cpl));
+        int rc = q4_spec_dflash2_draft(hctx, &cmd, &cpl);
+        if (rc != Q4_OK) return -1;
+        if (q4_cpl_extract_astra_tree(&cpl, (uint32_t)anchor_token, Q4_TREE_MAX_NODES, vocab, out_tree)) {
+            if (out_has_astra) *out_has_astra = true;
+            return 0;
+        }
+        return 0;
+    }
+#endif
+
+    if (!eng->mock_astra_tree) return 0;
+
+    /* 3. CPU-ref mock multi-way K<=8 Astra-Tree (deterministic 3-way root fork + depth-2 branches
+     *    using real q4_tree_build_astra_k8() so E2E lossless & grammar-exact tests exercise general trees!) */
+    float *tmp_row = (float *)malloc((size_t)vocab * sizeof(float));
+    if (!tmp_row) return -1;
+    uint32_t cand_ids[Q4_DF_MAX_DRAFT * 4u];
+    float    cand_p[Q4_DF_MAX_DRAFT * 4u];
+    memset(cand_ids, 0, sizeof(cand_ids));
+    memset(cand_p, 0, sizeof(cand_p));
+
+    uint64_t sim_target_st = eng->cur_state_hash;
+    int32_t  prev = anchor_token;
+    for (uint32_t i = 0u; i < n_draft; i++) {
+        uint32_t p = anchor_pos + i;
+        sim_target_st = mix64(sim_target_st ^ ((uint64_t)(uint32_t)prev + 0x9E3779B97F4A7C15ULL * (p + 1ULL)));
+        cpu_ref_fill_logits(eng->ascii_tok, sim_target_st, prev, p, vocab, tmp_row, false, 0u);
+        uint32_t top4[4] = { 0u, 0u, 0u, 0u };
+        for (uint32_t r = 0u; r < 4u; r++) {
+            float best = -1e30f;
+            uint32_t best_v = r % vocab;
+            for (uint32_t v = 0u; v < vocab; v++) {
+                bool dup = false;
+                for (uint32_t j = 0u; j < r; j++) {
+                    if (top4[j] == v) { dup = true; break; }
+                }
+                if (dup) continue;
+                if (tmp_row[v] > best) { best = tmp_row[v]; best_v = v; }
+            }
+            top4[r] = best_v;
+        }
+        if (i == 0u) {
+            /* Force a 3-way root fork with exact target_best at rank 2 (tests non-binary multi-way match!) */
+            cand_ids[i * 4u + 0u] = top4[1]; cand_p[i * 4u + 0u] = 0.34f;
+            cand_ids[i * 4u + 1u] = top4[2]; cand_p[i * 4u + 1u] = 0.33f;
+            cand_ids[i * 4u + 2u] = top4[0]; cand_p[i * 4u + 2u] = 0.31f;
+            cand_ids[i * 4u + 3u] = top4[3]; cand_p[i * 4u + 3u] = 0.02f;
+        } else {
+            cand_ids[i * 4u + 0u] = top4[0]; cand_p[i * 4u + 0u] = 0.72f;
+            cand_ids[i * 4u + 1u] = top4[1]; cand_p[i * 4u + 1u] = 0.22f;
+            cand_ids[i * 4u + 2u] = top4[2]; cand_p[i * 4u + 2u] = 0.04f;
+            cand_ids[i * 4u + 3u] = top4[3]; cand_p[i * 4u + 3u] = 0.02f;
+        }
+        prev = (int32_t)top4[0];
+    }
+    free(tmp_row);
+
+    uint32_t max_k = 1u + n_draft;
+    if (max_k > Q4_TREE_MAX_NODES) max_k = Q4_TREE_MAX_NODES;
+    if (q4_tree_build_astra_k8((uint32_t)anchor_token, cand_ids, cand_p,
+                               n_draft, 4u, max_k, 4u, out_tree) != 0) {
+        return -1;
+    }
+    if (out_has_astra) *out_has_astra = true;
+    return 0;
+}
+
+int q4_engine_dflash2_commit_and_draft_astra(q4_engine_t *eng,
+                                             uint32_t n_keep,
+                                             uint32_t verify_k,
+                                             uint32_t pos_start,
+                                             int32_t next_anchor_tok,
+                                             uint32_t next_draft_steps,
+                                             bool taps_dsp_local,
+                                             bool tree_verify,
+                                             const uint8_t win_path[8],
+                                             bool want_astra_tree,
+                                             bool want_top2,
+                                             int32_t *out_tok1,
+                                             int32_t *out_tok2,
+                                             float *out_p1,
+                                             float *out_p2,
+                                             q4_spec_tree_t *out_astra_tree,
+                                             uint32_t *out_n_drafted,
+                                             bool *out_has_top2,
+                                             bool *out_has_astra,
+                                             bool *out_used_fused) {
     if (out_n_drafted)  *out_n_drafted  = 0u;
     if (out_has_top2)   *out_has_top2   = false;
+    if (out_has_astra)  *out_has_astra  = false;
     if (out_used_fused) *out_used_fused = false;
     if (!eng || n_keep == 0u || n_keep > 8u || next_draft_steps > Q4_DF_MAX_DRAFT) return -1;
     if (tree_verify && !win_path) return -1;
@@ -16748,12 +20307,15 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
 
     eng_spec_fb_ctx_t fc;
     memset(&fc, 0, sizeof(fc));
-    fc.eng          = eng;
-    fc.tree_verify  = tree_verify;
-    fc.want_top2    = want_top2;
-    fc.out_tok2     = out_tok2;
-    fc.out_p2       = out_p2;
-    fc.out_has_top2 = out_has_top2;
+    fc.eng             = eng;
+    fc.tree_verify     = tree_verify;
+    fc.want_astra_tree = want_astra_tree;
+    fc.want_top2       = want_top2;
+    fc.out_tok2        = out_tok2;
+    fc.out_p2          = out_p2;
+    fc.out_astra_tree  = out_astra_tree;
+    fc.out_has_top2    = out_has_top2;
+    fc.out_has_astra   = out_has_astra;
     if (tree_verify) memcpy(fc.win_path, win_path, n_keep);
 
     if (eng->dsp_ring_active && eng->ring && eng->has_df_mapped) {
@@ -16772,6 +20334,9 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
         tr.io_fused_unsupported = &eng->spec_fused_unsupported;
         tr.tree_verify          = tree_verify;
         if (tree_verify) memcpy(tr.win_path, win_path, n_keep);
+        tr.want_astra_tree      = want_astra_tree;
+        tr.out_astra_tree       = out_astra_tree;
+        tr.out_has_astra_tree   = out_has_astra;
         tr.want_top2            = want_top2;
         tr.out_tok2             = out_tok2;
         tr.out_p2               = out_p2;
@@ -16780,6 +20345,12 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
         tr.sync_fd              = eng_spec_sync_fd;
         tr.submit_cmd           = eng_spec_submit_dsp_fb;
         tr.fallback_3op         = eng_spec_fallback_3op_tree;
+        if (next_draft_steps > 0u && eng->df_gmask_active &&
+            eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            tr.grammar_mask_vaddr     = eng->df_gmask_active_va;
+            tr.grammar_mask_pos0_only = eng->df_gmask_pos0_only;
+        }
 
         q4_cpl_t cpl;
         bool used = false;
@@ -16805,7 +20376,8 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
     }
 
 #if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active && eng->has_df_mapped) {
+    if (eng->href_active &&
+        (eng->has_df_mapped || (eng->href_ext_ctx && eng->href_ext_ctx->df_hdr != NULL))) {
         q4_spec_fused_transport_t tr;
         memset(&tr, 0, sizeof(tr));
         tr.ctx                  = &fc;
@@ -16821,6 +20393,9 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
         tr.io_fused_unsupported = &eng->spec_fused_unsupported;
         tr.tree_verify          = tree_verify;
         if (tree_verify) memcpy(tr.win_path, win_path, n_keep);
+        tr.want_astra_tree      = want_astra_tree;
+        tr.out_astra_tree       = out_astra_tree;
+        tr.out_has_astra_tree   = out_has_astra;
         tr.want_top2            = want_top2;
         tr.out_tok2             = out_tok2;
         tr.out_p2               = out_p2;
@@ -16829,6 +20404,12 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
         tr.sync_fd              = NULL;
         tr.submit_cmd           = eng_spec_submit_href_fb;
         tr.fallback_3op         = eng_spec_fallback_3op_tree;
+        if (next_draft_steps > 0u && eng->df_gmask_active &&
+            eng->df_gmask_active_va != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+            tr.grammar_mask_vaddr     = eng->df_gmask_active_va;
+            tr.grammar_mask_pos0_only = eng->df_gmask_pos0_only;
+        }
 
         q4_cpl_t cpl;
         bool used = false;
@@ -16839,10 +20420,11 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
         if (rc != 0) return rc;
         if (out_used_fused) *out_used_fused = used;
         if (used) {
+            q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
             accum_dsp_prof(eng, &cpl.prof);
             eng_hist_commit_verify(eng, tree_verify ? win_path : NULL, n_keep);
-            eng->kv_pos           = eng->href_state.seq_len;
-            eng->dflash2_kv_pos   = eng->href_state.df_ctx_len;
+            eng->kv_pos           = (hctx && hctx->state) ? hctx->state->seq_len : eng->href_state.seq_len;
+            eng->dflash2_kv_pos   = (hctx && hctx->state) ? hctx->state->df_ctx_len : eng->href_state.df_ctx_len;
             eng->r_trunk_last_idx = n_keep - 1u;
             if (n_keep < verify_k) eng->rollback_count++;
             eng->spec_fused_calls++;
@@ -16854,7 +20436,7 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
     }
 #endif
 
-    /* CPU-ref backend (plus mock_fused_spec / mock_tree_verify for [UNIT-32A/C] end-to-end parity!) */
+    /* CPU-ref backend (plus mock_fused_spec / mock_tree_verify / mock_astra_tree for E2E parity!) */
     int rc = eng_spec_fallback_3op_tree(&fc, n_keep, verify_k, pos_start,
                                         next_anchor_tok, next_draft_steps,
                                         out_tok1, out_p1, out_n_drafted);
@@ -16867,6 +20449,32 @@ int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
         eng->spec_fused_fallback_calls++;
     }
     return 0;
+}
+
+int q4_engine_dflash2_commit_and_draft_tree(q4_engine_t *eng,
+                                            uint32_t n_keep,
+                                            uint32_t verify_k,
+                                            uint32_t pos_start,
+                                            int32_t next_anchor_tok,
+                                            uint32_t next_draft_steps,
+                                            bool taps_dsp_local,
+                                            bool tree_verify,
+                                            const uint8_t win_path[8],
+                                            bool want_top2,
+                                            int32_t *out_tok1,
+                                            int32_t *out_tok2,
+                                            float *out_p1,
+                                            float *out_p2,
+                                            uint32_t *out_n_drafted,
+                                            bool *out_has_top2,
+                                            bool *out_used_fused) {
+    return q4_engine_dflash2_commit_and_draft_astra(eng, n_keep, verify_k, pos_start,
+                                                    next_anchor_tok, next_draft_steps,
+                                                    taps_dsp_local, tree_verify, win_path,
+                                                    false, want_top2,
+                                                    out_tok1, out_tok2, out_p1, out_p2, NULL,
+                                                    out_n_drafted, out_has_top2, NULL,
+                                                    out_used_fused);
 }
 
 int q4_engine_dflash2_commit_and_draft(q4_engine_t *eng,
@@ -16914,6 +20522,10 @@ int q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos) {
     }
 #endif
     return 0;
+}
+
+uint32_t q4_engine_dflash2_kv_pos(const q4_engine_t *eng) {
+    return eng ? eng->dflash2_kv_pos : 0u;
 }
 
 static int write_bin_file(const char *dir, const char *name, const void *data, size_t bytes) {
@@ -17100,4 +20712,1524 @@ void q4_engine_clear_abort(q4_engine_t *eng) {
 
 bool q4_engine_abort_requested(const q4_engine_t *eng) {
     return g_sig_stop || (eng && atomic_load_explicit(&eng->abort_flag, memory_order_acquire));
+}
+
+/* ============================================================================
+ * v2.1 W4D-2 (#1408): FR-Spec 60K+V_p Q4VP Loader & DynamicPromptVocabUnion
+ * ============================================================================ */
+
+typedef struct q4vp_file_hdr {
+    uint32_t magic;              /* Q4_MAGIC_FRSPEC_VP ("Q4VP" LE = 0x50563451) */
+    uint32_t version;            /* Q4_FRSPEC_VP_VER (1) */
+    uint32_t hdr_bytes;          /* 64 */
+    uint32_t vocab_size;         /* 248320 */
+    uint32_t v_eff;              /* 65536 or 32768 */
+    uint32_t m_static;           /* 60000 or 29984 (% 32 == 0) */
+    uint32_t p3_max_slots;       /* <= 5536 */
+    uint32_t p1_ctrl;
+    uint32_t p1_byte;
+    uint32_t p1_arabic;
+    uint32_t p1_cua_json_digits;
+    uint32_t payload_crc32;      /* IEEE 802.3 CRC32 over new_to_old || old_to_new */
+    uint8_t  reserved[16];
+} q4vp_file_hdr_t;
+_Static_assert(sizeof(q4vp_file_hdr_t) == 64, "q4vp_file_hdr_t must be 64 bytes");
+
+static uint32_t frspec_crc32_bytes(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1u) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+void q4_frspec_free_vocab(q4_frspec_vocab_t *vp) {
+    if (!vp) return;
+    free(vp->new_to_old);
+    free(vp->old_to_new);
+    memset(vp, 0, sizeof(*vp));
+}
+
+int q4_frspec_load_q4vp(const char *path, q4_frspec_vocab_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!path || !path[0] || !out) return -1;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long fsz_l = ftell(f);
+    if (fsz_l < (long)sizeof(q4vp_file_hdr_t)) { fclose(f); return -1; }
+    const uint64_t fsz = (uint64_t)fsz_l;
+    rewind(f);
+
+    q4vp_file_hdr_t h;
+    if (fread(&h, 1, sizeof(h), f) != sizeof(h)) { fclose(f); return -1; }
+    if (h.magic != Q4_MAGIC_FRSPEC_VP ||
+        h.version != Q4_FRSPEC_VP_VER ||
+        h.hdr_bytes != sizeof(q4vp_file_hdr_t) ||
+        h.vocab_size == 0u || h.vocab_size > 262144u ||
+        h.m_static == 0u || (h.m_static & 31u) != 0u ||
+        h.m_static > h.v_eff || h.v_eff > h.vocab_size ||
+        h.p3_max_slots > Q4_FRSPEC_MAX_PROMPT) {
+        fclose(f);
+        return -1;
+    }
+
+    const uint64_t arr_bytes     = (uint64_t)h.vocab_size * sizeof(uint32_t);
+    const uint64_t payload_bytes = arr_bytes * 2ULL;
+    if (fsz != (uint64_t)sizeof(q4vp_file_hdr_t) + payload_bytes) {
+        fclose(f);
+        return -1;
+    }
+
+    uint8_t *payload = (uint8_t *)malloc((size_t)payload_bytes);
+    if (!payload) { fclose(f); return -1; }
+    if (fread(payload, 1, (size_t)payload_bytes, f) != (size_t)payload_bytes) {
+        (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+        free(payload);
+        fclose(f);
+        return -1;
+    }
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+    fclose(f);
+
+    const uint32_t got_crc = frspec_crc32_bytes(payload, (size_t)payload_bytes);
+    if (got_crc != h.payload_crc32) {
+        free(payload);
+        return -1;
+    }
+
+    uint32_t *n2o = (uint32_t *)malloc((size_t)arr_bytes);
+    uint32_t *o2n = (uint32_t *)malloc((size_t)arr_bytes);
+    if (!n2o || !o2n) {
+        free(n2o); free(o2n); free(payload);
+        return -1;
+    }
+    memcpy(n2o, payload, (size_t)arr_bytes);
+    memcpy(o2n, payload + arr_bytes, (size_t)arr_bytes);
+    free(payload);
+
+    /* Fail-closed full bijection verification: o2n[n2o[i]] == i && n2o[o2n[i]] == i */
+    for (uint32_t i = 0u; i < h.vocab_size; i++) {
+        const uint32_t oi = n2o[i];
+        const uint32_t ni = o2n[i];
+        if (oi >= h.vocab_size || ni >= h.vocab_size || o2n[oi] != i || n2o[ni] != i) {
+            free(n2o);
+            free(o2n);
+            return -1;
+        }
+    }
+
+    out->vocab_size         = h.vocab_size;
+    out->v_eff              = h.v_eff;
+    out->m_static           = h.m_static;
+    out->p3_max_slots       = h.p3_max_slots;
+    out->p1_ctrl            = h.p1_ctrl;
+    out->p1_byte            = h.p1_byte;
+    out->p1_arabic          = h.p1_arabic;
+    out->p1_cua_json_digits = h.p1_cua_json_digits;
+    out->payload_crc32      = h.payload_crc32;
+    out->new_to_old         = n2o;
+    out->old_to_new         = o2n;
+    return 0;
+}
+
+int q4_frspec_dyn_init(q4_frspec_dyn_t *d, uint32_t vocab_size,
+                       uint32_t m_static, uint32_t tail_hi_start,
+                       uint32_t max_prompt_slots) {
+    if (!d) return -1;
+    memset(d, 0, sizeof(*d));
+    const uint32_t V   = vocab_size ? vocab_size : Q4_VOCAB_SIZE;
+    const uint32_t lo  = m_static ? m_static : Q4_FRSPEC_DEFAULT_STATIC;
+    uint32_t hi        = tail_hi_start ? tail_hi_start : Q4_FRSPEC_TAIL_HI_START;
+    if (hi > V) hi = V;
+    uint32_t cap       = max_prompt_slots ? max_prompt_slots : Q4_FRSPEC_MAX_PROMPT;
+    if (cap > Q4_FRSPEC_MAX_PROMPT) cap = Q4_FRSPEC_MAX_PROMPT;
+    if (lo > V) return -1;
+
+    d->prompt_ids       = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    d->prompt_seen_bits = (uint32_t *)calloc(Q4_FRSPEC_BITSET_WORDS, sizeof(uint32_t));
+    if (!d->prompt_ids || !d->prompt_seen_bits) {
+        q4_frspec_dyn_free(d);
+        return -1;
+    }
+    d->vocab_size       = V;
+    d->m_static         = lo;
+    d->tail_hi_start    = hi;
+    d->max_prompt_slots = cap;
+    return 0;
+}
+
+void q4_frspec_dyn_free(q4_frspec_dyn_t *d) {
+    if (!d) return;
+    free(d->prompt_ids);
+    free(d->prompt_seen_bits);
+    memset(d, 0, sizeof(*d));
+}
+
+void q4_frspec_dyn_reset(q4_frspec_dyn_t *d) {
+    if (!d) return;
+    d->n_prompt         = 0u;
+    d->overflow         = false;
+    d->prefill_observed = 0ULL;
+    d->decode_observed  = 0ULL;
+    if (d->prompt_seen_bits) {
+        memset(d->prompt_seen_bits, 0, (size_t)Q4_FRSPEC_BITSET_WORDS * sizeof(uint32_t));
+    }
+}
+
+static inline uint32_t frspec_map_tok_id(const q4_frspec_vocab_t *vp, uint32_t raw_tok) {
+    if (vp && vp->old_to_new && raw_tok < vp->vocab_size) {
+        return vp->old_to_new[raw_tok];
+    }
+    return raw_tok;
+}
+
+uint32_t q4_frspec_dyn_observe(q4_frspec_dyn_t *d,
+                               const q4_frspec_vocab_t *vp,
+                               const int32_t *toks, uint32_t n_toks,
+                               uint32_t *out_new_ids, uint32_t out_cap) {
+    if (!d || !toks || n_toks == 0u || d->overflow || !d->prompt_ids || !d->prompt_seen_bits) {
+        return 0u;
+    }
+    const uint32_t lim = (d->vocab_size < Q4_FRSPEC_BITSET_WORDS * 32u)
+                       ? d->vocab_size : (Q4_FRSPEC_BITSET_WORDS * 32u);
+    uint32_t added = 0u;
+    for (uint32_t i = 0u; i < n_toks; i++) {
+        if (toks[i] < 0) continue;
+        const uint32_t raw = (uint32_t)toks[i];
+        if (raw >= lim) continue;
+        const uint32_t mapped = frspec_map_tok_id(vp, raw);
+        if (mapped < d->m_static) continue;
+        if (d->tail_hi_start > 0u && mapped >= d->tail_hi_start) continue;
+
+        /* Track unique OOV token ID in O(1) bitset (indexed by raw ID matching model LM-head) */
+        const uint32_t key = (vp && vp->old_to_new) ? mapped : raw;
+        if (key >= Q4_FRSPEC_BITSET_WORDS * 32u) continue;
+        const uint32_t wi  = key >> 5u;
+        const uint32_t bit = 1u << (key & 31u);
+        if (d->prompt_seen_bits[wi] & bit) continue;
+        if (d->n_prompt >= d->max_prompt_slots) {
+            d->overflow = true; /* Fail-closed to lossless full-248K scan! */
+            break;
+        }
+        d->prompt_seen_bits[wi] |= bit;
+        d->prompt_ids[d->n_prompt++] = key;
+        if (out_new_ids && added < out_cap) {
+            out_new_ids[added] = key;
+        }
+        added++;
+    }
+    return added;
+}
+
+bool q4_frspec_dyn_contains(const q4_frspec_dyn_t *d,
+                            const q4_frspec_vocab_t *vp,
+                            int32_t tok_id) {
+    if (!d || d->overflow || tok_id < 0) return true;
+    const uint32_t raw = (uint32_t)tok_id;
+    if (raw >= d->vocab_size) return false;
+    const uint32_t mapped = frspec_map_tok_id(vp, raw);
+    if (mapped < d->m_static) return true;
+    if (d->tail_hi_start > 0u && mapped >= d->tail_hi_start) return true;
+    const uint32_t key = (vp && vp->old_to_new) ? mapped : raw;
+    if (!d->prompt_seen_bits || key >= Q4_FRSPEC_BITSET_WORDS * 32u) return false;
+    return (d->prompt_seen_bits[key >> 5u] & (1u << (key & 31u))) != 0u;
+}
+
+int q4_engine_frspec_attach_vocab(q4_engine_t *eng, const q4_frspec_vocab_t *vp) {
+    if (!eng || !vp || vp->vocab_size == 0u || !vp->new_to_old || !vp->old_to_new) return -1;
+    const size_t arr_b = (size_t)vp->vocab_size * sizeof(uint32_t);
+    uint32_t *n2o = (uint32_t *)malloc(arr_b);
+    uint32_t *o2n = (uint32_t *)malloc(arr_b);
+    if (!n2o || !o2n) {
+        free(n2o);
+        free(o2n);
+        return -1;
+    }
+    memcpy(n2o, vp->new_to_old, arr_b);
+    memcpy(o2n, vp->old_to_new, arr_b);
+
+    const uint32_t hi = (vp->p1_ctrl > 0u) ? vp->vocab_size : Q4_FRSPEC_TAIL_HI_START;
+    q4_frspec_dyn_t new_dyn;
+    if (q4_frspec_dyn_init(&new_dyn, vp->vocab_size, vp->m_static, hi, vp->p3_max_slots) != 0) {
+        free(n2o);
+        free(o2n);
+        return -1;
+    }
+
+    q4_frspec_dyn_free(&eng->frspec_dyn);
+    q4_frspec_free_vocab(&eng->frspec_vocab);
+    eng->frspec_vocab            = *vp;
+    eng->frspec_vocab.new_to_old = n2o;
+    eng->frspec_vocab.old_to_new = o2n;
+    eng->frspec_dyn              = new_dyn;
+    eng->frspec_active           = true;
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        (void)q4_engine_set_df2_frspec(&eng->href_ctx, 1,
+                                       eng->frspec_dyn.m_static,
+                                       eng->frspec_dyn.tail_hi_start,
+                                       NULL, 0u);
+    }
+#endif
+    return 0;
+}
+
+bool q4_engine_has_frspec(const q4_engine_t *eng) {
+    return (eng != NULL && eng->frspec_active);
+}
+
+void q4_engine_frspec_reset_turn(q4_engine_t *eng) {
+    if (!eng || !eng->frspec_active) return;
+    q4_frspec_dyn_reset(&eng->frspec_dyn);
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_frspec_reset_prompt(&eng->href_ctx);
+    }
+#endif
+}
+
+uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
+                                  uint32_t n_toks, bool is_prefill) {
+    if (!eng || !eng->frspec_active || !toks || n_toks == 0u) return 0u;
+    uint32_t added = 0u;
+    if (is_prefill) eng->frspec_dyn.prefill_observed += (uint64_t)n_toks;
+    else            eng->frspec_dyn.decode_observed  += (uint64_t)n_toks;
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    uint32_t new_ids[256];
+    uint32_t off = 0u;
+    while (off < n_toks && !eng->frspec_dyn.overflow) {
+        const uint32_t chunk = (n_toks - off > 256u) ? 256u : (n_toks - off);
+        const uint32_t got = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab,
+                                                   toks + off, chunk, new_ids, 256u);
+        if (got > 0u && eng->href_active) {
+            q4_engine_frspec_observe_tokens(&eng->href_ctx, new_ids, got);
+        }
+        added += got;
+        off += chunk;
+    }
+#else
+    added = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab, toks, n_toks, NULL, 0u);
+#endif
+    return added;
+}
+
+void q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!eng || !eng->frspec_active) return;
+    out->enabled          = true;
+    out->overflow         = eng->frspec_dyn.overflow;
+    out->vocab_size       = eng->frspec_vocab.vocab_size;
+    out->v_eff            = eng->frspec_vocab.v_eff;
+    out->m_static         = eng->frspec_dyn.m_static;
+    out->max_prompt_slots = eng->frspec_dyn.max_prompt_slots;
+    out->n_prompt_oov     = eng->frspec_dyn.n_prompt;
+    out->prefill_observed = eng->frspec_dyn.prefill_observed;
+    out->decode_observed  = eng->frspec_dyn.decode_observed;
+}
+
+/* ============================================================================
+ * Wave-4E (#1452): Host <-> DSP Multi-Slot Q4State Arenas, Uncached Preempt
+ * Control Block, and FastRPC Ring Wrappers (Q4_OP_AGENT_SLOT_BIND = 40,
+ * Q4_OP_AGENT_MICROBATCH = 41, Q4_OP_AGENT_RESUME_LAYER = 42)
+ *   - 100% lazy: +0 B RAM / +0 B 32-bit DSP VA for single-agent B=1 runs!
+ *   - 3 backends: live FastRPC SPSC ring, Q4_USE_DSP_HOST_REF real DSP C
+ *     reference (q4_engine_agent_*), and deterministic CPU-ref fallback.
+ * ========================================================================== */
+#define Q4_AGENT_CTRL_OFF_PREEMPT  0u
+#define Q4_AGENT_CTRL_OFF_SLOTS    64u
+#define Q4_AGENT_CTRL_OFF_MREQ     2112u
+#define Q4_AGENT_CTRL_SLAB_BYTES   4096u
+
+static void *agent_alloc_aligned_zero(size_t align, size_t bytes) {
+    if (bytes == 0u) return NULL;
+    void *p = NULL;
+    if (posix_memalign(&p, align, bytes) != 0 || !p) return NULL;
+    memset(p, 0, bytes);
+    return p;
+}
+
+static inline void agent_kv_fmt_bpt(uint32_t kv_fmt, uint32_t *kbpt,
+                                    uint32_t *vbpt, uint32_t *sbpt) {
+    if (kv_fmt == Q4_KV_FMT_K8V4_G64) {
+        *kbpt = 512u; *vbpt = 256u; *sbpt = 32u;
+    } else if (kv_fmt == Q4_KV_FMT_INT8_SYM) {
+        *kbpt = 512u; *vbpt = 512u; *sbpt = 32u;
+    } else {
+        *kbpt = 1024u; *vbpt = 1024u; *sbpt = 0u;
+    }
+}
+
+static uint32_t agent_engine_n_layers(const q4_engine_t *eng) {
+    if (eng && eng->rm_hdr.n_layers > 0u) return eng->rm_hdr.n_layers;
+    if (eng && eng->hw.n_layers > 0u) return eng->hw.n_layers;
+    return Q4_TRUNK_LAYERS;
+}
+
+static uint32_t agent_engine_n_gdn_layers(const q4_engine_t *eng) {
+    const uint32_t nl = agent_engine_n_layers(eng);
+    if (nl >= Q4_TRUNK_LAYERS) return Q4_GDN_LAYERS;
+    const uint64_t qmask = (eng && eng->rm_hdr.qsa_layer_mask != 0ULL)
+                         ? eng->rm_hdr.qsa_layer_mask : Q4_QSA_LAYER_MASK_DEF;
+    uint32_t ng = 0u;
+    for (uint32_t l = 0u; l < nl && l < 64u; l++) {
+        if (((qmask >> l) & 1ULL) == 0ULL) ng++;
+    }
+    return (ng > 0u) ? ng : 1u;
+}
+
+static uint32_t agent_engine_vocab(const q4_engine_t *eng) {
+    if (eng && eng->has_rm && eng->rm_hdr.vocab_size > 0u) return eng->rm_hdr.vocab_size;
+    return 64u;
+}
+
+static inline q4_preempt_ctrl_t *agent_ctrl_ptr_internal(q4_engine_t *eng) {
+    if (!eng || !eng->agent_dsp.ctrl_slab_host) return NULL;
+    return (q4_preempt_ctrl_t *)(eng->agent_dsp.ctrl_slab_host + Q4_AGENT_CTRL_OFF_PREEMPT);
+}
+
+static inline q4_agent_slot_desc_t *agent_slot_table_internal(q4_engine_t *eng) {
+    if (!eng || !eng->agent_dsp.ctrl_slab_host) return NULL;
+    return (q4_agent_slot_desc_t *)(eng->agent_dsp.ctrl_slab_host + Q4_AGENT_CTRL_OFF_SLOTS);
+}
+
+static inline q4_microbatch_req_t *agent_mreq_stage_internal(q4_engine_t *eng) {
+    if (!eng || !eng->agent_dsp.ctrl_slab_host) return NULL;
+    return (q4_microbatch_req_t *)(eng->agent_dsp.ctrl_slab_host + Q4_AGENT_CTRL_OFF_MREQ);
+}
+
+#if defined(Q4_USE_DSP_HOST_REF)
+static inline q4_engine_ctx_t *agent_href_ctx(q4_engine_t *eng) {
+    if (!eng) return NULL;
+    return eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+}
+
+int q4_engine_href_attach_external_ctx(q4_engine_t *eng,
+                                       void *ext_q4_engine_ctx,
+                                       const q4_rm_header_t *hdr) {
+    if (!eng || !ext_q4_engine_ctx) return Q4_ERR_INVALID_ARG;
+    q4_engine_ctx_t *ectx = (q4_engine_ctx_t *)ext_q4_engine_ctx;
+    eng->href_ext_ctx = ectx;
+    eng->href_active  = true;
+    eng->dsp_caps    |= Q4_DSP_CAP_DF2_GRAMMAR_MASK |
+                        Q4_DSP_CAP_TREE_VERIFY_K8 |
+                        Q4_DSP_CAP_ASTRA_TREE_K8 |
+                        Q4_DSP_CAP_HC_FFN_PREFETCH |
+                        Q4_DSP_CAP_DFLY2;
+    if (q4_engine_spec_commit_and_draft != NULL) {
+        eng->dsp_caps |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT;
+    }
+    if (ectx->df_hdr != NULL) {
+        eng->has_df_mapped  = true;
+        eng->hw.has_dflash2 = true;
+    }
+    if (ectx->dfly2.loaded) {
+        memcpy(&eng->dfly2_hdr, &ectx->dfly2.hdr, sizeof(eng->dfly2_hdr));
+        eng->dfly2_file_bytes     = ectx->dfly2.hdr.total_file_bytes;
+        eng->has_dfly2_mapped     = true;
+        eng->hw.has_dfly2         = true;
+        eng->hw.dfly2_variant_id  = ectx->dfly2.hdr.variant_id;
+        eng->hw.dfly2_n_layers    = ectx->dfly2.hdr.n_layers;
+        eng->hw.dfly2_bytes       = ectx->dfly2.hdr.total_file_bytes;
+        eng->hw.dfly2_shortlist_m = q4_engine_dfly2_shortlist_m(eng);
+    }
+    if (hdr) {
+        eng->rm_hdr        = *hdr;
+        eng->has_rm        = true;
+        eng->hw.n_layers   = hdr->n_layers;
+        eng->hw.vocab_size = hdr->vocab_size;
+    }
+    return Q4_OK;
+}
+
+void q4_engine_href_detach_external_ctx(q4_engine_t *eng) {
+    if (!eng) return;
+    if (eng->href_ext_ctx) {
+        eng->href_ext_ctx = NULL;
+        eng->href_active  = false;
+    }
+}
+#endif
+
+int q4_engine_agent_dsp_init(q4_engine_t *eng, uint32_t max_hot_slots) {
+    if (!eng) return Q4_ERR_INVALID_ARG;
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    const uint32_t budget = q4_agent_pool_select_hot_budget(
+        si.mem_total_mb, si.mem_avail_mb, max_hot_slots);
+
+    if (eng->agent_dsp.initialized && eng->agent_dsp.ctrl_slab_host) {
+        if (max_hot_slots > 0u) eng->agent_dsp.max_hot_slots = budget;
+        return Q4_OK;
+    }
+
+    uint8_t *host_p = NULL;
+    uint64_t dsp_va = 0ULL;
+    int32_t  fd     = -1;
+    bool     is_rpc = false;
+    bool     d_map  = false;
+    bool     v_map  = false;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->dsp_open) {
+#ifdef RPCMEM_FLAG_UNCACHED
+        const uint32_t uflags = RPCMEM_FLAG_UNCACHED;
+#else
+        const uint32_t uflags = RPCMEM_DEFAULT_FLAGS;
+#endif
+        void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, uflags, Q4_AGENT_CTRL_SLAB_BYTES);
+        if (!rp) return Q4_ERR_OOM_VTCM;
+        int rfd = rpcmem_to_fd(rp);
+        if (fastrpc_mmap(CDSP_DOMAIN_ID, rfd, rp, 0, Q4_AGENT_CTRL_SLAB_BYTES, FASTRPC_MAP_FD) != 0) {
+            rpcmem_free(rp);
+            return Q4_ERR_INTERNAL;
+        }
+        int32_t mrc = -1;
+        uint64 sva = 0ULL, spa = 0ULL;
+        if (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) != 0 || mrc != 0 || sva == 0ULL) {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, Q4_AGENT_CTRL_SLAB_BYTES);
+            rpcmem_free(rp);
+            return Q4_ERR_INTERNAL;
+        }
+        memset(rp, 0, Q4_AGENT_CTRL_SLAB_BYTES);
+        q4_arm64_dsb_osh();
+        host_p = (uint8_t *)rp;
+        dsp_va = (uint64_t)sva;
+        fd     = rfd;
+        is_rpc = true;
+        d_map  = true;
+        v_map  = true;
+    }
+#endif
+    if (!host_p) {
+        host_p = (uint8_t *)agent_alloc_aligned_zero(64u, Q4_AGENT_CTRL_SLAB_BYTES);
+        if (!host_p) return Q4_ERR_OOM_VTCM;
+        dsp_va = (uint64_t)(uintptr_t)host_p;
+    }
+
+    eng->agent_dsp.initialized          = true;
+    eng->agent_dsp.max_hot_slots        = budget;
+    eng->agent_dsp.ctrl_slab_host       = host_p;
+    eng->agent_dsp.ctrl_slab_dsp_va     = dsp_va;
+    eng->agent_dsp.ctrl_slab_bytes      = Q4_AGENT_CTRL_SLAB_BYTES;
+    eng->agent_dsp.ctrl_slab_fd         = fd;
+    eng->agent_dsp.ctrl_slab_is_rpcmem  = is_rpc;
+    eng->agent_dsp.ctrl_slab_dsp_mapped = d_map;
+    eng->agent_dsp.ctrl_slab_va_mapped  = v_map;
+    eng->agent_dsp.active_slot_id       = Q4_AGENT_SLOT_NONE;
+    eng->agent_dsp.cpu_ref_bound_slot   = Q4_AGENT_SLOT_NONE;
+
+    for (uint32_t s = 0u; s < Q4_AGENT_MAX_SLOTS; s++) {
+        eng->agent_dsp.arenas[s].dmabuf_fd = -1;
+        eng->agent_dsp.arenas[s].slot_id   = s;
+    }
+
+    q4_preempt_ctrl_t *ctrl = agent_ctrl_ptr_internal(eng);
+    ctrl->active_slot_id      = Q4_AGENT_SLOT_NONE;
+    ctrl->preempted_slot_id   = Q4_AGENT_SLOT_NONE;
+    ctrl->preempted_at_layer  = Q4_AGENT_LAYER_NONE;
+    ctrl->preempt_after_layer = Q4_AGENT_LAYER_NONE;
+
+    q4_agent_slot_desc_t *tbl = agent_slot_table_internal(eng);
+    for (uint32_t s = 0u; s < Q4_AGENT_MAX_SLOTS; s++) {
+        tbl[s].slot_id            = s;
+        tbl[s].state              = Q4_AGENT_SLOT_EMPTY;
+        tbl[s].preempted_at_layer = Q4_AGENT_LAYER_NONE;
+    }
+    q4_arm64_dsb_osh();
+    return Q4_OK;
+}
+
+void q4_engine_agent_slot_free(q4_engine_t *eng, uint32_t slot_id) {
+    if (!eng || slot_id >= Q4_AGENT_MAX_SLOTS) return;
+    q4_dsp_agent_slot_arena_t *ar = &eng->agent_dsp.arenas[slot_id];
+    if (ar->host_ptr) {
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+        if (ar->va_mapped || ar->dsp_mapped) {
+            uint32_t vc = 0u, mc = 0u, er = 0u;
+            dsp_unmap_one_fd(eng, "agent_slot_free", ar->dmabuf_fd, ar->host_ptr, ar->total_bytes,
+                             &ar->va_mapped, &ar->dsp_mapped, &vc, &mc, &er);
+        }
+        if (ar->is_rpcmem) rpcmem_free(ar->host_ptr);
+        else free(ar->host_ptr);
+#elif !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR)
+        if (ar->is_rpcmem) rpcmem_free(ar->host_ptr);
+        else free(ar->host_ptr);
+#else
+        free(ar->host_ptr);
+#endif
+    }
+    memset(ar, 0, sizeof(*ar));
+    ar->slot_id   = slot_id;
+    ar->dmabuf_fd = -1;
+
+    q4_agent_slot_desc_t *tbl = agent_slot_table_internal(eng);
+    if (tbl) {
+        memset(&tbl[slot_id], 0, sizeof(tbl[slot_id]));
+        tbl[slot_id].slot_id            = slot_id;
+        tbl[slot_id].state              = Q4_AGENT_SLOT_EMPTY;
+        tbl[slot_id].preempted_at_layer = Q4_AGENT_LAYER_NONE;
+        q4_arm64_dsb_osh();
+    }
+    if (eng->agent_dsp.active_slot_id == slot_id) {
+        eng->agent_dsp.active_slot_id = Q4_AGENT_SLOT_NONE;
+    }
+}
+
+void q4_engine_agent_dsp_shutdown(q4_engine_t *eng) {
+    if (!eng) return;
+    for (uint32_t s = 0u; s < Q4_AGENT_MAX_SLOTS; s++) {
+        q4_engine_agent_slot_free(eng, s);
+    }
+    if (eng->agent_dsp.ctrl_slab_host) {
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+        if (eng->agent_dsp.ctrl_slab_va_mapped || eng->agent_dsp.ctrl_slab_dsp_mapped) {
+            uint32_t vc = 0u, mc = 0u, er = 0u;
+            dsp_unmap_one_fd(eng, "agent_ctrl_free", eng->agent_dsp.ctrl_slab_fd,
+                             eng->agent_dsp.ctrl_slab_host, eng->agent_dsp.ctrl_slab_bytes,
+                             &eng->agent_dsp.ctrl_slab_va_mapped, &eng->agent_dsp.ctrl_slab_dsp_mapped,
+                             &vc, &mc, &er);
+        }
+        if (eng->agent_dsp.ctrl_slab_is_rpcmem) rpcmem_free(eng->agent_dsp.ctrl_slab_host);
+        else free(eng->agent_dsp.ctrl_slab_host);
+#elif !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR)
+        if (eng->agent_dsp.ctrl_slab_is_rpcmem) rpcmem_free(eng->agent_dsp.ctrl_slab_host);
+        else free(eng->agent_dsp.ctrl_slab_host);
+#else
+        free(eng->agent_dsp.ctrl_slab_host);
+#endif
+        eng->agent_dsp.ctrl_slab_host       = NULL;
+        eng->agent_dsp.ctrl_slab_dsp_va     = 0ULL;
+        eng->agent_dsp.ctrl_slab_bytes      = 0u;
+        eng->agent_dsp.ctrl_slab_fd         = -1;
+        eng->agent_dsp.ctrl_slab_is_rpcmem  = false;
+        eng->agent_dsp.ctrl_slab_dsp_mapped = false;
+        eng->agent_dsp.ctrl_slab_va_mapped  = false;
+    }
+    eng->agent_dsp.initialized          = false;
+    eng->agent_dsp.active_slot_id       = Q4_AGENT_SLOT_NONE;
+    eng->agent_dsp.cpu_ref_bound_slot   = Q4_AGENT_SLOT_NONE;
+    eng->agent_dsp.cpu_ref_preempt_ctrl = NULL;
+    eng->agent_dsp.cpu_ref_slot_table   = NULL;
+}
+
+bool q4_engine_agent_dsp_ready(const q4_engine_t *eng) {
+    return (eng != NULL && eng->agent_dsp.initialized && eng->agent_dsp.ctrl_slab_host != NULL);
+}
+
+uint32_t q4_engine_agent_dsp_hot_budget(const q4_engine_t *eng) {
+    if (!eng) return 0u;
+    if (eng->agent_dsp.initialized) return eng->agent_dsp.max_hot_slots;
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    return q4_agent_pool_select_hot_budget(si.mem_total_mb, si.mem_avail_mb, 0u);
+}
+
+uint32_t q4_engine_agent_dsp_hot_count(const q4_engine_t *eng) {
+    if (!eng || !eng->agent_dsp.initialized) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t s = 0u; s < Q4_AGENT_MAX_SLOTS; s++) {
+        if (eng->agent_dsp.arenas[s].allocated) n++;
+    }
+    return n;
+}
+
+int q4_engine_agent_slot_alloc(q4_engine_t *eng,
+                               uint32_t slot_id,
+                               uint32_t max_ctx_len,
+                               uint32_t max_k_tokens,
+                               uint32_t kv_format,
+                               uint32_t slot_flags,
+                               uint32_t priority,
+                               uint32_t agent_id) {
+    if (!eng || slot_id >= Q4_AGENT_MAX_SLOTS) return Q4_ERR_INVALID_ARG;
+    if (!eng->agent_dsp.initialized) {
+        int irc = q4_engine_agent_dsp_init(eng, 0u);
+        if (irc != Q4_OK) return irc;
+    }
+
+    q4_dsp_agent_slot_arena_t *ar = &eng->agent_dsp.arenas[slot_id];
+    const uint32_t eff_ctx = (max_ctx_len > 0u) ? max_ctx_len : 4096u;
+    const uint32_t eff_k   = (max_k_tokens > 0u) ? max_k_tokens : 8u;
+    const uint32_t eff_fmt = (kv_format <= Q4_KV_FMT_K8V4_G64) ? kv_format : Q4_KV_FMT_K8V4_G64;
+
+    if (ar->allocated) {
+        if (ar->max_ctx_len >= eff_ctx && ar->max_k_tokens >= eff_k &&
+            ar->kv_format == eff_fmt && ar->slot_flags == slot_flags) {
+            q4_agent_slot_desc_t *sd = &agent_slot_table_internal(eng)[slot_id];
+            sd->priority = priority;
+            sd->agent_id = agent_id;
+            return q4_engine_agent_slot_reset(eng, slot_id);
+        }
+        q4_engine_agent_slot_free(eng, slot_id);
+    }
+
+    /* Respect dynamic RAM hot-slot budget (12 GB -> 2 hot slots + .q4pc spill; 16 GB -> 4..8) */
+    if (q4_engine_agent_dsp_hot_count(eng) >= eng->agent_dsp.max_hot_slots) {
+        return Q4_ERR_OOM_VTCM;
+    }
+
+    const uint32_t nl    = agent_engine_n_layers(eng);
+    const uint32_t n_gdn = agent_engine_n_gdn_layers(eng);
+    const uint64_t gdn_eb = (slot_flags & Q4_AGENT_SLOT_FLAG_GDN_F16) ? 2ULL : 4ULL;
+    const uint64_t gdn_s_b = (uint64_t)n_gdn * 32ULL * 128ULL * 128ULL * gdn_eb;
+    const uint64_t conv_b  = (nl >= Q4_TRUNK_LAYERS)
+                           ? ((uint64_t)Q4_AGENT_GDN_CONV_BYTES + (uint64_t)Q4_AGENT_PLE_CONV_BYTES)
+                           : ((uint64_t)n_gdn * 3ULL * 8192ULL * sizeof(float));
+
+    uint32_t kbpt = 512u, vbpt = 256u, sbpt = 32u;
+    agent_kv_fmt_bpt(eff_fmt, &kbpt, &vbpt, &sbpt);
+    /* Matches dsp/q4_engine.c:7133 exact k_plane_b = Q4_QSA_LAYERS * max_ctx_len * kbpt */
+    const uint64_t qsa_kv_b = (uint64_t)Q4_QSA_LAYERS * (uint64_t)eff_ctx * (uint64_t)(kbpt + vbpt);
+    const uint64_t qsa_sc_b = (uint64_t)Q4_QSA_LAYERS * (uint64_t)eff_ctx * (uint64_t)sbpt;
+    const uint64_t df_b     = (slot_flags & Q4_AGENT_SLOT_FLAG_HAS_DF2_RING)
+                            ? (uint64_t)Q4_AGENT_DF2_RING_BYTES
+                            : 0ULL;
+    const uint64_t r_mid_b  = (uint64_t)eff_k * 8192ULL * sizeof(float); /* K * 32 KiB */
+
+    uint64_t off = 0ULL;
+    const uint64_t gdn_off  = off; off = q4_align_up_u64(off + gdn_s_b, 128ULL);
+    const uint64_t conv_off = off; off = q4_align_up_u64(off + conv_b,  128ULL);
+    const uint64_t kv_off   = off; off = q4_align_up_u64(off + qsa_kv_b, 128ULL);
+    const uint64_t sc_off   = off; off = q4_align_up_u64(off + qsa_sc_b, 128ULL);
+    const uint64_t df_off   = off; off = q4_align_up_u64(off + df_b,    128ULL);
+    const uint64_t rmid_off = off; off = q4_align_up_u64(off + r_mid_b, 128ULL);
+    const size_t total_b    = (size_t)q4_align_up_u64(off, 4096ULL);
+
+    uint8_t *host_p = NULL;
+    uint64_t dsp_va = 0ULL;
+    int32_t  fd     = -1;
+    bool     is_rpc = false;
+    bool     d_map  = false;
+    bool     v_map  = false;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->dsp_open) {
+#ifdef RPCMEM_FLAG_CACHED
+        const uint32_t sflags = RPCMEM_FLAG_CACHED;
+#else
+        const uint32_t sflags = RPCMEM_DEFAULT_FLAGS;
+#endif
+        void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, sflags, total_b);
+        if (!rp) return Q4_ERR_OOM_VTCM;
+        int rfd = rpcmem_to_fd(rp);
+        if (fastrpc_mmap(CDSP_DOMAIN_ID, rfd, rp, 0, total_b, FASTRPC_MAP_FD) != 0) {
+            rpcmem_free(rp);
+            return Q4_ERR_OOM_VTCM;
+        }
+        int32_t mrc = -1;
+        uint64 sva = 0ULL, spa = 0ULL;
+        if (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) != 0 || mrc != 0 || sva == 0ULL) {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, total_b);
+            rpcmem_free(rp);
+            return Q4_ERR_OOM_VTCM;
+        }
+        memset(rp, 0, total_b);
+        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(rfd, true);
+        host_p = (uint8_t *)rp;
+        dsp_va = (uint64_t)sva;
+        fd     = rfd;
+        is_rpc = true;
+        d_map  = true;
+        v_map  = true;
+    }
+#endif
+    if (!host_p) {
+        host_p = (uint8_t *)agent_alloc_aligned_zero(128u, total_b);
+        if (!host_p) return Q4_ERR_OOM_VTCM;
+        dsp_va = (uint64_t)(uintptr_t)host_p;
+    }
+
+    ar->allocated        = true;
+    ar->slot_id          = slot_id;
+    ar->host_ptr         = host_p;
+    ar->dsp_va           = dsp_va;
+    ar->total_bytes      = total_b;
+    ar->dmabuf_fd        = fd;
+    ar->is_rpcmem        = is_rpc;
+    ar->dsp_mapped       = d_map;
+    ar->va_mapped        = v_map;
+    ar->gdn_s_off        = gdn_off;
+    ar->conv_hist_off    = conv_off;
+    ar->qsa_kv_off       = kv_off;
+    ar->qsa_kv_scale_off = sc_off;
+    ar->df_kv_ring_off   = df_off;
+    ar->r_mid_off        = rmid_off;
+    ar->max_k_tokens     = eff_k;
+    ar->max_ctx_len      = eff_ctx;
+    ar->kv_format        = eff_fmt;
+    ar->slot_flags       = slot_flags;
+
+    q4_agent_slot_desc_t *sd = &agent_slot_table_internal(eng)[slot_id];
+    memset(sd, 0, sizeof(*sd));
+    sd->slot_id            = slot_id;
+    sd->priority           = priority;
+    sd->state              = Q4_AGENT_SLOT_HOT_RESIDENT;
+    sd->flags              = slot_flags;
+    sd->agent_id           = agent_id;
+    sd->gdn_s_vaddr        = dsp_va + gdn_off;
+    sd->gdn_s_bytes        = (uint32_t)gdn_s_b;
+    sd->conv_hist_vaddr    = dsp_va + conv_off;
+    sd->conv_hist_bytes    = (uint32_t)conv_b;
+    sd->qsa_kv_vaddr       = dsp_va + kv_off;
+    sd->qsa_kv_scale_vaddr = (qsa_sc_b > 0ULL) ? (dsp_va + sc_off) : 0ULL;
+    sd->qsa_kv_bytes       = (uint32_t)(qsa_kv_b + qsa_sc_b);
+    sd->df_kv_ring_vaddr   = (df_b > 0ULL) ? (dsp_va + df_off) : 0ULL;
+    sd->r_mid_vaddr        = dsp_va + rmid_off;
+    sd->slot_total_bytes   = (uint64_t)total_b;
+    sd->kv_format          = eff_fmt;
+    sd->max_ctx_len        = eff_ctx;
+    sd->token_pos          = 0u;
+    sd->preempted_at_layer = Q4_AGENT_LAYER_NONE;
+    sd->pending_k_tokens   = 0u;
+    sd->last_active_us     = q4_now_ns() / 1000ULL;
+    q4_arm64_dsb_osh();
+    return Q4_OK;
+}
+
+int q4_engine_agent_slot_reset(q4_engine_t *eng, uint32_t slot_id) {
+    if (!eng || slot_id >= Q4_AGENT_MAX_SLOTS) return Q4_ERR_INVALID_ARG;
+    q4_dsp_agent_slot_arena_t *ar = &eng->agent_dsp.arenas[slot_id];
+    if (!ar->allocated || !ar->host_ptr) return Q4_ERR_NOT_INIT;
+    memset(ar->host_ptr, 0, ar->total_bytes);
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__)
+    if (ar->is_rpcmem && ar->dmabuf_fd >= 0 && !eng->cfg.no_dmabuf_sync) {
+        dmabuf_sync_dir(ar->dmabuf_fd, true);
+    }
+#endif
+    q4_agent_slot_desc_t *sd = &agent_slot_table_internal(eng)[slot_id];
+    sd->state              = Q4_AGENT_SLOT_HOT_RESIDENT;
+    sd->token_pos          = 0u;
+    sd->mtp_seq_len        = 0u;
+    sd->df_ctx_len         = 0u;
+    sd->preempted_at_layer = Q4_AGENT_LAYER_NONE;
+    sd->pending_k_tokens   = 0u;
+    sd->last_active_us     = q4_now_ns() / 1000ULL;
+    q4_arm64_dsb_osh();
+    return Q4_OK;
+}
+
+q4_preempt_ctrl_t *q4_engine_agent_preempt_ctrl(q4_engine_t *eng, uint64_t *out_dsp_va) {
+    if (out_dsp_va) *out_dsp_va = 0ULL;
+    if (!eng || !eng->agent_dsp.ctrl_slab_host) return NULL;
+    if (out_dsp_va) *out_dsp_va = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_PREEMPT;
+    return agent_ctrl_ptr_internal(eng);
+}
+
+q4_agent_slot_desc_t *q4_engine_agent_slot_table(q4_engine_t *eng, uint64_t *out_dsp_va) {
+    if (out_dsp_va) *out_dsp_va = 0ULL;
+    if (!eng || !eng->agent_dsp.ctrl_slab_host) return NULL;
+    if (out_dsp_va) *out_dsp_va = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_SLOTS;
+    return agent_slot_table_internal(eng);
+}
+
+q4_agent_slot_desc_t *q4_engine_agent_slot_desc(q4_engine_t *eng, uint32_t slot_id, uint64_t *out_dsp_va) {
+    if (out_dsp_va) *out_dsp_va = 0ULL;
+    if (!eng || !eng->agent_dsp.ctrl_slab_host || slot_id >= Q4_AGENT_MAX_SLOTS) return NULL;
+    if (out_dsp_va) {
+        *out_dsp_va = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_SLOTS +
+                      (uint64_t)slot_id * sizeof(q4_agent_slot_desc_t);
+    }
+    return &agent_slot_table_internal(eng)[slot_id];
+}
+
+const q4_dsp_agent_slot_arena_t *q4_engine_agent_slot_arena(const q4_engine_t *eng, uint32_t slot_id) {
+    if (!eng || !eng->agent_dsp.initialized || slot_id >= Q4_AGENT_MAX_SLOTS) return NULL;
+    if (!eng->agent_dsp.arenas[slot_id].allocated) return NULL;
+    return &eng->agent_dsp.arenas[slot_id];
+}
+
+void *q4_engine_agent_slot_rmid_ptr(q4_engine_t *eng, uint32_t slot_id, size_t *out_bytes) {
+    if (out_bytes) *out_bytes = 0u;
+    if (!eng || !eng->agent_dsp.initialized || slot_id >= Q4_AGENT_MAX_SLOTS) return NULL;
+    const q4_dsp_agent_slot_arena_t *ar = &eng->agent_dsp.arenas[slot_id];
+    if (!ar->allocated || !ar->host_ptr) return NULL;
+    if (out_bytes) *out_bytes = (size_t)ar->max_k_tokens * 8192u * sizeof(float);
+    return (void *)(ar->host_ptr + ar->r_mid_off);
+}
+
+uint32_t q4_engine_agent_signal_p0_preempt(q4_engine_t *eng,
+                                           uint32_t preempt_reason,
+                                           uint32_t preempt_after_layer) {
+    q4_preempt_ctrl_t *ctrl = agent_ctrl_ptr_internal(eng);
+    if (!ctrl) return 0u;
+    __atomic_store_n(&ctrl->preempt_after_layer, preempt_after_layer, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctrl->preempt_reason, preempt_reason, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctrl->p0_req_timestamp_us, q4_now_ns() / 1000ULL, __ATOMIC_RELAXED);
+    const uint32_t seq = __atomic_add_fetch(&ctrl->p0_interrupt_seq, 1u, __ATOMIC_ACQ_REL);
+    q4_arm64_dsb_osh();
+    return seq;
+}
+
+void q4_engine_agent_signal_cancel_slot(q4_engine_t *eng, uint32_t slot_id) {
+    q4_preempt_ctrl_t *ctrl = agent_ctrl_ptr_internal(eng);
+    if (!ctrl || slot_id >= Q4_AGENT_MAX_SLOTS) return;
+    __atomic_fetch_or(&ctrl->cancel_slot_mask, (1u << slot_id), __ATOMIC_ACQ_REL);
+    q4_arm64_dsb_osh();
+}
+
+void q4_engine_agent_clear_cancel_slot(q4_engine_t *eng, uint32_t slot_id) {
+    q4_preempt_ctrl_t *ctrl = agent_ctrl_ptr_internal(eng);
+    if (!ctrl || slot_id >= Q4_AGENT_MAX_SLOTS) return;
+    __atomic_fetch_and(&ctrl->cancel_slot_mask, ~(1u << slot_id), __ATOMIC_ACQ_REL);
+    q4_arm64_dsb_osh();
+}
+
+/* ---- Deterministic pure CPU-ref fallback matching DSP op=40/41/42 ABI ---- */
+static void cpu_ref_agent_step_layer(q4_agent_slot_desc_t *slot, uint32_t l,
+                                     float *R_k64, uint32_t K, uint32_t pos_start) {
+    float *gdn_acc = slot->gdn_s_vaddr ? (float *)(uintptr_t)slot->gdn_s_vaddr : NULL;
+    float *kv_acc  = slot->qsa_kv_vaddr ? (float *)(uintptr_t)slot->qsa_kv_vaddr : NULL;
+    for (uint32_t t = 0u; t < K; t++) {
+        float *rt = R_k64 + (size_t)t * 64u;
+        const float pos_f = (float)(pos_start + t + 1u) * 0.03125f;
+        const float lay_f = (float)(l + 1u) * 0.125f;
+        float prev_s = gdn_acc ? gdn_acc[(size_t)l * 64u] : 0.0f;
+        for (uint32_t d = 0u; d < 64u; d++) {
+            float s = gdn_acc ? gdn_acc[(size_t)l * 64u + d] : 0.0f;
+            float v = rt[d] * (0.9375f + 0.0005f * (float)d) + 0.125f * s + 0.015625f * pos_f * lay_f;
+            v += 0.03125f * rt[(d + 7u) & 63u] + 0.015625f * prev_s;
+            v = tanhf(v);
+            rt[d] = v;
+            if (gdn_acc) gdn_acc[(size_t)l * 64u + d] = 0.75f * s + 0.25f * v;
+            if (kv_acc && l == 3u && (pos_start + t) < slot->max_ctx_len) {
+                kv_acc[(size_t)(pos_start + t) * 64u + d] = v;
+            }
+        }
+    }
+}
+
+static void cpu_ref_agent_emit_logits(const float *R_k64, uint32_t K, uint32_t vocab,
+                                      uint32_t all_logits, float *out_logits,
+                                      uint32_t *out_tok, float *out_top1) {
+    const uint32_t rows = all_logits ? K : 1u;
+    const uint32_t r0   = all_logits ? 0u : (K - 1u);
+    uint32_t best_t = 0u;
+    float    best_v = -1e30f;
+    for (uint32_t r = 0u; r < rows; r++) {
+        const float *rt = R_k64 + (size_t)(r0 + r) * 64u;
+        uint32_t bt = 0u;
+        float    bv = -1e30f;
+        for (uint32_t v = 0u; v < vocab; v++) {
+            const float a = rt[v & 63u];
+            const float b = rt[(v * 13u + 5u) & 63u];
+            const float lg = a * (1.0f + 0.01f * (float)(v & 31u)) - 0.5f * b;
+            if (out_logits) out_logits[(size_t)r * vocab + v] = lg;
+            if (lg > bv) { bv = lg; bt = v; }
+        }
+        best_t = bt;
+        best_v = bv;
+    }
+    if (out_tok)  *out_tok  = best_t;
+    if (out_top1) *out_top1 = best_v;
+}
+
+static void cpu_ref_agent_init_R(float *R_k64, uint32_t K, uint64_t embd_in_va, uint64_t tokens_va) {
+    memset(R_k64, 0, (size_t)K * 64u * sizeof(float));
+    if (embd_in_va != 0ULL) {
+        const float *emb = (const float *)(uintptr_t)embd_in_va;
+        for (uint32_t t = 0u; t < K; t++) {
+            memcpy(R_k64 + (size_t)t * 64u, emb + (size_t)t * Q4_HIDDEN_SIZE, 64u * sizeof(float));
+        }
+    } else if (tokens_va != 0ULL) {
+        const uint32_t *toks = (const uint32_t *)(uintptr_t)tokens_va;
+        for (uint32_t t = 0u; t < K; t++) {
+            uint32_t s = toks[t] * 2654435761u + 17u;
+            for (uint32_t d = 0u; d < 64u; d++) {
+                s = s * 1664525u + 1013904223u;
+                R_k64[(size_t)t * 64u + d] = (float)(int16_t)(s >> 16) * (1.0f / 32768.0f);
+            }
+        }
+    }
+}
+
+static int cpu_ref_agent_run_single(q4_engine_t *eng, q4_agent_slot_desc_t *slot,
+                                    uint32_t start_l, uint32_t end_l_excl, uint32_t K,
+                                    uint32_t pos_start, bool resume_from_rmid,
+                                    uint64_t embd_in_va, uint64_t tokens_va,
+                                    uint32_t step_flags, uint64_t logits_out_va,
+                                    uint64_t out_tokens_va, q4_cpl_t *cpl) {
+    if (!slot || K == 0u || K > 16u) return Q4_ERR_INVALID_ARG;
+    const uint32_t nl = (agent_engine_n_layers(eng) < 8u) ? agent_engine_n_layers(eng) : 4u;
+    if (end_l_excl == 0u || end_l_excl > nl) end_l_excl = nl;
+    float R[16u * 64u];
+    if (resume_from_rmid) {
+        if (slot->r_mid_vaddr == 0ULL) return Q4_ERR_INVALID_ARG;
+        memcpy(R, (const void *)(uintptr_t)slot->r_mid_vaddr, (size_t)K * 64u * sizeof(float));
+    } else {
+        cpu_ref_agent_init_R(R, K, embd_in_va, tokens_va);
+    }
+
+    q4_preempt_ctrl_t *ctrl = eng->agent_dsp.cpu_ref_preempt_ctrl;
+    for (uint32_t l = start_l; l < end_l_excl; l++) {
+        cpu_ref_agent_step_layer(slot, l, R, K, pos_start);
+        if (ctrl) {
+            __atomic_store_n(&ctrl->dsp_current_layer, l, __ATOMIC_RELEASE);
+            const uint32_t iseq  = __atomic_load_n(&ctrl->p0_interrupt_seq, __ATOMIC_ACQUIRE);
+            const uint32_t aseq  = __atomic_load_n(&ctrl->yield_ack_seq, __ATOMIC_RELAXED);
+            const uint32_t cmask = __atomic_load_n(&ctrl->cancel_slot_mask, __ATOMIC_ACQUIRE);
+            const uint32_t cut_l = __atomic_load_n(&ctrl->preempt_after_layer, __ATOMIC_RELAXED);
+            const bool is_can = ((cmask & (1u << slot->slot_id)) != 0u);
+            const bool is_yld = (iseq != aseq && (cut_l == Q4_AGENT_LAYER_NONE || l >= cut_l));
+            if (is_can || is_yld) {
+                if (is_can) {
+                    slot->state              = Q4_AGENT_SLOT_CANCELLED;
+                    slot->preempted_at_layer = l;
+                    slot->pending_k_tokens   = 0u;
+                } else {
+                    if (slot->r_mid_vaddr == 0ULL) return Q4_ERR_INVALID_ARG;
+                    memcpy((void *)(uintptr_t)slot->r_mid_vaddr, R, (size_t)K * 64u * sizeof(float));
+                    slot->preempted_at_layer = l;
+                    slot->pending_k_tokens   = K;
+                    slot->state              = Q4_AGENT_SLOT_PREEMPTED;
+                    slot->flags             |= Q4_AGENT_SLOT_FLAG_DIRTY_Q4PC;
+                }
+                __atomic_store_n(&ctrl->preempted_slot_id, slot->slot_id, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctrl->preempted_at_layer, l, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctrl->active_slot_id, Q4_AGENT_SLOT_NONE, __ATOMIC_RELEASE);
+                ctrl->total_preemptions++;
+                if (iseq != aseq) __atomic_store_n(&ctrl->yield_ack_seq, iseq, __ATOMIC_RELEASE);
+                if (cpl) {
+                    cpl->status     = Q4_AGENT_STATUS_PREEMPTED;
+                    cpl->out_val[0] = slot->slot_id;
+                    cpl->out_val[1] = l;
+                    cpl->out_val[2] = K;
+                    cpl->out_val[3] = is_can ? Q4_AGENT_SLOT_CANCELLED : Q4_AGENT_SLOT_PREEMPTED;
+                }
+                return Q4_AGENT_STATUS_PREEMPTED;
+            }
+        }
+    }
+
+    slot->token_pos          = pos_start + K;
+    slot->preempted_at_layer = Q4_AGENT_LAYER_NONE;
+    slot->pending_k_tokens   = 0u;
+    slot->state              = Q4_AGENT_SLOT_ACTIVE;
+
+    const uint32_t vocab = agent_engine_vocab(eng);
+    uint32_t best_t = 0u;
+    float    best_v = 0.0f;
+    if ((step_flags & Q4_STEP_FLAG_COMPUTE_LOGITS) || logits_out_va != 0ULL) {
+        cpu_ref_agent_emit_logits(R, K, vocab, (step_flags & Q4_STEP_FLAG_ALL_LOGITS) ? 1u : 0u,
+                                  (float *)(uintptr_t)logits_out_va, &best_t, &best_v);
+        if (out_tokens_va != 0ULL) {
+            uint32_t *ot = (uint32_t *)(uintptr_t)out_tokens_va;
+            ot[0] = best_t;
+        }
+        if (cpl) {
+            cpl->n_out          = 1u;
+            cpl->flags         |= Q4_CPL_FLAG_GREEDY_INLINE;
+            cpl->greedy_toks[0] = best_t;
+            cpl->out_val[0]     = best_t;
+            cpl->out_seq_len    = slot->token_pos;
+        }
+    }
+    if (cpl) cpl->status = Q4_OK;
+    return Q4_OK;
+}
+
+static int cpu_ref_agent_run_microbatch(q4_engine_t *eng, const q4_microbatch_req_t *req,
+                                        uint32_t step_flags, q4_cpl_t *cpl) {
+    if (!req || req->magic != Q4_AGENT_POOL_MAGIC ||
+        req->abi_version != Q4_AGENT_POOL_ABI_VERSION ||
+        req->batch_b == 0u || req->batch_b > Q4_AGENT_MAX_MICROBATCH ||
+        req->slot_table_va == 0ULL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t B  = req->batch_b;
+    const uint32_t nl = (agent_engine_n_layers(eng) < 8u) ? agent_engine_n_layers(eng) : 4u;
+    q4_agent_slot_desc_t *stbl = (q4_agent_slot_desc_t *)(uintptr_t)req->slot_table_va;
+    q4_preempt_ctrl_t    *ctrl = req->preempt_ctrl_va
+                               ? (q4_preempt_ctrl_t *)(uintptr_t)req->preempt_ctrl_va
+                               : eng->agent_dsp.cpu_ref_preempt_ctrl;
+    const bool allow_pre = ((req->req_flags & Q4_MB_REQ_FLAG_ALLOW_PREEMPT) != 0u && ctrl != NULL);
+
+    uint32_t start_l  = req->start_layer;
+    uint32_t end_incl = (req->end_layer < nl) ? req->end_layer : (nl - 1u);
+    uint32_t loop_end = (start_l == nl) ? nl : (end_incl + 1u);
+    if (start_l > nl || start_l > loop_end || loop_end > nl) return Q4_ERR_INVALID_ARG;
+
+    float R[Q4_AGENT_MAX_MICROBATCH][16u * 64u];
+    uint32_t pos_b[Q4_AGENT_MAX_MICROBATCH];
+    for (uint32_t b = 0u; b < B; b++) {
+        const q4_microbatch_entry_t *e = &req->entries[b];
+        if (e->slot_id >= Q4_AGENT_MAX_SLOTS || e->k_tokens == 0u || e->k_tokens > 16u) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        q4_agent_slot_desc_t *sb = &stbl[e->slot_id];
+        pos_b[b] = sb->token_pos;
+        if ((e->entry_flags & Q4_MB_ENTRY_FLAG_RESUME_MID_LAYER) || start_l > 0u) {
+            if (sb->r_mid_vaddr == 0ULL) return Q4_ERR_INVALID_ARG;
+            memcpy(R[b], (const void *)(uintptr_t)sb->r_mid_vaddr, (size_t)e->k_tokens * 64u * sizeof(float));
+        } else {
+            cpu_ref_agent_init_R(R[b], e->k_tokens, e->embd_in_va, e->token_ids_va);
+        }
+    }
+
+    for (uint32_t l = start_l; l < loop_end; l++) {
+        for (uint32_t b = 0u; b < B; b++) {
+            const q4_microbatch_entry_t *e = &req->entries[b];
+            cpu_ref_agent_step_layer(&stbl[e->slot_id], l, R[b], e->k_tokens, pos_b[b]);
+        }
+        if (allow_pre) {
+            __atomic_store_n(&ctrl->dsp_current_layer, l, __ATOMIC_RELEASE);
+            const uint32_t iseq  = __atomic_load_n(&ctrl->p0_interrupt_seq, __ATOMIC_ACQUIRE);
+            const uint32_t aseq  = __atomic_load_n(&ctrl->yield_ack_seq, __ATOMIC_RELAXED);
+            const uint32_t cmask = __atomic_load_n(&ctrl->cancel_slot_mask, __ATOMIC_ACQUIRE);
+            const uint32_t cut_l = __atomic_load_n(&ctrl->preempt_after_layer, __ATOMIC_RELAXED);
+            uint32_t amask = 0u;
+            for (uint32_t b = 0u; b < B; b++) amask |= (1u << req->entries[b].slot_id);
+            const bool any_can = ((cmask & amask) != 0u);
+            const bool is_yld  = (iseq != aseq && (cut_l == Q4_AGENT_LAYER_NONE || l >= cut_l));
+            if (any_can || is_yld) {
+                for (uint32_t b = 0u; b < B; b++) {
+                    q4_agent_slot_desc_t *sb = &stbl[req->entries[b].slot_id];
+                    if ((cmask & (1u << sb->slot_id)) != 0u) {
+                        sb->state              = Q4_AGENT_SLOT_CANCELLED;
+                        sb->preempted_at_layer = l;
+                        sb->pending_k_tokens   = 0u;
+                    } else {
+                        if (sb->r_mid_vaddr == 0ULL) return Q4_ERR_INVALID_ARG;
+                        memcpy((void *)(uintptr_t)sb->r_mid_vaddr, R[b],
+                               (size_t)req->entries[b].k_tokens * 64u * sizeof(float));
+                        sb->preempted_at_layer = l;
+                        sb->pending_k_tokens   = req->entries[b].k_tokens;
+                        sb->state              = Q4_AGENT_SLOT_PREEMPTED;
+                        sb->flags             |= Q4_AGENT_SLOT_FLAG_DIRTY_Q4PC;
+                    }
+                }
+                __atomic_store_n(&ctrl->preempted_slot_id, req->entries[0].slot_id, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctrl->preempted_at_layer, l, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctrl->active_slot_id, Q4_AGENT_SLOT_NONE, __ATOMIC_RELEASE);
+                ctrl->total_preemptions++;
+                if (iseq != aseq) __atomic_store_n(&ctrl->yield_ack_seq, iseq, __ATOMIC_RELEASE);
+                if (cpl) {
+                    cpl->status     = Q4_AGENT_STATUS_PREEMPTED;
+                    cpl->out_val[0] = req->entries[0].slot_id;
+                    cpl->out_val[1] = l;
+                    cpl->out_val[2] = req->total_k;
+                    cpl->out_val[3] = any_can ? Q4_AGENT_SLOT_CANCELLED : Q4_AGENT_SLOT_PREEMPTED;
+                }
+                return Q4_AGENT_STATUS_PREEMPTED;
+            }
+        }
+    }
+
+    const uint32_t vocab = agent_engine_vocab(eng);
+    uint32_t emit_i = 0u;
+    for (uint32_t b = 0u; b < B; b++) {
+        const q4_microbatch_entry_t *e = &req->entries[b];
+        q4_agent_slot_desc_t *sb = &stbl[e->slot_id];
+        if (!(e->entry_flags & Q4_MB_ENTRY_FLAG_NON_MUTATING)) {
+            sb->token_pos = pos_b[b] + e->k_tokens;
+        }
+        sb->preempted_at_layer = Q4_AGENT_LAYER_NONE;
+        sb->pending_k_tokens   = 0u;
+        sb->state              = (b + 1u == B) ? Q4_AGENT_SLOT_ACTIVE : Q4_AGENT_SLOT_HOT_RESIDENT;
+        if ((req->req_flags & Q4_MB_REQ_FLAG_RUN_LM_HEAD) || (e->entry_flags & Q4_MB_ENTRY_FLAG_EMIT_LOGITS)) {
+            uint32_t bt = 0u; float bv = 0.0f;
+            cpu_ref_agent_emit_logits(R[b], e->k_tokens, vocab,
+                                      (step_flags & Q4_STEP_FLAG_ALL_LOGITS) ? 1u : 0u,
+                                      (float *)(uintptr_t)e->logits_out_va, &bt, &bv);
+            if (cpl && emit_i < 8u) {
+                cpl->flags              |= Q4_CPL_FLAG_GREEDY_INLINE;
+                cpl->greedy_toks[emit_i] = bt;
+                if (emit_i < 4u) cpl->out_val[emit_i] = bt;
+            }
+            emit_i++;
+        }
+    }
+    if (cpl) {
+        cpl->n_out  = emit_i;
+        cpl->status = Q4_OK;
+    }
+    return Q4_OK;
+}
+
+int q4_dsp_agent_slot_bind(q4_engine_t *eng,
+                           uint32_t slot_id,
+                           const q4_agent_slot_desc_t *slot_or_table_opt,
+                           bool is_full_table,
+                           uint64_t preempt_ctrl_va,
+                           q4_cpl_t *out_cpl) {
+    if (!eng || slot_id >= Q4_AGENT_MAX_SLOTS) return Q4_ERR_INVALID_ARG;
+    q4_cmd_t cmd; q4_cpl_t cpl;
+    memset(&cmd, 0, sizeof(cmd));
+    memset(&cpl, 0, sizeof(cpl));
+    cmd.opcode = Q4_OP_AGENT_SLOT_BIND;
+    cmd.arg[0] = (uint64_t)slot_id;
+    cmd.arg[1] = preempt_ctrl_va;
+    cmd.arg[2] = is_full_table ? 1ULL : 0ULL;
+
+    if (slot_or_table_opt == NULL) {
+        if (!eng->agent_dsp.initialized) return Q4_ERR_NOT_INIT;
+        cmd.aux_vaddr = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_SLOTS;
+        cmd.arg[2]    = 1ULL;
+    } else if (eng->dsp_ring_active && eng->agent_dsp.initialized) {
+        /* Copy caller descriptor(s) into uncached 32-bit DSP VA control slab */
+        q4_agent_slot_desc_t *dst_tbl = agent_slot_table_internal(eng);
+        if (is_full_table) {
+            if (slot_or_table_opt != dst_tbl) {
+                memcpy(dst_tbl, slot_or_table_opt, (size_t)Q4_AGENT_MAX_SLOTS * sizeof(*dst_tbl));
+            }
+            cmd.aux_vaddr = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_SLOTS;
+        } else {
+            if (slot_or_table_opt != &dst_tbl[slot_id]) {
+                dst_tbl[slot_id] = *slot_or_table_opt;
+            }
+            cmd.aux_vaddr = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_SLOTS +
+                            (uint64_t)slot_id * sizeof(*dst_tbl);
+        }
+    } else {
+        cmd.aux_vaddr = (uint64_t)(uintptr_t)slot_or_table_opt;
+    }
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->ring) {
+        q4_arm64_dsb_osh();
+        int rc = eng_ring_submit(eng, &cmd, &cpl, 30000u);
+        q4_arm64_dsb_osh();
+        if (rc == Q4_OK) eng->agent_dsp.active_slot_id = slot_id;
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        int rc = q4_engine_agent_slot_bind
+               ? q4_engine_agent_slot_bind(agent_href_ctx(eng), &cmd, &cpl) : Q4_ERR_BAD_OPCODE;
+        cpl.status = rc;
+        if (rc == Q4_OK) eng->agent_dsp.active_slot_id = slot_id;
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+    /* Pure CPU-ref deterministic fallback */
+    if (preempt_ctrl_va == 0xFFFFFFFFFFFFFFFFULL) {
+        eng->agent_dsp.cpu_ref_preempt_ctrl = NULL;
+    } else if (preempt_ctrl_va != 0ULL) {
+        eng->agent_dsp.cpu_ref_preempt_ctrl = (q4_preempt_ctrl_t *)(uintptr_t)preempt_ctrl_va;
+    }
+    q4_agent_slot_desc_t *p0 = (q4_agent_slot_desc_t *)(uintptr_t)cmd.aux_vaddr;
+    if (!p0) return Q4_ERR_INVALID_ARG;
+    q4_agent_slot_desc_t *slot = NULL;
+    if ((cmd.arg[2] & 1ULL) != 0ULL) {
+        eng->agent_dsp.cpu_ref_slot_table = p0;
+        slot = &p0[slot_id];
+    } else {
+        slot = (p0->slot_id == slot_id) ? p0 : &p0[slot_id];
+    }
+    const uint32_t prev_id = eng->agent_dsp.cpu_ref_bound_slot;
+    if (prev_id < Q4_AGENT_MAX_SLOTS && prev_id != slot_id && eng->agent_dsp.cpu_ref_slot_table) {
+        if (eng->agent_dsp.cpu_ref_slot_table[prev_id].state == Q4_AGENT_SLOT_ACTIVE) {
+            eng->agent_dsp.cpu_ref_slot_table[prev_id].state = Q4_AGENT_SLOT_HOT_RESIDENT;
+        }
+    }
+    slot->state                       = Q4_AGENT_SLOT_ACTIVE;
+    eng->agent_dsp.cpu_ref_bound_slot = slot_id;
+    eng->agent_dsp.active_slot_id     = slot_id;
+    if (eng->agent_dsp.cpu_ref_preempt_ctrl) {
+        __atomic_store_n(&eng->agent_dsp.cpu_ref_preempt_ctrl->active_slot_id, slot_id, __ATOMIC_RELEASE);
+    }
+    cpl.status     = Q4_OK;
+    cpl.out_val[0] = slot->slot_id;
+    cpl.out_val[1] = slot->token_pos;
+    cpl.out_val[2] = slot->preempted_at_layer;
+    cpl.out_val[3] = slot->state;
+    if (out_cpl) *out_cpl = cpl;
+    return Q4_OK;
+}
+
+int q4_dsp_agent_slot_unbind(q4_engine_t *eng, bool clear_preempt_ctrl, q4_cpl_t *out_cpl) {
+    if (!eng) return Q4_ERR_INVALID_ARG;
+    q4_cmd_t cmd; q4_cpl_t cpl;
+    memset(&cmd, 0, sizeof(cmd));
+    memset(&cpl, 0, sizeof(cpl));
+    cmd.opcode    = Q4_OP_AGENT_SLOT_BIND;
+    cmd.aux_vaddr = 0ULL;
+    cmd.arg[0]    = (uint64_t)Q4_AGENT_SLOT_NONE;
+    cmd.arg[1]    = clear_preempt_ctrl ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->ring) {
+        q4_arm64_dsb_osh();
+        int rc = eng_ring_submit(eng, &cmd, &cpl, 30000u);
+        q4_arm64_dsb_osh();
+        if (rc == Q4_OK) eng->agent_dsp.active_slot_id = Q4_AGENT_SLOT_NONE;
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        int rc = q4_engine_agent_slot_bind
+               ? q4_engine_agent_slot_bind(agent_href_ctx(eng), &cmd, &cpl) : Q4_ERR_BAD_OPCODE;
+        cpl.status = rc;
+        if (rc == Q4_OK) eng->agent_dsp.active_slot_id = Q4_AGENT_SLOT_NONE;
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+    if (clear_preempt_ctrl) eng->agent_dsp.cpu_ref_preempt_ctrl = NULL;
+    const uint32_t prev_id = eng->agent_dsp.cpu_ref_bound_slot;
+    if (prev_id < Q4_AGENT_MAX_SLOTS && eng->agent_dsp.cpu_ref_slot_table) {
+        if (eng->agent_dsp.cpu_ref_slot_table[prev_id].state == Q4_AGENT_SLOT_ACTIVE) {
+            eng->agent_dsp.cpu_ref_slot_table[prev_id].state = Q4_AGENT_SLOT_HOT_RESIDENT;
+        }
+    }
+    eng->agent_dsp.cpu_ref_bound_slot = Q4_AGENT_SLOT_NONE;
+    eng->agent_dsp.active_slot_id     = Q4_AGENT_SLOT_NONE;
+    if (eng->agent_dsp.cpu_ref_preempt_ctrl) {
+        __atomic_store_n(&eng->agent_dsp.cpu_ref_preempt_ctrl->active_slot_id,
+                         Q4_AGENT_SLOT_NONE, __ATOMIC_RELEASE);
+    }
+    cpl.status     = Q4_OK;
+    cpl.out_val[0] = Q4_AGENT_SLOT_NONE;
+    if (out_cpl) *out_cpl = cpl;
+    return Q4_OK;
+}
+
+int q4_dsp_agent_microbatch(q4_engine_t *eng,
+                            const q4_microbatch_req_t *req,
+                            uint32_t step_flags,
+                            uint64_t extra_arg7,
+                            uint64_t hidden_out_va,
+                            q4_cpl_t *out_cpl) {
+    if (!eng || !req) return Q4_ERR_INVALID_ARG;
+    if (req->magic != Q4_AGENT_POOL_MAGIC ||
+        req->abi_version != Q4_AGENT_POOL_ABI_VERSION ||
+        req->batch_b == 0u || req->batch_b > Q4_AGENT_MAX_MICROBATCH) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    q4_cmd_t cmd; q4_cpl_t cpl;
+    memset(&cmd, 0, sizeof(cmd));
+    memset(&cpl, 0, sizeof(cpl));
+    cmd.opcode           = Q4_OP_AGENT_MICROBATCH;
+    cmd.flags            = step_flags;
+    cmd.arg[7]           = extra_arg7;
+    cmd.hidden_out_vaddr = hidden_out_va;
+    cmd.accel_mask       = Q4_ACCEL_NPU_DEFAULT;
+    if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
+        eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
+        cmd.moe_top_k    = eng->moe_top_k;
+        cmd.moe_norm_cal = eng->moe_norm_cal;
+        cmd.moe_k_train  = eng->moe_k_train;
+    }
+
+    if (eng->dsp_ring_active && eng->agent_dsp.initialized) {
+        q4_microbatch_req_t *dst = agent_mreq_stage_internal(eng);
+        if (req != dst) *dst = *req;
+        cmd.aux_vaddr = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_MREQ;
+    } else {
+        cmd.aux_vaddr = (uint64_t)(uintptr_t)req;
+    }
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->ring) {
+        q4_arm64_dsb_osh();
+        int rc = eng_ring_submit(eng, &cmd, &cpl, 120000u);
+        q4_ecache_release_dma40_pins(eng->ecache);
+        accum_dsp_prof(eng, &cpl.prof);
+        q4_arm64_dsb_osh();
+        if (rc != Q4_OK && rc != Q4_AGENT_STATUS_PREEMPTED) {
+            log_dsp_cmd_fail(eng, "Q4_OP_AGENT_MICROBATCH", &cmd, rc, &cpl);
+        }
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        int rc = q4_engine_agent_microbatch
+               ? q4_engine_agent_microbatch(agent_href_ctx(eng), &cmd, &cpl) : Q4_ERR_BAD_OPCODE;
+        cpl.status = rc;
+        accum_dsp_prof(eng, &cpl.prof);
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+    int rc = cpu_ref_agent_run_microbatch(eng, req, step_flags, &cpl);
+    if (out_cpl) *out_cpl = cpl;
+    return rc;
+}
+
+int q4_dsp_agent_resume_layer(q4_engine_t *eng,
+                              uint32_t slot_id,
+                              const void *slot_or_mreq_opt,
+                              bool is_microbatch,
+                              uint32_t batch_k,
+                              uint32_t pos_start,
+                              uint32_t end_layer,
+                              uint32_t step_flags,
+                              uint64_t logits_out_va,
+                              uint64_t hidden_out_va,
+                              uint64_t out_tokens_va,
+                              q4_cpl_t *out_cpl) {
+    if (!eng) return Q4_ERR_INVALID_ARG;
+    if (!is_microbatch && slot_id >= Q4_AGENT_MAX_SLOTS) return Q4_ERR_INVALID_ARG;
+
+    q4_cmd_t cmd; q4_cpl_t cpl;
+    memset(&cmd, 0, sizeof(cmd));
+    memset(&cpl, 0, sizeof(cpl));
+    cmd.opcode           = Q4_OP_AGENT_RESUME_LAYER;
+    cmd.batch_k          = batch_k;
+    cmd.pos_start        = pos_start;
+    cmd.end_layer        = (uint16_t)end_layer;
+    cmd.flags            = step_flags;
+    cmd.accel_mask       = Q4_ACCEL_NPU_DEFAULT;
+    cmd.logits_out_vaddr = logits_out_va;
+    cmd.hidden_out_vaddr = hidden_out_va;
+    cmd.out_tokens_vaddr = out_tokens_va;
+    if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
+        eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
+        cmd.moe_top_k    = eng->moe_top_k;
+        cmd.moe_norm_cal = eng->moe_norm_cal;
+        cmd.moe_k_train  = eng->moe_k_train;
+    }
+
+    if (is_microbatch) {
+        const q4_microbatch_req_t *mreq = (const q4_microbatch_req_t *)slot_or_mreq_opt;
+        if (!mreq || mreq->magic != Q4_AGENT_POOL_MAGIC) return Q4_ERR_INVALID_ARG;
+        if (eng->dsp_ring_active && eng->agent_dsp.initialized) {
+            q4_microbatch_req_t *dst = agent_mreq_stage_internal(eng);
+            if (mreq != dst) *dst = *mreq;
+            cmd.aux_vaddr = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_MREQ;
+        } else {
+            cmd.aux_vaddr = (uint64_t)(uintptr_t)mreq;
+        }
+    } else {
+        cmd.arg[0] = (uint64_t)slot_id;
+        if (slot_or_mreq_opt == NULL) {
+            if (!eng->agent_dsp.initialized) return Q4_ERR_NOT_INIT;
+            cmd.aux_vaddr = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_SLOTS +
+                            (uint64_t)slot_id * sizeof(q4_agent_slot_desc_t);
+        } else if (eng->dsp_ring_active && eng->agent_dsp.initialized) {
+            q4_agent_slot_desc_t *dst_tbl = agent_slot_table_internal(eng);
+            const q4_agent_slot_desc_t *src = (const q4_agent_slot_desc_t *)slot_or_mreq_opt;
+            if (src != &dst_tbl[slot_id]) dst_tbl[slot_id] = *src;
+            cmd.aux_vaddr = eng->agent_dsp.ctrl_slab_dsp_va + Q4_AGENT_CTRL_OFF_SLOTS +
+                            (uint64_t)slot_id * sizeof(q4_agent_slot_desc_t);
+        } else {
+            cmd.aux_vaddr = (uint64_t)(uintptr_t)slot_or_mreq_opt;
+        }
+    }
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->ring) {
+        q4_arm64_dsb_osh();
+        int rc = eng_ring_submit(eng, &cmd, &cpl, 120000u);
+        q4_ecache_release_dma40_pins(eng->ecache);
+        accum_dsp_prof(eng, &cpl.prof);
+        q4_arm64_dsb_osh();
+        if (rc != Q4_OK && rc != Q4_AGENT_STATUS_PREEMPTED) {
+            log_dsp_cmd_fail(eng, "Q4_OP_AGENT_RESUME_LAYER", &cmd, rc, &cpl);
+        }
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        int rc = q4_engine_agent_resume_layer
+               ? q4_engine_agent_resume_layer(agent_href_ctx(eng), &cmd, &cpl) : Q4_ERR_BAD_OPCODE;
+        cpl.status = rc;
+        accum_dsp_prof(eng, &cpl.prof);
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+    if (is_microbatch) {
+        int rc = cpu_ref_agent_run_microbatch(eng, (const q4_microbatch_req_t *)slot_or_mreq_opt,
+                                              step_flags, &cpl);
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+    q4_agent_slot_desc_t *slot = (q4_agent_slot_desc_t *)(uintptr_t)cmd.aux_vaddr;
+    if (!slot || slot->state != Q4_AGENT_SLOT_PREEMPTED || slot->r_mid_vaddr == 0ULL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t rk = (batch_k > 0u) ? batch_k : slot->pending_k_tokens;
+    const uint32_t rp = (pos_start > 0u || slot->token_pos == 0u) ? pos_start : slot->token_pos;
+    const uint32_t rl = slot->preempted_at_layer + 1u;
+    int rc = cpu_ref_agent_run_single(eng, slot, rl, end_layer, rk, rp, true,
+                                      0ULL, 0ULL, step_flags, logits_out_va, out_tokens_va, &cpl);
+    if (out_cpl) *out_cpl = cpl;
+    return rc;
+}
+
+int q4_dsp_agent_forward_bound(q4_engine_t *eng,
+                               uint32_t batch_k,
+                               uint32_t pos_start,
+                               uint32_t step_flags,
+                               uint64_t tokens_va,
+                               uint64_t embd_in_va,
+                               uint64_t ple_emb_va,
+                               uint64_t logits_out_va,
+                               uint64_t hidden_out_va,
+                               uint64_t out_tokens_va,
+                               q4_cpl_t *out_cpl) {
+    if (!eng || batch_k == 0u) return Q4_ERR_INVALID_ARG;
+    q4_cmd_t cmd; q4_cpl_t cpl;
+    memset(&cmd, 0, sizeof(cmd));
+    memset(&cpl, 0, sizeof(cpl));
+    cmd.opcode           = Q4_OP_FORWARD_TRUNK;
+    cmd.batch_k          = batch_k;
+    cmd.pos_start        = pos_start;
+    cmd.flags            = step_flags | (eng->cfg.hmx_dense_low_m ? Q4_STEP_FLAG_HMX_DENSE_LOW_M : 0u);
+    cmd.accel_mask       = Q4_ACCEL_NPU_DEFAULT;
+    cmd.tokens_vaddr     = tokens_va;
+    cmd.embd_in_vaddr    = embd_in_va;
+    cmd.ple_emb_vaddr    = ple_emb_va;
+    cmd.logits_out_vaddr = logits_out_va;
+    cmd.hidden_out_vaddr = hidden_out_va;
+    cmd.out_tokens_vaddr = out_tokens_va;
+    if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
+        eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
+        cmd.moe_top_k    = eng->moe_top_k;
+        cmd.moe_norm_cal = eng->moe_norm_cal;
+        cmd.moe_k_train  = eng->moe_k_train;
+    }
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->ring) {
+        q4_arm64_dsb_osh();
+        int rc = eng_ring_submit(eng, &cmd, &cpl, 120000u);
+        q4_ecache_release_dma40_pins(eng->ecache);
+        accum_dsp_prof(eng, &cpl.prof);
+        q4_arm64_dsb_osh();
+        if (rc != Q4_OK && rc != Q4_AGENT_STATUS_PREEMPTED) {
+            log_dsp_cmd_fail(eng, "Q4_OP_FORWARD_TRUNK(bound)", &cmd, rc, &cpl);
+        }
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        int rc = q4_engine_forward_trunk(agent_href_ctx(eng), &cmd, &cpl);
+        cpl.status = rc;
+        accum_dsp_prof(eng, &cpl.prof);
+        if (out_cpl) *out_cpl = cpl;
+        return rc;
+    }
+#endif
+    const uint32_t sid = eng->agent_dsp.cpu_ref_bound_slot;
+    q4_agent_slot_desc_t *tbl = eng->agent_dsp.cpu_ref_slot_table
+                              ? eng->agent_dsp.cpu_ref_slot_table
+                              : agent_slot_table_internal(eng);
+    if (!tbl || sid >= Q4_AGENT_MAX_SLOTS) return Q4_ERR_NOT_INIT;
+    int rc = cpu_ref_agent_run_single(eng, &tbl[sid], 0u, 0u, batch_k, pos_start, false,
+                                      embd_in_va, tokens_va, step_flags, logits_out_va,
+                                      out_tokens_va, &cpl);
+    if (out_cpl) *out_cpl = cpl;
+    return rc;
 }

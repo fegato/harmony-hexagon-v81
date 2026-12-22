@@ -1561,6 +1561,741 @@ class TestPackImageQ4Img(unittest.TestCase):
                 self.assertAlmostEqual(c_c, c_g, places=5)
                 self.assertLess(abs(s_c - s_g), 0.05)
 
+    def _assert_container_alignment_and_zero_naive_w4(
+        self,
+        q4img_path: Path,
+        manifest: Dict[str, object],
+        *,
+        forbid_naive_w4: bool = True,
+    ) -> None:
+        """Verify 128B/4096B alignment on every tensor & plane, and zero naive W4 without SVD-r32."""
+        with open(q4img_path, "rb") as f:
+            hdr = pk.unpack_img_header(f.read(4096))
+            descs = [pk.unpack_img_tensor_desc(f.read(128)) for _ in range(hdr["tensor_count"])]
+        for idx, d in enumerate(descs):
+            self.assertEqual(d["file_offset"] % 4096, 0, f"tensor #{idx} not 4096B aligned")
+            self.assertEqual(d["file_offset"] % 128, 0, f"tensor #{idx} not 128B aligned")
+            if d["qtype"] == pk.Q4_IMG_QT_FP8_E4M3:
+                self.assertEqual(d["plane_off"][1] % 128, 0, f"FP8 tensor #{idx} scales not 128B aligned")
+            elif d["layout_mode"] == pk.Q4_LAYOUT_HVX_TILE32:
+                self.assertEqual(d["plane_off"][1] % 128, 0, f"TILE32 tensor #{idx} plane1 not 128B aligned")
+            if forbid_naive_w4 and d["qtype"] == pk.Q4_QT_HVX_W4_G64:
+                self.assertTrue(
+                    bool(d["flags"] & pk.Q4_IMG_TFLAG_HAS_SVD_LOWRANK),
+                    f"Naive W4_G64 without SVD_LOWRANK forbidden on tensor #{idx}",
+                )
+                self.assertEqual(d["plane_off"][3], 32, f"Expected SVD rank 32 on tensor #{idx}")
+        self.assertEqual(len(manifest["tensors"]), hdr["tensor_count"])
+
+    def test_18_flux3_klein_5b_dual_schema_license_and_photo_profiles(self) -> None:
+        """Verify FLUX 3 Image Klein 5.6B (arch_id=7): Diffusers+Comfy dual-schema, license guard, photo_* profiles."""
+        self.assertEqual(pk.Q4_IMG_ARCH_FLUX3_KLEIN_5B, 7)
+        rng = np.random.default_rng(14491)
+        h, mlp = 512, 1024
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Diffusers Flux3Transformer2DModel schema (mode_blocks + txt_mode_blocks + single_transformer_blocks)
+            diff_dir = Path(td) / "flux3_diffusers"
+            diff_dir.mkdir(parents=True)
+            sd_diff: Dict[str, torch.Tensor] = {
+                "x_embedders.0.weight": _seeded_bf16(rng, (h, 128)),
+                "context_embedder.weight": _seeded_bf16(rng, (h, 1024)),
+                "timestep_embedder.linear_1.weight": _seeded_bf16(rng, (h, 256)),
+                "timestep_embedder.linear_2.weight": _seeded_bf16(rng, (h, h)),
+                "early_stream_modulations.0.linear.weight": _seeded_bf16(rng, (6 * h, h)),
+                "early_stream_modulations.1.linear.weight": _seeded_bf16(rng, (6 * h, h)),
+                "single_stream_modulations.linear.weight": _seeded_bf16(rng, (3 * h, h)),
+                "norm_out.linear.weight": _seeded_bf16(rng, (2 * h, h)),
+                "proj_out.weight": _seeded_bf16(rng, (128, h)),
+            }
+            # 4 double/mode blocks (0,1 = first-2 edge; 2,3 = middle)
+            for b in range(4):
+                mp = f"mode_blocks.{b}"
+                sd_diff[f"{mp}.attn.to_q.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{mp}.attn.to_k.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{mp}.attn.to_v.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{mp}.attn.to_out.0.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{mp}.ff.linear_in.weight"] = _seeded_bf16(rng, (2 * mlp, h))
+                sd_diff[f"{mp}.ff.linear_out.weight"] = _seeded_bf16(rng, (h, mlp))
+                tp = f"txt_mode_blocks.{b}"
+                sd_diff[f"{tp}.attn.to_q.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{tp}.attn.to_k.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{tp}.attn.to_v.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{tp}.attn.to_out.0.weight"] = _seeded_bf16(rng, (h, h))
+                sd_diff[f"{tp}.ff.linear_in.weight"] = _seeded_bf16(rng, (2 * mlp, h))
+                sd_diff[f"{tp}.ff.linear_out.weight"] = _seeded_bf16(rng, (h, mlp))
+            # 6 single blocks (0..3 = middle; 4,5 = last-2 edge)
+            for b in range(6):
+                sp = f"single_transformer_blocks.{b}"
+                sd_diff[f"{sp}.attn.to_qkv_mlp_proj.weight"] = _seeded_bf16(rng, (3 * h + 2 * mlp, h))
+                sd_diff[f"{sp}.attn.to_out.weight"] = _seeded_bf16(rng, (h, h + mlp))
+            save_file(sd_diff, str(diff_dir / "diffusion_pytorch_model.safetensors"))
+            (diff_dir / "config.json").write_text(
+                json.dumps({
+                    "num_attention_heads": 24,
+                    "attention_head_dim": 128,
+                    "mlp_ratio": 3.0,
+                    "in_channels": 128,
+                    "joint_attention_dim": 20480,
+                    "eps": 1e-6,
+                }),
+                encoding="utf-8",
+            )
+
+            # A. photo_fp8 (packs WITHOUT --allow-byom-noncommercial under FLUX-Kommunity-v1.0 (<5M ARR)!)
+            out_fp8 = Path(td) / "flux3_photo_fp8.q4img"
+            m_fp8 = pk.pack_q4img(
+                arch_name="flux3_klein_5b",
+                profile_name="photo_fp8",
+                src_path=diff_dir,
+                out_path=out_fp8,
+                allow_byom_noncommercial=False,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(m_fp8["arch_id"], 7)
+            self.assertEqual(m_fp8["license"], "FLUX-Kommunity-v1.0 (<5M ARR)")
+            self.assertEqual(m_fp8["license_spdx"], "FLUX-Kommunity-v1.0 (<5M ARR)")
+            self.assertEqual(m_fp8["commercial_tier"], "capped_5m_arr")
+            self.assertFalse(m_fp8["commercial_ok"])
+            self.assertEqual(m_fp8["flags"] & pk.Q4_IMG_FLAG_COMMERCIAL_OK, 0)
+            self.assertEqual(m_fp8["fused_qkv_count"], 8)  # 4 blocks * (mode_blocks + txt_mode_blocks)
+            self.assertEqual(m_fp8["n_double_layers"], 4)
+            self.assertEqual(m_fp8["n_single_layers"], 6)
+            self.assertEqual(m_fp8["preview_proj_bytes"], pk.PREVIEW_PROJ_BYTES)
+            with open(out_fp8, "rb") as f:
+                hdr_f3 = pk.unpack_img_header(f.read(4096))
+            self.assertEqual(hdr_f3["hidden_size"], 3072)
+            self.assertEqual(hdr_f3["mlp_dim"], 9216)
+            self.assertEqual(hdr_f3["txt_dim"], 20480)
+            self.assertEqual(hdr_f3["in_channels"], 128)
+            self.assertEqual(hdr_f3["rope_axes_dims"], (32, 32, 32, 32))
+            by_fp8 = {t["name"]: t for t in m_fp8["tensors"]}
+            # First-2 double attn & last-2 single blocks = BF16; first-2 double FFN = Q8_G64; mid = FP8_E4M3
+            self.assertEqual(by_fp8["double_blocks.0.img_attn.qkv.weight"]["qtype"], pk.Q4_QT_BF16)
+            self.assertEqual(by_fp8["double_blocks.1.txt_attn.qkv.weight"]["qtype"], pk.Q4_QT_BF16)
+            self.assertEqual(by_fp8["mode_blocks.0.ff.linear_in.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+            self.assertEqual(by_fp8["double_blocks.2.img_attn.qkv.weight"]["qtype"], pk.Q4_IMG_QT_FP8_E4M3)
+            self.assertEqual(by_fp8["single_transformer_blocks.2.attn.to_qkv_mlp_proj.weight"]["qtype"], pk.Q4_IMG_QT_FP8_E4M3)
+            self.assertEqual(by_fp8["single_transformer_blocks.4.attn.to_qkv_mlp_proj.weight"]["qtype"], pk.Q4_QT_BF16)
+            self.assertEqual(by_fp8["single_transformer_blocks.5.attn.to_out.weight"]["qtype"], pk.Q4_QT_BF16)
+            self._assert_container_alignment_and_zero_naive_w4(out_fp8, m_fp8)
+            v_fp8 = pk.verify_q4img(out_fp8, ref_src_path=diff_dir, verbose=False)
+            self.assertEqual(v_fp8["status"], "PASS")
+            self.assertGreaterEqual(v_fp8["ref_cos_min"], 0.997)
+
+            # License forgery rejection on FLUX-Kommunity-v1.0 (<5M ARR): cannot forge unlimited COMMERCIAL_OK=1!
+            forged_f3 = Path(td) / "flux3_forged_comm.q4img"
+            raw = bytearray(out_fp8.read_bytes())
+            old_flags = struct.unpack_from("<I", raw, 20)[0]
+            struct.pack_into("<I", raw, 20, old_flags | pk.Q4_IMG_FLAG_COMMERCIAL_OK)
+            forged_f3.write_bytes(raw)
+            with self.assertRaises(pk.VerifyError):
+                pk.verify_q4img(forged_f3, verbose=False)
+
+            # B. photo_w6
+            out_w6 = Path(td) / "flux3_photo_w6.q4img"
+            m_w6 = pk.pack_q4img(
+                arch_name="flux3_klein_5b",
+                profile_name="photo_w6",
+                src_path=diff_dir,
+                out_path=out_w6,
+                device_str="cpu",
+                verbose=False,
+            )
+            by_w6 = {t["name"]: t for t in m_w6["tensors"]}
+            self.assertEqual(by_w6["mode_blocks.2.ff.linear_out.weight"]["qtype"], pk.Q4_QT_HVX_W6_G64)
+            self.assertEqual(by_w6["double_blocks.2.img_attn.qkv.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+            self.assertEqual(by_w6["single_transformer_blocks.4.attn.to_out.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+            self._assert_container_alignment_and_zero_naive_w4(out_w6, m_w6)
+            v_w6 = pk.verify_q4img(out_w6, ref_src_path=diff_dir, verbose=False)
+            self.assertEqual(v_w6["status"], "PASS")
+            self.assertGreaterEqual(v_w6["ref_cos_min"], 0.997)
+
+            # C. photo_mixed_svd + determinism check across 2 runs
+            out_svd1 = Path(td) / "flux3_photo_svd_1.q4img"
+            out_svd2 = Path(td) / "flux3_photo_svd_2.q4img"
+            m_svd1 = pk.pack_q4img(
+                arch_name="flux3_klein_5b",
+                profile_name="photo_mixed_svd",
+                src_path=diff_dir,
+                out_path=out_svd1,
+                device_str="cpu",
+                verbose=False,
+            )
+            m_svd2 = pk.pack_q4img(
+                arch_name="flux3_klein_5b",
+                profile_name="photo_mixed_svd",
+                src_path=diff_dir,
+                out_path=out_svd2,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(m_svd1["payload_sha256"], m_svd2["payload_sha256"])
+            self.assertEqual(m_svd1["file_sha256"], m_svd2["file_sha256"])
+            self.assertGreater(m_svd1["svd_tensor_count"], 0)
+            self.assertIn("W4_SVD_R32", m_svd1["counts_by_fmt"])
+            self.assertNotIn("W4_G64", m_svd1["counts_by_fmt"])
+            self._assert_container_alignment_and_zero_naive_w4(out_svd1, m_svd1, forbid_naive_w4=True)
+            self.assertEqual(pk.verify_q4img(out_svd1, ref_src_path=diff_dir, verbose=False)["status"], "PASS")
+
+            # 2. Raw BFL / ComfyUI single-file schema (`double_blocks.*` + `single_blocks.*` + `img_in`/`txt_in`)
+            comfy_src = Path(td) / "flux3_comfy.safetensors"
+            sd_comfy: Dict[str, torch.Tensor] = {
+                "img_in.weight": _seeded_bf16(rng, (h, 128)),
+                "txt_in.weight": _seeded_bf16(rng, (h, 1024)),
+                "time_in.in_layer.weight": _seeded_bf16(rng, (h, 256)),
+                "time_in.out_layer.weight": _seeded_bf16(rng, (h, h)),
+                "final_layer.adaLN_modulation.1.weight": _seeded_bf16(rng, (2 * h, h)),
+                "final_layer.linear.weight": _seeded_bf16(rng, (128, h)),
+            }
+            for b in range(3):
+                sd_comfy[f"double_blocks.{b}.img_attn.qkv.weight"] = _seeded_bf16(rng, (3 * h, h))
+                sd_comfy[f"double_blocks.{b}.img_attn.proj.weight"] = _seeded_bf16(rng, (h, h))
+                sd_comfy[f"double_blocks.{b}.img_mlp.0.weight"] = _seeded_bf16(rng, (2 * mlp, h))
+                sd_comfy[f"double_blocks.{b}.img_mlp.2.weight"] = _seeded_bf16(rng, (h, mlp))
+            for b in range(4):
+                sd_comfy[f"single_blocks.{b}.linear1.weight"] = _seeded_bf16(rng, (3 * h + 2 * mlp, h))
+                sd_comfy[f"single_blocks.{b}.linear2.weight"] = _seeded_bf16(rng, (h, h + mlp))
+            save_file(sd_comfy, str(comfy_src))
+            out_comfy = Path(td) / "flux3_comfy_svd.q4img"
+            m_comfy = pk.pack_q4img(
+                arch_name="flux3_klein_5b",
+                profile_name="photo_mixed_svd",
+                src_path=comfy_src,
+                out_path=out_comfy,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(m_comfy["n_double_layers"], 3)
+            self.assertEqual(m_comfy["n_single_layers"], 4)
+            self.assertTrue(all(t["role_id"] != pk.Q4_IMG_ROLE_UNKNOWN for t in m_comfy["tensors"]))
+            self._assert_container_alignment_and_zero_naive_w4(out_comfy, m_comfy, forbid_naive_w4=True)
+            self.assertEqual(pk.verify_q4img(out_comfy, ref_src_path=comfy_src, verbose=False)["status"], "PASS")
+
+    def test_19_qwen3_vl_4b_te_dual_schema_vision_strip_and_photo_profiles(self) -> None:
+        """Verify Qwen3-VL-4B TE (arch_id=13): HF language_model.* & ComfyUI model.layers.*, vision strip, photo_*."""
+        self.assertEqual(pk.Q4_IMG_ARCH_QWEN3_VL_4B_TE, 13)
+        rng = np.random.default_rng(14492)
+        h, mlp = 512, 1024
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Official HF Qwen/Qwen3-VL-4B-Instruct schema with nested text_config + model.visual.*
+            hf_dir = Path(td) / "qwen3_vl_4b_hf"
+            hf_dir.mkdir(parents=True)
+            sd_hf: Dict[str, torch.Tensor] = {
+                "model.language_model.embed_tokens.weight": _seeded_bf16(rng, (64, h)),
+                "model.language_model.norm.weight": _seeded_bf16(rng, (h,), std=0.2),
+                "lm_head.weight": _seeded_bf16(rng, (64, h)),
+                "model.visual.blocks.0.attn.qkv.weight": _seeded_bf16(rng, (3 * 256, 256)),
+                "model.visual.patch_embed.proj.weight": _seeded_bf16(rng, (256, 3, 2, 16, 16)),
+            }
+            for i in range(6):
+                p = f"model.language_model.layers.{i}"
+                sd_hf[f"{p}.input_layernorm.weight"] = _seeded_bf16(rng, (h,), std=0.2)
+                sd_hf[f"{p}.post_attention_layernorm.weight"] = _seeded_bf16(rng, (h,), std=0.2)
+                sd_hf[f"{p}.self_attn.q_proj.weight"] = _seeded_bf16(rng, (h, h))
+                sd_hf[f"{p}.self_attn.k_proj.weight"] = _seeded_bf16(rng, (256, h))
+                sd_hf[f"{p}.self_attn.v_proj.weight"] = _seeded_bf16(rng, (256, h))
+                sd_hf[f"{p}.self_attn.o_proj.weight"] = _seeded_bf16(rng, (h, h))
+                sd_hf[f"{p}.mlp.gate_proj.weight"] = _seeded_bf16(rng, (mlp, h))
+                sd_hf[f"{p}.mlp.up_proj.weight"] = _seeded_bf16(rng, (mlp, h))
+                sd_hf[f"{p}.mlp.down_proj.weight"] = _seeded_bf16(rng, (h, mlp))
+            save_file(sd_hf, str(hf_dir / "model.safetensors"))
+            (hf_dir / "config.json").write_text(
+                json.dumps({
+                    "model_type": "qwen3_vl",
+                    "text_config": {
+                        "hidden_size": 2560,
+                        "intermediate_size": 9728,
+                        "num_hidden_layers": 36,
+                        "num_attention_heads": 32,
+                        "num_key_value_heads": 8,
+                        "head_dim": 128,
+                        "rope_theta": 5000000,
+                        "rms_norm_eps": 1e-6,
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            for prof in ("photo_fp8", "photo_w6", "photo_mixed_svd"):
+                out_p = Path(td) / f"qwen3_vl_4b_{prof}.q4img"
+                man = pk.pack_q4img(
+                    arch_name="qwen3_vl_4b_te",
+                    profile_name=prof,
+                    src_path=hf_dir,
+                    out_path=out_p,
+                    device_str="cpu",
+                    verbose=False,
+                )
+                self.assertEqual(man["arch_id"], 13)
+                self.assertEqual(man["license"], "Apache-2.0")
+                self.assertTrue(man["commercial_ok"])
+                self.assertEqual(man["commercial_tier"], "unlimited")
+                self.assertEqual(man["dropped_count"], 3)  # lm_head + 2 visual.* keys stripped
+                self.assertEqual(man["n_single_layers"], 6)
+                self._assert_container_alignment_and_zero_naive_w4(out_p, man, forbid_naive_w4=True)
+                vres = pk.verify_q4img(out_p, ref_src_path=hf_dir, verbose=False)
+                self.assertEqual(vres["status"], "PASS")
+                if prof in ("photo_fp8", "photo_w6"):
+                    self.assertGreaterEqual(vres["ref_cos_min"], 0.997)
+                else:
+                    self.assertIn("W4_SVD_R32", man["counts_by_fmt"])
+                    self.assertEqual(man["svd_tensor_count"], 6)  # middle layers 2,3 * (gate, up, down)
+
+            # Check header metadata + O_DIRECT embed_tokens
+            with open(Path(td) / "qwen3_vl_4b_photo_fp8.q4img", "rb") as f:
+                hdr = pk.unpack_img_header(f.read(4096))
+            self.assertEqual(hdr["hidden_size"], 2560)
+            self.assertEqual(hdr["mlp_dim"], 9728)
+            self.assertEqual(hdr["n_heads"], 32)
+            self.assertEqual(hdr["n_kv_heads"], 8)
+            self.assertAlmostEqual(hdr["rope_theta"], 5000000.0, places=1)
+
+            # 2. ComfyUI standalone schema (`model.layers.*`) + deterministic SHA-256
+            comfy_te = Path(td) / "qwen3vl_4b_comfy.safetensors"
+            sd_c = {
+                "model.embed_tokens.weight": _seeded_bf16(rng, (64, h)),
+                "model.norm.weight": _seeded_bf16(rng, (h,), std=0.2),
+                "model.layers.0.self_attn.q_proj.weight": _seeded_bf16(rng, (h, h)),
+                "model.layers.0.mlp.down_proj.weight": _seeded_bf16(rng, (h, mlp)),
+            }
+            save_file(sd_c, str(comfy_te))
+            o1 = Path(td) / "qwen3vl_comfy_1.q4img"
+            o2 = Path(td) / "qwen3vl_comfy_2.q4img"
+            mc1 = pk.pack_q4img(arch_name="qwen3_vl_4b_te", profile_name="photo_w6", src_path=comfy_te, out_path=o1, device_str="cpu", verbose=False)
+            mc2 = pk.pack_q4img(arch_name="qwen3_vl_4b_te", profile_name="photo_w6", src_path=comfy_te, out_path=o2, device_str="cpu", verbose=False)
+            self.assertEqual(mc1["payload_sha256"], mc2["payload_sha256"])
+            self.assertTrue(all(t["role_id"] != pk.Q4_IMG_ROLE_UNKNOWN for t in mc1["tensors"]))
+            self.assertEqual(pk.verify_q4img(o1, ref_src_path=comfy_te, verbose=False)["status"], "PASS")
+
+    def test_20_qwen_image_21_7b_and_z_image_6b_photo_profiles_and_license_policy(self) -> None:
+        """Verify Qwen-Image-2.1 (7B BYOM-NC) & Z-Image (6B Apache-2.0) real HF schemas across photo_* profiles."""
+        rng = np.random.default_rng(14493)
+        with tempfile.TemporaryDirectory() as td:
+            # --- Part A: Qwen-Image-2.1 (7B real HF schema: img_mlp.{gate_layer,proj,out}, modulation.1, split QKV) ---
+            h_q, mlp_q = 512, 1024
+            q21_dir = Path(td) / "qwen_image_21_hf"
+            q21_dir.mkdir(parents=True)
+            sd_q21: Dict[str, torch.Tensor] = {
+                "img_in.weight": _seeded_bf16(rng, (h_q, 64)),
+                "txt_in.in_layer.weight": _seeded_bf16(rng, (h_q, h_q)),
+                "txt_in.out_layer.weight": _seeded_bf16(rng, (h_q, h_q)),
+                "txt_in.text_norm.weight": _seeded_bf16(rng, (h_q,), std=0.2),
+                "modulation.1.weight": _seeded_bf16(rng, (4 * h_q, h_q)),
+                "time_text_embed.timestep_embedder.linear_1.weight": _seeded_bf16(rng, (h_q, 256)),
+                "time_text_embed.timestep_embedder.linear_2.weight": _seeded_bf16(rng, (h_q, h_q)),
+                "norm_out.linear.weight": _seeded_bf16(rng, (2 * h_q, h_q)),
+                "proj_out.weight": _seeded_bf16(rng, (64, h_q)),
+            }
+            for b in range(6):  # blocks 0,1 = first-2; 2,3 = middle; 4,5 = last-2
+                bp = f"transformer_blocks.{b}"
+                sd_q21[f"{bp}.attn.to_q.weight"] = _seeded_bf16(rng, (h_q, h_q))
+                sd_q21[f"{bp}.attn.to_k.weight"] = _seeded_bf16(rng, (h_q, h_q))
+                sd_q21[f"{bp}.attn.to_v.weight"] = _seeded_bf16(rng, (h_q, h_q))
+                sd_q21[f"{bp}.attn.to_out.0.weight"] = _seeded_bf16(rng, (h_q, h_q))
+                sd_q21[f"{bp}.attn.norm_q.weight"] = _seeded_bf16(rng, (128,), std=0.2)
+                sd_q21[f"{bp}.attn.norm_k.weight"] = _seeded_bf16(rng, (128,), std=0.2)
+                sd_q21[f"{bp}.img_mlp.gate_layer.weight"] = _seeded_bf16(rng, (mlp_q, h_q))
+                sd_q21[f"{bp}.img_mlp.proj.weight"] = _seeded_bf16(rng, (mlp_q, h_q))
+                sd_q21[f"{bp}.img_mlp.out.weight"] = _seeded_bf16(rng, (h_q, mlp_q))
+            save_file(sd_q21, str(q21_dir / "diffusion_pytorch_model.safetensors"))
+            (q21_dir / "config.json").write_text(
+                json.dumps({
+                    "attention_head_dim": 128,
+                    "num_attention_heads": 32,
+                    "num_layers": 32,
+                    "mlp_ratio": 3,
+                    "in_channels": 64,
+                    "context_in_dim": 4096,
+                    "eps": 1e-6,
+                }),
+                encoding="utf-8",
+            )
+
+            # Must REFUSE qwen_image_21 without --allow-byom-noncommercial (#1450)
+            with self.assertRaises(pk.LicenseGuardError):
+                pk.pack_q4img(
+                    arch_name="qwen_image_21",
+                    profile_name="photo_fp8",
+                    src_path=q21_dir,
+                    out_path=Path(td) / "q21_blocked.q4img",
+                    allow_byom_noncommercial=False,
+                    device_str="cpu",
+                    verbose=False,
+                )
+
+            for prof in ("photo_fp8", "photo_w6", "photo_mixed_svd"):
+                out_q = Path(td) / f"q21_{prof}.q4img"
+                mq = pk.pack_q4img(
+                    arch_name="qwen_image_21",
+                    profile_name=prof,
+                    src_path=q21_dir,
+                    out_path=out_q,
+                    allow_byom_noncommercial=True,
+                    device_str="cpu",
+                    verbose=False,
+                )
+                self.assertEqual(mq["license"], "BYOM-RESEARCH-NC")
+                self.assertEqual(mq["commercial_tier"], "byom_noncommercial")
+                self.assertFalse(mq["commercial_ok"])
+                self.assertEqual(mq["flags"] & pk.Q4_IMG_FLAG_COMMERCIAL_OK, 0)
+                self.assertEqual(mq["fused_qkv_count"], 6)
+                self.assertTrue(all(t["role_id"] != pk.Q4_IMG_ROLE_UNKNOWN for t in mq["tensors"]))
+                self._assert_container_alignment_and_zero_naive_w4(out_q, mq, forbid_naive_w4=True)
+                vq = pk.verify_q4img(out_q, ref_src_path=q21_dir, verbose=False)
+                self.assertEqual(vq["status"], "PASS")
+                by_q = {t["name"]: t for t in mq["tensors"]}
+                if prof == "photo_fp8":
+                    self.assertGreaterEqual(vq["ref_cos_min"], 0.997)
+                    self.assertEqual(by_q["transformer_blocks.0.attn.qkv.weight"]["qtype"], pk.Q4_QT_BF16)
+                    self.assertEqual(by_q["transformer_blocks.5.attn.to_out.0.weight"]["qtype"], pk.Q4_QT_BF16)
+                    self.assertEqual(by_q["transformer_blocks.0.img_mlp.gate_layer.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+                    self.assertEqual(by_q["transformer_blocks.2.img_mlp.proj.weight"]["qtype"], pk.Q4_IMG_QT_FP8_E4M3)
+                elif prof == "photo_w6":
+                    self.assertGreaterEqual(vq["ref_cos_min"], 0.997)
+                    self.assertEqual(by_q["transformer_blocks.2.img_mlp.gate_layer.weight"]["qtype"], pk.Q4_QT_HVX_W6_G64)
+                    self.assertEqual(by_q["transformer_blocks.2.attn.qkv.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+                    self.assertEqual(by_q["transformer_blocks.4.img_mlp.out.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+                else:
+                    self.assertEqual(mq["svd_tensor_count"], 6)  # blocks 2,3 * (gate_layer, proj, out)
+                    self.assertEqual(by_q["transformer_blocks.2.img_mlp.gate_layer.weight"]["format"], "W4_SVD_R32")
+                    self.assertEqual(by_q["transformer_blocks.2.attn.qkv.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+                    self.assertEqual(by_q["transformer_blocks.5.img_mlp.out.weight"]["qtype"], pk.Q4_QT_HVX_Q8_G64)
+
+            with open(Path(td) / "q21_photo_fp8.q4img", "rb") as f:
+                hdr_q = pk.unpack_img_header(f.read(4096))
+            self.assertEqual(hdr_q["hidden_size"], 4096)
+            self.assertEqual(hdr_q["mlp_dim"], 12288)
+            self.assertEqual(hdr_q["txt_dim"], 4096)
+
+            # --- Part B: Z-Image (6B Base + Turbo, Apache-2.0 COMMERCIAL_OK=1, sd.cpp#2074 o_proj prescale!) ---
+            h_z, mlp_z = 768, 1024  # 768 % 256 == 0, 768 % 512 != 0 (mirrors real h=3840!)
+            zi_dir = Path(td) / "z_image_hf"
+            zi_dir.mkdir(parents=True)
+            sd_zi: Dict[str, torch.Tensor] = {
+                "all_x_embedder.2-1.weight": _seeded_bf16(rng, (h_z, 64)),
+                "cap_embedder.1.weight": _seeded_bf16(rng, (h_z, 512)),
+                "t_embedder.mlp.0.weight": _seeded_bf16(rng, (h_z, 256)),
+                "t_embedder.mlp.2.weight": _seeded_bf16(rng, (h_z, h_z)),
+                "all_final_layer.2-1.adaLN_modulation.1.weight": _seeded_bf16(rng, (2 * h_z, h_z)),
+                "all_final_layer.2-1.linear.weight": _seeded_bf16(rng, (64, h_z)),
+                "context_refiner.0.attention.qkv.weight": _seeded_bf16(rng, (3 * h_z, h_z)),
+                "context_refiner.0.attention.to_out.0.weight": _seeded_bf16(rng, (h_z, h_z)),
+                "context_refiner.0.feed_forward.w2.weight": _seeded_bf16(rng, (h_z, mlp_z)),
+                "noise_refiner.0.feed_forward.w2.weight": _seeded_bf16(rng, (h_z, mlp_z)),
+            }
+            for b in range(6):
+                sd_zi[f"layers.{b}.adaLN_modulation.0.weight"] = _seeded_bf16(rng, (4 * h_z, 256))
+                sd_zi[f"layers.{b}.attention.to_q.weight"] = _seeded_bf16(rng, (h_z, h_z))
+                sd_zi[f"layers.{b}.attention.to_k.weight"] = _seeded_bf16(rng, (h_z, h_z))
+                sd_zi[f"layers.{b}.attention.to_v.weight"] = _seeded_bf16(rng, (h_z, h_z))
+                sd_zi[f"layers.{b}.attention.to_out.0.weight"] = _seeded_bf16(rng, (h_z, h_z))
+                sd_zi[f"layers.{b}.feed_forward.w1.weight"] = _seeded_bf16(rng, (mlp_z, h_z))
+                sd_zi[f"layers.{b}.feed_forward.w3.weight"] = _seeded_bf16(rng, (mlp_z, h_z))
+                sd_zi[f"layers.{b}.feed_forward.w2.weight"] = _seeded_bf16(rng, (h_z, mlp_z))
+            save_file(sd_zi, str(zi_dir / "diffusion_pytorch_model.safetensors"))
+            (zi_dir / "config.json").write_text(
+                json.dumps({
+                    "dim": 3840,
+                    "n_heads": 30,
+                    "n_kv_heads": 30,
+                    "in_channels": 16,
+                    "all_patch_size": [2],
+                    "cap_feat_dim": 2560,
+                    "norm_eps": 1e-5,
+                    "rope_theta": 256.0,
+                }),
+                encoding="utf-8",
+            )
+
+            for prof in ("photo_fp8", "photo_w6", "photo_mixed_svd"):
+                out_z = Path(td) / f"zimage_{prof}.q4img"
+                mz = pk.pack_q4img(
+                    arch_name="z_image",
+                    profile_name=prof,
+                    src_path=zi_dir,
+                    out_path=out_z,
+                    allow_byom_noncommercial=False,
+                    device_str="cpu",
+                    verbose=False,
+                )
+                self.assertEqual(mz["license"], "Apache-2.0")
+                self.assertTrue(mz["commercial_ok"])
+                self.assertEqual(mz["commercial_tier"], "unlimited")
+                self.assertTrue(bool(mz["flags"] & pk.Q4_IMG_FLAG_COMMERCIAL_OK))
+                self.assertTrue(bool(mz["flags"] & pk.Q4_IMG_FLAG_FP32_ADALN))
+                self._assert_container_alignment_and_zero_naive_w4(out_z, mz, forbid_naive_w4=True)
+                vz = pk.verify_q4img(out_z, ref_src_path=zi_dir, verbose=False)
+                self.assertEqual(vz["status"], "PASS")
+                # Check sd.cpp#2074 o_proj 1/16 prescale AND strict BF16+FP32_ACCUM AdaLN on EVERY block!
+                for t in mz["tensors"]:
+                    if t["role_id"] == pk.Q4_IMG_ROLE_SGL_ATTN_OUT:
+                        self.assertTrue(
+                            bool(t["flags"] & pk.Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16),
+                            f"Missing sd.cpp#2074 prescale on {t['name']} ({prof})",
+                        )
+                    if t["role_id"] == pk.Q4_IMG_ROLE_SGL_ADALN:
+                        self.assertEqual(t["qtype"], pk.Q4_QT_BF16)
+                        self.assertTrue(bool(t["flags"] & pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ))
+                if prof in ("photo_fp8", "photo_w6"):
+                    self.assertGreaterEqual(vz["ref_cos_min"], 0.997)
+                else:
+                    self.assertEqual(mz["svd_tensor_count"], 6)  # blocks 2,3 * (w1, w3, w2)
+
+            with open(Path(td) / "zimage_photo_fp8.q4img", "rb") as f:
+                hdr_z = pk.unpack_img_header(f.read(4096))
+            self.assertEqual(hdr_z["hidden_size"], 3840)
+            self.assertEqual(hdr_z["in_channels"], 64)  # 16 * 2 * 2 patchified!
+            self.assertEqual(hdr_z["txt_dim"], 2560)
+            self.assertAlmostEqual(hdr_z["norm_eps"], 1e-5, places=8)
+
+            # Determinism check on z_image photo_mixed_svd
+            out_zd = Path(td) / "zimage_svd_det.q4img"
+            mzd = pk.pack_q4img(arch_name="z_image", profile_name="photo_mixed_svd", src_path=zi_dir, out_path=out_zd, device_str="cpu", verbose=False)
+            mz1 = json.loads((Path(td) / "zimage_photo_mixed_svd.q4img.json").read_text(encoding="utf-8"))
+            self.assertEqual(mzd["payload_sha256"], mz1["payload_sha256"])
+            self.assertEqual(mzd["file_sha256"], mz1["file_sha256"])
+
+    def test_21_full_scale_staged_ram_byte_budgets_and_cli_estimate(self) -> None:
+        """Verify full-scale staged RAM byte budgets (<=7.6 GiB), 0 naive W4, licenses, and --estimate-bytes CLI."""
+        expected_licenses = {
+            "qwen_image_21": ("BYOM-RESEARCH-NC", False),
+            "flux3_klein_5b": ("FLUX-Kommunity-v1.0 (<5M ARR)", False),
+            "z_image": ("Apache-2.0", True),
+            "qwen3_vl_4b_te": ("Apache-2.0", True),
+        }
+        for arch_name, (exp_lic, exp_comm) in expected_licenses.items():
+            prev_bytes = None
+            for prof in ("photo_fp8", "photo_w6", "photo_mixed_svd"):
+                est = pk.estimate_q4img_profile_bytes(arch_name, prof)
+                self.assertEqual(est["license"], exp_lic)
+                self.assertEqual(est["commercial_ok"], exp_comm)
+                self.assertEqual(est["naive_w4_count"], 0, f"{arch_name}/{prof} emitted naive W4!")
+                self.assertLessEqual(est["staged_ram_gib"], 7.6, f"{arch_name}/{prof} exceeded 7.6 GiB staged RAM!")
+                if prof == "photo_mixed_svd":
+                    self.assertGreater(est["svd_w4_count"], 0)
+                if prev_bytes is not None:
+                    self.assertLess(est["resident_ram_bytes"], prev_bytes, f"{arch_name}: expected monotonic size shrink")
+                prev_bytes = est["resident_ram_bytes"]
+                if arch_name in ("qwen_image_21", "z_image") or (arch_name == "flux3_klein_5b" and prof == "photo_fp8"):
+                    self.assertGreaterEqual(est["staged_ram_gib"], 5.0)
+                    self.assertLessEqual(est["staged_ram_gib"], 7.6)
+
+        # CLI --estimate-bytes round-trip check
+        rc = pk.main(["--arch", "flux3_klein_5b", "--profile", "photo_mixed_svd", "--estimate-bytes"])
+        self.assertEqual(rc, 0)
+
+    def test_22_ming_image_02_design_layer_pad_tokens_and_in_channels(self) -> None:
+        """Verify Ming-Image-0.2-Design-Layer FP32->FP8 packing: hdr.in_channels==16, cap_pad_token & x_pad_token slots."""
+        rng = np.random.default_rng(17221)
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "ming_layer_src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            h, mlp, cd, td_dim, th_dim, pd = 256, 512, 256, 256, 256, 64
+            # Use FP32 source tensors matching live HF Ming-Image-0.2-Design-Layer transformer shards
+            def _f32(shape):
+                return torch.from_numpy((rng.standard_normal(shape) * 0.04).astype(np.float32))
+
+            sd = {
+                "all_final_layer.2-1.adaLN_modulation.1.bias": _f32((h,)),
+                "all_final_layer.2-1.adaLN_modulation.1.weight": _f32((h, td_dim)),
+                "all_final_layer.2-1.linear.bias": _f32((pd,)),
+                "all_final_layer.2-1.linear.weight": _f32((pd, h)),
+                "all_x_embedder.2-1.bias": _f32((h,)),
+                "all_x_embedder.2-1.weight": _f32((h, pd)),
+                "cap_embedder.0.weight": _f32((cd,)),
+                "cap_embedder.1.bias": _f32((h,)),
+                "cap_embedder.1.weight": _f32((h, cd)),
+                "cap_pad_token": _f32((1, h)),
+                "t_embedder.mlp.0.bias": _f32((th_dim,)),
+                "t_embedder.mlp.0.weight": _f32((th_dim, td_dim)),
+                "t_embedder.mlp.2.bias": _f32((td_dim,)),
+                "t_embedder.mlp.2.weight": _f32((td_dim, th_dim)),
+                "x_pad_token": _f32((1, h)),
+                "layers.0.attention_norm1.weight": _f32((h,)),
+                "layers.0.attention_norm2.weight": _f32((h,)),
+                "layers.0.ffn_norm1.weight": _f32((h,)),
+                "layers.0.ffn_norm2.weight": _f32((h,)),
+                "layers.0.attention.norm_q.weight": _f32((128,)),
+                "layers.0.attention.norm_k.weight": _f32((128,)),
+                "layers.0.adaLN_modulation.0.bias": _f32((4 * h,)),
+                "layers.0.adaLN_modulation.0.weight": _f32((4 * h, td_dim)),
+                "layers.0.attention.qkv.weight": _f32((3 * h, h)),
+                "layers.0.attention.to_out.0.weight": _f32((h, h)),
+                "layers.0.feed_forward.w1.weight": _f32((mlp, h)),
+                "layers.0.feed_forward.w3.weight": _f32((mlp, h)),
+                "layers.0.feed_forward.w2.weight": _f32((h, mlp)),
+            }
+            save_file(sd, str(src_dir / "diffusion_pytorch_model.safetensors"))
+            (src_dir / "config.json").write_text(
+                json.dumps({
+                    "dim": h,
+                    "n_heads": 2,
+                    "n_kv_heads": 2,
+                    "n_layers": 1,
+                    "n_refiner_layers": 0,
+                    "in_channels": 16,
+                    "all_patch_size": [2],
+                    "cap_feat_dim": cd,
+                    "norm_eps": 1e-5,
+                    "rope_theta": 256.0,
+                    "alignment_padding_mode": "learned",
+                    "multi_frame_output": True,
+                }),
+                encoding="utf-8",
+            )
+            out_p = Path(td) / "ming_image_02_layer_dit_fp8.q4img"
+            man = pk.pack_q4img(
+                arch_name="ming_image_02",
+                profile_name="fp8_e4m3",
+                src_path=src_dir,
+                out_path=out_p,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertTrue(man["has_cap_pad_token"])
+            self.assertTrue(man["has_x_pad_token"])
+            self.assertEqual(man["license"], "MIT")
+            self.assertTrue(man["commercial_ok"])
+
+            with open(out_p, "rb") as f:
+                hdr = pk.unpack_img_header(f.read(pk.Q4_IMG_HEADER_BYTES))
+                f.seek(hdr["tensor_table_off"])
+                descs = [pk.unpack_img_tensor_desc(f.read(pk.Q4_IMG_DESC_BYTES)) for _ in range(hdr["tensor_count"])]
+            # Must stay raw latent 16 (matching src_img/q4_img_dit_ming.c::q4_img_ming_dit_file_valid!)
+            self.assertEqual(hdr["in_channels"], 16)
+            # Exact canonical role=0 global ordering: [4]=cap_pad_token [1,h], [7]=x_pad_token [1,h]
+            r0_globals = [d for d in descs if d["block_id"] == -1 and d["role_id"] == pk.Q4_IMG_ROLE_UNKNOWN]
+            self.assertEqual(len(r0_globals), 8)
+            self.assertEqual(r0_globals[4]["dims"][:2], (1, h))
+            self.assertEqual(r0_globals[4]["qtype"], pk.Q4_QT_BF16)
+            self.assertEqual(r0_globals[7]["dims"][:2], (1, h))
+            self.assertEqual(r0_globals[7]["qtype"], pk.Q4_QT_BF16)
+            # o_proj 1/16 prescale flag preserved
+            oproj = [t for t in man["tensors"] if t["role_id"] == pk.Q4_IMG_ROLE_SGL_ATTN_OUT]
+            self.assertEqual(len(oproj), 1)
+            self.assertTrue(bool(oproj[0]["flags"] & pk.Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16))
+
+            ver = pk.verify_q4img(out_p, ref_src_path=src_dir, check_dequant=True, verbose=False)
+            self.assertEqual(ver["status"], "PASS")
+            self.assertGreaterEqual(ver["ref_cos_min"], 0.997)
+
+    def test_23_ming_stage1_vit_vision_only_partial_shards_and_merge(self) -> None:
+        """Verify --vision-only partial-shard packing (5D->4D patch_embed) & merge_vision_into_te_q4img."""
+        rng = np.random.default_rng(17222)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ming_partial_root"
+            mllm = root / "mllm"
+            mllm.mkdir(parents=True, exist_ok=True)
+            dv, dmlp, dout, dllm, patch_sz = 256, 384, 512, 256, 14
+
+            def _bf16(shape):
+                return _seeded_bf16(rng, shape)
+
+            # Shard 1: vision.* (incl. 5D Conv3D patch_embed [dv, 3, 2, 14, 14] + 2 blocks)
+            s1 = {
+                "vision.patch_embed.proj.weight": _bf16((dv, 3, 2, patch_sz, patch_sz)),
+                "vision.merger.ln_q.weight": _bf16((dv,)),
+                "vision.merger.mlp.0.bias": _bf16((4 * dv,)),
+                "vision.merger.mlp.0.weight": _bf16((4 * dv, 4 * dv)),
+                "vision.merger.mlp.2.bias": _bf16((dout,)),
+                "vision.merger.mlp.2.weight": _bf16((dout, 4 * dv)),
+            }
+            for b in range(2):
+                p = f"vision.blocks.{b}"
+                s1.update({
+                    f"{p}.attn.proj.bias": _bf16((dv,)),
+                    f"{p}.attn.proj.weight": _bf16((dv, dv)),
+                    f"{p}.attn.qkv.bias": _bf16((3 * dv,)),
+                    f"{p}.attn.qkv.weight": _bf16((3 * dv, dv)),
+                    f"{p}.mlp.down_proj.bias": _bf16((dv,)),
+                    f"{p}.mlp.down_proj.weight": _bf16((dv, dmlp)),
+                    f"{p}.mlp.gate_proj.bias": _bf16((dmlp,)),
+                    f"{p}.mlp.gate_proj.weight": _bf16((dmlp, dv)),
+                    f"{p}.mlp.up_proj.bias": _bf16((dmlp,)),
+                    f"{p}.mlp.up_proj.weight": _bf16((dmlp, dv)),
+                    f"{p}.norm1.weight": _bf16((dv,)),
+                    f"{p}.norm2.weight": _bf16((dv,)),
+                })
+            # Shard 3: linear_proj.* (Shard 2 intentionally ABSENT to verify selective shard loading!)
+            s3 = {
+                "linear_proj.0.bias": _bf16((dllm,)),
+                "linear_proj.0.weight": _bf16((dllm, dout)),
+                "linear_proj.2.bias": _bf16((dllm,)),
+                "linear_proj.2.weight": _bf16((dllm, dllm)),
+            }
+            save_file(s1, str(mllm / "model-00001-of-00003.safetensors"))
+            save_file(s3, str(mllm / "model-00003-of-00003.safetensors"))
+            wmap = {k: "model-00001-of-00003.safetensors" for k in s1}
+            wmap.update({k: "model-00003-of-00003.safetensors" for k in s3})
+            wmap["model.layers.0.mlp.gate_proj.weight"] = "model-00002-of-00003.safetensors"
+            (mllm / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}), encoding="utf-8")
+            (mllm / "config.json").write_text(json.dumps({"hidden_size": dllm}), encoding="utf-8")
+
+            vit_out = Path(td) / "ming_bailing_vit_q8g64.q4img"
+            man_v = pk.pack_q4img(
+                arch_name="ming_bailing_te",
+                profile_name="q_max_w8",
+                src_path=root,
+                out_path=vit_out,
+                vision_only=True,
+                device_str="cpu",
+                verbose=False,
+            )
+            self.assertEqual(man_v["vision_tensor_count"], 6 + 2 * 12)
+            self.assertEqual(man_v["tensor_count"], 4 + 6 + 2 * 12)
+            ver_v = pk.verify_q4img(vit_out, ref_src_path=root, check_dequant=True, verbose=False)
+            self.assertEqual(ver_v["status"], "PASS")
+            self.assertGreaterEqual(ver_v["ref_cos_min"], 0.999)
+
+            with open(vit_out, "rb") as f:
+                hdr_v = pk.unpack_img_header(f.read(pk.Q4_IMG_HEADER_BYTES))
+                f.seek(hdr_v["tensor_table_off"])
+                descs_v = [pk.unpack_img_tensor_desc(f.read(pk.Q4_IMG_DESC_BYTES)) for _ in range(hdr_v["tensor_count"])]
+            # Indices 0..3: linear_proj (role=76); 4..9: vision globals (role=77), [9]=patch_embed [dv,6,14,14]
+            self.assertTrue(all(d["role_id"] == pk.Q4_IMG_ROLE_TE_CONNECTOR and d["block_id"] == -1 for d in descs_v[:4]))
+            self.assertTrue(all(d["role_id"] == pk.Q4_IMG_ROLE_TE_VISION and d["block_id"] == -1 for d in descs_v[4:10]))
+            self.assertEqual(descs_v[9]["dims"], (dv, 6, patch_sz, patch_sz))
+            self.assertEqual(descs_v[9]["qtype"], pk.Q4_QT_BF16)
+
+            # Build a compact base TE (without vision) and verify merge_vision_into_te_q4img
+            base_dir = Path(td) / "base_te_src"
+            base_dir.mkdir(parents=True, exist_ok=True)
+            s_base = {
+                "model.word_embeddings.weight": _bf16((64, dllm)),
+                "model.norm.weight": _bf16((dllm,)),
+                "linear_proj.0.bias": s3["linear_proj.0.bias"],
+                "linear_proj.0.weight": s3["linear_proj.0.weight"],
+                "linear_proj.2.bias": s3["linear_proj.2.bias"],
+                "linear_proj.2.weight": s3["linear_proj.2.weight"],
+                "model.layers.0.input_layernorm.weight": _bf16((dllm,)),
+                "model.layers.0.attention.query_key_value.weight": _bf16((dllm, dllm)),
+                "model.layers.0.attention.dense.weight": _bf16((dllm, dllm)),
+            }
+            save_file(s_base, str(base_dir / "model.safetensors"))
+            base_out = Path(td) / "base_te.q4img"
+            pk.pack_q4img(
+                arch_name="ming_bailing_te",
+                profile_name="q_max_w8",
+                src_path=base_dir,
+                out_path=base_out,
+                keep_vision=False,
+                device_str="cpu",
+                verbose=False,
+            )
+            merged_out = Path(td) / "merged_te_vision.q4img"
+            mrep = pk.merge_vision_into_te_q4img(
+                base_te_path=base_out,
+                vision_path=vit_out,
+                out_path=merged_out,
+                verbose=False,
+            )
+            self.assertEqual(mrep["base_tensor_count"], len(s_base))
+            self.assertEqual(mrep["vision_tensor_count"], 30)
+            self.assertEqual(mrep["tensor_count"], len(s_base) + 30)
+            ver_m = pk.verify_q4img(merged_out, check_dequant=True, verbose=False)
+            self.assertEqual(ver_m["status"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

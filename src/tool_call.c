@@ -617,6 +617,75 @@ static void jv_serialize(const jv_t *v, sb_t *out) {
     }
 }
 
+static void jv_serialize_sorted(const jv_t *v, sb_t *out) {
+    if (!v || out->oom) return;
+    switch (v->kind) {
+        case JV_ARR:
+            sb_putc(out, '[');
+            for (size_t i = 0; i < v->u.arr.len; i++) {
+                if (i > 0) sb_append(out, ", ", 2);
+                jv_serialize_sorted(v->u.arr.items[i], out);
+            }
+            sb_putc(out, ']');
+            break;
+        case JV_OBJ: {
+            const size_t n = v->u.obj.len;
+            size_t idx_stack[32];
+            size_t *ord = (n <= 32u) ? idx_stack : (size_t *)malloc(n * sizeof(size_t));
+            if (!ord) {
+                jv_serialize(v, out);
+                return;
+            }
+            for (size_t i = 0; i < n; i++) ord[i] = i;
+            /* Deterministic lexicographic key sort so {"a":1,"b":2} == {"b":2,"a":1} */
+            for (size_t i = 1; i < n; i++) {
+                size_t cur = ord[i];
+                const jv_kv_t *ck = &v->u.obj.kvs[cur];
+                size_t j = i;
+                while (j > 0) {
+                    const jv_kv_t *pk = &v->u.obj.kvs[ord[j - 1]];
+                    size_t ml = (ck->key_len < pk->key_len) ? ck->key_len : pk->key_len;
+                    int cmp = ml ? memcmp(ck->key, pk->key, ml) : 0;
+                    if (cmp == 0) cmp = (ck->key_len < pk->key_len) ? -1 : ((ck->key_len > pk->key_len) ? 1 : 0);
+                    if (cmp >= 0) break;
+                    ord[j] = ord[j - 1];
+                    j--;
+                }
+                ord[j] = cur;
+            }
+            sb_putc(out, '{');
+            for (size_t i = 0; i < n; i++) {
+                const jv_kv_t *kv = &v->u.obj.kvs[ord[i]];
+                if (i > 0) sb_append(out, ", ", 2);
+                sb_append_json_str(out, kv->key, kv->key_len);
+                sb_append(out, ": ", 2);
+                jv_serialize_sorted(kv->val, out);
+            }
+            sb_putc(out, '}');
+            if (ord != idx_stack) free(ord);
+            break;
+        }
+        default:
+            jv_serialize(v, out);
+            break;
+    }
+}
+
+static uint64_t det_fnv1a_64(const char *s, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+typedef struct det_call_sig {
+    uint64_t hash;
+    char    *sig;
+    size_t   sig_len;
+} det_call_sig_t;
+
 /* ============================================================================
  * 3. Tool Schema Normalization & Call XML Formatting (for tokenizer.c / CLI / HTTP)
  * ============================================================================ */
@@ -643,17 +712,34 @@ char *q4_tool_normalize_schema_json(const char *raw_json, size_t raw_len, char *
             }
         }
         jv_serialize(root, &out);
-    } else if (!v_type) {
-        /* Bare function schema: auto-wrap as {"type": "function", "function": <bare>} */
+    } else if (!v_type || (v_type->kind == JV_STR && strcmp(v_type->u.str.s, "function") == 0 &&
+                           !v_func && jv_obj_get(root, "name") != NULL)) {
+        /* Bare Anthropic or flat OpenAI Responses function schema: auto-wrap as {"type":"function","function":...} */
         if (out_name) {
             const jv_t *vn = jv_obj_get(root, "name");
             if (vn && vn->kind == JV_STR && vn->u.str.len > 0) {
                 *out_name = dup_str_n(vn->u.str.s, vn->u.str.len);
             }
         }
-        sb_append_cstr(&out, "{\"type\": \"function\", \"function\": ");
-        jv_serialize(root, &out);
-        sb_putc(&out, '}');
+        sb_append_cstr(&out, "{\"type\": \"function\", \"function\": {");
+        bool has_params = (jv_obj_get(root, "parameters") != NULL);
+        size_t emitted = 0;
+        for (size_t i = 0; i < root->u.obj.len; i++) {
+            const jv_kv_t *kv = &root->u.obj.kvs[i];
+            if (v_type && kv->key_len == 4 && memcmp(kv->key, "type", 4) == 0) {
+                continue;
+            }
+            if (emitted > 0) sb_append(&out, ", ", 2);
+            if (!has_params && kv->key_len == 12 && memcmp(kv->key, "input_schema", 12) == 0) {
+                sb_append_json_str(&out, "parameters", 10);
+            } else {
+                sb_append_json_str(&out, kv->key, kv->key_len);
+            }
+            sb_append(&out, ": ", 2);
+            jv_serialize(kv->val, &out);
+            emitted++;
+        }
+        sb_append_cstr(&out, "}}");
     } else {
         /* Non-function tool entry: serialize canonically as-is */
         jv_serialize(root, &out);
@@ -1187,7 +1273,13 @@ struct q4_tool_detector {
     size_t               cap_calls;
     bool                 incomplete;
     bool                 stopped_parallel;
+    bool                 stopped_dup_loop;
     bool                 seen_tool_open;
+    uint32_t             max_duplicate_calls;
+    size_t               dup_suppressed;
+    det_call_sig_t      *sig_hist;
+    size_t               n_sig_hist;
+    size_t               cap_sig_hist;
 
     /* Token-ID mode active call state */
     bool             in_call;
@@ -1216,6 +1308,7 @@ void q4_tool_detector_cfg_default(q4_tool_detector_cfg_t *cfg) {
     cfg->parallel_tool_calls = true;
     cfg->tok_tool_open       = (int32_t)Q4_TOK_TOOL_CALL_START;
     cfg->tok_tool_close      = (int32_t)Q4_TOK_TOOL_CALL_END;
+    cfg->max_duplicate_calls = 2u; /* #1630 EG-A8: stop on >=2 identical (name, args) cycles */
 }
 
 static void det_build_schema_table(q4_tool_detector_t *det,
@@ -1309,14 +1402,89 @@ static void det_emit_normal(q4_tool_detector_t *det, const char *s, size_t len) 
     }
 }
 
-static void det_record_call(q4_tool_detector_t *det, const char *name,
+static bool det_sig_eq(const det_call_sig_t *a, const det_call_sig_t *b) {
+    return a->hash == b->hash && a->sig_len == b->sig_len &&
+           (a->sig_len == 0 || memcmp(a->sig, b->sig, a->sig_len) == 0);
+}
+
+/* #1630 EG-A8 (Qwen4#33/#34): Canonicalize (name, sorted-key JSON args) and detect identical
+ * repeated tool calls OR period-2..4 alternating call cycles without false-triggering on
+ * distinct paginated calls (e.g. page=1, page=2, page=3). Returns true if duplicate loop tripped. */
+static bool det_check_and_push_sig(q4_tool_detector_t *det, const char *name,
+                                   const char *args_json, size_t args_len) {
+    if (!det || det->max_duplicate_calls == UINT32_MAX) return false;
+
+    sb_t canon;
+    sb_init(&canon);
+    sb_append_cstr(&canon, name ? name : "");
+    sb_putc(&canon, '\x1f');
+    jv_t *parsed = (args_json && args_len > 0) ? jv_parse(args_json, args_len) : NULL;
+    if (parsed) {
+        jv_serialize_sorted(parsed, &canon);
+        jv_free(parsed);
+    } else if (args_json && args_len > 0) {
+        sb_append(&canon, args_json, args_len);
+    }
+    if (canon.oom || !canon.data) {
+        sb_free(&canon);
+        return false;
+    }
+
+    det_call_sig_t cur;
+    cur.sig     = canon.data;
+    cur.sig_len = canon.len;
+    cur.hash    = det_fnv1a_64(cur.sig, cur.sig_len);
+
+    uint32_t prior_same = 0u;
+    for (size_t i = 0; i < det->n_sig_hist; i++) {
+        if (det_sig_eq(&det->sig_hist[i], &cur)) prior_same++;
+    }
+
+    if (det->n_sig_hist == det->cap_sig_hist) {
+        size_t nc = det->cap_sig_hist ? det->cap_sig_hist * 2u : 8u;
+        det_call_sig_t *ns = (det_call_sig_t *)realloc(det->sig_hist, nc * sizeof(det_call_sig_t));
+        if (!ns) {
+            free(cur.sig);
+            return false;
+        }
+        det->sig_hist     = ns;
+        det->cap_sig_hist = nc;
+    }
+    det->sig_hist[det->n_sig_hist++] = cur;
+
+    bool is_cycle = false;
+    for (size_t p = 2u; p <= 4u; p++) {
+        if (det->n_sig_hist < 2u * p) continue;
+        bool match = true;
+        for (size_t k = 0u; k < p; k++) {
+            if (!det_sig_eq(&det->sig_hist[det->n_sig_hist - p + k],
+                            &det->sig_hist[det->n_sig_hist - 2u * p + k])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) { is_cycle = true; break; }
+    }
+
+    if ((prior_same + 1u) >= det->max_duplicate_calls || is_cycle) {
+        det->dup_suppressed++;
+        det->stopped_dup_loop = true;
+        return true;
+    }
+    return false;
+}
+
+static bool det_record_call(q4_tool_detector_t *det, const char *name,
                             const char *args_json, size_t args_len,
                             bool emit_open_evt) {
+    if (det_check_and_push_sig(det, name, args_json, args_len)) {
+        return false;
+    }
     if (det->n_calls == det->cap_calls) {
         size_t nc = det->cap_calls ? det->cap_calls * 2 : 4;
         q4_tool_call_item_t *ni = (q4_tool_call_item_t *)realloc(
             det->calls, nc * sizeof(q4_tool_call_item_t));
-        if (!ni) return;
+        if (!ni) return false;
         det->calls = ni;
         det->cap_calls = nc;
     }
@@ -1344,6 +1512,7 @@ static void det_record_call(q4_tool_detector_t *det, const char *name,
         ev_done.text_len = args_len;
         det->on_evt(det->on_evt_user, &ev_done);
     }
+    return true;
 }
 
 q4_tool_detector_t *q4_tool_detector_create(const q4_tool_detector_cfg_t *cfg) {
@@ -1361,6 +1530,7 @@ q4_tool_detector_t *q4_tool_detector_create(const q4_tool_detector_cfg_t *cfg) {
     det->tok_tool_close      = cfg->tok_tool_close;
     det->on_evt              = cfg->on_evt;
     det->on_evt_user         = cfg->on_evt_user;
+    det->max_duplicate_calls = (cfg->max_duplicate_calls == 0u) ? 2u : cfg->max_duplicate_calls;
 
     sb_init(&det->normal_accum);
     sb_init(&det->scratch);
@@ -1384,6 +1554,10 @@ void q4_tool_detector_destroy(q4_tool_detector_t *det) {
         free(det->funcs);
     }
     q4_tool_calls_free(det->calls, det->n_calls);
+    if (det->sig_hist) {
+        for (size_t i = 0; i < det->n_sig_hist; i++) free(det->sig_hist[i].sig);
+        free(det->sig_hist);
+    }
     sb_free(&det->normal_accum);
     sb_free(&det->scratch);
     sb_free(&det->cur_args);
@@ -1948,12 +2122,12 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
                                  const char *utf8,
                                  size_t utf8_len) {
     if (!det) return true;
-    if (det->stopped_parallel) return false;
+    if (det->stopped_parallel || det->stopped_dup_loop) return false;
     if (stream_kind != 2) return true; /* Never trigger on reasoning (1) or control (0) */
 
     if (!det->token_id_anchored) {
         if (utf8 && utf8_len > 0) q4_tool_detector_push_text(det, utf8, utf8_len);
-        return !det->stopped_parallel;
+        return !det->stopped_parallel && !det->stopped_dup_loop;
     }
 
     if (det->tok_tool_open >= 0 && token_id == det->tok_tool_open) {
@@ -2052,6 +2226,9 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
             det->stopped_parallel = true;
             return false;
         }
+        if (det->stopped_dup_loop) {
+            return false;
+        }
         return true;
     }
 
@@ -2112,7 +2289,7 @@ static void normalize_crlf_into(const char *src, size_t len, sb_t *dst) {
 
 void q4_tool_detector_push_text(q4_tool_detector_t *det,
                                 const char *chunk, size_t chunk_len) {
-    if (!det || !chunk || chunk_len == 0 || det->stopped_parallel) return;
+    if (!det || !chunk || chunk_len == 0 || det->stopped_parallel || det->stopped_dup_loop) return;
     sb_append(&det->text_buf, chunk, chunk_len);
     if (det->text_buf.oom) return;
 
@@ -2140,7 +2317,7 @@ void q4_tool_detector_push_text(q4_tool_detector_t *det,
     }
 
     /* Scan for complete <tool_call>...</tool_call> blocks starting at det->parse_pos */
-    while (det->parse_pos < len && !det->stopped_parallel) {
+    while (det->parse_pos < len && !det->stopped_parallel && !det->stopped_dup_loop) {
         const char *op = find_mem(buf + det->parse_pos, len - det->parse_pos, "<tool_call>", 11);
         if (!op) break;
         size_t open_off = (size_t)(op - buf);
@@ -2279,4 +2456,12 @@ bool q4_tool_detector_incomplete(const q4_tool_detector_t *det) {
 
 bool q4_tool_detector_stopped_parallel(const q4_tool_detector_t *det) {
     return det ? det->stopped_parallel : false;
+}
+
+bool q4_tool_detector_stopped_dup_loop(const q4_tool_detector_t *det) {
+    return det ? det->stopped_dup_loop : false;
+}
+
+size_t q4_tool_detector_dup_suppressed_count(const q4_tool_detector_t *det) {
+    return det ? det->dup_suppressed : 0u;
 }

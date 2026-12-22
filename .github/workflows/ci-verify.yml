@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI Verify
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  hygiene-and-static:
+    name: Hygiene, Static Auditors & Vulkan SPIR-V Guardrails
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run release-gate & static ASM auditor self-tests
+        run: |
+          python3 -B tests/run_v20_release_gate.py --selftest
+          python3 -B tests/check_asm.py --self-test
+
+      - name: Run repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
+        run: |
+          python3 -B tests/run_v20_release_gate.py \
+            --skip-dsp \
+            --skip-host \
+            --skip-unit \
+            --skip-sim \
+            --spdx-scope v20
+
+      - name: Run Adreno Vulkan SPIR-V 1.6 G1-G4 static shader guardrails
+        run: |
+          python3 -B - <<'PYEOF'
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("tests").resolve()))
+          import run_v20_release_gate as gate
+          res = gate.audit_vk_pb_shaders(pathlib.Path("."))
+          print(f"[{res.name}] passed={res.passed} | {res.summary}")
+          if not res.passed:
+              for f in res.failures:
+                  print(f"  FAIL: {f}")
+              sys.exit(1)
+          PYEOF
+
+      - name: Compile-check Python test & quantization tool scripts
+        run: |
+          python3 -B - <<'PYEOF'
+          import pathlib, py_compile
+          roots = [
+              pathlib.Path("tests"),
+              pathlib.Path("hw_quant/image"),
+              pathlib.Path("hw_quant/ocr"),
+              pathlib.Path("hw_quant/v6"),
+              pathlib.Path("hw_quant/v7"),
+          ]
+          count = 0
+          for r in roots:
+              if not r.is_dir():
+                  continue
+              for p in sorted(r.glob("*.py")):
+                  py_compile.compile(str(p), doraise=True)
+                  count += 1
+          print(f"py_compile PASS: {count} Python files verified.")
+          PYEOF
+
+  host-c11-units:
+    name: Host C11 Unit Suites (LLM, Image, OCR, Golden Ref)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify host toolchains
+        run: |
+          gcc --version | head -n 1
+          clang --version | head -n 1
+          python3 --version
+
+      - name: Build & run dsp/tests_sim/test_golden_host (--unit-only)
+        run: |
+          HOST_CC=clang bash dsp/build_dsp.sh host-ref
+          ./dsp/build/test_golden_host --unit-only
+
+      - name: Build & run src/test_host_unit.c
+        run: |
+          bash src/build_host.sh cpu
+          ./src/build/test_host_unit
+
+      - name: Build & run src_img/test_img_host_unit.c
+        run: |
+          bash src_img/build_img_host.sh cpu
+          ./src_img/build/test_img_host_unit
+
+      - name: Build & run src_ocr/test_ocr_unit.c
+        run: |
+          bash src_ocr/build_ocr_host.sh cpu
+          ./src_ocr/build/test_ocr_unit
+
+  hw-quant-python:
+    name: Python hw_quant Unit Suites (image, ocr, v6, v7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU-only Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --no-cache-dir \
+            numpy \
+            safetensors \
+            pillow \
+            opencv-python-headless
+          python3 -m pip install --no-cache-dir \
+            --index-url https://download.pytorch.org/whl/cpu \
+            torch
+
+      - name: Run hw_quant/image unit tests
+        run: |
+          python3 -B hw_quant/image/test_pack_image_q4img.py
+
+      - name: Run hw_quant/v6 unit tests
+        run: |
+          python3 -B hw_quant/v6/test_v6_plan.py
+          python3 -B hw_quant/v6/test_v6b_kit.py
+          python3 -B hw_quant/v6/test_v6b_ws2_kit.py
+
+      - name: Run hw_quant/v7 unit tests
+        run: |
+          python3 -B hw_quant/v7/test_v7_prep.py
+
+      - name: Run hw_quant/ocr unit & hygiene checks
+        run: |
+          if [[ -n "${WARAQA_REF_DIR:-}" && -f "${WARAQA_REF_DIR}/v1.onnx" ]] || [[ -f "hw_quant/ocr/ref/v1.onnx" ]]; then
+            python3 -B hw_quant/ocr/test_waraqa_q4ocr.py
+          else
+            echo "External ONNX reference weights not bundled in public git checkout; running headless OCR hygiene & CLI tests."
+            python3 -B - <<'PYEOF'
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("hw_quant/ocr").resolve()))
+          import test_waraqa_q4ocr as tmod
+          case = tmod.TestWaraqaQ4OCR("test_hw_quant_ocr_hygiene_and_cli_help")
+          case.test_hw_quant_ocr_hygiene_and_cli_help()
+          print("hw_quant/ocr headless hygiene & CLI help check: PASS")
+          PYEOF
+          fi

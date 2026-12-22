@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * kv_spill.c - Lazy-growing paged QSA KV cache with 4 KiB-aligned R=4 block
  *              64-bit UFS 4.1 O_DIRECT spill & parallel QD8 planar gather
  *              for native 1,048,576 (1M) token context on 16 GB Redmagic 11 Pro.
@@ -22,6 +24,7 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include "q4_runtime.h"
+#include "thermal_guard.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/mman.h>
+#endif
 #include <unistd.h>
 
 #ifndef O_DIRECT
@@ -377,6 +383,7 @@ static void *kv_pool_worker_fn(void *arg) {
     q4_kv_cache_t *kv = wa->kv;
     uint8_t *scratch = kv->pool_scratch[wa->worker_idx];
     uint64_t seen_epoch = 0ULL;
+    (void)q4_thread_pin_non_prime(true);
 
     pthread_mutex_lock(&kv->pool_mu);
     for (;;) {
@@ -1113,4 +1120,89 @@ void q4_kv_get_stats(const q4_kv_cache_t *kv, q4_kv_stats_t *out) {
     out->disk_write_bytes   = kv->stat_disk_write_bytes;
     out->o_direct_active    = kv->spill_o_direct;
     pthread_mutex_unlock(&m->mu);
+}
+
+/* #1541 V2.2-2: Elastic RAM arena shrink/reclaim via madvise(MADV_DONTNEED).
+ * Spills dirty unpinned resident pages cleanly to backing file (preserving 100% KV state!),
+ * then advises all released 4 KiB-aligned RAM page slots & I/O scratch buffers back to OS. */
+static uint64_t kv_madvise_dontneed_aligned(void *ptr, size_t len) {
+#if defined(MADV_DONTNEED)
+    if (!ptr || len == 0u) return 0ULL;
+    const size_t ps = q4_page_align_bytes();
+    uintptr_t lo = ((uintptr_t)ptr + (ps - 1u)) & ~(ps - 1u);
+    uintptr_t hi = ((uintptr_t)ptr + len) & ~(ps - 1u);
+    if (hi > lo) {
+        size_t adv = (size_t)(hi - lo);
+        if (madvise((void *)lo, adv, MADV_DONTNEED) == 0) {
+            return (uint64_t)adv;
+        }
+    }
+#else
+    (void)ptr; (void)len;
+#endif
+    return 0ULL;
+}
+
+uint64_t q4_kv_elastic_shrink(q4_kv_cache_t *kv) {
+    if (!kv) return 0ULL;
+    uint64_t reclaimed = 0ULL;
+    pthread_mutex_lock(&kv->mu);
+
+    /* 1. Spill & evict all unpinned resident pages so zero KV state is lost */
+    uint32_t pid = kv->lru_tail;
+    while (pid != Q4_KV_INVALID_U32) {
+        uint32_t prev_pid = kv->pages[pid].lru_prev;
+        kv_page_meta_t *vm = &kv->pages[pid];
+        if (vm->state == KV_PG_RESIDENT && vm->pin_cnt == 0u) {
+            uint32_t s = vm->ram_slot;
+            bool spilled_ok = true;
+            if (vm->dirty || vm->disk_off == UINT64_MAX) {
+                if (ensure_spill_file(kv) != 0) {
+                    spilled_ok = false;
+                } else {
+                    if (vm->disk_off == UINT64_MAX) {
+                        vm->disk_off = kv->next_disk_off;
+                        kv->next_disk_off += (uint64_t)kv->page_disk_bytes;
+                    }
+                    if (kv_pwrite_page(kv, vm->disk_off, kv->ram_bufs[s]) != 0) {
+                        spilled_ok = false;
+                    } else {
+                        vm->dirty = 0;
+                        kv->stat_spills++;
+                    }
+                }
+            }
+            if (spilled_ok) {
+                lru_remove(kv, pid);
+                vm->state = KV_PG_SPILLED;
+                vm->ram_slot = Q4_KV_INVALID_U32;
+                kv->ram_owner[s] = Q4_KV_INVALID_U32;
+                if (kv->resident_count > 0u) kv->resident_count--;
+                kv->spilled_count++;
+            }
+        }
+        pid = prev_pid;
+    }
+
+    /* 2. MADV_DONTNEED all unowned RAM page slots + scratch buffers (pointers remain valid!) */
+    for (uint32_t s = 0u; s < kv->alloc_ram_slots; s++) {
+        if (kv->ram_owner[s] == Q4_KV_INVALID_U32 && kv->ram_bufs[s]) {
+            reclaimed += kv_madvise_dontneed_aligned(kv->ram_bufs[s], kv->page_disk_bytes);
+        }
+    }
+    if (kv->io_scratch) {
+        reclaimed += kv_madvise_dontneed_aligned(kv->io_scratch, kv->page_disk_bytes);
+    }
+    for (uint32_t w = 0u; w < kv->pool_n_workers && w < Q4_KV_POOL_WORKERS; w++) {
+        if (kv->pool_scratch[w]) {
+            reclaimed += kv_madvise_dontneed_aligned(kv->pool_scratch[w], kv->page_disk_bytes);
+        }
+    }
+    pthread_mutex_unlock(&kv->mu);
+    return reclaimed;
+}
+
+void q4_kv_elastic_reclaim(q4_kv_cache_t *kv) {
+    /* Virtual page slots remain mapped & zero-initialized on demand-fault; nothing to realloc. */
+    (void)kv;
 }

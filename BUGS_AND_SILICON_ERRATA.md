@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Bugs, Silicon Errata & Negative Results Catalog
 
 > **Scope:** Every Hexagon v81 ISA/compiler erratum, Android 16 / Linux `6.12` FastRPC & kernel trap, engine/parity/scaling bug, quantization pitfall, and empirically disproved idea discovered while building **Harmony** (`Qwen4-35B-A3B`, `55.48B`) on a retail unrooted **Redmagic 11 Pro (`NX809J`, Qualcomm `SM8850`, Hexagon v81 `ARCH_VER=0x8081`, SDK `6.7.0.0`, `HEXAGON_Tools 21.0.04`)**.
@@ -8,10 +9,10 @@
 
 ## Quick Index
 
-- [Section A — Hexagon v81 / Tools 21.0.04 ISA & Silicon Errata](#section-a--hexagon-v81--tools-21004-isa--silicon-errata) (`A1–A12`)
+- [Section A — Hexagon v81 / Tools 21.0.04 ISA & Silicon Errata](#section-a--hexagon-v81--tools-21004-isa--silicon-errata) (`A1–A15`)
 - [Section B — Android 16 / Kernel 6.12 / SM8850 FastRPC & Platform Rules](#section-b--android-16--kernel-612--sm8850-fastrpc--platform-rules) (`B1–B8`)
-- [Section C — Engine, Scaling & Real-Weight Parity Bugs Caught & Fixed](#section-c--engine-scaling--real-weight-parity-bugs-caught--fixed) (`C1–C13`)
-- [Section D — Quantization & Upstream Ecosystem Bugs / Negative Results](#section-d--quantization--upstream-ecosystem-bugs--negative-results) (`D1–D10`)
+- [Section C — Engine, Scaling & Real-Weight Parity Bugs Caught & Fixed](#section-c--engine-scaling--real-weight-parity-bugs-caught--fixed) (`C1–C18`)
+- [Section D — Quantization & Upstream Ecosystem Bugs / Negative Results](#section-d--quantization--upstream-ecosystem-bugs--negative-results) (`D1–D11`)
 
 ---
 
@@ -102,6 +103,17 @@
   - **`moe_hit`: `704.8 → 139.5 ms` (`5.05×` — faster than `W4_G64 148.3 ms`!)**
   - **`moe_miss`: `4,919.2 → 969.2 ms` (`5.08×`!)**, `0`-ULP bit-exact to `arm7` (`cos = 1.0000000, max = 0.0`).
   - **`hc`: `298.1 → 244.5 ms` (`5.00×` vs `arm4` `1,223 ms`!)**, lifting `V3_bal_11g` to **`4.93 tok/s` (`pp4 tg16`) / `5.1 tok/s` (`pp=128 c64`)**!
+
+### A15. `NG-QURT-DCINVA-FLUSH`: Hexagon `libqurt.a` `QURT_MEM_CACHE_INVALIDATE` (`dcinva`) Flushes Dirty L1D/L2 Lines Over DDR & Omits `syncht`
+- **Severity:** **CRITICAL** (silent multi-call corruption on reused shifted-offset DMA-BUF arenas on live SM8850 silicon!)
+- **Observed Symptom:** On multi-bucket HMX OCR (`waraqa_v1_q8.q4ocr` + `arabic_30lines_page.png`, `dsp_buckets = 2`), `--runs 1 --dsp` was `100%` bit-exact (`0.00%` CER), while `--runs 2 --dsp` (where Run 2 Bucket 0 reused Run 1 Bucket 1's larger contiguous `io_arena` with shifted `vl_off` / `log_off` / `scr_off` offsets) severely corrupted Bucket 0 lines in both Sage and FP16 modes. Single-bucket pages (`dsp_buckets = 1`, identical offsets across runs) remained clean.
+- **Exact Hardware & Disassembly Root Cause:**
+  1. **Hexagon QuRT (`qurt_memory.h:71` + `libqurt.a:qurt_mem_cache_clean`):** `QURT_MEM_CACHE_INVALIDATE` executes `dcinva(r2)` (`0x44`), which **writes back (flushes) any dirty L1D/L2 cachelines to DDR before invalidating** AND branches directly to `0xa8: dealloc_return` **without emitting `syncht`** (unlike `QURT_MEM_CACHE_FLUSH` `0xa0` and `QURT_MEM_CACHE_FLUSH_INVALIDATE` `0xf8`). Because Run 1 Bucket 1 left dirty L1D/L2 lines inside `scratch_va` that overlapped Run 2 Bucket 0's `ink_va` and `valid_lens_va`, calling `dcinva` at Run 2 entry flushed stale Run-1 scratch floats straight over ARM64's fresh Run-2 inputs in DDR without synchronizing!
+  2. **ARM64 Host (`src_ocr/q4_ocr_dsp.c`):** `DMA_BUF_SYNC_WRITE` issued clean-only `DC CVAC` (leaving stale host cachelines across reused offsets) and closed `DMA_BUF_SYNC_END | READ` *before* `ctc_decode_one()` read the output logits.
+- **Dual Fix (DSP + ARM64 Host):**
+  - **DSP (`dsp_img/q4_img_dsp_main.c`):** At exit of `q4_img_dsp_ocr_reader_run()`, issue `q4_dcache_flush_inv` (`dccleaninva` + `syncht`) across **all 4 `io_arena` regions** (`logits_va`, `scratch_va`, `ink_va`, `valid_lens_va`) so ZERO dirty lines survive into any subsequent bucket/page call; added `img_dcache_inv_sync()` (`dcinva` + explicit `syncht`) and `q4_hmx_syncht()` across HMX dispatch paths.
+  - **Host (`src_ocr/q4_ocr_dsp.c`):** Upgraded `io_arena` sync brackets to bidirectional `DMA_BUF_SYNC_RW` (`DC CIVAC`) and copied output logits into a private `dsp->host_logits` buffer strictly inside `DMA_BUF_SYNC_START | READ .. DMA_BUF_SYNC_END | READ` before CTC decode.
+- **Verification:** Live `SM8850` silicon verified **`0`-byte diff** across **`--runs 5` Sage & FP16** (`arabic_30lines_page.png`) + **`--runs 3` `Waraqa Turath H=96`** (`0.00%` CER); offline `hexagon-sim` `v81`/`v79` **`113/113` PASS** (including shifted-offset `OCR_IOARENA_2BKT_{SAGE,FP16}` regression tests), `79/79` ASan/UBSan + `97/97` real-page OCR tests PASS (`0` hazards, `DT_NEEDED=0`).
 
 ---
 

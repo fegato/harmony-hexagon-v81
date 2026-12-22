@@ -488,6 +488,8 @@ void q4_fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
     if (use_hvx && code_id == FITQ_CODE_T4) {
         if (step == 8u) {
             q4_hvx_fitq_t4_tile32_k8_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else if (step == 6u) {
+            q4_hvx_fitq_t4_tile32_k6_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
         } else if (step == 4u) {
             q4_hvx_fitq_t4_tile32_k4_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
         } else if (step == 2u) {
@@ -648,7 +650,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     int32_t *acc_pool = scratch->acc;
     const uint32_t n_workers = sess ? q4_session_n_workers(sess) : 1u;
     const int can_k8 = (use_hvx && hdr->code_id == FITQ_CODE_T4 && nt >= 5u) ? 1 : 0;
-    const uint32_t max_step = can_k8 ? 8u : 4u;
+    const uint32_t max_step = can_k8 ? ((nt >= 7u) ? 8u : 6u) : 4u;
     uint32_t splits = (n_bands < n_workers && n_workers > 1u) ? (n_workers / n_bands) : 1u;
     if (splits > 12u / n_bands) splits = 12u / n_bands;
     if (splits > n_kt) splits = n_kt;
@@ -665,7 +667,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     int32_t sum_loc[8];
     float *xrot_heap = NULL;
     int8_t *xq_heap = NULL;
-    const int need_pad_xq = (use_hvx && (((nt & 3u) == 3u) || (can_k8 && (nt & 7u) >= 5u))) ? 1 : 0;
+    const int need_pad_xq = (use_hvx && (((nt & 3u) == 3u) || (can_k8 && (nt & 7u) == 5u))) ? 1 : 0;
     if (!preq_x && cols > 2048u) {
         xrot_heap = (float *)fitq_alloc128((size_t)cols * sizeof(float));
     }
@@ -682,11 +684,14 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
 
     for (uint32_t t0 = 0u; t0 < nt; ) {
         const uint32_t rem = nt - t0;
-        /* Wave 3C-2 (D1b) + Arm 27b: rem in [5..8] -> single k8 pass (t4 HVX); rem==3 -> k4 pass! */
+        /* Wave 3C-2 (D1b) + Mastery Wave: rem in [7..8] -> k8; rem in [5..6] -> k6 (0 dummy pad at M=6!); rem==3 -> k4. */
         uint32_t step_real, step_run;
-        if (can_k8 && rem >= 5u) {
+        if (can_k8 && rem >= 7u) {
             step_real = (rem >= 8u) ? 8u : rem;
             step_run  = 8u;
+        } else if (can_k8 && rem >= 5u) {
+            step_real = rem;
+            step_run  = 6u;
         } else if (rem >= 4u) {
             step_real = 4u;
             step_run  = 4u;
@@ -853,26 +858,53 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
                          ((((uintptr_t)(gate_base + hg->tiles_off) |
                             (uintptr_t)(up_base + hu->tiles_off)) & 127u) == 0u));
 
+    const int can_gu_k6 = (use_hvx && hg->code_id == FITQ_CODE_T4 && hu->code_id == FITQ_CODE_T4 &&
+                           splits <= 4u && nt >= 5u) ? 1 : 0;
+
     int8_t *xq_pad_heap = NULL;
     int8_t *xq_pad = NULL;
-    if (use_hvx && (nt & 3u) == 3u) {
-        if (dim <= 512u) {
+    uint32_t xq_pad_rows = 0u;
+    if (can_gu_k6 && (nt == 5u || ((nt % 6u) == 5u))) {
+        xq_pad_rows = 6u;
+    } else if (use_hvx && (nt & 3u) == 3u) {
+        xq_pad_rows = 4u;
+    }
+    if (xq_pad_rows > 0u) {
+        if ((size_t)xq_pad_rows * dim <= sizeof(scratch->xq)) {
             xq_pad = scratch->xq;
         } else {
-            xq_pad_heap = (int8_t *)fitq_alloc128((size_t)4u * dim);
+            xq_pad_heap = (int8_t *)fitq_alloc128((size_t)xq_pad_rows * dim);
             xq_pad = xq_pad_heap;
         }
     }
 
     for (uint32_t t0 = 0u; t0 < nt; ) {
         const uint32_t rem       = nt - t0;
-        /* Arm 27b: rem == 3 padded to single k4 pass (0-ULP exact, 33%-60% faster than k2+k1!). */
-        const uint32_t step_real = (rem >= 4u) ? 4u : ((rem == 3u && xq_pad != NULL) ? 3u : ((rem >= 2u) ? 2u : 1u));
-        const uint32_t step_run  = (step_real == 3u) ? 4u : step_real;
+        /* Arm 27b + Mastery Wave: single-dispatch k6 on FITQ-t4 M=5..6 (2*4*6 == 48 slots fits scratch->acc!). */
+        uint32_t step_real, step_run;
+        if (can_gu_k6 && rem >= 6u) {
+            step_real = 6u;
+            step_run  = 6u;
+        } else if (can_gu_k6 && rem == 5u && xq_pad != NULL && xq_pad_rows >= 6u) {
+            step_real = 5u;
+            step_run  = 6u;
+        } else if (rem >= 4u) {
+            step_real = 4u;
+            step_run  = 4u;
+        } else if (rem == 3u && xq_pad != NULL && xq_pad_rows >= 4u) {
+            step_real = 3u;
+            step_run  = 4u;
+        } else if (rem >= 2u) {
+            step_real = 2u;
+            step_run  = 2u;
+        } else {
+            step_real = 1u;
+            step_run  = 1u;
+        }
         const int8_t  *cur_xq    = x_q + (size_t)t0 * dim;
-        if (step_real == 3u) {
-            if (xq_pad != cur_xq) memcpy(xq_pad, cur_xq, (size_t)3u * dim);
-            memset(xq_pad + (size_t)3u * dim, 0, dim);
+        if (step_real < step_run) {
+            if (xq_pad != cur_xq) memcpy(xq_pad, cur_xq, (size_t)step_real * dim);
+            memset(xq_pad + (size_t)step_real * dim, 0, (size_t)(step_run - step_real) * dim);
             cur_xq = xq_pad;
         }
         fitq_gu_job_t job;

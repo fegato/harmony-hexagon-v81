@@ -48,6 +48,10 @@ static void print_usage(const char *prog) {
             "  --dit-cache-mb <N>        DiT mmap RAM cache MiB (0=auto lmkd-safe, -1=off, >0=cap)\n"
             "  --fbcache <F>             First-Block Cache rel_L1 thresh (default 0.08, 0=off)\n"
             "  --no-gpu-vae              Disable Adreno OpenCL WanVAE offload (use Hexagon/CPU)\n"
+            "  --rgba                    Force 4-channel RGBA PNG output (color_type=6)\n"
+            "  --layer-count <N>         Ming-Image-0.2-Design-Layer RGBA layer count (1..8, default 1)\n"
+            "  --raw-prompt              Skip BailingMM2 chat template wrapping (A/B debug)\n"
+            "  --sched-mode <M>          Ming scheduler: dynamic (default) | dynamic-full | linear\n"
             "  --dsp-lib-dir <dir>       Directory containing libq4_img_skel*.so\n"
             "  --allow-byom              Allow non-commercial BYOM .q4img containers\n"
             "  --no-verify               Skip full payload_sha256 check\n"
@@ -157,6 +161,25 @@ int main(int argc, char **argv) {
             greq.fbcache_thresh = (ft <= 0.0f) ? -1.0f : ft;
         } else if (strcmp(argv[i], "--no-gpu-vae") == 0) {
             greq.disable_gpu_vae = true;
+        } else if (strcmp(argv[i], "--rgba") == 0) {
+            greq.output_rgba = true;
+        } else if (strcmp(argv[i], "--layer-count") == 0 && i + 1 < argc) {
+            unsigned long lc = strtoul(argv[++i], NULL, 10);
+            if (lc < 1ul || lc > (unsigned long)Q4_IMG_MING_MAX_LAYERS) {
+                fprintf(stderr, "[q4-img] --layer-count must be in 1..%u (got %lu)\n",
+                        Q4_IMG_MING_MAX_LAYERS, lc);
+                return 2;
+            }
+            greq.layer_count = (uint32_t)lc;
+            if (lc > 1ul) greq.output_rgba = true;
+        } else if (strcmp(argv[i], "--raw-prompt") == 0) {
+            greq.ming_raw_prompt = true;
+        } else if (strcmp(argv[i], "--sched-mode") == 0 && i + 1 < argc) {
+            const char *sm = argv[++i];
+            if (strcmp(sm, "dynamic") == 0) greq.ming_sched_mode = 1u;
+            else if (strcmp(sm, "dynamic-full") == 0) greq.ming_sched_mode = 2u;
+            else if (strcmp(sm, "linear") == 0) greq.ming_sched_mode = 3u;
+            else greq.ming_sched_mode = 0u;
         } else if (strcmp(argv[i], "--allow-byom") == 0) {
             ocfg.allow_byom = true;
         } else if (strcmp(argv[i], "--no-verify") == 0) {
@@ -369,7 +392,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("{\"ok\":true,\"backend\":\"%s\",\"steps\":%u,\"previews\":%u,"
+    printf("{\"ok\":true,\"backend\":\"%s\",\"steps\":%u,\"previews\":%u,\"layers\":%u,\"te_used_vision\":%s,"
            "\"stage1_te_ms\":%.2f,\"te_io_ms\":%.2f,\"te_compute_ms\":%.2f,"
            "\"stage2_dit_ms\":%.2f,\"dit_io_ms\":%.2f,\"dit_dsp_ms\":%.2f,\"dit_glue_ms\":%.2f,"
            "\"dit_cached_blocks\":%u,\"fbcache_hits\":%u,"
@@ -378,6 +401,8 @@ int main(int argc, char **argv) {
            caps.backend_name,
            st.steps_completed,
            st.preview_frames_emitted,
+           (st.layers_generated > 0u) ? st.layers_generated : 1u,
+           st.te_used_vision ? "true" : "false",
            st.stage1_te_ms, st.te_io_ms, st.te_compute_ms,
            st.stage2_dit_ms, st.dit_io_ms, st.dit_dsp_ms, st.dit_glue_ms,
            st.dit_cached_blocks, st.fbcache_hits,

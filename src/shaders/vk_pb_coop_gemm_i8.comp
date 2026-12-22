@@ -219,8 +219,8 @@ void main() {
     /* 1 blk = 2 * n_ktiles FITQ32 tiles of TILE_U32*4 B -> stride = n_ktiles * TILE_U32 * 8 B */
     uint64_t cur_bda = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].tiles_bda
                      + uint64_t(blk) * (uint64_t(pc.n_ktiles) * uint64_t(TILE_U32 * 8u));
-    /* X^T is packed 4 int8 columns per uint32 -> wave sg starts at sg * 4 uint32s */
-    uint x_off = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].x_base_u32 + (sg << 2u);
+    /* #34616 Packed-B [tile_n][K/32][32][16]: wave sg owns contiguous tile_n = sg (pc.n_ktiles * 128 uint32s) */
+    uint x_off = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].x_base_u32 + sg * (pc.n_ktiles << 7u);
 
 #if NUM_WAVES == 4
     const uint dst_off = (row_loc << 3u) + sg;
@@ -492,15 +492,14 @@ void main() {
                        gl_StorageSemanticsShared,
                        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 
-        /* Adreno 840v2 libllvm-qgl Guardrail G7 (#1283): when loading coopmat<int8_t> from a
-         * uint32[] pointer (G1: zero 8-bit storage caps), OpAccessChain scales element offsets
-         * (buf_base, x_off) by sizeof(uint)=4B, whereas OpCooperativeMatrixLoadKHR scales its
-         * Stride operand by sizeof(int8_t)=1B. Pass row strides in int8 elements (32u, STRIP_M)! */
+        /* Adreno 840v2 libllvm-qgl Guardrail G7 (#1283) + #34616 Packed-B [tile_n][K/32][32][16]:
+         * OpAccessChain scales uint32[] offsets by 4B while OpCooperativeMatrixLoadKHR scales Stride
+         * by sizeof(int8_t)=1B. Packed-B gives every wave a contiguous 32x16 tile (fixed stride 16u)! */
         coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA;
         coopmat<int8_t, gl_ScopeSubgroup, 32, COOP_N, gl_MatrixUseB> mB;
         coopMatLoad(mA, sW, buf_base, 32u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(mB, x_t, x_off, STRIP_M, gl_CooperativeMatrixLayoutRowMajor);
-        x_off += (STRIP_M << 3u); /* 32 rows * (STRIP_M / 4) uint32s */
+        coopMatLoad(mB, x_t, x_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        x_off += 128u; /* 32 rows * 4 uint32s/row (contiguous 512 B per K-tile) */
 
         mC = coopMatMulAdd(mA, mB, mC);
 

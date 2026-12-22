@@ -298,6 +298,7 @@ static int s3_run_gemm_split3(q4_img_session_t *sess, const q4_img_weight_ref_t 
 
 int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *p) {
     if (!sess || !p) return Q4_ERR_INVALID_ARG;
+    if (__builtin_expect(q4_img_session_is_yielded(sess) != 0, 0)) return Q4_ERR_OOM_VTCM;
     const uint32_t H     = p->hidden_size;
     const uint32_t M_mlp = p->mlp_dim;
     const uint32_t n_tot = p->n_tot;
@@ -357,6 +358,9 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
      * Phase A: Sandwich Pre-Norm -> QKV -> QK-Norm -> 3D mRoPE -> Attention
      *          -> o_proj (1/16 in-place) -> Sandwich Post-Norm + Residual
      * ===================================================================== */
+    if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) {
+        return Q4_IMG_ERR_PREEMPTED;
+    }
     {
         float *q_buf = s3_arena_alloc_f32(&ar, (size_t)n_tot * H);
         float *k_buf = s3_arena_alloc_f32(&ar, (size_t)n_tot * H);
@@ -409,6 +413,9 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         }
 
         /* A5. FlashAttention / SageAttention v1 (with optional pad kv_mask) */
+        if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) {
+            return Q4_IMG_ERR_PREEMPTED;
+        }
         q4_img_attn_params_t att;
         memset(&att, 0, sizeof(att));
         att.q_va       = (uint64_t)(uintptr_t)q_buf;
@@ -477,6 +484,9 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         if (!ffn_buf || !h1 || (!fuse_swiglu && !h3)) return Q4_ERR_INVALID_ARG;
 
         for (uint32_t t0 = 0u; t0 < n_tot; t0 += ffn_chunk) {
+            if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) {
+                return Q4_IMG_ERR_PREEMPTED;
+            }
             uint32_t tc = (t0 + ffn_chunk <= n_tot) ? ffn_chunk : (n_tot - t0);
             float   *xt = x + (size_t)t0 * H;
 
@@ -590,6 +600,7 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
         p->exp_meta_va == 0ULL || p->scratch_va == 0ULL) {
         return Q4_ERR_INVALID_ARG;
     }
+    if (__builtin_expect(q4_img_session_is_yielded(sess) != 0, 0)) return Q4_ERR_OOM_VTCM;
 
     const uint32_t H       = p->hidden_size;
     const uint32_t I       = p->inter_dim;
@@ -642,6 +653,9 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
     for (uint32_t e = 0u; e < p->n_experts; e++) {
         const uint32_t pc = em[e].pair_count;
         if (pc == 0u) continue;
+        if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) {
+            return Q4_IMG_ERR_PREEMPTED;
+        }
         const uint32_t po = em[e].pair_offset;
 
         q4_img_weight_ref_t w_gate, w_up, w_down;

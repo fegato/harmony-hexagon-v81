@@ -870,3 +870,30 @@ bool q4_d05_hot_gate_observe(q4_d05_hot_gate_t *g, uint32_t layer_misses) {
 bool q4_d05_hot_gate_is_paused(const q4_d05_hot_gate_t *g) {
     return (g != NULL) && g->paused;
 }
+
+/* EG-B4 (#1655): Zero-shot L->L+1 hc_ffn + router cold-miss filter.
+ * Selects up to min(max_out, Q4_D05_ZERO_SHOT_MAX_MISSES = 4) unique cold (non-resident)
+ * experts in DSP-ranked order, skipping all T1+T2 resident experts with 0 extra RAM. */
+uint32_t q4_d05_filter_zero_shot_hints(const q4_d05_cand_t *cands,
+                                       uint32_t n_cands,
+                                       const uint8_t resident_mask256[256],
+                                       uint16_t *out_eids,
+                                       uint32_t max_out) {
+    if (!cands || n_cands == 0u || !resident_mask256 || !out_eids || max_out == 0u) return 0u;
+    uint32_t lim = max_out;
+    if (lim > Q4_D05_ZERO_SHOT_MAX_MISSES) lim = Q4_D05_ZERO_SHOT_MAX_MISSES;
+    if (n_cands > Q4_D05_MAX_CANDS) n_cands = Q4_D05_MAX_CANDS;
+
+    uint64_t seen[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    uint32_t out_n = 0u;
+    for (uint32_t i = 0u; i < n_cands && out_n < lim; i++) {
+        const uint16_t eid = cands[i].eid;
+        if (eid >= D05_EXPERTS) continue;
+        if (resident_mask256[eid] != 0u) continue;
+        const uint64_t bit = 1ULL << (eid & 63u);
+        if ((seen[eid >> 6] & bit) != 0ULL) continue;
+        seen[eid >> 6] |= bit;
+        out_eids[out_n++] = eid;
+    }
+    return out_n;
+}

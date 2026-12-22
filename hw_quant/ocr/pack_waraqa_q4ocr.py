@@ -4,12 +4,20 @@
 #
 # Derived from Waraqa (Apache-2.0, Copyright 2026 iEasyBooks / Waraqa Contributors)
 # and PaddleOCR PP-OCRv5 Mobile Det (Apache-2.0).
-"""Pack Waraqa v1 (v1.onnx + lines.onnx) into a bare-metal Q4OCR001 (.q4ocr) container.
+"""Pack Waraqa Reader (v1 / turath-h96) + PP-OCRv5 DBNet into a bare-metal Q4OCR001 (.q4ocr) container.
+
+Supported Reader architectures (`--arch`):
+  - `waraqa-v1` (default): `ieasybooks-org/waraqa` (`H=64`, `max_width=2048`, `d_model=384`,
+    `n_heads=6`, `n_layers=6`, `ffn_dim=1536`, `~13.5 MB` Q8_ROW `.q4ocr`).
+  - `waraqa-turath-h96`: `Manny8777/waraqa-turath-h96` Classical / Tashkeel Pro Pack
+    (`H=96`, `max_width=3072`, `d_model=512`, `n_heads=8`, `n_layers=10`, `ffn_dim=2048`,
+    `~33.1M` params -> `~32-34 MB` Q8_ROW `.q4ocr`).
+  - `auto`: infers architecture directly from the Reader ONNX graph & metadata.
 
 Pure-Python ONNX protobuf parser (zero onnx/onnxruntime runtime dependency):
   - Folds all BatchNormalization layers into preceding Conv / ConvTranspose weights & biases
-    (stem.11 in Reader; 3 BNs in PP-OCRv5 DBNet) and folds PP-LCNetV3 pre-activation scalar
-    learnable affine blocks directly into preceding Conv weights & biases.
+    (0..8 stem BNs in Reader; 3 BNs in PP-OCRv5 DBNet) and folds PP-LCNetV3 pre-activation
+    scalar learnable affine blocks directly into preceding Conv weights & biases.
   - Compiles PP-OCRv5 DBNet (526 raw ONNX nodes) into a compact, topologically ordered,
     liveness-register-allocated op-table (102 ops, 7 opcodes) with exact fused activations.
   - Quantizes heavy Conv2d and Linear weight matrices symmetrically per output channel to
@@ -89,6 +97,45 @@ assert struct.calcsize(DB_OP_FMT) == Q4OCR_DB_OP_SIZE, struct.calcsize(DB_OP_FMT
 
 # Quantization policy threshold for DBNet group=1 Conv2d (elements)
 DBNET_Q8_MIN_ELEMS = 4096
+
+# Supported Waraqa Reader architecture presets (Apache-2.0)
+ARCH_PRESETS: dict[str, dict[str, Any]] = {
+    "waraqa-v1": {
+        "line_height": 64,
+        "max_width": 2048,
+        "d_model": 384,
+        "n_heads": 6,
+        "n_layers": 6,
+        "ffn_dim": 1536,
+        "default_version_tag": "waraqa-v1-q8row",
+        "default_out_name": "waraqa_v1_q8.q4ocr",
+        "default_reader_onnx": "v1.onnx",
+    },
+    "waraqa-turath-h96": {
+        "line_height": 96,
+        "max_width": 3072,
+        "d_model": 512,
+        "n_heads": 8,
+        "n_layers": 10,
+        "ffn_dim": 2048,
+        "default_version_tag": "waraqa-turath-h96-q8row",
+        "default_out_name": "waraqa_turath_h96_q8.q4ocr",
+        "default_reader_onnx": "waraqa-turath-h96-fp32.onnx",
+    },
+}
+SUPPORTED_ARCHES = ("waraqa-v1", "waraqa-turath-h96", "auto")
+
+
+def infer_reader_arch_name(reader_cfg: dict[str, Any]) -> str:
+    """Identify canonical preset name matching detected Reader dimensions."""
+    for name, spec in ARCH_PRESETS.items():
+        if (
+            int(reader_cfg["line_height"]) == spec["line_height"]
+            and int(reader_cfg["d_model"]) == spec["d_model"]
+            and int(reader_cfg["n_layers"]) == spec["n_layers"]
+        ):
+            return name
+    return f"waraqa-h{reader_cfg['line_height']}-l{reader_cfg['n_layers']}"
 
 
 # ---------------------------------------------------------------------------
@@ -320,31 +367,54 @@ def _validate_finite(name: str, arr: np.ndarray) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Reader Extraction (v1.onnx) — Automatic Graph Tracing + BN Folding
+# Reader Extraction (Waraqa v1 / Turath H=96) — Graph Tracing + BN Folding
 # ---------------------------------------------------------------------------
 def extract_reader_tensors(
     v1_path: Path,
+    arch: str = "auto",
 ) -> tuple[dict[str, Any], list[str], list[tuple[str, np.ndarray, int]]]:
-    """Extract canonical Reader tensors (with stem.11 BN folded) from v1.onnx.
+    """Extract canonical Reader tensors (with all stem BNs folded) from a Waraqa Reader ONNX.
 
+    Supports both default `waraqa-v1` (H=64, d=384, 6L) and `waraqa-turath-h96`
+    (H=96, max_width=3072, d=512, n_heads=8, 10L, ffn=2048), or `auto` detection.
     Returns (reader_cfg, alphabet, [(name, fp32_array, target_dtype), ...]).
     """
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"Unsupported --arch '{arch}'; expected one of {SUPPORTED_ARCHES}")
+    preset = ARCH_PRESETS.get(arch)
+
     meta, inits, nodes = parse_onnx_model(v1_path)
     alphabet: list[str] = json.loads(meta["alphabet"])
-    line_height = int(meta.get("line_height", 64))
-    max_width = int(meta.get("max_width", 2048))
+    line_height = int(meta.get("line_height", preset["line_height"] if preset else 64))
+    max_width = int(meta.get("max_width", preset["max_width"] if preset else 2048))
+    if line_height <= 0 or (line_height % 8) != 0:
+        raise ValueError(f"Reader line_height={line_height} must be a positive multiple of 8")
 
-    # Trace Cast(fp16 -> fp32) outputs back to their initializer arrays
+    # Trace Cast(fp16 -> fp32) outputs back to their initializer arrays & graph edges
     resolved: dict[str, np.ndarray] = {k: v.astype(np.float32) for k, v in inits.items()}
+    passthrough_src: dict[str, str] = {}
     for n in nodes:
-        if n["op"] == "Cast" and n["in"][0] in resolved:
-            resolved[n["out"][0]] = resolved[n["in"][0]].astype(np.float32)
+        if n["op"] in ("Cast", "Identity"):
+            if n["in"] and n["out"]:
+                passthrough_src[n["out"][0]] = n["in"][0]
+                if n["in"][0] in resolved:
+                    resolved[n["out"][0]] = resolved[n["in"][0]].astype(np.float32)
 
-    # Identify key MatMul weights by graph order (robust against ONNX auto-generated val_* names)
-    # In Waraqa Reader v1.onnx:
-    #   Conv nodes (9): stem.0, stem.3, stem.6, stem.9.a.0, stem.9.a.3, stem.10, stem.13.a.0, stem.13.a.3, pos(1D)
-    #   Weight MatMuls (1 + 6*3 + 1 = 20): proj, then per layer (in_proj, lin1, lin2), then head
-    #   Gemm nodes (6): per layer self_attn.out_proj
+    def _trace_src(tname: str) -> str:
+        cur = tname
+        seen: set[str] = set()
+        while cur in passthrough_src and cur not in seen:
+            seen.add(cur)
+            cur = passthrough_src[cur]
+        return cur
+
+    # Identify key ops by graph order (robust against ONNX auto-generated val_* names):
+    #   Conv nodes (9): stem.0, stem.3, stem.6, stem.9.a.0, stem.9.a.3, stem.10,
+    #                   stem.13.a.0, stem.13.a.3, pos(1D depthwise k=9)
+    #   BatchNormalization nodes (0..8): any unfolded stem BNs matched by producer Conv
+    #   LayerNormalization nodes (2*n_layers + 1): per-layer norm1/norm2 + final norm
+    #   Standard export: Gemm nodes (n_layers, out_proj) + Weight MatMuls (1 + 3*n_layers + 1)
+    #   Alt MatMul export: Gemm nodes (0) + Weight MatMuls (1 + 4*n_layers + 1)
     conv_nodes = [n for n in nodes if n["op"] == "Conv"]
     bn_nodes = [n for n in nodes if n["op"] == "BatchNormalization"]
     gemm_nodes = [n for n in nodes if n["op"] == "Gemm"]
@@ -352,16 +422,25 @@ def extract_reader_tensors(
     weight_matmuls = [n for n in nodes if n["op"] == "MatMul" and n["in"][1] in resolved]
 
     if len(conv_nodes) != 9:
-        raise ValueError(f"Expected 9 Conv nodes in Reader v1.onnx, got {len(conv_nodes)}")
-    if len(bn_nodes) != 1:
-        raise ValueError(f"Expected 1 unfolded BatchNormalization in Reader v1.onnx, got {len(bn_nodes)}")
-    n_layers = len(gemm_nodes)
-    if n_layers != 6:
-        raise ValueError(f"Expected 6 Transformer layers (Gemm out_proj), got {n_layers}")
-    if len(weight_matmuls) != 1 + 3 * n_layers + 1:
-        raise ValueError(f"Expected {2 + 3 * n_layers} weight MatMuls, got {len(weight_matmuls)}")
-    if len(ln_nodes) != 2 * n_layers + 1:
-        raise ValueError(f"Expected {2 * n_layers + 1} LayerNorms, got {len(ln_nodes)}")
+        raise ValueError(f"Expected 9 Conv nodes in Waraqa Reader ONNX, got {len(conv_nodes)}")
+    if len(ln_nodes) < 3 or ((len(ln_nodes) - 1) % 2) != 0:
+        raise ValueError(f"Expected 2*n_layers+1 LayerNorms, got {len(ln_nodes)}")
+
+    n_layers = (len(ln_nodes) - 1) // 2
+    if not (1 <= n_layers <= 32):
+        raise ValueError(f"Unsupported Transformer layer count {n_layers} (must be 1..32)")
+
+    use_gemm_out_proj = len(gemm_nodes) > 0
+    if use_gemm_out_proj:
+        if len(gemm_nodes) != n_layers:
+            raise ValueError(f"Expected {n_layers} Gemm out_proj nodes, got {len(gemm_nodes)}")
+        if len(weight_matmuls) != 1 + 3 * n_layers + 1:
+            raise ValueError(f"Expected {2 + 3 * n_layers} weight MatMuls, got {len(weight_matmuls)}")
+    else:
+        if len(weight_matmuls) != 1 + 4 * n_layers + 1:
+            raise ValueError(
+                f"Expected {2 + 4 * n_layers} weight MatMuls (no-Gemm export), got {len(weight_matmuls)}"
+            )
 
     def _get_conv_wb(cn: dict[str, Any], bn: dict[str, Any] | None = None) -> tuple[np.ndarray, np.ndarray]:
         w = resolved[cn["in"][1]].copy()
@@ -377,9 +456,17 @@ def extract_reader_tensors(
             b = ((b - mean) * sc + beta).astype(np.float32)
         return w, b
 
-    # Verify the single BN directly follows stem.10 (conv_nodes[5])
-    if bn_nodes[0]["in"][0] != conv_nodes[5]["out"][0]:
-        raise ValueError("BatchNormalization does not follow stem.10 Conv in v1.onnx")
+    # Match 0..8 unfolded stem BatchNormalization nodes to their exact producer stem Conv
+    stem_out_to_idx = {conv_nodes[idx]["out"][0]: idx for idx in range(8)}
+    stem_bn: list[dict[str, Any] | None] = [None] * 8
+    for bn in bn_nodes:
+        src = _trace_src(bn["in"][0])
+        if src not in stem_out_to_idx:
+            raise ValueError(f"Unexpected BatchNormalization not directly following a stem Conv: {bn['name']}")
+        cidx = stem_out_to_idx[src]
+        if stem_bn[cidx] is not None:
+            raise ValueError(f"Duplicate BatchNormalization attached to stem conv[{cidx}]")
+        stem_bn[cidx] = bn
 
     # Helper to find bias Add right after a MatMul output
     add_by_in0: dict[str, np.ndarray] = {}
@@ -387,53 +474,73 @@ def extract_reader_tensors(
         if n["op"] == "Add":
             if n["in"][1] in resolved:
                 add_by_in0[n["in"][0]] = resolved[n["in"][1]].reshape(-1)
+                add_by_in0[_trace_src(n["in"][0])] = resolved[n["in"][1]].reshape(-1)
             elif n["in"][0] in resolved:
                 add_by_in0[n["in"][1]] = resolved[n["in"][0]].reshape(-1)
+                add_by_in0[_trace_src(n["in"][1])] = resolved[n["in"][0]].reshape(-1)
 
     tensors: list[tuple[str, np.ndarray, int]] = []
     stem_specs = [
-        ("reader.stem.0", conv_nodes[0], None, Q4OCR_DTYPE_FP32),  # tiny [32,1,3,3] = 1.15 KiB -> FP32!
-        ("reader.stem.3", conv_nodes[1], None, Q4OCR_DTYPE_Q8_ROW),
-        ("reader.stem.6", conv_nodes[2], None, Q4OCR_DTYPE_Q8_ROW),
-        ("reader.stem.9.a0", conv_nodes[3], None, Q4OCR_DTYPE_Q8_ROW),
-        ("reader.stem.9.a3", conv_nodes[4], None, Q4OCR_DTYPE_Q8_ROW),
-        ("reader.stem.10", conv_nodes[5], bn_nodes[0], Q4OCR_DTYPE_Q8_ROW),  # stem.11 BN folded!
-        ("reader.stem.13.a0", conv_nodes[6], None, Q4OCR_DTYPE_Q8_ROW),
-        ("reader.stem.13.a3", conv_nodes[7], None, Q4OCR_DTYPE_Q8_ROW),
+        ("reader.stem.0", 0, Q4OCR_DTYPE_FP32),  # tiny [32,1,3,3] = 1.15 KiB -> FP32!
+        ("reader.stem.3", 1, Q4OCR_DTYPE_Q8_ROW),
+        ("reader.stem.6", 2, Q4OCR_DTYPE_Q8_ROW),
+        ("reader.stem.9.a0", 3, Q4OCR_DTYPE_Q8_ROW),
+        ("reader.stem.9.a3", 4, Q4OCR_DTYPE_Q8_ROW),
+        ("reader.stem.10", 5, Q4OCR_DTYPE_Q8_ROW),
+        ("reader.stem.13.a0", 6, Q4OCR_DTYPE_Q8_ROW),
+        ("reader.stem.13.a3", 7, Q4OCR_DTYPE_Q8_ROW),
     ]
-    for prefix, cn, bn, w_dt in stem_specs:
-        w, b = _get_conv_wb(cn, bn)
+    for prefix, cidx, w_dt in stem_specs:
+        w, b = _get_conv_wb(conv_nodes[cidx], stem_bn[cidx])
         tensors.append((f"{prefix}.w", w, w_dt))
         tensors.append((f"{prefix}.b", b, Q4OCR_DTYPE_FP32))
 
-    # proj: Linear(1024 -> 384) -> store canonical [out=384, in=1024]
+    # proj: Linear(128*(H//8) -> d_model) -> store canonical [out=d_model, in=128*(H//8)]
     proj_mm = weight_matmuls[0]
     proj_w = np.ascontiguousarray(resolved[proj_mm["in"][1]].T, dtype=np.float32)
     proj_b = add_by_in0[proj_mm["out"][0]].copy()
     d_model = int(proj_w.shape[0])
+    expected_fdim = 128 * (line_height // 8)
+    if int(proj_w.shape[1]) != expected_fdim:
+        raise ValueError(
+            f"Reader proj input dim {proj_w.shape[1]} != 128*(line_height//8)={expected_fdim} "
+            f"(line_height={line_height})"
+        )
+    if d_model <= 0 or (d_model % 64) != 0:
+        raise ValueError(f"Reader d_model={d_model} must be a positive multiple of 64")
     tensors.append(("reader.proj.w", proj_w, Q4OCR_DTYPE_Q8_ROW))
     tensors.append(("reader.proj.b", proj_b, Q4OCR_DTYPE_FP32))
 
-    # pos: depthwise Conv1d(d_model, d_model, k=9, groups=d_model) -> FP32 (13.8 KiB)
+    # pos: depthwise Conv1d(d_model, d_model, k=9, groups=d_model) -> FP32
     pos_w, pos_b = _get_conv_wb(conv_nodes[8], None)
     pos_kernel = int(pos_w.shape[2])
     tensors.append(("reader.pos.w", pos_w, Q4OCR_DTYPE_FP32))
     tensors.append(("reader.pos.b", pos_b, Q4OCR_DTYPE_FP32))
 
-    # 6 Transformer Encoder layers
+    # Transformer Encoder layers (6L for waraqa-v1; 10L for waraqa-turath-h96)
     ffn_dim = 0
     for i in range(n_layers):
         ln1 = ln_nodes[2 * i]
         ln2 = ln_nodes[2 * i + 1]
-        in_mm = weight_matmuls[1 + 3 * i]
-        lin1_mm = weight_matmuls[1 + 3 * i + 1]
-        lin2_mm = weight_matmuls[1 + 3 * i + 2]
-        out_gm = gemm_nodes[i]
+        if use_gemm_out_proj:
+            in_mm = weight_matmuls[1 + 3 * i]
+            lin1_mm = weight_matmuls[1 + 3 * i + 1]
+            lin2_mm = weight_matmuls[1 + 3 * i + 2]
+            out_gm = gemm_nodes[i]
+            out_raw = resolved[out_gm["in"][1]]
+            trans_b = int(out_gm["attrs"].get("transB", 0))
+            out_w = np.ascontiguousarray(out_raw if trans_b == 1 else out_raw.T, dtype=np.float32)
+            out_b = resolved[out_gm["in"][2]].reshape(-1).copy()
+        else:
+            in_mm = weight_matmuls[1 + 4 * i]
+            out_mm = weight_matmuls[1 + 4 * i + 1]
+            lin1_mm = weight_matmuls[1 + 4 * i + 2]
+            lin2_mm = weight_matmuls[1 + 4 * i + 3]
+            out_w = np.ascontiguousarray(resolved[out_mm["in"][1]].T, dtype=np.float32)
+            out_b = add_by_in0[out_mm["out"][0]].copy()
 
         in_w = np.ascontiguousarray(resolved[in_mm["in"][1]].T, dtype=np.float32)  # [3*d, d]
         in_b = add_by_in0[in_mm["out"][0]].copy()
-        out_w = np.ascontiguousarray(resolved[out_gm["in"][1]], dtype=np.float32)  # already [d, d] (transB=1)
-        out_b = resolved[out_gm["in"][2]].reshape(-1).copy()
         lin1_w = np.ascontiguousarray(resolved[lin1_mm["in"][1]].T, dtype=np.float32)  # [ffn, d]
         lin1_b = add_by_in0[lin1_mm["out"][0]].copy()
         lin2_w = np.ascontiguousarray(resolved[lin2_mm["in"][1]].T, dtype=np.float32)  # [d, ffn]
@@ -476,7 +583,7 @@ def extract_reader_tensors(
         ]
     )
 
-    # Infer n_heads from head_dim == 64 (or ONNX reshape constant)
+    # Infer n_heads from head_dim == 64 (standard across Waraqa v1 and Turath H=96)
     n_heads = d_model // 64
     ln_eps = float(ln_nodes[0]["attrs"].get("epsilon", 1e-5))
     reader_cfg = {
@@ -491,6 +598,12 @@ def extract_reader_tensors(
         "pos_kernel": pos_kernel,
         "ln_eps": ln_eps,
     }
+    if preset is not None:
+        for field in ("line_height", "d_model", "n_heads", "n_layers", "ffn_dim"):
+            if int(reader_cfg[field]) != int(preset[field]):
+                raise ValueError(
+                    f"--arch {arch} expects {field}={preset[field]}, but ONNX has {field}={reader_cfg[field]}"
+                )
     return reader_cfg, alphabet, tensors
 
 
@@ -886,11 +999,20 @@ def pack_q4ocr(
     v1_path: Path,
     lines_path: Path,
     out_path: Path,
-    model_version: str = "waraqa-v1-q8row",
+    model_version: str | None = None,
     q8_min_elems: int = DBNET_Q8_MIN_ELEMS,
+    arch: str = "auto",
 ) -> dict[str, Any]:
-    """Pack v1.onnx + lines.onnx into out_path (.q4ocr) and return build summary."""
-    reader_cfg, alphabet, reader_tensors = extract_reader_tensors(v1_path)
+    """Pack Reader ONNX (Waraqa v1 or Turath H=96) + lines.onnx into out_path (.q4ocr)."""
+    reader_cfg, alphabet, reader_tensors = extract_reader_tensors(v1_path, arch=arch)
+    detected_arch = infer_reader_arch_name(reader_cfg)
+    if model_version is None:
+        if arch in ARCH_PRESETS:
+            model_version = ARCH_PRESETS[arch]["default_version_tag"]
+        elif detected_arch in ARCH_PRESETS:
+            model_version = ARCH_PRESETS[detected_arch]["default_version_tag"]
+        else:
+            model_version = f"{detected_arch}-q8row"
     db_cfg, db_ops, db_tensors = compile_dbnet_graph(lines_path, q8_min_elems=q8_min_elems)
 
     all_tensors = reader_tensors + db_tensors
@@ -1121,6 +1243,8 @@ def pack_q4ocr(
     file_sha256 = hashlib.sha256(full_blob).hexdigest()
     return {
         "out_path": str(out_path),
+        "arch": detected_arch,
+        "model_version": model_version,
         "total_bytes": total_file_bytes,
         "total_mb": round(total_file_bytes / 1e6, 3),
         "file_sha256": file_sha256,
@@ -1310,36 +1434,72 @@ def discover_ref_dir(explicit: Path | None = None) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     here = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description="Pack Waraqa v1 ONNX models into Q4OCR001 (.q4ocr).")
-    parser.add_argument("--ref-dir", type=Path, default=None, help="Directory containing v1.onnx and lines.onnx")
-    parser.add_argument("--v1-onnx", type=Path, default=None, help="Explicit path to Waraqa Reader v1.onnx")
+    parser = argparse.ArgumentParser(
+        description="Pack Waraqa Reader (v1 or waraqa-turath-h96) + PP-OCRv5 DBNet into Q4OCR001 (.q4ocr)."
+    )
+    parser.add_argument(
+        "--arch",
+        choices=SUPPORTED_ARCHES,
+        default="waraqa-v1",
+        help="Reader architecture preset: waraqa-v1 (default, H=64/6L), waraqa-turath-h96 (H=96/10L Pro Pack), or auto",
+    )
+    parser.add_argument("--ref-dir", type=Path, default=None, help="Directory containing Reader ONNX and lines.onnx")
+    parser.add_argument(
+        "--v1-onnx",
+        "--reader-onnx",
+        dest="v1_onnx",
+        type=Path,
+        default=None,
+        help="Explicit path to Waraqa Reader ONNX (v1.onnx or waraqa-turath-h96[-fp32].onnx)",
+    )
     parser.add_argument("--lines-onnx", type=Path, default=None, help="Explicit path to PP-OCRv5 DBNet lines.onnx")
     parser.add_argument(
         "--out",
         type=Path,
-        default=here / "out" / "waraqa_v1_q8.q4ocr",
-        help="Output .q4ocr file path",
+        default=None,
+        help="Output .q4ocr file path (default: out/waraqa_v1_q8.q4ocr or out/waraqa_turath_h96_q8.q4ocr)",
     )
-    parser.add_argument("--version-tag", default="waraqa-v1-q8row", help="Model version string embedded in header")
+    parser.add_argument(
+        "--version-tag",
+        default=None,
+        help="Model version string embedded in header (default: inferred from --arch)",
+    )
     parser.add_argument("--q8-min-elems", type=int, default=DBNET_Q8_MIN_ELEMS, help="Min elems for DBNet Q8_ROW conv")
     args = parser.parse_args(argv)
+
+    preset = ARCH_PRESETS.get(args.arch)
+    out_path = args.out or (
+        here / "out" / (preset["default_out_name"] if preset else "waraqa_v1_q8.q4ocr")
+    )
 
     if args.v1_onnx is not None and args.lines_onnx is not None:
         v1_path, lines_path = args.v1_onnx, args.lines_onnx
     else:
         ref_dir = discover_ref_dir(args.ref_dir)
-        v1_path = args.v1_onnx or (ref_dir / "v1.onnx")
+        if args.v1_onnx is not None:
+            v1_path = args.v1_onnx
+        elif preset is not None:
+            cand = ref_dir / preset["default_reader_onnx"]
+            if cand.is_file():
+                v1_path = cand
+            elif args.arch == "waraqa-turath-h96" and (ref_dir / "waraqa-turath-h96.onnx").is_file():
+                v1_path = ref_dir / "waraqa-turath-h96.onnx"
+            else:
+                v1_path = ref_dir / "v1.onnx"
+        else:
+            v1_path = ref_dir / "v1.onnx"
         lines_path = args.lines_onnx or (ref_dir / "lines.onnx")
 
     summary = pack_q4ocr(
         v1_path=v1_path,
         lines_path=lines_path,
-        out_path=args.out,
+        out_path=out_path,
         model_version=args.version_tag,
         q8_min_elems=args.q8_min_elems,
+        arch=args.arch,
     )
     # Round-trip header + SHA-256 self-check
-    loaded = read_q4ocr(args.out, verify_sha256=True)
+    loaded = read_q4ocr(out_path, verify_sha256=True)
     assert loaded["total_bytes"] == summary["total_bytes"]
     assert len(loaded["tensors"]) == summary["tensor_count"]
     assert len(loaded["db_ops"]) == summary["db_op_count"]

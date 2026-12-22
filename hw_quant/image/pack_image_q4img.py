@@ -24,13 +24,17 @@ and `dsp/q4_matmul.c`, uniform Diamond-v2 `scale_exp_bias = +7`, zero FP16 subno
   - `BF16` (`Q4_QT_BF16 = 2`) & `F32` (`Q4_QT_F32 = 0`) row-major for pinned globals,
     norms, `O_DIRECT_ROW` `embed_tokens`, and full lossless `AutoencoderKLFlux2` VAE
 
-Commercial License Guard:
-  - Play Store commercial builds (`Q4_IMG_FLAG_COMMERCIAL_OK`) are ONLY permitted for
-    verified Apache-2.0 / MIT architectures (`flux2_klein_4b`, `qwen3_4b_te`, `vae_flux2`,
-    `z_image_turbo`).
-  - Non-commercial BYOM architectures (`qwen_image_21_byom`) are ALWAYS tagged
-    `"BYOM-RESEARCH-NC"` with `Q4_IMG_FLAG_COMMERCIAL_OK = 0` and refuse to pack unless
-    `--allow-byom-noncommercial` is explicitly passed.
+Commercial License Guard (#1450 Commercial-First Future-Proofing):
+  - Unlimited commercial builds (`Q4_IMG_FLAG_COMMERCIAL_OK = 1`) are ONLY permitted for
+    verified Apache-2.0 / MIT architectures (`z_image`, `z_image_turbo`, `flux2_klein_4b`,
+    `qwen3_4b_te`, `qwen3_vl_4b_te`, `vae_flux2`, `ming_image_02`, `ming_bailing_te`,
+    `vae_qwen_wan`, `qwen_image_2512`, `firered_edit_11`).
+  - Revenue-capped commercial builds (`flux3_klein_5b`) are tagged
+    `"FLUX-Kommunity-v1.0 (<5M ARR)"` (`commercial_tier = "capped_5m_arr"`,
+    `Q4_IMG_FLAG_COMMERCIAL_OK = 0` to keep cleanly distinguished from unlimited Apache-2.0).
+  - Non-commercial BYOM architectures (`qwen_image_21`, `qwen_image_21_byom`) are ALWAYS
+    tagged `"BYOM-RESEARCH-NC"` with `Q4_IMG_FLAG_COMMERCIAL_OK = 0` and refuse to pack
+    unless `--allow-byom-noncommercial` is explicitly passed.
 
 Usage:
   # Pack FLUX.2-klein-4B DiT (Q-Max W8_G64 + BF16 9 globals + FP32 AdaLN + HexAnima preview):
@@ -122,16 +126,18 @@ Q4_LAYOUT_HVX_FITQ32 = 7
 Q4_SWZ_NONE = 0
 Q4_SWZ_HVX_TILE32 = 5
 
-# q4_img_arch_t (include/q4_img_format.h)
+# q4_img_arch_t (include/q4_img_format.h + #1449 additive IDs 7 & 13)
 Q4_IMG_ARCH_FLUX2_KLEIN_4B = 1
 Q4_IMG_ARCH_Z_IMAGE_TURBO = 2
 Q4_IMG_ARCH_QWEN_IMAGE_21 = 3
 Q4_IMG_ARCH_MING_IMAGE_02 = 4
 Q4_IMG_ARCH_QWEN_IMAGE_2512 = 5
 Q4_IMG_ARCH_FIRERED_EDIT_11 = 6
+Q4_IMG_ARCH_FLUX3_KLEIN_5B = 7
 Q4_IMG_ARCH_QWEN3_4B_TE = 10
 Q4_IMG_ARCH_QWEN3_VL_8B_TE = 11
 Q4_IMG_ARCH_MING_BAILING_TE = 12
+Q4_IMG_ARCH_QWEN3_VL_4B_TE = 13
 Q4_IMG_ARCH_VAE_FLUX2 = 20
 Q4_IMG_ARCH_VAE_FLUX1 = 21
 Q4_IMG_ARCH_VAE_QWEN21_RGBA = 22
@@ -219,8 +225,13 @@ Q4_IMG_ROLE_VAE_GENERIC = 80
 Q4_IMG_ROLE_VAE_BN_MEAN = 81
 Q4_IMG_ROLE_VAE_BN_VAR = 82
 
-# Commercial License Guard sets
+# Commercial License Guard sets (#1450 Commercial-First Future-Proofing)
 PERMISSIVE_COMMERCIAL_SPDX = frozenset({"Apache-2.0", "MIT"})
+FLUX_KOMMUNITY_SPDX = "FLUX-Kommunity-v1.0 (<5M ARR)"
+COMMERCIAL_CAPPED_SPDX = frozenset({FLUX_KOMMUNITY_SPDX})
+COMMERCIAL_CAPPED_ARCH_IDS = frozenset({
+    Q4_IMG_ARCH_FLUX3_KLEIN_5B,
+})
 NONCOMMERCIAL_BYOM_SPDX = "BYOM-RESEARCH-NC"
 NONCOMMERCIAL_ARCH_IDS = frozenset({
     Q4_IMG_ARCH_QWEN_IMAGE_21,
@@ -629,6 +640,122 @@ ARCH_SPECS: Dict[str, ArchSpec] = {
         profile_prefix="firered-edit-11",
         embed_preview_default=False,
     ),
+    "flux3_klein_5b": ArchSpec(
+        cli_name="flux3_klein_5b",
+        arch_id=Q4_IMG_ARCH_FLUX3_KLEIN_5B,
+        component_kind=Q4_IMG_COMP_DIT,
+        license_spdx=FLUX_KOMMUNITY_SPDX,
+        commercial_ok=False,
+        is_distilled=True,
+        fp32_adaln=True,
+        hidden_size=3072,
+        mlp_dim=9216,
+        n_double_layers=5,
+        n_single_layers=28,
+        n_refiner_layers=0,
+        n_heads=24,
+        n_kv_heads=24,
+        head_dim=128,
+        in_channels=128,
+        txt_dim=20480,
+        n_rope_axes=4,
+        rope_axes_dims=(32, 32, 32, 32),
+        rope_theta=2000.0,
+        norm_eps=1e-6,
+        default_steps=4,
+        default_cfg=1.0,
+        flow_base_shift=0.5,
+        default_tap_layers=(9, 18, 27, 36),
+        profile_prefix="flux3-klein-5b",
+        embed_preview_default=True,
+    ),
+    "qwen3_vl_4b_te": ArchSpec(
+        cli_name="qwen3_vl_4b_te",
+        arch_id=Q4_IMG_ARCH_QWEN3_VL_4B_TE,
+        component_kind=Q4_IMG_COMP_TE,
+        license_spdx="Apache-2.0",
+        commercial_ok=True,
+        is_distilled=False,
+        fp32_adaln=False,
+        hidden_size=2560,
+        mlp_dim=9728,
+        n_double_layers=0,
+        n_single_layers=36,
+        n_refiner_layers=0,
+        n_heads=32,
+        n_kv_heads=8,
+        head_dim=128,
+        in_channels=0,
+        txt_dim=2560,
+        n_rope_axes=1,
+        rope_axes_dims=(128, 0, 0, 0),
+        rope_theta=5000000.0,
+        norm_eps=1e-6,
+        default_steps=0,
+        default_cfg=0.0,
+        flow_base_shift=0.0,
+        default_tap_layers=(9, 18, 27, 36),
+        profile_prefix="qwen3-vl-4b-te",
+        embed_preview_default=False,
+    ),
+    "qwen_image_21": ArchSpec(
+        cli_name="qwen_image_21",
+        arch_id=Q4_IMG_ARCH_QWEN_IMAGE_21,
+        component_kind=Q4_IMG_COMP_DIT,
+        license_spdx=NONCOMMERCIAL_BYOM_SPDX,
+        commercial_ok=False,
+        is_distilled=True,
+        fp32_adaln=True,
+        hidden_size=4096,
+        mlp_dim=12288,
+        n_double_layers=0,
+        n_single_layers=32,
+        n_refiner_layers=0,
+        n_heads=32,
+        n_kv_heads=32,
+        head_dim=128,
+        in_channels=64,
+        txt_dim=4096,
+        n_rope_axes=3,
+        rope_axes_dims=(16, 56, 56, 0),
+        rope_theta=10000.0,
+        norm_eps=1e-6,
+        default_steps=8,
+        default_cfg=1.0,
+        flow_base_shift=0.5,
+        default_tap_layers=(35, 0, 0, 0),
+        profile_prefix="qwen-image-21",
+        embed_preview_default=False,
+    ),
+    "z_image": ArchSpec(
+        cli_name="z_image",
+        arch_id=Q4_IMG_ARCH_Z_IMAGE_TURBO,
+        component_kind=Q4_IMG_COMP_DIT,
+        license_spdx="Apache-2.0",
+        commercial_ok=True,
+        is_distilled=False,
+        fp32_adaln=True,
+        hidden_size=3840,
+        mlp_dim=10240,
+        n_double_layers=0,
+        n_single_layers=30,
+        n_refiner_layers=2,
+        n_heads=30,
+        n_kv_heads=30,
+        head_dim=128,
+        in_channels=64,
+        txt_dim=2560,
+        n_rope_axes=3,
+        rope_axes_dims=(32, 48, 48, 0),
+        rope_theta=256.0,
+        norm_eps=1e-5,
+        default_steps=28,
+        default_cfg=4.0,
+        flow_base_shift=0.5,
+        default_tap_layers=(35, 0, 0, 0),
+        profile_prefix="z-image",
+        embed_preview_default=False,
+    ),
 }
 
 PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
@@ -666,6 +793,40 @@ PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
         "base_fmt": "W4_FWHT",
         "sens_fmt": "Q8_G64",
         "tag_suffix": "w4fwht64-q8sens-bf16glob-v1",
+    },
+    # Peak-Photorealism Profiles (#1449):
+    # - photo_fp8:       16 GB Near-Lossless (FP8_E4M3 bulk + BF16 boundaries & edge-2 attn/fused + Q8 edge-2 FFN + FP32 AdaLN)
+    # - photo_w6:        12-16 GB Sweet Spot (W6_G64 bulk + Q8_G64 attn & edge-2 blocks + BF16 boundaries & FP32 AdaLN)
+    # - photo_mixed_svd: 12 GB Peak Realism/Byte (Q8_G64 attn & edge-2 blocks + W4_G64+SVD-r32 FFN; 0 naive uniform W4!)
+    "photo_fp8": {
+        "base_fmt": "FP8_E4M3",
+        "sens_fmt": "FP8_E4M3",
+        "edge_attn_fmt": "BF16",
+        "edge_ffn_fmt": "Q8_G64",
+        "refiner_fmt": "Q8_G64",
+        "adaln_bf16": True,
+        "is_photo_profile": True,
+        "tag_suffix": "photo-fp8-bf16edge-v1",
+    },
+    "photo_w6": {
+        "base_fmt": "W6_G64",
+        "sens_fmt": "Q8_G64",
+        "edge_attn_fmt": "Q8_G64",
+        "edge_ffn_fmt": "Q8_G64",
+        "refiner_fmt": "Q8_G64",
+        "adaln_bf16": True,
+        "is_photo_profile": True,
+        "tag_suffix": "photo-w6g64-edgeq8-v1",
+    },
+    "photo_mixed_svd": {
+        "base_fmt": "W4_SVD_R32",
+        "sens_fmt": "Q8_G64",
+        "edge_attn_fmt": "Q8_G64",
+        "edge_ffn_fmt": "Q8_G64",
+        "refiner_fmt": "Q8_G64",
+        "adaln_bf16": True,
+        "is_photo_profile": True,
+        "tag_suffix": "photo-mixed-q8attn-w4svdr32-v1",
     },
 }
 
@@ -1365,7 +1526,7 @@ def quantize_w4_svdquant_a16(
     svd_qtype: int = Q4_QT_F16,
     exp_bias: int = Q4_CANONICAL_EXP_BIAS,
 ) -> Tuple[np.ndarray, np.ndarray, bytes, bytes, int, float, float]:
-    """Exact Harmony `W4_G64 + r64/r128 FP16/BF16 SVDQuant (A16)` encoder.
+    """Exact Harmony `W4_G64 + r32/r64/r128 FP16/BF16 SVDQuant (A16)` encoder.
 
     Computes truncated FP32 SVD `U[:,:r] S[:r] Vh[:r,:]`, encodes companion `A [N, r]` and
     `B [r, K]` in FP16/BF16, subtracts `L = A @ B` from `W`, and quantizes residual `W - L`
@@ -1513,15 +1674,29 @@ def load_preview_proj(path: Optional[Path]) -> np.ndarray:
 # 5. Streaming Shard-by-Shard Safetensors Reader (Low Host RAM)
 # =============================================================================
 
+def _is_ming_vision_or_linear_proj_key(key: str) -> bool:
+    """True for Stage-1 Qwen2_5_VisionTransformer (`role=77`) or `linear_proj.*` (`role=76`) keys."""
+    return bool(
+        re.match(r"^(?:model\.)*(?:vision|visual|vision_model|vision_tower|vision_proj|linear_proj)\.", key)
+    )
+
+
 class StreamingSafetensorsSource:
     """Header-only indexed safetensors source supporting single files, multi-shard dirs,
     and Ming-Image multi-subdir TE roots (`mllm/` + `connector/` + `mlp/`)."""
 
-    def __init__(self, src_path: Path, *, allow_ming_te_subdirs: bool = True) -> None:
+    def __init__(
+        self,
+        src_path: Path,
+        *,
+        allow_ming_te_subdirs: bool = True,
+        shard_key_filter: Optional[Callable[[str], bool]] = None,
+    ) -> None:
         self.src_path = Path(src_path)
         if not self.src_path.exists():
             raise FileNotFoundError(f"Source path does not exist: {self.src_path}")
 
+        self._shard_key_filter = shard_key_filter
         self.shard_paths: List[Path] = []
         self.key_to_shard: Dict[str, Path] = {}
         self.key_to_raw_key: Dict[str, str] = {}
@@ -1532,7 +1707,7 @@ class StreamingSafetensorsSource:
 
         if self.src_path.is_file():
             if self.src_path.suffix == ".json" and self.src_path.name.endswith(".index.json"):
-                shards = self._shards_from_index(self.src_path)
+                shards = self._shards_from_index(self.src_path, key_filter=shard_key_filter)
                 self._ingest_shards(shards, key_prefix="")
             else:
                 self._ingest_shards([self.src_path], key_prefix="")
@@ -1552,13 +1727,14 @@ class StreamingSafetensorsSource:
                 self._ingest_shards(mllm_shards, key_prefix="")
                 self.ingested_subdirs.append("mllm")
 
-                for sub_name, key_pfx in (("connector", "connector."), ("mlp", "projector.")):
-                    sub_dir = self.src_path / sub_name
-                    if sub_dir.is_dir():
-                        sub_shards = self._discover_dir_shards(sub_dir)
-                        if sub_shards:
-                            self._ingest_shards(sub_shards, key_prefix=key_pfx)
-                            self.ingested_subdirs.append(sub_name)
+                if shard_key_filter is None:
+                    for sub_name, key_pfx in (("connector", "connector."), ("mlp", "projector.")):
+                        sub_dir = self.src_path / sub_name
+                        if sub_dir.is_dir():
+                            sub_shards = self._discover_dir_shards(sub_dir)
+                            if sub_shards:
+                                self._ingest_shards(sub_shards, key_prefix=key_pfx)
+                                self.ingested_subdirs.append(sub_name)
             else:
                 raise FileNotFoundError(f"No .safetensors files found in {self.src_path}")
 
@@ -1566,10 +1742,17 @@ class StreamingSafetensorsSource:
         self._cached_handle: Any = None
 
     @staticmethod
-    def _shards_from_index(idx_path: Path) -> List[Path]:
+    def _shards_from_index(
+        idx_path: Path,
+        *,
+        key_filter: Optional[Callable[[str], bool]] = None,
+    ) -> List[Path]:
         data = json.loads(idx_path.read_text(encoding="utf-8"))
         wmap = data.get("weight_map", {})
-        shard_names = sorted(set(wmap.values()))
+        if key_filter is not None:
+            shard_names = sorted({sn for k, sn in wmap.items() if key_filter(k)})
+        else:
+            shard_names = sorted(set(wmap.values()))
         shards = [idx_path.parent / sn for sn in shard_names]
         for sp in shards:
             if not sp.is_file():
@@ -1579,7 +1762,7 @@ class StreamingSafetensorsSource:
     def _discover_dir_shards(self, dir_path: Path) -> List[Path]:
         idx_files = sorted(dir_path.glob("*.safetensors.index.json"))
         if idx_files:
-            return self._shards_from_index(idx_files[0])
+            return self._shards_from_index(idx_files[0], key_filter=self._shard_key_filter)
         st_files = sorted(dir_path.glob("*.safetensors"))
         # Repos like black-forest-labs/FLUX.2-small-decoder ship Diffusers diffusion_pytorch_model.safetensors
         # alongside alternate non-shard single-file checkpoints (e.g. small_decoder.safetensors) in one dir.
@@ -1831,6 +2014,19 @@ _SENSITIVE_Q8_ROLES = frozenset({
     Q4_IMG_ROLE_TE_O_PROJ,
 })
 
+_ATTN_ROLES = frozenset({
+    Q4_IMG_ROLE_DBL_IMG_QKV,
+    Q4_IMG_ROLE_DBL_IMG_PROJ,
+    Q4_IMG_ROLE_DBL_TXT_QKV,
+    Q4_IMG_ROLE_DBL_TXT_PROJ,
+    Q4_IMG_ROLE_SGL_QKV,
+    Q4_IMG_ROLE_SGL_ATTN_OUT,
+    Q4_IMG_ROLE_TE_Q_PROJ,
+    Q4_IMG_ROLE_TE_K_PROJ,
+    Q4_IMG_ROLE_TE_V_PROJ,
+    Q4_IMG_ROLE_TE_O_PROJ,
+})
+
 
 def _strip_common_prefix(key: str) -> str:
     k = key
@@ -1919,6 +2115,128 @@ def _map_flux2_role(key: str) -> Tuple[int, int]:
     return Q4_IMG_ROLE_UNKNOWN, -1
 
 
+def _map_flux3_role(key: str) -> Tuple[int, int]:
+    """Dual-schema role mapper for FLUX 3 Image Klein 5.6B (Diffusers Flux3 + BFL/ComfyUI keys)."""
+    role_id, bid = _map_flux2_role(key)
+    if role_id != Q4_IMG_ROLE_UNKNOWN:
+        return role_id, bid
+
+    k = _strip_common_prefix(key)
+    # Flux3 Diffusers & BFL/ComfyUI additional global keys
+    if k.startswith(("x_embedders.", "emb_in.")) and k.endswith(".weight"):
+        return Q4_IMG_ROLE_IMG_IN, -1
+    if k.startswith(("context_embedder.", "txt_in.")) and k.endswith(".weight"):
+        return Q4_IMG_ROLE_TXT_IN, -1
+    if k in (
+        "timestep_embedder.linear_1.weight",
+        "target_timestep_embedder.linear_1.weight",
+        "ref_time_in.in_layer.weight",
+    ):
+        return Q4_IMG_ROLE_TIME_IN_0, -1
+    if k in (
+        "timestep_embedder.linear_2.weight",
+        "target_timestep_embedder.linear_2.weight",
+        "ref_time_in.out_layer.weight",
+    ):
+        return Q4_IMG_ROLE_TIME_IN_1, -1
+    if k.startswith(("early_stream_modulations.0.", "early_stream_modulations.img.")) and k.endswith(".weight"):
+        return Q4_IMG_ROLE_MOD_DOUBLE_IMG, -1
+    if k.startswith(("early_stream_modulations.1.", "early_stream_modulations.txt.")) and k.endswith(".weight"):
+        return Q4_IMG_ROLE_MOD_DOUBLE_TXT, -1
+    if k.startswith(("single_stream_modulations.", "single_stream_modulation.")) and k.endswith(".weight"):
+        return Q4_IMG_ROLE_MOD_SINGLE, -1
+
+    # Flux3 per-mode image blocks (`mode_blocks.{b}.*` / `content_mode_blocks.{b}.*`)
+    m = re.match(r"^(?:mode_blocks|content_mode_blocks)\.(\d+)\.(.+)$", k)
+    if m:
+        bid, sub = int(m.group(1)), m.group(2)
+        img_mode_map = {
+            "attn.qkv.weight": Q4_IMG_ROLE_DBL_IMG_QKV,
+            "img_attn.qkv.weight": Q4_IMG_ROLE_DBL_IMG_QKV,
+            "attn.to_out.0.weight": Q4_IMG_ROLE_DBL_IMG_PROJ,
+            "attn.proj.weight": Q4_IMG_ROLE_DBL_IMG_PROJ,
+            "img_attn.proj.weight": Q4_IMG_ROLE_DBL_IMG_PROJ,
+            "ff.linear_in.weight": Q4_IMG_ROLE_DBL_IMG_MLP_UP,
+            "mlp.linear_in.weight": Q4_IMG_ROLE_DBL_IMG_MLP_UP,
+            "mlp.0.weight": Q4_IMG_ROLE_DBL_IMG_MLP_UP,
+            "img_mlp.0.weight": Q4_IMG_ROLE_DBL_IMG_MLP_UP,
+            "ff.linear_out.weight": Q4_IMG_ROLE_DBL_IMG_MLP_DOWN,
+            "mlp.linear_out.weight": Q4_IMG_ROLE_DBL_IMG_MLP_DOWN,
+            "mlp.2.weight": Q4_IMG_ROLE_DBL_IMG_MLP_DOWN,
+            "img_mlp.2.weight": Q4_IMG_ROLE_DBL_IMG_MLP_DOWN,
+            "attn.norm_q.weight": Q4_IMG_ROLE_DBL_IMG_Q_NORM,
+            "norm.query_norm.scale": Q4_IMG_ROLE_DBL_IMG_Q_NORM,
+            "attn.norm_k.weight": Q4_IMG_ROLE_DBL_IMG_K_NORM,
+            "norm.key_norm.scale": Q4_IMG_ROLE_DBL_IMG_K_NORM,
+        }
+        return img_mode_map.get(sub, Q4_IMG_ROLE_UNKNOWN), bid
+
+    # Flux3 per-mode text blocks (`txt_mode_blocks.{b}.*` / `context_mode_blocks.{b}.*`)
+    m = re.match(r"^(?:txt_mode_blocks|context_mode_blocks)\.(\d+)\.(.+)$", k)
+    if m:
+        bid, sub = int(m.group(1)), m.group(2)
+        txt_mode_map = {
+            "attn.qkv.weight": Q4_IMG_ROLE_DBL_TXT_QKV,
+            "txt_attn.qkv.weight": Q4_IMG_ROLE_DBL_TXT_QKV,
+            "attn.to_out.0.weight": Q4_IMG_ROLE_DBL_TXT_PROJ,
+            "attn.to_add_out.weight": Q4_IMG_ROLE_DBL_TXT_PROJ,
+            "attn.proj.weight": Q4_IMG_ROLE_DBL_TXT_PROJ,
+            "txt_attn.proj.weight": Q4_IMG_ROLE_DBL_TXT_PROJ,
+            "ff.linear_in.weight": Q4_IMG_ROLE_DBL_TXT_MLP_UP,
+            "ff_context.linear_in.weight": Q4_IMG_ROLE_DBL_TXT_MLP_UP,
+            "mlp.linear_in.weight": Q4_IMG_ROLE_DBL_TXT_MLP_UP,
+            "mlp.0.weight": Q4_IMG_ROLE_DBL_TXT_MLP_UP,
+            "txt_mlp.0.weight": Q4_IMG_ROLE_DBL_TXT_MLP_UP,
+            "ff.linear_out.weight": Q4_IMG_ROLE_DBL_TXT_MLP_DOWN,
+            "ff_context.linear_out.weight": Q4_IMG_ROLE_DBL_TXT_MLP_DOWN,
+            "mlp.linear_out.weight": Q4_IMG_ROLE_DBL_TXT_MLP_DOWN,
+            "mlp.2.weight": Q4_IMG_ROLE_DBL_TXT_MLP_DOWN,
+            "txt_mlp.2.weight": Q4_IMG_ROLE_DBL_TXT_MLP_DOWN,
+            "attn.norm_q.weight": Q4_IMG_ROLE_DBL_TXT_Q_NORM,
+            "attn.norm_added_q.weight": Q4_IMG_ROLE_DBL_TXT_Q_NORM,
+            "norm.query_norm.scale": Q4_IMG_ROLE_DBL_TXT_Q_NORM,
+            "attn.norm_k.weight": Q4_IMG_ROLE_DBL_TXT_K_NORM,
+            "attn.norm_added_k.weight": Q4_IMG_ROLE_DBL_TXT_K_NORM,
+            "norm.key_norm.scale": Q4_IMG_ROLE_DBL_TXT_K_NORM,
+        }
+        return txt_mode_map.get(sub, Q4_IMG_ROLE_UNKNOWN), bid
+
+    # Flux3 split single-block fallback (`single_transformer_blocks.{b}.*` / `single_blocks.{b}.*`)
+    m = re.match(r"^(?:single_transformer_blocks|single_blocks)\.(\d+)\.(.+)$", k)
+    if m:
+        bid, sub = int(m.group(1)), m.group(2)
+        sgl_extra = {
+            "attn.qkv.weight": Q4_IMG_ROLE_SGL_QKV,
+            "attn.to_qkv.weight": Q4_IMG_ROLE_SGL_QKV,
+            "attn.proj.weight": Q4_IMG_ROLE_SGL_ATTN_OUT,
+            "ff.linear_in.weight": Q4_IMG_ROLE_SGL_MLP_UP,
+            "mlp.linear_in.weight": Q4_IMG_ROLE_SGL_MLP_UP,
+            "mlp.0.weight": Q4_IMG_ROLE_SGL_MLP_UP,
+            "mlp.gate_proj.weight": Q4_IMG_ROLE_SGL_MLP_GATE,
+            "mlp.up_proj.weight": Q4_IMG_ROLE_SGL_MLP_UP,
+            "ff.linear_out.weight": Q4_IMG_ROLE_SGL_MLP_DOWN,
+            "mlp.linear_out.weight": Q4_IMG_ROLE_SGL_MLP_DOWN,
+            "mlp.2.weight": Q4_IMG_ROLE_SGL_MLP_DOWN,
+            "mlp.down_proj.weight": Q4_IMG_ROLE_SGL_MLP_DOWN,
+        }
+        return sgl_extra.get(sub, Q4_IMG_ROLE_UNKNOWN), bid
+
+    return Q4_IMG_ROLE_UNKNOWN, -1
+
+
+def _map_qwen3_vl_4b_te_role(key: str) -> Tuple[int, int]:
+    """Dual-schema role mapper for Qwen3-VL-4B-Instruct TE (HF language_model.* & ComfyUI model.layers.*)."""
+    if re.match(r"^(?:model\.)*(?:visual|vision|vision_model|vision_tower|vision_proj)\.", key):
+        m = re.search(r"(?:blocks|layers)\.(\d+)\.", key)
+        return Q4_IMG_ROLE_TE_VISION, (int(m.group(1)) if m else -1)
+    k = _strip_common_prefix(key)
+    for pfx in ("language_model.model.", "language_model."):
+        if k.startswith(pfx):
+            k = k[len(pfx):]
+            break
+    return _map_qwen3_te_role(k)
+
+
 def _map_qwen3_te_role(key: str) -> Tuple[int, int]:
     k = _strip_common_prefix(key)
     if k == "embed_tokens.weight":
@@ -1990,6 +2308,8 @@ def _map_qwen_image_21_role(key: str) -> Tuple[int, int]:
         return Q4_IMG_ROLE_IMG_IN, -1
     if k in ("txt_in.weight", "context_embedder.weight") or k.startswith("txt_in."):
         return Q4_IMG_ROLE_TXT_IN, -1
+    if k.startswith("modulation.") and k.endswith(".weight"):
+        return Q4_IMG_ROLE_MOD_SINGLE, -1
     if "time_text_embed" in k and "linear_1" in k:
         return Q4_IMG_ROLE_TIME_IN_0, -1
     if "time_text_embed" in k and "linear_2" in k:
@@ -2012,7 +2332,9 @@ def _map_qwen_image_21_role(key: str) -> Tuple[int, int]:
             return Q4_IMG_ROLE_SGL_Q_NORM, bid
         if sub in ("attn.norm_k.weight", "attn.k_norm.weight"):
             return Q4_IMG_ROLE_SGL_K_NORM, bid
-        if "mlp" in sub and ("gate_up" in sub or "net.0" in sub or "w1" in sub or "up" in sub):
+        if "mlp" in sub and "gate_layer" in sub:
+            return Q4_IMG_ROLE_SGL_MLP_GATE, bid
+        if "mlp" in sub and ("gate_up" in sub or "net.0" in sub or "w1" in sub or "up" in sub or "proj" in sub):
             return Q4_IMG_ROLE_SGL_MLP_UP, bid
         if "mlp" in sub and ("out" in sub or "net.2" in sub or "w2" in sub or "down" in sub):
             return Q4_IMG_ROLE_SGL_MLP_DOWN, bid
@@ -2139,13 +2461,15 @@ def _select_quant_format(
     shape: Tuple[int, ...],
     fp8_scale_group: int = 0,
     fwht64: bool = False,
+    total_double_layers: int = 0,
+    total_single_layers: int = 0,
 ) -> Tuple[int, int, int, int, int, int, int, str, str, int, int]:
     """Choose `(qtype, layout, swizzle, exp_bias, tflags, fwht_bs, fwht_seed, fmt_label, reason, svd_rank, fp8_sg)`."""
     tflags = 0
     if role_id in _ADALN_FP32_ROLES:
         tflags |= Q4_IMG_TFLAG_FP32_ACCUM_REQ
-    # sd.cpp#2074: Z-Image & Ming-Image attention o_proj needs 1/16 pre-scale + 16x epilogue guard
-    if arch_name in ("ming_image_02", "z_image_turbo") and role_id == Q4_IMG_ROLE_SGL_ATTN_OUT:
+    # sd.cpp#2074: Z-Image (Base & Turbo) & Ming-Image attention o_proj needs 1/16 pre-scale + 16x epilogue guard
+    if arch_name in ("ming_image_02", "z_image_turbo", "z_image") and role_id == Q4_IMG_ROLE_SGL_ATTN_OUT:
         tflags |= Q4_IMG_TFLAG_OPROJ_PRESCALE_1_16
 
     # VAEs (`vae_flux2` & `vae_qwen_wan`): 100% lossless BF16 weights + FP32 GroupNorm/BN/residual flags
@@ -2172,11 +2496,14 @@ def _select_quant_format(
         tflags |= Q4_IMG_TFLAG_BF16_PINNED
         return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "global_boundary_bf16", 0, 0)
 
-    # Under ConvRot --fwht64 (W8A8 INT8 HMX), keep ALL per-block AdaLN modulation linears strictly BF16/FP32
-    # (unrotated; AdaLN consumes 256-dim sinusoidal t_emb rather than post-AdaLN token activations, <0.01% FLOPs!)
-    if fwht64 and role_id in _ADALN_FP32_ROLES:
-        tflags |= Q4_IMG_TFLAG_BF16_PINNED
-        return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "adaln_convrot_bf16", 0, 0)
+    prof = PROFILE_SPECS[profile_name]
+
+    # Peak-Photorealism profiles (#1449) & ConvRot --fwht64: keep ALL per-block AdaLN modulation linears
+    # strictly BF16 with FP32 accumulation required (zero AdaLN quantization drift!).
+    if (fwht64 or prof.get("adaln_bf16", False)) and role_id in _ADALN_FP32_ROLES:
+        tflags |= Q4_IMG_TFLAG_BF16_PINNED | Q4_IMG_TFLAG_FP32_ACCUM_REQ
+        reason_ad = "photo_adaln_bf16_fp32accum" if prof.get("adaln_bf16", False) else "adaln_convrot_bf16"
+        return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", reason_ad, 0, 0)
 
     # Non-2D tensors (norms, biases, convs) stay BF16
     if len(shape) != 2:
@@ -2190,7 +2517,7 @@ def _select_quant_format(
 
     # Asymmetric BailingMoeV2 TE rule (#1073, #1104, #1129):
     #   - Learned query token embeddings (e.g. projector.query_tokens_dict.16x16) -> BF16
-    #   - Sparse routed MoE experts -> W4_G64 (TILE32)
+    #   - Sparse routed MoE experts -> W4_G64 (TILE32) or W4_SVD_R32 under photo_mixed_svd
     #   - Shared experts / attn / Qwen2-1.5B connector / projectors -> Q8_G64 (or W4_FWHT under q_hadamard_w4_byom)
     if arch_name == "ming_bailing_te":
         if "query_tokens" in logical_name:
@@ -2200,6 +2527,10 @@ def _select_quant_format(
             tflags |= Q4_IMG_TFLAG_BF16_PINNED
             return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", "unaligned_bf16", 0, 0)
         if role_id == Q4_IMG_ROLE_TE_MOE_EXPERTS:
+            if profile_name == "photo_mixed_svd":
+                tflags |= Q4_IMG_TFLAG_HAS_SVD_LOWRANK
+                return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
+                        Q4_CANONICAL_EXP_BIAS, tflags, 0, 0, "W4_SVD_R32", "moe_routed_expert_w4_svd_r32", 32, 0)
             if profile_name == "q_hadamard_w4_byom" or fwht64:
                 tflags |= Q4_IMG_TFLAG_FWHT64
                 return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
@@ -2224,16 +2555,60 @@ def _select_quant_format(
         return (Q4_QT_HVX_Q8_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                 Q4_CANONICAL_EXP_BIAS, tflags, 0, 0, "Q8_G64", "moe_shared_or_connector_w8", 0, 0)
 
-    prof = PROFILE_SPECS[profile_name]
-    is_sensitive = (
-        role_id in _SENSITIVE_Q8_ROLES
-        or role_id in (Q4_IMG_ROLE_MOD_DOUBLE_IMG, Q4_IMG_ROLE_MOD_DOUBLE_TXT)
-        or block_id == 0
-        or block_id >= 1000  # Z-Image / Ming context_refiner / noise_refiner blocks
-        or (arch_name == "qwen3_4b_te" and block_id in (0, 26, 34, 35))
-    )
-    fmt = prof["sens_fmt"] if is_sensitive else prof["base_fmt"]
-    reason = "sensitive_block_proj" if is_sensitive else "bulk_block_linear"
+    if prof.get("is_photo_profile", False):
+        # Peak-Photorealism block sensitivity classification (#1449):
+        #   - First-2 & Last-2 transformer blocks (`is_edge_block`)
+        #   - Z-Image / Ming refiner blocks (`block_id >= 1000`)
+        #   - All Attention projections (`_ATTN_ROLES`)
+        is_refiner = block_id >= 1000
+        if total_double_layers > 0 and total_single_layers > 0:
+            is_first2 = (20 <= role_id <= 35) and (0 <= block_id < 2)
+            is_last2 = (40 <= role_id <= 49) and (0 <= block_id < 1000) and (block_id >= max(0, total_single_layers - 2))
+            is_edge_block = is_first2 or is_last2
+        elif total_double_layers > 0:
+            is_edge_block = (0 <= block_id < 2) or (
+                0 <= block_id < 1000 and block_id >= max(0, total_double_layers - 2)
+            )
+        elif total_single_layers > 0:
+            is_edge_block = (0 <= block_id < 2) or (
+                0 <= block_id < 1000 and block_id >= max(0, total_single_layers - 2)
+            )
+        else:
+            is_edge_block = (block_id == 0)
+
+        is_attn = role_id in _ATTN_ROLES
+        is_fused_sgl = role_id in (Q4_IMG_ROLE_SGL_LINEAR1, Q4_IMG_ROLE_SGL_LINEAR2)
+
+        if is_edge_block:
+            if is_attn or is_fused_sgl:
+                fmt = prof["edge_attn_fmt"]
+                reason = "photo_edge_block_bf16" if fmt == "BF16" else "photo_edge_block_q8"
+            else:
+                fmt = prof["edge_ffn_fmt"]
+                reason = "photo_edge_ffn_bf16" if fmt == "BF16" else "photo_edge_ffn_q8"
+        elif is_refiner:
+            fmt = prof["refiner_fmt"]
+            reason = "photo_refiner_q8"
+        elif is_attn:
+            fmt = prof["sens_fmt"]
+            reason = "photo_attn_q8" if fmt == "Q8_G64" else "photo_attn_fp8"
+        else:
+            fmt = prof["base_fmt"]
+            reason = "photo_bulk_linear"
+
+        if fmt == "BF16":
+            tflags |= Q4_IMG_TFLAG_BF16_PINNED
+            return (Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, Q4_SWZ_NONE, 0, tflags, 0, 0, "BF16", reason, 0, 0)
+    else:
+        is_sensitive = (
+            role_id in _SENSITIVE_Q8_ROLES
+            or role_id in (Q4_IMG_ROLE_MOD_DOUBLE_IMG, Q4_IMG_ROLE_MOD_DOUBLE_TXT)
+            or block_id == 0
+            or block_id >= 1000  # Z-Image / Ming context_refiner / noise_refiner blocks
+            or (arch_name in ("qwen3_4b_te", "qwen3_vl_4b_te") and block_id in (0, 26, 34, 35))
+        )
+        fmt = prof["sens_fmt"] if is_sensitive else prof["base_fmt"]
+        reason = "sensitive_block_proj" if is_sensitive else "bulk_block_linear"
 
     # FP8_E4M3 uses ROW_MAJOR (requires only K%64==0 when group=64, or any 2D when group=0)
     if fmt == "FP8_E4M3":
@@ -2290,8 +2665,8 @@ def _select_quant_format(
         tflags |= Q4_IMG_TFLAG_FWHT64
         return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                 Q4_CANONICAL_EXP_BIAS, tflags, 64, Q4_FWHT_SEED_CANONICAL, "W4_FWHT", reason, 0, 0)
-    if fmt in ("W4_SVD_R64", "W4_SVD_R128"):
-        rank = 128 if fmt == "W4_SVD_R128" else 64
+    if fmt in ("W4_SVD_R32", "W4_SVD_R64", "W4_SVD_R128"):
+        rank = 128 if fmt == "W4_SVD_R128" else (64 if fmt == "W4_SVD_R64" else 32)
         tflags |= Q4_IMG_TFLAG_HAS_SVD_LOWRANK
         return (Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32, Q4_SWZ_HVX_TILE32,
                 Q4_CANONICAL_EXP_BIAS, tflags, 0, 0, fmt, reason, rank, 0)
@@ -2306,14 +2681,19 @@ def build_pack_plan(
     tap_layers: Optional[Sequence[int]] = None,
     keep_all_te_layers: bool = False,
     keep_vision: bool = False,
+    vision_only: bool = False,
     fp8_scale_group: int = 0,
     fwht64: bool = False,
 ) -> Tuple[List[LogicalTensorPlan], Dict[str, Any]]:
     """Inspect header-only safetensors metadata and build an ordered streaming pack plan."""
+    if vision_only:
+        if arch_name != "ming_bailing_te":
+            raise ValueError(f"--vision-only is only supported for arch='ming_bailing_te', got {arch_name!r}")
+        keep_vision = True
     all_keys = sorted(src.keys())
     key_set = set(all_keys)
     consumed: set = set()
-    plans: List[LogicalTensorPlan] = []
+    raw_entries: List[Tuple[str, Tuple[str, ...], int, int, Tuple[int, ...], bool]] = []
     meta_notes: Dict[str, Any] = {
         "dropped_keys": [],
         "fused_qkv_count": 0,
@@ -2322,15 +2702,15 @@ def build_pack_plan(
         "detected_refiner_layers": 0,
     }
 
-    # Determine max layer cutoff for Qwen3-4B TE (--tap-layers 9,18,27 => 27L = layers 0..26)
+    # Determine max layer cutoff for Qwen3-4B / Qwen3-VL-4B TE (--tap-layers 9,18,27 => 27L = layers 0..26)
     te_max_layers: Optional[int] = None
-    if arch_name == "qwen3_4b_te" and not keep_all_te_layers:
+    if arch_name in ("qwen3_4b_te", "qwen3_vl_4b_te") and not keep_all_te_layers:
         if tap_layers:
             te_max_layers = max(int(x) for x in tap_layers if int(x) > 0)
         else:
-            te_max_layers = ARCH_SPECS["qwen3_4b_te"].n_single_layers  # 35 (layers 0..34)
+            te_max_layers = ARCH_SPECS[arch_name].n_single_layers  # 35 for qwen3_4b_te, 36 for qwen3_vl_4b_te
 
-    def _add_plan(
+    def _stage_entry(
         logical_name: str,
         source_keys: Tuple[str, ...],
         role_id: int,
@@ -2338,6 +2718,188 @@ def build_pack_plan(
         shape: Tuple[int, ...],
         fuse_dim0: bool = False,
     ) -> None:
+        raw_entries.append((logical_name, source_keys, role_id, block_id, shape, fuse_dim0))
+
+    # Pass 1: Detect & fuse split Diffusers Q/K/V triples into canonical fused QKV weights
+    if arch_name in ("flux2_klein_4b", "flux3_klein_5b", "qwen_image_2512", "firered_edit_11"):
+        for k in all_keys:
+            m = re.match(
+                r"^((?:model\.diffusion_model\.|transformer\.)?(?:transformer_blocks|mode_blocks|content_mode_blocks)\.(\d+)\.attn\.)to_q\.weight$",
+                k,
+            )
+            if m:
+                pfx, bid = m.group(1), int(m.group(2))
+                kq, kk, kv = f"{pfx}to_q.weight", f"{pfx}to_k.weight", f"{pfx}to_v.weight"
+                if kk in key_set and kv in key_set:
+                    sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
+                    if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
+                        fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
+                        _stage_entry(
+                            f"double_blocks.{bid}.img_attn.qkv.weight",
+                            (kq, kk, kv),
+                            Q4_IMG_ROLE_DBL_IMG_QKV,
+                            bid,
+                            fused_shape,
+                            fuse_dim0=True,
+                        )
+                        consumed.update((kq, kk, kv))
+                        meta_notes["fused_qkv_count"] += 1
+            m2 = re.match(r"^((?:model\.diffusion_model\.|transformer\.)?transformer_blocks\.(\d+)\.attn\.)add_q_proj\.weight$", k)
+            if m2:
+                pfx, bid = m2.group(1), int(m2.group(2))
+                kq, kk, kv = f"{pfx}add_q_proj.weight", f"{pfx}add_k_proj.weight", f"{pfx}add_v_proj.weight"
+                if kk in key_set and kv in key_set:
+                    sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
+                    if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
+                        fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
+                        _stage_entry(
+                            f"double_blocks.{bid}.txt_attn.qkv.weight",
+                            (kq, kk, kv),
+                            Q4_IMG_ROLE_DBL_TXT_QKV,
+                            bid,
+                            fused_shape,
+                            fuse_dim0=True,
+                        )
+                        consumed.update((kq, kk, kv))
+                        meta_notes["fused_qkv_count"] += 1
+            if arch_name == "flux3_klein_5b":
+                m3 = re.match(
+                    r"^((?:model\.diffusion_model\.|transformer\.)?(?:txt_mode_blocks|context_mode_blocks)\.(\d+)\.attn\.)to_q\.weight$",
+                    k,
+                )
+                if m3:
+                    pfx, bid = m3.group(1), int(m3.group(2))
+                    kq, kk, kv = f"{pfx}to_q.weight", f"{pfx}to_k.weight", f"{pfx}to_v.weight"
+                    if kk in key_set and kv in key_set:
+                        sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
+                        if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
+                            fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
+                            _stage_entry(
+                                f"double_blocks.{bid}.txt_attn.qkv.weight",
+                                (kq, kk, kv),
+                                Q4_IMG_ROLE_DBL_TXT_QKV,
+                                bid,
+                                fused_shape,
+                                fuse_dim0=True,
+                            )
+                            consumed.update((kq, kk, kv))
+                            meta_notes["fused_qkv_count"] += 1
+                m4 = re.match(
+                    r"^((?:model\.diffusion_model\.|transformer\.)?(?:single_transformer_blocks|single_blocks)\.(\d+)\.attn\.)to_q\.weight$",
+                    k,
+                )
+                if m4:
+                    pfx, bid = m4.group(1), int(m4.group(2))
+                    kq, kk, kv = f"{pfx}to_q.weight", f"{pfx}to_k.weight", f"{pfx}to_v.weight"
+                    if kk in key_set and kv in key_set:
+                        sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
+                        if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
+                            fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
+                            _stage_entry(
+                                f"single_blocks.{bid}.attn.qkv.weight",
+                                (kq, kk, kv),
+                                Q4_IMG_ROLE_SGL_QKV,
+                                bid,
+                                fused_shape,
+                                fuse_dim0=True,
+                            )
+                            consumed.update((kq, kk, kv))
+                            meta_notes["fused_qkv_count"] += 1
+
+    elif arch_name in ("z_image_turbo", "z_image", "ming_image_02", "qwen_image_21_byom", "qwen_image_21"):
+        for k in all_keys:
+            m = re.match(
+                r"^((?:model\.diffusion_model\.|transformer\.)?(layers|context_refiner|noise_refiner|transformer_blocks)\.(\d+)\.(?:attention|attn)\.)to_q\.weight$",
+                k,
+            )
+            if m:
+                pfx, kind, idx = m.group(1), m.group(2), int(m.group(3))
+                kq, kk, kv = f"{pfx}to_q.weight", f"{pfx}to_k.weight", f"{pfx}to_v.weight"
+                if kk in key_set and kv in key_set:
+                    sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
+                    if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
+                        bid = idx if kind in ("layers", "transformer_blocks") else (1000 + idx if kind == "context_refiner" else 2000 + idx)
+                        fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
+                        _stage_entry(
+                            f"{kind}.{idx}.attn.qkv.weight",
+                            (kq, kk, kv),
+                            Q4_IMG_ROLE_SGL_QKV,
+                            bid,
+                            fused_shape,
+                            fuse_dim0=True,
+                        )
+                        consumed.update((kq, kk, kv))
+                        meta_notes["fused_qkv_count"] += 1
+
+    # Pass 2: Map all remaining non-dropped tensors
+    role_mapper: Callable[[str], Tuple[int, int]] = {
+        "flux2_klein_4b": _map_flux2_role,
+        "flux3_klein_5b": _map_flux3_role,
+        "qwen3_4b_te": _map_qwen3_te_role,
+        "qwen3_vl_4b_te": _map_qwen3_vl_4b_te_role,
+        "vae_flux2": _map_vae_role,
+        "vae_qwen_wan": _map_vae_role,
+        "z_image_turbo": _map_zimage_role,
+        "z_image": _map_zimage_role,
+        "ming_image_02": _map_zimage_role,  # Identical 30L+2 refiner S3-DiT structure (#1071/#1081)
+        "ming_bailing_te": _map_ming_bailing_te_role,
+        "qwen_image_2512": _map_qwen_mmdit_role,
+        "firered_edit_11": _map_qwen_mmdit_role,
+        "qwen_image_21_byom": _map_qwen_image_21_role,
+        "qwen_image_21": _map_qwen_image_21_role,
+    }[arch_name]
+
+    for k in all_keys:
+        if k in consumed:
+            continue
+        # Drop lm_head for text encoders
+        if arch_name in ("qwen3_4b_te", "qwen3_vl_4b_te", "ming_bailing_te") and (
+            k == "lm_head.weight" or k.endswith(".lm_head.weight")
+        ):
+            meta_notes["dropped_keys"].append(k)
+            continue
+        # Drop integer batch-norm tracking counter for VAEs
+        if arch_name in ("vae_flux2", "vae_qwen_wan") and k.endswith("num_batches_tracked"):
+            meta_notes["dropped_keys"].append(k)
+            continue
+
+        role_id, block_id = role_mapper(k)
+        # Standalone Stage-1 ViT + linear_proj mode for Ming BailingMoeV2 TE (IMG-02b)
+        if vision_only:
+            is_lp = (
+                role_id == Q4_IMG_ROLE_TE_CONNECTOR
+                and block_id < 0
+                and bool(re.match(r"^(?:model\.)*linear_proj\.", k))
+            )
+            if role_id != Q4_IMG_ROLE_TE_VISION and not is_lp:
+                meta_notes["dropped_keys"].append(k)
+                continue
+        # Strip unused vision tower from multimodal TEs unless --keep-vision is explicitly set
+        if arch_name in ("ming_bailing_te", "qwen3_vl_4b_te") and role_id == Q4_IMG_ROLE_TE_VISION and not keep_vision:
+            meta_notes["dropped_keys"].append(k)
+            continue
+        # Drop pruned TE layers above tap cutoff
+        if arch_name in ("qwen3_4b_te", "qwen3_vl_4b_te") and te_max_layers is not None and block_id >= te_max_layers:
+            meta_notes["dropped_keys"].append(k)
+            continue
+
+        shape = src.key_shapes[k]
+        _stage_entry(k, (k,), role_id, block_id, shape, fuse_dim0=False)
+
+    # Track detected block counts BEFORE selecting quant formats (enables exact first-2 / last-2 edge detection!)
+    dbl_ids = {bid for _, _, rid, bid, _, _ in raw_entries if 20 <= rid <= 35 and bid >= 0}
+    sgl_ids = {bid for _, _, rid, bid, _, _ in raw_entries if (40 <= rid <= 49 or 61 <= rid <= 75) and 0 <= bid < 1000}
+    ref_ids = {bid - 1000 for _, _, _, bid, _, _ in raw_entries if 1000 <= bid < 2000}
+    n_dbl_det = (max(dbl_ids) + 1) if dbl_ids else 0
+    n_sgl_det = (max(sgl_ids) + 1) if sgl_ids else 0
+    n_ref_det = (max(ref_ids) + 1) if ref_ids else 0
+    meta_notes["detected_double_layers"] = n_dbl_det
+    meta_notes["detected_single_layers"] = n_sgl_det
+    meta_notes["detected_refiner_layers"] = n_ref_det
+
+    # Pass 3: Resolve per-tensor quantization format with exact full-depth awareness
+    plans: List[LogicalTensorPlan] = []
+    for logical_name, source_keys, role_id, block_id, shape, fuse_dim0 in raw_entries:
         qt, lay, swz, ebias, tflags, fbs, fseed, flbl, reason, svd_r, fp8_sg = _select_quant_format(
             arch_name=arch_name,
             profile_name=profile_name,
@@ -2347,6 +2909,8 @@ def build_pack_plan(
             shape=shape,
             fp8_scale_group=fp8_scale_group,
             fwht64=fwht64,
+            total_double_layers=n_dbl_det,
+            total_single_layers=n_sgl_det,
         )
         plans.append(LogicalTensorPlan(
             logical_name=logical_name,
@@ -2368,120 +2932,8 @@ def build_pack_plan(
             fp8_scale_group=fp8_sg,
         ))
 
-    # Pass 1: Detect & fuse split Diffusers Q/K/V triples into canonical fused QKV weights
-    if arch_name in ("flux2_klein_4b", "qwen_image_2512", "firered_edit_11"):
-        for k in all_keys:
-            m = re.match(r"^((?:model\.diffusion_model\.|transformer\.)?transformer_blocks\.(\d+)\.attn\.)to_q\.weight$", k)
-            if m:
-                pfx, bid = m.group(1), int(m.group(2))
-                kq, kk, kv = f"{pfx}to_q.weight", f"{pfx}to_k.weight", f"{pfx}to_v.weight"
-                if kk in key_set and kv in key_set:
-                    sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
-                    if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
-                        fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
-                        _add_plan(
-                            f"double_blocks.{bid}.img_attn.qkv.weight",
-                            (kq, kk, kv),
-                            Q4_IMG_ROLE_DBL_IMG_QKV,
-                            bid,
-                            fused_shape,
-                            fuse_dim0=True,
-                        )
-                        consumed.update((kq, kk, kv))
-                        meta_notes["fused_qkv_count"] += 1
-            m2 = re.match(r"^((?:model\.diffusion_model\.|transformer\.)?transformer_blocks\.(\d+)\.attn\.)add_q_proj\.weight$", k)
-            if m2:
-                pfx, bid = m2.group(1), int(m2.group(2))
-                kq, kk, kv = f"{pfx}add_q_proj.weight", f"{pfx}add_k_proj.weight", f"{pfx}add_v_proj.weight"
-                if kk in key_set and kv in key_set:
-                    sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
-                    if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
-                        fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
-                        _add_plan(
-                            f"double_blocks.{bid}.txt_attn.qkv.weight",
-                            (kq, kk, kv),
-                            Q4_IMG_ROLE_DBL_TXT_QKV,
-                            bid,
-                            fused_shape,
-                            fuse_dim0=True,
-                        )
-                        consumed.update((kq, kk, kv))
-                        meta_notes["fused_qkv_count"] += 1
-
-    elif arch_name in ("z_image_turbo", "ming_image_02", "qwen_image_21_byom"):
-        for k in all_keys:
-            m = re.match(
-                r"^((?:model\.diffusion_model\.|transformer\.)?(layers|context_refiner|noise_refiner|transformer_blocks)\.(\d+)\.(?:attention|attn)\.)to_q\.weight$",
-                k,
-            )
-            if m:
-                pfx, kind, idx = m.group(1), m.group(2), int(m.group(3))
-                kq, kk, kv = f"{pfx}to_q.weight", f"{pfx}to_k.weight", f"{pfx}to_v.weight"
-                if kk in key_set and kv in key_set:
-                    sq, sk, sv = src.key_shapes[kq], src.key_shapes[kk], src.key_shapes[kv]
-                    if len(sq) == 2 and sq[1] == sk[1] == sv[1]:
-                        bid = idx if kind in ("layers", "transformer_blocks") else (1000 + idx if kind == "context_refiner" else 2000 + idx)
-                        fused_shape = (sq[0] + sk[0] + sv[0], sq[1])
-                        _add_plan(
-                            f"{kind}.{idx}.attn.qkv.weight",
-                            (kq, kk, kv),
-                            Q4_IMG_ROLE_SGL_QKV,
-                            bid,
-                            fused_shape,
-                            fuse_dim0=True,
-                        )
-                        consumed.update((kq, kk, kv))
-                        meta_notes["fused_qkv_count"] += 1
-
-    # Pass 2: Map all remaining non-dropped tensors
-    role_mapper: Callable[[str], Tuple[int, int]] = {
-        "flux2_klein_4b": _map_flux2_role,
-        "qwen3_4b_te": _map_qwen3_te_role,
-        "vae_flux2": _map_vae_role,
-        "vae_qwen_wan": _map_vae_role,
-        "z_image_turbo": _map_zimage_role,
-        "ming_image_02": _map_zimage_role,  # Identical 30L+2 refiner S3-DiT structure (#1071/#1081)
-        "ming_bailing_te": _map_ming_bailing_te_role,
-        "qwen_image_2512": _map_qwen_mmdit_role,
-        "firered_edit_11": _map_qwen_mmdit_role,
-        "qwen_image_21_byom": _map_qwen_image_21_role,
-    }[arch_name]
-
-    for k in all_keys:
-        if k in consumed:
-            continue
-        # Drop lm_head for text encoders
-        if arch_name in ("qwen3_4b_te", "ming_bailing_te") and (k == "lm_head.weight" or k.endswith(".lm_head.weight")):
-            meta_notes["dropped_keys"].append(k)
-            continue
-        # Drop integer batch-norm tracking counter for VAEs
-        if arch_name in ("vae_flux2", "vae_qwen_wan") and k.endswith("num_batches_tracked"):
-            meta_notes["dropped_keys"].append(k)
-            continue
-
-        role_id, block_id = role_mapper(k)
-        # Strip unused vision tower from ming_bailing_te unless --keep-vision is explicitly set
-        if arch_name == "ming_bailing_te" and role_id == Q4_IMG_ROLE_TE_VISION and not keep_vision:
-            meta_notes["dropped_keys"].append(k)
-            continue
-        # Drop pruned TE layers above tap cutoff
-        if arch_name == "qwen3_4b_te" and te_max_layers is not None and block_id >= te_max_layers:
-            meta_notes["dropped_keys"].append(k)
-            continue
-
-        shape = src.key_shapes[k]
-        _add_plan(k, (k,), role_id, block_id, shape, fuse_dim0=False)
-
     # Sort deterministically: globals first (block_id == -1), then by (block_id, role_id, logical_name)
     plans.sort(key=lambda p: (0 if p.block_id < 0 else 1, p.block_id, p.role_id, p.logical_name))
-
-    # Track detected block counts for accurate header metadata
-    dbl_ids = {p.block_id for p in plans if 20 <= p.role_id <= 35 and p.block_id >= 0}
-    sgl_ids = {p.block_id for p in plans if (40 <= p.role_id <= 49 or 61 <= p.role_id <= 75) and 0 <= p.block_id < 1000}
-    ref_ids = {p.block_id - 1000 for p in plans if 1000 <= p.block_id < 2000}
-    meta_notes["detected_double_layers"] = (max(dbl_ids) + 1) if dbl_ids else 0
-    meta_notes["detected_single_layers"] = (max(sgl_ids) + 1) if sgl_ids else 0
-    meta_notes["detected_refiner_layers"] = (max(ref_ids) + 1) if ref_ids else 0
     return plans, meta_notes
 
 
@@ -2696,7 +3148,18 @@ def unpack_img_header(buf: bytes) -> Dict[str, Any]:
 
 
 def _check_license_guard_for_pack(arch: ArchSpec, allow_byom_noncommercial: bool) -> Tuple[str, bool]:
-    """Fail-closed Commercial License Guard during packing."""
+    """Fail-closed Commercial License Guard during packing (#1450 Commercial-First Future-Proofing).
+
+    Tiers:
+      - Unlimited commercial (`Apache-2.0` / `MIT`): `Q4_IMG_FLAG_COMMERCIAL_OK = 1`
+      - Capped commercial (`FLUX-Kommunity-v1.0 (<5M ARR)`): commercial-eligible under $5M ARR
+        without `--allow-byom-noncommercial`, `Q4_IMG_FLAG_COMMERCIAL_OK = 0` to keep cleanly
+        distinguished from unlimited Apache-2.0/MIT
+      - Non-commercial BYOM (`BYOM-RESEARCH-NC`): refused unless `--allow-byom-noncommercial`
+        is passed, ALWAYS tagged `Q4_IMG_FLAG_COMMERCIAL_OK = 0`
+    """
+    if arch.arch_id in COMMERCIAL_CAPPED_ARCH_IDS or arch.license_spdx in COMMERCIAL_CAPPED_SPDX:
+        return FLUX_KOMMUNITY_SPDX, False
     if not arch.commercial_ok or arch.arch_id in NONCOMMERCIAL_ARCH_IDS:
         if not allow_byom_noncommercial:
             raise LicenseGuardError(
@@ -2718,6 +3181,17 @@ def _check_license_guard_header(hdr: Dict[str, Any]) -> None:
     arch_id = int(hdr["arch_id"])
     lic = str(hdr["license_spdx"])
     comm_flag = bool(int(hdr["flags"]) & Q4_IMG_FLAG_COMMERCIAL_OK)
+    if arch_id in COMMERCIAL_CAPPED_ARCH_IDS:
+        if comm_flag:
+            raise VerifyError(
+                f"Commercial License Guard VIOLATION: capped-ARR arch_id={arch_id} "
+                f"has forged unlimited Q4_IMG_FLAG_COMMERCIAL_OK=1!"
+            )
+        if lic not in COMMERCIAL_CAPPED_SPDX:
+            raise VerifyError(
+                f"Commercial License Guard VIOLATION: capped-ARR arch_id={arch_id} "
+                f"must carry license_spdx='{FLUX_KOMMUNITY_SPDX}', got {lic!r}"
+            )
     if arch_id in NONCOMMERCIAL_ARCH_IDS:
         if comm_flag:
             raise VerifyError(
@@ -2795,6 +3269,7 @@ def pack_q4img(
     tap_layers: Optional[Sequence[int]] = None,
     keep_all_te_layers: bool = False,
     keep_vision: bool = False,
+    vision_only: bool = False,
     merge_lora_path: Optional[Path] = None,
     lora_scale: float = 1.0,
     fp8_scale_group: int = 0,
@@ -2815,6 +3290,10 @@ def pack_q4img(
         raise ValueError(f"--fp8-scale-group must be 0 or 64, got {fp8_scale_group}")
     if svd_dtype not in ("fp16", "bf16"):
         raise ValueError(f"--svd-dtype must be 'fp16' or 'bf16', got {svd_dtype!r}")
+    if vision_only and arch_name != "ming_bailing_te":
+        raise ValueError(f"--vision-only is only supported for arch='ming_bailing_te', got {arch_name!r}")
+    if vision_only:
+        keep_vision = True
     svd_qtype = Q4_QT_BF16 if svd_dtype == "bf16" else Q4_QT_F16
 
     arch = ARCH_SPECS[arch_name]
@@ -2826,7 +3305,11 @@ def pack_q4img(
         device = torch.device(device_str)
 
     t0 = time.perf_counter()
-    src = StreamingSafetensorsSource(src_path, allow_ming_te_subdirs=(arch_name == "ming_bailing_te"))
+    src = StreamingSafetensorsSource(
+        src_path,
+        allow_ming_te_subdirs=(arch_name == "ming_bailing_te"),
+        shard_key_filter=(_is_ming_vision_or_linear_proj_key if vision_only else None),
+    )
     lora_src: Optional[LoraAdapterSource] = (
         LoraAdapterSource(merge_lora_path, lora_scale=lora_scale) if merge_lora_path is not None else None
     )
@@ -2846,9 +3329,10 @@ def pack_q4img(
             src,
             arch_name=arch_name,
             profile_name=profile_name,
-            tap_layers=eff_taps4 if arch_name == "qwen3_4b_te" else None,
+            tap_layers=eff_taps4 if arch_name in ("qwen3_4b_te", "qwen3_vl_4b_te") else None,
             keep_all_te_layers=keep_all_te_layers,
             keep_vision=keep_vision,
+            vision_only=vision_only,
             fp8_scale_group=fp8_scale_group,
             fwht64=fwht64,
         )
@@ -3161,20 +3645,30 @@ def pack_q4img(
         if arch_name in ("vae_flux2", "vae_qwen_wan"):
             qprof_str = f"{arch.profile_prefix}-bf16-fp32-v1" if arch_name == "vae_qwen_wan" else f"{arch.profile_prefix}-bf16-fp32bn-v1"
         else:
-            qprof_str = f"{arch.profile_prefix}-{PROFILE_SPECS[profile_name]['tag_suffix']}"
+            prof_pfx = f"{arch.profile_prefix}-vit" if vision_only else arch.profile_prefix
+            qprof_str = f"{prof_pfx}-{PROFILE_SPECS[profile_name]['tag_suffix']}"
             if fwht64 and "fwht64" not in qprof_str:
                 qprof_str = f"{qprof_str}-fwht64"
 
-        eff_n_heads = _cfg_int(src.config, "num_attention_heads", arch.n_heads)
+        eff_n_heads = _cfg_int(
+            src.config, "num_attention_heads", _cfg_int(src.config, "n_heads", arch.n_heads)
+        )
+        eff_n_kv_heads = _cfg_int(
+            src.config, "num_key_value_heads", _cfg_int(src.config, "n_kv_heads", arch.n_kv_heads)
+        )
         eff_head_dim = _cfg_int(
             src.config, "head_dim", _cfg_int(src.config, "attention_head_dim", arch.head_dim)
         )
         eff_hidden = _cfg_int(
             src.config,
             "hidden_size",
-            (eff_n_heads * eff_head_dim)
-            if ("attention_head_dim" in src.config and "num_attention_heads" in src.config)
-            else arch.hidden_size,
+            _cfg_int(
+                src.config,
+                "dim",
+                (eff_n_heads * eff_head_dim)
+                if ("attention_head_dim" in src.config and "num_attention_heads" in src.config)
+                else arch.hidden_size,
+            ),
         )
         if arch_name == "ming_bailing_te":
             eff_mlp_dim = _cfg_int(
@@ -3189,6 +3683,9 @@ def pack_q4img(
 
         # For VAEs, Diffusers config.json sets "in_channels": 3 (RGB encoder input), whereas
         # q4_img_header_t.in_channels stores latent channel count (128 for patchified Flux2 VAE, 16 for WanVAE).
+        # For Ming-Image-0.2-Design & Design-Layer, src_img/q4_img_dit_ming.c strictly requires raw latent
+        # in_channels == 16 (matching shipped ming_image_02_dit_fp8.q4img).
+        # For Z-Image, config.json sets "in_channels": 16 + "all_patch_size": [2] => 64 patchified channels.
         if arch.component_kind == Q4_IMG_COMP_VAE:
             lat_ch = src.config.get("latent_channels")
             psize = src.config.get("patch_size")
@@ -3198,11 +3695,30 @@ def pack_q4img(
                 eff_in_channels = int(src.config["z_dim"])
             else:
                 eff_in_channels = arch.in_channels
+        elif arch_name == "ming_image_02":
+            eff_in_channels = _cfg_int(src.config, "in_channels", 16)
         else:
-            eff_in_channels = _cfg_int(src.config, "in_channels", arch.in_channels)
+            raw_in_ch = src.config.get("in_channels")
+            aps = src.config.get("all_patch_size")
+            if raw_in_ch is not None and isinstance(aps, (list, tuple)) and len(aps) >= 1 and int(aps[0]) > 1:
+                p0 = int(aps[0])
+                eff_in_channels = int(raw_in_ch) * p0 * p0
+            else:
+                eff_in_channels = _cfg_int(src.config, "in_channels", arch.in_channels)
 
+        eff_txt_dim = _cfg_int(
+            src.config,
+            "joint_attention_dim",
+            _cfg_int(
+                src.config,
+                "context_in_dim",
+                _cfg_int(src.config, "cap_feat_dim", arch.txt_dim),
+            ),
+        )
         eff_norm_eps = _cfg_float(
-            src.config, "rms_norm_eps", _cfg_float(src.config, "eps", arch.norm_eps)
+            src.config,
+            "rms_norm_eps",
+            _cfg_float(src.config, "norm_eps", _cfg_float(src.config, "eps", arch.norm_eps)),
         )
 
         hdr_bytes = pack_img_header(
@@ -3215,10 +3731,10 @@ def pack_q4img(
             n_single_layers=n_sgl,
             n_refiner_layers=n_ref,
             n_heads=eff_n_heads,
-            n_kv_heads=_cfg_int(src.config, "num_key_value_heads", arch.n_kv_heads),
+            n_kv_heads=eff_n_kv_heads,
             head_dim=eff_head_dim,
             in_channels=eff_in_channels,
-            txt_dim=_cfg_int(src.config, "joint_attention_dim", arch.txt_dim),
+            txt_dim=eff_txt_dim,
             n_rope_axes=arch.n_rope_axes,
             rope_axes_dims=arch.rope_axes_dims,
             rope_theta=_cfg_float(src.config, "rope_theta", arch.rope_theta),
@@ -3253,6 +3769,11 @@ def pack_q4img(
         file_sha256 = _stream_sha256_range(out_path, 0, total_file_bytes).hex()
         elapsed = round(time.perf_counter() - t0, 3)
 
+        commercial_tier = (
+            "unlimited"
+            if commercial_ok
+            else ("capped_5m_arr" if arch.arch_id in COMMERCIAL_CAPPED_ARCH_IDS else "byom_noncommercial")
+        )
         summary: Dict[str, Any] = {
             "schema": "harmony_q4img_manifest_v1",
             "format": "Q4IM_v1",
@@ -3261,8 +3782,10 @@ def pack_q4img(
             "component_kind": arch.component_kind,
             "profile": profile_name,
             "quant_profile": qprof_str,
+            "license": license_spdx,
             "license_spdx": license_spdx,
             "commercial_ok": commercial_ok,
+            "commercial_tier": commercial_tier,
             "flags": hdr_flags,
             "n_double_layers": n_dbl,
             "n_single_layers": n_sgl,
@@ -3291,6 +3814,15 @@ def pack_q4img(
             "quant_weight_cos_mean": round(float(np.mean(q_cos_list)), 6) if q_cos_list else 1.0,
             "quant_weight_sqnr_min_db": round(min(q_sqnr_list), 2) if q_sqnr_list else 100.0,
             "quant_weight_sqnr_mean_db": round(float(np.mean(q_sqnr_list)), 2) if q_sqnr_list else 100.0,
+            "has_cap_pad_token": any(
+                t["block_id"] == -1 and t["role_id"] == Q4_IMG_ROLE_UNKNOWN and t["name"].endswith("cap_pad_token")
+                for t in manifest_tensors
+            ),
+            "has_x_pad_token": any(
+                t["block_id"] == -1 and t["role_id"] == Q4_IMG_ROLE_UNKNOWN and t["name"].endswith("x_pad_token")
+                for t in manifest_tensors
+            ),
+            "vision_tensor_count": sum(1 for t in manifest_tensors if t["role_id"] == Q4_IMG_ROLE_TE_VISION),
             "elapsed_s": elapsed,
             "tensors": manifest_tensors,
         }
@@ -3315,6 +3847,211 @@ def pack_q4img(
             lora_src.close()
         src.close()
         gc.collect()
+
+
+def merge_vision_into_te_q4img(
+    *,
+    base_te_path: Path,
+    vision_path: Path,
+    out_path: Path,
+    write_manifest: bool = True,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Splice verified Stage-1 `Q4_IMG_ROLE_TE_VISION (77)` tensors into an existing
+    `Q4_IMG_ARCH_MING_BAILING_TE (12)` `.q4img` pack in canonical sorted descriptor order.
+
+    Preserves indices `[0..15]` and all O_DIRECT per-layer slabs untouched (`role=77` sorts
+    strictly after `role=76` within every block), recomputes TILE32 `scale_audit` & FIPS 180-4
+    `payload_sha256`, and produces a drop-in `--te` pack for `src_img/q4_img_runtime.c`.
+    """
+    t0 = time.perf_counter()
+    base_p = Path(base_te_path)
+    vis_p = Path(vision_path)
+    out_p = Path(out_path)
+    if not base_p.is_file():
+        raise FileNotFoundError(f"Base TE .q4img not found: {base_p}")
+    if not vis_p.is_file():
+        raise FileNotFoundError(f"Vision .q4img not found: {vis_p}")
+
+    with open(base_p, "rb") as fb:
+        hdr_b = unpack_img_header(fb.read(Q4_IMG_HEADER_BYTES))
+        _check_license_guard_header(hdr_b)
+        if int(hdr_b["arch_id"]) != Q4_IMG_ARCH_MING_BAILING_TE:
+            raise ValueError(f"Base TE must have arch_id={Q4_IMG_ARCH_MING_BAILING_TE}, got {hdr_b['arch_id']}")
+        fb.seek(int(hdr_b["tensor_table_off"]))
+        descs_b = [unpack_img_tensor_desc(fb.read(Q4_IMG_DESC_BYTES)) for _ in range(int(hdr_b["tensor_count"]))]
+
+    if any(int(d["role_id"]) == Q4_IMG_ROLE_TE_VISION for d in descs_b):
+        raise ValueError(f"Base TE {base_p} already contains Q4_IMG_ROLE_TE_VISION tensors")
+
+    with open(vis_p, "rb") as fv:
+        hdr_v = unpack_img_header(fv.read(Q4_IMG_HEADER_BYTES))
+        _check_license_guard_header(hdr_v)
+        if int(hdr_v["arch_id"]) != Q4_IMG_ARCH_MING_BAILING_TE:
+            raise ValueError(f"Vision pack must have arch_id={Q4_IMG_ARCH_MING_BAILING_TE}, got {hdr_v['arch_id']}")
+        fv.seek(int(hdr_v["tensor_table_off"]))
+        descs_v = [unpack_img_tensor_desc(fv.read(Q4_IMG_DESC_BYTES)) for _ in range(int(hdr_v["tensor_count"]))]
+
+    vis_only_descs = [(idx, d) for idx, d in enumerate(descs_v) if int(d["role_id"]) == Q4_IMG_ROLE_TE_VISION]
+    if not vis_only_descs:
+        raise ValueError(f"Vision pack {vis_p} contains 0 Q4_IMG_ROLE_TE_VISION (77) tensors")
+
+    # Build canonical merged descriptor list: globals (block_id < 0) first, then (block_id, role_id, src_ord)
+    merged_items: List[Tuple[int, int, int, int, int, Dict[str, Any]]] = []
+    for i, d in enumerate(descs_b):
+        bid = int(d["block_id"])
+        rid = int(d["role_id"])
+        merged_items.append((0 if bid < 0 else 1, bid, rid, 0, i, d))
+    for i, d in vis_only_descs:
+        bid = int(d["block_id"])
+        rid = int(d["role_id"])
+        merged_items.append((0 if bid < 0 else 1, bid, rid, 1, i, d))
+    merged_items.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+
+    tensor_table_off = Q4_IMG_HEADER_BYTES
+    tensor_count = len(merged_items)
+    data_off = align_up(tensor_table_off + tensor_count * Q4_IMG_DESC_BYTES, Q4_ALIGN_PAGE)
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_suffix(out_p.suffix + ".tmp")
+    audit_acc = ScaleAuditAccumulator()
+    desc_blobs: List[bytes] = []
+
+    with open(base_p, "rb") as fb, open(vis_p, "rb") as fv, open(tmp_p, "wb") as fout:
+        fout.write(b"\x00" * data_off)
+        for _, _, _, src_tag, _, d in merged_items:
+            src_f = fb if src_tag == 0 else fv
+            src_f.seek(int(d["file_offset"]))
+            bsz = int(d["byte_size"])
+            # Stream-copy in 4 MiB chunks for large O_DIRECT tables (e.g. 644 MB embed_tokens)
+            pos = fout.tell()
+            pad = (-pos) & (Q4_ALIGN_PAGE - 1)
+            if pad:
+                fout.write(b"\x00" * pad)
+            new_off = fout.tell()
+            if int(d["layout_mode"]) == Q4_LAYOUT_HVX_TILE32:
+                blob = src_f.read(bsz)
+                if len(blob) != bsz:
+                    raise VerifyError(f"Truncated read from source container ({len(blob)} != {bsz})")
+                fout.write(blob)
+                s_u16 = extract_tile32_scales_u16(int(d["qtype"]), blob, int(d["dims"][0]), int(d["dims"][1]))
+                sa = audit_fp16_scales(
+                    s_u16,
+                    label=f"merge_role{d['role_id']}_blk{d['block_id']}",
+                    fail_closed=True,
+                    exp_bias=int(d["scale_exp_bias"]),
+                )
+                audit_acc.update(sa)
+            else:
+                rem = bsz
+                while rem > 0:
+                    chunk = src_f.read(min(4 * 1024 * 1024, rem))
+                    if not chunk:
+                        raise VerifyError("Unexpected EOF during stream copy")
+                    fout.write(chunk)
+                    rem -= len(chunk)
+
+            desc_blobs.append(pack_img_tensor_desc(
+                role_id=int(d["role_id"]),
+                block_id=int(d["block_id"]),
+                qtype=int(d["qtype"]),
+                layout_mode=int(d["layout_mode"]),
+                swizzle_id=int(d["swizzle_id"]),
+                scale_exp_bias=int(d["scale_exp_bias"]),
+                flags=int(d["flags"]),
+                dims=d["dims"],
+                file_offset=new_off,
+                byte_size=bsz,
+                fwht_block_size=int(d["fwht_block_size"]),
+                fwht_seed=int(d["fwht_seed"]),
+                plane_off=d["plane_off"],
+            ))
+
+        end_pos = fout.tell()
+        end_pad = (-end_pos) & (Q4_ALIGN_PAGE - 1)
+        if end_pad:
+            fout.write(b"\x00" * end_pad)
+        total_file_bytes = fout.tell()
+
+        fout.seek(tensor_table_off)
+        for db in desc_blobs:
+            fout.write(db)
+        fout.flush()
+
+    payload_sha256 = _stream_sha256_range(tmp_p, tensor_table_off, total_file_bytes)
+    src_sha256 = hashlib.sha256(hdr_b["source_sha256"] + b"+vit:" + hdr_v["source_sha256"]).digest()
+    base_qprof = str(hdr_b["quant_profile"])
+    qprof_str = base_qprof if "-vit" in base_qprof else f"{base_qprof}-vit"
+
+    hdr_bytes = pack_img_header(
+        arch_id=int(hdr_b["arch_id"]),
+        component_kind=int(hdr_b["component_kind"]),
+        flags=int(hdr_b["flags"]),
+        hidden_size=int(hdr_b["hidden_size"]),
+        mlp_dim=int(hdr_b["mlp_dim"]),
+        n_double_layers=int(hdr_b["n_double_layers"]),
+        n_single_layers=int(hdr_b["n_single_layers"]),
+        n_refiner_layers=int(hdr_b["n_refiner_layers"]),
+        n_heads=int(hdr_b["n_heads"]),
+        n_kv_heads=int(hdr_b["n_kv_heads"]),
+        head_dim=int(hdr_b["head_dim"]),
+        in_channels=int(hdr_b["in_channels"]),
+        txt_dim=int(hdr_b["txt_dim"]),
+        n_rope_axes=int(hdr_b["n_rope_axes"]),
+        rope_axes_dims=hdr_b["rope_axes_dims"],
+        rope_theta=float(hdr_b["rope_theta"]),
+        norm_eps=float(hdr_b["norm_eps"]),
+        default_steps=int(hdr_b["default_steps"]),
+        default_cfg=float(hdr_b["default_cfg"]),
+        flow_base_shift=float(hdr_b["flow_base_shift"]),
+        te_tap_layers=hdr_b["te_tap_layers"],
+        tensor_table_off=tensor_table_off,
+        tensor_count=tensor_count,
+        data_off=data_off,
+        total_file_bytes=total_file_bytes,
+        preview_proj_off=0,
+        preview_proj_bytes=0,
+        vae_bn_channels=0,
+        vae_bn_off=0,
+        scale_audit_tuple=audit_acc.pack_tuple(),
+        license_spdx=str(hdr_b["license_spdx"]),
+        quant_profile=qprof_str,
+        source_sha256=src_sha256,
+        payload_sha256=payload_sha256,
+    )
+    with open(tmp_p, "r+b") as f:
+        f.seek(0)
+        f.write(hdr_bytes)
+        f.flush()
+    os.replace(tmp_p, out_p)
+
+    file_sha256 = _stream_sha256_range(out_p, 0, total_file_bytes).hex()
+    elapsed = round(time.perf_counter() - t0, 3)
+    summary: Dict[str, Any] = {
+        "schema_version": 1,
+        "arch": "ming_bailing_te",
+        "arch_id": int(hdr_b["arch_id"]),
+        "license": str(hdr_b["license_spdx"]),
+        "commercial_ok": bool(int(hdr_b["flags"]) & Q4_IMG_FLAG_COMMERCIAL_OK),
+        "quant_profile": qprof_str,
+        "base_tensor_count": len(descs_b),
+        "vision_tensor_count": len(vis_only_descs),
+        "tensor_count": tensor_count,
+        "total_file_bytes": total_file_bytes,
+        "payload_sha256": payload_sha256.hex(),
+        "file_sha256": file_sha256,
+        "scale_audit": audit_acc.to_dict(),
+        "elapsed_s": elapsed,
+    }
+    if write_manifest:
+        man_path = Path(str(out_p) + ".json")
+        man_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if verbose:
+        print(
+            f"[merge_vision_te] OK tensors={tensor_count} (base={len(descs_b)} + vit={len(vis_only_descs)}) "
+            f"bytes={total_file_bytes:,} payload_sha256={summary['payload_sha256'][:16]}... ({elapsed:.2f}s)"
+        )
+    return summary
 
 
 # =============================================================================
@@ -3399,9 +4136,14 @@ def verify_q4img(
     ref_lora: Optional[LoraAdapterSource] = None
     manifest_by_idx: Dict[int, Dict[str, Any]] = {}
     if ref_src_path is not None:
+        is_vit_only_hdr = (
+            int(hdr["arch_id"]) == Q4_IMG_ARCH_MING_BAILING_TE
+            and "-vit-" in str(hdr.get("quant_profile", ""))
+        )
         ref_src = StreamingSafetensorsSource(
             ref_src_path,
             allow_ming_te_subdirs=(int(hdr["arch_id"]) == Q4_IMG_ARCH_MING_BAILING_TE),
+            shard_key_filter=(_is_ming_vision_or_linear_proj_key if is_vit_only_hdr else None),
         )
         if ref_lora_path is not None:
             ref_lora = LoraAdapterSource(ref_lora_path, lora_scale=ref_lora_scale)
@@ -3683,6 +4425,223 @@ def verify_q4img(
 
 
 # =============================================================================
+# 9B. Exact Analytical Byte-Budget Estimator (Full-Scale Staged RAM Verification)
+# =============================================================================
+
+def _canonical_full_tensors(arch_name: str) -> Tuple[List[Tuple[str, int, int, Tuple[int, ...]]], int, int]:
+    """Return canonical full-model `(logical_name, role_id, block_id, shape)` list + `(n_dbl, n_sgl)`."""
+    if arch_name not in ARCH_SPECS:
+        raise ValueError(f"Unknown arch_name={arch_name!r}")
+    arch = ARCH_SPECS[arch_name]
+    h, mlp = arch.hidden_size, arch.mlp_dim
+    out: List[Tuple[str, int, int, Tuple[int, ...]]] = []
+
+    if arch_name in ("qwen_image_21", "qwen_image_21_byom"):
+        # Verified live against Qwen/Qwen-Image-2.1 (32L single blocks, h=4096, mlp=12288)
+        out.extend([
+            ("img_in.weight", Q4_IMG_ROLE_IMG_IN, -1, (h, arch.in_channels)),
+            ("txt_in.in_layer.weight", Q4_IMG_ROLE_TXT_IN, -1, (h, arch.txt_dim)),
+            ("txt_in.out_layer.weight", Q4_IMG_ROLE_TXT_IN, -1, (h, h)),
+            ("txt_in.text_norm.weight", Q4_IMG_ROLE_TXT_IN, -1, (h,)),
+            ("modulation.1.weight", Q4_IMG_ROLE_MOD_SINGLE, -1, (4 * h, h)),
+            ("time_text_embed.timestep_embedder.linear_1.weight", Q4_IMG_ROLE_TIME_IN_0, -1, (h, 256)),
+            ("time_text_embed.timestep_embedder.linear_2.weight", Q4_IMG_ROLE_TIME_IN_1, -1, (h, h)),
+            ("norm_out.linear.weight", Q4_IMG_ROLE_FINAL_ADALN, -1, (2 * h, h)),
+            ("proj_out.weight", Q4_IMG_ROLE_FINAL_LINEAR, -1, (arch.in_channels, h)),
+        ])
+        for b in range(arch.n_single_layers):
+            out.extend([
+                (f"transformer_blocks.{b}.attn.qkv.weight", Q4_IMG_ROLE_SGL_QKV, b, (3 * h, h)),
+                (f"transformer_blocks.{b}.attn.to_out.0.weight", Q4_IMG_ROLE_SGL_ATTN_OUT, b, (h, h)),
+                (f"transformer_blocks.{b}.attn.norm_q.weight", Q4_IMG_ROLE_SGL_Q_NORM, b, (arch.head_dim,)),
+                (f"transformer_blocks.{b}.attn.norm_k.weight", Q4_IMG_ROLE_SGL_K_NORM, b, (arch.head_dim,)),
+                (f"transformer_blocks.{b}.img_mlp.gate_layer.weight", Q4_IMG_ROLE_SGL_MLP_GATE, b, (mlp, h)),
+                (f"transformer_blocks.{b}.img_mlp.proj.weight", Q4_IMG_ROLE_SGL_MLP_UP, b, (mlp, h)),
+                (f"transformer_blocks.{b}.img_mlp.out.weight", Q4_IMG_ROLE_SGL_MLP_DOWN, b, (h, mlp)),
+            ])
+        return out, 0, arch.n_single_layers
+
+    if arch_name in ("flux3_klein_5b", "flux2_klein_4b"):
+        out.extend([
+            ("x_embedder.weight", Q4_IMG_ROLE_IMG_IN, -1, (h, arch.in_channels)),
+            ("context_embedder.weight", Q4_IMG_ROLE_TXT_IN, -1, (h, arch.txt_dim)),
+            ("time_guidance_embed.timestep_embedder.linear_1.weight", Q4_IMG_ROLE_TIME_IN_0, -1, (h, 256)),
+            ("time_guidance_embed.timestep_embedder.linear_2.weight", Q4_IMG_ROLE_TIME_IN_1, -1, (h, h)),
+            ("double_stream_modulation_img.linear.weight", Q4_IMG_ROLE_MOD_DOUBLE_IMG, -1, (6 * h, h)),
+            ("double_stream_modulation_txt.linear.weight", Q4_IMG_ROLE_MOD_DOUBLE_TXT, -1, (6 * h, h)),
+            ("single_stream_modulation.linear.weight", Q4_IMG_ROLE_MOD_SINGLE, -1, (3 * h, h)),
+            ("norm_out.linear.weight", Q4_IMG_ROLE_FINAL_ADALN, -1, (2 * h, h)),
+            ("proj_out.weight", Q4_IMG_ROLE_FINAL_LINEAR, -1, (arch.in_channels, h)),
+        ])
+        for b in range(arch.n_double_layers):
+            out.extend([
+                (f"double_blocks.{b}.img_attn.qkv.weight", Q4_IMG_ROLE_DBL_IMG_QKV, b, (3 * h, h)),
+                (f"double_blocks.{b}.img_attn.proj.weight", Q4_IMG_ROLE_DBL_IMG_PROJ, b, (h, h)),
+                (f"double_blocks.{b}.img_mlp.0.weight", Q4_IMG_ROLE_DBL_IMG_MLP_UP, b, (2 * mlp, h)),
+                (f"double_blocks.{b}.img_mlp.2.weight", Q4_IMG_ROLE_DBL_IMG_MLP_DOWN, b, (h, mlp)),
+                (f"double_blocks.{b}.txt_attn.qkv.weight", Q4_IMG_ROLE_DBL_TXT_QKV, b, (3 * h, h)),
+                (f"double_blocks.{b}.txt_attn.proj.weight", Q4_IMG_ROLE_DBL_TXT_PROJ, b, (h, h)),
+                (f"double_blocks.{b}.txt_mlp.0.weight", Q4_IMG_ROLE_DBL_TXT_MLP_UP, b, (2 * mlp, h)),
+                (f"double_blocks.{b}.txt_mlp.2.weight", Q4_IMG_ROLE_DBL_TXT_MLP_DOWN, b, (h, mlp)),
+            ])
+        for b in range(arch.n_single_layers):
+            out.extend([
+                (f"single_blocks.{b}.linear1.weight", Q4_IMG_ROLE_SGL_LINEAR1, b, (3 * h + 2 * mlp, h)),
+                (f"single_blocks.{b}.linear2.weight", Q4_IMG_ROLE_SGL_LINEAR2, b, (h, h + mlp)),
+            ])
+        return out, arch.n_double_layers, arch.n_single_layers
+
+    if arch_name in ("z_image", "z_image_turbo", "ming_image_02"):
+        out.extend([
+            ("all_x_embedder.2-1.weight", Q4_IMG_ROLE_IMG_IN, -1, (h, arch.in_channels)),
+            ("cap_embedder.1.weight", Q4_IMG_ROLE_TXT_IN, -1, (h, arch.txt_dim)),
+            ("t_embedder.mlp.0.weight", Q4_IMG_ROLE_TIME_IN_0, -1, (h, 256)),
+            ("t_embedder.mlp.2.weight", Q4_IMG_ROLE_TIME_IN_1, -1, (h, h)),
+            ("all_final_layer.2-1.adaLN_modulation.1.weight", Q4_IMG_ROLE_FINAL_ADALN, -1, (2 * h, h)),
+            ("all_final_layer.2-1.linear.weight", Q4_IMG_ROLE_FINAL_LINEAR, -1, (arch.in_channels, h)),
+        ])
+        for base_bid, pfx in ((1000, "context_refiner"), (2000, "noise_refiner")):
+            for r in range(arch.n_refiner_layers):
+                bid = base_bid + r
+                out.extend([
+                    (f"{pfx}.{r}.attn.qkv.weight", Q4_IMG_ROLE_SGL_QKV, bid, (3 * h, h)),
+                    (f"{pfx}.{r}.attention.to_out.0.weight", Q4_IMG_ROLE_SGL_ATTN_OUT, bid, (h, h)),
+                    (f"{pfx}.{r}.feed_forward.w1.weight", Q4_IMG_ROLE_SGL_MLP_GATE, bid, (mlp, h)),
+                    (f"{pfx}.{r}.feed_forward.w3.weight", Q4_IMG_ROLE_SGL_MLP_UP, bid, (mlp, h)),
+                    (f"{pfx}.{r}.feed_forward.w2.weight", Q4_IMG_ROLE_SGL_MLP_DOWN, bid, (h, mlp)),
+                ])
+        for b in range(arch.n_single_layers):
+            out.extend([
+                (f"layers.{b}.adaLN_modulation.0.weight", Q4_IMG_ROLE_SGL_ADALN, b, (4 * h, 256)),
+                (f"layers.{b}.attn.qkv.weight", Q4_IMG_ROLE_SGL_QKV, b, (3 * h, h)),
+                (f"layers.{b}.attention.to_out.0.weight", Q4_IMG_ROLE_SGL_ATTN_OUT, b, (h, h)),
+                (f"layers.{b}.feed_forward.w1.weight", Q4_IMG_ROLE_SGL_MLP_GATE, b, (mlp, h)),
+                (f"layers.{b}.feed_forward.w3.weight", Q4_IMG_ROLE_SGL_MLP_UP, b, (mlp, h)),
+                (f"layers.{b}.feed_forward.w2.weight", Q4_IMG_ROLE_SGL_MLP_DOWN, b, (h, mlp)),
+            ])
+        return out, 0, arch.n_single_layers
+
+    if arch_name in ("qwen3_vl_4b_te", "qwen3_4b_te"):
+        q_dim = arch.n_heads * arch.head_dim
+        kv_dim = arch.n_kv_heads * arch.head_dim
+        out.extend([
+            ("embed_tokens.weight", Q4_IMG_ROLE_TE_EMBED_TOKENS, -1, (151936, h)),
+            ("norm.weight", Q4_IMG_ROLE_TE_FINAL_NORM, -1, (h,)),
+        ])
+        for b in range(arch.n_single_layers):
+            out.extend([
+                (f"layers.{b}.self_attn.q_proj.weight", Q4_IMG_ROLE_TE_Q_PROJ, b, (q_dim, h)),
+                (f"layers.{b}.self_attn.k_proj.weight", Q4_IMG_ROLE_TE_K_PROJ, b, (kv_dim, h)),
+                (f"layers.{b}.self_attn.v_proj.weight", Q4_IMG_ROLE_TE_V_PROJ, b, (kv_dim, h)),
+                (f"layers.{b}.self_attn.o_proj.weight", Q4_IMG_ROLE_TE_O_PROJ, b, (h, q_dim)),
+                (f"layers.{b}.mlp.gate_proj.weight", Q4_IMG_ROLE_TE_GATE_PROJ, b, (mlp, h)),
+                (f"layers.{b}.mlp.up_proj.weight", Q4_IMG_ROLE_TE_UP_PROJ, b, (mlp, h)),
+                (f"layers.{b}.mlp.down_proj.weight", Q4_IMG_ROLE_TE_DOWN_PROJ, b, (h, mlp)),
+            ])
+        return out, 0, arch.n_single_layers
+
+    raise ValueError(f"Analytical byte estimator not configured for arch={arch_name!r}")
+
+
+def estimate_q4img_profile_bytes(
+    arch_name: str,
+    profile_name: str,
+    *,
+    fp8_scale_group: int = 0,
+    fwht64: bool = False,
+    activation_workspace_bytes: int = 350 * 1024 * 1024,
+) -> Dict[str, Any]:
+    """Compute exact full-scale `.q4img` file & staged RAM byte budget using live `_select_quant_format`."""
+    if profile_name not in PROFILE_SPECS:
+        raise ValueError(f"Unknown profile_name={profile_name!r}")
+    tensors, n_dbl, n_sgl = _canonical_full_tensors(arch_name)
+    arch = ARCH_SPECS[arch_name]
+    desc_count = 0
+    payload_bytes = 0
+    odirect_bytes = 0
+    counts_by_fmt: Dict[str, int] = {}
+    bytes_by_fmt: Dict[str, int] = {}
+    naive_w4_count = 0
+    svd_w4_count = 0
+
+    for name, rid, bid, shape in tensors:
+        qt, lay, _, _, tflags, _, _, flbl, _, svd_r, fp8_sg = _select_quant_format(
+            arch_name=arch_name,
+            profile_name=profile_name,
+            logical_name=name,
+            role_id=rid,
+            block_id=bid,
+            shape=shape,
+            fp8_scale_group=fp8_scale_group,
+            fwht64=fwht64,
+            total_double_layers=n_dbl,
+            total_single_layers=n_sgl,
+        )
+        if qt == Q4_QT_HVX_W4_G64:
+            if tflags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK:
+                svd_w4_count += 1
+            else:
+                naive_w4_count += 1
+
+        if lay == Q4_LAYOUT_HVX_TILE32:
+            n_rows, k_cols = int(shape[0]), int(shape[1])
+            bsz = align_up((n_rows // Q4_TILE_ROWS) * q4_tile32_bytes(qt, k_cols), Q4_ALIGN_PAGE)
+            if tflags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK:
+                eff_r = min(svd_r, n_rows, k_cols)
+                bsz += align_up(n_rows * eff_r * 2, Q4_ALIGN_PAGE) + align_up(eff_r * k_cols * 2, Q4_ALIGN_PAGE)
+                desc_count += 3
+            else:
+                desc_count += 1
+        elif qt == Q4_IMG_QT_FP8_E4M3:
+            n_rows, k_cols = int(shape[0]), int(shape[1])
+            sc_bytes = (n_rows * (k_cols // fp8_sg) * 4) if fp8_sg == 64 else (n_rows * 4)
+            bsz = align_up(align_up(n_rows * k_cols, Q4_ALIGN_HVX) + sc_bytes, Q4_ALIGN_PAGE)
+            desc_count += 1
+        elif qt == Q4_QT_HVX_Q8_G64 and lay == Q4_LAYOUT_ROW_MAJOR:
+            n_rows, k_cols = int(shape[0]), int(shape[1])
+            bsz = align_up(align_up(n_rows * k_cols, Q4_ALIGN_HVX) + n_rows * 4, Q4_ALIGN_PAGE)
+            desc_count += 1
+        elif qt == Q4_QT_F32:
+            bsz = align_up(math.prod(shape) * 4, Q4_ALIGN_PAGE)
+            desc_count += 1
+        else:
+            bsz = align_up(math.prod(shape) * 2, Q4_ALIGN_PAGE)
+            desc_count += 1
+
+        payload_bytes += bsz
+        if tflags & Q4_IMG_TFLAG_O_DIRECT_ROW:
+            odirect_bytes += bsz
+        counts_by_fmt[flbl] = counts_by_fmt.get(flbl, 0) + 1
+        bytes_by_fmt[flbl] = bytes_by_fmt.get(flbl, 0) + bsz
+
+    header_and_table = align_up(Q4_IMG_HEADER_BYTES + desc_count * Q4_IMG_DESC_BYTES, Q4_ALIGN_PAGE)
+    preview_pad = align_up(PREVIEW_PROJ_BYTES, Q4_ALIGN_PAGE) if arch.embed_preview_default else 0
+    total_file_bytes = header_and_table + preview_pad + payload_bytes
+    resident_ram_bytes = total_file_bytes - odirect_bytes
+    staged_ram_bytes = resident_ram_bytes + int(activation_workspace_bytes)
+    return {
+        "arch": arch_name,
+        "arch_id": arch.arch_id,
+        "profile": profile_name,
+        "license": arch.license_spdx,
+        "commercial_ok": arch.commercial_ok,
+        "tensor_descs": desc_count,
+        "total_file_bytes": total_file_bytes,
+        "total_file_gib": round(total_file_bytes / (1024 ** 3), 3),
+        "resident_ram_bytes": resident_ram_bytes,
+        "resident_ram_gib": round(resident_ram_bytes / (1024 ** 3), 3),
+        "odirect_bytes": odirect_bytes,
+        "activation_workspace_bytes": int(activation_workspace_bytes),
+        "staged_ram_bytes": staged_ram_bytes,
+        "staged_ram_gib": round(staged_ram_bytes / (1024 ** 3), 3),
+        "counts_by_fmt": dict(sorted(counts_by_fmt.items())),
+        "bytes_by_fmt": dict(sorted(bytes_by_fmt.items())),
+        "naive_w4_count": naive_w4_count,
+        "svd_w4_count": svd_w4_count,
+    }
+
+
+# =============================================================================
 # 10. CLI Entrypoint
 # =============================================================================
 
@@ -3726,6 +4685,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--keep-vision",
         action="store_true",
         help="Keep Ming-Image BailingMoeV2 vision tower (default strips unused vision tower)",
+    )
+    ap.add_argument(
+        "--vision-only",
+        action="store_true",
+        help="Pack ONLY Ming-Image Stage-1 Qwen2_5_VisionTransformer (role=77) + linear_proj (role=76)",
+    )
+    ap.add_argument(
+        "--merge-vision-into",
+        type=Path,
+        default=None,
+        help="Splice role=77 vision tensors from --src (.q4img) into existing base TE .q4img -> --out",
     )
     ap.add_argument(
         "--merge-lora",
@@ -3809,6 +4779,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Run built-in round-trip verifier immediately after packing",
     )
     ap.add_argument(
+        "--estimate-bytes",
+        action="store_true",
+        help="Print exact full-scale .q4img file & staged RAM byte budget JSON for --arch + --profile and exit",
+    )
+    ap.add_argument(
         "--quiet",
         action="store_true",
         help="Suppress progress prints",
@@ -3818,6 +4793,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if args.estimate_bytes:
+        if not args.arch:
+            print("Error: --arch is required with --estimate-bytes.", file=sys.stderr)
+            return 2
+        est = estimate_q4img_profile_bytes(
+            args.arch,
+            args.profile,
+            fp8_scale_group=args.fp8_scale_group,
+            fwht64=args.fwht64,
+        )
+        print(json.dumps(est, indent=2))
+        return 0
     if args.verify is not None:
         try:
             verify_q4img(
@@ -3832,6 +4819,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except VerifyError as exc:
             print(f"[verify_q4img] FAIL: {exc}", file=sys.stderr)
             return 2
+
+    if args.merge_vision_into is not None:
+        if not args.src or not args.out:
+            print("Error: --src <vision.q4img> and --out <merged.q4img> are required with --merge-vision-into.", file=sys.stderr)
+            return 2
+        try:
+            merge_vision_into_te_q4img(
+                base_te_path=args.merge_vision_into,
+                vision_path=args.src,
+                out_path=args.out,
+                write_manifest=not args.no_manifest,
+                verbose=not args.quiet,
+            )
+            if args.post_verify:
+                verify_q4img(args.out, check_dequant=True, verbose=not args.quiet)
+            return 0
+        except (ValueError, FileNotFoundError, VerifyError) as exc:
+            print(f"[merge_vision_te] ERROR: {exc}", file=sys.stderr)
+            return 1
 
     if not args.arch or not args.src or not args.out:
         print("Error: --arch, --src, and --out are required unless --verify is used.", file=sys.stderr)
@@ -3849,6 +4855,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tap_layers=taps,
             keep_all_te_layers=args.keep_all_te_layers,
             keep_vision=args.keep_vision,
+            vision_only=args.vision_only,
             merge_lora_path=args.merge_lora,
             lora_scale=args.lora_scale,
             fp8_scale_group=args.fp8_scale_group,

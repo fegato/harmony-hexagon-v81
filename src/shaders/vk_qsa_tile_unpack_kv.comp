@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// vk_qsa_tile_unpack_kv.comp - Stage 1 (Prefill): Dequantize raw KV chunk
+// (Q4_KV_FMT_K8V4_G64 or Q4_KV_FMT_FP16) ONCE from DDR into on-chip
+// VK_QCOM_tile_memory_heap GMEM SRAM in coalesced planar FP16 [kh, t, d/2] layout.
+//
+// Grid: (kv_cnt, 2, 1), local_size_x = 128 (2 Wave64 subgroups).
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "vk_qsa_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint t        = gl_WorkGroupID.x;
+    const uint kh       = gl_WorkGroupID.y;
+    const uint pair_idx = gl_LocalInvocationID.x; /* 0..127 -> dims [2*p, 2*p+1] */
+
+    if (t >= pc.kv_cnt || kh >= QSA_HEADS_KV) return;
+
+    const uint tok_idx = pc.kv_off + t;
+    vec2 k_pair, v_pair;
+    qsa_load_kv_pair(tok_idx, kh, pair_idx, k_pair, v_pair);
+
+    const uint stride = pc.tile_stride;
+    const uint k_off  = (kh * stride + t) * 128u + pair_idx;
+    const uint v_off  = (QSA_HEADS_KV * stride + kh * stride + t) * 128u + pair_idx;
+
+    QsaU32Wo tile_u32 = QsaU32Wo(pc.tile_bda);
+    tile_u32.v[k_off] = packHalf2x16(k_pair);
+    tile_u32.v[v_off] = packHalf2x16(v_pair);
+}

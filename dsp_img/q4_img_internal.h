@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include "q4_dsp_internal.h"
 #include "q4_img_format.h"
+#include "q4_img_ocr.h"
+#include "q4_img_video.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +26,30 @@ extern "C" {
 #define Q4_IMG_MAX_EXT_MAPS         32u
 #define Q4_IMG_VTCM_PAGE_BYTES      (4u * 1024u * 1024u)
 #define Q4_IMG_VTCM_HMX_GUARD_BYTES 8192u
+
+/* Dynamic runtime VTCM capacity tiers (Hexagon v85 12 MiB / v81 8 MiB / v79 4 MiB / 1 MiB) */
+#define Q4_IMG_VTCM_TIER_1M         0u
+#define Q4_IMG_VTCM_TIER_4M         1u
+#define Q4_IMG_VTCM_TIER_8M         2u
+#define Q4_IMG_VTCM_TIER_12M        3u
+
+static inline uint32_t q4_img_vtcm_tier(size_t overlay_bytes) {
+    if (overlay_bytes >= (size_t)11u * 1024u * 1024u) return Q4_IMG_VTCM_TIER_12M;
+    if (overlay_bytes >= (size_t) 7u * 1024u * 1024u) return Q4_IMG_VTCM_TIER_8M;
+    if (overlay_bytes >= (size_t) 3u * 1024u * 1024u) return Q4_IMG_VTCM_TIER_4M;
+    return Q4_IMG_VTCM_TIER_1M;
+}
+
+/* v2.1 Step-boundary preemption & VTCM yield contract (distinct from q4_ipc.h -1..-13). */
+#define Q4_IMG_ERR_PREEMPTED              (-14)
+#define Q4_IMG_PREEMPT_CANCEL             (1u << 0)  /* Abort at next outer sub-stage boundary */
+#define Q4_IMG_PREEMPT_AUTO_YIELD         (1u << 1)  /* Auto-call yield_vtcm on preemption exit */
+#define Q4_IMG_PREEMPT_KEEP_CTRL_VA       (1u << 31) /* set_preempt_ctrl: preserve existing ctrl_va */
+#define Q4_IMG_YIELD_FLAG_FORCE_CANCEL    (1u << 0)  /* Latch cancel if an RPC is currently in flight */
+#define Q4_IMG_YIELD_FLAG_POWER_DOWN_COPR (1u << 1)  /* Also vote HVX/HMX power_up=FALSE on yield */
+
+/* v2.1 Shared GEMM epilogue flag (uses free bit 5 in q4_img_gemm_params_t.flags). */
+#define Q4_IMG_OP_FLAG_GELU_APPROX        (1u << 5)  /* L1D-fused tanh-approx GELU epilogue */
 
 typedef struct q4_img_session_s q4_img_session_t;
 
@@ -37,6 +63,12 @@ int              q4_img_session_hmx_submit(q4_img_session_t *sess, q4_hmx_job_fn
 int              q4_img_session_hmx_wait(q4_img_session_t *sess);
 uint8_t         *q4_img_session_worker_scr(q4_img_session_t *sess, uint32_t wid);
 uint32_t         q4_img_session_worker_scr_bytes(const q4_img_session_t *sess);
+int              q4_img_session_should_yield(q4_img_session_t *sess);
+int              q4_img_session_is_yielded(const q4_img_session_t *sess);
+int              q4_img_session_yield_vtcm(q4_img_session_t *sess, uint32_t flags,
+                                           uint32_t *out_released_bytes);
+int              q4_img_session_resume_vtcm(q4_img_session_t *sess, uint32_t flags,
+                                            uint32_t *out_locked_bytes, int32_t *out_hmx_rc);
 
 /* =========================================================================
  * #894 4 MiB VTCM TLB Page-Safe Alignment Helpers
@@ -73,11 +105,11 @@ static inline size_t q4_img_vtcm_sec_off(size_t off, size_t sec_bytes,
  * 4 MiB TLB Page-Safe VTCM Layout Planners (Gate-2 Randomized Stress Tested)
  * ========================================================================= */
 
-#define Q4_IMG_GEMM_MAX_M_SLOTS    32u /* up to 1024 tokens/batch in 8 MiB VTCM (BF16/FP8) */
-#define Q4_IMG_GEMM_MAX_W8_M_SLOTS  8u /* up to  256 tokens/batch in 8 MiB VTCM (W8A16) */
+#define Q4_IMG_GEMM_MAX_M_SLOTS    48u /* up to 3072 W8A8 / 1536 BF16 tokens/batch in 12 MiB v85 VTCM */
+#define Q4_IMG_GEMM_MAX_W8_M_SLOTS  8u /* up to  256 tokens/batch in 8/12 MiB VTCM (W8A16) */
 #define Q4_IMG_GEMM_MAX_K_TILES    16u /* up to K=16,384 resident across full-K weight-stationary */
-#define Q4_IMG_GEMM_MAX_ACT_SLOTS 128u /* max (n_k_tiles * n_m_slots) resident act crotons */
-#define Q4_IMG_ATTN_MAX_RES_BLKS  128u /* up to 8,192 KV tokens pre-packed resident in 8 MiB VTCM */
+#define Q4_IMG_GEMM_MAX_ACT_SLOTS 192u /* max (n_k_tiles * n_m_slots) resident act crotons (v85 12 MiB) */
+#define Q4_IMG_ATTN_MAX_RES_BLKS  192u /* up to 12,288 KV tokens pre-packed resident in 12 MiB v85 VTCM */
 
 typedef struct q4_img_gemm_vtcm_layout_s {
     size_t   off_act[Q4_IMG_GEMM_MAX_ACT_SLOTS]; /* [ki * n_m_slots + mi] (4 KiB align, 8 KiB guard) */
@@ -169,6 +201,9 @@ int q4_img_attn_plan_vtcm_resident(q4_img_attn_res_vtcm_t *L,
 int q4_img_attn_plan_vtcm_resident_g(q4_img_attn_res_vtcm_t *L,
                                      uintptr_t base_va, size_t budget_bytes,
                                      uint32_t n_kblk, uint32_t batch_g, int use_sage);
+int q4_img_attn_plan_vtcm_resident_hd64_g(q4_img_attn_res_vtcm_t *L,
+                                          uintptr_t base_va, size_t budget_bytes,
+                                          uint32_t n_kblk, uint32_t batch_g, int use_sage);
 
 /* =========================================================================
  * Core Image Engine Operations (img_gemm.c & img_attn.c)
@@ -182,6 +217,7 @@ typedef struct q4_img_gemm_multi_out_s {
     float              *y_split[3];
     uint32_t            y_split_stride;
     int                 swiglu_inplace;
+    int                 gelu_approx;
     int                 accum;
     float               epilogue_mul;
 } q4_img_gemm_multi_out_t;
@@ -190,6 +226,10 @@ int q4_img_gemm_run(q4_img_session_t *sess, const q4_img_gemm_params_t *p);
 int q4_img_gemm_run_ex(q4_img_session_t *sess, const q4_img_gemm_params_t *p,
                        float extra_epilogue_mul);
 int q4_img_gemm_run_swiglu_inplace(q4_img_session_t *sess, const q4_img_gemm_params_t *p);
+int q4_img_gemm_run_gelu(q4_img_session_t *sess, const q4_img_gemm_params_t *p);
+int q4_img_gemm_run_ovsc(q4_img_session_t *sess, const q4_img_gemm_params_t *p,
+                         float *const y_split[3], uint32_t y_split_stride,
+                         uint64_t override_scales_va64);
 int q4_img_gemm_run_split3(q4_img_session_t *sess, const q4_img_gemm_params_t *p,
                            float *y0, float *y1, float *y2, uint32_t seg_n);
 int q4_img_gemm_run_rowslice(q4_img_session_t *sess, const q4_img_gemm_params_t *p,
@@ -206,15 +246,37 @@ int q4_img_gemm_plan_vtcm_w8a8(q4_img_gemm_vtcm_layout_t *L,
                                uintptr_t base_va, size_t budget_bytes,
                                uint32_t k_tile, uint32_t n_m64_slots, uint32_t n_k_tiles,
                                int is_g64_q8, size_t raw_slot_bytes, int want_udma);
+int q4_img_gemm_select_fp8_w8a8_plan(q4_img_gemm_vtcm_layout_t *vlay,
+                                     uintptr_t base_va, size_t budget_bytes,
+                                     uint32_t M, uint32_t max_n_blk64, uint32_t K,
+                                     int want_udma, int any_va40, int any_unaligned128,
+                                     int any_swiglu, uint32_t *out_chkb,
+                                     size_t *out_vbuf_blk64_bytes);
+uint32_t q4_img_ocr_select_conv_m64(uintptr_t base_va, size_t budget_bytes,
+                                    uint32_t k_pad128, uint32_t n_pairs, uint32_t sp_out,
+                                    size_t *out_total_bytes);
 int q4_img_attn_run(q4_img_session_t *sess, const q4_img_attn_params_t *p);
 int q4_img_attn_run_masked(q4_img_session_t *sess, const q4_img_attn_params_t *p,
                            const uint8_t *kv_mask);
 int q4_img_attn_run_ex(q4_img_session_t *sess, const q4_img_attn_params_t *p,
                        const uint8_t *kv_mask, uint32_t o_tok_stride);
+int q4_img_attn_run_xattn(q4_img_session_t *sess, const q4_img_attn_params_t *p,
+                          const uint8_t *kv_mask, uint32_t o_tok_stride,
+                          const q4_img_xattn_cfg_t *xattn,
+                          uint32_t *out_blocks_kept, uint32_t *out_blocks_total);
 int q4_img_mrope_run(q4_img_session_t *sess, const q4_img_mrope_params_t *p);
 int q4_img_adaln_run(q4_img_session_t *sess, const q4_img_adaln_params_t *p);
 int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *p);
 int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t *p);
+int q4_img_ocr_reader_run(q4_img_session_t *sess, const q4_img_ocr_reader_params_t *p);
+int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_params_t *p);
+void q4_img_rope3d_build_grid_tables(float *cos_out, float *sin_out,
+                                     uint32_t grid_t, uint32_t grid_h, uint32_t grid_w,
+                                     uint32_t head_dim, const uint32_t axis_pairs_opt[3],
+                                     float theta);
+int q4_img_rope3d_hd64_apply(q4_img_session_t *sess, float *x, const float *cos_tab,
+                             const float *sin_tab, uint32_t n_tok, uint32_t n_heads,
+                             int is_splithalf, int use_ref);
 
 /* =========================================================================
  * Hand-Scheduled Hexagon v81/v79 VLIW Assembly Prototypes (hvx_img_ops_v81.S)
@@ -308,6 +370,25 @@ void q4_img_hmx_pack_wgt_32x128_s8_strided_v81(const int8_t *src_128b,
                                                uint32_t *l1_32_inout,
                                                void *l1_stage_2k_128b);
 void q4_img_hvx_copy_row64_nt_v81(float *dst_128b, const float *src_128b);
+void q4_hvx_rope3d_interleaved_hd64_f32_v81(float *x_f32, const float *cos_32,
+                                            const float *sin_32, uint32_t n_tok,
+                                            uint32_t n_heads);
+void q4_hvx_rope3d_splithalf_hd64_f32_v81(float *x_f32, const float *cos_32,
+                                          const float *sin_32, uint32_t n_tok,
+                                          uint32_t n_heads);
+void q4_img_hvx_qk_rmsnorm_hd64_f32_v81(float *x_inout, const float *w_64,
+                                        uint32_t n_heads, float eps, uint32_t plus_one);
+void q4_img_hvx_xattn_antidiag15_v81(const float *q_pool_8xhd, const float *k_pool_8xhd,
+                                     float *out_15_f32, uint32_t hd_64_or_128, float scale);
+void q4_img_hvx_gelu_approx_f32_v81(float *dst, const float *src, uint32_t n_mult32);
+void q4_img_hvx_ocr_stem0_pix32_v81(float *dst32, const uint32_t *x9_bits,
+                                    const float *w9x32, const float *b32);
+void q4_img_hvx_ocr_dw1d_tap9_vec32_v81(float *dst32, const float *x_cur32, const float *b32,
+                                        const float *const *xp9, const float *w_9c_c,
+                                        uint32_t D_bytes);
+void q4_img_hvx_add_i32x32_v81(void *dst_inout_128b, const void *src_128b);
+void q4_img_hvx_xor80_copy64_v81(int8_t *dst64, uint8_t *src128_inout);
+void q4_img_hvx_pack_hd64_q_quad_u8_v81(const uint8_t *quad_u8, uint8_t *q_crot_q);
 void q4_img_fp8_s8_lut_ptr(const uint8_t **out_lut_256b);
 #ifdef Q4_IMG_SIM_BUILD
 void q4_img_sim_hmx_hf_32xK(const void *act_vtcm, const void *wgt_vtcm,

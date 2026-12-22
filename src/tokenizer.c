@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * tokenizer.c - Zero-dependency fast BPE tokenizer & exact Qwen4 chat template
  *
  * Implements:
@@ -563,6 +565,7 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
         free(mbuf);
     }
 
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
     return tok;
 }

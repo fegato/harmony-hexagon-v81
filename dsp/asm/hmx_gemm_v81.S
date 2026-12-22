@@ -7367,3 +7367,104 @@ q4_hmx_epi_u8s8_quad_half_ng1_f32_v81:
     jumpr r31
 }
     .size q4_hmx_epi_u8s8_quad_half_ng1_f32_v81, .-q4_hmx_epi_u8s8_quad_half_ng1_f32_v81
+
+
+/* ============================================================================
+ * Wave 4A (W4A-1): Single-pass U8 activation quantizer given precomputed amax!
+ *   void q4_hmx_quant_act_u8_given_amax_v81(const float *src_f32 [r0],
+ *                                           uint32_t k_mult128   [r1],
+ *                                           uint8_t *dst_u8      [r2],
+ *                                           float *sx_out        [r3],
+ *                                           float amax           [r4]);
+ *   Skips Pass-1 maxabs scan completely! u8 in [1..255] (NG-ISA-12 safe).
+ *   0 B frame, 0 spills, 0 calls, --strict-qf32-phi clean!
+ * ============================================================================ */
+    .p2align 5
+    .globl q4_hmx_quant_act_u8_given_amax_v81
+    .type  q4_hmx_quant_act_u8_given_amax_v81, @function
+q4_hmx_quant_act_u8_given_amax_v81:
+{
+    p0 = cmp.gtu(r1, #127)
+    if (!p0.new) jumpr:nt r31
+    r4 = clrbit(r4, #31)                /* ensure non-negative |amax| */
+}
+{
+    r1  = lsr(r1, #7)                   /* n_128 = k_mult128 / 128 */
+    r15 = ##0x3C010204                  /* 1.0f / 127.0f */
+}
+{
+    r14 = ##0x42FE0000                  /* 127.0f */
+    p1  = cmp.eq(r4, #0)
+    r12 = sfmpy(r4, r15)                /* sx = amax / 127.0f */
+}
+{
+    r5  = ##0x3F800000
+    r13 = #0
+}
+{
+    r6 = mux(p1, r5, r4)
+    r7 = r5
+    r8 = r5
+}
+{
+    r9 = sffixupn(r14, r6)
+    r10, p0 = sfrecipa(r14, r6)
+}
+{
+    r11 = sffixupd(r14, r6)
+    r6  = and(r9, ##0x80000000)
+    r4  = r9
+}
+{ r7  -= sfmpy(r11, r10):lib }
+{ r10 += sfmpy(r7,  r10):lib }
+{ r6  += sfmpy(r9,  r10):lib; r8  -= sfmpy(r11, r10):lib }
+{ r4  -= sfmpy(r11, r6):lib;  r10 += sfmpy(r8,  r10):lib }
+{ r6  += sfmpy(r4,  r10):lib }
+{ r9  -= sfmpy(r6,  r11):lib }
+{ r6  += sfmpy(r9,  r10, p0):scale }
+{
+    r6 = mux(p1, r13, r6)
+    memw(r3+#0) = r12
+}
+{
+    v4 = vsplat(r6)
+    r5 = #127
+    r6 = #-127
+}
+{
+    r7 = ##0x4B400000                   /* RNE magic */
+    r8 = ##0x80808080                   /* +128 byte XOR */
+}
+{
+    v25 = vsplat(r5)
+    v26 = vsplat(r6)
+}
+{
+    v27 = vsplat(r7)
+    v28 = vsplat(r8)
+}
+{
+    loop0(.Lw4a_qu8_ga_loop, r1)
+}
+    .falign
+.Lw4a_qu8_ga_loop:
+{ v0 = vmemu(r0++#1) }
+{ v1 = vmemu(r0++#1); v5.qf32 = vmpy(v0.sf, v4.sf) }
+{ v2 = vmemu(r0++#1); v6.qf32 = vmpy(v1.sf, v4.sf) }
+{ v3 = vmemu(r0++#1); v5.qf32 = vadd(v5.qf32, v27.sf) }
+{ v7.qf32 = vmpy(v2.sf, v4.sf); v6.qf32 = vadd(v6.qf32, v27.sf); v5.sf = v5.qf32 }
+{ v8.qf32 = vmpy(v3.sf, v4.sf); v6.sf = v6.qf32; v5.w = vsub(v5.w, v27.w) }
+{ v7.qf32 = vadd(v7.qf32, v27.sf); v6.w = vsub(v6.w, v27.w); v5.w = vmax(v5.w, v26.w) }
+{ v8.qf32 = vadd(v8.qf32, v27.sf); v7.sf = v7.qf32; v6.w = vmax(v6.w, v26.w); v5.w = vmin(v5.w, v25.w) }
+{ v8.sf = v8.qf32; v7.w = vsub(v7.w, v27.w); v6.w = vmin(v6.w, v25.w) }
+{ v8.w = vsub(v8.w, v27.w); v16.h = vpack(v6.w, v5.w):sat }
+{ v7.w = vmax(v7.w, v26.w); v8.w = vmax(v8.w, v26.w) }
+{ v7.w = vmin(v7.w, v25.w); v8.w = vmin(v8.w, v25.w) }
+{ v17.h = vpack(v8.w, v7.w):sat }
+{ v18.b = vpack(v17.h, v16.h):sat }
+{ v19 = vxor(v18, v28) }
+{ vmemu(r2++#1) = v19 }:endloop0
+{
+    jumpr r31
+}
+    .size q4_hmx_quant_act_u8_given_amax_v81, .-q4_hmx_quant_act_u8_given_amax_v81
