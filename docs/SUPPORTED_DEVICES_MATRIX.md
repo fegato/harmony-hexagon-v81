@@ -4,8 +4,8 @@
 -->
 # Harmony Hardware & Supported Devices Matrix (`Qwen4-35B-A3B` on Snapdragon Hexagon NPU)
 
-**Last Verified:** December 14, 2026  
-**Engine Baseline:** Harmony (`arm30a_v5a_v81.so` + `arm30a_v5a_v79.so`, `q4-npu` / `libharmony_engine.so`, Wave-12 `V5-A` native `FTQ1-t4` + `V4` backward-compatible, optional Vulkan 1.4 Adreno co-execution, `O_DIRECT` 20B Engram).  
+**Last Verified:** December 22, 2026  
+**Engine Baseline:** Harmony **`v3.0.0`** (`libq4_dsp_skel.so` [`v81`] + `libq4_dsp_skel_v79.so` [`v79`] + `libq4_dsp_skel_v85.so` [`v85`, `12 MiB` VTCM], `libq4_img_skel.so` [`v81`] + `libq4_img_skel_v79.so` [`v79`], `q4-npu` / `libharmony_engine.so`, `Harmony V6-B AC` + `V5-A` + `V4` backward-compatible, optional Vulkan 1.4 INT8 CoopMat Adreno co-execution, `O_DIRECT` 20B Engram).  
 **Hard Memory Policy:** **STRICTLY `>= 12 GB` RAM ONLY.** Devices with `8 GB` RAM or less are **permanently excluded** even when equipped with a Tier 1/Tier 2 Snapdragon SoC.
 
 ---
@@ -16,7 +16,7 @@ Verified directly from `dsp/build_dsp.sh`, `dsp/vtcm_mgr.c`, `src/fastrpc_bridge
 
 | Subsystem | Hard Minimum (`12 GB` Tier) | Recommended Flagship (`16 GB / 24 GB` Tier) | Code Anchor / Graceful Fallback |
 |---|---|---|---|
-| **Hexagon NPU ISA** | `v79` (`SM8750`) or `v81` (`SM8850`/`SM8845`) zero-day; `v75`/`v73` via Tier 2 port | **`v81`** (`8×128B` HVX, `12` HW threads, `1` HMX `:deep`, `40-bit` Extended VA) | `src/fastrpc_bridge.c:1009, 2442, 3843` probes `ARCH_VER` & auto-loads `libq4_dsp_skel[_v79].so` |
+| **Hexagon NPU ISA** | `v79` (`SM8750`) or `v81` (`SM8850`/`SM8845`) zero-day; `v85` (`SM8950`/`SM8975`) forward-compatible Beta; `v75`/`v73` via Tier 2 port | **`v81`** (`8×128B` HVX, `12` HW threads, `1` HMX `:deep`, `40-bit` Extended VA) — live-silicon verified on `SM8850` | `src/fastrpc_bridge.c` probes `ARCH_VER` & auto-loads `libq4_dsp_skel[_v79|_v85].so` |
 | **VTCM Scratchpad** | `4 MiB` (ping-pong fallback) | **`8 MiB`** (full double-buffered VTCM Mode A/A2/B/C/D) | `dsp/vtcm_mgr.c:94-110, 203-253` auto-adapts if `< 8 MiB` granted |
 | **Adreno GPU (Vulkan)** | Optional (graceful NPU+CPU fallback; `0` `libvulkan.so` `DT_NEEDED`) | **Adreno 840 / 830 / 829** (Vulkan `1.3`/`1.4`, `VK_EXT_external_memory_dma_buf`, optional `VK_QCOM_tile_memory_heap` HPM SRAM) | `src/tier2_gpu_vk.c:2278-2412` probes extensions via `dlopen` |
 | **System RAM (`MemTotal`)** | **`12 GB` marketed** (`>= 9.2 GiB` OS `MemTotal`, `>= 7.4 GiB` safe `lmkd` budget -> ~69% resident experts + UFS streaming) | **`16 GB` / `24 GB` marketed** (`>= 14.5 GiB` `MemTotal` -> **`100%`-RAM-resident trunk**, 2-slot in-RAM `Q4PC` LRU, optional Calibrated Top-16) | `src/android_jni.c:326`, `src/fastrpc_bridge.c:1305` enforce `>= 14.5 GiB` guard |
@@ -33,9 +33,10 @@ Hexagon HTP versions and VTCM sizes are cross-verified directly against Qualcomm
 
 | Tier | Marketing Name | Silicon SKUs (`qc_schema` `socModel`) | Hexagon ISA | HVX `128B` / HW Threads | HMX Engine | VTCM | CDSP VA Cap | Adreno GPU & Vulkan | LPDDR5X Peak BW | Harmony Status & Port Effort |
 |---|---|---|---|---:|---|---:|---|---|---:|---|
-| **Tier 1** | **Snapdragon 8 Elite Gen 5** | `SM8850-AC`, `SM8850-5-AC` *(7C)*, `SM8850-1-AD` *(for Galaxy)*, `SM8850-1-AB` *(V-Series 8-CU)* (`87`) | **`v81`** | `8` / `12` | `1` (Full `:deep` FP16/INT8) | **`8 MiB`** | **`40-bit` (`9+ GiB`)** | Adreno 840 (`12` CU; `8` CU on `-1-AB`), **Vulkan 1.4** + HPM | **`84.8 GB/s`** (`5300 MHz`) | **ZERO-DAY VERIFIED** (`arm30a_v5a_v81.so`, live `SM8850` silicon!) |
-| **Tier 1** | **Snapdragon 8 Gen 5** *(Nov 2025)* | `SM8845` (`97`) | **`v81`** | `8` / `12` | `1` (Full `:deep` FP16/INT8/FP8) | **`8 MiB`** | **`40-bit` (`64b` virt)** | Adreno 829 (sliced), **Vulkan 1.4** | `76.8 GB/s` (`4800 MHz`) | **ZERO-DAY COMPATIBLE (Beta)** (`0` DSP edits — `arm30a_v5a_v81.so` runs natively; Adreno 829 HPM fallback-safe!) |
-| **Tier 1** | **Snapdragon 8 Elite** *(Oct 2024)* | `SM8750-AB`, `SM8750-AC` *(for Galaxy)*, `SM8750-3-AB` *(7C foldable/tab)* (`69`) | **`v79`** | `6` / `8` | `1` (Full `:deep` FP16/INT8) | **`8 MiB`** | `32-bit` (`~3.5 GiB`) | Adreno 830 (`12` CU), **Vulkan 1.3/1.4** | **`84.8 GB/s`** (`5300 MHz`) | **ZERO-DAY BETA** (`arm30a_v5a_v79.so` built & 6-gate verified; Tier-2 in Host RAM!) |
+| **Tier 1A** | **Snapdragon 8 Elite Gen 5** | `SM8850-AC`, `SM8850-5-AC` *(7C)*, `SM8850-1-AD` *(for Galaxy)*, `SM8850-1-AB` *(V-Series 8-CU)* (`87`) | **`v81`** | `8` / `12` | `1` (Full `:deep` FP16/INT8) | **`8 MiB`** | **`40-bit` (`9+ GiB`)** | Adreno 840 (`12` CU; `8` CU on `-1-AB`), **Vulkan 1.4** + HPM | **`84.8 GB/s`** (`5300 MHz`) | **LIVE SILICON VERIFIED (`v3.0.0`)** (`libq4_dsp_skel.so` + `libq4_img_skel.so` on physical `SM8850`) |
+| **Tier 1B** | **Snapdragon 8 Gen 5** *(Nov 2025)* | `SM8845` (`97`) | **`v81`** | `8` / `12` | `1` (Full `:deep` FP16/INT8/FP8) | **`8 MiB`** | **`40-bit` (`64b` virt)** | Adreno 829 (sliced), **Vulkan 1.4** | `76.8 GB/s` (`4800 MHz`) | **Zero-Day Compatible (`v81` Beta)** (`0` DSP edits — `libq4_dsp_skel.so` runs natively; Adreno 829 HPM fallback-safe; awaiting physical `SM8845` bench) |
+| **Tier 1C** | **Snapdragon 8 Elite** *(Oct 2024)* | `SM8750-AB`, `SM8750-AC` *(for Galaxy)*, `SM8750-3-AB` *(7C foldable/tab)* (`69`) | **`v79`** | `6` / `8` | `1` (Full `:deep` FP16/INT8) | **`8 MiB`** | `32-bit` (`~3.5 GiB`) | Adreno 830 (`12` CU), **Vulkan 1.3/1.4** | **`84.8 GB/s`** (`5300 MHz`) | **Compiled & Sim-Verified Beta (`v79`)** (`libq4_dsp_skel_v79.so` + `libq4_img_skel_v79.so`, `check_asm` `0`-hazard & `hexagon-sim --mv79` PASS; live `SM8750` silicon bench pending) |
+| **Tier 1D** | **Snapdragon 8 Elite Gen 6 / Extreme** *(Forward-Compat)* | `SM8950`, `SM8975` | **`v85`** | `8+` / `12+` | `1` (Full `:deep` FP16/INT8) | **`12 MiB`** | **`40-bit+`** | Adreno next-gen, **Vulkan 1.4** | `85+ GB/s` | **Forward-Compatible Beta (`v85`)** (`libq4_dsp_skel_v85.so` `e_flags=0x85`, `12 MiB` VTCM, `check_asm` `0`-hazard & `hexagon-sim --mv85` PASS; live silicon pending retail device verification) |
 | **Tier 2** | **Snapdragon 8 Gen 3** *(Oct 2023)* | `SM8650-AB`, `SM8650-AC` *(for Galaxy)*, `SM8650-AA`, `SM8650-Q` (`57`) | **`v75`** | `4` / `6` | `1` (`HMX_v2`, `:deep`) | **`8 MiB`** | `32-bit` (`~3.5 GiB`, `HAP_mmap2`) | Adreno 750, Vulkan 1.3 | `76.8 GB/s` (`4800 MHz`) | **Minimal Port (`1–2` days):** `-mv75` skel + `4T` HVX wave split |
 | **Tier 2** | **Snapdragon 8s Gen 4** *(Apr 2025)* | `SM8735` | **`v75`** | `4` / `6` | `1` (HVX + HMX) | `4–8 MiB` | `32-bit` (`~3.5 GiB`) | Adreno 825 (`2` slice / `8` core), Vulkan 1.3 | `76.8 GB/s` (`4800 MHz`) | **Minimal Port (`1–2` days):** shares `v75` skel (`vtcm_mgr.c` handles `4/8 MiB`) |
 | **Tier 2** | **Snapdragon 8 Gen 2** *(Nov 2022)* | `SM8550-AB`, `SM8550-AC` *(for Galaxy)* (`43`) | **`v73`** | `4` / `6` | `1` (legacy `HMX`, `:deep`) | **`8 MiB`** | `32-bit` (`<= 2 GiB`/map `HAP_mmap`) | Adreno 740, Vulkan 1.3 | `67.2 GB/s` (`4200 MHz`) | **Minimal Port (`2–3` days):** `-mv73` + `HAP_mmap` + 16-bit 2D uDMA |
@@ -100,7 +101,7 @@ Hexagon HTP versions and VTCM sizes are cross-verified directly against Qualcomm
 
 ### 3.2 Tier 1B — Zero-Day Compatible (`v81` Beta): Snapdragon 8 Gen 5 (`SM8845`, Hexagon `v81`, Adreno 829)
 
-All `SM8845` devices share **`Hexagon v81` + `8 MiB` VTCM + `8` HVX + `1` HMX + 64-bit/40-bit Extended VA** (`qc_schema.py` `socModel=97`), executing `arm30a_v5a_v81.so` with `0` DSP changes (Vulkan Adreno 829 HPM falls back gracefully if needed).
+All `SM8845` devices share **`Hexagon v81` + `8 MiB` VTCM + `8` HVX + `1` HMX + 64-bit/40-bit Extended VA** (`qc_schema.py` `socModel=97`), executing `libq4_dsp_skel.so` with `0` DSP changes (Vulkan Adreno 829 HPM falls back gracefully if needed).
 
 | OEM | Device Model | Form Factor | Exact SoC SKU | Verified `>=12 GB` RAM Trims *(Bold = Recommended)* | Storage | Notes | Harmony Status |
 |---|---|---|---|---|---|---|---|
@@ -114,7 +115,7 @@ All `SM8845` devices share **`Hexagon v81` + `8 MiB` VTCM + `8` HVX + `1` HMX + 
 
 ### 3.3 Tier 1C — Zero-Day Beta: Snapdragon 8 Elite (`SM8750`, Hexagon `v79`, Adreno 830)
 
-Runs **`arm30a_v5a_v79.so`** (`e_flags=0x79`, `6` HVX, `8 MiB` VTCM, full Deep-HMX, `32-bit` VA `~3.5 GiB` Tier-1 + Host RAM Tier-2).
+Runs **`libq4_dsp_skel_v79.so`** (`e_flags=0x79`, `6` HVX, `8 MiB` VTCM, full Deep-HMX, `32-bit` VA `~3.5 GiB` Tier-1 + Host RAM Tier-2; compiled, `check_asm.py` `0`-hazard audited, and `hexagon-sim --mv79` verified — live `SM8750` silicon bench pending).
 
 #### A. `16 GB / 24 GB` RAM Recommended Flagships, Gaming Phones, Foldables & Tablets
 

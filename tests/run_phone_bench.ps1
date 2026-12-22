@@ -1,12 +1,14 @@
 ﻿#Requires -Version 5.1
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Harmony Contributors
 <#
 .SYNOPSIS
   Independent real-hardware A/B benchmark & end-to-end verification suite
-  for qwen4-rm11-npu on Redmagic 11 Pro (NX809J, SM8850, Hexagon v81).
+  for Harmony Engine v3.0 on Snapdragon 8 Elite Gen 5 (SM8850, Hexagon v81).
 
 .DESCRIPTION
-  Strict Windows PowerShell 5.1 script (NO `&&`/`||`, NEVER calls `adb kill-server`).
-  WAIT until @hw-gate releases the ADB lock before running against <LAN_IP>:<ADB_TLS_PORT>!
+  Windows PowerShell 5.1 benchmark runner (no `&&`/`||`, never calls `adb kill-server`).
+  Auto-detects an attached USB or Wireless ADB device when -Serial is omitted.
 
   Stages (-Stage):
     all        Run every stage in sequence and emit tests/BENCHMARK_REPORT.md
@@ -14,14 +16,14 @@
     asm-ab     A/B pcycles: C+intrinsics baseline vs hand-scheduled Hexagon v81 .S VLIW
     parity     Run `q4-npu --verify-golden` on device, pull dump, run test_parity.py
     prefill    Prefill benchmark at 128, 512, 1,780 (needle recall!), 4,096 tokens
-    decode     Decode benchmark: Off, MTP (K=1,2,3), DFlash2 (K=8, adaptive) on
+    decode     Decode benchmark: Off, MTP (K=1,2,3), DFlash2 (K=7,4, auto) on
                BOTH favorable (coding, math) AND unfavorable (MT-Bench, cold-cache) prompts,
-               recording write tok/s, zero-miss tok/s, hit %, AL, VmRSS, Cached delta (0 MB Engram!),
+               recording write tok/s, zero-miss tok/s, hit %, AL, VmRSS, Cached delta (0 MB Engram),
                RPCMEM, VTCM, CPU %, UFS read_bytes, and sustained thermal curve CSV
     presets    4 preset prompts + automated checks (needle recall, C11 clang compile, boxes puzzle, DeltaNet+Engram)
     termux     Termux launch compatibility & permissions check
     server     Live http://127.0.0.1:8080 check (/, /v1/models, /api/stats, SSE streaming)
-               + phone browser screenshot saved to artifact dir & tests/results/
+               + phone browser screenshot saved to ArtifactDir & tests/results/
     report     Rebuild tests/BENCHMARK_REPORT.md from existing tests/results/ artifacts
 #>
 [CmdletBinding()]
@@ -30,31 +32,31 @@ param(
     [string]$Stage = "all",
 
     [string]$Adb = "adb",
-    [string]$UsbSerial = "<DEVICE_SERIAL>",
-    [string]$WifiMdnsSerial = "adb-<DEVICE_SERIAL>-<ADB_TLS_ID>._adb-tls-connect._tcp",
-    [string]$Serial = "<DEVICE_SERIAL>",
-    [string]$Python = "<HOME_PATH>",
-    [string]$ProfileTag = "iq3xxs",
+    [string]$UsbSerial = "",
+    [string]$WifiMdnsSerial = "",
+    [string]$Serial = "",
+    [string]$Python = "python",
+    [string]$ProfileTag = "v6b_fitq_10g",
 
-    [string]$RemoteDir = "/data/local/tmp/q4",
-    [string]$RemoteBin = "/data/local/tmp/q4/q4-npu",
-    [string]$RemoteModel = "/data/local/tmp/q4/qwen4_iq3xxs.q4rm",
-    [string]$RemoteEngram = "/data/local/tmp/q4/engram_bf16.q4e",
-    [string]$RemoteTok = "/data/local/tmp/q4/tokenizer.q4t",
-    [string]$RemoteDflash = "/data/local/tmp/q4/dflash2_q8.q4d",
-    [string]$RemoteProfile = "/data/local/tmp/q4/expert_freq_40x256.q4p",
-    [string]$RemoteGoldenRef = "/data/local/tmp/q4/golden",
-    [string]$RemoteGoldenOut = "/data/local/tmp/q4/golden_out",
-    [string]$RemoteRefLibDir = "/data/local/tmp/q4/ref_dsp",
+    [string]$RemoteDir = "/data/local/tmp/q4_v3_test",
+    [string]$RemoteBin = "",
+    [string]$RemoteModel = "",
+    [string]$RemoteEngram = "",
+    [string]$RemoteTok = "",
+    [string]$RemoteDflash = "",
+    [string]$RemoteProfile = "",
+    [string]$RemoteGoldenRef = "",
+    [string]$RemoteGoldenOut = "",
+    [string]$RemoteRefLibDir = "",
 
     [int]$MaxContext = 1048576,
     [ValidateSet("fp16","int8","k8v4")]
-    [string]$KvFmt = "int8",
+    [string]$KvFmt = "k8v4",
 
     [string]$LocalGoldenRef = "models\golden",
     [string]$ResultsDir = "tests\results",
     [string]$ReportPath = "tests\BENCHMARK_REPORT.md",
-    [string]$ArtifactDir = "<HOME_PATH>",
+    [string]$ArtifactDir = "",
 
     [int]$RamBudgetMb = 7680,
     [int]$DecodeTokens = 128,
@@ -69,6 +71,17 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if (-not $RemoteBin)       { $RemoteBin       = "$RemoteDir/q4-npu" }
+if (-not $RemoteModel)     { $RemoteModel     = "$RemoteDir/Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm" }
+if (-not $RemoteEngram)    { $RemoteEngram    = "$RemoteDir/engram_page4k_q4.q4e2" }
+if (-not $RemoteTok)       { $RemoteTok       = "$RemoteDir/tokenizer.q4t" }
+if (-not $RemoteDflash)    { $RemoteDflash    = "$RemoteDir/dflash2_harmony_v6b_ac_swift_w4q8.q4d" }
+if (-not $RemoteProfile)   { $RemoteProfile   = "$RemoteDir/expert_freq_40x256.q4p" }
+if (-not $RemoteGoldenRef) { $RemoteGoldenRef = "$RemoteDir/golden" }
+if (-not $RemoteGoldenOut) { $RemoteGoldenOut = "$RemoteDir/golden_out" }
+if (-not $RemoteRefLibDir) { $RemoteRefLibDir = "$RemoteDir/ref_dsp" }
+if (-not $ArtifactDir)     { $ArtifactDir     = $ResultsDir }
 
 $TestsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PromptsJson = Join-Path $TestsDir "prompts.json"
@@ -107,9 +120,9 @@ function Invoke-Adb {
     $out = & $Adb @fullArgs 2>&1
     $rc = $LASTEXITCODE
     $txt = ($out | Out-String).TrimEnd()
-    # Auto-failover USB <-> Wireless ADB if phone is unplugged mid-run (#46)
+    # Auto-failover USB <-> Wireless ADB if phone is unplugged mid-run
     if ($rc -ne 0 -and ($txt -match "device .* not found|device offline|closed|protocol fault|no devices")) {
-        Write-Warning "[ADB] Transport lost on $($script:Serial) — failing over via Resolve-AdbSerial (#46)..."
+        Write-Warning "[ADB] Transport lost on $($script:Serial) - failing over via Resolve-AdbSerial..."
         Resolve-AdbSerial -ForceRescan
         $fullArgs = @("-s", $script:Serial) + $ArgsList
         $out = & $Adb @fullArgs 2>&1
@@ -233,34 +246,38 @@ function Wait-ForCoolDevice {
 }
 
 function Resolve-AdbSerial {
-    <# Always prefer USB serial <DEVICE_SERIAL> when online; immediately fall back to
-       Wireless ADB (mDNS service name or dynamic IP:port) on disconnect (#46).
-       NEVER calls `adb kill-server`! #>
+    <# Prefer an explicit -UsbSerial or -Serial when online; otherwise auto-select
+       any online USB device, falling back to Wireless ADB (named mDNS or scan).
+       NEVER calls `adb kill-server`. #>
     param([switch]$ForceRescan)
     if ($DryRun) { return }
 
-    # 1. Always prefer USB serial first (#46)
-    $usbState = (& $Adb -s $UsbSerial get-state 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $usbState -eq "device") {
-        if ($script:Serial -ne $UsbSerial) {
-            Write-Host "  [ADB] Switched to USB-C serial: $UsbSerial" -ForegroundColor Green
+    # 1. Prefer explicit USB serial if provided and online
+    if ($UsbSerial) {
+        $usbState = (& $Adb -s $UsbSerial get-state 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $usbState -eq "device") {
+            if ($script:Serial -ne $UsbSerial) {
+                Write-Host "  [ADB] Switched to USB-C serial: $UsbSerial" -ForegroundColor Green
+            }
+            $script:Serial = $UsbSerial
+            return
         }
-        $script:Serial = $UsbSerial
-        return
     }
 
-    # 2. Keep current non-USB serial if still healthy and not forced to rescan
-    if (-not $ForceRescan -and $script:Serial -ne $UsbSerial) {
+    # 2. Keep current non-empty serial if still healthy and not forced to rescan
+    if (-not $ForceRescan -and $script:Serial -and $script:Serial -ne $UsbSerial) {
         $curState = (& $Adb -s $script:Serial get-state 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -eq 0 -and $curState -eq "device") { return }
     }
 
-    # 3. Prefer named Wireless ADB mDNS serial if online
-    $mdnsNamed = (& $Adb -s $WifiMdnsSerial get-state 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $mdnsNamed -eq "device") {
-        $script:Serial = $WifiMdnsSerial
-        Write-Host "  [ADB] USB offline -> using Wireless ADB: $script:Serial" -ForegroundColor Yellow
-        return
+    # 3. Prefer named Wireless ADB mDNS serial if provided and online
+    if ($WifiMdnsSerial) {
+        $mdnsNamed = (& $Adb -s $WifiMdnsSerial get-state 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $mdnsNamed -eq "device") {
+            $script:Serial = $WifiMdnsSerial
+            Write-Host "  [ADB] USB offline -> using Wireless ADB: $script:Serial" -ForegroundColor Yellow
+            return
+        }
     }
 
     # 4. Scan `adb devices` (non-IP USB serial first, then any online Wireless ADB)
@@ -290,7 +307,7 @@ function Resolve-AdbSerial {
     foreach ($ln in $mdns) {
         if ($ln -match "_adb-tls-connect\._tcp\s+(\d+\.\d+\.\d+\.\d+:\d+)") {
             $cand = $Matches[1]
-            Write-Host "  [ADB] Discovered mDNS endpoint $cand — connecting (no kill-server)..." -ForegroundColor Yellow
+            Write-Host "  [ADB] Discovered mDNS endpoint $cand - connecting (no kill-server)..." -ForegroundColor Yellow
             & $Adb connect $cand 2>&1 | Out-Null
             $st2 = (& $Adb -s $cand get-state 2>&1 | Out-String).Trim()
             if ($LASTEXITCODE -eq 0 -and $st2 -eq "device") {
@@ -300,7 +317,7 @@ function Resolve-AdbSerial {
             }
         }
     }
-    throw "Neither USB ($UsbSerial) nor Wireless ADB ($WifiMdnsSerial / mDNS) is online. Wake device or check USB-C; NEVER run adb kill-server!"
+    throw "No online USB or Wireless ADB device found (pass -Serial <id> or connect a device; never run adb kill-server)."
 }
 
 function Invoke-StagePreflight {
@@ -331,7 +348,7 @@ function Invoke-StagePreflight {
 }
 
 function Invoke-StageAsmAB {
-    Write-Banner "STAGE 2: ABBA Interleaved Pcycles (v81 .S vs C+Intrinsics, #23 Pillar 4)"
+    Write-Banner "STAGE 2: ABBA Interleaved Pcycles (v81 .S vs C+Intrinsics)"
     Wait-ForCoolDevice
     $t0 = Get-PhoneTelemetry
     $envAsm = Get-RemoteEnvPrefix -LibDir $RemoteDir
@@ -367,7 +384,7 @@ function Invoke-StageAsmAB {
 }
 
 function Invoke-StageNopPerturb {
-    Write-Banner "STAGE 2b: Live Conservative NOP-Perturbation Hazard Test (#23 Safety Net 3d)"
+    Write-Banner "STAGE 2b: Live Conservative NOP-Perturbation Hazard Test"
     $envAsm = Get-RemoteEnvPrefix
     $outFast = "$RemoteDir/nop_fast"
     $outSlow = "$RemoteDir/nop_slow"
@@ -579,12 +596,21 @@ function Invoke-StagePresets {
 function Invoke-StageTermux {
     Write-Banner "STAGE 7: Termux Compatibility Verification"
     $pkg = Invoke-PhoneShell -AllowFailure -Cmd 'pm list packages | grep com.termux || true'
-    $launchScript = "src\termux_launch.sh"
+    $launchScript = "scripts\termux_launch.sh"
     $syntaxOk = $null
     if (Test-Path $launchScript) {
-        $wslPath = "/mnt/" + $launchScript.Substring(0,1).ToLower() + ($launchScript.Substring(2) -replace "\\","/")
-        $chk = & wsl -d Ubuntu -- bash -n $wslPath 2>&1
-        $syntaxOk = ($LASTEXITCODE -eq 0)
+        $absLaunch = (Resolve-Path $launchScript).Path
+        $bashExe = Get-Command bash -ErrorAction SilentlyContinue
+        if ($bashExe) {
+            $wslPath = "/mnt/" + $absLaunch.Substring(0,1).ToLower() + ($absLaunch.Substring(2) -replace "\\","/")
+            if ($bashExe.Source -match "system32\\bash\.exe") {
+                $wslDistro = if ($env:HARMONY_WSL_DISTRO) { $env:HARMONY_WSL_DISTRO } else { "Ubuntu" }
+                $chk = & wsl -d $wslDistro -- bash -n $wslPath 2>&1
+            } else {
+                $chk = & $bashExe.Source -n $absLaunch 2>&1
+            }
+            $syntaxOk = ($LASTEXITCODE -eq 0)
+        }
     }
     $helpOut = Invoke-PhoneShell -AllowFailure -Cmd "sh -c 'ADSP_LIBRARY_PATH=$RemoteDir LD_LIBRARY_PATH=/vendor/lib64:/system/lib64 $RemoteBin --help' 2>&1 | head -n 30"
     $lddOut = Invoke-PhoneShell -AllowFailure -Cmd "readelf -d $RemoteBin 2>/dev/null | grep NEEDED || ldd $RemoteBin 2>&1 || true"
@@ -731,7 +757,7 @@ function Invoke-StageReport {
         $lines.Add("")
     }
 
-    $lines.Add("## 3c. Empirical SM8850 Silicon NO-GOs (from `hw-gate` #25 / `probe/HW_GATE_REPORT.md`)")
+    $lines.Add("## 3c. Empirical SM8850 Silicon NO-GOs (see `probe/HW_GATE_REPORT.md` & `docs/NO_GO_GRAVEYARD.md`)")
     $lines.Add("")
     $lines.Add("| Candidate | Measured Real Silicon | Verdict | Reason |")
     $lines.Add("|---|---|---|---|")

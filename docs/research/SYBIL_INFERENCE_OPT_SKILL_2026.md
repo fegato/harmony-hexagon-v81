@@ -286,7 +286,7 @@ def sm8850_decode_ceiling(m, drafts, accept, ctx=4096, n=1,
 
 #### Live Stage-4 (`#147`) Per-Component Roofline Diagnostic (`W4_max`, `pp4 + tg16`, `total = 11.93 s`)
 
-Applying PR `#25`'s per-component roofline method to `#147`'s `-v dsp_prof` *(note: re-confirm after `@dsp-kernels` fixes `0x73000001` in `q4_hvx_scale_dot_g64_32_v81`; dense layers execute exact full weights regardless of logits!)*:
+Applying PR `#25`'s per-component roofline method to `#147`'s `-v dsp_prof` *(note: re-confirm after DSP Kernels fixes `0x73000001` in `q4_hvx_scale_dot_g64_32_v81`; dense layers execute exact full weights regardless of logits!)*:
 
 | Stage | Bytes / Step | Measured Total (`ms`) | `ms` / Step | Effective `GB/s` | **% of `68 GB/s` DMA40 Ceiling** | Priority Diagnosis |
 |---|---:|---:|---:|---:|---:|---|

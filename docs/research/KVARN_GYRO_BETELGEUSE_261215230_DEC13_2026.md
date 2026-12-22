@@ -91,7 +91,7 @@
 - **Concrete Extrapolation for Harmony:**
   - **STRICT NO-GO on migrating to Gyro format:** Harmony's open **`Apache-2.0` 4-code `FITQ` (`t2/t2p5/t3/t4`) + `fitq distill`** is strictly superior for our constraints:
     - At `~15.1–15.7 GiB`, `AlphaCentauri FITQ 3.50 bpw` (`15.10 GiB` LM, `A8`) achieves **`0.031568` 84-doc KL** (`0.01219` Code KL, `94.50%` Top-1) — dramatically lower drift than `Gyro-L`'s `0.0713` held-out / `0.0306` code KL, with a 100% open normative `FORMAT.md` spec.
-    - At `~11.36 GiB`, `Gyro-M`'s steep KL jump (`0.0713 → 0.1956`, `2.74×` worse) independently corroborates `@hw-quant`'s `#548` finding: pushing `Qwen4-35B-A3B` down to `~10–11 GiB` requires **per-expert 7-domain sensitivity allocation + post-quant KL distillation (`fitq distill`) + untouched dense/lm_head/PLE** rather than un-distilled rotor codes.
+    - At `~11.36 GiB`, `Gyro-M`'s steep KL jump (`0.0713 → 0.1956`, `2.74×` worse) independently corroborates Quantization's `#548` finding: pushing `Qwen4-35B-A3B` down to `~10–11 GiB` requires **per-expert 7-domain sensitivity allocation + post-quant KL distillation (`fitq distill`) + untouched dense/lm_head/PLE** rather than un-distilled rotor codes.
   - **What to borrow:** Adopt AgentionAI's **agentic QA bar** (e.g., `>= 50` multi-turn coding/tool sessions with `0` repetition loops) as our release gate for `V4_fitq4code_ac_p12.q4rm`.
 
 ---

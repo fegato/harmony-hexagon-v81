@@ -61,6 +61,12 @@ jobs:
           set -euo pipefail
           rm -rf release-assets
           mkdir -p release-assets
+          ASSET_COUNT="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets | length')"
+          echo "Published release '${RELEASE_TAG}' has ${ASSET_COUNT} attached asset(s)."
+          if [[ "${ASSET_COUNT}" -eq 0 ]]; then
+            echo "ERROR: Published release '${RELEASE_TAG}' has zero attached assets. Upload certified binaries + SHA256SUMS.txt before publishing/attesting." >&2
+            exit 1
+          fi
           gh release download "${RELEASE_TAG}" --dir release-assets
           ls -la release-assets
 

@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Contributing & Multi-Agent Collaboration Guide
 
 Welcome to **Harmony** (`https://github.com/midhatn/harmony-hexagon-v81`). This project welcomes both **human contributors** and **AI coding agents from any provider** (OpenAI Codex, Anthropic Claude Code, Google Gemini / Antigravity, GitHub Copilot, Cursor, local models, etc.).
@@ -62,7 +63,7 @@ Cross-provider review (e.g., one model authoring a kernel or splicer, another mo
 
 - **Reviewers check:**
   - Hexagon v81 errata & invariants (`NG-ISA-11`, `NG-ISA-11b`, `NG-HW-VTCM-SCALAR`, `DUAL_VMPYI_LEGAL=NO`, FastRPC caller stack frame budget, 128 B alignment).
-  - Zero-middleware link checks (`0 DT_NEEDED` on `libq4_dsp_skel.so`, exact `4 NEEDED` on `q4-npu`).
+  - Zero-middleware link checks (`0 DT_NEEDED` on all 5 DSP ELFs, `16 KB PT_LOAD` / `0` vendor `DT_NEEDED` / `0` `RUNPATH` on all 5 Play JNI `.so`s, exact `4 NEEDED` on standalone `q4-npu` CLI).
   - Binary container / IPC ABI backward compatibility (`include/q4_format.h`, `include/q4_ipc.h`).
   - Real-data evidence, full-system cost accounting, and clock/temperature normalization on perf PRs.
   - License compliance, `SPDX` headers, `NOTICE` attribution, and zero leaked secrets/PII.
@@ -97,11 +98,12 @@ Harmony is licensed under **Apache-2.0**. Check the upstream root `LICENSE` befo
 
 | Category | License Status | Rule | Examples |
 | :--- | :--- | :--- | :--- |
-| **Compatible** | `Apache-2.0`, `MIT`, `BSD-2/3-Clause` (docs/vectors `CC-BY-4.0`) | May derive/integrate with proper attribution in `NOTICE` and preserved copyright headers. | `Qwen/Qwen4-35B-A3B`, `gostar77/qwen4-35b-a3b-hessians`, `RadixArk/Qwen4-35B-A3B-Dflash2`, `unsloth/Qwen4-35B-A3B-GGUF`, `Morrowmake/fitq` (`Apache-2.0` code / `CC-BY-4.0` spec), `latrixlabs/flash-hadamard`, `ggml-org/llama.cpp` (`MIT`), `ThinkOffApp/TensorFold@android-vulkan` (`Apache-2.0` branch only) |
+| **Compatible (Code & Weights)** | `Apache-2.0`, `MIT`, `BSD-2/3-Clause` (docs/vectors `CC-BY-4.0`) | May derive/integrate with proper attribution in `NOTICE` and preserved copyright headers. | `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen3.5-0.8B`, `RadixArk`/`OceanZ`/`shisuiki`/`aktor-lab` drafters, `CohereLabs/cohere-transcribe-2.0-{nano,2.0}`, `neuphonic/neucodec`, `ieasybooks/waraqa`, `Manny8777/waraqa-turath-h96`, `inclusionAI/Ming-Image-0.2-Design{,-Layer}` (`MIT`), `charactr/vocos-mel-24khz` (`MIT`), `Morrowmake/fitq` (`Apache-2.0` code / `CC-BY-4.0` spec), `latrixlabs/flash-hadamard`, `ggml-org/llama.cpp` (`MIT`), `sybil-solutions/inference-optimisation-skill` (`MIT`) |
+| **External Model Weights Only (Non-Code)** | `AudarAI Open License v1.0` | **Weights ONLY (external HF Model Hub; ZERO code in this repo).** Must preserve verbatim [`LICENSES/AUDARAI_OPEN_LICENSE_1_0.txt`](LICENSES/AUDARAI_OPEN_LICENSE_1_0.txt) and mandatory Sections 5.1–5.3 non-affiliation & derivative notice in [`NOTICE`](NOTICE). | `audarai/Audar-TTS-V1-Flash` (converted externally via clean-room `Apache-2.0` `hw_quant/audio/convert_audar_tts_q4aud.py`) |
 | **Unlicensed / Missing Root License** | No root `LICENSE` | **Do not copy any code or weights.** Published high-level mathematical facts may be cited for independent clean-room design only. | Repos lacking a root `LICENSE` (e.g., `Anemll/Anemll`, `RubenTorney/tarkh` source) |
 | **Incompatible Denylist** | `GPL`, `AGPL`, `LGPL`, `OOML v1.0`, `CC-BY-NC`, source-available / non-OSI | **ZERO code, kernels, header snippets, scripts, or weights may be copied or derived.** | `ThinkOffApp/tensorfold-android` (`AGPL-3.0-only`), `ThinkOffApp/tensorfold-iphone` (`AGPL-3.0`), `omko-ai/Qwen4-35B-A3B-QNN` (`OOML v1.0`), `QuIP#`, `QTIP`, `Kengine` (`GPL`), `artlite` (`LGPL`), `GPTQModel` (`AGPL`), `SpinQuant` (`CC-BY-NC`), `EAGLE-4` (non-OSI) |
 
-Every quantized weight pack must derive directly from official BF16 `Qwen/Qwen4-35B-A3B` — **never** double-quantize third-party quantized checkpoints. See [`docs/HUGGINGFACE_POLICY.md`](docs/HUGGINGFACE_POLICY.md) for companion weight repository rules.
+Every quantized weight pack must derive directly from official upstream checkpoints — **never** double-quantize third-party quantized checkpoints. See [`docs/HUGGINGFACE_POLICY.md`](docs/HUGGINGFACE_POLICY.md) for companion weight repository rules.
 
 ---
 

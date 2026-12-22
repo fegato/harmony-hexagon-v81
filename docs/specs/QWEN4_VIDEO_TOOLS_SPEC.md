@@ -794,7 +794,7 @@ Every vector below was generated and verified directly against the official `Qwe
 
 ---
 
-## 4. Staged Implementation & Acceptance Plan for `@host-runtime` (`q4-npu-v47`)
+## 4. Staged Implementation & Acceptance Plan for Host Runtime (`q4-npu-v47`)
 
 | Stage | Owned Files | Deliverable | Verification Gate |
 |---|---|---|---|

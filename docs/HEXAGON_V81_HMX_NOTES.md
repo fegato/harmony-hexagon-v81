@@ -433,7 +433,7 @@ If `HAP_compute_res_acquire` returns e.g. `4 MB` instead of `8 MB` (checked by `
 
 ## 9. Planned Stage-4 Zero-ABI-Break `include/q4_ipc.h` Extensions *(Docs-Only Proposal — Pending v1 Run)*
 
-> **Status:** Design note **only** (`#130`). **Do NOT modify `include/q4_ipc.h` until `@verifier` finishes the active v1 live run!** Every field below is **100% additive with ZERO `sizeof` or `offsetof` changes** (`0` = legacy v1.0 behavior).
+> **Status:** Design note **only** (`#130`). **Do NOT modify `include/q4_ipc.h` until Verification finishes the active v1 live run!** Every field below is **100% additive with ZERO `sizeof` or `offsetof` changes** (`0` = legacy v1.0 behavior).
 
 ### 9.1 40-Bit Extended-VA Region Support
 Because `q4_mem_region_t.dsp_vaddr`, `q4_exp_slot_t.dsp_vaddr`, and `q4_miss_entry_t.slot_dsp_vaddr` are **already `uint64_t`**, zero layout changes are needed to carry 40-bit VAs (`0x0100000000 .. 0x02c0000000`):

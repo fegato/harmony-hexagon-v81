@@ -1,7 +1,7 @@
 # AlphaCentauri Post-Quant KL Micro-Distillation (`radbrad86/fitq`) & `wrong-nebula/photon2` (`IPC-PHOTON v1`) Primary-Source Technical Audit
 
 > **Date:** December 13, 2026  
-> **Scope:** Primary-source code, license, hyperparameter, VRAM, compatibility, and hardware-extrapolation audit for Harmony (`Qwen/Qwen4-35B-A3B`, Snapdragon 8 Elite Gen 5 `SM8850`, Hexagon `v81`, `16 GB` LPDDR5X, `UFS 4.1` `~3.55 GB/s`, Colab `G4` `1× RTX PRO 6000 96 GB`).  
+> **Scope:** Primary-source code, license, hyperparameter, VRAM, compatibility, and hardware-extrapolation audit for Harmony (`Qwen/Qwen4-35B-A3B`, Snapdragon 8 Elite Gen 5 `SM8850`, Hexagon `v81`, `16 GB` LPDDR5X, `UFS 4.1` `~3.55 GB/s`, `1× RTX PRO 6000 96 GB`).  
 > **Companion Context:** Extends [`QWEN4_ALPHACENTAURI_Q4TABLES_HYPERFOLD_2026.md`](QWEN4_ALPHACENTAURI_Q4TABLES_HYPERFOLD_2026.md) with exact runnable commands, source-level compatibility verification, and full C11/C++17 kernel & I/O audit.
 
 ---
@@ -10,7 +10,7 @@
 
 | Target / Technique | License & IP Status | Harmony Verdict | Bottom Line |
 |---|---|---|---|
-| **`AlphaCentauri` (`radbrad86/fitq@feat/v104-work`, `c913cf2e22`) `fitq distill`** | **Apache-2.0** (clean, rebased on `Morrowmake/fitq v1.0.4` `5c79229ec6`) | **`GO` (P0 on `G4` `V4_fitq_10g`)** | **100% compatible** with `v1.0.4` `model.fitq` (`--rot-in-max 512 --rot-out-max 128`) with **0 trellis bits changed**, **`+0 B`**, **`0%` DSP overhead**, mandatory `fitq verify --check-payloads`, and fits natively on `1× RTX PRO 6000 96 GB` (`~78–84 GiB` peak VRAM thanks to commit `c913cf2e22`'s 256-tok checkpointed `lm_head`!). Expected **`-6%..-15%` KL** recovery at `2.08–2.4 bpw`. Run **before** Harmony offline packing. |
+| **`AlphaCentauri` (`radbrad86/fitq@feat/v104-work`, `c913cf2e22`) `fitq distill`** | **Apache-2.0** (clean, rebased on `Morrowmake/fitq v1.0.4` `5c79229ec6`) | **`GO` (P0 on `RTX PRO 6000` `V4_fitq_10g`)** | **100% compatible** with `v1.0.4` `model.fitq` (`--rot-in-max 512 --rot-out-max 128`) with **0 trellis bits changed**, **`+0 B`**, **`0%` DSP overhead**, mandatory `fitq verify --check-payloads`, and fits natively on `1× RTX PRO 6000 96 GB` (`~78–84 GiB` peak VRAM thanks to commit `c913cf2e22`'s 256-tok checkpointed `lm_head`!). Expected **`-6%..-15%` KL** recovery at `2.08–2.4 bpw`. Run **before** Harmony offline packing. |
 | **`photon2` Signed-FWHT `k8v4_fwht_v` (`V` 4-bit $\mathcal{N}(0,1)$ Lloyd-Max LUT)** | **Apache-2.0** (standard Hadamard + Lloyd-Max, zero PHOTON patent entanglement) | **`TEST-CEILING-FIRST` (High-ROI)** | On Qwen4 QSA (`head_dim=256`), cuts `V_MSE` `-14.4%..-33.7%`, `AllKL` `-52%..-60%`, **saves `14 B/head/tok` (`-280 MiB` @ `1M`)**, and **by linearity of orthogonal $H_{256}$ needs only ONE inverse FWHT-256 per query head after softmax weighted sum** (just HVX LUT-16 lookup in inner loop!). Measure real Qwen4 `V` ceiling first. |
 | **`photon2` KVLinC `k4v4_kvlinc` (Per-Channel Asym `K4` + FWHT-LUT `V4`)** | **Apache-2.0** (`arXiv:2510.05373` prior art) | **`TEST-CEILING-FIRST` (Conditional)** | Cuts `1M` QSA KV **`-33.7%`** (`~4.0 -> ~2.65 GiB`), beating Hadamard-K by `56×–198×` lower `AllKL`. Must test real Qwen4 partial-MRoPE (`64/256`) + QK-Norm `K` tensors across `16K–256K` before adopting. |
 | **`photon2` 4-Zone Canonical Prefix Compiler + Left-Aligned Chunking + Append-Only Ledger** | **Apache-2.0** (prompt hygiene, zero patent risk) | **`GO` (Host-Only)** | Zero-cost prefix-cache hit preservation for Harmony `src/prefix_cache.c` & HTTP/tool serving (volatile metadata isolated in Zone 4, sorted deferred tools in Zone 2, offset-0 chunk alignment, append-only RAG ledger). |
@@ -19,7 +19,7 @@
 
 ---
 
-## Part 1: `AlphaCentauri` (`radbrad86/fitq`) — Exact Reproducible Runbook for Harmony `G4`
+## Part 1: `AlphaCentauri` (`radbrad86/fitq`) — Exact Reproducible Runbook for Harmony (`RTX PRO 6000`)
 
 ### 1.1 Repository, Branch, & Upstream Status Audit
 
@@ -33,7 +33,7 @@
     3. `c913cf2e22`: **checkpoints each 256-token `lm_head` + KL + margin chunk** (`~32×` lower logit VRAM — cuts 8K `248K`-vocab logit peak from `~24 GiB` to `~0.25 GiB`!) and caches Stage 0 mining scores on disk.
 - **Upstream `Morrowmake/fitq` PR status:** PR `#28` (closed `2026-12-12`) had its safe calibration pieces cherry-picked into `v1.0.4`; `fitq distill` itself remains exclusively on `radbrad86/fitq@feat/v104-work` as of Dec 13, 2026.
 
-### 1.2 Compatibility Proof with Harmony `G4` `V4_fitq_10g` (`Morrowmake/fitq v1.0.4`, `--rot-in-max 512 --rot-out-max 128`)
+### 1.2 Compatibility Proof with Harmony `V4_fitq_10g` (`Morrowmake/fitq v1.0.4`, `--rot-in-max 512 --rot-out-max 128`)
 
 Auditing `fitq/distill.py` (`c913cf2e22`), `fitq/eval_weights.py`, and `fitq/format/hadamard.py` line-by-line proves **100% structural and binary compatibility with ZERO trellis bit modifications**:
 
@@ -67,7 +67,7 @@ Auditing `fitq/distill.py` (`c913cf2e22`), `fitq/eval_weights.py`, and `fitq/for
 - **DO NOT USE `radbrad86/fitq-4k-7domain-calib`** — deprecated and removed on `2026-12-12` after a cross-version hash audit revealed `58` legacy `v1.0.1` records moved into `v1.0.2+` `default_eval.jsonl.gz` (`4/84` overlap in the 84-doc suite) and Morrowmake's equal-`bpw` ablation confirmed `4K` calibration gave zero KL benefit over `2K`.
 - **DO USE `FITQ v1.0.4`'s built-in `default_calib.jsonl.gz`** (simply **omit `--corpus`** in `fitq distill`!): it is cross-version hash-checked disjoint from `default_eval.jsonl.gz`, and `build_balanced_dataset()` packs balanced 7-domain sequences with a deterministic 88%/12% document-level train/val split (`seed=20261211`).
 
-### 1.5 Exact Reproducible Commands & Hyperparameters for `G4` `V4_fitq_10g` (`2.08–2.4 bpw`)
+### 1.5 Exact Reproducible Commands & Hyperparameters for `RTX PRO 6000` `V4_fitq_10g` (`2.08–2.4 bpw`)
 
 **Step 0 — Install `radbrad86/fitq@feat/v104-work` (`c913cf2e22`) & verify `rot_out` uniformity:**
 ```bash
@@ -75,7 +75,7 @@ git clone --branch feat/v104-work --single-branch https://github.com/radbrad86/f
 cd fitq-ac && git checkout c913cf2e22
 pip install --no-build-isolation -e ".[cuda]"
 
-# 1-second pre-flight check on G4 V4_fitq_10g model.fitq (verify uniform rot_out per layer)
+# 1-second pre-flight check on V4_fitq_10g model.fitq (verify uniform rot_out per layer)
 python3 - <<'PY'
 from fitq.format.container import HxFile, resolve_weights_path
 hx = HxFile(str(resolve_weights_path("./V4_fitq_10g")), device="cpu")

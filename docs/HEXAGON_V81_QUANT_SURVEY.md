@@ -21,7 +21,7 @@ Across Hugging Face (`Hexagon-v81` full-text + 25+ API queries), Qualcomm's offi
    - AIMET `LPBQ` (`QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION`) stores **4-bit integer block scales `s_int ∈ {1..16}`** + 1 per-channel float scale (`max(s_b)/16`), saving **`0.1719 bpw`** (`692.1 MB` across 32.21B routed experts, only **`0.29 ms/tok`** active at `75.36 GB/s`!). Its *real* superpower is **eliminating per-group dynamic rescaling** when decompressing `W4→INT8` onto per-channel `Deep-HMX 64C` (`w_s8 = q_s4 · s_int ∈ [-112..+112]`). Caveat: does **not** directly fit mid-riser `[-15..+15]` without reducing `s_int` to 3 bits (`[1..8]`) or switching to `Q4_QMODE_TWOS_COMP` (`[-7..+7]`).
    - Contrary to generic web summaries, **upstream `microsoft/onnxruntime` `matmulnbits_op_builder.cc` restricts `MatMulNBits` strictly to QNN GPU** (`ORT_RETURN_IF_NOT(is_gpu_backend, ...)`), while HTP uses QDQ → `BLOCKWISE_EXPANSION`. And **`pytorch/executorch` (`quantizer.py:576`, issue `#23746`)** documents a live Qualcomm HTP bug where `FullyConnected` reads `BLOCKWISE_EXPANSION` scales out-of-bounds, forcing lowering to `1×1 Conv2d`!
 
-**Immediate Verdicts for `@hw-quant` (Zero Format/ABI Break on `workstation` `#58`):**
+**Immediate Verdicts for Quantization (Zero Format/ABI Break on `workstation` `#58`):**
 - **`ADOPT NOW` (3 items):** (1) **Dense/GDN `Q8_0` + late-layer `attn_k`/`ssm_out`/`ffn_down` priority audit** (verify Harmony keeps `ssm_alpha`/`ssm_beta`/`ssm_out`/HC/shared/indexer/`lm_head` protected), (2) **Merged calibration matrix + on-policy chat/tool-use & thinking trajectories** (validate task/tool-call KL alongside WikiText-2, inspired by `fraQtl` + FastFlowLM + Cactus), (3) **Post-GPTQ closed-form Hessian-weighted per-group scale refit** (`s* = (wᵀ H q) / (qᵀ H q)`, zero extra bytes, zero runtime ops — `fraQtl` / `SeqMSE` equivalent!).
 - **`TEST IN A/B` (7 items, Stage 3b/4):** Post-`FWHT-64` **SeqMSE** / **AdaScale** (`FlexRound`+`LWC`) on dense `blk.0/blk.20`; **online Rudin-Shapiro-32 vs `FWHT-64`+Rademacher** on `W8A8` HMX prefill; **Output-channel-group (`T=32`) mixed precision** on dense layers + `lm_head` (83.5% of K=1 decode bytes!); **LPBQ-64 4-bit block scale** (after verifying post-`FWHT-64` scale variance + `W4→INT8` `Deep-HMX 64C` prefill benefit); **FPTQuant-style mergeable pre-RoPE Q/K & V transforms** (if QSA KV shrinks below `K8V4`); **`DFlash2` BF16 vs `Q8` selector codebooks** (check AL delta vs `127 MB` savings); **native HMX `W2-SEQ` & `W3 = 2W2 + W1` kernels** (if public v81 HMX ISA permits — verify instruction availability in Hexagon SDK first!).
 
@@ -276,7 +276,7 @@ Baseline anchors from [`SPEC_HVX_QUANT.md`](../hw_quant/SPEC_HVX_QUANT.md) & Boa
 | **29** | **`TileWeave` NPU+GPU sparse prefill** (`arXiv:2611.00408`) | Offload low-reuse sparse QSA key blocks to Adreno GPU while NPU handles high-reuse blocks. | **no** *(note `#25`: GPU+NPU decode splits BW `64.5 < 75.36 GB/s`!)* | **0** (exact/matched sparse attention). | Long-context (`1k–16k+`) **prefill only** (compute-bound, not decode!). Wait for `#53` Tier-2 hybrid probe results before considering. | Research | **`SKIP / NO-GO`** *(for decode; revisit for >16K prefill)* |
 | **30** | **Power-of-two FP16 range rescales (`lm_head * 8`, `w1/w3 * 4`)** (`LiteRT-LM` `SM8850`) | Shift weight/scale exponents by exact power of 2 to avoid FP16 subnormals/overflow. | **yes** *(Diamond v2 `scale_exp_bias=+7` = `128×` uniform!)* | Already **−83.5% subnormals** + 0-ULP FP16 magic-bias + fail-closed `ScaleAuditStats`. | Already **0 B / 0 ops**. Independent Google confirmation of our exact design! | `Apache-2.0` | **Already in Harmony ✅** |
 
-### 3.1 Actionable Checklist for `@hw-quant` on `workstation` (`#58`)
+### 3.1 Actionable Checklist for Quantization on `workstation` (`#58`)
 
 **Before running the full quantization pass on dual V100 (zero `.q4rm` ABI/kernel changes!):**
 1. **Quick `blk.0 / blk.20 / blk.36` A/B (~2 min on `workstation`):** Test **post-GPTQ closed-form Hessian-weighted per-group scale refit** `s* = (wᵀ H_g q) / (qᵀ H_g q)` (keeping `scale_exp_bias=+7` and zero-scale guard intact) — keep if it improves SQNR/KL with zero regressions.
@@ -336,12 +336,12 @@ Baseline anchors from [`SPEC_HVX_QUANT.md`](../hw_quant/SPEC_HVX_QUANT.md) & Boa
 - `https://huggingface.co/airev-ae/dragonwing-iq9075-c925-c926-npu-speculative-decoding`
 
 **Official SDKs, Source Code & Documentation:**
-- Qualcomm `AIMET` LPBQ / SeqMSE / AdaRound / AdaScale / CLE / OmniQuant / SpinQuant / Encoding Spec v2.1.0:
-  - `https://github.com/quic/aimet/blob/develop/Docs/techniques/lpbq.rst`
-  - `https://github.com/quic/aimet/blob/develop/Docs/techniques/encoding_spec.rst`
-  - `https://github.com/quic/aimet/blob/develop/Docs/ptq_techniques/seq_mse.rst`
-  - `https://github.com/quic/aimet/blob/develop/Docs/ptq_techniques/adascale.rst`
-  - `https://github.com/quic/aimet/blob/develop/Docs/ptq_techniques/spinquant.rst`
+- Qualcomm `AIMET` LPBQ / SeqMSE / AdaRound / AdaScale / CLE / OmniQuant / SpinQuant / Encoding Spec v2.1.0 (`https://github.com/quic/aimet`):
+  - `https://github.com/quic/aimet/blob/develop/Docs/techniques/index.rst`
+  - `https://quic.github.io/aimet-pages/releases/latest/techniques/encoding_spec.html`
+  - `https://quic.github.io/aimet-pages/releases/latest/ptq_techniques/seq_mse.html`
+  - `https://quic.github.io/aimet-pages/releases/latest/ptq_techniques/adascale.html`
+  - `https://quic.github.io/aimet-pages/releases/latest/ptq_techniques/spinquant.html`
   - `https://github.com/quic/aimet/blob/develop/TrainingExtensions/torch/src/python/aimet_torch/quantization/affine/quantizer.py`
   - `https://github.com/quic/aimet/blob/develop/Examples/torch/quantize.py`
 - Qualcomm `GenieX`: `https://github.com/qualcomm/GenieX`

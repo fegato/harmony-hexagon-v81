@@ -33,7 +33,8 @@ USE_DOCKER=1
 STRICT_HIGH_BUGS=0
 CBMC_TIMEOUT=45
 DOCKER_IMAGE="${HARMONY_TOOLCHAIN_IMAGE:-ghcr.io/snapdragon-toolchain/arm64-android:v0.8}"
-CBMC_CACHE_VOL="${HARMONY_CBMC_VOL:-harmony_cbmc_debs}"
+CBMC_DOCKER_IMAGE="${HARMONY_CBMC_IMAGE:-ubuntu:24.04}"
+CBMC_CACHE_VOL="${HARMONY_CBMC_VOL:-}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 KEEP_TMP=0
 
@@ -62,15 +63,23 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Auto-delegate to the Snapdragon toolchain Docker image when clang is not installed
-# locally (e.g., WSL Ubuntu host) and docker is available.
+# locally (e.g., WSL Ubuntu host) and docker is available. Optional local cache volume
+# (HARMONY_CBMC_VOL) is mounted ONLY when it already exists; external users get a clean
+# apt-get cbmc install inside the container with zero private volume requirements.
 if [[ "${USE_DOCKER}" == "1" && -z "${HARMONY_IN_STATIC_DOCKER:-}" ]]; then
     if ! command -v clang >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
         echo "[static-gate] Local clang not found; delegating read-only (:ro) to Docker ${DOCKER_IMAGE}"
+        DOCKER_VOL_ARGS=(-v "${ROOT_DIR}:/repo:ro")
+        if [[ -n "${CBMC_CACHE_VOL}" ]] && docker volume inspect "${CBMC_CACHE_VOL}" >/dev/null 2>&1; then
+            DOCKER_VOL_ARGS+=(-v "${CBMC_CACHE_VOL}:/cbmc_debs:ro")
+        elif docker volume inspect "harmony_cbmc_debs" >/dev/null 2>&1; then
+            DOCKER_VOL_ARGS+=(-v "harmony_cbmc_debs:/cbmc_debs:ro")
+        fi
         exec docker run --rm \
             -e HARMONY_IN_STATIC_DOCKER=1 \
+            -e HARMONY_CBMC_IMAGE="${CBMC_DOCKER_IMAGE}" \
             -e JOBS="${JOBS}" \
-            -v "${ROOT_DIR}:/repo:ro" \
-            -v "${CBMC_CACHE_VOL}:/cbmc_debs" \
+            "${DOCKER_VOL_ARGS[@]}" \
             "${DOCKER_IMAGE}" \
             bash /repo/tests/run_static_analysis_gate.sh --no-docker "${ORIG_ARGS[@]}"
     fi
@@ -101,15 +110,32 @@ CLANG_TIDY_BIN="$(command -v clang-tidy || true)"
 SCAN_BUILD_BIN="$(command -v scan-build || command -v scan-build-21 || true)"
 CPPCHECK_BIN="$(command -v cppcheck || true)"
 
-# Inside Docker container: install cached Debian cbmc+minisat if not yet unpacked
-if [[ -n "${HARMONY_IN_STATIC_DOCKER:-}" && -z "${CBMC_BIN}" && "${RUN_CBMC}" == "1" ]]; then
-    if [[ -f /cbmc_debs/minisat.deb && -f /cbmc_debs/cbmc.deb ]]; then
-        dpkg -i /cbmc_debs/minisat.deb >/dev/null 2>&1 || true
-        dpkg -i --ignore-depends=gcc /cbmc_debs/cbmc.deb >/dev/null 2>&1 || true
-        if [[ -n "${CLANG_BIN}" && ! -e /usr/local/bin/gcc ]]; then
-            ln -sf "${CLANG_BIN}" /usr/local/bin/gcc || true
+# Resolve CBMC cleanly in priority order:
+#   1. Native `cbmc` already on PATH (zero install overhead).
+#   2. Optional local cache mount `/cbmc_debs/{minisat,cbmc}.deb` inside Docker.
+#   3. Standard Debian/Ubuntu `apt-get install -y --no-install-recommends cbmc`
+#      when running as root inside a container (portable for any external developer).
+#   4. Fallback on host with Docker available: run Stage 2 inside standard `ubuntu:24.04`
+#      container if native `cbmc` is absent.
+if [[ -z "${CBMC_BIN}" && "${RUN_CBMC}" == "1" ]]; then
+    if [[ -n "${HARMONY_IN_STATIC_DOCKER:-}" ]]; then
+        if [[ -f /cbmc_debs/minisat.deb && -f /cbmc_debs/cbmc.deb ]]; then
+            dpkg -i /cbmc_debs/minisat.deb >/dev/null 2>&1 || true
+            dpkg -i --ignore-depends=gcc /cbmc_debs/cbmc.deb >/dev/null 2>&1 || true
+            if [[ -n "${CLANG_BIN}" && ! -e /usr/local/bin/gcc ]]; then
+                ln -sf "${CLANG_BIN}" /usr/local/bin/gcc || true
+            fi
+            CBMC_BIN="$(command -v cbmc || true)"
+        elif [[ "$(id -u)" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
+            echo "[static-gate] Installing cbmc via apt-get inside container for Stage 2 proofs..."
+            if DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 \
+                && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cbmc >/dev/null 2>&1; then
+                if [[ -n "${CLANG_BIN}" && ! -e /usr/local/bin/gcc && -z "$(command -v gcc || true)" ]]; then
+                    ln -sf "${CLANG_BIN}" /usr/local/bin/gcc || true
+                fi
+                CBMC_BIN="$(command -v cbmc || true)"
+            fi
         fi
-        CBMC_BIN="$(command -v cbmc || true)"
     fi
 fi
 
@@ -182,7 +208,17 @@ CBMC_TOTAL_PROPS=0
 if [[ "${RUN_CBMC}" == "1" ]]; then
     echo ""
     echo "--- [Stage 2/3] CBMC Bounded Formal Proofs (5 Domains / 10 Harnesses) ---"
-    if [[ -z "${CBMC_BIN}" ]]; then
+    if [[ -z "${CBMC_BIN}" && "${USE_DOCKER}" == "1" && -z "${HARMONY_IN_STATIC_DOCKER:-}" ]] && command -v docker >/dev/null 2>&1; then
+        echo "[static-gate] Local cbmc not found; running Stage 2 inside standard ${CBMC_DOCKER_IMAGE} container..."
+        set +e
+        docker run --rm -e HARMONY_IN_STATIC_DOCKER=1 -v "${ROOT_DIR}:/repo:ro" "${CBMC_DOCKER_IMAGE}" \
+            bash /repo/tests/run_static_analysis_gate.sh --no-docker --skip-sanitizer --skip-analyzer --cbmc-timeout "${CBMC_TIMEOUT}"
+        cbmc_docker_rc=$?
+        set -e
+        if [[ "${cbmc_docker_rc}" -ne 0 ]]; then
+            TOTAL_FAILS=$((TOTAL_FAILS + 1))
+        fi
+    elif [[ -z "${CBMC_BIN}" ]]; then
         echo "[INFO] cbmc=unavailable in this environment — Stage 1 sanitizer contract proof executed instead."
     else
         CBMC_HARNESSES=(

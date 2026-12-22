@@ -71,11 +71,11 @@ All five Play ARM64 JNI shared libraries are audited for **`PT_LOAD p_align == 0
 
 | ARM64 Play JNI Library | Frozen Export Surface | ELF Compliance Gate |
 | :--- | :--- | :--- |
-| `libharmony_engine.so` (`src/`) | **`JNI_COUNT = 11`** (`11` `HarmonyNative_native*` + `JNI_OnLoad`/`Unload`) | `4/4 PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
-| `libharmony_image_engine.so` (`src_img/`) | **`JNI_COUNT = 6`** (`4` `HarmonyImageNative_nativeImage*` + `JNI_OnLoad`/`Unload`) | `4/4 PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
-| `libharmony_ocr_engine.so` (`src_ocr/`) | **`JNI_COUNT = 6`** (`4` `WaraqaNativeBridge_native*` + `JNI_OnLoad`/`Unload`) | `16 KB PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
-| `libharmony_reflex_engine.so` (`src_reflex/`) | **`JNI_COUNT = 17`** (Tier-0 `Qwen3.5-0.8B` Reflex multi-slot bridge) | `4/4 PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
-| `libharmony_audio_engine.so` (`src_audio/`) | **`JNI_COUNT = 9`** (`5` session/WAV + `4` zero-disk full-duplex VAD/PCM16 calls + `JNI_OnLoad`/`Unload`) | `16 KB PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
+| `libharmony_engine.so` (`src/`) | **`11` `Java_*` (`13` total exports)** (`11` `HarmonyNative_native*` + `JNI_OnLoad`/`Unload`) | `4/4 PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
+| `libharmony_image_engine.so` (`src_img/`) | **`5` `Java_*` (`7` total exports)** (`5` `HarmonyImageNative_nativeImage*` incl. `nativeImageGenerateLayered` + `JNI_OnLoad`/`Unload`) | `4/4 PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
+| `libharmony_ocr_engine.so` (`src_ocr/`) | **`7` `Java_*` (`9` total exports)** (`7` `WaraqaNativeBridge_native*` incl. `nativeExportSearchablePdf` + `JNI_OnLoad`/`Unload`) | `16 KB PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
+| `libharmony_reflex_engine.so` (`src_reflex/`) | **`17` `Java_*` (`19` total exports)** (Tier-0 `Qwen3.5-0.8B` Reflex multi-slot bridge + `JNI_OnLoad`/`Unload`) | `4/4 PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
+| `libharmony_audio_engine.so` (`src_audio/`) | **`11` `Java_*` (`11` total exports)** (`5` session/WAV + `6` zero-disk full-duplex VAD/PCM16/`50 Hz` streaming/`nativeTtsAbort`) | `16 KB PT_LOAD 0x4000`, `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH` |
 
 - Exclusive NPU transitions between `Qwen4` and `FLUX.2`/`Ming-Image` use a fail-closed `FAULT_RECONCILE` state machine that blocks dispatch until physical release is confirmed.
 - Offline full-duplex audio (`libharmony_audio_engine.so`), Waraqa OCR (`libharmony_ocr_engine.so`), and Tier-0 Reflex (`libharmony_reflex_engine.so`) execute on ARM64 CPU cores and never force a `Qwen4` NPU unload.
@@ -92,7 +92,7 @@ Power-user capabilities incompatible with Google Play Store policies are **physi
 | **Zero-Dev-Options Default** | Enabled by default (`100%` of Play features) | Identical Zero-Dev-Options default out of the box |
 | **Storage Access** | SAF + app-private storage (`0` `MANAGE_EXTERNAL_STORAGE`) | Optional opt-in `MANAGE_EXTERNAL_STORAGE` for zero-copy `/sdcard` & Termux model sharing |
 | **Advanced Mode Visibility Gate** | **Non-existent in binary** | Hidden by default; unlocked **only** when Android `Settings.Global.DEVELOPMENT_SETTINGS_ENABLED == 1` and explicitly enabled by the user |
-| **Unit Test & Lint Parity** | `400/400+` `testPlayDebugUnitTest` + `lintVitalPlayRelease` PASS | `400/400+` `testSideloadDebugUnitTest` PASS |
+| **Unit Test & Lint Parity** | `533/533` `testPlayDebugUnitTest` + `lintVitalPlayRelease` PASS | `539/539` `testSideloadDebugUnitTest` PASS |
 
 Because isolation is enforced by Gradle source sets rather than a runtime `if` flag inside shared code, Google Play static scanners and end users can independently verify that restricted sideload permissions and code paths do not exist in the Play `.aab`.
 
@@ -104,9 +104,9 @@ All three Harmony repositories publish cryptographic **SLSA Build Provenance Att
 
 | Repository | Release Attestation Workflow | Attested Release Subjects | Manifest Integrity Gate |
 | :--- | :--- | :--- | :--- |
-| **1. `harmony-hexagon-v81`** *(this repo)* | [`.github/workflows/release-attest.yml`](../.github/workflows/release-attest.yml) | `libharmony_{engine,image_engine,ocr_engine}.so`, `libq4_{dsp,img}_skel{,_v79}.so`, `q4-{npu,img,ocr}`, `SHA256SUMS.txt` | Strict fail-closed verification of every release asset against `SHA256SUMS.txt` (`0` mismatches, `0` unlisted assets) before attestation |
-| **2. `harmony-android`** | `.github/workflows/release-attest.yml` | Signed/release `.apk` / `.aab` artifacts, `ENGINE_VERSION.json`, `SHA256SUMS.txt` | Strict fail-closed `SHA256SUMS.txt` verification + `ENGINE_VERSION.json` exact SHA-256 pinning to attested Engine `v2.0.0` binaries |
-| **3. `midhatn/harmony_mcp`** | `.github/workflows/release-attest.yml` | Pure-Go `CGO_ENABLED=0` Windows/macOS/Linux `harmony-mcp` binaries & checksums | Built cleanly inside GitHub-hosted runners and attested directly from the build job via `actions/attest-build-provenance@v2` |
+| **1. `harmony-hexagon-v81`** *(this repo)* | [`.github/workflows/release-attest.yml`](../.github/workflows/release-attest.yml) | `libharmony_{engine,image_engine,ocr_engine,reflex_engine,audio_engine}.so`, `libq4_dsp_skel{,_v79,_v85}.so`, `libq4_img_skel{,_v79}.so`, `q4-{npu,img,ocr,reflex,audio}`, `SHA256SUMS.txt` | Strict fail-closed verification of every release asset against `SHA256SUMS.txt` (`0` mismatches, `0` unlisted assets) before attestation |
+| **2. `harmony-android`** | `.github/workflows/release-attest.yml` | Signed/release `.apk` / `.aab` artifacts, `ENGINE_VERSION.json`, `SHA256SUMS.txt` | Strict fail-closed `SHA256SUMS.txt` verification + `ENGINE_VERSION.json` exact SHA-256 pinning to attested Engine `v3.0.0` binaries |
+| **3. `midhatn/harmony_mcp`** | `.github/workflows/release-attest.yml` | Pure-Go `CGO_ENABLED=0` `v1.1.0` Windows/macOS/Linux `harmony-mcp` archives & `checksums.txt` | Built cleanly & verified against `checksums.txt` before Sigstore OIDC attestation via `actions/attest-build-provenance@v2` |
 
 ### End-to-End Local Artifact Verification
 

@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 MidhatN / Harmony Project Contributors
+#
+# Python dependencies required to run Harmony quantization, packing, calibration,
+# and verification suites under hw_quant/ and tools/.
+#
+# Tested with Python 3.10 - 3.12 (Linux / WSL2 / Windows / Colab CUDA).
+# For CUDA GPU acceleration (FITQ / AlphaCentauri / DFlash2 / DFly2 gates),
+# install the CUDA-matched torch wheel from https://pytorch.org/get-started/locally/
+# before running `pip install -r hw_quant/requirements.txt`.
+
+# Core tensor math, serialization & container packing (required by all packers)
+numpy>=1.26,<3.0
+torch>=2.4
+safetensors>=0.4.3
+
+# Hugging Face Hub download, tokenizers & model config loading
+huggingface-hub>=0.25.0
+transformers>=4.46.0
+tokenizers>=0.20.0
+sentencepiece>=0.2.0
+
+# Calibration datasets, OCR / audio / image I/O & reference verification
+datasets>=2.20.0
+pyarrow>=16.0.0
+Pillow>=10.3.0
+scipy>=1.13.0
+soundfile>=0.12.1
+
+# Diffusion / image pipeline & OCR model conversion helpers
+diffusers>=0.31.0
+onnx>=1.16.0
+onnxruntime>=1.18.0
+
+# Optional image quality & OCR test extras (uncomment if running eval_real_life_image_quality.py
+# or full OpenCV image fixtures in hw_quant/ocr/test_waraqa_q4ocr.py):
+# opencv-python-headless>=4.10.0
+# lpips>=0.1.4
+# facenet-pytorch>=2.6.0
+# insightface>=0.7.3
+# mediapipe>=0.10.14
+# image-reward>=1.5
+#
+# External Trellis & Post-Quant Distillation tools (installed from pinned Git commits;
+# see recipe/REPRODUCE.md on Hugging Face or REPRODUCE.md at repo root):
+#   FITQ 1.0:       git+https://github.com/Morrowmake/fitq.git@5c79229ec6
+#   AlphaCentauri:  git+https://github.com/radbrad86/fitq.git@c913cf2e22

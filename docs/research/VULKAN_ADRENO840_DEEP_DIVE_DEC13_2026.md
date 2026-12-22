@@ -57,7 +57,7 @@
    - **Cross-Queue Isolation:** Tile memory contents are ONLY visible within the **same `VkQueue`** (concurrent queues may use tile memory independently without clobbering each other).
    - **Mandatory Inter-Dispatch Barriers:** Standard `vkCmdPipelineBarrier2` (`COMPUTE_SHADER_BIT / SHADER_WRITE_BIT -> COMPUTE_SHADER_BIT / SHADER_READ_BIT`) is STILL required between producer and consumer dispatches inside the single `VkCommandBuffer` to flush SP L1 caches to HPM!
 4. **Bandwidth & Contention Advantage (Hypothesis -> Measured in Gate V5-B):**
-   - **Why it is huge for Tri-Silicon Co-Execution:** Even if intermediate MoE traffic (`d_fgu_part + d_fhq + d_fdown_i32 + d_fypair <= 6 MiB`) is small in absolute bytes per call, placing it in `VK_QCOM_tile_memory_heap` keeps **`100%` of GPU scratch writes/reads on-chip inside Adreno's `18 MB` HPM** (hundreds of GB/s on-chip bandwidth, `0` LPDDR5X bytes!) — **eliminating LPDDR5X write-turnaround bus contention with Hexagon `v81` NPU during concurrent prefill!** Exact Adreno 840 HPM vs `DEV_LOCAL` GB/s will be confirmed by `@hw-gate` Gate V5-B.
+   - **Why it is huge for Tri-Silicon Co-Execution:** Even if intermediate MoE traffic (`d_fgu_part + d_fhq + d_fdown_i32 + d_fypair <= 6 MiB`) is small in absolute bytes per call, placing it in `VK_QCOM_tile_memory_heap` keeps **`100%` of GPU scratch writes/reads on-chip inside Adreno's `18 MB` HPM** (hundreds of GB/s on-chip bandwidth, `0` LPDDR5X bytes!) — **eliminating LPDDR5X write-turnaround bus contention with Hexagon `v81` NPU during concurrent prefill!** Exact Adreno 840 HPM vs `DEV_LOCAL` GB/s will be confirmed by Hardware Gate Gate V5-B.
 
 ---
 
@@ -132,7 +132,7 @@
 
 ---
 
-## 6. Top Actionable Engineering Takeaways for Wave-11 (`@arch-spec` `#588`)
+## 6. Top Actionable Engineering Takeaways for Wave-11 (Architecture Spec `#588`)
 
 1. **Zero-Copy 3-Silicon Memory:** Import `10 × 512 MiB` `rpcmem` Tier-2 slabs via `VK_EXT_external_memory_dma_buf` (`0` ioctls, 64-bit `uvec4` BDA -> kills `fq_pick_chunk`), place `d_fxin`/`d_fmeta`/`d_fyout` in `type[6]` persistent `HOST_COH|HOST_CACHED` (`0` copy commands), and place ALL `<= 6 MiB` intermediate MoE scratch inside **ONE `VK_QCOM_tile_memory_heap` slab** bound via `vkCmdBindTileMemoryQCOM` inside a **single `VkCommandBuffer` submission** (automatic `DEV_LOCAL` fallback on early `SM8750` ROMs!).
 2. **Use Pure-INT32 `DP4A` (`dotPacked4x8EXT`) for Wave-11 4-Code MoE (`t2/t2p5/t3/t4`), Defer `coopmat` to Dense/GDN/QSA Prefill:** At `nt = 1..4`, `64×16×32` `coopmat` wastes `75–94%` of lanes and adds LDS staging; `DP4A` + `subgroupSize=64` + `subgroupRotate` FWHT-64 is zero-waste, `0-ULP`, and works identically on `SM8850` AND `SM8750`.

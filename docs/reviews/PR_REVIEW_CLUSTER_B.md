@@ -1,6 +1,6 @@
 # PR Review — Cluster B: TILE32 & FNT-i8 Matmul (`#8`, `#40`, `#44`, `#68`, `#72`, `#74`, `#76`)
 
-- **Reviewer:** `@hw-gate`
+- **Reviewer:** Hardware Gate
 - **Repository audited (READ-ONLY):** `<github-mirror>` (`origin/pr/<N>`, base commit `1ff9cfc8`)
 - **Workspace status:** `0` code edits, `0` ADB calls; **5/5 production files** (`dsp/asm/hvx_dequant_iq.S`, `dsp/asm/hvx_elem_v81.S`, `dsp/q4_matmul.c`, `dsp/moe_fused.c`, `dsp/q4_dsp_internal.h`) in `dsp\` are **100% SHA-256 byte-identical to `1ff9cfc8`** (only `dsp/tests_sim/test_kernels_sim.c` differs locally: `136,639 B` vs `127,378 B`).
 - **Empirical toolchain used (read-only inside `/tmp` in Docker):** `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` (`HEXAGON_Tools 21.0.04`, `hexagon-clang -mv81 -mhvx -mhvx-length=128B -mhmx`, `hexagon-sim --mv81`, `hexagon-llvm-objdump`, `tests/check_asm.py --strict-qf32-phi`).

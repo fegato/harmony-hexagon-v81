@@ -22,7 +22,7 @@ env:
 
 jobs:
   hygiene-and-static:
-    name: Hygiene, Static Auditors & Vulkan SPIR-V Guardrails
+    name: Hygiene, Ledger, Static Auditors & Vulkan SPIR-V Guardrails
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -36,17 +36,26 @@ jobs:
 
       - name: Run release-gate & static ASM auditor self-tests
         run: |
+          python3 -B tests/run_v30_release_gate.py --selftest
           python3 -B tests/run_v20_release_gate.py --selftest
           python3 -B tests/check_asm.py --self-test
 
-      - name: Run repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
+      - name: Run v3.0 repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
         run: |
-          python3 -B tests/run_v20_release_gate.py \
+          python3 -B tests/run_v30_release_gate.py \
             --skip-dsp \
             --skip-host \
-            --skip-unit \
-            --skip-sim \
-            --spdx-scope v20
+            --skip-asan \
+            --skip-hw-quant \
+            --spdx-scope v30
+
+      - name: Verify benchmark ledger, repetition-loop guard & cross-repo truth self-test
+        run: |
+          python3 -B tests/check_numbers_ledger.py
+          python3 -B tests/repetition_loop_guard.py --self-test
+          if [[ -f tests/verify_cross_repo_truth.py ]]; then
+            python3 -B tests/verify_cross_repo_truth.py --self-test
+          fi
 
       - name: Run Adreno Vulkan SPIR-V 1.6 G1-G4 static shader guardrails
         run: |
@@ -68,10 +77,15 @@ jobs:
           import pathlib, py_compile
           roots = [
               pathlib.Path("tests"),
+              pathlib.Path("tools"),
+              pathlib.Path("hw_quant/audio"),
+              pathlib.Path("hw_quant/dflash2_v5"),
               pathlib.Path("hw_quant/image"),
               pathlib.Path("hw_quant/ocr"),
+              pathlib.Path("hw_quant/reflex"),
               pathlib.Path("hw_quant/v6"),
               pathlib.Path("hw_quant/v7"),
+              pathlib.Path("hw_quant/video"),
           ]
           count = 0
           for r in roots:
@@ -84,9 +98,9 @@ jobs:
           PYEOF
 
   host-c11-units:
-    name: Host C11 Unit Suites (LLM, Image, OCR, Golden Ref)
+    name: Host C11 Unit Suites (All 5 Pillars + Golden Ref + Formal Contracts)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -97,28 +111,68 @@ jobs:
           clang --version | head -n 1
           python3 --version
 
-      - name: Build & run dsp/tests_sim/test_golden_host (--unit-only)
+      - name: Build & run dsp/tests_sim/test_golden_host (--unit-only, parallel single-pass)
         run: |
-          HOST_CC=clang bash dsp/build_dsp.sh host-ref
+          set -euo pipefail
+          mkdir -p dsp/build/host_obj
+          HOST_SRCS=(
+            dsp/q4_iq_tables.c
+            dsp/q4_dequant_ref.c
+            dsp/q4_fitq_ops.c
+            dsp/q4_matmul.c
+            dsp/q4_engine.c
+            dsp/deltanet_hmx.c
+            dsp/qsa_attn.c
+            dsp/moe_fused.c
+            dsp/spec_draft.c
+            dsp/spec_dfly2.c
+            dsp/vision_vit.c
+          )
+          printf '%s\n' "${HOST_SRCS[@]}" | xargs -P "$(nproc)" -I{} bash -c '
+            src="$1"
+            base="$(basename "${src}" .c)"
+            clang -O2 -std=gnu11 -fPIC -pthread \
+              -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+              -Idsp -Iinclude -c "${src}" -o "dsp/build/host_obj/${base}.o"
+          ' _ {}
+          ar rcs dsp/build/libq4_host_ref.a dsp/build/host_obj/*.o
+          clang -O2 -std=gnu11 -pthread \
+            -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+            -Idsp -Iinclude dsp/tests_sim/test_golden_host.c \
+            dsp/build/libq4_host_ref.a -lm -o dsp/build/test_golden_host
           ./dsp/build/test_golden_host --unit-only
 
-      - name: Build & run src/test_host_unit.c
+      - name: Build & run src/test_host_unit.c (LLM Host)
         run: |
           bash src/build_host.sh cpu
           ./src/build/test_host_unit
 
-      - name: Build & run src_img/test_img_host_unit.c
+      - name: Build & run src_img/test_img_host_unit.c (Image Studio)
         run: |
           bash src_img/build_img_host.sh cpu
           ./src_img/build/test_img_host_unit
 
-      - name: Build & run src_ocr/test_ocr_unit.c
+      - name: Build & run src_ocr/test_ocr_unit.c (Waraqa OCR + PDF 1.4)
         run: |
           bash src_ocr/build_ocr_host.sh cpu
           ./src_ocr/build/test_ocr_unit
 
+      - name: Build & run src_audio/test_audio_unit.c (Full-Duplex Voice)
+        run: |
+          bash src_audio/build_audio.sh cpu
+          ./src_audio/build/test_audio_unit
+
+      - name: Build & run src_reflex/test_reflex_unit.c (Tier-0 Reflex)
+        run: |
+          bash src_reflex/build_reflex_host.sh cpu
+          ./src_reflex/build/test_reflex_unit
+
+      - name: Run EG-B12 Stage 1 Formal Contracts (ASan + UBSan + Overflow + Bounds)
+        run: |
+          bash tests/run_static_analysis_gate.sh --no-docker --skip-cbmc --skip-analyzer
+
   hw-quant-python:
-    name: Python hw_quant Unit Suites (image, ocr, v6, v7)
+    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -142,19 +196,37 @@ jobs:
             --index-url https://download.pytorch.org/whl/cpu \
             torch
 
-      - name: Run hw_quant/image unit tests
+      - name: Run hw_quant/audio & lm_head W2 unit tests
         run: |
-          python3 -B hw_quant/image/test_pack_image_q4img.py
+          python3 -B -m unittest hw_quant/audio/test_q4aud_converters.py
+          python3 -B -m unittest hw_quant/test_lmhead_w2_packer.py
 
-      - name: Run hw_quant/v6 unit tests
+      - name: Run hw_quant/image & video unit tests
         run: |
-          python3 -B hw_quant/v6/test_v6_plan.py
-          python3 -B hw_quant/v6/test_v6b_kit.py
-          python3 -B hw_quant/v6/test_v6b_ws2_kit.py
+          python3 -B -m unittest hw_quant/image/test_pack_image_q4img.py
+          python3 -B -m unittest hw_quant/video/test_ltx2b_pack.py
 
-      - name: Run hw_quant/v7 unit tests
+      - name: Run hw_quant/dflash2_v5 & reflex unit tests
         run: |
-          python3 -B hw_quant/v7/test_v7_prep.py
+          for t in hw_quant/dflash2_v5/test_*.py hw_quant/reflex/test_*.py; do
+            echo "=== Running ${t} ==="
+            if grep -q "unittest.TestCase" "${t}"; then
+              python3 -B -m unittest "${t}"
+            else
+              python3 -B "${t}"
+            fi
+          done
+
+      - name: Run hw_quant/v6 & v7 unit tests
+        run: |
+          for t in hw_quant/v6/test_*.py hw_quant/v7/test_*.py; do
+            echo "=== Running ${t} ==="
+            if grep -q "unittest.TestCase" "${t}"; then
+              python3 -B -m unittest "${t}"
+            else
+              python3 -B "${t}"
+            fi
+          done
 
       - name: Run hw_quant/ocr unit & hygiene checks
         run: |

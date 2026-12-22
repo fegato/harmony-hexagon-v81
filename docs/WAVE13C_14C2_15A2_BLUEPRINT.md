@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Locked C11 ABI & VTCM Implementation Blueprint: Waves 15A-2, 13C & 14C-2
 
-**Status:** Locked Implementation Contract for `@dsp-kernels` (`dsp/`) and `@host-runtime` (`src/`)  
+**Status:** Locked Implementation Contract for DSP Kernels (`dsp/`) and Host Runtime (`src/`)  
 **Target Silicon:** Qualcomm SM8850 (`Hexagon v81`, `8×128B` HVX, `1×` Deep-HMX, `8.00 MiB` VTCM) & SM8750 (`Hexagon v79`, `6×128B` HVX, `8.00 MiB` VTCM), forward-compatible with Tier-2 `v75`/`v73` (`4×128B` HVX)  
 **ABI Compatibility:** **Strictly Zero-Struct-Change (`Q4_IPC_ABI_VERSION = 0x00010000`)** — preserves all static asserts in `include/q4_ipc.h`:
 - `sizeof(q4_ipc_ring_t) == 52096` (`<= 65536`)

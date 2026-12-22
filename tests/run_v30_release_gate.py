@@ -18,11 +18,11 @@ exclusively under /tmp):
          and 0 NG-HW-08 l2fetch instructions inside hot loops.
 
   2. All 5 Play Store ARM64 JNI .so Libraries + 5 CLIs + Vulkan vk_pb_* (G1-G4):
-       - src/build/libharmony_engine.so         (16KB PT_LOAD, 0 vendor, Java JNI=11, 13 exports)
-       - src_img/build/libharmony_image_engine.so   (16KB PT_LOAD, 0 vendor, 6 exports)
-       - src_ocr/build/libharmony_ocr_engine.so     (16KB PT_LOAD, 0 vendor, 6 exports)
+       - src/build/libharmony_engine.so             (16KB PT_LOAD, 0 vendor, Java JNI=11, 13 exports)
+       - src_img/build/libharmony_image_engine.so   (16KB PT_LOAD, 0 vendor, Java JNI=5, 7 exports)
+       - src_ocr/build/libharmony_ocr_engine.so     (16KB PT_LOAD, 0 vendor, Java JNI=7, 9 exports)
        - src_reflex/build/libharmony_reflex_engine.so (16KB PT_LOAD, 0 vendor, Java JNI=17, 19 exports)
-       - src_audio/build/libharmony_audio_engine.so (16KB PT_LOAD, 0 vendor, Java JNI=9)
+       - src_audio/build/libharmony_audio_engine.so (16KB PT_LOAD, 0 vendor, Java JNI=11)
        - CLIs: q4-npu (allowlists libcdsprpc.so), q4-img, q4-ocr, q4-reflex, q4-audio.
        - Full Vulkan vk_pb_* GLSL + SPIR-V 1.6 G1-G4 guardrails.
 
@@ -80,8 +80,37 @@ from run_v20_release_gate import (  # noqa: E402
 )
 
 # ---------------------------------------------------------------------------
+# Cross-Platform POSIX Shell Helper (Native Linux/macOS bash or Windows WSL)
+# ---------------------------------------------------------------------------
+
+def _to_posix_path(path: Path) -> str:
+    """Convert repo path to POSIX string: native on Linux/macOS, /mnt/<drive>/... on Windows."""
+    if os.name == "nt":
+        return win_to_wsl_path(path)
+    return path.resolve().as_posix()
+
+
+def _posix_bash_argv(bash_cmd: str) -> List[str]:
+    """Build argv for running bash_cmd natively on POSIX or via WSL on Windows."""
+    if os.name == "nt":
+        distro = os.environ.get("HARMONY_WSL_DISTRO", "").strip() or WSL_DISTRO
+        return ["wsl", "-d", distro, "--", "bash", "-c", bash_cmd]
+    return ["bash", "-c", bash_cmd]
+
+
+# ---------------------------------------------------------------------------
 # v3.0 Frozen ABI & Hygiene Constants
 # ---------------------------------------------------------------------------
+
+V30_FROZEN_IMAGE_JNI_EXPORTS: Set[str] = FROZEN_IMAGE_JNI_EXPORTS | {
+    "Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageGenerateLayered",
+}
+
+V30_FROZEN_OCR_JNI_EXPORTS: Set[str] = FROZEN_OCR_JNI_EXPORTS | {
+    "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInitEx",
+    "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeSetUthmaniNormalize",
+    "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf",
+}
 
 FROZEN_REFLEX_JNI_EXPORTS: Set[str] = {
     "JNI_OnLoad",
@@ -115,6 +144,8 @@ FROZEN_AUDIO_JAVA_EXPORTS: Set[str] = {
     "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadReset",
     "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16",
     "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16",
+    "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming",
+    "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort",
 }
 
 V30_DSP_TARGETS: Tuple[Tuple[str, str, str, str, str, bool], ...] = (
@@ -143,11 +174,15 @@ V30_SPDX_PREFIXES: Tuple[str, ...] = (
     "hw_quant/pack_lmhead_w2_fwht128_sidecar.py",
     "hw_quant/lm_head_sketch_ceiling.py",
     "src/shaders/vk_pb_",
+    "tests/formal/",
     "tests/fuzz/",
     "tests/run_asan_ubsan_gate.sh",
+    "tests/run_phone_bench.ps1",
+    "tests/run_static_analysis_gate.sh",
     "tests/run_v20_release_gate.py",
     "tests/run_v30_release_gate.py",
     "tests/test_video_mrope_q4v1.c",
+    "tests/verify_cross_repo_truth.py",
 )
 
 V30_EXTRA_BINARY_EXTENSIONS: Set[str] = {
@@ -245,7 +280,7 @@ def evaluate_v30_dsp_report(
 
 def run_v30_dsp_audits_docker(repo_root: Path) -> List[CheckResult]:
     """Run check_asm.py --self-test + all 5 Hexagon ELFs in a single read-only Docker container."""
-    wsl_repo = win_to_wsl_path(repo_root)
+    posix_repo = _to_posix_path(repo_root)
     payload = {
         "targets": [
             {
@@ -309,13 +344,13 @@ print("<<<V30_DSP_JSON_END>>>")
     b64 = base64.b64encode(driver.encode("utf-8")).decode("ascii")
     payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
     bash_cmd = (
-        f"docker run --rm -v {wsl_repo}:/work:ro {DOCKER_IMAGE} bash -c "
+        f"docker run --rm -v '{posix_repo}':/work:ro {DOCKER_IMAGE} bash -c "
         f"'export PATH=\"{DOCKER_HEXAGON_BIN}:$PATH\"; "
         f"python3 -B -c \"import base64,sys; exec(base64.b64decode(sys.argv[1]).decode())\" "
         f"{b64} {payload_b64}'"
     )
     proc = subprocess.run(
-        ["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", bash_cmd],
+        _posix_bash_argv(bash_cmd),
         capture_output=True,
         text=True,
         timeout=240,
@@ -377,7 +412,7 @@ print("<<<V30_DSP_JSON_END>>>")
 
 def audit_audio_jni_elf_bytes(label: str, data: bytes) -> CheckResult:
     """Audit libharmony_audio_engine.so allowing optional JNI_OnLoad/JNI_OnUnload
-    while strictly enforcing exact 9 Java_com_harmony_qwen4_service_HarmonyAudioNative_* exports."""
+    while strictly enforcing exact 11 Java_com_harmony_qwen4_service_HarmonyAudioNative_* exports."""
     base_res = audit_arm64_elf_bytes(
         label=label,
         data=data,
@@ -410,7 +445,7 @@ def audit_audio_jni_elf_bytes(label: str, data: bytes) -> CheckResult:
     base_res.details["leaked_exports"] = leaked
     base_res.passed = len(failures) == 0
     base_res.failures = failures
-    base_res.summary = f"{base_res.summary} JNI_COUNT={len(java_exports)}/9"
+    base_res.summary = f"{base_res.summary} JNI_COUNT={len(java_exports)}/{len(FROZEN_AUDIO_JAVA_EXPORTS)}"
     return base_res
 
 
@@ -454,13 +489,13 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
         (
             "src_img/build/libharmony_image_engine.so",
             "libharmony_image_engine.so",
-            FROZEN_IMAGE_JNI_EXPORTS,
+            V30_FROZEN_IMAGE_JNI_EXPORTS,
             "Java_com_harmony_qwen4_service_HarmonyImageNative_",
         ),
         (
             "src_ocr/build/libharmony_ocr_engine.so",
             "libharmony_ocr_engine.so",
-            FROZEN_OCR_JNI_EXPORTS,
+            V30_FROZEN_OCR_JNI_EXPORTS,
             "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_",
         ),
         (
@@ -483,7 +518,7 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
             )
         )
 
-    # 5th Play JNI lib: libharmony_audio_engine.so (exact 9 Java_* symbols)
+    # 5th Play JNI lib: libharmony_audio_engine.so (exact 11 Java_* symbols)
     aud_rel = "src_audio/build/libharmony_audio_engine.so"
     aud_p = repo_root / aud_rel
     if not aud_p.is_file():
@@ -533,15 +568,15 @@ def run_asan_ubsan_fuzz_gate(
     fuzz_iters: int = 2000,
     libfuzzer_runs: int = 0,
 ) -> CheckResult:
-    wsl_repo = win_to_wsl_path(repo_root)
+    posix_repo = _to_posix_path(repo_root)
     cmd_str = (
-        f"bash {wsl_repo}/tests/run_asan_ubsan_gate.sh "
+        f"cd '{posix_repo}' && bash '{posix_repo}/tests/run_asan_ubsan_gate.sh' "
         f"--suites host,img,ocr,reflex,audio,fuzz --fuzz-iters {int(fuzz_iters)}"
     )
     if libfuzzer_runs > 0:
         cmd_str += f" --libfuzzer-runs {int(libfuzzer_runs)}"
     proc = subprocess.run(
-        ["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", cmd_str],
+        _posix_bash_argv(cmd_str),
         capture_output=True,
         text=True,
         timeout=600,
@@ -608,18 +643,18 @@ def run_v30_hw_quant_tests(repo_root: Path) -> List[CheckResult]:
 
 
 def run_optional_dsp_golden_and_video(repo_root: Path) -> List[CheckResult]:
-    wsl_repo = win_to_wsl_path(repo_root)
+    posix_repo = _to_posix_path(repo_root)
     results: List[CheckResult] = []
 
     # 1. tests/test_video_mrope_q4v1.c
     vid_cmd = (
-        f"gcc -O2 -std=c11 -Wall -Wextra -Werror -I{wsl_repo}/include -I{wsl_repo}/src "
-        f"{wsl_repo}/tests/test_video_mrope_q4v1.c {wsl_repo}/src/vision_enc.c "
+        f"gcc -O2 -std=c11 -Wall -Wextra -Werror -I'{posix_repo}/include' -I'{posix_repo}/src' "
+        f"'{posix_repo}/tests/test_video_mrope_q4v1.c' '{posix_repo}/src/vision_enc.c' "
         f"-lm -pthread -o /tmp/v30_test_video_mrope_$$ && "
         f"/tmp/v30_test_video_mrope_$$; RC=$?; rm -f /tmp/v30_test_video_mrope_$$; exit $RC"
     )
     p_vid = subprocess.run(
-        ["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", vid_cmd],
+        _posix_bash_argv(vid_cmd),
         capture_output=True, text=True, timeout=60,
     )
     vid_out = (p_vid.stdout or "") + "\n" + (p_vid.stderr or "")
@@ -635,12 +670,12 @@ def run_optional_dsp_golden_and_video(repo_root: Path) -> List[CheckResult]:
 
     # 2. dsp/build/test_golden_host --unit-only inside :ro Docker
     gold_cmd = (
-        f"docker run --rm -v {wsl_repo}:/work:ro {DOCKER_IMAGE} bash -c "
+        f"docker run --rm -v '{posix_repo}':/work:ro {DOCKER_IMAGE} bash -c "
         f"'/work/dsp/build/test_golden_host --unit-only > /tmp/g.log 2>&1; RC=$?; "
         f"grep -E \"49A|49B|49C|UNIT SUMMARY|FAIL\" /tmp/g.log || true; exit $RC'"
     )
     p_gold = subprocess.run(
-        ["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", gold_cmd],
+        _posix_bash_argv(gold_cmd),
         capture_output=True, text=True, timeout=600,
     )
     g_out = (p_gold.stdout or "") + "\n" + (p_gold.stderr or "")
@@ -759,22 +794,54 @@ def run_selftest() -> int:
         "DSP v85 non-zero hazard caught",
     )
 
-    # 2. Audio JNI (JNI=9 exact) & Reflex JNI (JNI=17+2=19 exact)
+    # 2. Audio JNI (JNI=11 exact), Image JNI (7 exact), OCR JNI (9 exact) & Reflex JNI (19 exact)
     good_aud = v20._make_synthetic_elf64(
         needed=("libc.so", "libm.so", "liblog.so"),
         soname="libharmony_audio_engine.so",
         exports=sorted(FROZEN_AUDIO_JAVA_EXPORTS),
     )
     ra1 = audit_audio_jni_elf_bytes("libharmony_audio_engine.so", good_aud)
-    expect(ra1.passed and ra1.details["audio_java_jni_count"] == 9, "Audio JNI=9 clean PASS")
+    expect(ra1.passed and ra1.details["audio_java_jni_count"] == 11, "Audio JNI=11 clean PASS")
 
     bad_aud = v20._make_synthetic_elf64(
         needed=("libc.so", "libm.so", "liblog.so"),
         soname="libharmony_audio_engine.so",
-        exports=sorted(FROZEN_AUDIO_JAVA_EXPORTS - {"Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadStep"}),
+        exports=sorted(FROZEN_AUDIO_JAVA_EXPORTS - {"Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort"}),
     )
     ra2 = audit_audio_jni_elf_bytes("libharmony_audio_engine.so", bad_aud)
-    expect(not ra2.passed, "Audio JNI=8 missing nativeVadStep caught")
+    expect(not ra2.passed, "Audio JNI=10 missing nativeTtsAbort caught")
+
+    good_img = v20._make_synthetic_elf64(
+        needed=("libc.so", "libm.so", "liblog.so", "libdl.so"),
+        soname="libharmony_image_engine.so",
+        exports=sorted(V30_FROZEN_IMAGE_JNI_EXPORTS),
+    )
+    ri1 = audit_arm64_elf_bytes(
+        "libharmony_image_engine.so",
+        good_img,
+        NDK_SYSTEM_NEEDED,
+        True,
+        "libharmony_image_engine.so",
+        V30_FROZEN_IMAGE_JNI_EXPORTS,
+        "Java_com_harmony_qwen4_service_HarmonyImageNative_",
+    )
+    expect(ri1.passed and len(V30_FROZEN_IMAGE_JNI_EXPORTS) == 7, "Image JNI=7 clean PASS")
+
+    good_ocr = v20._make_synthetic_elf64(
+        needed=("libc.so", "libm.so", "liblog.so", "libdl.so"),
+        soname="libharmony_ocr_engine.so",
+        exports=sorted(V30_FROZEN_OCR_JNI_EXPORTS),
+    )
+    ro1 = audit_arm64_elf_bytes(
+        "libharmony_ocr_engine.so",
+        good_ocr,
+        NDK_SYSTEM_NEEDED,
+        True,
+        "libharmony_ocr_engine.so",
+        V30_FROZEN_OCR_JNI_EXPORTS,
+        "Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_",
+    )
+    expect(ro1.passed and len(V30_FROZEN_OCR_JNI_EXPORTS) == 9, "OCR JNI=9 clean PASS")
 
     good_ref = v20._make_synthetic_elf64(
         needed=("libc.so", "libm.so", "liblog.so", "libdl.so"),
@@ -791,6 +858,13 @@ def run_selftest() -> int:
         "Java_com_harmony_qwen4_reflex_ReflexNativeBridge_",
     )
     expect(rr1.passed, "Reflex JNI=19 clean PASS")
+
+    # 2b. Cross-platform shell helper sanity check
+    bash_argv = _posix_bash_argv("echo ok")
+    expect(
+        (os.name == "nt" and bash_argv[0] == "wsl") or (os.name != "nt" and bash_argv[0] == "bash"),
+        f"Cross-platform bash helper matches host OS ({os.name})",
+    )
 
     # 3. Hygiene self-scan on tests/run_v30_release_gate.py, tests/run_asan_ubsan_gate.sh,
     #    and tests/fuzz/fuzz_containers_and_http.c

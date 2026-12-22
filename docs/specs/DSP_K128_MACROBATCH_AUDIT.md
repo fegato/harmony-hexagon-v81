@@ -190,9 +190,9 @@ To enable Wave-11B's dependency-free dual-chip pipeline (`a2_hmx(s+1) || a3_gpu(
 
 Execute in strict order once Wave-11A-1 (`#601`) live silicon A/B clears `>= 95 tok/s` `P=2000`:
 
-1. **`include/q4_ipc.h` (`@arch-spec` / coordinated ABI bump):**
+1. **`include/q4_ipc.h` (Architecture Spec / coordinated ABI bump):**
    - Bump `Q4_MAX_BATCH_K` `64u -> 128u` (`0` struct-size changes to `q4_cmd_t`, `q4_cpl_t`, `q4_miss_entry_t`, `q4_miss_mailbox_t`).
-2. **`dsp/` Core `K=128` Enablement (`@dsp-kernels`, ~180 LOC across 4 files):**
+2. **`dsp/` Core `K=128` Enablement (DSP Kernels, ~180 LOC across 4 files):**
    - **`dsp/q4_dsp_internal.h`:** Add `float hc_inj_buf[Q4_MAX_BATCH_K * Q4_HC_STREAMS];` & `uint16_t moe_slot_mask[Q4_MAX_BATCH_K];` to `q4_engine_ctx_t` (keeps `q4_moe_layer_forward` `<= 3,648 B` and `q4_engine_run_layer` `<= 400 B`).
    - **`dsp/q4_engine.c`:**
      - Cap `buf_hn` (`2 x 64`), `buf_hc_u` (`512 KiB`), and `buf_fwht_rot` (`512 KiB`) in `q4_engine_init`; allocate `buf_qkvz` + `buf_tmp_a` as one contiguous `10 MiB` block so `y_slots` (`8 MiB`) aliases zero-cost (`31.50 MiB` total CDSP heap at `K=128`!).
@@ -206,7 +206,7 @@ Execute in strict order once Wave-11A-1 (`#601`) live silicon A/B clears `>= 95 
      - Add 6-line `rem == 3 -> pad-to-k4` strip padding in `moe_run_fitq_hit_pipe` & `q4_fitq_ops.c` (**free `-6.7%..-12.3%` NPU `FITQ32` compute win!**).
    - **`dsp/spec_draft.c`:** Chunk `q4_spec_mtp_catchup` in `<= 64`-tok sub-passes when `K > 64` so capped `buf_hn` (`2 x 64`) never overflows.
    - **`dsp/tests_sim/test_golden_host.c`:** Add `run_arm28a_k128_unit()` verifying `K=128` `FITQ32` GPU peel (`pct=50%`, `t in 0..127` via `cw[]`), `rem == 3 -> pad-to-k4` bit-exactness, `K=128` GDN/QSA/`4KVP` 2-page eviction, and strict `K < 16` decode guard (`0` peel, `0.00e+00` diff).
-3. **`src/` Host Partner (`@host-runtime`):**
+3. **`src/` Host Partner (Host Runtime):**
    - Bump `Q4_LIVE_MAX_BATCH_K` `64u -> 128u` (`+9.06 MiB` Tier-1 VA), enable Stage-4 `accum_mode` sub-batching in `src/tier2_gpu_vk.c` (`0` HPM expansion beyond `9.27 MiB`), and set auto `layer_slice = 5` for `K >= 128` on `v79` / cold-UFS regimes.
 4. **6-Gate Verification (`v81` + `v79`):**
    - `host-ref` (`8T`/`6T`/`1T` `total_fails=0`), `hexagon-sim` (`v81` + `v79` `fails=0`), `test_fitq_sim` (`v81` + `v79` `fails=0`), `check_asm.py --strict-needed --strict-qf32-phi --max-frame-bytes 4096` (`q4_qsa_layer_forward <= 512 B`, `q4_moe_layer_forward <= 3,648 B`, `PURE_HMX_AUDIT_6_OF_6=PASS`), `0` warnings, `HYGIENE_LEAKS=0`.

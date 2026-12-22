@@ -963,12 +963,12 @@
       "model_pack": "Harmony Engine v3.0.0 (tests/formal/cbmc_contracts.c)",
       "hw_target": "Clang 21.1.8 ASan+UBSan+Integer-Overflow+Bounds",
       "metric": "egb12_clang_sanitizer_assertions",
-      "value": 3510875,
+      "value": 3524285,
       "unit": "assertions",
-      "condition": "EG-B12 Stage 1 formal contract sanitizer run: 3,510,875 sanitizer assertions passed, 0 failed, 0 warnings",
+      "condition": "EG-B12 Stage 1 formal contract sanitizer run: 3,524,285 sanitizer assertions passed, 0 failed, 0 warnings",
       "verified_date": "2026-12-22",
       "source_doc": "docs/SCORECARD.md",
-      "verbatim_token": "3,510,875 sanitizer assertions"
+      "verbatim_token": "3,524,285 sanitizer assertions"
     },
     {
       "id": "v30_egb12_clang_static_analyzer_tus",

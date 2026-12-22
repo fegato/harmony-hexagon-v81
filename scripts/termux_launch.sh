@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
-# termux_launch.sh - Harmony Qwen4-35B-A3B Android 16 Termux & adb shell launcher
+# SPDX-License-Identifier: Apache-2.0
+# termux_launch.sh - Harmony v3.0.0 Qwen4-35B-A3B Android 16 Termux & adb shell launcher
 #
 # Android 16 SELinux + native F2FS layout:
 #   - Executables (q4-npu, libq4_dsp_skel.so):  $HOME/harmony/
@@ -123,6 +124,8 @@ fi
 MODEL_FILE=""
 ENGRAM_FILE=""
 DFLASH2_FILE=""
+DFLY2_FILE=""
+LMHEAD_W2_FILE=""
 VISION_FILE=""
 PROFILE_FILE=""
 TOK_FILE=""
@@ -131,13 +134,21 @@ detect_assets() {
     MODEL_FILE=""
     ENGRAM_FILE=""
     DFLASH2_FILE=""
+    DFLY2_FILE=""
+    LMHEAD_W2_FILE=""
     VISION_FILE=""
     PROFILE_FILE=""
     TOK_FILE=""
     [ -d "${MODEL_DIR}" ] || return 0
 
-    # 1. Main .q4rm priority: Qwen4-35B-A3B-Harmony-V4*.q4rm -> qwen4_rm11_V3_bal_11g.q4rm -> *.q4rm
-    MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "Qwen4-35B-A3B-Harmony-V4*.q4rm")"
+    # 1. Main .q4rm priority: Harmony V6-B AC -> V5-A -> V4 -> V3_bal_11g -> *.q4rm
+    MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "Qwen4-35B-A3B-Harmony-V6B*.q4rm")"
+    if [ -z "${MODEL_FILE}" ]; then
+        MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "Qwen4-35B-A3B-Harmony-V5A*.q4rm")"
+    fi
+    if [ -z "${MODEL_FILE}" ]; then
+        MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "Qwen4-35B-A3B-Harmony-V4*.q4rm")"
+    fi
     if [ -z "${MODEL_FILE}" ] && [ -f "${MODEL_DIR}/qwen4_rm11_V3_bal_11g.q4rm" ]; then
         MODEL_FILE="${MODEL_DIR}/qwen4_rm11_V3_bal_11g.q4rm"
     fi
@@ -145,29 +156,53 @@ detect_assets() {
         MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "*.q4rm")"
     fi
 
-    # 2. Engram priority: engram_page4k_i8.q4e2 -> engram_bf16.q4e
-    if [ -f "${MODEL_DIR}/engram_page4k_i8.q4e2" ]; then
+    # 2. Engram priority: engram_page4k_q4.q4e2 (v3.0.0 default) -> engram_page4k_i8.q4e2 -> engram_bf16.q4e
+    if [ -f "${MODEL_DIR}/engram_page4k_q4.q4e2" ]; then
+        ENGRAM_FILE="${MODEL_DIR}/engram_page4k_q4.q4e2"
+    elif [ -f "${MODEL_DIR}/engram_page4k_i8.q4e2" ]; then
         ENGRAM_FILE="${MODEL_DIR}/engram_page4k_i8.q4e2"
     elif [ -f "${MODEL_DIR}/engram_bf16.q4e" ]; then
         ENGRAM_FILE="${MODEL_DIR}/engram_bf16.q4e"
     fi
 
-    # 3. DFlash2 drafter: dflash2_oceanz_hvx_w4q8.q4d -> *.q4d
-    if [ -f "${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d" ]; then
-        DFLASH2_FILE="${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d"
+    # 3. C2A 2-bit FWHT-128 LM-head sidecar (--lm-head-w2): V6-B -> V5-A -> lm_head_2bit*.q4sc
+    if [ -f "${MODEL_DIR}/lm_head_2bit_fwht128_v6b.q4sc" ]; then
+        LMHEAD_W2_FILE="${MODEL_DIR}/lm_head_2bit_fwht128_v6b.q4sc"
+    elif [ -f "${MODEL_DIR}/lm_head_2bit_fwht128_v5a.q4sc" ]; then
+        LMHEAD_W2_FILE="${MODEL_DIR}/lm_head_2bit_fwht128_v5a.q4sc"
     else
-        DFLASH2_FILE="$(pick_first_glob "${MODEL_DIR}" "*.q4d")"
+        LMHEAD_W2_FILE="$(pick_first_glob "${MODEL_DIR}" "lm_head_2bit*.q4sc")"
     fi
 
-    # 4. Vision encoder: qwen4_vision_q8.q4v -> *.q4v
+    # 4. DFlash2 drafter (--dflash2): V6-B W4Q8 -> V6-B FITQ -> OceanZ W4Q8 -> dflash2*.q4d
+    if [ -f "${MODEL_DIR}/dflash2_harmony_v6b_ac_swift_w4q8.q4d" ]; then
+        DFLASH2_FILE="${MODEL_DIR}/dflash2_harmony_v6b_ac_swift_w4q8.q4d"
+    elif [ -f "${MODEL_DIR}/dflash2_v6b_ac_swift_fitq_t4_hmx20.q4d" ]; then
+        DFLASH2_FILE="${MODEL_DIR}/dflash2_v6b_ac_swift_fitq_t4_hmx20.q4d"
+    elif [ -f "${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d" ]; then
+        DFLASH2_FILE="${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d"
+    else
+        DFLASH2_FILE="$(pick_first_glob "${MODEL_DIR}" "dflash2*.q4d")"
+    fi
+
+    # 5. DFly2 zero-KV QSA drafter (--dfly2): Shisuiki v2 (primary v3.0.0) -> dfly2*.q4d
+    if [ -f "${MODEL_DIR}/dfly2_shisuiki_v2_hc3_w4.q4d" ]; then
+        DFLY2_FILE="${MODEL_DIR}/dfly2_shisuiki_v2_hc3_w4.q4d"
+    else
+        DFLY2_FILE="$(pick_first_glob "${MODEL_DIR}" "dfly2*.q4d")"
+    fi
+
+    # 6. Vision encoder: qwen4_vision_q8.q4v -> *.q4v
     if [ -f "${MODEL_DIR}/qwen4_vision_q8.q4v" ]; then
         VISION_FILE="${MODEL_DIR}/qwen4_vision_q8.q4v"
     else
         VISION_FILE="$(pick_first_glob "${MODEL_DIR}" "*.q4v")"
     fi
 
-    # 5. Expert frequency profile & tokenizer
-    if [ -f "${MODEL_DIR}/expert_freq_40x256.q4p" ]; then
+    # 7. Expert frequency profile & tokenizer
+    if [ -f "${MODEL_DIR}/expert_profile_40x256.q4p" ]; then
+        PROFILE_FILE="${MODEL_DIR}/expert_profile_40x256.q4p"
+    elif [ -f "${MODEL_DIR}/expert_freq_40x256.q4p" ]; then
         PROFILE_FILE="${MODEL_DIR}/expert_freq_40x256.q4p"
     fi
     if [ -f "${MODEL_DIR}/tokenizer.q4t" ]; then
@@ -190,12 +225,14 @@ run_q4_npu() {
 
     # Build argument list safely preserving spaces via positional parameters
     _user_count=$#
-    [ -n "${MODEL_FILE}" ]   && set -- "$@" --model "${MODEL_FILE}"
-    [ -n "${ENGRAM_FILE}" ]  && set -- "$@" --engram "${ENGRAM_FILE}"
-    [ -n "${TOK_FILE}" ]     && set -- "$@" --tokenizer "${TOK_FILE}"
-    [ -n "${DFLASH2_FILE}" ] && set -- "$@" --dflash2 "${DFLASH2_FILE}"
-    [ -n "${VISION_FILE}" ]  && set -- "$@" --vision "${VISION_FILE}"
-    [ -n "${PROFILE_FILE}" ] && set -- "$@" --expert-profile "${PROFILE_FILE}"
+    [ -n "${MODEL_FILE}" ]     && set -- "$@" --model "${MODEL_FILE}"
+    [ -n "${ENGRAM_FILE}" ]    && set -- "$@" --engram "${ENGRAM_FILE}"
+    [ -n "${TOK_FILE}" ]       && set -- "$@" --tokenizer "${TOK_FILE}"
+    [ -n "${LMHEAD_W2_FILE}" ] && set -- "$@" --lm-head-w2 "${LMHEAD_W2_FILE}"
+    [ -n "${DFLASH2_FILE}" ]   && set -- "$@" --dflash2 "${DFLASH2_FILE}"
+    [ -n "${DFLY2_FILE}" ]     && set -- "$@" --dfly2 "${DFLY2_FILE}"
+    [ -n "${VISION_FILE}" ]    && set -- "$@" --vision "${VISION_FILE}"
+    [ -n "${PROFILE_FILE}" ]   && set -- "$@" --expert-profile "${PROFILE_FILE}"
 
     # Rotate detected defaults BEFORE user args so user flags override defaults cleanly!
     _total=$#
@@ -282,7 +319,9 @@ cmd_serve() {
     echo "[harmony]   Binary       : ${BIN:-<missing>}"
     echo "[harmony]   Model        : ${MODEL_FILE:-<missing>}"
     echo "[harmony]   Engram       : ${ENGRAM_FILE:-none}"
+    echo "[harmony]   LM-Head W2   : ${LMHEAD_W2_FILE:-none}"
     echo "[harmony]   DFlash2      : ${DFLASH2_FILE:-none}"
+    echo "[harmony]   DFly2        : ${DFLY2_FILE:-none}"
     echo "[harmony]   Vision       : ${VISION_FILE:-none}"
     echo "[harmony]   Web UI       : http://${HOST}:${PORT}/"
     if [ "${HOST}" = "0.0.0.0" ]; then
@@ -302,8 +341,12 @@ cmd_serve() {
     else
         set -- --serve --host "${HOST}" --port "${PORT}" "$@"
     fi
-    if [ -n "${DFLASH2_FILE}" ]; then
+    if [ -n "${DFLASH2_FILE}" ] && [ -n "${DFLY2_FILE}" ]; then
+        set -- --spec auto "$@"
+    elif [ -n "${DFLASH2_FILE}" ]; then
         set -- --spec dflash2 "$@"
+    elif [ -n "${DFLY2_FILE}" ]; then
+        set -- --spec dfly2 "$@"
     fi
 
     if [ "${WAKE_HELD}" -eq 1 ]; then
@@ -318,8 +361,12 @@ cmd_serve() {
 
 cmd_chat() {
     detect_assets
-    if [ -n "${DFLASH2_FILE}" ]; then
+    if [ -n "${DFLASH2_FILE}" ] && [ -n "${DFLY2_FILE}" ]; then
+        set -- --spec auto -i "$@"
+    elif [ -n "${DFLASH2_FILE}" ]; then
         set -- --spec dflash2 -i "$@"
+    elif [ -n "${DFLY2_FILE}" ]; then
+        set -- --spec dfly2 -i "$@"
     else
         set -- -i "$@"
     fi
@@ -435,7 +482,9 @@ cmd_doctor() {
         OK=0
     fi
     echo "  [INFO] Engram (.q4e2/.q4e) : ${ENGRAM_FILE:-not found}"
+    echo "  [INFO] LM-Head W2 (.q4sc)  : ${LMHEAD_W2_FILE:-not found}"
     echo "  [INFO] DFlash2 (.q4d)      : ${DFLASH2_FILE:-not found}"
+    echo "  [INFO] DFly2 (.q4d)        : ${DFLY2_FILE:-not found}"
     echo "  [INFO] Vision (.q4v)       : ${VISION_FILE:-not found}"
     echo "  [INFO] Profile (.q4p)      : ${PROFILE_FILE:-not found}"
     echo "  [INFO] Tokenizer (.q4t)    : ${TOK_FILE:-not found}"

@@ -3,9 +3,9 @@
 - **Date:** 2026-12-08
 - **Target Architecture:** Harmony (`Qwen4-35B-A3B` — hybrid Gated DeltaNet + QSA + HC + `41 GB` Engram + `40×256` MoE) on **Redmagic 11 Pro (`SM8850` / Hexagon v81, `16 GB` LPDDR5X, UFS 4.1)**
 - **Companion Docs (Non-Duplicated Scope):**
-  - [HYPER_INFERENCE_RESEARCH_2026.md](file:///docs/HYPER_INFERENCE_RESEARCH_2026.md) — already covers `NVIDIA/hyperflare-inference` internals, Apple M4/M5 + ANE, AMD Strix Halo, `Tandem` (`2610.26660`), `PhaseGate` (`2610.04537`), `Tideway` (`2611.14848`), `StrataFlux` (`2611.08363`), `Ripple` (`2611.01067`), `TileWeave` (`2611.00408`), `FATE` (`2502.12224`), `SP-MoE` (`2510.10302`), `Specter` (`2511.14102`), and `llama.cpp#25294`/`#33235`.
-  - [HEXAGON_V81_QUANT_SURVEY.md](file:///docs/HEXAGON_V81_QUANT_SURVEY.md) — already covers Hugging Face Hexagon-v81 repo inventory, LPBQ byte math, SmoothQuant/SpinQuant/SeqMSE rounding, and layer sensitivity.
-  - [HW_GATE_REPORT.md](file:///probe/HW_GATE_REPORT.md) — source of truth for all measured `SM8850` silicon constraints (`#25`, `#51`, `#62`).
+  - [HYPER_INFERENCE_RESEARCH_2026.md](../HYPER_INFERENCE_RESEARCH_2026.md) — already covers `NVIDIA/hyperflare-inference` internals, Apple M4/M5 + ANE, AMD Strix Halo, `Tandem` (`2610.26660`), `PhaseGate` (`2610.04537`), `Tideway` (`2611.14848`), `StrataFlux` (`2611.08363`), `Ripple` (`2611.01067`), `TileWeave` (`2611.00408`), `FATE` (`2502.12224`), `SP-MoE` (`2510.10302`), `Specter` (`2511.14102`), and `llama.cpp#25294`/`#33235`.
+  - [HEXAGON_V81_QUANT_SURVEY.md](../HEXAGON_V81_QUANT_SURVEY.md) — already covers Hugging Face Hexagon-v81 repo inventory, LPBQ byte math, SmoothQuant/SpinQuant/SeqMSE rounding, and layer sensitivity.
+  - [HW_GATE_REPORT.md](../../probe/HW_GATE_REPORT.md) — source of truth for all measured `SM8850` silicon constraints (`#25`, `#51`, `#62`).
 - **This Document's Scope:** Deep live survey of **56 unique peer-reviewed/arXiv papers** (`53` unique arXiv IDs + `Sereno` OSDI'26, `ArkVale` OpenReview, `TwinPilots` ACM DOI) and **31 unique GitHub repositories** (plus exact PRs/issues) across **Intel Lunar/Arrow/Panther Lake**, **non-Apple mobile/edge SoCs** (Qualcomm, MediaTek, Google Tensor, Samsung Exynos, Rockchip), **NVIDIA unified-memory stacks beyond Hyperflare**, and **2025–Dec 2026 academic systems literature**, synthesized into **10 strictly novel transfer recommendations** (zero overlap with `HYPER_INFERENCE_RESEARCH_2026.md` §7).
 
 ---
@@ -139,7 +139,7 @@
 
 ## 3. NVIDIA Unified-Memory & Beyond-Hyperflare Systems
 
-*(Companion doc [HYPER_INFERENCE_RESEARCH_2026.md](file:///docs/HYPER_INFERENCE_RESEARCH_2026.md) §1 already dissected `NVIDIA/hyperflare-inference`. Below covers the rest of the NVIDIA unified-memory hardware and upstream serving PRs.)*
+*(Companion doc [HYPER_INFERENCE_RESEARCH_2026.md](../HYPER_INFERENCE_RESEARCH_2026.md) §1 already dissected `NVIDIA/hyperflare-inference`. Below covers the rest of the NVIDIA unified-memory hardware and upstream serving PRs.)*
 
 ### 3.1 Single-Pool LPDDR5X: DGX Spark (`GB10`) & Jetson AGX Thor (`T5000`)
 - **DGX Spark (`GB10`, `sm_121`, `$4,699–$6,950`):** `128 GB` unified LPDDR5X (`256-bit`, **`273 GB/s`**), **1 PFLOP** sparse FP4, dual `200 Gbps` ConnectX-7 NICs (up to 4-node cluster).

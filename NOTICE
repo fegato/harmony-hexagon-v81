@@ -1,4 +1,6 @@
-Harmony (midhatn/harmony-hexagon-v81) & MidhatN/Qwen4-35B-A3B-HexagonV81
+Harmony Ecosystem — Bare-Metal Engine (midhatn/harmony-hexagon-v81),
+Android Client (midhatn/harmony-android), Universal MCP (midhatn/harmony_mcp),
+and Companion Model Hub (MidhatN/Qwen4-35B-A3B-HexagonV81)
 Copyright 2026 MidhatN / Harmony Project Contributors
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,67 +19,96 @@ limitations under the License.
 THIRD-PARTY ATTRIBUTIONS & PROVENANCE
 ================================================================================
 
-This project and its companion quantization artifacts are clean-room works
-produced strictly from compatible permissive assets and contain ZERO GPL, LGPL,
-AGPL, OOML v1.0, or CC-BY-NC code or weights.
+This repository's source code is clean-room Apache-2.0 (with the patched MIT
+inference-optimisation skill preserved verbatim in .agents/skills/) and contains
+ZERO GPL, LGPL, AGPL, OOML v1.0, or CC-BY-NC code or weights. Upstream model
+weights are NOT stored in this GitHub repository and remain subject to their
+respective upstream licenses listed below (including MIT for Ming-Image & Vocos
+and AudarAI Open License v1.0 for Audar-TTS-V1-Flash).
 
-1. Qwen/Qwen4-35B-A3B & Qwen/Qwen3.5-0.8B (Base Model, Tokenizer & Tier-0 Reflex)
+1. Qwen/Qwen4-35B-A3B, Qwen/Qwen3.5-0.8B, Qwen/Qwen3-4B & Qwen/Qwen-Image WanVAE
    - Source:   https://huggingface.co/Qwen/Qwen4-35B-A3B
                https://huggingface.co/Qwen/Qwen3.5-0.8B
+               https://huggingface.co/Qwen/Qwen3-4B
+               https://huggingface.co/Qwen/Qwen-Image
    - Author:   Qwen Team, Alibaba Cloud
    - License:  Apache License, Version 2.0
    - Notes:    All trunk quantized weights (40 layers + December 7, 2026 MTP
-               block blk.40), vision tower, tokenizer vocabulary/merges, the
-               external lossless BF16 Engram (Per-Layer Embedding) table, and
-               the Tier-0 CPU Reflex pack (qwen35_0.8b_reflex_v1.q4rf,
+               block blk.40), vision tower (Q4V1), tokenizer vocabulary/merges,
+               the external lossless BF16/Q4E2 Engram (Per-Layer Embedding)
+               tables, Qwen3-4B Image text encoder, Qwen-Image WanVAE, and the
+               Tier-0 CPU Reflex pack (qwen35_0.8b_reflex_v1.q4rf,
                334,288,384 B, sha256: a44079dea297dbb9531ba4e367000d0fc99f7104ea592d5ba5551cb3d0976a54)
                are derived directly from official BF16 checkpoints (no double
                quantization from third-party quantized checkpoints).
 
-2. gostar77/qwen4-35b-a3b-hessians (Calibration Gram Matrices)
-   - Source:   https://huggingface.co/gostar77/qwen4-35b-a3b-hessians
+2. gostar77/qwen4-35b-a3b-hessians (Historical Calibration Gram Matrices)
+   - Upstream: gostar77/qwen4-35b-a3b-hessians (archived/private upstream
+               reference; no longer publicly accessible unauthenticated on HF)
    - Author:   gostar77
-   - License:  Apache License, Version 2.0
+   - License:  Apache License, Version 2.0 (at time of capture)
    - Notes:    Precomputed 2.44M-token self-generated BF16 full Gram matrices
-               (H = X^T X, captured with BF16 Engram active) used for GPTQ /
-               BlockLDLQ Cholesky updates and row-scale refits.
+               (H = X^T X, captured with BF16 Engram active) referenced during
+               early v1-v3 GPTQ / BlockLDLQ calibration. Current V6-B packs use
+               self-contained FITQ 1.0 + AlphaCentauri calibration in hw_quant/.
 
-3. RadixArk/Qwen4-35B-A3B-Dflash2 (Speculative Draft Model)
+3. RadixArk/Qwen4-35B-A3B-Dflash2, OceanZ/Qwen4-35B-A3B-DFlash2 &
+   ukisai/Swift-Qwen4-35B-A3B (Speculative Drafters & Attention Overlays)
    - Source:   https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
-   - Author:   RadixArk
+               https://huggingface.co/OceanZ/Qwen4-35B-A3B-DFlash2
+               https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B
+   - Author:   RadixArk / OceanZ / ukisai
    - License:  Apache License, Version 2.0
-   - Notes:    Source BF16 weights quantized into dflash2_hvx_w4q8.q4d
-               (HVX_W4_G64 transformer/projections + HVX_Q8_G64 codebooks).
+   - Notes:    Source BF16 weights quantized into .q4d speculative drafters
+               (dflash2_harmony_v6b_ac_swift_w4q8.q4d,
+                dflash2_oceanz_hvx_w4q8.q4d) and optional +0 B RAM Swift dense
+               attention overlays (swift_attn_overlay_v6b.q4sc).
 
-4. unsloth/Qwen4-35B-A3B-GGUF (Calibration imatrix Reference)
+4. shisuiki/Qwen4-35B-A3B-DFly2 (v2 R2-Lean-445M) &
+   aktor-lab/DFly2-QSA-Qwen4-35B-A3B (Zero-KV QSA Speculative Drafters)
+   - Source:   https://huggingface.co/shisuiki/Qwen4-35B-A3B-DFly2
+               https://huggingface.co/aktor-lab/DFly2-QSA-Qwen4-35B-A3B
+   - Author:   shisuiki / aktor-lab
+   - License:  Apache License, Version 2.0
+   - Notes:    Zero-KV QSA long-context speculative drafter checkpoints packed
+               into Q4DY (.q4d) containers:
+               - Primary: dfly2_shisuiki_v2_hc3_w4.q4d
+                 (243,388,416 B, sha256: 9c66febede7efa425c576f40db797025a3fdbcb02688b2a3dee1e136e6e48ce6)
+               - Secondary experimental: dfly2_aktor_qsa_5l_w4.q4d
+                 (202,956,800 B, sha256: 0c92587da7c5167340854fdc42f3023f038498e5d6652220df15ca8fe427577c)
+
+5. unsloth/Qwen4-35B-A3B-GGUF (Calibration imatrix Reference)
    - Source:   https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
    - Author:   Unsloth AI
    - License:  Apache License, Version 2.0
    - Notes:    Aggregate activation counts (121.9M expert activations across
                380,928 tokens) referenced to calibrate the 40 x 256 per-expert
-               routing frequency profile (expert_freq_40x256.q4p) and Pareto
-               bitwidth allocation.
+               routing frequency profile and Pareto bitwidth allocation.
 
-5. FITQ (Morrowmake/fitq)
+6. FITQ (Morrowmake/fitq)
    - Source:   https://github.com/Morrowmake/fitq
    - Commit:   06529180b5362799fbd9252a6b619152e55c26aa
    - License:  Apache License, Version 2.0 (code and CUDA encoders);
                CC-BY-4.0 (FORMAT.md specification and conformance vectors)
    - Notes:    Includes or derived from FITQ by Morrowmake (Apache-2.0 /
-               CC-BY-4.0) for Harmony Quant v4 FITQ 1.0 (SyAv t2/t2p5/t3 and
-               Q3 split t4 planar encoding/decoding format and CUDA encoder
-               invocation in hw_quant/v4/). Upstream NOTICE acknowledges
+               CC-BY-4.0) for Harmony Quant v4/v5/v6 FITQ 1.0 (SyAv t2/t2p5/t3
+               and Q3 split t4 planar encoding/decoding format and CUDA encoder
+               invocation in hw_quant/). Upstream NOTICE acknowledges
                mattbelli/ds41-flash-3x80gb for SM80 register-spill speedups.
 
-6. Harmony Bare-Metal Engine, Container Format & Quantizer
+7. Harmony Ecosystem Components (First-Party Clean-Room)
+   - Source:   https://github.com/midhatn/harmony-hexagon-v81 (Apache-2.0)
+               https://github.com/midhatn/harmony-android (Apache-2.0)
+               https://github.com/midhatn/harmony_mcp (MIT)
    - Author:   MidhatN / Harmony Project Contributors
-   - License:  Apache License, Version 2.0
-   - Notes:    Original clean-room C11 ABI (q4_format.h v1.0, q4_vision.h,
-               q4_audio_format.h, Q4RM/Q4EN/Q4DF/Q4TK/Q4PR/Q4V1/Q4AU
-               containers), TILE32 / TRELLIS32 / FITQ32 layouts, and bare-metal
-               Hexagon v79/v81/v85 VLIW/HVX/HMX & ARM64 I8MM/SDOT kernels.
+   - Notes:    Original clean-room C11 ABI (q4_format.h, q4_img_format.h,
+               q4_agent_pool.h, q4_vision.h, q4_audio_format.h, q4_ipc.h),
+               TILE32 / TRELLIS32 / FITQ32 / Q4E2 / Q4DY / Q4RF / Q4IMG /
+               Q4OCR001 / Q4AU containers, bare-metal Hexagon v79/v81/v85
+               VLIW/HVX/HMX & ARM64 I8MM/SDOT kernels, Android 16 client, and
+               pure-Go Universal MCP companion server.
 
-7. CohereLabs/cohere-transcribe-2.0-nano & CohereLabs/cohere-transcribe-2.0 (2B)
+8. CohereLabs/cohere-transcribe-2.0-nano & CohereLabs/cohere-transcribe-2.0 (2B)
    - Source:   https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
                https://huggingface.co/CohereLabs/cohere-transcribe-2.0
    - Author:   Cohere Labs
@@ -91,7 +122,7 @@ AGPL, OOML v1.0, or CC-BY-NC code or weights.
                - Pro 2B Pack:  cohere_transcribe_2_2b_q4q8.q4aud
                  (1,279,792,000 B, sha256: 11f683dd2189843aeeb5f0c9e5782bc9e47e8a2143d1e4c503a085cbefd1f48f)
 
-8. audarai/Audar-TTS-V1-Flash (Arabic Dialectal + English Neural TTS Backbone)
+9. audarai/Audar-TTS-V1-Flash (Arabic Dialectal + English Neural TTS Backbone)
    - Source:   https://huggingface.co/audarai/Audar-TTS-V1-Flash
    - Author:   AudarAI
    - License:  AudarAI Open License v1.0
@@ -110,24 +141,24 @@ AGPL, OOML v1.0, or CC-BY-NC code or weights.
                Audar-TTS-V1-Flash weights or quantized derivatives remains
                subject to the AudarAI Open License v1.0.
 
-9. neuphonic/neucodec (NeuCodec 24 kHz Neural Audio Codec Decoder)
-   - Source:   https://huggingface.co/neuphonic/neucodec
+10. neuphonic/neucodec (NeuCodec 24 kHz Neural Audio Codec Decoder)
+    - Source:  https://huggingface.co/neuphonic/neucodec
                https://github.com/neuphonic/neucodec
-   - Author:   Neuphonic
-   - License:  Apache License, Version 2.0
-   - Notes:    50 Hz FSQ RoFormer + Vocos ISTFT (n_fft=1920, hop=480) 24 kHz
+    - Author:  Neuphonic
+    - License: Apache License, Version 2.0
+    - Notes:   50 Hz FSQ RoFormer + Vocos ISTFT (n_fft=1920, hop=480) 24 kHz
                neural audio decoder paired with Audar-TTS-V1-Flash inside Q4AU
                v1 model_kind = 4 (.q4aud) packs with pack-time project_out @
                fc_post_a linear folding.
 
-10. silma-ai/silma-tts (SILMA TTS v1 Legacy Fallback)
+11. silma-ai/silma-tts (SILMA TTS v1 Compact Fallback)
     - Source:  https://huggingface.co/silma-ai/silma-tts
     - Author:  SILMA AI
     - License: Apache License, Version 2.0
     - Notes:   Arabic (with Tashkeel) + English F5-TTS flow-matching acoustic
-               generator retained as legacy Q4AU v1 model_kind = 2 fallback.
+               generator retained as Q4AU v1 model_kind = 2 fallback.
 
-11. charactr/vocos-mel-24khz (Vocos 24 kHz Neural Vocoder)
+12. charactr/vocos-mel-24khz (Vocos 24 kHz Neural Vocoder)
     - Source:  https://huggingface.co/charactr/vocos-mel-24khz
     - Author:  Charactr Inc.
     - License: MIT License
@@ -135,7 +166,7 @@ AGPL, OOML v1.0, or CC-BY-NC code or weights.
                vocoder paired with SILMA TTS v1 inside Q4AU v1 model_kind = 2
                (.q4aud) packs.
 
-12. inclusionAI/Ming-Image-0.2-Design & Ming-Image-0.2-Design-Layer
+13. inclusionAI/Ming-Image-0.2-Design & Ming-Image-0.2-Design-Layer
     - Source:  https://huggingface.co/inclusionAI/Ming-Image-0.2-Design
                https://huggingface.co/inclusionAI/Ming-Image-0.2-Design-Layer
     - Author:  inclusionAI
@@ -147,7 +178,16 @@ AGPL, OOML v1.0, or CC-BY-NC code or weights.
                - ming_bailing_vit_q8g64.q4img (887,877,632 B, sha256: a4d469c64efea96330add8c987522713b520f60dd830dcacf1dedc83628cb2f2)
                - ming_bailing_te_w4g64_vision.q4img (11,657,990,144 B, sha256: 721741dee8984da8066f2df441d05bb458ca4db3de4c6591afa88306cf7e7ab8)
 
-13. ieasybooks/waraqa & Manny8777/waraqa-turath-h96 (Arabic OCR Models)
+14. black-forest-labs/FLUX.2-klein-4B & FireRedTeam/FireRed-Image-Edit-1.1
+    - Source:  https://huggingface.co/black-forest-labs/FLUX.2-klein-4B
+               https://huggingface.co/FireRedTeam/FireRed-Image-Edit-1.1
+    - Author:  Black Forest Labs / FireRedTeam
+    - License: Apache License, Version 2.0
+    - Notes:   Optional / legacy-compatibility neural image generation & edit
+               architectures supported by dsp_img/ and src_img/ Q4IMG loaders
+               and hw_quant/image/pack_image_q4img.py.
+
+15. ieasybooks/waraqa & Manny8777/waraqa-turath-h96 (Arabic OCR Models)
     - Source:  https://github.com/ieasybooks/waraqa
                https://huggingface.co/Manny8777/waraqa-turath-h96
     - Author:  ieasybooks / Manny8777
@@ -158,15 +198,14 @@ AGPL, OOML v1.0, or CC-BY-NC code or weights.
                - Classical/Tashkeel Pro Pack: waraqa_turath_h96_q8.q4ocr
                  (35,021,728 B, sha256: 6b8d8d601236dd9d661088a679f8458e712b909cf7f998d035165f10cd14b6a8)
 
-14. shisuiki/Qwen4-35B-A3B-DFly2 (v2 R2-Lean-445M) & aktor-lab/DFly2-QSA-Qwen4-35B-A3B
-    - Source:  https://huggingface.co/shisuiki/Qwen4-35B-A3B-DFly2
-               https://huggingface.co/aktor-lab/DFly2-QSA-Qwen4-35B-A3B
-    - Author:  shisuiki / aktor-lab
-    - License: Apache License, Version 2.0
-    - Notes:   Zero-KV QSA long-context speculative drafter checkpoints packed
-               into Q4DY (.q4d) containers:
-               - dfly2_shisuiki_v2_hc3_w4.q4d (243,388,416 B, sha256: 9c66febede7efa425c576f40db797025a3fdbcb02688b2a3dee1e136e6e48ce6)
-               - dfly2_aktor_qsa_5l_w4.q4d (202,956,800 B, sha256: 0c92587da7c5167340854fdc42f3023f038498e5d6652220df15ca8fe427577c)
+16. sybil-solutions/inference-optimisation-skill (.agents/skills/inference-optimisation/)
+    - Source:  https://github.com/sybil-solutions/inference-optimisation-skill
+    - Author:  Sybil Solutions contributors (Copyright (c) 2026)
+    - License: MIT License
+               (verbatim license text preserved in
+                .agents/skills/inference-optimisation/LICENSE)
+    - Notes:   Patched MIT-licensed roofline and A/B benchmarking skill with
+               Snapdragon SM8850 ceiling.py JSON examples.
 
 Algorithmic & Technical References (clean-room re-implementations; no copied code):
 - GPTQ (Frantar et al., ICLR 2023, arXiv:2210.17323)

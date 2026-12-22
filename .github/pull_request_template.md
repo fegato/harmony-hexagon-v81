@@ -29,11 +29,11 @@
 - **Quality / parity check (golden `cos`, `top1`, `top5`, `rollback_exact`, `KLD`, `max_abs`):**
 
 ## Verification Checklist
-- [ ] Read [`AGENTS.md`](AGENTS.md) and checked [`BUGS_AND_SILICON_ERRATA.md`](BUGS_AND_SILICON_ERRATA.md) & [`docs/NO_GO_GRAVEYARD.md`](docs/NO_GO_GRAVEYARD.md).
+- [ ] Read [`AGENTS.md`](../AGENTS.md) and checked [`BUGS_AND_SILICON_ERRATA.md`](../BUGS_AND_SILICON_ERRATA.md) & [`docs/NO_GO_GRAVEYARD.md`](../docs/NO_GO_GRAVEYARD.md).
 - [ ] Focused diff scoped strictly to the claimed Issue (no unrelated refactors or overwritten immutable baselines).
-- [ ] Host CPU build & unit tests pass (`./src/build_host.sh cpu && ./src/build/test_host_unit`) — or N/A (`docs`).
-- [ ] Android ARM64 binary has `0` warnings, `RUNPATH=[/vendor/lib64]`, and exact `4 NEEDED` (`libcdsprpc.so`, `libdl.so`, `libm.so`, `libc.so`) — or N/A.
-- [ ] Hexagon v81 DSP skeleton has `0` warnings, `e_flags=0x81`, `0 DT_NEEDED`, `0` inner-loop spills (`tests/check_asm.py`), and `host-ref` `test_golden_host --unit-only` passes — or N/A.
+- [ ] Host CPU build & unit tests pass across touched pillars (`src/`, `src_img/`, `src_ocr/`, `src_audio/`, `src_reflex/`) — or N/A (`docs`).
+- [ ] Android ARM64 Play JNI `.so` libraries have `0` warnings, `16 KB` `PT_LOAD` (`0x4000`), `0` vendor `DT_NEEDED`, `0` `RPATH`/`RUNPATH`, and matching frozen JNI exports; standalone `q4-npu` CLI has exact `4 NEEDED` (`libcdsprpc.so`, `libdl.so`, `libm.so`, `libc.so`) — or N/A.
+- [ ] Hexagon `v85`/`v81`/`v79` DSP skeletons have `0` warnings, exact `e_flags`, `0 DT_NEEDED`, `0/0/0/0/0` hazards, `allocframe <= 4096 B` (`tests/check_asm.py --strict-needed --strict-qf32-phi --max-frame-bytes 4096`), and `test_golden_host --unit-only` passes — or N/A.
 - [ ] Container/IPC ABI v1.0 remains backward-compatible (or breaking change was pre-approved by a maintainer).
 - [ ] License clean: `SPDX-License-Identifier: Apache-2.0` on new files, `NOTICE` updated if reusing permissive code/specs, **zero** GPL/AGPL/LGPL/OOML/CC-BY-NC/unlicensed code or weights.
 - [ ] DCO sign-off included on commits (`Signed-off-by:`).

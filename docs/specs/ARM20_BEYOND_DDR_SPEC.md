@@ -5,7 +5,7 @@
 > **Author:** `arch-spec` | **Date:** 2026-12-13 | **License:** Apache-2.0 (Clean-Room)
 > **Target Device:** Redmagic 11 Pro (`NX809J`, SM8850 / Snapdragon 8 Elite Gen 5: Hexagon `v81` `8×128B` HVX @ `2.112 GHz` + Deep-HMX `~55 TOPS` INT8 / `27.4 TFLOPS` FP16 + `8.00 MiB` VTCM + `62.5–75.4 GB/s` uDMA; Oryon `v3` `2P+6p` ARMv8.4 `dotprod+i8mm+fp16`; `16 GB` LPDDR5X; UFS 4.1 `3.55 GB/s` QD8 `4 KiB` `O_DIRECT`)
 > **Target Model:** `Qwen/Qwen4-35B-A3B` (40 trunk layers = 30 GDN + 10 QSA, 256E routed + 1 shared, Layer-1 `20.48B` Engram PLE, Dec 7 `blk.40` MTP, `RadixArk/Dflash2`, 27L `qwen4_moe_vision`)
-> **Downstream Consumers:** `@dsp-kernels` (`arm20_*.so`), `@host-runtime` (`q4-npu` `v43`)
+> **Downstream Consumers:** DSP Kernels (`arm20_*.so`), Host Runtime (`q4-npu` `v43`)
 
 ---
 
@@ -230,7 +230,7 @@ Mode B VTCM (`[96 .. 8,192 KiB)`) ALREADY reserves `a->gdn.act_scratch` (`1,024 
 
 ## 4. Pillar 4 — `ENGRAM_PAGE4K_I8` (`Q4E2`) Host Reader & `src/engram_neon.S` Kernel
 
-**Primary Sources:** `docs/research/ENGRAM_HW_QUANT_DEC13_2026.md` §§1, 4, `@hw-quant` reference ABI & packer `hw_quant/engram/engram_page4k_ref.h` + `hw_quant/engram/pack_engram_page4k_i8.py` (100K real `Qwen4-35B-A3B` BF16 rows verified: **`I8` `mean_cos = 0.99997925`, `min_cos = 0.99993202`, `rel_l2 = 0.6467%`, `SQNR = 43.785 dB`, `0` NaN/Inf, `0` subnormals**; `0%` page straddling, `1.91×` LRU density), live `include/q4_format.h:217-220, 634-662`, `src/engram_ufs.c:104-180, 290-420, 540-650`, `src/engram_neon.S:1-163`.
+**Primary Sources:** `docs/research/ENGRAM_HW_QUANT_DEC13_2026.md` §§1, 4, Quantization reference ABI & packer `hw_quant/engram/engram_page4k_ref.h` + `hw_quant/engram/pack_engram_page4k_i8.py` (100K real `Qwen4-35B-A3B` BF16 rows verified: **`I8` `mean_cos = 0.99997925`, `min_cos = 0.99993202`, `rel_l2 = 0.6467%`, `SQNR = 43.785 dB`, `0` NaN/Inf, `0` subnormals**; `0%` page straddling, `1.91×` LRU density), live `include/q4_format.h:217-220, 634-662`, `src/engram_ufs.c:104-180, 290-420, 540-650`, `src/engram_neon.S:1-163`.
 
 ### 4.1 Exact `Q4E2` (`ENGRAM_PAGE4K_I8`) Binary On-Disk Layout
 
@@ -428,7 +428,7 @@ Pinned region `[0 .. 96 KiB)` in `dsp/vtcm_mgr.c:223-247` stays **100% unchanged
 
 | Step | Owner | Deliverable | Hard Verification Gate |
 |---:|---|---|---|
-| **1** | `@arch-spec` | Additive zero-ABI-break edits to `include/q4_ipc.h` (`moe_top_k/cal/k_train @244..246`, `Q4_RGN_VISION_WEIGHTS=15`, `Q4_OP_VISION_VIT_ENCODE=24`) & `include/q4_format.h` (`Q4E2 v2.0`, `qtype=70..72`, `q4_engram_q4e2_header_t`, `q4_engram_page4k_i8_t`, `q4_engram_page4k_q4_t` bit-identical to `hw_quant/engram/engram_page4k_ref.h`) | Dual-compiler `-std=c11 -Wall -Wextra -Werror -pedantic` (`ARM64 LP64` + `Hexagon v81 ILP32`), `0` struct size delta. |
-| **2** | `@dsp-kernels` | **`arm20a` (Zero-Risk HVX Wins):** Pillar 1 (`dsp/moe_fused.c` Eq. 4 + `uint16_t slot_mask`), Pillar 2 (`dsp/qsa_attn.c` BF16 `ix_pooled`, 8T parallel + 512-blk sort + `q4` prefill), Pillar 3 (`q4_hvx_conv1d4_silu_l2norm_f32_v81` + Mode B VTCM). | `hexagon-sim --mv81` (`fails=0`), `test_golden_host`, `check_asm.py --strict-needed --strict-qf32-phi --max-frame-bytes 16384`, `banned_ieee=0`. |
-| **3** | `@host-runtime` | **`v43` Host:** `--moe-top-k` / `--moe-norm-cal` + UFS guard + prefix-cache `(r, k_train, cal)` namespacing; `Q4E2` `ENGRAM_PAGE4K_I8` reader (using `hw_quant/engram/engram_page4k_ref.h` + `pack_engram_page4k_i8.py`) + `486K` CLOCK LRU (`64 MiB`) + `src/engram_neon.S` `q4_engram_i8_row_to_fp32_neon`. | `0` warnings (`cpu`/`host-ref`/`android`), `4 DT_NEEDED`, new `test_host_unit` cases for Eq. 4, UFS guard, prefix-cache key, `Q4E2` `O_DIRECT` + CLOCK LRU + NEON parity. |
-| **4** | `@dsp-kernels` + `@host-runtime` | **`arm20b` (B1–B4 INT8 Deep-HMX):** Lazy lock-checked `q4_hmx_queue_t`, Mode A2 W8A8 prefill (`batch_k >= 16`), Mode D 27L ViT (`Q4_OP_VISION_VIT_ENCODE`, `K=4304` zero-padded croton). | `check_asm.py --max-frame-bytes 4096` (new HMX fns), `0` scalar VTCM, `224×224` & `384×256` `cos >= 0.9990`, idle SM8850 A-B-B-A silicon gate (`< 100–150 ms` ViT, `>= +20%` `pp512`). |
+| **1** | Architecture Spec | Additive zero-ABI-break edits to `include/q4_ipc.h` (`moe_top_k/cal/k_train @244..246`, `Q4_RGN_VISION_WEIGHTS=15`, `Q4_OP_VISION_VIT_ENCODE=24`) & `include/q4_format.h` (`Q4E2 v2.0`, `qtype=70..72`, `q4_engram_q4e2_header_t`, `q4_engram_page4k_i8_t`, `q4_engram_page4k_q4_t` bit-identical to `hw_quant/engram/engram_page4k_ref.h`) | Dual-compiler `-std=c11 -Wall -Wextra -Werror -pedantic` (`ARM64 LP64` + `Hexagon v81 ILP32`), `0` struct size delta. |
+| **2** | DSP Kernels | **`arm20a` (Zero-Risk HVX Wins):** Pillar 1 (`dsp/moe_fused.c` Eq. 4 + `uint16_t slot_mask`), Pillar 2 (`dsp/qsa_attn.c` BF16 `ix_pooled`, 8T parallel + 512-blk sort + `q4` prefill), Pillar 3 (`q4_hvx_conv1d4_silu_l2norm_f32_v81` + Mode B VTCM). | `hexagon-sim --mv81` (`fails=0`), `test_golden_host`, `check_asm.py --strict-needed --strict-qf32-phi --max-frame-bytes 16384`, `banned_ieee=0`. |
+| **3** | Host Runtime | **`v43` Host:** `--moe-top-k` / `--moe-norm-cal` + UFS guard + prefix-cache `(r, k_train, cal)` namespacing; `Q4E2` `ENGRAM_PAGE4K_I8` reader (using `hw_quant/engram/engram_page4k_ref.h` + `pack_engram_page4k_i8.py`) + `486K` CLOCK LRU (`64 MiB`) + `src/engram_neon.S` `q4_engram_i8_row_to_fp32_neon`. | `0` warnings (`cpu`/`host-ref`/`android`), `4 DT_NEEDED`, new `test_host_unit` cases for Eq. 4, UFS guard, prefix-cache key, `Q4E2` `O_DIRECT` + CLOCK LRU + NEON parity. |
+| **4** | DSP Kernels + Host Runtime | **`arm20b` (B1–B4 INT8 Deep-HMX):** Lazy lock-checked `q4_hmx_queue_t`, Mode A2 W8A8 prefill (`batch_k >= 16`), Mode D 27L ViT (`Q4_OP_VISION_VIT_ENCODE`, `K=4304` zero-padded croton). | `check_asm.py --max-frame-bytes 4096` (new HMX fns), `0` scalar VTCM, `224×224` & `384×256` `cos >= 0.9990`, idle SM8850 A-B-B-A silicon gate (`< 100–150 ms` ViT, `>= +20%` `pp512`). |

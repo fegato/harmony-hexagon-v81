@@ -122,7 +122,7 @@ Verified line-by-line from [`Qwen/Qwen4-35B-A3B/raw/main/encoding_qwen4.py`](htt
 
 ---
 
-## 4. Concrete Action Checklist for `@arch-spec` (`QWEN4_VIDEO_TOOLS_SPEC.md`) & `@host-runtime` (`q4-npu-v47`)
+## 4. Concrete Action Checklist for Architecture Spec (`QWEN4_VIDEO_TOOLS_SPEC.md`) & Host Runtime (`q4-npu-v47`)
 
 - [ ] **Template Parity:** Drop `<tool_response>` completely (`<|im_start|>tool\n<content>\n<|im_end|>\n`); enforce leading `msgs[0]` effort+tools placement; enforce `<think>` / `<think></think>` zero-newline prefill; reorder consecutive `tool` runs by `tool_call_id` *before* media extraction; trim outer whitespace *only* on historical `assistant` `content`/`reasoning_content`.
 - [ ] **Anti-Injection Tokenizer:** Implement segment-isolated `allow_special=true|false` tokenization (`0` cross-segment BPE merges, single `allow_special=false` segment per tool-call body).
