@@ -150,37 +150,38 @@ jobs:
           clang --version | head -n 1
           python3 --version
 
-      - name: Build & run src/test_host_unit.c (LLM Host)
+      - name: Build & run all 5 Host C11 Unit Suites (with gdb crash backtrace on failure)
         run: |
-          bash src/build_host.sh cpu
-          if ! ./src/build/test_host_unit; then
-            rc=$?
-            echo "test_host_unit exited ${rc}"
-            if command -v gdb >/dev/null 2>&1; then
-              gdb -batch -ex "run" -ex "thread apply all bt 25" ./src/build/test_host_unit || true
+          set -euo pipefail
+          run_suite() {
+            local name="$1"
+            local build_cmd="$2"
+            local bin="$3"
+            echo "=== [${name}] ${build_cmd} ==="
+            eval "${build_cmd}"
+            set +e
+            "${bin}"
+            local rc=$?
+            set -e
+            if [[ "${rc}" -ne 0 ]]; then
+              echo "FAIL [${name}]: ${bin} exited ${rc}"
+              if ! command -v gdb >/dev/null 2>&1; then
+                sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null 2>&1 || true
+              fi
+              if command -v gdb >/dev/null 2>&1; then
+                gdb -batch -ex "run" -ex "bt 25" -ex "x/5i \$pc" -ex "info registers" "${bin}" || true
+              fi
+              return "${rc}"
             fi
-            exit "${rc}"
-          fi
-
-      - name: Build & run src_img/test_img_host_unit.c (Image Studio)
-        run: |
-          bash src_img/build_img_host.sh cpu
-          ./src_img/build/test_img_host_unit
-
-      - name: Build & run src_ocr/test_ocr_unit.c (Waraqa OCR + PDF 1.4)
-        run: |
-          bash src_ocr/build_ocr_host.sh cpu
-          ./src_ocr/build/test_ocr_unit
-
-      - name: Build & run src_audio/test_audio_unit.c (Full-Duplex Voice)
-        run: |
-          bash src_audio/build_audio.sh cpu
-          ./src_audio/build/test_audio_unit
-
-      - name: Build & run src_reflex/test_reflex_unit.c (Tier-0 Reflex)
-        run: |
-          bash src_reflex/build_reflex_host.sh cpu
-          ./src_reflex/build/test_reflex_unit
+            return 0
+          }
+          fail=0
+          run_suite "LLM Host"        "bash src/build_host.sh cpu"               "./src/build/test_host_unit"         || fail=1
+          run_suite "Image Studio"    "bash src_img/build_img_host.sh cpu"       "./src_img/build/test_img_host_unit" || fail=1
+          run_suite "Waraqa OCR"      "bash src_ocr/build_ocr_host.sh cpu"       "./src_ocr/build/test_ocr_unit"      || fail=1
+          run_suite "Full-Duplex Aud" "bash src_audio/build_audio.sh cpu"        "./src_audio/build/test_audio_unit"  || fail=1
+          run_suite "Tier-0 Reflex"   "bash src_reflex/build_reflex_host.sh cpu" "./src_reflex/build/test_reflex_unit" || fail=1
+          exit "${fail}"
 
       - name: Run EG-B12 Stage 1 Formal Contracts (ASan + UBSan + Overflow + Bounds)
         run: |
