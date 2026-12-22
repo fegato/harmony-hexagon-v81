@@ -131,7 +131,9 @@ jobs:
           printf '%s\n' "${HOST_SRCS[@]}" | xargs -P "$(nproc)" -I{} bash -c '
             src="$1"
             base="$(basename "${src}" .c)"
-            clang -O2 -std=gnu11 -fPIC -pthread \
+            opt="-O2"
+            if [[ "${base}" == "q4_matmul" ]]; then opt="-O1"; fi
+            clang "${opt}" -std=gnu11 -fPIC -pthread \
               -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
               -Idsp -Iinclude -c "${src}" -o "dsp/build/host_obj/${base}.o"
           ' _ {}
@@ -208,6 +210,7 @@ jobs:
 
       - name: Run hw_quant/dflash2_v5 & reflex unit tests
         run: |
+          bash src_reflex/build_reflex_host.sh cpu
           for t in hw_quant/dflash2_v5/test_*.py hw_quant/reflex/test_*.py; do
             echo "=== Running ${t} ==="
             if grep -q "unittest.TestCase" "${t}"; then
