@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* dma_engine.c - Hexagon v81 hardware user-DMA (75.36 GB/s DDR->VTCM on SM8850!)
  *
  * MANDATORY SM8850 SILICON RULES (verified by hw-gate #25):
@@ -209,6 +210,11 @@ int q4_dma_copy_async_1d(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
     return Q4_OK;
 }
 
+static inline uint32_t q4_dma_mul_sat_u32(uint32_t a, uint32_t b) {
+    uint64_t p = (uint64_t)a * (uint64_t)b;
+    return (p > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)p;
+}
+
 int q4_dma_link_1d(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
                    void *dst_vtcm, const void *src_ddr, uint32_t bytes, int bypass_l2) {
     if (!d || !dst_vtcm || !src_ddr || bytes == 0u) return Q4_ERR_INVALID_ARG;
@@ -225,6 +231,11 @@ int q4_dma_link_1d(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
         return Q4_OK;
     }
 
+    /* Ordering guard: drain prev_slot before falling back to synchronous memcpy. */
+    if (d->backend == Q4_DMA_BACKEND_UDMA) {
+        if (prev_slot < d->max_descs) (void)q4_dma_wait_slot(d, prev_slot);
+        else                          (void)q4_dma_wait_all(d);
+    }
     memcpy(dst_vtcm, src_ddr, bytes);
     return Q4_OK;
 }
@@ -318,7 +329,7 @@ int q4_dma_copy_async_2d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
             q4_udma_desc1_t *desc = (q4_udma_desc1_t *)q4_dma_slot_ptr(d, slot);
             q4_fill_desc1_2d_flush(desc, dst_vtcm, (const void *)(uintptr_t)src_va64,
                                    row_size, nrows, src_stride, dst_stride, bypass_l2);
-            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, q4_dma_mul_sat_u32(row_size, nrows)));
             q4_dma_release_line(desc);
             Q6_dmstart_A(desc);
             return Q4_OK;
@@ -329,7 +340,7 @@ int q4_dma_copy_async_2d_va64(q4_dma_ctx_t *d, uint32_t slot, void *dst_vtcm,
             q4_udma_desc2d_v81_t *desc = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, slot);
             q4_fill_desc2d_va40_2d_flush(desc, dst_vtcm, src_va64, row_size, nrows,
                                          src_stride, dst_stride, bypass_l2);
-            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, q4_dma_mul_sat_u32(row_size, nrows)));
             q4_dma_release_line(desc);
             Q6_dmstart_A(desc);
             return Q4_OK;
@@ -365,7 +376,7 @@ int q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
             q4_udma_desc1_t *next = (q4_udma_desc1_t *)q4_dma_slot_ptr(d, next_slot);
             q4_fill_desc1_2d_flush(next, dst_vtcm, (const void *)(uintptr_t)src_va64,
                                    row_size, nrows, src_stride, dst_stride, bypass_l2);
-            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, q4_dma_mul_sat_u32(row_size, nrows)));
             q4_dma_release_line(next);
             Q6_dmlink_AA(prev, next);
             return Q4_OK;
@@ -376,7 +387,7 @@ int q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
             q4_udma_desc2d_v81_t *next = (q4_udma_desc2d_v81_t *)q4_dma_slot_ptr(d, next_slot);
             q4_fill_desc2d_va40_2d_flush(next, dst_vtcm, src_va64, row_size, nrows,
                                          src_stride, dst_stride, bypass_l2);
-            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, row_size * nrows));
+            q4_dma_pace_apply(q4_dma_pace_on_submit(&d->pace, q4_dma_mul_sat_u32(row_size, nrows)));
             q4_dma_release_line(next);
             Q6_dmlink_AA(prev, next);
             return Q4_OK;
@@ -385,6 +396,10 @@ int q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
     }
 
     if (is_ext40) return Q4_ERR_DMA_FAULT;
+    if (d->backend == Q4_DMA_BACKEND_UDMA) {
+        if (prev_slot < d->max_descs) (void)q4_dma_wait_slot(d, prev_slot);
+        else                          (void)q4_dma_wait_all(d);
+    }
     const uint8_t *sp = (const uint8_t *)(uintptr_t)src_va64;
     uint8_t       *dp = (uint8_t *)dst_vtcm;
     for (uint32_t r = 0u; r < nrows; ++r) {
@@ -407,10 +422,11 @@ uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot) {
     if (!d || d->backend != Q4_DMA_BACKEND_UDMA) return 0u;
     if (slot >= d->max_descs) return q4_dma_wait_all(d);
     const int pace_time = q4_dma_pace_want_timing(&d->pace);
-    const uint64_t t0   = pace_time ? q4_read_pcycles() : 0ULL;
+    const uint64_t t0   = q4_read_pcycles();
     void *desc_line = q4_dma_slot_ptr(d, slot);
     volatile const uint32_t *w1 = (volatile const uint32_t *)((const uint8_t *)desc_line + 4u);
     uint32_t st = 0u;
+    uint32_t spins = 0u;
     for (;;) {
         st = (uint32_t)Q6_R_dmpoll();
         const uint32_t engine_st = st & 3u;
@@ -423,6 +439,14 @@ uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot) {
         if ((*w1 & 0x80000000u) != 0u) {
             /* Target slot completed (order=1 guarantees data visible before done=1) */
             break;
+        }
+        /* Bounded watchdog (~1 s @ 2 GHz): prevents infinite hang if waited on an unlaunched slot. */
+        if ((++spins & 0xFFFu) == 0u) {
+            const uint64_t now = q4_read_pcycles();
+            if (now > t0 && (now - t0) > 2000000000ULL) {
+                st = q4_dma_wait_all(d);
+                return st;
+            }
         }
         __asm__ volatile("pause(#16)" ::: "memory");
     }

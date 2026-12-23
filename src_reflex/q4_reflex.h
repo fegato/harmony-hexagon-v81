@@ -44,7 +44,8 @@ typedef enum q4_reflex_rc_e {
     Q4_RF_ERR_CTX     = -7,
     Q4_RF_ERR_UNSUP   = -8,
     Q4_RF_ERR_CANCEL  = -9,
-    Q4_RF_ERR_FULL    = -10
+    Q4_RF_ERR_FULL    = -10,
+    Q4_RF_ERR_STATE   = -11
 } q4_reflex_rc_t;
 
 typedef enum q4_reflex_backend_e {
@@ -87,11 +88,22 @@ typedef struct q4_reflex_cfg {
     bool     kv_fp16;              /* default true: FP16 GQA KV cache (false = FP32) */
 } q4_reflex_cfg_t;
 
+#define Q4_RF_MAX_STOP_TOKENS       8u
+#define Q4_RF_QWEN35_EOS_TOKEN_ID   248044
+#define Q4_RF_QWEN35_IM_END_ID      248046
+
 typedef struct q4_reflex_sample_cfg {
     float    temperature;          /* <= 0.0f => exact greedy argmax */
     uint32_t top_k;                /* 0 => disabled */
     float    top_p;                /* <= 0.0f or >= 1.0f => disabled */
     uint64_t seed;                 /* SplitMix64 seed */
+    /* Extra stop tokens & repetition / loop guards (zero-initialized = safe defaults) */
+    int32_t  stop_token_ids[Q4_RF_MAX_STOP_TOKENS];
+    uint32_t n_stop_tokens;        /* 0 => default (hdr.eos_token_id + Qwen3.5 <|im_end|> 248046) */
+    float    repeat_penalty;       /* <= 1.0f (incl. 0.0f) => disabled; > 1.0f penalizes recent tokens */
+    uint32_t repeat_last_n;        /* 0 => default 64 when repeat_penalty > 1.0f */
+    bool     ignore_eos;           /* true => ignore EOS, <|im_end|>, and stop_token_ids */
+    bool     disable_loop_guard;   /* true => disable degenerate n-gram repetition loop stop */
 } q4_reflex_sample_cfg_t;
 
 typedef struct q4_reflex_stats {

@@ -108,10 +108,12 @@ def expected_tensor_bytes(qtype: int, shape: Sequence[int]) -> int:
 
 
 def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
-    """Round-to-nearest-even FP32 -> BF16 uint16 matching `q4_aud_f32_to_bf16`."""
+    """Round-to-nearest-even FP32 -> BF16 uint16 matching `q4_aud_f32_to_bf16` (preserving NaNs as 0x7FC0)."""
     u = np.ascontiguousarray(arr, dtype="<f4").view("<u4")
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
     rounded = u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
-    return (rounded >> np.uint32(16)).astype("<u2")
+    b16 = (rounded >> np.uint32(16)).astype("<u2")
+    return np.where(is_nan, np.uint16(0x7FC0), b16).astype("<u2")
 
 
 def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -138,9 +140,12 @@ def quantize_q8_0_rows(arr_f32: np.ndarray) -> bytes:
         padded = rows
     blk = padded.reshape(n_rows * nb, 32)
     amax = np.max(np.abs(blk), axis=1, keepdims=True)
-    d = amax / np.float32(127.0)
-    inv_d = np.where(d > 0.0, np.float32(1.0) / np.where(d > 0.0, d, np.float32(1.0)), np.float32(0.0))
-    dh_u8 = np.ascontiguousarray(d[:, 0].astype("<f2")).view(np.uint8).reshape(n_rows * nb, 2)
+    # Clamp scale to IEEE FP16 max normal (65504.0) and quantize using exact FP16-rounded scale
+    d_clamped = np.minimum(amax / np.float32(127.0), np.float32(65504.0))
+    d_f16 = np.ascontiguousarray(d_clamped[:, 0].astype("<f2"))
+    d_eff = d_f16.astype(np.float32)[:, None]
+    inv_d = np.where(d_eff > 0.0, np.float32(1.0) / np.where(d_eff > 0.0, d_eff, np.float32(1.0)), np.float32(0.0))
+    dh_u8 = d_f16.view(np.uint8).reshape(n_rows * nb, 2)
     qs_i8 = np.clip(np.rint(blk * inv_d), -127.0, 127.0).astype(np.int8)
     out = np.empty((n_rows * nb, Q8_BLOCK_BYTES), dtype=np.uint8)
     out[:, :2] = dh_u8
@@ -186,10 +191,13 @@ def quantize_q4_0_rows(arr_f32: np.ndarray) -> bytes:
     blk = padded.reshape(n_rows * nb, 32)
     idx_max = np.argmax(np.abs(blk), axis=1)
     vmax = blk[np.arange(n_rows * nb), idx_max]
-    d = vmax / np.float32(-8.0)
-    nz = np.abs(d) > np.float32(1e-30)
-    inv_d = np.where(nz, np.float32(1.0) / np.where(nz, d, np.float32(1.0)), np.float32(0.0))[:, None]
-    dh_u8 = np.ascontiguousarray(d.astype("<f2")).view(np.uint8).reshape(n_rows * nb, 2)
+    # Clamp scale to IEEE FP16 finite range [-65504.0, 65504.0] and quantize using exact FP16-rounded scale
+    d_clamped = np.clip(vmax / np.float32(-8.0), np.float32(-65504.0), np.float32(65504.0))
+    d_f16 = np.ascontiguousarray(d_clamped.astype("<f2"))
+    d_eff = d_f16.astype(np.float32)
+    nz = np.abs(d_eff) > np.float32(0.0)
+    inv_d = np.where(nz, np.float32(1.0) / np.where(nz, d_eff, np.float32(1.0)), np.float32(0.0))[:, None]
+    dh_u8 = d_f16.view(np.uint8).reshape(n_rows * nb, 2)
     q = np.clip(np.rint(blk * inv_d) + np.float32(8.0), 0.0, 15.0).astype(np.uint8)
     packed = (q[:, :16] & np.uint8(0x0F)) | ((q[:, 16:] & np.uint8(0x0F)) << np.uint8(4))
     out = np.empty((n_rows * nb, Q4_BLOCK_BYTES), dtype=np.uint8)
@@ -231,6 +239,8 @@ def encode_tensor(arr: np.ndarray, qtype: int) -> Tuple[bytes, float]:
     if qtype == QT_F16:
         f16 = np.ascontiguousarray(a, dtype="<f2")
         dq = f16.astype(np.float32)
+        if not np.all(np.isfinite(dq)):
+            raise ValueError("FP16 tensor encoding overflowed to non-finite values")
         raw = f16.tobytes()
     elif qtype == QT_BF16:
         u16 = f32_to_bf16_u16(a)
@@ -244,8 +254,12 @@ def encode_tensor(arr: np.ndarray, qtype: int) -> Tuple[bytes, float]:
         dq = dequantize_q4_0_rows(raw, a.shape)
     else:
         raise ValueError(f"Unsupported qtype={qtype}")
+    if not np.all(np.isfinite(dq)):
+        raise ValueError(f"Dequantized Q4AU tensor (qtype={qtype}) contains non-finite values")
     sig = float(np.sum(a.astype(np.float64) ** 2))
     nse = float(np.sum((a.astype(np.float64) - dq.astype(np.float64)) ** 2))
+    if not (math.isfinite(sig) and math.isfinite(nse)):
+        raise ValueError(f"Non-finite SQNR energy during Q4AU encode (sig={sig}, nse={nse})")
     sqnr = 10.0 * math.log10((sig + 1e-30) / (nse + 1e-30)) if nse > 0.0 else float("inf")
     return raw, sqnr
 
@@ -540,20 +554,22 @@ def read_and_verify_q4aud(
     if unp[9] != 0:
         raise ValueError(f"Non-zero reserved0={unp[9]}")
 
-    if verify_sha256 and ((hdr.flags & FLAG_HAS_SHA256) != 0 or hdr.sha256 != b"\x00" * 32):
+    if verify_sha256:
+        if (hdr.flags & FLAG_HAS_SHA256) == 0 or hdr.sha256 == b"\x00" * 32:
+            raise ValueError("Q4AU missing mandatory FLAG_HAS_SHA256 or zero sha256 digest")
         got_sha = hashlib.sha256(raw[Q4_AUD_HEADER_BYTES:]).digest()
         if got_sha != hdr.sha256:
             raise ValueError("Q4AU SHA-256 payload mismatch")
 
     meta_dict: Optional[Dict[str, Any]] = None
     if hdr.meta_json_len > 0:
-        if hdr.meta_json_off + hdr.meta_json_len > len(raw):
+        if hdr.meta_json_off < Q4_AUD_HEADER_BYTES or hdr.meta_json_off + hdr.meta_json_len > len(raw):
             raise ValueError("meta_json out of bounds")
         meta_dict = json.loads(raw[hdr.meta_json_off : hdr.meta_json_off + hdr.meta_json_len].decode("utf-8"))
 
     vocab_bytes = b""
     if hdr.vocab_len > 0:
-        if hdr.vocab_off + hdr.vocab_len > len(raw):
+        if hdr.vocab_off < Q4_AUD_HEADER_BYTES or hdr.vocab_off + hdr.vocab_len > len(raw):
             raise ValueError("vocab blob out of bounds")
         vocab_bytes = raw[hdr.vocab_off : hdr.vocab_off + hdr.vocab_len]
 
@@ -566,10 +582,14 @@ def read_and_verify_q4aud(
         ent = TENSOR_STRUCT.unpack_from(raw, hdr.tensor_table_off + i * Q4_AUD_TENSOR_ENTRY_BYTES)
         name_raw = ent[0].split(b"\x00", 1)[0].decode("utf-8")
         qt, n_dims = int(ent[1]), int(ent[2])
+        if not (1 <= n_dims <= 4):
+            raise ValueError(f"Tensor {name_raw!r} has invalid n_dims={n_dims} (must be 1..4)")
+        if name_raw in specs:
+            raise ValueError(f"Duplicate tensor name {name_raw!r}")
         dims = tuple(int(ent[3 + j]) for j in range(n_dims))
         data_off, byte_size = int(ent[7]), int(ent[8])
-        if data_off % Q4_AUD_DATA_ALIGN != 0:
-            raise ValueError(f"Tensor {name_raw!r} data_off={data_off} not 64-byte aligned")
+        if data_off < Q4_AUD_HEADER_BYTES or data_off % Q4_AUD_DATA_ALIGN != 0:
+            raise ValueError(f"Tensor {name_raw!r} data_off={data_off} invalid or not 64-byte aligned")
         exp_b = expected_tensor_bytes(qt, dims)
         if byte_size != exp_b or data_off + byte_size > len(raw):
             raise ValueError(f"Tensor {name_raw!r} bounds/size mismatch ({byte_size} vs {exp_b})")

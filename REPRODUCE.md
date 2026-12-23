@@ -21,7 +21,7 @@ This guide provides **complete, zero-ambiguity, copy-paste commands** for any ex
 
 | Target | Required Toolchain |
 | :--- | :--- |
-| **Hexagon `v85`/`v81`/`v79` DSP & ARM64 Android 35** | Docker image `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` (bundles Qualcomm Hexagon SDK `6.7.0.0` / HEXAGON Tools `21.0.04` + Android NDK `r29`) |
+| **Hexagon `v85`/`v81`/`v79` DSP & ARM64 Android API 31 (`minSdk = 31`)** | Docker image `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` (bundles Qualcomm Hexagon SDK `6.7.0.0` / HEXAGON Tools `21.0.04` + Android NDK `r29`) |
 | **Native Host C11 Unit Tests, ASan/UBSan & Fuzzing** | Linux `x86_64` or `arm64` with `clang` (`>= 18`, certified on `21.1.8`) or `gcc`, plus `python3` (`>= 3.12`) |
 | **Formal Verification (`EG-B12`)** | `cbmc` (`6.6.0`, e.g. `apt-get install -y cbmc`) + `clang` (`--analyze`) |
 | **Model Packing & Quantization (`hw_quant/`)** | Python `3.12` + `pip install -r hw_quant/requirements.txt` (CUDA GPU required for full `FITQ` / `V6-B` trunk quantization; CPU sufficient for `Q4E2`, `Q4DY`, `Q4AU`, `Q4OCR`, `Q4RF`, `Q4V1`, `Q4IMG` packing & unit tests) |
@@ -134,7 +134,7 @@ bash src_ocr/build_ocr_host.sh cpu && ./src_ocr/build/test_ocr_unit
 bash src_audio/build_audio.sh cpu && ./src_audio/build/test_audio_unit
 bash src_reflex/build_reflex_host.sh cpu && ./src_reflex/build/test_reflex_unit
 
-# ASan + LSan + UBSan + 6-target container/HTTP fuzzer (T0..T5 x 2,000 mutations)
+# ASan + LSan + UBSan + 7-target container/HTTP fuzzer (T0..T6 x 2,000 mutations)
 bash tests/run_asan_ubsan_gate.sh --suites all --fuzz-iters 2000
 ```
 
@@ -153,7 +153,7 @@ Expected pass criteria: `10/10` CBMC harnesses `VERIFICATION SUCCESSFUL` (`18,28
 ### 3.4 Benchmark Ledger, Repetition Guard & 4-Repo Cryptographic Truth Verification
 
 ```bash
-# Machine-verified benchmark ledger (84/84 entries)
+# Machine-verified benchmark ledger (93/93 entries)
 python3 -B tests/check_numbers_ledger.py
 
 # EN/AR repetition-loop guard self-test

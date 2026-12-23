@@ -14,10 +14,17 @@
 #include "q4_audio_format.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
 
 typedef struct q4_asr_cfg_s {
     uint32_t sample_rate;
@@ -151,7 +158,7 @@ static int asr_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, q
     const char *end = p + len;
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
 
-    char tmp[512];
+    char tmp[512] = {0};
     if (p < end && *p == '[') {
         /* JSON array: ["tok0", "tok1", ...] */
         p++;
@@ -178,14 +185,21 @@ static int asr_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, q
             p++;
             while (p < end && !isdigit((unsigned char)*p) && *p != '}') p++;
             if (p >= end || *p == '}') break;
-            char *ep = NULL;
-            unsigned long id = strtoul(p, &ep, 10);
-            if (ep && ep > p) {
+            unsigned long id = 0UL;
+            const char *num_start = p;
+            while (p < end && isdigit((unsigned char)*p)) {
+                if (id <= (ULONG_MAX - 9UL) / 10UL) {
+                    id = id * 10UL + (unsigned long)(*p - '0');
+                } else {
+                    id = ULONG_MAX;
+                }
+                p++;
+            }
+            if (p > num_start) {
                 if (id < (unsigned long)vocab_size) {
                     free(out->pieces[id]);
                     out->pieces[id] = decode_piece_utf8(tmp, strlen(tmp));
                 }
-                p = ep;
             } else {
                 p++;
             }
@@ -670,7 +684,18 @@ static void detect_bilingual_lang(const char *utf8, const char *hint, char out_l
     } else if (lat > 0u) {
         snprintf(out_lang, 16u, "en");
     } else if (hint && hint[0] && strcmp(hint, "auto") != 0) {
-        snprintf(out_lang, 16u, "%.15s", hint);
+        size_t n = 0u;
+        for (const char *hp = hint; *hp && *hp != ',' && n < 15u; hp++) {
+            const unsigned char ch = (unsigned char)*hp;
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+                out_lang[n++] = (char)ch;
+            } else {
+                break;
+            }
+        }
+        out_lang[n] = '\0';
+        if (n == 0u) snprintf(out_lang, 16u, "auto");
     } else {
         snprintf(out_lang, 16u, "auto");
     }
@@ -1021,6 +1046,9 @@ static int asr_transcribe_f32_core(q4_asr_ctx_t *ctx,
                                    uint64_t t0,
                                    q4_asr_result_t *out_res) {
     const q4_asr_cfg_t *c = &ctx->cfg;
+    for (size_t i = 0u; i < n_in; i++) {
+        if (!isfinite(pcm_in_owned[i])) pcm_in_owned[i] = 0.0f;
+    }
     float *pcm16k = pcm_in_owned;
     size_t n16k   = n_in;
     int rc = Q4_AUD_OK;
@@ -1200,3 +1228,7 @@ int q4_asr_transcribe_pcm16(q4_asr_ctx_t *ctx,
     return asr_transcribe_f32_core(ctx, f32, n_samples, sample_rate,
                                    lang_hint_opt, t0, out_res);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

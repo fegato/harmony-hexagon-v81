@@ -84,11 +84,14 @@ static void pen_table_build(pen_table_t *pt,
 
     if (!penalty_cfg_active(pcfg, recent, n_recent)) return;
 
-    int32_t win = (pcfg->rep_window > 0) ? pcfg->rep_window : 64;
     size_t start = 0u;
-    if (n_recent > (size_t)win) start = n_recent - (size_t)win;
+    if (pcfg->rep_window > 0 && n_recent > (size_t)pcfg->rep_window) {
+        start = n_recent - (size_t)pcfg->rep_window;
+    }
 
-    for (size_t i = start; i < n_recent; i++) {
+    /* Iterate newest-to-oldest so the Q4_PEN_MAX_UNIQ (256) cap always retains
+     * the 256 most recent unique tokens while keeping exact counts across [start, n_recent). */
+    for (size_t i = n_recent; i-- > start; ) {
         int32_t id = recent[i];
         if (id < 0 || (size_t)id >= vocab) continue;
         uint32_t h = pen_hash(id) & Q4_PEN_HT_MASK;
@@ -454,23 +457,24 @@ size_t q4_sampler_neon_topk_fused(const float *logits,
     if (heapified) {
         for (; i + 16u <= vocab; i += 16u) {
             const float *p = logits + i;
-            /* Unrolled block check: skips 16 floats cleanly when no lane > thresh */
-            float m0 = (p[0] > p[1]) ? p[0] : p[1];
-            float m1 = (p[2] > p[3]) ? p[2] : p[3];
-            float m2 = (p[4] > p[5]) ? p[4] : p[5];
-            float m3 = (p[6] > p[7]) ? p[6] : p[7];
-            float m4 = (p[8] > p[9]) ? p[8] : p[9];
-            float m5 = (p[10] > p[11]) ? p[10] : p[11];
-            float m6 = (p[12] > p[13]) ? p[12] : p[13];
-            float m7 = (p[14] > p[15]) ? p[14] : p[15];
-            float t0 = (m0 > m1) ? m0 : m1;
-            float t1 = (m2 > m3) ? m2 : m3;
-            float t2 = (m4 > m5) ? m4 : m5;
-            float t3 = (m6 > m7) ? m6 : m7;
-            float b0 = (t0 > t1) ? t0 : t1;
-            float b1 = (t2 > t3) ? t2 : t3;
-            float bm = (b0 > b1) ? b0 : b1;
-            if (!(bm > thresh) && !isnan(bm)) continue;
+            /* NaN-safe IEEE-754 maxNum reduction (matches ARM64 vmaxnmq_f32):
+             * skips 16 floats cleanly when no finite lane exceeds thresh. */
+            float m0 = fmaxf(p[0], p[1]);
+            float m1 = fmaxf(p[2], p[3]);
+            float m2 = fmaxf(p[4], p[5]);
+            float m3 = fmaxf(p[6], p[7]);
+            float m4 = fmaxf(p[8], p[9]);
+            float m5 = fmaxf(p[10], p[11]);
+            float m6 = fmaxf(p[12], p[13]);
+            float m7 = fmaxf(p[14], p[15]);
+            float t0 = fmaxf(m0, m1);
+            float t1 = fmaxf(m2, m3);
+            float t2 = fmaxf(m4, m5);
+            float t3 = fmaxf(m6, m7);
+            float b0 = fmaxf(t0, t1);
+            float b1 = fmaxf(t2, t3);
+            float bm = fmaxf(b0, b1);
+            if (!(bm > thresh)) continue;
             for (size_t j = 0u; j < 16u; j++) {
                 int32_t id = (int32_t)(i + j);
                 float v = p[j];

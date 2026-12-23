@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* q4_dsp_main.c - FastRPC remote_handle64 entrypoints, DCVS power voting,
  * 8 MB VTCM + HMX locking, multi-fd RPCMEM DMA-BUF fd->VA resolution (HAP_mmap_get),
  * persistent QuRT HVX 128B worker pool, and zero-copy atomic q4_ipc_ring_t server loop.
@@ -128,7 +129,40 @@ struct q4_dsp_session {
     q4_ipc_ring_t   *ring;
     uint32_t         ring_bytes;
     _Atomic uint32_t ring_stop;
+    _Atomic uint32_t ring_closing;
+    _Atomic uint32_t ring_active;
 };
+
+static void q4_wait_ring_exit(q4_dsp_session_t *s) {
+    if (!s) return;
+    atomic_store_explicit(&s->ring_stop,    1u, memory_order_seq_cst);
+    atomic_store_explicit(&s->ring_closing, 1u, memory_order_seq_cst);
+    for (;;) {
+        uint32_t act = atomic_load_explicit(&s->ring_active, memory_order_acquire);
+        if (act == 0u) break;
+        (void)qurt_futex_wait((void *)&s->ring_active, act);
+    }
+}
+
+static int q4_try_enter_ring_user(q4_dsp_session_t *s) {
+    if (!s) return 0;
+    if (atomic_load_explicit(&s->ring_closing, memory_order_acquire) != 0u) return 0;
+    atomic_fetch_add_explicit(&s->ring_active, 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&s->ring_closing, memory_order_seq_cst) != 0u) {
+        if (atomic_fetch_sub_explicit(&s->ring_active, 1u, memory_order_seq_cst) == 1u) {
+            (void)qurt_futex_wake((void *)&s->ring_active, 2);
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static void q4_leave_ring_user(q4_dsp_session_t *s) {
+    if (!s) return;
+    if (atomic_fetch_sub_explicit(&s->ring_active, 1u, memory_order_seq_cst) == 1u) {
+        (void)qurt_futex_wake((void *)&s->ring_active, 2);
+    }
+}
 
 /* Tandem power-mode switching (#72 / #84 / #1517):
  *   turbo_active = 1: DCVS_v3(MAX, LPM_LEVEL1, latency=2 us unless NO_DCVS_LATENCY)
@@ -318,17 +352,10 @@ static void q4_session_hmx_thread_entry(void *arg) {
         if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) {
             break;
         }
-        if (atomic_load_explicit(&q->suspend_req, memory_order_acquire)) {
-            if (have_hmx) {
-                q4_raw_hmx_unlock(s);
-                have_hmx = 0;
-                atomic_store_explicit(&q->holding_hmx, 0u, memory_order_release);
-            }
-            __asm__ volatile("pause(#32)" ::: "memory");
-            spins = 0u;
-            continue;
-        }
 
+        /* Drain all already-queued HMX jobs BEFORE honoring suspend_req so
+         * q4_session_lock_hmx() waiting on (inflight==0 && holding_hmx==0)
+         * can NEVER mutually deadlock with a queued job! */
         uint32_t head = atomic_load_explicit(&q->head, memory_order_acquire);
         if (tail != head) {
             if (atomic_load_explicit(&q->stop_req, memory_order_acquire)) {
@@ -355,6 +382,17 @@ static void q4_session_hmx_thread_entry(void *arg) {
             tail++;
             atomic_store_explicit(&q->tail, tail, memory_order_release);
             atomic_fetch_sub_explicit(&q->inflight, 1u, memory_order_release);
+            continue;
+        }
+
+        if (atomic_load_explicit(&q->suspend_req, memory_order_acquire)) {
+            if (have_hmx) {
+                q4_raw_hmx_unlock(s);
+                have_hmx = 0;
+                atomic_store_explicit(&q->holding_hmx, 0u, memory_order_release);
+            }
+            __asm__ volatile("pause(#32)" ::: "memory");
+            spins = 0u;
             continue;
         }
 
@@ -703,9 +741,11 @@ static int q4_run_bench_kernel(q4_dsp_session_t *s, uint32_t kernel_id,
     if (!s || !s->vtcm.moe.expert_buf[0] || !s->vtcm.moe.expert_buf[1]) return Q4_ERR_OOM_VTCM;
     const uint32_t k_raw = k;
     if (iters == 0u) iters = 1u;
+    const uint32_t max_k = (s->vtcm.moe.expert_buf_bytes / (uint32_t)sizeof(float)) & ~127u;
+    if (max_k < 128u) return Q4_ERR_OOM_VTCM;
     if (k < 128u) k = 2048u;
     k &= ~127u;
-    if (k * 4u > s->vtcm.moe.expert_buf_bytes) k = (s->vtcm.moe.expert_buf_bytes / 4u) & ~127u;
+    if (k > max_k) k = max_k;
 
     if (!have_hvx_lock) {
         if (qurt_hvx_lock(QURT_HVX_MODE_128B) != QURT_EOK) return Q4_ERR_INTERNAL;
@@ -950,7 +990,8 @@ static void q4_accum_prof(q4_prof_t *dst, const q4_prof_t *src) {
 
 static int q4_smmu_reclaim_cb(void *user, int32_t fd, uint64_t dsp_va,
                               uint64_t len, uint8_t is_ext40) {
-    (void)user;
+    q4_dsp_session_t *s = (q4_dsp_session_t *)user;
+    int rc = -99;
     if (is_ext40) {
         if (!HAP_mem_request || dsp_va == 0ULL || len == 0ULL) return -99;
         HAP_mem_req_payload_t p;
@@ -958,10 +999,24 @@ static int q4_smmu_reclaim_cb(void *user, int32_t fd, uint64_t dsp_va,
         p.request_id    = HAP_MEM_UNMAP;
         p.munmap.dsp_va = dsp_va;
         p.munmap.len    = len;
-        return HAP_mem_request(&p);
+        rc = HAP_mem_request(&p);
+    } else {
+        if (!HAP_mmap_put || fd < 0) return -98;
+        rc = HAP_mmap_put((int)fd);
     }
-    if (!HAP_mmap_put || fd < 0) return -98;
-    return HAP_mmap_put((int)fd);
+    /* Single-owner cleanup: clear matching quarantined ext_maps slot when reclaim succeeds. */
+    if (rc == 0 && s) {
+        for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
+            q4_ext_map_entry_t *e = &s->ext_maps[i];
+            if (e->in_use && e->quarantined &&
+                ((is_ext40 && e->dsp_va == dsp_va && e->len == len) ||
+                 (!is_ext40 && e->fd == fd))) {
+                memset(e, 0, sizeof(*e));
+                break;
+            }
+        }
+    }
+    return rc;
 }
 
 static void q4_ext_map_record(q4_dsp_session_t *s, int32_t fd, uint64_t va,
@@ -1086,6 +1141,8 @@ static void q4_ext_unmap_all(q4_dsp_session_t *s) {
     for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
         q4_ext_map_entry_t *e = &s->ext_maps[i];
         if (!e->in_use) continue;
+        /* Single-owner rule: slots owned by smmu_q have needs_unmap==0; never double-unmap! */
+        if (e->quarantined && !e->needs_unmap) continue;
         int urc = 0;
         if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
             HAP_mem_req_payload_t p;
@@ -1098,10 +1155,11 @@ static void q4_ext_unmap_all(q4_dsp_session_t *s) {
         if (urc == 0) {
             memset(e, 0, sizeof(*e));
         } else {
-            /* SMMU SSR guard: NEVER clear a slot whose HAP_MEM_UNMAP failed! */
+            /* SMMU SSR guard: transfer unmap ownership to smmu_q when tracked. */
+            int tracked = q4_smmu_quarantine_add(&s->smmu_q, e->fd, e->dsp_va, e->len, (int32_t)urc, 1u);
             e->quarantined   = 1u;
             e->last_unmap_rc = (int32_t)urc;
-            (void)q4_smmu_quarantine_add(&s->smmu_q, e->fd, e->dsp_va, e->len, (int32_t)urc, 1u);
+            e->needs_unmap   = tracked ? 0u : 1u;
         }
     }
 }
@@ -1227,10 +1285,22 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 const q4_exp_cache_hdr_t *ch = (const q4_exp_cache_hdr_t *)(uintptr_t)s->state.exp_cache_hdr_vaddr;
                 q4_dcache_invalidate(ch, sizeof(*ch));
                 if (ch->magic == 0x43584534u) {
-                    size_t lkp_b = (size_t)ch->n_layers_indexed * ch->n_experts_per_layer * sizeof(uint32_t);
-                    size_t slt_b = (size_t)ch->max_slots * sizeof(q4_exp_slot_t);
-                    if (lkp_b > 0u) q4_dcache_invalidate((const uint8_t *)ch + ch->lookup_table_off, lkp_b);
-                    if (slt_b > 0u) q4_dcache_invalidate((const uint8_t *)ch + ch->slots_off, slt_b);
+                    const uint64_t lkp_b64 = (uint64_t)ch->n_layers_indexed *
+                                             (uint64_t)ch->n_experts_per_layer *
+                                             (uint64_t)sizeof(uint32_t);
+                    const uint64_t slt_b64 = (uint64_t)ch->max_slots *
+                                             (uint64_t)sizeof(q4_exp_slot_t);
+                    if (ch->n_layers_indexed <= Q4_MAX_LAYERS_TOTAL &&
+                        ch->n_experts_per_layer <= 4096u &&
+                        ch->lookup_table_off >= (uint32_t)sizeof(q4_exp_cache_hdr_t) &&
+                        lkp_b64 > 0ULL && lkp_b64 <= (64ULL * 1024ULL * 1024ULL)) {
+                        q4_dcache_invalidate((const uint8_t *)ch + ch->lookup_table_off, (size_t)lkp_b64);
+                    }
+                    if (ch->max_slots > 0u && ch->max_slots <= 65536u &&
+                        ch->slots_off >= (uint32_t)sizeof(q4_exp_cache_hdr_t) &&
+                        slt_b64 > 0ULL && slt_b64 <= (64ULL * 1024ULL * 1024ULL)) {
+                        q4_dcache_invalidate((const uint8_t *)ch + ch->slots_off, (size_t)slt_b64);
+                    }
                 }
             }
             {
@@ -2442,7 +2512,7 @@ int q4_dsp_open(const char *uri, remote_handle64 *h) {
 int q4_dsp_close(remote_handle64 h) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_SUCCESS;
-    atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+    q4_wait_ring_exit(s);
     q4_hmx_queue_stop(s);
     q4_pool_stop(s);
     q4_engine_destroy(&s->engine);
@@ -2501,6 +2571,8 @@ int q4_dsp_init_session(
         q4_dma_pace_set_mode(&s->dma.pace, Q4_DMA_PACE_MODE_OFF);
     }
 
+    q4_wait_ring_exit(s);
+
     if (ring_dsp_va != 0u) {
         if (ring_bytes < sizeof(q4_ipc_ring_t)) return AEE_EBADPARM;
         q4_ipc_ring_t *r = (q4_ipc_ring_t *)(uintptr_t)ring_dsp_va;
@@ -2516,7 +2588,8 @@ int q4_dsp_init_session(
         s->ring_bytes = 0u;
     }
 
-    atomic_store_explicit(&s->ring_stop, 0u, memory_order_release);
+    atomic_store_explicit(&s->ring_stop,    0u, memory_order_release);
+    atomic_store_explicit(&s->ring_closing, 0u, memory_order_release);
     if (n_workers == 0u) {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
         n_workers = s->hvx_128b_units ? s->hvx_128b_units : 6u; /* 6x 128B HVX on SM8750 v79 */
@@ -2552,7 +2625,7 @@ int q4_dsp_init_session(
 int q4_dsp_shutdown_session(remote_handle64 h) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_EBADPARM;
-    atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+    q4_wait_ring_exit(s);
     if (s->ring) {
         __atomic_store_n(&s->ring->dsp_state, (uint32_t)Q4_DSP_SHUTDOWN, __ATOMIC_RELEASE);
         q4_dcache_clean(&s->ring->cmd_tail, Q4_IPC_CACHELINE);
@@ -2697,9 +2770,15 @@ int q4_dsp_unmap_fd_va(
     if (!unmap_rc) return AEE_EBADPARM;
 
     if (s) {
+        (void)q4_smmu_quarantine_try_reclaim(&s->smmu_q, q4_smmu_reclaim_cb, s);
         for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
             q4_ext_map_entry_t *e = &s->ext_maps[i];
             if (!e->in_use || e->fd != fd) continue;
+            if (e->quarantined && !e->needs_unmap) {
+                /* Already owned by smmu_q and still failed reclaim above; do not double-unmap! */
+                *unmap_rc = (int32)(e->last_unmap_rc ? e->last_unmap_rc : -1);
+                return AEE_SUCCESS;
+            }
             int rc = 0;
             if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
                 HAP_mem_req_payload_t p;
@@ -2712,10 +2791,11 @@ int q4_dsp_unmap_fd_va(
             if (rc == 0) {
                 memset(e, 0, sizeof(*e));
             } else {
-                /* SMMU SSR guard: keep slot occupied & quarantine VA/fd until reclaim succeeds! */
+                /* SMMU SSR guard: transfer unmap ownership to smmu_q when tracked. */
+                int tracked = q4_smmu_quarantine_add(&s->smmu_q, fd, e->dsp_va, e->len, (int32_t)rc, 1u);
                 e->quarantined   = 1u;
                 e->last_unmap_rc = (int32_t)rc;
-                (void)q4_smmu_quarantine_add(&s->smmu_q, fd, e->dsp_va, e->len, (int32_t)rc, 1u);
+                e->needs_unmap   = tracked ? 0u : 1u;
             }
             *unmap_rc = (int32)rc;
             return AEE_SUCCESS;
@@ -2742,6 +2822,7 @@ int q4_dsp_submit_sync(
 ) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_EBADPARM;
+    if (!q4_try_enter_ring_user(s)) return AEE_EFAILED;
 
     q4_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -2755,6 +2836,7 @@ int q4_dsp_submit_sync(
     q4_cpl_t cpl;
     q4_dispatch_cmd(s, s->ring, &cmd, &cpl, hvx_locked);
     if (hvx_locked) (void)qurt_hvx_unlock();
+    q4_leave_ring_user(s);
 
     if (rsp && rspLen >= (int)sizeof(q4_cpl_t)) {
         memcpy(rsp, &cpl, sizeof(q4_cpl_t));
@@ -2773,8 +2855,17 @@ int q4_dsp_run_ring_loop(
 ) {
     (void)spin_us;
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
-    if (!s || !s->ring) return AEE_EBADPARM;
+    if (!s || !cmds_done || !total_pcycles) return AEE_EBADPARM;
+    if (!q4_try_enter_ring_user(s)) {
+        *cmds_done     = 0ULL;
+        *total_pcycles = 0ULL;
+        return AEE_EFAILED;
+    }
     q4_ipc_ring_t *r = s->ring;
+    if (!r) {
+        q4_leave_ring_user(s);
+        return AEE_EBADPARM;
+    }
 
     /* Hold HVX 128B lock on worker-0 ring thread for active dispatch (SM8850 uDMA rule #1!). */
     int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
@@ -2894,6 +2985,7 @@ int q4_dsp_run_ring_loop(
     }
     *cmds_done     = done;
     *total_pcycles = HAP_perf_get_pcycles() - c0;
+    q4_leave_ring_user(s);
     return AEE_SUCCESS;
 }
 

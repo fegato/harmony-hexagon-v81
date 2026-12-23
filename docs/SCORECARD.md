@@ -214,7 +214,7 @@
 
 ### 4G. Official Side-by-Side Intelligence & Quality Benchmarks (`Original Upstream` vs `Shipped Harmony v3.0.0`, All 7 Modalities, `2026-12-22`)
 
-*(100% real-model, zero-synthetic side-by-side comparison of untouched upstream Hugging Face FP16/BF16/FP32 models against exact SHA-256-verified shipped Harmony `v3.0.0` packs decoded via Harmony's C11 engines. Reproducible via [`tools/hf_intelligence_eval/`](../tools/hf_intelligence_eval/); raw JSON receipts & charts hosted on [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/blob/main/eval_results/intelligence_benchmark_v300.json).)*
+*(100% real-model, zero-synthetic side-by-side comparison of untouched upstream Hugging Face FP16/BF16/FP32 models against exact SHA-256-verified shipped Harmony `v3.0.0` packs. Execution backends by track: **ASR / TTS / OCR / Image** run Harmony's native C11 inference binaries (`q4-audio-host`, `q4-ocr-cpu`, `q4-img-cpu`); **Core 35B LLM** dequantizes packed `.q4rm`+`.q4e2` weights through Harmony's C11 `q4_dequant_bridge` into PyTorch FP16; **Vision 27L ViT** and **Reflex `0.8B`** evaluate Python-dequantized weights in NumPy/PyTorch — see [`tools/hf_intelligence_eval/README.md`](../tools/hf_intelligence_eval/README.md). Raw JSON receipts & charts hosted on [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/blob/main/eval_results/intelligence_benchmark_v300.json).)*
 
 | Track / Modality | Benchmark & Sample Count | Original Upstream (FP16 / BF16 / FP32) | Shipped Harmony `v3.0.0` Pack | Delta / Retention |
 | :--- | :--- | :--- | :--- | :--- |
@@ -233,7 +233,7 @@
 
 ## 5. 5-Layer Safety-Net Verification Checklist (`v3.0.0` Verified)
 
-- [x] **Layer 1 (Bit-Exact Scalar Ref):** C11 host reference (`tests/test_host_unit.c`, `1,798/1,798` ASan / `1,799` CPU + `src_{img,ocr,audio,reflex}/` suites = `2,115` total) & Python packers match to 0 differing uint32 bits on exact paths (incl. `-0.0` and subnormal FP16 scales).
+- [x] **Layer 1 (Bit-Exact Scalar Ref):** C11 host reference (`src/test_host_unit.c`, `1,798/1,798` ASan / `1,799` CPU + `src_{img,ocr,audio,reflex}/` suites = `2,115` total) & Python packers match to 0 differing uint32 bits on exact paths (incl. `-0.0` and subnormal FP16 scales).
 - [x] **Layer 2 (Static Binary Auditor):** `tests/check_asm.py` (`hexagon-llvm-objdump`, `26/26` self-test PASS) enforces ELF `0x81`/`0x79`/`0x85`, `0` hazards across all `5/5` DSP ELFs, `0` inner-loop stack spills, **0 `-mhvx-ieee-fp` opcodes**, **0 `qf32` branch PHIs**, single-`vmem`-load rule, solo `vextract`, and `--max-frame-bytes 4096`.
 - [x] **Layer 3 (Instruction Emulator):** `hexagon-sim --mv81`/`--mv79`/`--mv85` 0-ULP kernel parity (`fails=0`) + `libnative.a` HMX functional tests.
 - [x] **Layer 4 (Silicon Timing & Formal Verification):** Live `SM8850` bit-exact parity (`0` scalar / `0` `tile32` fallbacks) + `CBMC 6.6.0` `10/10` harnesses (`18,284` properties, `0` failed) + `3,524,285` Clang sanitizer assertions + `62/62` C11 Static Analyzer TUs (`0` critical bugs).

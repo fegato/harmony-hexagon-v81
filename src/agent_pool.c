@@ -27,7 +27,7 @@ typedef struct agent_slot {
     uint32_t              slot_id;
     bool                  in_use;
     char                  agent_id[Q4_AGENT_ID_MAX];
-    q4_agent_prio_t       priority;
+    _Atomic uint32_t      priority;
     q4_host_agent_state_t state;
     uint32_t              token_pos;
     uint32_t              queued_k_tokens;
@@ -108,6 +108,23 @@ struct q4_agent_pool {
 /* ============================================================================
  * Pure Helpers
  * ========================================================================== */
+
+static inline q4_agent_prio_t slot_prio_load(const agent_slot_t *s) {
+    return (q4_agent_prio_t)atomic_load_explicit(&s->priority, memory_order_acquire);
+}
+
+static inline void slot_prio_store(agent_slot_t *s, q4_agent_prio_t p) {
+    atomic_store_explicit(&s->priority, (uint32_t)p, memory_order_release);
+}
+
+static uint64_t agent_id_fnv1a(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
 
 static uint64_t state_total_bytes(const q4_prefix_state_t *st) {
     if (!st) return 0ULL;
@@ -228,25 +245,49 @@ static void slot_reset_locked(agent_slot_t *s, uint32_t id) {
     s->slot_id            = id;
     s->state              = Q4_HAGENT_IDLE;
     s->preempted_at_layer = Q4_AGENT_LAYER_NONE;
+    atomic_init(&s->priority, (uint32_t)Q4_AGENT_PRIO_P2_BACKGROUND);
     atomic_init(&s->cancelled, false);
 }
 
 static void sanitize_agent_id(const char *src, char dst[Q4_AGENT_ID_MAX], uint32_t fallback_id) {
+    if (!src || !src[0]) {
+        snprintf(dst, Q4_AGENT_ID_MAX, "slot-%u", fallback_id);
+        return;
+    }
+    /* Preserve valid UTF-8 (including Arabic/CJK/emoji) and spaces/punctuation while
+     * stripping ASCII control characters. If truncated or empty after filtering, append
+     * a collision-resistant FNV-1a hash of the raw ID so distinct inputs NEVER collide. */
     size_t j = 0u;
-    if (src && src[0]) {
-        for (size_t i = 0u; src[i] != '\0' && j + 1u < Q4_AGENT_ID_MAX; i++) {
-            unsigned char c = (unsigned char)src[i];
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-                c == '.' || c == ':' || c == '@' || c == '/') {
-                dst[j++] = (char)c;
-            }
+    bool truncated = false;
+    bool stripped_any = false;
+    for (size_t i = 0u; src[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20u || c == 0x7Fu) {
+            stripped_any = true;
+            continue;
         }
+        if (j + 1u >= Q4_AGENT_ID_MAX) {
+            truncated = true;
+            break;
+        }
+        dst[j++] = (char)c;
     }
     if (j == 0u) {
-        snprintf(dst, Q4_AGENT_ID_MAX, "slot-%u", fallback_id);
-    } else {
-        dst[j] = '\0';
+        snprintf(dst, Q4_AGENT_ID_MAX, "u-%016llx", (unsigned long long)agent_id_fnv1a(src));
+        return;
+    }
+    dst[j] = '\0';
+    if (truncated || stripped_any) {
+        uint64_t h = agent_id_fnv1a(src);
+        /* Leave room for "-XXXXXXXX" (9 bytes) + NUL and avoid splitting a UTF-8 codepoint */
+        size_t keep = (j > (Q4_AGENT_ID_MAX - 10u)) ? (Q4_AGENT_ID_MAX - 10u) : j;
+        if (keep < j) {
+            while (keep > 0u && (((unsigned char)dst[keep] & 0xC0u) == 0x80u)) {
+                keep--;
+            }
+        }
+        snprintf(dst + keep, Q4_AGENT_ID_MAX - keep, "-%08x", (uint32_t)(h ^ (h >> 32)));
+        return;
     }
 }
 
@@ -384,8 +425,10 @@ static void enforce_hot_budget_locked(q4_agent_pool_t *pool, uint32_t exclude_sl
             } else {
                 const agent_slot_t *v = &pool->slots[victim];
                 /* Evict lower priority first (larger enum value), then oldest LRU timestamp */
-                if ((int)s->priority > (int)v->priority ||
-                    (s->priority == v->priority && s->last_active_ns < v->last_active_ns)) {
+                const q4_agent_prio_t sp = slot_prio_load(s);
+                const q4_agent_prio_t vp = slot_prio_load(v);
+                if ((int)sp > (int)vp ||
+                    (sp == vp && s->last_active_ns < v->last_active_ns)) {
                     victim = (int)i;
                 }
             }
@@ -483,6 +526,7 @@ q4_agent_pool_t *q4_agent_pool_create(uint32_t max_hot_slots, q4_prefix_cache_t 
         pool->slots[i].slot_id            = i;
         pool->slots[i].state              = Q4_HAGENT_IDLE;
         pool->slots[i].preempted_at_layer = Q4_AGENT_LAYER_NONE;
+        atomic_init(&pool->slots[i].priority, (uint32_t)Q4_AGENT_PRIO_P2_BACKGROUND);
         atomic_init(&pool->slots[i].cancelled, false);
     }
     return pool;
@@ -662,7 +706,7 @@ int q4_agent_pool_register_or_get(q4_agent_pool_t *pool,
         for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
             agent_slot_t *s = &pool->slots[i];
             if (s->in_use && strcmp(s->agent_id, norm_id) == 0) {
-                s->priority       = priority;
+                slot_prio_store(s, priority);
                 s->last_active_ns = now;
                 atomic_store_explicit(&s->cancelled, false, memory_order_release);
                 *out_slot_id = i;
@@ -690,8 +734,10 @@ int q4_agent_pool_register_or_get(q4_agent_pool_t *pool,
                 chosen = (int)i;
             } else {
                 const agent_slot_t *c = &pool->slots[chosen];
-                if ((int)s->priority > (int)c->priority ||
-                    (s->priority == c->priority && s->last_active_ns < c->last_active_ns)) {
+                const q4_agent_prio_t sp = slot_prio_load(s);
+                const q4_agent_prio_t cp = slot_prio_load(c);
+                if ((int)sp > (int)cp ||
+                    (sp == cp && s->last_active_ns < c->last_active_ns)) {
                     chosen = (int)i;
                 }
             }
@@ -714,10 +760,14 @@ int q4_agent_pool_register_or_get(q4_agent_pool_t *pool,
         pool->active_loaded_slot = Q4_AGENT_SLOT_INVALID;
     }
     dst->in_use         = true;
-    dst->priority       = priority;
+    slot_prio_store(dst, priority);
     dst->state          = Q4_HAGENT_IDLE;
     dst->last_active_ns = now;
-    sanitize_agent_id(has_name ? norm_id : NULL, dst->agent_id, (uint32_t)chosen);
+    if (has_name) {
+        snprintf(dst->agent_id, sizeof(dst->agent_id), "%s", norm_id);
+    } else {
+        sanitize_agent_id(NULL, dst->agent_id, (uint32_t)chosen);
+    }
     maybe_compact_pool_locked(pool);
 
     *out_slot_id = (uint32_t)chosen;
@@ -729,10 +779,14 @@ int q4_agent_pool_find_by_agent_id(const q4_agent_pool_t *pool,
                                    const char *agent_id,
                                    uint32_t *out_slot_id) {
     if (!pool || !agent_id || !agent_id[0] || !out_slot_id) return Q4_AGENT_ERR_INVALID;
+    char norm_id[Q4_AGENT_ID_MAX];
+    sanitize_agent_id(agent_id, norm_id, 0u);
     q4_agent_pool_t *mp = (q4_agent_pool_t *)pool;
     pthread_mutex_lock(&mp->mu);
     for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
-        if (mp->slots[i].in_use && strcmp(mp->slots[i].agent_id, agent_id) == 0) {
+        if (mp->slots[i].in_use &&
+            (strcmp(mp->slots[i].agent_id, norm_id) == 0 ||
+             strcmp(mp->slots[i].agent_id, agent_id) == 0)) {
             *out_slot_id = i;
             pthread_mutex_unlock(&mp->mu);
             return Q4_AGENT_OK;
@@ -958,8 +1012,9 @@ int q4_agent_pool_switch_to_slot(q4_agent_pool_t *pool,
  * ========================================================================== */
 
 static uint32_t effective_wait_prio_locked(const agent_slot_t *s) {
-    if (s->priority == Q4_AGENT_PRIO_P0_USER_VOICE) return 0u;
-    uint32_t p = (uint32_t)s->priority;
+    const q4_agent_prio_t pr = slot_prio_load(s);
+    if (pr == Q4_AGENT_PRIO_P0_USER_VOICE) return 0u;
+    uint32_t p = (uint32_t)pr;
     uint32_t boost = s->wait_age_ticks / Q4_AGENT_AGING_THRESHOLD;
     if (boost > 0u && p > 1u) {
         p = (p > boost + 1u) ? (p - boost) : 1u; /* Aging can lift P2 -> P1, never beats P0 */
@@ -1002,7 +1057,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
         return Q4_AGENT_ERR_CANCELLED;
     }
 
-    s->priority       = priority;
+    slot_prio_store(s, priority);
     s->waiting_turn   = true;
     s->wait_age_ticks = 0u;
     s->wait_enq_seq   = ++pool->wait_seq_gen;
@@ -1016,7 +1071,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
          * (invoked OUTSIDE pool->mu so abort_cb never nests locks with pool->mu!). */
         uint32_t cur_run = atomic_load_explicit(&pool->running_slot_id, memory_order_acquire);
         if (cur_run < Q4_AGENT_POOL_MAX_SLOTS &&
-            pool->slots[cur_run].priority != Q4_AGENT_PRIO_P0_USER_VOICE) {
+            slot_prio_load(&pool->slots[cur_run]) != Q4_AGENT_PRIO_P0_USER_VOICE) {
             q4_agent_abort_cb_t cb = pool->abort_cb;
             void *user = pool->abort_user;
             pthread_mutex_unlock(&pool->mu);
@@ -1066,7 +1121,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
     } else {
         for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
             if (i != slot_id && pool->slots[i].in_use && pool->slots[i].waiting_turn &&
-                pool->slots[i].priority != Q4_AGENT_PRIO_P0_USER_VOICE) {
+                slot_prio_load(&pool->slots[i]) != Q4_AGENT_PRIO_P0_USER_VOICE) {
                 pool->slots[i].wait_age_ticks++;
             }
         }
@@ -1081,7 +1136,7 @@ bool q4_agent_pool_should_yield(const q4_agent_pool_t *pool, uint32_t slot_id) {
     if (atomic_load_explicit(&pool->slots[slot_id].cancelled, memory_order_acquire)) {
         return true;
     }
-    if (pool->slots[slot_id].priority == Q4_AGENT_PRIO_P0_USER_VOICE) {
+    if (slot_prio_load(&pool->slots[slot_id]) == Q4_AGENT_PRIO_P0_USER_VOICE) {
         return false;
     }
     return atomic_load_explicit(&pool->p0_preempt_requested, memory_order_acquire);
@@ -1154,7 +1209,7 @@ bool q4_agent_pool_should_interleave_p0_decode(const q4_agent_pool_t *pool,
     if (atomic_load_explicit(&pool->slots[prefill_slot_id].cancelled, memory_order_acquire)) {
         return true;
     }
-    if (pool->slots[prefill_slot_id].priority == Q4_AGENT_PRIO_P0_USER_VOICE) {
+    if (slot_prio_load(&pool->slots[prefill_slot_id]) == Q4_AGENT_PRIO_P0_USER_VOICE) {
         return false;
     }
     if (atomic_load_explicit(&pool->p0_preempt_requested, memory_order_acquire) ||
@@ -1168,7 +1223,7 @@ bool q4_agent_pool_should_interleave_p0_decode(const q4_agent_pool_t *pool,
         if (i == prefill_slot_id) continue;
         const agent_slot_t *s = &mp->slots[i];
         if (!s->in_use) continue;
-        if (s->priority != Q4_AGENT_PRIO_P0_USER_VOICE) continue;
+        if (slot_prio_load(s) != Q4_AGENT_PRIO_P0_USER_VOICE) continue;
         if (atomic_load_explicit(&s->cancelled, memory_order_acquire)) continue;
         if (s->waiting_turn ||
             (s->queued_k_tokens > 0u &&
@@ -1205,8 +1260,9 @@ int q4_agent_pool_prefill_chunk_yield(q4_agent_pool_t *pool,
  * ========================================================================== */
 
 static uint32_t slot_batch_eff_prio(const agent_slot_t *s) {
-    if (s->priority == Q4_AGENT_PRIO_P0_USER_VOICE) return 0u;
-    uint32_t p = (uint32_t)s->priority;
+    const q4_agent_prio_t pr = slot_prio_load(s);
+    if (pr == Q4_AGENT_PRIO_P0_USER_VOICE) return 0u;
+    uint32_t p = (uint32_t)pr;
     uint32_t boost = s->age_ticks / Q4_AGENT_AGING_THRESHOLD;
     if (boost > 0u && p > 1u) {
         p = (p > boost + 1u) ? (p - boost) : 1u;
@@ -1271,7 +1327,7 @@ int q4_agent_pool_plan_microbatch(q4_agent_pool_t *pool,
 
     const agent_slot_t *anchor = &pool->slots[cands[0]];
     const uint64_t anchor_l0   = anchor->l0_prefix_hash;
-    const bool anchor_is_p0    = (anchor->priority == Q4_AGENT_PRIO_P0_USER_VOICE);
+    const bool anchor_is_p0    = (slot_prio_load(anchor) == Q4_AGENT_PRIO_P0_USER_VOICE);
 
     /* 2. Sort remaining candidates: P0 first, then same effective prio + matching L0 prefix hash! */
     for (uint32_t i = 1u; i < n_cands; i++) {
@@ -1305,7 +1361,8 @@ int q4_agent_pool_plan_microbatch(q4_agent_pool_t *pool,
     for (uint32_t ci = 0u; ci < n_cands && out_batch->batch_b < max_b; ci++) {
         const uint32_t sid = cands[ci];
         const agent_slot_t *s = &pool->slots[sid];
-        if (anchor_is_p0 && s->priority != Q4_AGENT_PRIO_P0_USER_VOICE) {
+        const q4_agent_prio_t sp = slot_prio_load(s);
+        if (anchor_is_p0 && sp != Q4_AGENT_PRIO_P0_USER_VOICE) {
             /* P0 runs exclusively ahead of lower-priority background agents */
             continue;
         }
@@ -1318,10 +1375,10 @@ int q4_agent_pool_plan_microbatch(q4_agent_pool_t *pool,
         const uint32_t bi = out_batch->batch_b++;
         out_batch->slot_ids[bi]         = sid;
         out_batch->k_tokens[bi]         = sk;
-        out_batch->prios[bi]            = s->priority;
+        out_batch->prios[bi]            = sp;
         out_batch->l0_prefix_hashes[bi] = s->l0_prefix_hash;
         out_batch->total_k_tokens      += sk;
-        if (s->priority == Q4_AGENT_PRIO_P0_USER_VOICE) out_batch->p0_present = true;
+        if (sp == Q4_AGENT_PRIO_P0_USER_VOICE) out_batch->p0_present = true;
         selected_mask[sid] = true;
     }
 
@@ -1343,7 +1400,7 @@ int q4_agent_pool_plan_microbatch(q4_agent_pool_t *pool,
         if (selected_mask[cands[ci]]) {
             s->age_ticks      = 0u;
             s->last_active_ns = plan_now;
-        } else if (s->priority != Q4_AGENT_PRIO_P0_USER_VOICE) {
+        } else if (slot_prio_load(s) != Q4_AGENT_PRIO_P0_USER_VOICE) {
             s->age_ticks++;
         }
     }
@@ -1463,10 +1520,14 @@ int q4_agent_pool_cancel_by_agent_id(q4_agent_pool_t *pool,
                                      const char *agent_id,
                                      uint32_t *out_slot_id) {
     if (!pool || !agent_id || !agent_id[0]) return Q4_AGENT_ERR_INVALID;
+    char norm_id[Q4_AGENT_ID_MAX];
+    sanitize_agent_id(agent_id, norm_id, 0u);
     pthread_mutex_lock(&pool->mu);
     int found = -1;
     for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
-        if (pool->slots[i].in_use && strcmp(pool->slots[i].agent_id, agent_id) == 0) {
+        if (pool->slots[i].in_use &&
+            (strcmp(pool->slots[i].agent_id, norm_id) == 0 ||
+             strcmp(pool->slots[i].agent_id, agent_id) == 0)) {
             found = (int)i;
             break;
         }
@@ -1507,7 +1568,7 @@ uint32_t q4_agent_pool_cancel_all_background(q4_agent_pool_t *pool) {
     uint32_t cur_run = atomic_load_explicit(&pool->running_slot_id, memory_order_acquire);
     for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
         agent_slot_t *s = &pool->slots[i];
-        if (!s->in_use || s->priority == Q4_AGENT_PRIO_P0_USER_VOICE) continue;
+        if (!s->in_use || slot_prio_load(s) == Q4_AGENT_PRIO_P0_USER_VOICE) continue;
         if (!atomic_load_explicit(&s->cancelled, memory_order_acquire)) {
             atomic_store_explicit(&s->cancelled, true, memory_order_release);
             s->queued_k_tokens = 0u;
@@ -1535,7 +1596,7 @@ static void fill_slot_info_locked(const agent_slot_t *s, q4_agent_slot_info_t *o
     out->slot_id         = s->slot_id;
     out->in_use          = s->in_use;
     snprintf(out->agent_id, sizeof(out->agent_id), "%s", s->agent_id);
-    out->priority        = s->priority;
+    out->priority        = slot_prio_load(s);
     out->state           = s->state;
     out->token_pos          = s->token_pos;
     out->queued_k_tokens    = s->queued_k_tokens;
@@ -1621,13 +1682,47 @@ int q4_agent_pool_get_slot_info(const q4_agent_pool_t *pool,
     return Q4_AGENT_OK;
 }
 
-static size_t append_fmt(char *out, size_t cap, size_t pos, const char *s) {
-    if (!s || pos >= cap) return pos;
+static size_t append_fmt(char *out, size_t cap, size_t pos, const char *s, bool *truncated) {
+    if (!s) return pos;
     size_t n = strlen(s);
-    if (pos + n >= cap) n = (cap - 1u) - pos;
+    if (pos >= cap || n >= cap - pos) {
+        if (truncated) *truncated = true;
+        if (cap > 0u && pos < cap) {
+            size_t copy_n = (cap - 1u) - pos;
+            if (copy_n > 0u) memcpy(out + pos, s, copy_n);
+            out[cap - 1u] = '\0';
+            return cap - 1u;
+        }
+        return pos;
+    }
     memcpy(out + pos, s, n);
     out[pos + n] = '\0';
     return pos + n;
+}
+
+static void json_escape_id(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t j = 0u;
+    for (const unsigned char *p = (const unsigned char *)src; *p && j + 1u < cap; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            if (j + 2u >= cap) break;
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c < 0x20u) {
+            if (j + 6u >= cap) break;
+            int w = snprintf(dst + j, cap - j, "\\u%04x", (unsigned)c);
+            if (w <= 0) break;
+            j += (size_t)w;
+        } else {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
 }
 
 int q4_agent_pool_format_json(const q4_agent_pool_t *pool, char *out, size_t cap) {
@@ -1648,7 +1743,7 @@ int q4_agent_pool_format_json(const q4_agent_pool_t *pool, char *out, size_t cap
 
     char head[1024];
     int run_id = (st.running_slot_id == Q4_AGENT_SLOT_INVALID) ? -1 : (int)st.running_slot_id;
-    snprintf(head, sizeof(head),
+    int hn = snprintf(head, sizeof(head),
              "{\"max_slots\":%u,\"max_hot_slots\":%u,\"active_slots\":%u,"
              "\"hot_slots\":%u,\"preempted_slots\":%u,\"spilled_slots\":%u,"
              "\"running_slot_id\":%d,\"queue_depth\":%u,\"p0_waiters\":%u,"
@@ -1681,13 +1776,16 @@ int q4_agent_pool_format_json(const q4_agent_pool_t *pool, char *out, size_t cap
              (unsigned long long)st.total_gdn_q8_bytes_saved,
              (unsigned long long)st.total_prefill_interleaves);
 
-    size_t pos = append_fmt(out, cap, 0u, head);
+    bool truncated = (hn < 0 || (size_t)hn >= sizeof(head));
+    size_t pos = append_fmt(out, cap, 0u, head, &truncated);
     bool first = true;
     for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
         const q4_agent_slot_info_t *si = &infos[i];
         if (!si->in_use) continue;
-        char item[640];
-        snprintf(item, sizeof(item),
+        char esc_id[Q4_AGENT_ID_MAX * 2u + 8u];
+        json_escape_id(si->agent_id, esc_id, sizeof(esc_id));
+        char item[768];
+        int in = snprintf(item, sizeof(item),
                  "%s{\"slot_id\":%u,\"agent_id\":\"%s\",\"priority\":\"%s\","
                  "\"state\":\"%s\",\"token_pos\":%u,\"queued_k\":%u,"
                  "\"radix_node_id\":%u,\"l0_prefix_hash\":\"%016llx\","
@@ -1697,7 +1795,7 @@ int q4_agent_pool_format_json(const q4_agent_pool_t *pool, char *out, size_t cap
                  "\"preempt_count\":%llu,\"resume_count\":%llu,"
                  "\"spill_count\":%llu,\"reload_count\":%llu,\"last_switch_us\":%.2f}",
                  first ? "" : ",",
-                 si->slot_id, si->agent_id,
+                 si->slot_id, esc_id,
                  q4_agent_prio_name(si->priority),
                  q4_agent_slot_state_name(si->state),
                  si->token_pos, si->queued_k_tokens,
@@ -1715,11 +1813,12 @@ int q4_agent_pool_format_json(const q4_agent_pool_t *pool, char *out, size_t cap
                  (unsigned long long)si->spill_count,
                  (unsigned long long)si->reload_count,
                  si->last_switch_us);
+        if (in < 0 || (size_t)in >= sizeof(item)) truncated = true;
         first = false;
-        pos = append_fmt(out, cap, pos, item);
+        pos = append_fmt(out, cap, pos, item, &truncated);
     }
-    pos = append_fmt(out, cap, pos, "]}");
-    return (pos < cap) ? (int)pos : -1;
+    pos = append_fmt(out, cap, pos, "]}", &truncated);
+    return (!truncated && pos < cap) ? (int)pos : -1;
 }
 
 /* ============================================================================
@@ -1794,8 +1893,12 @@ static int ensure_dsp_slot_arena_for_pool(q4_agent_pool_t *pool,
     int arc = q4_engine_agent_slot_alloc(eng, slot_id, max_ctx_len, max_k_tokens,
                                          kv_format, slot_flags, prio, slot_id);
     if (arc == Q4_ERR_OOM_VTCM && pool != NULL) {
-        /* Hot-slot budget full (e.g. 12 GB -> 2 hot slots): evict LRU lower-priority DSP arena */
+        /* Hot-slot budget full (e.g. 12 GB -> 2 hot slots): evict LRU lower-priority DSP arena,
+         * spilling/preserving victim KV+GDN state BEFORE freeing its DSP arena! */
         int victim = -1;
+        bool victim_is_active = false;
+        int32_t *victim_toks = NULL;
+        uint32_t victim_n_toks = 0u;
         pthread_mutex_lock(&pool->mu);
         for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
             if (i == slot_id) continue;
@@ -1806,23 +1909,84 @@ static int ensure_dsp_slot_arena_for_pool(q4_agent_pool_t *pool,
                 victim = (int)i;
             } else {
                 const agent_slot_t *v = &pool->slots[victim];
-                if ((int)s->priority > (int)v->priority ||
-                    (s->priority == v->priority && s->last_active_ns < v->last_active_ns)) {
+                const q4_agent_prio_t sp = slot_prio_load(s);
+                const q4_agent_prio_t vp = slot_prio_load(v);
+                if ((int)sp > (int)vp ||
+                    (sp == vp && s->last_active_ns < v->last_active_ns)) {
                     victim = (int)i;
                 }
             }
         }
         if (victim >= 0) {
-            pool->slots[victim].dsp_slot_bound  = false;
-            pool->slots[victim].dsp_arena_bytes = 0ULL;
-            if (pool->slots[victim].state == Q4_HAGENT_HOT) {
-                pool->slots[victim].state = Q4_HAGENT_SPILLED;
+            victim_is_active = (pool->active_loaded_slot == (uint32_t)victim);
+            const agent_slot_t *vs = &pool->slots[victim];
+            if (victim_is_active && vs->tokens && vs->n_tokens > 0u) {
+                victim_toks = (int32_t *)malloc((size_t)vs->n_tokens * sizeof(int32_t));
+                if (victim_toks) {
+                    memcpy(victim_toks, vs->tokens, (size_t)vs->n_tokens * sizeof(int32_t));
+                    victim_n_toks = vs->n_tokens;
+                }
             }
-            pool->slots[victim].spill_count++;
-            pool->total_spills++;
         }
         pthread_mutex_unlock(&pool->mu);
+
         if (victim >= 0) {
+            /* If victim currently owns the live engine state, export it BEFORE freeing the DSP arena */
+            q4_prefix_state_t exported;
+            memset(&exported, 0, sizeof(exported));
+            bool have_exported = false;
+            if (victim_is_active &&
+                q4_engine_export_state(eng, victim_toks, victim_n_toks, &exported) == 0) {
+                have_exported = true;
+            }
+            free(victim_toks);
+            victim_toks = NULL;
+
+            pthread_mutex_lock(&pool->mu);
+            agent_slot_t *vs = &pool->slots[victim];
+            if (have_exported) {
+                if (pool->spill_pc && vs->tokens && vs->n_tokens > 0u) {
+                    int src = q4_prefix_cache_save_move(pool->spill_pc,
+                                                        vs->tokens, vs->n_tokens,
+                                                        Q4_PC_ANCHOR_EXACT,
+                                                        &exported);
+                    slot_clear_hot_state(vs);
+                    vs->spilled_to_pc = (src == 0);
+                } else {
+                    /* Keep exported state in host RAM if no disk spill_pc is attached */
+                    slot_clear_hot_state(vs);
+                    vs->hot_state     = exported;
+                    memset(&exported, 0, sizeof(exported));
+                    vs->has_hot_state = true;
+                    vs->state_bytes   = state_total_bytes(&vs->hot_state);
+                    slot_sync_gdn_meta_locked(vs);
+                    vs->spilled_to_pc = false;
+                }
+            } else if (vs->has_hot_state && pool->spill_pc && vs->tokens && vs->n_tokens > 0u) {
+                int src = q4_prefix_cache_save_move(pool->spill_pc,
+                                                    vs->tokens, vs->n_tokens,
+                                                    Q4_PC_ANCHOR_EXACT,
+                                                    &vs->hot_state);
+                vs->has_hot_state      = false;
+                vs->state_bytes        = 0ULL;
+                vs->gdn_state_dtype    = Q4_GDN_STATE_DTYPE_FP32;
+                vs->gdn_q8_saved_bytes = 0ULL;
+                vs->spilled_to_pc      = (src == 0);
+            }
+
+            vs->dsp_slot_bound  = false;
+            vs->dsp_arena_bytes = 0ULL;
+            if (vs->state == Q4_HAGENT_HOT || vs->state == Q4_HAGENT_PREEMPTED) {
+                vs->state = Q4_HAGENT_SPILLED;
+            }
+            if (pool->active_loaded_slot == (uint32_t)victim) {
+                pool->active_loaded_slot = Q4_AGENT_SLOT_INVALID;
+            }
+            vs->spill_count++;
+            pool->total_spills++;
+            pthread_mutex_unlock(&pool->mu);
+
+            q4_prefix_state_free(&exported);
             q4_engine_agent_slot_free(eng, (uint32_t)victim);
             arc = q4_engine_agent_slot_alloc(eng, slot_id, max_ctx_len, max_k_tokens,
                                              kv_format, slot_flags, prio, slot_id);
@@ -1849,7 +2013,7 @@ int q4_agent_pool_dsp_bind_slot(q4_agent_pool_t *pool,
         pthread_mutex_unlock(&pool->mu);
         return Q4_ERR_INVALID_ARG;
     }
-    const uint32_t prio = (uint32_t)s->priority;
+    const uint32_t prio = (uint32_t)slot_prio_load(s);
     pool->dsp_eng = eng;
     pthread_mutex_unlock(&pool->mu);
 

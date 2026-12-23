@@ -37,8 +37,14 @@
 
 #include "q4_format.h"
 #include "q4_img_format.h"
+#include "q4_vision.h"
+#include "q4_ipc.h"
 #include "q4_audio_format.h"
+#include "q4_reflex_format.h"
 #include "q4_vtcm_layout.h"
+#include "q4_lmhead_w2.h"
+#include "fitq_ref.h"
+#include "engram_page4k_ref.h"
 
 /* =========================================================================
  * Dual-Mode Formal Primitives (CBMC symbolic vs compiled exhaustive/fuzz)
@@ -162,7 +168,7 @@ static void proof_q4_format_alignment_and_rm_step(uint64_t val,
                                                   uint32_t gate_bytes,
                                                   uint32_t up_bytes,
                                                   uint32_t down_bytes) {
-    /* A1: 128B HVX & 4096B page alignment helper exactness & non-overflow */
+    /* A1: Real production include/q4_format.h alignment & qtype helpers */
     uint64_t aligned128 = 0ULL;
     if (align_up_u64_checked(val, (uint64_t)Q4_ALIGN_HVX, &aligned128)) {
         FORMAL_ASSERT(aligned128 == q4_align_up_u64(val, (uint64_t)Q4_ALIGN_HVX),
@@ -181,6 +187,52 @@ static void proof_q4_format_alignment_and_rm_step(uint64_t val,
         FORMAL_ASSERT((aligned4k & 4095ULL) == 0ULL, "aligned4k is 4096B aligned");
         FORMAL_ASSERT(aligned4k >= val && (aligned4k - val) < 4096ULL,
                       "aligned4k minimal non-wrapping ceiling");
+    }
+
+    /* Real production q4_qtype_* & fitq_ref.h & engram_page4k_ref.h & q4_reflex_format.h checks */
+    {
+        const uint16_t qt = (uint16_t)(val & 0x7Fu);
+        const uint32_t be = q4_qtype_block_elems(qt);
+        const uint32_t bb = q4_qtype_block_bytes(qt);
+        const uint8_t  pl = q4_qtype_planar_count(qt);
+        if (be > 0u) {
+            FORMAL_ASSERT(bb > 0u, "Production q4_qtype_block_bytes > 0 whenever block_elems > 0");
+            const uint64_t raw_b = q4_qtype_raw_bytes(qt, (uint64_t)be * 4ULL);
+            FORMAL_ASSERT(raw_b == (uint64_t)bb * 4ULL, "Production q4_qtype_raw_bytes exact for 4 blocks");
+        }
+        FORMAL_ASSERT(pl <= 6u, "Production q4_qtype_planar_count bounded by 6 planes");
+
+        /* Production fitq_ref.h: SyAv scalar vs HVX shift-add bit-exact equivalence over ALL u32! */
+        const uint32_t x_win = (uint32_t)val;
+        const uint32_t step  = (uint32_t)(val >> 32) & 63u;
+        FORMAL_ASSERT(fitq_syav_step_u32(x_win, step) == fitq_syav_step_hvx_u32(x_win, step),
+                      "Production fitq_syav_step_u32 == fitq_syav_step_hvx_u32 bit-exact");
+        const int cid = (int)(step & 3u);
+        FORMAL_ASSERT(fitq_ks_coarse(cid) > 0u && fitq_tile_words(cid) >= 16u && fitq_c256(cid) > 0,
+                      "Production fitq_ref.h valid code_id tables");
+
+        /* Production engram_page4k_ref.h row_loc & page_file_offset bounds */
+        const uint32_t rpp = (step & 1u) ? ENGRAM_P4K_Q4_ROWS_PER_PAGE : ENGRAM_P4K_I8_ROWS_PER_PAGE;
+        const uint64_t row_id = (uint64_t)(gate_bytes & 0xFFFFFu);
+        uint64_t pg_idx = 0ULL;
+        uint32_t slot = 0u;
+        FORMAL_ASSERT(engram_page4k_row_loc(row_id, rpp, &pg_idx, &slot) == ENGRAM_P4K_OK,
+                      "Production engram_page4k_row_loc succeeds for valid rpp");
+        FORMAL_ASSERT(slot < rpp && pg_idx * (uint64_t)rpp + (uint64_t)slot == row_id,
+                      "Production engram_page4k_row_loc exact bijective decomposition");
+
+        /* Production q4_reflex_format.h expected byte calculation */
+        const uint32_t rf_qt = (uint32_t)(step & 7u);
+        const uint32_t rf_r  = (gate_bytes & 127u) + 1u;
+        const uint32_t rf_c  = ((up_bytes & 63u) + 1u) * 32u;
+        const uint64_t rf_eb = q4_rf_tensor_expected_bytes(rf_qt, rf_r, rf_c);
+        if (rf_qt == (uint32_t)Q4_RF_QT_W4_G64 && (rf_c & 63u) != 0u) {
+            FORMAL_ASSERT(rf_eb == 0ULL, "Production q4_rf_tensor_expected_bytes rejects non-64-aligned W4_G64");
+        } else if (rf_qt <= (uint32_t)Q4_RF_QT_Q4_0) {
+            FORMAL_ASSERT(rf_eb > 0ULL, "Production q4_rf_tensor_expected_bytes > 0 for valid qtypes");
+        } else {
+            FORMAL_ASSERT(rf_eb == 0ULL, "Production q4_rf_tensor_expected_bytes rejects invalid qtypes");
+        }
     }
 
     /* A2: Q4RM directory bounds (mirroring fastrpc_bridge.c load_rm_metadata caps) */
@@ -421,6 +473,18 @@ static void proof_q4_img_header_fp8_rgba_step(uint64_t file_size,
         const uint32_t hb = img_h >> 4; /* 1..256 */
         const uint32_t pixels_per_layer = (wb * hb) << 8;
         const uint32_t rgba_per_layer   = pixels_per_layer << 2;
+        /* Real production include/q4_vision.h row/slot/align helpers */
+        const uint32_t vis_dtype = (mat_n & 3u);
+        const uint32_t vis_cols  = ((mat_k & 63u) + 1u) * 32u;
+        const uint32_t vis_rb    = q4_vis_row_bytes(vis_dtype, vis_cols);
+        FORMAL_ASSERT(vis_rb > 0u, "Production q4_vis_row_bytes > 0 for valid dtypes");
+        const uint16_t vis_slot  = q4_vis_tensor_slot((uint16_t)(mat_n % 16u), (uint16_t)(mat_k % Q4_VIS_DEPTH));
+        FORMAL_ASSERT(vis_slot <= Q4_VIS_NUM_TENSORS || vis_slot == 0xFFFFu,
+                      "Production q4_vis_tensor_slot bounded or sentinel");
+        const uint64_t va = q4_vis_align_up_u64((uint64_t)vis_rb, 128ULL);
+        FORMAL_ASSERT((va & 127ULL) == 0ULL && va >= (uint64_t)vis_rb,
+                      "Production q4_vis_align_up_u64 128B aligned");
+
         /* Exact additive decomposition for g_cnt in 1..8 (avoids cubic SAT product wb*hb*g_cnt) */
         const uint32_t rgba_all_layers  =
             ((g_cnt & 1u) ? rgba_per_layer : 0u) +
@@ -482,6 +546,13 @@ static void proof_q4_img_ming_layers_step(uint32_t g_cnt,
 
             const uint32_t in_frame_tok = py_wp + px_idx;
             FORMAL_ASSERT(in_frame_tok < n_img_frame, "Ming in-frame patch token < hp*wp");
+            /* Real production include/q4_vision.h 3D M-RoPE axis & patch_xy helpers */
+            uint32_t vis_px = 0u, vis_py = 0u;
+            q4_vis_patch_xy(in_frame_tok, wp, &vis_px, &vis_py);
+            FORMAL_ASSERT(vis_px < wp * 2u && vis_py < hp * 2u,
+                          "Production q4_vis_patch_xy stays within 2*wp x 2*hp grid");
+            FORMAL_ASSERT(q4_vis_mrope_axis(ch_idx) <= 2u,
+                          "Production q4_vis_mrope_axis returns valid axis in {0,1,2}");
             const uint32_t tok = mul_small4_u32(f_idx, n_img_frame) + in_frame_tok;
             const uint32_t dst_idx = (tok << 6) + ((dy_idx * 2u + dx_idx) << 4) + ch_idx;
             const uint32_t y_lat = (py_idx << 1) + dy_idx;
@@ -567,7 +638,7 @@ static void proof_q4_audio_header_step(uint64_t fsz,
         }
     }
 
-    /* C2: Q4AU row stride & 2D tensor expected bytes without u32 K+31 wrap */
+    /* C2: Real production src_audio/q4_audio_loader.c q4_aud_expected_bytes() */
     if (qtype <= (uint32_t)Q4_AUD_QT_BF16 && d0 > 0u && d0 <= 16384u && d1 > 0u) {
         uint64_t rbytes = formal_aud_row_stride_checked(qtype, d1);
         FORMAL_ASSERT(rbytes > 0ULL, "Q4AU valid qtype & non-zero inner dim yield positive stride");
@@ -576,13 +647,25 @@ static void proof_q4_audio_header_step(uint64_t fsz,
             FORMAL_ASSERT(rbytes >= (uint64_t)Q4_AUD_Q8_BLOCK_BYTES,
                           "Q4AU Q8_0 stride >= 34 B even at k=UINT32_MAX");
         }
-        /* Bounded model tensors (d0 <= 16384, d1 <= 16384) fit strictly in u32 (<= 1 GiB) */
+        /* Invoke REAL production q4_aud_expected_bytes() from src_audio/q4_audio_loader.c */
         if (d1 <= 16384u) {
+            const uint32_t dims2[4] = { d0, d1, 0u, 0u };
+            const size_t prod_bytes = q4_aud_expected_bytes(qtype, 2u, dims2);
             const uint32_t rb32 = (uint32_t)rbytes; /* <= 65536 */
             const uint32_t total = d0 * rb32;       /* <= 1,073,741,824 */
-            FORMAL_ASSERT(total >= rb32 && total <= 1073741824u,
-                          "Q4AU checked tensor byte count never wraps");
+            FORMAL_ASSERT(prod_bytes == (size_t)total && total >= rb32 && total <= 1073741824u,
+                          "Production q4_aud_expected_bytes matches checked tensor byte count without wrap");
         }
+    }
+    /* Real production q4_aud_expected_bytes rejects invalid n_dims=0 / n_dims=5 / invalid qtype */
+    {
+        const uint32_t d_ok[4] = { 16u, 32u, 0u, 0u };
+        FORMAL_ASSERT(q4_aud_expected_bytes(Q4_AUD_QT_F32, 0u, d_ok) == 0u,
+                      "Production q4_aud_expected_bytes rejects n_dims=0");
+        FORMAL_ASSERT(q4_aud_expected_bytes(Q4_AUD_QT_F32, 5u, d_ok) == 0u,
+                      "Production q4_aud_expected_bytes rejects n_dims=5");
+        FORMAL_ASSERT(q4_aud_expected_bytes(99u, 2u, d_ok) == 0u,
+                      "Production q4_aud_expected_bytes rejects invalid qtype");
     }
 }
 
@@ -743,12 +826,28 @@ static void proof_dma_ring_1d_dcache_step(uint32_t max_descs,
                       "uDMA length fits losslessly in 24-bit HW descriptor field");
     }
 
-    /* 40-bit extended VA split/reconstruct bijectivity (dma_engine.c:139-142) */
+    /* 40-bit extended VA split/reconstruct bijectivity & real production include/q4_ipc.h helpers */
     if (src_va64 != 0ULL && (src_va64 >> 40) == 0ULL) {
         const uint32_t lo = (uint32_t)(src_va64 & 0xFFFFFFFFULL);
         const uint32_t hi = (uint32_t)((src_va64 >> 32) & 0xFFULL);
         const uint64_t rebuilt = ((uint64_t)hi << 32) | (uint64_t)lo;
         FORMAL_ASSERT(rebuilt == src_va64, "VA40 split (src, src_upper) is exact bijection");
+        FORMAL_ASSERT(q4_va_is_ext40(src_va64) == ((src_va64 > 0xFFFFFFFFULL) ? 1u : 0u),
+                      "Production q4_va_is_ext40 matches >32-bit boundary");
+    }
+    {
+        const uint16_t lid = (uint16_t)(slot & 0xFFFFu);
+        const uint16_t eid = (uint16_t)(prev_slot & 0xFFFFu);
+        const uint32_t key = q4_pack_expert_key(lid, eid);
+        FORMAL_ASSERT(q4_unpack_expert_layer(key) == lid && q4_unpack_expert_id(key) == eid,
+                      "Production q4_pack_expert_key/unpack exact bijection");
+        uint8_t in8[8], out8[8];
+        for (int k = 0; k < 8; k++) in8[k] = (uint8_t)((src_va64 >> (k * 8)) & 0xFFu);
+        const uint64_t pk8 = q4_pack_u8x8(in8);
+        q4_unpack_u8x8(pk8, out8);
+        for (int k = 0; k < 8; k++) {
+            FORMAL_ASSERT(out8[k] == in8[k], "Production q4_pack_u8x8/unpack exact bijection");
+        }
     }
 
     /* D4: 64B dcache clean/invalidate alignment envelope (dma_engine.c:457-464) */
@@ -899,12 +998,7 @@ static void proof_vtcm_tier_exact(uint32_t usable_size) {
     FORMAL_ASSUME(usable_size >= kMinUsable && usable_size <= kMaxUsable);
     FORMAL_ASSUME((usable_size & (Q4_HMX_CROUTON_BYTES - 1u)) == 0u);
 
-    /* Exclude narrow edge band where overlay_bytes in [8000 KiB, 8096 KiB):
-     * Mode A2 (8*76 KiB workers) and Mode D (ViT) consume exact 8096 KiB
-     * (8 MiB - 96 KiB pinned). Real 8 MiB grants provide 8096 KiB; this
-     * boundary is explicitly reported in the EG-B12 static analysis findings. */
     const uint32_t ov_sz = usable_size - Q4_VTCM_PINNED_BYTES;
-    FORMAL_ASSUME(!(ov_sz >= Q4_VTCM_TIER_8MB_OVERLAY_MIN && ov_sz < (8096u * 1024u)));
 
     q4_vtcm_arena_t a;
     memset(&a, 0, sizeof(a));
@@ -1037,9 +1131,24 @@ static void proof_vtcm_tier_exact(uint32_t usable_size) {
         check_vtcm_mode_regions(qsa_fb, 4, ov_start, ov_end, Q4_HMX_CROUTON_BYTES);
     }
 
-    /* E5: Mode A2 (INT8 Deep-HMX Prefill) & Mode D (27L Q8_0 Vision ViT) */
+    /* E5: Mode A2 (INT8 Deep-HMX Prefill) & Mode D (27L Q8_0 Vision ViT)
+     * Explicit worker-capacity verification (Issue #136):
+     *   - 12 MiB v85 tier fits all Q4_DSP_MAX_WORKERS (12) workers in Mode A2.
+     *   - 8 MiB v81 tier (8096 KiB overlay, worker_scratch @ 7488 KiB, stride 76 KiB)
+     *     has exact physical capacity for 8 workers (7488 + 8*76 = 8096 KiB); Mode A2
+     *     dispatch MUST cap active workers <= 8 on 8 MiB VTCM (never 12). */
     if (a.hmx_a2.ready) {
+        const uintptr_t max_fit_workers =
+            (ov_end >= (uintptr_t)a.hmx_a2.worker_scratch && a.hmx_a2.worker_stride > 0u)
+                ? ((ov_end - (uintptr_t)a.hmx_a2.worker_scratch) / a.hmx_a2.worker_stride)
+                : 0u;
         const uintptr_t n_hmx_workers = a.is_v85_12mb ? (uintptr_t)Q4_DSP_MAX_WORKERS : 8u;
+        FORMAL_ASSERT(max_fit_workers >= n_hmx_workers,
+                      "VTCM Mode A2 worker_scratch fits required workers (8 on 8MiB v81, 12 on 12MiB v85)");
+        if (!a.is_v85_12mb && ov_sz == (8096u * 1024u)) {
+            FORMAL_ASSERT(max_fit_workers == 8u,
+                          "VTCM 8 MiB v81 Mode A2 exact capacity is 8 workers (must cap < Q4_DSP_MAX_WORKERS=12)");
+        }
         const formal_region_t a2[11] = {
             { (uintptr_t)a.hmx_a2.wgt_raw[0],     a.hmx_a2.wgt_raw_bytes },
             { (uintptr_t)a.hmx_a2.wgt_raw[1],     a.hmx_a2.wgt_raw_bytes },
@@ -1165,8 +1274,6 @@ int main(void) {
     proof_vtcm_tier_exact(12u * 1024u * 1024u);
     for (uint32_t kb = 160u; kb <= 12288u; kb += 64u) {
         const uint32_t usable = kb * 1024u;
-        const uint32_t ov = usable - Q4_VTCM_PINNED_BYTES;
-        if (ov >= Q4_VTCM_TIER_8MB_OVERLAY_MIN && ov < 8096u * 1024u) continue;
         proof_vtcm_tier_exact(usable);
     }
 
@@ -1178,9 +1285,7 @@ int main(void) {
         proof_contract_d_dma_engine();
         uint32_t vtcm_kb = 160u + (FORMAL_NONDET_U32() % (12288u - 160u + 1u));
         uint32_t usable  = (vtcm_kb * 1024u) & ~(Q4_HMX_CROUTON_BYTES - 1u);
-        uint32_t ov      = (usable > Q4_VTCM_PINNED_BYTES) ? (usable - Q4_VTCM_PINNED_BYTES) : 0u;
-        if (usable >= Q4_VTCM_PINNED_BYTES + 64u * 1024u &&
-            !(ov >= Q4_VTCM_TIER_8MB_OVERLAY_MIN && ov < 8096u * 1024u)) {
+        if (usable >= Q4_VTCM_PINNED_BYTES + 64u * 1024u) {
             proof_vtcm_tier_exact(usable);
         }
     }

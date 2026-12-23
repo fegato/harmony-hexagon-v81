@@ -477,6 +477,7 @@ void q4_ocr_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]);
 
 char *q4_ocr_bidi_logical_from_visual(const char *visual_utf8);
 char *q4_ocr_bidi_visual_from_logical(const char *logical_utf8, int base_level);
+char *q4_ocr_bidi_visual_clusters_from_logical(const char *logical_utf8, int base_level);
 void  q4_ocr_normalize_arabic_decimals(char *utf8_inplace);
 
 /* Opt-in Uthmani -> Imla'i Arabic script normalizer (nuqta-ocr#6, default OFF).

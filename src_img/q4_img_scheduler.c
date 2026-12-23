@@ -11,6 +11,12 @@
 #include <math.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 /* =========================================================================
  * FlowMatchEulerDiscreteScheduler
  * ========================================================================= */
@@ -395,3 +401,7 @@ int q4_img_preview_x0_to_rgb(const float *x0_latents,
     *out_h = h_lat;
     return Q4_IMG_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

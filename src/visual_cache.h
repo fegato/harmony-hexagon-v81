@@ -26,7 +26,7 @@ extern "C" {
 typedef struct q4_visual_cache_key {
     uint8_t  sha256[32];
     uint64_t fnv1a;
-    uint32_t payload_bytes;
+    uint64_t payload_bytes;
     uint32_t src_w;
     uint32_t src_h;
     uint32_t min_pixels;

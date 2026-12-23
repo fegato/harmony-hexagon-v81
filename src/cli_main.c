@@ -358,16 +358,22 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
     FILE *jf = json_out_path ? fopen(json_out_path, "wb") : NULL;
     char jbuf[16384];
     size_t jpos = 0;
-    jpos += (size_t)snprintf(jbuf + jpos, sizeof(jbuf) - jpos,
-                             "{\n  \"version\": \"%s\",\n  \"backend\": \"%s\",\n"
-                             "  \"spec_requested\": \"%s\",\n  \"dma_buf_mb\": %.1f,\n"
-                             "  \"dma_buf_t1_mb\": %.1f,\n  \"dma_buf_t2_mb\": %.1f,\n"
-                             "  \"temp_before_c\": %.1f,\n  \"runs\": [\n",
-                             Q4_VERSION_STR, hw->backend, q4_spec_to_str(base_gp->spec_mode),
-                             (double)hw->dma_buf_total_bytes / 1048576.0,
-                             (double)hw->dma_buf_t1_bytes / 1048576.0,
-                             (double)hw->dma_buf_t2_bytes / 1048576.0,
-                             s_before.thermal_c);
+    {
+        int wn = snprintf(jbuf + jpos, sizeof(jbuf) - jpos,
+                          "{\n  \"version\": \"%s\",\n  \"backend\": \"%s\",\n"
+                          "  \"spec_requested\": \"%s\",\n  \"dma_buf_mb\": %.1f,\n"
+                          "  \"dma_buf_t1_mb\": %.1f,\n  \"dma_buf_t2_mb\": %.1f,\n"
+                          "  \"temp_before_c\": %.1f,\n  \"runs\": [\n",
+                          Q4_VERSION_STR, hw->backend, q4_spec_to_str(base_gp->spec_mode),
+                          (double)hw->dma_buf_total_bytes / 1048576.0,
+                          (double)hw->dma_buf_t1_bytes / 1048576.0,
+                          (double)hw->dma_buf_t2_bytes / 1048576.0,
+                          s_before.thermal_c);
+        if (wn > 0) {
+            size_t avail = sizeof(jbuf) - 1u - jpos;
+            jpos += ((size_t)wn < avail) ? (size_t)wn : avail;
+        }
+    }
 
     bool any_err = false;
     for (int i = 0; i < np; i++) {
@@ -401,7 +407,7 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                tm.cache_hit_pct, tm.vm_rss_mb, tm.dma_buf_mb, tm.mem_avail_mb, tm.thermal_c);
 
         if (jpos + 960 < sizeof(jbuf)) {
-            jpos += (size_t)snprintf(
+            int wn = snprintf(
                 jbuf + jpos, sizeof(jbuf) - jpos,
                 "    {\"prefill\":%u,\"decode\":%u,\"prompt_s\":%.4f,\"gen_s\":%.4f,"
                 "\"read_tok_s\":%.2f,\"write_tok_s\":%.2f,\"zero_miss_tok_s\":%.2f,"
@@ -430,14 +436,24 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                 (unsigned long long)tm.tree_fork_hits,
                 tm.tree_mean_forks,
                 (i + 1 < np) ? "," : "");
+            if (wn > 0) {
+                size_t avail = sizeof(jbuf) - 1u - jpos;
+                jpos += ((size_t)wn < avail) ? (size_t)wn : avail;
+            }
         }
     }
 
     q4_sys_info_t s_after;
     q4_read_sys_info(&s_after);
-    jpos += (size_t)snprintf(jbuf + jpos, sizeof(jbuf) - jpos,
-                             "  ],\n  \"temp_after_c\": %.1f,\n  \"mem_avail_after_mb\": %.1f\n}\n",
-                             s_after.thermal_c, s_after.mem_avail_mb);
+    if (jpos + 1u < sizeof(jbuf)) {
+        int wn = snprintf(jbuf + jpos, sizeof(jbuf) - jpos,
+                          "  ],\n  \"temp_after_c\": %.1f,\n  \"mem_avail_after_mb\": %.1f\n}\n",
+                          s_after.thermal_c, s_after.mem_avail_mb);
+        if (wn > 0) {
+            size_t avail = sizeof(jbuf) - 1u - jpos;
+            jpos += ((size_t)wn < avail) ? (size_t)wn : avail;
+        }
+    }
 
     printf("\n%s", jbuf);
     if (jf) {
@@ -522,8 +538,14 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
         }
 
         if (n_hist + 2 > cap_hist) {
-            cap_hist = cap_hist ? cap_hist * 2 : 16;
-            hist = (hist_msg_t *)realloc(hist, cap_hist * sizeof(hist_msg_t));
+            size_t new_cap = cap_hist ? cap_hist * 2 : 16;
+            hist_msg_t *nhist = (hist_msg_t *)realloc(hist, new_cap * sizeof(hist_msg_t));
+            if (!nhist) {
+                fprintf(stderr, "[q4-npu] ERROR: out of memory extending chat history\n");
+                continue;
+            }
+            hist = nhist;
+            cap_hist = new_cap;
         }
         hist[n_hist].role = strdup("user");
         if (pending_attach) {
@@ -542,10 +564,22 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
             hist[n_hist].content = strdup(line);
         }
         hist[n_hist].reasoning = NULL;
+        if (!hist[n_hist].role || !hist[n_hist].content) {
+            free(hist[n_hist].role);
+            free(hist[n_hist].content);
+            fprintf(stderr, "[q4-npu] ERROR: out of memory recording user turn\n");
+            continue;
+        }
         n_hist++;
 
         size_t total_m = n_hist + (sys_prompt && sys_prompt[0] ? 1 : 0);
         q4_chat_msg_t *cmsgs = (q4_chat_msg_t *)calloc(total_m, sizeof(q4_chat_msg_t));
+        if (!cmsgs) {
+            n_hist--;
+            free(hist[n_hist].role); free(hist[n_hist].content); free(hist[n_hist].reasoning);
+            fprintf(stderr, "[q4-npu] ERROR: out of memory preparing chat template\n");
+            continue;
+        }
         size_t k = 0;
         if (sys_prompt && sys_prompt[0]) {
             cmsgs[k].role = "system"; cmsgs[k].content = sys_prompt; k++;
@@ -561,7 +595,13 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
         int32_t np = q4_tok_apply_chat_template(
             q4_engine_tokenizer(eng), cmsgs, total_m, gp->think_effort, true, true, &pids);
         free(cmsgs);
-        if (np <= 0 || !pids) { fprintf(stderr, "[tokenize failed]\n"); continue; }
+        if (np <= 0 || !pids) {
+            /* Roll back the failed user turn so role alternation stays valid */
+            n_hist--;
+            free(hist[n_hist].role); free(hist[n_hist].content); free(hist[n_hist].reasoning);
+            fprintf(stderr, "[tokenize failed]\n");
+            continue;
+        }
 
         cli_stream_ctx_t sc;
         memset(&sc, 0, sizeof(sc));
@@ -574,6 +614,8 @@ static int run_interactive(q4_engine_t *eng, q4_gen_params_t *gp,
         if (ifr == Q4_FINISH_ERROR) {
             fprintf(stderr, "[q4-npu] ERROR: turn generation failed\n");
             free(sc.acc_content); free(sc.acc_reason);
+            n_hist--;
+            free(hist[n_hist].role); free(hist[n_hist].content); free(hist[n_hist].reasoning);
             continue;
         }
         print_timings_line(&tm, color);
@@ -1439,7 +1481,17 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) { ecfg.verbose = true; }
         else if (strcmp(a, "--serve") == 0) { mode_serve = true; }
         else if (strcmp(a, "--host") == 0) { NEED_ARG(); host = argv[++i]; }
-        else if (strcmp(a, "--port") == 0) { NEED_ARG(); port = (uint16_t)atoi(argv[++i]); }
+        else if (strcmp(a, "--port") == 0) {
+            NEED_ARG();
+            const char *ps = argv[++i];
+            char *endp = NULL;
+            long pv = strtol(ps, &endp, 10);
+            if (!ps[0] || !endp || *endp != '\0' || pv < 0 || pv > 65535) {
+                fprintf(stderr, "Invalid --port '%s' (use 0..65535)\n", ps);
+                return 2;
+            }
+            port = (uint16_t)pv;
+        }
         else if (strcmp(a, "--api-key") == 0) { NEED_ARG(); api_key = argv[++i]; }
         else if (strcmp(a, "--prompt") == 0 || strcmp(a, "-p") == 0) { NEED_ARG(); prompt = argv[++i]; }
         else if (strcmp(a, "--prompt-file") == 0) { NEED_ARG(); prompt_file = argv[++i]; }
@@ -1810,10 +1862,15 @@ int main(int argc, char **argv) {
         if (need < 0) { rc = 1; }
         else {
             int32_t *ids = need ? (int32_t *)malloc((size_t)need * sizeof(int32_t)) : NULL;
-            if (need > 0) q4_tok_encode(tk, tokenize_str, sl, allow_special, ids, need);
-            for (int32_t k = 0; k < need; k++) printf("%s%d", k ? "," : "", ids[k]);
-            putchar('\n');
-            free(ids);
+            if (need > 0 && !ids) {
+                fprintf(stderr, "[q4-npu] ERROR: out of memory in --tokenize\n");
+                rc = 1;
+            } else {
+                if (need > 0) q4_tok_encode(tk, tokenize_str, sl, allow_special, ids, need);
+                for (int32_t k = 0; k < need; k++) printf("%s%d", k ? "," : "", ids[k]);
+                putchar('\n');
+                free(ids);
+            }
         }
     } else if (mode_nop_check) {
         int32_t tids[256]; uint32_t nt = 0;
@@ -1874,33 +1931,39 @@ int main(int argc, char **argv) {
         uint32_t plen = 128u;
         uint32_t pl[4];
         if (parse_csv_u32(bench_prefill, pl, 4) > 0) plen = pl[0];
-        int32_t *pids = (int32_t *)malloc(plen * sizeof(int32_t));
-        uint32_t mod = (q4_engine_hw_info(eng)->vocab_size > 1000) ? 1000u : q4_engine_hw_info(eng)->vocab_size;
-        for (uint32_t k = 0; k < plen; k++) pids[k] = (int32_t)(32u + ((k * 37u + 13u) % (mod - 32u)));
-        q4_gen_params_t bgp = gp;
-        bgp.max_tokens = bench_decode > 0 ? bench_decode : 64;
-        bgp.ignore_eos = true; bgp.sample.temperature = 0.0f; bgp.sample.top_k = 1;
-        printf("\n=== q4-npu ABBA INTERLEAVED BENCH (prefill=%u decode=%d) ===\n", plen, bgp.max_tokens);
-        bool abba_err = false;
-        for (int r = 0; r < 4; r++) {
-            q4_turn_timings_t tm; memset(&tm, 0, sizeof(tm));
-            q4_engine_set_step_flags(eng, ref_flag[r], ecfg.nop_perturb);
-            q4_finish_reason_t fr = q4_generate(eng, pids, plen, &bgp, NULL, NULL, NULL, NULL, &tm);
-            if (fr == Q4_FINISH_ERROR) {
-                abba_err = true;
-                fprintf(stderr, "[q4-npu] ERROR: ABBA run %d (%s) failed\n", r, order[r]);
+        int32_t *pids = (int32_t *)malloc((size_t)plen * sizeof(int32_t));
+        if (!pids) {
+            fprintf(stderr, "[q4-npu] ERROR: out of memory in --bench --abba\n");
+            rc = 1;
+        } else {
+            uint32_t mod = (q4_engine_hw_info(eng)->vocab_size > 1000) ? 1000u : q4_engine_hw_info(eng)->vocab_size;
+            uint32_t span = (mod > 32u) ? (mod - 32u) : (mod > 0u ? mod : 1u);
+            for (uint32_t k = 0; k < plen; k++) pids[k] = (int32_t)(32u + ((k * 37u + 13u) % span));
+            q4_gen_params_t bgp = gp;
+            bgp.max_tokens = bench_decode > 0 ? bench_decode : 64;
+            bgp.ignore_eos = true; bgp.sample.temperature = 0.0f; bgp.sample.top_k = 1;
+            printf("\n=== q4-npu ABBA INTERLEAVED BENCH (prefill=%u decode=%d) ===\n", plen, bgp.max_tokens);
+            bool abba_err = false;
+            for (int r = 0; r < 4; r++) {
+                q4_turn_timings_t tm; memset(&tm, 0, sizeof(tm));
+                q4_engine_set_step_flags(eng, ref_flag[r], ecfg.nop_perturb);
+                q4_finish_reason_t fr = q4_generate(eng, pids, plen, &bgp, NULL, NULL, NULL, NULL, &tm);
+                if (fr == Q4_FINISH_ERROR) {
+                    abba_err = true;
+                    fprintf(stderr, "[q4-npu] ERROR: ABBA run %d (%s) failed\n", r, order[r]);
+                }
+                printf("  [%d] %-7s : read=%8.1f t/s | write=%8.1f t/s | zm=%8.1f t/s | %.1fC\n",
+                       r, order[r], tm.read_tok_s, tm.write_tok_s, tm.zero_miss_tok_s, tm.thermal_c);
+                if (!ref_flag[r]) a_tps += tm.write_tok_s; else b_tps += tm.write_tok_s;
             }
-            printf("  [%d] %-7s : read=%8.1f t/s | write=%8.1f t/s | zm=%8.1f t/s | %.1fC\n",
-                   r, order[r], tm.read_tok_s, tm.write_tok_s, tm.zero_miss_tok_s, tm.thermal_c);
-            if (!ref_flag[r]) a_tps += tm.write_tok_s; else b_tps += tm.write_tok_s;
+            a_tps *= 0.5; b_tps *= 0.5;
+            double ratio = (b_tps > 1e-9) ? (a_tps / b_tps) : 1.0;
+            printf("{\"test\":\"abba\",\"prefill\":%u,\"decode\":%d,\"fast_mean_tps\":%.2f,"
+                   "\"ref_c_mean_tps\":%.2f,\"speedup\":%.3f}\n",
+                   plen, bgp.max_tokens, a_tps, b_tps, ratio);
+            free(pids);
+            rc = abba_err ? 1 : 0;
         }
-        a_tps *= 0.5; b_tps *= 0.5;
-        double ratio = (b_tps > 1e-9) ? (a_tps / b_tps) : 1.0;
-        printf("{\"test\":\"abba\",\"prefill\":%u,\"decode\":%d,\"fast_mean_tps\":%.2f,"
-               "\"ref_c_mean_tps\":%.2f,\"speedup\":%.3f}\n",
-               plen, bgp.max_tokens, a_tps, b_tps, ratio);
-        free(pids);
-        rc = abba_err ? 1 : 0;
     } else if (mode_bench) {
         rc = run_bench(eng, &gp, bench_prefill, bench_decode, bench_json);
     } else if (mode_serve) {
@@ -2201,25 +2264,37 @@ int main(int argc, char **argv) {
                 (tool_choice == Q4_TOOL_CHOICE_REQUIRED || tool_choice == Q4_TOOL_CHOICE_FUNCTION)) {
                 int32_t tc_open = q4_tok_special_id(tk, "<tool_call>");
                 if (tc_open < 0) tc_open = (int32_t)Q4_TOK_TOOL_CALL_START;
-                char pbuf[256];
+                char pbuf_stack[256];
+                char *pbuf = pbuf_stack;
+                size_t pbuf_cap = sizeof(pbuf_stack);
                 int pn = 0;
                 if (tool_choice == Q4_TOOL_CHOICE_FUNCTION && forced_tool_name) {
-                    pn = snprintf(pbuf, sizeof(pbuf), "\n<function=%s>\n", forced_tool_name);
+                    size_t need_sz = strlen(forced_tool_name) + 16u;
+                    if (need_sz > pbuf_cap) {
+                        char *dyn = (char *)malloc(need_sz);
+                        if (dyn) { pbuf = dyn; pbuf_cap = need_sz; }
+                    }
+                    pn = snprintf(pbuf, pbuf_cap, "\n<function=%s>\n", forced_tool_name);
                 } else {
-                    pn = snprintf(pbuf, sizeof(pbuf), "\n");
+                    pn = snprintf(pbuf, pbuf_cap, "\n");
                 }
-                int32_t need = (pn > 0) ? q4_tok_encode(tk, pbuf, (size_t)pn, false, NULL, 0) : 0;
+                size_t plen_safe = 0u;
+                if (pn > 0) {
+                    plen_safe = ((size_t)pn < pbuf_cap) ? (size_t)pn : (pbuf_cap - 1u);
+                }
+                int32_t need = (plen_safe > 0u) ? q4_tok_encode(tk, pbuf, plen_safe, false, NULL, 0) : 0;
                 forced_pt = (int32_t *)malloc((size_t)(1 + (need > 0 ? need : 0)) * sizeof(int32_t));
                 if (forced_pt) {
                     forced_pt[0] = tc_open;
                     n_forced_pt = 1u;
                     if (need > 0) {
-                        q4_tok_encode(tk, pbuf, (size_t)pn, false, forced_pt + 1, need);
+                        q4_tok_encode(tk, pbuf, plen_safe, false, forced_pt + 1, need);
                         n_forced_pt += (uint32_t)need;
                     }
                     run_gp.forced_post_think_ids = forced_pt;
                     run_gp.n_forced_post_think   = n_forced_pt;
                 }
+                if (pbuf != pbuf_stack) free(pbuf);
             }
 
             cli_stream_ctx_t sc;

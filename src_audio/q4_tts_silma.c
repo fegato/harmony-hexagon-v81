@@ -26,6 +26,12 @@
 #endif
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -147,13 +153,29 @@ static int tts_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, q
     return Q4_AUD_OK;
 }
 
+static bool silma_is_space_cp(uint32_t cp) {
+    return (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
+            cp == 0x00A0u || cp == 0x202Fu || cp == 0x3000u ||
+            (cp >= 0x2000u && cp <= 0x200Au));
+}
+
 static uint32_t tts_tokenize_utf8(const q4_tts_ctx_t *ctx,
                                   const char *utf8_text,
                                   uint32_t *out_ids,
                                   uint32_t max_ids) {
     if (!ctx || !utf8_text || !out_ids || max_ids == 0u) return 0u;
     const size_t len = strlen(utf8_text);
-    const uint32_t vsz = ctx->cfg.vocab_size;
+    uint32_t space_tok = 0u;
+    bool has_space_tok = false;
+    if (ctx->vocab.chars && ctx->vocab.count > 0u) {
+        for (uint32_t i = 0u; i < ctx->vocab.count; i++) {
+            if (ctx->vocab.chars[i] && strcmp(ctx->vocab.chars[i], " ") == 0) {
+                space_tok = i;
+                has_space_tok = true;
+                break;
+            }
+        }
+    }
     size_t pos = 0u;
     uint32_t n = 0u;
     while (pos < len && n < max_ids) {
@@ -172,11 +194,12 @@ static uint32_t tts_tokenize_utf8(const q4_tts_ctx_t *ctx,
                 }
             }
         }
-        if (!matched) {
-            /* Deterministic hash into [1 .. vsz-1] keeping 0 reserved for filler/pad */
-            tok = (vsz > 1u) ? (1u + (cp % (vsz - 1u))) : 0u;
+        if (matched) {
+            out_ids[n++] = tok;
+        } else if (silma_is_space_cp(cp)) {
+            /* Map unknown whitespace cleanly to space/pad (never modulo-hash OOV symbols!) */
+            out_ids[n++] = has_space_tok ? space_tok : 0u;
         }
-        out_ids[n++] = tok;
         pos += clen;
     }
     return n;
@@ -804,12 +827,14 @@ static int tts_synthesize_f32_core(q4_tts_ctx_t *ctx,
                                    float speed,
                                    uint32_t ode_steps,
                                    bool use_midpoint,
+                                   bool *out_aborted,
                                    float **out_pcm_f32,
                                    size_t *out_n_pcm,
                                    uint32_t *out_sr,
                                    uint32_t *out_frames,
                                    uint32_t *out_steps) {
     (void)lang_hint_opt;
+    if (out_aborted) *out_aborted = false;
     *out_pcm_f32 = NULL;
     *out_n_pcm   = 0u;
     *out_sr      = 0u;
@@ -869,14 +894,18 @@ static int tts_synthesize_f32_core(q4_tts_ctx_t *ctx,
     }
 
     uint64_t seed = 1469598103934665603ULL;
-    for (const uint8_t *p = (const uint8_t *)utf8_text; *p; p++) {
-        seed ^= (uint64_t)(*p);
+    for (uint32_t i = 0u; i < n_tok; i++) {
+        seed ^= (uint64_t)tok_ids[i];
         seed *= 1099511628211ULL;
     }
     fill_gaussian(x_mel, mel_elems, seed);
 
+    bool aborted = false;
     for (uint32_t s = 0u; s < steps && rc == Q4_AUD_OK; s++) {
-        if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) break;
+        if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+            aborted = true;
+            break;
+        }
         const float u0 = (float)s / (float)steps;
         const float u1 = (float)(s + 1u) / (float)steps;
         const float ts0 = q4_tts_sway_time(u0, Q4_AUD_TTS_SWAY_COEF);
@@ -895,6 +924,13 @@ static int tts_synthesize_f32_core(q4_tts_ctx_t *ctx,
     }
     free(text_emb); free(v1); free(x_mid); free(v2);
     if (rc != Q4_AUD_OK) { free(x_mel); return rc; }
+    if (aborted || atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+        /* Never run Vocos on unintegrated Gaussian noise after barge-in abort! */
+        free(x_mel);
+        if (out_aborted) *out_aborted = true;
+        *out_sr = c->sample_rate;
+        return Q4_AUD_ERR_ABORT;
+    }
 
     /* 4. Vocos 24 kHz ConvNeXt + ISTFTHead -> mono FP32 waveform */
     float *pcm = NULL;
@@ -929,20 +965,22 @@ int q4_tts_synthesize_pcm16(q4_tts_ctx_t *ctx,
     if (!ctx || !utf8_text || !utf8_text[0] || !out_pcm16 || !out_n_samples) {
         return Q4_AUD_ERR_ARG;
     }
+    atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
     const uint64_t t0 = q4_aud_now_ns();
 
     float *pcm_f32 = NULL;
     size_t n_pcm   = 0u;
     uint32_t sr    = 0u, T = 0u, steps_used = 0u;
+    bool aborted   = false;
     int rc = tts_synthesize_f32_core(ctx, utf8_text, lang_hint_opt, speed,
-                                     ode_steps, use_midpoint,
+                                     ode_steps, use_midpoint, &aborted,
                                      &pcm_f32, &n_pcm, &sr, &T, &steps_used);
     if (rc != Q4_AUD_OK) return rc;
 
     /* Optional matched-rate 3:2 low-pass anti-aliased resampling (e.g. 24 kHz -> 16 kHz
      * for Android 15/16 speakerphone hardware AEC phase alignment!) */
     uint32_t final_sr = sr;
-    if (target_sample_rate >= 8000u && target_sample_rate != sr) {
+    if (target_sample_rate >= 4000u && target_sample_rate != sr) {
         float *rs = NULL;
         size_t rn = 0u;
         rc = q4_aud_resample_linear(pcm_f32, n_pcm, sr, target_sample_rate, &rs, &rn);
@@ -957,7 +995,7 @@ int q4_tts_synthesize_pcm16(q4_tts_ctx_t *ctx,
     if (!pcm16) { free(pcm_f32); return Q4_AUD_ERR_OOM; }
     for (size_t i = 0u; i < n_pcm; i++) {
         float v = pcm_f32[i];
-        if (!(v == v)) v = 0.0f;
+        if (!isfinite(v)) v = 0.0f;
         if (v < -1.0f) v = -1.0f;
         if (v >  1.0f) v =  1.0f;
         long q = lrintf(v * 32767.0f);
@@ -1016,20 +1054,27 @@ int q4_tts_synthesize_pcm16_stream(q4_tts_ctx_t *ctx,
         float *pcm_f32 = NULL;
         size_t n_pcm   = 0u;
         uint32_t sr    = 0u;
+        bool aborted   = false;
         rc = tts_synthesize_f32_core(ctx, utf8_text, lang_hint_opt, speed,
-                                     ode_steps, use_midpoint,
+                                     ode_steps, use_midpoint, &aborted,
                                      &pcm_f32, &n_pcm, &sr, &T, &steps_used);
-        if (rc != Q4_AUD_OK) return rc;
-
-        if (!atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
-            rc = q4_aud_stream_f32_pcm16_50hz(pcm_f32, n_pcm, sr, target_sample_rate,
-                                              cb, user, &emitted, &final_sr, &cancelled);
-        } else {
+        if (rc == Q4_AUD_ERR_ABORT || aborted) {
             cancelled = true;
-            final_sr  = (target_sample_rate >= 8000u) ? target_sample_rate : sr;
+            final_sr  = (target_sample_rate >= 4000u) ? target_sample_rate : sr;
+            rc = Q4_AUD_OK;
+        } else if (rc != Q4_AUD_OK) {
+            return rc;
+        } else {
+            if (!atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+                rc = q4_aud_stream_f32_pcm16_50hz(pcm_f32, n_pcm, sr, target_sample_rate,
+                                                  cb, user, &emitted, &final_sr, &cancelled);
+            } else {
+                cancelled = true;
+                final_sr  = (target_sample_rate >= 4000u) ? target_sample_rate : sr;
+            }
+            free(pcm_f32);
+            if (rc != Q4_AUD_OK) return rc;
         }
-        free(pcm_f32);
-        if (rc != Q4_AUD_OK) return rc;
     }
 
     (void)cancelled;
@@ -1058,13 +1103,15 @@ int q4_tts_synthesize_to_wav(q4_tts_ctx_t *ctx,
     if (!ctx || !utf8_text || !utf8_text[0] || !out_wav_path || !out_wav_path[0]) {
         return Q4_AUD_ERR_ARG;
     }
+    atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
     const uint64_t t0 = q4_aud_now_ns();
 
     float *pcm = NULL;
     size_t n_pcm = 0u;
     uint32_t sr = 0u, T = 0u, steps_used = 0u;
+    bool aborted = false;
     int rc = tts_synthesize_f32_core(ctx, utf8_text, lang_hint_opt, speed,
-                                     ode_steps, use_midpoint,
+                                     ode_steps, use_midpoint, &aborted,
                                      &pcm, &n_pcm, &sr, &T, &steps_used);
     if (rc != Q4_AUD_OK) return rc;
 
@@ -1169,7 +1216,7 @@ int q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
     const unsigned long hc1 = getauxval(AT_HWCAP);
     const unsigned long hc2 = getauxval(AT_HWCAP2);
     const bool has_sdot = ((hc1 & HWCAP_ASIMDDP) != 0UL);
-    const bool has_i8mm = ((hc2 & HWCAP2_I8MM)   != 0UL);
+    const bool has_i8mm = ((hc2 & HWCAP2_I8MM)   != 0UL) && has_sdot;
     const char *abi     = "arm64-v8a";
     const char *backend = has_i8mm ? "arm64_i8mm_smmla" : (has_sdot ? "arm64_neon_sdot" : "arm64_neon");
     const char *neon    = "true";
@@ -1211,3 +1258,7 @@ int q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
                  has_asr ? "true" : "false", has_tts ? "true" : "false", asr_model, tts_model);
     return (n > 0 && (size_t)n < cap) ? Q4_AUD_OK : Q4_AUD_ERR_ARG;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

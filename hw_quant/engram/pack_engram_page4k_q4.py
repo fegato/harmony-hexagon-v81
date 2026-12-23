@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 pack_engram_page4k_q4.py — GPU-Accelerated & Streaming O(1)-RAM Converter for
 10.57 GB `ENGRAM_PAGE4K_Q4` (`Q4E2`, `ENGRAM_P4K_QT_Q4_LLOYD = 71`).
@@ -720,6 +721,7 @@ def verify_q4e2_file_and_c_ref(
     q4e2_path: Path,
     *,
     check_sha256: bool = True,
+    require_page_crc32: bool = True,
     verify_c_ref: bool = True,
     sample_pages: int = 8,
 ) -> Dict[str, Any]:
@@ -734,18 +736,22 @@ def verify_q4e2_file_and_c_ref(
         assert n_pages * PAGE_BYTES + HEADER_BYTES == fsz
 
         has_crc = bool(int(hdr["flags"]) & FLAG_PAGE_CRC32)
+        if require_page_crc32 and not has_crc:
+            raise ValueError("Q4E2 missing mandatory FLAG_PAGE_CRC32 flag")
         sha_checked = False
         if check_sha256:
+            if not bool(int(hdr["flags"]) & FLAG_HAS_SHA256) or hdr["payload_sha256"] == ("0" * 64):
+                raise ValueError("Q4E2 missing mandatory FLAG_HAS_SHA256 flag or zero payload_sha256")
             h = hashlib.sha256()
             f.seek(HEADER_BYTES)
             rem = fsz - HEADER_BYTES
             while rem > 0:
                 buf = f.read(min(rem, 16 * 1024 * 1024))
                 if not buf:
-                    break
+                    raise ValueError("Unexpected EOF during payload_sha256 verification")
                 h.update(buf)
                 rem -= len(buf)
-            if bool(int(hdr["flags"]) & FLAG_HAS_SHA256) and h.hexdigest() != hdr["payload_sha256"]:
+            if h.hexdigest() != hdr["payload_sha256"]:
                 raise ValueError(f"payload_sha256 mismatch: stored={hdr['payload_sha256']} calc={h.hexdigest()}")
             sha_checked = True
 

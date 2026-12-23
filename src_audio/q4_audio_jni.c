@@ -22,6 +22,7 @@
 #include "q4_audio_format.h"
 
 #include <jni.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,17 +38,124 @@
 #define AUD_LOGE(...) ((void)0)
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 /* Fallback static mutex-guarded VAD state when handle == 0 (pre-model-load barge-in VAD) */
 static pthread_mutex_t    g_fallback_vad_mu = PTHREAD_MUTEX_INITIALIZER;
 static q4_aud_vad_state_t g_fallback_vad;
 
+/* Convert RFC 3629 UTF-8 -> UTF-16 jstring (handles 4-byte supplementary codepoints as
+ * proper UTF-16 surrogate pairs and replaces invalid UTF-8 bytes with U+FFFD; avoids
+ * JNI NewStringUTF Modified-UTF-8 crashes on emojis/supplementary characters). */
+static jstring new_jstr_from_utf8(JNIEnv *env, const char *utf8) {
+    if (!env) return NULL;
+    if (!utf8 || utf8[0] == '\0') {
+        jchar empty = 0;
+        return (*env)->NewString(env, &empty, 0);
+    }
+    const uint8_t *s = (const uint8_t *)utf8;
+    const size_t slen = strlen(utf8);
+    jchar stack_u16[512];
+    jchar *u16 = (slen <= 512u) ? stack_u16 : (jchar *)malloc(slen * sizeof(jchar));
+    if (!u16) return NULL;
+
+    size_t u16_len = 0u;
+    size_t i = 0u;
+    while (i < slen) {
+        uint32_t cp = 0xFFFDu;
+        const uint8_t c0 = s[i];
+        if (c0 < 0x80u) {
+            cp = c0;
+            i += 1u;
+        } else if ((c0 & 0xE0u) == 0xC0u && i + 1u < slen && (s[i + 1u] & 0xC0u) == 0x80u) {
+            uint32_t v = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(s[i + 1u] & 0x3Fu);
+            if (v >= 0x80u) { cp = v; i += 2u; } else { i += 1u; }
+        } else if ((c0 & 0xF0u) == 0xE0u && i + 2u < slen &&
+                   (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u) {
+            uint32_t v = ((uint32_t)(c0 & 0x0Fu) << 12) |
+                         ((uint32_t)(s[i + 1u] & 0x3Fu) << 6) |
+                         (uint32_t)(s[i + 2u] & 0x3Fu);
+            if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) { cp = v; i += 3u; } else { i += 1u; }
+        } else if ((c0 & 0xF8u) == 0xF0u && i + 3u < slen &&
+                   (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u &&
+                   (s[i + 3u] & 0xC0u) == 0x80u) {
+            uint32_t v = ((uint32_t)(c0 & 0x07u) << 18) |
+                         ((uint32_t)(s[i + 1u] & 0x3Fu) << 12) |
+                         ((uint32_t)(s[i + 2u] & 0x3Fu) << 6) |
+                         (uint32_t)(s[i + 3u] & 0x3Fu);
+            if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; i += 4u; } else { i += 1u; }
+        } else {
+            i += 1u;
+        }
+
+        if (cp <= 0xFFFFu) {
+            u16[u16_len++] = (jchar)cp;
+        } else {
+            const uint32_t u = cp - 0x10000u;
+            u16[u16_len++] = (jchar)(0xD800u | (u >> 10));
+            u16[u16_len++] = (jchar)(0xDC00u | (u & 0x3FFu));
+        }
+    }
+
+    jstring jout = (*env)->NewString(env, u16, (jsize)u16_len);
+    if (u16 != stack_u16) free(u16);
+    return jout;
+}
+
+/* Convert Java UTF-16 jstring -> standard RFC 3629 UTF-8 (never produces Modified UTF-8
+ * CESU-8 surrogates for incoming emojis/supplementary text). */
 static char *dup_jstr_opt(JNIEnv *env, jstring js) {
     if (!env || !js) return NULL;
-    const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
-    if (!utf) return NULL;
-    char *copy = (utf[0] != '\0') ? strdup(utf) : NULL;
-    (*env)->ReleaseStringUTFChars(env, js, utf);
-    return copy;
+    const jsize u16_len = (*env)->GetStringLength(env, js);
+    if (u16_len <= 0) return NULL;
+    const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
+    if (!u16) return NULL;
+
+    const size_t cap = (size_t)u16_len * 3u + 1u;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        (*env)->ReleaseStringChars(env, js, u16);
+        return NULL;
+    }
+
+    size_t n = 0u;
+    for (jsize i = 0; i < u16_len; i++) {
+        uint32_t cp = (uint32_t)u16[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (i + 1 < u16_len && u16[i + 1] >= 0xDC00u && u16[i + 1] <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | ((uint32_t)u16[i + 1] - 0xDC00u));
+                i++;
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+
+        if (cp < 0x80u) {
+            out[n++] = (char)cp;
+        } else if (cp < 0x800u) {
+            out[n++] = (char)(0xC0u | (cp >> 6));
+            out[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            out[n++] = (char)(0xE0u | (cp >> 12));
+            out[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[n++] = (char)(0xF0u | (cp >> 18));
+            out[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[n++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[n] = '\0';
+    (*env)->ReleaseStringChars(env, js, u16);
+    if (n == 0u) { free(out); return NULL; }
+    return out;
 }
 
 static size_t json_escape_str(const char *src, char *dst, size_t cap) {
@@ -64,6 +172,10 @@ static size_t json_escape_str(const char *src, char *dst, size_t cap) {
             dst[n++] = '\\'; dst[n++] = 'r';
         } else if (*p == '\t') {
             dst[n++] = '\\'; dst[n++] = 't';
+        } else if (*p == '\b') {
+            dst[n++] = '\\'; dst[n++] = 'b';
+        } else if (*p == '\f') {
+            dst[n++] = '\\'; dst[n++] = 'f';
         } else if (*p < 0x20u) {
             n += (size_t)snprintf(dst + n, cap - n, "\\u%04x", (unsigned int)(*p));
         } else {
@@ -93,27 +205,31 @@ static jstring build_asr_result_jstr(JNIEnv *env, const q4_asr_result_t *res) {
     const size_t tlen = (res && res->text) ? strlen(res->text) : 0u;
     const size_t ecap = tlen * 6u + 32u;
     char *esc = (char *)malloc(ecap);
-    size_t jcap = ecap + 384u;
+    char lang_esc[128];
+    size_t jcap = ecap + 512u;
     size_t jlen = 0u;
     char *json = (char *)malloc(jcap);
     if (!esc || !json) {
         free(esc); free(json);
-        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"oom\"}");
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"oom\"}");
     }
     json_escape_str((res && res->text) ? res->text : "", esc, ecap);
-    const long long dur_ms = (long long)((res ? res->audio_sec : 0.0) * 1000.0 + 0.5);
+    json_escape_str((res && res->language[0]) ? res->language : "auto", lang_esc, sizeof(lang_esc));
+    const double audio_sec  = (res && isfinite(res->audio_sec))  ? res->audio_sec  : 0.0;
+    const double elapsed_ms = (res && isfinite(res->elapsed_ms)) ? res->elapsed_ms : 0.0;
+    const double rtf        = (res && isfinite(res->rtf))        ? res->rtf        : 0.0;
+    const long long dur_ms  = (long long)(audio_sec * 1000.0 + 0.5);
     int head_n = snprintf(json, jcap,
                           "{\"ok\":true,\"text\":\"%s\",\"language\":\"%s\","
                           "\"duration_ms\":%lld,\"audio_sec\":%.3f,\"elapsed_ms\":%.2f,"
                           "\"rtf\":%.4f,\"tokens\":%u,\"segments\":[",
-                          esc, res ? res->language : "auto", dur_ms,
-                          res ? res->audio_sec : 0.0, res ? res->elapsed_ms : 0.0,
-                          res ? res->rtf : 0.0, res ? res->n_tokens : 0u);
+                          esc, lang_esc, dur_ms,
+                          audio_sec, elapsed_ms, rtf, res ? res->n_tokens : 0u);
     free(esc);
     esc = NULL;
     if (head_n < 0 || (size_t)head_n >= jcap) {
         free(json);
-        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"json_format\"}");
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"json_format\"}");
     }
     jlen = (size_t)head_n;
 
@@ -129,9 +245,10 @@ static jstring build_asr_result_jstr(JNIEnv *env, const q4_asr_result_t *res) {
             const size_t item_cap = strlen(sesc) + 96u;
             char *item = (char *)malloc(item_cap);
             if (!item) { free(sesc); ok = false; break; }
+            const double conf = isfinite(sg->conf) ? (double)sg->conf : 0.0;
             int in = snprintf(item, item_cap,
                               "%s{\"text\":\"%s\",\"start_ms\":%u,\"end_ms\":%u,\"conf\":%.2f}",
-                              (i > 0u) ? "," : "", sesc, sg->start_ms, sg->end_ms, (double)sg->conf);
+                              (i > 0u) ? "," : "", sesc, sg->start_ms, sg->end_ms, conf);
             free(sesc);
             if (in > 0 && (size_t)in < item_cap) {
                 ok = jbuf_append(&json, &jlen, &jcap, item, (size_t)in);
@@ -142,8 +259,8 @@ static jstring build_asr_result_jstr(JNIEnv *env, const q4_asr_result_t *res) {
     if (ok) ok = jbuf_append(&json, &jlen, &jcap, "]}", 2u);
 
     jstring jout = ok
-                 ? (*env)->NewStringUTF(env, json)
-                 : (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"oom\"}");
+                 ? new_jstr_from_utf8(env, json)
+                 : new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"oom\"}");
     free(json);
     return jout;
 }
@@ -201,7 +318,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribeWav(
     if (!eng || !eng->asr || !wav_path) {
         free(wav_path);
         free(lang_hint);
-        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"asr_not_loaded_or_bad_arg\"}");
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"asr_not_loaded_or_bad_arg\"}");
     }
 
     q4_asr_result_t res;
@@ -212,7 +329,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribeWav(
     if (rc != Q4_AUD_OK) {
         char ebuf[160];
         snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"transcribe_failed\",\"rc\":%d}", rc);
-        return (*env)->NewStringUTF(env, ebuf);
+        return new_jstr_from_utf8(env, ebuf);
     }
 
     jstring jout = build_asr_result_jstr(env, &res);
@@ -258,9 +375,9 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeGetCapabilities(
     const q4_audio_engine_t *eng = (handle != 0) ? (const q4_audio_engine_t *)(intptr_t)handle : NULL;
     char buf[1024];
     if (q4_audio_engine_get_capabilities_json(eng, buf, sizeof(buf)) != Q4_AUD_OK) {
-        return (*env)->NewStringUTF(env, "{\"engine\":\"harmony-audio\",\"ok\":false}");
+        return new_jstr_from_utf8(env, "{\"engine\":\"harmony-audio\",\"ok\":false}");
     }
-    return (*env)->NewStringUTF(env, buf);
+    return new_jstr_from_utf8(env, buf);
 }
 
 JNIEXPORT jfloat JNICALL
@@ -338,17 +455,17 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16(
 
     if (!eng || !eng->asr || !jPcm16) {
         free(lang_hint);
-        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"asr_not_loaded_or_bad_arg\"}");
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"asr_not_loaded_or_bad_arg\"}");
     }
     const jsize n = (*env)->GetArrayLength(env, jPcm16);
     if (n <= 0) {
         free(lang_hint);
-        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"empty_pcm16\"}");
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"empty_pcm16\"}");
     }
     jshort *elems = (*env)->GetShortArrayElements(env, jPcm16, NULL);
     if (!elems) {
         free(lang_hint);
-        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"pcm16_copy_failed\"}");
+        return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"pcm16_copy_failed\"}");
     }
     const uint32_t sr = (sampleRate >= 4000) ? (uint32_t)sampleRate : 16000u;
     q4_asr_result_t res;
@@ -359,7 +476,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16(
     if (rc != Q4_AUD_OK) {
         char ebuf[160];
         snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"transcribe_pcm16_failed\",\"rc\":%d}", rc);
-        return (*env)->NewStringUTF(env, ebuf);
+        return new_jstr_from_utf8(env, ebuf);
     }
 
     jstring jout = build_asr_result_jstr(env, &res);
@@ -519,3 +636,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort(
     q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
     q4_audio_engine_tts_abort(eng);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

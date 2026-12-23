@@ -511,6 +511,7 @@ def parse_elf64_bytes(data: bytes) -> Dict[str, Any]:
     soname: Optional[str] = None
     runpath: List[str] = []
     exported_syms: List[str] = []
+    imported_syms: List[str] = []
 
     for sh in sections:
         _sh_name, sh_type, _flags, _addr, sh_offset, sh_size, sh_link, _info, _align, sh_entsize = sh
@@ -538,10 +539,13 @@ def parse_elf64_bytes(data: bytes) -> Dict[str, Any]:
                 )
                 bind = st_info >> 4
                 vis = st_other & 0x3
+                nm = cstr(str_off + st_name)
+                if not nm:
+                    continue
                 if st_shndx != 0 and bind in (1, 2) and vis == 0:
-                    nm = cstr(str_off + st_name)
-                    if nm:
-                        exported_syms.append(nm)
+                    exported_syms.append(nm)
+                elif st_shndx == 0:
+                    imported_syms.append(nm)
 
     return {
         "e_type": e_type,
@@ -552,6 +556,7 @@ def parse_elf64_bytes(data: bytes) -> Dict[str, Any]:
         "soname": soname,
         "runpath": runpath,
         "exported_syms": sorted(set(exported_syms)),
+        "imported_syms": sorted(set(imported_syms)),
     }
 
 
@@ -563,6 +568,7 @@ def audit_arm64_elf_bytes(
     expected_soname: Optional[str] = None,
     frozen_jni_exports: Optional[Set[str]] = None,
     allowed_jni_prefix: Optional[str] = None,
+    require_stack_protector: bool = False,
 ) -> CheckResult:
     """Audit an ARM64 Android ELF64 binary for 16 KB alignment, DT_NEEDED, and JNI ABI."""
     failures: List[str] = []
@@ -593,6 +599,11 @@ def audit_arm64_elf_bytes(
             failures.append(f"Expected ET_DYN shared library, got e_type={info['e_type']}")
         if info["soname"] != expected_soname:
             failures.append(f"SONAME mismatch: got {info['soname']!r}, expected {expected_soname!r}")
+
+    if require_stack_protector:
+        imported = set(info.get("imported_syms", []))
+        if "__stack_chk_fail" not in imported:
+            failures.append("Missing stack canary symbol '__stack_chk_fail' (build with -fstack-protector-strong)")
 
     legacy_jni_sig_diff = 0
     missing_jni: List[str] = []

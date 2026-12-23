@@ -9,6 +9,7 @@
 
 #include "q4_img_internal.h"
 #include "q4_img_dsp.h"
+#include "q4_smmu_quarantine.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -45,7 +46,8 @@ typedef struct {
     uint8_t  in_use;
     uint8_t  needs_unmap;
     uint8_t  is_wb;
-    uint8_t  pad;
+    uint8_t  quarantined;
+    int32_t  last_unmap_rc;
     uint64_t dsp_va;
     uint64_t len;
 } q4_img_ext_map_t;
@@ -88,9 +90,10 @@ struct q4_img_session_s {
     uint32_t            hvx_128b_units;
     uint32_t            hmx_units;
 
-    q4_vtcm_arena_t     vtcm;
-    q4_dma_ctx_t        dma;
-    q4_img_ext_map_t    ext_maps[Q4_IMG_MAX_EXT_MAPS];
+    q4_vtcm_arena_t      vtcm;
+    q4_dma_ctx_t         dma;
+    q4_img_ext_map_t     ext_maps[Q4_IMG_MAX_EXT_MAPS];
+    q4_smmu_quarantine_t smmu_q;
 
     uint8_t            *worker_scr_pool;
     uint32_t            worker_scr_stride;
@@ -199,12 +202,14 @@ static void img_set_power_idle(q4_img_session_t *s, uint32_t flags) {
     req.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_SVS2;
     req.dcvs_v3.set_sleep_disable        = TRUE;
     req.dcvs_v3.sleep_disable            = HAP_DCVS_LPM_ENABLE_ALL;
-    req.dcvs_v3.set_latency              = FALSE;
+    req.dcvs_v3.set_latency              = TRUE;
+    req.dcvs_v3.latency                  = 65535u;
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     (void)HAP_set_dcvs_v3_protected_bus_corners(&req, 0u);
     (void)HAP_set_ddr_perf_mode(&req, 0u);
 #endif
     (void)HAP_power_set(s->pwr_ctx, &req);
+    (void)HAP_power_set_sleep_latency(s->pwr_ctx, 65535u);
     s->dcvs_corner = (uint32_t)HAP_DCVS_VCORNER_SVS2;
 
     memset(&req, 0, sizeof(req));
@@ -610,6 +615,9 @@ int q4_img_session_yield_vtcm(q4_img_session_t *s, uint32_t flags,
     const uint64_t t0 = HAP_perf_get_pcycles();
     while (atomic_load_explicit(&s->active_ops, memory_order_acquire) != 0u) {
         if ((HAP_perf_get_pcycles() - t0) > 2000000000ULL) {
+            /* Clear Q4_IMG_PREEMPT_CANCEL so timed-out yield does not permanently latch cancel. */
+            atomic_fetch_and_explicit(&s->preempt_flags, ~Q4_IMG_PREEMPT_CANCEL,
+                                      memory_order_release);
             atomic_store_explicit(&s->yield_state, 0u, memory_order_release);
             return Q4_ERR_TIMEOUT;
         }
@@ -692,12 +700,43 @@ int q4_img_session_resume_vtcm(q4_img_session_t *s, uint32_t flags,
  * 4. 32-bit T1 & 40-bit dma40 Extended-VA Mapping Helpers
  * ========================================================================= */
 
+static int img_smmu_reclaim_cb(void *user, int32_t fd, uint64_t dsp_va,
+                               uint64_t len, uint8_t is_ext40) {
+    q4_img_session_t *s = (q4_img_session_t *)user;
+    int rc = -1;
+    if (is_ext40) {
+        if (!HAP_mem_request || dsp_va == 0ULL || len == 0ULL) return -99;
+        HAP_mem_req_payload_t p;
+        memset(&p, 0, sizeof(p));
+        p.request_id    = HAP_MEM_UNMAP;
+        p.munmap.dsp_va = dsp_va;
+        p.munmap.len    = len;
+        rc = HAP_mem_request(&p);
+    } else {
+        if (!HAP_mmap_put || fd < 0) return -98;
+        rc = HAP_mmap_put((int)fd);
+    }
+    if (rc == 0 && s) {
+        for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
+            q4_img_ext_map_t *e = &s->ext_maps[i];
+            if (e->in_use && e->quarantined &&
+                ((is_ext40 && e->dsp_va == dsp_va && e->len == len) ||
+                 (!is_ext40 && e->fd == fd))) {
+                memset(e, 0, sizeof(*e));
+                break;
+            }
+        }
+    }
+    return rc;
+}
+
 static void img_ext_map_record(q4_img_session_t *s, int32_t fd, uint64_t va,
                                uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
     if (!s || fd < 0 || va == 0ULL) return;
     int free_idx = -1;
     for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
         if (s->ext_maps[i].in_use && s->ext_maps[i].fd == fd) {
+            if (s->ext_maps[i].quarantined) return; /* never overwrite quarantined slot */
             s->ext_maps[i].dsp_va      = va;
             s->ext_maps[i].len         = len;
             s->ext_maps[i].needs_unmap = needs_unmap;
@@ -708,29 +747,42 @@ static void img_ext_map_record(q4_img_session_t *s, int32_t fd, uint64_t va,
     }
     if (free_idx >= 0) {
         q4_img_ext_map_t *e = &s->ext_maps[free_idx];
-        e->fd          = fd;
-        e->in_use      = 1u;
-        e->needs_unmap = needs_unmap;
-        e->is_wb       = is_wb;
-        e->dsp_va      = va;
-        e->len         = len;
+        e->fd            = fd;
+        e->in_use        = 1u;
+        e->needs_unmap   = needs_unmap;
+        e->is_wb         = is_wb;
+        e->quarantined   = 0u;
+        e->last_unmap_rc = 0;
+        e->dsp_va        = va;
+        e->len           = len;
     }
 }
 
 static void img_ext_unmap_all(q4_img_session_t *s) {
     if (!s) return;
+    (void)q4_smmu_quarantine_try_reclaim(&s->smmu_q, img_smmu_reclaim_cb, s);
     for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
         q4_img_ext_map_t *e = &s->ext_maps[i];
         if (!e->in_use) continue;
+        /* Single-owner rule: entries owned by smmu_q have needs_unmap==0; do not double-unmap! */
+        if (e->quarantined && !e->needs_unmap) continue;
+        int rc = 0;
         if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
             HAP_mem_req_payload_t p;
             memset(&p, 0, sizeof(p));
             p.request_id    = HAP_MEM_UNMAP;
             p.munmap.dsp_va = e->dsp_va;
             p.munmap.len    = e->len;
-            (void)HAP_mem_request(&p);
+            rc = HAP_mem_request(&p);
         }
-        memset(e, 0, sizeof(*e));
+        if (rc != 0) {
+            int tracked = q4_smmu_quarantine_add(&s->smmu_q, e->fd, e->dsp_va, e->len, (int32_t)rc, 1u);
+            e->quarantined   = 1u;
+            e->last_unmap_rc = rc;
+            e->needs_unmap   = tracked ? 0u : 1u;
+        } else {
+            memset(e, 0, sizeof(*e));
+        }
     }
 }
 
@@ -745,12 +797,19 @@ typedef struct {
 } img_arena_t;
 
 static float *img_arena_alloc_f32(img_arena_t *a, size_t n_floats) {
-    size_t bytes = n_floats * sizeof(float);
-    size_t off   = (a->off + 127u) & ~(size_t)127u;
-    if (off + bytes > a->cap) return NULL;
+    size_t bytes = 0u, off = 0u;
+    if (!a || !q4_img_mul_size(n_floats, sizeof(float), &bytes)) return NULL;
+    if (!q4_img_align_size(a->off, 128u, &off)) return NULL;
+    if (off > a->cap || bytes > a->cap - off) return NULL;
     float *p = (float *)(a->base + off);
     a->off = off + bytes;
     return p;
+}
+
+static float *img_arena_alloc_f32_2d(img_arena_t *a, size_t n_a, size_t n_b) {
+    size_t ne = 0u;
+    if (!q4_img_mul_size(n_a, n_b, &ne)) return NULL;
+    return img_arena_alloc_f32(a, ne);
 }
 
 typedef struct {
@@ -932,22 +991,37 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     const uint32_t M_mlp = p->mlp_dim;
     const uint32_t n_img = p->n_img;
     const uint32_t n_txt = p->n_txt;
+    if (n_txt > UINT32_MAX - n_img) return Q4_ERR_INVALID_ARG;
     const uint32_t n_tot = n_txt + n_img;
     if (H == 0u || M_mlp == 0u || n_tot == 0u || p->head_dim != 128u ||
-        p->n_heads * 128u != H || !p->scratch_va || !p->img_va || !p->txt_va) {
+        (uint64_t)p->n_heads * 128ULL != (uint64_t)H ||
+        n_tot > UINT32_MAX / p->n_heads ||
+        3ULL * (uint64_t)H > (uint64_t)UINT32_MAX ||
+        2ULL * (uint64_t)M_mlp > (uint64_t)UINT32_MAX ||
+        !p->scratch_va ||
+        (n_img > 0u && (!p->img_va || !p->mod_img_va)) ||
+        (n_txt > 0u && (!p->txt_va || !p->mod_txt_va))) {
         return Q4_ERR_INVALID_ARG;
     }
 
-    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
-    float *q_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *k_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *v_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *o_all   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    const size_t max_tok = (n_img > n_txt) ? n_img : n_txt;
-    float *mod_buf = img_arena_alloc_f32(&ar, max_tok * H);
-    float *qkv_tmp = img_arena_alloc_f32(&ar, max_tok * 3u * H);
-    float *mlp_up  = img_arena_alloc_f32(&ar, max_tok * 2u * M_mlp);
-    float *mlp_act = img_arena_alloc_f32(&ar, max_tok * M_mlp);
+    size_t txt_bytes = 0u, img_bytes = 0u;
+    if ((n_txt > 0u && !q4_img_f32_bytes(n_txt, H, &txt_bytes)) ||
+        (n_img > 0u && !q4_img_f32_bytes(n_img, H, &img_bytes))) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)
+                         ? SIZE_MAX : (size_t)p->scratch_bytes;
+    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, scr_cap, 0u };
+    float *q_all   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    float *k_all   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    float *v_all   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    float *o_all   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    const size_t max_tok = (n_img > n_txt) ? (size_t)n_img : (size_t)n_txt;
+    float *mod_buf = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)H);
+    float *qkv_tmp = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)(3u * H));
+    float *mlp_up  = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)(2u * M_mlp));
+    float *mlp_act = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)M_mlp);
     if (!q_all || !k_all || !v_all || !o_all || !mod_buf || !qkv_tmp || !mlp_up || !mlp_act) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -1071,15 +1145,20 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     rc = q4_img_attn_run(s, &att);
     if (rc != Q4_OK) return rc;
 
-    /* 5. Output proj + gate1 residual + AdaLN(2) + fused SwiGLU MLP + gate2 residual */
+    /* 5. Output proj + gate1 residual + AdaLN(2) + fused SwiGLU MLP + gate2 residual.
+     * Stage txt_work in dead q_all and img_work in dead k_all (both >= n_tot*H, 128B-aligned)
+     * so neither caller txt nor caller img is mutated if preempted or errored mid-Stage-5. */
     if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
+    float *txt_work = q_all;
+    float *img_work = k_all;
     if (n_txt > 0u) {
+        memcpy(txt_work, txt, txt_bytes);
         rc = img_run_gemm_helper(s, &p->w_txt_proj, o_all, mod_buf, n_txt, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, txt, mod_buf, NULL, NULL, mod_txt + 2u * H,
+        rc = img_run_adaln_helper(s, txt_work, mod_buf, NULL, NULL, mod_txt + 2u * H,
                                   n_txt, H, p->norm_eps, 1u, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, mod_buf, txt, mod_txt + 3u * H, mod_txt + 4u * H, NULL,
+        rc = img_run_adaln_helper(s, mod_buf, txt_work, mod_txt + 3u * H, mod_txt + 4u * H, NULL,
                                   n_txt, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
         const int fuse_txt_up = ((M_mlp & 63u) == 0u && p->w_txt_mlp_up.n_rows == 2u * M_mlp &&
@@ -1108,19 +1187,20 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         }
         rc = img_run_gemm_helper(s, &p->w_txt_mlp_down, mlp_act, mod_buf, n_txt, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, txt, mod_buf, NULL, NULL, mod_txt + 5u * H,
+        rc = img_run_adaln_helper(s, txt_work, mod_buf, NULL, NULL, mod_txt + 5u * H,
                                   n_txt, H, p->norm_eps, 1u, op_f);
         if (rc != Q4_OK) return rc;
     }
 
     if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     if (n_img > 0u) {
+        memcpy(img_work, img, img_bytes);
         rc = img_run_gemm_helper(s, &p->w_img_proj, o_all + (size_t)n_txt * H, mod_buf, n_img, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, img, mod_buf, NULL, NULL, mod_img + 2u * H,
+        rc = img_run_adaln_helper(s, img_work, mod_buf, NULL, NULL, mod_img + 2u * H,
                                   n_img, H, p->norm_eps, 1u, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, mod_buf, img, mod_img + 3u * H, mod_img + 4u * H, NULL,
+        rc = img_run_adaln_helper(s, mod_buf, img_work, mod_img + 3u * H, mod_img + 4u * H, NULL,
                                   n_img, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
         const int fuse_img_up = ((M_mlp & 63u) == 0u && p->w_img_mlp_up.n_rows == 2u * M_mlp &&
@@ -1149,10 +1229,13 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         }
         rc = img_run_gemm_helper(s, &p->w_img_mlp_down, mlp_act, mod_buf, n_img, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, img, mod_buf, NULL, NULL, mod_img + 5u * H,
+        rc = img_run_adaln_helper(s, img_work, mod_buf, NULL, NULL, mod_img + 5u * H,
                                   n_img, H, p->norm_eps, 1u, op_f);
         if (rc != Q4_OK) return rc;
     }
+
+    if (n_txt > 0u) memcpy(txt, txt_work, txt_bytes);
+    if (n_img > 0u) memcpy(img, img_work, img_bytes);
     return Q4_OK;
 }
 
@@ -1160,23 +1243,27 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
     const uint32_t H      = p->hidden_size;
     const uint32_t M_mlp  = p->mlp_dim;
     const uint32_t n_tot  = p->n_tot;
-    const uint32_t lin1_n = 3u * H + 2u * M_mlp;
-    const uint32_t lin2_k = H + M_mlp;
+    const uint64_t lin1_64 = 3ULL * (uint64_t)H + 2ULL * (uint64_t)M_mlp;
+    const uint64_t lin2_64 = (uint64_t)H + (uint64_t)M_mlp;
     if (H == 0u || M_mlp == 0u || n_tot == 0u || p->head_dim != 128u ||
-        p->n_heads * 128u != H || !p->scratch_va || !p->x_va || !p->mod_va) {
+        (uint64_t)p->n_heads * 128ULL != (uint64_t)H ||
+        n_tot > UINT32_MAX / p->n_heads ||
+        lin1_64 > (uint64_t)UINT32_MAX || lin2_64 > (uint64_t)UINT32_MAX ||
+        !p->scratch_va || !p->x_va || !p->mod_va) {
         return Q4_ERR_INVALID_ARG;
     }
+    const uint32_t lin1_n = (uint32_t)lin1_64;
+    const uint32_t lin2_k = (uint32_t)lin2_64;
 
-    /* #1169 Bug #5 + #1199/#1200 Fix #3: Zero-lin1_tmp output-row-split FLUX.2 single_block!
-     * Slices w_linear1 into [0..3H) split3 -> (Q,K,V), [3H..3H+M_mlp) -> cat_in[:, H..],
-     * [3H+M_mlp..) swiglu_inplace -> cat_in[:, H..] (1.0x weight read, 0 lin1_tmp, 0 copy!).
-     * Aliases x_mod onto o_buf (dead before attention!) -> 144 MiB total scratch @ 1536 tok! */
-    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
-    float *q_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *k_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *v_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *o_buf   = img_arena_alloc_f32(&ar, (size_t)n_tot * H);
-    float *cat_in  = img_arena_alloc_f32(&ar, (size_t)n_tot * lin2_k);
+    /* #1169 Bug #5 + #1199/#1200 Fix #3: Zero-lin1_tmp output-row-split FLUX.2 single_block! */
+    const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)
+                         ? SIZE_MAX : (size_t)p->scratch_bytes;
+    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, scr_cap, 0u };
+    float *q_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    float *k_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    float *v_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    float *o_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+    float *cat_in  = img_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)lin2_k);
     if (!q_buf || !k_buf || !v_buf || !o_buf || !cat_in) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -1228,16 +1315,21 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
         rc = q4_img_gemm_run_multi(s, x_mod, n_tot, lin1_outs, 3u, op_f);
         if (rc != Q4_OK) return rc;
     } else {
-        const size_t lin1_tok_b = (size_t)(H + lin1_n) * sizeof(float);
-        const size_t rem_b      = (ar.cap > ar.off + 512u) ? (ar.cap - ar.off - 512u) : 0u;
-        const size_t cap_tok    = rem_b / lin1_tok_b;
+        size_t lin1_tok_f = 0u, lin1_tok_b = 0u;
+        if (!q4_img_add_size((size_t)H, (size_t)lin1_n, &lin1_tok_f) ||
+            !q4_img_mul_size(lin1_tok_f, sizeof(float), &lin1_tok_b)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        const size_t rem_b   = (ar.cap > ar.off && ar.cap - ar.off > 512u)
+                             ? (ar.cap - ar.off - 512u) : 0u;
+        const size_t cap_tok = rem_b / lin1_tok_b;
         if (cap_tok == 0u) return Q4_ERR_INVALID_ARG;
         uint32_t lin1_chunk = (cap_tok < (size_t)n_tot) ? (uint32_t)cap_tok : n_tot;
         if (lin1_chunk > 512u) lin1_chunk = 512u;
         if (lin1_chunk > 64u && lin1_chunk < n_tot) lin1_chunk &= ~31u;
 
-        float *x_mod    = img_arena_alloc_f32(&ar, (size_t)lin1_chunk * H);
-        float *lin1_tmp = img_arena_alloc_f32(&ar, (size_t)lin1_chunk * lin1_n);
+        float *x_mod    = img_arena_alloc_f32_2d(&ar, (size_t)lin1_chunk, (size_t)H);
+        float *lin1_tmp = img_arena_alloc_f32_2d(&ar, (size_t)lin1_chunk, (size_t)lin1_n);
         if (!x_mod || !lin1_tmp) return Q4_ERR_INVALID_ARG;
 
         /* 1. Chunked fallback for W4/W6/SVD -> Q/K/V split + direct SwiGLU into cat_in[:, H..] */
@@ -1328,11 +1420,18 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     const uint32_t H      = p->hidden_size;
     const uint32_t M_mlp  = p->mlp_dim;
     const uint32_t n_tok  = p->n_tok;
+    if (H == 0u || M_mlp == 0u || n_tok == 0u || p->head_dim != 128u ||
+        p->n_heads == 0u || p->n_kv_heads == 0u || (p->n_heads % p->n_kv_heads) != 0u ||
+        (uint64_t)p->n_heads * 128ULL > (uint64_t)UINT32_MAX ||
+        (uint64_t)p->n_kv_heads * 128ULL > (uint64_t)UINT32_MAX ||
+        n_tok > UINT32_MAX / H || n_tok > UINT32_MAX / p->n_heads ||
+        !p->scratch_va || !p->x_va || !p->in_norm_va || !p->post_norm_va) {
+        return Q4_ERR_INVALID_ARG;
+    }
     const uint32_t q_dim  = p->n_heads * 128u;
     const uint32_t kv_dim = p->n_kv_heads * 128u;
-    if (H == 0u || M_mlp == 0u || n_tok == 0u || p->head_dim != 128u ||
-        p->n_kv_heads == 0u || (p->n_heads % p->n_kv_heads) != 0u ||
-        !p->scratch_va || !p->x_va || !p->in_norm_va || !p->post_norm_va) {
+    size_t x_bytes = 0u;
+    if (!q4_img_f32_bytes(n_tok, H, &x_bytes)) {
         return Q4_ERR_INVALID_ARG;
     }
 
@@ -1350,13 +1449,15 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
                               p->w_up.qtype == Q4_QT_F32) &&
                              !(p->w_up.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK)) ? 1 : 0;
 
-    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
-    float *x_norm  = img_arena_alloc_f32(&ar, (size_t)n_tok * H);
+    const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)
+                         ? SIZE_MAX : (size_t)p->scratch_bytes;
+    img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, scr_cap, 0u };
+    float *x_norm  = img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)H);
     const size_t phase_base = ar.off;
-    float *q_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * q_dim);
-    float *k_buf   = img_arena_alloc_f32(&ar, (size_t)n_kv  * kv_dim);
-    float *v_buf   = img_arena_alloc_f32(&ar, (size_t)n_kv  * kv_dim);
-    float *o_buf   = img_arena_alloc_f32(&ar, (size_t)n_tok * q_dim);
+    float *q_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)q_dim);
+    float *k_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_kv,  (size_t)kv_dim);
+    float *v_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_kv,  (size_t)kv_dim);
+    float *o_buf   = img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)q_dim);
     if (!x_norm || !q_buf || !k_buf || !v_buf || !o_buf) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -1439,17 +1540,32 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
 
     rc = img_run_gemm_helper(s, &p->w_o, o_buf, x_norm, n_tok, op_f);
     if (rc != Q4_OK) return rc;
-    img_vec_add_job_t aj = { x, x_norm, n_tok * H, use_ref };
-    q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
 
-    /* 3. Zero-memcpy Post-Attn RMSNorm -> Fused SwiGLU MLP (reusing Phase A scratch!) -> residual */
+    /* 3. Zero-memcpy Post-Attn RMSNorm -> Fused SwiGLU MLP -> atomic commit to x.
+     * Check yield BEFORE any mutation and stage x_work (scratch or aligned heap fallback)
+     * so caller x is never partially mutated on preemption or mid-MLP failure. */
     if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     ar.off = phase_base;
-    float *gate_b = img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
-    float *up_b   = fuse_swiglu ? NULL : img_arena_alloc_f32(&ar, (size_t)n_tok * M_mlp);
+    float *gate_b = img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)M_mlp);
+    float *up_b   = fuse_swiglu ? NULL : img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)M_mlp);
     if (!gate_b || (!fuse_swiglu && !up_b)) return Q4_ERR_INVALID_ARG;
 
-    rn.w = (const float *)(uintptr_t)p->post_norm_va;
+    float *x_work_heap = NULL;
+    float *x_work      = img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)H);
+    if (!x_work) {
+        size_t sz_al = 0u;
+        if (!q4_img_align_size(x_bytes, 128u, &sz_al)) return Q4_ERR_INVALID_ARG;
+        x_work_heap = (float *)memalign(128u, sz_al);
+        if (!x_work_heap) return Q4_ERR_INTERNAL;
+        x_work = x_work_heap;
+    }
+    memcpy(x_work, x, x_bytes);
+
+    img_vec_add_job_t aj = { x_work, x_norm, n_tok * H, use_ref };
+    q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
+
+    rn.src = x_work;
+    rn.w   = (const float *)(uintptr_t)p->post_norm_va;
     q4_img_pool_dispatch(s, img_rmsnorm_worker, &rn);
 
     {
@@ -1465,7 +1581,10 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
         mlp_outs[1].swiglu_inplace = fuse_swiglu;
         mlp_outs[1].epilogue_mul   = 1.0f;
         rc = q4_img_gemm_run_multi(s, x_norm, n_tok, mlp_outs, 2u, op_f);
-        if (rc != Q4_OK) return rc;
+        if (rc != Q4_OK) {
+            free(x_work_heap);
+            return rc;
+        }
         if (!fuse_swiglu) {
             for (uint32_t t = 0u; t < n_tok; t++) {
                 float       *g = gate_b + (size_t)t * M_mlp;
@@ -1482,8 +1601,13 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     }
 
     rc = img_run_gemm_helper(s, &p->w_down, gate_b, x_norm, n_tok, op_f);
-    if (rc != Q4_OK) return rc;
+    if (rc != Q4_OK) {
+        free(x_work_heap);
+        return rc;
+    }
     q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
+    memcpy(x, x_work, x_bytes);
+    free(x_work_heap);
     return Q4_OK;
 }
 
@@ -1511,6 +1635,7 @@ int q4_img_dsp_open(const char *uri, remote_handle64 *h) {
 
     (void)q4_vtcm_acquire(&s->vtcm, 0u, 1024u * 1024u, 1);
     q4_dma_init(&s->dma, 128u, 1);
+    q4_smmu_quarantine_init(&s->smmu_q);
     img_probe_hmx_lock(s);
 
     s->worker_scr_stride = Q4_IMG_WORKER_SCR_BYTES;
@@ -1584,6 +1709,21 @@ int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
     *dsp_va = 0ULL;
     *dsp_pa = 0ULL;
 
+    if (s) {
+        (void)q4_smmu_quarantine_try_reclaim(&s->smmu_q, img_smmu_reclaim_cb, s);
+        if (q4_smmu_quarantine_is_fd_blocked(&s->smmu_q, fd)) {
+            *map_rc = (int32)Q4_ERR_DMA_FAULT;
+            return AEE_SUCCESS;
+        }
+        for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
+            if (s->ext_maps[i].in_use && s->ext_maps[i].fd == fd && s->ext_maps[i].quarantined) {
+                *map_rc = (int32)(s->ext_maps[i].last_unmap_rc ? s->ext_maps[i].last_unmap_rc
+                                                               : Q4_ERR_DMA_FAULT);
+                return AEE_SUCCESS;
+            }
+        }
+    }
+
 #if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
     if (HAP_mem_request) {
         HAP_mem_req_payload_t g;
@@ -1591,6 +1731,10 @@ int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
         g.request_id = HAP_GET_FD_INFO;
         g.getfd.fd   = (int)fd;
         if (HAP_mem_request(&g) == 0 && (g.getfd.va >> 32) != 0ULL) {
+            if (s && q4_smmu_quarantine_is_va_blocked(&s->smmu_q, g.getfd.va, g.getfd.len)) {
+                *map_rc = (int32)Q4_ERR_DMA_FAULT;
+                return AEE_SUCCESS;
+            }
             img_ext_map_record(s, fd, g.getfd.va, g.getfd.len, 0u, 0u);
             *map_rc = 0;
             *dsp_va = g.getfd.va;
@@ -1607,19 +1751,29 @@ int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
         rc32 = HAP_mmap_get((int)fd, &va, &pa);
         if (rc32 == 0) {
             uint64_t full_va = (uint64_t)(uintptr_t)va;
+            uint64_t full_len = 0ULL;
 #if !defined(__HEXAGON_ARCH__) || (__HEXAGON_ARCH__ >= 81)
             if (HAP_mem_request) {
                 HAP_mem_req_payload_t g2;
                 memset(&g2, 0, sizeof(g2));
                 g2.request_id = HAP_GET_FD_INFO;
                 g2.getfd.fd   = (int)fd;
-                if (HAP_mem_request(&g2) == 0 && (g2.getfd.va >> 32) != 0ULL) {
-                    full_va = g2.getfd.va;
-                    if (pa == 0ULL) pa = g2.getfd.pa;
+                if (HAP_mem_request(&g2) == 0) {
+                    full_len = g2.getfd.len;
+                    if ((g2.getfd.va >> 32) != 0ULL) {
+                        full_va = g2.getfd.va;
+                        if (pa == 0ULL) pa = g2.getfd.pa;
+                    }
                 }
             }
 #endif
             if (full_va != 0ULL) {
+                if (s && q4_smmu_quarantine_is_va_blocked(&s->smmu_q, full_va,
+                                                          full_len ? full_len : 4096ULL)) {
+                    if (HAP_mmap_put) (void)HAP_mmap_put((int)fd);
+                    *map_rc = (int32)Q4_ERR_DMA_FAULT;
+                    return AEE_SUCCESS;
+                }
                 *map_rc = 0;
                 *dsp_va = full_va;
                 *dsp_pa = pa;
@@ -1648,6 +1802,16 @@ int q4_img_dsp_map_fd_va(remote_handle64 h, int32 fd, int32 *map_rc,
                 p.mmap.prot   = prots[a];
                 p.mmap.flags  = HAP_MEM_FLAGS_EXTENDED_MAP;
                 if (HAP_mem_request(&p) == 0 && p.mmap.dsp_va != 0ULL) {
+                    if (s && q4_smmu_quarantine_is_va_blocked(&s->smmu_q, p.mmap.dsp_va, g.getfd.len)) {
+                        HAP_mem_req_payload_t up;
+                        memset(&up, 0, sizeof(up));
+                        up.request_id    = HAP_MEM_UNMAP;
+                        up.munmap.dsp_va = p.mmap.dsp_va;
+                        up.munmap.len    = g.getfd.len;
+                        (void)HAP_mem_request(&up);
+                        *map_rc = (int32)Q4_ERR_DMA_FAULT;
+                        return AEE_SUCCESS;
+                    }
                     img_ext_map_record(s, fd, p.mmap.dsp_va, g.getfd.len, 1u, (a == 0) ? 1u : 0u);
                     *map_rc = 0;
                     *dsp_va = p.mmap.dsp_va;
@@ -1668,9 +1832,15 @@ int q4_img_dsp_unmap_fd_va(remote_handle64 h, int32 fd, int32 *unmap_rc) {
     q4_img_session_t *s = (q4_img_session_t *)(uintptr_t)h;
     if (!unmap_rc) return AEE_EBADPARM;
     if (s) {
+        (void)q4_smmu_quarantine_try_reclaim(&s->smmu_q, img_smmu_reclaim_cb, s);
         for (uint32_t i = 0u; i < Q4_IMG_MAX_EXT_MAPS; i++) {
             q4_img_ext_map_t *e = &s->ext_maps[i];
             if (!e->in_use || e->fd != fd) continue;
+            if (e->quarantined && !e->needs_unmap) {
+                /* Already owned by smmu_q and still failed reclaim above; do not double-unmap! */
+                *unmap_rc = (int32)(e->last_unmap_rc ? e->last_unmap_rc : -1);
+                return AEE_SUCCESS;
+            }
             int rc = 0;
             if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
                 HAP_mem_req_payload_t p;
@@ -1680,7 +1850,14 @@ int q4_img_dsp_unmap_fd_va(remote_handle64 h, int32 fd, int32 *unmap_rc) {
                 p.munmap.len    = e->len;
                 rc = HAP_mem_request(&p);
             }
-            memset(e, 0, sizeof(*e));
+            if (rc != 0) {
+                int tracked = q4_smmu_quarantine_add(&s->smmu_q, e->fd, e->dsp_va, e->len, (int32_t)rc, 1u);
+                e->quarantined   = 1u;
+                e->last_unmap_rc = rc;
+                e->needs_unmap   = tracked ? 0u : 1u;
+            } else {
+                memset(e, 0, sizeof(*e));
+            }
             *unmap_rc = (int32)rc;
             return AEE_SUCCESS;
         }
@@ -1689,8 +1866,28 @@ int q4_img_dsp_unmap_fd_va(remote_handle64 h, int32 fd, int32 *unmap_rc) {
         *unmap_rc = -98;
         return AEE_EUNSUPPORTED;
     }
-    *unmap_rc = (int32)HAP_mmap_put((int)fd);
+    int rc32 = HAP_mmap_put((int)fd);
+    if (rc32 != 0 && s) {
+        (void)q4_smmu_quarantine_add(&s->smmu_q, fd, 0ULL, 0ULL, (int32_t)rc32, 0u);
+    }
+    *unmap_rc = (int32)rc32;
     return AEE_SUCCESS;
+}
+
+static inline void img_dcache_clean_or_flush_inv(uint64_t va, size_t n_bytes, int rc) {
+    if (va == 0ULL || (va >> 32) != 0ULL || n_bytes == 0u) return;
+    if (rc == Q4_OK) {
+        q4_dcache_clean((const void *)(uintptr_t)va, n_bytes);
+    } else if (rc != Q4_ERR_INVALID_ARG) {
+        q4_dcache_flush_inv((const void *)(uintptr_t)va, n_bytes);
+    }
+}
+
+static inline void img_dcache_flush_inv_scratch(uint64_t scr_va, uint64_t scr_bytes, int rc) {
+    if (rc == Q4_OK || rc == Q4_ERR_INVALID_ARG) return;
+    if (scr_va == 0ULL || (scr_va >> 32) != 0ULL || scr_bytes == 0ULL) return;
+    const size_t n_b = (scr_bytes > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)scr_bytes;
+    q4_dcache_flush_inv((const void *)(uintptr_t)scr_va, n_b);
 }
 
 /* Hexagon QuRT qurt_mem_cache_clean(..., QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE)
@@ -1792,10 +1989,12 @@ int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
     img_dcache_inv_weight_meta(&p.w);
     img_dcache_inv_sync();
     int rc = q4_img_gemm_run(s, &p);
-    if (rc == Q4_OK && p.y_va && p.m_tokens) {
+    if (p.y_va && p.m_tokens) {
         uint32_t ys = p.y_stride ? p.y_stride : p.w.n_rows;
-        q4_dcache_clean((const void *)(uintptr_t)p.y_va,
-                        (size_t)p.m_tokens * ys * sizeof(float));
+        size_t yb = 0u;
+        if (ys > 0u && q4_img_f32_bytes((size_t)p.m_tokens, (size_t)ys, &yb)) {
+            img_dcache_clean_or_flush_inv(p.y_va, yb, rc);
+        }
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -1829,9 +2028,12 @@ int q4_img_dsp_attn(remote_handle64 h, const uint8 *params, int paramsLen,
                                                (size_t)p.n_kv * p.n_kv_heads * p.head_dim * sizeof(float));
     img_dcache_inv_sync();
     int rc = q4_img_attn_run(s, &p);
-    if (rc == Q4_OK && p.o_va) {
-        q4_dcache_clean((const void *)(uintptr_t)p.o_va,
-                        (size_t)p.n_q * p.n_heads * p.head_dim * sizeof(float));
+    if (p.o_va) {
+        size_t qh = 0u, ob = 0u;
+        if (q4_img_mul_size((size_t)p.n_q, (size_t)p.n_heads, &qh) &&
+            q4_img_f32_bytes(qh, (size_t)p.head_dim, &ob)) {
+            img_dcache_clean_or_flush_inv(p.o_va, ob, rc);
+        }
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -1865,9 +2067,12 @@ int q4_img_dsp_mrope(remote_handle64 h, const uint8 *params, int paramsLen,
                                                   (size_t)p.n_tok * 64u * sizeof(float));
     img_dcache_inv_sync();
     int rc = q4_img_mrope_run(s, &p);
-    if (rc == Q4_OK && p.x_va) {
-        q4_dcache_clean((const void *)(uintptr_t)p.x_va,
-                        (size_t)p.n_tok * p.n_heads * 128u * sizeof(float));
+    if (p.x_va) {
+        size_t th = 0u, xb = 0u;
+        if (q4_img_mul_size((size_t)p.n_tok, (size_t)p.n_heads, &th) &&
+            q4_img_f32_bytes(th, 128u, &xb)) {
+            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
+        }
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -1897,9 +2102,11 @@ int q4_img_dsp_adaln(remote_handle64 h, const uint8 *params, int paramsLen,
                                      (size_t)p.n_tok * p.hidden_size * sizeof(float));
     img_dcache_inv_sync();
     int rc = q4_img_adaln_run(s, &p);
-    if (rc == Q4_OK && p.dst_va) {
-        q4_dcache_clean((const void *)(uintptr_t)p.dst_va,
-                        (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    if (p.dst_va) {
+        size_t db = 0u;
+        if (q4_img_f32_bytes((size_t)p.n_tok, (size_t)p.hidden_size, &db)) {
+            img_dcache_clean_or_flush_inv(p.dst_va, db, rc);
+        }
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -1955,11 +2162,15 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
     img_dcache_inv_weight_meta(&p.w_txt_mlp_down);
     img_dcache_inv_sync();
     int rc = img_exec_double_block(s, &p);
-    if (rc == Q4_OK) {
-        if (p.img_va && p.n_img) q4_dcache_clean((const void *)(uintptr_t)p.img_va,
-                                                 (size_t)p.n_img * p.hidden_size * sizeof(float));
-        if (p.txt_va && p.n_txt) q4_dcache_clean((const void *)(uintptr_t)p.txt_va,
-                                                 (size_t)p.n_txt * p.hidden_size * sizeof(float));
+    {
+        size_t ib = 0u, tb = 0u;
+        if (p.img_va && p.n_img && q4_img_f32_bytes((size_t)p.n_img, (size_t)p.hidden_size, &ib)) {
+            img_dcache_clean_or_flush_inv(p.img_va, ib, rc);
+        }
+        if (p.txt_va && p.n_txt && q4_img_f32_bytes((size_t)p.n_txt, (size_t)p.hidden_size, &tb)) {
+            img_dcache_clean_or_flush_inv(p.txt_va, tb, rc);
+        }
+        img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -1999,9 +2210,12 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     img_dcache_inv_weight_meta(&p.w_linear2);
     img_dcache_inv_sync();
     int rc = img_exec_single_block(s, &p);
-    if (rc == Q4_OK && p.x_va && p.n_tot) {
-        q4_dcache_clean((const void *)(uintptr_t)p.x_va,
-                        (size_t)p.n_tot * p.hidden_size * sizeof(float));
+    {
+        size_t xb = 0u;
+        if (p.x_va && p.n_tot && q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
+            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
+        }
+        img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -2050,9 +2264,12 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     img_dcache_inv_weight_meta(&p.w_down);
     img_dcache_inv_sync();
     int rc = img_exec_te_layer(s, &p);
-    if (rc == Q4_OK && p.x_va && p.n_tok) {
-        q4_dcache_clean((const void *)(uintptr_t)p.x_va,
-                        (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    {
+        size_t xb = 0u;
+        if (p.x_va && p.n_tok && q4_img_f32_bytes((size_t)p.n_tok, (size_t)p.hidden_size, &xb)) {
+            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
+        }
+        img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -2111,8 +2328,13 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
     img_dcache_inv_sync();
 
     int rc = q4_img_s3_block_run(s, &p);
-    if (rc == Q4_OK && p.x_va && p.n_tot && p.hidden_size) {
-        q4_dcache_clean((const void *)(uintptr_t)p.x_va, (size_t)p.n_tot * hb);
+    {
+        size_t xb = 0u;
+        if (p.x_va && p.n_tot && p.hidden_size &&
+            q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
+            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
+        }
+        img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -2179,8 +2401,12 @@ int q4_img_dsp_moe_chunk(remote_handle64 h, const uint8 *params, int paramsLen,
     img_dcache_inv_sync();
 
     int rc = q4_img_moe_chunk_run(s, &p);
-    if (rc == Q4_OK && p.y_va && xy_b) {
-        q4_dcache_clean((const void *)(uintptr_t)p.y_va, xy_b);
+    {
+        size_t yb = 0u;
+        if (p.y_va && q4_img_f32_bytes((size_t)p.n_tok, (size_t)p.hidden_size, &yb)) {
+            img_dcache_clean_or_flush_inv(p.y_va, yb, rc);
+        }
+        img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
     uint64_t c1 = HAP_perf_get_pcycles();
     img_rpc_leave(s, hvx_locked, rc);
@@ -2454,13 +2680,15 @@ int q4_img_dsp_video_dit_block_run(remote_handle64 h, const uint8 *params, int p
     img_dcache_inv_sync();
 
     int rc = q4_img_video_dit_block_run(s, &p);
-    if (rc == Q4_OK) {
-        if (p.x_va && p.n_vid && d_bytes) {
-            q4_dcache_clean((const void *)(uintptr_t)p.x_va, (size_t)p.n_vid * d_bytes);
+    {
+        size_t xb = 0u;
+        if (p.x_va && p.n_vid && D && q4_img_f32_bytes((size_t)p.n_vid, (size_t)D, &xb)) {
+            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
         }
         if (p.xattn_stats_va) {
-            q4_dcache_clean((const void *)(uintptr_t)p.xattn_stats_va, 2u * sizeof(uint32_t));
+            img_dcache_clean_or_flush_inv(p.xattn_stats_va, 2u * sizeof(uint32_t), rc);
         }
+        img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
 
     uint64_t c1 = HAP_perf_get_pcycles();

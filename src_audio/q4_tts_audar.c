@@ -35,6 +35,16 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #define AUDAR_MAX_VOICES    16u
 #define AUDAR_N_EXPR_TAGS    8u
 #define AUDAR_N_CTRL_TAGS    8u
@@ -257,12 +267,139 @@ static void encode_cp_utf8(uint32_t cp, char out[4], uint8_t *out_len) {
         out[0] = (char)(0xC0u | (cp >> 6));
         out[1] = (char)(0x80u | (cp & 0x3Fu));
         *out_len = 2u;
-    } else {
+    } else if (cp < 0x10000u) {
         out[0] = (char)(0xE0u | (cp >> 12));
         out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
         out[2] = (char)(0x80u | (cp & 0x3Fu));
         *out_len = 3u;
+    } else if (cp <= 0x10FFFFu) {
+        out[0] = (char)(0xF0u | (cp >> 18));
+        out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[3] = (char)(0x80u | (cp & 0x3Fu));
+        *out_len = 4u;
+    } else {
+        out[0] = (char)0xEFu; out[1] = (char)0xBFu; out[2] = (char)0xBDu;
+        *out_len = 3u;
     }
+}
+
+/* ---- Pure-C11 UTF-8 decode & Unicode category classification for Qwen2 regex ---- */
+static size_t audar_utf8_decode_one(const uint8_t *s, size_t len, uint32_t *out_cp) {
+    if (len == 0u) { *out_cp = 0u; return 0u; }
+    const uint8_t c0 = s[0];
+    if (c0 < 0x80u) { *out_cp = c0; return 1u; }
+    if ((c0 & 0xE0u) == 0xC0u && len >= 2u && (s[1] & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        if (cp >= 0x80u) { *out_cp = cp; return 2u; }
+    } else if ((c0 & 0xF0u) == 0xE0u && len >= 3u &&
+               (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((uint32_t)(c0 & 0x0Fu) << 12) |
+                            ((uint32_t)(s[1] & 0x3Fu) << 6)  |
+                            (uint32_t)(s[2] & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) { *out_cp = cp; return 3u; }
+    } else if ((c0 & 0xF8u) == 0xF0u && len >= 4u &&
+               (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((uint32_t)(c0 & 0x07u) << 18) |
+                            ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                            ((uint32_t)(s[2] & 0x3Fu) << 6)  |
+                            (uint32_t)(s[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) { *out_cp = cp; return 4u; }
+    }
+    *out_cp = 0xFFFDu;
+    return 1u;
+}
+
+static bool audar_uc_is_space(uint32_t cp) {
+    if (cp < 0x80u) return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f';
+    if (cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u || cp == 0x2028u || cp == 0x2029u ||
+        cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u) return true;
+    return (cp >= 0x2000u && cp <= 0x200Au);
+}
+
+static bool audar_uc_is_number(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp < 0x80u) return false;
+    return (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u ||
+            (cp >= 0x00BCu && cp <= 0x00BEu) ||
+            (cp >= 0x0660u && cp <= 0x0669u) || /* Arabic-Indic */
+            (cp >= 0x06F0u && cp <= 0x06F9u) || /* Extended Arabic-Indic */
+            (cp >= 0x0966u && cp <= 0x096Fu) || /* Devanagari */
+            (cp >= 0x09E6u && cp <= 0x09EFu) || /* Bengali */
+            (cp >= 0x0E50u && cp <= 0x0E59u) || /* Thai */
+            (cp >= 0x2070u && cp <= 0x2079u) || /* Superscripts */
+            (cp >= 0x2080u && cp <= 0x2089u) || /* Subscripts */
+            (cp >= 0x2150u && cp <= 0x2188u) || /* Number Forms */
+            (cp >= 0x2460u && cp <= 0x249Bu) || /* Enclosed */
+            (cp >= 0xFF10u && cp <= 0xFF19u));  /* Fullwidth digits */
+}
+
+/* Strictly Unicode General Category \p{L} (EXCLUDES combining marks \p{Mn} like
+ * Arabic tashkeel U+064B..065F, U+0670, and Arabic punctuation U+060C/061B/061F/06D4!). */
+static bool audar_uc_is_letter(uint32_t cp) {
+    if (cp < 0x80u) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    if (cp == 0x00AAu || cp == 0x00B5u || cp == 0x00BAu) return true;
+    if (cp >= 0x00C0u && cp <= 0x00FFu) return (cp != 0x00D7u && cp != 0x00F7u);
+    if (cp >= 0x0100u && cp <= 0x02C1u) return true;  /* Latin Ext A/B, IPA */
+    if (cp >= 0x02C6u && cp <= 0x02D1u) return true;
+    if (cp >= 0x02E0u && cp <= 0x02E4u) return true;
+    if (cp >= 0x0370u && cp <= 0x052Fu) {             /* Greek, Coptic, Cyrillic */
+        if (cp == 0x0374u || cp == 0x0375u || cp == 0x037Eu || cp == 0x0384u ||
+            cp == 0x0385u || cp == 0x0387u || (cp >= 0x0482u && cp <= 0x0489u)) return false;
+        return true;
+    }
+    if (cp >= 0x0531u && cp <= 0x0587u) return true;  /* Armenian */
+    if (cp >= 0x05D0u && cp <= 0x05F2u) return true;  /* Hebrew */
+    if (cp >= 0x0620u && cp <= 0x064Au) return true;  /* Arabic base letters + tatweel */
+    if (cp >= 0x066Eu && cp <= 0x06D5u && cp != 0x0670u && cp != 0x06D4u) return true;
+    if (cp == 0x06E5u || cp == 0x06E6u || cp == 0x06EEu || cp == 0x06EFu ||
+        (cp >= 0x06FAu && cp <= 0x06FCu) || cp == 0x06FFu) return true;
+    if (cp >= 0x0750u && cp <= 0x077Fu) return true;  /* Arabic Supplement */
+    if ((cp >= 0x08A0u && cp <= 0x08B4u) || (cp >= 0x08B6u && cp <= 0x08C7u)) return true;
+    if (cp >= 0x0710u && cp <= 0x072Fu) return true;  /* Syriac */
+    if (cp >= 0x0904u && cp <= 0x0939u) return true;  /* Devanagari */
+    if (cp >= 0x0958u && cp <= 0x0961u) return true;
+    if (cp >= 0x0985u && cp <= 0x09B9u) return true;  /* Bengali */
+    if (cp >= 0x0E01u && cp <= 0x0E30u) return true;  /* Thai */
+    if (cp >= 0x0E40u && cp <= 0x0E46u) return true;
+    if (cp >= 0x10A0u && cp <= 0x10FFu) return true;  /* Georgian */
+    if (cp >= 0x1100u && cp <= 0x11FFu) return true;  /* Hangul Jamo */
+    if (cp >= 0x1E00u && cp <= 0x1EFFu) return true;  /* Latin Ext Additional */
+    if (cp >= 0x1F00u && cp <= 0x1FFFu) return true;  /* Greek Extended */
+    if (cp == 0x2102u || cp == 0x2107u || (cp >= 0x210Au && cp <= 0x2113u) ||
+        cp == 0x2115u || (cp >= 0x2119u && cp <= 0x211Du) || cp == 0x2124u ||
+        cp == 0x2126u || cp == 0x2128u || (cp >= 0x212Au && cp <= 0x212Du) ||
+        (cp >= 0x212Fu && cp <= 0x2139u)) return true;
+    if (cp == 0x3005u || cp == 0x3006u || (cp >= 0x3031u && cp <= 0x3035u) ||
+        cp == 0x303Bu || cp == 0x303Cu) return true;
+    if (cp >= 0x3041u && cp <= 0x3096u) return true;  /* Hiragana */
+    if (cp >= 0x309Du && cp <= 0x309Fu) return true;
+    if (cp >= 0x30A1u && cp <= 0x30FAu) return true;  /* Katakana */
+    if (cp >= 0x30FCu && cp <= 0x30FFu) return true;
+    if (cp >= 0x3105u && cp <= 0x312Fu) return true;  /* Bopomofo */
+    if (cp >= 0x3131u && cp <= 0x318Eu) return true;  /* Hangul Compat */
+    if (cp >= 0x3400u && cp <= 0x4DBFu) return true;  /* CJK Ext A */
+    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;  /* CJK Unified */
+    if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;  /* Hangul Syllables */
+    if (cp >= 0xF900u && cp <= 0xFAFFu) return true;  /* CJK Compat */
+    if (cp >= 0xFB50u && cp <= 0xFD3Du) return true;  /* Arabic Presentation Forms-A */
+    if (cp >= 0xFD50u && cp <= 0xFDFBu) return true;
+    if (cp >= 0xFE70u && cp <= 0xFEFCu) return true;  /* Arabic Presentation Forms-B */
+    if (cp >= 0xFF21u && cp <= 0xFF3Au) return true;  /* Fullwidth A-Z */
+    if (cp >= 0xFF41u && cp <= 0xFF5Au) return true;  /* Fullwidth a-z */
+    if (cp >= 0xFF66u && cp <= 0xFFDCu) return true;  /* Halfwidth Katakana/Hangul */
+    if (cp >= 0x20000u && cp <= 0x323AFu) return true;/* CJK Ext B..H */
+    return false;
+}
+
+static bool audar_is_emoji_or_format(uint32_t cp) {
+    return ((cp >= 0x1F000u && cp <= 0x1FAFFu) ||
+            (cp >= 0x2600u  && cp <= 0x27BFu)  ||
+            (cp >= 0x2300u  && cp <= 0x23FFu)  ||
+            (cp >= 0x2B00u  && cp <= 0x2BFFu)  ||
+            cp == 0xFE0Eu || cp == 0xFE0Fu     ||
+            cp == 0x200Du || cp == 0x20E3u     ||
+            (cp >= 0xE0020u && cp <= 0xE007Fu));
 }
 
 static void bpe_init_byte_map(audar_bpe_t *bpe) {
@@ -300,6 +437,8 @@ static size_t parse_json_str_alloc(const char *p, const char *end, char **out_st
             if (c == 'n') c = '\n';
             else if (c == 'r') c = '\r';
             else if (c == 't') c = '\t';
+            else if (c == 'b') c = '\b';
+            else if (c == 'f') c = '\f';
             else if (c == 'u' && p + 4 <= end) {
                 unsigned int cp = 0u;
                 for (int k = 0; k < 4; k++) {
@@ -310,6 +449,21 @@ static size_t parse_json_str_alloc(const char *p, const char *end, char **out_st
                     else if (h >= 'A' && h <= 'F') cp |= (unsigned int)(h - 'A' + 10);
                 }
                 p += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu && p + 6 <= end &&
+                    p[0] == '\\' && p[1] == 'u') {
+                    unsigned int lo = 0u;
+                    for (int k = 0; k < 4; k++) {
+                        char h = p[2 + k];
+                        lo <<= 4;
+                        if (h >= '0' && h <= '9') lo |= (unsigned int)(h - '0');
+                        else if (h >= 'a' && h <= 'f') lo |= (unsigned int)(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') lo |= (unsigned int)(h - 'A' + 10);
+                    }
+                    if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        p += 6;
+                    }
+                }
                 char tmp[4]; uint8_t tl = 0u;
                 encode_cp_utf8(cp, tmp, &tl);
                 memcpy(buf + n, tmp, tl);
@@ -371,6 +525,19 @@ static int bpe_parse_str_array(const char *p, const char *end, char ***out_arr, 
     return Q4_AUD_OK;
 }
 
+static const char *audar_memmem_str(const char *hay, size_t hay_len, const char *needle) {
+    const size_t nlen = strlen(needle);
+    if (nlen == 0u) return hay;
+    if (!hay || hay_len < nlen) return NULL;
+    const size_t lim = hay_len - nlen;
+    for (size_t i = 0u; i <= lim; i++) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
 static int bpe_load_blob(const uint8_t *buf, size_t len, audar_bpe_t *bpe) {
     memset(bpe, 0, sizeof(*bpe));
     bpe_init_byte_map(bpe);
@@ -378,18 +545,21 @@ static int bpe_load_blob(const uint8_t *buf, size_t len, audar_bpe_t *bpe) {
 
     const char *s   = (const char *)buf;
     const char *end = s + len;
-    const char *vp  = strstr(s, "\"vocab\"");
-    if (!vp) vp = strstr(s, "\"tokens\"");
+    const char *vp  = audar_memmem_str(s, len, "\"vocab\"");
+    if (!vp) vp = audar_memmem_str(s, len, "\"tokens\"");
     if (vp) {
-        int rc = bpe_parse_str_array(vp + 7, end, &bpe->vocab, &bpe->n_vocab);
-        if (rc != Q4_AUD_OK) { bpe_free(bpe); return rc; }
+        const char *after = vp + ((vp[1] == 'v') ? 7u : 8u);
+        if (after < end) {
+            int rc = bpe_parse_str_array(after, end, &bpe->vocab, &bpe->n_vocab);
+            if (rc != Q4_AUD_OK) { bpe_free(bpe); return rc; }
+        }
     } else if (*s == '[') {
         int rc = bpe_parse_str_array(s, end, &bpe->vocab, &bpe->n_vocab);
         if (rc != Q4_AUD_OK) { bpe_free(bpe); return rc; }
     }
-    const char *mp = strstr(s, "\"merges\"");
-    if (mp) {
-        int rc = bpe_parse_str_array(mp + 8, end, &bpe->merges, &bpe->n_merges);
+    const char *mp = audar_memmem_str(s, len, "\"merges\"");
+    if (mp && mp + 8u < end) {
+        int rc = bpe_parse_str_array(mp + 8u, end, &bpe->merges, &bpe->n_merges);
         if (rc != Q4_AUD_OK) { bpe_free(bpe); return rc; }
     }
 
@@ -442,6 +612,8 @@ static bool bpe_encode_piece(const audar_bpe_t *bpe, const uint8_t *bytes, size_
 
     char *syms[256];
     size_t slens[256];
+    uint16_t soff[256];
+    uint16_t sraw[256];
     uint32_t n = 0u;
     for (size_t i = 0u; i < nbytes; i++) {
         const uint8_t b = bytes[i];
@@ -450,8 +622,10 @@ static bool bpe_encode_piece(const audar_bpe_t *bpe, const uint8_t *bytes, size_
         if (!s) { for (uint32_t k = 0u; k < n; k++) free(syms[k]); return false; }
         memcpy(s, bpe->byte_utf8[b], ul);
         s[ul] = '\0';
-        syms[n] = s;
+        syms[n]  = s;
         slens[n] = ul;
+        soff[n]  = (uint16_t)i;
+        sraw[n]  = 1u;
         n++;
     }
 
@@ -482,9 +656,12 @@ static bool bpe_encode_piece(const audar_bpe_t *bpe, const uint8_t *bytes, size_
         free(syms[best_idx + 1u]);
         syms[best_idx]  = merged;
         slens[best_idx] = nl;
+        sraw[best_idx]  = (uint16_t)(sraw[best_idx] + sraw[best_idx + 1u]);
         for (uint32_t j = best_idx + 1u; j + 1u < n; j++) {
             syms[j]  = syms[j + 1u];
             slens[j] = slens[j + 1u];
+            soff[j]  = soff[j + 1u];
+            sraw[j]  = sraw[j + 1u];
         }
         n--;
     }
@@ -495,9 +672,20 @@ static bool bpe_encode_piece(const audar_bpe_t *bpe, const uint8_t *bytes, size_
         if (ht_get_len(&bpe->tok2id, syms[i], slens[i], &tid)) {
             ok = tok_vec_push(out, tid);
         } else if (bpe->n_vocab > 0u) {
-            /* Fallback byte-by-byte into valid text vocab IDs */
-            for (size_t k = 0u; k < slens[i] && ok; k++) {
-                ok = tok_vec_push(out, (uint32_t)(uint8_t)syms[i][k] % bpe->n_vocab);
+            /* Exact GPT-2 byte-unicode token lookup per original raw UTF-8 byte */
+            for (uint16_t k = 0u; k < sraw[i] && ok; k++) {
+                const uint8_t rb = bytes[soff[i] + k];
+                uint32_t btid = 0u;
+                if (ht_get_len(&bpe->tok2id, bpe->byte_utf8[rb], bpe->byte_ulen[rb], &btid)) {
+                    ok = tok_vec_push(out, btid);
+                } else {
+                    const char raw_ch = (char)rb;
+                    if (ht_get_len(&bpe->tok2id, &raw_ch, 1u, &btid)) {
+                        ok = tok_vec_push(out, btid);
+                    } else {
+                        ok = tok_vec_push(out, 0u);
+                    }
+                }
             }
         }
     }
@@ -505,30 +693,125 @@ static bool bpe_encode_piece(const audar_bpe_t *bpe, const uint8_t *bytes, size_
     return ok;
 }
 
-/* Pre-tokenize UTF-8 text into whitespace-attached chunks (matching Qwen2 regex) + BPE encode */
+/* Exact Qwen2 Unicode pre-tokenizer single-piece scanner:
+ *   (?i:'s|'t|'re|'ve|'m|'ll|'d)
+ * | [^\r\n\p{L}\p{N}]?\p{L}+
+ * | \p{N}
+ * |  ?[^\s\p{L}\p{N}]+[\r\n]*
+ * | \s*[\r\n]+
+ * | \s+(?!\S)
+ * | \s+
+ */
+static size_t audar_qwen2_next_piece(const uint8_t *s, size_t len) {
+    if (len == 0u) return 0u;
+
+    /* Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
+    if (s[0] == '\'' && len >= 2u) {
+        const int c1 = tolower((unsigned char)s[1]);
+        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2u;
+        if (len >= 3u) {
+            const int c2 = tolower((unsigned char)s[2]);
+            if ((c1 == 'r' && c2 == 'e') ||
+                (c1 == 'v' && c2 == 'e') ||
+                (c1 == 'l' && c2 == 'l')) return 3u;
+        }
+    }
+
+    uint32_t cp0 = 0u;
+    const size_t st0 = audar_utf8_decode_one(s, len, &cp0);
+
+    /* Alt 2: [^\r\n\p{L}\p{N}]?\p{L}+  (NOTE: \p{Mn} marks are NOT \p{L} in Qwen2!) */
+    if (audar_uc_is_letter(cp0)) {
+        size_t p = st0;
+        while (p < len) {
+            uint32_t cp = 0u;
+            const size_t st = audar_utf8_decode_one(s + p, len - p, &cp);
+            if (!audar_uc_is_letter(cp)) break;
+            p += st;
+        }
+        return p;
+    }
+    if (cp0 != '\r' && cp0 != '\n' && !audar_uc_is_number(cp0) && st0 < len) {
+        uint32_t cp1 = 0u;
+        const size_t st1 = audar_utf8_decode_one(s + st0, len - st0, &cp1);
+        if (audar_uc_is_letter(cp1)) {
+            size_t p = st0 + st1;
+            while (p < len) {
+                uint32_t cp = 0u;
+                const size_t st = audar_utf8_decode_one(s + p, len - p, &cp);
+                if (!audar_uc_is_letter(cp)) break;
+                p += st;
+            }
+            return p;
+        }
+    }
+
+    /* Alt 3: \p{N} (every single ASCII / Arabic-Indic / Unicode digit splits individually) */
+    if (audar_uc_is_number(cp0)) return st0;
+
+    /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]* */
+    {
+        size_t p = (s[0] == ' ') ? 1u : 0u;
+        if (p < len) {
+            uint32_t cp = 0u;
+            size_t st = audar_utf8_decode_one(s + p, len - p, &cp);
+            if (!audar_uc_is_space(cp) && !audar_uc_is_letter(cp) && !audar_uc_is_number(cp)) {
+                p += st;
+                while (p < len) {
+                    st = audar_utf8_decode_one(s + p, len - p, &cp);
+                    if (audar_uc_is_space(cp) || audar_uc_is_letter(cp) || audar_uc_is_number(cp)) break;
+                    p += st;
+                }
+                while (p < len && (s[p] == '\r' || s[p] == '\n')) p++;
+                return p;
+            }
+        }
+    }
+
+    /* Alt 5, 6, 7: whitespace runs (\s*[\r\n]+ | \s+(?!\S) | \s+) */
+    if (audar_uc_is_space(cp0)) {
+        size_t p = st0;
+        size_t last_nl_end = (cp0 == '\r' || cp0 == '\n') ? st0 : 0u;
+        while (p < len) {
+            uint32_t cp = 0u;
+            const size_t st = audar_utf8_decode_one(s + p, len - p, &cp);
+            if (!audar_uc_is_space(cp)) break;
+            p += st;
+            if (cp == '\r' || cp == '\n') last_nl_end = p;
+        }
+        if (last_nl_end > 0u) return last_nl_end;
+        if (p < len) {
+            size_t prev = 0u, cur = 0u;
+            while (cur < p) {
+                uint32_t cp = 0u;
+                prev = cur;
+                cur += audar_utf8_decode_one(s + cur, p - cur, &cp);
+            }
+            if (prev > 0u) return prev;
+        }
+        return p;
+    }
+
+    return st0;
+}
+
+/* Pre-tokenize UTF-8 text with exact Qwen2 Unicode regex + BPE encode */
 static bool bpe_encode_span(const audar_bpe_t *bpe, const char *s, size_t len, tok_vec_t *out) {
     size_t i = 0u;
     while (i < len) {
-        size_t start = i;
-        if (s[i] == '\n' || s[i] == '\r') {
-            i++;
-        } else {
-            if (s[i] == ' ' && i + 1u < len && s[i + 1u] != ' ' && s[i + 1u] != '\n') i++;
-            while (i < len && s[i] != ' ' && s[i] != '\n' && s[i] != '\r') {
-                /* Split ASCII punctuation into separate pieces like Qwen2 pre-tokenizer */
-                const uint8_t c = (uint8_t)s[i];
-                if (i > start && c < 0x80u && !isalnum(c) && c != '\'') break;
-                i++;
-                if (c < 0x80u && !isalnum(c) && c != '\'') break;
-            }
-            if (i == start) i++;
-        }
-        if (!bpe_encode_piece(bpe, (const uint8_t *)(s + start), i - start, out)) return false;
+        size_t adv = audar_qwen2_next_piece((const uint8_t *)(s + i), len - i);
+        if (adv == 0u) adv = 1u;
+        if (!bpe_encode_piece(bpe, (const uint8_t *)(s + i), adv, out)) return false;
+        i += adv;
     }
     return true;
 }
 
-/* Sanitize target text per Audar README limitation #2: keep <= 1 valid expression tag, strip stacked/unknown [...] */
+/* Sanitize target text:
+ *   - Keep at most 1 of the 8 recognized Audar expression tags ([laughs]..[sarcastic]),
+ *     stripping stacked duplicates per Audar README limitation #2.
+ *   - PRESERVE arbitrary bracketed text such as [1], [2026], [OK], [مثال ١].
+ *   - Strip non-speakable emojis / pictographs / variation selectors / ZWJ. */
 static char *audar_sanitize_target_text(const audar_cfg_t *c, const char *utf8, bool *out_has_expr) {
     *out_has_expr = false;
     const size_t n = strlen(utf8);
@@ -538,31 +821,61 @@ static char *audar_sanitize_target_text(const audar_cfg_t *c, const char *utf8, 
     bool kept_one = false;
     for (size_t i = 0u; i < n; ) {
         if (utf8[i] == '[') {
-            const char *cl = strchr(utf8 + i, ']');
-            if (cl && (size_t)(cl - (utf8 + i)) <= 24u) {
-                const size_t tlen = (size_t)(cl - (utf8 + i) + 1);
-                bool valid = false;
-                for (uint32_t k = 0u; k < AUDAR_N_EXPR_TAGS; k++) {
-                    if (strlen(c->expr_tags[k].text) == tlen &&
-                        strncmp(utf8 + i, c->expr_tags[k].text, tlen) == 0) {
-                        valid = true;
-                        break;
+            bool matched_expr = false;
+            for (uint32_t k = 0u; k < AUDAR_N_EXPR_TAGS; k++) {
+                const size_t tlen = strlen(c->expr_tags[k].text);
+                if (tlen > 0u && i + tlen <= n && strncmp(utf8 + i, c->expr_tags[k].text, tlen) == 0) {
+                    if (!kept_one) {
+                        memcpy(out + j, utf8 + i, tlen);
+                        j += tlen;
+                        kept_one = true;
+                        *out_has_expr = true;
                     }
+                    i += tlen;
+                    matched_expr = true;
+                    break;
                 }
-                if (valid && !kept_one) {
-                    memcpy(out + j, utf8 + i, tlen);
-                    j += tlen;
-                    kept_one = true;
-                    *out_has_expr = true;
-                }
-                i += tlen;
-                continue;
             }
+            if (matched_expr) continue;
         }
-        out[j++] = utf8[i++];
+        uint32_t cp = 0u;
+        const size_t st = audar_utf8_decode_one((const uint8_t *)(utf8 + i), n - i, &cp);
+        if (st == 0u) break;
+        if (!audar_is_emoji_or_format(cp)) {
+            memcpy(out + j, utf8 + i, st);
+            j += st;
+        }
+        i += st;
     }
     out[j] = '\0';
     return out;
+}
+
+/* Count Unicode speakable codepoints (letters + digits, excluding recognized Audar tags) */
+static uint32_t audar_count_speakable_cp(const audar_cfg_t *c, const char *text) {
+    if (!text || !text[0]) return 0u;
+    const size_t len = strlen(text);
+    uint32_t count = 0u;
+    for (size_t i = 0u; i < len; ) {
+        if (text[i] == '[') {
+            bool skipped_tag = false;
+            for (uint32_t k = 0u; k < AUDAR_N_EXPR_TAGS; k++) {
+                const size_t tl = strlen(c->expr_tags[k].text);
+                if (tl > 0u && i + tl <= len && strncmp(text + i, c->expr_tags[k].text, tl) == 0) {
+                    i += tl;
+                    skipped_tag = true;
+                    break;
+                }
+            }
+            if (skipped_tag) continue;
+        }
+        uint32_t cp = 0u;
+        const size_t st = audar_utf8_decode_one((const uint8_t *)(text + i), len - i, &cp);
+        if (st == 0u) break;
+        if (audar_uc_is_letter(cp) || audar_uc_is_number(cp)) count++;
+        i += st;
+    }
+    return count;
 }
 
 /* Tokenize text with special-token-first matching for the 8 expression tags */
@@ -1712,9 +2025,17 @@ int q4_tts_audar_open_from_file(q4_audio_file_t *f,
         free(ctx);
         return Q4_AUD_ERR_NOTFOUND;
     }
+    if (te_sph->dims[0] < 2u) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "q4_tts_audar_open: llm.speech_head.w must have >= 2 rows");
+        }
+        audar_voices_free(c);
+        free(ctx);
+        return Q4_AUD_ERR_FORMAT;
+    }
     ctx->text_embed_rows = te_txt->dims[0];
     c->llm_hidden        = te_txt->dims[1];
-    if (te_sph->dims[0] >= 2u) c->n_speech = te_sph->dims[0] - 1u;
+    c->n_speech          = te_sph->dims[0] - 1u;
     c->codec_dim         = te_fsq->dims[0];
 
     const q4_audio_tensor_entry_t *te_g = q4_aud_find_tensor(f, "llm.L0.mlp.gate.w");
@@ -1808,8 +2129,175 @@ enum {
     AUDAR_STREAM_XFADE_SAMPLES     = 48u  /* 2.0 ms phase-aligned raised-cosine crossfade @ 24 kHz */
 };
 
+/* Pitch-preserving WSOLA (Waveform Similarity Overlap-Add) time-scale modification.
+ * Uses 40 ms periodic Hann window with exact 50% COLA overlap (20 ms synthesis hop)
+ * and +/- 12 ms normalized cross-correlation phase alignment (zero clicks, preserves pitch). */
+static int audar_wsola_time_scale(const float *in,
+                                  size_t n_in,
+                                  uint32_t sample_rate,
+                                  float speed,
+                                  float **out_pcm,
+                                  size_t *out_n) {
+    *out_pcm = NULL;
+    *out_n   = 0u;
+    if (!in || n_in == 0u || !isfinite(speed) || speed <= 0.0f) return Q4_AUD_ERR_ARG;
+
+    if (fabsf(speed - 1.0f) <= 1e-3f) {
+        float *cp = (float *)malloc(n_in * sizeof(float));
+        if (!cp) return Q4_AUD_ERR_OOM;
+        memcpy(cp, in, n_in * sizeof(float));
+        *out_pcm = cp;
+        *out_n   = n_in;
+        return Q4_AUD_OK;
+    }
+
+    size_t n_out = (size_t)llround((double)n_in / (double)speed);
+    if (n_out == 0u) n_out = 1u;
+
+    /* Window W = 40 ms (even), hop H = W / 2 = 20 ms, search tolerance delta = +/- 12 ms */
+    size_t W = (size_t)((uint64_t)sample_rate * 40ULL / 1000ULL);
+    if (W < 64u) W = 64u;
+    W &= ~(size_t)1u;
+    const size_t H = W / 2u;
+    const size_t delta = (size_t)((uint64_t)sample_rate * 12ULL / 1000ULL);
+
+    if (n_in <= W + 4u || n_out <= H) {
+        float *dst = (float *)malloc(n_out * sizeof(float));
+        if (!dst) return Q4_AUD_ERR_OOM;
+        for (size_t i = 0u; i < n_out; i++) {
+            const double pos = (n_out > 1u) ? ((double)i * (double)(n_in - 1u) / (double)(n_out - 1u)) : 0.0;
+            const size_t i0 = (size_t)pos;
+            const size_t i1 = (i0 + 1u < n_in) ? (i0 + 1u) : i0;
+            const float frac = (float)(pos - (double)i0);
+            dst[i] = in[i0] * (1.0f - frac) + in[i1] * frac;
+        }
+        *out_pcm = dst;
+        *out_n   = n_out;
+        return Q4_AUD_OK;
+    }
+
+    float *win  = (float *)malloc(W * sizeof(float));
+    float *out  = (float *)calloc(n_out, sizeof(float));
+    float *wsum = (float *)calloc(n_out, sizeof(float));
+    if (!win || !out || !wsum) {
+        free(win); free(out); free(wsum);
+        return Q4_AUD_ERR_OOM;
+    }
+    for (size_t k = 0u; k < W; k++) {
+        win[k] = (float)(0.5 * (1.0 - cos(2.0 * M_PI * (double)k / (double)W)));
+    }
+
+    const size_t max_start = n_in - W;
+    size_t prev_in_pos = 0u;
+
+    /* Place first frame at out_pos = 0 */
+    {
+        const size_t lim = (W <= n_out) ? W : n_out;
+        for (size_t k = 0u; k < lim; k++) {
+            out[k]  += in[k] * win[k];
+            wsum[k] += win[k];
+        }
+    }
+
+    for (size_t out_pos = H; out_pos < n_out; out_pos += H) {
+        const size_t nom_raw = (size_t)llround((double)out_pos * (double)speed);
+        const size_t nom = (nom_raw <= max_start) ? nom_raw : max_start;
+        size_t ref_pos = prev_in_pos + H;
+        if (ref_pos + H > n_in) ref_pos = (n_in > H) ? (n_in - H) : 0u;
+
+        const size_t lo = (nom > delta) ? (nom - delta) : 0u;
+        const size_t hi = (nom + delta <= max_start) ? (nom + delta) : max_start;
+
+        /* Compute reference half-frame energy (decimated stride 2 for speed) */
+        const float *ref = in + ref_pos;
+        double e_ref = 0.0;
+        for (size_t k = 0u; k < H; k += 2u) e_ref += (double)ref[k] * (double)ref[k];
+
+        size_t best_cand = nom;
+        if (e_ref > 1e-10 && hi > lo) {
+            double best_score = -1e30;
+            size_t coarse_best = nom;
+            for (size_t cand = lo; cand <= hi; cand += 2u) {
+                const float *cp = in + cand;
+                double dot = 0.0, e_c = 0.0;
+                for (size_t k = 0u; k < H; k += 2u) {
+                    const double a = (double)ref[k];
+                    const double b = (double)cp[k];
+                    dot += a * b;
+                    e_c += b * b;
+                }
+                const double sc = dot / (sqrt(e_ref * e_c) + 1e-8);
+                if (sc > best_score) {
+                    best_score = sc;
+                    coarse_best = cand;
+                }
+            }
+            /* Fine +/-2 sample refinement at stride 1 */
+            const size_t rlo = (coarse_best > lo + 2u) ? (coarse_best - 2u) : lo;
+            const size_t rhi = (coarse_best + 2u < hi) ? (coarse_best + 2u) : hi;
+            best_score = -1e30;
+            for (size_t cand = rlo; cand <= rhi; cand++) {
+                const float *cp = in + cand;
+                double dot = 0.0, e_c = 0.0;
+                for (size_t k = 0u; k < H; k++) {
+                    const double a = (double)ref[k];
+                    const double b = (double)cp[k];
+                    dot += a * b;
+                    e_c += b * b;
+                }
+                const double sc = dot / (sqrt(e_ref * 2.0 * e_c) + 1e-8);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_cand = cand;
+                }
+            }
+        }
+
+        const size_t lim = (out_pos + W <= n_out) ? W : (n_out - out_pos);
+        for (size_t k = 0u; k < lim; k++) {
+            out[out_pos + k]  += in[best_cand + k] * win[k];
+            wsum[out_pos + k] += win[k];
+        }
+        prev_in_pos = best_cand;
+    }
+
+    for (size_t i = 0u; i < n_out; i++) {
+        float v = (wsum[i] > 1e-6f) ? (out[i] / wsum[i]) : 0.0f;
+        if (!isfinite(v)) v = 0.0f;
+        else if (v < -1.0f) v = -1.0f;
+        else if (v >  1.0f) v =  1.0f;
+        out[i] = v;
+    }
+
+    free(win);
+    free(wsum);
+    *out_pcm = out;
+    *out_n   = n_out;
+    return Q4_AUD_OK;
+}
+
+/* Detect stuck identical code or repeating period-1..4 cycle for >= 25 consecutive frames (0.5 s) */
+static bool audar_detect_code_loop(const uint32_t *gen, uint32_t n_gen) {
+    enum { k_loop_win = 25u };
+    if (n_gen < k_loop_win) return false;
+    for (uint32_t period = 1u; period <= 4u; period++) {
+        if (n_gen < k_loop_win + period) continue;
+        bool rep = true;
+        const uint32_t start = n_gen - k_loop_win;
+        for (uint32_t i = start; i < n_gen; i++) {
+            if (gen[i] != gen[i - period]) {
+                rep = false;
+                break;
+            }
+        }
+        if (rep) return true;
+    }
+    return false;
+}
+
 typedef struct audar_stream_sink_s {
     q4_aud_inc_streamer_t *streamer;
+    float                  speed;
     uint32_t               emitted_codes;
     uint32_t               next_flush;
     uint32_t               n_flushes;
@@ -1817,8 +2305,58 @@ typedef struct audar_stream_sink_s {
     double                 codec_ms;
     float                  prev_tail[AUDAR_STREAM_XFADE_SAMPLES];
     bool                   has_prev_tail;
+    float                  wsola_tail[AUDAR_STREAM_XFADE_SAMPLES];
+    bool                   has_wsola_tail;
     bool                   cancelled;
 } audar_stream_sink_t;
+
+static int audar_stream_push_scaled(audar_stream_sink_t *sk,
+                                    uint32_t sample_rate,
+                                    const float *raw_pcm,
+                                    size_t raw_n,
+                                    bool is_eof) {
+    if (fabsf(sk->speed - 1.0f) <= 1e-3f) {
+        return q4_aud_inc_streamer_push(sk->streamer, raw_pcm, raw_n, is_eof);
+    }
+    if (raw_n == 0u) {
+        if (is_eof && sk->has_wsola_tail) {
+            sk->has_wsola_tail = false;
+            return q4_aud_inc_streamer_push(sk->streamer, sk->wsola_tail, AUDAR_STREAM_XFADE_SAMPLES, true);
+        }
+        return Q4_AUD_OK;
+    }
+    float *scaled = NULL;
+    size_t scaled_n = 0u;
+    int rc = audar_wsola_time_scale(raw_pcm, raw_n, sample_rate, sk->speed, &scaled, &scaled_n);
+    if (rc != Q4_AUD_OK) return rc;
+
+    size_t off = 0u;
+    if (sk->has_wsola_tail) {
+        const size_t xf = (scaled_n >= AUDAR_STREAM_XFADE_SAMPLES) ? AUDAR_STREAM_XFADE_SAMPLES : scaled_n;
+        float xfade[AUDAR_STREAM_XFADE_SAMPLES];
+        for (size_t j = 0u; j < xf; j++) {
+            const float w = 0.5f * (1.0f - cosf((float)M_PI * ((float)j + 0.5f) / (float)xf));
+            xfade[j] = (1.0f - w) * sk->wsola_tail[j] + w * scaled[j];
+        }
+        sk->has_wsola_tail = false;
+        off = xf;
+        rc = q4_aud_inc_streamer_push(sk->streamer, xfade, xf, is_eof && off == scaled_n);
+        if (rc != Q4_AUD_OK) { free(scaled); return rc; }
+    }
+    const size_t rem = scaled_n - off;
+    if (rem > 0u) {
+        if (!is_eof && rem > AUDAR_STREAM_XFADE_SAMPLES) {
+            const size_t send_n = rem - AUDAR_STREAM_XFADE_SAMPLES;
+            memcpy(sk->wsola_tail, scaled + off + send_n, AUDAR_STREAM_XFADE_SAMPLES * sizeof(float));
+            sk->has_wsola_tail = true;
+            rc = q4_aud_inc_streamer_push(sk->streamer, scaled + off, send_n, false);
+        } else {
+            rc = q4_aud_inc_streamer_push(sk->streamer, scaled + off, rem, is_eof);
+        }
+    }
+    free(scaled);
+    return rc;
+}
 
 static int audar_stream_flush_window(q4_tts_audar_ctx_t *ctx,
                                      audar_stream_sink_t *sk,
@@ -1827,6 +2365,7 @@ static int audar_stream_flush_window(q4_tts_audar_ctx_t *ctx,
                                      bool is_eof) {
     const uint64_t tc0 = q4_aud_now_ns();
     const uint32_t hop = ctx->cfg.hop_length;
+    const bool need_wsola = (fabsf(sk->speed - 1.0f) > 1e-3f);
     int rc = Q4_AUD_OK;
 
     if (n_gen > sk->emitted_codes) {
@@ -1852,44 +2391,83 @@ static int audar_stream_flush_window(q4_tts_audar_ctx_t *ctx,
         const size_t trim_off = (size_t)left_ctx * (size_t)hop;
         const size_t new_samps = (win_n > trim_off) ? (win_n - trim_off) : 0u;
 
-        /* Phase-aligned 48-sample raised-cosine Hann crossfade across chunk seam (0 clicks/pops!) */
-        if (sk->has_prev_tail) {
-            float xfade[AUDAR_STREAM_XFADE_SAMPLES];
-            if (trim_off >= AUDAR_STREAM_XFADE_SAMPLES) {
-                const float *lead = win_pcm + (trim_off - AUDAR_STREAM_XFADE_SAMPLES);
-                for (uint32_t j = 0u; j < AUDAR_STREAM_XFADE_SAMPLES; j++) {
-                    const float w = 0.5f * (1.0f - cosf((float)M_PI * ((float)j + 0.5f) /
-                                                        (float)AUDAR_STREAM_XFADE_SAMPLES));
-                    xfade[j] = (1.0f - w) * sk->prev_tail[j] + w * lead[j];
-                }
-            } else {
-                memcpy(xfade, sk->prev_tail, sizeof(xfade));
-            }
-            sk->has_prev_tail = false;
-            rc = q4_aud_inc_streamer_push(sk->streamer, xfade, AUDAR_STREAM_XFADE_SAMPLES,
-                                          is_eof && new_samps == 0u);
-            if (rc != Q4_AUD_OK) { free(win_pcm); return rc; }
-        }
+        if (need_wsola) {
+            /* Assemble seamless 24 kHz window (applying NeuCodec seam xfade), then WSOLA-scale */
+            const size_t head_n = sk->has_prev_tail ? AUDAR_STREAM_XFADE_SAMPLES : 0u;
+            size_t body_n = new_samps;
+            bool stash_tail = (!is_eof && new_samps > AUDAR_STREAM_XFADE_SAMPLES);
+            if (stash_tail) body_n -= AUDAR_STREAM_XFADE_SAMPLES;
 
-        if (new_samps > 0u) {
-            if (!is_eof && new_samps > AUDAR_STREAM_XFADE_SAMPLES) {
-                const size_t send_n = new_samps - AUDAR_STREAM_XFADE_SAMPLES;
-                memcpy(sk->prev_tail, win_pcm + trim_off + send_n,
+            float *joined = (float *)malloc((head_n + body_n + 1u) * sizeof(float));
+            if (!joined) { free(win_pcm); return Q4_AUD_ERR_OOM; }
+            if (sk->has_prev_tail) {
+                if (trim_off >= AUDAR_STREAM_XFADE_SAMPLES) {
+                    const float *lead = win_pcm + (trim_off - AUDAR_STREAM_XFADE_SAMPLES);
+                    for (uint32_t j = 0u; j < AUDAR_STREAM_XFADE_SAMPLES; j++) {
+                        const float w = 0.5f * (1.0f - cosf((float)M_PI * ((float)j + 0.5f) /
+                                                            (float)AUDAR_STREAM_XFADE_SAMPLES));
+                        joined[j] = (1.0f - w) * sk->prev_tail[j] + w * lead[j];
+                    }
+                } else {
+                    memcpy(joined, sk->prev_tail, AUDAR_STREAM_XFADE_SAMPLES * sizeof(float));
+                }
+                sk->has_prev_tail = false;
+            }
+            if (body_n > 0u) memcpy(joined + head_n, win_pcm + trim_off, body_n * sizeof(float));
+            if (stash_tail) {
+                memcpy(sk->prev_tail, win_pcm + trim_off + body_n,
                        AUDAR_STREAM_XFADE_SAMPLES * sizeof(float));
                 sk->has_prev_tail = true;
-                rc = q4_aud_inc_streamer_push(sk->streamer, win_pcm + trim_off, send_n, false);
-            } else {
-                rc = q4_aud_inc_streamer_push(sk->streamer, win_pcm + trim_off, new_samps, is_eof);
             }
+            free(win_pcm);
+            rc = audar_stream_push_scaled(sk, ctx->cfg.sample_rate, joined, head_n + body_n, is_eof);
+            free(joined);
+            if (rc != Q4_AUD_OK) return rc;
+        } else {
+            /* Phase-aligned 48-sample raised-cosine Hann crossfade across chunk seam (0 clicks/pops!) */
+            if (sk->has_prev_tail) {
+                float xfade[AUDAR_STREAM_XFADE_SAMPLES];
+                if (trim_off >= AUDAR_STREAM_XFADE_SAMPLES) {
+                    const float *lead = win_pcm + (trim_off - AUDAR_STREAM_XFADE_SAMPLES);
+                    for (uint32_t j = 0u; j < AUDAR_STREAM_XFADE_SAMPLES; j++) {
+                        const float w = 0.5f * (1.0f - cosf((float)M_PI * ((float)j + 0.5f) /
+                                                            (float)AUDAR_STREAM_XFADE_SAMPLES));
+                        xfade[j] = (1.0f - w) * sk->prev_tail[j] + w * lead[j];
+                    }
+                } else {
+                    memcpy(xfade, sk->prev_tail, sizeof(xfade));
+                }
+                sk->has_prev_tail = false;
+                rc = q4_aud_inc_streamer_push(sk->streamer, xfade, AUDAR_STREAM_XFADE_SAMPLES,
+                                              is_eof && new_samps == 0u);
+                if (rc != Q4_AUD_OK) { free(win_pcm); return rc; }
+            }
+
+            if (new_samps > 0u) {
+                if (!is_eof && new_samps > AUDAR_STREAM_XFADE_SAMPLES) {
+                    const size_t send_n = new_samps - AUDAR_STREAM_XFADE_SAMPLES;
+                    memcpy(sk->prev_tail, win_pcm + trim_off + send_n,
+                           AUDAR_STREAM_XFADE_SAMPLES * sizeof(float));
+                    sk->has_prev_tail = true;
+                    rc = q4_aud_inc_streamer_push(sk->streamer, win_pcm + trim_off, send_n, false);
+                } else {
+                    rc = q4_aud_inc_streamer_push(sk->streamer, win_pcm + trim_off, new_samps, is_eof);
+                }
+            }
+            free(win_pcm);
+            if (rc != Q4_AUD_OK) return rc;
         }
-        free(win_pcm);
-        if (rc != Q4_AUD_OK) return rc;
 
         sk->emitted_codes = n_gen;
         sk->n_flushes++;
-    } else if (is_eof && sk->has_prev_tail) {
-        sk->has_prev_tail = false;
-        rc = q4_aud_inc_streamer_push(sk->streamer, sk->prev_tail, AUDAR_STREAM_XFADE_SAMPLES, true);
+    } else if (is_eof && (sk->has_prev_tail || sk->has_wsola_tail)) {
+        if (sk->has_prev_tail) {
+            sk->has_prev_tail = false;
+            rc = audar_stream_push_scaled(sk, ctx->cfg.sample_rate, sk->prev_tail,
+                                          AUDAR_STREAM_XFADE_SAMPLES, true);
+        } else {
+            rc = audar_stream_push_scaled(sk, ctx->cfg.sample_rate, NULL, 0u, true);
+        }
         if (rc != Q4_AUD_OK) return rc;
     }
 
@@ -1933,6 +2511,12 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
     bool has_expr_tag = false;
     char *clean_target = audar_sanitize_target_text(c, utf8_text, &has_expr_tag);
     if (!clean_target) return Q4_AUD_ERR_OOM;
+
+    const uint32_t speakable_cp = audar_count_speakable_cp(c, clean_target);
+    if (speakable_cp == 0u) {
+        free(clean_target);
+        return Q4_AUD_ERR_ARG;
+    }
 
     const audar_voice_preset_t *voice = audar_pick_voice(c, lang_hint_opt);
     const char *vname = voice ? voice->name : "__default__";
@@ -2002,23 +2586,28 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
     ok = ok && tok_vec_push(&suf, c->target_text_end_id);
     ok = ok && audar_tokenize_text(ctx, "\nassistant:", &suf);
     ok = ok && tok_vec_push(&suf, c->target_codes_start_id);
-    const size_t target_chars = strlen(clean_target);
     free(clean_target);
     if (!ok || suf.len == 0u) { free(suf.ids); return Q4_AUD_ERR_OOM; }
 
     /* Cap generated speech tokens: ignore SILMA ode_steps (0..64) so CLI/Android studio
      * mode (10/16 steps) never truncates speech at 0.32s! Always honor meta_json
-     * max_new_tokens (default 1500 = 30s @ 50Hz), or explicit cap >= 65..1500. */
+     * max_new_tokens (default 1500 = 30s @ 50Hz), or explicit cap >= 65..1500, and apply
+     * proportional duration cap <= max(150, speakable_cp * 12) so short inputs never drone. */
     uint32_t max_new = (c->max_new_tokens > 0u && c->max_new_tokens <= 1500u)
                      ? c->max_new_tokens
                      : 1500u;
     if (max_tokens_opt >= 65u && max_tokens_opt <= 1500u) {
         max_new = max_tokens_opt;
     }
+    {
+        uint32_t prop_cap = (speakable_cp <= 125u) ? (speakable_cp * 12u) : 1500u;
+        if (prop_cap < 150u) prop_cap = 150u;
+        if (max_new > prop_cap) max_new = prop_cap;
+    }
     uint32_t min_toks = c->min_new_tokens;
     {
-        uint32_t dyn_min = (uint32_t)(target_chars * 2u);
-        if (dyn_min < 12u) dyn_min = 12u;
+        uint32_t dyn_min = speakable_cp * 2u;
+        if (dyn_min < 4u) dyn_min = 4u;
         if (dyn_min < min_toks) min_toks = dyn_min;
         if (min_toks >= max_new) min_toks = (max_new > 1u) ? (max_new - 1u) : 0u;
     }
@@ -2035,7 +2624,7 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
     float *h_cur   = (float *)malloc((size_t)c->llm_hidden * sizeof(float));
     float *h_norm  = (float *)malloc((size_t)c->llm_hidden * sizeof(float));
     const uint32_t n_sph_rows = c->n_speech + 1u;
-    float *logits  = (float *)malloc((size_t)n_sph_rows * sizeof(float));
+    float *logits  = (float *)calloc((size_t)n_sph_rows, sizeof(float));
     uint32_t *gen  = (uint32_t *)malloc((size_t)max_new * sizeof(uint32_t));
     if (!kv.k || !kv.v || !H_suf || !h_cur || !h_norm || !logits || !gen) {
         free(kv.k); free(kv.v); free(H_suf); free(h_cur); free(h_norm);
@@ -2071,7 +2660,7 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
     /* Allocate ONE reusable M=1 decode scratch workspace for the entire autoregressive loop */
     audar_llm_ws_t dec_ws;
     memset(&dec_ws, 0, sizeof(dec_ws));
-    if (rc == Q4_AUD_OK && (te_sph->dims[0] > n_sph_rows || te_sph->dims[1] != c->llm_hidden)) {
+    if (rc == Q4_AUD_OK && (te_sph->dims[0] != n_sph_rows || te_sph->dims[1] != c->llm_hidden)) {
         rc = Q4_AUD_ERR_FORMAT;
     }
     if (rc == Q4_AUD_OK && !audar_llm_ws_alloc(&dec_ws, c, 1u, max_seq)) {
@@ -2105,6 +2694,9 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
         if (chosen == c->n_speech) break; /* <|TARGET_CODES_END|> */
         gen[n_gen++] = chosen;
 
+        const bool loop_stop = (!mask_eos) && audar_detect_code_loop(gen, n_gen);
+        const bool hit_cap   = (step + 1u >= max_new) || loop_stop;
+
         if (sink_opt) {
             if (ctx->step_hook && !ctx->step_hook(step, n_gen, ctx->step_hook_user)) {
                 atomic_store_explicit(&ctx->abort_requested, true, memory_order_release);
@@ -2113,13 +2705,12 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
                 sink_opt->cancelled = true;
                 break;
             }
-            const bool hit_cap = (step + 1u >= max_new);
             if (n_gen >= sink_opt->next_flush || hit_cap) {
                 rc = audar_stream_flush_window(ctx, sink_opt, gen, n_gen, hit_cap);
                 if (rc != Q4_AUD_OK || sink_opt->cancelled || hit_cap) break;
                 sink_opt->next_flush = n_gen + AUDAR_STREAM_STEADY_CHUNK_TOKS;
             }
-        } else if (step + 1u >= max_new) {
+        } else if (hit_cap) {
             break;
         }
 
@@ -2139,7 +2730,7 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
                 gen[0] = 0u;
                 n_gen  = 1u;
             }
-            if (n_gen > sink_opt->emitted_codes || sink_opt->has_prev_tail) {
+            if (n_gen > sink_opt->emitted_codes || sink_opt->has_prev_tail || sink_opt->has_wsola_tail) {
                 rc = audar_stream_flush_window(ctx, sink_opt, gen, n_gen, true);
             }
         }
@@ -2177,10 +2768,14 @@ int q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
                                 uint32_t *out_sr,
                                 uint32_t *out_frames,
                                 uint32_t *out_steps) {
-    (void)speed;
     if (!ctx || !utf8_text || !utf8_text[0] || !out_pcm_f32 || !out_n_pcm || !out_sr) {
         return Q4_AUD_ERR_ARG;
     }
+    if (!isfinite(speed) || speed <= 0.0f) return Q4_AUD_ERR_ARG;
+    if (speed < 0.5f) speed = 0.5f;
+    if (speed > 2.0f) speed = 2.0f;
+    atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
+
     *out_pcm_f32 = NULL;
     *out_n_pcm   = 0u;
     *out_sr      = 0u;
@@ -2202,6 +2797,18 @@ int q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
     rc = q4_tts_audar_decode_codes(ctx, gen, n_gen, &pcm, &n_pcm);
     free(gen);
     if (rc != Q4_AUD_OK) return rc;
+
+    /* Optional pitch-preserving WSOLA time-scale modification when speed != 1.0 */
+    if (fabsf(speed - 1.0f) > 1e-3f) {
+        float *scaled = NULL;
+        size_t n_scaled = 0u;
+        rc = audar_wsola_time_scale(pcm, n_pcm, ctx->cfg.sample_rate, speed, &scaled, &n_scaled);
+        free(pcm);
+        if (rc != Q4_AUD_OK) return rc;
+        pcm   = scaled;
+        n_pcm = n_scaled;
+    }
+
     const double codec_ms = (double)(q4_aud_now_ns() - t_cod0) * 1e-6;
     const double gen_hz   = (llm_ms > 1e-3) ? ((double)n_gen / (llm_ms * 1e-3)) : 0.0;
     fprintf(stderr,
@@ -2231,13 +2838,15 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
                                    uint32_t *out_frames,
                                    uint32_t *out_steps,
                                    bool *out_cancelled) {
-    (void)speed;
     if (out_emitted_samples) *out_emitted_samples = 0u;
     if (out_sr)              *out_sr              = 0u;
     if (out_frames)          *out_frames          = 0u;
     if (out_steps)           *out_steps           = 0u;
     if (out_cancelled)       *out_cancelled       = false;
     if (!ctx || !utf8_text || !utf8_text[0] || !cb) return Q4_AUD_ERR_ARG;
+    if (!isfinite(speed) || speed <= 0.0f) return Q4_AUD_ERR_ARG;
+    if (speed < 0.5f) speed = 0.5f;
+    if (speed > 2.0f) speed = 2.0f;
 
     atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
     ctx->last_stream_ttfa_codes  = 0u;
@@ -2252,6 +2861,7 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
     audar_stream_sink_t sink;
     memset(&sink, 0, sizeof(sink));
     sink.streamer   = streamer;
+    sink.speed      = speed;
     sink.next_flush = AUDAR_STREAM_FIRST_CHUNK_TOKS;
 
     uint32_t n_gen = 0u, P = 0u, n_suf_toks = 0u;
@@ -2290,3 +2900,7 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
     if (out_cancelled)       *out_cancelled       = cancelled;
     return Q4_AUD_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

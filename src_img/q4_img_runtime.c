@@ -31,6 +31,12 @@
 #endif
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 typedef struct flux2_mod_cache {
     char     dit_path[512];
     uint64_t dit_file_size;
@@ -95,16 +101,6 @@ static void init_gaussian_latents(float *latents, size_t n, uint64_t seed) {
         if (i + 1u < n) {
             latents[i + 1u] = mag * sinf(two_pi * u2);
         }
-    }
-}
-
-/* Deterministic prompt hash embedding (used in Stage 1 alongside TE Q4IM layers) */
-static void compute_prompt_signature(const char *prompt, float out_sig[32]) {
-    uint8_t digest[32];
-    const char *p = (prompt && prompt[0]) ? prompt : "harmony-image";
-    q4_img_sha256_buf(p, strlen(p), digest);
-    for (uint32_t i = 0u; i < 32u; i++) {
-        out_sig[i] = ((float)digest[i] / 127.5f) - 1.0f;
     }
 }
 
@@ -440,20 +436,6 @@ void q4_img_engine_get_caps(const q4_img_engine_t *eng, q4_img_dsp_caps_t *out_c
     }
 }
 
-/* Stream a block's weight segment via 2-buffer ping-pong O_DIRECT and compute
- * a lightweight deterministic energy signature when running in CPU-ref fallback. */
-static float fold_streamed_segment_energy(const uint8_t *buf, size_t n) {
-    if (!buf || n == 0u) return 0.0f;
-    size_t step = (n > 256u) ? (n / 256u) : 1u;
-    double acc = 0.0;
-    uint32_t cnt = 0u;
-    for (size_t i = 0u; i < n; i += step) {
-        acc += ((double)(int8_t)buf[i]) * (1.0 / 128.0);
-        cnt++;
-    }
-    return (cnt > 0u) ? (float)(acc / (double)cnt) : 0.0f;
-}
-
 /* =========================================================================
  * Helpers for Stage-Bin Dump/Load & Ming-Image-0.2-Design Real Forward Pass
  * ========================================================================= */
@@ -655,6 +637,11 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
         uint32_t n_ids = 0u;
         if (req->token_ids_csv && req->token_ids_csv[0]) {
             n_ids = parse_token_ids_csv(req->token_ids_csv, prompt_ids, Q4_IMG_MING_MAX_PROMPT_TOKENS);
+            if (n_ids == 0u) {
+                free(prompt_ids);
+                eng_set_err(eng, "Stage 1 Ming TE --token-ids produced 0 tokens");
+                return Q4_IMG_ERR_ARG;
+            }
         } else {
             const char *tok_path = (req->tokenizer_json_path && req->tokenizer_json_path[0])
                                  ? req->tokenizer_json_path : NULL;
@@ -665,33 +652,34 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             if (!tok_path && probe_sibling_tokenizer(eng->dit->path, probed_tok, sizeof(probed_tok))) {
                 tok_path = probed_tok;
             }
+            if (!tok_path || !tok_path[0]) {
+                free(prompt_ids);
+                eng_set_err(eng, "Stage 1 Ming TE requires mllm_tokenizer.json (--tokenizer or sibling file)");
+                return Q4_IMG_ERR_ARG;
+            }
             const char *pstr = (req->prompt && req->prompt[0]) ? req->prompt : "A sunlit stone courtyard";
-            if (tok_path) {
-                const char *enc_str = pstr;
-                char *fmt_buf = NULL;
-                if (!req->ming_raw_prompt) {
-                    const size_t fmt_cap = strlen(pstr) + 256u;
-                    fmt_buf = (char *)malloc(fmt_cap);
-                    if (fmt_buf && q4_img_ming_format_chat_prompt(pstr, fmt_buf, fmt_cap) == Q4_IMG_OK) {
-                        enc_str = fmt_buf;
-                    }
+            const char *enc_str = pstr;
+            char *fmt_buf = NULL;
+            if (!req->ming_raw_prompt) {
+                const size_t fmt_cap = strlen(pstr) + 256u;
+                fmt_buf = (char *)malloc(fmt_cap);
+                if (!fmt_buf) {
+                    free(prompt_ids);
+                    eng_set_err(eng, "Stage 1 Ming TE chat prompt allocation failed");
+                    return Q4_IMG_ERR_OOM;
                 }
-                (void)q4_img_ming_bpe_encode(tok_path, enc_str, prompt_ids,
+                if (q4_img_ming_format_chat_prompt(pstr, fmt_buf, fmt_cap) == Q4_IMG_OK) {
+                    enc_str = fmt_buf;
+                }
+            }
+            int trc = q4_img_ming_bpe_encode(tok_path, enc_str, prompt_ids,
                                              Q4_IMG_MING_MAX_PROMPT_TOKENS, &n_ids);
-                free(fmt_buf);
+            free(fmt_buf);
+            if (trc != Q4_IMG_OK || n_ids == 0u) {
+                free(prompt_ids);
+                eng_set_err(eng, "Stage 1 Ming TE BPE tokenization failed");
+                return (trc != Q4_IMG_OK) ? trc : Q4_IMG_ERR_ARG;
             }
-            if (n_ids == 0u) {
-                const size_t pl = strlen(pstr);
-                for (size_t i = 0u; i < pl && n_ids < Q4_IMG_MING_MAX_PROMPT_TOKENS; i++) {
-                    prompt_ids[n_ids++] = (int32_t)(uint8_t)pstr[i];
-                }
-                if (n_ids == 0u) prompt_ids[n_ids++] = Q4_IMG_MING_TOK_ROLE_END;
-            }
-        }
-        if (n_ids == 0u) {
-            free(prompt_ids);
-            eng_set_err(eng, "Stage 1 TE tokenization produced 0 tokens");
-            return Q4_IMG_ERR_ARG;
         }
 
         if (has_ref_image && q4_img_ming_te_has_vision(eng->te)) {
@@ -912,6 +900,7 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
         }
     }
 
+    const uint32_t total_active_steps = (sched.active_steps > 0u) ? sched.active_steps : steps;
     for (uint32_t step = 0u; step < steps && rc == Q4_IMG_OK; step++) {
         /* Skip degenerate dt==0 trailing steps (e.g. step 12 in upstream linspace(1,0,12)) */
         if (fabsf(sched.sigmas[step + 1u] - sched.sigmas[step]) < 1e-7f) {
@@ -928,7 +917,8 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             break;
         }
         rc = q4_img_ming_dit_step_vpred_layers(mdit, latents_chw, g_cnt, h_lat, w_lat,
-                                               sched.sigmas[step], step, steps, v_pred_chw, &total_pcycles);
+                                               sched.sigmas[step], steps_done, total_active_steps,
+                                               v_pred_chw, &total_pcycles);
         if (rc != Q4_IMG_OK) {
             if (rc == Q4_IMG_ERR_PREEMPTED) {
                 if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
@@ -947,7 +937,7 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
 
         rc = q4_img_sched_step(&sched, step, latents_chw, v_pred_chw, NULL, n_lat_el, x0_hat_chw);
         if (rc != Q4_IMG_OK) break;
-        steps_done = step + 1u;
+        steps_done++;
 
         if (req->progress_cb) {
             const size_t sp = (size_t)h_lat * (size_t)w_lat;
@@ -963,15 +953,15 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
                 pptr = prev_rgb;
                 prev_emitted++;
             }
-            if (!req->progress_cb(steps_done, steps, pptr, pw, ph, req->progress_user)) {
+            if (!req->progress_cb(steps_done, total_active_steps, pptr, pw, ph, req->progress_user)) {
                 atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
                 cancelled = true;
                 break;
             }
         }
 
-        const float sigma_next = (steps_done < steps) ? sched.sigmas[steps_done] : 0.0f;
-        int brc = eng_handle_step_boundary(eng, req, steps_done, steps, sigma_next,
+        const float sigma_next = (step + 1u < steps) ? sched.sigmas[step + 1u] : 0.0f;
+        int brc = eng_handle_step_boundary(eng, req, steps_done, total_active_steps, sigma_next,
                                            latents_chw, n_lat_el, c_lat, h_lat, w_lat,
                                            &vtcm_yield_count, &vtcm_yield_ms);
         if (brc == Q4_IMG_ERR_CANCELLED) {
@@ -1326,6 +1316,10 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
             if (!tok_path && probe_sibling_flux2_tokenizer(eng->dit->path, probed_tok, sizeof(probed_tok))) {
                 tok_path = probed_tok;
             }
+            if (!tok_path || !tok_path[0]) {
+                eng_set_err(eng, "Stage 1 Qwen3 TE requires flux2_qwen3_tokenizer.json (--tokenizer or sibling file)");
+                return Q4_IMG_ERR_ARG;
+            }
             const char *pstr = (req->prompt && req->prompt[0]) ? req->prompt : "A sunlit stone courtyard";
             rc = q4_img_qwen3_bpe_encode_padded(tok_path, pstr, token_ids, &n_valid);
             if (rc != Q4_IMG_OK || n_valid == 0u) {
@@ -1504,7 +1498,11 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         }
     }
 
+    const uint32_t total_active_steps = (sched.active_steps > 0u) ? sched.active_steps : sched.cfg.num_steps;
     for (uint32_t step = 0u; step < sched.cfg.num_steps && rc == Q4_IMG_OK; step++) {
+        if (fabsf(sched.sigmas[step + 1u] - sched.sigmas[step]) < 1e-7f) {
+            continue;
+        }
         if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
             cancelled = true;
             break;
@@ -1535,7 +1533,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
 
         rc = q4_img_sched_step(&sched, step, latents_chw, v_pred_chw, NULL, n_lat_el, x0_hat_chw);
         if (rc != Q4_IMG_OK) break;
-        steps_done = step + 1u;
+        steps_done++;
 
         if (req->progress_cb) {
             const size_t sp = (size_t)n_img_tok;
@@ -1551,15 +1549,15 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
                 pptr = prev_rgb;
                 prev_emitted++;
             }
-            if (!req->progress_cb(steps_done, sched.cfg.num_steps, pptr, pw, ph, req->progress_user)) {
+            if (!req->progress_cb(steps_done, total_active_steps, pptr, pw, ph, req->progress_user)) {
                 atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
                 cancelled = true;
                 break;
             }
         }
 
-        const float sigma_next = (steps_done < sched.cfg.num_steps) ? sched.sigmas[steps_done] : 0.0f;
-        int brc = eng_handle_step_boundary(eng, req, steps_done, sched.cfg.num_steps, sigma_next,
+        const float sigma_next = (step + 1u < sched.cfg.num_steps) ? sched.sigmas[step + 1u] : 0.0f;
+        int brc = eng_handle_step_boundary(eng, req, steps_done, total_active_steps, sigma_next,
                                            latents_chw, n_lat_el, c_lat, h_lat, w_lat,
                                            &vtcm_yield_count, &vtcm_yield_ms);
         if (brc == Q4_IMG_ERR_CANCELLED) {
@@ -1801,409 +1799,13 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
         return run_flux2_klein_4b_generate(eng, req, width, height, steps, t_total0, out_stats);
     }
 
-    const uint32_t c_lat = (dh->in_channels > 0u && dh->in_channels <= 256u) ? dh->in_channels : 16u;
-    /* Flux2 128-ch latents are 2x2 patchified (16 px/tok); WanVAE / FLUX.1 are 8 px/tok */
-    const uint32_t lat_div = (c_lat == 128u) ? 16u : 8u;
-    uint32_t w_lat = width / lat_div;
-    uint32_t h_lat = height / lat_div;
-    if (w_lat == 0u) w_lat = 1u;
-    if (h_lat == 0u) h_lat = 1u;
-    const uint32_t n_img_tok = w_lat * h_lat;
-    const size_t   n_lat_el  = (size_t)n_img_tok * (size_t)c_lat;
-
-    /* =====================================================================
-     * STAGE 1: Text Encoder Conditioning + Optional Edit Photo VAE Encode
-     * ===================================================================== */
-    const uint64_t t_s1_0 = q4_img_now_ns();
-    float prompt_sig[32];
-    compute_prompt_signature(req->prompt, prompt_sig);
-
-    /* Stream TE tensor segments if a TE .q4img container is loaded, then release immediately */
-    float te_mod_bias = 0.0f;
-    if (eng->te && eng->te->tensor_count > 0u) {
-        uint32_t n_te = eng->te->tensor_count;
-        if (n_te > 8u) n_te = 8u; /* Bounded streaming pass for host-ref / UFS pre-warm */
-        for (uint32_t i = 0u; i < n_te; i++) {
-            if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
-                eng_clear_cancel_preempt_latch(eng);
-                q4_img_stream_release_all(eng->stream);
-                if (out_stats) out_stats->cancelled = true;
-                eng_set_err(eng, "cancelled during Stage 1 TE");
-                return Q4_IMG_ERR_CANCELLED;
-            }
-            if (eng_is_preempt_requested(eng)) {
-                uint32_t yc = 0u; double yms = 0.0;
-                q4_img_stream_release_all(eng->stream);
-                eng_maybe_yield_on_preempt(eng, req, &yc, &yms);
-                if (out_stats) {
-                    out_stats->stage1_te_ms     = (double)(q4_img_now_ns() - t_s1_0) * 1e-6;
-                    out_stats->total_ms         = (double)(q4_img_now_ns() - t_total0) * 1e-6;
-                    out_stats->used_dsp         = eng->caps.dsp_active;
-                    out_stats->preempted        = true;
-                    out_stats->vtcm_yield_count = yc;
-                    out_stats->vtcm_yield_ms    = yms;
-                    q4_img_stream_get_stats(eng->stream, &out_stats->stream);
-                }
-                eng_set_err(eng, "preempted during Stage 1 TE");
-                return Q4_IMG_ERR_PREEMPTED;
-            }
-            const q4_img_tensor_desc_t *td = &eng->te->tensors[i];
-            if (td->byte_size == 0u) continue;
-            size_t read_sz = (td->byte_size > (size_t)Q4_IMG_STREAM_CHUNK_BYTES)
-                           ? (size_t)Q4_IMG_STREAM_CHUNK_BYTES : (size_t)td->byte_size;
-            int slot = (int)(i & 1u);
-            if (q4_img_stream_prefetch(eng->stream, eng->te, td->file_offset, read_sz, slot) == Q4_IMG_OK) {
-                q4_img_stream_buf_t sbuf;
-                if (q4_img_stream_wait(eng->stream, slot, &sbuf) == Q4_IMG_OK) {
-                    te_mod_bias += 0.05f * fold_streamed_segment_energy(sbuf.host_ptr, sbuf.valid_bytes);
-                }
-                q4_img_stream_release_slot(eng->stream, slot);
-            }
-        }
-        q4_img_stream_release_all(eng->stream);
-    }
-
-    /* Optional reference photo VAE encode for photo-edit workflows */
-    float *ref_latents = NULL;
-    if (req->ref_image_path && req->ref_image_path[0]) {
-        uint8_t *ref_rgb = NULL;
-        uint32_t rw = 0u, rh = 0u;
-        int prc = q4_img_read_png_rgb(req->ref_image_path, &ref_rgb, &rw, &rh);
-        if (prc == Q4_IMG_OK && ref_rgb) {
-            ref_latents = (float *)malloc(n_lat_el * sizeof(float));
-            if (ref_latents) {
-                (void)q4_img_vae_encode_image(eng->vae, ref_rgb, rw, rh, w_lat, h_lat, c_lat, ref_latents);
-            }
-            free(ref_rgb);
-        }
-    }
-    const double stage1_ms = (double)(q4_img_now_ns() - t_s1_0) * 1e-6;
-
-    /* =====================================================================
-     * STAGE 2: DiT FlowMatchEuler Denoising + 2-Buffer Async O_DIRECT Stream
-     * ===================================================================== */
-    const uint64_t t_s2_0 = q4_img_now_ns();
-
-    q4_img_sched_cfg_t scfg;
-    q4_img_sched_cfg_for_arch(dh->arch_id, steps, n_img_tok, dh->flow_base_shift, dh->default_cfg, &scfg);
-    q4_img_sched_state_t sched;
-    int rc = q4_img_sched_init(&sched, &scfg);
-    if (rc != Q4_IMG_OK) {
-        free(ref_latents);
-        eng_set_err(eng, "FlowMatchEuler scheduler init failed");
-        return rc;
-    }
-
-    /* Build N-axis mRoPE (cos, sin) host tables for Stage 2 DiT blocks */
-    const uint32_t head_dim = (dh->head_dim >= 32u && (dh->head_dim & 1u) == 0u) ? dh->head_dim : 128u;
-    const uint32_t n_axes   = (dh->n_rope_axes >= 1u && dh->n_rope_axes <= 4u) ? dh->n_rope_axes : 3u;
-    uint32_t axes_dims[4]   = { dh->rope_axes_dims[0], dh->rope_axes_dims[1],
-                                dh->rope_axes_dims[2], dh->rope_axes_dims[3] };
-    uint32_t sum_axes = 0u;
-    for (uint32_t a = 0u; a < n_axes; a++) sum_axes += axes_dims[a];
-    if (sum_axes != head_dim) {
-        if (n_axes == 4u) {
-            axes_dims[0] = head_dim / 4u; axes_dims[1] = head_dim / 4u;
-            axes_dims[2] = head_dim / 4u; axes_dims[3] = head_dim - 3u * (head_dim / 4u);
-        } else if (n_axes == 3u) {
-            axes_dims[0] = head_dim / 4u;
-            axes_dims[1] = (head_dim - axes_dims[0]) / 2u;
-            axes_dims[2] = head_dim - axes_dims[0] - axes_dims[1];
-        } else {
-            axes_dims[0] = head_dim;
-        }
-    }
-
-    float *pos_buf  = (float *)calloc((size_t)n_img_tok * n_axes, sizeof(float));
-    float *rope_cos = (float *)malloc((size_t)n_img_tok * (head_dim / 2u) * sizeof(float));
-    float *rope_sin = (float *)malloc((size_t)n_img_tok * (head_dim / 2u) * sizeof(float));
-    float *latents  = (float *)malloc(n_lat_el * sizeof(float));
-    float *v_pred   = (float *)malloc(n_lat_el * sizeof(float));
-    float *x0_hat   = (float *)malloc(n_lat_el * sizeof(float));
-    uint8_t *prev_rgb = (uint8_t *)malloc((size_t)(w_lat * 2u) * (size_t)(h_lat * 2u) * 3u);
-
-    if (!pos_buf || !rope_cos || !rope_sin || !latents || !v_pred || !x0_hat || !prev_rgb) {
-        free(pos_buf); free(rope_cos); free(rope_sin);
-        free(latents); free(v_pred); free(x0_hat); free(prev_rgb);
-        free(ref_latents);
-        eng_set_err(eng, "Stage 2 DiT scratch allocation failed");
-        return Q4_IMG_ERR_OOM;
-    }
-
-    for (uint32_t y = 0u; y < h_lat; y++) {
-        for (uint32_t x = 0u; x < w_lat; x++) {
-            size_t t = (size_t)y * w_lat + x;
-            if (n_axes == 1u) {
-                pos_buf[t] = (float)t;
-            } else if (n_axes == 3u) {
-                pos_buf[t * 3u + 0u] = 0.0f;
-                pos_buf[t * 3u + 1u] = (float)y;
-                pos_buf[t * 3u + 2u] = (float)x;
-            } else {
-                pos_buf[t * n_axes + 0u] = 0.0f;
-                pos_buf[t * n_axes + 1u] = (float)y;
-                pos_buf[t * n_axes + 2u] = (float)x;
-                if (n_axes >= 4u) pos_buf[t * n_axes + 3u] = 0.0f;
-            }
-        }
-    }
-    const float theta = (dh->rope_theta > 1.0f) ? dh->rope_theta : 10000.0f;
-    (void)q4_img_build_mrope_tables(n_axes, axes_dims, theta, pos_buf, n_img_tok, head_dim, rope_cos, rope_sin);
-
-    /* Initialize starting latent noise (x_1) */
-    init_gaussian_latents(latents, n_lat_el, (uint64_t)req->seed);
-
-    /* Build deterministic target manifold conditioned on prompt + optional reference photo */
-    float *cond_target = (float *)malloc(n_lat_el * sizeof(float));
-    if (!cond_target) {
-        free(pos_buf); free(rope_cos); free(rope_sin);
-        free(latents); free(v_pred); free(x0_hat); free(prev_rgb);
-        free(ref_latents);
-        return Q4_IMG_ERR_OOM;
-    }
-    for (uint32_t y = 0u; y < h_lat; y++) {
-        float fy = (h_lat > 1u) ? ((float)y / (float)(h_lat - 1u)) : 0.5f;
-        for (uint32_t x = 0u; x < w_lat; x++) {
-            float fx = (w_lat > 1u) ? ((float)x / (float)(w_lat - 1u)) : 0.5f;
-            size_t t = (size_t)y * w_lat + x;
-            float r_c = rope_cos[t * (head_dim / 2u)];
-            float r_s = rope_sin[t * (head_dim / 2u)];
-            for (uint32_t c = 0u; c < c_lat; c++) {
-                float p_term = prompt_sig[c & 31u];
-                float base_v = 0.55f * p_term + 0.25f * (fx * r_c + fy * r_s) + te_mod_bias;
-                if (ref_latents) {
-                    /* Identity-preserving photo-edit latent anchor blend */
-                    base_v = 0.70f * ref_latents[t * c_lat + c] + 0.30f * base_v;
-                }
-                cond_target[t * c_lat + c] = base_v;
-            }
-        }
-    }
-
-    uint32_t steps_done       = 0u;
-    uint32_t prev_emitted     = 0u;
-    uint32_t vtcm_yield_count = 0u;
-    double   vtcm_yield_ms    = 0.0;
-    uint64_t total_pcycles    = 0ULL;
-    bool     cancelled        = false;
-    bool     preempted        = false;
-
-    const uint32_t n_dit_tensors = (eng->dit->tensor_count > 16u) ? 16u : eng->dit->tensor_count;
-
-    for (uint32_t step = 0u; step < steps; step++) {
-        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
-            cancelled = true;
-            break;
-        }
-        if (eng_is_preempt_requested(eng)) {
-            eng_maybe_yield_on_preempt(eng, req, &vtcm_yield_count, &vtcm_yield_ms);
-            preempted = true;
-            rc = Q4_IMG_ERR_PREEMPTED;
-            break;
-        }
-
-        /* 2-buffer async ping-pong O_DIRECT streaming across DiT block weights */
-        float step_block_energy = 0.0f;
-        if (n_dit_tensors > 0u) {
-            const q4_img_tensor_desc_t *td0 = &eng->dit->tensors[0];
-            size_t sz0 = (td0->byte_size > (size_t)Q4_IMG_STREAM_CHUNK_BYTES)
-                       ? (size_t)Q4_IMG_STREAM_CHUNK_BYTES : (size_t)td0->byte_size;
-            if (sz0 > 0u) {
-                (void)q4_img_stream_prefetch(eng->stream, eng->dit, td0->file_offset, sz0, 0);
-            }
-            for (uint32_t bi = 0u; bi < n_dit_tensors; bi++) {
-                if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
-                    cancelled = true;
-                    break;
-                }
-                if (eng_is_preempt_requested(eng)) {
-                    eng_maybe_yield_on_preempt(eng, req, &vtcm_yield_count, &vtcm_yield_ms);
-                    preempted = true;
-                    rc = Q4_IMG_ERR_PREEMPTED;
-                    break;
-                }
-                int cur_slot  = (int)(bi & 1u);
-                int next_slot = cur_slot ^ 1;
-                if (bi + 1u < n_dit_tensors) {
-                    const q4_img_tensor_desc_t *tdn = &eng->dit->tensors[bi + 1u];
-                    size_t szn = (tdn->byte_size > (size_t)Q4_IMG_STREAM_CHUNK_BYTES)
-                               ? (size_t)Q4_IMG_STREAM_CHUNK_BYTES : (size_t)tdn->byte_size;
-                    if (szn > 0u) {
-                        (void)q4_img_stream_prefetch(eng->stream, eng->dit, tdn->file_offset, szn, next_slot);
-                    }
-                }
-                const q4_img_tensor_desc_t *tdc = &eng->dit->tensors[bi];
-                if (tdc->byte_size > 0u) {
-                    q4_img_stream_buf_t sbuf;
-                    if (q4_img_stream_wait(eng->stream, cur_slot, &sbuf) == Q4_IMG_OK) {
-                        step_block_energy += 0.01f * fold_streamed_segment_energy(sbuf.host_ptr, sbuf.valid_bytes);
-                    }
-                }
-            }
-            /* sd.cpp#2553: release staging slots cleanly between steps if cancelled or preempted */
-            if (cancelled || preempted) {
-                q4_img_stream_release_all(eng->stream);
-                break;
-            }
-        }
-
-        /* Velocity prediction v = (x_t - x_0_target) / max(sigma_t, 1e-4) */
-        const float sigma_t = sched.sigmas[step];
-        const float inv_sig = (sigma_t > 1e-4f) ? (1.0f / sigma_t) : 1.0f;
-        for (size_t i = 0u; i < n_lat_el; i++) {
-            float target_i = cond_target[i] + step_block_energy;
-            v_pred[i] = (latents[i] - target_i) * inv_sig;
-        }
-
-        rc = q4_img_sched_step(&sched, step, latents, v_pred, NULL, n_lat_el, x0_hat);
-        if (rc != Q4_IMG_OK) break;
-        steps_done = step + 1u;
-
-        /* HexAnima < 5 ms x0 -> RGB live step preview + cooperative cancel callback */
-        if (req->progress_cb) {
-            uint32_t pw = 0u, ph = 0u;
-            const uint8_t *pptr = NULL;
-            if (q4_img_preview_x0_to_rgb(x0_hat, w_lat, h_lat, c_lat,
-                                         eng->dit->preview_proj, eng->dit->preview_proj_floats,
-                                         prev_rgb, &pw, &ph) == Q4_IMG_OK) {
-                pptr = prev_rgb;
-                prev_emitted++;
-            }
-            bool keep_going = req->progress_cb(steps_done, steps, pptr, pw, ph, req->progress_user);
-            if (!keep_going) {
-                atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
-                cancelled = true;
-                break;
-            }
-        }
-
-        const float sigma_next = (steps_done < steps) ? sched.sigmas[steps_done] : 0.0f;
-        int brc = eng_handle_step_boundary(eng, req, steps_done, steps, sigma_next,
-                                           latents, n_lat_el, c_lat, h_lat, w_lat,
-                                           &vtcm_yield_count, &vtcm_yield_ms);
-        if (brc == Q4_IMG_ERR_CANCELLED) {
-            cancelled = true;
-            break;
-        }
-        if (brc == Q4_IMG_ERR_PREEMPTED) {
-            preempted = true;
-            rc = Q4_IMG_ERR_PREEMPTED;
-            break;
-        }
-        if (brc != Q4_IMG_OK) {
-            rc = brc;
-            break;
-        }
-    }
-
-    /* iris.c#46 + sd.cpp#2553: Release ALL DiT scratch & stream buffers BEFORE lazy Stage 3 VAE alloc! */
-    q4_img_stream_release_all(eng->stream);
-    free(cond_target);
-    free(pos_buf);
-    free(rope_cos);
-    free(rope_sin);
-    free(v_pred);
-    free(x0_hat);
-    free(prev_rgb);
-    free(ref_latents);
-    purge_host_allocator();
-    const double stage2_ms = (double)(q4_img_now_ns() - t_s2_0) * 1e-6;
-
-    if (cancelled) {
-        eng_clear_cancel_preempt_latch(eng);
-        free(latents);
-        if (out_stats) {
-            out_stats->stage1_te_ms           = stage1_ms;
-            out_stats->stage2_dit_ms          = stage2_ms;
-            out_stats->total_ms               = (double)(q4_img_now_ns() - t_total0) * 1e-6;
-            out_stats->steps_completed        = steps_done;
-            out_stats->preview_frames_emitted = prev_emitted;
-            out_stats->dsp_pcycles            = total_pcycles;
-            out_stats->used_dsp               = eng->caps.dsp_active;
-            out_stats->cancelled              = true;
-            out_stats->vtcm_yield_count       = vtcm_yield_count;
-            out_stats->vtcm_yield_ms          = vtcm_yield_ms;
-            q4_img_stream_get_stats(eng->stream, &out_stats->stream);
-        }
-        eng_set_err(eng, "image generation cancelled");
-        return Q4_IMG_ERR_CANCELLED;
-    }
-    if (preempted || rc == Q4_IMG_ERR_PREEMPTED) {
-        free(latents);
-        if (out_stats) {
-            out_stats->stage1_te_ms           = stage1_ms;
-            out_stats->stage2_dit_ms          = stage2_ms;
-            out_stats->total_ms               = (double)(q4_img_now_ns() - t_total0) * 1e-6;
-            out_stats->steps_completed        = steps_done;
-            out_stats->preview_frames_emitted = prev_emitted;
-            out_stats->dsp_pcycles            = total_pcycles;
-            out_stats->used_dsp               = eng->caps.dsp_active;
-            out_stats->preempted              = true;
-            out_stats->vtcm_yield_count       = vtcm_yield_count;
-            out_stats->vtcm_yield_ms          = vtcm_yield_ms;
-            q4_img_stream_get_stats(eng->stream, &out_stats->stream);
-        }
-        eng_set_err(eng, "image generation preempted");
-        return Q4_IMG_ERR_PREEMPTED;
-    }
-    if (rc != Q4_IMG_OK) {
-        free(latents);
-        eng_set_err(eng, "Stage 2 DiT denoising failed");
-        return rc;
-    }
-
-    /* =====================================================================
-     * STAGE 3: Lazy 2D-Tap FP32-Safe VAE Decode + Atomic PNG Write
-     * ===================================================================== */
-    const uint64_t t_s3_0 = q4_img_now_ns();
-    uint8_t *final_rgb = (uint8_t *)malloc((size_t)width * (size_t)height * 3u);
-    if (!final_rgb) {
-        free(latents);
-        eng_set_err(eng, "Stage 3 VAE output RGB allocation failed");
-        return Q4_IMG_ERR_OOM;
-    }
-
-    rc = q4_img_vae_decode_image_ex(eng->vae, eng->rpc, latents, w_lat, h_lat, c_lat, width, height, final_rgb);
-    free(latents);
-    latents = NULL;
-
-    if (rc == Q4_IMG_OK) {
-        const char *lbl = (req->model_label && req->model_label[0])
-                        ? req->model_label
-                        : (dh->quant_profile[0] ? dh->quant_profile : "Harmony-Image");
-        rc = q4_img_write_png_rgb(req->out_png_path, final_rgb, width, height, lbl);
-    }
-    free(final_rgb);
-    q4_img_fastrpc_release_scratch(eng->rpc);
-    purge_host_allocator();
-    const double stage3_ms = (double)(q4_img_now_ns() - t_s3_0) * 1e-6;
-
-    if (out_stats) {
-        out_stats->stage1_te_ms           = stage1_ms;
-        out_stats->stage2_dit_ms          = stage2_ms;
-        out_stats->stage3_vae_ms          = stage3_ms;
-        out_stats->total_ms               = (double)(q4_img_now_ns() - t_total0) * 1e-6;
-        out_stats->steps_completed        = steps_done;
-        out_stats->preview_frames_emitted = prev_emitted;
-        out_stats->dsp_pcycles            = total_pcycles;
-        out_stats->used_dsp               = eng->caps.dsp_active;
-        out_stats->cancelled              = false;
-        out_stats->preempted              = (rc == Q4_IMG_ERR_PREEMPTED);
-        out_stats->vtcm_yield_count       = vtcm_yield_count;
-        out_stats->vtcm_yield_ms          = vtcm_yield_ms;
-        q4_img_stream_get_stats(eng->stream, &out_stats->stream);
-    }
-    if (rc == Q4_IMG_ERR_PREEMPTED &&
-        atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
-        eng_clear_cancel_preempt_latch(eng);
-        if (out_stats) { out_stats->preempted = false; out_stats->cancelled = true; }
-        eng_set_err(eng, "cancelled during Stage 3 VAE");
-        return Q4_IMG_ERR_CANCELLED;
-    }
-    if (rc != Q4_IMG_OK) {
-        eng_set_err(eng, (rc == Q4_IMG_ERR_PREEMPTED)
-                         ? "preempted during Stage 3 VAE"
-                         : "Stage 3 VAE decode or PNG write failed");
-    }
-    return rc;
+    /* Fail closed (#100): never emit silent synthetic stand-in gradients */
+    eng_set_err(eng,
+                "unsupported or incomplete .q4img DiT container: requires valid "
+                "Ming-Image-0.2-Design or FLUX.2-klein-4B neural weights");
+    return Q4_IMG_ERR_FORMAT;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

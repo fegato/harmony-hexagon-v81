@@ -1160,8 +1160,16 @@ def pack_q4ocr(
             )
         )
 
-    # Serialize Header
-    ver_b = model_version.encode("utf-8")[:31].ljust(32, b"\x00")
+    # Serialize Header (truncate UTF-8 cleanly at codepoint boundaries, never mid-codepoint)
+    ver_parts: list[bytes] = []
+    ver_len = 0
+    for ch in model_version:
+        cb = ch.encode("utf-8")
+        if ver_len + len(cb) > 31:
+            break
+        ver_parts.append(cb)
+        ver_len += len(cb)
+    ver_b = b"".join(ver_parts).ljust(32, b"\x00")
     flags = Q4OCR_FLAG_HAS_READER | Q4OCR_FLAG_HAS_DBNET | Q4OCR_FLAG_HAS_SHA256
     header_bytes = struct.pack(
         HEADER_FMT,
@@ -1275,11 +1283,14 @@ def read_q4ocr(path: Path, verify_sha256: bool = True) -> dict[str, Any]:
     if total_bytes != len(raw):
         raise ValueError(f"Header total_file_bytes={total_bytes} != actual {len(raw)}")
 
-    if verify_sha256 and (flags & Q4OCR_FLAG_HAS_SHA256):
+    if verify_sha256:
+        if (flags & Q4OCR_FLAG_HAS_SHA256) == 0:
+            raise ValueError("Q4OCR001 missing mandatory Q4OCR_FLAG_HAS_SHA256 flag")
         expected = raw[-Q4OCR_SHA256_SIZE:]
         actual = hashlib.sha256(raw[:-Q4OCR_SHA256_SIZE]).digest()
         if actual != expected:
             raise ValueError("Q4OCR001 SHA-256 trailer verification FAILED")
+    body_end = len(raw) - (Q4OCR_SHA256_SIZE if (flags & Q4OCR_FLAG_HAS_SHA256) else 0)
 
     reader_cfg = {
         "line_height": hdr[4],
@@ -1311,13 +1322,40 @@ def read_q4ocr(path: Path, verify_sha256: bool = True) -> dict[str, Any]:
     payload_off, payload_bytes = hdr[37], hdr[38]
     model_version = hdr[39].split(b"\x00", 1)[0].decode("utf-8")
 
-    # Parse alphabet
+    # Parse alphabet (strict section & offset table bounds)
+    alpha_tbl_bytes = (alpha_count + 1) * 4
+    if (
+        alpha_off < Q4OCR_HEADER_SIZE
+        or alpha_bytes < alpha_tbl_bytes
+        or alpha_off + alpha_bytes > body_end
+    ):
+        raise ValueError(f"Q4OCR001 alphabet section out of bounds: off={alpha_off} bytes={alpha_bytes}")
     alpha_offsets = struct.unpack_from(f"<{alpha_count + 1}I", raw, alpha_off)
-    pool_base = alpha_off + (alpha_count + 1) * 4
+    pool_base = alpha_off + alpha_tbl_bytes
+    pool_bytes = alpha_bytes - alpha_tbl_bytes
+    if alpha_offsets[0] != 0 or alpha_offsets[-1] > pool_bytes:
+        raise ValueError("Q4OCR001 alphabet offset endpoints out of bounds")
+    for i in range(alpha_count):
+        if alpha_offsets[i + 1] < alpha_offsets[i] or alpha_offsets[i + 1] > pool_bytes:
+            raise ValueError(f"Q4OCR001 alphabet offset {i} non-monotonic or out of bounds")
     alphabet = [
         raw[pool_base + alpha_offsets[i] : pool_base + alpha_offsets[i + 1]].decode("utf-8")
         for i in range(alpha_count)
     ]
+
+    # Validate tensor table, db_ops table, and payload section bounds
+    if (
+        tensors_off < Q4OCR_HEADER_SIZE
+        or tensors_off + tensor_count * Q4OCR_TENSOR_DESC_SIZE > body_end
+    ):
+        raise ValueError(f"Q4OCR001 tensor table out of bounds: off={tensors_off} count={tensor_count}")
+    if (
+        db_ops_off < Q4OCR_HEADER_SIZE
+        or db_ops_off + db_op_count * Q4OCR_DB_OP_SIZE > body_end
+    ):
+        raise ValueError(f"Q4OCR001 db_ops table out of bounds: off={db_ops_off} count={db_op_count}")
+    if payload_off < Q4OCR_HEADER_SIZE or payload_off + payload_bytes > body_end:
+        raise ValueError(f"Q4OCR001 payload out of bounds: off={payload_off} bytes={payload_bytes}")
 
     # Parse tensor descriptors + slice views
     tensors: list[dict[str, Any]] = []
@@ -1327,18 +1365,34 @@ def read_q4ocr(path: Path, verify_sha256: bool = True) -> dict[str, Any]:
         td = struct.unpack_from(TENSOR_DESC_FMT, raw, off)
         tname = td[0].split(b"\x00", 1)[0].decode("utf-8")
         dtype, ndim = td[1], td[2]
+        if not (1 <= ndim <= 4):
+            raise ValueError(f"Invalid ndim={ndim} for tensor {tname!r} (must be 1..4)")
         shape = tuple(td[3 : 3 + ndim])
+        if any(d <= 0 for d in shape):
+            raise ValueError(f"Invalid non-positive shape {shape} for tensor {tname!r}")
+        numel = 1
+        for d in shape:
+            numel *= int(d)
         data_off, data_bytes, scale_off, scale_bytes = td[7], td[8], td[9], td[10]
-        if data_off % Q4OCR_ALIGN != 0:
-            raise ValueError(f"Unaligned data_offset for {tname}: {data_off}")
+        if data_off < Q4OCR_HEADER_SIZE or data_off % Q4OCR_ALIGN != 0 or data_off + data_bytes > body_end:
+            raise ValueError(f"Invalid/out-of-bounds data_offset for {tname}: off={data_off} bytes={data_bytes}")
         if dtype == Q4OCR_DTYPE_FP32:
-            data = np.frombuffer(raw, dtype=np.float32, count=data_bytes // 4, offset=data_off).reshape(shape).copy()
+            if data_bytes != numel * 4:
+                raise ValueError(f"FP32 byte size mismatch for {tname}: {data_bytes} != {numel * 4}")
+            data = np.frombuffer(raw, dtype=np.float32, count=numel, offset=data_off).reshape(shape).copy()
             scales = None
         elif dtype == Q4OCR_DTYPE_Q8_ROW:
-            if scale_off % Q4OCR_ALIGN != 0:
-                raise ValueError(f"Unaligned scale_offset for {tname}: {scale_off}")
-            data = np.frombuffer(raw, dtype=np.int8, count=data_bytes, offset=data_off).reshape(shape).copy()
-            scales = np.frombuffer(raw, dtype=np.float32, count=scale_bytes // 4, offset=scale_off).copy()
+            if data_bytes != numel:
+                raise ValueError(f"Q8_ROW byte size mismatch for {tname}: {data_bytes} != {numel}")
+            if (
+                scale_off < Q4OCR_HEADER_SIZE
+                or scale_off % Q4OCR_ALIGN != 0
+                or scale_off + scale_bytes > body_end
+                or scale_bytes != shape[0] * 4
+            ):
+                raise ValueError(f"Invalid/out-of-bounds scale_offset for {tname}: off={scale_off} bytes={scale_bytes}")
+            data = np.frombuffer(raw, dtype=np.int8, count=numel, offset=data_off).reshape(shape).copy()
+            scales = np.frombuffer(raw, dtype=np.float32, count=shape[0], offset=scale_off).copy()
         else:
             raise ValueError(f"Unknown tensor dtype {dtype} for {tname}")
         entry = {
@@ -1362,6 +1416,8 @@ def read_q4ocr(path: Path, verify_sha256: bool = True) -> dict[str, Any]:
         off = db_ops_off + i * Q4OCR_DB_OP_SIZE
         op = struct.unpack_from(DB_OP_FMT, raw, off)
         num_in = op[2]
+        if num_in > 4:
+            raise ValueError(f"DBNet op {i} has invalid num_inputs={num_in} (> 4)")
         db_ops.append(
             {
                 "index": i,
@@ -1410,7 +1466,7 @@ def read_q4ocr(path: Path, verify_sha256: bool = True) -> dict[str, Any]:
 
 
 def discover_ref_dir(explicit: Path | None = None) -> Path:
-    """Locate waraqa_ref directory via CLI flag, WARAQA_REF_DIR env, or local scratch search."""
+    """Locate waraqa_ref directory via CLI flag, WARAQA_REF_DIR env, or adjacent local ref directory."""
     if explicit is not None:
         return explicit
     env_dir = os.environ.get("WARAQA_REF_DIR")
@@ -1421,12 +1477,6 @@ def discover_ref_dir(explicit: Path | None = None) -> Path:
     for c in candidates:
         if (c / "v1.onnx").is_file() and (c / "lines.onnx").is_file():
             return c
-    # Search user's Antigravity scratch directories cleanly without hardcoding any username/UUID
-    brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
-    if brain_root.is_dir():
-        for match in sorted(brain_root.glob("*/scratch/waraqa_ref")):
-            if (match / "v1.onnx").is_file() and (match / "lines.onnx").is_file():
-                return match
     raise FileNotFoundError(
         "Could not locate waraqa_ref (v1.onnx + lines.onnx). Pass --ref-dir or set WARAQA_REF_DIR."
     )

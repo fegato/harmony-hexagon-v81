@@ -21,6 +21,32 @@
 extern "C" {
 #endif
 
+/* Overflow-safe size_t arithmetic helpers (ILP32 Hexagon cDSP & LP64 host-ref). */
+static inline int q4_img_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > (SIZE_MAX / a)) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static inline int q4_img_add_size(size_t a, size_t b, size_t *out) {
+    if (b > (SIZE_MAX - a)) return 0;
+    *out = a + b;
+    return 1;
+}
+
+static inline int q4_img_align_size(size_t v, size_t align, size_t *out) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return 0;
+    if (v > SIZE_MAX - (align - 1u)) return 0;
+    *out = (v + (align - 1u)) & ~(align - 1u);
+    return 1;
+}
+
+static inline int q4_img_f32_bytes(size_t n_a, size_t n_b, size_t *out_bytes) {
+    size_t ne = 0u;
+    if (!q4_img_mul_size(n_a, n_b, &ne)) return 0;
+    return q4_img_mul_size(ne, sizeof(float), out_bytes);
+}
+
 #define Q4_IMG_MAX_WORKERS          8u
 #define Q4_IMG_WORKER_SCR_BYTES     (64u * 1024u) /* 64 KiB 128B-aligned L1D/L2 DDR scratch/worker */
 #define Q4_IMG_MAX_EXT_MAPS         32u

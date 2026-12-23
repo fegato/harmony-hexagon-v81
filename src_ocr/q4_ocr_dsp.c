@@ -40,6 +40,12 @@
 #include "q4_img_dsp.h"
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 /* Compile-time ABI lock against dsp_img/q4_img_ocr.h */
 _Static_assert(sizeof(q4_img_ocr_enc_layer_t) == 256, "256B q4_img_ocr_enc_layer_t");
 _Static_assert(sizeof(q4_img_ocr_reader_params_t) == 456, "456B q4_img_ocr_reader_params_t");
@@ -192,17 +198,22 @@ uint32_t q4_ocr_plan_width_buckets(const uint32_t *widths, uint32_t n_lines,
         uint32_t end = pos + 1u;
         uint32_t cur_w = min_w;
         size_t   cur_scr = q4_ocr_dsp_scratch_bytes(1u, line_height, cur_w, d_model, ffn_dim, stem_c_opt);
+        if (cur_scr == 0u || cur_scr > max_scratch_bytes) {
+            free(pw);
+            return 0u;
+        }
 
-        /* Last available bucket slot absorbs remaining lines if caller passed tiny max_buckets */
+        /* Never bypass hard caps (k_max_batch and max_scratch_bytes) even on is_last_slot (#128).
+         * On is_last_slot, only the soft padding-overhead heuristic is relaxed. */
         const bool is_last_slot = (nb + 1u == max_buckets);
         while (end < n_lines) {
             const uint32_t cand_cnt = end - pos + 1u;
+            if (cand_cnt > k_max_batch) break;
             const uint32_t cand_w   = pw[out_order[end]];
             const size_t   cand_scr = q4_ocr_dsp_scratch_bytes(cand_cnt, line_height, cand_w,
                                                                d_model, ffn_dim, stem_c_opt);
+            if (cand_scr == 0u || cand_scr > max_scratch_bytes) break;
             if (!is_last_slot) {
-                if (cand_cnt > k_max_batch) break;
-                if (cand_scr > max_scratch_bytes) break;
                 /* Avoid padding short captions (>65% overhead and >=128 px gap) to full lines */
                 if ((cand_w - min_w) >= 128u && (uint64_t)cand_w * 100u > (uint64_t)min_w * 165u) {
                     break;
@@ -222,6 +233,10 @@ uint32_t q4_ocr_plan_width_buckets(const uint32_t *widths, uint32_t n_lines,
     }
 
     free(pw);
+    if (pos < n_lines) {
+        /* Remaining lines cannot fit within max_buckets without violating k_max_batch/max_scratch_bytes */
+        return 0u;
+    }
     return nb;
 }
 
@@ -461,32 +476,49 @@ static void ocr_dmabuf_sync(int32_t fd, uint64_t flags) {
 #endif
 }
 
-static void configure_ocr_dsp_paths(const char *dsp_lib_dir) {
-    const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
-    const char *cur_cdsp  = getenv("CDSP_LIBRARY_PATH");
-    const char *cur_adsp  = getenv("ADSP_LIBRARY_PATH");
+static pthread_mutex_t g_ocr_dsp_env_mu   = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t  g_ocr_dsp_env_once = PTHREAD_ONCE_INIT;
+static char            g_ocr_dsp_env_dir[512];
+
+static void ocr_prepend_dsp_env_var(const char *var, const char *dir, const char *fallback) {
+    const char *cur = getenv(var);
     char buf[1024];
-    if (dsp_lib_dir && dsp_lib_dir[0]) {
-        const char *existing = (cur_cdsp && cur_cdsp[0]) ? cur_cdsp
-                             : ((cur_adsp && cur_adsp[0]) ? cur_adsp : NULL);
-        if (existing && strstr(existing, dsp_lib_dir) != NULL) {
-            snprintf(buf, sizeof(buf), "%s", existing);
-        } else if (existing) {
-            snprintf(buf, sizeof(buf), "%s;%s", dsp_lib_dir, existing);
+    if (dir && dir[0]) {
+        if (cur && cur[0]) {
+            if (strstr(cur, dir) != NULL) return; /* already present; avoid mutating environ */
+            snprintf(buf, sizeof(buf), "%s;%s", dir, cur);
         } else {
-            snprintf(buf, sizeof(buf), "%s;%s", dsp_lib_dir, sys_paths);
+            snprintf(buf, sizeof(buf), "%s;%s", dir, fallback);
         }
-    } else if (cur_cdsp && cur_cdsp[0]) {
-        if (!cur_adsp || !cur_adsp[0]) (void)setenv("ADSP_LIBRARY_PATH", cur_cdsp, 1);
-        return; /* honor caller-configured CDSP library path */
-    } else if (cur_adsp && cur_adsp[0]) {
-        (void)setenv("CDSP_LIBRARY_PATH", cur_adsp, 1);
-        return; /* honor caller-configured ADSP library path */
-    } else {
-        snprintf(buf, sizeof(buf), "%s", sys_paths);
+        (void)setenv(var, buf, 1);
+    } else if (!cur || !cur[0]) {
+        (void)setenv(var, fallback, 0);
     }
-    (void)setenv("ADSP_LIBRARY_PATH", buf, 1);
-    (void)setenv("CDSP_LIBRARY_PATH", buf, 1);
+}
+
+static void configure_ocr_dsp_paths_once(void) {
+    const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
+    char saved_cdsp[1024];
+    char saved_adsp[1024];
+    saved_cdsp[0] = '\0';
+    saved_adsp[0] = '\0';
+    const char *cur_cdsp = getenv("CDSP_LIBRARY_PATH");
+    if (cur_cdsp && cur_cdsp[0]) snprintf(saved_cdsp, sizeof(saved_cdsp), "%s", cur_cdsp);
+    const char *cur_adsp = getenv("ADSP_LIBRARY_PATH");
+    if (cur_adsp && cur_adsp[0]) snprintf(saved_adsp, sizeof(saved_adsp), "%s", cur_adsp);
+    const char *fb_cdsp = saved_adsp[0] ? saved_adsp : sys_paths;
+    const char *fb_adsp = saved_cdsp[0] ? saved_cdsp : sys_paths;
+    ocr_prepend_dsp_env_var("CDSP_LIBRARY_PATH", g_ocr_dsp_env_dir, fb_cdsp);
+    ocr_prepend_dsp_env_var("ADSP_LIBRARY_PATH", g_ocr_dsp_env_dir, fb_adsp);
+}
+
+static void configure_ocr_dsp_paths(const char *dsp_lib_dir) {
+    pthread_mutex_lock(&g_ocr_dsp_env_mu);
+    if (g_ocr_dsp_env_dir[0] == '\0' && dsp_lib_dir && dsp_lib_dir[0]) {
+        snprintf(g_ocr_dsp_env_dir, sizeof(g_ocr_dsp_env_dir), "%s", dsp_lib_dir);
+    }
+    pthread_once(&g_ocr_dsp_env_once, configure_ocr_dsp_paths_once);
+    pthread_mutex_unlock(&g_ocr_dsp_env_mu);
 }
 
 #endif /* __ANDROID__ && Q4_OCR_HAVE_DSP_STUB */
@@ -752,10 +784,14 @@ q4_ocr_dsp_ctx_t *q4_ocr_dsp_create(const q4_ocr_opts_t *opts) {
     if (dsp->opts.dsp_lib_dir && dsp->opts.dsp_lib_dir[0]) {
         const size_t n = strlen(dsp->opts.dsp_lib_dir);
         dsp->dsp_lib_dir_copy = (char *)malloc(n + 1u);
-        if (dsp->dsp_lib_dir_copy) {
-            memcpy(dsp->dsp_lib_dir_copy, dsp->opts.dsp_lib_dir, n + 1u);
-            dsp->opts.dsp_lib_dir = dsp->dsp_lib_dir_copy;
+        if (!dsp->dsp_lib_dir_copy) {
+            free(dsp);
+            return NULL;
         }
+        memcpy(dsp->dsp_lib_dir_copy, dsp->opts.dsp_lib_dir, n + 1u);
+        dsp->opts.dsp_lib_dir = dsp->dsp_lib_dir_copy;
+    } else {
+        dsp->opts.dsp_lib_dir = NULL;
     }
     snprintf(dsp->backend_name, sizeof(dsp->backend_name), "cpu_scalar");
     return dsp;
@@ -1027,3 +1063,7 @@ int q4_ocr_dsp_run_bucket(q4_ocr_dsp_ctx_t *dsp,
     return Q4_OCR_ERR_UNSUP;
 #endif
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

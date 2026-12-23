@@ -20,6 +20,7 @@
  *   - All buffers live in ctx->dfly2.arena so every stack frame stays well below 4096 B.
  */
 #include "q4_dsp_internal.h"
+#include "q4_fitq_v81.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -373,7 +374,23 @@ typedef struct {
     size_t    total_floats;
 } dy_arena_ptrs_t;
 
+static inline int dy_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > (SIZE_MAX / a)) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static inline int dy_add_size(size_t a, size_t b, size_t *out) {
+    if (b > (SIZE_MAX - a)) return 0;
+    *out = a + b;
+    return 1;
+}
+
 static size_t dy_layout_arena(const q4_dfly2_header_t *hdr, float *base, dy_arena_ptrs_t *p) {
+    if (hdr->hc_lowrank > 16384u || hdr->stage_a_rank > 16384u ||
+        hdr->intermediate_size > 65536u || hdr->correction_inter_size > 65536u) {
+        return 0u;
+    }
     const size_t B       = Q4_DFLY2_BLOCK_SIZE;
     const size_t H       = hdr->hidden_size;
     const size_t HC      = hdr->hc_count ? hdr->hc_count : 1u;
@@ -388,8 +405,9 @@ static size_t dy_layout_arena(const q4_dfly2_header_t *hdr, float *base, dy_aren
     size_t off = 0u;
 
 #define DY_CARVE(field, type, nfl) do { \
-    if (p) p->field = base ? (type *)(base + off) : NULL; \
-    off += dy_align32(nfl); \
+    size_t _al = dy_align32(nfl); \
+    if (_al < (nfl) || !dy_add_size(off, _al, &off)) return 0u; \
+    if (p) p->field = base ? (type *)(base + (off - _al)) : NULL; \
 } while (0)
 
     DY_CARVE(hyper_h,       float,    B * hc_dim);
@@ -453,75 +471,132 @@ void q4_dfly2_unload(q4_engine_ctx_t *ctx) {
     memset(&ctx->dfly2, 0, sizeof(ctx->dfly2));
 }
 
+static int dy_chk_vec(const q4_dfly2_tensor_ref_t *r, uint32_t exp_elems) {
+    return (r != NULL && r->data != NULL && r->n_elems == exp_elems) ? 1 : 0;
+}
+
+static int dy_chk_mat(const q4_dfly2_tensor_ref_t *r, uint32_t exp_rows, uint32_t exp_k) {
+    return (r != NULL && r->data != NULL && r->n_rows == exp_rows && r->k_orig == exp_k) ? 1 : 0;
+}
+
 static int dy_validate_required_tensors(const q4_dfly2_rt_t *rt) {
     const q4_dfly2_header_t *h = &rt->hdr;
+    const uint32_t H       = h->hidden_size;
+    const uint32_t INTER   = h->intermediate_size;
+    const uint32_t C_INTER = h->correction_inter_size;
+    const uint32_t NHQ     = h->n_heads_q;
+    const uint32_t NHKV    = h->n_heads_kv;
+    const uint32_t HD      = h->head_dim;
+    const uint32_t OIN     = NHQ * HD;
+    const uint32_t QOUT    = 2u * OIN;
+    const uint32_t KVOUT   = NHKV * HD;
+    const uint32_t B       = Q4_DFLY2_BLOCK_SIZE;
+
     if (h->variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L) {
-        static const uint32_t req_g[] = {
-            Q4_TID_DY_STAGE_A_PRE_NORM_H, Q4_TID_DY_STAGE_A_PRE_NORM_E,
-            Q4_TID_DY_STAGE_A_FC_HIDDEN, Q4_TID_DY_STAGE_A_FC_EMBED,
-            Q4_TID_DY_STAGE_A_B3_DOWN, Q4_TID_DY_STAGE_A_B3_UP,
-            Q4_TID_DY_STAGE_A_SLOT0_GATE, Q4_TID_DY_STAGE_A_MASK_EMB,
-            Q4_TID_DY_STAGE_A_SLOT_GATE,
-            Q4_TID_DY_FINAL_HC_NORM, Q4_TID_DY_FINAL_HC_DOWN,
-            Q4_TID_DY_FINAL_HC_UP, Q4_TID_DY_FINAL_OUT_NORM,
-            Q4_TID_DY_CORR_EMBED_NORM, Q4_TID_DY_CORR_HIDDEN_NORM,
-            Q4_TID_DY_CORR_HIDDEN_HC_NORM, Q4_TID_DY_CORR_GATE_PROJ_H,
-            Q4_TID_DY_CORR_UP_PROJ_H, Q4_TID_DY_CORR_GATE_PROJ_E,
-            Q4_TID_DY_CORR_UP_PROJ_E, Q4_TID_DY_CORR_DOWN_PROJ,
-            Q4_TID_DY_CORR_Q_IN, Q4_TID_DY_CORR_K_IN, Q4_TID_DY_CORR_V_IN,
-            Q4_TID_DY_CORR_O_PROJ, Q4_TID_DY_CORR_Q_NORM, Q4_TID_DY_CORR_K_NORM,
-            Q4_TID_DY_CORR_BLOCK_GATE, Q4_TID_DY_CORR_BLOCK_GATE_BIAS,
-            Q4_TID_DY_CORR_BLOCK_REL_BIAS, Q4_TID_DY_CORR_BLOCK_SINK
-        };
-        static const uint32_t req_l[] = {
-            Q4_TID_DY_LAYER_ATTN_HC_NORM, Q4_TID_DY_LAYER_ATTN_HC_DOWN,
-            Q4_TID_DY_LAYER_ATTN_HC_UP, Q4_TID_DY_LAYER_ATTN_HC_INJECT,
-            Q4_TID_DY_LAYER_MLP_HC_NORM, Q4_TID_DY_LAYER_MLP_HC_DOWN,
-            Q4_TID_DY_LAYER_MLP_HC_UP, Q4_TID_DY_LAYER_MLP_HC_INJECT,
-            Q4_TID_DY_LAYER_Q_PROJ, Q4_TID_DY_LAYER_K_PROJ,
-            Q4_TID_DY_LAYER_V_PROJ, Q4_TID_DY_LAYER_O_PROJ,
-            Q4_TID_DY_LAYER_Q_NORM, Q4_TID_DY_LAYER_K_NORM,
-            Q4_TID_DY_LAYER_MLP_GATE, Q4_TID_DY_LAYER_MLP_UP,
-            Q4_TID_DY_LAYER_MLP_DOWN
-        };
-        for (size_t i = 0u; i < sizeof(req_g) / sizeof(req_g[0]); i++) {
-            if (!dy_get_global(rt, req_g[i])) return Q4_ERR_INVALID_ARG;
+        const uint32_t HCD  = 3u * H;
+        const uint32_t HCLR = h->hc_lowrank;
+        const uint32_t B3R  = h->stage_a_rank;
+        const uint32_t HCLR_P = (HCLR + 255u) & ~255u;
+
+        if (!dy_chk_vec(dy_get_global(rt, Q4_TID_DY_STAGE_A_PRE_NORM_H), 4u * H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_STAGE_A_PRE_NORM_E), H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_STAGE_A_FC_HIDDEN), H, H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_STAGE_A_FC_EMBED), H, H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_STAGE_A_B3_DOWN), B3R, H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_STAGE_A_B3_UP), HCD, B3R) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_STAGE_A_SLOT0_GATE), HCD) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_STAGE_A_MASK_EMB), (B - 1u) * HCD) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_STAGE_A_SLOT_GATE), (B - 1u) * HCD) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_FINAL_HC_NORM), HCD) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_FINAL_HC_DOWN), HCLR, HCD) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_FINAL_HC_UP), HCD, HCLR) ||
+            dy_get_global(rt, Q4_TID_DY_FINAL_HC_UP)->k_cols > HCLR_P ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_FINAL_OUT_NORM), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_EMBED_NORM), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_HIDDEN_NORM), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_HIDDEN_HC_NORM), HCD) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_GATE_PROJ_H), C_INTER, HCD) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_UP_PROJ_H), C_INTER, HCD) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_GATE_PROJ_E), C_INTER, H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_UP_PROJ_E), C_INTER, H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_DOWN_PROJ), H, C_INTER) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_Q_IN), OIN, 2u * H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_K_IN), KVOUT, 2u * H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_V_IN), KVOUT, 2u * H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_O_PROJ), H, OIN) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_Q_NORM), HD) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_K_NORM), HD) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_BLOCK_GATE), NHQ, 2u * H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_BLOCK_SINK), NHQ)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        const q4_dfly2_tensor_ref_t *bgb = dy_get_global(rt, Q4_TID_DY_CORR_BLOCK_GATE_BIAS);
+        const q4_dfly2_tensor_ref_t *brb = dy_get_global(rt, Q4_TID_DY_CORR_BLOCK_REL_BIAS);
+        if (!bgb || !brb ||
+            bgb->n_rows != NHQ || bgb->k_orig < B || (uint64_t)bgb->n_elems < (uint64_t)NHQ * bgb->k_orig ||
+            brb->n_rows != NHQ || brb->k_orig < B || (uint64_t)brb->n_elems < (uint64_t)NHQ * brb->k_orig) {
+            return Q4_ERR_INVALID_ARG;
         }
         for (uint32_t l = 0u; l < h->n_layers; l++) {
-            for (size_t i = 0u; i < sizeof(req_l) / sizeof(req_l[0]); i++) {
-                if (!dy_get_layer(rt, l, req_l[i])) return Q4_ERR_INVALID_ARG;
+            const q4_dfly2_tensor_ref_t *au = dy_get_layer(rt, l, Q4_TID_DY_LAYER_ATTN_HC_UP);
+            const q4_dfly2_tensor_ref_t *mu = dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_HC_UP);
+            if (!dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_ATTN_HC_NORM), HCD) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_ATTN_HC_DOWN), HCLR, HCD) ||
+                !dy_chk_mat(au, HCD, HCLR) || au->k_cols > HCLR_P ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_ATTN_HC_INJECT), 3u, HCD) ||
+                !dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_HC_NORM), HCD) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_HC_DOWN), HCLR, HCD) ||
+                !dy_chk_mat(mu, HCD, HCLR) || mu->k_cols > HCLR_P ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_HC_INJECT), 3u, HCD) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_Q_PROJ), QOUT, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_K_PROJ), KVOUT, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_V_PROJ), KVOUT, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_O_PROJ), H, OIN) ||
+                !dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_Q_NORM), HD) ||
+                !dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_K_NORM), HD) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_GATE), INTER, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_UP), INTER, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_DOWN), H, INTER)) {
+                return Q4_ERR_INVALID_ARG;
             }
         }
         return Q4_OK;
     }
 
     if (h->variant_id == Q4_DFLY2_VARIANT_AKTOR_5L) {
-        static const uint32_t req_g[] = {
-            Q4_TID_DY_MTP_EH_PROJ, Q4_TID_DY_MTP_ENORM,
-            Q4_TID_DY_MTP_HNORM, Q4_TID_DY_MTP_GATE,
-            Q4_TID_DY_PRE_CORR_NORM,
-            Q4_TID_DY_CORR_EMBED_NORM, Q4_TID_DY_CORR_HIDDEN_NORM,
-            Q4_TID_DY_CORR_GATE_PROJ, Q4_TID_DY_CORR_UP_PROJ,
-            Q4_TID_DY_CORR_DOWN_PROJ, Q4_TID_DY_CORR_Q_IN,
-            Q4_TID_DY_CORR_K_IN, Q4_TID_DY_CORR_V_IN,
-            Q4_TID_DY_CORR_O_PROJ, Q4_TID_DY_CORR_Q_NORM,
-            Q4_TID_DY_CORR_K_NORM,
-            Q4_TID_DY_CONF_WEIGHT, Q4_TID_DY_CONF_BIAS
-        };
-        static const uint32_t req_l[] = {
-            Q4_TID_DY_LAYER_IN_LN, Q4_TID_DY_LAYER_POST_LN,
-            Q4_TID_DY_LAYER_Q_PROJ, Q4_TID_DY_LAYER_K_PROJ,
-            Q4_TID_DY_LAYER_V_PROJ, Q4_TID_DY_LAYER_O_PROJ,
-            Q4_TID_DY_LAYER_Q_NORM, Q4_TID_DY_LAYER_K_NORM,
-            Q4_TID_DY_LAYER_MLP_GATE, Q4_TID_DY_LAYER_MLP_UP,
-            Q4_TID_DY_LAYER_MLP_DOWN
-        };
-        for (size_t i = 0u; i < sizeof(req_g) / sizeof(req_g[0]); i++) {
-            if (!dy_get_global(rt, req_g[i])) return Q4_ERR_INVALID_ARG;
+        if (!dy_chk_mat(dy_get_global(rt, Q4_TID_DY_MTP_EH_PROJ), H, 2u * H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_MTP_ENORM), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_MTP_HNORM), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_MTP_GATE), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_PRE_CORR_NORM), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_EMBED_NORM), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_HIDDEN_NORM), H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_GATE_PROJ), C_INTER, 2u * H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_UP_PROJ), C_INTER, 2u * H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_DOWN_PROJ), H, C_INTER) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_Q_IN), OIN, 2u * H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_K_IN), KVOUT, H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_V_IN), KVOUT, H) ||
+            !dy_chk_mat(dy_get_global(rt, Q4_TID_DY_CORR_O_PROJ), H, OIN) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_Q_NORM), HD) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CORR_K_NORM), HD) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CONF_WEIGHT), H) ||
+            !dy_chk_vec(dy_get_global(rt, Q4_TID_DY_CONF_BIAS), 1u)) {
+            return Q4_ERR_INVALID_ARG;
         }
         for (uint32_t l = 0u; l < h->n_layers; l++) {
-            for (size_t i = 0u; i < sizeof(req_l) / sizeof(req_l[0]); i++) {
-                if (!dy_get_layer(rt, l, req_l[i])) return Q4_ERR_INVALID_ARG;
+            if (!dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_IN_LN), H) ||
+                !dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_POST_LN), H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_Q_PROJ), QOUT, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_K_PROJ), KVOUT, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_V_PROJ), KVOUT, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_O_PROJ), H, OIN) ||
+                !dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_Q_NORM), HD) ||
+                !dy_chk_vec(dy_get_layer(rt, l, Q4_TID_DY_LAYER_K_NORM), HD) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_GATE), INTER, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_UP), INTER, H) ||
+                !dy_chk_mat(dy_get_layer(rt, l, Q4_TID_DY_LAYER_MLP_DOWN), H, INTER)) {
+                return Q4_ERR_INVALID_ARG;
             }
         }
         return Q4_OK;
@@ -560,7 +635,9 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
     if (hdr->n_layers == 0u || hdr->n_layers > Q4_DFLY2_MAX_LAYERS ||
         hdr->hidden_size < 64u || hdr->hidden_size > Q4_HIDDEN_SIZE ||
         (hdr->hidden_size & 63u) != 0u ||
-        hdr->intermediate_size == 0u || hdr->correction_inter_size == 0u ||
+        hdr->intermediate_size == 0u || hdr->intermediate_size > 65536u ||
+        hdr->correction_inter_size == 0u || hdr->correction_inter_size > 65536u ||
+        hdr->hc_lowrank > 16384u || hdr->stage_a_rank > 16384u ||
         hdr->n_heads_q == 0u || hdr->n_heads_q > 16u ||
         hdr->n_heads_kv == 0u || hdr->n_heads_kv > 4u ||
         (hdr->n_heads_q % hdr->n_heads_kv) != 0u ||
@@ -575,7 +652,8 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
         q4_dfly2_unload(ctx);
         return Q4_ERR_INVALID_ARG;
     }
-    if (hdr->variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L && hdr->hc_count != 3u) {
+    if (hdr->variant_id == Q4_DFLY2_VARIANT_SHISUIKI_HC3_4L &&
+        (hdr->hc_count != 3u || hdr->hc_lowrank == 0u || hdr->stage_a_rank == 0u)) {
         q4_dfly2_unload(ctx);
         return Q4_ERR_INVALID_ARG;
     }
@@ -591,7 +669,13 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
         return Q4_ERR_INVALID_ARG;
     }
 
-    /* Header CRC32 always checked when Q4DY_FLAG_HAS_CRC32 is set */
+    /* Fail-closed CRC verification: if Q4_DFLY2_LOAD_VERIFY_CRC is requested,
+     * the container MUST declare Q4DY_FLAG_HAS_CRC32 and pass header + payload + tensor CRCs! */
+    if ((load_flags & Q4_DFLY2_LOAD_VERIFY_CRC) != 0ULL &&
+        (hdr->flags & Q4DY_FLAG_HAS_CRC32) == 0u) {
+        q4_dfly2_unload(ctx);
+        return Q4_ERR_INVALID_ARG;
+    }
     if (hdr->flags & Q4DY_FLAG_HAS_CRC32) {
         uint32_t hcrc = dy_header_crc32(base);
         if (hcrc != hdr->header_crc32) {
@@ -608,10 +692,15 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
         }
     }
 
-    /* Tensor directory bounds */
+    /* Overflow-safe tensor directory bounds */
     if (hdr->tensor_dir_off < (uint64_t)Q4DY_HEADER_BYTES ||
         hdr->tensor_count == 0ULL || hdr->tensor_count > 256ULL ||
-        hdr->tensor_dir_off + hdr->tensor_count * (uint64_t)sizeof(q4_tensor_desc_t) > hdr->total_file_bytes) {
+        hdr->tensor_dir_off > hdr->total_file_bytes) {
+        q4_dfly2_unload(ctx);
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint64_t dir_bytes = hdr->tensor_count * (uint64_t)sizeof(q4_tensor_desc_t);
+    if (dir_bytes > hdr->total_file_bytes - hdr->tensor_dir_off) {
         q4_dfly2_unload(ctx);
         return Q4_ERR_INVALID_ARG;
     }
@@ -631,7 +720,11 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
             q4_dfly2_unload(ctx);
             return Q4_ERR_INVALID_ARG;
         }
-        if ((load_flags & Q4_DFLY2_LOAD_VERIFY_CRC) && d.crc32 != 0u) {
+        if (load_flags & Q4_DFLY2_LOAD_VERIFY_CRC) {
+            if (d.crc32 == 0u) {
+                q4_dfly2_unload(ctx);
+                return Q4_ERR_INVALID_ARG;
+            }
             uint32_t tcrc = dy_crc32_update(0u, base + d.file_offset, (size_t)d.byte_size);
             if (tcrc != d.crc32) {
                 q4_dfly2_unload(ctx);
@@ -662,9 +755,19 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
         uint32_t n_rows = (d.n_dims >= 2u && d.dims[1] > 0u) ? d.dims[1] : 1u;
         uint64_t n_el   = (uint64_t)k_orig;
         for (uint32_t ax = 1u; ax < d.n_dims && ax < 4u; ax++) {
-            if (d.dims[ax] > 0u) n_el *= (uint64_t)d.dims[ax];
+            if (d.dims[ax] > 0u) {
+                if ((uint64_t)d.dims[ax] > (1ULL << 30) / n_el) {
+                    q4_dfly2_unload(ctx);
+                    return Q4_ERR_INVALID_ARG;
+                }
+                n_el *= (uint64_t)d.dims[ax];
+            }
         }
         if (n_el == 0ULL || n_el > (1ULL << 30)) {
+            q4_dfly2_unload(ctx);
+            return Q4_ERR_INVALID_ARG;
+        }
+        if ((d.flags & Q4_TFLAG_K_ZERO_PADDED_256) && k_orig > 0xFFFFFE00u) {
             q4_dfly2_unload(ctx);
             return Q4_ERR_INVALID_ARG;
         }
@@ -687,13 +790,60 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
         slot->swizzle_id      = d.swizzle_id;
 
         if (dy_is_ctrl_scalar_tid(d.tensor_id)) {
-            if (d.qtype == Q4_QT_F32 && (((uintptr_t)slot->data & 3u) == 0u)) {
-                slot->f32_ptr = (const float *)slot->data;
-            } else if (d.qtype == Q4_QT_BF16 || d.qtype == Q4_QT_F16 || d.qtype == Q4_QT_F32) {
-                decode_floats_need += dy_align32((size_t)slot->n_elems);
-            } else {
+            uint64_t elem_b = 0ULL;
+            if (d.qtype == Q4_QT_F32) elem_b = 4ULL;
+            else if (d.qtype == Q4_QT_BF16 || d.qtype == Q4_QT_F16) elem_b = 2ULL;
+            else {
                 q4_dfly2_unload(ctx);
                 return Q4_ERR_INVALID_ARG;
+            }
+            if (d.byte_size < n_el * elem_b) {
+                q4_dfly2_unload(ctx);
+                return Q4_ERR_INVALID_ARG;
+            }
+            if (d.qtype == Q4_QT_F32 && (((uintptr_t)slot->data & 3u) == 0u)) {
+                slot->f32_ptr = (const float *)slot->data;
+            } else {
+                const size_t al_ne = dy_align32((size_t)slot->n_elems);
+                if (al_ne < (size_t)slot->n_elems ||
+                    !dy_add_size(decode_floats_need, al_ne, &decode_floats_need) ||
+                    decode_floats_need > (SIZE_MAX / sizeof(float))) {
+                    q4_dfly2_unload(ctx);
+                    return Q4_ERR_INVALID_ARG;
+                }
+            }
+        } else {
+            /* Validate payload byte_size for dense/quantized matrix tensors */
+            if (d.layout_mode == Q4_LAYOUT_HVX_TILE32) {
+                const size_t tb = q4_tile32_bytes(d.qtype, k_cols);
+                const uint64_t nt = ((uint64_t)n_rows + 31ULL) >> 5;
+                if (tb == 0u || nt == 0ULL || (uint64_t)tb > d.byte_size / nt) {
+                    q4_dfly2_unload(ctx);
+                    return Q4_ERR_INVALID_ARG;
+                }
+            } else if (d.layout_mode == Q4_LAYOUT_HVX_FITQ32) {
+                q4_fitq_mat_hdr_t fhdr;
+                if (d.byte_size > (uint64_t)UINT32_MAX ||
+                    q4_fitq_read_validate_hdr(slot->data, (uint32_t)d.byte_size,
+                                              n_rows, k_cols, &fhdr) != Q4_OK) {
+                    q4_dfly2_unload(ctx);
+                    return Q4_ERR_INVALID_ARG;
+                }
+            } else if (d.qtype == Q4_QT_HVX_P12_BF16) {
+                if (q4_p12_validate_blob(slot->data, n_rows, k_cols, d.byte_size, NULL) != Q4_OK) {
+                    q4_dfly2_unload(ctx);
+                    return Q4_ERR_INVALID_ARG;
+                }
+            } else if (d.qtype == Q4_QT_F32) {
+                if (d.byte_size < (uint64_t)n_rows * (uint64_t)k_cols * 4ULL) {
+                    q4_dfly2_unload(ctx);
+                    return Q4_ERR_INVALID_ARG;
+                }
+            } else if (d.qtype == Q4_QT_BF16 || d.qtype == Q4_QT_F16) {
+                if (d.byte_size < (uint64_t)n_rows * (uint64_t)k_cols * 2ULL) {
+                    q4_dfly2_unload(ctx);
+                    return Q4_ERR_INVALID_ARG;
+                }
             }
         }
     }
@@ -703,9 +853,15 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
         return Q4_ERR_INVALID_ARG;
     }
 
-    /* Pre-decode BF16/F16 control & norm tensors once into persistent aligned pool */
+    /* Pre-decode BF16/F16 control & norm tensors once into persistent aligned pool
+     * (using memcpy per uint16_t to stay UB-free even on odd d.file_offset). */
     if (decode_floats_need > 0u) {
-        rt->ctrl_f32_pool = (float *)dy_alloc128(decode_floats_need * sizeof(float));
+        size_t pool_bytes = 0u;
+        if (!dy_mul_size(decode_floats_need, sizeof(float), &pool_bytes)) {
+            q4_dfly2_unload(ctx);
+            return Q4_ERR_INVALID_ARG;
+        }
+        rt->ctrl_f32_pool = (float *)dy_alloc128(pool_bytes);
         if (!rt->ctrl_f32_pool) {
             q4_dfly2_unload(ctx);
             return Q4_ERR_INTERNAL;
@@ -717,11 +873,17 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
             if (!r->data || r->f32_ptr || !dy_is_ctrl_scalar_tid(Q4_DFLY2_TID_BASE + s)) continue;
             float *dst = rt->ctrl_f32_pool + off;
             if (r->qtype == Q4_QT_BF16) {
-                const uint16_t *src = (const uint16_t *)r->data;
-                for (uint32_t k = 0u; k < r->n_elems; k++) dst[k] = q4_bf16_to_f32_bits(src[k]);
+                for (uint32_t k = 0u; k < r->n_elems; k++) {
+                    uint16_t bits = 0u;
+                    memcpy(&bits, r->data + (size_t)k * 2u, 2u);
+                    dst[k] = q4_bf16_to_f32_bits(bits);
+                }
             } else if (r->qtype == Q4_QT_F16) {
-                const uint16_t *src = (const uint16_t *)r->data;
-                for (uint32_t k = 0u; k < r->n_elems; k++) dst[k] = q4_f16_to_f32_bits(src[k]);
+                for (uint32_t k = 0u; k < r->n_elems; k++) {
+                    uint16_t bits = 0u;
+                    memcpy(&bits, r->data + (size_t)k * 2u, 2u);
+                    dst[k] = q4_f16_to_f32_bits(bits);
+                }
             } else {
                 memcpy(dst, r->data, (size_t)r->n_elems * sizeof(float));
             }
@@ -734,11 +896,17 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
                 if (!r->data || r->f32_ptr || !dy_is_ctrl_scalar_tid(Q4_DFLY2_TID_BASE + s)) continue;
                 float *dst = rt->ctrl_f32_pool + off;
                 if (r->qtype == Q4_QT_BF16) {
-                    const uint16_t *src = (const uint16_t *)r->data;
-                    for (uint32_t k = 0u; k < r->n_elems; k++) dst[k] = q4_bf16_to_f32_bits(src[k]);
+                    for (uint32_t k = 0u; k < r->n_elems; k++) {
+                        uint16_t bits = 0u;
+                        memcpy(&bits, r->data + (size_t)k * 2u, 2u);
+                        dst[k] = q4_bf16_to_f32_bits(bits);
+                    }
                 } else if (r->qtype == Q4_QT_F16) {
-                    const uint16_t *src = (const uint16_t *)r->data;
-                    for (uint32_t k = 0u; k < r->n_elems; k++) dst[k] = q4_f16_to_f32_bits(src[k]);
+                    for (uint32_t k = 0u; k < r->n_elems; k++) {
+                        uint16_t bits = 0u;
+                        memcpy(&bits, r->data + (size_t)k * 2u, 2u);
+                        dst[k] = q4_f16_to_f32_bits(bits);
+                    }
                 } else {
                     memcpy(dst, r->data, (size_t)r->n_elems * sizeof(float));
                 }
@@ -755,9 +923,14 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
     }
 
     /* Lazy-allocate persistent sel_cache, arena, and mask embedding cache */
-    rt->sel_cache = (q4_dfly2_sel_cache_t *)dy_alloc128(sizeof(q4_dfly2_sel_cache_t));
     size_t arena_fl = dy_layout_arena(hdr, NULL, NULL);
-    rt->arena = (float *)dy_alloc128(arena_fl * sizeof(float));
+    size_t arena_bytes = 0u;
+    if (arena_fl == 0u || !dy_mul_size(arena_fl, sizeof(float), &arena_bytes)) {
+        q4_dfly2_unload(ctx);
+        return Q4_ERR_INVALID_ARG;
+    }
+    rt->sel_cache = (q4_dfly2_sel_cache_t *)dy_alloc128(sizeof(q4_dfly2_sel_cache_t));
+    rt->arena = (float *)dy_alloc128(arena_bytes);
     rt->mask_emb_f32 = (float *)dy_alloc128((size_t)hdr->hidden_size * sizeof(float));
     if (!rt->sel_cache || !rt->arena || !rt->mask_emb_f32) {
         q4_dfly2_unload(ctx);
@@ -2221,6 +2394,7 @@ int q4_dfly2_draft_block_ref(q4_engine_ctx_t *ctx,
     const uint32_t H = hdr->hidden_size;
 
     if (ndraft == 0u) ndraft = hdr->n_draft_tokens;
+    if (ndraft == 0u) return Q4_ERR_INVALID_ARG;
     if (ndraft > Q4_DFLY2_MAX_DRAFT) ndraft = Q4_DFLY2_MAX_DRAFT;
     if (shortlist_m == 0u) shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M;
     if (shortlist_m < Q4_DFLY2_MIN_SHORTLIST_M) shortlist_m = Q4_DFLY2_MIN_SHORTLIST_M;
@@ -2280,6 +2454,7 @@ int q4_dfly2_draft_cmd(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl)
     const q4_dfly2_header_t *hdr = &ctx->dfly2.hdr;
     const uint32_t H = hdr->hidden_size;
     uint32_t ndraft = cmd->draft_steps ? cmd->draft_steps : hdr->n_draft_tokens;
+    if (ndraft == 0u) return Q4_ERR_INVALID_ARG;
     if (ndraft > Q4_DFLY2_MAX_DRAFT) ndraft = Q4_DFLY2_MAX_DRAFT;
     uint32_t shortlist_m = (uint32_t)cmd->arg[0];
     if (shortlist_m == 0u) shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M;

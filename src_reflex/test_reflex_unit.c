@@ -26,6 +26,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
 #include <malloc.h>
 #define RF_HAVE_MALLINFO2 1
@@ -1782,14 +1792,732 @@ static void test_live_q4rf_smoke_if_present(void) {
     q4_reflex_close(eng);
 }
 
+/* =========================================================================
+ * 12. Issue #127 & #83: Cold-Start Multithreaded CRC32 (TSan), Misaligned
+ *     Q8_ROW Scale (UBSan), Backend Clamp & Caller Affinity Preservation
+ * ========================================================================= */
+
+typedef struct crc_worker_arg {
+    const uint8_t *buf;
+    size_t         len;
+    uint32_t       expected_vec;
+    uint32_t       out_buf_crc;
+    bool           ok;
+} crc_worker_arg_t;
+
+static void *crc_worker_thread(void *p) {
+    crc_worker_arg_t *a = (crc_worker_arg_t *)p;
+    bool ok = true;
+    uint32_t ref_buf = 0u;
+    for (int i = 0; i < 200; i++) {
+        uint32_t c1 = q4_rf_crc32(0u, "123456789", 9u);
+        uint32_t c2 = q4_rf_crc32(0u, a->buf, a->len);
+        if (c1 != a->expected_vec) ok = false;
+        if (i == 0) ref_buf = c2;
+        else if (c2 != ref_buf) ok = false;
+    }
+    a->out_buf_crc = ref_buf;
+    a->ok          = ok;
+    return NULL;
+}
+
+static void test_crc32_multithreaded_tsan(void) {
+    printf("[test] 12. Cold-start 8-thread concurrent q4_rf_crc32() (TSan pthread_once check)...\n");
+    uint8_t buf[2048];
+    for (size_t i = 0u; i < sizeof(buf); i++) buf[i] = (uint8_t)((i * 131u + 7u) & 0xFFu);
+
+    pthread_t ths[8];
+    crc_worker_arg_t args[8];
+    for (int i = 0; i < 8; i++) {
+        args[i].buf          = buf;
+        args[i].len          = sizeof(buf);
+        args[i].expected_vec = 0xCBF43926u;
+        args[i].out_buf_crc  = 0u;
+        args[i].ok           = false;
+        CHECK(pthread_create(&ths[i], NULL, crc_worker_thread, &args[i]) == 0,
+              "spawn CRC32 concurrency worker");
+    }
+    bool all_ok = true;
+    for (int i = 0; i < 8; i++) {
+        (void)pthread_join(ths[i], NULL);
+        if (!args[i].ok || args[i].out_buf_crc != args[0].out_buf_crc) all_ok = false;
+    }
+    CHECK(all_ok, "8-thread concurrent cold-start q4_rf_crc32() race-free & identical");
+}
+
+static void test_q8_misaligned_backend_clamp_and_caller_affinity(void) {
+    printf("[test] 13. UBSan Q8_ROW misaligned scales (rows=3,cols=5), backend clamp & caller affinity...\n");
+
+    /* 13a. Q8_ROW with rows=3, cols=5 -> scale offset = 15 (misaligned mod 4 == 3!) */
+    {
+        const uint32_t N = 3u, K = 5u;
+        const float W_f32[3 * 5] = {
+             0.50f, -1.25f,  0.75f, -0.25f,  1.00f,
+            -0.80f,  0.40f,  1.60f, -0.20f,  0.10f,
+             0.33f, -0.66f,  0.99f,  0.11f, -0.44f
+        };
+        const size_t wb = (size_t)q4_rf_tensor_expected_bytes(Q4_RF_QT_Q8_ROW, N, K);
+        uint8_t *W_q = (uint8_t *)malloc(wb);
+        float    W_dq[3 * 5];
+        CHECK(wb == 15u + 12u && W_q != NULL, "Q8_ROW (3x5) byte size = 27B (unaligned scale offset 15)");
+        int qrc = q4_rf_quantize_q8_row(W_f32, N, K, W_q);
+        bool dq_ok = (qrc == Q4_RF_OK);
+        for (uint32_t r = 0u; r < N; r++) {
+            if (q4_rf_dequantize_row(Q4_RF_QT_Q8_ROW, W_q, r, N, K, W_dq + r * K) != Q4_RF_OK) {
+                dq_ok = false;
+            }
+        }
+
+        const float X[3 * 5] = {
+            1.0f, -0.5f, 0.25f, 0.75f, -1.0f,
+            0.2f,  0.8f, -0.4f, 0.6f,  0.3f,
+           -0.9f,  0.1f,  0.5f, -0.7f, 0.4f
+        };
+        float Y1[3] = { 0.0f }, Y3[9] = { 0.0f };
+        /* Deliberately pass Q4_RF_BACKEND_ARM64_I8MM to verify backend clamping (#83) */
+        int r1 = q4_rf_linear(NULL, Q4_RF_BACKEND_ARM64_I8MM, NULL, X, Q4_RF_QT_Q8_ROW, W_q, Y1, 1u, N, K, false);
+        int r3 = q4_rf_linear(NULL, Q4_RF_BACKEND_ARM64_I8MM, NULL, X, Q4_RF_QT_Q8_ROW, W_q, Y3, 3u, N, K, false);
+
+        bool math_ok = (r1 == Q4_RF_OK && r3 == Q4_RF_OK);
+        for (uint32_t m = 0u; m < 3u; m++) {
+            for (uint32_t n = 0u; n < N; n++) {
+                float ref = 0.0f;
+                for (uint32_t k = 0u; k < K; k++) ref += X[m * K + k] * W_dq[n * K + k];
+                if (fabsf(Y3[m * N + n] - ref) > 0.05f) math_ok = false;
+                if (m == 0u && fabsf(Y1[n] - ref) > 0.05f) math_ok = false;
+            }
+        }
+        CHECK(dq_ok && math_ok,
+              "Q8_ROW rows=3,cols=5 misaligned float scales UBSan-clean & clamped backend parity");
+        free(W_q);
+    }
+
+    /* 13b. Caller thread CPU affinity must NOT be hijacked by tpool_create or tpool_set_affinity */
+#if defined(__linux__)
+    {
+        cpu_set_t orig;
+        CPU_ZERO(&orig);
+        bool aff_ok = true;
+        if (sched_getaffinity(0, sizeof(orig), &orig) == 0) {
+            int c0 = -1, c1 = -1;
+            for (int c = 0; c < 64 && c < CPU_SETSIZE; c++) {
+                if (CPU_ISSET(c, &orig)) {
+                    if (c0 < 0) c0 = c;
+                    else if (c1 < 0) { c1 = c; break; }
+                }
+            }
+            if (c0 >= 0 && c1 >= 0) {
+                cpu_set_t pin_caller, after_create, after_set;
+                CPU_ZERO(&pin_caller);
+                CPU_SET(c0, &pin_caller);
+                if (sched_setaffinity(0, sizeof(pin_caller), &pin_caller) == 0) {
+                    uint64_t applied = 0ULL;
+                    q4_rf_tpool_t *tp = q4_rf_tpool_create(2u, (1ULL << (uint32_t)c1), &applied);
+                    CPU_ZERO(&after_create);
+                    (void)sched_getaffinity(0, sizeof(after_create), &after_create);
+                    if (!tp || !CPU_EQUAL(&pin_caller, &after_create)) aff_ok = false;
+
+                    if (tp) {
+                        uint64_t applied2 = 0ULL;
+                        (void)q4_rf_tpool_set_affinity(tp, (1ULL << (uint32_t)c1), &applied2);
+                        CPU_ZERO(&after_set);
+                        (void)sched_getaffinity(0, sizeof(after_set), &after_set);
+                        if (!CPU_EQUAL(&pin_caller, &after_set)) aff_ok = false;
+                        q4_rf_tpool_destroy(tp);
+                    }
+                    (void)sched_setaffinity(0, sizeof(orig), &orig);
+                }
+            } else {
+                uint64_t applied = 0ULL;
+                q4_rf_tpool_t *tp = q4_rf_tpool_create(2u, Q4_RF_DEFAULT_MID_CORE_MASK, &applied);
+                cpu_set_t after_create;
+                CPU_ZERO(&after_create);
+                (void)sched_getaffinity(0, sizeof(after_create), &after_create);
+                if (!tp || !CPU_EQUAL(&orig, &after_create)) aff_ok = false;
+                q4_rf_tpool_destroy(tp);
+            }
+        }
+        CHECK(aff_ok, "Caller thread CPU affinity unchanged after q4_rf_tpool_create/set_affinity/destroy");
+    }
+#endif
+}
+
+/* =========================================================================
+ * 14. Issue #108 & #96/#87: Full-Range top_k/top_p, step(seed), Cancel GDN
+ *     Desync Guard, route_intent Isolation, <|im_end|> (248046) & Loop Guard
+ * ========================================================================= */
+
+/* Build a compact 2-layer (1 GDN + 1 GQA) synthetic Q4RF v1 model with custom vocab size & weights */
+typedef struct tiny_q4rf_spec {
+    uint32_t vocab_pv;         /* e.g. 200 or 16 */
+    int32_t  eos_id;           /* e.g. 248044 */
+    bool     zero_trunk;       /* true => residual identity trunk (for exact deterministic token tests) */
+    int      det_mode;         /* 0=random, 1=always emit vmap[3] (<|im_end|>), 2=always emit vmap[4], 3=2-cycle vmap[4]<->vmap[5] */
+} tiny_q4rf_spec_t;
+
+static int write_tiny_custom_q4rf(const char *path, const tiny_q4rf_spec_t *spec, uint32_t *out_vmap) {
+    const uint32_t PV = spec->vocab_pv;
+    const uint32_t H = 64u, I = 64u, HK = 2u, HV = 2u, DK = 16u, DV = 16u, CK = 4u;
+    const uint32_t C_ssm = 2u * HK * DK + HV * DV;
+    const uint32_t V_dim = HV * DV;
+    const uint32_t NQ = 2u, NKV = 1u, HD = 32u;
+
+    q4_rf_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic              = Q4_RF_MAGIC;
+    h.version            = Q4_RF_FMT_VERSION;
+    h.header_bytes       = Q4_RF_HEADER_BYTES;
+    h.flags              = Q4_RF_FLAG_PRUNED_VOCAB_MAP | Q4_RF_FLAG_HAS_PAYLOAD_SHA256;
+    h.num_layers         = 2u; /* L0 = GDN, L1 = GQA */
+    h.hidden_size        = H;
+    h.intermediate_size  = I;
+    h.vocab_size         = Q4_RF_QWEN35_08B_VOCAB;
+    h.pruned_vocab_size  = PV;
+    h.max_context_len    = 128u;
+    h.gqa_q_heads        = NQ;
+    h.gqa_kv_heads       = NKV;
+    h.gqa_head_dim       = HD;
+    h.rope_rot_dim       = 16u;
+    h.rope_theta         = 10000000.0f;
+    h.rms_norm_eps       = 1e-6f;
+    h.gdn_k_heads        = HK;
+    h.gdn_v_heads        = HV;
+    h.gdn_k_dim          = DK;
+    h.gdn_v_dim          = DV;
+    h.gdn_conv_kernel    = CK;
+    h.full_attn_interval = 2u;
+    h.gqa_layer_mask     = (1ULL << 1u);
+    h.bos_token_id       = 151644;
+    h.eos_token_id       = spec->eos_id;
+    h.pad_token_id       = 151643;
+    snprintf(h.arch_name,     sizeof(h.arch_name),     "qwen35-tiny-test");
+    snprintf(h.license_spdx,  sizeof(h.license_spdx),  "Apache-2.0");
+    snprintf(h.quant_profile, sizeof(h.quant_profile), "f32-test");
+
+    uint32_t *vmap = (uint32_t *)calloc(PV, sizeof(uint32_t));
+    if (!vmap) return -1;
+    vmap[0] = 151643u; /* pad */
+    vmap[1] = 151644u; /* bos */
+    vmap[2] = 248044u; /* <|endoftext|> */
+    vmap[3] = 248046u; /* <|im_end|> */
+    for (uint32_t i = 4u; i < PV; i++) vmap[i] = 1000u + i * 7u;
+    if (out_vmap) memcpy(out_vmap, vmap, (size_t)PV * sizeof(uint32_t));
+
+    q4_rf_tensor_desc_t tds[64];
+    uint8_t *blobs[64];
+    uint32_t nt = 0u;
+    memset(tds, 0, sizeof(tds));
+    memset(blobs, 0, sizeof(blobs));
+
+    float *tmp = (float *)calloc((size_t)(PV > C_ssm ? PV : C_ssm) * (size_t)H * 2u, sizeof(float));
+    if (!tmp) { free(vmap); return -1; }
+    uint64_t rng = 0x7766554433221100ULL;
+
+    #define ADD_F32(ROLE, LAYER, ROWS, COLS, FILL_EXPR) do {                          \
+        q4_rf_tensor_desc_t *td = &tds[nt];                                           \
+        td->role_id   = (ROLE);                                                       \
+        td->layer_id  = (LAYER);                                                      \
+        td->qtype     = Q4_RF_QT_F32;                                                 \
+        td->rows      = (ROWS);                                                       \
+        td->cols      = (COLS);                                                       \
+        td->byte_size = q4_rf_tensor_expected_bytes(Q4_RF_QT_F32, (ROWS), (COLS));    \
+        memset(tmp, 0, (size_t)td->byte_size);                                        \
+        FILL_EXPR;                                                                    \
+        blobs[nt] = (uint8_t *)malloc((size_t)td->byte_size);                         \
+        memcpy(blobs[nt], tmp, (size_t)td->byte_size);                                \
+        nt++;                                                                         \
+    } while (0)
+
+    /* Global embeddings */
+    ADD_F32(Q4_RF_ROLE_TOKEN_EMBD, -1, PV, H, {
+        if (spec->det_mode == 1 || spec->det_mode == 2) {
+            for (uint32_t r = 0u; r < PV; r++) tmp[(size_t)r * H + 0u] = 1.0f;
+        } else if (spec->det_mode == 3) {
+            /* Token 4 embeds to +e0, Token 5 (and prompt bos) embeds to -e0 */
+            for (uint32_t r = 0u; r < PV; r++) tmp[(size_t)r * H + 0u] = (r == 4u) ? 1.0f : -1.0f;
+        } else {
+            for (uint32_t i = 0u; i < PV * H; i++) tmp[i] = t_rand_sym(&rng, 0.35f);
+        }
+    });
+
+    ADD_F32(Q4_RF_ROLE_OUTPUT_NORM, -1, H, 1u, {
+        for (uint32_t i = 0u; i < H; i++) tmp[i] = 1.0f;
+    });
+
+    ADD_F32(Q4_RF_ROLE_LM_HEAD, -1, PV, H, {
+        if (spec->det_mode == 1) {
+            /* Row 3 (<|im_end|> = 248046) dominates strongly */
+            for (uint32_t r = 0u; r < PV; r++) tmp[(size_t)r * H + 0u] = (r == 3u) ? 5.0f : 0.0f;
+        } else if (spec->det_mode == 2) {
+            /* Row 4 dominates strongly, Row 5 second-highest (for repeat_penalty break test) */
+            for (uint32_t r = 0u; r < PV; r++) {
+                tmp[(size_t)r * H + 0u] = (r == 4u) ? 2.0f : (r == 5u) ? 1.0f : 0.0f;
+            }
+        } else if (spec->det_mode == 3) {
+            /* +e0 (from token 4) -> picks token 5; -e0 (from token 5/bos) -> picks token 4! */
+            tmp[(size_t)5u * H + 0u] =  5.0f;
+            tmp[(size_t)4u * H + 0u] = -5.0f;
+        } else {
+            for (uint32_t i = 0u; i < PV * H; i++) tmp[i] = t_rand_sym(&rng, 0.35f);
+        }
+    });
+
+    for (uint32_t l = 0u; l < 2u; l++) {
+        ADD_F32(Q4_RF_ROLE_ATTN_NORM, (int32_t)l, H, 1u, {
+            for (uint32_t i = 0u; i < H; i++) tmp[i] = 1.0f;
+        });
+        ADD_F32(Q4_RF_ROLE_FFN_NORM, (int32_t)l, H, 1u, {
+            for (uint32_t i = 0u; i < H; i++) tmp[i] = 1.0f;
+        });
+        ADD_F32(Q4_RF_ROLE_FFN_GATE, (int32_t)l, I, H, {
+            if (!spec->zero_trunk) for (uint32_t i = 0u; i < I * H; i++) tmp[i] = t_rand_sym(&rng, 0.08f);
+        });
+        ADD_F32(Q4_RF_ROLE_FFN_UP, (int32_t)l, I, H, {
+            if (!spec->zero_trunk) for (uint32_t i = 0u; i < I * H; i++) tmp[i] = t_rand_sym(&rng, 0.08f);
+        });
+        ADD_F32(Q4_RF_ROLE_FFN_DOWN, (int32_t)l, H, I, {
+            if (!spec->zero_trunk) for (uint32_t i = 0u; i < H * I; i++) tmp[i] = t_rand_sym(&rng, 0.05f);
+        });
+
+        if (l == 0u) {
+            ADD_F32(Q4_RF_ROLE_GDN_QKV, (int32_t)l, C_ssm, H, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < C_ssm * H; i++) tmp[i] = t_rand_sym(&rng, 0.08f);
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_GATE, (int32_t)l, V_dim, H, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < V_dim * H; i++) tmp[i] = t_rand_sym(&rng, 0.08f);
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_BETA, (int32_t)l, HV, H, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < HV * H; i++) tmp[i] = t_rand_sym(&rng, 0.1f);
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_ALPHA, (int32_t)l, HV, H, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < HV * H; i++) tmp[i] = t_rand_sym(&rng, 0.1f);
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_CONV1D, (int32_t)l, C_ssm, CK, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < C_ssm * CK; i++) tmp[i] = t_rand_sym(&rng, 0.2f);
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_SSM_A, (int32_t)l, HV, 1u, {
+                for (uint32_t i = 0u; i < HV; i++) tmp[i] = -0.3f;
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_DT_BIAS, (int32_t)l, HV, 1u, {
+                for (uint32_t i = 0u; i < HV; i++) tmp[i] = -0.5f;
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_NORM, (int32_t)l, DV, 1u, {
+                for (uint32_t i = 0u; i < DV; i++) tmp[i] = 1.0f;
+            });
+            ADD_F32(Q4_RF_ROLE_GDN_OUT, (int32_t)l, H, V_dim, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < H * V_dim; i++) tmp[i] = t_rand_sym(&rng, 0.05f);
+            });
+        } else {
+            ADD_F32(Q4_RF_ROLE_GQA_Q, (int32_t)l, NQ * HD, H, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < NQ * HD * H; i++) tmp[i] = t_rand_sym(&rng, 0.08f);
+            });
+            ADD_F32(Q4_RF_ROLE_GQA_K, (int32_t)l, NKV * HD, H, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < NKV * HD * H; i++) tmp[i] = t_rand_sym(&rng, 0.08f);
+            });
+            ADD_F32(Q4_RF_ROLE_GQA_V, (int32_t)l, NKV * HD, H, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < NKV * HD * H; i++) tmp[i] = t_rand_sym(&rng, 0.08f);
+            });
+            ADD_F32(Q4_RF_ROLE_GQA_O, (int32_t)l, H, NQ * HD, {
+                if (!spec->zero_trunk) for (uint32_t i = 0u; i < H * NQ * HD; i++) tmp[i] = t_rand_sym(&rng, 0.05f);
+            });
+        }
+    }
+    #undef ADD_F32
+
+    h.tensor_count     = nt;
+    h.tensor_table_off = Q4_RF_HEADER_BYTES;
+    const uint64_t tbl_sz  = (uint64_t)nt * sizeof(q4_rf_tensor_desc_t);
+    h.vocab_map_off    = (h.tensor_table_off + tbl_sz + 63ULL) & ~63ULL;
+    const uint64_t vmap_sz = (uint64_t)PV * 4ULL;
+    h.data_off         = (h.vocab_map_off + vmap_sz + 63ULL) & ~63ULL;
+
+    uint64_t cur = h.data_off;
+    for (uint32_t i = 0u; i < nt; i++) {
+        cur = (cur + 63ULL) & ~63ULL;
+        tds[i].file_offset = cur;
+        cur += tds[i].byte_size;
+    }
+    h.total_file_bytes = cur;
+
+    uint8_t *img = (uint8_t *)calloc(1u, (size_t)h.total_file_bytes);
+    if (!img) {
+        for (uint32_t i = 0u; i < nt; i++) free(blobs[i]);
+        free(tmp); free(vmap);
+        return -1;
+    }
+    for (uint32_t i = 0u; i < nt; i++) {
+        memcpy(img + tds[i].file_offset, blobs[i], (size_t)tds[i].byte_size);
+        free(blobs[i]);
+    }
+    q4_rf_sha256_buf(img + h.data_off, (size_t)(h.total_file_bytes - h.data_off), h.payload_sha256, NULL);
+    h.header_crc32 = q4_rf_crc32(0u, &h, offsetof(q4_rf_header_t, header_crc32));
+    memcpy(img, &h, sizeof(h));
+    memcpy(img + h.tensor_table_off, tds, (size_t)tbl_sz);
+    memcpy(img + h.vocab_map_off, vmap, (size_t)vmap_sz);
+
+    FILE *fp = fopen(path, "wb");
+    int wrc = -1;
+    if (fp) {
+        if (fwrite(img, 1u, (size_t)h.total_file_bytes, fp) == (size_t)h.total_file_bytes) wrc = 0;
+        fclose(fp);
+    }
+    free(img); free(tmp); free(vmap);
+    return wrc;
+}
+
+static void test_sampler_seed_cancel_desync_and_route_isolation(void) {
+    printf("[test] 14. Issue #108: top_k=0/100 + top_p=0.0001, step(seed), cancel desync & route_intent isolation...\n");
+
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/q4rf_issue108_%ld.q4rf", (long)getpid());
+    const tiny_q4rf_spec_t spec = { 200u, Q4_RF_QWEN35_EOS_TOKEN_ID, false, 0 };
+    uint32_t vmap[200];
+    CHECK(write_tiny_custom_q4rf(path, &spec, vmap) == 0, "write 200-vocab Q4RF model for #108 tests");
+
+    q4_reflex_cfg_t cfg;
+    q4_reflex_cfg_default(&cfg);
+    cfg.num_threads   = 2u;
+    cfg.verify_sha256 = true;
+    q4_reflex_engine_t *eng = NULL;
+    char err[256] = {0};
+    CHECK(q4_reflex_open(path, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+          "open 200-vocab Q4RF model");
+    if (!eng) { unlink(path); return; }
+
+    /* 14a. Full-range top_k (0, 100) + top_p (0.0001) at T=10.0 */
+    const int32_t prompt[3] = { (int32_t)vmap[1], (int32_t)vmap[4], (int32_t)vmap[5] };
+    float logits[200];
+    CHECK(q4_reflex_prefill(eng, prompt, 3u, logits, 200u) == Q4_RF_OK, "prefill 200-vocab model");
+
+    /* Identify exact greedy argmax and exact top-100 pruned set */
+    uint32_t best_idx = 0u;
+    for (uint32_t i = 1u; i < 200u; i++) {
+        if (logits[i] > logits[best_idx]) best_idx = i;
+    }
+    const int32_t greedy_tok = q4_reflex_pruned_to_canonical(eng, best_idx);
+
+    uint32_t order[200];
+    for (uint32_t i = 0u; i < 200u; i++) order[i] = i;
+    for (uint32_t i = 0u; i < 200u; i++) {
+        for (uint32_t j = i + 1u; j < 200u; j++) {
+            if (logits[order[j]] > logits[order[i]] ||
+                (logits[order[j]] == logits[order[i]] && order[j] < order[i])) {
+                uint32_t t = order[i]; order[i] = order[j]; order[j] = t;
+            }
+        }
+    }
+    bool in_top100[200];
+    memset(in_top100, 0, sizeof(in_top100));
+    for (uint32_t i = 0u; i < 100u; i++) in_top100[order[i]] = true;
+
+    bool top_p_k0_ok = true;
+    bool top_p_k100_ok = true;
+    for (uint64_t sd = 1ULL; sd <= 32ULL; sd++) {
+        q4_reflex_sample_cfg_t sc;
+        q4_reflex_sample_cfg_default(&sc);
+        sc.temperature = 10.0f;
+        sc.top_k       = 0u;
+        sc.top_p       = 0.0001f;
+        sc.seed        = sd * 100003ULL;
+
+        int32_t out_t = -1;
+        uint32_t ng = 0u;
+        q4_reflex_reset(eng);
+        if (q4_reflex_generate(eng, prompt, 3u, 1u, &sc, NULL, NULL, &out_t, &ng) != Q4_RF_OK ||
+            ng != 1u || out_t != greedy_tok) {
+            top_p_k0_ok = false;
+        }
+
+        sc.top_k = 100u;
+        out_t = -1; ng = 0u;
+        q4_reflex_reset(eng);
+        if (q4_reflex_generate(eng, prompt, 3u, 1u, &sc, NULL, NULL, &out_t, &ng) != Q4_RF_OK ||
+            ng != 1u || out_t != greedy_tok) {
+            top_p_k100_ok = false;
+        }
+    }
+
+    bool top_k100_only_ok = true;
+    int32_t first_k100 = -1;
+    uint32_t distinct_k100 = 0u;
+    for (uint64_t sd = 1ULL; sd <= 64ULL; sd++) {
+        q4_reflex_sample_cfg_t sc;
+        q4_reflex_sample_cfg_default(&sc);
+        sc.temperature = 5.0f;
+        sc.top_k       = 100u;
+        sc.top_p       = 1.0f;
+        sc.seed        = sd * 7919ULL;
+        int32_t out_t = -1;
+        uint32_t ng = 0u;
+        q4_reflex_reset(eng);
+        if (q4_reflex_generate(eng, prompt, 3u, 1u, &sc, NULL, NULL, &out_t, &ng) != Q4_RF_OK || ng != 1u) {
+            top_k100_only_ok = false;
+            continue;
+        }
+        int32_t pi = q4_reflex_canonical_to_pruned(eng, out_t);
+        if (pi < 0 || pi >= 200 || !in_top100[pi]) top_k100_only_ok = false;
+        if (first_k100 < 0) first_k100 = out_t;
+        else if (out_t != first_k100) distinct_k100++;
+    }
+    CHECK(top_p_k0_ok && top_p_k100_ok && top_k100_only_ok && distinct_k100 > 0u,
+          "rf_sample_pruned_idx honors top_p=0.0001 at T=10 for top_k=0 & top_k=100, and top_k=100 boundary");
+
+    /* 14b. q4_reflex_step() honors sample_opt->seed deterministically & differentiates across seeds */
+    bool step_seed_det = true;
+    int32_t step_first = -1;
+    uint32_t step_diff = 0u;
+    for (uint64_t sd = 1ULL; sd <= 24ULL; sd++) {
+        q4_reflex_sample_cfg_t sc;
+        q4_reflex_sample_cfg_default(&sc);
+        sc.temperature = 5.0f;
+        sc.top_k       = 0u;
+        sc.top_p       = 1.0f;
+        sc.seed        = 0x100000ULL + sd * 9973ULL;
+        int32_t t1 = -1, t2 = -1;
+        q4_reflex_reset(eng);
+        int r1 = q4_reflex_step(eng, prompt[0], &sc, NULL, 0u, &t1);
+        q4_reflex_reset(eng);
+        int r2 = q4_reflex_step(eng, prompt[0], &sc, NULL, 0u, &t2);
+        if (r1 != Q4_RF_OK || r2 != Q4_RF_OK || t1 != t2) step_seed_det = false;
+        if (step_first < 0) step_first = t1;
+        else if (t1 != step_first) step_diff++;
+    }
+    CHECK(step_seed_det && step_diff > 0u,
+          "q4_reflex_step() honors sample_opt->seed (deterministic per seed, varies across seeds)");
+
+    /* 14c. Mid-layer cancel marks active slot desynced until slot_reset/reset; other slots unaffected */
+    int32_t s1 = -1;
+    CHECK(q4_reflex_slot_create(eng, &s1) == Q4_RF_OK && s1 == 1, "create Slot 1 for desync isolation test");
+    (void)q4_reflex_slot_select(eng, 0);
+    q4_reflex_reset(eng);
+    CHECK(q4_reflex_prefill(eng, prompt, 2u, NULL, 0u) == Q4_RF_OK, "prefill Slot 0 before cancel");
+
+    /* Cancel BEFORE layer 0 mutates state -> slot must remain CLEAN */
+    test_layer_cancel_ctx_t l0_ctx;
+    memset(&l0_ctx, 0, sizeof(l0_ctx));
+    l0_ctx.eng = eng; l0_ctx.cancel_at_layer = 0u; l0_ctx.armed = true;
+    q4_reflex_set_layer_cb(eng, test_layer_cancel_cb, &l0_ctx);
+    int rc_l0 = q4_reflex_step(eng, prompt[2], NULL, NULL, 0u, NULL);
+    q4_reflex_set_layer_cb(eng, NULL, NULL);
+    q4_reflex_clear_cancel(eng);
+    int rc_after_l0 = q4_reflex_step(eng, prompt[2], NULL, NULL, 0u, NULL);
+    CHECK(rc_l0 == Q4_RF_ERR_CANCEL && rc_after_l0 == Q4_RF_OK,
+          "Cancel before layer 0 does not mark slot desynced");
+
+    /* Cancel at layer 1 AFTER layer 0 GDN mutated state -> slot MUST be marked desynced! */
+    test_layer_cancel_ctx_t l1_ctx;
+    memset(&l1_ctx, 0, sizeof(l1_ctx));
+    l1_ctx.eng = eng; l1_ctx.cancel_at_layer = 1u; l1_ctx.armed = true;
+    q4_reflex_set_layer_cb(eng, test_layer_cancel_cb, &l1_ctx);
+    int rc_l1 = q4_reflex_step(eng, prompt[0], NULL, NULL, 0u, NULL);
+    q4_reflex_set_layer_cb(eng, NULL, NULL);
+    q4_reflex_clear_cancel(eng);
+
+    int rc_dirty_step    = q4_reflex_step(eng, prompt[0], NULL, NULL, 0u, NULL);
+    int rc_dirty_prefill = q4_reflex_prefill(eng, prompt, 1u, NULL, 0u);
+    /* Slot 1 remains completely healthy while Slot 0 is desynced */
+    (void)q4_reflex_slot_select(eng, s1);
+    int rc_slot1_ok = q4_reflex_step(eng, prompt[0], NULL, NULL, 0u, NULL);
+    /* Switching back to Slot 0 still refuses until slot_reset */
+    (void)q4_reflex_slot_select(eng, 0);
+    int rc_still_dirty = q4_reflex_step(eng, prompt[0], NULL, NULL, 0u, NULL);
+    (void)q4_reflex_slot_reset(eng, 0);
+    int rc_clean_again = q4_reflex_step(eng, prompt[0], NULL, NULL, 0u, NULL);
+    CHECK(rc_l1 == Q4_RF_ERR_CANCEL &&
+          rc_dirty_step == Q4_RF_ERR_STATE && rc_dirty_prefill == Q4_RF_ERR_STATE &&
+          rc_slot1_ok == Q4_RF_OK && rc_still_dirty == Q4_RF_ERR_STATE &&
+          rc_clean_again == Q4_RF_OK,
+          "Mid-layer cancel marks only active slot desynced (Q4_RF_ERR_STATE) until slot_reset");
+
+    /* 14d. q4_reflex_route_intent clears stale cancel, preserves Slot 0 bit-exact, & 40x calls never ERR_CTX */
+    (void)q4_reflex_slot_select(eng, 0);
+    q4_reflex_reset(eng);
+    CHECK(q4_reflex_prefill(eng, prompt, 3u, NULL, 0u) == Q4_RF_OK, "prefill Slot 0 for route_intent baseline");
+    int32_t tok = prompt[2];
+    int32_t ref_cont[3];
+    float   ref_cont_logits[200];
+    for (int k = 0; k < 3; k++) {
+        CHECK(q4_reflex_step(eng, tok, NULL, (k == 2) ? ref_cont_logits : NULL, (k == 2) ? 200u : 0u, &tok) == Q4_RF_OK,
+              "baseline Slot 0 continuation");
+        ref_cont[k] = tok;
+    }
+
+    q4_reflex_reset(eng);
+    CHECK(q4_reflex_prefill(eng, prompt, 3u, NULL, 0u) == Q4_RF_OK, "replay Slot 0 prefix before route_intent");
+    /* Inject stale cancel flag before calling route_intent */
+    q4_reflex_cancel(eng);
+
+    const int32_t r_toks[Q4_RF_ROUTE_COUNT]   = { (int32_t)vmap[6], (int32_t)vmap[7], (int32_t)vmap[8], (int32_t)vmap[9] };
+    const int32_t h_toks[Q4_RF_HANDLE_COUNT]  = { (int32_t)vmap[10], (int32_t)vmap[11], (int32_t)vmap[12] };
+    bool route40_ok = true;
+    q4_rf_route_result_t rres;
+    /* 40 calls * 4 tokens = 160 > max_ctx (128): must NEVER leak pos or hit Q4_RF_ERR_CTX! */
+    for (int i = 0; i < 40; i++) {
+        int rrc = q4_reflex_route_intent(eng, prompt, 3u, r_toks, h_toks, false, &rres);
+        if (rrc != Q4_RF_OK || q4_reflex_router_validate_json(rres.json, NULL, NULL) != Q4_RF_OK) {
+            route40_ok = false;
+            break;
+        }
+    }
+    q4_reflex_slot_t s0_info;
+    (void)q4_reflex_slot_get_info(eng, 0, &s0_info);
+
+    tok = prompt[2];
+    int32_t got_cont[3];
+    float   got_cont_logits[200];
+    bool cont_ok = true;
+    for (int k = 0; k < 3; k++) {
+        if (q4_reflex_step(eng, tok, NULL, (k == 2) ? got_cont_logits : NULL, (k == 2) ? 200u : 0u, &tok) != Q4_RF_OK) {
+            cont_ok = false;
+        }
+        got_cont[k] = tok;
+    }
+    CHECK(route40_ok && q4_reflex_slot_active(eng) == 0 && s0_info.pos == 3u &&
+          cont_ok && memcmp(ref_cont, got_cont, sizeof(ref_cont)) == 0 &&
+          memcmp(ref_cont_logits, got_cont_logits, sizeof(ref_cont_logits)) == 0,
+          "q4_reflex_route_intent clears stale cancel, survives 40x calls (>max_ctx), & preserves Slot 0 bit-exact");
+
+    q4_reflex_close(eng);
+    unlink(path);
+}
+
+static void test_im_end_stop_and_repetition_guards(void) {
+    printf("[test] 15. Issue #96 & #87: <|im_end|> (248046) stop, custom stop, repeat_penalty & n-gram loop guard...\n");
+
+    char p_imend[256], p_rep1[256], p_cyc2[256];
+    snprintf(p_imend, sizeof(p_imend), "/tmp/q4rf_imend_%ld.q4rf", (long)getpid());
+    snprintf(p_rep1,  sizeof(p_rep1),  "/tmp/q4rf_rep1_%ld.q4rf",  (long)getpid());
+    snprintf(p_cyc2,  sizeof(p_cyc2),  "/tmp/q4rf_cyc2_%ld.q4rf",  (long)getpid());
+
+    uint32_t vmap[16];
+    const tiny_q4rf_spec_t s_imend = { 16u, Q4_RF_QWEN35_EOS_TOKEN_ID, true, 1 };
+    const tiny_q4rf_spec_t s_rep1  = { 16u, Q4_RF_QWEN35_EOS_TOKEN_ID, true, 2 };
+    const tiny_q4rf_spec_t s_cyc2  = { 16u, Q4_RF_QWEN35_EOS_TOKEN_ID, true, 3 };
+    CHECK(write_tiny_custom_q4rf(p_imend, &s_imend, vmap) == 0 &&
+          write_tiny_custom_q4rf(p_rep1,  &s_rep1,  vmap) == 0 &&
+          write_tiny_custom_q4rf(p_cyc2,  &s_cyc2,  vmap) == 0,
+          "write deterministic stop-token & repetition-loop Q4RF test models");
+
+    q4_reflex_cfg_t cfg;
+    q4_reflex_cfg_default(&cfg);
+    cfg.num_threads   = 1u;
+    cfg.verify_sha256 = true;
+    const int32_t prompt[1] = { (int32_t)vmap[1] };
+
+    /* 15a. Automatic <|im_end|> (248046) stop + ignore_eos override */
+    {
+        q4_reflex_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_reflex_open(p_imend, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+              "open <|im_end|> stop-token test model");
+        if (eng) {
+            int32_t out[16];
+            uint32_t ng = 0u;
+            /* Zero-initialized sample_cfg (backward-compat) MUST stop at <|im_end|> (248046) */
+            q4_reflex_sample_cfg_t sc_zero;
+            memset(&sc_zero, 0, sizeof(sc_zero));
+            int rc1 = q4_reflex_generate(eng, prompt, 1u, 16u, &sc_zero, NULL, NULL, out, &ng);
+            CHECK(rc1 == Q4_RF_OK && ng == 1u && out[0] == Q4_RF_QWEN35_IM_END_ID,
+                  "q4_reflex_generate() stops cleanly on <|im_end|> (248046) with 0-init config");
+
+            /* ignore_eos = true + disable_loop_guard = true runs all 16 tokens */
+            q4_reflex_reset(eng);
+            sc_zero.ignore_eos         = true;
+            sc_zero.disable_loop_guard = true;
+            ng = 0u;
+            int rc2 = q4_reflex_generate(eng, prompt, 1u, 16u, &sc_zero, NULL, NULL, out, &ng);
+            CHECK(rc2 == Q4_RF_OK && ng == 16u && out[0] == Q4_RF_QWEN35_IM_END_ID,
+                  "ignore_eos=true overrides <|im_end|> stop token");
+            q4_reflex_close(eng);
+        }
+    }
+
+    /* 15b. Single-token repetition loop guard (>= 8 repeats), custom stop_token_ids & repeat_penalty */
+    {
+        q4_reflex_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_reflex_open(p_rep1, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+              "open single-token repeat test model");
+        if (eng) {
+            int32_t out[32];
+            uint32_t ng = 0u;
+            q4_reflex_sample_cfg_t sc;
+            q4_reflex_sample_cfg_default(&sc);
+            int rc1 = q4_reflex_generate(eng, prompt, 1u, 32u, &sc, NULL, NULL, out, &ng);
+            CHECK(rc1 == Q4_RF_OK && ng == 8u && out[0] == (int32_t)vmap[4] && out[7] == (int32_t)vmap[4],
+                  "Loop guard terminates single-token infinite loop cleanly at 8 consecutive repeats");
+
+            /* Custom caller stop_token_ids stops immediately at 1 token */
+            q4_reflex_reset(eng);
+            sc.stop_token_ids[0] = (int32_t)vmap[4];
+            sc.n_stop_tokens     = 1u;
+            ng = 0u;
+            int rc2 = q4_reflex_generate(eng, prompt, 1u, 32u, &sc, NULL, NULL, out, &ng);
+            CHECK(rc2 == Q4_RF_OK && ng == 1u && out[0] == (int32_t)vmap[4],
+                  "Caller-configured stop_token_ids terminates generation immediately");
+
+            /* repeat_penalty > 1.0f penalizes vmap[4] (logit 2.0 -> 2.0/5.0=0.4 < 1.0) so step 1 picks vmap[5] */
+            q4_reflex_reset(eng);
+            q4_reflex_sample_cfg_default(&sc);
+            sc.repeat_penalty = 5.0f;
+            sc.repeat_last_n  = 16u;
+            ng = 0u;
+            int rc3 = q4_reflex_generate(eng, prompt, 1u, 4u, &sc, NULL, NULL, out, &ng);
+            CHECK(rc3 == Q4_RF_OK && ng == 4u &&
+                  out[0] == (int32_t)vmap[4] && out[1] == (int32_t)vmap[5],
+                  "repeat_penalty > 1.0f breaks greedy single-token repetition");
+            q4_reflex_close(eng);
+        }
+    }
+
+    /* 15c. Multi-token 2-cycle loop guard (A,B,A,B,A,B,A,B -> terminates at 8 tokens vs 32) */
+    {
+        q4_reflex_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_reflex_open(p_cyc2, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+              "open 2-token cycle test model");
+        if (eng) {
+            int32_t out[32];
+            uint32_t ng = 0u;
+            q4_reflex_sample_cfg_t sc;
+            q4_reflex_sample_cfg_default(&sc);
+            int rc1 = q4_reflex_generate(eng, prompt, 1u, 32u, &sc, NULL, NULL, out, &ng);
+            CHECK(rc1 == Q4_RF_OK && ng == 8u &&
+                  out[0] == (int32_t)vmap[4] && out[1] == (int32_t)vmap[5] &&
+                  out[6] == (int32_t)vmap[4] && out[7] == (int32_t)vmap[5],
+                  "N-gram cycle loop guard terminates 2-token loop cleanly at 4 consecutive repeats (8 tokens)");
+
+            q4_reflex_reset(eng);
+            sc.disable_loop_guard = true;
+            ng = 0u;
+            int rc2 = q4_reflex_generate(eng, prompt, 1u, 16u, &sc, NULL, NULL, out, &ng);
+            CHECK(rc2 == Q4_RF_OK && ng == 16u,
+                  "disable_loop_guard=true allows full 16-token run when explicitly requested");
+            q4_reflex_close(eng);
+        }
+    }
+
+    unlink(p_imend);
+    unlink(p_rep1);
+    unlink(p_cyc2);
+}
+
 int main(void) {
     printf("=== q4-reflex bare-metal ARM64 Tier-0 Reflex Runtime unit tests ===\n");
+    test_crc32_multithreaded_tsan();
     test_crypto_and_fp16();
     test_w4_q8_gemm_gemv_parity();
     test_gdn_and_rope_parity();
     test_gdn_l1d_tiled_parity_and_bench();
     test_q4rf_integrity_hybrid_parity_zeromalloc_and_pacer();
+    test_q8_misaligned_backend_clamp_and_caller_affinity();
+    test_sampler_seed_cancel_desync_and_route_isolation();
+    test_im_end_stop_and_repetition_guards();
     test_live_q4rf_smoke_if_present();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

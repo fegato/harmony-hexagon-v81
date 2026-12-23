@@ -17,6 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 static float box_w(q4_ocr_box_t b)  { return (b.x1 > b.x0) ? (b.x1 - b.x0) : 0.0f; }
 static float box_h(q4_ocr_box_t b)  { return (b.y1 > b.y0) ? (b.y1 - b.y0) : 0.0f; }
 static float box_cx(q4_ocr_box_t b) { return 0.5f * (b.x0 + b.x1); }
@@ -819,42 +825,48 @@ static uint32_t order_page_part(const uint32_t *ids, uint32_t n,
     uint32_t *spanning = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
     uint8_t  *is_span  = (uint8_t *)calloc((size_t)n, 1u);
     uint32_t  n_span   = 0u;
-    if (spanning && is_span) {
-        for (uint32_t idx = 0u; idx < n; idx++) {
-            const uint32_t id = ids[idx];
-            const q4_ocr_box_t eb = boxes[id];
-            uint32_t overlaps = 0u;
-            for (uint32_t c = 0u; c < n_cb; c++) {
-                const float ox1 = (eb.x1 < cb[c].x1) ? eb.x1 : cb[c].x1;
-                const float ox0 = (eb.x0 > cb[c].x0) ? eb.x0 : cb[c].x0;
-                if (ox1 - ox0 > 0.2f * hm) overlaps++;
+    if (!spanning || !is_span) {
+        free(cb);
+        free(gx0);
+        free(gx1);
+        free(spanning);
+        free(is_span);
+        return 0u;
+    }
+    for (uint32_t idx = 0u; idx < n; idx++) {
+        const uint32_t id = ids[idx];
+        const q4_ocr_box_t eb = boxes[id];
+        uint32_t overlaps = 0u;
+        for (uint32_t c = 0u; c < n_cb; c++) {
+            const float ox1 = (eb.x1 < cb[c].x1) ? eb.x1 : cb[c].x1;
+            const float ox0 = (eb.x0 > cb[c].x0) ? eb.x0 : cb[c].x0;
+            if (ox1 - ox0 > 0.2f * hm) overlaps++;
+        }
+        bool sp = (overlaps >= 2u);
+        if (!sp) {
+            const float cx = box_cx(eb);
+            bool in_gut = false;
+            for (uint32_t g = 0u; g < n_gut; g++) {
+                if (gx0[g] <= cx && cx <= gx1[g]) { in_gut = true; break; }
             }
-            bool sp = (overlaps >= 2u);
-            if (!sp) {
-                const float cx = box_cx(eb);
-                bool in_gut = false;
-                for (uint32_t g = 0u; g < n_gut; g++) {
-                    if (gx0[g] <= cx && cx <= gx1[g]) { in_gut = true; break; }
-                }
-                if (in_gut && box_w(eb) >= 1.2f * hm) {
-                    bool shares_y = false;
-                    for (uint32_t j = 0u; j < n; j++) {
-                        if (ids[j] == id) continue;
-                        q4_ocr_box_t ob = boxes[ids[j]];
-                        const float ym0 = (ob.y0 > eb.y0) ? ob.y0 : eb.y0;
-                        const float ym1 = (ob.y1 < eb.y1) ? ob.y1 : eb.y1;
-                        if (ym0 < ym1 || fabsf(box_cy(ob) - box_cy(eb)) < 0.5f * hm) {
-                            shares_y = true;
-                            break;
-                        }
+            if (in_gut && box_w(eb) >= 1.2f * hm) {
+                bool shares_y = false;
+                for (uint32_t j = 0u; j < n; j++) {
+                    if (ids[j] == id) continue;
+                    q4_ocr_box_t ob = boxes[ids[j]];
+                    const float ym0 = (ob.y0 > eb.y0) ? ob.y0 : eb.y0;
+                    const float ym1 = (ob.y1 < eb.y1) ? ob.y1 : eb.y1;
+                    if (ym0 < ym1 || fabsf(box_cy(ob) - box_cy(eb)) < 0.5f * hm) {
+                        shares_y = true;
+                        break;
                     }
-                    if (!shares_y) sp = true;
                 }
+                if (!shares_y) sp = true;
             }
-            if (sp) {
-                spanning[n_span++] = id;
-                is_span[idx]       = 1u;
-            }
+        }
+        if (sp) {
+            spanning[n_span++] = id;
+            is_span[idx]       = 1u;
         }
     }
     free(cb);
@@ -872,6 +884,14 @@ static uint32_t order_page_part(const uint32_t *ids, uint32_t n,
     uint32_t *rem    = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
     uint32_t *before = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
     uint32_t *after  = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    if (!rem || !before || !after) {
+        free(spanning);
+        free(is_span);
+        free(rem);
+        free(before);
+        free(after);
+        return 0u;
+    }
     uint32_t  n_rem  = 0u;
     for (uint32_t idx = 0u; idx < n; idx++) {
         if (!is_span[idx]) rem[n_rem++] = ids[idx];
@@ -879,25 +899,34 @@ static uint32_t order_page_part(const uint32_t *ids, uint32_t n,
     free(is_span);
 
     uint32_t pos = 0u;
-    for (uint32_t s = 0u; s < n_span; s++) {
+    bool ok = true;
+    for (uint32_t s = 0u; s < n_span && ok; s++) {
         const float sy = box_cy(boxes[spanning[s]]);
         uint32_t nb = 0u, na = 0u;
         for (uint32_t k = 0u; k < n_rem; k++) {
             if (box_cy(boxes[rem[k]]) < sy) before[nb++] = rem[k];
             else                            after[na++]  = rem[k];
         }
-        if (nb > 0u) pos += emit_band(before, nb, boxes, hm, dst + pos);
+        if (nb > 0u) {
+            const uint32_t w_b = emit_band(before, nb, boxes, hm, dst + pos);
+            if (w_b != nb) { ok = false; break; }
+            pos += w_b;
+        }
         dst[pos++] = spanning[s];
         memcpy(rem, after, (size_t)na * sizeof(uint32_t));
         n_rem = na;
     }
-    if (n_rem > 0u) pos += emit_band(rem, n_rem, boxes, hm, dst + pos);
+    if (ok && n_rem > 0u) {
+        const uint32_t w_r = emit_band(rem, n_rem, boxes, hm, dst + pos);
+        if (w_r != n_rem) ok = false;
+        else pos += w_r;
+    }
 
     free(spanning);
     free(rem);
     free(before);
     free(after);
-    return pos;
+    return ok ? pos : 0u;
 }
 
 int q4_ocr_order_lines(const q4_ocr_box_t *boxes,
@@ -913,16 +942,21 @@ int q4_ocr_order_lines(const q4_ocr_box_t *boxes,
     uint32_t *right = NULL, *left = NULL;
     uint32_t  nr = 0u, nl = 0u;
     if (split_spread(boxes, n_boxes, page_w, page_h, hm, &right, &nr, &left, &nl)) {
-        uint32_t p = order_page_part(right, nr, boxes, hm, out_order);
-        (void)order_page_part(left, nl, boxes, hm, out_order + p);
+        const uint32_t pr = order_page_part(right, nr, boxes, hm, out_order);
+        const uint32_t pl = (pr == nr) ? order_page_part(left, nl, boxes, hm, out_order + pr) : 0u;
         free(right);
         free(left);
+        if (pr != nr || pl != nl || (pr + pl) != n_boxes) return Q4_OCR_ERR_OOM;
         return Q4_OCR_OK;
     }
     uint32_t *all = (uint32_t *)malloc((size_t)n_boxes * sizeof(uint32_t));
     if (!all) return Q4_OCR_ERR_OOM;
     for (uint32_t i = 0u; i < n_boxes; i++) all[i] = i;
-    (void)order_page_part(all, n_boxes, boxes, hm, out_order);
+    const uint32_t wrote = order_page_part(all, n_boxes, boxes, hm, out_order);
     free(all);
-    return Q4_OCR_OK;
+    return (wrote == n_boxes) ? Q4_OCR_OK : Q4_OCR_ERR_OOM;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

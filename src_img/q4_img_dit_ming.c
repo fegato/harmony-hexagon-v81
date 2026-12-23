@@ -31,6 +31,12 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #define MING_DIT_DIM         3840u
 #define MING_DIT_MLP_DIM     10240u
 #define MING_DIT_HEADS       30u
@@ -87,6 +93,7 @@ typedef struct ming_blk_io {
     pthread_cond_t       job_cv;
     pthread_cond_t       done_cv;
     pthread_t            th;
+    bool                 initialized;
     bool                 running;
     bool                 stop;
     bool                 busy;
@@ -126,6 +133,7 @@ struct q4_img_ming_dit {
     uint32_t layer_count;  /* g_cnt: 1 (default single image) .. Q4_IMG_MING_MAX_LAYERS (8) */
 
     /* Canonical validated block index tables */
+    uint32_t           n_layers; /* 1..MING_DIT_N_LAYERS (30 for full Ming-Image-0.2-Design) */
     ming_blk_indices_t ctx_ref[MING_DIT_N_REFINER];
     ming_blk_indices_t noise_ref[MING_DIT_N_REFINER];
     ming_blk_indices_t layers[MING_DIT_N_LAYERS];
@@ -328,15 +336,24 @@ static void *ming_io_worker(void *arg) {
 static void ming_io_init(ming_blk_io_t *io) {
     memset(io, 0, sizeof(*io));
     io->job_dst_fd = -1;
-    pthread_mutex_init(&io->mu, NULL);
-    pthread_cond_init(&io->job_cv, NULL);
-    pthread_cond_init(&io->done_cv, NULL);
+    if (pthread_mutex_init(&io->mu, NULL) != 0) return;
+    if (pthread_cond_init(&io->job_cv, NULL) != 0) {
+        pthread_mutex_destroy(&io->mu);
+        return;
+    }
+    if (pthread_cond_init(&io->done_cv, NULL) != 0) {
+        pthread_cond_destroy(&io->job_cv);
+        pthread_mutex_destroy(&io->mu);
+        return;
+    }
+    io->initialized = true;
     if (pthread_create(&io->th, NULL, ming_io_worker, io) == 0) {
         io->running = true;
     }
 }
 
 static void ming_io_destroy(ming_blk_io_t *io) {
+    if (!io || !io->initialized) return;
     if (io->running) {
         pthread_mutex_lock(&io->mu);
         io->stop = true;
@@ -348,9 +365,11 @@ static void ming_io_destroy(ming_blk_io_t *io) {
     pthread_cond_destroy(&io->done_cv);
     pthread_cond_destroy(&io->job_cv);
     pthread_mutex_destroy(&io->mu);
+    io->initialized = false;
 }
 
 static int ming_io_wait(ming_blk_io_t *io) {
+    if (!io->initialized || !io->running) return io->last_rc;
     pthread_mutex_lock(&io->mu);
     while (io->busy) {
         pthread_cond_wait(&io->done_cv, &io->mu);
@@ -617,7 +636,11 @@ static int bind_ming_dit_globals(const q4_img_file_t *f, ming_dit_global_bind_t 
 
 bool q4_img_ming_dit_file_valid(const q4_img_file_t *dit_file) {
     if (!dit_file || dit_file->hdr.arch_id != (uint32_t)Q4_IMG_ARCH_MING_IMAGE_02) return false;
-    return (dit_file->tensor_count >= 451u &&
+    uint32_t nl = dit_file->hdr.n_single_layers;
+    if (nl == 0u) nl = MING_DIT_N_LAYERS;
+    if (nl > MING_DIT_N_LAYERS) return false;
+    const uint32_t min_tensors = 13u + 2u * 11u + 2u * 13u + nl * 13u; /* 451 for 30L */
+    return (dit_file->tensor_count >= min_tensors &&
             dit_file->hdr.hidden_size == MING_DIT_DIM &&
             dit_file->hdr.in_channels == 16u);
 }
@@ -649,7 +672,7 @@ int q4_img_ming_dit_create(const q4_img_file_t *dit_file,
     d->file        = dit_file;
     d->rpc         = rpc;
     d->dsp_t1_fd   = -1;
-    d->fb_thresh   = 0.08f; /* default FBCache threshold (<=0 disables) */
+    d->fb_thresh   = 0.0f;  /* disabled by default (#91); enable explicitly with > 0.0f */
     d->layer_count = 1u;    /* default single image (g_cnt=1) */
     slab_init(&d->ping[0]);
     slab_init(&d->ping[1]);
@@ -680,12 +703,17 @@ int q4_img_ming_dit_create(const q4_img_file_t *dit_file,
         if ((rc = load_bf16_pad_token_f32(dit_file, gb.x_pad_token, MING_DIT_DIM, &d->x_pad_token)) != Q4_IMG_OK) goto fail;
     }
 
-    /* Validate all 34 transformer blocks */
+    d->n_layers = (dit_file->hdr.n_single_layers > 0u &&
+                   dit_file->hdr.n_single_layers <= MING_DIT_N_LAYERS)
+                      ? dit_file->hdr.n_single_layers
+                      : MING_DIT_N_LAYERS;
+
+    /* Validate refiner + main transformer blocks (4 + d->n_layers, 34 for full 30L pack) */
     for (uint32_t i = 0u; i < MING_DIT_N_REFINER; i++) {
         if ((rc = bind_ming_block(dit_file, (int16_t)(1000 + i), false, -1,             &d->ctx_ref[i]))   != Q4_IMG_OK) goto fail;
         if ((rc = bind_ming_block(dit_file, (int16_t)(2000 + i), true,  (int32_t)i,     &d->noise_ref[i])) != Q4_IMG_OK) goto fail;
     }
-    for (uint32_t i = 0u; i < MING_DIT_N_LAYERS; i++) {
+    for (uint32_t i = 0u; i < d->n_layers; i++) {
         if ((rc = bind_ming_block(dit_file, (int16_t)i, true, (int32_t)(MING_DIT_N_REFINER + i), &d->layers[i])) != Q4_IMG_OK) goto fail;
     }
 
@@ -705,9 +733,7 @@ void q4_img_ming_dit_set_cache_budget_mb(q4_img_ming_dit_t *d, int32_t budget_mb
 
 void q4_img_ming_dit_set_fbcache_thresh(q4_img_ming_dit_t *d, float thresh) {
     if (!d) return;
-    if (thresh < 0.0f) d->fb_thresh = 0.0f; /* disabled */
-    else if (thresh == 0.0f) d->fb_thresh = 0.08f; /* default */
-    else d->fb_thresh = thresh;
+    d->fb_thresh = (thresh > 0.0f) ? thresh : 0.0f;
 }
 
 bool q4_img_ming_dit_has_layer_pad_tokens(const q4_img_ming_dit_t *d) {
@@ -1155,6 +1181,14 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
                                              &d->dsp_t1_buf, &d->dsp_t1_fd, &d->dsp_t1_va, &d->dsp_t1_va40) == Q4_IMG_OK &&
                     d->dsp_t1_buf && d->dsp_t1_va != 0ULL && !d->dsp_t1_va40) {
                     d->dsp_t1_cap = need_t1;
+                } else {
+                    if (d->dsp_t1_buf) {
+                        q4_img_fastrpc_free_buf(d->rpc, d->dsp_t1_buf, d->dsp_t1_fd, need_t1, d->dsp_t1_va40);
+                        d->dsp_t1_buf  = NULL;
+                        d->dsp_t1_fd   = -1;
+                        d->dsp_t1_va   = 0ULL;
+                        d->dsp_t1_va40 = false;
+                    }
                 }
             }
             if (d->dsp_t1_buf && d->dsp_t1_cap >= need_t1) {
@@ -1176,12 +1210,14 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
     int32_t     cur_fcid = -1;
     ming_blk_slab_t *cur_slab = acquire_target_slab(d, &blks[0], 0, &cur_rsrc, &cur_rfil, &cur_fcid);
     if (!cur_slab) { free(fb_u_pre0); free(fb_u_post0); free(fb_delta0); return Q4_IMG_ERR_OOM; }
-    bool io_inflight = false;
+    bool    io_inflight   = false;
+    int32_t inflight_fcid = -1;
     {
         int irc = ming_io_start(&d->io, f, blks[0].span_off, blks[0].span_bytes,
                                 cur_slab->host, cur_slab->fd, cur_rsrc, cur_rfil);
         if (irc != Q4_IMG_OK) { free(fb_u_pre0); free(fb_u_post0); free(fb_delta0); return irc; }
-        io_inflight = true;
+        io_inflight   = true;
+        inflight_fcid = cur_fcid;
     }
 
     int rc = Q4_IMG_OK;
@@ -1194,9 +1230,11 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
             const uint64_t tio0 = q4_img_now_ns();
             rc = ming_io_wait(&d->io);
             d->io_ms += (double)(q4_img_now_ns() - tio0) * 1e-6;
-            io_inflight = false;
+            const int32_t done_fcid = inflight_fcid;
+            io_inflight   = false;
+            inflight_fcid = -1;
             if (rc != Q4_IMG_OK) break;
-            if (cur_fcid >= 0) d->ram_cache[cur_fcid].loaded = true;
+            if (done_fcid >= 0) d->ram_cache[done_fcid].loaded = true;
         }
 
         /* 2. IMMEDIATELY prefetch block (b + 1) into ping[(b+1)&1] WHILE Hexagon runs block b! */
@@ -1211,7 +1249,8 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
             rc = ming_io_start(&d->io, f, blks[b + 1u].span_off, blks[b + 1u].span_bytes,
                                next_slab->host, next_slab->fd, next_rsrc, next_rfil);
             if (rc != Q4_IMG_OK) break;
-            io_inflight = true;
+            io_inflight   = true;
+            inflight_fcid = next_fcid;
         }
 
         /* 3. Execute block b on Hexagon v81 (fused 1-call s3_block) or CPU-ref fallback */
@@ -1298,13 +1337,13 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
             } else {
                 fprintf(stderr, "[q4-img] WARNING: adaLN DSP fallback to CPU at block %u (ad_rc=%d)\n", b, ad_rc);
             }
-            if (!block_done_dsp) {
-                /* Seamless mid-sequence fallback: sync T1 -> X_io before running CPU fallback */
-                memcpy(X_io, tb + off_x, x_bytes);
-                use_dsp = false;
-            }
         }
         if (!block_done_dsp) {
+            if (use_dsp && d->dsp_t1_buf) {
+                /* Seamless mid-sequence fallback (incl. cur_slab->dsp_va == 0ULL): sync T1 -> X_io */
+                memcpy(X_io, (const uint8_t *)d->dsp_t1_buf + off_x, x_bytes);
+                use_dsp = false;
+            }
             rc = run_ming_s3_block_cpu_from_slab(d, bi, cur_slab, X_io, n_tok, t_emb,
                                                  rope_cos, rope_sin, mask, io_pcycles);
         }
@@ -1358,9 +1397,11 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
     }
 
     if (io_inflight) {
-        if (ming_io_wait(&d->io) == Q4_IMG_OK && cur_fcid >= 0) {
-            d->ram_cache[cur_fcid].loaded = true;
+        if (ming_io_wait(&d->io) == Q4_IMG_OK && inflight_fcid >= 0) {
+            d->ram_cache[inflight_fcid].loaded = true;
         }
+        io_inflight   = false;
+        inflight_fcid = -1;
     }
 
     /* Download X_io ONCE from persistent T1 buffer after full block sequence */
@@ -1632,8 +1673,8 @@ int q4_img_ming_dit_step_vpred_layers(q4_img_ming_dit_t *d,
     d->glue_ms += (double)(q4_img_now_ns() - tg1) * 1e-6;
     if (rc != Q4_IMG_OK) { free(U); free(umask); return rc; }
 
-    /* 5. Run 30-layer main S3-DiT (blk=0..29) in-place on T1 with Path A/B + FBCache */
-    rc = run_ming_s3_sequence(d, d->layers, MING_DIT_N_LAYERS,
+    /* 5. Run main S3-DiT layers (blk=0..n_layers-1; 30L for full pack) in-place on T1 with Path A/B + FBCache */
+    rc = run_ming_s3_sequence(d, d->layers, d->n_layers,
                               U, n_tot, t_emb, ucos, usin, umask,
                               true, n_img, step_idx, total_steps, io_pcycles);
     free(ucos); free(usin); free(umask);
@@ -1762,3 +1803,7 @@ void q4_img_ming_dit_get_stream_stats(const q4_img_ming_dit_t *d, q4_img_stream_
     out->odirect_active     = (d->file && d->file->odirect_ok);
     out->dma40_active       = d->dma40_active;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

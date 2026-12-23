@@ -541,7 +541,10 @@ def strip_tashkeel(text: str) -> str:
 class TestWaraqaQ4OCR(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.ref_dir = packer.discover_ref_dir()
+        try:
+            cls.ref_dir = packer.discover_ref_dir()
+        except FileNotFoundError as exc:
+            raise unittest.SkipTest(str(exc)) from exc
         cls.q4ocr_path = THIS_DIR / "out" / "waraqa_v1_q8.q4ocr"
         cls.golden_path = THIS_DIR / "out" / "arabic_page_golden.json"
         if not cls.q4ocr_path.is_file():

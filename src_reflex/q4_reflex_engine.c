@@ -27,6 +27,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #define Q4_RF_PREFILL_CHUNK 16u
 
 typedef struct rf_weight_view {
@@ -77,6 +83,7 @@ typedef struct rf_layer_state {
 
 typedef struct rf_slot_state {
     bool              in_use;
+    bool              desynced;        /* true if mid-forward abort mutated layers without advancing pos */
     rf_layer_state_t *layers;          /* [num_layers] */
     uint32_t          pos;
     uint64_t          rng_state;
@@ -116,6 +123,9 @@ struct q4_reflex_engine {
     int32_t             active_slot;
     uint32_t            live_slots;
     rf_layer_state_t   *states;          /* alias to slots[active_slot].layers (O(1) swap) */
+    rf_layer_state_t   *router_layers;   /* dedicated isolated state for q4_reflex_route_intent() */
+    uint32_t            router_used_pos; /* high-water KV pos touched in router_layers */
+    bool                router_dirty;    /* true if router_layers needs reset before next route */
     uint32_t            max_ctx;
     uint32_t            pos;
 
@@ -259,10 +269,12 @@ void q4_reflex_cfg_default(q4_reflex_cfg_t *cfg) {
 void q4_reflex_sample_cfg_default(q4_reflex_sample_cfg_t *scfg) {
     if (!scfg) return;
     memset(scfg, 0, sizeof(*scfg));
-    scfg->temperature = 0.0f; /* deterministic greedy default */
-    scfg->top_k       = 0u;
-    scfg->top_p       = 1.0f;
-    scfg->seed        = 0x9E3779B97F4A7C15ULL;
+    scfg->temperature    = 0.0f; /* deterministic greedy default */
+    scfg->top_k          = 0u;
+    scfg->top_p          = 1.0f;
+    scfg->seed           = 0x9E3779B97F4A7C15ULL;
+    scfg->repeat_penalty = 0.0f;
+    scfg->repeat_last_n  = 64u;
 }
 
 static void rf_slot_free_layers(rf_layer_state_t *layers, uint32_t num_layers) {
@@ -339,7 +351,9 @@ static int rf_slot_alloc_layers(const q4_reflex_engine_t *eng,
     return Q4_RF_OK;
 }
 
-static void rf_slot_zero_layers(const q4_reflex_engine_t *eng, rf_layer_state_t *layers) {
+static void rf_slot_zero_layers_prefix(const q4_reflex_engine_t *eng,
+                                       rf_layer_state_t *layers,
+                                       uint32_t kv_pos_limit) {
     if (!eng || !layers) return;
     const q4_rf_header_t *h = &eng->hdr;
     const uint32_t C_ssm = 2u * h->gdn_k_heads * h->gdn_k_dim + h->gdn_v_heads * h->gdn_v_dim;
@@ -347,17 +361,24 @@ static void rf_slot_zero_layers(const q4_reflex_engine_t *eng, rf_layer_state_t 
     const size_t h_bytes = (h->gdn_conv_kernel > 1u)
                          ? ((size_t)C_ssm * (size_t)(h->gdn_conv_kernel - 1u) * sizeof(float))
                          : sizeof(float);
-    const size_t kv_el   = (size_t)eng->max_ctx * h->gqa_kv_heads * h->gqa_head_dim;
+    const uint32_t kv_rows = (kv_pos_limit < eng->max_ctx) ? kv_pos_limit : eng->max_ctx;
+    const size_t kv_el   = (size_t)kv_rows * h->gqa_kv_heads * h->gqa_head_dim;
 
     for (uint32_t l = 0u; l < h->num_layers; l++) {
         rf_layer_state_t *ls = &layers[l];
         if (ls->s_mat)       memset(ls->s_mat,       0, s_bytes);
         if (ls->conv_hist)   memset(ls->conv_hist,   0, h_bytes);
-        if (ls->k_cache_f16) memset(ls->k_cache_f16, 0, kv_el * sizeof(uint16_t));
-        if (ls->v_cache_f16) memset(ls->v_cache_f16, 0, kv_el * sizeof(uint16_t));
-        if (ls->k_cache_f32) memset(ls->k_cache_f32, 0, kv_el * sizeof(float));
-        if (ls->v_cache_f32) memset(ls->v_cache_f32, 0, kv_el * sizeof(float));
+        if (kv_el > 0u) {
+            if (ls->k_cache_f16) memset(ls->k_cache_f16, 0, kv_el * sizeof(uint16_t));
+            if (ls->v_cache_f16) memset(ls->v_cache_f16, 0, kv_el * sizeof(uint16_t));
+            if (ls->k_cache_f32) memset(ls->k_cache_f32, 0, kv_el * sizeof(float));
+            if (ls->v_cache_f32) memset(ls->v_cache_f32, 0, kv_el * sizeof(float));
+        }
     }
+}
+
+static void rf_slot_zero_layers(const q4_reflex_engine_t *eng, rf_layer_state_t *layers) {
+    rf_slot_zero_layers_prefix(eng, layers, eng->max_ctx);
 }
 
 /* =========================================================================
@@ -693,6 +714,17 @@ int q4_reflex_open(const char *q4rf_path,
     eng->pos         = 0u;
     eng->rng_state   = eng->slots[0].rng_state;
 
+    /* 6c. Pre-allocate isolated router scratch layers (demand-paged zero pages; 0 mallocs on route_intent) */
+    uint64_t router_bytes = 0ULL;
+    rc = rf_slot_alloc_layers(eng, &eng->router_layers, &router_bytes);
+    if (rc != Q4_RF_OK || !eng->router_layers) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM allocating router scratch state");
+        q4_reflex_close(eng);
+        return (rc != Q4_RF_OK) ? rc : Q4_RF_ERR_OOM;
+    }
+    eng->router_used_pos = 0u;
+    eng->router_dirty    = false;
+
     /* 7. Create mid-core pinned thread pool */
     eng->pool = q4_rf_tpool_create(eng->cfg.num_threads,
                                    eng->cfg.core_affinity_mask,
@@ -762,7 +794,7 @@ int q4_reflex_open(const char *q4rf_path,
         sz_gqa_q + 2u * sz_gqa_k + sz_gqa_o + 2u * sz_mlp +
         sz_att + 2u * sz_log + sz_sidx +
         eng->gemm_sc.a_q8_cap + eng->gemm_sc.a_scales_cap * sizeof(float) +
-        (size_t)eng->gemm_sc.max_threads * eng->gemm_sc.tile_stride);
+        (size_t)eng->gemm_sc.max_threads * eng->gemm_sc.tile_stride) + router_bytes;
 
     eng->load_ms = (double)(q4_reflex_now_ns() - t_load0) * 1e-6;
     *out_eng = eng;
@@ -814,6 +846,10 @@ void q4_reflex_close(q4_reflex_engine_t *eng) {
             eng->slots[s].in_use = false;
         }
     }
+    if (eng->router_layers) {
+        rf_slot_free_layers(eng->router_layers, eng->hdr.num_layers);
+        eng->router_layers = NULL;
+    }
     eng->states = NULL;
 
     free(eng->output_norm);
@@ -851,6 +887,7 @@ int q4_reflex_slot_create(q4_reflex_engine_t *eng, int32_t *out_slot_id) {
 
     rf_slot_state_t *slot = &eng->slots[free_idx];
     slot->in_use         = true;
+    slot->desynced       = false;
     slot->layers         = layers;
     slot->pos            = 0u;
     slot->rng_state      = Q4_RF_DEFAULT_RNG_SEED;
@@ -871,6 +908,7 @@ int q4_reflex_slot_reset(q4_reflex_engine_t *eng, int32_t slot_id) {
     if (!slot->in_use || !slot->layers) return Q4_RF_ERR_ARG;
 
     rf_slot_zero_layers(eng, slot->layers);
+    slot->desynced  = false;
     slot->pos       = 0u;
     slot->rng_state = Q4_RF_DEFAULT_RNG_SEED;
     if (slot_id == eng->active_slot) {
@@ -1083,6 +1121,11 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
     const bool     gqa_gt  = ((h->flags & Q4_RF_FLAG_GQA_GATED) != 0u);
     const uint32_t q_rows  = NQ * HD * (gqa_gt ? 2u : 1u);
 
+    if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS &&
+        eng->slots[eng->active_slot].desynced) {
+        rf_set_err(eng, "active slot state desynchronized after mid-forward abort; reset slot before continuing");
+        return Q4_RF_ERR_STATE;
+    }
     if (eng->pos + T > eng->max_ctx) {
         rf_set_err(eng, "context length exceeded");
         return Q4_RF_ERR_CTX;
@@ -1134,6 +1177,11 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
                                   lw->gdn_alpha.qtype, lw->gdn_alpha.data, eng->s_alpha, T, HV, H, false);
             if (rc != Q4_RF_OK) return rc;
 
+            /* Mark active slot desynced once recurrent GDN state mutation begins; cleared on full chunk commit */
+            if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS) {
+                eng->slots[eng->active_slot].desynced = true;
+            }
+
             /* L1D-cache-blocked tiled FP32 GDN recurrence across all T tokens & HV heads */
             q4_rf_gdn_chunk_f32(eng->pool, ls->s_mat, ls->conv_hist,
                                 eng->s_qkv, eng->s_z, eng->s_beta, eng->s_alpha,
@@ -1179,6 +1227,9 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
                 }
 
                 /* Append K and V to pre-allocated KV cache at cur_pos */
+                if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS) {
+                    eng->slots[eng->active_slot].desynced = true;
+                }
                 const size_t kv_off = (size_t)cur_pos * (size_t)NKV * (size_t)HD;
                 if (eng->cfg.kv_fp16) {
                     uint16_t *kd = ls->k_cache_f16 + kv_off;
@@ -1195,8 +1246,9 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
                 /* Causal GQA attention across [0 .. cur_pos] */
                 const uint32_t n_kv = cur_pos + 1u;
                 float *scores = eng->s_attn_scores;
+                const uint32_t gqa_div = (GQA_G > 0u) ? GQA_G : 1u;
                 for (uint32_t qh = 0u; qh < NQ; qh++) {
-                    const uint32_t kh = qh / GQA_G;
+                    const uint32_t kh = qh / gqa_div;
                     const float *qvec = qt + (size_t)qh * q_head_stride;
                     float *ovec = ot + (size_t)qh * HD;
 
@@ -1276,7 +1328,8 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
 
     eng->pos += T;
     if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS) {
-        eng->slots[eng->active_slot].pos = eng->pos;
+        eng->slots[eng->active_slot].pos      = eng->pos;
+        eng->slots[eng->active_slot].desynced = false;
     }
 
     /* 3. Final RMSNorm + LM Head on last token only */
@@ -1302,87 +1355,218 @@ static uint64_t rf_splitmix64(uint64_t *st) {
     return z ^ (z >> 31u);
 }
 
+static inline bool rf_logit_better(uint32_t a, uint32_t b, const float *logits) {
+    const float la = logits[a];
+    const float lb = logits[b];
+    if (la > lb) return true;
+    if (la < lb) return false;
+    const bool a_nan = isnan(la);
+    const bool b_nan = isnan(lb);
+    if (a_nan != b_nan) return b_nan; /* finite / non-NaN strictly beats NaN */
+    return a < b; /* deterministic tie-break: smaller index wins */
+}
+
+static inline bool rf_logit_worse(uint32_t a, uint32_t b, const float *logits) {
+    return rf_logit_better(b, a, logits);
+}
+
+static void rf_minheap_sift_down(uint32_t *heap, uint32_t n, uint32_t root, const float *logits) {
+    uint32_t cur = root;
+    for (;;) {
+        const uint32_t left = cur * 2u + 1u;
+        if (left >= n) break;
+        uint32_t worst = cur;
+        if (rf_logit_worse(heap[left], heap[worst], logits)) worst = left;
+        const uint32_t right = left + 1u;
+        if (right < n && rf_logit_worse(heap[right], heap[worst], logits)) worst = right;
+        if (worst == cur) break;
+        const uint32_t tmp = heap[cur];
+        heap[cur]   = heap[worst];
+        heap[worst] = tmp;
+        cur = worst;
+    }
+}
+
+static void rf_maxheap_sift_down(uint32_t *heap, uint32_t n, uint32_t root, const float *logits) {
+    uint32_t cur = root;
+    for (;;) {
+        const uint32_t left = cur * 2u + 1u;
+        if (left >= n) break;
+        uint32_t best = cur;
+        if (rf_logit_better(heap[left], heap[best], logits)) best = left;
+        const uint32_t right = left + 1u;
+        if (right < n && rf_logit_better(heap[right], heap[best], logits)) best = right;
+        if (best == cur) break;
+        const uint32_t tmp = heap[cur];
+        heap[cur]  = heap[best];
+        heap[best] = tmp;
+        cur = best;
+    }
+}
+
 static uint32_t rf_sample_pruned_idx(q4_reflex_engine_t *eng,
                                      const q4_reflex_sample_cfg_t *scfg) {
     const float   *logits = eng->s_logits;
     const uint32_t n      = eng->hdr.pruned_vocab_size;
+    if (n <= 1u) return 0u;
 
     if (!scfg || scfg->temperature <= 0.0f) {
         uint32_t best = 0u;
-        float    bv   = logits[0];
         for (uint32_t i = 1u; i < n; i++) {
-            if (logits[i] > bv) { bv = logits[i]; best = i; }
+            if (rf_logit_better(i, best, logits)) best = i;
         }
         return best;
     }
 
-    const float inv_t = 1.0f / scfg->temperature;
-    float max_l = logits[0];
-    for (uint32_t i = 1u; i < n; i++) {
-        if (logits[i] > max_l) max_l = logits[i];
-    }
+    const float inv_t    = 1.0f / scfg->temperature;
+    const bool use_top_k = (scfg->top_k > 0u && scfg->top_k < n);
+    const bool use_top_p = (scfg->top_p > 0.0f && scfg->top_p < 1.0f);
+    uint32_t *idx        = eng->s_sample_idx;
+    float    *prob       = eng->s_sample_prob;
 
-    uint32_t k = (scfg->top_k > 0u && scfg->top_k < n) ? scfg->top_k : n;
-    uint32_t *idx  = eng->s_sample_idx;
-    float    *prob = eng->s_sample_prob;
-
-    if (k < n && k <= 64u) {
-        /* Partial selection of top-k with zero malloc */
-        uint32_t filled = 0u;
-        for (uint32_t i = 0u; i < n; i++) {
-            const float v = logits[i];
-            if (filled < k) {
-                uint32_t p = filled++;
-                while (p > 0u && logits[idx[p - 1u]] < v) {
-                    idx[p] = idx[p - 1u];
-                    p--;
+    /* Path A: Full-range top-k (1 <= top_k < n), with optional exact top-p nucleus */
+    if (use_top_k) {
+        const uint32_t k = scfg->top_k;
+        if (k <= 64u) {
+            uint32_t filled = 0u;
+            for (uint32_t i = 0u; i < n; i++) {
+                if (filled < k) {
+                    uint32_t p = filled++;
+                    while (p > 0u && rf_logit_better(i, idx[p - 1u], logits)) {
+                        idx[p] = idx[p - 1u];
+                        p--;
+                    }
+                    idx[p] = i;
+                } else if (rf_logit_better(i, idx[k - 1u], logits)) {
+                    uint32_t p = k - 1u;
+                    while (p > 0u && rf_logit_better(i, idx[p - 1u], logits)) {
+                        idx[p] = idx[p - 1u];
+                        p--;
+                    }
+                    idx[p] = i;
                 }
-                idx[p] = i;
-            } else if (v > logits[idx[k - 1u]]) {
-                uint32_t p = k - 1u;
-                while (p > 0u && logits[idx[p - 1u]] < v) {
-                    idx[p] = idx[p - 1u];
-                    p--;
+            }
+        } else {
+            /* Zero-malloc O(n + k log k) min-heap selection + in-place descending heapsort */
+            for (uint32_t i = 0u; i < k; i++) idx[i] = i;
+            for (uint32_t p = k / 2u; p > 0u; p--) {
+                rf_minheap_sift_down(idx, k, p - 1u, logits);
+            }
+            for (uint32_t i = k; i < n; i++) {
+                if (rf_logit_better(i, idx[0], logits)) {
+                    idx[0] = i;
+                    rf_minheap_sift_down(idx, k, 0u, logits);
                 }
-                idx[p] = i;
+            }
+            for (uint32_t end = k; end > 1u; end--) {
+                const uint32_t tmp = idx[0];
+                idx[0]         = idx[end - 1u];
+                idx[end - 1u]  = tmp;
+                rf_minheap_sift_down(idx, end - 1u, 0u, logits);
             }
         }
-    } else {
-        k = n;
-        for (uint32_t i = 0u; i < n; i++) idx[i] = i;
+
+        const float max_l = logits[idx[0]];
+        if (!isfinite(max_l)) return idx[0];
+
+        double sum_p = 0.0;
+        for (uint32_t i = 0u; i < k; i++) {
+            const float li = logits[idx[i]];
+            const float p  = isfinite(li) ? expf((li - max_l) * inv_t) : 0.0f;
+            prob[i] = p;
+            sum_p += (double)p;
+        }
+        if (!(sum_p > 0.0)) return idx[0];
+
+        uint32_t eff_k = k;
+        double eff_sum = sum_p;
+        if (use_top_p) {
+            const double cutoff = (double)scfg->top_p * sum_p;
+            double cum = 0.0;
+            eff_k = 0u;
+            for (uint32_t i = 0u; i < k; i++) {
+                cum += (double)prob[i];
+                eff_k = i + 1u;
+                if (cum >= cutoff) break;
+            }
+            eff_sum = cum;
+        }
+
+        const double u = (double)(rf_splitmix64(&eng->rng_state) >> 11u) * (1.0 / 9007199254740992.0);
+        const double target = u * eff_sum;
+        double cum = 0.0;
+        for (uint32_t i = 0u; i < eff_k; i++) {
+            cum += (double)prob[i];
+            if (cum >= target) return idx[i];
+        }
+        return idx[eff_k - 1u];
     }
 
+    /* Path B/C: top_k disabled (0 or >= n) */
+    uint32_t best = 0u;
+    for (uint32_t i = 1u; i < n; i++) {
+        if (rf_logit_better(i, best, logits)) best = i;
+    }
+    const float max_l = logits[best];
+    if (!isfinite(max_l)) return best;
+
     double sum_p = 0.0;
-    for (uint32_t i = 0u; i < k; i++) {
-        float p = expf((logits[idx[i]] - max_l) * inv_t);
+    for (uint32_t i = 0u; i < n; i++) {
+        const float li = logits[i];
+        const float p  = isfinite(li) ? expf((li - max_l) * inv_t) : 0.0f;
         prob[i] = p;
         sum_p += (double)p;
     }
-    if (sum_p <= 0.0) return idx[0];
-
-    /* Optional top-p cutoff when sorted (k <= 64) */
-    uint32_t eff_k = k;
-    double eff_sum = sum_p;
-    if (scfg->top_p > 0.0f && scfg->top_p < 1.0f && k <= 64u) {
-        const double cutoff = (double)scfg->top_p * sum_p;
-        double cum = 0.0;
-        eff_k = 0u;
-        for (uint32_t i = 0u; i < k; i++) {
-            cum += (double)prob[i];
-            eff_k = i + 1u;
-            if (cum >= cutoff) break;
-        }
-        eff_sum = cum;
-    }
+    if (!(sum_p > 0.0)) return best;
 
     const double u = (double)(rf_splitmix64(&eng->rng_state) >> 11u) * (1.0 / 9007199254740992.0);
-    const double target = u * eff_sum;
-    double cum = 0.0;
-    for (uint32_t i = 0u; i < eff_k; i++) {
-        cum += (double)prob[i];
-        if (cum >= target) return idx[i];
+
+    if (!use_top_p) {
+        /* Path B: pure temperature sampling over all n tokens (0 sorts, 0 mallocs) */
+        const double target = u * sum_p;
+        double cum = 0.0;
+        for (uint32_t i = 0u; i < n; i++) {
+            cum += (double)prob[i];
+            if (cum >= target) return i;
+        }
+        return n - 1u;
     }
-    return idx[eff_k - 1u];
+
+    /* Path C: exact top-p nucleus over full vocabulary using O(n) max-heap + partial extract-max */
+    const double cutoff = (double)scfg->top_p * sum_p;
+    if ((double)prob[best] >= cutoff) {
+        return best;
+    }
+
+    for (uint32_t i = 0u; i < n; i++) idx[i] = i;
+    for (uint32_t p = n / 2u; p > 0u; p--) {
+        rf_maxheap_sift_down(idx, n, p - 1u, logits);
+    }
+
+    uint32_t heap_sz = n;
+    uint32_t eff_k   = 0u;
+    double   cum     = 0.0;
+    while (heap_sz > 0u) {
+        const uint32_t top = idx[0];
+        heap_sz--;
+        idx[0]       = idx[heap_sz];
+        idx[heap_sz] = top; /* extracted tokens sit at idx[n-1], idx[n-2], ..., idx[n-eff_k] */
+        if (heap_sz > 1u) {
+            rf_maxheap_sift_down(idx, heap_sz, 0u, logits);
+        }
+        cum += (double)prob[top];
+        eff_k++;
+        if (cum >= cutoff) break;
+    }
+
+    const double target = u * cum;
+    double acc = 0.0;
+    for (uint32_t j = 0u; j < eff_k; j++) {
+        const uint32_t tok = idx[n - 1u - j];
+        acc += (double)prob[tok];
+        if (acc >= target) return tok;
+    }
+    return idx[n - eff_k];
 }
 
 /* =========================================================================
@@ -1395,6 +1579,11 @@ int q4_reflex_prefill(q4_reflex_engine_t *eng,
                       float *out_logits_opt,
                       uint32_t logits_cap) {
     if (!eng || !token_ids || n_tokens == 0u) return Q4_RF_ERR_ARG;
+    if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS &&
+        eng->slots[eng->active_slot].desynced) {
+        rf_set_err(eng, "active slot state desynchronized after mid-forward abort; reset slot before continuing");
+        return Q4_RF_ERR_STATE;
+    }
     if (eng->pos + n_tokens > eng->max_ctx) {
         rf_set_err(eng, "prefill exceeds max_context_len");
         return Q4_RF_ERR_CTX;
@@ -1432,6 +1621,11 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
                    uint32_t logits_cap,
                    int32_t *out_next_token) {
     if (!eng) return Q4_RF_ERR_ARG;
+    if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS &&
+        eng->slots[eng->active_slot].desynced) {
+        rf_set_err(eng, "active slot state desynchronized after mid-forward abort; reset slot before continuing");
+        return Q4_RF_ERR_STATE;
+    }
     if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
         eng->cancel_aborts += 1ULL;
         return Q4_RF_ERR_CANCEL;
@@ -1447,6 +1641,9 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
         memcpy(out_logits_opt, eng->s_logits, (size_t)ncopy * sizeof(float));
     }
     if (out_next_token) {
+        if (sample_opt && sample_opt->seed != 0ULL) {
+            eng->rng_state = sample_opt->seed;
+        }
         const uint32_t pidx = rf_sample_pruned_idx(eng, sample_opt);
         *out_next_token = q4_reflex_pruned_to_canonical(eng, pidx);
     }
@@ -1491,6 +1688,96 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
     return Q4_RF_OK;
 }
 
+#define Q4_RF_GEN_HIST_CAP 256u
+
+static inline int32_t rf_hist_back(const int32_t hist[Q4_RF_GEN_HIST_CAP],
+                                   uint32_t count,
+                                   uint32_t back) {
+    return hist[(count - 1u - back) % Q4_RF_GEN_HIST_CAP];
+}
+
+static bool rf_is_stop_token(const q4_reflex_engine_t *eng,
+                             const q4_reflex_sample_cfg_t *scfg,
+                             int32_t tok) {
+    if (scfg && scfg->ignore_eos) return false;
+    if (eng->hdr.eos_token_id >= 0 && tok == eng->hdr.eos_token_id) {
+        return true;
+    }
+    /* Qwen3.5 ChatML uses <|im_end|> (248046) alongside <|endoftext|> (248044). */
+    if (eng->hdr.eos_token_id == Q4_RF_QWEN35_EOS_TOKEN_ID &&
+        tok == Q4_RF_QWEN35_IM_END_ID) {
+        return true;
+    }
+    if (scfg && scfg->n_stop_tokens > 0u) {
+        const uint32_t ns = (scfg->n_stop_tokens < Q4_RF_MAX_STOP_TOKENS)
+                          ? scfg->n_stop_tokens : Q4_RF_MAX_STOP_TOKENS;
+        for (uint32_t i = 0u; i < ns; i++) {
+            if (scfg->stop_token_ids[i] >= 0 && tok == scfg->stop_token_ids[i]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Detect degenerate single-token (>= 8 repeats) or 2..12-token cycle (>= 4 consecutive repeats). */
+static bool rf_detect_repetition_loop(const int32_t hist[Q4_RF_GEN_HIST_CAP], uint32_t count) {
+    const uint32_t avail = (count < Q4_RF_GEN_HIST_CAP) ? count : Q4_RF_GEN_HIST_CAP;
+    if (avail >= 8u) {
+        const int32_t last = rf_hist_back(hist, count, 0u);
+        bool all_same = true;
+        for (uint32_t i = 1u; i < 8u; i++) {
+            if (rf_hist_back(hist, count, i) != last) {
+                all_same = false;
+                break;
+            }
+        }
+        if (all_same) return true;
+    }
+    for (uint32_t period = 2u; period <= 12u; period++) {
+        if (avail < period * 4u) continue;
+        bool cyc = true;
+        for (uint32_t i = 0u; i < period * 3u; i++) {
+            if (rf_hist_back(hist, count, i) != rf_hist_back(hist, count, i + period)) {
+                cyc = false;
+                break;
+            }
+        }
+        if (cyc) return true;
+    }
+    return false;
+}
+
+static void rf_apply_repeat_penalty(q4_reflex_engine_t *eng,
+                                    const int32_t hist[Q4_RF_GEN_HIST_CAP],
+                                    uint32_t count,
+                                    float penalty,
+                                    uint32_t last_n) {
+    if (penalty <= 1.0f || !isfinite(penalty) || count == 0u) return;
+    uint32_t win = (last_n > 0u) ? last_n : 64u;
+    if (win > Q4_RF_GEN_HIST_CAP) win = Q4_RF_GEN_HIST_CAP;
+    if (win > count) win = count;
+
+    uint32_t seen[Q4_RF_GEN_HIST_CAP];
+    uint32_t n_seen = 0u;
+    const uint32_t pv = eng->hdr.pruned_vocab_size;
+
+    for (uint32_t b = 0u; b < win; b++) {
+        const int32_t ctok = rf_hist_back(hist, count, b);
+        const int32_t pidx = q4_reflex_canonical_to_pruned(eng, ctok);
+        if (pidx < 0 || (uint32_t)pidx >= pv) continue;
+        const uint32_t up = (uint32_t)pidx;
+        bool dup = false;
+        for (uint32_t j = 0u; j < n_seen; j++) {
+            if (seen[j] == up) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen[n_seen++] = up;
+        const float lv = eng->s_logits[up];
+        eng->s_logits[up] = (lv > 0.0f) ? (lv / penalty) : (lv * penalty);
+    }
+}
+
 int q4_reflex_generate(q4_reflex_engine_t *eng,
                        const int32_t *prompt_ids,
                        uint32_t n_prompt,
@@ -1504,16 +1791,27 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
     if (!eng || !prompt_ids || n_prompt == 0u) return Q4_RF_ERR_ARG;
 
     atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
-    if (sample_opt && sample_opt->seed != 0ULL) {
-        eng->rng_state = sample_opt->seed;
+    q4_reflex_sample_cfg_t step_scfg;
+    const q4_reflex_sample_cfg_t *step_scfg_ptr = NULL;
+    if (sample_opt) {
+        if (sample_opt->seed != 0ULL) {
+            eng->rng_state = sample_opt->seed;
+        }
+        step_scfg = *sample_opt;
+        step_scfg.seed = 0ULL; /* seeded once above; keep advancing RNG across steps */
+        step_scfg_ptr = &step_scfg;
     }
 
     int rc = q4_reflex_prefill(eng, prompt_ids, n_prompt, NULL, 0u);
     if (rc != Q4_RF_OK) return rc;
     if (max_new_tokens == 0u) return Q4_RF_OK;
 
+    int32_t  gen_hist[Q4_RF_GEN_HIST_CAP];
+    uint32_t gen_hist_count = 0u;
+    const bool enable_loop_guard = !(sample_opt && sample_opt->disable_loop_guard);
+
     uint32_t n_gen = 0u;
-    int32_t next_tok = q4_reflex_pruned_to_canonical(eng, rf_sample_pruned_idx(eng, sample_opt));
+    int32_t next_tok = q4_reflex_pruned_to_canonical(eng, rf_sample_pruned_idx(eng, step_scfg_ptr));
 
     for (uint32_t step = 0u; step < max_new_tokens; step++) {
         if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
@@ -1521,17 +1819,26 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
             return Q4_RF_ERR_CANCEL;
         }
         if (out_tokens) out_tokens[n_gen] = next_tok;
+        gen_hist[gen_hist_count % Q4_RF_GEN_HIST_CAP] = next_tok;
+        gen_hist_count++;
         n_gen++;
+
         if (cb_opt && !cb_opt(next_tok, step, cb_user)) break;
-        if (eng->hdr.eos_token_id >= 0 && next_tok == eng->hdr.eos_token_id) break;
+        if (rf_is_stop_token(eng, sample_opt, next_tok)) break;
+        if (enable_loop_guard && rf_detect_repetition_loop(gen_hist, gen_hist_count)) break;
         if (step + 1u >= max_new_tokens) break;
         if (eng->pos >= eng->max_ctx) break;
 
-        rc = q4_reflex_step(eng, next_tok, sample_opt, NULL, 0u, &next_tok);
+        rc = q4_reflex_step(eng, next_tok, NULL, NULL, 0u, NULL);
         if (rc != Q4_RF_OK) {
             if (out_n_generated) *out_n_generated = n_gen;
             return rc;
         }
+        if (sample_opt && sample_opt->repeat_penalty > 1.0f) {
+            rf_apply_repeat_penalty(eng, gen_hist, gen_hist_count,
+                                    sample_opt->repeat_penalty, sample_opt->repeat_last_n);
+        }
+        next_tok = q4_reflex_pruned_to_canonical(eng, rf_sample_pruned_idx(eng, step_scfg_ptr));
     }
 
     if (out_n_generated) *out_n_generated = n_gen;
@@ -1880,7 +2187,8 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
                            const int32_t handle_canon_toks[Q4_RF_HANDLE_COUNT],
                            bool enforce_none_for_local,
                            q4_rf_route_result_t *out_res) {
-    if (!eng || !prompt_ids || n_prompt == 0u || !route_canon_toks || !handle_canon_toks || !out_res) {
+    if (!eng || !eng->router_layers || !prompt_ids || n_prompt == 0u ||
+        !route_canon_toks || !handle_canon_toks || !out_res) {
         return Q4_RF_ERR_ARG;
     }
     memset(out_res, 0, sizeof(*out_res));
@@ -1889,18 +2197,42 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
     int rc = q4_reflex_router_init(&router, route_canon_toks, handle_canon_toks, enforce_none_for_local);
     if (rc != Q4_RF_OK) return rc;
 
+    /* Clear any stale cancel flag from a prior aborted request */
+    atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+
     const uint64_t t0 = q4_reflex_now_ns();
 
-    /* 1. Prefill prompt on active slot (strictly 0 mallocs; honors atomic cancel) */
+    /* Isolate routing on dedicated pre-allocated router_layers so caller's active slot is
+     * NEVER corrupted/mutated and repeated route calls never leak tokens or allocate heap. */
+    rf_layer_state_t *const saved_states = eng->states;
+    const uint32_t          saved_pos    = eng->pos;
+    const uint64_t          saved_rng    = eng->rng_state;
+    const int32_t           saved_slot   = eng->active_slot;
+
+    if (eng->router_dirty) {
+        rf_slot_zero_layers_prefix(eng, eng->router_layers, eng->router_used_pos);
+        eng->router_used_pos = 0u;
+        eng->router_dirty    = false;
+    }
+    eng->states      = eng->router_layers;
+    eng->pos         = 0u;
+    eng->active_slot = -1;
+
+    uint32_t touch_pos = n_prompt + 1u;
+    if (touch_pos > eng->max_ctx) touch_pos = eng->max_ctx;
+    eng->router_dirty = true;
+    if (touch_pos > eng->router_used_pos) eng->router_used_pos = touch_pos;
+
+    /* 1. Prefill prompt on isolated router scratch (strictly 0 mallocs; honors atomic cancel) */
     rc = q4_reflex_prefill(eng, prompt_ids, n_prompt, NULL, 0u);
-    if (rc != Q4_RF_OK) return rc;
+    if (rc != Q4_RF_OK) goto cleanup;
 
     /* 2. Constrained route token selection */
     rc = q4_reflex_router_mask_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size);
-    if (rc != Q4_RF_OK) return rc;
+    if (rc != Q4_RF_OK) goto cleanup;
     int32_t route_tok = -1;
     rc = q4_reflex_router_step_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size, &route_tok);
-    if (rc != Q4_RF_OK) return rc;
+    if (rc != Q4_RF_OK) goto cleanup;
 
     /* 3. Constrained handle token selection (fast-path "none" for local non-MCP routes if requested) */
     int32_t handle_tok = handle_canon_toks[Q4_RF_HANDLE_NONE];
@@ -1910,18 +2242,18 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
         router.stage       = Q4_RF_RSTAGE_DONE;
     } else {
         rc = q4_reflex_step(eng, route_tok, NULL, NULL, 0u, NULL);
-        if (rc != Q4_RF_OK) return rc;
+        if (rc != Q4_RF_OK) goto cleanup;
         rc = q4_reflex_router_mask_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size);
-        if (rc != Q4_RF_OK) return rc;
+        if (rc != Q4_RF_OK) goto cleanup;
         rc = q4_reflex_router_step_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size, &handle_tok);
-        if (rc != Q4_RF_OK) return rc;
+        if (rc != Q4_RF_OK) goto cleanup;
     }
 
     /* 4. Zero-alloc strict JSON formatting + self-validation */
     rc = q4_reflex_router_format_json(&router, out_res->json, sizeof(out_res->json));
-    if (rc != Q4_RF_OK) return rc;
+    if (rc != Q4_RF_OK) goto cleanup;
     rc = q4_reflex_router_validate_json(out_res->json, NULL, NULL);
-    if (rc != Q4_RF_OK) return rc;
+    if (rc != Q4_RF_OK) goto cleanup;
 
     out_res->route           = router.route;
     out_res->handle          = router.handle;
@@ -1930,5 +2262,15 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
     out_res->route_prob      = router.route_prob;
     out_res->handle_prob     = router.handle_prob;
     out_res->elapsed_ms      = (double)(q4_reflex_now_ns() - t0) * 1e-6;
-    return Q4_RF_OK;
+
+cleanup:
+    eng->states      = saved_states;
+    eng->pos         = saved_pos;
+    eng->rng_state   = saved_rng;
+    eng->active_slot = saved_slot;
+    return rc;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

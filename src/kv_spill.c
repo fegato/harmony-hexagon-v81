@@ -215,6 +215,7 @@ struct q4_kv_cache {
     uint64_t  stat_ram_hits;
     uint64_t  stat_disk_read_bytes;
     uint64_t  stat_disk_write_bytes;
+    bool      mu_init;
     pthread_mutex_t mu;
 };
 
@@ -514,6 +515,7 @@ q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
     }
     for (uint32_t i = 0; i < kv->max_ram_slots; i++) kv->ram_owner[i] = Q4_KV_INVALID_U32;
     pthread_mutex_init(&kv->mu, NULL);
+    kv->mu_init = true;
     return kv;
 }
 
@@ -534,7 +536,9 @@ void q4_kv_destroy(q4_kv_cache_t *kv) {
     if (kv->owns_spill_file && kv->spill_path[0]) {
         (void)unlink(kv->spill_path);
     }
-    pthread_mutex_destroy(&kv->mu);
+    if (kv->mu_init) {
+        pthread_mutex_destroy(&kv->mu);
+    }
     free(kv);
 }
 
@@ -741,30 +745,34 @@ int q4_kv_put_page_planar(q4_kv_cache_t *kv, uint32_t layer, uint32_t page_idx,
     kv_page_meta_t *m = &kv->pages[pid];
 
     if (spill_immediately) {
-        /* Direct 0-extra-RAM UFS spill path used by Q4_MB_FLAG_KV_EVICT (DSP Hot Ring owns RAM!) */
+        /* Direct 0-extra-RAM UFS spill path used by Q4_MB_FLAG_KV_EVICT (DSP Hot Ring owns RAM!).
+         * Perform all I/O BEFORE releasing the resident RAM slot so any open/pwrite failure
+         * leaves the resident page intact instead of corrupting m->ram_slot = 0xFFFFFFFF. */
+        if (ensure_spill_file(kv) != 0) {
+            pthread_mutex_unlock(&kv->mu);
+            return -1;
+        }
+        const bool alloc_new_off = (m->disk_off == UINT64_MAX);
+        const uint64_t target_off = alloc_new_off ? kv->next_disk_off : m->disk_off;
+        kv_pack_planar_into_page(kv, kv->io_scratch,
+                                 (const uint8_t *)k_in,
+                                 (const uint8_t *)v_in,
+                                 (const uint8_t *)s_in,
+                                 valid_toks);
+        if (kv_pwrite_page(kv, target_off, kv->io_scratch) != 0) {
+            pthread_mutex_unlock(&kv->mu);
+            return -1;
+        }
+        if (alloc_new_off) {
+            m->disk_off = target_off;
+            kv->next_disk_off += (uint64_t)kv->page_disk_bytes;
+        }
         if (m->state == KV_PG_RESIDENT) {
             uint32_t s = m->ram_slot;
             lru_remove(kv, pid);
             if (s < kv->alloc_ram_slots) kv->ram_owner[s] = Q4_KV_INVALID_U32;
             m->ram_slot = Q4_KV_INVALID_U32;
             if (kv->resident_count > 0u) kv->resident_count--;
-        }
-        if (ensure_spill_file(kv) != 0) {
-            pthread_mutex_unlock(&kv->mu);
-            return -1;
-        }
-        if (m->disk_off == UINT64_MAX) {
-            m->disk_off = kv->next_disk_off;
-            kv->next_disk_off += (uint64_t)kv->page_disk_bytes;
-        }
-        kv_pack_planar_into_page(kv, kv->io_scratch,
-                                 (const uint8_t *)k_in,
-                                 (const uint8_t *)v_in,
-                                 (const uint8_t *)s_in,
-                                 valid_toks);
-        if (kv_pwrite_page(kv, m->disk_off, kv->io_scratch) != 0) {
-            pthread_mutex_unlock(&kv->mu);
-            return -1;
         }
         if (m->state != KV_PG_SPILLED) {
             kv->spilled_count++;

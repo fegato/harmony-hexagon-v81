@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* q4_dsp_internal.h - Internal module interfaces for libq4_dsp_skel.so (Hexagon v81)
  * and portable host-ref parity library (libq4_host_ref.so / test_golden_host).
  * Bound directly to canonical C11 ABI headers include/q4_format.h & include/q4_ipc.h.
@@ -1085,7 +1086,10 @@ typedef struct q4_engine_ctx_s {
         uint32_t              slot_gdn_f16_banned[Q4_AGENT_MAX_SLOTS];
         uint8_t               slot_initialized[Q4_AGENT_MAX_SLOTS];
         uint8_t               saved_legacy_valid;
+        uint32_t              last_layer;
         q4_qsa_idx_state_t    saved_legacy_idx[Q4_QSA_LAYERS + 1u];
+        q4_verify_shadow_t    slot_shadow[Q4_AGENT_MAX_SLOTS];
+        q4_verify_shadow_t    saved_legacy_shadow;
         float                *mb_scratch;     /* [cap_k * (8192 + 4160 + 4096)] lazy microbatch scratch */
     } agent_rt;
     /* EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter runtime (0 B heap when unloaded!). */

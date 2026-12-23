@@ -31,7 +31,16 @@ static inline uint16_t bridge_rd_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+static inline int bridge_is_pow2_u32(uint32_t x) {
+    return x != 0u && (x & (x - 1u)) == 0u;
+}
+
+static inline int bridge_range_within(size_t off, size_t len, size_t limit) {
+    return off <= limit && len <= limit - off;
+}
+
 static void bridge_fwht_inplace(float *x, uint32_t blk, uint32_t n_blocks) {
+    if (blk <= 1u || !bridge_is_pow2_u32(blk)) return;
     const float inv = 1.0f / sqrtf((float)blk);
     for (uint32_t b = 0u; b < n_blocks; ++b) {
         float *p = x + (size_t)b * blk;
@@ -53,6 +62,7 @@ static void bridge_fwht_inplace(float *x, uint32_t blk, uint32_t n_blocks) {
  * Bit-identical butterfly order to applying bridge_fwht_inplace per column,
  * with zero malloc, zero transpose, and stride-1 SIMD vectorization over n_cols. */
 static void bridge_fwht_cols_contiguous(float *out, uint32_t n_rows, uint32_t n_cols, uint32_t blk) {
+    if (blk <= 1u || !bridge_is_pow2_u32(blk) || (n_rows % blk) != 0u) return;
     const float inv = 1.0f / sqrtf((float)blk);
     const uint32_t n_blk = n_rows / blk;
     for (uint32_t rb = 0u; rb < n_blk; ++rb) {
@@ -99,14 +109,17 @@ static inline float bridge_rudin_shapiro_sign(uint32_t i) {
     return (__builtin_popcount(i & (i >> 1)) & 1) ? -1.0f : 1.0f;
 }
 
-/* Exact tile-once FITQ32 matrix dequant (bit-identical to q4_dequant_row_ref). */
+/* Exact tile-once FITQ32 matrix dequant (bit-identical to q4_dequant_row_ref).
+ * If max_bytes > 0, enforces strict bounds checks on header, tiles, srow, and sign masks. */
 static int dequant_fitq32_impl(
     const uint8_t *base,
+    size_t max_bytes,
     uint32_t n_rows,
     uint32_t n_cols,
     float *out,
     int parallel_inner
 ) {
+    if (max_bytes > 0u && max_bytes < sizeof(q4_fitq_mat_hdr_t)) return Q4_ERR_INVALID_ARG;
     q4_fitq_mat_hdr_t hdr;
     memcpy(&hdr, base, sizeof(hdr));
     if (hdr.magic != Q4_FITQ_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
@@ -114,10 +127,52 @@ static int dequant_fitq32_impl(
     const uint32_t nw = fitq_tile_words((int)hdr.code_id);
     if (nw == 0u || (n_cols & 15u) != 0u) return Q4_ERR_INVALID_ARG;
 
-    const uint8_t *in_signs  = (hdr.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (base + hdr.insign_off)  : NULL;
-    const uint8_t *out_signs = (hdr.flags & Q4_FITQ_FLAG_OUT_SIGNS) ? (base + hdr.outsign_off) : NULL;
+    /* FWHT block sizes MUST be 0, 1, or a power of two dividing the dimension */
+    if (hdr.rot_in > 1u) {
+        if (!bridge_is_pow2_u32(hdr.rot_in) || (n_cols % hdr.rot_in) != 0u) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    if (hdr.rot_out > 1u) {
+        if (!bridge_is_pow2_u32(hdr.rot_out) || (n_rows % hdr.rot_out) != 0u) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+
     const uint32_t n_kt = n_cols >> 4;
     const uint32_t n_rg = (n_rows + 15u) >> 4;
+    const uint32_t n_bands = (n_rows + 511u) >> 9;
+    const size_t tiles_bytes = (size_t)n_bands * (size_t)n_kt * (size_t)nw * 32u * sizeof(uint32_t);
+    const size_t srow_bytes  = (size_t)n_rows * 2u;
+    const size_t insign_bytes = ((size_t)n_cols + 7u) >> 3;
+    const size_t outsign_bytes = ((size_t)n_rows + 7u) >> 3;
+
+    if (hdr.tiles_off < sizeof(hdr) || (hdr.tiles_off & 3u) != 0u || hdr.srow_off < sizeof(hdr)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if ((hdr.flags & Q4_FITQ_FLAG_IN_SIGNS) && hdr.insign_off < sizeof(hdr)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if ((hdr.flags & Q4_FITQ_FLAG_OUT_SIGNS) && hdr.outsign_off < sizeof(hdr)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (max_bytes > 0u) {
+        if (!bridge_range_within((size_t)hdr.tiles_off, tiles_bytes, max_bytes) ||
+            !bridge_range_within((size_t)hdr.srow_off, srow_bytes, max_bytes)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if ((hdr.flags & Q4_FITQ_FLAG_IN_SIGNS) &&
+            !bridge_range_within((size_t)hdr.insign_off, insign_bytes, max_bytes)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if ((hdr.flags & Q4_FITQ_FLAG_OUT_SIGNS) &&
+            !bridge_range_within((size_t)hdr.outsign_off, outsign_bytes, max_bytes)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+
+    const uint8_t *in_signs  = (hdr.flags & Q4_FITQ_FLAG_IN_SIGNS)  ? (base + hdr.insign_off)  : NULL;
+    const uint8_t *out_signs = (hdr.flags & Q4_FITQ_FLAG_OUT_SIGNS) ? (base + hdr.outsign_off) : NULL;
     const uint32_t *tiles_base = (const uint32_t *)(base + hdr.tiles_off);
     const uint8_t *srow_base   = base + hdr.srow_off;
     const int32_t c256         = hdr.c256;
@@ -131,13 +186,13 @@ static int dequant_fitq32_impl(
         const uint32_t lane = rg & 31u;
         const uint32_t *bt  = tiles_base + (size_t)band * n_kt * nw * 32u;
 
-        float sc[16];
+        float sc[16] = {0};
         for (uint32_t r = 0u; r < n_r; ++r) {
             const float sr = q4_f16_to_f32_bits(bridge_rd_u16(srow_base + (size_t)(row0 + r) * 2u));
             sc[r] = hdr.unit_f32 * sr * (1.0f / 256.0f);
         }
 
-        uint8_t tile_u8[256];
+        uint8_t tile_u8[256] = {0};
         for (uint32_t kt = 0u; kt < n_kt; ++kt) {
             fitq_decode_tile32_lane(bt + (size_t)kt * nw * 32u, lane, code_id, tile_u8, NULL);
             const uint32_t col0 = kt << 4;
@@ -214,6 +269,7 @@ static int dequant_matrix_impl(
     uint32_t qmode,
     int8_t scale_exp_bias,
     const uint8_t *base,
+    size_t max_bytes,
     const uint32_t *plane_off,
     uint32_t n_rows,
     uint32_t n_cols,
@@ -226,7 +282,7 @@ static int dequant_matrix_impl(
     if (!base || !out || n_rows == 0u || n_cols == 0u) return Q4_ERR_INVALID_ARG;
 
     if (layout_mode == Q4_LAYOUT_HVX_FITQ32) {
-        return dequant_fitq32_impl(base, n_rows, n_cols, out, parallel_inner);
+        return dequant_fitq32_impl(base, max_bytes, n_rows, n_cols, out, parallel_inner);
     }
 
     float signs[128];
@@ -278,6 +334,27 @@ static int dequant_matrix_impl(
     return err;
 }
 
+int q4_bridge_dequant_matrix_bounded(
+    uint16_t qtype,
+    uint8_t layout_mode,
+    uint32_t qmode,
+    int8_t scale_exp_bias,
+    const uint8_t *base,
+    size_t max_bytes,
+    const uint32_t *plane_off,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint16_t fwht_block_size,
+    uint32_t sign_mode,
+    uint32_t fwht_seed,
+    float *out
+) {
+    if (max_bytes == 0u) return Q4_ERR_INVALID_ARG;
+    return dequant_matrix_impl(qtype, layout_mode, qmode, scale_exp_bias, base, max_bytes,
+                               plane_off, n_rows, n_cols, fwht_block_size, sign_mode,
+                               fwht_seed, out, 1);
+}
+
 int q4_bridge_dequant_matrix(
     uint16_t qtype,
     uint8_t layout_mode,
@@ -292,7 +369,7 @@ int q4_bridge_dequant_matrix(
     uint32_t fwht_seed,
     float *out
 ) {
-    return dequant_matrix_impl(qtype, layout_mode, qmode, scale_exp_bias, base, plane_off,
+    return dequant_matrix_impl(qtype, layout_mode, qmode, scale_exp_bias, base, 0u, plane_off,
                                n_rows, n_cols, fwht_block_size, sign_mode, fwht_seed, out, 1);
 }
 
@@ -348,15 +425,15 @@ int q4_bridge_dequant_layer_experts(
 
         int rc1 = dequant_matrix_impl(
             s->gate_qtype, s->layout_mode, qmode, s->scale_exp_bias,
-            ebase + s->gate_off, s->gate_plane_off, moe_inter, hidden_size,
+            ebase + s->gate_off, 0u, s->gate_plane_off, moe_inter, hidden_size,
             fwht_gu, sign_mode, s->fwht_seed, gu_dst, 0);
         int rc2 = dequant_matrix_impl(
             s->up_qtype, s->layout_mode, qmode, s->scale_exp_bias,
-            ebase + s->up_off, s->up_plane_off, moe_inter, hidden_size,
+            ebase + s->up_off, 0u, s->up_plane_off, moe_inter, hidden_size,
             fwht_gu, sign_mode, s->fwht_seed, gu_dst + half_gu, 0);
         int rc3 = dequant_matrix_impl(
             s->down_qtype, s->layout_mode, qmode, s->scale_exp_bias,
-            ebase + s->down_off, s->down_plane_off, hidden_size, moe_inter,
+            ebase + s->down_off, 0u, s->down_plane_off, hidden_size, moe_inter,
             fwht_dn, sign_mode, s->fwht_seed, dn_dst, 0);
         if (rc1 != Q4_OK) err |= rc1;
         if (rc2 != Q4_OK) err |= rc2;

@@ -686,8 +686,16 @@ def _ensure_required_ids_in_vmap(
 # =============================================================================
 
 def _pad_ascii32(text: str) -> bytes:
-    raw = text.encode("utf-8")[:31]
-    return raw.ljust(32, b"\x00")
+    """Truncate UTF-8 string cleanly at codepoint boundaries (<= 31 bytes) and NUL-pad to 32 bytes."""
+    parts: list[bytes] = []
+    total = 0
+    for ch in text:
+        cb = ch.encode("utf-8")
+        if total + len(cb) > 31:
+            break
+        parts.append(cb)
+        total += len(cb)
+    return b"".join(parts).ljust(32, b"\x00")
 
 
 def layer_is_gqa(layer_idx: int, gqa_layer_mask: int, full_attn_interval: int) -> bool:
@@ -948,6 +956,12 @@ def verify_q4rf_file(path: Path, *, check_sha256: bool = True, check_tensor_crc3
 
         if magic != Q4_RF_MAGIC or version != Q4_RF_FMT_VERSION or header_bytes != Q4_RF_HEADER_BYTES:
             raise ValueError(f"Invalid Q4RF header: magic=0x{magic:08x} ver={version} hdr={header_bytes}")
+        if not (0 < num_layers <= Q4_RF_MAX_LAYERS):
+            raise ValueError(f"Invalid num_layers={num_layers} (must be 1..{Q4_RF_MAX_LAYERS})")
+        if not (0 < tensor_count <= Q4_RF_MAX_TENSORS):
+            raise ValueError(f"Invalid tensor_count={tensor_count} (must be 1..{Q4_RF_MAX_TENSORS})")
+        if not (0 < pruned_vocab_size <= vocab_size):
+            raise ValueError(f"Invalid vocab dimensions: pruned={pruned_vocab_size} vocab={vocab_size}")
         if total_file_bytes != fsize:
             raise ValueError(f"File size mismatch: header={total_file_bytes} actual={fsize}")
         if data_off < Q4_RF_HEADER_BYTES or data_off > total_file_bytes:
@@ -957,9 +971,11 @@ def verify_q4rf_file(path: Path, *, check_sha256: bool = True, check_tensor_crc3
         if tensor_table_off < Q4_RF_HEADER_BYTES or tensor_table_off + tbl_bytes > data_off:
             raise ValueError("Tensor table out of bounds")
 
-        # Payload SHA-256 over [data_off .. total_file_bytes)
+        # Payload SHA-256 over [data_off .. total_file_bytes) — fail closed when check_sha256=True
         sha_ok = False
-        if check_sha256 and (flags & Q4_RF_FLAG_HAS_PAYLOAD_SHA256):
+        if check_sha256:
+            if (flags & Q4_RF_FLAG_HAS_PAYLOAD_SHA256) == 0 or payload_sha256_stored == b"\x00" * 32:
+                raise ValueError("Q4RF missing mandatory Q4_RF_FLAG_HAS_PAYLOAD_SHA256 or zero payload_sha256")
             f.seek(data_off)
             h = hashlib.sha256()
             rem = total_file_bytes - data_off
@@ -973,22 +989,29 @@ def verify_q4rf_file(path: Path, *, check_sha256: bool = True, check_tensor_crc3
                 raise ValueError("Payload SHA-256 mismatch")
             sha_ok = True
 
-        # Vocab map verification
+        # Vocab map verification (non-overlap with tensor table + unique canonical IDs)
         vmap: np.ndarray | None = None
         if flags & Q4_RF_FLAG_PRUNED_VOCAB_MAP:
             vmap_bytes = pruned_vocab_size * 4
             if vocab_map_off < Q4_RF_HEADER_BYTES or vocab_map_off + vmap_bytes > data_off:
                 raise ValueError("Vocab map out of bounds")
+            if not (vocab_map_off + vmap_bytes <= tensor_table_off or tensor_table_off + tbl_bytes <= vocab_map_off):
+                raise ValueError("Vocab map overlaps tensor descriptor table")
             f.seek(vocab_map_off)
             vmap = np.frombuffer(f.read(vmap_bytes), dtype="<u4").copy()
+            if vmap.size != pruned_vocab_size:
+                raise ValueError("Short read on vocab map")
             if vmap.size > 0 and int(vmap.max()) >= vocab_size:
                 raise ValueError("Vocab map entry >= vocab_size")
+            if len(np.unique(vmap)) != pruned_vocab_size:
+                raise ValueError("Vocab map contains duplicate canonical token IDs")
 
-        # Tensor descriptors & per-tensor CRC32 verification
+        # Tensor descriptors, payload non-overlap, uniqueness & per-tensor CRC32 verification
         f.seek(tensor_table_off)
         tbl_raw = f.read(tbl_bytes)
         descs: list[dict[str, Any]] = []
         by_key: dict[tuple[int, int], dict[str, Any]] = {}
+        payload_ranges: list[tuple[int, int, int]] = []
         for i in range(tensor_count):
             td = struct.unpack_from(TENSOR_DESC_FMT, tbl_raw, i * TENSOR_DESC_BYTES)
             role_id, layer_id, qtype, tflags, rows, cols, foff, bsz, tcrc = td[:9]
@@ -997,11 +1020,17 @@ def verify_q4rf_file(path: Path, *, check_sha256: bool = True, check_tensor_crc3
                 raise ValueError(f"Tensor {i} invalid size: {bsz} != {exp}")
             if foff < data_off or foff + bsz > total_file_bytes or (foff % Q4_RF_TENSOR_ALIGN) != 0:
                 raise ValueError(f"Tensor {i} unaligned or out-of-bounds offset {foff}")
-            if check_tensor_crc32 and tcrc != 0:
+            if check_tensor_crc32:
+                if tcrc == 0:
+                    raise ValueError(f"Tensor {i} missing mandatory per-tensor CRC32 (crc32=0)")
                 f.seek(foff)
                 got_crc = q4_rf_crc32(f.read(bsz))
                 if got_crc != tcrc:
                     raise ValueError(f"Tensor {i} CRC32 mismatch: got=0x{got_crc:08x} exp=0x{tcrc:08x}")
+            key = (role_id, layer_id)
+            if key in by_key:
+                raise ValueError(f"Duplicate tensor descriptor for role={role_id} layer={layer_id}")
+            payload_ranges.append((foff, foff + bsz, i))
             entry = {
                 "role_id": role_id,
                 "layer_id": layer_id,
@@ -1014,7 +1043,15 @@ def verify_q4rf_file(path: Path, *, check_sha256: bool = True, check_tensor_crc3
                 "crc32": tcrc,
             }
             descs.append(entry)
-            by_key[(role_id, layer_id)] = entry
+            by_key[key] = entry
+
+        payload_ranges.sort(key=lambda x: x[0])
+        for prev, curr in zip(payload_ranges, payload_ranges[1:]):
+            if curr[0] < prev[1]:
+                raise ValueError(
+                    f"Overlapping tensor payloads: tensor {prev[2]} [{prev[0]}, {prev[1]}) "
+                    f"vs tensor {curr[2]} [{curr[0]}, {curr[1]})"
+                )
 
     # Verify all required global & per-layer tensors match exact expected shapes
     H, I, PV = hidden_size, intermediate_size, pruned_vocab_size

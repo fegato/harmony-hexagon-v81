@@ -28,6 +28,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #define Q4_PDF_MAX_DIM        32768u
 #define Q4_PDF_MAX_PIXELS     (64u * 1024u * 1024u)
 #define Q4_PDF_MAX_UNI_GLYPHS 65530u
@@ -421,10 +427,12 @@ static int32_t jpg_extend(int32_t v, int t) {
 }
 
 static int jpg_huff_decode(jpg_bs_t *bs, const jpg_huff_t *h) {
-    if (!h->valid) return -1;
+    if (!h->valid || bs->eof) return -1;
     int32_t code = 0;
     for (int l = 1; l <= 16; l++) {
-        code = (code << 1) | jpg_bs_next_bit(bs);
+        const int bit = jpg_bs_next_bit(bs);
+        if (bs->eof) return -1;
+        code = (code << 1) | bit;
         if (code <= h->max_code[l]) {
             const int idx = h->val_ptr[l] + (code - h->min_code[l]);
             if (idx < 0 || idx >= 256) return -1;
@@ -512,6 +520,7 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
     uint32_t W = 0u, H = 0u, ncomp = 0u;
     jpg_comp_t comp[4];
     memset(comp, 0, sizeof(comp));
+    uint32_t sos_order[4] = { 0u, 1u, 2u, 3u };
     uint32_t restart_interval = 0u;
     size_t sos_data_pos = 0u;
 
@@ -568,7 +577,7 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
         } else if (marker == 0xDDu) { /* DRI */
             if (slen < 2u) return Q4_OCR_ERR_FORMAT;
             restart_interval = rd_be16(seg);
-        } else if (marker == 0xC0u) { /* SOF0 Baseline DCT */
+        } else if (marker == 0xC0u || marker == 0xC1u) { /* SOF0 Baseline / SOF1 Extended Sequential DCT */
             if (slen < 6u) return Q4_OCR_ERR_FORMAT;
             const uint8_t prec = seg[0];
             H     = rd_be16(seg + 1u);
@@ -585,11 +594,20 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
                 comp[c].h_samp = (uint8_t)(hv >> 4);
                 comp[c].v_samp = (uint8_t)(hv & 0x0Fu);
                 comp[c].q_sel  = seg[8u + c * 3u];
-                if (comp[c].h_samp == 0u || comp[c].h_samp > 2u ||
-                    comp[c].v_samp == 0u || comp[c].v_samp > 2u ||
+                for (uint32_t prev = 0u; prev < c; prev++) {
+                    if (comp[prev].id == comp[c].id) return Q4_OCR_ERR_FORMAT;
+                }
+                const uint8_t max_samp = (ncomp == 1u) ? 4u : 2u;
+                if (comp[c].h_samp == 0u || comp[c].h_samp > max_samp ||
+                    comp[c].v_samp == 0u || comp[c].v_samp > max_samp ||
                     comp[c].q_sel >= 4u) {
                     return Q4_OCR_ERR_UNSUP;
                 }
+            }
+            if (ncomp == 1u) {
+                /* ITU-T T.81 §A.2.2: single-component non-interleaved scan always uses 1x1 MCU */
+                comp[0].h_samp = 1u;
+                comp[0].v_samp = 1u;
             }
         } else if (marker == 0xC2u) {
             return Q4_OCR_ERR_UNSUP; /* Progressive JPEG not needed for baseline scan decode */
@@ -597,15 +615,19 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
             if (W == 0u || H == 0u || slen < 1u + (size_t)ncomp * 2u + 3u) return Q4_OCR_ERR_FORMAT;
             const uint8_t ns = seg[0];
             if (ns != ncomp) return Q4_OCR_ERR_UNSUP;
+            bool seen_in_sos[4] = { false, false, false, false };
             for (uint32_t i = 0u; i < ns; i++) {
                 const uint8_t cs = seg[1u + i * 2u];
                 const uint8_t td_ta = seg[2u + i * 2u];
                 bool matched = false;
                 for (uint32_t c = 0u; c < ncomp; c++) {
                     if (comp[c].id == cs) {
+                        if (seen_in_sos[c]) return Q4_OCR_ERR_FORMAT; /* Duplicate SOS component */
                         comp[c].dc_sel = (uint8_t)(td_ta >> 4);
                         comp[c].ac_sel = (uint8_t)(td_ta & 0x0Fu);
                         if (comp[c].dc_sel >= 4u || comp[c].ac_sel >= 4u) return Q4_OCR_ERR_FORMAT;
+                        seen_in_sos[c] = true;
+                        sos_order[i]   = c;
                         matched = true;
                         break;
                     }
@@ -646,6 +668,7 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
 
     uint32_t mcu_count = 0u;
     uint8_t cbuf[3][16 * 16]; /* max 2x2 blocks per component */
+    memset(cbuf, 0, sizeof(cbuf));
 
     for (uint32_t mr = 0u; mr < mcu_rows; mr++) {
         for (uint32_t mc = 0u; mc < mcu_cols; mc++) {
@@ -663,7 +686,8 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
             }
             mcu_count++;
 
-            for (uint32_t c = 0u; c < ncomp; c++) {
+            for (uint32_t si = 0u; si < ncomp; si++) {
+                const uint32_t c = sos_order[si];
                 const uint32_t hs = comp[c].h_samp;
                 const uint32_t vs = comp[c].v_samp;
                 const uint16_t *qt = qtbl[comp[c].q_sel];
@@ -675,22 +699,26 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
                         int32_t zz[64];
                         memset(zz, 0, sizeof(zz));
                         int t = jpg_huff_decode(&bs, dch);
-                        if (t < 0 || t > 11) { free(rgba); return Q4_OCR_ERR_FORMAT; }
-                        int32_t diff = jpg_extend(jpg_bs_read_bits(&bs, t), t);
+                        if (t < 0 || t > 11 || bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
+                        int32_t diff_bits = jpg_bs_read_bits(&bs, t);
+                        if (bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
+                        int32_t diff = jpg_extend(diff_bits, t);
                         comp[c].dc_pred += diff;
                         zz[0] = comp[c].dc_pred * (int32_t)qt[0];
 
                         int k = 1;
                         while (k < 64) {
                             int rs = jpg_huff_decode(&bs, ach);
-                            if (rs < 0) { free(rgba); return Q4_OCR_ERR_FORMAT; }
+                            if (rs < 0 || bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                             if (rs == 0x00) break; /* EOB */
                             const int run = (rs >> 4) & 0x0F;
                             const int sz  = rs & 0x0F;
                             if (rs == 0xF0) { k += 16; continue; }
                             k += run;
                             if (k >= 64) break;
-                            int32_t ac = jpg_extend(jpg_bs_read_bits(&bs, sz), sz);
+                            int32_t ac_bits = jpg_bs_read_bits(&bs, sz);
+                            if (bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
+                            int32_t ac = jpg_extend(ac_bits, sz);
                             zz[k] = ac * (int32_t)qt[k];
                             k++;
                         }
@@ -755,32 +783,89 @@ static size_t pdf_utf8_next(const char *s, size_t len, size_t pos, uint32_t *out
     if ((b0 & 0xE0u) == 0xC0u && pos + 2u <= len) {
         const uint8_t b1 = (uint8_t)s[pos + 1u];
         if ((b1 & 0xC0u) == 0x80u) {
-            *out_cp = (((uint32_t)(b0 & 0x1Fu)) << 6) | (uint32_t)(b1 & 0x3Fu);
-            return 2u;
+            const uint32_t cp = (((uint32_t)(b0 & 0x1Fu)) << 6) | (uint32_t)(b1 & 0x3Fu);
+            if (cp >= 0x80u) {
+                *out_cp = cp;
+                return 2u;
+            }
         }
     } else if ((b0 & 0xF0u) == 0xE0u && pos + 3u <= len) {
         const uint8_t b1 = (uint8_t)s[pos + 1u];
         const uint8_t b2 = (uint8_t)s[pos + 2u];
         if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
-            *out_cp = (((uint32_t)(b0 & 0x0Fu)) << 12) |
-                      (((uint32_t)(b1 & 0x3Fu)) << 6)  |
-                      (uint32_t)(b2 & 0x3Fu);
-            return 3u;
+            const uint32_t cp = (((uint32_t)(b0 & 0x0Fu)) << 12) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 6)  |
+                                (uint32_t)(b2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
+                *out_cp = cp;
+                return 3u;
+            }
         }
     } else if ((b0 & 0xF8u) == 0xF0u && pos + 4u <= len) {
         const uint8_t b1 = (uint8_t)s[pos + 1u];
         const uint8_t b2 = (uint8_t)s[pos + 2u];
         const uint8_t b3 = (uint8_t)s[pos + 3u];
         if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
-            *out_cp = (((uint32_t)(b0 & 0x07u)) << 18) |
-                      (((uint32_t)(b1 & 0x3Fu)) << 12) |
-                      (((uint32_t)(b2 & 0x3Fu)) << 6)  |
-                      (uint32_t)(b3 & 0x3Fu);
-            return 4u;
+            const uint32_t cp = (((uint32_t)(b0 & 0x07u)) << 18) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 12) |
+                                (((uint32_t)(b2 & 0x3Fu)) << 6)  |
+                                (uint32_t)(b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                *out_cp = cp;
+                return 4u;
+            }
         }
     }
     *out_cp = 0xFFFDu;
     return 1u;
+}
+
+static bool pbuf_append_utf8_cp(pdf_buf_t *b, uint32_t cp) {
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
+    if (cp < 0x80u) {
+        return pbuf_append_byte(b, (uint8_t)cp);
+    } else if (cp < 0x800u) {
+        uint8_t u[2] = { (uint8_t)(0xC0u | (cp >> 6)), (uint8_t)(0x80u | (cp & 0x3Fu)) };
+        return pbuf_append_bytes(b, u, 2u);
+    } else if (cp < 0x10000u) {
+        uint8_t u[3] = {
+            (uint8_t)(0xE0u | (cp >> 12)),
+            (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)),
+            (uint8_t)(0x80u | (cp & 0x3Fu))
+        };
+        return pbuf_append_bytes(b, u, 3u);
+    } else {
+        uint8_t u[4] = {
+            (uint8_t)(0xF0u | (cp >> 18)),
+            (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu)),
+            (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)),
+            (uint8_t)(0x80u | (cp & 0x3Fu))
+        };
+        return pbuf_append_bytes(b, u, 4u);
+    }
+}
+
+/* Detect Adobe APP14 CMYK/YCCK marker (defaulting to Adobe inverted CMYK per PDF 1.4 §8.9.5) */
+static bool jpeg_cmyk_needs_invert_decode(const uint8_t *jpg_bytes, size_t jpg_len) {
+    size_t pos = 2u;
+    while (pos + 1u < jpg_len) {
+        if (jpg_bytes[pos] != 0xFFu) { pos++; continue; }
+        while (pos < jpg_len && jpg_bytes[pos] == 0xFFu) pos++;
+        if (pos >= jpg_len) break;
+        const uint8_t marker = jpg_bytes[pos++];
+        if (marker == 0x00u || marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) continue;
+        if (marker == 0xD9u || marker == 0xDAu) break;
+        if (pos + 2u > jpg_len) break;
+        const uint16_t seg_len = rd_be16(jpg_bytes + pos);
+        if (seg_len < 2u || pos + seg_len > jpg_len) break;
+        if (marker == 0xEEu && seg_len >= 14u && memcmp(jpg_bytes + pos + 2u, "Adobe", 5u) == 0) {
+            const uint8_t transform = jpg_bytes[pos + 13u];
+            return (transform == 0u || transform == 2u);
+        }
+        pos += seg_len;
+    }
+    /* Standard Adobe / libjpeg 4-component CMYK JPEGs store inverted CMYK samples */
+    return true;
 }
 
 /* Arabic Tashkeel, Dagger Alef, Quranic annotations, and Unicode combining marks (zero-width in /W!) */
@@ -830,6 +915,7 @@ static uint16_t cid_table_intern(pdf_cid_table_t *t, uint32_t cp) {
 }
 
 static bool pbuf_append_utf16be_hex(pdf_buf_t *b, uint32_t cp) {
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
     if (cp <= 0xFFFFu) {
         return pbuf_appendf(b, "%04X", (unsigned int)cp);
     }
@@ -901,8 +987,9 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
     /* 1. Prepare image XObject payload (raw JPEG /DCTDecode OR RGB/Gray /FlateDecode) */
     uint32_t w = (uint32_t)img_w;
     uint32_t h = (uint32_t)img_h;
-    const char *color_space = "/DeviceRGB";
-    const char *img_filter  = "/FlateDecode";
+    const char *color_space  = "/DeviceRGB";
+    const char *decode_entry = "";
+    const char *img_filter   = "/FlateDecode";
     const uint8_t *img_stream_ptr = NULL;
     size_t         img_stream_len = 0u;
     pdf_buf_t      img_flate      = { NULL, 0u, 0u, false };
@@ -917,6 +1004,9 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
         h = (h > 0u) ? h : jh;
         if (w != jw || h != jh) { w = jw; h = jh; }
         color_space    = (jnc == 1u) ? "/DeviceGray" : ((jnc == 4u) ? "/DeviceCMYK" : "/DeviceRGB");
+        if (jnc == 4u && jpeg_cmyk_needs_invert_decode(img_bytes, img_len)) {
+            decode_entry = " /Decode [1 0 1 0 1 0 1 0]";
+        }
         img_filter     = "/DCTDecode";
         img_stream_ptr = img_bytes;
         img_stream_len = img_len;
@@ -1033,16 +1123,19 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
             if (box_w < 1.0) box_w = 1.0;
             if (box_h < 1.0) box_h = 1.0;
 
-            /* Exact PDF bottom-up page coordinate transform: y_pdf = page_h - y_bottom */
+            /* Exact PDF bottom-up baseline transform (#83 §3): with /Ascent 800 /Descent -200
+             * and fs = box_h, baseline y_pdf = page_h - y1 + 0.20 * box_h aligns the glyph box
+             * [y_pdf - 0.20*fs, y_pdf + 0.80*fs] exactly with [page_h - y1, page_h - y0]. */
             const double x_pdf = x0;
-            const double y_pdf = page_h - y1;
+            const double y_pdf = page_h - y1 + 0.20 * box_h;
             const double fs    = box_h;
 
-            /* Intern every UTF-8 codepoint (preserving stacked diacritics) & count base advance */
-            pdf_buf_t cid_hex = { NULL, 0u, 0u, false };
-            pdf_buf_t act_hex = { NULL, 0u, 0u, false };
-            uint32_t  n_base  = 0u;
-            uint32_t  n_cps   = 0u;
+            /* 1. Validate UTF-8 and build logical /ActualText UTF-16BE + sanitized UTF-8 */
+            pdf_buf_t clean_log = { NULL, 0u, 0u, false };
+            pdf_buf_t act_hex   = { NULL, 0u, 0u, false };
+            pdf_buf_t cid_hex   = { NULL, 0u, 0u, false };
+            uint32_t  n_base    = 0u;
+            uint32_t  n_cps     = 0u;
 
             for (size_t p = 0u; p < tlen; ) {
                 uint32_t cp = 0u;
@@ -1050,15 +1143,37 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
                 p += adv;
                 if (cp < 0x20u && cp != 0x09u) continue;
                 if (cp == 0x09u) cp = 0x20u;
-                const uint16_t cid = cid_table_intern(&cids, cp);
-                if (cid == 0u) { ok = false; break; }
-                if (!pbuf_appendf(&cid_hex, "%04X", (unsigned int)cid)) { ok = false; break; }
+                if (!pbuf_append_utf8_cp(&clean_log, cp)) { ok = false; break; }
                 if (!pbuf_append_utf16be_hex(&act_hex, cp)) { ok = false; break; }
-                if (!pdf_is_combining_mark(cp)) n_base++;
                 n_cps++;
             }
 
+            /* 2. Reorder into visual LTR cluster order (keeping LTR runs like 2026 LTR and
+             *    base + combining marks attached in [base, marks...] order, #89) for Tj! */
             if (ok && n_cps > 0u) {
+                if (!pbuf_append_byte(&clean_log, 0u)) {
+                    ok = false;
+                } else {
+                    char *vis_str = q4_ocr_bidi_visual_clusters_from_logical(
+                        (const char *)clean_log.data, -1);
+                    if (!vis_str) {
+                        ok = false;
+                    } else {
+                        const size_t vlen = strlen(vis_str);
+                        for (size_t p = 0u; p < vlen; ) {
+                            uint32_t cp = 0u;
+                            p += pdf_utf8_next(vis_str, vlen, p, &cp);
+                            const uint16_t cid = cid_table_intern(&cids, cp);
+                            if (cid == 0u) { ok = false; break; }
+                            if (!pbuf_appendf(&cid_hex, "%04X", (unsigned int)cid)) { ok = false; break; }
+                            if (!pdf_is_combining_mark(cp)) n_base++;
+                        }
+                        free(vis_str);
+                    }
+                }
+            }
+
+            if (ok && n_cps > 0u && cid_hex.len > 0u) {
                 if (n_base == 0u) n_base = 1u;
                 /* Each non-combining glyph has /DW 600 (0.6 em); scale horizontally to match box_w */
                 const double unscaled_w = (double)n_base * 0.6 * fs;
@@ -1066,15 +1181,17 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
                 if (tz < 1.0)     tz = 1.0;
                 if (tz > 10000.0) tz = 10000.0;
 
+                /* ISO 32000-1 §14.9.4: /ActualText marked-content wraps Tj INSIDE BT ... ET */
+                ok = ok && pbuf_appendf(&content,
+                                        "BT\n3 Tr\n/F1 %.2f Tf\n%.2f Tz\n1 0 0 1 %.2f %.2f Tm\n",
+                                        fs, tz, x_pdf, y_pdf);
                 ok = ok && pbuf_append_str(&content, "/Span << /ActualText <FEFF");
                 ok = ok && pbuf_append_bytes(&content, act_hex.data, act_hex.len);
-                ok = ok && pbuf_append_str(&content, "> >> BDC\n");
-                ok = ok && pbuf_appendf(&content,
-                                        "BT\n3 Tr\n/F1 %.2f Tf\n%.2f Tz\n1 0 0 1 %.2f %.2f Tm\n<",
-                                        fs, tz, x_pdf, y_pdf);
+                ok = ok && pbuf_append_str(&content, "> >> BDC\n<");
                 ok = ok && pbuf_append_bytes(&content, cid_hex.data, cid_hex.len);
-                ok = ok && pbuf_append_str(&content, "> Tj\nET\nEMC\n");
+                ok = ok && pbuf_append_str(&content, "> Tj\nEMC\nET\n");
             }
+            pbuf_free(&clean_log);
             pbuf_free(&cid_hex);
             pbuf_free(&act_hex);
         }
@@ -1133,9 +1250,9 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
         ok = ok && pbuf_appendf(&pdf,
             "4 0 obj\n"
             "<< /Type /XObject /Subtype /Image /Width %u /Height %u\n"
-            "   /ColorSpace %s /BitsPerComponent 8 /Filter %s /Length %zu >>\n"
+            "   /ColorSpace %s%s /BitsPerComponent 8 /Filter %s /Length %zu >>\n"
             "stream\n",
-            (unsigned int)w, (unsigned int)h, color_space, img_filter, img_stream_len);
+            (unsigned int)w, (unsigned int)h, color_space, decode_entry, img_filter, img_stream_len);
         ok = ok && pbuf_append_bytes(&pdf, img_stream_ptr, img_stream_len);
         ok = ok && pbuf_append_str(&pdf, "\nendstream\nendobj\n");
 
@@ -1261,3 +1378,7 @@ int q4_ocr_recognize_and_export_pdf(q4_ocr_engine_t *eng,
     free(rgba);
     return rc;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

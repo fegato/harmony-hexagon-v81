@@ -102,16 +102,28 @@ dir_has_q4rm() {
 MODEL_DIR="${HARMONY_MODEL_DIR:-${Q4_MODEL_DIR:-}}"
 if [ -z "${MODEL_DIR}" ]; then
     if is_termux; then
-        CAND_DIRS="${HARMONY_BIN_DIR}/models ${HARMONY_BIN_DIR} /sdcard/Android/data/com.termux/files/harmony /data/local/tmp/q4"
+        for _d in \
+            "${HARMONY_BIN_DIR}/models" \
+            "${HARMONY_BIN_DIR}" \
+            "/sdcard/Android/data/com.termux/files/harmony" \
+            "/data/local/tmp/q4"; do
+            if dir_has_q4rm "${_d}"; then
+                MODEL_DIR="${_d}"
+                break
+            fi
+        done
     else
-        CAND_DIRS="/data/local/tmp/q4 ${HARMONY_BIN_DIR}/models ${HARMONY_BIN_DIR} /sdcard/Android/data/com.termux/files/harmony"
+        for _d in \
+            "/data/local/tmp/q4" \
+            "${HARMONY_BIN_DIR}/models" \
+            "${HARMONY_BIN_DIR}" \
+            "/sdcard/Android/data/com.termux/files/harmony"; do
+            if dir_has_q4rm "${_d}"; then
+                MODEL_DIR="${_d}"
+                break
+            fi
+        done
     fi
-    for _d in ${CAND_DIRS}; do
-        if dir_has_q4rm "${_d}"; then
-            MODEL_DIR="${_d}"
-            break
-        fi
-    done
     if [ -z "${MODEL_DIR}" ]; then
         if is_termux; then
             MODEL_DIR="${HARMONY_BIN_DIR}/models"
@@ -265,10 +277,29 @@ Environment overrides:
 EOF
 }
 
+generate_api_key() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import secrets; print(secrets.token_hex(24))'
+        return 0
+    fi
+    if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+        head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
+        printf '\n'
+        return 0
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 24
+        return 0
+    fi
+    return 1
+}
+
 cmd_serve() {
     HOST="${HARMONY_HOST:-127.0.0.1}"
     PORT="${HARMONY_PORT:-8080}"
     API_KEY="${HARMONY_API_KEY:-}"
+    API_KEY_AUTO=0
+    ALLOW_UNAUTH_LAN=0
     WAKE_HELD=0
 
     # Parse launcher flags while preserving exact order of extra q4-npu flags
@@ -278,6 +309,11 @@ cmd_serve() {
         case "$1" in
             --lan)
                 HOST="0.0.0.0"
+                shift
+                _seen=$((_seen + 1))
+                ;;
+            --allow-unauth-lan)
+                ALLOW_UNAUTH_LAN=1
                 shift
                 _seen=$((_seen + 1))
                 ;;
@@ -308,6 +344,21 @@ cmd_serve() {
         esac
     done
 
+    # Fail closed on non-loopback LAN bind: require or auto-generate a Bearer API key
+    case "${HOST}" in
+        127.0.0.1|localhost|::1) ;;
+        *)
+            if [ -z "${API_KEY}" ] && [ "${ALLOW_UNAUTH_LAN}" -ne 1 ]; then
+                API_KEY="$(generate_api_key || true)"
+                if [ -z "${API_KEY}" ]; then
+                    echo "[harmony] ERROR: non-loopback host (${HOST}) requires --api-key <KEY> or HARMONY_API_KEY" >&2
+                    exit 2
+                fi
+                API_KEY_AUTO=1
+            fi
+            ;;
+    esac
+
     if is_termux && command -v termux-wake-lock >/dev/null 2>&1; then
         termux-wake-lock >/dev/null 2>&1 || true
         WAKE_HELD=1
@@ -330,9 +381,13 @@ cmd_serve() {
         echo "[harmony]   OpenAI Base  : http://${HOST}:${PORT}/v1"
     fi
     if [ -n "${API_KEY}" ]; then
-        echo "[harmony]   Auth         : Bearer API key enabled"
+        if [ "${API_KEY_AUTO}" -eq 1 ]; then
+            echo "[harmony]   Auth         : auto-generated LAN Bearer API key: ${API_KEY}"
+        else
+            echo "[harmony]   Auth         : Bearer API key enabled"
+        fi
     else
-        echo "[harmony]   Auth         : open (accepts any optional Bearer token)"
+        echo "[harmony]   Auth         : open (loopback-only or explicit --allow-unauth-lan)"
     fi
 
     # Append serve flags & run without exec if wake-lock trap must clean up on exit
@@ -378,8 +433,14 @@ cmd_status() {
     PORT="${HARMONY_PORT:-8080}"
     while [ $# -gt 0 ]; do
         case "$1" in
-            --host) HOST="$2"; shift 2 ;;
-            --port) PORT="$2"; shift 2 ;;
+            --host)
+                [ $# -ge 2 ] || { echo "[harmony] ERROR: --host requires a value" >&2; exit 2; }
+                HOST="$2"; shift 2
+                ;;
+            --port)
+                [ $# -ge 2 ] || { echo "[harmony] ERROR: --port requires a value" >&2; exit 2; }
+                PORT="$2"; shift 2
+                ;;
             *) shift ;;
         esac
     done
@@ -416,7 +477,10 @@ cmd_doctor() {
     PORT="${HARMONY_PORT:-8080}"
     while [ $# -gt 0 ]; do
         case "$1" in
-            --port) PORT="$2"; shift 2 ;;
+            --port)
+                [ $# -ge 2 ] || { echo "[harmony] ERROR: --port requires a value" >&2; exit 2; }
+                PORT="$2"; shift 2
+                ;;
             *) shift ;;
         esac
     done

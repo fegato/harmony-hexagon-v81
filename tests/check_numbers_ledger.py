@@ -399,6 +399,11 @@ def audit_numbers_ledger(
                 or item.get("verbatim")
             )
             if isinstance(explicit_tok, str) and explicit_tok.strip():
+                if re.fullmatch(r"[+-]?\d+", explicit_tok.strip()):
+                    failures.append(
+                        f"{tag}: verbatim_token {explicit_tok!r} is a bare integer without unit/context"
+                    )
+                    continue
                 if explicit_tok not in doc_txt:
                     failures.append(
                         f"{tag}: verbatim_token {explicit_tok!r} not found verbatim in {item['source_doc']}"
@@ -549,13 +554,19 @@ def run_self_test() -> int:
         r6 = audit_numbers_ledger(p6, root)
         expect(not r6.passed and len(r6.failures) == 2, f"bad source_doc not caught: {r6}")
 
-        # 6b. Non-verified status & mismatched verbatim_token -> FAIL
+        # 6b. Non-verified status, mismatched verbatim_token, & bare-integer verbatim_token -> FAIL
         e_badst = dict(good_data["entries"][0], id="st1", metric="m_st", status="projected")
         e_badvt = dict(good_data["entries"][0], id="vt1", metric="m_vt", verbatim_token="514.62 NOT_IN_DOC")
+        e_barevt = dict(good_data["entries"][1], id="vt2", metric="m_bare_vt", value=82, verbatim_token="82")
         p6b = root / "bad_st_vt.json"
-        p6b.write_text(json.dumps({"entries": [e_badst, e_badvt]}) + "\n", encoding="utf-8", newline="\n")
+        p6b.write_text(json.dumps({"entries": [e_badst, e_badvt, e_barevt]}) + "\n", encoding="utf-8", newline="\n")
         r6b = audit_numbers_ledger(p6b, root)
-        expect(not r6b.passed and len(r6b.failures) >= 2, f"bad status/verbatim_token not caught: {r6b}")
+        expect(
+            not r6b.passed
+            and len(r6b.failures) >= 3
+            and any("bare integer" in f for f in r6b.failures),
+            f"bad status/verbatim_token not caught: {r6b}",
+        )
 
         # 7. Invalid ISO date & duplicate id -> FAIL
         e_date = dict(good_data["entries"][0], verified_date="2026-02-30")

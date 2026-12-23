@@ -2031,7 +2031,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 
     /* 3. Exact uncompressed F32 / BF16 (qf32 w/ FP32 acts!) / F16 HVX dots */
-    if (!use_ref && j->qtype == Q4_QT_F32 && (K & 31u) == 0u &&
+    if (!use_ref && j->X && j->qtype == Q4_QT_F32 && (K & 31u) == 0u &&
         (cs & 31u) == 0u && (cc & 31u) == 0u &&
         ((uintptr_t)j->base & 127u) == 0u && ((uintptr_t)j->X & 127u) == 0u) {
         const float *wf = (const float *)j->base;
@@ -2045,7 +2045,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
         return;
     }
-    if (!use_ref && j->qtype == Q4_QT_BF16 && (K & 63u) == 0u &&
+    if (!use_ref && j->X && j->qtype == Q4_QT_BF16 && (K & 63u) == 0u &&
         (cs & 63u) == 0u && (cc & 63u) == 0u &&
         ((uintptr_t)j->base & 127u) == 0u && ((uintptr_t)j->X & 127u) == 0u) {
         const uint16_t *wb = (const uint16_t *)j->base;
@@ -2060,7 +2060,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
         return;
     }
-    if (!use_ref && j->qtype == Q4_QT_HVX_P12_BF16 && (K & 255u) == 0u &&
+    if (!use_ref && j->X && j->qtype == Q4_QT_HVX_P12_BF16 && (K & 255u) == 0u &&
         (cs & 255u) == 0u && (cc & 255u) == 0u &&
         ((uintptr_t)j->base & 127u) == 0u && ((uintptr_t)j->X & 127u) == 0u) {
         q4_p12_mat_hdr_t ph;
@@ -2095,7 +2095,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
             return;
         }
     }
-    if (!use_ref && j->qtype == Q4_QT_F16 && (K & 63u) == 0u &&
+    if (!use_ref && j->X && j->qtype == Q4_QT_F16 && (K & 63u) == 0u &&
         (cs & 63u) == 0u && (cc & 63u) == 0u &&
         ((uintptr_t)j->base & 127u) == 0u && ((uintptr_t)j->X & 127u) == 0u) {
         /* Arm 6: Direct 0-ULP non-FTZ FP16 x FP32 HVX dot (zero memalign, zero scalar f32->f16!). */
@@ -2134,7 +2134,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
     (void)use_ref;
 
     /* Zero-scratch direct dot paths for arbitrary K (incl. Q4LP ws_a K=16384 > 12288)! */
-    if (j->qtype == Q4_QT_HVX_P12_BF16) {
+    if (j->X && j->qtype == Q4_QT_HVX_P12_BF16) {
         for (uint32_t r = r0; r < r1; r++) {
             const uint32_t row = j->row_start + r;
             for (uint32_t t = 0u; t < j->batch_k; t++) {
@@ -2147,7 +2147,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
         return;
     }
-    if (j->qtype == Q4_QT_BF16 && j->layout_mode == Q4_LAYOUT_ROW_MAJOR) {
+    if (j->X && j->qtype == Q4_QT_BF16 && j->layout_mode == Q4_LAYOUT_ROW_MAJOR) {
         const uint16_t *wb = (const uint16_t *)j->base;
         const double inv_sh = (double)q4_exp2_neg(j->scale_exp_bias);
         for (uint32_t r = r0; r < r1; r++) {
@@ -9321,12 +9321,14 @@ static void q4_fitq_hmx_unpack_crot_sym_host(const uint32_t *tiles_slice,
     const uint32_t k_cols = n_kt_tot << 4;
     memset(sum_w_512, 0, 512u * sizeof(int32_t));
     memset(l2_w_512, 0, 512u * sizeof(uint32_t));
-    uint8_t tile_u8[256];
+    uint8_t tile_u8[256] = {0};
     for (uint32_t kt = 0u; kt < kt_cnt; ++kt) {
         const uint32_t *tk = tiles_slice + (size_t)kt * 1024u;
         const uint32_t c0  = (kt0 + kt) << 4;
         for (uint32_t lane = 0u; lane < 32u; ++lane) {
-            fitq_decode_tile32_lane(tk, lane, FITQ_CODE_T4, tile_u8, NULL);
+            if (fitq_decode_tile32_lane(tk, lane, FITQ_CODE_T4, tile_u8, NULL) != 0) {
+                for (uint32_t zi = 0u; zi < 256u; ++zi) tile_u8[zi] = 0u;
+            }
             for (uint32_t tr = 0u; tr < 16u; ++tr) {
                 int8_t *dst = wgt_base + ((size_t)tr * 32u + lane) * k_cols + c0;
                 int32_t sw = 0;
@@ -9480,7 +9482,7 @@ static void q4_fitq_hmx_build_bias_w8a8_host(uint32_t *bias_512b, const int32_t 
         if (p < 0)  p = 0;
         if (p > 15) p = 15;
         uint32_t half_r = (1u << p) >> 1;
-        uint32_t ib = (32768u << p) + half_r - (uint32_t)(sum_w_32[c] << 7);
+        uint32_t ib = (32768u << p) + half_r - ((uint32_t)sum_w_32[c] << 7);
         bias_512b[0u  + c] = (uint32_t)(16 - p) << 10;
         bias_512b[32u + c] = ib;
         bias_512b[64u + c] = (uint32_t)(24 - p) << 10;

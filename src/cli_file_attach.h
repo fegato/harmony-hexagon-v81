@@ -656,6 +656,35 @@ static inline q4_cli_attach_rc_t q4_cli_read_attachment_file(
     return Q4_CLI_ATTACH_OK;
 }
 
+/* Neutralize embedded <attached_file / </attached_file framing tags inside untrusted file
+ * payloads (#130) so attached documents cannot break out of `<attached_file>...</attached_file>`. */
+static inline bool q4_cli_abuf_push_sanitized_attach_body(q4_cli_attach_buf_t *out,
+                                                          const char *body,
+                                                          size_t body_len) {
+    size_t i = 0u;
+    while (i < body_len) {
+        if (body[i] == '<') {
+            bool is_close_tag = (i + 15u <= body_len &&
+                                 q4_cli_strncaseeq(body + i, "</attached_file", 15u) &&
+                                 (i + 15u == body_len || body[i + 15u] == '>' ||
+                                  isspace((unsigned char)body[i + 15u]) || body[i + 15u] == '/'));
+            bool is_open_tag  = (!is_close_tag && i + 14u <= body_len &&
+                                 q4_cli_strncaseeq(body + i, "<attached_file", 14u) &&
+                                 (i + 14u == body_len || body[i + 14u] == '>' ||
+                                  isspace((unsigned char)body[i + 14u]) || body[i + 14u] == '/'));
+            if (is_close_tag || is_open_tag) {
+                if (!q4_cli_abuf_push_str(out, "&lt;")) return false;
+                i++;
+                continue;
+            }
+        }
+        size_t start = i++;
+        while (i < body_len && body[i] != '<') i++;
+        if (!q4_cli_abuf_push_bytes(out, body + start, i - start)) return false;
+    }
+    return true;
+}
+
 /* Read repeatable --file list in order and format into a single heap-allocated
  * prefix buffer of `<attached_file name="basename">\n...\n</attached_file>\n\n`
  * blocks (bounded by <= 2 MiB per file and <= 4 MiB total payload), optionally
@@ -709,7 +738,7 @@ static inline q4_cli_attach_rc_t q4_cli_build_attached_prompt(
                   q4_cli_abuf_push_str(&out, bname) &&
                   q4_cli_abuf_push_str(&out, "\">\n");
         if (ok && body && body_len > 0u) {
-            ok = q4_cli_abuf_push_bytes(&out, body, body_len);
+            ok = q4_cli_abuf_push_sanitized_attach_body(&out, body, body_len);
             if (ok && body[body_len - 1u] != '\n') {
                 ok = q4_cli_abuf_push_ch(&out, '\n');
             }

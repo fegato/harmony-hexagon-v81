@@ -20,6 +20,12 @@
 #include <math.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -73,6 +79,7 @@ void q4_vad_init(q4_aud_vad_state_t *st) {
     memset(st, 0, sizeof(*st));
     st->noise_floor_rms    = 0.004f;
     st->noise_floor_speech = 0.003f;
+    st->min_win_rms        = 1.0f;
     st->initialized        = true;
     vad_update_biquads(st, 16000u);
 }
@@ -91,6 +98,7 @@ float q4_vad_step(q4_aud_vad_state_t *st,
     if (!st || !pcm16 || n_samples == 0u) return 0.0f;
     if (!st->initialized) q4_vad_init(st);
     if (sample_rate < 8000u) sample_rate = 16000u;
+    if (sample_rate > 96000u) sample_rate = 48000u;
     vad_update_biquads(st, sample_rate);
 
     const float inv_s16 = 1.0f / 32768.0f;
@@ -163,6 +171,51 @@ float q4_vad_step(q4_aud_vad_state_t *st,
     if (frame_ms == 0u) frame_ms = 1u;
     st->frame_count++;
 
+    /* Stationary-floor & minimum-statistics tracker (prevents permanent speech latch
+     * in steady > -42 dBFS ambient noise while preserving fast 100 ms speech onset). */
+    if (st->frame_count == 1u) {
+        st->env_mean      = rms_speech;
+        st->env_var       = 0.0f;
+        st->min_win_rms   = rms_speech;
+        st->min_win_ms    = frame_ms;
+        st->stationary_ms = 0u;
+    } else {
+        const float diff = rms_speech - st->env_mean;
+        st->env_mean += 0.10f * diff;
+        st->env_var   = 0.90f * st->env_var + 0.10f * (diff * diff);
+
+        const float env_cv = sqrtf(st->env_var) / (st->env_mean + 1e-6f);
+        if (rms_speech > st->noise_floor_speech && env_cv < 0.22f) {
+            st->stationary_ms += frame_ms;
+        } else if (st->stationary_ms > frame_ms * 2u) {
+            st->stationary_ms -= frame_ms * 2u;
+        } else {
+            st->stationary_ms = 0u;
+        }
+
+        if (rms_speech < st->min_win_rms) st->min_win_rms = rms_speech;
+        st->min_win_ms += frame_ms;
+        if (st->min_win_ms >= 1500u) {
+            if (st->min_win_rms > st->noise_floor_speech) {
+                st->noise_floor_speech = 0.65f * st->noise_floor_speech + 0.35f * st->min_win_rms;
+                if (st->noise_floor_speech > 0.15f) st->noise_floor_speech = 0.15f;
+            }
+            if (st->min_win_rms > st->noise_floor_rms) {
+                st->noise_floor_rms = 0.65f * st->noise_floor_rms + 0.35f * st->min_win_rms;
+                if (st->noise_floor_rms > 0.20f) st->noise_floor_rms = 0.20f;
+            }
+            st->min_win_rms = rms_speech;
+            st->min_win_ms  = 0u;
+        }
+
+        if (st->stationary_ms >= 1400u) {
+            st->noise_floor_speech = 0.94f * st->noise_floor_speech + 0.06f * rms_speech;
+            st->noise_floor_rms    = 0.94f * st->noise_floor_rms    + 0.06f * rms_tot;
+            if (st->noise_floor_speech > 0.15f) st->noise_floor_speech = 0.15f;
+            if (st->noise_floor_rms > 0.20f)    st->noise_floor_rms    = 0.20f;
+        }
+    }
+
     /* Dynamic threshold above adaptive noise floor with quiet floor guard (-44 dBFS) */
     const float abs_min_rms = 0.008f;
     const float snr_thresh  = fmaxf(abs_min_rms, st->noise_floor_speech * 2.6f);
@@ -186,8 +239,8 @@ float q4_vad_step(q4_aud_vad_state_t *st,
         st->noise_floor_speech = (1.0f - alpha) * st->noise_floor_speech + alpha * rms_speech;
         if (st->noise_floor_rms < 0.001f)    st->noise_floor_rms    = 0.001f;
         if (st->noise_floor_speech < 0.001f) st->noise_floor_speech = 0.001f;
-        if (st->noise_floor_rms > 0.08f)     st->noise_floor_rms    = 0.08f;
-        if (st->noise_floor_speech > 0.06f)  st->noise_floor_speech = 0.06f;
+        if (st->noise_floor_rms > 0.20f)     st->noise_floor_rms    = 0.20f;
+        if (st->noise_floor_speech > 0.15f)  st->noise_floor_speech = 0.15f;
     }
 
     /* Asymmetric hysteresis:
@@ -249,3 +302,7 @@ float q4_vad_step(q4_aud_vad_state_t *st,
     if (st->smooth_prob > 1.0f) st->smooth_prob = 1.0f;
     return st->smooth_prob;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

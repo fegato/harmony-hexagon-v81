@@ -318,11 +318,13 @@ q4_kv_snapshot_store_t *q4_kv_snapshot_open(const char *dir_path,
 
             char full[800];
             snprintf(full, sizeof(full), "%s/%s", s->dir, de->d_name);
-            struct stat st;
-            if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-
-            int fd = open(full, O_RDONLY);
+            int fd = open(full, O_RDONLY | O_NOFOLLOW);
             if (fd < 0) continue;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(fd);
+                continue;
+            }
             q4_ks_hdr_t h;
             bool ok = (kvs_read_all(fd, &h, sizeof(h)) == 0) &&
                       kvs_validate_hdr(&h, (uint64_t)st.st_size, s->model_fp);
@@ -389,9 +391,21 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
     memcpy(h.model_fp_sha256, store->model_fp, 32u);
     q4_kv_snapshot_fingerprint(store->model_fp, tokens, n_tokens, h.prompt_sha256);
 
+    if (n_tokens > Q4_MAX_CONTEXT_TOKS) return -1;
     const uint64_t tok_bytes = (uint64_t)n_tokens * sizeof(int32_t);
-    h.payload_bytes = tok_bytes + h.kv_bytes + h.gdn_s_bytes
-                    + h.gdn_conv_bytes + h.ple_conv_bytes + h.aux_bytes;
+    uint64_t payload_sum = tok_bytes;
+    if (h.kv_bytes       > UINT64_MAX - payload_sum) return -1;
+    payload_sum += h.kv_bytes;
+    if (h.gdn_s_bytes    > UINT64_MAX - payload_sum) return -1;
+    payload_sum += h.gdn_s_bytes;
+    if (h.gdn_conv_bytes > UINT64_MAX - payload_sum) return -1;
+    payload_sum += h.gdn_conv_bytes;
+    if (h.ple_conv_bytes > UINT64_MAX - payload_sum) return -1;
+    payload_sum += h.ple_conv_bytes;
+    if (h.aux_bytes      > UINT64_MAX - payload_sum) return -1;
+    payload_sum += h.aux_bytes;
+    h.payload_bytes = payload_sum;
+    if (h.payload_bytes > UINT64_MAX - (uint64_t)sizeof(h)) return -1;
     const uint64_t file_bytes = (uint64_t)sizeof(h) + h.payload_bytes;
 
     /* Reject a single snapshot exceeding the entire configured disk cap */
@@ -438,7 +452,7 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
     snprintf(tmp_path, sizeof(tmp_path), "%s/.ks_%s_%u.q4ks.tmp.%d.%llu",
              store->dir, hex16, n_tokens, (int)getpid(), (unsigned long long)seq);
 
-    int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    int fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
 
     int rc = kvs_write_all(fd, &h, sizeof(h));
@@ -493,11 +507,13 @@ static int kvs_load_file_verified(q4_kv_snapshot_store_t *store,
                                   const uint8_t expected_sha[32],
                                   q4_prefix_state_t *out_state,
                                   uint8_t *out_anchor_kind) {
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
-
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
 
     q4_ks_hdr_t h;
     if (kvs_read_all(fd, &h, sizeof(h)) != 0 ||
@@ -651,9 +667,16 @@ int q4_kv_snapshot_load_best(q4_kv_snapshot_store_t *store,
     if (!store || !tokens || n_tokens == 0u || !out_state) return -1;
     memset(out_state, 0, sizeof(*out_state));
     out_state->ngram_window[0] = out_state->ngram_window[1] = out_state->ngram_window[2] = -1;
-    if (q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) return 0;
-
     uint32_t cap = (max_match_len > 0u && max_match_len < n_tokens) ? max_match_len : n_tokens;
+    /* Truncate search cap at the first visual pad token rather than aborting the
+     * entire search so valid pure-text system/chat prefixes remain reusable on multimodal turns. */
+    for (uint32_t i = 0u; i < cap; i++) {
+        if (tokens[i] == Q4_VIS_TOK_IMAGE_PAD || tokens[i] == Q4_VIS_TOK_VIDEO_PAD) {
+            cap = i;
+            break;
+        }
+    }
+    if (cap == 0u) return 0;
 
     pthread_mutex_lock(&store->mu);
     store->stat_lookups++;

@@ -189,7 +189,7 @@ q4aud_blk32_sdot_8x8_aarch64:
  *        const float   *xs    [x2],  // nb floats per-block act scales
  *        uint32_t       nb    [w3])  // number of 32-element blocks
  * ========================================================================= */
-    .arch armv8.2-a+fp16+dotprod
+    .arch armv8.2-a+dotprod
     .align 4
     .global q4aud_gemv_q8_0_sdot_aarch64
     .type   q4aud_gemv_q8_0_sdot_aarch64, %function
@@ -230,7 +230,7 @@ q4aud_gemv_q8_0_sdot_aarch64:
  *        const float   *xs    [x2],  // nb floats per-block act scales
  *        uint32_t       nb    [w3])  // number of 32-element blocks
  * ========================================================================= */
-    .arch armv8.2-a+fp16+dotprod
+    .arch armv8.2-a+dotprod
     .align 4
     .global q4aud_gemv_q4_0_sdot_aarch64
     .type   q4aud_gemv_q4_0_sdot_aarch64, %function
@@ -281,7 +281,7 @@ q4aud_gemv_q4_0_sdot_aarch64:
  *        uint32_t       nb   [w6],   // number of 32-element blocks
  *        float         *out  [x7])   // out[4] FP32 dot results
  * ========================================================================= */
-    .arch armv8.2-a+fp16+dotprod
+    .arch armv8.2-a+dotprod
     .align 4
     .global q4aud_gemv_q8_0_4row_sdot_aarch64
     .type   q4aud_gemv_q8_0_4row_sdot_aarch64, %function
@@ -364,7 +364,7 @@ q4aud_gemv_q8_0_4row_sdot_aarch64:
  *        uint32_t       nb   [w6],   // number of 32-element blocks
  *        float         *out  [x7])   // out[4] FP32 dot results
  * ========================================================================= */
-    .arch armv8.2-a+fp16+dotprod
+    .arch armv8.2-a+dotprod
     .align 4
     .global q4aud_gemv_q4_0_4row_sdot_aarch64
     .type   q4aud_gemv_q4_0_4row_sdot_aarch64, %function

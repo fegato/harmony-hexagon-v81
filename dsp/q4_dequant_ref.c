@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* q4_dequant_ref.c - Exact scalar C11 dequantizers & FWHT for all q4_qtype_t formats.
  * Supports BOTH Q4_LAYOUT_GGML_RAW (verbatim AoS GGML blocks) and Q4_LAYOUT_HVX_PLANAR
  * (128B-aligned SoA planes per docs/PACK_FORMAT_SPEC.md), plus scale_exp_bias guard.
@@ -210,27 +211,38 @@ static int dequant_row_trellis32(uint16_t qtype, int8_t scale_exp_bias,
     return Q4_OK;
 }
 
+static inline int32_t q4_quant_round_clamp_i8(float v) {
+    if (!isfinite(v)) return 0;
+    if (v >= 127.0f) return 127;
+    if (v <= -127.0f) return -127;
+    int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    return qi;
+}
+
 /* Quantize float[K] (K % 512 == 0) to symmetric int8 G=512 (half-away-from-zero, [-127, 127])
  * and pack into x_pack[K/4] uint32 matching TRELLIS32 2-stream step order for 0-shuffle vrmpy! */
 void q4_quantize_q8_g512_pack(const float *x, uint32_t k, uint32_t *x_pack_out, float *d_out) {
+    if (!x || !x_pack_out || !d_out) return;
     const uint32_t ng = k >> 9;
     int8_t qtmp[512];
     for (uint32_t g = 0u; g < ng; g++) {
         const float *xg = x + (size_t)g * 512u;
         float amax = 0.0f;
         for (uint32_t i = 0u; i < 512u; i++) {
-            float a = fabsf(xg[i]);
+            const float xi = xg[i];
+            if (!isfinite(xi)) continue;
+            float a = fabsf(xi);
             if (a > amax) amax = a;
         }
-        float d = amax / 127.0f;
-        float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        float d = isfinite(amax) ? (amax / 127.0f) : 0.0f;
+        float inv = (d > 0.0f && isfinite(d)) ? (1.0f / d) : 0.0f;
         d_out[g] = d;
         for (uint32_t i = 0u; i < 512u; i++) {
-            float v = xg[i] * inv;
-            int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
-            if (qi > 127) qi = 127;
-            if (qi < -127) qi = -127;
-            qtmp[i] = (int8_t)qi;
+            const float xi = xg[i];
+            float v = isfinite(xi) ? (xi * inv) : 0.0f;
+            qtmp[i] = (int8_t)q4_quant_round_clamp_i8(v);
         }
         uint32_t *dst = x_pack_out + (size_t)g * 128u;
         for (uint32_t p = 0u; p < 64u; p++) {
@@ -385,11 +397,28 @@ int q4_dequant_row_ref(uint16_t qtype, uint8_t layout_mode, uint32_t qmode,
         memcpy(&hdr, base, sizeof(hdr));
         if (hdr.magic != Q4_FITQ_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
         const uint32_t nw = fitq_tile_words((int)hdr.code_id);
-        if (nw == 0u || row_idx >= hdr.n_rows || n_cols != hdr.n_cols) return Q4_ERR_INVALID_ARG;
+        if (nw == 0u || hdr.n_rows == 0u || (hdr.n_rows & 511u) != 0u ||
+            hdr.n_cols == 0u || (hdr.n_cols & 15u) != 0u ||
+            row_idx >= hdr.n_rows || n_cols != hdr.n_cols ||
+            hdr.tiles_off < 128u || (hdr.tiles_off & 127u) != 0u ||
+            hdr.srow_off < 128u || (hdr.srow_off & 127u) != 0u) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if ((hdr.rot_in > 1u && ((hdr.rot_in & (hdr.rot_in - 1u)) != 0u || (hdr.n_cols % hdr.rot_in) != 0u)) ||
+            (hdr.rot_out > 1u && ((hdr.rot_out & (hdr.rot_out - 1u)) != 0u || (hdr.n_rows % hdr.rot_out) != 0u))) {
+            return Q4_ERR_INVALID_ARG;
+        }
         const uint32_t band = row_idx >> 9;
         const uint32_t lane = (row_idx >> 4) & 31u;
         const uint32_t r    = row_idx & 15u;
         const uint32_t n_kt = n_cols >> 4;
+        const uint64_t r_bands = hdr.n_rows >> 9;
+        const uint64_t tile_bytes = r_bands * (uint64_t)n_kt * (uint64_t)nw * 128ULL;
+        const uint64_t srow_bytes = (uint64_t)hdr.n_rows * 2ULL;
+        if (tile_bytes > (uint64_t)SIZE_MAX || (uint64_t)hdr.tiles_off > (uint64_t)SIZE_MAX - tile_bytes ||
+            srow_bytes > (uint64_t)SIZE_MAX || (uint64_t)hdr.srow_off > (uint64_t)SIZE_MAX - srow_bytes) {
+            return Q4_ERR_INVALID_ARG;
+        }
         const uint32_t *bt  = (const uint32_t *)(base + hdr.tiles_off) + (size_t)band * n_kt * nw * 32u;
         const float sr = q4_f16_to_f32_bits(rd_u16(base + hdr.srow_off + (size_t)row_idx * 2u));
         const float sc = hdr.unit_f32 * sr * (1.0f / 256.0f);
@@ -1069,24 +1098,26 @@ int q4_fwht_apply_ref(float *x, uint32_t n_elems, uint32_t block_size,
 
 void q4_quantize_q8_g64_ref(const float *x, uint32_t k, int8_t *q_out,
                             float *d_out, int32_t *sum_out) {
+    if (!x || !q_out || !d_out || !sum_out) return;
     const uint32_t ng = k >> 6;
     for (uint32_t g = 0u; g < ng; g++) {
         const float *xg = x + (size_t)g * 64u;
         float amax = 0.0f;
         for (uint32_t i = 0u; i < 64u; i++) {
-            float a = fabsf(xg[i]);
+            const float xi = xg[i];
+            if (!isfinite(xi)) continue;
+            float a = fabsf(xi);
             if (a > amax) amax = a;
         }
-        float d = amax / 127.0f;
-        float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        float d = isfinite(amax) ? (amax / 127.0f) : 0.0f;
+        float inv = (d > 0.0f && isfinite(d)) ? (1.0f / d) : 0.0f;
         d_out[g] = d;
         int32_t s = 0;
         int8_t *qg = q_out + (size_t)g * 64u;
         for (uint32_t i = 0u; i < 64u; i++) {
-            float v = xg[i] * inv;
-            int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
-            if (qi > 127) qi = 127;
-            if (qi < -127) qi = -127;
+            const float xi = xg[i];
+            float v = isfinite(xi) ? (xi * inv) : 0.0f;
+            int32_t qi = q4_quant_round_clamp_i8(v);
             qg[i] = (int8_t)qi;
             s += qi;
         }
@@ -1096,24 +1127,26 @@ void q4_quantize_q8_g64_ref(const float *x, uint32_t k, int8_t *q_out,
 
 void q4_quantize_q8_g32_ref(const float *x, uint32_t k, int8_t *q_out,
                             float *d_out, int32_t *sum_out) {
+    if (!x || !q_out || !d_out || !sum_out) return;
     const uint32_t ng = k >> 5;
     for (uint32_t g = 0u; g < ng; g++) {
         const float *xg = x + (size_t)g * 32u;
         float amax = 0.0f;
         for (uint32_t i = 0u; i < 32u; i++) {
-            float a = fabsf(xg[i]);
+            const float xi = xg[i];
+            if (!isfinite(xi)) continue;
+            float a = fabsf(xi);
             if (a > amax) amax = a;
         }
-        float d = amax / 127.0f;
-        float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        float d = isfinite(amax) ? (amax / 127.0f) : 0.0f;
+        float inv = (d > 0.0f && isfinite(d)) ? (1.0f / d) : 0.0f;
         d_out[g] = d;
         int32_t s = 0;
         int8_t *qg = q_out + (size_t)g * 32u;
         for (uint32_t i = 0u; i < 32u; i++) {
-            float v = xg[i] * inv;
-            int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
-            if (qi > 127) qi = 127;
-            if (qi < -127) qi = -127;
+            const float xi = xg[i];
+            float v = isfinite(xi) ? (xi * inv) : 0.0f;
+            int32_t qi = q4_quant_round_clamp_i8(v);
             qg[i] = (int8_t)qi;
             s += qi;
         }
@@ -1180,11 +1213,11 @@ int q4_p12_validate_blob(const uint8_t *base, uint32_t expected_rows,
     if (tot < 512ULL || (avail_bytes > 0ULL && tot > avail_bytes)) {
         return Q4_ERR_INVALID_ARG;
     }
-    if ((uint64_t)h.sm_off + sm_bytes > tot ||
-        (uint64_t)h.ex_off + ex_bytes > tot ||
-        (uint64_t)h.rowptr_off + rp_bytes > tot ||
-        (uint64_t)h.ecol_off + ec_bytes > tot ||
-        (uint64_t)h.ev_off + ev_bytes > tot) {
+    if ((uint64_t)h.sm_off > tot || sm_bytes > tot - (uint64_t)h.sm_off ||
+        (uint64_t)h.ex_off > tot || ex_bytes > tot - (uint64_t)h.ex_off ||
+        (uint64_t)h.rowptr_off > tot || rp_bytes > tot - (uint64_t)h.rowptr_off ||
+        (uint64_t)h.ecol_off > tot || ec_bytes > tot - (uint64_t)h.ecol_off ||
+        (uint64_t)h.ev_off > tot || ev_bytes > tot - (uint64_t)h.ev_off) {
         return Q4_ERR_INVALID_ARG;
     }
     const uint32_t *rp = (const uint32_t *)(base + h.rowptr_off);
@@ -1196,10 +1229,12 @@ int q4_p12_validate_blob(const uint8_t *base, uint32_t expected_rows,
 float q4_p12_dot_row_f32(const uint8_t *base, uint32_t row_idx,
                          uint32_t col_start, uint32_t col_count,
                          const float *x_f32, int8_t scale_exp_bias, int use_ref) {
+    if (!base || !x_f32) return 0.0f;
     q4_p12_mat_hdr_t h;
-    memcpy(&h, base, sizeof(h));
-    if (h.magic != Q4_P12_MAT_MAGIC || row_idx >= h.n_rows ||
-        col_start + col_count > h.k_cols) {
+    if (q4_p12_validate_blob(base, 0u, 0u, 0ULL, &h) != Q4_OK ||
+        row_idx >= h.n_rows ||
+        col_start > h.k_cols ||
+        col_count > h.k_cols - col_start) {
         return 0.0f;
     }
     const uint32_t K = h.k_cols;

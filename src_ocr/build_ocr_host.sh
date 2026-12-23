@@ -4,8 +4,8 @@
 #
 # Modes:
 #   ./build_ocr_host.sh cpu [--clean]          Host gcc CLI + unit tests (-Werror)
-#   ./build_ocr_host.sh android [--clean]      ARM64 Android 35 standalone CLI (q4-ocr, dlopen DSP)
-#   ./build_ocr_host.sh android-jni [--clean]  ARM64 Android 35 16KB JNI libharmony_ocr_engine.so
+#   ./build_ocr_host.sh android [--clean]      ARM64 Android API 31 standalone CLI (q4-ocr, dlopen DSP)
+#   ./build_ocr_host.sh android-jni [--clean]  ARM64 Android API 31 16KB JNI libharmony_ocr_engine.so
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +38,12 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_ocr_pdf.c"
 )
 
-COMMON_FLAGS="-std=c11 -Wall -Wextra -Werror -I${SCRIPT_DIR} -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
+COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" "-I${ROOT_DIR}/dsp_img")
+ANDROID_API="${ANDROID_API:-31}"
+# Base ARMv8.0-A for C TUs (zero SIGILL on base ARMv8.0 CPUs); ocr_gemm_aarch64.S
+# uses per-function .arch directives gated at runtime via AT_HWCAP/AT_HWCAP2.
+ANDROID_MARCH="${ANDROID_MARCH:-armv8-a}"
+ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
 
 case "${MODE}" in
     cpu)
@@ -46,19 +51,16 @@ case "${MODE}" in
         OBJ_DIR="${BUILD_DIR}/obj_cpu"
         [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
         mkdir -p "${OBJ_DIR}"
-        CFLAGS="${COMMON_FLAGS} -O2 -g"
+        CFLAGS=("${COMMON_FLAGS[@]}" -O2 -g)
         echo "[build_ocr] Native host build (${CC}, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
-            # shellcheck disable=SC2086
-            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
             OBJS+=("${obj}")
         done
-        # shellcheck disable=SC2086
-        "${CC}" ${CFLAGS} -c "${SCRIPT_DIR}/q4_ocr_cli.c" -o "${OBJ_DIR}/q4_ocr_cli.c.o"
-        # shellcheck disable=SC2086
-        "${CC}" ${CFLAGS} -c "${SCRIPT_DIR}/test_ocr_unit.c" -o "${OBJ_DIR}/test_ocr_unit.c.o"
+        "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/q4_ocr_cli.c" -o "${OBJ_DIR}/q4_ocr_cli.c.o"
+        "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/test_ocr_unit.c" -o "${OBJ_DIR}/test_ocr_unit.c.o"
         "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/q4_ocr_cli.c.o" \
             -o "${BUILD_DIR}/q4-ocr-cpu" -pthread -lm -ldl
         "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_ocr_unit.c.o" \
@@ -69,39 +71,36 @@ case "${MODE}" in
     android)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
-        RPC_INC="-I${SDK}/incs -I${SDK}/incs/stddef -I${SDK}/ipc/fastrpc/incs"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+        RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         OBJ_DIR="${BUILD_DIR}/obj_android"
         [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
         mkdir -p "${OBJ_DIR}"
         STUB_SRC=""
-        STUB_DEF=""
+        STUB_DEF=()
         if [[ -f "${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c" ]] && \
            grep -q "q4_img_dsp_ocr_reader_run" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
             STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
-            RPC_INC+=" -I${ROOT_DIR}/dsp_img/build"
-            STUB_DEF="-DQ4_OCR_HAVE_DSP_STUB"
+            RPC_INC+=("-I${ROOT_DIR}/dsp_img/build")
+            STUB_DEF=(-DQ4_OCR_HAVE_DSP_STUB)
         fi
-        CFLAGS="${COMMON_FLAGS} ${RPC_INC} ${STUB_DEF} -O3 -fno-math-errno -fno-trapping-math -march=armv8.2-a+fp16+dotprod -fPIE"
-        ASM_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod -fPIE -Wall -Wextra -Werror"
-        STUB_CFLAGS="-std=c11 ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types"
-        echo "[build_ocr] ARM64 Android API 35 standalone CLI (q4-ocr, -Wall -Wextra -Werror)"
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE)
+        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        echo "[build_ocr] ARM64 Android API ${ANDROID_API} standalone CLI (q4-ocr, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_ocr_cli.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
-            # shellcheck disable=SC2086
-            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
             OBJS+=("${obj}")
         done
-        # shellcheck disable=SC2086
-        "${CC}" ${ASM_FLAGS} -c "${SCRIPT_DIR}/asm/ocr_gemm_aarch64.S" -o "${OBJ_DIR}/ocr_gemm_aarch64.S.o"
+        "${CC}" "${ASM_FLAGS[@]}" -c "${SCRIPT_DIR}/asm/ocr_gemm_aarch64.S" -o "${OBJ_DIR}/ocr_gemm_aarch64.S.o"
         OBJS+=("${OBJ_DIR}/ocr_gemm_aarch64.S.o")
         if [[ -n "${STUB_SRC}" ]]; then
-            # shellcheck disable=SC2086
-            "${CC}" ${STUB_CFLAGS} -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
+            "${CC}" "${STUB_CFLAGS[@]}" -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
             OBJS+=("${OBJ_DIR}/q4_img_dsp_stub.c.o")
         fi
-        "${CC}" -O3 -march=armv8.2-a+fp16+dotprod -fPIE -pie -Wl,-z,max-page-size=16384 \
+        "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie -Wl,-z,max-page-size=16384 \
             "${OBJS[@]}" -lm -ldl -o "${BUILD_DIR}/q4-ocr.tmp.$$"
         "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-ocr.tmp.$$" || true
         mv -f "${BUILD_DIR}/q4-ocr.tmp.$$" "${BUILD_DIR}/q4-ocr"
@@ -111,40 +110,37 @@ case "${MODE}" in
     android-jni)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
-        RPC_INC="-I${SDK}/incs -I${SDK}/incs/stddef -I${SDK}/ipc/fastrpc/incs"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+        RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         OBJ_DIR="${BUILD_DIR}/obj_android_jni"
         [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
         mkdir -p "${OBJ_DIR}"
         STUB_SRC=""
-        STUB_DEF=""
+        STUB_DEF=()
         if [[ -f "${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c" ]] && \
            grep -q "q4_img_dsp_ocr_reader_run" "${ROOT_DIR}/dsp_img/build/q4_img_dsp.h" 2>/dev/null; then
             STUB_SRC="${ROOT_DIR}/dsp_img/build/q4_img_dsp_stub.c"
-            RPC_INC+=" -I${ROOT_DIR}/dsp_img/build"
-            STUB_DEF="-DQ4_OCR_HAVE_DSP_STUB"
+            RPC_INC+=("-I${ROOT_DIR}/dsp_img/build")
+            STUB_DEF=(-DQ4_OCR_HAVE_DSP_STUB)
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_ocr_jni.map"
-        CFLAGS="${COMMON_FLAGS} ${RPC_INC} ${STUB_DEF} -O3 -fno-math-errno -fno-trapping-math -march=armv8.2-a+fp16+dotprod -fPIC"
-        ASM_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod -fPIC -Wall -Wextra -Werror"
-        STUB_CFLAGS="-std=c11 ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types"
-        echo "[build_ocr] ARM64 Android API 35 16KB JNI (libharmony_ocr_engine.so, -Wall -Wextra -Werror)"
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        echo "[build_ocr] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_ocr_engine.so, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/harmony_ocr_jni.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
-            # shellcheck disable=SC2086
-            "${CC}" ${CFLAGS} -c "${s}" -o "${obj}"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
             OBJS+=("${obj}")
         done
-        # shellcheck disable=SC2086
-        "${CC}" ${ASM_FLAGS} -c "${SCRIPT_DIR}/asm/ocr_gemm_aarch64.S" -o "${OBJ_DIR}/ocr_gemm_aarch64.S.o"
+        "${CC}" "${ASM_FLAGS[@]}" -c "${SCRIPT_DIR}/asm/ocr_gemm_aarch64.S" -o "${OBJ_DIR}/ocr_gemm_aarch64.S.o"
         OBJS+=("${OBJ_DIR}/ocr_gemm_aarch64.S.o")
         if [[ -n "${STUB_SRC}" ]]; then
-            # shellcheck disable=SC2086
-            "${CC}" ${STUB_CFLAGS} -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
+            "${CC}" "${STUB_CFLAGS[@]}" -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
             OBJS+=("${OBJ_DIR}/q4_img_dsp_stub.c.o")
         fi
-        "${CC}" -shared -fPIC -O3 -march=armv8.2-a+fp16+dotprod \
+        "${CC}" -shared -fPIC -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
             -Wl,-z,max-page-size=16384 \
             -Wl,--soname,libharmony_ocr_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \

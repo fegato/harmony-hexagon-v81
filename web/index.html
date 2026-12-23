@@ -383,7 +383,7 @@ html, body {
         <div class="dot" id="statusDot"></div>
         <div class="title-wrap">
           <div class="title">Qwen4-35B <span class="tag-55">55B</span></div>
-          <div class="sub">Hexagon v81 · 8 MB VTCM · Redmagic 11 Pro</div>
+          <div class="sub" id="hdrSub">Harmony Engine · Local Runtime</div>
         </div>
       </div>
       <div class="hdr-btns">
@@ -493,6 +493,7 @@ html, body {
       <div class="fld"><label>Max Tokens</label><input id="sMaxTok" type="number" step="64" min="16" max="32768" value="1024"></div>
       <div class="fld"><label>Rep Penalty</label><input id="sRep" type="number" step="0.02" min="0.8" max="2.0" value="1.0"></div>
       <div class="fld"><label>Seed (0=random)</label><input id="sSeed" type="number" step="1" min="0" value="0"></div>
+      <div class="fld full"><label>API Key / Bearer Token (session-only, required if --api-key is set)</label><input id="sApiKey" type="password" autocomplete="off" placeholder="Optional Bearer token"></div>
       <div class="fld full"><label>System Prompt (optional)</label><textarea id="sSys" rows="3" placeholder="Leave blank for default Qwen4 reasoning system message"></textarea></div>
     </div>
   </div>
@@ -569,11 +570,49 @@ html, body {
     busy: false,
     abortCtrl: null,
     lastStats: {},
-    pendingImages: []
+    pendingImages: [],
+    authPrompted: false
   };
 
   const $ = (id) => document.getElementById(id);
   const escHtml = (s) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+
+  function getApiKey() {
+    const el = $("sApiKey");
+    if (el && el.value) return el.value.trim();
+    try { return (sessionStorage.getItem("harmony_api_key") || "").trim(); } catch (_) { return ""; }
+  }
+  function setApiKey(k) {
+    const clean = (k || "").trim();
+    const el = $("sApiKey");
+    if (el && el.value !== clean) el.value = clean;
+    try {
+      if (clean) sessionStorage.setItem("harmony_api_key", clean);
+      else sessionStorage.removeItem("harmony_api_key");
+    } catch (_) {}
+  }
+  function apiHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    const k = getApiKey();
+    if (k) h["Authorization"] = "Bearer " + k;
+    return h;
+  }
+  try {
+    const savedKey = sessionStorage.getItem("harmony_api_key");
+    if (savedKey && $("sApiKey")) $("sApiKey").value = savedKey;
+  } catch (_) {}
+  if ($("sApiKey")) {
+    $("sApiKey").addEventListener("input", () => {
+      setApiKey($("sApiKey").value);
+      state.authPrompted = false;
+    });
+    $("sApiKey").addEventListener("change", () => {
+      setApiKey($("sApiKey").value);
+      state.authPrompted = false;
+      fetchModels();
+      pollStats();
+    });
+  }
 
   function highlightCode(raw, lang) {
     const l = (lang || "").toLowerCase();
@@ -609,7 +648,7 @@ html, body {
     });
   }
 
-  let codeSeq = 0;
+  let msgCodeSeq = 0;
   const codeStore = new Map();
 
   function renderInline(t) {
@@ -626,7 +665,7 @@ html, body {
     return s;
   }
 
-  function renderMarkdown(text, streaming) {
+  function renderMarkdown(text, streaming, msgKey) {
     if (!text) return streaming ? '<span class="cursor"></span>' : "";
     const parts = [];
     const fenceRe = /```([A-Za-z0-9_+-]*)\n([\s\S]*?)(?:```|$)/g;
@@ -639,11 +678,14 @@ html, body {
     }
     if (last < text.length) parts.push({ t: "md", v: text.slice(last) });
 
+    /* Scope codeStore keys per message + block index so 60 FPS streaming overwrites in place (0 leak!) */
+    const keyPrefix = (msgKey || ("m" + (++msgCodeSeq))) + "_b";
+    let blockIdx = 0;
     let html = "";
     for (let pi = 0; pi < parts.length; pi++) {
       const p = parts[pi];
       if (p.t === "code") {
-        const cid = "c" + (++codeSeq);
+        const cid = keyPrefix + (blockIdx++);
         codeStore.set(cid, p.v);
         const hi = highlightCode(p.v, p.lang);
         const cur = (streaming && !p.closed && pi === parts.length - 1) ? '<span class="cursor"></span>' : "";
@@ -651,7 +693,7 @@ html, body {
       } else {
         const lines = p.v.split("\n");
         let inUl = false, inOl = false, inTbl = false, tblHead = false, pbuf = [];
-        const flushP = () => { if (pbuf.length) { html += `<p>${renderInline(pbuf.join("<br>"))}</p>`; pbuf = []; } };
+        const flushP = () => { if (pbuf.length) { html += `<p>${pbuf.map(renderInline).join("<br>")}</p>`; pbuf = []; } };
         const closeLists = () => {
           if (inUl) { html += "</ul>"; inUl = false; }
           if (inOl) { html += "</ol>"; inOl = false; }
@@ -820,12 +862,46 @@ html, body {
     }
     if (t.spec_mode) $("bSpec").textContent = `spec: ${t.spec_mode}`;
     $("mReadTag").textContent = state.busy ? "ACTIVE" : (t.backend || "READY").toUpperCase();
+    const hdrSub = $("hdrSub");
+    if (hdrSub && (t.backend || t.quant_profile)) {
+      const bits = [];
+      if (t.backend) bits.push(t.backend);
+      if (t.quant_profile) bits.push(t.quant_profile);
+      if (typeof t.mem_total_mb === "number" && t.mem_total_mb > 0) {
+        bits.push(`${(t.mem_total_mb / 1024).toFixed(0)} GB RAM`);
+      }
+      if (bits.length) hdrSub.textContent = bits.join(" · ");
+    }
+  }
+
+  function promptForApiKey() {
+    if (state.authPrompted) return;
+    state.authPrompted = true;
+    $("dlgSettings").classList.add("show");
+    if ($("sApiKey")) $("sApiKey").focus();
+  }
+
+  async function fetchModels() {
+    try {
+      const r = await fetch("/v1/models", { cache: "no-store", headers: apiHeaders() });
+      if (r.status === 401) { promptForApiKey(); return; }
+      if (!r.ok) return;
+      const d = await r.json();
+      if (d && d.data && d.data[0] && d.data[0].id) state.modelId = d.data[0].id;
+    } catch (_) {}
   }
 
   async function pollStats() {
     try {
-      const r = await fetch("/api/stats", { cache: "no-store" });
+      const r = await fetch("/api/stats", { cache: "no-store", headers: apiHeaders() });
+      if (r.status === 401) {
+        $("statusDot").className = "dot err";
+        $("mReadTag").textContent = "AUTH REQ";
+        promptForApiKey();
+        return;
+      }
       if (!r.ok) throw new Error();
+      state.authPrompted = false;
       const j = await r.json();
       $("statusDot").className = "dot" + (state.busy || j.busy ? " busy" : "");
       updateTelemetry(j);
@@ -833,9 +909,7 @@ html, body {
       $("statusDot").className = "dot err";
     }
   }
-  fetch("/v1/models", { cache: "no-store" }).then(r => r.ok ? r.json() : null).then(d => {
-    if (d && d.data && d.data[0] && d.data[0].id) state.modelId = d.data[0].id;
-  }).catch(() => {});
+  fetchModels();
   pollStats();
   setInterval(pollStats, 1800);
 
@@ -849,7 +923,7 @@ html, body {
 
   function abortGen() {
     if (state.abortCtrl) { state.abortCtrl.abort(); state.abortCtrl = null; }
-    fetch("/api/abort", { method: "POST" }).catch(() => {});
+    fetch("/api/abort", { method: "POST", headers: apiHeaders() }).catch(() => {});
   }
 
   function renderImgStrip() {
@@ -984,6 +1058,7 @@ html, body {
 
     let reasoning = "", content = "", lastTimings = null;
     let thinkT0 = 0, thinkDone = false, dirty = false, rafId = 0;
+    const msgCodeKey = "m" + (++msgCodeSeq);
 
     const flushUI = (final) => {
       dirty = false;
@@ -1002,7 +1077,7 @@ html, body {
         const dt = ((performance.now() - thinkT0) / 1000).toFixed(1);
         thinkLbl.textContent = `Thought for ${dt}s`;
       }
-      mdDiv.innerHTML = renderMarkdown(content, !final);
+      mdDiv.innerHTML = renderMarkdown(content, !final, msgCodeKey);
       const nearBottom = (feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 120;
       if (nearBottom || final) feed.scrollTop = feed.scrollHeight;
     };
@@ -1011,10 +1086,15 @@ html, body {
     try {
       const res = await fetch("/v1/chat/completions", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: apiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),
         signal: ctrl.signal
       });
+      if (res.status === 401) {
+        state.authPrompted = false;
+        promptForApiKey();
+        throw new Error("HTTP 401 Unauthorized — set API Key in Settings");
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const reader = res.body.getReader();
       const dec = new TextDecoder("utf-8");

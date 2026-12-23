@@ -181,10 +181,10 @@ def main():
 
     try:
         tok = AutoTokenizer.from_pretrained(args.audar_repo, subfolder="transformers")
-        llm = AutoModelForCausalLM.from_pretrained(args.audar_repo, subfolder="transformers", dtype=torch.float32).to(args.device).eval()
+        llm = AutoModelForCausalLM.from_pretrained(args.audar_repo, subfolder="transformers", torch_dtype=torch.float32).to(args.device).eval()
     except Exception:
         tok = AutoTokenizer.from_pretrained(args.audar_repo)
-        llm = AutoModelForCausalLM.from_pretrained(args.audar_repo, dtype=torch.float32).to(args.device).eval()
+        llm = AutoModelForCausalLM.from_pretrained(args.audar_repo, torch_dtype=torch.float32).to(args.device).eval()
     codec = ExactNeuCodecFP32Decoder(args.neucodec_pt, device=args.device)
     sys_pfx = tok.encode("user: Convert the text to speech:", add_special_tokens=False)
     assist = tok.encode("\nassistant:", add_special_tokens=False)

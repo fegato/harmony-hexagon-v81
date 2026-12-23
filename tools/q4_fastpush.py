@@ -38,6 +38,7 @@ import hashlib
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -82,6 +83,7 @@ class StreamTask:
     length: int
     fallback_host: Optional[str] = None  # direct phone_ip for pre-connect fallback
     file_offset: Optional[int] = None    # local read offset if different from remote pwrite offset
+    token_bytes: Optional[bytes] = None  # optional 16-byte auth token sent as b"Q4FA" + token_bytes
 
 
 @dataclass
@@ -508,6 +510,10 @@ def stream_task_worker(
             res.used_fallback = True
             active_link = "wifi"
 
+        # Optional 20-byte auth prefix ("Q4FA" + 16-byte session token)
+        if task.token_bytes is not None:
+            sock.sendall(b"Q4FA" + task.token_bytes)
+
         # 16-byte little-endian q4-fastrecv header: (remote_offset, length)
         sock.sendall(struct.pack("<QQ", task.offset, task.length))
 
@@ -649,13 +655,27 @@ def launch_remote_receiver(
     total_bytes: int,
     base_port: int,
     n_streams: int,
+    *,
+    bind_ip: str = "127.0.0.1",
+    token_hex: Optional[str] = None,
+    keep_partial: Optional[str] = None,
 ) -> tuple[subprocess.Popen[str], Optional[int]]:
     rdir = posixpath.dirname(remote_path)
     mkdir_cmd = f"mkdir -p {shlex.quote(rdir)} /data/local/tmp/q4" if rdir else "mkdir -p /data/local/tmp/q4"
-    recv_cmd = (
-        f"{shlex.quote(remote_bin)} {shlex.quote(remote_path)} "
-        f"{total_bytes} {base_port} {n_streams}"
-    )
+    recv_parts = [
+        remote_bin,
+        remote_path,
+        str(total_bytes),
+        str(base_port),
+        str(n_streams),
+        "--bind",
+        bind_ip,
+    ]
+    if token_hex:
+        recv_parts += ["--token", token_hex]
+    if keep_partial:
+        recv_parts += ["--keep-partial", keep_partial]
+    recv_cmd = " ".join(shlex.quote(p) for p in recv_parts)
     adb_cmd = [adb]
     if ctrl_serial:
         adb_cmd += ["-s", ctrl_serial]
@@ -720,6 +740,7 @@ def build_patch_stream_tasks(
     wifi_host: str,
     retry_base_port: int,
     wifi_streams: int,
+    token_bytes: Optional[bytes] = None,
 ) -> tuple[list[StreamTask], list[tuple[int, int, int]], int]:
     """Map failed (orig_off, orig_len) ranges onto contiguous patch offsets [0, patch_total).
 
@@ -769,6 +790,7 @@ def build_patch_stream_tasks(
                     offset=p_off + rel_off,
                     length=sub_len,
                     file_offset=d_off + rel_off,
+                    token_bytes=token_bytes,
                 )
             )
             s_idx += 1
@@ -846,6 +868,7 @@ class _MockFastRecv:
         self.kill_ports = set(kill_ports or ())
         self.kill_after_bytes = kill_after_bytes
         self.refuse_ports = set(refuse_ports or ())
+        self.token_bytes: Optional[bytes] = None
         self.listen_socks: list[Optional[socket.socket]] = []
         self.fd: int = -1
         self.threads: list[threading.Thread] = []
@@ -908,6 +931,10 @@ class _MockFastRecv:
             conn, _ = ls.accept()
             ls.close()
             conn.settimeout(10.0)
+            if self.token_bytes is not None:
+                auth_hdr = self._recv_exact(conn, 20)
+                if auth_hdr[:4] != b"Q4FA" or auth_hdr[4:] != self.token_bytes:
+                    raise PermissionError("bad stream auth token")
             hdr = self._recv_exact(conn, 16)
             off, length = struct.unpack("<QQ", hdr)
             if off > self.total_bytes or length > self.total_bytes - off:
@@ -1032,18 +1059,20 @@ def run_selftest() -> int:
         src_path.write_bytes(os.urandom(total_bytes))
         src_sha = sha256_file(src_path)
 
-        # 3. Dual-link happy path (8 USB + 8 Wi-Fi parallel loopback)
+        # 3. Dual-link happy path (8 USB + 8 Wi-Fi parallel loopback with 128-bit auth token)
         base_p = _pick_free_port_block(16)
         u_sl, w_sl = compute_dual_slices(total_bytes, 8, 8, usb_weight=0.65)
         dst1 = td / "dst_dual_ok.bin"
+        tok1 = os.urandom(16)
         recv1 = _MockFastRecv(dst1, total_bytes, base_p, len(u_sl) + len(w_sl))
+        recv1.token_bytes = tok1
         recv1.start()
         tasks1: list[StreamTask] = []
         for i, (off, ln) in enumerate(u_sl):
-            tasks1.append(StreamTask(i, "usb", "127.0.0.1", base_p + i, off, ln, fallback_host="127.0.0.1"))
+            tasks1.append(StreamTask(i, "usb", "127.0.0.1", base_p + i, off, ln, fallback_host="127.0.0.1", token_bytes=tok1))
         for j, (off, ln) in enumerate(w_sl):
             idx = len(u_sl) + j
-            tasks1.append(StreamTask(idx, "wifi", "127.0.0.1", base_p + idx, off, ln))
+            tasks1.append(StreamTask(idx, "wifi", "127.0.0.1", base_p + idx, off, ln, token_bytes=tok1))
         _, local_sha, res1, by_link1 = execute_stream_tasks(src_path, total_bytes, tasks1, verify_async=True)
         rc1 = recv1.join()
         assert rc1 == 0 and all(r.succeeded for r in res1)
@@ -1133,15 +1162,18 @@ def _run_wifi_only_transfer(
 ) -> tuple[int, float, Optional[str]]:
     slices = compute_slices(total_bytes, n_streams)
     eff_streams = len(slices)
+    token_hex = secrets.token_hex(16)
+    token_bytes = bytes.fromhex(token_hex)
     print(
         f"[fastpush] Wi-Fi TCP -> {phone_ip}:{base_port}..{base_port + eff_streams - 1} "
-        f"({total_bytes / (1024*1024):.2f} MiB, {eff_streams} streams)"
+        f"({total_bytes / (1024*1024):.2f} MiB, {eff_streams} streams, auth=on)"
     )
     recv_proc, recv_pid = launch_remote_receiver(
-        adb, ctrl_serial, remote_bin, remote_path, total_bytes, base_port, eff_streams
+        adb, ctrl_serial, remote_bin, remote_path, total_bytes, base_port, eff_streams,
+        bind_ip="0.0.0.0", token_hex=token_hex,
     )
     tasks = [
-        StreamTask(i, "wifi", phone_ip, base_port + i, off, ln)
+        StreamTask(i, "wifi", phone_ip, base_port + i, off, ln, token_bytes=token_bytes)
         for i, (off, ln) in enumerate(slices)
     ]
     try:
@@ -1194,8 +1226,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="Connect directly to --host:<port> without launching receiver via adb")
     ap.add_argument("--remote-bin", default=DEFAULT_REMOTE_BIN,
                     help=f"Receiver binary path on device (def: {DEFAULT_REMOTE_BIN})")
-    ap.add_argument("--verify", action="store_true",
-                    help="Verify exact SHA-256 checksum match after transfer")
+    ap.add_argument("--verify", dest="verify", action="store_true", default=True,
+                    help="Verify exact SHA-256 checksum match after transfer (default: ON)")
+    ap.add_argument("--no-verify", dest="verify", action="store_false",
+                    help="Disable post-transfer SHA-256 verification")
+    ap.add_argument("--token", default=None,
+                    help="Optional 32-hex auth token for --direct mode")
     ap.add_argument("--selftest", action="store_true",
                     help="Run local loopback dual-link & mid-transfer USB-disconnect self-test (0 ADB)")
     args = ap.parse_args(argv)
@@ -1224,7 +1260,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         slices = compute_slices(total_bytes, req_streams)
         eff_streams = len(slices)
         host = args.host or "127.0.0.1"
-        tasks = [StreamTask(i, "wifi", host, args.port + i, off, ln) for i, (off, ln) in enumerate(slices)]
+        tok_b = bytes.fromhex(args.token) if args.token else None
+        tasks = [StreamTask(i, "wifi", host, args.port + i, off, ln, token_bytes=tok_b) for i, (off, ln) in enumerate(slices)]
         elapsed, local_sha, results, _ = execute_stream_tasks(local_path, total_bytes, tasks, verify_async=args.verify)
         failed = [r for r in results if not r.succeeded]
         if failed:
@@ -1329,14 +1366,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         fwds: list[int] = []
         try:
             fwds = setup_usb_forwards(adb, usb_ser, ports)
+            token_hex = secrets.token_hex(16)
+            token_bytes = bytes.fromhex(token_hex)
             print(
                 f"[fastpush] USB TCP -> {usb_ser} (127.0.0.1:{args.port}..{args.port + eff - 1}, "
-                f"{total_bytes / (1024*1024):.2f} MiB, {eff} streams)"
+                f"{total_bytes / (1024*1024):.2f} MiB, {eff} streams, loopback-only, auth=on)"
             )
             recv_proc, recv_pid = launch_remote_receiver(
-                adb, usb_ser, args.remote_bin, args.remote_path, total_bytes, args.port, eff
+                adb, usb_ser, args.remote_bin, args.remote_path, total_bytes, args.port, eff,
+                bind_ip="127.0.0.1", token_hex=token_hex,
             )
-            tasks = [StreamTask(i, "usb", "127.0.0.1", args.port + i, off, ln) for i, (off, ln) in enumerate(slices)]
+            tasks = [StreamTask(i, "usb", "127.0.0.1", args.port + i, off, ln, token_bytes=token_bytes) for i, (off, ln) in enumerate(slices)]
             try:
                 elapsed, local_sha, results, _ = execute_stream_tasks(local_path, total_bytes, tasks, verify_async=args.verify)
             except BaseException:
@@ -1420,17 +1460,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     t_overall = time.monotonic()
     local_sha: Optional[str] = None
     usb_dropped = False
+    dual_token_hex = secrets.token_hex(16)
+    dual_token_bytes = bytes.fromhex(dual_token_hex)
+    dual_partial_remote = f"{args.remote_path}.q4fasttmp"
 
     try:
         recv_proc, recv_pid = launch_remote_receiver(
-            adb, ctrl_serial, args.remote_bin, args.remote_path, total_bytes, args.port, n_tot
+            adb, ctrl_serial, args.remote_bin, args.remote_path, total_bytes, args.port, n_tot,
+            bind_ip="0.0.0.0", token_hex=dual_token_hex, keep_partial=dual_partial_remote,
         )
         tasks: list[StreamTask] = []
         for i, (off, ln) in enumerate(usb_slices):
-            tasks.append(StreamTask(i, "usb", "127.0.0.1", args.port + i, off, ln, fallback_host=phone_ip))
+            tasks.append(StreamTask(i, "usb", "127.0.0.1", args.port + i, off, ln, fallback_host=phone_ip, token_bytes=dual_token_bytes))
         for j, (off, ln) in enumerate(wifi_slices):
             idx = n_u + j
-            tasks.append(StreamTask(idx, "wifi", phone_ip, args.port + idx, off, ln))
+            tasks.append(StreamTask(idx, "wifi", phone_ip, args.port + idx, off, ln, token_bytes=dual_token_bytes))
 
         try:
             elapsed1, local_sha, results1, by_link1 = execute_stream_tasks(
@@ -1480,15 +1524,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"{missing_bytes / 1048576:.1f} MiB over Wi-Fi ({phone_ip})..."
         )
         retry_port = args.port + FALLBACK_PORT_STRIDE
-        rem_sz = remote_file_size(adb, matched_wifi, args.remote_path)
+        rem_sz = remote_file_size(adb, matched_wifi, dual_partial_remote)
         all_aligned = all((off % ALIGN_BYTES == 0) and (ln % ALIGN_BYTES == 0) for off, ln in failed_ranges)
         if landed_bytes > 0 and rem_sz == total_bytes and all_aligned:
             patch_remote = f"{args.remote_path}.q4patch"
+            patch_token_hex = secrets.token_hex(16)
+            patch_token_bytes = bytes.fromhex(patch_token_hex)
             patch_tasks, patch_map, patch_total = build_patch_stream_tasks(
-                failed_ranges, phone_ip, retry_port, max(req_w, DEFAULT_WIFI_STREAMS)
+                failed_ranges, phone_ip, retry_port, max(req_w, DEFAULT_WIFI_STREAMS),
+                token_bytes=patch_token_bytes,
             )
             p_proc, p_pid = launch_remote_receiver(
-                adb, matched_wifi, args.remote_bin, patch_remote, patch_total, retry_port, len(patch_tasks)
+                adb, matched_wifi, args.remote_bin, patch_remote, patch_total, retry_port, len(patch_tasks),
+                bind_ip="0.0.0.0", token_hex=patch_token_hex,
             )
             try:
                 _, _, res_p, _ = execute_stream_tasks(local_path, patch_total, patch_tasks, verify_async=False)
@@ -1500,8 +1548,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             if rc_p != 0 or any(not r.succeeded for r in res_p):
                 print(f"[fastpush] ERROR: Wi-Fi delta-patch pass failed (rc={rc_p})", file=sys.stderr)
                 return 1
-            splice_patch_remote(adb, matched_wifi, patch_remote, args.remote_path, patch_map)
+            splice_patch_remote(adb, matched_wifi, patch_remote, dual_partial_remote, patch_map)
+            run_adb(
+                adb, matched_wifi,
+                ["shell", f"sync && mv -f {shlex.quote(dual_partial_remote)} {shlex.quote(args.remote_path)}"],
+                timeout=30.0,
+            )
         else:
+            run_adb(
+                adb, matched_wifi,
+                ["shell", f"rm -f {shlex.quote(dual_partial_remote)}"],
+                check=False, timeout=10.0,
+            )
             # Remote target missing/unsized or 0 bytes landed -> clean full-file Wi-Fi retry
             rc_w, _, local_sha = _run_wifi_only_transfer(
                 adb, matched_wifi, phone_ip, args.remote_bin, local_path,

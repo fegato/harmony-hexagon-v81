@@ -410,7 +410,11 @@ print("<<<V30_DSP_JSON_END>>>")
 # Pillar 2: All 5 Play Store ARM64 JNI .so Libs + 5 CLIs
 # ---------------------------------------------------------------------------
 
-def audit_audio_jni_elf_bytes(label: str, data: bytes) -> CheckResult:
+def audit_audio_jni_elf_bytes(
+    label: str,
+    data: bytes,
+    require_stack_protector: bool = False,
+) -> CheckResult:
     """Audit libharmony_audio_engine.so allowing optional JNI_OnLoad/JNI_OnUnload
     while strictly enforcing exact 11 Java_com_harmony_qwen4_service_HarmonyAudioNative_* exports."""
     base_res = audit_arm64_elf_bytes(
@@ -421,6 +425,7 @@ def audit_audio_jni_elf_bytes(label: str, data: bytes) -> CheckResult:
         expected_soname="libharmony_audio_engine.so",
         frozen_jni_exports=None,
         allowed_jni_prefix=None,
+        require_stack_protector=require_stack_protector,
     )
     try:
         info = parse_elf64_bytes(data)
@@ -457,6 +462,7 @@ def _audit_elf_file(
     expected_soname: Optional[str],
     frozen_jni_exports: Optional[Set[str]],
     allowed_jni_prefix: Optional[str],
+    require_stack_protector: bool = False,
 ) -> CheckResult:
     if not path.is_file():
         return CheckResult(
@@ -473,6 +479,7 @@ def _audit_elf_file(
         expected_soname=expected_soname,
         frozen_jni_exports=frozen_jni_exports,
         allowed_jni_prefix=allowed_jni_prefix,
+        require_stack_protector=require_stack_protector,
     )
 
 
@@ -515,6 +522,7 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
                 expected_soname=soname,
                 frozen_jni_exports=expected,
                 allowed_jni_prefix=prefix,
+                require_stack_protector=True,
             )
         )
 
@@ -531,7 +539,7 @@ def audit_v30_host_binaries(repo_root: Path) -> List[CheckResult]:
             )
         )
     else:
-        r_aud = audit_audio_jni_elf_bytes(aud_rel, aud_p.read_bytes())
+        r_aud = audit_audio_jni_elf_bytes(aud_rel, aud_p.read_bytes(), require_stack_protector=True)
         r_aud.details["size_bytes"] = aud_p.stat().st_size
         r_aud.details["sha256"] = sha256_file(aud_p)
         results.append(r_aud)
@@ -642,15 +650,16 @@ def run_v30_hw_quant_tests(repo_root: Path) -> List[CheckResult]:
     return results
 
 
-def run_optional_dsp_golden_and_video(repo_root: Path) -> List[CheckResult]:
+def run_video_mrope_asan_test(repo_root: Path) -> CheckResult:
     posix_repo = _to_posix_path(repo_root)
-    results: List[CheckResult] = []
-
-    # 1. tests/test_video_mrope_q4v1.c
     vid_cmd = (
-        f"gcc -O2 -std=c11 -Wall -Wextra -Werror -I'{posix_repo}/include' -I'{posix_repo}/src' "
+        f"gcc -O1 -g -std=c11 -Wall -Wextra -Werror "
+        f"-fsanitize=address,undefined -fno-omit-frame-pointer "
+        f"-I'{posix_repo}/include' -I'{posix_repo}/src' "
         f"'{posix_repo}/tests/test_video_mrope_q4v1.c' '{posix_repo}/src/vision_enc.c' "
         f"-lm -pthread -o /tmp/v30_test_video_mrope_$$ && "
+        f"ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1 "
+        f"UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "
         f"/tmp/v30_test_video_mrope_$$; RC=$?; rm -f /tmp/v30_test_video_mrope_$$; exit $RC"
     )
     p_vid = subprocess.run(
@@ -659,14 +668,20 @@ def run_optional_dsp_golden_and_video(repo_root: Path) -> List[CheckResult]:
     )
     vid_out = (p_vid.stdout or "") + "\n" + (p_vid.stderr or "")
     vid_line = [l.strip() for l in vid_out.splitlines() if "summary:" in l]
-    results.append(
-        CheckResult(
-            name="unit:test_video_mrope_q4v1",
-            passed=(p_vid.returncode == 0),
-            summary=vid_line[-1] if vid_line else f"rc={p_vid.returncode}",
-            failures=[] if p_vid.returncode == 0 else [vid_out[-600:]],
-        )
+    return CheckResult(
+        name="unit:test_video_mrope_q4v1",
+        passed=(p_vid.returncode == 0),
+        summary=vid_line[-1] if vid_line else f"rc={p_vid.returncode}",
+        failures=[] if p_vid.returncode == 0 else [vid_out[-600:]],
     )
+
+
+def run_optional_dsp_golden_and_video(repo_root: Path, include_video: bool = True) -> List[CheckResult]:
+    posix_repo = _to_posix_path(repo_root)
+    results: List[CheckResult] = []
+
+    if include_video:
+        results.append(run_video_mrope_asan_test(repo_root))
 
     # 2. dsp/build/test_golden_host --unit-only inside :ro Docker
     gold_cmd = (
@@ -956,12 +971,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 libfuzzer_runs=args.libfuzzer_runs,
             )
         )
+        results.append(run_video_mrope_asan_test(repo_root))
 
     if not args.skip_hw_quant:
         results.extend(run_v30_hw_quant_tests(repo_root))
 
     if args.run_golden_unit:
-        results.extend(run_optional_dsp_golden_and_video(repo_root))
+        results.extend(run_optional_dsp_golden_and_video(repo_root, include_video=args.skip_asan))
 
     if not args.skip_hygiene:
         results.append(audit_v30_repo_hygiene(repo_root, spdx_scope=args.spdx_scope))

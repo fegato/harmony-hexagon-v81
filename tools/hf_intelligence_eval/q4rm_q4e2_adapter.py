@@ -85,6 +85,24 @@ def _get_lib(lib_path: str | Path | None = None):
         ]
         lib.q4_bridge_dequant_matrix.restype = ctypes.c_int
 
+        if hasattr(lib, "q4_bridge_dequant_matrix_bounded"):
+            lib.q4_bridge_dequant_matrix_bounded.argtypes = [
+                ctypes.c_uint16,
+                ctypes.c_uint8,
+                ctypes.c_uint32,
+                ctypes.c_int8,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint16,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.q4_bridge_dequant_matrix_bounded.restype = ctypes.c_int
+
         lib.q4_bridge_dequant_layer_experts.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(BridgeExpertSpec),
@@ -199,20 +217,43 @@ class Q4RMReader:
             sign_mode = 2
         elif t["flags"] & Q4_TFLAG_FWHT_SIGNS:
             sign_mode = 1
-        rc = self._lib.q4_bridge_dequant_matrix(
-            t["qtype"],
-            t["layout_mode"],
-            t["flags"] & Q4_QMODE_MASK,
-            t["scale_exp_bias"],
-            ctypes.c_void_p(self._base_ptr + t["file_offset"]),
-            poff_arr,
-            n_rows,
-            n_cols,
-            t["fwht_block_size"],
-            sign_mode,
-            t["fwht_seed"],
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        )
+        foff = int(t["file_offset"])
+        bsz = int(t["byte_size"])
+        if foff < 0 or bsz <= 0 or foff + bsz > self._size:
+            raise RuntimeError(
+                f"Tensor bounds out of file range for lid={lid} tid={tid}: off={foff} size={bsz} file={self._size}"
+            )
+        if hasattr(self._lib, "q4_bridge_dequant_matrix_bounded"):
+            rc = self._lib.q4_bridge_dequant_matrix_bounded(
+                t["qtype"],
+                t["layout_mode"],
+                t["flags"] & Q4_QMODE_MASK,
+                t["scale_exp_bias"],
+                ctypes.c_void_p(self._base_ptr + foff),
+                ctypes.c_size_t(bsz),
+                poff_arr,
+                n_rows,
+                n_cols,
+                t["fwht_block_size"],
+                sign_mode,
+                t["fwht_seed"],
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        else:
+            rc = self._lib.q4_bridge_dequant_matrix(
+                t["qtype"],
+                t["layout_mode"],
+                t["flags"] & Q4_QMODE_MASK,
+                t["scale_exp_bias"],
+                ctypes.c_void_p(self._base_ptr + foff),
+                poff_arr,
+                n_rows,
+                n_cols,
+                t["fwht_block_size"],
+                sign_mode,
+                t["fwht_seed"],
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
         if rc != 0:
             raise RuntimeError(f"dequant_tensor failed rc={rc} for lid={lid} tid={tid}")
         return out[0] if dims[1] == 0 else out

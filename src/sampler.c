@@ -213,7 +213,8 @@ static size_t dedup_recent(const int32_t *recent, size_t n_recent,
         start = n_recent - (size_t)rep_window;
     }
     size_t n = 0;
-    for (size_t i = start; i < n_recent; i++) {
+    /* Iterate newest-to-oldest so the cap always retains the most recent unique tokens */
+    for (size_t i = n_recent; i-- > start; ) {
         int32_t id = recent[i];
         if (id < 0 || (size_t)id >= vocab) continue;
         bool dup = false;
@@ -318,8 +319,12 @@ static size_t filter_candidates(const float *logits, size_t vocab,
                                                       use_pen ? &pcfg : NULL, recent, n_recent,
                                                       pre, pre_cap, &max_l_out);
             if (got != (size_t)-1 && got > 0u) {
-                cands = (got <= stack_cap) ? stack_buf : (cand_t *)malloc(got * sizeof(cand_t));
-                if (cands) {
+                if (got <= stack_cap) {
+                    cands = stack_buf;
+                } else {
+                    cands = (cand_t *)malloc(got * sizeof(cand_t));
+                }
+                if (got <= stack_cap || cands != NULL) {
                     for (size_t i = 0u; i < got; i++) {
                         cands[i].val = pre[i].val;
                         cands[i].id  = pre[i].id;
@@ -331,13 +336,17 @@ static size_t filter_candidates(const float *logits, size_t vocab,
         }
     }
 
-    if (!cands) {
-        cands = (k <= stack_cap) ? stack_buf : (cand_t *)malloc(k * sizeof(cand_t));
-        if (!cands) {
-            stack_buf[0].id = q4_argmax_f32(logits, vocab);
-            stack_buf[0].val = 1.0f;
-            *out_cands = stack_buf;
-            return 1;
+    if (n_filled == 0u) {
+        if (k <= stack_cap) {
+            cands = stack_buf;
+        } else {
+            cands = (cand_t *)malloc(k * sizeof(cand_t));
+            if (!cands) {
+                stack_buf[0].id = q4_argmax_f32(logits, vocab);
+                stack_buf[0].val = 1.0f;
+                *out_cands = stack_buf;
+                return 1;
+            }
         }
         if (allowed_mask) {
             /* Fast bitset-skipping scan: O(n_words + popcount(mask)) -> < 5 us on sparse JSON masks */

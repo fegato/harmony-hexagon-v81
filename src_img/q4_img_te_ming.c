@@ -30,6 +30,12 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #define MING_TE_VOCAB       157184u
 #define MING_TE_DIM         2048u
 #define MING_TE_HEADS       16u
@@ -499,20 +505,107 @@ static size_t bpe_utf8_decode(const char *s, size_t pos, size_t plen, uint32_t *
     return 1u;
 }
 
+/* Exact Unicode space/number/mark/letter classification matching src/tokenizer.c (#102) */
+static bool bpe_uc_is_space(uint32_t cp) {
+    if (cp < 0x80u) return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f';
+    if (cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u || cp == 0x2028u || cp == 0x2029u ||
+        cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u) return true;
+    return (cp >= 0x2000u && cp <= 0x200Au);
+}
+
+static bool bpe_uc_is_number(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp < 0x80u) return false;
+    return (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u ||
+            (cp >= 0x00BCu && cp <= 0x00BEu) ||
+            (cp >= 0x0660u && cp <= 0x0669u) || /* Arabic-Indic */
+            (cp >= 0x06F0u && cp <= 0x06F9u) || /* Extended Arabic-Indic */
+            (cp >= 0x0966u && cp <= 0x096Fu) || /* Devanagari */
+            (cp >= 0x09E6u && cp <= 0x09EFu) || /* Bengali */
+            (cp >= 0x0E50u && cp <= 0x0E59u) || /* Thai */
+            (cp >= 0x2070u && cp <= 0x2079u) || /* Superscripts */
+            (cp >= 0x2080u && cp <= 0x2089u) || /* Subscripts */
+            (cp >= 0x2150u && cp <= 0x2188u) || /* Number Forms */
+            (cp >= 0x2460u && cp <= 0x249Bu) || /* Enclosed */
+            (cp >= 0xFF10u && cp <= 0xFF19u));  /* Fullwidth digits */
+}
+
+static bool bpe_uc_is_mark(uint32_t cp) {
+    if (cp < 0x0300u) return false;
+    return ((cp >= 0x0300u && cp <= 0x036Fu) || /* Combining Diacritical */
+            (cp >= 0x0483u && cp <= 0x0489u) ||
+            (cp >= 0x0591u && cp <= 0x05BDu) ||
+            (cp >= 0x0610u && cp <= 0x061Au) ||
+            (cp >= 0x064Bu && cp <= 0x065Fu) || /* Arabic Tashkeel */
+            cp == 0x0670u ||                    /* Arabic Superscript Alef */
+            (cp >= 0x0900u && cp <= 0x0903u) ||
+            (cp >= 0x093Au && cp <= 0x094Fu) ||
+            (cp >= 0x0951u && cp <= 0x0957u) ||
+            (cp >= 0x0E31u && cp <= 0x0E3Au) ||
+            (cp >= 0x0E47u && cp <= 0x0E4Eu) ||
+            (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+            (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
+            (cp >= 0x20D0u && cp <= 0x20FFu) ||
+            (cp >= 0xFE00u && cp <= 0xFE0Fu) || /* Variation Selectors */
+            (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
+            (cp >= 0xE0100u && cp <= 0xE01EFu));
+}
+
+static bool bpe_uc_is_letter(uint32_t cp) {
+    if (cp < 0x80u) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    if (cp == 0x00AAu || cp == 0x00B5u || cp == 0x00BAu) return true;
+    if (cp >= 0x00C0u && cp <= 0x00FFu) return (cp != 0x00D7u && cp != 0x00F7u);
+    if (cp >= 0x0100u && cp <= 0x02C1u) return true;  /* Latin Ext A/B, IPA */
+    if (cp >= 0x02C6u && cp <= 0x02D1u) return true;
+    if (cp >= 0x02E0u && cp <= 0x02E4u) return true;
+    if (cp >= 0x0370u && cp <= 0x052Fu) {             /* Greek, Coptic, Cyrillic */
+        if (cp == 0x0374u || cp == 0x0375u || cp == 0x037Eu || cp == 0x0384u ||
+            cp == 0x0385u || cp == 0x0387u || (cp >= 0x0482u && cp <= 0x0489u)) return false;
+        return true;
+    }
+    if (cp >= 0x0531u && cp <= 0x0587u) return true;  /* Armenian */
+    if (cp >= 0x05D0u && cp <= 0x05F2u) return true;  /* Hebrew */
+    if (cp >= 0x0620u && cp <= 0x064Au) return true;  /* Arabic */
+    if (cp >= 0x066Eu && cp <= 0x06D5u && cp != 0x0670u) return true;
+    if (cp >= 0x0710u && cp <= 0x072Fu) return true;  /* Syriac */
+    if (cp >= 0x0904u && cp <= 0x0939u) return true;  /* Devanagari */
+    if (cp >= 0x0958u && cp <= 0x0961u) return true;
+    if (cp >= 0x0985u && cp <= 0x09B9u) return true;  /* Bengali */
+    if (cp >= 0x0E01u && cp <= 0x0E30u) return true;  /* Thai */
+    if (cp >= 0x0E40u && cp <= 0x0E46u) return true;
+    if (cp >= 0x10A0u && cp <= 0x10FFu) return true;  /* Georgian */
+    if (cp >= 0x1100u && cp <= 0x11FFu) return true;  /* Hangul Jamo */
+    if (cp >= 0x1E00u && cp <= 0x1EFFu) return true;  /* Latin Ext Additional */
+    if (cp >= 0x1F00u && cp <= 0x1FFFu) return true;  /* Greek Extended */
+    if (cp == 0x2102u || cp == 0x2107u || (cp >= 0x210Au && cp <= 0x2113u) ||
+        cp == 0x2115u || (cp >= 0x2119u && cp <= 0x211Du) || cp == 0x2124u ||
+        cp == 0x2126u || cp == 0x2128u || (cp >= 0x212Au && cp <= 0x212Du) ||
+        (cp >= 0x212Fu && cp <= 0x2139u)) return true;
+    if (cp == 0x3005u || cp == 0x3006u || (cp >= 0x3031u && cp <= 0x3035u) ||
+        cp == 0x303Bu || cp == 0x303Cu) return true;
+    if (cp >= 0x3041u && cp <= 0x3096u) return true;  /* Hiragana */
+    if (cp >= 0x309Du && cp <= 0x309Fu) return true;
+    if (cp >= 0x30A1u && cp <= 0x30FAu) return true;  /* Katakana */
+    if (cp >= 0x30FCu && cp <= 0x30FFu) return true;
+    if (cp >= 0x3105u && cp <= 0x312Fu) return true;  /* Bopomofo */
+    if (cp >= 0x3131u && cp <= 0x318Eu) return true;  /* Hangul Compat */
+    if (cp >= 0x3400u && cp <= 0x4DBFu) return true;  /* CJK Ext A */
+    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;  /* CJK Unified */
+    if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;  /* Hangul Syllables */
+    if (cp >= 0xF900u && cp <= 0xFAFFu) return true;  /* CJK Compat */
+    if (cp >= 0xFF21u && cp <= 0xFF3Au) return true;  /* Fullwidth A-Z */
+    if (cp >= 0xFF41u && cp <= 0xFF5Au) return true;  /* Fullwidth a-z */
+    if (cp >= 0xFF66u && cp <= 0xFFDCu) return true;  /* Halfwidth Katakana/Hangul */
+    if (cp >= 0x20000u && cp <= 0x323AFu) return true; /* CJK Ext B..H */
+    return false;
+}
+
 static bpe_cp_class_t bpe_classify_cp(uint32_t cp) {
     if (cp == '\r' || cp == '\n') return BPE_CP_NL;
-    if (cp == ' ' || cp == '\t' || cp == '\v' || cp == '\f' ||
-        cp == 0x00A0u || cp == 0x3000u) return BPE_CP_WS;
-    if (cp >= '0' && cp <= '9') return BPE_CP_DIGIT;
-    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
-        (cp >= 0x00C0u && cp <= 0x02AFu) ||
-        (cp >= 0x0370u && cp <= 0x1FFFu) ||
-        (cp >= 0x3040u && cp <= 0x31FFu) ||
-        (cp >= 0x3400u && cp <= 0x9FFFu) ||
-        (cp >= 0xAC00u && cp <= 0xD7AFu) ||
-        (cp >= 0xF900u && cp <= 0xFAFFu)) {
-        return BPE_CP_LETTER;
-    }
+    if (bpe_uc_is_space(cp))      return BPE_CP_WS;
+    if (bpe_uc_is_number(cp))     return BPE_CP_DIGIT;
+    if (bpe_uc_is_mark(cp))       return BPE_CP_PUNCT;
+    if (bpe_uc_is_letter(cp))     return BPE_CP_LETTER;
     return BPE_CP_PUNCT;
 }
 
@@ -666,22 +759,18 @@ static size_t bpe_next_segment_end(const char *prompt, size_t pos, size_t plen,
 static int bpe_encode_impl(const char *tokenizer_json_path,
                            const char *prompt,
                            bool qwen_ws_nl_regex,
+                           bool allow_special,
+                           bool emit_eos_if_empty,
                            int32_t *out_ids,
                            uint32_t max_ids,
                            uint32_t *out_count) {
     if (out_count) *out_count = 0u;
-    if (!prompt || !out_ids || max_ids == 0u || !out_count) return Q4_IMG_ERR_ARG;
+    if (!prompt || !out_count || (!out_ids && max_ids > 0u)) return Q4_IMG_ERR_ARG;
+    if (max_ids == 0u && emit_eos_if_empty) return Q4_IMG_ERR_ARG;
 
+    /* Fail closed when tokenizer.json path is missing (#100): never feed raw UTF-8 bytes */
     if (!tokenizer_json_path || !tokenizer_json_path[0]) {
-        /* Deterministic ASCII byte fallback when tokenizer.json isn't supplied */
-        size_t plen = strlen(prompt);
-        uint32_t n = 0u;
-        for (size_t i = 0u; i < plen && n < max_ids; i++) {
-            out_ids[n++] = (int32_t)(uint8_t)prompt[i];
-        }
-        if (n == 0u) out_ids[n++] = 32;
-        *out_count = n;
-        return Q4_IMG_OK;
+        return Q4_IMG_ERR_ARG;
     }
 
     pthread_mutex_lock(&g_bpe_cache.mu);
@@ -690,21 +779,22 @@ static int bpe_encode_impl(const char *tokenizer_json_path,
         pthread_mutex_unlock(&g_bpe_cache.mu);
         return lrc;
     }
-    const str_u32_map_t *vocab_p  = &g_bpe_cache.vocab;
-    const str_u32_map_t *merges_p = &g_bpe_cache.merges;
-    const added_tok_t   *added      = g_bpe_cache.added;
-    const uint32_t       n_added    = g_bpe_cache.n_added;
+    const str_u32_map_t *vocab_p    = &g_bpe_cache.vocab;
+    const str_u32_map_t *merges_p   = &g_bpe_cache.merges;
+    const added_tok_t   *added      = allow_special ? g_bpe_cache.added : NULL;
+    const uint32_t       n_added    = allow_special ? g_bpe_cache.n_added : 0u;
     const uint8_t       *first_byte = g_bpe_cache.added_first_byte;
 
-    /* Byte-level pre-split + exact special-token match + greedy lowest-rank BPE merge */
+    /* Byte-level pre-split + optional special-token match + greedy lowest-rank BPE merge */
     const size_t plen = strlen(prompt);
     uint32_t out_n = 0u;
     size_t pos = 0u;
     while (pos < plen && out_n < max_ids) {
-        /* 0. Check all added special tokens (longest match first via O(1) first-byte filter) */
+        /* 0. Check all added special tokens when allow_special is enabled */
         int32_t matched_special_id  = -1;
         size_t  matched_special_len = 0u;
-        if (bpe_match_added_at(prompt, pos, plen, added, n_added, first_byte,
+        if (allow_special &&
+            bpe_match_added_at(prompt, pos, plen, added, n_added, first_byte,
                                &matched_special_id, &matched_special_len)) {
             out_ids[out_n++] = matched_special_id;
             pos += matched_special_len;
@@ -780,9 +870,22 @@ static int bpe_encode_impl(const char *tokenizer_json_path,
     }
 
     pthread_mutex_unlock(&g_bpe_cache.mu);
-    if (out_n == 0u) out_ids[out_n++] = qwen_ws_nl_regex ? Q4_IMG_QWEN3_EOS_TOKEN_ID : 156895;
+    if (out_n == 0u && emit_eos_if_empty && max_ids > 0u) {
+        out_ids[out_n++] = qwen_ws_nl_regex ? Q4_IMG_QWEN3_EOS_TOKEN_ID : 156895;
+    }
     *out_count = out_n;
     return Q4_IMG_OK;
+}
+
+int q4_img_bpe_encode_segment(const char *tokenizer_json_path,
+                              const char *text,
+                              bool qwen_ws_nl_regex,
+                              bool allow_special,
+                              int32_t *out_ids,
+                              uint32_t max_ids,
+                              uint32_t *out_count) {
+    return bpe_encode_impl(tokenizer_json_path, text, qwen_ws_nl_regex,
+                           allow_special, false, out_ids, max_ids, out_count);
 }
 
 int q4_img_bpe_encode_ex(const char *tokenizer_json_path,
@@ -792,7 +895,7 @@ int q4_img_bpe_encode_ex(const char *tokenizer_json_path,
                          uint32_t max_ids,
                          uint32_t *out_count) {
     return bpe_encode_impl(tokenizer_json_path, prompt, qwen_ws_nl_regex,
-                           out_ids, max_ids, out_count);
+                           true, true, out_ids, max_ids, out_count);
 }
 
 int q4_img_ming_bpe_encode(const char *tokenizer_json_path,
@@ -801,7 +904,7 @@ int q4_img_ming_bpe_encode(const char *tokenizer_json_path,
                            uint32_t max_ids,
                            uint32_t *out_count) {
     return bpe_encode_impl(tokenizer_json_path, prompt, false,
-                           out_ids, max_ids, out_count);
+                           true, true, out_ids, max_ids, out_count);
 }
 
 /* Exact upstream BailingMM2 chat template (processing_bailingmm2.py:57-61, 380-415):
@@ -1948,8 +2051,8 @@ int q4_img_ming_te_encode_vision_rgba(const q4_img_file_t *te_file,
     const uint32_t n_wx  = (grid_w_m + win_m - 1u) / win_m;
     const uint32_t n_win = n_wy * n_wx;
 
-    uint32_t *win_idx      = (uint32_t *)malloc((size_t)n_merged * sizeof(uint32_t));
-    uint32_t *cu_win       = (uint32_t *)malloc((size_t)(n_win + 1u) * sizeof(uint32_t));
+    uint32_t *win_idx      = (uint32_t *)calloc((size_t)n_merged, sizeof(uint32_t));
+    uint32_t *cu_win       = (uint32_t *)calloc((size_t)(n_win + 1u), sizeof(uint32_t));
     uint32_t *pos_row_win  = (uint32_t *)malloc((size_t)n_patch * sizeof(uint32_t));
     uint32_t *pos_col_win  = (uint32_t *)malloc((size_t)n_patch * sizeof(uint32_t));
     float    *patch_vecs   = (float *)malloc((size_t)n_patch * vp.patch_in_dim * sizeof(float));
@@ -3378,3 +3481,7 @@ int q4_img_ming_te_encode(const q4_img_file_t *te_file,
     return q4_img_ming_te_encode_ex(te_file, rpc, prompt_ids, n_prompt,
                                     out_scale_embeds, out_cap_feats_2, io_pcycles, NULL);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

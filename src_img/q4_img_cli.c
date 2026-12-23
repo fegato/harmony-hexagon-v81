@@ -10,6 +10,31 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
+static void print_json_escaped(FILE *fp, const char *s) {
+    if (!fp || !s) return;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '"':  fputs("\\\"", fp); break;
+            case '\\': fputs("\\\\", fp); break;
+            case '\b': fputs("\\b",  fp); break;
+            case '\f': fputs("\\f",  fp); break;
+            case '\n': fputs("\\n",  fp); break;
+            case '\r': fputs("\\r",  fp); break;
+            case '\t': fputs("\\t",  fp); break;
+            default:
+                if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned)*p);
+                else            fputc((int)*p, fp);
+                break;
+        }
+    }
+}
+
 static bool cli_progress_cb(uint32_t step,
                             uint32_t total_steps,
                             const uint8_t *preview_rgb,
@@ -46,7 +71,7 @@ static void print_usage(const char *prog) {
             "  --steps <N>               Denoising steps (0 = container default)\n"
             "  --seed <S>                64-bit RNG seed (default 42)\n"
             "  --dit-cache-mb <N>        DiT mmap RAM cache MiB (0=auto lmkd-safe, -1=off, >0=cap)\n"
-            "  --fbcache <F>             First-Block Cache rel_L1 thresh (default 0.08, 0=off)\n"
+            "  --fbcache <F>             First-Block Cache rel_L1 thresh (default 0=off)\n"
             "  --no-gpu-vae              Disable Adreno OpenCL WanVAE offload (use Hexagon/CPU)\n"
             "  --rgba                    Force 4-channel RGBA PNG output (color_type=6)\n"
             "  --layer-count <N>         Ming-Image-0.2-Design-Layer RGBA layer count (1..8, default 1)\n"
@@ -217,6 +242,14 @@ int main(int argc, char **argv) {
         const uint32_t out_ch   = is_flux2_vae ? 3u : 4u;
         const uint32_t in_ch    = is_flux2_vae ? (vae_no_scale ? 32u : 128u) : 16u;
         const uint32_t lat_div  = (is_flux2_vae && !vae_no_scale) ? 16u : 8u;
+        if (greq.width == 0u || greq.height == 0u ||
+            greq.width > 16384u || greq.height > 16384u ||
+            (greq.width % lat_div) != 0u || (greq.height % lat_div) != 0u) {
+            fprintf(stderr, "[q4-img] invalid --vae-only-in dimensions %ux%u (must be >0, <=16384, multiple of %u)\n",
+                    greq.width, greq.height, lat_div);
+            free(lat_raw); q4_img_file_close(vf);
+            return 2;
+        }
         const uint32_t h_lat    = greq.height / lat_div;
         const uint32_t w_lat    = greq.width  / lat_div;
         const size_t expected   = (size_t)in_ch * h_lat * w_lat * sizeof(float);
@@ -288,11 +321,13 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("{\"ok\":true,\"mode\":\"vae-only\",\"backend\":\"%s\",\"vae_gpu\":%s,\"width\":%u,\"height\":%u,"
-               "\"ms\":%.2f,\"im2col_ms\":%.2f,\"gemm_ms\":%.2f,\"other_ms\":%.2f,\"out\":\"%s\"}\n",
+               "\"ms\":%.2f,\"im2col_ms\":%.2f,\"gemm_ms\":%.2f,\"other_ms\":%.2f,\"out\":\"",
                vae_gpu ? "opencl-gpu" : caps.backend_name,
                vae_gpu ? "true" : "false",
                greq.width, greq.height, ms,
-               vtm.im2col_ms, vtm.gemm_ms, vtm.other_ms, vae_only_out);
+               vtm.im2col_ms, vtm.gemm_ms, vtm.other_ms);
+        print_json_escaped(stdout, vae_only_out);
+        fputs("\"}\n", stdout);
         return 0;
     }
 
@@ -360,9 +395,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("{\"ok\":true,\"mode\":\"dit-single-block\",\"block\":%d,\"n_tok\":%u,\"backend\":\"%s\","
-               "\"ms\":%.2f,\"io_ms\":%.2f,\"dsp_ms\":%.2f,\"glue_ms\":%.2f,\"pcycles\":%llu,\"out\":\"%s\"}\n",
+               "\"ms\":%.2f,\"io_ms\":%.2f,\"dsp_ms\":%.2f,\"glue_ms\":%.2f,\"pcycles\":%llu,\"out\":\"",
                dit_single_blk, n_tok, caps.backend_name, ms, dtm.io_ms, dtm.dsp_ms, dtm.glue_ms,
-               (unsigned long long)pcycles, po);
+               (unsigned long long)pcycles);
+        print_json_escaped(stdout, po);
+        fputs("\"}\n", stdout);
         return 0;
     }
 
@@ -397,7 +434,7 @@ int main(int argc, char **argv) {
            "\"stage2_dit_ms\":%.2f,\"dit_io_ms\":%.2f,\"dit_dsp_ms\":%.2f,\"dit_glue_ms\":%.2f,"
            "\"dit_cached_blocks\":%u,\"fbcache_hits\":%u,"
            "\"stage3_vae_ms\":%.2f,\"vae_gpu\":%s,\"vae_im2col_ms\":%.2f,\"vae_gemm_ms\":%.2f,\"vae_other_ms\":%.2f,"
-           "\"total_ms\":%.2f,\"stream_bytes\":%llu,\"peak_staging_mb\":%.2f,\"out\":\"%s\"}\n",
+           "\"total_ms\":%.2f,\"stream_bytes\":%llu,\"peak_staging_mb\":%.2f,\"out\":\"",
            caps.backend_name,
            st.steps_completed,
            st.preview_frames_emitted,
@@ -410,9 +447,14 @@ int main(int argc, char **argv) {
            st.vae_im2col_ms, st.vae_gemm_ms, st.vae_other_ms,
            st.total_ms,
            (unsigned long long)st.stream.bytes_read,
-           (double)st.stream.peak_staging_bytes / (1024.0 * 1024.0),
-           greq.out_png_path);
+           (double)st.stream.peak_staging_bytes / (1024.0 * 1024.0));
+    print_json_escaped(stdout, greq.out_png_path);
+    fputs("\"}\n", stdout);
 
     q4_img_engine_close(eng);
     return 0;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

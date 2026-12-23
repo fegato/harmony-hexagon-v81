@@ -370,6 +370,43 @@ retry_after_num:
             const bool cua_root_key = (st->cua_mode && st->depth == 1u && st->str_is_key);
             const bool cua_act_val  = (st->cua_mode && st->depth == 1u && !st->str_is_key &&
                                        st->cua_expect_kind == CUA_VAL_ACTION);
+            /* Strict RFC 8259 §8.1 incremental UTF-8 validation inside JSON strings */
+            if (st->utf8_rem > 0u) {
+                uint8_t lo = 0x80u, hi = 0xBFu;
+                if (st->utf8_lead == 1u) lo = 0xA0u;      /* 0xE0: forbid overlong 3-byte */
+                else if (st->utf8_lead == 2u) hi = 0x9Fu; /* 0xED: forbid UTF-16 surrogates */
+                else if (st->utf8_lead == 3u) lo = 0x90u; /* 0xF0: forbid overlong 4-byte */
+                else if (st->utf8_lead == 4u) hi = 0x8Fu; /* 0xF4: forbid > U+10FFFF */
+                if (c < lo || c > hi) return false;
+                st->utf8_rem--;
+                st->utf8_lead = 0u;
+                return true;
+            }
+            if (c >= 0x80u) {
+                if (cua_root_key || cua_act_val) return false;
+                if (c >= 0xC2u && c <= 0xDFu) {
+                    st->utf8_rem = 1u; st->utf8_lead = 0u; return true;
+                }
+                if (c == 0xE0u) {
+                    st->utf8_rem = 2u; st->utf8_lead = 1u; return true;
+                }
+                if ((c >= 0xE1u && c <= 0xECu) || c == 0xEEu || c == 0xEFu) {
+                    st->utf8_rem = 2u; st->utf8_lead = 0u; return true;
+                }
+                if (c == 0xEDu) {
+                    st->utf8_rem = 2u; st->utf8_lead = 2u; return true;
+                }
+                if (c == 0xF0u) {
+                    st->utf8_rem = 3u; st->utf8_lead = 3u; return true;
+                }
+                if (c >= 0xF1u && c <= 0xF3u) {
+                    st->utf8_rem = 3u; st->utf8_lead = 0u; return true;
+                }
+                if (c == 0xF4u) {
+                    st->utf8_rem = 3u; st->utf8_lead = 4u; return true;
+                }
+                return false; /* Illegal UTF-8 byte: 0x80..0xC1 or 0xF5..0xFF */
+            }
             if (c == '"') {
                 if (cua_root_key) {
                     if (!st->cua_has_action) {
@@ -610,6 +647,7 @@ struct q4_grammar_fsm {
     gfsm_id_list_t        list_num_cont;      /* p[0] in digits / '.' / 'e'/'E' / '+' / '-' / ws / , } ] */
     gfsm_id_list_t        list_lit_cont;      /* p[0] in 'r','u','e','a','l','s','n','t','f' */
     gfsm_id_list_t        list_str_special;   /* Contains '"', '\\', or <0x20 */
+    gfsm_id_list_t        list_utf8_cont;     /* Starts with UTF-8 continuation byte 0x80..0xBF */
     gfsm_id_list_t        list_esc_start;     /* p[0] is valid escape char after '\' */
     gfsm_id_list_t        list_hex_start;     /* p[0] is hex digit */
     gfsm_id_list_t        list_cua_ident;     /* First byte in [a-z0-9_"] (for CUA keys & action verbs) */
@@ -618,6 +656,11 @@ struct q4_grammar_fsm {
 static inline void mask_set(uint64_t *m, int32_t id) {
     const uint32_t u = (uint32_t)id;
     m[u >> 6u] |= (1ULL << (u & 63u));
+}
+
+static inline void mask_clear(uint64_t *m, int32_t id) {
+    const uint32_t u = (uint32_t)id;
+    m[u >> 6u] &= ~(1ULL << (u & 63u));
 }
 
 static inline bool mask_get(const uint64_t *m, int32_t id) {
@@ -673,6 +716,9 @@ static bool test_token_in_state(const q4_grammar_fsm_t *fsm,
         return false;
     }
     if (cur.phase == GFSM_PRE_THINK) {
+        /* Disallow premature stop tokens (<|im_end|>, <|endoftext|>) inside <think>
+         * so structured JSON/CUA generation cannot exit with 0 JSON output. */
+        if (q4_tok_is_stop(fsm->tok, tok_id)) return false;
         if (fsm->think_close_id >= 0 && tok_id == fsm->think_close_id) {
             cur.phase  = GFSM_ROOT_START;
             cur.ws_run = 0u;
@@ -721,6 +767,30 @@ static bool piece_ok_in_phase(uint8_t phase, uint8_t top_stk, bool str_is_key,
     for (uint8_t d = 0u; d < 8u; d++) st.stack[d] = top_stk;
     st.str_is_key = str_is_key ? 1u : 0u;
     return pda_feed_bytes(&st, p, len);
+}
+
+static bool piece_utf8_cont_candidate(const uint8_t *p, size_t len) {
+    static const struct { uint8_t rem; uint8_t lead; } k_utf8_states[] = {
+        { 1u, 0u }, { 2u, 0u }, { 2u, 1u }, { 2u, 2u },
+        { 3u, 0u }, { 3u, 3u }, { 3u, 4u }
+    };
+    static const struct { uint8_t stk; uint8_t key; } k_ctxs[] = {
+        { GFSM_STK_OBJ, 1u }, { GFSM_STK_OBJ, 0u }, { GFSM_STK_ARR, 0u }
+    };
+    for (size_t s = 0u; s < sizeof(k_utf8_states) / sizeof(k_utf8_states[0]); s++) {
+        for (size_t k = 0u; k < 3u; k++) {
+            q4_gfsm_state_t st;
+            memset(&st, 0, sizeof(st));
+            st.phase      = GFSM_IN_STR;
+            st.depth      = 8u;
+            for (uint8_t d = 0u; d < 8u; d++) st.stack[d] = k_ctxs[k].stk;
+            st.str_is_key = k_ctxs[k].key;
+            st.utf8_rem   = k_utf8_states[s].rem;
+            st.utf8_lead  = k_utf8_states[s].lead;
+            if (pda_feed_bytes(&st, p, len)) return true;
+        }
+    }
+    return false;
 }
 
 static bool piece_cua_ident_candidate(const uint8_t *p, size_t len) {
@@ -870,13 +940,19 @@ q4_grammar_fsm_t *q4_grammar_fsm_create(const q4_tokenizer_t *tok,
         if (has_bad_ctrl) continue; /* Unescaped non-ws control byte: illegal in every RFC 8259 state */
 
         if (!has_q_bs_ctrl && !has_tool_tag) {
-            mask_set(fsm->bs_str_body_safe, (int32_t)id);
+            /* Only mark strictly valid UTF-8 sequences (starting from utf8_rem == 0) in bs_str_body_safe */
+            if (piece_ok_in_phase(GFSM_IN_STR, GFSM_STK_OBJ, false, p, len)) {
+                mask_set(fsm->bs_str_body_safe, (int32_t)id);
+            }
         } else {
             if (piece_ok_in_phase(GFSM_IN_STR, GFSM_STK_OBJ, true,  p, len) ||
                 piece_ok_in_phase(GFSM_IN_STR, GFSM_STK_OBJ, false, p, len) ||
                 piece_ok_in_phase(GFSM_IN_STR, GFSM_STK_ARR, false, p, len)) {
                 if (!idlist_push(&fsm->list_str_special, (int32_t)id)) goto oom;
             }
+        }
+        if (p[0] >= 0x80u && p[0] <= 0xBFu && piece_utf8_cont_candidate(p, len)) {
+            if (!idlist_push(&fsm->list_utf8_cont, (int32_t)id)) goto oom;
         }
 
         if (all_ws) {
@@ -933,21 +1009,27 @@ q4_grammar_fsm_t *q4_grammar_fsm_create(const q4_tokenizer_t *tok,
             if (!idlist_push(&fsm->list_lit_cont, (int32_t)id)) goto oom;
         }
         if (is_esc_starter(c0) &&
-            (piece_ok_in_phase(GFSM_IN_STR_ESC, GFSM_STK_OBJ, false, p, len) ||
+            (piece_ok_in_phase(GFSM_IN_STR_ESC, GFSM_STK_OBJ, true,  p, len) ||
+             piece_ok_in_phase(GFSM_IN_STR_ESC, GFSM_STK_OBJ, false, p, len) ||
              piece_ok_in_phase(GFSM_IN_STR_ESC, GFSM_STK_ARR, false, p, len))) {
             if (!idlist_push(&fsm->list_esc_start, (int32_t)id)) goto oom;
         }
         if (is_hex_byte(c0)) {
             bool hex_ok = false;
+            static const struct { uint8_t stk; uint8_t key; } k_hctx[3] = {
+                { GFSM_STK_OBJ, 1u }, { GFSM_STK_OBJ, 0u }, { GFSM_STK_ARR, 0u }
+            };
             for (uint8_t rem = 1u; rem <= 4u && !hex_ok; rem++) {
-                q4_gfsm_state_t hst;
-                memset(&hst, 0, sizeof(hst));
-                hst.phase    = GFSM_IN_STR_UHEX;
-                hst.uhex_rem = rem;
-                hst.depth    = 2u;
-                hst.stack[0] = GFSM_STK_OBJ;
-                hst.stack[1] = GFSM_STK_OBJ;
-                if (pda_feed_bytes(&hst, p, len)) hex_ok = true;
+                for (size_t k = 0u; k < 3u && !hex_ok; k++) {
+                    q4_gfsm_state_t hst;
+                    memset(&hst, 0, sizeof(hst));
+                    hst.phase      = GFSM_IN_STR_UHEX;
+                    hst.uhex_rem   = rem;
+                    hst.depth      = 8u;
+                    for (uint8_t d = 0u; d < 8u; d++) hst.stack[d] = k_hctx[k].stk;
+                    hst.str_is_key = k_hctx[k].key;
+                    if (pda_feed_bytes(&hst, p, len)) hex_ok = true;
+                }
             }
             if (hex_ok && !idlist_push(&fsm->list_hex_start, (int32_t)id)) goto oom;
         }
@@ -981,6 +1063,7 @@ void q4_grammar_fsm_destroy(q4_grammar_fsm_t *fsm) {
     idlist_free(&fsm->list_num_cont);
     idlist_free(&fsm->list_lit_cont);
     idlist_free(&fsm->list_str_special);
+    idlist_free(&fsm->list_utf8_cont);
     idlist_free(&fsm->list_esc_start);
     idlist_free(&fsm->list_hex_start);
     idlist_free(&fsm->list_cua_ident);
@@ -1105,11 +1188,13 @@ const uint64_t *q4_grammar_fsm_build_mask(q4_grammar_fsm_t *fsm,
             if (fsm->think_close_id >= 0 && (uint32_t)fsm->think_close_id < fsm->vocab_size) {
                 mask_set(fsm->allowed_mask, fsm->think_close_id);
             }
-            for (uint32_t w = 0u; w < fsm->mask_words; w++) {
-                cnt += (uint32_t)__builtin_popcountll(fsm->allowed_mask[w]);
-            }
-        } else {
-            cnt = fsm->vocab_size;
+        }
+        /* Clear stop tokens (<|im_end|>, <|endoftext|>) during GFSM_PRE_THINK */
+        for (uint32_t i = 0u; i < fsm->list_stop.len; i++) {
+            mask_clear(fsm->allowed_mask, fsm->list_stop.ids[i]);
+        }
+        for (uint32_t w = 0u; w < fsm->mask_words; w++) {
+            cnt += (uint32_t)__builtin_popcountll(fsm->allowed_mask[w]);
         }
         if (out_n_allowed) *out_n_allowed = cnt;
         if (out_single_tok && cnt == 1u) {
@@ -1175,7 +1260,9 @@ const uint64_t *q4_grammar_fsm_build_mask(q4_grammar_fsm_t *fsm,
         case GFSM_IN_STR: {
             const bool cua_constrained = (st->cua_mode && st->depth == 1u &&
                                           (st->str_is_key || st->cua_expect_kind == CUA_VAL_ACTION));
-            if (cua_constrained) {
+            if (st->utf8_rem > 0u) {
+                eval_list_into_mask(fsm, &fsm->list_utf8_cont, &cnt, &last_tok);
+            } else if (cua_constrained) {
                 eval_list_into_mask(fsm, &fsm->list_cua_ident, &cnt, &last_tok);
             } else {
                 /* O(1) bulk copy of ~92% safe string body tokens (~3 us on ARM64!) */

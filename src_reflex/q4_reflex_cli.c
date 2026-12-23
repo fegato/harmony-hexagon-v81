@@ -12,6 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --model <file.q4rf> [options]\n"
@@ -25,6 +31,11 @@ static void print_usage(const char *prog) {
             "  --temp <f>             Sampling temperature (0 = greedy)\n"
             "  --top-k <n>            Top-k cutoff (default: 0)\n"
             "  --top-p <f>            Top-p nucleus cutoff (default: 1.0)\n"
+            "  --repeat-penalty <f>   Repetition penalty (> 1.0 enables; default: disabled)\n"
+            "  --repeat-last-n <n>    Repetition penalty window (default: 64)\n"
+            "  --stop-tokens <csv>    Extra stop canonical token IDs (up to 8)\n"
+            "  --ignore-eos           Do not stop on EOS / <|im_end|> / stop tokens\n"
+            "  --no-loop-guard        Disable degenerate repetition loop detector\n"
             "  --seed <u64>           Deterministic PRNG seed\n"
             "  --no-sha256            Skip load-time payload SHA-256 verification\n"
             "  --verify-only          Open, verify integrity & print header/stats\n"
@@ -80,6 +91,16 @@ int main(int argc, char **argv) {
             scfg.top_k = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
             scfg.top_p = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) {
+            scfg.repeat_penalty = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--repeat-last-n") == 0 && i + 1 < argc) {
+            scfg.repeat_last_n = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--stop-tokens") == 0 && i + 1 < argc) {
+            scfg.n_stop_tokens = parse_csv_ids(argv[++i], scfg.stop_token_ids, Q4_RF_MAX_STOP_TOKENS);
+        } else if (strcmp(argv[i], "--ignore-eos") == 0) {
+            scfg.ignore_eos = true;
+        } else if (strcmp(argv[i], "--no-loop-guard") == 0) {
+            scfg.disable_loop_guard = true;
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             scfg.seed = strtoull(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "--no-sha256") == 0) {
@@ -171,3 +192,7 @@ int main(int argc, char **argv) {
     q4_reflex_close(eng);
     return 0;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

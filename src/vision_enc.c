@@ -516,11 +516,18 @@ static inline uint8_t png_paeth(int a, int b, int c) {
     return (uint8_t)c;
 }
 
+static inline size_t png_row_bytes(uint32_t pw, uint32_t ch, uint8_t bit_depth) {
+    if (bit_depth >= 8u) return (size_t)pw * (size_t)ch * (size_t)(bit_depth / 8u);
+    uint32_t ppb = 8u / (uint32_t)bit_depth;
+    return ((size_t)pw + (size_t)ppb - 1u) / (size_t)ppb;
+}
+
 static bool png_unfilter_pass(uint8_t *raw, size_t raw_len, uint32_t pw, uint32_t ph,
                               uint32_t bpp_bytes, size_t row_bytes, size_t *consumed) {
     if (pw == 0u || ph == 0u) return true;
+    if (row_bytes == 0u || row_bytes < (size_t)bpp_bytes) return false;
     size_t need = (size_t)ph * (1u + row_bytes);
-    if (*consumed + need > raw_len) return false;
+    if (need > raw_len || *consumed > raw_len - need) return false;
     uint8_t *base = raw + *consumed;
     uint8_t *prev = NULL;
     for (uint32_t y = 0; y < ph; y++) {
@@ -558,34 +565,112 @@ static bool png_unfilter_pass(uint8_t *raw, size_t raw_len, uint32_t pw, uint32_
     return true;
 }
 
-static void png_put_pixel(uint8_t *dst_rgb, const uint8_t *row, uint32_t px,
+static inline uint8_t png_blend_white(uint8_t c, uint8_t a) {
+    if (a == 255u) return c;
+    if (a == 0u) return 255u;
+    return (uint8_t)(((uint32_t)c * (uint32_t)a + 255u * (255u - (uint32_t)a) + 127u) / 255u);
+}
+
+static void png_put_pixel(uint8_t *dst_rgb, const uint8_t *row, size_t row_bytes, uint32_t px,
                           uint8_t ctype, uint8_t bit_depth,
-                          const uint8_t pal[256][3], uint32_t pal_n) {
+                          const uint8_t pal[256][3], uint32_t pal_n,
+                          bool have_trns, const uint8_t trns_pal[256],
+                          uint16_t trns_gray, uint16_t trns_r, uint16_t trns_g, uint16_t trns_b) {
     uint8_t r = 0, g = 0, b = 0;
+    const size_t pxs = (size_t)px;
     if (bit_depth == 8u) {
-        if (ctype == 0u) { r = g = b = row[px]; }
-        else if (ctype == 2u) { r = row[3u*px]; g = row[3u*px+1u]; b = row[3u*px+2u]; }
-        else if (ctype == 3u) {
-            uint8_t idx = row[px];
-            if (idx < pal_n) { r = pal[idx][0]; g = pal[idx][1]; b = pal[idx][2]; }
-        } else if (ctype == 4u) { r = g = b = row[2u*px]; }
-        else if (ctype == 6u) { r = row[4u*px]; g = row[4u*px+1u]; b = row[4u*px+2u]; }
+        if (ctype == 0u) {
+            if (pxs < row_bytes) {
+                uint8_t gv = row[pxs];
+                r = g = b = (have_trns && gv == (uint8_t)trns_gray) ? 255u : gv;
+            }
+        } else if (ctype == 2u) {
+            if (pxs * 3u + 2u < row_bytes) {
+                r = row[3u*pxs]; g = row[3u*pxs+1u]; b = row[3u*pxs+2u];
+                if (have_trns && r == (uint8_t)trns_r && g == (uint8_t)trns_g && b == (uint8_t)trns_b) {
+                    r = g = b = 255u;
+                }
+            }
+        } else if (ctype == 3u) {
+            if (pxs < row_bytes) {
+                uint8_t idx = row[pxs];
+                if (idx < pal_n) {
+                    uint8_t a = have_trns ? trns_pal[idx] : 255u;
+                    r = png_blend_white(pal[idx][0], a);
+                    g = png_blend_white(pal[idx][1], a);
+                    b = png_blend_white(pal[idx][2], a);
+                }
+            }
+        } else if (ctype == 4u) {
+            if (pxs * 2u + 1u < row_bytes) {
+                uint8_t gv = row[2u*pxs];
+                uint8_t a  = row[2u*pxs + 1u];
+                r = g = b = png_blend_white(gv, a);
+            }
+        } else if (ctype == 6u) {
+            if (pxs * 4u + 3u < row_bytes) {
+                uint8_t a = row[4u*pxs + 3u];
+                r = png_blend_white(row[4u*pxs],      a);
+                g = png_blend_white(row[4u*pxs + 1u], a);
+                b = png_blend_white(row[4u*pxs + 2u], a);
+            }
+        }
     } else if (bit_depth == 16u) {
-        if (ctype == 0u) { r = g = b = row[2u*px]; }
-        else if (ctype == 2u) { r = row[6u*px]; g = row[6u*px+2u]; b = row[6u*px+4u]; }
-        else if (ctype == 4u) { r = g = b = row[4u*px]; }
-        else if (ctype == 6u) { r = row[8u*px]; g = row[8u*px+2u]; b = row[8u*px+4u]; }
+        if (ctype == 0u) {
+            if (pxs * 2u + 1u < row_bytes) {
+                if (have_trns && vis_rd_u16_be(row + 2u*pxs) == trns_gray) {
+                    r = g = b = 255u;
+                } else {
+                    r = g = b = row[2u*pxs];
+                }
+            }
+        } else if (ctype == 2u) {
+            if (pxs * 6u + 5u < row_bytes) {
+                if (have_trns &&
+                    vis_rd_u16_be(row + 6u*pxs)      == trns_r &&
+                    vis_rd_u16_be(row + 6u*pxs + 2u) == trns_g &&
+                    vis_rd_u16_be(row + 6u*pxs + 4u) == trns_b) {
+                    r = g = b = 255u;
+                } else {
+                    r = row[6u*pxs]; g = row[6u*pxs+2u]; b = row[6u*pxs+4u];
+                }
+            }
+        } else if (ctype == 4u) {
+            if (pxs * 4u + 3u < row_bytes) {
+                uint8_t gv = row[4u*pxs];
+                uint8_t a  = row[4u*pxs + 2u];
+                r = g = b = png_blend_white(gv, a);
+            }
+        } else if (ctype == 6u) {
+            if (pxs * 8u + 7u < row_bytes) {
+                uint8_t a = row[8u*pxs + 6u];
+                r = png_blend_white(row[8u*pxs],      a);
+                g = png_blend_white(row[8u*pxs + 2u], a);
+                b = png_blend_white(row[8u*pxs + 4u], a);
+            }
+        }
     } else {
         /* 1/2/4-bit grayscale or indexed */
         uint32_t ppb = 8u / bit_depth;
-        uint32_t shift = (ppb - 1u - (px % ppb)) * bit_depth;
-        uint32_t mask = (1u << bit_depth) - 1u;
-        uint32_t val = (row[px / ppb] >> shift) & mask;
-        if (ctype == 3u) {
-            if (val < pal_n) { r = pal[val][0]; g = pal[val][1]; b = pal[val][2]; }
-        } else {
-            uint8_t gv = (uint8_t)((val * 255u) / mask);
-            r = g = b = gv;
+        if (pxs / ppb < row_bytes) {
+            uint32_t shift = (ppb - 1u - (px % ppb)) * bit_depth;
+            uint32_t mask = (1u << bit_depth) - 1u;
+            uint32_t val = (row[pxs / ppb] >> shift) & mask;
+            if (ctype == 3u) {
+                if (val < pal_n) {
+                    uint8_t a = have_trns ? trns_pal[val] : 255u;
+                    r = png_blend_white(pal[val][0], a);
+                    g = png_blend_white(pal[val][1], a);
+                    b = png_blend_white(pal[val][2], a);
+                }
+            } else {
+                if (have_trns && val == (uint32_t)trns_gray) {
+                    r = g = b = 255u;
+                } else {
+                    uint8_t gv = (uint8_t)((val * 255u) / mask);
+                    r = g = b = gv;
+                }
+            }
         }
     }
     dst_rgb[0] = r; dst_rgb[1] = g; dst_rgb[2] = b;
@@ -597,8 +682,12 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
     uint32_t w = 0, h = 0, pal_n = 0;
     uint8_t bit_depth = 0, ctype = 0, interlace = 0;
     bool have_ihdr = false;
+    bool have_trns = false;
     uint8_t pal[256][3];
+    uint8_t trns_pal[256];
+    uint16_t trns_gray = 0u, trns_r = 0u, trns_g = 0u, trns_b = 0u;
     memset(pal, 0, sizeof(pal));
+    memset(trns_pal, 255, sizeof(trns_pal));
 
     uint8_t *idat = NULL;
     size_t idat_len = 0u, idat_cap = 0u;
@@ -623,6 +712,20 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
                 pal[i][0] = buf[pos + 3u*i];
                 pal[i][1] = buf[pos + 3u*i + 1u];
                 pal[i][2] = buf[pos + 3u*i + 2u];
+            }
+        } else if (memcmp(tp, "tRNS", 4) == 0 && have_ihdr) {
+            if (ctype == 3u) {
+                uint32_t n = (clen < 256u) ? clen : 256u;
+                memcpy(trns_pal, buf + pos, n);
+                have_trns = true;
+            } else if (ctype == 0u && clen >= 2u) {
+                trns_gray = vis_rd_u16_be(buf + pos);
+                have_trns = true;
+            } else if (ctype == 2u && clen >= 6u) {
+                trns_r = vis_rd_u16_be(buf + pos);
+                trns_g = vis_rd_u16_be(buf + pos + 2u);
+                trns_b = vis_rd_u16_be(buf + pos + 4u);
+                have_trns = true;
             }
         } else if (memcmp(tp, "IDAT", 4) == 0) {
             if (idat_len + clen > Q4_VIS_MAX_FILE_BYTES) { free(idat); return -1; }
@@ -661,36 +764,49 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
 
     size_t raw_need = 0u;
     if (interlace == 0u) {
-        size_t rb = ((size_t)w * bpp_bits + 7u) / 8u;
+        size_t rb = png_row_bytes(w, ch, bit_depth);
+        if (rb == 0u || (size_t)h > SIZE_MAX / (1u + rb)) { free(idat); return -1; }
         raw_need = (size_t)h * (1u + rb);
+        if (raw_need < 1u + rb) { free(idat); return -1; }
     } else {
         for (int p = 0; p < 7; p++) {
             uint32_t pw = (w > a7_x0[p]) ? ((w - a7_x0[p] + a7_dx[p] - 1u) / a7_dx[p]) : 0u;
             uint32_t ph = (h > a7_y0[p]) ? ((h - a7_y0[p] + a7_dy[p] - 1u) / a7_dy[p]) : 0u;
-            if (pw && ph) raw_need += (size_t)ph * (1u + ((size_t)pw * bpp_bits + 7u) / 8u);
+            if (pw && ph) {
+                size_t rb = png_row_bytes(pw, ch, bit_depth);
+                if (rb == 0u || (size_t)ph > SIZE_MAX / (1u + rb)) { free(idat); return -1; }
+                size_t pn = (size_t)ph * (1u + rb);
+                if (pn < 1u + rb || pn > SIZE_MAX - raw_need) { free(idat); return -1; }
+                raw_need += pn;
+            }
         }
     }
-    uint8_t *raw = (uint8_t *)malloc(raw_need ? raw_need : 1u);
+    if (raw_need == 0u) { free(idat); return -1; }
+    uint8_t *raw = (uint8_t *)malloc(raw_need);
     if (!raw) { free(idat); return -1; }
     size_t raw_got = 0u;
     bool inf_ok = inf_zlib_decode(idat, idat_len, raw, raw_need, &raw_got);
     free(idat);
     if (!inf_ok || raw_got < raw_need) { free(raw); return -1; }
+    if (raw_got > raw_need) raw_got = raw_need;
 
     uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
     if (!rgb) { free(raw); return -1; }
 
     size_t off = 0u;
     if (interlace == 0u) {
-        size_t rb = ((size_t)w * bpp_bits + 7u) / 8u;
+        size_t rb = png_row_bytes(w, ch, bit_depth);
         if (!png_unfilter_pass(raw, raw_got, w, h, bpp_bytes, rb, &off)) {
             free(raw); free(rgb); return -1;
         }
         for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *row = raw + (size_t)y * (1u + rb) + 1u;
+            size_t row_off = (size_t)y * (1u + rb);
+            if (row_off >= raw_need || 1u + rb > raw_need - row_off) { free(raw); free(rgb); return -1; }
+            const uint8_t *row = raw + row_off + 1u;
             uint8_t *dp = rgb + (size_t)y * w * 3u;
             for (uint32_t x = 0; x < w; x++) {
-                png_put_pixel(dp + (size_t)x * 3u, row, x, ctype, bit_depth, pal, pal_n);
+                png_put_pixel(dp + (size_t)x * 3u, row, rb, x, ctype, bit_depth, pal, pal_n,
+                              have_trns, trns_pal, trns_gray, trns_r, trns_g, trns_b);
             }
         }
     } else {
@@ -698,17 +814,20 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
             uint32_t pw = (w > a7_x0[p]) ? ((w - a7_x0[p] + a7_dx[p] - 1u) / a7_dx[p]) : 0u;
             uint32_t ph = (h > a7_y0[p]) ? ((h - a7_y0[p] + a7_dy[p] - 1u) / a7_dy[p]) : 0u;
             if (!pw || !ph) continue;
-            size_t rb = ((size_t)pw * bpp_bits + 7u) / 8u;
+            size_t rb = png_row_bytes(pw, ch, bit_depth);
             size_t p_start = off;
             if (!png_unfilter_pass(raw, raw_got, pw, ph, bpp_bytes, rb, &off)) {
                 free(raw); free(rgb); return -1;
             }
             for (uint32_t y = 0; y < ph; y++) {
-                const uint8_t *row = raw + p_start + (size_t)y * (1u + rb) + 1u;
+                size_t row_off = p_start + (size_t)y * (1u + rb);
+                if (row_off >= raw_need || 1u + rb > raw_need - row_off) { free(raw); free(rgb); return -1; }
+                const uint8_t *row = raw + row_off + 1u;
                 uint32_t dy = a7_y0[p] + y * a7_dy[p];
                 for (uint32_t x = 0; x < pw; x++) {
                     uint32_t dx = a7_x0[p] + x * a7_dx[p];
-                    png_put_pixel(rgb + ((size_t)dy * w + dx) * 3u, row, x, ctype, bit_depth, pal, pal_n);
+                    png_put_pixel(rgb + ((size_t)dy * w + dx) * 3u, row, rb, x, ctype, bit_depth, pal, pal_n,
+                                  have_trns, trns_pal, trns_gray, trns_r, trns_g, trns_b);
                 }
             }
         }
@@ -719,7 +838,7 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
 }
 
 /* ============================================================================
- * 4. Clean-Room Baseline JPEG (SOF0) Decoder
+ * 4. Clean-Room Baseline (SOF0/SOF1) + Progressive (SOF2) + CMYK/YCCK + EXIF JPEG Decoder
  * ========================================================================== */
 
 typedef struct {
@@ -734,22 +853,26 @@ typedef struct {
     size_t len, pos;
     uint32_t bits;
     int nbits;
+    bool hit_marker;
     bool err;
 } jpg_br_t;
 
 static void jpg_fill(jpg_br_t *br, int need) {
     while (br->nbits < need) {
-        if (br->pos >= br->len) { br->err = true; return; }
+        if (br->hit_marker || br->pos >= br->len) { br->err = true; return; }
         uint8_t b = br->src[br->pos++];
         if (b == 0xFFu) {
+            size_t ff_start = br->pos - 1u;
+            while (br->pos < br->len && br->src[br->pos] == 0xFFu) br->pos++;
             if (br->pos >= br->len) { br->err = true; return; }
             uint8_t b2 = br->src[br->pos++];
             if (b2 != 0x00u) {
-                /* Marker encountered (e.g. RST/EOI); step back and pad zeros */
-                br->pos -= 2u;
-                br->bits <<= 8;
-                br->nbits += 8;
-                continue;
+                /* Marker encountered (RST/EOI/next SOS): rewind to first 0xFF and stop feeding bits
+                 * instead of silently zero-padding truncated entropy bitstreams (#95/#128). */
+                br->pos = ff_start;
+                br->hit_marker = true;
+                br->err = true;
+                return;
             }
         }
         br->bits = (br->bits << 8) | b;
@@ -760,7 +883,7 @@ static void jpg_fill(jpg_br_t *br, int need) {
 static int jpg_get_bits(jpg_br_t *br, int n) {
     if (n == 0) return 0;
     jpg_fill(br, n);
-    if (br->err) return 0;
+    if (br->err || br->nbits < n) { br->err = true; return 0; }
     br->nbits -= n;
     return (int)((br->bits >> br->nbits) & ((1u << n) - 1u));
 }
@@ -784,6 +907,74 @@ static inline int jpg_extend(int v, int nbits) {
     if (nbits == 0) return 0;
     int vt = 1 << (nbits - 1);
     return (v < vt) ? (v - ((1 << nbits) - 1)) : v;
+}
+
+static inline uint16_t jpg_rd16_end(const uint8_t *p, bool le) {
+    return le ? vis_rd_u16_le(p) : vis_rd_u16_be(p);
+}
+
+static inline uint32_t jpg_rd32_end(const uint8_t *p, bool le) {
+    return le ? vis_rd_u32_le(p) : vis_rd_u32_be(p);
+}
+
+/* Parse EXIF APP1 Orientation tag (0x0112, values 1..8); returns 1 on absent/invalid. */
+static int jpg_parse_exif_orientation(const uint8_t *sp, size_t sdata) {
+    if (sdata < 14u || memcmp(sp, "Exif\0\0", 6) != 0) return 1;
+    const uint8_t *tp = sp + 6u;
+    size_t tlen = sdata - 6u;
+    bool le = (tp[0] == 'I' && tp[1] == 'I');
+    bool be = (tp[0] == 'M' && tp[1] == 'M');
+    if (!le && !be) return 1;
+    if (jpg_rd16_end(tp + 2u, le) != 42u) return 1;
+    uint32_t ifd0 = jpg_rd32_end(tp + 4u, le);
+    if ((uint64_t)ifd0 + 2ULL > (uint64_t)tlen) return 1;
+    uint16_t nent = jpg_rd16_end(tp + ifd0, le);
+    for (uint32_t e = 0u; e < (uint32_t)nent; e++) {
+        uint64_t eoff = (uint64_t)ifd0 + 2ULL + (uint64_t)e * 12ULL;
+        if (eoff + 12ULL > (uint64_t)tlen) break;
+        const uint8_t *ent = tp + (size_t)eoff;
+        uint16_t tag  = jpg_rd16_end(ent, le);
+        uint16_t type = jpg_rd16_end(ent + 2u, le);
+        uint32_t cnt  = jpg_rd32_end(ent + 4u, le);
+        if (tag == 0x0112u && type == 3u && cnt >= 1u) {
+            uint16_t ori = jpg_rd16_end(ent + 8u, le);
+            if (ori >= 1u && ori <= 8u) return (int)ori;
+        }
+    }
+    return 1;
+}
+
+static bool jpg_apply_exif_orient(uint8_t **io_rgb, uint32_t *io_w, uint32_t *io_h, int ori) {
+    if (ori <= 1 || ori > 8 || !io_rgb || !*io_rgb) return true;
+    const uint32_t w = *io_w, h = *io_h;
+    const uint32_t ow = (ori >= 5) ? h : w;
+    const uint32_t oh = (ori >= 5) ? w : h;
+    uint8_t *dst = (uint8_t *)malloc((size_t)ow * (size_t)oh * 3u);
+    if (!dst) return false;
+    const uint8_t *src = *io_rgb;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t dx = x, dy = y;
+            switch (ori) {
+                case 2: dx = w - 1u - x; dy = y;          break;
+                case 3: dx = w - 1u - x; dy = h - 1u - y; break;
+                case 4: dx = x;          dy = h - 1u - y; break;
+                case 5: dx = y;          dy = x;          break;
+                case 6: dx = h - 1u - y; dy = x;          break;
+                case 7: dx = h - 1u - y; dy = w - 1u - x; break;
+                case 8: dx = y;          dy = w - 1u - x; break;
+                default: break;
+            }
+            const uint8_t *sp = src + ((size_t)y * w + x) * 3u;
+            uint8_t       *dp = dst + ((size_t)dy * ow + dx) * 3u;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+        }
+    }
+    free(*io_rgb);
+    *io_rgb = dst;
+    *io_w   = ow;
+    *io_h   = oh;
+    return true;
 }
 
 static float          g_jpg_ctab[8][8];
@@ -857,6 +1048,117 @@ static inline int jpg_sample_plane(const uint8_t *pl, uint32_t pw_stride,
     return (3 * col0 + col1 + ((x & 1u) ? 8 : 7)) >> 4;
 }
 
+static bool jpg_consume_rst(jpg_br_t *br) {
+    br->nbits = 0;
+    br->bits  = 0u;
+    br->hit_marker = false;
+    if (br->pos >= br->len || br->src[br->pos] != 0xFFu) return false;
+    while (br->pos < br->len && br->src[br->pos] == 0xFFu) br->pos++;
+    if (br->pos >= br->len || br->src[br->pos] < 0xD0u || br->src[br->pos] > 0xD7u) return false;
+    br->pos++;
+    return true;
+}
+
+static bool jpg_dec_prog_ac_first(jpg_br_t *br, const jpg_huff_t *ac, int16_t *cb,
+                                  int Ss, int Se, int Al, int *eobrun) {
+    if (*eobrun > 0) {
+        (*eobrun)--;
+        return true;
+    }
+    for (int k = Ss; k <= Se; ) {
+        int rs = jpg_huff_dec(br, ac);
+        if (br->err) return false;
+        int r = rs >> 4, s = rs & 0x0F;
+        if (s == 0) {
+            if (r == 15) {
+                k += 16;
+                continue;
+            }
+            int run = 1 << r;
+            if (r > 0) {
+                run += jpg_get_bits(br, r);
+                if (br->err) return false;
+            }
+            *eobrun = run - 1;
+            return true;
+        }
+        if (s > 11) return false;
+        k += r;
+        if (k > Se) return false;
+        int v = jpg_extend(jpg_get_bits(br, s), s);
+        if (br->err) return false;
+        cb[k] = (int16_t)(v * (1 << Al));
+        k++;
+    }
+    return true;
+}
+
+static bool jpg_dec_prog_ac_refine(jpg_br_t *br, const jpg_huff_t *ac, int16_t *cb,
+                                   int Ss, int Se, int Al, int *eobrun) {
+    const int p1 = 1 << Al;
+    const int m1 = -p1;
+    int k = Ss;
+    if (*eobrun == 0) {
+        while (k <= Se) {
+            int rs = jpg_huff_dec(br, ac);
+            if (br->err) return false;
+            int r = rs >> 4, s = rs & 0x0F;
+            int nz_val = 0;
+            if (s == 1) {
+                int bit = jpg_get_bits(br, 1);
+                if (br->err) return false;
+                nz_val = bit ? p1 : m1;
+            } else if (s == 0) {
+                if (r < 15) {
+                    int run = 1 << r;
+                    if (r > 0) {
+                        run += jpg_get_bits(br, r);
+                        if (br->err) return false;
+                    }
+                    *eobrun = run;
+                    break;
+                }
+                /* r == 15: ZRL skips 16 zero coefficients while refining nonzeros */
+            } else {
+                return false;
+            }
+            bool placed = false;
+            while (k <= Se) {
+                if (cb[k] != 0) {
+                    int bit = jpg_get_bits(br, 1);
+                    if (br->err) return false;
+                    if (bit && (cb[k] & p1) == 0) {
+                        cb[k] = (int16_t)(cb[k] + ((cb[k] > 0) ? p1 : m1));
+                    }
+                } else {
+                    if (r == 0) {
+                        if (nz_val != 0) cb[k] = (int16_t)nz_val;
+                        k++;
+                        placed = true;
+                        break;
+                    }
+                    r--;
+                }
+                k++;
+            }
+            if (nz_val != 0 && !placed) return false;
+        }
+    }
+    if (*eobrun > 0) {
+        for (; k <= Se; k++) {
+            if (cb[k] != 0) {
+                int bit = jpg_get_bits(br, 1);
+                if (br->err) return false;
+                if (bit && (cb[k] & p1) == 0) {
+                    cb[k] = (int16_t)(cb[k] + ((cb[k] > 0) ? p1 : m1));
+                }
+            }
+        }
+        (*eobrun)--;
+    }
+    return true;
+}
+
 static int decode_jpeg(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
     static const uint8_t k_zz[64] = {
          0, 1, 8,16, 9, 2, 3,10,17,24,32,25,18,11, 4, 5,
@@ -873,223 +1175,538 @@ static int decode_jpeg(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
     struct { uint8_t id, hs, vs, tq, td, ta; int dc; } comp[4];
     memset(comp, 0, sizeof(comp));
     bool have_sof = false;
+    bool is_progressive = false;
+    bool adobe_app14 = false;
+    uint8_t adobe_transform = 0u;
+    int exif_orient = 1;
+
+    uint32_t max_h = 1u, max_v = 1u;
+    uint32_t n_mcux = 0u, n_mcuy = 0u;
+    uint32_t blk_w[4] = {0}, blk_h[4] = {0};
+    uint32_t cp_w[4] = {0}, cp_h[4] = {0};
+    uint32_t img_cw[4] = {0}, img_ch[4] = {0};
+    int16_t *coeffs[4] = {NULL, NULL, NULL, NULL};
+    bool comp_seen_any[4] = {false, false, false, false};
+    uint32_t n_scans = 0u;
+    int rc = -1;
     size_t pos = 2u;
 
     while (pos + 2u <= len) {
         while (pos < len && buf[pos] != 0xFFu) pos++;
         while (pos < len && buf[pos] == 0xFFu) pos++;
-        if (pos >= len) return -1;
+        if (pos >= len) break;
         uint8_t m = buf[pos++];
-        if (m == 0xD9u) return -1;
+        if (m == 0xD9u) { /* EOI */
+            break;
+        }
         if (m == 0x01u || (m >= 0xD0u && m <= 0xD7u)) continue;
-        if (pos + 2u > len) return -1;
+        if (pos + 2u > len) goto cleanup;
         uint16_t slen = vis_rd_u16_be(buf + pos);
-        if (slen < 2u || pos + slen > len) return -1;
+        if (slen < 2u || pos + slen > len) goto cleanup;
         const uint8_t *sp = buf + pos + 2u;
         size_t sdata = slen - 2u;
         pos += slen;
 
-        if (m == 0xDBu) { /* DQT */
+        if (m == 0xE1u) { /* APP1 (EXIF Orientation) */
+            int ori = jpg_parse_exif_orientation(sp, sdata);
+            if (ori != 1) exif_orient = ori;
+        } else if (m == 0xEEu && sdata >= 12u && memcmp(sp, "Adobe", 5) == 0) { /* APP14 */
+            adobe_app14 = true;
+            adobe_transform = sp[11];
+        } else if (m == 0xDBu) { /* DQT */
             size_t p = 0u;
             while (p < sdata) {
                 uint8_t pq = sp[p] >> 4, tq = sp[p] & 0x0Fu; p++;
-                if (tq >= 4u) return -1;
+                if (tq >= 4u) goto cleanup;
                 if (pq == 0u) {
-                    if (p + 64u > sdata) return -1;
+                    if (p + 64u > sdata) goto cleanup;
                     for (int i = 0; i < 64; i++) qt[tq][i] = sp[p++];
                 } else if (pq == 1u) {
-                    if (p + 128u > sdata) return -1;
+                    if (p + 128u > sdata) goto cleanup;
                     for (int i = 0; i < 64; i++) { qt[tq][i] = vis_rd_u16_be(sp + p); p += 2u; }
-                } else return -1;
+                } else goto cleanup;
                 qt_ok[tq] = true;
             }
         } else if (m == 0xC4u) { /* DHT */
             size_t p = 0u;
             while (p < sdata) {
-                if (p + 17u > sdata) return -1;
+                if (p + 17u > sdata) goto cleanup;
                 uint8_t tc = sp[p] >> 4, th = sp[p] & 0x0Fu; p++;
-                if (tc > 1u || th >= 4u) return -1;
+                if (tc > 1u || th >= 4u) goto cleanup;
                 jpg_huff_t *ht = tc ? &ac_h[th] : &dc_h[th];
                 memset(ht, 0, sizeof(*ht));
                 int tot = 0;
+                int code_space = 0;
                 for (int l = 1; l <= 16; l++) {
                     ht->count[l] = sp[p++];
                     if (ht->count[l]) ht->max_len = l;
                     tot += ht->count[l];
+                    /* #95: Kraft inequality validation rejects oversubscribed Huffman trees */
+                    code_space = (code_space << 1) + (int)ht->count[l];
+                    if (code_space > (1 << l)) goto cleanup;
                 }
-                if (tot > 256 || p + (size_t)tot > sdata) return -1;
+                if (tot > 256 || p + (size_t)tot > sdata) goto cleanup;
                 memcpy(ht->sym, sp + p, (size_t)tot);
                 p += (size_t)tot;
                 ht->valid = true;
             }
         } else if (m == 0xDDu && sdata == 2u) { /* DRI */
             restart_int = vis_rd_u16_be(sp);
-        } else if (m == 0xC0u || m == 0xC1u) { /* SOF0 baseline / SOF1 8-bit extended sequential */
-            if (sdata < 6u || sp[0] != 8u) return -1;
+        } else if (m == 0xC0u || m == 0xC1u || m == 0xC2u) { /* SOF0 / SOF1 / SOF2 (Progressive) */
+            if (have_sof || sdata < 6u || sp[0] != 8u) goto cleanup;
+            is_progressive = (m == 0xC2u);
             h = vis_rd_u16_be(sp + 1u);
             w = vis_rd_u16_be(sp + 3u);
             ncomp = sp[5];
-            if ((ncomp != 1u && ncomp != 3u) || sdata != 6u + ncomp * 3u || !vis_dims_valid(w, h)) return -1;
+            if ((ncomp != 1u && ncomp != 3u && ncomp != 4u) ||
+                sdata != 6u + ncomp * 3u || !vis_dims_valid(w, h)) goto cleanup;
+            max_h = 1u; max_v = 1u;
             for (uint32_t c = 0; c < ncomp; c++) {
                 comp[c].id = sp[6u + 3u*c];
                 comp[c].hs = sp[6u + 3u*c + 1u] >> 4;
                 comp[c].vs = sp[6u + 3u*c + 1u] & 0x0Fu;
                 comp[c].tq = sp[6u + 3u*c + 2u];
                 if (comp[c].hs == 0u || comp[c].hs > 2u || comp[c].vs == 0u || comp[c].vs > 2u || comp[c].tq >= 4u) {
-                    return -1;
+                    goto cleanup;
+                }
+                /* #95/#106: Reject duplicate component IDs in SOF */
+                for (uint32_t j = 0; j < c; j++) {
+                    if (comp[j].id == comp[c].id) goto cleanup;
                 }
             }
             if (ncomp == 1u) { comp[0].hs = 1u; comp[0].vs = 1u; } /* ITU-T T.81 A.2.2 non-interleaved */
+            for (uint32_t c = 0; c < ncomp; c++) {
+                if (comp[c].hs > max_h) max_h = comp[c].hs;
+                if (comp[c].vs > max_v) max_v = comp[c].vs;
+            }
+            uint32_t mcu_w = max_h * 8u, mcu_h = max_v * 8u;
+            n_mcux = (w + mcu_w - 1u) / mcu_w;
+            n_mcuy = (h + mcu_h - 1u) / mcu_h;
+            uint64_t total_coeff_bytes = 0ULL;
+            for (uint32_t c = 0; c < ncomp; c++) {
+                blk_w[c]  = n_mcux * comp[c].hs;
+                blk_h[c]  = n_mcuy * comp[c].vs;
+                cp_w[c]   = blk_w[c] * 8u;
+                cp_h[c]   = blk_h[c] * 8u;
+                img_cw[c] = (w * comp[c].hs + max_h - 1u) / max_h;
+                img_ch[c] = (h * comp[c].vs + max_v - 1u) / max_v;
+                uint64_t nblk = (uint64_t)blk_w[c] * (uint64_t)blk_h[c];
+                if (nblk == 0ULL || nblk > (128ULL * 1024ULL * 1024ULL) / (64ULL * sizeof(int16_t))) {
+                    goto cleanup;
+                }
+                total_coeff_bytes += nblk * 64ULL * sizeof(int16_t);
+            }
+            if (total_coeff_bytes > 128ULL * 1024ULL * 1024ULL) goto cleanup;
             have_sof = true;
-        } else if (m >= 0xC2u && m <= 0xCFu && m != 0xC4u && m != 0xCCu) {
-            return -1; /* progressive (SOF2) / lossless / arithmetic unsupported -> clean error */
+        } else if (m >= 0xC3u && m <= 0xCFu && m != 0xC4u && m != 0xCCu) {
+            goto cleanup; /* lossless / arithmetic unsupported -> clean error */
         } else if (m == 0xDAu) { /* SOS */
-            if (!have_sof || sdata < 1u + ncomp * 2u + 3u) return -1;
+            if (!have_sof || sdata < 4u) goto cleanup;
             uint8_t ns = sp[0];
-            if (ns != ncomp) return -1;
-            uint32_t scan_order[3] = { 0u, 1u, 2u };
+            if (ns == 0u || ns > ncomp || sdata != 1u + (size_t)ns * 2u + 3u) goto cleanup;
+            uint32_t scan_order[4] = { 0u, 1u, 2u, 3u };
+            bool seen_in_scan[4]   = { false, false, false, false };
             for (uint32_t s = 0; s < ns; s++) {
                 uint8_t cs = sp[1u + 2u*s];
                 uint8_t td = sp[1u + 2u*s + 1u] >> 4;
                 uint8_t ta = sp[1u + 2u*s + 1u] & 0x0Fu;
-                if (td >= 4u || ta >= 4u) return -1;
+                if (td >= 4u || ta >= 4u) goto cleanup;
                 bool found = false;
                 for (uint32_t c = 0; c < ncomp; c++) {
                     if (comp[c].id == cs) {
+                        /* #95/#106: Reject duplicate component IDs in SOS */
+                        if (seen_in_scan[c]) goto cleanup;
+                        seen_in_scan[c] = true;
+                        comp_seen_any[c] = true;
                         comp[c].td = td; comp[c].ta = ta;
                         scan_order[s] = c;
                         found = true; break;
                     }
                 }
-                if (!found) return -1;
+                if (!found) goto cleanup;
             }
-            /* Baseline single-scan spectral selection must be Ss=0, Se=63, Ah/Al=0 */
-            if (sp[1u + 2u*ns] != 0u || sp[1u + 2u*ns + 1u] != 63u || sp[1u + 2u*ns + 2u] != 0u) return -1;
-
-            uint32_t max_h = 1u, max_v = 1u;
-            for (uint32_t c = 0; c < ncomp; c++) {
-                if (!qt_ok[comp[c].tq] || !dc_h[comp[c].td].valid || !ac_h[comp[c].ta].valid) return -1;
-                if (comp[c].hs > max_h) max_h = comp[c].hs;
-                if (comp[c].vs > max_v) max_v = comp[c].vs;
-            }
-            uint32_t mcu_w = max_h * 8u, mcu_h = max_v * 8u;
-            uint32_t n_mcux = (w + mcu_w - 1u) / mcu_w;
-            uint32_t n_mcuy = (h + mcu_h - 1u) / mcu_h;
-
-            /* Allocate full decoded component planes so fancy 9:3:3:1 / 3:1 chroma upsampling
-             * spans cleanly across MCU boundaries (matches libjpeg-turbo / PIL to >50 dB!). */
-            uint8_t *cplane[3] = { NULL, NULL, NULL };
-            uint32_t cp_w[3] = { 0u, 0u, 0u }, cp_h[3] = { 0u, 0u, 0u };
-            uint32_t img_cw[3] = { 0u, 0u, 0u }, img_ch[3] = { 0u, 0u, 0u };
-            for (uint32_t c = 0; c < ncomp; c++) {
-                cp_w[c]   = n_mcux * comp[c].hs * 8u;
-                cp_h[c]   = n_mcuy * comp[c].vs * 8u;
-                img_cw[c] = (w * comp[c].hs + max_h - 1u) / max_h;
-                img_ch[c] = (h * comp[c].vs + max_v - 1u) / max_v;
-                cplane[c] = (uint8_t *)malloc((size_t)cp_w[c] * (size_t)cp_h[c]);
-                if (!cplane[c]) {
-                    for (uint32_t k = 0; k < c; k++) free(cplane[k]);
-                    return -1;
+            int Ss = (int)sp[1u + 2u*ns];
+            int Se = (int)sp[2u + 2u*ns];
+            int Ah = (int)(sp[3u + 2u*ns] >> 4);
+            int Al = (int)(sp[3u + 2u*ns] & 0x0Fu);
+            if (Ss > Se || Se >= 64 || Ah > 13 || Al > 13) goto cleanup;
+            if (!is_progressive) {
+                if (Ss != 0 || Se != 63 || Ah != 0 || Al != 0) goto cleanup;
+                for (uint32_t s = 0; s < ns; s++) {
+                    uint32_t c = scan_order[s];
+                    if (!dc_h[comp[c].td].valid || !ac_h[comp[c].ta].valid) goto cleanup;
+                }
+            } else {
+                if (Ss == 0 && Se != 0) goto cleanup;
+                if (Ss > 0 && ns != 1u) goto cleanup; /* ITU-T T.81 G.1.1.1.1: AC scans non-interleaved */
+                if (Ah != 0 && Ah != Al + 1) goto cleanup;
+                for (uint32_t s = 0; s < ns; s++) {
+                    uint32_t c = scan_order[s];
+                    if (Ss == 0) {
+                        if (Ah == 0 && !dc_h[comp[c].td].valid) goto cleanup;
+                    } else {
+                        if (!ac_h[comp[c].ta].valid) goto cleanup;
+                    }
                 }
             }
 
-            jpg_br_t br = { buf, len, pos, 0u, 0, false };
+            /* Allocate zero-initialized coefficient planes on first SOS */
+            if (!coeffs[0]) {
+                for (uint32_t c = 0; c < ncomp; c++) {
+                    size_t nblk = (size_t)blk_w[c] * (size_t)blk_h[c];
+                    coeffs[c] = (int16_t *)calloc(nblk * 64u, sizeof(int16_t));
+                    if (!coeffs[c]) goto cleanup;
+                }
+            }
+
+            for (uint32_t c = 0; c < ncomp; c++) comp[c].dc = 0;
+            jpg_br_t br = { buf, len, pos, 0u, 0, false, false };
             uint32_t mcu_cnt = 0u;
+            int eobrun = 0;
             bool ok = true;
 
-            for (uint32_t my = 0; my < n_mcuy && ok; my++) {
-                for (uint32_t mx = 0; mx < n_mcux && ok; mx++) {
-                    if (restart_int > 0u && mcu_cnt > 0u && (mcu_cnt % restart_int) == 0u) {
-                        br.nbits = 0; br.bits = 0;
-                        while (br.pos < br.len && br.src[br.pos] == 0xFFu) br.pos++;
-                        if (br.pos >= br.len || br.src[br.pos] < 0xD0u || br.src[br.pos] > 0xD7u) {
-                            ok = false; break;
+            if (ns == 1u) {
+                uint32_t c = scan_order[0];
+                uint32_t sbx = (img_cw[c] + 7u) / 8u;
+                uint32_t sby = (img_ch[c] + 7u) / 8u;
+                if (sbx > blk_w[c]) sbx = blk_w[c];
+                if (sby > blk_h[c]) sby = blk_h[c];
+                for (uint32_t by = 0; by < sby && ok; by++) {
+                    for (uint32_t bx = 0; bx < sbx && ok; bx++) {
+                        if (restart_int > 0u && mcu_cnt > 0u && (mcu_cnt % restart_int) == 0u) {
+                            if (!jpg_consume_rst(&br)) { ok = false; break; }
+                            comp[c].dc = 0;
+                            eobrun = 0;
                         }
-                        br.pos++;
-                        for (uint32_t c = 0; c < ncomp; c++) comp[c].dc = 0;
-                    }
-                    for (uint32_t si = 0; si < ns && ok; si++) {
-                        uint32_t c = scan_order[si];
-                        uint32_t bx0 = mx * comp[c].hs * 8u;
-                        uint32_t by0 = my * comp[c].vs * 8u;
-                        for (uint32_t bv = 0; bv < comp[c].vs && ok; bv++) {
-                            for (uint32_t bh = 0; bh < comp[c].hs && ok; bh++) {
-                                float blk[64];
-                                memset(blk, 0, sizeof(blk));
+                        int16_t *cb = coeffs[c] + ((size_t)by * blk_w[c] + bx) * 64u;
+                        if (!is_progressive) {
+                            int t = jpg_huff_dec(&br, &dc_h[comp[c].td]);
+                            if (t > 11 || br.err) { ok = false; break; }
+                            int diff = jpg_extend(jpg_get_bits(&br, t), t);
+                            if (br.err) { ok = false; break; }
+                            comp[c].dc += diff;
+                            cb[0] = (int16_t)comp[c].dc;
+                            for (int k = 1; k < 64; ) {
+                                int rs = jpg_huff_dec(&br, &ac_h[comp[c].ta]);
+                                if (br.err) { ok = false; break; }
+                                int r = rs >> 4, s = rs & 0x0F;
+                                if (s == 0) {
+                                    if (r == 15) { k += 16; continue; }
+                                    break;
+                                }
+                                if (s > 11) { ok = false; break; }
+                                k += r;
+                                if (k >= 64) { ok = false; break; }
+                                int av = jpg_extend(jpg_get_bits(&br, s), s);
+                                if (br.err) { ok = false; break; }
+                                cb[k] = (int16_t)av;
+                                k++;
+                            }
+                        } else if (Ss == 0) {
+                            if (Ah == 0) {
                                 int t = jpg_huff_dec(&br, &dc_h[comp[c].td]);
                                 if (t > 11 || br.err) { ok = false; break; }
                                 int diff = jpg_extend(jpg_get_bits(&br, t), t);
                                 if (br.err) { ok = false; break; }
                                 comp[c].dc += diff;
-                                blk[0] = (float)comp[c].dc * (float)qt[comp[c].tq][0];
-                                for (int k = 1; k < 64; ) {
-                                    int rs = jpg_huff_dec(&br, &ac_h[comp[c].ta]);
-                                    if (br.err) { ok = false; break; }
-                                    int r = rs >> 4, s = rs & 0x0F;
-                                    if (s == 0) {
-                                        if (r == 15) { k += 16; continue; }
-                                        break;
-                                    }
-                                    if (s > 11) { ok = false; break; }
-                                    k += r;
-                                    if (k >= 64) { ok = false; break; }
-                                    int av = jpg_extend(jpg_get_bits(&br, s), s);
-                                    if (br.err) { ok = false; break; }
-                                    blk[k_zz[k]] = (float)av * (float)qt[comp[c].tq][k];
-                                    k++;
+                                cb[0] = (int16_t)(comp[c].dc * (1 << Al));
+                            } else {
+                                int bit = jpg_get_bits(&br, 1);
+                                if (br.err) { ok = false; break; }
+                                if (bit) cb[0] = (int16_t)(cb[0] + (1 << Al));
+                            }
+                        } else {
+                            if (Ah == 0) {
+                                if (!jpg_dec_prog_ac_first(&br, &ac_h[comp[c].ta], cb, Ss, Se, Al, &eobrun)) {
+                                    ok = false; break;
                                 }
-                                if (!ok) break;
-                                uint8_t b8[64];
-                                jpg_idct8x8(blk, b8);
-                                uint32_t px0 = bx0 + bh * 8u, py0 = by0 + bv * 8u;
-                                for (uint32_t y = 0; y < 8u; y++) {
-                                    memcpy(cplane[c] + (size_t)(py0 + y) * cp_w[c] + px0, b8 + y * 8u, 8u);
+                            } else {
+                                if (!jpg_dec_prog_ac_refine(&br, &ac_h[comp[c].ta], cb, Ss, Se, Al, &eobrun)) {
+                                    ok = false; break;
                                 }
                             }
                         }
-                    }
-                    mcu_cnt++;
-                }
-            }
-
-            if (!ok) {
-                for (uint32_t c = 0; c < ncomp; c++) free(cplane[c]);
-                return -1;
-            }
-
-            uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
-            if (!rgb) {
-                for (uint32_t c = 0; c < ncomp; c++) free(cplane[c]);
-                return -1;
-            }
-            bool is_rgb_ids = (ncomp == 3u && comp[0].id == 'R' && comp[1].id == 'G' && comp[2].id == 'B');
-            for (uint32_t y = 0; y < h; y++) {
-                uint8_t *dp = rgb + (size_t)y * w * 3u;
-                if (ncomp == 1u) {
-                    const uint8_t *yr = cplane[0] + (size_t)y * cp_w[0];
-                    for (uint32_t x = 0; x < w; x++) dp[3u*x] = dp[3u*x+1u] = dp[3u*x+2u] = yr[x];
-                } else if (is_rgb_ids) {
-                    for (uint32_t x = 0; x < w; x++) {
-                        dp[3u*x + 0u] = (uint8_t)jpg_sample_plane(cplane[0], cp_w[0], img_cw[0], img_ch[0], x, y, comp[0].hs, comp[0].vs, max_h, max_v);
-                        dp[3u*x + 1u] = (uint8_t)jpg_sample_plane(cplane[1], cp_w[1], img_cw[1], img_ch[1], x, y, comp[1].hs, comp[1].vs, max_h, max_v);
-                        dp[3u*x + 2u] = (uint8_t)jpg_sample_plane(cplane[2], cp_w[2], img_cw[2], img_ch[2], x, y, comp[2].hs, comp[2].vs, max_h, max_v);
-                    }
-                } else {
-                    for (uint32_t x = 0; x < w; x++) {
-                        float Y  = (float)jpg_sample_plane(cplane[0], cp_w[0], img_cw[0], img_ch[0], x, y, comp[0].hs, comp[0].vs, max_h, max_v);
-                        float Cb = (float)jpg_sample_plane(cplane[1], cp_w[1], img_cw[1], img_ch[1], x, y, comp[1].hs, comp[1].vs, max_h, max_v) - 128.0f;
-                        float Cr = (float)jpg_sample_plane(cplane[2], cp_w[2], img_cw[2], img_ch[2], x, y, comp[2].hs, comp[2].vs, max_h, max_v) - 128.0f;
-                        dp[3u*x + 0u] = vis_clamp_u8((int)lrintf(Y + 1.402f * Cr));
-                        dp[3u*x + 1u] = vis_clamp_u8((int)lrintf(Y - 0.344136f * Cb - 0.714136f * Cr));
-                        dp[3u*x + 2u] = vis_clamp_u8((int)lrintf(Y + 1.772f * Cb));
+                        mcu_cnt++;
                     }
                 }
+            } else {
+                for (uint32_t my = 0; my < n_mcuy && ok; my++) {
+                    for (uint32_t mx = 0; mx < n_mcux && ok; mx++) {
+                        if (restart_int > 0u && mcu_cnt > 0u && (mcu_cnt % restart_int) == 0u) {
+                            if (!jpg_consume_rst(&br)) { ok = false; break; }
+                            for (uint32_t c = 0; c < ncomp; c++) comp[c].dc = 0;
+                        }
+                        for (uint32_t si = 0; si < ns && ok; si++) {
+                            uint32_t c = scan_order[si];
+                            uint32_t bx0 = mx * comp[c].hs;
+                            uint32_t by0 = my * comp[c].vs;
+                            for (uint32_t bv = 0; bv < comp[c].vs && ok; bv++) {
+                                for (uint32_t bh = 0; bh < comp[c].hs && ok; bh++) {
+                                    int16_t *cb = coeffs[c] + ((size_t)(by0 + bv) * blk_w[c] + (bx0 + bh)) * 64u;
+                                    if (!is_progressive) {
+                                        int t = jpg_huff_dec(&br, &dc_h[comp[c].td]);
+                                        if (t > 11 || br.err) { ok = false; break; }
+                                        int diff = jpg_extend(jpg_get_bits(&br, t), t);
+                                        if (br.err) { ok = false; break; }
+                                        comp[c].dc += diff;
+                                        cb[0] = (int16_t)comp[c].dc;
+                                        for (int k = 1; k < 64; ) {
+                                            int rs = jpg_huff_dec(&br, &ac_h[comp[c].ta]);
+                                            if (br.err) { ok = false; break; }
+                                            int r = rs >> 4, s = rs & 0x0F;
+                                            if (s == 0) {
+                                                if (r == 15) { k += 16; continue; }
+                                                break;
+                                            }
+                                            if (s > 11) { ok = false; break; }
+                                            k += r;
+                                            if (k >= 64) { ok = false; break; }
+                                            int av = jpg_extend(jpg_get_bits(&br, s), s);
+                                            if (br.err) { ok = false; break; }
+                                            cb[k] = (int16_t)av;
+                                            k++;
+                                        }
+                                    } else {
+                                        /* Interleaved progressive scan is strictly DC (Ss==0, Se==0) */
+                                        if (Ah == 0) {
+                                            int t = jpg_huff_dec(&br, &dc_h[comp[c].td]);
+                                            if (t > 11 || br.err) { ok = false; break; }
+                                            int diff = jpg_extend(jpg_get_bits(&br, t), t);
+                                            if (br.err) { ok = false; break; }
+                                            comp[c].dc += diff;
+                                            cb[0] = (int16_t)(comp[c].dc * (1 << Al));
+                                        } else {
+                                            int bit = jpg_get_bits(&br, 1);
+                                            if (br.err) { ok = false; break; }
+                                            if (bit) cb[0] = (int16_t)(cb[0] + (1 << Al));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        mcu_cnt++;
+                    }
+                }
             }
-            for (uint32_t c = 0; c < ncomp; c++) free(cplane[c]);
-            out->rgb = rgb; out->w = w; out->h = h;
-            return 0;
+            if (!ok) goto cleanup;
+            n_scans++;
+            pos = br.pos;
+            if (!is_progressive) {
+                bool all_seen = true;
+                for (uint32_t c = 0; c < ncomp; c++) {
+                    if (!comp_seen_any[c]) all_seen = false;
+                }
+                if (all_seen) break;
+            }
         }
     }
+
+    if (!have_sof || n_scans == 0u || !coeffs[0]) goto cleanup;
+    for (uint32_t c = 0; c < ncomp; c++) {
+        if (!comp_seen_any[c] || !qt_ok[comp[c].tq]) goto cleanup;
+    }
+
+    /* Dequantize + 8x8 IDCT into zero-initialized component planes (#95/#106 calloc defense-in-depth) */
+    uint8_t *cplane[4] = { NULL, NULL, NULL, NULL };
+    for (uint32_t c = 0; c < ncomp; c++) {
+        cplane[c] = (uint8_t *)calloc((size_t)cp_w[c] * (size_t)cp_h[c], 1u);
+        if (!cplane[c]) {
+            for (uint32_t k = 0; k < c; k++) free(cplane[k]);
+            goto cleanup;
+        }
+        for (uint32_t by = 0; by < blk_h[c]; by++) {
+            for (uint32_t bx = 0; bx < blk_w[c]; bx++) {
+                const int16_t *cb = coeffs[c] + ((size_t)by * blk_w[c] + bx) * 64u;
+                float blk[64];
+                for (int k = 0; k < 64; k++) {
+                    blk[k_zz[k]] = (float)cb[k] * (float)qt[comp[c].tq][k];
+                }
+                uint8_t b8[64];
+                jpg_idct8x8(blk, b8);
+                uint32_t px0 = bx * 8u, py0 = by * 8u;
+                for (uint32_t y = 0; y < 8u; y++) {
+                    memcpy(cplane[c] + (size_t)(py0 + y) * cp_w[c] + px0, b8 + y * 8u, 8u);
+                }
+            }
+        }
+    }
+
+    uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
+    if (!rgb) {
+        for (uint32_t c = 0; c < ncomp; c++) free(cplane[c]);
+        goto cleanup;
+    }
+    bool is_rgb_ids = (ncomp == 3u &&
+                       ((comp[0].id == 'R' && comp[1].id == 'G' && comp[2].id == 'B') ||
+                        (adobe_app14 && adobe_transform == 0u)));
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t *dp = rgb + (size_t)y * w * 3u;
+        if (ncomp == 1u) {
+            const uint8_t *yr = cplane[0] + (size_t)y * cp_w[0];
+            for (uint32_t x = 0; x < w; x++) dp[3u*x] = dp[3u*x+1u] = dp[3u*x+2u] = yr[x];
+        } else if (ncomp == 4u) {
+            for (uint32_t x = 0; x < w; x++) {
+                int s0 = jpg_sample_plane(cplane[0], cp_w[0], img_cw[0], img_ch[0], x, y, comp[0].hs, comp[0].vs, max_h, max_v);
+                int s1 = jpg_sample_plane(cplane[1], cp_w[1], img_cw[1], img_ch[1], x, y, comp[1].hs, comp[1].vs, max_h, max_v);
+                int s2 = jpg_sample_plane(cplane[2], cp_w[2], img_cw[2], img_ch[2], x, y, comp[2].hs, comp[2].vs, max_h, max_v);
+                int s3 = jpg_sample_plane(cplane[3], cp_w[3], img_cw[3], img_ch[3], x, y, comp[3].hs, comp[3].vs, max_h, max_v);
+                int c_inv, m_inv, y_inv, k_inv;
+                if (adobe_app14 && adobe_transform == 2u) {
+                    /* Adobe YCCK: YCbCr -> inverted CMY, K is inverted */
+                    float Y  = (float)s0;
+                    float Cb = (float)s1 - 128.0f;
+                    float Cr = (float)s2 - 128.0f;
+                    c_inv = vis_clamp_u8((int)lrintf(Y + 1.402f * Cr));
+                    m_inv = vis_clamp_u8((int)lrintf(Y - 0.344136f * Cb - 0.714136f * Cr));
+                    y_inv = vis_clamp_u8((int)lrintf(Y + 1.772f * Cb));
+                    k_inv = s3;
+                } else if (adobe_app14) {
+                    /* Adobe APP14 transform=0: inverted CMYK */
+                    c_inv = s0; m_inv = s1; y_inv = s2; k_inv = s3;
+                } else {
+                    /* Standard non-Adobe CMYK */
+                    c_inv = 255 - s0; m_inv = 255 - s1; y_inv = 255 - s2; k_inv = 255 - s3;
+                }
+                dp[3u*x + 0u] = (uint8_t)((c_inv * k_inv + 127) / 255);
+                dp[3u*x + 1u] = (uint8_t)((m_inv * k_inv + 127) / 255);
+                dp[3u*x + 2u] = (uint8_t)((y_inv * k_inv + 127) / 255);
+            }
+        } else if (is_rgb_ids) {
+            for (uint32_t x = 0; x < w; x++) {
+                dp[3u*x + 0u] = (uint8_t)jpg_sample_plane(cplane[0], cp_w[0], img_cw[0], img_ch[0], x, y, comp[0].hs, comp[0].vs, max_h, max_v);
+                dp[3u*x + 1u] = (uint8_t)jpg_sample_plane(cplane[1], cp_w[1], img_cw[1], img_ch[1], x, y, comp[1].hs, comp[1].vs, max_h, max_v);
+                dp[3u*x + 2u] = (uint8_t)jpg_sample_plane(cplane[2], cp_w[2], img_cw[2], img_ch[2], x, y, comp[2].hs, comp[2].vs, max_h, max_v);
+            }
+        } else {
+            for (uint32_t x = 0; x < w; x++) {
+                float Y  = (float)jpg_sample_plane(cplane[0], cp_w[0], img_cw[0], img_ch[0], x, y, comp[0].hs, comp[0].vs, max_h, max_v);
+                float Cb = (float)jpg_sample_plane(cplane[1], cp_w[1], img_cw[1], img_ch[1], x, y, comp[1].hs, comp[1].vs, max_h, max_v) - 128.0f;
+                float Cr = (float)jpg_sample_plane(cplane[2], cp_w[2], img_cw[2], img_ch[2], x, y, comp[2].hs, comp[2].vs, max_h, max_v) - 128.0f;
+                dp[3u*x + 0u] = vis_clamp_u8((int)lrintf(Y + 1.402f * Cr));
+                dp[3u*x + 1u] = vis_clamp_u8((int)lrintf(Y - 0.344136f * Cb - 0.714136f * Cr));
+                dp[3u*x + 2u] = vis_clamp_u8((int)lrintf(Y + 1.772f * Cb));
+            }
+        }
+    }
+    for (uint32_t c = 0; c < ncomp; c++) free(cplane[c]);
+    if (!jpg_apply_exif_orient(&rgb, &w, &h, exif_orient)) {
+        free(rgb);
+        goto cleanup;
+    }
+    out->rgb = rgb; out->w = w; out->h = h;
+    rc = 0;
+
+cleanup:
+    for (uint32_t c = 0; c < 4u; c++) free(coeffs[c]);
+    return rc;
+}
+
+/* ============================================================================
+ * 4b. WebP Decoder (runtime dlopen libwebp / Android AImageDecoder, 0 DT_NEEDED)
+ * ========================================================================== */
+
+static int decode_webp(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
+    if (!buf || len < 16u || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8u, "WEBP", 4) != 0) {
+        return -1;
+    }
+    /* Path A: Runtime dlopen of system libwebp (0 new DT_NEEDED) */
+    typedef int      (*webp_info_fn)(const uint8_t *, size_t, int *, int *);
+    typedef uint8_t *(*webp_dec_rgba_fn)(const uint8_t *, size_t, int *, int *);
+    typedef void     (*webp_free_fn)(void *);
+    static const char *const kLibs[3] = { "libwebp.so.7", "libwebp.so.6", "libwebp.so" };
+    void *dl = NULL;
+    for (size_t i = 0; i < 3u && !dl; i++) {
+        dl = dlopen(kLibs[i], RTLD_NOW | RTLD_LOCAL);
+    }
+    if (dl) {
+        webp_info_fn     fn_info = (webp_info_fn)(uintptr_t)dlsym(dl, "WebPGetInfo");
+        webp_dec_rgba_fn fn_dec  = (webp_dec_rgba_fn)(uintptr_t)dlsym(dl, "WebPDecodeRGBA");
+        webp_free_fn     fn_free = (webp_free_fn)(uintptr_t)dlsym(dl, "WebPFree");
+        int iw = 0, ih = 0;
+        if (fn_info && fn_dec && fn_info(buf, len, &iw, &ih) &&
+            iw > 0 && ih > 0 && vis_dims_valid((uint32_t)iw, (uint32_t)ih)) {
+            uint8_t *rgba = fn_dec(buf, len, &iw, &ih);
+            if (rgba && iw > 0 && ih > 0 && vis_dims_valid((uint32_t)iw, (uint32_t)ih)) {
+                size_t npix = (size_t)iw * (size_t)ih;
+                uint8_t *rgb = (uint8_t *)malloc(npix * 3u);
+                if (rgb) {
+                    for (size_t i = 0; i < npix; i++) {
+                        uint8_t a = rgba[4u*i + 3u];
+                        rgb[3u*i + 0u] = png_blend_white(rgba[4u*i + 0u], a);
+                        rgb[3u*i + 1u] = png_blend_white(rgba[4u*i + 1u], a);
+                        rgb[3u*i + 2u] = png_blend_white(rgba[4u*i + 2u], a);
+                    }
+                    if (fn_free) fn_free(rgba); else free(rgba);
+                    dlclose(dl);
+                    out->rgb = rgb; out->w = (uint32_t)iw; out->h = (uint32_t)ih;
+                    return 0;
+                }
+            }
+            if (rgba) { if (fn_free) fn_free(rgba); else free(rgba); }
+        }
+        dlclose(dl);
+    }
+#if defined(__ANDROID__)
+    /* Path B (Android API 30+): Runtime dlopen of libjnigraphics.so AImageDecoder */
+    {
+        typedef struct AImageDecoder AImageDecoder;
+        typedef struct AImageDecoderHeaderInfo AImageDecoderHeaderInfo;
+        typedef int     (*aid_create_fn)(const void *, size_t, AImageDecoder **);
+        typedef void    (*aid_delete_fn)(AImageDecoder *);
+        typedef const AImageDecoderHeaderInfo *(*aid_hdr_fn)(const AImageDecoder *);
+        typedef int32_t (*aid_dim_fn)(const AImageDecoderHeaderInfo *);
+        typedef int     (*aid_fmt_fn)(AImageDecoder *, int32_t);
+        typedef size_t  (*aid_stride_fn)(AImageDecoder *);
+        typedef int     (*aid_decode_fn)(AImageDecoder *, void *, size_t, size_t);
+        void *jg = dlopen("libjnigraphics.so", RTLD_NOW | RTLD_LOCAL);
+        if (jg) {
+            aid_create_fn f_create = (aid_create_fn)(uintptr_t)dlsym(jg, "AImageDecoder_createFromBuffer");
+            aid_delete_fn f_delete = (aid_delete_fn)(uintptr_t)dlsym(jg, "AImageDecoder_delete");
+            aid_hdr_fn    f_hdr    = (aid_hdr_fn)(uintptr_t)dlsym(jg, "AImageDecoder_getHeaderInfo");
+            aid_dim_fn    f_w      = (aid_dim_fn)(uintptr_t)dlsym(jg, "AImageDecoderHeaderInfo_getWidth");
+            aid_dim_fn    f_h      = (aid_dim_fn)(uintptr_t)dlsym(jg, "AImageDecoderHeaderInfo_getHeight");
+            aid_fmt_fn    f_fmt    = (aid_fmt_fn)(uintptr_t)dlsym(jg, "AImageDecoder_setAndroidBitmapFormat");
+            aid_stride_fn f_stride = (aid_stride_fn)(uintptr_t)dlsym(jg, "AImageDecoder_getMinimumStride");
+            aid_decode_fn f_dec    = (aid_decode_fn)(uintptr_t)dlsym(jg, "AImageDecoder_decodeImage");
+            if (f_create && f_delete && f_hdr && f_w && f_h && f_fmt && f_stride && f_dec) {
+                AImageDecoder *dec = NULL;
+                if (f_create(buf, len, &dec) == 0 && dec) {
+                    const AImageDecoderHeaderInfo *hi = f_hdr(dec);
+                    int32_t iw = hi ? f_w(hi) : 0, ih = hi ? f_h(hi) : 0;
+                    if (iw > 0 && ih > 0 && vis_dims_valid((uint32_t)iw, (uint32_t)ih) &&
+                        f_fmt(dec, 1 /* ANDROID_BITMAP_FORMAT_RGBA_8888 */) == 0) {
+                        size_t stride = f_stride(dec);
+                        size_t rsz = stride * (size_t)ih;
+                        uint8_t *rgba = (uint8_t *)malloc(rsz);
+                        if (rgba && f_dec(dec, rgba, stride, rsz) == 0) {
+                            uint8_t *rgb = (uint8_t *)malloc((size_t)iw * (size_t)ih * 3u);
+                            if (rgb) {
+                                for (uint32_t y = 0; y < (uint32_t)ih; y++) {
+                                    const uint8_t *sr = rgba + (size_t)y * stride;
+                                    uint8_t       *dr = rgb  + (size_t)y * (size_t)iw * 3u;
+                                    for (uint32_t x = 0; x < (uint32_t)iw; x++) {
+                                        uint8_t a = sr[4u*x + 3u];
+                                        dr[3u*x + 0u] = png_blend_white(sr[4u*x + 0u], a);
+                                        dr[3u*x + 1u] = png_blend_white(sr[4u*x + 1u], a);
+                                        dr[3u*x + 2u] = png_blend_white(sr[4u*x + 2u], a);
+                                    }
+                                }
+                                free(rgba);
+                                f_delete(dec);
+                                dlclose(jg);
+                                out->rgb = rgb; out->w = (uint32_t)iw; out->h = (uint32_t)ih;
+                                return 0;
+                            }
+                        }
+                        free(rgba);
+                    }
+                    f_delete(dec);
+                }
+            }
+            dlclose(jg);
+        }
+    }
+#endif
     return -1;
 }
 
@@ -1101,22 +1718,31 @@ static int decode_bmp(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
     if (len < 54u || buf[0] != 'B' || buf[1] != 'M') return -1;
     uint32_t pix_off = vis_rd_u32_le(buf + 10u);
     uint32_t dib_sz  = vis_rd_u32_le(buf + 14u);
-    if (dib_sz < 40u || 14u + dib_sz > len || pix_off >= len) return -1;
+    /* #123: Widen header math to uint64_t so dib_sz=0xFFFFFFF8 cannot wrap 14u+dib_sz! */
+    uint64_t hdr_end = 14ULL + (uint64_t)dib_sz;
+    if (dib_sz < 40u || hdr_end > (uint64_t)len ||
+        (uint64_t)pix_off >= (uint64_t)len || (uint64_t)pix_off < hdr_end) return -1;
     int32_t sw = (int32_t)vis_rd_u32_le(buf + 18u);
     int32_t sh = (int32_t)vis_rd_u32_le(buf + 22u);
     uint16_t bpp = vis_rd_u16_le(buf + 28u);
     uint32_t comp = vis_rd_u32_le(buf + 30u);
-    if (sw <= 0 || sh == 0) return -1;
+    /* #123: Reject INT32_MIN before negation to prevent signed integer overflow UB. */
+    if (sw <= 0 || sh == 0 || sh == INT32_MIN) return -1;
     bool top_down = (sh < 0);
-    uint32_t w = (uint32_t)sw, h = (uint32_t)(top_down ? -sh : sh);
+    uint32_t w = (uint32_t)sw;
+    uint32_t h = top_down ? (0u - (uint32_t)sh) : (uint32_t)sh;
     if (!vis_dims_valid(w, h)) return -1;
     if (comp != 0u && !(comp == 3u && bpp == 32u)) return -1;
     if (bpp != 8u && bpp != 24u && bpp != 32u) return -1;
 
     size_t stride = (((size_t)w * bpp + 31u) / 32u) * 4u;
-    if ((uint64_t)pix_off + (uint64_t)stride * h > len) return -1;
-    const uint8_t *pal = (bpp == 8u) ? (buf + 14u + dib_sz) : NULL;
-    size_t pal_n = (bpp == 8u && pix_off > 14u + dib_sz) ? ((pix_off - 14u - dib_sz) / 4u) : 0u;
+    uint64_t pix_bytes = (uint64_t)stride * (uint64_t)h;
+    if (stride == 0u || pix_bytes / (uint64_t)stride != (uint64_t)h ||
+        pix_bytes > (uint64_t)len - (uint64_t)pix_off) return -1;
+    size_t hdr_end_sz = (size_t)hdr_end;
+    const uint8_t *pal = (bpp == 8u) ? (buf + hdr_end_sz) : NULL;
+    size_t pal_n = (bpp == 8u && (size_t)pix_off > hdr_end_sz)
+                 ? (((size_t)pix_off - hdr_end_sz) / 4u) : 0u;
 
     uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
     if (!rgb) return -1;
@@ -1227,6 +1853,9 @@ int q4_vis_decode_mem(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
     }
     if (buf[0] == 0xFFu && buf[1] == 0xD8u) {
         return decode_jpeg(buf, len, out);
+    }
+    if (len >= 16u && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8u, "WEBP", 4) == 0) {
+        return decode_webp(buf, len, out);
     }
     if (buf[0] == 'B' && buf[1] == 'M') {
         return decode_bmp(buf, len, out);
@@ -2049,15 +2678,60 @@ static inline float32x4_t vis_gelu_tanh_f32x4_neon(float32x4_t z) {
 }
 #endif
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+static uint32_t       g_vis_fast_cores[32];
+static uint32_t       g_vis_n_fast_cores = 0u;
+static pthread_once_t g_vis_topo_once    = PTHREAD_ONCE_INIT;
+
+static void vis_detect_cpu_topology(void) {
+    /* #83: Topology-aware core ranking (highest max_freq first, avoiding cpu0 IRQ core when >=4 CPUs)
+     * instead of hardcoding SM8850 [2..7] (which fails or pins onto LITTLE cores on non-SM8850 SoCs). */
+    long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t ncpu = (ncpu_l > 0 && ncpu_l <= 32) ? (uint32_t)ncpu_l : 0u;
+    if (ncpu == 0u) return;
+    struct { uint32_t cpu; uint64_t freq; } cinfo[32];
+    uint32_t cnt = 0u;
+    for (uint32_t c = 0u; c < ncpu; c++) {
+        char path[96];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
+        uint64_t khz = 0ULL;
+        FILE *f = fopen(path, "r");
+        if (f) {
+            (void)fscanf(f, "%llu", (unsigned long long *)&khz);
+            fclose(f);
+        }
+        cinfo[cnt].cpu  = c;
+        cinfo[cnt].freq = khz;
+        cnt++;
+    }
+    /* Stable descending sort by max_freq; tie-break higher CPU index first (avoids cpu0 IRQ core). */
+    for (uint32_t i = 0u; i < cnt; i++) {
+        for (uint32_t j = i + 1u; j < cnt; j++) {
+            if (cinfo[j].freq > cinfo[i].freq ||
+                (cinfo[j].freq == cinfo[i].freq && cinfo[j].cpu > cinfo[i].cpu)) {
+                uint32_t tc = cinfo[i].cpu; uint64_t tf = cinfo[i].freq;
+                cinfo[i] = cinfo[j];
+                cinfo[j].cpu = tc; cinfo[j].freq = tf;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < cnt; i++) g_vis_fast_cores[i] = cinfo[i].cpu;
+    g_vis_n_fast_cores = cnt;
+}
+#endif
+
 static void vis_pin_core(uint32_t tid, uint32_t n_threads) {
 #if defined(__ANDROID__) && defined(__aarch64__)
+    pthread_once(&g_vis_topo_once, vis_detect_cpu_topology);
+    if (g_vis_n_fast_cores == 0u) return;
+    (void)n_threads;
+    /* Pick fastest non-cpu0 cores first (on SM8850: 2 Prime [6,7] + 4 Perf [5,4,3,2]);
+     * only spill onto cpu0 if n_threads >= ncpu. */
+    uint32_t pool_n = (g_vis_n_fast_cores >= 4u && n_threads < g_vis_n_fast_cores)
+                    ? (g_vis_n_fast_cores - 1u) : g_vis_n_fast_cores;
+    uint32_t core = g_vis_fast_cores[tid % pool_n];
     cpu_set_t set;
     CPU_ZERO(&set);
-    /* SM8850 Oryon v3 (6 Perf [0..5] + 2 Prime [6..7]): <=6 threads pin strictly to [2..7]
-     * (leaving [0..1] for OS/IRQ); 7th thread uses core 1 (keeping cpu0 IRQ-free!). */
-    uint32_t core = (n_threads <= 6u)
-        ? (2u + (tid % 6u))
-        : ((tid < 6u) ? (2u + tid) : ((tid == 6u) ? 1u : 0u));
     CPU_SET((int)core, &set);
     (void)sched_setaffinity(0, sizeof(set), &set);
 #else
@@ -3250,14 +3924,19 @@ static int q4v_validate_mem(const uint8_t *base, size_t fsize,
     if (h.tensor_align < Q4_VIS_TENSOR_ALIGN_MIN || (h.tensor_align & (h.tensor_align - 1u)) != 0u) return -1;
     if (h.tensor_count == 0u || h.tensor_count > 4096u) return -1;
     if (h.tensor_dir_bytes != h.tensor_count * sizeof(q4_vis_tensor_desc_t)) return -1;
-    if (h.tensor_dir_off < Q4_VIS_HEADER_BYTES ||
-        h.tensor_dir_off + h.tensor_dir_bytes > h.data_off ||
-        h.data_off > h.file_bytes) return -1;
+    /* #123: Overflow-safe subtraction bounds checks + alignment check on tensor directory */
+    if (h.data_off > h.file_bytes ||
+        h.tensor_dir_off < Q4_VIS_HEADER_BYTES ||
+        h.tensor_dir_off > h.data_off ||
+        h.tensor_dir_bytes > h.data_off - h.tensor_dir_off ||
+        (h.tensor_dir_off % _Alignof(q4_vis_tensor_desc_t)) != 0u) return -1;
     if (h.depth == 0u || h.hidden_size == 0u || h.num_heads == 0u ||
-        h.head_dim * h.num_heads != h.hidden_size || (h.head_dim % 4u) != 0u) return -1;
-    if (h.patch_size == 0u || h.spatial_merge_size != 2u || h.in_channels != 3u) return -1;
-    if (h.pos_grid_size == 0u || h.pos_grid_size * h.pos_grid_size != h.num_pos_embed) return -1;
-    if (h.merger_in_size != h.hidden_size * 4u || h.out_hidden_size == 0u) return -1;
+        (uint64_t)h.head_dim * (uint64_t)h.num_heads != (uint64_t)h.hidden_size ||
+        (h.head_dim % 4u) != 0u) return -1;
+    if (h.patch_size == 0u || h.patch_size > 64u || h.spatial_merge_size != 2u || h.in_channels != 3u) return -1;
+    if (h.pos_grid_size == 0u ||
+        (uint64_t)h.pos_grid_size * (uint64_t)h.pos_grid_size != (uint64_t)h.num_pos_embed) return -1;
+    if ((uint64_t)h.merger_in_size != (uint64_t)h.hidden_size * 4ULL || h.out_hidden_size == 0u) return -1;
 
     if (verify_crc && (h.flags & Q4_VFLAG_HAS_HEADER_CRC32)) {
         uint8_t htmp[Q4_VIS_HEADER_BYTES];
@@ -3272,14 +3951,15 @@ static int q4v_validate_mem(const uint8_t *base, size_t fsize,
         if (q4_vis_crc32(base + h.data_off, (size_t)(h.file_bytes - h.data_off)) != h.data_crc32) return -1;
     }
 
-    const q4_vis_tensor_desc_t *dir = (const q4_vis_tensor_desc_t *)(base + h.tensor_dir_off);
     for (uint64_t i = 0; i < h.tensor_count; i++) {
-        const q4_vis_tensor_desc_t *d = &dir[i];
-        if (d->dtype >= Q4_VDT_COUNT || d->ndims == 0u || d->ndims > 5u) return -1;
-        if (d->file_offset < h.data_off || (d->file_offset % h.tensor_align) != 0u) return -1;
-        if (d->file_offset + d->byte_size > h.file_bytes) return -1;
-        if (verify_tensor_crc && (d->flags & Q4_VTFLAG_HAS_CRC32)) {
-            if (q4_vis_crc32(base + d->file_offset, (size_t)d->byte_size) != d->crc32) return -1;
+        q4_vis_tensor_desc_t d;
+        memcpy(&d, base + h.tensor_dir_off + i * sizeof(q4_vis_tensor_desc_t), sizeof(d));
+        if (d.dtype >= Q4_VDT_COUNT || d.ndims == 0u || d.ndims > 5u) return -1;
+        if (d.file_offset < h.data_off || d.file_offset > h.file_bytes ||
+            (d.file_offset % h.tensor_align) != 0u) return -1;
+        if (d.byte_size > h.file_bytes - d.file_offset) return -1;
+        if (verify_tensor_crc && (d.flags & Q4_VTFLAG_HAS_CRC32)) {
+            if (q4_vis_crc32(base + d.file_offset, (size_t)d.byte_size) != d.crc32) return -1;
         }
     }
     if (hdr_out) *hdr_out = h;
@@ -3610,7 +4290,7 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
         const uint32_t half = HD / 2u, quarter = HD / 4u;
         double theta = (hdr.rope_theta > 0.0f) ? (double)hdr.rope_theta : 10000.0;
         double inv_f[128];
-        if (quarter > 128u) goto done;
+        if (quarter == 0u || quarter > 128u) goto done;
         for (uint32_t m = 0; m < quarter; m++) {
             inv_f[m] = pow(theta, -2.0 * (double)m / (double)half);
         }
@@ -4772,7 +5452,7 @@ int q4_vis_encode_video_patches(const char *q4v_path,
         const uint32_t half = HD / 2u, quarter = HD / 4u;
         double theta = (hdr.rope_theta > 0.0f) ? (double)hdr.rope_theta : 10000.0;
         double inv_f[128];
-        if (quarter > 128u) goto done;
+        if (quarter == 0u || quarter > 128u) goto done;
         for (uint32_t m = 0; m < quarter; m++) {
             inv_f[m] = pow(theta, -2.0 * (double)m / (double)half);
         }
@@ -5035,13 +5715,15 @@ int q4_vis_load_video_frame_list(const char *const *paths, uint32_t n_paths,
     if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
     if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
 
+    const uint32_t idx_cap = (n_paths > max_frames) ? max_frames : n_paths;
     uint32_t use_n = n_paths;
-    uint32_t *indices = (uint32_t *)malloc((size_t)((n_paths > max_frames) ? max_frames : n_paths) * sizeof(uint32_t));
+    uint32_t *indices = (uint32_t *)malloc((size_t)idx_cap * sizeof(uint32_t));
     if (!indices) return -1;
 
     if (n_paths > max_frames) {
         if (q4_vis_sample_frame_indices(n_paths, fps, 0.0, max_frames, 1u, max_frames,
-                                        indices, &use_n) != 0) {
+                                        indices, &use_n) != 0 ||
+            use_n == 0u || use_n > idx_cap) {
             free(indices);
             return -1;
         }
@@ -5053,7 +5735,7 @@ int q4_vis_load_video_frame_list(const char *const *paths, uint32_t n_paths,
     if (!frames) { free(indices); return -1; }
 
     for (uint32_t k = 0; k < use_n; k++) {
-        if (q4_vis_decode_file(paths[indices[k]], &frames[k]) != 0) {
+        if (indices[k] >= n_paths || q4_vis_decode_file(paths[indices[k]], &frames[k]) != 0) {
             for (uint32_t j = 0; j < k; j++) q4_vis_image_free(&frames[j]);
             free(frames);
             free(indices);
@@ -5220,6 +5902,8 @@ static void vis_yuv420_to_rgb24(const uint8_t *buf, size_t buf_sz,
                                 bool is_planar, uint8_t *dst_rgb) {
     if (stride < (int32_t)w) stride = (int32_t)w;
     if (slice_h < (int32_t)h) slice_h = (int32_t)h;
+    if (crop_l < 0) crop_l = 0;
+    if (crop_t < 0) crop_t = 0;
     const size_t y_plane_sz = (size_t)stride * (size_t)slice_h;
     const size_t uv_plane_sz = (size_t)(stride / 2) * (size_t)(slice_h / 2);
 
@@ -5256,6 +5940,8 @@ static void vis_yuv420_to_rgb24(const uint8_t *buf, size_t buf_sz,
 static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_fps,
                                         uint32_t max_frames, uint64_t max_pixels,
                                         q4_vis_video_frames_t *out) {
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
     vis_mndk_api_t m;
     if (!vis_mndk_load(&m)) return -2; /* libmediandk.so unavailable -> allow fallback */
 
@@ -5309,7 +5995,8 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
     uint32_t n_samp = 0u;
     if (q4_vis_sample_frame_indices(total_est, src_fps, target_fps, 0u,
                                     (total_est < 4u) ? total_est : 4u, max_frames,
-                                    indices, &n_samp) != 0) {
+                                    indices, &n_samp) != 0 ||
+        n_samp == 0u || n_samp > max_frames) {
         goto cleanup;
     }
 
@@ -5335,11 +6022,17 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
     int32_t crop_l = 0, crop_t = 0, crop_w = w32, crop_h = h32;
     bool in_eos = false, out_eos = false;
     uint32_t next_k = 0u;
+    const double t_deadline = vis_now_ms() + 15000.0;
+    uint32_t idle_polls = 0u;
 
     while (!out_eos && next_k < n_samp) {
+        /* #123: Enforce 15s wall-clock deadline + consecutive TRY_AGAIN cap so corrupt streams never spin forever. */
+        if (vis_now_ms() >= t_deadline || idle_polls >= 500u) break;
+        bool made_progress = false;
         if (!in_eos) {
             ssize_t in_idx = m.mc_deq_in(mc, 10000);
             if (in_idx >= 0) {
+                made_progress = true;
                 size_t in_sz = 0;
                 uint8_t *in_buf = m.mc_get_in(mc, (size_t)in_idx, &in_sz);
                 ssize_t samp = in_buf ? m.ex_read(ex, in_buf, in_sz) : -1;
@@ -5359,6 +6052,7 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
         memset(&info, 0, sizeof(info));
         ssize_t out_idx = m.mc_deq_out(mc, &info, 10000);
         if (out_idx == -2 /* OUTPUT_FORMAT_CHANGED */) {
+            made_progress = true;
             AMediaFormat *of = m.mc_out_fmt(mc);
             if (of) {
                 int32_t cr = 0, cb = 0;
@@ -5366,26 +6060,32 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
                 (void)m.fmt_get_i32(of, "slice-height", &out_slice);
                 (void)m.fmt_get_i32(of, "color-format", &out_cf);
                 if (m.fmt_get_i32(of, "crop-left", &crop_l) &&
-                    m.fmt_get_i32(of, "crop-right", &cr) && cr >= crop_l) {
-                    crop_w = cr - crop_l + 1;
+                    m.fmt_get_i32(of, "crop-right", &cr)) {
+                    if (crop_l < 0) crop_l = 0;
+                    if (cr >= crop_l) crop_w = cr - crop_l + 1;
                 }
                 if (m.fmt_get_i32(of, "crop-top", &crop_t) &&
-                    m.fmt_get_i32(of, "crop-bottom", &cb) && cb >= crop_t) {
-                    crop_h = cb - crop_t + 1;
+                    m.fmt_get_i32(of, "crop-bottom", &cb)) {
+                    if (crop_t < 0) crop_t = 0;
+                    if (cb >= crop_t) crop_h = cb - crop_t + 1;
                 }
+                if (crop_l < 0) crop_l = 0;
+                if (crop_t < 0) crop_t = 0;
                 if (crop_w <= 0 || crop_w > w32) crop_w = w32;
                 if (crop_h <= 0 || crop_h > h32) crop_h = h32;
                 m.fmt_del(of);
             }
         } else if (out_idx >= 0) {
+            made_progress = true;
             size_t ob_sz = 0;
             uint8_t *ob = m.mc_get_out(mc, (size_t)out_idx, &ob_sz);
             int64_t target_us = (int64_t)llrint(((double)indices[next_k] / src_fps) * 1.0e6);
-            if (ob && info.size > 0 && info.presentationTimeUs + 5000 >= target_us) {
+            /* #123: Require info.offset >= 0 && (size_t)info.offset < ob_sz (never fall back to full ob_sz!) */
+            if (ob && info.size > 0 && info.offset >= 0 && (size_t)info.offset < ob_sz &&
+                info.presentationTimeUs + 5000 >= target_us) {
                 bool planar = (out_cf == 19);
-                const uint8_t *base_yuv = ob + (size_t)(info.offset > 0 ? info.offset : 0);
-                size_t avail = (info.offset > 0 && (size_t)info.offset < ob_sz)
-                             ? (ob_sz - (size_t)info.offset) : ob_sz;
+                const uint8_t *base_yuv = ob + (size_t)info.offset;
+                size_t avail = ob_sz - (size_t)info.offset;
                 vis_yuv420_to_rgb24(base_yuv, avail, out_stride, out_slice,
                                     crop_l, crop_t, (uint32_t)crop_w, (uint32_t)crop_h,
                                     planar, tmp_rgb);
@@ -5405,6 +6105,8 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
             (void)m.mc_rel_out(mc, (size_t)out_idx, false);
             if (info.flags & 4u) out_eos = true;
         }
+        if (made_progress) idle_polls = 0u;
+        else idle_polls++;
     }
 
     (void)m.mc_stop(mc);
@@ -5507,22 +6209,34 @@ static int vis_exec_read_pipe_timeout(char *const argv[], uint8_t **out_buf, siz
 static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fps,
                                         uint32_t max_frames, uint64_t max_pixels,
                                         q4_vis_video_frames_t *out) {
+    if (!video_path || !video_path[0]) return -1;
+    /* #123: Defeat CLI option injection (-prefixed filenames) and ffmpeg protocol injection
+     * (concat:, http://, subfile:) by prefixing local paths with file: + -protocol_whitelist file. */
+    size_t vplen = strlen(video_path);
+    char *safe_uri = (char *)malloc(vplen + 10u);
+    if (!safe_uri) return -1;
+    if (video_path[0] == '/') {
+        snprintf(safe_uri, vplen + 10u, "file:%s", video_path);
+    } else {
+        snprintf(safe_uri, vplen + 10u, "file:./%s", video_path);
+    }
     char *probe_argv[] = {
         (char *)"ffprobe", (char *)"-v", (char *)"error",
+        (char *)"-protocol_whitelist", (char *)"file",
         (char *)"-select_streams", (char *)"v:0",
         (char *)"-show_entries", (char *)"stream=width,height,r_frame_rate,nb_frames,duration",
         (char *)"-of", (char *)"default=noprint_wrappers=1",
-        (char *)video_path, NULL
+        (char *)"-i", safe_uri, NULL
     };
     uint8_t *pbuf = NULL;
     size_t plen = 0;
     int prc = vis_exec_read_pipe_timeout(probe_argv, &pbuf, &plen, 65536u, 5000);
-    if (prc != 0) return prc; /* -2 if ffprobe not on PATH */
+    if (prc != 0) { free(safe_uri); return prc; } /* -2 if ffprobe not on PATH */
 
     uint32_t src_w = 0u, src_h = 0u, nb_frames = 0u;
     double src_fps = 24.0, dur_s = 0.0;
     char *txt = (char *)malloc(plen + 1);
-    if (!txt) { free(pbuf); return -1; }
+    if (!txt) { free(pbuf); free(safe_uri); return -1; }
     memcpy(txt, pbuf, plen);
     txt[plen] = '\0';
     free(pbuf);
@@ -5543,7 +6257,7 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
         line = nl ? (nl + 1) : NULL;
     }
     free(txt);
-    if (!vis_dims_valid(src_w, src_h)) return -1;
+    if (!vis_dims_valid(src_w, src_h)) { free(safe_uri); return -1; }
 
     uint32_t total_est = nb_frames ? nb_frames
                        : ((dur_s > 0.0) ? (uint32_t)llrint(dur_s * src_fps) : max_frames);
@@ -5556,6 +6270,7 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
     if (q4_vis_smart_resize_video(est_samp, src_w, src_h, 32u, 2u, Q4_VIS_VID_MIN_PIXELS,
                                   max_pixels ? max_pixels : Q4_VIS_MOBILE_VID_MAX_PIXELS,
                                   &rw, &rh) != 0) {
+        free(safe_uri);
         return -1;
     }
 
@@ -5565,7 +6280,8 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
 
     char *ff_argv[] = {
         (char *)"ffmpeg", (char *)"-nostdin", (char *)"-v", (char *)"error",
-        (char *)"-i", (char *)video_path,
+        (char *)"-protocol_whitelist", (char *)"file",
+        (char *)"-i", safe_uri,
         (char *)"-vf", vf_arg,
         (char *)"-frames:v", maxf_arg,
         (char *)"-f", (char *)"rawvideo",
@@ -5578,6 +6294,7 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
     uint8_t *raw = NULL;
     size_t raw_len = 0;
     int frc = vis_exec_read_pipe_timeout(ff_argv, &raw, &raw_len, max_raw, 15000);
+    free(safe_uri);
     if (frc != 0) return frc;
 
     uint32_t got = (uint32_t)(raw_len / frame_bytes);

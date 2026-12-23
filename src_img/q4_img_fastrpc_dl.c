@@ -18,9 +18,17 @@
 #include <stdint.h>
 
 #if defined(Q4_IMG_APK_DLOPEN) && defined(__ANDROID__)
-
 #include "remote.h"
 #include "rpcmem.h"
+#endif
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
+#if defined(Q4_IMG_APK_DLOPEN) && defined(__ANDROID__)
 
 typedef int   (*pfn_remote_handle64_open)(const char *, remote_handle64 *);
 typedef int   (*pfn_remote_handle64_invoke)(remote_handle64, uint32_t, remote_arg *);
@@ -156,3 +164,7 @@ bool q4_img_fastrpc_dl_available(void) {
 }
 
 #endif /* Q4_IMG_APK_DLOPEN && __ANDROID__ */
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

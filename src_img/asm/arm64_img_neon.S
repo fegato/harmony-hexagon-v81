@@ -17,6 +17,7 @@
  *   6. q4_arm64_dequant_w4g64_dot_f32   — Direct HVX_W4_G64 nibble unpack + FP32 dot
  *   7. q4_arm64_fp8_e4m3_unpack_f32     — 16-wide 0-ULP bit-exact FP8_E4M3FN -> FP32
  *   8. q4_arm64_bf16_matvec_f32         — 4-row-unrolled 8-wide BF16 matvec (0-ULP shll)
+ *   9. q4_img_sha256_blocks_arm64       — ARMv8-A +crypto hardware SHA-256 block compression
  */
 #if defined(__aarch64__)
 
@@ -1212,6 +1213,95 @@ q4_arm64_bf16_matvec_f32:
 .Lbf_done:
     ret
     .size   q4_arm64_bf16_matvec_f32, .-q4_arm64_bf16_matvec_f32
+
+/* =========================================================================
+ * 9. void q4_img_sha256_blocks_arm64(
+ *        uint32_t       state[8] [x0],
+ *        const uint8_t *data     [x1],
+ *        size_t         nblocks  [x2],
+ *        const uint32_t k_tbl[64][x3])
+ *
+ * ARMv8-A HW Crypto SHA-256 compression (guarded at runtime via HWCAP_SHA2).
+ * Strict AAPCS64 leaf: ZERO stack spills, ZERO callee-saved clobbers.
+ * ========================================================================= */
+.macro IMG_SHA256_SCHED m0, m1, m2, m3, kreg
+    add       v20.4s, \m0\().4s, \kreg\().4s
+    mov       v21.16b, v0.16b
+    sha256h   q0, q1, v20.4s
+    sha256h2  q1, q21, v20.4s
+    sha256su0 \m0\().4s, \m1\().4s
+    sha256su1 \m0\().4s, \m2\().4s, \m3\().4s
+.endm
+
+.macro IMG_SHA256_FINAL m0, kreg
+    add       v20.4s, \m0\().4s, \kreg\().4s
+    mov       v21.16b, v0.16b
+    sha256h   q0, q1, v20.4s
+    sha256h2  q1, q21, v20.4s
+.endm
+
+    .arch armv8-a+crypto
+    .align 4
+    .global q4_img_sha256_blocks_arm64
+    .type   q4_img_sha256_blocks_arm64, %function
+q4_img_sha256_blocks_arm64:
+    cbz     x2, .Limg_sha_done
+    ldp     q0, q1, [x0]
+
+    .p2align 4
+.Limg_sha_loop:
+    mov     x4, x3
+    prfm    pldl1strm, [x1, #256]
+    ld1     {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], #64
+    mov     v2.16b, v0.16b
+    mov     v3.16b, v1.16b
+    rev32   v16.16b, v16.16b
+    rev32   v17.16b, v17.16b
+    rev32   v18.16b, v18.16b
+    rev32   v19.16b, v19.16b
+
+    /* Rounds 0..15 */
+    ldp     q22, q23, [x4], #32
+    ldp     q24, q25, [x4], #32
+    IMG_SHA256_SCHED v16, v17, v18, v19, v22
+    IMG_SHA256_SCHED v17, v18, v19, v16, v23
+    IMG_SHA256_SCHED v18, v19, v16, v17, v24
+    IMG_SHA256_SCHED v19, v16, v17, v18, v25
+
+    /* Rounds 16..31 */
+    ldp     q22, q23, [x4], #32
+    ldp     q24, q25, [x4], #32
+    IMG_SHA256_SCHED v16, v17, v18, v19, v22
+    IMG_SHA256_SCHED v17, v18, v19, v16, v23
+    IMG_SHA256_SCHED v18, v19, v16, v17, v24
+    IMG_SHA256_SCHED v19, v16, v17, v18, v25
+
+    /* Rounds 32..47 */
+    ldp     q22, q23, [x4], #32
+    ldp     q24, q25, [x4], #32
+    IMG_SHA256_SCHED v16, v17, v18, v19, v22
+    IMG_SHA256_SCHED v17, v18, v19, v16, v23
+    IMG_SHA256_SCHED v18, v19, v16, v17, v24
+    IMG_SHA256_SCHED v19, v16, v17, v18, v25
+
+    /* Rounds 48..63 */
+    ldp     q22, q23, [x4], #32
+    ldp     q24, q25, [x4], #32
+    IMG_SHA256_FINAL v16, v22
+    IMG_SHA256_FINAL v17, v23
+    IMG_SHA256_FINAL v18, v24
+    IMG_SHA256_FINAL v19, v25
+
+    add     v0.4s, v0.4s, v2.4s
+    add     v1.4s, v1.4s, v3.4s
+
+    subs    x2, x2, #1
+    b.ne    .Limg_sha_loop
+
+    stp     q0, q1, [x0]
+.Limg_sha_done:
+    ret
+    .size   q4_img_sha256_blocks_arm64, .-q4_img_sha256_blocks_arm64
 
     .section .note.GNU-stack,"",%progbits
 #endif

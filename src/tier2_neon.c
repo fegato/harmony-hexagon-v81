@@ -330,7 +330,7 @@ static void t2_fwht_apply(float *x, uint32_t n_elems, uint32_t block_size,
 #if defined(Q4_T2_ARM64_NEON)
     const float32x4_t vinv = vdupq_n_f32(inv_sq);
 #endif
-    for (uint32_t off = 0; off < n_elems; off += block_size) {
+    for (uint32_t off = 0; off + block_size <= n_elems; off += block_size) {
         float *b = x + off;
         if (use_signs) {
 #if defined(Q4_T2_ARM64_NEON)
@@ -438,6 +438,9 @@ static void t2_quant_q8_g64(const float *x, uint32_t K, float inv_sh,
 #else
         for (uint32_t i = 0; i < 64u; i++) {
             float v = xg[i] * inv;
+            if (!isfinite(v)) v = 0.0f;
+            if (v >  127.0f) v =  127.0f;
+            if (v < -127.0f) v = -127.0f;
             int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
             if (qi > 127) qi = 127;
             if (qi < -127) qi = -127;
@@ -2370,13 +2373,16 @@ static void t2_fallback_gemm_rows(uint16_t qt, uint8_t layout, uint32_t eflags,
 #if defined(Q4_T2_ARM64_NEON)
             float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
             float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
-            for (uint32_t k = 0; k < K; k += 16u) {
+            uint32_t k = 0u;
+            for (; k + 16u <= K; k += 16u) {
                 a0 = vfmaq_f32(a0, vld1q_f32(row_tmp + k +  0), vld1q_f32(xm + k +  0));
                 a1 = vfmaq_f32(a1, vld1q_f32(row_tmp + k +  4), vld1q_f32(xm + k +  4));
                 a2 = vfmaq_f32(a2, vld1q_f32(row_tmp + k +  8), vld1q_f32(xm + k +  8));
                 a3 = vfmaq_f32(a3, vld1q_f32(row_tmp + k + 12), vld1q_f32(xm + k + 12));
             }
-            out[(size_t)m * out_stride + row] = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+            float s = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+            for (; k < K; k++) s += row_tmp[k] * xm[k];
+            out[(size_t)m * out_stride + row] = s;
 #else
             float s = 0.0f;
             for (uint32_t k = 0; k < K; k++) s += row_tmp[k] * xm[k];
@@ -2420,7 +2426,7 @@ typedef struct t2_worker_scratch {
 } t2_worker_scratch_t;
 
 struct q4_tier2_engine {
-    uint32_t             n_threads;
+    _Atomic uint32_t     n_threads;
     _Atomic uint32_t     active_threads; /* Dynamic thermal cap in [1..n_threads] */
     uint32_t             cur_nw;         /* Snapshotted active worker count for current batch */
     uint32_t             inter_dim;
@@ -2643,7 +2649,8 @@ static void eval_whole_expert_steal(q4_tier2_engine_t *eng, const q4_tier2_job_t
 }
 
 static void run_worker_phase(q4_tier2_engine_t *eng, uint32_t wid) {
-    const uint32_t nw = eng->cur_nw ? eng->cur_nw : eng->n_threads;
+    const uint32_t nw = eng->cur_nw ? eng->cur_nw
+                                    : atomic_load_explicit(&eng->n_threads, memory_order_acquire);
     if (wid >= nw) return;
     t2_worker_scratch_t *ws = eng->ws[wid];
     switch (eng->phase) {
@@ -2756,7 +2763,8 @@ static void *t2_worker_entry(void *vp) {
         seen = cur;
         run_worker_phase(eng, a.wid);
         uint32_t d = atomic_fetch_add_explicit(&eng->done_cnt, 1u, memory_order_acq_rel) + 1u;
-        if (d >= eng->n_threads - 1u) {
+        uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
+        if (nt > 1u && d >= nt - 1u) {
             pthread_mutex_lock(&eng->mu);
             pthread_cond_signal(&eng->cv_done);
             pthread_mutex_unlock(&eng->mu);
@@ -2766,7 +2774,8 @@ static void *t2_worker_entry(void *vp) {
 
 static void t2_dispatch(q4_tier2_engine_t *eng, t2_phase_t ph) {
     eng->phase = ph;
-    if (eng->n_threads <= 1u || eng->cur_nw <= 1u) {
+    uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
+    if (nt <= 1u || eng->cur_nw <= 1u) {
         run_worker_phase(eng, 0u);
         return;
     }
@@ -2774,7 +2783,7 @@ static void t2_dispatch(q4_tier2_engine_t *eng, t2_phase_t ph) {
     atomic_fetch_add_explicit(&eng->epoch, 1u, memory_order_seq_cst);
     (void)q4_prewake_signal(&eng->prewake);
     run_worker_phase(eng, 0u);
-    uint32_t want = eng->n_threads - 1u;
+    uint32_t want = nt - 1u;
     uint32_t sp = 0;
     while (atomic_load_explicit(&eng->done_cnt, memory_order_acquire) < want) {
         if (++sp >= Q4_T2_SPIN_ITERS) {
@@ -2793,7 +2802,8 @@ static void t2_dispatch(q4_tier2_engine_t *eng, t2_phase_t ph) {
 
 q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
     if (inter_dim == 0u) inter_dim = Q4_EXPERT_INTER;
-    if (inter_dim > Q4_T2_MAX_INTER) return NULL;
+    /* #129: Enforce 128-element alignment for FWHT-128/64/32, Q8_G64, and 16-wide NEON loops. */
+    if (inter_dim > Q4_T2_MAX_INTER || (inter_dim % 128u) != 0u) return NULL;
     if (n_threads == 0u || n_threads > Q4_T2_MAX_THREADS) n_threads = Q4_T2_MAX_THREADS;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu > 0 && (uint32_t)ncpu < n_threads) n_threads = (uint32_t)ncpu;
@@ -2801,9 +2811,9 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
 
     q4_tier2_engine_t *eng = (q4_tier2_engine_t *)calloc(1, sizeof(*eng));
     if (!eng) return NULL;
-    eng->n_threads = n_threads;
-    atomic_init(&eng->active_threads, n_threads);
-    eng->cur_nw    = n_threads;
+    atomic_init(&eng->n_threads, 1u);
+    atomic_init(&eng->active_threads, 1u);
+    eng->cur_nw    = 1u;
     eng->inter_dim = inter_dim;
     pthread_mutex_init(&eng->mu, NULL);
     pthread_cond_init(&eng->cv_done, NULL);
@@ -2819,7 +2829,7 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
     for (uint32_t i = 0; i < n_threads; i++) {
         void *p = NULL;
         if (posix_memalign(&p, 64u, sizeof(t2_worker_scratch_t)) != 0 || !p) {
-            eng->n_threads = i;
+            atomic_store_explicit(&eng->n_threads, 1u, memory_order_release);
             q4_tier2_destroy(eng);
             return NULL;
         }
@@ -2827,24 +2837,29 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
         eng->ws[i] = (t2_worker_scratch_t *)p;
     }
 
+    uint32_t created = 1u;
     for (uint32_t i = 1u; i < n_threads; i++) {
         t2_warg_t *wa = (t2_warg_t *)malloc(sizeof(*wa));
-        if (!wa) { eng->n_threads = i; break; }
+        if (!wa) break;
         wa->eng = eng; wa->wid = i;
         if (pthread_create(&eng->threads[i], NULL, t2_worker_entry, wa) != 0) {
             free(wa);
-            eng->n_threads = i;
             break;
         }
+        created = i + 1u;
     }
+    atomic_store_explicit(&eng->n_threads, created, memory_order_release);
+    atomic_store_explicit(&eng->active_threads, created, memory_order_release);
+    eng->cur_nw = created;
     return eng;
 }
 
 void q4_tier2_destroy(q4_tier2_engine_t *eng) {
     if (!eng) return;
+    uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
     atomic_store_explicit(&eng->stop, true, memory_order_seq_cst);
     q4_prewake_shutdown(&eng->prewake);
-    for (uint32_t i = 1u; i < eng->n_threads; i++) {
+    for (uint32_t i = 1u; i < nt; i++) {
         if (eng->threads[i]) pthread_join(eng->threads[i], NULL);
     }
     for (uint32_t i = 0; i < Q4_T2_MAX_THREADS; i++) free(eng->ws[i]);
@@ -2866,14 +2881,16 @@ void q4_tier2_destroy(q4_tier2_engine_t *eng) {
 
 void q4_tier2_set_active_threads(q4_tier2_engine_t *eng, uint32_t max_threads) {
     if (!eng) return;
-    if (max_threads == 0u || max_threads > eng->n_threads) max_threads = eng->n_threads;
+    uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
+    if (max_threads == 0u || max_threads > nt) max_threads = nt;
     atomic_store_explicit(&eng->active_threads, max_threads, memory_order_release);
 }
 
 uint32_t q4_tier2_get_active_threads(const q4_tier2_engine_t *eng) {
     if (!eng) return 0u;
+    uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
     uint32_t v = atomic_load_explicit(&eng->active_threads, memory_order_acquire);
-    return (v == 0u || v > eng->n_threads) ? eng->n_threads : v;
+    return (v == 0u || v > nt) ? nt : v;
 }
 
 void q4_tier2_get_stats(const q4_tier2_engine_t *eng, q4_tier2_stats_t *out) {
@@ -2893,7 +2910,7 @@ void q4_tier2_reset_stats(q4_tier2_engine_t *eng) {
 }
 
 void q4_tier2_prewake(q4_tier2_engine_t *eng) {
-    if (!eng || eng->n_threads <= 1u) return;
+    if (!eng || atomic_load_explicit(&eng->n_threads, memory_order_acquire) <= 1u) return;
     (void)q4_prewake_signal(&eng->prewake);
 }
 
@@ -2901,9 +2918,10 @@ void q4_tier2_prewake(q4_tier2_engine_t *eng) {
 /* #281: Runtime dlopen ADPF performance hint session (0 new DT_NEEDED; 10 ms target for 6T Oryon pool) */
 static void t2_adpf_maybe_init(q4_tier2_engine_t *eng) {
     if (atomic_load_explicit(&eng->adpf_tried, memory_order_acquire)) return;
+    uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
     int32_t tids[Q4_T2_MAX_THREADS];
     tids[0] = (int32_t)syscall(SYS_gettid);
-    for (uint32_t i = 1u; i < eng->n_threads; i++) {
+    for (uint32_t i = 1u; i < nt; i++) {
         int32_t tid = atomic_load_explicit(&eng->worker_tids[i], memory_order_acquire);
         if (tid <= 0) return; /* wait until worker thread publishes its Linux TID */
         tids[i] = tid;
@@ -2916,7 +2934,7 @@ static void t2_adpf_maybe_init(q4_tier2_engine_t *eng) {
             q4_adpf_create_fn  create  = (q4_adpf_create_fn)(uintptr_t)dlsym(dl, "APerformanceHint_createSession");
             q4_adpf_close_fn   close_f = (q4_adpf_close_fn)(uintptr_t)dlsym(dl, "APerformanceHint_closeSession");
             APerformanceHintManager *mgr = (get_mgr && create && close_f) ? get_mgr() : NULL;
-            APerformanceHintSession *sess = mgr ? create(mgr, tids, (size_t)eng->n_threads, 10000000LL) : NULL;
+            APerformanceHintSession *sess = mgr ? create(mgr, tids, (size_t)nt, 10000000LL) : NULL;
             if (sess) {
                 eng->adpf_dl    = dl;
                 eng->adpf_sess  = sess;
@@ -2947,8 +2965,9 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
 #endif
 
     memset(y_out, 0, (size_t)batch_k * Q4_T2_DIM * sizeof(float));
+    uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
     uint32_t anw = atomic_load_explicit(&eng->active_threads, memory_order_acquire);
-    if (anw == 0u || anw > eng->n_threads) anw = eng->n_threads;
+    if (anw == 0u || anw > nt) anw = nt;
     eng->cur_nw  = anw;
     eng->jobs    = jobs;
     eng->n_jobs  = n_jobs;

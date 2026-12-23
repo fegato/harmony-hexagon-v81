@@ -1613,9 +1613,11 @@ def verify_q4vid_file(
         if tensor_table_off != Q4_VID_HEADER_BYTES or tensor_table_off + tbl_bytes > data_off:
             raise ValueError("Q4VD tensor table out of bounds")
 
-        # Full payload SHA-256 over [tensor_table_off .. total_file_bytes)
+        # Full payload SHA-256 over [tensor_table_off .. total_file_bytes) — fail closed when check_sha256=True
         sha_ok = False
-        if check_sha256 and (flags & Q4_VID_FLAG_HAS_PAYLOAD_SHA256):
+        if check_sha256:
+            if (flags & Q4_VID_FLAG_HAS_PAYLOAD_SHA256) == 0 or payload_sha_stored == b"\x00" * 32:
+                raise ValueError("Q4VD missing mandatory Q4_VID_FLAG_HAS_PAYLOAD_SHA256 flag or zero payload_sha256")
             f.seek(tensor_table_off)
             h = hashlib.sha256()
             rem = total_file_bytes - tensor_table_off
@@ -1629,10 +1631,12 @@ def verify_q4vid_file(
                 raise ValueError("Q4VD payload SHA-256 mismatch")
             sha_ok = True
 
-        # Parse & validate manifest if present
+        # Parse & validate manifest (fail closed if check_manifest_hashes=True and flag/manifest is absent)
         manifest_map: dict[str, dict[str, Any]] = {}
+        if check_manifest_hashes and (flags & Q4_VID_FLAG_HAS_MANIFEST) == 0:
+            raise ValueError("Q4VD missing mandatory Q4_VID_FLAG_HAS_MANIFEST flag")
         if flags & Q4_VID_FLAG_HAS_MANIFEST:
-            if manifest_off < data_off or manifest_off + manifest_bytes > total_file_bytes:
+            if manifest_off < data_off or manifest_bytes == 0 or manifest_off + manifest_bytes > total_file_bytes:
                 raise ValueError("Q4VD manifest out of bounds")
             if (manifest_off % Q4_VID_ALIGN_HVX) != 0:
                 raise ValueError(f"Q4VD manifest_off={manifest_off} not 128B-aligned")
@@ -1665,12 +1669,14 @@ def verify_q4vid_file(
                 if min_tile_b == 0 or bsz < min_tile_b:
                     raise ValueError(f"TILE32 tensor '{name}' byte_size={bsz} < expected {min_tile_b}")
 
-            if check_tensor_crc32 or (check_manifest_hashes and name in manifest_map):
+            if check_manifest_hashes and name not in manifest_map:
+                raise ValueError(f"Tensor '{name}' missing from embedded Q4VD manifest")
+            if check_tensor_crc32 or check_manifest_hashes:
                 f.seek(foff)
                 raw = f.read(bsz)
                 if check_tensor_crc32 and crc32_ieee(raw) != tcrc:
                     raise ValueError(f"Tensor '{name}' CRC32 mismatch")
-                if check_manifest_hashes and name in manifest_map:
+                if check_manifest_hashes:
                     if hashlib.sha256(raw).hexdigest() != manifest_map[name]["sha256"]:
                         raise ValueError(f"Tensor '{name}' manifest SHA-256 mismatch")
 

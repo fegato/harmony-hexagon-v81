@@ -619,8 +619,8 @@ def _check_not_immutable(out_path: Path) -> None:
             raise RuntimeError(f"Refusing to write inside immutable directory {prot}: {res}")
 
 
-def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
-    """Stream-verify a merged v4 FITQ `.q4rm` (header CRC, segments, alignment, FTQ1 headers, s_row)."""
+def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True, crc_stride: int = 1) -> dict:
+    """Stream-verify a merged v4 FITQ `.q4rm` (header CRC, segments, alignment, FTQ1 headers, s_row, CRC32)."""
     issues: List[str] = []
     fsz = q4rm_path.stat().st_size
     with open(q4rm_path, "rb") as f:
@@ -717,6 +717,10 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
         size_hist_kib: Dict[int, int] = {}
         pad_waste_bytes = 0
         payload_bytes_tot = 0
+        if sample_crc and (mflags & Q4_MODEL_FLAG_HAS_CRC32) == 0:
+            issues.append("Q4RM missing mandatory Q4_MODEL_FLAG_HAS_CRC32 flag")
+        if crc_stride < 1:
+            crc_stride = 1
         max_seen = 0
         ftq_checked = 0
         for i in range(ecnt):
@@ -748,9 +752,12 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
                         issues.append(f"expert {i} bad FTQ1 magic {mh[0]:#x}")
                         continue
                     cid, flg, ri, ro, nr, nc, unit, c256, toff, soff, ioff, ooff, res = mh[1:]
+                    wc = CODE_TO_WC.get(cid, 0)
+                    if wc not in WC_TO_SPEC:
+                        issues.append(f"expert {i} unknown FTQ1 code_id={cid}")
+                        continue
                     if 60 + cid != m_q or nr != exp_r or nc != exp_c or toff != 128:
                         issues.append(f"expert {i} FTQ1 mismatch cid={cid} qt={m_q} shape=({nr},{nc}) toff={toff}")
-                    wc = CODE_TO_WC.get(cid, 0)
                     exp_lay = ftq1_matrix_layout(nr, nc, wc, bool(flg & 1), bool(flg & 2))
                     if (toff, soff, ioff, ooff, m_b) != exp_lay:
                         issues.append(f"expert {i} FTQ1 offsets {(toff,soff,ioff,ooff,m_b)} != {exp_lay}")
@@ -765,10 +772,13 @@ def stream_verify_v4_q4rm(q4rm_path: Path, *, sample_crc: bool = True) -> dict:
                     if np.any(exp_f == 31):
                         issues.append(f"expert {i} FTQ1 s_row has NaN/Inf")
                     ftq_checked += 1
-            if sample_crc and (mflags & Q4_MODEL_FLAG_HAS_CRC32) and ecrc != 0 and (i % 256 == 0 or i == ecnt - 1):
-                f.seek(fo)
-                if (zlib.crc32(f.read(tot)) & 0xFFFFFFFF) != ecrc:
-                    issues.append(f"expert {i} CRC32 mismatch")
+            if sample_crc and (i % crc_stride == 0 or i == ecnt - 1):
+                if ecrc == 0:
+                    issues.append(f"expert {i} missing mandatory CRC32 (ecrc=0)")
+                elif fo + tot <= fsz:
+                    f.seek(fo)
+                    if (zlib.crc32(f.read(tot)) & 0xFFFFFFFF) != ecrc:
+                        issues.append(f"expert {i} CRC32 mismatch")
         if max_seen != max_exp_hdr:
             issues.append(f"max_expert_bytes hdr={max_exp_hdr} != actual={max_seen}")
         if meta_b > 0:

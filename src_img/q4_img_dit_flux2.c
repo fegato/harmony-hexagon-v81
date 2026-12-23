@@ -34,6 +34,12 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #define FLUX2_DIT_DIM           3072u
 #define FLUX2_DIT_MLP_DIM       9216u
 #define FLUX2_DIT_HEADS         24u
@@ -85,6 +91,7 @@ typedef struct flux2_io {
     pthread_cond_t       job_cv;
     pthread_cond_t       done_cv;
     pthread_t            th;
+    bool                 initialized;
     bool                 running;
     bool                 stop;
     bool                 busy;
@@ -452,14 +459,23 @@ static void f2_io_init(flux2_io_t *io) {
     memset(io, 0, sizeof(*io));
     io->job_dst_fd   = -1;
     io->out_alloc_fd = -1;
-    pthread_mutex_init(&io->mu, NULL);
-    pthread_cond_init(&io->job_cv, NULL);
-    pthread_cond_init(&io->done_cv, NULL);
+    if (pthread_mutex_init(&io->mu, NULL) != 0) return;
+    if (pthread_cond_init(&io->job_cv, NULL) != 0) {
+        pthread_mutex_destroy(&io->mu);
+        return;
+    }
+    if (pthread_cond_init(&io->done_cv, NULL) != 0) {
+        pthread_cond_destroy(&io->job_cv);
+        pthread_mutex_destroy(&io->mu);
+        return;
+    }
+    io->initialized = true;
     if (pthread_create(&io->th, NULL, f2_io_thread, io) == 0) io->running = true;
 }
 
 static void f2_io_destroy(flux2_io_t *io) {
-    if (io->running) {
+    if (!io) return;
+    if (io->initialized && io->running) {
         pthread_mutex_lock(&io->mu);
         io->stop = true;
         pthread_cond_broadcast(&io->job_cv);
@@ -473,9 +489,12 @@ static void f2_io_destroy(flux2_io_t *io) {
         io->out_alloc_fd  = -1;
         io->out_alloc_cap = 0u;
     }
-    pthread_cond_destroy(&io->job_cv);
-    pthread_cond_destroy(&io->done_cv);
-    pthread_mutex_destroy(&io->mu);
+    if (io->initialized) {
+        pthread_cond_destroy(&io->job_cv);
+        pthread_cond_destroy(&io->done_cv);
+        pthread_mutex_destroy(&io->mu);
+        io->initialized = false;
+    }
 }
 
 static int f2_io_wait_ex(flux2_io_t *io, void **out_ptr, int32_t *out_fd,
@@ -1923,16 +1942,18 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
             int32_t afd = -1;
             size_t  acap = 0u;
             bool    afail = false;
+            const f2_blk_io_mode_t done_io_mode = cur_io_mode;
             rc = f2_io_wait_ex(&d->io, &ap, &afd, &acap, &afail);
+            cur_io_mode = F2_IO_NONE;
 
             if (rc == Q4_IMG_OK) {
-                if (cur_io_mode == F2_IO_DMA_EXISTING) {
+                if (done_io_mode == F2_IO_DMA_EXISTING) {
                     if (!d->dma_cache_loaded[cur_cid]) {
                         d->dma_cache_loaded[cur_cid] = true;
                         d->cached_blocks++;
                     }
                     cur_slab = &d->dma_cache[cur_cid];
-                } else if (cur_io_mode == F2_IO_DMA_ALLOC) {
+                } else if (done_io_mode == F2_IO_DMA_ALLOC) {
                     if (!afail && ap && afd >= 0) {
                         /* DSP is idle right now: safe single-threaded map into cDSP ext_maps[]! */
                         uint64_t dva = 0ULL;
@@ -2005,11 +2026,13 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
             if (rc != Q4_IMG_OK || !cur_slab) break;
         }
 
-        /* Overlap next block (alloc + O_DIRECT + sync) behind current block Hexagon compute! */
-        f2_blk_io_mode_t nxt_io_mode = F2_IO_NONE;
+        /* Overlap next block (alloc + O_DIRECT + sync) behind current block Hexagon compute!
+         * Track launched mode in cur_io_mode immediately so ANY error/OOM break drains it (#120). */
         if (idx + 1u < total_blks) {
+            f2_blk_io_mode_t nxt_io_mode = F2_IO_NONE;
             int prc = f2_start_block_prefetch(d, idx + 1u, nxt_slot, can_dma_cache, true, &nxt_io_mode);
             if (prc != Q4_IMG_OK) { rc = prc; break; }
+            cur_io_mode = nxt_io_mode;
         }
 
         const uint64_t tc0    = q4_img_now_ns();
@@ -2067,14 +2090,15 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
                     rc = drc;
                     blk_done_fused = true;
-                } else {
-                    if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
-                    if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
-                    memcpy(x_all, t1 + off_x, (size_t)n_tot * H * sizeof(float));
-                    x_in_t1 = false;
                 }
             }
             if (!blk_done_fused) {
+                if (x_in_t1) {
+                    if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
+                    if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
+                    memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
+                    x_in_t1 = false;
+                }
                 rc = f2_run_double_block_fallback(d, db, s_host, s_va, s_va40,
                                                   x_all, n_txt,
                                                   x_all + (size_t)n_txt * H, n_img_all,
@@ -2117,24 +2141,25 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 } else if (src_rc == Q4_IMG_ERR_PREEMPTED || src_rc == Q4_IMG_ERR_YIELDED) {
                     rc = src_rc;
                     blk_done_fused = true;
-                } else {
-                    if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
-                    if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
-                    memcpy(x_all, t1 + off_x, (size_t)n_tot * H * sizeof(float));
-                    x_in_t1 = false;
                 }
             }
             if (!blk_done_fused) {
+                if (x_in_t1) {
+                    if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
+                    if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
+                    memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
+                    x_in_t1 = false;
+                }
                 rc = f2_run_single_block_fallback(d, sb, s_host, s_va, s_va40,
                                                   x_all, n_tot, mod_sgl, cos_tab, sin_tab, eps, io_pcycles);
             }
         }
         d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
-        cur_io_mode = nxt_io_mode;
     }
 
     if (cur_io_mode != F2_IO_NONE) {
         (void)f2_io_wait_ex(&d->io, NULL, NULL, NULL, NULL);
+        cur_io_mode = F2_IO_NONE;
     }
 
     /* 6. Pull target image tokens [n_txt .. n_txt + n_img_target - 1] -> AdaLNContinuous -> proj_out */
@@ -2167,3 +2192,7 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
     free(x_all);
     return rc;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

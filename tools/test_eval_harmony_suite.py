@@ -757,6 +757,97 @@ class TestEvalHarmonySuite(unittest.TestCase):
             self.assertIn("| `arabic_rtl` | `12/12` | **100.00%** |", md)
             self.assertIn('Arabic Rtl Accuracy (n=12)', yml)
 
+    def test_07_security_nan_rational_dos_checkpoint_and_macro_regressions(self) -> None:
+        """Issue #134 regressions: NaN JSON, 0**-1, nested exponent DoS, --no-resume, mode/model mismatch, macro_acc."""
+        # 1. NaN / Infinity MUST NOT pass grade_long_context_json
+        spec = {"types": {"score": "float"}, "values": {"score": 1.25}, "allow_extra_keys": False}
+        ok_nan, _, _ = ehs.grade_long_context_json('{"score": NaN}', spec, "stop")
+        self.assertFalse(ok_nan)
+        ok_inf, _, _ = ehs.grade_long_context_json('{"score": Infinity}', spec, "stop")
+        self.assertFalse(ok_inf)
+
+        # 2. 0**-1 must NOT raise ZeroDivisionError; nested exponent DoS must return None promptly
+        self.assertIsNone(ehs._parse_exact_rational("0**-1"))
+        ok_zd, _, _ = ehs.grade_math("\\boxed{0**-1}", "1", "stop")
+        self.assertFalse(ok_zd)
+        self.assertIsNone(ehs._parse_exact_rational("(9**64)**64"))
+        self.assertIsNone(ehs._parse_exact_rational("((9**64)**64)**64"))
+
+        # 3. --no-resume truncates stale checkpoint & resume rejects mode/model drift
+        tasks = [
+            ehs.EvalTask(
+                task_id="m_1",
+                suite="custom",
+                bucket="math",
+                prompt="Compute 2 + 2.",
+                expected="4",
+            )
+        ]
+
+        def _resp(_req: dict[str, Any], _idx: int) -> dict[str, Any]:
+            return {"content": "\\boxed{4}", "logprob": -0.05}
+
+        with _MockEvalServer(_resp) as srv, tempfile.TemporaryDirectory() as td:
+            ehs.run_suite(
+                tasks,
+                base_url=srv.base_url,
+                api_key="",
+                model="modelA",
+                mode="R0_base",
+                suite_name="custom",
+                output_dir=td,
+                resume=True,
+                bootstrap_resamples=100,
+            )
+            self.assertEqual(srv.call_count, 1)
+            # Re-running with different mode MUST NOT reuse R0_base checkpoint
+            ehs.run_suite(
+                tasks,
+                base_url=srv.base_url,
+                api_key="",
+                model="modelA",
+                mode="R3_swift_rsi",
+                suite_name="custom",
+                output_dir=td,
+                resume=True,
+                bootstrap_resamples=100,
+            )
+            self.assertEqual(srv.call_count, 2)
+            # --no-resume MUST truncate checkpoint.jsonl instead of appending
+            ehs.run_suite(
+                tasks,
+                base_url=srv.base_url,
+                api_key="",
+                model="modelA",
+                mode="R0_base",
+                suite_name="custom",
+                output_dir=td,
+                resume=False,
+                bootstrap_resamples=100,
+            )
+            with open(os.path.join(td, "checkpoint.jsonl"), encoding="utf-8") as fh:
+                lines = [ln for ln in fh if ln.strip()]
+            self.assertEqual(len(lines), 1)
+
+        # 4. macro_acc uses unrounded bucket fractions (e.g., 1/3 + 1/3 + 1/3 -> 33.33, not rounded-of-rounded drift)
+        mk = lambda tid, b, p: ehs.TaskResult(
+            task_id=tid, suite="s", bucket=b, mode="R0_base",
+            passed=p, score=1.0 if p else 0.0, predicted="x", expected="x",
+            finish_reason="stop", truncated=False, wall_s=1.0, ttft_s=0.1,
+            gen_tokens=10, decode_tok_s=10.0,
+        )
+        # 3 buckets each 2/3 (66.6667%): raw avg = 66.67, rounded-of-rounded would be 66.67;
+        # use 6 buckets of 1/6 (16.6667% -> rounded 16.67; mean of 6*16.67=16.67 vs exact 16.67) and
+        # 2 buckets: 1/3 (33.3333%) and 2/3 (66.6667%) -> exact 50.00%, whereas round(33.33)+round(66.67)=50.00;
+        # 3 buckets: 1/7 (14.2857%->14.29), 1/7 (14.29), 1/7 (14.29) -> exact 14.2857% -> 14.29;
+        # 2 buckets: 1/7 (14.2857->14.29) and 3/7 (42.8571->42.86): raw avg = 28.5714 -> 28.57, rounded avg = 28.575 -> 28.58!
+        res_list = (
+            [mk(f"a{i}", "b1", i == 0) for i in range(7)]
+            + [mk(f"b{i}", "b2", i < 3) for i in range(7)]
+        )
+        summ = ehs.summarize_results(res_list, model="m", mode="R0_base", suite="s", dataset_sha256="0" * 64)
+        self.assertEqual(summ["overall"]["macro_acc_pct"], 28.57)
+
 
 if __name__ == "__main__":
     unittest.main()

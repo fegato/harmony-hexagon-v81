@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,9 +19,42 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#endif
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 /* =========================================================================
- * FIPS 180-4 SHA-256
+ * FIPS 180-4 SHA-256 (with ARMv8-A HW Crypto SHA-256 acceleration)
  * ========================================================================= */
+
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+extern void q4_img_sha256_blocks_arm64(uint32_t state[8],
+                                       const uint8_t *data,
+                                       size_t n_blocks,
+                                       const uint32_t k_tbl[64]);
+
+static pthread_once_t g_sha2_hw_once = PTHREAD_ONCE_INIT;
+static bool           g_sha2_hw_ok   = false;
+
+static void detect_sha2_hw_once(void) {
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    g_sha2_hw_ok = ((hwcap & HWCAP_SHA2) != 0UL);
+}
+
+static bool sha2_hw_available(void) {
+    pthread_once(&g_sha2_hw_once, detect_sha2_hw_once);
+    return g_sha2_hw_ok;
+}
+#endif
 
 static const uint32_t k_sha256_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
@@ -74,6 +108,19 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+static void sha256_process_blocks(uint32_t state[8], const uint8_t *data, size_t n_blocks) {
+    if (n_blocks == 0u) return;
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    if (sha2_hw_available()) {
+        q4_img_sha256_blocks_arm64(state, data, n_blocks, k_sha256_k);
+        return;
+    }
+#endif
+    for (size_t i = 0u; i < n_blocks; i++) {
+        sha256_transform(state, data + i * 64u);
+    }
+}
+
 void q4_img_sha256_init(q4_img_sha256_ctx_t *ctx) {
     if (!ctx) return;
     ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
@@ -96,14 +143,15 @@ void q4_img_sha256_update(q4_img_sha256_ctx_t *ctx, const void *data, size_t len
         p += take;
         len -= take;
         if (ctx->buf_len == 64u) {
-            sha256_transform(ctx->state, ctx->buf);
+            sha256_process_blocks(ctx->state, ctx->buf, 1u);
             ctx->buf_len = 0u;
         }
     }
-    while (len >= 64u) {
-        sha256_transform(ctx->state, p);
-        p += 64u;
-        len -= 64u;
+    if (len >= 64u) {
+        size_t n_blocks = len >> 6;
+        sha256_process_blocks(ctx->state, p, n_blocks);
+        p += n_blocks * 64u;
+        len -= n_blocks * 64u;
     }
     if (len > 0u) {
         memcpy(ctx->buf, p, len);
@@ -113,18 +161,22 @@ void q4_img_sha256_update(q4_img_sha256_ctx_t *ctx, const void *data, size_t len
 
 void q4_img_sha256_final(q4_img_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
     if (!ctx || !out_digest) return;
+    if (ctx->buf_len >= 64u) {
+        memset(out_digest, 0, 32u);
+        return;
+    }
     uint64_t total_bits = ctx->total_bytes * 8ULL;
     ctx->buf[ctx->buf_len++] = 0x80u;
     if (ctx->buf_len > 56u) {
         memset(ctx->buf + ctx->buf_len, 0, 64u - ctx->buf_len);
-        sha256_transform(ctx->state, ctx->buf);
+        sha256_process_blocks(ctx->state, ctx->buf, 1u);
         ctx->buf_len = 0u;
     }
     memset(ctx->buf + ctx->buf_len, 0, 56u - ctx->buf_len);
     for (uint32_t i = 0u; i < 8u; i++) {
         ctx->buf[56u + i] = (uint8_t)((total_bits >> (56u - i * 8u)) & 0xFFu);
     }
-    sha256_transform(ctx->state, ctx->buf);
+    sha256_process_blocks(ctx->state, ctx->buf, 1u);
     for (uint32_t i = 0u; i < 8u; i++) {
         out_digest[i * 4u + 0u] = (uint8_t)((ctx->state[i] >> 24u) & 0xFFu);
         out_digest[i * 4u + 1u] = (uint8_t)((ctx->state[i] >> 16u) & 0xFFu);
@@ -138,6 +190,95 @@ void q4_img_sha256_buf(const void *data, size_t len, uint8_t out_digest[32]) {
     q4_img_sha256_init(&ctx);
     q4_img_sha256_update(&ctx, data, len);
     q4_img_sha256_final(&ctx, out_digest);
+}
+
+void q4_img_compute_file_sha256(const q4_img_header_t *hdr,
+                                const uint8_t *payload,
+                                size_t payload_len,
+                                uint8_t out_sha[32]) {
+    if (!out_sha) return;
+    if (!hdr || (!payload && payload_len > 0u)) {
+        memset(out_sha, 0, 32u);
+        return;
+    }
+    uint8_t hdr_bytes[sizeof(q4_img_header_t)];
+    memcpy(hdr_bytes, hdr, sizeof(hdr_bytes));
+    memset(hdr_bytes + offsetof(q4_img_header_t, payload_sha256), 0, 32u);
+    q4_img_sha256_ctx_t ctx;
+    q4_img_sha256_init(&ctx);
+    q4_img_sha256_update(&ctx, hdr_bytes, sizeof(hdr_bytes));
+    if (payload_len > 0u) {
+        q4_img_sha256_update(&ctx, payload, payload_len);
+    }
+    q4_img_sha256_final(&ctx, out_sha);
+}
+
+int q4_img_utf16_to_utf8(const uint16_t *u16,
+                         size_t u16_len,
+                         char *out_utf8,
+                         size_t out_cap,
+                         size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if ((!u16 && u16_len > 0u) || (!out_utf8 && out_cap > 0u)) {
+        return Q4_IMG_ERR_ARG;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0u; i < u16_len; i++) {
+        uint32_t cp = (uint32_t)u16[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (i + 1u < u16_len) {
+                uint32_t lo = (uint32_t)u16[i + 1u];
+                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    i++;
+                } else {
+                    cp = 0xFFFDu;
+                }
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+        uint8_t enc[4];
+        size_t n = 0u;
+        if (cp < 0x80u) {
+            enc[0] = (uint8_t)cp;
+            n = 1u;
+        } else if (cp < 0x800u) {
+            enc[0] = (uint8_t)(0xC0u | (cp >> 6));
+            enc[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            n = 2u;
+        } else if (cp < 0x10000u) {
+            enc[0] = (uint8_t)(0xE0u | (cp >> 12));
+            enc[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            n = 3u;
+        } else {
+            enc[0] = (uint8_t)(0xF0u | (cp >> 18));
+            enc[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+            enc[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            n = 4u;
+        }
+        if (out_utf8) {
+            if (pos + n + 1u > out_cap) {
+                if (out_cap > 0u) out_utf8[0] = '\0';
+                return Q4_IMG_ERR_OOM;
+            }
+            memcpy(out_utf8 + pos, enc, n);
+        }
+        pos += n;
+    }
+    if (out_utf8) {
+        if (pos + 1u > out_cap) {
+            if (out_cap > 0u) out_utf8[0] = '\0';
+            return Q4_IMG_ERR_OOM;
+        }
+        out_utf8[pos] = '\0';
+    }
+    if (out_len) *out_len = pos;
+    return Q4_IMG_OK;
 }
 
 /* =========================================================================
@@ -210,6 +351,11 @@ static void set_err(char *buf, size_t cap, const char *msg) {
 
 bool q4_img_license_is_commercial(const q4_img_header_t *hdr) {
     if (!hdr) return false;
+    if (hdr->arch_id == (uint32_t)Q4_IMG_ARCH_QWEN_IMAGE_21 ||
+        hdr->arch_id == (uint32_t)Q4_IMG_ARCH_VAE_QWEN21_RGBA ||
+        hdr->arch_id == (uint32_t)Q4_IMG_ARCH_QWEN3_VL_8B_TE) {
+        return false;
+    }
     if ((hdr->flags & Q4_IMG_FLAG_COMMERCIAL_OK) == 0u) return false;
     char spdx[33];
     memcpy(spdx, hdr->license_spdx, 32u);
@@ -354,16 +500,36 @@ int q4_img_file_read_direct(const q4_img_file_t *f,
 
 int q4_img_file_verify_payload_sha256(const q4_img_file_t *f) {
     if (!f || f->fd < 0) return Q4_IMG_ERR_ARG;
-    if (f->hdr.tensor_table_off > f->hdr.total_file_bytes ||
+    if (f->hdr.tensor_table_off < (uint64_t)sizeof(q4_img_header_t) ||
+        f->hdr.tensor_table_off > f->hdr.total_file_bytes ||
         f->hdr.total_file_bytes > f->file_size) {
         return Q4_IMG_ERR_FORMAT;
     }
+    /* Reject all-zero payload_sha256 digests */
+    uint8_t any_nz = 0u;
+    for (size_t i = 0u; i < 32u; i++) {
+        any_nz |= f->hdr.payload_sha256[i];
+    }
+    if (any_nz == 0u) return Q4_IMG_ERR_SHA256;
+
     const size_t chunk_sz = 1024u * 1024u;
     uint8_t *buf = (uint8_t *)malloc(chunk_sz);
     if (!buf) return Q4_IMG_ERR_OOM;
 
+    /* Authenticate the 4096-byte Q4IM header (with payload_sha256 zeroed) when
+     * Q4_IMG_FLAG_HDR_AUTH_SHA256 is set (v3.0.1+ packs, #126). Stripping the
+     * flag on a header-authenticated pack cannot downgrade because
+     * SHA256(payload) != SHA256(hdr_zeroed || payload). Legacy v3.0.0 HF packs
+     * verify payload_sha256 over [tensor_table_off .. total_file_bytes) while
+     * full-file SHA-256 pinning covers all header bytes on download. */
     q4_img_sha256_ctx_t ctx;
     q4_img_sha256_init(&ctx);
+    if ((f->hdr.flags & Q4_IMG_FLAG_HDR_AUTH_SHA256) != 0u) {
+        uint8_t hdr_bytes[sizeof(q4_img_header_t)];
+        memcpy(hdr_bytes, &f->hdr, sizeof(hdr_bytes));
+        memset(hdr_bytes + offsetof(q4_img_header_t, payload_sha256), 0, 32u);
+        q4_img_sha256_update(&ctx, hdr_bytes, sizeof(hdr_bytes));
+    }
 
     uint64_t off = f->hdr.tensor_table_off;
     uint64_t rem = f->hdr.total_file_bytes - off;
@@ -513,48 +679,79 @@ int q4_img_file_open(const char *path,
     }
 
     /* Optional calibrated HexAnima x0->RGB preview projection matrix */
-    if ((f->hdr.flags & Q4_IMG_FLAG_HAS_PREVIEW_PROJ) != 0u &&
-        f->hdr.preview_proj_bytes >= 12u &&
-        (f->hdr.preview_proj_bytes % sizeof(float)) == 0u &&
-        f->hdr.preview_proj_bytes <= 65536u &&
-        f->hdr.preview_proj_off <= f->hdr.total_file_bytes &&
-        (uint64_t)f->hdr.preview_proj_bytes <= (f->hdr.total_file_bytes - f->hdr.preview_proj_off)) {
-        f->preview_proj = (float *)malloc(f->hdr.preview_proj_bytes);
-        if (f->preview_proj &&
-            pread_all(fd, f->hdr.preview_proj_off, f->preview_proj, f->hdr.preview_proj_bytes) == Q4_IMG_OK) {
-            f->preview_proj_floats = f->hdr.preview_proj_bytes / (uint32_t)sizeof(float);
-        } else {
-            free(f->preview_proj);
-            f->preview_proj = NULL;
+    if ((f->hdr.flags & Q4_IMG_FLAG_HAS_PREVIEW_PROJ) != 0u) {
+        if (f->hdr.preview_proj_bytes < 12u ||
+            (f->hdr.preview_proj_bytes % sizeof(float)) != 0u ||
+            f->hdr.preview_proj_bytes > 65536u ||
+            f->hdr.preview_proj_off < f->hdr.data_off ||
+            f->hdr.preview_proj_off < (uint64_t)sizeof(q4_img_header_t) ||
+            f->hdr.preview_proj_off > f->hdr.total_file_bytes ||
+            (uint64_t)f->hdr.preview_proj_bytes > (f->hdr.total_file_bytes - f->hdr.preview_proj_off)) {
+            set_err(err_buf, err_cap, "q4_img_file_open: invalid preview_proj offset or size");
+            q4_img_file_close(f);
+            return Q4_IMG_ERR_FORMAT;
         }
+        f->preview_proj = (float *)malloc(f->hdr.preview_proj_bytes);
+        if (!f->preview_proj) {
+            set_err(err_buf, err_cap, "q4_img_file_open: OOM allocating preview_proj");
+            q4_img_file_close(f);
+            return Q4_IMG_ERR_OOM;
+        }
+        if (pread_all(fd, f->hdr.preview_proj_off, f->preview_proj, f->hdr.preview_proj_bytes) != Q4_IMG_OK) {
+            set_err(err_buf, err_cap, "q4_img_file_open: failed to read preview_proj");
+            q4_img_file_close(f);
+            return Q4_IMG_ERR_IO;
+        }
+        f->preview_proj_floats = f->hdr.preview_proj_bytes / (uint32_t)sizeof(float);
     }
 
     /* Optional VAE FP32 running_mean / running_var (AutoencoderKLFlux2) */
-    if ((f->hdr.flags & Q4_IMG_FLAG_HAS_VAE_BN) != 0u &&
-        f->hdr.vae_bn_channels > 0u &&
-        f->hdr.vae_bn_channels <= 1024u) {
-        size_t vec_bytes = (size_t)f->hdr.vae_bn_channels * sizeof(float);
-        if (f->hdr.vae_bn_off <= f->hdr.total_file_bytes &&
-            (uint64_t)(2u * vec_bytes) <= (f->hdr.total_file_bytes - f->hdr.vae_bn_off)) {
-            f->vae_bn_mean = (float *)malloc(vec_bytes);
-            f->vae_bn_var  = (float *)malloc(vec_bytes);
-            if (f->vae_bn_mean && f->vae_bn_var &&
-                pread_all(fd, f->hdr.vae_bn_off, f->vae_bn_mean, vec_bytes) == Q4_IMG_OK &&
-                pread_all(fd, f->hdr.vae_bn_off + (uint64_t)vec_bytes, f->vae_bn_var, vec_bytes) == Q4_IMG_OK) {
-                /* Loaded cleanly */
-            } else {
-                free(f->vae_bn_mean); f->vae_bn_mean = NULL;
-                free(f->vae_bn_var);  f->vae_bn_var  = NULL;
-            }
+    if ((f->hdr.flags & Q4_IMG_FLAG_HAS_VAE_BN) != 0u) {
+        if (f->hdr.vae_bn_channels == 0u ||
+            f->hdr.vae_bn_channels > 1024u ||
+            f->hdr.vae_bn_off < f->hdr.data_off ||
+            f->hdr.vae_bn_off < (uint64_t)sizeof(q4_img_header_t) ||
+            f->hdr.vae_bn_off > f->hdr.total_file_bytes) {
+            set_err(err_buf, err_cap, "q4_img_file_open: invalid vae_bn offset or channel count");
+            q4_img_file_close(f);
+            return Q4_IMG_ERR_FORMAT;
+        }
+        const size_t vec_bytes = (size_t)f->hdr.vae_bn_channels * sizeof(float);
+        if ((uint64_t)(2u * vec_bytes) > (f->hdr.total_file_bytes - f->hdr.vae_bn_off)) {
+            set_err(err_buf, err_cap, "q4_img_file_open: vae_bn exceeds total_file_bytes");
+            q4_img_file_close(f);
+            return Q4_IMG_ERR_FORMAT;
+        }
+        f->vae_bn_mean = (float *)malloc(vec_bytes);
+        f->vae_bn_var  = (float *)malloc(vec_bytes);
+        if (!f->vae_bn_mean || !f->vae_bn_var) {
+            set_err(err_buf, err_cap, "q4_img_file_open: OOM allocating vae_bn");
+            q4_img_file_close(f);
+            return Q4_IMG_ERR_OOM;
+        }
+        if (pread_all(fd, f->hdr.vae_bn_off, f->vae_bn_mean, vec_bytes) != Q4_IMG_OK ||
+            pread_all(fd, f->hdr.vae_bn_off + (uint64_t)vec_bytes, f->vae_bn_var, vec_bytes) != Q4_IMG_OK) {
+            set_err(err_buf, err_cap, "q4_img_file_open: failed to read vae_bn");
+            q4_img_file_close(f);
+            return Q4_IMG_ERR_IO;
         }
     }
 
-    /* Try opening an O_DIRECT handle for zero-page-cache UFS 4.1 streaming */
+    /* Try opening an O_DIRECT handle for zero-page-cache UFS 4.1 streaming,
+     * verifying inode identity to prevent path TOCTOU swaps. */
 #if defined(O_DIRECT)
     int odfd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (odfd >= 0) {
-        f->odirect_fd = odfd;
-        f->odirect_ok = true;
+        struct stat ost;
+        if (fstat(odfd, &ost) == 0 &&
+            ost.st_dev == st.st_dev &&
+            ost.st_ino == st.st_ino &&
+            ost.st_size == st.st_size) {
+            f->odirect_fd = odfd;
+            f->odirect_ok = true;
+        } else {
+            close(odfd);
+        }
     }
 #endif
 
@@ -584,3 +781,226 @@ const q4_img_tensor_desc_t *q4_img_file_find_tensor(const q4_img_file_t *f,
     }
     return NULL;
 }
+
+/* =========================================================================
+ * App-Private Verified-Pack Stamp Cache (#83)
+ * ========================================================================= */
+
+#define Q4_IMG_VSTAMP_MAGIC   0x53563451u /* "Q4VS" */
+#define Q4_IMG_VSTAMP_VERSION 1u
+
+typedef struct q4_img_verify_stamp {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_size;
+    int64_t  mtim_sec;
+    int64_t  mtim_nsec;
+    uint8_t  hdr_sha256[32];
+    uint8_t  stamp_sha256[32];
+} q4_img_verify_stamp_t;
+
+static _Atomic uint32_t g_vstamp_seq = 0u;
+
+static bool vcache_path_is_forbidden_tmp(const char *path) {
+    if (!path || !path[0]) return true;
+    static const char *const k_bad[] = { "/tmp", "/var/tmp", "/data/local/tmp" };
+    for (size_t i = 0u; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+        const size_t n = strlen(k_bad[i]);
+        if (strncmp(path, k_bad[i], n) == 0 && (path[n] == '\0' || path[n] == '/')) {
+            return true;
+        }
+    }
+    if (strstr(path, "/../") != NULL || strcmp(path, "..") == 0) return true;
+    const size_t plen = strlen(path);
+    if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) return true;
+    if (plen >= 3u && strncmp(path, "../", 3u) == 0) return true;
+    return false;
+}
+
+static bool vcache_verify_private_dir(const char *dir, bool create_if_missing) {
+    if (vcache_path_is_forbidden_tmp(dir)) return false;
+    if (create_if_missing) {
+        if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+    }
+    struct stat st;
+    if (lstat(dir, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) return false;
+    if (st.st_uid != getuid()) return false;
+    if ((st.st_mode & 0022) != 0) return false;
+    if (access(dir, R_OK | W_OK | X_OK) != 0) return false;
+    return true;
+}
+
+bool q4_img_verify_cache_resolve_dir(const char *dit_path,
+                                     char *out_dir,
+                                     size_t out_cap,
+                                     bool create_if_missing) {
+    if (!out_dir || out_cap < 8u) return false;
+    out_dir[0] = '\0';
+
+    const char *env_dir = getenv("HARMONY_IMAGE_VERIFY_CACHE_DIR");
+    if (env_dir && env_dir[0]) {
+        if (!vcache_verify_private_dir(env_dir, create_if_missing)) return false;
+        int n = snprintf(out_dir, out_cap, "%s", env_dir);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+
+    if (dit_path && dit_path[0]) {
+        const char *slash = strrchr(dit_path, '/');
+        if (slash && slash > dit_path) {
+            const size_t plen = (size_t)(slash - dit_path);
+            if (plen < 448u) {
+                char parent[448];
+                memcpy(parent, dit_path, plen);
+                parent[plen] = '\0';
+                if (vcache_verify_private_dir(parent, false)) {
+                    char cand[512];
+                    int n = snprintf(cand, sizeof(cand), "%s/.q4img_verify_cache", parent);
+                    if (n > 0 && (size_t)n < sizeof(cand) &&
+                        vcache_verify_private_dir(cand, create_if_missing)) {
+                        int m = snprintf(out_dir, out_cap, "%s", cand);
+                        return (m > 0 && (size_t)m < out_cap);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool vcache_stamp_path(const char *cache_dir,
+                              const char *pack_path,
+                              char *out_path,
+                              size_t out_cap) {
+    if (!cache_dir || !pack_path || !out_path || out_cap < 64u) return false;
+    uint8_t digest[32] = {0};
+    q4_img_sha256_buf(pack_path, strlen(pack_path), digest);
+    char hex[33];
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 16u; i++) {
+        hex[i * 2u + 0u] = k_hex[(digest[i] >> 4) & 0x0Fu];
+        hex[i * 2u + 1u] = k_hex[digest[i] & 0x0Fu];
+    }
+    hex[32] = '\0';
+    int n = snprintf(out_path, out_cap, "%s/v%u_%s.stamp",
+                     cache_dir, Q4_IMG_VSTAMP_VERSION, hex);
+    return (n > 0 && (size_t)n < out_cap);
+}
+
+static bool vcache_compute_fingerprint(const char *pack_path, q4_img_verify_stamp_t *out) {
+    if (!pack_path || !pack_path[0] || !out) return false;
+    memset(out, 0, sizeof(*out));
+    int fd = open(pack_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(q4_img_header_t)) {
+        close(fd);
+        return false;
+    }
+    uint8_t hdr_raw[sizeof(q4_img_header_t)];
+    if (pread_all(fd, 0ULL, hdr_raw, sizeof(hdr_raw)) != Q4_IMG_OK) {
+        close(fd);
+        return false;
+    }
+    close(fd);
+
+    out->magic     = Q4_IMG_VSTAMP_MAGIC;
+    out->version   = Q4_IMG_VSTAMP_VERSION;
+    out->st_dev    = (uint64_t)st.st_dev;
+    out->st_ino    = (uint64_t)st.st_ino;
+    out->st_size   = (uint64_t)st.st_size;
+    out->mtim_sec  = (int64_t)st.st_mtim.tv_sec;
+    out->mtim_nsec = (int64_t)st.st_mtim.tv_nsec;
+    q4_img_sha256_buf(hdr_raw, sizeof(hdr_raw), out->hdr_sha256);
+    q4_img_sha256_buf(out, offsetof(q4_img_verify_stamp_t, stamp_sha256), out->stamp_sha256);
+    return true;
+}
+
+bool q4_img_verify_cache_check(const char *cache_dir, const char *pack_path) {
+    if (!vcache_verify_private_dir(cache_dir, false)) return false;
+    char spath[640];
+    if (!vcache_stamp_path(cache_dir, pack_path, spath, sizeof(spath))) return false;
+
+    q4_img_verify_stamp_t want;
+    if (!vcache_compute_fingerprint(pack_path, &want)) return false;
+
+    int fd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat sst;
+    if (fstat(fd, &sst) != 0 ||
+        !S_ISREG(sst.st_mode) ||
+        sst.st_uid != getuid() ||
+        (sst.st_mode & 0777) != 0600 ||
+        sst.st_size != (off_t)sizeof(q4_img_verify_stamp_t)) {
+        close(fd);
+        return false;
+    }
+    q4_img_verify_stamp_t got;
+    int rc = pread_all(fd, 0ULL, &got, sizeof(got));
+    close(fd);
+    if (rc != Q4_IMG_OK) return false;
+
+    if (got.magic != Q4_IMG_VSTAMP_MAGIC || got.version != Q4_IMG_VSTAMP_VERSION) {
+        return false;
+    }
+    uint8_t expect_self[32];
+    q4_img_sha256_buf(&got, offsetof(q4_img_verify_stamp_t, stamp_sha256), expect_self);
+    uint8_t diff = 0u;
+    for (size_t i = 0u; i < 32u; i++) {
+        diff |= (uint8_t)(got.stamp_sha256[i] ^ expect_self[i]);
+        diff |= (uint8_t)(got.hdr_sha256[i]   ^ want.hdr_sha256[i]);
+    }
+    if (diff != 0u) return false;
+
+    return (got.st_dev    == want.st_dev &&
+            got.st_ino    == want.st_ino &&
+            got.st_size   == want.st_size &&
+            got.mtim_sec  == want.mtim_sec &&
+            got.mtim_nsec == want.mtim_nsec);
+}
+
+bool q4_img_verify_cache_record(const char *cache_dir, const char *pack_path) {
+    if (!vcache_verify_private_dir(cache_dir, true)) return false;
+    char spath[640];
+    if (!vcache_stamp_path(cache_dir, pack_path, spath, sizeof(spath))) return false;
+
+    q4_img_verify_stamp_t stamp;
+    if (!vcache_compute_fingerprint(pack_path, &stamp)) return false;
+
+    const uint32_t seq = atomic_fetch_add_explicit(&g_vstamp_seq, 1u, memory_order_relaxed);
+    char tpath[704];
+    int n = snprintf(tpath, sizeof(tpath), "%s.tmp.%ld.%u", spath, (long)getpid(), seq);
+    if (n <= 0 || (size_t)n >= sizeof(tpath)) return false;
+
+    int fd = open(tpath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
+
+    const uint8_t *p = (const uint8_t *)&stamp;
+    size_t written = 0u;
+    bool ok = true;
+    while (written < sizeof(stamp)) {
+        ssize_t w = write(fd, p + written, sizeof(stamp) - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        written += (size_t)w;
+    }
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tpath, spath) != 0) {
+        (void)unlink(tpath);
+        return false;
+    }
+    return true;
+}
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

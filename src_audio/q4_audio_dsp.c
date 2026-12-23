@@ -16,6 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -142,7 +148,7 @@ int q4_aud_wav_read_mono(const char *path, q4_aud_wav_t *out_wav) {
             float v = 0.0f;
             if (audio_fmt == 3u) {
                 memcpy(&v, sp, 4u);
-                if (!(v == v)) v = 0.0f;
+                if (!isfinite(v)) v = 0.0f;
             } else if (bps == 16u) {
                 int16_t s16 = (int16_t)rd_le16(sp);
                 v = (float)s16 / 32768.0f;
@@ -158,7 +164,8 @@ int q4_aud_wav_read_mono(const char *path, q4_aud_wav_t *out_wav) {
             }
             sum += v;
         }
-        pcm[i] = sum * inv_ch;
+        float avg = sum * inv_ch;
+        pcm[i] = isfinite(avg) ? avg : 0.0f;
     }
     free(raw);
 
@@ -196,7 +203,7 @@ int q4_aud_wav_write_pcm16(const char *path,
     if (!pcm16) return Q4_AUD_ERR_OOM;
     for (size_t i = 0u; i < n_samples; i++) {
         float v = samples[i];
-        if (!(v == v)) v = 0.0f;
+        if (!isfinite(v)) v = 0.0f;
         if (v < -1.0f) v = -1.0f;
         if (v >  1.0f) v =  1.0f;
         long q = lrintf(v * 32767.0f);
@@ -459,11 +466,13 @@ int q4_aud_fft_c2c(float *re, float *im, uint32_t n, bool inverse) {
     }
 
     /* General N: Exact Bluestein Chirp-Z Transform via M = next_pow2(2*N - 1) */
+    if (n == 0u || n > (1u << 27)) return Q4_AUD_ERR_ARG;
     uint32_t m = 1u;
     while (m < 2u * n - 1u) {
         if (m > (1u << 28)) return Q4_AUD_ERR_ARG;
         m <<= 1;
     }
+    if (m < n || m < 2u * n - 1u) return Q4_AUD_ERR_ARG;
     double *cr = (double *)malloc((size_t)n * sizeof(double));
     double *ci = (double *)malloc((size_t)n * sizeof(double));
     double *ar = (double *)calloc((size_t)m, sizeof(double));
@@ -752,7 +761,7 @@ int q4_aud_istft_same(const float *spec_re,
 }
 
 static inline int16_t aud_f32_to_pcm16_sample(float v) {
-    if (!(v == v)) v = 0.0f;
+    if (!isfinite(v)) v = 0.0f;
     if (v < -1.0f) v = -1.0f;
     if (v >  1.0f) v =  1.0f;
     long q = lrintf(v * 32767.0f);
@@ -786,7 +795,7 @@ static int aud_streamer_init(aud_pcm16_50hz_streamer_t *st,
                              uint32_t target_sr) {
     memset(st, 0, sizeof(*st));
     if (total_in == 0u || sr_in < 4000u) return Q4_AUD_ERR_ARG;
-    const uint32_t final_sr = (target_sr >= 8000u) ? target_sr : sr_in;
+    const uint32_t final_sr = (target_sr >= 4000u) ? target_sr : sr_in;
     size_t chunk_samples = (size_t)(final_sr / 50u);
     if (chunk_samples == 0u) chunk_samples = 1u;
 
@@ -1103,7 +1112,7 @@ q4_aud_inc_streamer_t *q4_aud_inc_streamer_create(uint32_t src_sample_rate,
     q4_aud_inc_streamer_t *st = (q4_aud_inc_streamer_t *)calloc(1u, sizeof(*st));
     if (!st) return NULL;
 
-    const uint32_t final_sr = (target_sample_rate >= 8000u) ? target_sample_rate : src_sample_rate;
+    const uint32_t final_sr = (target_sample_rate >= 4000u) ? target_sample_rate : src_sample_rate;
     size_t chunk_samples = (size_t)(final_sr / 50u);
     if (chunk_samples == 0u) chunk_samples = 1u;
 
@@ -1363,9 +1372,10 @@ static float *build_mel_filterbank(uint32_t sample_rate,
                                    double f_max,
                                    bool slaney_scale,
                                    bool slaney_norm) {
+    if (sample_rate == 0u || n_fft < 2u || n_mels == 0u || n_mels > 4096u || !(f_max > f_min)) return NULL;
     const uint32_t n_bins = n_fft / 2u + 1u;
     float *fb = (float *)calloc((size_t)n_mels * n_bins, sizeof(float));
-    double *pts = (double *)malloc((size_t)(n_mels + 2u) * sizeof(double));
+    double *pts = (double *)calloc((size_t)n_mels + 2u, sizeof(double));
     if (!fb || !pts) { free(fb); free(pts); return NULL; }
 
     const double mel_min = slaney_scale ? hz_to_mel_slaney(f_min) : hz_to_mel_htk(f_min);
@@ -1379,6 +1389,7 @@ static float *build_mel_filterbank(uint32_t sample_rate,
         const double f_left   = pts[m];
         const double f_center = pts[m + 1u];
         const double f_right  = pts[m + 2u];
+        if (!(f_right > f_left)) continue;
         const double enorm = slaney_norm ? (2.0 / (f_right - f_left)) : 1.0;
         for (uint32_t k = 0u; k < n_bins; k++) {
             const double fk = (double)k * (double)sample_rate / (double)n_fft;
@@ -1403,7 +1414,8 @@ int q4_aud_mel_whisper_128(const float *pcm_16k,
                            uint32_t n_mel_bins,
                            float **out_mel,
                            uint32_t *out_n_frames) {
-    if (!pcm_16k || n_samples == 0u || n_mel_bins == 0u || !out_mel || !out_n_frames) {
+    if (!pcm_16k || n_samples == 0u || sample_rate == 0u || n_mel_bins == 0u ||
+        !out_mel || !out_n_frames) {
         return Q4_AUD_ERR_ARG;
     }
     *out_mel = NULL;
@@ -1470,7 +1482,8 @@ int q4_aud_mel_cohere_128(const float *pcm_16k,
                           const float *window_opt,
                           float **out_mel_tm,
                           uint32_t *out_n_frames) {
-    if (!pcm_16k || n_samples == 0u || n_fft < 16u || hop_length == 0u ||
+    if (!pcm_16k || n_samples == 0u || sample_rate == 0u ||
+        n_fft < 16u || (n_fft & 1u) != 0u || hop_length == 0u ||
         n_mel_bins == 0u || !out_mel_tm || !out_n_frames) {
         return Q4_AUD_ERR_ARG;
     }
@@ -1599,7 +1612,8 @@ int q4_aud_mel_vocos_100(const float *pcm_24k,
                          uint32_t n_mel_bins,
                          float **out_mel,
                          uint32_t *out_n_frames) {
-    if (!pcm_24k || n_samples == 0u || n_mel_bins == 0u || !out_mel || !out_n_frames) {
+    if (!pcm_24k || n_samples == 0u || sample_rate == 0u || n_mel_bins == 0u ||
+        !out_mel || !out_n_frames) {
         return Q4_AUD_ERR_ARG;
     }
     *out_mel = NULL;
@@ -1641,3 +1655,7 @@ int q4_aud_mel_vocos_100(const float *pcm_24k,
     *out_n_frames = n_frames;
     return Q4_AUD_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

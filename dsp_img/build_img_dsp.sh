@@ -5,11 +5,17 @@
 #                    offline hexagon-sim Gate-2 verification for libq4_img_skel.so.
 #
 # Usage (inside ghcr.io/snapdragon-toolchain/arm64-android:v0.8):
-#   HEXAGON_ARCH=v81|v79 bash /work/dsp_img/build_img_dsp.sh [all|sim|clean]
+#   HEXAGON_ARCH=v81|v79|v85 bash /work/dsp_img/build_img_dsp.sh [all|sim|clean]
 set -euo pipefail
 
 HEXAGON_ARCH="${HEXAGON_ARCH:-v81}"
 case "${HEXAGON_ARCH}" in
+    v85)
+        ARCH_MFLAG="-mv85"
+        SIM_MFLAG="--mv85"
+        QURT_COMPUTE="computev85"
+        ELF_EFLAG="0x85"
+        ;;
     v81)
         ARCH_MFLAG="-mv81"
         SIM_MFLAG="--mv81"
@@ -23,7 +29,7 @@ case "${HEXAGON_ARCH}" in
         ELF_EFLAG="0x79"
         ;;
     *)
-        echo "ERROR: unsupported HEXAGON_ARCH=${HEXAGON_ARCH} (expected v81 or v79)" >&2
+        echo "ERROR: unsupported HEXAGON_ARCH=${HEXAGON_ARCH} (expected v85, v81, or v79)" >&2
         exit 1
         ;;
 esac
@@ -169,7 +175,7 @@ echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking $(basename "${SK
     "${HEX_LIB_PIC}/libgcc.a" \
     "${HEX_LIB_PIC}/libm.a"
 
-echo "[5/5] Auditing ELF e_flags, NEEDED=0, spills, calls, banned .sf ops & Thread-9 HMX HVX isolation..."
+echo "[5/5] Auditing ELF e_flags, NEEDED=0, UND allowlist, spills, calls, banned .sf ops & Thread-9 HMX HVX isolation..."
 python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" "${HEXAGON_ARCH}" "${ELF_EFLAG}" \
     "${OBJ_DIR}/hvx_img_ops_v81.o" "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" <<'PYEOF'
 import re, subprocess, sys
@@ -178,20 +184,127 @@ objdump, readelf, skel_so, report_path, arch_name, elf_eflag, *objs = sys.argv[1
 lines_out = []
 errors = 0
 
+ALLOWED_UND_SYMS = {
+    "HAP_mem_request",
+    "HAP_mmap_get",
+    "HAP_mmap_put",
+    "HAP_perf_get_pcycles",
+    "HAP_perf_get_time_us",
+    "HAP_power_destroy_client",
+    "HAP_power_get",
+    "HAP_power_set",
+    "HAP_power_set_sleep_latency",
+    "HAP_query_avail_VTCM",
+    "compute_resource_acquire",
+    "compute_resource_attr_get_vtcm_ptr_v2",
+    "compute_resource_attr_init",
+    "compute_resource_attr_init_v2",
+    "compute_resource_attr_set_hmx_param",
+    "compute_resource_attr_set_vtcm_param_v2",
+    "compute_resource_hmx_lock",
+    "compute_resource_hmx_unlock",
+    "compute_resource_query_VTCM",
+    "compute_resource_release",
+    "sysmon_set_dcvs_v3_protected_bus_corners",
+    "sysmon_set_ddr_perf_mode",
+    "qurt_futex_wait",
+    "qurt_futex_wake",
+    "qurt_hmx_lock",
+    "qurt_hmx_unlock",
+    "qurt_hvx_get_units",
+    "qurt_hvx_lock",
+    "qurt_hvx_unlock",
+    "qurt_mem_cache_clean",
+    "qurt_sleep",
+    "qurt_sysenv_get_max_hw_threads",
+    "qurt_thread_attr_init",
+    "qurt_thread_attr_set_name",
+    "qurt_thread_attr_set_priority",
+    "qurt_thread_attr_set_stack_addr",
+    "qurt_thread_attr_set_stack_size",
+    "qurt_thread_create",
+    "qurt_thread_join",
+    "__cxa_finalize",
+    "__deregister_frame_info_bases",
+    "__register_frame_info_bases",
+    "_Dclass",
+    "_DTest",
+    "_Exp",
+    "_FDclass",
+    "_FExp",
+    "_FSin",
+    "_FTest",
+    "_Sin",
+    "calloc",
+    "ceilf",
+    "cosf",
+    "erff",
+    "expf",
+    "fabsf",
+    "floor",
+    "floorf",
+    "fmaxf",
+    "fminf",
+    "free",
+    "ldexpf",
+    "log1pf",
+    "logf",
+    "lrintf",
+    "malloc",
+    "memalign",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "nearbyintf",
+    "pow",
+    "powf",
+    "qsort",
+    "realloc",
+    "sinf",
+    "sqrt",
+    "sqrtf",
+    "tanhf",
+}
+
 hdr = subprocess.check_output([readelf, "-h", skel_so], text=True)
 dyn = subprocess.check_output([readelf, "-d", skel_so], text=True)
 needed = [l.strip() for l in dyn.splitlines() if "(NEEDED)" in l]
-has_arch = elf_eflag in hdr
-lines_out.append(f"[ELF] {arch_name}_flag={has_arch}, needed_libs={len(needed)}")
+
+flags_line = next((l for l in hdr.splitlines() if l.strip().startswith("Flags:")), "")
+m_fl = re.search(r"Flags:\s*0x([0-9a-fA-F]+)", flags_line)
+elf_flags_val = int(m_fl.group(1), 16) if m_fl else -1
+want_eflag_val = int(elf_eflag, 16)
+has_arch = (elf_flags_val >= 0 and (elf_flags_val & 0xFF) == want_eflag_val)
+
+dynsyms = subprocess.check_output([readelf, "-W", "--dyn-syms", skel_so], text=True)
+und_syms = []
+bad_und_syms = []
+for line in dynsyms.splitlines():
+    parts = line.split()
+    if len(parts) >= 8 and parts[0].endswith(":") and parts[6] == "UND":
+        sym = parts[7].split("@", 1)[0]
+        if sym:
+            und_syms.append(sym)
+            if sym not in ALLOWED_UND_SYMS:
+                bad_und_syms.append(sym)
+
+lines_out.append(
+    f"[ELF] {arch_name}_flag={has_arch} (Flags=0x{elf_flags_val:x}), "
+    f"needed_libs={len(needed)}, und_syms={len(und_syms)}, disallowed_und={len(bad_und_syms)}"
+)
 if not has_arch:
-    lines_out.append(f"ERROR: missing Hexagon {arch_name} ELF e_flag {elf_eflag}")
+    lines_out.append(f"ERROR: missing Hexagon {arch_name} ELF e_flag {elf_eflag} (line={flags_line.strip()!r})")
     errors += 1
 if needed:
     lines_out.append(f"ERROR: non-empty NEEDED breaks Android 16 Unsigned PD: {needed}")
     errors += 1
+if bad_und_syms:
+    lines_out.append(f"ERROR: disallowed unresolved symbol(s) in {skel_so}: {sorted(set(bad_und_syms))}")
+    errors += 1
 
 for obj in objs:
-    dis = subprocess.check_output([objdump, "-d", obj], text=True)
+    dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", obj], text=True)
     fn = "<unknown>"
     in_loop = False
     loop_count = 0
@@ -226,7 +339,7 @@ for obj in objs:
     ok = (fn_spills == 0 and fn_calls == 0 and fn_ieee == 0)
     lines_out.append(f"[OK={ok}] {obj}: hw_loops={loop_count}, spills={fn_spills}, calls={fn_calls}, banned_ieee={fn_ieee}")
 
-skel_dis = subprocess.check_output([objdump, "-d", skel_so], text=True)
+skel_dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", skel_so], text=True)
 skel_fn = "<unknown>"
 skel_ieee = 0
 hmx_cb_hvx = 0
@@ -259,6 +372,21 @@ if errors > 0:
 PYEOF
 
 ls -lh "${SKEL_SO}" "${BUILD_DIR}/q4_img_dsp_stub.c" "${BUILD_DIR}/q4_img_dsp.h" "${REPORT}"
+
+if [[ -f "${ROOT_DIR}/tests/check_asm.py" ]] && command -v python3 >/dev/null 2>&1; then
+    echo "[5b/5] Running permanent post-link 4-hazard ELF audit (tests/check_asm.py --arch ${HEXAGON_ARCH})..."
+    PATH="${PATH}:${TOOLS_BIN}" python3 "${ROOT_DIR}/tests/check_asm.py" \
+        "${SKEL_SO}" \
+        --arch "${HEXAGON_ARCH}" \
+        --no-docker \
+        --asm-dir "${SCRIPT_DIR}/asm" \
+        --src-dir "${SCRIPT_DIR}" \
+        --strict-needed \
+        --strict-qf32-phi \
+        --json "${BUILD_DIR}/check_asm_${HEXAGON_ARCH}.json" \
+        --markdown "${BUILD_DIR}/check_asm_${HEXAGON_ARCH}.md" >/dev/null
+    echo "[5b/5] PASS: ${SKEL_SO} passed 4-hazard static ELF audit (${HEXAGON_ARCH})."
+fi
 
 if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_img_kernels.c" ]]; then
     echo "[sim] Building & running offline hexagon-sim ${SIM_MFLAG} Gate-2 image kernel suite..."

@@ -32,7 +32,15 @@
 #ifndef HWCAP2_I8MM
 #define HWCAP2_I8MM (1UL << 13)
 #endif
+#endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
+#if defined(__aarch64__)
 /* Hand-scheduled ARM64 I8MM (SMMLA) & DOTPROD (SDOT) leaf kernels (asm/audio_gemm_aarch64.S) */
 extern void  q4aud_blk32_smmla_8x8_aarch64(const int8_t *a_pack, const int8_t *b_pack, int32_t *c_i32);
 extern void  q4aud_blk32_sdot_8x8_aarch64(const int8_t *a_pack, const int8_t *b_pack, int32_t *c_i32);
@@ -55,7 +63,7 @@ static void detect_arm64_hwcaps(void) {
     unsigned long hc1 = getauxval(AT_HWCAP);
     unsigned long hc2 = getauxval(AT_HWCAP2);
     g_has_sdot = ((hc1 & HWCAP_ASIMDDP) != 0UL);
-    g_has_i8mm = ((hc2 & HWCAP2_I8MM)   != 0UL);
+    g_has_i8mm = ((hc2 & HWCAP2_I8MM)   != 0UL) && ((hc1 & HWCAP_ASIMDDP) != 0UL);
 }
 
 static inline bool aud_has_sdot(void) {
@@ -228,6 +236,9 @@ float q4_aud_bf16_to_f32(uint16_t b) {
 uint16_t q4_aud_f32_to_bf16(float f) {
     uint32_t u = 0u;
     memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (uint16_t)((u >> 16u) | 0x0040u);
+    }
     u += 0x7FFFu + ((u >> 16) & 1u);
     return (uint16_t)(u >> 16);
 }
@@ -441,13 +452,19 @@ int q4_aud_file_open(const char *path,
         return Q4_AUD_ERR_FORMAT;
     }
 
-    /* Optional FIPS 180-4 SHA-256 verification over [128 .. file_size) */
+    /* Mandatory fail-closed FIPS 180-4 SHA-256 verification over [128 .. file_size) */
     bool sha_nonzero = false;
     for (int i = 0; i < 32; i++) {
         if (hdr.sha256[i] != 0u) { sha_nonzero = true; break; }
     }
     bool sha_ok = false;
-    if (verify_sha256 && ((hdr.flags & Q4_AUD_FLAG_HAS_SHA256) != 0u || sha_nonzero)) {
+    if (verify_sha256) {
+        if ((hdr.flags & Q4_AUD_FLAG_HAS_SHA256) == 0u && !sha_nonzero) {
+            if (is_mmap) munmap(base, fsz); else free(base);
+            close(fd);
+            set_err(err_buf, err_cap, "q4_aud_file_open: missing SHA-256 digest (verify_sha256=true)");
+            return Q4_AUD_ERR_SHA256;
+        }
         uint8_t digest[32];
         q4_aud_sha256(base + Q4_AUD_HEADER_BYTES, fsz - Q4_AUD_HEADER_BYTES, digest);
         uint8_t diff = 0u;
@@ -515,7 +532,14 @@ int q4_aud_file_open(const char *path,
         f->meta_json[hdr.meta_json_len] = '\0';
     }
     if (hdr.vocab_len > 0u) {
-        f->vocab_buf = base + hdr.vocab_off;
+        f->vocab_buf = (uint8_t *)malloc((size_t)hdr.vocab_len + 1u);
+        if (!f->vocab_buf) {
+            q4_aud_file_close(f);
+            set_err(err_buf, err_cap, "q4_aud_file_open: OOM vocab_buf");
+            return Q4_AUD_ERR_OOM;
+        }
+        memcpy(f->vocab_buf, base + hdr.vocab_off, (size_t)hdr.vocab_len);
+        f->vocab_buf[hdr.vocab_len] = '\0';
         f->vocab_len = (size_t)hdr.vocab_len;
     }
 
@@ -563,6 +587,7 @@ void q4_aud_file_close(q4_audio_file_t *f) {
     if (!f) return;
     free(f->tensors);
     free(f->meta_json);
+    free(f->vocab_buf);
     if (f->map_base) {
         if (f->is_mmap) {
             q4_aud_file_advise_dontneed(f);
@@ -658,11 +683,17 @@ static void dequant_row(const uint8_t *src, uint32_t qtype, uint32_t K, float *d
     if (qtype == (uint32_t)Q4_AUD_QT_F32) {
         memcpy(dst, src, (size_t)K * sizeof(float));
     } else if (qtype == (uint32_t)Q4_AUD_QT_F16) {
-        const uint16_t *h = (const uint16_t *)src;
-        for (uint32_t k = 0u; k < K; k++) dst[k] = q4_aud_fp16_to_f32(h[k]);
+        for (uint32_t k = 0u; k < K; k++) {
+            uint16_t h = 0u;
+            memcpy(&h, src + (size_t)k * 2u, 2u);
+            dst[k] = q4_aud_fp16_to_f32(h);
+        }
     } else if (qtype == (uint32_t)Q4_AUD_QT_BF16) {
-        const uint16_t *b = (const uint16_t *)src;
-        for (uint32_t k = 0u; k < K; k++) dst[k] = q4_aud_bf16_to_f32(b[k]);
+        for (uint32_t k = 0u; k < K; k++) {
+            uint16_t b = 0u;
+            memcpy(&b, src + (size_t)k * 2u, 2u);
+            dst[k] = q4_aud_bf16_to_f32(b);
+        }
     } else if (qtype == (uint32_t)Q4_AUD_QT_Q8_0_G32) {
         q4_aud_dequantize_q8_0(src, dst, K);
     } else if (qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32) {
@@ -1070,20 +1101,35 @@ static inline float dot_q4_0_row(const uint8_t *w_row, const q8_act_vec_t *ax) {
 static float dot_generic_row(const uint8_t *w_row, uint32_t qtype, uint32_t K,
                              const float *x, const q8_act_vec_t *ax) {
     if (qtype == (uint32_t)Q4_AUD_QT_F32) {
-        return dot_f32_row((const float *)w_row, x, K);
+        if ((((uintptr_t)w_row) & (sizeof(float) - 1u)) == 0u) {
+            return dot_f32_row((const float *)w_row, x, K);
+        }
+        double sum = 0.0;
+        for (uint32_t k = 0u; k < K; k++) {
+            float wv = 0.0f;
+            memcpy(&wv, w_row + (size_t)k * sizeof(float), sizeof(float));
+            sum += (double)wv * (double)x[k];
+        }
+        return (float)sum;
     } else if (qtype == (uint32_t)Q4_AUD_QT_Q8_0_G32 && ax && ax->qs) {
         return dot_q8_0_row(w_row, ax);
     } else if (qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32 && ax && ax->qs) {
         return dot_q4_0_row(w_row, ax);
     } else if (qtype == (uint32_t)Q4_AUD_QT_F16) {
-        const uint16_t *h = (const uint16_t *)w_row;
         double sum = 0.0;
-        for (uint32_t k = 0u; k < K; k++) sum += (double)q4_aud_fp16_to_f32(h[k]) * (double)x[k];
+        for (uint32_t k = 0u; k < K; k++) {
+            uint16_t h = 0u;
+            memcpy(&h, w_row + (size_t)k * 2u, 2u);
+            sum += (double)q4_aud_fp16_to_f32(h) * (double)x[k];
+        }
         return (float)sum;
     } else if (qtype == (uint32_t)Q4_AUD_QT_BF16) {
-        const uint16_t *b = (const uint16_t *)w_row;
         double sum = 0.0;
-        for (uint32_t k = 0u; k < K; k++) sum += (double)q4_aud_bf16_to_f32(b[k]) * (double)x[k];
+        for (uint32_t k = 0u; k < K; k++) {
+            uint16_t b = 0u;
+            memcpy(&b, w_row + (size_t)k * 2u, 2u);
+            sum += (double)q4_aud_bf16_to_f32(b) * (double)x[k];
+        }
         return (float)sum;
     }
     return 0.0f;
@@ -1107,6 +1153,25 @@ static inline void dot_q8_0_4row(const uint8_t *w0, const uint8_t *w1,
         const uint8_t *ws[4] = { w0 + off, w1 + off, w2 + off, w3 + off };
         float dws[4];
         int32_t idots[4] = { 0, 0, 0, 0 };
+#if defined(__aarch64__)
+        const int8x8_t x0 = vld1_s8(xq +  0);
+        const int8x8_t x1 = vld1_s8(xq +  8);
+        const int8x8_t x2 = vld1_s8(xq + 16);
+        const int8x8_t x3 = vld1_s8(xq + 24);
+        for (int r = 0; r < 4; r++) {
+            uint16_t dh = 0u;
+            memcpy(&dh, ws[r], 2u);
+            dws[r] = aud_fp16_fast(dh);
+            const int8_t *wq = (const int8_t *)(ws[r] + 2u);
+            int16x8_t p0 = vmull_s8(vld1_s8(wq +  0), x0);
+            int16x8_t p1 = vmull_s8(vld1_s8(wq +  8), x1);
+            int16x8_t p2 = vmull_s8(vld1_s8(wq + 16), x2);
+            int16x8_t p3 = vmull_s8(vld1_s8(wq + 24), x3);
+            int32x4_t s0 = vpadalq_s16(vpaddlq_s16(p0), p1);
+            int32x4_t s1 = vpadalq_s16(vpaddlq_s16(p2), p3);
+            idots[r] = vaddvq_s32(vaddq_s32(s0, s1));
+        }
+#else
         for (int r = 0; r < 4; r++) {
             uint16_t dh = 0u;
             memcpy(&dh, ws[r], 2u);
@@ -1116,6 +1181,7 @@ static inline void dot_q8_0_4row(const uint8_t *w0, const uint8_t *w1,
             for (int i = 0; i < 32; i++) s += (int32_t)wq[i] * (int32_t)xq[i];
             idots[r] = s;
         }
+#endif
         acc0 += (dws[0] * dx) * (float)idots[0];
         acc1 += (dws[1] * dx) * (float)idots[1];
         acc2 += (dws[2] * dx) * (float)idots[2];
@@ -1133,6 +1199,8 @@ static inline void dot_q4_0_4row(const uint8_t *w0, const uint8_t *w1,
         q4aud_gemv_q4_0_4row_sdot_aarch64(w0, w1, w2, w3, ax->qs, ax->scales, (uint32_t)nb, out);
         return;
     }
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  sub8    = vdupq_n_s8(8);
 #endif
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     for (size_t b = 0u; b < nb; b++) {
@@ -1142,6 +1210,27 @@ static inline void dot_q4_0_4row(const uint8_t *w0, const uint8_t *w1,
         const uint8_t *ws[4] = { w0 + off, w1 + off, w2 + off, w3 + off };
         float dws[4];
         int32_t idots[4] = { 0, 0, 0, 0 };
+#if defined(__aarch64__)
+        const int8x8_t x0 = vld1_s8(xq +  0);
+        const int8x8_t x1 = vld1_s8(xq +  8);
+        const int8x8_t x2 = vld1_s8(xq + 16);
+        const int8x8_t x3 = vld1_s8(xq + 24);
+        for (int r = 0; r < 4; r++) {
+            uint16_t dh = 0u;
+            memcpy(&dh, ws[r], 2u);
+            dws[r] = aud_fp16_fast(dh);
+            uint8x16_t raw = vld1q_u8(ws[r] + 2u);
+            int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_lo)), sub8);
+            int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)),     sub8);
+            int16x8_t p0 = vmull_s8(vget_low_s8(lo),  x0);
+            int16x8_t p1 = vmull_s8(vget_high_s8(lo), x1);
+            int16x8_t p2 = vmull_s8(vget_low_s8(hi),  x2);
+            int16x8_t p3 = vmull_s8(vget_high_s8(hi), x3);
+            int32x4_t s0 = vpadalq_s16(vpaddlq_s16(p0), p1);
+            int32x4_t s1 = vpadalq_s16(vpaddlq_s16(p2), p3);
+            idots[r] = vaddvq_s32(vaddq_s32(s0, s1));
+        }
+#else
         for (int r = 0; r < 4; r++) {
             uint16_t dh = 0u;
             memcpy(&dh, ws[r], 2u);
@@ -1155,6 +1244,7 @@ static inline void dot_q4_0_4row(const uint8_t *w0, const uint8_t *w1,
             }
             idots[r] = s;
         }
+#endif
         acc0 += (dws[0] * dx) * (float)idots[0];
         acc1 += (dws[1] * dx) * (float)idots[1];
         acc2 += (dws[2] * dx) * (float)idots[2];
@@ -1366,6 +1456,25 @@ static inline void blk32_packed_8x8_dispatch(const int8_t *a_pk,
         q4aud_blk32_sdot_8x8_aarch64(a_pk, b_pk, &c_i32[0][0]);
         return;
     }
+    /* Fast baseline ARMv8.0-A NEON (vmull_s8 + vpadalq_s16) fallback when !aud_has_sdot() */
+    for (int r = 0; r < 8; r++) {
+        const int8_t *ar = a_pk + r * 32;
+        const int8x8_t a0 = vld1_s8(ar +  0);
+        const int8x8_t a1 = vld1_s8(ar +  8);
+        const int8x8_t a2 = vld1_s8(ar + 16);
+        const int8x8_t a3 = vld1_s8(ar + 24);
+        for (int c = 0; c < 8; c++) {
+            const int8_t *bc = b_pk + c * 32;
+            int16x8_t p0 = vmull_s8(a0, vld1_s8(bc +  0));
+            int16x8_t p1 = vmull_s8(a1, vld1_s8(bc +  8));
+            int16x8_t p2 = vmull_s8(a2, vld1_s8(bc + 16));
+            int16x8_t p3 = vmull_s8(a3, vld1_s8(bc + 24));
+            int32x4_t s0 = vpadalq_s16(vpaddlq_s16(p0), p1);
+            int32x4_t s1 = vpadalq_s16(vpaddlq_s16(p2), p3);
+            c_i32[r][c] = vaddvq_s32(vaddq_s32(s0, s1));
+        }
+    }
+    return;
 #endif
     for (int r = 0; r < 8; r++) {
         const int8_t *ar = a_pk + r * 32;
@@ -1691,8 +1800,10 @@ int q4_aud_linear_tensor(const q4_audio_file_t *f,
     float *bias_tmp = NULL;
     const float *bias_ptr = NULL;
     if (b_te_opt) {
-        if (b_te_opt->qtype == (uint32_t)Q4_AUD_QT_F32 && b_te_opt->dims[0] >= N) {
-            bias_ptr = (const float *)q4_aud_tensor_data(f, b_te_opt);
+        const uint8_t *braw = q4_aud_tensor_data(f, b_te_opt);
+        if (b_te_opt->qtype == (uint32_t)Q4_AUD_QT_F32 && b_te_opt->dims[0] >= N &&
+            braw && (((uintptr_t)braw) & (sizeof(float) - 1u)) == 0u) {
+            bias_ptr = (const float *)braw;
         } else {
             bias_tmp = (float *)malloc((size_t)N * sizeof(float));
             if (!bias_tmp) return Q4_AUD_ERR_OOM;
@@ -1875,3 +1986,7 @@ void q4_aud_apply_rope_interleaved(float *x, uint32_t n_tok, uint32_t pos_offset
         }
     }
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

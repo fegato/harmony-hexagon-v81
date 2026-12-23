@@ -17,6 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 typedef enum bidi_type {
     BT_L = 0,
     BT_R,
@@ -34,7 +40,7 @@ typedef enum bidi_type {
     BT_ON
 } bidi_type_t;
 
-/* Exact UTF-8 decode / encode helpers */
+/* Exact RFC 3629 UTF-8 decode / encode helpers */
 static uint32_t *utf8_to_cps(const char *s, size_t *out_n) {
     *out_n = 0u;
     if (!s) return NULL;
@@ -44,22 +50,28 @@ static uint32_t *utf8_to_cps(const char *s, size_t *out_n) {
     const uint8_t *p = (const uint8_t *)s;
     size_t i = 0u, n = 0u;
     while (i < slen) {
-        uint8_t c = p[i];
+        const uint8_t c = p[i];
         uint32_t cp = 0xFFFDu;
         if (c < 0x80u) {
             cp = c;
             i += 1u;
-        } else if ((c & 0xE0u) == 0xC0u && i + 1u < slen) {
-            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(p[i + 1u] & 0x3Fu);
-            i += 2u;
-        } else if ((c & 0xF0u) == 0xE0u && i + 2u < slen) {
-            cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(p[i + 1u] & 0x3Fu) << 6) |
-                 (uint32_t)(p[i + 2u] & 0x3Fu);
-            i += 3u;
-        } else if ((c & 0xF8u) == 0xF0u && i + 3u < slen) {
-            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(p[i + 1u] & 0x3Fu) << 12) |
-                 ((uint32_t)(p[i + 2u] & 0x3Fu) << 6) | (uint32_t)(p[i + 3u] & 0x3Fu);
-            i += 4u;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1u < slen && (p[i + 1u] & 0xC0u) == 0x80u) {
+            const uint32_t v = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(p[i + 1u] & 0x3Fu);
+            if (v >= 0x80u) { cp = v; i += 2u; } else { i += 1u; }
+        } else if ((c & 0xF0u) == 0xE0u && i + 2u < slen &&
+                   (p[i + 1u] & 0xC0u) == 0x80u && (p[i + 2u] & 0xC0u) == 0x80u) {
+            const uint32_t v = ((uint32_t)(c & 0x0Fu) << 12) |
+                               ((uint32_t)(p[i + 1u] & 0x3Fu) << 6) |
+                               (uint32_t)(p[i + 2u] & 0x3Fu);
+            if (v >= 0x800u && (v < 0xD800u || v > 0xDFFFu)) { cp = v; i += 3u; } else { i += 1u; }
+        } else if ((c & 0xF8u) == 0xF0u && i + 3u < slen &&
+                   (p[i + 1u] & 0xC0u) == 0x80u && (p[i + 2u] & 0xC0u) == 0x80u &&
+                   (p[i + 3u] & 0xC0u) == 0x80u) {
+            const uint32_t v = ((uint32_t)(c & 0x07u) << 18) |
+                               ((uint32_t)(p[i + 1u] & 0x3Fu) << 12) |
+                               ((uint32_t)(p[i + 2u] & 0x3Fu) << 6) |
+                               (uint32_t)(p[i + 3u] & 0x3Fu);
+            if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; i += 4u; } else { i += 1u; }
         } else {
             i += 1u;
         }
@@ -141,6 +153,10 @@ static bidi_type_t bidi_class_of(uint32_t cp) {
         return BT_ON;
     }
 
+    /* Explicit BiDi direction marks LRM / RLM */
+    if (cp == 0x200Eu) return BT_L;
+    if (cp == 0x200Fu) return BT_R;
+
     /* Boundary neutrals (ZWNJ, ZWJ, format chars) */
     if (cp == 0x200Cu || cp == 0x200Du || cp == 0x00ADu || cp == 0xFEFFu) return BT_BN;
     if (cp == 0x00A0u) return BT_CS; /* NBSP */
@@ -154,6 +170,7 @@ static bidi_type_t bidi_class_of(uint32_t cp) {
     }
     if (cp >= 0x0300u && cp <= 0x036Fu) return BT_NSM;
     if (cp >= 0x0370u && cp <= 0x052Fu) return BT_L; /* Greek / Cyrillic (incl. U+043E) */
+    if (cp >= 0x0531u && cp <= 0x0587u) return BT_L; /* Armenian */
     if (cp >= 0x0590u && cp <= 0x05FFu) {
         if (cp <= 0x05BDu || cp == 0x05BFu || cp == 0x05C1u || cp == 0x05C2u ||
             cp == 0x05C4u || cp == 0x05C5u || cp == 0x05C7u) return BT_NSM;
@@ -193,6 +210,18 @@ static bidi_type_t bidi_class_of(uint32_t cp) {
     if (cp >= 0x08D3u && cp <= 0x08FFu) return (cp == 0x08E2u) ? BT_AN : BT_NSM;
     if (cp == 0xFD3Eu || cp == 0xFD3Fu) return BT_ON; /* ﴾ ﴿ ornate parentheses */
     if ((cp >= 0xFB50u && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFCu)) return BT_AL;
+
+    /* Strong LTR scripts: Devanagari, Bengali, Thai, Georgian, Hangul, Latin Ext Addl, CJK */
+    if ((cp >= 0x0904u && cp <= 0x0939u) || (cp >= 0x0958u && cp <= 0x0961u)) return BT_L; /* Devanagari */
+    if (cp >= 0x0985u && cp <= 0x09B9u) return BT_L;                                       /* Bengali */
+    if ((cp >= 0x0E01u && cp <= 0x0E30u) || (cp >= 0x0E40u && cp <= 0x0E46u)) return BT_L; /* Thai */
+    if (cp >= 0x10A0u && cp <= 0x10FFu) return BT_L;                                       /* Georgian */
+    if ((cp >= 0x1100u && cp <= 0x11FFu) || (cp >= 0x3131u && cp <= 0x318Eu) ||
+        (cp >= 0xAC00u && cp <= 0xD7A3u)) return BT_L;                                     /* Hangul */
+    if (cp >= 0x1E00u && cp <= 0x1EFFu) return BT_L;                                       /* Latin Extended Additional (ḥ ḍ ṣ ṭ ẓ) */
+    if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0x3100u && cp <= 0x312Fu) ||
+        (cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+        (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0x20000u && cp <= 0x323AFu)) return BT_L; /* CJK */
 
     /* Common Unicode whitespace */
     if ((cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x205Fu || cp == 0x3000u) {
@@ -562,6 +591,108 @@ static void cand_reverse_runs(const uint32_t *vis, size_t n, uint32_t *out) {
     }
     free(rev);
     free(levels);
+}
+
+static bool is_cluster_combining_cp(uint32_t cp) {
+    if (cp >= 0x064Bu && cp <= 0x065Fu) return true;
+    if (cp == 0x0670u)                 return true;
+    if (cp >= 0x0610u && cp <= 0x061Au) return true;
+    if (cp >= 0x06D6u && cp <= 0x06DCu) return true;
+    if (cp >= 0x06DFu && cp <= 0x06E4u) return true;
+    if (cp >= 0x06E7u && cp <= 0x06E8u) return true;
+    if (cp >= 0x06EAu && cp <= 0x06EDu) return true;
+    if (cp >= 0x0300u && cp <= 0x036Fu) return true;
+    if (cp >= 0xFE00u && cp <= 0xFE0Fu) return true;
+    if (cp == 0x200Cu || cp == 0x200Du) return true;
+    return (bidi_class_of(cp) == BT_NSM);
+}
+
+/* Visual LTR ordering preserving [base, combining_marks...] glyph cluster order
+ * inside RTL runs (required for PDF Tj with zero-width combining marks, #89).
+ * Pass base_level < 0 to auto-detect paragraph direction via has_rtl_cps(). */
+char *q4_ocr_bidi_visual_clusters_from_logical(const char *logical_utf8, int base_level) {
+    if (!logical_utf8) return NULL;
+    size_t n = 0u;
+    uint32_t *cps = utf8_to_cps(logical_utf8, &n);
+    if (!cps) return NULL;
+    if (n == 0u) {
+        char *empty = cps_to_utf8(cps, 0u);
+        free(cps);
+        return empty;
+    }
+
+    const int base = (base_level < 0) ? (has_rtl_cps(cps, n) ? 1 : 0) : (base_level & 1);
+    int      *levels     = (int *)malloc(n * sizeof(int));
+    size_t   *order      = (size_t *)malloc(n * sizeof(size_t));
+    size_t   *cluster_id = (size_t *)malloc(n * sizeof(size_t));
+    uint32_t *vis        = (uint32_t *)malloc((n + 1u) * sizeof(uint32_t));
+    if (!levels || !order || !cluster_id || !vis) {
+        free(cps); free(levels); free(order); free(cluster_id); free(vis);
+        return NULL;
+    }
+
+    compute_bidi_levels(cps, n, base, levels);
+    for (size_t i = 0u; i < n; i++) {
+        order[i] = i;
+        if (i > 0u && is_cluster_combining_cp(cps[i]) && levels[i] == levels[i - 1u]) {
+            cluster_id[i] = cluster_id[i - 1u];
+        } else {
+            cluster_id[i] = i;
+        }
+    }
+
+    int max_lv = 0, min_odd = 999;
+    bool any_odd = false;
+    for (size_t i = 0u; i < n; i++) {
+        if (levels[i] > max_lv) max_lv = levels[i];
+        if ((levels[i] & 1) && levels[i] < min_odd) {
+            min_odd = levels[i];
+            any_odd = true;
+        }
+    }
+    if (any_odd) {
+        for (int lv = max_lv; lv >= min_odd; lv--) {
+            for (size_t k = 0u; k < n; ) {
+                if (levels[order[k]] < lv) { k++; continue; }
+                size_t e = k;
+                while (e < n && levels[order[e]] >= lv) e++;
+                for (size_t a = k, b = e - 1u; a < b; a++, b--) {
+                    size_t tmp = order[a];
+                    order[a] = order[b];
+                    order[b] = tmp;
+                }
+                k = e;
+            }
+        }
+        /* Restore [base, mark1, mark2...] order within every odd-level grapheme cluster */
+        for (size_t p = 0u; p < n; ) {
+            if ((levels[order[p]] & 1) == 0) { p++; continue; }
+            const size_t cid = cluster_id[order[p]];
+            size_t q = p + 1u;
+            while (q < n && cluster_id[order[q]] == cid) q++;
+            if (q - p > 1u) {
+                for (size_t a = p, b = q - 1u; a < b; a++, b--) {
+                    size_t tmp = order[a];
+                    order[a] = order[b];
+                    order[b] = tmp;
+                }
+            }
+            p = q;
+        }
+    }
+
+    for (size_t i = 0u; i < n; i++) {
+        const size_t idx = order[i];
+        vis[i] = (levels[idx] & 1) ? mirror_cp(cps[idx]) : cps[idx];
+    }
+
+    char *res = cps_to_utf8(vis, n);
+    free(cps);
+    free(levels);
+    free(order);
+    free(cluster_id);
+    free(vis);
+    return res;
 }
 
 char *q4_ocr_bidi_visual_from_logical(const char *logical_utf8, int base_level) {
@@ -949,38 +1080,45 @@ bool q4_ocr_text_needs_margin_reread(const char *utf8, float conf) {
 }
 
 static bool has_arabic_decimal_cp(const char *utf8) {
-    if (!utf8) return false;
-    const uint8_t *p = (const uint8_t *)utf8;
-    for (; *p; p++) {
-        if (p[0] == 0xD9u && p[1] == 0xABu) return true; /* U+066B */
+    if (!utf8 || utf8[0] == '\0') return false;
+    const size_t len = strlen(utf8);
+    for (size_t i = 0u; i + 1u < len; i++) {
+        if ((uint8_t)utf8[i] == 0xD9u && (uint8_t)utf8[i + 1u] == 0xABu) return true; /* U+066B */
     }
     return false;
 }
 
 static bool has_any_decimal_sep(const char *utf8) {
-    if (!utf8) return false;
-    const uint8_t *p = (const uint8_t *)utf8;
-    for (; *p; p++) {
-        if (p[0] == 0xD9u && p[1] == 0xABu) return true; /* U+066B */
-        if (p[0] == 0xD8u && p[1] == 0x8Cu) return true; /* U+060C */
-        if (p[0] == '.' || p[0] == ',') return true;
+    if (!utf8 || utf8[0] == '\0') return false;
+    const size_t len = strlen(utf8);
+    for (size_t i = 0u; i < len; i++) {
+        const uint8_t b0 = (uint8_t)utf8[i];
+        if (b0 == '.' || b0 == ',') return true;
+        if (i + 1u < len) {
+            const uint8_t b1 = (uint8_t)utf8[i + 1u];
+            if (b0 == 0xD9u && b1 == 0xABu) return true; /* U+066B */
+            if (b0 == 0xD8u && b1 == 0x8Cu) return true; /* U+060C */
+        }
     }
     return false;
 }
 
 static void extract_digits_only(const char *utf8, char *out, size_t cap) {
     size_t pos = 0u;
-    if (!utf8 || cap == 0u) { if (cap > 0u) out[0] = '\0'; return; }
-    const uint8_t *p = (const uint8_t *)utf8;
-    while (*p && pos + 1u < cap) {
-        if (*p >= '0' && *p <= '9') {
-            out[pos++] = (char)*p;
-            p++;
-        } else if (p[0] == 0xD9u && p[1] >= 0xA0u && p[1] <= 0xA9u) {
-            out[pos++] = (char)('0' + (p[1] - 0xA0u));
-            p += 2u;
+    if (cap == 0u) return;
+    if (!utf8 || utf8[0] == '\0') { out[0] = '\0'; return; }
+    const size_t len = strlen(utf8);
+    for (size_t i = 0u; i < len && pos + 1u < cap; ) {
+        const uint8_t b0 = (uint8_t)utf8[i];
+        if (b0 >= '0' && b0 <= '9') {
+            out[pos++] = (char)b0;
+            i++;
+        } else if (b0 == 0xD9u && i + 1u < len &&
+                   (uint8_t)utf8[i + 1u] >= 0xA0u && (uint8_t)utf8[i + 1u] <= 0xA9u) {
+            out[pos++] = (char)('0' + ((uint8_t)utf8[i + 1u] - 0xA0u));
+            i += 2u;
         } else {
-            p++;
+            i++;
         }
     }
     out[pos] = '\0';
@@ -1084,3 +1222,7 @@ int q4_ocr_select_3margin_consensus(const char *texts[3],
     *out_best_idx = best_idx;
     return Q4_OCR_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

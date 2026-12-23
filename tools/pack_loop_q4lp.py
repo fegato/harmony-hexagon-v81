@@ -657,7 +657,7 @@ def pack_loop_q4lp(
     return report
 
 
-def validate_q4lp(path: Path) -> Dict[str, Any]:
+def validate_q4lp(path: Path, *, require_crc32: bool = True) -> Dict[str, Any]:
     """Fail-closed binary validator for .q4lp containers."""
     raw = path.read_bytes()
     if len(raw) < Q4_LOOP_HDR_BYTES + Q4_ALIGN_HVX:
@@ -692,6 +692,8 @@ def validate_q4lp(path: Path) -> Dict[str, Any]:
     if any(x != 0 for x in reserved):
         raise ValueError("Non-zero reserved words in Q4LP header")
 
+    if require_crc32 and not (flags & Q4_LPFLAG_HAS_CRC32):
+        raise ValueError("Q4LP missing mandatory Q4_LPFLAG_HAS_CRC32 flag")
     if flags & Q4_LPFLAG_HAS_CRC32:
         hdr_chk = bytearray(raw[:Q4_LOOP_HDR_BYTES])
         struct.pack_into("<I", hdr_chk, _HDR_OFF_HEADER_CRC32, 0)

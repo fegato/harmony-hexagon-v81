@@ -1766,13 +1766,13 @@ static void test_stage3b_hyperflare(void) {
         CHECK(srv != NULL, "s3b HTTP Tandem server start");
         pthread_t th; pthread_create(&th, NULL, srv_thread_fn, srv);
         usleep(320000); /* allow >60ms idle + 200ms select tick */
-        char *st_idle = http_roundtrip(q4_http_port(srv), "GET /api/stats HTTP/1.1\r\nHost: x\r\n\r\n");
+        char *st_idle = http_roundtrip(q4_http_port(srv), "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(st_idle && strstr(st_idle, "\"power_mode\":\"idle\"") != NULL,
               "s3b HTTP /api/stats reflects Tandem idle power_mode after timeout");
         free(st_idle);
         const char *cb = "{\"model\":\"q4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":2,\"stream\":false}";
         char creq[512];
-        snprintf(creq, sizeof(creq), "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n%s",
+        snprintf(creq, sizeof(creq), "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
                  strlen(cb), cb);
         char *cresp = http_roundtrip(q4_http_port(srv), creq);
         CHECK(cresp && strstr(cresp, "\"power_mode\":\"turbo\"") != NULL,

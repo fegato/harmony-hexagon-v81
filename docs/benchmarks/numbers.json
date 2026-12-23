@@ -142,7 +142,7 @@
       "condition": "Coalesced preload DMA_BUF_IOCTL_SYNC in q4-npu 8f9e3b92 (100x reduction vs 8,135; warm 9,143-expert 10.45 GiB startup + 128t in 21 s wall)",
       "verified_date": "2026-12-21",
       "source_doc": "docs/SCORECARD.md",
-      "verbatim_token": "82"
+      "verbatim_token": "`82` ioctls"
     },
     {
       "id": "sm8850_v30_voice_asr_cohere_en_ms",
@@ -723,7 +723,7 @@
       "category": "voice_tts",
       "status": "verified_ci_gate",
       "model_pack": "Harmony Audio Engine v3.1 (libharmony_audio_engine.so sha256:7c190a9a)",
-      "hw_target": "ARM64 JNI Streaming PCM16 Callback (10 JNI exports)",
+      "hw_target": "ARM64 JNI Streaming PCM16 Callback (11 JNI exports)",
       "metric": "aud02_streaming_pcm16_callback_rate",
       "value": 50,
       "unit": "Hz",

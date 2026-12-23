@@ -17,6 +17,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 typedef enum stream_slot_state_e {
     SLOT_IDLE  = 0,
     SLOT_BUSY  = 1,
@@ -450,3 +456,7 @@ void q4_img_stream_get_stats(const q4_img_stream_t *st, q4_img_stream_stats_t *o
     out->dma40_active         = mst->dma40_active;
     pthread_mutex_unlock(&mst->mu);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

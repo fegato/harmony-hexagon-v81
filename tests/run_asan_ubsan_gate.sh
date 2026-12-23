@@ -182,7 +182,7 @@ if [[ -f "${ROOT_DIR}/dsp/q4_dequant_ref.c" && -f "${ROOT_DIR}/dsp/q4_iq_tables.
     DEQ_SRCS=("${ROOT_DIR}/dsp/q4_dequant_ref.c" "${ROOT_DIR}/dsp/q4_iq_tables.c")
     DEQ_FLAGS="-DQ4_HAVE_DEQUANT_REF -I${ROOT_DIR}/dsp"
 fi
-HOST_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Wno-unused-function -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM"
+HOST_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -Wno-unused-function -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM"
 
 mapfile -t IMG_CORE_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_img/build_img_host.sh" "${ROOT_DIR}/src_img")
 IMG_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_img -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
@@ -199,6 +199,7 @@ AUDIO_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -I${ROOT_DIR}/src_audio"
 BUILT_HOST=0
 BUILT_IMG=0
 BUILT_OCR=0
+BUILT_REFLEX=0
 BUILT_AUDIO=0
 
 build_host_objs() {
@@ -220,6 +221,13 @@ build_ocr_objs() {
     echo "[asan-gate] Compiling src_ocr/ core objects (${#OCR_CORE_SRCS[@]} TUs)..."
     compile_parallel "${OCR_OBJ_DIR}" "${OCR_CFLAGS}" "${OCR_CORE_SRCS[@]}" || return 1
     BUILT_OCR=1
+}
+
+build_reflex_objs() {
+    if [[ "${BUILT_REFLEX}" == "1" ]]; then return 0; fi
+    echo "[asan-gate] Compiling src_reflex/ core objects (${#REFLEX_CORE_SRCS[@]} TUs)..."
+    compile_parallel "${REFLEX_OBJ_DIR}" "${REFLEX_CFLAGS}" "${REFLEX_CORE_SRCS[@]}" || return 1
+    BUILT_REFLEX=1
 }
 
 build_audio_objs() {
@@ -335,7 +343,7 @@ fi
 if suite_enabled "reflex"; then
     echo "--- [4/6] ASan+UBSan: src_reflex/test_reflex_unit ---"
     set +e
-    compile_parallel "${REFLEX_OBJ_DIR}" "${REFLEX_CFLAGS}" "${REFLEX_CORE_SRCS[@]}"
+    build_reflex_objs
     # shellcheck disable=SC2086
     "${CC}" ${REFLEX_CFLAGS} -c "${ROOT_DIR}/src_reflex/test_reflex_unit.c" -o "${REFLEX_OBJ_DIR}/test_reflex_unit.c.o"
     BUILD_RC=$?
@@ -406,7 +414,16 @@ if suite_enabled "fuzz"; then
     build_host_objs
     build_img_objs
     build_ocr_objs
+    build_reflex_objs
     build_audio_objs
+
+    # Compile bounded FITQ32 dequant bridge for Target 0 fuzzing
+    # shellcheck disable=SC2086
+    "${CC}" ${SAN_FLAGS} -Wall -Wextra -Werror -Wno-unknown-pragmas -DQ4_HOST_REF \
+        -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" \
+        -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+        -c "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c" \
+        -o "${BUILD_DIR}/q4_dequant_bridge.c.o"
 
     # Link all core objects EXCEPT http_server.c.o (which is #included directly
     # inside fuzz_containers_and_http.c to fuzz static HTTP/JSON parsers).
@@ -415,15 +432,19 @@ if suite_enabled "fuzz"; then
         if [[ "$(basename "${s}")" == "http_server.c" ]]; then continue; fi
         FUZZ_LINK_OBJS+=("${HOST_OBJ_DIR}/$(basename "${s}").o")
     done
-    FUZZ_LINK_OBJS+=("${IMG_OBJ_DIR}/q4_img_loader.c.o")
+    FUZZ_LINK_OBJS+=("${BUILD_DIR}/q4_dequant_bridge.c.o")
+    FUZZ_LINK_OBJS+=("${IMG_OBJ_DIR}/q4_img_loader.c.o" "${IMG_OBJ_DIR}/q4_img_math.c.o" "${IMG_OBJ_DIR}/q4_img_fastrpc.c.o")
     for s in "${OCR_CORE_SRCS[@]}"; do
         FUZZ_LINK_OBJS+=("${OCR_OBJ_DIR}/$(basename "${s}").o")
     done
-    FUZZ_LINK_OBJS+=("${AUDIO_OBJ_DIR}/q4_audio_loader.c.o")
+    for s in "${REFLEX_CORE_SRCS[@]}"; do
+        FUZZ_LINK_OBJS+=("${REFLEX_OBJ_DIR}/$(basename "${s}").o")
+    done
+    FUZZ_LINK_OBJS+=("${AUDIO_OBJ_DIR}/q4_audio_loader.c.o" "${AUDIO_OBJ_DIR}/q4_audio_vad.c.o")
 
     FUZZ_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Wno-unused-function -DHARMONY_FUZZ_STANDALONE \
         -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img \
-        -I${ROOT_DIR}/src_audio -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/src_img \
+        -I${ROOT_DIR}/src_audio -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/src_img -I${ROOT_DIR}/src_reflex \
         ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM"
 
     # shellcheck disable=SC2086
@@ -439,9 +460,9 @@ if suite_enabled "fuzz"; then
 
     if [[ ${BUILD_RC} -eq 0 ]]; then
         if [[ "${CONTINUE_ON_ERROR}" == "1" && "${FUZZ_TARGET}" == "all" ]]; then
-            # Run each of the 6 targets separately so a crash in one target does
-            # not mask findings in the remaining 5 targets during triage!
-            for tid in 0 1 2 3 4 5; do
+            # Run each of the 7 targets separately so a crash in one target does
+            # not mask findings in the remaining 6 targets during triage!
+            for tid in 0 1 2 3 4 5 6; do
                 "${BUILD_DIR}/fuzz_containers_and_http_asan" --target "${tid}" --iters "${FUZZ_ITERS}" \
                     > "${BUILD_DIR}/fuzz_t${tid}.log" 2>&1
                 TRC=$?
@@ -485,9 +506,21 @@ if suite_enabled "fuzz"; then
                 LF_OBJS+=("${obj}")
             done
             # shellcheck disable=SC2086
+            clang ${LF_SAN} -Wall -Wextra -Wno-unknown-pragmas -DQ4_HOST_REF \
+                -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" \
+                -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+                -c "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c" -o "${LF_DIR}/q4_dequant_bridge.c.o"
+            LF_OBJS+=("${LF_DIR}/q4_dequant_bridge.c.o")
+            # shellcheck disable=SC2086
             clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
                 -c "${ROOT_DIR}/src_img/q4_img_loader.c" -o "${LF_DIR}/q4_img_loader.c.o"
-            LF_OBJS+=("${LF_DIR}/q4_img_loader.c.o")
+            # shellcheck disable=SC2086
+            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
+                -c "${ROOT_DIR}/src_img/q4_img_math.c" -o "${LF_DIR}/q4_img_math.c.o"
+            # shellcheck disable=SC2086
+            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
+                -c "${ROOT_DIR}/src_img/q4_img_fastrpc.c" -o "${LF_DIR}/q4_img_fastrpc.c.o"
+            LF_OBJS+=("${LF_DIR}/q4_img_loader.c.o" "${LF_DIR}/q4_img_math.c.o" "${LF_DIR}/q4_img_fastrpc.c.o")
             for s in "${OCR_CORE_SRCS[@]}"; do
                 obj="${LF_DIR}/ocr_$(basename "${s}").o"
                 # shellcheck disable=SC2086
@@ -495,16 +528,25 @@ if suite_enabled "fuzz"; then
                     -c "${s}" -o "${obj}"
                 LF_OBJS+=("${obj}")
             done
+            for s in "${REFLEX_CORE_SRCS[@]}"; do
+                obj="${LF_DIR}/reflex_$(basename "${s}").o"
+                # shellcheck disable=SC2086
+                clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_reflex" -c "${s}" -o "${obj}"
+                LF_OBJS+=("${obj}")
+            done
             # shellcheck disable=SC2086
             clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_audio" \
                 -c "${ROOT_DIR}/src_audio/q4_audio_loader.c" -o "${LF_DIR}/q4_audio_loader.c.o"
-            LF_OBJS+=("${LF_DIR}/q4_audio_loader.c.o")
+            # shellcheck disable=SC2086
+            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_audio" \
+                -c "${ROOT_DIR}/src_audio/q4_audio_vad.c" -o "${LF_DIR}/q4_audio_vad.c.o"
+            LF_OBJS+=("${LF_DIR}/q4_audio_loader.c.o" "${LF_DIR}/q4_audio_vad.c.o")
 
             # shellcheck disable=SC2086
             clang -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined \
                 -Wall -Wextra -Wno-unused-function \
                 -I"${ROOT_DIR}/src" -I"${GEN_INC}" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
-                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_ocr" -I"${ROOT_DIR}/src_img" \
+                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_ocr" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_reflex" \
                 ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM \
                 "${ROOT_DIR}/tests/fuzz/fuzz_containers_and_http.c" "${LF_OBJS[@]}" \
                 -o "${LF_DIR}/fuzz_libfuzzer" -pthread -lm -ldl

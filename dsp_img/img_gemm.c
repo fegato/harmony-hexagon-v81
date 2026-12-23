@@ -31,8 +31,10 @@ extern void *memalign(size_t alignment, size_t size);
 #endif
 
 static void *img_alloc_aligned(size_t align, size_t bytes) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return NULL;
     if (bytes == 0u) bytes = align;
-    size_t sz = (bytes + align - 1u) & ~(align - 1u);
+    size_t sz = 0u;
+    if (!q4_img_align_size(bytes, align, &sz)) return NULL;
 #ifdef __hexagon__
     void *p = memalign(align, sz);
     if (p) memset(p, 0, sz);
@@ -4445,26 +4447,37 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
 
     const int need_ddr_prescale = (prescale16 && !l1_prescale16) ? 1 : 0;
     const int need_ddr_fwht     = (use_fwht && !l1_fwht64) ? 1 : 0;
+    const uint64_t mk64         = (uint64_t)M * (uint64_t)K;
 
     /* Guard cDSP Unsigned PD heap only when a DDR transformed X copy is actually needed! */
-    if ((need_ddr_prescale || need_ddr_fwht) && M > 256u && (size_t)M * (size_t)K > 1048576u) {
+    if ((need_ddr_prescale || need_ddr_fwht) && M > 256u && mk64 > 1048576ULL) {
         q4_img_gemm_params_t sub = *p;
         for (uint32_t m0 = 0u; m0 < M; m0 += 256u) {
             uint32_t mc = (m0 + 256u <= M) ? 256u : (M - m0);
-            sub.x_va     = p->x_va + (uint64_t)((size_t)m0 * K * sizeof(float));
+            size_t x_off_b = 0u;
+            if (!q4_img_f32_bytes((size_t)m0, (size_t)K, &x_off_b)) return Q4_ERR_INVALID_ARG;
+            sub.x_va     = p->x_va + (uint64_t)x_off_b;
             sub.m_tokens = mc;
             if (y_split) {
+                size_t ys_el = 0u;
+                if (!q4_img_mul_size((size_t)m0, (size_t)y_split_stride, &ys_el)) {
+                    return Q4_ERR_INVALID_ARG;
+                }
                 float *sub_ys[3] = {
-                    y_split[0] + (size_t)m0 * y_split_stride,
-                    y_split[1] + (size_t)m0 * y_split_stride,
-                    y_split[2] + (size_t)m0 * y_split_stride
+                    y_split[0] + ys_el,
+                    y_split[1] + ys_el,
+                    y_split[2] + ys_el
                 };
                 int src_rc = img_gemm_run_impl(sess, &sub, sub_ys, y_split_stride,
                                                extra_epilogue_mul, swiglu_inplace,
                                                override_scales_va64);
                 if (src_rc != Q4_OK) return src_rc;
             } else {
-                sub.y_va = p->y_va + (uint64_t)((size_t)m0 * y_stride * sizeof(float));
+                size_t y_off_b = 0u;
+                if (!q4_img_f32_bytes((size_t)m0, (size_t)y_stride, &y_off_b)) {
+                    return Q4_ERR_INVALID_ARG;
+                }
+                sub.y_va = p->y_va + (uint64_t)y_off_b;
                 int src_rc = img_gemm_run_impl(sess, &sub, NULL, 0u,
                                                extra_epilogue_mul, swiglu_inplace,
                                                override_scales_va64);
@@ -4474,18 +4487,25 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
         return Q4_OK;
     }
 
+    size_t mk_bytes = 0u;
+    if ((need_ddr_prescale || need_ddr_fwht || l1_prescale16 || l1_fwht64) &&
+        (!q4_img_f32_bytes((size_t)M, (size_t)K, &mk_bytes) ||
+         mk64 > (uint64_t)(UINT32_MAX - 64u))) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
     const float *X_in = (const float *)(uintptr_t)p->x_va;
     float       *Y    = y_split ? NULL : (float *)(uintptr_t)p->y_va;
 
     float *X_scaled = NULL;
     const float *X_base = X_in;
     if (need_ddr_prescale) {
-        X_scaled = (float *)img_alloc_aligned(128u, (size_t)M * (size_t)K * sizeof(float));
+        X_scaled = (float *)img_alloc_aligned(128u, mk_bytes);
         if (!X_scaled) return Q4_ERR_INTERNAL;
         img_prescale_job_t psj;
         psj.x_in    = X_in;
         psj.x_out   = X_scaled;
-        psj.n_elems = M * K;
+        psj.n_elems = (uint32_t)mk64;
         psj.alpha   = 0.0625f;
         psj.use_ref = use_ref;
         q4_img_pool_dispatch(sess, img_prescale_worker, &psj);
@@ -4496,7 +4516,7 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
     const float *X = X_base;
     if (need_ddr_fwht) {
         if ((K & 63u) != 0u) { free(X_scaled); return Q4_ERR_INVALID_ARG; }
-        X_rot = (float *)img_alloc_aligned(128u, (size_t)M * (size_t)K * sizeof(float));
+        X_rot = (float *)img_alloc_aligned(128u, mk_bytes);
         if (!X_rot) { free(X_scaled); return Q4_ERR_INTERNAL; }
         img_fwht_job_t fj;
         fj.x_in    = X_base;
@@ -4612,15 +4632,15 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
     /* If L1-fused prescale/FWHT fell back to REF/HVX tail, materialize DDR X cleanly */
     if (rc == Q4_OK && rows_done < N) {
         if (l1_prescale16 && !X_scaled) {
-            X_scaled = (float *)img_alloc_aligned(128u, (size_t)M * (size_t)K * sizeof(float));
+            X_scaled = (float *)img_alloc_aligned(128u, mk_bytes);
             if (!X_scaled) { free(X_rot); return Q4_ERR_INTERNAL; }
-            img_prescale_job_t psj = { X_in, X_scaled, M * K, 0.0625f, use_ref };
+            img_prescale_job_t psj = { X_in, X_scaled, (uint32_t)mk64, 0.0625f, use_ref };
             q4_img_pool_dispatch(sess, img_prescale_worker, &psj);
             X_base = X_scaled;
             X      = X_base;
         }
         if (l1_fwht64 && !X_rot) {
-            X_rot = (float *)img_alloc_aligned(128u, (size_t)M * (size_t)K * sizeof(float));
+            X_rot = (float *)img_alloc_aligned(128u, mk_bytes);
             if (!X_rot) { free(X_scaled); return Q4_ERR_INTERNAL; }
             img_fwht_job_t fj;
             fj.x_in    = X_base;

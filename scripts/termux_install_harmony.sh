@@ -1,4 +1,5 @@
 #!/usr/bin/env sh
+# SPDX-License-Identifier: Apache-2.0
 # termux_install_harmony.sh - One-command Android 16 Termux installer for Harmony Qwen4-35B-A3B
 #
 # Layout (Android 16 SELinux + noexec compliant):
@@ -103,13 +104,19 @@ else
     echo "  [WARN] libq4_dsp_skel.so not found; pass --skel <path> or copy it into ${HARMONY_DIR}/libq4_dsp_skel.so"
 fi
 
+sh_quote() {
+    # Emit a POSIX-shell single-quoted literal safe for any characters in $1
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 # Install $PREFIX/bin/harmony wrapper when running inside Termux
 if [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/bin" ]; then
     WRAPPER="${PREFIX}/bin/harmony"
-    cat > "${WRAPPER}" <<EOF
-#!/usr/bin/env sh
-exec "${HARMONY_DIR}/termux_launch.sh" "\$@"
-EOF
+    QUOTED_LAUNCHER="$(sh_quote "${HARMONY_DIR}/termux_launch.sh")"
+    {
+        printf '%s\n' '#!/usr/bin/env sh'
+        printf 'exec %s "$@"\n' "${QUOTED_LAUNCHER}"
+    } > "${WRAPPER}"
     chmod 755 "${WRAPPER}"
     echo "  [OK]   Installed wrapper ${WRAPPER}"
 else
@@ -128,11 +135,12 @@ if [ "${INSTALL_WIDGET}" -eq 1 ]; then
     SHORTCUT_DIR="${HOME}/.shortcuts"
     if mkdir -p "${SHORTCUT_DIR}" 2>/dev/null; then
         WIDGET_SH="${SHORTCUT_DIR}/Harmony-API.sh"
-        cat > "${WIDGET_SH}" <<EOF
-#!/usr/bin/env sh
-# 1-tap Termux:Widget launcher for Harmony OpenAI API + Web UI
-exec "${HARMONY_DIR}/termux_launch.sh" serve --port 8080
-EOF
+        QUOTED_LAUNCHER="$(sh_quote "${HARMONY_DIR}/termux_launch.sh")"
+        {
+            printf '%s\n' '#!/usr/bin/env sh'
+            printf '%s\n' '# 1-tap Termux:Widget launcher for Harmony OpenAI API + Web UI'
+            printf 'exec %s serve --port 8080\n' "${QUOTED_LAUNCHER}"
+        } > "${WIDGET_SH}"
         chmod 755 "${WIDGET_SH}"
         echo "  [OK]   Installed Termux:Widget 1-tap shortcut: ${WIDGET_SH}"
     fi

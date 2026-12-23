@@ -160,6 +160,29 @@ static inline uint64_t pc_align_up_4k(uint64_t v) {
     return (v + (uint64_t)(Q4_STATE_V2_ALIGN - 1u)) & ~((uint64_t)(Q4_STATE_V2_ALIGN - 1u));
 }
 
+/* Overflow-safe checkpoint header size validation against actual file size BEFORE malloc/mmap (#99). */
+static bool pc_hdr_sizes_fit_file(const q4_pc_hdr_t *h, uint64_t fsize,
+                                  bool exact_match, bool is_v2) {
+    if (!h || fsize < (uint64_t)sizeof(q4_pc_hdr_t)) return false;
+    if (h->n_tokens > 2097152u) return false;
+    const uint64_t tok_b = (uint64_t)h->n_tokens * sizeof(int32_t);
+    const uint64_t secs[6] = {
+        tok_b, h->kv_bytes, h->gdn_s_bytes,
+        h->gdn_conv_bytes, h->ple_conv_bytes, h->aux_bytes
+    };
+    uint64_t need = (uint64_t)sizeof(q4_pc_hdr_t);
+    for (int i = 0; i < 6; i++) {
+        if (secs[i] > fsize || need > fsize - secs[i]) return false;
+        need += secs[i];
+    }
+    if (is_v2) {
+        if (need > UINT64_MAX - (uint64_t)(Q4_STATE_V2_ALIGN - 1u)) return false;
+        const uint64_t aligned = pc_align_up_4k(need);
+        return exact_match ? (aligned == fsize) : (aligned <= fsize);
+    }
+    return exact_match ? (need == fsize) : (need <= fsize);
+}
+
 static inline bool pc_hdr_magic_ok(const q4_pc_hdr_t *h, bool *out_is_v2) {
     if (!h || h->header_bytes != sizeof(q4_pc_hdr_t)) return false;
     if (h->magic == Q4_MAGIC_PREFIX_CACHE && h->version == Q4_PREFIX_CACHE_VER) {
@@ -1148,6 +1171,9 @@ static int pc_state_clone(const q4_prefix_state_t *src, q4_prefix_state_t *dst) 
 }
 
 static void ram_free_slot_locked(q4_prefix_cache_t *pc, uint32_t idx, bool count_evict) {
+    if (pc->n_ram_entries > Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+        pc->n_ram_entries = Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
+    }
     if (idx >= pc->n_ram_entries) return;
     pc_ram_entry_t *re = &pc->ram[idx];
     free(re->tokens);
@@ -1381,6 +1407,9 @@ void q4_prefix_cache_set_ram_slots(q4_prefix_cache_t *pc, uint32_t max_ram_slots
         max_ram_slots = Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
     }
     pthread_mutex_lock(&pc->mu);
+    if (pc->n_ram_entries > Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+        pc->n_ram_entries = Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
+    }
     pc->ram_max_slots = max_ram_slots;
     while (pc->n_ram_entries > pc->ram_max_slots && pc->n_ram_entries > 0u) {
         uint32_t vic = ram_pick_victim_locked(pc, (uint8_t)Q4_PC_ANCHOR_EXACT);
@@ -1569,11 +1598,7 @@ static q4_prefix_cache_t *pc_open_common(const char *dir_path,
             close(fd);
             if (!ok) continue;
 
-            uint64_t raw_sz = (uint64_t)sizeof(q4_pc_hdr_t) + (uint64_t)h.n_tokens * sizeof(int32_t)
-                            + h.kv_bytes + h.gdn_s_bytes + h.gdn_conv_bytes
-                            + h.ple_conv_bytes + h.aux_bytes;
-            uint64_t expect_sz = hdr_v2 ? pc_align_up_4k(raw_sz) : raw_sz;
-            if ((uint64_t)st.st_size != expect_sz) continue;
+            if (!pc_hdr_sizes_fit_file(&h, (uint64_t)st.st_size, true, hdr_v2)) continue;
 
             pc_index_entry_t ie;
             memset(&ie, 0, sizeof(ie));
@@ -2235,6 +2260,8 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         } else {
             q4_prefix_state_t cloned;
             if (pc_state_clone(&re->state, &cloned) == 0) {
+                uint8_t m_sha[32];
+                memcpy(m_sha, re->prefix_sha256, 32u);
                 uint64_t now = pc_next_ts_locked(pc);
                 re->last_used_ns = now;
                 if (match_idx != UINT32_MAX && disk_match_len == ram_match_len) {
@@ -2250,11 +2277,11 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                 if (pc->df2_ring_cache && (cloned.df_ctx_len == 0u || !cloned.aux_data || cloned.aux_bytes == 0ULL)) {
                     size_t ring_sz = 0u;
                     uint32_t df_ctx = 0u, df_ep = 0u;
-                    if (q4_df2_ring_cache_get(pc->df2_ring_cache, re->prefix_sha256, m_ntok,
+                    if (q4_df2_ring_cache_get(pc->df2_ring_cache, m_sha, m_ntok,
                                               &df_ctx, &df_ep, NULL, 0u, &ring_sz) == 1 && ring_sz > 0u) {
                         uint8_t *rbuf = (uint8_t *)malloc(ring_sz);
                         if (rbuf) {
-                            if (q4_df2_ring_cache_get(pc->df2_ring_cache, re->prefix_sha256, m_ntok,
+                            if (q4_df2_ring_cache_get(pc->df2_ring_cache, m_sha, m_ntok,
                                                       &df_ctx, &df_ep, rbuf, ring_sz, &ring_sz) == 1) {
                                 free(cloned.aux_data);
                                 cloned.aux_data   = rbuf;
@@ -2315,6 +2342,12 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                 r.used_odirect = false;
                 if (r.fd < 0) break;
             }
+            struct stat vst;
+            if (fstat(r.fd, &vst) != 0 || !S_ISREG(vst.st_mode) ||
+                vst.st_size < (off_t)sizeof(q4_pc_hdr_t)) {
+                close(r.fd);
+                break;
+            }
             bool hdr_v2 = false;
             int hrc = pc_od_read_exact(&r, &h, sizeof(h));
             if (hrc != 0) {
@@ -2325,6 +2358,7 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
             }
             bool hdr_ok = pc_hdr_magic_ok(&h, &hdr_v2) && hdr_v2 &&
                           h.n_tokens == match_len &&
+                          pc_hdr_sizes_fit_file(&h, (uint64_t)vst.st_size, false, true) &&
                           memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
                           memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
                           pc_hdr_matches_moe(&h, pc);
@@ -2394,12 +2428,9 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                     memcpy(&h, base, sizeof(h));
                     bool hdr_v2 = false;
                     uint64_t tok_bytes = (uint64_t)h.n_tokens * sizeof(int32_t);
-                    uint64_t expect_sz = (uint64_t)sizeof(q4_pc_hdr_t) + tok_bytes
-                                       + h.kv_bytes + h.gdn_s_bytes + h.gdn_conv_bytes
-                                       + h.ple_conv_bytes + h.aux_bytes;
                     bool hdr_ok = pc_hdr_magic_ok(&h, &hdr_v2) && !hdr_v2 &&
                                   h.n_tokens == match_len &&
-                                  expect_sz == (uint64_t)map_sz &&
+                                  pc_hdr_sizes_fit_file(&h, (uint64_t)map_sz, true, false) &&
                                   memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
                                   memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
                                   pc_hdr_matches_moe(&h, pc);
@@ -2460,10 +2491,18 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                 }
             }
         }
+        struct stat bst;
+        if (fstat(fd, &bst) != 0 || !S_ISREG(bst.st_mode) ||
+            bst.st_size < (off_t)sizeof(q4_pc_hdr_t)) {
+            close(fd);
+            pthread_mutex_unlock(&pc->mu);
+            return 0;
+        }
         bool hdr_v2 = false;
         bool hdr_ok = (read_all_fd(fd, &h, sizeof(h)) == 0) &&
                       pc_hdr_magic_ok(&h, &hdr_v2) && !hdr_v2 &&
                       h.n_tokens == match_len &&
+                      pc_hdr_sizes_fit_file(&h, (uint64_t)bst.st_size, false, false) &&
                       memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
                       memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
                       pc_hdr_matches_moe(&h, pc);
@@ -2719,11 +2758,15 @@ int q4_state_file_write_atomic_ex(const char *path,
               (size_t)n_tokens * sizeof(int32_t), h.prefix_sha256);
     compute_payload_digest(tokens, n_tokens, st, h.payload_sha256);
 
+    static _Atomic uint64_t g_state_tmp_seq = 0ULL;
+    const uint64_t tseq = atomic_fetch_add_explicit(&g_state_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
     const size_t path_len = strlen(path);
-    const size_t tmp_cap  = path_len + 48u;
+    const size_t tmp_cap  = path_len + 80u;
     char *tmp_path = (char *)malloc(tmp_cap);
     if (!tmp_path) return -1;
-    int tn = snprintf(tmp_path, tmp_cap, "%s.tmp.%ld", path, (long)getpid());
+    int tn = snprintf(tmp_path, tmp_cap, "%s.tmp.%ld.%llu.%llu",
+                      path, (long)getpid(), (unsigned long long)q4_now_ns(),
+                      (unsigned long long)tseq);
     if (tn <= 0 || (size_t)tn >= tmp_cap) {
         free(tmp_path);
         return -1;
@@ -3404,11 +3447,15 @@ int q4_radix_pc_insert(q4_radix_pc_t *rpc,
                 memcpy(dst, state->kv_data + expected_main_kv, (size_t)expected_mtp_kv);
             }
         }
-    } else if (state->kv_data && state->kv_bytes > 0ULL) {
+    } else {
+        /* Non-standard or recurrent-only (kv_data == NULL, kv_bytes == 0) state:
+         * ALWAYS mark kv_tail_is_raw = true so reassembly never tries to read NULL page->data! */
         ck.kv_tail_is_raw = true;
-        ck.kv_tail_data   = rpc_clone_bytes(state->kv_data, state->kv_bytes);
-        if (!ck.kv_tail_data) return -1;
-        ck.kv_tail_bytes  = state->kv_bytes;
+        if (state->kv_data && state->kv_bytes > 0ULL) {
+            ck.kv_tail_data  = rpc_clone_bytes(state->kv_data, state->kv_bytes);
+            if (!ck.kv_tail_data) return -1;
+            ck.kv_tail_bytes = state->kv_bytes;
+        }
     }
 
     if (state->gdn_s_data && state->gdn_s_bytes > 0ULL) {
@@ -3623,6 +3670,10 @@ static bool rpc_reassemble_state_locked(const q4_radix_pc_t *rpc,
                     out.kv_bytes = tot_kv;
                     const uint64_t l_stride = (uint64_t)seq_len * bpt;
                     for (uint32_t p = 0u; p < n_full; p++) {
+                        if (!pgs[p] || !pgs[p]->data) {
+                            ok = false;
+                            break;
+                        }
                         const uint8_t *src = pgs[p]->data;
                         const uint64_t tok_off = (uint64_t)p * (uint64_t)Q4_RADIX_PAGE_TOKS;
                         for (uint32_t l = 0u; l < RPC_QSA_LAYERS; l++) {
@@ -3696,6 +3747,55 @@ static bool rpc_reassemble_state_locked(const q4_radix_pc_t *rpc,
     return true;
 }
 
+/* Explore all matching sibling page branches (distinct kv_format / is_std_kv) so
+ * shallow siblings never shadow deeper checkpoints (#121). */
+static void rpc_dfs_find_best_locked(rpc_node_t *cur,
+                                     const int32_t *tokens,
+                                     uint32_t limit,
+                                     uint32_t max_full_pages,
+                                     uint32_t cur_page,
+                                     rpc_node_t **best_ckpt,
+                                     rpc_node_t **best_deep_page,
+                                     uint32_t *best_pages) {
+    /* 1. Check sub-64 tail children directly under `cur` */
+    if (cur->depth_toks < limit) {
+        const uint32_t rem_avail = limit - cur->depth_toks;
+        const int32_t *rtoks = tokens + cur->depth_toks;
+        for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
+            rpc_node_t *c = cur->children[ci];
+            if (!c->page && c->has_ckpt && c->tail_len > 0u &&
+                c->tail_len <= rem_avail && c->depth_toks <= limit) {
+                if (memcmp(c->tail_toks, rtoks, (size_t)c->tail_len * sizeof(int32_t)) == 0) {
+                    if (!*best_ckpt || c->depth_toks > (*best_ckpt)->depth_toks) {
+                        *best_ckpt = c;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Explore ALL full-page sibling children whose 64 tokens match `ptoks` */
+    if (cur_page >= max_full_pages) return;
+    const int32_t *ptoks = tokens + (size_t)cur_page * Q4_RADIX_PAGE_TOKS;
+    for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
+        rpc_node_t *c = cur->children[ci];
+        if (!c->page) continue;
+        if (memcmp(c->page->toks, ptoks, Q4_RADIX_PAGE_TOKS * sizeof(int32_t)) != 0) continue;
+        const uint32_t next_pages = cur_page + 1u;
+        if (next_pages > *best_pages) {
+            *best_pages = next_pages;
+            if (best_deep_page) *best_deep_page = c;
+        }
+        if (c->has_ckpt && c->depth_toks <= limit) {
+            if (!*best_ckpt || c->depth_toks > (*best_ckpt)->depth_toks) {
+                *best_ckpt = c;
+            }
+        }
+        rpc_dfs_find_best_locked(c, tokens, limit, max_full_pages, next_pages,
+                                 best_ckpt, best_deep_page, best_pages);
+    }
+}
+
 int q4_radix_pc_lookup_best(q4_radix_pc_t *rpc,
                             const int32_t *tokens, uint32_t n_tokens,
                             uint32_t max_match_len,
@@ -3713,51 +3813,11 @@ int q4_radix_pc_lookup_best(q4_radix_pc_t *rpc,
     pthread_mutex_lock(&rpc->mu);
     rpc->lookups++;
 
-    rpc_node_t *cur = rpc->root;
     rpc_node_t *best_ckpt = NULL;
     uint32_t pages_matched = 0u;
-
-    /* Check matching tail children directly under root (< 64 tok checkpoints) */
-    for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
-        rpc_node_t *c = cur->children[ci];
-        if (!c->page && c->has_ckpt && c->tail_len > 0u && c->depth_toks <= limit) {
-            if (memcmp(c->tail_toks, tokens, (size_t)c->tail_len * sizeof(int32_t)) == 0) {
-                if (!best_ckpt || c->depth_toks > best_ckpt->depth_toks) best_ckpt = c;
-            }
-        }
-    }
-
     const uint32_t max_full_pages = limit / Q4_RADIX_PAGE_TOKS;
-    for (uint32_t p = 0u; p < max_full_pages; p++) {
-        const int32_t *ptoks = tokens + (size_t)p * Q4_RADIX_PAGE_TOKS;
-        rpc_node_t *next = NULL;
-        for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
-            rpc_node_t *c = cur->children[ci];
-            if (c->page && memcmp(c->page->toks, ptoks, Q4_RADIX_PAGE_TOKS * sizeof(int32_t)) == 0) {
-                next = c;
-                break;
-            }
-        }
-        if (!next) break;
-        cur = next;
-        pages_matched++;
-        if (cur->has_ckpt && cur->depth_toks <= limit) {
-            if (!best_ckpt || cur->depth_toks > best_ckpt->depth_toks) best_ckpt = cur;
-        }
-        /* Check sub-64 tail children hanging off this matched page node */
-        const uint32_t rem_avail = limit - cur->depth_toks;
-        if (rem_avail > 0u) {
-            const int32_t *rtoks = tokens + cur->depth_toks;
-            for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
-                rpc_node_t *c = cur->children[ci];
-                if (!c->page && c->has_ckpt && c->tail_len > 0u && c->tail_len <= rem_avail) {
-                    if (memcmp(c->tail_toks, rtoks, (size_t)c->tail_len * sizeof(int32_t)) == 0) {
-                        if (!best_ckpt || c->depth_toks > best_ckpt->depth_toks) best_ckpt = c;
-                    }
-                }
-            }
-        }
-    }
+    rpc_dfs_find_best_locked(rpc->root, tokens, limit, max_full_pages, 0u,
+                             &best_ckpt, NULL, &pages_matched);
 
     if (out_shared_pages_matched) *out_shared_pages_matched = pages_matched;
     if (!best_ckpt) {
@@ -3798,61 +3858,47 @@ int q4_radix_pc_acquire_ro_view(q4_radix_pc_t *rpc,
     pthread_mutex_lock(&rpc->mu);
     rpc->lookups++;
 
-    rpc_node_t *cur = rpc->root;
     rpc_node_t *best_ckpt = NULL;
-    for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
-        rpc_node_t *c = cur->children[ci];
-        if (!c->page && c->has_ckpt && c->tail_len > 0u && c->depth_toks <= limit) {
-            if (memcmp(c->tail_toks, tokens, (size_t)c->tail_len * sizeof(int32_t)) == 0) {
-                if (!best_ckpt || c->depth_toks > best_ckpt->depth_toks) best_ckpt = c;
-            }
-        }
-    }
+    rpc_node_t *best_deep_page = NULL;
+    uint32_t best_pages = 0u;
+    rpc_dfs_find_best_locked(rpc->root, tokens, limit, max_full_pages, 0u,
+                             &best_ckpt, &best_deep_page, &best_pages);
 
-    rpc_qsa_page_t **matched_pgs = NULL;
-    uint32_t n_pages = 0u;
-    if (max_full_pages > 0u) {
-        matched_pgs = (rpc_qsa_page_t **)calloc(max_full_pages, sizeof(*matched_pgs));
-        if (!matched_pgs) {
-            pthread_mutex_unlock(&rpc->mu);
-            return -1;
-        }
-    }
-
-    for (uint32_t p = 0u; p < max_full_pages; p++) {
-        const int32_t *ptoks = tokens + (size_t)p * Q4_RADIX_PAGE_TOKS;
-        rpc_node_t *next = NULL;
-        for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
-            rpc_node_t *c = cur->children[ci];
-            if (c->page && memcmp(c->page->toks, ptoks, Q4_RADIX_PAGE_TOKS * sizeof(int32_t)) == 0) {
-                next = c;
-                break;
-            }
-        }
-        if (!next) break;
-        cur = next;
-        matched_pgs[n_pages++] = cur->page;
-        if (cur->has_ckpt && cur->depth_toks <= limit) {
-            if (!best_ckpt || cur->depth_toks > best_ckpt->depth_toks) best_ckpt = cur;
-        }
-        const uint32_t rem_avail = limit - cur->depth_toks;
-        if (rem_avail > 0u) {
-            const int32_t *rtoks = tokens + cur->depth_toks;
-            for (uint32_t ci = 0u; ci < cur->n_children; ci++) {
-                rpc_node_t *c = cur->children[ci];
-                if (!c->page && c->has_ckpt && c->tail_len > 0u && c->tail_len <= rem_avail) {
-                    if (memcmp(c->tail_toks, rtoks, (size_t)c->tail_len * sizeof(int32_t)) == 0) {
-                        if (!best_ckpt || c->depth_toks > best_ckpt->depth_toks) best_ckpt = c;
-                    }
-                }
-            }
+    /* Prefer the deepest matched page spine (or best_ckpt's page spine when deeper) */
+    rpc_node_t *spine_leaf = best_deep_page;
+    uint32_t n_pages = best_pages;
+    if (best_ckpt) {
+        rpc_node_t *ck_page = best_ckpt->page ? best_ckpt : best_ckpt->parent;
+        uint32_t ck_pages = (ck_page && ck_page != rpc->root) ? (ck_page->depth_toks / Q4_RADIX_PAGE_TOKS) : 0u;
+        if (ck_pages >= n_pages && ck_page && ck_page != rpc->root) {
+            spine_leaf = ck_page;
+            n_pages = ck_pages;
         }
     }
 
     if (n_pages == 0u && !best_ckpt) {
-        free(matched_pgs);
         pthread_mutex_unlock(&rpc->mu);
         return 0;
+    }
+
+    rpc_qsa_page_t **matched_pgs = NULL;
+    if (n_pages > 0u) {
+        matched_pgs = (rpc_qsa_page_t **)calloc(n_pages, sizeof(*matched_pgs));
+        if (!matched_pgs) {
+            pthread_mutex_unlock(&rpc->mu);
+            return -1;
+        }
+        rpc_node_t *walk = spine_leaf;
+        uint32_t idx = n_pages;
+        while (walk && walk != rpc->root && idx > 0u) {
+            if (walk->page) matched_pgs[--idx] = walk->page;
+            walk = walk->parent;
+        }
+        if (idx != 0u) {
+            free(matched_pgs);
+            pthread_mutex_unlock(&rpc->mu);
+            return -1;
+        }
     }
 
     q4_radix_ro_page_ref_t *refs = NULL;
@@ -4285,6 +4331,44 @@ static int lsc_append_locked(q4_lsc_t *lsc,
     if (!text_utf8) text_len = 0u;
     if (!tokens) n_tokens = 0u;
 
+    /* Enforce the exact same limits as q4_lsc_open() upfront so records are never
+     * written only to self-truncate the log and delete subsequent history on reopen (#121). */
+    if (text_len > (16u * 1024u * 1024u) || n_tokens > (2u * 1024u * 1024u)) {
+        return -1;
+    }
+
+    /* Pre-allocate in-memory record and recs[] slot BEFORE writing to disk so OOM
+     * can never leave an orphaned record on disk past lsc->log_bytes. */
+    lsc_mem_rec_t mr;
+    memset(&mr, 0, sizeof(mr));
+    mr.record_idx = lsc->n_recs;
+    mr.epoch_id   = epoch_id;
+    mr.kind       = (uint8_t)kind;
+    mr.role       = (char *)malloc(role_len + 1u);
+    mr.text       = (char *)malloc(text_len + 1u);
+    mr.tokens     = n_tokens ? (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t)) : NULL;
+    if (!mr.role || !mr.text || (n_tokens && !mr.tokens)) {
+        lsc_mem_rec_free(&mr);
+        return -1;
+    }
+    if (lsc->n_recs >= lsc->cap_recs) {
+        uint32_t nc = lsc->cap_recs ? (lsc->cap_recs * 2u) : 16u;
+        lsc_mem_rec_t *nr = (lsc_mem_rec_t *)realloc(lsc->recs, (size_t)nc * sizeof(*nr));
+        if (!nr) {
+            lsc_mem_rec_free(&mr);
+            return -1;
+        }
+        lsc->recs     = nr;
+        lsc->cap_recs = nc;
+    }
+    if (role_len > 0u) memcpy(mr.role, role, role_len);
+    mr.role[role_len] = '\0';
+    if (text_len > 0u) memcpy(mr.text, text_utf8, text_len);
+    mr.text[text_len] = '\0';
+    mr.text_len = text_len;
+    if (n_tokens > 0u) memcpy(mr.tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
+    mr.n_tokens = n_tokens;
+
     lsc_rec_hdr_t rh;
     memset(&rh, 0, sizeof(rh));
     rh.rec_magic  = LSC_REC_MAGIC;
@@ -4302,41 +4386,19 @@ static int lsc_append_locked(q4_lsc_t *lsc,
     if (n_tokens > 0u) crc = lsc_crc32_update(crc, tokens, (size_t)n_tokens * sizeof(int32_t));
     rh.crc32 = crc;
 
-    if (lseek(lsc->fd, (off_t)lsc->log_bytes, SEEK_SET) < 0) return -1;
-    if (lsc_write_all_fd(lsc->fd, &rh, sizeof(rh)) != 0 ||
+    if (lseek(lsc->fd, (off_t)lsc->log_bytes, SEEK_SET) < 0 ||
+        lsc_write_all_fd(lsc->fd, &rh, sizeof(rh)) != 0 ||
         (role_len > 0u && lsc_write_all_fd(lsc->fd, role, role_len) != 0) ||
         (text_len > 0u && lsc_write_all_fd(lsc->fd, text_utf8, text_len) != 0) ||
         (n_tokens > 0u && lsc_write_all_fd(lsc->fd, tokens, (size_t)n_tokens * sizeof(int32_t)) != 0)) {
         if (ftruncate(lsc->fd, (off_t)lsc->log_bytes) != 0) { /* best-effort rollback */ }
+        (void)fdatasync(lsc->fd);
+        lsc_mem_rec_free(&mr);
         return -1;
     }
     (void)fdatasync(lsc->fd);
 
-    lsc_mem_rec_t mr;
-    memset(&mr, 0, sizeof(mr));
-    mr.record_idx = lsc->n_recs;
-    mr.epoch_id   = epoch_id;
-    mr.kind       = (uint8_t)kind;
-    mr.role       = (char *)malloc(role_len + 1u);
-    mr.text       = (char *)malloc(text_len + 1u);
-    mr.tokens     = n_tokens ? (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t)) : NULL;
-    if (!mr.role || !mr.text || (n_tokens && !mr.tokens)) {
-        lsc_mem_rec_free(&mr);
-        return -1;
-    }
-    if (role_len > 0u) memcpy(mr.role, role, role_len);
-    mr.role[role_len] = '\0';
-    if (text_len > 0u) memcpy(mr.text, text_utf8, text_len);
-    mr.text[text_len] = '\0';
-    mr.text_len = text_len;
-    if (n_tokens > 0u) memcpy(mr.tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
-    mr.n_tokens = n_tokens;
-
-    if (!lsc_push_mem_rec(lsc, &mr)) {
-        lsc_mem_rec_free(&mr);
-        return -1;
-    }
-
+    lsc->recs[lsc->n_recs++] = mr;
     lsc->log_bytes += (uint64_t)sizeof(rh) + (uint64_t)role_len +
                       (uint64_t)text_len + (uint64_t)n_tokens * sizeof(int32_t);
     if (kind == Q4_LSC_REC_OCR_PAGE) lsc->ocr_pages++;
@@ -4417,6 +4479,11 @@ int q4_lsc_compact(q4_lsc_t *lsc,
     const uint32_t sys_n  = pinned_sys_tokens ? n_sys_tokens : 0u;
     const uint32_t sum_n  = summary_tokens ? n_summary_tokens : 0u;
     const uint64_t new_n  = (uint64_t)sys_n + (uint64_t)sum_n + (uint64_t)tail_n;
+    if (summary_len > (16u * 1024u * 1024u) || new_n > (2u * 1024u * 1024u)) {
+        free(cur_active);
+        pthread_mutex_unlock(&lsc->mu);
+        return -1;
+    }
 
     int32_t *merged = new_n ? (int32_t *)malloc((size_t)new_n * sizeof(int32_t)) : NULL;
     if (new_n > 0ULL && !merged) {

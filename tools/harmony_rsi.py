@@ -34,11 +34,14 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -61,7 +64,227 @@ DEFAULT_DEEPCONF_TAU_HIGH = -0.35
 DEFAULT_DEEPCONF_WINDOW = 32
 DEFAULT_THERMAL_CAP_C = 72.0
 DEFAULT_SANDBOX_TIMEOUT_S = 3.0
+DEFAULT_SANDBOX_MAX_OUTPUT_BYTES = 256 * 1024
 DEFAULT_BASE_SEED = 2026
+
+_C_FORBIDDEN_ATTR_RE = re.compile(
+    r"__attribute__\s*\(\s*\([^)]*(?:constructor|destructor)|\.init_array|\.ctors|\.fini_array|\.dtors",
+    re.IGNORECASE,
+)
+
+
+def _elf_has_init_fini_sections(obj_path: str) -> list[str]:
+    """Inspect an ELF32/ELF64 relocatable object for .init_array/.ctors/.fini_array/.dtors."""
+    try:
+        with open(obj_path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return []
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return []
+    ei_class = data[4]
+    ei_data = data[5]
+    endian = "<" if ei_data == 1 else ">"
+    if ei_class == 2:  # ELF64
+        e_shoff = struct.unpack_from(endian + "Q", data, 40)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 58)
+    elif ei_class == 1:  # ELF32
+        e_shoff = struct.unpack_from(endian + "I", data, 32)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 46)
+    else:
+        return []
+    if e_shoff == 0 or e_shnum == 0 or e_shstrndx >= e_shnum or e_shentsize < 40:
+        return []
+    shstr_hdr_off = e_shoff + e_shstrndx * e_shentsize
+    if shstr_hdr_off + e_shentsize > len(data):
+        return []
+    if ei_class == 2:
+        shstr_off, shstr_size = struct.unpack_from(endian + "QQ", data, shstr_hdr_off + 24)
+    else:
+        shstr_off, shstr_size = struct.unpack_from(endian + "II", data, shstr_hdr_off + 16)
+    if shstr_off + shstr_size > len(data):
+        return []
+    shstr = data[shstr_off : shstr_off + shstr_size]
+    flagged: list[str] = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        if off + e_shentsize > len(data):
+            break
+        sh_name = struct.unpack_from(endian + "I", data, off)[0]
+        if ei_class == 2:
+            sh_size = struct.unpack_from(endian + "Q", data, off + 32)[0]
+        else:
+            sh_size = struct.unpack_from(endian + "I", data, off + 20)[0]
+        if sh_name >= len(shstr) or sh_size == 0:
+            continue
+        end = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name : (end if end != -1 else len(shstr))].decode("latin-1", errors="ignore")
+        if name.startswith((".init_array", ".ctors", ".fini_array", ".dtors")):
+            flagged.append(name)
+    return flagged
+
+
+_PY_SANDBOX_RUNNER = r'''
+import os, sys, io, traceback
+
+def _main():
+    # Read per-run verification nonce once from stdin before touching untrusted code
+    nonce = sys.stdin.readline().strip()
+    try:
+        sys.stdin.close()
+    except Exception:
+        pass
+    tmpdir_real = os.path.realpath(sys.argv[1])
+    cand_path = os.path.realpath(sys.argv[2])
+    test_path = os.path.realpath(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else ""
+    runner_real = os.path.realpath(__file__)
+
+    with open(cand_path, "r", encoding="utf-8") as fh:
+        cand_src = fh.read()
+    test_src = ""
+    if test_path:
+        with open(test_path, "r", encoding="utf-8") as fh:
+            test_src = fh.read()
+
+    # Allowed read-only runtime prefixes (Python stdlib / interpreter libs)
+    ro_roots = []
+    for p in (
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+        os.path.dirname(os.__file__),
+        *sys.path,
+    ):
+        if p:
+            rp = os.path.realpath(p)
+            if rp and rp not in ro_roots and rp != os.path.sep:
+                ro_roots.append(rp)
+    if os.name == "posix":
+        for p in ("/usr/lib", "/usr/lib64", "/lib", "/lib64", "/etc/ld.so.cache", "/usr/share"):
+            if os.path.exists(p):
+                ro_roots.append(os.path.realpath(p))
+
+    def _in_dir(path_real, root):
+        return path_real == root or path_real.startswith(root + os.sep)
+
+    # Save real stdout fd so candidate monkeypatching sys.stdout cannot forge/suppress nonce
+    real_stdout_fd = os.dup(1)
+    # Cache os.write & os.close references inside closure
+    _os_write = os.write
+    _os_close = os.close
+    _os_path_realpath = os.path.realpath
+    _write_flags = (
+        getattr(os, "O_WRONLY", 1)
+        | getattr(os, "O_RDWR", 2)
+        | getattr(os, "O_CREAT", 0)
+        | getattr(os, "O_TRUNC", 0)
+        | getattr(os, "O_APPEND", 0)
+    )
+    _blocked_exact = {
+        "subprocess.Popen",
+        "os.system",
+        "os.fork",
+        "os.forkpty",
+        "os.posix_spawn",
+        "os.spawn",
+        "os.exec",
+        "ctypes.dlopen",
+        "ctypes.dlsym",
+        "ctypes.cdata",
+        "ctypes.call_function",
+        "webbrowser.open",
+    }
+    _blocked_modules = {
+        "ctypes", "_ctypes", "subprocess", "_posixsubprocess",
+        "socket", "_socket", "ssl", "_ssl", "urllib", "http",
+        "ftplib", "smtplib", "multiprocessing", "webbrowser",
+    }
+    _mutating_fs_events = {
+        "os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.chmod",
+        "os.chown", "os.truncate", "shutil.rmtree",
+    }
+    _pair_fs_events = {"os.rename", "os.replace", "os.link", "os.symlink", "shutil.copyfile", "shutil.move"}
+
+    def _check_path_write(p):
+        if isinstance(p, bytes):
+            p = os.fsdecode(p)
+        if not isinstance(p, str):
+            return
+        rp = _os_path_realpath(p)
+        if rp == runner_real or rp == test_path or not _in_dir(rp, tmpdir_real):
+            raise PermissionError(f"Sandbox blocked filesystem mutation outside tmpdir: {p!r}")
+
+    def _audit(event, args):
+        if event in _blocked_exact or event.startswith("socket."):
+            raise PermissionError(f"Sandbox blocked restricted operation: {event}")
+        if event == "import":
+            mod_name = str(args[0]) if args else ""
+            top = mod_name.split(".", 1)[0]
+            if top in _blocked_modules:
+                raise PermissionError(f"Sandbox blocked restricted module import: {mod_name}")
+            return
+        if event == "open":
+            path, mode, flags = args[0], args[1], args[2]
+            if isinstance(path, int):
+                return
+            if isinstance(path, bytes):
+                path = os.fsdecode(path)
+            if not isinstance(path, str):
+                return
+            rp = _os_path_realpath(path)
+            if rp == runner_real or rp == test_path:
+                raise PermissionError("Sandbox blocked access to verifier harness files")
+            is_write = False
+            if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+                is_write = True
+            if isinstance(flags, int) and (flags & _write_flags):
+                is_write = True
+            if is_write:
+                if not _in_dir(rp, tmpdir_real):
+                    raise PermissionError(f"Sandbox blocked write outside tmpdir: {path!r}")
+                return
+            if _in_dir(rp, tmpdir_real):
+                return
+            for root in ro_roots:
+                if _in_dir(rp, root):
+                    return
+            raise PermissionError(f"Sandbox blocked read outside sandbox/stdlib: {path!r}")
+        if event in _mutating_fs_events:
+            if args:
+                _check_path_write(args[0])
+            return
+        if event in _pair_fs_events:
+            for a in args[:2]:
+                _check_path_write(a)
+            return
+
+    sys.addaudithook(_audit)
+
+    ns = {"__name__": "__main__", "__file__": cand_path}
+    try:
+        exec(compile(cand_src, "candidate.py", "exec"), ns, ns)
+        if test_src.strip():
+            exec(compile(test_src, "test_harness.py", "exec"), ns, ns)
+    except SystemExit as exc:
+        # Candidate calling sys.exit(0) MUST NOT bypass test_harness or forge pass nonce
+        sys.stderr.write(f"SandboxError: candidate invoked sys.exit({exc.code!r}) prematurely\n")
+        sys.stderr.flush()
+        _os_close(real_stdout_fd)
+        raise SystemExit(1)
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        _os_close(real_stdout_fd)
+        raise SystemExit(1)
+
+    sys.stdout.flush()
+    marker = f"\n__HARMONY_PASS_NONCE__={nonce}\n".encode("utf-8")
+    _os_write(real_stdout_fd, marker)
+    _os_close(real_stdout_fd)
+
+_main()
+'''
 
 # Byte-stable L0 base system prompt (>= 64 tokens) to trigger Harmony's sticky
 # Q4_PC_ANCHOR_SYSTEM RAM LRU anchor across follow-up turns, tool loops, and
@@ -418,10 +641,16 @@ class SandboxResult:
 
 
 class LocalSandboxVerifier:
-    """Zero-dependency isolated Python / C11 execution verifier.
+    """Isolated Python / C11 execution verifier with nonce-gated completion.
 
-    Applies strict wall-clock timeouts, stripped environment variables, isolated
-    temporary directories, and POSIX `resource.setrlimit` caps on Linux/Termux.
+    Applies strict wall-clock timeouts, stripped environment variables, bounded
+    stdout/stderr pipe caps, PEP 578 Python audit hooks (blocking writes/reads
+    outside tmpdir, sockets, subprocesses, and ctypes on all platforms), POSIX
+    `resource.setrlimit` caps (including `RLIMIT_NPROC`), optional Linux
+    `bwrap` / `unshare` namespace isolation, separate-TU C11 verifier main with
+    ELF constructor rejection, and per-run random nonce verification so early
+    exits (`os._exit(0)`, `sys.exit(0)`, C11 `__attribute__((constructor))`)
+    cannot bypass tests.
     """
 
     def __init__(
@@ -429,14 +658,62 @@ class LocalSandboxVerifier:
         timeout_s: float = DEFAULT_SANDBOX_TIMEOUT_S,
         mem_limit_mb: int = 384,
         max_feedback_tokens: int = DEFAULT_FEEDBACK_MAX_TOKENS,
+        max_output_bytes: int = DEFAULT_SANDBOX_MAX_OUTPUT_BYTES,
         python_exe: str | None = None,
         c_compiler: str | None = None,
+        allow_unisolated_c11: bool = False,
     ) -> None:
         self.timeout_s = max(0.2, float(timeout_s))
         self.mem_limit_mb = max(64, int(mem_limit_mb))
         self.max_feedback_tokens = max_feedback_tokens
+        self.max_output_bytes = max(4096, int(max_output_bytes))
         self.python_exe = python_exe or sys.executable
         self.c_compiler = c_compiler or shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        self.allow_unisolated_c11 = bool(allow_unisolated_c11)
+        self._bwrap = shutil.which("bwrap") if os.name == "posix" else None
+        self._unshare = shutil.which("unshare") if os.name == "posix" else None
+        self._unshare_works: bool | None = None
+
+    def _can_use_unshare(self) -> bool:
+        if self._unshare_works is not None:
+            return self._unshare_works
+        if not self._unshare or sys.platform != "linux":
+            self._unshare_works = False
+            return False
+        try:
+            probe = subprocess.run(
+                [self._unshare, "-U", "-r", "-n", "--", "true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            self._unshare_works = (probe.returncode == 0)
+        except Exception:
+            self._unshare_works = False
+        return self._unshare_works
+
+    def _wrap_os_isolation(self, cmd: list[str], tmpdir: str) -> tuple[list[str], bool]:
+        """Wrap command in OS namespace/container isolation when available on Linux."""
+        if os.name != "posix":
+            return cmd, False
+        if self._bwrap:
+            wrapped = [
+                self._bwrap,
+                "--ro-bind", "/", "/",
+                "--bind", tmpdir, tmpdir,
+                "--dev", "/dev",
+                "--proc", "/proc",
+                "--unshare-net",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--",
+                *cmd,
+            ]
+            return wrapped, True
+        if self._can_use_unshare():
+            return [self._unshare, "-U", "-r", "-n", "--", *cmd], True
+        return cmd, False
 
     def _minimal_env(self, tmpdir: str) -> dict[str, str]:
         env: dict[str, str] = {
@@ -453,7 +730,7 @@ class LocalSandboxVerifier:
             env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         return env
 
-    def _make_preexec(self) -> Callable[[], None] | None:
+    def _make_preexec(self, *, restrict_nproc: bool = True) -> Callable[[], None] | None:
         if _posix_resource is None or os.name != "posix":
             return None
         cpu_s = max(1, int(math.ceil(self.timeout_s)))
@@ -461,18 +738,24 @@ class LocalSandboxVerifier:
 
         def _apply_limits() -> None:
             os.setsid()
-            for lim_name, val in (
+            limits: list[tuple[str, tuple[int, int]]] = [
                 ("RLIMIT_CPU", (cpu_s, cpu_s + 1)),
                 ("RLIMIT_FSIZE", (4 * 1024 * 1024, 4 * 1024 * 1024)),
                 ("RLIMIT_NOFILE", (64, 64)),
-            ):
+            ]
+            if restrict_nproc:
+                limits.append(("RLIMIT_NPROC", (64, 64)))
+            for lim_name, val in limits:
                 lim = getattr(_posix_resource, lim_name, None)
                 if lim is not None:
                     try:
-                        _posix_resource.setrlimit(lim, val)
+                        cur_soft, cur_hard = _posix_resource.getrlimit(lim)
+                        new_soft = min(val[0], cur_hard) if cur_hard != _posix_resource.RLIM_INFINITY else val[0]
+                        new_hard = min(val[1], cur_hard) if cur_hard != _posix_resource.RLIM_INFINITY else val[1]
+                        if new_soft > 0 and new_hard >= new_soft:
+                            _posix_resource.setrlimit(lim, (new_soft, new_hard))
                     except (OSError, ValueError):
                         pass
-            # Address space cap (skip gracefully on platforms where AS breaks Python startup)
             rlim_as = getattr(_posix_resource, "RLIMIT_AS", None)
             if rlim_as is not None:
                 try:
@@ -482,25 +765,70 @@ class LocalSandboxVerifier:
 
         return _apply_limits
 
-    def _run_cmd(self, cmd: list[str], cwd: str) -> tuple[int, bool, float, str, str]:
+    def _run_cmd(
+        self,
+        cmd: list[str],
+        cwd: str,
+        *,
+        stdin_data: bytes | None = None,
+        restrict_nproc: bool = True,
+    ) -> tuple[int, bool, float, str, str]:
+        """Run subprocess with bounded stdout/stderr buffering and process-group timeout kill."""
         t0 = time.perf_counter()
-        preexec = self._make_preexec()
+        preexec = self._make_preexec(restrict_nproc=restrict_nproc)
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             env=self._minimal_env(cwd),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             preexec_fn=preexec,
         )
+
+        cap = self.max_output_bytes
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+
+        def _drain(stream: Any, dest: list[bytes]) -> None:
+            kept = 0
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    if kept < cap:
+                        take = min(len(chunk), cap - kept)
+                        dest.append(chunk[:take])
+                        kept += take
+            except OSError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        if stdin_data is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_data)
+                proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
         timed_out = False
         try:
-            stdout, stderr = proc.communicate(timeout=self.timeout_s)
-            rc = proc.returncode
+            rc = proc.wait(timeout=self.timeout_s)
         except subprocess.TimeoutExpired:
             timed_out = True
             if os.name == "posix":
@@ -510,9 +838,17 @@ class LocalSandboxVerifier:
                     proc.kill()
             else:
                 proc.kill()
-            stdout, stderr = proc.communicate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
             rc = -9
+
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
         wall = time.perf_counter() - t0
+        stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
+        stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
         return rc, timed_out, wall, stdout, stderr
 
     def verify(
@@ -540,31 +876,49 @@ class LocalSandboxVerifier:
             return self._verify_python(tmpdir, code, test_code)
 
     def _verify_python(self, tmpdir: str, code: str, test_code: str) -> SandboxResult:
-        script_path = os.path.join(tmpdir, "candidate.py")
-        full_src = code.rstrip() + "\n"
+        cand_path = os.path.join(tmpdir, "candidate.py")
+        test_path = os.path.join(tmpdir, "test_harness.py")
+        runner_path = os.path.join(tmpdir, "_harmony_runner.py")
+        with open(cand_path, "w", encoding="utf-8") as fh:
+            fh.write(code.rstrip() + "\n")
         if test_code.strip():
-            full_src += "\n# --- Verification Harness ---\n" + test_code.strip() + "\n"
-        with open(script_path, "w", encoding="utf-8") as fh:
-            fh.write(full_src)
+            with open(test_path, "w", encoding="utf-8") as fh:
+                fh.write(test_code.strip() + "\n")
+        else:
+            test_path = ""
+        with open(runner_path, "w", encoding="utf-8") as fh:
+            fh.write(_PY_SANDBOX_RUNNER)
+
+        nonce = secrets.token_hex(16)
+        marker = f"__HARMONY_PASS_NONCE__={nonce}"
+        base_cmd = [self.python_exe, "-I", runner_path, tmpdir, cand_path]
+        if test_path:
+            base_cmd.append(test_path)
+        run_cmd, _ = self._wrap_os_isolation(base_cmd, tmpdir)
 
         rc, timed_out, wall, stdout, stderr = self._run_cmd(
-            [self.python_exe, "-I", script_path],
+            run_cmd,
             cwd=tmpdir,
+            stdin_data=(nonce + "\n").encode("utf-8"),
         )
-        passed = (rc == 0) and (not timed_out)
+        nonce_ok = marker in stdout
+        clean_stdout = stdout.replace(f"\n{marker}\n", "\n").replace(marker, "")
+        passed = (rc == 0) and (not timed_out) and nonce_ok
         if timed_out:
             raw_fb = f"TimeoutExpired: execution exceeded {self.timeout_s:.1f}s limit."
+        elif rc == 0 and not nonce_ok:
+            raw_fb = "SandboxIntegrityError: process exited 0 before verification harness completed."
         elif not passed:
-            raw_fb = stderr.strip() or stdout.strip() or f"Process exited with code {rc}."
+            raw_fb = stderr.strip() or clean_stdout.strip() or f"Process exited with code {rc}."
         else:
             raw_fb = "PASS"
         return SandboxResult(
             passed=passed,
             language="python",
-            exit_code=rc,
+            exit_code=rc if (passed or rc != 0) else 1,
             timed_out=timed_out,
             wall_s=round(wall, 4),
-            stdout=stdout,
+            stdout=clean_stdout,
             stderr=stderr,
             feedback_summary=truncate_feedback_tokens(raw_fb, self.max_feedback_tokens),
         )
@@ -581,18 +935,36 @@ class LocalSandboxVerifier:
                 stderr="No C11 compiler (clang/gcc/cc) found in PATH.",
                 feedback_summary="No C11 compiler found in PATH.",
             )
-        src_path = os.path.join(tmpdir, "candidate.c")
+        if _C_FORBIDDEN_ATTR_RE.search(code):
+            msg = "SandboxIntegrityError: candidate C11 code uses forbidden constructor/destructor/init_array attribute."
+            return SandboxResult(
+                passed=False,
+                language="c",
+                exit_code=2,
+                timed_out=False,
+                wall_s=0.0,
+                stdout="",
+                stderr=msg,
+                feedback_summary=truncate_feedback_tokens(msg, self.max_feedback_tokens),
+            )
+
+        cand_only_path = os.path.join(tmpdir, "candidate_only.c")
+        cand_only_obj = os.path.join(tmpdir, "candidate_only.o")
+        src_path = os.path.join(tmpdir, "candidate_with_tests.c")
+        tests_obj = os.path.join(tmpdir, "candidate_with_tests.o")
+        main_path = os.path.join(tmpdir, "verifier_main.c")
+        main_obj = os.path.join(tmpdir, "verifier_main.o")
         bin_path = os.path.join(tmpdir, "candidate.exe" if os.name == "nt" else "candidate")
-        full_src = code.rstrip() + "\n"
-        if test_code.strip():
-            full_src += "\n/* --- Verification Harness --- */\n" + test_code.strip() + "\n"
-        with open(src_path, "w", encoding="utf-8") as fh:
-            fh.write(full_src)
+
+        with open(cand_only_path, "w", encoding="utf-8") as fh:
+            fh.write(code.rstrip() + "\n")
 
         t0 = time.perf_counter()
+        # Step 1: Compile candidate alone to inspect ELF sections for .init_array/.ctors
         rc, timed_out, _, c_out, c_err = self._run_cmd(
-            [self.c_compiler, "-std=c11", "-O1", "-Wall", src_path, "-o", bin_path, "-lm"],
+            [self.c_compiler, "-std=c11", "-O1", "-Wall", "-c", cand_only_path, "-o", cand_only_obj],
             cwd=tmpdir,
+            restrict_nproc=False,
         )
         if rc != 0 or timed_out:
             wall = time.perf_counter() - t0
@@ -607,23 +979,130 @@ class LocalSandboxVerifier:
                 stderr=c_err,
                 feedback_summary=truncate_feedback_tokens(raw_fb, self.max_feedback_tokens),
             )
+        bad_secs = _elf_has_init_fini_sections(cand_only_obj)
+        if bad_secs:
+            wall = time.perf_counter() - t0
+            msg = f"SandboxIntegrityError: forbidden init/fini ELF sections in candidate object: {bad_secs}"
+            return SandboxResult(
+                passed=False,
+                language="c",
+                exit_code=2,
+                timed_out=False,
+                wall_s=round(wall, 4),
+                stdout="",
+                stderr=msg,
+                feedback_summary=truncate_feedback_tokens(msg, self.max_feedback_tokens),
+            )
 
-        rc, timed_out, _, r_out, r_err = self._run_cmd([bin_path], cwd=tmpdir)
+        # Step 2: Compile candidate + test_code with main renamed to _harmony_test_main
+        # and undef guards so candidate cannot macro-poison assert/main.
+        if test_code.strip():
+            combined_src = (
+                code.rstrip()
+                + "\n/* --- Verification Harness Isolation Barrier --- */\n"
+                + "#undef assert\n#undef main\n#undef _harmony_test_main\n"
+                + "#define main _harmony_test_main\n"
+                + test_code.strip()
+                + "\n"
+            )
+            test_takes_args = bool(re.search(r"\bmain\s*\(\s*int\b", test_code))
+        else:
+            combined_src = "#define main _harmony_test_main\n" + code.rstrip() + "\n"
+            test_takes_args = bool(re.search(r"\bmain\s*\(\s*int\b", code))
+
+        with open(src_path, "w", encoding="utf-8") as fh:
+            fh.write(combined_src)
+
+        nonce = secrets.token_hex(16)
+        marker = f"__HARMONY_PASS_NONCE__={nonce}"
+        if test_takes_args:
+            verifier_c = (
+                "#include <stdio.h>\n"
+                "extern int _harmony_test_main(int argc, char **argv);\n"
+                "int main(int argc, char **argv) {\n"
+                "    int rc = _harmony_test_main(argc, argv);\n"
+                "    if (rc == 0) {\n"
+                f'        printf("\\n{marker}\\n");\n'
+                "        fflush(stdout);\n"
+                "    }\n"
+                "    return rc;\n"
+                "}\n"
+            )
+        else:
+            verifier_c = (
+                "#include <stdio.h>\n"
+                "extern int _harmony_test_main(void);\n"
+                "int main(void) {\n"
+                "    int rc = _harmony_test_main();\n"
+                "    if (rc == 0) {\n"
+                f'        printf("\\n{marker}\\n");\n'
+                "        fflush(stdout);\n"
+                "    }\n"
+                "    return rc;\n"
+                "}\n"
+            )
+        with open(main_path, "w", encoding="utf-8") as fh:
+            fh.write(verifier_c)
+
+        for cc_cmd in (
+            [self.c_compiler, "-std=c11", "-O1", "-Wall", "-c", src_path, "-o", tests_obj],
+            [self.c_compiler, "-std=c11", "-O1", "-Wall", "-c", main_path, "-o", main_obj],
+            [self.c_compiler, "-std=c11", "-O1", tests_obj, main_obj, "-o", bin_path, "-lm"],
+        ):
+            rc, timed_out, _, c_out, c_err = self._run_cmd(cc_cmd, cwd=tmpdir, restrict_nproc=False)
+            if rc != 0 or timed_out:
+                wall = time.perf_counter() - t0
+                raw_fb = f"CompileError (rc={rc}):\n{c_err.strip() or c_out.strip()}"
+                return SandboxResult(
+                    passed=False,
+                    language="c",
+                    exit_code=rc,
+                    timed_out=timed_out,
+                    wall_s=round(wall, 4),
+                    stdout=c_out,
+                    stderr=c_err,
+                    feedback_summary=truncate_feedback_tokens(raw_fb, self.max_feedback_tokens),
+                )
+
+        run_cmd, has_os_iso = self._wrap_os_isolation([bin_path], tmpdir)
+        if not has_os_iso and not self.allow_unisolated_c11:
+            wall = time.perf_counter() - t0
+            msg = (
+                "SandboxIsolationError: refusing to execute untrusted C11 binary without OS "
+                "namespace/container isolation (install bubblewrap/unshare on Linux, or pass "
+                "allow_unisolated_c11=True explicitly)."
+            )
+            return SandboxResult(
+                passed=False,
+                language="c",
+                exit_code=126,
+                timed_out=False,
+                wall_s=round(wall, 4),
+                stdout="",
+                stderr=msg,
+                feedback_summary=truncate_feedback_tokens(msg, self.max_feedback_tokens),
+            )
+
+        rc, timed_out, _, r_out, r_err = self._run_cmd(run_cmd, cwd=tmpdir)
         wall = time.perf_counter() - t0
-        passed = (rc == 0) and (not timed_out)
+        nonce_ok = marker in r_out
+        clean_out = r_out.replace(f"\n{marker}\n", "\n").replace(marker, "")
+        passed = (rc == 0) and (not timed_out) and nonce_ok
         if timed_out:
             raw_fb = f"TimeoutExpired: C11 binary exceeded {self.timeout_s:.1f}s limit."
+        elif rc == 0 and not nonce_ok:
+            raw_fb = "SandboxIntegrityError: C11 binary exited 0 before verification harness completed."
         elif not passed:
-            raw_fb = r_err.strip() or r_out.strip() or f"Binary exited with code {rc}."
+            raw_fb = r_err.strip() or clean_out.strip() or f"Binary exited with code {rc}."
         else:
             raw_fb = "PASS"
         return SandboxResult(
             passed=passed,
             language="c",
-            exit_code=rc,
+            exit_code=rc if (passed or rc != 0) else 1,
             timed_out=timed_out,
             wall_s=round(wall, 4),
-            stdout=r_out,
+            stdout=clean_out,
             stderr=r_err,
             feedback_summary=truncate_feedback_tokens(raw_fb, self.max_feedback_tokens),
         )
@@ -846,9 +1325,16 @@ class HarmonyRSIClient:
                     if not line or not line.startswith("data:"):
                         continue
                     data_str = line[5:].strip()
+                    if not data_str:
+                        continue
                     if data_str == "[DONE]":
                         break
-                    chunk = json.loads(data_str)
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
                     if isinstance(chunk.get("timings"), dict):
                         last_timings = chunk["timings"]
                     choices = chunk.get("choices") or []
@@ -1052,7 +1538,7 @@ class HarmonyRSIClient:
             selected_idx = r_idx
 
             if sb.passed:
-                early_stopped = r_idx < (eff_max_rollouts - 1) or (eff_max_rollouts == 1 and not thermal_capped)
+                early_stopped = (eff_max_rollouts > 1) and (r_idx < (eff_max_rollouts - 1))
                 early_reason = "sandbox_pass"
                 break
 
@@ -1159,7 +1645,7 @@ class HarmonyRSIClient:
             )
             answers.append((res["answer_text"], res["reasoning_text"]))
 
-            if r_idx == 0 and dc.confident_early_stop:
+            if r_idx == 0 and eff_max_rollouts > 1 and not thermal_capped and dc.confident_early_stop:
                 early_stopped = True
                 early_reason = "deepconf_tau_high"
                 break

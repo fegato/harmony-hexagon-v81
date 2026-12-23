@@ -320,7 +320,12 @@ def encode_p12_bf16(
     return blob, info
 
 
-def decode_p12_bf16(blob: bytes | memoryview, *, use_vlut32_sim: bool = True) -> Tuple[np.ndarray, Dict[str, Any]]:
+def decode_p12_bf16(
+    blob: bytes | memoryview,
+    *,
+    use_vlut32_sim: bool = True,
+    require_crc32: bool = True,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Decode and validate a P12B blob back to exact BF16 uint16[n_rows, k_cols].
 
     Validates all header invariants, CRC32, ZERO_SM_ON_15, vlut32 replication,
@@ -362,6 +367,8 @@ def decode_p12_bf16(blob: bytes | memoryview, *, use_vlut32_sim: bool = True) ->
     if sm_off != 384:
         raise ValueError(f"Expected sm_off=384, got {sm_off}")
 
+    if require_crc32 and not (flags & Q4_P12_FLAG_HAS_CRC32):
+        raise ValueError("Missing mandatory Q4_P12_FLAG_HAS_CRC32")
     if flags & Q4_P12_FLAG_HAS_CRC32:
         got_crc = crc32_u32(mv[128:total_bytes])
         if got_crc != crc_payload:

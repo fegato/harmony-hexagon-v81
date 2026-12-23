@@ -36,6 +36,12 @@
 #endif
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 static inline void rf_cpu_relax(void) {
 #if defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
@@ -72,22 +78,51 @@ const char *q4_reflex_backend_name(q4_reflex_backend_t b) {
     }
 }
 
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+static pthread_once_t      g_rf_hwcap_once    = PTHREAD_ONCE_INIT;
+static unsigned long       g_rf_hwcap1        = 0UL;
+static unsigned long       g_rf_hwcap2        = 0UL;
+static q4_reflex_backend_t g_rf_detected_be   = Q4_RF_BACKEND_SCALAR;
+static bool                g_rf_has_hw_sha256 = false;
+
+static void rf_init_hwcap_once(void) {
+    g_rf_hwcap1 = getauxval(AT_HWCAP);
+    g_rf_hwcap2 = getauxval(AT_HWCAP2);
+    /* I8MM GEMM path shares SDOT GEMV kernels for M=1, so require BOTH I8MM and ASIMDDP. */
+    if ((g_rf_hwcap2 & HWCAP2_I8MM) && (g_rf_hwcap1 & HWCAP_ASIMDDP)) {
+        g_rf_detected_be = Q4_RF_BACKEND_ARM64_I8MM;
+    } else if (g_rf_hwcap1 & HWCAP_ASIMDDP) {
+        g_rf_detected_be = Q4_RF_BACKEND_ARM64_SDOT;
+    } else {
+        g_rf_detected_be = Q4_RF_BACKEND_SCALAR;
+    }
+    g_rf_has_hw_sha256 = (g_rf_hwcap1 & HWCAP_SHA2) != 0UL;
+}
+#endif
+
 q4_reflex_backend_t q4_reflex_detect_backend(void) {
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-    const unsigned long hw2 = getauxval(AT_HWCAP2);
-    if (hw2 & HWCAP2_I8MM) return Q4_RF_BACKEND_ARM64_I8MM;
-    const unsigned long hw1 = getauxval(AT_HWCAP);
-    if (hw1 & HWCAP_ASIMDDP) return Q4_RF_BACKEND_ARM64_SDOT;
-#endif
+    pthread_once(&g_rf_hwcap_once, rf_init_hwcap_once);
+    return g_rf_detected_be;
+#else
     return Q4_RF_BACKEND_SCALAR;
+#endif
 }
 
 bool q4_reflex_has_hw_sha256(void) {
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-    return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0UL;
+    pthread_once(&g_rf_hwcap_once, rf_init_hwcap_once);
+    return g_rf_has_hw_sha256;
 #else
     return false;
 #endif
+}
+
+static inline q4_reflex_backend_t rf_clamp_backend(q4_reflex_backend_t req) {
+    const q4_reflex_backend_t max_be = q4_reflex_detect_backend();
+    if ((int)req < (int)Q4_RF_BACKEND_SCALAR) return Q4_RF_BACKEND_SCALAR;
+    if ((int)req > (int)max_be) return max_be;
+    return req;
 }
 
 /* =========================================================================
@@ -205,6 +240,10 @@ void q4_rf_sha256_update(q4_rf_sha256_ctx_t *ctx, const void *data, size_t len) 
 
 void q4_rf_sha256_final(q4_rf_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
     if (!ctx || !out_digest) return;
+    if (ctx->buf_len >= 64u) {
+        memset(out_digest, 0, 32u);
+        return;
+    }
     const uint64_t bit_len = ctx->total_bytes * 8ULL;
     ctx->buf[ctx->buf_len++] = 0x80u;
     if (ctx->buf_len > 56u) {
@@ -233,23 +272,25 @@ void q4_rf_sha256_buf(const void *data, size_t len, uint8_t out_digest[32], bool
     q4_rf_sha256_final(&ctx, out_digest);
 }
 
-uint32_t q4_rf_crc32(uint32_t crc_init, const void *data, size_t len) {
-    static uint32_t tbl[256];
-    static _Atomic bool tbl_ready = false;
-    if (!atomic_load_explicit(&tbl_ready, memory_order_acquire)) {
-        for (uint32_t i = 0u; i < 256u; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) {
-                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
-            }
-            tbl[i] = c;
+static uint32_t       g_rf_crc32_tbl[256];
+static pthread_once_t g_rf_crc32_once = PTHREAD_ONCE_INIT;
+
+static void rf_init_crc32_tbl(void) {
+    for (uint32_t i = 0u; i < 256u; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
         }
-        atomic_store_explicit(&tbl_ready, true, memory_order_release);
+        g_rf_crc32_tbl[i] = c;
     }
+}
+
+uint32_t q4_rf_crc32(uint32_t crc_init, const void *data, size_t len) {
+    pthread_once(&g_rf_crc32_once, rf_init_crc32_tbl);
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = ~crc_init;
     for (size_t i = 0u; i < len; i++) {
-        crc = tbl[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8u);
+        crc = g_rf_crc32_tbl[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8u);
     }
     return ~crc;
 }
@@ -456,8 +497,7 @@ q4_rf_tpool_t *q4_rf_tpool_create(uint32_t num_threads,
     atomic_init(&pool->affinity_mask, eff_mask);
     atomic_init(&pool->affinity_gen, 1u);
 
-    rf_apply_thread_affinity(eff_mask);
-
+    /* Pin ONLY pool worker threads; never hijack the caller thread's CPU affinity. */
     const uint32_t nw = (num_threads > 1u) ? (num_threads - 1u) : 0u;
     for (uint32_t i = 0u; i < nw; i++) {
         rf_worker_arg_t *wa = (rf_worker_arg_t *)malloc(sizeof(*wa));
@@ -500,7 +540,7 @@ int q4_rf_tpool_set_affinity(q4_rf_tpool_t *pool,
     const uint64_t eff = rf_resolve_core_mask(core_affinity_mask);
     atomic_store_explicit(&pool->affinity_mask, eff, memory_order_release);
     atomic_fetch_add_explicit(&pool->affinity_gen, 1u, memory_order_release);
-    rf_apply_thread_affinity(eff);
+    /* Only worker threads adopt the updated affinity mask on dispatch; caller affinity untouched. */
     if (out_applied_mask) *out_applied_mask = eff;
     return Q4_RF_OK;
 }
@@ -570,10 +610,16 @@ static inline uint8_t rf_clamp_u4(int32_t v) {
     return (uint8_t)v;
 }
 
+static inline float rf_load_f32_unaligned(const uint8_t *p) {
+    float v = 0.0f;
+    memcpy(&v, p, sizeof(float));
+    return v;
+}
+
 int q4_rf_quantize_q8_row(const float *w_f32, uint32_t rows, uint32_t cols, uint8_t *dst) {
     if (!w_f32 || !dst || rows == 0u || cols == 0u) return Q4_RF_ERR_ARG;
-    int8_t *q = (int8_t *)dst;
-    float  *s = (float *)(dst + (size_t)rows * (size_t)cols);
+    int8_t  *q  = (int8_t *)dst;
+    uint8_t *sb = dst + (size_t)rows * (size_t)cols;
     for (uint32_t r = 0u; r < rows; r++) {
         const float *src = w_f32 + (size_t)r * cols;
         int8_t      *qr  = q + (size_t)r * cols;
@@ -584,7 +630,7 @@ int q4_rf_quantize_q8_row(const float *w_f32, uint32_t rows, uint32_t cols, uint
         }
         const float sc  = amax / 127.0f;
         const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-        s[r] = sc;
+        memcpy(sb + (size_t)r * sizeof(float), &sc, sizeof(float));
         for (uint32_t c = 0u; c < cols; c++) {
             qr[c] = rf_clamp_i8((int32_t)lrintf(src[c] * inv));
         }
@@ -671,9 +717,9 @@ int q4_rf_dequantize_row(uint32_t qtype, const uint8_t *w_data, uint32_t row,
             return Q4_RF_OK;
         }
         case Q4_RF_QT_Q8_ROW: {
-            const int8_t *q  = (const int8_t *)w_data + (size_t)row * cols;
-            const float  *sc = (const float *)(w_data + (size_t)rows * (size_t)cols);
-            const float   s  = sc[row];
+            const int8_t  *q  = (const int8_t *)w_data + (size_t)row * cols;
+            const uint8_t *sb = w_data + (size_t)rows * (size_t)cols;
+            const float    s  = rf_load_f32_unaligned(sb + (size_t)row * sizeof(float));
             for (uint32_t c = 0u; c < cols; c++) out_f32[c] = (float)q[c] * s;
             return Q4_RF_OK;
         }
@@ -877,6 +923,47 @@ static void rf_unpack_w4_group8(const uint8_t *w_base, size_t row_stride,
         }
     }
 }
+
+/* Baseline ARMv8.0-A NEON (vmull_s8 + vpadalq_s16) int8 dot product: 0 SDOT/I8MM/FP16 ops */
+static inline int32_t rf_dot_i8_neon_v80(const int8_t *a, const int8_t *b, uint32_t K) {
+    int32x4_t acc0 = vdupq_n_s32(0);
+    int32x4_t acc1 = vdupq_n_s32(0);
+    uint32_t k = 0u;
+    for (; k + 16u <= K; k += 16u) {
+        const int8x16_t va = vld1q_s8(a + k);
+        const int8x16_t vb = vld1q_s8(b + k);
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(va),  vget_low_s8(vb)));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(va), vget_high_s8(vb)));
+    }
+    int32_t sum = vaddvq_s32(vaddq_s32(acc0, acc1));
+    for (; k < K; k++) {
+        sum += (int32_t)a[k] * (int32_t)b[k];
+    }
+    return sum;
+}
+
+/* Baseline ARMv8.0-A NEON (vmull_s8 + vpadalq_s16) W4 nibble-group dot product
+ * for half = 16 (Q4_0) or half = 32 (W4_G64) packed bytes. */
+static inline int32_t rf_dot_w4_group_neon_v80(const uint8_t *qs,
+                                               const int8_t *ag,
+                                               uint32_t half) {
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  off8    = vdupq_n_s8(8);
+    int32x4_t acc0 = vdupq_n_s32(0);
+    int32x4_t acc1 = vdupq_n_s32(0);
+    for (uint32_t i = 0u; i < half; i += 16u) {
+        const uint8x16_t packed = vld1q_u8(qs + i);
+        const int8x16_t w_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask_lo)), off8);
+        const int8x16_t w_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), off8);
+        const int8x16_t a_lo = vld1q_s8(ag + i);
+        const int8x16_t a_hi = vld1q_s8(ag + i + half);
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(w_lo),  vget_low_s8(a_lo)));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(w_lo), vget_high_s8(a_lo)));
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(w_hi),  vget_low_s8(a_hi)));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(w_hi), vget_high_s8(a_hi)));
+    }
+    return vaddvq_s32(vaddq_s32(acc0, acc1));
+}
 #endif
 
 typedef struct rf_lin_job {
@@ -896,6 +983,9 @@ typedef struct rf_lin_job {
 static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
     const rf_lin_job_t *j = (const rf_lin_job_t *)arg;
     const uint32_t M = j->M, N = j->N, K = j->K;
+    /* Clamp requested backend against runtime hardware capabilities to prevent SIGILL */
+    const q4_reflex_backend_t eff_be = rf_clamp_backend(j->backend);
+    (void)eff_be;
 
     /* Partition output rows [n0 .. n1) in multiples of 8 (or 4 for M=1) */
     const uint32_t gran = (M == 1u) ? 4u : 8u;
@@ -938,37 +1028,44 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
     }
 
     if (j->qtype == Q4_RF_QT_Q8_ROW) {
-        const int8_t *Wq = (const int8_t *)j->W;
-        const float  *Ws = (const float *)(j->W + (size_t)N * (size_t)K);
-        const int8_t *Aq = j->scratch->a_q8;
-        const float  *As = j->scratch->a_scales;
+        const int8_t  *Wq  = (const int8_t *)j->W;
+        const uint8_t *Wsb = j->W + (size_t)N * (size_t)K;
+        const int8_t  *Aq  = j->scratch->a_q8;
+        const float   *As  = j->scratch->a_scales;
 
         if (M == 1u) {
             uint32_t n = n0;
 #if defined(__aarch64__)
-            if (j->backend >= Q4_RF_BACKEND_ARM64_SDOT && (K & 15u) == 0u) {
+            if (eff_be >= Q4_RF_BACKEND_ARM64_SDOT && (K & 15u) == 0u) {
                 const uint32_t kb16 = K / 16u;
                 for (; n + 4u <= n1; n += 4u) {
+                    float ws4[4];
+                    memcpy(ws4, Wsb + (size_t)n * sizeof(float), sizeof(ws4));
                     q4rf_gemv_q8_sdot_aarch64(Wq + (size_t)n * K, (size_t)K,
-                                              Aq, kb16, As[0], Ws + n,
+                                              Aq, kb16, As[0], ws4,
                                               j->Y + n, j->accum ? 1u : 0u);
                 }
             }
 #endif
             for (; n < n1; n++) {
                 const int8_t *wr = Wq + (size_t)n * K;
+#if defined(__aarch64__)
+                int32_t acc = rf_dot_i8_neon_v80(Aq, wr, K);
+#else
                 int32_t acc = 0;
                 for (uint32_t k = 0u; k < K; k++) acc += (int32_t)Aq[k] * (int32_t)wr[k];
-                float v = (float)acc * (As[0] * Ws[n]);
+#endif
+                const float ws_n = rf_load_f32_unaligned(Wsb + (size_t)n * sizeof(float));
+                float v = (float)acc * (As[0] * ws_n);
                 j->Y[n] = j->accum ? (j->Y[n] + v) : v;
             }
             return;
         }
 
-        /* M >= 2: 8x8 tiled SMMLA / SDOT on ARM64, exact scalar on x86_64 */
+        /* M >= 2: 8x8 tiled SMMLA / SDOT on ARM64, ARMv8.0-A NEON or exact scalar fallback */
 #if defined(__aarch64__)
-        if (j->backend >= Q4_RF_BACKEND_ARM64_SDOT) {
-            const uint32_t kp = (j->backend == Q4_RF_BACKEND_ARM64_I8MM)
+        if (eff_be >= Q4_RF_BACKEND_ARM64_SDOT) {
+            const uint32_t kp = (eff_be == Q4_RF_BACKEND_ARM64_I8MM)
                               ? ((K + 7u) & ~7u) : ((K + 3u) & ~3u);
             const size_t tb_off = (size_t)(tid % j->scratch->max_threads) * j->scratch->tile_stride;
             int8_t *a_pk = j->scratch->tile_bufs + tb_off;
@@ -979,15 +1076,17 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
             for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
                 const uint32_t mb = (m0 + 8u <= M) ? 8u : (M - m0);
                 for (uint32_t r = 0u; r < 8u; r++) a_sc8[r] = (r < mb) ? As[m0 + r] : 0.0f;
-                if (j->backend == Q4_RF_BACKEND_ARM64_I8MM) {
+                if (eff_be == Q4_RF_BACKEND_ARM64_I8MM) {
                     rf_pack_tile_smmla(Aq + (size_t)m0 * j->K_pad, j->K_pad, mb, K, kp, a_pk);
                 } else {
                     rf_pack_tile_sdot(Aq + (size_t)m0 * j->K_pad, j->K_pad, mb, K, kp, a_pk);
                 }
                 for (uint32_t nn = n0; nn < n1; nn += 8u) {
                     const uint32_t nb = (nn + 8u <= n1) ? 8u : (n1 - nn);
-                    for (uint32_t c = 0u; c < 8u; c++) b_sc8[c] = (c < nb) ? Ws[nn + c] : 0.0f;
-                    if (j->backend == Q4_RF_BACKEND_ARM64_I8MM) {
+                    for (uint32_t c = 0u; c < 8u; c++) {
+                        b_sc8[c] = (c < nb) ? rf_load_f32_unaligned(Wsb + (size_t)(nn + c) * sizeof(float)) : 0.0f;
+                    }
+                    if (eff_be == Q4_RF_BACKEND_ARM64_I8MM) {
                         rf_pack_tile_smmla(Wq + (size_t)nn * K, K, nb, K, kp, b_pk);
                         q4rf_gemm_i8_smmla_aarch64(a_pk, b_pk, c_tile, kp / 8u, 8u, a_sc8, b_sc8, 0u);
                     } else {
@@ -1014,9 +1113,14 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
             float        *yr = j->Y + (size_t)m * N;
             for (uint32_t n = n0; n < n1; n++) {
                 const int8_t *wr = Wq + (size_t)n * K;
+#if defined(__aarch64__)
+                int32_t acc = rf_dot_i8_neon_v80(ar, wr, K);
+#else
                 int32_t acc = 0;
                 for (uint32_t k = 0u; k < K; k++) acc += (int32_t)ar[k] * (int32_t)wr[k];
-                float v = (float)acc * (as * Ws[n]);
+#endif
+                const float ws_n = rf_load_f32_unaligned(Wsb + (size_t)n * sizeof(float));
+                float v = (float)acc * (as * ws_n);
                 yr[n] = j->accum ? (yr[n] + v) : v;
             }
         }
@@ -1036,7 +1140,7 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
     if (M == 1u) {
         uint32_t n = n0;
 #if defined(__aarch64__)
-        if (j->backend >= Q4_RF_BACKEND_ARM64_SDOT) {
+        if (eff_be >= Q4_RF_BACKEND_ARM64_SDOT) {
             if (is_g64) {
                 for (; n + 4u <= n1; n += 4u) {
                     q4rf_gemv_w4g64_sdot_aarch64(j->W + (size_t)n * rstr, rstr,
@@ -1058,12 +1162,16 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
                 const float    dw  = q4_rf_fp16_to_f32(d16);
                 const uint8_t *qs  = p + 2u;
                 const int8_t  *ag  = Aq + (size_t)g * grp;
+#if defined(__aarch64__)
+                int32_t isum = rf_dot_w4_group_neon_v80(qs, ag, half);
+#else
                 int32_t isum = 0;
                 for (uint32_t i = 0u; i < half; i++) {
                     const int32_t w0 = (int32_t)(qs[i] & 0x0Fu) - 8;
                     const int32_t w1 = (int32_t)(qs[i] >> 4u)   - 8;
                     isum += w0 * (int32_t)ag[i] + w1 * (int32_t)ag[i + half];
                 }
+#endif
                 acc += (float)isum * (dw * As[g]);
                 p += blk_sz;
             }
@@ -1072,9 +1180,9 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
         return;
     }
 
-    /* M >= 2: group-wise L1D-resident 8x8 SMMLA / SDOT on ARM64, exact scalar on x86_64 */
+    /* M >= 2: group-wise L1D-resident 8x8 SMMLA / SDOT on ARM64, ARMv8.0-A NEON or exact scalar fallback */
 #if defined(__aarch64__)
-    if (j->backend >= Q4_RF_BACKEND_ARM64_SDOT) {
+    if (eff_be >= Q4_RF_BACKEND_ARM64_SDOT) {
         int8_t a_raw[8u * 64u];
         int8_t b_raw[8u * 64u];
         int8_t a_pk[8u * 64u];
@@ -1099,7 +1207,7 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
                     }
                     rf_unpack_w4_group8(j->W + (size_t)nn * rstr, rstr, nb, grp, g, b_raw, b_sc8);
                     const uint32_t do_acc = (g > 0u) ? 1u : 0u;
-                    if (j->backend == Q4_RF_BACKEND_ARM64_I8MM) {
+                    if (eff_be == Q4_RF_BACKEND_ARM64_I8MM) {
                         rf_pack_tile_smmla(a_raw, grp, 8u, grp, grp, a_pk);
                         rf_pack_tile_smmla(b_raw, grp, 8u, grp, grp, b_pk);
                         q4rf_gemm_i8_smmla_aarch64(a_pk, b_pk, c_tile, grp / 8u, 8u, a_sc8, b_sc8, do_acc);
@@ -1135,12 +1243,16 @@ static void rf_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
                 const float    dw  = q4_rf_fp16_to_f32(d16);
                 const uint8_t *qs  = p + 2u;
                 const int8_t  *ag  = ar + (size_t)g * grp;
+#if defined(__aarch64__)
+                int32_t isum = rf_dot_w4_group_neon_v80(qs, ag, half);
+#else
                 int32_t isum = 0;
                 for (uint32_t i = 0u; i < half; i++) {
                     const int32_t w0 = (int32_t)(qs[i] & 0x0Fu) - 8;
                     const int32_t w1 = (int32_t)(qs[i] >> 4u)   - 8;
                     isum += w0 * (int32_t)ag[i] + w1 * (int32_t)ag[i + half];
                 }
+#endif
                 acc += (float)isum * (dw * sr[g]);
                 p += blk_sz;
             }
@@ -1191,7 +1303,7 @@ int q4_rf_linear(q4_rf_tpool_t *pool,
     }
 
     rf_lin_job_t job;
-    job.backend = backend;
+    job.backend = rf_clamp_backend(backend);
     job.scratch = scratch;
     job.X       = X;
     job.qtype   = qtype;
@@ -1903,3 +2015,7 @@ void q4_rf_gdn_step_f32(float *S_mat,
                         conv_w, ssm_a, dt_bias, ssm_norm, out_y, tmp_h,
                         1u, hk, hv, dk, dv, conv_k, eps, gate_sigmoid, pair_grouped);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

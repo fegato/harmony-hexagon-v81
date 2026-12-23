@@ -25,12 +25,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-MODULES="host,img,ocr,reflex,audio"
+MODULES="host,img,ocr,reflex,audio,tools,dsp"
 RUN_SANITIZER=1
 RUN_CBMC=1
 RUN_ANALYZER=1
 USE_DOCKER=1
-STRICT_HIGH_BUGS=0
+STRICT_HIGH_BUGS=1
 CBMC_TIMEOUT=45
 DOCKER_IMAGE="${HARMONY_TOOLCHAIN_IMAGE:-ghcr.io/snapdragon-toolchain/arm64-android:v0.8}"
 CBMC_DOCKER_IMAGE="${HARMONY_CBMC_IMAGE:-ubuntu:24.04}"
@@ -49,6 +49,7 @@ while [[ $# -gt 0 ]]; do
         --cbmc-timeout)     CBMC_TIMEOUT="$2"; shift 2 ;;
         --no-docker)        USE_DOCKER=0; shift ;;
         --strict-high)      STRICT_HIGH_BUGS=1; shift ;;
+        --no-strict-high)   STRICT_HIGH_BUGS=0; shift ;;
         --keep-tmp)         KEEP_TMP=1; shift ;;
         --jobs)             JOBS="$2"; shift 2 ;;
         -h|--help)
@@ -173,7 +174,10 @@ if [[ "${RUN_SANITIZER}" == "1" ]]; then
         "${SAN_CC}" -std=c11 -O1 -g -Wall -Wextra -Werror \
             ${SAN_EXTRA} \
             -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/src_audio" \
-            "${ROOT_DIR}/tests/formal/cbmc_contracts.c" -lm -o "${SAN_BIN}" \
+            -I"${ROOT_DIR}/src_reflex" -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+            "${ROOT_DIR}/tests/formal/cbmc_contracts.c" \
+            "${ROOT_DIR}/src_audio/q4_audio_loader.c" \
+            -pthread -lm -o "${SAN_BIN}" \
             > "${TMP_DIR}/san_build.log" 2>&1
         BRC=$?
         set -e
@@ -239,7 +243,9 @@ if [[ "${RUN_CBMC}" == "1" ]]; then
             set +e
             timeout "${CBMC_TIMEOUT}" "${CBMC_BIN}" \
                 "${ROOT_DIR}/tests/formal/cbmc_contracts.c" \
+                "${ROOT_DIR}/src_audio/q4_audio_loader.c" \
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/src_audio" \
+                -I"${ROOT_DIR}/src_reflex" -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
                 --function "${fn}" \
                 --bounds-check --pointer-check --div-by-zero-check \
                 --signed-overflow-check --unsigned-overflow-check \
@@ -268,15 +274,33 @@ if [[ "${RUN_CBMC}" == "1" ]]; then
 fi
 
 # -------------------------------------------------------------------------
-# Stage 3: Clang Static Analyzer (`clang --analyze`) Across All 5 C11 Modules
+# Stage 3: Static Analyzer (`clang --analyze`, with `gcc -fanalyzer` fallback)
 # -------------------------------------------------------------------------
 if [[ "${RUN_ANALYZER}" == "1" ]]; then
     echo ""
-    echo "--- [Stage 3/3] Clang Static Analyzer (clang --analyze -Xanalyzer -analyzer-output=text) ---"
-    if [[ -z "${CLANG_BIN}" ]]; then
-        echo "[FAIL] clang not found — cannot run Clang Static Analyzer!"
-        TOTAL_FAILS=$((TOTAL_FAILS + 1))
+    ANALYZER_MODE=""
+    ARRAY_BOUND_CHECKER=""
+    if [[ -n "${CLANG_BIN}" ]]; then
+        ANALYZER_MODE="clang"
+        _chk_std="$("${CLANG_BIN}" -cc1 -analyzer-checker-help 2>/dev/null || true)"
+        _chk_alpha="$("${CLANG_BIN}" -cc1 -analyzer-checker-help-alpha 2>/dev/null || true)"
+        if grep -q "security\.ArrayBound" <<< "${_chk_std}"; then
+            ARRAY_BOUND_CHECKER=",security.ArrayBound"
+        elif grep -q "alpha\.security\.ArrayBoundV2" <<< "${_chk_alpha}"; then
+            ARRAY_BOUND_CHECKER=",alpha.security.ArrayBoundV2"
+        elif grep -q "alpha\.security\.ArrayBound" <<< "${_chk_alpha}"; then
+            ARRAY_BOUND_CHECKER=",alpha.security.ArrayBound"
+        fi
+        echo "--- [Stage 3/3] Clang Static Analyzer (core,unix,security,deadcode${ARRAY_BOUND_CHECKER}; STRICT_HIGH_BUGS=${STRICT_HIGH_BUGS}) ---"
+    elif [[ -n "${GCC_BIN}" ]]; then
+        ANALYZER_MODE="gcc"
+        echo "--- [Stage 3/3] GCC Static Analyzer (-fanalyzer fallback; STRICT_HIGH_BUGS=${STRICT_HIGH_BUGS}) ---"
     else
+        echo "[FAIL] Neither clang nor gcc found — cannot run Static Analyzer!"
+        TOTAL_FAILS=$((TOTAL_FAILS + 1))
+    fi
+
+    if [[ -n "${ANALYZER_MODE}" ]]; then
         # Prepare out-of-tree web_index_hex.h for src/
         GEN_INC="${TMP_DIR}/gen_inc"
         mkdir -p "${GEN_INC}"
@@ -335,12 +359,19 @@ PYEOF
                 local rc_file="${mod_dir}/${base}.rc"
                 (
                     set +e
-                    # shellcheck disable=SC2086
-                    "${CLANG_BIN}" --analyze \
-                        -Xanalyzer -analyzer-output=text \
-                        -Xanalyzer -analyzer-checker=core,unix,security,deadcode \
-                        ${cflags} "${s}" -o "${mod_dir}/${base}.plist" \
-                        > "${out_log}" 2>&1
+                    if [[ "${ANALYZER_MODE}" == "clang" ]]; then
+                        # shellcheck disable=SC2086
+                        "${CLANG_BIN}" --analyze \
+                            -Xanalyzer -analyzer-output=text \
+                            -Xanalyzer "-analyzer-checker=core,unix,security,deadcode${ARRAY_BOUND_CHECKER}" \
+                            ${cflags} "${s}" -o "${mod_dir}/${base}.plist" \
+                            > "${out_log}" 2>&1
+                    else
+                        # shellcheck disable=SC2086
+                        "${GCC_BIN}" -fanalyzer -c -o /dev/null \
+                            ${cflags} "${s}" \
+                            > "${out_log}" 2>&1
+                    fi
                     echo "$?" > "${rc_file}"
                 ) &
                 pids+=($!)
@@ -354,17 +385,17 @@ PYEOF
             done
 
             # Aggregate findings cleanly via Python
-            python3 -B - "${mod_name}" "${mod_dir}" "${ROOT_DIR}" "${STRICT_HIGH_BUGS}" <<'PYEOF'
+            python3 -B - "${mod_name}" "${mod_dir}" "${ROOT_DIR}" "${STRICT_HIGH_BUGS}" "${ANALYZER_MODE}" <<'PYEOF'
 import collections, os, re, sys
 
-mod_name, mod_dir, root_dir, strict_high = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+mod_name, mod_dir, root_dir, strict_high, mode = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
 logs = sorted(f for f in os.listdir(mod_dir) if f.endswith(".log"))
 compile_errs = 0
 total_warns = 0
 by_checker = collections.Counter()
 high_findings = []
 
-HIGH_PREFIXES = (
+CLANG_HIGH_PREFIXES = (
     "core.NullDereference",
     "core.DivideZero",
     "core.UndefinedBinaryOperatorResult",
@@ -375,7 +406,17 @@ HIGH_PREFIXES = (
     "unix.MismatchedDeallocator",
     "security.insecureAPI.strcpy",
     "security.insecureAPI.gets",
+    "security.ArrayBound",
     "alpha.security.ArrayBound",
+)
+GCC_HIGH_PREFIXES = (
+    "-Wanalyzer-null-dereference",
+    "-Wanalyzer-use-after-free",
+    "-Wanalyzer-double-free",
+    "-Wanalyzer-out-of-bounds",
+    "-Wanalyzer-malloc-leak",
+    "-Wanalyzer-use-of-uninitialized-value",
+    "-Wanalyzer-shift-count-overflow",
 )
 
 warn_re = re.compile(r'^(.+?):(\d+):(\d+): warning: (.+?) \[([^\]]+)\]$')
@@ -387,7 +428,7 @@ for lf in logs:
     txt = open(os.path.join(mod_dir, lf), "r", encoding="utf-8", errors="replace").read()
     if rc != 0:
         compile_errs += 1
-        print(f"  [ERR] {mod_name}/{base} failed clang --analyze (rc={rc})")
+        print(f"  [ERR] {mod_name}/{base} failed {mode} analyzer (rc={rc})")
         for line in txt.splitlines()[:10]:
             print("       ", line)
         continue
@@ -396,22 +437,27 @@ for lf in logs:
         if not m:
             continue
         fpath, lno, col, msg, checker = m.groups()
-        # Only count static analyzer checkers (contain '.' in checker tag)
-        if "." not in checker:
-            continue
+        if mode == "clang":
+            if "." not in checker:
+                continue
+            is_high = any(checker.startswith(p) for p in CLANG_HIGH_PREFIXES)
+        else:
+            if not checker.startswith("-Wanalyzer-"):
+                continue
+            is_high = any(checker.startswith(p) for p in GCC_HIGH_PREFIXES)
         total_warns += 1
         by_checker[checker] += 1
         rel = os.path.relpath(fpath, root_dir).replace("\\", "/") if fpath.startswith(root_dir) else fpath
-        if any(checker.startswith(p) for p in HIGH_PREFIXES):
+        if is_high:
             high_findings.append(f"{rel}:{lno}:{col} [{checker}] {msg}")
 
 top_str = ", ".join(f"{k}={v}" for k, v in by_checker.most_common(6)) or "none"
 status = "FAIL" if (compile_errs > 0 or (strict_high and len(high_findings) > 0)) else "PASS"
 print(f"  [{status}] {mod_name:6s} | TUs={len(logs):2d} | compile_errs={compile_errs} | analyzer_warns={total_warns:3d} | high={len(high_findings):2d} | checkers: {top_str}")
-for hf in high_findings[:15]:
+for hf in high_findings[:60]:
     print(f"    [HIGH] {hf}")
-if len(high_findings) > 15:
-    print(f"    ... ({len(high_findings) - 15} more high findings; see {mod_dir})")
+if len(high_findings) > 60:
+    print(f"    ... ({len(high_findings) - 60} more high findings; see {mod_dir})")
 sys.exit(1 if status == "FAIL" else 0)
 PYEOF
         }
@@ -454,6 +500,48 @@ PYEOF
             [[ -f "${ROOT_DIR}/src_audio/q4_audio_cli.c" ]] && AUDIO_SRCS+=("${ROOT_DIR}/src_audio/q4_audio_cli.c")
             AUDIO_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_audio"
             run_module_analyze "audio" "${AUDIO_FLAGS}" "${AUDIO_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
+        fi
+
+        if module_enabled "tools"; then
+            TOOLS_SRCS=()
+            for tf in \
+                "${ROOT_DIR}/tools/q4_recv.c" \
+                "${ROOT_DIR}/tools/q4_fastrecv.c" \
+                "${ROOT_DIR}/tools/pack_engram.c" \
+                "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c"; do
+                [[ -f "${tf}" ]] && TOOLS_SRCS+=("${tf}")
+            done
+            if [[ ${#TOOLS_SRCS[@]} -gt 0 ]]; then
+                TOOLS_FLAGS="-std=c11 -O1 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/tools -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
+                run_module_analyze "tools" "${TOOLS_FLAGS}" "${TOOLS_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
+            fi
+        fi
+
+        if module_enabled "dsp"; then
+            DSP_SRCS=()
+            for df in \
+                "${ROOT_DIR}/dsp/deltanet_hmx.c" \
+                "${ROOT_DIR}/dsp/moe_fused.c" \
+                "${ROOT_DIR}/dsp/q4_dequant_ref.c" \
+                "${ROOT_DIR}/dsp/q4_engine.c" \
+                "${ROOT_DIR}/dsp/q4_fitq_ops.c" \
+                "${ROOT_DIR}/dsp/q4_iq_tables.c" \
+                "${ROOT_DIR}/dsp/q4_matmul.c" \
+                "${ROOT_DIR}/dsp/qsa_attn.c" \
+                "${ROOT_DIR}/dsp/spec_dfly2.c" \
+                "${ROOT_DIR}/dsp/spec_draft.c" \
+                "${ROOT_DIR}/dsp/vision_vit.c" \
+                "${ROOT_DIR}/dsp_img/img_attn.c" \
+                "${ROOT_DIR}/dsp_img/img_gemm.c" \
+                "${ROOT_DIR}/dsp_img/img_ocr_reader.c" \
+                "${ROOT_DIR}/dsp_img/img_s3_block.c" \
+                "${ROOT_DIR}/dsp_img/img_video_dit.c"; do
+                [[ -f "${df}" ]] && DSP_SRCS+=("${df}")
+            done
+            if [[ ${#DSP_SRCS[@]} -gt 0 ]]; then
+                DSP_FLAGS="-std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DQ4_HOST_REF -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/dsp_img -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
+                run_module_analyze "dsp" "${DSP_FLAGS}" "${DSP_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
+            fi
         fi
     fi
 fi

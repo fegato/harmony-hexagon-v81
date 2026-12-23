@@ -38,7 +38,7 @@
 | Harmony RAM Tier | Definition & Engine Behavior | `SM8850` (`v81`) | `SM8845` (`v81`) | `SM8750` (`v79`) | **Total Entries** |
 |---|---|---:|---:|---:|---:|
 | **`16 GB / 24 GB` Recommended** *(Flagship Mode)* | Models offering verified **`16 GB`** and/or **`24 GB`** trims (`>= 14.5 GiB` `MemTotal` -> `100%`-RAM trunk + in-RAM `Q4PC` LRU + optional Calibrated Top-16) | 47 | 11 | 58 | **116** |
-| **`12 GB`-Only Supported** *(Compact Packaging Mode)* | Models capped at **`12 GB`** RAM max (`>= 9.2 GiB` `MemTotal` -> UFS expert streaming + `Q4E3` Engram + `8K` KV; disable OEM Virtual RAM Expansion) | 4 | 4 | 5 | **13** |
+| **`12 GB`-Only Supported** *(Compact Packaging Mode)* | Models capped at **`12 GB`** RAM max (`>= 10,000 MiB` runtime `MIN_REQUIRED_RAM_BYTES` -> UFS expert streaming + `Q4E3` Engram + `8K` KV; disable OEM Virtual RAM Expansion) | 4 | 4 | 5 | **13** |
 | **Total Verified Tier 1 Entries** | Spanning **23 OEMs/brands** and **155+ named regional/edition SKUs** worldwide (`0` `< 12 GB`-only entries!) | **51** | **15** | **63** | **129** |
 
 > **Active-Fan Sustained-NPU Highlights:** Across all 129 Tier 1 devices, **22 models integrate a built-in internal active cooling fan** (RedMagic 11 Pro/Pro+/11S Pro/11S Pro+/10 Pro/10 Pro+/10S Pro/10S Pro+/11 Air, RedMagic Astra / Astra 2, iQOO 15 Ultra, iQOO Neo 12, iQOO Pad Pro 8.8, Honor Win / Win RT / WIN Pad, OnePlus Ace 7 / Ace 7 Pro, AYN Odin 3 / Odin 3 Portal, and AYANEO KONKR Pocket FIT Elite; plus ASUS ROG Phone 9 Pro with AeroActive Cooler X) — delivering minimal-to-zero Hexagon thermal throttling during prolonged `Qwen4-35B-A3B` prefill and decode!
@@ -340,7 +340,7 @@ Harmony `v3.0.0` ships a forward-compatible **`libq4_dsp_skel_v85.so`** (`e_flag
 - **`SM8975` (Snapdragon 8 Elite Extreme Gen 6):** **Xiaomi 18 Pro Max**, **OnePlus 16**, **RedMagic 12 Pro / 12 Pro+**, **iQOO 16**, **iQOO Pad Ultra**, **Honor Magic9 Pro Max**, **Honor Win 2**, **Motorola Signature 27**.
 
 ### 6.7 Mandatory `< 12 GB` Base-Trim Exclusion Watchlist
-The following **17 Tier 1 models** sell an **`8 GB` base trim** alongside valid `12 GB / 16 GB / 24 GB` trims. Harmony **permanently excludes every `8 GB` SKU** (`ram-min-bytes="9216000000"` on Google Play):
+The following **17 Tier 1 models** sell an **`8 GB` base trim** alongside valid `12 GB / 16 GB / 24 GB` trims. Harmony **permanently excludes every `8 GB` SKU** via Play Console Device Catalog exclusions and the runtime `MIN_REQUIRED_RAM_BYTES = 10_485_760_000L` (`10,000 MiB`) floor in `harmony-android`:
 `Honor WIN Pad`, `iQOO Pad Pro 8.8`, `vivo Pad 6 Pro / iQOO Pad 6 Pro`, `OnePlus Pad 4 / Pad 3 Pro`, `OPPO Pad 5 Pro`, `iQOO Z12 Turbo`, `Motorola Edge Max`, `vivo X300 FE`, `Honor MagicPad 3 (12.3")`, `Xiaomi Pad 9 Pro`, `OPPO Pad Mini`, `Lenovo Legion Y900 13"`, `Lenovo Yoga Tab Plus Gen 2`, `OnePlus Pad 2 Pro (CN) / OPPO Pad 4 Pro`, `Xiaomi Pad 8 Pro`, `AYN Odin 3 (Base)`, and `KONKR Pocket FIT Elite (8 GB)`.
 
 ---

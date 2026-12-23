@@ -28,6 +28,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #define QWEN3_TE_DIM       2560u
 #define QWEN3_TE_MLP_DIM   9728u
 #define QWEN3_TE_HEADS     32u
@@ -62,14 +68,44 @@ int q4_img_qwen3_bpe_encode_padded(const char *tokenizer_json_path,
     if (out_n_valid) *out_n_valid = 0u;
     if (!out_ids || !out_n_valid) return Q4_IMG_ERR_ARG;
 
-    char formatted[4096];
-    int rc = q4_img_qwen3_format_prompt(prompt, formatted, sizeof(formatted));
-    if (rc != Q4_IMG_OK) return rc;
+    /* Encode prefix, raw user prompt, and suffix as 3 separate segments (#116):
+     * - User prompt uses allow_special=false -> zero control-token injection
+     * - No fixed 4096B stack buffer -> arbitrary UTF-8 prompt lengths succeed
+     * - Truncates user tokens to preserve room for closing suffix within 512 tokens */
+    static const char k_prefix[] = "<|im_start|>user\n";
+    static const char k_suffix[] =
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
-    uint32_t n_valid = 0u;
-    rc = q4_img_bpe_encode_ex(tokenizer_json_path, formatted, true,
-                              out_ids, Q4_IMG_QWEN3_MAX_SEQ_LEN, &n_valid);
+    int32_t  pref_ids[64];
+    int32_t  suff_ids[64];
+    uint32_t n_pref = 0u;
+    uint32_t n_suff = 0u;
+
+    int rc = q4_img_bpe_encode_segment(tokenizer_json_path, k_prefix, true, true,
+                                       pref_ids, 64u, &n_pref);
     if (rc != Q4_IMG_OK) return rc;
+    rc = q4_img_bpe_encode_segment(tokenizer_json_path, k_suffix, true, true,
+                                   suff_ids, 64u, &n_suff);
+    if (rc != Q4_IMG_OK) return rc;
+    if (n_pref + n_suff > Q4_IMG_QWEN3_MAX_SEQ_LEN) return Q4_IMG_ERR_FORMAT;
+
+    const uint32_t user_budget = Q4_IMG_QWEN3_MAX_SEQ_LEN - n_pref - n_suff;
+    uint32_t n_user = 0u;
+    const char *user_text = prompt ? prompt : "";
+    if (user_text[0] != '\0' && user_budget > 0u) {
+        rc = q4_img_bpe_encode_segment(tokenizer_json_path, user_text, true, false,
+                                       out_ids + n_pref, user_budget, &n_user);
+        if (rc != Q4_IMG_OK) return rc;
+    }
+
+    if (n_pref > 0u) {
+        memcpy(out_ids, pref_ids, (size_t)n_pref * sizeof(int32_t));
+    }
+    if (n_suff > 0u) {
+        memcpy(out_ids + n_pref + n_user, suff_ids, (size_t)n_suff * sizeof(int32_t));
+    }
+
+    uint32_t n_valid = n_pref + n_user + n_suff;
     if (n_valid == 0u) {
         out_ids[0] = Q4_IMG_QWEN3_EOS_TOKEN_ID;
         n_valid = 1u;
@@ -758,3 +794,7 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
     *out_prompt_embeds = embeds;
     return Q4_IMG_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

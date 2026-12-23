@@ -39,15 +39,28 @@ void q4_img_rope3d_build_grid_tables(float *cos_out, float *sin_out,
                                      uint32_t head_dim, const uint32_t axis_pairs_opt[3],
                                      float theta) {
     if (!cos_out || !sin_out || grid_t == 0u || grid_h == 0u || grid_w == 0u ||
-        head_dim < 2u || (head_dim & 1u) != 0u) {
+        head_dim < 2u || (head_dim & 1u) != 0u || head_dim > 256u) {
         return;
     }
-    const uint32_t n_pairs = head_dim >> 1;
-    const float    th      = (theta > 0.0f) ? theta : 10000.0f;
+    const uint32_t n_pairs = head_dim >> 1; /* strictly <= 128u */
+    size_t g_th = 0u, g_tot = 0u, out_bytes = 0u;
+    if (!q4_img_mul_size((size_t)grid_t, (size_t)grid_h, &g_th) ||
+        !q4_img_mul_size(g_th, (size_t)grid_w, &g_tot) ||
+        !q4_img_f32_bytes(g_tot, (size_t)n_pairs, &out_bytes)) {
+        return;
+    }
+    const float th = (theta > 0.0f) ? theta : 10000.0f;
 
     uint32_t pt = 0u, ph = 0u, pw = 0u;
     if (axis_pairs_opt &&
-        (axis_pairs_opt[0] + axis_pairs_opt[1] + axis_pairs_opt[2] == n_pairs)) {
+        (axis_pairs_opt[0] != 0u || axis_pairs_opt[1] != 0u || axis_pairs_opt[2] != 0u)) {
+        if (axis_pairs_opt[0] > n_pairs ||
+            axis_pairs_opt[1] > n_pairs ||
+            axis_pairs_opt[2] > n_pairs ||
+            ((uint64_t)axis_pairs_opt[0] + (uint64_t)axis_pairs_opt[1] +
+             (uint64_t)axis_pairs_opt[2] != (uint64_t)n_pairs)) {
+            return;
+        }
         pt = axis_pairs_opt[0];
         ph = axis_pairs_opt[1];
         pw = axis_pairs_opt[2];
@@ -60,26 +73,25 @@ void q4_img_rope3d_build_grid_tables(float *cos_out, float *sin_out,
     }
 
     float inv_freq[128];
-    const uint32_t max_p = (n_pairs <= 128u) ? n_pairs : 128u;
-    for (uint32_t i = 0u; i < pt && i < max_p; i++) {
+    for (uint32_t i = 0u; i < pt; i++) {
         inv_freq[i] = powf(th, -2.0f * (float)i / (float)(2u * pt));
     }
-    for (uint32_t i = 0u; i < ph && (pt + i) < max_p; i++) {
+    for (uint32_t i = 0u; i < ph; i++) {
         inv_freq[pt + i] = powf(th, -2.0f * (float)i / (float)(2u * ph));
     }
-    for (uint32_t i = 0u; i < pw && (pt + ph + i) < max_p; i++) {
+    for (uint32_t i = 0u; i < pw; i++) {
         inv_freq[pt + ph + i] = powf(th, -2.0f * (float)i / (float)(2u * pw));
     }
 
-    uint32_t tok = 0u;
+    size_t tok = 0u;
     for (uint32_t t = 0u; t < grid_t; t++) {
         const float ft = (float)t;
         for (uint32_t y = 0u; y < grid_h; y++) {
             const float fy = (float)y;
             for (uint32_t x = 0u; x < grid_w; x++, tok++) {
                 const float fx = (float)x;
-                float *cp = cos_out + (size_t)tok * n_pairs;
-                float *sp = sin_out + (size_t)tok * n_pairs;
+                float *cp = cos_out + tok * (size_t)n_pairs;
+                float *sp = sin_out + tok * (size_t)n_pairs;
                 for (uint32_t i = 0u; i < pt; i++) {
                     const float a = ft * inv_freq[i];
                     cp[i] = cosf(a);
@@ -278,27 +290,62 @@ static int vid_run_adaln(q4_img_session_t *sess, float *dst, const float *x,
 
 size_t q4_img_video_dit_scratch_bytes(uint32_t n_vid, uint32_t n_ctx, uint32_t hidden_size,
                                       uint32_t ffn_dim, uint32_t head_dim, int synth_rope) {
-    if (n_vid == 0u || hidden_size == 0u || ffn_dim == 0u || head_dim < 2u) return 0u;
-    const size_t x_b   = vid_align128((size_t)n_vid * hidden_size * sizeof(float));
-    const size_t ctx_b = vid_align128((size_t)n_ctx * hidden_size * sizeof(float));
-    const size_t ff_b  = vid_align128((size_t)n_vid * ffn_dim     * sizeof(float));
-    const size_t r_b   = synth_rope
-                       ? (2u * vid_align128((size_t)n_vid * (head_dim >> 1) * sizeof(float)))
-                       : 0u;
-    const size_t persist = x_b + r_b + vid_align128((size_t)hidden_size * sizeof(float));
-    const size_t phase1  = 4u * x_b;              /* q + k + v + o */
-    const size_t phase2  = 2u * x_b + 2u * ctx_b; /* q + o + k_ctx + v_ctx */
-    const size_t phase3  = ff_b;                  /* ff_buf */
+    if (n_vid == 0u || hidden_size == 0u || ffn_dim == 0u || head_dim < 2u || head_dim > 256u) {
+        return 0u;
+    }
+    size_t raw_x = 0u, raw_ctx = 0u, raw_ff = 0u, raw_d = 0u;
+    size_t x_b = 0u, ctx_b = 0u, ff_b = 0u, d_b = 0u;
+    if (!q4_img_f32_bytes(n_vid, hidden_size, &raw_x) ||
+        !q4_img_align_size(raw_x, 128u, &x_b) ||
+        !q4_img_f32_bytes(n_ctx, hidden_size, &raw_ctx) ||
+        !q4_img_align_size(raw_ctx, 128u, &ctx_b) ||
+        !q4_img_f32_bytes(n_vid, ffn_dim, &raw_ff) ||
+        !q4_img_align_size(raw_ff, 128u, &ff_b) ||
+        !q4_img_mul_size(hidden_size, sizeof(float), &raw_d) ||
+        !q4_img_align_size(raw_d, 128u, &d_b)) {
+        return 0u;
+    }
+    size_t r_b = 0u;
+    if (synth_rope) {
+        size_t raw_r = 0u, r1 = 0u;
+        if (!q4_img_f32_bytes(n_vid, head_dim >> 1, &raw_r) ||
+            !q4_img_align_size(raw_r, 128u, &r1) ||
+            !q4_img_mul_size(2u, r1, &r_b)) {
+            return 0u;
+        }
+    }
+    /* Persistent region: x_work + x_mod + ca_gm1 + optional synthesized 3D-RoPE tables */
+    size_t persist = 0u, t0 = 0u;
+    if (!q4_img_mul_size(2u, x_b, &t0) ||
+        !q4_img_add_size(t0, r_b, &t0) ||
+        !q4_img_add_size(t0, d_b, &persist)) {
+        return 0u;
+    }
+    size_t phase1 = 0u, phase2_a = 0u, phase2_b = 0u, phase2 = 0u;
+    if (!q4_img_mul_size(4u, x_b, &phase1) ||
+        !q4_img_mul_size(2u, x_b, &phase2_a) ||
+        !q4_img_mul_size(2u, ctx_b, &phase2_b) ||
+        !q4_img_add_size(phase2_a, phase2_b, &phase2)) {
+        return 0u;
+    }
+    const size_t phase3 = ff_b;
     size_t ovl = phase1;
     if (phase2 > ovl) ovl = phase2;
     if (phase3 > ovl) ovl = phase3;
-    return persist + ovl + 1024u;
+
+    size_t total = 0u;
+    if (!q4_img_add_size(persist, ovl, &total) ||
+        !q4_img_add_size(total, 1024u, &total)) {
+        return 0u;
+    }
+    return total;
 }
 
 int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_params_t *p) {
     if (!sess || !p || p->n_vid == 0u || p->hidden_size == 0u || (p->hidden_size & 63u) != 0u ||
         p->n_heads == 0u || (p->head_dim != 64u && p->head_dim != 128u) ||
-        p->n_heads * p->head_dim != p->hidden_size || p->ffn_dim == 0u || (p->ffn_dim & 63u) != 0u ||
+        (uint64_t)p->n_heads * (uint64_t)p->head_dim != (uint64_t)p->hidden_size ||
+        p->ffn_dim == 0u || (p->ffn_dim & 63u) != 0u ||
         p->x_va == 0ULL || p->mod_va == 0ULL || p->scratch_va == 0ULL) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -322,24 +369,31 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
                                 p->ctx_va != 0ULL) ? 1 : 0;
     const int      synth_rp  = (p->cos_va == 0ULL && p->sin_va == 0ULL &&
                                 p->grid_t > 0u && p->grid_h > 0u && p->grid_w > 0u &&
+                                (uint64_t)p->grid_t * p->grid_h <= (uint64_t)S &&
                                 (uint64_t)p->grid_t * p->grid_h * p->grid_w == (uint64_t)S) ? 1 : 0;
     const uint32_t op_f      = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
 
+    if (S > UINT32_MAX / nh || (do_cross && C > UINT32_MAX / nh)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
     const size_t min_scr = q4_img_video_dit_scratch_bytes(S, do_cross ? C : 0u, D, FFN, hd, synth_rp);
-    if (min_scr == 0u || (size_t)p->scratch_bytes < min_scr) {
+    if (min_scr == 0u || (uint64_t)p->scratch_bytes < (uint64_t)min_scr) {
         return Q4_ERR_INVALID_ARG;
     }
 
     uint8_t *scr  = (uint8_t *)(uintptr_t)p->scratch_va;
     size_t   off  = 0u;
-    const size_t x_b   = vid_align128((size_t)S * D * sizeof(float));
-    const size_t ctx_b = vid_align128((size_t)C * D * sizeof(float));
+    const size_t x_raw = (size_t)S * (size_t)D * sizeof(float);
+    const size_t x_b   = vid_align128(x_raw);
+    const size_t ctx_b = do_cross ? vid_align128((size_t)C * (size_t)D * sizeof(float)) : 0u;
+    float *x_work  = (float *)(scr + off); off += x_b;
     float *x_mod   = (float *)(scr + off); off += x_b;
     float *ca_gm1  = (float *)(scr + off); off += vid_align128((size_t)D * sizeof(float));
     float *cos_syn = NULL;
     float *sin_syn = NULL;
     if (synth_rp) {
-        const size_t rb = vid_align128((size_t)S * (hd >> 1) * sizeof(float));
+        const size_t rb = vid_align128((size_t)S * (size_t)(hd >> 1) * sizeof(float));
         cos_syn = (float *)(scr + off); off += rb;
         sin_syn = (float *)(scr + off); off += rb;
     }
@@ -359,13 +413,18 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
     float       *x   = (float       *)(uintptr_t)p->x_va;
     const float *mod = (const float *)(uintptr_t)p->mod_va;
     int rc = Q4_OK;
+    uint32_t blks_kept = 0u, blks_tot = 0u;
+    int have_xattn_stats = 0;
 
     /* =====================================================================
      * Preempt Check #1 + Stage 1: AdaLN-Zero(1) + 3D-RoPE + XAttention Self-Attn
+     * Operate strictly on x_work in scratch; commit x + xattn_stats ONLY on Q4_OK
+     * so mid-block preemption never leaves partial in-place mutations in x.
      * ===================================================================== */
     if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
+    memcpy(x_work, x, x_raw);
 
-    rc = vid_run_adaln(sess, x_mod, x, mod + 0u * D, mod + 1u * D, NULL, S, D, eps, 0u, op_f);
+    rc = vid_run_adaln(sess, x_mod, x_work, mod + 0u * D, mod + 1u * D, NULL, S, D, eps, 0u, op_f);
     if (rc != Q4_OK) return rc;
 
     /* Shared-activation W4_G64 / Q8 / FP8 / BF16 QKV projection (saves -67% act_pack & FWHT!) */
@@ -451,18 +510,13 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
                          ? Q4_IMG_XATTN_FLAG_FORCE_DIAG_SINK : 0u;
         const int has_xattn = ((xc.keep_ratio > 0.0f && xc.keep_ratio < 0.9999f) ||
                                (xc.threshold  > 0.0f && xc.threshold  < 0.9999f)) ? 1 : 0;
-        uint32_t blks_kept = 0u, blks_tot = 0u;
         rc = q4_img_attn_run_xattn(sess, &att, NULL, D, has_xattn ? &xc : NULL,
                                    &blks_kept, &blks_tot);
         if (rc != Q4_OK) return rc;
-        if (p->xattn_stats_va != 0ULL) {
-            uint32_t *st = (uint32_t *)(uintptr_t)p->xattn_stats_va;
-            st[0] = blks_kept;
-            st[1] = blks_tot;
-        }
+        have_xattn_stats = 1;
     }
 
-    /* Self-Attn output proj + gated residual (x += gate_msa * o_proj) */
+    /* Self-Attn output proj + gated residual (x_work += gate_msa * o_proj) */
     {
         q4_img_gemm_params_t gp;
         memset(&gp, 0, sizeof(gp));
@@ -475,7 +529,7 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
         rc = q4_img_gemm_run(sess, &gp);
         if (rc != Q4_OK) return rc;
     }
-    rc = vid_run_adaln(sess, x, x_mod, NULL, NULL, mod + 2u * D, S, D, eps, 1u, op_f);
+    rc = vid_run_adaln(sess, x_work, x_mod, NULL, NULL, mod + 2u * D, S, D, eps, 1u, op_f);
     if (rc != Q4_OK) return rc;
 
     /* =====================================================================
@@ -484,14 +538,14 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
     if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
 
     if (do_cross) {
-        const float *ca_q_in = x;
+        const float *ca_q_in = x_work;
         if ((p->flags & Q4_IMG_VID_FLAG_CROSS_PRE_LN) != 0u) {
             const float *cw = p->ca_norm_w_va ? (const float *)(uintptr_t)p->ca_norm_w_va : NULL;
             const float *cb = p->ca_norm_b_va ? (const float *)(uintptr_t)p->ca_norm_b_va : NULL;
             if (cw) {
                 for (uint32_t d = 0u; d < D; d++) ca_gm1[d] = cw[d] - 1.0f;
             }
-            rc = vid_run_adaln(sess, x_mod, x, cb, cw ? ca_gm1 : NULL, NULL, S, D, eps, 0u, op_f);
+            rc = vid_run_adaln(sess, x_mod, x_work, cb, cw ? ca_gm1 : NULL, NULL, S, D, eps, 0u, op_f);
             if (rc != Q4_OK) return rc;
             ca_q_in = x_mod;
         }
@@ -559,7 +613,7 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
         rc = q4_img_gemm_run(sess, &gp);
         if (rc != Q4_OK) return rc;
 
-        vid_vadd_job_t aj = { x, x_mod, (size_t)S * D, use_ref };
+        vid_vadd_job_t aj = { x_work, x_mod, (size_t)S * (size_t)D, use_ref };
         q4_img_pool_dispatch(sess, vid_vadd_worker, &aj);
     }
 
@@ -568,7 +622,7 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
      * ===================================================================== */
     if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
 
-    rc = vid_run_adaln(sess, x_mod, x, mod + 3u * D, mod + 4u * D, NULL, S, D, eps, 0u, op_f);
+    rc = vid_run_adaln(sess, x_mod, x_work, mod + 3u * D, mod + 4u * D, NULL, S, D, eps, 0u, op_f);
     if (rc != Q4_OK) return rc;
 
     {
@@ -595,5 +649,15 @@ int q4_img_video_dit_block_run(q4_img_session_t *sess, const q4_img_video_dit_pa
         rc = q4_img_gemm_run(sess, &gp);
         if (rc != Q4_OK) return rc;
     }
-    return vid_run_adaln(sess, x, x_mod, NULL, NULL, mod + 5u * D, S, D, eps, 1u, op_f);
+    rc = vid_run_adaln(sess, x_work, x_mod, NULL, NULL, mod + 5u * D, S, D, eps, 1u, op_f);
+    if (rc != Q4_OK) return rc;
+
+    /* Atomic commit: only write caller x + xattn_stats after all 3 stages succeed. */
+    memcpy(x, x_work, x_raw);
+    if (have_xattn_stats && p->xattn_stats_va != 0ULL) {
+        uint32_t *st = (uint32_t *)(uintptr_t)p->xattn_stats_va;
+        st[0] = blks_kept;
+        st[1] = blks_tot;
+    }
+    return Q4_OK;
 }

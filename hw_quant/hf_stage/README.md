@@ -107,7 +107,7 @@ Evaluated on `14` real held-out WikiText-2 anchor blocks (`ndraft = 7`, max `AL 
 |---|---:|---:|---|
 | `dflash2_hvx_w4q8.q4d` | `275,714,048` | 0.28 GB (0.26 GiB) | `426ebd610288608533b07dbcfa9aa88aae88de690a2c749ae255742bb4343e47` |
 | `dflash2_hvx_w4q8.q4d.json` | `46,096` | 45.0 KiB | `46e662f4d2cad57376fefec67b9249f4cd7f380b414bb7af52409f4e403b24e7` |
-| `eval_report.json` | `31,934` | 31.2 KiB | `1b897ad01d043f0dc92d726358e8ddc7f3666e5947744f2998ec4928085e7665` |
+| `eval_report.json` | `30,872` | 30.1 KiB | `510097ba2a6a1fefb57c5b77cf827597dedd063523e5c040400f6addcc21e94a` |
 | `expert_freq_40x256.q4p` | `123,136` | 120.2 KiB | `80dc8e1d7aab400a3baff0fe03dbc51186e05a4a51f742b17dac24a3361b5e2d` |
 | `kv_v_center.f32` | `20,480` | 20.0 KiB | `771b3508450fa81d074925a023cc25b62dece3d87bbd241c584d5e3ba624b7b6` |
 | `qwen4_rm11_A_iq.q4rm` | `16,613,146,624` | 16.61 GB (15.47 GiB) | `507a7fd9173e291e333b8d4cc8605cb2003f6d80e8450bad48c6855379b6287b` |

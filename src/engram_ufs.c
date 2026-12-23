@@ -515,7 +515,7 @@ typedef struct eng_job {
     bool            active;
     bool            done;
     uint32_t        in_flight;      /* workers currently referencing this slot outside ctx->mu */
-    int             err;
+    _Atomic int     err;
     bool            use_cache;      /* true iff reading main Engram table w/ LRU/CLOCK enabled */
     bool            is_q4e2;        /* true iff reading Q4E2 4 KiB super-page container */
     bool            q4e2_page_crc32;/* verify trailing IEEE CRC32 on every 4K page read */
@@ -872,6 +872,7 @@ static void *engram_worker_main(void *p) {
     uint8_t *scratch = ctx->scratch[wa->tid];
     size_t scap = ctx->scratch_size;
     free(wa);
+    if (!scratch) return NULL;
     (void)q4_thread_pin_non_prime(true);
 
     for (;;) {
@@ -1008,7 +1009,7 @@ static void *engram_worker_main(void *p) {
                         if (span_ok && rbuf) {
                             pg_ptr  = rbuf + (size_t)(g->page_idx - span_start) * Q4_ENGRAM_P4K_PAGE_BYTES;
                             page_ok = true;
-                        } else {
+                        } else if (scratch) {
                             /* Fallback to individual 4 KiB pread if coalesced bounce allocation failed */
                             const uint64_t poff = job->data_offset + (g->page_idx << 12);
                             ssize_t got = pread(job->fd, scratch, Q4_ENGRAM_P4K_PAGE_BYTES, (off_t)poff);
@@ -1024,7 +1025,7 @@ static void *engram_worker_main(void *p) {
 #endif
                             }
                         }
-                        if (page_ok && job->q4e2_page_crc32) {
+                        if (page_ok && pg_ptr && job->q4e2_page_crc32) {
                             const uint32_t stored = eng_rd_u32_le(pg_ptr + (Q4_ENGRAM_P4K_PAGE_BYTES - 4u));
                             const uint32_t calc   = eng_crc32(pg_ptr, Q4_ENGRAM_P4K_PAGE_BYTES - 4u);
                             if (stored != calc) page_ok = false;
@@ -1033,8 +1034,8 @@ static void *engram_worker_main(void *p) {
                             if (m < 64u && (grp_hit_bits[k] & (1ULL << m))) continue;
                             const eng_p4k_item_t *it = &job->p4k_items[g->start + m];
                             const size_t idx = (size_t)it->out_idx;
-                            if (!page_ok) {
-                                job->err = -1;
+                            if (!page_ok || !pg_ptr) {
+                                atomic_store_explicit(&job->err, -1, memory_order_release);
                                 if (job->out_fp32) memset(job->out_fp32 + idx * job->dim, 0, job->dim * sizeof(float));
                                 if (job->out_raw)  memset(job->out_raw + idx * job->row_bytes, 0, job->row_bytes);
                             } else {
@@ -1118,7 +1119,7 @@ static void *engram_worker_main(void *p) {
                         const eng_p4k_item_t *it = &job->p4k_items[g->start + m];
                         const size_t idx = (size_t)it->out_idx;
                         if (!page_ok) {
-                            job->err = -1;
+                            atomic_store_explicit(&job->err, -1, memory_order_release);
                             if (job->out_fp32) memset(job->out_fp32 + idx * job->dim, 0, job->dim * sizeof(float));
                             if (job->out_raw)  memset(job->out_raw + idx * job->row_bytes, 0, job->row_bytes);
                         } else {
@@ -1212,7 +1213,7 @@ static void *engram_worker_main(void *p) {
             }
 
             if (!ok) {
-                job->err = -1;
+                atomic_store_explicit(&job->err, -1, memory_order_release);
                 if (job->out_fp32) memset(job->out_fp32 + idx * job->dim, 0, job->dim * sizeof(float));
                 if (job->out_raw)  memset(job->out_raw + idx * job->row_bytes, 0, job->row_bytes);
             } else {
@@ -1311,12 +1312,48 @@ q4_engram_ctx_t *q4_engram_open(const char *engram_path, int num_threads) {
         if (magic == Q4_MAGIC_ENGRAM) {
             memcpy(&ctx->hdr, hbuf, sizeof(ctx->hdr));
             free(hbuf);
+            /* #129: Validate row_dim, row_bytes ceiling, and minimum raw bytes for qtype
+             * so dequant_row_to_fp32() can never read past worker scratch buffers. */
+            uint64_t min_row_bytes = 0ULL;
+            bool qt_dim_ok = true;
+            switch (ctx->hdr.qtype) {
+                case Q4_QT_BF16:
+                case Q4_QT_F16:
+                    min_row_bytes = (uint64_t)ctx->hdr.row_dim * 2ULL;
+                    break;
+                case Q4_QT_F32:
+                    min_row_bytes = (uint64_t)ctx->hdr.row_dim * 4ULL;
+                    break;
+                case Q4_QT_Q8_0:
+                    qt_dim_ok = ((ctx->hdr.row_dim % 32u) == 0u);
+                    min_row_bytes = (uint64_t)(ctx->hdr.row_dim / 32u) * 34ULL;
+                    break;
+                case Q4_QT_Q4_0:
+                case Q4_QT_IQ4_NL:
+                    qt_dim_ok = ((ctx->hdr.row_dim % 32u) == 0u);
+                    min_row_bytes = (uint64_t)(ctx->hdr.row_dim / 32u) * 18ULL;
+                    break;
+                case Q4_QT_HVX_Q8_G64:
+                    qt_dim_ok = ((ctx->hdr.row_dim % 64u) == 0u);
+                    min_row_bytes = (uint64_t)(ctx->hdr.row_dim / 64u) * 66ULL;
+                    break;
+                case Q4_QT_HVX_FP8_E4M3:
+                    min_row_bytes = (uint64_t)ctx->hdr.row_dim;
+                    break;
+                default:
+                    min_row_bytes = 1ULL;
+                    break;
+            }
             if (ctx->hdr.magic != Q4_MAGIC_ENGRAM ||
                 ctx->hdr.version != Q4_FORMAT_VERSION ||
                 ctx->hdr.header_bytes != sizeof(q4_engram_header_t) ||
-                ctx->hdr.row_dim == 0 ||
-                ctx->hdr.row_bytes == 0 ||
-                (ctx->hdr.data_offset & 4095ULL) != 0) {
+                ctx->hdr.row_dim == 0u ||
+                ctx->hdr.row_dim > 65536u ||
+                !qt_dim_ok ||
+                ctx->hdr.row_bytes == 0u ||
+                ctx->hdr.row_bytes > (16u * 1024u * 1024u) ||
+                (uint64_t)ctx->hdr.row_bytes < min_row_bytes ||
+                (ctx->hdr.data_offset & 4095ULL) != 0ULL) {
                 close(ctx->fd); free(ctx); return NULL;
             }
         } else if (magic == Q4_MAGIC_ENGRAM_P4K) {
@@ -1498,12 +1535,52 @@ int q4_engram_attach_token_embd(q4_engram_ctx_t *ctx,
                                 uint32_t qtype,
                                 uint32_t row_bytes,
                                 uint32_t row_stride) {
-    if (!ctx || !path || embd_dim == 0 || row_bytes == 0) return -1;
+    if (!ctx || !path || embd_dim == 0 || row_bytes == 0 ||
+        row_bytes > (16u * 1024u * 1024u)) {
+        return -1;
+    }
+    bool new_odirect = false;
+    int new_fd = open_odirect(path, &new_odirect);
+    if (new_fd < 0) return -1;
+
+    const size_t palign = q4_page_align_bytes();
+    size_t need = ((size_t)row_bytes + 8191u) & ~4095u;
+    if (need < palign) need = palign;
+
+    /* #129: Drain any active worker jobs referencing the old embd_fd before closing/freeing. */
+    pthread_mutex_lock(&ctx->mu);
+    for (;;) {
+        bool busy = false;
+        if (ctx->embd_fd >= 0) {
+            for (int i = 0; i < Q4_ENG_MAX_JOBS; i++) {
+                if (ctx->jobs[i].active && ctx->jobs[i].fd == ctx->embd_fd) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+        if (!busy) break;
+        pthread_cond_wait(&ctx->cv_done, &ctx->mu);
+    }
+    pthread_mutex_unlock(&ctx->mu);
+
+    pthread_mutex_lock(&ctx->embd_mu);
+    if (need > ctx->embd_scratch_size) {
+        void *sb = NULL;
+        if (posix_memalign(&sb, palign, need) != 0 || !sb) {
+            pthread_mutex_unlock(&ctx->embd_mu);
+            close(new_fd);
+            return -1;
+        }
+        free(ctx->embd_scratch);
+        ctx->embd_scratch = (uint8_t *)sb;
+        ctx->embd_scratch_size = need;
+    }
     if (ctx->embd_fd >= 0) { close(ctx->embd_fd); ctx->embd_fd = -1; }
     free(ctx->embd_row_scales);
     ctx->embd_row_scales = NULL;
-    ctx->embd_fd = open_odirect(path, &ctx->embd_o_direct);
-    if (ctx->embd_fd < 0) return -1;
+    ctx->embd_fd         = new_fd;
+    ctx->embd_o_direct   = new_odirect;
     ctx->embd_offset     = data_offset;
     ctx->embd_vocab      = vocab_size;
     ctx->embd_dim        = embd_dim;
@@ -1511,19 +1588,6 @@ int q4_engram_attach_token_embd(q4_engram_ctx_t *ctx,
     ctx->embd_row_bytes  = row_bytes;
     ctx->embd_row_stride = (row_stride >= row_bytes) ? row_stride : row_bytes;
     ctx->embd_scale      = 1.0f;
-    /* Pre-allocate 1 reusable page-aligned scratch buffer for n_tok==1 decode/draft (0 per-tok malloc!) */
-    const size_t palign = q4_page_align_bytes();
-    size_t need = ((size_t)row_bytes + 8191u) & ~4095u;
-    if (need < palign) need = palign;
-    pthread_mutex_lock(&ctx->embd_mu);
-    if (need > ctx->embd_scratch_size) {
-        void *sb = NULL;
-        if (posix_memalign(&sb, palign, need) == 0 && sb) {
-            free(ctx->embd_scratch);
-            ctx->embd_scratch = (uint8_t *)sb;
-            ctx->embd_scratch_size = need;
-        }
-    }
     pthread_mutex_unlock(&ctx->embd_mu);
     return 0;
 }
@@ -2094,7 +2158,7 @@ static int submit_rows_job_masked(q4_engram_ctx_t *ctx,
     j->active          = true;
     j->done            = false;
     j->in_flight       = 0u;
-    j->err             = 0;
+    atomic_store_explicit(&j->err, 0, memory_order_relaxed);
     j->use_cache       = use_cache;
     j->is_q4e2         = is_q4e2;
     j->q4e2_page_crc32 = is_q4e2 ? ctx->q4e2_page_crc32 : false;
@@ -2155,31 +2219,47 @@ int q4_engram_prefetch_async_ex(q4_engram_ctx_t *ctx,
     size_t n_img3 = 0u;
     size_t first_vid3 = SIZE_MAX;
     size_t n_vid3 = 0u;
+    uint64_t local_img_rids[Q4_PLE_TOTAL_HEADS];
+    uint64_t local_vid_rids[Q4_PLE_TOTAL_HEADS];
+    bool have_local_img_rids = false;
+    bool have_local_vid_rids = false;
     for (size_t i = 0; i < n_tok; i++) {
         size_t pos = start_idx + i;
         int32_t t0  = (pos < hist_len) ? hist_tokens[pos] : -1;
         int32_t tm1 = (pos >= 1 && pos - 1 < hist_len) ? hist_tokens[pos - 1] : -1;
         int32_t tm2 = (pos >= 2 && pos - 2 < hist_len) ? hist_tokens[pos - 2] : -1;
         /* #260 / v47 F4: hash 248056 & 248057 directly (NOT zeroed!), caching repeated
-         * (248056)^3 and (248057)^3 interior lookups for j>=2. */
+         * (248056)^3 and (248057)^3 interior lookups for j>=2. Guarded under ctx->mu (#129). */
         if (t0 == (int32_t)Q4_VIS_TOK_IMAGE_PAD &&
             tm1 == (int32_t)Q4_VIS_TOK_IMAGE_PAD &&
             tm2 == (int32_t)Q4_VIS_TOK_IMAGE_PAD) {
-            if (!ctx->img_pad_rids_valid) {
-                q4_engram_hash_token(ctx, tm2, tm1, t0, ctx->img_pad_rids);
-                ctx->img_pad_rids_valid = true;
+            if (!have_local_img_rids) {
+                pthread_mutex_lock(&ctx->mu);
+                if (!ctx->img_pad_rids_valid) {
+                    q4_engram_hash_token(ctx, tm2, tm1, t0, ctx->img_pad_rids);
+                    ctx->img_pad_rids_valid = true;
+                }
+                memcpy(local_img_rids, ctx->img_pad_rids, sizeof(local_img_rids));
+                pthread_mutex_unlock(&ctx->mu);
+                have_local_img_rids = true;
             }
-            memcpy(rids + i * Q4_PLE_TOTAL_HEADS, ctx->img_pad_rids, sizeof(ctx->img_pad_rids));
+            memcpy(rids + i * Q4_PLE_TOTAL_HEADS, local_img_rids, sizeof(local_img_rids));
             if (first_img3 == SIZE_MAX) first_img3 = i;
             n_img3++;
         } else if (t0 == (int32_t)Q4_VIS_TOK_VIDEO_PAD &&
                    tm1 == (int32_t)Q4_VIS_TOK_VIDEO_PAD &&
                    tm2 == (int32_t)Q4_VIS_TOK_VIDEO_PAD) {
-            if (!ctx->vid_pad_rids_valid) {
-                q4_engram_hash_token(ctx, tm2, tm1, t0, ctx->vid_pad_rids);
-                ctx->vid_pad_rids_valid = true;
+            if (!have_local_vid_rids) {
+                pthread_mutex_lock(&ctx->mu);
+                if (!ctx->vid_pad_rids_valid) {
+                    q4_engram_hash_token(ctx, tm2, tm1, t0, ctx->vid_pad_rids);
+                    ctx->vid_pad_rids_valid = true;
+                }
+                memcpy(local_vid_rids, ctx->vid_pad_rids, sizeof(local_vid_rids));
+                pthread_mutex_unlock(&ctx->mu);
+                have_local_vid_rids = true;
             }
-            memcpy(rids + i * Q4_PLE_TOTAL_HEADS, ctx->vid_pad_rids, sizeof(ctx->vid_pad_rids));
+            memcpy(rids + i * Q4_PLE_TOTAL_HEADS, local_vid_rids, sizeof(local_vid_rids));
             if (first_vid3 == SIZE_MAX) first_vid3 = i;
             n_vid3++;
         } else {
@@ -2187,19 +2267,24 @@ int q4_engram_prefetch_async_ex(q4_engram_ctx_t *ctx,
         }
     }
     atomic_fetch_add_explicit(&ctx->stat_lookups, n_tok, memory_order_relaxed);
-    const float *cached_pad_vec = NULL;
-    if (n_img3 == n_tok && ctx->img_pad_val_valid && out_fp32 && !out_raw) {
-        cached_pad_vec = ctx->img_pad_val;
-    } else if (n_vid3 == n_tok && ctx->vid_pad_val_valid && out_fp32 && !out_raw) {
-        cached_pad_vec = ctx->vid_pad_val;
-    }
-    if (cached_pad_vec != NULL) {
-        if (!use_stack) free(rids);
-        for (size_t i = 0; i < n_tok; i++) {
-            memcpy(out_fp32 + i * Q4_PLE_TOTAL_DIM, cached_pad_vec,
-                   Q4_PLE_TOTAL_DIM * sizeof(float));
+    const bool pad_dim_ok = ((size_t)ctx->hdr.row_dim * (size_t)Q4_PLE_TOTAL_HEADS == (size_t)Q4_PLE_TOTAL_DIM);
+    if (pad_dim_ok && out_fp32 && !out_raw && (n_img3 == n_tok || n_vid3 == n_tok)) {
+        const float *cached_pad_vec = NULL;
+        pthread_mutex_lock(&ctx->mu);
+        if (n_img3 == n_tok && ctx->img_pad_val_valid) {
+            cached_pad_vec = ctx->img_pad_val;
+        } else if (n_vid3 == n_tok && ctx->vid_pad_val_valid) {
+            cached_pad_vec = ctx->vid_pad_val;
         }
-        return eng_encode_inline_job_id(1000ULL);
+        pthread_mutex_unlock(&ctx->mu);
+        if (cached_pad_vec != NULL) {
+            if (!use_stack) free(rids);
+            for (size_t i = 0; i < n_tok; i++) {
+                memcpy(out_fp32 + i * Q4_PLE_TOTAL_DIM, cached_pad_vec,
+                       Q4_PLE_TOTAL_DIM * sizeof(float));
+            }
+            return eng_encode_inline_job_id(1000ULL);
+        }
     }
     uint64_t max_r = ctx->is_q4e2 ? ctx->hdr.n_rows_active
                                   : (ctx->hdr.n_rows_padded ? ctx->hdr.n_rows_padded : ctx->hdr.n_rows_active);
@@ -2209,9 +2294,8 @@ int q4_engram_prefetch_async_ex(q4_engram_ctx_t *ctx,
     uint64_t inline_ns = 0ULL;
     if (use_stack && eng_try_serve_cached_fast(ctx, rids, n_rows, max_r, out_fp32, out_raw,
                                                hit_mask, &n_inline_hits, &inline_ns)) {
-        if (out_fp32 && !out_raw &&
-            ((first_img3 != SIZE_MAX && !ctx->img_pad_val_valid) ||
-             (first_vid3 != SIZE_MAX && !ctx->vid_pad_val_valid))) {
+        if (pad_dim_ok && out_fp32 && !out_raw &&
+            (first_img3 != SIZE_MAX || first_vid3 != SIZE_MAX)) {
             pthread_mutex_lock(&ctx->mu);
             if (first_img3 != SIZE_MAX && !ctx->img_pad_val_valid) {
                 memcpy(ctx->img_pad_val, out_fp32 + first_img3 * Q4_PLE_TOTAL_DIM,
@@ -2294,7 +2378,7 @@ int q4_engram_wait_ex(q4_engram_ctx_t *ctx, int job_id,
     eng_job_t *j = &ctx->jobs[job_id];
     if (!j->active) { pthread_mutex_unlock(&ctx->mu); return -1; }
     while (!j->done || j->in_flight > 0u) pthread_cond_wait(&ctx->cv_done, &ctx->mu);
-    int err = j->err;
+    int err = atomic_load_explicit(&j->err, memory_order_acquire);
     uint64_t work_ns = (j->done_ns > j->submit_ns) ? (j->done_ns - j->submit_ns) : 0ULL;
     if (j->dup_src) {
         /* Scatter-copy deduplicated duplicate rows byte-identically from canonical slot */

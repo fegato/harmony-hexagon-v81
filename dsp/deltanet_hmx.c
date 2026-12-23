@@ -3371,6 +3371,7 @@ static void dn_wy_pp_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t n_chunks = p->n_chunks;
     const uint32_t max_g    = p->n_heads_group;
     const uint32_t n_groups = p->n_groups;
+    if (nw == 0u || wid >= nw || max_g == 0u || max_g > 8u) return;
     uint16_t * const l_l2   = p->ddr_spad + (size_t)wid * 4352u;
     uint32_t seq = 0u;
 
@@ -3664,7 +3665,7 @@ static void dn_conv_chunk_hc_slice(const float *chist, const float *qkv_c,
                                    const float *cw, float *h_chunk, float *l1_scr,
                                    int h_is_f16, uint32_t bt, float eps,
                                    uint32_t wid, uint32_t nw) {
-    if (!cw) return;
+    if (!cw || !chist || !h_chunk || nw == 0u) return;
     const uint32_t hpw = (64u + nw - 1u) / nw;
     const uint32_t hb0 = wid * hpw;
     if (hb0 >= 64u) return;
@@ -3741,6 +3742,8 @@ static void dn_conv_chunk_hc_slice(const float *chist, const float *qkv_c,
         }
         return;
     }
+
+    if (!qkv_c) return;
 
 #ifdef __hexagon__
     if (h_is_f16 && l1_scr) {
@@ -3958,6 +3961,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t n_chunks = p->n_chunks;
     const uint32_t max_g    = p->n_heads_group;
     const uint32_t n_groups = p->n_groups;
+    if (nw == 0u || wid >= nw || max_g == 0u || max_g > 8u) return;
     uint16_t * const l_l2   = p->ddr_spad + (size_t)wid * 4352u;
     uint32_t seq = 0u;
 
@@ -4016,7 +4020,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
                 dn_commit_conv_hist_f16(sj->chist,
                                         sj->pre_qkv_f16 + (size_t)t0 * sj->qkv_stride_h,
                                         sj->qkv_stride_h, bt);
-            } else {
+            } else if (sj->pre_qkv) {
                 dn_commit_conv_hist(sj->chist, sj->pre_qkv + (size_t)t0 * 8192u, bt);
             }
         }
@@ -4032,7 +4036,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
         const int      h_mode   = sj->h_is_f16 ? 2 : 1;
 
         /* Wave-0 Prologue A */
-        for (uint32_t h = wid; h < cur_a; h += nw) {
+        for (uint32_t h = wid; h < cur_a && h < 8u; h += nw) {
             dn_pp_init_head(&p->heads_a[h], &p->L, p->vtcm_base, h, 0u, h, p->grouped);
             dn_pp_hvx_phase1a(&p->heads_a[h], sj->h_chunk, p->gate_log, p->beta, t0, bt, 0u, h_mode);
             dn_pp_hvx_phase1b(&p->heads_a[h], sj->h_chunk, t0, bt, h_mode);
@@ -4044,7 +4048,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
 
         /* Wave-0 Prologue B || H1_FULL(A) */
-        for (uint32_t h = wid; h < cur_b; h += nw) {
+        for (uint32_t h = wid; h < cur_b && h < 8u; h += nw) {
             dn_pp_init_head(&p->heads_b[h], &p->L, p->vtcm_base, max_g + h, 1u, cur_a + h, p->grouped);
             dn_pp_hvx_phase1a(&p->heads_b[h], sj->h_chunk, p->gate_log, p->beta, t0, bt, 0u, h_mode);
             dn_pp_hvx_phase1b(&p->heads_b[h], sj->h_chunk, t0, bt, h_mode);
@@ -4065,7 +4069,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
                                       ? ((rem_n - cur_a_n > max_g) ? max_g : (rem_n - cur_a_n)) : 0u;
 
             /* Step 1: HVX Phase2+3(A) || HMX H1_FULL(B) */
-            for (uint32_t h = wid; h < cur_a; h += nw) {
+            for (uint32_t h = wid; h < cur_a && h < 8u; h += nw) {
                 dn_pp_hvx_phase2(&p->heads_a[h], l_l2);
                 dn_pp_hvx_phase3(&p->heads_a[h], sj->h_chunk, t0, bt, h_mode);
             }
@@ -4075,7 +4079,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (wid == 0u) sub_a = dn_wy_pp_submit_hmx(p, 0u, p->heads_a, cur_a, DN_HMX_OP_H2, 0u, 0);
 
             /* Step 2: HVX Phase2+3(B) || HMX H2(A) */
-            for (uint32_t h = wid; h < cur_b; h += nw) {
+            for (uint32_t h = wid; h < cur_b && h < 8u; h += nw) {
                 dn_pp_hvx_phase2(&p->heads_b[h], l_l2);
                 dn_pp_hvx_phase3(&p->heads_b[h], sj->h_chunk, t0, bt, h_mode);
             }
@@ -4085,7 +4089,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (wid == 0u && cur_b > 0u) sub_b = dn_wy_pp_submit_hmx(p, 1u, p->heads_b, cur_b, DN_HMX_OP_H2, 0u, 0);
 
             /* Step 3: HVX Phase4+5+FusedGnorm(A -> o_chunk_l2 or o_gated_out) || HMX H2(B) */
-            for (uint32_t h = wid; h < cur_a; h += nw) {
+            for (uint32_t h = wid; h < cur_a && h < 8u; h += nw) {
                 dn_pp_hvx_phase4_5(&p->heads_a[h], o_dst_c, o_t0_c, o_str_c, t0, bt,
                                    sj->pre_aux, sj->pre_aux_f16, z_str_use,
                                    sj->ssm_nw, sj->eps, sj->np1);
@@ -4096,7 +4100,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (wid == 0u) sub_a = dn_wy_pp_submit_hmx(p, 0u, p->heads_a, cur_a, DN_HMX_OP_H3, 0u, 0);
 
             /* Step 4: HVX Phase4+5+FusedGnorm(B -> o_chunk_l2 or o_gated_out) || HMX H3(A) */
-            for (uint32_t h = wid; h < cur_b; h += nw) {
+            for (uint32_t h = wid; h < cur_b && h < 8u; h += nw) {
                 dn_pp_hvx_phase4_5(&p->heads_b[h], o_dst_c, o_t0_c, o_str_c, t0, bt,
                                    sj->pre_aux, sj->pre_aux_f16, z_str_use,
                                    sj->ssm_nw, sj->eps, sj->np1);
@@ -4108,7 +4112,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
 
             /* Step 5: HVX Phase6(A) [+ Phase1a/1b(A_next_wave)] || HMX H3(B) */
             uint32_t *ov_ptr = p->s_check_overflow ? &p->s_f16_overflow : NULL;
-            for (uint32_t h = wid; h < cur_a; h += nw) {
+            for (uint32_t h = wid; h < cur_a && h < 8u; h += nw) {
                 float *dst_h = p->s_out_f16
                     ? p->heads_a[h].s_state
                     : ((float *)p->layer_s_ddr + (size_t)p->heads_a[h].vh * (128u * 128u));
@@ -4116,7 +4120,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
                 if (is_last && p->s_out_f16) dn_pp_hvx_store_s_f16(&p->heads_a[h], p->layer_s_ddr, ov_ptr);
             }
             if (has_nw) {
-                for (uint32_t h = wid; h < cur_a_n; h += nw) {
+                for (uint32_t h = wid; h < cur_a_n && h < 8u; h += nw) {
                     dn_pp_init_head(&p->heads_a[h], &p->L, p->vtcm_base, h, 0u, next_h_seq + h, p->grouped);
                     dn_pp_hvx_phase1a(&p->heads_a[h], sj->h_chunk, p->gate_log, p->beta, t0, bt, 0u, h_mode);
                     dn_pp_hvx_phase1b(&p->heads_a[h], sj->h_chunk, t0, bt, h_mode);
@@ -4130,7 +4134,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
 
             /* Step 6: HVX Phase6(B) [+ Phase1a/1b(B_next_wave)] || HMX H1_FULL(A_next_wave) */
-            for (uint32_t h = wid; h < cur_b; h += nw) {
+            for (uint32_t h = wid; h < cur_b && h < 8u; h += nw) {
                 float *dst_h = p->s_out_f16
                     ? p->heads_b[h].s_state
                     : ((float *)p->layer_s_ddr + (size_t)p->heads_b[h].vh * (128u * 128u));
@@ -4138,7 +4142,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
                 if (is_last && p->s_out_f16) dn_pp_hvx_store_s_f16(&p->heads_b[h], p->layer_s_ddr, ov_ptr);
             }
             if (has_nw) {
-                for (uint32_t h = wid; h < cur_b_n; h += nw) {
+                for (uint32_t h = wid; h < cur_b_n && h < 8u; h += nw) {
                     dn_pp_init_head(&p->heads_b[h], &p->L, p->vtcm_base, max_g + h, 1u, next_h_seq + cur_a_n + h, p->grouped);
                     dn_pp_hvx_phase1a(&p->heads_b[h], sj->h_chunk, p->gate_log, p->beta, t0, bt, 0u, h_mode);
                     dn_pp_hvx_phase1b(&p->heads_b[h], sj->h_chunk, t0, bt, h_mode);

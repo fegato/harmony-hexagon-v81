@@ -350,6 +350,113 @@ static bool j_skip_value(jcur_t *c, int depth) {
     return true;
 }
 
+/* Strict RFC 8259 structural JSON validator (#103): rejects truncated strings/objects/arrays,
+ * invalid literals/numbers, trailing commas, and unescaped control characters (< 0x20). */
+static bool j_validate_val(jcur_t *c, int depth) {
+    if (depth > 64) return false;
+    j_ws(c);
+    if (c->p >= c->end) return false;
+    char ch = *c->p;
+    if (ch == '"') {
+        c->p++;
+        while (c->p < c->end) {
+            unsigned char u = (unsigned char)*c->p++;
+            if (u == '"') return true;
+            if (u < 0x20u) return false;
+            if (u == '\\') {
+                if (c->p >= c->end) return false;
+                char e = *c->p++;
+                switch (e) {
+                    case '"': case '\\': case '/': case 'b':
+                    case 'f': case 'n':  case 'r': case 't':
+                        break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!j_parse_u4(c, &cp)) return false;
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+            }
+        }
+        return false;
+    }
+    if (ch == '{') {
+        c->p++; j_ws(c);
+        if (c->p < c->end && *c->p == '}') { c->p++; return true; }
+        for (;;) {
+            j_ws(c);
+            if (c->p >= c->end || *c->p != '"') return false;
+            if (!j_validate_val(c, depth + 1)) return false;
+            j_ws(c);
+            if (c->p >= c->end || *c->p != ':') return false;
+            c->p++;
+            if (!j_validate_val(c, depth + 1)) return false;
+            j_ws(c);
+            if (c->p < c->end && *c->p == ',') { c->p++; continue; }
+            if (c->p < c->end && *c->p == '}') { c->p++; return true; }
+            return false;
+        }
+    }
+    if (ch == '[') {
+        c->p++; j_ws(c);
+        if (c->p < c->end && *c->p == ']') { c->p++; return true; }
+        for (;;) {
+            if (!j_validate_val(c, depth + 1)) return false;
+            j_ws(c);
+            if (c->p < c->end && *c->p == ',') { c->p++; continue; }
+            if (c->p < c->end && *c->p == ']') { c->p++; return true; }
+            return false;
+        }
+    }
+    if (ch == 't') {
+        if (c->end - c->p >= 4 && memcmp(c->p, "true", 4) == 0) { c->p += 4; return true; }
+        return false;
+    }
+    if (ch == 'f') {
+        if (c->end - c->p >= 5 && memcmp(c->p, "false", 5) == 0) { c->p += 5; return true; }
+        return false;
+    }
+    if (ch == 'n') {
+        if (c->end - c->p >= 4 && memcmp(c->p, "null", 4) == 0) { c->p += 4; return true; }
+        return false;
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        if (ch == '-') {
+            c->p++;
+            if (c->p >= c->end || !isdigit((unsigned char)*c->p)) return false;
+        }
+        if (*c->p == '0') {
+            c->p++;
+        } else {
+            if (*c->p < '1' || *c->p > '9') return false;
+            while (c->p < c->end && isdigit((unsigned char)*c->p)) c->p++;
+        }
+        if (c->p < c->end && *c->p == '.') {
+            c->p++;
+            if (c->p >= c->end || !isdigit((unsigned char)*c->p)) return false;
+            while (c->p < c->end && isdigit((unsigned char)*c->p)) c->p++;
+        }
+        if (c->p < c->end && (*c->p == 'e' || *c->p == 'E')) {
+            c->p++;
+            if (c->p < c->end && (*c->p == '+' || *c->p == '-')) c->p++;
+            if (c->p >= c->end || !isdigit((unsigned char)*c->p)) return false;
+            while (c->p < c->end && isdigit((unsigned char)*c->p)) c->p++;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool j_validate_json_doc(const char *buf, size_t len) {
+    if (!buf || len == 0u) return false;
+    jcur_t c = { buf, buf + len };
+    if (!j_validate_val(&c, 0)) return false;
+    j_ws(&c);
+    return (c.p == c.end);
+}
+
 static bool j_parse_number(jcur_t *c, double *out) {
     j_ws(c);
     if (c->p >= c->end) return false;
@@ -948,6 +1055,8 @@ static bool parse_chat_req_ex(const char *body, size_t len,
     r->mm_do_sample_frames = true;
 
     char *sys_prepend = NULL;
+
+    if (!j_validate_json_doc(body, len)) return false;
 
     jcur_t c = { body, body + len };
     j_ws(&c);
@@ -1652,20 +1761,45 @@ bool q4_http_socket_peer_disconnected(int fd) {
     return false;
 }
 
+/* #84/#90/#97/#103: Thread-local validated allowlisted Origin for the active request.
+ * NULL when no Origin header was present -> ZERO Access-Control-Allow-Origin header emitted
+ * (never emits wildcard '*'). */
+static _Thread_local const char *g_tls_cors_origin = NULL;
+
+static int http_format_cors_hdrs(char *out, size_t cap, bool include_methods) {
+    if (!g_tls_cors_origin || !g_tls_cors_origin[0]) {
+        if (cap > 0u) out[0] = '\0';
+        return 0;
+    }
+    if (include_methods) {
+        return snprintf(out, cap,
+                        "Access-Control-Allow-Origin: %s\r\n"
+                        "Vary: Origin\r\n"
+                        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
+                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+                        g_tls_cors_origin);
+    }
+    return snprintf(out, cap,
+                    "Access-Control-Allow-Origin: %s\r\n"
+                    "Vary: Origin\r\n",
+                    g_tls_cors_origin);
+}
+
 static void send_http_resp(int fd, int status, const char *status_txt,
                            const char *ctype, const void *body, size_t blen) {
-    char hdr[512];
+    char cors[512];
+    cors[0] = '\0';
+    (void)http_format_cors_hdrs(cors, sizeof(cors), status == 204);
+    char hdr[1024];
     int hn = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 %d %s\r\n"
                       "Content-Type: %s\r\n"
                       "Content-Length: %zu\r\n"
-                      "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
-                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                      "%s"
                       "Cache-Control: no-cache\r\n"
                       "Connection: close\r\n\r\n",
-                      status, status_txt, ctype, blen);
-    if (hn > 0) (void)send_all(fd, hdr, (size_t)hn);
+                      status, status_txt, ctype, blen, cors);
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)send_all(fd, hdr, (size_t)hn);
     if (body && blen > 0) (void)send_all(fd, body, blen);
 }
 
@@ -1751,6 +1885,7 @@ struct q4_http_server {
     uint16_t         bound_port;
     _Atomic bool     stop;
     _Atomic bool     suspended;    /* #1047 Phase A: true while engine is torn down & port kept live */
+    _Atomic bool     engine_fault; /* #85: latched true after 0-token Q4_FINISH_ERROR on non-empty prompt */
     _Atomic bool     lease_active; /* #1090 Pattern #5: suppress idle_power_ms while scheduler owns lease */
     _Atomic uint64_t owner_epoch;  /* #1090 Pattern #1: monotonic engine owner epoch (retained while suspended) */
     _Atomic uint64_t release_proof_epoch;
@@ -1822,21 +1957,23 @@ static void send_http_503_suspended(const q4_http_server_t *srv, int fd) {
     const uint64_t epoch = srv
         ? atomic_load_explicit(&((q4_http_server_t *)srv)->owner_epoch, memory_order_acquire)
         : 0ULL;
-    char hdr[640];
+    char cors[512];
+    cors[0] = '\0';
+    (void)http_format_cors_hdrs(cors, sizeof(cors), false);
+    char hdr[1024];
     int hn = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 503 Service Unavailable\r\n"
                       "Content-Type: application/json\r\n"
                       "Content-Length: %zu\r\n"
                       "X-Harmony-Dispatch: not-dispatched\r\n"
                       "X-Harmony-Engine-Epoch: %llu\r\n"
-                      "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
-                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                      "%s"
                       "Cache-Control: no-cache\r\n"
                       "Connection: close\r\n\r\n",
                       sizeof(k_body) - 1u,
-                      (unsigned long long)epoch);
-    if (hn > 0) (void)send_all(fd, hdr, (size_t)hn);
+                      (unsigned long long)epoch,
+                      cors);
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)send_all(fd, hdr, (size_t)hn);
     (void)send_all(fd, k_body, sizeof(k_body) - 1u);
 }
 
@@ -2491,6 +2628,26 @@ static bool chat_token_cb(void *user, int32_t token_id, int kind,
                           const q4_turn_timings_t *tm) {
     sse_cb_ctx_t *sc = (sse_cb_ctx_t *)user;
     if (sc->adpf) q4_adpf_hint_report_work(sc->adpf, 0);
+    /* #85: Live prefill progress (kind == 3): emit SSE chunk with partial timings, no delta. */
+    if (kind == 3) {
+        if (sc->stream && sc->proto == PROTO_OPENAI_CHAT && tm) {
+            sbuf_t p = {0};
+            char head[256];
+            snprintf(head, sizeof(head),
+                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+                     "\"created\":%ld,\"model\":",
+                     sc->id, sc->created);
+            sbuf_puts(&p, head);
+            sbuf_json_str(&p, sc->model ? sc->model : "", sc->model ? strlen(sc->model) : 0u);
+            sbuf_puts(&p, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"timings\":");
+            uint32_t pm = sc->eng ? q4_engine_get_power_mode(sc->eng) : 0u;
+            format_timings_json(&p, tm, sc->backend, true, pm);
+            sbuf_puts(&p, "}\n\n");
+            if (p.data) sc->ok = send_all(sc->fd, p.data, p.len);
+            sbuf_free(&p);
+        }
+        return chat_should_continue(sc);
+    }
     if (kind == 0 || len == 0) return chat_should_continue(sc);
     sc->cur_tm = tm;
 
@@ -3200,14 +3357,19 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     }
 
     if (req.stream && sc.ok) {
-        const char *shdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "X-Accel-Buffering: no\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n";
-        sc.ok = send_all(fd, shdr, strlen(shdr));
+        char cors[512];
+        cors[0] = '\0';
+        (void)http_format_cors_hdrs(cors, sizeof(cors), false);
+        char shdr[1024];
+        int sn = snprintf(shdr, sizeof(shdr),
+                          "HTTP/1.1 200 OK\r\n"
+                          "Content-Type: text/event-stream; charset=utf-8\r\n"
+                          "Cache-Control: no-cache\r\n"
+                          "X-Accel-Buffering: no\r\n"
+                          "%s"
+                          "Connection: close\r\n\r\n",
+                          cors);
+        sc.ok = (sn > 0 && (size_t)sn < sizeof(shdr)) && send_all(fd, shdr, (size_t)sn);
         if (sc.ok && proto == PROTO_ANTHROPIC_MESSAGES) {
             char ms[384];
             int mn = snprintf(ms, sizeof(ms),
@@ -3333,7 +3495,28 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     const char *anth_stop = stopped_for_tools ? "tool_use"
                           : ((fr == Q4_FINISH_LENGTH) ? "max_tokens" : "end_turn");
 
-    if (req.stream && sc.ok) {
+    /* #85: Engine-fault latch — a completion with n_prompt > 0 that returns 0 tokens on
+     * Q4_FINISH_ERROR (dead DSP session after FastRPC failure) answers HTTP 500 engine_error
+     * instead of an empty 200 completion, and latches engine_fault for /api/stats. */
+    const bool is_engine_fault = (n_prompt > 0 && n_gen == 0u && fr == Q4_FINISH_ERROR &&
+                                  !sc.peer_disconnected && !sc.yielded_for_p0 &&
+                                  !atomic_load_explicit(&srv->stop, memory_order_acquire) &&
+                                  !atomic_load_explicit(&srv->suspended, memory_order_acquire));
+    if (is_engine_fault) {
+        atomic_store_explicit(&srv->engine_fault, true, memory_order_release);
+    }
+
+    if (is_engine_fault && sc.ok) {
+        if (req.stream) {
+            static const char k_sse_err[] =
+                "data: {\"error\":{\"message\":\"Engine forward failed (0 tokens generated)\","
+                "\"type\":\"engine_error\",\"code\":\"engine_error\"}}\n\ndata: [DONE]\n\n";
+            (void)send_all(fd, k_sse_err, sizeof(k_sse_err) - 1u);
+        } else {
+            send_http_err_json(fd, 500, "Internal Server Error", "engine_error",
+                               "Engine forward failed (0 tokens generated)");
+        }
+    } else if (req.stream && sc.ok) {
         if (proto == PROTO_ANTHROPIC_MESSAGES) {
             anth_close_open_block(&sc);
             if (sc.ok) {
@@ -3590,6 +3773,8 @@ static bool parse_prewarm_req(const char *body, size_t len,
     memset(pr, 0, sizeof(*pr));
     snprintf(pr->priority, sizeof(pr->priority), "typing");
     pr->is_typing = true;
+
+    if (!j_validate_json_doc(body, len)) return false;
 
     /* First reuse parse_chat_req to parse messages/tools/thinking controls if present */
     (void)parse_chat_req(body, len, hcfg, &pr->chat);
@@ -4021,85 +4206,340 @@ static void send_http_401(int fd) {
     const char *body =
         "{\"error\":{\"message\":\"Invalid or missing API key\","
         "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}";
-    char hdr[512];
+    char cors[512];
+    cors[0] = '\0';
+    (void)http_format_cors_hdrs(cors, sizeof(cors), false);
+    char hdr[1024];
     int hn = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 401 Unauthorized\r\n"
                       "Content-Type: application/json\r\n"
                       "WWW-Authenticate: Bearer\r\n"
                       "Content-Length: %zu\r\n"
-                      "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
-                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                      "%s"
                       "Connection: close\r\n\r\n",
-                      strlen(body));
-    if (hn > 0) (void)send_all(fd, hdr, (size_t)hn);
+                      strlen(body), cors);
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)send_all(fd, hdr, (size_t)hn);
     (void)send_all(fd, body, strlen(body));
 }
 
-/* Decode HTTP/1.1 Transfer-Encoding: chunked body into newly allocated NUL-terminated buffer.
- * Returns decoded byte count on success, or (size_t)-1 on malformed/truncated chunk framing. */
-static size_t decode_http_chunked_body(const char *src, size_t src_len, size_t max_out, char **out_buf) {
-    *out_buf = NULL;
-    sbuf_t dec = {0};
-    size_t pos = 0u;
-    while (pos < src_len) {
-        const char *line = src + pos;
-        const char *eol = NULL;
-        for (size_t k = pos; k + 1u < src_len; k++) {
-            if (src[k] == '\r' && src[k + 1u] == '\n') { eol = src + k; break; }
-        }
-        if (!eol) { sbuf_free(&dec); return (size_t)-1; }
-        size_t hex_len = (size_t)(eol - line);
-        /* Strip optional chunk extensions (;...) and whitespace */
-        const char *semi = (const char *)memchr(line, ';', hex_len);
-        if (semi) hex_len = (size_t)(semi - line);
-        while (hex_len > 0u && (*line == ' ' || *line == '\t')) { line++; hex_len--; }
-        while (hex_len > 0u && (line[hex_len - 1u] == ' ' || line[hex_len - 1u] == '\t')) hex_len--;
-        if (hex_len == 0u || hex_len > 16u) { sbuf_free(&dec); return (size_t)-1; }
+/* #84/#90/#103: Validate Host header (DNS-rebinding defense) and Origin header (CORS allowlist).
+ * Returns 0 if allowed, 400 on malformed/missing Host, or 403 on untrusted Host/Origin. */
+static bool http_host_name_allowed(const q4_http_server_t *srv, const char *host, size_t hlen) {
+    if (!host || hlen == 0u || hlen >= 256u) return false;
+    char hbuf[256];
+    memcpy(hbuf, host, hlen);
+    hbuf[hlen] = '\0';
 
-        size_t chunk_sz = 0u;
-        for (size_t i = 0u; i < hex_len; i++) {
-            int hv = hex_val(line[i]);
-            if (hv < 0) { sbuf_free(&dec); return (size_t)-1; }
-            if (chunk_sz > (SIZE_MAX >> 4)) { sbuf_free(&dec); return (size_t)-1; }
-            chunk_sz = (chunk_sz << 4) | (size_t)hv;
+    /* Strip optional :port (handling IPv6 [::1]:port properly) */
+    char *hostname = hbuf;
+    if (hbuf[0] == '[') {
+        char *rb = strchr(hbuf, ']');
+        if (!rb) return false;
+        if (rb[1] == ':') {
+            const char *pp = rb + 2;
+            if (!*pp) return false;
+            for (; *pp; pp++) if (!isdigit((unsigned char)*pp)) return false;
+            rb[1] = '\0';
+        } else if (rb[1] != '\0') {
+            return false;
         }
-        pos = (size_t)(eol - src) + 2u;
-        if (chunk_sz == 0u) {
-            if (!dec.data) {
-                *out_buf = strdup("");
-                return (*out_buf) ? 0u : (size_t)-1;
-            }
-            *out_buf = dec.data;
-            return dec.len;
+    } else {
+        char *col = strchr(hbuf, ':');
+        if (col) {
+            const char *pp = col + 1;
+            if (!*pp) return false;
+            for (; *pp; pp++) if (!isdigit((unsigned char)*pp)) return false;
+            *col = '\0';
         }
-        if (chunk_sz > max_out || dec.len > max_out - chunk_sz) {
-            sbuf_free(&dec);
-            return (size_t)-1;
-        }
-        if (pos + chunk_sz + 2u > src_len) {
-            sbuf_free(&dec);
-            return (size_t)-1;
-        }
-        sbuf_append(&dec, src + pos, chunk_sz);
-        if (!dec.data) return (size_t)-1;
-        pos += chunk_sz;
-        if (src[pos] != '\r' || src[pos + 1u] != '\n') {
-            sbuf_free(&dec);
-            return (size_t)-1;
-        }
-        pos += 2u;
     }
-    sbuf_free(&dec);
-    return (size_t)-1;
-}
 
-static bool chunked_body_has_terminator(const char *body, size_t body_len) {
-    if (body_len >= 5u && memcmp(body, "0\r\n\r\n", 5u) == 0) return true;
-    for (size_t i = 0u; i + 7u <= body_len; i++) {
-        if (memcmp(body + i, "\r\n0\r\n\r\n", 7u) == 0) return true;
+    if (strcasecmp(hostname, "localhost") == 0 ||
+        strcmp(hostname, "127.0.0.1") == 0 ||
+        strcmp(hostname, "[::1]") == 0 ||
+        strcmp(hostname, "::1") == 0) {
+        return true;
+    }
+    if (srv && srv->host_copy[0]) {
+        if (strcasecmp(hostname, srv->host_copy) == 0) return true;
+        if (strcmp(srv->host_copy, "0.0.0.0") == 0) {
+            /* Bound to all LAN interfaces: accept direct IPv4/IPv6 literals, never arbitrary DNS names. */
+            struct in_addr a4;
+            if (inet_pton(AF_INET, hostname, &a4) == 1) return true;
+            if (hostname[0] == '[') {
+                size_t l = strlen(hostname);
+                if (l > 2u && hostname[l - 1u] == ']') {
+                    char v6[128];
+                    if (l - 2u < sizeof(v6)) {
+                        memcpy(v6, hostname + 1, l - 2u);
+                        v6[l - 2u] = '\0';
+                        struct in6_addr a6;
+                        if (inet_pton(AF_INET6, v6, &a6) == 1) return true;
+                    }
+                }
+            }
+        }
     }
     return false;
+}
+
+static bool http_origin_allowed(const q4_http_server_t *srv, const char *orig, size_t olen) {
+    if (!orig || olen == 0u || olen >= 256u) return false;
+    for (size_t i = 0u; i < olen; i++) {
+        if ((unsigned char)orig[i] < 0x20u || orig[i] == '\r' || orig[i] == '\n') return false;
+    }
+    /* Check explicit opt-in HARMONY_CORS_ORIGINS comma-separated allowlist (never '*') */
+    const char *env_cors = getenv("HARMONY_CORS_ORIGINS");
+    if (env_cors && env_cors[0]) {
+        const char *p = env_cors;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',') p++;
+            const char *s = p;
+            while (*p && *p != ',') p++;
+            const char *e = p;
+            while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            size_t el = (size_t)(e - s);
+            if (el > 0u && !(el == 1u && s[0] == '*') &&
+                el == olen && strncasecmp(s, orig, el) == 0) {
+                return true;
+            }
+        }
+    }
+    /* Allow same-host loopback / configured bind IP origins with http:// scheme */
+    if (olen <= 7u || strncasecmp(orig, "http://", 7) != 0) return false;
+    const char *hostpart = orig + 7u;
+    size_t hlen = olen - 7u;
+    if (memchr(hostpart, '/', hlen) != NULL || memchr(hostpart, '@', hlen) != NULL) return false;
+    return http_host_name_allowed(srv, hostpart, hlen);
+}
+
+static int http_validate_host_and_origin(const q4_http_server_t *srv,
+                                         const char *hdr_start, const char *hdr_end,
+                                         char *cors_out, size_t cors_cap) {
+    if (cors_out && cors_cap > 0u) cors_out[0] = '\0';
+    int host_cnt = 0, orig_cnt = 0;
+    const char *host_v = NULL; size_t host_l = 0u;
+    const char *orig_v = NULL; size_t orig_l = 0u;
+
+    /* Skip request line */
+    const char *h = (const char *)memmem(hdr_start, (size_t)(hdr_end - hdr_start), "\r\n", 2u);
+    if (!h) return 400;
+    h += 2u;
+
+    while (h < hdr_end) {
+        const char *nl = (const char *)memmem(h, (size_t)(hdr_end - h), "\r\n", 2u);
+        const char *line_end = nl ? nl : hdr_end;
+        size_t llen = (size_t)(line_end - h);
+        if (llen >= 5u && strncasecmp(h, "Host:", 5) == 0) {
+            const char *v = h + 5;
+            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+            const char *ve = line_end;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            host_cnt++;
+            host_v = v;
+            host_l = (size_t)(ve - v);
+        } else if (llen >= 7u && strncasecmp(h, "Origin:", 7) == 0) {
+            const char *v = h + 7;
+            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+            const char *ve = line_end;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            orig_cnt++;
+            orig_v = v;
+            orig_l = (size_t)(ve - v);
+        }
+        if (!nl) break;
+        h = nl + 2u;
+    }
+
+    if (host_cnt != 1 || host_l == 0u) return 400;
+    if (!http_host_name_allowed(srv, host_v, host_l)) return 403;
+    if (orig_cnt > 1) return 403;
+    if (orig_cnt == 1) {
+        if (!http_origin_allowed(srv, orig_v, orig_l)) return 403;
+        if (cors_out && cors_cap > orig_l) {
+            memcpy(cors_out, orig_v, orig_l);
+            cors_out[orig_l] = '\0';
+        }
+    }
+    return 0;
+}
+
+/* Incremental RFC 9112 Transfer-Encoding: chunked state machine (#103):
+ * handles arbitrary chunk extensions (0;ext=1), trailers, and embedded \r\n0\r\n\r\n inside data. */
+typedef enum {
+    CHK_SIZE_LINE = 0,
+    CHK_DATA      = 1,
+    CHK_DATA_CRLF = 2,
+    CHK_TRAILERS  = 3,
+    CHK_DONE      = 4,
+    CHK_ERR_BAD   = 5,
+    CHK_ERR_LARGE = 6
+} chunk_state_t;
+
+typedef struct chunk_dec {
+    chunk_state_t st;
+    size_t        rem;
+    size_t        max_out;
+    sbuf_t        out;
+} chunk_dec_t;
+
+static size_t chunk_dec_feed_const(chunk_dec_t *cd, const char *raw, size_t rlen) {
+    size_t pos = 0u;
+    while (cd->st < CHK_DONE) {
+        if (cd->st == CHK_SIZE_LINE) {
+            const char *eol = (const char *)memmem(raw + pos, rlen - pos, "\r\n", 2u);
+            if (!eol) {
+                if (rlen - pos > 4096u) cd->st = CHK_ERR_BAD;
+                break;
+            }
+            const char *line = raw + pos;
+            size_t hex_len = (size_t)(eol - line);
+            const char *semi = (const char *)memchr(line, ';', hex_len);
+            if (semi) hex_len = (size_t)(semi - line);
+            while (hex_len > 0u && (*line == ' ' || *line == '\t')) { line++; hex_len--; }
+            while (hex_len > 0u && (line[hex_len - 1u] == ' ' || line[hex_len - 1u] == '\t')) hex_len--;
+            if (hex_len == 0u || hex_len > 16u) { cd->st = CHK_ERR_BAD; break; }
+            size_t csz = 0u;
+            for (size_t i = 0u; i < hex_len; i++) {
+                int hv = hex_val(line[i]);
+                if (hv < 0) { cd->st = CHK_ERR_BAD; break; }
+                if (csz > (SIZE_MAX >> 4)) { cd->st = CHK_ERR_LARGE; break; }
+                csz = (csz << 4) | (size_t)hv;
+            }
+            if (cd->st >= CHK_DONE) break;
+            pos = (size_t)(eol - raw) + 2u;
+            if (csz == 0u) {
+                cd->st = CHK_TRAILERS;
+            } else if (csz > cd->max_out || cd->out.len > cd->max_out - csz) {
+                cd->st = CHK_ERR_LARGE;
+            } else {
+                cd->rem = csz;
+                cd->st  = CHK_DATA;
+            }
+        } else if (cd->st == CHK_DATA) {
+            size_t avail = rlen - pos;
+            if (avail == 0u) break;
+            size_t take = (avail < cd->rem) ? avail : cd->rem;
+            size_t prev_len = cd->out.len;
+            sbuf_append(&cd->out, raw + pos, take);
+            if (!cd->out.data || cd->out.len != prev_len + take) { cd->st = CHK_ERR_LARGE; break; }
+            pos     += take;
+            cd->rem -= take;
+            if (cd->rem == 0u) cd->st = CHK_DATA_CRLF;
+        } else if (cd->st == CHK_DATA_CRLF) {
+            if (rlen - pos < 2u) break;
+            if (raw[pos] != '\r' || raw[pos + 1u] != '\n') { cd->st = CHK_ERR_BAD; break; }
+            pos += 2u;
+            cd->st = CHK_SIZE_LINE;
+        } else if (cd->st == CHK_TRAILERS) {
+            const char *eol = (const char *)memmem(raw + pos, rlen - pos, "\r\n", 2u);
+            if (!eol) {
+                if (rlen - pos > 16384u) cd->st = CHK_ERR_BAD;
+                break;
+            }
+            size_t tlen = (size_t)(eol - (raw + pos));
+            pos = (size_t)(eol - raw) + 2u;
+            if (tlen == 0u) {
+                cd->st = CHK_DONE;
+                break;
+            }
+        }
+    }
+    return pos;
+}
+
+static void chunk_dec_feed(chunk_dec_t *cd, char *raw, size_t *io_raw_len) {
+    size_t rlen = *io_raw_len;
+    size_t pos = chunk_dec_feed_const(cd, raw, rlen);
+    if (pos > 0u) {
+        size_t rem_raw = rlen - pos;
+        if (rem_raw > 0u) memmove(raw, raw + pos, rem_raw);
+        *io_raw_len = rem_raw;
+    }
+}
+
+/* Compatibility wrappers for standalone fuzz/unit harnesses (#103) */
+static __attribute__((unused)) bool chunked_body_has_terminator(const char *raw, size_t raw_len) {
+    if (!raw || raw_len == 0u) return false;
+    chunk_dec_t cd;
+    memset(&cd, 0, sizeof(cd));
+    cd.max_out = raw_len;
+    (void)chunk_dec_feed_const(&cd, raw, raw_len);
+    bool done = (cd.st == CHK_DONE);
+    sbuf_free(&cd.out);
+    return done;
+}
+
+static __attribute__((unused)) size_t decode_http_chunked_body(const char *raw, size_t raw_len,
+                                                               size_t max_out, char **out_body) {
+    if (out_body) *out_body = NULL;
+    if (!raw || raw_len == 0u || !out_body) return (size_t)-1;
+    chunk_dec_t cd;
+    memset(&cd, 0, sizeof(cd));
+    cd.max_out = max_out;
+    (void)chunk_dec_feed_const(&cd, raw, raw_len);
+    if (cd.st != CHK_DONE) {
+        sbuf_free(&cd.out);
+        return (size_t)-1;
+    }
+    if (!cd.out.data) {
+        cd.out.data = (char *)calloc(1u, 1u);
+        if (!cd.out.data) return (size_t)-1;
+    }
+    *out_body = cd.out.data;
+    return cd.out.len;
+}
+
+/* Strict RFC 9112 §6.3 Content-Length / Transfer-Encoding parser (#97/#103).
+ * Returns 0 on success, 400 on malformed/duplicate/conflicting headers, 413 on > max_req. */
+static int http_parse_framing_headers(const char *hdr_start, const char *hdr_end,
+                                      size_t max_req, size_t *out_cl, bool *out_chunked) {
+    *out_cl = 0u;
+    *out_chunked = false;
+    int cl_cnt = 0, te_cnt = 0;
+
+    const char *h = (const char *)memmem(hdr_start, (size_t)(hdr_end - hdr_start), "\r\n", 2u);
+    if (!h) return 400;
+    h += 2u;
+
+    while (h < hdr_end) {
+        const char *nl = (const char *)memmem(h, (size_t)(hdr_end - h), "\r\n", 2u);
+        const char *line_end = nl ? nl : hdr_end;
+        size_t llen = (size_t)(line_end - h);
+        if (llen >= 15u && strncasecmp(h, "Content-Length:", 15) == 0) {
+            cl_cnt++;
+            if (cl_cnt > 1) return 400;
+            const char *v = h + 15;
+            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+            const char *ve = line_end;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            if (v >= ve) return 400;
+            uint64_t val = 0ULL;
+            for (const char *p = v; p < ve; p++) {
+                if (*p < '0' || *p > '9') return 400;
+                uint64_t d = (uint64_t)(*p - '0');
+                if (val > (UINT64_MAX - d) / 10ULL) return 413;
+                val = val * 10ULL + d;
+                if (val > (uint64_t)max_req) return 413;
+            }
+            *out_cl = (size_t)val;
+        } else if (llen >= 18u && strncasecmp(h, "Transfer-Encoding:", 18) == 0) {
+            te_cnt++;
+            const char *v = h + 18;
+            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+            const char *ve = line_end;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t vl = (size_t)(ve - v);
+            if (vl == 7u && strncasecmp(v, "chunked", 7) == 0) {
+                *out_chunked = true;
+            } else {
+                return 400;
+            }
+        }
+        if (!nl) break;
+        h = nl + 2u;
+    }
+    if (te_cnt > 0 && cl_cnt > 0) return 400;
+    return 0;
 }
 
 static void conn_handle_client(q4_http_server_t *srv, int fd) {
@@ -4108,30 +4548,41 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
     struct timeval tv = { 10, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    /* Read HTTP headers + Content-Length / chunked body (cap at 64 MiB for 1M-context prompts).
-     * #1114: Keep hdr_end as a byte OFFSET (never a raw pointer into buf across realloc!)
-     * and allocate cap + 1 bytes from the very first malloc so buf[len] = '\0' never OOBs. */
+    const size_t MAX_HDR = 64u * 1024u;
     const size_t MAX_REQ = 64u * 1024u * 1024u;
+    const uint64_t t_start_ns = q4_now_ns();
+    const uint64_t HDR_DEADLINE_NS = 10ULL * 1000000000ULL;
+    const uint64_t REQ_DEADLINE_NS = 30ULL * 1000000000ULL;
+
+    g_tls_cors_origin = NULL;
     size_t cap = 8192u, len = 0u;
     char *buf = (char *)malloc(cap + 1u);
     if (!buf) { close(fd); return; }
     buf[0] = '\0';
 
+    /* Phase 1 (#84/#90/#97/#103): Read headers ONLY (<= 64 KiB, NUL-safe memmem, deadline). */
     bool   has_hdr     = false;
     size_t hdr_end_off = 0u;
-    size_t content_len = 0u;
-    bool   is_chunked  = false;
-    while (len < MAX_REQ) {
-        if (len + 4096u >= cap && cap < MAX_REQ) {
+    while (!has_hdr) {
+        if (q4_now_ns() - t_start_ns > HDR_DEADLINE_NS) {
+            send_http_err_json(fd, 408, "Request Timeout", "timeout", "Header read timed out");
+            free(buf); close(fd); return;
+        }
+        if (len >= MAX_HDR) {
+            send_http_err_json(fd, 431, "Request Header Fields Too Large",
+                               "invalid_request_error", "HTTP headers exceed 64 KiB limit");
+            free(buf); close(fd); return;
+        }
+        if (len + 4096u >= cap && cap < MAX_HDR + 4096u) {
             size_t nc = cap * 2u;
-            if (nc > MAX_REQ) nc = MAX_REQ;
+            if (nc > MAX_HDR + 4096u) nc = MAX_HDR + 4096u;
             char *nb = (char *)realloc(buf, nc + 1u);
             if (!nb) { free(buf); close(fd); return; }
             buf = nb;
             cap = nc;
         }
         size_t want = cap - len;
-        if (want == 0u) break;
+        if (want > 8192u) want = 8192u;
         ssize_t r = recv(fd, buf + len, want, 0);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -4140,89 +4591,115 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         if (r == 0) break;
         len += (size_t)r;
         buf[len] = '\0';
-        if (!has_hdr) {
-            const char *he = strstr(buf, "\r\n\r\n");
-            if (he) {
-                has_hdr     = true;
-                hdr_end_off = (size_t)(he - buf);
-                /* Scan case-insensitive Content-Length and Transfer-Encoding headers */
-                const char *h = buf;
-                const char *hend = buf + hdr_end_off;
-                while (h < hend) {
-                    const char *nl = strstr(h, "\r\n");
-                    const char *line_end = (nl && nl <= hend) ? nl : hend;
-                    size_t llen = (size_t)(line_end - h);
-                    if (llen >= 15u && strncasecmp(h, "Content-Length:", 15) == 0) {
-                        content_len = (size_t)strtoull(h + 15, NULL, 10);
-                    } else if (llen >= 18u && strncasecmp(h, "Transfer-Encoding:", 18) == 0) {
-                        const char *v = h + 18;
-                        while (v + 7 <= line_end) {
-                            if (strncasecmp(v, "chunked", 7) == 0) { is_chunked = true; break; }
-                            v++;
-                        }
-                    }
-                    if (!nl || nl >= hend) break;
-                    h = nl + 2;
-                }
-                const size_t hbytes = hdr_end_off + 4u;
-                if (!is_chunked) {
-                    if (content_len > MAX_REQ || hbytes > MAX_REQ - content_len) {
-                        send_http_resp(fd, 413, "Payload Too Large", "application/json", "{}", 2);
-                        free(buf); close(fd); return;
-                    }
-                    /* Proactively grow once to exact hbytes + content_len so large 2K-32K+ prompts
-                     * avoid repeated reallocs while streaming over loopback/TCP. */
-                    const size_t need_cap = hbytes + content_len;
-                    if (need_cap > cap) {
-                        char *nb = (char *)realloc(buf, need_cap + 1u);
-                        if (!nb) { free(buf); close(fd); return; }
-                        buf = nb;
-                        cap = need_cap;
-                    }
-                }
+        const char *he = (const char *)memmem(buf, len, "\r\n\r\n", 4u);
+        if (he) {
+            hdr_end_off = (size_t)(he - buf);
+            if (hdr_end_off > MAX_HDR) {
+                send_http_err_json(fd, 431, "Request Header Fields Too Large",
+                                   "invalid_request_error", "HTTP headers exceed 64 KiB limit");
+                free(buf); close(fd); return;
             }
-        }
-        if (has_hdr) {
-            const size_t hbytes = hdr_end_off + 4u;
-            if (!is_chunked) {
-                if (len >= hbytes + content_len) break;
-            } else if (len > hbytes && chunked_body_has_terminator(buf + hbytes, len - hbytes)) {
-                break;
-            }
+            has_hdr = true;
         }
     }
 
     if (!has_hdr) { free(buf); close(fd); return; }
 
-    /* Derive hdr_end and body ONLY AFTER the recv/realloc loop has completed! */
-    const char *hdr_end = buf + hdr_end_off;
-    char method[16] = {0}, path[256] = {0};
-    if (sscanf(buf, "%15s %255s", method, path) != 2) {
+    /* Reject embedded NUL bytes inside HTTP headers */
+    if (memchr(buf, '\0', hdr_end_off) != NULL) {
+        send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Invalid NUL in HTTP headers");
         free(buf); close(fd); return;
+    }
+
+    const char *hdr_end = buf + hdr_end_off;
+    char method[16] = {0}, path[256] = {0}, http_ver[16] = {0};
+    {
+        const char *rl_end = (const char *)memmem(buf, hdr_end_off, "\r\n", 2u);
+        size_t rl_len = rl_end ? (size_t)(rl_end - buf) : hdr_end_off;
+        if (rl_len == 0u || rl_len >= 512u) {
+            send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Malformed request line");
+            free(buf); close(fd); return;
+        }
+        char rline[512];
+        memcpy(rline, buf, rl_len);
+        rline[rl_len] = '\0';
+        if (sscanf(rline, "%15s %255s %15s", method, path, http_ver) < 2) {
+            send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Malformed request line");
+            free(buf); close(fd); return;
+        }
     }
     char *q = strchr(path, '?');
     if (q) *q = '\0';
 
-    char *chunked_decoded = NULL;
-    const char *body = hdr_end + 4u;
-    size_t have_body = len - (hdr_end_off + 4u);
-    if (is_chunked) {
-        size_t dlen = decode_http_chunked_body(body, have_body, MAX_REQ, &chunked_decoded);
-        if (dlen == (size_t)-1 || !chunked_decoded) {
+    /* Validate Host (DNS-rebinding defense) and Origin (CORS allowlist) BEFORE auth & body! */
+    char cors_origin[256];
+    cors_origin[0] = '\0';
+    int ho_rc = http_validate_host_and_origin(srv, buf, hdr_end, cors_origin, sizeof(cors_origin));
+    if (ho_rc != 0) {
+        if (ho_rc == 400) {
             send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
-                               "Malformed chunked request body");
-            free(chunked_decoded);
-            free(buf);
-            close(fd);
-            return;
+                               "Missing or malformed Host header");
+        } else {
+            send_http_err_json(fd, 403, "Forbidden", "forbidden",
+                               "Untrusted Host or Origin header");
         }
-        body      = chunked_decoded;
-        have_body = dlen;
-    } else {
-        if (have_body > content_len) have_body = content_len;
+        free(buf); close(fd); return;
+    }
+    g_tls_cors_origin = cors_origin[0] ? cors_origin : NULL;
+
+    /* Parse and strictly validate Content-Length / Transfer-Encoding BEFORE auth & body! */
+    size_t content_len = 0u;
+    bool   is_chunked  = false;
+    int fr_rc = http_parse_framing_headers(buf, hdr_end, MAX_REQ, &content_len, &is_chunked);
+    if (fr_rc == 413) {
+        send_http_resp(fd, 413, "Payload Too Large", "application/json", "{}", 2);
+        g_tls_cors_origin = NULL; free(buf); close(fd); return;
+    } else if (fr_rc != 0) {
+        send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
+                           "Invalid or conflicting Content-Length / Transfer-Encoding header");
+        g_tls_cors_origin = NULL; free(buf); close(fd); return;
     }
 
-    /* #1431: Parse optional X-Harmony-Agent-Id & X-Harmony-Priority headers for multi-agent slot routing */
+    /* Fast pre-body routes: OPTIONS, UI HTML, and /health (redacted when unauthenticated + --api-key) */
+    if (strcmp(method, "OPTIONS") == 0) {
+        send_http_resp(fd, 204, "No Content", "text/plain", "", 0);
+        g_tls_cors_origin = NULL; free(buf); close(fd); return;
+    }
+    if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
+        send_http_resp(fd, 200, "OK", "text/html; charset=utf-8",
+                       q4_web_index_html, q4_web_index_html_len);
+        g_tls_cors_origin = NULL; free(buf); close(fd); return;
+    }
+    if (strcmp(method, "GET") == 0 && (strcmp(path, "/health") == 0 || strcmp(path, "/v1/health") == 0)) {
+        /* #84/#103: When --api-key is configured and caller is unauthenticated, return minimal
+         * {"status":"ok"} with zero device telemetry disclosure (keeps #442 and #456 passing!). */
+        if (srv->api_key_copy[0] != '\0' && !check_bearer_auth(buf, hdr_end, srv->api_key_copy)) {
+            static const char k_min_ok[] = "{\"status\":\"ok\"}";
+            send_http_resp(fd, 200, "OK", "application/json", k_min_ok, sizeof(k_min_ok) - 1u);
+        } else {
+            char hjson[2048];
+            pthread_rwlock_rdlock(&srv->eng_rwlock);
+            q4_engine_t *heng = atomic_load_explicit(&srv->suspended, memory_order_acquire) ? NULL : srv->eng;
+            int hn = q4_http_format_telemetry_json(srv, heng, "", hjson, sizeof(hjson));
+            pthread_rwlock_unlock(&srv->eng_rwlock);
+            if (hn > 0) {
+                send_http_resp(fd, 200, "OK", "application/json", hjson, (size_t)hn);
+            } else {
+                const char *fb = "{\"status\":\"ok\",\"running\":true}";
+                send_http_resp(fd, 200, "OK", "application/json", fb, strlen(fb));
+            }
+        }
+        g_tls_cors_origin = NULL; free(buf); close(fd); return;
+    }
+
+    /* #84/#90/#97/#103: Enforce Bearer auth IMMEDIATELY after headers — BEFORE allocating or
+     * reading ANY request body (eliminates 64 MiB pre-auth OOM amplification DoS!). */
+    if (!check_bearer_auth(buf, hdr_end, srv->api_key_copy)) {
+        send_http_401(fd);
+        g_tls_cors_origin = NULL; free(buf); close(fd); return;
+    }
+
+    /* #1431: Parse optional X-Harmony-Agent-Id & X-Harmony-Priority headers before body reallocs */
     char agent_id_hdr[Q4_AGENT_ID_MAX];
     agent_id_hdr[0] = '\0';
     bool has_agent_hdr = false;
@@ -4230,8 +4707,8 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
     {
         const char *h = buf;
         while (h < hdr_end) {
-            const char *nl = strstr(h, "\r\n");
-            const char *line_end = (nl && nl <= hdr_end) ? nl : hdr_end;
+            const char *nl = (const char *)memmem(h, (size_t)(hdr_end - h), "\r\n", 2u);
+            const char *line_end = nl ? nl : hdr_end;
             size_t llen = (size_t)(line_end - h);
             if (llen >= 19u && strncasecmp(h, "X-Harmony-Agent-Id:", 19) == 0) {
                 const char *v = h + 19;
@@ -4253,37 +4730,120 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                 pv[vl] = '\0';
                 agent_prio = q4_agent_parse_prio(pv, Q4_AGENT_PRIO_P0_USER_VOICE);
             }
-            if (!nl || nl >= hdr_end) break;
-            h = nl + 2;
+            if (!nl) break;
+            h = nl + 2u;
         }
     }
 
-    if (strcmp(method, "OPTIONS") == 0) {
-        send_http_resp(fd, 204, "No Content", "text/plain", "", 0);
-    } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
-        send_http_resp(fd, 200, "OK", "text/html; charset=utf-8",
-                       q4_web_index_html, q4_web_index_html_len);
-    } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/health") == 0 || strcmp(path, "/v1/health") == 0)) {
-        char hjson[2048];
-        pthread_rwlock_rdlock(&srv->eng_rwlock);
-        q4_engine_t *heng = atomic_load_explicit(&srv->suspended, memory_order_acquire) ? NULL : srv->eng;
-        int hn = q4_http_format_telemetry_json(srv, heng, "", hjson, sizeof(hjson));
-        pthread_rwlock_unlock(&srv->eng_rwlock);
-        if (hn > 0) {
-            send_http_resp(fd, 200, "OK", "application/json", hjson, (size_t)hn);
-        } else {
-            const char *fb = "{\"status\":\"ok\",\"running\":true}";
-            send_http_resp(fd, 200, "OK", "application/json", fb, strlen(fb));
+    /* Phase 2: Incrementally read authenticated request body (NO upfront content_len malloc!) */
+    const size_t hbytes = hdr_end_off + 4u;
+    char *chunked_decoded = NULL;
+    const char *body = "";
+    size_t have_body = 0u;
+
+    if (is_chunked) {
+        chunk_dec_t cd;
+        memset(&cd, 0, sizeof(cd));
+        cd.st      = CHK_SIZE_LINE;
+        cd.max_out = MAX_REQ;
+        size_t raw_cap = 16384u;
+        size_t raw_len = (len > hbytes) ? (len - hbytes) : 0u;
+        if (raw_len > raw_cap) raw_cap = raw_len + 4096u;
+        char *raw = (char *)malloc(raw_cap);
+        if (!raw) {
+            g_tls_cors_origin = NULL; free(buf); close(fd); return;
         }
-    } else if (!check_bearer_auth(buf, hdr_end, srv->api_key_copy)) {
-        send_http_401(fd);
-    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
-        char mjson[512];
-        snprintf(mjson, sizeof(mjson),
-                 "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
-                 "\"created\":1765065600,\"owned_by\":\"harmony\"}]}",
-                 srv->model_copy);
-        send_http_resp(fd, 200, "OK", "application/json", mjson, strlen(mjson));
+        if (raw_len > 0u) memcpy(raw, buf + hbytes, raw_len);
+        chunk_dec_feed(&cd, raw, &raw_len);
+        while (cd.st < CHK_DONE) {
+            if (q4_now_ns() - t_start_ns > REQ_DEADLINE_NS) {
+                cd.st = CHK_ERR_BAD;
+                break;
+            }
+            if (raw_len + 4096u >= raw_cap) {
+                size_t nc = raw_cap * 2u;
+                if (nc > 256u * 1024u) nc = 256u * 1024u;
+                if (nc <= raw_len) { cd.st = CHK_ERR_BAD; break; }
+                char *nr = (char *)realloc(raw, nc);
+                if (!nr) { cd.st = CHK_ERR_LARGE; break; }
+                raw = nr; raw_cap = nc;
+            }
+            ssize_t r = recv(fd, raw + raw_len, raw_cap - raw_len, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                cd.st = CHK_ERR_BAD;
+                break;
+            }
+            if (r == 0) { cd.st = CHK_ERR_BAD; break; }
+            raw_len += (size_t)r;
+            chunk_dec_feed(&cd, raw, &raw_len);
+        }
+        free(raw);
+        if (cd.st == CHK_ERR_LARGE) {
+            sbuf_free(&cd.out);
+            send_http_resp(fd, 413, "Payload Too Large", "application/json", "{}", 2);
+            g_tls_cors_origin = NULL; free(buf); close(fd); return;
+        }
+        if (cd.st != CHK_DONE) {
+            sbuf_free(&cd.out);
+            send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
+                               "Malformed chunked request body");
+            g_tls_cors_origin = NULL; free(buf); close(fd); return;
+        }
+        chunked_decoded = cd.out.data ? cd.out.data : strdup("");
+        if (!chunked_decoded) {
+            g_tls_cors_origin = NULL; free(buf); close(fd); return;
+        }
+        body      = chunked_decoded;
+        have_body = cd.out.len;
+    } else if (content_len > 0u) {
+        if (hbytes > MAX_REQ || content_len > MAX_REQ - hbytes) {
+            send_http_resp(fd, 413, "Payload Too Large", "application/json", "{}", 2);
+            g_tls_cors_origin = NULL; free(buf); close(fd); return;
+        }
+        const size_t target_len = hbytes + content_len;
+        while (len < target_len) {
+            if (q4_now_ns() - t_start_ns > REQ_DEADLINE_NS) {
+                send_http_err_json(fd, 408, "Request Timeout", "timeout", "Body read timed out");
+                g_tls_cors_origin = NULL; free(buf); close(fd); return;
+            }
+            if (len + 4096u >= cap && cap < target_len) {
+                size_t nc = cap * 2u;
+                if (nc > target_len) nc = target_len;
+                char *nb = (char *)realloc(buf, nc + 1u);
+                if (!nb) { g_tls_cors_origin = NULL; free(buf); close(fd); return; }
+                buf = nb;
+                cap = nc;
+            }
+            size_t want = target_len - len;
+            if (want > cap - len) want = cap - len;
+            ssize_t r = recv(fd, buf + len, want, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+            len += (size_t)r;
+            buf[len] = '\0';
+        }
+        if (len < target_len) {
+            send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
+                               "Truncated request body");
+            g_tls_cors_origin = NULL; free(buf); close(fd); return;
+        }
+        buf[target_len] = '\0';
+        body      = buf + hbytes;
+        have_body = content_len;
+    }
+
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+        /* #90/#97: Escape model name via sbuf_json_str instead of raw snprintf "%s" */
+        sbuf_t mb = {0};
+        sbuf_puts(&mb, "{\"object\":\"list\",\"data\":[{\"id\":");
+        sbuf_json_str(&mb, srv->model_copy, strlen(srv->model_copy));
+        sbuf_puts(&mb, ",\"object\":\"model\",\"created\":1765065600,\"owned_by\":\"harmony\"}]}");
+        if (mb.data) send_http_resp(fd, 200, "OK", "application/json", mb.data, mb.len);
+        sbuf_free(&mb);
     } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/api/stats") == 0 || strcmp(path, "/v1/metrics") == 0)) {
         q4_turn_timings_t t;
         memset(&t, 0, sizeof(t));
@@ -4351,12 +4911,14 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         if (b.data && b.len > 0u && b.data[b.len - 1u] == '}') {
             b.len--;
             b.data[b.len] = '\0';
-            char tail_act[224];
+            const bool efault = atomic_load_explicit(&srv->engine_fault, memory_order_acquire);
+            char tail_act[256];
             snprintf(tail_act, sizeof(tail_act),
-                     ",\"status\":\"%s\",\"suspended\":%s,"
+                     ",\"status\":\"%s\",\"suspended\":%s,\"engine_fault\":%s,"
                      "\"active_requests\":%u,\"last_activity_ms\":%llu,\"idle_ms\":%llu}",
-                     is_susp ? "suspended" : "ok",
+                     is_susp ? "suspended" : (efault ? "error" : "ok"),
                      is_susp ? "true" : "false",
+                     efault ? "true" : "false",
                      sls.active_requests,
                      (unsigned long long)sls.last_activity_ms,
                      (unsigned long long)sls.idle_ms);
@@ -4376,14 +4938,56 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         send_http_resp(fd, 200, "OK", "application/json", ok, strlen(ok));
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/trim") == 0) {
         int trim_level = Q4_TRIM_MODERATE;
+        bool trim_bad_json = false;
         if (body && have_body > 0u) {
-            if (strstr(body, "critical") != NULL || strstr(body, "CRITICAL") != NULL ||
-                strstr(body, ":2") != NULL || strstr(body, ": 2") != NULL) {
-                trim_level = Q4_TRIM_CRITICAL;
-            } else if (strstr(body, "ui_hidden") != NULL || strstr(body, "UI_HIDDEN") != NULL ||
-                       strstr(body, ":3") != NULL || strstr(body, ": 3") != NULL) {
-                trim_level = Q4_TRIM_UI_HIDDEN;
+            jcur_t tc = { body, body + have_body };
+            j_ws(&tc);
+            if (tc.p < tc.end) {
+                if (!j_validate_json_doc(body, have_body) || *tc.p != '{') {
+                    trim_bad_json = true;
+                } else {
+                    tc.p++;
+                    while (tc.p < tc.end) {
+                        j_ws(&tc);
+                        if (tc.p < tc.end && *tc.p == '}') { tc.p++; break; }
+                        char *tk = j_parse_string(&tc);
+                        if (!tk) break;
+                        j_ws(&tc);
+                        if (tc.p < tc.end && *tc.p == ':') tc.p++;
+                        j_ws(&tc);
+                        if (strcmp(tk, "level") == 0) {
+                            if (tc.p < tc.end && *tc.p == '"') {
+                                char *tv = j_parse_string(&tc);
+                                if (tv) {
+                                    if (strcasecmp(tv, "critical") == 0) trim_level = Q4_TRIM_CRITICAL;
+                                    else if (strcasecmp(tv, "ui_hidden") == 0) trim_level = Q4_TRIM_UI_HIDDEN;
+                                    else if (strcasecmp(tv, "moderate") == 0) trim_level = Q4_TRIM_MODERATE;
+                                    free(tv);
+                                }
+                            } else {
+                                double dv = 0.0;
+                                if (j_parse_number(&tc, &dv)) {
+                                    int iv = (int)dv;
+                                    if (iv == Q4_TRIM_CRITICAL || iv == Q4_TRIM_UI_HIDDEN || iv == Q4_TRIM_MODERATE) {
+                                        trim_level = iv;
+                                    }
+                                } else {
+                                    j_skip_value(&tc, 1);
+                                }
+                            }
+                        } else {
+                            j_skip_value(&tc, 1);
+                        }
+                        free(tk);
+                        j_ws(&tc);
+                        if (tc.p < tc.end && *tc.p == ',') tc.p++;
+                    }
+                }
             }
+        }
+        if (trim_bad_json) {
+            send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Malformed JSON body");
+            g_tls_cors_origin = NULL; free(chunked_decoded); free(buf); close(fd); return;
         }
         const uint64_t t0_trim = q4_now_ns();
         q4_trim_result_t tr;
@@ -4419,10 +5023,48 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         send_http_resp(fd, 200, "OK", "application/json", tjson, (tn > 0) ? (size_t)tn : 0u);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/harmony/shrink") == 0 || strcmp(path, "/v1/harmony/reclaim") == 0)) {
-        const bool is_reclaim = (strcmp(path, "/v1/harmony/reclaim") == 0) ||
-                                (body && have_body > 0u &&
-                                 (strstr(body, "\"reclaim\"") != NULL ||
-                                  strstr(body, "\"restore\"") != NULL));
+        bool is_reclaim = (strcmp(path, "/v1/harmony/reclaim") == 0);
+        bool sh_bad_json = false;
+        if (body && have_body > 0u) {
+            jcur_t sc_j = { body, body + have_body };
+            j_ws(&sc_j);
+            if (sc_j.p < sc_j.end) {
+                if (!j_validate_json_doc(body, have_body) || *sc_j.p != '{') {
+                    sh_bad_json = true;
+                } else if (!is_reclaim) {
+                    sc_j.p++;
+                    while (sc_j.p < sc_j.end) {
+                        j_ws(&sc_j);
+                        if (sc_j.p < sc_j.end && *sc_j.p == '}') { sc_j.p++; break; }
+                        char *sk = j_parse_string(&sc_j);
+                        if (!sk) break;
+                        j_ws(&sc_j);
+                        if (sc_j.p < sc_j.end && *sc_j.p == ':') sc_j.p++;
+                        j_ws(&sc_j);
+                        if (strcmp(sk, "action") == 0) {
+                            char *sv = j_parse_string(&sc_j);
+                            if (sv) {
+                                if (strcasecmp(sv, "reclaim") == 0 || strcasecmp(sv, "restore") == 0) {
+                                    is_reclaim = true;
+                                }
+                                free(sv);
+                            } else {
+                                j_skip_value(&sc_j, 1);
+                            }
+                        } else {
+                            j_skip_value(&sc_j, 1);
+                        }
+                        free(sk);
+                        j_ws(&sc_j);
+                        if (sc_j.p < sc_j.end && *sc_j.p == ',') sc_j.p++;
+                    }
+                }
+            }
+        }
+        if (sh_bad_json) {
+            send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Malformed JSON body");
+            g_tls_cors_origin = NULL; free(chunked_decoded); free(buf); close(fd); return;
+        }
         const uint64_t t0_el = q4_now_ns();
         q4_elastic_result_t er;
         memset(&er, 0, sizeof(er));
@@ -4493,11 +5135,15 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             uint32_t cslot = Q4_AGENT_SLOT_INVALID;
             int crc = q4_agent_pool_cancel_by_agent_id(srv->agent_pool, target_id, &cslot);
             if (crc == Q4_AGENT_OK) {
-                char cjson[192];
-                snprintf(cjson, sizeof(cjson),
-                         "{\"cancelled\":true,\"agent_id\":\"%s\",\"slot_id\":%u}",
-                         target_id, cslot);
-                send_http_resp(fd, 200, "OK", "application/json", cjson, strlen(cjson));
+                /* #90/#97: Escape target_id via sbuf_json_str instead of raw snprintf "%s" */
+                sbuf_t cb = {0};
+                sbuf_puts(&cb, "{\"cancelled\":true,\"agent_id\":");
+                sbuf_json_str(&cb, target_id, strlen(target_id));
+                char sfx[48];
+                snprintf(sfx, sizeof(sfx), ",\"slot_id\":%u}", cslot);
+                sbuf_puts(&cb, sfx);
+                if (cb.data) send_http_resp(fd, 200, "OK", "application/json", cb.data, cb.len);
+                sbuf_free(&cb);
             } else {
                 const char *nf = "{\"cancelled\":false,\"error\":\"agent_not_found\"}";
                 send_http_resp(fd, 404, "Not Found", "application/json", nf, strlen(nf));
@@ -4524,6 +5170,7 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         send_http_resp(fd, 404, "Not Found", "application/json", nf, strlen(nf));
     }
 
+    g_tls_cors_origin = NULL;
     free(chunked_decoded);
     free(buf);
     close(fd);
@@ -4652,6 +5299,7 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     srv->active_conns = 0u;
     atomic_init(&srv->stop, false);
     atomic_init(&srv->suspended, false);
+    atomic_init(&srv->engine_fault, false);
     atomic_init(&srv->lease_active, false);
     atomic_init(&srv->owner_epoch, q4_engine_get_owner_epoch(eng));
     atomic_init(&srv->release_proof_epoch, 0ULL);
@@ -4851,17 +5499,41 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
             if (errno == EINTR || errno == EAGAIN) continue;
             break;
         }
+        /* #84/#90/#97/#103: Cap concurrent connection threads to defeat connection-flood / OOM DoS. */
+        const uint32_t MAX_CONNS = 32u;
+        bool conn_accepted = false;
+        pthread_mutex_lock(&srv->conn_mu);
+        if (srv->active_conns < MAX_CONNS) {
+            srv->active_conns++;
+            conn_accepted = true;
+        }
+        pthread_mutex_unlock(&srv->conn_mu);
+        if (!conn_accepted) {
+            static const char k_busy[] =
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 55\r\n"
+                "Connection: close\r\n\r\n"
+                "{\"error\":{\"message\":\"Too many concurrent connections\"}}";
+            (void)send_all(cfd, k_busy, sizeof(k_busy) - 1u);
+            close(cfd);
+            continue;
+        }
         conn_arg_t *ca = (conn_arg_t *)malloc(sizeof(*ca));
-        if (!ca) { close(cfd); continue; }
+        if (!ca) {
+            pthread_mutex_lock(&srv->conn_mu);
+            if (srv->active_conns > 0u) srv->active_conns--;
+            if (srv->active_conns == 0u) pthread_cond_broadcast(&srv->conn_cv);
+            pthread_mutex_unlock(&srv->conn_mu);
+            close(cfd);
+            continue;
+        }
         ca->srv = srv;
         ca->fd  = cfd;
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_mutex_lock(&srv->conn_mu);
-        srv->active_conns++;
-        pthread_mutex_unlock(&srv->conn_mu);
         if (pthread_create(&th, &attr, conn_thread, ca) != 0) {
             pthread_mutex_lock(&srv->conn_mu);
             if (srv->active_conns > 0u) srv->active_conns--;
@@ -4976,6 +5648,7 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
     pthread_rwlock_wrlock(&srv->eng_rwlock);
     srv->eng = new_eng;
     if (new_eng) {
+        atomic_store_explicit(&srv->engine_fault, false, memory_order_release);
         atomic_store_explicit(&srv->owner_epoch, q4_engine_get_owner_epoch(new_eng), memory_order_release);
         atomic_store_explicit(&srv->release_proof_bits, 0u, memory_order_release);
         atomic_store_explicit(&srv->release_proof_epoch, 0ULL, memory_order_release);
@@ -5088,8 +5761,11 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
     sbuf_json_str(&b, status_s, strlen(status_s));
     sbuf_puts(&b, ",\"running\":");
     sbuf_puts(&b, running ? "true" : "false");
+    const bool eng_fault = srv ? atomic_load_explicit(&srv->engine_fault, memory_order_acquire) : false;
     sbuf_puts(&b, ",\"suspended\":");
     sbuf_puts(&b, suspended ? "true" : "false");
+    sbuf_puts(&b, ",\"engine_fault\":");
+    sbuf_puts(&b, eng_fault ? "true" : "false");
     sbuf_puts(&b, ",\"backend\":");
     sbuf_json_str(&b, backend, strlen(backend));
     sbuf_puts(&b, ",\"model\":");

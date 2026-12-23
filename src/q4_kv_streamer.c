@@ -67,7 +67,7 @@ struct q4_kv_streamer {
     uint32_t stage_cap_tokens;
 
     /* Inline-bitset KV cell metadata (3 bits per 8-token block -> 60 KiB @ 128K x 10L!) */
-    uint64_t *alloc_bits;        /* [n_qsa_layers * bitset_words_per_layer] */
+    _Atomic uint64_t *alloc_bits; /* [n_qsa_layers * bitset_words_per_layer] */
     uint64_t *resident_bits;     /* [n_qsa_layers * bitset_words_per_layer] */
     uint64_t *dirty_bits;        /* [n_qsa_layers * bitset_words_per_layer] */
     uint64_t  meta_bytes;
@@ -111,6 +111,16 @@ struct q4_kv_streamer {
 
 static inline void bitset_set(uint64_t *bits, uint32_t words_per_l, uint32_t l, uint32_t b) {
     bits[(size_t)l * words_per_l + (b >> 6u)] |= (1ULL << (b & 63u));
+}
+
+static inline void bitset_set_atomic(_Atomic uint64_t *bits, uint32_t words_per_l, uint32_t l, uint32_t b) {
+    atomic_fetch_or_explicit(&bits[(size_t)l * words_per_l + (b >> 6u)],
+                             1ULL << (b & 63u), memory_order_release);
+}
+
+static inline bool bitset_test_atomic(const _Atomic uint64_t *bits, uint32_t words_per_l, uint32_t l, uint32_t b) {
+    uint64_t w = atomic_load_explicit(&bits[(size_t)l * words_per_l + (b >> 6u)], memory_order_acquire);
+    return ((w >> (b & 63u)) & 1ULL) != 0ULL;
 }
 
 static inline bool bitset_test(const uint64_t *bits, uint32_t words_per_l, uint32_t l, uint32_t b) {
@@ -240,7 +250,7 @@ static void kvs_run_worker_slice(q4_kv_streamer_t *ks, kvs_gather_job_t *job, ui
         uint8_t *dst = sl->blk_scratch + (size_t)ui * (size_t)ks->blk8_payload_bytes;
 
         if (blk8 >= ks->blocks_per_layer ||
-            !bitset_test(ks->alloc_bits, ks->bitset_words_per_layer, job->qsa_idx, blk8)) {
+            !bitset_test_atomic(ks->alloc_bits, ks->bitset_words_per_layer, job->qsa_idx, blk8)) {
             memset(dst, 0, ks->blk8_payload_bytes);
             continue;
         }
@@ -352,6 +362,7 @@ static int kvs_ensure_pool_locked(q4_kv_streamer_t *ks) {
     if (ks->pool_started) return 0;
     const size_t align = q4_page_align_bytes();
     for (uint32_t w = 0u; w < ks->n_workers; w++) {
+        if (ks->worker_bounce[w] != NULL) continue;
         void *p = NULL;
         size_t sz = (ks->blk8_disk_bytes + align - 1u) & ~(align - 1u);
         if (posix_memalign(&p, align, sz) != 0 || !p) {
@@ -417,10 +428,13 @@ q4_kv_streamer_t *q4_kv_streamer_create(const q4_kv_streamer_config_t *cfg) {
     }
 
     const size_t total_words = (size_t)ks->n_qsa_layers * (size_t)ks->bitset_words_per_layer;
-    ks->alloc_bits    = (uint64_t *)calloc(total_words, sizeof(uint64_t));
+    ks->alloc_bits    = (_Atomic uint64_t *)calloc(total_words, sizeof(_Atomic uint64_t));
     ks->resident_bits = (uint64_t *)calloc(total_words, sizeof(uint64_t));
     ks->dirty_bits    = (uint64_t *)calloc(total_words, sizeof(uint64_t));
     ks->meta_bytes    = 3ULL * (uint64_t)total_words * sizeof(uint64_t);
+    if (ks->alloc_bits) {
+        for (size_t i = 0u; i < total_words; i++) atomic_init(&ks->alloc_bits[i], 0ULL);
+    }
 
     const size_t align = q4_page_align_bytes();
     void *wb = NULL;
@@ -500,6 +514,11 @@ int q4_kv_streamer_write_block(q4_kv_streamer_t *ks,
     }
 
     pthread_mutex_lock(&ks->mu);
+    /* Wait for any active background pread workers to finish before touching ks->fd
+     * (especially O_DIRECT close/reopen fallback) or mutating alloc_bits. */
+    while (ks->job_active) {
+        pthread_cond_wait(&ks->cv_done, &ks->mu);
+    }
     if (kvs_ensure_fd_locked(ks) != 0) {
         pthread_mutex_unlock(&ks->mu);
         return -1;
@@ -523,7 +542,7 @@ int q4_kv_streamer_write_block(q4_kv_streamer_t *ks,
         }
     }
     if (rc == 0) {
-        bitset_set(ks->alloc_bits, ks->bitset_words_per_layer, qsa_idx, blk8_idx);
+        bitset_set_atomic(ks->alloc_bits, ks->bitset_words_per_layer, qsa_idx, blk8_idx);
         ks->stat_blocks_written++;
         ks->stat_disk_bytes_written += (uint64_t)ks->blk8_disk_bytes;
     }
@@ -585,11 +604,16 @@ int q4_kv_streamer_prefetch_async(q4_kv_streamer_t *ks,
     ks->stat_prefetches++;
 
     if (nu == 0u) {
-        ks->slots[slot_idx].loaded_qsa_idx   = (int32_t)qsa_idx;
-        ks->slots[slot_idx].n_r4_gathered    = 0u;
-        ks->slots[slot_idx].unique_blk8_read = 0u;
-        ks->slots[slot_idx].valid_bytes      = 0u;
-        ks->slots[slot_idx].inflight         = false;
+        kvs_stage_slot_t *sl = &ks->slots[slot_idx];
+        if (sl->loaded_qsa_idx >= 0 && (uint32_t)sl->loaded_qsa_idx < ks->n_qsa_layers) {
+            bitset_clear_layer(ks->resident_bits, ks->bitset_words_per_layer,
+                               (uint32_t)sl->loaded_qsa_idx);
+        }
+        sl->loaded_qsa_idx   = (int32_t)qsa_idx;
+        sl->n_r4_gathered    = 0u;
+        sl->unique_blk8_read = 0u;
+        sl->valid_bytes      = 0u;
+        sl->inflight         = false;
         pthread_mutex_unlock(&ks->mu);
         return 0;
     }

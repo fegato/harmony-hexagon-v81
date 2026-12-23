@@ -757,6 +757,8 @@ typedef struct q4_gfsm_state {
     uint8_t  cua_has_action;  /* 1 once root "action":"<verb>" has been emitted */
     uint8_t  cua_expect_kind; /* 0=any, 1=action_enum, 2=num, 3=str, 4=obj */
     uint8_t  cua_buf_len;     /* Active CUA key/action prefix length (0..23) */
+    uint8_t  utf8_rem;        /* Remaining UTF-8 continuation bytes inside GFSM_IN_STR (0..3) */
+    uint8_t  utf8_lead;       /* Lead-byte class for next UTF-8 continuation bounds (0..4) */
     char     cua_buf[24];     /* Fixed inline CUA key/action prefix buffer (0 heap!) */
 } q4_gfsm_state_t;
 
@@ -4000,6 +4002,15 @@ int          q4_tree_extract_winning_path(const q4_spec_tree_t *tree,
                                           q4_tree_is_stop_fn is_stop_fn,
                                           void *is_stop_user,
                                           q4_tree_win_path_t *out);
+int          q4_tree_extract_winning_path_ex(const q4_spec_tree_t *tree,
+                                             const int32_t *target_argmax,
+                                             uint32_t max_draft_accept,
+                                             bool in_think,
+                                             bool think_eos_ban,
+                                             int32_t think_close_id,
+                                             q4_tree_is_stop_fn is_stop_fn,
+                                             void *is_stop_user,
+                                             q4_tree_win_path_t *out);
 int          q4_tree_extract_winning_path_logits(const q4_spec_tree_t *tree,
                                                  const float *target_logits,
                                                  uint32_t vocab,
@@ -4012,6 +4023,23 @@ int          q4_tree_extract_winning_path_logits(const q4_spec_tree_t *tree,
                                                  q4_tree_is_stop_fn is_stop_fn,
                                                  void *is_stop_user,
                                                  q4_tree_win_path_t *out);
+int          q4_tree_extract_winning_path_logits_ex(const q4_spec_tree_t *tree,
+                                                    float *target_logits,
+                                                    uint32_t vocab,
+                                                    q4_grammar_fsm_t *fsm,
+                                                    const q4_sample_params_t *sample,
+                                                    const int32_t *hist,
+                                                    size_t hist_len,
+                                                    q4_rng_t *rng,
+                                                    uint32_t max_draft_accept,
+                                                    bool in_think,
+                                                    bool think_eos_ban,
+                                                    int32_t think_close_id,
+                                                    const int32_t *eos_ids,
+                                                    size_t n_eos,
+                                                    q4_tree_is_stop_fn is_stop_fn,
+                                                    void *is_stop_user,
+                                                    q4_tree_win_path_t *out);
 
 /* Wave-15A-2 & Wave-14C-2: Q4_OP_PING capability bits, 128 KiB Q4_RGN_IO_CTRL fast-sync verify,
  * fused Q4_OP_SPEC_COMMIT_AND_DRAFT (19) & K<=8 DFS Spine Tree Verify/Commit */

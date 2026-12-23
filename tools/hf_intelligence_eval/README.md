@@ -3,9 +3,17 @@
 
 This directory provides exact, self-contained scripts to reproduce every side-by-side **Original Upstream vs. Shipped Harmony Hardware-Quantized Pack** intelligence, Arabic language, voice ASR/TTS, Arabic OCR, Vision, and Reflex benchmark published on [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81).
 
-## Core Principle: Bit-Exact Shipped Weight Evaluation
+## Core Principle & Evaluation Backend Transparency
 
-Rather than using fake-quantization approximations, `q4_dequant_bridge.c` compiles verbatim against Harmony's shipped C11 reference decoders (`dsp/q4_dequant_ref.c`, `dsp/q4_iq_tables.c`, `hw_quant/v4/fitq_ref.h`, `hw_quant/engram/engram_page4k_ref.h`). Voice ASR, Voice TTS, and Arabic OCR are evaluated directly through Harmony's compiled C11 binaries (`src_audio/build/q4-audio-host` and `src_ocr/build/q4-ocr-cpu`).
+Each track explicitly distinguishes between end-to-end compiled C11 inference and weight-dequantization parity evaluation:
+
+| Track | Shipped Pack(s) | Evaluation Backend | Scope Note |
+| :--- | :--- | :--- | :--- |
+| **Core 35B LLM** (`eval_qwen4_lm_eval.py`, `verify_q4rm_kl_gate.py`) | `.q4rm`, `.q4e2` | **Host C11 `libq4_dequant.so` weight dequant** (`dsp/q4_dequant_ref.c`, `dsp/q4_iq_tables.c`, `hw_quant/v4/fitq_ref.h`, `hw_quant/engram/engram_page4k_ref.h`) evaluated inside PyTorch FP16 `Qwen4ExpArch` | Validates exact C11 weight decoding; does not exercise on-device `K8V4_G64` KV quantization, `W2_LMHEAD`, or HVX/HMX INT8 activation quantization |
+| **Voice ASR / TTS** (`eval_fleurs_asr.py`, `eval_audar_tts.py`) | `.q4aud` | **End-to-end compiled C11 `src_audio/build/q4-audio-host`** | Full C11 inference pipeline |
+| **Arabic OCR** (`eval_waraqa_ocr.py`) | `.q4ocr` | **End-to-end compiled C11 `src_ocr/build/q4-ocr-cpu`** | Full C11 inference pipeline |
+| **Vision 27L ViT** (`eval_vision_q4v.py`) | `.q4v` | **Python NumPy dequantized weights** (`tools/pack_vision.py`, default `merger_act=erf` matching C11 `dsp/vision_vit.c`) | Validates `.q4v` container weight parity; does not invoke C11 `dsp/vision_vit.c` |
+| **Tier-0 Reflex 0.8B** (`eval_reflex_lm_eval.py`) | `.q4rf` | **Python dequantized weights** (`pack_qwen35_q4rf.dequantize_q4rf_tensor`) injected into FP32 PyTorch `AutoModelForCausalLM` | Validates `.q4rf` weight + pruned-vocab parity; does not invoke C11 `src_reflex/q4_reflex_engine.c` |
 
 ## 1. Compile the Exact Host C11 Dequantization Bridge
 
@@ -25,6 +33,14 @@ gcc -O3 -march=native -fopenmp -shared -fPIC -Wall -Wextra \
 Uses official EleutherAI [`lm-evaluation-harness`](https://github.com/EleutherAI/lm-evaluation-harness) (`lm_eval >= 0.4.9`):
 
 ```bash
+# Quick 12-sequence bilingual KL gate (8 en_eval + 4 ar_msa_gulf)
+OMP_NUM_THREADS=32 python3 tools/hf_intelligence_eval/verify_q4rm_kl_gate.py \
+  --hf-dir /path/to/Qwen4-35B-A3B \
+  --q4rm /path/to/Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm \
+  --q4e2 /path/to/engram_page4k_q4.q4e2 \
+  --fitq-repo /path/to/fitq-ac \
+  --out results/v6b_q4rm_q4e2_kl_gate.json
+
 # Untouched upstream Qwen/Qwen4-35B-A3B (FP16)
 OMP_NUM_THREADS=32 python3 tools/hf_intelligence_eval/eval_qwen4_lm_eval.py \
   --mode original \

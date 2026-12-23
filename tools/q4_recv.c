@@ -32,6 +32,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -77,7 +78,9 @@
 #define Q4_MAX_NAME_LEN     255
 #define Q4_MAX_SLOTS        8
 #define Q4_IO_SLICE         (1u << 20) /* 1 MiB recv/hash slice */
+#define Q4_MIN_CHUNK_BYTES  4096u
 #define Q4_MAX_CHUNK_BYTES  (64u << 20)
+#define Q4_MAX_NUM_CHUNKS   (1u << 24)
 
 typedef struct {
     uint32_t magic;
@@ -307,6 +310,15 @@ static void sleep_ms(unsigned ms) {
     nanosleep(&ts, NULL);
 }
 
+static bool is_safe_http_field(const char *s, bool allow_space) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 0x20u || *p == 0x7fu) return false;
+        if (!allow_space && *p == ' ') return false;
+    }
+    return true;
+}
+
 static bool is_safe_basename(const char *name) {
     if (!name || !name[0]) return false;
     size_t len = strlen(name);
@@ -482,6 +494,8 @@ static int sha256_file_clean(const char *path, uint64_t *out_size, uint8_t out[3
 static void tune_socket(int fd, int rcvbuf_mb, int timeout_s) {
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (rcvbuf_mb < 0) rcvbuf_mb = 0;
+    if (rcvbuf_mb > 16) rcvbuf_mb = 16;
     int rcv = rcvbuf_mb * (1 << 20);
     if (rcv > 0) {
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
@@ -572,6 +586,7 @@ typedef struct {
     size_t         bitmap_bytes;
     uint32_t       done_chunks;
     uint64_t       done_bytes;
+    bool           mu_init;
     pthread_mutex_t mu;
 } q4_xfer_t;
 
@@ -591,11 +606,16 @@ static uint64_t chunk_byte_len(const q4_part_hdr_t *h, uint32_t idx) {
 }
 
 static void xfer_close(q4_xfer_t *x) {
+    if (!x) return;
     if (x->fd_direct >= 0) { close(x->fd_direct); x->fd_direct = -1; }
     if (x->fd_buf >= 0)    { close(x->fd_buf);    x->fd_buf = -1; }
     if (x->fd_part >= 0)   { close(x->fd_part);   x->fd_part = -1; }
     free(x->bitmap);
     x->bitmap = NULL;
+    if (x->mu_init) {
+        pthread_mutex_destroy(&x->mu);
+        x->mu_init = false;
+    }
 }
 
 /* Returns: 0 = opened (check done_chunks for resume), 1 = final file already verified, -1 = error */
@@ -608,12 +628,19 @@ static int xfer_open_or_resume(q4_xfer_t *x, const char *final_path,
     x->fd_direct = -1;
     x->fd_part = -1;
     x->use_direct = use_direct;
-    pthread_mutex_init(&x->mu, NULL);
+    if (pthread_mutex_init(&x->mu, NULL) != 0) return -1;
+    x->mu_init = true;
 
-    if (chunk_size == 0 || chunk_size > Q4_MAX_CHUNK_BYTES) return -1;
-    if (snprintf(x->final_path, sizeof(x->final_path), "%s", final_path) >= (int)sizeof(x->final_path)) return -1;
-    if (snprintf(x->tmp_path, sizeof(x->tmp_path), "%s.q4tmp", final_path) >= (int)sizeof(x->tmp_path)) return -1;
-    if (snprintf(x->part_path, sizeof(x->part_path), "%s.q4part", final_path) >= (int)sizeof(x->part_path)) return -1;
+    if (chunk_size < Q4_MIN_CHUNK_BYTES || chunk_size > Q4_MAX_CHUNK_BYTES) {
+        xfer_close(x);
+        return -1;
+    }
+    if (snprintf(x->final_path, sizeof(x->final_path), "%s", final_path) >= (int)sizeof(x->final_path) ||
+        snprintf(x->tmp_path, sizeof(x->tmp_path), "%s.q4tmp", final_path) >= (int)sizeof(x->tmp_path) ||
+        snprintf(x->part_path, sizeof(x->part_path), "%s.q4part", final_path) >= (int)sizeof(x->part_path)) {
+        xfer_close(x);
+        return -1;
+    }
 
     mkdir_p_parent(final_path);
 
@@ -627,18 +654,25 @@ static int xfer_open_or_resume(q4_xfer_t *x, const char *final_path,
                 ct_eq_bytes(got, expected_sha256, 32)) {
                 (void)unlink(x->tmp_path);
                 (void)unlink(x->part_path);
+                xfer_close(x);
                 return 1;
             }
             fprintf(stderr, "[check] existing %s SHA-256 mismatch, re-transferring via .q4tmp\n", final_path);
         }
     }
 
-    uint64_t nc64 = total_size == 0 ? 0 : (total_size + chunk_size - 1u) / chunk_size;
-    if (nc64 > UINT32_MAX) return -1;
+    uint64_t nc64 = total_size == 0 ? 0u : 1u + (total_size - 1u) / (uint64_t)chunk_size;
+    if (nc64 > Q4_MAX_NUM_CHUNKS || nc64 > UINT32_MAX) {
+        xfer_close(x);
+        return -1;
+    }
     uint32_t num_chunks = (uint32_t)nc64;
-    size_t bm_bytes = (size_t)((num_chunks + 7u) / 8u);
+    size_t bm_bytes = ((size_t)num_chunks + 7u) / 8u;
     x->bitmap = (uint8_t *)calloc(bm_bytes ? bm_bytes : 1, 1);
-    if (!x->bitmap) return -1;
+    if (!x->bitmap) {
+        xfer_close(x);
+        return -1;
+    }
     x->bitmap_bytes = bm_bytes;
 
     x->fd_buf = open(x->tmp_path, O_RDWR | O_CREAT, 0644);
@@ -740,10 +774,11 @@ static int xfer_mark_chunk(q4_xfer_t *x, uint32_t idx, uint64_t len) {
     pthread_mutex_lock(&x->mu);
     int rc = 0;
     if (!bmap_get(x->bitmap, idx)) {
-        bmap_set(x->bitmap, idx);
         uint32_t byte_i = idx >> 3;
-        rc = pwrite_all(x->fd_part, &x->bitmap[byte_i], 1, sizeof(q4_part_hdr_t) + byte_i);
+        uint8_t next_byte = (uint8_t)(x->bitmap[byte_i] | (uint8_t)(1u << (idx & 7u)));
+        rc = pwrite_all(x->fd_part, &next_byte, 1, sizeof(q4_part_hdr_t) + byte_i);
         if (rc == 0) {
+            x->bitmap[byte_i] = next_byte;
             x->done_chunks++;
             x->done_bytes += len;
         }
@@ -754,6 +789,7 @@ static int xfer_mark_chunk(q4_xfer_t *x, uint32_t idx, uint64_t len) {
 
 static int xfer_finalize(q4_xfer_t *x, bool verify_full, bool has_expected,
                          const uint8_t expected[32], uint8_t out_sha[32], bool verbose) {
+    if (out_sha) memset(out_sha, 0, 32);
     if (x->done_chunks != x->hdr.num_chunks) {
         fprintf(stderr, "[err] incomplete transfer: %u / %u chunks\n",
                 x->done_chunks, x->hdr.num_chunks);
@@ -765,7 +801,6 @@ static int xfer_finalize(q4_xfer_t *x, bool verify_full, bool has_expected,
     close(x->fd_buf); x->fd_buf = -1;
     close(x->fd_part); x->fd_part = -1;
 
-    memset(out_sha, 0, 32);
     if (verify_full) {
         double t0 = now_sec();
         if (sha256_file_clean(x->tmp_path, NULL, out_sha, verbose) != 0) {
@@ -811,7 +846,7 @@ typedef struct {
     uint8_t  chunk_sha[32];
     bool     conn_close;
     size_t   extra_len;
-    uint8_t  extra[4096];
+    uint8_t  extra[8192];
 } http_resp_t;
 
 static int http_read_headers(int fd, http_resp_t *r) {
@@ -934,6 +969,12 @@ static void *pull_worker(void *arg) {
             }
 
             char req[1024];
+            if (!is_safe_http_field(ps->host, false) ||
+                !is_safe_http_field(ps->port, false) ||
+                (ps->token && !is_safe_http_field(ps->token, false))) {
+                atomic_store(&ps->failed, 1);
+                break;
+            }
             int rn;
             if (ps->token && ps->token[0]) {
                 rn = snprintf(req, sizeof(req),
@@ -1012,6 +1053,7 @@ static void *pull_worker(void *arg) {
                 if (!ct_eq_bytes(digest, resp.chunk_sha, 32)) {
                     fprintf(stderr, "[warn] chunk %u SHA-256 mismatch (attempt %d/%d), retrying\n",
                             idx, attempt + 1, ps->retries + 1);
+                    if (sock >= 0) { close(sock); sock = -1; }
                     continue;
                 }
             }
@@ -1101,7 +1143,7 @@ static int cmd_pull(int argc, char **argv) {
     bool skip_final_sha = false;
     bool quiet = false;
     bool has_cli_sha = false;
-    uint8_t cli_sha[32];
+    uint8_t cli_sha[32] = {0};
 
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) token = argv[++i];
@@ -1130,8 +1172,13 @@ static int cmd_pull(int argc, char **argv) {
     if (rcvbuf_mb > 16) rcvbuf_mb = 16;
 
     char host[256], port[32];
-    if (parse_hostport(hostport, host, sizeof(host), port, sizeof(port)) != 0) {
+    if (parse_hostport(hostport, host, sizeof(host), port, sizeof(port)) != 0 ||
+        !is_safe_http_field(host, false) || !is_safe_http_field(port, false)) {
         fprintf(stderr, "[err] bad host:port: %s\n", hostport);
+        return 2;
+    }
+    if (!is_safe_http_field(token, false) || strlen(token) > Q4_MAX_TOKEN_LEN) {
+        fprintf(stderr, "[err] invalid --token (control chars or length > %u)\n", Q4_MAX_TOKEN_LEN);
         return 2;
     }
 
@@ -1150,7 +1197,9 @@ static int cmd_pull(int argc, char **argv) {
                    "HEAD /files/%s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
                    remote_name, host, port);
     http_resp_t hresp;
-    int hok = (hrn > 0 && send_all(hfd, hreq, (size_t)hrn) == 0 && http_read_headers(hfd, &hresp) == 0);
+    int hok = (hrn > 0 && hrn < (int)sizeof(hreq) &&
+               send_all(hfd, hreq, (size_t)hrn) == 0 &&
+               http_read_headers(hfd, &hresp) == 0);
     close(hfd);
     if (!hok || hresp.status != 200 || hresp.content_length < 0) {
         fprintf(stderr, "[err] HEAD /files/%s failed (ok=%d status=%d cl=%" PRId64 ")\n",
@@ -1160,7 +1209,7 @@ static int cmd_pull(int argc, char **argv) {
 
     uint64_t total_size = (uint64_t)hresp.content_length;
     bool has_sha = has_cli_sha || hresp.has_file_sha;
-    uint8_t exp_sha[32];
+    uint8_t exp_sha[32] = {0};
     if (has_cli_sha && hresp.has_file_sha && !ct_eq_bytes(cli_sha, hresp.file_sha, 32)) {
         fprintf(stderr, "[err] CLI --sha256 disagrees with server X-Q4-SHA256\n");
         return 1;
@@ -1254,7 +1303,7 @@ static int cmd_pull(int argc, char **argv) {
                 net_b, dt, mbps, (unsigned)atomic_load(&ps.total_retries));
     }
 
-    uint8_t got_sha[32];
+    uint8_t got_sha[32] = {0};
     int frc = xfer_finalize(&xfer, !skip_final_sha, has_sha, exp_sha, got_sha, !quiet);
     xfer_close(&xfer);
     if (frc != 0) return 1;
@@ -1284,10 +1333,10 @@ static int cmd_pull(int argc, char **argv) {
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
-    bool      in_use;
-    char      name[Q4_MAX_NAME_LEN + 1];
-    q4_xfer_t xfer;
-    int       active_refs;
+    bool       in_use;
+    char       name[Q4_MAX_NAME_LEN + 1];
+    q4_xfer_t *xfer;
+    int        active_refs;
 } file_slot_t;
 
 typedef struct {
@@ -1299,9 +1348,19 @@ typedef struct {
     int              timeout_s;
     int              listen_fd;
     atomic_int       stop;
+    atomic_int       active_conns;
     pthread_mutex_t  slots_mu;
     file_slot_t      slots[Q4_MAX_SLOTS];
 } srv_ctx_t;
+
+static bool xfer_params_match(const q4_xfer_t *x, uint64_t total_size,
+                              uint32_t chunk_size, bool has_sha, const uint8_t sha[32]) {
+    if (!x) return false;
+    if (x->hdr.total_size != total_size || x->hdr.chunk_size != chunk_size) return false;
+    if (has_sha != (x->hdr.has_sha256 != 0)) return false;
+    if (has_sha && !ct_eq_bytes(x->hdr.expected_sha256, sha, 32)) return false;
+    return true;
+}
 
 static volatile sig_atomic_t g_sig_stop = 0;
 static void on_signal(int sig) { (void)sig; g_sig_stop = 1; }
@@ -1341,6 +1400,16 @@ static void *srv_conn_thread(void *arg) {
     size_t chunk_cap = 0;
 
     while (!atomic_load(&srv->stop) && !g_sig_stop) {
+        struct pollfd pfd;
+        pfd.fd = cfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, 200);
+        if (prc == 0) continue;
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         uint8_t fh[16];
         ssize_t peek = recv(cfd, fh, 1, 0);
         if (peek == 0) break;
@@ -1365,7 +1434,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            uint8_t body[1024];
+            uint8_t body[1024] = {0};
             if (recv_all(cfd, body, (size_t)plen) != 0) break;
             uint64_t total_size = load_le64(body + 0);
             uint32_t chunk_size = load_le32(body + 4 + 4);
@@ -1378,7 +1447,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tok[Q4_MAX_TOKEN_LEN + 1], name[Q4_MAX_NAME_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0}, name[Q4_MAX_NAME_LEN + 1] = {0};
             memcpy(tok, body + 52, tok_len); tok[tok_len] = '\0';
             memcpy(name, body + 52 + tok_len, name_len); name[name_len] = '\0';
 
@@ -1386,7 +1455,13 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_AUTH_FAIL, NULL, 0);
                 break;
             }
-            if (!is_safe_basename(name) || chunk_size == 0 || chunk_size > Q4_MAX_CHUNK_BYTES) {
+            if (!is_safe_basename(name) ||
+                chunk_size < Q4_MIN_CHUNK_BYTES || chunk_size > Q4_MAX_CHUNK_BYTES) {
+                (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
+                break;
+            }
+            uint64_t nc_check = total_size == 0 ? 0u : 1u + (total_size - 1u) / (uint64_t)chunk_size;
+            if (nc_check > Q4_MAX_NUM_CHUNKS) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
@@ -1399,6 +1474,11 @@ static void *srv_conn_thread(void *arg) {
 
             pthread_mutex_lock(&srv->slots_mu);
             file_slot_t *slot = find_slot_locked(srv, name);
+            if (slot && !xfer_params_match(slot->xfer, total_size, chunk_size, has_sha != 0, sha)) {
+                pthread_mutex_unlock(&srv->slots_mu);
+                (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
+                break;
+            }
             int orc = 0;
             if (!slot) {
                 for (int i = 0; i < Q4_MAX_SLOTS; ++i) {
@@ -1410,22 +1490,34 @@ static void *srv_conn_thread(void *arg) {
                     break;
                 }
                 pthread_mutex_unlock(&srv->slots_mu);
-                q4_xfer_t tmp_x;
-                orc = xfer_open_or_resume(&tmp_x, full, total_size, chunk_size,
+                q4_xfer_t *tmp_x = (q4_xfer_t *)calloc(1, sizeof(*tmp_x));
+                if (!tmp_x) {
+                    (void)send_resp(cfd, Q4FT_ST_IO_ERR, NULL, 0);
+                    break;
+                }
+                orc = xfer_open_or_resume(tmp_x, full, total_size, chunk_size,
                                           has_sha != 0, sha, srv->use_direct, true);
                 if (orc == 1) {
+                    free(tmp_x);
                     if (!srv->quiet) fprintf(stderr, "[srv] %s already verified, skipping\n", name);
                     if (send_resp(cfd, Q4FT_ST_ALREADY, NULL, 0) != 0) break;
                     continue;
                 }
                 if (orc < 0) {
+                    free(tmp_x);
                     (void)send_resp(cfd, Q4FT_ST_IO_ERR, NULL, 0);
                     break;
                 }
                 pthread_mutex_lock(&srv->slots_mu);
                 file_slot_t *existing = find_slot_locked(srv, name);
                 if (existing) {
-                    xfer_close(&tmp_x);
+                    xfer_close(tmp_x);
+                    free(tmp_x);
+                    if (!xfer_params_match(existing->xfer, total_size, chunk_size, has_sha != 0, sha)) {
+                        pthread_mutex_unlock(&srv->slots_mu);
+                        (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
+                        break;
+                    }
                     slot = existing;
                 } else {
                     slot = NULL;
@@ -1434,35 +1526,34 @@ static void *srv_conn_thread(void *arg) {
                     }
                     if (!slot) {
                         pthread_mutex_unlock(&srv->slots_mu);
-                        xfer_close(&tmp_x);
+                        xfer_close(tmp_x);
+                        free(tmp_x);
                         (void)send_resp(cfd, Q4FT_ST_IO_ERR, NULL, 0);
                         break;
                     }
                     slot->in_use = true;
                     snprintf(slot->name, sizeof(slot->name), "%s", name);
-                    pthread_mutex_destroy(&tmp_x.mu);
                     slot->xfer = tmp_x;
-                    pthread_mutex_init(&slot->xfer.mu, NULL);
                     slot->active_refs = 0;
                     if (!srv->quiet) {
                         fprintf(stderr, "[srv] INIT %s (%" PRIu64 " B, %u chunks x %u B, resumed=%u)\n",
-                                name, total_size, slot->xfer.hdr.num_chunks, chunk_size,
-                                slot->xfer.done_chunks);
+                                name, total_size, slot->xfer->hdr.num_chunks, chunk_size,
+                                slot->xfer->done_chunks);
                     }
                 }
             }
 
             /* Reply extra: num_chunks(4) done_chunks(4) bitmap[...] */
-            pthread_mutex_lock(&slot->xfer.mu);
-            uint32_t bm_len = (uint32_t)slot->xfer.bitmap_bytes;
+            pthread_mutex_lock(&slot->xfer->mu);
+            uint32_t bm_len = (uint32_t)slot->xfer->bitmap_bytes;
             uint32_t rlen = 8u + bm_len;
             uint8_t *rbuf = (uint8_t *)malloc(rlen);
             if (rbuf) {
-                store_le32(rbuf + 0, slot->xfer.hdr.num_chunks);
-                store_le32(rbuf + 4, slot->xfer.done_chunks);
-                if (bm_len > 0) memcpy(rbuf + 8, slot->xfer.bitmap, bm_len);
+                store_le32(rbuf + 0, slot->xfer->hdr.num_chunks);
+                store_le32(rbuf + 4, slot->xfer->done_chunks);
+                if (bm_len > 0) memcpy(rbuf + 8, slot->xfer->bitmap, bm_len);
             }
-            pthread_mutex_unlock(&slot->xfer.mu);
+            pthread_mutex_unlock(&slot->xfer->mu);
             pthread_mutex_unlock(&srv->slots_mu);
 
             if (!rbuf) { (void)send_resp(cfd, Q4FT_ST_IO_ERR, NULL, 0); break; }
@@ -1487,9 +1578,9 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tn[Q4_MAX_TOKEN_LEN + Q4_MAX_NAME_LEN];
+            char tn[Q4_MAX_TOKEN_LEN + Q4_MAX_NAME_LEN] = {0};
             if (recv_all(cfd, tn, tok_len + name_len) != 0) break;
-            char tok[Q4_MAX_TOKEN_LEN + 1], name[Q4_MAX_NAME_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0}, name[Q4_MAX_NAME_LEN + 1] = {0};
             memcpy(tok, tn, tok_len); tok[tok_len] = '\0';
             memcpy(name, tn + tok_len, name_len); name[name_len] = '\0';
 
@@ -1538,21 +1629,22 @@ static void *srv_conn_thread(void *arg) {
 
             pthread_mutex_lock(&srv->slots_mu);
             file_slot_t *slot = find_slot_locked(srv, name);
-            if (slot) slot->active_refs++;
+            q4_xfer_t *x = (slot && slot->xfer) ? slot->xfer : NULL;
+            if (x) slot->active_refs++;
             pthread_mutex_unlock(&srv->slots_mu);
-            if (!slot) {
+            if (!x) {
                 if (send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0) != 0) break;
                 continue;
             }
 
-            uint64_t exp_off = (uint64_t)idx * (uint64_t)slot->xfer.hdr.chunk_size;
-            uint64_t exp_len = chunk_byte_len(&slot->xfer.hdr, idx);
+            uint64_t exp_off = (uint64_t)idx * (uint64_t)x->hdr.chunk_size;
+            uint64_t exp_len = chunk_byte_len(&x->hdr, idx);
             uint32_t st = Q4FT_ST_OK;
-            if (idx >= slot->xfer.hdr.num_chunks || off != exp_off || clen != exp_len) {
+            if (idx >= x->hdr.num_chunks || off != exp_off || clen != exp_len) {
                 st = Q4FT_ST_BAD_REQ;
-            } else if (write_chunk_clean(slot->xfer.fd_buf, slot->xfer.fd_direct,
-                                         chunk_buf, clen, off, slot->xfer.use_direct) != 0 ||
-                       xfer_mark_chunk(&slot->xfer, idx, clen) != 0) {
+            } else if (write_chunk_clean(x->fd_buf, x->fd_direct,
+                                         chunk_buf, clen, off, x->use_direct) != 0 ||
+                       xfer_mark_chunk(x, idx, clen) != 0) {
                 st = Q4FT_ST_IO_ERR;
             }
 
@@ -1568,7 +1660,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            uint8_t body[1024];
+            uint8_t body[1024] = {0};
             if (recv_all(cfd, body, (size_t)plen) != 0) break;
             uint32_t verify_full = load_le32(body + 0);
             uint32_t has_sha     = load_le32(body + 4);
@@ -1580,7 +1672,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tok[Q4_MAX_TOKEN_LEN + 1], name[Q4_MAX_NAME_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0}, name[Q4_MAX_NAME_LEN + 1] = {0};
             memcpy(tok, body + 44, tok_len); tok[tok_len] = '\0';
             memcpy(name, body + 44 + tok_len, name_len); name[name_len] = '\0';
 
@@ -1591,31 +1683,32 @@ static void *srv_conn_thread(void *arg) {
 
             /* Wait briefly for any active chunk writers on this slot to finish */
             file_slot_t *slot = NULL;
-            q4_xfer_t local_x;
-            bool detached = false;
+            q4_xfer_t *local_x = NULL;
             for (int w = 0; w < 200; ++w) {
                 pthread_mutex_lock(&srv->slots_mu);
                 slot = find_slot_locked(srv, name);
                 if (!slot) { pthread_mutex_unlock(&srv->slots_mu); break; }
                 if (slot->active_refs == 0) {
                     local_x = slot->xfer;
+                    slot->xfer = NULL;
                     slot->in_use = false;
-                    memset(&slot->xfer, 0, sizeof(slot->xfer));
-                    detached = true;
+                    slot->name[0] = '\0';
                     pthread_mutex_unlock(&srv->slots_mu);
                     break;
                 }
                 pthread_mutex_unlock(&srv->slots_mu);
                 sleep_ms(10);
             }
-            if (!detached) {
+            if (!local_x) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 continue;
             }
 
-            uint8_t got_sha[32];
-            int frc = xfer_finalize(&local_x, verify_full != 0, has_sha != 0, sha, got_sha, !srv->quiet);
-            xfer_close(&local_x);
+            uint8_t got_sha[32] = {0};
+            uint64_t final_sz = local_x->hdr.total_size;
+            int frc = xfer_finalize(local_x, verify_full != 0, has_sha != 0, sha, got_sha, !srv->quiet);
+            xfer_close(local_x);
+            free(local_x);
             uint32_t st = Q4FT_ST_OK;
             if (frc == -2) st = Q4FT_ST_INCOMPLETE;
             else if (frc == -3) st = Q4FT_ST_BAD_HASH;
@@ -1624,7 +1717,7 @@ static void *srv_conn_thread(void *arg) {
             if (st == Q4FT_ST_OK && !srv->quiet) {
                 char hx[65]; sha256_to_hex(got_sha, hx);
                 fprintf(stderr, "[srv] DONE %s (%" PRIu64 " B) sha256=%s\n",
-                        name, local_x.hdr.total_size, verify_full ? hx : "skipped");
+                        name, final_sz, verify_full ? hx : "skipped");
             }
             if (send_resp(cfd, st, got_sha, 32) != 0) break;
 
@@ -1633,7 +1726,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tok[Q4_MAX_TOKEN_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0};
             if (plen > 0 && recv_all(cfd, tok, (size_t)plen) != 0) break;
             tok[plen] = '\0';
             if (srv->token[0] && !ct_eq_str(tok, srv->token)) {
@@ -1652,6 +1745,7 @@ static void *srv_conn_thread(void *arg) {
 
     free(chunk_buf);
     close(cfd);
+    atomic_fetch_sub(&srv->active_conns, 1);
     return NULL;
 }
 
@@ -1659,18 +1753,19 @@ static int cmd_listen(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
             "Usage: q4_recv listen <port> <dest_dir>\n"
-            "  [--bind 0.0.0.0] [--token <hex>] [--rcvbuf-mb 4]\n"
-            "  [--timeout-s 60] [--direct] [--quiet]\n");
+            "  [--bind 127.0.0.1] [--token <hex>] [--allow-unauth-lan]\n"
+            "  [--rcvbuf-mb 1..16 (4)] [--timeout-s 60] [--direct] [--quiet]\n");
         return 2;
     }
     int port = atoi(argv[0]);
     const char *dest_dir = argv[1];
-    const char *bind_ip = "0.0.0.0";
+    const char *bind_ip = "127.0.0.1";
     const char *token = "";
     int rcvbuf_mb = 4;
     int timeout_s = 60;
     bool use_direct = false;
     bool quiet = false;
+    bool allow_unauth_lan = false;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) bind_ip = argv[++i];
@@ -1679,10 +1774,19 @@ static int cmd_listen(int argc, char **argv) {
         else if (strcmp(argv[i], "--timeout-s") == 0 && i + 1 < argc) timeout_s = atoi(argv[++i]);
         else if (strcmp(argv[i], "--direct") == 0) use_direct = true;
         else if (strcmp(argv[i], "--quiet") == 0) quiet = true;
+        else if (strcmp(argv[i], "--allow-unauth-lan") == 0) allow_unauth_lan = true;
         else { fprintf(stderr, "[err] unknown arg: %s\n", argv[i]); return 2; }
     }
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "[err] invalid port: %d\n", port);
+        return 2;
+    }
+    if (rcvbuf_mb < 1) rcvbuf_mb = 1;
+    if (rcvbuf_mb > 16) rcvbuf_mb = 16;
+    if (strcmp(bind_ip, "127.0.0.1") != 0 && !token[0] && !allow_unauth_lan) {
+        fprintf(stderr,
+                "[err] refusing unauthenticated non-loopback bind (%s); pass --token <hex> "
+                "(or --allow-unauth-lan to explicitly opt in)\n", bind_ip);
         return 2;
     }
 
@@ -1715,8 +1819,13 @@ static int cmd_listen(int argc, char **argv) {
         perror("listen"); close(lfd); return 1;
     }
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    struct sigaction sigact;
+    memset(&sigact, 0, sizeof(sigact));
+    sigact.sa_handler = on_signal;
+    sigemptyset(&sigact.sa_mask);
+    sigact.sa_flags = 0; /* NO SA_RESTART so SIGINT/SIGTERM interrupts accept/poll immediately */
+    (void)sigaction(SIGINT, &sigact, NULL);
+    (void)sigaction(SIGTERM, &sigact, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     srv_ctx_t srv;
@@ -1729,6 +1838,7 @@ static int cmd_listen(int argc, char **argv) {
     srv.timeout_s = timeout_s;
     srv.listen_fd = lfd;
     atomic_init(&srv.stop, 0);
+    atomic_init(&srv.active_conns, 0);
     pthread_mutex_init(&srv.slots_mu, NULL);
 
     printf("READY bind=%s port=%d dest=%s auth=%s io=%s\n",
@@ -1737,6 +1847,18 @@ static int cmd_listen(int argc, char **argv) {
     fflush(stdout);
 
     while (!atomic_load(&srv.stop) && !g_sig_stop) {
+        struct pollfd lpfd;
+        lpfd.fd = lfd;
+        lpfd.events = POLLIN;
+        lpfd.revents = 0;
+        int prc = poll(&lpfd, 1, 200);
+        if (prc == 0) continue;
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            if (atomic_load(&srv.stop) || g_sig_stop) break;
+            sleep_ms(50);
+            continue;
+        }
         struct sockaddr_in peer;
         socklen_t plen = sizeof(peer);
         int cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
@@ -1750,28 +1872,36 @@ static int cmd_listen(int argc, char **argv) {
         if (!ca) { close(cfd); continue; }
         ca->srv = &srv;
         ca->cfd = cfd;
+        atomic_fetch_add(&srv.active_conns, 1);
         pthread_t tid;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&tid, &attr, srv_conn_thread, ca) != 0) {
+            atomic_fetch_sub(&srv.active_conns, 1);
             free(ca);
             close(cfd);
         }
         pthread_attr_destroy(&attr);
     }
 
+    atomic_store(&srv.stop, 1);
     close(lfd);
-    /* Wait briefly for detached worker threads, then close any open slots cleanly */
-    sleep_ms(100);
+    /* Wait until ALL connection worker threads have exited before closing slots or returning */
+    while (atomic_load(&srv.active_conns) > 0) {
+        sleep_ms(10);
+    }
     pthread_mutex_lock(&srv.slots_mu);
     for (int i = 0; i < Q4_MAX_SLOTS; ++i) {
         if (srv.slots[i].in_use) {
-            xfer_close(&srv.slots[i].xfer);
+            xfer_close(srv.slots[i].xfer);
+            free(srv.slots[i].xfer);
+            srv.slots[i].xfer = NULL;
             srv.slots[i].in_use = false;
         }
     }
     pthread_mutex_unlock(&srv.slots_mu);
+    pthread_mutex_destroy(&srv.slots_mu);
     return 0;
 }
 

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * tier2_gpu_vk.c - Wave-11A Vulkan 1.4 Zero-Copy Tri-Silicon MoE Backend
  *                  (Hexagon v81/v79 NPU || Adreno 840/830 Vulkan || Oryon CPU)
  *
@@ -502,6 +504,7 @@ static void qvk_ref_quant_i8(const float *x, uint32_t n, int8_t *q_out,
     int32_t sum = 0;
     for (uint32_t i = 0u; i < n; i++) {
         float s = x[i] * inv;
+        if (!isfinite(s)) s = 0.0f;
         if (s >  127.0f) s =  127.0f;
         if (s < -127.0f) s = -127.0f;
         int32_t q = (int32_t)nearbyintf(s);
@@ -1274,6 +1277,14 @@ bool q4_vk_pipeline_cache_hdr_valid(const uint8_t *buf, size_t len,
     return true;
 }
 
+static bool qvk_is_world_tmp_root(const char *dir) {
+    if (!dir || !dir[0]) return true;
+    return strcmp(dir, "/tmp") == 0 ||
+           strcmp(dir, "/tmp/") == 0 ||
+           strcmp(dir, "/data/local/tmp") == 0 ||
+           strcmp(dir, "/data/local/tmp/") == 0;
+}
+
 bool q4_vk_pipeline_cache_resolve_path(const char *env_override,
                                        const char *tmpdir,
                                        char *out_path,
@@ -1297,18 +1308,17 @@ bool q4_vk_pipeline_cache_resolve_path(const char *env_override,
         }
         return (wr > 0 && (size_t)wr < out_cap);
     }
-    const char *dir = (tmpdir && tmpdir[0] != '\0') ? tmpdir :
-#ifdef __ANDROID__
-                      "/data/local/tmp";
-#else
-                      "/tmp";
-#endif
-    size_t dn = strlen(dir);
+    /* #129: Never default to world-writable /tmp or /data/local/tmp; require an explicit
+     * app-private tmpdir (not the bare shared /tmp or /data/local/tmp root). */
+    if (!tmpdir || tmpdir[0] == '\0' || qvk_is_world_tmp_root(tmpdir)) {
+        return false;
+    }
+    size_t dn = strlen(tmpdir);
     int wr;
-    if (dn > 0u && dir[dn - 1u] == '/') {
-        wr = snprintf(out_path, out_cap, "%sq4_vk_pipeline_cache.bin", dir);
+    if (dn > 0u && tmpdir[dn - 1u] == '/') {
+        wr = snprintf(out_path, out_cap, "%sq4_vk_pipeline_cache.bin", tmpdir);
     } else {
-        wr = snprintf(out_path, out_cap, "%s/q4_vk_pipeline_cache.bin", dir);
+        wr = snprintf(out_path, out_cap, "%s/q4_vk_pipeline_cache.bin", tmpdir);
     }
     return (wr > 0 && (size_t)wr < out_cap);
 }
@@ -1323,23 +1333,39 @@ int q4_vk_pipeline_cache_load_file(const char *path,
     if (out_len)  *out_len  = 0u;
     if (!path || !path[0] || !out_data || !out_len) return -1;
 
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return -1;
+    int oflags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, oflags);
+    if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != getuid() || (st.st_mode & 0022) != 0 ||
         st.st_size < (off_t)Q4_VK_PIPELINE_CACHE_HDR_MIN ||
         st.st_size > (off_t)(64u * 1024u * 1024u)) {
-        fclose(fp);
+        close(fd);
         return -1;
     }
     const size_t n = (size_t)st.st_size;
     uint8_t *buf = (uint8_t *)malloc(n);
     if (!buf) {
-        fclose(fp);
+        close(fd);
         return -1;
     }
-    size_t got = fread(buf, 1u, n, fp);
-    fclose(fp);
+    size_t got = 0u;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
     if (got != n || !q4_vk_pipeline_cache_hdr_valid(buf, n,
                                                     expected_vendor_id,
                                                     expected_device_id,
@@ -1352,6 +1378,8 @@ int q4_vk_pipeline_cache_load_file(const char *path,
     return 0;
 }
 
+static _Atomic uint64_t g_vk_pcache_tmp_seq = 0ULL;
+
 int q4_vk_pipeline_cache_save_file_atomic(const char *path,
                                           const uint8_t *data,
                                           size_t len) {
@@ -1360,12 +1388,28 @@ int q4_vk_pipeline_cache_save_file_atomic(const char *path,
         len > (size_t)(64u * 1024u * 1024u)) {
         return -1;
     }
+    /* #129: Reject symlink targets directly, and use O_CREAT|O_EXCL|O_NOFOLLOW + unique nonce
+     * on the temp file so pre-planted symlinks can NEVER be clobbered. */
+    struct stat dst_st;
+    if (lstat(path, &dst_st) == 0 && !S_ISREG(dst_st.st_mode)) {
+        return -1;
+    }
     char tmp_path[1024];
-    int wr = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu",
-                      path, (unsigned long)getpid());
-    if (wr <= 0 || (size_t)wr >= sizeof(tmp_path)) return -1;
+    int fd = -1;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_vk_pcache_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        int wr = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%llu",
+                          path, (unsigned long)getpid(), (unsigned long long)seq);
+        if (wr <= 0 || (size_t)wr >= sizeof(tmp_path)) return -1;
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int oflags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+        oflags |= O_NOFOLLOW;
+#endif
+        fd = open(tmp_path, oflags, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return -1;
+    }
     if (fd < 0) return -1;
 
     size_t written = 0u;
@@ -1384,7 +1428,7 @@ int q4_vk_pipeline_cache_save_file_atomic(const char *path,
         }
         written += (size_t)r;
     }
-    if (close(fd) != 0) {
+    if (fsync(fd) != 0 || close(fd) != 0) {
         (void)unlink(tmp_path);
         return -1;
     }
@@ -6265,7 +6309,8 @@ static void qvk_reset_pass_b_prof_impl(void *impl) {
 static int qvk_qsa_ensure_io_buf(q4_tier2_gpu_vk_t *vk, VkDeviceSize need_bytes) {
     if (!vk || !vk->dev) return -1;
     const VkDeviceSize want = (need_bytes + 4095ULL) & ~4095ULL;
-    if (vk->qsa_io_buf != VK_NULL_HANDLE && vk->qsa_io_cap >= want && vk->qsa_io_map != NULL) {
+    if (vk->qsa_io_buf != VK_NULL_HANDLE && vk->qsa_io_cap >= want &&
+        vk->qsa_io_map != NULL && vk->qsa_io_bda != 0ULL) {
         return 0;
     }
     if (vk->qsa_io_map && vk->qsa_io_mem && vk->UnmapMemory) {
@@ -6303,7 +6348,11 @@ static int qvk_qsa_ensure_io_buf(q4_tier2_gpu_vk_t *vk, VkDeviceSize need_bytes)
                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
     }
-    if (mti < 0) return -3;
+    if (mti < 0) {
+        vk->DestroyBuffer(vk->dev, vk->qsa_io_buf, NULL);
+        vk->qsa_io_buf = VK_NULL_HANDLE;
+        return -3;
+    }
 
     VkMemoryAllocateFlagsInfo afi;
     memset(&afi, 0, sizeof(afi));
@@ -6316,19 +6365,38 @@ static int qvk_qsa_ensure_io_buf(q4_tier2_gpu_vk_t *vk, VkDeviceSize need_bytes)
     mai.pNext           = &afi;
     mai.allocationSize  = (req.size > want) ? req.size : want;
     mai.memoryTypeIndex = (uint32_t)mti;
-    if (vk->AllocateMemory(vk->dev, &mai, NULL, &vk->qsa_io_mem) != VK_SUCCESS) return -4;
-    if (vk->BindBufferMemory(vk->dev, vk->qsa_io_buf, vk->qsa_io_mem, 0u) != VK_SUCCESS) return -5;
+    if (vk->AllocateMemory(vk->dev, &mai, NULL, &vk->qsa_io_mem) != VK_SUCCESS) {
+        vk->DestroyBuffer(vk->dev, vk->qsa_io_buf, NULL);
+        vk->qsa_io_buf = VK_NULL_HANDLE;
+        return -4;
+    }
+    if (vk->BindBufferMemory(vk->dev, vk->qsa_io_buf, vk->qsa_io_mem, 0u) != VK_SUCCESS) {
+        vk->FreeMemory(vk->dev, vk->qsa_io_mem, NULL); vk->qsa_io_mem = VK_NULL_HANDLE;
+        vk->DestroyBuffer(vk->dev, vk->qsa_io_buf, NULL); vk->qsa_io_buf = VK_NULL_HANDLE;
+        return -5;
+    }
     void *mp = NULL;
-    if (vk->MapMemory(vk->dev, vk->qsa_io_mem, 0u, want, 0u, &mp) != VK_SUCCESS || !mp) return -6;
-    vk->qsa_io_map = (uint8_t *)mp;
-    vk->qsa_io_cap = want;
+    if (vk->MapMemory(vk->dev, vk->qsa_io_mem, 0u, want, 0u, &mp) != VK_SUCCESS || !mp) {
+        vk->FreeMemory(vk->dev, vk->qsa_io_mem, NULL); vk->qsa_io_mem = VK_NULL_HANDLE;
+        vk->DestroyBuffer(vk->dev, vk->qsa_io_buf, NULL); vk->qsa_io_buf = VK_NULL_HANDLE;
+        return -6;
+    }
 
     VkBufferDeviceAddressInfo bdai;
     memset(&bdai, 0, sizeof(bdai));
     bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     bdai.buffer = vk->qsa_io_buf;
-    vk->qsa_io_bda = (uint64_t)vk->GetBufferDeviceAddress(vk->dev, &bdai);
-    return (vk->qsa_io_bda != 0ULL) ? 0 : -7;
+    uint64_t bda = (uint64_t)vk->GetBufferDeviceAddress(vk->dev, &bdai);
+    if (bda == 0ULL) {
+        if (vk->UnmapMemory) vk->UnmapMemory(vk->dev, vk->qsa_io_mem);
+        vk->FreeMemory(vk->dev, vk->qsa_io_mem, NULL); vk->qsa_io_mem = VK_NULL_HANDLE;
+        vk->DestroyBuffer(vk->dev, vk->qsa_io_buf, NULL); vk->qsa_io_buf = VK_NULL_HANDLE;
+        return -7;
+    }
+    vk->qsa_io_map = (uint8_t *)mp;
+    vk->qsa_io_cap = want;
+    vk->qsa_io_bda = bda;
+    return 0;
 }
 
 static int qvk_qsa_exec_on_slab(q4_tier2_gpu_vk_t *vk,
@@ -7623,7 +7691,12 @@ static int qvk_qsa_alloc_dev_local_slab(q4_tier2_gpu_vk_t *vk,
     bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     bdai.buffer = *out_buf;
     *out_bda = (uint64_t)vk->GetBufferDeviceAddress(vk->dev, &bdai);
-    return (*out_bda != 0ULL) ? 0 : -5;
+    if (*out_bda == 0ULL) {
+        vk->FreeMemory(vk->dev, *out_mem, NULL); *out_mem = VK_NULL_HANDLE;
+        vk->DestroyBuffer(vk->dev, *out_buf, NULL); *out_buf = VK_NULL_HANDLE;
+        return -5;
+    }
+    return 0;
 }
 
 #else /* !Q4_HAVE_VULKAN_HEADERS (e.g. Linux host builds without libvulkan-dev) */
@@ -7984,16 +8057,33 @@ int q4_tier2_gpu_vk_bench_qsa_tile(bool verbose,
         }
     }
 
+    char dev_esc[512];
+    {
+        size_t o = 0u;
+        for (size_t i = 0u; dev_name && dev_name[i] != '\0' && o + 6u < sizeof(dev_esc); i++) {
+            unsigned char ch = (unsigned char)dev_name[i];
+            if (ch == '"' || ch == '\\') {
+                dev_esc[o++] = '\\';
+                dev_esc[o++] = (char)ch;
+            } else if (ch < 0x20u) {
+                o += (size_t)snprintf(dev_esc + o, sizeof(dev_esc) - o, "\\u%04x", (unsigned)ch);
+            } else {
+                dev_esc[o++] = (char)ch;
+            }
+        }
+        dev_esc[o] = '\0';
+    }
+
     printf("{\"test\":\"bench_vk_qsa_tile\",\"device\":\"%s\",\"vk_available\":%s,"
            "\"tile_heap_active\":%d,\"rows\":%u,\"pass\":%s}\n",
-           dev_name, vk_ok ? "true" : "false", tile_active, n_rows, all_pass ? "true" : "false");
+           dev_esc, vk_ok ? "true" : "false", tile_active, n_rows, all_pass ? "true" : "false");
 
     if (json_out_path && json_out_path[0]) {
         FILE *jf = fopen(json_out_path, "wb");
         if (jf) {
             fprintf(jf, "{\"test\":\"bench_vk_qsa_tile\",\"device\":\"%s\",\"vk_available\":%s,"
                         "\"tile_heap_active\":%d,\"pass\":%s,\"rows\":[\n",
-                    dev_name, vk_ok ? "true" : "false", tile_active, all_pass ? "true" : "false");
+                    dev_esc, vk_ok ? "true" : "false", tile_active, all_pass ? "true" : "false");
             for (uint32_t r = 0u; r < n_rows; r++) {
                 const q4_vk_qsa_bench_row_t *rw = &local_rows[r];
                 fprintf(jf,

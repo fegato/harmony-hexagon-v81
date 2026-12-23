@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * tier2_gpu_cl.c - Dynamic Adreno 840v2 OpenCL Tier-2 MoE backend ("Hyper Triple Offload")
  *
  * Implements optional `--tier2-mode trio` (#196):
@@ -2026,6 +2028,9 @@ static void gpu_quant_q8_g64(const float *x, uint32_t K, float inv_sh,
         int32_t s = 0;
         for (uint32_t i = 0; i < 64u; i++) {
             float v = xg[i] * inv;
+            if (!isfinite(v)) v = 0.0f;
+            if (v >  127.0f) v =  127.0f;
+            if (v < -127.0f) v = -127.0f;
             int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
             if (qi > 127) qi = 127;
             if (qi < -127) qi = -127;
@@ -2213,7 +2218,7 @@ static int ensure_fitq_scratch(q4_tier2_gpu_cl_t *g, uint32_t need_strips,
     g->h_fdn_raw       = (qcl_fitq_down_task_t *)malloc((size_t)cs * sizeof(qcl_fitq_down_task_t));
     g->h_fdn_bkt       = (uint8_t *)malloc((size_t)cs);
     g->h_fxht          = (int32_t *)malloc((size_t)Q4_GPU_FITQ_XHT_SIZE * sizeof(int32_t));
-    g->h_fxkeys        = (fxslot_key_t *)malloc((size_t)cx * sizeof(fxslot_key_t));
+    g->h_fxkeys        = (fxslot_key_t *)calloc((size_t)cx, sizeof(fxslot_key_t));
     g->h_fyout         = (float *)malloc((size_t)Q4_MAX_BATCH_K * Q4_GPU_DIM * sizeof(float));
     g->h_fitq_pair_tok = (uint16_t *)malloc((size_t)cp * sizeof(uint16_t));
     if (!g->h_fmeta || !g->h_fgu_raw || !g->h_fgu_bkt ||
@@ -3108,9 +3113,12 @@ static void gpu_fitq_quant_i8_sum(const float *x, uint32_t K,
     int32_t sum = 0;
     for (uint32_t i = 0u; i < K; i++) {
         float s = x[i] * inv;
+        if (!isfinite(s)) s = 0.0f;
         if (s > 127.0f) s = 127.0f;
         if (s < -127.0f) s = -127.0f;
         int32_t q = (int32_t)nearbyintf(s);
+        if (q >  127) q =  127;
+        if (q < -127) q = -127;
         q_out[i] = (int8_t)q;
         sum += q;
     }
@@ -3151,6 +3159,9 @@ static uint32_t gpu_fitq_alloc_xslot_o1(int32_t *xht,
             qdesc[n].insign_off = has_signs ? insign_off : 0xFFFFFFFFu;
             qdesc[n].rot_in     = rot_in;
             return n;
+        }
+        if ((uint32_t)cur >= *io_nxs || (uint32_t)cur >= max_xs) {
+            return UINT32_MAX;
         }
         const fxslot_key_t *k = &keys[(uint32_t)cur];
         if (k->tok == tok && k->rot_in == rot_in &&
@@ -3778,7 +3789,7 @@ static void gpu_fitq_host_t2_ksplit_ref(const uint32_t *band_tiles, uint32_t n_k
             const uint32_t *tk = band_tiles + (size_t)(kt0 + kt) * 512u;
             const int8_t   *ak = a_s8 + (size_t)(kt0 + kt) * 16u;
             for (uint32_t lid = 0u; lid < 32u; lid++) {
-                (void)fitq_decode_tile32_lane(tk, lid, FITQ_CODE_T2, u8, s8);
+                if (fitq_decode_tile32_lane(tk, lid, FITQ_CODE_T2, u8, s8) != 0) continue;
                 for (uint32_t r = 0u; r < 16u; r++) {
                     int32_t s = 0;
                     for (uint32_t c = 0u; c < 16u; c++) {
@@ -3824,7 +3835,7 @@ static void gpu_fitq_host_band_ref(const uint32_t *band_tiles, uint32_t n_ktiles
         const uint32_t *tk = band_tiles + (size_t)kt * nw * 32u;
         const int8_t   *ak = a_s8 + (size_t)kt * 16u;
         for (uint32_t lane = 0u; lane < 32u; lane++) {
-            (void)fitq_decode_tile32_lane(tk, lane, (int)code_id, u8, s8);
+            if (fitq_decode_tile32_lane(tk, lane, (int)code_id, u8, s8) != 0) continue;
             for (uint32_t r = 0u; r < 16u; r++) {
                 int32_t s = 0;
                 for (uint32_t c = 0u; c < 16u; c++) {
@@ -3989,8 +4000,15 @@ static int qcl_submit_async_impl(void *impl,
     }
     if (g->has_inflight) return -1;
 
+    /* #129: Validate every job has a non-NULL desc and homogeneous layout_mode before dispatch. */
+    const uint8_t first_layout = jobs[0].desc ? jobs[0].desc->layout_mode : 0xFFu;
+    for (uint32_t ji = 0u; ji < n_jobs; ji++) {
+        if (!jobs[ji].desc) return -1;
+        if (jobs[ji].desc->layout_mode != first_layout) return -1;
+    }
+
     /* Wave-10 V5: Zero-dup FITQ_TILE32 (t2/t2p5/t3/t4) path supports K=1..64 via cw[] */
-    if (jobs[0].desc && jobs[0].desc->layout_mode == Q4_LAYOUT_HVX_FITQ32) {
+    if (first_layout == Q4_LAYOUT_HVX_FITQ32) {
         return gpu_submit_fitq_async(g, x_in, weights_in, batch_k, jobs, n_jobs);
     }
     if (batch_k > 32u) return -1;
@@ -4234,6 +4252,9 @@ static int qcl_submit_async_impl(void *impl,
     return 0;
 
 fail:
+    /* #129: Drain any already-enqueued non-blocking EnqueueWriteBuffer DMA reads from host
+     * staging buffers (g->h_*) before returning so callers cannot mutate/free them mid-DMA. */
+    if (g->Finish && g->queue) (void)g->Finish(g->queue);
     atomic_fetch_add_explicit(&g->stat_fallbacks, 1ULL, memory_order_relaxed);
     return -1;
 }

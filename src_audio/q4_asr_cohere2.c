@@ -30,6 +30,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #define COH2_MAX_LANGS 24u
 
 typedef struct coh2_lang_entry_s {
@@ -165,12 +171,31 @@ static size_t coh2_parse_json_str(const char *p, const char *end, char *dst, siz
     return (size_t)((p + 1) - start);
 }
 
+static int coh2_hex_val(char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
 static char *coh2_decode_spm_piece(const char *src, size_t len) {
     char *out = (char *)malloc(len + 1u);
     if (!out) return NULL;
     size_t j = 0u;
     for (size_t i = 0u; i < len; ) {
         const uint8_t b0 = (uint8_t)src[i];
+        /* SentencePiece byte-fallback <0xHH> (standalone 6-byte piece or embedded) */
+        if (b0 == '<' && i + 6u <= len &&
+            src[i + 1u] == '0' && src[i + 2u] == 'x' && src[i + 5u] == '>') {
+            const int hi = coh2_hex_val(src[i + 3u]);
+            const int lo = coh2_hex_val(src[i + 4u]);
+            if (hi >= 0 && lo >= 0) {
+                const uint8_t byte_v = (uint8_t)((hi << 4) | lo);
+                if (byte_v != 0u) out[j++] = (char)byte_v; /* skip 0x00 NUL so C strings don't truncate */
+                i += 6u;
+                continue;
+            }
+        }
         /* SentencePiece U+2581 '▁' (0xE2 0x96 0x81) -> ASCII space */
         if (b0 == 0xE2u && i + 2u < len &&
             (uint8_t)src[i + 1u] == 0x96u && (uint8_t)src[i + 2u] == 0x81u) {
@@ -199,7 +224,7 @@ static int coh2_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, 
     const char *end = p + len;
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
 
-    char tmp[512];
+    char tmp[512] = {0};
     if (p < end && *p == '[') {
         p++;
         uint32_t id = 0u;
@@ -293,30 +318,119 @@ static bool coh2_is_special_piece(const char *pc) {
     return false;
 }
 
-static void coh2_detect_lang_tag(const char *utf8, const char *hint, char out_lang[16]) {
-    size_t n_ar = 0u, n_lat = 0u;
+static bool coh2_is_latin_cohere_lang(const char *code) {
+    static const char *const k_latin_langs[] = {
+        "de", "en", "es", "fr", "it", "nl", "pl", "pt", "vi"
+    };
+    if (!code || !code[0]) return false;
+    for (size_t i = 0u; i < sizeof(k_latin_langs) / sizeof(k_latin_langs[0]); i++) {
+        if (strcmp(code, k_latin_langs[i]) == 0) return true;
+    }
+    return false;
+}
+
+static size_t coh2_sanitize_lang_copy(const char *src, char out[16], bool to_lower) {
+    size_t n = 0u;
+    if (src) {
+        for (const char *p = src; *p && *p != ',' && n < 15u; p++) {
+            const unsigned char ch = (unsigned char)*p;
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+                out[n++] = to_lower ? (char)tolower(ch) : (char)ch;
+            } else {
+                break;
+            }
+        }
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static void coh2_detect_lang_tag(const char *utf8,
+                                 const char *hint,
+                                 const char *prompt_lang_opt,
+                                 char out_lang[16]) {
+    size_t n_ar = 0u, n_el = 0u, n_ko = 0u, n_ja = 0u, n_cjk = 0u, n_lat = 0u;
     const uint8_t *p = (const uint8_t *)(utf8 ? utf8 : "");
     while (*p) {
+        uint32_t cp = 0u;
         if (*p < 0x80u) {
-            if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) n_lat++;
-            p++;
-        } else if ((*p & 0xE0u) == 0xC0u && p[1]) {
-            uint32_t cp = (((uint32_t)(*p & 0x1Fu)) << 6) | (uint32_t)(p[1] & 0x3Fu);
-            if (cp >= 0x0600u && cp <= 0x06FFu) n_ar++;
+            cp = *p++;
+        } else if ((*p & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
+            cp = (((uint32_t)(p[0] & 0x1Fu)) << 6) | (uint32_t)(p[1] & 0x3Fu);
             p += 2;
-        } else if ((*p & 0xF0u) == 0xE0u && p[1] && p[2]) {
+        } else if ((*p & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+            cp = (((uint32_t)(p[0] & 0x0Fu)) << 12) |
+                 (((uint32_t)(p[1] & 0x3Fu)) << 6)  |
+                 (uint32_t)(p[2] & 0x3Fu);
             p += 3;
-        } else if ((*p & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
+        } else if ((*p & 0xF8u) == 0xF0u &&
+                   (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+            cp = (((uint32_t)(p[0] & 0x07u)) << 18) |
+                 (((uint32_t)(p[1] & 0x3Fu)) << 12) |
+                 (((uint32_t)(p[2] & 0x3Fu)) << 6)  |
+                 (uint32_t)(p[3] & 0x3Fu);
             p += 4;
         } else {
             p++;
+            continue;
+        }
+
+        if ((cp >= 0x0600u && cp <= 0x06FFu) || (cp >= 0x0750u && cp <= 0x077Fu) ||
+            (cp >= 0x08A0u && cp <= 0x08FFu) || (cp >= 0xFB50u && cp <= 0xFDFFu) ||
+            (cp >= 0xFE70u && cp <= 0xFEFFu)) {
+            n_ar++;
+        } else if ((cp >= 0x0370u && cp <= 0x03FFu) || (cp >= 0x1F00u && cp <= 0x1FFFu)) {
+            n_el++;
+        } else if ((cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0x1100u && cp <= 0x11FFu) ||
+                   (cp >= 0x3130u && cp <= 0x318Fu)) {
+            n_ko++;
+        } else if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0xFF66u && cp <= 0xFF9Fu)) {
+            n_ja++;
+        } else if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu)) {
+            n_cjk++;
+        } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+                   (cp >= 0x00C0u && cp <= 0x024Fu && cp != 0x00D7u && cp != 0x00F7u) ||
+                   (cp >= 0x1E00u && cp <= 0x1EFFu)) {
+            n_lat++;
         }
     }
-    if (n_ar > 0u && n_lat > 0u) snprintf(out_lang, 16u, "ar-en");
-    else if (n_ar > 0u)          snprintf(out_lang, 16u, "ar");
-    else if (n_lat > 0u)         snprintf(out_lang, 16u, "en");
-    else if (hint && hint[0])    snprintf(out_lang, 16u, "%.15s", hint);
-    else                         snprintf(out_lang, 16u, "auto");
+
+    char clean_hint[16];
+    char clean_hint_lc[16];
+    char clean_prompt_lc[16];
+    (void)coh2_sanitize_lang_copy(hint, clean_hint, false);
+    (void)coh2_sanitize_lang_copy(hint, clean_hint_lc, true);
+    (void)coh2_sanitize_lang_copy(prompt_lang_opt, clean_prompt_lc, true);
+    const bool is_auto = (clean_hint_lc[0] == '\0' || strcmp(clean_hint_lc, "auto") == 0);
+
+    if (n_ar > 0u && n_lat > 0u) {
+        snprintf(out_lang, 16u, "ar-en");
+    } else if (n_ar > 0u) {
+        snprintf(out_lang, 16u, "ar");
+    } else if (n_el > 0u) {
+        snprintf(out_lang, 16u, "el");
+    } else if (n_ko > 0u) {
+        snprintf(out_lang, 16u, "ko");
+    } else if (n_ja > 0u) {
+        snprintf(out_lang, 16u, "ja");
+    } else if (n_cjk > 0u) {
+        if (!is_auto && strcmp(clean_hint_lc, "ja") == 0) snprintf(out_lang, 16u, "ja");
+        else if (strcmp(clean_prompt_lc, "ja") == 0)      snprintf(out_lang, 16u, "ja");
+        else                                              snprintf(out_lang, 16u, "zh");
+    } else if (n_lat > 0u) {
+        if (!is_auto && coh2_is_latin_cohere_lang(clean_hint_lc)) {
+            snprintf(out_lang, 16u, "%s", clean_hint_lc);
+        } else if (coh2_is_latin_cohere_lang(clean_prompt_lc)) {
+            snprintf(out_lang, 16u, "%s", clean_prompt_lc);
+        } else {
+            snprintf(out_lang, 16u, "en");
+        }
+    } else if (!is_auto) {
+        snprintf(out_lang, 16u, "%s", clean_hint);
+    } else {
+        snprintf(out_lang, 16u, "auto");
+    }
 }
 
 /* =========================================================================
@@ -594,17 +708,25 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
     const float    eps = c->rms_norm_eps;
     const float    fsc = c->enc_ff_scale;
 
-    float *xn     = (float *)malloc((size_t)T * D * sizeof(float));
-    float *tmp_d  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *q_buf  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *k_buf  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *v_buf  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *ctx_b  = (float *)malloc((size_t)T * D * sizeof(float));
+    if (T == 0u || T > (1u << 20) || D == 0u || D > (1u << 20) ||
+        H == 0u || HD == 0u || FFN == 0u || K == 0u ||
+        (uint64_t)H * (uint64_t)HD > (uint64_t)D) {
+        free(x);
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const size_t td = (size_t)T * (size_t)D;
+
+    float *xn     = (float *)malloc(td * sizeof(float));
+    float *tmp_d  = (float *)malloc(td * sizeof(float));
+    float *q_buf  = (float *)malloc(td * sizeof(float));
+    float *k_buf  = (float *)malloc(td * sizeof(float));
+    float *v_buf  = (float *)malloc(td * sizeof(float));
+    float *ctx_b  = (float *)malloc(td * sizeof(float));
     float *scores = (float *)malloc((size_t)T * sizeof(float));
     float *gate_b = (float *)malloc((size_t)T * FFN * sizeof(float));
     float *up_b   = (float *)malloc((size_t)T * FFN * sizeof(float));
-    float *pw1_b  = (float *)malloc((size_t)T * (2u * D) * sizeof(float));
-    float *dw_b   = (float *)malloc((size_t)T * D * sizeof(float));
+    float *pw1_b  = (float *)malloc((2u * td) * sizeof(float));
+    float *dw_b   = (float *)malloc(td * sizeof(float));
 
     if (!xn || !tmp_d || !q_buf || !k_buf || !v_buf || !ctx_b ||
         !scores || !gate_b || !up_b || !pw1_b || !dw_b) {
@@ -658,22 +780,28 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         q4_aud_apply_rope_neox(q_buf, T, 0u, H, HD, c->rope_theta);
         q4_aud_apply_rope_neox(k_buf, T, 0u, H, HD, c->rope_theta);
 
-        memset(ctx_b, 0, (size_t)T * D * sizeof(float));
+        memset(ctx_b, 0, td * sizeof(float));
         for (uint32_t h = 0u; h < H; h++) {
             const uint32_t hoff = h * HD;
             for (uint32_t ti = 0u; ti < T; ti++) {
-                const float *qt = q_buf + (size_t)ti * D + hoff;
+                const size_t q_off = (size_t)ti * D + hoff;
+                if (q_off + HD > td) break;
+                const float *qt = q_buf + q_off;
                 for (uint32_t tj = 0u; tj < T; tj++) {
-                    const float *kt = k_buf + (size_t)tj * D + hoff;
+                    const size_t k_off = (size_t)tj * D + hoff;
+                    if (k_off + HD > td) { scores[tj] = 0.0f; continue; }
+                    const float *kt = k_buf + k_off;
                     float dot = 0.0f;
                     for (uint32_t d = 0u; d < HD; d++) dot += qt[d] * kt[d];
                     scores[tj] = dot * attn_scale;
                 }
                 q4_aud_softmax_inplace(scores, T);
-                float *dst = ctx_b + (size_t)ti * D + hoff;
+                float *dst = ctx_b + q_off;
                 for (uint32_t tj = 0u; tj < T; tj++) {
+                    const size_t v_off = (size_t)tj * D + hoff;
+                    if (v_off + HD > td) continue;
                     const float p = scores[tj];
-                    const float *vt = v_buf + (size_t)tj * D + hoff;
+                    const float *vt = v_buf + v_off;
                     for (uint32_t d = 0u; d < HD; d++) dst[d] += p * vt[d];
                 }
             }
@@ -683,7 +811,7 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         snprintf(n2, sizeof(n2), "enc.L%u.attn.o.b", l);
         rc = coh2_linear_named(f, nm, n2, ctx_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < (size_t)T * D; i++) x[i] += tmp_d[i];
+        for (size_t i = 0u; i < td; i++) x[i] += tmp_d[i];
 
         /* 3. Conformer Conv Module: norm -> pw1 -> GLU -> folded DW Conv1D(k=9) -> SiLU -> pw2 */
         snprintf(nm, sizeof(nm), "enc.L%u.norm_conv", l);
@@ -698,8 +826,10 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
 
         /* GLU: first half D * sigmoid(second half D) */
         for (uint32_t ti = 0u; ti < T; ti++) {
-            const float *src = pw1_b + (size_t)ti * (2u * D);
-            float *dst = tmp_d + (size_t)ti * D;
+            const size_t t_off = (size_t)ti * D;
+            if (t_off + D > td) break;
+            const float *src = pw1_b + 2u * t_off;
+            float *dst = tmp_d + t_off;
             for (uint32_t d = 0u; d < D; d++) {
                 dst[d] = src[d] / (1.0f + expf(-src[d + D]));
             }
@@ -714,14 +844,17 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         (void)coh2_load_vec_f32(f, nm, D, &dw_bias);
 
         for (uint32_t ti = 0u; ti < T; ti++) {
-            float *out_t = dw_b + (size_t)ti * D;
+            const size_t t_off = (size_t)ti * D;
+            if (t_off + D > td) break;
+            float *out_t = dw_b + t_off;
             for (uint32_t d = 0u; d < D; d++) {
                 const float *wk = dw_w + (size_t)d * K;
                 float acc = dw_bias ? dw_bias[d] : 0.0f;
                 for (uint32_t k = 0u; k < K; k++) {
                     const int src_t = (int)ti + (int)k - pad_k;
                     if (src_t >= 0 && src_t < (int)T) {
-                        acc += tmp_d[(size_t)src_t * D + d] * wk[k];
+                        const size_t s_off = (size_t)src_t * D + d;
+                        if (s_off < td) acc += tmp_d[s_off] * wk[k];
                     }
                 }
                 out_t[d] = acc / (1.0f + expf(-acc)); /* SiLU */
@@ -733,7 +866,7 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         snprintf(n2, sizeof(n2), "enc.L%u.conv_pw2.b", l);
         rc = coh2_linear_named(f, nm, n2, dw_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < (size_t)T * D; i++) x[i] += tmp_d[i];
+        for (size_t i = 0u; i < td; i++) x[i] += tmp_d[i];
 
         /* 4. Half-step SwiGLU ff2 */
         snprintf(nm, sizeof(nm), "enc.L%u.norm_ff2", l);
@@ -743,7 +876,7 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
 
         rc = coh2_run_encoder_swiglu(ctx, l, "ff2", xn, gate_b, up_b, tmp_d, T);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < (size_t)T * D; i++) x[i] += fsc * tmp_d[i];
+        for (size_t i = 0u; i < td; i++) x[i] += fsc * tmp_d[i];
     }
 
     if (rc == Q4_AUD_OK) {
@@ -953,11 +1086,12 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
 static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
                                       const char *lang_hint_opt,
                                       double chunk_sec,
-                                      uint32_t out_prompt[6]) {
+                                      uint32_t out_prompt[6],
+                                      char out_prompt_lang_opt[16]) {
     /* Parse optional ",verbatim" / ",clean" suffix and base language hint */
-    char base[32];
-    base[0] = '\0';
+    char base[32] = {0};
     bool use_verbatim = false;
+    const char *resolved_lang = "auto";
 
     if (lang_hint_opt && lang_hint_opt[0]) {
         const char *comma = strchr(lang_hint_opt, ',');
@@ -982,22 +1116,46 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
      *                     avoiding the +2.29 pp Nano short-clip auto-LID error! */
     uint32_t lang_id = c->en_id;
     if (base[0] == '\0' || strcmp(base, "auto") == 0) {
-        lang_id = (chunk_sec >= 4.0) ? c->unklang_id : c->en_id;
+        if (chunk_sec >= 4.0) {
+            lang_id = c->unklang_id;
+            resolved_lang = "auto";
+        } else {
+            lang_id = c->en_id;
+            resolved_lang = "en";
+        }
     } else if (strncmp(base, "auto:", 5u) == 0) {
         if (chunk_sec >= 4.0) {
             lang_id = c->unklang_id;
+            resolved_lang = "auto";
         } else {
             const char *fb = base + 5;
-            if (!coh2_lookup_lang(c, fb, &lang_id)) {
-                lang_id = (strcmp(fb, "ar") == 0) ? c->ar_id : c->en_id;
+            if (coh2_lookup_lang(c, fb, &lang_id)) {
+                resolved_lang = fb;
+            } else if (strcmp(fb, "ar") == 0) {
+                lang_id = c->ar_id;
+                resolved_lang = "ar";
+            } else {
+                lang_id = c->en_id;
+                resolved_lang = "en";
             }
         }
     } else {
-        if (!coh2_lookup_lang(c, base, &lang_id)) {
-            if (strcmp(base, "ar") == 0)      lang_id = c->ar_id;
-            else if (strcmp(base, "en") == 0) lang_id = c->en_id;
-            else                              lang_id = c->unklang_id;
+        if (coh2_lookup_lang(c, base, &lang_id)) {
+            resolved_lang = base;
+        } else if (strcmp(base, "ar") == 0) {
+            lang_id = c->ar_id;
+            resolved_lang = "ar";
+        } else if (strcmp(base, "en") == 0) {
+            lang_id = c->en_id;
+            resolved_lang = "en";
+        } else {
+            lang_id = c->unklang_id;
+            resolved_lang = "auto";
         }
+    }
+
+    if (out_prompt_lang_opt) {
+        (void)coh2_sanitize_lang_copy(resolved_lang, out_prompt_lang_opt, true);
     }
 
     const uint32_t mode_id = use_verbatim ? c->verbatim_id : c->clean_id;
@@ -1328,6 +1486,7 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
                                  size_t n_samples,
                                  uint32_t chunk_offset_ms,
                                  const char *lang_hint_opt,
+                                 char out_prompt_lang_opt[16],
                                  char **out_text,
                                  uint32_t *out_n_tokens,
                                  q4_asr_segment_t **out_segs,
@@ -1339,32 +1498,78 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     const coh2_cfg_t *c = &ctx->cfg;
     const q4_audio_file_t *f = ctx->file;
 
+    /* 0a. Ultra-short clip guard (< 80 ms = < 1280 samples @ 16 kHz = < 1 encoder frame):
+     *     short-circuit cleanly to avoid decoder hallucination on sub-frame clips. */
+    size_t min_samples = (size_t)(((uint64_t)c->sample_rate * 80ULL) / 1000ULL);
+    if (min_samples == 0u) min_samples = 1u;
+    if (n_samples < min_samples) {
+        char *empty = (char *)calloc(1u, 1u);
+        if (!empty) return Q4_AUD_ERR_OOM;
+        *out_text     = empty;
+        *out_n_tokens = 0u;
+        return Q4_AUD_OK;
+    }
+
+    /* 0b. Non-finite sample sanitization + digital silence gate (-80 dBFS: peak or RMS < 1e-4) */
+    float peak = 0.0f;
+    double sum_sq = 0.0;
+    bool has_nonfinite = false;
+    for (size_t i = 0u; i < n_samples; i++) {
+        float v = pcm_16k[i];
+        if (!isfinite(v)) {
+            has_nonfinite = true;
+            continue;
+        }
+        const float av = fabsf(v);
+        if (av > peak) peak = av;
+        sum_sq += (double)v * (double)v;
+    }
+    const float rms = (n_samples > 0u) ? (float)sqrt(sum_sq / (double)n_samples) : 0.0f;
+    if (peak < 1e-4f || rms < 1e-4f) {
+        char *empty = (char *)calloc(1u, 1u);
+        if (!empty) return Q4_AUD_ERR_OOM;
+        *out_text     = empty;
+        *out_n_tokens = 0u;
+        return Q4_AUD_OK;
+    }
+
+    float *clean_owned = NULL;
+    const float *pcm_use = pcm_16k;
+    if (has_nonfinite) {
+        clean_owned = (float *)malloc(n_samples * sizeof(float));
+        if (!clean_owned) return Q4_AUD_ERR_OOM;
+        for (size_t i = 0u; i < n_samples; i++) {
+            clean_owned[i] = isfinite(pcm_16k[i]) ? pcm_16k[i] : 0.0f;
+        }
+        pcm_use = clean_owned;
+    }
+
     /* 1. 128-bin Cohere log-Mel spectrogram (preemph=0.97, n_fft=512, win=400, hop=160, z-score) */
     float *mel_tm = NULL;
     uint32_t T_mel = 0u;
-    int rc = q4_aud_mel_cohere_128(pcm_16k, n_samples, c->sample_rate,
+    int rc = q4_aud_mel_cohere_128(pcm_use, n_samples, c->sample_rate,
                                    c->n_fft, c->win_length, c->hop_length,
                                    c->n_mel_bins, c->preemphasis,
                                    ctx->fb, ctx->window, &mel_tm, &T_mel);
-    if (rc != Q4_AUD_OK) return rc;
+    if (rc != Q4_AUD_OK) { free(clean_owned); return rc; }
 
     /* 2. FastConformer Encoder -> [T_enc, enc_dim] */
     float *enc_out = NULL;
     uint32_t T_enc = 0u;
     rc = coh2_run_encoder(ctx, mel_tm, T_mel, &enc_out, &T_enc);
     free(mel_tm);
-    if (rc != Q4_AUD_OK) return rc;
+    if (rc != Q4_AUD_OK) { free(clean_owned); return rc; }
 
     /* 3. Encoder bridge -> [T_enc, dec_dim] + one-time Cross-Attention K/V precompute.
      *    Keep enc_out alive if optional aux_ctc.* head exists for frame-level alignment! */
     float *enc_proj = (float *)malloc((size_t)T_enc * c->dec_dim * sizeof(float));
-    if (!enc_proj) { free(enc_out); return Q4_AUD_ERR_OOM; }
+    if (!enc_proj) { free(clean_owned); free(enc_out); return Q4_AUD_ERR_OOM; }
     rc = coh2_linear_named(f, "dec.bridge", NULL, enc_out, enc_proj, T_enc, ctx->n_threads);
     if (!c->has_aux_ctc) {
         free(enc_out);
         enc_out = NULL;
     }
-    if (rc != Q4_AUD_OK) { free(enc_out); free(enc_proj); return rc; }
+    if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); free(enc_proj); return rc; }
 
     const uint32_t max_new = (c->max_length > 0u && c->max_length <= 4096u) ? c->max_length : 512u;
     const uint32_t max_seq = 6u + max_new;
@@ -1383,7 +1588,7 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     dc.ca_k = (float *)malloc((size_t)dc.n_layers * T_enc * ca_kv_d * sizeof(float));
     dc.ca_v = (float *)malloc((size_t)dc.n_layers * T_enc * ca_kv_d * sizeof(float));
     if (!dc.sa_k || !dc.sa_v || !dc.ca_k || !dc.ca_v) {
-        free(enc_out); free(enc_proj); coh2_dec_caches_free(&dc);
+        free(clean_owned); free(enc_out); free(enc_proj); coh2_dec_caches_free(&dc);
         return Q4_AUD_ERR_OOM;
     }
 
@@ -1405,13 +1610,13 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
         free(kn);
     }
     free(enc_proj);
-    if (rc != Q4_AUD_OK) { free(enc_out); coh2_dec_caches_free(&dc); return rc; }
+    if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc); return rc; }
 
     /* 4. Autoregressive Decode with 6-Token Structured Prompt + <|nospeech|> Guard */
     const q4_audio_tensor_entry_t *emb_te = q4_aud_find_tensor(f, "dec.embed");
     const q4_audio_tensor_entry_t *lm_te  = q4_aud_find_tensor(f, "dec.lm_head");
     if (!lm_te) lm_te = emb_te;
-    if (!emb_te) { free(enc_out); coh2_dec_caches_free(&dc); return Q4_AUD_ERR_NOTFOUND; }
+    if (!emb_te) { free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc); return Q4_AUD_ERR_NOTFOUND; }
 
     float *h_cur   = (float *)malloc((size_t)c->dec_dim * sizeof(float));
     float *h_norm  = (float *)malloc((size_t)c->dec_dim * sizeof(float));
@@ -1419,7 +1624,7 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     float *fnorm   = NULL;
     uint32_t *gids = (uint32_t *)malloc((size_t)max_new * sizeof(uint32_t));
     if (!h_cur || !h_norm || !logits || !gids) {
-        free(enc_out); free(h_cur); free(h_norm); free(logits); free(gids);
+        free(clean_owned); free(enc_out); free(h_cur); free(h_norm); free(logits); free(gids);
         coh2_dec_caches_free(&dc);
         return Q4_AUD_ERR_OOM;
     }
@@ -1427,7 +1632,7 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
 
     const double chunk_sec = (double)n_samples / (double)c->sample_rate;
     uint32_t prompt[6];
-    coh2_select_prompt_tokens(c, lang_hint_opt, chunk_sec, prompt);
+    coh2_select_prompt_tokens(c, lang_hint_opt, chunk_sec, prompt, out_prompt_lang_opt);
 
     uint32_t pos = 0u;
     for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
@@ -1463,9 +1668,10 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
 
     free(fnorm); free(h_cur); free(h_norm); free(logits);
     coh2_dec_caches_free(&dc);
-    if (rc != Q4_AUD_OK) { free(enc_out); free(gids); return rc; }
+    if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); free(gids); return rc; }
 
     if (hit_nospeech && n_gen == 0u) {
+        free(clean_owned);
         free(enc_out);
         free(gids);
         char *empty = (char *)calloc(1u, 1u);
@@ -1484,7 +1690,7 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
         }
     }
     char *raw_txt = (char *)calloc(cap, 1u);
-    if (!raw_txt) { free(enc_out); free(gids); return Q4_AUD_ERR_OOM; }
+    if (!raw_txt) { free(clean_owned); free(enc_out); free(gids); return Q4_AUD_ERR_OOM; }
     size_t tpos = 0u;
     for (uint32_t i = 0u; i < n_gen; i++) {
         const uint32_t id = gids[i];
@@ -1516,13 +1722,14 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
                                      chunk_dur_ms, chunk_offset_ms, &csegs, &cn);
         }
         if (cn == 0u) {
-            (void)q4_asr_build_vad_segments(pcm_16k, n_samples, c->sample_rate,
+            (void)q4_asr_build_vad_segments(pcm_use, n_samples, c->sample_rate,
                                             chunk_offset_ms, raw_txt, &csegs, &cn);
         }
         *out_segs   = csegs;
         *out_n_segs = cn;
     }
 
+    free(clean_owned);
     free(enc_out);
     free(gids);
     *out_text     = raw_txt;
@@ -1840,6 +2047,22 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
     const double audio_sec = (double)n_samples / (double)c->sample_rate;
     const uint32_t total_dur_ms = (uint32_t)llround(audio_sec * 1000.0);
 
+    /* Sanitize any non-finite (+/-Inf/NaN) input samples once before chunking & mel */
+    bool has_nonfinite = false;
+    for (size_t i = 0u; i < n_samples; i++) {
+        if (!isfinite(pcm_16k[i])) { has_nonfinite = true; break; }
+    }
+    float *sanitized_owned = NULL;
+    const float *pcm_use = pcm_16k;
+    if (has_nonfinite) {
+        sanitized_owned = (float *)malloc(n_samples * sizeof(float));
+        if (!sanitized_owned) return Q4_AUD_ERR_OOM;
+        for (size_t i = 0u; i < n_samples; i++) {
+            sanitized_owned[i] = isfinite(pcm_16k[i]) ? pcm_16k[i] : 0.0f;
+        }
+        pcm_use = sanitized_owned;
+    }
+
     const size_t max_clip = (size_t)llround((double)c->max_audio_clip_s * (double)c->sample_rate);
     const double search_s = (c->overlap_chunk_second > 10.0f) ? (double)c->overlap_chunk_second : 10.0;
     const size_t search_w = (size_t)llround(search_s * (double)c->sample_rate);
@@ -1847,11 +2070,12 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
     size_t acc_cap = 256u;
     size_t acc_len = 0u;
     char *acc = (char *)calloc(acc_cap, 1u);
-    if (!acc) return Q4_AUD_ERR_OOM;
+    if (!acc) { free(sanitized_owned); return Q4_AUD_ERR_OOM; }
 
     q4_asr_segment_t *all_segs = NULL;
     uint32_t n_all_segs = 0u, cap_all_segs = 0u;
     uint32_t prev_seg_end = 0u;
+    char prompt_lang_used[16] = {0};
 
     uint32_t total_tokens = 0u;
     size_t idx = 0u;
@@ -1862,7 +2086,7 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
         if (max_clip > 0u && n_samples - idx > max_clip) {
             const size_t s_end   = idx + max_clip;
             const size_t s_start = (s_end > idx + search_w) ? (s_end - search_w) : (idx + max_clip / 2u);
-            end = coh2_find_quiet_split(pcm_16k, s_start, s_end, c->sample_rate);
+            end = coh2_find_quiet_split(pcm_use, s_start, s_end, c->sample_rate);
             if (end <= idx || end > s_end) end = s_end;
         }
 
@@ -1871,13 +2095,17 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
         uint32_t chunk_toks = 0u;
         q4_asr_segment_t *csegs = NULL;
         uint32_t cn = 0u;
-        rc = coh2_transcribe_chunk(ctx, pcm_16k + idx, end - idx, chunk_off_ms, lang_hint_opt,
-                                   &chunk_txt, &chunk_toks, &csegs, &cn);
+        char chunk_plang[16] = {0};
+        rc = coh2_transcribe_chunk(ctx, pcm_use + idx, end - idx, chunk_off_ms, lang_hint_opt,
+                                   chunk_plang, &chunk_txt, &chunk_toks, &csegs, &cn);
         if (rc != Q4_AUD_OK) {
             free(chunk_txt);
             for (uint32_t k = 0u; k < cn; k++) free(csegs[k].text);
             free(csegs);
             break;
+        }
+        if (prompt_lang_used[0] == '\0' && chunk_plang[0] != '\0') {
+            snprintf(prompt_lang_used, sizeof(prompt_lang_used), "%s", chunk_plang);
         }
         total_tokens += chunk_toks;
         if (chunk_txt && chunk_txt[0]) {
@@ -1937,6 +2165,7 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
         idx = end;
     }
 
+    free(sanitized_owned);
     if (rc != Q4_AUD_OK) {
         free(acc);
         for (uint32_t k = 0u; k < n_all_segs; k++) free(all_segs[k].text);
@@ -1952,6 +2181,10 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
     out_res->n_tokens   = total_tokens;
     out_res->segments   = all_segs;
     out_res->n_segments = n_all_segs;
-    coh2_detect_lang_tag(acc, lang_hint_opt, out_res->language);
+    coh2_detect_lang_tag(acc, lang_hint_opt, prompt_lang_used, out_res->language);
     return Q4_AUD_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

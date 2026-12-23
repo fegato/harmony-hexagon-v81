@@ -32,6 +32,7 @@ import os
 import queue
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import socketserver
@@ -847,14 +848,16 @@ def cmd_adb_push(args: argparse.Namespace) -> int:
     sha_map = parse_cli_sha_map(args.sha256 or [], Path(args.manifest) if args.manifest else None)
 
     print(f"[adb] serial={serial} mode={args.mode} dest={remote_dir}")
-    subprocess.check_call(_adb_cmd(args.adb, serial, "shell", f"mkdir -p '{remote_dir}'"))
+    subprocess.check_call(_adb_cmd(args.adb, serial, "shell", f"mkdir -p {shlex.quote(remote_dir)}"))
     subprocess.check_call(_adb_cmd(args.adb, serial, "push", str(recv_bin), remote_bin))
-    subprocess.check_call(_adb_cmd(args.adb, serial, "shell", f"chmod 755 '{remote_bin}'"))
+    subprocess.check_call(_adb_cmd(args.adb, serial, "shell", f"chmod 755 {shlex.quote(remote_bin)}"))
 
     if args.mode == "pull":
         entries: Dict[str, FastFileEntry] = {}
         for fp in args.files:
             p = Path(fp)
+            if not is_safe_basename(p.name):
+                raise ValueError(f"Unsafe filename for remote pull: {p.name!r}")
             s = sha_map.get(p.name) or (sha_map.get("*") if len(args.files) == 1 else None)
             if not s and args.compute_sha256:
                 s = sha256_file(p, verbose=True)
@@ -866,12 +869,24 @@ def cmd_adb_push(args: argparse.Namespace) -> int:
         th.start()
         try:
             for name in entries:
-                dflag = " --direct" if args.direct else ""
-                sflag = " --skip-final-sha" if args.skip_final_sha else ""
-                rcmd = (
-                    f"'{remote_bin}' pull {adv_ip}:{port} '{name}' '{remote_dir}/{name}' "
-                    f"--streams {args.streams} --chunk-mb {args.chunk_mb} --token {token}{dflag}{sflag}"
-                )
+                cmd_parts = [
+                    remote_bin,
+                    "pull",
+                    f"{adv_ip}:{port}",
+                    name,
+                    f"{remote_dir}/{name}",
+                    "--streams",
+                    str(int(args.streams)),
+                    "--chunk-mb",
+                    str(int(args.chunk_mb)),
+                    "--token",
+                    token,
+                ]
+                if args.direct:
+                    cmd_parts.append("--direct")
+                if args.skip_final_sha:
+                    cmd_parts.append("--skip-final-sha")
+                rcmd = " ".join(shlex.quote(part) for part in cmd_parts)
                 subprocess.check_call(_adb_cmd(args.adb, serial, "shell", rcmd))
         finally:
             srv.shutdown()
@@ -881,12 +896,23 @@ def cmd_adb_push(args: argparse.Namespace) -> int:
     # push (LAN direct) or forward (USB-C / adb forward)
     bind_ip = "127.0.0.1" if args.mode == "forward" else "0.0.0.0"
     target_host = "127.0.0.1" if args.mode == "forward" else (args.phone_ip or _detect_phone_wifi_ip(args.adb, serial))
-    dflag = " --direct" if args.direct else ""
+    listen_parts = [
+        remote_bin,
+        "listen",
+        str(int(args.port)),
+        remote_dir,
+        "--bind",
+        bind_ip,
+        "--token",
+        token,
+    ]
+    if args.direct:
+        listen_parts.append("--direct")
     lcmd = _adb_cmd(
         args.adb,
         serial,
         "shell",
-        f"'{remote_bin}' listen {args.port} '{remote_dir}' --bind {bind_ip} --token {token}{dflag}",
+        " ".join(shlex.quote(part) for part in listen_parts),
     )
     proc = subprocess.Popen(lcmd, stdout=subprocess.PIPE, stderr=None, text=True)
     forwarded = False

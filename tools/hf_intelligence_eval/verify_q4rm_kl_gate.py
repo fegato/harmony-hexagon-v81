@@ -33,10 +33,14 @@ from q4rm_q4e2_adapter import (  # noqa: E402
 )
 
 DEFAULT_PROMPTS = [
-    ("en", "Explain why hardware-specific trellis quantization preserves model intelligence better than uniform rounding on mobile NPU accelerators."),
-    ("en", "Write a clean C11 function that computes a 64-point Fast Walsh-Hadamard Transform in place with zero heap allocation."),
-    ("en", "In quantum mechanics, the uncertainty principle places a fundamental limit on the precision with which certain pairs of physical properties can be known simultaneously."),
-    ("en", "Summarize the key differences between linear recurrent gated delta networks and full softmax self-attention across long 128K contexts."),
+    ("en_eval", "Explain why hardware-specific trellis quantization preserves model intelligence better than uniform rounding on mobile NPU accelerators."),
+    ("en_eval", "Write a clean C11 function that computes a 64-point Fast Walsh-Hadamard Transform in place with zero heap allocation."),
+    ("en_eval", "In quantum mechanics, the uncertainty principle places a fundamental limit on the precision with which certain pairs of physical properties can be known simultaneously."),
+    ("en_eval", "Summarize the key differences between linear recurrent gated delta networks and full softmax self-attention across long 128K contexts."),
+    ("en_eval", "A lock-free single-producer single-consumer ring buffer uses acquire-release atomic memory ordering to avoid data races without kernel mutexes."),
+    ("en_eval", "Describe how mixed-precision sparse mixture-of-experts routing balances memory bandwidth limits and accuracy on 16 GB smartphones."),
+    ("en_eval", "Given an array of integers sorted in ascending order, prove that binary search locates any target index or confirms absence in O(log n) comparisons."),
+    ("en_eval", "Compare direct DMA transfers into tightly coupled SRAM against L2-cached loads when streaming multi-gigabyte neural network weights."),
     ("ar_msa", "تعد مدينة الرياض عاصمة المملكة العربية السعودية ومركزاً رئيسياً للابتكار والتقنية والاقتصاد في المنطقة، وتشهد تطوراً متسارعاً في مجالات الذكاء الاصطناعي."),
     ("ar_msa", "اشرح باختصار مبدأ عمل الشبكات العصبية المختلطة الخبراء وكيف تساعد في تشغيل نماذج لغوية ضخمة بكفاءة عالية على الهواتف الذكية دون الحاجة للاتصال بالإنترنت."),
     ("ar_gulf", "هلا والله، وش أخبارك اليوم؟ نبي نتأكد إن الذكاء الاصطناعي شغال على الجوال بسرعة ممتازة وبخصوصية كاملة بدون إنترنت وبالعربي الصحيح."),
@@ -139,8 +143,9 @@ def main():
 
     out = {
         "elapsed_s": round(time.time() - t0, 1),
+        "n_prompts": len(DEFAULT_PROMPTS),
         "ALL": _stats(list(range(len(DEFAULT_PROMPTS)))),
-        "en": _stats([i for i, (g, _) in enumerate(DEFAULT_PROMPTS) if g == "en"]),
+        "en_eval": _stats([i for i, (g, _) in enumerate(DEFAULT_PROMPTS) if g == "en_eval"]),
         "ar_msa_gulf": _stats([i for i, (g, _) in enumerate(DEFAULT_PROMPTS) if g.startswith("ar")]),
     }
     Path(args.out).write_text(json.dumps(out, indent=2), encoding="utf-8")

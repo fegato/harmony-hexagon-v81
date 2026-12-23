@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* ---- FNV-1a hashing ---- */
 static inline uint64_t fnv1a_bytes(const uint8_t *p, size_t len) {
@@ -107,6 +108,12 @@ static bool uc_is_mark(uint32_t cp) {
             (cp >= 0x0610 && cp <= 0x061A) ||
             (cp >= 0x064B && cp <= 0x065F) ||
             cp == 0x0670 ||
+            (cp >= 0x06D6 && cp <= 0x06DC) || /* Quranic/Arabic combining marks */
+            (cp >= 0x06DF && cp <= 0x06E4) ||
+            cp == 0x06E7 || cp == 0x06E8 ||
+            (cp >= 0x06EA && cp <= 0x06ED) ||
+            (cp >= 0x08D3 && cp <= 0x08E1) || /* Arabic Extended-A combining marks */
+            (cp >= 0x08E3 && cp <= 0x08FF) ||
             (cp >= 0x0900 && cp <= 0x0903) ||
             (cp >= 0x093A && cp <= 0x094F) ||
             (cp >= 0x0951 && cp <= 0x0957) ||
@@ -136,7 +143,11 @@ static bool uc_is_letter(uint32_t cp) {
     if (cp >= 0x05D0 && cp <= 0x05F2) return true;  /* Hebrew */
     if (cp >= 0x0620 && cp <= 0x064A) return true;  /* Arabic */
     if (cp >= 0x066E && cp <= 0x06D5 && cp != 0x0670) return true;
+    if (cp == 0x06E5 || cp == 0x06E6 || cp == 0x06EE || cp == 0x06EF ||
+        (cp >= 0x06FA && cp <= 0x06FC) || cp == 0x06FF) return true;
     if (cp >= 0x0710 && cp <= 0x072F) return true;  /* Syriac */
+    if (cp >= 0x0750 && cp <= 0x077F) return true;  /* Arabic Supplement */
+    if (cp >= 0x08A0 && cp <= 0x08C9) return true;  /* Arabic Extended-A letters */
     if (cp >= 0x0904 && cp <= 0x0939) return true;  /* Devanagari */
     if (cp >= 0x0958 && cp <= 0x0961) return true;
     if (cp >= 0x0985 && cp <= 0x09B9) return true;  /* Bengali */
@@ -162,6 +173,13 @@ static bool uc_is_letter(uint32_t cp) {
     if (cp >= 0x4E00 && cp <= 0x9FFF) return true;  /* CJK Unified */
     if (cp >= 0xAC00 && cp <= 0xD7A3) return true;  /* Hangul Syllables */
     if (cp >= 0xF900 && cp <= 0xFAFF) return true;  /* CJK Compat */
+    if ((cp >= 0xFB50 && cp <= 0xFBB1) ||           /* Arabic Presentation Forms-A */
+        (cp >= 0xFBD3 && cp <= 0xFD3D) ||
+        (cp >= 0xFD50 && cp <= 0xFD8F) ||
+        (cp >= 0xFD92 && cp <= 0xFDC7) ||
+        (cp >= 0xFDF0 && cp <= 0xFDFB)) return true;
+    if ((cp >= 0xFE70 && cp <= 0xFE74) ||           /* Arabic Presentation Forms-B */
+        (cp >= 0xFE76 && cp <= 0xFEFC)) return true;
     if (cp >= 0xFF21 && cp <= 0xFF3A) return true;  /* Fullwidth A-Z */
     if (cp >= 0xFF41 && cp <= 0xFF5A) return true;  /* Fullwidth a-z */
     if (cp >= 0xFF66 && cp <= 0xFFDC) return true;  /* Halfwidth Katakana/Hangul */
@@ -388,6 +406,14 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
 
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(q4_tok_header_t)) {
+        fclose(f);
+        return NULL;
+    }
+    const uint64_t fsize = (uint64_t)st.st_size;
+
     q4_tok_header_t hdr;
     if (fread(&hdr, sizeof(hdr), 1, f) != 1 ||
         hdr.magic != Q4_MAGIC_TOK ||
@@ -397,6 +423,41 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
         hdr.vocab_size > (1u << 22)) {
         fclose(f);
         return NULL;
+    }
+
+    /* Validate all header table offsets/sizes against actual file size & sane ceilings BEFORE malloc() */
+    const uint64_t voff_bytes = ((uint64_t)hdr.vocab_size + 1ULL) * sizeof(uint32_t);
+    if (hdr.vocab_strings_bytes > (256ULL * 1024ULL * 1024ULL) ||
+        hdr.vocab_offsets_off > fsize || voff_bytes > fsize - hdr.vocab_offsets_off ||
+        hdr.vocab_strings_off > fsize || (uint64_t)hdr.vocab_strings_bytes > fsize - hdr.vocab_strings_off) {
+        fclose(f);
+        return NULL;
+    }
+    if (hdr.token_types_off != 0u &&
+        (hdr.token_types_off > fsize || (uint64_t)hdr.vocab_size > fsize - hdr.token_types_off)) {
+        fclose(f);
+        return NULL;
+    }
+    if (hdr.n_added_tokens > 0u && hdr.added_ids_off != 0u) {
+        if (hdr.n_added_tokens > hdr.vocab_size ||
+            hdr.added_ids_off > fsize ||
+            (uint64_t)hdr.n_added_tokens * sizeof(uint32_t) > fsize - hdr.added_ids_off) {
+            fclose(f);
+            return NULL;
+        }
+        if (hdr.added_flags_off != 0u &&
+            (hdr.added_flags_off > fsize || (uint64_t)hdr.n_added_tokens > fsize - hdr.added_flags_off)) {
+            fclose(f);
+            return NULL;
+        }
+    }
+    if (hdr.n_merges > 0u && hdr.merges_off != 0u) {
+        if (hdr.n_merges > (1u << 23) ||
+            hdr.merges_off > fsize ||
+            (uint64_t)hdr.n_merges * 3ULL * sizeof(uint32_t) > fsize - hdr.merges_off) {
+            fclose(f);
+            return NULL;
+        }
     }
 
     q4_tokenizer_t *tok = (q4_tokenizer_t *)calloc(1, sizeof(*tok));
@@ -412,8 +473,8 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
     tok->think_open_id  = opt_tok_id(hdr.tok_think_start, (int32_t)Q4_TOK_THINK_START);
     tok->think_close_id = opt_tok_id(hdr.tok_think_end, (int32_t)Q4_TOK_THINK_END);
 
-    uint32_t *voff = (uint32_t *)malloc(((size_t)hdr.vocab_size + 1) * sizeof(uint32_t));
-    uint8_t  *vstr = (uint8_t *)malloc((size_t)hdr.vocab_strings_bytes + 1);
+    uint32_t *voff = (uint32_t *)malloc((size_t)voff_bytes);
+    uint8_t  *vstr = (uint8_t *)malloc((size_t)hdr.vocab_strings_bytes + 1u);
     uint8_t  *vtyp = (uint8_t *)calloc(hdr.vocab_size, sizeof(uint8_t));
     tok->piece_off  = (uint32_t *)calloc(hdr.vocab_size, sizeof(uint32_t));
     tok->piece_len  = (uint16_t *)calloc(hdr.vocab_size, sizeof(uint16_t));
@@ -422,7 +483,7 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
         free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
     }
 
-    if (seek_read(f, hdr.vocab_offsets_off, voff, ((size_t)hdr.vocab_size + 1) * sizeof(uint32_t)) != 0 ||
+    if (seek_read(f, hdr.vocab_offsets_off, voff, (size_t)voff_bytes) != 0 ||
         seek_read(f, hdr.vocab_strings_off, vstr, (size_t)hdr.vocab_strings_bytes) != 0) {
         free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
     }
@@ -439,10 +500,10 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
         if (vtyp[i] == Q4_TOK_TYPE_CONTROL) tok->is_special[i] = 1u;
     }
     if (hdr.n_added_tokens > 0 && hdr.added_ids_off != 0) {
-        uint32_t *aids = (uint32_t *)malloc(hdr.n_added_tokens * sizeof(uint32_t));
+        uint32_t *aids = (uint32_t *)malloc((size_t)hdr.n_added_tokens * sizeof(uint32_t));
         uint8_t  *aflg = (uint8_t *)calloc(hdr.n_added_tokens, sizeof(uint8_t));
         if (aids && aflg &&
-            seek_read(f, hdr.added_ids_off, aids, hdr.n_added_tokens * sizeof(uint32_t)) == 0) {
+            seek_read(f, hdr.added_ids_off, aids, (size_t)hdr.n_added_tokens * sizeof(uint32_t)) == 0) {
             if (hdr.added_flags_off != 0) {
                 (void)seek_read(f, hdr.added_flags_off, aflg, hdr.n_added_tokens);
             } else {
@@ -458,23 +519,34 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
         free(aflg);
     }
 
-    /* Auto-detect whether vocab_strings stores raw bytes or GPT-2 unicode (e.g. U+0120 'Ġ' for 0x20) */
+    /* Validate EVERY voff[i]..voff[i+1] monotonically (including special & unused entries!)
+     * and compute exact required blob_cap with overflow protection before allocating tok->blob. */
     bool has_raw_space = false, has_gpt2_space = false;
+    uint64_t need_blob = 0ULL;
     for (uint32_t i = 0; i < hdr.vocab_size; i++) {
-        if (tok->is_special[i] || vtyp[i] == Q4_TOK_TYPE_UNUSED) continue;
         uint32_t a = voff[i], b = voff[i + 1];
         if (b < a || b > hdr.vocab_strings_bytes) {
             free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
         }
-        uint32_t len = b - a;
-        if (len == 1 && vstr[a] == 0x20) has_raw_space = true;
-        else if (len == 2 && vstr[a] == 0xC4 && vstr[a + 1] == 0xA0) has_gpt2_space = true;
+        uint32_t len = (vtyp[i] == Q4_TOK_TYPE_UNUSED) ? 0u : (b - a);
+        if (len > 65535u) len = 65535u;
+        if ((uint64_t)len + 1ULL > (uint64_t)UINT32_MAX - need_blob) {
+            free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
+        }
+        need_blob += (uint64_t)len + 1ULL;
+        if (!tok->is_special[i] && vtyp[i] != Q4_TOK_TYPE_UNUSED) {
+            if (len == 1 && vstr[a] == 0x20) has_raw_space = true;
+            else if (len == 2 && vstr[a] == 0xC4 && vstr[a + 1] == 0xA0) has_gpt2_space = true;
+        }
+    }
+    if (need_blob > (512ULL * 1024ULL * 1024ULL)) {
+        free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
     }
     bool decode_gpt2 = ((hdr.flags & 1u) != 0) && !has_raw_space && has_gpt2_space;
     int16_t u2b[512];
     if (decode_gpt2) build_gpt2_u2b(u2b);
 
-    size_t blob_cap = (size_t)hdr.vocab_strings_bytes + (size_t)hdr.vocab_size + 16;
+    size_t blob_cap = (size_t)need_blob + 16u;
     tok->blob = (uint8_t *)malloc(blob_cap);
     if (!tok->blob) {
         free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
@@ -483,9 +555,11 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
     size_t blob_pos = 0;
     for (uint32_t i = 0; i < hdr.vocab_size; i++) {
         uint32_t a = voff[i], b = voff[i + 1];
-        uint32_t blen = (b >= a && b <= hdr.vocab_strings_bytes) ? (b - a) : 0;
-        if (vtyp[i] == Q4_TOK_TYPE_UNUSED) blen = 0;
+        uint32_t blen = (vtyp[i] == Q4_TOK_TYPE_UNUSED) ? 0u : (b - a);
         if (blen > 65535u) blen = 65535u;
+        if (blob_pos > (size_t)UINT32_MAX || blob_pos >= blob_cap || (size_t)blen + 1u > blob_cap - blob_pos) {
+            free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
+        }
         tok->piece_off[i] = (uint32_t)blob_pos;
         if (decode_gpt2 && !tok->is_special[i] && blen > 0) {
             const uint8_t *src = vstr + a;
@@ -494,8 +568,14 @@ q4_tokenizer_t *q4_tok_load(const char *path) {
                 uint32_t cp = 0;
                 size_t step = utf8_decode_one(src + j, blen - j, &cp);
                 if (cp < 512 && u2b[cp] >= 0) {
+                    if (out_n + 1u >= blob_cap - blob_pos) {
+                        free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
+                    }
                     tok->blob[blob_pos + out_n++] = (uint8_t)u2b[cp];
                 } else {
+                    if (step >= blob_cap - blob_pos - out_n) {
+                        free(voff); free(vstr); free(vtyp); fclose(f); q4_tok_free(tok); return NULL;
+                    }
                     memcpy(tok->blob + blob_pos + out_n, src + j, step);
                     out_n += step;
                 }
@@ -847,7 +927,16 @@ static int32_t encode_piece(const q4_tokenizer_t *tok,
 
     bpe_node_t stack_nodes[128];
     bpe_node_t *nodes = (len <= 128) ? stack_nodes : (bpe_node_t *)malloc(len * sizeof(bpe_node_t));
-    if (!nodes) return count;
+    if (!nodes) {
+        /* Never silently drop user text on OOM: fall back to raw byte emission */
+        for (size_t i = 0; i < len; i++) {
+            int32_t bid = tok->byte_tok[p[i]];
+            if (bid < 0) bid = 0;
+            if (out && count < cap) out[count] = bid;
+            count++;
+        }
+        return count;
+    }
 
     for (size_t i = 0; i < len; i++) {
         int32_t bid = tok->byte_tok[p[i]];

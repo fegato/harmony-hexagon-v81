@@ -38,6 +38,12 @@ def main():
     ap.add_argument("--q4v", required=True, help="Path to shipped qwen4_vision_q8.q4v")
     ap.add_argument("--image-dir", required=True, help="Directory of test PNG/JPG images")
     ap.add_argument("--fitq-repo", default=None, help="Optional path to pinned fitq checkout")
+    ap.add_argument(
+        "--merger-act",
+        choices=["erf", "tanh"],
+        default="erf",
+        help="Merger GELU activation (default: erf, matching C11 dsp/vision_vit.c default)",
+    )
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -79,8 +85,8 @@ def main():
             return q_cache[k]
 
         for name, rgb in images:
-            emb_ref, _ = pv.run_vit_forward(rgb, lambda t, l: ref_tensors[(t, l)], merger_act="tanh", capture_inter=False)
-            emb_q8, _ = pv.run_vit_forward(rgb, q_load, merger_act="tanh", capture_inter=False)
+            emb_ref, _ = pv.run_vit_forward(rgb, lambda t, l: ref_tensors[(t, l)], merger_act=args.merger_act, capture_inter=False)
+            emb_q8, _ = pv.run_vit_forward(rgb, q_load, merger_act=args.merger_act, capture_inter=False)
             flat_cos = float(pv.cosine_sim(emb_ref, emb_q8))
             min_tok_cos = min(float(pv.cosine_sim(emb_ref[i], emb_q8[i])) for i in range(emb_ref.shape[0]))
             per_img.append({
@@ -106,6 +112,8 @@ def main():
     }
     report = {
         "track": "E2_vision_vit_27L",
+        "eval_backend": "python_numpy_dequantized_q4v",
+        "merger_act": args.merger_act,
         "upstream_model": "Qwen/Qwen4-35B-A3B model.visual.* (27L ViT, BF16->FP32)",
         "harmony_pack": q4v_p.name,
         "harmony_pack_bytes": q4v_p.stat().st_size,

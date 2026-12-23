@@ -54,9 +54,9 @@ ANDROID_REPO = "midhatn/harmony-android"
 MCP_REPO = "midhatn/harmony_mcp"
 HF_REPO = "MidhatN/Qwen4-35B-A3B-HexagonV81"
 
-DEFAULT_ENGINE_TAG = "v3.0.0"
-DEFAULT_ANDROID_TAG = "v3.0.0"
-DEFAULT_MCP_TAG = "v1.1.0"
+DEFAULT_ENGINE_TAG = "v3.0.1"
+DEFAULT_ANDROID_TAG = "v3.0.1"
+DEFAULT_MCP_TAG = "v1.2.0"
 
 CANONICAL_APACHE2_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 CANONICAL_AUDARAI_SHA256 = "c7e7c38af48d7750bc2afba214d7b4e6d769fd7887ec4d9bffcfbfaf1766d16e"
@@ -506,8 +506,18 @@ def verify_engine_version_pins(
                     api_sz = int(asset.get("size", -1))
                     if api_sz != exp_sz:
                         failures.append(f"engine release asset {fn} size={api_sz} != {exp_sz}")
-                    if api_dig and api_dig != exp_sha:
-                        failures.append(f"engine release asset {fn} sha256={api_dig[:12]} != {exp_sha[:12]}")
+                    if api_dig:
+                        if api_dig != exp_sha:
+                            failures.append(f"engine release asset {fn} sha256={api_dig[:12]} != {exp_sha[:12]}")
+                    elif engine_release_sums and fn in engine_release_sums:
+                        if engine_release_sums[fn] != exp_sha:
+                            failures.append(
+                                f"engine release SHA256SUMS.txt {fn} sha256={engine_release_sums[fn][:12]} != {exp_sha[:12]}"
+                            )
+                    else:
+                        failures.append(
+                            f"engine release asset {fn} missing GitHub API digest and SHA256SUMS.txt fallback"
+                        )
         if engine_release_sums:
             sum_dig = engine_release_sums.get(fn)
             if sum_dig is not None and sum_dig != exp_sha:
@@ -551,8 +561,10 @@ def verify_kotlin_and_hf_parity(
         elif live_sha and live_sha != exp_sha:
             failures.append(f"HF SHA256SUMS mismatch for {fn}: sums={exp_sha[:12]} live={live_sha[:12]}")
 
-    # 2. HF manifest.json vs live HF tree & SHA256SUMS
+    # 2. HF manifest.json vs live HF tree & SHA256SUMS (always cross-check manifest vs SHA256SUMS even when live_sha is None!)
     manifest_files: Set[str] = set()
+    manifest_sha_map: Dict[str, str] = {}
+    manifest_sz_map: Dict[str, int] = {}
     for entry in hf_manifest.get("files") or []:
         pairs = [(entry.get("filename"), entry.get("size_bytes"), entry.get("sha256"))]
         if entry.get("companion_filename"):
@@ -565,18 +577,27 @@ def verify_kotlin_and_hf_parity(
             if not fn:
                 continue
             manifest_files.add(fn)
+            sha_l = str(sha).lower() if sha else ""
+            if sha_l:
+                manifest_sha_map[fn] = sha_l
+            if sz is not None:
+                manifest_sz_map[fn] = int(sz)
             exists, live_sz, live_sha = gt(fn)
             if not exists:
                 failures.append(f"HF manifest.json file missing from live tree: {fn}")
                 continue
             if sz is not None and live_sz is not None and int(sz) != live_sz:
                 failures.append(f"HF manifest.json size mismatch for {fn}: manifest={sz} live={live_sz}")
-            if sha and live_sha and str(sha).lower() != live_sha:
-                failures.append(f"HF manifest.json sha256 mismatch for {fn}: manifest={str(sha)[:12]} live={live_sha[:12]}")
+            if sha_l and live_sha and sha_l != live_sha:
+                failures.append(f"HF manifest.json sha256 mismatch for {fn}: manifest={sha_l[:12]} live={live_sha[:12]}")
             if fn not in hf_sums:
                 failures.append(f"HF manifest.json file missing from SHA256SUMS: {fn}")
+            elif sha_l and hf_sums[fn] != sha_l:
+                failures.append(
+                    f"HF manifest.json vs SHA256SUMS mismatch for {fn}: manifest={sha_l[:12]} sums={hf_sums[fn][:12]}"
+                )
 
-    # 3. Android Kotlin catalog pins vs live HF tree
+    # 3. Android Kotlin catalog pins vs live HF tree, SHA256SUMS & manifest.json
     kt_ok = 0
     for pin in kotlin_pins:
         fn = pin["filename"]
@@ -585,16 +606,27 @@ def verify_kotlin_and_hf_parity(
             failures.append(f"Kotlin pin {pin['source']}:{pin['id']} ({fn}) missing from live HF tree")
             continue
         bad = False
-        if isinstance(pin.get("size_bytes"), int) and live_sz is not None and pin["size_bytes"] != live_sz:
-            failures.append(f"Kotlin pin {fn} size={pin['size_bytes']} != HF {live_sz}")
-            bad = True
+        if isinstance(pin.get("size_bytes"), int):
+            if live_sz is not None and pin["size_bytes"] != live_sz:
+                failures.append(f"Kotlin pin {fn} size={pin['size_bytes']} != HF {live_sz}")
+                bad = True
+            if fn in manifest_sz_map and pin["size_bytes"] != manifest_sz_map[fn]:
+                failures.append(f"Kotlin pin {fn} size={pin['size_bytes']} != manifest {manifest_sz_map[fn]}")
+                bad = True
         sha = str(pin.get("sha256") or "").lower()
-        if len(sha) == 64 and live_sha and sha != live_sha:
-            failures.append(f"Kotlin pin {fn} sha256={sha[:12]} != HF {live_sha[:12]}")
-            bad = True
-        elif len(sha) != 64:
+        if len(sha) != 64:
             failures.append(f"Kotlin pin {pin['source']}:{pin['id']} ({fn}) missing 64-hex SHA-256")
             bad = True
+        else:
+            if live_sha and sha != live_sha:
+                failures.append(f"Kotlin pin {fn} sha256={sha[:12]} != HF {live_sha[:12]}")
+                bad = True
+            if fn in hf_sums and sha != hf_sums[fn]:
+                failures.append(f"Kotlin pin {fn} sha256={sha[:12]} != SHA256SUMS {hf_sums[fn][:12]}")
+                bad = True
+            if fn in manifest_sha_map and sha != manifest_sha_map[fn]:
+                failures.append(f"Kotlin pin {fn} sha256={sha[:12]} != manifest {manifest_sha_map[fn][:12]}")
+                bad = True
         if not bad:
             kt_ok += 1
 
@@ -629,7 +661,9 @@ def verify_mcp_release_checksums(
             failures.append(f"harmony_mcp checksums.txt entry missing from release assets: {fn}")
             continue
         api_dig = str(asset.get("digest") or "").replace("sha256:", "").lower()
-        if api_dig and api_dig != exp_sha:
+        if not api_dig:
+            failures.append(f"harmony_mcp {fn}: missing GitHub API sha256 digest on release asset")
+        elif api_dig != exp_sha:
             failures.append(f"harmony_mcp {fn}: checksums.txt={exp_sha[:12]} != release={api_dig[:12]}")
         else:
             matched += 1
@@ -800,7 +834,13 @@ def run_verification(args: argparse.Namespace) -> List[CheckResult]:
     else:
         ev_root = json.loads(ev_root_b.decode("utf-8"))
         ev_asset = json.loads(ev_asset_b.decode("utf-8")) if ev_asset_b else None
-        expected_commit = git_rev_parse(engine_dir) if engine_dir is not None else _github_tag_commit(ENGINE_REPO, args.engine_tag)
+        if engine_dir is not None:
+            expected_commit = (
+                git_rev_parse(engine_dir, f"{args.engine_tag}^{{commit}}")
+                or git_rev_parse(engine_dir, "HEAD")
+            )
+        else:
+            expected_commit = _github_tag_commit(ENGINE_REPO, args.engine_tag)
         eng_assets, eng_sums = (_github_release_assets(ENGINE_REPO, args.engine_tag) if (live and not args.offline) else (None, None))
         results.append(
             verify_engine_version_pins(
@@ -871,7 +911,7 @@ def run_verification(args: argparse.Namespace) -> List[CheckResult]:
         for u, locs in eu.items():
             ext_urls[u].extend(locs)
 
-    scan_local_repo_mds("engine", engine_dir, skip_prefixes=("docs/research/", ".agents/", "docs/hf_release/", "hw_quant/hf_stage/"))
+    scan_local_repo_mds("engine", engine_dir, skip_prefixes=("docs/research/", ".agents/", "docs/hf_release/"))
     scan_local_repo_mds("android", android_dir)
     scan_local_repo_mds("mcp", mcp_dir)
     hf_readme_b = read_hf_file("README.md")
@@ -880,6 +920,30 @@ def run_verification(args: argparse.Namespace) -> List[CheckResult]:
         local_broken.extend(bl)
         for u, locs in eu.items():
             ext_urls[u].extend(locs)
+
+    # Audit tracked local files listed in hw_quant/hf_stage/SHA256SUMS.txt
+    if engine_dir is not None:
+        stage_dir = engine_dir / "hw_quant" / "hf_stage"
+        stage_sums_p = stage_dir / "SHA256SUMS.txt"
+        if stage_sums_p.is_file():
+            stage_sums = parse_sha256sums_text(stage_sums_p.read_text(encoding="utf-8", errors="replace"))
+            stage_fails: List[str] = []
+            checked_stage = 0
+            for fn, exp_sha in stage_sums.items():
+                fp = stage_dir / fn
+                if fp.is_file():
+                    checked_stage += 1
+                    _, got_sha = sha256_file(fp)
+                    if got_sha != exp_sha:
+                        stage_fails.append(f"hw_quant/hf_stage/{fn}: SHA256SUMS={exp_sha[:12]} != disk={got_sha[:12]}")
+            results.append(
+                CheckResult(
+                    name="hf_stage_local_checksums",
+                    passed=(len(stage_fails) == 0),
+                    summary=f"checked={checked_stage} failures={len(stage_fails)}",
+                    failures=stage_fails,
+                )
+            )
 
     results.append(
         CheckResult(
@@ -1004,7 +1068,15 @@ def run_self_test() -> int:
     r_bad = verify_kotlin_and_hf_parity(pins, hf_tree, hf_manifest, bad_sums, non_lfs)
     expect(not r_bad.passed, "HF SHA256SUMS mismatch caught")
 
-    # 3. ENGINE_VERSION.json pin & commit drift check
+    # 2b. Non-LFS >2MB (live_sha=None) conflicting SHAs across Kotlin vs manifest vs SHA256SUMS MUST fail closed!
+    big_tree = {"big.json": {"type": "file", "size": 3_000_000}}
+    big_pins = [{"source": "ModelCatalog.kt", "kind": "ModelArtifact", "id": "big", "filename": "big.json", "size_bytes": 3_000_000, "sha256": "a" * 64}]
+    big_manifest = {"files": [{"id": "big", "filename": "big.json", "size_bytes": 3_000_000, "sha256": "b" * 64}]}
+    big_sums = {"big.json": "c" * 64}
+    r_big_conflict = verify_kotlin_and_hf_parity(big_pins, big_tree, big_manifest, big_sums, {})
+    expect(not r_big_conflict.passed and len(r_big_conflict.failures) >= 2, f"Conflicting non-LFS >2MB SHAs not caught: {r_big_conflict}")
+
+    # 3. ENGINE_VERSION.json pin, commit drift & missing GitHub API digest fail-closed checks
     with tempfile.TemporaryDirectory() as td:
         tp = Path(td)
         so = tp / "libharmony_engine.so"
@@ -1026,8 +1098,14 @@ def run_self_test() -> int:
         expect(r_ev_ok.passed, f"ENGINE_VERSION positive PASS: {r_ev_ok.failures}")
         r_ev_drift = verify_engine_version_pins(ev, ev, "2" * 40, None, None, tp, tp)
         expect(not r_ev_drift.passed, "ENGINE_VERSION commit drift caught")
+        r_ev_nodig = verify_engine_version_pins(
+            ev, ev, ev["engine_commit"],
+            {"libharmony_engine.so": {"size": so_sz, "digest": ""}},
+            None, None, None,
+        )
+        expect(not r_ev_nodig.passed, "ENGINE_VERSION missing GitHub API digest must fail closed")
 
-    # 4. harmony_mcp checksums verification
+    # 4. harmony_mcp checksums verification (including missing digest fail-closed!)
     mcp_ok = verify_mcp_release_checksums(
         {"a.tar.gz": "e" * 64},
         {"a.tar.gz": {"digest": "sha256:" + "e" * 64, "size": 100}},
@@ -1038,6 +1116,11 @@ def run_self_test() -> int:
         {"a.tar.gz": {"digest": "sha256:" + "f" * 64, "size": 100}},
     )
     expect(not mcp_bad.passed, "MCP checksum mismatch caught")
+    mcp_nodig = verify_mcp_release_checksums(
+        {"a.tar.gz": "e" * 64},
+        {"a.tar.gz": {"digest": "", "size": 100}},
+    )
+    expect(not mcp_nodig.passed, "MCP missing GitHub API digest must fail closed")
 
     # 5. License byte parity (catches corrupted Apache-2.0 text)
     r_lic_bad = verify_license_parity(

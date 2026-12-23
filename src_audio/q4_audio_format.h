@@ -38,6 +38,7 @@ extern "C" {
 #define Q4_AUD_ERR_NOTFOUND  -6
 #define Q4_AUD_ERR_UNSUP     -7
 #define Q4_AUD_ERR_INTERNAL  -8
+#define Q4_AUD_ERR_ABORT     -9
 
 /* =========================================================================
  * 2. Canonical Q4AU v1 Binary Container Layout (Exact 128 B Header + 128 B Entries)
@@ -138,7 +139,7 @@ typedef struct q4_audio_file_s {
     q4_audio_header_t        hdr;
     q4_audio_tensor_entry_t *tensors;
     char                    *meta_json; /* NUL-terminated copy (or NULL) */
-    uint8_t                 *vocab_buf; /* pointer into map_base (or NULL) */
+    uint8_t                 *vocab_buf; /* NUL-terminated heap copy (or NULL) */
     size_t                   vocab_len;
     bool                     sha256_verified;
 } q4_audio_file_t;
@@ -412,6 +413,11 @@ typedef struct q4_aud_vad_state_s {
     uint32_t speech_onset_ms;    /* sustained candidate speech counter (ms) */
     uint32_t silence_hang_ms;    /* hangover countdown (ms) */
     uint32_t frame_count;        /* frames observed since reset */
+    float    env_mean;           /* EMA of speech-band frame RMS for stationarity tracking */
+    float    env_var;            /* EMA of squared deviation from env_mean */
+    float    min_win_rms;        /* running minimum speech-band RMS in 1.5 s window */
+    uint32_t min_win_ms;         /* elapsed ms in current minimum-statistics window */
+    uint32_t stationary_ms;      /* sustained flat-envelope stationary duration (ms) */
     bool     in_speech;          /* latched hysteresis state */
     bool     initialized;
 } q4_aud_vad_state_t;

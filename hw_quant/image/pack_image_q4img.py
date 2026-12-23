@@ -3983,10 +3983,11 @@ def merge_vision_into_te_q4img(
     base_qprof = str(hdr_b["quant_profile"])
     qprof_str = base_qprof if "-vit" in base_qprof else f"{base_qprof}-vit"
 
+    hdr_flags_merged = int(hdr_b["flags"]) & ~(Q4_IMG_FLAG_HAS_PREVIEW_PROJ | Q4_IMG_FLAG_HAS_VAE_BN)
     hdr_bytes = pack_img_header(
         arch_id=int(hdr_b["arch_id"]),
         component_kind=int(hdr_b["component_kind"]),
-        flags=int(hdr_b["flags"]),
+        flags=hdr_flags_merged,
         hidden_size=int(hdr_b["hidden_size"]),
         mlp_dim=int(hdr_b["mlp_dim"]),
         n_double_layers=int(hdr_b["n_double_layers"]),
@@ -4258,6 +4259,15 @@ def verify_q4img(
                         raise VerifyError(f"SVD TILE32 tensor #{i} companion role/block mismatch")
                     if tuple(da["dims"][:2]) != (n_rows, svd_r) or tuple(db["dims"][:2]) != (svd_r, k_cols):
                         raise VerifyError(f"SVD TILE32 tensor #{i} companion dims mismatch: A={da['dims']} B={db['dims']}")
+                    for comp_lbl, comp_d, comp_shape in (("A", da, (n_rows, svd_r)), ("B", db, (svd_r, k_cols))):
+                        c_foff, c_bsz, c_qt = int(comp_d["file_offset"]), int(comp_d["byte_size"]), int(comp_d["qtype"])
+                        if c_qt not in (Q4_QT_BF16, Q4_QT_F16):
+                            raise VerifyError(f"SVD TILE32 tensor #{i} companion {comp_lbl} invalid qtype={c_qt}")
+                        exp_cb = comp_shape[0] * comp_shape[1] * 2
+                        if c_foff < hdr["data_off"] or (c_foff % Q4_ALIGN_PAGE) != 0 or c_bsz != exp_cb or c_foff + c_bsz > actual_size:
+                            raise VerifyError(
+                                f"SVD TILE32 tensor #{i} companion {comp_lbl} invalid offset/size: off={c_foff} bsz={c_bsz} exp={exp_cb}"
+                            )
                 else:
                     if tuple(d["plane_off"]) != exp_poff:
                         raise VerifyError(f"TILE32 tensor #{i} plane_off={d['plane_off']} != {exp_poff}")
@@ -4318,30 +4328,32 @@ def verify_q4img(
                 elif int(d["fwht_block_size"]) != 0:
                     raise VerifyError(f"Q8_ROW tensor #{i} has fwht_block_size={d['fwht_block_size']} without FWHT64 flag")
                 n_rows, k_cols = dims[0], dims[1]
-                f.seek(foff)
-                blob = f.read(bsz)
-                dq = dequant_q8_row(
-                    blob,
-                    n_rows,
-                    k_cols,
-                    d["plane_off"],
-                    fwht_block_size=int(d["fwht_block_size"]),
-                    fwht_seed=int(d["fwht_seed"]),
-                )
-                if not np.all(np.isfinite(dq)):
-                    raise VerifyError(f"Q8_ROW tensor #{i} dequant produced NaN/Inf")
-                _record_ref_accuracy(dq, _load_ref_for_desc(i, d))
+                if check_dequant:
+                    f.seek(foff)
+                    blob = f.read(bsz)
+                    dq = dequant_q8_row(
+                        blob,
+                        n_rows,
+                        k_cols,
+                        d["plane_off"],
+                        fwht_block_size=int(d["fwht_block_size"]),
+                        fwht_seed=int(d["fwht_seed"]),
+                    )
+                    if not np.all(np.isfinite(dq)):
+                        raise VerifyError(f"Q8_ROW tensor #{i} dequant produced NaN/Inf")
+                    _record_ref_accuracy(dq, _load_ref_for_desc(i, d))
             elif d["qtype"] == Q4_IMG_QT_FP8_E4M3:
                 quant_tensor_count += 1
                 if d["layout_mode"] != Q4_LAYOUT_ROW_MAJOR or len(dims) != 2:
                     raise VerifyError(f"FP8_E4M3 tensor #{i} must be 2D ROW_MAJOR, got lay={d['layout_mode']} dims={dims}")
                 n_rows, k_cols = dims[0], dims[1]
-                f.seek(foff)
-                blob = f.read(bsz)
-                dq = dequant_fp8_e4m3(blob, n_rows, k_cols, d["plane_off"])
-                if not np.all(np.isfinite(dq)):
-                    raise VerifyError(f"FP8_E4M3 tensor #{i} dequant produced NaN/Inf")
-                _record_ref_accuracy(dq, _load_ref_for_desc(i, d))
+                if check_dequant:
+                    f.seek(foff)
+                    blob = f.read(bsz)
+                    dq = dequant_fp8_e4m3(blob, n_rows, k_cols, d["plane_off"])
+                    if not np.all(np.isfinite(dq)):
+                        raise VerifyError(f"FP8_E4M3 tensor #{i} dequant produced NaN/Inf")
+                    _record_ref_accuracy(dq, _load_ref_for_desc(i, d))
             elif d["qtype"] == Q4_QT_F16:
                 numel = math.prod(dims)
                 if bsz != numel * 2:

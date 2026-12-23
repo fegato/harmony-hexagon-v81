@@ -30,6 +30,12 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 /* =========================================================================
  * 1. Q4OCR001 Binary Container Format (exact 1:1 with pack_waraqa_q4ocr.py)
  * ========================================================================= */
@@ -147,6 +153,8 @@ typedef struct ocr_tensor_view {
     uint32_t      dtype;
     uint32_t      ndim;
     uint32_t      shape[4];
+    uint64_t      data_bytes;
+    uint64_t      scale_bytes;
 } ocr_tensor_view_t;
 
 typedef struct ocr_enc_layer_views {
@@ -207,6 +215,52 @@ static int bind_named_tensor(const q4ocr_tensor_desc_t *descs,
         }
     }
     return Q4_OCR_ERR_FORMAT;
+}
+
+static bool validate_vec_fp32(const ocr_tensor_view_t *v, uint32_t len) {
+    if (!v || !v->data || v->dtype != Q4OCR_DTYPE_FP32 || len == 0u) return false;
+    if (v->shape[0] != len) return false;
+    return v->data_bytes >= (uint64_t)len * (uint64_t)sizeof(float);
+}
+
+static bool validate_mat_linear(const ocr_tensor_view_t *v, uint32_t rows, uint32_t cols) {
+    if (!v || !v->data || rows == 0u || cols == 0u) return false;
+    if (v->shape[0] != rows || v->shape[1] != cols) return false;
+    if (v->dtype == Q4OCR_DTYPE_FP32) {
+        return v->data_bytes >= (uint64_t)rows * (uint64_t)cols * (uint64_t)sizeof(float);
+    }
+    if (v->dtype == Q4OCR_DTYPE_Q8_ROW) {
+        return v->scales != NULL &&
+               v->data_bytes >= (uint64_t)rows * (uint64_t)cols &&
+               v->scale_bytes >= (uint64_t)rows * (uint64_t)sizeof(float);
+    }
+    return false;
+}
+
+static bool validate_conv3x3_weight(const ocr_tensor_view_t *v, uint32_t out_c, uint32_t in_c) {
+    if (!v || !v->data || out_c == 0u || in_c == 0u) return false;
+    if (v->shape[0] != out_c || v->shape[1] != in_c || v->shape[2] != 3u || v->shape[3] != 3u) {
+        return false;
+    }
+    const uint64_t elems = (uint64_t)out_c * (uint64_t)in_c * 9ULL;
+    if (v->dtype == Q4OCR_DTYPE_FP32) {
+        return v->data_bytes >= elems * (uint64_t)sizeof(float);
+    }
+    if (v->dtype == Q4OCR_DTYPE_Q8_ROW) {
+        return v->scales != NULL &&
+               v->data_bytes >= elems &&
+               v->scale_bytes >= (uint64_t)out_c * (uint64_t)sizeof(float);
+    }
+    return false;
+}
+
+static bool validate_pos_weight_fp32(const ocr_tensor_view_t *v, uint32_t d_model) {
+    if (!v || !v->data || v->dtype != Q4OCR_DTYPE_FP32 || d_model == 0u) return false;
+    if (v->shape[0] != d_model) return false;
+    const bool shape_ok = (v->shape[1] == 1u && v->shape[2] == 9u) ||
+                          (v->shape[1] == 9u && (v->shape[2] == 1u || v->shape[2] == 0u));
+    if (!shape_ok) return false;
+    return v->data_bytes >= (uint64_t)d_model * 9ULL * (uint64_t)sizeof(float);
 }
 
 typedef struct ocr_pack_task {
@@ -311,17 +365,30 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
     if (memcmp(hdr.magic, Q4OCR_MAGIC_STR, 8u) != 0 ||
         hdr.version != Q4OCR_VERSION_1 ||
         hdr.total_file_bytes != (uint64_t)fsize ||
+        (hdr.flags & Q4OCR_FLAG_HAS_SHA256) == 0u ||
         hdr.line_height == 0u || (hdr.line_height % 8u) != 0u ||
-        hdr.d_model == 0u || hdr.n_heads == 0u || (hdr.d_model % hdr.n_heads) != 0u ||
+        hdr.max_width == 0u ||
+        hdr.d_model == 0u || hdr.d_model > (UINT32_MAX / 3u) ||
+        hdr.ffn_dim == 0u ||
+        hdr.n_heads == 0u || (hdr.d_model % hdr.n_heads) != 0u ||
         hdr.n_layers == 0u || hdr.n_layers > 32u ||
-        hdr.db_num_slots == 0u || hdr.db_num_slots > 32u) {
+        !isfinite(hdr.ln_eps) || hdr.ln_eps < 0.0f ||
+        hdr.db_num_slots == 0u || hdr.db_num_slots > 32u ||
+        hdr.db_output_slot >= hdr.db_num_slots) {
         munmap(mp, fsize);
         close(fd);
         return Q4_OCR_ERR_FORMAT;
     }
+    for (int c = 0; c < 3; c++) {
+        if (!(hdr.db_std[c] > 0.0f) || !isfinite(hdr.db_std[c]) || !isfinite(hdr.db_mean[c])) {
+            munmap(mp, fsize);
+            close(fd);
+            return Q4_OCR_ERR_FORMAT;
+        }
+    }
 
     double sha_ms = 0.0;
-    if (hdr.flags & Q4OCR_FLAG_HAS_SHA256) {
+    {
         const uint64_t ts0 = q4_ocr_now_ns();
         uint8_t digest[32];
         q4_ocr_sha256(base, fsize - Q4OCR_SHA256_BYTES, digest);
@@ -333,7 +400,7 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
         }
     }
 
-    const uint64_t body_end = (uint64_t)fsize - ((hdr.flags & Q4OCR_FLAG_HAS_SHA256) ? Q4OCR_SHA256_BYTES : 0u);
+    const uint64_t body_end = (uint64_t)fsize - Q4OCR_SHA256_BYTES;
     if (hdr.tensor_count > 65536u ||
         hdr.db_op_count > 65536u ||
         hdr.alphabet_count == UINT32_MAX ||
@@ -431,19 +498,23 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
             q4_ocr_destroy(eng);
             return Q4_OCR_ERR_FORMAT;
         }
-        eng->tensors[i].data   = base + td->data_off;
-        eng->tensors[i].scales = (td->dtype == Q4OCR_DTYPE_Q8_ROW) ? (const float *)(base + td->scale_off) : NULL;
-        eng->tensors[i].dtype  = td->dtype;
-        eng->tensors[i].ndim   = td->ndim;
+        eng->tensors[i].data        = base + td->data_off;
+        eng->tensors[i].scales      = (td->dtype == Q4OCR_DTYPE_Q8_ROW) ? (const float *)(base + td->scale_off) : NULL;
+        eng->tensors[i].dtype       = td->dtype;
+        eng->tensors[i].ndim        = td->ndim;
+        eng->tensors[i].data_bytes  = td->data_bytes;
+        eng->tensors[i].scale_bytes = td->scale_bytes;
         for (int k = 0; k < 4; k++) eng->tensors[i].shape[k] = td->shape[k];
 
         if (td->dtype == Q4OCR_DTYPE_Q8_ROW && td->shape[0] > 0u) {
             const uint32_t N = td->shape[0];
-            const uint32_t K = (uint32_t)(td->data_bytes / N);
-            if (K > 0u && (uint64_t)N * (uint64_t)K == td->data_bytes) {
+            const uint64_t K64 = td->data_bytes / N;
+            if (K64 > 0ULL && K64 <= (uint64_t)UINT32_MAX && (uint64_t)N * K64 == td->data_bytes) {
+                const uint32_t K = (uint32_t)K64;
                 const size_t pb = q4_ocr_q8_packed_bytes(eng->backend, N, K);
                 if (pb > 0u) {
-                    if (pb > (size_t)(1ULL << 30) || total_pack_bytes > (size_t)(1ULL << 30) - pb - 64u) {
+                    const size_t k_max_pack = (size_t)(1ULL << 30);
+                    if (pb > k_max_pack - 64u || total_pack_bytes > k_max_pack - 64u - pb) {
                         q4_ocr_destroy(eng);
                         return Q4_OCR_ERR_FORMAT;
                     }
@@ -521,23 +592,28 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
     eng->db_ops   = (const q4ocr_db_op_t *)(base + hdr.db_ops_offset);
     eng->n_db_ops = hdr.db_op_count;
 
-    /* Bind all Reader tensors cleanly by canonical name */
+    /* Bind & strictly validate all Reader tensors (dtype, shape & byte size, #124) */
     static const char *const k_stem_names[8] = {
         "reader.stem.0", "reader.stem.3", "reader.stem.6",
         "reader.stem.9.a0", "reader.stem.9.a3", "reader.stem.10",
         "reader.stem.13.a0", "reader.stem.13.a3"
     };
+    static const uint32_t k_stem_in_c[8]  = {  1u, 32u, 64u, 96u, 96u,  96u, 128u, 128u };
+    static const uint32_t k_stem_out_c[8] = { 32u, 64u, 96u, 96u, 96u, 128u, 128u, 128u };
     char nm[64];
     for (int i = 0; i < 8; i++) {
         snprintf(nm, sizeof(nm), "%s.w", k_stem_names[i]);
-        if (bind_named_tensor(descs, eng->tensors, eng->n_tensors, nm, &eng->stem_w[i]) != Q4_OCR_OK) {
+        if (bind_named_tensor(descs, eng->tensors, eng->n_tensors, nm, &eng->stem_w[i]) != Q4_OCR_OK ||
+            !validate_conv3x3_weight(&eng->stem_w[i], k_stem_out_c[i], k_stem_in_c[i])) {
             q4_ocr_destroy(eng); return Q4_OCR_ERR_FORMAT;
         }
         snprintf(nm, sizeof(nm), "%s.b", k_stem_names[i]);
-        if (bind_named_tensor(descs, eng->tensors, eng->n_tensors, nm, &eng->stem_b[i]) != Q4_OCR_OK) {
+        if (bind_named_tensor(descs, eng->tensors, eng->n_tensors, nm, &eng->stem_b[i]) != Q4_OCR_OK ||
+            !validate_vec_fp32(&eng->stem_b[i], k_stem_out_c[i])) {
             q4_ocr_destroy(eng); return Q4_OCR_ERR_FORMAT;
         }
     }
+    const uint32_t fdim = 128u * (hdr.line_height / 8u);
     if (bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.proj.w", &eng->proj_w) != Q4_OCR_OK ||
         bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.proj.b", &eng->proj_b) != Q4_OCR_OK ||
         bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.pos.w",  &eng->pos_w)  != Q4_OCR_OK ||
@@ -545,7 +621,15 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
         bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.norm.w", &eng->norm_w) != Q4_OCR_OK ||
         bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.norm.b", &eng->norm_b) != Q4_OCR_OK ||
         bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.head.w", &eng->head_w) != Q4_OCR_OK ||
-        bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.head.b", &eng->head_b) != Q4_OCR_OK) {
+        bind_named_tensor(descs, eng->tensors, eng->n_tensors, "reader.head.b", &eng->head_b) != Q4_OCR_OK ||
+        !validate_mat_linear(&eng->proj_w, hdr.d_model, fdim) ||
+        !validate_vec_fp32(&eng->proj_b, hdr.d_model) ||
+        !validate_pos_weight_fp32(&eng->pos_w, hdr.d_model) ||
+        !validate_vec_fp32(&eng->pos_b, hdr.d_model) ||
+        !validate_vec_fp32(&eng->norm_w, hdr.d_model) ||
+        !validate_vec_fp32(&eng->norm_b, hdr.d_model) ||
+        !validate_mat_linear(&eng->head_w, hdr.n_classes, hdr.d_model) ||
+        !validate_vec_fp32(&eng->head_b, hdr.n_classes)) {
         q4_ocr_destroy(eng);
         return Q4_OCR_ERR_FORMAT;
     }
@@ -580,7 +664,22 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
         snprintf(nm, sizeof(nm), "reader.enc.%u.lin1.b",     i); ok |= bind_named_tensor(descs, eng->tensors, eng->n_tensors, nm, &el->lin1_b);
         snprintf(nm, sizeof(nm), "reader.enc.%u.lin2.w",     i); ok |= bind_named_tensor(descs, eng->tensors, eng->n_tensors, nm, &el->lin2_w);
         snprintf(nm, sizeof(nm), "reader.enc.%u.lin2.b",     i); ok |= bind_named_tensor(descs, eng->tensors, eng->n_tensors, nm, &el->lin2_b);
-        if (ok != Q4_OCR_OK) { q4_ocr_destroy(eng); return Q4_OCR_ERR_FORMAT; }
+        if (ok != Q4_OCR_OK ||
+            !validate_vec_fp32(&el->norm1_w, hdr.d_model) ||
+            !validate_vec_fp32(&el->norm1_b, hdr.d_model) ||
+            !validate_mat_linear(&el->in_proj_w, 3u * hdr.d_model, hdr.d_model) ||
+            !validate_vec_fp32(&el->in_proj_b, 3u * hdr.d_model) ||
+            !validate_mat_linear(&el->out_proj_w, hdr.d_model, hdr.d_model) ||
+            !validate_vec_fp32(&el->out_proj_b, hdr.d_model) ||
+            !validate_vec_fp32(&el->norm2_w, hdr.d_model) ||
+            !validate_vec_fp32(&el->norm2_b, hdr.d_model) ||
+            !validate_mat_linear(&el->lin1_w, hdr.ffn_dim, hdr.d_model) ||
+            !validate_vec_fp32(&el->lin1_b, hdr.ffn_dim) ||
+            !validate_mat_linear(&el->lin2_w, hdr.d_model, hdr.ffn_dim) ||
+            !validate_vec_fp32(&el->lin2_b, hdr.d_model)) {
+            q4_ocr_destroy(eng);
+            return Q4_OCR_ERR_FORMAT;
+        }
     }
 
     *out_eng = eng;
@@ -639,6 +738,43 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
 
     q4_ocr_resize_u8_linear(gray, w, h, rsz, in_w, in_h);
     const size_t sp0 = (size_t)in_h * in_w;
+
+    /* Dark-theme auto-inversion for DBNet (#98): invert & white-level light-on-dark
+     * screenshots (e.g. #1E1E24 dark themes) before ImageNet normalization. */
+    {
+        uint64_t hist[256];
+        memset(hist, 0, sizeof(hist));
+        for (size_t i = 0u; i < sp0; i++) hist[rsz[i]]++;
+        const uint64_t r1  = (uint64_t)((sp0 - 1u) / 100u);
+        const uint64_t r99 = (uint64_t)(((sp0 - 1u) * 99u) / 100u);
+        uint64_t acc = 0ULL;
+        int p1 = 0, p99 = 255;
+        bool got1 = false;
+        for (int v = 0; v < 256; v++) {
+            acc += hist[v];
+            if (!got1 && acc > r1) { p1 = v; got1 = true; }
+            if (acc > r99) { p99 = v; break; }
+        }
+        if (p99 - p1 >= 25) {
+            const float mid = 0.5f * (float)(p1 + p99);
+            size_t bright = 0u;
+            for (size_t i = 0u; i < sp0; i++) {
+                if ((float)rsz[i] > mid) bright++;
+            }
+            if ((double)bright < 0.5 * (double)sp0) {
+                const float lo_i = (float)(255 - p99);
+                const float hi_i = (float)(255 - p1);
+                const float sc_i = (hi_i - lo_i >= 25.0f) ? (255.0f / (hi_i - lo_i)) : 1.0f;
+                for (size_t i = 0u; i < sp0; i++) {
+                    float v = ((float)(255u - rsz[i]) - lo_i) * sc_i;
+                    if (v < 0.0f) v = 0.0f;
+                    if (v > 255.0f) v = 255.0f;
+                    rsz[i] = (uint8_t)v;
+                }
+            }
+        }
+    }
+
     for (uint32_t c = 0u; c < 3u; c++) {
         const float inv255_std = 1.0f / (255.0f * hdr->db_std[c]);
         const float shift      = -hdr->db_mean[c] / hdr->db_std[c];
@@ -669,7 +805,8 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
     int rc = Q4_OCR_OK;
     for (uint32_t oi = 0u; oi < eng->n_db_ops && rc == Q4_OCR_OK; oi++) {
         const q4ocr_db_op_t *op = &eng->db_ops[oi];
-        if (op->out_slot >= hdr->db_num_slots || op->n_inputs == 0u || op->in_slots[0] >= hdr->db_num_slots) {
+        if (op->out_slot >= hdr->db_num_slots || op->n_inputs == 0u || op->n_inputs > 4u ||
+            op->in_slots[0] >= hdr->db_num_slots) {
             rc = Q4_OCR_ERR_FORMAT;
             break;
         }
@@ -679,12 +816,46 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
         db_slot_t out = { NULL, 0u, 0u, 0u };
         switch (op->opcode) {
             case Q4OCR_DB_CONV2D: {
-                if (op->w_idx < 0 || (uint32_t)op->w_idx >= eng->n_tensors) { rc = Q4_OCR_ERR_FORMAT; break; }
+                if (op->w_idx < 0 || (uint32_t)op->w_idx >= eng->n_tensors ||
+                    op->out_c == 0u || op->kh == 0u || op->kw == 0u ||
+                    op->sh == 0u || op->sw == 0u) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint32_t grp = op->groups ? op->groups : 1u;
+                if (grp == 0u || (in0->c % grp) != 0u || (op->out_c % grp) != 0u ||
+                    (uint64_t)in0->h + 2ULL * (uint64_t)op->pad_h < (uint64_t)op->kh ||
+                    (uint64_t)in0->w + 2ULL * (uint64_t)op->pad_w < (uint64_t)op->kw) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
                 const ocr_tensor_view_t *wt = &eng->tensors[op->w_idx];
-                const float *bias = (op->b_idx >= 0 && (uint32_t)op->b_idx < eng->n_tensors)
-                                  ? (const float *)eng->tensors[op->b_idx].data : NULL;
-                const uint32_t oh = (in0->h + 2u * op->pad_h - op->kh) / op->sh + 1u;
-                const uint32_t ow = (in0->w + 2u * op->pad_w - op->kw) / op->sw + 1u;
+                const uint64_t w_elem = (wt->dtype == Q4OCR_DTYPE_Q8_ROW) ? 1ULL : (uint64_t)sizeof(float);
+                const uint64_t w_need = (uint64_t)op->out_c * (uint64_t)(in0->c / grp) *
+                                        (uint64_t)op->kh * (uint64_t)op->kw * w_elem;
+                if (wt->data_bytes < w_need ||
+                    (wt->dtype == Q4OCR_DTYPE_Q8_ROW &&
+                     (!wt->scales || wt->scale_bytes < (uint64_t)op->out_c * sizeof(float)))) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const float *bias = NULL;
+                if (op->b_idx >= 0) {
+                    if ((uint32_t)op->b_idx >= eng->n_tensors) { rc = Q4_OCR_ERR_FORMAT; break; }
+                    const ocr_tensor_view_t *bt = &eng->tensors[op->b_idx];
+                    if (bt->dtype != Q4OCR_DTYPE_FP32 ||
+                        bt->data_bytes < (uint64_t)op->out_c * sizeof(float)) {
+                        rc = Q4_OCR_ERR_FORMAT; break;
+                    }
+                    bias = (const float *)bt->data;
+                } else if (op->b_idx < -1) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint64_t oh64 = ((uint64_t)in0->h + 2ULL * (uint64_t)op->pad_h - (uint64_t)op->kh) / (uint64_t)op->sh + 1ULL;
+                const uint64_t ow64 = ((uint64_t)in0->w + 2ULL * (uint64_t)op->pad_w - (uint64_t)op->kw) / (uint64_t)op->sw + 1ULL;
+                if (oh64 > 65536ULL || ow64 > 65536ULL ||
+                    (uint64_t)op->out_c * oh64 * ow64 > (1ULL << 28)) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint32_t oh = (uint32_t)oh64;
+                const uint32_t ow = (uint32_t)ow64;
                 out.c = op->out_c; out.h = oh; out.w = ow;
                 out.data = (float *)malloc((size_t)out.c * oh * ow * sizeof(float));
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
@@ -693,18 +864,51 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                                       wt->data, (wt->dtype == Q4OCR_DTYPE_Q8_ROW),
                                       wt->packed, wt->scales, wt->scales_pad, bias,
                                       op->out_c, op->kh, op->kw, op->sh, op->sw, op->pad_h, op->pad_w,
-                                      op->groups ? op->groups : 1u,
+                                      grp,
                                       (q4_ocr_act_t)op->act, op->act_p0, op->act_p1,
                                       NULL, out.data, NULL, NULL);
                 break;
             }
             case Q4OCR_DB_CONV_TRANSPOSE: {
-                if (op->w_idx < 0 || (uint32_t)op->w_idx >= eng->n_tensors) { rc = Q4_OCR_ERR_FORMAT; break; }
+                if (op->w_idx < 0 || (uint32_t)op->w_idx >= eng->n_tensors ||
+                    op->out_c == 0u || op->kh == 0u || op->kw == 0u ||
+                    op->sh == 0u || op->sw == 0u || in0->h == 0u || in0->w == 0u) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint64_t h_num = (uint64_t)(in0->h - 1u) * (uint64_t)op->sh + (uint64_t)op->kh;
+                const uint64_t w_num = (uint64_t)(in0->w - 1u) * (uint64_t)op->sw + (uint64_t)op->kw;
+                if (h_num <= 2ULL * (uint64_t)op->pad_h || w_num <= 2ULL * (uint64_t)op->pad_w) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint64_t oh64 = h_num - 2ULL * (uint64_t)op->pad_h;
+                const uint64_t ow64 = w_num - 2ULL * (uint64_t)op->pad_w;
+                if (oh64 > 65536ULL || ow64 > 65536ULL ||
+                    (uint64_t)op->out_c * oh64 * ow64 > (1ULL << 28)) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
                 const ocr_tensor_view_t *wt = &eng->tensors[op->w_idx];
-                const float *bias = (op->b_idx >= 0 && (uint32_t)op->b_idx < eng->n_tensors)
-                                  ? (const float *)eng->tensors[op->b_idx].data : NULL;
-                const uint32_t oh = (in0->h - 1u) * op->sh - 2u * op->pad_h + op->kh;
-                const uint32_t ow = (in0->w - 1u) * op->sw - 2u * op->pad_w + op->kw;
+                const uint64_t w_elem = (wt->dtype == Q4OCR_DTYPE_Q8_ROW) ? 1ULL : (uint64_t)sizeof(float);
+                const uint64_t w_need = (uint64_t)in0->c * (uint64_t)op->out_c *
+                                        (uint64_t)op->kh * (uint64_t)op->kw * w_elem;
+                if (wt->data_bytes < w_need ||
+                    (wt->dtype == Q4OCR_DTYPE_Q8_ROW &&
+                     (!wt->scales || wt->scale_bytes < (uint64_t)in0->c * sizeof(float)))) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const float *bias = NULL;
+                if (op->b_idx >= 0) {
+                    if ((uint32_t)op->b_idx >= eng->n_tensors) { rc = Q4_OCR_ERR_FORMAT; break; }
+                    const ocr_tensor_view_t *bt = &eng->tensors[op->b_idx];
+                    if (bt->dtype != Q4OCR_DTYPE_FP32 ||
+                        bt->data_bytes < (uint64_t)op->out_c * sizeof(float)) {
+                        rc = Q4_OCR_ERR_FORMAT; break;
+                    }
+                    bias = (const float *)bt->data;
+                } else if (op->b_idx < -1) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint32_t oh = (uint32_t)oh64;
+                const uint32_t ow = (uint32_t)ow64;
                 out.c = op->out_c; out.h = oh; out.w = ow;
                 out.data = (float *)malloc((size_t)out.c * oh * ow * sizeof(float));
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
@@ -731,6 +935,9 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 const db_slot_t *b = &slots[op->in_slots[1]];
                 if (a->h == 1u && a->w == 1u && (b->h > 1u || b->w > 1u)) {
                     const db_slot_t *tmp = a; a = b; b = tmp;
+                }
+                if (b->c != a->c || !((b->h == 1u && b->w == 1u) || (b->h == a->h && b->w == a->w))) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
                 }
                 out.c = a->c; out.h = a->h; out.w = a->w;
                 const size_t nel = (size_t)out.c * out.h * out.w;
@@ -768,6 +975,9 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                     rc = Q4_OCR_ERR_FORMAT; break;
                 }
                 const db_slot_t *b = &slots[op->in_slots[1]];
+                if (b->c != in0->c || b->h != in0->h || b->w != in0->w) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
                 out.c = in0->c; out.h = in0->h; out.w = in0->w;
                 const size_t nel = (size_t)out.c * out.h * out.w;
                 out.data = (float *)malloc(nel * sizeof(float));
@@ -784,21 +994,36 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
             }
             case Q4OCR_DB_RESIZE_NEAREST: {
                 const uint32_t sc = op->scale ? op->scale : 2u;
-                out.c = in0->c; out.h = in0->h * sc; out.w = in0->w * sc;
+                const uint64_t oh64 = (uint64_t)in0->h * (uint64_t)sc;
+                const uint64_t ow64 = (uint64_t)in0->w * (uint64_t)sc;
+                if (oh64 == 0ULL || ow64 == 0ULL || oh64 > 65536ULL || ow64 > 65536ULL ||
+                    (uint64_t)in0->c * oh64 * ow64 > (1ULL << 28)) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                out.c = in0->c; out.h = (uint32_t)oh64; out.w = (uint32_t)ow64;
                 out.data = (float *)malloc((size_t)out.c * out.h * out.w * sizeof(float));
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 q4_ocr_resize_nearest_2x_nchw(in0->data, out.data, in0->c, in0->h, in0->w, out.h, out.w);
                 break;
             }
             case Q4OCR_DB_CONCAT: {
-                uint32_t tot_c = 0u;
+                uint64_t tot_c64 = 0ULL;
                 for (uint8_t k = 0u; k < op->n_inputs; k++) {
                     if (op->in_slots[k] >= hdr->db_num_slots || !slots[op->in_slots[k]].data) {
                         rc = Q4_OCR_ERR_FORMAT; break;
                     }
-                    tot_c += slots[op->in_slots[k]].c;
+                    const db_slot_t *sk = &slots[op->in_slots[k]];
+                    if (sk->h != in0->h || sk->w != in0->w) {
+                        rc = Q4_OCR_ERR_FORMAT; break;
+                    }
+                    tot_c64 += (uint64_t)sk->c;
                 }
                 if (rc != Q4_OCR_OK) break;
+                if (tot_c64 == 0ULL || tot_c64 > 65536ULL ||
+                    tot_c64 * (uint64_t)in0->h * (uint64_t)in0->w > (1ULL << 28)) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint32_t tot_c = (uint32_t)tot_c64;
                 out.c = tot_c; out.h = in0->h; out.w = in0->w;
                 const size_t sp = (size_t)out.h * out.w;
                 out.data = (float *)malloc((size_t)tot_c * sp * sizeof(float));
@@ -967,6 +1192,16 @@ static int run_linear_ex(q4_ocr_engine_t *eng,
                                      Y, M, N, K, N, act, add_to_c,
                                      a_scratch, a_scratch_bytes,
                                      asc_scratch, asc_scratch_cap);
+    }
+    if (add_to_c) {
+        const size_t nel = (size_t)M * (size_t)N;
+        float *tmp = (float *)malloc(nel * sizeof(float));
+        if (!tmp) return Q4_OCR_ERR_OOM;
+        q4_ocr_gemm_f32(eng->pool, X, (const float *)w->data, bias, tmp, M, N, K, N);
+        if (act != Q4_OCR_ACT_NONE) q4_ocr_apply_act_par(eng->pool, tmp, nel, act, 0.0f, 0.0f);
+        for (size_t i = 0u; i < nel; i++) Y[i] += tmp[i];
+        free(tmp);
+        return Q4_OCR_OK;
     }
     q4_ocr_gemm_f32(eng->pool, X, (const float *)w->data, bias, Y, M, N, K, N);
     if (act != Q4_OCR_ACT_NONE) q4_ocr_apply_act_par(eng->pool, Y, (size_t)M * N, act, 0.0f, 0.0f);
@@ -1558,6 +1793,14 @@ static int recognize_ink_lines(q4_ocr_engine_t *eng,
                 mv.stem_c, Q4_OCR_DSP_MAX_SCRATCH_BYTES,
                 order, buckets, n_lines);
 
+            if (nb == 0u) {
+                free(order);
+                free(buckets);
+                free(vlens);
+                /* Cannot fit in DSP scratch budget -> fall through cleanly to CPU Reader */
+                goto cpu_fallback_all;
+            }
+
             int rc = Q4_OCR_OK;
             bool fallback_rest = false;
             const uint32_t Ccls = eng->hdr.n_classes;
@@ -1609,6 +1852,7 @@ static int recognize_ink_lines(q4_ocr_engine_t *eng,
         }
     }
 
+cpu_fallback_all:;
     uint32_t *order = (uint32_t *)malloc((size_t)n_lines * sizeof(uint32_t));
     if (!order) return Q4_OCR_ERR_OOM;
     for (uint32_t i = 0u; i < n_lines; i++) order[i] = i;
@@ -2218,17 +2462,9 @@ int q4_ocr_recognize_line_rgba(q4_ocr_engine_t *eng,
     if (!gray) return Q4_OCR_ERR_OOM;
     q4_ocr_rgba_to_gray(rgba, width, height, gray);
 
-    /* Zero-binarization scan border cleaner & Bulaq border frame rule suppression (waraqa#37).
-     * Clean white-margin pages exit early with zero pixels modified. */
-    if (width <= Q4_OCR_MAX_ANALYSIS_SIDE && height <= Q4_OCR_MAX_ANALYSIS_SIDE) {
-        (void)q4_ocr_clean_scan_borders(gray, width, height, gray);
-        bool has_bulaq = false;
-        (void)q4_ocr_split_bulaq_frame(gray, width, height, NULL, &has_bulaq, gray);
-        if (has_bulaq) {
-            (void)q4_ocr_despeckle_preserve_nuqat(gray, width, height, gray);
-        }
-    }
-
+    /* Do NOT run full-page q4_ocr_clean_scan_borders() or q4_ocr_split_bulaq_frame()
+     * on --line crops (#107): tight single-line glyphs touch outer 18% margins and
+     * border flood-fill erases edge letters/diacritics. */
     uint32_t aw = width, ah = height;
     q4_ocr_compute_analysis_dims(width, height, Q4_OCR_MAX_ANALYSIS_SIDE, &aw, &ah);
     uint8_t *work = gray;
@@ -2241,7 +2477,10 @@ int q4_ocr_recognize_line_rgba(q4_ocr_engine_t *eng,
 
     q4_ocr_gray_crop_t *crops = NULL;
     uint32_t n_crops = 0u;
-    int rc = q4_ocr_extract_line_crops(work, aw, ah, true, NULL, 0u, &crops, &n_crops);
+    /* Only enable multi-line splitting when the image height can genuinely hold >=2 lines;
+     * single-line crops use gentle dot-preserving cropping without splitting away nuqat. */
+    const bool allow_split = (ah >= 96u);
+    int rc = q4_ocr_extract_line_crops(work, aw, ah, allow_split, NULL, 0u, &crops, &n_crops);
     free(work);
     if (rc != Q4_OCR_OK) return rc;
     if ((aw != width || ah != height) && n_crops > 0u) {
@@ -2365,25 +2604,90 @@ static bool jb_append(json_buf_t *jb, const char *s) {
     return true;
 }
 
+static size_t json_utf8_next_valid(const uint8_t *s, size_t len, size_t pos,
+                                   uint32_t *out_cp, bool *out_valid) {
+    const uint8_t b0 = s[pos];
+    *out_valid = true;
+    if (b0 < 0x80u) {
+        *out_cp = b0;
+        return 1u;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 2u <= len) {
+        const uint8_t b1 = s[pos + 1u];
+        if ((b1 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x1Fu)) << 6) | (uint32_t)(b1 & 0x3Fu);
+            if (cp >= 0x80u) { *out_cp = cp; return 2u; }
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 3u <= len) {
+        const uint8_t b1 = s[pos + 1u];
+        const uint8_t b2 = s[pos + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x0Fu)) << 12) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 6)  |
+                                (uint32_t)(b2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) { *out_cp = cp; return 3u; }
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 4u <= len) {
+        const uint8_t b1 = s[pos + 1u];
+        const uint8_t b2 = s[pos + 2u];
+        const uint8_t b3 = s[pos + 3u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x07u)) << 18) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 12) |
+                                (((uint32_t)(b2 & 0x3Fu)) << 6)  |
+                                (uint32_t)(b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) { *out_cp = cp; return 4u; }
+        }
+    }
+    *out_valid = false;
+    *out_cp    = 0xFFFDu;
+    return 1u;
+}
+
 static bool jb_append_json_str(json_buf_t *jb, const char *s) {
     if (!jb_append(jb, "\"")) return false;
     if (s) {
-        for (const uint8_t *p = (const uint8_t *)s; *p; p++) {
-            const uint8_t c = *p;
-            if (c == '"')       { if (!jb_append(jb, "\\\"")) return false; }
-            else if (c == '\\') { if (!jb_append(jb, "\\\\")) return false; }
-            else if (c == '\n') { if (!jb_append(jb, "\\n"))  return false; }
-            else if (c == '\r') { if (!jb_append(jb, "\\r"))  return false; }
-            else if (c == '\t') { if (!jb_append(jb, "\\t"))  return false; }
-            else if (c < 0x20u) {
+        const uint8_t *p   = (const uint8_t *)s;
+        const size_t   len = strlen(s);
+        for (size_t i = 0u; i < len; ) {
+            uint32_t cp = 0u;
+            bool valid = true;
+            const size_t adv = json_utf8_next_valid(p, len, i, &cp, &valid);
+            if (!valid) {
+                if (!jb_append(jb, "\\ufffd")) return false;
+            } else if (cp == '"') {
+                if (!jb_append(jb, "\\\"")) return false;
+            } else if (cp == '\\') {
+                if (!jb_append(jb, "\\\\")) return false;
+            } else if (cp == '\b') {
+                if (!jb_append(jb, "\\b")) return false;
+            } else if (cp == '\f') {
+                if (!jb_append(jb, "\\f")) return false;
+            } else if (cp == '\n') {
+                if (!jb_append(jb, "\\n")) return false;
+            } else if (cp == '\r') {
+                if (!jb_append(jb, "\\r")) return false;
+            } else if (cp == '\t') {
+                if (!jb_append(jb, "\\t")) return false;
+            } else if (cp < 0x20u) {
                 char esc[8];
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)cp);
+                if (!jb_append(jb, esc)) return false;
+            } else if (cp >= 0x10000u) {
+                /* Escape supplementary codepoints as UTF-16 surrogate pairs (BMP-safe JSON, #109/#119) */
+                const uint32_t u  = cp - 0x10000u;
+                const uint32_t hi = 0xD800u + (u >> 10);
+                const uint32_t lo = 0xDC00u + (u & 0x3FFu);
+                char esc[16];
+                snprintf(esc, sizeof(esc), "\\u%04x\\u%04x", (unsigned int)hi, (unsigned int)lo);
                 if (!jb_append(jb, esc)) return false;
             } else {
-                if (!jb_reserve(jb, 1u)) return false;
-                jb->data[jb->len++] = (char)c;
-                jb->data[jb->len]   = '\0';
+                if (!jb_reserve(jb, adv)) return false;
+                memcpy(jb->data + jb->len, p + i, adv);
+                jb->len += adv;
+                jb->data[jb->len] = '\0';
             }
+            i += adv;
         }
     }
     return jb_append(jb, "\"");
@@ -2434,3 +2738,7 @@ char *q4_ocr_format_line_json(const q4_ocr_line_result_t *line,
     tmp.backend    = backend ? backend : "cpu_scalar";
     return q4_ocr_format_page_json(&tmp);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

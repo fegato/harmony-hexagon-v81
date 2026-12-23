@@ -136,8 +136,9 @@ void q4_fitq_copy_128b(void *dst, const void *src, uint32_t n_bytes) {
 
 void q4_fitq_copy_section_safe(void *dst, const uint8_t *base,
                                uint32_t off, uint32_t n_bytes, uint32_t cap) {
-    const uint32_t padded = (n_bytes + 127u) & ~127u;
-    if ((uint64_t)off + (uint64_t)padded <= (uint64_t)cap) {
+    if (!dst || !base || n_bytes == 0u || off > cap || n_bytes > cap - off) return;
+    const uint64_t padded64 = ((uint64_t)n_bytes + 127ULL) & ~127ULL;
+    if ((uint64_t)off + padded64 <= (uint64_t)cap) {
         q4_fitq_copy_128b(dst, base + off, n_bytes);
     } else {
         memcpy(dst, base + off, n_bytes);
@@ -302,6 +303,7 @@ void q4_hvx_fwht128_postsign_f32_v81(float *x, const uint8_t *out_sign_bits, uin
 
 void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
                              float *scale_out, int32_t *sum_a_out) {
+    if (!x || !q_out || !scale_out || !sum_a_out) return;
 #ifdef __hexagon__
     if (K > 0u && (K & 127u) == 0u && (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
         q4_hvx_quant_vec_i8_sum_asm_v81(x, K, q_out, scale_out, sum_a_out);
@@ -310,10 +312,12 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
 #endif
     float amax = 0.0f;
     for (uint32_t i = 0u; i < K; ++i) {
-        float a = fabsf(x[i]);
+        const float xi = x[i];
+        if (!isfinite(xi)) continue;
+        float a = fabsf(xi);
         if (a > amax) amax = a;
     }
-    if (!(amax > 0.0f)) {
+    if (!(amax > 0.0f) || !isfinite(amax)) {
         memset(q_out, 0, K);
         *scale_out = 0.0f;
         *sum_a_out = 0;
@@ -323,10 +327,14 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
     const float inv = 127.0f / amax;
     int32_t sum = 0;
     for (uint32_t i = 0u; i < K; ++i) {
-        float s = x[i] * inv;
+        const float xi = x[i];
+        float s = isfinite(xi) ? (xi * inv) : 0.0f;
+        if (!isfinite(s)) s = 0.0f;
         if (s > 127.0f) s = 127.0f;
         if (s < -127.0f) s = -127.0f;
         int32_t q = (int32_t)nearbyintf(s);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
         q_out[i] = (int8_t)q;
         sum += q;
     }
@@ -342,9 +350,17 @@ int q4_fitq_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
     if (hdr->magic != Q4_FITQ_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
     const uint32_t nw = fitq_tile_words((int)hdr->code_id);
     if (nw == 0u) return Q4_ERR_UNSUPPORTED_QT;
-    if (hdr->n_rows == 0u || (hdr->n_rows & 511u) != 0u ||
-        hdr->n_cols == 0u || (hdr->n_cols & 15u) != 0u) return Q4_ERR_INVALID_ARG;
+    if (hdr->n_rows < 512u || (hdr->n_rows & 511u) != 0u ||
+        hdr->n_cols < 16u || (hdr->n_cols & 15u) != 0u) return Q4_ERR_INVALID_ARG;
     if ((exp_rows && hdr->n_rows != exp_rows) || (exp_cols && hdr->n_cols != exp_cols)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->rot_in > 1u &&
+        ((hdr->rot_in & (hdr->rot_in - 1u)) != 0u || (hdr->n_cols % hdr->rot_in) != 0u)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->rot_out > 1u &&
+        ((hdr->rot_out & (hdr->rot_out - 1u)) != 0u || (hdr->n_rows % hdr->rot_out) != 0u)) {
         return Q4_ERR_INVALID_ARG;
     }
     const uint64_t r_bands = hdr->n_rows >> 9;
@@ -422,13 +438,14 @@ void q4_fitq_rot_out_inplace(float *y, uint32_t n_rows, uint16_t rot_out, const 
 static void fitq_band_gemv_scalar(const uint32_t *band_tiles, uint32_t n_kt, uint32_t code_id,
                                   const int8_t *a_s8, int32_t *acc_swz) {
     const uint32_t nw = fitq_tile_words((int)code_id);
-    uint8_t tile_u8[256];
     memset(acc_swz, 0, 512u * sizeof(int32_t));
+    if (nw == 0u || !band_tiles || !a_s8) return;
+    uint8_t tile_u8[256] = {0};
     for (uint32_t kt = 0u; kt < n_kt; ++kt) {
         const uint32_t *tk = band_tiles + (size_t)kt * nw * 32u;
         const int8_t *ak = a_s8 + (size_t)kt * 16u;
         for (uint32_t lane = 0u; lane < 32u; ++lane) {
-            fitq_decode_tile32_lane(tk, lane, (int)code_id, tile_u8, NULL);
+            if (fitq_decode_tile32_lane(tk, lane, (int)code_id, tile_u8, NULL) != 0) continue;
             for (uint32_t r = 0u; r < 16u; ++r) {
                 int32_t s = 0;
                 for (uint32_t c = 0u; c < 16u; ++c) s += (int32_t)tile_u8[r * 16u + c] * (int32_t)ak[c];
@@ -590,6 +607,11 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
                             uint32_t nt, int use_ref,
                             q4_fitq_scratch_t *scratch, float *y_out) {
     if (!mat_base || mat_max_bytes < 128u || nt == 0u || !y_out) return Q4_ERR_INVALID_ARG;
+    if (preq_x) {
+        if (!preq_scale || !preq_sum) return Q4_ERR_INVALID_ARG;
+    } else {
+        if (!x_f32) return Q4_ERR_INVALID_ARG;
+    }
     q4_fitq_scratch_t *sc_heap = NULL;
     if (!scratch) {
         sc_heap = (q4_fitq_scratch_t *)fitq_alloc128(sizeof(q4_fitq_scratch_t));
@@ -605,6 +627,7 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     const uint32_t n_bands = rows >> 9;
     const uint32_t n_kt    = cols >> 4;
     const uint32_t nw      = fitq_tile_words((int)hdr->code_id);
+    if (n_bands == 0u || n_kt == 0u || nw == 0u) { free(sc_heap); return Q4_ERR_INVALID_ARG; }
     const int use_hvx      = (!use_ref && (((uintptr_t)(mat_base + hdr->tiles_off) & 127u) == 0u));
 
     /* All temporaries live in 128B-aligned heap workspace (frame < 512 B, 0 scalar VTCM reads). */
@@ -813,7 +836,9 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
                                 uint32_t nt, int use_ref,
                                 q4_fitq_scratch_t *scratch,
                                 float *g_out, float *u_out) {
-    if (!gate_base || !up_base || nt == 0u || !x_q || !g_out || !u_out) return Q4_ERR_INVALID_ARG;
+    if (!gate_base || !up_base || nt == 0u || !x_q || !x_scale || !x_sum || !g_out || !u_out) {
+        return Q4_ERR_INVALID_ARG;
+    }
     q4_fitq_scratch_t *sc_heap = NULL;
     if (!scratch) {
         sc_heap = (q4_fitq_scratch_t *)fitq_alloc128(sizeof(q4_fitq_scratch_t));
@@ -851,6 +876,7 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
     }
 
     const uint32_t n_kt = dim >> 4;
+    if (n_kt == 0u) { free(sc_heap); return Q4_ERR_INVALID_ARG; }
     const uint32_t n_workers = sess ? q4_session_n_workers(sess) : 1u;
     uint32_t splits = (n_workers >= 8u) ? 4u : ((n_workers >= 2u) ? (n_workers >> 1) : 1u);
     if (splits > n_kt) splits = n_kt;

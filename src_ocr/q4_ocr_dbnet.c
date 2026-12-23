@@ -18,6 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 void q4_ocr_db_settings_default(q4_ocr_db_settings_t *s) {
     if (!s) return;
     s->long_side      = 960u;
@@ -613,3 +619,7 @@ int q4_ocr_db_recover_weak_lines(const float *prob,
     *out_n_recovered = nb;
     return Q4_OCR_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

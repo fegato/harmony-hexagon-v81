@@ -5,14 +5,20 @@
  * fuzz_containers_and_http.c - Deterministic & libFuzzer-compatible C11
  *   hardening harness for TRUST.md V2.1-5 parser surfaces:
  *
- *   Target 0: .q4rm / .q4sc / .q4lp / .q4vp / .q4t / .q4e / .q4v containers
- *   Target 1: .q4aud (Q4AU v1 audio pack: header, offset overflow, SHA-256 tamper)
- *   Target 2: .q4ocr (Q4OCR001 Waraqa v1 pack: header, alphabet/tensor/db bounds)
- *   Target 3: .q4img (Q4IM v1 image pack: header, license guard, SHA-256 tamper)
- *   Target 4: .q4state v2 & .q4ks KV snapshot (header/payload CRC32 & SHA-256)
+ *   Target 0: .q4rm / .q4sc / .q4lp / .q4vp / .q4t / .q4e / .q4v containers,
+ *             vision image/data-URI decoders & FITQ32 dequant bridge
+ *   Target 1: .q4aud (Q4AU v1 audio pack: header, offset overflow, SHA-256 tamper),
+ *             Q8_0/Q4_0 audio dequant & VAD step
+ *   Target 2: .q4ocr (Q4OCR001 Waraqa v1 pack: non-empty tensor/db_op bounds) +
+ *             PNG & JPEG memory decoders
+ *   Target 3: .q4img (Q4IM v1 image pack: header, license guard, SHA-256 tamper) +
+ *             q4_img_dequant_weight_row() across F32/BF16/FP8/Q8/W4
+ *   Target 4: .q4state v2, .q4ks KV snapshot & q4_prefix_cache_load_best_cb()
  *   Target 5: HTTP/1.1 + JSON parser (src/http_server.c + src/tool_call.c):
  *             Content-Length overflow, oversized headers, chunked TE,
- *             malformed UTF-8, deeply nested JSON, missing NUL, surrogate pairs
+ *             malformed UTF-8, deeply nested JSON, missing NUL, surrogate pairs,
+ *             Bearer auth & non-suspended /v1/models, /api/stats, /v1/chat/completions
+ *   Target 6: .q4rf (Q4RF v1 Reflex container: header CRC32, SHA-256 tamper, bounds)
  *
  * Build modes:
  *   1) Standalone ASan+UBSan deterministic sweep (>= 2,000 inputs / target):
@@ -56,6 +62,18 @@
 #include "q4_audio_format.h"
 #include "q4_ocr.h"
 #include "q4_img_runtime.h"
+#include "q4_reflex.h"
+
+/* Production dequant bridge & reference row dequantizer declarations */
+extern int q4_bridge_dequant_matrix_bounded(
+    uint16_t qtype, uint8_t layout_mode, uint32_t qmode, int8_t scale_exp_bias,
+    const uint8_t *base, size_t max_bytes, const uint32_t *plane_off,
+    uint32_t n_rows, uint32_t n_cols, uint16_t fwht_block_size,
+    uint32_t sign_mode, uint32_t fwht_seed, float *out);
+extern int q4_dequant_row_ref(
+    uint16_t qtype, uint8_t layout_mode, uint32_t qmode, int8_t scale_exp_bias,
+    const uint8_t *base, const uint32_t *plane_off, uint32_t row_idx,
+    uint32_t n_cols, float *out);
 
 /* Include production src/http_server.c directly so fuzzing reaches static
  * HTTP/1.1 header, chunked-TE, and OpenAI/Anthropic/Responses JSON parsers
@@ -73,6 +91,8 @@ static q4_http_server_t g_fuzz_srv;
 static void fuzz_cleanup_tmp(void) {
     if (g_srv_ready) {
         pthread_mutex_destroy(&g_fuzz_srv.gen_mu);
+        pthread_mutex_destroy(&g_fuzz_srv.conn_mu);
+        pthread_cond_destroy(&g_fuzz_srv.conn_cv);
         pthread_rwlock_destroy(&g_fuzz_srv.eng_rwlock);
         g_srv_ready = false;
     }
@@ -81,8 +101,9 @@ static void fuzz_cleanup_tmp(void) {
         char cmd_path[512];
         const char *files[] = {
             "fuzz_rm.q4rm", "fuzz_aud.q4aud", "fuzz_ocr.q4ocr",
-            "fuzz_img.q4img", "fuzz_state.q4state", "fuzz_kv/fuzz.q4ks",
-            "fuzz_kv/corrupt.q4ks", "fuzz_kv/valid.q4ks",
+            "fuzz_img.q4img", "fuzz_rf.q4rf", "fuzz_state.q4state",
+            "fuzz_kv/fuzz.q4ks", "fuzz_kv/corrupt.q4ks", "fuzz_kv/valid.q4ks",
+            "fuzz_pc/fuzz.q4state", "fuzz_pc/index.q4pi",
             "fuzz_tok.q4t", "fuzz_eng.q4e", "fuzz_vis.q4v", "fuzz_vp.q4vp",
         };
         for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -90,6 +111,8 @@ static void fuzz_cleanup_tmp(void) {
             (void)unlink(cmd_path);
         }
         snprintf(cmd_path, sizeof(cmd_path), "%s/fuzz_kv", g_tmp_dir);
+        (void)rmdir(cmd_path);
+        snprintf(cmd_path, sizeof(cmd_path), "%s/fuzz_pc", g_tmp_dir);
         (void)rmdir(cmd_path);
         (void)rmdir(g_tmp_dir);
         g_tmp_dir[0] = '\0';
@@ -106,6 +129,9 @@ static bool fuzz_ensure_init(void) {
         char kvdir[320];
         snprintf(kvdir, sizeof(kvdir), "%s/fuzz_kv", g_tmp_dir);
         (void)mkdir(kvdir, 0700);
+        char pcdir[320];
+        snprintf(pcdir, sizeof(pcdir), "%s/fuzz_pc", g_tmp_dir);
+        (void)mkdir(pcdir, 0700);
         atexit(fuzz_cleanup_tmp);
     }
     if (!g_srv_ready) {
@@ -114,8 +140,12 @@ static bool fuzz_ensure_init(void) {
         g_fuzz_srv.wake_pipe[0] = -1;
         g_fuzz_srv.wake_pipe[1] = -1;
         snprintf(g_fuzz_srv.model_copy, sizeof(g_fuzz_srv.model_copy), "fuzz-model");
-        atomic_store(&g_fuzz_srv.suspended, true);
+        snprintf(g_fuzz_srv.api_key_copy, sizeof(g_fuzz_srv.api_key_copy), "fuzz-secret-key");
+        g_fuzz_srv.cfg.api_key = g_fuzz_srv.api_key_copy;
+        atomic_store(&g_fuzz_srv.suspended, false);
         pthread_mutex_init(&g_fuzz_srv.gen_mu, NULL);
+        pthread_mutex_init(&g_fuzz_srv.conn_mu, NULL);
+        pthread_cond_init(&g_fuzz_srv.conn_cv, NULL);
         pthread_rwlock_init(&g_fuzz_srv.eng_rwlock, NULL);
         g_srv_ready = true;
     }
@@ -197,10 +227,44 @@ static void fuzz_target_q4rm_and_sidecars(const uint8_t *data, size_t size) {
     q4_vis_header_t vhdr;
     memset(&vhdr, 0, sizeof(vhdr));
     (void)q4_vis_validate_q4v(path, true, &vhdr);
+
+    /* 4. Vision image memory & data-URI decoders (PNG/JPEG/BMP/PPM) */
+    q4_vis_image_t vimg;
+    memset(&vimg, 0, sizeof(vimg));
+    if (q4_vis_decode_mem(data, size, &vimg) == 0) {
+        q4_vis_image_free(&vimg);
+    }
+    if (size > 0u && size <= 4096u) {
+        char uri_buf[4097];
+        memcpy(uri_buf, data, size);
+        uri_buf[size] = '\0';
+        memset(&vimg, 0, sizeof(vimg));
+        if (q4_vis_decode_data_uri(uri_buf, 65536u, &vimg) == 0) {
+            q4_vis_image_free(&vimg);
+        }
+    }
+
+    /* 5. FITQ32 bounded dequant bridge (tests non-pow2 rot_in/rot_out & OOB offsets)
+     *    + reference row dequantizer on valid-sized BF16/F32 rows */
+    if (size >= sizeof(q4_fitq_mat_hdr_t)) {
+        float dq_out[16u * 48u];
+        uint32_t nr = 16u;
+        uint32_t nc = (data[0] & 1u) ? 48u : 32u;
+        (void)q4_bridge_dequant_matrix_bounded(
+            Q4_QT_HVX_FITQ_T2, Q4_LAYOUT_HVX_FITQ32, 0u, 0,
+            data, size, NULL, nr, nc, 0u, 0u, 0u, dq_out);
+    }
+    if (size >= 128u) {
+        float row_out[32];
+        (void)q4_dequant_row_ref(Q4_QT_BF16, Q4_LAYOUT_ROW_MAJOR, 0u, 0,
+                                 data, NULL, 0u, 32u, row_out);
+        (void)q4_dequant_row_ref(Q4_QT_F32, Q4_LAYOUT_ROW_MAJOR, 0u, 0,
+                                 data, NULL, 0u, 32u, row_out);
+    }
 }
 
 /* =========================================================================
- * Target 1: .q4aud (Q4AU v1 Audio Container)
+ * Target 1: .q4aud (Q4AU v1 Audio Container) + Audio Dequant & VAD
  * ========================================================================= */
 
 static void fuzz_target_q4aud(const uint8_t *data, size_t size) {
@@ -229,10 +293,37 @@ static void fuzz_target_q4aud(const uint8_t *data, size_t size) {
             q4_aud_file_close(af);
         }
     }
+
+    /* Direct audio tensor size calculator, Q8_0/Q4_0 block dequantizers, and VAD step */
+    if (size >= 24u) {
+        uint32_t qt = 0u, nd = 0u, dims[4] = {0u, 0u, 0u, 0u};
+        memcpy(&qt, data, 4u);
+        memcpy(&nd, data + 4u, 4u);
+        memcpy(dims, data + 8u, 16u);
+        (void)q4_aud_expected_bytes(qt, nd, dims);
+    }
+    if (size >= Q4_AUD_Q8_BLOCK_BYTES) {
+        float dq[32];
+        q4_aud_dequantize_q8_0(data, dq, 32u);
+    }
+    if (size >= Q4_AUD_Q4_BLOCK_BYTES) {
+        float dq[32];
+        q4_aud_dequantize_q4_0(data, dq, 32u);
+    }
+    if (size >= 4u) {
+        q4_aud_vad_state_t vad;
+        q4_vad_init(&vad);
+        size_t n_samp = size / sizeof(int16_t);
+        if (n_samp > 480u) n_samp = 480u;
+        int16_t pcm[480];
+        memcpy(pcm, data, n_samp * sizeof(int16_t));
+        uint32_t sr = (data[0] & 1u) ? 16000u : 24000u;
+        (void)q4_vad_step(&vad, pcm, n_samp, sr);
+    }
 }
 
 /* =========================================================================
- * Target 2: .q4ocr (Q4OCR001 Waraqa v1 Container)
+ * Target 2: .q4ocr (Q4OCR001 Waraqa v1 Container) + PNG/JPEG Memory Decoders
  * ========================================================================= */
 
 static void fuzz_target_q4ocr(const uint8_t *data, size_t size) {
@@ -251,10 +342,21 @@ static void fuzz_target_q4ocr(const uint8_t *data, size_t size) {
     } else if (eng) {
         q4_ocr_destroy(eng);
     }
+
+    /* Direct zero-dep PNG & JPEG memory decoders */
+    uint8_t *rgba = NULL;
+    uint32_t w = 0u, h = 0u;
+    if (q4_ocr_decode_png_mem(data, size, &rgba, &w, &h) == 0 && rgba) {
+        free(rgba);
+    }
+    rgba = NULL; w = 0u; h = 0u;
+    if (q4_ocr_decode_jpeg_mem(data, size, &rgba, &w, &h) == 0 && rgba) {
+        free(rgba);
+    }
 }
 
 /* =========================================================================
- * Target 3: .q4img (Q4IM v1 Image Container)
+ * Target 3: .q4img (Q4IM v1 Image Container) + Weight Row Dequantizer
  * ========================================================================= */
 
 static void fuzz_target_q4img(const uint8_t *data, size_t size) {
@@ -277,11 +379,46 @@ static void fuzz_target_q4img(const uint8_t *data, size_t size) {
             q4_img_file_close(imf);
         }
     }
+
+    /* Bounded q4_img_dequant_weight_row() fuzzing across supported qtypes */
+    if (size >= 256u) {
+        float row_out[256];
+        q4_img_tensor_desc_t td;
+        memset(&td, 0, sizeof(td));
+        td.scale_exp_bias = (int8_t)((int)(data[0] & 0x0Fu) - 7);
+        const uint8_t kind = data[1] % 5u;
+        if (kind == 0u && size >= 256u) {
+            td.qtype = Q4_QT_F32; td.dims[0] = 1u; td.dims[1] = 64u;
+            q4_img_dequant_weight_row(&td, data, 0u, row_out);
+        } else if (kind == 1u && size >= 128u) {
+            td.qtype = Q4_QT_BF16; td.dims[0] = 1u; td.dims[1] = 64u;
+            q4_img_dequant_weight_row(&td, data, 0u, row_out);
+        } else if (kind == 2u && size >= 256u) {
+            td.qtype = Q4_IMG_QT_FP8_E4M3; td.dims[0] = 1u; td.dims[1] = 64u;
+            td.plane_off[1] = 128u; td.plane_off[2] = (data[2] & 1u) ? 64u : 0u;
+            q4_img_dequant_weight_row(&td, data, 0u, row_out);
+        } else if (kind == 3u && size >= 256u) {
+            td.qtype = Q4_QT_HVX_Q8_G64; td.layout_mode = Q4_LAYOUT_ROW_MAJOR;
+            td.dims[0] = 1u; td.dims[1] = 64u;
+            td.plane_off[1] = 128u; td.plane_off[2] = (data[2] & 1u) ? 64u : 0u;
+            q4_img_dequant_weight_row(&td, data, 0u, row_out);
+        } else if (kind == 4u && size >= (size_t)17u * 256u) {
+            td.qtype = Q4_QT_HVX_W4_G64; td.layout_mode = Q4_LAYOUT_HVX_TILE32;
+            td.dims[0] = 32u; td.dims[1] = 256u;
+            q4_img_dequant_weight_row(&td, data, (uint32_t)(data[2] & 31u), row_out);
+        }
+    }
 }
 
 /* =========================================================================
- * Target 4: .q4state v2 & .q4ks KV Snapshot Containers
+ * Target 4: .q4state v2, .q4ks KV Snapshot & q4_prefix_cache_load_best_cb
  * ========================================================================= */
+
+static int fuzz_prefix_visit_cb(void *user, const q4_prefix_state_t *state,
+                                uint32_t matched_len, uint8_t anchor_kind, bool from_ram) {
+    (void)user; (void)state; (void)matched_len; (void)anchor_kind; (void)from_ram;
+    return 0;
+}
 
 static void fuzz_target_state_and_kv_snapshot(const uint8_t *data, size_t size) {
     static const uint8_t k_model_fp[32] = {
@@ -305,7 +442,26 @@ static void fuzz_target_state_and_kv_snapshot(const uint8_t *data, size_t size) 
         }
     }
 
-    /* 2. .q4ks KV snapshot store scan + load */
+    /* 2. Prefix cache directory scan + q4_prefix_cache_load_best_cb() */
+    char pc_blob[384];
+    if (write_temp_blob("fuzz_pc/fuzz.q4state", data, size, pc_blob, sizeof(pc_blob))) {
+        char pc_dir[320];
+        snprintf(pc_dir, sizeof(pc_dir), "%s/fuzz_pc", g_tmp_dir);
+        q4_prefix_cache_t *pc = q4_prefix_cache_open(pc_dir, k_model_fp, 4u);
+        if (pc) {
+            static const int32_t probe_toks[4] = {10, 20, 30, 40};
+            uint32_t mlen = 0u;
+            uint8_t ak = 0u;
+            bool from_ram = false;
+            (void)q4_prefix_cache_load_best_cb(pc, probe_toks, 4u, 4u,
+                                               fuzz_prefix_visit_cb, NULL,
+                                               &mlen, &ak, &from_ram);
+            q4_prefix_cache_close(pc);
+        }
+        (void)unlink(pc_blob);
+    }
+
+    /* 3. .q4ks KV snapshot store scan + load */
     char ks_path[384];
     if (write_temp_blob("fuzz_kv/fuzz.q4ks", data, size, ks_path, sizeof(ks_path))) {
         char kv_dir[320];
@@ -327,6 +483,30 @@ static void fuzz_target_state_and_kv_snapshot(const uint8_t *data, size_t size) 
             q4_kv_snapshot_close(store);
         }
         (void)unlink(ks_path);
+    }
+}
+
+/* =========================================================================
+ * Target 6: .q4rf (Q4RF v1 Reflex Container)
+ * ========================================================================= */
+
+static void fuzz_target_q4rf(const uint8_t *data, size_t size) {
+    char path[384];
+    if (!write_temp_blob("fuzz_rf.q4rf", data, size, path, sizeof(path))) return;
+
+    char err[256];
+    for (int v = 0; v < 2; v++) {
+        q4_reflex_cfg_t cfg;
+        q4_reflex_cfg_default(&cfg);
+        cfg.num_threads   = 1u;
+        cfg.verify_sha256 = (v == 1);
+        q4_reflex_engine_t *eng = NULL;
+        int rc = q4_reflex_open(path, &cfg, &eng, err, sizeof(err));
+        if (rc == Q4_RF_OK && eng) {
+            q4_reflex_close(eng);
+        } else if (eng) {
+            q4_reflex_close(eng);
+        }
     }
 }
 
@@ -411,7 +591,10 @@ static void fuzz_target_http_and_json(const uint8_t *data, size_t size) {
     free(norm);
     free(tname);
 
-    /* 5. Full HTTP/1.1 conn_thread parser (headers, Content-Length, chunked, routing) */
+    /* 5. Full HTTP/1.1 conn_thread parser (headers, Bearer auth, routing, non-suspended & suspended) */
+    if (fuzz_ensure_init()) {
+        atomic_store(&g_fuzz_srv.suspended, (size > 0u && (data[0] & 1u) != 0u));
+    }
     fuzz_http_conn_thread_raw(data, size);
 }
 
@@ -421,7 +604,7 @@ static void fuzz_target_http_and_json(const uint8_t *data, size_t size) {
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!data || size < 2u) return 0;
-    const uint8_t selector = data[0] % 6u;
+    const uint8_t selector = data[0] % 7u;
     const uint8_t *payload = data + 1u;
     const size_t   plen    = size - 1u;
     switch (selector) {
@@ -431,6 +614,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         case 3: fuzz_target_q4img(payload, plen); break;
         case 4: fuzz_target_state_and_kv_snapshot(payload, plen); break;
         case 5: fuzz_target_http_and_json(payload, plen); break;
+        case 6: fuzz_target_q4rf(payload, plen); break;
         default: break;
     }
     return 0;
@@ -639,17 +823,61 @@ typedef struct {
     uint8_t  reserved2[40];
 } fuzz_q4ocr_hdr_t;
 
+typedef struct {
+    char     name[64];
+    uint32_t dtype;
+    uint32_t ndim;
+    uint32_t shape[4];
+    uint64_t data_off;
+    uint64_t data_bytes;
+    uint64_t scale_off;
+    uint64_t scale_bytes;
+    uint32_t reserved[2];
+} fuzz_q4ocr_tensor_desc_t;
+
+typedef struct {
+    uint8_t  opcode;
+    uint8_t  act;
+    uint8_t  n_inputs;
+    uint8_t  scale;
+    uint16_t out_slot;
+    uint16_t groups;
+    uint16_t in_slots[4];
+    int32_t  w_idx;
+    int32_t  b_idx;
+    uint16_t kh;
+    uint16_t kw;
+    uint16_t sh;
+    uint16_t sw;
+    uint16_t pad_h;
+    uint16_t pad_w;
+    uint16_t in_c;
+    uint16_t out_c;
+    float    act_p0;
+    float    act_p1;
+    uint32_t free_mask;
+    uint32_t reserved[3];
+} fuzz_q4ocr_db_op_t;
+
 _Static_assert(sizeof(fuzz_q4ocr_hdr_t) == 256u, "fuzz_q4ocr_hdr_t must be 256 bytes");
+_Static_assert(sizeof(fuzz_q4ocr_tensor_desc_t) == 128u, "fuzz_q4ocr_tensor_desc_t must be 128 bytes");
+_Static_assert(sizeof(fuzz_q4ocr_db_op_t) == 64u, "fuzz_q4ocr_db_op_t must be 64 bytes");
 
 static size_t build_seed_q4ocr(uint8_t *buf, size_t cap) {
-    const size_t total = 256u + 64u + 32u;
+    /* Header(256) + Alphabet(16) + 1 TensorDesc(128) + 1 DB op(64) + Payload(64) = 528 B */
+    const size_t alpha_off   = 256u;
+    const size_t tensors_off = 272u;
+    const size_t db_ops_off  = tensors_off + sizeof(fuzz_q4ocr_tensor_desc_t);
+    const size_t payload_off = db_ops_off + sizeof(fuzz_q4ocr_db_op_t);
+    const size_t payload_len = 64u;
+    const size_t total       = payload_off + payload_len;
     if (cap < total) return 0u;
     memset(buf, 0, total);
     fuzz_q4ocr_hdr_t h;
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, "Q4OCR001", 8u);
     h.version          = 1u;
-    h.flags            = 0u; /* no SHA-256 flag so offset/table parser paths run fast */
+    h.flags            = 0u; /* non-empty tensor + db_op table seed */
     h.total_file_bytes = total;
     h.line_height      = 32u;
     h.max_width        = 128u;
@@ -661,21 +889,94 @@ static size_t build_seed_q4ocr(uint8_t *buf, size_t cap) {
     h.pos_kernel       = 3u;
     h.ln_eps           = 1e-5f;
     h.db_num_slots     = 4u;
-    h.alphabet_offset  = 256u;
+    h.db_output_slot   = 1u;
+    h.alphabet_offset  = alpha_off;
     h.alphabet_bytes   = 16u;
     h.alphabet_count   = 2u;
-    h.tensors_offset   = 272u;
-    h.tensor_count     = 0u;
-    h.db_ops_offset    = 272u;
-    h.db_op_count      = 0u;
-    h.payload_offset   = 272u;
-    h.payload_bytes    = 0u;
+    h.tensors_offset   = tensors_off;
+    h.tensor_count     = 1u;
+    h.db_ops_offset    = db_ops_off;
+    h.db_op_count      = 1u;
+    h.payload_offset   = payload_off;
+    h.payload_bytes    = payload_len;
     memcpy(buf, &h, sizeof(h));
     /* Valid alphabet offset table: [0, 1, 2] + "ab" */
     uint32_t offs[3] = {0u, 1u, 2u};
-    memcpy(buf + 256u, offs, sizeof(offs));
-    buf[268u] = 'a';
-    buf[269u] = 'b';
+    memcpy(buf + alpha_off, offs, sizeof(offs));
+    buf[alpha_off + 12u] = 'a';
+    buf[alpha_off + 13u] = 'b';
+    /* Non-empty tensor descriptor pointing to 16 FP32 weights inside payload */
+    fuzz_q4ocr_tensor_desc_t td;
+    memset(&td, 0, sizeof(td));
+    snprintf(td.name, sizeof(td.name), "stem.0.weight");
+    td.dtype      = 0u; /* FP32 */
+    td.ndim       = 2u;
+    td.shape[0]   = 4u;
+    td.shape[1]   = 4u;
+    td.data_off   = payload_off;
+    td.data_bytes = 64u;
+    memcpy(buf + tensors_off, &td, sizeof(td));
+    /* Non-empty DBNet op descriptor */
+    fuzz_q4ocr_db_op_t op;
+    memset(&op, 0, sizeof(op));
+    op.opcode      = 5u; /* Q4OCR_DB_ADD */
+    op.n_inputs    = 2u;
+    op.out_slot    = 1u;
+    op.in_slots[0] = 0u;
+    op.in_slots[1] = 0u;
+    op.w_idx       = -1;
+    op.b_idx       = -1;
+    memcpy(buf + db_ops_off, &op, sizeof(op));
+    return total;
+}
+
+static size_t build_seed_q4rf(uint8_t *buf, size_t cap) {
+    const size_t total = Q4_RF_HEADER_BYTES + 128u; /* 4096 hdr + 64 desc + 64 payload */
+    if (cap < total) return 0u;
+    memset(buf, 0, total);
+
+    q4_rf_tensor_desc_t td;
+    memset(&td, 0, sizeof(td));
+    td.role_id     = Q4_RF_ROLE_OUTPUT_NORM;
+    td.layer_id    = -1;
+    td.qtype       = Q4_RF_QT_F32;
+    td.rows        = 16u;
+    td.cols        = 1u;
+    td.file_offset = Q4_RF_HEADER_BYTES + 64u;
+    td.byte_size   = 64u;
+    memcpy(buf + Q4_RF_HEADER_BYTES, &td, sizeof(td));
+
+    q4_rf_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic             = Q4_RF_MAGIC;
+    hdr.version           = Q4_RF_FMT_VERSION;
+    hdr.header_bytes      = Q4_RF_HEADER_BYTES;
+    hdr.flags             = Q4_RF_FLAG_HAS_PAYLOAD_SHA256;
+    hdr.num_layers        = 1u;
+    hdr.hidden_size       = 16u;
+    hdr.intermediate_size = 32u;
+    hdr.vocab_size        = 32u;
+    hdr.pruned_vocab_size = 32u;
+    hdr.max_context_len   = 64u;
+    hdr.gqa_q_heads       = 1u;
+    hdr.gqa_kv_heads      = 1u;
+    hdr.gqa_head_dim      = 16u;
+    hdr.rope_rot_dim      = 16u;
+    hdr.rope_theta        = 10000.0f;
+    hdr.rms_norm_eps      = 1e-6f;
+    hdr.gdn_k_heads       = 1u;
+    hdr.gdn_v_heads       = 1u;
+    hdr.gdn_k_dim         = 16u;
+    hdr.gdn_v_dim         = 16u;
+    hdr.gdn_conv_kernel   = 4u;
+    hdr.full_attn_interval = 1u;
+    hdr.tensor_count      = 1u;
+    hdr.tensor_table_off  = Q4_RF_HEADER_BYTES;
+    hdr.data_off          = Q4_RF_HEADER_BYTES + 64u;
+    hdr.total_file_bytes  = total;
+    q4_img_sha256_buf(buf + hdr.data_off, total - (size_t)hdr.data_off, hdr.payload_sha256);
+    hdr.header_crc32 = q4_vis_crc32(&hdr, offsetof(q4_rf_header_t, header_crc32));
+    memcpy(buf, &hdr, sizeof(hdr));
     return total;
 }
 
@@ -909,8 +1210,12 @@ static int run_curated_integrity_checks(int target_filter) {
             "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
             /* Oversized X-Harmony-Agent-Id & priority */
             "POST /v1/chat/completions HTTP/1.1\r\nX-Harmony-Agent-Id: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nX-Harmony-Priority: P999\r\nContent-Length: 2\r\n\r\n{}",
-            /* Valid GET /health & OPTIONS */
+            /* Valid GET /health, authenticated /v1/models & /api/stats, unauth 401, & OPTIONS */
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer fuzz-secret-key\r\n\r\n",
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-key\r\n\r\n",
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer fuzz-secret-key\r\n\r\n",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer fuzz-secret-key\r\nContent-Length: 54\r\n\r\n{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
             "OPTIONS /v1/chat/completions HTTP/1.1\r\n\r\n",
             /* Malformed UTF-8, surrogate pairs, truncated escapes */
             "{\"messages\":[{\"role\":\"user\",\"content\":\"\\uD800\\uZZZZ\xFF\xFE\xC0\xAF\xED\xA0\x80\"}]}",
@@ -945,11 +1250,33 @@ static int run_curated_integrity_checks(int target_filter) {
         }
     }
 
+    /* Target 6 curated: .q4rf header CRC32 + SHA-256 tamper MUST fail closed */
+    if (target_filter < 0 || target_filter == 6) {
+        size_t n = build_seed_q4rf(buf, sizeof(buf));
+        fuzz_target_q4rf(buf, n);
+        /* Flip 1 bit in payload -> MUST fail SHA-256 verification */
+        buf[n - 1u] ^= 0x01u;
+        char path[384], err[256];
+        if (write_temp_blob("fuzz_rf.q4rf", buf, n, path, sizeof(path))) {
+            q4_reflex_cfg_t rcfg;
+            q4_reflex_cfg_default(&rcfg);
+            rcfg.num_threads = 1u;
+            rcfg.verify_sha256 = true;
+            q4_reflex_engine_t *reng = NULL;
+            int rc = q4_reflex_open(path, &rcfg, &reng, err, sizeof(err));
+            if (rc == Q4_RF_OK || reng != NULL) {
+                fprintf(stderr, "[FAIL] curated 1-bit tampered .q4rf was NOT rejected (rc=%d)\n", rc);
+                if (reng) q4_reflex_close(reng);
+                fails++;
+            }
+        }
+    }
+
     return fails;
 }
 
 int main(int argc, char **argv) {
-    int    target_filter = -1;     /* -1 = all 6 targets */
+    int    target_filter = -1;     /* -1 = all 7 targets */
     size_t iters_per_tgt = 2000u;  /* >= 2,000 mutated inputs per target */
 
     for (int i = 1; i < argc; i++) {
@@ -960,7 +1287,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
             iters_per_tgt = (size_t)strtoull(argv[++i], NULL, 10);
         } else {
-            fprintf(stderr, "Usage: %s [--target all|0..5] [--iters N]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--target all|0..6] [--iters N]\n", argv[0]);
             return 2;
         }
     }
@@ -976,8 +1303,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    static const char *const k_names[6] = {
-        "q4rm_sidecars", "q4aud", "q4ocr", "q4img", "q4state_kv_snapshot", "http_json"
+    static const char *const k_names[7] = {
+        "q4rm_sidecars", "q4aud", "q4ocr", "q4img", "q4state_kv_snapshot", "http_json", "q4rf"
     };
 
     uint8_t *seed_buf = (uint8_t *)malloc(16384u);
@@ -989,7 +1316,7 @@ int main(int argc, char **argv) {
     }
 
     size_t total_execs = 0u;
-    for (int t = 0; t < 6; t++) {
+    for (int t = 0; t < 7; t++) {
         if (target_filter >= 0 && t != target_filter) continue;
 
         size_t seed_len = 0u;
@@ -1009,14 +1336,17 @@ int main(int argc, char **argv) {
             memcpy(seed_buf, &m, 4u);
             memcpy(seed_buf + 4u, &v, 4u);
             seed_len = 4224u;
-        } else {
+        } else if (t == 5) {
             const char *hseed =
                 "POST /v1/chat/completions HTTP/1.1\r\n"
                 "Host: 127.0.0.1\r\n"
+                "Authorization: Bearer fuzz-secret-key\r\n"
                 "Content-Length: 54\r\n\r\n"
                 "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
             seed_len = strlen(hseed);
             memcpy(seed_buf, hseed, seed_len);
+        } else {
+            seed_len = build_seed_q4rf(seed_buf, 16384u);
         }
 
         xrng_t rng = { 0x9E3779B97F4A7C15ULL ^ ((uint64_t)(t + 1) * 0xBF58476D1CE4E5B9ULL) };
@@ -1029,6 +1359,7 @@ int main(int argc, char **argv) {
                 case 3: fuzz_target_q4img(mut_buf, mlen); break;
                 case 4: fuzz_target_state_and_kv_snapshot(mut_buf, mlen); break;
                 case 5: fuzz_target_http_and_json(mut_buf, mlen); break;
+                case 6: fuzz_target_q4rf(mut_buf, mlen); break;
                 default: break;
             }
             total_execs++;

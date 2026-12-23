@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* moe_fused.c - Whole active MoE layer fused inside 8 MB VTCM (256 routed experts,
  * top-8 softmax + 1 gated shared expert, layers 0..39 + MTP blk.40).
  *
@@ -277,10 +278,10 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
         const int8_t *fxq = NULL;
         const float *fsc = NULL;
         const int32_t *fsum = NULL;
-        if (moe_fitq_prepare_gu_cache(fxc, x_in, bk, dim,
-                                      ebase + ed->gate_off, g_cap,
-                                      ebase + ed->up_off, u_cap,
-                                      &fxq, &fsc, &fsum, grp)) {
+        if (fxc && moe_fitq_prepare_gu_cache(fxc, x_in, bk, dim,
+                                             ebase + ed->gate_off, g_cap,
+                                             ebase + ed->up_off, u_cap,
+                                             &fxq, &fsc, &fsum, grp)) {
             (void)q4_fitq_gate_up_forward_f32(ctx->sess,
                                               ebase + ed->gate_off, g_cap,
                                               ebase + ed->up_off, u_cap,
@@ -1176,12 +1177,14 @@ static void moe_fitq_hmx_unpack_crot_host(const uint32_t *tiles_slice,
     const size_t   kt_u32 = (size_t)nw_tile * 32u;
     memset(sum_w_512, 0, 512u * sizeof(int32_t));
     memset(l2_w_512, 0, 512u * sizeof(uint32_t));
-    uint8_t tile_u8[256];
+    uint8_t tile_u8[256] = {0};
     for (uint32_t kt = 0u; kt < kt_cnt; ++kt) {
         const uint32_t *tk = tiles_slice + (size_t)kt * kt_u32;
         const uint32_t c0  = (kt0 + kt) << 4;
         for (uint32_t lane = 0u; lane < 32u; ++lane) {
-            fitq_decode_tile32_lane(tk, lane, (fitq_code_id_t)code_id, tile_u8, NULL);
+            if (fitq_decode_tile32_lane(tk, lane, (fitq_code_id_t)code_id, tile_u8, NULL) != 0) {
+                for (uint32_t zi = 0u; zi < 256u; ++zi) tile_u8[zi] = 0u;
+            }
             for (uint32_t tr = 0u; tr < 16u; ++tr) {
                 int8_t *dst = wgt_base + ((size_t)tr * 32u + lane) * k_cols + c0;
                 int32_t sw = 0;
@@ -3374,8 +3377,9 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
     }
 #ifndef __hexagon__
     free(hmx_host_arena);
-#endif
+#else
     if (dma && can_udma) (void)q4_dma_wait_all(dma);
+#endif
     if (prof) {
         prof->dma_wait_pcycles += p->dma_wait_cyc;
         prof->ddr_bytes_read   += p->ddr_bytes;
@@ -4352,6 +4356,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 cur_in_vtcm = 0;
             }
         }
+        uint32_t fail_hi = n_hits;
         for (uint32_t hi = hit_start; hi < n_hits; hi++) {
             uint32_t cur_buf = (hi - hit_start) & 1u;
             uint32_t nxt_buf = cur_buf ^ 1u;
@@ -4359,7 +4364,8 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
 
             if (!cur_in_vtcm && q4_va_is_ext40(gc->ddr_va)) {
-                err_rc = Q4_ERR_MISS_IO_FAIL;
+                err_rc  = Q4_ERR_MISS_IO_FAIL;
+                fail_hi = hi;
                 break;
             }
             int nxt_in_vtcm = 0;
@@ -4401,7 +4407,8 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         ctx->dma_busy_moe = 0;
         if (err_rc != Q4_OK) {
             if (slots && dyn_hits_pinned) {
-                for (uint32_t hi = hit_start; hi < n_hits; hi++) {
+                /* Only push remaining [fail_hi..n_hits) slots; [hit_start..fail_hi) already pushed! */
+                for (uint32_t hi = fail_hi; hi < n_hits; hi++) {
                     const moe_group_t *gh = &groups[hit_list[hi]];
                     if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
                         n_unpin < Q4_NUM_EXPERTS) {
@@ -4440,6 +4447,16 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                                 step_flags, y_routed, y_slots, slot_mask,
                                                 &fxc, prof);
                 if (prc != Q4_OK) {
+                    if (slots && dyn_hits_pinned) {
+                        for (uint32_t hi = hit_start; hi < n_hits; hi++) {
+                            const moe_group_t *gh = &groups[hit_list[hi]];
+                            if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
+                                n_unpin < Q4_NUM_EXPERTS) {
+                                unpin_slots[n_unpin++] = gh->cache_slot;
+                            }
+                        }
+                        moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    }
                     free(fxc.xp);
                     return prc;
                 }
@@ -4470,11 +4487,33 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 }
                 ebase = ctx->host_exp_fn(ctx->host_exp_user, layer_id, gc->expert_id, edc,
                                          ctx->host_exp_scratch[0], ctx->host_exp_cap);
-                if (!ebase) { free(fxc.xp); return Q4_ERR_MISS_IO_FAIL; }
+                if (!ebase) {
+                    if (slots && dyn_hits_pinned) {
+                        for (uint32_t rhi = hi; rhi < n_hits; rhi++) {
+                            const moe_group_t *gh = &groups[hit_list[rhi]];
+                            if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
+                                n_unpin < Q4_NUM_EXPERTS) {
+                                unpin_slots[n_unpin++] = gh->cache_slot;
+                            }
+                        }
+                        moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    }
+                    free(fxc.xp);
+                    return Q4_ERR_MISS_IO_FAIL;
+                }
             } else {
 #ifdef __hexagon__
                 if (q4_va_is_ext40(gc->ddr_va)) {
-                    moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    if (slots && dyn_hits_pinned) {
+                        for (uint32_t rhi = hi; rhi < n_hits; rhi++) {
+                            const moe_group_t *gh = &groups[hit_list[rhi]];
+                            if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
+                                n_unpin < Q4_NUM_EXPERTS) {
+                                unpin_slots[n_unpin++] = gh->cache_slot;
+                            }
+                        }
+                        moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    }
                     free(fxc.xp);
                     return Q4_ERR_MISS_IO_FAIL;
                 }
@@ -4605,10 +4644,10 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #endif
             }
 
-            const int more_waves = (w_start + w_cnt < n_misses);
-            /* Synchronize on host_ack_seq == req_seq before unpinning shared 32B slots[],
-             * reading offloaded cpu_y_out, OR reusing miss_mb for the next wave/layer! */
-            if ((slots && n_unpin > 0u) || more_waves || any_offloaded || n_peeled > 0u) {
+            /* ALWAYS synchronize on host_ack_seq == req_seq at the end of EVERY miss wave
+             * before unpinning shared 32B slots[], reading cpu_y_out, OR letting the next
+             * wave/layer call moe_post_miss_wave() and overwrite mb->entries[]! */
+            {
                 uint32_t asp = 0u;
                 uint64_t aw0 = q4_read_pcycles();
                 q4_dcache_invalidate(&mb->host_ack_seq, Q4_IPC_CACHELINE);
@@ -5102,8 +5141,8 @@ static __attribute__((noinline)) int moe_pass_b_drain_misses(
 #endif
         }
 
-        const int more_waves = (w_start + w_cnt < n_misses);
-        if ((slots && *io_n_unpin > 0u) || more_waves) {
+        /* ALWAYS synchronize host_ack_seq == req_seq before reusing miss_mb on next wave/layer. */
+        {
             uint32_t asp = 0u;
             uint64_t aw0 = q4_read_pcycles();
             q4_dcache_invalidate(&mb->host_ack_seq, Q4_IPC_CACHELINE);

@@ -1287,8 +1287,10 @@ struct q4_tool_detector {
     det_fsm_state_t  fsm;
     sb_t             scratch;          /* Normalized active call / holdback buffer */
     char            *cur_name;
+    uint32_t         next_emitted_call_idx; /* Monotonic call index; never collides on nested/aborted calls */
     uint32_t         cur_call_idx;
     bool             cur_call_opened;
+    bool             cur_call_buffered; /* Defer SSE emission when function name was already seen (dup guard) */
     uint32_t         cur_param_count;
     q4_jschema_type_t cur_param_kind;
     size_t           cur_str_emitted;
@@ -1474,6 +1476,20 @@ static bool det_check_and_push_sig(q4_tool_detector_t *det, const char *name,
     return false;
 }
 
+static bool det_has_prior_func_name(const q4_tool_detector_t *det, const char *name) {
+    if (!det || !name || !name[0]) return false;
+    const size_t nlen = strlen(name);
+    for (size_t i = 0; i < det->n_sig_hist; i++) {
+        if (det->sig_hist[i].sig &&
+            det->sig_hist[i].sig_len > nlen &&
+            det->sig_hist[i].sig[nlen] == '\x1f' &&
+            memcmp(det->sig_hist[i].sig, name, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool det_record_call(q4_tool_detector_t *det, const char *name,
                             const char *args_json, size_t args_len,
                             bool emit_open_evt) {
@@ -1488,7 +1504,7 @@ static bool det_record_call(q4_tool_detector_t *det, const char *name,
         det->calls = ni;
         det->cap_calls = nc;
     }
-    uint32_t idx = (uint32_t)det->n_calls;
+    uint32_t idx = emit_open_evt ? det->next_emitted_call_idx++ : det->cur_call_idx;
     q4_tool_call_item_t *it = &det->calls[det->n_calls++];
     it->tool_index = idx;
     it->name = dup_str_n(name, strlen(name));
@@ -1612,6 +1628,7 @@ static void trim_ascii_slice(const char *s, size_t len, const char **out_p, size
 
 typedef struct parsed_param {
     char *key;
+    size_t key_len;
     char *json_val;
 } parsed_param_t;
 
@@ -1735,6 +1752,7 @@ static bool parse_call_body_to_json(const q4_tool_detector_t *det,
                                     char **out_name, sb_t *out_args) {
     *out_name = NULL;
     sb_clear(out_args);
+    if (!body || body_len == 0u) return false;
 
     size_t pos = 0;
     if (pos < body_len && body[pos] == '\n') pos++;
@@ -1821,6 +1839,7 @@ static bool parse_call_body_to_json(const q4_tool_detector_t *det,
                 cap_params = nc;
             }
             params[n_params].key = key;
+            params[n_params].key_len = kl;
             params[n_params].json_val = val_json;
             n_params++;
         }
@@ -1829,7 +1848,7 @@ static bool parse_call_body_to_json(const q4_tool_detector_t *det,
     sb_putc(out_args, '{');
     for (size_t i = 0; i < n_params; i++) {
         if (i > 0) sb_append(out_args, ", ", 2);
-        sb_append_json_str(out_args, params[i].key, strlen(params[i].key));
+        sb_append_json_str(out_args, params[i].key, params[i].key_len);
         sb_append(out_args, ": ", 2);
         sb_append_cstr(out_args, params[i].json_val);
         free(params[i].key);
@@ -1877,7 +1896,7 @@ static void det_flush_pending_cr(q4_tool_detector_t *det) {
 static void det_emit_args_delta(q4_tool_detector_t *det, const char *frag, size_t len) {
     if (!frag || len == 0) return;
     sb_append(&det->cur_args, frag, len);
-    if (det->on_evt) {
+    if (det->on_evt && !det->cur_call_buffered) {
         q4_tool_evt_t ev;
         ev.kind = Q4_TEVT_ARGS_DELTA;
         ev.call_index = det->cur_call_idx;
@@ -1888,11 +1907,35 @@ static void det_emit_args_delta(q4_tool_detector_t *det, const char *frag, size_
     }
 }
 
-/* ---- Incremental Streaming XML->JSON FSM step (stream_args = true, <=14 B holdback) ---- */
-static void det_fsm_step_streaming(q4_tool_detector_t *det) {
+/* Classify follower bytes after "</parameter>" at `after`:
+ *  1 = confirmed valid follower ("<parameter=" or "</function>", or EOF when end_is_body_end)
+ *  0 = indeterminate (need more bytes to decide whether it matches a valid follower)
+ * -1 = definitely NOT a closing tag follower (literal "</parameter>" embedded inside string!) */
+static int param_close_follower_state(const char *buf, size_t len, size_t after,
+                                      bool end_is_body_end) {
+    size_t peek = after;
+    while (peek < len && buf[peek] == '\n') peek++;
+    if (peek == len) return end_is_body_end ? 1 : 0;
+    size_t rem = len - peek;
+    if (rem >= 11u) {
+        if (memcmp(buf + peek, "<parameter=", 11u) == 0 ||
+            memcmp(buf + peek, "</function>", 11u) == 0) {
+            return 1;
+        }
+        return -1;
+    }
+    if (memcmp("<parameter=", buf + peek, rem) == 0 ||
+        memcmp("</function>", buf + peek, rem) == 0) {
+        return 0; /* Partial prefix of valid follower: wait for more bytes */
+    }
+    return -1;
+}
+
+/* ---- Incremental Streaming XML->JSON FSM step (stream_args = true, follower-verified) ---- */
+static void det_fsm_step_streaming_ex(q4_tool_detector_t *det, bool end_is_body_end) {
     for (;;) {
         const char *buf = det->scratch.data ? det->scratch.data : "";
-        size_t len = det->scratch.len;
+        size_t len = det->scratch.data ? det->scratch.len : 0u;
 
         if (det->fsm == FSM_EXPECT_FUNC) {
             /* Strip optional leading '\n' right after <tool_call> */
@@ -1926,19 +1969,25 @@ static void det_fsm_step_streaming(q4_tool_detector_t *det) {
                 return;
             }
 
-            det->cur_call_idx = (uint32_t)det->n_calls;
+            /* #105: Buffer candidate repeat-name calls until </tool_call> verifies they are
+             * not duplicates so suppressed duplicate calls never leak OPEN/ARGS_DELTA over SSE. */
+            det->cur_call_buffered = (det->max_duplicate_calls != UINT32_MAX) &&
+                                     det_has_prior_func_name(det, det->cur_name);
             det->cur_call_opened = true;
             det->cur_param_count = 0;
             sb_clear(&det->cur_args);
             sb_putc(&det->cur_args, '{');
-            if (det->on_evt) {
-                q4_tool_evt_t ev;
-                ev.kind = Q4_TEVT_CALL_OPEN;
-                ev.call_index = det->cur_call_idx;
-                ev.name = det->cur_name;
-                ev.text = "{";
-                ev.text_len = 1;
-                det->on_evt(det->on_evt_user, &ev);
+            if (!det->cur_call_buffered) {
+                det->cur_call_idx = det->next_emitted_call_idx++;
+                if (det->on_evt) {
+                    q4_tool_evt_t ev;
+                    ev.kind = Q4_TEVT_CALL_OPEN;
+                    ev.call_index = det->cur_call_idx;
+                    ev.name = det->cur_name;
+                    ev.text = "{";
+                    ev.text_len = 1;
+                    det->on_evt(det->on_evt_user, &ev);
+                }
             }
             det->fsm = FSM_EXPECT_PARAM;
             continue;
@@ -2002,41 +2051,61 @@ static void det_fsm_step_streaming(q4_tool_detector_t *det) {
 
         if (det->fsm == FSM_STREAM_STR_VAL) {
             if (len == 0) return;
-            /* Empty string value immediately followed by </parameter>\n */
-            if (det->cur_str_emitted == 0 && len >= 13 &&
-                memcmp(buf, "</parameter>\n", 13) == 0) {
-                sb_consume_front(&det->scratch, 13);
-                det_emit_args_delta(det, "\"", 1);
-                det->fsm = FSM_EXPECT_PARAM;
-                continue;
-            }
-            if (det->cur_str_emitted == 0 && len < 13 &&
-                memcmp("</parameter>\n", buf, len) == 0) {
-                return; /* Wait to confirm empty value vs content starting with "</par..." */
-            }
 
-            /* Line-anchored "\n</parameter>\n" (14 bytes) */
-            const char *end_tag = find_mem(buf, len, "\n</parameter>\n", 14);
-            if (end_tag) {
-                size_t emit_n = (size_t)(end_tag - buf);
-                if (emit_n > 0) {
-                    sb_t esc;
-                    sb_init(&esc);
-                    sb_append_json_str_body(&esc, buf, emit_n);
-                    if (esc.data && esc.len > 0) det_emit_args_delta(det, esc.data, esc.len);
-                    sb_free(&esc);
-                    det->cur_str_emitted += emit_n;
+            /* Unified </parameter> boundary scanner matching find_parameter_close():
+             * supports both "\n</parameter>\n" and inline "val</parameter>\n", while
+             * verifying follower "<parameter=" / "</function>" so literal "</parameter>"
+             * inside string content is never misparsed as end-of-parameter. */
+            size_t scan = 0u;
+            bool need_more = false;
+            size_t hold_from = len;
+            bool closed = false;
+
+            while (scan < len) {
+                const char *cand = find_mem(buf + scan, len - scan, "</parameter>", 12u);
+                if (!cand) break;
+                size_t c_off = (size_t)(cand - buf);
+                size_t after = c_off + 12u;
+                int fstate = param_close_follower_state(buf, len, after, end_is_body_end);
+                if (fstate == 1) {
+                    size_t val_end = (c_off > 0u && buf[c_off - 1u] == '\n') ? (c_off - 1u) : c_off;
+                    size_t after_c = (after < len && buf[after] == '\n') ? (after + 1u) : after;
+                    if (val_end > 0u) {
+                        sb_t esc;
+                        sb_init(&esc);
+                        sb_append_json_str_body(&esc, buf, val_end);
+                        if (esc.data && esc.len > 0) det_emit_args_delta(det, esc.data, esc.len);
+                        sb_free(&esc);
+                        det->cur_str_emitted += val_end;
+                    }
+                    sb_consume_front(&det->scratch, after_c);
+                    det_emit_args_delta(det, "\"", 1);
+                    det->fsm = FSM_EXPECT_PARAM;
+                    closed = true;
+                    break;
                 }
-                sb_consume_front(&det->scratch, emit_n + 14);
-                det_emit_args_delta(det, "\"", 1);
-                det->fsm = FSM_EXPECT_PARAM;
-                continue;
+                if (fstate == 0) {
+                    /* Follower is indeterminate; emit everything strictly before this candidate
+                     * (keeping an optional single preceding '\n') and wait for more bytes. */
+                    hold_from = (c_off > 0u && buf[c_off - 1u] == '\n') ? (c_off - 1u) : c_off;
+                    need_more = true;
+                    break;
+                }
+                /* fstate == -1: literal "</parameter>" inside string value; continue scanning */
+                scan = c_off + 1u;
             }
+            if (closed) continue;
 
-            /* Rolling <= 13-byte suffix holdback matching prefix of "\n</parameter>\n" (14 B) */
-            size_t hold = suffix_prefix_len(buf, len, "\n</parameter>\n", 14);
-            size_t safe_n = len - hold;
-            if (safe_n > 0) {
+            size_t safe_n = 0u;
+            if (need_more) {
+                safe_n = hold_from;
+            } else {
+                size_t hold1 = suffix_prefix_len(buf, len, "\n</parameter>", 13u);
+                size_t hold2 = suffix_prefix_len(buf, len, "</parameter>", 12u);
+                size_t hold = (hold1 > hold2) ? hold1 : hold2;
+                safe_n = len - hold;
+            }
+            if (safe_n > 0u) {
                 sb_t esc;
                 sb_init(&esc);
                 sb_append_json_str_body(&esc, buf, safe_n);
@@ -2054,7 +2123,7 @@ static void det_fsm_step_streaming(q4_tool_detector_t *det) {
                                  det->cur_param_kind == Q4_JS_ARRAY ||
                                  det->cur_param_kind == Q4_JS_UNKNOWN);
             size_t raw_n = 0, after_c = 0;
-            if (!find_parameter_close(buf, len, false, is_json_kind, &raw_n, &after_c)) {
+            if (!find_parameter_close(buf, len, end_is_body_end, is_json_kind, &raw_n, &after_c)) {
                 return;
             }
             sb_t dec;
@@ -2070,6 +2139,10 @@ static void det_fsm_step_streaming(q4_tool_detector_t *det) {
         /* FSM_EXPECT_CLOSE or FSM_SKIP_CALL: wait for tok_tool_close */
         return;
     }
+}
+
+static void det_fsm_step_streaming(q4_tool_detector_t *det) {
+    det_fsm_step_streaming_ex(det, false);
 }
 
 /* Strip optional trailing closing XML tags when 248059 arrives without final '\n' */
@@ -2140,6 +2213,7 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
         det->seen_tool_open = true;
         det->pending_cr = false;
         det->cur_call_opened = false;
+        det->cur_call_buffered = false;
         det->cur_param_count = 0;
         free(det->cur_name);
         det->cur_name = NULL;
@@ -2158,10 +2232,10 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
         det_flush_pending_cr(det);
 
         if (det->stream_args) {
-            det_fsm_step_streaming(det);
+            det_fsm_step_streaming_ex(det, true);
             if (det->cur_call_opened) {
                 const char *buf = det->scratch.data ? det->scratch.data : "";
-                size_t len = det->scratch.len;
+                size_t len = det->scratch.data ? det->scratch.len : 0u;
                 if (det->fsm == FSM_STREAM_STR_VAL) {
                     size_t rem = trim_eof_param_close(buf, len);
                     if (rem > 0) {
@@ -2196,7 +2270,7 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
                 det_record_call(det, det->cur_name,
                                 det->cur_args.data ? det->cur_args.data : "{}",
                                 det->cur_args.data ? det->cur_args.len : 2,
-                                false /* Q4_TEVT_CALL_OPEN already emitted */);
+                                det->cur_call_buffered /* emit OPEN now if buffered, else already emitted */);
             }
         } else {
             char *fn_name = NULL;
@@ -2204,7 +2278,8 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
             sb_init(&args_json);
             if (parse_call_body_to_json(det,
                                         det->scratch.data ? det->scratch.data : "",
-                                        det->scratch.len, &fn_name, &args_json)) {
+                                        det->scratch.data ? det->scratch.len : 0u,
+                                        &fn_name, &args_json)) {
                 det_record_call(det, fn_name,
                                 args_json.data ? args_json.data : "{}",
                                 args_json.data ? args_json.len : 2,
@@ -2217,6 +2292,7 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
         det->in_call = false;
         det->fsm = FSM_NORMAL;
         det->cur_call_opened = false;
+        det->cur_call_buffered = false;
         free(det->cur_name);
         det->cur_name = NULL;
         sb_clear(&det->scratch);
@@ -2335,7 +2411,8 @@ void q4_tool_detector_push_text(q4_tool_detector_t *det,
         sb_init(&args_json);
         if (parse_call_body_to_json(det,
                                     norm_body.data ? norm_body.data : "",
-                                    norm_body.len, &fn_name, &args_json)) {
+                                    norm_body.data ? norm_body.len : 0u,
+                                    &fn_name, &args_json)) {
             det_record_call(det, fn_name,
                             args_json.data ? args_json.data : "{}",
                             args_json.data ? args_json.len : 2,

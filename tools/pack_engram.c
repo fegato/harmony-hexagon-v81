@@ -1,5 +1,6 @@
 /*
  * pack_engram.c - Fast multi-threaded offline packer for Qwen4-35B-A3B Engram table (.q4e).
+ * SPDX-License-Identifier: Apache-2.0
  * Strictly conforms to include/q4_format.h (q4_engram_header_t v1.0, exact 4,096 B header).
  *
  * Reads per_layer_token_embd.weight (128 x 160,003,584 BF16 = 40,960,917,504 B)
@@ -12,6 +13,9 @@
  *   --patch-header-only -> rewrite bytes [0..4095] in place (1 ms, skips 41 GB copy!)
  *   --verify-only -> verify header CRC32, alignment, size, and 4,096 sampled rows.
  */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #define _FILE_OFFSET_BITS 64
 #include <errno.h>
 #include <math.h>
@@ -200,7 +204,7 @@ static void fill_header(q4_engram_header_t* h, const engram_src_t* src,
     h->n_rows_padded = src->num_rows;
     h->row_dim = (uint32_t)src->dim;
     h->row_bytes = row_bytes;
-    h->rows_per_page = (Q4_ALIGN_PAGE % row_bytes == 0u) ? (Q4_ALIGN_PAGE / row_bytes) : 0u;
+    h->rows_per_page = (row_bytes > 0u && Q4_ALIGN_PAGE % row_bytes == 0u) ? (Q4_ALIGN_PAGE / row_bytes) : 0u;
     h->layer_id = Q4_PLE_LAYER_ID;
     h->max_ngram = Q4_PLE_MAX_NGRAM;
     h->heads_per_ngram = Q4_PLE_HEADS_PER_NGRAM;
@@ -225,46 +229,75 @@ static uint64_t xorshift64(uint64_t* s) {
 static int verify_engram(const char* src_path, const char* dst_path, int n_samples) {
     FILE* fs = fopen(src_path, "rb");
     FILE* fd = fopen(dst_path, "rb");
-    if (!fs || !fd) { fprintf(stderr, "verify: open failed\n"); return 1; }
+    if (!fs || !fd) {
+        fprintf(stderr, "verify: open failed\n");
+        if (fs) fclose(fs);
+        if (fd) fclose(fd);
+        return 1;
+    }
     engram_src_t src;
-    if (parse_engram_gguf(fs, &src) != 0) { fprintf(stderr, "verify: parse gguf failed\n"); return 1; }
+    if (parse_engram_gguf(fs, &src) != 0) {
+        fprintf(stderr, "verify: parse gguf failed\n");
+        fclose(fs); fclose(fd); return 1;
+    }
     q4_engram_header_t h;
-    if (read_exact(fd, &h, sizeof(h)) != 0) { fprintf(stderr, "verify: read hdr failed\n"); return 1; }
+    if (read_exact(fd, &h, sizeof(h)) != 0) {
+        fprintf(stderr, "verify: read hdr failed\n");
+        fclose(fs); fclose(fd); return 1;
+    }
     if (h.magic != Q4_MAGIC_ENGRAM || h.version != Q4_FORMAT_VERSION || h.header_bytes != 4096u) {
         fprintf(stderr, "verify: bad magic/ver/header_bytes (0x%08x / 0x%08x / %u)\n",
                 h.magic, h.version, h.header_bytes);
-        return 1;
+        fclose(fs); fclose(fd); return 1;
     }
     uint32_t saved_crc = h.header_crc32;
     h.header_crc32 = 0;
     uint32_t calc_crc = crc32_ieee(&h, sizeof(h));
     if (saved_crc != calc_crc) {
         fprintf(stderr, "verify: header_crc32 mismatch saved=0x%08x calc=0x%08x\n", saved_crc, calc_crc);
-        return 1;
+        fclose(fs); fclose(fd); return 1;
     }
     if (h.data_offset != Q4_ALIGN_PAGE || (h.data_offset % Q4_ALIGN_PAGE) != 0) {
         fprintf(stderr, "verify: data_offset=%llu not 4KB aligned\n", (unsigned long long)h.data_offset);
-        return 1;
+        fclose(fs); fclose(fd); return 1;
     }
-    if (h.row_dim != src.dim || h.n_rows_padded != src.num_rows) {
-        fprintf(stderr, "verify: dim/rows mismatch\n");
-        return 1;
+    if (src.dim == 0 || src.dim > 65536u || src.num_rows == 0 ||
+        h.row_dim != src.dim || h.n_rows_padded != src.num_rows) {
+        fprintf(stderr, "verify: dim/rows mismatch or out of bounds\n");
+        fclose(fs); fclose(fd); return 1;
     }
     fseek64(fd, 0, SEEK_END);
     uint64_t fsz = (uint64_t)ftell64(fd);
     if (fsz != h.total_file_bytes || (fsz % Q4_ALIGN_PAGE) != 0) {
         fprintf(stderr, "verify: file size %llu != header %llu\n",
                 (unsigned long long)fsz, (unsigned long long)h.total_file_bytes);
-        return 1;
+        fclose(fs); fclose(fd); return 1;
     }
 
     int ggml_qt = (h.qtype == Q4_QT_BF16)   ? GGML_T_BF16 :
                   (h.qtype == Q4_QT_Q8_0)   ? GGML_T_Q8_0 :
                   (h.qtype == Q4_QT_IQ4_NL) ? GGML_T_IQ4_NL : -1;
-    if (ggml_qt < 0) { fprintf(stderr, "verify: unknown qtype %u\n", h.qtype); return 1; }
+    if (ggml_qt < 0) {
+        fprintf(stderr, "verify: unknown qtype %u\n", h.qtype);
+        fclose(fs); fclose(fd); return 1;
+    }
 
-    uint8_t sbuf[1024], dbuf[1024];
-    float sf[512], df[512];
+    size_t expected_rb = (size_t)ggml_ref_row_bytes(ggml_qt, (int64_t)src.dim);
+    if (expected_rb == 0 || h.row_bytes != expected_rb) {
+        fprintf(stderr, "verify: invalid row_bytes %u (expected %zu)\n", h.row_bytes, expected_rb);
+        fclose(fs); fclose(fd); return 1;
+    }
+    size_t src_row_bytes = (size_t)(src.dim * 2u);
+    uint8_t* sbuf = (uint8_t*)malloc(src_row_bytes);
+    uint8_t* dbuf = (uint8_t*)malloc(h.row_bytes);
+    float* sf = (float*)malloc((size_t)src.dim * sizeof(float));
+    float* df = (float*)malloc((size_t)src.dim * sizeof(float));
+    if (!sbuf || !dbuf || !sf || !df) {
+        fprintf(stderr, "verify: OOM\n");
+        free(sbuf); free(dbuf); free(sf); free(df);
+        fclose(fs); fclose(fd); return 1;
+    }
+
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     double dot = 0.0, ns = 0.0, nd = 0.0;
     float max_diff = 0.0f;
@@ -273,23 +306,28 @@ static int verify_engram(const char* src_path, const char* dst_path, int n_sampl
     for (int i = 0; i < n_samples; ++i) {
         uint64_t row;
         if (i == 0) row = 0;
-        else if (i == 1) row = 1;
-        else if (i == 2) row = Q4_PLE_ROWS_ACTIVE - 1;
+        else if (i == 1) row = (src.num_rows > 1) ? 1 : 0;
+        else if (i == 2) row = (src.num_rows > Q4_PLE_ROWS_ACTIVE) ? (Q4_PLE_ROWS_ACTIVE - 1) : (src.num_rows - 1);
         else if (i == 3) row = src.num_rows - 1;
-        else if (i < 20) row = kHeadOffsets[i - 4];
+        else if (i < 20) row = kHeadOffsets[i - 4] % src.num_rows;
         else row = xorshift64(&rng) % src.num_rows;
 
-        fseek64(fs, (int64_t)(src.abs_offset + row * (src.dim * 2)), SEEK_SET);
-        fseek64(fd, (int64_t)(h.data_offset + row * h.row_bytes), SEEK_SET);
-        if (read_exact(fs, sbuf, (size_t)(src.dim * 2)) != 0 || read_exact(fd, dbuf, h.row_bytes) != 0) {
+        fseek64(fs, (int64_t)(src.abs_offset + row * src_row_bytes), SEEK_SET);
+        fseek64(fd, (int64_t)(h.data_offset + row * (uint64_t)h.row_bytes), SEEK_SET);
+        if (read_exact(fs, sbuf, src_row_bytes) != 0 || read_exact(fd, dbuf, h.row_bytes) != 0) {
             fprintf(stderr, "verify: read error at row %llu\n", (unsigned long long)row);
-            return 1;
+            free(sbuf); free(dbuf); free(sf); free(df);
+            fclose(fs); fclose(fd); return 1;
         }
-        if (h.qtype == Q4_QT_BF16 && memcmp(sbuf, dbuf, (size_t)(src.dim * 2)) != 0) byte_diffs++;
+        if (h.qtype == Q4_QT_BF16 && memcmp(sbuf, dbuf, src_row_bytes) != 0) byte_diffs++;
         ggml_ref_dequant_rows(GGML_T_BF16, sbuf, sf, (int64_t)src.dim, 1);
         ggml_ref_dequant_rows(ggml_qt, dbuf, df, (int64_t)src.dim, 1);
         for (uint64_t j = 0; j < src.dim; ++j) {
-            if (!isfinite(df[j])) { fprintf(stderr, "verify: non-finite row %llu\n", (unsigned long long)row); return 1; }
+            if (!isfinite(df[j])) {
+                fprintf(stderr, "verify: non-finite row %llu\n", (unsigned long long)row);
+                free(sbuf); free(dbuf); free(sf); free(df);
+                fclose(fs); fclose(fd); return 1;
+            }
             float d = fabsf(sf[j] - df[j]);
             if (d > max_diff) max_diff = d;
             dot += (double)sf[j] * (double)df[j];
@@ -297,6 +335,7 @@ static int verify_engram(const char* src_path, const char* dst_path, int n_sampl
             nd  += (double)df[j] * (double)df[j];
         }
     }
+    free(sbuf); free(dbuf); free(sf); free(df);
     fclose(fs);
     fclose(fd);
     double cos_sim = dot / (sqrt(ns * nd) + 1e-30);
@@ -365,6 +404,7 @@ int main(int argc, char** argv) {
     if (src.ggml_qtype != GGML_T_BF16) { fprintf(stderr, "Expected BF16 source, got %u\n", src.ggml_qtype); fclose(fs); return 1; }
 
     uint32_t out_rb = (uint32_t)ggml_ref_row_bytes(dst_ggml, (int64_t)src.dim);
+    if (out_rb == 0) { fprintf(stderr, "Invalid row_bytes=0 for dim=%llu\n", (unsigned long long)src.dim); fclose(fs); return 1; }
     q4_engram_header_t hdr;
     fill_header(&hdr, &src, q4_qt, out_rb, mode_tag, sha_hex ? sha_bytes : NULL);
 
@@ -383,15 +423,23 @@ int main(int argc, char** argv) {
     setvbuf(fs, NULL, _IONBF, 0);
     setvbuf(fd, NULL, _IONBF, 0);
 
-    if (fwrite(&hdr, 1, sizeof(hdr), fd) != sizeof(hdr)) { fprintf(stderr, "Write header failed\n"); return 1; }
-    if (fseek64(fs, (int64_t)src.abs_offset, SEEK_SET) != 0) { fprintf(stderr, "Seek failed\n"); return 1; }
+    if (fwrite(&hdr, 1, sizeof(hdr), fd) != sizeof(hdr)) { fprintf(stderr, "Write header failed\n"); fclose(fs); fclose(fd); return 1; }
+    if (fseek64(fs, (int64_t)src.abs_offset, SEEK_SET) != 0) { fprintf(stderr, "Seek failed\n"); fclose(fs); fclose(fd); return 1; }
 
     const uint64_t chunk_rows = 262144ULL; /* 64 MiB BF16 */
     const size_t src_rb = (size_t)(src.dim * 2);
     uint8_t* in_buf = (uint8_t*)malloc(chunk_rows * src_rb);
     uint8_t* out_buf = (q4_qt == Q4_QT_BF16) ? in_buf : (uint8_t*)malloc(chunk_rows * out_rb);
-    if (!in_buf || !out_buf) { fprintf(stderr, "OOM\n"); return 1; }
+    if (!in_buf || !out_buf) {
+        fprintf(stderr, "OOM\n");
+        if (out_buf && out_buf != in_buf) free(out_buf);
+        free(in_buf);
+        fclose(fs);
+        fclose(fd);
+        return 1;
+    }
 
+    int err_rc = 0;
     double t0 = now_sec();
     uint64_t done = 0;
     uint64_t total_out = Q4_ALIGN_PAGE;
@@ -399,25 +447,31 @@ int main(int argc, char** argv) {
         uint64_t nr = src.num_rows - done;
         if (nr > chunk_rows) nr = chunk_rows;
         size_t ib = (size_t)nr * src_rb;
-        if (read_exact(fs, in_buf, ib) != 0) { fprintf(stderr, "Read err at row %llu\n", (unsigned long long)done); return 1; }
+        if (read_exact(fs, in_buf, ib) != 0) { fprintf(stderr, "Read err at row %llu\n", (unsigned long long)done); err_rc = 1; break; }
         size_t ob = (size_t)nr * out_rb;
         if (q4_qt != Q4_QT_BF16) {
-            if (ggml_ref_quantize_bf16(dst_ggml, (const uint16_t*)in_buf, out_buf, (int64_t)src.dim, (int64_t)nr, threads) != 0) return 1;
+            if (ggml_ref_quantize_bf16(dst_ggml, (const uint16_t*)in_buf, out_buf, (int64_t)src.dim, (int64_t)nr, threads) != 0) { err_rc = 1; break; }
         }
-        if (fwrite(out_buf, 1, ob, fd) != ob) { fprintf(stderr, "Write err at row %llu\n", (unsigned long long)done); return 1; }
+        if (fwrite(out_buf, 1, ob, fd) != ob) { fprintf(stderr, "Write err at row %llu\n", (unsigned long long)done); err_rc = 1; break; }
         done += nr;
         total_out += ob;
     }
-    uint64_t rem = total_out % Q4_ALIGN_PAGE;
-    if (rem != 0) {
-        uint8_t zeros[Q4_ALIGN_PAGE] = {0};
-        size_t pad = (size_t)(Q4_ALIGN_PAGE - rem);
-        if (fwrite(zeros, 1, pad, fd) != pad) return 1;
-        total_out += pad;
+    if (err_rc == 0) {
+        uint64_t rem = total_out % Q4_ALIGN_PAGE;
+        if (rem != 0) {
+            uint8_t zeros[Q4_ALIGN_PAGE] = {0};
+            size_t pad = (size_t)(Q4_ALIGN_PAGE - rem);
+            if (fwrite(zeros, 1, pad, fd) != pad) err_rc = 1;
+            else total_out += pad;
+        }
     }
     if (out_buf != in_buf) free(out_buf);
     free(in_buf);
     fclose(fs);
+    if (err_rc != 0) {
+        fclose(fd);
+        return 1;
+    }
     fclose(fd);
 
     double dt = now_sec() - t0;

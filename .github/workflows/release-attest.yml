@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Release Verify & OIDC Provenance Attestation
+name: Release Build, Verify & OIDC Provenance Attestation
 
 on:
   release:
@@ -8,41 +8,43 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Published GitHub release tag to verify and attest (blank = latest published release)"
-        required: false
-        default: ""
+        description: "Published GitHub release tag to build from source, verify, and attest"
+        required: true
         type: string
 
 concurrency:
   group: release-attest-${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
   cancel-in-progress: false
 
+# Least-privilege default at workflow scope; elevated scopes granted only on the
+# single build-and-attest job below.
 permissions:
   contents: read
-  id-token: write
-  attestations: write
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  TOOLCHAIN_IMAGE: "ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:89a351c93efff825c0a4fb3c34dc037339eb80e11b63f8fd21f02b419dc65418"
 
 jobs:
-  verify-and-attest:
-    name: Verify SHA256SUMS.txt & Generate Sigstore OIDC Attestations
+  build-verify-and-attest:
+    name: Build Tagged Source, Verify Release Parity & Emit SLSA Provenance
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - name: Resolve target release tag
+      - name: Resolve and validate target release tag
         id: resolve
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           TAG="${EVENT_TAG:-${INPUT_TAG:-}}"
           if [[ -z "${TAG}" ]]; then
-            TAG="$(gh release view --json tagName --jq '.tagName')"
-          fi
-          if [[ -z "${TAG}" ]]; then
-            echo "ERROR: Could not resolve a published release tag." >&2
+            echo "ERROR: release_tag must be provided (via release event or workflow_dispatch input)." >&2
             exit 1
           fi
           if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -50,121 +52,180 @@ jobs:
             exit 1
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved release tag: ${TAG}"
+          echo "Resolved verified release tag: ${TAG}"
 
-      - name: Download published release assets
+      - name: Checkout exact tagged source commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Pull digest-pinned Snapdragon Hexagon + Android NDK toolchain image
+        run: |
+          set -euo pipefail
+          docker pull "${TOOLCHAIN_IMAGE}"
+
+      - name: Build certified DSP skeletons, ARM64 Play JNI .so libraries & CLIs from source
+        run: |
+          set -euo pipefail
+          docker run --rm -v "${PWD}:/work" "${TOOLCHAIN_IMAGE}" bash -c '
+            set -euo pipefail
+            HEXAGON_ARCH=v81 bash /work/dsp/build_dsp.sh all
+            HEXAGON_ARCH=v79 bash /work/dsp/build_dsp.sh all
+            HEXAGON_ARCH=v85 bash /work/dsp/build_dsp.sh all
+            HEXAGON_ARCH=v81 bash /work/dsp_img/build_img_dsp.sh all
+            HEXAGON_ARCH=v79 bash /work/dsp_img/build_img_dsp.sh all
+
+            bash /work/src/build_host.sh android-jni
+            bash /work/src/build_host.sh android
+            bash /work/src_img/build_img_host.sh android-jni
+            bash /work/src_img/build_img_host.sh android
+            bash /work/src_ocr/build_ocr_host.sh android-jni
+            bash /work/src_ocr/build_ocr_host.sh android
+            bash /work/src_audio/build_audio.sh android-jni
+            bash /work/src_audio/build_audio.sh android
+            bash /work/src_reflex/build_reflex_host.sh android-jni
+            bash /work/src_reflex/build_reflex_host.sh android
+          '
+
+      - name: Run automated DSP ASM & ARM64 ELF release gate on freshly built binaries
+        run: |
+          set -euo pipefail
+          python3 -B tests/run_v30_release_gate.py \
+            --skip-asan \
+            --skip-hw-quant \
+            --spdx-scope v30
+
+      - name: Stage CI-built artifacts & cross-verify published GitHub Release assets fail-closed
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
-        run: |
-          set -euo pipefail
-          rm -rf release-assets
-          mkdir -p release-assets
-          ASSET_COUNT="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets | length')"
-          echo "Published release '${RELEASE_TAG}' has ${ASSET_COUNT} attached asset(s)."
-          if [[ "${ASSET_COUNT}" -eq 0 ]]; then
-            echo "ERROR: Published release '${RELEASE_TAG}' has zero attached assets. Upload certified binaries + SHA256SUMS.txt before publishing/attesting." >&2
-            exit 1
-          fi
-          gh release download "${RELEASE_TAG}" --dir release-assets
-          ls -la release-assets
-
-      - name: Strictly verify SHA256SUMS.txt against all release assets
-        env:
-          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          if [[ ! -s "release-assets/SHA256SUMS.txt" ]]; then
-            echo "ERROR: Published release '${RELEASE_TAG}' is missing a non-empty SHA256SUMS.txt asset." >&2
-            exit 1
-          fi
+          rm -rf dist release-check
+          mkdir -p dist/bin release-check
 
-          python3 -B - <<'PYEOF'
-          import hashlib
-          import os
-          import pathlib
-          import re
-          import sys
-
-          assets_dir = pathlib.Path("release-assets").resolve()
-          sums_path = assets_dir / "SHA256SUMS.txt"
-          raw_lines = sums_path.read_text(encoding="utf-8").splitlines()
-
-          line_re = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
-          expected: dict[str, str] = {}
-          for lineno, raw in enumerate(raw_lines, 1):
-              line = raw.strip()
-              if not line or line.startswith("#"):
-                  continue
-              m = line_re.match(line)
-              if not m:
-                  print(f"ERROR: Malformed SHA256SUMS.txt line {lineno}: {raw}", file=sys.stderr)
-                  sys.exit(1)
-              digest = m.group(1).lower()
-              fname = m.group(2)
-              if "/" in fname or "\\" in fname or fname in {".", ".."}:
-                  print(f"ERROR: Unsafe filename in SHA256SUMS.txt line {lineno}: {fname}", file=sys.stderr)
-                  sys.exit(1)
-              if fname in expected:
-                  print(f"ERROR: Duplicate entry in SHA256SUMS.txt: {fname}", file=sys.stderr)
-                  sys.exit(1)
-              expected[fname] = digest
-
-          if not expected:
-              print("ERROR: SHA256SUMS.txt contains zero verifiable artifact entries.", file=sys.stderr)
-              sys.exit(1)
-
-          actual_files = sorted(
-              p.name for p in assets_dir.iterdir()
-              if p.is_file() and p.name != "SHA256SUMS.txt"
+          BUILT_ARTIFACTS=(
+            "dsp/build/libq4_dsp_skel.so"
+            "dsp/build/libq4_dsp_skel_v79.so"
+            "dsp/build/libq4_dsp_skel_v85.so"
+            "dsp_img/build/libq4_img_skel.so"
+            "dsp_img/build/libq4_img_skel_v79.so"
+            "src/build/libharmony_engine.so"
+            "src/build/q4-npu"
+            "src_img/build/libharmony_image_engine.so"
+            "src_img/build/q4-img"
+            "src_ocr/build/libharmony_ocr_engine.so"
+            "src_ocr/build/q4-ocr"
+            "src_audio/build/libharmony_audio_engine.so"
+            "src_audio/build/q4-audio"
+            "src_reflex/build/libharmony_reflex_engine.so"
+            "src_reflex/build/q4-reflex"
           )
 
-          missing = sorted(set(expected) - set(actual_files))
-          unlisted = sorted(set(actual_files) - set(expected))
-          if missing:
-              print(f"ERROR: Release assets listed in SHA256SUMS.txt but missing from release: {missing}", file=sys.stderr)
-              sys.exit(1)
-          if unlisted:
-              print(f"ERROR: Release assets missing from SHA256SUMS.txt: {unlisted}", file=sys.stderr)
-              sys.exit(1)
+          for rel in "${BUILT_ARTIFACTS[@]}"; do
+            if [[ ! -f "${rel}" ]]; then
+              echo "ERROR: Expected CI-built release artifact missing: ${rel}" >&2
+              exit 1
+            fi
+            cp -f "${rel}" "dist/bin/$(basename "${rel}")"
+          done
 
-          rows: list[tuple[str, int, str]] = []
-          for fname in actual_files:
-              fp = assets_dir / fname
+          # Generate canonical SHA256SUMS.txt OUTSIDE dist/bin/ so SHA256SUMS.txt is
+          # never passed as an attestation subject.
+          (cd dist/bin && sha256sum -- * | LC_ALL=C sort -k2) > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+          # Cross-check any already-attached GitHub Release assets against our freshly
+          # CI-built binaries (fail closed on any tampered, substituted, or unbuilt asset).
+          python3 -B - <<'PYEOF'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          tag = os.environ["RELEASE_TAG"]
+          owner = os.environ["REPO_OWNER"]
+          bin_dir = pathlib.Path("dist/bin").resolve()
+
+          built_shas: dict[str, tuple[int, str]] = {}
+          for fp in sorted(bin_dir.iterdir()):
+              if not fp.is_file():
+                  continue
               h = hashlib.sha256()
               with fp.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
                       h.update(chunk)
-              got = h.hexdigest()
-              want = expected[fname]
-              if got != want:
-                  print(f"ERROR: SHA-256 mismatch for {fname}: expected {want}, got {got}", file=sys.stderr)
-                  sys.exit(1)
-              size = fp.stat().st_size
-              rows.append((fname, size, got))
-              print(f"OK  {got}  {fname} ({size:,} B)")
+              built_shas[fp.name] = (fp.stat().st_size, h.hexdigest())
+
+          # Inspect GitHub Release asset metadata if a published release exists for this tag
+          proc = subprocess.run(
+              ["gh", "release", "view", tag, "--json", "assets"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if proc.returncode == 0 and proc.stdout.strip():
+              assets = json.loads(proc.stdout).get("assets") or []
+              if assets:
+                  rel_dir = pathlib.Path("release-check").resolve()
+                  subprocess.run(
+                      ["gh", "release", "download", tag, "--dir", str(rel_dir)],
+                      check=True,
+                  )
+                  for asset in assets:
+                      name = asset["name"]
+                      if name == "SHA256SUMS.txt":
+                          continue
+                      if name not in built_shas:
+                          print(
+                              f"ERROR: Published release asset {name!r} was NOT produced by this CI build; refusing to attest.",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+                      rp = rel_dir / name
+                      h = hashlib.sha256()
+                      with rp.open("rb") as fh:
+                          for chunk in iter(lambda: fh.read(1 << 20), b""):
+                              h.update(chunk)
+                      got = h.hexdigest()
+                      exp_sz, exp_sha = built_shas[name]
+                      if rp.stat().st_size != exp_sz or got != exp_sha:
+                          print(
+                              f"ERROR: Published release asset {name!r} does NOT match CI-built binary! "
+                              f"built=({exp_sz}, {exp_sha}) published=({rp.stat().st_size}, {got})",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+                      print(f"PARITY OK  {got}  {name} ({exp_sz:,} B)")
 
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
-              tag = os.environ.get("RELEASE_TAG", "")
-              owner = os.environ.get("REPO_OWNER", "")
               lines = [
-                  f"## Release `{tag}` — `SHA256SUMS.txt` Verification & OIDC Attestation",
+                  f"## Release `{tag}` — Source-Built Verification & SLSA Provenance",
                   "",
-                  f"Verified **{len(rows)}** release assets against `SHA256SUMS.txt` (`0` mismatches, `0` unlisted assets).",
+                  f"Built and verified **{len(built_shas)}** binary artifacts from tag `{tag}` (`SHA256SUMS.txt` excluded from attestation subjects).",
                   "",
-                  "| Asset | Bytes | Verified SHA-256 |",
+                  "| Artifact | Bytes | CI-Built SHA-256 |",
                   "| :--- | ---: | :--- |",
               ]
-              for fname, size, digest in rows:
-                  lines.append(f"| `{fname}` | `{size:,}` | `{digest}` |")
+              for name, (sz, dig) in sorted(built_shas.items()):
+                  lines.append(f"| `{name}` | `{sz:,}` | `{dig}` |")
               lines += [
                   "",
                   "### Local Verification Command",
                   "```bash",
-                  f"gh attestation verify <asset-filename> --owner {owner}",
+                  f"gh attestation verify <artifact-filename> --owner {owner}",
                   "```",
                   "",
               ]
@@ -172,7 +233,7 @@ jobs:
                   sf.write("\n".join(lines))
           PYEOF
 
-      - name: Generate keyless Sigstore OIDC build provenance attestations
-        uses: actions/attest-build-provenance@v2
+      - name: Generate keyless Sigstore OIDC build provenance attestations (CI-built binaries ONLY)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: release-assets/*
+          subject-path: dist/bin/*

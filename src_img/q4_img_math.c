@@ -17,6 +17,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,15 +27,20 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 /* =========================================================================
  * 1. Exact IEEE FP16 / FP8_E4M3FN / Scale Exponent Decoding Tables
  * ========================================================================= */
 
-static float g_fp8_e4m3_lut[256];
-static bool  g_fp8_lut_ready = false;
+static float          g_fp8_e4m3_lut[256];
+static pthread_once_t g_fp8_lut_once = PTHREAD_ONCE_INIT;
 
 static void init_fp8_e4m3_lut(void) {
-    if (g_fp8_lut_ready) return;
     for (uint32_t code = 0u; code < 256u; code++) {
         const float sign = (code & 0x80u) ? -1.0f : 1.0f;
         const uint32_t exp = (code >> 3) & 0x0Fu;
@@ -49,11 +55,10 @@ static void init_fp8_e4m3_lut(void) {
         }
         g_fp8_e4m3_lut[code] = sign * val;
     }
-    g_fp8_lut_ready = true;
 }
 
 float q4_img_fp8_e4m3_to_f32(uint8_t code) {
-    if (!g_fp8_lut_ready) init_fp8_e4m3_lut();
+    pthread_once(&g_fp8_lut_once, init_fp8_e4m3_lut);
     return g_fp8_e4m3_lut[code];
 }
 
@@ -251,8 +256,10 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
                                const uint8_t *w_bytes,
                                uint32_t row,
                                float *out_row) {
+    if (!td || !w_bytes || !out_row || td->dims[1] == 0u) return;
     const uint32_t K = td->dims[1];
     const float inv_sh = exp2_neg_bias(td->scale_exp_bias);
+    const size_t max_bytes = (td->byte_size > 0ULL) ? (size_t)td->byte_size : SIZE_MAX;
 
     if (td->qtype == (uint16_t)Q4_QT_F32) {
         memcpy(out_row, w_bytes + (size_t)row * K * sizeof(float), (size_t)K * sizeof(float));
@@ -269,18 +276,29 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
             ? (size_t)td->plane_off[1]
             : ((((size_t)td->dims[0] * K) + 127u) & ~(size_t)127u);
         const uint32_t sg = td->plane_off[2];
-        const uint8_t *sc_base = w_bytes + scale_off;
         if (sg == 64u) {
-            const uint32_t ng = K >> 6;
-            const uint8_t *sr = sc_base + (size_t)row * ng * sizeof(float);
+            const uint32_t ng = (K + 63u) >> 6;
+            const size_t sr_off = scale_off + (size_t)row * ng * sizeof(float);
             for (uint32_t g = 0u; g < ng; g++) {
-                const float s = rd_f32_le(sr + (size_t)g * 4u) * inv_sh;
-                q4_arm64_fp8_e4m3_unpack_f32(qrow + (size_t)g * 64u,
-                                             out_row + (size_t)g * 64u, 64u, s);
+                const uint32_t c0  = g * 64u;
+                const uint32_t rem = K - c0;
+                const uint32_t cnt = (rem < 64u) ? rem : 64u;
+                const size_t s_pos = sr_off + (size_t)g * sizeof(float);
+                if (s_pos + sizeof(float) <= max_bytes) {
+                    const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+                    q4_arm64_fp8_e4m3_unpack_f32(qrow + c0, out_row + c0, cnt, s);
+                } else {
+                    memset(out_row + c0, 0, (size_t)cnt * sizeof(float));
+                }
             }
         } else {
-            const float s = rd_f32_le(sc_base + (size_t)row * 4u) * inv_sh;
-            q4_arm64_fp8_e4m3_unpack_f32(qrow, out_row, K, s);
+            const size_t s_pos = scale_off + (size_t)row * sizeof(float);
+            if (s_pos + sizeof(float) <= max_bytes) {
+                const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+                q4_arm64_fp8_e4m3_unpack_f32(qrow, out_row, K, s);
+            } else {
+                memset(out_row, 0, (size_t)K * sizeof(float));
+            }
         }
         return;
     }
@@ -293,59 +311,116 @@ void q4_img_dequant_weight_row(const q4_img_tensor_desc_t *td,
                 ? (size_t)td->plane_off[1]
                 : ((((size_t)td->dims[0] * K) + 127u) & ~(size_t)127u);
             const uint32_t sg = td->plane_off[2];
-            const uint8_t *sc_base = w_bytes + scale_off;
             if (sg == 64u) {
-                const uint32_t ng = K >> 6;
-                const uint8_t *sr = sc_base + (size_t)row * ng * sizeof(float);
+                const uint32_t ng = (K + 63u) >> 6;
+                const size_t sr_off = scale_off + (size_t)row * ng * sizeof(float);
                 for (uint32_t g = 0u; g < ng; g++) {
-                    const float s = rd_f32_le(sr + (size_t)g * 4u) * inv_sh;
-                    const int8_t *qg = qrow + (size_t)g * 64u;
-                    float *og = out_row + (size_t)g * 64u;
-                    for (uint32_t i = 0u; i < 64u; i++) og[i] = (float)qg[i] * s;
+                    const uint32_t c0  = g * 64u;
+                    const uint32_t rem = K - c0;
+                    const uint32_t cnt = (rem < 64u) ? rem : 64u;
+                    const size_t s_pos = sr_off + (size_t)g * sizeof(float);
+                    if (s_pos + sizeof(float) <= max_bytes) {
+                        const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+                        const int8_t *qg = qrow + c0;
+                        float *og = out_row + c0;
+                        for (uint32_t i = 0u; i < cnt; i++) og[i] = (float)qg[i] * s;
+                    } else {
+                        memset(out_row + c0, 0, (size_t)cnt * sizeof(float));
+                    }
                 }
             } else {
-                const float s = rd_f32_le(sc_base + (size_t)row * 4u) * inv_sh;
-                for (uint32_t k = 0u; k < K; k++) out_row[k] = (float)qrow[k] * s;
+                const size_t s_pos = scale_off + (size_t)row * sizeof(float);
+                if (s_pos + sizeof(float) <= max_bytes) {
+                    const float s = rd_f32_le(w_bytes + s_pos) * inv_sh;
+                    for (uint32_t k = 0u; k < K; k++) out_row[k] = (float)qrow[k] * s;
+                } else {
+                    memset(out_row, 0, (size_t)K * sizeof(float));
+                }
             }
             return;
         }
         const uint32_t tile_idx = row >> 5;
         const uint32_t r        = row & 31u;
-        const size_t   tile_b   = (size_t)33u * K;
-        const uint8_t *tile     = w_bytes + (size_t)tile_idx * tile_b;
-        const int8_t  *qr       = (const int8_t *)(tile + (size_t)r * K);
-        const uint32_t ng       = K >> 6;
-        const uint8_t *sr       = tile + (size_t)32u * K + (size_t)r * ng * 2u;
+        const uint32_t ng       = (K + 63u) >> 6;
+        const size_t   tile_q_b = (size_t)32u * K;
+        const size_t   tile_s_b = (size_t)32u * ng * 2u;
+        const size_t   tile_b   = tile_q_b + tile_s_b;
+        const size_t   tile_off = (size_t)tile_idx * tile_b;
+        const size_t   qr_off   = tile_off + (size_t)r * K;
+        const size_t   sr_off   = tile_off + tile_q_b + (size_t)r * ng * 2u;
+        memset(out_row, 0, (size_t)K * sizeof(float));
         for (uint32_t g = 0u; g < ng; g++) {
-            const float s = q4_img_fp16_to_f32(rd_u16_le(sr + 2u * g)) * inv_sh;
-            const int8_t *qg = qr + (size_t)g * 64u;
-            float *og = out_row + (size_t)g * 64u;
-            for (uint32_t i = 0u; i < 64u; i++) og[i] = (float)qg[i] * s;
+            const uint32_t c0  = g * 64u;
+            const uint32_t rem = K - c0;
+            const uint32_t cnt = (rem < 64u) ? rem : 64u;
+            const size_t s_pos = sr_off + (size_t)g * 2u;
+            const size_t q_pos = qr_off + c0;
+            if (s_pos + 2u > max_bytes || q_pos + cnt > max_bytes) continue;
+            const float s = q4_img_fp16_to_f32(rd_u16_le(w_bytes + s_pos)) * inv_sh;
+            const int8_t *qg = (const int8_t *)(w_bytes + q_pos);
+            float *og = out_row + c0;
+            for (uint32_t i = 0u; i < cnt; i++) og[i] = (float)qg[i] * s;
         }
         return;
     }
     if (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64) {
         const uint32_t tile_idx = row >> 5;
         const uint32_t r        = row & 31u;
-        const size_t   tile_b   = (size_t)17u * K;
-        const uint8_t *tile     = w_bytes + (size_t)tile_idx * tile_b;
-        const uint8_t *qr       = tile + (size_t)r * (K >> 1);
-        const uint32_t ng       = K >> 6;
-        const uint8_t *sr       = tile + (size_t)16u * K + (size_t)r * ng * 2u;
+        const uint32_t ng       = (K + 63u) >> 6;
+        const size_t   row_q_b  = (size_t)((K + 1u) >> 1);
+        const size_t   tile_q_b = (size_t)32u * row_q_b;
+        const size_t   tile_s_b = (size_t)32u * ng * 2u;
+        const size_t   tile_b   = tile_q_b + tile_s_b;
+        const size_t   tile_off = (size_t)tile_idx * tile_b;
+        const size_t   qr_off   = tile_off + (size_t)r * row_q_b;
+        const size_t   sr_off   = tile_off + tile_q_b + (size_t)r * ng * 2u;
+        memset(out_row, 0, (size_t)K * sizeof(float));
         for (uint32_t c = 0u; c < K; c += 256u) {
-            const uint8_t *blk = qr + (c >> 1);
-            const uint32_t g0  = c >> 6;
-            const float s0 = q4_img_fp16_to_f32(rd_u16_le(sr + 2u * (g0 + 0u))) * inv_sh;
-            const float s1 = q4_img_fp16_to_f32(rd_u16_le(sr + 2u * (g0 + 1u))) * inv_sh;
-            const float s2 = q4_img_fp16_to_f32(rd_u16_le(sr + 2u * (g0 + 2u))) * inv_sh;
-            const float s3 = q4_img_fp16_to_f32(rd_u16_le(sr + 2u * (g0 + 3u))) * inv_sh;
-            for (uint32_t i = 0u; i < 64u; i++) {
-                const uint8_t b0 = blk[i];
-                const uint8_t b1 = blk[i + 64u];
-                out_row[c + i]        = s0 * (float)(2 * (int)(b0 & 0x0Fu) - 15);
-                out_row[c + 64u + i]  = s1 * (float)(2 * (int)(b1 & 0x0Fu) - 15);
-                out_row[c + 128u + i] = s2 * (float)(2 * (int)(b0 >> 4)    - 15);
-                out_row[c + 192u + i] = s3 * (float)(2 * (int)(b1 >> 4)    - 15);
+            const uint32_t g0      = c >> 6;
+            const size_t   blk_off = qr_off + (size_t)(c >> 1);
+            const size_t   row_end = (qr_off + row_q_b < max_bytes) ? (qr_off + row_q_b) : max_bytes;
+            if (blk_off >= row_end) break;
+            const size_t rem_b = row_end - blk_off;
+
+            float sc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (uint32_t j = 0u; j < 4u; j++) {
+                if (g0 + j < ng) {
+                    const size_t s_pos = sr_off + (size_t)(g0 + j) * 2u;
+                    if (s_pos + 2u <= max_bytes) {
+                        sc[j] = q4_img_fp16_to_f32(rd_u16_le(w_bytes + s_pos)) * inv_sh;
+                    }
+                }
+            }
+
+            const uint8_t *blk = w_bytes + blk_off;
+            if (c + 256u <= K && rem_b >= 128u) {
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    const uint8_t b0 = blk[i];
+                    const uint8_t b1 = blk[i + 64u];
+                    out_row[c + i]        = sc[0] * (float)(2 * (int)(b0 & 0x0Fu) - 15);
+                    out_row[c + 64u + i]  = sc[1] * (float)(2 * (int)(b1 & 0x0Fu) - 15);
+                    out_row[c + 128u + i] = sc[2] * (float)(2 * (int)(b0 >> 4)    - 15);
+                    out_row[c + 192u + i] = sc[3] * (float)(2 * (int)(b1 >> 4)    - 15);
+                }
+            } else if (rem_b >= 128u) {
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    const uint8_t b0 = blk[i];
+                    const uint8_t b1 = blk[i + 64u];
+                    if (c + i < K)        out_row[c + i]        = sc[0] * (float)(2 * (int)(b0 & 0x0Fu) - 15);
+                    if (c + 64u + i < K)  out_row[c + 64u + i]  = sc[1] * (float)(2 * (int)(b1 & 0x0Fu) - 15);
+                    if (c + 128u + i < K) out_row[c + 128u + i] = sc[2] * (float)(2 * (int)(b0 >> 4)    - 15);
+                    if (c + 192u + i < K) out_row[c + 192u + i] = sc[3] * (float)(2 * (int)(b1 >> 4)    - 15);
+                }
+            } else {
+                const uint32_t rem_k = K - c;
+                for (uint32_t j = 0u; j < rem_k; j++) {
+                    const size_t bi = (size_t)(j >> 1);
+                    if (bi >= rem_b) break;
+                    const uint8_t bv = blk[bi];
+                    const int q = (j & 1u) ? (int)(bv >> 4) : (int)(bv & 0x0Fu);
+                    const uint32_t gj = j >> 6;
+                    out_row[c + j] = sc[gj] * (float)(2 * q - 15);
+                }
             }
         }
         return;
@@ -521,10 +596,11 @@ typedef struct qgemm_job {
     uint32_t                    K;
     uint32_t                    y_stride;
     bool                        accum;
+    _Atomic int                 err;
 } qgemm_job_t;
 
 static void qgemm_worker(void *arg, uint32_t tid, uint32_t nt) {
-    const qgemm_job_t *j = (const qgemm_job_t *)arg;
+    qgemm_job_t *j = (qgemm_job_t *)arg;
     const uint32_t M = j->M, N = j->N, K = j->K, ys = j->y_stride;
     const uint32_t n_start = (uint32_t)(((uint64_t)N * tid) / nt);
     const uint32_t n_end   = (uint32_t)(((uint64_t)N * (tid + 1u)) / nt);
@@ -568,7 +644,10 @@ static void qgemm_worker(void *arg, uint32_t tid, uint32_t nt) {
     }
 
     float *w_blk = (float *)malloc((size_t)4u * K * sizeof(float));
-    if (!w_blk) return;
+    if (!w_blk) {
+        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_relaxed);
+        return;
+    }
 
     uint32_t n = n_start;
     for (; n + 4u <= n_end; n += 4u) {
@@ -776,11 +855,13 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
         x_cpu = x_rot;
     }
 
-    qgemm_job_t job = { td, w_host, x_cpu, bias_f32, Y, M, N, K, y_stride, accum };
+    qgemm_job_t job = { td, w_host, x_cpu, bias_f32, Y, M, N, K, y_stride, accum, 0 };
+    atomic_init(&job.err, Q4_IMG_OK);
     const uint32_t work = (N >= 16u) ? (N / 4u) : 1u;
     run_parallel(work, qgemm_worker, &job);
     free(x_rot);
-    return Q4_IMG_OK;
+    const int werr = atomic_load_explicit(&job.err, memory_order_relaxed);
+    return (werr != Q4_IMG_OK) ? werr : Q4_IMG_OK;
 }
 
 /* =========================================================================
@@ -1024,7 +1105,7 @@ void q4_arm64_fp8_e4m3_unpack_f32(const uint8_t *src_fp8,
                                   float *dst_f32,
                                   uint32_t n,
                                   float scale) {
-    if (!g_fp8_lut_ready) init_fp8_e4m3_lut();
+    pthread_once(&g_fp8_lut_once, init_fp8_e4m3_lut);
     for (uint32_t i = 0u; i < n; i++) {
         dst_f32[i] = g_fp8_e4m3_lut[src_fp8[i]] * scale;
     }
@@ -1131,15 +1212,19 @@ typedef struct attn_job {
     uint32_t     head_dim;
     bool         causal;
     float        scale;
+    _Atomic int  err;
 } attn_job_t;
 
 static void attn_worker(void *arg, uint32_t tid, uint32_t nt) {
-    const attn_job_t *j = (const attn_job_t *)arg;
+    attn_job_t *j = (attn_job_t *)arg;
     const uint32_t n_q = j->n_q, n_kv = j->n_kv, hd = j->head_dim;
     const uint32_t gqa = j->n_heads / j->n_kv_heads;
 
     float *scores = (float *)malloc((size_t)n_kv * sizeof(float));
-    if (!scores) return;
+    if (!scores) {
+        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_relaxed);
+        return;
+    }
 
     for (uint32_t h = tid; h < j->n_heads; h += nt) {
         const uint32_t kvh = h / gqa;
@@ -1254,7 +1339,13 @@ int q4_img_gqa_attention(q4_img_fastrpc_t *rpc,
         }
     }
 
-    attn_job_t job = { Q, K, V, O, kv_mask, n_q, n_kv, n_heads, n_kv_heads, head_dim, causal, scale };
+    attn_job_t job = { Q, K, V, O, kv_mask, n_q, n_kv, n_heads, n_kv_heads, head_dim, causal, scale, 0 };
+    atomic_init(&job.err, Q4_IMG_OK);
     run_parallel(n_heads, attn_worker, &job);
-    return Q4_IMG_OK;
+    const int werr = atomic_load_explicit(&job.err, memory_order_relaxed);
+    return (werr != Q4_IMG_OK) ? werr : Q4_IMG_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

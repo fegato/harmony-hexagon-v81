@@ -26,6 +26,12 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 /* =========================================================================
  * 1. Zero-Dependency RFC 1951 Inflate + RFC 2083 PNG Decoder
  * ========================================================================= */
@@ -102,32 +108,44 @@ typedef struct inf_out {
     uint8_t *buf;
     size_t   len;
     size_t   cap;
+    size_t   max_cap;
 } inf_out_t;
 
 static int out_reserve(inf_out_t *o, size_t add) {
-    if (o->len + add <= o->cap) return 0;
+    if (add > o->max_cap || o->len > o->max_cap - add) return Q4_OCR_ERR_FORMAT;
+    const size_t need = o->len + add;
+    if (need <= o->cap) return Q4_OCR_OK;
     size_t ncap = o->cap ? o->cap : 4096u;
-    while (ncap < o->len + add) {
-        if (ncap > (size_t)256u * 1024u * 1024u) return -1;
+    while (ncap < need) {
+        if (ncap >= o->max_cap || ncap > o->max_cap / 2u) {
+            ncap = o->max_cap;
+            break;
+        }
         ncap *= 2u;
     }
+    if (ncap > o->max_cap) ncap = o->max_cap;
+    if (ncap < need) ncap = need;
     uint8_t *nb = (uint8_t *)realloc(o->buf, ncap);
-    if (!nb) return -1;
+    if (!nb) return Q4_OCR_ERR_OOM;
     o->buf = nb;
     o->cap = ncap;
-    return 0;
+    return Q4_OCR_OK;
 }
 
-static int inflate_zlib(const uint8_t *zsrc, size_t zlen, uint8_t **out_buf, size_t *out_len) {
+static int inflate_zlib(const uint8_t *zsrc, size_t zlen, size_t max_out_len,
+                        uint8_t **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0u;
-    if (!zsrc || zlen < 6u) return Q4_OCR_ERR_FORMAT;
-    /* Zlib header check (CMF/FLG) */
-    if ((zsrc[0] & 0x0Fu) != 8u || (((uint32_t)zsrc[0] * 256u + zsrc[1]) % 31u) != 0u) {
+    if (!zsrc || zlen < 6u || max_out_len == 0u) return Q4_OCR_ERR_FORMAT;
+    /* Zlib header check (RFC 1950 CMF/FLG): CM==8 (DEFLATE), CINFO<=7, checksum%31==0, reject FDICT */
+    if ((zsrc[0] & 0x0Fu) != 8u || ((zsrc[0] >> 4) > 7u) ||
+        (((uint32_t)zsrc[0] * 256u + zsrc[1]) % 31u) != 0u) {
         return Q4_OCR_ERR_FORMAT;
     }
-    size_t hdr = 2u;
-    if (zsrc[1] & 0x20u) hdr += 4u;
+    if (zsrc[1] & 0x20u) {
+        return Q4_OCR_ERR_FORMAT; /* Preset dictionary (FDICT) is forbidden in PNG/zlib streams */
+    }
+    const size_t hdr = 2u;
     if (hdr >= zlen) return Q4_OCR_ERR_FORMAT;
 
     inf_br_t br;
@@ -137,6 +155,7 @@ static int inflate_zlib(const uint8_t *zsrc, size_t zlen, uint8_t **out_buf, siz
 
     inf_out_t out;
     memset(&out, 0, sizeof(out));
+    out.max_cap = max_out_len;
 
     static const uint16_t len_base[29] = {
         3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
@@ -175,7 +194,8 @@ static int inflate_zlib(const uint8_t *zsrc, size_t zlen, uint8_t **out_buf, siz
             if ((uint16_t)(blen ^ 0xFFFFu) != nblen || br.pos + blen > br.len) {
                 free(out.buf); return Q4_OCR_ERR_FORMAT;
             }
-            if (out_reserve(&out, blen) != 0) { free(out.buf); return Q4_OCR_ERR_OOM; }
+            int rrc = out_reserve(&out, blen);
+            if (rrc != Q4_OCR_OK) { free(out.buf); return rrc; }
             memcpy(out.buf + out.len, br.src + br.pos, blen);
             out.len += blen;
             br.pos  += blen;
@@ -251,7 +271,8 @@ static int inflate_zlib(const uint8_t *zsrc, size_t zlen, uint8_t **out_buf, siz
             int s = huff_decode(&br, &lit_ht);
             if (s < 0) { free(out.buf); return Q4_OCR_ERR_FORMAT; }
             if (s < 256) {
-                if (out_reserve(&out, 1u) != 0) { free(out.buf); return Q4_OCR_ERR_OOM; }
+                int rrc = out_reserve(&out, 1u);
+                if (rrc != Q4_OCR_OK) { free(out.buf); return rrc; }
                 out.buf[out.len++] = (uint8_t)s;
             } else if (s == 256) {
                 break;
@@ -268,7 +289,8 @@ static int inflate_zlib(const uint8_t *zsrc, size_t zlen, uint8_t **out_buf, siz
                 if (dex < 0) { free(out.buf); return Q4_OCR_ERR_FORMAT; }
                 size_t dist = (size_t)dist_base[di] + (size_t)dex;
                 if (dist == 0u || dist > out.len) { free(out.buf); return Q4_OCR_ERR_FORMAT; }
-                if (out_reserve(&out, mlen) != 0) { free(out.buf); return Q4_OCR_ERR_OOM; }
+                int rrc = out_reserve(&out, mlen);
+                if (rrc != Q4_OCR_OK) { free(out.buf); return rrc; }
                 for (size_t k = 0u; k < mlen; k++) {
                     out.buf[out.len] = out.buf[out.len - dist];
                     out.len++;
@@ -287,6 +309,17 @@ static uint32_t rd_be32(const uint8_t *p) {
            ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
 }
 
+static uint32_t png_chunk_crc32(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 static uint8_t paeth_pred(uint8_t a, uint8_t b, uint8_t c) {
     int p  = (int)a + (int)b - (int)c;
     int pa = abs(p - (int)a);
@@ -295,6 +328,128 @@ static uint8_t paeth_pred(uint8_t a, uint8_t b, uint8_t c) {
     if (pa <= pb && pa <= pc) return a;
     if (pb <= pc) return b;
     return c;
+}
+
+static bool png_unfilter_pass(uint8_t *raw, size_t raw_len,
+                              uint32_t ph, uint32_t bpp_bytes, size_t row_bytes,
+                              size_t *io_off) {
+    const size_t stride_in = 1u + row_bytes;
+    const size_t need = (size_t)ph * stride_in;
+    if (*io_off > raw_len || need > raw_len - *io_off) return false;
+    uint8_t *base = raw + *io_off;
+    uint8_t *prev = NULL;
+    for (uint32_t y = 0u; y < ph; y++) {
+        uint8_t *scan = base + (size_t)y * stride_in;
+        const uint8_t flt = scan[0];
+        uint8_t *cur = scan + 1u;
+        switch (flt) {
+            case 0u:
+                break;
+            case 1u:
+                for (size_t x = bpp_bytes; x < row_bytes; x++) {
+                    cur[x] = (uint8_t)(cur[x] + cur[x - bpp_bytes]);
+                }
+                break;
+            case 2u:
+                if (prev) {
+                    for (size_t x = 0u; x < row_bytes; x++) {
+                        cur[x] = (uint8_t)(cur[x] + prev[x]);
+                    }
+                }
+                break;
+            case 3u:
+                for (size_t x = 0u; x < row_bytes; x++) {
+                    const uint32_t a = (x >= bpp_bytes) ? cur[x - bpp_bytes] : 0u;
+                    const uint32_t b = prev ? prev[x] : 0u;
+                    cur[x] = (uint8_t)(cur[x] + ((a + b) >> 1));
+                }
+                break;
+            case 4u:
+                for (size_t x = 0u; x < row_bytes; x++) {
+                    const uint8_t a = (x >= bpp_bytes) ? cur[x - bpp_bytes] : 0u;
+                    const uint8_t b = prev ? prev[x] : 0u;
+                    const uint8_t c = (prev && x >= bpp_bytes) ? prev[x - bpp_bytes] : 0u;
+                    cur[x] = (uint8_t)(cur[x] + paeth_pred(a, b, c));
+                }
+                break;
+            default:
+                return false;
+        }
+        prev = cur;
+    }
+    *io_off += need;
+    return true;
+}
+
+static void png_put_rgba_pixel(uint8_t *dst_rgba, const uint8_t *row, uint32_t px,
+                               uint8_t color_type, uint8_t bit_depth,
+                               const uint8_t plte[256 * 3], uint32_t plte_n,
+                               const uint8_t trns[256], uint32_t trns_n,
+                               bool has_trns_gray, uint16_t trns_g16,
+                               bool has_trns_rgb, uint16_t trns_r16,
+                               uint16_t trns_gr16, uint16_t trns_b16) {
+    uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
+    if (bit_depth < 8u) {
+        const uint32_t ppb   = 8u / bit_depth;
+        const uint32_t shift = (ppb - 1u - (px % ppb)) * bit_depth;
+        const uint32_t mask  = (1u << bit_depth) - 1u;
+        const uint32_t val   = (row[px / ppb] >> shift) & mask;
+        if (color_type == 3u) {
+            if (val < plte_n) {
+                r = plte[val * 3u + 0u];
+                g = plte[val * 3u + 1u];
+                b = plte[val * 3u + 2u];
+            }
+            if (val < trns_n) a = trns[val];
+        } else {
+            /* 1/2/4-bit grayscale scaled to [0..255] */
+            const uint8_t gv = (uint8_t)((val * 255u) / mask);
+            r = g = b = gv;
+            if (has_trns_gray && val == trns_g16) a = 0u;
+        }
+    } else {
+        const uint32_t step = bit_depth / 8u;
+        const uint32_t spp  = (color_type == 0u || color_type == 3u) ? 1u
+                            : ((color_type == 2u) ? 3u : ((color_type == 4u) ? 2u : 4u));
+        const uint8_t *p = row + (size_t)px * (size_t)(spp * step);
+        if (color_type == 0u) {
+            r = g = b = p[0];
+            if (has_trns_gray) {
+                const uint16_t s16 = (bit_depth == 16u)
+                    ? (uint16_t)(((uint16_t)p[0] << 8) | p[1])
+                    : (uint16_t)p[0];
+                if (s16 == trns_g16) a = 0u;
+            }
+        } else if (color_type == 2u) {
+            r = p[0]; g = p[step]; b = p[2u * step];
+            if (has_trns_rgb) {
+                const uint16_t sr = (bit_depth == 16u)
+                    ? (uint16_t)(((uint16_t)p[0] << 8) | p[1]) : (uint16_t)p[0];
+                const uint16_t sg = (bit_depth == 16u)
+                    ? (uint16_t)(((uint16_t)p[2] << 8) | p[3]) : (uint16_t)p[1];
+                const uint16_t sb = (bit_depth == 16u)
+                    ? (uint16_t)(((uint16_t)p[4] << 8) | p[5]) : (uint16_t)p[2];
+                if (sr == trns_r16 && sg == trns_gr16 && sb == trns_b16) a = 0u;
+            }
+        } else if (color_type == 3u) {
+            const uint32_t idx = p[0];
+            if (idx < plte_n) {
+                r = plte[idx * 3u + 0u];
+                g = plte[idx * 3u + 1u];
+                b = plte[idx * 3u + 2u];
+            }
+            if (idx < trns_n) a = trns[idx];
+        } else if (color_type == 4u) {
+            r = g = b = p[0];
+            a = p[step];
+        } else if (color_type == 6u) {
+            r = p[0]; g = p[step]; b = p[2u * step]; a = p[3u * step];
+        }
+    }
+    dst_rgba[0] = r;
+    dst_rgba[1] = g;
+    dst_rgba[2] = b;
+    dst_rgba[3] = a;
 }
 
 int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
@@ -314,6 +469,7 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
     uint8_t  bit_depth = 0u, color_type = 0u, interlace = 0u;
     bool     have_ihdr = false;
     uint8_t  plte[256 * 3];
+    memset(plte, 0, sizeof(plte));
     uint32_t plte_n = 0u;
     uint8_t  trns[256];
     memset(trns, 255, sizeof(trns));
@@ -321,21 +477,27 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
 
     uint8_t *idat = NULL;
     size_t   idat_len = 0u, idat_cap = 0u;
+    const size_t k_max_idat_bytes = (size_t)128u * 1024u * 1024u;
 
     size_t pos = 8u;
     while (pos + 12u <= png_len) {
         const uint32_t clen = rd_be32(png_bytes + pos);
         const uint8_t *ctyp = png_bytes + pos + 4u;
         pos += 8u;
-        if (clen > png_len - pos - 4u) { free(idat); return Q4_OCR_ERR_FORMAT; }
+        if (clen > 0x7FFFFFFFu || clen > png_len - pos - 4u) { free(idat); return Q4_OCR_ERR_FORMAT; }
         const uint8_t *cdata = png_bytes + pos;
-        pos += (size_t)clen + 4u; /* skip CRC */
+        const uint32_t crc_file = rd_be32(cdata + clen);
+        const uint32_t crc_calc = png_chunk_crc32(ctyp, 4u + (size_t)clen);
+        if (crc_file != crc_calc) { free(idat); return Q4_OCR_ERR_FORMAT; }
+        pos += (size_t)clen + 4u;
 
-        if (memcmp(ctyp, "IHDR", 4u) == 0 && clen >= 13u) {
+        if (memcmp(ctyp, "IHDR", 4u) == 0) {
+            if (clen != 13u) { free(idat); return Q4_OCR_ERR_FORMAT; }
             width      = rd_be32(cdata + 0u);
             height     = rd_be32(cdata + 4u);
             bit_depth  = cdata[8];
             color_type = cdata[9];
+            if (cdata[10] != 0u || cdata[11] != 0u) { free(idat); return Q4_OCR_ERR_FORMAT; }
             interlace  = cdata[12];
             have_ihdr  = true;
         } else if (memcmp(ctyp, "PLTE", 4u) == 0 && (clen % 3u) == 0u) {
@@ -345,9 +507,14 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
             trns_n = (clen <= 256u) ? clen : 256u;
             memcpy(trns, cdata, trns_n);
         } else if (memcmp(ctyp, "IDAT", 4u) == 0 && clen > 0u) {
+            if (clen > k_max_idat_bytes || idat_len > k_max_idat_bytes - clen) {
+                free(idat);
+                return Q4_OCR_ERR_FORMAT;
+            }
             if (idat_len + clen > idat_cap) {
                 size_t nc = idat_cap ? (idat_cap * 2u) : 8192u;
                 while (nc < idat_len + clen) nc *= 2u;
+                if (nc > k_max_idat_bytes) nc = k_max_idat_bytes;
                 uint8_t *nb = (uint8_t *)realloc(idat, nc);
                 if (!nb) { free(idat); return Q4_OCR_ERR_OOM; }
                 idat     = nb;
@@ -361,7 +528,11 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
     }
 
     if (!have_ihdr || width == 0u || height == 0u || width > 16384u || height > 16384u ||
-        interlace != 0u || !idat || (bit_depth != 8u && bit_depth != 16u)) {
+        (uint64_t)width * (uint64_t)height > 64000000ULL || !idat) {
+        free(idat);
+        return Q4_OCR_ERR_FORMAT;
+    }
+    if (interlace > 1u) {
         free(idat);
         return Q4_OCR_ERR_UNSUP;
     }
@@ -374,52 +545,57 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
     else if (color_type == 6u) spp = 4u; /* RGBA */
     else { free(idat); return Q4_OCR_ERR_UNSUP; }
 
-    if (color_type == 3u && (bit_depth != 8u || plte_n == 0u)) {
+    if (bit_depth != 1u && bit_depth != 2u && bit_depth != 4u &&
+        bit_depth != 8u && bit_depth != 16u) {
         free(idat);
         return Q4_OCR_ERR_UNSUP;
+    }
+    if (bit_depth < 8u && color_type != 0u && color_type != 3u) {
+        free(idat);
+        return Q4_OCR_ERR_FORMAT;
+    }
+    if (color_type == 3u && (bit_depth == 16u || plte_n == 0u)) {
+        free(idat);
+        return Q4_OCR_ERR_FORMAT;
+    }
+
+    const uint32_t bpp_bits  = spp * bit_depth;
+    const uint32_t bpp_bytes = (bpp_bits + 7u) / 8u;
+    static const uint32_t a7_x0[7] = { 0u, 4u, 0u, 2u, 0u, 1u, 0u };
+    static const uint32_t a7_y0[7] = { 0u, 0u, 4u, 0u, 2u, 0u, 1u };
+    static const uint32_t a7_dx[7] = { 8u, 8u, 4u, 4u, 2u, 2u, 1u };
+    static const uint32_t a7_dy[7] = { 8u, 8u, 8u, 4u, 4u, 2u, 2u };
+
+    size_t raw_need = 0u;
+    if (interlace == 0u) {
+        const size_t rb = ((size_t)width * bpp_bits + 7u) / 8u;
+        raw_need = (size_t)height * (1u + rb);
+    } else {
+        for (int p = 0; p < 7; p++) {
+            const uint32_t pw = (width  > a7_x0[p]) ? ((width  - a7_x0[p] + a7_dx[p] - 1u) / a7_dx[p]) : 0u;
+            const uint32_t ph = (height > a7_y0[p]) ? ((height - a7_y0[p] + a7_dy[p] - 1u) / a7_dy[p]) : 0u;
+            if (pw > 0u && ph > 0u) {
+                raw_need += (size_t)ph * (1u + ((size_t)pw * bpp_bits + 7u) / 8u);
+            }
+        }
     }
 
     uint8_t *raw = NULL;
     size_t   raw_len = 0u;
-    int rc = inflate_zlib(idat, idat_len, &raw, &raw_len);
+    int rc = inflate_zlib(idat, idat_len, raw_need, &raw, &raw_len);
     free(idat);
     if (rc != Q4_OCR_OK) return rc;
-
-    const uint32_t bpp    = spp * (bit_depth / 8u);
-    const size_t   stride = (size_t)width * bpp;
-    if (raw_len < (size_t)height * (stride + 1u)) {
+    if (raw_len < raw_need) {
         free(raw);
         return Q4_OCR_ERR_FORMAT;
     }
 
-    uint8_t *recon = (uint8_t *)calloc((size_t)height * stride, 1u);
-    uint8_t *rgba  = (uint8_t *)malloc((size_t)width * height * 4u);
-    if (!recon || !rgba) {
-        free(raw); free(recon); free(rgba);
+    uint8_t *rgba = (uint8_t *)malloc((size_t)width * (size_t)height * 4u);
+    if (!rgba) {
+        free(raw);
         return Q4_OCR_ERR_OOM;
     }
 
-    for (uint32_t y = 0u; y < height; y++) {
-        const uint8_t  flt = raw[(size_t)y * (stride + 1u)];
-        const uint8_t *src = raw + (size_t)y * (stride + 1u) + 1u;
-        uint8_t       *dst = recon + (size_t)y * stride;
-        const uint8_t *prv = (y > 0u) ? (recon + (size_t)(y - 1u) * stride) : NULL;
-        for (size_t x = 0u; x < stride; x++) {
-            const uint8_t a = (x >= bpp) ? dst[x - bpp] : 0u;
-            const uint8_t b = prv ? prv[x] : 0u;
-            const uint8_t c = (prv && x >= bpp) ? prv[x - bpp] : 0u;
-            uint8_t v = src[x];
-            if (flt == 1u)      v = (uint8_t)(v + a);
-            else if (flt == 2u) v = (uint8_t)(v + b);
-            else if (flt == 3u) v = (uint8_t)(v + ((a + b) >> 1));
-            else if (flt == 4u) v = (uint8_t)(v + paeth_pred(a, b, c));
-            else if (flt != 0u) { free(raw); free(recon); free(rgba); return Q4_OCR_ERR_FORMAT; }
-            dst[x] = v;
-        }
-    }
-    free(raw);
-
-    const uint32_t step = bit_depth / 8u;
     const bool has_trns_gray = (color_type == 0u && trns_n >= 2u);
     const bool has_trns_rgb  = (color_type == 2u && trns_n >= 6u);
     const uint16_t trns_g16  = has_trns_gray ? (uint16_t)(((uint16_t)trns[0] << 8) | trns[1]) : 0u;
@@ -427,55 +603,48 @@ int q4_ocr_decode_png_mem(const uint8_t *png_bytes,
     const uint16_t trns_gr16 = has_trns_rgb  ? (uint16_t)(((uint16_t)trns[2] << 8) | trns[3]) : 0u;
     const uint16_t trns_b16  = has_trns_rgb  ? (uint16_t)(((uint16_t)trns[4] << 8) | trns[5]) : 0u;
 
-    for (uint32_t y = 0u; y < height; y++) {
-        const uint8_t *row = recon + (size_t)y * stride;
-        uint8_t       *out = rgba + (size_t)y * width * 4u;
-        for (uint32_t x = 0u; x < width; x++) {
-            const uint8_t *p = row + (size_t)x * bpp;
-            uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
-            if (color_type == 0u) {
-                r = g = b = p[0];
-                if (has_trns_gray) {
-                    const uint16_t s16 = (bit_depth == 16u)
-                        ? (uint16_t)(((uint16_t)p[0] << 8) | p[1])
-                        : (uint16_t)p[0];
-                    if (s16 == trns_g16) a = 0u;
-                }
-            } else if (color_type == 2u) {
-                r = p[0]; g = p[step]; b = p[2u * step];
-                if (has_trns_rgb) {
-                    const uint16_t sr = (bit_depth == 16u)
-                        ? (uint16_t)(((uint16_t)p[0] << 8) | p[1])
-                        : (uint16_t)p[0];
-                    const uint16_t sg = (bit_depth == 16u)
-                        ? (uint16_t)(((uint16_t)p[2] << 8) | p[3])
-                        : (uint16_t)p[1];
-                    const uint16_t sb = (bit_depth == 16u)
-                        ? (uint16_t)(((uint16_t)p[4] << 8) | p[5])
-                        : (uint16_t)p[2];
-                    if (sr == trns_r16 && sg == trns_gr16 && sb == trns_b16) a = 0u;
-                }
-            } else if (color_type == 3u) {
-                uint32_t idx = p[0];
-                if (idx < plte_n) {
-                    r = plte[idx * 3u + 0u];
-                    g = plte[idx * 3u + 1u];
-                    b = plte[idx * 3u + 2u];
-                }
-                if (idx < trns_n) a = trns[idx];
-            } else if (color_type == 4u) {
-                r = g = b = p[0];
-                a = p[step];
-            } else if (color_type == 6u) {
-                r = p[0]; g = p[step]; b = p[2u * step]; a = p[3u * step];
+    size_t off = 0u;
+    if (interlace == 0u) {
+        const size_t rb = ((size_t)width * bpp_bits + 7u) / 8u;
+        if (!png_unfilter_pass(raw, raw_len, height, bpp_bytes, rb, &off)) {
+            free(raw); free(rgba);
+            return Q4_OCR_ERR_FORMAT;
+        }
+        for (uint32_t y = 0u; y < height; y++) {
+            const uint8_t *row = raw + (size_t)y * (1u + rb) + 1u;
+            uint8_t       *out = rgba + (size_t)y * width * 4u;
+            for (uint32_t x = 0u; x < width; x++) {
+                png_put_rgba_pixel(out + (size_t)x * 4u, row, x,
+                                   color_type, bit_depth, plte, plte_n, trns, trns_n,
+                                   has_trns_gray, trns_g16,
+                                   has_trns_rgb, trns_r16, trns_gr16, trns_b16);
             }
-            out[x * 4u + 0u] = r;
-            out[x * 4u + 1u] = g;
-            out[x * 4u + 2u] = b;
-            out[x * 4u + 3u] = a;
+        }
+    } else {
+        for (int p = 0; p < 7; p++) {
+            const uint32_t pw = (width  > a7_x0[p]) ? ((width  - a7_x0[p] + a7_dx[p] - 1u) / a7_dx[p]) : 0u;
+            const uint32_t ph = (height > a7_y0[p]) ? ((height - a7_y0[p] + a7_dy[p] - 1u) / a7_dy[p]) : 0u;
+            if (pw == 0u || ph == 0u) continue;
+            const size_t rb = ((size_t)pw * bpp_bits + 7u) / 8u;
+            const size_t p_start = off;
+            if (!png_unfilter_pass(raw, raw_len, ph, bpp_bytes, rb, &off)) {
+                free(raw); free(rgba);
+                return Q4_OCR_ERR_FORMAT;
+            }
+            for (uint32_t y = 0u; y < ph; y++) {
+                const uint8_t *row = raw + p_start + (size_t)y * (1u + rb) + 1u;
+                const uint32_t dy = a7_y0[p] + y * a7_dy[p];
+                for (uint32_t x = 0u; x < pw; x++) {
+                    const uint32_t dx = a7_x0[p] + x * a7_dx[p];
+                    png_put_rgba_pixel(rgba + ((size_t)dy * width + dx) * 4u, row, x,
+                                       color_type, bit_depth, plte, plte_n, trns, trns_n,
+                                       has_trns_gray, trns_g16,
+                                       has_trns_rgb, trns_r16, trns_gr16, trns_b16);
+                }
+            }
         }
     }
-    free(recon);
+    free(raw);
 
     /* Alpha-composite transparent PNGs onto white paper (255,255,255) so
      * transparent screenshots/scans never render black in downstream ops. */
@@ -857,8 +1026,20 @@ static float percentile_u8(const uint8_t *img, size_t n, float pct) {
 /* O(N) Van Herk / Gil-Werman exact 1D sliding min/max (bit-exact with O(N*rad) window, 3 ops/px!) */
 static void morph_1d_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int rad, bool is_max) {
     if (w == 0u || h == 0u) return;
-    if (rad <= 0) { memcpy(dst, src, (size_t)w * h); return; }
-    const int k = 2 * rad + 1;
+    if (rad <= 0 || w == 1u) { memcpy(dst, src, (size_t)w * h); return; }
+    const uint32_t r = (uint32_t)rad;
+    if (r >= w - 1u) {
+        for (uint32_t y = 0u; y < h; y++) {
+            const uint8_t *sr = src + (size_t)y * w;
+            uint8_t       *dr = dst + (size_t)y * w;
+            uint8_t best = sr[0];
+            if (is_max) { for (uint32_t x = 1u; x < w; x++) if (sr[x] > best) best = sr[x]; }
+            else        { for (uint32_t x = 1u; x < w; x++) if (sr[x] < best) best = sr[x]; }
+            memset(dr, best, (size_t)w);
+        }
+        return;
+    }
+    const uint64_t k = 2ULL * (uint64_t)r + 1ULL;
     uint8_t *pfx = (uint8_t *)malloc((size_t)w);
     uint8_t *sfx = (uint8_t *)malloc((size_t)w);
     if (!pfx || !sfx) {
@@ -867,11 +1048,11 @@ static void morph_1d_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
             const uint8_t *sr = src + (size_t)y * w;
             uint8_t       *dr = dst + (size_t)y * w;
             for (uint32_t x = 0u; x < w; x++) {
-                int x0 = (int)x - rad; if (x0 < 0) x0 = 0;
-                int x1 = (int)x + rad; if (x1 >= (int)w) x1 = (int)w - 1;
+                const uint32_t x0 = (x > r) ? (x - r) : 0u;
+                const uint32_t x1 = (w - 1u - x > r) ? (x + r) : (w - 1u);
                 uint8_t best = sr[x0];
-                if (is_max) { for (int i = x0 + 1; i <= x1; i++) if (sr[i] > best) best = sr[i]; }
-                else        { for (int i = x0 + 1; i <= x1; i++) if (sr[i] < best) best = sr[i]; }
+                if (is_max) { for (uint32_t i = x0; i < x1; i++) if (sr[i + 1u] > best) best = sr[i + 1u]; }
+                else        { for (uint32_t i = x0; i < x1; i++) if (sr[i + 1u] < best) best = sr[i + 1u]; }
                 dr[x] = best;
             }
         }
@@ -883,20 +1064,20 @@ static void morph_1d_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
         uint8_t       *dr = dst + (size_t)y * w;
         /* Forward prefix pass in blocks of k */
         if (is_max) {
-            for (int x = 0; x < (int)w; x++) {
-                pfx[x] = (x % k == 0) ? sr[x] : ((sr[x] > pfx[x - 1]) ? sr[x] : pfx[x - 1]);
+            for (uint32_t x = 0u; x < w; x++) {
+                pfx[x] = ((uint64_t)x % k == 0ULL) ? sr[x] : ((sr[x] > pfx[x - 1u]) ? sr[x] : pfx[x - 1u]);
             }
-            for (int x = (int)w - 1; x >= 0; x--) {
-                sfx[x] = (x == (int)w - 1 || (x + 1) % k == 0)
-                       ? sr[x] : ((sr[x] > sfx[x + 1]) ? sr[x] : sfx[x + 1]);
+            for (uint32_t x = w; x-- > 0u; ) {
+                sfx[x] = (x == w - 1u || ((uint64_t)x + 1ULL) % k == 0ULL)
+                       ? sr[x] : ((sr[x] > sfx[x + 1u]) ? sr[x] : sfx[x + 1u]);
             }
-            for (int x = 0; x < (int)w; x++) {
-                int lo = x - rad; if (lo < 0) lo = 0;
-                int hi = x + rad; if (hi >= (int)w) hi = (int)w - 1;
+            for (uint32_t x = 0u; x < w; x++) {
+                const uint32_t lo = (x > r) ? (x - r) : 0u;
+                const uint32_t hi = (w - 1u - x > r) ? (x + r) : (w - 1u);
                 /* If lo and hi are in the same k-block, lo==0 or hi==w-1 boundary check */
-                if (lo / k == hi / k) {
+                if ((uint64_t)lo / k == (uint64_t)hi / k) {
                     uint8_t best = sr[lo];
-                    for (int i = lo + 1; i <= hi; i++) if (sr[i] > best) best = sr[i];
+                    for (uint32_t i = lo; i < hi; i++) if (sr[i + 1u] > best) best = sr[i + 1u];
                     dr[x] = best;
                 } else {
                     const uint8_t a = sfx[lo], b = pfx[hi];
@@ -904,19 +1085,19 @@ static void morph_1d_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
                 }
             }
         } else {
-            for (int x = 0; x < (int)w; x++) {
-                pfx[x] = (x % k == 0) ? sr[x] : ((sr[x] < pfx[x - 1]) ? sr[x] : pfx[x - 1]);
+            for (uint32_t x = 0u; x < w; x++) {
+                pfx[x] = ((uint64_t)x % k == 0ULL) ? sr[x] : ((sr[x] < pfx[x - 1u]) ? sr[x] : pfx[x - 1u]);
             }
-            for (int x = (int)w - 1; x >= 0; x--) {
-                sfx[x] = (x == (int)w - 1 || (x + 1) % k == 0)
-                       ? sr[x] : ((sr[x] < sfx[x + 1]) ? sr[x] : sfx[x + 1]);
+            for (uint32_t x = w; x-- > 0u; ) {
+                sfx[x] = (x == w - 1u || ((uint64_t)x + 1ULL) % k == 0ULL)
+                       ? sr[x] : ((sr[x] < sfx[x + 1u]) ? sr[x] : sfx[x + 1u]);
             }
-            for (int x = 0; x < (int)w; x++) {
-                int lo = x - rad; if (lo < 0) lo = 0;
-                int hi = x + rad; if (hi >= (int)w) hi = (int)w - 1;
-                if (lo / k == hi / k) {
+            for (uint32_t x = 0u; x < w; x++) {
+                const uint32_t lo = (x > r) ? (x - r) : 0u;
+                const uint32_t hi = (w - 1u - x > r) ? (x + r) : (w - 1u);
+                if ((uint64_t)lo / k == (uint64_t)hi / k) {
                     uint8_t best = sr[lo];
-                    for (int i = lo + 1; i <= hi; i++) if (sr[i] < best) best = sr[i];
+                    for (uint32_t i = lo; i < hi; i++) if (sr[i + 1u] < best) best = sr[i + 1u];
                     dr[x] = best;
                 } else {
                     const uint8_t a = sfx[lo], b = pfx[hi];
@@ -948,45 +1129,56 @@ static inline void row_minmax_u8(const uint8_t *a, const uint8_t *b, uint8_t *ou
 /* O(N) NEON Van Herk / Gil-Werman exact vertical sliding min/max (bit-exact, 16 px/insn!) */
 static void morph_1d_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int rad, bool is_max) {
     if (w == 0u || h == 0u) return;
-    if (rad <= 0) { memcpy(dst, src, (size_t)w * h); return; }
-    const int k = 2 * rad + 1;
+    if (rad <= 0 || h == 1u) { memcpy(dst, src, (size_t)w * h); return; }
+    const uint32_t r = (uint32_t)rad;
+    if (r >= h - 1u) {
+        memcpy(dst, src, (size_t)w);
+        for (uint32_t y = 1u; y < h; y++) {
+            row_minmax_u8(dst, src + (size_t)y * w, dst, w, is_max);
+        }
+        for (uint32_t y = 1u; y < h; y++) {
+            memcpy(dst + (size_t)y * w, dst, (size_t)w);
+        }
+        return;
+    }
+    const uint64_t k = 2ULL * (uint64_t)r + 1ULL;
     uint8_t *pfx = (uint8_t *)malloc((size_t)w * h);
     uint8_t *sfx = (uint8_t *)malloc((size_t)w * h);
     if (!pfx || !sfx) {
         free(pfx); free(sfx);
         for (uint32_t y = 0u; y < h; y++) {
-            int y0 = (int)y - rad; if (y0 < 0) y0 = 0;
-            int y1 = (int)y + rad; if (y1 >= (int)h) y1 = (int)h - 1;
+            const uint32_t y0 = (y > r) ? (y - r) : 0u;
+            const uint32_t y1 = (h - 1u - y > r) ? (y + r) : (h - 1u);
             uint8_t *dr = dst + (size_t)y * w;
             memcpy(dr, src + (size_t)y0 * w, w);
-            for (int yy = y0 + 1; yy <= y1; yy++) {
-                row_minmax_u8(dr, src + (size_t)yy * w, dr, w, is_max);
+            for (uint32_t yy = y0; yy < y1; yy++) {
+                row_minmax_u8(dr, src + (size_t)(yy + 1u) * w, dr, w, is_max);
             }
         }
         return;
     }
-    for (int y = 0; y < (int)h; y++) {
-        if (y % k == 0) {
+    for (uint32_t y = 0u; y < h; y++) {
+        if ((uint64_t)y % k == 0ULL) {
             memcpy(pfx + (size_t)y * w, src + (size_t)y * w, w);
         } else {
-            row_minmax_u8(pfx + (size_t)(y - 1) * w, src + (size_t)y * w, pfx + (size_t)y * w, w, is_max);
+            row_minmax_u8(pfx + (size_t)(y - 1u) * w, src + (size_t)y * w, pfx + (size_t)y * w, w, is_max);
         }
     }
-    for (int y = (int)h - 1; y >= 0; y--) {
-        if (y == (int)h - 1 || (y + 1) % k == 0) {
+    for (uint32_t y = h; y-- > 0u; ) {
+        if (y == h - 1u || ((uint64_t)y + 1ULL) % k == 0ULL) {
             memcpy(sfx + (size_t)y * w, src + (size_t)y * w, w);
         } else {
-            row_minmax_u8(sfx + (size_t)(y + 1) * w, src + (size_t)y * w, sfx + (size_t)y * w, w, is_max);
+            row_minmax_u8(sfx + (size_t)(y + 1u) * w, src + (size_t)y * w, sfx + (size_t)y * w, w, is_max);
         }
     }
-    for (int y = 0; y < (int)h; y++) {
-        int lo = y - rad; if (lo < 0) lo = 0;
-        int hi = y + rad; if (hi >= (int)h) hi = (int)h - 1;
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint32_t lo = (y > r) ? (y - r) : 0u;
+        const uint32_t hi = (h - 1u - y > r) ? (y + r) : (h - 1u);
         uint8_t *dr = dst + (size_t)y * w;
-        if (lo / k == hi / k) {
+        if ((uint64_t)lo / k == (uint64_t)hi / k) {
             memcpy(dr, src + (size_t)lo * w, w);
-            for (int yy = lo + 1; yy <= hi; yy++) {
-                row_minmax_u8(dr, src + (size_t)yy * w, dr, w, is_max);
+            for (uint32_t yy = lo; yy < hi; yy++) {
+                row_minmax_u8(dr, src + (size_t)(yy + 1u) * w, dr, w, is_max);
             }
         } else {
             row_minmax_u8(sfx + (size_t)lo * w, pfx + (size_t)hi * w, dr, w, is_max);
@@ -998,6 +1190,14 @@ static void morph_1d_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
 
 /* Row-major cache-friendly O(N) separable box blur (bit-exact, aliasing-safe when src == tmp) */
 static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t w, uint32_t h, int rad) {
+    if (w == 0u || h == 0u) return;
+    if (rad <= 0) {
+        if (dst != src) memcpy(dst, src, (size_t)w * h);
+        return;
+    }
+    const uint32_t r = (uint32_t)rad;
+    const uint32_t init_w = (r < w - 1u) ? (r + 1u) : w;
+    const uint32_t init_h = (r < h - 1u) ? (r + 1u) : h;
     uint8_t *row_copy = (src == tmp) ? (uint8_t *)malloc((size_t)w) : NULL;
     for (uint32_t y = 0u; y < h; y++) {
         const uint8_t *sr = src + (size_t)y * w;
@@ -1006,37 +1206,32 @@ static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t
             memcpy(row_copy, sr, (size_t)w);
             sr = row_copy;
         }
-        uint32_t sum = 0u, cnt = 0u;
-        int x1_init = (rad < (int)w) ? rad : ((int)w - 1);
-        for (int x = 0; x <= x1_init; x++) { sum += sr[x]; cnt++; }
+        uint32_t sum = 0u;
+        for (uint32_t x = 0u; x < init_w; x++) sum += sr[x];
+        uint32_t cnt = init_w;
         for (uint32_t x = 0u; x < w; x++) {
-            tr[x] = (uint8_t)((sum + cnt / 2u) / cnt);
-            int rem = (int)x - rad;
-            int add = (int)x + rad + 1;
-            if (rem >= 0) { sum -= sr[rem]; cnt--; }
-            if (add < (int)w) { sum += sr[add]; cnt++; }
+            tr[x] = (cnt > 0u) ? (uint8_t)((sum + cnt / 2u) / cnt) : sr[x];
+            if (x >= r) { sum -= sr[x - r]; cnt--; }
+            if (w - 1u - x > r) { sum += sr[x + r + 1u]; cnt++; }
         }
     }
     free(row_copy);
     uint32_t *col_sum = (uint32_t *)calloc((size_t)w, sizeof(uint32_t));
     if (!col_sum) {
         for (uint32_t x = 0u; x < w; x++) {
-            uint32_t sum = 0u, cnt = 0u;
-            int y1_init = (rad < (int)h) ? rad : ((int)h - 1);
-            for (int y = 0; y <= y1_init; y++) { sum += tmp[(size_t)y * w + x]; cnt++; }
+            uint32_t sum = 0u;
+            for (uint32_t y = 0u; y < init_h; y++) sum += tmp[(size_t)y * w + x];
+            uint32_t cnt = init_h;
             for (uint32_t y = 0u; y < h; y++) {
-                dst[(size_t)y * w + x] = (uint8_t)((sum + cnt / 2u) / cnt);
-                int rem = (int)y - rad;
-                int add = (int)y + rad + 1;
-                if (rem >= 0) { sum -= tmp[(size_t)rem * w + x]; cnt--; }
-                if (add < (int)h) { sum += tmp[(size_t)add * w + x]; cnt++; }
+                dst[(size_t)y * w + x] = (cnt > 0u) ? (uint8_t)((sum + cnt / 2u) / cnt) : tmp[(size_t)y * w + x];
+                if (y >= r) { sum -= tmp[(size_t)(y - r) * w + x]; cnt--; }
+                if (h - 1u - y > r) { sum += tmp[(size_t)(y + r + 1u) * w + x]; cnt++; }
             }
         }
         return;
     }
-    int y1_init = (rad < (int)h) ? rad : ((int)h - 1);
-    uint32_t cnt = (uint32_t)(y1_init + 1);
-    for (int y = 0; y <= y1_init; y++) {
+    uint32_t cnt = init_h;
+    for (uint32_t y = 0u; y < init_h; y++) {
         const uint8_t *tr = tmp + (size_t)y * w;
         for (uint32_t x = 0u; x < w; x++) col_sum[x] += tr[x];
     }
@@ -1044,17 +1239,15 @@ static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t
         uint8_t *dr = dst + (size_t)y * w;
         const uint32_t half = cnt / 2u;
         for (uint32_t x = 0u; x < w; x++) {
-            dr[x] = (uint8_t)((col_sum[x] + half) / cnt);
+            dr[x] = (cnt > 0u) ? (uint8_t)((col_sum[x] + half) / cnt) : tmp[(size_t)y * w + x];
         }
-        int rem = (int)y - rad;
-        int add = (int)y + rad + 1;
-        if (rem >= 0) {
-            const uint8_t *rr = tmp + (size_t)rem * w;
+        if (y >= r) {
+            const uint8_t *rr = tmp + (size_t)(y - r) * w;
             for (uint32_t x = 0u; x < w; x++) col_sum[x] -= rr[x];
             cnt--;
         }
-        if (add < (int)h) {
-            const uint8_t *ar = tmp + (size_t)add * w;
+        if (h - 1u - y > r) {
+            const uint8_t *ar = tmp + (size_t)(y + r + 1u) * w;
             for (uint32_t x = 0u; x < w; x++) col_sum[x] += ar[x];
             cnt++;
         }
@@ -1064,13 +1257,20 @@ static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t
 
 int q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
                               bool gentle, uint8_t *out_gray) {
-    if (!gray || !out_gray || w == 0u || h == 0u) return Q4_OCR_ERR_ARG;
-    const size_t n = (size_t)w * h;
+    if (!gray || !out_gray || w == 0u || h == 0u ||
+        w > (uint32_t)INT32_MAX || h > (uint32_t)INT32_MAX ||
+        (size_t)w > SIZE_MAX / (size_t)h) {
+        return Q4_OCR_ERR_ARG;
+    }
+    const size_t n = (size_t)w * (size_t)h;
+    if (n < (size_t)w || n < (size_t)h) return Q4_OCR_ERR_ARG;
     memcpy(out_gray, gray, n);
     const uint32_t min_dim = (w < h) ? w : h;
     if (min_dim < 4u) return Q4_OCR_OK;
+    if (n < 4u * (size_t)w || n < 4u * (size_t)h) return Q4_OCR_ERR_ARG;
 
     /* 1. Dark-mode inversion (_is_dark) */
+    bool did_invert = false;
     float lo = percentile_u8(out_gray, n, 1.0f);
     float hi = percentile_u8(out_gray, n, 99.0f);
     if (hi - lo >= 25.0f) {
@@ -1080,6 +1280,7 @@ int q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
             if ((float)out_gray[i] > mid) bright++;
         }
         if ((double)bright < 0.5 * (double)n) {
+            did_invert = true;
             for (size_t i = 0u; i < n; i++) out_gray[i] = (uint8_t)(255u - out_gray[i]);
         }
     }
@@ -1116,10 +1317,11 @@ int q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
         free(tmp2);
     }
 
-    /* 3. Contrast stretch if !gentle or faint (< 100 range) */
+    /* 3. Contrast stretch if dark-inverted (maps #1E1E24->224 cleanly to white 255, #98),
+     *    !gentle, or faint (< 100 range) */
     lo = percentile_u8(out_gray, n, 1.0f);
     hi = percentile_u8(out_gray, n, 99.0f);
-    if ((!gentle || (hi - lo < 100.0f)) && (hi - lo >= 25.0f)) {
+    if ((did_invert || !gentle || (hi - lo < 100.0f)) && (hi - lo >= 25.0f)) {
         const float scale = 255.0f / (hi - lo);
         for (size_t i = 0u; i < n; i++) {
             float v = ((float)out_gray[i] - lo) * scale;
@@ -1207,10 +1409,10 @@ int q4_ocr_page_norm_init(const uint8_t *gray, uint32_t w, uint32_t h,
         }
     }
 
-    /* 3. Faint-page contrast stretch */
+    /* 3. Faint-page / dark-theme contrast stretch (#98) */
     lo = percentile_u8(small, sn, 1.0f);
     hi = percentile_u8(small, sn, 99.0f);
-    if ((!gentle || (hi - lo < 100.0f)) && (hi - lo >= 25.0f)) {
+    if ((out_pn->invert_dark || !gentle || (hi - lo < 100.0f)) && (hi - lo >= 25.0f)) {
         out_pn->stretch       = true;
         out_pn->stretch_lo    = lo;
         out_pn->stretch_scale = 255.0f / (hi - lo);
@@ -1316,29 +1518,6 @@ int q4_ocr_scale_to_height(const uint8_t *gray, uint32_t w, uint32_t h,
 
 /* --- Helpers for line_crops (exact ocr.py) --- */
 
-static void median3x3_u8(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h) {
-    for (uint32_t y = 0u; y < h; y++) {
-        const uint32_t ym = (y > 0u) ? (y - 1u) : 0u;
-        const uint32_t yp = (y + 1u < h) ? (y + 1u) : (h - 1u);
-        for (uint32_t x = 0u; x < w; x++) {
-            const uint32_t xm = (x > 0u) ? (x - 1u) : 0u;
-            const uint32_t xp = (x + 1u < w) ? (x + 1u) : (w - 1u);
-            uint8_t v[9] = {
-                src[(size_t)ym * w + xm], src[(size_t)ym * w + x], src[(size_t)ym * w + xp],
-                src[(size_t)y  * w + xm], src[(size_t)y  * w + x], src[(size_t)y  * w + xp],
-                src[(size_t)yp * w + xm], src[(size_t)yp * w + x], src[(size_t)yp * w + xp]
-            };
-            for (int i = 1; i < 9; i++) {
-                uint8_t key = v[i];
-                int j = i - 1;
-                while (j >= 0 && v[j] > key) { v[j + 1] = v[j]; j--; }
-                v[j + 1] = key;
-            }
-            dst[(size_t)y * w + x] = v[4];
-        }
-    }
-}
-
 static uint8_t otsu_threshold_u8(const uint8_t *img, size_t n) {
     uint64_t hist[256];
     memset(hist, 0, sizeof(hist));
@@ -1369,7 +1548,17 @@ static uint8_t otsu_threshold_u8(const uint8_t *img, size_t n) {
 /* 8-connected BFS flood fill labeling for _preserve_thin_strokes / _joined */
 static void ccl_filter(const uint8_t *mask, const uint8_t *seeds, uint32_t w, uint32_t h,
                        bool keep_thin_isolated, uint8_t *out) {
-    const size_t n = (size_t)w * h;
+    if (!mask || !seeds || !out || w == 0u || h == 0u ||
+        w > (uint32_t)INT32_MAX || h > (uint32_t)INT32_MAX ||
+        (size_t)w > SIZE_MAX / (size_t)h) {
+        return;
+    }
+    const size_t n = (size_t)w * (size_t)h;
+    if (n < (size_t)w || n < (size_t)h) return;
+    if (n > SIZE_MAX / sizeof(uint32_t) || n > (size_t)UINT32_MAX) {
+        memcpy(out, seeds, n);
+        return;
+    }
     uint8_t *vis = (uint8_t *)calloc(n, 1u);
     uint32_t *q  = (uint32_t *)malloc(n * sizeof(uint32_t));
     if (!vis || !q) {
@@ -1403,13 +1592,13 @@ static void ccl_filter(const uint8_t *mask, const uint8_t *seeds, uint32_t w, ui
             if (cy > maxy) maxy = cy;
             if (seeds[cur]) touches_seed = true;
             for (int d = 0; d < 8; d++) {
-                const int nx = (int)cx + dx[d];
-                const int ny = (int)cy + dy[d];
-                if (nx < 0 || ny < 0 || nx >= (int)w || ny >= (int)h) continue;
-                const size_t ni = (size_t)ny * w + (size_t)nx;
-                if (mask[ni] && !vis[ni]) {
+                const int32_t nx = (int32_t)cx + dx[d];
+                const int32_t ny = (int32_t)cy + dy[d];
+                if (nx < 0 || ny < 0 || nx >= (int32_t)w || ny >= (int32_t)h) continue;
+                const size_t ni = (size_t)ny * (size_t)w + (size_t)nx;
+                if (ni < n && mask[ni] && !vis[ni]) {
                     vis[ni] = 1u;
-                    q[tail++] = (uint32_t)ni;
+                    if (tail < n) q[tail++] = (uint32_t)ni;
                 }
             }
         }
@@ -1448,8 +1637,9 @@ static int cmp_y_band(const void *a, const void *b) {
 
 static uint32_t find_text_bands(const uint8_t *ink, uint32_t w, uint32_t h, y_band_t **out_bands) {
     *out_bands = NULL;
+    if (!ink || w == 0u || h == 0u || h > (uint32_t)INT32_MAX) return 0u;
     const float row_thr = ((0.003f * (float)w) > 1.0f) ? (0.003f * (float)w) : 1.0f;
-    y_band_t *runs = (y_band_t *)malloc((size_t)(h + 1u) * sizeof(y_band_t));
+    y_band_t *runs = (y_band_t *)malloc(((size_t)h + 1u) * sizeof(y_band_t));
     if (!runs) return 0u;
     uint32_t nr = 0u;
     bool in_run = false;
@@ -1551,80 +1741,72 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
                               q4_ocr_gray_crop_t **out_crops, uint32_t *out_n_crops) {
     if (out_crops)   *out_crops   = NULL;
     if (out_n_crops) *out_n_crops = 0u;
-    if (!gray || w == 0u || h == 0u || !out_crops || !out_n_crops) return Q4_OCR_ERR_ARG;
-
-    const size_t n = (size_t)w * h;
-    uint8_t *g    = (uint8_t *)malloc(n);
-    uint8_t *read = (uint8_t *)malloc(n);
-    if (!g || !read) { free(g); free(read); return Q4_OCR_ERR_OOM; }
-
-    int rc = q4_ocr_normalize_contrast(gray, w, h, false, g);
-    if (rc == Q4_OCR_OK) rc = q4_ocr_normalize_contrast(gray, w, h, true, read);
-    if (rc != Q4_OCR_OK) { free(g); free(read); return rc; }
-
-    uint8_t gmin = 255u, gmax = 0u;
-    for (size_t i = 0u; i < n; i++) {
-        if (g[i] < gmin) gmin = g[i];
-        if (g[i] > gmax) gmax = g[i];
+    if (!gray || w == 0u || h == 0u ||
+        w > (uint32_t)INT32_MAX || h > (uint32_t)INT32_MAX ||
+        (size_t)w > SIZE_MAX / (size_t)h || !out_crops || !out_n_crops) {
+        return Q4_OCR_ERR_ARG;
     }
 
+    const size_t n = (size_t)w * (size_t)h;
+    if (n < (size_t)w || n < (size_t)h) return Q4_OCR_ERR_ARG;
+    uint8_t *read = (uint8_t *)malloc(n);
+    if (!read) return Q4_OCR_ERR_OOM;
+
+    int rc = q4_ocr_normalize_contrast(gray, w, h, true, read);
+    if (rc != Q4_OCR_OK) { free(read); return rc; }
+
     const uint32_t min_dim = (w < h) ? w : h;
-    if (min_dim < 4u || (int)gmax - (int)gmin < 25) {
+    if (min_dim < 4u) {
         q4_ocr_gray_crop_t *c = (q4_ocr_gray_crop_t *)calloc(1u, sizeof(*c));
-        if (!c) { free(g); free(read); return Q4_OCR_ERR_OOM; }
+        if (!c) { free(read); return Q4_OCR_ERR_OOM; }
         c[0].gray = read; c[0].w = w; c[0].h = h;
         c[0].box = (q4_ocr_box_t){ 0.0f, 0.0f, (float)w, (float)h };
-        free(g);
+        *out_crops   = c;
+        *out_n_crops = 1u;
+        return Q4_OCR_OK;
+    }
+    if (n < 4u * (size_t)w || n < 4u * (size_t)h) { free(read); return Q4_OCR_ERR_ARG; }
+
+    uint8_t rmin = 255u, rmax = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        if (read[i] < rmin) rmin = read[i];
+        if (read[i] > rmax) rmax = read[i];
+    }
+
+    if ((int)rmax - (int)rmin < 25) {
+        q4_ocr_gray_crop_t *c = (q4_ocr_gray_crop_t *)calloc(1u, sizeof(*c));
+        if (!c) { free(read); return Q4_OCR_ERR_OOM; }
+        c[0].gray = read; c[0].w = w; c[0].h = h;
+        c[0].box = (q4_ocr_box_t){ 0.0f, 0.0f, (float)w, (float)h };
         *out_crops   = c;
         *out_n_crops = 1u;
         return Q4_OCR_OK;
     }
 
-    uint8_t *blurred = (uint8_t *)malloc(n);
     uint8_t *ink     = (uint8_t *)malloc(n);
-    uint8_t *raw_str = (uint8_t *)malloc(n);
     uint8_t *raw_lse = (uint8_t *)malloc(n);
     uint8_t *soft    = (uint8_t *)malloc(n);
-    if (!blurred || !ink || !raw_str || !raw_lse || !soft) {
-        free(g); free(read); free(blurred); free(ink); free(raw_str); free(raw_lse); free(soft);
+    if (!ink || !raw_lse || !soft) {
+        free(read); free(ink); free(raw_lse); free(soft);
         return Q4_OCR_ERR_OOM;
     }
 
-    if (min_dim < 36u) {
-        memcpy(blurred, g, n);
-    } else {
-        median3x3_u8(g, blurred, w, h);
-        uint8_t bmin = 255u, bmax = 0u;
-        for (size_t i = 0u; i < n; i++) {
-            if (blurred[i] < bmin) bmin = blurred[i];
-            if (blurred[i] > bmax) bmax = blurred[i];
-        }
-        if ((int)bmax - (int)bmin < 25) memcpy(blurred, g, n);
-    }
-
-    const float otsu = (float)otsu_threshold_u8(blurred, n);
-    uint8_t bmin = 255u;
-    for (size_t i = 0u; i < n; i++) if (blurred[i] < bmin) bmin = blurred[i];
-    const float lo = (float)bmin;
-    const float hi = percentile_u8(blurred, n, 99.0f);
+    /* Do NOT use median3x3_u8 here (#107): median3x3 erases 1-2 px Arabic nuqat
+     * (such as descending ي dots when h >= 36) before computing vertical ink bounds.
+     * Compute ink directly from gentle-normalized `read` (matching full-page mode). */
+    const uint8_t *ink_src = read;
+    const float otsu = (float)otsu_threshold_u8(ink_src, n);
+    const float lo = (float)rmin;
+    const float hi = percentile_u8(ink_src, n, 99.0f);
     const float strict = fminf(otsu, lo + 0.5f * (hi - lo));
     const float loose  = fminf(otsu, lo + 0.8f * (hi - lo));
 
     for (size_t i = 0u; i < n; i++) {
-        ink[i]     = ((float)blurred[i] <= strict) ? 1u : 0u;
-        raw_str[i] = ((float)g[i]       <= strict) ? 1u : 0u;
-        raw_lse[i] = ((float)g[i]       <= loose)  ? 1u : 0u;
+        ink[i]     = ((float)ink_src[i] <= strict) ? 1u : 0u;
+        raw_lse[i] = ((float)ink_src[i] <= loose)  ? 1u : 0u;
     }
-    free(blurred);
-    /* _preserve_thin_strokes + _joined */
-    uint8_t *ink_thin = (uint8_t *)malloc(n);
-    if (ink_thin) {
-        ccl_filter(raw_str, ink, w, h, true, ink_thin);
-        memcpy(ink, ink_thin, n);
-        free(ink_thin);
-    }
+    /* Connect thin strokes & anti-aliased fringes without erasing isolated 1-2 px dots */
     ccl_filter(raw_lse, ink, w, h, false, soft);
-    free(raw_str);
     free(raw_lse);
 
     y_band_t *bands = NULL;
@@ -1641,7 +1823,13 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
                 int32_t y1 = (int32_t)ceilf(finder_boxes[b].y1);
                 int32_t x0 = (int32_t)fmaxf(0.0f, finder_boxes[b].x0);
                 int32_t x1 = (int32_t)ceilf(finder_boxes[b].x1);
+                if (y0 < 0) y0 = 0;
+                if (y0 > (int32_t)h) y0 = (int32_t)h;
+                if (y1 < 0) y1 = 0;
                 if (y1 > (int32_t)h) y1 = (int32_t)h;
+                if (x0 < 0) x0 = 0;
+                if (x0 > (int32_t)w) x0 = (int32_t)w;
+                if (x1 < 0) x1 = 0;
                 if (x1 > (int32_t)w) x1 = (int32_t)w;
                 for (int32_t y = y0; y < y1; y++) {
                     for (int32_t x = x0; x < x1; x++) inside[(size_t)y * w + (size_t)x] = 1u;
@@ -1653,7 +1841,7 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
             free(inside);
         }
         const float ink_ratio = tot_ink ? ((float)in_ink / (float)tot_ink) : 0.0f;
-        if (ink_ratio >= 0.6f) {
+        if (tot_ink > 0u && ink_ratio >= 0.6f) {
             /* Merge vertically overlapping finder boxes into rows */
             y_band_t *frows = (y_band_t *)malloc((size_t)n_finder_boxes * sizeof(y_band_t));
             uint32_t *ord   = (uint32_t *)malloc((size_t)n_finder_boxes * sizeof(uint32_t));
@@ -1692,6 +1880,10 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
                         for (uint32_t r = 0u; r < nfr; r++) {
                             int32_t t = (int32_t)fmaxf(0.0f, ry0[r] - 0.2f * (ry1[r] - ry0[r]));
                             int32_t b = (int32_t)fminf((float)h, ceilf(ry1[r] + 0.2f * (ry1[r] - ry0[r])));
+                            if (t < 0) t = 0;
+                            if (t > (int32_t)h) t = (int32_t)h;
+                            if (b < 0) b = 0;
+                            if (b > (int32_t)h) b = (int32_t)h;
                             int32_t first = -1, last = -1;
                             for (int32_t y = t; y < b; y++) {
                                 bool any = false;
@@ -1720,7 +1912,7 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
     }
 
     if (nb == 0u) {
-        free(g); free(ink); free(soft); free(bands);
+        free(ink); free(soft); free(bands);
         q4_ocr_gray_crop_t *c = (q4_ocr_gray_crop_t *)calloc(1u, sizeof(*c));
         if (!c) { free(read); return Q4_OCR_ERR_OOM; }
         c[0].gray = read; c[0].w = w; c[0].h = h;
@@ -1739,11 +1931,12 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
     }
 
     q4_ocr_gray_crop_t *crops = (q4_ocr_gray_crop_t *)calloc((size_t)nb, sizeof(q4_ocr_gray_crop_t));
-    if (!crops) { free(g); free(read); free(ink); free(soft); free(bands); return Q4_OCR_ERR_OOM; }
+    if (!crops) { free(read); free(ink); free(soft); free(bands); return Q4_OCR_ERR_OOM; }
     uint32_t nc = 0u;
 
     for (uint32_t i = 0u; i < nb; i++) {
         const int32_t top = bands[i].top, bot = bands[i].bot;
+        if (top < 0 || bot <= top || bot > (int32_t)h) continue;
         int32_t c_left = -1, c_right = -1;
         for (uint32_t x = 0u; x < w; x++) {
             for (int32_t y = top; y < bot; y++) {
@@ -1788,6 +1981,48 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
             for (int32_t y = t; y < b; y++) if (soft[(size_t)y * w + (size_t)right]) { any = true; break; }
             if (!any) break;
             right++;
+        }
+
+        /* Preserve detached Arabic nuqat (e.g. descending ي dots) & upper tashkeel
+         * across vertical white gaps up to 0.65 * th without crossing neighbor line midpoints (#107). */
+        {
+            int32_t dot_reach = (int32_t)lrintf(0.65f * (float)th);
+            if (dot_reach < 8) dot_reach = 8;
+            const int32_t scan_x0 = (left > th / 2) ? (left - th / 2) : 0;
+            const int32_t scan_x1 = (right + th / 2 < (int32_t)w) ? (right + th / 2) : (int32_t)w;
+            const int32_t scan_up = (top - dot_reach > up) ? (top - dot_reach) : up;
+            const int32_t scan_dn = (bot + dot_reach < down) ? (bot + dot_reach) : down;
+            for (int32_t y = t - 1; y >= scan_up; y--) {
+                bool any = false;
+                const uint8_t *ir = ink + (size_t)y * w;
+                for (int32_t x = scan_x0; x < scan_x1; x++) {
+                    if (ir[x]) { any = true; break; }
+                }
+                if (any) t = y;
+            }
+            for (int32_t y = b; y < scan_dn; y++) {
+                bool any = false;
+                const uint8_t *ir = ink + (size_t)y * w;
+                for (int32_t x = scan_x0; x < scan_x1; x++) {
+                    if (ir[x]) { any = true; break; }
+                }
+                if (any) b = y + 1;
+            }
+            /* Also keep any detached left/right glyph fragments within [t, b) */
+            for (int32_t x = left - 1; x >= scan_x0; x--) {
+                bool any = false;
+                for (int32_t y = t; y < b; y++) {
+                    if (ink[(size_t)y * w + (size_t)x]) { any = true; break; }
+                }
+                if (any) left = x;
+            }
+            for (int32_t x = right; x < scan_x1; x++) {
+                bool any = false;
+                for (int32_t y = t; y < b; y++) {
+                    if (ink[(size_t)y * w + (size_t)x]) { any = true; break; }
+                }
+                if (any) right = x + 1;
+            }
         }
 
         th = b - t;
@@ -1836,7 +2071,7 @@ int q4_ocr_extract_line_crops(const uint8_t *gray, uint32_t w, uint32_t h,
         nc++;
     }
 
-    free(g); free(ink); free(soft); free(bands);
+    free(ink); free(soft); free(bands);
     if (nc == 0u) {
         crops[0].gray = read; crops[0].w = w; crops[0].h = h;
         crops[0].box  = (q4_ocr_box_t){ 0.0f, 0.0f, (float)w, (float)h };
@@ -2605,3 +2840,7 @@ int q4_ocr_split_dense_lines(const uint8_t *gray, uint32_t w, uint32_t h,
     *out_n_out = n_out;
     return Q4_OCR_OK;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

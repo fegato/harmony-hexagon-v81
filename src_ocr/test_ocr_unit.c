@@ -1374,11 +1374,12 @@ static size_t append_utf8_cp(char *dst, size_t pos, size_t cap, uint32_t cp) {
     return pos;
 }
 
-/* Independent PDF 1.4 structural + /ToUnicode CMap + Tj round-trip validator */
-static bool verify_pdf_xref_and_tounicode(const uint8_t *pdf,
-                                          size_t len,
-                                          char out_lines[4][512],
-                                          uint32_t *out_n_lines) {
+/* Independent PDF 1.4 structural + /ToUnicode CMap + /ActualText + Tj validator */
+static bool verify_pdf_xref_and_tounicode_ex(const uint8_t *pdf,
+                                             size_t len,
+                                             char out_tj_lines[4][512],
+                                             char out_act_lines[4][512],
+                                             uint32_t *out_n_lines) {
     if (out_n_lines) *out_n_lines = 0u;
     if (!pdf || len < 64u || memcmp(pdf, "%PDF-1.4\n", 9u) != 0) return false;
 
@@ -1437,51 +1438,111 @@ static bool verify_pdf_xref_and_tounicode(const uint8_t *pdf,
             const size_t hex_len = (size_t)(gt2 - (lt2 + 1));
             if (hex_len == 4u) {
                 uint16_t u16 = 0u;
-                if (parse_hex_u16(lt2 + 1, &u16)) cid2cp[cid] = (uint32_t)u16;
+                if (parse_hex_u16(lt2 + 1, &u16)) {
+                    /* Must NEVER emit lone UTF-16 surrogates in /ToUnicode (#119) */
+                    if (u16 >= 0xD800u && u16 <= 0xDFFFu) { free(cid2cp); return false; }
+                    cid2cp[cid] = (uint32_t)u16;
+                }
             } else if (hex_len == 8u) {
                 uint16_t hi = 0u, lo = 0u;
                 if (parse_hex_u16(lt2 + 1, &hi) && parse_hex_u16(lt2 + 5, &lo) &&
                     hi >= 0xD800u && hi <= 0xDBFFu && lo >= 0xDC00u && lo <= 0xDFFFu) {
                     cid2cp[cid] = 0x10000u + (((uint32_t)(hi - 0xD800u)) << 10) + (uint32_t)(lo - 0xDC00u);
+                } else {
+                    free(cid2cp);
+                    return false;
                 }
+            } else {
+                free(cid2cp);
+                return false;
             }
             p7 = gt2 + 1;
         }
         p7 = eb + 9;
     }
 
-    /* Decode every <CID_HEX> Tj string in Obj 8 via parsed /ToUnicode CMap */
+    /* Parse every BT ... /Span << /ActualText <FEFF...> >> BDC ... <CID_HEX> Tj ... EMC ... ET block */
     const size_t obj8_start = obj_off[8];
     const size_t obj8_end   = (xref_off > obj8_start) ? xref_off : len;
     const char *p8 = (const char *)(pdf + obj8_start);
     const char *e8 = (const char *)(pdf + obj8_end);
     uint32_t n_dec = 0u;
     while (p8 < e8 && n_dec < 4u) {
-        const char *tj = strstr(p8, "> Tj");
-        if (!tj || tj >= e8) break;
+        const char *bt = strstr(p8, "BT\n");
+        if (!bt || bt >= e8) break;
+        const char *et = strstr(bt + 3, "ET\n");
+        if (!et || et >= e8) { free(cid2cp); return false; }
+
+        /* Verify /Span << /ActualText <FEFF...> >> BDC ... <...> Tj ... EMC is INSIDE BT..ET (#89) */
+        const char *act = strstr(bt, "/Span << /ActualText <FEFF");
+        const char *bdc = act ? strstr(act, "> >> BDC\n") : NULL;
+        const char *tj  = bdc ? strstr(bdc, "> Tj\n") : NULL;
+        const char *emc = tj  ? strstr(tj, "EMC\n") : NULL;
+        if (!act || !bdc || !tj || !emc || !(bt < act && act < bdc && bdc < tj && tj < emc && emc < et)) {
+            free(cid2cp);
+            return false;
+        }
+
+        /* Decode logical UTF-16BE /ActualText */
+        if (out_act_lines) {
+            const char *ah = act + strlen("/Span << /ActualText <FEFF");
+            const size_t alen = (size_t)(bdc - ah);
+            if ((alen % 4u) != 0u) { free(cid2cp); return false; }
+            size_t apos = 0u;
+            out_act_lines[n_dec][0] = '\0';
+            for (size_t k = 0u; k < alen; k += 4u) {
+                uint16_t u16 = 0u;
+                if (!parse_hex_u16(ah + k, &u16)) { free(cid2cp); return false; }
+                uint32_t cp = u16;
+                if (u16 >= 0xD800u && u16 <= 0xDBFFu) {
+                    uint16_t lo = 0u;
+                    if (k + 8u > alen || !parse_hex_u16(ah + k + 4u, &lo) ||
+                        lo < 0xDC00u || lo > 0xDFFFu) {
+                        free(cid2cp);
+                        return false;
+                    }
+                    cp = 0x10000u + (((uint32_t)(u16 - 0xD800u)) << 10) + (uint32_t)(lo - 0xDC00u);
+                    k += 4u;
+                } else if (u16 >= 0xDC00u && u16 <= 0xDFFFu) {
+                    free(cid2cp);
+                    return false;
+                }
+                apos = append_utf8_cp(out_act_lines[n_dec], apos, 512u, cp);
+            }
+            out_act_lines[n_dec][apos] = '\0';
+        }
+
+        /* Decode <CID_HEX> Tj string via /ToUnicode CMap */
         const char *lt = tj;
-        while (lt > p8 && *lt != '<') lt--;
-        if (*lt != '<') { p8 = tj + 4; continue; }
+        while (lt > bdc && *lt != '<') lt--;
+        if (*lt != '<') { free(cid2cp); return false; }
         const size_t hlen = (size_t)(tj - (lt + 1));
         if ((hlen % 4u) != 0u) { free(cid2cp); return false; }
         size_t pos = 0u;
-        out_lines[n_dec][0] = '\0';
+        if (out_tj_lines) out_tj_lines[n_dec][0] = '\0';
         for (size_t k = 0u; k < hlen; k += 4u) {
             uint16_t cid = 0u;
             if (!parse_hex_u16(lt + 1 + k, &cid) || cid == 0u || cid2cp[cid] == 0u) {
                 free(cid2cp);
                 return false;
             }
-            pos = append_utf8_cp(out_lines[n_dec], pos, 512u, cid2cp[cid]);
+            if (out_tj_lines) pos = append_utf8_cp(out_tj_lines[n_dec], pos, 512u, cid2cp[cid]);
         }
-        out_lines[n_dec][pos] = '\0';
+        if (out_tj_lines) out_tj_lines[n_dec][pos] = '\0';
         n_dec++;
-        p8 = tj + 4;
+        p8 = et + 3;
     }
 
     free(cid2cp);
     if (out_n_lines) *out_n_lines = n_dec;
     return true;
+}
+
+static bool verify_pdf_xref_and_tounicode(const uint8_t *pdf,
+                                          size_t len,
+                                          char out_lines[4][512],
+                                          uint32_t *out_n_lines) {
+    return verify_pdf_xref_and_tounicode_ex(pdf, len, out_lines, NULL, out_n_lines);
 }
 
 static void test_ocr04_searchable_arabic_pdf(void) {
@@ -1520,13 +1581,26 @@ static void test_ocr04_searchable_arabic_pdf(void) {
     uint8_t *pdf = (rc == Q4_OCR_OK) ? read_file_all_bytes(p_raw, &pdf_len) : NULL;
 
     char dec_lines[4][512];
+    char act_lines[4][512];
     uint32_t n_dec = 0u;
-    bool ok_struct = (pdf != NULL) && verify_pdf_xref_and_tounicode(pdf, pdf_len, dec_lines, &n_dec);
+    bool ok_struct = (pdf != NULL) &&
+                     verify_pdf_xref_and_tounicode_ex(pdf, pdf_len, dec_lines, act_lines, &n_dec);
+    char *exp_vis0 = q4_ocr_bidi_visual_clusters_from_logical(k_l0, -1);
+    char *exp_vis1 = q4_ocr_bidi_visual_clusters_from_logical(k_l1, -1);
     CHECK(rc == Q4_OCR_OK && ok_struct && n_dec == 2u,
-          "PDF 1.4 header, exact 20B/row xref offsets (8/8 objs) & /ToUnicode CMap parse cleanly");
+          "PDF 1.4 header, exact 20B/row xref offsets (8/8 objs), /ActualText inside BT..ET & /ToUnicode CMap parse cleanly");
     CHECK(ok_struct && n_dec == 2u &&
-          strcmp(dec_lines[0], k_l0) == 0 && strcmp(dec_lines[1], k_l1) == 0,
-          "waraqa#26 /ToUnicode CMap round-trips stacked Tashkeel (ّٰ/َّ/ۖ) + Arabic-Indic digits + Latin 100%");
+          strcmp(act_lines[0], k_l0) == 0 && strcmp(act_lines[1], k_l1) == 0,
+          "#89 /ActualText inside BT..ET round-trips logical Arabic + stacked Tashkeel (ّٰ/َّ/ۖ) + digits + Latin 100%");
+    CHECK(ok_struct && n_dec == 2u && exp_vis0 && exp_vis1 &&
+          strcmp(dec_lines[0], exp_vis0) == 0 && strcmp(dec_lines[1], exp_vis1) == 0 &&
+          strstr(dec_lines[0], "لّٰ") != NULL &&
+          strstr(dec_lines[1], "Waraqa v1 OCR") != NULL &&
+          strstr(dec_lines[1], "٢٠٢٦") != NULL &&
+          strstr(dec_lines[1], "ددعلا") != NULL,
+          "#89 Tj emits visual LTR cluster order (Arabic visual RTL, combining marks after base, LTR runs/digits LTR)");
+    free(exp_vis0);
+    free(exp_vis1);
     CHECK(pdf != NULL &&
           mem_find_str(pdf, pdf_len, "3 Tr\n", NULL) &&
           mem_find_str(pdf, pdf_len, "/Filter /FlateDecode", NULL) &&
@@ -1534,9 +1608,9 @@ static void test_ocr04_searchable_arabic_pdf(void) {
           mem_find_str(pdf, pdf_len, "/Encoding /Identity-H", NULL) &&
           mem_find_str(pdf, pdf_len, "/DW 600 /W [", NULL) &&
           mem_find_str(pdf, pdf_len, "[0] ", NULL) &&
-          mem_find_str(pdf, pdf_len, "1 0 0 1 100.00 380.00 Tm", NULL) &&
-          mem_find_str(pdf, pdf_len, "1 0 0 1 80.00 280.00 Tm", NULL),
-          "Invisible 3 Tr text mode, zero-width combining /W [0], /FlateDecode & exact bottom-up Tm coords");
+          mem_find_str(pdf, pdf_len, "1 0 0 1 100.00 392.00 Tm", NULL) &&
+          mem_find_str(pdf, pdf_len, "1 0 0 1 80.00 292.00 Tm", NULL),
+          "#83§3 Invisible 3 Tr mode, zero-width /W [0], /FlateDecode & exact +0.20*box_h baseline Tm coords");
     free(pdf);
 
     /* 4e-2. Raw JPEG passthrough (/DCTDecode, zero recompression!) */
@@ -1618,6 +1692,58 @@ static void test_ocr04_searchable_arabic_pdf(void) {
           q4_ocr_export_searchable_pdf(&blank, gray16, sizeof(gray16), 16, 16, "/nonexistent_q4ocr_dir/x.pdf") == Q4_OCR_ERR_IO &&
           q4_ocr_recognize_and_export_pdf(NULL, k_mini_jpg, sizeof(k_mini_jpg), true, p_raw) == Q4_OCR_ERR_ARG,
           "PDF export error/overflow/truncation/bad-path guards fail closed cleanly with 0 leaks");
+
+    /* 4e-5. #119§2 invalid UTF-8 sanitization & #128§2 inverted Adobe CMYK JPEG /Decode */
+    {
+        const char *p_inv = "/tmp/q4ocr_test_invalid_utf8.pdf";
+        const char *p_cmyk = "/tmp/q4ocr_test_cmyk.pdf";
+        static const char k_bad_utf8[] = "\xF7\xBF\xBF\xBF \xC0\xAF \xED\xA0\x80 A";
+        q4_ocr_line_result_t bline;
+        memset(&bline, 0, sizeof(bline));
+        bline.text = (char *)k_bad_utf8;
+        bline.box  = (q4_ocr_box_t){ 10.0f, 10.0f, 100.0f, 40.0f };
+        q4_ocr_page_result_t bpage;
+        memset(&bpage, 0, sizeof(bpage));
+        bpage.lines = &bline;
+        bpage.n_lines = 1u;
+        int irc = q4_ocr_export_searchable_pdf(&bpage, gray16, sizeof(gray16), 16, 16, p_inv);
+        size_t ilen = 0u;
+        uint8_t *ipdf = (irc == Q4_OCR_OK) ? read_file_all_bytes(p_inv, &ilen) : NULL;
+        char itj[4][512], iact[4][512];
+        uint32_t in = 0u;
+        bool iok = (ipdf != NULL) && verify_pdf_xref_and_tounicode_ex(ipdf, ilen, itj, iact, &in);
+        static const char k_exp_rep[] =
+            "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD "
+            "\xEF\xBF\xBD\xEF\xBF\xBD "
+            "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD A";
+        CHECK(irc == Q4_OCR_OK && iok && in == 1u &&
+              mem_find_str(ipdf, ilen, "<0001> <FFFD>", NULL) &&
+              !mem_find_str(ipdf, ilen, "DFBF", NULL) &&
+              strcmp(iact[0], k_exp_rep) == 0 &&
+              strcmp(itj[0], k_exp_rep) == 0,
+              "#119§2 invalid UTF-8 (F7 BF BF BF, overlong C0 AF, surrogate ED A0 80) emits valid <FFFD> UTF-16BE");
+        free(ipdf);
+        (void)remove(p_inv);
+
+        static const uint8_t k_cmyk_jpg[] = {
+            0xFFu, 0xD8u,
+            0xFFu, 0xEEu, 0x00u, 0x0Eu, /* APP14 Adobe, transform=0 (CMYK inverted) */
+            'A', 'd', 'o', 'b', 'e', 0x00u, 0x64u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0xFFu, 0xC0u, 0x00u, 0x14u, 0x08u, 0x00u, 0x10u, 0x00u, 0x10u, 0x04u,
+            0x01u, 0x11u, 0x00u, 0x02u, 0x11u, 0x00u, 0x03u, 0x11u, 0x00u, 0x04u, 0x11u, 0x00u,
+            0xFFu, 0xDAu, 0x00u, 0x0Eu, 0x04u,
+            0x01u, 0x00u, 0x02u, 0x00u, 0x03u, 0x00u, 0x04u, 0x00u, 0x00u, 0x3Fu, 0x00u,
+            0x00u, 0xFFu, 0xD9u
+        };
+        int crc = q4_ocr_export_searchable_pdf(&blank, k_cmyk_jpg, sizeof(k_cmyk_jpg), 0, 0, p_cmyk);
+        size_t clen = 0u;
+        uint8_t *cpdf = (crc == Q4_OCR_OK) ? read_file_all_bytes(p_cmyk, &clen) : NULL;
+        CHECK(crc == Q4_OCR_OK && cpdf != NULL &&
+              mem_find_str(cpdf, clen, "/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0]", NULL),
+              "#128§2 4-component Adobe CMYK JPEG emits /DeviceCMYK /Decode [1 0 1 0 1 0 1 0]");
+        free(cpdf);
+        (void)remove(p_cmyk);
+    }
 
     free(rgba);
     (void)remove(p_raw);
@@ -1944,17 +2070,19 @@ static void test_real_golden_arabic_page(void) {
         size_t gpdf_len = 0u;
         uint8_t *gpdf = (prc == Q4_OCR_OK) ? read_file_all_bytes(p_gpdf, &gpdf_len) : NULL;
         char glines[4][512];
+        char gact[4][512];
         uint32_t gn = 0u;
-        bool gok = (gpdf != NULL) && verify_pdf_xref_and_tounicode(gpdf, gpdf_len, glines, &gn);
+        bool gok = (gpdf != NULL) &&
+                   verify_pdf_xref_and_tounicode_ex(gpdf, gpdf_len, glines, gact, &gn);
         char gfull[1100];
         gfull[0] = '\0';
         if (gn == 2u) {
-            snprintf(gfull, sizeof(gfull), "%s\n%s", glines[0], glines[1]);
+            snprintf(gfull, sizeof(gfull), "%s\n%s", gact[0], gact[1]);
         }
         printf("  [golden PDF] bytes=%zu lines=%u l0=\"%s\" l1=\"%s\"\n",
-               gpdf_len, gn, (gn > 0u) ? glines[0] : "", (gn > 1u) ? glines[1] : "");
+               gpdf_len, gn, (gn > 0u) ? gact[0] : "", (gn > 1u) ? gact[1] : "");
         CHECK(prc == Q4_OCR_OK && gok && gn == 2u && strcmp(gfull, expected_full) == 0,
-              "OCR-04 REAL arabic_page.png -> searchable PDF 1.4 round-trips exact Arabic+Tashkeel!");
+              "OCR-04 REAL arabic_page.png -> searchable PDF 1.4 round-trips exact logical /ActualText + visual Tj!");
         free(gpdf);
         free(png_bytes);
         (void)remove(p_gpdf);
@@ -1962,6 +2090,916 @@ static void test_real_golden_arabic_page(void) {
 
     q4_ocr_destroy(eng);
     free(rgba);
+}
+
+/* =========================================================================
+ * 4f. Hardening & Audit Regression Suite (#83, #98, #107, #109, #119, #124, #128)
+ * ========================================================================= */
+
+static size_t build_test_png_raw_idat(uint8_t *out, uint32_t w, uint32_t h,
+                                      uint8_t bit_depth, uint8_t color_type, uint8_t interlace,
+                                      const uint8_t *plte, uint32_t plte_len,
+                                      const uint8_t *trns, uint32_t trns_len,
+                                      const uint8_t *zdata, uint32_t zlen) {
+    static const uint8_t sig[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    size_t pos = 0u;
+    memcpy(out + pos, sig, 8u); pos += 8u;
+    uint8_t ihdr[13];
+    wr_be32_buf(ihdr + 0u, w);
+    wr_be32_buf(ihdr + 4u, h);
+    ihdr[8] = bit_depth; ihdr[9] = color_type;
+    ihdr[10] = 0u; ihdr[11] = 0u; ihdr[12] = interlace;
+    pos += append_png_chunk(out + pos, "IHDR", ihdr, 13u);
+    if (plte && plte_len > 0u) pos += append_png_chunk(out + pos, "PLTE", plte, plte_len);
+    if (trns && trns_len > 0u) pos += append_png_chunk(out + pos, "tRNS", trns, trns_len);
+    if (zdata && zlen > 0u)    pos += append_png_chunk(out + pos, "IDAT", zdata, zlen);
+    pos += append_png_chunk(out + pos, "IEND", NULL, 0u);
+    return pos;
+}
+
+static size_t zlib_store_raw(const uint8_t *raw, size_t raw_len, uint8_t *zout) {
+    zout[0] = 0x78u; zout[1] = 0x01u;
+    zout[2] = 0x01u;
+    zout[3] = (uint8_t)(raw_len & 0xFFu);
+    zout[4] = (uint8_t)((raw_len >> 8) & 0xFFu);
+    zout[5] = (uint8_t)(~zout[3]);
+    zout[6] = (uint8_t)(~zout[4]);
+    memcpy(zout + 7u, raw, raw_len);
+    uint32_t s1 = 1u, s2 = 0u;
+    for (size_t i = 0u; i < raw_len; i++) {
+        s1 = (s1 + raw[i]) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    wr_be32_buf(zout + 7u + raw_len, (s2 << 16) | s1);
+    return 7u + raw_len + 4u;
+}
+
+typedef struct t_bitw {
+    uint8_t *buf;
+    size_t   pos;
+    uint32_t bb;
+    int      bc;
+} t_bitw_t;
+
+static void t_bw_lsb(t_bitw_t *w, uint32_t v, int n) {
+    w->bb |= (v << w->bc);
+    w->bc += n;
+    while (w->bc >= 8) {
+        w->buf[w->pos++] = (uint8_t)(w->bb & 0xFFu);
+        w->bb >>= 8;
+        w->bc -= 8;
+    }
+}
+
+static void t_bw_rev(t_bitw_t *w, uint32_t v, int n) {
+    for (int i = n - 1; i >= 0; i--) t_bw_lsb(w, (v >> i) & 1u, 1);
+}
+
+static void t_jpg_bw_msb(t_bitw_t *w, uint32_t v, int n) {
+    for (int i = n - 1; i >= 0; i--) {
+        w->bb = (w->bb << 1) | ((v >> i) & 1u);
+        w->bc++;
+        if (w->bc == 8) {
+            uint8_t b = (uint8_t)(w->bb & 0xFFu);
+            w->buf[w->pos++] = b;
+            if (b == 0xFFu) w->buf[w->pos++] = 0x00u;
+            w->bb = 0u;
+            w->bc = 0;
+        }
+    }
+}
+
+static void t_jpg_emit_dc_block(t_bitw_t *w, int32_t dc_val) {
+    if (dc_val == 0) {
+        t_jpg_bw_msb(w, 0u, 1); /* DC cat=0 -> code '0' */
+    } else {
+        t_jpg_bw_msb(w, 2u, 2); /* DC cat=9 -> code '10' */
+        uint32_t bits = (dc_val > 0) ? (uint32_t)dc_val : (uint32_t)(dc_val + 511);
+        t_jpg_bw_msb(w, bits, 9);
+    }
+    t_jpg_bw_msb(w, 0u, 1);     /* AC EOB=0x00 -> code '0' */
+}
+
+static size_t build_test_jpeg_8x8(uint8_t *out, uint8_t sof_marker, uint8_t ncomp,
+                                  const uint8_t sof_ids[3], const uint8_t hv_samps[3],
+                                  const uint8_t sos_ids[3], const int32_t block_dcs[3]) {
+    size_t p = 0u;
+    out[p++] = 0xFFu; out[p++] = 0xD8u; /* SOI */
+    /* DQT table 0: all 1s */
+    out[p++] = 0xFFu; out[p++] = 0xDBu; out[p++] = 0x00u; out[p++] = 67u;
+    out[p++] = 0x00u;
+    memset(out + p, 1, 64u); p += 64u;
+    /* DHT DC table 0: len1={cat 0}, len2={cat 9} */
+    out[p++] = 0xFFu; out[p++] = 0xC4u; out[p++] = 0x00u; out[p++] = 21u;
+    out[p++] = 0x00u;
+    uint8_t dcbits[16] = { 1u, 1u, 0 };
+    memcpy(out + p, dcbits, 16u); p += 16u;
+    out[p++] = 0x00u; out[p++] = 0x09u;
+    /* DHT AC table 0: len1={EOB 0x00} */
+    out[p++] = 0xFFu; out[p++] = 0xC4u; out[p++] = 0x00u; out[p++] = 20u;
+    out[p++] = 0x10u;
+    uint8_t acbits[16] = { 1u, 0 };
+    memcpy(out + p, acbits, 16u); p += 16u;
+    out[p++] = 0x00u;
+    /* SOF0 / SOF1 */
+    const uint16_t sof_len = (uint16_t)(8u + 3u * ncomp);
+    out[p++] = 0xFFu; out[p++] = sof_marker;
+    out[p++] = (uint8_t)(sof_len >> 8); out[p++] = (uint8_t)(sof_len & 0xFFu);
+    out[p++] = 8u;                      /* precision */
+    out[p++] = 0u; out[p++] = 8u;       /* H = 8 */
+    out[p++] = 0u; out[p++] = 8u;       /* W = 8 */
+    out[p++] = ncomp;
+    for (uint8_t c = 0u; c < ncomp; c++) {
+        out[p++] = sof_ids[c];
+        out[p++] = hv_samps[c];
+        out[p++] = 0u;
+    }
+    /* SOS */
+    const uint16_t sos_len = (uint16_t)(6u + 2u * ncomp);
+    out[p++] = 0xFFu; out[p++] = 0xDAu;
+    out[p++] = (uint8_t)(sos_len >> 8); out[p++] = (uint8_t)(sos_len & 0xFFu);
+    out[p++] = ncomp;
+    for (uint8_t c = 0u; c < ncomp; c++) {
+        out[p++] = sos_ids[c];
+        out[p++] = 0x00u;
+    }
+    out[p++] = 0u; out[p++] = 63u; out[p++] = 0u;
+
+    t_bitw_t bw = { out, p, 0u, 0 };
+    for (uint8_t c = 0u; c < ncomp; c++) {
+        t_jpg_emit_dc_block(&bw, block_dcs[c]);
+    }
+    if (bw.bc > 0) {
+        t_jpg_bw_msb(&bw, (1u << (8 - bw.bc)) - 1u, 8 - bw.bc);
+    }
+    p = bw.pos;
+    out[p++] = 0xFFu; out[p++] = 0xD9u; /* EOI */
+    return p;
+}
+
+/* Q4OCR001 container ABI mirror for synthetic #124 fuzz/validation tests */
+#define T_Q4OCR_MAGIC_STR          "Q4OCR001"
+#define T_Q4OCR_VERSION_1          1u
+#define T_Q4OCR_FLAG_HAS_READER    (1u << 0)
+#define T_Q4OCR_FLAG_HAS_DBNET     (1u << 1)
+#define T_Q4OCR_FLAG_HAS_SHA256    (1u << 2)
+#define T_Q4OCR_SHA256_BYTES       32u
+#define T_Q4OCR_DTYPE_FP32         0u
+#define T_Q4OCR_DB_CONV2D          1u
+#define T_Q4OCR_DB_CONV_TRANSPOSE  2u
+#define T_Q4OCR_DB_MUL_CH          4u
+#define T_Q4OCR_DB_ADD             5u
+#define T_Q4OCR_DB_CONCAT          7u
+
+typedef struct t_q4ocr_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint64_t total_file_bytes;
+    uint32_t line_height;
+    uint32_t max_width;
+    uint32_t pad_right;
+    uint32_t d_model;
+    uint32_t n_heads;
+    uint32_t n_layers;
+    uint32_t ffn_dim;
+    uint32_t n_classes;
+    uint32_t pos_kernel;
+    float    ln_eps;
+    uint32_t db_long_side;
+    float    db_threshold;
+    float    db_box_threshold;
+    float    db_unclip_ratio;
+    uint32_t db_min_size;
+    uint32_t db_max_candidates;
+    float    db_mean[3];
+    float    db_std[3];
+    uint32_t db_num_slots;
+    uint32_t db_output_slot;
+    uint64_t alphabet_offset;
+    uint32_t alphabet_bytes;
+    uint32_t alphabet_count;
+    uint64_t tensors_offset;
+    uint32_t tensor_count;
+    uint32_t reserved0;
+    uint64_t db_ops_offset;
+    uint32_t db_op_count;
+    uint32_t reserved1;
+    uint64_t payload_offset;
+    uint64_t payload_bytes;
+    char     model_version[32];
+    uint8_t  reserved2[40];
+} t_q4ocr_header_t;
+
+typedef struct t_q4ocr_tensor_desc {
+    char     name[64];
+    uint32_t dtype;
+    uint32_t ndim;
+    uint32_t shape[4];
+    uint64_t data_off;
+    uint64_t data_bytes;
+    uint64_t scale_off;
+    uint64_t scale_bytes;
+    uint32_t reserved[2];
+} t_q4ocr_tensor_desc_t;
+
+typedef struct t_q4ocr_db_op {
+    uint8_t  opcode;
+    uint8_t  act;
+    uint8_t  n_inputs;
+    uint8_t  scale;
+    uint16_t out_slot;
+    uint16_t groups;
+    uint16_t in_slots[4];
+    int32_t  w_idx;
+    int32_t  b_idx;
+    uint16_t kh;
+    uint16_t kw;
+    uint16_t sh;
+    uint16_t sw;
+    uint16_t pad_h;
+    uint16_t pad_w;
+    uint16_t in_c;
+    uint16_t out_c;
+    float    act_p0;
+    float    act_p1;
+    uint32_t free_mask;
+    uint32_t reserved[3];
+} t_q4ocr_db_op_t;
+
+_Static_assert(sizeof(t_q4ocr_header_t) == 256, "256B header");
+_Static_assert(sizeof(t_q4ocr_tensor_desc_t) == 128, "128B tensor desc");
+_Static_assert(sizeof(t_q4ocr_db_op_t) == 64, "64B db op");
+
+typedef struct synth_q4ocr_cfg {
+    bool     omit_sha256_flag;
+    uint32_t db_num_slots;
+    uint32_t db_output_slot;
+    float    db_std1;
+    bool     truncate_pos_w;
+    int      bad_db_op_mode; /* 0=valid, 1=sh0, 2=conv_uf, 3=add_mm, 4=mul_mm, 5=cat_oob, 6=convt_uf */
+} synth_q4ocr_cfg_t;
+
+static bool write_synth_q4ocr(const char *path, const synth_q4ocr_cfg_t *cfg) {
+    static const char *const k_stem_names[8] = {
+        "reader.stem.0", "reader.stem.3", "reader.stem.6",
+        "reader.stem.9.a0", "reader.stem.9.a3", "reader.stem.10",
+        "reader.stem.13.a0", "reader.stem.13.a3"
+    };
+    static const uint32_t k_in_c[8]  = {  1u, 32u, 64u, 96u, 96u,  96u, 128u, 128u };
+    static const uint32_t k_out_c[8] = { 32u, 64u, 96u, 96u, 96u, 128u, 128u, 128u };
+
+    const uint32_t LH = 16u, D = 8u, NH = 2u, NL = 1u, FFN = 16u, NC = 4u, FDIM = 128u * (LH / 8u);
+    /* 16 stem + 8 proj/pos/norm/head + 12 enc0 + 3 db tensors = 39 tensors */
+    const uint32_t NT = 39u;
+    t_q4ocr_tensor_desc_t descs[40];
+    memset(descs, 0, sizeof(descs));
+
+    uint64_t data_cursor = 0u;
+    uint32_t ti = 0u;
+#define ADD_F32_TENSOR(NAME, ND, S0, S1, S2, S3) do {                           \
+        const uint32_t _s0 = (S0), _s1 = (S1), _s2 = (S2), _s3 = (S3);          \
+        t_q4ocr_tensor_desc_t *_d = &descs[ti++];                               \
+        snprintf(_d->name, sizeof(_d->name), "%s", (NAME));                     \
+        _d->dtype = T_Q4OCR_DTYPE_FP32; _d->ndim = (ND);                        \
+        _d->shape[0] = _s0; _d->shape[1] = _s1;                                 \
+        _d->shape[2] = _s2; _d->shape[3] = _s3;                                 \
+        uint64_t _nel = (uint64_t)_s0 * (uint64_t)(_s1 ? _s1 : 1u) *            \
+                        (uint64_t)(_s2 ? _s2 : 1u) * (uint64_t)(_s3 ? _s3 : 1u); \
+        _d->data_off = data_cursor;                                             \
+        _d->data_bytes = _nel * 4ULL;                                           \
+        data_cursor += _d->data_bytes;                                          \
+    } while (0)
+
+    for (int i = 0; i < 8; i++) {
+        char nw[64], nb[64];
+        snprintf(nw, sizeof(nw), "%s.w", k_stem_names[i]);
+        snprintf(nb, sizeof(nb), "%s.b", k_stem_names[i]);
+        ADD_F32_TENSOR(nw, 4u, k_out_c[i], k_in_c[i], 3u, 3u);
+        ADD_F32_TENSOR(nb, 1u, k_out_c[i], 1u, 1u, 1u);
+    }
+    const uint32_t proj_b_idx = ti + 1u;
+    ADD_F32_TENSOR("reader.proj.w", 2u, D, FDIM, 1u, 1u);
+    ADD_F32_TENSOR("reader.proj.b", 1u, D, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.pos.w",  3u, D, 1u, cfg->truncate_pos_w ? 3u : 9u, 1u);
+    ADD_F32_TENSOR("reader.pos.b",  1u, D, 1u, 1u, 1u);
+    const uint32_t norm_w_idx = ti;
+    ADD_F32_TENSOR("reader.norm.w", 1u, D, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.norm.b", 1u, D, 1u, 1u, 1u);
+    const uint32_t head_w_idx = ti;
+    ADD_F32_TENSOR("reader.head.w", 2u, NC, D, 1u, 1u);
+    ADD_F32_TENSOR("reader.head.b", 1u, NC, 1u, 1u, 1u);
+
+    const uint32_t e0_n1w_idx = ti;
+    ADD_F32_TENSOR("reader.enc.0.norm1.w",    1u, D, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.norm1.b",    1u, D, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.in_proj.w",  2u, 3u * D, D, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.in_proj.b",  1u, 3u * D, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.out_proj.w", 2u, D, D, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.out_proj.b", 1u, D, 1u, 1u, 1u);
+    const uint32_t e0_n2w_idx = ti;
+    ADD_F32_TENSOR("reader.enc.0.norm2.w",    1u, D, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.norm2.b",    1u, D, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.lin1.w",     2u, FFN, D, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.lin1.b",     1u, FFN, 1u, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.lin2.w",     2u, D, FFN, 1u, 1u);
+    ADD_F32_TENSOR("reader.enc.0.lin2.b",     1u, D, 1u, 1u, 1u);
+
+    /* DBNet helper tensors: idx 36 = 1x3x1x1 conv w, idx 37 = 1 bias, idx 38 = 3x1x2x2 convt w */
+    const int32_t db_w1_idx = (int32_t)ti;
+    ADD_F32_TENSOR("db.w1", 4u, 1u, 3u, 1u, 1u);
+    const int32_t db_b1_idx = (int32_t)ti;
+    ADD_F32_TENSOR("db.b1", 1u, 1u, 1u, 1u, 1u);
+    const int32_t db_w2_idx = (int32_t)ti;
+    ADD_F32_TENSOR("db.w2", 4u, 3u, 1u, 2u, 2u);
+#undef ADD_F32_TENSOR
+    if (ti != NT) return false;
+
+    t_q4ocr_db_op_t db_ops[2];
+    memset(db_ops, 0, sizeof(db_ops));
+    uint32_t n_db_ops = 1u;
+    /* Default valid op 0: 3->1 1x1 CONV2D slot0 -> slot1 */
+    db_ops[0].opcode      = T_Q4OCR_DB_CONV2D;
+    db_ops[0].n_inputs    = 1u;
+    db_ops[0].in_slots[0] = 0u;
+    db_ops[0].out_slot    = 1u;
+    db_ops[0].w_idx       = db_w1_idx;
+    db_ops[0].b_idx       = db_b1_idx;
+    db_ops[0].in_c        = 3u;
+    db_ops[0].out_c       = 1u;
+    db_ops[0].kh          = 1u; db_ops[0].kw = 1u;
+    db_ops[0].sh          = 1u; db_ops[0].sw = 1u;
+    db_ops[0].groups      = 1u;
+
+    if (cfg->bad_db_op_mode == 1) {
+        db_ops[0].sh = 0u; /* div-by-zero SIGFPE test */
+    } else if (cfg->bad_db_op_mode == 2) {
+        db_ops[0].kh = 99u; db_ops[0].pad_h = 0u; /* unsigned underflow test */
+    } else if (cfg->bad_db_op_mode == 3) {
+        /* slot 1 has 1 ch, slot 0 has 3 ch -> ADD shape mismatch */
+        n_db_ops = 2u;
+        db_ops[1].opcode      = T_Q4OCR_DB_ADD;
+        db_ops[1].n_inputs    = 2u;
+        db_ops[1].in_slots[0] = 0u;
+        db_ops[1].in_slots[1] = 1u;
+        db_ops[1].out_slot    = 1u;
+        db_ops[1].w_idx       = -1; db_ops[1].b_idx = -1;
+    } else if (cfg->bad_db_op_mode == 4) {
+        /* slot 1 has 1 ch, slot 0 has 3 ch -> MUL_CH channel mismatch */
+        n_db_ops = 2u;
+        db_ops[1].opcode      = T_Q4OCR_DB_MUL_CH;
+        db_ops[1].n_inputs    = 2u;
+        db_ops[1].in_slots[0] = 0u;
+        db_ops[1].in_slots[1] = 1u;
+        db_ops[1].out_slot    = 1u;
+        db_ops[1].w_idx       = -1; db_ops[1].b_idx = -1;
+    } else if (cfg->bad_db_op_mode == 5) {
+        /* CONCAT with n_inputs = 5 (>4) */
+        n_db_ops = 2u;
+        db_ops[1].opcode      = T_Q4OCR_DB_CONCAT;
+        db_ops[1].n_inputs    = 5u;
+        db_ops[1].in_slots[0] = 0u;
+        db_ops[1].in_slots[1] = 1u;
+        db_ops[1].in_slots[2] = 0u;
+        db_ops[1].in_slots[3] = 1u;
+        db_ops[1].out_slot    = 1u;
+        db_ops[1].w_idx       = -1; db_ops[1].b_idx = -1;
+    } else if (cfg->bad_db_op_mode == 6) {
+        /* CONV_TRANSPOSE with huge pad_h causing underflow */
+        db_ops[0].opcode = T_Q4OCR_DB_CONV_TRANSPOSE;
+        db_ops[0].kh = 2u; db_ops[0].kw = 2u;
+        db_ops[0].sh = 2u; db_ops[0].sw = 2u;
+        db_ops[0].pad_h = 200u;
+        db_ops[0].w_idx = db_w2_idx;
+        db_ops[0].out_c = 1u;
+    }
+
+    /* Alphabet: ["a", "b", "c"] */
+    const uint32_t a_offs[4] = { 0u, 1u, 2u, 3u };
+    const char     a_pool[3] = { 'a', 'b', 'c' };
+    const uint32_t a_bytes   = (uint32_t)(sizeof(a_offs) + sizeof(a_pool));
+
+    const uint64_t off_alpha   = sizeof(t_q4ocr_header_t);
+    const uint64_t off_tensors = (off_alpha + a_bytes + 7ULL) & ~7ULL;
+    const uint64_t off_dbops   = (off_tensors + (uint64_t)NT * sizeof(t_q4ocr_tensor_desc_t) + 7ULL) & ~7ULL;
+    const uint64_t off_data    = (off_dbops + (uint64_t)n_db_ops * sizeof(t_q4ocr_db_op_t) + 63ULL) & ~63ULL;
+    const uint64_t body_bytes  = off_data + data_cursor;
+    const uint64_t total_bytes = body_bytes + T_Q4OCR_SHA256_BYTES;
+
+    uint8_t *file = (uint8_t *)calloc(1u, (size_t)total_bytes);
+    if (!file) return false;
+
+    t_q4ocr_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, T_Q4OCR_MAGIC_STR, 8u);
+    hdr.version           = T_Q4OCR_VERSION_1;
+    hdr.flags             = T_Q4OCR_FLAG_HAS_READER | T_Q4OCR_FLAG_HAS_DBNET |
+                            (cfg->omit_sha256_flag ? 0u : T_Q4OCR_FLAG_HAS_SHA256);
+    hdr.total_file_bytes  = total_bytes;
+    hdr.line_height       = LH;
+    hdr.max_width         = 128u;
+    hdr.pad_right         = 4u;
+    hdr.d_model           = D;
+    hdr.n_heads           = NH;
+    hdr.n_layers          = NL;
+    hdr.ffn_dim           = FFN;
+    hdr.n_classes         = NC;
+    hdr.pos_kernel        = 9u;
+    hdr.ln_eps            = 1e-5f;
+    hdr.db_long_side      = 32u;
+    hdr.db_threshold      = 0.3f;
+    hdr.db_box_threshold  = 0.6f;
+    hdr.db_unclip_ratio   = 1.5f;
+    hdr.db_min_size       = 3u;
+    hdr.db_max_candidates = 100u;
+    hdr.db_mean[0] = 0.0f; hdr.db_mean[1] = 0.0f; hdr.db_mean[2] = 0.0f;
+    hdr.db_std[0]  = 1.0f; hdr.db_std[1]  = cfg->db_std1; hdr.db_std[2] = 1.0f;
+    hdr.db_num_slots      = cfg->db_num_slots;
+    hdr.db_output_slot    = cfg->db_output_slot;
+    hdr.alphabet_offset   = off_alpha;
+    hdr.alphabet_count    = 3u;
+    hdr.alphabet_bytes    = a_bytes;
+    hdr.tensors_offset    = off_tensors;
+    hdr.tensor_count      = NT;
+    hdr.db_ops_offset     = off_dbops;
+    hdr.db_op_count       = n_db_ops;
+    hdr.payload_offset    = off_data;
+    hdr.payload_bytes     = data_cursor;
+
+    for (uint32_t i = 0u; i < NT; i++) descs[i].data_off += off_data;
+
+    /* Populate specific weights to test FP32 residual skip (add_to_c == true):
+     * proj.b[0]=5.0 survives out_proj & lin2 residual skips -> head.w[1,0]=5.0 -> class 1 ("a")! */
+    float *proj_b = (float *)(file + descs[proj_b_idx].data_off);
+    proj_b[0] = 5.0f;
+    float *norm_w = (float *)(file + descs[norm_w_idx].data_off);
+    float *n1_w   = (float *)(file + descs[e0_n1w_idx].data_off);
+    float *n2_w   = (float *)(file + descs[e0_n2w_idx].data_off);
+    for (uint32_t d = 0u; d < D; d++) { norm_w[d] = 1.0f; n1_w[d] = 1.0f; n2_w[d] = 1.0f; }
+    float *head_w = (float *)(file + descs[head_w_idx].data_off);
+    head_w[1u * D + 0u] = 5.0f;
+
+    memcpy(file, &hdr, sizeof(hdr));
+    memcpy(file + off_alpha, a_offs, sizeof(a_offs));
+    memcpy(file + off_alpha + sizeof(a_offs), a_pool, sizeof(a_pool));
+    memcpy(file + off_tensors, descs, (size_t)NT * sizeof(t_q4ocr_tensor_desc_t));
+    memcpy(file + off_dbops, db_ops, (size_t)n_db_ops * sizeof(t_q4ocr_db_op_t));
+
+    q4_ocr_sha256(file, (size_t)body_bytes, file + body_bytes);
+
+    FILE *fp = fopen(path, "wb");
+    bool ok = false;
+    if (fp) {
+        ok = (fwrite(file, 1u, (size_t)total_bytes, fp) == (size_t)total_bytes);
+        fclose(fp);
+    }
+    free(file);
+    return ok;
+}
+
+static void test_v301_hardening_and_fixes(void) {
+    printf("[test] 4f. Hardening & Audit Fixes (#83, #98, #107, #109, #119, #124, #128)...\n");
+
+    /* 4f-1. #83: Caller-supplied unsupported ARM64 backend clamping in math/pack/conv2d */
+    {
+        const uint32_t M = 8u, N = 16u, K = 32u;
+        float A[8 * 32], bsc[16], bias[16], Y_ref[8 * 16], Y_i8mm[8 * 16], Y_sdot[8 * 16], Y_bad[8 * 16];
+        int8_t B[16 * 32];
+        for (uint32_t i = 0u; i < M * K; i++) A[i] = sinf((float)i * 0.19f);
+        for (uint32_t n = 0u; n < N; n++) {
+            bsc[n] = 0.02f; bias[n] = -0.1f * (float)n;
+            for (uint32_t k = 0u; k < K; k++) B[n * K + k] = (int8_t)(((int)(n * 7u + k * 13u) % 200) - 100);
+        }
+        const size_t pb = q4_ocr_q8_packed_bytes(Q4_OCR_BACKEND_ARM64_I8MM, N, K);
+        int8_t *pbuf = pb ? (int8_t *)calloc(pb, 1u) : NULL;
+        q4_ocr_q8_pack_weights(Q4_OCR_BACKEND_ARM64_I8MM, B, N, K, pbuf);
+        int r0 = q4_ocr_gemm_i8_f32_ex(NULL, Q4_OCR_BACKEND_SCALAR, A, B, NULL, bsc, NULL, bias, Y_ref,
+                                       M, N, K, N, Q4_OCR_ACT_NONE, false, NULL, 0u, NULL, 0u);
+        int r1 = q4_ocr_gemm_i8_f32_ex(NULL, Q4_OCR_BACKEND_ARM64_I8MM, A, B, pbuf, bsc, NULL, bias, Y_i8mm,
+                                       M, N, K, N, Q4_OCR_ACT_NONE, false, NULL, 0u, NULL, 0u);
+        int r2 = q4_ocr_gemm_i8_f32_ex(NULL, Q4_OCR_BACKEND_ARM64_SDOT, A, B, NULL, bsc, NULL, bias, Y_sdot,
+                                       M, N, K, N, Q4_OCR_ACT_NONE, false, NULL, 0u, NULL, 0u);
+        int r3 = q4_ocr_gemm_i8_f32_ex(NULL, (q4_ocr_backend_t)99, A, B, NULL, bsc, NULL, bias, Y_bad,
+                                       M, N, K, N, Q4_OCR_ACT_NONE, false, NULL, 0u, NULL, 0u);
+        float max_d = 0.0f;
+        for (uint32_t i = 0u; i < M * N; i++) {
+            float d1 = fabsf(Y_ref[i] - Y_i8mm[i]);
+            float d2 = fabsf(Y_ref[i] - Y_sdot[i]);
+            float d3 = fabsf(Y_ref[i] - Y_bad[i]);
+            if (d1 > max_d) max_d = d1;
+            if (d2 > max_d) max_d = d2;
+            if (d3 > max_d) max_d = d3;
+        }
+        free(pbuf);
+        CHECK(r0 == Q4_OCR_OK && r1 == Q4_OCR_OK && r2 == Q4_OCR_OK && r3 == Q4_OCR_OK && max_d < 1e-4f,
+              "#83 unsupported ARM64 I8MM/SDOT/invalid backend clamps safely to detected CPU backend");
+    }
+
+    /* 4f-2. #119§1: BiDi Latin Extended Additional (ḥamza), CJK, Hangul, Indic, LRM & RLM */
+    {
+        const char *s_lat = "محمد ḥamza";
+        char *v_lat = q4_ocr_bidi_visual_from_logical(s_lat, -1);
+        char *l_lat = v_lat ? q4_ocr_bidi_logical_from_visual(v_lat) : NULL;
+        CHECK(v_lat && l_lat && strcmp(v_lat, "ḥamza دمحم") == 0 && strcmp(l_lat, s_lat) == 0,
+              "#119§1 BiDi U+1E00..U+1EFF ('محمد ḥamza') stays LTR in visual order & round-trips");
+        free(v_lat); free(l_lat);
+
+        const char *s_cjk = "محمد 東京";
+        char *v_cjk = q4_ocr_bidi_visual_from_logical(s_cjk, -1);
+        char *l_cjk = v_cjk ? q4_ocr_bidi_logical_from_visual(v_cjk) : NULL;
+        CHECK(v_cjk && l_cjk && strcmp(v_cjk, "東京 دمحم") == 0 && strcmp(l_cjk, s_cjk) == 0,
+              "#119§1 BiDi CJK ('محمد 東京') stays LTR in visual order & round-trips");
+        free(v_cjk); free(l_cjk);
+
+        const char *s_lrm = "محمد \xE2\x80\x8E" "123-\xE2\x80\x8E" "456";
+        char *v_lrm = q4_ocr_bidi_visual_from_logical(s_lrm, -1);
+        char *l_lrm = v_lrm ? q4_ocr_bidi_logical_from_visual(v_lrm) : NULL;
+        const char *p123 = v_lrm ? strstr(v_lrm, "123") : NULL;
+        const char *p456 = v_lrm ? strstr(v_lrm, "456") : NULL;
+        CHECK(v_lrm && l_lrm && p123 && p456 && p123 < p456 && strcmp(l_lrm, s_lrm) == 0,
+              "#119§1 BiDi LRM U+200E keeps '123-456' in LTR order inside Arabic paragraph & round-trips");
+        free(v_lrm); free(l_lrm);
+
+        const char *s_multi[] = { "محمد 한글", "محمد नमस्ते", "محمد ไทย", "محمد Հայ", "محمد ქარ" };
+        bool all_ok = true;
+        for (size_t i = 0u; i < 5u; i++) {
+            char *vv = q4_ocr_bidi_visual_from_logical(s_multi[i], -1);
+            char *ll = vv ? q4_ocr_bidi_logical_from_visual(vv) : NULL;
+            if (!vv || !ll || strcmp(ll, s_multi[i]) != 0 || strstr(vv, "دمحم") == NULL) all_ok = false;
+            free(vv); free(ll);
+        }
+        CHECK(all_ok, "#119§1 BiDi Hangul/Devanagari/Thai/Armenian/Georgian classify as BT_L & round-trip");
+
+        /* Visual cluster grouping keeps combining marks AFTER base letter for PDF Tj */
+        char *vc = q4_ocr_bidi_visual_clusters_from_logical("بِسْمِ 2026", -1);
+        CHECK(vc != NULL && strcmp(vc, "2026 مِسْبِ") == 0,
+              "#89 q4_ocr_bidi_visual_clusters_from_logical keeps marks after base & digits LTR");
+        free(vc);
+    }
+
+    /* 4f-3. #109§4 / #119§4: JSON escapes supplementary UTF-8 as surrogate pairs & replaces invalid UTF-8 */
+    {
+        static const char k_sup[] = "book \xF0\x9F\x93\x96 bad \xF7\xBF\xBF\xBF \xC0\xAF ok";
+        q4_ocr_page_result_t pg;
+        memset(&pg, 0, sizeof(pg));
+        pg.text = (char *)k_sup;
+        pg.backend = "cpu_scalar";
+        char *js = q4_ocr_format_page_json(&pg);
+        bool has_raw_high = false;
+        if (js) {
+            for (const unsigned char *p = (const unsigned char *)js; *p; p++) {
+                if (*p >= 0xF0u) has_raw_high = true;
+            }
+        }
+        CHECK(js != NULL && strstr(js, "\\ud83d\\udcd6") != NULL &&
+              strstr(js, "\\ufffd") != NULL && !has_raw_high,
+              "#109§4/#119§4 JSON escapes U+1F4D6 as \\ud83d\\udcd6 & replaces invalid UTF-8 with \\ufffd");
+        free(js);
+    }
+
+    /* 4f-4. #107§2 / #119§3: PNG 1/2/4-bit, PLTE+tRNS, Adam7, bomb cap, FDICT, CRC-32, >64MP */
+    {
+        uint8_t png[4096], zbuf[2048];
+        uint8_t *dec = NULL; uint32_t dw = 0u, dh = 0u;
+
+        /* 1-bit grayscale 5x2: row0 bits 10101 -> 255,0,255,0,255; row1 bits 01010 -> 0,255,0,255,0 */
+        const uint8_t raw1[4] = { 0u, 0xA8u, 0u, 0x50u };
+        size_t zl = zlib_store_raw(raw1, sizeof(raw1), zbuf);
+        size_t pl = build_test_png_raw_idat(png, 5u, 2u, 1u, 0u, 0u, NULL, 0u, NULL, 0u, zbuf, (uint32_t)zl);
+        int rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        CHECK(rc == Q4_OCR_OK && dec && dw == 5u && dh == 2u &&
+              dec[0] == 255u && dec[4] == 0u && dec[8] == 255u && dec[16] == 255u &&
+              dec[20] == 0u && dec[24] == 255u,
+              "#119§3 1-bit grayscale PNG decodes exact pixel values");
+        free(dec); dec = NULL;
+
+        /* 2-bit grayscale 4x1: vals 0,1,2,3 -> byte 0x1B -> 0, 85, 170, 255 */
+        const uint8_t raw2[2] = { 0u, 0x1Bu };
+        zl = zlib_store_raw(raw2, sizeof(raw2), zbuf);
+        pl = build_test_png_raw_idat(png, 4u, 1u, 2u, 0u, 0u, NULL, 0u, NULL, 0u, zbuf, (uint32_t)zl);
+        rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        CHECK(rc == Q4_OCR_OK && dec && dw == 4u && dh == 1u &&
+              dec[0] == 0u && dec[4] == 85u && dec[8] == 170u && dec[12] == 255u,
+              "#119§3 2-bit grayscale PNG decodes exact 0/85/170/255 levels");
+        free(dec); dec = NULL;
+
+        /* 4-bit palette (type 3) + tRNS: idx 0 transparent -> white, idx 1=(200,10,20), idx 2=(10,200,30) */
+        const uint8_t plte[12] = { 0u,0u,0u, 200u,10u,20u, 10u,200u,30u, 40u,50u,220u };
+        const uint8_t trns[1]  = { 0u };
+        const uint8_t raw4[3]  = { 0u, 0x01u, 0x23u }; /* pixels 0, 1, 2, 3 */
+        zl = zlib_store_raw(raw4, sizeof(raw4), zbuf);
+        pl = build_test_png_raw_idat(png, 4u, 1u, 4u, 3u, 0u, plte, sizeof(plte), trns, sizeof(trns), zbuf, (uint32_t)zl);
+        rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        CHECK(rc == Q4_OCR_OK && dec && dw == 4u && dh == 1u &&
+              dec[0] == 255u && dec[1] == 255u && dec[2] == 255u &&
+              dec[4] == 200u && dec[5] == 10u  && dec[6] == 20u  &&
+              dec[8] == 10u  && dec[9] == 200u && dec[10] == 30u &&
+              dec[12] == 40u && dec[13] == 50u && dec[14] == 220u,
+              "#119§3 4-bit palette PNG with PLTE + tRNS decodes & composites transparent entry to white");
+        free(dec); dec = NULL;
+
+        /* Adam7 interlaced 8-bit RGB 9x9 exact pixel match */
+        uint8_t expect_rgb[9 * 9 * 3];
+        for (uint32_t y = 0u; y < 9u; y++) {
+            for (uint32_t x = 0u; x < 9u; x++) {
+                expect_rgb[(y * 9u + x) * 3u + 0u] = (uint8_t)(x * 25u + 10u);
+                expect_rgb[(y * 9u + x) * 3u + 1u] = (uint8_t)(y * 25u + 5u);
+                expect_rgb[(y * 9u + x) * 3u + 2u] = (uint8_t)((x + y) * 12u);
+            }
+        }
+        static const uint32_t a7x0[7] = { 0,4,0,2,0,1,0 }, a7xs[7] = { 8,8,4,4,2,2,1 };
+        static const uint32_t a7y0[7] = { 0,0,4,0,2,0,1 }, a7ys[7] = { 8,8,8,4,4,2,2 };
+        uint8_t a7raw[1024]; size_t a7pos = 0u;
+        for (int pass = 0; pass < 7; pass++) {
+            if (9u <= a7x0[pass] || 9u <= a7y0[pass]) continue;
+            for (uint32_t y = a7y0[pass]; y < 9u; y += a7ys[pass]) {
+                a7raw[a7pos++] = 0u; /* filter None */
+                for (uint32_t x = a7x0[pass]; x < 9u; x += a7xs[pass]) {
+                    memcpy(a7raw + a7pos, expect_rgb + (y * 9u + x) * 3u, 3u);
+                    a7pos += 3u;
+                }
+            }
+        }
+        zl = zlib_store_raw(a7raw, a7pos, zbuf);
+        pl = build_test_png_raw_idat(png, 9u, 9u, 8u, 2u, 1u, NULL, 0u, NULL, 0u, zbuf, (uint32_t)zl);
+        rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        bool a7_ok = (rc == Q4_OCR_OK && dec != NULL && dw == 9u && dh == 9u);
+        if (a7_ok) {
+            for (size_t i = 0u; i < 81u; i++) {
+                if (dec[i * 4u + 0u] != expect_rgb[i * 3u + 0u] ||
+                    dec[i * 4u + 1u] != expect_rgb[i * 3u + 1u] ||
+                    dec[i * 4u + 2u] != expect_rgb[i * 3u + 2u]) { a7_ok = false; break; }
+            }
+        }
+        CHECK(a7_ok, "#119§3 Adam7 interlaced 9x9 RGB PNG decodes 100% pixel-exact");
+        free(dec); dec = NULL;
+
+        /* Decompression bomb: 1x1 RGB PNG whose deflate stream tries to emit >128 KB */
+        zbuf[0] = 0x78u; zbuf[1] = 0x01u;
+        t_bitw_t bw = { zbuf, 2u, 0u, 0 };
+        t_bw_lsb(&bw, 1u, 1); /* BFINAL=1 */
+        t_bw_lsb(&bw, 1u, 2); /* BTYPE=01 (fixed Huffman) */
+        t_bw_rev(&bw, 0x30u, 8); /* literal 0x00 */
+        for (int k = 0; k < 500; k++) {
+            t_bw_rev(&bw, 0xC5u, 8); /* sym 285 -> length 258 */
+            t_bw_rev(&bw, 0u, 5);    /* dist code 0 -> dist 1 */
+        }
+        t_bw_rev(&bw, 0u, 7); /* EOB sym 256 */
+        if (bw.bc > 0) zbuf[bw.pos++] = (uint8_t)(bw.bb & 0xFFu);
+        wr_be32_buf(zbuf + bw.pos, 0x00000001u); bw.pos += 4u;
+        pl = build_test_png_raw_idat(png, 1u, 1u, 8u, 2u, 0u, NULL, 0u, NULL, 0u, zbuf, (uint32_t)bw.pos);
+        rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        CHECK(rc != Q4_OCR_OK && dec == NULL,
+              "#107§2/#119§3 PNG decompression bomb rejected cleanly by inflate max_out_len cap");
+        free(dec); dec = NULL;
+
+        /* zlib FDICT flag (0x78 0xBB: valid mod-31 header with FDICT bit set) must be rejected */
+        const uint8_t fdict_z[12] = { 0x78u, 0xBBu, 0u,0u,0u,0u, 0x01u, 0x00u,0x00u,0xFFu,0xFFu, 0u };
+        pl = build_test_png_raw_idat(png, 1u, 1u, 8u, 0u, 0u, NULL, 0u, NULL, 0u, fdict_z, sizeof(fdict_z));
+        rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        CHECK(rc == Q4_OCR_ERR_FORMAT && dec == NULL,
+              "#119§3 PNG zlib FDICT preset dictionary stream rejected cleanly");
+
+        /* Corrupted PNG chunk CRC-32 rejected cleanly */
+        zl = zlib_store_raw(raw2, sizeof(raw2), zbuf);
+        pl = build_test_png_raw_idat(png, 4u, 1u, 2u, 0u, 0u, NULL, 0u, NULL, 0u, zbuf, (uint32_t)zl);
+        png[pl - 13u] ^= 0x01u; /* flip 1 bit in IDAT CRC */
+        rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        CHECK(rc == Q4_OCR_ERR_FORMAT && dec == NULL,
+              "#119§3 PNG with corrupted chunk CRC-32 rejected cleanly");
+
+        /* >64MP IHDR dimensions rejected before allocating */
+        pl = build_test_png_raw_idat(png, 10000u, 10000u, 8u, 2u, 0u, NULL, 0u, NULL, 0u, zbuf, (uint32_t)zl);
+        rc = q4_ocr_decode_png_mem(png, pl, &dec, &dw, &dh);
+        CHECK(rc == Q4_OCR_ERR_FORMAT && dec == NULL,
+              "#119§3 PNG exceeding 64MP total-pixel cap rejected cleanly before allocation");
+    }
+
+    /* 4f-5. #119§3 / #128§2: JPEG SOS order, SOF1, gray 1x1 MCU, dup IDs, truncated scan */
+    {
+        uint8_t j1[512], j2[512], jsof1[512], jgray[512], jdup1[512], jdup2[512];
+        const uint8_t ids123[3] = { 1u, 2u, 3u }, ids321[3] = { 3u, 2u, 1u }, hv11[3] = { 0x11u, 0x11u, 0x11u };
+        const int32_t dc123[3]  = { 0, 320, -320 }, dc321[3] = { -320, 320, 0 };
+        size_t l1    = build_test_jpeg_8x8(j1,    0xC0u, 3u, ids123, hv11, ids123, dc123);
+        size_t l2    = build_test_jpeg_8x8(j2,    0xC0u, 3u, ids123, hv11, ids321, dc321);
+        size_t lsof1 = build_test_jpeg_8x8(jsof1, 0xC1u, 3u, ids123, hv11, ids123, dc123);
+        const uint8_t g_id[3] = { 1u, 0u, 0u }, g_hv22[3] = { 0x22u, 0u, 0u };
+        const int32_t g_dc[3] = { 320, 0, 0 };
+        size_t lgray = build_test_jpeg_8x8(jgray, 0xC0u, 1u, g_id, g_hv22, g_id, g_dc);
+        const uint8_t dup_ids[3] = { 1u, 1u, 3u };
+        size_t ldup1 = build_test_jpeg_8x8(jdup1, 0xC0u, 3u, dup_ids, hv11, ids123, dc123);
+        size_t ldup2 = build_test_jpeg_8x8(jdup2, 0xC0u, 3u, ids123, hv11, dup_ids, dc123);
+
+        uint8_t *r1 = NULL, *r2 = NULL, *rs1 = NULL, *rg = NULL, *rb = NULL;
+        uint32_t w1 = 0u, h1 = 0u, w2 = 0u, h2 = 0u, ws1 = 0u, hs1 = 0u, wg = 0u, hg = 0u, wb = 0u, hb = 0u;
+        int e1    = q4_ocr_decode_jpeg_mem(j1, l1, &r1, &w1, &h1);
+        int e2    = q4_ocr_decode_jpeg_mem(j2, l2, &r2, &w2, &h2);
+        int es1   = q4_ocr_decode_jpeg_mem(jsof1, lsof1, &rs1, &ws1, &hs1);
+        int eg    = q4_ocr_decode_jpeg_mem(jgray, lgray, &rg, &wg, &hg);
+        int ed1   = q4_ocr_decode_jpeg_mem(jdup1, ldup1, &rb, &wb, &hb);
+        int ed2   = q4_ocr_decode_jpeg_mem(jdup2, ldup2, &rb, &wb, &hb);
+        int etr   = q4_ocr_decode_jpeg_mem(j1, l1 - 4u, &rb, &wb, &hb); /* truncated mid-scan */
+
+        CHECK(e1 == Q4_OCR_OK && e2 == Q4_OCR_OK && r1 && r2 &&
+              w1 == 8u && h1 == 8u && memcmp(r1, r2, 8u * 8u * 4u) == 0 &&
+              abs((int)r1[0] - 72) <= 2 && abs((int)r1[1] - 143) <= 2 && abs((int)r1[2] - 199) <= 2,
+              "#119§3/#128§2 JPEG SOS [3,2,1] decodes identical RGB pixels to SOS [1,2,3]");
+        CHECK(es1 == Q4_OCR_OK && rs1 && memcmp(r1, rs1, 8u * 8u * 4u) == 0,
+              "#128§2 Extended sequential SOF1 (0xC1) JPEG decodes identically to SOF0");
+        CHECK(eg == Q4_OCR_OK && rg && wg == 8u && hg == 8u && abs((int)rg[0] - 168) <= 2,
+              "#128§2 Grayscale JPEG with h=2,v=2 decodes as 1x1 MCU per ITU-T T.81 §A.2.2");
+        CHECK(ed1 == Q4_OCR_ERR_FORMAT && ed2 == Q4_OCR_ERR_FORMAT && etr == Q4_OCR_ERR_FORMAT,
+              "#119§3/#128§2 JPEG rejects duplicate SOF/SOS IDs & truncated bitstreams with Q4_OCR_ERR_FORMAT");
+        free(r1); free(r2); free(rs1); free(rg);
+    }
+
+    /* 4f-6. #107 (--line nuqat preservation) & #98 (dark-theme #1E1E24 normalization) */
+    {
+        /* #107: 400x64 single-line crop with detached 2x2 descending ي dots separated by 6px gap */
+        const uint32_t LW = 400u, LH = 64u;
+        uint8_t *line_img = (uint8_t *)malloc((size_t)LW * LH);
+        memset(line_img, 250, (size_t)LW * LH);
+        for (uint32_t y = 18u; y < 42u; y++) {
+            for (uint32_t x = 40u; x < 360u; x++) line_img[(size_t)y * LW + x] = 20u;
+        }
+        /* Two 2x2 descending ي dots at y=48..50 (6px white gap below body y=42) */
+        for (uint32_t y = 48u; y < 50u; y++) {
+            line_img[(size_t)y * LW + 180u] = 15u; line_img[(size_t)y * LW + 181u] = 15u;
+            line_img[(size_t)y * LW + 186u] = 15u; line_img[(size_t)y * LW + 187u] = 15u;
+        }
+        q4_ocr_gray_crop_t *crops = NULL;
+        uint32_t nc = 0u;
+        int rc = q4_ocr_extract_line_crops(line_img, LW, LH, false, NULL, 0u, &crops, &nc);
+        bool dots_present = false;
+        if (rc == Q4_OCR_OK && nc == 1u && crops[0].box.y1 >= 52.0f) {
+            for (uint32_t y = crops[0].h / 2u; y < crops[0].h; y++) {
+                uint32_t dark = 0u;
+                for (uint32_t x = 0u; x < crops[0].w; x++) {
+                    if (crops[0].gray[(size_t)y * crops[0].w + x] < 80u) dark++;
+                }
+                if (dark >= 2u && dark <= 10u) dots_present = true;
+            }
+        }
+        CHECK(rc == Q4_OCR_OK && nc == 1u && crops[0].box.y1 >= 52.0f && dots_present,
+              "#107 --line crop preserves 2x2 descending Arabic ي nuqat dots across vertical gap with padding");
+        q4_ocr_free_gray_crops(crops, nc);
+        free(line_img);
+
+        /* #98: Dark-theme #1E1E24 (luma 30) background + light text (luma 210) -> white bg >=250, dark ink <=20 */
+        const uint32_t DW = 160u, DH = 64u;
+        uint8_t *dark = (uint8_t *)malloc((size_t)DW * DH);
+        uint8_t *norm = (uint8_t *)malloc((size_t)DW * DH);
+        uint8_t *pcrop = (uint8_t *)malloc((size_t)DW * DH);
+        memset(dark, 30, (size_t)DW * DH);
+        for (uint32_t y = 20u; y < 44u; y++) {
+            for (uint32_t x = 30u; x < 130u; x += 4u) {
+                dark[(size_t)y * DW + x] = 210u;
+                dark[(size_t)y * DW + x + 1u] = 210u;
+            }
+        }
+        int r_nc = q4_ocr_normalize_contrast(dark, DW, DH, true, norm);
+        q4_ocr_page_norm_t pn;
+        int r_pn = q4_ocr_page_norm_init(dark, DW, DH, true, &pn);
+        if (r_pn == Q4_OCR_OK) q4_ocr_page_norm_apply_crop(&pn, dark, 0u, 0u, DW, DH, pcrop);
+        CHECK(r_nc == Q4_OCR_OK && norm[0] >= 250u && norm[(size_t)24u * DW + 30u] <= 20u &&
+              r_pn == Q4_OCR_OK && pn.invert_dark && pn.stretch &&
+              pcrop[0] >= 250u && pcrop[(size_t)24u * DW + 30u] <= 20u,
+              "#98 dark-theme #1E1E24 gentle normalization white-levels bg (>=250) & crisp ink (<=20)");
+        q4_ocr_page_norm_free(&pn);
+        free(dark); free(norm); free(pcrop);
+    }
+
+    /* 4f-7. #124: All malformed .q4ocr validation checks + live FP32 residual skip test */
+    {
+        const char *p_mod = "/tmp/q4ocr_test_synth_124.q4ocr";
+        synth_q4ocr_cfg_t cfg = { false, 4u, 1u, 1.0f, false, 0 };
+        bool wrote = write_synth_q4ocr(p_mod, &cfg);
+        q4_ocr_engine_t *eng = NULL;
+        int rc = wrote ? q4_ocr_init(p_mod, 2, &eng) : Q4_OCR_ERR_IO;
+        CHECK(rc == Q4_OCR_OK && eng != NULL, "#124 valid synthetic FP32 .q4ocr loads cleanly");
+
+        if (rc == Q4_OCR_OK && eng) {
+            /* Test live FP32 residual skip (add_to_c == true in run_linear_ex)! */
+            uint8_t rgba[64 * 16 * 4];
+            memset(rgba, 255, sizeof(rgba));
+            for (uint32_t y = 4u; y < 12u; y++) {
+                for (uint32_t x = 10u; x < 54u; x++) {
+                    rgba[(y * 64u + x) * 4u + 0u] = 10u;
+                    rgba[(y * 64u + x) * 4u + 1u] = 10u;
+                    rgba[(y * 64u + x) * 4u + 2u] = 10u;
+                }
+            }
+            q4_ocr_line_result_t lr;
+            double ms = 0.0;
+            int lrc = q4_ocr_recognize_line_rgba(eng, rgba, 64u, 16u, &lr, &ms);
+            CHECK(lrc == Q4_OCR_OK && lr.text != NULL && strcmp(lr.text, "a") == 0 && lr.conf > 0.99f,
+                  "#124 FP32 run_linear_ex(add_to_c=true) accumulates residual skip instead of overwriting Y");
+            q4_ocr_line_result_free(&lr);
+            q4_ocr_destroy(eng);
+            eng = NULL;
+        }
+
+        /* Case 1: missing Q4OCR_FLAG_HAS_SHA256 */
+        cfg = (synth_q4ocr_cfg_t){ true, 4u, 1u, 1.0f, false, 0 };
+        CHECK(write_synth_q4ocr(p_mod, &cfg) && q4_ocr_init(p_mod, 1, &eng) == Q4_OCR_ERR_FORMAT && !eng,
+              "#124 missing Q4OCR_FLAG_HAS_SHA256 rejected fail-closed");
+
+        /* Case 2: db_output_slot >= db_num_slots */
+        cfg = (synth_q4ocr_cfg_t){ false, 4u, 4u, 1.0f, false, 0 };
+        CHECK(write_synth_q4ocr(p_mod, &cfg) && q4_ocr_init(p_mod, 1, &eng) == Q4_OCR_ERR_FORMAT && !eng,
+              "#124 db_output_slot >= db_num_slots rejected cleanly");
+
+        /* Case 3: db_std[1] == 0.0f & NaN */
+        cfg = (synth_q4ocr_cfg_t){ false, 4u, 1u, 0.0f, false, 0 };
+        int r_std0 = write_synth_q4ocr(p_mod, &cfg) ? q4_ocr_init(p_mod, 1, &eng) : Q4_OCR_OK;
+        cfg.db_std1 = NAN;
+        int r_stdn = write_synth_q4ocr(p_mod, &cfg) ? q4_ocr_init(p_mod, 1, &eng) : Q4_OCR_OK;
+        CHECK(r_std0 == Q4_OCR_ERR_FORMAT && r_stdn == Q4_OCR_ERR_FORMAT && !eng,
+              "#124 non-positive / NaN db_std rejected cleanly");
+
+        /* Case 4: undersized reader.pos.w (3 instead of 9 -> previously OOB SEGV at L560) */
+        cfg = (synth_q4ocr_cfg_t){ false, 4u, 1u, 1.0f, true, 0 };
+        CHECK(write_synth_q4ocr(p_mod, &cfg) && q4_ocr_init(p_mod, 1, &eng) == Q4_OCR_ERR_FORMAT && !eng,
+              "#124 undersized reader.pos.w rejected cleanly at init (no OOB SEGV)");
+
+        /* Case 5: malformed DBNet ops (sh=0, conv underflow, ADD mismatch, MUL_CH mismatch, CONCAT OOB, CONVT underflow) */
+        uint8_t pg_rgba[32 * 32 * 4];
+        memset(pg_rgba, 240, sizeof(pg_rgba));
+        bool all_db_rejected = true;
+        for (int mode = 1; mode <= 6; mode++) {
+            cfg = (synth_q4ocr_cfg_t){ false, 4u, 1u, 1.0f, false, mode };
+            if (!write_synth_q4ocr(p_mod, &cfg)) { all_db_rejected = false; break; }
+            q4_ocr_engine_t *e_bad = NULL;
+            int irc = q4_ocr_init(p_mod, 1, &e_bad);
+            if (irc == Q4_OCR_OK && e_bad) {
+                q4_ocr_page_result_t pr;
+                int prc = q4_ocr_recognize_page_rgba(e_bad, pg_rgba, 32u, 32u, false, &pr);
+                if (prc != Q4_OCR_ERR_FORMAT) all_db_rejected = false;
+                q4_ocr_page_result_free(&pr);
+                q4_ocr_destroy(e_bad);
+            } else if (irc != Q4_OCR_ERR_FORMAT) {
+                all_db_rejected = false;
+            }
+        }
+        CHECK(all_db_rejected,
+              "#124 all 6 malformed DBNet op classes (sh=0/underflow/ADD/MUL_CH/CONCAT/CONVT) fail closed with 0 ASan/UBSan errors");
+        (void)remove(p_mod);
+    }
+
+    /* 4f-8. #128 §§1, 4, 5: conv_transpose2d/conv2d guards, softmax cols=0, fast_exp(NaN), width bucket caps */
+    {
+        float dummy_in[16] = { 1.0f }, dummy_w[16] = { 1.0f }, dummy_out[16] = { 0.0f };
+        uint32_t oh = 0u, ow = 0u;
+        int rc_t0 = q4_ocr_conv_transpose2d_ex(NULL, dummy_in, 1u, 0u, 4u, dummy_w, false, NULL, NULL,
+                                               1u, 2u, 2u, 2u, 2u, 0u, 0u, Q4_OCR_ACT_NONE, 0.0f, 0.0f,
+                                               dummy_out, &oh, &ow);
+        int rc_ts = q4_ocr_conv_transpose2d_ex(NULL, dummy_in, 1u, 2u, 2u, dummy_w, false, NULL, NULL,
+                                               1u, 2u, 2u, 0u, 2u, 0u, 0u, Q4_OCR_ACT_NONE, 0.0f, 0.0f,
+                                               dummy_out, &oh, &ow);
+        int rc_tu = q4_ocr_conv_transpose2d_ex(NULL, dummy_in, 1u, 2u, 2u, dummy_w, false, NULL, NULL,
+                                               1u, 2u, 2u, 2u, 2u, 10u, 0u, Q4_OCR_ACT_NONE, 0.0f, 0.0f,
+                                               dummy_out, &oh, &ow);
+        int rc_cu = q4_ocr_conv2d_ex(NULL, Q4_OCR_BACKEND_SCALAR, dummy_in, 1u, 2u, 2u, dummy_w, false,
+                                     NULL, NULL, NULL, NULL, 1u, 9u, 3u, 1u, 1u, 0u, 0u, 1u,
+                                     Q4_OCR_ACT_NONE, 0.0f, 0.0f, NULL, dummy_out, &oh, &ow);
+        CHECK(rc_t0 == Q4_OCR_ERR_ARG && rc_ts == Q4_OCR_ERR_ARG &&
+              rc_tu == Q4_OCR_ERR_ARG && rc_cu == Q4_OCR_ERR_ARG,
+              "#128§1 conv_transpose2d & conv2d reject H_in=0, stride=0 & pad underflow without SIGFPE");
+
+        q4_ocr_softmax_rows(dummy_out, 2u, 0u);
+        q4_ocr_softmax_rows(NULL, 2u, 4u);
+        float nan_in[4] = { NAN, -NAN, 0.0f, 1.0f };
+        float exp_out[4] = { 0.0f };
+        q4_ocr_fast_exp_vec(nan_in, exp_out, 4u);
+        float gelu_nan[2] = { NAN, 1.0f };
+        q4_ocr_apply_act_par(NULL, gelu_nan, 2u, Q4_OCR_ACT_GELU, 0.0f, 0.0f);
+        CHECK(isnan(exp_out[0]) && isnan(exp_out[1]) && fabsf(exp_out[2] - 1.0f) < 1e-4f && isnan(gelu_nan[0]),
+              "#128§1 softmax(cols=0) safe & fast_exp/GELU(NaN) propagate NaN with 0 float-cast-overflow UB");
+
+        /* #128§5: q4_ocr_plan_width_buckets MUST NOT bypass k_max_batch (32) or max_scratch_bytes on is_last_slot */
+        uint32_t widths40[40], ord40[40];
+        for (uint32_t i = 0u; i < 40u; i++) widths40[i] = 128u;
+        q4_ocr_width_bucket_t bks[4];
+        uint32_t nb_cap = q4_ocr_plan_width_buckets(widths40, 40u, 8u, 64u, 256u, 1024u, NULL,
+                                                    Q4_OCR_DSP_MAX_SCRATCH_BYTES, ord40, bks, 1u);
+        uint32_t nb_scr = q4_ocr_plan_width_buckets(widths40, 4u, 8u, 64u, 256u, 1024u, NULL,
+                                                    1024u, ord40, bks, 1u);
+        uint32_t nb_ok  = q4_ocr_plan_width_buckets(widths40, 40u, 8u, 64u, 256u, 1024u, NULL,
+                                                    Q4_OCR_DSP_MAX_SCRATCH_BYTES, ord40, bks, 2u);
+        CHECK(nb_cap == 0u && nb_scr == 0u && nb_ok == 2u &&
+              bks[0].count <= 32u && bks[1].count <= 32u && (bks[0].count + bks[1].count) == 40u,
+              "#128§5 plan_width_buckets strictly enforces k_max_batch<=32 & max_scratch_bytes on is_last_slot");
+
+        char stack_dir[64];
+        snprintf(stack_dir, sizeof(stack_dir), "/tmp/dsp_dir_test");
+        q4_ocr_opts_t dopts;
+        q4_ocr_opts_default(&dopts);
+        dopts.dsp_lib_dir = stack_dir;
+        q4_ocr_dsp_ctx_t *dctx = q4_ocr_dsp_create(&dopts);
+        memset(stack_dir, 'X', sizeof(stack_dir));
+        CHECK(dctx != NULL, "#128§5 q4_ocr_dsp_create owns dsp_lib_dir copy cleanly");
+        q4_ocr_dsp_destroy(dctx);
+    }
 }
 
 int main(void) {
@@ -1974,6 +3012,7 @@ int main(void) {
     test_hybrid_dsp_reader_bridge();
     test_ocr03_waraqa_and_nuqta_prs();
     test_ocr04_searchable_arabic_pdf();
+    test_v301_hardening_and_fixes();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

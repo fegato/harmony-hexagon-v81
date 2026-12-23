@@ -78,6 +78,22 @@ void     q4_img_sha256_init(q4_img_sha256_ctx_t *ctx);
 void     q4_img_sha256_update(q4_img_sha256_ctx_t *ctx, const void *data, size_t len);
 void     q4_img_sha256_final(q4_img_sha256_ctx_t *ctx, uint8_t out_digest[32]);
 void     q4_img_sha256_buf(const void *data, size_t len, uint8_t out_digest[32]);
+void     q4_img_compute_file_sha256(const q4_img_header_t *hdr,
+                                    const uint8_t *payload,
+                                    size_t payload_len,
+                                    uint8_t out_sha[32]);
+int      q4_img_utf16_to_utf8(const uint16_t *u16,
+                              size_t u16_len,
+                              char *out_utf8,
+                              size_t out_cap,
+                              size_t *out_len);
+bool     q4_img_verify_cache_resolve_dir(const char *dit_path,
+                                         char *out_dir,
+                                         size_t out_cap,
+                                         bool create_if_missing);
+bool     q4_img_verify_cache_check(const char *cache_dir, const char *pack_path);
+bool     q4_img_verify_cache_record(const char *cache_dir, const char *pack_path);
+bool     q4_img_ocl_resolve_cache_dir(char *out_dir, size_t out_cap);
 uint32_t q4_img_crc32(uint32_t crc_init, const uint8_t *data, size_t len);
 float    q4_img_bf16_to_f32(uint16_t b);
 uint16_t q4_img_f32_to_bf16(float f);
@@ -877,6 +893,13 @@ void q4_img_ming_route_tokens(const float *h_buf,        /* [n_tok, dim] */
                               uint32_t dim,
                               uint16_t *out_eidx,        /* [n_tok, 8] */
                               float *out_ew);            /* [n_tok, 8] */
+int  q4_img_bpe_encode_segment(const char *tokenizer_json_path,
+                               const char *text,
+                               bool qwen_ws_nl_regex,
+                               bool allow_special,
+                               int32_t *out_ids,
+                               uint32_t max_ids,
+                               uint32_t *out_count);
 int  q4_img_bpe_encode_ex(const char *tokenizer_json_path,
                           const char *prompt,
                           bool qwen_ws_nl_regex,
@@ -1095,7 +1118,7 @@ typedef struct q4_img_gen_req {
     const char        *load_stage_dir;      /* optional dir to load stage f32 bins */
     /* Additive v1.5.1/v1.5.2 speed controls (0=safe default) */
     int32_t            dit_cache_mb;    /* <=0: Path A 2-slab default, >0: Path B MiB cap */
-    float              fbcache_thresh;  /* 0.0f: default 0.08f, <0: off, >0: explicit thresh */
+    float              fbcache_thresh;  /* <=0.0f: off by default (#91), >0: explicit rel_L1 thresh */
     bool               disable_gpu_vae; /* false: try Adreno OpenCL WanVAE w/ DSP/CPU fallback */
     /* Additive v2.1 step-boundary preemption & VTCM yield/resume hooks (all optional, NULL/0=off) */
     q4_img_step_boundary_cb step_boundary_cb;

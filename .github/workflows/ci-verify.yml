@@ -25,20 +25,26 @@ jobs:
     name: Hygiene, Ledger, Static Auditors & Vulkan SPIR-V Guardrails
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
-      - name: Run release-gate & static ASM auditor self-tests
+      - name: Run release-gate, static ASM auditor & tools regression unit tests
         run: |
           python3 -B tests/run_v30_release_gate.py --selftest
           python3 -B tests/run_v20_release_gate.py --selftest
           python3 -B tests/check_asm.py --self-test
+          python3 -B tools/q4_fastpush.py --selftest
+          python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
 
       - name: Run v3.0 repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
         run: |
@@ -101,9 +107,13 @@ jobs:
     name: DSP Golden Reference Unit Suite (test_golden_host)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Build & run dsp/tests_sim/test_golden_host (--unit-only, parallel single-pass)
         run: |
@@ -137,12 +147,16 @@ jobs:
           ./dsp/build/test_golden_host --unit-only
 
   host-c11-units:
-    name: Host C11 Unit Suites (All 5 Pillars + Formal Contracts)
+    name: Host C11 Unit Suites (All 5 Pillars + Formal Contracts + Static Analyzer)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Verify host toolchains
         run: |
@@ -150,15 +164,15 @@ jobs:
           clang --version | head -n 1
           python3 --version
 
-      - name: Build & run all 5 Host C11 Unit Suites (with gdb crash backtrace on failure)
+      - name: Build & run all 5 Host C11 Unit Suites (argv-safe, zero eval)
         run: |
           set -euo pipefail
           run_suite() {
             local name="$1"
-            local build_cmd="$2"
-            local bin="$3"
-            echo "=== [${name}] ${build_cmd} ==="
-            eval "${build_cmd}"
+            local bin="$2"
+            shift 2
+            echo "=== [${name}] $* ==="
+            "$@"
             set +e
             "${bin}"
             local rc=$?
@@ -176,44 +190,49 @@ jobs:
             return 0
           }
           fail=0
-          run_suite "LLM Host"        "bash src/build_host.sh cpu"               "./src/build/test_host_unit"         || fail=1
-          run_suite "Image Studio"    "bash src_img/build_img_host.sh cpu"       "./src_img/build/test_img_host_unit" || fail=1
-          run_suite "Waraqa OCR"      "bash src_ocr/build_ocr_host.sh cpu"       "./src_ocr/build/test_ocr_unit"      || fail=1
-          run_suite "Full-Duplex Aud" "bash src_audio/build_audio.sh cpu"        "./src_audio/build/test_audio_unit"  || fail=1
-          run_suite "Tier-0 Reflex"   "bash src_reflex/build_reflex_host.sh cpu" "./src_reflex/build/test_reflex_unit" || fail=1
+          run_suite "LLM Host"        "./src/build/test_host_unit"         bash src/build_host.sh cpu               || fail=1
+          run_suite "Image Studio"    "./src_img/build/test_img_host_unit" bash src_img/build_img_host.sh cpu       || fail=1
+          run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"      bash src_ocr/build_ocr_host.sh cpu       || fail=1
+          run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"  bash src_audio/build_audio.sh cpu        || fail=1
+          run_suite "Tier-0 Reflex"   "./src_reflex/build/test_reflex_unit" bash src_reflex/build_reflex_host.sh cpu || fail=1
           exit "${fail}"
 
-      - name: Run EG-B12 Stage 1 Formal Contracts (ASan + UBSan + Overflow + Bounds)
+      - name: Run tools/q4_recv ASan+UBSan & wifi_fast_push loopback selftest
         run: |
-          bash tests/run_static_analysis_gate.sh --no-docker --skip-cbmc --skip-analyzer
+          set -euo pipefail
+          gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -pthread \
+            tools/q4_recv.c -o /tmp/q4_recv_ci_asan
+          python3 -B tools/wifi_fast_push.py selftest --recv-bin /tmp/q4_recv_ci_asan --bench-mb 4
+          rm -f /tmp/q4_recv_ci_asan
+
+      - name: Run EG-B12 Stage 1 Formal Contracts & Stage 3 Static Analyzer (STRICT_HIGH_BUGS=1)
+        run: |
+          bash tests/run_static_analysis_gate.sh --no-docker --skip-cbmc
 
   hw-quant-python:
     name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
-      - name: Install CPU-only Python test dependencies
+      - name: Install pinned CPU-only Python test dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --no-cache-dir \
-            numpy \
-            safetensors \
-            scipy \
-            tokenizers \
-            transformers \
-            pillow \
-            opencv-python-headless
+          python3 -m pip install --no-cache-dir -r .github/requirements-ci.txt
           python3 -m pip install --no-cache-dir \
             --index-url https://download.pytorch.org/whl/cpu \
-            torch
+            "torch==2.6.0"
 
       - name: Run hw_quant/audio & lm_head W2 unit tests
         run: |

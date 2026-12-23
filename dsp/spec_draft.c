@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* spec_draft.c - Full on-NPU / host-ref speculative drafters:
  *   1. Dec 7 2026 MTP (blk.40):
  *        - eh_proj [4096, 2048] column split (cols [0:2048] emb, [2048:4096] hid)
@@ -45,6 +46,7 @@ static inline float sp_silu(float x) {
 static int sp_load_embd_row(q4_engine_ctx_t *ctx, uint32_t tok_id, float *dst) {
     const q4_tensor_view_t *te = &ctx->global_t[Q4_TID_TOKEN_EMBD];
     if (te->data) {
+        if (tok_id >= te->n_rows) return Q4_ERR_INVALID_ARG;
         return q4_dequant_row_ref(te->qtype, te->layout_mode, te->flags & Q4_QMODE_MASK,
                                   te->scale_exp_bias, te->data, te->plane_off,
                                   tok_id, Q4_HIDDEN_SIZE, dst);
@@ -95,11 +97,20 @@ static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float
     float *enw_tmp = NULL, *hnw_tmp = NULL;
     if (!enw) {
         enw_tmp = (float *)malloc(2048u * sizeof(float));
+        if (!enw_tmp) {
+            free(mtp_arena);
+            return Q4_ERR_INTERNAL;
+        }
         q4_tensor_load_f32(w_enorm, enw_tmp, 2048u);
         enw = enw_tmp;
     }
     if (!hnw) {
         hnw_tmp = (float *)malloc(8192u * sizeof(float));
+        if (!hnw_tmp) {
+            free(enw_tmp);
+            free(mtp_arena);
+            return Q4_ERR_INTERNAL;
+        }
         q4_tensor_load_f32(w_hnorm, hnw_tmp, 8192u);
         hnw = hnw_tmp;
     }
@@ -1030,6 +1041,7 @@ static void df_sel_succ_worker(void *arg, uint32_t wid, uint32_t nw) {
 static int df_load_codebook_row(q4_engine_ctx_t *ctx, uint32_t tid, uint32_t row_id, float *dst_256) {
     const q4_tensor_view_t *cb = df_glob(ctx, tid);
     if (cb->data) {
+        if (row_id >= cb->n_rows) return Q4_ERR_INVALID_ARG;
         return q4_dequant_row_ref(cb->qtype, cb->layout_mode, cb->flags & Q4_QMODE_MASK,
                                   cb->scale_exp_bias, cb->data, cb->plane_off,
                                   row_id, Q4_DF_SEL_RANK, dst_256);
@@ -1176,7 +1188,8 @@ static void df_bellman_trans_worker(void *arg, uint32_t wid, uint32_t nw) {
         float *p_out = j->p_trans + ((size_t)slot * K + p) * K;
         const uint32_t prev_idx = (slot - 1u) * K + p;
         const uint32_t prev_tok = j->t16_ids[prev_idx];
-        if (prev_tok >= j->V_lm || !isfinite(j->t16_vals[prev_idx]) || j->t16_vals[prev_idx] <= -FLT_MAX) {
+        if (!j->cb_p || !j->cb_p->data || prev_tok >= j->V_lm || prev_tok >= j->cb_p->n_rows ||
+            !isfinite(j->t16_vals[prev_idx]) || j->t16_vals[prev_idx] <= -FLT_MAX) {
             memset(p_out, 0, (size_t)K * sizeof(float));
             continue;
         }

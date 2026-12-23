@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# build_dsp.sh - Reproducible SM8850 / Android 16 Hexagon v81 cDSP build + static audit.
+# SPDX-License-Identifier: Apache-2.0
+#
+# build_dsp.sh - Reproducible SM8850 / Android 16 Hexagon v81/v79/v85 cDSP build + static audit.
 # Link recipe verified on real Redmagic 11 Pro (NX809J, Unsigned PD) by hw-gate #25:
 #   -G0 -fPIC -shared -nodefaultlibs + extracted qurt_hmx_asm.o qurt_user_dma.o
 #   + static v81/G0/pic/libgcc.a libm.a => ZERO NEEDED shared libs (fixes 0x80000406!).
@@ -222,7 +224,7 @@ echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking $(basename "${SK
     "${HEX_LIB_PIC}/libgcc.a" \
     "${HEX_LIB_PIC}/libm.a"
 
-echo "[5/5] Auditing ELF e_flags, NEEDED libs, inner-loop spills, calls & Tools 21.0.04 errata..."
+echo "[5/5] Auditing ELF e_flags, NEEDED libs, UND allowlist, inner-loop spills, calls & Tools 21.0.04 errata..."
 python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" "${HEXAGON_ARCH}" "${ELF_EFLAG}" \
     "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" "${OBJ_DIR}/hvx_fitq_v81.o" "${OBJ_DIR}/hvx_lmhead_w2_v81.o" <<'PYEOF'
 import re, subprocess, sys
@@ -231,16 +233,130 @@ objdump, readelf, skel_so, report_path, arch_name, elf_eflag, *objs = sys.argv[1
 lines_out = []
 errors = 0
 
+# Explicit QuRT / HAP / FastRPC / Unsigned-PD cDSP libc allowlist for UND dynamic symbols.
+# Any internal project symbol typo or missing helper is immediately rejected post-link!
+ALLOWED_UND_SYMS = {
+    # FastRPC / HAP / sysmon / compute_resource runtime (provided by Unsigned PD loader)
+    "HAP_mem_request",
+    "HAP_mmap_get",
+    "HAP_mmap_put",
+    "HAP_perf_get_pcycles",
+    "HAP_perf_get_time_us",
+    "HAP_power_destroy_client",
+    "HAP_power_get",
+    "HAP_power_set",
+    "HAP_power_set_sleep_latency",
+    "HAP_query_avail_VTCM",
+    "compute_resource_acquire",
+    "compute_resource_attr_get_vtcm_ptr_v2",
+    "compute_resource_attr_init",
+    "compute_resource_attr_init_v2",
+    "compute_resource_attr_set_hmx_param",
+    "compute_resource_attr_set_vtcm_param_v2",
+    "compute_resource_hmx_lock",
+    "compute_resource_hmx_unlock",
+    "compute_resource_query_VTCM",
+    "compute_resource_release",
+    "sysmon_set_dcvs_v3_protected_bus_corners",
+    "sysmon_set_ddr_perf_mode",
+    # QuRT RTOS primitives
+    "qurt_futex_wait",
+    "qurt_futex_wake",
+    "qurt_hmx_lock",
+    "qurt_hmx_unlock",
+    "qurt_hvx_get_units",
+    "qurt_hvx_lock",
+    "qurt_hvx_unlock",
+    "qurt_mem_cache_clean",
+    "qurt_sleep",
+    "qurt_sysenv_get_max_hw_threads",
+    "qurt_thread_attr_init",
+    "qurt_thread_attr_set_name",
+    "qurt_thread_attr_set_priority",
+    "qurt_thread_attr_set_stack_addr",
+    "qurt_thread_attr_set_stack_size",
+    "qurt_thread_create",
+    "qurt_thread_join",
+    # Hexagon cDSP PD CRT / libc / libm builtins
+    "__cxa_finalize",
+    "__deregister_frame_info_bases",
+    "__register_frame_info_bases",
+    "_Dclass",
+    "_DTest",
+    "_Exp",
+    "_FDclass",
+    "_FExp",
+    "_FSin",
+    "_FTest",
+    "_Sin",
+    "calloc",
+    "ceilf",
+    "cosf",
+    "erff",
+    "expf",
+    "fabsf",
+    "floor",
+    "floorf",
+    "fmaxf",
+    "fminf",
+    "free",
+    "ldexpf",
+    "log1pf",
+    "logf",
+    "lrintf",
+    "malloc",
+    "memalign",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "nearbyintf",
+    "pow",
+    "powf",
+    "qsort",
+    "realloc",
+    "sinf",
+    "sqrt",
+    "sqrtf",
+    "tanhf",
+}
+
 hdr = subprocess.check_output([readelf, "-h", skel_so], text=True)
 dyn = subprocess.check_output([readelf, "-d", skel_so], text=True)
 needed = [l.strip() for l in dyn.splitlines() if "(NEEDED)" in l]
-has_arch = elf_eflag in hdr
-lines_out.append(f"[ELF] {arch_name}_flag={has_arch}, needed_libs={len(needed)}")
+
+# Strictly parse the ELF header "Flags:" line (never unanchored substring match).
+flags_line = next((l for l in hdr.splitlines() if l.strip().startswith("Flags:")), "")
+m_fl = re.search(r"Flags:\s*0x([0-9a-fA-F]+)", flags_line)
+elf_flags_val = int(m_fl.group(1), 16) if m_fl else -1
+want_eflag_val = int(elf_eflag, 16)
+has_arch = (elf_flags_val >= 0 and (elf_flags_val & 0xFF) == want_eflag_val)
+
+# Audit every UND dynamic symbol against the explicit QuRT/HAP/FastRPC/libc allowlist.
+dynsyms = subprocess.check_output([readelf, "-W", "--dyn-syms", skel_so], text=True)
+und_syms = []
+bad_und_syms = []
+for line in dynsyms.splitlines():
+    parts = line.split()
+    if len(parts) >= 8 and parts[0].endswith(":") and parts[6] == "UND":
+        sym = parts[7].split("@", 1)[0]
+        if sym:
+            und_syms.append(sym)
+            if sym not in ALLOWED_UND_SYMS:
+                bad_und_syms.append(sym)
+
+lines_out.append(
+    f"[ELF] {arch_name}_flag={has_arch} (Flags=0x{elf_flags_val:x}), "
+    f"needed_libs={len(needed)}, und_syms={len(und_syms)}, disallowed_und={len(bad_und_syms)}"
+)
 if not has_arch:
-    lines_out.append(f"ERROR: missing Hexagon {arch_name} ELF e_flag {elf_eflag}")
+    lines_out.append(f"ERROR: missing Hexagon {arch_name} ELF e_flag {elf_eflag} (line={flags_line.strip()!r})")
     errors += 1
 if needed:
     lines_out.append(f"ERROR: non-empty NEEDED breaks Android 16 Unsigned PD: {needed}")
+    errors += 1
+if bad_und_syms:
+    lines_out.append(f"ERROR: disallowed unresolved symbol(s) in {skel_so}: {sorted(set(bad_und_syms))}")
     errors += 1
 
 for obj in objs:
@@ -262,7 +378,7 @@ for obj in objs:
             loop_count += 1
         if in_loop:
             if re.search(r"\b(v?mem[bhwd]?u?)\s*\(\s*r29\b", line, re.I) or \
-               re.search(r"\b(v?mem[bhwd]?u?)\s*\(\s*r30\s*#\s*-", line, re.I):
+               re.search(r"\b(v?mem[bhwd]?u?)\s*\(\s*r30\s*\+\s*#-", line, re.I):
                 lines_out.append(f"SPILL in {obj}::{fn}: {line.strip()}")
                 fn_spills += 1
                 errors += 1

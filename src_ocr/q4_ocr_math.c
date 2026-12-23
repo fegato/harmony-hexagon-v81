@@ -41,6 +41,12 @@
 #endif
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 static inline void ocr_cpu_relax(void) {
 #if defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
@@ -67,14 +73,41 @@ const char *q4_ocr_backend_name(q4_ocr_backend_t b) {
     }
 }
 
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+static pthread_once_t g_ocr_hwcap_once = PTHREAD_ONCE_INIT;
+static unsigned long  g_ocr_hwcap1     = 0UL;
+static unsigned long  g_ocr_hwcap2     = 0UL;
+
+static void ocr_init_hwcap_once(void) {
+    g_ocr_hwcap1 = getauxval(AT_HWCAP);
+    g_ocr_hwcap2 = getauxval(AT_HWCAP2);
+}
+
+static void ocr_get_hwcaps(unsigned long *out_hw1, unsigned long *out_hw2) {
+    pthread_once(&g_ocr_hwcap_once, ocr_init_hwcap_once);
+    if (out_hw1) *out_hw1 = g_ocr_hwcap1;
+    if (out_hw2) *out_hw2 = g_ocr_hwcap2;
+}
+#endif
+
 q4_ocr_backend_t q4_ocr_detect_cpu_backend(void) {
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-    const unsigned long hw2 = getauxval(AT_HWCAP2);
-    if (hw2 & HWCAP2_I8MM) return Q4_OCR_BACKEND_ARM64_I8MM;
-    const unsigned long hw1 = getauxval(AT_HWCAP);
+    unsigned long hw1 = 0UL, hw2 = 0UL;
+    ocr_get_hwcaps(&hw1, &hw2);
+    if ((hw2 & HWCAP2_I8MM) && (hw1 & HWCAP_ASIMDDP)) return Q4_OCR_BACKEND_ARM64_I8MM;
     if (hw1 & HWCAP_ASIMDDP) return Q4_OCR_BACKEND_ARM64_SDOT;
 #endif
     return Q4_OCR_BACKEND_SCALAR;
+}
+
+static inline q4_ocr_backend_t ocr_clamp_backend(q4_ocr_backend_t req) {
+    const q4_ocr_backend_t avail = q4_ocr_detect_cpu_backend();
+    if (req != Q4_OCR_BACKEND_SCALAR &&
+        req != Q4_OCR_BACKEND_ARM64_SDOT &&
+        req != Q4_OCR_BACKEND_ARM64_I8MM) {
+        return Q4_OCR_BACKEND_SCALAR;
+    }
+    return ((int)req > (int)avail) ? avail : req;
 }
 
 /* =========================================================================
@@ -316,6 +349,7 @@ void q4_ocr_tpool_run_dyn(q4_ocr_tpool_t *pool, uint32_t n_tasks, q4_ocr_dyn_fn 
  * ========================================================================= */
 
 static inline float fast_exp_scalar(float x) {
+    if (isnan(x)) return x;
     if (x < -87.336544f) return 0.0f;
     if (x >  88.376262f) x = 88.376262f;
     const float log2e  = 1.4426950408889634f;
@@ -333,6 +367,7 @@ static inline float fast_exp_scalar(float x) {
 }
 
 static inline float fast_gelu_scalar(float x) {
+    if (isnan(x)) return x;
     /* Exact Abramowitz-Stegun 7.1.26 erf approximation: max abs err < 2e-7 */
     const float inv_sqrt2 = 0.70710678118654752440f;
     float z = fabsf(x) * inv_sqrt2;
@@ -650,6 +685,7 @@ static void pack_8rows_sdot(const int8_t *src_rows, uint32_t n_valid, uint32_t K
 }
 
 size_t q4_ocr_q8_packed_bytes(q4_ocr_backend_t backend, uint32_t N, uint32_t K) {
+    backend = ocr_clamp_backend(backend);
     if (backend == Q4_OCR_BACKEND_ARM64_I8MM) {
         const size_t n8 = (size_t)((N + 7u) & ~7u);
         const size_t k8 = (size_t)((K + 7u) & ~7u);
@@ -669,6 +705,7 @@ void q4_ocr_q8_pack_weights(q4_ocr_backend_t backend,
                             uint32_t K,
                             int8_t *dst_packed) {
     if (!B_i8 || !dst_packed || N == 0u || K == 0u) return;
+    backend = ocr_clamp_backend(backend);
     if (backend == Q4_OCR_BACKEND_ARM64_I8MM) {
         const uint32_t k_pad = (K + 7u) & ~7u;
         const uint32_t k_blk = k_pad / 8u;
@@ -696,10 +733,12 @@ typedef struct ocr_quant_a_dyn_job {
     int8_t          *A_out;
     float           *a_scales;
     uint32_t         M, K, k_pad;
+    _Atomic int     *err;
 } ocr_quant_a_dyn_job_t;
 
 static void ocr_quant_a_dyn_worker(void *arg, uint32_t mt) {
     const ocr_quant_a_dyn_job_t *j = (const ocr_quant_a_dyn_job_t *)arg;
+    if (atomic_load_explicit(j->err, memory_order_relaxed) != Q4_OCR_OK) return;
     const uint32_t m0 = mt * 8u;
     const uint32_t mr = (m0 + 8u <= j->M) ? 8u : (j->M - m0);
 #if defined(__aarch64__)
@@ -707,7 +746,10 @@ static void ocr_quant_a_dyn_worker(void *arg, uint32_t mt) {
         int8_t row_stack[8u * 2048u];
         const size_t need = (size_t)8u * j->K;
         int8_t *tmp_rows = (need <= sizeof(row_stack)) ? row_stack : (int8_t *)malloc(need);
-        if (!tmp_rows) return;
+        if (!tmp_rows) {
+            atomic_store_explicit(j->err, Q4_OCR_ERR_OOM, memory_order_relaxed);
+            return;
+        }
         for (uint32_t r = 0u; r < mr; r++) {
             quantize_row_f32_to_i8(j->A_f32 + (size_t)(m0 + r) * j->K,
                                    j->K, tmp_rows + (size_t)r * j->K,
@@ -748,10 +790,12 @@ typedef struct ocr_qgemm_dyn_job {
     uint32_t         n_blk;       /* columns per dynamic task (multiple of 8) */
     uint32_t         m_blk;       /* rows per dynamic task (multiple of 8) */
     uint32_t         n_groups;
+    _Atomic int     *err;
 } ocr_qgemm_dyn_job_t;
 
 static void ocr_qgemm_dyn_worker(void *arg, uint32_t task_idx) {
     const ocr_qgemm_dyn_job_t *j = (const ocr_qgemm_dyn_job_t *)arg;
+    if (atomic_load_explicit(j->err, memory_order_relaxed) != Q4_OCR_OK) return;
     const uint32_t mg = task_idx / j->n_groups;
     const uint32_t ng = task_idx % j->n_groups;
     const uint32_t m0 = mg * j->m_blk;
@@ -770,7 +814,10 @@ static void ocr_qgemm_dyn_worker(void *arg, uint32_t task_idx) {
         int8_t        *b_tmp     = NULL;
         if (!j->B_packed) {
             b_tmp = (panel_b <= sizeof(b_stack)) ? b_stack : (int8_t *)malloc(panel_b);
-            if (!b_tmp) return;
+            if (!b_tmp) {
+                atomic_store_explicit(j->err, Q4_OCR_ERR_OOM, memory_order_relaxed);
+                return;
+            }
         }
         float bsc_pad[8];
         float bias_pad[8];
@@ -860,7 +907,41 @@ static void ocr_qgemm_dyn_worker(void *arg, uint32_t task_idx) {
             const int8_t *b2 = j->B_i8 + (size_t)(n + 2u) * K;
             const int8_t *b3 = j->B_i8 + (size_t)(n + 3u) * K;
             int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-            for (uint32_t k = 0u; k < K; k++) {
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            /* Baseline ARMv8.0-A AdvSIMD fallback (vmull_s8 + vpadalq_s16; ZERO SDOT/I8MM!) */
+            int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+            int32x4_t acc2 = vdupq_n_s32(0), acc3 = vdupq_n_s32(0);
+            for (; k + 16u <= K; k += 16u) {
+                const int8x16_t av = vld1q_s8(ar + k);
+                const int8x8_t  al = vget_low_s8(av);
+                const int8x8_t  ah = vget_high_s8(av);
+                const int8x16_t v0 = vld1q_s8(b0 + k);
+                const int8x16_t v1 = vld1q_s8(b1 + k);
+                const int8x16_t v2 = vld1q_s8(b2 + k);
+                const int8x16_t v3 = vld1q_s8(b3 + k);
+                acc0 = vpadalq_s16(acc0, vmull_s8(al, vget_low_s8(v0)));
+                acc0 = vpadalq_s16(acc0, vmull_s8(ah, vget_high_s8(v0)));
+                acc1 = vpadalq_s16(acc1, vmull_s8(al, vget_low_s8(v1)));
+                acc1 = vpadalq_s16(acc1, vmull_s8(ah, vget_high_s8(v1)));
+                acc2 = vpadalq_s16(acc2, vmull_s8(al, vget_low_s8(v2)));
+                acc2 = vpadalq_s16(acc2, vmull_s8(ah, vget_high_s8(v2)));
+                acc3 = vpadalq_s16(acc3, vmull_s8(al, vget_low_s8(v3)));
+                acc3 = vpadalq_s16(acc3, vmull_s8(ah, vget_high_s8(v3)));
+            }
+            for (; k + 8u <= K; k += 8u) {
+                const int8x8_t av = vld1_s8(ar + k);
+                acc0 = vpadalq_s16(acc0, vmull_s8(av, vld1_s8(b0 + k)));
+                acc1 = vpadalq_s16(acc1, vmull_s8(av, vld1_s8(b1 + k)));
+                acc2 = vpadalq_s16(acc2, vmull_s8(av, vld1_s8(b2 + k)));
+                acc3 = vpadalq_s16(acc3, vmull_s8(av, vld1_s8(b3 + k)));
+            }
+            s0 = vaddvq_s32(acc0);
+            s1 = vaddvq_s32(acc1);
+            s2 = vaddvq_s32(acc2);
+            s3 = vaddvq_s32(acc3);
+#endif
+            for (; k < K; k++) {
                 const int32_t a = (int32_t)ar[k];
                 s0 += a * (int32_t)b0[k];
                 s1 += a * (int32_t)b1[k];
@@ -886,7 +967,21 @@ static void ocr_qgemm_dyn_worker(void *arg, uint32_t task_idx) {
         for (; n < n1; n++) {
             const int8_t *bn = j->B_i8 + (size_t)n * K;
             int32_t s = 0;
-            for (uint32_t k = 0u; k < K; k++) s += (int32_t)ar[k] * (int32_t)bn[k];
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            int32x4_t acc = vdupq_n_s32(0);
+            for (; k + 16u <= K; k += 16u) {
+                const int8x16_t av = vld1q_s8(ar + k);
+                const int8x16_t bv = vld1q_s8(bn + k);
+                acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(av),  vget_low_s8(bv)));
+                acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(av), vget_high_s8(bv)));
+            }
+            for (; k + 8u <= K; k += 8u) {
+                acc = vpadalq_s16(acc, vmull_s8(vld1_s8(ar + k), vld1_s8(bn + k)));
+            }
+            s = vaddvq_s32(acc);
+#endif
+            for (; k < K; k++) s += (int32_t)ar[k] * (int32_t)bn[k];
             float v = (float)s * (sa * j->b_scales[n]) + (j->bias_opt ? j->bias_opt[n] : 0.0f);
             if (j->act != Q4_OCR_ACT_NONE) v = apply_act_scalar(v, j->act, 0.0f, 0.0f);
             if (j->add_to_c) cr[n] += v; else cr[n] = v;
@@ -917,9 +1012,15 @@ int q4_ocr_gemm_i8_f32_ex(q4_ocr_tpool_t *pool,
         return Q4_OCR_ERR_ARG;
     }
     if (ldc < (size_t)N) ldc = (size_t)N;
-#if !defined(__aarch64__)
-    backend = Q4_OCR_BACKEND_SCALAR;
-#endif
+    const q4_ocr_backend_t req_backend = backend;
+    backend = ocr_clamp_backend(backend);
+    if (backend != req_backend) {
+        /* Caller-supplied packed layout may target an unsupported ISA; re-pack/read raw B_i8 */
+        B_packed_opt = NULL;
+    }
+    if (!B_i8 && (backend == Q4_OCR_BACKEND_SCALAR || !B_packed_opt)) {
+        return Q4_OCR_ERR_ARG;
+    }
     const uint32_t m_pad8 = (M + 7u) & ~7u;
     uint32_t k_pad = K;
     if (backend == Q4_OCR_BACKEND_ARM64_I8MM)      k_pad = (K + 7u) & ~7u;
@@ -936,12 +1037,21 @@ int q4_ocr_gemm_i8_f32_ex(q4_ocr_tpool_t *pool,
         return Q4_OCR_ERR_OOM;
     }
 
+    _Atomic int worker_err;
+    atomic_init(&worker_err, Q4_OCR_OK);
+
     const uint32_t m_tiles = (M + 7u) / 8u;
-    ocr_quant_a_dyn_job_t qj = { backend, A_f32, A_buf, a_sc, M, K, k_pad };
+    ocr_quant_a_dyn_job_t qj = { backend, A_f32, A_buf, a_sc, M, K, k_pad, &worker_err };
     if (m_tiles >= 4u) {
         q4_ocr_tpool_run_dyn(pool, m_tiles, ocr_quant_a_dyn_worker, &qj);
     } else {
         for (uint32_t mt = 0u; mt < m_tiles; mt++) ocr_quant_a_dyn_worker(&qj, mt);
+    }
+    int rc = atomic_load_explicit(&worker_err, memory_order_acquire);
+    if (rc != Q4_OCR_OK) {
+        if (A_buf != a_scratch_opt) free(A_buf);
+        if (a_sc  != asc_scratch_opt) free(a_sc);
+        return rc;
     }
 
     /* Choose 2D tile granularity so heterogeneous cores stay saturated with L2-hot B panels */
@@ -952,13 +1062,14 @@ int q4_ocr_gemm_i8_f32_ex(q4_ocr_tpool_t *pool,
 
     ocr_qgemm_dyn_job_t gj = {
         backend, A_buf, a_sc, B_i8, B_packed_opt, b_scales, b_scales_pad_opt,
-        bias_opt, C_f32, M, N, K, k_pad, ldc, act, add_to_c, n_blk, m_blk, n_groups
+        bias_opt, C_f32, M, N, K, k_pad, ldc, act, add_to_c, n_blk, m_blk, n_groups, &worker_err
     };
     q4_ocr_tpool_run_dyn(pool, m_groups * n_groups, ocr_qgemm_dyn_worker, &gj);
+    rc = atomic_load_explicit(&worker_err, memory_order_acquire);
 
     if (A_buf != a_scratch_opt) free(A_buf);
     if (a_sc  != asc_scratch_opt) free(a_sc);
-    return Q4_OCR_OK;
+    return rc;
 }
 
 int q4_ocr_gemm_i8_f32(q4_ocr_tpool_t *pool,
@@ -1140,13 +1251,16 @@ static void ocr_dw_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
 
     const size_t   sp_in  = (size_t)j->H_in * j->W_in;
     const size_t   sp_out = (size_t)j->H_out * j->W_out;
-    const uint32_t ksz    = j->kH * j->kW;
+    if (j->kH == 0u || j->kW == 0u) return;
+    const uint64_t ksz64  = (uint64_t)j->kH * (uint64_t)j->kW;
+    if (ksz64 == 0ULL || ksz64 > (uint64_t)UINT32_MAX) return;
+    const uint32_t ksz    = (uint32_t)ksz64;
     const float   *xin    = j->in_nchw + (size_t)c * sp_in;
     float         *yo     = j->out_nchw + (size_t)c * sp_out;
     const float   *res    = j->res_add ? (j->res_add + (size_t)c * sp_out) : NULL;
     const float    bc     = j->bias ? j->bias[c] : 0.0f;
 
-    float wf[49];
+    float wf[49] = { 0.0f };
     if (ksz <= 49u) {
         if (j->w_is_q8) {
             const int8_t *wq = (const int8_t *)j->w_data + (size_t)c * ksz;
@@ -1370,7 +1484,7 @@ static void ocr_dw_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
                     if (ix < 0 || (uint32_t)ix >= j->W_in) continue;
                     const uint32_t ki = ky * j->kW + kx;
                     float wv;
-                    if (ksz <= 49u) wv = wf[ki];
+                    if (ksz <= 49u && ki < 49u) wv = wf[ki];
                     else if (j->w_is_q8) wv = (float)((const int8_t *)j->w_data)[(size_t)c * ksz + ki] * j->w_scales[c];
                     else wv = ((const float *)j->w_data)[(size_t)c * ksz + ki];
                     acc += xrow[ix] * wv;
@@ -1400,6 +1514,7 @@ typedef struct ocr_q8_conv2d_job {
     q4_ocr_act_t     act;
     float            act_p0, act_p1;
     uint32_t         p_chunk;
+    _Atomic int     *err;
 } ocr_q8_conv2d_job_t;
 
 static inline void im2col_one_pixel(const ocr_q8_conv2d_job_t *j, uint32_t p, float *dst) {
@@ -1541,6 +1656,7 @@ static void scatter_8x8_nchw_neon(const float c_tile[64], float *out_nchw, size_
 
 static void ocr_q8_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
     const ocr_q8_conv2d_job_t *j = (const ocr_q8_conv2d_job_t *)arg;
+    if (atomic_load_explicit(j->err, memory_order_relaxed) != Q4_OCR_OK) return;
     const uint32_t p_start = task_idx * j->p_chunk;
     uint32_t       p_end   = p_start + j->p_chunk;
     if (p_end > j->sp_out) p_end = j->sp_out;
@@ -1556,6 +1672,7 @@ static void ocr_q8_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
     float *row_buf = (K <= 1280u) ? row_stack : (float *)malloc((size_t)K * sizeof(float));
     int8_t *q8_8   = (K <= 1280u) ? q8_stack  : (int8_t *)malloc((size_t)8u * K);
     if (!row_buf || !q8_8) {
+        atomic_store_explicit(j->err, Q4_OCR_ERR_OOM, memory_order_relaxed);
         if (row_buf != row_stack) free(row_buf);
         if (q8_8    != q8_stack)  free(q8_8);
         return;
@@ -1570,6 +1687,13 @@ static void ocr_q8_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
     float   col1x1_stack[8u * 640u];
     int8_t *b_tmp  = (use_asm && !j->w_packed) ? ((panel_b <= sizeof(bp_stack)) ? bp_stack : (int8_t *)malloc(panel_b)) : NULL;
     float  *col1x1 = (use_asm && is_1x1) ? (((size_t)8u * K <= 8u * 640u) ? col1x1_stack : (float *)malloc((size_t)8u * K * sizeof(float))) : NULL;
+    if (use_asm && !j->w_packed && !b_tmp) {
+        atomic_store_explicit(j->err, Q4_OCR_ERR_OOM, memory_order_relaxed);
+        if (col1x1 && col1x1 != col1x1_stack) free(col1x1);
+        if (row_buf != row_stack) free(row_buf);
+        if (q8_8    != q8_stack)  free(q8_8);
+        return;
+    }
 #endif
 
     float a_sc[32];
@@ -1582,7 +1706,15 @@ static void ocr_q8_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
         int8_t  ap4_stack[4u * 8u * 1280u];
         const size_t ap4_need = (size_t)max_mt * panel_b;
         int8_t *ap4 = (ap4_need <= sizeof(ap4_stack)) ? ap4_stack : (int8_t *)malloc(ap4_need);
-        if (ap4) {
+        if (!ap4) {
+            atomic_store_explicit(j->err, Q4_OCR_ERR_OOM, memory_order_relaxed);
+            if (b_tmp  && b_tmp  != bp_stack) free(b_tmp);
+            if (col1x1 && col1x1 != col1x1_stack) free(col1x1);
+            if (row_buf != row_stack) free(row_buf);
+            if (q8_8    != q8_stack)  free(q8_8);
+            return;
+        }
+        {
             float bsc_pad[8], bias_pad[8];
             for (uint32_t p_grp = p_start; p_grp < p_end; p_grp += 32u) {
                 uint32_t p_g_end = p_grp + 32u;
@@ -1680,7 +1812,7 @@ static void ocr_q8_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
         }
         for (uint32_t r = mr; r < 8u; r++) a_sc[r] = 0.0f;
 
-        /* Scalar path (x86_64 host unit tests + fallback) */
+        /* Scalar + baseline ARMv8.0-A AdvSIMD fallback */
         for (uint32_t n = 0u; n < j->C_out; n++) {
             const int8_t *wn  = j->w_i8 + (size_t)n * K;
             const float   bsc = j->w_scales[n];
@@ -1690,7 +1822,21 @@ static void ocr_q8_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
             for (uint32_t r = 0u; r < mr; r++) {
                 const int8_t *ar = q8_8 + (size_t)r * K;
                 int32_t s = 0;
-                for (uint32_t k = 0u; k < K; k++) s += (int32_t)ar[k] * (int32_t)wn[k];
+                uint32_t k = 0u;
+#if defined(__aarch64__)
+                int32x4_t acc = vdupq_n_s32(0);
+                for (; k + 16u <= K; k += 16u) {
+                    const int8x16_t av = vld1q_s8(ar + k);
+                    const int8x16_t wv = vld1q_s8(wn + k);
+                    acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(av),  vget_low_s8(wv)));
+                    acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(av), vget_high_s8(wv)));
+                }
+                for (; k + 8u <= K; k += 8u) {
+                    acc = vpadalq_s16(acc, vmull_s8(vld1_s8(ar + k), vld1_s8(wn + k)));
+                }
+                s = vaddvq_s32(acc);
+#endif
+                for (; k < K; k++) s += (int32_t)ar[k] * (int32_t)wn[k];
                 float v = (float)s * (a_sc[r] * bsc) + bi;
                 if (res) v += res[r];
                 dst[r] = apply_act_scalar(v, j->act, j->act_p0, j->act_p1);
@@ -1943,8 +2089,8 @@ static void im2col_rows_nchw(const float *in_nchw,
                              uint32_t p0, uint32_t p1,
                              float *col_mk) {
     (void)H_out;
-    const uint32_t K     = C_g * kH * kW;
-    const size_t   sp_in = (size_t)H_in * W_in;
+    const size_t K     = (size_t)C_g * (size_t)kH * (size_t)kW;
+    const size_t sp_in = (size_t)H_in * W_in;
     for (uint32_t p = p0; p < p1; p++) {
         const uint32_t oy  = p / W_out;
         const uint32_t ox  = p % W_out;
@@ -1993,15 +2139,39 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
         return Q4_OCR_ERR_ARG;
     }
     if (w_is_q8 && !w_scales_opt) return Q4_OCR_ERR_ARG;
+    if ((uint64_t)H_in + 2ULL * (uint64_t)pad_h < (uint64_t)kH ||
+        (uint64_t)W_in + 2ULL * (uint64_t)pad_w < (uint64_t)kW) {
+        return Q4_OCR_ERR_ARG;
+    }
 
-    const uint32_t H_out  = (H_in + 2u * pad_h - kH) / stride_h + 1u;
-    const uint32_t W_out  = (W_in + 2u * pad_w - kW) / stride_w + 1u;
+    const uint64_t k_hw64 = (uint64_t)kH * (uint64_t)kW;
+    if (k_hw64 == 0ULL || k_hw64 > (uint64_t)UINT32_MAX) {
+        return Q4_OCR_ERR_ARG;
+    }
+
+    const uint64_t h_out64 = ((uint64_t)H_in + 2ULL * (uint64_t)pad_h - (uint64_t)kH) / (uint64_t)stride_h + 1ULL;
+    const uint64_t w_out64 = ((uint64_t)W_in + 2ULL * (uint64_t)pad_w - (uint64_t)kW) / (uint64_t)stride_w + 1ULL;
+    if (h_out64 == 0ULL || w_out64 == 0ULL ||
+        h_out64 > (uint64_t)UINT32_MAX || w_out64 > (uint64_t)UINT32_MAX ||
+        h_out64 * w_out64 > (uint64_t)UINT32_MAX) {
+        return Q4_OCR_ERR_ARG;
+    }
+    const uint32_t H_out  = (uint32_t)h_out64;
+    const uint32_t W_out  = (uint32_t)w_out64;
     const uint32_t sp_out = H_out * W_out;
+    if (sp_out == 0u) return Q4_OCR_ERR_ARG;
     if (out_H) *out_H = H_out;
     if (out_W) *out_W = W_out;
 
+    const q4_ocr_backend_t req_backend = backend;
+    backend = ocr_clamp_backend(backend);
+    if (backend != req_backend) {
+        w_packed_opt = NULL;
+    }
+
     /* Path 1: Depthwise Conv2d (all 14 DBNet DW Convs) */
     if (groups == C_in && C_in == C_out) {
+        if (!w_data) return Q4_OCR_ERR_ARG;
         const uint32_t y_blk    = (H_out >= 32u) ? 16u : H_out;
         const uint32_t y_groups = (H_out + y_blk - 1u) / y_blk;
         ocr_dw_conv2d_job_t dj = {
@@ -2015,10 +2185,12 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
 
     /* Path 2: Fused L1D-Resident Q8 Standard Conv2d (all 23 DBNet Q8 + 7 Reader Stem Q8!) */
     if (w_is_q8 && groups == 1u) {
-#if !defined(__aarch64__)
-        backend = Q4_OCR_BACKEND_SCALAR;
-#endif
-        const uint32_t K = C_in * kH * kW;
+        if (!w_data && (backend == Q4_OCR_BACKEND_SCALAR || !w_packed_opt)) {
+            return Q4_OCR_ERR_ARG;
+        }
+        if ((uint64_t)C_in > (uint64_t)UINT32_MAX / k_hw64) return Q4_OCR_ERR_ARG;
+        const uint32_t K = (uint32_t)((uint64_t)C_in * k_hw64);
+        if (K == 0u || K > UINT32_MAX - 7u) return Q4_OCR_ERR_ARG;
         uint32_t k_pad = K;
         if (backend == Q4_OCR_BACKEND_ARM64_I8MM)      k_pad = (K + 7u) & ~7u;
         else if (backend == Q4_OCR_BACKEND_ARM64_SDOT) k_pad = (K + 3u) & ~3u;
@@ -2028,16 +2200,20 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
         if (sp_out < 256u) p_chunk = 16u;
         const uint32_t n_tasks = (sp_out + p_chunk - 1u) / p_chunk;
 
+        _Atomic int worker_err;
+        atomic_init(&worker_err, Q4_OCR_OK);
         ocr_q8_conv2d_job_t qj = {
             backend, in_nchw, (const int8_t *)w_data, w_packed_opt,
             w_scales_opt, w_scales_pad_opt, bias_opt, res_add_opt, out_nchw,
             C_in, H_in, W_in, C_out, H_out, W_out, sp_out,
             kH, kW, stride_h, stride_w, pad_h, pad_w,
-            K, k_pad, act, act_p0, act_p1, p_chunk
+            K, k_pad, act, act_p0, act_p1, p_chunk, &worker_err
         };
         q4_ocr_tpool_run_dyn(pool, n_tasks, ocr_q8_conv2d_dyn_worker, &qj);
-        return Q4_OCR_OK;
+        return atomic_load_explicit(&worker_err, memory_order_acquire);
     }
+
+    if (!w_data) return Q4_OCR_ERR_ARG;
 
     /* Path 3: Direct NCHW-Native NEON FP32 1x1 Conv2d (24 of 25 DBNet FP32 Convs!) */
     if (!w_is_q8 && groups == 1u && kH == 1u && kW == 1u &&
@@ -2066,18 +2242,29 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
     /* Path 5: General fallback (grouped or large-kernel) */
     const uint32_t C_in_g  = C_in / groups;
     const uint32_t C_out_g = C_out / groups;
-    const uint32_t K       = C_in_g * kH * kW;
+    if (C_in_g == 0u || C_out_g == 0u ||
+        (uint64_t)C_in_g > (uint64_t)UINT32_MAX / k_hw64) {
+        return Q4_OCR_ERR_ARG;
+    }
+    const uint32_t K       = (uint32_t)((uint64_t)C_in_g * k_hw64);
     const size_t   sp_in   = (size_t)H_in * W_in;
+    if (K == 0u) return Q4_OCR_ERR_ARG;
 
-    uint32_t tile_m = (K > 0u) ? (uint32_t)((1024u * 1024u) / K) : 256u;
-    if (tile_m < 64u)   tile_m = 64u;
-    if (tile_m > 1024u) tile_m = 1024u;
+    uint32_t tile_m = (uint32_t)((1024u * 1024u) / K);
+    if (tile_m < 64u)    tile_m = 64u;
+    if (tile_m > 1024u)  tile_m = 1024u;
     if (tile_m > sp_out) tile_m = sp_out;
     tile_m = (tile_m + 7u) & ~7u;
     if (tile_m > sp_out) tile_m = sp_out;
+    if (tile_m == 0u)    tile_m = 1u;
 
-    float *col_buf = (float *)malloc((size_t)tile_m * K * sizeof(float));
-    float *out_tmp = (float *)malloc((size_t)tile_m * C_out_g * sizeof(float));
+    if ((size_t)tile_m > SIZE_MAX / (size_t)K / sizeof(float) ||
+        (size_t)tile_m > SIZE_MAX / (size_t)C_out_g / sizeof(float)) {
+        return Q4_OCR_ERR_OOM;
+    }
+
+    float *col_buf = (float *)malloc((size_t)tile_m * (size_t)K * sizeof(float));
+    float *out_tmp = (float *)malloc((size_t)tile_m * (size_t)C_out_g * sizeof(float));
     if (!col_buf || !out_tmp) { free(col_buf); free(out_tmp); return Q4_OCR_ERR_OOM; }
 
     int rc = Q4_OCR_OK;
@@ -2150,10 +2337,12 @@ typedef struct ocr_convt_2x2_job {
     float         act_p0, act_p1;
     uint32_t      y_blk;
     uint32_t      y_groups;
+    _Atomic int  *err;
 } ocr_convt_2x2_job_t;
 
 static void ocr_convt_2x2_dyn_worker(void *arg, uint32_t task_idx) {
     const ocr_convt_2x2_job_t *j = (const ocr_convt_2x2_job_t *)arg;
+    if (atomic_load_explicit(j->err, memory_order_relaxed) != Q4_OCR_OK) return;
     const uint32_t co = task_idx / j->y_groups;
     const uint32_t yg = task_idx % j->y_groups;
     const uint32_t y0 = yg * j->y_blk;
@@ -2171,7 +2360,10 @@ static void ocr_convt_2x2_dyn_worker(void *arg, uint32_t task_idx) {
     float *heap_w = NULL;
     if (j->C_in > 64u) {
         heap_w = (float *)malloc((size_t)j->C_in * 4u * sizeof(float));
-        if (!heap_w) return;
+        if (!heap_w) {
+            atomic_store_explicit(j->err, Q4_OCR_ERR_OOM, memory_order_relaxed);
+            return;
+        }
         pw00 = heap_w; pw01 = heap_w + j->C_in;
         pw10 = heap_w + 2u * j->C_in; pw11 = heap_w + 3u * j->C_in;
     }
@@ -2240,24 +2432,40 @@ int q4_ocr_conv_transpose2d_ex(q4_ocr_tpool_t *pool,
                                q4_ocr_act_t act, float act_p0, float act_p1,
                                float *out_nchw,
                                uint32_t *out_H, uint32_t *out_W) {
-    if (!in_nchw || !w_data || !out_nchw || C_in == 0u || C_out == 0u) return Q4_OCR_ERR_ARG;
+    if (!in_nchw || !w_data || !out_nchw ||
+        C_in == 0u || C_out == 0u || H_in == 0u || W_in == 0u ||
+        kH == 0u || kW == 0u || stride_h == 0u || stride_w == 0u) {
+        return Q4_OCR_ERR_ARG;
+    }
     if (w_is_q8 && !w_scales_opt) return Q4_OCR_ERR_ARG;
 
-    const uint32_t H_out = (H_in - 1u) * stride_h - 2u * pad_h + kH;
-    const uint32_t W_out = (W_in - 1u) * stride_w - 2u * pad_w + kW;
+    const uint64_t h_num = (uint64_t)(H_in - 1u) * (uint64_t)stride_h + (uint64_t)kH;
+    const uint64_t w_num = (uint64_t)(W_in - 1u) * (uint64_t)stride_w + (uint64_t)kW;
+    if (h_num <= 2ULL * (uint64_t)pad_h || w_num <= 2ULL * (uint64_t)pad_w) {
+        return Q4_OCR_ERR_ARG;
+    }
+    const uint64_t h_out64 = h_num - 2ULL * (uint64_t)pad_h;
+    const uint64_t w_out64 = w_num - 2ULL * (uint64_t)pad_w;
+    if (h_out64 > (uint64_t)UINT32_MAX || w_out64 > (uint64_t)UINT32_MAX) {
+        return Q4_OCR_ERR_ARG;
+    }
+    const uint32_t H_out = (uint32_t)h_out64;
+    const uint32_t W_out = (uint32_t)w_out64;
     if (out_H) *out_H = H_out;
     if (out_W) *out_W = W_out;
 
     if (!w_is_q8 && kH == 2u && kW == 2u && stride_h == 2u && stride_w == 2u && pad_h == 0u && pad_w == 0u) {
         const uint32_t y_blk    = (H_in >= 32u) ? 16u : H_in;
         const uint32_t y_groups = (H_in + y_blk - 1u) / y_blk;
+        _Atomic int worker_err;
+        atomic_init(&worker_err, Q4_OCR_OK);
         ocr_convt_2x2_job_t cj = {
             in_nchw, (const float *)w_data, bias_opt, out_nchw,
             C_in, H_in, W_in, C_out, H_out, W_out,
-            act, act_p0, act_p1, y_blk, y_groups
+            act, act_p0, act_p1, y_blk, y_groups, &worker_err
         };
         q4_ocr_tpool_run_dyn(pool, C_out * y_groups, ocr_convt_2x2_dyn_worker, &cj);
-        return Q4_OCR_OK;
+        return atomic_load_explicit(&worker_err, memory_order_acquire);
     }
 
     const size_t sp_in  = (size_t)H_in * W_in;
@@ -2492,6 +2700,7 @@ void q4_ocr_layernorm_rows(const float *x,
 }
 
 void q4_ocr_softmax_rows(float *x, uint32_t rows, uint32_t cols) {
+    if (!x || rows == 0u || cols == 0u) return;
     for (uint32_t r = 0u; r < rows; r++) {
         float *xr = x + (size_t)r * cols;
         float mx = xr[0];
@@ -2692,7 +2901,9 @@ void q4_ocr_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]) {
     size_t off = nblocks * 64u;
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-    const bool use_hw_sha2 = ((getauxval(AT_HWCAP) & HWCAP_SHA2) != 0UL);
+    unsigned long hw1 = 0UL;
+    ocr_get_hwcaps(&hw1, NULL);
+    const bool use_hw_sha2 = ((hw1 & HWCAP_SHA2) != 0UL);
     if (use_hw_sha2 && nblocks > 0u) {
         q4ocr_sha256_blocks_arm64(st, data, nblocks, k_sha256_K);
     } else
@@ -2723,3 +2934,7 @@ void q4_ocr_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]) {
         out_digest[i * 4 + 3] = (uint8_t)(st[i]);
     }
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

@@ -214,10 +214,12 @@ def bf16_bytes_to_f32(raw: bytes, shape: Tuple[int, ...]) -> np.ndarray:
 
 
 def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
-    """Round-to-nearest-even float32 -> bfloat16 bytes."""
-    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
-    rounding = 0x7FFF + ((u32 >> 16) & 1)
-    b16 = ((u32 + rounding) >> 16).astype("<u2")
+    """Round-to-nearest-even float32 -> bfloat16 bytes (preserving NaNs as quiet 0x7FC0)."""
+    u32 = np.ascontiguousarray(arr, dtype="<f4").view("<u4")
+    is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    b16 = ((u32 + rounding) >> np.uint32(16)).astype("<u2")
+    b16 = np.where(is_nan, np.uint16(0x7FC0), b16).astype("<u2")
     return b16.tobytes()
 
 
@@ -234,9 +236,11 @@ def encode_q8_0(w_2d: np.ndarray) -> Tuple[bytes, int, bool]:
     nblk = k_pad // 32
     blks = wp.reshape(n_rows, nblk, 32)
     amax = np.max(np.abs(blks), axis=2)
-    d_f16 = (amax / 127.0).astype("<f2")
+    # Clamp block scale to IEEE FP16 max normal (65504.0) so d_f16 never overflows to +Inf
+    d_clamped = np.minimum(amax / np.float32(127.0), np.float32(65504.0))
+    d_f16 = d_clamped.astype("<f2")
     d_f32 = d_f16.astype(np.float32)
-    inv_d = np.where(d_f32 > 0.0, 1.0 / d_f32, 0.0)
+    inv_d = np.where(d_f32 > 0.0, np.float32(1.0) / np.where(d_f32 > 0.0, d_f32, np.float32(1.0)), np.float32(0.0))
     qs = np.clip(np.rint(blks * inv_d[:, :, None]), -127.0, 127.0).astype(np.int8)
     if tail_pad:
         rem = k % 32
@@ -805,7 +809,7 @@ class Q4VReader:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def verify(self) -> None:
+    def verify(self, *, require_crc32: bool = True) -> dict:
         actual_sz = self.path.stat().st_size
         assert self.magic == Q4_VIS_MAGIC, f"Bad magic 0x{self.magic:08x}"
         assert self.version == Q4_VIS_VERSION, f"Bad version 0x{self.version:08x}"
@@ -817,17 +821,30 @@ class Q4VReader:
         assert self.data_off % Q4_VIS_DATA_ALIGN == 0
         assert self.reserved == b"\x00" * 3744, "Non-zero reserved header bytes"
 
+        if require_crc32:
+            if not (self.flags & Q4_VFLAG_HAS_HEADER_CRC32):
+                raise ValueError("Q4V1 missing mandatory Q4_VFLAG_HAS_HEADER_CRC32 flag")
+            if not (self.flags & Q4_VFLAG_HAS_DIR_CRC32):
+                raise ValueError("Q4V1 missing mandatory Q4_VFLAG_HAS_DIR_CRC32 flag")
+            if not (self.flags & Q4_VFLAG_HAS_DATA_CRC32):
+                raise ValueError("Q4V1 missing mandatory Q4_VFLAG_HAS_DATA_CRC32 flag")
+
+        hdr_crc_ok = False
         if self.flags & Q4_VFLAG_HAS_HEADER_CRC32:
             h_zero = bytearray(self.hdr_raw)
             h_zero[72:76] = b"\x00\x00\x00\x00"
             got_hcrc = crc32_ieee(h_zero)
             assert got_hcrc == self.header_crc32, f"header_crc32 0x{got_hcrc:08x} != 0x{self.header_crc32:08x}"
+            hdr_crc_ok = True
 
+        dir_crc_ok = False
         if self.flags & Q4_VFLAG_HAS_DIR_CRC32:
             got_dcrc = crc32_ieee(self.dir_raw)
             assert got_dcrc == self.dir_crc32, f"dir_crc32 0x{got_dcrc:08x} != 0x{self.dir_crc32:08x}"
+            dir_crc_ok = True
 
         prev_end = self.data_off
+        tensor_crcs_checked = 0
         for i, d in enumerate(self.descs):
             assert tensor_slot(d["tid"], d["layer_id"]) == i, f"Bad slot order at {i}"
             assert d["reserved"] == 0
@@ -840,9 +857,12 @@ class Q4VReader:
             assert d["row_stride_bytes"] == row_bytes_for(d["dtype"], row_elems)
             self._fp.seek(d["file_offset"])
             raw = self._fp.read(d["byte_size"])
+            if require_crc32 and not (d["flags"] & Q4_VTFLAG_HAS_CRC32):
+                raise ValueError(f"Q4V1 slot {i} missing mandatory Q4_VTFLAG_HAS_CRC32 flag")
             if d["flags"] & Q4_VTFLAG_HAS_CRC32:
                 got_tc = crc32_ieee(raw)
                 assert got_tc == d["crc32"], f"slot {i} crc32 mismatch"
+                tensor_crcs_checked += 1
             # Verify zeroed tail padding lanes for Q8_0 K % 32 != 0 (e.g. K=4304)
             if d["dtype"] == Q4_VDT_Q8_0 and (row_elems % 32) != 0:
                 assert d["flags"] & Q4_VTFLAG_Q8_TAIL_ZPAD
@@ -852,6 +872,7 @@ class Q4VReader:
                 assert int(arr[:, nblk - 1, 2 + rem :].max()) == 0, f"slot {i} non-zero Q8_0 tail!"
             prev_end = d["file_offset"] + d["byte_size"]
 
+        data_crc_ok = False
         if self.flags & Q4_VFLAG_HAS_DATA_CRC32:
             self._fp.seek(self.data_off)
             dc = 0
@@ -863,6 +884,15 @@ class Q4VReader:
                 dc = crc32_ieee(blk, dc)
                 rem_b -= len(blk)
             assert dc == self.data_crc32, f"data_crc32 0x{dc:08x} != 0x{self.data_crc32:08x}"
+            data_crc_ok = True
+
+        return {
+            "tensor_crcs_checked": tensor_crcs_checked,
+            "tensor_count": self.tensor_count,
+            "header_crc32_ok": hdr_crc_ok,
+            "dir_crc32_ok": dir_crc_ok,
+            "data_crc32_ok": data_crc_ok,
+        }
 
     def load_f32(self, tid: int, layer_id: int = Q4_VIS_LAYER_GLOBAL) -> np.ndarray:
         sl = tensor_slot(tid, layer_id)
@@ -1229,8 +1259,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.verify_only:
         p = Path(args.verify_only)
         with Q4VReader(p) as qr:
-            qr.verify()
-        print(f"[PASS] verified {p} ({p.stat().st_size:,} B, 333/333 CRCs, hdr/dir/data CRC32 OK)")
+            vres = qr.verify(require_crc32=True)
+        print(
+            f"[PASS] verified {p} ({p.stat().st_size:,} B, "
+            f"{vres['tensor_crcs_checked']}/{vres['tensor_count']} CRCs, "
+            f"hdr={vres['header_crc32_ok']} dir={vres['dir_crc32_ok']} data={vres['data_crc32_ok']})"
+        )
         return 0
 
     src_sha: Optional[bytes] = None

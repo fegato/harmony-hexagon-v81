@@ -11,6 +11,8 @@
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
 
+#include <errno.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +38,12 @@
 #ifndef FASTRPC_MAP_FD_DELAYED_EXTENDED
 #  define FASTRPC_MAP_FD_DELAYED_EXTENDED 18
 #endif
+#endif
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
 #endif
 
 typedef struct rpc_scratch_slot {
@@ -96,16 +104,85 @@ static uint32_t mark_host_vtcm_yielded(q4_img_fastrpc_t *rpc) {
     return released;
 }
 
-static void configure_img_dsp_paths(const char *dsp_lib_dir) {
-    const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
-    char buf[1024];
-    if (dsp_lib_dir && dsp_lib_dir[0]) {
-        snprintf(buf, sizeof(buf), "%s;%s", dsp_lib_dir, sys_paths);
-    } else {
-        snprintf(buf, sizeof(buf), "%s", sys_paths);
+static pthread_mutex_t g_dsp_path_mu       = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t  g_dsp_path_once     = PTHREAD_ONCE_INIT;
+static const char     *g_dsp_path_init_dir = NULL;
+
+static bool dsp_path_list_contains(const char *list, const char *entry) {
+    if (!list || !list[0] || !entry || !entry[0]) return false;
+    const size_t elen = strlen(entry);
+    const char *p = list;
+    while (*p) {
+        const char *sep = strchr(p, ';');
+        const size_t tlen = sep ? (size_t)(sep - p) : strlen(p);
+        if (tlen == elen && memcmp(p, entry, elen) == 0) return true;
+        if (!sep) break;
+        p = sep + 1;
     }
-    (void)setenv("ADSP_LIBRARY_PATH", buf, 1);
-    (void)setenv("CDSP_LIBRARY_PATH", buf, 1);
+    return false;
+}
+
+static void dsp_path_append_unique(char *buf, size_t cap, const char *entry) {
+    if (!buf || cap == 0u || !entry || !entry[0]) return;
+    if (dsp_path_list_contains(buf, entry)) return;
+    const size_t cur_len = strlen(buf);
+    const size_t ent_len = strlen(entry);
+    const size_t need = cur_len + (cur_len > 0u ? 1u : 0u) + ent_len + 1u;
+    if (need > cap) return;
+    if (cur_len > 0u) {
+        buf[cur_len] = ';';
+        memcpy(buf + cur_len + 1u, entry, ent_len + 1u);
+    } else {
+        memcpy(buf, entry, ent_len + 1u);
+    }
+}
+
+static void dsp_path_update_var(const char *var_name, const char *dsp_lib_dir) {
+    static const char *const k_sys[3] = {
+        "/vendor/dsp/cdsp",
+        "/vendor/lib/rfsa/adsp",
+        "/system/lib/rfsa/adsp"
+    };
+    char buf[2048];
+    buf[0] = '\0';
+    if (dsp_lib_dir && dsp_lib_dir[0]) {
+        dsp_path_append_unique(buf, sizeof(buf), dsp_lib_dir);
+    }
+    const char *existing = getenv(var_name);
+    if (existing && existing[0]) {
+        const char *p = existing;
+        while (*p) {
+            const char *sep = strchr(p, ';');
+            const size_t tlen = sep ? (size_t)(sep - p) : strlen(p);
+            if (tlen > 0u && tlen < 512u) {
+                char tok[512];
+                memcpy(tok, p, tlen);
+                tok[tlen] = '\0';
+                dsp_path_append_unique(buf, sizeof(buf), tok);
+            }
+            if (!sep) break;
+            p = sep + 1;
+        }
+    }
+    for (size_t i = 0u; i < 3u; i++) {
+        dsp_path_append_unique(buf, sizeof(buf), k_sys[i]);
+    }
+    if (buf[0]) {
+        (void)setenv(var_name, buf, 1);
+    }
+}
+
+static void configure_img_dsp_paths_once(void) {
+    dsp_path_update_var("ADSP_LIBRARY_PATH", g_dsp_path_init_dir);
+    dsp_path_update_var("CDSP_LIBRARY_PATH", g_dsp_path_init_dir);
+}
+
+static void configure_img_dsp_paths(const char *dsp_lib_dir) {
+    pthread_mutex_lock(&g_dsp_path_mu);
+    g_dsp_path_init_dir = dsp_lib_dir;
+    pthread_once(&g_dsp_path_once, configure_img_dsp_paths_once);
+    g_dsp_path_init_dir = NULL;
+    pthread_mutex_unlock(&g_dsp_path_mu);
 }
 
 q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t *out_caps) {
@@ -427,8 +504,10 @@ void q4_img_fastrpc_sync_dmabuf_write(int32_t fd) {
 #if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
     if (fd >= 0) {
         struct dma_buf_sync s;
+        s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
         s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-        (void)ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s);
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
     }
 #else
     (void)fd;
@@ -537,14 +616,6 @@ int q4_img_fastrpc_yield_vtcm(q4_img_fastrpc_t *rpc,
     if (out_released_bytes) *out_released_bytes = 0u;
     if (!rpc) return Q4_IMG_ERR_ARG;
 
-    if ((flags & Q4_IMG_YIELD_FLAG_FORCE_CANCEL) != 0u) {
-        uint32_t f = atomic_fetch_or_explicit(&rpc->preempt_flags,
-                                              Q4_IMG_PREEMPT_CANCEL,
-                                              memory_order_acq_rel) |
-                     Q4_IMG_PREEMPT_CANCEL;
-        preempt_ctrl_word_store(rpc, f);
-    }
-
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
     if (rpc->handle_open) {
 #if defined(Q4_IMG_HAVE_DSP_PREEMPT)
@@ -553,6 +624,13 @@ int q4_img_fastrpc_yield_vtcm(q4_img_fastrpc_t *rpc,
         uint32 rel = 0u;
         AEEResult r = q4_img_dsp_yield_vtcm(rpc->handle, (uint32)flags, &st, &rel);
         if (r != 0 || st != 0) return Q4_IMG_ERR_DSP;
+        if ((flags & Q4_IMG_YIELD_FLAG_FORCE_CANCEL) != 0u) {
+            uint32_t f = atomic_fetch_or_explicit(&rpc->preempt_flags,
+                                                  Q4_IMG_PREEMPT_CANCEL,
+                                                  memory_order_acq_rel) |
+                         Q4_IMG_PREEMPT_CANCEL;
+            preempt_ctrl_word_store(rpc, f);
+        }
         (void)mark_host_vtcm_yielded(rpc);
         if (out_released_bytes) *out_released_bytes = (uint32_t)rel;
         return Q4_IMG_OK;
@@ -562,6 +640,13 @@ int q4_img_fastrpc_yield_vtcm(q4_img_fastrpc_t *rpc,
     }
 #endif
 
+    if ((flags & Q4_IMG_YIELD_FLAG_FORCE_CANCEL) != 0u) {
+        uint32_t f = atomic_fetch_or_explicit(&rpc->preempt_flags,
+                                              Q4_IMG_PREEMPT_CANCEL,
+                                              memory_order_acq_rel) |
+                     Q4_IMG_PREEMPT_CANCEL;
+        preempt_ctrl_word_store(rpc, f);
+    }
     uint32_t released = mark_host_vtcm_yielded(rpc);
     if (out_released_bytes) *out_released_bytes = released;
     return Q4_IMG_OK;
@@ -906,4 +991,8 @@ DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_te_layer,     q4_img_te_layer_params_t,  
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_s3_block,     q4_img_s3_block_params_t,     Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_moe_chunk,       q4_img_moe_chunk_params_t,       Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_ocr_reader_run,  q4_img_ocr_reader_params_t,      Q4_IMG_ERR_DSP)
+#endif
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
 #endif

@@ -15,12 +15,22 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #if defined(Q4_ANDROID_APK_DLOPEN)
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#define Q4_FRPC_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "HarmonyFastRPC", __VA_ARGS__)
+#define Q4_FRPC_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HarmonyFastRPC", __VA_ARGS__)
+#else
+#define Q4_FRPC_LOGW(...) ((void)0)
+#define Q4_FRPC_LOGI(...) ((void)0)
+#endif
 
 #include "remote.h"
 #include "rpcmem.h"
@@ -34,6 +44,7 @@ typedef int   (*pfn_remote_session_control)(uint32_t, void *, uint32_t);
 typedef int   (*pfn_fastrpc_mmap)(int, int, void *, int, size_t, enum fastrpc_map_flags);
 typedef int   (*pfn_fastrpc_munmap)(int, int, void *, size_t);
 typedef void *(*pfn_rpcmem_alloc2)(int, uint32, size_t);
+typedef void *(*pfn_rpcmem_alloc)(int, uint32, int);
 typedef void  (*pfn_rpcmem_free)(void *);
 typedef int   (*pfn_rpcmem_to_fd)(void *);
 
@@ -49,6 +60,7 @@ typedef struct q4_fastrpc_dl_tbl {
     pfn_fastrpc_mmap             frpc_mmap;
     pfn_fastrpc_munmap           frpc_munmap;
     pfn_rpcmem_alloc2            mem_alloc2;
+    pfn_rpcmem_alloc             mem_alloc;
     pfn_rpcmem_free              mem_free;
     pfn_rpcmem_to_fd             mem_to_fd;
 } q4_fastrpc_dl_tbl_t;
@@ -57,40 +69,60 @@ static pthread_once_t      g_fastrpc_once = PTHREAD_ONCE_INIT;
 static q4_fastrpc_dl_tbl_t g_fastrpc_tbl;
 
 static void fastrpc_dl_load_once(void) {
-    /* Soname-first per Android 16 SP-HAL public.libraries.txt policy; never
-     * force /vendor/lib64 unless bare soname resolution fails on older OEMs. */
-    void *h = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        h = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
-    }
-    if (!h) {
-        g_fastrpc_tbl.ready = false;
-        return;
-    }
+    /* Try bare soname first per Android 16 SP-HAL public.libraries.txt policy,
+     * then probe vendor/system/staging fallback candidates validating all required
+     * symbols on each candidate rather than giving up after the first dlopen(). */
+    static const char *const k_candidates[] = {
+        "libcdsprpc.so",
+        "/vendor/lib64/libcdsprpc.so",
+        "/system/lib64/libcdsprpc.so",
+        "/vendor/lib/libcdsprpc.so",
+        "/system/lib/libcdsprpc.so",
+        "/data/local/tmp/q4/libcdsprpc.so"
+    };
 
-    g_fastrpc_tbl.h64_open     = (pfn_remote_handle64_open)(uintptr_t)dlsym(h, "remote_handle64_open");
-    g_fastrpc_tbl.h64_invoke   = (pfn_remote_handle64_invoke)(uintptr_t)dlsym(h, "remote_handle64_invoke");
-    g_fastrpc_tbl.h64_close    = (pfn_remote_handle64_close)(uintptr_t)dlsym(h, "remote_handle64_close");
-    g_fastrpc_tbl.h64_control  = (pfn_remote_handle64_control)(uintptr_t)dlsym(h, "remote_handle64_control");
-    g_fastrpc_tbl.h_control    = (pfn_remote_handle_control)(uintptr_t)dlsym(h, "remote_handle_control");
-    g_fastrpc_tbl.sess_control = (pfn_remote_session_control)(uintptr_t)dlsym(h, "remote_session_control");
-    g_fastrpc_tbl.frpc_mmap    = (pfn_fastrpc_mmap)(uintptr_t)dlsym(h, "fastrpc_mmap");
-    g_fastrpc_tbl.frpc_munmap  = (pfn_fastrpc_munmap)(uintptr_t)dlsym(h, "fastrpc_munmap");
-    g_fastrpc_tbl.mem_alloc2   = (pfn_rpcmem_alloc2)(uintptr_t)dlsym(h, "rpcmem_alloc2");
-    g_fastrpc_tbl.mem_free     = (pfn_rpcmem_free)(uintptr_t)dlsym(h, "rpcmem_free");
-    g_fastrpc_tbl.mem_to_fd    = (pfn_rpcmem_to_fd)(uintptr_t)dlsym(h, "rpcmem_to_fd");
+    for (size_t i = 0u; i < sizeof(k_candidates) / sizeof(k_candidates[0]); i++) {
+        const char *cand = k_candidates[i];
+        void *h = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            Q4_FRPC_LOGW("dlopen(%s) failed: %s", cand, dlerror() ? dlerror() : "unknown");
+            continue;
+        }
 
-    if (g_fastrpc_tbl.h64_open && g_fastrpc_tbl.h64_invoke && g_fastrpc_tbl.h64_close &&
-        g_fastrpc_tbl.h64_control && g_fastrpc_tbl.h_control && g_fastrpc_tbl.sess_control &&
-        g_fastrpc_tbl.frpc_mmap && g_fastrpc_tbl.frpc_munmap &&
-        g_fastrpc_tbl.mem_alloc2 && g_fastrpc_tbl.mem_free && g_fastrpc_tbl.mem_to_fd) {
-        g_fastrpc_tbl.dl_handle = h;
-        g_fastrpc_tbl.ready     = true;
-    } else {
+        q4_fastrpc_dl_tbl_t t;
+        t.dl_handle    = h;
+        t.ready        = false;
+        t.h64_open     = (pfn_remote_handle64_open)(uintptr_t)dlsym(h, "remote_handle64_open");
+        t.h64_invoke   = (pfn_remote_handle64_invoke)(uintptr_t)dlsym(h, "remote_handle64_invoke");
+        t.h64_close    = (pfn_remote_handle64_close)(uintptr_t)dlsym(h, "remote_handle64_close");
+        t.h64_control  = (pfn_remote_handle64_control)(uintptr_t)dlsym(h, "remote_handle64_control");
+        t.h_control    = (pfn_remote_handle_control)(uintptr_t)dlsym(h, "remote_handle_control");
+        t.sess_control = (pfn_remote_session_control)(uintptr_t)dlsym(h, "remote_session_control");
+        t.frpc_mmap    = (pfn_fastrpc_mmap)(uintptr_t)dlsym(h, "fastrpc_mmap");
+        t.frpc_munmap  = (pfn_fastrpc_munmap)(uintptr_t)dlsym(h, "fastrpc_munmap");
+        t.mem_alloc2   = (pfn_rpcmem_alloc2)(uintptr_t)dlsym(h, "rpcmem_alloc2");
+        t.mem_alloc    = (pfn_rpcmem_alloc)(uintptr_t)dlsym(h, "rpcmem_alloc");
+        t.mem_free     = (pfn_rpcmem_free)(uintptr_t)dlsym(h, "rpcmem_free");
+        t.mem_to_fd    = (pfn_rpcmem_to_fd)(uintptr_t)dlsym(h, "rpcmem_to_fd");
+
+        if (t.h64_open && t.h64_invoke && t.h64_close &&
+            t.h64_control && t.h_control && t.sess_control &&
+            t.frpc_mmap && t.frpc_munmap &&
+            (t.mem_alloc2 || t.mem_alloc) && t.mem_free && t.mem_to_fd) {
+            t.ready       = true;
+            g_fastrpc_tbl = t;
+            Q4_FRPC_LOGI("Loaded FastRPC from %s (rpcmem_alloc2=%d)",
+                         cand, t.mem_alloc2 ? 1 : 0);
+            return;
+        }
+        Q4_FRPC_LOGW("FastRPC candidate %s missing required symbols; trying next", cand);
         dlclose(h);
-        g_fastrpc_tbl.dl_handle = NULL;
-        g_fastrpc_tbl.ready     = false;
     }
+
+    g_fastrpc_tbl.dl_handle = NULL;
+    g_fastrpc_tbl.ready     = false;
+    Q4_FRPC_LOGW("No usable libcdsprpc.so found across %zu candidates",
+                 sizeof(k_candidates) / sizeof(k_candidates[0]));
 }
 
 bool q4_fastrpc_dl_available(void) {
@@ -140,7 +172,18 @@ int fastrpc_munmap(int domain, int fd, void *addr, size_t length) {
 
 void *rpcmem_alloc2(int heapid, uint32 flags, size_t size) {
     if (!q4_fastrpc_dl_available()) return NULL;
-    return g_fastrpc_tbl.mem_alloc2(heapid, flags, size);
+    if (g_fastrpc_tbl.mem_alloc2) {
+        return g_fastrpc_tbl.mem_alloc2(heapid, flags, size);
+    }
+    if (g_fastrpc_tbl.mem_alloc) {
+        /* Legacy rpcmem_alloc takes signed int size -> reject > INT_MAX (~2 GiB) */
+        if (size > (size_t)INT_MAX) {
+            Q4_FRPC_LOGW("rpcmem_alloc fallback rejected size=%zu > INT_MAX", size);
+            return NULL;
+        }
+        return g_fastrpc_tbl.mem_alloc(heapid, flags, (int)size);
+    }
+    return NULL;
 }
 
 void rpcmem_free(void *po) {

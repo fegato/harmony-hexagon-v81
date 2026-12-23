@@ -32,6 +32,12 @@
 #define IMG_LOGE(...) ((void)0)
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 static pthread_mutex_t  g_img_mu         = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t   g_img_cv         = PTHREAD_COND_INITIALIZER;
 static q4_img_engine_t *g_img_eng        = NULL;
@@ -41,10 +47,26 @@ static bool             g_img_closing    = false;
 
 static char *dup_jstr_opt(JNIEnv *env, jstring js) {
     if (!env || !js) return NULL;
-    const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
-    if (!utf) return NULL;
-    char *copy = (utf[0] != '\0') ? strdup(utf) : NULL;
-    (*env)->ReleaseStringUTFChars(env, js, utf);
+    const jsize u16_len = (*env)->GetStringLength(env, js);
+    if (u16_len <= 0) return NULL;
+    const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
+    if (!u16) return NULL;
+    size_t utf8_len = 0u;
+    int rc = q4_img_utf16_to_utf8((const uint16_t *)u16, (size_t)u16_len, NULL, 0u, &utf8_len);
+    char *copy = NULL;
+    if (rc == Q4_IMG_OK && utf8_len > 0u) {
+        copy = (char *)malloc(utf8_len + 1u);
+        if (copy) {
+            size_t written = 0u;
+            if (q4_img_utf16_to_utf8((const uint16_t *)u16, (size_t)u16_len,
+                                     copy, utf8_len + 1u, &written) != Q4_IMG_OK ||
+                written == 0u) {
+                free(copy);
+                copy = NULL;
+            }
+        }
+    }
+    (*env)->ReleaseStringChars(env, js, u16);
     return copy;
 }
 
@@ -151,14 +173,37 @@ Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageOpen(
     cfg.te_path       = te_path;
     cfg.vae_path      = vae_path;
     cfg.dsp_lib_dir   = dsp_dir;
-    cfg.verify_sha256 = true;
     /* Commercial Guard enforced by default; explicit BYOM opt-in via HARMONY_IMAGE_ALLOW_BYOM=1 */
     const char *byom_env = getenv("HARMONY_IMAGE_ALLOW_BYOM");
     cfg.allow_byom = (byom_env && byom_env[0] == '1');
 
+    /* App-private verified-pack stamp cache (#83): skips full 16 GiB SHA-256 re-hash across
+     * ephemeral :image respawns ONLY when (dev, ino, size, mtime, 4096B-header-SHA256) match
+     * a 0600 uid-owned stamp in a verified app-private directory (never /tmp). */
+    char verify_cache_dir[512];
+    const bool has_verify_cache = q4_img_verify_cache_resolve_dir(
+        dit_path, verify_cache_dir, sizeof(verify_cache_dir), true);
+    bool all_stamps_valid = false;
+    if (has_verify_cache) {
+        all_stamps_valid = q4_img_verify_cache_check(verify_cache_dir, dit_path);
+        if (all_stamps_valid && te_path) {
+            all_stamps_valid = q4_img_verify_cache_check(verify_cache_dir, te_path);
+        }
+        if (all_stamps_valid && vae_path) {
+            all_stamps_valid = q4_img_verify_cache_check(verify_cache_dir, vae_path);
+        }
+    }
+    cfg.verify_sha256 = !all_stamps_valid;
+
     q4_img_engine_t *eng = NULL;
     char err[256] = {0};
     int rc = q4_img_engine_open(&cfg, &eng, err, sizeof(err));
+
+    if (rc == Q4_IMG_OK && eng && has_verify_cache && cfg.verify_sha256) {
+        (void)q4_img_verify_cache_record(verify_cache_dir, dit_path);
+        if (te_path)  (void)q4_img_verify_cache_record(verify_cache_dir, te_path);
+        if (vae_path) (void)q4_img_verify_cache_record(verify_cache_dir, vae_path);
+    }
 
     free(dit_path);
     free(te_path);
@@ -183,7 +228,9 @@ Java_com_harmony_qwen4_service_HarmonyImageNative_nativeImageOpen(
     pthread_cond_broadcast(&g_img_cv);
     pthread_mutex_unlock(&g_img_mu);
 
-    IMG_LOGI("nativeImageOpen OK: backend=%s dma40=%d", caps.backend_name, caps.dma40_supported ? 1 : 0);
+    IMG_LOGI("nativeImageOpen OK: backend=%s dma40=%d verify_cache=%s",
+             caps.backend_name, caps.dma40_supported ? 1 : 0,
+             all_stamps_valid ? "hit" : (has_verify_cache ? "miss-recorded" : "disabled"));
     return 0;
 }
 
@@ -335,3 +382,7 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
     (void)reserved;
     close_image_engine_internal_ex(false);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

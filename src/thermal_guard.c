@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -249,7 +250,9 @@ void q4_mem_watermarks_for_tier(double mem_total_mb,
 bool q4_mem_watermark_eval(double mem_avail_mb,
                            const q4_mem_watermarks_t *wm,
                            bool prev_under_pressure) {
-    if (!wm || mem_avail_mb <= 0.0) return prev_under_pressure;
+    /* Negative or non-finite values indicate an unreadable/unknown reading;
+     * 0.0 MiB is a valid critical low-memory reading and MUST trigger pressure. */
+    if (!wm || !isfinite(mem_avail_mb) || mem_avail_mb < 0.0) return prev_under_pressure;
     if (!prev_under_pressure) {
         return mem_avail_mb < wm->low_mb;
     }
@@ -359,7 +362,7 @@ int q4_rm_probe_exact_dense_bytes(const char *q4rm_path, q4_rm_dense_probe_t *ou
         out->lm_head_bytes              = hdr.lm_head_data_bytes;
         out->mtp_dense_bytes            = hdr.mtp_data_bytes;
         out->odirect_stream_bytes       = hdr.embd_data_bytes;
-        out->exact_resident_dense_bytes = hdr.dense_data_bytes + hdr.lm_head_data_bytes;
+        out->exact_resident_dense_bytes = hdr.dense_data_bytes + hdr.lm_head_data_bytes + hdr.mtp_data_bytes;
     }
 
     (void)q4_fadvise_dontneed(fd, 0, 0);

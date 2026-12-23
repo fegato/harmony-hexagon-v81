@@ -13,6 +13,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -2263,6 +2269,941 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
     unlink(p_aud50);
 }
 
+/* =========================================================================
+ * Test 11: v3.0.1 Hardening & Correctness Regression Suite
+ *   (#83, #86, #88, #92, #93, #101, #109, #118, #125, #128)
+ * ========================================================================= */
+
+static bool write_f32_wav_raw(const char *path, const float *samples, size_t n, uint32_t sr) {
+    uint8_t hdr[44];
+    const uint32_t data_bytes = (uint32_t)(n * 4u);
+    memcpy(hdr + 0u,  "RIFF", 4u);
+    uint32_t riff_sz = 36u + data_bytes;
+    hdr[4]  = (uint8_t)(riff_sz & 0xFFu);        hdr[5]  = (uint8_t)((riff_sz >> 8) & 0xFFu);
+    hdr[6]  = (uint8_t)((riff_sz >> 16) & 0xFFu); hdr[7]  = (uint8_t)((riff_sz >> 24) & 0xFFu);
+    memcpy(hdr + 8u,  "WAVEfmt ", 8u);
+    hdr[16] = 16u; hdr[17] = 0u; hdr[18] = 0u; hdr[19] = 0u;
+    hdr[20] = 3u;  hdr[21] = 0u; /* IEEE float */
+    hdr[22] = 1u;  hdr[23] = 0u; /* mono */
+    hdr[24] = (uint8_t)(sr & 0xFFu);        hdr[25] = (uint8_t)((sr >> 8) & 0xFFu);
+    hdr[26] = (uint8_t)((sr >> 16) & 0xFFu); hdr[27] = (uint8_t)((sr >> 24) & 0xFFu);
+    uint32_t br = sr * 4u;
+    hdr[28] = (uint8_t)(br & 0xFFu);        hdr[29] = (uint8_t)((br >> 8) & 0xFFu);
+    hdr[30] = (uint8_t)((br >> 16) & 0xFFu); hdr[31] = (uint8_t)((br >> 24) & 0xFFu);
+    hdr[32] = 4u;  hdr[33] = 0u; /* block align */
+    hdr[34] = 32u; hdr[35] = 0u; /* bits per sample */
+    memcpy(hdr + 36u, "data", 4u);
+    hdr[40] = (uint8_t)(data_bytes & 0xFFu);        hdr[41] = (uint8_t)((data_bytes >> 8) & 0xFFu);
+    hdr[42] = (uint8_t)((data_bytes >> 16) & 0xFFu); hdr[43] = (uint8_t)((data_bytes >> 24) & 0xFFu);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = (fwrite(hdr, 1u, 44u, fp) == 44u && fwrite(samples, 4u, n, fp) == n);
+    fclose(fp);
+    return ok;
+}
+
+/* Rewrites an existing valid Q4AU file placing a custom non-NUL-terminated vocab at the
+ * EXACT page-aligned EOF (vocab_off + vocab_len == file_size == K * page_size) to
+ * reproduce ASan page-boundary SEGV if any parser calls strstr/strtoul past vocab_len! */
+static bool make_page_end_vocab_q4aud(const char *src_path, const char *dst_path, const char *vocab_no_nul) {
+    FILE *fp = fopen(src_path, "rb");
+    if (!fp) return false;
+    fseek(fp, 0, SEEK_END);
+    const size_t src_sz = (size_t)ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc(src_sz);
+    if (!buf || fread(buf, 1u, src_sz, fp) != src_sz) { free(buf); fclose(fp); return false; }
+    fclose(fp);
+
+    const size_t vlen = strlen(vocab_no_nul);
+    long pg_l = sysconf(_SC_PAGESIZE);
+    const size_t pg = (pg_l > 0) ? (size_t)pg_l : 4096u;
+    const size_t min_sz = src_sz + vlen;
+    const size_t new_sz = ((min_sz + pg - 1u) / pg) * pg;
+    const size_t voff   = new_sz - vlen;
+
+    uint8_t *nb = (uint8_t *)calloc(new_sz, 1u);
+    if (!nb) { free(buf); return false; }
+    memcpy(nb, buf, src_sz);
+    free(buf);
+    memcpy(nb + voff, vocab_no_nul, vlen); /* NO NUL byte after vocab — ends on exact page boundary! */
+
+    q4_audio_header_t hdr;
+    memcpy(&hdr, nb, sizeof(hdr));
+    hdr.vocab_off = (uint64_t)voff;
+    hdr.vocab_len = (uint64_t)vlen;
+    hdr.flags |= Q4_AUD_FLAG_HAS_SHA256;
+    q4_aud_sha256(nb + Q4_AUD_HEADER_BYTES, new_sz - Q4_AUD_HEADER_BYTES, hdr.sha256);
+    memcpy(nb, &hdr, sizeof(hdr));
+
+    FILE *of = fopen(dst_path, "wb");
+    bool ok = false;
+    if (of) {
+        ok = (fwrite(nb, 1u, new_sz, of) == new_sz);
+        fclose(of);
+    }
+    free(nb);
+    return ok;
+}
+
+/* Build a Cohere2 pack with custom vocab & transition map for testing <0xHH> byte-fallback & 14 languages */
+static bool build_mini_cohere2_custom_vocab(const char *path,
+                                            const char *vocab_json,
+                                            const uint32_t next_tok[16]) {
+    mock_q4au_t m;
+    memset(&m, 0, sizeof(m));
+    m.model_kind  = Q4_AUD_MODEL_COHERE_ASR2;
+    m.flags       = Q4_AUD_FLAG_BILINGUAL_AR_EN;
+    m.sample_rate = 16000u;
+    m.n_mel_bins  = 128u;
+    m.n_fft       = 512u;
+    m.hop_length  = 160u;
+    m.meta_json   =
+        "{\"model_type\":\"cohere_asr_v2\",\"win_length\":400,\"preemphasis\":0.97,"
+        "\"max_audio_clip_s\":35.0,\"overlap_chunk_second\":5.0,"
+        "\"subsampling_factor\":8,\"subsampling_conv_ch\":8,"
+        "\"enc_layers\":1,\"enc_dim\":64,\"enc_heads\":4,\"enc_ffn_dim\":128,"
+        "\"enc_conv_kernel\":9,\"enc_ff_scale\":0.5,"
+        "\"dec_layers\":1,\"dec_dim\":64,\"dec_heads\":4,\"dec_kv_heads\":2,"
+        "\"dec_ca_kv_heads\":4,\"dec_head_dim\":16,\"dec_ffn_dim\":128,"
+        "\"vocab_size\":16,\"max_length\":12,\"rms_norm_eps\":2.44140625e-10,\"rope_theta\":10000.0,"
+        "\"nospeech_id\":1,\"pad_id\":2,\"eos_id\":3,\"bos_id\":4,\"startoftranscript_id\":4,"
+        "\"pnc_id\":5,\"nopnc_id\":6,\"startofcontext_id\":7,\"unklang_id\":8,"
+        "\"ar_id\":9,\"en_id\":10,\"verbatim_id\":11,\"clean_id\":12,\"decoder_start_id\":13,"
+        "\"lang_ids\":{\"ar\":9,\"en\":10,\"fr\":10,\"de\":10,\"el\":8,\"ko\":8,\"ja\":8,\"zh\":8}}";
+    m.vocab_utf8 = vocab_json;
+
+    bool ok = true;
+    uint32_t d_c8_1[4] = {8u, 1u, 3u, 3u}, d_c8_8[4] = {8u, 8u, 1u, 1u}, d8[4] = {8u, 0u, 0u, 0u};
+    uint32_t d64x128[4] = {64u, 128u, 0u, 0u}, d128x64[4] = {128u, 64u, 0u, 0u};
+    uint32_t d64x64[4]  = {64u, 64u, 0u, 0u},  d32x64[4]  = {32u, 64u, 0u, 0u};
+    uint32_t d16x64[4]  = {16u, 64u, 0u, 0u},  d64x9[4]   = {64u, 9u, 0u, 0u};
+    uint32_t d64[4]     = {64u, 0u, 0u, 0u},   d128[4]    = {128u, 0u, 0u, 0u}, d16[4] = {16u, 0u, 0u, 0u};
+
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv0.w", Q4_AUD_QT_F32, 4u, d_c8_1, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv0.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv2.w", Q4_AUD_QT_F32, 4u, d_c8_1, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv2.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv3.w", Q4_AUD_QT_F32, 4u, d_c8_8, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv3.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv5.w", Q4_AUD_QT_F32, 4u, d_c8_1, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv5.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv6.w", Q4_AUD_QT_F32, 4u, d_c8_8, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv6.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.out.w",   Q4_AUD_QT_Q4_0_G32, 2u, d64x128, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.out.b",   Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+
+    ok &= mock_q4au_add_const(&m, "enc.L0.norm_ff1",   Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff1.gate.w", Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff1.gate.b", Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff1.up.w",   Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff1.up.b",   Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff1.down.w", Q4_AUD_QT_Q4_0_G32, 2u, d64x128, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff1.down.b", Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.norm_attn",  Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.attn.q.w",   Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.attn.k.w",   Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.attn.v.w",   Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.attn.q_norm",Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.attn.k_norm",Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.attn.o.w",   Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.attn.o.b",   Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.norm_conv",  Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.conv_pw1.w", Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.conv_pw1.b", Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.conv_dw.w",  Q4_AUD_QT_F32, 2u, d64x9, 0.05f, 0.02f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.conv_dw.b",  Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.conv_pw2.w", Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.conv_pw2.b", Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.norm_ff2",   Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff2.gate.w", Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff2.gate.b", Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff2.up.w",   Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff2.up.b",   Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff2.down.w", Q4_AUD_QT_Q4_0_G32, 2u, d64x128, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "enc.L0.ff2.down.b", Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.final_norm",    Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+
+    ok &= mock_q4au_add_const(&m, "dec.bridge",     Q4_AUD_QT_Q8_0_G32, 2u, d64x64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "dec.final_norm", Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    float emb[16u * 64u];
+    memset(emb, 0, sizeof(emb));
+    for (uint32_t v = 0u; v < 16u; v++) {
+        for (uint32_t k = 0u; k < 4u; k++) emb[v * 64u + v * 4u + k] = 1.0f;
+    }
+    ok &= mock_q4au_add_tensor(&m, "dec.embed", Q4_AUD_QT_Q8_0_G32, 2u, d16x64, emb);
+
+    float ffn_g[128u * 64u], ffn_u[128u * 64u], ffn_d[64u * 128u];
+    memset(ffn_g, 0, sizeof(ffn_g));
+    memset(ffn_u, 0, sizeof(ffn_u));
+    memset(ffn_d, 0, sizeof(ffn_d));
+    for (uint32_t src = 0u; src < 16u; src++) {
+        const uint32_t dst = next_tok[src];
+        for (uint32_t k = 0u; k < 4u; k++) {
+            ffn_g[src * 64u + src * 4u + k] = 1.5f;
+            ffn_u[src * 64u + src * 4u + k] = 1.5f;
+            ffn_d[(dst * 4u + k) * 128u + src] = 6.0f;
+        }
+    }
+    ok &= mock_q4au_add_const(&m, "dec.L0.norm_sa",    Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.sa.q.w",     Q4_AUD_QT_Q8_0_G32, 2u, d64x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.sa.k.w",     Q4_AUD_QT_Q8_0_G32, 2u, d32x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.sa.v.w",     Q4_AUD_QT_Q8_0_G32, 2u, d32x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.sa.q_norm",  Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.sa.k_norm",  Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.sa.o.w",     Q4_AUD_QT_Q8_0_G32, 2u, d64x64, 0.0f, 0.001f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.norm_ca",    Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.ca.q.w",     Q4_AUD_QT_Q8_0_G32, 2u, d64x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.ca.k.w",     Q4_AUD_QT_Q8_0_G32, 2u, d64x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.ca.v.w",     Q4_AUD_QT_Q8_0_G32, 2u, d64x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.ca.q_norm",  Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.ca.k_norm",  Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.ca.o.w",     Q4_AUD_QT_Q8_0_G32, 2u, d64x64, 0.0f, 0.001f);
+    ok &= mock_q4au_add_const(&m, "dec.L0.norm_ffn",   Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_tensor(&m, "dec.L0.ffn.gate.w",Q4_AUD_QT_Q8_0_G32, 2u, d128x64, ffn_g);
+    ok &= mock_q4au_add_tensor(&m, "dec.L0.ffn.up.w",  Q4_AUD_QT_Q8_0_G32, 2u, d128x64, ffn_u);
+    ok &= mock_q4au_add_tensor(&m, "dec.L0.ffn.down.w",Q4_AUD_QT_Q8_0_G32, 2u, d64x128, ffn_d);
+
+    bool written = ok && mock_q4au_write(&m, path);
+    mock_q4au_free(&m);
+    return written;
+}
+
+/* Build a synthetic Audar pack with constant-code stuck-loop speech_head (or bad speech_head rows) */
+static bool build_mini_audar_special(const char *path,
+                                     uint32_t min_toks,
+                                     uint32_t max_toks,
+                                     uint32_t speech_head_rows,
+                                     bool force_stuck_loop,
+                                     const char *custom_vocab_opt) {
+    mock_q4au_t m;
+    memset(&m, 0, sizeof(m));
+    m.model_kind  = Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC;
+    m.flags       = Q4_AUD_FLAG_HAS_VOCOS | Q4_AUD_FLAG_BILINGUAL_AR_EN;
+    m.sample_rate = 24000u;
+    m.n_mel_bins  = 0u;
+    m.n_fft       = 1920u;
+    m.hop_length  = 480u;
+    char meta_buf[1536];
+    snprintf(meta_buf, sizeof(meta_buf),
+        "{\"model_type\":\"audar_tts_neucodec\","
+        "\"llm_layers\":1,\"llm_hidden\":64,\"llm_inter\":128,\"llm_heads\":4,\"llm_kv_heads\":2,\"llm_head_dim\":16,"
+        "\"llm_rms_eps\":1e-6,\"llm_rope_theta\":1000000.0,\"llm_vocab_size\":144,\"eos_id\":3,"
+        "\"speech_base_id\":64,\"n_speech\":64,"
+        "\"ref_text_start_id\":128,\"ref_text_end_id\":129,\"ref_speech_start_id\":130,\"ref_speech_end_id\":131,"
+        "\"target_text_start_id\":132,\"target_text_end_id\":133,\"target_codes_start_id\":134,\"target_codes_end_id\":135,"
+        "\"expr_tag_ids\":{\"[laughs]\":136,\"[curious]\":137,\"[excited]\":138,\"[sighs]\":139,"
+        "\"[exhales]\":140,\"[mischievously]\":141,\"[whispers]\":142,\"[sarcastic]\":143},"
+        "\"default_temp\":0.7,\"default_top_k\":20,\"default_top_p\":0.8,\"default_rep_penalty\":1.0,"
+        "\"expressive_temp\":1.0,\"expressive_top_k\":40,\"expressive_top_p\":0.9,"
+        "\"min_new_tokens\":%u,\"max_new_tokens\":%u,"
+        "\"codec_dim\":64,\"codec_layers\":1,\"codec_heads\":4,\"codec_head_dim\":16,\"codec_mlp_dim\":128,"
+        "\"codec_gn_groups\":8,\"codec_rms_eps\":1e-6,\"codec_rope_theta\":10000.0,\"codec_rope_mode\":\"head\","
+        "\"codec_n_fft\":1920,\"codec_hop\":480,\"codec_pad\":720,"
+        "\"voices\":[{\"name\":\"demo_male_1\",\"ref_text\":\"hi\",\"ref_codes\":[1,2]}]}",
+        min_toks, max_toks);
+    m.meta_json = meta_buf;
+    m.vocab_utf8 = custom_vocab_opt ? custom_vocab_opt :
+        "{\"vocab\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\",\"k\",\"l\",\"m\",\"n\",\"o\",\"p\","
+        "\"q\",\"r\",\"s\",\"t\",\"u\",\"v\",\"w\",\"x\",\"y\",\"z\",\"0\",\"1\",\"2\",\"6\",\"[\",\"]\",\"!\",\":\","
+        "\"\\u0120\",\"\\u010a\",\"he\",\"ll\",\"lo\",\"hello\"],"
+        "\"merges\":[\"h e\",\"l l\",\"l o\",\"he ll\",\"hell o\"]}";
+
+    bool ok = true;
+    uint32_t d64[4] = {64u, 0u, 0u, 0u}, d32[4] = {32u, 0u, 0u, 0u};
+    uint32_t d64x64[4] = {64u, 64u, 0u, 0u}, d32x64[4] = {32u, 64u, 0u, 0u};
+    uint32_t d128x64[4] = {128u, 64u, 0u, 0u}, d64x128[4] = {64u, 128u, 0u, 0u};
+    uint32_t d80x64[4] = {80u, 64u, 0u, 0u}, d_sph[4] = {speech_head_rows, 64u, 0u, 0u};
+
+    if (force_stuck_loop) {
+        /* Make llm.text_embed all-positive +1, tiny LLM layer, and speech_head row 7 = +5.0
+         * (all other rows = -1.0) so greedy decode deterministically emits stuck [7, 7, 7, ...] */
+        float *te = (float *)malloc(80u * 64u * sizeof(float));
+        float *sh = (float *)malloc((size_t)speech_head_rows * 64u * sizeof(float));
+        for (size_t i = 0u; i < 80u * 64u; i++) te[i] = 1.0f;
+        for (uint32_t r = 0u; r < speech_head_rows; r++) {
+            for (uint32_t c = 0u; c < 64u; c++) sh[(size_t)r * 64u + c] = (r == 7u) ? 5.0f : -1.0f;
+        }
+        ok &= mock_q4au_add_tensor(&m, "llm.text_embed.w",  Q4_AUD_QT_F32, 2u, d80x64, te);
+        ok &= mock_q4au_add_tensor(&m, "llm.speech_head.w", Q4_AUD_QT_F32, 2u, d_sph,  sh);
+        free(te); free(sh);
+    } else {
+        ok &= mock_q4au_add_const(&m, "llm.text_embed.w",  Q4_AUD_QT_Q4_0_G32, 2u, d80x64, 0.0f, 0.15f);
+        ok &= mock_q4au_add_const(&m, "llm.speech_head.w", Q4_AUD_QT_Q8_0_G32, 2u, d_sph,  0.0f, 0.25f);
+    }
+    ok &= mock_q4au_add_const(&m, "llm.final_norm",    Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.norm_attn",  Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.attn.q.w",   Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.attn.q.b",   Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.attn.k.w",   Q4_AUD_QT_Q4_0_G32, 2u, d32x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.attn.k.b",   Q4_AUD_QT_F32, 1u, d32, 0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.attn.v.w",   Q4_AUD_QT_Q4_0_G32, 2u, d32x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.attn.v.b",   Q4_AUD_QT_F32, 1u, d32, 0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.attn.o.w",   Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.norm_mlp",   Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.mlp.gate.w", Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.mlp.up.w",   Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.002f);
+    ok &= mock_q4au_add_const(&m, "llm.L0.mlp.down.w", Q4_AUD_QT_Q4_0_G32, 2u, d64x128, 0.0f, 0.002f);
+
+    uint32_t d64x8[4] = {64u, 8u, 0u, 0u}, d64x448[4] = {64u, 448u, 0u, 0u};
+    uint32_t d64x192[4] = {64u, 192u, 0u, 0u}, d192x64[4] = {192u, 64u, 0u, 0u};
+    uint32_t d1922x64[4] = {1922u, 64u, 0u, 0u}, d1922[4] = {1922u, 0u, 0u, 0u};
+    ok &= mock_q4au_add_const(&m, "codec.fsq_proj.w", Q4_AUD_QT_F32, 2u, d64x8, 0.0f, 0.2f);
+    ok &= mock_q4au_add_const(&m, "codec.fsq_proj.b", Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.02f);
+    ok &= mock_q4au_add_const(&m, "codec.embed.w",    Q4_AUD_QT_Q8_0_G32, 2u, d64x448, 0.0f, 0.04f);
+    ok &= mock_q4au_add_const(&m, "codec.embed.b",    Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    static const char *const k_res[4] = { "codec.prior.0", "codec.prior.1", "codec.post.0", "codec.post.1" };
+    for (int r = 0; r < 4 && ok; r++) {
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%s.norm1.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "%s.norm1.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "%s.conv1.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_Q4_0_G32, 2u, d64x192, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "%s.conv1.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "%s.norm2.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "%s.norm2.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "%s.conv2.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_Q4_0_G32, 2u, d64x192, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "%s.conv2.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    }
+    ok &= mock_q4au_add_const(&m, "codec.L0.norm_att", Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "codec.L0.c_attn.w", Q4_AUD_QT_Q4_0_G32, 2u, d192x64, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "codec.L0.c_proj.w", Q4_AUD_QT_Q4_0_G32, 2u, d64x64, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "codec.L0.norm_ffn", Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "codec.L0.fc1.w",    Q4_AUD_QT_Q4_0_G32, 2u, d128x64, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "codec.L0.fc2.w",    Q4_AUD_QT_Q4_0_G32, 2u, d64x128, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "codec.final_norm.w",Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "codec.final_norm.b",Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.0f);
+    ok &= mock_q4au_add_const(&m, "codec.head_out.w",  Q4_AUD_QT_Q8_0_G32, 2u, d1922x64, 0.0f, 0.12f);
+    ok &= mock_q4au_add_const(&m, "codec.head_out.b",  Q4_AUD_QT_F32, 1u, d1922, -1.2f, 0.2f);
+
+    bool written = ok && mock_q4au_write(&m, path);
+    mock_q4au_free(&m);
+    return written;
+}
+
+static void test_v301_audio_hardening_and_correctness(void) {
+    printf("[test] 11. v3.0.1 Hardening & Correctness (#83/#88/#92/#93/#101/#109/#118/#125/#128)...\n");
+
+    /* 11a. #125 BF16 NaN guard (never converts all-1s NaN 0x7FFFFFFF -> -0.0) */
+    {
+        const uint32_t nan_bits[4] = { 0x7FC00000u, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x7F800001u };
+        bool nan_ok = true;
+        for (int i = 0; i < 4; i++) {
+            float f = 0.0f;
+            memcpy(&f, &nan_bits[i], 4u);
+            uint16_t b = q4_aud_f32_to_bf16(f);
+            float rt = q4_aud_bf16_to_f32(b);
+            if (!isnan(rt) || b == 0x8000u) nan_ok = false;
+        }
+        const uint16_t b_pinf = q4_aud_f32_to_bf16(INFINITY);
+        const uint16_t b_ninf = q4_aud_f32_to_bf16(-INFINITY);
+        const float f_one = q4_aud_bf16_to_f32(q4_aud_f32_to_bf16(1.5f));
+        CHECK(nan_ok && b_pinf == 0x7F80u && b_ninf == 0xFF80u && fabsf(f_one - 1.5f) < 1e-6f,
+              "#125 q4_aud_f32_to_bf16 preserves all NaNs (never -0.0) & +/-Inf/normal values");
+    }
+
+    /* 11b. #125 Unaligned F32/F16/BF16 GEMV reads (UBSan-clean 1-byte misaligned pointers) */
+    {
+        const uint32_t N = 4u, K = 32u;
+        float x[32], w_f32[128], y_ref[4], y_u[4];
+        for (uint32_t k = 0u; k < K; k++) x[k] = 0.5f * cosf((float)k * 0.2f);
+        for (uint32_t i = 0u; i < N * K; i++) w_f32[i] = sinf((float)i * 0.17f);
+
+        uint8_t *raw = (uint8_t *)calloc(N * K * 4u + 16u, 1u);
+        uint8_t *unaligned = raw + 1u; /* intentionally misaligned by 1 byte */
+        memcpy(unaligned, w_f32, N * K * sizeof(float));
+        q4_aud_gemv((const uint8_t *)w_f32, Q4_AUD_QT_F32, N, K, NULL, x, y_ref, 1);
+        q4_aud_gemv(unaligned, Q4_AUD_QT_F32, N, K, NULL, x, y_u, 1);
+        float d_f32 = 0.0f;
+        for (uint32_t i = 0u; i < N; i++) { float d = fabsf(y_ref[i] - y_u[i]); if (d > d_f32) d_f32 = d; }
+
+        uint16_t w16[128];
+        for (uint32_t i = 0u; i < N * K; i++) w16[i] = q4_aud_f32_to_fp16(w_f32[i]);
+        memcpy(unaligned, w16, sizeof(w16));
+        q4_aud_gemv((const uint8_t *)w16, Q4_AUD_QT_F16, N, K, NULL, x, y_ref, 1);
+        q4_aud_gemv(unaligned, Q4_AUD_QT_F16, N, K, NULL, x, y_u, 1);
+        float d_f16 = 0.0f;
+        for (uint32_t i = 0u; i < N; i++) { float d = fabsf(y_ref[i] - y_u[i]); if (d > d_f16) d_f16 = d; }
+
+        for (uint32_t i = 0u; i < N * K; i++) w16[i] = q4_aud_f32_to_bf16(w_f32[i]);
+        memcpy(unaligned, w16, sizeof(w16));
+        q4_aud_gemv((const uint8_t *)w16, Q4_AUD_QT_BF16, N, K, NULL, x, y_ref, 1);
+        q4_aud_gemv(unaligned, Q4_AUD_QT_BF16, N, K, NULL, x, y_u, 1);
+        float d_bf16 = 0.0f;
+        for (uint32_t i = 0u; i < N; i++) { float d = fabsf(y_ref[i] - y_u[i]); if (d > d_bf16) d_bf16 = d; }
+        free(raw);
+        CHECK(d_f32 < 1e-5f && d_f16 == 0.0f && d_bf16 == 0.0f,
+              "#125 Unaligned (offset +1B) F32/F16/BF16 GEMV parity with zero UBSan faults");
+    }
+
+    /* 11c. #125 SHA-256 fail-closed on unsigned Q4AU file */
+    {
+        char p_src[256], p_uns[256];
+        snprintf(p_src, sizeof(p_src), "/tmp/q4aud_t11_src_%ld.q4aud", (long)getpid());
+        snprintf(p_uns, sizeof(p_uns), "/tmp/q4aud_t11_uns_%ld.q4aud", (long)getpid());
+        bool mk = build_mini_asr_q4aud(p_src);
+        bool wrote_uns = false;
+        if (mk) {
+            FILE *fp = fopen(p_src, "rb");
+            if (fp) {
+                fseek(fp, 0, SEEK_END); size_t sz = (size_t)ftell(fp); fseek(fp, 0, SEEK_SET);
+                uint8_t *b = (uint8_t *)malloc(sz);
+                if (b && fread(b, 1u, sz, fp) == sz) {
+                    q4_audio_header_t h; memcpy(&h, b, sizeof(h));
+                    h.flags &= ~Q4_AUD_FLAG_HAS_SHA256;
+                    memset(h.sha256, 0, 32u);
+                    memcpy(b, &h, sizeof(h));
+                    FILE *of = fopen(p_uns, "wb");
+                    if (of) { wrote_uns = (fwrite(b, 1u, sz, of) == sz); fclose(of); }
+                }
+                free(b);
+                fclose(fp);
+            }
+        }
+        q4_audio_file_t *f1 = NULL, *f2 = NULL;
+        char err[256] = {0};
+        int rc_ver = wrote_uns ? q4_aud_file_open(p_uns, true,  &f1, err, sizeof(err)) : Q4_AUD_OK;
+        int rc_nov = wrote_uns ? q4_aud_file_open(p_uns, false, &f2, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        bool nov_ok = (rc_nov == Q4_AUD_OK && f2 != NULL && !f2->sha256_verified);
+        q4_aud_file_close(f1);
+        q4_aud_file_close(f2);
+        unlink(p_src); unlink(p_uns);
+        CHECK(wrote_uns && rc_ver == Q4_AUD_ERR_SHA256 && nov_ok,
+              "#125 q4_aud_file_open(verify_sha256=true) fails closed (Q4_AUD_ERR_SHA256) on unsigned file");
+    }
+
+    /* 11d. #118 Exact ASan SEGV reproducer: non-NUL vocab_buf ending on exact mmap page boundary */
+    {
+        char p_a0[256], p_a1[256], p_q0[256], p_q1[256];
+        snprintf(p_a0, sizeof(p_a0), "/tmp/q4aud_t11_pg_aud0_%ld.q4aud", (long)getpid());
+        snprintf(p_a1, sizeof(p_a1), "/tmp/q4aud_t11_pg_aud1_%ld.q4aud", (long)getpid());
+        snprintf(p_q0, sizeof(p_q0), "/tmp/q4aud_t11_pg_qw0_%ld.q4aud",  (long)getpid());
+        snprintf(p_q1, sizeof(p_q1), "/tmp/q4aud_t11_pg_qw1_%ld.q4aud",  (long)getpid());
+
+        bool mk_a = build_mini_audar_neucodec_q4aud(p_a0) &&
+                    make_page_end_vocab_q4aud(p_a0, p_a1, "{\"vocab\":[\"a\",\"b\",\"hi\"],\"merges\":[\"h i\"]}");
+        bool mk_q = build_mini_asr_q4aud(p_q0) &&
+                    make_page_end_vocab_q4aud(p_q0, p_q1, "{\"<pad>\":0,\"<bos>\":1,\"<eos>\":2,\"hi\":3");
+        q4_tts_ctx_t *ta = NULL;
+        q4_asr_ctx_t *aq = NULL;
+        char err[256] = {0};
+        int rca = mk_a ? q4_tts_open(p_a1, true, 1, &ta, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        int rcq = mk_q ? q4_asr_open(p_q1, true, 1, &aq, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        q4_tts_close(ta);
+        q4_asr_close(aq);
+        unlink(p_a0); unlink(p_a1); unlink(p_q0); unlink(p_q1);
+        CHECK(mk_a && mk_q && rca == Q4_AUD_OK && rcq == Q4_AUD_OK,
+              "#118 Page-boundary non-NUL mmap vocab_buf opens cleanly under ASan (Audar bpe_load_blob + Qwen3 asr_vocab_load)");
+    }
+
+    /* 11e. #118 Reject llm.speech_head.w with dims[0] < 2 (prevents uninit logits read) */
+    {
+        char p_bad_sph[256];
+        snprintf(p_bad_sph, sizeof(p_bad_sph), "/tmp/q4aud_t11_badsph_%ld.q4aud", (long)getpid());
+        bool mk = build_mini_audar_special(p_bad_sph, 4u, 10u, 1u, false, NULL);
+        q4_tts_ctx_t *t = NULL;
+        char err[256] = {0};
+        int rc = mk ? q4_tts_open(p_bad_sph, true, 1, &t, err, sizeof(err)) : Q4_AUD_OK;
+        q4_tts_close(t);
+        unlink(p_bad_sph);
+        CHECK(mk && rc == Q4_AUD_ERR_FORMAT && t == NULL,
+              "#118 Audar rejects llm.speech_head.w with dims[0] < 2 at open time");
+    }
+
+    /* 11f. #125 VAD 10s steady -32 dBFS ambient noise release + sr > 96000 clamp */
+    {
+        q4_aud_vad_state_t vad;
+        q4_vad_init(&vad);
+        int16_t frame[320];
+        uint32_t rng = 0x13579BDFu;
+        /* Simple 1-pole LPF on PRNG -> band-concentrated steady -32 dBFS ambient noise (rms ~ 0.025) */
+        float lp = 0.0f;
+        float last_p = 1.0f;
+        for (int f = 0; f < 500; f++) { /* 500 * 20 ms = 10.0 seconds */
+            for (int i = 0; i < 320; i++) {
+                rng = rng * 1664525u + 1013904223u;
+                float wn = ((float)(int32_t)(rng >> 16) - 32768.0f) / 32768.0f;
+                lp = 0.65f * lp + 0.35f * wn;
+                float v = lp * 0.10f; /* ~ -32 dBFS in speech band */
+                if (v > 0.99f) v = 0.99f;
+                if (v < -0.99f) v = -0.99f;
+                frame[i] = (int16_t)lrintf(v * 32767.0f);
+            }
+            last_p = q4_vad_step(&vad, frame, 320u, 16000u);
+        }
+        const bool in_sp_after_10s = vad.in_speech;
+        const float floor_after_10s = vad.noise_floor_speech;
+        const bool released = (!in_sp_after_10s && last_p < 0.50f && floor_after_10s > 0.010f);
+
+        /* Loud speech (-12 dBFS) on top of adapted -32 dBFS ambient noise must still trigger! */
+        float sp_p = 0.0f;
+        for (int f = 0; f < 10; f++) {
+            for (int i = 0; i < 320; i++) {
+                double t = (double)(f * 320 + i) / 16000.0;
+                double s = 0.25 * sin(2.0 * M_PI * 450.0 * t)
+                         + 0.18 * sin(2.0 * M_PI * 1050.0 * t);
+                frame[i] = (int16_t)lrint(s * 32767.0);
+            }
+            float p = q4_vad_step(&vad, frame, 320u, 16000u);
+            if (p > sp_p) sp_p = p;
+        }
+
+        /* Sample rate clamp > 96000 Hz matches 48000 Hz cleanly */
+        q4_aud_vad_state_t v_hi, v_48;
+        q4_vad_init(&v_hi); q4_vad_init(&v_48);
+        int16_t f48[960];
+        for (int i = 0; i < 960; i++) {
+            double t = (double)i / 48000.0;
+            f48[i] = (int16_t)lrint(0.20 * sin(2.0 * M_PI * 600.0 * t) * 32767.0);
+        }
+        float p_hi = 0.0f, p_48 = 0.0f;
+        for (int f = 0; f < 8; f++) {
+            p_hi = q4_vad_step(&v_hi, f48, 960u, 192000u);
+            p_48 = q4_vad_step(&v_48, f48, 960u,  48000u);
+        }
+        printf("  [VAD-10S] after 10s -32dBFS: in_sp=%d prob=%.3f floor=%.4f | speech_above=%.3f | sr192k=%.3f==48k=%.3f\n",
+               in_sp_after_10s ? 1 : 0, last_p, floor_after_10s, sp_p, p_hi, p_48);
+        CHECK(released && sp_p >= 0.72f && fabsf(p_hi - p_48) < 1e-6f,
+              "#125 VAD adapts & releases in 10s steady -32 dBFS noise, re-latches on speech, and clamps sr>96k");
+    }
+
+    /* 11g. #128 §3 Mel sr=0 / odd n_fft rejection + target_sample_rate=4000 streaming */
+    {
+        float pcm[1600];
+        for (int i = 0; i < 1600; i++) pcm[i] = 0.25f * sinf((float)(2.0 * M_PI * 400.0 * i / 16000.0));
+        float *mel = NULL; uint32_t nf = 0u;
+        int rc_w0  = q4_aud_mel_whisper_128(pcm, 1600u, 0u, 400u, 160u, 128u, &mel, &nf);
+        int rc_c0  = q4_aud_mel_cohere_128(pcm, 1600u, 0u, 512u, 400u, 160u, 128u, 0.97f, NULL, NULL, &mel, &nf);
+        int rc_co  = q4_aud_mel_cohere_128(pcm, 1600u, 16000u, 511u, 400u, 160u, 128u, 0.97f, NULL, NULL, &mel, &nf);
+        int rc_v0  = q4_aud_mel_vocos_100(pcm, 1600u, 0u, 1024u, 256u, 100u, &mel, &nf);
+
+        stream_collect_t s4k;
+        memset(&s4k, 0, sizeof(s4k));
+        s4k.expected_sr = 4000u; s4k.expected_chunk = 80u; s4k.sizes_ok = true; s4k.sr_ok = true;
+        size_t em4k = 0u; uint32_t fsr4k = 0u; bool c4k = false;
+        int rc_s4 = q4_aud_stream_f32_pcm16_50hz(pcm, 1600u, 16000u, 4000u,
+                                                 test_pcm_chunk_cb, &s4k, &em4k, &fsr4k, &c4k);
+
+        stream_collect_t i4k;
+        memset(&i4k, 0, sizeof(i4k));
+        i4k.expected_sr = 4000u; i4k.expected_chunk = 80u; i4k.sizes_ok = true; i4k.sr_ok = true;
+        q4_aud_inc_streamer_t *ist = q4_aud_inc_streamer_create(16000u, 4000u, test_pcm_chunk_cb, &i4k);
+        int rc_i4 = ist ? q4_aud_inc_streamer_push(ist, pcm, 1600u, true) : Q4_AUD_ERR_OOM;
+        size_t iem = 0u; uint32_t isr = 0u;
+        if (ist) { q4_aud_inc_streamer_stats(ist, &iem, &isr, NULL); q4_aud_inc_streamer_destroy(ist); }
+        free(s4k.pcm); free(i4k.pcm);
+        CHECK(rc_w0 == Q4_AUD_ERR_ARG && rc_c0 == Q4_AUD_ERR_ARG &&
+              rc_co == Q4_AUD_ERR_ARG && rc_v0 == Q4_AUD_ERR_ARG &&
+              rc_s4 == Q4_AUD_OK && fsr4k == 4000u && em4k == 400u && s4k.sizes_ok && s4k.sr_ok &&
+              rc_i4 == Q4_AUD_OK && isr == 4000u && iem == 400u && i4k.sizes_ok && i4k.sr_ok,
+              "#128 Mel rejects sr=0 & odd n_fft; 50Hz & inc streamers accept target_sr=4000 (80-sample chunks)");
+    }
+
+    /* 11h. #88 Cohere2 <0xHH> byte-fallback (<0xD8><0xA2> -> آ + embedded <0x20> + <0x00> skip)
+     *      + #93 silence gate, ultra-short clips, +/-Inf/NaN WAV
+     *      + #109 14-language detection & allowlisted lang_hint */
+    {
+        char p_c88[256], p_c14[256], p_infwav[256];
+        snprintf(p_c88,    sizeof(p_c88),    "/tmp/q4aud_t11_coh88_%ld.q4aud", (long)getpid());
+        snprintf(p_c14,    sizeof(p_c14),    "/tmp/q4aud_t11_coh14_%ld.q4aud", (long)getpid());
+        snprintf(p_infwav, sizeof(p_infwav), "/tmp/q4aud_t11_inf_%ld.wav",     (long)getpid());
+
+        /* Transition: ar(9)/en(10)/unklang(8) -> 14("<0xD8>") -> 15("<0xA2>") -> 0("hello<0x20>world<0x00>") -> 3(eos) */
+        const uint32_t nxt88[16] = {
+            3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u,
+            14u, 14u, 14u, 3u, 3u, 3u,
+            15u, 0u
+        };
+        const char *v88 =
+            "[\"hello<0x20>world<0x00>\",\"<|nospeech|>\",\"<pad>\",\"<|endoftext|>\",\"<|startoftranscript|>\","
+            "\"<|pnc|>\",\"<|nopnc|>\",\"<|startofcontext|>\",\"<|unklang|>\",\"<|ar|>\",\"<|en|>\","
+            "\"<|verbatim|>\",\"<|clean|>\",\"\xe2\x96\x81\",\"<0xD8>\",\"<0xA2>\"]";
+        bool mk88 = build_mini_cohere2_custom_vocab(p_c88, v88, nxt88);
+        q4_asr_ctx_t *asr88 = NULL;
+        char err[256] = {0};
+        int o88 = mk88 ? q4_asr_open(p_c88, true, 2, &asr88, err, sizeof(err)) : Q4_AUD_ERR_IO;
+
+        bool b88_ok = false, sil_ok = false, short_ok = false, inf_ok = false, hint_san_ok = false;
+        if (o88 == Q4_AUD_OK && asr88) {
+            int16_t tone[4000];
+            for (int i = 0; i < 4000; i++) tone[i] = (int16_t)lrintf(0.25f * sinf((float)(2.0 * M_PI * 440.0 * i / 16000.0)) * 32767.0f);
+            q4_asr_result_t r;
+            if (q4_asr_transcribe_pcm16(asr88, tone, 4000u, 16000u, "ar", &r) == Q4_AUD_OK) {
+                /* Expected: U+0622 'آ' (\xD8\xA2) + "hello world" (NUL skipped) */
+                b88_ok = (r.text != NULL && strcmp(r.text, "\xd8\xa2hello world") == 0);
+                q4_asr_result_free(&r);
+            }
+
+            /* #93 Digital silence gate (all zeros -> empty, 0 tokens, 0 segments) */
+            int16_t zeros[16000];
+            memset(zeros, 0, sizeof(zeros));
+            if (q4_asr_transcribe_pcm16(asr88, zeros, 16000u, 16000u, "ar", &r) == Q4_AUD_OK) {
+                sil_ok = (r.text != NULL && r.text[0] == '\0' && r.n_tokens == 0u && r.n_segments == 0u);
+                q4_asr_result_free(&r);
+            }
+
+            /* #109 Malicious lang_hint on silence -> strictly allowlisted [a-zA-Z0-9_-] */
+            if (q4_asr_transcribe_pcm16(asr88, zeros, 16000u, 16000u, "en\",\"pwn\":true", &r) == Q4_AUD_OK) {
+                hint_san_ok = (strcmp(r.language, "en") == 0 && strchr(r.language, '"') == NULL &&
+                               strchr(r.language, ',') == NULL);
+                q4_asr_result_free(&r);
+            }
+
+            /* #93 Ultra-short clips: 1 sample, 10 ms (160), 50 ms (800) -> empty, 0 tokens */
+            short_ok = true;
+            const size_t slens[3] = { 1u, 160u, 800u };
+            for (int k = 0; k < 3; k++) {
+                if (q4_asr_transcribe_pcm16(asr88, tone, slens[k], 16000u, "ar", &r) == Q4_AUD_OK) {
+                    if (!r.text || r.text[0] != '\0' || r.n_tokens != 0u || r.n_segments != 0u) short_ok = false;
+                    q4_asr_result_free(&r);
+                } else {
+                    short_ok = false;
+                }
+            }
+
+            /* #93 Float32 WAV containing +Inf, -Inf, NaN -> zeroed cleanly, zero NaN/hallucination */
+            float fwav[4000];
+            for (int i = 0; i < 4000; i++) fwav[i] = 0.0f;
+            fwav[0] = INFINITY; fwav[1] = -INFINITY; fwav[2] = NAN; fwav[100] = INFINITY;
+            if (write_f32_wav_raw(p_infwav, fwav, 4000u, 16000u)) {
+                q4_aud_wav_t rd;
+                bool rd_ok = (q4_aud_wav_read_mono(p_infwav, &rd) == Q4_AUD_OK && rd.n_samples == 4000u);
+                if (rd_ok) {
+                    for (size_t i = 0u; i < rd.n_samples; i++) {
+                        if (!isfinite(rd.samples[i]) || rd.samples[i] != 0.0f) { rd_ok = false; break; }
+                    }
+                    free(rd.samples);
+                }
+                if (rd_ok && q4_asr_transcribe_wav(asr88, p_infwav, "auto", &r) == Q4_AUD_OK) {
+                    inf_ok = (r.text != NULL && r.text[0] == '\0' && r.n_tokens == 0u);
+                    q4_asr_result_free(&r);
+                }
+            }
+            q4_asr_close(asr88);
+        }
+        CHECK(b88_ok, "#88 Cohere2 decodes SentencePiece <0xD8><0xA2> -> 'آ', embedded <0x20> -> ' ', skips <0x00>");
+        CHECK(sil_ok && short_ok && inf_ok, "#93 Cohere2 short-circuits silence & <=50ms clips & sanitizes +/-Inf/NaN WAV");
+        CHECK(hint_san_ok, "#109 Cohere2 allowlists [a-zA-Z0-9_-] on lang_hint_opt (blocks JSON injection)");
+
+        /* #109 European Latin hint preservation + Greek / Korean / Japanese / Chinese detection */
+        const uint32_t nxt14[16] = {
+            3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u,
+            14u, /* unklang -> 14 (Greek/KO/JA/ZH) */
+            14u,
+            15u, /* en/fr/de -> 15 ("Bonjour") */
+            3u, 3u, 3u, 3u, 3u
+        };
+        const char *v_fr_el =
+            "[\"<unk>\",\"<|nospeech|>\",\"<pad>\",\"<|endoftext|>\",\"<|startoftranscript|>\","
+            "\"<|pnc|>\",\"<|nopnc|>\",\"<|startofcontext|>\",\"<|unklang|>\",\"<|ar|>\",\"<|en|>\","
+            "\"<|verbatim|>\",\"<|clean|>\",\"\xe2\x96\x81\","
+            "\"\xe2\x96\x81\xce\x9a\xce\xb1\xce\xbb\xce\xb7\xce\xbc\xce\xad\xcf\x81\xce\xb1\"," /* Καλημέρα (el) */
+            "\"\xe2\x96\x81" "Bonjour\"]";
+        bool lang14_ok = false;
+        if (build_mini_cohere2_custom_vocab(p_c14, v_fr_el, nxt14)) {
+            q4_asr_ctx_t *a14 = NULL;
+            if (q4_asr_open(p_c14, true, 2, &a14, err, sizeof(err)) == Q4_AUD_OK && a14) {
+                int16_t tone[4000];
+                for (int i = 0; i < 4000; i++) tone[i] = (int16_t)lrintf(0.25f * sinf((float)(2.0 * M_PI * 440.0 * i / 16000.0)) * 32767.0f);
+                q4_asr_result_t r_fr, r_de, r_el;
+                bool ok_fr = (q4_asr_transcribe_pcm16(a14, tone, 4000u, 16000u, "fr", &r_fr) == Q4_AUD_OK &&
+                              strcmp(r_fr.language, "fr") == 0);
+                q4_asr_result_free(&r_fr);
+                bool ok_de = (q4_asr_transcribe_pcm16(a14, tone, 4000u, 16000u, "de,verbatim", &r_de) == Q4_AUD_OK &&
+                              strcmp(r_de.language, "de") == 0);
+                q4_asr_result_free(&r_de);
+                bool ok_el = (q4_asr_transcribe_pcm16(a14, tone, 4000u, 16000u, "el", &r_el) == Q4_AUD_OK &&
+                              strcmp(r_el.language, "el") == 0);
+                q4_asr_result_free(&r_el);
+                q4_asr_close(a14);
+                lang14_ok = (ok_fr && ok_de && ok_el);
+            }
+        }
+        /* Also test Japanese (Hiragana+Kanji -> ja), Chinese (Kanji -> zh), Korean (Hangul -> ko) */
+        const char *v_ja_zh_ko[3] = {
+            "[\"<unk>\",\"<|nospeech|>\",\"<pad>\",\"<|endoftext|>\",\"<|startoftranscript|>\","
+            "\"<|pnc|>\",\"<|nopnc|>\",\"<|startofcontext|>\",\"<|unklang|>\",\"<|ar|>\",\"<|en|>\","
+            "\"<|verbatim|>\",\"<|clean|>\",\"\xe2\x96\x81\",\"\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf\xe4\xb8\x96\xe7\x95\x8c\",\"x\"]",
+            "[\"<unk>\",\"<|nospeech|>\",\"<pad>\",\"<|endoftext|>\",\"<|startoftranscript|>\","
+            "\"<|pnc|>\",\"<|nopnc|>\",\"<|startofcontext|>\",\"<|unklang|>\",\"<|ar|>\",\"<|en|>\","
+            "\"<|verbatim|>\",\"<|clean|>\",\"\xe2\x96\x81\",\"\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\",\"x\"]",
+            "[\"<unk>\",\"<|nospeech|>\",\"<pad>\",\"<|endoftext|>\",\"<|startoftranscript|>\","
+            "\"<|pnc|>\",\"<|nopnc|>\",\"<|startofcontext|>\",\"<|unklang|>\",\"<|ar|>\",\"<|en|>\","
+            "\"<|verbatim|>\",\"<|clean|>\",\"\xe2\x96\x81\",\"\xec\x95\x88\xeb\x85\x95\xed\x95\x98\xec\x84\xb8\xec\x9a\x94\",\"x\"]"
+        };
+        const char *exp_jkz[3] = { "ja", "zh", "ko" };
+        for (int k = 0; k < 3 && lang14_ok; k++) {
+            if (build_mini_cohere2_custom_vocab(p_c14, v_ja_zh_ko[k], nxt14)) {
+                q4_asr_ctx_t *ax = NULL;
+                if (q4_asr_open(p_c14, true, 1, &ax, err, sizeof(err)) == Q4_AUD_OK && ax) {
+                    int16_t tone[4000];
+                    for (int i = 0; i < 4000; i++) tone[i] = (int16_t)lrintf(0.25f * sinf((float)(2.0 * M_PI * 440.0 * i / 16000.0)) * 32767.0f);
+                    q4_asr_result_t rx;
+                    if (q4_asr_transcribe_pcm16(ax, tone, 4000u, 16000u, exp_jkz[k], &rx) != Q4_AUD_OK ||
+                        strcmp(rx.language, exp_jkz[k]) != 0) {
+                        lang14_ok = false;
+                    }
+                    q4_asr_result_free(&rx);
+                    q4_asr_close(ax);
+                } else {
+                    lang14_ok = false;
+                }
+            } else {
+                lang14_ok = false;
+            }
+        }
+        unlink(p_c88); unlink(p_c14); unlink(p_infwav);
+        CHECK(lang14_ok, "#109 Cohere2 detects el/ja/zh/ko & preserves explicit European Latin hints (fr/de)");
+    }
+
+    /* 11i. #101 Qwen2 Arabic tashkeel/comma/digit pre-tokenization + #118 §4 [1] preservation
+     *      + #92 non-speakable rejection, speed WSOLA scaling & stuck-loop detector */
+    {
+        char p_loop[256], p_bpe[256];
+        snprintf(p_loop, sizeof(p_loop), "/tmp/q4aud_t11_loop_%ld.q4aud", (long)getpid());
+        snprintf(p_bpe,  sizeof(p_bpe),  "/tmp/q4aud_t11_bpe_%ld.q4aud",  (long)getpid());
+
+        /* Stuck-loop detector: min=4, max=120, constant code 7 -> stops early (~26 codes << 120!) */
+        bool mk_lp = build_mini_audar_special(p_loop, 4u, 120u, 65u, true, NULL);
+        q4_tts_ctx_t *tlp = NULL;
+        char err[256] = {0};
+        int olp = mk_lp ? q4_tts_open(p_loop, true, 2, &tlp, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        bool loop_ok = false, brk_ok = false, nonspeak_ok = false, spd_ok = false;
+        if (olp == Q4_AUD_OK && tlp) {
+            int16_t *pcm = NULL; size_t np = 0u; uint32_t sr = 0u;
+            q4_tts_stats_t st;
+            int rc = q4_tts_synthesize_pcm16(tlp, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                             &pcm, &np, &sr, &st);
+            printf("  [AUDAR-LOOP] max=120 stuck-code-7 stopped at %u codes (samples=%zu)\n", st.n_frames, np);
+            loop_ok = (rc == Q4_AUD_OK && st.n_frames >= 25u && st.n_frames <= 35u && np == (size_t)st.n_frames * 480u);
+            free(pcm);
+
+            /* #118 §4 Bracket preservation: [1], [2026], [OK], [مثال ١] MUST NOT be deleted! */
+            int16_t *p1 = NULL, *p2 = NULL, *p3 = NULL;
+            size_t n1 = 0u, n2 = 0u, n3 = 0u;
+            int r1 = q4_tts_synthesize_pcm16(tlp, "[1]", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u, &p1, &n1, &sr, NULL);
+            int r2 = q4_tts_synthesize_pcm16(tlp, "[2026]", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u, &p2, &n2, &sr, NULL);
+            int r3 = q4_tts_synthesize_pcm16(tlp, "[\xd9\x85\xd8\xab\xd8\xa7\xd9\x84 \xd9\xa1]", "ar;voice=demo_male_1",
+                                             1.0f, 0u, true, 24000u, &p3, &n3, &sr, NULL);
+            brk_ok = (r1 == Q4_AUD_OK && n1 > 0u && r2 == Q4_AUD_OK && n2 > 0u && r3 == Q4_AUD_OK && n3 > 0u);
+            free(p1); free(p2); free(p3);
+
+            /* #92 Non-speakable inputs (whitespace, pure emojis, pure punctuation) rejected cleanly */
+            int16_t *pn = NULL; size_t nn = 0u;
+            int rn1 = q4_tts_synthesize_pcm16(tlp, "   \t\n ", "en", 1.0f, 0u, true, 24000u, &pn, &nn, &sr, NULL);
+            int rn2 = q4_tts_synthesize_pcm16(tlp, "\xf0\x9f\x98\x80\xf0\x9f\x8e\x89\xe2\x9c\xa8", "en", 1.0f, 0u, true, 24000u, &pn, &nn, &sr, NULL);
+            int rn3 = q4_tts_synthesize_pcm16(tlp, "...", "en", 1.0f, 0u, true, 24000u, &pn, &nn, &sr, NULL);
+            nonspeak_ok = (rn1 == Q4_AUD_ERR_ARG && rn2 == Q4_AUD_ERR_ARG && rn3 == Q4_AUD_ERR_ARG);
+
+            /* #92 Speed validation (!isfinite / <= 0 rejected) + WSOLA duration scaling (batch & stream) */
+            int rs_bad0 = q4_tts_synthesize_pcm16(tlp, "hello", "en", 0.0f,  0u, true, 24000u, &pn, &nn, &sr, NULL);
+            int rs_badn = q4_tts_synthesize_pcm16(tlp, "hello", "en", -1.5f, 0u, true, 24000u, &pn, &nn, &sr, NULL);
+            int rs_bada = q4_tts_synthesize_pcm16(tlp, "hello", "en", NAN,   0u, true, 24000u, &pn, &nn, &sr, NULL);
+            int16_t *ps10 = NULL, *ps15 = NULL, *ps075 = NULL;
+            size_t ns10 = 0u, ns15 = 0u, ns075 = 0u;
+            int r10  = q4_tts_synthesize_pcm16(tlp, "hello world", "en;voice=demo_male_1", 1.0f,  0u, true, 24000u, &ps10,  &ns10,  &sr, NULL);
+            int r15  = q4_tts_synthesize_pcm16(tlp, "hello world", "en;voice=demo_male_1", 1.5f,  0u, true, 24000u, &ps15,  &ns15,  &sr, NULL);
+            int r075 = q4_tts_synthesize_pcm16(tlp, "hello world", "en;voice=demo_male_1", 0.75f, 0u, true, 24000u, &ps075, &ns075, &sr, NULL);
+            double rat15  = (ns10 > 0u) ? ((double)ns15  / (double)ns10) : 0.0;
+            double rat075 = (ns10 > 0u) ? ((double)ns075 / (double)ns10) : 0.0;
+
+            stream_collect_t st15;
+            memset(&st15, 0, sizeof(st15));
+            st15.expected_sr = 24000u; st15.expected_chunk = 480u; st15.sizes_ok = true; st15.sr_ok = true;
+            int rs_st15 = q4_tts_synthesize_pcm16_stream(tlp, "hello world", "en;voice=demo_male_1", 1.5f, 0u, true, 24000u,
+                                                         test_pcm_chunk_cb, &st15, NULL);
+            double rat_st15 = (ns10 > 0u) ? ((double)st15.len / (double)ns10) : 0.0;
+            printf("  [AUDAR-WSOLA] 1.0x=%zu | 1.5x=%zu (%.3fx) | 0.75x=%zu (%.3fx) | stream1.5x=%zu (%.3fx)\n",
+                   ns10, ns15, rat15, ns075, rat075, st15.len, rat_st15);
+            spd_ok = (rs_bad0 == Q4_AUD_ERR_ARG && rs_badn == Q4_AUD_ERR_ARG && rs_bada == Q4_AUD_ERR_ARG &&
+                      r10 == Q4_AUD_OK && r15 == Q4_AUD_OK && r075 == Q4_AUD_OK && rs_st15 == Q4_AUD_OK &&
+                      fabs(rat15 - (1.0 / 1.5)) < 0.03 && fabs(rat075 - (1.0 / 0.75)) < 0.03 &&
+                      fabs(rat_st15 - (1.0 / 1.5)) < 0.05 && st15.sizes_ok && st15.sr_ok);
+            free(ps10); free(ps15); free(ps075); free(st15.pcm);
+            q4_tts_close(tlp);
+        }
+        CHECK(loop_ok,     "#92 Audar repetition loop guard terminates stuck constant-code loop at ~26 frames (<<120)");
+        CHECK(brk_ok,      "#118 §4 Audar preserves arbitrary bracketed text ([1], [2026], [مثال ١])");
+        CHECK(nonspeak_ok, "#92 Audar rejects non-speakable whitespace/emoji/punctuation inputs with Q4_AUD_ERR_ARG");
+        CHECK(spd_ok,      "#92 Audar validates speed & WSOLA scales 1.5x (~0.67x) & 0.75x (~1.33x) in batch & stream");
+
+        /* #101 Qwen2 Unicode pre-tokenizer parity: Arabic tashkeel (ً) & comma (،) split from Arabic letters,
+         *      and every digit splits singly! Build a vocab with a merge that WOULD glue '2'+'0' -> '20'
+         *      or 'ا'+'ً' -> 'اً' if the pre-tokenizer failed to split them; verify glued tokens are NEVER formed! */
+        {
+            /* GPT-2 byte-unicode encoding of UTF-8 bytes:
+             *   '2' = 0x32, '0' = 0x30
+             *   Arabic alef 'ا' = D8 A7 -> U+00D8 (\u00d8) + U+00A7 (\u00a7)
+             *   Arabic fathatan 'ً' = D9 8B -> U+00D9 (\u00d9) + U+010C (0x8B -> byte 139 -> 256+33+10? No: 0..32=33, 127..160=34, 173=1 -> 0x8B=139 -> 256+33+(139-127)=301=U+012D!)
+             * Even cleaner: use ASCII '2' and '0' plus Arabic 'ا' (0xD8 0xA7) + '،' (0xD8 0x8C)!
+             *   0xD8 -> U+00D8 (direct: 174..255), 0xA7 -> U+00A7 (direct: 161..172)
+             *   0x8C = 140 -> 256 + 33 + (140 - 127) = 302 = U+012E!
+             * If pre-tokenizer failed to split '20' -> merge "2 0" would form token "20" (id 4).
+             * If pre-tokenizer failed to split 'ا،' -> merge "\u00d8\u00a7 \u00d8\u012e" would form token 5!
+             * Make text_embed rows 4 & 5 huge (+50.0) and all other rows small (+0.1) so any glued hit
+             * drastically changes the generated PCM compared to space-separated "2 0" / "ا ،"! */
+            const char *v_q2 =
+                "{\"vocab\":[\"2\",\"0\",\"\\u00d8\",\"\\u00a7\",\"20\","
+                "\"\\u00d8\\u00a7\\u00d8\\u012e\",\"\\u00d8\\u00a7\",\"\\u00d8\\u012e\",\"\\u0120\","
+                "\"\\u00d9\",\"\\u012d\",\"\\u00d9\\u012d\",\"\\u00d8\\u00a7\\u00d9\\u012d\"],"
+                "\"merges\":[\"2 0\",\"\\u00d8 \\u00a7\",\"\\u00d8 \\u012e\",\"\\u00d9 \\u012d\","
+                "\"\\u00d8\\u00a7 \\u00d8\\u012e\",\"\\u00d8\\u00a7 \\u00d9\\u012d\"]}";
+            mock_q4au_t m;
+            memset(&m, 0, sizeof(m));
+            m.model_kind = Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC;
+            m.flags = Q4_AUD_FLAG_HAS_VOCOS | Q4_AUD_FLAG_BILINGUAL_AR_EN;
+            m.sample_rate = 24000u; m.n_fft = 1920u; m.hop_length = 480u;
+            m.meta_json =
+                "{\"model_type\":\"audar_tts_neucodec\","
+                "\"llm_layers\":1,\"llm_hidden\":64,\"llm_inter\":128,\"llm_heads\":4,\"llm_kv_heads\":2,\"llm_head_dim\":16,"
+                "\"llm_rms_eps\":1e-6,\"llm_rope_theta\":1000000.0,\"llm_vocab_size\":144,\"eos_id\":3,"
+                "\"speech_base_id\":64,\"n_speech\":64,"
+                "\"ref_text_start_id\":128,\"ref_text_end_id\":129,\"ref_speech_start_id\":130,\"ref_speech_end_id\":131,"
+                "\"target_text_start_id\":132,\"target_text_end_id\":133,\"target_codes_start_id\":134,\"target_codes_end_id\":135,"
+                "\"min_new_tokens\":4,\"max_new_tokens\":6,"
+                "\"codec_dim\":64,\"codec_layers\":1,\"codec_heads\":4,\"codec_head_dim\":16,\"codec_mlp_dim\":128,"
+                "\"codec_gn_groups\":8,\"codec_rms_eps\":1e-6,\"codec_rope_theta\":10000.0,\"codec_rope_mode\":\"head\","
+                "\"codec_n_fft\":1920,\"codec_hop\":480,\"codec_pad\":720,"
+                "\"voices\":[{\"name\":\"v0\",\"ref_text\":\"2\",\"ref_codes\":[1]}]}";
+            m.vocab_utf8 = v_q2;
+
+            bool ok = true;
+            uint32_t d64[4] = {64u, 0u, 0u, 0u};
+            uint32_t d64x64[4] = {64u, 64u, 0u, 0u}, d32x64[4] = {32u, 64u, 0u, 0u};
+            uint32_t d128x64[4] = {128u, 64u, 0u, 0u}, d64x128[4] = {64u, 128u, 0u, 0u};
+            uint32_t d80x64[4] = {80u, 64u, 0u, 0u}, d65x64[4] = {65u, 64u, 0u, 0u};
+            /* Text embed: rows 4 ("20"), 5 ("ا،"), 12 ("اً") = -10.0 on dim 0..31, all other rows = +1.0! */
+            float *te = (float *)calloc(80u * 64u, sizeof(float));
+            float *sh = (float *)calloc(65u * 64u, sizeof(float));
+            for (uint32_t r = 0u; r < 80u; r++) {
+                float v = (r == 4u || r == 5u || r == 12u) ? -10.0f : 1.0f;
+                for (uint32_t c = 0u; c < 32u; c++) te[r * 64u + c] = v;
+                for (uint32_t c = 32u; c < 64u; c++) te[r * 64u + c] = 0.1f;
+            }
+            /* Speech head: row 1 responds to +1 (split tokens), row 50 responds to -10 (glued bug tokens)! */
+            for (uint32_t c = 0u; c < 32u; c++) {
+                sh[1u  * 64u + c] =  2.0f;
+                sh[50u * 64u + c] = -2.0f;
+            }
+            ok &= mock_q4au_add_tensor(&m, "llm.text_embed.w",  Q4_AUD_QT_F32, 2u, d80x64, te);
+            ok &= mock_q4au_add_tensor(&m, "llm.speech_head.w", Q4_AUD_QT_F32, 2u, d65x64, sh);
+            free(te); free(sh);
+            ok &= mock_q4au_add_const(&m, "llm.final_norm",    Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.norm_attn",  Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.attn.q.w",   Q4_AUD_QT_F32, 2u, d64x64, 0.0f, 0.01f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.attn.k.w",   Q4_AUD_QT_F32, 2u, d32x64, 0.0f, 0.01f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.attn.v.w",   Q4_AUD_QT_F32, 2u, d32x64, 0.0f, 0.01f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.attn.o.w",   Q4_AUD_QT_F32, 2u, d64x64, 0.0f, 0.01f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.norm_mlp",   Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.mlp.gate.w", Q4_AUD_QT_F32, 2u, d128x64, 0.0f, 0.01f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.mlp.up.w",   Q4_AUD_QT_F32, 2u, d128x64, 0.0f, 0.01f);
+            ok &= mock_q4au_add_const(&m, "llm.L0.mlp.down.w", Q4_AUD_QT_F32, 2u, d64x128, 0.0f, 0.01f);
+            uint32_t d64x8[4] = {64u, 8u, 0u, 0u}, d64x448[4] = {64u, 448u, 0u, 0u};
+            uint32_t d64x192[4] = {64u, 192u, 0u, 0u}, d192x64[4] = {192u, 64u, 0u, 0u};
+            uint32_t d1922x64[4] = {1922u, 64u, 0u, 0u}, d1922[4] = {1922u, 0u, 0u, 0u};
+            ok &= mock_q4au_add_const(&m, "codec.fsq_proj.w", Q4_AUD_QT_F32, 2u, d64x8, 0.0f, 0.2f);
+            ok &= mock_q4au_add_const(&m, "codec.fsq_proj.b", Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.02f);
+            ok &= mock_q4au_add_const(&m, "codec.embed.w",    Q4_AUD_QT_F32, 2u, d64x448, 0.0f, 0.04f);
+            ok &= mock_q4au_add_const(&m, "codec.embed.b",    Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+            static const char *const k_res[4] = { "codec.prior.0", "codec.prior.1", "codec.post.0", "codec.post.1" };
+            for (int r = 0; r < 4 && ok; r++) {
+                char nm[64];
+                snprintf(nm, sizeof(nm), "%s.norm1.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+                snprintf(nm, sizeof(nm), "%s.norm1.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.0f);
+                snprintf(nm, sizeof(nm), "%s.conv1.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 2u, d64x192, 0.0f, 0.04f);
+                snprintf(nm, sizeof(nm), "%s.conv1.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+                snprintf(nm, sizeof(nm), "%s.norm2.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+                snprintf(nm, sizeof(nm), "%s.norm2.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.0f);
+                snprintf(nm, sizeof(nm), "%s.conv2.w", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 2u, d64x192, 0.0f, 0.04f);
+                snprintf(nm, sizeof(nm), "%s.conv2.b", k_res[r]); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+            }
+            ok &= mock_q4au_add_const(&m, "codec.L0.norm_att", Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+            ok &= mock_q4au_add_const(&m, "codec.L0.c_attn.w", Q4_AUD_QT_F32, 2u, d192x64, 0.0f, 0.05f);
+            ok &= mock_q4au_add_const(&m, "codec.L0.c_proj.w", Q4_AUD_QT_F32, 2u, d64x64, 0.0f, 0.05f);
+            ok &= mock_q4au_add_const(&m, "codec.L0.norm_ffn", Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+            ok &= mock_q4au_add_const(&m, "codec.L0.fc1.w",    Q4_AUD_QT_F32, 2u, d128x64, 0.0f, 0.05f);
+            ok &= mock_q4au_add_const(&m, "codec.L0.fc2.w",    Q4_AUD_QT_F32, 2u, d64x128, 0.0f, 0.05f);
+            ok &= mock_q4au_add_const(&m, "codec.final_norm.w",Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+            ok &= mock_q4au_add_const(&m, "codec.final_norm.b",Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.0f);
+            ok &= mock_q4au_add_const(&m, "codec.head_out.w",  Q4_AUD_QT_F32, 2u, d1922x64, 0.0f, 0.12f);
+            ok &= mock_q4au_add_const(&m, "codec.head_out.b",  Q4_AUD_QT_F32, 1u, d1922, -1.2f, 0.2f);
+
+            bool bpe_ok = false;
+            if (ok && mock_q4au_write(&m, p_bpe)) {
+                q4_tts_ctx_t *tb = NULL;
+                if (q4_tts_open(p_bpe, true, 1, &tb, err, sizeof(err)) == Q4_AUD_OK && tb) {
+                    /* Synthesize "اً،20" (Arabic alef + fathatan + Arabic comma + 2 digits) -> must split
+                     * and NEVER hit forbidden glued tokens 4 ("20"), 5 ("ا،"), or 12 ("اً")! */
+                    int16_t *p_ar = NULL; size_t n_ar = 0u; uint32_t sr_ar = 0u;
+                    int r_ar = q4_tts_synthesize_pcm16(tb, "\xd8\xa7\xd9\x8b\xd8\x8c" "20", "ar;voice=v0",
+                                                       1.0f, 0u, true, 24000u, &p_ar, &n_ar, &sr_ar, NULL);
+                    /* Compare with explicit single-code baseline (row 1 output vs row 50 output) */
+                    int16_t *p_ref = NULL; size_t n_ref = 0u;
+                    int r_rf = q4_tts_synthesize_pcm16(tb, "2", "en;voice=v0",
+                                                       1.0f, 0u, true, 24000u, &p_ref, &n_ref, &sr_ar, NULL);
+                    bpe_ok = (r_ar == Q4_AUD_OK && r_rf == Q4_AUD_OK && n_ar > 0u && n_ar == n_ref &&
+                              memcmp(p_ar, p_ref, n_ar * sizeof(int16_t)) == 0);
+                    free(p_ar); free(p_ref);
+                    q4_tts_close(tb);
+                }
+            }
+            mock_q4au_free(&m);
+            CHECK(bpe_ok, "#101 Audar Qwen2 pre-tokenizer splits Arabic comma/tashkeel & single digits cleanly");
+        }
+        unlink(p_loop); unlink(p_bpe);
+    }
+
+    /* 11j. #118 SILMA abort-then-synthesize clean output (no white-noise latch) + OOV handling */
+    {
+        char p_sil[256], p_w1[256], p_w2[256];
+        snprintf(p_sil, sizeof(p_sil), "/tmp/q4aud_t11_sil_%ld.q4aud", (long)getpid());
+        snprintf(p_w1,  sizeof(p_w1),  "/tmp/q4aud_t11_sw1_%ld.wav",   (long)getpid());
+        snprintf(p_w2,  sizeof(p_w2),  "/tmp/q4aud_t11_sw2_%ld.wav",   (long)getpid());
+        bool mk = build_mini_tts_q4aud(p_sil);
+        q4_tts_ctx_t *ts = NULL;
+        char err[256] = {0};
+        int os = mk ? q4_tts_open(p_sil, true, 2, &ts, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        bool sil_ab_ok = false, sil_oov_ok = false;
+        if (os == Q4_AUD_OK && ts) {
+            int16_t *b1 = NULL, *b2 = NULL, *b_em = NULL;
+            size_t n1 = 0u, n2 = 0u, n_em = 0u;
+            uint32_t sr = 0u;
+            int r1 = q4_tts_synthesize_pcm16(ts, "Harmony!", "en", 1.0f, 6u, false, 24000u, &b1, &n1, &sr, NULL);
+            /* Trigger abort BEFORE next synthesis -> must reset flag & produce bit-identical audio! */
+            q4_tts_request_abort(ts);
+            int r2 = q4_tts_synthesize_pcm16(ts, "Harmony!", "en", 1.0f, 6u, false, 24000u, &b2, &n2, &sr, NULL);
+
+            int rw1 = q4_tts_synthesize_to_wav(ts, "Harmony!", "en", p_w1, 1.0f, 6u, false, NULL);
+            q4_tts_request_abort(ts);
+            int rw2 = q4_tts_synthesize_to_wav(ts, "Harmony!", "en", p_w2, 1.0f, 6u, false, NULL);
+            q4_aud_wav_t w1 = {0}, w2 = {0};
+            bool wav_eq = (rw1 == Q4_AUD_OK && rw2 == Q4_AUD_OK &&
+                           q4_aud_wav_read_mono(p_w1, &w1) == Q4_AUD_OK &&
+                           q4_aud_wav_read_mono(p_w2, &w2) == Q4_AUD_OK &&
+                           w1.n_samples == w2.n_samples &&
+                           memcmp(w1.samples, w2.samples, w1.n_samples * sizeof(float)) == 0);
+            free(w1.samples);
+            free(w2.samples);
+
+            sil_ab_ok = (r1 == Q4_AUD_OK && r2 == Q4_AUD_OK && n1 > 0u && n1 == n2 &&
+                         memcmp(b1, b2, n1 * sizeof(int16_t)) == 0 && wav_eq);
+
+            /* OOV handling: pure emoji/symbol rejected; trailing emoji skipped (0-ULP identical to "Harmony!") */
+            int16_t *boov = NULL; size_t noov = 0u;
+            int roov = q4_tts_synthesize_pcm16(ts, "\xf0\x9f\x98\x80@#\xe2\x82\xac", "en", 1.0f, 6u, false, 24000u,
+                                               &boov, &noov, &sr, NULL);
+            int rem  = q4_tts_synthesize_pcm16(ts, "Harmony!\xf0\x9f\x98\x80", "en", 1.0f, 6u, false, 24000u,
+                                               &b_em, &n_em, &sr, NULL);
+            sil_oov_ok = (roov == Q4_AUD_ERR_ARG && rem == Q4_AUD_OK && n_em == n1 &&
+                          memcmp(b_em, b1, n1 * sizeof(int16_t)) == 0);
+            free(b1); free(b2); free(b_em); free(boov);
+            q4_tts_close(ts);
+        }
+        unlink(p_sil); unlink(p_w1); unlink(p_w2);
+        CHECK(sil_ab_ok,  "#118 SILMA clears abort flag on pcm16/wav entry (0-ULP clean output, no white-noise latch)");
+        CHECK(sil_oov_ok, "#118 SILMA skips OOV emojis/symbols cleanly instead of hashing to random vocab IDs");
+    }
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -2275,6 +3216,11 @@ int main(void) {
     test_v30_turbo_tpool_4row_and_prepack();
     test_v31_aud02_streaming_ctc_and_2b();
     test_v31_gap_a02_incremental_audar_streaming();
+    test_v301_audio_hardening_and_correctness();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

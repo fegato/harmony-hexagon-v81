@@ -20,16 +20,25 @@
 #include "q4_img_runtime.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
 
 #define Q4_WAN_VAE_SCALING_FACTOR 8.0064f
 #define Q4_VAE_OCL_BIN_MAGIC      0x51345643u /* "Q4VC" */
-#define Q4_VAE_OCL_BIN_VERSION    6u          /* v6: BN=32 Halo-LM + 512-WG 1-pass GN32 + persistent cache */
+#define Q4_VAE_OCL_BIN_VERSION    7u          /* v7: SHA-256 authenticated private cache + BN=32 Halo-LM */
 
 /* ---- Minimal self-contained OpenCL 1.2 + QCOM hints ABI (zero <CL/cl.h> dep) ---- */
 typedef int32_t   ocl_int;
@@ -835,32 +844,125 @@ static void ocl_ctx_destroy(ocl_vae_ctx_t *o) {
 typedef struct ocl_bin_hdr {
     uint32_t magic;
     uint32_t version;
-    uint32_t src_crc;
-    uint32_t dev_crc;
     uint32_t bin_bytes;
+    uint32_t reserved;
+    uint8_t  meta_sha256[32];
+    uint8_t  bin_sha256[32];
 } ocl_bin_hdr_t;
 
-static void ocl_build_cache_path(uint32_t src_crc, uint32_t dev_crc, char *out, size_t cap) {
+static _Atomic uint32_t g_ocl_tmp_seq = 0u;
+
+static bool ocl_path_is_forbidden_tmp(const char *path) {
+    if (!path || !path[0]) return true;
+    static const char *const k_bad[] = { "/tmp", "/var/tmp", "/data/local/tmp" };
+    for (size_t i = 0u; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+        const size_t n = strlen(k_bad[i]);
+        if (strncmp(path, k_bad[i], n) == 0 && (path[n] == '\0' || path[n] == '/')) {
+            return true;
+        }
+    }
+    if (strstr(path, "/../") != NULL || strcmp(path, "..") == 0) return true;
+    const size_t plen = strlen(path);
+    if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) return true;
+    if (plen >= 3u && strncmp(path, "../", 3u) == 0) return true;
+    return false;
+}
+
+static bool ocl_dir_is_private(const char *dir) {
+    if (ocl_path_is_forbidden_tmp(dir)) return false;
+    struct stat st;
+    if (lstat(dir, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) return false;
+    if (st.st_uid != getuid()) return false;
+    if ((st.st_mode & 0022) != 0) return false;
+    if (access(dir, R_OK | W_OK | X_OK) != 0) return false;
+    return true;
+}
+
+bool q4_img_ocl_resolve_cache_dir(char *out_dir, size_t out_cap) {
+    if (!out_dir || out_cap < 8u) return false;
+    out_dir[0] = '\0';
+
+    const char *env_dir = getenv("HARMONY_OCL_CACHE_DIR");
+    if (env_dir && env_dir[0]) {
+        if (!ocl_dir_is_private(env_dir)) return false;
+        int n = snprintf(out_dir, out_cap, "%s", env_dir);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+
+    /* Only accept TMPDIR if it is an app-private, uid-owned, non-world/group-writable dir
+     * (never /tmp, /var/tmp, or /data/local/tmp). */
     const char *td = getenv("TMPDIR");
-    if (!td || !td[0] || access(td, W_OK) != 0) td = "/data/local/tmp";
-    if (access(td, W_OK) != 0) td = "/tmp";
-    snprintf(out, cap, "%s/q4_vae_ocl_v%u_%08x_%08x.bin",
-             td, Q4_VAE_OCL_BIN_VERSION, src_crc, dev_crc);
+    if (td && td[0] && ocl_dir_is_private(td)) {
+        int n = snprintf(out_dir, out_cap, "%s", td);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+    return false;
+}
+
+static void ocl_compute_meta_sha256(const char *src, size_t slen,
+                                    const char *dev_name, const char *build_opts,
+                                    uint8_t out_sha[32]) {
+    static const uint8_t sep = 0u;
+    q4_img_sha256_ctx_t ctx;
+    q4_img_sha256_init(&ctx);
+    q4_img_sha256_update(&ctx, src, slen);
+    q4_img_sha256_update(&ctx, &sep, 1u);
+    q4_img_sha256_update(&ctx, dev_name, strlen(dev_name));
+    q4_img_sha256_update(&ctx, &sep, 1u);
+    q4_img_sha256_update(&ctx, build_opts, strlen(build_opts));
+    q4_img_sha256_final(&ctx, out_sha);
+}
+
+static bool ocl_build_cache_path(const uint8_t meta_sha[32], char *out, size_t cap) {
+    if (!out || cap < 64u) return false;
+    out[0] = '\0';
+    char dir[400];
+    if (!q4_img_ocl_resolve_cache_dir(dir, sizeof(dir))) return false;
+    static const char k_hex[] = "0123456789abcdef";
+    char hex[33];
+    for (size_t i = 0u; i < 16u; i++) {
+        hex[i * 2u + 0u] = k_hex[(meta_sha[i] >> 4) & 0x0Fu];
+        hex[i * 2u + 1u] = k_hex[meta_sha[i] & 0x0Fu];
+    }
+    hex[32] = '\0';
+    int n = snprintf(out, cap, "%s/q4_vae_ocl_v%u_%s.bin",
+                     dir, Q4_VAE_OCL_BIN_VERSION, hex);
+    return (n > 0 && (size_t)n < cap);
 }
 
 static ocl_program ocl_try_load_cached_prog(const ocl_api_t *cl, ocl_context ctx,
                                             ocl_device_id dev, const char *path,
-                                            uint32_t src_crc, uint32_t dev_crc,
+                                            const uint8_t meta_sha[32],
                                             const char *build_opts) {
-    if (!cl->CreateProgramWithBinary) return NULL;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
+    if (!cl->CreateProgramWithBinary || !path || !path[0]) return NULL;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 ||
+        !S_ISREG(st.st_mode) ||
+        st.st_uid != getuid() ||
+        (st.st_mode & 0022) != 0 ||
+        st.st_size < (off_t)sizeof(ocl_bin_hdr_t)) {
+        close(fd);
+        return NULL;
+    }
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) { close(fd); return NULL; }
     ocl_bin_hdr_t hdr;
     if (fread(&hdr, 1u, sizeof(hdr), fp) != sizeof(hdr) ||
         hdr.magic != Q4_VAE_OCL_BIN_MAGIC ||
         hdr.version != Q4_VAE_OCL_BIN_VERSION ||
-        hdr.src_crc != src_crc || hdr.dev_crc != dev_crc ||
-        hdr.bin_bytes == 0u || hdr.bin_bytes > 16u * 1024u * 1024u) {
+        hdr.bin_bytes == 0u || hdr.bin_bytes > 16u * 1024u * 1024u ||
+        (uint64_t)st.st_size != (uint64_t)sizeof(hdr) + (uint64_t)hdr.bin_bytes) {
+        fclose(fp);
+        return NULL;
+    }
+    uint8_t meta_diff = 0u;
+    for (size_t i = 0u; i < 32u; i++) {
+        meta_diff |= (uint8_t)(hdr.meta_sha256[i] ^ meta_sha[i]);
+    }
+    if (meta_diff != 0u) {
         fclose(fp);
         return NULL;
     }
@@ -869,6 +971,17 @@ static ocl_program ocl_try_load_cached_prog(const ocl_api_t *cl, ocl_context ctx
     bool rd_ok = (fread(bin, 1u, hdr.bin_bytes, fp) == hdr.bin_bytes);
     fclose(fp);
     if (!rd_ok) { free(bin); return NULL; }
+
+    uint8_t got_bin_sha[32];
+    q4_img_sha256_buf(bin, hdr.bin_bytes, got_bin_sha);
+    uint8_t bin_diff = 0u;
+    for (size_t i = 0u; i < 32u; i++) {
+        bin_diff |= (uint8_t)(got_bin_sha[i] ^ hdr.bin_sha256[i]);
+    }
+    if (bin_diff != 0u) {
+        free(bin);
+        return NULL;
+    }
 
     size_t bsz = hdr.bin_bytes;
     const unsigned char *bptr = bin;
@@ -887,8 +1000,8 @@ static ocl_program ocl_try_load_cached_prog(const ocl_api_t *cl, ocl_context ctx
 }
 
 static void ocl_try_save_cached_prog(const ocl_api_t *cl, ocl_program prog,
-                                     const char *path, uint32_t src_crc, uint32_t dev_crc) {
-    if (!cl->GetProgramInfo) return;
+                                     const char *path, const uint8_t meta_sha[32]) {
+    if (!cl->GetProgramInfo || !path || !path[0]) return;
     size_t bsz = 0u;
     if (cl->GetProgramInfo(prog, OCL_PROGRAM_BINARY_SIZES, sizeof(bsz), &bsz, NULL) != OCL_SUCCESS ||
         bsz == 0u || bsz > 16u * 1024u * 1024u) {
@@ -898,18 +1011,33 @@ static void ocl_try_save_cached_prog(const ocl_api_t *cl, ocl_program prog,
     if (!bin) return;
     unsigned char *bptr = bin;
     if (cl->GetProgramInfo(prog, OCL_PROGRAM_BINARIES, sizeof(bptr), &bptr, NULL) == OCL_SUCCESS) {
+        const uint32_t seq = atomic_fetch_add_explicit(&g_ocl_tmp_seq, 1u, memory_order_relaxed);
         char tmp_path[640];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
-        FILE *fp = fopen(tmp_path, "wb");
-        if (fp) {
-            ocl_bin_hdr_t hdr = {
-                Q4_VAE_OCL_BIN_MAGIC, Q4_VAE_OCL_BIN_VERSION, src_crc, dev_crc, (uint32_t)bsz
-            };
-            bool ok = (fwrite(&hdr, 1u, sizeof(hdr), fp) == sizeof(hdr) &&
-                       fwrite(bin, 1u, bsz, fp) == bsz);
-            fclose(fp);
-            if (ok) (void)rename(tmp_path, path);
-            else    (void)unlink(tmp_path);
+        int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u", path, (long)getpid(), seq);
+        if (tn > 0 && (size_t)tn < sizeof(tmp_path)) {
+            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                (void)fchmod(fd, 0600);
+                FILE *fp = fdopen(fd, "wb");
+                if (fp) {
+                    ocl_bin_hdr_t hdr;
+                    memset(&hdr, 0, sizeof(hdr));
+                    hdr.magic     = Q4_VAE_OCL_BIN_MAGIC;
+                    hdr.version   = Q4_VAE_OCL_BIN_VERSION;
+                    hdr.bin_bytes = (uint32_t)bsz;
+                    memcpy(hdr.meta_sha256, meta_sha, 32u);
+                    q4_img_sha256_buf(bin, bsz, hdr.bin_sha256);
+                    bool ok = (fwrite(&hdr, 1u, sizeof(hdr), fp) == sizeof(hdr) &&
+                               fwrite(bin, 1u, bsz, fp) == bsz &&
+                               fflush(fp) == 0);
+                    if (fclose(fp) != 0) ok = false;
+                    if (ok) (void)rename(tmp_path, path);
+                    else    (void)unlink(tmp_path);
+                } else {
+                    close(fd);
+                    (void)unlink(tmp_path);
+                }
+            }
         }
     }
     free(bin);
@@ -986,13 +1114,14 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
 
     const char *src = k_vae_nc4hw4_ocl_src;
     const size_t slen = strlen(src);
-    const uint32_t src_crc = q4_img_crc32(0u, (const uint8_t *)src, slen);
-    uint32_t dev_crc = q4_img_crc32(q4_img_crc32(0u, (const uint8_t *)dev_name, strlen(dev_name)),
-                                    (const uint8_t *)build_opts, strlen(build_opts));
+    uint8_t meta_sha[32];
+    ocl_compute_meta_sha256(src, slen, dev_name, build_opts, meta_sha);
     char cache_path[512];
-    ocl_build_cache_path(src_crc, dev_crc, cache_path, sizeof(cache_path));
+    bool has_cache_path = ocl_build_cache_path(meta_sha, cache_path, sizeof(cache_path));
 
-    o->prog = ocl_try_load_cached_prog(&o->cl, o->ctx, dev, cache_path, src_crc, dev_crc, build_opts);
+    o->prog = has_cache_path
+            ? ocl_try_load_cached_prog(&o->cl, o->ctx, dev, cache_path, meta_sha, build_opts)
+            : NULL;
     if (o->prog) {
         o->cache_hit = true;
     } else {
@@ -1004,9 +1133,8 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
             o->prog = NULL;
             snprintf(build_opts, sizeof(build_opts), "-cl-mad-enable -cl-fast-relaxed-math%s",
                      has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "");
-            dev_crc = q4_img_crc32(q4_img_crc32(0u, (const uint8_t *)dev_name, strlen(dev_name)),
-                                   (const uint8_t *)build_opts, strlen(build_opts));
-            ocl_build_cache_path(src_crc, dev_crc, cache_path, sizeof(cache_path));
+            ocl_compute_meta_sha256(src, slen, dev_name, build_opts, meta_sha);
+            has_cache_path = ocl_build_cache_path(meta_sha, cache_path, sizeof(cache_path));
             o->prog = o->cl.CreateProgramWithSource(o->ctx, 1u, &src, &slen, &err);
             if (!o->prog || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; }
             err = o->cl.BuildProgram(o->prog, 1u, &dev, build_opts, NULL, NULL);
@@ -1019,7 +1147,9 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
             ocl_ctx_destroy(o);
             return false;
         }
-        ocl_try_save_cached_prog(&o->cl, o->prog, cache_path, src_crc, dev_crc);
+        if (has_cache_path) {
+            ocl_try_save_cached_prog(&o->cl, o->prog, cache_path, meta_sha);
+        }
     }
 
 #define MK_K(field, name) do {                                   \
@@ -1191,6 +1321,26 @@ static bool ocl_upload_fused_qkv_1x1(ocl_vae_ctx_t *o, const q4_img_file_t *f,
                                      uint32_t vb, uint32_t vw,
                                      uint32_t C, ocl_conv_w_t *out) {
     memset(out, 0, sizeof(*out));
+    if (C == 0u || (C & 3u) != 0u) return false;
+    const uint32_t b_ids[3] = { qb, kb, vb };
+    const uint32_t w_ids[3] = { qw, kw, vw };
+    for (uint32_t k = 0u; k < 3u; k++) {
+        if (b_ids[k] >= f->tensor_count || w_ids[k] >= f->tensor_count) return false;
+        const q4_img_tensor_desc_t *tb = &f->tensors[b_ids[k]];
+        const q4_img_tensor_desc_t *tw = &f->tensors[w_ids[k]];
+        if (tb->qtype != (uint16_t)Q4_QT_BF16 ||
+            tb->dims[0] != C ||
+            tb->byte_size != (uint64_t)C * sizeof(uint16_t)) {
+            return false;
+        }
+        bool w_dims_ok = (tw->qtype == (uint16_t)Q4_QT_BF16 &&
+                          tw->dims[0] == C && tw->dims[1] == C &&
+                          tw->byte_size == (uint64_t)C * (uint64_t)C * sizeof(uint16_t) &&
+                          ((tw->dims[2] == 1u && tw->dims[3] == 1u) ||
+                           (tw->dims[2] == 0u && tw->dims[3] == 0u)));
+        if (!w_dims_ok) return false;
+    }
+
     const uint32_t c_out  = 3u * C;
     const uint32_t c_out4 = c_out >> 2u;
     const uint32_t c_in4  = C >> 2u;
@@ -1205,11 +1355,8 @@ static bool ocl_upload_fused_qkv_1x1(ocl_vae_ctx_t *o, const q4_img_file_t *f,
         free(b_f32); free(b_tmp); free(raw); free(wpk); return false;
     }
 
-    const uint32_t b_ids[3] = { qb, kb, vb };
-    const uint32_t w_ids[3] = { qw, kw, vw };
     bool ok = true;
     for (uint32_t k = 0u; k < 3u && ok; k++) {
-        if (b_ids[k] >= f->tensor_count || w_ids[k] >= f->tensor_count) { ok = false; break; }
         if (q4_img_file_read_exact(f, f->tensors[b_ids[k]].file_offset, b_tmp, (size_t)C * sizeof(uint16_t)) != Q4_IMG_OK ||
             q4_img_file_read_exact(f, f->tensors[w_ids[k]].file_offset, raw + (size_t)k * C * C,
                                    (size_t)C * C * sizeof(uint16_t)) != Q4_IMG_OK) {
@@ -1786,16 +1933,23 @@ int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
     const size_t mid_qkv_bytes = 3u * 384u * sp0 * sizeof(float);
     ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL;
     ocl_mem qkv_nc4 = NULL, qkv_row = NULL, d_in = NULL;
-    ocl_int err = 0;
-    cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &err);
-    nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &err);
-    tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &err);
-    tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f16_bytes, NULL, &err);
-    qkv_nc4 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes, NULL, &err);
-    qkv_row = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes, NULL, &err);
+    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS;
+    ocl_int e4 = OCL_SUCCESS, e5 = OCL_SUCCESS, e6 = OCL_SUCCESS;
+    cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e0);
+    nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e1);
+    tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e2);
+    tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f16_bytes, NULL, &e3);
+    qkv_nc4 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes, NULL, &e4);
+    qkv_row = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes, NULL, &e5);
     d_in    = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
-                                 16u * sp0 * sizeof(float), (void *)latents_chw, &err);
-    bool ok = (cur && nxt && tmp_f32 && tmp_f16 && qkv_nc4 && qkv_row && d_in && err == OCL_SUCCESS);
+                                 16u * sp0 * sizeof(float), (void *)latents_chw, &e6);
+    bool ok = (cur && e0 == OCL_SUCCESS &&
+               nxt && e1 == OCL_SUCCESS &&
+               tmp_f32 && e2 == OCL_SUCCESS &&
+               tmp_f16 && e3 == OCL_SUCCESS &&
+               qkv_nc4 && e4 == OCL_SUCCESS &&
+               qkv_row && e5 == OCL_SUCCESS &&
+               d_in && e6 == OCL_SUCCESS);
 
     if (ok) {
         uint32_t H = h_lat, W = w_lat;
@@ -1997,16 +2151,23 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
 
     ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL;
     ocl_mem qkv_nc4 = NULL, qkv_row = NULL, d_in = NULL;
-    ocl_int err = 0;
-    cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &err);
-    nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &err);
-    tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &err);
-    tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f16_el * sizeof(uint16_t), NULL, &err);
-    qkv_nc4 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes,                  NULL, &err);
-    qkv_row = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes,                  NULL, &err);
+    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS;
+    ocl_int e4 = OCL_SUCCESS, e5 = OCL_SUCCESS, e6 = OCL_SUCCESS;
+    cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e0);
+    nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e1);
+    tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e2);
+    tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f16_el * sizeof(uint16_t), NULL, &e3);
+    qkv_nc4 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes,                  NULL, &e4);
+    qkv_row = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes,                  NULL, &e5);
     d_in    = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
-                                 32u * sp0 * sizeof(float), (void *)z32_ptr, &err);
-    bool ok = (cur && nxt && tmp_f32 && tmp_f16 && qkv_nc4 && qkv_row && d_in && err == OCL_SUCCESS);
+                                 32u * sp0 * sizeof(float), (void *)z32_ptr, &e6);
+    bool ok = (cur && e0 == OCL_SUCCESS &&
+               nxt && e1 == OCL_SUCCESS &&
+               tmp_f32 && e2 == OCL_SUCCESS &&
+               tmp_f16 && e3 == OCL_SUCCESS &&
+               qkv_nc4 && e4 == OCL_SUCCESS &&
+               qkv_row && e5 == OCL_SUCCESS &&
+               d_in && e6 == OCL_SUCCESS);
 
     if (ok) {
         uint32_t H = H0, W = W0;
@@ -2102,3 +2263,7 @@ int q4_img_flux2_vae_decode_ocl_f32(const q4_img_file_t *vae_file,
                                               apply_bn_unpatchify, clamp_neg1_pos1,
                                               out_rgb_f32, out_timing);
 }
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

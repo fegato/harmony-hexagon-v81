@@ -43,8 +43,10 @@ static inline size_t ocr_align128(size_t v) {
 }
 
 static void *ocr_alloc_aligned(size_t align, size_t bytes) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return NULL;
     if (bytes == 0u) bytes = align;
-    size_t sz = (bytes + align - 1u) & ~(align - 1u);
+    size_t sz = 0u;
+    if (!q4_img_align_size(bytes, align, &sz)) return NULL;
 #ifdef __hexagon__
     void *p = memalign(align, sz);
     if (p) memset(p, 0, sz);
@@ -75,46 +77,90 @@ size_t q4_img_ocr_reader_scratch_bytes(uint32_t batch_lines, uint32_t line_heigh
     ocr_resolve_stem_c(stem_c_opt, sc);
 
     const uint32_t T  = w_pad >> 2;
-    const size_t   BT = (size_t)batch_lines * (size_t)T;
     const uint32_t h1 = line_height >> 1, w1 = w_pad >> 1;
     const uint32_t h2 = line_height >> 2, w2 = w_pad >> 2;
     const uint32_t h3 = line_height >> 3, w3 = w_pad >> 2;
-    const size_t   fdim = (size_t)sc[7] * (size_t)h3;
+    size_t BT = 0u, fdim = 0u;
+    if (!q4_img_mul_size((size_t)batch_lines, (size_t)T, &BT) ||
+        !q4_img_mul_size((size_t)sc[7], (size_t)h3, &fdim)) {
+        return 0u;
+    }
 
     /* Persistent region: z[BT,D] + z_tmp[BT,D] + pos_w_9c[9,D] + gamma_m1[D] */
-    size_t persist = ocr_align128(BT * d_model * sizeof(float))
-                   + ocr_align128(BT * d_model * sizeof(float))
-                   + ocr_align128((size_t)9u * d_model * sizeof(float))
-                   + ocr_align128((size_t)d_model * sizeof(float));
+    size_t z_raw = 0u, z_b = 0u, pw_raw = 0u, pw_b = 0u, gm_raw = 0u, gm_b = 0u;
+    size_t persist = 0u;
+    if (!q4_img_f32_bytes(BT, (size_t)d_model, &z_raw) ||
+        !q4_img_align_size(z_raw, 128u, &z_b) ||
+        !q4_img_f32_bytes(9u, (size_t)d_model, &pw_raw) ||
+        !q4_img_align_size(pw_raw, 128u, &pw_b) ||
+        !q4_img_mul_size((size_t)d_model, sizeof(float), &gm_raw) ||
+        !q4_img_align_size(gm_raw, 128u, &gm_b) ||
+        !q4_img_mul_size(2u, z_b, &persist) ||
+        !q4_img_add_size(persist, pw_b, &persist) ||
+        !q4_img_add_size(persist, gm_b, &persist)) {
+        return 0u;
+    }
 
     /* Phase A overlay: stem_feat[BT, fdim] + bA + bB + pre-permuted stem Q8 weights + stem0_w_t */
-    size_t max_fm = (size_t)sc[0] * h1 * w1;
-    size_t fm1 = (size_t)sc[1] * h1 * w1; if (fm1 > max_fm) max_fm = fm1;
-    size_t fm2 = (size_t)sc[2] * h2 * w2; if (fm2 > max_fm) max_fm = fm2;
-    size_t fm3 = (size_t)sc[3] * h2 * w2; if (fm3 > max_fm) max_fm = fm3;
-    size_t fm4 = (size_t)sc[4] * h2 * w2; if (fm4 > max_fm) max_fm = fm4;
-    size_t fm5 = (size_t)sc[5] * h3 * w3; if (fm5 > max_fm) max_fm = fm5;
-    size_t fm6 = (size_t)sc[6] * h3 * w3; if (fm6 > max_fm) max_fm = fm6;
-    size_t fm7 = (size_t)sc[7] * h3 * w3; if (fm7 > max_fm) max_fm = fm7;
-    const size_t fm_bytes = ocr_align128(max_fm * sizeof(float));
-
-    size_t w_nhwc_bytes = ocr_align128((size_t)9u * ((sc[0] + 31u) & ~31u) * sizeof(float));
-    for (uint32_t i = 1u; i < 8u; i++) {
-        const uint32_t c_in    = sc[i - 1u];
-        const uint32_t c_out   = sc[i];
-        const uint32_t n_pad64 = (c_out + 63u) & ~63u;
-        const uint32_t k_pad128 = (c_in * 9u + 127u) & ~127u;
-        w_nhwc_bytes += ocr_align128((size_t)n_pad64 * (size_t)k_pad128);
+    const uint32_t fm_h[8] = { h1, h1, h2, h2, h2, h3, h3, h3 };
+    const uint32_t fm_w[8] = { w1, w1, w2, w2, w2, w3, w3, w3 };
+    size_t max_fm = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        size_t hw = 0u, fm = 0u;
+        if (!q4_img_mul_size((size_t)fm_h[i], (size_t)fm_w[i], &hw) ||
+            !q4_img_mul_size((size_t)sc[i], hw, &fm)) {
+            return 0u;
+        }
+        if (fm > max_fm) max_fm = fm;
     }
-    const size_t phase_a = ocr_align128(BT * fdim * sizeof(float))
-                         + 2u * fm_bytes + w_nhwc_bytes;
+    size_t fm_raw = 0u, fm_bytes = 0u, fm_two = 0u;
+    if (!q4_img_mul_size(max_fm, sizeof(float), &fm_raw) ||
+        !q4_img_align_size(fm_raw, 128u, &fm_bytes) ||
+        !q4_img_mul_size(2u, fm_bytes, &fm_two)) {
+        return 0u;
+    }
+
+    size_t sc0_pad = 0u, w0_raw = 0u, w_nhwc_bytes = 0u;
+    if (!q4_img_align_size((size_t)sc[0], 32u, &sc0_pad) ||
+        !q4_img_f32_bytes(9u, sc0_pad, &w0_raw) ||
+        !q4_img_align_size(w0_raw, 128u, &w_nhwc_bytes)) {
+        return 0u;
+    }
+    for (uint32_t i = 1u; i < 8u; i++) {
+        size_t n_pad64 = 0u, k_raw = 0u, k_pad128 = 0u, wi_raw = 0u, wi_b = 0u;
+        if (!q4_img_align_size((size_t)sc[i], 64u, &n_pad64) ||
+            !q4_img_mul_size((size_t)sc[i - 1u], 9u, &k_raw) ||
+            !q4_img_align_size(k_raw, 128u, &k_pad128) ||
+            !q4_img_mul_size(n_pad64, k_pad128, &wi_raw) ||
+            !q4_img_align_size(wi_raw, 128u, &wi_b) ||
+            !q4_img_add_size(w_nhwc_bytes, wi_b, &w_nhwc_bytes)) {
+            return 0u;
+        }
+    }
+    size_t sf_raw = 0u, sf_b = 0u, phase_a = 0u;
+    if (!q4_img_f32_bytes(BT, fdim, &sf_raw) ||
+        !q4_img_align_size(sf_raw, 128u, &sf_b) ||
+        !q4_img_add_size(sf_b, fm_two, &phase_a) ||
+        !q4_img_add_size(phase_a, w_nhwc_bytes, &phase_a)) {
+        return 0u;
+    }
 
     /* Phase B overlay: max(Q+K+V [3*BT*D], ff [BT*FFN]) */
-    const size_t qkv_bytes = 3u * ocr_align128(BT * d_model * sizeof(float));
-    const size_t ff_bytes  = ocr_align128(BT * ffn_dim * sizeof(float));
-    const size_t phase_b   = (qkv_bytes > ff_bytes) ? qkv_bytes : ff_bytes;
+    size_t qkv_bytes = 0u, ff_raw = 0u, ff_bytes = 0u;
+    if (!q4_img_mul_size(3u, z_b, &qkv_bytes) ||
+        !q4_img_f32_bytes(BT, (size_t)ffn_dim, &ff_raw) ||
+        !q4_img_align_size(ff_raw, 128u, &ff_bytes)) {
+        return 0u;
+    }
+    const size_t phase_b = (qkv_bytes > ff_bytes) ? qkv_bytes : ff_bytes;
+    const size_t ovl     = (phase_a > phase_b) ? phase_a : phase_b;
 
-    return persist + ((phase_a > phase_b) ? phase_a : phase_b) + 1024u;
+    size_t total = 0u;
+    if (!q4_img_add_size(persist, ovl, &total) ||
+        !q4_img_add_size(total, 1024u, &total)) {
+        return 0u;
+    }
+    return total;
 }
 
 /* =========================================================================

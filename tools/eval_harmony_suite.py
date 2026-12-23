@@ -158,13 +158,29 @@ class TaskResult:
     thermal_capped: bool = False
     error: str = ""
     grader_detail: str = ""
+    model: str = ""
+    task_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "TaskResult":
-        return cls(**d)
+        known = {f.name for f in cls.__dataclass_fields__.values()}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
+def _compute_task_sha256(task: EvalTask) -> str:
+    payload = {
+        "task_id": task.task_id,
+        "suite": task.suite,
+        "bucket": task.bucket,
+        "prompt": task.prompt,
+        "expected": task.expected,
+        "test_code": task.test_code,
+        "language": task.language,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -303,48 +319,158 @@ def _normalize_math_str(expr: str) -> str:
     return s.rstrip(".")
 
 
+_MAX_RATIONAL_EXPR_LEN = 256
+_MAX_RATIONAL_AST_NODES = 64
+_MAX_RATIONAL_BITS = 4096
+
+
+def _fraction_within_bit_cap(f: Fraction) -> bool:
+    return f.numerator.bit_length() <= _MAX_RATIONAL_BITS and f.denominator.bit_length() <= _MAX_RATIONAL_BITS
+
+
 def _parse_exact_rational(expr: str) -> Fraction | None:
-    """Safely evaluate constant arithmetic / rational expressions via AST."""
+    """Safely evaluate constant arithmetic / rational expressions via bounded AST."""
     norm = _normalize_math_str(expr)
-    if not norm:
+    if not norm or len(norm) > _MAX_RATIONAL_EXPR_LEN:
         return None
     # Strip trailing % if converting percentage
     if norm.endswith("%"):
         inner = _parse_exact_rational(norm[:-1])
         return (inner / Fraction(100)) if inner is not None else None
     try:
-        node = ast.parse(norm, mode="eval").body
+        tree = ast.parse(norm, mode="eval")
+        node = tree.body
     except SyntaxError:
         return None
 
-    def _eval(n: ast.AST) -> Fraction | None:
+    node_count = 0
+    for _ in ast.walk(node):
+        node_count += 1
+        if node_count > _MAX_RATIONAL_AST_NODES:
+            return None
+
+    def _eval(n: ast.AST, depth: int = 0) -> Fraction | None:
+        if depth > 24:
+            return None
         if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
-            return Fraction(str(n.value))
+            if isinstance(n.value, float) and not math.isfinite(n.value):
+                return None
+            try:
+                val = Fraction(str(n.value))
+            except (ValueError, ZeroDivisionError):
+                return None
+            return val if _fraction_within_bit_cap(val) else None
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
-            v = _eval(n.operand)
+            v = _eval(n.operand, depth + 1)
             if v is None:
                 return None
             return v if isinstance(n.op, ast.UAdd) else -v
         if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
-            l = _eval(n.left)
-            r = _eval(n.right)
+            l = _eval(n.left, depth + 1)
+            r = _eval(n.right, depth + 1)
             if l is None or r is None:
                 return None
             if isinstance(n.op, ast.Add):
-                return l + r
-            if isinstance(n.op, ast.Sub):
-                return l - r
-            if isinstance(n.op, ast.Mult):
-                return l * r
-            if isinstance(n.op, ast.Div):
-                return (l / r) if r != 0 else None
-            if isinstance(n.op, ast.Pow):
-                if r.denominator == 1 and abs(r.numerator) <= 64:
-                    return l ** r.numerator
-                return None
+                out = l + r
+            elif isinstance(n.op, ast.Sub):
+                out = l - r
+            elif isinstance(n.op, ast.Mult):
+                out = l * r
+            elif isinstance(n.op, ast.Div):
+                if r == 0:
+                    return None
+                out = l / r
+            else:  # ast.Pow
+                if r.denominator != 1 or abs(r.numerator) > 64:
+                    return None
+                exp_i = int(r.numerator)
+                if l == 0 and exp_i < 0:
+                    return None
+                est_bits = max(l.numerator.bit_length(), l.denominator.bit_length(), 1) * abs(exp_i)
+                if est_bits > _MAX_RATIONAL_BITS:
+                    return None
+                try:
+                    out = l ** exp_i
+                except (ZeroDivisionError, OverflowError, ValueError):
+                    return None
+            return out if _fraction_within_bit_cap(out) else None
         return None
 
     return _eval(node)
+
+
+def _safe_ast_to_sympy(expr: str) -> Any:
+    """Convert a bounded math expression to a SymPy object via AST without eval/sympify."""
+    if _sympy is None or not expr or len(expr) > 128:
+        return None
+    try:
+        node = ast.parse(expr, mode="eval").body
+    except SyntaxError:
+        return None
+    node_count = 0
+    for _ in ast.walk(node):
+        node_count += 1
+        if node_count > _MAX_RATIONAL_AST_NODES:
+            return None
+    safe_consts = {
+        "pi": _sympy.pi,
+        "e": _sympy.E,
+        "E": _sympy.E,
+        "i": _sympy.I,
+        "I": _sympy.I,
+    }
+    safe_funcs = {
+        "sqrt": _sympy.sqrt,
+        "abs": _sympy.Abs,
+        "Abs": _sympy.Abs,
+        "sin": _sympy.sin,
+        "cos": _sympy.cos,
+        "tan": _sympy.tan,
+        "log": _sympy.log,
+        "ln": _sympy.log,
+        "exp": _sympy.exp,
+    }
+
+    def _conv(n: ast.AST, depth: int = 0) -> Any:
+        if depth > 16:
+            return None
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            if isinstance(n.value, float) and not math.isfinite(n.value):
+                return None
+            return _sympy.Rational(str(n.value))
+        if isinstance(n, ast.Name) and n.id in safe_consts:
+            return safe_consts[n.id]
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
+            v = _conv(n.operand, depth + 1)
+            if v is None:
+                return None
+            return v if isinstance(n.op, ast.UAdd) else -v
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
+            lv = _conv(n.left, depth + 1)
+            rv = _conv(n.right, depth + 1)
+            if lv is None or rv is None:
+                return None
+            if isinstance(n.op, ast.Add):
+                return lv + rv
+            if isinstance(n.op, ast.Sub):
+                return lv - rv
+            if isinstance(n.op, ast.Mult):
+                return lv * rv
+            if isinstance(n.op, ast.Div):
+                if rv == 0:
+                    return None
+                return lv / rv
+            if rv.is_Integer and abs(int(rv)) > 64:
+                return None
+            return lv ** rv
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in safe_funcs and not n.keywords and len(n.args) == 1:
+            av = _conv(n.args[0], depth + 1)
+            if av is None:
+                return None
+            return safe_funcs[n.func.id](av)
+        return None
+
+    return _conv(node)
 
 
 def grade_math(answer_text: str, expected: str, finish_reason: str) -> tuple[bool, str, str]:
@@ -366,9 +492,9 @@ def grade_math(answer_text: str, expected: str, finish_reason: str) -> tuple[boo
         return False, pred, f"rational_mismatch({rp} != {re_})"
     if _sympy is not None:
         try:
-            sp = _sympy.sympify(norm_p)
-            se = _sympy.sympify(norm_e)
-            if _sympy.simplify(sp - se) == 0:
+            sp = _safe_ast_to_sympy(norm_p)
+            se = _safe_ast_to_sympy(norm_e)
+            if sp is not None and se is not None and _sympy.simplify(sp - se) == 0:
                 return True, pred, "sympy_equiv"
         except Exception:
             pass
@@ -432,8 +558,16 @@ def grade_mcq(
     return False, lines[-1][:64], "no_strict_mcq_letter"
 
 
+def _reject_json_constant(c: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant rejected: {c!r}")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
 def _extract_json_object(answer_text: str) -> dict[str, Any] | None:
-    """Parse strict JSON object from fenced ```json block or raw JSON body."""
+    """Parse strict RFC-8259 JSON object (rejecting NaN/Infinity) from fenced block or body."""
     m = _JSON_FENCE_RE.findall(answer_text)
     candidates = list(reversed(m)) + [answer_text.strip()]
     for raw in candidates:
@@ -441,19 +575,19 @@ def _extract_json_object(answer_text: str) -> dict[str, Any] | None:
         if not s:
             continue
         try:
-            obj = json.loads(s)
+            obj = _strict_json_loads(s)
             if isinstance(obj, dict):
                 return obj
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             # Try tightest outermost {...} ONLY if no extraneous parse failure
             i0 = s.find("{")
             i1 = s.rfind("}")
             if i0 != -1 and i1 > i0:
                 try:
-                    obj = json.loads(s[i0 : i1 + 1])
+                    obj = _strict_json_loads(s[i0 : i1 + 1])
                     if isinstance(obj, dict):
                         return obj
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError):
                     continue
     return None
 
@@ -512,7 +646,8 @@ def grade_long_context_json(
             if got_v.strip() != exp_v.strip():
                 return False, obj, f"str_mismatch({key}: {got_v!r} != {exp_v!r})"
         elif isinstance(exp_v, float) and isinstance(got_v, (int, float)):
-            if abs(float(got_v) - exp_v) > 1e-6:
+            gv = float(got_v)
+            if not (math.isfinite(gv) and abs(gv - exp_v) <= 1e-6):
                 return False, obj, f"float_mismatch({key}: {got_v} != {exp_v})"
         elif got_v != exp_v:
             return False, obj, f"value_mismatch({key}: {got_v!r} != {exp_v!r})"
@@ -527,7 +662,8 @@ def _strict_typed_equal(got: Any, exp: Any) -> bool:
     if isinstance(exp, int) and isinstance(got, int):
         return got == exp
     if isinstance(exp, float) and isinstance(got, (int, float)):
-        return abs(float(got) - exp) <= 1e-6
+        gv = float(got)
+        return math.isfinite(gv) and abs(gv - exp) <= 1e-6
     if isinstance(exp, str) and isinstance(got, str):
         return got.strip() == exp.strip()
     if isinstance(exp, list) and isinstance(got, list):
@@ -770,7 +906,8 @@ def _grade_arabic_json(answer_text: str, spec: dict[str, Any]) -> tuple[bool, An
         if isinstance(exp_v, int) and isinstance(got_v, int):
             return got_v == exp_v
         if isinstance(exp_v, float) and isinstance(got_v, (int, float)):
-            return abs(float(got_v) - exp_v) <= 1e-6
+            gv = float(got_v)
+            return math.isfinite(gv) and abs(gv - exp_v) <= 1e-6
         if isinstance(exp_v, str) and isinstance(got_v, str):
             if norm_ar:
                 return _normalize_arabic_text(got_v) == _normalize_arabic_text(exp_v)
@@ -1652,9 +1789,16 @@ def _post_chat_with_tools(
                 if not line or not line.startswith("data:"):
                     continue
                 ds = line[5:].strip()
+                if not ds:
+                    continue
                 if ds == "[DONE]":
                     break
-                chunk = json.loads(ds)
+                try:
+                    chunk = json.loads(ds)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
                 if isinstance(chunk.get("timings"), dict):
                     timings = chunk["timings"]
                 choices = chunk.get("choices") or []
@@ -1689,16 +1833,20 @@ def _post_chat_with_tools(
         conn.close()
 
     wall_s = time.perf_counter() - t0
+    has_server_gen_tokens = False
     if isinstance(timings.get("gen_tokens"), (int, float)) and int(timings["gen_tokens"]) > 0:
         gen_tokens = int(timings["gen_tokens"])
+        has_server_gen_tokens = True
     _, answer_text = hrsi.split_think_and_answer("".join(content_parts), "".join(reasoning_parts))
+    if not has_server_gen_tokens and gen_tokens <= 0:
+        gen_tokens = hrsi.estimate_token_count(answer_text)
     return {
         "answer_text": answer_text,
         "tool_calls": [tool_calls_acc[k] for k in sorted(tool_calls_acc)],
         "finish_reason": finish_reason,
         "wall_s": wall_s,
         "ttft_s": ttft_s if ttft_s is not None else wall_s,
-        "gen_tokens": max(gen_tokens, hrsi.estimate_token_count(answer_text)),
+        "gen_tokens": gen_tokens,
     }
 
 
@@ -1721,6 +1869,8 @@ def evaluate_single_task(
     """Evaluate one task under R0_base, R0_swift, or R3_swift_rsi."""
     max_tok = max_tokens_override if max_tokens_override > 0 else (task.max_tokens or 2048)
     eff = reasoning_effort or ("low" if task.bucket in ("coding", "bfcl") else "medium")
+    task_sha = _compute_task_sha256(task)
+    rsi_sel_telemetry: hrsi.RolloutTelemetry | None = None
 
     try:
         if mode == "R3_swift_rsi" and task.bucket in _BUCKET_TO_RSI_DOMAIN:
@@ -1740,6 +1890,7 @@ def evaluate_single_task(
             client = hrsi.HarmonyRSIClient(config=rsi_cfg, playbook=playbook, sandbox=sandbox)
             rsi_res = client.solve(task.prompt, test_code=task.test_code, language=task.language)
             sel = rsi_res.rollouts[rsi_res.selected_rollout]
+            rsi_sel_telemetry = sel
             answer_text = rsi_res.final_answer
             finish_reason = sel.finish_reason
             wall_s = rsi_res.total_wall_s
@@ -1796,9 +1947,26 @@ def evaluate_single_task(
         if task.bucket == "math":
             passed, pred, detail = grade_math(answer_text, str(task.expected), finish_reason)
         elif task.bucket == "coding":
-            if mode == "R3_swift_rsi" and task.test_code:
-                # Re-verify final code cleanly in sandbox (or reuse exact verified result)
-                passed, pred, detail = grade_code(answer_text, task.test_code, finish_reason, sandbox, task.language)
+            if (
+                mode == "R3_swift_rsi"
+                and rsi_sel_telemetry is not None
+                and rsi_sel_telemetry.sandbox_passed is not None
+            ):
+                # Reuse exact sandbox result already verified by HarmonyRSIClient.solve()
+                if finish_reason != "stop":
+                    passed, pred, detail = False, "", f"truncated({finish_reason})"
+                else:
+                    passed = bool(rsi_sel_telemetry.sandbox_passed)
+                    pred = rsi_sel_telemetry.canonical_answer
+                    detail = (
+                        "sandbox_pass"
+                        if passed
+                        else (
+                            f"sandbox_fail(rc={rsi_sel_telemetry.sandbox_exit_code},"
+                            f"timeout={rsi_sel_telemetry.sandbox_timed_out}): "
+                            f"{rsi_sel_telemetry.sandbox_feedback or ''}"
+                        )
+                    )
             else:
                 passed, pred, detail = grade_code(answer_text, task.test_code, finish_reason, sandbox, task.language)
         elif task.bucket == "reasoning":
@@ -1844,6 +2012,8 @@ def evaluate_single_task(
             rsi_c_min=rsi_c_min,
             thermal_capped=therm_cap,
             grader_detail=detail,
+            model=model,
+            task_sha256=task_sha,
         )
     except Exception as exc:
         return TaskResult(
@@ -1863,6 +2033,8 @@ def evaluate_single_task(
             decode_tok_s=0.0,
             error=f"{type(exc).__name__}: {exc}",
             grader_detail="runtime_error",
+            model=model,
+            task_sha256=task_sha,
         )
 
 
@@ -1881,8 +2053,14 @@ def _get_peak_rss_mb() -> float:
     return round(peak / (1024.0 * 1024.0), 2)
 
 
-def load_checkpoint_jsonl(path: str) -> dict[str, TaskResult]:
-    """Load already-completed task results keyed by task_id for resume safety."""
+def load_checkpoint_jsonl(
+    path: str,
+    *,
+    expected_mode: str | None = None,
+    expected_model: str | None = None,
+    expected_task_hashes: dict[str, str] | None = None,
+) -> dict[str, TaskResult]:
+    """Load already-completed task results validated against mode, model, and task hash."""
     done: dict[str, TaskResult] = {}
     if not os.path.exists(path):
         return done
@@ -1894,9 +2072,17 @@ def load_checkpoint_jsonl(path: str) -> dict[str, TaskResult]:
             try:
                 obj = json.loads(s)
                 tr = TaskResult.from_dict(obj)
-                # Do not treat transient transport errors as permanently completed
-                if not tr.error:
-                    done[tr.task_id] = tr
+                if tr.error:
+                    continue
+                if expected_mode is not None and tr.mode != expected_mode:
+                    continue
+                if expected_model is not None and tr.model != expected_model:
+                    continue
+                if expected_task_hashes is not None:
+                    exp_h = expected_task_hashes.get(tr.task_id)
+                    if exp_h is None or tr.task_sha256 != exp_h:
+                        continue
+                done[tr.task_id] = tr
             except Exception:
                 continue
     return done
@@ -1920,14 +2106,15 @@ def summarize_results(
         by_bucket.setdefault(r.bucket, []).append(r)
 
     buckets_summary: dict[str, Any] = {}
-    macro_accs: list[float] = []
+    raw_macro_accs: list[float] = []
     for bname in sorted(by_bucket.keys()):
         items = by_bucket[bname]
         n = len(items)
         k = sum(1 for x in items if x.passed)
-        acc = round(100.0 * k / n, 2) if n else 0.0
+        raw_acc = (100.0 * k / n) if n else 0.0
+        acc = round(raw_acc, 2)
         ci_lo, ci_hi = wilson_ci(k, n)
-        macro_accs.append(acc)
+        raw_macro_accs.append(raw_acc)
         buckets_summary[bname] = {
             "n": n,
             "passed": k,
@@ -1945,7 +2132,7 @@ def summarize_results(
     k_total = sum(1 for x in results if x.passed)
     micro_acc = round(100.0 * k_total / n_total, 2) if n_total else 0.0
     m_lo, m_hi = wilson_ci(k_total, n_total)
-    macro_acc = round(sum(macro_accs) / len(macro_accs), 2) if macro_accs else 0.0
+    macro_acc = round(sum(raw_macro_accs) / len(raw_macro_accs), 2) if raw_macro_accs else 0.0
 
     tot_tokens = sum(x.gen_tokens for x in results)
     tot_decode_s = sum(max(0.0, x.wall_s - x.ttft_s) for x in results)
@@ -2120,13 +2307,27 @@ def run_suite(
     pb = playbook or hrsi.PlaybookBundle.empty()
     sandbox = hrsi.LocalSandboxVerifier(timeout_s=sandbox_timeout_s)
 
-    completed: dict[str, TaskResult] = load_checkpoint_jsonl(ckpt_path) if resume else {}
+    task_hashes = {t.task_id: _compute_task_sha256(t) for t in tasks}
+    completed: dict[str, TaskResult] = (
+        load_checkpoint_jsonl(
+            ckpt_path,
+            expected_mode=mode,
+            expected_model=model,
+            expected_task_hashes=task_hashes,
+        )
+        if resume
+        else {}
+    )
     pending = [t for t in tasks if t.task_id not in completed]
 
     write_lock = threading.Lock()
+    ckpt_open_mode = "a" if resume else "w"
+    if not resume and not pending:
+        with open(ckpt_path, "w", encoding="utf-8"):
+            pass
     if pending:
         workers = max(1, int(concurrency))
-        with open(ckpt_path, "a", encoding="utf-8") as ckpt_fh:
+        with open(ckpt_path, ckpt_open_mode, encoding="utf-8") as ckpt_fh:
             if workers == 1:
                 for task in pending:
                     res = evaluate_single_task(

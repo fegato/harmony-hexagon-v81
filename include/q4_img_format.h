@@ -76,6 +76,7 @@ typedef enum q4_img_component_e {
 #define Q4_IMG_FLAG_HAS_PREVIEW_PROJ (1u << 2) /* Calibrated 128x12 FP32 x0->RGB matrix present */
 #define Q4_IMG_FLAG_HAS_VAE_BN       (1u << 3) /* VAE FP32 running_mean/var present at vae_bn_off */
 #define Q4_IMG_FLAG_FP32_ADALN       (1u << 4) /* Strict FP32/QF32 AdaLN-Zero required */
+#define Q4_IMG_FLAG_HDR_AUTH_SHA256  (1u << 5) /* payload_sha256 authenticates hdr_zeroed[4096] || payload (#126) */
 
 /* Per-tensor flags (q4_img_tensor_desc_t.flags, uint8_t) */
 #define Q4_IMG_TFLAG_BF16_PINNED         (1u << 0) /* Pinned full BF16 (global boundary/mod) */

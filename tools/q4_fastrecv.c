@@ -5,17 +5,31 @@
  *
  * Usage:
  *   ./q4-fastrecv <out_path> <total_bytes> <base_port> <n_streams>
+ *                 [--bind <ipv4>] [--token <32-hex>] [--allow-unauth-lan]
+ *                 [--keep-partial <tmp_path>]
+ *
+ * Security & Atomicity:
+ *   - Defaults to loopback bind (127.0.0.1); non-loopback binds require --token
+ *     (unless --allow-unauth-lan is explicitly passed).
+ *   - Writes into a sibling temporary file (<out_path>.q4fasttmp.<pid>), calls
+ *     fsync(), and atomically rename()s into <out_path> ONLY when all streams
+ *     verify cleanly with disjoint coverage of [0, total_bytes). On any error,
+ *     the temporary file is unlinked without clobbering an existing <out_path>
+ *     (unless --keep-partial <tmp_path> is passed for dual-link delta recovery).
  *
  * Protocol (per stream i on TCP port base_port + i):
  *   1. Sender connects outbound to receiver (avoids host inbound firewall).
- *   2. Sender writes 16-byte little-endian header:
+ *   2. If --token <32-hex> is configured, sender first writes 20-byte auth prefix:
+ *        char     magic[4] = "Q4FA";
+ *        uint8_t  token[16]; // 128-bit session token (constant-time verified)
+ *   3. Sender writes 16-byte little-endian header:
  *        uint64_t offset;  // byte offset into <out_path>
  *        uint64_t len;     // exact payload length for this stream
- *   3. Sender streams `len` raw bytes; receiver writes directly via pwrite(fd, buf, n, off)
- *      using 1 MiB aligned buffers (zero temp files, zero merge copy).
- *   4. Receiver closes the stream socket after pwrite completes, verifies disjoint
- *      full coverage of [0, total_bytes), prints received bytes & MB/s, and exits 0
- *      strictly when exact total_bytes were received cleanly.
+ *   4. Sender streams `len` raw bytes; receiver writes directly via pwrite(fd, buf, n, off)
+ *      using 1 MiB aligned buffers.
+ *   5. Receiver closes the stream socket after pwrite completes, verifies disjoint
+ *      full coverage of [0, total_bytes), fsyncs and atomically renames into <out_path>,
+ *      prints received bytes & MB/s, and exits 0 strictly on clean full completion.
  */
 
 #ifndef _GNU_SOURCE
@@ -28,6 +42,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -101,10 +116,36 @@ static int pwrite_all(int fd, const uint8_t *src, size_t n, uint64_t off) {
 typedef struct {
     int             out_fd;
     uint64_t        total_bytes;
+    bool            has_token;
+    uint8_t         token[16];
     _Atomic int     any_started;
     pthread_mutex_t t_mu;
     double          t_first_accept;
 } shared_ctx_t;
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool parse_token_hex16(const char *hex, uint8_t out[16]) {
+    if (!hex || strlen(hex) != 32) return false;
+    for (int i = 0; i < 16; ++i) {
+        int hi = hex_nibble(hex[2 * i]);
+        int lo = hex_nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static bool ct_eq16(const uint8_t a[16], const uint8_t b[16]) {
+    uint8_t d = 0;
+    for (int i = 0; i < 16; ++i) d |= (uint8_t)(a[i] ^ b[i]);
+    return d == 0;
+}
 
 typedef struct {
     shared_ctx_t *ctx;
@@ -184,6 +225,19 @@ static void *stream_worker_main(void *arg) {
         (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
 
+    if (ctx->has_token) {
+        uint8_t auth_hdr[20];
+        if (recv_exact(cfd, auth_hdr, sizeof(auth_hdr)) != 0 ||
+            memcmp(auth_hdr, "Q4FA", 4) != 0 ||
+            !ct_eq16(auth_hdr + 4, ctx->token)) {
+            w->err = EACCES;
+            snprintf(w->err_msg, sizeof(w->err_msg),
+                     "stream %u (port %u): authentication failed",
+                     w->stream_idx, (unsigned)w->port);
+            goto out;
+        }
+    }
+
     uint8_t hdr[16];
     if (recv_exact(cfd, hdr, sizeof(hdr)) != 0) {
         w->err = errno ? errno : EPIPE;
@@ -254,7 +308,7 @@ out:
     return NULL;
 }
 
-static int bind_listen_socket(uint16_t port) {
+static int bind_listen_socket(const struct in_addr *bind_addr, uint16_t port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
 
@@ -267,7 +321,7 @@ static int bind_listen_socket(uint16_t port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr = *bind_addr;
     addr.sin_port = htons(port);
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
@@ -311,8 +365,11 @@ static bool parse_u64(const char *s, uint64_t *out) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "Usage: %s <out_path> <total_bytes> <base_port> <n_streams>\n", argv[0]);
+    if (argc < 5) {
+        fprintf(stderr,
+                "Usage: %s <out_path> <total_bytes> <base_port> <n_streams> "
+                "[--bind <ipv4>] [--token <32-hex>] [--allow-unauth-lan] [--keep-partial <tmp_path>]\n",
+                argv[0]);
         return 2;
     }
 
@@ -324,18 +381,75 @@ int main(int argc, char **argv) {
         !parse_u64(argv[3], &base_port_u64) ||
         !parse_u64(argv[4], &n_streams_u64) ||
         n_streams_u64 < 1u || n_streams_u64 > Q4_MAX_STREAMS ||
-        base_port_u64 < 1024u || base_port_u64 + n_streams_u64 - 1u > 65535u) {
+        base_port_u64 < 1024u || base_port_u64 > 65535u ||
+        base_port_u64 > 65535u - (n_streams_u64 - 1u)) {
         fprintf(stderr, "q4-fastrecv: invalid arguments (streams 1..%u, ports 1024..65535)\n",
                 Q4_MAX_STREAMS);
+        return 2;
+    }
+
+    const char *bind_ip = "127.0.0.1";
+    const char *token_hex = NULL;
+    const char *keep_partial_path = NULL;
+    bool allow_unauth_lan = false;
+    for (int i = 5; i < argc; ++i) {
+        if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+            bind_ip = argv[++i];
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            token_hex = argv[++i];
+        } else if (strcmp(argv[i], "--keep-partial") == 0 && i + 1 < argc) {
+            keep_partial_path = argv[++i];
+        } else if (strcmp(argv[i], "--allow-unauth-lan") == 0) {
+            allow_unauth_lan = true;
+        } else {
+            fprintf(stderr, "q4-fastrecv: unknown or incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    struct in_addr bind_addr;
+    if (inet_pton(AF_INET, bind_ip, &bind_addr) != 1) {
+        fprintf(stderr, "q4-fastrecv: invalid --bind IPv4 address: %s\n", bind_ip);
+        return 2;
+    }
+
+    uint8_t token_bytes[16] = {0};
+    bool has_token = false;
+    if (token_hex) {
+        if (!parse_token_hex16(token_hex, token_bytes)) {
+            fprintf(stderr, "q4-fastrecv: invalid --token (must be 32 hex chars)\n");
+            return 2;
+        }
+        has_token = true;
+    }
+    if (strcmp(bind_ip, "127.0.0.1") != 0 && !has_token && !allow_unauth_lan) {
+        fprintf(stderr,
+                "q4-fastrecv: refusing unauthenticated non-loopback bind (%s); "
+                "pass --token <32-hex> (or --allow-unauth-lan)\n",
+                bind_ip);
         return 2;
     }
 
     const uint16_t base_port = (uint16_t)base_port_u64;
     const uint32_t n_streams = (uint32_t)n_streams_u64;
 
-    int fd = open(out_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    char tmp_path[PATH_MAX];
+    if (keep_partial_path) {
+        if (snprintf(tmp_path, sizeof(tmp_path), "%s", keep_partial_path) >= (int)sizeof(tmp_path)) {
+            fprintf(stderr, "q4-fastrecv: --keep-partial path too long\n");
+            return 2;
+        }
+    } else {
+        if (snprintf(tmp_path, sizeof(tmp_path), "%s.q4fasttmp.%ld", out_path, (long)getpid()) >= (int)sizeof(tmp_path)) {
+            fprintf(stderr, "q4-fastrecv: output path too long\n");
+            return 2;
+        }
+    }
+
+    int open_flags = keep_partial_path ? (O_CREAT | O_RDWR | O_TRUNC) : (O_CREAT | O_EXCL | O_RDWR);
+    int fd = open(tmp_path, open_flags, 0644);
     if (fd < 0) {
-        fprintf(stderr, "q4-fastrecv: open('%s') failed: %s\n", out_path, strerror(errno));
+        fprintf(stderr, "q4-fastrecv: open('%s') failed: %s\n", tmp_path, strerror(errno));
         return 1;
     }
 
@@ -344,6 +458,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "q4-fastrecv: ftruncate(%llu) failed: %s\n",
                     (unsigned long long)total_bytes, strerror(errno));
             close(fd);
+            if (!keep_partial_path) (void)unlink(tmp_path);
             return 1;
         }
 #if defined(__linux__) || defined(__ANDROID__)
@@ -352,6 +467,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "q4-fastrecv: posix_fallocate(%llu): no space left on device\n",
                     (unsigned long long)total_bytes);
             close(fd);
+            if (!keep_partial_path) (void)unlink(tmp_path);
             return 1;
         }
         /* Ignore EOPNOTSUPP/EINVAL on filesystems without fallocate; ftruncate already sized fd */
@@ -362,6 +478,8 @@ int main(int argc, char **argv) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.out_fd = fd;
     ctx.total_bytes = total_bytes;
+    ctx.has_token = has_token;
+    if (has_token) memcpy(ctx.token, token_bytes, sizeof(token_bytes));
     atomic_init(&ctx.any_started, 0);
     pthread_mutex_init(&ctx.t_mu, NULL);
     ctx.t_first_accept = now_monotonic_sec();
@@ -376,19 +494,21 @@ int main(int argc, char **argv) {
         workers[i].ctx = &ctx;
         workers[i].stream_idx = i;
         workers[i].port = (uint16_t)(base_port + i);
-        workers[i].listen_fd = bind_listen_socket(workers[i].port);
+        workers[i].listen_fd = bind_listen_socket(&bind_addr, workers[i].port);
         if (workers[i].listen_fd < 0) {
-            fprintf(stderr, "q4-fastrecv: bind/listen port %u failed: %s\n",
-                    (unsigned)workers[i].port, strerror(errno));
+            fprintf(stderr, "q4-fastrecv: bind/listen %s:%u failed: %s\n",
+                    bind_ip, (unsigned)workers[i].port, strerror(errno));
             for (uint32_t j = 0; j < i; j++) close(workers[j].listen_fd);
             pthread_mutex_destroy(&ctx.t_mu);
             close(fd);
+            if (!keep_partial_path) (void)unlink(tmp_path);
             return 1;
         }
     }
 
-    printf("READY base_port=%u streams=%u total_bytes=%llu\n",
-           (unsigned)base_port, n_streams, (unsigned long long)total_bytes);
+    printf("READY bind=%s base_port=%u streams=%u total_bytes=%llu auth=%s\n",
+           bind_ip, (unsigned)base_port, n_streams, (unsigned long long)total_bytes,
+           has_token ? "on" : "off");
     fflush(stdout);
 
     uint32_t created = 0;
@@ -415,10 +535,8 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&ctx.t_mu);
     pthread_mutex_destroy(&ctx.t_mu);
 
-    int close_rc = close(fd);
-
     uint64_t total_got = 0;
-    bool ok = (created == n_streams) && (close_rc == 0);
+    bool ok = (created == n_streams);
     range_t ranges[Q4_MAX_STREAMS];
     uint32_t n_ranges = 0;
 
@@ -434,10 +552,6 @@ int main(int argc, char **argv) {
             ranges[n_ranges].len = workers[i].hdr_len;
             n_ranges++;
         }
-    }
-
-    if (close_rc != 0) {
-        fprintf(stderr, "q4-fastrecv: close('%s') failed: %s\n", out_path, strerror(errno));
     }
 
     /* Verify exact disjoint byte-for-byte coverage of [0, total_bytes) */
@@ -461,6 +575,28 @@ int main(int argc, char **argv) {
                     (unsigned long long)total_got, (unsigned long long)cursor,
                     (unsigned long long)total_bytes);
         }
+    }
+
+    if (ok && fsync(fd) != 0) {
+        ok = false;
+        fprintf(stderr, "q4-fastrecv: fsync('%s') failed: %s\n", tmp_path, strerror(errno));
+    }
+
+    int close_rc = close(fd);
+    if (close_rc != 0) {
+        ok = false;
+        fprintf(stderr, "q4-fastrecv: close('%s') failed: %s\n", tmp_path, strerror(errno));
+    }
+
+    if (ok) {
+        if (rename(tmp_path, out_path) != 0) {
+            ok = false;
+            fprintf(stderr, "q4-fastrecv: rename('%s' -> '%s') failed: %s\n",
+                    tmp_path, out_path, strerror(errno));
+            if (!keep_partial_path) (void)unlink(tmp_path);
+        }
+    } else if (!keep_partial_path) {
+        (void)unlink(tmp_path);
     }
 
     double elapsed = t_end - t_start;

@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * android_jni.c - Thin zero-overhead Android 16 JNI lifecycle bridge for
  *                 "Harmony: Chat with Qwen4" (com.harmony.qwen4.engine.HarmonyNative)
  *
@@ -371,9 +373,22 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.ram_budget_mb     = (ramBudgetMb > 0) ? (uint32_t)ramBudgetMb : 0u;
     ecfg.lm_head_shortlist = (enableShortlist != 0);
     ecfg.idle_power_ms     = 15000u;
+    /* #85: Optional HARMONY_VERBOSE env enables engine diagnostic logging in JNI builds. */
+    {
+        const char *verb_env = getenv("HARMONY_VERBOSE");
+        if (verb_env && verb_env[0] &&
+            strcmp(verb_env, "0") != 0 &&
+            strcasecmp(verb_env, "false") != 0 &&
+            strcasecmp(verb_env, "off") != 0 &&
+            strcasecmp(verb_env, "no") != 0) {
+            ecfg.verbose = true;
+        }
+    }
     /* Wave-11B (#653): Lock live SM8850 record winner (K=128, gpu=55% -> 114.48 tok/s P=2000!)
      * as Play APK default (graceful solo-NPU fallback if GPU unavailable; optional overrides via
-     * HARMONY_PREFILL_CHUNK=1..128 & HARMONY_PREFILL_GPU_SHARE=0..80). */
+     * HARMONY_PREFILL_CHUNK=1..128 & HARMONY_PREFILL_GPU_SHARE=0..80).
+     * Note (#85): Two-pass Solo-NPU prefill intentionally stays disabled (no gain in A/B,
+     * and causes 0-token outputs when combined with spec=auto/mtp). */
     {
         uint32_t jni_prefill_chunk = Q4_LIVE_MAX_BATCH_K; /* 128 */
         const char *ck_env = getenv("HARMONY_PREFILL_CHUNK");

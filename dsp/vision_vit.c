@@ -436,6 +436,7 @@ typedef struct {
 
 static void vis_rope_precomp_worker(void *arg, uint32_t wid, uint32_t nw) {
     const vis_rope_precomp_job_t *j = (const vis_rope_precomp_job_t *)arg;
+    if (nw == 0u || j->quarter == 0u) return;
     for (uint32_t ts = wid; ts < j->N_sp; ts += nw) {
         float *cr = j->rope_c + (size_t)ts * j->half;
         float *sr = j->rope_s + (size_t)ts * j->half;
@@ -1607,6 +1608,7 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
     memset(&prof, 0, sizeof(prof));
     if (!src_in || !patches_in || !emb_out) return Q4_ERR_INVALID_ARG;
     if (pw < 2u || ph < 2u || (pw & 1u) != 0u || (ph & 1u) != 0u) return Q4_ERR_INVALID_ARG;
+    if ((uint64_t)pw * (uint64_t)ph > 4096ULL) return Q4_ERR_INVALID_ARG;
     const uint32_t N_sp = pw * ph;
     if (N_sp == 0u || n_patches == 0u || n_patches > 4096u) return Q4_ERR_INVALID_ARG;
     const int is_video = (enc_flags & Q4_VIS_ENC_FLAG_VIDEO) ? 1 : 0;
@@ -1649,17 +1651,25 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
 
     if (hdr->magic != Q4_VIS_MAGIC || hdr->header_bytes != Q4_VIS_HEADER_BYTES ||
         hdr->depth == 0u || hdr->depth > Q4_VIS_DEPTH ||
-        hdr->hidden_size == 0u || hdr->num_heads == 0u || hdr->head_dim == 0u ||
-        hdr->num_heads * hdr->head_dim != hdr->hidden_size ||
-        hdr->pos_grid_size == 0u || hdr->pos_grid_size * hdr->pos_grid_size != hdr->num_pos_embed ||
-        hdr->merger_in_size != hdr->hidden_size * 4u || hdr->out_hidden_size == 0u ||
+        hdr->hidden_size == 0u || hdr->hidden_size > 16384u ||
+        hdr->num_heads == 0u || hdr->head_dim == 0u || hdr->head_dim > 1024u ||
+        (uint64_t)hdr->num_heads * (uint64_t)hdr->head_dim != (uint64_t)hdr->hidden_size ||
+        hdr->intermediate_size == 0u || hdr->intermediate_size > 65536u ||
+        hdr->patch_size == 0u || hdr->patch_size > 64u ||
+        hdr->pos_grid_size == 0u || hdr->pos_grid_size > 4096u ||
+        hdr->num_pos_embed == 0u ||
+        (uint64_t)hdr->pos_grid_size * (uint64_t)hdr->pos_grid_size != (uint64_t)hdr->num_pos_embed ||
+        (uint64_t)hdr->merger_in_size != (uint64_t)hdr->hidden_size * 4ULL ||
+        hdr->merger_hidden_size == 0u || hdr->merger_hidden_size > 65536u ||
+        hdr->out_hidden_size == 0u || hdr->out_hidden_size > 16384u ||
         hdr->tensor_count == 0ULL || hdr->tensor_count > 512ULL ||
-        hdr->tensor_dir_bytes < hdr->tensor_count * sizeof(q4_vis_tensor_desc_t)) {
+        hdr->tensor_dir_bytes < hdr->tensor_count * (uint64_t)sizeof(q4_vis_tensor_desc_t)) {
         free(hdr); free(ddr_bounce);
         return Q4_ERR_INVALID_ARG;
     }
     if (src.file_bytes == 0ULL) src.file_bytes = hdr->file_bytes;
-    if (src.file_bytes < hdr->tensor_dir_off + hdr->tensor_dir_bytes) {
+    if (hdr->tensor_dir_off > src.file_bytes ||
+        hdr->tensor_dir_bytes > src.file_bytes - hdr->tensor_dir_off) {
         free(hdr); free(ddr_bounce);
         return Q4_ERR_INVALID_ARG;
     }
@@ -1745,7 +1755,10 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
         const uint32_t row_elems = 3u * pt * P * P;
         const uint32_t min_rs = q4_vis_row_bytes(d_pw->dtype, row_elems);
         const uint32_t rs_pw  = d_pw->row_stride_bytes ? d_pw->row_stride_bytes : min_rs;
-        if (min_rs == 0u || rs_pw < min_rs || (uint64_t)D * rs_pw > d_pw->byte_size) {
+        if (min_rs == 0u || rs_pw < min_rs ||
+            d_pw->file_offset > src.file_bytes ||
+            d_pw->byte_size > src.file_bytes - d_pw->file_offset ||
+            (uint64_t)D * (uint64_t)rs_pw > d_pw->byte_size) {
             rc = Q4_ERR_INVALID_ARG; goto cleanup;
         }
         rc = vis_load_vec1d(&src, d_pb, D, raw1d_tmp, (size_t)max_vec * 4u, bias_buf);

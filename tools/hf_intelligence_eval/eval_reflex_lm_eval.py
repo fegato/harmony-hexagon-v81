@@ -158,7 +158,7 @@ def main():
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.repo_id, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(args.repo_id, dtype=torch.float32, trust_remote_code=True).to(args.device).eval()
+    model = AutoModelForCausalLM.from_pretrained(args.repo_id, torch_dtype=torch.float32, trust_remote_code=True).to(args.device).eval()
 
     def _run():
         lm = HFLM(pretrained=model, tokenizer=tok, batch_size=2, device=args.device, max_length=1024)
@@ -173,7 +173,18 @@ def main():
     q4rf_m = _run()
     if hook:
         hook.remove()
-    Path(args.out).write_text(json.dumps({"elapsed_s": round(time.time() - t0, 1), "original": orig_m, "harmony_q4rf": q4rf_m}, indent=2), encoding="utf-8")
+    Path(args.out).write_text(
+        json.dumps(
+            {
+                "eval_backend": "pytorch_fp32_dequantized_q4rf",
+                "elapsed_s": round(time.time() - t0, 1),
+                "original": orig_m,
+                "harmony_q4rf": q4rf_m,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

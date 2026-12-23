@@ -1112,13 +1112,25 @@ int q4_probe_npu_fastrpc(const char *dsp_lib_dir, char *out, size_t cap) {
         if (e != 0) last_dev_errno = e;
     }
 
-    /* Step 4: Configure ADSP_LIBRARY_PATH/CDSP_LIBRARY_PATH (never LD_LIBRARY_PATH!) & check skel */
+    /* Step 4: Check skel presence; never clobber caller-configured ADSP/CDSP_LIBRARY_PATH
+     * or race runtime getenv() with unconditional setenv(..., 1) (#129). */
     if (dsp_lib_dir && dsp_lib_dir[0]) {
-        const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
-        char envbuf[1024];
-        snprintf(envbuf, sizeof(envbuf), "%s;%s", dsp_lib_dir, sys_paths);
-        (void)setenv("ADSP_LIBRARY_PATH", envbuf, 1);
-        (void)setenv("CDSP_LIBRARY_PATH", envbuf, 1);
+#if defined(__ANDROID__) && !defined(Q4_CPU_REF)
+        static pthread_mutex_t g_probe_env_mu = PTHREAD_MUTEX_INITIALIZER;
+        static bool g_probe_env_set = false;
+        pthread_mutex_lock(&g_probe_env_mu);
+        if (!g_probe_env_set) {
+            const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
+            char envbuf[1024];
+            int en = snprintf(envbuf, sizeof(envbuf), "%s;%s", dsp_lib_dir, sys_paths);
+            if (en > 0 && (size_t)en < sizeof(envbuf)) {
+                (void)setenv("ADSP_LIBRARY_PATH", envbuf, 0);
+                (void)setenv("CDSP_LIBRARY_PATH", envbuf, 0);
+            }
+            g_probe_env_set = true;
+        }
+        pthread_mutex_unlock(&g_probe_env_mu);
+#endif
 
         static const char *const kSkelNames[3] = {
             "libq4_dsp_skel.so",
@@ -7097,8 +7109,9 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
                        (ph.flags & Q4_P12_FLAG_ZERO_SM_ON_15) != 0u &&
                        (ph.flags & Q4_P12_FLAG_GUARD_TAIL_128B) != 0u &&
                        ph.exp_lut[15] == 0u && ph.lut_hi_16[15] == 0u && ph.lut_lo_16[15] == 0u &&
-                       ph.k_cols == (uint32_t)td->dims[0] &&
-                       ph.n_rows == (uint32_t)td->dims[1] &&
+                       td->dims[0] <= UINT32_MAX && td->dims[1] <= UINT32_MAX &&
+                       (uint64_t)ph.k_cols == td->dims[0] &&
+                       (uint64_t)ph.n_rows == td->dims[1] &&
                        (ph.k_cols & 127u) == 0u &&
                        ((ph.flags & Q4_P12_FLAG_EX_SPLIT256) == 0u || (ph.k_cols & 255u) == 0u) &&
                        (uint64_t)ph.total_bytes == td->byte_size);
@@ -10461,14 +10474,27 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         }
         if (init_hexagon_v81_session(eng, budget_b) != 0) {
             /* #1114: Immediately release any partially-allocated T1/T2 DMA-BUF slabs & DSP handle
-             * (e.g. 1.43 GiB DENSE_TRUNK mapped before LM_HEAD failed) before falling back! */
+             * (e.g. 1.43 GiB DENSE_TRUNK mapped before LM_HEAD failed) before fallback/error! */
             stop_dsp_ring_and_session(eng);
             unmap_and_free_dsp_slabs(eng, NULL, NULL);
             q4_purge_allocator_memory();
-            snprintf(eng->hw.backend, sizeof(eng->hw.backend), "cpu-ref");
-            if (local.verbose) {
-                fprintf(stderr, "[q4-npu] WARN: falling back to cpu-ref backend (partial DSP slabs released)\n");
+#if defined(Q4_USE_DSP_HOST_REF)
+            if (eng->has_rm && init_host_ref_session(eng) == 0) {
+                if (local.verbose) {
+                    fprintf(stderr, "[q4-npu] INFO: fell back to real ARM64 dsp-host-ref backend\n");
+                }
+            } else {
+                fprintf(stderr, "[q4-npu] ERROR: Hexagon NPU unavailable and dsp-host-ref fallback failed; failing closed (#83)\n");
+                q4_engine_close(eng);
+                return NULL;
             }
+#else
+            /* #83: Never silently fall back to the hardcoded cpu-ref mock verification string
+             * in production Android JNI builds; fail closed with an explicit error! */
+            fprintf(stderr, "[q4-npu] ERROR: Hexagon v79/v81+ NPU unavailable and no real CPU backend linked; failing closed (#83)\n");
+            q4_engine_close(eng);
+            return NULL;
+#endif
         }
     }
 #elif defined(Q4_USE_DSP_HOST_REF)
@@ -13366,10 +13392,11 @@ static int engine_export_state_impl(q4_engine_t *eng,
         eng->cur_state_hash, eng->ckpt_state_hash, eng->kv_pos,
         skip_df_ring ? 0u : eng->dflash2_kv_pos, eng->last_token, eng->r_trunk_last_idx
     };
-    out_state->aux_data = (uint8_t *)malloc(sizeof(meta));
+    const size_t aux_b = sizeof(meta);
+    out_state->aux_data = (uint8_t *)malloc(aux_b);
     if (!out_state->aux_data) return -1;
-    memcpy(out_state->aux_data, &meta, sizeof(meta));
-    out_state->aux_bytes = sizeof(meta);
+    memcpy(out_state->aux_data, &meta, aux_b);
+    out_state->aux_bytes = aux_b;
     return 0;
 }
 
@@ -16542,6 +16569,16 @@ static int engine_forward_impl(q4_engine_t *eng,
 #endif
 
     float *tmp_ref_logits = want_greedy ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
+#if !defined(Q4_CPU_REF)
+    if (!eng->cfg.cpu_ref_mode) {
+        /* #83: Refuse to synthesize hardcoded mock verification replies when not in explicit cpu_ref_mode */
+        free(tmp_ref_logits);
+        if (eng_job >= 0) (void)q4_engram_wait(eng->engram, eng_job);
+        if (eng_buf_owned) free(eng_buf);
+        ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
+        return -1;
+    }
+#endif
     if (want_greedy && !tmp_ref_logits) {
         if (eng_job >= 0) (void)q4_engram_wait(eng->engram, eng_job);
         if (eng_buf_owned) free(eng_buf);

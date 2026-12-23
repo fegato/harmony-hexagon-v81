@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 pack_engram_page4k_i8.py — Streaming O(1)-RAM Converter & C11-Verified Self-Test
 for Harmony SM8850 Hardware-Native Engram Super-Page Format (`Q4E2`).
@@ -892,6 +893,7 @@ def verify_q4e2_file(
     path: Path,
     *,
     check_sha256: bool = True,
+    require_page_crc32: bool = True,
     sample_pages: int = 256,
 ) -> Dict[str, Any]:
     """Stream-verify a `Q4E2` super-page Engram file."""
@@ -918,6 +920,8 @@ def verify_q4e2_file(
             set(np.linspace(0, n_pages - 1, sample_pages, dtype=np.int64).tolist())
         )
         has_pcrc = bool(hdr["flags"] & FLAG_PAGE_CRC32)
+        if require_page_crc32 and not has_pcrc:
+            issues.append("Q4E2 missing mandatory FLAG_PAGE_CRC32 flag")
         s_off = int(hdr["scale_region_offset"])
         s_len = int(hdr["scale_region_bytes"])
         bad_crcs = 0
@@ -942,20 +946,24 @@ def verify_q4e2_file(
             issues.append(f"{bad_scales}/{len(idxs)} sampled pages contain NaN/Inf FP16 scales")
 
         sha_ok: Optional[bool] = None
-        if check_sha256 and (hdr["flags"] & FLAG_HAS_SHA256):
-            f.seek(int(hdr["data_offset"]))
-            h = hashlib.sha256()
-            rem = int(hdr["payload_bytes"])
-            while rem > 0:
-                chunk = f.read(min(8 << 20, rem))
-                if not chunk:
-                    issues.append("Unexpected EOF during SHA-256 verification")
-                    break
-                h.update(chunk)
-                rem -= len(chunk)
-            sha_ok = (h.hexdigest() == hdr["payload_sha256"])
-            if not sha_ok:
-                issues.append("payload_sha256 mismatch!")
+        if check_sha256:
+            if not (hdr["flags"] & FLAG_HAS_SHA256) or hdr["payload_sha256"] == ("0" * 64):
+                sha_ok = False
+                issues.append("Q4E2 missing mandatory FLAG_HAS_SHA256 flag or zero payload_sha256")
+            else:
+                f.seek(int(hdr["data_offset"]))
+                h = hashlib.sha256()
+                rem = int(hdr["payload_bytes"])
+                while rem > 0:
+                    chunk = f.read(min(8 << 20, rem))
+                    if not chunk:
+                        issues.append("Unexpected EOF during SHA-256 verification")
+                        break
+                    h.update(chunk)
+                    rem -= len(chunk)
+                sha_ok = (h.hexdigest() == hdr["payload_sha256"])
+                if not sha_ok:
+                    issues.append("payload_sha256 mismatch!")
 
     return {
         "passed": len(issues) == 0,

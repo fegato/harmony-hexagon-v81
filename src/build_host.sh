@@ -6,9 +6,9 @@
 # Modes:
 #   ./build_host.sh cpu [--clean]          Native Linux host CPU-ref binary + unit tests (-DQ4_CPU_REF)
 #   ./build_host.sh host-ref [--clean]     Native host parity binary linking dsp/build/libq4_host_ref.a
-#   ./build_host.sh android-cpu [--clean]  ARM64 Android 35 standalone CPU-ref binary (inside Docker)
-#   ./build_host.sh android [--clean]      ARM64 Android 35 Hexagon v81 binary (inside Docker)
-#   ./build_host.sh android-jni [--clean]  ARM64 Android 35 16KB-aligned Play-Store JNI libharmony_engine.so
+#   ./build_host.sh android-cpu [--clean]  ARM64 Android API 31 standalone CPU-ref binary (inside Docker)
+#   ./build_host.sh android [--clean]      ARM64 Android API 31 Hexagon v81 binary (inside Docker)
+#   ./build_host.sh android-jni [--clean]  ARM64 Android API 31 16KB-aligned Play-Store JNI libharmony_engine.so
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -114,15 +114,14 @@ prepare_obj_dir() {
 compile_tu() {
     local cc="$1"
     local obj_dir="$2"
-    local flags="$3"
-    local src="$4"
+    local src="$3"
+    shift 3
     local base
     base="$(basename "${src}")"
     local obj="${obj_dir}/${base}.o"
     local dep="${obj_dir}/${base}.d"
     if tu_needs_rebuild "${src}" "${obj}" "${dep}"; then
-        # shellcheck disable=SC2086
-        "${cc}" ${flags} -MMD -MP -MF "${dep}.tmp" -c "${src}" -o "${obj}.tmp"
+        "${cc}" "$@" -MMD -MP -MF "${dep}.tmp" -c "${src}" -o "${obj}.tmp"
         mv -f "${dep}.tmp" "${dep}"
         mv -f "${obj}.tmp" "${obj}"
     fi
@@ -174,32 +173,35 @@ CORE_SRCS=(
 
 # Read-only shared dequantizer fallback for legacy GGML_RAW/IQ* experts in Path-3 Tier-2
 DEQ_SRCS=()
-DEQ_FLAGS=""
+DEQ_FLAGS=()
 if [[ -f "${ROOT_DIR}/dsp/q4_dequant_ref.c" && -f "${ROOT_DIR}/dsp/q4_iq_tables.c" ]]; then
     DEQ_SRCS=("${ROOT_DIR}/dsp/q4_dequant_ref.c" "${ROOT_DIR}/dsp/q4_iq_tables.c")
-    DEQ_FLAGS="-DQ4_HAVE_DEQUANT_REF -I${ROOT_DIR}/dsp"
+    DEQ_FLAGS=(-DQ4_HAVE_DEQUANT_REF "-I${ROOT_DIR}/dsp")
 fi
 
-COMMON_FLAGS="-std=c11 -Wall -Wextra -Wno-unused-function -I${SCRIPT_DIR} -I${BUILD_DIR}"
+COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror -Wno-unused-function "-I${SCRIPT_DIR}" "-I${BUILD_DIR}")
 if [[ -d "${ROOT_DIR}/include" ]]; then
-    COMMON_FLAGS+=" -I${ROOT_DIR}/include"
+    COMMON_FLAGS+=("-I${ROOT_DIR}/include")
 fi
+ANDROID_API="${ANDROID_API:-31}"
+ANDROID_MARCH="${ANDROID_MARCH:-armv8.2-a+fp16+dotprod}"
+ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
 
 case "${MODE}" in
     cpu)
         CC="${CC:-gcc}"
         OBJ_DIR="${BUILD_DIR}/obj_cpu"
-        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} -O2 -g -DQ4_CPU_REF -DQ4_NO_ASM"
-        echo "[build] CPU-ref native host build (${CC}, -MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}"
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" -O2 -g -DQ4_CPU_REF -DQ4_NO_ASM)
+        echo "[build] CPU-ref native host build (${CC}, -Wall -Wextra -Werror, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}"
         CORE_OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}"; do
-            compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${s}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             CORE_OBJS+=("${COMPILED_OBJ}")
         done
-        compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${SCRIPT_DIR}/cli_main.c"
+        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/cli_main.c" "${CFLAGS[@]}"
         CLI_OBJ="${COMPILED_OBJ}"
-        compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${SCRIPT_DIR}/test_host_unit.c"
+        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/test_host_unit.c" "${CFLAGS[@]}"
         TEST_OBJ="${COMPILED_OBJ}"
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-cpu" "${CORE_OBJS[@]}" "${CLI_OBJ}"; then
             "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CLI_OBJ}" -o "${BUILD_DIR}/q4-npu-cpu.tmp.$$" -pthread -lm -ldl
@@ -214,18 +216,19 @@ case "${MODE}" in
 
     android-cpu)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
         OBJ_DIR="${BUILD_DIR}/obj_android_cpu"
-        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE -DQ4_CPU_REF"
-        echo "[build] ARM64 Android API 35 CPU-ref + NEON asm (${CC}, -MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}"
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE -DQ4_CPU_REF)
+        echo "[build] ARM64 Android API ${ANDROID_API} CPU-ref + NEON asm (${CC}, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" "${SCRIPT_DIR}/engram_neon.S" "${SCRIPT_DIR}/cli_main.c"; do
-            compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${s}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         done
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-arm64-cpu" "${OBJS[@]}"; then
-            "${CC}" -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE -pie "${OBJS[@]}" \
+            "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie \
+                -Wl,-z,max-page-size=16384 "${OBJS[@]}" \
                 -o "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" -lm -ldl
             "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" || true
             mv -f "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" "${BUILD_DIR}/q4-npu-arm64-cpu"
@@ -236,34 +239,37 @@ case "${MODE}" in
     android)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
         # Verified Android 16 host recipe (probe/build_probe.sh, hw-gate #25):
         # omit -lpthread, omit rpcmem_init/deinit, rpath /vendor/lib64, link -lcdsprpc -ldl -lm
-        RPC_INC="-I${SDK}/incs -I${SDK}/incs/stddef -I${SDK}/ipc/fastrpc/incs"
+        RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         RPC_LIB_DIR="${SDK}/ipc/fastrpc/remote/ship/android_aarch64"
         OBJ_DIR="${BUILD_DIR}/obj_android"
         STUB_SRC=""
+        FALLBACK_DEFS=()
         if [[ -f "${ROOT_DIR}/dsp/build/q4_dsp_stub.c" ]]; then
             STUB_SRC="${ROOT_DIR}/dsp/build/q4_dsp_stub.c"
-            RPC_INC+=" -I${ROOT_DIR}/dsp/build"
+            RPC_INC+=("-I${ROOT_DIR}/dsp/build")
         else
-            echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling FastRPC bridge in cpu-ref fallback"
+            echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling FastRPC bridge in cpu-ref fallback (-DQ4_CPU_REF)"
+            FALLBACK_DEFS=(-DQ4_CPU_REF)
         fi
-        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} ${RPC_INC} -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE"
-        STUB_CFLAGS="${CFLAGS} -Wno-unused-parameter -Wno-incompatible-pointer-types"
-        echo "[build] ARM64 Android API 35 Hexagon v81 binary (${CC}, -MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}|${STUB_SRC}"
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE)
+        STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        echo "[build] ARM64 Android API ${ANDROID_API} Hexagon v81 binary (${CC}, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${STUB_SRC}"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" "${SCRIPT_DIR}/engram_neon.S" "${SCRIPT_DIR}/cli_main.c"; do
-            compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${s}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         done
         if [[ -n "${STUB_SRC}" ]]; then
-            compile_tu "${CC}" "${OBJ_DIR}" "${STUB_CFLAGS}" "${STUB_SRC}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${STUB_SRC}" "${STUB_CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         fi
         if link_needs_rebuild "${BUILD_DIR}/q4-npu" "${OBJS[@]}"; then
-            "${CC}" -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE -pie -Wl,--rpath,/vendor/lib64 \
+            "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie \
+                -Wl,-z,max-page-size=16384 -Wl,--rpath,/vendor/lib64 \
                 "${OBJS[@]}" -L"${RPC_LIB_DIR}" -lcdsprpc -ldl -lm \
                 -o "${BUILD_DIR}/q4-npu.tmp.$$"
             "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-npu.tmp.$$" || true
@@ -275,39 +281,41 @@ case "${MODE}" in
     android-jni)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
-        RPC_INC="-I${SDK}/incs -I${SDK}/incs/stddef -I${SDK}/ipc/fastrpc/incs"
+        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+        RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         OBJ_DIR="${BUILD_DIR}/obj_android_jni"
         STUB_SRC=""
+        FALLBACK_DEFS=()
         if [[ -f "${ROOT_DIR}/dsp/build/q4_dsp_stub.c" ]]; then
             STUB_SRC="${ROOT_DIR}/dsp/build/q4_dsp_stub.c"
-            RPC_INC+=" -I${ROOT_DIR}/dsp/build"
+            RPC_INC+=("-I${ROOT_DIR}/dsp/build")
         else
-            echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling libharmony_engine.so in cpu-ref fallback"
+            echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling libharmony_engine.so in cpu-ref fallback (-DQ4_CPU_REF)"
+            FALLBACK_DEFS=(-DQ4_CPU_REF)
         fi
         # Play-Store 2026 compliant build (#456):
         # - Base ARMv8.2+fp16+dotprod (zero SIGILL on ARMv8.2; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
         # - Runtime dlopen("libcdsprpc.so") via fastrpc_dl.c (ZERO libcdsprpc.so in DT_NEEDED, ZERO RUNPATH!)
-        # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 7 JNI symbols
-        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} ${RPC_INC} -O3 -march=armv8.2-a+fp16+dotprod -fPIC -DQ4_ANDROID_APK_DLOPEN"
-        STUB_CFLAGS="${CFLAGS} -Wno-unused-parameter -Wno-incompatible-pointer-types"
+        # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 11 Java_* / 13 total JNI symbols
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
+        STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
         VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
-        echo "[build] ARM64 Android API 35 16KB-aligned Play-Store JNI shared library (${CC}, -MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}|${STUB_SRC}|${VERSION_MAP}"
+        echo "[build] ARM64 Android API ${ANDROID_API} 16KB-aligned Play-Store JNI shared library (${CC}, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${STUB_SRC}|${VERSION_MAP}"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" \
                  "${SCRIPT_DIR}/engram_neon.S" \
                  "${SCRIPT_DIR}/fastrpc_dl.c" \
                  "${SCRIPT_DIR}/android_jni.c"; do
-            compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${s}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         done
         if [[ -n "${STUB_SRC}" ]]; then
-            compile_tu "${CC}" "${OBJ_DIR}" "${STUB_CFLAGS}" "${STUB_SRC}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${STUB_SRC}" "${STUB_CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         fi
         if link_needs_rebuild "${BUILD_DIR}/libharmony_engine.so" "${OBJS[@]}" "${VERSION_MAP}"; then
-            "${CC}" -shared -fPIC -O3 -march=armv8.2-a+fp16+dotprod \
+            "${CC}" -shared -fPIC -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
                 -Wl,-z,max-page-size=16384 \
                 -Wl,--soname,libharmony_engine.so \
                 -Wl,--version-script="${VERSION_MAP}" \
@@ -329,17 +337,17 @@ case "${MODE}" in
             exit 1
         fi
         OBJ_DIR="${BUILD_DIR}/obj_host_ref"
-        CFLAGS="${COMMON_FLAGS} -I${ROOT_DIR}/dsp -O2 -g -DQ4_CPU_REF -DQ4_NO_ASM -DQ4_USE_DSP_HOST_REF"
+        CFLAGS=("${COMMON_FLAGS[@]}" "-I${ROOT_DIR}/dsp" -O2 -g -DQ4_CPU_REF -DQ4_NO_ASM -DQ4_USE_DSP_HOST_REF)
         echo "[build] Host CPU parity binary linking ${DSP_REF_LIB} (-MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}"
         CORE_OBJS=()
         for s in "${CORE_SRCS[@]}"; do
-            compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${s}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             CORE_OBJS+=("${COMPILED_OBJ}")
         done
-        compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${SCRIPT_DIR}/cli_main.c"
+        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/cli_main.c" "${CFLAGS[@]}"
         CLI_OBJ="${COMPILED_OBJ}"
-        compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${SCRIPT_DIR}/test_host_unit.c"
+        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/test_host_unit.c" "${CFLAGS[@]}"
         TEST_OBJ="${COMPILED_OBJ}"
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-host-ref" "${CORE_OBJS[@]}" "${CLI_OBJ}" "${DSP_REF_LIB}"; then
             "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CLI_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" -pthread -lm -ldl

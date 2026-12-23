@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -126,63 +127,66 @@ def main():
     all_line_onnx, all_line_c11 = [], []
     t0, n_pages = time.time(), 0
 
-    for row in ds:
-        txt = (row.get("text") or "").strip()
-        img = row.get("image")
-        if img is None or len(txt) < 5:
-            continue
-        rgb = img.convert("RGB")
-        W, H = rgb.size
-        page_p = tmp_dir / f"page_{n_pages:03d}.png"
-        rgb.save(page_p)
-
-        p = subprocess.run(
-            [args.ocr_bin, "--model", args.q4ocr, "--image", str(page_p), "--no-dsp", "--no-orient", "--threads", "4", "--json"],
-            capture_output=True, text=True, timeout=60,
-        )
-        pg = json.loads(p.stdout) if p.returncode == 0 else {"text": "", "lines": []}
-        lines = pg.get("lines") or [{"box": [0, 0, W, H], "text": pg.get("text", "")}]
-
-        onnx_page_lines, c11_page_lines = [], []
-        for li, lrec in enumerate(lines):
-            x0, y0, x1, y1 = [int(v) for v in (lrec.get("box") or [0, 0, W, H])]
-            pad_x, pad_y = max(4, int((y1 - y0) * 0.15)), max(3, int((y1 - y0) * 0.12))
-            cx0, cy0, cx1, cy1 = max(0, x0 - pad_x), max(0, y0 - pad_y), min(W, x1 + pad_x), min(H, y1 + pad_y)
-            if cx1 <= cx0 + 4 or cy1 <= cy0 + 4:
+    try:
+        for row in ds:
+            txt = (row.get("text") or "").strip()
+            img = row.get("image")
+            if img is None or len(txt) < 5:
                 continue
-            crop = rgb.crop((cx0, cy0, cx1, cy1))
-            crop_p = tmp_dir / f"p{n_pages:03d}_l{li:02d}.png"
-            crop.save(crop_p)
-            prep = preprocess_line_waraqa_h96(crop)
-            if prep is None:
-                continue
-            buf, scaled_w, valid_t = prep
-            feed = {inp_name: buf}
-            for inp in sess.get_inputs():
-                if inp.name == "widths":
-                    feed["widths"] = np.array([scaled_w], dtype=np.int64)
-            out = sess.run(None, feed)[0]
-            logits = out[0] if (out.ndim == 3 and out.shape[0] == 1) else out.reshape(-1, out.shape[-1])
-            onnx_txt = ctc_greedy_visual_to_logical(logits[: min(valid_t, logits.shape[0])], alphabet)
-            p2 = subprocess.run(
-                [args.ocr_bin, "--model", args.q4ocr, "--image", str(crop_p), "--line", "--no-dsp", "--threads", "2", "--json"],
+            rgb = img.convert("RGB")
+            W, H = rgb.size
+            page_p = tmp_dir / f"page_{n_pages:03d}.png"
+            rgb.save(page_p)
+
+            p = subprocess.run(
+                [args.ocr_bin, "--model", args.q4ocr, "--image", str(page_p), "--no-dsp", "--no-orient", "--threads", "4", "--json"],
                 capture_output=True, text=True, timeout=60,
             )
-            c11_txt = str(json.loads(p2.stdout).get("text", "")).strip() if p2.returncode == 0 else ""
-            onnx_page_lines.append(onnx_txt)
-            c11_page_lines.append(c11_txt)
-            all_line_onnx.append(onnx_txt)
-            all_line_c11.append(c11_txt)
-            os.remove(crop_p)
+            pg = json.loads(p.stdout) if p.returncode == 0 else {"text": "", "lines": []}
+            lines = pg.get("lines") or [{"box": [0, 0, W, H], "text": pg.get("text", "")}]
 
-        os.remove(page_p)
-        page_refs.append(txt)
-        page_c11_full.append(str(pg.get("text", "")).replace("\n", " ").strip())
-        page_onnx_joined.append(" ".join(onnx_page_lines).strip())
-        page_c11_lines_joined.append(" ".join(c11_page_lines).strip())
-        n_pages += 1
-        if n_pages >= args.n_pages:
-            break
+            onnx_page_lines, c11_page_lines = [], []
+            for li, lrec in enumerate(lines):
+                x0, y0, x1, y1 = [int(v) for v in (lrec.get("box") or [0, 0, W, H])]
+                pad_x, pad_y = max(4, int((y1 - y0) * 0.15)), max(3, int((y1 - y0) * 0.12))
+                cx0, cy0, cx1, cy1 = max(0, x0 - pad_x), max(0, y0 - pad_y), min(W, x1 + pad_x), min(H, y1 + pad_y)
+                if cx1 <= cx0 + 4 or cy1 <= cy0 + 4:
+                    continue
+                crop = rgb.crop((cx0, cy0, cx1, cy1))
+                crop_p = tmp_dir / f"p{n_pages:03d}_l{li:02d}.png"
+                crop.save(crop_p)
+                prep = preprocess_line_waraqa_h96(crop)
+                if prep is None:
+                    continue
+                buf, scaled_w, valid_t = prep
+                feed = {inp_name: buf}
+                for inp in sess.get_inputs():
+                    if inp.name == "widths":
+                        feed["widths"] = np.array([scaled_w], dtype=np.int64)
+                out = sess.run(None, feed)[0]
+                logits = out[0] if (out.ndim == 3 and out.shape[0] == 1) else out.reshape(-1, out.shape[-1])
+                onnx_txt = ctc_greedy_visual_to_logical(logits[: min(valid_t, logits.shape[0])], alphabet)
+                p2 = subprocess.run(
+                    [args.ocr_bin, "--model", args.q4ocr, "--image", str(crop_p), "--line", "--no-dsp", "--threads", "2", "--json"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                c11_txt = str(json.loads(p2.stdout).get("text", "")).strip() if p2.returncode == 0 else ""
+                onnx_page_lines.append(onnx_txt)
+                c11_page_lines.append(c11_txt)
+                all_line_onnx.append(onnx_txt)
+                all_line_c11.append(c11_txt)
+                os.remove(crop_p)
+
+            os.remove(page_p)
+            page_refs.append(txt)
+            page_c11_full.append(str(pg.get("text", "")).replace("\n", " ").strip())
+            page_onnx_joined.append(" ".join(onnx_page_lines).strip())
+            page_c11_lines_joined.append(" ".join(c11_page_lines).strip())
+            n_pages += 1
+            if n_pages >= args.n_pages:
+                break
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     report = {
         "track": "D_arabic_ocr",

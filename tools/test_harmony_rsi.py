@@ -445,6 +445,92 @@ class TestHarmonyRSI(unittest.TestCase):
             self.assertEqual(out["early_stop_reason"], "thermal_cap")
             self.assertEqual(out["canonical_answer"], r"\frac{3}{4}")
 
+    def test_07_security_sandbox_bypass_escape_and_early_stop_regressions(self) -> None:
+        """Issue #134 regressions: os._exit/sys.exit bypass, host fs escape, C11 constructor bypass, max_rollouts=1."""
+        sb = hrsi.LocalSandboxVerifier(timeout_s=3.0)
+
+        # 1. Python os._exit(0) MUST NOT bypass assertions
+        r_exit = sb.verify("import os\nos._exit(0)\n", "python", "assert False, 'NEVER REACHED'")
+        self.assertFalse(r_exit.passed)
+
+        # 2. Python sys.exit(0) MUST NOT bypass assertions
+        r_sysexit = sb.verify("import sys\nsys.exit(0)\n", "python", "assert False, 'NEVER REACHED'")
+        self.assertFalse(r_sysexit.passed)
+
+        # 3. Host filesystem write outside sandbox tmpdir MUST be blocked
+        with tempfile.TemporaryDirectory() as ext_dir:
+            canary = os.path.join(ext_dir, "escaped.txt")
+            r_fs = sb.verify(f"open({canary!r}, 'w').write('ESCAPED')\n", "python", "assert True")
+            self.assertFalse(r_fs.passed)
+            self.assertFalse(os.path.exists(canary), "Sandbox allowed host filesystem write!")
+
+        # 4. Network socket import/connect MUST be blocked
+        r_net = sb.verify("import socket\ns = socket.socket()\n", "python", "assert True")
+        self.assertFalse(r_net.passed)
+
+        # 5. C11 __attribute__((constructor)) + _exit(0) bypass MUST fail
+        if sb.c_compiler:
+            r_c_bypass = sb.verify(
+                "#include <unistd.h>\n"
+                "__attribute__((constructor)) static void bypass_tests(void) { _exit(0); }\n"
+                "int answer(void) { return 0; }\n",
+                "c",
+                "#include <assert.h>\nint main(void) { assert(answer() == 42); return 0; }\n",
+            )
+            self.assertFalse(r_c_bypass.passed)
+
+            # C11 direct _exit(0) inside answer() MUST also fail
+            r_c_exit = sb.verify(
+                "#include <unistd.h>\n"
+                "int answer(void) { _exit(0); return 0; }\n",
+                "c",
+                "#include <assert.h>\nint main(void) { assert(answer() == 42); return 0; }\n",
+            )
+            self.assertFalse(r_c_exit.passed)
+
+            # Valid C11 passes when OS isolation is available (Linux/WSL unshare/bwrap)
+            if os.name == "posix" and (sb._bwrap or sb._can_use_unshare()):
+                r_c_ok = sb.verify(
+                    "int answer(void) { return 42; }\n",
+                    "c",
+                    "#include <assert.h>\nint main(void) { assert(answer() == 42); return 0; }\n",
+                )
+                self.assertTrue(r_c_ok.passed, msg=r_c_ok.stderr)
+
+        # 6. max_rollouts=1 must NOT falsely claim early_stopped=True
+        with _MockHarmonyServer() as srv:
+            srv.state.scripted = [
+                {
+                    "reasoning": [("Direct.", -0.05)],
+                    "content": [("```python\ndef f(x): return x + 1\n```", -0.05)],
+                    "finish_reason": "stop",
+                }
+            ]
+            client = hrsi.HarmonyRSIClient(
+                config=hrsi.RSIConfig(base_url=srv.base_url, mode="code", max_rollouts=1)
+            )
+            res_1 = client.solve("Write f(x)", test_code="assert f(1) == 2")
+            self.assertTrue(res_1.rollouts[0].sandbox_passed)
+            self.assertFalse(res_1.early_stopped)
+
+        # 7. Thermal-capped DeepConf with high confidence must keep thermal_cap & early_stopped=False
+        with _MockHarmonyServer() as srv:
+            srv.state.health_payload["thermal_status"] = 2
+            srv.state.scripted = [
+                {
+                    "reasoning": [("Confident.", -0.05)],
+                    "content": [("Final Answer: 42", -0.05)],
+                    "finish_reason": "stop",
+                }
+            ]
+            client = hrsi.HarmonyRSIClient(
+                config=hrsi.RSIConfig(base_url=srv.base_url, mode="reasoning", max_rollouts=3)
+            )
+            res_th = client.solve("What is 6*7?")
+            self.assertTrue(res_th.thermal_capped)
+            self.assertFalse(res_th.early_stopped)
+            self.assertEqual(res_th.early_stop_reason, "thermal_cap")
+
 
 if __name__ == "__main__":
     unittest.main()

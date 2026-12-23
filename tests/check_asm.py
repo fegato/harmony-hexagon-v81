@@ -76,7 +76,7 @@ RE_LOOP1 = re.compile(r"\bloop1\s*\(\s*(?:0x)?([0-9a-fA-F]+)\s*,", re.IGNORECASE
 RE_ENDLOOP0 = re.compile(r":endloop0(?:1)?\b", re.IGNORECASE)
 RE_ENDLOOP1 = re.compile(r":endloop(?:0)?1\b", re.IGNORECASE)
 
-RE_ALLOCFRAME = re.compile(r"\ballocframe\s*\(\s*(?:r\d+\s*,\s*)?#(?:0x)?([0-9a-fA-F]+)\s*\)", re.IGNORECASE)
+RE_ALLOCFRAME = re.compile(r"\ballocframe\s*\(\s*(?:r\d+\s*,\s*)?#(0x[0-9a-fA-F]+|[0-9]+)\s*\)", re.IGNORECASE)
 
 # Stack spills: any scalar/vector/predicate/matrix memory access relative to r29 (SP)
 # or negative offset relative to r30 (FP). Positive r30 offsets are typically caller-passed
@@ -139,7 +139,7 @@ RE_VREG_DEF = re.compile(r"\b(v\d+)(?:\.[a-z0-9]+)?\s*=", re.IGNORECASE)
 RE_COND_JUMP = re.compile(r"\bif\s*\([^)]+\)\s*jump(?:r)?\b", re.IGNORECASE)
 
 # 3. SM8850 HMX wgt_ctrl 16-bit limit (#25): max 65535 B (K=1024 FP16/op); K=2048 single-op corrupts!
-RE_IMM_REG_LOAD = re.compile(r"\b(r\d+)\s*=\s*#(?:#)?(?:0x)?([0-9a-fA-F]+)\b", re.IGNORECASE)
+RE_IMM_REG_LOAD = re.compile(r"\b(r\d+)\s*=\s*##?(0x[0-9a-fA-F]+|[0-9]+)\b", re.IGNORECASE)
 RE_HMX_WGT_MXMEM = re.compile(r"\bweight\.[a-z0-9]+\s*=\s*mxmem\s*\(\s*r\d+\s*,\s*(r\d+)\s*\)", re.IGNORECASE)
 
 # 4. SM8850 clock drop trap (#25): HAP_power_set_mips_bw without MIPS drops core 2112 -> 1824 MHz
@@ -720,7 +720,7 @@ def audit_function(
         for iaddr, insn in pkt.insns:
             ma = RE_ALLOCFRAME.search(insn)
             if ma:
-                alloc_bytes = max(alloc_bytes, int(ma.group(1), 16))
+                alloc_bytes = max(alloc_bytes, int(ma.group(1), 0))
             m0 = RE_LOOP0.search(insn)
             if m0:
                 loop0_setups.append((iaddr, int(m0.group(1), 16)))
@@ -745,7 +745,7 @@ def audit_function(
             if mr and "mem" not in insn.lower():
                 reg_k = mr.group(1).lower()
                 raw_n = mr.group(2)
-                known_reg_imm[reg_k] = int(raw_n, 16) if "0x" in insn.lower() else int(raw_n, 10)
+                known_reg_imm[reg_k] = int(raw_n, 0)
             mw = RE_HMX_WGT_MXMEM.search(insn)
             if mw:
                 ctrl_reg = mw.group(1).lower()
@@ -1202,9 +1202,10 @@ def format_markdown(
     func_audits: Sequence[FunctionAudit],
     missing_asm_syms: Sequence[str],
     passed: bool,
+    arch_label: str = "v81",
 ) -> str:
     lines = [
-        f"## Static Hexagon v81 Assembly Audit — `{'PASS' if passed else 'FAIL'}`",
+        f"## Static Hexagon {arch_label} Assembly Audit — `{'PASS' if passed else 'FAIL'}`",
         "",
         f"- **Target:** `{target_label}`",
         f"- **ELF Architecture:** {elf_msg} (`{'OK' if elf_ok is True else ('WARN' if elf_ok is None else 'FAIL')}`)",
@@ -1308,7 +1309,14 @@ def run_audit(
     if len(func_audits) == 0:
         failures.append("No functions parsed from disassembly!")
 
-    md = format_markdown(target_label, elf_ok, elf_msg, family_reports, func_audits, missing_asm_syms, passed)
+    arch_label = (
+        f"v{arch_code:x}" if arch_code is not None
+        else (expected_arch if expected_arch and expected_arch != "auto" else "v81")
+    )
+    md = format_markdown(
+        target_label, elf_ok, elf_msg, family_reports, func_audits,
+        missing_asm_syms, passed, arch_label=arch_label,
+    )
     if src_warnings:
         md += "\n### Advisory / SM8850 Errata Warnings\n\n" + "\n".join(f"- {w}" for w in src_warnings) + "\n"
     report = {
@@ -1554,10 +1562,23 @@ Disassembly of section .text:
         "    1800:\t00 00 00 00\t00000000 { \tr2 = ##0x50825082 }\n"
         "    1804:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
     )
-    ok_h4, rep_h4, _ = run_audit(trap_5082, hdr_v85, "synthetic_5082.so", expected_arch="v85")
+    ok_h4, rep_h4, md_v85 = run_audit(trap_5082, hdr_v85, "synthetic_5082.so", expected_arch="v85")
     assert not ok_h4 and any("0x5082" in f for f in rep_h4["failures"]), rep_h4["failures"]
+    assert "Static Hexagon v85 Assembly Audit" in md_v85, md_v85
 
-    print("[PASS] check_asm.py self-test: all 26 assertions passed (v79/v81/v85 + 4 LLVM-21 silicon hazards + #25/#71/#76).")
+    # Regression #136: decimal allocframe(#1000) must parse as 1000 B (< 0xf80), NOT 0x1000 (4096 B)!
+    dec_frame = clean_disasm.replace(
+        "00001000 <hvx_dequant_iq3xxs_gemv>:\n",
+        "00001000 <hvx_dequant_iq3xxs_gemv>:\n"
+        "    0ffc:\t00 c0 9d a0\ta09dc000 { \tallocframe(#1000) }\n",
+    )
+    ok_df, rep_df, md_v79 = run_audit(dec_frame, hdr_v79, "synthetic_dec_frame_v79.so", expected_arch="v79")
+    assert ok_df, f"Decimal allocframe(#1000) falsely failed: {rep_df['failures']}"
+    deq_df = [f for f in rep_df["hot_functions"] if f["name"] == "hvx_dequant_iq3xxs_gemv"][0]
+    assert deq_df["allocframe_bytes"] == 1000, f"Expected 1000, got {deq_df['allocframe_bytes']}"
+    assert "Static Hexagon v79 Assembly Audit" in md_v79, md_v79
+
+    print("[PASS] check_asm.py self-test: all 29 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + #25/#71/#76).")
     return 0
 
 

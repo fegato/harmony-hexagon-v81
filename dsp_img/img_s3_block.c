@@ -21,7 +21,27 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef __hexagon__
+extern void *memalign(size_t alignment, size_t size);
+#endif
+
+static void *s3_alloc_aligned(size_t align, size_t bytes) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return NULL;
+    if (bytes == 0u) bytes = align;
+    size_t sz = 0u;
+    if (!q4_img_align_size(bytes, align, &sz)) return NULL;
+#ifdef __hexagon__
+    void *p = memalign(align, sz);
+    return p;
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+#endif
+}
 
 typedef struct {
     uint8_t *base;
@@ -30,12 +50,19 @@ typedef struct {
 } s3_arena_t;
 
 static float *s3_arena_alloc_f32(s3_arena_t *a, size_t n_floats) {
-    size_t bytes = n_floats * sizeof(float);
-    size_t off   = (a->off + 127u) & ~(size_t)127u;
-    if (off + bytes > a->cap) return NULL;
+    size_t bytes = 0u, off = 0u;
+    if (!a || !q4_img_mul_size(n_floats, sizeof(float), &bytes)) return NULL;
+    if (!q4_img_align_size(a->off, 128u, &off)) return NULL;
+    if (off > a->cap || bytes > a->cap - off) return NULL;
     float *p = (float *)(a->base + off);
     a->off = off + bytes;
     return p;
+}
+
+static float *s3_arena_alloc_f32_2d(s3_arena_t *a, size_t n_a, size_t n_b) {
+    size_t ne = 0u;
+    if (!q4_img_mul_size(n_a, n_b, &ne)) return NULL;
+    return s3_arena_alloc_f32(a, ne);
 }
 
 /* Prepare strict-FP32 effective pre/post norm weights (fused w/ 1+scale & tanh(gate)). */
@@ -303,16 +330,22 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
     const uint32_t M_mlp = p->mlp_dim;
     const uint32_t n_tot = p->n_tot;
     if (H == 0u || (H & 31u) != 0u || M_mlp == 0u || (M_mlp & 31u) != 0u ||
-        n_tot == 0u || p->head_dim != 128u || p->n_heads * 128u != H ||
+        n_tot == 0u || p->head_dim != 128u ||
+        (uint64_t)p->n_heads * 128ULL != (uint64_t)H ||
+        n_tot > UINT32_MAX / H || n_tot > UINT32_MAX / p->n_heads ||
         p->x_va == 0ULL || p->scratch_va == 0ULL ||
         p->attn_norm1_va == 0ULL || p->ffn_norm1_va == 0ULL ||
         (p->has_adaln != 0u && p->mod_va == 0ULL) ||
         p->attn_mode > Q4_IMG_ATTN_PREFIX_KV ||
-        p->w_qkv.n_rows != 3u * H || p->w_qkv.k_cols != H ||
+        (uint64_t)p->w_qkv.n_rows != 3ULL * (uint64_t)H || p->w_qkv.k_cols != H ||
         p->w_o.n_rows != H || p->w_o.k_cols != H ||
         p->w_w1.n_rows != M_mlp || p->w_w1.k_cols != H ||
         p->w_w3.n_rows != M_mlp || p->w_w3.k_cols != H ||
         p->w_w2.n_rows != H || p->w_w2.k_cols != M_mlp) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    size_t x_bytes = 0u;
+    if (!q4_img_f32_bytes(n_tot, H, &x_bytes)) {
         return Q4_ERR_INVALID_ARG;
     }
 
@@ -324,7 +357,9 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
     const uint32_t attn_f     = op_f | (p->flags & IMG_ATTN_FLAG_SAGE_INT8_QK);
 
     /* Permanent modulation header inside scratch arena (4 * H floats = 60 KiB at H=3840) */
-    s3_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
+    const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)
+                         ? SIZE_MAX : (size_t)p->scratch_bytes;
+    s3_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, scr_cap, 0u };
     float *eff_attn_w1 = s3_arena_alloc_f32(&ar, H);
     float *eff_attn_w2 = s3_arena_alloc_f32(&ar, H);
     float *eff_ffn_w1  = s3_arena_alloc_f32(&ar, H);
@@ -350,31 +385,50 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
     pmj.norm_p1     = norm_p1;
     q4_img_pool_dispatch(sess, s3_prep_mod_worker, &pmj);
 
-    float         *x       = (float         *)(uintptr_t)p->x_va;
-    const uint8_t *kv_mask = (const uint8_t *)(uintptr_t)p->kv_mask_va;
-    int rc = Q4_OK;
+    float         *x           = (float         *)(uintptr_t)p->x_va;
+    const uint8_t *kv_mask     = (const uint8_t *)(uintptr_t)p->kv_mask_va;
+    float         *x_work      = NULL;
+    float         *x_work_heap = NULL;
+    size_t         phase_b_off = phase_base;
+    int            rc          = Q4_OK;
+
+    const int fuse_swiglu = ((p->w_w3.qtype == Q4_IMG_QT_FP8_E4M3 ||
+                              p->w_w3.qtype == Q4_QT_HVX_Q8_G64   ||
+                              p->w_w3.qtype == Q4_QT_BF16         ||
+                              p->w_w3.qtype == Q4_QT_F32) &&
+                             !(p->w_w3.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK)) ? 1 : 0;
+    size_t ffn_tok_floats = 0u, ffn_tok_b = 0u;
+    if (!q4_img_mul_size(fuse_swiglu ? 1u : 2u, (size_t)M_mlp, &ffn_tok_floats) ||
+        !q4_img_add_size((size_t)H, ffn_tok_floats, &ffn_tok_floats) ||
+        !q4_img_mul_size(ffn_tok_floats, sizeof(float), &ffn_tok_b) ||
+        ffn_tok_b == 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
 
     /* =====================================================================
      * Phase A: Sandwich Pre-Norm -> QKV -> QK-Norm -> 3D mRoPE -> Attention
      *          -> o_proj (1/16 in-place) -> Sandwich Post-Norm + Residual
+     *
+     * Allocate k_buf first at phase_base so once A6 finishes (k_buf dead,
+     * q_buf holds o_proj), k_buf can serve as atomic x_work across Phase B
+     * (0 extra scratch bytes; aligned heap fallback only if scratch is too tight).
      * ===================================================================== */
     if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) {
         return Q4_IMG_ERR_PREEMPTED;
     }
     {
-        float *q_buf = s3_arena_alloc_f32(&ar, (size_t)n_tot * H);
-        float *k_buf = s3_arena_alloc_f32(&ar, (size_t)n_tot * H);
-        float *v_buf = s3_arena_alloc_f32(&ar, (size_t)n_tot * H);
-        float *o_buf = s3_arena_alloc_f32(&ar, (size_t)n_tot * H);
-        if (!q_buf || !k_buf || !v_buf || !o_buf) return Q4_ERR_INVALID_ARG;
+        float *k_buf = s3_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+        const size_t after_k_off = ar.off;
+        float *v_buf = s3_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+        float *o_buf = s3_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+        float *q_buf = s3_arena_alloc_f32_2d(&ar, (size_t)n_tot, (size_t)H);
+        if (!k_buf || !v_buf || !o_buf || !q_buf) return Q4_ERR_INVALID_ARG;
 
         /* A1. o_buf = RMSNorm(x, attn_norm1 * (1 + scale_msa), eps) */
         s3_rmsnorm_job_t rn = { o_buf, x, eff_attn_w1, n_tot, H, eps, 0, use_ref };
         q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &rn);
 
-        /* A2. Zero-temp fused QKV GEMM directly into contiguous Q, K, V
-         *     (H = n_heads * 128 is always mult-64 -> 1 call over all n_tot tokens,
-         *      0 qkv_tmp scratch, 0 split copy!). */
+        /* A2. Zero-temp fused QKV GEMM directly into contiguous Q, K, V */
         rc = s3_run_gemm_split3(sess, &p->w_qkv, o_buf, q_buf, k_buf, v_buf, H, n_tot, op_f);
         if (rc != Q4_OK) return rc;
 
@@ -436,34 +490,46 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         rc = s3_run_gemm(sess, &p->w_o, o_buf, q_buf, n_tot, op_f);
         if (rc != Q4_OK) return rc;
 
-        /* A7. Fused Sandwich post-norm + gated residual (0 extra DDR pass!) */
+        /* Stage atomic x_work (k_buf is dead & disjoint from q_buf). */
+        const size_t rem_after_k = (ar.cap > after_k_off && ar.cap - after_k_off > 512u)
+                                 ? (ar.cap - after_k_off - 512u) : 0u;
+        if (rem_after_k >= ffn_tok_b) {
+            x_work      = k_buf;
+            phase_b_off = after_k_off;
+        } else {
+            x_work_heap = (float *)s3_alloc_aligned(128u, x_bytes);
+            if (!x_work_heap) return Q4_ERR_INTERNAL;
+            x_work      = x_work_heap;
+            phase_b_off = phase_base;
+        }
+        memcpy(x_work, x, x_bytes);
+
+        /* A7. Fused Sandwich post-norm + gated residual into x_work (never mutates caller x!) */
         if (p->attn_norm2_va != 0ULL) {
-            s3_rmsnorm_res_job_t rr = { x, q_buf, eff_attn_w2, n_tot, H, eps, use_ref };
+            s3_rmsnorm_res_job_t rr = { x_work, q_buf, eff_attn_w2, n_tot, H, eps, use_ref };
             q4_img_pool_dispatch(sess, s3_rmsnorm_res_worker, &rr);
         } else if (p->has_adaln != 0u) {
-            s3_gate_res_job_t gj = { x, eff_attn_w2, q_buf, n_tot, H, use_ref };
+            s3_gate_res_job_t gj = { x_work, eff_attn_w2, q_buf, n_tot, H, use_ref };
             q4_img_pool_dispatch(sess, s3_gate_res_worker, &gj);
         } else {
-            s3_vec_add_job_t aj = { x, q_buf, n_tot * H, use_ref };
+            s3_vec_add_job_t aj = { x_work, q_buf, n_tot * H, use_ref };
             q4_img_pool_dispatch(sess, s3_vec_add_worker, &aj);
         }
     }
 
     /* =====================================================================
      * Phase B: Sandwich Pre-Norm -> Fused In-Place SwiGLU (w1, w3, w2)
-     *          -> Fused Sandwich Post-Norm + Residual (1 chunk @ 1280 tok!)
+     *          -> Fused Sandwich Post-Norm + Residual into x_work
      * ===================================================================== */
     {
-        ar.off = phase_base;
-        const int fuse_swiglu = ((p->w_w3.qtype == Q4_IMG_QT_FP8_E4M3 ||
-                                  p->w_w3.qtype == Q4_QT_HVX_Q8_G64   ||
-                                  p->w_w3.qtype == Q4_QT_BF16         ||
-                                  p->w_w3.qtype == Q4_QT_F32) &&
-                                 !(p->w_w3.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK)) ? 1 : 0;
-        const size_t ffn_tok_b = (size_t)(H + (fuse_swiglu ? M_mlp : (2u * M_mlp))) * sizeof(float);
-        const size_t rem_b     = (ar.cap > ar.off + 512u) ? (ar.cap - ar.off - 512u) : 0u;
-        const size_t ffn_cap   = rem_b / ffn_tok_b;
-        if (ffn_cap == 0u) return Q4_ERR_INVALID_ARG;
+        ar.off = phase_b_off;
+        const size_t rem_b   = (ar.cap > ar.off && ar.cap - ar.off > 512u)
+                             ? (ar.cap - ar.off - 512u) : 0u;
+        const size_t ffn_cap = rem_b / ffn_tok_b;
+        if (ffn_cap == 0u) {
+            free(x_work_heap);
+            return Q4_ERR_INVALID_ARG;
+        }
         uint32_t ffn_chunk;
         if (ffn_cap >= (size_t)n_tot) {
             ffn_chunk = n_tot;
@@ -478,24 +544,27 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
             ffn_chunk = bal;
         }
 
-        float *ffn_buf = s3_arena_alloc_f32(&ar, (size_t)ffn_chunk * H);
-        float *h1      = s3_arena_alloc_f32(&ar, (size_t)ffn_chunk * M_mlp);
-        float *h3      = fuse_swiglu ? NULL : s3_arena_alloc_f32(&ar, (size_t)ffn_chunk * M_mlp);
-        if (!ffn_buf || !h1 || (!fuse_swiglu && !h3)) return Q4_ERR_INVALID_ARG;
+        float *ffn_buf = s3_arena_alloc_f32_2d(&ar, (size_t)ffn_chunk, (size_t)H);
+        float *h1      = s3_arena_alloc_f32_2d(&ar, (size_t)ffn_chunk, (size_t)M_mlp);
+        float *h3      = fuse_swiglu ? NULL : s3_arena_alloc_f32_2d(&ar, (size_t)ffn_chunk, (size_t)M_mlp);
+        if (!ffn_buf || !h1 || (!fuse_swiglu && !h3)) {
+            free(x_work_heap);
+            return Q4_ERR_INVALID_ARG;
+        }
 
         for (uint32_t t0 = 0u; t0 < n_tot; t0 += ffn_chunk) {
             if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) {
+                free(x_work_heap);
                 return Q4_IMG_ERR_PREEMPTED;
             }
             uint32_t tc = (t0 + ffn_chunk <= n_tot) ? ffn_chunk : (n_tot - t0);
-            float   *xt = x + (size_t)t0 * H;
+            float   *xt = x_work + (size_t)t0 * H;
 
-            /* B1. ffn_buf = RMSNorm(x, ffn_norm1 * (1 + scale_mlp), eps) */
+            /* B1. ffn_buf = RMSNorm(x_work, ffn_norm1 * (1 + scale_mlp), eps) */
             s3_rmsnorm_job_t rn1 = { ffn_buf, xt, eff_ffn_w1, tc, H, eps, 0, use_ref };
             q4_img_pool_dispatch(sess, s3_rmsnorm_worker, &rn1);
 
-            /* B2-B4. Shared-activation Gate (w1) + Up*SiLU(gate) (w3) via q4_img_gemm_run_multi!
-             *        Packs VTCM act_crot ONCE for w1+w3 (-50% act_pack & FWHT-64, 0 h3 DDR)! */
+            /* B2-B4. Shared-activation Gate (w1) + Up*SiLU(gate) (w3) via q4_img_gemm_run_multi! */
             {
                 q4_img_gemm_multi_out_t ffn_outs[2];
                 memset(ffn_outs, 0, sizeof(ffn_outs));
@@ -509,7 +578,10 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
                 ffn_outs[1].swiglu_inplace = fuse_swiglu;
                 ffn_outs[1].epilogue_mul   = 1.0f;
                 rc = q4_img_gemm_run_multi(sess, ffn_buf, tc, ffn_outs, 2u, op_f);
-                if (rc != Q4_OK) return rc;
+                if (rc != Q4_OK) {
+                    free(x_work_heap);
+                    return rc;
+                }
                 if (!fuse_swiglu) {
                     s3_silu_mul_job_t smj = { h1, h3, tc, M_mlp, use_ref };
                     q4_img_pool_dispatch(sess, s3_silu_mul_worker, &smj);
@@ -518,9 +590,12 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
 
             /* B5. ffn_buf = w2(h1) */
             rc = s3_run_gemm(sess, &p->w_w2, h1, ffn_buf, tc, op_f);
-            if (rc != Q4_OK) return rc;
+            if (rc != Q4_OK) {
+                free(x_work_heap);
+                return rc;
+            }
 
-            /* B6. Fused Sandwich post-norm + gated residual (0 extra DDR pass!) */
+            /* B6. Fused Sandwich post-norm + gated residual into x_work */
             if (p->ffn_norm2_va != 0ULL) {
                 s3_rmsnorm_res_job_t rr = { xt, ffn_buf, eff_ffn_w2, tc, H, eps, use_ref };
                 q4_img_pool_dispatch(sess, s3_rmsnorm_res_worker, &rr);
@@ -534,6 +609,9 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         }
     }
 
+    /* Atomic commit to caller x ONLY after Phase A + Phase B fully succeed. */
+    memcpy(x, x_work, x_bytes);
+    free(x_work_heap);
     return Q4_OK;
 }
 
@@ -613,10 +691,17 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
     const uint32_t              *tok_idx = (const uint32_t              *)(uintptr_t)p->tok_idx_va;
     const float                 *tok_w   = (const float                 *)(uintptr_t)p->tok_w_va;
 
-    if ((p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) == 0u) {
-        memset(y, 0, (size_t)p->n_tok * (size_t)H * sizeof(float));
+    size_t xy_bytes = 0u;
+    if (!q4_img_f32_bytes(p->n_tok, H, &xy_bytes)) {
+        return Q4_ERR_INVALID_ARG;
     }
-    if (p->total_pairs == 0u) return Q4_OK;
+
+    if (p->total_pairs == 0u) {
+        if ((p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) == 0u) {
+            memset(y, 0, xy_bytes);
+        }
+        return Q4_OK;
+    }
     if (!tok_idx || !tok_w) return Q4_ERR_INVALID_ARG;
 
     uint32_t max_pc = 0u;
@@ -628,7 +713,12 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
         }
         if (em[e].pair_count > max_pc) max_pc = em[e].pair_count;
     }
-    if (max_pc == 0u) return Q4_OK;
+    if (max_pc == 0u) {
+        if ((p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) == 0u) {
+            memset(y, 0, xy_bytes);
+        }
+        return Q4_OK;
+    }
     for (uint32_t i = 0u; i < p->total_pairs; i++) {
         if (tok_idx[i] >= p->n_tok) return Q4_ERR_INVALID_ARG;
     }
@@ -638,22 +728,62 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
                              p->qtype == Q4_QT_BF16         ||
                              p->qtype == Q4_QT_F32) ? 1 : 0;
     /* ey reuses batch_x after gate+up finish -> needs ONLY (H + (1 or 2)*I)*4 B per token! */
-    const size_t tok_bytes = (size_t)(H + (fuse_swiglu ? I : (2u * I))) * sizeof(float);
-    s3_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, (size_t)p->scratch_bytes, 0u };
-    const size_t avail_b = (ar.cap > 512u) ? (ar.cap - 512u) : 0u;
+    size_t tok_floats = 0u, tok_bytes = 0u;
+    if (!q4_img_mul_size(fuse_swiglu ? 1u : 2u, (size_t)I, &tok_floats) ||
+        !q4_img_add_size((size_t)H, tok_floats, &tok_floats) ||
+        !q4_img_mul_size(tok_floats, sizeof(float), &tok_bytes) ||
+        tok_bytes == 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)
+                         ? SIZE_MAX : (size_t)p->scratch_bytes;
+    s3_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, scr_cap, 0u };
+
+    /* Atomic scratch-then-commit accumulator y_work: never mutate caller y until all
+     * experts complete with Q4_OK (prevents double-accumulation on mid-chunk preemption). */
+    float *y_work      = NULL;
+    float *y_work_heap = NULL;
+    size_t xy_aligned  = 0u, need_with_y = 0u;
+    if (q4_img_align_size(xy_bytes, 128u, &xy_aligned) &&
+        q4_img_add_size(xy_aligned, tok_bytes, &need_with_y) &&
+        q4_img_add_size(need_with_y, 512u, &need_with_y) &&
+        ar.cap >= need_with_y) {
+        y_work = s3_arena_alloc_f32_2d(&ar, (size_t)p->n_tok, (size_t)H);
+    }
+    if (!y_work) {
+        y_work_heap = (float *)s3_alloc_aligned(128u, xy_bytes);
+        if (!y_work_heap) return Q4_ERR_INTERNAL;
+        y_work = y_work_heap;
+    }
+
+    const size_t avail_b = (ar.cap > ar.off && ar.cap - ar.off > 512u)
+                         ? (ar.cap - ar.off - 512u) : 0u;
     size_t chunk_cap = avail_b / tok_bytes;
-    if (chunk_cap == 0u) return Q4_ERR_INVALID_ARG;
+    if (chunk_cap == 0u) {
+        free(y_work_heap);
+        return Q4_ERR_INVALID_ARG;
+    }
     uint32_t chunk_pc = (chunk_cap >= (size_t)max_pc) ? max_pc : (uint32_t)chunk_cap;
 
-    float *batch_x = s3_arena_alloc_f32(&ar, (size_t)chunk_pc * H);
-    float *eg      = s3_arena_alloc_f32(&ar, (size_t)chunk_pc * I);
-    float *eu      = fuse_swiglu ? NULL : s3_arena_alloc_f32(&ar, (size_t)chunk_pc * I);
-    if (!batch_x || !eg || (!fuse_swiglu && !eu)) return Q4_ERR_INVALID_ARG;
+    float *batch_x = s3_arena_alloc_f32_2d(&ar, (size_t)chunk_pc, (size_t)H);
+    float *eg      = s3_arena_alloc_f32_2d(&ar, (size_t)chunk_pc, (size_t)I);
+    float *eu      = fuse_swiglu ? NULL : s3_arena_alloc_f32_2d(&ar, (size_t)chunk_pc, (size_t)I);
+    if (!batch_x || !eg || (!fuse_swiglu && !eu)) {
+        free(y_work_heap);
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    if ((p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) != 0u) {
+        memcpy(y_work, y, xy_bytes);
+    } else {
+        memset(y_work, 0, xy_bytes);
+    }
 
     for (uint32_t e = 0u; e < p->n_experts; e++) {
         const uint32_t pc = em[e].pair_count;
         if (pc == 0u) continue;
         if (__builtin_expect(q4_img_session_should_yield(sess) != 0, 0)) {
+            free(y_work_heap);
             return Q4_IMG_ERR_PREEMPTED;
         }
         const uint32_t po = em[e].pair_offset;
@@ -701,7 +831,10 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
             moe_outs[1].swiglu_inplace = fuse_swiglu;
             moe_outs[1].epilogue_mul   = 1.0f;
             int rc = q4_img_gemm_run_multi(sess, batch_x, tc, moe_outs, 2u, op_f);
-            if (rc != Q4_OK) return rc;
+            if (rc != Q4_OK) {
+                free(y_work_heap);
+                return rc;
+            }
             if (!fuse_swiglu) {
                 s3_silu_mul_job_t smj = { eg, eu, tc, I, use_ref };
                 q4_img_pool_dispatch(sess, s3_silu_mul_worker, &smj);
@@ -709,11 +842,17 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
 
             /* Reuse batch_x as ey (batch_x is dead after gate & up finish!) */
             rc = s3_run_gemm(sess, &w_down, eg, batch_x, tc, op_f);
-            if (rc != Q4_OK) return rc;
+            if (rc != Q4_OK) {
+                free(y_work_heap);
+                return rc;
+            }
 
-            moe_scatter_job_t sj = { y, batch_x, tidx_p, tw_p, tc, H, use_ref };
+            moe_scatter_job_t sj = { y_work, batch_x, tidx_p, tw_p, tc, H, use_ref };
             q4_img_pool_dispatch(sess, moe_scatter_worker, &sj);
         }
     }
+
+    memcpy(y, y_work, xy_bytes);
+    free(y_work_heap);
     return Q4_OK;
 }
