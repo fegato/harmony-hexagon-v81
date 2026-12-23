@@ -183,9 +183,32 @@ jobs:
                       ["gh", "release", "download", tag, "--dir", str(rel_dir)],
                       check=True,
                   )
+                  PINNED_NON_COMPILED_WEIGHTS = {
+                      "waraqa_v1_q8.q4ocr": (
+                          13498272,
+                          "764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a",
+                      ),
+                  }
                   for asset in assets:
                       name = asset["name"]
                       if name == "SHA256SUMS.txt":
+                          continue
+                      rp = rel_dir / name
+                      h = hashlib.sha256()
+                      with rp.open("rb") as fh:
+                          for chunk in iter(lambda: fh.read(1 << 20), b""):
+                              h.update(chunk)
+                      got = h.hexdigest()
+                      if name in PINNED_NON_COMPILED_WEIGHTS:
+                          exp_sz, exp_sha = PINNED_NON_COMPILED_WEIGHTS[name]
+                          if rp.stat().st_size != exp_sz or got != exp_sha:
+                              print(
+                                  f"ERROR: Published weight asset {name!r} does NOT match pinned SHA-256! "
+                                  f"expected=({exp_sz}, {exp_sha}) published=({rp.stat().st_size}, {got})",
+                                  file=sys.stderr,
+                              )
+                              sys.exit(1)
+                          print(f"PINNED WEIGHT OK  {got}  {name} ({exp_sz:,} B; excluded from C-build SLSA subjects)")
                           continue
                       if name not in built_shas:
                           print(
@@ -193,12 +216,6 @@ jobs:
                               file=sys.stderr,
                           )
                           sys.exit(1)
-                      rp = rel_dir / name
-                      h = hashlib.sha256()
-                      with rp.open("rb") as fh:
-                          for chunk in iter(lambda: fh.read(1 << 20), b""):
-                              h.update(chunk)
-                      got = h.hexdigest()
                       exp_sz, exp_sha = built_shas[name]
                       if rp.stat().st_size != exp_sz or got != exp_sha:
                           print(
