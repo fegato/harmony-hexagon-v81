@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Check DFlash2 candidate_selector codebooks (exact SQNR + top-16 recall!)
 AND verify FWHT-64 vs D+FWHT-64 on the extreme outlier routed experts (L39.e64, L35.e80, L07.e116).
 """

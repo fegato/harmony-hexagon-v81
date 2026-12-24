@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * q4_format.h — Unified Binary Pack Format ABI (v1) for Qwen4-35B-A3B on Hexagon v81
  *

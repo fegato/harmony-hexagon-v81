@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* deltanet_hmx.c - Exact Gated DeltaNet (30 linear-attention layers, 32x128x128 state):
  *   - 8-thread parallel exact FP32 recurrent step (decode K=1 & verify K=2..8)
  *   - Chunk-parallel WY formulation (BT=32) for prefill (batch_k >= 16, USE_HMX)

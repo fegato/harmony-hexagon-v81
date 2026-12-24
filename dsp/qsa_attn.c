@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* qsa_attn.c - Exact Qwen Sparse Attention (QSA) for 10 trunk layers (L % 4 == 3)
  * plus Dec 7 2026 MTP block (L == 40, slot 10).
  *

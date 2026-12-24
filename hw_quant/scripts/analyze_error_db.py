@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Analyze hermitdave BF16 group-64 error_db.json and oq_imatrix_report.json
 plus compare ISTA-DASLab GSQ-RCO allocations across IQ2_S / Q2_K_XL / IQ3_XXS."""
 import json, re

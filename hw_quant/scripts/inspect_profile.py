@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import struct, sys
 
 p = r"<STRATA_ROOT>/models\Qwen4-35B-A3B\expert-profile-40x256.bin"

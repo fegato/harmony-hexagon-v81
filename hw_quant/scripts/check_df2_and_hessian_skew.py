@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Quick check: DFlash2 successor_codebook zero-group guard + exact Pareto knapsack
 using real Unsloth imatrix (121.9M expert activations, 40x256 experts)."""
 import json, math, os

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Exact FP32 real-weights reference forward pass & golden fixture extractor for Qwen4-35B-A3B.
 
 Runs exact FP32 arithmetic (using native tools/libggml_ref.dll, verified 0.0 max_abs_diff vs gguf-py
