@@ -151,6 +151,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/tool_call.c"
     "${SCRIPT_DIR}/thermal_guard.c"
     "${SCRIPT_DIR}/engram_ufs.c"
+    "${SCRIPT_DIR}/q4_engram_async.c"
     "${SCRIPT_DIR}/tier2_neon.c"
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
     "${SCRIPT_DIR}/tier2_gpu_vk.c"
