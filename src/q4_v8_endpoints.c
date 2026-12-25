@@ -237,6 +237,7 @@ static bool ep_jparse_u4(ep_jcur_t *c, uint32_t *out) {
 }
 
 static void ep_sbuf_append_utf8_cp(ep_sbuf_t *b, uint32_t cp) {
+    if (cp >= 0xD800u && cp <= 0xDFFFu) cp = 0xFFFDu;
     char u[4];
     if (cp < 0x80u) {
         u[0] = (char)cp;
@@ -396,13 +397,22 @@ static char *ep_jparse_string(ep_jcur_t *c, size_t *out_len) {
                 case 'u': {
                     uint32_t cp = 0u;
                     if (!ep_jparse_u4(c, &cp)) { ep_sbuf_free(&b); return NULL; }
-                    if (cp >= 0xD800u && cp <= 0xDBFFu && c->end - c->p >= 6 &&
-                        c->p[0] == '\\' && c->p[1] == 'u') {
-                        c->p += 2;
-                        uint32_t lo = 0u;
-                        if (ep_jparse_u4(c, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (lo - 0xDC00u));
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (c->end - c->p >= 6 && c->p[0] == '\\' && c->p[1] == 'u') {
+                            const char *save_p = c->p;
+                            c->p += 2;
+                            uint32_t lo = 0u;
+                            if (ep_jparse_u4(c, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10u) | (lo - 0xDC00u));
+                            } else {
+                                c->p = save_p;
+                                cp = 0xFFFDu;
+                            }
+                        } else {
+                            cp = 0xFFFDu;
                         }
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        cp = 0xFFFDu;
                     }
                     ep_sbuf_append_utf8_cp(&b, cp);
                     break;
@@ -747,14 +757,6 @@ static bool ep_notes_is_configured_locked(const q4_v8_endpoints_t *ep) {
 static bool ep_notes_ensure_open_wrlocked(q4_v8_endpoints_t *ep) {
     if (!ep) return false;
     if (ep->notes_mem != NULL) return true;
-
-    /* Lazy env fallback ONLY if neither explicit path nor in-memory was configured */
-    if (!ep->notes_in_memory && ep->notes_db_path[0] == '\0') {
-        const char *env_db = getenv("HARMONY_NOTES_DB");
-        if (env_db && env_db[0] && strlen(env_db) < sizeof(ep->notes_db_path)) {
-            snprintf(ep->notes_db_path, sizeof(ep->notes_db_path), "%s", env_db);
-        }
-    }
     if (!ep_notes_is_configured_locked(ep)) return false;
 
     ep->notes_open_attempted = true;
@@ -782,10 +784,6 @@ static bool ep_notes_acquire_rdlock(q4_v8_endpoints_t *ep) {
     pthread_rwlock_rdlock(&ep->notes_rwlock);
     if (ep->notes_mem != NULL) return true;
     bool may_open = ep_notes_is_configured_locked(ep);
-    if (!may_open) {
-        const char *env_db = getenv("HARMONY_NOTES_DB");
-        may_open = (env_db != NULL && env_db[0] != '\0');
-    }
     pthread_rwlock_unlock(&ep->notes_rwlock);
     if (!may_open) return false;
 

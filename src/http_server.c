@@ -2948,25 +2948,44 @@ static void http_apply_v8_prefill_noise_gate(q4_v8_endpoints_t *ep,
         return;
     }
     for (size_t i = 0u; i < req->n_msgs; i++) {
-        if (req->msgs[i].content) {
+        if (req->msgs[i].n_parts > 0u) {
+            bool any_changed = false;
+            for (size_t j = 0u; j < req->msgs[i].n_parts; j++) {
+                if (req->msgs[i].parts[j].kind == Q4_PART_TEXT &&
+                    req->msgs[i].parts[j].text_or_uri) {
+                    size_t plen = strlen(req->msgs[i].parts[j].text_or_uri);
+                    char *comp = NULL;
+                    if (q4_v8_ep_compact_noise_for_prefill(ep, req->msgs[i].parts[j].text_or_uri,
+                                                           plen, &comp, NULL, NULL, NULL) == 1 && comp) {
+                        free(req->msgs[i].parts[j].text_or_uri);
+                        req->msgs[i].parts[j].text_or_uri = comp;
+                        any_changed = true;
+                    }
+                }
+            }
+            if (any_changed) {
+                sbuf_t rebuilt = {0};
+                for (size_t j = 0u; j < req->msgs[i].n_parts; j++) {
+                    if (req->msgs[i].parts[j].kind == Q4_PART_TEXT &&
+                        req->msgs[i].parts[j].text_or_uri) {
+                        sbuf_puts(&rebuilt, req->msgs[i].parts[j].text_or_uri);
+                    }
+                }
+                char *new_c = rebuilt.data ? rebuilt.data : strdup("");
+                if (new_c) {
+                    free(req->msgs[i].content);
+                    req->msgs[i].content = new_c;
+                } else {
+                    sbuf_free(&rebuilt);
+                }
+            }
+        } else if (req->msgs[i].content) {
             size_t clen = strlen(req->msgs[i].content);
             char *comp = NULL;
             if (q4_v8_ep_compact_noise_for_prefill(ep, req->msgs[i].content, clen,
                                                    &comp, NULL, NULL, NULL) == 1 && comp) {
                 free(req->msgs[i].content);
                 req->msgs[i].content = comp;
-            }
-        }
-        for (size_t j = 0u; j < req->msgs[i].n_parts; j++) {
-            if (req->msgs[i].parts[j].kind == Q4_PART_TEXT &&
-                req->msgs[i].parts[j].text_or_uri) {
-                size_t plen = strlen(req->msgs[i].parts[j].text_or_uri);
-                char *comp = NULL;
-                if (q4_v8_ep_compact_noise_for_prefill(ep, req->msgs[i].parts[j].text_or_uri,
-                                                       plen, &comp, NULL, NULL, NULL) == 1 && comp) {
-                    free(req->msgs[i].parts[j].text_or_uri);
-                    req->msgs[i].parts[j].text_or_uri = comp;
-                }
             }
         }
     }
@@ -3033,6 +3052,17 @@ static void http_apply_v8_auto_notes_inject(q4_v8_endpoints_t *ep,
             memcpy(comb + olen + sep, nblk, nblk_len + 1u);
             free(req->msgs[0].content);
             req->msgs[0].content = comb;
+        }
+        if (req->msgs[0].n_parts > 0u) {
+            char *pstr = (char *)malloc(sep + nblk_len + 1u);
+            if (pstr) {
+                if (sep > 0u) {
+                    pstr[0] = '\n';
+                    pstr[1] = '\n';
+                }
+                memcpy(pstr + sep, nblk, nblk_len + 1u);
+                (void)msg_push_part(&req->msgs[0], Q4_PART_TEXT, pstr);
+            }
         }
         free(nblk);
         return;
@@ -5610,27 +5640,51 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
     } else if (strcmp(path, "/v1/harmony/notes") == 0 ||
                (strncmp(path, "/v1/harmony/notes/", 18) == 0 && path[18] != '\0' &&
                 strcmp(path, "/v1/harmony/notes/query") != 0)) {
-        char path_id_qs[264];
+        char path_id_qs[32];
         const char *eff_qs = query_str;
-        if (strncmp(path, "/v1/harmony/notes/", 18) == 0 && path[18] != '\0' &&
-            (!eff_qs || !eff_qs[0])) {
-            snprintf(path_id_qs, sizeof(path_id_qs), "id=%s", path + 18);
-            eff_qs = path_id_qs;
+        bool has_path_id = (strncmp(path, "/v1/harmony/notes/", 18) == 0 && path[18] != '\0');
+        bool bad_path_id = false;
+        if (has_path_id) {
+            const char *pid = path + 18;
+            size_t pid_len = strlen(pid);
+            bool all_digits  = (pid_len > 0u && pid_len <= 20u);
+            bool any_nonzero = false;
+            for (size_t pi = 0u; all_digits && pi < pid_len; pi++) {
+                if (pid[pi] < '0' || pid[pi] > '9') {
+                    all_digits = false;
+                } else if (pid[pi] != '0') {
+                    any_nonzero = true;
+                }
+            }
+            if (!all_digits || !any_nonzero) {
+                bad_path_id = true;
+            } else {
+                memcpy(path_id_qs, "id=", 3u);
+                memcpy(path_id_qs + 3u, pid, pid_len + 1u);
+                eff_qs = path_id_qs;
+            }
         }
         q4_v8_ep_resp_t eresp;
         memset(&eresp, 0, sizeof(eresp));
-        if (strcmp(method, "GET") == 0) {
-            (void)q4_v8_ep_handle_notes_get(srv->v8_ep, eff_qs, &eresp);
-        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/notes") == 0) {
-            (void)q4_v8_ep_handle_notes_post(srv->v8_ep, body, have_body, &eresp);
-        } else if (strcmp(method, "PUT") == 0) {
-            (void)q4_v8_ep_handle_notes_put(srv->v8_ep, eff_qs, body, have_body, &eresp);
-        } else if (strcmp(method, "DELETE") == 0) {
-            (void)q4_v8_ep_handle_notes_delete(srv->v8_ep, eff_qs, body, have_body, &eresp);
-        } else {
+        if ((strcmp(method, "POST") == 0 && has_path_id) ||
+            (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0 &&
+             strcmp(method, "PUT") != 0 && strcmp(method, "DELETE") != 0)) {
             const char *ma = "{\"error\":{\"message\":\"Method not allowed\",\"type\":\"invalid_request_error\"}}";
             send_http_resp(fd, 405, "Method Not Allowed", "application/json; charset=utf-8", ma, strlen(ma));
             eresp.http_status = -1;
+        } else if (bad_path_id) {
+            const char *bi = "{\"error\":{\"message\":\"Path note ID must be a positive integer\","
+                             "\"type\":\"invalid_request_error\",\"code\":\"invalid_id\"}}";
+            send_http_resp(fd, 400, "Bad Request", "application/json; charset=utf-8", bi, strlen(bi));
+            eresp.http_status = -1;
+        } else if (strcmp(method, "GET") == 0) {
+            (void)q4_v8_ep_handle_notes_get(srv->v8_ep, eff_qs, &eresp);
+        } else if (strcmp(method, "POST") == 0) {
+            (void)q4_v8_ep_handle_notes_post(srv->v8_ep, body, have_body, &eresp);
+        } else if (strcmp(method, "PUT") == 0) {
+            (void)q4_v8_ep_handle_notes_put(srv->v8_ep, eff_qs, body, have_body, &eresp);
+        } else {
+            (void)q4_v8_ep_handle_notes_delete(srv->v8_ep, eff_qs, body, have_body, &eresp);
         }
         if (eresp.http_status >= 0) {
             send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,

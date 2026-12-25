@@ -397,6 +397,100 @@ static void test_bilingual_notes_crud_and_scrub(void) {
         q4_v8_endpoints_destroy(ep);
     }
 
+    /* 2i. Regression [P1-4]: HARMONY_NOTES_DB env MUST NOT override explicit unconfigured cfg
+     *     or disabling via set_config(&off_cfg) (env is applied ONLY via q4_v8_ep_cfg_apply_env) */
+    {
+        char env_db[256];
+        snprintf(env_db, sizeof(env_db), "/tmp/harmony_v8_env_guard_%lu.q4n", (unsigned long)getpid());
+        (void)unlink(env_db);
+
+        const char *prev_env = getenv("HARMONY_NOTES_DB");
+        char *saved_env = prev_env ? strdup(prev_env) : NULL;
+        (void)setenv("HARMONY_NOTES_DB", env_db, 1);
+
+        q4_v8_endpoints_t *ep_null = q4_v8_endpoints_create(NULL);
+        CHECK(ep_null != NULL, "create(NULL) succeeds with HARMONY_NOTES_DB set");
+        if (ep_null) {
+            struct stat est;
+            CHECK(q4_v8_ep_handle_notes_get(ep_null, "", &resp) == 0 && resp.http_status == 503 &&
+                  resp.body != NULL && strstr(resp.body, "notes_not_configured") != NULL,
+                  "create(NULL) stays unconfigured (503) even when HARMONY_NOTES_DB env is set");
+            q4_v8_ep_resp_free(&resp);
+
+            CHECK(q4_v8_ep_handle_notes_post(ep_null, p_en, strlen(p_en), &resp) == 0 &&
+                  resp.http_status == 503 && stat(env_db, &est) != 0,
+                  "POST on create(NULL) returns 503 and does NOT create HARMONY_NOTES_DB file");
+            q4_v8_ep_resp_free(&resp);
+
+            /* Enable explicitly, then disable via off_cfg while env is still set */
+            q4_v8_ep_cfg_t on_cfg, off_cfg;
+            q4_v8_ep_cfg_default(&on_cfg);
+            on_cfg.notes_in_memory = true;
+            q4_v8_ep_cfg_default(&off_cfg);
+            CHECK(q4_v8_endpoints_set_config(ep_null, &on_cfg) == 0 &&
+                  q4_v8_endpoints_set_config(ep_null, &off_cfg) == 0 &&
+                  q4_v8_ep_handle_notes_get(ep_null, "", &resp) == 0 &&
+                  resp.http_status == 503 && stat(env_db, &est) != 0,
+                  "set_config(&off_cfg) disables notes without falling back to HARMONY_NOTES_DB");
+            q4_v8_ep_resp_free(&resp);
+            q4_v8_endpoints_destroy(ep_null);
+        }
+
+        /* Explicit opt-in via q4_v8_ep_cfg_apply_env() DOES pick up HARMONY_NOTES_DB */
+        q4_v8_ep_cfg_t env_cfg;
+        q4_v8_ep_cfg_default(&env_cfg);
+        q4_v8_ep_cfg_apply_env(&env_cfg);
+        CHECK(env_cfg.notes_db_path != NULL && strcmp(env_cfg.notes_db_path, env_db) == 0,
+              "q4_v8_ep_cfg_apply_env() explicitly reads HARMONY_NOTES_DB");
+
+        if (saved_env) {
+            (void)setenv("HARMONY_NOTES_DB", saved_env, 1);
+            free(saved_env);
+        } else {
+            (void)unsetenv("HARMONY_NOTES_DB");
+        }
+        (void)unlink(env_db);
+    }
+
+    /* 2j. Regression [P1-5]: Unpaired high surrogate rollback & lone surrogate -> U+FFFD */
+    {
+        q4_v8_ep_cfg_t mcfg;
+        q4_v8_ep_cfg_default(&mcfg);
+        mcfg.notes_in_memory = true;
+        q4_v8_endpoints_t *ep_sur = q4_v8_endpoints_create(&mcfg);
+        CHECK(ep_sur != NULL, "in-memory endpoints create for JSON surrogate regression");
+        if (ep_sur) {
+            const char *s_unpaired = "{\"subject\":\"\\uD83D\\u0041XYZ\",\"body\":\"ok\"}";
+            CHECK(q4_v8_ep_handle_notes_post(ep_sur, s_unpaired, strlen(s_unpaired), &resp) == 0 &&
+                  resp.http_status == 200 && resp.body != NULL &&
+                  is_valid_utf8(resp.body, resp.body_len) &&
+                  strstr(resp.body, "\xEF\xBF\xBD" "AXYZ") != NULL,
+                  "unpaired high surrogate + \\u0041 emits U+FFFD and preserves 'AXYZ' verbatim");
+            dump_json_sample("notes_post_unpaired_surrogate", resp.body);
+            q4_v8_ep_resp_free(&resp);
+
+            const char *s_low = "{\"subject\":\"\\uDC00LOW\",\"body\":\"ok\"}";
+            CHECK(q4_v8_ep_handle_notes_post(ep_sur, s_low, strlen(s_low), &resp) == 0 &&
+                  resp.http_status == 200 && resp.body != NULL &&
+                  is_valid_utf8(resp.body, resp.body_len) &&
+                  strstr(resp.body, "\xEF\xBF\xBD" "LOW") != NULL,
+                  "lone low surrogate maps cleanly to valid UTF-8 U+FFFD");
+            dump_json_sample("notes_post_lone_low_surrogate", resp.body);
+            q4_v8_ep_resp_free(&resp);
+
+            const char *s_hi_pair = "{\"subject\":\"\\uD83D\\uD83D\\uDE00PAIR\",\"body\":\"ok\"}";
+            CHECK(q4_v8_ep_handle_notes_post(ep_sur, s_hi_pair, strlen(s_hi_pair), &resp) == 0 &&
+                  resp.http_status == 200 && resp.body != NULL &&
+                  is_valid_utf8(resp.body, resp.body_len) &&
+                  strstr(resp.body, "\xEF\xBF\xBD\xF0\x9F\x98\x80PAIR") != NULL,
+                  "unpaired high surrogate before valid surrogate pair rolls back & decodes emoji");
+            dump_json_sample("notes_post_high_before_pair", resp.body);
+            q4_v8_ep_resp_free(&resp);
+
+            q4_v8_endpoints_destroy(ep_sur);
+        }
+    }
+
     (void)unlink(db_path);
 }
 
@@ -879,6 +973,74 @@ static void test_live_http_endpoints(void) {
               "live HTTP DELETE /v1/harmony/notes?id=<N> scrubs & compacts disk cleanly");
         dump_json_sample("http_notes_delete", jb);
         free(r);
+
+        /* Regression [P1-3]: Path-ID with query string + '&' injection guard */
+        const char *b3 = "{\"subject\":\"Path ID Canary\",\"body\":\"HTTP_PATH_CANARY_777\",\"tags\":\"path\"}";
+        snprintf(req, sizeof(req),
+                 "POST /v1/harmony/notes HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nContent-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s", k_key, strlen(b3), b3);
+        r = ep_http_roundtrip(port, req);
+        jb = http_body_ptr(r);
+        uint64_t note_id_path = extract_json_u64_field(jb, "id");
+        CHECK(r && strstr(r, "200 OK") != NULL && note_id_path > 0ULL,
+              "live HTTP POST /v1/harmony/notes creates note #3 for REST path-ID regression");
+        free(r);
+
+        /* 3a: GET /v1/harmony/notes/<id>?foo=bar MUST return single note, NOT all-notes list */
+        snprintf(req, sizeof(req),
+                 "GET /v1/harmony/notes/%llu?foo=bar HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\n\r\n",
+                 (unsigned long long)note_id_keep, k_key);
+        r = ep_http_roundtrip(port, req);
+        jb = http_body_ptr(r);
+        CHECK(r && strstr(r, "200 OK") != NULL && jb &&
+              strstr(jb, "\"note\":{") != NULL &&
+              strstr(jb, "\"notes\":[") == NULL &&
+              extract_json_u64_field(jb, "id") == note_id_keep,
+              "GET /v1/harmony/notes/<id>?foo=bar returns single note (not full list)");
+        dump_json_sample("http_notes_get_path_qs", jb);
+        free(r);
+
+        /* 3c: DELETE /v1/harmony/notes/<id>&injected=1 MUST fail 400 invalid_id & NOT erase! */
+        snprintf(req, sizeof(req),
+                 "DELETE /v1/harmony/notes/%llu&injected=1 HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\n\r\n",
+                 (unsigned long long)note_id_path, k_key);
+        r = ep_http_roundtrip(port, req);
+        jb = http_body_ptr(r);
+        CHECK(r && strstr(r, "400 Bad Request") != NULL && jb &&
+              strstr(jb, "\"invalid_id\"") != NULL,
+              "DELETE /v1/harmony/notes/<id>&injected=1 rejected with 400 invalid_id");
+        free(r);
+
+        /* Verify note_id_path survived the rejected '&' injection untouched */
+        snprintf(req, sizeof(req),
+                 "GET /v1/harmony/notes/%llu HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\n\r\n",
+                 (unsigned long long)note_id_path, k_key);
+        r = ep_http_roundtrip(port, req);
+        jb = http_body_ptr(r);
+        CHECK(r && strstr(r, "200 OK") != NULL && jb &&
+              strstr(jb, "HTTP_PATH_CANARY_777") != NULL,
+              "note survives rejected '&' path-injection DELETE intact");
+        free(r);
+
+        /* 3b: DELETE /v1/harmony/notes/<id>?confirm=1 binds path ID cleanly and erases */
+        snprintf(req, sizeof(req),
+                 "DELETE /v1/harmony/notes/%llu?confirm=1 HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\n\r\n",
+                 (unsigned long long)note_id_path, k_key);
+        r = ep_http_roundtrip(port, req);
+        jb = http_body_ptr(r);
+        CHECK(r && strstr(r, "200 OK") != NULL && jb &&
+              strstr(jb, "\"erased\":true") != NULL &&
+              extract_json_u64_field(jb, "id") == note_id_path &&
+              extract_json_u64_field(jb, "live_notes") == 1ULL &&
+              !file_contains_bytes(db_path, "HTTP_PATH_CANARY_777"),
+              "DELETE /v1/harmony/notes/<id>?confirm=1 binds path ID, scrubs & compacts");
+        dump_json_sample("http_notes_delete_path_qs", jb);
+        free(r);
     }
 
     /* 5f. Live /v1/chat/completions opt-in X-Harmony-Use-Notes: 1 increases prompt_tokens */
@@ -907,6 +1069,34 @@ static void test_live_http_endpoints(void) {
               "X-Harmony-Use-Notes: 1 injects <user_notes> into /v1/chat/completions prompt");
         free(r_plain);
         free(r_notes);
+
+        /* Regression [P1-1]: Structured array-content system message MUST also receive <user_notes> */
+        const char *chat_struct_sys =
+            "{\"stream\":false,\"max_tokens\":2,\"temperature\":0,\"reasoning_effort\":\"off\","
+            "\"messages\":["
+            "{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"You are a concise assistant.\"}]},"
+            "{\"role\":\"user\",\"content\":\"How do I like my espresso coffee with cardamom?\"}"
+            "]}";
+        snprintf(req_plain, sizeof(req_plain),
+                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nContent-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s", k_key, strlen(chat_struct_sys), chat_struct_sys);
+        snprintf(req_notes, sizeof(req_notes),
+                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nX-Harmony-Use-Notes: 1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s", k_key, strlen(chat_struct_sys), chat_struct_sys);
+
+        r_plain = ep_http_roundtrip(port, req_plain);
+        r_notes = ep_http_roundtrip(port, req_notes);
+        pt_plain = extract_json_u64_field(http_body_ptr(r_plain), "prompt_tokens");
+        pt_notes = extract_json_u64_field(http_body_ptr(r_notes), "prompt_tokens");
+        CHECK(r_plain && strstr(r_plain, "200 OK") != NULL &&
+              r_notes && strstr(r_notes, "200 OK") != NULL &&
+              pt_notes > pt_plain,
+              "X-Harmony-Use-Notes: 1 appends <user_notes> to structured array-content system message");
+        free(r_plain);
+        free(r_notes);
     }
 
     /* 5g. Live POST /v1/harmony/salient/scan & opt-in X-Harmony-Noise-Gate: 1 on chat */
@@ -930,6 +1120,15 @@ static void test_live_http_endpoints(void) {
               "live HTTP POST /v1/harmony/salient/scan returns shed stats + budget + spans");
         dump_json_sample("http_salient_scan", jb);
         free(rs);
+
+        char st_req[512];
+        snprintf(st_req, sizeof(st_req),
+                 "GET /v1/harmony/v8-status HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\n\r\n", k_key);
+        char *r_st0 = ep_http_roundtrip(port, st_req);
+        uint64_t comp0 = extract_json_u64_field(http_body_ptr(r_st0), "noise_gate_compactions");
+        uint64_t shed0 = extract_json_u64_field(http_body_ptr(r_st0), "noise_chunks_shed");
+        free(r_st0);
 
         /* Chat with 3 KiB base64 flood: X-Harmony-Noise-Gate: 1 dramatically cuts prompt_tokens! */
         char cbody[4096], creq_raw[5120], creq_ng[5120];
@@ -955,6 +1154,37 @@ static void test_live_http_endpoints(void) {
               "X-Harmony-Noise-Gate: 1 compacts base64 flood before NPU prefill (>2x token cut)");
         free(r_raw);
         free(r_ng);
+
+        char *r_st1 = ep_http_roundtrip(port, st_req);
+        uint64_t comp1 = extract_json_u64_field(http_body_ptr(r_st1), "noise_gate_compactions");
+        uint64_t shed1 = extract_json_u64_field(http_body_ptr(r_st1), "noise_chunks_shed");
+        free(r_st1);
+        uint64_t plain_shed_delta = (shed1 >= shed0) ? (shed1 - shed0) : 0ULL;
+        CHECK(comp1 == comp0 + 1ULL && plain_shed_delta >= 35ULL,
+              "plain chat noise gate records exactly 1 compaction");
+
+        /* Regression [P1-2]: Structured array-content message compacts ONCE (0 double-count!) */
+        snprintf(cbody, sizeof(cbody),
+                 "{\"stream\":false,\"max_tokens\":2,\"temperature\":0,\"reasoning_effort\":\"off\","
+                 "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\","
+                 "\"text\":\"Question: %s Answer yes.\"}]}]}", b64);
+        snprintf(creq_ng, sizeof(creq_ng),
+                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nX-Harmony-Noise-Gate: 1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s", k_key, strlen(cbody), cbody);
+        char *r_sng = ep_http_roundtrip(port, creq_ng);
+        uint64_t pt_sng = extract_json_u64_field(http_body_ptr(r_sng), "prompt_tokens");
+        free(r_sng);
+
+        char *r_st2 = ep_http_roundtrip(port, st_req);
+        uint64_t comp2 = extract_json_u64_field(http_body_ptr(r_st2), "noise_gate_compactions");
+        uint64_t shed2 = extract_json_u64_field(http_body_ptr(r_st2), "noise_chunks_shed");
+        free(r_st2);
+        CHECK(pt_sng == pt_ng &&
+              comp2 == comp1 + 1ULL &&
+              (shed2 - shed1) == plain_shed_delta,
+              "structured array-content chat noise gate compacts ONCE (exact 1x chunks_shed, 0 double-count)");
 
         /* Clean Uthmani Quran prompt with X-Harmony-Noise-Gate: 1 -> EXACT 0-token diff! */
         snprintf(cbody, sizeof(cbody),
@@ -993,10 +1223,10 @@ static void test_live_http_endpoints(void) {
               strstr(jb, "\"tajweed_ready\":true") != NULL &&
               strstr(jb, "\"notes_ready\":true") != NULL &&
               extract_json_u64_field(jb, "notes_count") == 1ULL &&
-              extract_json_u64_field(jb, "noise_chunks_shed") >= 70ULL &&
+              extract_json_u64_field(jb, "noise_chunks_shed") >= 100ULL &&
               extract_json_u64_field(jb, "tajweed_requests") == 1ULL &&
-              extract_json_u64_field(jb, "notes_chat_injections") == 1ULL &&
-              extract_json_u64_field(jb, "noise_gate_compactions") == 1ULL &&
+              extract_json_u64_field(jb, "notes_chat_injections") == 2ULL &&
+              extract_json_u64_field(jb, "noise_gate_compactions") == 2ULL &&
               strstr(jb, "\"medium\"") == NULL,
               "final GET /v1/harmony/v8-status reports exact live tajweed/notes/noise counters");
         dump_json_sample("http_v8_status_final", jb);
