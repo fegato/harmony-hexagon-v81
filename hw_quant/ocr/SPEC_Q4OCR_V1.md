@@ -34,9 +34,10 @@ Every field below is naturally aligned; `_Static_assert` sizes match on ARM64, x
 ```c
 #define Q4OCR_MAGIC           "Q4OCR001"
 #define Q4OCR_VERSION         1u
-#define Q4OCR_FLAG_HAS_READER (1u << 0)
-#define Q4OCR_FLAG_HAS_DBNET  (1u << 1)
-#define Q4OCR_FLAG_HAS_SHA256 (1u << 2)
+#define Q4OCR_FLAG_HAS_READER  (1u << 0)
+#define Q4OCR_FLAG_HAS_DBNET   (1u << 1)
+#define Q4OCR_FLAG_HAS_SHA256  (1u << 2)
+#define Q4OCR_FLAG_HAS_CHARLM6 (1u << 3) /* Optional Phase-2 CharLM6 trailer */
 
 typedef struct {
     char     magic[8];          //   0: "Q4OCR001" (not NUL-terminated)
@@ -85,7 +86,9 @@ typedef struct {
     uint64_t payload_bytes;     // 176: 13461504
 
     char     model_version[32]; // 184: NUL-terminated UTF-8 ("waraqa-v1-q8row")
-    uint8_t  reserved2[40];     // 216: zero-filled
+    uint64_t charlm6_offset;    // 216: 64B-aligned offset of Q4CLM601 trailer (0 if absent)
+    uint64_t charlm6_bytes;     // 224: exact byte length of Q4CLM601 trailer (0 if absent)
+    uint8_t  reserved2[24];     // 232: zero-filled
 } q4ocr_header_t;               // 256 bytes exact
 _Static_assert(sizeof(q4ocr_header_t) == 256, "q4ocr_header_t must be 256 bytes");
 ```
@@ -175,6 +178,15 @@ typedef struct {
 } q4ocr_db_op_t;              // 64 bytes exact
 _Static_assert(sizeof(q4ocr_db_op_t) == 64, "q4ocr_db_op_t must be 64 bytes");
 ```
+
+### 2.5 Optional Phase-2 CharLM6 Binary Trailer (`Q4CLM601`, `src_ocr/q4_ocr_charlm.h`)
+
+Strictly additive and opt-in (**default OFF** in runtime/CLI so existing `.q4ocr` packs and the `0.069%` CER greedy CTC path remain 100% bit-identical). May be embedded inside `Q4OCR001` before the 32B file SHA-256 via `Q4OCR_FLAG_HAS_CHARLM6` (`charlm6_offset`, `charlm6_bytes` in `q4ocr_header_t` bytes `216..231`, 100% backwards-compatible with v1 readers) or loaded as a standalone `.q4clm` sidecar (`--charlm-path`).
+
+- **Fixed Header (`q4_ocr_charlm6_header_t`, `128 B`):** `magic = "Q4CLM601"`, `version = 1`, `flags` (`Q4_OCR_CHARLM6_FLAG_SHA256` mandatory, optional `Q4_OCR_CHARLM6_FLAG_BOS_PAD`), `total_bytes`, `order` (`1..6`), `vocab_size` (`1..1023`, `== n_classes - 1`), power-of-2 `table_cap` (`16..16M`), `num_entries < table_cap`, bounded `max_probe` (`1..64`), `hash_seed`, `logp_scale`, `log_backoff`, `unk_logp`, `default_alpha`, 64B-aligned `keys_offset` & `vals_offset`, `order_counts[6]`, `reserved[24]`.
+- **Lossless 64-bit Key Packing:** `bits[63:60] = order (1..6; 0 = empty slot)`, `bits[10*i+9 : 10*i] = sym[i]` (`0 = BOS '^'`, `1..vocab_size` = CTC class IDs in visual order).
+- **Quantized `int8_t` Log-Probs:** `log_p = (q == 127) ? 0.0f : -((float)(127 - (int32_t)q) * logp_scale)` (`<= 0.0f` for all 256 `int8_t` values).
+- **Integrity:** Mandatory 32-byte `SHA-256(trailer[0 .. total_bytes - 32))` at `[total_bytes - 32 .. total_bytes)` plus strict non-overlap, alignment, finiteness, and bounded-probe validation.
 
 ---
 

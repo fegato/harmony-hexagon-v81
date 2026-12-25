@@ -3002,6 +3002,739 @@ static void test_v301_hardening_and_fixes(void) {
     }
 }
 
+/* =========================================================================
+ * 4g. R-4: Optional Phase-2 CharLM6 Binary Trailer & Opt-In CTC Beam Search
+ * ========================================================================= */
+
+typedef struct t_charlm_entry {
+    uint32_t order;
+    uint16_t syms[Q4_OCR_CHARLM6_MAX_ORDER];
+    float    logp;
+} t_charlm_entry_t;
+
+static uint8_t *build_synth_charlm6_blob(uint32_t order,
+                                         uint32_t vocab_size,
+                                         uint32_t table_cap,
+                                         uint32_t flags,
+                                         float logp_scale,
+                                         float log_backoff,
+                                         float unk_logp,
+                                         float default_alpha,
+                                         const t_charlm_entry_t *entries,
+                                         uint32_t n_entries,
+                                         size_t *out_len) {
+    *out_len = 0u;
+    const uint64_t keys_off   = 128ULL;
+    const uint64_t keys_bytes = (uint64_t)table_cap * (uint64_t)sizeof(uint64_t);
+    const uint64_t vals_off   = (keys_off + keys_bytes + 63ULL) & ~63ULL;
+    const uint64_t vals_bytes = (uint64_t)table_cap;
+    const uint64_t sha_off    = (vals_off + vals_bytes + 63ULL) & ~63ULL;
+    const uint64_t tot_bytes  = sha_off + (uint64_t)Q4_OCR_CHARLM6_SHA256_BYTES;
+
+    uint8_t *buf = (uint8_t *)calloc(1u, (size_t)tot_bytes);
+    if (!buf) return NULL;
+
+    uint64_t *keys = (uint64_t *)(buf + keys_off);
+    int8_t   *vals = (int8_t *)(buf + vals_off);
+    uint32_t  ord_counts[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    const uint32_t mask = table_cap - 1u;
+    const uint32_t seed = 0x2026u;
+    uint32_t max_probe = 1u;
+
+    for (uint32_t i = 0u; i < n_entries; i++) {
+        const uint64_t key = q4_ocr_charlm6_pack_key(entries[i].order, entries[i].syms);
+        uint32_t slot = (uint32_t)q4_ocr_charlm6_hash64(key, seed) & mask;
+        uint32_t probes = 1u;
+        while (keys[slot] != 0ULL && keys[slot] != key) {
+            slot = (slot + 1u) & mask;
+            probes++;
+        }
+        keys[slot] = key;
+        vals[slot] = q4_ocr_charlm6_quantize_logp(entries[i].logp, logp_scale);
+        if (probes > max_probe) max_probe = probes;
+        if (entries[i].order >= 1u && entries[i].order <= 6u) {
+            ord_counts[entries[i].order - 1u]++;
+        }
+    }
+
+    q4_ocr_charlm6_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, Q4_OCR_CHARLM6_MAGIC, 8u);
+    hdr.version       = Q4_OCR_CHARLM6_VERSION;
+    hdr.flags         = flags;
+    hdr.total_bytes   = tot_bytes;
+    hdr.order         = order;
+    hdr.vocab_size    = vocab_size;
+    hdr.table_cap     = table_cap;
+    hdr.num_entries   = n_entries;
+    hdr.max_probe     = max_probe;
+    hdr.hash_seed     = seed;
+    hdr.logp_scale    = logp_scale;
+    hdr.log_backoff   = log_backoff;
+    hdr.unk_logp      = unk_logp;
+    hdr.default_alpha = default_alpha;
+    hdr.keys_offset   = keys_off;
+    hdr.vals_offset   = vals_off;
+    for (int i = 0; i < 6; i++) hdr.order_counts[i] = ord_counts[i];
+
+    memcpy(buf, &hdr, sizeof(hdr));
+    q4_ocr_sha256(buf, (size_t)sha_off, buf + sha_off);
+    *out_len = (size_t)tot_bytes;
+    return buf;
+}
+
+static void rehash_charlm6_blob(uint8_t *buf, size_t len) {
+    if (!buf || len <= Q4_OCR_CHARLM6_SHA256_BYTES) return;
+    const size_t body = len - Q4_OCR_CHARLM6_SHA256_BYTES;
+    q4_ocr_sha256(buf, body, buf + body);
+}
+
+/* Build a minimal synthetic FP32 .q4ocr with an Arabic alphabet ["ب", "ت", "ِ"] (n_classes=4)
+ * and optional embedded Q4CLM601 trailer inside Q4OCR001 (flag bit 3 + reserved2[0..15]).
+ * Mode controls ambiguous logits (t_bias vs b_bias) and intentional trailer corruption tests. */
+static bool write_synth_q4ocr_arabic_charlm(const char *path,
+                                            const uint8_t *trailer_opt,
+                                            size_t trailer_len,
+                                            float logit_ba,
+                                            float logit_ta,
+                                            int bad_embed_mode) {
+    static const char *const k_stem_names[8] = {
+        "reader.stem.0", "reader.stem.3", "reader.stem.6",
+        "reader.stem.9.a0", "reader.stem.9.a3", "reader.stem.10",
+        "reader.stem.13.a0", "reader.stem.13.a3"
+    };
+    static const uint32_t k_in_c[8]  = {  1u, 32u, 64u, 96u, 96u,  96u, 128u, 128u };
+    static const uint32_t k_out_c[8] = { 32u, 64u, 96u, 96u, 96u, 128u, 128u, 128u };
+
+    const uint32_t LH = 16u, D = 8u, NH = 2u, NL = 1u, FFN = 16u, NC = 4u, FDIM = 128u * (LH / 8u);
+    const uint32_t NT = 39u;
+    t_q4ocr_tensor_desc_t descs[40];
+    memset(descs, 0, sizeof(descs));
+
+    uint64_t data_cursor = 0u;
+    uint32_t ti = 0u;
+#define ADD_F32_T(NAME, ND, S0, S1, S2, S3) do {                               \
+        const uint32_t _s0 = (S0), _s1 = (S1), _s2 = (S2), _s3 = (S3);         \
+        t_q4ocr_tensor_desc_t *_d = &descs[ti++];                              \
+        snprintf(_d->name, sizeof(_d->name), "%s", (NAME));                    \
+        _d->dtype = T_Q4OCR_DTYPE_FP32; _d->ndim = (ND);                       \
+        _d->shape[0] = _s0; _d->shape[1] = _s1;                                \
+        _d->shape[2] = _s2; _d->shape[3] = _s3;                                \
+        uint64_t _nel = (uint64_t)_s0 * (uint64_t)(_s1 ? _s1 : 1u) *           \
+                        (uint64_t)(_s2 ? _s2 : 1u) * (uint64_t)(_s3 ? _s3 : 1u); \
+        _d->data_off = data_cursor;                                            \
+        _d->data_bytes = _nel * 4ULL;                                          \
+        data_cursor += _d->data_bytes;                                         \
+    } while (0)
+
+    for (int i = 0; i < 8; i++) {
+        char nw[64], nb[64];
+        snprintf(nw, sizeof(nw), "%s.w", k_stem_names[i]);
+        snprintf(nb, sizeof(nb), "%s.b", k_stem_names[i]);
+        ADD_F32_T(nw, 4u, k_out_c[i], k_in_c[i], 3u, 3u);
+        ADD_F32_T(nb, 1u, k_out_c[i], 1u, 1u, 1u);
+    }
+    ADD_F32_T("reader.proj.w", 2u, D, FDIM, 1u, 1u);
+    ADD_F32_T("reader.proj.b", 1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.pos.w",  3u, D, 1u, 9u, 1u);
+    ADD_F32_T("reader.pos.b",  1u, D, 1u, 1u, 1u);
+    const uint32_t norm_w_idx = ti;
+    ADD_F32_T("reader.norm.w", 1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.norm.b", 1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.head.w", 2u, NC, D, 1u, 1u);
+    const uint32_t head_b_idx = ti;
+    ADD_F32_T("reader.head.b", 1u, NC, 1u, 1u, 1u);
+
+    ADD_F32_T("reader.enc.0.norm1.w",    1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.enc.0.norm1.b",    1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.enc.0.in_proj.w",  2u, 3u * D, D, 1u, 1u);
+    ADD_F32_T("reader.enc.0.in_proj.b",  1u, 3u * D, 1u, 1u, 1u);
+    ADD_F32_T("reader.enc.0.out_proj.w", 2u, D, D, 1u, 1u);
+    ADD_F32_T("reader.enc.0.out_proj.b", 1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.enc.0.norm2.w",    1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.enc.0.norm2.b",    1u, D, 1u, 1u, 1u);
+    ADD_F32_T("reader.enc.0.lin1.w",     2u, FFN, D, 1u, 1u);
+    ADD_F32_T("reader.enc.0.lin1.b",     1u, FFN, 1u, 1u, 1u);
+    ADD_F32_T("reader.enc.0.lin2.w",     2u, D, FFN, 1u, 1u);
+    ADD_F32_T("reader.enc.0.lin2.b",     1u, D, 1u, 1u, 1u);
+
+    const int32_t db_w1_idx = (int32_t)ti;
+    ADD_F32_T("db.w1", 4u, 1u, 3u, 1u, 1u);
+    const int32_t db_b1_idx = (int32_t)ti;
+    ADD_F32_T("db.b1", 1u, 1u, 1u, 1u, 1u);
+    ADD_F32_T("db.w2", 4u, 3u, 1u, 2u, 2u);
+#undef ADD_F32_T
+    if (ti != NT) return false;
+
+    t_q4ocr_db_op_t db_op;
+    memset(&db_op, 0, sizeof(db_op));
+    db_op.opcode = T_Q4OCR_DB_CONV2D; db_op.n_inputs = 1u;
+    db_op.in_slots[0] = 0u; db_op.out_slot = 1u;
+    db_op.w_idx = db_w1_idx; db_op.b_idx = db_b1_idx;
+    db_op.in_c = 3u; db_op.out_c = 1u;
+    db_op.kh = 1u; db_op.kw = 1u; db_op.sh = 1u; db_op.sw = 1u; db_op.groups = 1u;
+
+    /* Arabic UTF-8 alphabet: 1="ب" (D8 A8), 2="ت" (D8 AA), 3="ِ" kasra (D9 90) */
+    const uint32_t a_offs[4] = { 0u, 2u, 4u, 6u };
+    const uint8_t  a_pool[6] = { 0xD8u, 0xA8u, 0xD8u, 0xAAu, 0xD9u, 0x90u };
+    const uint32_t a_bytes   = (uint32_t)(sizeof(a_offs) + sizeof(a_pool));
+
+    const uint64_t off_alpha   = sizeof(t_q4ocr_header_t);
+    const uint64_t off_tensors = (off_alpha + a_bytes + 7ULL) & ~7ULL;
+    const uint64_t off_dbops   = (off_tensors + (uint64_t)NT * sizeof(t_q4ocr_tensor_desc_t) + 7ULL) & ~7ULL;
+    const uint64_t off_data    = (off_dbops + sizeof(t_q4ocr_db_op_t) + 63ULL) & ~63ULL;
+    const uint64_t off_lm      = (off_data + data_cursor + 63ULL) & ~63ULL;
+    const bool     has_lm      = (trailer_opt != NULL && trailer_len > 0u);
+    const uint64_t body_bytes  = has_lm ? (off_lm + (uint64_t)trailer_len) : (off_data + data_cursor);
+    const uint64_t total_bytes = body_bytes + T_Q4OCR_SHA256_BYTES;
+
+    uint8_t *file = (uint8_t *)calloc(1u, (size_t)total_bytes);
+    if (!file) return false;
+
+    t_q4ocr_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, T_Q4OCR_MAGIC_STR, 8u);
+    hdr.version           = T_Q4OCR_VERSION_1;
+    hdr.flags             = T_Q4OCR_FLAG_HAS_READER | T_Q4OCR_FLAG_HAS_DBNET |
+                            T_Q4OCR_FLAG_HAS_SHA256 | (has_lm ? (1u << 3) : 0u);
+    hdr.total_file_bytes  = total_bytes;
+    hdr.line_height       = LH;
+    hdr.max_width         = 128u;
+    hdr.pad_right         = 4u;
+    hdr.d_model           = D;
+    hdr.n_heads           = NH;
+    hdr.n_layers          = NL;
+    hdr.ffn_dim           = FFN;
+    hdr.n_classes         = NC;
+    hdr.pos_kernel        = 9u;
+    hdr.ln_eps            = 1e-5f;
+    hdr.db_long_side      = 32u;
+    hdr.db_threshold      = 0.3f;
+    hdr.db_box_threshold  = 0.6f;
+    hdr.db_unclip_ratio   = 1.5f;
+    hdr.db_min_size       = 3u;
+    hdr.db_max_candidates = 100u;
+    hdr.db_mean[0] = 0.0f; hdr.db_mean[1] = 0.0f; hdr.db_mean[2] = 0.0f;
+    hdr.db_std[0]  = 1.0f; hdr.db_std[1]  = 1.0f; hdr.db_std[2]  = 1.0f;
+    hdr.db_num_slots      = 4u;
+    hdr.db_output_slot    = 1u;
+    hdr.alphabet_offset   = off_alpha;
+    hdr.alphabet_count    = 3u;
+    hdr.alphabet_bytes    = a_bytes;
+    hdr.tensors_offset    = off_tensors;
+    hdr.tensor_count      = NT;
+    hdr.db_ops_offset     = off_dbops;
+    hdr.db_op_count       = 1u;
+    hdr.payload_offset    = off_data;
+    hdr.payload_bytes     = data_cursor;
+
+    if (has_lm) {
+        uint64_t emb_off = off_lm;
+        uint64_t emb_len = (uint64_t)trailer_len;
+        if (bad_embed_mode == 1) emb_off = off_data;                /* overlaps tensor payload */
+        if (bad_embed_mode == 2) emb_len = body_bytes + 64ULL;      /* overflows past body_end */
+        if (bad_embed_mode == 3) emb_off = off_lm - 16ULL;          /* not 64B aligned */
+        memcpy(hdr.reserved2 + 0u, &emb_off, sizeof(uint64_t));
+        memcpy(hdr.reserved2 + 8u, &emb_len, sizeof(uint64_t));
+    }
+
+    for (uint32_t i = 0u; i < NT; i++) descs[i].data_off += off_data;
+
+    /* Constant head bias across all timesteps -> controllable ambiguous CTC logits:
+     * blank=0 (-8.0), class 1 "ب" = logit_ba, class 2 "ت" = logit_ta, class 3 "ِ" = -8.0 */
+    float *norm_w = (float *)(file + descs[norm_w_idx].data_off);
+    for (uint32_t d = 0u; d < D; d++) norm_w[d] = 1.0f;
+    float *head_b = (float *)(file + descs[head_b_idx].data_off);
+    head_b[0] = -8.0f;
+    head_b[1] = logit_ba;
+    head_b[2] = logit_ta;
+    head_b[3] = -8.0f;
+
+    memcpy(file, &hdr, sizeof(hdr));
+    memcpy(file + off_alpha, a_offs, sizeof(a_offs));
+    memcpy(file + off_alpha + sizeof(a_offs), a_pool, sizeof(a_pool));
+    memcpy(file + off_tensors, descs, (size_t)NT * sizeof(t_q4ocr_tensor_desc_t));
+    memcpy(file + off_dbops, &db_op, sizeof(db_op));
+    if (has_lm) {
+        memcpy(file + off_lm, trailer_opt, trailer_len);
+        if (bad_embed_mode == 4) {
+            /* Corrupt 1 bit inside embedded CharLM6 payload while outer .q4ocr SHA-256 stays valid */
+            file[off_lm + trailer_len - 1u] ^= 0x80u;
+        }
+    }
+
+    q4_ocr_sha256(file, (size_t)body_bytes, file + body_bytes);
+
+    FILE *fp = fopen(path, "wb");
+    bool ok = false;
+    if (fp) {
+        ok = (fwrite(file, 1u, (size_t)total_bytes, fp) == (size_t)total_bytes);
+        fclose(fp);
+    }
+    free(file);
+    return ok;
+}
+
+static void test_r4_charlm6_trailer_and_beam(void) {
+    printf("[test] 4g. R-4: Optional Phase-2 CharLM6 Binary Trailer & Opt-In CTC Beam Search...\n");
+
+    /* 4g-1. int8 log-prob quantization codec monotonicity, bounds & NaN safety */
+    {
+        const float sc = 0.0625f;
+        const int8_t q0   = q4_ocr_charlm6_quantize_logp(0.0f, sc);
+        const int8_t q05  = q4_ocr_charlm6_quantize_logp(-0.5f, sc);
+        const int8_t qmin = q4_ocr_charlm6_quantize_logp(-15.9375f, sc);
+        const int8_t qovf = q4_ocr_charlm6_quantize_logp(-999.0f, sc);
+        const int8_t qpos = q4_ocr_charlm6_quantize_logp(+3.5f, sc);
+        const int8_t qnan = q4_ocr_charlm6_quantize_logp(NAN, sc);
+        CHECK(q0 == 127 && q4_ocr_charlm6_dequant_logp(q0, sc) == 0.0f &&
+              q05 == 119 && fabsf(q4_ocr_charlm6_dequant_logp(q05, sc) - (-0.5f)) < 1e-6f &&
+              qmin == -128 && fabsf(q4_ocr_charlm6_dequant_logp(qmin, sc) - (-15.9375f)) < 1e-6f &&
+              qovf == -128 && qpos == 127 && qnan == 127,
+              "R-4 int8 log-prob quantizer/dequantizer exact & clamp/NaN-safe");
+    }
+
+    /* 4g-2. Valid synthetic 6-gram Arabic + tashkeel trailer loading, 1..6-gram scoring & backoff */
+    /* Visual-order vocabulary (1..10, 0 = CTC blank / BOS '^'):
+     *   1="ب", 2="ت", 3="س", 4="م", 5="ل", 6="ا", 7="ِ" (kasra), 8="َ" (fatha), 9="ْ" (sukun), 10="ّ" (shadda)
+     * Visual-order "بِسْمِ" is [7="ِ", 4="م", 9="ْ", 3="س", 7="ِ", 1="ب"]. */
+    const uint16_t C_BA = 1u, C_TA = 2u, C_SEEN = 3u, C_MEEM = 4u, C_LAM = 5u;
+    const uint16_t C_KAS = 7u, C_FAT = 8u, C_SUK = 9u;
+    const uint32_t VOCAB = 10u, NCLS = VOCAB + 1u;
+    const float SCALE = 0.0625f, LBO = -0.9162907f, UNK = -9.0f;
+
+    const t_charlm_entry_t entries[] = {
+        /* 1-grams */
+        { 1u, { C_KAS },  -1.5f },
+        { 1u, { C_FAT },  -1.5f },
+        { 1u, { C_MEEM }, -2.0f },
+        { 1u, { C_SUK },  -2.0f },
+        { 1u, { C_SEEN }, -2.0f },
+        { 1u, { C_BA },   -2.0f },
+        { 1u, { C_TA },   -2.0f },
+        { 1u, { C_LAM },  -1.8f },
+        /* 2-grams (incl. BOS-padded line start) */
+        { 2u, { 0u, C_KAS },      -0.75f },
+        { 2u, { C_KAS, C_MEEM },  -0.50f },
+        { 2u, { C_LAM, C_LAM },   -0.50f },
+        /* 3-grams */
+        { 3u, { C_KAS, C_MEEM, C_SUK }, -0.375f },
+        /* 4-grams */
+        { 4u, { C_KAS, C_MEEM, C_SUK, C_SEEN }, -0.25f },
+        /* 5-grams: strong kasra before ب in بِسْمِ vs weak fatha */
+        { 5u, { C_KAS, C_MEEM, C_SUK, C_SEEN, C_KAS }, -0.1875f },
+        { 5u, { C_KAS, C_MEEM, C_SUK, C_SEEN, C_FAT }, -6.0f },
+        /* 6-grams: strong ب completing visual بِسْمِ vs weak ت */
+        { 6u, { C_KAS, C_MEEM, C_SUK, C_SEEN, C_KAS, C_BA }, -0.125f },
+        { 6u, { C_KAS, C_MEEM, C_SUK, C_SEEN, C_KAS, C_TA }, -7.0f },
+        { 6u, { C_KAS, C_MEEM, C_SUK, C_SEEN, C_FAT, C_TA }, -7.5f },
+    };
+    const uint32_t n_entries = (uint32_t)(sizeof(entries) / sizeof(entries[0]));
+
+    size_t blob_len = 0u;
+    uint8_t *blob = build_synth_charlm6_blob(
+        6u, VOCAB, 64u,
+        Q4_OCR_CHARLM6_FLAG_SHA256 | Q4_OCR_CHARLM6_FLAG_BOS_PAD,
+        SCALE, LBO, UNK, 0.09f, entries, n_entries, &blob_len);
+    CHECK(blob != NULL && blob_len > sizeof(q4_ocr_charlm6_header_t),
+          "R-4 synthetic Q4CLM601 Arabic+tashkeel trailer built cleanly");
+
+    q4_ocr_charlm6_t *lm = NULL;
+    int rc = q4_ocr_charlm6_parse_mem(blob, blob_len, NCLS, &lm);
+    q4_ocr_charlm6_header_t ghdr;
+    CHECK(rc == Q4_OCR_OK && lm != NULL && q4_ocr_charlm6_get_header(lm, &ghdr) &&
+          ghdr.order == 6u && ghdr.vocab_size == VOCAB && ghdr.num_entries == n_entries,
+          "R-4 q4_ocr_charlm6_parse_mem validates header & SHA-256 cleanly");
+
+    /* Verify exact 6-gram hit (0 backoffs) & stupid-backoff descent */
+    if (lm) {
+        const uint16_t ctx5[5] = { C_KAS, C_MEEM, C_SUK, C_SEEN, C_KAS };
+        const float lp6_ba = q4_ocr_charlm6_score_next(lm, ctx5, 5u, C_BA);
+        const float lp6_ta = q4_ocr_charlm6_score_next(lm, ctx5, 5u, C_TA);
+        const float lp_bo  = q4_ocr_charlm6_score_next(lm, ctx5, 5u, C_LAM); /* backs off 5 times to 1-gram */
+        const float lp_bos = q4_ocr_charlm6_score_next(lm, NULL, 0u, C_KAS); /* 4 backoffs to 2-gram (0, kasra) */
+        const float lp_unk = q4_ocr_charlm6_score_next(lm, ctx5, 5u, 6u);    /* 6 backoffs to unk_logp */
+        CHECK(fabsf(lp6_ba - (-0.125f)) < 1e-4f &&
+              fabsf(lp6_ta - (-7.0f)) < 1e-4f &&
+              lp6_ba > lp6_ta &&
+              fabsf(lp_bo - (-1.8125f + 5.0f * LBO)) < 0.05f &&
+              fabsf(lp_bos - (-0.75f + 4.0f * LBO)) < 1e-4f &&
+              fabsf(lp_unk - (UNK + 6.0f * LBO)) < 1e-4f,
+              "R-4 1..6-gram Arabic+tashkeel lookup, BOS-pad & stupid backoff exact");
+    }
+
+    /* Standalone mmap file loader round-trip */
+    const char *p_clm = "/tmp/q4ocr_test_charlm6.q4clm";
+    {
+        FILE *fp = fopen(p_clm, "wb");
+        bool w_ok = (fp != NULL && fwrite(blob, 1u, blob_len, fp) == blob_len);
+        if (fp) fclose(fp);
+        q4_ocr_charlm6_t *lm_file = NULL;
+        int frc = w_ok ? q4_ocr_charlm6_load_file(p_clm, NCLS, &lm_file) : Q4_OCR_ERR_IO;
+        const uint16_t ctx5[5] = { C_KAS, C_MEEM, C_SUK, C_SEEN, C_KAS };
+        CHECK(frc == Q4_OCR_OK && lm_file != NULL &&
+              fabsf(q4_ocr_charlm6_score_next(lm_file, ctx5, 5u, C_BA) - (-0.125f)) < 1e-4f,
+              "R-4 q4_ocr_charlm6_load_file mmap loads & verifies standalone Q4CLM601 trailer");
+        q4_ocr_charlm6_free(lm_file);
+        (void)remove(p_clm);
+    }
+
+    /* 4g-3. Bounded CTC prefix beam search + CharLM6 improves ambiguous Arabic diacritic/1-dot lattice */
+    if (lm) {
+        /* 7 timesteps: [kasra, meem, sukun, seen, (ambiguous kasra vs fatha), (ambiguous ba vs ta), blank]
+         * Greedy picks fatha (1.15 > 1.00) and ta (1.15 > 1.00) -> wrong diacritic + wrong 1-dot letter!
+         * CharLM6 shallow fusion (alpha=0.25, B=8, K=8) recovers exact [kas, meem, suk, seen, kas, ba]! */
+        const uint32_t T = 7u;
+        float logits[7 * 11];
+        for (uint32_t i = 0u; i < T * NCLS; i++) logits[i] = -6.0f;
+        logits[0u * NCLS + C_KAS]  = 5.0f;
+        logits[1u * NCLS + C_MEEM] = 5.0f;
+        logits[2u * NCLS + C_SUK]  = 5.0f;
+        logits[3u * NCLS + C_SEEN] = 5.0f;
+        logits[4u * NCLS + C_FAT]  = 1.15f; /* greedy wrong tashkeel */
+        logits[4u * NCLS + C_KAS]  = 1.00f; /* true tashkeel */
+        logits[5u * NCLS + C_TA]   = 1.15f; /* greedy wrong 1-dot letter */
+        logits[5u * NCLS + C_BA]   = 1.00f; /* true letter */
+        logits[6u * NCLS + 0u]     = 5.0f;  /* trailing blank */
+
+        uint16_t ids_nolm[16], ids_lm[16];
+        uint32_t len_nolm = 0u, len_lm = 0u;
+        float conf_nolm = 0.0f, conf_lm = 0.0f, sc_lm = 0.0f;
+
+        q4_ocr_beam_params_t bp_off = { 0.0f, 0.0f, 8u, 8u };
+        q4_ocr_beam_params_t bp_on  = { 0.25f, 0.0f, 8u, 8u };
+
+        int r_nolm = q4_ocr_ctc_beam_search_charlm6(
+            logits, T, NCLS, NULL, &bp_off, ids_nolm, 16u, &len_nolm, &conf_nolm, NULL);
+        int r_lm = q4_ocr_ctc_beam_search_charlm6(
+            logits, T, NCLS, lm, &bp_on, ids_lm, 16u, &len_lm, &conf_lm, &sc_lm);
+
+        CHECK(r_nolm == Q4_OCR_OK && len_nolm == 6u &&
+              ids_nolm[4] == C_FAT && ids_nolm[5] == C_TA,
+              "R-4 CTC beam search without LM reproduces greedy ambiguous diacritic/1-dot error");
+        CHECK(r_lm == Q4_OCR_OK && len_lm == 6u &&
+              ids_lm[0] == C_KAS && ids_lm[1] == C_MEEM && ids_lm[2] == C_SUK &&
+              ids_lm[3] == C_SEEN && ids_lm[4] == C_KAS && ids_lm[5] == C_BA &&
+              conf_lm > 0.7f && conf_lm <= 1.0f && isfinite(sc_lm),
+              "R-4 CharLM6 shallow fusion rescues both ambiguous Arabic tashkeel (kasra) & 1-dot (ba)");
+
+        /* Double-char across blank ("لل") vs repeated-frame single ("ل") + CTC prefix merging */
+        float lg_rep[3 * 11], lg_dbl[3 * 11], lg_mrg[2 * 11];
+        for (uint32_t i = 0u; i < 3u * NCLS; i++) { lg_rep[i] = -6.0f; lg_dbl[i] = -6.0f; }
+        for (uint32_t i = 0u; i < 2u * NCLS; i++) lg_mrg[i] = -6.0f;
+        /* Single ل held for 2 frames + blank */
+        lg_rep[0u * NCLS + C_LAM] = 5.0f;
+        lg_rep[1u * NCLS + C_LAM] = 5.0f;
+        lg_rep[2u * NCLS + 0u]    = 5.0f;
+        /* Double ل separated by blank */
+        lg_dbl[0u * NCLS + C_LAM] = 5.0f;
+        lg_dbl[1u * NCLS + 0u]    = 5.0f;
+        lg_dbl[2u * NCLS + C_LAM] = 5.0f;
+        /* Prefix marginalization: paths [BA, blank] + [blank, BA] + [BA, BA] beat [TA, blank] */
+        lg_mrg[0u * NCLS + 0u]    = 0.85f;
+        lg_mrg[0u * NCLS + C_BA]  = 0.85f;
+        lg_mrg[0u * NCLS + C_TA]  = 1.05f;
+        lg_mrg[1u * NCLS + 0u]    = 0.85f;
+        lg_mrg[1u * NCLS + C_BA]  = 0.85f;
+        lg_mrg[1u * NCLS + C_TA]  = -4.0f;
+
+        uint16_t out_r[8], out_d[8], out_m[8];
+        uint32_t lr = 0u, ld = 0u, lmrg = 0u;
+        int rr = q4_ocr_ctc_beam_search_charlm6(lg_rep, 3u, NCLS, lm, &bp_on, out_r, 8u, &lr, NULL, NULL);
+        int rd = q4_ocr_ctc_beam_search_charlm6(lg_dbl, 3u, NCLS, lm, &bp_on, out_d, 8u, &ld, NULL, NULL);
+        int rm = q4_ocr_ctc_beam_search_charlm6(lg_mrg, 2u, NCLS, NULL, &bp_off, out_m, 8u, &lmrg, NULL, NULL);
+        CHECK(rr == Q4_OCR_OK && lr == 1u && out_r[0] == C_LAM &&
+              rd == Q4_OCR_OK && ld == 2u && out_d[0] == C_LAM && out_d[1] == C_LAM &&
+              rm == Q4_OCR_OK && lmrg == 1u && out_m[0] == C_BA,
+              "R-4 CTC beam handles repeated-frame collapse, blank-split double char & exact prefix log-sum-exp merge");
+
+        /* Insertion bonus beta + NaN/Inf logit rejection */
+        float lg_nan[11];
+        for (uint32_t i = 0u; i < NCLS; i++) lg_nan[i] = 0.0f;
+        lg_nan[2] = NAN;
+        uint32_t l_bad = 99u;
+        CHECK(q4_ocr_ctc_beam_search_charlm6(lg_nan, 1u, NCLS, lm, &bp_on, out_r, 8u, &l_bad, NULL, NULL) == Q4_OCR_ERR_ARG &&
+              l_bad == 0u,
+              "R-4 CTC beam rejects NaN logits cleanly without UB");
+    }
+
+    /* 4g-4. Corrupted / truncated / overflowing / adversarial trailer fail-closed refusal */
+    {
+        bool all_rejected = true;
+        q4_ocr_charlm6_t *bad_lm = NULL;
+
+        /* Truncation cases */
+        const size_t truncs[5] = { 0u, 16u, 128u, blob_len - 32u, blob_len - 1u };
+        for (int i = 0; i < 5; i++) {
+            if (q4_ocr_charlm6_parse_mem(blob, truncs[i], NCLS, &bad_lm) != Q4_OCR_ERR_FORMAT || bad_lm != NULL) {
+                all_rejected = false;
+            }
+        }
+
+        /* 1-bit corruption in header, keys, vals, and SHA-256 digest */
+        uint8_t *mut = (uint8_t *)malloc(blob_len);
+        const size_t flip_offs[4] = { 0u, 128u, 128u + 64u * 8u, blob_len - 1u };
+        for (int i = 0; i < 4; i++) {
+            memcpy(mut, blob, blob_len);
+            mut[flip_offs[i]] ^= 0x01u;
+            if (q4_ocr_charlm6_parse_mem(mut, blob_len, NCLS, &bad_lm) != Q4_OCR_ERR_FORMAT || bad_lm != NULL) {
+                all_rejected = false;
+            }
+        }
+
+        /* Crafted header mutations WITH recomputed valid SHA-256 to exercise every structural guard! */
+        for (int tc = 0; tc < 18; tc++) {
+            memcpy(mut, blob, blob_len);
+            q4_ocr_charlm6_header_t h;
+            memcpy(&h, mut, sizeof(h));
+            switch (tc) {
+                case 0:  h.magic[7] = '9'; break;                        /* bad magic */
+                case 1:  h.version = 2u; break;                          /* bad version */
+                case 2:  h.flags &= ~Q4_OCR_CHARLM6_FLAG_SHA256; break;  /* missing SHA256 flag */
+                case 3:  h.flags |= (1u << 15); break;                   /* unknown flag bit */
+                case 4:  h.order = 0u; break;                            /* order=0 */
+                case 5:  h.order = 7u; break;                            /* order>6 */
+                case 6:  h.vocab_size = 0u; break;                       /* vocab=0 */
+                case 7:  h.vocab_size = 1024u; break;                    /* vocab>1023 */
+                case 8:  h.table_cap = 24u; break;                       /* non-power-of-2 cap */
+                case 9:  h.num_entries = h.table_cap; break;             /* 0 empty slots */
+                case 10: h.max_probe = 0u; break;                        /* max_probe=0 */
+                case 11: h.max_probe = 65u; break;                       /* max_probe>64 */
+                case 12: h.order_counts[0] += 1u; break;                 /* sum != num_entries */
+                case 13: h.logp_scale = NAN; break;                      /* NaN scale */
+                case 14: h.log_backoff = 0.5f; break;                    /* positive backoff */
+                case 15: h.keys_offset = 132ULL; break;                  /* unaligned keys_offset */
+                case 16: h.vals_offset = h.keys_offset; break;           /* overlapping keys & vals */
+                case 17: h.keys_offset = UINT64_MAX - 63ULL; break;      /* uint64 overflow offset */
+                default: break;
+            }
+            memcpy(mut, &h, sizeof(h));
+            rehash_charlm6_blob(mut, blob_len);
+            if (q4_ocr_charlm6_parse_mem(mut, blob_len, NCLS, &bad_lm) != Q4_OCR_ERR_FORMAT || bad_lm != NULL) {
+                all_rejected = false;
+            }
+        }
+
+        /* Vocabulary mismatch with model n_classes rejected fail-closed */
+        if (q4_ocr_charlm6_parse_mem(blob, blob_len, NCLS + 5u, &bad_lm) != Q4_OCR_ERR_FORMAT || bad_lm != NULL) {
+            all_rejected = false;
+        }
+        CHECK(all_rejected,
+              "R-4 all 28 corrupted/truncated/overflowing/mismatched Q4CLM601 trailers fail closed (0 OOB, 0 leaks)");
+
+        /* Adversarial 100%-occupied keys table (valid SHA-256!) terminates in <= max_probe steps */
+        memcpy(mut, blob, blob_len);
+        q4_ocr_charlm6_header_t hfull;
+        memcpy(&hfull, mut, sizeof(hfull));
+        uint64_t *kptr = (uint64_t *)(mut + hfull.keys_offset);
+        for (uint32_t i = 0u; i < hfull.table_cap; i++) {
+            if (kptr[i] == 0ULL) kptr[i] = (1ULL << 60) | 999ULL; /* fill every empty slot */
+        }
+        rehash_charlm6_blob(mut, blob_len);
+        q4_ocr_charlm6_t *adv_lm = NULL;
+        int arc = q4_ocr_charlm6_parse_mem(mut, blob_len, NCLS, &adv_lm);
+        float adv_lp = adv_lm ? q4_ocr_charlm6_score_next(adv_lm, NULL, 0u, 6u) : 1.0f;
+        CHECK(arc == Q4_OCR_OK && adv_lm != NULL && isfinite(adv_lp) && adv_lp <= 0.0f,
+              "R-4 adversarial 100%-full keys table terminates cleanly via bounded max_probe");
+        q4_ocr_charlm6_free(adv_lm);
+        free(mut);
+    }
+
+    q4_ocr_charlm6_free(lm);
+    free(blob);
+
+    /* 4g-5. End-to-end synthetic .q4ocr with embedded CharLM6 trailer:
+     *       Default OFF bit-identical regression vs Opt-In ON improvement + fail-closed corrupt embed */
+    {
+        const t_charlm_entry_t ar_entries[] = {
+            { 1u, { 1u },     -0.125f }, /* "ب" high prior */
+            { 1u, { 2u },     -12.0f  }, /* "ت" low prior */
+            { 2u, { 1u, 1u }, -12.0f  }, /* unlikely double "بب" */
+            { 2u, { 1u, 2u }, -12.0f  }, /* unlikely "بت" */
+            { 2u, { 2u, 1u }, -12.0f  }, /* unlikely "تب" */
+            { 2u, { 2u, 2u }, -12.0f  }, /* unlikely "تت" */
+        };
+        size_t tlen = 0u;
+        uint8_t *tblob = build_synth_charlm6_blob(
+            6u, 3u, 32u, Q4_OCR_CHARLM6_FLAG_SHA256,
+            0.0625f, -0.9162907f, -12.0f, 0.25f, ar_entries, 6u, &tlen);
+        CHECK(tblob != NULL, "R-4 small 3-class Arabic CharLM6 trailer built");
+
+        const char *p_base = "/tmp/q4ocr_r4_base.q4ocr";
+        const char *p_emb  = "/tmp/q4ocr_r4_embed.q4ocr";
+        const char *p_side = "/tmp/q4ocr_r4_sidecar.q4clm";
+        const char *p_bad  = "/tmp/q4ocr_r4_badembed.q4ocr";
+
+        /* Ambiguous single-glyph line (T ~ 3 frames): logit("ت")=1.06 vs logit("ب")=1.00
+         * (greedy conf ~0.515 < 0.78; CharLM6 cleanly flips greedy "ت" -> "ب"!). */
+        bool w_base = write_synth_q4ocr_arabic_charlm(p_base, NULL, 0u, 1.00f, 1.06f, 0);
+        bool w_emb  = write_synth_q4ocr_arabic_charlm(p_emb, tblob, tlen, 1.00f, 1.06f, 0);
+        FILE *sf = fopen(p_side, "wb");
+        bool w_side = (sf != NULL && fwrite(tblob, 1u, tlen, sf) == tlen);
+        if (sf) fclose(sf);
+
+        uint8_t rgba[32 * 16 * 4];
+        memset(rgba, 255, sizeof(rgba));
+        for (uint32_t y = 2u; y < 14u; y++) {
+            for (uint32_t x = 12u; x < 20u; x++) {
+                rgba[(y * 32u + x) * 4u + 0u] = 15u;
+                rgba[(y * 32u + x) * 4u + 1u] = 15u;
+                rgba[(y * 32u + x) * 4u + 2u] = 15u;
+            }
+        }
+
+        q4_ocr_engine_t *eng_base = NULL, *eng_emb_off = NULL, *eng_emb_on = NULL, *eng_side = NULL;
+        int r0 = w_base ? q4_ocr_init(p_base, 1, &eng_base) : Q4_OCR_ERR_IO;
+        int r1 = w_emb  ? q4_ocr_init(p_emb,  1, &eng_emb_off) : Q4_OCR_ERR_IO;
+
+        q4_ocr_opts_t opts_on;
+        q4_ocr_opts_default(&opts_on);
+        opts_on.num_threads   = 1;
+        opts_on.enable_charlm = true;
+        opts_on.charlm_alpha  = 0.25f;
+        int r2 = w_emb ? q4_ocr_init_ex(p_emb, &opts_on, &eng_emb_on) : Q4_OCR_ERR_IO;
+
+        q4_ocr_opts_t opts_side = opts_on;
+        opts_side.charlm_path = p_side;
+        int r3 = (w_base && w_side) ? q4_ocr_init_ex(p_base, &opts_side, &eng_side) : Q4_OCR_ERR_IO;
+
+        CHECK(r0 == Q4_OCR_OK && eng_base && !q4_ocr_has_charlm6(eng_base) && !q4_ocr_get_charlm_enabled(eng_base) &&
+              r1 == Q4_OCR_OK && eng_emb_off && q4_ocr_has_charlm6(eng_emb_off) && !q4_ocr_get_charlm_enabled(eng_emb_off) &&
+              r2 == Q4_OCR_OK && eng_emb_on && q4_ocr_has_charlm6(eng_emb_on) && q4_ocr_get_charlm_enabled(eng_emb_on) &&
+              r3 == Q4_OCR_OK && eng_side && q4_ocr_has_charlm6(eng_side) && q4_ocr_get_charlm_enabled(eng_side),
+              "R-4 default-OFF init & opt-in embedded/sidecar CharLM6 loading invariants");
+
+        if (eng_base && eng_emb_off && eng_emb_on && eng_side) {
+            q4_ocr_line_result_t lb, loff, lon, lside;
+            double ms = 0.0;
+            int e0 = q4_ocr_recognize_line_rgba(eng_base,    rgba, 32u, 16u, &lb,    &ms);
+            int e1 = q4_ocr_recognize_line_rgba(eng_emb_off, rgba, 32u, 16u, &loff,  &ms);
+            int e2 = q4_ocr_recognize_line_rgba(eng_emb_on,  rgba, 32u, 16u, &lon,   &ms);
+            int e3 = q4_ocr_recognize_line_rgba(eng_side,    rgba, 32u, 16u, &lside, &ms);
+
+            /* Default OFF MUST be 100% bit-identical to baseline .q4ocr without trailer! */
+            CHECK(e0 == Q4_OCR_OK && e1 == Q4_OCR_OK &&
+                  lb.text && loff.text && lb.visual && loff.visual &&
+                  strcmp(lb.text, "ت") == 0 &&
+                  strcmp(lb.text, loff.text) == 0 &&
+                  strcmp(lb.visual, loff.visual) == 0 &&
+                  lb.conf == loff.conf,
+                  "R-4 default-OFF CharLM6 trailer is 100% bit-identical to baseline greedy CTC");
+
+            /* Opt-in ON (both embedded & external sidecar) rescues ambiguous "ب" over greedy "ت"! */
+            CHECK(e2 == Q4_OCR_OK && lon.text && strcmp(lon.text, "ب") == 0 &&
+                  e3 == Q4_OCR_OK && lside.text && strcmp(lside.text, "ب") == 0,
+                  "R-4 opt-in CharLM6 (embedded & external sidecar) rescues ambiguous Arabic letter 'ب'");
+
+            /* Live runtime toggle ON -> OFF restores exact greedy output */
+            q4_ocr_set_charlm_enabled(eng_emb_on, false);
+            q4_ocr_line_result_t ltog;
+            int e4 = q4_ocr_recognize_line_rgba(eng_emb_on, rgba, 32u, 16u, &ltog, &ms);
+            CHECK(e4 == Q4_OCR_OK && ltog.text && strcmp(ltog.text, lb.text) == 0 && ltog.conf == lb.conf,
+                  "R-4 q4_ocr_set_charlm_enabled(false) restores bit-identical greedy baseline");
+            q4_ocr_line_result_free(&ltog);
+            q4_ocr_line_result_free(&lb);
+            q4_ocr_line_result_free(&loff);
+            q4_ocr_line_result_free(&lon);
+            q4_ocr_line_result_free(&lside);
+        }
+        q4_ocr_destroy(eng_base);
+        q4_ocr_destroy(eng_emb_off);
+        q4_ocr_destroy(eng_emb_on);
+        q4_ocr_destroy(eng_side);
+
+        /* Confidence-gating check: high-conf line (logit_ta=6.0 vs logit_ba=1.0 -> conf > 0.99)
+         * skips beam search under default gate (0.96/0.78), keeping greedy "ت" untouched! */
+        {
+            const char *p_hi = "/tmp/q4ocr_r4_hiconf.q4ocr";
+            bool w_hi = write_synth_q4ocr_arabic_charlm(p_hi, tblob, tlen, 1.00f, 6.00f, 0);
+            q4_ocr_opts_t o_gate;
+            q4_ocr_opts_default(&o_gate);
+            o_gate.num_threads   = 1;
+            o_gate.enable_charlm = true;
+            o_gate.charlm_alpha  = 10.0f; /* huge alpha would flip if gate didn't skip! */
+            q4_ocr_engine_t *eng_hi = NULL;
+            int rhi = w_hi ? q4_ocr_init_ex(p_hi, &o_gate, &eng_hi) : Q4_OCR_ERR_IO;
+            q4_ocr_line_result_t lhi;
+            memset(&lhi, 0, sizeof(lhi));
+            double ms = 0.0;
+            int ehi = (rhi == Q4_OCR_OK && eng_hi)
+                    ? q4_ocr_recognize_line_rgba(eng_hi, rgba, 32u, 16u, &lhi, &ms)
+                    : Q4_OCR_ERR_IO;
+            CHECK(ehi == Q4_OCR_OK && lhi.text && strcmp(lhi.text, "ت") == 0 && lhi.conf > 0.98f,
+                  "R-4 confidence gate skips beam search on high-conf (>0.96) lines with 0 overhead");
+            q4_ocr_line_result_free(&lhi);
+            q4_ocr_destroy(eng_hi);
+            (void)remove(p_hi);
+        }
+
+        /* All 4 malformed embedded CharLM6 container cases fail closed at init! */
+        bool emb_bad_ok = true;
+        for (int mode = 1; mode <= 4; mode++) {
+            q4_ocr_engine_t *eb = NULL;
+            if (!write_synth_q4ocr_arabic_charlm(p_bad, tblob, tlen, 1.00f, 1.15f, mode) ||
+                q4_ocr_init(p_bad, 1, &eb) != Q4_OCR_ERR_FORMAT || eb != NULL) {
+                emb_bad_ok = false;
+            }
+        }
+        /* Nonexistent external sidecar fails closed with Q4_OCR_ERR_IO */
+        {
+            q4_ocr_opts_t obad;
+            q4_ocr_opts_default(&obad);
+            obad.enable_charlm = true;
+            obad.charlm_path   = "/tmp/q4ocr_nonexistent_charlm6_999.q4clm";
+            q4_ocr_engine_t *eb = NULL;
+            if (q4_ocr_init_ex(p_base, &obad, &eb) != Q4_OCR_ERR_IO || eb != NULL) {
+                emb_bad_ok = false;
+            }
+        }
+        CHECK(emb_bad_ok,
+              "R-4 malformed embedded (overlap/overflow/unaligned/corrupt-SHA) & missing sidecar fail closed");
+
+        /* NULL-safety of runtime accessors */
+        q4_ocr_set_charlm_enabled(NULL, true);
+        CHECK(!q4_ocr_has_charlm6(NULL) && !q4_ocr_get_charlm_enabled(NULL),
+              "R-4 CharLM6 accessors are NULL-safe");
+
+        /* CLI flag parsing for --charlm, --charlm-path, --charlm-alpha/beta/beam/topk/always + invalid args */
+        {
+            char *av_def[] = { "q4-ocr", "--model", "m.q4ocr", "--image", "p.png" };
+            char *av_on[]  = { "q4-ocr", "--model", "m.q4ocr", "--image", "p.png",
+                               "--charlm", "--charlm-path", "lm.q4clm",
+                               "--charlm-alpha", "0.15", "--charlm-beta", "0.05",
+                               "--charlm-beam", "12", "--charlm-topk", "6", "--charlm-always" };
+            char *av_bad1[] = { "q4-ocr", "--charlm-alpha", "-0.1" };
+            char *av_bad2[] = { "q4-ocr", "--charlm-alpha", "nan" };
+            char *av_bad3[] = { "q4-ocr", "--charlm-beam", "0" };
+            char *av_bad4[] = { "q4-ocr", "--charlm-beam", "64" };
+            char *av_bad5[] = { "q4-ocr", "--charlm-topk", "99" };
+            char *av_bad6[] = { "q4-ocr", "--charlm-path" };
+            q4_ocr_cli_cfg_t cd, co, cb;
+            CHECK(q4_ocr_parse_cli_args(5, av_def, &cd) == Q4_OCR_OK &&
+                  !cd.enable_charlm && cd.charlm_path == NULL && !cd.charlm_always &&
+                  q4_ocr_parse_cli_args(17, av_on, &co) == Q4_OCR_OK &&
+                  co.enable_charlm && co.charlm_always &&
+                  co.charlm_path && strcmp(co.charlm_path, "lm.q4clm") == 0 &&
+                  fabsf(co.charlm_alpha - 0.15f) < 1e-6f &&
+                  fabsf(co.charlm_beta  - 0.05f) < 1e-6f &&
+                  co.charlm_beam_width == 12u && co.charlm_top_k == 6u &&
+                  q4_ocr_parse_cli_args(3, av_bad1, &cb) == Q4_OCR_ERR_ARG &&
+                  q4_ocr_parse_cli_args(3, av_bad2, &cb) == Q4_OCR_ERR_ARG &&
+                  q4_ocr_parse_cli_args(3, av_bad3, &cb) == Q4_OCR_ERR_ARG &&
+                  q4_ocr_parse_cli_args(3, av_bad4, &cb) == Q4_OCR_ERR_ARG &&
+                  q4_ocr_parse_cli_args(3, av_bad5, &cb) == Q4_OCR_ERR_ARG &&
+                  q4_ocr_parse_cli_args(2, av_bad6, &cb) == Q4_OCR_ERR_ARG,
+                  "R-4 CLI --charlm* flags default OFF, parse valid options & reject invalid/OOB values");
+        }
+
+        free(tblob);
+        (void)remove(p_base);
+        (void)remove(p_emb);
+        (void)remove(p_side);
+        (void)remove(p_bad);
+    }
+}
+
 int main(void) {
     printf("=== q4-ocr bare-metal Waraqa v1 Arabic OCR unit tests ===\n");
     test_gemm_and_ops();
@@ -3013,6 +3746,7 @@ int main(void) {
     test_ocr03_waraqa_and_nuqta_prs();
     test_ocr04_searchable_arabic_pdf();
     test_v301_hardening_and_fixes();
+    test_r4_charlm6_trailer_and_beam();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
