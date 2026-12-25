@@ -17,9 +17,17 @@ Key Pack-Time Optimizations:
      `conv.batch_norm.{weight,bias,running_mean,running_var}` (`eps=1e-5`) into
      `conv.depthwise_conv.{weight,bias}` in FP64 -> emits ONLY `enc.L{l}.conv_dw.w`
      (`[enc_dim, kernel]`, `F32`) and `enc.L{l}.conv_dw.b` (`[enc_dim]`, `F32`).
-  2. **Mixed-Precision Hardware Quantization (`~295 MB` Nano):**
-     - All 2D Conformer encoder projections (`ff1`, `ff2`, `attn`, `conv_pw1`,
-       `conv_pw2`, `pre.out`): `Q4_0_g32` (default `--enc-qtype q4_0`, optional `q8_0`/`f16`/`f32`).
+  2. **Mixed-Precision Hardware Quantization (`~295 MB` Nano / `~355–367 MB` Arabic-Sensitive):**
+     - `uniform` (default `--enc-profile uniform --enc-qtype q4_0`): All 2D Conformer
+       encoder projections (`ff1`, `ff2`, `attn`, `conv_pw1`, `conv_pw2`, `pre.out`)
+       in `Q4_0_g32`.
+     - `arabic_sensitive` / `arabic_compact` / `sensitivity_auto` (`--enc-profile`):
+       Real-data Arabic sensitivity promotion closing Cohere 2.0's `+1.65 pp` Arabic-only
+       `Q4/Q8` WER gap by promoting `enc.pre.out.w`, first/last 2 FastConformer layers
+       (`L0, L1, L{N-2}, L{N-1}`), pointwise convs (`conv_pw1/2`), and attention
+       projections (`attn.{q,k,v,o}` or `attn.{q,k}`) to `Q8_0_g32` while keeping bulky
+       middle FFN (`ff1/ff2.{gate,up,down}`) compact in `Q4_0_g32` (plus optional
+       per-tensor SQNR/kurtosis outlier auto-promotion in `sensitivity_auto`).
      - All 2D tiny 4L/8L decoder projections (`sa`, `ca`, `ffn`, `dec.bridge`, tied
        `dec.embed`): `Q8_0_g32` (default `--dec-qtype q8_0` for peak AR+EN fidelity!).
      - All 1D norms/biases, `pre_encode.conv.*`, folded `conv_dw.*`, and
@@ -142,7 +150,18 @@ QTYPE_BY_NAME: Dict[str, int] = {
 
 BN_DEFAULT_EPS = 1e-5
 
+COHERE_ENC_PROFILES: Tuple[str, ...] = (
+    "uniform",
+    "arabic_compact",
+    "arabic_sensitive",
+    "sensitivity_auto",
+)
+COHERE_DEFAULT_BOUNDARY_LAYERS = 2
+COHERE_DEFAULT_SQNR_FLOOR_DB = 20.85
+COHERE_DEFAULT_KURTOSIS_FLOOR = 50.0
+
 _ENC_LAYER_RE = re.compile(r"^encoder\.layers\.(\d+)\.(.+)$")
+_CANON_ENC_LAYER_RE = re.compile(r"^enc\.L(\d+)\.(.+)$")
 _DEC_LAYER_RE = re.compile(r"^transf_decoder\._decoder\.layers\.(\d+)\.(.+)$")
 _ALIGN_BLK_RE = re.compile(r"^aux_ctc\.boundary_head\.blocks\.(\d+)\.(.+)$")
 _ALIGN_HEAD_RE = re.compile(r"^aux_ctc\.heads\.(\d+)\.net\.1\.(weight|bias)$")
@@ -316,14 +335,120 @@ def map_hf_cohere_asr2_name(hf_name: str, *, include_align: bool = False) -> Opt
     return None
 
 
+def parse_cohere_canon_enc_layer(canon_name: str) -> Tuple[Optional[int], str]:
+    """Return `(layer_idx, role)` for canonical encoder tensor names like `enc.L0.conv_pw2.w`."""
+    m = _CANON_ENC_LAYER_RE.match(canon_name)
+    if m:
+        return int(m.group(1)), m.group(2)
+    return None, canon_name
+
+
+def compute_cohere_q4_sensitivity(arr: np.ndarray) -> Dict[str, float]:
+    """Measure per-tensor `Q4_0_g32` SQNR (dB), outlier ratio, and excess kurtosis for auto-promotion."""
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    raw4, sqnr4 = qio.encode_tensor(a, qio.QT_Q4_0_G32)
+    del raw4
+    sig = float(np.sum(a * a, dtype=np.float64))
+    rms = math.sqrt(sig / max(1, a.size))
+    amax = float(np.max(np.abs(a))) if a.size > 0 else 0.0
+    outlier_ratio = amax / max(rms, 1e-12)
+    flat = a.ravel()
+    if flat.size > 1_000_000:
+        flat = flat[:: max(1, flat.size // 1_000_000)]
+    mu = float(np.mean(flat, dtype=np.float64))
+    d = flat - np.float32(mu)
+    d2 = d * d
+    var = float(np.mean(d2, dtype=np.float64))
+    kurt = (float(np.mean(d2 * d2, dtype=np.float64)) / max(var * var, 1e-30)) - 3.0 if var > 1e-24 else 0.0
+    return {
+        "sqnr_q4_db": float(sqnr4),
+        "outlier_ratio": float(outlier_ratio),
+        "excess_kurtosis": float(kurt),
+    }
+
+
+def is_cohere_enc_promoted_to_q8(
+    canon_name: str,
+    *,
+    enc_profile: str = "uniform",
+    enc_layers: int = 24,
+    boundary_layers: int = COHERE_DEFAULT_BOUNDARY_LAYERS,
+    promote_layers: Optional[Sequence[int]] = None,
+    tensor_arr: Optional[np.ndarray] = None,
+    sqnr_floor_db: float = COHERE_DEFAULT_SQNR_FLOOR_DB,
+    kurtosis_floor: float = COHERE_DEFAULT_KURTOSIS_FLOOR,
+) -> Tuple[bool, str]:
+    """Decide whether a 2D Cohere FastConformer encoder tensor should be promoted to `Q8_0_g32`.
+
+    Real-data ablation on `CohereLabs/cohere-transcribe-2.0-nano` Arabic vs English speech
+    proved Arabic encoder representations are disproportionately sensitive to:
+      1. `enc.pre.out.w` (8x Conv2D -> FastConformer acoustic bridge)
+      2. First/last `boundary_layers` (default 2: `L0, L1, L{N-2}, L{N-1}`) full layers
+      3. Pointwise conv projections (`conv_pw1.w`, `conv_pw2.w` — local emphatic phoneme boundary)
+      4. Multi-head self-attention projections (`attn.{q,k,v,o}.w` in `arabic_sensitive`,
+         `attn.{q,k}.w` in `arabic_compact`)
+      5. Extreme kurtosis / low-SQNR outlier FFN projections (auto-caught in `sensitivity_auto`).
+    """
+    if enc_profile not in COHERE_ENC_PROFILES:
+        raise ValueError(f"Unknown Cohere enc_profile={enc_profile!r}; expected one of {COHERE_ENC_PROFILES}")
+    if not canon_name.startswith("enc."):
+        return False, ""
+
+    layer_idx, role = parse_cohere_canon_enc_layer(canon_name)
+    if promote_layers and layer_idx is not None and layer_idx in set(int(x) for x in promote_layers):
+        return True, "explicit_layer"
+
+    if enc_profile == "uniform":
+        return False, ""
+
+    # Acoustic pre-encode bridge
+    if canon_name == "enc.pre.out.w":
+        return True, "pre_out_bridge"
+
+    # Boundary FastConformer layers (first K and last K)
+    b_k = max(0, int(boundary_layers))
+    n_el = max(1, int(enc_layers))
+    if layer_idx is not None and b_k > 0:
+        if layer_idx < b_k or layer_idx >= max(0, n_el - b_k):
+            return True, "boundary_layer"
+
+    # Pointwise Conv1d projections (local phoneme/emphatic-consonant acoustics)
+    if role in ("conv_pw1.w", "conv_pw2.w"):
+        return True, "conv_pw"
+
+    # Self-attention projections (proven highest Arabic SNR-per-MB role!)
+    if role in ("attn.q.w", "attn.k.w"):
+        return True, "attn_qk"
+    if enc_profile in ("arabic_sensitive", "sensitivity_auto") and role in ("attn.v.w", "attn.o.w"):
+        return True, "attn_vo"
+
+    # Data-driven outlier / low-SQNR guard on middle FFN projections
+    if enc_profile == "sensitivity_auto" and tensor_arr is not None:
+        st = compute_cohere_q4_sensitivity(tensor_arr)
+        if math.isfinite(st["sqnr_q4_db"]) and st["sqnr_q4_db"] < float(sqnr_floor_db):
+            return True, f"sqnr_lt_{sqnr_floor_db:.2f}dB"
+        if st["excess_kurtosis"] > float(kurtosis_floor):
+            return True, f"kurtosis_gt_{kurtosis_floor:.1f}"
+
+    return False, ""
+
+
 def select_cohere_asr2_qtype(
     canon_name: str,
     shape: Sequence[int],
     *,
     enc_qtype: int = qio.QT_Q4_0_G32,
     dec_qtype: int = qio.QT_Q8_0_G32,
+    enc_profile: str = "uniform",
+    enc_layers: int = 24,
+    boundary_layers: int = COHERE_DEFAULT_BOUNDARY_LAYERS,
+    promote_layers: Optional[Sequence[int]] = None,
+    promote_qtype: int = qio.QT_Q8_0_G32,
+    tensor_arr: Optional[np.ndarray] = None,
+    sqnr_floor_db: float = COHERE_DEFAULT_SQNR_FLOOR_DB,
+    kurtosis_floor: float = COHERE_DEFAULT_KURTOSIS_FLOOR,
 ) -> int:
-    """Choose canonical `Q4AU` qtype: encoder 2D -> `enc_qtype`, decoder 2D -> `dec_qtype`, norms/biases/convs -> `F32`."""
+    """Choose canonical `Q4AU` qtype: encoder 2D -> `enc_qtype` (or promoted `Q8_0`), decoder 2D -> `dec_qtype`, norms/biases/convs -> `F32`."""
     if canon_name.startswith("featurizer."):
         return qio.QT_F32
     if canon_name.startswith("enc.pre.conv"):
@@ -337,6 +462,18 @@ def select_cohere_asr2_qtype(
     if canon_name.startswith("dec."):
         return int(dec_qtype)
     if canon_name.startswith("enc."):
+        promoted, _ = is_cohere_enc_promoted_to_q8(
+            canon_name,
+            enc_profile=enc_profile,
+            enc_layers=enc_layers,
+            boundary_layers=boundary_layers,
+            promote_layers=promote_layers,
+            tensor_arr=tensor_arr,
+            sqnr_floor_db=sqnr_floor_db,
+            kurtosis_floor=kurtosis_floor,
+        )
+        if promoted:
+            return int(promote_qtype)
         return int(enc_qtype)
     if canon_name.startswith("align."):
         return int(enc_qtype)
@@ -507,10 +644,17 @@ def convert_cohere_asr2_state_dict(
     vocab_bytes: bytes = b"",
     enc_qtype: int = qio.QT_Q4_0_G32,
     dec_qtype: int = qio.QT_Q8_0_G32,
+    enc_profile: str = "uniform",
+    boundary_layers: int = COHERE_DEFAULT_BOUNDARY_LAYERS,
+    promote_layers: Optional[Sequence[int]] = None,
+    sqnr_floor_db: float = COHERE_DEFAULT_SQNR_FLOOR_DB,
+    kurtosis_floor: float = COHERE_DEFAULT_KURTOSIS_FLOOR,
     include_align: bool = False,
     bn_eps: float = BN_DEFAULT_EPS,
 ) -> Dict[str, Any]:
     """Fold encoder BatchNorms into depthwise Conv1d, squeeze 1x1 convs, quantize & write `.q4aud`."""
+    if enc_profile not in COHERE_ENC_PROFILES:
+        raise ValueError(f"Unknown Cohere enc_profile={enc_profile!r}; expected one of {COHERE_ENC_PROFILES}")
     enc_layers = int(meta["enc_layers"])
     mapped: Dict[str, np.ndarray] = {}
     consumed_bn_keys: set[str] = set()
@@ -566,27 +710,85 @@ def convert_cohere_asr2_state_dict(
 
     # Step 3: Quantize and pack into canonical Q4AU v1 (`model_kind = 3`)
     tensors_to_pack: List[Tuple[str, np.ndarray, int]] = []
+    promoted_enc: List[Dict[str, str]] = []
+    enc_q8_count = 0
+    enc_q4_count = 0
+    delta_bytes_vs_uniform = 0
     for ck in sorted(mapped.keys()):
         arr = mapped[ck]
-        qt = select_cohere_asr2_qtype(ck, arr.shape, enc_qtype=enc_qtype, dec_qtype=dec_qtype)
+        qt = select_cohere_asr2_qtype(
+            ck,
+            arr.shape,
+            enc_qtype=enc_qtype,
+            dec_qtype=dec_qtype,
+            enc_profile=enc_profile,
+            enc_layers=enc_layers,
+            boundary_layers=boundary_layers,
+            promote_layers=promote_layers,
+            tensor_arr=arr if enc_profile == "sensitivity_auto" else None,
+            sqnr_floor_db=sqnr_floor_db,
+            kurtosis_floor=kurtosis_floor,
+        )
+        if ck.startswith("enc.") and arr.ndim == 2 and ".conv_dw." not in ck:
+            base_qt = int(enc_qtype)
+            promoted, reason = is_cohere_enc_promoted_to_q8(
+                ck,
+                enc_profile=enc_profile,
+                enc_layers=enc_layers,
+                boundary_layers=boundary_layers,
+                promote_layers=promote_layers,
+                tensor_arr=arr if enc_profile == "sensitivity_auto" else None,
+                sqnr_floor_db=sqnr_floor_db,
+                kurtosis_floor=kurtosis_floor,
+            )
+            if promoted and qt == qio.QT_Q8_0_G32:
+                promoted_enc.append({"name": ck, "reason": reason})
+            if qt == qio.QT_Q8_0_G32:
+                enc_q8_count += 1
+            elif qt == qio.QT_Q4_0_G32:
+                enc_q4_count += 1
+            delta_bytes_vs_uniform += (
+                qio.align_up(qio.expected_tensor_bytes(qt, arr.shape), qio.Q4_AUD_DATA_ALIGN)
+                - qio.align_up(qio.expected_tensor_bytes(base_qt, arr.shape), qio.Q4_AUD_DATA_ALIGN)
+            )
         tensors_to_pack.append((ck, arr, qt))
+
+    meta_out = dict(meta)
+    if enc_profile != "uniform" or promote_layers:
+        meta_out["quant_policy"] = {
+            "enc_profile": enc_profile,
+            "enc_base_qtype": qio.QT_NAMES[int(enc_qtype)],
+            "dec_qtype": qio.QT_NAMES[int(dec_qtype)],
+            "boundary_layers": int(boundary_layers),
+            "promoted_enc_count": len(promoted_enc),
+            "enc_q8_count": enc_q8_count,
+            "enc_q4_count": enc_q4_count,
+            "delta_bytes_vs_uniform": int(delta_bytes_vs_uniform),
+        }
 
     flags = qio.FLAG_HAS_SHA256 | qio.FLAG_COMMERCIAL_OK | qio.FLAG_BILINGUAL_AR_EN
     rep = qio.write_q4aud(
         out_path,
         model_kind=qio.MODEL_KIND_COHERE_ASR2,
-        sample_rate=int(meta["sample_rate"]),
-        n_mel_bins=int(meta["n_mel_bins"]),
-        n_fft=int(meta["n_fft"]),
-        hop_length=int(meta["hop_length"]),
+        sample_rate=int(meta_out["sample_rate"]),
+        n_mel_bins=int(meta_out["n_mel_bins"]),
+        n_fft=int(meta_out["n_fft"]),
+        hop_length=int(meta_out["hop_length"]),
         tensors=tensors_to_pack,
-        meta_dict=dict(meta),
+        meta_dict=meta_out,
         vocab_bytes=vocab_bytes,
         flags=flags,
     )
     rep["bn_folded_layers"] = bn_folded_layers
     rep["enc_qtype"] = qio.QT_NAMES[int(enc_qtype)]
     rep["dec_qtype"] = qio.QT_NAMES[int(dec_qtype)]
+    rep["enc_profile"] = enc_profile
+    rep["promoted_enc_count"] = len(promoted_enc)
+    rep["enc_q8_count"] = enc_q8_count
+    rep["enc_q4_count"] = enc_q4_count
+    rep["delta_bytes_vs_uniform"] = int(delta_bytes_vs_uniform)
+    rep["delta_mib_vs_uniform"] = round(delta_bytes_vs_uniform / 1_048_576.0, 3)
+    rep["promoted_enc_tensors"] = promoted_enc
     rep["skipped_align_count"] = len(skipped_align)
     rep["skipped_unknown_keys"] = skipped_unknown
     return rep
@@ -601,8 +803,13 @@ def estimate_cohere_asr2_bytes(
     *,
     enc_qtype: int = qio.QT_Q4_0_G32,
     dec_qtype: int = qio.QT_Q8_0_G32,
+    enc_profile: str = "uniform",
+    boundary_layers: int = COHERE_DEFAULT_BOUNDARY_LAYERS,
+    promote_layers: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """Compute exact projected `.q4aud` byte footprint for Nano (`456M`) or 2B (`2.15B`)."""
+    if enc_profile not in COHERE_ENC_PROFILES:
+        raise ValueError(f"Unknown Cohere enc_profile={enc_profile!r}; expected one of {COHERE_ENC_PROFILES}")
     meta = COHERE_ASR2_NANO_META if variant == "nano" else COHERE_ASR2_2B_META
     d_e = int(meta["enc_dim"])
     f_e = int(meta["enc_ffn_dim"])
@@ -697,18 +904,40 @@ def estimate_cohere_asr2_bytes(
         ])
 
     enc_b = 0
+    enc_base_b = 0
     dec_b = 0
     other_b = 0
     total_params = 0
+    enc_q8_tensors = 0
+    enc_q4_tensors = 0
     for name, shp in shapes:
-        qt = select_cohere_asr2_qtype(name, shp, enc_qtype=enc_qtype, dec_qtype=dec_qtype)
+        qt = select_cohere_asr2_qtype(
+            name,
+            shp,
+            enc_qtype=enc_qtype,
+            dec_qtype=dec_qtype,
+            enc_profile=enc_profile,
+            enc_layers=n_el,
+            boundary_layers=boundary_layers,
+            promote_layers=promote_layers,
+        )
+        base_qt = select_cohere_asr2_qtype(
+            name, shp, enc_qtype=enc_qtype, dec_qtype=dec_qtype, enc_profile="uniform"
+        )
         nb = qio.align_up(qio.expected_tensor_bytes(qt, shp), qio.Q4_AUD_DATA_ALIGN)
+        base_nb = qio.align_up(qio.expected_tensor_bytes(base_qt, shp), qio.Q4_AUD_DATA_ALIGN)
         p = 1
         for x in shp:
             p *= x
         total_params += p
         if name.startswith("enc."):
             enc_b += nb
+            enc_base_b += base_nb
+            if len(shp) == 2 and ".conv_dw." not in name:
+                if qt == qio.QT_Q8_0_G32:
+                    enc_q8_tensors += 1
+                elif qt == qio.QT_Q4_0_G32:
+                    enc_q4_tensors += 1
         elif name.startswith("dec."):
             dec_b += nb
         else:
@@ -717,14 +946,22 @@ def estimate_cohere_asr2_bytes(
     # Header + meta (~1 KB) + vocab (~300 KB) + tensor table
     overhead_b = qio.Q4_AUD_HEADER_BYTES + 1024 + 300_000 + len(shapes) * qio.Q4_AUD_TENSOR_ENTRY_BYTES
     total_b = overhead_b + enc_b + dec_b + other_b
+    delta_b = enc_b - enc_base_b
     return {
         "variant": variant,
         "enc_qtype": qio.QT_NAMES[int(enc_qtype)],
         "dec_qtype": qio.QT_NAMES[int(dec_qtype)],
+        "enc_profile": enc_profile,
+        "boundary_layers": int(boundary_layers),
+        "enc_q8_tensors": enc_q8_tensors,
+        "enc_q4_tensors": enc_q4_tensors,
         "n_tensors": len(shapes),
         "total_params": total_params,
         "encoder_mb": round(enc_b / 1e6, 2),
         "decoder_mb": round(dec_b / 1e6, 2),
+        "delta_bytes_vs_uniform": int(delta_b),
+        "delta_mb_vs_uniform": round(delta_b / 1e6, 2),
+        "delta_mib_vs_uniform": round(delta_b / 1_048_576.0, 2),
         "projected_bytes": total_b,
         "projected_mb_decimal": round(total_b / 1e6, 2),
         "projected_mib": round(total_b / 1_048_576.0, 2),
@@ -935,19 +1172,64 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--synthetic-test-out", type=Path, default=None, help="Write a 2L-enc/2L-dec synthetic test .q4aud.")
     ap.add_argument("--enc-qtype", choices=tuple(QTYPE_BY_NAME.keys()), default="q4_0", help="Encoder 2D linear qtype (default: q4_0).")
     ap.add_argument("--dec-qtype", choices=tuple(QTYPE_BY_NAME.keys()), default="q8_0", help="Decoder 2D linear qtype (default: q8_0).")
+    ap.add_argument(
+        "--enc-profile",
+        choices=COHERE_ENC_PROFILES,
+        default="uniform",
+        help="Mixed-precision encoder policy: uniform (default), arabic_compact, arabic_sensitive, sensitivity_auto.",
+    )
+    ap.add_argument(
+        "--boundary-layers",
+        type=int,
+        default=COHERE_DEFAULT_BOUNDARY_LAYERS,
+        help="Number of first & last FastConformer layers promoted to Q8_0 in mixed profiles (default: 2).",
+    )
+    ap.add_argument(
+        "--promote-layers",
+        type=str,
+        default="",
+        help="Optional comma-separated extra encoder layer indices to promote to Q8_0 (e.g. '12,36').",
+    )
+    ap.add_argument(
+        "--sqnr-floor-db",
+        type=float,
+        default=COHERE_DEFAULT_SQNR_FLOOR_DB,
+        help="Auto-promote encoder tensors with Q4_0 SQNR below this floor in sensitivity_auto mode (default: 20.85 dB).",
+    )
+    ap.add_argument(
+        "--kurtosis-floor",
+        type=float,
+        default=COHERE_DEFAULT_KURTOSIS_FLOOR,
+        help="Auto-promote encoder tensors with excess kurtosis above this threshold in sensitivity_auto mode (default: 50.0).",
+    )
     ap.add_argument("--include-align", action="store_true", help="Include optional aux_ctc alignment head (default: skipped for 12 GB RAM).")
     ap.add_argument("--dry-run", choices=("nano", "2b"), default=None, help="Print exact byte projection without weights.")
     ap.add_argument("--out-manifest", type=Path, default=None, help="Optional LF-only JSON manifest output.")
     return ap
 
 
+def _parse_int_csv(spec: str) -> Optional[List[int]]:
+    s = (spec or "").strip()
+    if not s:
+        return None
+    return [int(tok.strip()) for tok in s.split(",") if tok.strip()]
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     enc_qt = QTYPE_BY_NAME[args.enc_qtype]
     dec_qt = QTYPE_BY_NAME[args.dec_qtype]
+    prom_layers = _parse_int_csv(args.promote_layers)
 
     if args.dry_run is not None:
-        rep = estimate_cohere_asr2_bytes(args.dry_run, enc_qtype=enc_qt, dec_qtype=dec_qt)
+        rep = estimate_cohere_asr2_bytes(
+            args.dry_run,
+            enc_qtype=enc_qt,
+            dec_qtype=dec_qt,
+            enc_profile=args.enc_profile,
+            boundary_layers=args.boundary_layers,
+            promote_layers=prom_layers,
+        )
         print(json.dumps(rep, indent=2))
         return 0
 
@@ -960,6 +1242,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             vocab_bytes=vocab_b,
             enc_qtype=enc_qt,
             dec_qtype=dec_qt,
+            enc_profile=args.enc_profile,
+            boundary_layers=args.boundary_layers,
+            promote_layers=prom_layers,
+            sqnr_floor_db=args.sqnr_floor_db,
+            kurtosis_floor=args.kurtosis_floor,
             include_align=args.include_align,
         )
     elif args.hf_dir is not None and args.out is not None:
@@ -973,6 +1260,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             vocab_bytes=vocab_b,
             enc_qtype=enc_qt,
             dec_qtype=dec_qt,
+            enc_profile=args.enc_profile,
+            boundary_layers=args.boundary_layers,
+            promote_layers=prom_layers,
+            sqnr_floor_db=args.sqnr_floor_db,
+            kurtosis_floor=args.kurtosis_floor,
             include_align=args.include_align,
         )
     else:

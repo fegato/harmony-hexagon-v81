@@ -45,6 +45,7 @@ import convert_cohere_asr2_q4aud as cohere_conv  # noqa: E402
 import convert_qwen3_asr_q4aud as asr_conv  # noqa: E402
 import convert_silma_tts_q4aud as tts_conv  # noqa: E402
 import q4aud_io as qio  # noqa: E402
+from test_audio_quant_mixed import TestAudioMixedPrecisionQuant  # noqa: E402,F401
 
 
 class TestQ4AudConverters(unittest.TestCase):
