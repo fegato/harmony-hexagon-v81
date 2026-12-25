@@ -94,6 +94,7 @@ Q4_MODEL_FLAG_HAS_SPLIT_BA = 1 << 10
 Q4_TFLAG_PAGE_ALIGNED = 1 << 4
 Q4_TFLAG_ODIRECT_STREAM = 1 << 5
 Q4_TFLAG_PROMOTED_F32 = 1 << 6
+Q4_TFLAG_NORM_PLUS_ONE = 1 << 9
 
 Q4_EFLAG_FWHT_GATE_UP = 1 << 4
 Q4_EFLAG_FWHT_DOWN = 1 << 5
@@ -849,6 +850,17 @@ class _SourceSafetensorsLookup:
     def has_key(self, key: str) -> bool:
         return key in self._weight_map
 
+    def peek_meta(self, key: str) -> Tuple[str, Tuple[int, ...]]:
+        """Read `(dtype, shape)` from the safetensors header only without loading payload bytes."""
+        assert self.root is not None
+        sfile = self._weight_map[key]
+        sh = self._shards.get(sfile)
+        if sh is None:
+            sh = PureSafetensorsShard(self.root / sfile)
+            self._shards[sfile] = sh
+        ent = sh.entries[key]
+        return ent.dtype, tuple(ent.shape)
+
     def read_exact(self, key: str) -> Tuple[bytes, str, Tuple[int, ...]]:
         assert self.root is not None
         sfile = self._weight_map[key]
@@ -1172,7 +1184,7 @@ def _project_dense_entry_bytes(
         dt = rec["dtype"]
     else:
         assert source_lookup is not None
-        _raw, dt, sh_t = source_lookup.read_exact(tname)
+        dt, sh_t = source_lookup.peek_meta(tname)
         shape = [int(x) for x in sh_t]
 
     if slice_tag is not None:
@@ -2101,6 +2113,8 @@ def _pack_standalone(
         d0, d1, d2, d3 = enc["dims"]
         po = enc["plane_off"]
         ps = enc["plane_size"]
+        fwht_bs_u16 = int(enc["fwht_block_size"])
+        fwht_bs_u16 = fwht_bs_u16 if fwht_bs_u16 > 1 else 0
         struct.pack_into(
             _TDESC_FMT,
             traw,
@@ -2109,8 +2123,8 @@ def _pack_standalone(
             d0, d1, d2, d3,
             po[0], po[1], po[2], po[3], po[4], po[5],
             ps[0], ps[1], ps[2], ps[3], ps[4], ps[5],
-            enc["fwht_block_size"], enc["flags"], rcrc, enc["region_hint"],
-            enc["tid"], enc["layer_id"], enc["qtype"], 0,
+            enc["flags"], 0, rcrc, enc["region_hint"],
+            enc["tid"], enc["layer_id"], enc["qtype"], fwht_bs_u16,
             enc["layout_mode"], enc["n_dims"], enc["n_planes"], enc["scale_dtype"],
             enc["group_size"], 0, *([0] * 15),
         )
@@ -2455,6 +2469,7 @@ def _verify_ftq2_blob_at(
     label: str,
     banned: set[str],
     issues: List[str],
+    expected_fwht_block_size: Optional[int] = None,
 ) -> Optional[str]:
     cname = FITQ2_QT_TO_NAME.get(expected_qtype)
     if cname is None:
@@ -2467,7 +2482,13 @@ def _verify_ftq2_blob_at(
     if mh[0] != Q4_FITQ2_MAT_MAGIC or mh[1] != Q4_FITQ2_MAT_VERSION:
         issues.append(f"{label} bad FTQ2 magic/ver: {mh[0]:#x}/{mh[1]}")
         return cname
-    cid, flg, a8b, _ri, _ro, nr, nc, _unit_f, centre_f, tw, toff, soff, ioff, ooff, tb, res = mh[2:]
+    cid, flg, a8b, ri, _ro, nr, nc, _unit_f, centre_f, tw, toff, soff, ioff, ooff, tb, res = mh[2:]
+    if expected_fwht_block_size is not None:
+        exp_fbs = int(ri) if int(ri) > 1 else 0
+        if int(expected_fwht_block_size) != exp_fbs:
+            issues.append(
+                f"{label} td.fwht_block_size={expected_fwht_block_size} != FTQ2 rot_in-derived {exp_fbs} (rot_in={ri})"
+            )
     if Q4_QT_HVX_FITQ2_BASE + cid != expected_qtype:
         issues.append(f"{label} FTQ2 code_id={cid} != qtype={expected_qtype}")
     if (flg & Q4_FITQ2_FLAG_SROW_FP32) == 0:
@@ -2559,20 +2580,55 @@ def verify_fitq2_q4rm(
             for ti in range(tcnt):
                 td = struct.unpack_from(_TDESC_FMT, traw, ti * 128)
                 t_fo, t_bs = td[0], td[1]
-                t_crc = td[20]
-                t_tid, t_lid, t_qt = td[22], td[23], td[24]
+                t_flags, t_fseed, t_crc, _t_rhint = td[18], td[19], td[20], td[21]
+                t_tid, t_lid, t_qt, t_fwht_bs = td[22], td[23], td[24], td[25]
                 t_lm = td[26]
                 present_tids.add((t_lid, t_tid))
                 if t_fo + t_bs > fsz:
                     issues.append(f"tensor {ti} (L={t_lid}, tid={t_tid}) overflows file")
                     continue
                 if t_lm == Q4_LAYOUT_HVX_FITQ2_32:
+                    if t_fseed != 0:
+                        issues.append(f"dense FTQ2 tensor {ti} (L={t_lid}, tid={t_tid}) non-zero fwht_seed={t_fseed}")
+                    if t_tid != Q4_TID_TOKEN_EMBD and (t_flags & Q4_TFLAG_ODIRECT_STREAM) != 0:
+                        issues.append(
+                            f"dense FTQ2 tensor {ti} (L={t_lid}, tid={t_tid}) erroneously tagged Q4_TFLAG_ODIRECT_STREAM (flags={t_flags:#x})"
+                        )
+                    if (t_flags & Q4_TFLAG_NORM_PLUS_ONE) != 0:
+                        issues.append(
+                            f"dense FTQ2 tensor {ti} (L={t_lid}, tid={t_tid}) erroneously tagged Q4_TFLAG_NORM_PLUS_ONE (flags={t_flags:#x})"
+                        )
                     cname = _verify_ftq2_blob_at(
-                        f, t_fo, t_bs, t_qt, f"dense tensor {ti} (L={t_lid}, tid={t_tid})", banned, issues
+                        f, t_fo, t_bs, t_qt, f"dense tensor {ti} (L={t_lid}, tid={t_tid})", banned, issues,
+                        expected_fwht_block_size=t_fwht_bs,
                     )
                     if cname is not None:
                         dense_qtype_hist[cname] = dense_qtype_hist.get(cname, 0) + 1
                     dense_ftq2_checked += 1
+                if t_tid == Q4_TID_TOKEN_EMBD:
+                    req_emb_flags = Q4_TFLAG_PAGE_ALIGNED | Q4_TFLAG_ODIRECT_STREAM
+                    if (t_flags & req_emb_flags) != req_emb_flags:
+                        issues.append(
+                            f"embed_tokens tensor {ti} missing PAGE_ALIGNED|ODIRECT_STREAM (flags={t_flags:#x})"
+                        )
+                    if t_fseed != 0 or t_fwht_bs != 0:
+                        issues.append(
+                            f"embed_tokens tensor {ti} invalid fwht_seed={t_fseed} or fwht_block_size={t_fwht_bs}"
+                        )
+                elif t_tid == Q4_TID_OUTPUT_LM_HEAD:
+                    if (t_flags & Q4_TFLAG_PAGE_ALIGNED) == 0:
+                        issues.append(f"lm_head tensor {ti} missing Q4_TFLAG_PAGE_ALIGNED (flags={t_flags:#x})")
+                elif require_complete_trunk:
+                    if t_fseed != 0:
+                        issues.append(f"standalone tensor {ti} (L={t_lid}, tid={t_tid}) non-zero fwht_seed={t_fseed}")
+                    if t_qt == Q4_QT_F32 and (td[27] == 1 or t_tid in (Q4_TID_SSM_CONV1D, Q4_TID_PLE_CONV1D)) and (t_flags & Q4_TFLAG_PROMOTED_F32) == 0:
+                        issues.append(
+                            f"F32 norm/1D/conv1d tensor {ti} (L={t_lid}, tid={t_tid}) missing Q4_TFLAG_PROMOTED_F32 (flags={t_flags:#x})"
+                        )
+                    if t_lm != Q4_LAYOUT_HVX_FITQ2_32 and t_fwht_bs != 0:
+                        issues.append(
+                            f"non-FTQ2 tensor {ti} (L={t_lid}, tid={t_tid}) non-zero fwht_block_size={t_fwht_bs}"
+                        )
                 if sample_crc and t_crc != 0 and (ti % max(1, int(crc_stride)) == 0 or ti == tcnt - 1):
                     f.seek(t_fo)
                     if (zlib.crc32(f.read(t_bs)) & 0xFFFFFFFF) != t_crc:
@@ -3121,10 +3177,10 @@ def _build_synthetic_full_trunk_qwen4_exp_records(
             _add_exact("model.language_model.layers.1.ple.conv1d.weight", 1, "norms", rng.standard_normal((hidden, 1, 4)).astype(np.float32) * 0.1)
             _add_exact("model.language_model.layers.1.ple.norm_conv.weight", 1, "norms", np.zeros((hidden,), dtype=np.float32))
 
-        # Router + Shared expert
+        # Router + Shared expert (gate_proj uses rot_in=32 to exercise non-trivial td.fwht_block_size!)
         _add_exact(f"model.language_model.layers.{lid}.mlp.gate.weight", lid, "router", rng.standard_normal((n_experts, hidden)).astype(np.float32) * 0.1)
         _add_exact(f"model.language_model.layers.{lid}.mlp.shared_expert_gate.weight", lid, "router", rng.standard_normal((1, hidden)).astype(np.float32) * 0.1)
-        _add_packed(f"model.language_model.layers.{lid}.mlp.shared_expert.gate_proj.weight", lid, "core", inter, hidden, "fq4", None, r_in=1)
+        _add_packed(f"model.language_model.layers.{lid}.mlp.shared_expert.gate_proj.weight", lid, "core", inter, hidden, "fq4", f"L{lid}.in.mlp", r_in=32)
         _add_packed(f"model.language_model.layers.{lid}.mlp.shared_expert.up_proj.weight", lid, "core", inter, hidden, "fq4", None, r_in=1)
         _add_packed(f"model.language_model.layers.{lid}.mlp.shared_expert.down_proj.weight", lid, "core", hidden, inter, "fq4", None, r_in=1)
 

@@ -684,10 +684,23 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
         self.assertIn("--scale-mult 3 --pack-mode single-doc", res_dry.stdout)
         self.assertNotIn("--personalize", res_dry.stdout)
         self.assertIn("train_codistill_v5.py", res_dry.stdout)
+        self.assertIn("--v7-bilingual", res_dry.stdout)
+        self.assertIn("best_wise_ft_hf", res_dry.stdout)
+        self.assertNotIn("best_hf", res_dry.stdout)
         self.assertIn("--static-size 60000", res_dry.stdout)
         self.assertIn("frspec_vocab_perm_65536.q4vp", res_dry.stdout)
         self.assertNotIn("--m-static", res_dry.stdout)
         self.assertNotIn("--out-q4vp", res_dry.stdout)
+
+        res_oall = subprocess.run(
+            prefix + [bash_path, "--only", "4", "--run-oall-v2", "--dry-run"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res_oall.returncode, 0, f"Stage 4 OALL v2 dry-run failed: {res_oall.stderr}")
+        self.assertIn("eval_qwen4_lm_eval.py", res_oall.stdout)
+        self.assertIn("--mode harmony", res_oall.stdout)
+        self.assertIn("--q4rm", res_oall.stdout)
+        self.assertNotIn("--model hf", res_oall.stdout)
 
         res_venus = subprocess.run(
             prefix + [bash_path, "--base-model", "inclusionAI/Agent-Venus-35BA3B", "--only", "0", "--dry-run"],
@@ -963,14 +976,54 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
                     tmap[(td[23], td[22])] = td
                 # Verify Gemma norm folded (+1.0 -> all 1.0), direct ssm_norm stayed 1.0 (NOT 2.0!), ssm_a < 0!
                 td_hc_n = tmap[(0, p2q.Q4_TID_HC_ATTN_NORM)]
+                self.assertEqual(td_hc_n[18], p2q.Q4_TFLAG_PROMOTED_F32)
+                self.assertEqual(td_hc_n[19], 0)
+                self.assertEqual(td_hc_n[25], 0)
                 f.seek(td_hc_n[0])
                 np.testing.assert_allclose(np.frombuffer(f.read(td_hc_n[1]), dtype="<f4"), 1.0)
                 td_ssm_n = tmap[(0, p2q.Q4_TID_SSM_NORM)]
+                self.assertEqual(td_ssm_n[18], p2q.Q4_TFLAG_PROMOTED_F32)
+                self.assertEqual(td_ssm_n[19], 0)
+                self.assertEqual(td_ssm_n[25], 0)
                 f.seek(td_ssm_n[0])
                 np.testing.assert_allclose(np.frombuffer(f.read(td_ssm_n[1]), dtype="<f4"), 1.0)
                 td_ssm_a = tmap[(0, p2q.Q4_TID_SSM_A)]
                 f.seek(td_ssm_a[0])
                 self.assertTrue(np.all(np.frombuffer(f.read(td_ssm_a[1]), dtype="<f4") < 0.0))
+
+                # Exact q4_tensor_desc_t ABI field layout assertions (flags @18, fwht_seed @19, fwht_block_size @25)!
+                td_shexp_g = tmap[(0, p2q.Q4_TID_FFN_GATE_SHEXP)]
+                self.assertEqual(td_shexp_g[18], 0, "rot_in=32 must NOT leak into td.flags (Q4_TFLAG_ODIRECT_STREAM)!")
+                self.assertEqual(td_shexp_g[19], 0)
+                self.assertEqual(td_shexp_g[25], 32)
+
+                td_qkv = tmap[(0, p2q.Q4_TID_GDN_QKV)]
+                self.assertEqual(td_qkv[18], 0, "rot_in=1 must NOT leak into td.flags (Q4_QMODE_TWOS_COMP)!")
+                self.assertEqual(td_qkv[19], 0)
+                self.assertEqual(td_qkv[25], 0)
+
+                td_lm = tmap[(p2q.Q4_LAYER_GLOBAL, p2q.Q4_TID_OUTPUT_LM_HEAD)]
+                self.assertEqual(td_lm[18], p2q.Q4_TFLAG_PAGE_ALIGNED)
+                self.assertEqual(td_lm[19], 0)
+                self.assertEqual(td_lm[25], 0)
+
+                td_emb = tmap[(p2q.Q4_LAYER_GLOBAL, p2q.Q4_TID_TOKEN_EMBD)]
+                self.assertEqual(td_emb[18], p2q.Q4_TFLAG_PAGE_ALIGNED | p2q.Q4_TFLAG_ODIRECT_STREAM)
+                self.assertEqual(td_emb[19], 0)
+                self.assertEqual(td_emb[25], 0)
+
+            # Verify _SourceSafetensorsLookup.peek_meta reads header metadata without payload I/O
+            src_dir = tdp / "src_bf16"
+            src_dir.mkdir()
+            dt_payload = np.ones(16, dtype="<f4").tobytes()
+            sf_hdr = json.dumps({
+                "model.language_model.layers.0.linear_attn.dt_bias": {
+                    "dtype": "F32", "shape": [16], "data_offsets": [0, len(dt_payload)]
+                }
+            }).encode("utf-8")
+            (src_dir / "model.safetensors").write_bytes(struct.pack("<Q", len(sf_hdr)) + sf_hdr + dt_payload)
+            slook = p2q._SourceSafetensorsLookup(src_dir)
+            self.assertEqual(slook.peek_meta("model.language_model.layers.0.linear_attn.dt_bias"), ("F32", (16,)))
 
             # P2-1: Optional "shard" key allowed on single-shard checkpoint, rejected on multi-shard!
             d_single = tdp / "single_opt_shard"

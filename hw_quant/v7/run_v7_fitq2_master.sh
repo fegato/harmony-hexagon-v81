@@ -1088,7 +1088,7 @@ if should_run "2"; then
     if [[ "${DRAFTER_PACK_METHOD}" != "w4" || "${DRY_RUN}" -eq 1 || ! -f "${DRAFTER_Q4D_OUT}" ]]; then
       PACK_DF_CMD=(
         "${PYTHON_BIN}" "${HARMONY_REPO}/tools/pack_dflash2_v5_gsq.py"
-        --drafter-dir "${DRAFTER_WORK_DIR}/best_hf"
+        --drafter-dir "${DRAFTER_WORK_DIR}/best_wise_ft_hf"
         --model-dir "${MODEL_DIR}"
         --fitq-repo "${FITQ_REPO}"
         --fitq-model-dir "${FITQ2_OUT_DIR}"
@@ -1243,12 +1243,51 @@ if should_run "4"; then
     log "[Stage 4] Already complete; skipping."
   else
     # 4A: Optional native OALL v2 Arabic benchmark hook (`#1916`: MBZUAI/ArabicMMLU, asas-ai/AraTrust,
-    #     lsadouk1111/ArabFuncBench, Omartificial-Intelligence-Space/Arabic-gsm8k test split)
+    #     lsadouk1111/ArabFuncBench, Omartificial-Intelligence-Space/Arabic-gsm8k test split) routed
+    #     through Harmony's `.q4rm` dequant bridge (`eval_qwen4_lm_eval.py --mode harmony`), fail-closed!
     if [[ "${RUN_OALL_V2_EVAL}" -eq 1 ]]; then
-      log "[Stage 4A | OALL v2] Running native Arabic benchmarks (${OALL_V2_TASKS}) ..."
+      log "[Stage 4A | OALL v2] Running native Arabic benchmarks via Harmony .q4rm bridge (${OALL_V2_TASKS}) ..."
+      OALL_LM_OUT="${EVAL_OALL_V2_JSON%.json}.lm_eval.json"
+      OALL_EVAL_SCRIPT="${HARMONY_REPO}/tools/hf_intelligence_eval/eval_qwen4_lm_eval.py"
+      # Map OALL v2 logical task names to lm_eval-registered task IDs (pass through custom lm_eval tasks)
+      OALL_LM_TASKS=""
+      IFS=',' read -ra _oall_arr <<< "${OALL_V2_TASKS}"
+      for _t in "${_oall_arr[@]}"; do
+        _t="${_t// /}"
+        case "${_t}" in
+          ""|aratrust|arabfuncbench|arabic_gsm8k) ;;
+          *) OALL_LM_TASKS="${OALL_LM_TASKS:+${OALL_LM_TASKS},}${_t}" ;;
+        esac
+      done
+      if [[ -z "${OALL_LM_TASKS}" ]]; then
+        OALL_LM_TASKS="arabicmmlu"
+      fi
+      if [[ "${DRY_RUN}" -eq 0 ]]; then
+        [[ -f "${OALL_EVAL_SCRIPT}" ]] || { echo "ERROR: missing Harmony lm_eval bridge: ${OALL_EVAL_SCRIPT}" >&2; exit 1; }
+        [[ -f "${FINAL_Q4RM}" ]] || { echo "ERROR: missing packed .q4rm for Stage 4A OALL v2 eval: ${FINAL_Q4RM}" >&2; exit 1; }
+      fi
+      OALL_CMD=(
+        "${PYTHON_BIN}" "${OALL_EVAL_SCRIPT}"
+        --mode harmony
+        --hf-dir "${MODEL_DIR}"
+        --q4rm "${FINAL_Q4RM}"
+        --fitq-repo "${FITQ_REPO}"
+        --tasks "${OALL_LM_TASKS}"
+        --out "${OALL_LM_OUT}"
+      )
+      if [[ -n "${ENGRAM_Q4E2}" ]]; then
+        OALL_CMD+=(--q4e2 "${ENGRAM_Q4E2}")
+      fi
+      run_cmd "${OALL_CMD[@]}"
       run_cmd "${PYTHON_BIN}" -c '
-import json, pathlib, subprocess, sys
-model_dir_s, tasks_csv, out_json_s = sys.argv[1:4]
+import json, pathlib, sys
+q4rm_s, hf_dir_s, tasks_csv, lm_tasks_csv, lm_out_s, out_json_s = sys.argv[1:7]
+lm_out_p = pathlib.Path(lm_out_s)
+if not lm_out_p.is_file():
+    raise SystemExit(f"ERROR: OALL v2 evaluator did not produce expected output: {lm_out_p}")
+lm_payload = json.loads(lm_out_p.read_text(encoding="utf-8"))
+if not isinstance(lm_payload.get("results"), dict) or not lm_payload["results"]:
+    raise SystemExit(f"ERROR: OALL v2 evaluator output missing non-empty results: {lm_out_p}")
 datasets_manifest = {
     "arabicmmlu": {"hf_repo": "MBZUAI/ArabicMMLU", "lm_eval_task": "arabicmmlu"},
     "aratrust": {"hf_repo": "asas-ai/AraTrust", "license": "MIT"},
@@ -1256,16 +1295,19 @@ datasets_manifest = {
     "arabic_gsm8k": {"hf_repo": "Omartificial-Intelligence-Space/Arabic-gsm8k", "split": "test", "license": "MIT"},
 }
 requested = [t.strip() for t in tasks_csv.split(",") if t.strip()]
-rep = {"model": model_dir_s, "requested_tasks": requested, "benchmarks": {k: datasets_manifest.get(k, {}) for k in requested}}
-lm_tasks = [datasets_manifest[k]["lm_eval_task"] for k in requested if k in datasets_manifest and "lm_eval_task" in datasets_manifest[k]]
-if lm_tasks:
-    cmd = ["lm_eval", "--model", "hf", "--model_args", f"pretrained={model_dir_s},trust_remote_code=True", "--tasks", ",".join(lm_tasks), "--batch_size", "1", "--output_path", str(pathlib.Path(out_json_s).with_suffix(".lm_eval.json"))]
-    rep["lm_eval_cmd"] = cmd
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    rep["lm_eval_rc"] = r.returncode
+rep = {
+    "mode": "harmony",
+    "q4rm": q4rm_s,
+    "hf_dir": hf_dir_s,
+    "requested_tasks": requested,
+    "lm_eval_tasks": [t.strip() for t in lm_tasks_csv.split(",") if t.strip()],
+    "benchmarks": {k: datasets_manifest.get(k, {}) for k in requested},
+    "lm_eval_results": lm_payload["results"],
+    "lm_eval_report_path": str(lm_out_p),
+}
 pathlib.Path(out_json_s).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8", newline="\n")
 print(json.dumps(rep, indent=2))
-' "${FITQ2_OUT_DIR}" "${OALL_V2_TASKS}" "${EVAL_OALL_V2_JSON}"
+' "${FINAL_Q4RM}" "${MODEL_DIR}" "${OALL_V2_TASKS}" "${OALL_LM_TASKS}" "${OALL_LM_OUT}" "${EVAL_OALL_V2_JSON}"
     fi
 
     # 4B: Phase E Agentic / CUA / Office RTL / Safety / Efficiency / Anti-Leakage Gate
