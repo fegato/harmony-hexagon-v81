@@ -3881,6 +3881,66 @@ static void test_v302_perf_roofline_and_disk_kv_cache(void) {
         unlink(p_bpe_h);
         CHECK(ok_h, "T12h bpe_load_blob handles '\"merges\"' inside vocab array and diacritized Arabic cleanly");
     }
+
+    /* T12i: Malformed Cohere2 dec.lm_head shape guards (n_dims<2 / dims[0]!=vocab / dims[1]!=dec_dim) */
+    {
+        const char *p_bad_lm = "/tmp/test_v302_coh2_bad_lm.q4aud";
+        const uint32_t bad_cases[3][3] = {
+            { 1u, 1024u,  0u }, /* n_dims=1 -> dims[1]==0 (same 1024 elems, passes file_open) */
+            { 2u,   32u, 32u }, /* dims[0]=32 != vocab=16, dims[1]=32 != dec_dim=64 */
+            { 2u,    8u,128u }, /* dims[0]=8  != vocab=16, dims[1]=128 != dec_dim=64 */
+        };
+        int16_t pcm_1s[16000];
+        for (size_t i = 0u; i < 16000u; i++) {
+            pcm_1s[i] = (int16_t)(8000.0 * sin(2.0 * 3.14159265358979323846 * 440.0 * (double)i / 16000.0));
+        }
+        bool all_rejected = true;
+        for (int ci = 0; ci < 3; ci++) {
+            if (!build_mini_cohere2_q4aud(p_bad_lm)) { all_rejected = false; break; }
+            FILE *fp = fopen(p_bad_lm, "r+b");
+            if (!fp) { all_rejected = false; break; }
+            q4_audio_header_t hdr;
+            bool patched = false;
+            if (fread(&hdr, 1u, sizeof(hdr), fp) == sizeof(hdr) && hdr.n_tensors > 0u) {
+                for (uint32_t ti = 0u; ti < hdr.n_tensors; ti++) {
+                    const long off = (long)(hdr.tensor_table_off + (uint64_t)ti * sizeof(q4_audio_tensor_entry_t));
+                    q4_audio_tensor_entry_t te;
+                    if (fseek(fp, off, SEEK_SET) != 0) break;
+                    if (fread(&te, 1u, sizeof(te), fp) != sizeof(te)) break;
+                    if (strcmp(te.name, "dec.embed") == 0) {
+                        te.n_dims  = bad_cases[ci][0];
+                        te.dims[0] = bad_cases[ci][1];
+                        te.dims[1] = bad_cases[ci][2];
+                        te.dims[2] = 0u;
+                        te.dims[3] = 0u;
+                        if (fseek(fp, off, SEEK_SET) == 0 &&
+                            fwrite(&te, 1u, sizeof(te), fp) == sizeof(te)) {
+                            patched = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            fclose(fp);
+            if (!patched) { all_rejected = false; break; }
+
+            q4_asr_ctx_t *ah = NULL;
+            char err_b[128] = {0};
+            if (q4_asr_open(p_bad_lm, false, 2, &ah, err_b, sizeof(err_b)) != Q4_AUD_OK || !ah) {
+                all_rejected = false;
+                break;
+            }
+            q4_asr_result_t res;
+            memset(&res, 0, sizeof(res));
+            int trc = q4_asr_transcribe_pcm16(ah, pcm_1s, 16000u, 16000u, "en", &res);
+            q4_asr_result_free(&res);
+            q4_asr_close(ah);
+            if (trc != Q4_AUD_ERR_FORMAT) all_rejected = false;
+        }
+        unlink(p_bad_lm);
+        CHECK(all_rejected,
+              "T12i Cohere2 dec.lm_head fails closed (ERR_FORMAT) on n_dims<2 & mismatched dims[0]/dims[1]");
+    }
 }
 
 int main(void) {

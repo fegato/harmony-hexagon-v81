@@ -1473,13 +1473,19 @@ static int audar_qwen2_forward_batch(const q4_tts_audar_ctx_t *ctx,
             rc = Q4_AUD_ERR_NOTFOUND;
             break;
         }
-        if (M == 1u && L->q_w->dims[1] == D && L->k_w->dims[1] == D && L->v_w->dims[1] == D) {
+        if (L->q_w->dims[0] != Q_DIM || L->q_w->dims[1] != D ||
+            L->k_w->dims[0] != KV_DIM || L->k_w->dims[1] != D ||
+            L->v_w->dims[0] != KV_DIM || L->v_w->dims[1] != D) {
+            rc = Q4_AUD_ERR_FORMAT;
+            break;
+        }
+        if (M == 1u) {
             /* Single activation quantize + single thread-pool barrier for Q+K+V */
             q4_aud_gemv_multi3(L->q_data, L->q_w->qtype, L->q_w->dims[0], L->q_b, q_buf,
                                L->k_data, L->k_w->qtype, L->k_w->dims[0], L->k_b, k_buf,
                                L->v_data, L->v_w->qtype, L->v_w->dims[0], L->v_b, v_buf,
                                D, xn, ctx->n_threads);
-        } else if (M > 1u && L->q_w->dims[1] == D && L->k_w->dims[1] == D && L->v_w->dims[1] == D) {
+        } else {
             /* Shared-A packing across Q+K+V prefill projections (3x fewer A-packs!) */
             const uint8_t *w_qkv[3] = { L->q_data, L->k_data, L->v_data };
             const uint32_t qt_qkv[3] = { L->q_w->qtype, L->k_w->qtype, L->v_w->qtype };
@@ -1487,13 +1493,6 @@ static int audar_qwen2_forward_batch(const q4_tts_audar_ctx_t *ctx,
             const float   *b_qkv[3]  = { L->q_b, L->k_b, L->v_b };
             float         *y_qkv[3]  = { q_buf, k_buf, v_buf };
             q4_aud_gemm_multi(3u, w_qkv, qt_qkv, n_qkv, b_qkv, y_qkv, M, D, xn, ctx->n_threads);
-        } else {
-            rc = audar_linear_cached(L->q_w, L->q_data, L->q_b, xn, q_buf, M, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
-            rc = audar_linear_cached(L->k_w, L->k_data, L->k_b, xn, k_buf, M, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
-            rc = audar_linear_cached(L->v_w, L->v_data, L->v_b, xn, v_buf, M, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
         }
 
         q4_aud_apply_rope_neox(q_buf, M, pos0, H, HD, c->llm_rope_theta);
@@ -2319,8 +2318,8 @@ static bool audar_vkv_try_load(const q4_tts_audar_ctx_t *ctx,
     }
 
     bool io_ok = audar_read_all_fd(fd, k_buf, kv_bytes) && audar_read_all_fd(fd, v_buf, kv_bytes);
-    close(fd);
     if (!io_ok) {
+        close(fd);
         free(k_buf); free(v_buf);
         (void)unlink(path);
         return false;
@@ -2329,11 +2328,15 @@ static bool audar_vkv_try_load(const q4_tts_audar_ctx_t *ctx,
     uint8_t dig[32];
     audar_vkv_compute_payload_sha256(&hdr, k_buf, v_buf, kv_bytes, dig);
     if (!audar_ct_eq32(dig, hdr.payload_sha256)) {
+        close(fd);
         free(k_buf); free(v_buf);
         (void)unlink(path); /* fail-closed self-heal on 1-bit corruption */
         return false;
     }
 
+    /* Refresh mtime on verified DISK-HIT via O_NOFOLLOW fd for true LRU eviction */
+    (void)futimens(fd, NULL);
+    close(fd);
     *out_k = k_buf;
     *out_v = v_buf;
     return true;
@@ -3468,7 +3471,7 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
     /* Allocate ONE reusable M=1 decode scratch workspace for the entire autoregressive loop */
     audar_llm_ws_t dec_ws;
     memset(&dec_ws, 0, sizeof(dec_ws));
-    if (rc == Q4_AUD_OK && (te_sph->dims[0] != n_sph_rows || te_sph->dims[1] != c->llm_hidden)) {
+    if (rc == Q4_AUD_OK && (te_sph->n_dims < 2u || te_sph->dims[0] != n_sph_rows || te_sph->dims[1] != c->llm_hidden)) {
         rc = Q4_AUD_ERR_FORMAT;
     }
     if (rc == Q4_AUD_OK && !audar_llm_ws_alloc(&dec_ws, c, 1u, max_seq, ctx->n_threads)) {

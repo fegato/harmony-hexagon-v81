@@ -890,18 +890,18 @@ static int coh2_run_encoder_swiglu_cached(const q4_audio_tensor_entry_t *gate_w,
         gate_w->n_dims < 2u || up_w->n_dims < 2u || down_w->n_dims < 2u) {
         return Q4_AUD_ERR_NOTFOUND;
     }
-    if (gate_w->dims[1] == D && up_w->dims[1] == D) {
+    if (gate_w->dims[0] != FFN || gate_w->dims[1] != D ||
+        up_w->dims[0]   != FFN || up_w->dims[1]   != D ||
+        down_w->dims[0] != D   || down_w->dims[1] != FFN) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    {
         const uint8_t *w_gu[2]  = { gate_data, up_data };
         const uint32_t qt_gu[2] = { gate_w->qtype, up_w->qtype };
         const uint32_t n_gu[2]  = { gate_w->dims[0], up_w->dims[0] };
         const float   *b_gu[2]  = { gate_b, up_b };
         float         *y_gu[2]  = { gate_buf, up_buf };
         q4_aud_gemm_multi(2u, w_gu, qt_gu, n_gu, b_gu, y_gu, T, D, x_norm, n_threads);
-    } else {
-        int rc = coh2_linear_cached(gate_w, gate_data, gate_b, x_norm, gate_buf, T, n_threads);
-        if (rc != Q4_AUD_OK) return rc;
-        rc = coh2_linear_cached(up_w, up_data, up_b, x_norm, up_buf, T, n_threads);
-        if (rc != Q4_AUD_OK) return rc;
     }
 
     const size_t n_inter = (size_t)T * FFN;
@@ -1110,20 +1110,19 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
             rc = Q4_AUD_ERR_NOTFOUND;
             break;
         }
-        if (L->attn_q_w->dims[1] == D && L->attn_k_w->dims[1] == D && L->attn_v_w->dims[1] == D) {
+        if (L->attn_q_w->dims[0] != D || L->attn_q_w->dims[1] != D ||
+            L->attn_k_w->dims[0] != D || L->attn_k_w->dims[1] != D ||
+            L->attn_v_w->dims[0] != D || L->attn_v_w->dims[1] != D) {
+            rc = Q4_AUD_ERR_FORMAT;
+            break;
+        }
+        {
             const uint8_t *w_qkv[3]  = { L->attn_q_data, L->attn_k_data, L->attn_v_data };
             const uint32_t qt_qkv[3] = { L->attn_q_w->qtype, L->attn_k_w->qtype, L->attn_v_w->qtype };
             const uint32_t n_qkv[3]  = { L->attn_q_w->dims[0], L->attn_k_w->dims[0], L->attn_v_w->dims[0] };
             const float   *b_qkv[3]  = { NULL, NULL, NULL };
             float         *y_qkv[3]  = { q_buf, k_buf, v_buf };
             q4_aud_gemm_multi(3u, w_qkv, qt_qkv, n_qkv, b_qkv, y_qkv, T, D, xn, ctx->n_threads);
-        } else {
-            rc = coh2_linear_cached(L->attn_q_w, L->attn_q_data, NULL, xn, q_buf, T, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
-            rc = coh2_linear_cached(L->attn_k_w, L->attn_k_data, NULL, xn, k_buf, T, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
-            rc = coh2_linear_cached(L->attn_v_w, L->attn_v_data, NULL, xn, v_buf, T, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
         }
 
         if (L->attn_q_norm) coh2_rmsnorm_per_head(q_buf, L->attn_q_norm, T, H, HD, eps);
@@ -1373,19 +1372,16 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
             rc = Q4_AUD_ERR_NOTFOUND;
             break;
         }
-        if (L->sa_q_w->dims[1] == D && L->sa_k_w->dims[1] == D && L->sa_v_w->dims[1] == D) {
-            q4_aud_gemv_multi3(L->sa_q_data, L->sa_q_w->qtype, L->sa_q_w->dims[0], NULL, q,
-                               L->sa_k_data, L->sa_k_w->qtype, L->sa_k_w->dims[0], NULL, k,
-                               L->sa_v_data, L->sa_v_w->qtype, L->sa_v_w->dims[0], NULL, v,
-                               D, xn, ctx->n_threads);
-        } else {
-            rc = coh2_linear_cached(L->sa_q_w, L->sa_q_data, NULL, xn, q, 1u, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
-            rc = coh2_linear_cached(L->sa_k_w, L->sa_k_data, NULL, xn, k, 1u, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
-            rc = coh2_linear_cached(L->sa_v_w, L->sa_v_data, NULL, xn, v, 1u, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
+        if (L->sa_q_w->dims[0] != D || L->sa_q_w->dims[1] != D ||
+            L->sa_k_w->dims[0] != dc->sa_kv_dim || L->sa_k_w->dims[1] != D ||
+            L->sa_v_w->dims[0] != dc->sa_kv_dim || L->sa_v_w->dims[1] != D) {
+            rc = Q4_AUD_ERR_FORMAT;
+            break;
         }
+        q4_aud_gemv_multi3(L->sa_q_data, L->sa_q_w->qtype, L->sa_q_w->dims[0], NULL, q,
+                           L->sa_k_data, L->sa_k_w->qtype, L->sa_k_w->dims[0], NULL, k,
+                           L->sa_v_data, L->sa_v_w->qtype, L->sa_v_w->dims[0], NULL, v,
+                           D, xn, ctx->n_threads);
 
         if (L->sa_q_norm) coh2_rmsnorm_per_head(q, L->sa_q_norm, 1u, H, HD, eps);
         if (L->sa_k_norm) coh2_rmsnorm_per_head(k, L->sa_k_norm, 1u, KV_SA, HD, eps);
@@ -1972,18 +1968,18 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
             rc = Q4_AUD_ERR_NOTFOUND;
             break;
         }
-        if (L->ca_k_w->dims[1] == c->dec_dim && L->ca_v_w->dims[1] == c->dec_dim) {
+        if (L->ca_k_w->dims[0] != ca_kv_d || L->ca_k_w->dims[1] != c->dec_dim ||
+            L->ca_v_w->dims[0] != ca_kv_d || L->ca_v_w->dims[1] != c->dec_dim) {
+            rc = Q4_AUD_ERR_FORMAT;
+            break;
+        }
+        {
             const uint8_t *w_kv[2]  = { L->ca_k_data, L->ca_v_data };
             const uint32_t qt_kv[2] = { L->ca_k_w->qtype, L->ca_v_w->qtype };
             const uint32_t n_kv[2]  = { L->ca_k_w->dims[0], L->ca_v_w->dims[0] };
             const float   *b_kv[2]  = { NULL, NULL };
             float         *y_kv[2]  = { ck, cv };
             q4_aud_gemm_multi(2u, w_kv, qt_kv, n_kv, b_kv, y_kv, T_enc, c->dec_dim, enc_proj, ctx->n_threads);
-        } else {
-            rc = coh2_linear_cached(L->ca_k_w, L->ca_k_data, NULL, enc_proj, ck, T_enc, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
-            rc = coh2_linear_cached(L->ca_v_w, L->ca_v_data, NULL, enc_proj, cv, T_enc, ctx->n_threads);
-            if (rc != Q4_AUD_OK) break;
         }
         if (L->ca_k_norm) {
             coh2_rmsnorm_per_head(ck, L->ca_k_norm, T_enc, c->dec_ca_kv_heads, c->dec_head_dim, c->rms_norm_eps);
@@ -1998,6 +1994,10 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     if (!emb_te || !lm_te || !cc->dec_lm_data) {
         free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc);
         return Q4_AUD_ERR_NOTFOUND;
+    }
+    if (lm_te->n_dims < 2u || lm_te->dims[0] != c->vocab_size || lm_te->dims[1] != c->dec_dim) {
+        free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc);
+        return Q4_AUD_ERR_FORMAT;
     }
 
     coh2_dec_ws_t dec_ws;
