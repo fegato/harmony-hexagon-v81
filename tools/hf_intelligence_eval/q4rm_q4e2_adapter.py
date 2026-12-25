@@ -125,6 +125,120 @@ def _get_lib(lib_path: str | Path | None = None):
             ctypes.POINTER(ctypes.c_float),
         ]
         lib.q4_bridge_dequant_q4e2_rows.restype = ctypes.c_int
+
+        # Optional FITQ 2.0 C11 exports (backward-compatible if older .so is loaded)
+        if hasattr(lib, "q4_bridge_fitq2_code_id_by_name"):
+            lib.q4_bridge_fitq2_code_id_by_name.argtypes = [ctypes.c_char_p]
+            lib.q4_bridge_fitq2_code_id_by_name.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_code_info.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.q4_bridge_fitq2_code_info.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_ring_words.argtypes = [ctypes.c_int, ctypes.c_uint32]
+            lib.q4_bridge_fitq2_ring_words.restype = ctypes.c_uint32
+
+            lib.q4_bridge_fitq2_check_pad_bits.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_uint32,
+            ]
+            lib.q4_bridge_fitq2_check_pad_bits.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_decode_ring.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_int8),
+            ]
+            lib.q4_bridge_fitq2_decode_ring.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_decode_tile32_lane.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_int8),
+            ]
+            lib.q4_bridge_fitq2_decode_tile32_lane.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_dequant_packed.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_float,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.q4_bridge_fitq2_dequant_packed.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_dequant_packedrow.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint16),
+                ctypes.c_float,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.q4_bridge_fitq2_dequant_packedrow.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_dequant_plain8.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.q4_bridge_fitq2_dequant_plain8.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_quantize_a8.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_int8),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_int32),
+            ]
+            lib.q4_bridge_fitq2_quantize_a8.restype = ctypes.c_int
+
+            lib.q4_bridge_fitq2_dot_row_factored_f32.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_int8),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.q4_bridge_fitq2_dot_row_factored_f32.restype = ctypes.c_int
         _LIB = lib
     return _LIB
 
