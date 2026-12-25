@@ -66,46 +66,46 @@ typedef enum q4_effort_tier {
 
 /* =========================================================================
  * Triggered Cue Bitmask (for auditability, telemetry, and Pareto analysis)
+ * Defined as uint64_t macros rather than enum constants for strict ISO C11
+ * -Wpedantic portability (enumerators are restricted to int before C23).
  * ========================================================================= */
 
-enum {
-    Q4_EFFORT_CUE_NONE              = 0ULL,
-    /* Fail-upward hard cues (any bit in Q4_EFFORT_HARD_CUE_MASK -> >= HIGH) */
-    Q4_EFFORT_CUE_MATH_SYMBOL       = (1ULL << 0),  /* Unicode/LaTeX/ASCII arithmetic */
-    Q4_EFFORT_CUE_MATH_KEYWORD      = (1ULL << 1),  /* solve/prove/calculate/equation */
-    Q4_EFFORT_CUE_CODE_BLOCK        = (1ULL << 2),  /* fenced ``` or inline/raw code syntax */
-    Q4_EFFORT_CUE_CODE_DEBUG        = (1ULL << 3),  /* debug/bug/crash/stacktrace/UB */
-    Q4_EFFORT_CUE_CODE_COMPLEX_ARCH = (1ULL << 4),  /* concurrency/lock-free/distributed/algo */
-    Q4_EFFORT_CUE_NEGATION          = (1ULL << 5),  /* not/never/without/except/لا/بدون/إلا */
-    Q4_EFFORT_CUE_MULTIHOP          = (1ULL << 6),  /* multi-step/constraints/why/compare/puzzle */
-    Q4_EFFORT_CUE_ARABIC_REASONING  = (1ULL << 7),  /* أثبت/احسب/حلل/قارن/لماذا/كود/خطأ برمجي */
-    Q4_EFFORT_CUE_DOMAIN_NUANCE     = (1ULL << 8),  /* legal/medical/financial/Arabic rhetoric */
-    Q4_EFFORT_CUE_MULTI_TOOL_PLAN   = (1ULL << 9),  /* multi-tool agentic plan or loop */
-    Q4_EFFORT_CUE_AMBIGUITY         = (1ULL << 10), /* empty/NULL/underspecified/no fast-path */
-    Q4_EFFORT_CUE_MALFORMED_UTF8    = (1ULL << 11), /* invalid UTF-8 byte sequence */
-    Q4_EFFORT_CUE_LONG_CONTEXT      = (1ULL << 12), /* long prompt or multi-question block */
-    Q4_EFFORT_CUE_MULTI_QUESTION    = (1ULL << 13), /* >= 2 distinct questions / numbered parts */
-    Q4_EFFORT_CUE_MULTIMODAL_HARD   = (1ULL << 14), /* multimodal + analytical query */
+#define Q4_EFFORT_CUE_NONE              ((uint64_t)0ULL)
+/* Fail-upward hard cues (any bit in Q4_EFFORT_HARD_CUE_MASK -> >= HIGH) */
+#define Q4_EFFORT_CUE_MATH_SYMBOL       ((uint64_t)1ULL << 0)  /* Unicode/LaTeX/ASCII arithmetic */
+#define Q4_EFFORT_CUE_MATH_KEYWORD      ((uint64_t)1ULL << 1)  /* solve/prove/calculate/equation */
+#define Q4_EFFORT_CUE_CODE_BLOCK        ((uint64_t)1ULL << 2)  /* fenced ``` or inline/raw code syntax */
+#define Q4_EFFORT_CUE_CODE_DEBUG        ((uint64_t)1ULL << 3)  /* debug/bug/crash/stacktrace/UB */
+#define Q4_EFFORT_CUE_CODE_COMPLEX_ARCH ((uint64_t)1ULL << 4)  /* concurrency/lock-free/distributed/algo */
+#define Q4_EFFORT_CUE_NEGATION          ((uint64_t)1ULL << 5)  /* not/never/without/except/لا/بدون/إلا */
+#define Q4_EFFORT_CUE_MULTIHOP          ((uint64_t)1ULL << 6)  /* multi-step/constraints/why/compare/puzzle */
+#define Q4_EFFORT_CUE_ARABIC_REASONING  ((uint64_t)1ULL << 7)  /* أثبت/احسب/حلل/قارن/لماذا/كود/خطأ برمجي */
+#define Q4_EFFORT_CUE_DOMAIN_NUANCE     ((uint64_t)1ULL << 8)  /* legal/medical/financial/Arabic rhetoric */
+#define Q4_EFFORT_CUE_MULTI_TOOL_PLAN   ((uint64_t)1ULL << 9)  /* multi-tool agentic plan or loop */
+#define Q4_EFFORT_CUE_AMBIGUITY         ((uint64_t)1ULL << 10) /* empty/NULL/underspecified/no fast-path */
+#define Q4_EFFORT_CUE_MALFORMED_UTF8    ((uint64_t)1ULL << 11) /* invalid UTF-8 byte sequence */
+#define Q4_EFFORT_CUE_LONG_CONTEXT      ((uint64_t)1ULL << 12) /* long prompt or multi-question block */
+#define Q4_EFFORT_CUE_MULTI_QUESTION    ((uint64_t)1ULL << 13) /* >= 2 distinct questions / numbered parts */
+#define Q4_EFFORT_CUE_MULTIMODAL_HARD   ((uint64_t)1ULL << 14) /* multimodal + analytical query */
 
-    /* XHIGH escalation cues */
-    Q4_EFFORT_CUE_EXPLICIT_XHIGH    = (1ULL << 20), /* "think deeply" / "فكر بعمق" / max effort */
-    Q4_EFFORT_CUE_OLYMPIAD_PROOF    = (1ULL << 21), /* IMO/AIME/Putnam/induction/contradiction */
-    Q4_EFFORT_CUE_FORMAL_VERIFY     = (1ULL << 22), /* Lean4/Coq/Isabelle/TLA+/CBMC/formal */
-    Q4_EFFORT_CUE_MULTIFILE_SYNTH   = (1ULL << 23), /* multi-file synthesis / full compiler/OS */
+/* XHIGH escalation cues */
+#define Q4_EFFORT_CUE_EXPLICIT_XHIGH    ((uint64_t)1ULL << 20) /* "think deeply" / "فكر بعمق" / max effort */
+#define Q4_EFFORT_CUE_OLYMPIAD_PROOF    ((uint64_t)1ULL << 21) /* IMO/AIME/Putnam/induction/contradiction */
+#define Q4_EFFORT_CUE_FORMAL_VERIFY     ((uint64_t)1ULL << 22) /* Lean4/Coq/Isabelle/TLA+/CBMC/formal */
+#define Q4_EFFORT_CUE_MULTIFILE_SYNTH   ((uint64_t)1ULL << 23) /* multi-file synthesis / full compiler/OS */
 
-    /* Easy / medium fast-path match cues (ONLY active when HARD_CUE_MASK == 0) */
-    Q4_EFFORT_CUE_EASY_GREETING     = (1ULL << 32), /* EN/AR greeting or pleasantry */
-    Q4_EFFORT_CUE_EASY_TRANSLATE    = (1ULL << 33), /* simple EN<->AR translation */
-    Q4_EFFORT_CUE_EASY_FACTUAL      = (1ULL << 34), /* direct factual lookup / definition */
-    Q4_EFFORT_CUE_EASY_FORMAT       = (1ULL << 35), /* formatting / spellcheck / casing */
-    Q4_EFFORT_CUE_EASY_SUMMARY      = (1ULL << 36), /* simple summary / tl;dr */
-    Q4_EFFORT_CUE_EASY_DIRECT_TOOL  = (1ULL << 37), /* direct single-tool / Office command */
+/* Easy / medium fast-path match cues (ONLY active when HARD_CUE_MASK == 0) */
+#define Q4_EFFORT_CUE_EASY_GREETING     ((uint64_t)1ULL << 32) /* EN/AR greeting or pleasantry */
+#define Q4_EFFORT_CUE_EASY_TRANSLATE    ((uint64_t)1ULL << 33) /* simple EN<->AR translation */
+#define Q4_EFFORT_CUE_EASY_FACTUAL      ((uint64_t)1ULL << 34) /* direct factual lookup / definition */
+#define Q4_EFFORT_CUE_EASY_FORMAT       ((uint64_t)1ULL << 35) /* formatting / spellcheck / casing */
+#define Q4_EFFORT_CUE_EASY_SUMMARY      ((uint64_t)1ULL << 36) /* simple summary / tl;dr */
+#define Q4_EFFORT_CUE_EASY_DIRECT_TOOL  ((uint64_t)1ULL << 37) /* direct single-tool / Office command */
 
-    Q4_EFFORT_CUE_LOW_QA            = (1ULL << 40), /* everyday Q&A / brief explanation */
-    Q4_EFFORT_CUE_LOW_SHORT_CODE    = (1ULL << 41), /* simple EN snippet request (no code block) */
-    Q4_EFFORT_CUE_LOW_PROSE_DRAFT   = (1ULL << 42), /* EN/AR email, letter, prose drafting */
-    Q4_EFFORT_CUE_LOW_SIMPLE_RAG    = (1ULL << 43)  /* simple single-field extraction */
-};
+#define Q4_EFFORT_CUE_LOW_QA            ((uint64_t)1ULL << 40) /* everyday Q&A / brief explanation */
+#define Q4_EFFORT_CUE_LOW_SHORT_CODE    ((uint64_t)1ULL << 41) /* simple EN snippet request (no code block) */
+#define Q4_EFFORT_CUE_LOW_PROSE_DRAFT   ((uint64_t)1ULL << 42) /* EN/AR email, letter, prose drafting */
+#define Q4_EFFORT_CUE_LOW_SIMPLE_RAG    ((uint64_t)1ULL << 43) /* simple single-field extraction */
 
 #define Q4_EFFORT_HARD_CUE_MASK                                                   \
     (Q4_EFFORT_CUE_MATH_SYMBOL | Q4_EFFORT_CUE_MATH_KEYWORD |                     \
@@ -167,12 +167,12 @@ typedef struct q4_effort_query {
 typedef struct q4_effort_router_cfg {
     q4_effort_tier_t min_tier;                  /* Floor (default Q4_EFFORT_OFF) */
     q4_effort_tier_t max_tier;                  /* Ceiling (default Q4_EFFORT_XHIGH) */
-    q4_effort_tier_t ambiguity_tier;            /* Fail-upward tier (default Q4_EFFORT_HIGH; >= HIGH) */
-    bool             strict_fail_upward;        /* Default true: hard cues never downgraded */
+    q4_effort_tier_t ambiguity_tier;            /* Fail-upward tier (default Q4_EFFORT_HIGH; >= HIGH when strict) */
+    bool             strict_fail_upward;        /* Default true: enforces ambiguity_tier >= HIGH & hard cues >= HIGH */
     bool             allow_off_with_tools;      /* Default true ONLY for simple direct single-tool/Office */
     bool             agent_venus_default_xhigh; /* Default false; true promotes hard agent steps to XHIGH */
     uint32_t         long_prompt_high_chars;    /* Default 1200 codepoints -> >= HIGH */
-    uint32_t         xhigh_stack_score_thresh;  /* Default 95 -> stacked hard cues promote to XHIGH */
+    uint32_t         xhigh_stack_score_thresh;  /* Default 130 -> stacked hard cues promote to XHIGH */
 } q4_effort_router_cfg_t;
 
 typedef struct q4_effort_decision {

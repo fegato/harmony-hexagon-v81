@@ -171,6 +171,25 @@ class C11EffortRouterBridge:
             raise RuntimeError(f"Failed compiling C11 router shared lib:\n{res.stderr}")
         return cls(out_so)
 
+    def close(self) -> None:
+        """Explicitly release shared library handle (required on Windows before temp cleanup)."""
+        if self._lib is None:
+            return
+        handle = getattr(self._lib, "_handle", None)
+        self._lib = None
+        if os.name == "nt" and handle:
+            try:
+                import _ctypes  # type: ignore[import-not-found]
+                _ctypes.FreeLibrary(handle)
+            except Exception:
+                pass
+
+    def __enter__(self) -> "C11EffortRouterBridge":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     def route(self, prompt: str) -> Dict[str, Any]:
         raw = prompt.encode("utf-8")
         dec = _Q4EffortDecisionC()
@@ -474,8 +493,14 @@ def compute_policy_pareto_point(
     exp_acc_ret = 0.0
     for bucket, weight in session_weights.items():
         assigned_list = by_bucket.get(bucket) or [bucket]
-        mean_think_b = sum(EST_THINK_TOKENS[t] / distill_think_compression for t in assigned_list) / len(assigned_list)
-        mean_acc_b = sum(MODELED_ACCURACY_RETENTION[bucket][t] for t in assigned_list) / len(assigned_list)
+        mean_think_b = sum(
+            EST_THINK_TOKENS.get(t, EST_THINK_TOKENS["high"]) / distill_think_compression
+            for t in assigned_list
+        ) / len(assigned_list)
+        mean_acc_b = sum(
+            MODELED_ACCURACY_RETENTION[bucket].get(t, 0.0)
+            for t in assigned_list
+        ) / len(assigned_list)
         exp_think_routed += weight * mean_think_b
         exp_acc_ret += weight * mean_acc_b
 
@@ -575,9 +600,9 @@ def evaluate_pareto_frontier(
 def run_self_test() -> Dict[str, Any]:
     samples = build_bilingual_pareto_corpus()
     assert len(samples) >= 200, f"Expected >=200 bilingual prompts, got {len(samples)}"
-    with tempfile.TemporaryDirectory(prefix="v8_pareto_c11_") as td:
-        bridge = C11EffortRouterBridge.build_temp_shared_lib(Path(td))
-        report = evaluate_pareto_frontier(samples, bridge, distill_compression_x=2.5)
+    with tempfile.TemporaryDirectory(prefix="v8_pareto_c11_", ignore_cleanup_errors=(os.name == "nt")) as td:
+        with C11EffortRouterBridge.build_temp_shared_lib(Path(td)) as bridge:
+            report = evaluate_pareto_frontier(samples, bridge, distill_compression_x=2.5)
     assert report["passed"], f"Pareto gate failed: {json.dumps(report, indent=2)}"
     return report
 
@@ -594,9 +619,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.self_test or args.c_parity_check:
         samples = build_bilingual_pareto_corpus()
-        with tempfile.TemporaryDirectory(prefix="v8_pareto_c11_") as td:
-            bridge = C11EffortRouterBridge.build_temp_shared_lib(Path(td))
-            report = evaluate_pareto_frontier(samples, bridge, distill_compression_x=args.distill_compression)
+        with tempfile.TemporaryDirectory(prefix="v8_pareto_c11_", ignore_cleanup_errors=(os.name == "nt")) as td:
+            with C11EffortRouterBridge.build_temp_shared_lib(Path(td)) as bridge:
+                report = evaluate_pareto_frontier(samples, bridge, distill_compression_x=args.distill_compression)
         if args.export_report:
             args.export_report.parent.mkdir(parents=True, exist_ok=True)
             args.export_report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

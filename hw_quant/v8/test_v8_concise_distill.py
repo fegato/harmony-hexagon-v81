@@ -68,7 +68,7 @@ class TestV8ConciseDistillAndPareto(unittest.TestCase):
         self.assertFalse(stop_res["go"])
         self.assertEqual(stop_res["status"], "STOP_EARLY_NEGATIVE_CEILING")
 
-        # Arabic CJK leakage on teacher MUST stop early
+        # Arabic CJK leakage on teacher MUST stop early (and EN CJK leakage + think loops too!)
         leaked_probes = [
             dict(
                 good_probes[0],
@@ -79,6 +79,19 @@ class TestV8ConciseDistillAndPareto(unittest.TestCase):
         stop_ar = dcr.evaluate_stage0_ceiling(leaked_probes)
         self.assertFalse(stop_ar["go"])
         self.assertLess(stop_ar["arabic_purity_rate"], 0.98)
+
+        en_cjk_probes = [
+            good_probes[0],
+            dict(good_probes[1], teacher_response="<think>计算 3x=21 so x=7.</think>\n\\boxed{7}"),
+        ]
+        self.assertFalse(dcr.evaluate_stage0_ceiling(en_cjk_probes)["go"])
+
+        loop_phrase = "wait let me recompute three x minus five equals sixteen step "
+        loop_probes = [
+            good_probes[0],
+            dict(good_probes[1], teacher_response=f"<think>{loop_phrase * 4}</think>\n\\boxed{{7}}"),
+        ]
+        self.assertFalse(dcr.evaluate_stage0_ceiling(loop_probes)["go"])
 
     def test_03_arabic_script_purity_auditor(self) -> None:
         clean_ar = "<think>نحلل المعادلة خطوة بخطوة للوصول إلى الجواب الصحيح.</think>\nالإجابة النهائية هي ١٢."
@@ -106,17 +119,26 @@ class TestV8ConciseDistillAndPareto(unittest.TestCase):
         self.assertTrue(r_code["passed"], r_code)
 
     def test_04_ground_truth_verifiers_and_think_loop_guard(self) -> None:
-        # Math: boxed, Arabic-Indic numerals, Arabic percent '٪', LaTeX fraction, percentage
+        # Math: boxed, Arabic-Indic numerals, Arabic percent '٪', multi-comma thousands, LaTeX fraction
         self.assertTrue(dcr.verify_ground_truth_answer("Final: \\boxed{3/4}", "0.75", "math")["correct"])
         self.assertTrue(dcr.verify_ground_truth_answer("الإجابة: ٣٩١", "391", "math")["correct"])
         self.assertTrue(dcr.verify_ground_truth_answer("الإجابة: ١٥٪", "0.15", "math")["correct"])
+        self.assertTrue(dcr.verify_ground_truth_answer("الخصم النهائي هو ١٥٪", "0.15", "math")["correct"])
+        self.assertTrue(dcr.verify_ground_truth_answer("The total is 1,000,000.", "1000000", "math")["correct"])
         self.assertTrue(dcr.verify_ground_truth_answer("\\boxed{\\frac{1}{2}}", "0.5", "math")["correct"])
         self.assertFalse(dcr.verify_ground_truth_answer("\\boxed{392}", "391", "math")["correct"])
 
-        # MCQ: EN A..D and Arabic أ/ب/ج/د
+        # MCQ: EN A..D & Arabic أ/ب/ج/د — strict word boundary (no false accepts on city/word prefixes!)
         self.assertTrue(dcr.verify_ground_truth_answer("Answer: C", "C", "mcq")["correct"])
+        self.assertTrue(dcr.verify_ground_truth_answer("The correct answer is: C", "C", "mcq")["correct"])
         self.assertTrue(dcr.verify_ground_truth_answer("الإجابة: ب", "B", "mcq")["correct"])
+        self.assertTrue(dcr.verify_ground_truth_answer("الإجابة هي: ب", "B", "mcq")["correct"])
+        self.assertTrue(dcr.verify_ground_truth_answer("الإجابة الصحيحة هي: ب", "B", "mcq")["correct"])
         self.assertFalse(dcr.verify_ground_truth_answer("الإجابة: ج", "A", "mcq")["correct"])
+        self.assertFalse(dcr.verify_ground_truth_answer("Answer: Berlin", "B", "mcq")["correct"])
+        self.assertFalse(dcr.verify_ground_truth_answer("Answer: Correct approach", "C", "mcq")["correct"])
+        self.assertFalse(dcr.verify_ground_truth_answer("الإجابة: باريس", "B", "mcq")["correct"])
+        self.assertFalse(dcr.verify_ground_truth_answer("الإجابة: الرياض", "A", "mcq")["correct"])
 
         # Code: valid Python AST vs syntax error vs failed unit tests
         self.assertTrue(
@@ -185,11 +207,21 @@ class TestV8ConciseDistillAndPareto(unittest.TestCase):
         self.assertFalse(peft_cfg["use_dora"])
         self.assertEqual(peft_cfg["bias"], "none")
 
-        # Forbidden Qwen4 control weights MUST fail validation
-        for bad_target in ("hc_mix", "self_attn.indexer.wk", "mlp.gate", "ngram_embedding", "ffn_gate_inp"):
+        # Forbidden Qwen4 control weights (incl. Layer-1 `layers.1.ple.*`) MUST fail validation
+        for bad_target in (
+            "hc_mix",
+            "self_attn.indexer.wk",
+            "mlp.gate",
+            "ngram_embedding",
+            "ffn_gate_inp",
+            "model.language_model.layers.1.ple.key_proj.weight",
+            "model.language_model.layers.1.ple.value_proj.weight",
+        ):
             bad_cfg = dcr.SurgicalLoraConfigV8(target_modules=(bad_target,))
             with self.assertRaises(ValueError):
                 bad_cfg.validate()
+            with self.assertRaises(ValueError):
+                dcr.validate_lora_weight_keys([bad_target])
 
         # Pure-Python FP32 pre-quant merge math check (+0 B runtime cost)
         w0 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
@@ -256,11 +288,16 @@ class TestV8ConciseDistillAndPareto(unittest.TestCase):
         bad_nan["Arabic-MMLU"]["accuracy_pp"] = float("nan")
         self.assertFalse(dcr.evaluate_v8_distill_release_gate(base, bad_nan)["passed"])
 
-        # Fail closed on invalid Pareto compression <= 0 or NaN
+        # Fail closed on invalid Pareto compression <= 0 or NaN, and count "medium" without KeyError
         with self.assertRaises(ValueError):
             eep.compute_policy_pareto_point("bad", [], distill_think_compression=0.0)
         with self.assertRaises(ValueError):
             eep.compute_policy_pareto_point("bad", [], distill_think_compression=float("nan"))
+
+        dummy_s = eep.BilingualPromptSample("s1", "hello", "off", "en", False)
+        med_pt = eep.compute_policy_pareto_point("bad_medium", [(dummy_s, "medium")])
+        self.assertEqual(med_pt["measured_routing"]["invalid_medium_count"], 1)
+        self.assertFalse(med_pt["modeled_analytical"]["meets_zero_loss_bar"])
 
     def test_08_cli_distill_self_test_and_dry_run_plan(self) -> None:
         r_st = subprocess.run(

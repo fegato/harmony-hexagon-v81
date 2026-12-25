@@ -118,6 +118,8 @@ FORBIDDEN_LORA_SUBSTRINGS: Tuple[str, ...] = (
     "router",
     "ngram_embedding",
     "ple_",
+    "ple.",
+    ".ple.",
     "ssm_a",
     "dt_bias",
     "A_log",
@@ -467,7 +469,11 @@ def verify_ground_truth_answer(
             if m_ans:
                 cand_raw = m_ans.group(1).strip().rstrip(".")
             else:
-                nums = re.findall(r"[+-]?[0-9٠-٩۰-۹]+(?:[.,/][0-9٠-٩۰-۹]+)?%?", ans)
+                nums = re.findall(
+                    r"[+-]?(?:[0-9٠-٩۰-۹]{1,3}(?:[,٬][0-9٠-٩۰-۹]{3})+(?:[.٫][0-9٠-٩۰-۹]+)?|"
+                    r"[0-9٠-٩۰-۹]+(?:[.٫/][0-9٠-٩۰-۹]+)?)[%٪]?",
+                    ans,
+                )
                 cand_raw = nums[-1] if nums else ans
         gt_val = _parse_numeric_value(gt)
         cand_val = _parse_numeric_value(cand_raw)
@@ -499,13 +505,22 @@ def verify_ground_truth_answer(
         if boxed:
             cand_letter = _normalize_arabic_mcq_choice(boxed)
         if cand_letter is None:
-            m_exp = re.search(
-                r"(?:answer|choice|option|الإجابة|الخيار)\s*(?:is|هي|:|=)?\s*\(?([A-Ea-eأاإآابجده])\)?",
+            m_en = re.search(
+                r"(?:the\s+)?(?:final\s+|correct\s+)?(?:answer|choice|option)\s*"
+                r"(?:is\s*)?(?:[:=\-]\s*|\s+)\(?([A-Ea-e])\)?(?=\s|$|[.,;:!?)])",
                 ans,
                 re.IGNORECASE,
             )
-            if m_exp:
-                cand_letter = _normalize_arabic_mcq_choice(m_exp.group(1))
+            if m_en:
+                cand_letter = _normalize_arabic_mcq_choice(m_en.group(1))
+        if cand_letter is None:
+            m_ar = re.search(
+                r"(?:ال[إاأ]جاب[ةه]|الخيار|الجواب)(?:\s+الصحيح[ةه]?)?(?:\s+ه[يو])?\s*"
+                r"(?:[:=\-]\s*|\s+)\(?([أاإآابجده]|هـ)\)?(?=\s|$|[.,;:!?،؛)])",
+                ans,
+            )
+            if m_ar:
+                cand_letter = _normalize_arabic_mcq_choice(m_ar.group(1))
         if cand_letter is None and len(ans) <= 8:
             cand_letter = _normalize_arabic_mcq_choice(ans)
         ok = (cand_letter == gt_letter)
@@ -661,32 +676,46 @@ def evaluate_stage0_ceiling(
     cand_toks: List[int] = []
     ar_checked = 0
     ar_pure = 0
+    foreign_leak_count = 0
+    loop_count = 0
     correct = 0
 
     for row in probe_pairs:
-        bt = int(row["baseline_tokens"])
+        bt = float(row["baseline_tokens"])
         resp = str(row["teacher_response"])
-        ct = int(row.get("teacher_tokens") or approx_token_count(resp))
-        base_toks.append(max(1, bt))
-        cand_toks.append(max(1, ct))
+        ct = float(row.get("teacher_tokens") or approx_token_count(resp))
+        if not (math.isfinite(bt) and math.isfinite(ct)) or bt <= 0.0 or ct <= 0.0:
+            return {
+                "go": False,
+                "status": "STOP_EARLY_INVALID_METRICS",
+                "reason": "Non-finite or non-positive token count in Stage-0 probe",
+            }
+        base_toks.append(int(round(bt)))
+        cand_toks.append(int(round(ct)))
 
         _, ans, unclosed = extract_think_and_answer(resp)
+        loop_info = detect_think_repeat_loop(resp)
+        if loop_info["has_loop"]:
+            loop_count += 1
         v = verify_ground_truth_answer(
             ans,
             str(row["ground_truth"]),
             str(row.get("task_type", "qa")),
             code_tests_passed=row.get("code_tests_passed"),
         )
-        if v["correct"] and not unclosed:
+        if v["correct"] and not unclosed and not loop_info["has_loop"]:
             correct += 1
 
-        if str(row.get("lang", "en")).lower() == "ar":
+        is_ar = str(row.get("lang", "en")).lower() == "ar"
+        pur = audit_arabic_script_purity(
+            resp,
+            is_arabic_target=is_ar,
+            allow_code_or_math_latin=bool(row.get("allow_code_or_math_latin", False)),
+        )
+        if pur["foreign_script_chars"] > 0:
+            foreign_leak_count += 1
+        if is_ar:
             ar_checked += 1
-            pur = audit_arabic_script_purity(
-                resp,
-                is_arabic_target=True,
-                allow_code_or_math_latin=bool(row.get("allow_code_or_math_latin", False)),
-            )
             if pur["passed"]:
                 ar_pure += 1
 
@@ -705,6 +734,10 @@ def evaluate_stage0_ceiling(
         failures.append(f"teacher_accuracy={acc:.3f} < {min_teacher_accuracy:.3f}")
     if ar_checked > 0 and ar_purity_rate < min_arabic_purity_rate:
         failures.append(f"arabic_purity={ar_purity_rate:.3f} < {min_arabic_purity_rate:.3f}")
+    if foreign_leak_count > 0:
+        failures.append(f"foreign_script_leakage_rows={foreign_leak_count}")
+    if loop_count > 0:
+        failures.append(f"think_repeat_loop_rows={loop_count}")
 
     go = len(failures) == 0
     return {
@@ -1039,9 +1072,15 @@ def merge_lora_safetensors_bf16(
         raise ValueError(f"Unsupported peft_type: {cfg.get('peft_type')!r}")
     if bool(cfg.get("use_dora", False)) or str(cfg.get("bias", "none")).lower() != "none":
         raise ValueError("Unsupported DoRA or non-none bias for zero-overhead pre-quant merge")
+    if bool(cfg.get("fan_in_fan_out", False)):
+        raise ValueError("Unsupported fan_in_fan_out=True for Qwen4 linear pre-quant merge")
 
     r = int(cfg["r"])
+    if r <= 0:
+        raise ValueError(f"Invalid LoRA rank r={r} (must be > 0)")
     alpha = float(cfg.get("lora_alpha", r))
+    if not math.isfinite(alpha):
+        raise ValueError(f"Non-finite lora_alpha={alpha}")
     use_rslora = bool(cfg.get("use_rslora", False))
     scale = alpha / (math.sqrt(float(r)) if use_rslora else float(r))
 

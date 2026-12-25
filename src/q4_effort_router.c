@@ -314,14 +314,47 @@ static uint32_t er_normalize_cp(uint32_t cp) {
         case 0x061Fu: /* ؟ */
             return (uint32_t)'?';
         case 0x060Cu: /* ، */
+        case 0x066Cu: /* ٬ Arabic thousands separator */
             return (uint32_t)',';
         case 0x061Bu: /* ؛ */
             return (uint32_t)';';
+        case 0x066Au: /* ٪ Arabic percent sign */
+            return (uint32_t)'%';
+        case 0x066Bu: /* ٫ Arabic decimal separator */
+            return (uint32_t)'.';
+        case 0x2018u: /* ‘ left single curly quote */
+        case 0x2019u: /* ’ right single curly apostrophe (mobile don’t/can’t) */
+        case 0x02BCu: /* ʼ modifier letter apostrophe */
+            return (uint32_t)'\'';
+        case 0x00ABu: /* « Arabic/French left guillemet */
+        case 0x00BBu: /* » Arabic/French right guillemet */
+        case 0x201Cu: /* “ left double curly quote */
+        case 0x201Du: /* ” right double curly quote */
+        case 0x201Eu: /* „ double low-9 quote */
+        case 0x2039u: /* ‹ single guillemet */
+        case 0x203Au: /* › single guillemet */
+        case 0x2010u: /* ‐ hyphen */
+        case 0x2011u: /* ‑ non-breaking hyphen */
+        case 0x2012u: /* ‒ figure dash */
+        case 0x2013u: /* – en-dash */
+        case 0x2014u: /* — em-dash */
+        case 0x2015u: /* ― horizontal bar */
+        case 0x2022u: /* • bullet */
+        case 0x2026u: /* … horizontal ellipsis */
+            return (uint32_t)' ';
         default:
             break;
     }
     if (cp >= 0x0660u && cp <= 0x0669u) return (uint32_t)'0' + (cp - 0x0660u);
     if (cp >= 0x06F0u && cp <= 0x06F9u) return (uint32_t)'0' + (cp - 0x06F0u);
+    /* Non-ASCII non-Arabic punctuation/symbols -> space so they never glue onto words! */
+    if (cp >= 0x80u && !er_cp_is_arabic(cp)) {
+        if ((cp >= 0x2000u && cp <= 0x206Fu) || (cp >= 0x3000u && cp <= 0x303Fu) ||
+            (cp >= 0xFF01u && cp <= 0xFF0Fu) || (cp >= 0xFF1Au && cp <= 0xFF20u) ||
+            (cp >= 0xFF3Bu && cp <= 0xFF40u) || (cp >= 0xFF5Bu && cp <= 0xFF65u)) {
+            return (uint32_t)' ';
+        }
+    }
     return cp;
 }
 
@@ -521,9 +554,40 @@ static bool er_is_ar_clitic_boundary(const char *norm, const char *hit) {
     return false;
 }
 
-static bool er_has_ar_stem(const char *norm, size_t norm_len,
-                           const uint64_t ar_bloom[ER_BLOOM_WORDS],
-                           const char *stem, bool allow_suffix) {
+/* Check whether `after[0..rem)` is either a separator or a valid attached Arabic
+ * object pronoun clitic (-ه, -ها, -هم, -هما, -هن, -نا, -ك, -كم, -ني) at word end. */
+static bool er_is_ar_pronoun_or_sep(const char *after, const char *end) {
+    if (after >= end) return true;
+    if (er_byte_is_sep((unsigned char)after[0])) return true;
+    size_t rem = (size_t)(end - after);
+    const unsigned char *u = (const unsigned char *)after;
+    /* 6-byte clitic: هما (D9 87 D9 85 D8 A7) */
+    if (rem >= 6u && u[0] == 0xD9u && u[1] == 0x87u &&
+        u[2] == 0xD9u && u[3] == 0x85u && u[4] == 0xD8u && u[5] == 0xA7u) {
+        if (rem == 6u || er_byte_is_sep(u[6])) return true;
+    }
+    /* 4-byte clitics: ها / هم / هن / نا / كم / ني */
+    if (rem >= 4u) {
+        bool m4 =
+            (u[0] == 0xD9u && u[1] == 0x87u &&
+             ((u[2] == 0xD8u && u[3] == 0xA7u) ||
+              (u[2] == 0xD9u && (u[3] == 0x85u || u[3] == 0x86u)))) ||
+            (u[0] == 0xD9u && u[1] == 0x86u &&
+             ((u[2] == 0xD8u && u[3] == 0xA7u) || (u[2] == 0xD9u && u[3] == 0x8Au))) ||
+            (u[0] == 0xD9u && u[1] == 0x83u && u[2] == 0xD9u && u[3] == 0x85u);
+        if (m4 && (rem == 4u || er_byte_is_sep(u[4]))) return true;
+    }
+    /* 2-byte clitics: ه (D9 87) / ك (D9 83) */
+    if (rem >= 2u && u[0] == 0xD9u && (u[1] == 0x87u || u[1] == 0x83u)) {
+        if (rem == 2u || er_byte_is_sep(u[2])) return true;
+    }
+    return false;
+}
+
+static bool er_has_ar_stem_ex(const char *norm, size_t norm_len,
+                              const uint64_t ar_bloom[ER_BLOOM_WORDS],
+                              const char *stem, bool allow_suffix,
+                              bool allow_pronoun_suffix) {
     if (!stem || !stem[0] || norm_len < 3u) return false;
     if (stem[1] && stem[2] && stem[3] &&
         !er_bloom_test(ar_bloom, er_hash4_ar(stem))) {
@@ -538,7 +602,11 @@ static bool er_has_ar_stem(const char *norm, size_t norm_len,
         if (!hit) return false;
         bool left_ok = er_is_ar_clitic_boundary(norm, hit);
         const char *after = hit + slen;
-        bool right_ok = allow_suffix ? true : ((after >= end) || er_byte_is_sep((unsigned char)after[0]));
+        bool right_ok = allow_suffix
+                      ? true
+                      : (allow_pronoun_suffix
+                         ? er_is_ar_pronoun_or_sep(after, end)
+                         : ((after >= end) || er_byte_is_sep((unsigned char)after[0])));
         if (left_ok && right_ok) return true;
         p = hit + 1;
     }
@@ -572,7 +640,18 @@ static bool er_any_ar_stem(const er_scan_state_t *st,
                            bool allow_suffix) {
     if (st->arabic_chars == 0u) return false;
     for (size_t i = 0u; i < count; i++) {
-        if (er_has_ar_stem(st->norm, st->norm_len, st->ar_bloom, list[i], allow_suffix)) {
+        if (er_has_ar_stem_ex(st->norm, st->norm_len, st->ar_bloom, list[i], allow_suffix, false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool er_any_ar_verbal_stem(const er_scan_state_t *st,
+                                  const char *const *list, size_t count) {
+    if (st->arabic_chars == 0u) return false;
+    for (size_t i = 0u; i < count; i++) {
+        if (er_has_ar_stem_ex(st->norm, st->norm_len, st->ar_bloom, list[i], false, true)) {
             return true;
         }
     }
@@ -624,6 +703,46 @@ static bool er_is_near_url_or_path(const char *s, size_t len, size_t pos) {
         }
         if (pos + 1u < len && er_is_alpha_ascii((unsigned char)s[pos + 1u]) &&
             (pos == 0u || s[pos - 1u] == ' ' || s[pos - 1u] == '\n' || s[pos - 1u] == '\'' || s[pos - 1u] == '"')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool er_detect_math_expr_slice(const char *s, size_t len) {
+    for (size_t i = 0u; i < len; i++) {
+        char ch = s[i];
+        if (ch != '+' && ch != '*' && ch != '^' && ch != '=' && ch != '/' && ch != '%' &&
+            !(ch == '-' && i > 0u && s[i - 1u] == ' ' && i + 1u < len && s[i + 1u] == ' ')) {
+            continue;
+        }
+        if (er_is_near_url_or_path(s, len, i)) continue;
+        size_t l = i;
+        while (l > 0u && s[l - 1u] == ' ') l--;
+        size_t r = i + 1u;
+        while (r < len && s[r] == ' ') r++;
+        unsigned char lc = (l > 0u) ? (unsigned char)s[l - 1u] : 0u;
+        unsigned char rc = (r < len) ? (unsigned char)s[r] : 0u;
+        if (ch == '^' && (er_is_digit_ascii(lc) || er_is_alpha_ascii(lc) || lc == ')') &&
+            (er_is_digit_ascii(rc) || er_is_alpha_ascii(rc) || rc == '{' || rc == '(' || rc == '-')) {
+            return true;
+        }
+        if (ch == '%' && er_is_digit_ascii(lc)) {
+            return true;
+        }
+        if (ch == '-' && er_is_digit_ascii(lc) && er_is_digit_ascii(rc)) {
+            return true;
+        }
+        if ((ch == '*' || ch == '+' || ch == '=') &&
+            (er_is_digit_ascii(lc) || lc == ')' ||
+             (l >= 1u && er_is_alpha_ascii(lc) &&
+              (l == 1u || !er_is_alpha_ascii((unsigned char)s[l - 2u])))) &&
+            (er_is_digit_ascii(rc) || rc == '(' || rc == '-' ||
+             (er_is_alpha_ascii(rc) &&
+              (r + 1u >= len || !er_is_alpha_ascii((unsigned char)s[r + 1u]))))) {
+            return true;
+        }
+        if (ch == '/' && er_is_digit_ascii(lc) && er_is_digit_ascii(rc)) {
             return true;
         }
     }
@@ -739,9 +858,11 @@ static void er_scan_structural_slice(const char *s, size_t len, er_scan_state_t 
                 seen_part2 = true;
             }
         }
-        /* Detect ASCII arithmetic / algebraic expressions */
-        if (ch == '+' || ch == '*' || ch == '^' || ch == '=' || ch == '/' || ch == '%' ||
-            (ch == '-' && i > 0u && s[i - 1u] == ' ' && i + 1u < len && s[i + 1u] == ' ')) {
+        /* Detect ASCII arithmetic on non-normalized middle slices (normalized slices
+         * also run er_detect_math_expr_slice(st.norm, st.norm_len) to catch Arabic-Indic
+         * digits and U+066A '٪' uniformly!). */
+        if (!append_norm && (ch == '+' || ch == '*' || ch == '^' || ch == '=' || ch == '/' || ch == '%' ||
+            (ch == '-' && i > 0u && s[i - 1u] == ' ' && i + 1u < len && s[i + 1u] == ' '))) {
             if (!er_is_near_url_or_path(s, len, i)) {
                 size_t l = i;
                 while (l > 0u && s[l - 1u] == ' ') l--;
@@ -758,7 +879,8 @@ static void er_scan_structural_slice(const char *s, size_t len, er_scan_state_t 
                     st->has_ascii_math_expr = true;
                 } else if ((ch == '*' || ch == '+' || ch == '=') &&
                            (er_is_digit_ascii(lc) || lc == ')' ||
-                            (l >= 2u && er_is_alpha_ascii(lc) && !er_is_alpha_ascii((unsigned char)s[l - 2u]))) &&
+                            (l >= 1u && er_is_alpha_ascii(lc) &&
+                             (l == 1u || !er_is_alpha_ascii((unsigned char)s[l - 2u])))) &&
                            (er_is_digit_ascii(rc) || rc == '(' || rc == '-' ||
                             (er_is_alpha_ascii(rc) && (r + 1u >= len || !er_is_alpha_ascii((unsigned char)s[r + 1u]))))) {
                     st->has_ascii_math_expr = true;
@@ -829,6 +951,13 @@ static void er_scan_structural_slice(const char *s, size_t len, er_scan_state_t 
         }
 
         uint32_t ncp = er_normalize_cp(cp);
+        if (ncp == (uint32_t)' ') {
+            if (!prev_space && st->norm_len + 1u < norm_limit) {
+                st->norm[st->norm_len++] = ' ';
+                prev_space = true;
+            }
+            continue;
+        }
         if (st->norm_len + 5u < norm_limit) {
             size_t wrote = er_utf8_encode(ncp, st->norm + st->norm_len, norm_limit - st->norm_len - 2u);
             st->norm_len += wrote;
@@ -1132,6 +1261,100 @@ static const char *const kMultiToolPlanAr[] = {
     "\xd8\xab\xd8\xa7\xd9\x86\xd9\x8a\xd8\xa7"                          /* ثانيا */
 };
 
+/* Verbal Arabic reasoning stems allowing attached object pronouns (-ه/-ها/-هم/-هن/-نا/-ك/-كم) */
+static const char *const kArabicReasoningVerbal[] = {
+    "\xd8\xa7\xd8\xab\xd8\xa8\xd8\xaa",         /* اثبت */
+    "\xd8\xa8\xd8\xb1\xd9\x87\xd9\x86",         /* برهن */
+    "\xd8\xa7\xd8\xad\xd8\xb3\xd8\xa8",         /* احسب */
+    "\xd8\xad\xd9\x84\xd9\x84",                 /* حلل */
+    "\xd9\x82\xd8\xa7\xd8\xb1\xd9\x86",         /* قارن */
+    "\xd8\xa7\xd8\xb3\xd8\xaa\xd9\x86\xd8\xaa\xd8\xac", /* استنتج */
+    "\xd8\xa7\xd8\xb3\xd8\xaa\xd9\x86\xd8\xa8\xd8\xb7", /* استنبط */
+    "\xd8\xa8\xd8\xb1\xd8\xb1",                 /* برر */
+    "\xd8\xb9\xd9\x84\xd9\x84",                 /* علل */
+    "\xd9\x86\xd8\xa7\xd9\x82\xd8\xb4",         /* ناقش */
+    "\xd9\x82\xd9\x8a\xd9\x85",                 /* قيم */
+    "\xd8\xa7\xd9\x86\xd9\x82\xd8\xaf",         /* انقد */
+    "\xd8\xa7\xd8\xb9\xd8\xb1\xd8\xa8",         /* اعرب */
+    "\xd8\xa8\xd8\xb1\xd9\x85\xd8\xac"          /* برمج */
+};
+
+/* Pure-greeting vocabulary: EASY_GREETING fires ONLY when EVERY word in the turn
+ * belongs to this closed pleasantry vocabulary (blocks "OK, fix it", "Hi, what do you think?"). */
+static const char *const kPureGreetingVocabEn[] = {
+    "hi", "hello", "hey", "there", "good", "morning", "afternoon", "evening",
+    "night", "thanks", "thank", "you", "so", "much", "thx", "bye", "goodbye",
+    "see", "tomorrow", "later", "how", "are", "doing", "today", "nice", "to",
+    "meet", "ok", "okay", "great", "sure", "please", "friend", "my"
+};
+
+static const char *const kPureGreetingVocabAr[] = {
+    "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7",         /* مرحبا */
+    "\xd8\xa7\xd9\x87\xd9\x84\xd8\xa7",                 /* اهلا */
+    "\xd9\x88\xd8\xb3\xd9\x87\xd9\x84\xd8\xa7",         /* وسهلا */
+    "\xd8\xa7\xd9\x84\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85", /* السلام */
+    "\xd8\xb9\xd9\x84\xd9\x8a\xd9\x83\xd9\x85",         /* عليكم */
+    "\xd9\x88\xd8\xb1\xd8\xad\xd9\x85\xd9\x87",         /* ورحمه */
+    "\xd8\xa7\xd9\x84\xd9\x84\xd9\x87",                 /* الله */
+    "\xd9\x88\xd8\xa8\xd8\xb1\xd9\x83\xd8\xa7\xd8\xaa\xd9\x87", /* وبركاته */
+    "\xd8\xb5\xd8\xa8\xd8\xa7\xd8\xad",                 /* صباح */
+    "\xd9\x85\xd8\xb3\xd8\xa7\xd8\xa1",                 /* مساء */
+    "\xd8\xa7\xd9\x84\xd8\xae\xd9\x8a\xd8\xb1",         /* الخير */
+    "\xd8\xa7\xd9\x84\xd9\x86\xd9\x88\xd8\xb1",         /* النور */
+    "\xd8\xb4\xd9\x83\xd8\xb1\xd8\xa7",                 /* شكرا */
+    "\xd8\xac\xd8\xb2\xd9\x8a\xd9\x84\xd8\xa7",         /* جزيلا */
+    "\xd9\x84\xd9\x83",                                 /* لك */
+    "\xd8\xac\xd8\xb2\xd8\xa7\xd9\x83",                 /* جزاك */
+    "\xd8\xae\xd9\x8a\xd8\xb1\xd8\xa7",                 /* خيرا */
+    "\xd9\x83\xd9\x8a\xd9\x81",                         /* كيف */
+    "\xd8\xad\xd8\xa7\xd9\x84\xd9\x83",                 /* حالك */
+    "\xd8\xa7\xd9\x84\xd9\x8a\xd9\x88\xd9\x85",         /* اليوم */
+    "\xd9\x85\xd8\xb9",                                 /* مع */
+    "\xd8\xa7\xd9\x84\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85\xd9\x87", /* السلامه */
+    "\xd9\x87\xd9\x84\xd8\xa7",                         /* هلا */
+    "\xd8\xb4\xd9\x84\xd9\x88\xd9\x86\xd9\x83",         /* شلونك */
+    "\xd8\xa7\xd8\xb2\xd9\x8a\xd9\x83",                 /* ازيك */
+    "\xd8\xaa\xd9\x85\xd8\xa7\xd9\x85",                 /* تمام */
+    "\xd9\x8a\xd8\xb9\xd8\xb7\xd9\x8a\xd9\x83",         /* يعطيك */
+    "\xd8\xa7\xd9\x84\xd8\xb9\xd8\xa7\xd9\x81\xd9\x8a\xd9\x87", /* العافيه */
+    "\xd9\x85\xd9\x85\xd8\xaa\xd8\xa7\xd8\xb2",         /* ممتاز */
+    "\xd9\x8a\xd8\xa7"                                  /* يا */
+};
+
+static bool er_word_in_list(const char *w, size_t wlen,
+                            const char *const *list, size_t count) {
+    for (size_t i = 0u; i < count; i++) {
+        if (strlen(list[i]) == wlen && memcmp(w, list[i], wlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool er_is_pure_greeting_turn(const er_scan_state_t *st) {
+    if (st->word_count == 0u || st->word_count > 8u || st->digit_chars > 0u) return false;
+    const char *s = st->norm;
+    size_t n = st->norm_len;
+    size_t i = 0u;
+    while (i < n) {
+        while (i < n && er_byte_is_sep((unsigned char)s[i])) i++;
+        if (i >= n) break;
+        size_t wstart = i;
+        while (i < n && !er_byte_is_sep((unsigned char)s[i])) i++;
+        size_t wlen = i - wstart;
+        bool ok = false;
+        if ((unsigned char)s[wstart] < 0x80u) {
+            ok = er_word_in_list(s + wstart, wlen, kPureGreetingVocabEn,
+                                 sizeof(kPureGreetingVocabEn) / sizeof(kPureGreetingVocabEn[0]));
+        } else {
+            ok = er_word_in_list(s + wstart, wlen, kPureGreetingVocabAr,
+                                 sizeof(kPureGreetingVocabAr) / sizeof(kPureGreetingVocabAr[0]));
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /* ---- High-Confidence OFF Fast-Path Tables ---- */
 static const char *const kOffGreetingEn[] = {
     "hi", "hello", "hey", "good morning", "good afternoon", "good evening",
@@ -1363,8 +1586,12 @@ int q4_effort_route(const q4_effort_router_cfg_t *cfg_in,
     }
     if (!er_tier_valid(cfg.min_tier)) cfg.min_tier = Q4_EFFORT_OFF;
     if (!er_tier_valid(cfg.max_tier)) cfg.max_tier = Q4_EFFORT_XHIGH;
-    if (!er_tier_valid(cfg.ambiguity_tier) || cfg.ambiguity_tier < Q4_EFFORT_HIGH) {
+    if (!er_tier_valid(cfg.ambiguity_tier)) {
         cfg.ambiguity_tier = Q4_EFFORT_HIGH;
+    } else if (cfg.strict_fail_upward && cfg.ambiguity_tier < Q4_EFFORT_HIGH) {
+        cfg.ambiguity_tier = Q4_EFFORT_HIGH;
+    } else if (!cfg.strict_fail_upward && cfg.ambiguity_tier < Q4_EFFORT_LOW) {
+        cfg.ambiguity_tier = Q4_EFFORT_LOW;
     }
     if (cfg.long_prompt_high_chars == 0u) cfg.long_prompt_high_chars = 1200u;
     if (cfg.xhigh_stack_score_thresh == 0u) cfg.xhigh_stack_score_thresh = 130u;
@@ -1468,6 +1695,9 @@ int q4_effort_route(const q4_effort_router_cfg_t *cfg_in,
 
     /* Single-pass 1024-bit zero-FN bloom prefilter -> O(N) routing (< 10 us even at 4 KiB!) */
     er_build_word_blooms(&st);
+    if (!st.has_ascii_math_expr && er_detect_math_expr_slice(st.norm, st.norm_len)) {
+        st.has_ascii_math_expr = true;
+    }
 
     uint64_t cues = Q4_EFFORT_CUE_NONE;
     int32_t score = 0;
@@ -1539,7 +1769,8 @@ int q4_effort_route(const q4_effort_router_cfg_t *cfg_in,
         cues |= Q4_EFFORT_CUE_MULTIHOP;
         score += 40;
     }
-    if (er_any_ar_stem(&st, kArabicReasoningExact, ER_ARR_LEN(kArabicReasoningExact), false)) {
+    if (er_any_ar_stem(&st, kArabicReasoningExact, ER_ARR_LEN(kArabicReasoningExact), false) ||
+        er_any_ar_verbal_stem(&st, kArabicReasoningVerbal, ER_ARR_LEN(kArabicReasoningVerbal))) {
         cues |= Q4_EFFORT_CUE_ARABIC_REASONING;
         score += 45;
     }
@@ -1558,11 +1789,15 @@ int q4_effort_route(const q4_effort_router_cfg_t *cfg_in,
     /* ---- D. Easy (OFF) & Everyday (LOW) Fast-Path Detection ----
      * Skip OFF/LOW scans on prompts already exceeding long_prompt_high_chars
      * (guaranteed >= HIGH via Q4_EFFORT_CUE_LONG_CONTEXT). */
+    bool has_greeting_prefix = false;
     if (!st.truncated_middle && st.char_count <= cfg.long_prompt_high_chars) {
         if (st.word_count <= 10u &&
             (er_any_en_phrase(&st, kOffGreetingEn, ER_ARR_LEN(kOffGreetingEn)) ||
              er_any_ar_stem(&st, kOffGreetingAr, ER_ARR_LEN(kOffGreetingAr), false))) {
-            cues |= Q4_EFFORT_CUE_EASY_GREETING;
+            has_greeting_prefix = true;
+            if (er_is_pure_greeting_turn(&st)) {
+                cues |= Q4_EFFORT_CUE_EASY_GREETING;
+            }
         }
         if (er_any_en_phrase(&st, kOffTranslateEn, ER_ARR_LEN(kOffTranslateEn)) ||
             er_any_ar_stem(&st, kOffTranslateAr, ER_ARR_LEN(kOffTranslateAr), false)) {
@@ -1665,7 +1900,8 @@ int q4_effort_route(const q4_effort_router_cfg_t *cfg_in,
     }
 
     if (has_hard) {
-        out->failed_upward = (has_off || has_low || ((cues & Q4_EFFORT_CUE_AMBIGUITY) != 0ULL));
+        out->failed_upward = (has_off || has_low || has_greeting_prefix ||
+                              ((cues & Q4_EFFORT_CUE_AMBIGUITY) != 0ULL));
         if ((cues & (Q4_EFFORT_CUE_MATH_SYMBOL | Q4_EFFORT_CUE_MATH_KEYWORD)) != 0ULL) {
             out->reason = Q4_EFFORT_REASON_HARD_MATH;
         } else if ((cues & (Q4_EFFORT_CUE_CODE_BLOCK | Q4_EFFORT_CUE_CODE_DEBUG |

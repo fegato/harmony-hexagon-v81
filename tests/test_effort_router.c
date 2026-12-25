@@ -401,7 +401,32 @@ static void test_bilingual_220_corpus(void) {
         { "If all bloops are razzies and some razzies are lazzies, are all bloops lazzies?", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_syllogism" },
         { "Explain why 0.1 + 0.2 != 0.3 in IEEE-754 floating point", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_fp_math" },
         { "Check whether P -> Q implies Q -> P", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_logic_arrow" },
-        { "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball.", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_crt_trap" }
+        { "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball.", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_crt_trap" },
+        /* PR #190 audit regressions: Unicode typography (curly apostrophe, em-dash, curly quotes, Arabic guillemets) */
+        { "Draft a polite email: don\xe2\x80\x99t mention the salary", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_curly_apos_neg" },
+        { "Summarize this note\xe2\x80\x94without mentioning Paris", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_emdash_neg" },
+        { "Summarize this: \xe2\x80\x9cprove\xe2\x80\x9d that it works", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_curly_quotes_prove" },
+        { "\xd9\x84\xd8\xae\xd8\xb5 \xd8\xa7\xd9\x84\xd9\x86\xd8\xb5: \xc2\xab\xd8\xa3\xd8\xab\xd8\xa8\xd8\xaa\xc2\xbb \xd8\xa3\xd9\x86 \xd8\xa7\xd9\x84\xd8\xb9\xd8\xaf\xd8\xaf \xd8\xa3\xd9\x88\xd9\x84\xd9\x8a", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_guillemet_ar_ithbat" },
+        { "\xd9\x84\xd8\xae\xd8\xb5 \xd8\xa7\xd9\x84\xd9\x85\xd9\x82\xd8\xa7\xd9\x84: \xc2\xab\xd9\x82\xd8\xa7\xd8\xb1\xd9\x86\xc2\xbb \xd8\xa8\xd9\x8a\xd9\x86 \xd8\xa7\xd9\x84\xd9\x86\xd8\xb5\xd9\x8a\xd9\x86", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_guillemet_ar_qarin" },
+        /* PR #190 audit regressions: Arabic-Indic arithmetic, U+066A '٪', index-0 algebraic vars */
+        { "ما هو ٣٤٧ * ٨٩٢؟", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_indic_mul" },
+        { "ما هو ١٠٠ + ٢٥٠؟", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_indic_add" },
+        { "ما هو ١٠٠ - ٣٧؟", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_indic_sub" },
+        { "ما هو ١٥٪ من ٤٨٠؟", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_indic_pct_ar" },
+        { "ما هو ١٥% من ٤٨٠؟", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_indic_pct_ascii" },
+        { "ما هو ٣/٧ + ٥/١٤؟", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_indic_frac" },
+        { "x = 5, explain what x is", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_idx0_var_eq" },
+        { "x + 3, explain this", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_idx0_var_add" },
+        /* PR #190 audit regressions: greeting prefix + ambiguous/follow-up task */
+        { "OK, fix it", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_greet_ok_fix" },
+        { "Great, is this right?", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_greet_great_right" },
+        { "Hi, what do you think?", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_greet_hi_think" },
+        { "مرحبا، هل هذا صحيح؟", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_greet_ar_right" },
+        { "Hi! A bat and ball cost $1.10 total.", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_greet_bat_ball" },
+        /* PR #190 audit regressions: Arabic reasoning verbs with attached object pronouns */
+        { "لخص هذا التقرير وحلله", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_pronoun_hallil" },
+        { "ترجم الجملة ثم قارنها بالأصل", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_pronoun_qarin" },
+        { "لخص النتائج واحسبها", Q4_EFFORT_HIGH, Q4_EFFORT_XHIGH, "edge_ar_pronoun_ihsib" }
     };
 
     size_t total_tested = 0u;
@@ -567,6 +592,23 @@ static void test_safety_edges_and_config(void) {
     q4_effort_query_init(&q, "Think deeply and solve this IMO proof", 0u);
     CHECK(q4_effort_route(&cfg, &q, &dec) == 0 && dec.tier == Q4_EFFORT_HIGH,
           "max_tier=HIGH clamps XHIGH -> HIGH");
+
+    /* PR #190 audit regression: "OK, fix it" with has_system_code_or_math=true -> HIGH,
+     * and strict_fail_upward config flag genuinely controls ambiguity_tier floor */
+    q4_effort_router_cfg_default(&cfg);
+    q4_effort_query_init(&q, "OK, fix it", 0u);
+    q.has_system_code_or_math = true;
+    CHECK(q4_effort_route(&cfg, &q, &dec) == 0 && dec.tier == Q4_EFFORT_HIGH,
+          "OK, fix it with has_system_code_or_math=true fails upward to HIGH");
+
+    cfg.ambiguity_tier = Q4_EFFORT_LOW;
+    cfg.strict_fail_upward = true;
+    q4_effort_query_init(&q, "Fix it", 0u);
+    CHECK(q4_effort_route(&cfg, &q, &dec) == 0 && dec.tier == Q4_EFFORT_HIGH,
+          "strict_fail_upward=true enforces ambiguity_tier >= HIGH");
+    cfg.strict_fail_upward = false;
+    CHECK(q4_effort_route(&cfg, &q, &dec) == 0 && dec.tier == Q4_EFFORT_LOW,
+          "strict_fail_upward=false honors opt-out ambiguity_tier=LOW");
 }
 
 /* ---- Test 4: < 50 us Latency & Realistic Session Pareto Savings ---- */
