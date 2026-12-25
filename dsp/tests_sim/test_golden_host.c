@@ -1911,7 +1911,7 @@ static int run_pillar5_vision_vit_unit(void) {
                    ok_v ? "PASS" : "FAIL", csv.cos_sim, csv.l2_rel, csf0.max_abs, csf1.max_abs);
             if (!ok_v) fails++;
 
-            /* Error rejection checks: bad magic, odd pw, wrong n_patches, truncated file_bytes */
+            /* Error rejection checks: bad magic, odd pw, wrong n_patches, truncated file_bytes, uint64_t wrap */
             int e1 = q4_vision_vit_encode_ref(NULL, total_sz, patches_still, 24u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
             int e2 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 24u, 3u, 6u, 0u, 0u, out_erf, &m_erf);
             int e3 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 25u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
@@ -1919,9 +1919,15 @@ static int run_pillar5_vision_vit_unit(void) {
             b.buf[0] ^= 0xFFu;
             int e5 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 24u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
             b.buf[0] ^= 0xFFu;
-            int ok_e = (e1 < 0 && e2 < 0 && e3 < 0 && e4 < 0 && e5 < 0);
-            printf("  [%s] ViT error guards: null=%d odd_pw=%d bad_n=%d trunc=%d bad_magic=%d\n",
-                   ok_e ? "PASS" : "FAIL", e1, e2, e3, e4, e5);
+            q4_vis_tensor_desc_t *dir_mut = (q4_vis_tensor_desc_t *)(b.buf + dir_off);
+            uint16_t n1b_slot = q4_vis_tensor_slot(Q4_VTID_BLK_NORM1_B, 0u);
+            uint64_t saved_off = dir_mut[n1b_slot].file_offset;
+            dir_mut[n1b_slot].file_offset = UINT64_MAX - 100ULL;
+            int e6 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 24u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
+            dir_mut[n1b_slot].file_offset = saved_off;
+            int ok_e = (e1 < 0 && e2 < 0 && e3 < 0 && e4 < 0 && e5 < 0 && e6 < 0);
+            printf("  [%s] ViT error guards: null=%d odd_pw=%d bad_n=%d trunc=%d bad_magic=%d u64_wrap=%d\n",
+                   ok_e ? "PASS" : "FAIL", e1, e2, e3, e4, e5, e6);
             if (!ok_e) fails++;
 
             /* v302: Dense Arabic document aspect ratios (wide 12x4 & tall 4x12, N=48 -> M=12)

@@ -55,13 +55,18 @@ static void *vis_alloc_aligned(size_t align, size_t bytes) {
  * boundary when guard_4mb != 0 (SM8850 NG-HW-4MB-PAGE safety for all HMX buffers!). */
 static inline uint8_t *vis_vtcm_bump(uint8_t **cur, uint8_t *end,
                                      size_t bytes, size_t align, int guard_4mb) {
-    uintptr_t p = ((uintptr_t)(*cur) + (uintptr_t)(align - 1u)) & ~(uintptr_t)(align - 1u);
+    uintptr_t raw = (uintptr_t)(*cur);
+    uintptr_t p = (raw + (uintptr_t)(align - 1u)) & ~(uintptr_t)(align - 1u);
+    if (p < raw) return NULL;
     if (guard_4mb && bytes > 0u) {
         const uintptr_t page_mask = (uintptr_t)0x3FFFFFu;
-        const uintptr_t next_page = (p & ~page_mask) + (uintptr_t)0x400000u;
         const size_t tail_guard = 8192u;
+        if (bytes > (size_t)0x400000u - tail_guard) return NULL;
+        const uintptr_t next_page = (p & ~page_mask) + (uintptr_t)0x400000u;
+        if (next_page < p || p + bytes < p || p + bytes + tail_guard < p) return NULL;
         if (p + bytes + tail_guard > next_page) {
             p = (next_page + (uintptr_t)(align - 1u)) & ~(uintptr_t)(align - 1u);
+            if (p < next_page) return NULL;
         }
     }
     if (p + bytes > (uintptr_t)end || p + bytes < p) return NULL;
@@ -255,7 +260,7 @@ static int vis_unpack_vec_f32(uint32_t dtype, const uint8_t *raw, uint32_t n_ele
 
 static int vis_load_vec1d(const q4_vis_src_t *src, const q4_vis_tensor_desc_t *td,
                           uint32_t n_elems, uint8_t *raw_tmp, size_t raw_cap, float *dst) {
-    if (!td || td->ndims != 1u || td->dims[0] != n_elems) return Q4_ERR_INVALID_ARG;
+    if (!src || !td || td->ndims != 1u || td->dims[0] != n_elems) return Q4_ERR_INVALID_ARG;
     uint32_t rb = q4_vis_row_bytes(td->dtype, n_elems);
     if (rb == 0u || (uint64_t)rb > td->byte_size || rb > raw_cap) return Q4_ERR_INVALID_ARG;
     int rc = vis_read_bytes(src, td->file_offset, raw_tmp, rb);
@@ -269,7 +274,7 @@ static int vis_load_vec1d_pair(const q4_vis_src_t *src,
                                const q4_vis_tensor_desc_t *t1,
                                uint32_t n_elems, uint8_t *raw_tmp, size_t raw_cap,
                                float *dst0, float *dst1) {
-    if (!t0 || !t1 || t0->ndims != 1u || t1->ndims != 1u ||
+    if (!src || !t0 || !t1 || t0->ndims != 1u || t1->ndims != 1u ||
         t0->dims[0] != n_elems || t1->dims[0] != n_elems) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -278,16 +283,20 @@ static int vis_load_vec1d_pair(const q4_vis_src_t *src,
     if (rb0 == 0u || rb1 == 0u || (uint64_t)rb0 > t0->byte_size || (uint64_t)rb1 > t1->byte_size) {
         return Q4_ERR_INVALID_ARG;
     }
-    if (!src->host_ptr && t1->file_offset >= t0->file_offset + (uint64_t)rb0) {
-        uint64_t span = (t1->file_offset - t0->file_offset) + (uint64_t)rb1;
-        if (span <= (uint64_t)rb0 + (uint64_t)rb1 + 256ULL && span <= (uint64_t)raw_cap) {
-            int rc = vis_read_bytes(src, t0->file_offset, raw_tmp, (size_t)span);
-            if (rc != Q4_OK) return rc;
-            rc = vis_unpack_vec_f32(t0->dtype, raw_tmp, n_elems, dst0);
-            if (rc != Q4_OK) return rc;
-            return vis_unpack_vec_f32(t1->dtype,
-                                      raw_tmp + (size_t)(t1->file_offset - t0->file_offset),
-                                      n_elems, dst1);
+    if (!src->host_ptr &&
+        t0->file_offset <= UINT64_MAX - (uint64_t)rb0 &&
+        t1->file_offset >= t0->file_offset + (uint64_t)rb0) {
+        const uint64_t gap = t1->file_offset - t0->file_offset;
+        if (gap <= (uint64_t)rb0 + 256ULL &&
+            gap <= UINT64_MAX - (uint64_t)rb1) {
+            const uint64_t span = gap + (uint64_t)rb1;
+            if (span <= (uint64_t)raw_cap) {
+                int rc = vis_read_bytes(src, t0->file_offset, raw_tmp, (size_t)span);
+                if (rc != Q4_OK) return rc;
+                rc = vis_unpack_vec_f32(t0->dtype, raw_tmp, n_elems, dst0);
+                if (rc != Q4_OK) return rc;
+                return vis_unpack_vec_f32(t1->dtype, raw_tmp + (size_t)gap, n_elems, dst1);
+            }
         }
     }
     int rc = vis_load_vec1d(src, t0, n_elems, raw_tmp, raw_cap, dst0);
@@ -1443,35 +1452,35 @@ static __attribute__((noinline)) int vis_attn_try_hmx_hf_v81(
                 break;
             }
         }
-        if (!ok) {
+        if (ok) {
+            pipe->sess            = sess;
+            pipe->bias_id         = vtcm->hmx_bias_id;
+            pipe->qkv             = qkv;
+            pipe->out             = out;
+            pipe->N_sp            = N_sp;
+            pipe->nt              = nt;
+            pipe->D               = D;
+            pipe->H               = H;
+            pipe->n_b             = n_b;
+            pipe->total_tasks     = nt * H;
+            pipe->g_base          = sqrtf(scale * 1.4426950408889634f);
+            pipe->use_nop         = use_nop;
+            pipe->hmx_err         = Q4_OK;
+            pipe->ddr_work        = ddr_work;
+            pipe->ddr_work_stride = ddr_work_stride;
+            const uint32_t tail_valid = N_sp - (n_b - 1u) * 32u;
+            for (uint32_t c = 0u; c < 32u; c++) {
+                uint16_t mv = (c >= tail_valid) ? 0xFFFFu : 0x0000u;
+                pipe->tail_mask[2u * c + 0u] = mv;
+                pipe->tail_mask[2u * c + 1u] = mv;
+            }
+            q4_pool_dispatch(sess, vis_attn_hmx_pipe_worker, pipe);
+            int rc = pipe->hmx_err;
             free(pipe);
-            return 1;
+            return (rc == Q4_OK) ? Q4_OK : 1;
         }
-        pipe->sess            = sess;
-        pipe->bias_id         = vtcm->hmx_bias_id;
-        pipe->qkv             = qkv;
-        pipe->out             = out;
-        pipe->N_sp            = N_sp;
-        pipe->nt              = nt;
-        pipe->D               = D;
-        pipe->H               = H;
-        pipe->n_b             = n_b;
-        pipe->total_tasks     = nt * H;
-        pipe->g_base          = sqrtf(scale * 1.4426950408889634f);
-        pipe->use_nop         = use_nop;
-        pipe->hmx_err         = Q4_OK;
-        pipe->ddr_work        = ddr_work;
-        pipe->ddr_work_stride = ddr_work_stride;
-        const uint32_t tail_valid = N_sp - (n_b - 1u) * 32u;
-        for (uint32_t c = 0u; c < 32u; c++) {
-            uint16_t mv = (c >= tail_valid) ? 0xFFFFu : 0x0000u;
-            pipe->tail_mask[2u * c + 0u] = mv;
-            pipe->tail_mask[2u * c + 1u] = mv;
-        }
-        q4_pool_dispatch(sess, vis_attn_hmx_pipe_worker, pipe);
-        int rc = pipe->hmx_err;
+        /* Unlucky 4 MiB page split prevented 2-head ping-pong: fall through to 544 KiB tiled HMX! */
         free(pipe);
-        return (rc == Q4_OK) ? Q4_OK : 1;
     }
 
     /* High-res 1024 < N_sp <= 4096: Online-tiled BQ=256 (8 blks) x BK=512 (16 blks) */
@@ -2586,6 +2595,87 @@ static void vis_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+/* 4 MiB-TLB-safe dynamic VTCM layout planner for Mode D HMX Linear.
+ * Because vis_vtcm_bump() is strictly monotone in (cur, bytes), any layout that succeeds
+ * for max_nm is mathematically guaranteed to succeed for every tail chunk n_m <= max_nm! */
+typedef struct {
+    uint8_t  *act_v0;
+    uint8_t  *act_v1;
+    uint8_t  *out_crot0;
+    uint8_t  *out_crot1;
+    float    *out_acc_vtcm;
+    uint32_t *bias0;
+    uint32_t *bias1;
+    float    *sc0;
+    float    *sc1;
+    float    *sc2;
+    uint8_t  *rm_pool_base;
+    int       all_in_vtcm;
+    int       act_db;
+} vis_hmx_dyn_layout_t;
+
+static int vis_plan_hmx_dyn_vtcm(uint8_t *dyn_base, uint8_t *dyn_end,
+                                 uint32_t n_m, size_t tot_act_bytes,
+                                 size_t max_chunk_act_bytes, size_t rm_total,
+                                 vis_hmx_dyn_layout_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (n_m == 0u || dyn_base >= dyn_end) return 0;
+    const size_t out_crot_b = (size_t)VIS_HMX_SUPER_PAIRS * n_m * 4096u;
+    const size_t out_acc_b  = (size_t)VIS_HMX_SUPER_PAIRS * n_m * 32u * 64u * sizeof(float);
+
+    /* Try 1: ALL act_crot in VTCM + out_crot[0..1] + out_acc_vtcm (QKV/PROJ/FC1/Merger!) */
+    uint8_t *cur = dyn_base;
+    uint8_t *a0 = vis_vtcm_bump(&cur, dyn_end, tot_act_bytes, 2048u, 1);
+    uint8_t *o0 = a0 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
+    uint8_t *o1 = o0 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
+    uint8_t *b0 = o1 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
+    uint8_t *b1 = b0 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
+    uint8_t *s0 = b1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
+    uint8_t *s1 = s0 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
+    uint8_t *s2 = s1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
+    if (s2) {
+        out->all_in_vtcm = 1;
+        out->act_v0 = a0; out->out_crot0 = o0; out->out_crot1 = o1;
+        out->bias0 = (uint32_t *)b0; out->bias1 = (uint32_t *)b1;
+        out->sc0 = (float *)s0; out->sc1 = (float *)s1; out->sc2 = (float *)s2;
+        uint8_t *acc_p = vis_vtcm_bump(&cur, dyn_end, out_acc_b, 128u, 0);
+        if (acc_p) out->out_acc_vtcm = (float *)acc_p;
+        /* rm_pool runs BEFORE pipe starts; reuse disjoint [a0 + tot_act_bytes .. dyn_end) or [dyn_base .. a0)! */
+        uint8_t *rm_cur = a0 + tot_act_bytes;
+        out->rm_pool_base = vis_vtcm_bump(&rm_cur, dyn_end, rm_total, 128u, 0);
+        if (!out->rm_pool_base && a0 > dyn_base) {
+            rm_cur = dyn_base;
+            out->rm_pool_base = vis_vtcm_bump(&rm_cur, a0, rm_total, 128u, 0);
+        }
+        return 1;
+    }
+
+    /* Try 2: Double-buffered act_crot[0..1] + out_crot[0..1] + out_acc_vtcm (FC2!) */
+    cur = dyn_base;
+    a0 = vis_vtcm_bump(&cur, dyn_end, max_chunk_act_bytes, 2048u, 1);
+    uint8_t *a1 = a0 ? vis_vtcm_bump(&cur, dyn_end, max_chunk_act_bytes, 2048u, 1) : NULL;
+    o0 = a1 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
+    o1 = o0 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
+    b0 = o1 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
+    b1 = b0 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
+    s0 = b1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
+    s1 = s0 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
+    s2 = s1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
+    if (s2) {
+        out->act_db = 1;
+        out->act_v0 = a0; out->act_v1 = a1; out->out_crot0 = o0; out->out_crot1 = o1;
+        out->bias0 = (uint32_t *)b0; out->bias1 = (uint32_t *)b1;
+        out->sc0 = (float *)s0; out->sc1 = (float *)s1; out->sc2 = (float *)s2;
+        uint8_t *acc_p = vis_vtcm_bump(&cur, dyn_end, out_acc_b, 128u, 0);
+        if (acc_p) out->out_acc_vtcm = (float *)acc_p;
+        /* act_pack writes DDR pool, so full [dyn_base .. dyn_end) is free for rm_pool! */
+        uint8_t *rm_cur = dyn_base;
+        out->rm_pool_base = vis_vtcm_bump(&rm_cur, dyn_end, rm_total, 128u, 0);
+        return 1;
+    }
+    return 0;
+}
+
 /* Mode D HMX Linear wrapper: Y[M_rows, N_out] = [gelu_tanh](X[M_rows, K] @ W^T + bias [+ Y]). */
 static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
                                   q4_dma_ctx_t *dma, const q4_vis_src_t *src,
@@ -2608,6 +2698,16 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
     const uint32_t n_k_chunks   = (K + base_k_chunk - 1u) / base_k_chunk;
     if (n_k_chunks == 0u || n_k_chunks > VIS_HMX_MAX_KCHUNKS) return 1;
 
+    uint32_t sum_kc = 0u, max_kc = 0u;
+    for (uint32_t ki = 0u; ki < n_k_chunks; ki++) {
+        uint32_t k0 = ki * base_k_chunk;
+        uint32_t kv = (k0 + base_k_chunk <= K) ? base_k_chunk : (K - k0);
+        uint32_t kc = (kv + 63u) & ~63u;
+        sum_kc += kc;
+        if (kc > max_kc) max_kc = kc;
+    }
+    if (max_kc == 0u) return 1;
+
     /* Dynamic contiguous post-wgt_crot VTCM region (4,000 KiB on 8 MiB v81, 5,824 KiB on 12 MiB v85!) */
     uint8_t *dyn_base  = vtcm->vis.act_crot;
     size_t   dyn_bytes = vtcm->vis.act_crot_bytes;
@@ -2621,14 +2721,19 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
     }
     uint8_t *dyn_end = dyn_base + dyn_bytes;
 
-    /* Choose max_nm (up to 28 with full VTCM act+acc, or 18 fallback) so every tile fits cleanly! */
+    /* Choose AND 4 MiB-page-validate max_nm BEFORE entering m_base loop (never overflow legacy Map 5.2B!) */
     const uint32_t nw_act = q4_session_n_workers(sess);
     const uint32_t rm_stride = 40960u; /* 40 KiB >= 32 * 576 * 2 B (128B aligned) */
     const size_t   rm_total  = (size_t)nw_act * rm_stride;
+    uint32_t n_m_cap = (M_rows + 31u) >> 5;
+    if (n_m_cap > 32u) n_m_cap = 32u;
     uint32_t max_nm = 18u;
+    int use_dyn_layout = 0;
+    vis_hmx_dyn_layout_t lay;
+
     if (dyn_contig) {
         /* 28 * (72 + 32 + 32) KiB + 16 KiB = 3,824 KiB <= 4,000 KiB! */
-        const size_t per_nm_all = (size_t)n_k_chunks * base_k_chunk * 64u +
+        const size_t per_nm_all = (size_t)sum_kc * 64u +
                                   (size_t)VIS_HMX_SUPER_PAIRS * 8192u +
                                   (size_t)VIS_HMX_SUPER_PAIRS * 8192u;
         if (n_k_chunks <= 2u && dyn_bytes >= 32u * 1024u + per_nm_all) {
@@ -2637,7 +2742,7 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
             if (fit_nm >= 18u) max_nm = fit_nm;
         } else {
             /* FC2 / multi-chunk: reserve 2x single-chunk act_crot + out_crot[0..1] + out_acc_vtcm */
-            const size_t per_nm_db = (size_t)2u * base_k_chunk * 64u +
+            const size_t per_nm_db = (size_t)2u * max_kc * 64u +
                                      (size_t)VIS_HMX_SUPER_PAIRS * 16384u;
             if (dyn_bytes >= 32u * 1024u + per_nm_db) {
                 uint32_t fit_nm = (uint32_t)((dyn_bytes - 32u * 1024u) / per_nm_db);
@@ -2645,9 +2750,26 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
                 if (fit_nm >= 18u) max_nm = fit_nm;
             }
         }
-    } else {
-        uint32_t fit_nm = vtcm->vis.act_crot_bytes / (base_k_chunk * 64u);
-        if (fit_nm < max_nm) max_nm = fit_nm;
+        if (max_nm > n_m_cap) max_nm = n_m_cap;
+        /* Shrink max_nm until the actual 4 MiB-TLB-guarded planner succeeds on this VTCM base! */
+        while (max_nm > 0u) {
+            if (vis_plan_hmx_dyn_vtcm(dyn_base, dyn_end, max_nm,
+                                      (size_t)max_nm * sum_kc * 64u,
+                                      (size_t)max_nm * max_kc * 64u,
+                                      rm_total, &lay)) {
+                use_dyn_layout = 1;
+                break;
+            }
+            max_nm--;
+        }
+    }
+    if (!use_dyn_layout) {
+        /* Legacy Map 5.2B static layout: out_crot[0..1] are strictly 288 KiB = 18 tiles each! */
+        if (vtcm->vis.out_f32_bytes < 712u * 1024u) return 1;
+        uint32_t leg_nm = vtcm->vis.act_crot_bytes / (max_kc * 64u);
+        if (leg_nm > 18u) leg_nm = 18u;
+        if (leg_nm > n_m_cap) leg_nm = n_m_cap;
+        max_nm = leg_nm;
     }
     if (max_nm == 0u) return 1;
 
@@ -2702,87 +2824,37 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
         }
 
         /* Plan dynamic VTCM sub-layout (strictly 4 MiB TLB page safe!) */
-        uint8_t  *act_v0 = NULL, *act_v1 = NULL;
-        uint8_t  *out_crot0 = NULL, *out_crot1 = NULL;
-        float    *out_acc_vtcm = NULL;
-        uint32_t *bias0 = NULL, *bias1 = NULL;
-        float    *sc0 = NULL, *sc1 = NULL, *sc2 = NULL;
-        uint8_t  *rm_pool_base = NULL;
-        uint8_t  *rm_pool_ddr  = NULL;
-        int all_in_vtcm = 0;
-        int act_db = 0;
-
-        const size_t out_crot_b = (size_t)VIS_HMX_SUPER_PAIRS * n_m * 4096u;
-        const size_t out_acc_b  = (size_t)VIS_HMX_SUPER_PAIRS * n_m * 32u * 64u * sizeof(float);
-
-        if (dyn_contig) {
-            /* Try 1: ALL act_crot in VTCM + out_crot[0..1] + out_acc_vtcm (QKV/PROJ/FC1/Merger!) */
-            uint8_t *cur = dyn_base;
-            uint8_t *a0 = vis_vtcm_bump(&cur, dyn_end, tot_act_bytes, 2048u, 1);
-            uint8_t *o0 = a0 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
-            uint8_t *o1 = o0 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
-            uint8_t *b0 = o1 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
-            uint8_t *b1 = b0 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
-            uint8_t *s0 = b1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
-            uint8_t *s1 = s0 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
-            uint8_t *s2 = s1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
-            if (s2) {
-                all_in_vtcm = 1;
-                act_v0 = a0; out_crot0 = o0; out_crot1 = o1;
-                bias0 = (uint32_t *)b0; bias1 = (uint32_t *)b1;
-                sc0 = (float *)s0; sc1 = (float *)s1; sc2 = (float *)s2;
-                uint8_t *acc_p = vis_vtcm_bump(&cur, dyn_end, out_acc_b, 128u, 0);
-                if (acc_p) out_acc_vtcm = (float *)acc_p;
-                /* rm_pool runs BEFORE pipe starts; reuse [a0 + tot_act_bytes .. dyn_end)! */
-                uint8_t *rm_cur = a0 + tot_act_bytes;
-                rm_pool_base = vis_vtcm_bump(&rm_cur, dyn_end, rm_total, 128u, 0);
-            } else {
-                /* Try 2: Double-buffered act_crot[0..1] + out_crot[0..1] + out_acc_vtcm (FC2!) */
-                cur = dyn_base;
-                a0 = vis_vtcm_bump(&cur, dyn_end, max_chunk_act_bytes, 2048u, 1);
-                uint8_t *a1 = a0 ? vis_vtcm_bump(&cur, dyn_end, max_chunk_act_bytes, 2048u, 1) : NULL;
-                o0 = a1 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
-                o1 = o0 ? vis_vtcm_bump(&cur, dyn_end, out_crot_b, 2048u, 1) : NULL;
-                b0 = o1 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
-                b1 = b0 ? vis_vtcm_bump(&cur, dyn_end, 2048u, 256u, 1) : NULL;
-                s0 = b1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
-                s1 = s0 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
-                s2 = s1 ? vis_vtcm_bump(&cur, dyn_end, 1024u, 128u, 0) : NULL;
-                if (s2) {
-                    act_db = 1;
-                    act_v0 = a0; act_v1 = a1; out_crot0 = o0; out_crot1 = o1;
-                    bias0 = (uint32_t *)b0; bias1 = (uint32_t *)b1;
-                    sc0 = (float *)s0; sc1 = (float *)s1; sc2 = (float *)s2;
-                    uint8_t *acc_p = vis_vtcm_bump(&cur, dyn_end, out_acc_b, 128u, 0);
-                    if (acc_p) out_acc_vtcm = (float *)acc_p;
-                    /* act_pack writes DDR pool, so full dyn_base is free for rm_pool! */
-                    uint8_t *rm_cur = dyn_base;
-                    rm_pool_base = vis_vtcm_bump(&rm_cur, dyn_end, rm_total, 128u, 0);
-                }
+        uint8_t *rm_pool_ddr = NULL;
+        int dyn_ok = use_dyn_layout &&
+            vis_plan_hmx_dyn_vtcm(dyn_base, dyn_end, n_m, tot_act_bytes,
+                                  max_chunk_act_bytes, rm_total, &lay);
+        if (!dyn_ok) {
+            /* Legacy Map 5.2B static layout strictly requires n_m <= 18 and single-chunk fit! */
+            if (n_m > 18u || max_chunk_act_bytes > (size_t)vtcm->vis.act_crot_bytes ||
+                vtcm->vis.out_f32_bytes < 712u * 1024u) {
+                return (m_base == 0u) ? 1 : Q4_ERR_INTERNAL;
             }
+            memset(&lay, 0, sizeof(lay));
+            lay.all_in_vtcm  = (tot_act_bytes <= (size_t)vtcm->vis.act_crot_bytes) ? 1 : 0;
+            lay.act_v0       = vtcm->vis.act_crot;
+            lay.out_crot0    = vtcm->vis.out_f32 + 128u * 1024u;
+            lay.out_crot1    = vtcm->vis.out_f32 + 416u * 1024u;
+            lay.bias0        = (uint32_t *)(vtcm->vis.out_f32 + 704u * 1024u);
+            lay.bias1        = (uint32_t *)(vtcm->vis.out_f32 + 706u * 1024u);
+            lay.sc0          = (float    *)(vtcm->vis.out_f32 + 708u * 1024u);
+            lay.sc1          = (float    *)(vtcm->vis.out_f32 + 709u * 1024u);
+            lay.sc2          = (float    *)(vtcm->vis.out_f32 + 710u * 1024u);
+            if (rm_total <= (size_t)vtcm->vis.misc_bytes) lay.rm_pool_base = vtcm->vis.misc;
         }
-        if (!out_crot0) {
-            /* Legacy Map 5.2B static layout fallback */
-            all_in_vtcm  = (tot_act_bytes <= (size_t)vtcm->vis.act_crot_bytes) ? 1 : 0;
-            act_v0       = vtcm->vis.act_crot;
-            out_crot0    = vtcm->vis.out_f32 + 128u * 1024u;
-            out_crot1    = vtcm->vis.out_f32 + 416u * 1024u;
-            bias0        = (uint32_t *)(vtcm->vis.out_f32 + 704u * 1024u);
-            bias1        = (uint32_t *)(vtcm->vis.out_f32 + 706u * 1024u);
-            sc0          = (float    *)(vtcm->vis.out_f32 + 708u * 1024u);
-            sc1          = (float    *)(vtcm->vis.out_f32 + 709u * 1024u);
-            sc2          = (float    *)(vtcm->vis.out_f32 + 710u * 1024u);
-            if (rm_total <= (size_t)vtcm->vis.misc_bytes) rm_pool_base = vtcm->vis.misc;
-        }
-        if (!rm_pool_base) {
+        if (!lay.rm_pool_base) {
             rm_pool_ddr = (uint8_t *)vis_alloc_aligned_uninit(128u, rm_total);
             if (!rm_pool_ddr) return Q4_ERR_INTERNAL;
-            rm_pool_base = rm_pool_ddr;
+            lay.rm_pool_base = rm_pool_ddr;
         }
 
-        uint8_t *act_dst_base = act_v0;
+        uint8_t *act_dst_base = lay.act_v0;
         const uint8_t *act_ddr_ptr = NULL;
-        if (!all_in_vtcm) {
+        if (!lay.all_in_vtcm) {
             if (!(*act_ddr_pool_io) || *act_ddr_cap_io < tot_act_bytes) {
                 uint8_t *np = (uint8_t *)vis_alloc_aligned_uninit(128u, tot_act_bytes);
                 if (!np) { free(rm_pool_ddr); return Q4_ERR_INTERNAL; }
@@ -2809,7 +2881,7 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
         vis_hmx_act_pack_job_t apj;
         apj.X            = X;
         apj.act_dst_base = act_dst_base;
-        apj.rm_pool_base = rm_pool_base;
+        apj.rm_pool_base = lay.rm_pool_base;
         apj.rm_stride    = rm_stride;
         apj.sx_ddr       = sx_ddr;
         apj.pad_ddr      = pad_ddr;
@@ -2833,19 +2905,19 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
         pipe.wgt_raw[1]       = vtcm->vis.wgt_raw[1];
         pipe.wgt_crot[0]      = vtcm->vis.wgt_crot[0];
         pipe.wgt_crot[1]      = vtcm->vis.wgt_crot[1];
-        pipe.act_crot_vtcm[0] = act_v0;
-        pipe.act_crot_vtcm[1] = act_v1;
+        pipe.act_crot_vtcm[0] = lay.act_v0;
+        pipe.act_crot_vtcm[1] = lay.act_v1;
         pipe.act_crot_ddr     = act_ddr_ptr;
-        pipe.act_all_in_vtcm  = all_in_vtcm;
-        pipe.act_double_buf   = act_db;
-        pipe.out_crot[0]      = out_crot0;
-        pipe.out_crot[1]      = out_crot1;
-        pipe.out_acc_vtcm     = out_acc_vtcm;
-        pipe.bias_buf[0]      = bias0;
-        pipe.bias_buf[1]      = bias1;
-        pipe.sc_w_eff[0]      = sc0;
-        pipe.sc_w_eff[1]      = sc1;
-        pipe.sc_w_eff[2]      = sc2;
+        pipe.act_all_in_vtcm  = lay.all_in_vtcm;
+        pipe.act_double_buf   = lay.act_db;
+        pipe.out_crot[0]      = lay.out_crot0;
+        pipe.out_crot[1]      = lay.out_crot1;
+        pipe.out_acc_vtcm     = lay.out_acc_vtcm;
+        pipe.bias_buf[0]      = lay.bias0;
+        pipe.bias_buf[1]      = lay.bias1;
+        pipe.sc_w_eff[0]      = lay.sc0;
+        pipe.sc_w_eff[1]      = lay.sc1;
+        pipe.sc_w_eff[2]      = lay.sc2;
         pipe.sx_all           = sx_ddr;
         pipe.ddr_work         = ddr_work;
         pipe.ddr_work_stride  = ddr_work_stride;

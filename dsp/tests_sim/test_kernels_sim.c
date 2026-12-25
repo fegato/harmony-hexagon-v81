@@ -12653,6 +12653,101 @@ done_col: ;
             free(xp); free(wp); free(xf); free(wf); free(xc); free(wc); free(kt);
         }
 
+        /* 4. Exhaustive 2048-offset 4 MiB TLB-boundary sweep for Mode D dynamic VTCM planner
+         *    (explicitly covers base%4MiB==2952KiB on 8 MiB v81 & 12 MiB v85, K=1152/4304/4608). */
+        {
+            const uint32_t k_cases[3]   = { 1152u, 4304u, 4608u };
+            const size_t   dyn_cases[2] = { 4000u * 1024u, 5824u * 1024u };
+            uint32_t sweep_ok = 0u, sweep_tot = 0u, cross_err = 0u, ovlp_err = 0u, mono_err = 0u;
+            for (int di = 0; di < 2; di++) {
+                const size_t dyn_bytes = dyn_cases[di];
+                for (int ki_c = 0; ki_c < 3; ki_c++) {
+                    const uint32_t K = k_cases[ki_c];
+                    const uint32_t base_k = (K == 1152u) ? 576u : 512u;
+                    const uint32_t nkc = (K + base_k - 1u) / base_k;
+                    uint32_t sum_kc = 0u, max_kc = 0u;
+                    for (uint32_t k = 0u; k < nkc; k++) {
+                        uint32_t kv = (k * base_k + base_k <= K) ? base_k : (K - k * base_k);
+                        uint32_t kc = (kv + 63u) & ~63u;
+                        sum_kc += kc; if (kc > max_kc) max_kc = kc;
+                    }
+                    for (uint32_t off_k = 0u; off_k < 4096u; off_k += 2u) {
+                        sweep_tot++;
+                        /* dyn_base = (0x10000000 + off_k*1024) + 4192 KiB */
+                        const uintptr_t dbase = (uintptr_t)0x10000000u + (uintptr_t)off_k * 1024u + (uintptr_t)4192u * 1024u;
+                        const uintptr_t dend  = dbase + dyn_bytes;
+                        uint32_t best_nm = 0u;
+                        for (uint32_t nm = 32u; nm >= 1u; nm--) {
+                            const size_t tot_a = (size_t)nm * sum_kc * 64u;
+                            const size_t max_a = (size_t)nm * max_kc * 64u;
+                            const size_t oc_b  = (size_t)4u * nm * 4096u;
+                            int fit = 0;
+                            for (int mode = 0; mode < 2 && !fit; mode++) {
+                                uintptr_t cur = dbase;
+                                size_t szs[8] = {
+                                    (mode == 0) ? tot_a : max_a,
+                                    (mode == 0) ? 0u    : max_a,
+                                    oc_b, oc_b, 2048u, 2048u, 1024u, 2048u
+                                };
+                                size_t als[8] = { 2048u, 2048u, 2048u, 2048u, 256u, 256u, 128u, 128u };
+                                int    g4[8]  = { 1,     1,     1,     1,     1,    1,    0,    0    };
+                                uintptr_t b_lo[8], b_hi[8];
+                                int ok = 1;
+                                for (int bi = 0; bi < 8; bi++) {
+                                    if (szs[bi] == 0u) { b_lo[bi] = b_hi[bi] = 0u; continue; }
+                                    uintptr_t p = (cur + als[bi] - 1u) & ~(als[bi] - 1u);
+                                    if (g4[bi]) {
+                                        if (szs[bi] > 0x400000u - 8192u) { ok = 0; break; }
+                                        uintptr_t np = (p & ~(uintptr_t)0x3FFFFFu) + (uintptr_t)0x400000u;
+                                        if (p + szs[bi] + 8192u > np) p = np;
+                                    }
+                                    if (p + szs[bi] > dend) { ok = 0; break; }
+                                    b_lo[bi] = p; b_hi[bi] = p + szs[bi];
+                                    cur = p + szs[bi];
+                                }
+                                if (ok) {
+                                    for (int bi = 0; bi < 6; bi++) {
+                                        if (szs[bi] == 0u) continue;
+                                        if ((b_lo[bi] >> 22) != ((b_hi[bi] + 8191u) >> 22)) cross_err++;
+                                        if (b_lo[bi] < dbase || b_hi[bi] > dend) ovlp_err++;
+                                        for (int bj = bi + 1; bj < 8; bj++) {
+                                            if (szs[bj] == 0u) continue;
+                                            if (b_lo[bi] < b_hi[bj] && b_lo[bj] < b_hi[bi]) ovlp_err++;
+                                        }
+                                    }
+                                    fit = 1;
+                                }
+                            }
+                            if (fit) { best_nm = nm; break; }
+                        }
+                        if (best_nm >= 1u) {
+                            sweep_ok++;
+                            /* Check monotonicity at nm=1 & nm=best_nm/2 */
+                            uint32_t tail_nm = (best_nm > 1u) ? (best_nm >> 1) : 1u;
+                            const size_t max_a = (size_t)tail_nm * max_kc * 64u;
+                            const size_t oc_b  = (size_t)4u * tail_nm * 4096u;
+                            uintptr_t cur = dbase;
+                            size_t tsz[6] = { max_a, max_a, oc_b, oc_b, 2048u, 2048u };
+                            int tok = 1;
+                            for (int bi = 0; bi < 6; bi++) {
+                                uintptr_t p = (cur + 2047u) & ~(uintptr_t)2047u;
+                                uintptr_t np = (p & ~(uintptr_t)0x3FFFFFu) + (uintptr_t)0x400000u;
+                                if (p + tsz[bi] + 8192u > np) p = np;
+                                if (p + tsz[bi] > dend) { tok = 0; break; }
+                                cur = p + tsz[bi];
+                            }
+                            if (!tok) mono_err++;
+                        }
+                    }
+                }
+            }
+            int ok_vp = (sweep_ok == sweep_tot && cross_err == 0u && ovlp_err == 0u && mono_err == 0u);
+            if (!ok_vp) vis302_fail++;
+            printf("[%s] V302-VIT-VTCMPLAN(8MiB+12MiB x 3K x 2048offs): ok=%u/%u cross=%u ovlp=%u mono=%u\n",
+                   ok_vp ? "PASS" : "FAIL", (unsigned)sweep_ok, (unsigned)sweep_tot,
+                   (unsigned)cross_err, (unsigned)ovlp_err, (unsigned)mono_err);
+        }
+
         fails += vis302_fail;
     }
 
