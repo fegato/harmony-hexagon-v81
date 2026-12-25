@@ -529,12 +529,164 @@ static void test_q8_sidecar_k4v4_optin_and_zero_sidecar_mode(void) {
     }
 }
 
+static void test_verifier_invariants_budget_oom_and_spec_prefix(void) {
+    /* 1. Strict Single-Budget Invariant: arena_bytes <= plan.total_bytes <= cfg.budget_bytes */
+    {
+        q4_allotrope_config_t cfg;
+        q4_allotrope_config_default(&cfg);
+        cfg.max_seqs     = 16u;
+        cfg.budget_bytes = 36ULL * 1024ULL * 1024ULL;
+        q4_allotrope_kv_t *kv16 = q4_allotrope_kv_create(&cfg);
+        CHECK(kv16 != NULL, "Created max_seqs=16 pool inside 36 MiB strict budget");
+        if (kv16) {
+            q4_allotrope_stats_t st;
+            q4_allotrope_budget_plan_t pl;
+            q4_allotrope_kv_get_stats(kv16, &st);
+            q4_allotrope_kv_get_plan(kv16, &pl);
+            CHECK(st.arena_bytes <= pl.total_bytes && pl.total_bytes <= cfg.budget_bytes,
+                  "max_seqs=16 36 MiB: arena_bytes <= plan.total_bytes <= budget_bytes (0 B overrun)");
+            q4_allotrope_kv_destroy(kv16);
+        }
+
+        /* Tight budget = exact plan.total_bytes from q4_allotrope_plan_budget() */
+        q4_allotrope_budget_plan_t tight_pl;
+        CHECK(q4_allotrope_plan_budget(36ULL * 1024ULL * 1024ULL, 10u, 16u, 2u, 256u,
+                                       Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16,
+                                       10u, 4096ULL, 4096u, &tight_pl) == 0,
+              "Planned tight budget with 4 KiB workspace");
+        q4_allotrope_config_default(&cfg);
+        cfg.max_seqs        = 4u;
+        cfg.budget_bytes    = tight_pl.total_bytes;
+        cfg.workspace_bytes = 4096ULL;
+        q4_allotrope_kv_t *kv_tight = q4_allotrope_kv_create(&cfg);
+        CHECK(kv_tight != NULL, "Created max_seqs=4 pool at tight cfg.budget_bytes == plan.total_bytes");
+        if (kv_tight) {
+            q4_allotrope_stats_t st;
+            q4_allotrope_budget_plan_t pl;
+            q4_allotrope_kv_get_stats(kv_tight, &st);
+            q4_allotrope_kv_get_plan(kv_tight, &pl);
+            CHECK(st.arena_bytes + cfg.workspace_bytes == pl.total_bytes &&
+                  pl.total_bytes <= cfg.budget_bytes,
+                  "Tight budget: arena_bytes + workspace == plan.total_bytes <= budget_bytes");
+            q4_allotrope_kv_destroy(kv_tight);
+        }
+
+        /* High-layer high-seq scale test (n_layers=64, max_seqs=16) */
+        q4_allotrope_config_default(&cfg);
+        cfg.n_layers         = 64u;
+        cfg.max_seqs         = 16u;
+        cfg.num_native_slots = 2u;
+        cfg.budget_bytes     = 32ULL * 1024ULL * 1024ULL;
+        q4_allotrope_kv_t *kv64 = q4_allotrope_kv_create(&cfg);
+        CHECK(kv64 != NULL, "Created n_layers=64 max_seqs=16 pool inside 32 MiB budget");
+        if (kv64) {
+            q4_allotrope_stats_t st;
+            q4_allotrope_budget_plan_t pl;
+            q4_allotrope_kv_get_stats(kv64, &st);
+            q4_allotrope_kv_get_plan(kv64, &pl);
+            CHECK(st.arena_bytes <= pl.total_bytes && pl.total_bytes <= cfg.budget_bytes,
+                  "n_layers=64 max_seqs=16: 0 B budget overrun");
+            q4_allotrope_kv_destroy(kv64);
+        }
+    }
+
+    /* 2. Atomic Multi-Page OOM: zero leaked blocks & valid snapshot load after OOM */
+    {
+        q4_allotrope_config_t cfg;
+        q4_allotrope_config_default(&cfg);
+        cfg.n_layers          = 1u;
+        cfg.page_tokens       = 16u;
+        cfg.max_seqs          = 2u;
+        cfg.num_native_slots  = 2u;
+        cfg.budget_bytes      = 0ULL;
+        cfg.max_logical_pages = 5u; /* 4 usable blocks total */
+        q4_allotrope_kv_t *kv = q4_allotrope_kv_create(&cfg);
+        CHECK(kv != NULL, "Created tight 5-block pool for partial-OOM regression");
+        if (kv) {
+            uint32_t s0 = 0u, s1 = 0u;
+            float k_in[512], v_in[512];
+            fill_kv_vec(77u, 512u, k_in, v_in, 0.0f);
+            CHECK(q4_allotrope_kv_seq_alloc(kv, &s0) == 0 &&
+                  q4_allotrope_kv_seq_alloc(kv, &s1) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s0, 0u, 0u, k_in, v_in) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s1, 0u, 0u, k_in, v_in) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s1, 0u, 16u, k_in, v_in) == 0,
+                  "s0 holds 1 block, s1 holds 2 blocks (1 free block remains)");
+
+            /* Writing pos=48 on s0 needs 3 new blocks > 1 free -> MUST fail atomically! */
+            CHECK(q4_allotrope_kv_write_token(kv, s0, 0u, 48u, k_in, v_in) == -1,
+                  "OOM multi-page jump fails cleanly");
+            q4_allotrope_stats_t st;
+            q4_allotrope_kv_get_stats(kv, &st);
+            CHECK(q4_allotrope_kv_seq_len(kv, s0) == 1u &&
+                  q4_allotrope_kv_seq_page_count(kv, s0) == 1u &&
+                  st.used_logical_pages == 3u,
+                  "Atomic OOM leaked 0 logical blocks (s0_n_pages==1, used==3)");
+
+            /* Snapshot save & reload on s0 MUST succeed after OOM! */
+            size_t ssz = q4_allotrope_kv_snapshot_size(kv, s0, true);
+            uint8_t *sbuf = (uint8_t *)malloc(ssz);
+            size_t sw = 0u;
+            CHECK(sbuf != NULL &&
+                  q4_allotrope_kv_snapshot_save(kv, s0, true, sbuf, ssz, &sw) == 0 &&
+                  q4_allotrope_kv_snapshot_load(kv, s0, sbuf, sw) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s0) == 1u,
+                  "Snapshot save/load roundtrips cleanly after partial OOM rejection");
+            free(sbuf);
+            q4_allotrope_kv_destroy(kv);
+        }
+    }
+
+    /* 3. Speculative Transaction Committed-Prefix Protection (write_token & remap_token) */
+    {
+        q4_allotrope_config_t cfg;
+        q4_allotrope_config_default(&cfg);
+        cfg.n_layers          = 1u;
+        cfg.page_tokens       = 16u;
+        cfg.max_seqs          = 1u;
+        cfg.num_native_slots  = 3u;
+        cfg.budget_bytes      = 0ULL;
+        cfg.max_logical_pages = 8u;
+        q4_allotrope_kv_t *kv = q4_allotrope_kv_create(&cfg);
+        CHECK(kv != NULL, "Created pool for spec committed-prefix guard regression");
+        if (kv) {
+            uint32_t s0 = 0u;
+            float k_c[512], v_c[512], k_bad[512], v_bad[512], k_out[256], v_out[256];
+            for (uint32_t i = 0u; i < 512u; i++) {
+                k_c[i] = 1.0f; v_c[i] = 0.5f;
+                k_bad[i] = -3.0f; v_bad[i] = -2.0f;
+            }
+            CHECK(q4_allotrope_kv_seq_alloc(kv, &s0) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s0, 0u, 0u, k_c, v_c) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s0, 0u, 1u, k_c, v_c) == 0 &&
+                  q4_allotrope_kv_begin_spec(kv, s0) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s0, 0u, 2u, k_bad, v_bad) == 0,
+                  "Committed pos 0..1 and speculative pos 2 written");
+
+            /* Attempting to overwrite committed pos 0 or 1 via write_token or remap_token MUST fail! */
+            CHECK(q4_allotrope_kv_write_token(kv, s0, 0u, 0u, k_bad, v_bad) == -1 &&
+                  q4_allotrope_kv_write_token(kv, s0, 0u, 1u, k_bad, v_bad) == -1 &&
+                  q4_allotrope_kv_remap_token(kv, s0, 0u, 2u) == -1 &&
+                  q4_allotrope_kv_remap_token(kv, s0, 1u, 2u) == -1,
+                  "Speculative write_token & remap_token fail closed on committed prefix < spec_base_seq_len");
+
+            CHECK(q4_allotrope_kv_rollback_spec(kv, s0) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s0) == 2u &&
+                  q4_allotrope_kv_read_token_head(kv, s0, 0u, 0u, 0u, k_out, v_out, NULL) == 0 &&
+                  fabsf(k_out[0] - 1.0f) < 1e-3f && fabsf(v_out[0] - 0.5f) < 1e-3f,
+                  "After rollback_spec(), committed pos 0 retains exact original value 1.0");
+            q4_allotrope_kv_destroy(kv);
+        }
+    }
+}
+
 int main(void) {
     test_format_strides_and_dag();
     test_harmony_budget_tiers_and_slab_selector();
     test_sink_recent_lifecycle_and_fair_multi_seq();
     test_dflash2_rollback_remap_and_crc32_snapshot();
     test_q8_sidecar_k4v4_optin_and_zero_sidecar_mode();
+    test_verifier_invariants_budget_oom_and_spec_prefix();
 
     printf("ALLOTROPE_KV_UNIT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

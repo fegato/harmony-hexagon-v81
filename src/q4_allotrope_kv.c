@@ -253,14 +253,260 @@ uint64_t q4_allotrope_fmt_page_bytes(q4_allotrope_fmt_t fmt,
 }
 
 /* =========================================================================
- * Single-Budget Capacity Planner & Allotrope Eq. (2)-(3) Slab Sizing
+ * Exact Single-Arena Layout & Single-Budget Planner (Allotrope §5.2 + vLLM #75099)
  * ========================================================================= */
 
-static uint64_t allo_per_block_meta_bytes(void) {
-    /* VPT entry + flat int32_t native_slot_by_block + uint32_t free-stack entry */
-    return (uint64_t)sizeof(q4_allotrope_vpt_entry_t) +
-           (uint64_t)sizeof(int32_t) +
-           (uint64_t)sizeof(uint32_t);
+typedef struct allo_arena_layout {
+    uint64_t off_bak;
+    uint64_t packed_bytes;
+    uint64_t packed_padding_bytes;
+    uint64_t off_nat;
+    uint64_t native_bytes;
+    uint64_t off_vpt;
+    uint64_t off_map;
+    uint64_t off_lfree;
+    uint64_t off_nfree;
+    uint64_t off_keep;
+    uint64_t off_seq_blks;
+    uint64_t per_seq_bytes;
+    uint64_t off_vc;
+    uint64_t off_rk;
+    uint64_t off_rv;
+    uint64_t metadata_bytes;
+    uint64_t arena_bytes;
+} allo_arena_layout_t;
+
+/* Single source of truth for every byte allocated inside kv->arena so that
+ * kv->arena_bytes + workspace_bytes == plan.total_bytes <= cfg.budget_bytes ALWAYS. */
+static bool allo_compute_arena_layout(uint32_t n_layers,
+                                      uint32_t page_tokens,
+                                      uint32_t kv_heads,
+                                      uint32_t head_dim,
+                                      uint32_t max_seqs,
+                                      uint32_t num_logical_pages,
+                                      uint32_t num_native_slots,
+                                      q4_allotrope_fmt_t backing_fmt,
+                                      q4_allotrope_fmt_t native_fmt,
+                                      uint32_t packed_alignment,
+                                      allo_arena_layout_t *out) {
+    if (!out || num_logical_pages < 2u || max_seqs == 0u || max_seqs > Q4_ALLOTROPE_MAX_SEQS) {
+        return false;
+    }
+    if (packed_alignment == 0u || !allo_is_pow2_u32(packed_alignment)) return false;
+
+    const uint64_t backing_pg = q4_allotrope_fmt_page_bytes(
+        backing_fmt, n_layers, page_tokens, kv_heads, head_dim);
+    const uint64_t native_pg = q4_allotrope_fmt_page_bytes(
+        native_fmt, n_layers, page_tokens, kv_heads, head_dim);
+    if (backing_pg == 0ULL || native_pg == 0ULL) return false;
+
+    const uint32_t usable = num_logical_pages - 1u;
+    const uint64_t kv_dim = (uint64_t)kv_heads * (uint64_t)head_dim;
+    const uint64_t bak_align = (packed_alignment > 64u) ? (uint64_t)packed_alignment : 64ULL;
+
+    allo_arena_layout_t ly;
+    memset(&ly, 0, sizeof(ly));
+    ly.off_bak = 0ULL;
+
+    uint64_t off = 0ULL, next = 0ULL, sz = 0ULL;
+    if (!allo_mul_u64((uint64_t)num_logical_pages, backing_pg, &ly.packed_bytes) ||
+        !allo_align_up_u64(ly.packed_bytes, bak_align, &off)) {
+        return false;
+    }
+    ly.packed_padding_bytes = off - ly.packed_bytes;
+
+    ly.off_nat = off;
+    if (!allo_mul_u64((uint64_t)num_native_slots, native_pg, &ly.native_bytes) ||
+        !allo_add_u64(off, ly.native_bytes, &next) ||
+        !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_vpt = off;
+    if (!allo_mul_u64((uint64_t)num_logical_pages, (uint64_t)sizeof(q4_allotrope_vpt_entry_t), &sz) ||
+        !allo_add_u64(off, sz, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_map = off;
+    if (!allo_mul_u64((uint64_t)num_logical_pages, (uint64_t)sizeof(int32_t), &sz) ||
+        !allo_add_u64(off, sz, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_lfree = off;
+    if (!allo_mul_u64((uint64_t)usable, (uint64_t)sizeof(uint32_t), &sz) ||
+        !allo_add_u64(off, sz, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_nfree = off;
+    if (!allo_mul_u64((uint64_t)num_native_slots, (uint64_t)sizeof(uint32_t), &sz) ||
+        !allo_add_u64(off, sz, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_keep = off;
+    sz = ((uint64_t)num_logical_pages + 7ULL) / 8ULL;
+    if (!allo_add_u64(off, sz, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_seq_blks = off;
+    if (!allo_mul_u64((uint64_t)usable, (uint64_t)sizeof(uint32_t), &ly.per_seq_bytes) ||
+        !allo_mul_u64((uint64_t)max_seqs, ly.per_seq_bytes, &sz) ||
+        !allo_add_u64(off, sz, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_vc = off;
+    uint64_t vc_elems = 0ULL;
+    if (!allo_mul_u64((uint64_t)n_layers, kv_dim, &vc_elems) ||
+        !allo_mul_u64(vc_elems, (uint64_t)sizeof(float), &sz) ||
+        !allo_add_u64(off, sz, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    uint64_t rscr_b = 0ULL;
+    if (!allo_mul_u64(kv_dim, (uint64_t)sizeof(float), &rscr_b)) return false;
+
+    ly.off_rk = off;
+    if (!allo_add_u64(off, rscr_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.off_rv = off;
+    if (!allo_add_u64(off, rscr_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
+        return false;
+    }
+
+    ly.arena_bytes    = off;
+    ly.metadata_bytes = ly.arena_bytes - (ly.packed_bytes + ly.packed_padding_bytes + ly.native_bytes);
+    *out = ly;
+    return true;
+}
+
+static int allo_plan_budget_ex(uint64_t budget_bytes,
+                               uint32_t n_layers,
+                               uint32_t page_tokens,
+                               uint32_t kv_heads,
+                               uint32_t head_dim,
+                               uint32_t max_seqs,
+                               q4_allotrope_fmt_t backing_fmt,
+                               q4_allotrope_fmt_t native_fmt,
+                               uint32_t num_native_slots,
+                               uint64_t workspace_bytes,
+                               uint32_t packed_alignment,
+                               q4_allotrope_budget_plan_t *out_plan,
+                               allo_arena_layout_t *out_layout) {
+    if (!out_plan) return -1;
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    if (max_seqs == 0u || max_seqs > Q4_ALLOTROPE_MAX_SEQS) return -1;
+    if (packed_alignment == 0u || !allo_is_pow2_u32(packed_alignment)) return -1;
+    if (num_native_slots > 0u && !q4_allotrope_dag_can_convert(native_fmt, backing_fmt)) {
+        return -1;
+    }
+
+    const uint64_t backing_pg = q4_allotrope_fmt_page_bytes(
+        backing_fmt, n_layers, page_tokens, kv_heads, head_dim);
+    const uint64_t native_pg = q4_allotrope_fmt_page_bytes(
+        native_fmt, n_layers, page_tokens, kv_heads, head_dim);
+    if (backing_pg == 0ULL || native_pg == 0ULL) return -1;
+    if (budget_bytes <= workspace_bytes) return -1;
+
+    const uint64_t arena_cap = budget_bytes - workspace_bytes;
+    uint64_t hi_u64 = arena_cap / backing_pg;
+    if (hi_u64 > (uint64_t)(UINT32_MAX / page_tokens)) {
+        hi_u64 = (uint64_t)(UINT32_MAX / page_tokens);
+    }
+    if (hi_u64 < 2ULL) return -1;
+
+    /* Binary search for exact maximum num_logical_pages fitting arena_bytes <= arena_cap. */
+    uint32_t lo = 2u;
+    uint32_t hi = (uint32_t)hi_u64;
+    uint32_t best = 0u;
+    allo_arena_layout_t best_ly;
+    memset(&best_ly, 0, sizeof(best_ly));
+
+    while (lo <= hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        allo_arena_layout_t ly;
+        if (allo_compute_arena_layout(n_layers, page_tokens, kv_heads, head_dim, max_seqs,
+                                      mid, num_native_slots, backing_fmt, native_fmt,
+                                      packed_alignment, &ly) &&
+            ly.arena_bytes <= arena_cap) {
+            best    = mid;
+            best_ly = ly;
+            if (mid == UINT32_MAX) break;
+            lo = mid + 1u;
+        } else {
+            if (mid == 0u) break;
+            hi = mid - 1u;
+        }
+    }
+
+    if (best < 2u || num_native_slots >= best) return -1;
+
+    const uint32_t usable = best - 1u;
+    uint64_t max_toks_u64 = 0ULL;
+    if (!allo_mul_u64((uint64_t)usable, (uint64_t)page_tokens, &max_toks_u64) ||
+        max_toks_u64 > (uint64_t)UINT32_MAX) {
+        return -1;
+    }
+
+    uint64_t total_b = 0ULL;
+    if (!allo_add_u64(best_ly.arena_bytes, workspace_bytes, &total_b) || total_b > budget_bytes) {
+        return -1;
+    }
+
+    /* Compute pure-FP16 baseline usable tokens inside the same budget for capacity gain ratio. */
+    const uint64_t fp16_pg = q4_allotrope_fmt_page_bytes(
+        Q4_ALLO_FMT_FP16, n_layers, page_tokens, kv_heads, head_dim);
+    double gain = 1.0;
+    if (fp16_pg > 0ULL) {
+        uint64_t fp16_hi = arena_cap / fp16_pg;
+        if (fp16_hi > (uint64_t)(UINT32_MAX / page_tokens)) {
+            fp16_hi = (uint64_t)(UINT32_MAX / page_tokens);
+        }
+        uint32_t f_lo = 2u, f_hi = (uint32_t)fp16_hi, f_best = 0u;
+        while (f_lo <= f_hi) {
+            uint32_t f_mid = f_lo + (f_hi - f_lo) / 2u;
+            allo_arena_layout_t fly;
+            if (allo_compute_arena_layout(n_layers, page_tokens, kv_heads, head_dim, max_seqs,
+                                          f_mid, 0u, Q4_ALLO_FMT_FP16, Q4_ALLO_FMT_FP16,
+                                          packed_alignment, &fly) &&
+                fly.arena_bytes <= arena_cap) {
+                f_best = f_mid;
+                if (f_mid == UINT32_MAX) break;
+                f_lo = f_mid + 1u;
+            } else {
+                if (f_mid == 0u) break;
+                f_hi = f_mid - 1u;
+            }
+        }
+        if (f_best > 1u) {
+            const double fp16_usable_toks = (double)(f_best - 1u) * (double)page_tokens;
+            gain = (double)max_toks_u64 / fp16_usable_toks;
+        }
+    }
+
+    out_plan->num_logical_pages     = best;
+    out_plan->usable_logical_pages  = usable;
+    out_plan->max_logical_tokens    = (uint32_t)max_toks_u64;
+    out_plan->num_native_slots      = num_native_slots;
+    out_plan->page_tokens           = page_tokens;
+    out_plan->backing_page_bytes    = backing_pg;
+    out_plan->native_page_bytes     = native_pg;
+    out_plan->packed_bytes          = best_ly.packed_bytes;
+    out_plan->native_bytes          = best_ly.native_bytes;
+    out_plan->metadata_bytes        = best_ly.metadata_bytes;
+    out_plan->workspace_bytes       = workspace_bytes;
+    out_plan->packed_padding_bytes  = best_ly.packed_padding_bytes;
+    out_plan->total_bytes           = total_b;
+    out_plan->capacity_gain_vs_fp16 = gain;
+    if (out_layout) *out_layout = best_ly;
+    return 0;
 }
 
 int q4_allotrope_plan_budget(uint64_t budget_bytes,
@@ -274,106 +520,11 @@ int q4_allotrope_plan_budget(uint64_t budget_bytes,
                              uint64_t workspace_bytes,
                              uint32_t packed_alignment,
                              q4_allotrope_budget_plan_t *out_plan) {
-    if (!out_plan) return -1;
-    memset(out_plan, 0, sizeof(*out_plan));
-
-    if (packed_alignment == 0u || !allo_is_pow2_u32(packed_alignment)) return -1;
-    if (num_native_slots > 0u && !q4_allotrope_dag_can_convert(native_fmt, backing_fmt)) {
-        return -1;
-    }
-
-    const uint64_t backing_pg = q4_allotrope_fmt_page_bytes(
-        backing_fmt, n_layers, page_tokens, kv_heads, head_dim);
-    const uint64_t native_pg = q4_allotrope_fmt_page_bytes(
-        native_fmt, n_layers, page_tokens, kv_heads, head_dim);
-    if (backing_pg == 0ULL || native_pg == 0ULL) return -1;
-
-    uint64_t native_bytes = 0ULL;
-    if (!allo_mul_u64((uint64_t)num_native_slots, native_pg, &native_bytes)) return -1;
-
-    /* Fixed metadata: native free stack (4 B/slot) + 64 B alignment cushion */
-    uint64_t fixed_meta = 0ULL;
-    if (!allo_mul_u64((uint64_t)num_native_slots, (uint64_t)sizeof(uint32_t), &fixed_meta)) return -1;
-
-    uint64_t reserved = 0ULL;
-    if (!allo_add_u64(native_bytes, workspace_bytes, &reserved)) return -1;
-    if (!allo_add_u64(reserved, fixed_meta, &reserved)) return -1;
-    if (budget_bytes <= reserved) return -1;
-
-    const uint64_t available = budget_bytes - reserved;
-    const uint64_t per_blk_meta = allo_per_block_meta_bytes();
-    uint64_t per_blk_total = 0ULL;
-    if (!allo_add_u64(backing_pg, per_blk_meta, &per_blk_total)) return -1;
-
-    uint64_t num_blocks_u64 = available / per_blk_total;
-    if (num_blocks_u64 > (uint64_t)UINT32_MAX) num_blocks_u64 = (uint64_t)UINT32_MAX;
-    uint32_t num_blocks = (uint32_t)num_blocks_u64;
-
-    uint64_t packed_bytes = 0ULL;
-    uint64_t meta_blk_bytes = 0ULL;
-    uint64_t padding = 0ULL;
-    const uint64_t align64 = (uint64_t)packed_alignment;
-
-    while (num_blocks >= 2u) {
-        if (!allo_mul_u64((uint64_t)num_blocks, backing_pg, &packed_bytes) ||
-            !allo_mul_u64((uint64_t)num_blocks, per_blk_meta, &meta_blk_bytes)) {
-            num_blocks--;
-            continue;
-        }
-        uint64_t aligned_packed = 0ULL;
-        if (!allo_align_up_u64(packed_bytes, align64, &aligned_packed)) {
-            num_blocks--;
-            continue;
-        }
-        padding = aligned_packed - packed_bytes;
-        uint64_t need = 0ULL;
-        if (allo_add_u64(aligned_packed, meta_blk_bytes, &need) && need <= available) {
-            break;
-        }
-        num_blocks--;
-    }
-
-    if (num_blocks < 2u) return -1; /* Must fit null block 0 + at least 1 usable page */
-    if (num_native_slots >= num_blocks) return -1; /* Sidecar cannot exceed usable blocks */
-
-    const uint32_t usable = num_blocks - 1u;
-    uint64_t max_toks_u64 = 0ULL;
-    if (!allo_mul_u64((uint64_t)usable, (uint64_t)page_tokens, &max_toks_u64) ||
-        max_toks_u64 > (uint64_t)UINT32_MAX) {
-        return -1;
-    }
-
-    const uint64_t total_meta = fixed_meta + meta_blk_bytes;
-    const uint64_t total_b    = packed_bytes + padding + native_bytes + total_meta + workspace_bytes;
-    if (total_b > budget_bytes) return -1;
-
-    /* Compute pure-FP16 baseline usable tokens inside the same budget for capacity gain ratio. */
-    const uint64_t fp16_pg = q4_allotrope_fmt_page_bytes(
-        Q4_ALLO_FMT_FP16, n_layers, page_tokens, kv_heads, head_dim);
-    double gain = 1.0;
-    if (fp16_pg > 0ULL && budget_bytes > workspace_bytes) {
-        uint64_t fp16_blks = (budget_bytes - workspace_bytes) / (fp16_pg + per_blk_meta);
-        if (fp16_blks > 1ULL) {
-            double fp16_usable_toks = (double)(fp16_blks - 1ULL) * (double)page_tokens;
-            gain = (double)max_toks_u64 / fp16_usable_toks;
-        }
-    }
-
-    out_plan->num_logical_pages     = num_blocks;
-    out_plan->usable_logical_pages  = usable;
-    out_plan->max_logical_tokens    = (uint32_t)max_toks_u64;
-    out_plan->num_native_slots      = num_native_slots;
-    out_plan->page_tokens           = page_tokens;
-    out_plan->backing_page_bytes    = backing_pg;
-    out_plan->native_page_bytes     = native_pg;
-    out_plan->packed_bytes          = packed_bytes;
-    out_plan->native_bytes          = native_bytes;
-    out_plan->metadata_bytes        = total_meta;
-    out_plan->workspace_bytes       = workspace_bytes;
-    out_plan->packed_padding_bytes  = padding;
-    out_plan->total_bytes           = total_b;
-    out_plan->capacity_gain_vs_fp16 = gain;
-    return 0;
+    /* Plan conservatively for Q4_ALLOTROPE_MAX_SEQS so any valid cfg.max_seqs fits inside total_bytes! */
+    return allo_plan_budget_ex(budget_bytes, n_layers, page_tokens, kv_heads, head_dim,
+                               Q4_ALLOTROPE_MAX_SEQS, backing_fmt, native_fmt,
+                               num_native_slots, workspace_bytes, packed_alignment,
+                               out_plan, NULL);
 }
 
 static uint64_t allo_eval_slab_waste(uint64_t M,
@@ -584,7 +735,7 @@ static void allo_encode_tok(q4_allotrope_fmt_t fmt,
         for (uint32_t i = 0u; i < Q4_ALLOTROPE_GROUP_SIZE; i++) {
             const uint32_t idx = g * Q4_ALLOTROPE_GROUP_SIZE + i;
             const float fk = fabsf(allo_sanitize_f32(k_f32[idx]));
-            const float vc = allo_sanitize_f32(v_f32[idx]) - (v_center ? v_center[idx] : 0.0f);
+            const float vc = allo_sanitize_f32(allo_sanitize_f32(v_f32[idx]) - (v_center ? v_center[idx] : 0.0f));
             const float fv = fabsf(vc);
             if (fk > ak) ak = fk;
             if (fv > av) av = fv;
@@ -1017,64 +1168,71 @@ q4_allotrope_kv_t *q4_allotrope_kv_create(const q4_allotrope_config_t *cfg) {
     }
 
     q4_allotrope_budget_plan_t plan;
+    allo_arena_layout_t ly;
+    memset(&ly, 0, sizeof(ly));
     if (local.budget_bytes > 0ULL) {
-        if (q4_allotrope_plan_budget(local.budget_bytes,
-                                     local.n_layers,
-                                     local.page_tokens,
-                                     local.kv_heads,
-                                     local.head_dim,
-                                     local.backing_fmt,
-                                     local.native_fmt,
-                                     local.num_native_slots,
-                                     local.workspace_bytes,
-                                     local.packed_alignment,
-                                     &plan) != 0) {
+        if (allo_plan_budget_ex(local.budget_bytes,
+                                local.n_layers,
+                                local.page_tokens,
+                                local.kv_heads,
+                                local.head_dim,
+                                local.max_seqs,
+                                local.backing_fmt,
+                                local.native_fmt,
+                                local.num_native_slots,
+                                local.workspace_bytes,
+                                local.packed_alignment,
+                                &plan,
+                                &ly) != 0) {
+            return NULL;
+        }
+        if (ly.arena_bytes > plan.total_bytes || plan.total_bytes > local.budget_bytes) {
             return NULL;
         }
     } else {
         if (local.max_logical_pages < 2u || local.num_native_slots >= local.max_logical_pages) {
             return NULL;
         }
-        const uint64_t bpg = q4_allotrope_fmt_page_bytes(
-            local.backing_fmt, local.n_layers, local.page_tokens, local.kv_heads, local.head_dim);
-        const uint64_t npg = q4_allotrope_fmt_page_bytes(
-            local.native_fmt, local.n_layers, local.page_tokens, local.kv_heads, local.head_dim);
-        uint64_t pb = 0ULL, aligned_pb = 0ULL, nb = 0ULL, mb = 0ULL, tot = 0ULL;
-        if (!allo_mul_u64((uint64_t)local.max_logical_pages, bpg, &pb) ||
-            !allo_align_up_u64(pb, (uint64_t)local.packed_alignment, &aligned_pb) ||
-            !allo_mul_u64((uint64_t)local.num_native_slots, npg, &nb) ||
-            !allo_mul_u64((uint64_t)local.max_logical_pages, allo_per_block_meta_bytes(), &mb)) {
+        if (!allo_compute_arena_layout(local.n_layers,
+                                       local.page_tokens,
+                                       local.kv_heads,
+                                       local.head_dim,
+                                       local.max_seqs,
+                                       local.max_logical_pages,
+                                       local.num_native_slots,
+                                       local.backing_fmt,
+                                       local.native_fmt,
+                                       local.packed_alignment,
+                                       &ly)) {
             return NULL;
         }
-        uint64_t nmeta = 0ULL;
-        if (!allo_mul_u64((uint64_t)local.num_native_slots, (uint64_t)sizeof(uint32_t), &nmeta) ||
-            !allo_add_u64(mb, nmeta, &mb) ||
-            !allo_add_u64(aligned_pb, nb, &tot) ||
-            !allo_add_u64(tot, mb, &tot) ||
-            !allo_add_u64(tot, local.workspace_bytes, &tot)) {
+        uint64_t tot = 0ULL, max_t64 = 0ULL;
+        const uint32_t usable = local.max_logical_pages - 1u;
+        if (!allo_add_u64(ly.arena_bytes, local.workspace_bytes, &tot) ||
+            !allo_mul_u64((uint64_t)usable, (uint64_t)local.page_tokens, &max_t64) ||
+            max_t64 > (uint64_t)UINT32_MAX) {
             return NULL;
         }
         memset(&plan, 0, sizeof(plan));
         plan.num_logical_pages     = local.max_logical_pages;
-        plan.usable_logical_pages  = local.max_logical_pages - 1u;
-        uint64_t max_t64 = 0ULL;
-        if (!allo_mul_u64((uint64_t)plan.usable_logical_pages, (uint64_t)local.page_tokens, &max_t64) ||
-            max_t64 > (uint64_t)UINT32_MAX) {
-            return NULL;
-        }
+        plan.usable_logical_pages  = usable;
         plan.max_logical_tokens    = (uint32_t)max_t64;
         plan.num_native_slots      = local.num_native_slots;
         plan.page_tokens           = local.page_tokens;
-        plan.backing_page_bytes    = bpg;
-        plan.native_page_bytes     = npg;
-        plan.packed_bytes          = pb;
-        plan.native_bytes          = nb;
-        plan.metadata_bytes        = mb;
+        plan.backing_page_bytes    = q4_allotrope_fmt_page_bytes(
+            local.backing_fmt, local.n_layers, local.page_tokens, local.kv_heads, local.head_dim);
+        plan.native_page_bytes     = q4_allotrope_fmt_page_bytes(
+            local.native_fmt, local.n_layers, local.page_tokens, local.kv_heads, local.head_dim);
+        plan.packed_bytes          = ly.packed_bytes;
+        plan.native_bytes          = ly.native_bytes;
+        plan.metadata_bytes        = ly.metadata_bytes;
         plan.workspace_bytes       = local.workspace_bytes;
-        plan.packed_padding_bytes  = aligned_pb - pb;
+        plan.packed_padding_bytes  = ly.packed_padding_bytes;
         plan.total_bytes           = tot;
         plan.capacity_gain_vs_fp16 = 1.0;
     }
+
+    if (ly.arena_bytes > (uint64_t)SIZE_MAX) return NULL;
 
     q4_allotrope_kv_t *kv = (q4_allotrope_kv_t *)calloc(1u, sizeof(*kv));
     if (!kv) return NULL;
@@ -1093,107 +1251,28 @@ q4_allotrope_kv_t *q4_allotrope_kv_create(const q4_allotrope_config_t *cfg) {
     kv->nat_layer_pg_bytes = (size_t)local.page_tokens * kv->nat_tok_bytes;
     kv->nat_page_bytes     = (size_t)local.n_layers * kv->nat_layer_pg_bytes;
 
-    /* Compute single contiguous pool layout (64-byte aligned sub-regions). */
-    uint64_t off = 0ULL;
-    const uint64_t off_bak = 0ULL;
-    if (!allo_align_up_u64(plan.packed_bytes, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_nat = off;
-    uint64_t next = 0ULL;
-    if (!allo_add_u64(off, plan.native_bytes, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_vpt = off;
-    uint64_t vpt_b = 0ULL;
-    if (!allo_mul_u64((uint64_t)plan.num_logical_pages, (uint64_t)sizeof(q4_allotrope_vpt_entry_t), &vpt_b) ||
-        !allo_add_u64(off, vpt_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_map = off;
-    uint64_t map_b = 0ULL;
-    if (!allo_mul_u64((uint64_t)plan.num_logical_pages, (uint64_t)sizeof(int32_t), &map_b) ||
-        !allo_add_u64(off, map_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_lfree = off;
-    uint64_t lfree_b = 0ULL;
-    if (!allo_mul_u64((uint64_t)plan.usable_logical_pages, (uint64_t)sizeof(uint32_t), &lfree_b) ||
-        !allo_add_u64(off, lfree_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_nfree = off;
-    uint64_t nfree_b = 0ULL;
-    if (!allo_mul_u64((uint64_t)plan.num_native_slots, (uint64_t)sizeof(uint32_t), &nfree_b) ||
-        !allo_add_u64(off, nfree_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_keep = off;
-    const uint64_t keep_b   = ((uint64_t)plan.num_logical_pages + 7ULL) / 8ULL;
-    if (!allo_add_u64(off, keep_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_seq_blks = off;
-    uint64_t per_seq_b = 0ULL, all_seq_b = 0ULL;
-    if (!allo_mul_u64((uint64_t)plan.usable_logical_pages, (uint64_t)sizeof(uint32_t), &per_seq_b) ||
-        !allo_mul_u64((uint64_t)local.max_seqs, per_seq_b, &all_seq_b) ||
-        !allo_add_u64(off, all_seq_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_vc = off;
-    uint64_t vc_b = 0ULL;
-    if (!allo_mul_u64((uint64_t)local.n_layers * (uint64_t)kv->kv_dim, (uint64_t)sizeof(float), &vc_b) ||
-        !allo_add_u64(off, vc_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_rk = off;
-    const uint64_t rscr_b = (uint64_t)kv->kv_dim * (uint64_t)sizeof(float);
-    if (!allo_add_u64(off, rscr_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-    const uint64_t off_rv = off;
-    if (!allo_add_u64(off, rscr_b, &next) || !allo_align_up_u64(next, 64ULL, &off)) {
-        free(kv);
-        return NULL;
-    }
-
-    if (off > (uint64_t)SIZE_MAX) {
-        free(kv);
-        return NULL;
-    }
-
-    kv->arena = (uint8_t *)calloc(1u, (size_t)off);
+    kv->arena = (uint8_t *)calloc(1u, (size_t)ly.arena_bytes);
     if (!kv->arena) {
         free(kv);
         return NULL;
     }
-    kv->arena_bytes           = (size_t)off;
-    kv->backing_base          = kv->arena + off_bak;
-    kv->native_base           = (plan.native_bytes > 0ULL) ? (kv->arena + off_nat) : NULL;
-    kv->vpt                   = (q4_allotrope_vpt_entry_t *)(void *)(kv->arena + off_vpt);
-    kv->native_slot_by_block  = (int32_t *)(void *)(kv->arena + off_map);
-    kv->logical_free_stack    = (uint32_t *)(void *)(kv->arena + off_lfree);
+    kv->arena_bytes           = (size_t)ly.arena_bytes;
+    kv->backing_base          = kv->arena + ly.off_bak;
+    kv->native_base           = (plan.native_bytes > 0ULL) ? (kv->arena + ly.off_nat) : NULL;
+    kv->vpt                   = (q4_allotrope_vpt_entry_t *)(void *)(kv->arena + ly.off_vpt);
+    kv->native_slot_by_block  = (int32_t *)(void *)(kv->arena + ly.off_map);
+    kv->logical_free_stack    = (uint32_t *)(void *)(kv->arena + ly.off_lfree);
     kv->native_free_stack     = (plan.num_native_slots > 0u)
-                                    ? (uint32_t *)(void *)(kv->arena + off_nfree)
+                                    ? (uint32_t *)(void *)(kv->arena + ly.off_nfree)
                                     : NULL;
-    kv->rebalance_keep_bitmap = kv->arena + off_keep;
-    kv->v_center              = (float *)(void *)(kv->arena + off_vc);
-    kv->remap_k_scratch       = (float *)(void *)(kv->arena + off_rk);
-    kv->remap_v_scratch       = (float *)(void *)(kv->arena + off_rv);
+    kv->rebalance_keep_bitmap = kv->arena + ly.off_keep;
+    kv->v_center              = (float *)(void *)(kv->arena + ly.off_vc);
+    kv->remap_k_scratch       = (float *)(void *)(kv->arena + ly.off_rk);
+    kv->remap_v_scratch       = (float *)(void *)(kv->arena + ly.off_rv);
 
     for (uint32_t s = 0u; s < local.max_seqs; s++) {
         kv->seqs[s].max_pages = plan.usable_logical_pages;
-        kv->seqs[s].block_ids = (uint32_t *)(void *)(kv->arena + off_seq_blks + (uint64_t)s * per_seq_b);
+        kv->seqs[s].block_ids = (uint32_t *)(void *)(kv->arena + ly.off_seq_blks + (uint64_t)s * ly.per_seq_bytes);
     }
 
     q4_allotrope_kv_reset(kv);
@@ -1523,15 +1602,32 @@ int q4_allotrope_kv_write_token(q4_allotrope_kv_t *kv,
     if (layer >= kv->cfg.n_layers) return -1;
 
     allo_seq_state_t *seq = &kv->seqs[seq_id];
+    /* Fail closed: speculative writes MUST NEVER overwrite committed prefix tokens! */
+    if (seq->spec_active && pos < seq->spec_base_seq_len) return -1;
+
     const uint32_t pidx   = pos / kv->cfg.page_tokens;
     const uint32_t tinp   = pos % kv->cfg.page_tokens;
     if (pidx >= seq->max_pages) return -1;
 
+    /* Atomic multi-page capacity pre-check BEFORE mutating seq->block_ids[] (prevents partial OOM leaks!). */
+    if (pidx >= seq->n_pages) {
+        const uint32_t need_pages = (pidx + 1u) - seq->n_pages;
+        if (need_pages > kv->logical_free_top) return -1;
+    }
+
     /* Lazily allocate logical pages up to pidx (supports multi-layer writes at same pos). */
+    const uint32_t orig_n_pages = seq->n_pages;
     while (seq->n_pages <= pidx) {
         const uint32_t new_pidx = seq->n_pages;
         const uint32_t bid = allo_alloc_logical_block(kv, seq_id, new_pidx, seq->spec_active);
-        if (bid == Q4_ALLOTROPE_NULL_BLOCK) return -1;
+        if (bid == Q4_ALLOTROPE_NULL_BLOCK) {
+            for (uint32_t p = orig_n_pages; p < seq->n_pages; p++) {
+                allo_free_logical_block(kv, seq->block_ids[p]);
+                seq->block_ids[p] = Q4_ALLOTROPE_NULL_BLOCK;
+            }
+            seq->n_pages = orig_n_pages;
+            return -1;
+        }
         seq->block_ids[new_pidx] = bid;
         seq->n_pages++;
     }
@@ -1916,6 +2012,8 @@ int q4_allotrope_kv_remap_token(q4_allotrope_kv_t *kv,
                                 uint32_t src_pos) {
     if (!kv || seq_id >= kv->cfg.max_seqs || !kv->seqs[seq_id].active) return -1;
     allo_seq_state_t *seq = &kv->seqs[seq_id];
+    /* Fail closed: speculative remap MUST NEVER overwrite committed prefix tokens! */
+    if (seq->spec_active && dst_pos < seq->spec_base_seq_len) return -1;
     if (src_pos >= seq->seq_len || dst_pos >= seq->seq_len) return -1;
     if (dst_pos == src_pos) return 0;
 

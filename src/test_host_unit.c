@@ -32335,9 +32335,33 @@ static void test_v7_allotrope_mixed_kv(void) {
                   q4_allotrope_kv_seq_page_count(kv, s1) == 2u,
                   "#V7-ALLO-4j rewind frees trailing pages cleanly");
 
+            /* Regression: speculative write_token & remap_token MUST reject committed prefix < spec_base_seq_len */
+            CHECK(q4_allotrope_kv_begin_spec(kv, s0) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s0, 0u, 0u, k_in, v_in) == -1 &&
+                  q4_allotrope_kv_remap_token(kv, s0, 0u, 1u) == -1 &&
+                  q4_allotrope_kv_rollback_spec(kv, s0) == 0,
+                  "#V7-ALLO-4k spec write_token/remap_token fail closed on committed prefix");
+
             free(buf_a);
             free(buf_b);
             q4_allotrope_kv_destroy(kv);
+        }
+
+        /* Regression: strict single-budget invariant (max_seqs=16, 36 MiB & tight budget) */
+        q4_allotrope_config_default(&cfg);
+        cfg.max_seqs     = 16u;
+        cfg.budget_bytes = 36ULL * 1024ULL * 1024ULL;
+        q4_allotrope_kv_t *kv_b = q4_allotrope_kv_create(&cfg);
+        if (kv_b) {
+            q4_allotrope_stats_t st;
+            q4_allotrope_budget_plan_t pl;
+            q4_allotrope_kv_get_stats(kv_b, &st);
+            q4_allotrope_kv_get_plan(kv_b, &pl);
+            CHECK(st.arena_bytes <= pl.total_bytes && pl.total_bytes <= cfg.budget_bytes,
+                  "#V7-ALLO-4l strict arena_bytes <= plan.total_bytes <= budget_bytes at max_seqs=16");
+            q4_allotrope_kv_destroy(kv_b);
+        } else {
+            CHECK(false, "#V7-ALLO-4l create max_seqs=16 36 MiB pool");
         }
     }
 }
