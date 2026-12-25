@@ -288,28 +288,32 @@ export LD_LIBRARY_PATH="/vendor/lib64:${BIN_DIR}"
   --tier2-mode dma40 --kv-fmt auto --spec dflash2 --think off --greedy --max-tokens 128 \
   --prompt "Write a lock-free single-producer single-consumer ring buffer in C11."
 
-# 3. Vision ViT NPU HTP (Q4V1 27L ViT on arabic_page.png)
+# 3. Vision ViT NPU HTP (standalone Q4V1 27L ViT on arabic_page.png; 0 MB LLM RAM, no --model needed)
 "${BIN_DIR}/q4-npu" \
-  --model Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm \
-  --vision qwen4_vision_q8.q4v --tokenizer tokenizer.q4t \
-  --image arabic_page.png --bench-vision
+  --vision qwen4_vision_q8.q4v --image arabic_page.png \
+  --vision-backend npu --vision-dump-emb /data/local/tmp/vis_emb.q4ve
 
 # 4. Waraqa Turath H=96 OCR (2-line CPU & 30-line Hexagon HMX DSP)
 "${BIN_DIR}/q4-ocr" --model waraqa_turath_h96_q8.q4ocr --image arabic_page.png --threads 4 --runs 3 --json
 "${BIN_DIR}/q4-ocr" --model waraqa_turath_h96_q8.q4ocr --image arabic_30lines_page.png \
   --dsp --dsp-lib-dir "${BIN_DIR}" --threads 4 --runs 3 --json
 
-# 5. Tier-0 Reflex (Qwen3.5-0.8B ARM64 CPU, 0% NPU; omit --ignore-eos for v3.0.0 CLI parity)
+# 5. Tier-0 Reflex (Qwen3.5-0.8B ARM64 CPU, 0% NPU):
+#    - Exact CLI parity (v3.0.0=63t vs v3.0.1=13t with default loop-guard):
 "${BIN_DIR}/q4-reflex" --model qwen35_0.8b_reflex_v1.q4rf \
   --tokens 1,2,3,4 --max-tokens 64 --temp 0 --seed 42 --threads 4 --json
+#    - Matched 63-token decode parity on v3.0.1 (omit both flags on v3.0.0):
+#      add `--no-loop-guard --ignore-eos` on v3.0.1 legs.
 
-# 6. Voice ASR (Cohere Nano EN & AR) & TTS (Audar Q8_0 EN & AR MSA, 6T CPU, 15s cooldown/leg)
+# 6. Voice ASR (Cohere Nano EN & AR) & TTS (shipped HF Audar Q8_0 EN & AR MSA, 6T CPU, 15-25s cooldown/leg)
+#    (Note: P0-4 v3.0.0 vs v3.0.1 regression legs in SCORECARD.md §4H exercised the local opt-in
+#    `--llm-qtype q4_0` CLI test pack `audar_tts_v1_flash_neucodec_q4q8.q4aud` per NG-AUDIO-AUDAR-Q4.)
 "${BIN_DIR}/q4-audio" --asr cohere_transcribe_2_nano_q4q8.q4aud --wav audar_en_m1.wav --threads 6
 "${BIN_DIR}/q4-audio" --asr cohere_transcribe_2_nano_q4q8.q4aud --wav audar_ar_msa_f1.wav --threads 6
 "${BIN_DIR}/q4-audio" --tts audar_tts_v1_flash_neucodec_q8.q4aud --lang "en;voice=demo_male_1" \
-  --text "Hello from Snapdragon." --out /tmp/tts_en.wav --threads 6
+  --text "Hello from Snapdragon." --out /data/local/tmp/tts_en.wav --threads 6
 "${BIN_DIR}/q4-audio" --tts audar_tts_v1_flash_neucodec_q8.q4aud --lang "ar;voice=demo_female_1" \
-  --text "مرحبا بكم في اختبار الصوت العربي." --out /tmp/tts_ar.wav --threads 6
+  --text "مرحبا بكم في اختبار الصوت العربي." --out /data/local/tmp/tts_ar.wav --threads 6
 ```
 
 Recorded `v3.0.0` vs `v3.0.1` A→B→B→A results are published in [`docs/SCORECARD.md`](docs/SCORECARD.md) §4H and machine-verified in [`docs/benchmarks/numbers.json`](docs/benchmarks/numbers.json).
