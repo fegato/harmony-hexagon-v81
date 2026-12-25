@@ -2618,15 +2618,19 @@ q4_img_hvx_exp2_f16_le0_x2_v81:
 {
     v26 = vsplat(r6)                    /* -15.0h clamp */
     v30 = vxor(v30, v30)                /* 0.0h */
-    r7 = ##0x28002800
+    r7 = ##0x7C017C01                   /* lowest +NaN FP16 pattern (v79/v81/v85 exact!) */
 }
 {
-    v27 = vsplat(r7)                    /* *1024 exponent add */
-    q0 = vcmp.gt(v0.hf, v30.hf)         /* NaN-safe: NaN fails gt -> stays NaN -> clamped to 0 */
+    v27 = vsplat(r7)                    /* 0x7C017C01 */
+    r7 = ##0x28002800                   /* *1024 exponent add */
+}
+{
+    q0 = vcmp.gt(v27.uh, v0.uh)         /* 1 iff [+0.0..+Inf]; 0 for all 2046 +/-NaN & <=-0.0 */
+    q1 = vcmp.gt(v27.uh, v1.uh)
     r8 = ##0x007F007F
 }
 {
-    q1 = vcmp.gt(v1.hf, v30.hf)
+    v27 = vsplat(r7)                    /* 0x28002800 */
     v28 = vsplat(r8)                    /* 0x007F007F */
     r9 = ##0x003F003F
 }
@@ -2788,14 +2792,18 @@ q4_img_hvx_exp2_f16_le0_x2_v81:
 {
     v11.hf = v13:12.qf32                /* DIRECT interleaved p_right [xA_hi, xB_hi] */
     v16 = vsplat(r14)                   /* 0x003F003F */
-    v17 = vsplat(r15)                   /* 0x03FF03FF */
+    r14 = ##0x7C017C01                  /* lowest +NaN FP16 pattern (v79/v81/v85 exact!) */
+}
+{
+    v17 = vsplat(r14)                   /* 0x7C017C01 */
     r7 = #0                             /* vlut16 bank select r0..r7 */
 }
 {
-    q0 = vcmp.gt(v10.hf, v30.hf)        /* NaN-safe gt_zero_mux (0/2046 NaN leaks) */
-    q1 = vcmp.gt(v11.hf, v30.hf)
+    q0 = vcmp.gt(v17.uh, v10.uh)        /* 1 iff [+0.0..+Inf]; 0 for all 2046 +/-NaN & <=-0.0 */
+    q1 = vcmp.gt(v17.uh, v11.uh)
 }
 {
+    v17 = vsplat(r15)                   /* 0x03FF03FF subnormal flush threshold */
     v10 = vmux(q0, v30, v10)
     v11 = vmux(q1, v30, v11)
 }

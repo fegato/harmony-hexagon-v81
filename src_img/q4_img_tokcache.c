@@ -242,8 +242,10 @@ int q4_img_tokcache_build_edge_mask_latent(const float *latents_chw,
 
     const double mean_l1 = (n_tok > 0u) ? (global_l1_sum / (double)n_tok) : 0.0;
     const double norm_floor = (mean_l1 > 1.0e-3) ? (0.25 * mean_l1) : 1.0e-3;
-    const float g_thr = (cfg->edge_grad_thresh > 0.0f) ? cfg->edge_grad_thresh : 0.12f;
-    const float s_thr = (cfg->subpatch_var_thresh > 0.0f) ? cfg->subpatch_var_thresh : 0.08f;
+    const float g_thr = (isfinite(cfg->edge_grad_thresh) && cfg->edge_grad_thresh > 0.0f)
+                      ? cfg->edge_grad_thresh : 0.12f;
+    const float s_thr = (isfinite(cfg->subpatch_var_thresh) && cfg->subpatch_var_thresh > 0.0f)
+                      ? cfg->subpatch_var_thresh : 0.08f;
 
     /* Pass 2: 8-neighbor spatial gradient + intra-patch sub-pixel contrast + caller ROI */
     static const int k_dy[8] = { -1, -1, -1,  0, 0,  1, 1, 1 };
@@ -341,7 +343,8 @@ int q4_img_tokcache_build_edge_mask_features(const float *feat_tok_d,
 
     const double mean_l1 = (n_tok > 0u) ? (global_l1_sum / (double)n_tok) : 0.0;
     const double norm_floor = (mean_l1 > 1.0e-3) ? (0.25 * mean_l1) : 1.0e-3;
-    const float g_thr = (cfg->edge_grad_thresh > 0.0f) ? cfg->edge_grad_thresh : 0.12f;
+    const float g_thr = (isfinite(cfg->edge_grad_thresh) && cfg->edge_grad_thresh > 0.0f)
+                      ? cfg->edge_grad_thresh : 0.12f;
 
     static const int k_dy[8] = { -1, -1, -1,  0, 0,  1, 1, 1 };
     static const int k_dx[8] = { -1,  0,  1, -1, 1, -1, 0, 1 };
@@ -427,7 +430,10 @@ int q4_img_tokcache_plan_step(q4_img_tokcache_state_t *st,
     const uint32_t D     = st->dim;
     const uint8_t *emask = edge_mask ? edge_mask : st->edge_mask;
 
-    if (!cfg->enabled || !(cfg->tok_rel_l1_thresh > 0.0f)) {
+    if (!cfg->enabled ||
+        !isfinite(cfg->tok_rel_l1_thresh) || !(cfg->tok_rel_l1_thresh > 0.0f) ||
+        !isfinite(cfg->max_edge_ratio) ||
+        !isfinite(cfg->min_cache_ratio)) {
         tokcache_fill_all_compute(st, out_plan, Q4_IMG_TOKCACHE_REASON_DISABLED);
         return TOKCACHE_OK;
     }
@@ -443,7 +449,7 @@ int q4_img_tokcache_plan_step(q4_img_tokcache_state_t *st,
         tokcache_fill_all_compute(st, out_plan, Q4_IMG_TOKCACHE_REASON_TAIL);
         return TOKCACHE_OK;
     }
-    if (!st->prev_valid) {
+    if (!st->prev_valid || step_idx <= st->last_full_step) {
         tokcache_fill_all_compute(st, out_plan, Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE);
         return TOKCACHE_OK;
     }

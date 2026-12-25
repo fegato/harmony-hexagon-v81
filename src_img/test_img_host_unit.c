@@ -5372,13 +5372,47 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
             (void)q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
             u_post0[0] = saved;
             if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NONFINITE_INPUT) fc_ok = false;
+
+            /* Non-finite config thresholds (NaN max_edge_ratio / min_cache_ratio, +Inf tok_rel_l1_thresh) MUST fail closed! */
+            q4_img_tokcache_cfg_t bad_cfg = cfg;
+            bad_cfg.max_edge_ratio = NAN;
+            (void)q4_img_tokcache_plan_step(&st, &bad_cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_DISABLED) fc_ok = false;
+            bad_cfg = cfg;
+            bad_cfg.min_cache_ratio = NAN;
+            (void)q4_img_tokcache_plan_step(&st, &bad_cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_DISABLED) fc_ok = false;
+            bad_cfg = cfg;
+            bad_cfg.tok_rel_l1_thresh = INFINITY;
+            (void)q4_img_tokcache_plan_step(&st, &bad_cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_DISABLED) fc_ok = false;
+
+            /* Non-finite edge_grad_thresh / subpatch_var_thresh must fall back to defaults (not bypass!) */
+            bad_cfg = cfg;
+            bad_cfg.edge_grad_thresh = INFINITY;
+            bad_cfg.subpatch_var_thresh = NAN;
+            uint32_t nf_core = 0u, nf_halo = 0u;
+            uint8_t nf_mask[256];
+            if (q4_img_tokcache_build_edge_mask_latent(lat, C_LAT, HL, WL, NULL, &bad_cfg, false,
+                                                       nf_mask, &nf_core, &nf_halo) != Q4_IMG_OK ||
+                nf_core == 0u) {
+                fc_ok = false;
+            }
+
+            /* Stale cross-generation step_idx <= last_full_step (e.g. step 0 with warmup=0) MUST fail closed! */
+            q4_img_tokcache_cfg_t w0_cfg = cfg;
+            w0_cfg.warmup_steps = 0u;
+            (void)q4_img_tokcache_plan_step(&st, &w0_cfg, u_pre0, u_post0, st.edge_mask, 0u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE) fc_ok = false;
+            (void)q4_img_tokcache_plan_step(&st, &w0_cfg, u_pre0, u_post0, st.edge_mask, 5u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE) fc_ok = false;
         }
 
         q4_img_tokcache_state_free(&st);
         free(lat); free(gt_gly); free(u_pre0); free(u_post0); free(u_exact);
         free(u_blend); free(cos_f); free(sin_f); free(msk_f);
         CHECK(ok, "[v7-14c] Token-Selective Arabic glyph + 1-subpx diacritic mask: 0 missed glyphs, exact 0.0f max_abs_diff & mRoPE parity");
-        CHECK(fc_ok, "[v7-14d] Token-Selective fail-closed matrix (dense doc, has_ref, NaN, warmup, tail, max_consec)");
+        CHECK(fc_ok, "[v7-14d] Token-Selective fail-closed matrix (dense doc, has_ref, NaN/Inf thresh, stale step, warmup, tail, max_consec)");
     }
 
     /* 14e. End-to-End Ming S3-DiT opt-in tokcache lifecycle (default OFF, F=2 fail-closed, T2I selective) */
@@ -5421,13 +5455,15 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
                 q4_img_tokcache_stats_t st_off;
                 q4_img_ming_dit_get_tokcache_stats(d, &st_off);
 
-                /* Opt-in ON with F=2 ref: MUST fail closed (hits == 0, reason == REF_UNPROTECTED)! */
+                /* Opt-in ON with F=2 ref AND allow_ref_edit_with_roi=true: MUST STILL fail closed
+                 * unconditionally in Ming DiT so F=2 ref tokens are NEVER dropped! */
                 q4_img_tokcache_cfg_t tcfg;
                 q4_img_tokcache_cfg_default(&tcfg);
-                tcfg.enabled         = true;
-                tcfg.warmup_steps    = 1u;
-                tcfg.tail_steps      = 1u;
-                tcfg.tok_rel_l1_thresh = 0.50f;
+                tcfg.enabled                 = true;
+                tcfg.allow_ref_edit_with_roi = true;
+                tcfg.warmup_steps            = 1u;
+                tcfg.tail_steps              = 1u;
+                tcfg.tok_rel_l1_thresh       = 0.50f;
                 q4_img_ming_dit_set_tokcache_cfg(d, &tcfg);
                 int rref0 = q4_img_ming_dit_set_ref_latent(d, ref_lat, HL, WL);
                 int rref1 = (rref0 == Q4_IMG_OK)
@@ -5446,6 +5482,16 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
                 q4_img_tokcache_stats_t st_t2i;
                 q4_img_ming_dit_get_tokcache_stats(d, &st_t2i);
 
+                /* Multi-prompt reuse on same DiT instance: prepare_caption MUST reset tokcache_st
+                 * so a new generation starting at step 0 (even with warmup_steps=0) never reuses stale cache! */
+                tcfg.warmup_steps = 0u;
+                q4_img_ming_dit_set_tokcache_cfg(d, &tcfg);
+                int rcap2 = q4_img_ming_dit_prepare_caption(d, sc_e, 2u, cf_2, 2u, NULL);
+                int rnew0 = (rcap2 == Q4_IMG_OK)
+                          ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 0u, 6u, vp_sel, NULL) : rcap2;
+                q4_img_tokcache_stats_t st_newgen;
+                q4_img_ming_dit_get_tokcache_stats(d, &st_newgen);
+
                 bool all_fin = true;
                 for (size_t i = 0u; i < 16u * sp; i++) {
                     if (!isfinite(vp_sel[i])) { all_fin = false; break; }
@@ -5454,7 +5500,10 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
                              rref2 == Q4_IMG_OK && st_ref.hits == 0u &&
                              st_ref.last_reason == (uint32_t)Q4_IMG_TOKCACHE_REASON_REF_UNPROTECTED &&
                              rt2 == Q4_IMG_OK && st_t2i.hits == 1u &&
-                             st_t2i.tokens_reused > 0ULL && st_t2i.last_n_active >= 4u && all_fin);
+                             st_t2i.tokens_reused > 0ULL && st_t2i.last_n_active >= 4u &&
+                             rnew0 == Q4_IMG_OK && st_newgen.hits == 0u &&
+                             st_newgen.last_reason == (uint32_t)Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE &&
+                             all_fin);
             }
             free(sc_e); free(cf_2); free(lat); free(ref_lat); free(vp_def); free(vp_sel);
         }

@@ -1691,6 +1691,9 @@ int q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,
 
     free(d->cap_refined); d->cap_refined = NULL;
     free(d->cap_mask);    d->cap_mask    = NULL;
+    d->fb_prev_valid = false;
+    d->fb_has_deriv  = false;
+    if (d->tokcache_st_ready) q4_img_tokcache_state_reset(&d->tokcache_st);
 
     float   *cap  = (float *)calloc((size_t)n_cap_pad * MING_DIT_DIM, sizeof(float));
     uint8_t *mask = (uint8_t *)calloc(n_cap_pad, 1u);
@@ -1765,6 +1768,9 @@ int q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,
     d->n_cap_valid = n_cap;
     d->n_cap_pad   = n_cap_pad;
     d->cache_rope_valid = false;
+    d->fb_prev_valid    = false;
+    d->fb_has_deriv     = false;
+    if (d->tokcache_st_ready) q4_img_tokcache_state_reset(&d->tokcache_st);
     /* Free caption projection weights (~37.5 MiB) now that cap_refined is cached for all steps! */
     free(d->cap_lin_w);  d->cap_lin_w  = NULL;
     free(d->cap_norm_w); d->cap_norm_w = NULL;
@@ -2018,54 +2024,79 @@ int q4_img_ming_dit_step_vpred_layers(q4_img_ming_dit_t *d,
                                       false, 0u, step_idx, total_steps, io_pcycles);
             if (rc == Q4_IMG_OK) {
                 memcpy(tc_post0, U, tc_el * sizeof(float));
-                (void)q4_img_tokcache_plan_step(&d->tokcache_st, &d->tokcache_cfg,
+                /* Fail closed unconditionally when has_ref == true until a ref-frame-preserving
+                 * gather exists, so F=2 reference tokens can never be dropped even if the caller
+                 * enables allow_ref_edit_with_roi. */
+                q4_img_tokcache_cfg_t eff_cfg = d->tokcache_cfg;
+                if (has_ref) eff_cfg.allow_ref_edit_with_roi = false;
+                (void)q4_img_tokcache_plan_step(&d->tokcache_st, &eff_cfg,
                                                 tc_pre0, tc_post0, d->tokcache_st.edge_mask,
                                                 step_idx, total_steps, has_ref,
                                                 &d->tokcache_last_plan);
                 if (d->tokcache_last_plan.use_selective) {
-                    const uint32_t rope_half = MING_DIT_HEAD_DIM / 2u;
-                    float   *u_comp   = (float   *)malloc((size_t)n_tot * MING_DIT_DIM * sizeof(float));
-                    float   *cos_comp = (float   *)malloc((size_t)n_tot * rope_half * sizeof(float));
-                    float   *sin_comp = (float   *)malloc((size_t)n_tot * rope_half * sizeof(float));
-                    uint8_t *msk_comp = (uint8_t *)malloc((size_t)n_tot);
-                    /* Decouple final U output from d->dsp_t1_buf BEFORE running compacted sequence
-                     * so any non-monotonic T1 resize (ffn_c switch at 1536) can NEVER alias/UAF U! */
-                    float   *u_out_buf = U_heap ? U_heap : (float *)malloc(tc_el * sizeof(float));
-                    if (u_comp && cos_comp && sin_comp && msk_comp && u_out_buf) {
-                        uint32_t n_act_pad = 0u, n_comp_tot = 0u;
-                        rc = q4_img_tokcache_gather_active(&d->tokcache_st, U,
-                                                           d->cache_ucos, d->cache_usin, d->cache_umask,
-                                                           n_img_pad, n_cap_pad, rope_half,
-                                                           u_comp, cos_comp, sin_comp, msk_comp,
-                                                           &n_act_pad, &n_comp_tot);
-                        if (!U_heap) {
-                            U_heap = u_out_buf;
-                            U      = U_heap;
-                        }
-                        if (rc == Q4_IMG_OK) {
-                            rc = run_ming_s3_sequence(d, &d->layers[1], d->n_layers - 1u,
-                                                      u_comp, n_comp_tot, t_emb,
-                                                      cos_comp, sin_comp, msk_comp,
-                                                      false, 0u, step_idx, total_steps, io_pcycles);
-                        }
-                        if (rc == Q4_IMG_OK) {
+                    if (d->tokcache_st.n_active == 0u) {
+                        /* All image tokens are converged background reuse: skip blocks 1..n_layers-1 */
+                        float *u_out_buf = U_heap ? U_heap : (float *)malloc(tc_el * sizeof(float));
+                        if (u_out_buf) {
+                            if (!U_heap) {
+                                U_heap = u_out_buf;
+                                U      = U_heap;
+                            }
                             rc = q4_img_tokcache_scatter_and_reuse(&d->tokcache_st, tc_post0,
-                                                                   u_comp, step_idx, U);
+                                                                   NULL, step_idx, U);
+                        } else {
+                            rc = run_ming_s3_sequence(d, &d->layers[1], d->n_layers - 1u,
+                                                      U, n_tot, t_emb, d->cache_ucos, d->cache_usin, d->cache_umask,
+                                                      false, 0u, step_idx, total_steps, io_pcycles);
+                            if (rc == Q4_IMG_OK) {
+                                (void)q4_img_tokcache_update_full(&d->tokcache_st, tc_pre0, tc_post0, U, step_idx);
+                            }
                         }
                     } else {
-                        if (!U_heap) free(u_out_buf);
-                        /* OOM fallback: fail closed to exact full compute on remaining blocks */
-                        rc = run_ming_s3_sequence(d, &d->layers[1], d->n_layers - 1u,
-                                                  U, n_tot, t_emb, d->cache_ucos, d->cache_usin, d->cache_umask,
-                                                  false, 0u, step_idx, total_steps, io_pcycles);
-                        if (rc == Q4_IMG_OK) {
-                            (void)q4_img_tokcache_update_full(&d->tokcache_st, tc_pre0, tc_post0, U, step_idx);
+                        const uint32_t rope_half = MING_DIT_HEAD_DIM / 2u;
+                        float   *u_comp   = (float   *)malloc((size_t)n_tot * MING_DIT_DIM * sizeof(float));
+                        float   *cos_comp = (float   *)malloc((size_t)n_tot * rope_half * sizeof(float));
+                        float   *sin_comp = (float   *)malloc((size_t)n_tot * rope_half * sizeof(float));
+                        uint8_t *msk_comp = (uint8_t *)malloc((size_t)n_tot);
+                        /* Decouple final U output from d->dsp_t1_buf BEFORE running compacted sequence
+                         * so any non-monotonic T1 resize (ffn_c switch at 1536) can NEVER alias/UAF U! */
+                        float   *u_out_buf = U_heap ? U_heap : (float *)malloc(tc_el * sizeof(float));
+                        if (u_comp && cos_comp && sin_comp && msk_comp && u_out_buf) {
+                            uint32_t n_act_pad = 0u, n_comp_tot = 0u;
+                            rc = q4_img_tokcache_gather_active(&d->tokcache_st, U,
+                                                               d->cache_ucos, d->cache_usin, d->cache_umask,
+                                                               n_img_pad, n_cap_pad, rope_half,
+                                                               u_comp, cos_comp, sin_comp, msk_comp,
+                                                               &n_act_pad, &n_comp_tot);
+                            if (!U_heap) {
+                                U_heap = u_out_buf;
+                                U      = U_heap;
+                            }
+                            if (rc == Q4_IMG_OK) {
+                                rc = run_ming_s3_sequence(d, &d->layers[1], d->n_layers - 1u,
+                                                          u_comp, n_comp_tot, t_emb,
+                                                          cos_comp, sin_comp, msk_comp,
+                                                          false, 0u, step_idx, total_steps, io_pcycles);
+                            }
+                            if (rc == Q4_IMG_OK) {
+                                rc = q4_img_tokcache_scatter_and_reuse(&d->tokcache_st, tc_post0,
+                                                                       u_comp, step_idx, U);
+                            }
+                        } else {
+                            if (!U_heap) free(u_out_buf);
+                            /* OOM fallback: fail closed to exact full compute on remaining blocks */
+                            rc = run_ming_s3_sequence(d, &d->layers[1], d->n_layers - 1u,
+                                                      U, n_tot, t_emb, d->cache_ucos, d->cache_usin, d->cache_umask,
+                                                      false, 0u, step_idx, total_steps, io_pcycles);
+                            if (rc == Q4_IMG_OK) {
+                                (void)q4_img_tokcache_update_full(&d->tokcache_st, tc_pre0, tc_post0, U, step_idx);
+                            }
                         }
+                        free(msk_comp);
+                        free(sin_comp);
+                        free(cos_comp);
+                        free(u_comp);
                     }
-                    free(msk_comp);
-                    free(sin_comp);
-                    free(cos_comp);
-                    free(u_comp);
                 } else {
                     rc = run_ming_s3_sequence(d, &d->layers[1], d->n_layers - 1u,
                                               U, n_tot, t_emb, d->cache_ucos, d->cache_usin, d->cache_umask,
