@@ -88,6 +88,10 @@ static void hc_sync_shm_locked(q4_hyp_host_coord_t *hc) {
     s->hmx_power_votes      = hc->hmx_power_votes;
 }
 
+static inline uint64_t hc_sat_add_u64(uint64_t a, uint64_t b) {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
 static void hc_signal_preempt_locked(q4_hyp_host_coord_t *hc,
                                      q4_hyp_modality_t target_mod,
                                      uint32_t requester_id,
@@ -96,7 +100,7 @@ static void hc_signal_preempt_locked(q4_hyp_host_coord_t *hc,
     if (budget_us == 0ULL || budget_us > Q4_HYP_DEFAULT_PREEMPT_BUDGET_US) {
         budget_us = Q4_HYP_DEFAULT_PREEMPT_BUDGET_US;
     }
-    const uint64_t deadline = now_us + budget_us;
+    const uint64_t deadline = hc_sat_add_u64(now_us, budget_us);
     const uint32_t already_req = atomic_load_explicit(&hc->preempt_req, memory_order_relaxed);
     atomic_store_explicit(&hc->preempt_target_mod, (uint32_t)target_mod, memory_order_relaxed);
     atomic_store_explicit(&hc->preempt_requester_id, requester_id, memory_order_relaxed);
@@ -112,6 +116,36 @@ static void hc_signal_preempt_locked(q4_hyp_host_coord_t *hc,
     if (hc->backend.on_preempt_signal) {
         hc->backend.on_preempt_signal(hc->backend_ctx, target_mod, requester_id, deadline);
     }
+}
+
+/* Reconcile sticky preempt_req when an implicitly-preempting waiter departs (BUSY/TIMEOUT/err).
+ * If another higher-priority waiter remains queued, retarget preemption to it; otherwise clear! */
+static void hc_reconcile_preempt_on_depart_locked(q4_hyp_host_coord_t *hc,
+                                                  uint32_t departing_owner_id,
+                                                  bool had_triggered_preempt) {
+    if (!had_triggered_preempt) return;
+    if (atomic_load_explicit(&hc->preempt_req, memory_order_acquire) == 0u) return;
+    const uint32_t req_id = atomic_load_explicit(&hc->preempt_requester_id, memory_order_relaxed);
+    if (req_id != departing_owner_id) return;
+
+    uint32_t best_idx = Q4_HYP_HOST_MAX_WAITERS;
+    for (uint32_t i = 0u; i < Q4_HYP_HOST_MAX_WAITERS; ++i) {
+        if (!hc->waiters[i].in_use) continue;
+        if (hc->active_ops > 0u && hc->waiters[i].priority <= hc->active_priority) continue;
+        if (best_idx >= Q4_HYP_HOST_MAX_WAITERS ||
+            hc->waiters[i].priority > hc->waiters[best_idx].priority ||
+            (hc->waiters[i].priority == hc->waiters[best_idx].priority &&
+             hc->waiters[i].enqueue_seq < hc->waiters[best_idx].enqueue_seq)) {
+            best_idx = i;
+        }
+    }
+    if (best_idx < Q4_HYP_HOST_MAX_WAITERS) {
+        atomic_store_explicit(&hc->preempt_target_mod, (uint32_t)hc->waiters[best_idx].modality, memory_order_relaxed);
+        atomic_store_explicit(&hc->preempt_requester_id, hc->waiters[best_idx].owner_id, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&hc->preempt_req, 0u, memory_order_release);
+    }
+    hc_sync_shm_locked(hc);
 }
 
 static bool hc_waiter_is_best_locked(const q4_hyp_host_coord_t *hc, uint32_t my_idx) {
@@ -159,6 +193,9 @@ int q4_hyp_host_init(q4_hyp_host_coord_t *hc,
     if (vtcm_bytes < Q4_HYP_VTCM_MIN_BYTES) {
         return Q4_HYP_ERR_VTCM;
     }
+    if (vtcm_base + (uintptr_t)vtcm_bytes < vtcm_base) {
+        return Q4_HYP_ERR_VTCM;
+    }
 
     memset(hc, 0, sizeof(*hc));
     if (pthread_mutex_init(&hc->mu, NULL) != 0) {
@@ -192,8 +229,7 @@ int q4_hyp_host_init(q4_hyp_host_coord_t *hc,
 
     hc->vtcm_base    = vtcm_base;
     hc->vtcm_bytes   = vtcm_bytes;
-    hc->vtcm_tier_mb = (vtcm_bytes >= Q4_HYP_VTCM_12MB_BYTES) ? 12u :
-                       ((vtcm_bytes >= Q4_HYP_VTCM_8MB_BYTES) ? 8u : 4u);
+    hc->vtcm_tier_mb = q4_hyp_vtcm_tier_mb(vtcm_bytes);
     if (backend_opt) hc->backend = *backend_opt;
     hc->backend_ctx  = backend_ctx;
     hc->shm_ctrl     = shm_ctrl_opt;
@@ -227,6 +263,12 @@ int q4_hyp_host_destroy(q4_hyp_host_coord_t *hc) {
     if (hc->active_ops > 0u) {
         (void)pthread_mutex_unlock(&hc->mu);
         return Q4_HYP_ERR_BUSY;
+    }
+    for (uint32_t i = 0u; i < Q4_HYP_HOST_MAX_WAITERS; ++i) {
+        if (hc->waiters[i].in_use) {
+            (void)pthread_mutex_unlock(&hc->mu);
+            return Q4_HYP_ERR_BUSY;
+        }
     }
 
     hc->shutting_down = true;
@@ -309,6 +351,10 @@ int q4_hyp_host_acquire_lease(q4_hyp_host_coord_t *hc,
 
         if (timeout_ms == 0u) {
             hc->waiters[wslot].in_use = 0u;
+            hc_reconcile_preempt_on_depart_locked(hc, owner_id, triggered_preempt);
+            if (hc->active_ops == 0u) {
+                (void)pthread_cond_broadcast(&hc->cv);
+            }
             (void)pthread_mutex_unlock(&hc->mu);
             return Q4_HYP_ERR_BUSY;
         }
@@ -319,6 +365,10 @@ int q4_hyp_host_acquire_lease(q4_hyp_host_coord_t *hc,
                 break;
             }
             hc->waiters[wslot].in_use = 0u;
+            hc_reconcile_preempt_on_depart_locked(hc, owner_id, triggered_preempt);
+            if (hc->active_ops == 0u) {
+                (void)pthread_cond_broadcast(&hc->cv);
+            }
             (void)pthread_mutex_unlock(&hc->mu);
             return Q4_HYP_ERR_TIMEOUT;
         }
@@ -326,6 +376,7 @@ int q4_hyp_host_acquire_lease(q4_hyp_host_coord_t *hc,
 
     hc->waiters[wslot].in_use = 0u;
     if (!hc->initialized || hc->shutting_down) {
+        hc_reconcile_preempt_on_depart_locked(hc, owner_id, triggered_preempt);
         (void)pthread_mutex_unlock(&hc->mu);
         return Q4_HYP_ERR_STATE;
     }
@@ -337,6 +388,8 @@ int q4_hyp_host_acquire_lease(q4_hyp_host_coord_t *hc,
         if (hc->backend.on_set_power_turbo) {
             int prc = hc->backend.on_set_power_turbo(hc->backend_ctx);
             if (prc != Q4_HYP_OK) {
+                hc_reconcile_preempt_on_depart_locked(hc, owner_id, triggered_preempt);
+                hc_sync_shm_locked(hc);
                 (void)pthread_cond_broadcast(&hc->cv);
                 (void)pthread_mutex_unlock(&hc->mu);
                 return prc;
@@ -353,6 +406,8 @@ int q4_hyp_host_acquire_lease(q4_hyp_host_coord_t *hc,
     if (hc->backend.on_switch_modality) {
         int brc = hc->backend.on_switch_modality(hc->backend_ctx, prev_mod, mod, owner_id, next_gen);
         if (brc != Q4_HYP_OK) {
+            hc_reconcile_preempt_on_depart_locked(hc, owner_id, triggered_preempt);
+            hc_sync_shm_locked(hc);
             (void)pthread_cond_broadcast(&hc->cv);
             (void)pthread_mutex_unlock(&hc->mu);
             return brc;
@@ -378,18 +433,21 @@ int q4_hyp_host_acquire_lease(q4_hyp_host_coord_t *hc,
     /* Complete preemption telemetry if this acquire satisfies an active preemption */
     if (atomic_load_explicit(&hc->preempt_req, memory_order_acquire) != 0u &&
         atomic_load_explicit(&hc->preempt_target_mod, memory_order_relaxed) == (uint32_t)mod) {
-        const uint64_t req_us = atomic_load_explicit(&hc->preempt_requested_us, memory_order_relaxed);
-        const uint64_t lat_us = (t1 >= req_us && req_us > 0ULL) ? (t1 - req_us) : 0ULL;
-        hc->last_preempt_us = lat_us;
-        if (lat_us > hc->max_preempt_us) hc->max_preempt_us = lat_us;
-        if (lat_us <= Q4_HYP_DEFAULT_PREEMPT_BUDGET_US) {
-            hc->barge_in_within_20ms++;
-        } else {
-            hc->barge_in_over_20ms++;
+        const uint32_t req_id = atomic_load_explicit(&hc->preempt_requester_id, memory_order_relaxed);
+        if (req_id == 0u || req_id == owner_id) {
+            const uint64_t req_us = atomic_load_explicit(&hc->preempt_requested_us, memory_order_relaxed);
+            const uint64_t lat_us = (t1 >= req_us && req_us > 0ULL) ? (t1 - req_us) : 0ULL;
+            hc->last_preempt_us = lat_us;
+            if (lat_us > hc->max_preempt_us) hc->max_preempt_us = lat_us;
+            if (lat_us <= Q4_HYP_DEFAULT_PREEMPT_BUDGET_US) {
+                hc->barge_in_within_20ms++;
+            } else {
+                hc->barge_in_over_20ms++;
+            }
+            const uint32_t seq = atomic_load_explicit(&hc->preempt_seq, memory_order_relaxed);
+            atomic_store_explicit(&hc->preempt_ack_seq, seq, memory_order_relaxed);
+            atomic_store_explicit(&hc->preempt_req, 0u, memory_order_release);
         }
-        const uint32_t seq = atomic_load_explicit(&hc->preempt_seq, memory_order_relaxed);
-        atomic_store_explicit(&hc->preempt_ack_seq, seq, memory_order_relaxed);
-        atomic_store_explicit(&hc->preempt_req, 0u, memory_order_release);
     }
 
     out_lease->modality    = mod;
@@ -464,6 +522,16 @@ int q4_hyp_host_trigger_barge_in(q4_hyp_host_coord_t *hc,
     hc_signal_preempt_locked(hc, target_mod, requester_id, budget_us, now_us);
     (void)pthread_mutex_unlock(&hc->mu);
     return Q4_HYP_OK;
+}
+
+void q4_hyp_host_clear_preempt(q4_hyp_host_coord_t *hc) {
+    if (!hc) return;
+    (void)pthread_mutex_lock(&hc->mu);
+    if (hc->initialized) {
+        atomic_store_explicit(&hc->preempt_req, 0u, memory_order_release);
+        hc_sync_shm_locked(hc);
+    }
+    (void)pthread_mutex_unlock(&hc->mu);
 }
 
 bool q4_hyp_host_poll_preempt(const q4_hyp_host_coord_t *hc,

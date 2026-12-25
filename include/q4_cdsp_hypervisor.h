@@ -115,6 +115,14 @@ typedef enum q4_hyp_power_state_e {
     Q4_HYP_PWR_SHUTDOWN = 3  /* Final PD close; all votes == 0 */
 } q4_hyp_power_state_t;
 
+static inline uint8_t q4_hyp_vtcm_tier_mb(uint32_t vtcm_bytes) {
+    if (vtcm_bytes >= Q4_HYP_VTCM_12MB_BYTES) return 12u;
+    if (vtcm_bytes >= Q4_HYP_VTCM_8MB_BYTES)  return 8u;
+    if (vtcm_bytes >= Q4_HYP_VTCM_4MB_BYTES)  return 4u;
+    if (vtcm_bytes >= Q4_HYP_VTCM_MIN_BYTES)  return 2u;
+    return 0u;
+}
+
 static inline const char *q4_hyp_modality_name(q4_hyp_modality_t mod) {
     switch (mod) {
         case Q4_HYP_MOD_IDLE:      return "MOD_IDLE";

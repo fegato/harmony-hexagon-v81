@@ -164,7 +164,12 @@ static inline float aud_f16_to_f32_fast(uint16_t h) {
     return q4_audio_f16_to_f32(h);
 }
 
+#define Q4_AUD_SAFE_SCALE_MIN 1.0e-30f
+
 static inline int32_t aud_fast_round_i32(float v) {
+    if (!isfinite(v)) return 0;
+    if (v >= 2147483520.0f)  return 2147483520;
+    if (v <= -2147483520.0f) return -2147483520;
     return (int32_t)(v + ((v >= 0.0f) ? 0.5f : -0.5f));
 }
 
@@ -333,7 +338,8 @@ static int aud_pack_generic_g32(const uint8_t *src,
                     const uint32_t kb = (k0 + g * 64u) >> 5;
                     for (uint32_t r = 0u; r < 32u; ++r) {
                         const uint32_t row = r0 + r;
-                        const float inv_sc = (row_sc[r] > 0.0f) ? (1.0f / row_sc[r]) : 0.0f;
+                        const float inv_sc = (isfinite(row_sc[r]) && row_sc[r] >= Q4_AUD_SAFE_SCALE_MIN) ?
+                                             (1.0f / row_sc[r]) : 0.0f;
                         int8_t *dst_r = blk32x64 + r * 64u;
 
                         for (uint32_t sb = 0u; sb < 2u; ++sb) {
@@ -460,8 +466,9 @@ static void aud_hmx_emulate_tile_portable(const q4_audio_hmx_wgt_t *W,
                 float a = fabsf(xc[k]);
                 if (a > amax) amax = a;
             }
-            const float sx    = amax * (256.0f / 32767.0f);
-            const float inv_a = (amax > 0.0f) ? (32767.0f / amax) : 0.0f;
+            const bool valid_a = isfinite(amax) && (amax >= Q4_AUD_SAFE_SCALE_MIN);
+            const float sx     = valid_a ? (amax * (256.0f / 32767.0f)) : 0.0f;
+            const float inv_a  = valid_a ? (32767.0f / amax) : 0.0f;
             const size_t tc   = (size_t)tile_idx * n_chunks + ch;
             const uint8_t  *tcrot = W->crot_s8  + tc * ((size_t)k_chunk * 64u);
             const uint32_t *tbias = W->bias_hmx + tc * 128u;
@@ -482,7 +489,7 @@ static void aud_hmx_emulate_tile_portable(const q4_audio_hmx_wgt_t *W,
                             const uint8_t *w4 = gc + k4 * 128u + c * 4u;
                             const uint32_t kbase = g * 64u + k4 * 4u;
                             for (uint32_t b = 0u; b < 4u; ++b) {
-                                int32_t q16 = (int32_t)lrintf(xc[kbase + b] * inv_a);
+                                int32_t q16 = aud_fast_round_i32(xc[kbase + b] * inv_a);
                                 if (q16 >  32767) q16 =  32767;
                                 if (q16 < -32767) q16 = -32767;
                                 dot += (int64_t)q16 * (int64_t)(int8_t)w4[b];
@@ -515,23 +522,36 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
     if (W->N == 0u || (W->N & 63u) != 0u || !aud_valid_kchunk(W->k_chunk, W->K)) {
         return Q4_HYP_ERR_ARG;
     }
+    if (W->n_tiles != (W->N >> 6) || W->n_chunks != (W->K / W->k_chunk)) {
+        return Q4_HYP_ERR_ARG;
+    }
+    if (W->crot_bytes != q4_audio_hmx_wgt_crot_bytes(W->N, W->K) ||
+        W->bias_bytes != q4_audio_hmx_wgt_bias_bytes(W->N, W->K, W->k_chunk) ||
+        W->sc_bytes   != q4_audio_hmx_wgt_sc_bytes(W->N, W->K, W->k_chunk)) {
+        return Q4_HYP_ERR_ARG;
+    }
+    if ((((uintptr_t)W->crot_s8)  & (Q4_HYP_ALIGN_HMX_CROUTON - 1u)) != 0u ||
+        (((uintptr_t)W->bias_hmx) & (Q4_HYP_ALIGN_HMX_BIAS - 1u)) != 0u ||
+        (((uintptr_t)W->sc_eff)   & (Q4_HYP_ALIGN_HVX - 1u)) != 0u) {
+        return Q4_HYP_ERR_ALIGN;
+    }
 
     q4_hyp_audio_vtcm_t av;
     int rc = aud_validate_lease(lease, &av);
     if (rc != Q4_HYP_OK) return rc;
 
-    const size_t act_rm_need  = (size_t)32u * W->K * sizeof(uint16_t);
-    const size_t act_crot_need = (size_t)32u * W->K * sizeof(uint16_t);
-    const size_t tile_wgt_bytes  = (size_t)W->n_chunks * (size_t)W->k_chunk * 64u;
-    const size_t tile_bias_bytes = (size_t)W->n_chunks * 512u;
-    const size_t tile_out_bytes  = (size_t)W->n_chunks * 4096u;
-    const size_t tile_sc_bytes   = (size_t)W->n_chunks * 64u * sizeof(float);
+    const uint64_t act_rm_need64     = 32ULL * (uint64_t)W->K * sizeof(uint16_t);
+    const uint64_t act_crot_need64   = 32ULL * (uint64_t)W->K * sizeof(uint16_t);
+    const uint64_t tile_wgt_bytes64  = (uint64_t)W->n_chunks * (uint64_t)W->k_chunk * 64ULL;
+    const uint64_t tile_bias_bytes64 = (uint64_t)W->n_chunks * 512ULL;
+    const uint64_t tile_out_bytes64  = (uint64_t)W->n_chunks * 4096ULL;
+    const uint64_t tile_sc_bytes64   = (uint64_t)W->n_chunks * 64ULL * sizeof(float);
 
-    if (act_rm_need > av.act_u16_rm_bytes ||
-        act_crot_need > av.act_crot_bytes ||
-        tile_wgt_bytes > av.wgt_crot_bytes ||
-        tile_bias_bytes + tile_sc_bytes > av.bias_banks_bytes ||
-        tile_out_bytes > av.out_crot_bytes) {
+    if (act_rm_need64 > (uint64_t)av.act_u16_rm_bytes ||
+        act_crot_need64 > (uint64_t)av.act_crot_bytes ||
+        tile_wgt_bytes64 > (uint64_t)av.wgt_crot_bytes ||
+        tile_bias_bytes64 + tile_sc_bytes64 > (uint64_t)av.bias_banks_bytes ||
+        tile_out_bytes64 > (uint64_t)av.out_crot_bytes) {
         return Q4_HYP_ERR_VTCM;
     }
 
@@ -541,6 +561,8 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
     }
 
 #ifdef __hexagon__
+    const size_t tile_wgt_bytes  = (size_t)tile_wgt_bytes64;
+    const size_t tile_bias_bytes = (size_t)tile_bias_bytes64;
     const uint32_t K        = W->K;
     const uint32_t N        = W->N;
     const uint32_t k_chunk  = W->k_chunk;
@@ -623,8 +645,19 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
                     ya,
                     yb);
                 if (bias_opt) {
-                    q4_hvx_vec_add_f32_v81(ya, ya, bias_opt + n0, 64u);
-                    if (yb) q4_hvx_vec_add_f32_v81(yb, yb, bias_opt + n0, 64u);
+                    const float *bn = bias_opt + n0;
+                    if ((((uintptr_t)ya | (uintptr_t)bn) & 127u) == 0u) {
+                        q4_hvx_vec_add_f32_v81(ya, ya, bn, 64u);
+                    } else {
+                        for (uint32_t c = 0u; c < 64u; ++c) ya[c] += bn[c];
+                    }
+                    if (yb) {
+                        if ((((uintptr_t)yb | (uintptr_t)bn) & 127u) == 0u) {
+                            q4_hvx_vec_add_f32_v81(yb, yb, bn, 64u);
+                        } else {
+                            for (uint32_t c = 0u; c < 64u; ++c) yb[c] += bn[c];
+                        }
+                    }
                 }
             }
         }
@@ -679,8 +712,9 @@ static void aud_quant_x_hilo_g32(const float *x,
             float a = fabsf(xb[j]);
             if (a > amax) amax = a;
         }
-        const float inv = (amax > 0.0f) ? (16383.0f / amax) : 0.0f;
-        dx_out[b] = amax * (1.0f / 16383.0f);
+        const bool valid_a = isfinite(amax) && (amax >= Q4_AUD_SAFE_SCALE_MIN);
+        const float inv    = valid_a ? (16383.0f / amax) : 0.0f;
+        dx_out[b]          = valid_a ? (amax * (1.0f / 16383.0f)) : 0.0f;
         int8_t *hi = x_hi + (size_t)b * 32u;
         int8_t *lo = x_lo + (size_t)b * 32u;
         for (uint32_t j = 0u; j < 32u; ++j) {
@@ -1209,7 +1243,9 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
                                const float *rope_cos_opt,
                                const float *rope_sin_opt,
                                float *O) {
-    if (!Q || !K || !V || !O || T == 0u || n_heads == 0u || head_dim == 0u || (head_dim & 1u) != 0u) {
+    if (!Q || !K || !V || !O || T == 0u || T > 16384u ||
+        n_heads == 0u || n_heads > 256u ||
+        head_dim == 0u || head_dim > 2048u || (head_dim & 1u) != 0u) {
         return Q4_HYP_ERR_ARG;
     }
     if ((rope_cos_opt != NULL) != (rope_sin_opt != NULL)) {
@@ -1224,15 +1260,23 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
     if (scale <= 0.0f) {
         scale = 1.0f / sqrtf((float)head_dim);
     }
+    if (!isfinite(scale) || scale <= 0.0f) {
+        return Q4_HYP_ERR_ARG;
+    }
 
-    /* Check VTCM attn_tile capacity for per-head Q_h, K_h, V_h [T, head_dim] + S [T, T_pad] */
-    const uint32_t T_pad = (T + 63u) & ~63u;
-    const size_t qkv_head_bytes = (((size_t)T_pad * head_dim * sizeof(float)) + 127u) & ~(size_t)127u;
-    const size_t scores_bytes   = (((size_t)T_pad * T_pad * sizeof(float)) + 127u) & ~(size_t)127u;
-    const size_t total_tile_need = 3u * qkv_head_bytes + scores_bytes;
-    if (total_tile_need > av.attn_tile_bytes) {
+    /* Check VTCM attn_tile capacity using overflow-safe uint64_t arithmetic.
+     * Pad per-head row stride to hd_pad = align32(head_dim) so every row in qh_buf,
+     * kh_buf, vh_buf is strictly 128B-aligned for HVX vmem loads (incl. HD=48, 72, 80!). */
+    const uint32_t T_pad  = (T + 63u) & ~63u;
+    const uint32_t hd_pad = (head_dim + 31u) & ~31u;
+    const uint64_t qkv_head_bytes64  = (((uint64_t)T_pad * (uint64_t)hd_pad * sizeof(float)) + 127ULL) & ~127ULL;
+    const uint64_t scores_bytes64    = (((uint64_t)T_pad * (uint64_t)T_pad * sizeof(float)) + 127ULL) & ~127ULL;
+    const uint64_t total_tile_need64 = 3ULL * qkv_head_bytes64 + scores_bytes64;
+    if (total_tile_need64 > (uint64_t)av.attn_tile_bytes ||
+        ((uint64_t)hd_pad * sizeof(float)) > (uint64_t)av.epilogue_f32_bytes) {
         return Q4_HYP_ERR_VTCM;
     }
+    const size_t qkv_head_bytes = (size_t)qkv_head_bytes64;
 
     float *qh_buf = (float *)(void *)av.attn_tile;
     float *kh_buf = (float *)(void *)(av.attn_tile + qkv_head_bytes);
@@ -1267,14 +1311,20 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
         }
         const uint32_t h_off = head * head_dim;
 
-        /* Extract per-head Q_h, K_h, V_h into contiguous 128B-aligned VTCM attn_tile */
+        /* Extract per-head Q_h, K_h, V_h into 128B-aligned VTCM attn_tile (stride = hd_pad) */
         for (uint32_t t = 0u; t < T; ++t) {
-            float *qd = qh_buf + (size_t)t * head_dim;
-            float *kd = kh_buf + (size_t)t * head_dim;
-            float *vd = vh_buf + (size_t)t * head_dim;
+            float *qd = qh_buf + (size_t)t * hd_pad;
+            float *kd = kh_buf + (size_t)t * hd_pad;
+            float *vd = vh_buf + (size_t)t * hd_pad;
             memcpy(qd, Q + (size_t)t * D + h_off, (size_t)head_dim * sizeof(float));
             memcpy(kd, K + (size_t)t * D + h_off, (size_t)head_dim * sizeof(float));
             memcpy(vd, V + (size_t)t * D + h_off, (size_t)head_dim * sizeof(float));
+            if (hd_pad > head_dim) {
+                const size_t pad_b = (size_t)(hd_pad - head_dim) * sizeof(float);
+                memset(qd + head_dim, 0, pad_b);
+                memset(kd + head_dim, 0, pad_b);
+                memset(vd + head_dim, 0, pad_b);
+            }
             if (rope_cos_opt) {
                 const float *cr = rope_cos_opt + (size_t)t * (head_dim >> 1);
                 const float *sr = rope_sin_opt + (size_t)t * (head_dim >> 1);
@@ -1297,14 +1347,14 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
             }
         }
         if (T_pad > T) {
-            memset(qh_buf + (size_t)T * head_dim, 0, (size_t)(T_pad - T) * head_dim * sizeof(float));
-            memset(kh_buf + (size_t)T * head_dim, 0, (size_t)(T_pad - T) * head_dim * sizeof(float));
-            memset(vh_buf + (size_t)T * head_dim, 0, (size_t)(T_pad - T) * head_dim * sizeof(float));
+            memset(qh_buf + (size_t)T * hd_pad, 0, (size_t)(T_pad - T) * hd_pad * sizeof(float));
+            memset(kh_buf + (size_t)T * hd_pad, 0, (size_t)(T_pad - T) * hd_pad * sizeof(float));
+            memset(vh_buf + (size_t)T * hd_pad, 0, (size_t)(T_pad - T) * hd_pad * sizeof(float));
         }
 
 #ifdef __hexagon__
         if (use_hmx_qk) {
-            /* Pack K_h [T_pad, head_dim] into HMX weight.b crotons with `scale` folded in! */
+            /* Note: use_hmx_qk requires (head_dim & 63) == 0, so hd_pad == head_dim exactly. */
             const uint32_t n_ktiles = T_pad >> 6;
             const uint32_t g64_hd   = head_dim >> 6;
             float *k_sceff = (float *)(void *)av.worker_scratch;
@@ -1327,13 +1377,15 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
                             float a = fabsf(kr[d]);
                             if (a > am) am = a;
                         }
-                        k_sc32[r] = (am * (1.0f / 127.0f)) * scale;
+                        const bool ok_am = isfinite(am) && (am >= Q4_AUD_SAFE_SCALE_MIN);
+                        k_sc32[r] = ok_am ? ((am * (1.0f / 127.0f)) * scale) : 0.0f;
                     }
                     for (uint32_t g = 0u; g < g64_hd; ++g) {
                         for (uint32_t r = 0u; r < 32u; ++r) {
                             const float *kr = kh_buf + (size_t)(r0 + r) * head_dim + g * 64u;
                             const float d_orig = (scale > 0.0f) ? (k_sc32[r] / scale) : 0.0f;
-                            const float inv_k = (d_orig > 0.0f) ? (1.0f / d_orig) : 0.0f;
+                            const float inv_k = (isfinite(d_orig) && d_orig >= Q4_AUD_SAFE_SCALE_MIN) ?
+                                                (1.0f / d_orig) : 0.0f;
                             for (uint32_t j = 0u; j < 64u; ++j) {
                                 k_blk[r * 64u + j] = aud_round_clamp_i8(kr[j] * inv_k);
                             }
@@ -1378,16 +1430,20 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
                 }
             }
         } else {
-            /* HVX FP32 Q * K^T for arbitrary head_dim (including Cohere HD=96/160 & small T) */
-            const uint32_t hd_v = head_dim & ~31u;
+            /* HVX FP32 Q * K^T for arbitrary head_dim (including HD=48, 72, 80, 96, 160).
+             * Every row has stride hd_pad (multiple of 32 floats = 128 B) & zero-padded tail! */
             for (uint32_t qi = 0u; qi < T; ++qi) {
-                const float *qr = qh_buf + (size_t)qi * head_dim;
+                const float *qr = qh_buf + (size_t)qi * hd_pad;
                 float *sr = s_buf + (size_t)qi * T_pad;
                 const uint32_t k_lim = causal ? (qi + 1u) : T;
                 for (uint32_t ki = 0u; ki < k_lim; ++ki) {
-                    const float *kr = kh_buf + (size_t)ki * head_dim;
-                    float dot = (hd_v > 0u) ? q4_hvx_dot_f32_f32_v81(qr, kr, hd_v) : 0.0f;
-                    for (uint32_t d = hd_v; d < head_dim; ++d) dot += qr[d] * kr[d];
+                    const float *kr = kh_buf + (size_t)ki * hd_pad;
+                    float dot = 0.0f;
+                    if ((((uintptr_t)qr | (uintptr_t)kr) & 127u) == 0u) {
+                        dot = q4_hvx_dot_f32_f32_v81(qr, kr, hd_pad);
+                    } else {
+                        for (uint32_t d = 0u; d < head_dim; ++d) dot += qr[d] * kr[d];
+                    }
                     sr[ki] = dot * scale;
                 }
             }
@@ -1412,7 +1468,7 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
         }
 
         /* P * V: Full Deep-HMX W8A16 when dimensions fit HMX VTCM banks (50x vs scalar!),
-         * otherwise HVX exact FP32 axpy fallback. */
+         * otherwise HVX exact FP32 axpy fallback with 128B-aligned hd_pad rows. */
         const bool use_hmx_pv = use_hmx_qk &&
                                 ((size_t)32u * T_pad * 2u <= av.act_crot_bytes) &&
                                 ((size_t)32u * T_pad * 2u <= av.act_u16_rm_bytes) &&
@@ -1440,11 +1496,13 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
                             float a = fabsf(vh_buf[(size_t)ki * head_dim + c0 + c]);
                             if (a > am) am = a;
                         }
-                        k_sc32[c] = am * (1.0f / 127.0f);
+                        const bool ok_am = isfinite(am) && (am >= Q4_AUD_SAFE_SCALE_MIN);
+                        k_sc32[c] = ok_am ? (am * (1.0f / 127.0f)) : 0.0f;
                     }
                     for (uint32_t g = 0u; g < g64_tp; ++g) {
                         for (uint32_t c = 0u; c < 32u; ++c) {
-                            const float inv_v = (k_sc32[c] > 0.0f) ? (1.0f / k_sc32[c]) : 0.0f;
+                            const float inv_v = (isfinite(k_sc32[c]) && k_sc32[c] >= Q4_AUD_SAFE_SCALE_MIN) ?
+                                                (1.0f / k_sc32[c]) : 0.0f;
                             int8_t *dst_c = k_blk + c * 64u;
                             for (uint32_t j = 0u; j < 64u; ++j) {
                                 dst_c[j] = aud_round_clamp_i8(vh_buf[(size_t)(g * 64u + j) * head_dim + c0 + c] * inv_v);
@@ -1490,17 +1548,19 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
                 }
             }
         } else {
-            const uint32_t hd_v = head_dim & ~31u;
             float *o_tmp = av.epilogue_f32;
             for (uint32_t qi = 0u; qi < T; ++qi) {
                 const float *sr = s_buf + (size_t)qi * T_pad;
                 const uint32_t k_lim = causal ? (qi + 1u) : T;
-                memset(o_tmp, 0, (size_t)head_dim * sizeof(float));
+                memset(o_tmp, 0, (size_t)hd_pad * sizeof(float));
                 for (uint32_t ki = 0u; ki < k_lim; ++ki) {
                     const float p = sr[ki];
-                    const float *vr = vh_buf + (size_t)ki * head_dim;
-                    if (hd_v > 0u) q4_hvx_vec_axpy_f32_v81(o_tmp, vr, p, hd_v);
-                    for (uint32_t d = hd_v; d < head_dim; ++d) o_tmp[d] += p * vr[d];
+                    const float *vr = vh_buf + (size_t)ki * hd_pad;
+                    if ((((uintptr_t)o_tmp | (uintptr_t)vr) & 127u) == 0u) {
+                        q4_hvx_vec_axpy_f32_v81(o_tmp, vr, p, hd_pad);
+                    } else {
+                        for (uint32_t d = 0u; d < head_dim; ++d) o_tmp[d] += p * vr[d];
+                    }
                 }
                 memcpy(O + (size_t)qi * D + h_off, o_tmp, (size_t)head_dim * sizeof(float));
             }
@@ -1508,12 +1568,12 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
 #else
         /* Portable C11 exact reference attention inside VTCM attn_tile */
         for (uint32_t qi = 0u; qi < T; ++qi) {
-            const float *qr = qh_buf + (size_t)qi * head_dim;
+            const float *qr = qh_buf + (size_t)qi * hd_pad;
             float *sr = s_buf + (size_t)qi * T_pad;
             const uint32_t k_lim = causal ? (qi + 1u) : T;
             float mx = -FLT_MAX;
             for (uint32_t ki = 0u; ki < k_lim; ++ki) {
-                const float *kr = kh_buf + (size_t)ki * head_dim;
+                const float *kr = kh_buf + (size_t)ki * hd_pad;
                 float dot = 0.0f;
                 for (uint32_t d = 0u; d < head_dim; ++d) dot += qr[d] * kr[d];
                 sr[ki] = dot * scale;
@@ -1529,7 +1589,7 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
             memset(od, 0, (size_t)head_dim * sizeof(float));
             for (uint32_t ki = 0u; ki < k_lim; ++ki) {
                 const float p = sr[ki] * inv_s;
-                const float *vr = vh_buf + (size_t)ki * head_dim;
+                const float *vr = vh_buf + (size_t)ki * hd_pad;
                 for (uint32_t d = 0u; d < head_dim; ++d) od[d] += p * vr[d];
             }
         }

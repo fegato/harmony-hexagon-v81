@@ -70,6 +70,10 @@ static inline bool hyp_is_pow2(uint32_t x) {
     return (x != 0u) && ((x & (x - 1u)) == 0u);
 }
 
+static inline uint64_t hyp_sat_add_u64(uint64_t a, uint64_t b) {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
 static inline uint64_t hyp_read_pcycles(const q4_cdsp_hypervisor_t *h) {
     if (h && h->ops.read_pcycles) {
         return h->ops.read_pcycles(h->ops_ctx);
@@ -189,6 +193,9 @@ int q4_hyp_vtcm_validate_plan(const q4_hyp_vtcm_plan_t *plan) {
     if (plan->vtcm_total_bytes < Q4_HYP_VTCM_MIN_BYTES) {
         return Q4_HYP_ERR_VTCM;
     }
+    if (plan->vtcm_base + (uintptr_t)plan->vtcm_total_bytes < plan->vtcm_base) {
+        return Q4_HYP_ERR_VTCM;
+    }
     if (plan->pinned_bytes < Q4_HYP_VTCM_PINNED_BYTES ||
         plan->pinned_bytes >= plan->vtcm_total_bytes) {
         return Q4_HYP_ERR_VTCM;
@@ -282,10 +289,11 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
     if (vtcm_bytes < Q4_HYP_VTCM_MIN_BYTES) {
         return Q4_HYP_ERR_VTCM;
     }
+    if (vtcm_base + (uintptr_t)vtcm_bytes < vtcm_base) {
+        return Q4_HYP_ERR_VTCM;
+    }
 
-    const uint8_t tier_mb = (vtcm_bytes >= Q4_HYP_VTCM_12MB_BYTES) ? 12u :
-                            ((vtcm_bytes >= Q4_HYP_VTCM_8MB_BYTES) ? 8u :
-                             ((vtcm_bytes >= Q4_HYP_VTCM_4MB_BYTES) ? 4u : 2u));
+    const uint8_t tier_mb = q4_hyp_vtcm_tier_mb(vtcm_bytes);
 
     out_plan->modality         = modality;
     out_plan->vtcm_base        = vtcm_base;
@@ -338,6 +346,38 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
             { "conv_scratch",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             { "epilogue_f32",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             { "worker_scratch",  256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+        };
+        static const hyp_reg_spec_t k_audio_2m[] = {
+            { "wgt_crot_0",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "wgt_crot_1",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "wgt_raw_0",       128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "wgt_raw_1",       128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+            { "act_u16_rm",      128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "act_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "act_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "out_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "out_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "attn_tile",       192u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "conv_scratch",     64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "epilogue_f32",     64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "worker_scratch",   64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+        };
+        static const hyp_reg_spec_t k_audio_2m_misaligned[] = {
+            { "wgt_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "wgt_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "wgt_raw_0",       128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "wgt_raw_1",       128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+            { "act_u16_rm",      128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "act_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "act_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "out_crot_0",       64u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "out_crot_1",       64u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "attn_tile",       128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+            { "conv_scratch",     64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "epilogue_f32",     64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            { "worker_scratch",   64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
         };
         if (tier_mb == 12u) {
             static const hyp_reg_spec_t k_audio_12m[] = {
@@ -400,26 +440,22 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
             };
             rc = hyp_vtcm_emit_specs(out_plan, k_audio_4m,
                                      (uint32_t)(sizeof(k_audio_4m) / sizeof(k_audio_4m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_audio_2m,
+                                         (uint32_t)(sizeof(k_audio_2m) / sizeof(k_audio_2m[0])));
+            }
         } else {
-            /* 2 MiB compact simulator/fallback tier (96 KiB pinned + 1,856 KiB = 1,952 KiB <= 2,048 KiB) */
-            static const hyp_reg_spec_t k_audio_2m[] = {
-                { "wgt_crot_0",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
-                { "wgt_crot_1",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
-                { "wgt_raw_0",       128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
-                { "wgt_raw_1",       128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
-                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
-                { "act_u16_rm",      128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
-                { "act_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
-                { "act_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
-                { "out_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
-                { "out_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
-                { "attn_tile",       192u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
-                { "conv_scratch",     64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
-                { "epilogue_f32",     64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
-                { "worker_scratch",   64u, Q4_HYP_ALIGN_HVX,         F_HVX  },
-            };
             rc = hyp_vtcm_emit_specs(out_plan, k_audio_2m,
                                      (uint32_t)(sizeof(k_audio_2m) / sizeof(k_audio_2m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_audio_2m_misaligned,
+                                         (uint32_t)(sizeof(k_audio_2m_misaligned) /
+                                                    sizeof(k_audio_2m_misaligned[0])));
+            }
         }
     } else if (modality == Q4_HYP_MOD_LLM) {
         static const hyp_reg_spec_t k_llm_8m[] = {
@@ -497,8 +533,25 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "epilogue_f32",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "worker_scratch",  256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_llm_4m_misaligned[] = {
+                { "expert_buf_0",    512u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "expert_buf_1",    512u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "act_crot_0",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "wgt_crot_0",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "epilogue_f32",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "worker_scratch",  256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_llm_4m,
                                      (uint32_t)(sizeof(k_llm_4m) / sizeof(k_llm_4m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_llm_4m_misaligned,
+                                         (uint32_t)(sizeof(k_llm_4m_misaligned) /
+                                                    sizeof(k_llm_4m_misaligned[0])));
+            }
         } else {
             static const hyp_reg_spec_t k_llm_2m[] = {
                 { "expert_buf_0",    384u, Q4_HYP_ALIGN_HVX,         F_HVX  },
@@ -510,8 +563,25 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "epilogue_f32",    128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "worker_scratch",  128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_llm_2m_misaligned[] = {
+                { "expert_buf_0",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "expert_buf_1",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "act_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "wgt_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_crot_0",       64u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "epilogue_f32",    128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "worker_scratch",  128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_llm_2m,
                                      (uint32_t)(sizeof(k_llm_2m) / sizeof(k_llm_2m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_llm_2m_misaligned,
+                                         (uint32_t)(sizeof(k_llm_2m_misaligned) /
+                                                    sizeof(k_llm_2m_misaligned[0])));
+            }
         }
     } else if (modality == Q4_HYP_MOD_VIT) {
         static const hyp_reg_spec_t k_vit_8m[] = {
@@ -582,8 +652,24 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "out_f32",         512u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "misc",            256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_vit_4m_misaligned[] = {
+                { "wgt_raw_0",       512u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "wgt_crot_0",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "act_crot",        256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "attn_tile",       384u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_f32",         256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "misc",            256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_vit_4m,
                                      (uint32_t)(sizeof(k_vit_4m) / sizeof(k_vit_4m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_vit_4m_misaligned,
+                                         (uint32_t)(sizeof(k_vit_4m_misaligned) /
+                                                    sizeof(k_vit_4m_misaligned[0])));
+            }
         } else {
             static const hyp_reg_spec_t k_vit_2m[] = {
                 { "wgt_raw_0",       384u, Q4_HYP_ALIGN_HVX,         F_HVX  },
@@ -594,8 +680,24 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "out_f32",         256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "misc",            128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_vit_2m_misaligned[] = {
+                { "wgt_raw_0",       256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "wgt_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "act_crot",        128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "attn_tile",       128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_f32",         128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "misc",            128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_vit_2m,
                                      (uint32_t)(sizeof(k_vit_2m) / sizeof(k_vit_2m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_vit_2m_misaligned,
+                                         (uint32_t)(sizeof(k_vit_2m_misaligned) /
+                                                    sizeof(k_vit_2m_misaligned[0])));
+            }
         }
     } else if (modality == Q4_HYP_MOD_DIT) {
         static const hyp_reg_spec_t k_dit_8m[] = {
@@ -670,8 +772,25 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "epilogue_f32",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "worker_scratch",  256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_dit_4m_misaligned[] = {
+                { "wgt_crot_0",      384u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "wgt_crot_1",      384u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "act_crot_0",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "attn_tile",       256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "epilogue_f32",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "worker_scratch",  256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_dit_4m,
                                      (uint32_t)(sizeof(k_dit_4m) / sizeof(k_dit_4m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_dit_4m_misaligned,
+                                         (uint32_t)(sizeof(k_dit_4m_misaligned) /
+                                                    sizeof(k_dit_4m_misaligned[0])));
+            }
         } else {
             static const hyp_reg_spec_t k_dit_2m[] = {
                 { "wgt_crot_0",      384u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
@@ -683,8 +802,25 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "epilogue_f32",    128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "worker_scratch",  128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_dit_2m_misaligned[] = {
+                { "wgt_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "wgt_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "act_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_crot_0",       64u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "attn_tile",       128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "epilogue_f32",    128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "worker_scratch",  128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_dit_2m,
                                      (uint32_t)(sizeof(k_dit_2m) / sizeof(k_dit_2m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_dit_2m_misaligned,
+                                         (uint32_t)(sizeof(k_dit_2m_misaligned) /
+                                                    sizeof(k_dit_2m_misaligned[0])));
+            }
         }
     } else {
         /* Q4_HYP_MOD_OCR */
@@ -762,8 +898,25 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "epilogue_f32",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "worker_scratch",  256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_ocr_4m_misaligned[] = {
+                { "wgt_crot_0",      384u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "wgt_crot_1",      384u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "act_crot_0",      256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "attn_tile",       256u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "epilogue_f32",    256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "worker_scratch",  256u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_ocr_4m,
                                      (uint32_t)(sizeof(k_ocr_4m) / sizeof(k_ocr_4m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_ocr_4m_misaligned,
+                                         (uint32_t)(sizeof(k_ocr_4m_misaligned) /
+                                                    sizeof(k_ocr_4m_misaligned[0])));
+            }
         } else {
             static const hyp_reg_spec_t k_ocr_2m[] = {
                 { "wgt_crot_0",      384u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
@@ -775,8 +928,25 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
                 { "epilogue_f32",    128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
                 { "worker_scratch",  128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
             };
+            static const hyp_reg_spec_t k_ocr_2m_misaligned[] = {
+                { "wgt_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "wgt_crot_1",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "bias_banks",       64u, Q4_HYP_ALIGN_HMX_BIAS,    F_BIAS },
+                { "act_crot_0",      128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "out_crot_0",       64u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "attn_tile",       128u, Q4_HYP_ALIGN_HMX_CROUTON, F_HMX  },
+                { "epilogue_f32",    128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+                { "worker_scratch",  128u, Q4_HYP_ALIGN_HVX,         F_HVX  },
+            };
             rc = hyp_vtcm_emit_specs(out_plan, k_ocr_2m,
                                      (uint32_t)(sizeof(k_ocr_2m) / sizeof(k_ocr_2m[0])));
+            if (rc != Q4_HYP_OK) {
+                out_plan->region_count = 0u;
+                out_plan->used_bytes   = out_plan->pinned_bytes;
+                rc = hyp_vtcm_emit_specs(out_plan, k_ocr_2m_misaligned,
+                                         (uint32_t)(sizeof(k_ocr_2m_misaligned) /
+                                                    sizeof(k_ocr_2m_misaligned[0])));
+            }
         }
     }
 
@@ -908,19 +1078,27 @@ static void hyp_sync_shm_locked(q4_cdsp_hypervisor_t *h) {
 
 static int hyp_apply_turbo_locked(q4_cdsp_hypervisor_t *h) {
     if (!h->dcvs_votes) {
-        if (h->ops.set_dcvs_turbo) (void)h->ops.set_dcvs_turbo(h->ops_ctx);
+        if (h->ops.set_dcvs_turbo && h->ops.set_dcvs_turbo(h->ops_ctx) != 0) {
+            return Q4_HYP_ERR_STATE;
+        }
         h->dcvs_votes = 1u;
     }
     if (!h->latency_voted) {
-        if (h->ops.set_sleep_latency) (void)h->ops.set_sleep_latency(h->ops_ctx, 2u);
+        if (h->ops.set_sleep_latency && h->ops.set_sleep_latency(h->ops_ctx, 2u) != 0) {
+            return Q4_HYP_ERR_STATE;
+        }
         h->latency_voted = 1u;
     }
     if (!h->ceng_votes) {
-        if (h->ops.set_ceng_turbo) (void)h->ops.set_ceng_turbo(h->ops_ctx);
+        if (h->ops.set_ceng_turbo && h->ops.set_ceng_turbo(h->ops_ctx) != 0) {
+            return Q4_HYP_ERR_STATE;
+        }
         h->ceng_votes = 1u;
     }
     if (!h->hmx_clock_turbo) {
-        if (h->ops.set_hmx_clock_turbo) (void)h->ops.set_hmx_clock_turbo(h->ops_ctx);
+        if (h->ops.set_hmx_clock_turbo && h->ops.set_hmx_clock_turbo(h->ops_ctx) != 0) {
+            return Q4_HYP_ERR_STATE;
+        }
         h->hmx_clock_turbo = 1u;
     }
     h->power_state = Q4_HYP_PWR_TURBO;
@@ -940,26 +1118,26 @@ static int hyp_apply_idle_min_locked(q4_cdsp_hypervisor_t *h) {
         return Q4_HYP_OK;
     }
     if (h->hmx_clock_turbo) {
-        if (h->ops.set_hmx_clock_idle_gate) {
-            (void)h->ops.set_hmx_clock_idle_gate(h->ops_ctx);
+        if (h->ops.set_hmx_clock_idle_gate && h->ops.set_hmx_clock_idle_gate(h->ops_ctx) != 0) {
+            return Q4_HYP_ERR_STATE;
         }
         h->hmx_clock_turbo = 0u;
     }
     if (h->ceng_votes) {
-        if (h->ops.set_ceng_idle_min) {
-            (void)h->ops.set_ceng_idle_min(h->ops_ctx);
+        if (h->ops.set_ceng_idle_min && h->ops.set_ceng_idle_min(h->ops_ctx) != 0) {
+            return Q4_HYP_ERR_STATE;
         }
         h->ceng_votes = 0u;
     }
     if (h->dcvs_votes) {
-        if (h->ops.set_dcvs_idle_min) {
-            (void)h->ops.set_dcvs_idle_min(h->ops_ctx);
+        if (h->ops.set_dcvs_idle_min && h->ops.set_dcvs_idle_min(h->ops_ctx) != 0) {
+            return Q4_HYP_ERR_STATE;
         }
         h->dcvs_votes = 0u;
     }
     if (h->latency_voted) {
-        if (h->ops.set_sleep_latency) {
-            (void)h->ops.set_sleep_latency(h->ops_ctx, 65535u);
+        if (h->ops.set_sleep_latency && h->ops.set_sleep_latency(h->ops_ctx, 65535u) != 0) {
+            return Q4_HYP_ERR_STATE;
         }
         h->latency_voted = 0u;
     }
@@ -1020,8 +1198,7 @@ int q4_hyp_init(q4_cdsp_hypervisor_t *h,
     h->vtcm_base    = vtcm_base;
     h->vtcm_bytes   = vtcm_bytes;
     h->pinned_bytes = Q4_HYP_VTCM_PINNED_BYTES;
-    h->vtcm_tier_mb = (vtcm_bytes >= Q4_HYP_VTCM_12MB_BYTES) ? 12u :
-                      ((vtcm_bytes >= Q4_HYP_VTCM_8MB_BYTES) ? 8u : 4u);
+    h->vtcm_tier_mb = q4_hyp_vtcm_tier_mb(vtcm_bytes);
     if (ops) h->ops = *ops;
     h->ops_ctx      = ops_ctx;
     h->shm_ctrl     = shm_ctrl_opt;
@@ -1032,14 +1209,29 @@ int q4_hyp_init(q4_cdsp_hypervisor_t *h,
     h->active_mod       = Q4_HYP_MOD_IDLE;
     (void)q4_hyp_vtcm_plan_modality(vtcm_base, vtcm_bytes, Q4_HYP_MOD_IDLE, &h->active_plan);
 
-    /* Power up HVX + HMX ONCE for the lifetime of this single FastRPC PD. */
-    if (h->ops.power_up_hvx_hmx_once) {
-        (void)h->ops.power_up_hvx_hmx_once(h->ops_ctx);
+    /* Power up HVX + HMX ONCE for the lifetime of this single FastRPC PD (fail-closed!). */
+    if (h->ops.power_up_hvx_hmx_once && h->ops.power_up_hvx_hmx_once(h->ops_ctx) != 0) {
+        h->power_state = Q4_HYP_PWR_UNINIT;
+        hyp_sync_shm_locked(h);
+        return Q4_HYP_ERR_STATE;
     }
     h->hvx_power_votes = 1u;
     h->hmx_power_votes = 1u;
 
-    (void)hyp_apply_turbo_locked(h);
+    rc = hyp_apply_turbo_locked(h);
+    if (rc != Q4_HYP_OK) {
+        /* Roll back any partial votes and power down cleanly so leaked_votes == 0. */
+        (void)hyp_apply_idle_min_locked(h);
+        if (h->ops.power_down_hvx_hmx_final) {
+            (void)h->ops.power_down_hvx_hmx_final(h->ops_ctx);
+        }
+        h->hvx_power_votes = 0u;
+        h->hmx_power_votes = 0u;
+        h->idle_entries    = 0u;
+        h->power_state     = Q4_HYP_PWR_UNINIT;
+        hyp_sync_shm_locked(h);
+        return rc;
+    }
     h->initialized = 1u;
     hyp_sync_shm_locked(h);
     return Q4_HYP_OK;
@@ -1106,7 +1298,7 @@ int q4_hyp_acquire_lease(q4_cdsp_hypervisor_t *h,
                 atomic_store_explicit(&h->preempt_requester_id, owner_id, memory_order_relaxed);
                 atomic_store_explicit(&h->preempt_requested_us, now_us, memory_order_relaxed);
                 atomic_store_explicit(&h->preempt_deadline_us,
-                                      now_us + Q4_HYP_DEFAULT_PREEMPT_BUDGET_US,
+                                      hyp_sat_add_u64(now_us, Q4_HYP_DEFAULT_PREEMPT_BUDGET_US),
                                       memory_order_relaxed);
                 atomic_fetch_add_explicit(&h->preempt_seq, 1u, memory_order_acq_rel);
                 atomic_store_explicit(&h->preempt_req, 1u, memory_order_release);
@@ -1127,18 +1319,24 @@ int q4_hyp_acquire_lease(q4_cdsp_hypervisor_t *h,
 
     const uint64_t c0 = hyp_read_pcycles(h);
 
-    /* Wake from DCVS/CENG MIN idle (zero HMX power-off ever happened -> instant clean wake!). */
-    if (h->power_state == Q4_HYP_PWR_IDLE_MIN) {
-        (void)hyp_apply_turbo_locked(h);
-        h->idle_wakeups++;
-    }
-
-    /* Plan & validate target modality's 4 MiB-safe VTCM layout if switching modality. */
+    /* Plan & validate target modality's 4 MiB-safe VTCM layout BEFORE waking clocks! */
     q4_hyp_vtcm_plan_t plan;
     int rc = q4_hyp_vtcm_plan_modality(h->vtcm_base, h->vtcm_bytes, mod, &plan);
     if (rc != Q4_HYP_OK) {
+        hyp_sync_shm_locked(h);
         hyp_unlock(h);
         return rc;
+    }
+
+    /* Wake from DCVS/CENG MIN idle (zero HMX power-off ever happened -> instant clean wake!). */
+    if (h->power_state == Q4_HYP_PWR_IDLE_MIN) {
+        rc = hyp_apply_turbo_locked(h);
+        if (rc != Q4_HYP_OK) {
+            hyp_sync_shm_locked(h);
+            hyp_unlock(h);
+            return rc;
+        }
+        h->idle_wakeups++;
     }
 
     /* Retire all prior VTCM stores across the modality boundary. */
@@ -1155,18 +1353,21 @@ int q4_hyp_acquire_lease(q4_cdsp_hypervisor_t *h,
     h->active_plan     = plan;
     h->last_activity_us = now_us;
 
-    /* Clear preemption request if the requested target modality just acquired the lease. */
+    /* Clear preemption request if the requested target modality + requester just acquired. */
     if (atomic_load_explicit(&h->preempt_req, memory_order_acquire) != 0u &&
         atomic_load_explicit(&h->preempt_target_mod, memory_order_relaxed) == (uint32_t)mod) {
-        const uint64_t req_us = atomic_load_explicit(&h->preempt_requested_us, memory_order_relaxed);
-        if (now_us >= req_us && req_us > 0ULL) {
-            const uint64_t lat = now_us - req_us;
-            h->last_preempt_us = lat;
-            if (lat > h->max_preempt_us) h->max_preempt_us = lat;
+        const uint32_t req_id = atomic_load_explicit(&h->preempt_requester_id, memory_order_relaxed);
+        if (req_id == 0u || req_id == owner_id) {
+            const uint64_t req_us = atomic_load_explicit(&h->preempt_requested_us, memory_order_relaxed);
+            if (now_us >= req_us && req_us > 0ULL) {
+                const uint64_t lat = now_us - req_us;
+                h->last_preempt_us = lat;
+                if (lat > h->max_preempt_us) h->max_preempt_us = lat;
+            }
+            const uint32_t seq = atomic_load_explicit(&h->preempt_seq, memory_order_relaxed);
+            atomic_store_explicit(&h->preempt_ack_seq, seq, memory_order_relaxed);
+            atomic_store_explicit(&h->preempt_req, 0u, memory_order_release);
         }
-        const uint32_t seq = atomic_load_explicit(&h->preempt_seq, memory_order_relaxed);
-        atomic_store_explicit(&h->preempt_ack_seq, seq, memory_order_relaxed);
-        atomic_store_explicit(&h->preempt_req, 0u, memory_order_release);
     }
 
     const uint64_t c1 = hyp_read_pcycles(h);
@@ -1292,7 +1493,7 @@ int q4_hyp_request_preempt(q4_cdsp_hypervisor_t *h,
     atomic_store_explicit(&h->preempt_target_mod, (uint32_t)target_mod, memory_order_relaxed);
     atomic_store_explicit(&h->preempt_requester_id, requester_id, memory_order_relaxed);
     atomic_store_explicit(&h->preempt_requested_us, now_us, memory_order_relaxed);
-    atomic_store_explicit(&h->preempt_deadline_us, now_us + budget_us, memory_order_relaxed);
+    atomic_store_explicit(&h->preempt_deadline_us, hyp_sat_add_u64(now_us, budget_us), memory_order_relaxed);
     atomic_fetch_add_explicit(&h->preempt_seq, 1u, memory_order_acq_rel);
     atomic_store_explicit(&h->preempt_req, 1u, memory_order_release);
     hyp_sync_shm_locked(h);

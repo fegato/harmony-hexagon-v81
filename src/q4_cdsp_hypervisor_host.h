@@ -171,11 +171,13 @@ int  q4_hyp_host_acquire_lease(q4_hyp_host_coord_t *hc,
 int  q4_hyp_host_release_lease(q4_hyp_host_coord_t *hc,
                                q4_hyp_lease_t *lease);
 
-/* Explicit <= 20 ms barge-in preemption signal (e.g., VAD detects speech during LLM/TTS). */
+/* Explicit <= 20 ms barge-in preemption signal & cancellation. */
 int  q4_hyp_host_trigger_barge_in(q4_hyp_host_coord_t *hc,
                                   q4_hyp_modality_t target_mod,
                                   uint32_t requester_id,
                                   uint64_t budget_us);
+
+void q4_hyp_host_clear_preempt(q4_hyp_host_coord_t *hc);
 
 /* Lock-free fast preemption poll for active LLM/DiT/ViT workers (safe inside hot loops). */
 bool q4_hyp_host_poll_preempt(const q4_hyp_host_coord_t *hc,

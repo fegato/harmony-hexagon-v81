@@ -145,7 +145,7 @@ static void ref_roformer_attn_scalar(const float *Q, const float *K, const float
                                      uint32_t T, uint32_t H, uint32_t HD, float scale,
                                      const float *rcos, const float *rsin, float *O) {
     const uint32_t D = H * HD;
-    static float qr[64], kr[64 * 64], sc[64];
+    static float qr[128], kr[64 * 128], sc[64];
     for (uint32_t h = 0u; h < H; ++h) {
         const uint32_t ho = h * HD;
         for (uint32_t t = 0u; t < T; ++t) {
@@ -287,6 +287,8 @@ static float    g_bias[1024u]          __attribute__((aligned(128)));
 static float    g_Y_ref[64u * 1024u]   __attribute__((aligned(128)));
 static float    g_Y_got[64u * 1024u]   __attribute__((aligned(128)));
 static float    g_Y_nop[64u * 1024u]   __attribute__((aligned(128)));
+static float    g_Y_unaligned_pad[32u * 128u + 32u] __attribute__((aligned(128)));
+static float    g_bias_unaligned_pad[128u + 32u]    __attribute__((aligned(128)));
 static uint8_t  g_w_q8[256u * 32u * 34u] __attribute__((aligned(128)));
 static uint8_t  g_w_q4[256u * 32u * 18u] __attribute__((aligned(128)));
 static int8_t   g_q8_pl[256u * 1024u]  __attribute__((aligned(128)));
@@ -343,6 +345,7 @@ int main(void) {
     q4_cdsp_hypervisor_t hyp;
     SIM_CHECK(q4_hyp_init(&hyp, (uintptr_t)vtcm, vtcm_bytes, NULL, NULL, &shm, 2000u, 1000ULL) == Q4_HYP_OK,
               "q4_hyp_init");
+    SIM_CHECK(hyp.vtcm_tier_mb == 2u && shm.vtcm_tier_mb == 2u, "2 MiB sim tier_mb == 2");
 
     /* Validate 8 MiB and 12 MiB 4 MiB-TLB-safe plans across ALL 6 compute modalities */
     for (int m = (int)Q4_HYP_MOD_LLM; m < (int)Q4_HYP_MOD_COUNT; ++m) {
@@ -459,6 +462,27 @@ int main(void) {
             fflush(stdout);
             SIM_CHECK(cs >= 0.99999, "HMX GEMM cos >= 0.99999");
             SIM_CHECK(sp >= 10.0, "HMX GEMM speedup >= 10x vs scalar C");
+
+            /* Regression (#2228-1b): 16B-aligned (non-128B) Y & bias_opt MUST NOT corrupt canary! */
+            if (ci == 0) {
+                for (uint32_t pi = 0u; pi < 32u * 128u + 32u; ++pi) g_Y_unaligned_pad[pi] = -999.0f;
+                for (uint32_t pi = 0u; pi < 128u + 32u; ++pi) g_bias_unaligned_pad[pi] = 0.0f;
+                float *Y_un = g_Y_unaligned_pad + 4u; /* +16B offset (not 128B aligned!) */
+                float *B_un = g_bias_unaligned_pad + 4u;
+                memcpy(B_un, g_bias, (size_t)N * sizeof(float));
+                SIM_CHECK(q4_audio_hmx_linear_precrouton(&hyp, &lease, &W, g_X, M, B_un, Y_un, 0) == Q4_HYP_OK,
+                          "HMX GEMM unaligned Y+bias ok");
+                double cs_un = sim_cos_f32(Y_un, g_Y_ref, (size_t)M * N);
+                int canary_ok = 1;
+                for (uint32_t ci2 = 0u; ci2 < 4u; ++ci2) {
+                    if (g_Y_unaligned_pad[ci2] != -999.0f) canary_ok = 0;
+                    if (g_Y_unaligned_pad[4u + M * N + ci2] != -999.0f) canary_ok = 0;
+                }
+                printf("[REG] Unaligned (+16B) HMX GEMM Y+bias : cos=%.8f canary_ok=%d\n", cs_un, canary_ok);
+                fflush(stdout);
+                SIM_CHECK(canary_ok == 1, "unaligned Y+bias must NOT corrupt flanking canaries!");
+                SIM_CHECK(cs_un >= 0.99999, "unaligned Y+bias HMX GEMM cos >= 0.99999");
+            }
         }
     }
 
@@ -540,6 +564,26 @@ int main(void) {
                cyc_ref, cyc_hmx, sp, cs);
         fflush(stdout);
         SIM_CHECK(cs >= 0.99999, "RoFormer Attention cos >= 0.99999");
+
+        /* Regression (#2228-1a): Non-32-aligned head_dim (HD=48 & HD=80) HVX RoFormer Attention! */
+        const uint32_t non32_hds[2] = { 48u, 80u };
+        for (int hi = 0; hi < 2; ++hi) {
+            const uint32_t Ts = 16u, Hs = 4u, HDs = non32_hds[hi], Ds = Hs * HDs;
+            const float scs = 1.0f / sqrtf((float)HDs);
+            for (uint32_t i = 0u; i < Ts * Ds; ++i) {
+                g_X[i]     = sim_rand_f32(&rng, 0.8f);
+                g_K_mat[i] = sim_rand_f32(&rng, 0.8f);
+                g_V_mat[i] = sim_rand_f32(&rng, 0.8f);
+            }
+            ref_roformer_attn_scalar(g_X, g_K_mat, g_V_mat, Ts, Hs, HDs, scs, NULL, NULL, g_Y_ref);
+            int rcs = q4_audio_hmx_roformer_attn(&hyp, &lease, g_X, g_K_mat, g_V_mat,
+                                                 Ts, Hs, HDs, scs, 0, NULL, NULL, g_Y_got);
+            double css = sim_cos_f32(g_Y_got, g_Y_ref, (size_t)Ts * Ds);
+            printf("[REG] RoFormer Attn T=16 H=4 HD=%2lu     : rc=%d cos=%.8f\n",
+                   (unsigned long)HDs, rcs, css);
+            fflush(stdout);
+            SIM_CHECK(rcs == Q4_HYP_OK && css >= 0.99999, "non-32-aligned HD RoFormer Attn cos >= 0.99999");
+        }
     }
 
     /* ---------------------------------------------------------------------

@@ -175,22 +175,57 @@ static void test_vtcm_partition_validator(void) {
         }
     }
 
-    /* 4 MiB and 2 MiB compact simulator/fallback tiers on 4 MiB-aligned base */
-    for (int m = (int)Q4_HYP_MOD_LLM; m < (int)Q4_HYP_MOD_COUNT; ++m) {
-        q4_hyp_vtcm_plan_t p4, p2;
-        int rc4 = q4_hyp_vtcm_plan_modality((uintptr_t)0x20000000u, Q4_HYP_VTCM_4MB_BYTES,
-                                            (q4_hyp_modality_t)m, &p4);
-        CHECK(rc4 == Q4_HYP_OK && p4.tier_mb == 4u, "4 MiB fallback plan must succeed");
-        int rc2 = q4_hyp_vtcm_plan_modality((uintptr_t)0x20000000u, Q4_HYP_VTCM_MIN_BYTES,
-                                            (q4_hyp_modality_t)m, &p2);
-        CHECK(rc2 == Q4_HYP_OK && p2.tier_mb == 2u, "2 MiB sim/compact plan must succeed");
+    /* Exhaustive 2,048-offset x 2 KiB VA sweep across ALL 4 tiers (2/4/8/12 MiB) x 6 modalities!
+     * Proves 49,152 / 49,152 valid 4 MiB-TLB-safe plans with ZERO failures. */
+    const uint32_t all_tiers[4] = {
+        Q4_HYP_VTCM_MIN_BYTES,
+        Q4_HYP_VTCM_4MB_BYTES,
+        Q4_HYP_VTCM_8MB_BYTES,
+        Q4_HYP_VTCM_12MB_BYTES
+    };
+    const uint8_t exp_tier_mb[4] = { 2u, 4u, 8u, 12u };
+    uint32_t sweep_ok = 0u, sweep_fail = 0u;
+    for (uint32_t ti = 0u; ti < 4u; ++ti) {
+        for (uint32_t off = 0u; off < Q4_HYP_VTCM_4MB_PAGE_BYTES; off += Q4_HYP_ALIGN_HMX_CROUTON) {
+            const uintptr_t base = (uintptr_t)0x20000000u + (uintptr_t)off;
+            for (int m = (int)Q4_HYP_MOD_LLM; m < (int)Q4_HYP_MOD_COUNT; ++m) {
+                q4_hyp_vtcm_plan_t pl;
+                int rc = q4_hyp_vtcm_plan_modality(base, all_tiers[ti], (q4_hyp_modality_t)m, &pl);
+                if (rc == Q4_HYP_OK && pl.valid == 1u && pl.tier_mb == exp_tier_mb[ti]) {
+                    sweep_ok++;
+                } else {
+                    sweep_fail++;
+                }
+            }
+        }
+    }
+    printf("  [vtcm-sweep] 2/4/8/12 MiB x 2048 offsets x 6 mods: ok=%u fail=%u\n", sweep_ok, sweep_fail);
+    CHECK(sweep_fail == 0u && sweep_ok == 49152u, "100% of 49,152 VA sweep plans must succeed");
+
+    /* Verify exact vtcm_tier_mb == 2 agreement across DSP, shm_ctrl, Host, and plan on 2 MiB */
+    {
+        q4_hyp_shm_ctrl_t shm2;
+        memset(&shm2, 0, sizeof(shm2));
+        q4_cdsp_hypervisor_t hyp2;
+        q4_hyp_host_coord_t hc2;
+        CHECK(q4_hyp_init(&hyp2, (uintptr_t)0x20000000u, Q4_HYP_VTCM_MIN_BYTES,
+                          NULL, NULL, &shm2, 2000u, 0ULL) == Q4_HYP_OK, "init 2MiB dsp");
+        CHECK(q4_hyp_host_init(&hc2, (uintptr_t)0x20000000u, Q4_HYP_VTCM_MIN_BYTES,
+                               NULL, NULL, NULL, 2000u) == Q4_HYP_OK, "init 2MiB host");
+        CHECK(hyp2.vtcm_tier_mb == 2u && shm2.vtcm_tier_mb == 2u && hc2.vtcm_tier_mb == 2u,
+              "2 MiB tier_mb must be 2 across DSP, shm_ctrl, and host");
+        CHECK(q4_hyp_host_destroy(&hc2) == Q4_HYP_OK, "destroy 2MiB host");
+        CHECK(q4_hyp_shutdown(&hyp2) == Q4_HYP_OK, "shutdown 2MiB dsp");
     }
 
-    /* Negative tests: undersized, misaligned base, 4 MiB crossing, 8 KiB tail violation, overlap */
+    /* Negative tests: undersized, wraparound, misaligned base, 4 MiB crossing, 8 KiB tail, overlap */
     q4_hyp_vtcm_plan_t bad;
     CHECK(q4_hyp_vtcm_plan_modality((uintptr_t)0x20000000u, 1u * 1024u * 1024u,
                                     Q4_HYP_MOD_AUDIO_ASR, &bad) == Q4_HYP_ERR_VTCM,
           "must reject < 2 MiB VTCM");
+    CHECK(q4_hyp_vtcm_plan_modality((uintptr_t)(~(uintptr_t)0xFFF), Q4_HYP_VTCM_MIN_BYTES,
+                                    Q4_HYP_MOD_AUDIO_ASR, &bad) == Q4_HYP_ERR_VTCM,
+          "must reject vtcm_base + vtcm_bytes address wraparound");
     CHECK(q4_hyp_vtcm_plan_modality((uintptr_t)0x20000100u, Q4_HYP_VTCM_8MB_BYTES,
                                     Q4_HYP_MOD_AUDIO_ASR, &bad) == Q4_HYP_ERR_ALIGN,
           "must reject non-2048B-aligned VTCM base");
@@ -310,6 +345,48 @@ static void test_hypervisor_state_machine_and_2095(void) {
     CHECK(shm.dcvs_votes == 0u && shm.ceng_votes == 0u &&
           shm.hvx_power_votes == 0u && shm.hmx_power_votes == 0u,
           "all power votes == 0 after shutdown");
+
+    /* Verify deadline uint64 saturation & power-op init failure rollback (0 leaked votes!) */
+    {
+        q4_cdsp_hypervisor_t hyp_sat;
+        q4_hyp_shm_ctrl_t shm_sat;
+        memset(&shm_sat, 0, sizeof(shm_sat));
+        CHECK(q4_hyp_init(&hyp_sat, (uintptr_t)0x20000000u, Q4_HYP_VTCM_8MB_BYTES,
+                          NULL, NULL, &shm_sat, 2000u, 0ULL) == Q4_HYP_OK, "init sat");
+        CHECK(q4_hyp_request_preempt(&hyp_sat, Q4_HYP_MOD_AUDIO_ASR, 42u, 20000ULL,
+                                     UINT64_MAX - 5ULL) == Q4_HYP_OK, "preempt near UINT64_MAX");
+        CHECK(shm_sat.preempt_deadline_us == UINT64_MAX, "deadline must saturate at UINT64_MAX");
+        CHECK(q4_hyp_shutdown(&hyp_sat) == Q4_HYP_OK, "shutdown sat");
+    }
+}
+
+static int32_t mock_fail_op(void *ctx) { (void)ctx; return -1; }
+
+static void test_power_init_failure_rollback(void) {
+    mock_power_t mock;
+    memset(&mock, 0, sizeof(mock));
+    q4_hyp_power_ops_t fail_pwr = k_mock_ops;
+    fail_pwr.power_up_hvx_hmx_once = mock_fail_op;
+    q4_cdsp_hypervisor_t h1;
+    q4_hyp_shm_ctrl_t s1;
+    memset(&s1, 0, sizeof(s1));
+    CHECK(q4_hyp_init(&h1, (uintptr_t)0x20000000u, Q4_HYP_VTCM_8MB_BYTES,
+                      &fail_pwr, &mock, &s1, 2000u, 0ULL) == Q4_HYP_ERR_STATE,
+          "init must fail when power_up_hvx_hmx_once fails");
+    CHECK(h1.initialized == 0u && h1.hvx_power_votes == 0u && h1.hmx_power_votes == 0u &&
+          s1.hvx_power_votes == 0u && s1.hmx_power_votes == 0u,
+          "0 votes leaked when power_up fails");
+
+    memset(&mock, 0, sizeof(mock));
+    q4_hyp_power_ops_t fail_ceng = k_mock_ops;
+    fail_ceng.set_ceng_turbo = mock_fail_op;
+    CHECK(q4_hyp_init(&h1, (uintptr_t)0x20000000u, Q4_HYP_VTCM_8MB_BYTES,
+                      &fail_ceng, &mock, &s1, 2000u, 0ULL) == Q4_HYP_ERR_STATE,
+          "init must fail when set_ceng_turbo fails");
+    CHECK(h1.initialized == 0u && h1.dcvs_votes == 0u && h1.ceng_votes == 0u &&
+          h1.hvx_power_votes == 0u && h1.hmx_power_votes == 0u &&
+          mock.power_down_final_calls == 1u,
+          "partial turbo votes rolled back & final power-down called on init error");
 }
 
 /* =========================================================================
@@ -488,6 +565,12 @@ static void test_portable_audio_kernels(void) {
         printf("  [parity] FastConformer Q4_0 GEMM (32x128x512): cos=%.8f\n", cos_q4);
         CHECK(cos_q4 >= 0.99999, "Q4_0 HMX GEMM cos >= 0.99999");
 
+        /* Corrupted W->n_tiles / W->n_chunks must be rejected fail-closed */
+        q4_audio_hmx_wgt_t W_bad = W8;
+        W_bad.n_tiles = 99u;
+        CHECK(q4_audio_hmx_linear_precrouton(&hyp, &lease, &W_bad, X, M, bias, Y_got, 0) == Q4_HYP_ERR_ARG,
+              "GEMM must reject mismatched W->n_tiles");
+
         /* Cooperative preemption check mid-GEMM (must exit with Q4_HYP_ERR_PREEMPTED & hmx_lock_depth==0!) */
         CHECK(q4_hyp_request_preempt(&hyp, Q4_HYP_MOD_AUDIO_TTS, 77u, 20000ULL, 200ULL) == Q4_HYP_OK,
               "request preempt");
@@ -538,6 +621,15 @@ static void test_portable_audio_kernels(void) {
         printf("  [parity] Audar M=1 Q4_0 GEMV (128x%u): cos=%.8f\n", K, c4);
         CHECK(c4 >= 0.999999, "Audar M=1 Q4_0 GEMV cos >= 0.999999");
 
+        /* Subnormal activation regression (1e-38f): ZERO UBSan float-cast-overflow & ZERO sign flip! */
+        if (ki == 0) {
+            for (uint32_t i = 0u; i < K; ++i) x[i] = 1.0e-38f;
+            CHECK(q4_audio_gemv_q8_0_g32(&hyp, &lease, w_q8, N, K, NULL, x, y_got) == Q4_HYP_OK,
+                  "subnormal Q8_0 GEMV must succeed without UBSan UB");
+            CHECK(isfinite(y_got[0]) && y_got[0] == 0.0f,
+                  "subnormal < 1e-30f activation clamped cleanly to 0 without sign flip");
+        }
+
         free(w_q4); free(w_q8); free(y_got); free(y_ref);
         free(bias); free(W_deq); free(W_src); free(x);
     }
@@ -577,6 +669,15 @@ static void test_portable_audio_kernels(void) {
         }
         CHECK(q4_audio_hmx_roformer_attn(&hyp, &lease, Q, K, V, T, H, HD, 0.0f, 0,
                                          cos_t, sin_t, Y1) == Q4_HYP_OK, "roformer attn");
+        /* Non-32-aligned head_dim (HD=48 & HD=80) & overflow rejection (T=0xFFFFFFC1, T=65536) */
+        CHECK(q4_audio_hmx_roformer_attn(&hyp, &lease, Q, K, V, 16u, 4u, 48u, 0.0f, 0,
+                                         NULL, NULL, Y1) == Q4_HYP_OK, "roformer attn HD=48");
+        CHECK(q4_audio_hmx_roformer_attn(&hyp, &lease, Q, K, V, 16u, 4u, 80u, 0.0f, 0,
+                                         NULL, NULL, Y1) == Q4_HYP_OK, "roformer attn HD=80");
+        CHECK(q4_audio_hmx_roformer_attn(&hyp, &lease, Q, K, V, 0xFFFFFFC1u, 1u, 64u, 0.0f, 0,
+                                         NULL, NULL, Y1) == Q4_HYP_ERR_ARG, "reject T_pad wraparound");
+        CHECK(q4_audio_hmx_roformer_attn(&hyp, &lease, Q, K, V, 65536u, 1u, 64u, 0.0f, 0,
+                                         NULL, NULL, Y1) == Q4_HYP_ERR_ARG, "reject ILP32 scores wrap");
         CHECK(q4_audio_swiglu_exec(&hyp, &lease, K, V, 1024u, Y2) == Q4_HYP_OK, "swiglu");
         CHECK(q4_audio_layernorm_exec(&hyp, &lease, X, W31, B, T, D, 1e-5f, Y1) == Q4_HYP_OK, "layernorm");
 
@@ -785,12 +886,88 @@ static void test_host_multithreaded_barge_in_tsan(void) {
     (void)pthread_mutex_destroy(&sh.dsp_mu);
 }
 
+typedef struct {
+    q4_hyp_host_coord_t *hc;
+    _Atomic uint32_t     started;
+    int                  rc;
+} busy_waiter_t;
+
+static void *busy_waiter_fn(void *arg) {
+    busy_waiter_t *bw = (busy_waiter_t *)arg;
+    q4_hyp_lease_t l;
+    atomic_store_explicit(&bw->started, 1u, memory_order_release);
+    bw->rc = q4_hyp_host_acquire_lease(bw->hc, Q4_HYP_MOD_VIT, 555u, Q4_HYP_PRIO_NORMAL, 400u, &l);
+    if (bw->rc == Q4_HYP_OK) {
+        (void)q4_hyp_host_release_lease(bw->hc, &l);
+    }
+    return NULL;
+}
+
+static void test_host_sticky_preempt_and_safe_destroy(void) {
+    printf("[5b/5] Testing non-sticky preempt on BUSY/TIMEOUT, clear_preempt & safe destroy...\n");
+    q4_hyp_shm_ctrl_t shm;
+    memset(&shm, 0, sizeof(shm));
+    q4_hyp_host_coord_t hc;
+    CHECK(q4_hyp_host_init(&hc, (uintptr_t)0x20000000u, Q4_HYP_VTCM_8MB_BYTES,
+                           NULL, NULL, &shm, 2000u) == Q4_HYP_OK, "init sticky test");
+
+    /* Exact #2228 repro: LLM holds -> ASR tries timeout_ms=0 (BUSY) -> LLM releases ->
+     * ViT acquires (MUST NOT self-preempt!) -> LLM2 acquires (MUST NOT self-preempt!). */
+    q4_hyp_lease_t l_llm, l_asr, l_vit, l_llm2;
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_LLM, 10u, Q4_HYP_PRIO_NORMAL, 0u, &l_llm) == Q4_HYP_OK,
+          "LLM acquire");
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_AUDIO_ASR, 20u, Q4_HYP_PRIO_BARGE_IN, 0u, &l_asr) == Q4_HYP_ERR_BUSY,
+          "ASR timeout_ms=0 must return BUSY");
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_llm) == false,
+          "preempt_req must clear when ASR BUSY-departs");
+    CHECK(q4_hyp_host_release_lease(&hc, &l_llm) == Q4_HYP_OK, "LLM release");
+
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_VIT, 30u, Q4_HYP_PRIO_NORMAL, 0u, &l_vit) == Q4_HYP_OK,
+          "ViT acquire");
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_vit) == false, "ViT must NOT self-preempt!");
+    CHECK(q4_hyp_host_release_lease(&hc, &l_vit) == Q4_HYP_OK, "ViT release");
+
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_LLM, 40u, Q4_HYP_PRIO_NORMAL, 0u, &l_llm2) == Q4_HYP_OK,
+          "LLM2 acquire");
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_llm2) == false, "LLM2 must NOT self-preempt!");
+
+    /* Timeout case: ASR times out after 10 ms -> preempt_req must also clear cleanly */
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_AUDIO_ASR, 21u, Q4_HYP_PRIO_BARGE_IN, 10u, &l_asr) == Q4_HYP_ERR_TIMEOUT,
+          "ASR 10ms timeout");
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_llm2) == false,
+          "preempt_req must clear when ASR times out");
+
+    /* Explicit trigger_barge_in + q4_hyp_host_clear_preempt */
+    CHECK(q4_hyp_host_trigger_barge_in(&hc, Q4_HYP_MOD_AUDIO_ASR, 22u, 20000ULL) == Q4_HYP_OK,
+          "explicit trigger_barge_in");
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_llm2) == true, "LLM2 sees explicit barge-in");
+    q4_hyp_host_clear_preempt(&hc);
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_llm2) == false, "clear_preempt clears signal");
+
+    /* Safe destroy: while a waiter thread is blocked in acquire_lease, destroy MUST return BUSY */
+    busy_waiter_t bw;
+    bw.hc = &hc;
+    atomic_init(&bw.started, 0u);
+    bw.rc = -99;
+    pthread_t wt;
+    CHECK(pthread_create(&wt, NULL, busy_waiter_fn, &bw) == 0, "create waiter");
+    while (atomic_load_explicit(&bw.started, memory_order_acquire) == 0u) sleep_us_short(200u);
+    sleep_us_short(5000u);
+    CHECK(q4_hyp_host_destroy(&hc) == Q4_HYP_ERR_BUSY, "destroy must reject while active/waiter present");
+    CHECK(q4_hyp_host_release_lease(&hc, &l_llm2) == Q4_HYP_OK, "release LLM2 so waiter proceeds");
+    (void)pthread_join(wt, NULL);
+    CHECK(bw.rc == Q4_HYP_OK, "waiter acquired & released cleanly");
+    CHECK(q4_hyp_host_destroy(&hc) == Q4_HYP_OK, "destroy succeeds once idle & 0 waiters");
+}
+
 int main(void) {
     test_vtcm_partition_validator();
     test_hypervisor_state_machine_and_2095();
+    test_power_init_failure_rollback();
     test_dcache_boundaries();
     test_portable_audio_kernels();
     test_host_multithreaded_barge_in_tsan();
+    test_host_sticky_preempt_and_safe_destroy();
 
     if (g_fails == 0) {
         printf("\nALL_PASS test_cdsp_hypervisor (fails=0)\n");
