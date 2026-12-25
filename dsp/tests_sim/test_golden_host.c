@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* test_golden_host.c - Stage 1 Real-Weight Golden Parity & Edge-Case Suite.
  *
  * Links the EXACT SAME portable C11 engine sources used inside libq4_dsp_skel.so

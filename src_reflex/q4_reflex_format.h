@@ -194,8 +194,8 @@ _Static_assert(sizeof(q4_rf_header_t) == Q4_RF_HEADER_BYTES, "q4_rf_header_t mus
 /* Compute expected payload byte size for a tensor (0 on invalid/overflow) */
 static inline uint64_t q4_rf_tensor_expected_bytes(uint32_t qtype, uint32_t rows, uint32_t cols) {
     if (rows == 0u || cols == 0u) return 0ULL;
+    /* Both operands are uint32_t, so (uint64_t)rows * (uint64_t)cols <= (2^32-1)^2 < UINT64_MAX. */
     const uint64_t elems = (uint64_t)rows * (uint64_t)cols;
-    if (elems / (uint64_t)rows != (uint64_t)cols) return 0ULL;
     switch (qtype) {
         case Q4_RF_QT_F32:
             if (elems > (UINT64_MAX / 4ULL)) return 0ULL;

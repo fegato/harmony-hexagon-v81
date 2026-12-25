@@ -2480,9 +2480,9 @@ int q4_img_attn_run_xattn(q4_img_session_t *sess, const q4_img_attn_params_t *p,
 
     const float scale = (p->attn_scale != 0.0f) ? p->attn_scale
                                                : (1.0f / sqrtf((float)p->head_dim));
-    const int use_ref = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
 
 #ifdef __hexagon__
+    const int use_ref = (p->flags & Q4_IMG_OP_FLAG_REF_C) ? 1 : 0;
     if (!use_ref && p->head_dim == 128u && q4_img_session_hmx_available(sess)) {
         int rc = img_attn_hd128_hmx(sess, p, scale, kv_mask, eff_o_str,
                                     xattn, out_blocks_kept, out_blocks_total);
@@ -2558,9 +2558,9 @@ static void img_mrope_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t t0    = wid * chunk;
     if (t0 >= j->n_tok) return;
     const uint32_t t1    = (t0 + chunk < j->n_tok) ? (t0 + chunk) : j->n_tok;
-    const uint32_t nt    = t1 - t0;
 
 #ifdef __hexagon__
+    const uint32_t nt    = t1 - t0;
     if (!j->use_ref && j->is_neox == 0u) {
         q4_hvx_mrope_naxis_hd128_f32_v81(
             j->x + (size_t)t0 * j->n_heads * 128u,

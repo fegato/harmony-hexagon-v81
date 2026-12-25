@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 export_ac_dense_sidecars.py — Export ALL AlphaCentauri Distilled Dense, Control,
 PLE & lm_head Parameters from `fitq_model_ac` into Harmony `.q4sc` Sidecars.

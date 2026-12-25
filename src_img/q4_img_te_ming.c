@@ -2554,7 +2554,6 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 if (rc == Q4_IMG_OK) rc = q4_img_stream_wait(st, pre_slot, &pre_sb);
                 te_io_ms += (double)(q4_img_now_ns() - tio0) * 1e-6;
                 cur_pre_slot = pre_slot;
-                pre_slot = -1;
                 if (rc != Q4_IMG_OK) break;
 
                 /* Overlap next slab behind Attention + Router compute on cur_pre_slot! */

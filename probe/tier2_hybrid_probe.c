@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * tier2_hybrid_probe.c — Real-Silicon Tier-2 Warm-RAM Hybrid Offloading A/B Probe
  * Target: Redmagic 11 Pro (NX809J, SM8850 / Hexagon v81 + Adreno 840v2 + Oryon Gen 3)

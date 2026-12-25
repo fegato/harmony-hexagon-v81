@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Reusable cross-build script for Redmagic 11 Pro (SM8850 / Hexagon v81 / Android 16)
 # Run inside Docker: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
 # Example from WSL2:

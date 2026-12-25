@@ -335,8 +335,253 @@ int q4_aud_resample_linear(const float *in,
 }
 
 /* =========================================================================
- * 2. Pure-C Radix-2 & Bluestein Chirp-Z FFT / IFFT
+ * 2. Pure-C Radix-2, Precomputed Mixed-Radix & Bluestein Chirp-Z FFT / IFFT
  * ========================================================================= */
+
+typedef struct aud_fft_plan_s {
+    uint32_t  n;
+    uint32_t  r_odd;
+    uint32_t  m_pow2;
+    int       mode;    /* 0 = radix-2 pow2, 1 = mixed-radix R*M, 2 = Bluestein fallback */
+    bool      inverse;
+    uint32_t *bitrev;  /* [m_pow2] */
+    double   *r2_wr;   /* [m_pow2] precomputed radix-2 stage cos twiddles */
+    double   *r2_wi;   /* [m_pow2] precomputed radix-2 stage sin twiddles */
+    double   *tw_r;    /* [r_odd * m_pow2] inter-stage cos twiddles (mode 1) */
+    double   *tw_i;    /* [r_odd * m_pow2] inter-stage sin twiddles (mode 1) */
+    double   *dft_r;   /* [r_odd * r_odd] R-point DFT cos matrix (mode 1) */
+    double   *dft_i;   /* [r_odd * r_odd] R-point DFT sin matrix (mode 1) */
+    double   *xr;      /* [n] scratch (mode 1) */
+    double   *xi;      /* [n] scratch (mode 1) */
+    double   *tr;      /* [m_pow2] scratch (mode 0 & 1) */
+    double   *ti;      /* [m_pow2] scratch (mode 0 & 1) */
+    double   *sr;      /* [m_pow2] row accumulator scratch (mode 1) */
+    double   *si;      /* [m_pow2] row accumulator scratch (mode 1) */
+} aud_fft_plan_t;
+
+static void aud_fft_plan_free(aud_fft_plan_t *p) {
+    if (!p) return;
+    free(p->bitrev);
+    free(p->r2_wr); free(p->r2_wi);
+    free(p->tw_r);  free(p->tw_i);
+    free(p->dft_r); free(p->dft_i);
+    free(p->xr);    free(p->xi);
+    free(p->tr);    free(p->ti);
+    free(p->sr);    free(p->si);
+    memset(p, 0, sizeof(*p));
+}
+
+static void fft_radix2_f64_planned(double *re, double *im, uint32_t m,
+                                   const uint32_t *bitrev,
+                                   const double *r2_wr, const double *r2_wi,
+                                   bool apply_inv_scale) {
+    for (uint32_t i = 0u; i < m; i++) {
+        const uint32_t j = bitrev[i];
+        if (i < j) {
+            double tr = re[i]; re[i] = re[j]; re[j] = tr;
+            double ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    for (uint32_t len = 2u; len <= m; len <<= 1) {
+        const uint32_t half = len >> 1;
+        const double *twr = r2_wr + (half - 1u);
+        const double *twi = r2_wi + (half - 1u);
+        for (uint32_t i = 0u; i < m; i += len) {
+            for (uint32_t j = 0u; j < half; j++) {
+                const uint32_t u = i + j;
+                const uint32_t v = u + half;
+                const double wr = twr[j];
+                const double wi = twi[j];
+                const double vr = re[v] * wr - im[v] * wi;
+                const double vi = re[v] * wi + im[v] * wr;
+                re[v] = re[u] - vr;
+                im[v] = im[u] - vi;
+                re[u] += vr;
+                im[u] += vi;
+            }
+        }
+    }
+    if (apply_inv_scale) {
+        const double inv_m = 1.0 / (double)m;
+        for (uint32_t i = 0u; i < m; i++) {
+            re[i] *= inv_m;
+            im[i] *= inv_m;
+        }
+    }
+}
+
+static int aud_fft_plan_init(aud_fft_plan_t *p, uint32_t n, bool inverse) {
+    memset(p, 0, sizeof(*p));
+    if (n == 0u) return Q4_AUD_ERR_ARG;
+    p->n       = n;
+    p->inverse = inverse;
+    if (n == 1u) {
+        p->mode = 2;
+        return Q4_AUD_OK;
+    }
+
+    uint32_t r_odd = n;
+    while ((r_odd & 1u) == 0u) r_odd >>= 1;
+    const uint32_t m_pow2 = n / r_odd;
+
+    if (r_odd == 1u) {
+        p->mode   = 0;
+        p->r_odd  = 1u;
+        p->m_pow2 = n;
+    } else if (r_odd <= 31u && m_pow2 >= 8u && (m_pow2 & (m_pow2 - 1u)) == 0u) {
+        p->mode   = 1;
+        p->r_odd  = r_odd;
+        p->m_pow2 = m_pow2;
+    } else {
+        p->mode = 2;
+        return Q4_AUD_OK;
+    }
+
+    const uint32_t M = p->m_pow2;
+    p->bitrev = (uint32_t *)malloc((size_t)M * sizeof(uint32_t));
+    p->r2_wr  = (double *)malloc((size_t)M * sizeof(double));
+    p->r2_wi  = (double *)malloc((size_t)M * sizeof(double));
+    p->tr     = (double *)malloc((size_t)M * sizeof(double));
+    p->ti     = (double *)malloc((size_t)M * sizeof(double));
+    if (!p->bitrev || !p->r2_wr || !p->r2_wi || !p->tr || !p->ti) {
+        aud_fft_plan_free(p);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    p->bitrev[0] = 0u;
+    for (uint32_t i = 1u, j = 0u; i < M; i++) {
+        uint32_t bit = M >> 1;
+        for (; (j & bit) != 0u; bit >>= 1) j ^= bit;
+        j ^= bit;
+        p->bitrev[i] = j;
+    }
+
+    const double sign = inverse ? 1.0 : -1.0;
+    for (uint32_t len = 2u; len <= M; len <<= 1) {
+        const uint32_t half = len >> 1;
+        double *twr = p->r2_wr + (half - 1u);
+        double *twi = p->r2_wi + (half - 1u);
+        const double base = sign * 2.0 * M_PI / (double)len;
+        for (uint32_t j = 0u; j < half; j++) {
+            const double ang = base * (double)j;
+            twr[j] = cos(ang);
+            twi[j] = sin(ang);
+        }
+    }
+
+    if (p->mode == 1) {
+        const uint32_t R = p->r_odd;
+        p->tw_r  = (double *)malloc((size_t)R * M * sizeof(double));
+        p->tw_i  = (double *)malloc((size_t)R * M * sizeof(double));
+        p->dft_r = (double *)malloc((size_t)R * R * sizeof(double));
+        p->dft_i = (double *)malloc((size_t)R * R * sizeof(double));
+        p->xr    = (double *)malloc((size_t)n * sizeof(double));
+        p->xi    = (double *)malloc((size_t)n * sizeof(double));
+        p->sr    = (double *)malloc((size_t)M * sizeof(double));
+        p->si    = (double *)malloc((size_t)M * sizeof(double));
+        if (!p->tw_r || !p->tw_i || !p->dft_r || !p->dft_i ||
+            !p->xr || !p->xi || !p->sr || !p->si) {
+            aud_fft_plan_free(p);
+            return Q4_AUD_ERR_OOM;
+        }
+        for (uint32_t r = 0u; r < R; r++) {
+            for (uint32_t km = 0u; km < M; km++) {
+                const double ang = sign * 2.0 * M_PI * (double)(r * km) / (double)n;
+                p->tw_r[(size_t)r * M + km] = cos(ang);
+                p->tw_i[(size_t)r * M + km] = sin(ang);
+            }
+        }
+        const double out_scale = inverse ? (1.0 / (double)n) : 1.0;
+        for (uint32_t kr = 0u; kr < R; kr++) {
+            for (uint32_t r = 0u; r < R; r++) {
+                const double ang = sign * 2.0 * M_PI * (double)((kr * r) % R) / (double)R;
+                p->dft_r[(size_t)kr * R + r] = cos(ang) * out_scale;
+                p->dft_i[(size_t)kr * R + r] = sin(ang) * out_scale;
+            }
+        }
+    }
+    return Q4_AUD_OK;
+}
+
+static int aud_fft_plan_exec(aud_fft_plan_t *p, float *re, float *im) {
+    if (!p || !re || !im) return Q4_AUD_ERR_ARG;
+    const uint32_t n = p->n;
+    if (n <= 1u) return Q4_AUD_OK;
+
+    if (p->mode == 0) {
+        double *tr = p->tr;
+        double *ti = p->ti;
+        for (uint32_t i = 0u; i < n; i++) { tr[i] = (double)re[i]; ti[i] = (double)im[i]; }
+        fft_radix2_f64_planned(tr, ti, n, p->bitrev, p->r2_wr, p->r2_wi, p->inverse);
+        for (uint32_t i = 0u; i < n; i++) { re[i] = (float)tr[i]; im[i] = (float)ti[i]; }
+        return Q4_AUD_OK;
+    }
+
+    if (p->mode == 1) {
+        const uint32_t R = p->r_odd;
+        const uint32_t M = p->m_pow2;
+        double *xr = p->xr, *xi = p->xi;
+        double *tr = p->tr, *ti = p->ti;
+        double *sr = p->sr, *si = p->si;
+
+        /* Step 1: R unscaled radix-2 sub-FFTs of length M + precomputed twiddle multiply */
+        for (uint32_t r = 0u; r < R; r++) {
+            for (uint32_t m = 0u; m < M; m++) {
+                const uint32_t idx = m * R + r;
+                tr[m] = (double)re[idx];
+                ti[m] = (double)im[idx];
+            }
+            fft_radix2_f64_planned(tr, ti, M, p->bitrev, p->r2_wr, p->r2_wi, false);
+            double *xrr = xr + (size_t)r * M;
+            double *xii = xi + (size_t)r * M;
+            if (r == 0u) {
+                memcpy(xrr, tr, (size_t)M * sizeof(double));
+                memcpy(xii, ti, (size_t)M * sizeof(double));
+            } else {
+                const double *twr = p->tw_r + (size_t)r * M;
+                const double *twi = p->tw_i + (size_t)r * M;
+                for (uint32_t km = 0u; km < M; km++) {
+                    const double vr = tr[km], vi = ti[km];
+                    const double cw = twr[km], sw = twi[km];
+                    xrr[km] = vr * cw - vi * sw;
+                    xii[km] = vr * sw + vi * cw;
+                }
+            }
+        }
+
+        /* Step 2: Unit-stride vectorizable R-point DFT across r=0..R-1 for all M bins */
+        for (uint32_t kr = 0u; kr < R; kr++) {
+            const double *wrr = p->dft_r + (size_t)kr * R;
+            const double *wii = p->dft_i + (size_t)kr * R;
+            const double w0 = wrr[0]; /* dft_i[kr, 0] == 0.0 */
+            for (uint32_t km = 0u; km < M; km++) {
+                sr[km] = xr[km] * w0;
+                si[km] = xi[km] * w0;
+            }
+            for (uint32_t r = 1u; r < R; r++) {
+                const double wr = wrr[r];
+                const double wi = wii[r];
+                const double *xrr = xr + (size_t)r * M;
+                const double *xii = xi + (size_t)r * M;
+                for (uint32_t km = 0u; km < M; km++) {
+                    const double a = xrr[km];
+                    const double b = xii[km];
+                    sr[km] += a * wr - b * wi;
+                    si[km] += a * wi + b * wr;
+                }
+            }
+            float *ore = re + (size_t)kr * M;
+            float *oim = im + (size_t)kr * M;
+            for (uint32_t km = 0u; km < M; km++) {
+                ore[km] = (float)sr[km];
+                oim[km] = (float)si[km];
+            }
+        }
+        return Q4_AUD_OK;
+    }
+
+    return q4_aud_fft_c2c(re, im, n, p->inverse);
+}
 
 static void fft_radix2_f64(double *re, double *im, uint32_t n, bool inverse) {
     /* Bit-reversal permutation */
@@ -580,14 +825,22 @@ int q4_aud_stft(const float *pcm,
     }
     build_periodic_hann(win, n_fft);
 
+    aud_fft_plan_t plan;
+    int rc_plan = aud_fft_plan_init(&plan, n_fft, false);
+    if (rc_plan != Q4_AUD_OK) {
+        free(padded); free(win); free(fre); free(fim); free(ore); free(oim);
+        return rc_plan;
+    }
+
     for (uint32_t f = 0u; f < n_frames; f++) {
         const size_t start = (size_t)f * (size_t)hop_length;
         for (uint32_t k = 0u; k < n_fft; k++) {
             fre[k] = padded[start + k] * win[k];
             fim[k] = 0.0f;
         }
-        int rc = q4_aud_fft_c2c(fre, fim, n_fft, false);
+        int rc = aud_fft_plan_exec(&plan, fre, fim);
         if (rc != Q4_AUD_OK) {
+            aud_fft_plan_free(&plan);
             free(padded); free(win); free(fre); free(fim); free(ore); free(oim);
             return rc;
         }
@@ -595,6 +848,7 @@ int q4_aud_stft(const float *pcm,
         memcpy(oim + (size_t)f * n_bins, fim, (size_t)n_bins * sizeof(float));
     }
 
+    aud_fft_plan_free(&plan);
     free(padded); free(win); free(fre); free(fim);
     *out_re       = ore;
     *out_im       = oim;
@@ -631,6 +885,13 @@ int q4_aud_istft(const float *spec_re,
     }
     build_periodic_hann(win, n_fft);
 
+    aud_fft_plan_t plan;
+    int rc_plan = aud_fft_plan_init(&plan, n_fft, true);
+    if (rc_plan != Q4_AUD_OK) {
+        free(win); free(fre); free(fim); free(acc); free(wsq);
+        return rc_plan;
+    }
+
     for (uint32_t f = 0u; f < n_frames; f++) {
         const float *sr = spec_re + (size_t)f * n_bins;
         const float *si = spec_im + (size_t)f * n_bins;
@@ -645,8 +906,9 @@ int q4_aud_istft(const float *spec_re,
         fre[n_fft / 2u] = sr[n_fft / 2u];
         fim[n_fft / 2u] = 0.0f;
 
-        int rc = q4_aud_fft_c2c(fre, fim, n_fft, true);
+        int rc = aud_fft_plan_exec(&plan, fre, fim);
         if (rc != Q4_AUD_OK) {
+            aud_fft_plan_free(&plan);
             free(win); free(fre); free(fim); free(acc); free(wsq);
             return rc;
         }
@@ -657,6 +919,7 @@ int q4_aud_istft(const float *spec_re,
             wsq[start + k] += wk * wk;
         }
     }
+    aud_fft_plan_free(&plan);
 
     const size_t trim = center_trimmed ? (size_t)(n_fft / 2u) : 0u;
     const size_t max_avail = (full_len > trim) ? (full_len - trim) : 0u;
@@ -717,6 +980,13 @@ int q4_aud_istft_same(const float *spec_re,
     }
     build_periodic_hann(win, n_fft);
 
+    aud_fft_plan_t plan;
+    int rc_plan = aud_fft_plan_init(&plan, n_fft, true);
+    if (rc_plan != Q4_AUD_OK) {
+        free(win); free(fre); free(fim); free(acc); free(wsq);
+        return rc_plan;
+    }
+
     for (uint32_t f = 0u; f < n_frames; f++) {
         const float *sr = spec_re + (size_t)f * n_bins;
         const float *si = spec_im + (size_t)f * n_bins;
@@ -731,8 +1001,9 @@ int q4_aud_istft_same(const float *spec_re,
         fre[n_fft / 2u] = sr[n_fft / 2u];
         fim[n_fft / 2u] = 0.0f;
 
-        int rc = q4_aud_fft_c2c(fre, fim, n_fft, true);
+        int rc = aud_fft_plan_exec(&plan, fre, fim);
         if (rc != Q4_AUD_OK) {
+            aud_fft_plan_free(&plan);
             free(win); free(fre); free(fim); free(acc); free(wsq);
             return rc;
         }
@@ -743,6 +1014,7 @@ int q4_aud_istft_same(const float *spec_re,
             wsq[start + k] += wk * wk;
         }
     }
+    aud_fft_plan_free(&plan);
 
     float *pcm = (float *)malloc(out_len * sizeof(float));
     if (!pcm) {
@@ -871,7 +1143,7 @@ static void aud_streamer_pump(aud_pcm16_50hz_streamer_t *st,
         const size_t want   = (rem >= st->chunk_samples) ? st->chunk_samples : rem;
         const size_t last_i = st->emitted + want - 1u;
 
-        size_t need_in = st->total_in;
+        size_t need_in;
         if (st->mode == 0) {
             need_in = last_i + 1u;
         } else if (st->mode == 1) {
@@ -991,6 +1263,14 @@ int q4_aud_istft_same_stream_pcm16(const float *spec_re,
     }
     build_periodic_hann(win, n_fft);
 
+    aud_fft_plan_t plan;
+    rc = aud_fft_plan_init(&plan, n_fft, true);
+    if (rc != Q4_AUD_OK) {
+        free(win); free(fre); free(fim); free(acc); free(wsq); free(pcm);
+        aud_streamer_free(&st);
+        return rc;
+    }
+
     size_t finalized = 0u;
     for (uint32_t f = 0u; f < n_frames && rc == Q4_AUD_OK && !st.cancelled; f++) {
         const float *sr = spec_re + (size_t)f * n_bins;
@@ -1006,7 +1286,7 @@ int q4_aud_istft_same_stream_pcm16(const float *spec_re,
         fre[n_fft / 2u] = sr[n_fft / 2u];
         fim[n_fft / 2u] = 0.0f;
 
-        rc = q4_aud_fft_c2c(fre, fim, n_fft, true);
+        rc = aud_fft_plan_exec(&plan, fre, fim);
         if (rc != Q4_AUD_OK) break;
 
         const size_t start = (size_t)f * (size_t)hop_length;
@@ -1045,6 +1325,7 @@ int q4_aud_istft_same_stream_pcm16(const float *spec_re,
     if (out_final_sr)        *out_final_sr        = st.final_sr;
     if (out_cancelled)       *out_cancelled       = st.cancelled;
 
+    aud_fft_plan_free(&plan);
     free(win); free(fre); free(fim); free(acc); free(wsq); free(pcm);
     aud_streamer_free(&st);
     return rc;
@@ -1296,7 +1577,7 @@ int q4_aud_inc_streamer_push(q4_aud_inc_streamer_t *st,
 
     /* Compact sliding input buffer to keep RAM strictly O(1) across long utterances */
     if (!st->cancelled && !is_final && st->in_len > 0u) {
-        size_t keep_from = st->in_base_idx;
+        size_t keep_from;
         if (st->mode == 0) {
             keep_from = st->emitted;
         } else if (st->mode == 1) {
@@ -1440,12 +1721,15 @@ int q4_aud_mel_whisper_128(const float *pcm_16k,
     float max_log = -1e30f;
     for (uint32_t m = 0u; m < n_mel_bins; m++) {
         const float *fb_m = fb + (size_t)m * n_bins;
+        uint32_t k_lo = 0u, k_hi = n_bins;
+        while (k_lo < n_bins && fb_m[k_lo] == 0.0f) k_lo++;
+        while (k_hi > k_lo && fb_m[k_hi - 1u] == 0.0f) k_hi--;
         float *dst_m = mel + (size_t)m * n_frames;
         for (uint32_t t = 0u; t < n_frames; t++) {
             const float *rt = re + (size_t)t * n_bins;
             const float *it = im + (size_t)t * n_bins;
             double acc = 0.0;
-            for (uint32_t k = 0u; k < n_bins; k++) {
+            for (uint32_t k = k_lo; k < k_hi; k++) {
                 const double pwr = (double)rt[k] * (double)rt[k] + (double)it[k] * (double)it[k];
                 acc += (double)fb_m[k] * pwr;
             }
@@ -1542,9 +1826,24 @@ int q4_aud_mel_cohere_128(const float *pcm_16k,
 
     float *mel = (float *)malloc((size_t)n_frames * n_mel_bins * sizeof(float));
     float *pwr = (float *)malloc((size_t)n_bins * sizeof(float));
-    if (!mel || !pwr) {
-        free(pe); free(win_full); free(re); free(im); free(fb_owned); free(mel); free(pwr);
-        return Q4_AUD_ERR_OOM;
+    uint32_t *k_lo = (uint32_t *)malloc((size_t)n_mel_bins * sizeof(uint32_t));
+    uint32_t *k_hi = (uint32_t *)malloc((size_t)n_mel_bins * sizeof(uint32_t));
+    aud_fft_plan_t plan;
+    int rc_plan = (mel && pwr && k_lo && k_hi) ? aud_fft_plan_init(&plan, n_fft, false) : Q4_AUD_ERR_OOM;
+    if (!mel || !pwr || !k_lo || !k_hi || rc_plan != Q4_AUD_OK) {
+        free(pe); free(win_full); free(re); free(im); free(fb_owned);
+        free(mel); free(pwr); free(k_lo); free(k_hi);
+        return (rc_plan != Q4_AUD_OK) ? rc_plan : Q4_AUD_ERR_OOM;
+    }
+
+    /* Exact sparse non-zero filterbank spans [k_lo[m], k_hi[m]) (~15x fewer MACs, 0-ULP!) */
+    for (uint32_t m = 0u; m < n_mel_bins; m++) {
+        const float *fb_m = fb + (size_t)m * n_bins;
+        uint32_t lo = 0u, hi = n_bins;
+        while (lo < n_bins && fb_m[lo] == 0.0f) lo++;
+        while (hi > lo && fb_m[hi - 1u] == 0.0f) hi--;
+        k_lo[m] = lo;
+        k_hi[m] = hi;
     }
 
     const int64_t half_fft = (int64_t)(n_fft / 2u);
@@ -1558,7 +1857,7 @@ int q4_aud_mel_cohere_128(const float *pcm_16k,
             re[k] = s * win_full[k];
             im[k] = 0.0f;
         }
-        rc = q4_aud_fft_c2c(re, im, n_fft, false);
+        rc = aud_fft_plan_exec(&plan, re, im);
         if (rc != Q4_AUD_OK) break;
         for (uint32_t k = 0u; k < n_bins; k++) {
             pwr[k] = re[k] * re[k] + im[k] * im[k];
@@ -1566,13 +1865,16 @@ int q4_aud_mel_cohere_128(const float *pcm_16k,
         float *dst_t = mel + (size_t)t * n_mel_bins;
         for (uint32_t m = 0u; m < n_mel_bins; m++) {
             const float *fb_m = fb + (size_t)m * n_bins;
+            const uint32_t lo = k_lo[m];
+            const uint32_t hi = k_hi[m];
             double acc = 0.0;
-            for (uint32_t k = 0u; k < n_bins; k++) acc += (double)fb_m[k] * (double)pwr[k];
+            for (uint32_t k = lo; k < hi; k++) acc += (double)fb_m[k] * (double)pwr[k];
             dst_t[m] = (float)log(acc + log_guard);
         }
     }
 
-    free(pe); free(win_full); free(re); free(im); free(fb_owned); free(pwr);
+    aud_fft_plan_free(&plan);
+    free(pe); free(win_full); free(re); free(im); free(fb_owned); free(pwr); free(k_lo); free(k_hi);
     if (rc != Q4_AUD_OK) { free(mel); return rc; }
 
     /* 4. Per-feature zero-mean unit-variance normalization (eps = 1e-5, Bessel N-1 divisor) */
@@ -1636,12 +1938,15 @@ int q4_aud_mel_vocos_100(const float *pcm_24k,
 
     for (uint32_t m = 0u; m < n_mel_bins; m++) {
         const float *fb_m = fb + (size_t)m * n_bins;
+        uint32_t k_lo = 0u, k_hi = n_bins;
+        while (k_lo < n_bins && fb_m[k_lo] == 0.0f) k_lo++;
+        while (k_hi > k_lo && fb_m[k_hi - 1u] == 0.0f) k_hi--;
         float *dst_m = mel + (size_t)m * n_frames;
         for (uint32_t t = 0u; t < n_frames; t++) {
             const float *rt = re + (size_t)t * n_bins;
             const float *it = im + (size_t)t * n_bins;
             double acc = 0.0;
-            for (uint32_t k = 0u; k < n_bins; k++) {
+            for (uint32_t k = k_lo; k < k_hi; k++) {
                 const double mag = sqrt((double)rt[k] * (double)rt[k] + (double)it[k] * (double)it[k] + 1e-12);
                 acc += (double)fb_m[k] * mag;
             }

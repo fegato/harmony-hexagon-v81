@@ -155,6 +155,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
     "${SCRIPT_DIR}/tier2_gpu_vk.c"
     "${SCRIPT_DIR}/d05_prefetch.c"
+    "${SCRIPT_DIR}/q4_8gb_stream.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/q4_kv_streamer.c"
@@ -167,6 +168,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/spec_decode.c"
     "${SCRIPT_DIR}/vision_enc.c"
     "${SCRIPT_DIR}/adpf_hint.c"
+    "${SCRIPT_DIR}/q4_fastrpc_va_ledger.c"
     "${SCRIPT_DIR}/fastrpc_bridge.c"
     "${SCRIPT_DIR}/http_server.c"
 )
@@ -281,7 +283,10 @@ case "${MODE}" in
     android-jni)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+        LLVM_BIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        CC="${LLVM_BIN}/aarch64-linux-android${ANDROID_API}-clang"
+        LLVM_OBJCOPY="${LLVM_BIN}/llvm-objcopy"
+        LLVM_STRIP="${LLVM_BIN}/llvm-strip"
         RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         OBJ_DIR="${BUILD_DIR}/obj_android_jni"
         STUB_SRC=""
@@ -297,9 +302,13 @@ case "${MODE}" in
         # - Base ARMv8.2+fp16+dotprod (zero SIGILL on ARMv8.2; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
         # - Runtime dlopen("libcdsprpc.so") via fastrpc_dl.c (ZERO libcdsprpc.so in DT_NEEDED, ZERO RUNPATH!)
         # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 11 Java_* / 13 total JNI symbols
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
+        # - Reproducible -g1 line tables + SHA-1 GNU Build-ID -> extracted to symbols/arm64-v8a/*.so.dbg before stripping
+        DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
         VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
+        SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
+        DBG_OUT="${SYM_DIR}/libharmony_engine.so.dbg"
         echo "[build] ARM64 Android API ${ANDROID_API} 16KB-aligned Play-Store JNI shared library (${CC}, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${STUB_SRC}|${VERSION_MAP}"
         OBJS=()
@@ -314,19 +323,25 @@ case "${MODE}" in
             compile_tu "${CC}" "${OBJ_DIR}" "${STUB_SRC}" "${STUB_CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         fi
-        if link_needs_rebuild "${BUILD_DIR}/libharmony_engine.so" "${OBJS[@]}" "${VERSION_MAP}"; then
-            "${CC}" -shared -fPIC -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+        if [[ ! -f "${DBG_OUT}" ]] || link_needs_rebuild "${BUILD_DIR}/libharmony_engine.so" "${OBJS[@]}" "${VERSION_MAP}"; then
+            mkdir -p "${SYM_DIR}"
+            "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
                 -Wl,-z,max-page-size=16384 \
+                -Wl,--build-id=sha1 \
                 -Wl,--soname,libharmony_engine.so \
                 -Wl,--version-script="${VERSION_MAP}" \
                 -Wl,--exclude-libs,ALL \
                 "${OBJS[@]}" -lc -lm -ldl -llog -landroid \
                 -o "${BUILD_DIR}/libharmony_engine.so.tmp.$$"
-            "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
-                "${BUILD_DIR}/libharmony_engine.so.tmp.$$" || true
+            "${LLVM_OBJCOPY}" --only-keep-debug \
+                "${BUILD_DIR}/libharmony_engine.so.tmp.$$" \
+                "${DBG_OUT}.tmp.$$"
+            mv -f "${DBG_OUT}.tmp.$$" "${DBG_OUT}"
+            "${LLVM_STRIP}" --strip-unneeded \
+                "${BUILD_DIR}/libharmony_engine.so.tmp.$$"
             mv -f "${BUILD_DIR}/libharmony_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_engine.so"
         fi
-        ls -lh "${BUILD_DIR}/libharmony_engine.so"
+        ls -lh "${BUILD_DIR}/libharmony_engine.so" "${DBG_OUT}"
         ;;
 
     host-ref)

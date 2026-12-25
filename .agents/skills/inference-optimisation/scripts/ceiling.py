@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Theoretical ceilings for decode / prefill / KV from a JSON of measured hardware and model sizes.
 
   python3 ceiling.py model.json

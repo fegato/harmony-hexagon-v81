@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Standalone exact GGML quantization / dequantization + FP32 GEMM reference library.
  * Implements standard GGML block layouts (MIT license, ggml-org/llama.cpp).
  */

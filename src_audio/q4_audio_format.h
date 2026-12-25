@@ -142,11 +142,30 @@ typedef struct q4_audio_file_s {
     uint8_t                 *vocab_buf; /* NUL-terminated heap copy (or NULL) */
     size_t                   vocab_len;
     bool                     sha256_verified;
+    char                    *file_path; /* heap copy of opened path (or NULL) */
 } q4_audio_file_t;
 
+typedef struct q4_aud_sha256_ctx_s {
+    uint32_t state[8];
+    uint64_t total_len;
+    uint8_t  buf[64];
+    size_t   buf_len;
+} q4_aud_sha256_ctx_t;
+
+void     q4_aud_sha256_init(q4_aud_sha256_ctx_t *ctx);
+void     q4_aud_sha256_update(q4_aud_sha256_ctx_t *ctx, const void *data, size_t len);
+void     q4_aud_sha256_final(q4_aud_sha256_ctx_t *ctx, uint8_t out32[32]);
 void     q4_aud_sha256(const uint8_t *data, size_t len, uint8_t out32[32]);
 uint64_t q4_aud_now_ns(void);
 
+int      q4_aud_validate_header(const q4_audio_header_t *hdr,
+                                uint64_t file_size,
+                                char *err_buf,
+                                size_t err_cap);
+int      q4_aud_validate_tensor_entry(const q4_audio_tensor_entry_t *te,
+                                      uint64_t file_size,
+                                      char *err_buf,
+                                      size_t err_cap);
 int      q4_aud_file_open(const char *path,
                           bool verify_sha256,
                           q4_audio_file_t **out_file,
@@ -187,6 +206,11 @@ int      q4_aud_tensor_row_to_f32(const q4_audio_file_t *f,
                                   float *out_row,
                                   uint32_t k_cols);
 
+/* Reusable GEMM scratch release (0 MB idle audio RAM on close) & shared worker pool */
+typedef void (*q4_aud_par_fn_t)(void *ctx, int tid, int nt);
+void     q4_aud_parallel_for(q4_aud_par_fn_t fn, void *ctx, int n_threads);
+void     q4_aud_scratch_release(void);
+
 /* ARM64 NEON SDOT / FMA (or scalar C11) GEMV & Tiled M-Batched GEMM:
  *   Y[m, n] = bias[n] + sum_k X[m, k] * W[n, k]  (W is [N, K] in any q4_audio_qtype_t) */
 void     q4_aud_gemv(const uint8_t *w_data,
@@ -197,6 +221,16 @@ void     q4_aud_gemv(const uint8_t *w_data,
                      const float *x,
                      float *y,
                      int n_threads);
+/* Fused 3-way GEMV sharing input x (1 activation quantize + 1 thread-pool barrier; Q+K+V) */
+void     q4_aud_gemv_multi3(const uint8_t *w0, uint32_t qt0, uint32_t N0, const float *b0_opt, float *y0,
+                            const uint8_t *w1, uint32_t qt1, uint32_t N1, const float *b1_opt, float *y1,
+                            const uint8_t *w2, uint32_t qt2, uint32_t N2, const float *b2_opt, float *y2,
+                            uint32_t K, const float *x, int n_threads);
+/* Fused SwiGLU GEMV: y_out[n] = silu(dot(w_gate[n], x) + b_gate) * (dot(w_up[n], x) + b_up)
+ * (1 activation quantize + 1 thread-pool barrier + zero up[] DRAM write/read!) */
+void     q4_aud_gemv_swiglu(const uint8_t *w_gate, uint32_t qt_gate, const float *b_gate_opt,
+                            const uint8_t *w_up,   uint32_t qt_up,   const float *b_up_opt,
+                            uint32_t N, uint32_t K, const float *x, float *y_out, int n_threads);
 void     q4_aud_gemm_q8_0(const uint8_t *w_data,
                           uint32_t M,
                           uint32_t N,
@@ -222,6 +256,17 @@ void     q4_aud_gemm(const uint8_t *w_data,
                      const float *X,
                      float *Y,
                      int n_threads);
+/* Shared-A multi-projection GEMM: packs A once for n_proj (1..3) projections sharing X */
+void     q4_aud_gemm_multi(uint32_t n_proj,
+                           const uint8_t *const *w_ptrs,
+                           const uint32_t *qtypes,
+                           const uint32_t *Ns,
+                           const float *const *biases_opt,
+                           float *const *Ys,
+                           uint32_t M,
+                           uint32_t K,
+                           const float *X,
+                           int n_threads);
 int      q4_aud_linear_tensor(const q4_audio_file_t *f,
                               const q4_audio_tensor_entry_t *w_te,
                               const q4_audio_tensor_entry_t *b_te_opt,
@@ -584,6 +629,15 @@ int  q4_tts_audar_open_from_file(q4_audio_file_t *f, int n_threads,
                                  char *err_buf, size_t err_cap);
 void q4_tts_audar_close(q4_tts_audar_ctx_t *ctx);
 void q4_tts_audar_clear_prefix_cache(q4_tts_audar_ctx_t *ctx);
+/* Atomic, SHA-256-verified on-disk voice-prefix KV cache (.q4vkv v1, bounded size, fail-closed) */
+#define Q4_AUD_PREFIX_SRC_MISS     0
+#define Q4_AUD_PREFIX_SRC_RAM_HIT  1
+#define Q4_AUD_PREFIX_SRC_DISK_HIT 2
+void q4_tts_set_prefix_cache_dir(q4_tts_ctx_t *ctx, const char *dir_or_null);
+void q4_tts_audar_set_prefix_cache_dir(q4_tts_audar_ctx_t *ctx, const char *dir_or_null);
+void q4_tts_audar_set_prefix_cache_max_bytes(q4_tts_audar_ctx_t *ctx, size_t max_bytes);
+bool q4_tts_get_last_prefix_source(const q4_tts_ctx_t *ctx, int *out_source);
+bool q4_tts_audar_get_last_prefix_source(const q4_tts_audar_ctx_t *ctx, int *out_source);
 int  q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
                                  const char *utf8_text,
                                  const char *lang_hint_opt,

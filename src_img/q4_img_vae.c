@@ -3062,7 +3062,7 @@ static int write_png_common(const char *path,
         const uint8_t *best_src = cur;
         if (score_sub < best_sc)   { best_sc = score_sub;   best_flt = 1u; best_src = c_sub; }
         if (score_up < best_sc)    { best_sc = score_up;    best_flt = 2u; best_src = c_up; }
-        if (score_paeth < best_sc) { best_sc = score_paeth; best_flt = 4u; best_src = c_paeth; }
+        if (score_paeth < best_sc) { best_flt = 4u; best_src = c_paeth; }
         dst[0] = best_flt;
         memcpy(dst + 1u, best_src, stride);
     }
@@ -3618,7 +3618,7 @@ int q4_img_read_png_rgba(const char *path,
     if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return Q4_IMG_ERR_IO; }
     long fsz = ftell(fp);
     if (fsz < 33L || fsz > 128L * 1024L * 1024L) { fclose(fp); return Q4_IMG_ERR_FORMAT; }
-    rewind(fp);
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return Q4_IMG_ERR_IO; }
 
     uint8_t *file_buf = (uint8_t *)malloc((size_t)fsz);
     if (!file_buf) { fclose(fp); return Q4_IMG_ERR_OOM; }

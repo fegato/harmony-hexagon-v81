@@ -376,7 +376,6 @@ int main(int argc, char** argv) {
     int dst_ggml = GGML_T_BF16;
     const char* mode_tag = "BF16";
     if (strcmp(mode, "bf16") == 0) {
-        q4_qt = Q4_QT_BF16; dst_ggml = GGML_T_BF16; mode_tag = "BF16";
         if (!dst_path) dst_path = "engram_bf16.q4e";
     } else if (strcmp(mode, "iq4nl") == 0) {
         q4_qt = Q4_QT_IQ4_NL; dst_ggml = GGML_T_IQ4_NL; mode_tag = "IQ4_NL";

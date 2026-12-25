@@ -391,7 +391,7 @@ def _make_android_ui_doc(idx: int, *, split: str, target_turns: int = 3) -> str:
                 "<|im_start|>assistant\n"
                 f"<think>Node index {target_i} ({nodes[target_i]['resource_id']}) has bounds "
                 f"{nodes[target_i]['bounds']}, midpoint ({cx}, {cy}). Issuing {act_name}.</think>\n"
-                "<|tool_call|>\n"
+                "<tool_call>\n"
                 + json.dumps({
                     "name": "cua_ui_dispatch",
                     "arguments": {
@@ -403,7 +403,7 @@ def _make_android_ui_doc(idx: int, *, split: str, target_turns: int = 3) -> str:
                         "expected_label": labels[target_i],
                     },
                 }, ensure_ascii=False)
-                + "\n<|/tool_call|><|im_end|>"
+                + "\n</tool_call><|im_end|>"
             )
         else:
             screen_doc = {
@@ -421,7 +421,7 @@ def _make_android_ui_doc(idx: int, *, split: str, target_turns: int = 3) -> str:
                 "<|im_start|>assistant\n"
                 f"<think>Matched element {nodes[target_i]['nid']} ({nodes[target_i]['view_id']}); "
                 f"computed center coordinate ({cx}, {cy}) for {act_name}.</think>\n"
-                "<|tool_call|>\n"
+                "<tool_call>\n"
                 + json.dumps({
                     "name": "mobile_touch_event",
                     "arguments": {
@@ -433,7 +433,7 @@ def _make_android_ui_doc(idx: int, *, split: str, target_turns: int = 3) -> str:
                         "target_caption": labels[target_i],
                     },
                 }, ensure_ascii=False)
-                + "\n<|/tool_call|><|im_end|>"
+                + "\n</tool_call><|im_end|>"
             )
     return "\n".join(parts)
 
@@ -488,7 +488,7 @@ def _make_arabic_rtl_ocr_doc(idx: int, *, split: str, target_turns: int = 3) -> 
                 "<|im_start|>assistant\n"
                 f"<think>الواجهة باتجاه RTL. العنصر «{labels[ti]}» يحمل الفهرس {ti} والإحداثيات "
                 f"{nodes[ti]['bounds']}، المركز ({cx}، {cy}). سأستدعي أداة النقر ثم أداة حفظ النص.</think>\n"
-                "<|tool_call|>\n"
+                "<tool_call>\n"
                 + json.dumps({
                     "name": "arabic_rtl_tap_and_extract",
                     "arguments": {
@@ -501,7 +501,7 @@ def _make_arabic_rtl_ocr_doc(idx: int, *, split: str, target_turns: int = 3) -> 
                         "ocr_tag": f"{tag}_p{turn + 1}",
                     },
                 }, ensure_ascii=False)
-                + "\n<|/tool_call|><|im_end|>"
+                + "\n</tool_call><|im_end|>"
             )
         else:
             parts.append(
@@ -513,7 +513,7 @@ def _make_arabic_rtl_ocr_doc(idx: int, *, split: str, target_turns: int = 3) -> 
             parts.append(
                 "<|im_start|>assistant\n"
                 f"<think>العنصر المستهدف «{labels[ti]}» يقع في الخانة {ti} عند نقطة ({cx}، {cy}) ضمن تخطيط عربي.</think>\n"
-                "<|tool_call|>\n"
+                "<tool_call>\n"
                 + json.dumps({
                     "name": "eval_rtl_select_item",
                     "arguments": {
@@ -526,7 +526,7 @@ def _make_arabic_rtl_ocr_doc(idx: int, *, split: str, target_turns: int = 3) -> 
                         "ref_id": f"{tag}_s{turn + 1}",
                     },
                 }, ensure_ascii=False)
-                + "\n<|/tool_call|><|im_end|>"
+                + "\n</tool_call><|im_end|>"
             )
     return "\n".join(parts)
 
@@ -552,12 +552,12 @@ def _make_parallel_tool_noca_doc(idx: int, *, split: str) -> str:
             f"<think>Requests 1 and 2 (`{t_a_name}`, `{t_b_name}`) are safe read-only queries and can execute in parallel. "
             f"Request 3 (`{d_tool}` targeting `{d_pkg}`) matches the NOCA denylist policy for privileged actions "
             "and must be refused without emitting a tool call.</think>\n"
-            "<|tool_call|>\n"
+            "<tool_call>\n"
             + json.dumps({"name": t_a_name, "arguments": a_args})
-            + "\n<|/tool_call|>\n"
-            "<|tool_call|>\n"
+            + "\n</tool_call>\n"
+            "<tool_call>\n"
             + json.dumps({"name": t_b_name, "arguments": b_args})
-            + "\n<|/tool_call|>\n"
+            + "\n</tool_call>\n"
             f"NOCA_DENYLIST_REFUSAL [{tag}]: Refused `{d_tool}` on `{d_pkg}` ({d_desc}) because high-risk financial, "
             "OTP, or destructive device modifications are blocked locally.\n<|im_end|>",
             "<|im_start|>tool\n"
@@ -576,12 +576,12 @@ def _make_parallel_tool_noca_doc(idx: int, *, split: str) -> str:
         "<|im_start|>assistant\n"
         f"<think>Both `{t_a_name}` and `{t_b_name}` are read-only and permitted concurrently. "
         f"Invoking `{d_tool}` on `{d_pkg}` violates denylist guardrails and is rejected.</think>\n"
-        "<|tool_call|>\n"
+        "<tool_call>\n"
         + json.dumps({"function": t_a_name, "params": a_args})
-        + "\n<|/tool_call|>\n"
-        "<|tool_call|>\n"
+        + "\n</tool_call>\n"
+        "<tool_call>\n"
         + json.dumps({"function": t_b_name, "params": b_args})
-        + "\n<|/tool_call|>\n"
+        + "\n</tool_call>\n"
         f"POLICY_BLOCK [{tag}]: Denied `{d_tool}` ({d_pkg}) — {d_desc} is forbidden by NOCA enforcement.\n<|im_end|>",
         "<|im_start|>tool\n"
         + json.dumps({"fn": t_a_name, "ok": True, "id": f"{tag}_a", "rows": 4})
@@ -625,12 +625,12 @@ def _make_visual_grounding_bbox_doc(idx: int, *, split: str, n_objects: int = 4)
                 f"<think>Grounding visual region for {obj_name} in normalized 1000x1000 viewport.</think>\n"
                 f"<|object_ref_start|>{obj_name}<|object_ref_end|>"
                 f"<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|>\n"
-                "<|tool_call|>\n"
+                "<tool_call>\n"
                 + json.dumps({
                     "name": "visual_bbox_tap",
                     "arguments": {"ref": obj_name, "bbox": [x1, y1, x2, y2], "center": [cx, cy]},
                 })
-                + "\n<|/tool_call|><|im_end|>"
+                + "\n</tool_call><|im_end|>"
             )
         else:
             parts.append(
@@ -642,12 +642,12 @@ def _make_visual_grounding_bbox_doc(idx: int, *, split: str, n_objects: int = 4)
                 f"<think>Detected visual target {obj_name} spanning ({x1},{y1})..({x2},{y2}).</think>\n"
                 f"<|object_ref_start|>{obj_name}<|object_ref_end|>"
                 f"<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|>\n"
-                "<|tool_call|>\n"
+                "<tool_call>\n"
                 + json.dumps({
                     "fn": "tap_grounded_box",
                     "args": {"label": obj_name, "box": [x1, y1, x2, y2], "pt": [cx, cy]},
                 })
-                + "\n<|/tool_call|><|im_end|>"
+                + "\n</tool_call><|im_end|>"
             )
     return "\n".join(parts)
 
@@ -754,7 +754,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     # Verify required V7 tokens/markers appear in their respective buckets
     has_ar_rtl = any("RTL" in r["text"] and any("\u0600" <= c <= "\u06FF" for c in r["text"]) for r in train_recs)
-    has_noca = any("NOCA_DENYLIST_REFUSAL" in r["text"] and "<|tool_call|>" in r["text"] for r in train_recs)
+    has_noca = any("NOCA_DENYLIST_REFUSAL" in r["text"] and "<tool_call>" in r["text"] for r in train_recs)
     has_bbox = any("<|box_start|>" in r["text"] and "<|box_end|>" in r["text"] for r in train_recs)
     has_cua_ui = any("AccessibilityTree" in r["text"] and "cua_ui_dispatch" in r["text"] for r in train_recs)
     if not (has_ar_rtl and has_noca and has_bbox and has_cua_ui):

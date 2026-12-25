@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import sys, numpy as np, torch
 sys.path.insert(0, r"hw_quant")
 import colab_quantize_qwen4_hvx as cq

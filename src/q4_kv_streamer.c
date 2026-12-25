@@ -80,6 +80,8 @@ struct q4_kv_streamer {
     bool     owns_backing_file;
     bool     want_o_direct;
     bool     o_direct_active;
+    bool     want_unlink_on_open;
+    bool     unlinked_on_open;
     int      fd;
     uint8_t *write_bounce;       /* 4 KiB-aligned private host bounce buffer for writes */
 
@@ -145,6 +147,7 @@ void q4_kv_streamer_config_default(q4_kv_streamer_config_t *cfg) {
     cfg->n_workers        = 2u;
     cfg->stage_cap_tokens = Q4_QSA_TOP_K_TOKENS; /* 2048 -> O(1) sparse staging */
     cfg->use_o_direct     = true;
+    cfg->unlink_on_open   = true;
 }
 
 int32_t q4_kv_streamer_layer_to_qsa_idx(uint32_t trunk_layer) {
@@ -173,6 +176,9 @@ static int kvs_ensure_fd_locked(q4_kv_streamer_t *ks) {
         if (fd >= 0) {
             ks->fd = fd;
             ks->o_direct_active = true;
+            if (ks->want_unlink_on_open && unlink(ks->backing_path) == 0) {
+                ks->unlinked_on_open = true;
+            }
             return 0;
         }
     }
@@ -181,6 +187,9 @@ static int kvs_ensure_fd_locked(q4_kv_streamer_t *ks) {
     if (fd2 < 0) return -1;
     ks->fd = fd2;
     ks->o_direct_active = false;
+    if (ks->want_unlink_on_open && unlink(ks->backing_path) == 0) {
+        ks->unlinked_on_open = true;
+    }
     return 0;
 }
 
@@ -420,6 +429,7 @@ q4_kv_streamer_t *q4_kv_streamer_create(const q4_kv_streamer_config_t *cfg) {
     ks->stage_cap_tokens   = local.stage_cap_tokens;
     ks->n_workers          = local.n_workers;
     ks->want_o_direct      = local.use_o_direct;
+    ks->want_unlink_on_open = local.unlink_on_open;
     ks->fd                 = -1;
 
     if (local.backing_path && local.backing_path[0]) {
@@ -488,7 +498,7 @@ void q4_kv_streamer_destroy(q4_kv_streamer_t *ks) {
         (void)q4_fadvise_dontneed(ks->fd, 0, 0);
         close(ks->fd);
     }
-    if (ks->owns_backing_file && ks->backing_path[0]) {
+    if (ks->owns_backing_file && !ks->unlinked_on_open && ks->backing_path[0]) {
         (void)unlink(ks->backing_path);
     }
     free(ks->write_bounce);
@@ -533,13 +543,23 @@ int q4_kv_streamer_write_block(q4_kv_streamer_t *ks,
     const uint64_t off = kvs_blk_disk_off(ks, qsa_idx, blk8_idx);
     int rc = kvs_pwrite_exact(ks->fd, ks->write_bounce, ks->blk8_disk_bytes, off);
     if (rc != 0 && ks->o_direct_active) {
-        /* Fallback to buffered fd if virtual/tmpfs rejects O_DIRECT pwrite */
-        close(ks->fd);
-        ks->fd = open(ks->backing_path, O_CREAT | O_RDWR, 0600);
-        ks->o_direct_active = false;
-        if (ks->fd >= 0) {
+        /* Fallback to buffered I/O if virtual/tmpfs rejects O_DIRECT pwrite.
+         * Prefer clearing O_DIRECT in-place via F_SETFL so an already-unlinked inode
+         * (unlink_on_open) keeps all prior blocks intact without reopening a path! */
+#if O_DIRECT != 0
+        int fl = fcntl(ks->fd, F_GETFL, 0);
+        if (fl >= 0 && fcntl(ks->fd, F_SETFL, fl & ~O_DIRECT) == 0) {
+            ks->o_direct_active = false;
             rc = kvs_pwrite_exact(ks->fd, ks->write_bounce, ks->blk8_disk_bytes, off);
+        } else if (!ks->unlinked_on_open) {
+            close(ks->fd);
+            ks->fd = open(ks->backing_path, O_CREAT | O_RDWR, 0600);
+            ks->o_direct_active = false;
+            if (ks->fd >= 0) {
+                rc = kvs_pwrite_exact(ks->fd, ks->write_bounce, ks->blk8_disk_bytes, off);
+            }
         }
+#endif
     }
     if (rc == 0) {
         bitset_set_atomic(ks->alloc_bits, ks->bitset_words_per_layer, qsa_idx, blk8_idx);
@@ -759,5 +779,6 @@ void q4_kv_streamer_get_stats(const q4_kv_streamer_t *ks, q4_kv_streamer_stats_t
     out->trims_performed        = m->stat_trims;
     out->trim_bytes_reclaimed   = m->stat_trim_reclaimed;
     out->o_direct_bounce_active = m->o_direct_active;
+    out->unlinked_on_open       = m->unlinked_on_open;
     pthread_mutex_unlock(&m->mu);
 }

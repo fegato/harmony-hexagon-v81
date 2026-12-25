@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Phase 1 Real-Data Quantization Ceiling Check for Q4-RM11-HVX.
 Uses REAL Qwen4-35B-A3B weights from local read-only:
   - <STRATA_ROOT>/models\Qwen4-35B-A3B\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf

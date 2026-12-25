@@ -114,6 +114,12 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 import dflash2_v6b_align as v6a  # noqa: E402
+from fitq2_teacher import (  # noqa: E402
+    Fitq2ContainerError,
+    Fitq2ContainerV2,
+    Fitq2OnlineCoResidentTeacher,
+    detect_fitq_container_version,
+)
 
 # =============================================================================
 # 1. Constants, Hyperparameters & Exact Gradient-Checkpointed DFlash2 Forward
@@ -209,12 +215,25 @@ class CodistillConfig:
     on_policy_cache_pt: Optional[str] = None
     use_compile: bool = False           # optional torch.compile on A100
     resume_from: Optional[str] = None   # optional checkpoint dir to resume from
+    # Harmony V7 Bilingual Co-Distillation Upgrades (WTV + Dead-Codebook Revival)
+    wtv_weight: float = 0.0             # Window Total Variation (arXiv:2609.24150) for T > 0 Coupled Sampling
+    wtv_temp: float = 1.0
+    revive_dead_codebooks: bool = False  # detect & revive zero-scale / near-zero Arabic codebook groups
+    revive_init_mode: str = "auto"      # "auto" | "embed_pca" | "isotropic"
+    arabic_vocab_json: Optional[str] = None  # optional vocab.json for exact 8,829 Arabic+Bidi token targeting
+    codebook_arabic_lr_mult: float = 3.0     # gradient boost multiplier on revived + Arabic codebook rows
+    codebook_qtype: str = "q8_0"        # .q4d codebook qtype ("q8_0" | "q8_g64" | "w4_g64")
+    emit_rowmajor_cold_codebook: Optional[str] = None  # optional 8 GB 64K hot + 272B/row Q8_0 cold sidecar path
 
     def __post_init__(self) -> None:
         if self.amp_dtype not in ("bf16", "fp16", "fp32"):
             raise ValueError(f"Unsupported amp_dtype={self.amp_dtype!r}; expected 'bf16', 'fp16', or 'fp32'")
         if self.rkl_mode not in ("clipped", "skewed"):
             raise ValueError(f"Unsupported rkl_mode={self.rkl_mode!r}; expected 'clipped' or 'skewed'")
+        if self.revive_init_mode not in ("auto", "embed_pca", "isotropic"):
+            raise ValueError(
+                f"Unsupported revive_init_mode={self.revive_init_mode!r}; expected 'auto', 'embed_pca', or 'isotropic'"
+            )
         if not self.bf16 and self.amp_dtype == "bf16":
             self.amp_dtype = "fp32"
 
@@ -1160,6 +1179,8 @@ def compute_adaflash_hybrid_loss(
     skew_alpha: float = 0.10,
     eal_weight: float = 0.0,
     eal_temp: float = 1.0,
+    wtv_weight: float = 0.0,
+    wtv_temp: float = 1.0,
     margin_weight: float = 0.0,
     margin_delta: float = 1.0,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
@@ -1224,6 +1245,14 @@ def compute_adaflash_hybrid_loss(
         total = total + float(eal_weight) * loss_eal
         eal_val = float(loss_eal.detach().item())
 
+    # 4b. Optional Window Total Variation (WTV, arXiv:2609.24150) for T > 0 Coupled Sampling parity
+    wtv_val = 0.0
+    wtv_toks = 0.0
+    if float(wtv_weight) > 0.0:
+        loss_wtv, wtv_toks = v6a.compute_wtv_loss(z_s, target_top_ids, target_top_logits, wtv_temp=wtv_temp)
+        total = total + float(wtv_weight) * loss_wtv
+        wtv_val = float(loss_wtv.detach().item())
+
     # 5. Optional Top-1 vs Hardest-Negative Pairwise Margin Loss
     margin_val = 0.0
     gap_val = 0.0
@@ -1240,6 +1269,8 @@ def compute_adaflash_hybrid_loss(
         "loss_rkl": float(loss_rkl.detach().item()),
         "loss_eal": eal_val,
         "eal_tokens": eal_toks,
+        "loss_wtv": wtv_val,
+        "wtv_tokens": wtv_toks,
         "loss_margin": margin_val,
         "mean_margin": gap_val,
     }
@@ -1690,6 +1721,10 @@ def export_codistilled_q4d(
     lm_head_w: Optional[torch.Tensor] = None,
     use_fwht_signs: bool = True,
     source_id: str = DEFAULT_DRAFTER_REPO,
+    codebook_qtype: str = "q8_0",
+    emit_rowmajor_cold_codebook: Optional[Path] = None,
+    vocab_json: Optional[Path] = None,
+    tokenizer_json: Optional[Path] = None,
     device: torch.device = torch.device("cpu"),
     amp_dtype: Optional[torch.dtype] = None,
     verify_readback: bool = True,
@@ -1706,21 +1741,32 @@ def export_codistilled_q4d(
     out_info: Dict[str, Any] = {}
 
     if out_w4q8_path is not None:
-        rep_w4 = p_gsq.pack_dflash2_v5_q4d(
-            hf_sd, cfg, str(out_w4q8_path),
+        tok_j_eff = tokenizer_json
+        if tok_j_eff is None and vocab_json is not None:
+            cand_tj = Path(vocab_json).parent / "tokenizer.json"
+            if cand_tj.is_file():
+                tok_j_eff = cand_tj
+        pack_kw: Dict[str, Any] = dict(
             method="w4",
             use_fwht_signs=use_fwht_signs,
             source_id=source_id,
-            source_revision="v5-codistill-base-swift",
-            model_name="Qwen4-35B-A3B-DFlash2-Harmony-V5-BaseSwift-W4Q8",
+            source_revision="v7-codistill-bilingual",
+            model_name="Qwen4-35B-A3B-DFlash2-Harmony-V7-Bilingual-W4Q8",
+            codebook_qtype=codebook_qtype,
+            emit_rowmajor_cold_codebook=(str(emit_rowmajor_cold_codebook) if emit_rowmajor_cold_codebook is not None else None),
+            vocab_json=(str(vocab_json) if vocab_json is not None else None),
+            tokenizer_json=(str(tok_j_eff) if tok_j_eff is not None else None),
             device=device,
             verify_readback=verify_readback,
         )
+        rep_w4 = p_gsq.pack_dflash2_v5_q4d(hf_sd, cfg, str(out_w4q8_path), **pack_kw)
         out_info["w4q8"] = {
             "path": str(out_w4q8_path.name),
             "bytes": int(out_w4q8_path.stat().st_size),
             "mib": round(out_w4q8_path.stat().st_size / (1024.0 * 1024.0), 3),
+            "codebook_qtype": codebook_qtype,
             "readback": rep_w4.get("readback_verification"),
+            "cold_codebook_sidecar": rep_w4.get("cold_codebook_sidecar"),
         }
 
     if out_w3_gate_path is not None:
@@ -1885,6 +1931,7 @@ def chunked_lm_loss_backward(
     fkl_sum = 0.0
     rkl_sum = 0.0
     eal_sum = 0.0
+    wtv_sum = 0.0
     margin_sum = 0.0
     sel_sum = 0.0
     inv_norm = 1.0 / float(max(1, n_anc) * max(1.0, float(loss_scale_denom)))
@@ -1911,6 +1958,7 @@ def chunked_lm_loss_backward(
                     kl_temp=cfg.kl_temp, ada_conf_gate=cfg.ada_conf_gate,
                     rkl_mode=cfg.rkl_mode, skew_alpha=cfg.skew_alpha,
                     eal_weight=cfg.eal_weight, eal_temp=cfg.eal_temp,
+                    wtv_weight=cfg.wtv_weight, wtv_temp=cfg.wtv_temp,
                     margin_weight=cfg.margin_weight, margin_delta=cfg.margin_delta,
                 )
                 l_sel = (
@@ -1925,6 +1973,7 @@ def chunked_lm_loss_backward(
                 fkl_sum += m_sub["loss_fkl"] / float(n_anc)
                 rkl_sum += m_sub["loss_rkl"] / float(n_anc)
                 eal_sum += m_sub["loss_eal"] / float(n_anc)
+                wtv_sum += m_sub["loss_wtv"] / float(n_anc)
                 margin_sum += m_sub["loss_margin"] / float(n_anc)
                 sel_sum += float(l_sel.detach().item()) / float(n_anc)
 
@@ -1941,6 +1990,7 @@ def chunked_lm_loss_backward(
         "loss_fkl": fkl_sum,
         "loss_rkl": rkl_sum,
         "loss_eal": eal_sum,
+        "loss_wtv": wtv_sum,
         "loss_margin": margin_sum,
         "loss_sel": sel_sum,
     }
@@ -1986,6 +2036,7 @@ def _train_step_on_replay_item(
             kl_temp=cfg.kl_temp, ada_conf_gate=cfg.ada_conf_gate,
             rkl_mode=cfg.rkl_mode, skew_alpha=cfg.skew_alpha,
             eal_weight=cfg.eal_weight, eal_temp=cfg.eal_temp,
+            wtv_weight=cfg.wtv_weight, wtv_temp=cfg.wtv_temp,
             margin_weight=cfg.margin_weight, margin_delta=cfg.margin_delta,
         )
         loss_sel = (
@@ -2010,6 +2061,7 @@ def run_codistill_training(
     out_dir: Path,
     base_config_dict: Optional[Dict[str, Any]] = None,
     anchor_state_cpu: Optional[Dict[str, torch.Tensor]] = None,
+    arabic_token_ids: Optional[Sequence[int]] = None,
     quiet: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -2099,11 +2151,21 @@ def run_codistill_training(
     train_base_cache: Optional[OnlineTeacherBatch] = None
     train_swift_cache: Optional[OnlineTeacherBatch] = None
 
+    has_swift_bank = getattr(teacher, "swift_bank", None) is not None
+    include_swift_val = bool(has_swift_bank)
+
     if tcfg.cache_teacher_ram:
-        include_tr_swift = bool(tcfg.swift_ratio > 0.0)
-        parts_ids = [val_ids, val_ids, train_ids]
-        parts_doms = list(val_domains) + list(val_domains) + list(train_domains)
-        parts_modes = ["base"] * n_va + ["swift"] * n_va + ["base"] * n_tr
+        include_tr_swift = bool(tcfg.swift_ratio > 0.0 and has_swift_bank)
+        parts_ids = [val_ids]
+        parts_doms = list(val_domains)
+        parts_modes = ["base"] * n_va
+        if include_swift_val:
+            parts_ids.append(val_ids)
+            parts_doms.extend(val_domains)
+            parts_modes.extend(["swift"] * n_va)
+        parts_ids.append(train_ids)
+        parts_doms.extend(train_domains)
+        parts_modes.extend(["base"] * n_tr)
         if include_tr_swift:
             parts_ids.append(train_ids)
             parts_doms.extend(train_domains)
@@ -2133,7 +2195,7 @@ def run_codistill_training(
                 mode_tag = f"on-policy greedy(+{tcfg.on_policy_gen_tokens} tok)" if tcfg.on_policy_rollout else "teacher-forced"
                 print(
                     f"[codistill] --cache-teacher-ram ({mode_tag}): capturing {all_ids.shape[0]} seqs "
-                    f"(val={n_va}B+{n_va}S, train={n_tr}B+{n_tr if include_tr_swift else 0}S, micro_bs={tcfg.teacher_micro_bs}) ...",
+                    f"(val={n_va}B+{n_va if include_swift_val else 0}S, train={n_tr}B+{n_tr if include_tr_swift else 0}S, micro_bs={tcfg.teacher_micro_bs}) ...",
                     flush=True,
                 )
             all_batch = _fetch_teacher_batch(
@@ -2149,10 +2211,15 @@ def run_codistill_training(
                 if not quiet:
                     print(f"[codistill] Saved on-policy rollout trajectories -> {cache_pt}", flush=True)
         val_base = slice_teacher_batch(all_batch, 0, n_va)
-        val_swift = slice_teacher_batch(all_batch, n_va, 2 * n_va)
-        train_base_cache = slice_teacher_batch(all_batch, 2 * n_va, 2 * n_va + n_tr)
+        off_tr = n_va
+        if include_swift_val:
+            val_swift = slice_teacher_batch(all_batch, n_va, 2 * n_va)
+            off_tr = 2 * n_va
+        else:
+            val_swift = val_base
+        train_base_cache = slice_teacher_batch(all_batch, off_tr, off_tr + n_tr)
         if include_tr_swift:
-            train_swift_cache = slice_teacher_batch(all_batch, 2 * n_va + n_tr, 2 * n_va + 2 * n_tr)
+            train_swift_cache = slice_teacher_batch(all_batch, off_tr + n_tr, off_tr + 2 * n_tr)
         # Immediately free ~20+ GiB teacher trunk / HxFile / SwiftOverlayBank memory (keeping _emb_cpu & lm_head)!
         teacher.release_trunk_weights()
         if not quiet:
@@ -2172,9 +2239,49 @@ def run_codistill_training(
             val_ids, val_domains, ["base"] * n_va,
             dump_h=dump_path, dump_c=dump_cnt,
         )
-        val_swift = _fetch_teacher_batch(
-            val_ids, val_domains, ["swift"] * n_va,
+        if include_swift_val:
+            val_swift = _fetch_teacher_batch(
+                val_ids, val_domains, ["swift"] * n_va,
+            )
+        else:
+            val_swift = val_base
+
+    # Optional Harmony V7 Dead-Codebook Revival Pass (fixes 20,433 dead zero-scale groups!)
+    revival_report: Optional[Dict[str, Any]] = None
+    cb_boost_handles: List[Any] = []
+    eff_arabic_ids: Optional[List[int]] = list(arabic_token_ids) if arabic_token_ids is not None else None
+    if eff_arabic_ids is None and tcfg.arabic_vocab_json:
+        vp = Path(tcfg.arabic_vocab_json)
+        if vp.is_file():
+            tok_j = vp.parent / "tokenizer.json"
+            cls_map = v6a.classify_arabic_bidi_vocab_json(
+                vp, tokenizer_json_path=(tok_j if tok_j.is_file() else None), vocab_size=model.cfg.vocab_size
+            )
+            eff_arabic_ids = cls_map["arabic_bidi_ids"]
+    revived_all_rows: List[int] = []
+    if tcfg.revive_dead_codebooks:
+        revived_all_rows = v6a.find_dead_codebook_row_ids(model)
+        emb_w_full = getattr(teacher, "_emb_cpu", None)
+        if emb_w_full is None:
+            emb_w_full = getattr(teacher, "_emb", None)
+        revival_report = v6a.revive_dead_codebook_groups(
+            model,
+            embed_weight=emb_w_full,
+            arabic_token_ids=eff_arabic_ids,
+            init_mode=tcfg.revive_init_mode,
+            seed=tcfg.seed,
+            unfreeze_codebooks=True,
         )
+        if not quiet:
+            s_rep = revival_report["codebooks"]["successor_codebook"]
+            p_rep = revival_report["codebooks"]["predecessor_codebook"]
+            print(
+                f"[codistill] Revived dead codebook groups ({revival_report['init_mode_used']}): "
+                f"succ={s_rep['revived_groups']} grp/{s_rep['revived_rows']} rows, "
+                f"pred={p_rep['revived_groups']} grp/{p_rep['revived_rows']} rows "
+                f"(post-revival dead_groups=0)",
+                flush=True,
+            )
 
     # Snapshot anchor weights on CPU for exact L2-SP anchoring & decoupled WiSE-FT sweep
     init_state_cpu = (
@@ -2182,6 +2289,18 @@ def run_codistill_training(
         if anchor_state_cpu is not None
         else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     )
+    if revival_report is not None:
+        # Anchor L2-SP/WiSE-FT to revived codebooks so regularization never pulls dead rows back to 0!
+        cur_sd = model.state_dict()
+        for cb_k in ("candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"):
+            if cb_k in cur_sd:
+                init_state_cpu[cb_k] = cur_sd[cb_k].detach().cpu().clone()
+        boost_rows = set(eff_arabic_ids or [])
+        boost_rows.update(revived_all_rows)
+        if boost_rows and float(tcfg.codebook_arabic_lr_mult) > 1.0:
+            cb_boost_handles = v6a.register_codebook_row_grad_boost_hooks(
+                model, sorted(boost_rows), lr_mult=tcfg.codebook_arabic_lr_mult
+            )
 
     # Optional Harmony W4Q8 per-group STE QAT + EMA + torch.compile
     qat_session: Optional[v6a.W4Q8QATSession] = (
@@ -2295,7 +2414,7 @@ def run_codistill_training(
                     train_cursor = 0
                 idxs.append(train_order[train_cursor])
                 train_cursor += 1
-            n_sw = max(1, int(round(want * float(tcfg.swift_ratio)))) if tcfg.swift_ratio > 0.0 else 0
+            n_sw = max(1, int(round(want * float(tcfg.swift_ratio)))) if (tcfg.swift_ratio > 0.0 and has_swift_bank) else 0
             n_sw = min(n_sw, want - 1) if want > 1 and tcfg.swift_ratio < 1.0 else n_sw
             modes = ["swift"] * n_sw + ["base"] * (want - n_sw)
             rng.shuffle(modes)
@@ -2320,6 +2439,7 @@ def run_codistill_training(
             step_fkl_sum = 0.0
             step_rkl_sum = 0.0
             step_eal_sum = 0.0
+            step_wtv_sum = 0.0
             step_margin_sum = 0.0
             step_l2sp_val = 0.0
             step_sel_sum = 0.0
@@ -2430,6 +2550,7 @@ def run_codistill_training(
                 step_fkl_sum += m_seq["loss_fkl"]
                 step_rkl_sum += m_seq["loss_rkl"]
                 step_eal_sum += m_seq["loss_eal"]
+                step_wtv_sum += m_seq["loss_wtv"]
                 step_margin_sum += m_seq["loss_margin"]
                 step_sel_sum += m_seq["loss_sel"]
                 del all_fn, fn_list, kvs
@@ -2489,6 +2610,7 @@ def run_codistill_training(
                 "loss_fkl": round(step_fkl_sum / micro_count, 5),
                 "loss_rkl": round(step_rkl_sum / micro_count, 5),
                 "loss_eal": round(step_eal_sum / micro_count, 5),
+                "loss_wtv": round(step_wtv_sum / micro_count, 5),
                 "loss_margin": round(step_margin_sum / micro_count, 5),
                 "loss_l2sp": round(step_l2sp_val, 6),
                 "loss_sel": round(step_sel_sum / micro_count, 5),
@@ -2512,7 +2634,7 @@ def run_codistill_training(
                 print(
                     f"  [step {step:4d}/{tcfg.steps}] loss={step_rec['loss']:.4f} "
                     f"(ce={step_rec['loss_ce']:.3f} fkl={step_rec['loss_fkl']:.3f} rkl={step_rec['loss_rkl']:.3f} "
-                    f"eal={step_rec['loss_eal']:.3f} mgn={step_rec['loss_margin']:.3f}) "
+                    f"eal={step_rec['loss_eal']:.3f} wtv={step_rec['loss_wtv']:.3f} mgn={step_rec['loss_margin']:.3f}) "
                     f"gnorm={gn_str} mix={step_base_cnt}B/{step_swift_cnt}S "
                     f"opd_buf={len(replay_buf)}",
                     flush=True,
@@ -2576,6 +2698,9 @@ def run_codistill_training(
     finally:
         if qat_session is not None:
             qat_session.disable()
+        for _h in cb_boost_handles:
+            _h.remove()
+        cb_boost_handles.clear()
 
     # 4. Save winning Pareto-optimal HF checkpoint + full JSON training & WiSE-FT report
     win_dir = out_dir / "best_wise_ft_hf"
@@ -2595,6 +2720,7 @@ def run_codistill_training(
         "ema_updates": int(ema.num_updates) if ema is not None else 0,
         "torch_compile_active": bool(compiled_active),
         "on_policy_rollout": bool(tcfg.on_policy_rollout),
+        "dead_codebook_revival": revival_report,
         "vram_accounting": estimate_a100_vram_gib(
             grad_checkpoint=tcfg.grad_checkpoint,
             seqs_per_sweep=tcfg.seqs_per_sweep,
@@ -2760,8 +2886,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--dry-run", action="store_true",
                    help="Run self-contained synthetic dry-run (unit-test only, includes --cache-teacher-ram & --dump-final-hidden) and exit")
-    p.add_argument("--teacher-backend", choices=("fitq",), default="fitq",
-                   help="Online teacher backend (default: fitq V5-A HxFile streaming, ~20-25 GiB VRAM, 0 GiB tap disk)")
+    p.add_argument("--teacher-backend", choices=("fitq", "fitq2", "auto"), default="fitq",
+                   help="Online teacher backend: 'fitq' (FITQ 1.0 HxFile), 'fitq2' (FITQ 2.0 Container v2 safetensors), or 'auto'")
+    p.add_argument("--teacher-a8-block-size", type=int, default=None,
+                   help="Override FITQ 2.0 dynamic A8 block size (default: from fitq_manifest.json, typically 128)")
     p.add_argument("--fitq-repo", default=None, help="Path to fitq repo (e.g. /content/fitq-ac)")
     p.add_argument("--model-dir", default=None, help="Base Qwen4-35B-A3B HF dir (tokenizer, arch, embed_tokens)")
     p.add_argument("--fitq-model-dir", default=None, help="Locked Harmony V5-A fitq_model_ac directory")
@@ -2813,17 +2941,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--opd-replay-cap", type=int, default=64)
     p.add_argument("--opd-replay-per-step", type=int, default=4)
     p.add_argument("--opd-ctx-window", type=int, default=128)
-    # Harmony V6-B Clean-Room Draft Aligner Upgrades (all cleanly toggleable!)
+    # Harmony V6-B / V7 Clean-Room Draft Aligner Upgrades (all cleanly toggleable!)
     p.add_argument("--v6b-align", action="store_true", default=False,
                    help="Enable Harmony V6-B alignment preset (skewed-RKL, EAL=0.15, margin=0.10, L2-SP=1e-3, EMA=0.995, W4Q8 QAT, v6b domains)")
+    p.add_argument("--v7-bilingual", action="store_true", default=False,
+                   help="Enable Harmony V7 bilingual preset (skewed-RKL, EAL=0.40, WTV=0.30, margin=0.10, L2-SP=1e-3, EMA=0.995, W4Q8 QAT, --revive-dead-codebooks, v6b domains)")
     p.add_argument("--rkl-mode", choices=("clipped", "skewed"), default=None,
                    help="Reverse KL mode: 'clipped' (AdaFlash) or 'skewed' (KL(q||alpha*p+(1-alpha)*q))")
     p.add_argument("--skew-alpha", type=float, default=0.10,
                    help="Mixture weight alpha for skewed-reverse KL (default: 0.10)")
     p.add_argument("--eal-weight", type=float, default=None,
-                   help="Differentiable Expected Accepted Length (EAL) surrogate loss weight (default: 0.0; 0.15 with --v6b-align)")
+                   help="Differentiable Expected Accepted Length (EAL) surrogate loss weight (default: 0.0; 0.15 with --v6b-align; 0.40 with --v7-bilingual)")
     p.add_argument("--eal-temp", type=float, default=1.0,
                    help="Softmax temperature for differentiable EAL surrogate (default: 1.0)")
+    p.add_argument("--wtv-weight", type=float, default=None,
+                   help="Window Total Variation (WTV, arXiv:2609.24150) loss weight for T > 0 Coupled Sampling parity (default: 0.0; 0.30 with --v7-bilingual)")
+    p.add_argument("--wtv-temp", type=float, default=1.0,
+                   help="Softmax temperature for WTV loss (default: 1.0)")
+    p.add_argument("--revive-dead-codebooks", dest="revive_dead_codebooks", action="store_true", default=None,
+                   help="Detect and revive dead zero-scale / near-zero codebook groups (incl. 8,829 Arabic+Bidi tokens) and unfreeze codebooks")
+    p.add_argument("--no-revive-dead-codebooks", dest="revive_dead_codebooks", action="store_false",
+                   help="Disable dead-codebook revival even when --v7-bilingual is set")
+    p.add_argument("--revive-init-mode", choices=("auto", "embed_pca", "isotropic"), default="auto",
+                   help="Dead codebook row re-initialization mode: 'auto' (target embed PCA if available), 'embed_pca', or 'isotropic'")
+    p.add_argument("--arabic-vocab-json", default=None,
+                   help="Path to Qwen4 vocab.json for exact 8,829 Arabic+Bidi token codebook revival & LR boosting")
+    p.add_argument("--codebook-arabic-lr-mult", type=float, default=3.0,
+                   help="Effective LR/gradient multiplier on revived + Arabic codebook rows (default: 3.0)")
+    p.add_argument("--codebook-qtype", choices=("q8_0", "q8_g64", "w4_g64"), default="q8_0",
+                   help="Codebook qtype for .q4d export: 'q8_0'/'q8_g64' (default) or 'w4_g64' (-60.6 MiB RAM, 0 UFS IOPS)")
+    p.add_argument("--emit-rowmajor-cold-codebook", default=None,
+                   help="Optional path to emit 8 GB 64K Arabic-pinned hot + 272B/row Q8_0 row-major cold codebook sidecar on export")
     p.add_argument("--margin-weight", type=float, default=None,
                    help="Top-1 vs hardest-negative pairwise margin loss weight (default: 0.0; 0.10 with --v6b-align)")
     p.add_argument("--margin-delta", type=float, default=1.0,
@@ -2891,16 +3039,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dry_run:
         import test_codistill_dryrun  # noqa: WPS433
         return int(test_codistill_dryrun.main())
-    missing = [
-        flag for flag, val in (
-            ("--fitq-repo", args.fitq_repo),
-            ("--model-dir", args.model_dir),
-            ("--fitq-model-dir", args.fitq_model_dir),
-            ("--swift-source", args.swift_source),
-            ("--out-dir", args.out_dir),
-        )
-        if not val
+    req_pairs: List[Tuple[str, Any]] = [
+        ("--fitq-repo", args.fitq_repo),
+        ("--model-dir", args.model_dir),
+        ("--fitq-model-dir", args.fitq_model_dir),
+        ("--out-dir", args.out_dir),
     ]
+    if float(args.swift_ratio) > 0.0:
+        req_pairs.append(("--swift-source", args.swift_source))
+    missing = [flag for flag, val in req_pairs if not val]
     if missing:
         parser.error(f"the following arguments are required (unless --dry-run is passed): {', '.join(missing)}")
     teacher_dev, drafter_dev = resolve_teacher_drafter_devices(
@@ -2921,15 +3068,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resolve Harmony V6-B alignment toggles (--v6b-align preset cleanly overridden by explicit flags!)
-    v6b_preset = bool(args.v6b_align)
+    # Resolve Harmony V6-B / V7 alignment toggles (presets cleanly overridden by explicit flags!)
+    v7_preset = bool(args.v7_bilingual)
+    v6b_preset = bool(args.v6b_align) or v7_preset
     rkl_mode = args.rkl_mode if args.rkl_mode is not None else ("skewed" if v6b_preset else "clipped")
-    eal_weight = float(args.eal_weight) if args.eal_weight is not None else (0.15 if v6b_preset else 0.0)
+    eal_weight = (
+        float(args.eal_weight)
+        if args.eal_weight is not None
+        else (0.40 if v7_preset else (0.15 if v6b_preset else 0.0))
+    )
+    wtv_weight = float(args.wtv_weight) if args.wtv_weight is not None else (0.30 if v7_preset else 0.0)
     margin_weight = float(args.margin_weight) if args.margin_weight is not None else (0.10 if v6b_preset else 0.0)
     l2sp_weight = float(args.l2sp_weight) if args.l2sp_weight is not None else (1e-3 if v6b_preset else 0.0)
     ema_decay = float(args.ema_decay) if args.ema_decay is not None else (0.995 if v6b_preset else 0.0)
     w4q8_qat = bool(args.w4q8_qat) if args.w4q8_qat is not None else v6b_preset
+    revive_cb = bool(args.revive_dead_codebooks) if args.revive_dead_codebooks is not None else v7_preset
     domain_scheme = args.domain_scheme if args.domain_scheme is not None else ("v6b" if (v6b_preset or args.on_policy_rollout) else "v5")
+    default_vocab = Path(args.model_dir) / "vocab.json"
+    arabic_vocab_json = args.arabic_vocab_json or (str(default_vocab) if default_vocab.is_file() else None)
 
     tcfg = CodistillConfig(
         steps=args.steps,
@@ -2992,6 +3148,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         on_policy_cache_pt=args.on_policy_cache_pt,
         use_compile=bool(args.use_compile),
         resume_from=args.resume_from,
+        wtv_weight=wtv_weight,
+        wtv_temp=float(args.wtv_temp),
+        revive_dead_codebooks=revive_cb,
+        revive_init_mode=args.revive_init_mode,
+        arabic_vocab_json=arabic_vocab_json,
+        codebook_arabic_lr_mult=float(args.codebook_arabic_lr_mult),
+        codebook_qtype=args.codebook_qtype,
+        emit_rowmajor_cold_codebook=args.emit_rowmajor_cold_codebook,
     )
 
     split_2gpu = (str(teacher_dev) != str(drafter_dev))
@@ -3021,20 +3185,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         hx_on_cpu=(hx_dev.type == "cpu"),
     )), flush=True)
 
-    # 1. Load 130 Swift attention weights into CPU bank (~2.38 GiB RAM, matching teacher dtype!)
-    swift_store_dt = teacher_dt if teacher_dt in (torch.float16, torch.bfloat16) else torch.float32
-    print(f"[codistill] Loading 130 Swift attention matrices from {args.swift_source} (dtype={swift_store_dt}) ...", flush=True)
-    swift_bank = SwiftOverlayBank.from_source(
-        [Path(p) for p in args.swift_source],
-        activation=args.teacher_activation,
-        store_dtype=swift_store_dt,
-        fitq_repo=Path(args.fitq_repo),
-    )
-    print(
-        f"[codistill] SwiftOverlayBank ready: {swift_bank.num_matrices} matrices "
-        f"({swift_bank.ram_mib:.1f} MiB CPU {swift_store_dt}, src={swift_bank.source_desc})",
-        flush=True,
-    )
+    # 1. Load optional 130 Swift attention weights into CPU bank (~2.38 GiB RAM, matching teacher dtype!)
+    swift_bank: Optional[SwiftOverlayBank] = None
+    if args.swift_source:
+        swift_store_dt = teacher_dt if teacher_dt in (torch.float16, torch.bfloat16) else torch.float32
+        print(f"[codistill] Loading 130 Swift attention matrices from {args.swift_source} (dtype={swift_store_dt}) ...", flush=True)
+        swift_bank = SwiftOverlayBank.from_source(
+            [Path(p) for p in args.swift_source],
+            activation=args.teacher_activation,
+            store_dtype=swift_store_dt,
+            fitq_repo=Path(args.fitq_repo),
+        )
+        print(
+            f"[codistill] SwiftOverlayBank ready: {swift_bank.num_matrices} matrices "
+            f"({swift_bank.ram_mib:.1f} MiB CPU {swift_store_dt}, src={swift_bank.source_desc})",
+            flush=True,
+        )
+    else:
+        print("[codistill] Swift overlay omitted (Base-only V7 bilingual co-distillation mode)", flush=True)
 
     # 2. Load 5-domain stratified train/val prompt token sequences
     tr_ids, tr_doms, va_ids, va_doms = load_5domain_prompt_ids(
@@ -3070,19 +3238,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     master_dt = torch.float32 if (use_scaler or drafter_amp_name == "fp32") else torch.bfloat16
     drafter.to(device=drafter_dev, dtype=master_dt)
 
-    # 4. Initialize Track-2 Online Co-Resident V5-A/V6-B Teacher on `teacher_dev`
-    teacher = FitqOnlineCoResidentTeacher(
-        fitq_repo_dir=Path(args.fitq_repo),
-        model_dir=Path(args.model_dir),
-        fitq_model_dir=Path(args.fitq_model_dir),
-        swift_bank=swift_bank,
-        device=teacher_dev,
-        dtype=teacher_dt if teacher_dt in (torch.float16, torch.bfloat16) else torch.float32,
-        hx_device=hx_dev,
-        lm_chunk_tokens=min(128, tcfg.lm_chunk_tokens),
-        activation=args.teacher_activation,
-        hidden_dim=d_cfg.hidden_size,
-    )
+    # 4. Initialize Track-2 Online Co-Resident Teacher on `teacher_dev` (FITQ 2.0 or FITQ 1.0)
+    resolved_backend = args.teacher_backend
+    if resolved_backend == "auto":
+        resolved_backend = detect_fitq_container_version(Path(args.fitq_model_dir))
+        print(f"[codistill] Auto-detected teacher container version: {resolved_backend}", flush=True)
+    if resolved_backend == "fitq2":
+        teacher: Any = Fitq2OnlineCoResidentTeacher(
+            fitq_repo_dir=Path(args.fitq_repo),
+            model_dir=Path(args.model_dir),
+            fitq_model_dir=Path(args.fitq_model_dir),
+            swift_bank=swift_bank,
+            device=teacher_dev,
+            dtype=teacher_dt if teacher_dt in (torch.float16, torch.bfloat16) else torch.float32,
+            lm_chunk_tokens=min(128, tcfg.lm_chunk_tokens),
+            activation=args.teacher_activation,
+            a8_block_size=args.teacher_a8_block_size,
+            hidden_dim=d_cfg.hidden_size,
+        )
+    else:
+        teacher = FitqOnlineCoResidentTeacher(
+            fitq_repo_dir=Path(args.fitq_repo),
+            model_dir=Path(args.model_dir),
+            fitq_model_dir=Path(args.fitq_model_dir),
+            swift_bank=swift_bank,
+            device=teacher_dev,
+            dtype=teacher_dt if teacher_dt in (torch.float16, torch.bfloat16) else torch.float32,
+            hx_device=hx_dev,
+            lm_chunk_tokens=min(128, tcfg.lm_chunk_tokens),
+            activation=args.teacher_activation,
+            hidden_dim=d_cfg.hidden_size,
+        )
 
     try:
         summary, val_base, val_swift, _ = run_codistill_training(
@@ -3114,6 +3300,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 lm_head_w=lm_w,
                 use_fwht_signs=args.fwht_signs,
                 source_id=args.drafter_repo,
+                codebook_qtype=tcfg.codebook_qtype,
+                emit_rowmajor_cold_codebook=(
+                    Path(tcfg.emit_rowmajor_cold_codebook) if tcfg.emit_rowmajor_cold_codebook else None
+                ),
+                vocab_json=(Path(tcfg.arabic_vocab_json) if tcfg.arabic_vocab_json else None),
+                tokenizer_json=(
+                    (Path(tcfg.arabic_vocab_json).parent / "tokenizer.json")
+                    if (tcfg.arabic_vocab_json and (Path(tcfg.arabic_vocab_json).parent / "tokenizer.json").is_file())
+                    else ((Path(args.model_dir) / "tokenizer.json") if (Path(args.model_dir) / "tokenizer.json").is_file() else None)
+                ),
                 device=drafter_dev,
                 amp_dtype=drafter_dt,
                 verify_readback=True,

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 build_hf_release_bundle.py — Standalone Hugging Face Release Bundle Builder
 for `MidhatN/Qwen4-35B-A3B-HexagonV81` & `Harmony: Offline Private AI` Android 16 APK.

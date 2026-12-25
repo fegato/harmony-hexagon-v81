@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Pin exact SM8850 Redmagic 11 Pro 3-tier dual-ceiling decode tok/s projections
 using hw-gate (#25) REAL MEASURED silicon numbers:
   - uDMA srcbypass=1 DDR->VTCM: 75.36 GB/s (0% HVX cycles)

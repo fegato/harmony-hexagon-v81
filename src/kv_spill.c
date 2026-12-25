@@ -185,6 +185,8 @@ struct q4_kv_cache {
     /* Spill file (created lazily ONLY when seq_len exceeds resident/hot-ring cap!) */
     char      spill_path[512];
     bool      owns_spill_file;
+    bool      want_unlink_on_open;
+    bool      unlinked_on_open;
     int       spill_fd;
     bool      spill_o_direct;
     uint64_t  next_disk_off;
@@ -292,6 +294,9 @@ static int ensure_spill_file(q4_kv_cache_t *kv) {
     if (fd >= 0) {
         kv->spill_fd = fd;
         kv->spill_o_direct = true;
+        if (kv->want_unlink_on_open && unlink(kv->spill_path) == 0) {
+            kv->unlinked_on_open = true;
+        }
         return 0;
     }
 #endif
@@ -299,6 +304,9 @@ static int ensure_spill_file(q4_kv_cache_t *kv) {
     if (fd2 < 0) return -1;
     kv->spill_fd = fd2;
     kv->spill_o_direct = false;
+    if (kv->want_unlink_on_open && unlink(kv->spill_path) == 0) {
+        kv->unlinked_on_open = true;
+    }
     return 0;
 }
 
@@ -533,13 +541,34 @@ void q4_kv_destroy(q4_kv_cache_t *kv) {
     if (kv->spill_fd >= 0) {
         close(kv->spill_fd);
     }
-    if (kv->owns_spill_file && kv->spill_path[0]) {
+    if (kv->owns_spill_file && !kv->unlinked_on_open && kv->spill_path[0]) {
         (void)unlink(kv->spill_path);
     }
     if (kv->mu_init) {
         pthread_mutex_destroy(&kv->mu);
     }
     free(kv);
+}
+
+void q4_kv_set_unlink_on_open(q4_kv_cache_t *kv, bool enable) {
+    if (!kv) return;
+    pthread_mutex_lock(&kv->mu);
+    kv->want_unlink_on_open = enable;
+    if (enable && kv->spill_fd >= 0 && !kv->unlinked_on_open && kv->spill_path[0]) {
+        if (unlink(kv->spill_path) == 0) {
+            kv->unlinked_on_open = true;
+        }
+    }
+    pthread_mutex_unlock(&kv->mu);
+}
+
+bool q4_kv_is_unlinked_on_open(const q4_kv_cache_t *kv) {
+    if (!kv) return false;
+    q4_kv_cache_t *m = (q4_kv_cache_t *)kv;
+    pthread_mutex_lock(&m->mu);
+    bool v = m->unlinked_on_open;
+    pthread_mutex_unlock(&m->mu);
+    return v;
 }
 
 uint32_t q4_clamp_max_context(int32_t requested) {
@@ -1127,6 +1156,7 @@ void q4_kv_get_stats(const q4_kv_cache_t *kv, q4_kv_stats_t *out) {
     out->disk_read_bytes    = kv->stat_disk_read_bytes;
     out->disk_write_bytes   = kv->stat_disk_write_bytes;
     out->o_direct_active    = kv->spill_o_direct;
+    out->unlinked_on_open   = kv->unlinked_on_open;
     pthread_mutex_unlock(&m->mu);
 }
 
