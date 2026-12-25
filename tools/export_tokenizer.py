@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Export Qwen4-35B-A3B tokenizer to binary tokenizer.q4t strictly conforming to include/q4_format.h v1.0.
 
 Layout (q4_tok_header_t, exact 4,096 B header, magic="Q4TK", version=0x00010000):

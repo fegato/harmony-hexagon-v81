@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* q4_dsp.idl - FastRPC remote_handle64 interface for bare-metal Qwen4 Hexagon v81 backend.
  * Final ABI structs will align with include/q4_ipc.h once arch-spec publishes it.
  */

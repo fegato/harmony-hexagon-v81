@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Standalone Docker cross-build for Hexagon v81 40-bit uDMA (desc_type=10) & FastRPC QoS probe
 # Zero ADB calls! Run inside: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
 #   docker run --rm -v ./probe:/work \

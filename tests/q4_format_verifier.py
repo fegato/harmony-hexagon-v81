@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Exact binary container verifier for include/q4_format.h v1 (0x00010000).
 
 Validates every container produced by `tools/pack_qwen4.*`, `tools/pack_dflash2.py`,

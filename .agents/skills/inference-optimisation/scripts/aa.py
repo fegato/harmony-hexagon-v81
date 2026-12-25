@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """A/A noise floor analyzer (from PR #11 of sybil-solutions/inference-optimisation-skill, MIT).
 
 Measures how often an unchanged control beats both neighboring runs purely by chance (~33%)

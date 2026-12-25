@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Export verified local artifacts matching include/q4_format.h:
   1. hw_quant/out/expert_freq_40x256.q4p (exact 256B Q4PR header + u64 counts + f32 probs)
   2. hw_quant/out/dflash2_hvx_w4q8.q4d.bin + .json (exact BF16 RadixArk DFlash2 -> HVX W4/Q8)

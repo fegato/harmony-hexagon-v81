@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* q4_matmul.c - Unified parallel matrix-vector & matrix-matrix dispatcher.
  *   Stage 1: Exact scalar C11 reference (Q4_STEP_FLAG_REF_C_KERNELS) — 0-bit-diff parity.
  *   Stage 2: Deep-HMX FP16 K<=1024-chained GEMM (:deep, 26.97 TFLOPS) for batch_k >= 16

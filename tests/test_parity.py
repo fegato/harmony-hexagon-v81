@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Real-weights numerical parity verifier for qwen4-rm11-npu.
 
 Compares golden FP32 reference tensors (produced by `tools/extract_golden.py` in

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* hvx_dequant_iq.S - Hand-scheduled Hexagon v81 HVX 128B VLIW assembly kernels.
  *
  * Conventions:

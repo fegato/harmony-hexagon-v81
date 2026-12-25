@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """3-second real-data A/B test of #61 fraQtl post-GPTQ closed-form Hessian scale refit
 s* = (w^T H_g q) / (q^T H_g q) on real Qwen4-35B-A3B BF16 weights + real gostar77 2.44M-tok Grams!
 Tests exact full quadratic H-SQNR = 10*log10(tr(W H W^T) / tr((W-Wq) H (W-Wq)^T))!"""
