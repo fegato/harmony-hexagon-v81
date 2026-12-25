@@ -26,6 +26,10 @@
 #define _GNU_SOURCE
 
 #include "q4_engram_hotpin.h"
+#ifndef Q4_HOTPIN_STANDALONE_ONLY
+#include "q4_engram_async.h"
+#include "q4_runtime.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1981,6 +1985,757 @@ static bool test7_real_data_parity(const char *real_q4e2, const char *real_q4rm)
 }
 
 /* =========================================================================
+ * Test 8: Canonical Q4WS v1 Warm-Seed Writer & Fail-Closed Loader Matrix
+ * ========================================================================= */
+
+static bool test8_q4ws_warmseed_fail_closed(void) {
+    char q4e2_path[160], ws_path[160];
+    snprintf(q4e2_path, sizeof(q4e2_path), "/tmp/test_q4ws_src_%d.q4e2", (int)getpid());
+    snprintf(ws_path, sizeof(ws_path), "/tmp/test_q4ws_seed_%d.q4ws", (int)getpid());
+
+    const uint64_t n_rows = 1024ULL;
+    q4_engram_q4e2_header_t hdr;
+    CHECK(write_synthetic_q4e2_file(q4e2_path, Q4_QT_ENGRAM_P4K_Q4_LLOYD, n_rows, true, &hdr),
+          "write synthetic Q4E2 failed");
+
+    q4_ple_row_lru_cfg_t cfg;
+    q4_ple_row_lru_cfg_default(&cfg);
+    cfg.budget_bytes = 2ULL * 1024ULL * 1024ULL;
+    int err = 0;
+    q4_ple_row_lru_t *lru = q4_ple_row_lru_open_q4e2(q4e2_path, &cfg, &err);
+    CHECK(lru != NULL && err == Q4_HOTPIN_OK, "open Q4E2 LRU failed: %d", err);
+
+    /* 8a. Valid Q4WS v1 round-trip + 0-ULP verification */
+    uint32_t valid_ids[256];
+    for (uint32_t i = 0u; i < 256u; i++) valid_ids[i] = (i * 3u) % (uint32_t)n_rows;
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 256u) == Q4_HOTPIN_OK,
+          "q4_warmseed_v1_write_file failed");
+    int64_t loaded = q4_ple_row_lru_load_warmseed_file(lru, ws_path);
+    CHECK(loaded == 256, "valid Q4WS load expected 256, got %lld", (long long)loaded);
+
+    q4_ple_row_lru_stats_t st;
+    q4_ple_row_lru_get_stats(lru, &st);
+    CHECK(st.warmseed_loaded && st.used_rows == 256u && st.warm_seeded_rows == 256ULL,
+          "Q4WS stats mismatch: loaded=%d used=%u seeded=%llu",
+          (int)st.warmseed_loaded, st.used_rows, (unsigned long long)st.warm_seeded_rows);
+
+    int ref_fd = open(q4e2_path, O_RDONLY);
+    CHECK(ref_fd >= 0, "open ref_fd failed");
+    for (uint32_t i = 0u; i < 256u; i += 5u) {
+        float got_f[Q4_ENGRAM_P4K_ROW_DIM], ref_f[Q4_ENGRAM_P4K_ROW_DIM];
+        CHECK(q4_ple_row_lru_lookup_fp32(lru, (uint64_t)valid_ids[i], got_f) == Q4_HOTPIN_HIT,
+              "Q4WS seeded row %u missed", valid_ids[i]);
+        CHECK(q4_hotpin_direct_read_q4e2_row(ref_fd, &hdr, (uint64_t)valid_ids[i], true,
+                                             NULL, NULL, ref_f) == Q4_HOTPIN_OK,
+              "direct_read failed");
+        CHECK(memcmp(got_f, ref_f, sizeof(ref_f)) == 0, "Q4WS 0-ULP mismatch row %u", valid_ids[i]);
+    }
+    close(ref_fd);
+
+    /* Reset to fresh empty slab for fail-closed adversarial checks (must leave used_rows == 0!) */
+    CHECK(q4_ple_row_lru_regrow(lru, cfg.budget_bytes) == Q4_HOTPIN_OK, "regrow reset failed");
+    q4_ple_row_lru_get_stats(lru, &st);
+    CHECK(!st.warmseed_loaded && st.used_rows == 0u, "regrow did not reset warmseed_loaded");
+
+    /* 8b. Non-existent file -> ERR_IO */
+    CHECK(q4_ple_row_lru_load_warmseed_file(lru, "/tmp/nonexistent_q4ws_file_xyz.q4ws") == Q4_HOTPIN_ERR_IO,
+          "missing Q4WS must return ERR_IO");
+
+    /* 8c. Directory path -> ERR_FORMAT */
+    CHECK(q4_ple_row_lru_load_warmseed_file(lru, "/tmp") == Q4_HOTPIN_ERR_FORMAT,
+          "directory Q4WS must return ERR_FORMAT");
+
+    /* 8d. Truncated header (< 16 B) -> ERR_FORMAT */
+    {
+        int fd = open(ws_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        CHECK(fd >= 0, "open trunc hdr failed");
+        uint8_t tiny[10] = { 'Q', '4', 'W', 'S', 1, 0, 0, 0, 1, 0 };
+        CHECK(pwrite_all(fd, tiny, sizeof(tiny), 0ULL) == 0, "write tiny failed");
+        close(fd);
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "truncated header must fail closed");
+    }
+
+    /* 8e. Bad magic & bad version -> ERR_FORMAT */
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 16u) == Q4_HOTPIN_OK, "rewrite valid");
+    {
+        int fd = open(ws_path, O_RDWR);
+        CHECK(fd >= 0, "open bad magic failed");
+        uint8_t bad_m[4] = { 'Q', '4', 'X', 'X' };
+        CHECK(pwrite_all(fd, bad_m, 4u, 0ULL) == 0, "corrupt magic failed");
+        close(fd);
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "bad magic must fail closed");
+    }
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 16u) == Q4_HOTPIN_OK, "rewrite valid 2");
+    {
+        int fd = open(ws_path, O_RDWR);
+        CHECK(fd >= 0, "open bad ver failed");
+        uint8_t bad_v[4] = { 2u, 0u, 0u, 0u };
+        CHECK(pwrite_all(fd, bad_v, 4u, 4ULL) == 0, "corrupt ver failed");
+        close(fd);
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "wrong version must fail closed");
+    }
+
+    /* 8f. count > Q4_WARMSEED_MAX_COUNT -> ERR_FORMAT */
+    {
+        int fd = open(ws_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        CHECK(fd >= 0, "open huge count failed");
+        uint8_t hbuf[16];
+        wr_u32_le(hbuf + 0u, Q4_WARMSEED_MAGIC);
+        wr_u32_le(hbuf + 4u, Q4_WARMSEED_VERSION);
+        wr_u32_le(hbuf + 8u, Q4_WARMSEED_MAX_COUNT + 1u);
+        wr_u32_le(hbuf + 12u, 0u);
+        CHECK(pwrite_all(fd, hbuf, 16u, 0ULL) == 0, "write huge count failed");
+        close(fd);
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "count > MAX must fail closed");
+    }
+
+    /* 8g. Truncated payload (-4 B) AND trailing garbage (+4 B) -> ERR_FORMAT */
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 16u) == Q4_HOTPIN_OK, "rewrite valid 3");
+    CHECK(truncate(ws_path, (off_t)(Q4_WARMSEED_HEADER_BYTES + 15u * 4u)) == 0, "truncate -4B failed");
+    CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+          "truncated payload (-4 B) must fail closed");
+
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 16u) == Q4_HOTPIN_OK, "rewrite valid 4");
+    {
+        int fd = open(ws_path, O_WRONLY | O_APPEND);
+        CHECK(fd >= 0, "open append failed");
+        uint32_t extra = 0x12345678u;
+        CHECK(write(fd, &extra, sizeof(extra)) == (ssize_t)sizeof(extra), "append failed");
+        close(fd);
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "trailing garbage (+4 B) must fail closed");
+    }
+
+    /* 8h. 1-bit payload flip & zeroed CRC32 on non-empty payload -> ERR_FORMAT */
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 16u) == Q4_HOTPIN_OK, "rewrite valid 5");
+    {
+        int fd = open(ws_path, O_RDWR);
+        CHECK(fd >= 0, "open crc flip failed");
+        uint8_t b = 0u;
+        CHECK(pread_all(fd, &b, 1u, Q4_WARMSEED_HEADER_BYTES + 8ULL) == 0, "pread failed");
+        b ^= 0x01u;
+        CHECK(pwrite_all(fd, &b, 1u, Q4_WARMSEED_HEADER_BYTES + 8ULL) == 0, "pwrite flip failed");
+        close(fd);
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "1-bit payload flip must fail closed on CRC32");
+    }
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 16u) == Q4_HOTPIN_OK, "rewrite valid 6");
+    {
+        int fd = open(ws_path, O_RDWR);
+        CHECK(fd >= 0, "open zero crc failed");
+        uint8_t z4[4] = { 0u, 0u, 0u, 0u };
+        CHECK(pwrite_all(fd, z4, 4u, 12ULL) == 0, "zero crc write failed");
+        close(fd);
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "zeroed CRC32 on non-empty payload must fail closed");
+    }
+
+    /* 8i. OOB row_id == n_rows_active (at LAST index with valid CRC32!) & UINT32_MAX -> ERR_FORMAT, 0 rows seeded */
+    {
+        uint32_t oob_ids[32];
+        for (uint32_t i = 0u; i < 31u; i++) oob_ids[i] = i;
+        oob_ids[31] = (uint32_t)n_rows; /* Exact OOB boundary at last entry! */
+        CHECK(q4_warmseed_v1_write_file(ws_path, oob_ids, 32u) == Q4_HOTPIN_OK, "write oob ws");
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "OOB row_id == n_rows_active must fail closed");
+
+        oob_ids[0] = UINT32_MAX;
+        CHECK(q4_warmseed_v1_write_file(ws_path, oob_ids, 32u) == Q4_HOTPIN_OK, "write u32max ws");
+        CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == Q4_HOTPIN_ERR_FORMAT,
+              "OOB row_id == UINT32_MAX must fail closed");
+
+        /* Confirm ZERO partial poisoning of the LRU across ALL 11 adversarial rejections! */
+        q4_ple_row_lru_get_stats(lru, &st);
+        CHECK(!st.warmseed_loaded && st.used_rows == 0u,
+              "adversarial Q4WS partially poisoned LRU: loaded=%d used=%u",
+              (int)st.warmseed_loaded, st.used_rows);
+    }
+
+    /* 8j. Valid empty count=0 Q4WS -> returns 0 cleanly */
+    CHECK(q4_warmseed_v1_write_file(ws_path, NULL, 0u) == Q4_HOTPIN_OK, "write empty ws");
+    CHECK(q4_ple_row_lru_load_warmseed_file(lru, ws_path) == 0, "empty Q4WS must return 0");
+
+    /* 8k. Oversized valid Q4WS (count > capacity_rows) caps cleanly to top-K capacity without crash */
+    q4_ple_row_lru_cfg_t small_cfg;
+    q4_ple_row_lru_cfg_default(&small_cfg);
+    small_cfg.use_mmap     = false;
+    small_cfg.budget_bytes = 2048ULL; /* 3 sets = 24 rows capacity */
+    q4_ple_row_lru_t *small_lru = q4_ple_row_lru_open_q4e2(q4e2_path, &small_cfg, &err);
+    CHECK(small_lru != NULL && err == Q4_HOTPIN_OK, "open small_lru failed");
+    q4_ple_row_lru_stats_t sst;
+    q4_ple_row_lru_get_stats(small_lru, &sst);
+    CHECK(sst.capacity_rows > 0u && sst.capacity_rows < 256u, "small cap unexpected: %u", sst.capacity_rows);
+    CHECK(q4_warmseed_v1_write_file(ws_path, valid_ids, 256u) == Q4_HOTPIN_OK, "write 256 valid ws");
+    int64_t capped = q4_ple_row_lru_load_warmseed_file(small_lru, ws_path);
+    CHECK(capped == (int64_t)sst.capacity_rows,
+          "oversized Q4WS should cap to capacity_rows=%u, got %lld",
+          sst.capacity_rows, (long long)capped);
+    q4_ple_row_lru_destroy(small_lru);
+
+    q4_ple_row_lru_destroy(lru);
+    unlink(ws_path);
+    unlink(q4e2_path);
+
+    printf("[PASS] test8_q4ws_warmseed_fail_closed: valid 256-row Q4WS 0-ULP + 11 adversarial "
+           "corrupt/truncated/trailing/CRC/OOB cases rejected fail-closed with 0 poisoned slots\n");
+    return true;
+}
+
+#ifndef Q4_HOTPIN_STANDALONE_ONLY
+
+/* =========================================================================
+ * Test 9: Live `engram_ufs` + `q4_engram_async` Integration (Q4_LLOYD,
+ *         Q4_SYM, P4K_I8, Q4WS Warm-Seed, Tier Defaults, & V7 2-Plane int8row)
+ * ========================================================================= */
+
+#define CHECK_GOTO(cond, label, ...)                                            \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            fprintf(stderr, "FAIL [%s:%d]: ", __func__, __LINE__);              \
+            fprintf(stderr, __VA_ARGS__);                                       \
+            fprintf(stderr, "\n");                                              \
+            g_tests_failed++;                                                   \
+            ok = false;                                                         \
+            goto label;                                                         \
+        }                                                                       \
+    } while (0)
+
+static uint16_t test_f32_to_f16_simple(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = (u >> 13) & 0x03FFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
+}
+
+static bool test9_qtype_case(uint32_t qtype, const int32_t hist[28]) {
+    const uint64_t n_rows = 2048ULL;
+    char p_q4e2[160], p_ws[160];
+    snprintf(p_q4e2, sizeof(p_q4e2), "/tmp/test_live_eng_%d_%u.q4e2", (int)getpid(), qtype);
+    snprintf(p_ws, sizeof(p_ws), "/tmp/test_live_eng_%d_%u.q4ws", (int)getpid(), qtype);
+
+    bool ok = true;
+    q4_engram_ctx_t   *eg      = NULL;
+    q4_engram_async_t *ea      = NULL;
+    float             *ref_k24 = NULL;
+    float             *got_k24 = NULL;
+    float             *got_a8  = NULL;
+
+    q4_engram_q4e2_header_t hdr;
+    CHECK_GOTO(write_synthetic_q4e2_file(p_q4e2, qtype, n_rows, true, &hdr), cleanup,
+               "write Q4E2 qt=%u failed", qtype);
+
+    eg = q4_engram_open(p_q4e2, 4);
+    CHECK_GOTO(eg != NULL && q4_engram_get_ple_lru(eg) != NULL, cleanup, "q4_engram_open failed");
+
+    /* Uncached (0 MiB) ground-truth reference: both K=24 prefill (384 rows -> p4k_runs) & K=8 inline */
+    ref_k24 = (float *)calloc(24u * Q4_PLE_TOTAL_DIM, sizeof(float));
+    got_k24 = (float *)calloc(24u * Q4_PLE_TOTAL_DIM, sizeof(float));
+    got_a8  = (float *)calloc(8u  * Q4_PLE_TOTAL_DIM, sizeof(float));
+    CHECK_GOTO(ref_k24 != NULL && got_k24 != NULL && got_a8 != NULL, cleanup, "oom");
+
+    int j_ref = q4_engram_prefetch_async(eg, hist, 28u, 4u, 24u, ref_k24, NULL);
+    CHECK_GOTO(j_ref >= 0 && q4_engram_wait(eg, j_ref) == 0, cleanup, "uncached ref read failed");
+
+    /* Out-of-range budget (> 256 MiB) MUST fail closed */
+    CHECK_GOTO(q4_engram_set_cache_mb(eg, Q4_PLE_LRU_MAX_BUDGET_MB + 1u) != 0, cleanup,
+               "cache_mb > 256 must fail closed");
+
+    /* Enable default 8GB tier (16 MiB) */
+    CHECK_GOTO(q4_engram_enable_default_lru(eg, 8192u) == 0, cleanup, "enable_default_lru(8192) failed");
+    q4_engram_lru_stats_t ls0;
+    q4_engram_get_lru_stats(eg, &ls0);
+    CHECK_GOTO(ls0.ways == 8u &&
+               ls0.bytes_resident == Q4_PLE_LRU_BUDGET_8GB_DEFAULT &&
+               !ls0.warmseed_loaded && ls0.used_rows == 0u, cleanup,
+               "default 16 MiB stats mismatch: ways=%u res=%llu",
+               ls0.ways, (unsigned long long)ls0.bytes_resident);
+
+    /* Collect all 16-head row_ids for the first 8 tokens into a Q4WS v1 warm-seed */
+    uint32_t ws_rids[8u * Q4_PLE_TOTAL_HEADS];
+    for (size_t t = 0u; t < 8u; t++) {
+        uint64_t r16[Q4_PLE_TOTAL_HEADS];
+        q4_engram_hash_token(eg, hist[4u + t - 2u], hist[4u + t - 1u], hist[4u + t], r16);
+        for (size_t h = 0u; h < Q4_PLE_TOTAL_HEADS; h++) {
+            ws_rids[t * Q4_PLE_TOTAL_HEADS + h] = (uint32_t)(r16[h] % n_rows);
+        }
+    }
+    CHECK_GOTO(q4_warmseed_v1_write_file(p_ws, ws_rids, 8u * Q4_PLE_TOTAL_HEADS) == Q4_HOTPIN_OK, cleanup,
+               "write live Q4WS failed");
+    int64_t ws_n = q4_engram_load_warmseed_file(eg, p_ws);
+    CHECK_GOTO(ws_n > 0, cleanup, "q4_engram_load_warmseed_file failed: %lld", (long long)ws_n);
+
+    q4_engram_lru_stats_t ls_ws;
+    q4_engram_get_lru_stats(eg, &ls_ws);
+    CHECK_GOTO(ls_ws.warmseed_loaded && ls_ws.warmseed_rows <= (uint64_t)ls_ws.used_rows &&
+               ls_ws.warmseed_rows > 0ULL && ls_ws.used_rows > 0u, cleanup,
+               "live warmseed_loaded stats mismatch");
+
+    /* Double warm-seed reload MUST NOT inflate warmseed_rows past used_rows */
+    int64_t ws_n2 = q4_engram_load_warmseed_file(eg, p_ws);
+    CHECK_GOTO(ws_n2 == ws_n, cleanup, "second Q4WS reload returned %lld (exp %lld)",
+               (long long)ws_n2, (long long)ws_n);
+    q4_engram_lru_stats_t ls_ws2;
+    q4_engram_get_lru_stats(eg, &ls_ws2);
+    CHECK_GOTO(ls_ws2.warmseed_loaded &&
+               ls_ws2.used_rows == ls_ws.used_rows &&
+               ls_ws2.warmseed_rows <= (uint64_t)ls_ws2.used_rows &&
+               ls_ws2.warmseed_rows <= (uint64_t)ls_ws2.capacity_rows, cleanup,
+               "double Q4WS inflated warmseed_rows=%llu > used_rows=%u",
+               (unsigned long long)ls_ws2.warmseed_rows, ls_ws2.used_rows);
+
+    /* First-ever lookup of warm-seeded 8 tokens MUST hit 100% with 0 UFS bytes & 0-ULP parity! */
+    q4_engram_stats_t es_pre, es_post;
+    q4_engram_get_stats(eg, &es_pre);
+    int j_ws = q4_engram_prefetch_async(eg, hist, 28u, 4u, 8u, got_k24, NULL);
+    CHECK_GOTO(j_ws >= 0 && q4_engram_job_is_ready(eg, j_ws) && q4_engram_wait(eg, j_ws) == 0, cleanup,
+               "warm-seeded K=8 inline lookup failed");
+    q4_engram_get_stats(eg, &es_post);
+    CHECK_GOTO(es_post.ufs_bytes_read == es_pre.ufs_bytes_read &&
+               es_post.cache_hits > es_pre.cache_hits &&
+               memcmp(got_k24, ref_k24, 8u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0, cleanup,
+               "warm-seeded K=8 MUST serve 0 UFS bytes & 0-ULP bit-exact");
+
+    /* Also verify q4_engram_async lookahead hits the exact same live PLE LRU with 0 UFS bytes! */
+    q4_engram_async_cfg_t acfg;
+    q4_engram_async_cfg_default(&acfg);
+    acfg.num_workers = 2u;
+    ea = q4_engram_async_create(eg, &acfg);
+    CHECK_GOTO(ea != NULL, cleanup, "q4_engram_async_create failed");
+
+    uint64_t tk_hit = 0ULL;
+    CHECK_GOTO(q4_engram_async_submit_tokens(ea, hist, 28u, 4u, 8u, &tk_hit) == Q4_ENGRAM_ASYNC_OK &&
+               q4_engram_async_collect(ea, tk_hit, got_a8, 8u * Q4_PLE_TOTAL_DIM) == Q4_ENGRAM_ASYNC_OK, cleanup,
+               "async warm-seeded collect failed");
+    q4_engram_async_stats_t ast1;
+    q4_engram_async_get_stats(ea, &ast1);
+    CHECK_GOTO(ast1.bytes_read == 0ULL && ast1.cache_hits > 0ULL && ast1.cache_misses == 0ULL &&
+               memcmp(got_a8, ref_k24, 8u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0, cleanup,
+               "async warm-seeded K=8 MUST read 0 UFS bytes & match 0-ULP");
+
+    /* Full K=24 (384 rows -> exercises p4k_runs coalescing + cache insert), then repeat -> 0 extra UFS! */
+    memset(got_k24, 0, 24u * Q4_PLE_TOTAL_DIM * sizeof(float));
+    int j_c24 = q4_engram_prefetch_async(eg, hist, 28u, 4u, 24u, got_k24, NULL);
+    CHECK_GOTO(j_c24 >= 0 && q4_engram_wait(eg, j_c24) == 0 &&
+               memcmp(got_k24, ref_k24, 24u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0, cleanup,
+               "live K=24 mixed warm+cold read 0-ULP mismatch");
+
+    q4_engram_get_stats(eg, &es_pre);
+    memset(got_k24, 0, 24u * Q4_PLE_TOTAL_DIM * sizeof(float));
+    int j_h24 = q4_engram_prefetch_async(eg, hist, 28u, 4u, 24u, got_k24, NULL);
+    CHECK_GOTO(j_h24 >= 0 && q4_engram_wait(eg, j_h24) == 0 &&
+               memcmp(got_k24, ref_k24, 24u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0, cleanup,
+               "live K=24 warm repeat 0-ULP mismatch");
+    q4_engram_get_stats(eg, &es_post);
+    CHECK_GOTO(es_post.ufs_bytes_read == es_pre.ufs_bytes_read, cleanup,
+               "live K=24 warm repeat performed unexpected UFS read");
+
+    q4_engram_lru_stats_t ls_mid;
+    q4_engram_get_lru_stats(eg, &ls_mid);
+    CHECK_GOTO(ls_mid.hits > 0ULL && ls_mid.misses > 0ULL &&
+               ls_mid.hit_rate > 0.5 && ls_mid.hit_rate <= 1.0 &&
+               ls_mid.warmseed_loaded, cleanup,
+               "live LRU stats sanity failed: hits=%llu misses=%llu rate=%.3f",
+               (unsigned long long)ls_mid.hits, (unsigned long long)ls_mid.misses, ls_mid.hit_rate);
+
+    /* Elastic shrink to 0 B -> disables cleanly (0 B resident, warmseed_loaded=false), reads still 0-ULP */
+    uint64_t reclaimed = q4_engram_shrink_lru_to_zero(eg);
+    CHECK_GOTO(reclaimed == Q4_PLE_LRU_BUDGET_8GB_DEFAULT, cleanup, "shrink_to_zero reclaimed mismatch");
+    q4_engram_lru_stats_t ls_z;
+    q4_engram_get_lru_stats(eg, &ls_z);
+    CHECK_GOTO(ls_z.bytes_resident == 0ULL && ls_z.capacity_rows == 0u && !ls_z.warmseed_loaded, cleanup,
+               "shrink_to_zero did not clear resident bytes/warmseed");
+
+    memset(got_k24, 0, 24u * Q4_PLE_TOTAL_DIM * sizeof(float));
+    int j_z = q4_engram_prefetch_async(eg, hist, 28u, 4u, 24u, got_k24, NULL);
+    CHECK_GOTO(j_z >= 0 && q4_engram_wait(eg, j_z) == 0 &&
+               memcmp(got_k24, ref_k24, 24u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0, cleanup,
+               "post-shrink uncached read 0-ULP mismatch");
+
+    /* Adversarial OOB Q4WS through live engram_ufs wrapper fails closed cleanly */
+    CHECK_GOTO(q4_engram_set_cache_mb(eg, 1u) == 0, cleanup, "regrow 1 MiB failed");
+    ws_rids[0] = (uint32_t)n_rows + 77u;
+    CHECK_GOTO(q4_warmseed_v1_write_file(p_ws, ws_rids, 16u) == Q4_HOTPIN_OK, cleanup, "write bad live ws");
+    CHECK_GOTO(q4_engram_load_warmseed_file(eg, p_ws) == Q4_HOTPIN_ERR_FORMAT, cleanup,
+               "live OOB Q4WS must fail closed");
+    q4_engram_get_lru_stats(eg, &ls_z);
+    CHECK_GOTO(!ls_z.warmseed_loaded && ls_z.used_rows == 0u, cleanup,
+               "live OOB Q4WS poisoned engram_ufs LRU");
+
+cleanup:
+    if (ea) q4_engram_async_destroy(ea);
+    if (eg) q4_engram_close(eg);
+    free(ref_k24);
+    free(got_k24);
+    free(got_a8);
+    unlink(p_ws);
+    unlink(p_q4e2);
+    return ok;
+}
+
+static bool test9_v7_2plane_case(void) {
+    char p_emb[160];
+    snprintf(p_emb, sizeof(p_emb), "/tmp/test_v7_2plane_i8_%d.bin", (int)getpid());
+    const uint32_t vocab    = 64u;
+    const uint32_t dim      = 2048u;
+    const uint32_t p0_bytes = vocab * dim;
+    const uint32_t p1_off   = p0_bytes;
+    const uint32_t p1_bytes = vocab * 2u;
+    const size_t   file_sz  = ((4096u + p0_bytes + p1_bytes + 4095u) & ~4095u);
+
+    bool ok = true;
+    uint8_t         *fbuf     = (uint8_t *)calloc(1u, file_sz);
+    q4_engram_ctx_t *eg       = NULL;
+    float           *ref_f32  = NULL;
+    float           *got_f32  = NULL;
+    uint16_t        *ref_bf16 = NULL;
+    uint16_t        *got_bf16 = NULL;
+
+    CHECK_GOTO(fbuf != NULL, cleanup, "oom");
+    {
+        int8_t   *qplane = (int8_t *)(fbuf + 4096u);
+        uint16_t *splane = (uint16_t *)(fbuf + 4096u + p1_off);
+        for (uint32_t v = 0u; v < vocab; v++) {
+            float true_s = (float)(v + 1u) / 512.0f;
+            splane[v] = test_f32_to_f16_simple(true_s * 128.0f); /* scale_exp_bias = +7 */
+            for (uint32_t d = 0u; d < dim; d++) {
+                qplane[(size_t)v * dim + d] = (int8_t)(((int)((v * 17u + d * 11u) % 251u)) - 125);
+            }
+        }
+        int fd = open(p_emb, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        int wr_rc = (fd >= 0) ? pwrite_all(fd, fbuf, file_sz, 0ULL) : -1;
+        if (fd >= 0) close(fd);
+        free(fbuf);
+        fbuf = NULL;
+        CHECK_GOTO(wr_rc == 0, cleanup, "write V7 2-plane int8row failed");
+    }
+
+    q4_tensor_desc_t td;
+    memset(&td, 0, sizeof(td));
+    td.file_offset    = 4096ULL;
+    td.byte_size      = (uint64_t)(p0_bytes + p1_bytes);
+    td.dims[0]        = dim;
+    td.dims[1]        = vocab;
+    td.plane_off[0]   = 0u;
+    td.plane_size[0]  = p0_bytes;
+    td.plane_off[1]   = p1_off;
+    td.plane_size[1]  = p1_bytes;
+    td.tensor_id      = Q4_TID_TOKEN_EMBD;
+    td.layer_id       = Q4_LAYER_GLOBAL;
+    td.qtype          = Q4_QT_HVX_Q8_G64;
+    td.layout_mode    = Q4_LAYOUT_ROW_MAJOR;
+    td.n_dims         = 2u;
+    td.n_planes       = 2u;
+    td.scale_dtype    = Q4_SCALE_FP16;
+    td.group_size     = dim;
+    td.scale_exp_bias = 7;
+
+    eg = q4_engram_open(NULL, 2);
+    CHECK_GOTO(eg != NULL, cleanup, "open embd-only engram_ufs failed");
+    CHECK_GOTO(q4_engram_attach_token_embd_desc(eg, p_emb, &td, 4096ULL, vocab, dim) == 0, cleanup,
+               "attach V7 2-plane int8row desc failed");
+
+    const int32_t probe_ids[4] = { 0, 7, 31, 63 };
+    ref_f32  = (float *)calloc(4u * dim, sizeof(float));
+    got_f32  = (float *)calloc(4u * dim, sizeof(float));
+    ref_bf16 = (uint16_t *)calloc(dim, sizeof(uint16_t));
+    got_bf16 = (uint16_t *)calloc(dim, sizeof(uint16_t));
+    CHECK_GOTO(ref_f32 != NULL && got_f32 != NULL && ref_bf16 != NULL && got_bf16 != NULL, cleanup, "oom");
+
+    /* Uncached O_DIRECT reference */
+    CHECK_GOTO(q4_engram_read_token_embd(eg, probe_ids, 4u, ref_f32, NULL) == 0, cleanup,
+               "uncached 2-plane batch failed");
+    CHECK_GOTO(q4_engram_read_token_embd_bf16(eg, &probe_ids[1], 1u, ref_bf16) == 0, cleanup,
+               "uncached 2-plane bf16 failed");
+
+    /* Enable live 1 MiB embed hot-pin (covers all 64 V7 2-plane int8row tokens!) */
+    CHECK_GOTO(q4_engram_set_embed_hotpin_mb(eg, 1u, NULL) == 0, cleanup,
+               "set_embed_hotpin_mb(1) on V7 2-plane int8row failed");
+
+    q4_engram_stats_t s0, s1;
+    q4_engram_get_stats(eg, &s0);
+    CHECK_GOTO(q4_engram_read_token_embd(eg, &probe_ids[2], 1u, got_f32, NULL) == 0 &&
+               memcmp(got_f32, ref_f32 + 2u * dim, dim * sizeof(float)) == 0, cleanup,
+               "V7 2-plane int8row single hotpin 0-ULP mismatch");
+    CHECK_GOTO(q4_engram_read_token_embd(eg, probe_ids, 4u, got_f32, NULL) == 0 &&
+               memcmp(got_f32, ref_f32, 4u * dim * sizeof(float)) == 0, cleanup,
+               "V7 2-plane int8row batch hotpin 0-ULP mismatch");
+    CHECK_GOTO(q4_engram_read_token_embd_bf16(eg, &probe_ids[1], 1u, got_bf16) == 0 &&
+               memcmp(got_bf16, ref_bf16, dim * sizeof(uint16_t)) == 0, cleanup,
+               "V7 2-plane int8row bf16 hotpin 0-ULP mismatch");
+    q4_engram_get_stats(eg, &s1);
+    CHECK_GOTO(s1.ufs_bytes_read == s0.ufs_bytes_read, cleanup,
+               "V7 2-plane int8row hotpin hit performed unexpected UFS read");
+
+    q4_engram_lru_stats_t els;
+    q4_engram_get_lru_stats(eg, &els);
+    CHECK_GOTO(els.embd_hits >= 6ULL && els.embd_bytes_resident > 0ULL, cleanup,
+               "V7 2-plane int8row hotpin stats mismatch: hits=%llu bytes=%llu",
+               (unsigned long long)els.embd_hits, (unsigned long long)els.embd_bytes_resident);
+
+    /* Clean disable back to 0 B */
+    CHECK_GOTO(q4_engram_set_embed_hotpin_mb(eg, 0u, NULL) == 0, cleanup, "disable embed hotpin failed");
+    q4_engram_get_lru_stats(eg, &els);
+    CHECK_GOTO(els.embd_bytes_resident == 0ULL, cleanup, "embed hotpin disable left resident bytes");
+
+cleanup:
+    free(fbuf);
+    free(ref_f32);
+    free(got_f32);
+    free(ref_bf16);
+    free(got_bf16);
+    if (eg) q4_engram_close(eg);
+    unlink(p_emb);
+    return ok;
+}
+
+static bool test9_live_engram_ufs_async_and_v7_2plane(void) {
+    /* 9a. Tier default helper check: <= 8 GB -> 16 MiB, >= 12 GB -> 64 MiB */
+    CHECK(q4_engram_lru_default_mb(0u)     == 16u &&
+          q4_engram_lru_default_mb(6144u)  == 16u &&
+          q4_engram_lru_default_mb(8192u)  == 16u &&
+          q4_engram_lru_default_mb(11500u) == 64u &&
+          q4_engram_lru_default_mb(12288u) == 64u &&
+          q4_engram_lru_default_mb(16384u) == 64u,
+          "q4_engram_lru_default_mb tier mapping mismatch");
+
+    /* 9b. Live engram_ufs + q4_engram_async across Q4_LLOYD, Q4_SYM, and P4K_I8 */
+    const uint32_t qtypes[3] = {
+        Q4_QT_ENGRAM_P4K_Q4_LLOYD,
+        Q4_QT_ENGRAM_P4K_Q4_SYM,
+        Q4_QT_ENGRAM_P4K_I8
+    };
+    const int32_t hist[28] = {
+        11, 22, 33, 44, 101, 202, 303, 404, 505, 606, 707, 808,
+        128000, 128001, 128002, 128003, 128004, 128005, 128006, 128007,
+        (int32_t)Q4_TOK_ENDOFTEXT, 760, 314, 9338, 369, 42, 77, 99
+    };
+
+    for (int qi = 0; qi < 3; qi++) {
+        if (!test9_qtype_case(qtypes[qi], hist)) return false;
+    }
+
+    /* 9c. V7 2-plane int8row embed_tokens live hot-pin 0-ULP parity in engram_ufs.c */
+    if (!test9_v7_2plane_case()) return false;
+
+    printf("[PASS] test9_live_engram_ufs_async_and_v7_2plane: Q4_LLOYD/Q4_SYM/P4K_I8 live PLE LRU + "
+           "q4_engram_async + Q4WS warmseed + V7 2-plane int8row embed hotpin all 0-ULP & 0 UFS on hits\n");
+    return true;
+}
+
+/* =========================================================================
+ * Test 10: Concurrent 8-Thread TSan Stress on Live `engram_ufs` +
+ *          `q4_engram_async` (Heavy Eviction + Shrink/Regrow + Warm-Seed)
+ * ========================================================================= */
+
+typedef struct live_tsan_ctx {
+    q4_engram_ctx_t   *eg;
+    q4_engram_async_t *ea;
+    const float       *ref_table; /* [n_rows * 128] exact ground truth */
+    uint64_t           n_rows;
+    const char        *ws_path;
+    _Atomic int        stop;
+    _Atomic uint64_t   ops;
+    _Atomic uint64_t   corrupt;
+} live_tsan_ctx_t;
+
+typedef struct live_tsan_arg {
+    live_tsan_ctx_t *ctx;
+    int              tid;
+} live_tsan_arg_t;
+
+static void *live_tsan_worker(void *arg) {
+    live_tsan_arg_t *ta = (live_tsan_arg_t *)arg;
+    live_tsan_ctx_t *c  = ta->ctx;
+    uint64_t rng = 0x13579BDF2468ACE0ULL ^ ((uint64_t)(ta->tid + 1) * 0x9E3779B97F4A7C15ULL);
+
+    if (ta->tid == 7) {
+        /* Mutator thread: repeatedly shrink-to-0B, regrow 1 MiB, and warm-seed */
+        for (int cyc = 0; cyc < 16 && !atomic_load_explicit(&c->stop, memory_order_acquire); cyc++) {
+            (void)q4_engram_shrink_lru_to_zero(c->eg);
+            usleep(300);
+            if (q4_engram_set_cache_mb(c->eg, 1u) == 0) {
+                (void)q4_engram_load_warmseed_file(c->eg, c->ws_path);
+            }
+            usleep(600);
+        }
+        return NULL;
+    }
+
+    float out_rows[16u * Q4_ENGRAM_P4K_ROW_DIM];
+    float out_tok[Q4_PLE_TOTAL_DIM];
+    uint64_t rids[16];
+
+    while (!atomic_load_explicit(&c->stop, memory_order_acquire)) {
+        if (ta->tid < 3) {
+            /* Direct sync reads across full table (forces heavy 8-way eviction in 1 MiB slab!) */
+            for (int k = 0; k < 16; k++) {
+                rids[k] = xorshift64(&rng) % c->n_rows;
+            }
+            if (q4_engram_read_rows_sync(c->eg, rids, 16u, out_rows, NULL) == 0) {
+                for (int k = 0; k < 16; k++) {
+                    if (memcmp(out_rows + (size_t)k * Q4_ENGRAM_P4K_ROW_DIM,
+                               c->ref_table + rids[k] * Q4_ENGRAM_P4K_ROW_DIM,
+                               Q4_ENGRAM_P4K_ROW_DIM * sizeof(float)) != 0) {
+                        atomic_fetch_add_explicit(&c->corrupt, 1ULL, memory_order_relaxed);
+                    }
+                }
+                atomic_fetch_add_explicit(&c->ops, 16ULL, memory_order_relaxed);
+            } else {
+                atomic_fetch_add_explicit(&c->corrupt, 1ULL, memory_order_relaxed);
+            }
+        } else if (ta->tid < 5) {
+            /* Async PLE token prefetch via engram_ufs worker pool */
+            int32_t win[3];
+            win[0] = (int32_t)(xorshift64(&rng) % 4096ULL);
+            win[1] = (int32_t)(xorshift64(&rng) % 4096ULL);
+            win[2] = (int32_t)(xorshift64(&rng) % 4096ULL);
+            uint64_t exp_r[Q4_PLE_TOTAL_HEADS];
+            q4_engram_hash_token(c->eg, win[0], win[1], win[2], exp_r);
+            int jid = q4_engram_prefetch_async(c->eg, win, 3u, 2u, 1u, out_tok, NULL);
+            if (jid >= 0 && q4_engram_wait(c->eg, jid) == 0) {
+                for (uint32_t h = 0u; h < Q4_PLE_TOTAL_HEADS; h++) {
+                    uint64_t rid = exp_r[h] % c->n_rows;
+                    if (memcmp(out_tok + (size_t)h * Q4_ENGRAM_P4K_ROW_DIM,
+                               c->ref_table + rid * Q4_ENGRAM_P4K_ROW_DIM,
+                               Q4_ENGRAM_P4K_ROW_DIM * sizeof(float)) != 0) {
+                        atomic_fetch_add_explicit(&c->corrupt, 1ULL, memory_order_relaxed);
+                    }
+                }
+                atomic_fetch_add_explicit(&c->ops, Q4_PLE_TOTAL_HEADS, memory_order_relaxed);
+            }
+        } else {
+            /* Lock-free async lookahead pool (`q4_engram_async_t`) probing shared live PLE LRU */
+            int32_t t_m2 = (int32_t)(xorshift64(&rng) % 4096ULL);
+            int32_t t_m1 = (int32_t)(xorshift64(&rng) % 4096ULL);
+            int32_t t0   = (int32_t)(xorshift64(&rng) % 4096ULL);
+            uint64_t exp_r[Q4_PLE_TOTAL_HEADS];
+            q4_engram_hash_token(c->eg, t_m2, t_m1, t0, exp_r);
+            uint64_t tk = 0ULL;
+            int src = q4_engram_async_submit_speculative(c->ea, t_m2, t_m1, &t0, 1u, &tk);
+            if (src == Q4_ENGRAM_ASYNC_OK) {
+                if (q4_engram_async_collect(c->ea, tk, out_tok, Q4_PLE_TOTAL_DIM) == Q4_ENGRAM_ASYNC_OK) {
+                    for (uint32_t h = 0u; h < Q4_PLE_TOTAL_HEADS; h++) {
+                        uint64_t rid = exp_r[h] % c->n_rows;
+                        if (memcmp(out_tok + (size_t)h * Q4_ENGRAM_P4K_ROW_DIM,
+                                   c->ref_table + rid * Q4_ENGRAM_P4K_ROW_DIM,
+                                   Q4_ENGRAM_P4K_ROW_DIM * sizeof(float)) != 0) {
+                            atomic_fetch_add_explicit(&c->corrupt, 1ULL, memory_order_relaxed);
+                        }
+                    }
+                    atomic_fetch_add_explicit(&c->ops, Q4_PLE_TOTAL_HEADS, memory_order_relaxed);
+                } else {
+                    atomic_fetch_add_explicit(&c->corrupt, 1ULL, memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool test10_live_concurrent_tsan_stress(void) {
+    char p_q4[160], p_ws[160];
+    snprintf(p_q4, sizeof(p_q4), "/tmp/test_live_tsan_%d.q4e2", (int)getpid());
+    snprintf(p_ws, sizeof(p_ws), "/tmp/test_live_tsan_%d.q4ws", (int)getpid());
+
+    /* 16,000 Q4_LLOYD rows (> 14,168-row 1 MiB Q4 LRU cap -> forces continuous 8-way eviction!) */
+    const uint64_t n_rows = 16000ULL;
+    bool ok = true;
+    float             *ref_table = NULL;
+    q4_engram_ctx_t   *eg        = NULL;
+    q4_engram_async_t *ea        = NULL;
+
+    q4_engram_q4e2_header_t hdr;
+    CHECK_GOTO(write_synthetic_q4e2_file(p_q4, Q4_QT_ENGRAM_P4K_Q4_LLOYD, n_rows, true, &hdr), cleanup,
+               "write 16000-row Q4E2 failed");
+
+    uint32_t ws_ids[512];
+    for (uint32_t i = 0u; i < 512u; i++) ws_ids[i] = i * 29u;
+    CHECK_GOTO(q4_warmseed_v1_write_file(p_ws, ws_ids, 512u) == Q4_HOTPIN_OK, cleanup, "write tsan Q4WS failed");
+
+    /* Compute exact ground-truth FP32 table once */
+    ref_table = (float *)malloc((size_t)n_rows * Q4_ENGRAM_P4K_ROW_DIM * sizeof(float));
+    CHECK_GOTO(ref_table != NULL, cleanup, "oom");
+    for (uint64_t r = 0ULL; r < n_rows; r++) {
+        uint8_t raw[Q4_ENGRAM_P4K_Q4_ROW_BYTES];
+        uint16_t sc = 0u;
+        synth_q4e2_row_pattern(r, Q4_ENGRAM_P4K_Q4_ROW_BYTES, raw, &sc);
+        CHECK_GOTO(q4_hotpin_dequant_row(Q4_QT_ENGRAM_P4K_Q4_LLOYD, raw, sc, hdr.lut16,
+                                         ref_table + r * Q4_ENGRAM_P4K_ROW_DIM) == Q4_HOTPIN_OK, cleanup,
+                   "ref dequant failed");
+    }
+
+    eg = q4_engram_open(p_q4, 4);
+    CHECK_GOTO(eg != NULL && q4_engram_set_cache_mb(eg, 1u) == 0, cleanup, "open+1MiB failed");
+    CHECK_GOTO(q4_engram_load_warmseed_file(eg, p_ws) == 512, cleanup, "initial tsan warmseed failed");
+
+    q4_engram_async_cfg_t acfg;
+    q4_engram_async_cfg_default(&acfg);
+    acfg.ring_slots  = 16u;
+    acfg.num_workers = 2u;
+    ea = q4_engram_async_create(eg, &acfg);
+    CHECK_GOTO(ea != NULL, cleanup, "q4_engram_async_create failed");
+
+    live_tsan_ctx_t lctx;
+    lctx.eg        = eg;
+    lctx.ea        = ea;
+    lctx.ref_table = ref_table;
+    lctx.n_rows    = n_rows;
+    lctx.ws_path   = p_ws;
+    atomic_init(&lctx.stop, 0);
+    atomic_init(&lctx.ops, 0ULL);
+    atomic_init(&lctx.corrupt, 0ULL);
+
+    pthread_t th[8];
+    live_tsan_arg_t args[8];
+    int created = 0;
+    for (int t = 0; t < 8; t++) {
+        args[t].ctx = &lctx;
+        args[t].tid = t;
+        if (pthread_create(&th[t], NULL, live_tsan_worker, &args[t]) != 0) {
+            atomic_store_explicit(&lctx.stop, 1, memory_order_release);
+            for (int j = 0; j < created; j++) pthread_join(th[j], NULL);
+            CHECK_GOTO(false, cleanup, "pthread_create failed");
+        }
+        created++;
+    }
+    /* Wait for mutator thread (tid=7) to finish all 16 shrink/regrow/warmseed cycles */
+    pthread_join(th[7], NULL);
+    atomic_store_explicit(&lctx.stop, 1, memory_order_release);
+    for (int t = 0; t < 7; t++) {
+        pthread_join(th[t], NULL);
+    }
+
+    const uint64_t total_ops = atomic_load(&lctx.ops);
+    const uint64_t corrupt   = atomic_load(&lctx.corrupt);
+    q4_engram_lru_stats_t lst;
+    q4_engram_get_lru_stats(eg, &lst);
+    CHECK_GOTO(corrupt == 0ULL && total_ops > 1000ULL, cleanup,
+               "live TSan stress failed: ops=%llu corrupt=%llu",
+               (unsigned long long)total_ops, (unsigned long long)corrupt);
+
+    printf("[PASS] test10_live_concurrent_tsan_stress: 7 readers (sync+prefetch+async) + 1 shrink/regrow/warmseed "
+           "mutator across 16K rows in 1 MiB LRU -> ops=%llu corrupt=0 hits=%llu misses=%llu\n",
+           (unsigned long long)total_ops, (unsigned long long)lst.hits, (unsigned long long)lst.misses);
+
+cleanup:
+    if (ea) q4_engram_async_destroy(ea);
+    if (eg) q4_engram_close(eg);
+    free(ref_table);
+    unlink(p_ws);
+    unlink(p_q4);
+    return ok;
+}
+#endif /* !Q4_HOTPIN_STANDALONE_ONLY */
+
+/* =========================================================================
  * Main Entry Point
  * ========================================================================= */
 
@@ -2015,6 +2770,11 @@ int main(int argc, char **argv) {
     } else {
         fprintf(stderr, ">>> FAILED: test7_real_data_parity\n");
     }
+    run_test("test8_q4ws_warmseed_fail_closed",   test8_q4ws_warmseed_fail_closed);
+#ifndef Q4_HOTPIN_STANDALONE_ONLY
+    run_test("test9_live_engram_ufs_async_and_v7_2plane", test9_live_engram_ufs_async_and_v7_2plane);
+    run_test("test10_live_concurrent_tsan_stress",        test10_live_concurrent_tsan_stress);
+#endif
 
     printf("SUMMARY: %d passed, %d failed\n", g_tests_passed, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

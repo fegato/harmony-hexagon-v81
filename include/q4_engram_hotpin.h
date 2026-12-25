@@ -70,6 +70,30 @@ extern "C" {
 #define Q4_PLE_LRU_BUDGET_12GB_DEFAULT    (32ULL * 1024ULL * 1024ULL) /* 32 MiB (~453.4K Q4 rows) */
 #define Q4_PLE_LRU_BUDGET_16GB_DEFAULT    (64ULL * 1024ULL * 1024ULL) /* 64 MiB (~906.9K Q4 rows) */
 
+#define Q4_PLE_LRU_MIN_BUDGET_MB          0u
+#define Q4_PLE_LRU_MAX_BUDGET_MB          256u
+#define Q4_PLE_LRU_DEFAULT_8GB_MB         16u
+#define Q4_PLE_LRU_DEFAULT_12GB_MB        64u
+
+/* Canonical Q4WS v1 Warm-Seed Binary Format (16-byte little-endian header):
+ *   [0..3]   magic         = "Q4WS" (0x53573451u LE)
+ *   [4..7]   version       = 1u
+ *   [8..11]  count         = number of uint32_t LE PLE row_ids immediately following header
+ *   [12..15] payload_crc32 = IEEE-802.3 CRC32 over payload bytes[0 .. count*4 - 1]
+ * Exact file size MUST equal 16 + count * 4 (fail-closed on truncation, trailing
+ * bytes, CRC32 mismatch, count > Q4_WARMSEED_MAX_COUNT, or any OOB row_id). */
+#define Q4_WARMSEED_MAGIC                 0x53573451u /* "Q4WS" LE */
+#define Q4_WARMSEED_VERSION               1u
+#define Q4_WARMSEED_HEADER_BYTES          16u
+#define Q4_WARMSEED_MAX_COUNT             4194304u    /* 4M row_ids max (16 MiB cap) */
+
+typedef struct q4_warmseed_v1_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t payload_crc32;
+} q4_warmseed_v1_header_t;
+
 #define Q4_EMBED_HOTPIN_BUDGET_4MB        (4ULL  * 1024ULL * 1024ULL)
 #define Q4_EMBED_HOTPIN_BUDGET_8MB        (8ULL  * 1024ULL * 1024ULL)
 #define Q4_EMBED_HOTPIN_BUDGET_16MB       (16ULL * 1024ULL * 1024ULL)
@@ -171,6 +195,7 @@ typedef struct q4_ple_row_lru_stats {
     bool     is_shrunk;             /* True iff n_sets == 0 && live_total_bytes == 0 */
     bool     backing_file_open;
     bool     using_mmap;
+    bool     warmseed_loaded;       /* True iff a Q4WS v1 warm-seed loaded into live slab */
 } q4_ple_row_lru_stats_t;
 
 /* Scoped read-guard for synchronized O(1) 8-way tag probing & dequant without
@@ -190,6 +215,12 @@ typedef struct q4_ple_row_lru_read_guard {
 
 void              q4_ple_row_lru_cfg_default(q4_ple_row_lru_cfg_t *cfg);
 void              q4_ple_row_lru_cfg_for_ram_tier(q4_ple_row_lru_cfg_t *cfg, uint32_t total_ram_mb);
+
+/* Live production tier default MiB: 16 MiB on <= 8 GB, 64 MiB on >= 12 GB. */
+uint32_t          q4_engram_lru_default_mb(uint32_t total_ram_mb);
+
+/* Lock-free O(1) active check (true iff elastic slab has n_sets > 0 and is not shrinking). */
+bool              q4_ple_row_lru_is_active(const q4_ple_row_lru_t *lru);
 
 /* Compute exact single-VMA page-aligned capacity (n_sets * 8) fitting <= budget_bytes. */
 uint32_t          q4_ple_row_lru_estimate_capacity(uint32_t qtype,
@@ -228,6 +259,16 @@ uint32_t           q4_ple_row_lru_lookup_batch_fp32(q4_ple_row_lru_t *lru,
                                                     float *out_fp32,
                                                     uint8_t *out_hit_flags);
 
+/* Thread-safe batched O(1) raw lookup holding ONE slab_shard rdlock for all n_rows
+ * (writes raw_bytes at out_raw + i * raw_stride and FP16 scale at out_scales[i]). */
+uint32_t           q4_ple_row_lru_lookup_batch_raw(q4_ple_row_lru_t *lru,
+                                                   const uint64_t *row_ids,
+                                                   uint32_t n_rows,
+                                                   uint8_t *out_raw,
+                                                   uint32_t raw_stride,
+                                                   uint16_t *out_scales,
+                                                   uint8_t *out_hit_flags);
+
 /* Direct Qwen4 Layer-1 16-head PLE lookup for token context (t_m2, t_m1, t_0):
  * computes exact 64-bit PLE row_ids[16], probes all 16 heads in one shard rdlock,
  * dequantizes hits 0-ULP into out_fp32_2048[h*128..], and writes 16-bit hit mask
@@ -264,6 +305,16 @@ int64_t            q4_ple_row_lru_warm_seed_rows(q4_ple_row_lru_t *lru,
 int64_t            q4_ple_row_lru_warm_seed_tokens(q4_ple_row_lru_t *lru,
                                                    const int32_t *token_stream,
                                                    size_t n_tokens);
+
+/* Canonical Q4WS v1 binary warm-seed writer & strict fail-closed loader.
+ * Loader validates header magic/version, exact file length, IEEE-802.3 CRC32,
+ * and EVERY row_id < n_rows_active BEFORE mutating any LRU slot. */
+int                q4_warmseed_v1_write_file(const char *path,
+                                             const uint32_t *row_ids,
+                                             uint32_t count);
+
+int64_t            q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
+                                                     const char *q4ws_path);
 
 /* Scoped read-guard (100% TSan-safe & TOCTOU-free O(1) 8-way read-only lookup). */
 bool               q4_ple_row_lru_read_begin(const q4_ple_row_lru_t *lru,
@@ -456,6 +507,65 @@ bool               q4_embed_hotpin_contains(const q4_embed_hotpin_t *eh, uint32_
 void               q4_embed_hotpin_get_stats(const q4_embed_hotpin_t *eh,
                                              q4_embed_hotpin_stats_t *out);
 void               q4_embed_hotpin_reset_counters(q4_embed_hotpin_t *eh);
+
+/* =========================================================================
+ * Component 3: Live `engram_ufs` Production Integration Bridge
+ *              (Implemented in src/engram_ufs.c; supports V6/V8 Q4E2 Q4_LLOYD/
+ *               Q4_SYM/I8 PLE LRU AND V7 2-plane int8row / BF16/F16 embed_tokens)
+ * ========================================================================= */
+
+struct q4_engram_ctx;
+
+typedef struct q4_engram_lru_stats {
+    uint64_t hits;                /* Live PLE LRU hits (0 UFS pread syscalls) */
+    uint64_t misses;              /* Live PLE LRU misses */
+    double   hit_rate;            /* hits / (hits + misses), 0.0 when 0 lookups */
+    uint64_t bytes_resident;      /* Live PLE LRU resident VMA bytes (0 when disabled) */
+    uint64_t warmseed_rows;       /* Rows pre-populated via Q4WS v1 warm-seed */
+    bool     warmseed_loaded;     /* True iff a Q4WS v1 warm-seed is resident */
+    uint32_t capacity_rows;       /* Active 8-way slot capacity (0 when disabled) */
+    uint32_t used_rows;           /* Currently populated valid rows */
+    uint32_t ways;                /* 8 for 8-way packed-nibble LRU (0 when disabled) */
+    uint32_t qtype;               /* Backing Q4E2 qtype */
+    uint64_t evictions;           /* Exact 8-way LRU evictions */
+    uint64_t embd_hits;           /* Optional embed_tokens hot-pin hits */
+    uint64_t embd_misses;         /* Optional embed_tokens hot-pin misses */
+    uint64_t embd_bytes_resident; /* Optional embed_tokens hot-pin resident bytes */
+} q4_engram_lru_stats_t;
+
+/* Enable default elastic PLE LRU budget on `ctx` (16 MiB <= 8 GB, 64 MiB >= 12 GB). */
+int                q4_engram_enable_default_lru(struct q4_engram_ctx *ctx,
+                                                uint32_t total_ram_mb);
+
+/* Fail-closed Q4WS v1 warm-seed loader into `ctx`'s live elastic PLE LRU. */
+int64_t            q4_engram_load_warmseed_file(struct q4_engram_ctx *ctx,
+                                                const char *q4ws_path);
+
+/* Reclaim 100% of live PLE LRU resident bytes immediately (0 B resident). */
+uint64_t           q4_engram_shrink_lru_to_zero(struct q4_engram_ctx *ctx);
+
+/* Read clean V8 live cache statistics (`hits`, `misses`, `hit_rate`,
+ * `bytes_resident`, `warmseed_loaded`, plus optional embed hot-pin counters). */
+void               q4_engram_get_lru_stats(const struct q4_engram_ctx *ctx,
+                                           q4_engram_lru_stats_t *out);
+
+/* Access underlying `q4_ple_row_lru_t` handle attached to a Q4E2 `q4_engram_ctx` (or NULL). */
+q4_ple_row_lru_t  *q4_engram_get_ple_lru(struct q4_engram_ctx *ctx);
+
+/* Batched single-rdlock raw cache probe for `q4_engram_async.c` lookahead pool. */
+uint32_t           q4_engram_cache_probe_batch_raw(struct q4_engram_ctx *ctx,
+                                                   const uint64_t *row_ids,
+                                                   uint32_t n_rows,
+                                                   uint8_t *out_raw,
+                                                   uint32_t raw_stride,
+                                                   uint16_t *out_scales,
+                                                   uint8_t *out_hit_flags);
+
+/* Enable/disable optional elastic `q4_embed_hotpin_t` on attached `token_embd`
+ * (supports BF16, F16, and V7 2-plane int8row; 0 disables cleanly). */
+int                q4_engram_set_embed_hotpin_mb(struct q4_engram_ctx *ctx,
+                                                 uint32_t cache_mb,
+                                                 const q4_hotpin_priority_t *prio_opt);
 
 #ifdef __cplusplus
 }

@@ -152,6 +152,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/thermal_guard.c"
     "${SCRIPT_DIR}/engram_ufs.c"
     "${SCRIPT_DIR}/q4_engram_async.c"
+    "${SCRIPT_DIR}/q4_engram_hotpin.c"
     "${SCRIPT_DIR}/tier2_neon.c"
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
     "${SCRIPT_DIR}/tier2_gpu_vk.c"
@@ -238,6 +239,14 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_spec_wave" "${SW_DSP_OBJ}" "${SW_HOST_OBJ}" "${SW_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${SW_DSP_OBJ}" "${SW_HOST_OBJ}" "${SW_TEST_OBJ}" -o "${BUILD_DIR}/test_spec_wave.tmp.$$" -pthread -lm
                 mv -f "${BUILD_DIR}/test_spec_wave.tmp.$$" "${BUILD_DIR}/test_spec_wave"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_engram_hotpin.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_engram_hotpin.c" "${CFLAGS[@]}"
+            HP_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_engram_hotpin" "${CORE_OBJS[@]}" "${HP_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${HP_TEST_OBJ}" -o "${BUILD_DIR}/test_engram_hotpin.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_engram_hotpin.tmp.$$" "${BUILD_DIR}/test_engram_hotpin"
             fi
         fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"

@@ -107,6 +107,29 @@ static inline uint32_t hp_rd_u32_le(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static inline void hp_wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static int hp_pwrite_full(int fd, const void *buf, size_t nbytes, uint64_t offset) {
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t done = 0u;
+    while (done < nbytes) {
+        if (offset > UINT64_MAX - (uint64_t)done) return Q4_HOTPIN_ERR_IO;
+        ssize_t w = pwrite(fd, src + done, nbytes - done, (off_t)(offset + (uint64_t)done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return Q4_HOTPIN_ERR_IO;
+        }
+        if (w == 0) return Q4_HOTPIN_ERR_IO;
+        done += (size_t)w;
+    }
+    return Q4_HOTPIN_OK;
+}
+
 static inline uint64_t hp_hash_u64(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
@@ -582,6 +605,7 @@ struct q4_ple_row_lru {
     _Atomic uint64_t              stat_last_shrink_lock_ns;
     _Atomic uint64_t              stat_last_shrink_ns;
     _Atomic uint64_t              stat_last_regrow_ns;
+    _Atomic bool                  warmseed_loaded;
 };
 
 static bool ple_compute_vma_layout(uint32_t row_bytes,
@@ -594,16 +618,19 @@ static bool ple_compute_vma_layout(uint32_t row_bytes,
     if (cap > SIZE_MAX / (size_t)row_bytes) return false;
     if (cap > SIZE_MAX / sizeof(uint64_t)) return false;
 
+    size_t data_b  = cap * (size_t)row_bytes;
     size_t tag_b   = cap * sizeof(uint64_t);
     size_t scale_b = cap * sizeof(uint16_t);
-    size_t data_b  = cap * (size_t)row_bytes;
 
-    size_t off_scales = 0u, off_data = 0u, raw_tot = 0u, vma_tot = 0u;
-    if (!hp_align_up_checked(tag_b, 64u, &off_scales)) return false;
+    /* Place data at offset 0 (page-aligned -> 128B-aligned for NEON ldp/vld1q),
+     * followed by tags (512B-aligned, 0 pad) and scales (64B-aligned, 0 pad):
+     * exact 74 B/slot Q4 (906,872 rows @ 64 MiB) & 138 B/slot I8 (486,296 rows @ 64 MiB). */
+    size_t off_tags = 0u, off_scales = 0u, raw_tot = 0u, vma_tot = 0u;
+    if (!hp_align_up_checked(data_b, 64u, &off_tags)) return false;
+    if (off_tags > SIZE_MAX - tag_b) return false;
+    if (!hp_align_up_checked(off_tags + tag_b, 16u, &off_scales)) return false;
     if (off_scales > SIZE_MAX - scale_b) return false;
-    if (!hp_align_up_checked(off_scales + scale_b, 128u, &off_data)) return false;
-    if (off_data > SIZE_MAX - data_b) return false;
-    raw_tot = off_data + data_b;
+    raw_tot = off_scales + scale_b;
 
     if (page_align) {
         if (!hp_align_up_checked(raw_tot, page_sz, &vma_tot)) return false;
@@ -612,9 +639,9 @@ static bool ple_compute_vma_layout(uint32_t row_bytes,
     }
 
     if (out) {
-        out->off_tags   = 0u;
+        out->off_data   = 0u;
+        out->off_tags   = off_tags;
         out->off_scales = off_scales;
-        out->off_data   = off_data;
         out->raw_total  = raw_tot;
         out->vma_total  = vma_tot;
     }
@@ -684,6 +711,17 @@ void q4_ple_row_lru_cfg_for_ram_tier(q4_ple_row_lru_cfg_t *cfg, uint32_t total_r
     } else {
         cfg->budget_bytes = Q4_PLE_LRU_BUDGET_8GB_DEFAULT;
     }
+}
+
+uint32_t q4_engram_lru_default_mb(uint32_t total_ram_mb) {
+    /* 16 MiB default on <= 8 GB phones (or unknown/small RAM); 64 MiB on >= 12 GB (~11,500 MiB MemTotal). */
+    return (total_ram_mb >= 11500u) ? Q4_PLE_LRU_DEFAULT_12GB_MB : Q4_PLE_LRU_DEFAULT_8GB_MB;
+}
+
+bool q4_ple_row_lru_is_active(const q4_ple_row_lru_t *lru) {
+    if (!lru) return false;
+    return (atomic_load_explicit(&lru->shrinking, memory_order_acquire) == 0u &&
+            atomic_load_explicit(&lru->n_sets_fast, memory_order_acquire) > 0u);
 }
 
 uint32_t q4_ple_row_lru_estimate_capacity(uint32_t qtype,
@@ -813,6 +851,7 @@ static int ple_lru_init_common(q4_ple_row_lru_t *lru,
     atomic_init(&lru->stat_last_shrink_lock_ns, 0ULL);
     atomic_init(&lru->stat_last_shrink_ns, 0ULL);
     atomic_init(&lru->stat_last_regrow_ns, 0ULL);
+    atomic_init(&lru->warmseed_loaded, false);
     return Q4_HOTPIN_OK;
 }
 
@@ -1120,6 +1159,53 @@ uint32_t q4_ple_row_lru_lookup_batch_fp32(q4_ple_row_lru_t *lru,
     return hits;
 }
 
+uint32_t q4_ple_row_lru_lookup_batch_raw(q4_ple_row_lru_t *lru,
+                                         const uint64_t *row_ids,
+                                         uint32_t n_rows,
+                                         uint8_t *out_raw,
+                                         uint32_t raw_stride,
+                                         uint16_t *out_scales,
+                                         uint8_t *out_hit_flags) {
+    if (!lru || !row_ids || !out_raw || !out_scales || !out_hit_flags ||
+        n_rows == 0u || raw_stride < lru->row_bytes) {
+        if (out_hit_flags && n_rows > 0u) memset(out_hit_flags, 0, n_rows);
+        return 0u;
+    }
+    if (Q4_HP_UNLIKELY(atomic_load_explicit(&lru->shrinking, memory_order_acquire) != 0u ||
+                       atomic_load_explicit(&lru->n_sets_fast, memory_order_acquire) == 0u)) {
+        memset(out_hit_flags, 0, n_rows);
+        atomic_fetch_add_explicit(&lru->stat_misses, (uint64_t)n_rows, memory_order_relaxed);
+        return 0u;
+    }
+
+    const uint32_t shard = hp_thread_shard();
+    (void)pthread_rwlock_rdlock(&lru->slab_shards[shard].rw);
+
+    uint32_t hits = 0u;
+    if (Q4_HP_LIKELY(lru->slab.n_sets > 0u && lru->slab.tags != NULL)) {
+        for (uint32_t i = 0u; i < n_rows; i++) {
+            uint64_t rid = row_ids[i];
+            uint16_t sc  = 0u;
+            if (rid < lru->hdr.n_rows_active &&
+                ple_get_locked_shard(lru, rid, out_raw + (size_t)i * (size_t)raw_stride, &sc)) {
+                out_scales[i]    = sc;
+                out_hit_flags[i] = 1u;
+                hits++;
+            } else {
+                out_scales[i]    = 0u;
+                out_hit_flags[i] = 0u;
+            }
+        }
+    } else {
+        memset(out_hit_flags, 0, n_rows);
+    }
+
+    (void)pthread_rwlock_unlock(&lru->slab_shards[shard].rw);
+    atomic_fetch_add_explicit(&lru->stat_hits, (uint64_t)hits, memory_order_relaxed);
+    atomic_fetch_add_explicit(&lru->stat_misses, (uint64_t)(n_rows - hits), memory_order_relaxed);
+    return hits;
+}
+
 uint32_t q4_ple_row_lru_lookup_token_ple_fp32(q4_ple_row_lru_t *lru,
                                               int32_t t_m2,
                                               int32_t t_m1,
@@ -1349,6 +1435,171 @@ int64_t q4_ple_row_lru_warm_seed_tokens(q4_ple_row_lru_t *lru,
     return seeded;
 }
 
+_Static_assert(sizeof(q4_warmseed_v1_header_t) == Q4_WARMSEED_HEADER_BYTES,
+               "q4_warmseed_v1_header_t must be exactly 16 bytes");
+
+int q4_warmseed_v1_write_file(const char *path,
+                              const uint32_t *row_ids,
+                              uint32_t count) {
+    if (!path || !path[0] || (count > 0u && !row_ids) || count > Q4_WARMSEED_MAX_COUNT) {
+        return Q4_HOTPIN_ERR_ARG;
+    }
+
+    const size_t payload_bytes = (size_t)count * sizeof(uint32_t);
+    uint8_t *payload = NULL;
+    uint32_t crc = 0u;
+    if (payload_bytes > 0u) {
+        payload = (uint8_t *)malloc(payload_bytes);
+        if (!payload) return Q4_HOTPIN_ERR_OOM;
+        for (uint32_t i = 0u; i < count; i++) {
+            hp_wr_u32_le(payload + (size_t)i * sizeof(uint32_t), row_ids[i]);
+        }
+        crc = q4_hotpin_crc32(payload, payload_bytes);
+    }
+
+    uint8_t hdr_buf[Q4_WARMSEED_HEADER_BYTES];
+    hp_wr_u32_le(hdr_buf + 0u,  Q4_WARMSEED_MAGIC);
+    hp_wr_u32_le(hdr_buf + 4u,  Q4_WARMSEED_VERSION);
+    hp_wr_u32_le(hdr_buf + 8u,  count);
+    hp_wr_u32_le(hdr_buf + 12u, crc);
+
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd < 0) {
+        free(payload);
+        return Q4_HOTPIN_ERR_IO;
+    }
+
+    int rc = hp_pwrite_full(fd, hdr_buf, sizeof(hdr_buf), 0ULL);
+    if (rc == Q4_HOTPIN_OK && payload_bytes > 0u) {
+        rc = hp_pwrite_full(fd, payload, payload_bytes, (uint64_t)sizeof(hdr_buf));
+    }
+    if (close(fd) != 0 && rc == Q4_HOTPIN_OK) {
+        rc = Q4_HOTPIN_ERR_IO;
+    }
+    free(payload);
+    return rc;
+}
+
+int64_t q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
+                                          const char *q4ws_path) {
+    if (!lru || !q4ws_path || !q4ws_path[0]) {
+        return Q4_HOTPIN_ERR_ARG;
+    }
+
+    int fd = open(q4ws_path, O_RDONLY);
+    if (fd < 0) {
+        return Q4_HOTPIN_ERR_IO;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)Q4_WARMSEED_HEADER_BYTES) {
+        close(fd);
+        return Q4_HOTPIN_ERR_FORMAT;
+    }
+
+    uint8_t hdr_buf[Q4_WARMSEED_HEADER_BYTES];
+    int rc = hp_pread_full(fd, hdr_buf, sizeof(hdr_buf), 0ULL);
+    hp_fadvise_dontneed(fd, 0ULL, (uint64_t)sizeof(hdr_buf));
+    if (rc != Q4_HOTPIN_OK) {
+        close(fd);
+        return rc;
+    }
+
+    const uint32_t magic         = hp_rd_u32_le(hdr_buf + 0u);
+    const uint32_t version       = hp_rd_u32_le(hdr_buf + 4u);
+    const uint32_t count         = hp_rd_u32_le(hdr_buf + 8u);
+    const uint32_t payload_crc32 = hp_rd_u32_le(hdr_buf + 12u);
+
+    if (magic != Q4_WARMSEED_MAGIC ||
+        version != Q4_WARMSEED_VERSION ||
+        count > Q4_WARMSEED_MAX_COUNT) {
+        close(fd);
+        return Q4_HOTPIN_ERR_FORMAT;
+    }
+
+    const uint64_t payload_bytes_u64 = (uint64_t)count * (uint64_t)sizeof(uint32_t);
+    const uint64_t expected_size     = (uint64_t)Q4_WARMSEED_HEADER_BYTES + payload_bytes_u64;
+    if ((uint64_t)st.st_size != expected_size) {
+        close(fd);
+        return Q4_HOTPIN_ERR_FORMAT;
+    }
+
+    if (count == 0u) {
+        close(fd);
+        return (payload_crc32 == 0u) ? 0 : Q4_HOTPIN_ERR_FORMAT;
+    }
+
+    const size_t payload_bytes = (size_t)payload_bytes_u64;
+    uint8_t *raw_payload = (uint8_t *)malloc(payload_bytes);
+    if (!raw_payload) {
+        close(fd);
+        return Q4_HOTPIN_ERR_OOM;
+    }
+
+    rc = hp_pread_full(fd, raw_payload, payload_bytes, (uint64_t)Q4_WARMSEED_HEADER_BYTES);
+    hp_fadvise_dontneed(fd, (uint64_t)Q4_WARMSEED_HEADER_BYTES, payload_bytes_u64);
+    close(fd);
+    if (rc != Q4_HOTPIN_OK) {
+        free(raw_payload);
+        return rc;
+    }
+
+    /* Fail-closed payload integrity check BEFORE decoding or touching LRU. */
+    if (q4_hotpin_crc32(raw_payload, payload_bytes) != payload_crc32) {
+        free(raw_payload);
+        return Q4_HOTPIN_ERR_FORMAT;
+    }
+
+    uint64_t *rids = (uint64_t *)malloc((size_t)count * sizeof(uint64_t));
+    if (!rids) {
+        free(raw_payload);
+        return Q4_HOTPIN_ERR_OOM;
+    }
+
+    /* Fail-closed strict bounds check across EVERY row_id BEFORE mutating any slot. */
+    const uint64_t n_active = lru->hdr.n_rows_active;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint64_t rid = (uint64_t)hp_rd_u32_le(raw_payload + (size_t)i * sizeof(uint32_t));
+        if (rid >= n_active || rid > Q4_PLE_TAG_ID_MASK) {
+            free(rids);
+            free(raw_payload);
+            return Q4_HOTPIN_ERR_FORMAT;
+        }
+        rids[i] = rid;
+    }
+    free(raw_payload);
+
+    if (lru->q4e2_fd < 0) {
+        free(rids);
+        return Q4_HOTPIN_ERR_STATE;
+    }
+
+    q4_ple_row_lru_stats_t st_pre;
+    q4_ple_row_lru_get_stats(lru, &st_pre);
+    if (st_pre.is_shrunk || st_pre.capacity_rows == 0u) {
+        free(rids);
+        return 0;
+    }
+
+    /* Warm-seed files are ranked hottest-first; cap to active slot capacity so
+     * colder tail entries never evict top-K hot entries during startup prefill. */
+    size_t seed_n = ((size_t)count > (size_t)st_pre.capacity_rows)
+                  ? (size_t)st_pre.capacity_rows
+                  : (size_t)count;
+
+    int64_t seeded = q4_ple_row_lru_warm_seed_rows(lru, rids, seed_n);
+    free(rids);
+    if (seeded > 0) {
+        q4_ple_row_lru_stats_t st_post;
+        q4_ple_row_lru_get_stats(lru, &st_post);
+        if (!st_post.is_shrunk && st_post.generation == st_pre.generation) {
+            atomic_store_explicit(&lru->warmseed_loaded, true, memory_order_release);
+        }
+    }
+    return seeded;
+}
+
 /* Scoped read-guard: 100% TSan-safe & TOCTOU-free O(1) 8-way read-only access
  * synchronized via set_stripes[set & (Q4_PLE_LRU_STRIPES - 1u)].mu (no per-call
  * rwlock acquisition and no LRU-nibble writes). */
@@ -1506,6 +1757,7 @@ uint64_t q4_ple_row_lru_shrink_ex(q4_ple_row_lru_t *lru, bool keep_vma_dontneed)
     lru->budget_bytes = 0ULL;
     lru->generation++;
     atomic_store_explicit(&lru->used_rows, 0u, memory_order_relaxed);
+    atomic_store_explicit(&lru->warmseed_loaded, false, memory_order_release);
     atomic_store_explicit(&lru->n_sets_fast, 0u, memory_order_release);
     atomic_store_explicit(&lru->shrinking, 0u, memory_order_release);
 
@@ -1597,6 +1849,7 @@ int q4_ple_row_lru_regrow(q4_ple_row_lru_t *lru, uint64_t new_budget_bytes) {
     lru->budget_bytes  = new_budget_bytes;
     lru->generation++;
     atomic_store_explicit(&lru->used_rows, 0u, memory_order_relaxed);
+    atomic_store_explicit(&lru->warmseed_loaded, false, memory_order_release);
     atomic_store_explicit(&lru->n_sets_fast, n_sets, memory_order_release);
     atomic_store_explicit(&lru->shrinking, 0u, memory_order_release);
 
@@ -1634,6 +1887,7 @@ void q4_ple_row_lru_get_stats(const q4_ple_row_lru_t *lru, q4_ple_row_lru_stats_
     out->is_shrunk         = (m->slab.n_sets == 0u && m->slab.vma_alloc_bytes == 0u);
     out->backing_file_open = (m->q4e2_fd >= 0);
     out->using_mmap        = m->use_mmap;
+    out->warmseed_loaded   = atomic_load_explicit(&m->warmseed_loaded, memory_order_acquire);
 
     (void)pthread_rwlock_unlock(&m->slab_shards[shard].rw);
 

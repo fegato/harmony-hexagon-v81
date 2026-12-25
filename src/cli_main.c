@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_engram_hotpin.h"
 #include "q4_v8_orchestrator.h"
 #include "q4_v8_endpoints.h"
 #include "cli_file_attach.h"
@@ -54,7 +55,9 @@ static void print_usage(const char *prog) {
         "  --kv-fmt auto|k8v4|int8|fp16 QSA KV cache format (default: auto)\n"
         "  --io-threads <N>            Expert O_DIRECT pread threads (default: 8)\n"
         "  --engram-threads <N>        Engram O_DIRECT pread threads (default: 8)\n"
-        "  --engram-cache-mb <N>       Bounded PLE/Engram LRU row cache MiB (def: 64; 0=0-RAM; alias: --ple-cache-mb)\n"
+        "  --engram-lru-mb <0..256>    Elastic 8-way PLE LRU MiB (def: 16 <=8GB / 64 >=12GB; 0=off; env HARMONY_ENGRAM_LRU_MB)\n"
+        "  --engram-cache-mb <0..256>  Alias for --engram-lru-mb (alias: --ple-cache-mb)\n"
+        "  --engram-warmseed <path>    Optional Q4WS v1 binary warm-seed file (fail-closed; env HARMONY_ENGRAM_WARMSEED)\n"
         "  --prefetch-experts <0..8>   Speculative cross-layer O_DIRECT prefetch (default: 0)\n"
         "  --prefill-cold-admit <0|1>  Admit unseen prefill (K>=32) experts at LRU tail (default: 1)\n"
         "  --layer-major <0|1>         Layer-major whole-prompt prefill (1x cold UFS read; def: 0)\n"
@@ -976,6 +979,7 @@ int main(int argc, char **argv) {
     bool v8_noise_gate_explicit = false, v8_noise_gate_val = false;
     bool v8_auto_notes_explicit = false, v8_auto_notes_val = false;
     const char *v8_notes_db = NULL;
+    const char *engram_warmseed_path = NULL;
     const char *prompt = NULL;
     const char *prompt_file = NULL;
     const char *attach_files[Q4_CLI_MAX_ATTACH_FILES];
@@ -1002,6 +1006,29 @@ int main(int argc, char **argv) {
     bool        cli_json_tools = false;
     const char *vis_dump_emb = NULL;
     bool use_color = isatty(STDOUT_FILENO) != 0;
+
+    /* Environment defaults for V8 live Engram PLE LRU & Q4WS v1 warm-seed (overridden by CLI flags). */
+    {
+        const char *env_lru_mb = getenv("HARMONY_ENGRAM_LRU_MB");
+        if (env_lru_mb && env_lru_mb[0]) {
+            char *endp = NULL;
+            errno = 0;
+            unsigned long mb = strtoul(env_lru_mb, &endp, 10);
+            if (!(env_lru_mb[0] >= '0' && env_lru_mb[0] <= '9') ||
+                errno == ERANGE || !endp || *endp != '\0' ||
+                mb > (unsigned long)Q4_PLE_LRU_MAX_BUDGET_MB) {
+                fprintf(stderr, "Invalid HARMONY_ENGRAM_LRU_MB='%s' (use 0..%u)\n",
+                        env_lru_mb, Q4_PLE_LRU_MAX_BUDGET_MB);
+                return 2;
+            }
+            ecfg.engram_cache_mb          = (uint32_t)mb;
+            ecfg.engram_cache_mb_explicit = true;
+        }
+        const char *env_ws = getenv("HARMONY_ENGRAM_WARMSEED");
+        if (env_ws && env_ws[0]) {
+            engram_warmseed_path = env_ws;
+        }
+    }
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1156,10 +1183,27 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "--io-threads") == 0) { NEED_ARG(); ecfg.io_threads = atoi(argv[++i]); }
         else if (strcmp(a, "--engram-threads") == 0) { NEED_ARG(); ecfg.engram_threads = atoi(argv[++i]); }
-        else if (strcmp(a, "--engram-cache-mb") == 0 || strcmp(a, "--ple-cache-mb") == 0) {
+        else if (strcmp(a, "--engram-lru-mb") == 0 ||
+                 strcmp(a, "--engram-cache-mb") == 0 ||
+                 strcmp(a, "--ple-cache-mb") == 0) {
             NEED_ARG();
-            ecfg.engram_cache_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+            const char *mv = argv[++i];
+            char *endp = NULL;
+            errno = 0;
+            unsigned long mb = strtoul(mv, &endp, 10);
+            if (!(mv[0] >= '0' && mv[0] <= '9') ||
+                errno == ERANGE || !endp || *endp != '\0' ||
+                mb > (unsigned long)Q4_PLE_LRU_MAX_BUDGET_MB) {
+                fprintf(stderr, "Invalid %s '%s' (use 0..%u)\n",
+                        a, mv, Q4_PLE_LRU_MAX_BUDGET_MB);
+                return 2;
+            }
+            ecfg.engram_cache_mb = (uint32_t)mb;
             ecfg.engram_cache_mb_explicit = true;
+        }
+        else if (strcmp(a, "--engram-warmseed") == 0) {
+            NEED_ARG();
+            engram_warmseed_path = argv[++i];
         }
         else if (strcmp(a, "--prefill-cold-admit") == 0) {
             NEED_ARG();
@@ -1695,6 +1739,22 @@ int main(int argc, char **argv) {
     if (mode_serve && !idle_power_explicit) {
         ecfg.idle_power_ms = 15000u; /* Tandem default in --serve (#72/#83); 0 in --bench */
     }
+    if (!ecfg.engram_cache_mb_explicit) {
+        q4_sys_info_t si_lru;
+        q4_read_sys_info(&si_lru);
+        uint32_t ram_mb = (si_lru.mem_total_mb > 0.0) ? (uint32_t)si_lru.mem_total_mb : 0u;
+        if (ecfg.ram_budget_mb > 0u) {
+            /* Respect explicit --ram-budget-mb: keep engram_cache_mb_explicit=false so
+             * q4_resolve_engram_cache_mb() applies P0-2 low-RAM tier clamping cleanly
+             * (8 MiB <= 4200 MB, 16 MiB <= 6500 MB, 64 MiB > 6500 MB). */
+            ecfg.engram_cache_mb = (ecfg.ram_budget_mb <= Q4_LOW_RAM_8GB_BUDGET_MB)
+                                 ? Q4_PLE_LRU_DEFAULT_8GB_MB
+                                 : q4_engram_lru_default_mb(ram_mb);
+        } else {
+            ecfg.engram_cache_mb          = q4_engram_lru_default_mb(ram_mb);
+            ecfg.engram_cache_mb_explicit = true;
+        }
+    }
     if ((ecfg.prefix_cache_dir && ecfg.prefix_cache_dir[0]) ||
         (ecfg.state_cache_dir && ecfg.state_cache_dir[0])) {
         q4_sys_info_t si;
@@ -1799,6 +1859,29 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (engram_warmseed_path && engram_warmseed_path[0]) {
+        q4_engram_ctx_t *eg = q4_engine_engram(eng);
+        if (eg && ecfg.engram_cache_mb > 0u) {
+            int64_t ws_rc = q4_engram_load_warmseed_file(eg, engram_warmseed_path);
+            if (ws_rc < 0) {
+                fprintf(stderr,
+                        "[q4-npu] WARN: rejected invalid/corrupt Q4WS warm-seed '%s' (rc=%lld); continuing with cold PLE LRU\n",
+                        engram_warmseed_path, (long long)ws_rc);
+            } else if (ecfg.verbose) {
+                q4_engram_lru_stats_t lst;
+                q4_engram_get_lru_stats(eg, &lst);
+                fprintf(stderr,
+                        "[q4-npu] engram-lru: Q4WS v1 warm-seed loaded %lld rows from '%s' (resident=%.2f MiB, cap=%u rows)\n",
+                        (long long)ws_rc, engram_warmseed_path,
+                        (double)lst.bytes_resident / (1024.0 * 1024.0), lst.capacity_rows);
+            }
+        } else if (ecfg.verbose) {
+            fprintf(stderr,
+                    "[q4-npu] info: skipping Q4WS warm-seed '%s' (PLE LRU disabled or no Q4E2 Engram)\n",
+                    engram_warmseed_path);
+        }
+    }
+
     int rc = 0;
     char *owned_prompt = NULL;
     char *combined_prompt = NULL;
@@ -1832,6 +1915,19 @@ int main(int argc, char **argv) {
 
     if (mode_info) {
         q4_engine_print_model_info(eng, stdout);
+        q4_engram_ctx_t *eg_info = q4_engine_engram(eng);
+        if (eg_info) {
+            q4_engram_lru_stats_t lst;
+            q4_engram_get_lru_stats(eg_info, &lst);
+            fprintf(stdout,
+                    "  engram_lru    : ways=%u cap=%u used=%u resident=%.2f MiB hits=%llu misses=%llu hit_rate=%.2f%% warmseed_loaded=%s (%llu rows)\n",
+                    lst.ways, lst.capacity_rows, lst.used_rows,
+                    (double)lst.bytes_resident / (1024.0 * 1024.0),
+                    (unsigned long long)lst.hits, (unsigned long long)lst.misses,
+                    lst.hit_rate * 100.0,
+                    lst.warmseed_loaded ? "true" : "false",
+                    (unsigned long long)lst.warmseed_rows);
+        }
     } else if (test_suspend_iters > 0u) {
         rc = run_test_suspend_resume(&ecfg, &eng, test_suspend_iters, suspend_state_path, verify_tokens_csv);
     } else if (mode_bench_gdn_pp || bench_kernel_id >= 0) {
