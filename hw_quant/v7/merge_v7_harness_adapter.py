@@ -38,6 +38,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -110,18 +111,32 @@ def normalize_peft_stem(raw_key: str) -> str:
 
 
 def _lookup_pattern_override(pattern_map: Dict[str, Any], weight_key: str) -> Optional[float]:
-    """Match PEFT `rank_pattern` / `alpha_pattern` suffix or regex rules."""
+    """Match PEFT `rank_pattern` / `alpha_pattern` without colliding layer IDs (e.g. `layers.3` vs `layers.31`)."""
     if not pattern_map:
         return None
     stem = weight_key[:-7] if weight_key.endswith(".weight") else weight_key
-    # Exact or suffix match first (PEFT matches module suffix like `layers.3.self_attn.q_proj` or `q_proj`)
     best_len = -1
     best_val: Optional[float] = None
+    # 1. Exact stem or dot-delimited suffix match (longest pattern wins, matching PEFT).
     for pat, val in pattern_map.items():
-        if stem == pat or stem.endswith("." + pat) or re.search(pat, stem):
+        if stem == pat or stem.endswith("." + pat):
             if len(pat) > best_len:
                 best_len = len(pat)
                 best_val = float(val)
+    if best_val is not None:
+        return best_val
+    # 2. Segment-bounded literal match (escaping `.` so `layers.3` cannot match `layers.31` or `layersX3`)
+    #    or anchored fullmatch regex when regex operators are explicitly present.
+    _REGEX_META = set("*+?[]()|^$\\")
+    for pat, val in pattern_map.items():
+        if any(ch in _REGEX_META for ch in pat):
+            matched = bool(re.fullmatch(pat, stem))
+        else:
+            seg_re = r"(?:^|\.)" + re.escape(pat) + r"(?:\.|$)"
+            matched = bool(re.search(seg_re, stem))
+        if matched and len(pat) > best_len:
+            best_len = len(pat)
+            best_val = float(val)
     return best_val
 
 
@@ -243,10 +258,12 @@ def load_peft_adapter(
             raise ValueError(f"Rank mismatch for {wkey}: A={a_sh}, B={b_sh}")
 
         r_eff = int(a_sh[0])
-        r_cfg = int(_lookup_pattern_override(rank_pattern, wkey) or default_r)
+        r_ov = _lookup_pattern_override(rank_pattern, wkey)
+        r_cfg = int(r_ov) if r_ov is not None else default_r
         if r_eff != r_cfg:
             raise ValueError(f"Rank mismatch vs adapter_config for {wkey}: tensor r={r_eff}, config r={r_cfg}")
-        alpha_eff = float(_lookup_pattern_override(alpha_pattern, wkey) or default_alpha)
+        alpha_ov = _lookup_pattern_override(alpha_pattern, wkey)
+        alpha_eff = float(alpha_ov) if alpha_ov is not None else default_alpha
         scaling = alpha_eff / math.sqrt(float(r_eff)) if use_rslora else alpha_eff / float(r_eff)
         if not math.isfinite(scaling):
             raise ValueError(f"Non-finite LoRA scaling for {wkey}: alpha={alpha_eff}, r={r_eff}")
@@ -678,6 +695,35 @@ def _link_or_copy_file(src: Path, dst: Path, mode: str) -> None:
     raise ValueError(f"Unsupported link mode: {mode!r}")
 
 
+def _safetensors_payload_bytes(path: Path) -> int:
+    """Compute exact tensor payload bytes from a safetensors header in O(header) RAM without loading weights."""
+    with path.open("rb") as f:
+        hdr_len_raw = f.read(8)
+        if len(hdr_len_raw) != 8:
+            raise ValueError(f"Truncated safetensors header in {path}")
+        hdr_len = struct.unpack("<Q", hdr_len_raw)[0]
+        hdr_raw = f.read(hdr_len)
+        if len(hdr_raw) != hdr_len:
+            raise ValueError(f"Truncated safetensors JSON metadata in {path}")
+    hdr = json.loads(hdr_raw.decode("utf-8"))
+    total = 0
+    for k, meta in hdr.items():
+        if k == "__metadata__":
+            continue
+        start, end = meta["data_offsets"]
+        total += int(end) - int(start)
+    return total
+
+
+def _validate_shard_filename(sh: str) -> None:
+    """Reject path traversal, absolute paths, or nested paths in model.safetensors.index.json."""
+    if not isinstance(sh, str) or not sh or "/" in sh or "\\" in sh:
+        raise ValueError(f"Unsafe shard filename in weight_map (must be flat basename): {sh!r}")
+    p = Path(sh)
+    if p.is_absolute() or len(p.parts) != 1 or sh in (".", "..") or ".." in p.parts:
+        raise ValueError(f"Path traversal rejected in weight_map shard filename: {sh!r}")
+
+
 def _discover_checkpoint_shards(base_dir: Path) -> Tuple[Optional[Path], Dict[str, str], List[str]]:
     """Return `(index_json_path_or_None, weight_map, ordered_shard_filenames)`."""
     idx_path = base_dir / "model.safetensors.index.json"
@@ -688,6 +734,7 @@ def _discover_checkpoint_shards(base_dir: Path) -> Tuple[Optional[Path], Dict[st
             raise ValueError(f"Empty weight_map in {idx_path}")
         shards = sorted(set(wm.values()))
         for sh in shards:
+            _validate_shard_filename(sh)
             if not (base_dir / sh).is_file():
                 raise FileNotFoundError(f"Indexed shard missing on disk: {base_dir / sh}")
         return idx_path, wm, shards
@@ -725,10 +772,23 @@ def merge_adapters_into_checkpoint(
     base_dir = Path(base_dir)
     if not adapters:
         raise ValueError("At least one PEFT adapter is required")
-    if in_place and out_dir is not None and Path(out_dir).resolve() != base_dir.resolve():
-        raise ValueError("Cannot specify both --in-place and a distinct --out-dir")
     if not verify_only and not in_place and out_dir is None:
         raise ValueError("Specify --out-dir, --in-place, or --verify-only")
+    if out_dir is not None:
+        base_res = base_dir.resolve()
+        out_res = Path(out_dir).resolve()
+        if in_place and out_res != base_res:
+            raise ValueError("Cannot specify both --in-place and a distinct --out-dir")
+        if not verify_only and not in_place:
+            if out_res == base_res:
+                raise ValueError(
+                    "Refusing --out-dir equal to --base-dir without --in-place "
+                    "(would unlink/overwrite source checkpoint files; pass --in-place explicitly)."
+                )
+            if base_res in out_res.parents or out_res in base_res.parents:
+                raise ValueError(
+                    f"Refusing nested --out-dir ({out_res}) and --base-dir ({base_res}) to prevent recursive copy"
+                )
     if out_dtype is not None and out_dtype not in _DTYPE_MAP:
         raise ValueError(f"Unsupported out_dtype={out_dtype!r}")
 
@@ -865,18 +925,14 @@ def merge_adapters_into_checkpoint(
             for ah in ad_handles:
                 ah.__exit__(None, None, None)
 
-        # If dtype conversion changed tensor byte sizes, update model.safetensors.index.json total_size.
+        # If dtype conversion changed tensor byte sizes, update model.safetensors.index.json total_size
+        # using zero-load safetensors JSON headers (O(KB) RAM instead of loading all shards).
         if idx_path is not None and out_dtype is not None:
             out_idx_path = target_dir / "model.safetensors.index.json"
             if out_idx_path.is_symlink():
                 out_idx_path.unlink()
             idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
-            new_total = 0
-            for sh in all_shards:
-                with safe_open(str(target_dir / sh), framework="pt", device="cpu") as sf:
-                    for tk in sf.keys():
-                        t = sf.get_tensor(tk)
-                        new_total += t.numel() * t.element_size()
+            new_total = sum(_safetensors_payload_bytes(target_dir / sh) for sh in all_shards)
             idx_obj.setdefault("metadata", {})["total_size"] = int(new_total)
             out_idx_path.write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8", newline="\n")
 

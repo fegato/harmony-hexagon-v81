@@ -386,6 +386,76 @@ class TestMergeV7HarnessAdapter(unittest.TestCase):
         with self.assertRaises(ValueError):
             mha.merge_adapters_into_checkpoint(base_missing, [ok_ad], out_dir=self.root / "miss_out")
 
+    def test_pattern_zero_alpha_and_no_layer_id_collision(self) -> None:
+        k3 = "model.language_model.layers.3.self_attn.q_proj.weight"
+        k31 = "model.language_model.layers.31.self_attn.q_proj.weight"
+        a3 = torch.randn(4, 16, dtype=torch.float32) * 0.1
+        b3 = torch.randn(16, 4, dtype=torch.float32) * 0.1
+        a31 = torch.randn(4, 16, dtype=torch.float32) * 0.1
+        b31 = torch.randn(16, 4, dtype=torch.float32) * 0.1
+
+        # Explicit 0.0 alpha override on `layers.3` MUST yield scaling == 0.0 (not fallback to 8.0)
+        # and MUST NOT collide with `layers.31`!
+        ad_dir = _write_peft_adapter(
+            self.root / "ad_zero_alpha",
+            {k3: (a3, b3), k31: (a31, b31)},
+            r=4,
+            lora_alpha=8.0,
+            alpha_pattern={"layers.3": 0.0},
+        )
+        ad = mha.load_peft_adapter(ad_dir, strict_qwen4_qsa=False)
+        self.assertEqual(ad.modules[k3].alpha, 0.0)
+        self.assertEqual(ad.modules[k3].scaling, 0.0)
+        self.assertEqual(ad.modules[k31].alpha, 8.0)
+        self.assertAlmostEqual(ad.modules[k31].scaling, 2.0, places=7)
+
+    def test_out_dir_same_as_base_dir_and_shard_traversal_and_header_total_size(self) -> None:
+        k_q = "model.language_model.layers.3.self_attn.q_proj.weight"
+        k_u = "model.language_model.layers.0.linear_attn.out_proj.weight"
+        w_q = torch.randn(16, 8, dtype=torch.bfloat16)
+        w_u = torch.randn(8, 8, dtype=torch.bfloat16)
+        base = _build_synthetic_sharded_ckpt(
+            self.root / "base_guard",
+            {
+                "model-00001-of-00002.safetensors": {k_u: w_u},
+                "model-00002-of-00002.safetensors": {k_q: w_q},
+            },
+        )
+        ad_dir = _write_peft_adapter(
+            self.root / "ad_guard",
+            {k_q: (torch.randn(4, 8) * 0.05, torch.randn(16, 4) * 0.05)},
+            r=4,
+            lora_alpha=8.0,
+        )
+        ad = mha.load_peft_adapter(ad_dir, strict_qwen4_qsa=False)
+
+        # 1. Fail closed if out_dir == base_dir without --in-place, preserving untouched shards!
+        orig_u_sha = mha.sha256_file(base / "model-00001-of-00002.safetensors")
+        with self.assertRaises(ValueError):
+            mha.merge_adapters_into_checkpoint(base, [ad], out_dir=base, in_place=False)
+        self.assertEqual(mha.sha256_file(base / "model-00001-of-00002.safetensors"), orig_u_sha)
+
+        # 2. Fail closed on nested out_dir inside base_dir
+        with self.assertRaises(ValueError):
+            mha.merge_adapters_into_checkpoint(base, [ad], out_dir=base / "sub_out", in_place=False)
+
+        # 3. Verify --out-dtype fp32 updates index total_size via zero-load headers (untouched=BF16, touched=FP32)
+        out_fp32 = self.root / "merged_fp32"
+        mha.merge_adapters_into_checkpoint(
+            base, [ad], out_dir=out_fp32, out_dtype="fp32", link_untouched="copy"
+        )
+        idx_updated = json.loads((out_fp32 / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx_updated["metadata"]["total_size"], w_u.numel() * 2 + w_q.numel() * 4)
+
+        # 4. Fail closed on path traversal shard filename in model.safetensors.index.json
+        evil_base = self.root / "evil_base"
+        evil_base.mkdir()
+        (evil_base / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {k_q: "../escape.safetensors"}}), encoding="utf-8"
+        )
+        with self.assertRaises(ValueError):
+            mha.merge_adapters_into_checkpoint(evil_base, [ad], verify_only=True)
+
     def test_parse_adapter_arg_windows_and_posix_paths(self) -> None:
         p1, w1 = mha._parse_adapter_arg(r"C:\adapters\pi-adapted:0.5")
         self.assertEqual(str(p1), r"C:\adapters\pi-adapted")
@@ -400,13 +470,25 @@ class TestMergeV7HarnessAdapter(unittest.TestCase):
     def test_cli_help_self_test_and_hygiene(self) -> None:
         script = THIS_DIR / "merge_v7_harness_adapter.py"
         test_file = Path(__file__).resolve()
+        # Construct forbidden-path regex dynamically so this test file itself triggers 0 hygiene leaks.
+        bs = chr(92)
+        leak_pat = re.compile(
+            "|".join(
+                [
+                    "C:" + bs + bs + "Users" + bs + bs,
+                    "D:" + bs + bs + "AI" + bs + bs,
+                    r"192\.168\.",
+                    r"10\.\d+\.\d+\.\d+",
+                ]
+            )
+        )
         for fpath in (script, test_file):
             raw = fpath.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF detected in {fpath.name}")
             txt = raw.decode("utf-8")
             self.assertIn("SPDX-License-Identifier: Apache-2.0", txt[:300])
             self.assertIsNone(
-                re.search(r"C:\\Users\\|D:\\AI\\|192\.168\.|10\.\d+\.\d+\.\d+", txt),
+                leak_pat.search(txt),
                 f"Local path or private IP leak in {fpath.name}",
             )
             py_compile.compile(str(fpath), doraise=True)
