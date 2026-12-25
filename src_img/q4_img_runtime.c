@@ -87,6 +87,28 @@ static void eng_set_err(q4_img_engine_t *eng, const char *msg) {
     snprintf(eng->last_err, sizeof(eng->last_err), "%s", msg ? msg : "");
 }
 
+void q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req) {
+    if (!req) return;
+    const char *cache_env = getenv("HARMONY_IMG_DIT_CACHE_MB");
+    if (cache_env && cache_env[0] != '\0') {
+        char *endp = NULL;
+        long v = strtol(cache_env, &endp, 10);
+        if (endp != cache_env && *endp == '\0' && v >= -1L && v <= 65536L) {
+            req->dit_cache_mb = (int32_t)v;
+        }
+    }
+    const char *gpu_env = getenv("HARMONY_IMG_DISABLE_GPU_VAE");
+    if (gpu_env && gpu_env[0] != '\0') {
+        if (strcmp(gpu_env, "1") == 0 || strcmp(gpu_env, "true") == 0 ||
+            strcmp(gpu_env, "TRUE") == 0) {
+            req->disable_gpu_vae = true;
+        } else if (strcmp(gpu_env, "0") == 0 || strcmp(gpu_env, "false") == 0 ||
+                   strcmp(gpu_env, "FALSE") == 0) {
+            req->disable_gpu_vae = false;
+        }
+    }
+}
+
 void q4_img_te_cache_compute_key(uint32_t arch_id,
                                  const uint8_t te_sha256[32],
                                  uint64_t te_file_bytes,

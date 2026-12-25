@@ -38,7 +38,7 @@
 
 #define Q4_WAN_VAE_SCALING_FACTOR 8.0064f
 #define Q4_VAE_OCL_BIN_MAGIC      0x51345643u /* "Q4VC" */
-#define Q4_VAE_OCL_BIN_VERSION    7u          /* v7: SHA-256 authenticated private cache + BN=32 Halo-LM */
+#define Q4_VAE_OCL_BIN_VERSION    8u          /* v8: 6-load-4-out 3x3 reuse + CU wave-round LWS + W>=32 co1 */
 
 /* ---- Minimal self-contained OpenCL 1.2 + QCOM hints ABI (zero <CL/cl.h> dep) ---- */
 typedef int32_t   ocl_int;
@@ -59,6 +59,8 @@ typedef void     *ocl_event;
 #define OCL_FALSE                      0u
 #define OCL_TRUE                       1u
 #define OCL_DEVICE_TYPE_GPU            (1ULL << 2)
+#define OCL_DEVICE_MAX_COMPUTE_UNITS   0x1002u
+#define OCL_DEVICE_MAX_WORK_GROUP_SIZE 0x1004u
 #define OCL_DEVICE_NAME                0x102Bu
 #define OCL_DEVICE_EXTENSIONS          0x1030u
 #define OCL_DEVICE_OPENCL_C_VERSION    0x103Du
@@ -232,6 +234,139 @@ void q4_img_wino2x2_filter_transform_f32(const float g[9], float u[16]) {
         u[r * 4 + 2] = 0.5f * ((t0 + t2) - t1);
         u[r * 4 + 3] = t2;
     }
+}
+
+/* Adreno CU wave-round LWS/GWS planner: picks the largest power-of-2 multiple of
+ * wave_sz (capped at min(max_wg, 256)) that still keeps >= 2 workgroups per CU
+ * so all Adreno compute units stay saturated without under-occupying small dispatches. */
+void q4_img_ocl_plan_lws_cu(uint32_t max_cu,
+                            uint32_t max_wg,
+                            uint32_t wave_sz,
+                            uint32_t total_work,
+                            size_t *out_gws,
+                            size_t *out_lws) {
+    uint32_t wave = (wave_sz == 32u || wave_sz == 64u) ? wave_sz : 64u;
+    uint32_t cu   = (max_cu > 0u) ? max_cu : 12u;
+    uint32_t cap  = (max_wg >= wave) ? max_wg : wave;
+    if (cap > 256u) cap = 256u;
+
+    uint32_t lws = wave;
+    while (lws * 2u <= cap) lws *= 2u;
+
+    if (total_work == 0u) {
+        if (out_lws) *out_lws = (size_t)wave;
+        if (out_gws) *out_gws = (size_t)wave;
+        return;
+    }
+
+    const uint32_t target_wgs = cu * 2u;
+    while (lws > wave) {
+        const uint32_t wgs = (total_work + lws - 1u) / lws;
+        if (wgs >= target_wgs) break;
+        lws >>= 1u;
+    }
+
+    const size_t gws = (((size_t)total_work + (size_t)lws - 1u) / (size_t)lws) * (size_t)lws;
+    if (out_lws) *out_lws = (size_t)lws;
+    if (out_gws) *out_gws = gws;
+}
+
+/* Exact C11 reference mirror of the 6-load-for-4-output 3x3 sliding-window OpenCL kernels:
+ *   - horizontal_mode == false: vertical 6-load-4-out Halo-LM (k_vae_conv3x3_nc4hw4)
+ *   - horizontal_mode == true:  horizontal 6-load-4-out W>=32 (k_vae_conv3x3_nc4hw4_win6_w32) */
+int q4_img_ocl_conv3x3_win6_ref_f32(const float *x_chw,
+                                    const float *w_oihw,
+                                    const float *bias,
+                                    const float *res_chw,
+                                    float *y_chw,
+                                    uint32_t c_in,
+                                    uint32_t c_out,
+                                    uint32_t h,
+                                    uint32_t w,
+                                    bool horizontal_mode) {
+    if (!x_chw || !w_oihw || !y_chw || c_in == 0u || c_out == 0u || h == 0u || w == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    const size_t sp = (size_t)h * (size_t)w;
+    if (!horizontal_mode) {
+        for (uint32_t co = 0u; co < c_out; co++) {
+            const float b0 = bias ? bias[co] : 0.0f;
+            const float *w_co = w_oihw + (size_t)co * c_in * 9u;
+            float *y_co = y_chw + (size_t)co * sp;
+            const float *r_co = res_chw ? (res_chw + (size_t)co * sp) : NULL;
+            for (uint32_t oy0 = 0u; oy0 < h; oy0 += 4u) {
+                for (uint32_t ox = 0u; ox < w; ox++) {
+                    float a0 = b0, a1 = b0, a2 = b0, a3 = b0;
+                    for (uint32_t kx = 0u; kx < 3u; kx++) {
+                        const int ix = (int)ox + (int)kx - 1;
+                        if (ix < 0 || ix >= (int)w) continue;
+                        for (uint32_t ci = 0u; ci < c_in; ci++) {
+                            const float *x_ci = x_chw + (size_t)ci * sp;
+                            const float *wc   = w_co + (size_t)ci * 9u;
+                            /* 6-load-for-4-output vertical sliding window */
+                            float r[6];
+                            for (uint32_t s = 0u; s < 6u; s++) {
+                                const int iy = (int)oy0 + (int)s - 1;
+                                r[s] = (iy >= 0 && iy < (int)h)
+                                     ? x_ci[(size_t)iy * w + (size_t)ix] : 0.0f;
+                            }
+                            const float w0 = wc[0u * 3u + kx];
+                            const float w1 = wc[1u * 3u + kx];
+                            const float w2 = wc[2u * 3u + kx];
+                            a0 += w0 * r[0] + w1 * r[1] + w2 * r[2];
+                            a1 += w0 * r[1] + w1 * r[2] + w2 * r[3];
+                            a2 += w0 * r[2] + w1 * r[3] + w2 * r[4];
+                            a3 += w0 * r[3] + w1 * r[4] + w2 * r[5];
+                        }
+                    }
+                    const float vals[4] = { a0, a1, a2, a3 };
+                    for (uint32_t dy = 0u; dy < 4u && (oy0 + dy) < h; dy++) {
+                        const size_t pos = (size_t)(oy0 + dy) * w + ox;
+                        y_co[pos] = vals[dy] + (r_co ? r_co[pos] : 0.0f);
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint32_t co = 0u; co < c_out; co++) {
+            const float b0 = bias ? bias[co] : 0.0f;
+            const float *w_co = w_oihw + (size_t)co * c_in * 9u;
+            float *y_co = y_chw + (size_t)co * sp;
+            const float *r_co = res_chw ? (res_chw + (size_t)co * sp) : NULL;
+            for (uint32_t oy = 0u; oy < h; oy++) {
+                for (uint32_t ox0 = 0u; ox0 < w; ox0 += 4u) {
+                    float a0 = b0, a1 = b0, a2 = b0, a3 = b0;
+                    for (uint32_t ky = 0u; ky < 3u; ky++) {
+                        const int iy = (int)oy + (int)ky - 1;
+                        if (iy < 0 || iy >= (int)h) continue;
+                        for (uint32_t ci = 0u; ci < c_in; ci++) {
+                            const float *x_row = x_chw + (size_t)ci * sp + (size_t)iy * w;
+                            const float *wc    = w_co + (size_t)ci * 9u + (size_t)ky * 3u;
+                            /* 6-load-for-4-output horizontal sliding window */
+                            float r[6];
+                            for (uint32_t s = 0u; s < 6u; s++) {
+                                const int ix = (int)ox0 + (int)s - 1;
+                                r[s] = (ix >= 0 && ix < (int)w) ? x_row[(size_t)ix] : 0.0f;
+                            }
+                            const float w0 = wc[0];
+                            const float w1 = wc[1];
+                            const float w2 = wc[2];
+                            a0 += w0 * r[0] + w1 * r[1] + w2 * r[2];
+                            a1 += w0 * r[1] + w1 * r[2] + w2 * r[3];
+                            a2 += w0 * r[2] + w1 * r[3] + w2 * r[4];
+                            a3 += w0 * r[3] + w1 * r[4] + w2 * r[5];
+                        }
+                    }
+                    const float vals[4] = { a0, a1, a2, a3 };
+                    for (uint32_t dx = 0u; dx < 4u && (ox0 + dx) < w; dx++) {
+                        const size_t pos = (size_t)oy * w + (size_t)(ox0 + dx);
+                        y_co[pos] = vals[dx] + (r_co ? r_co[pos] : 0.0f);
+                    }
+                }
+            }
+        }
+    }
+    return Q4_IMG_OK;
 }
 
 /* ---- Embedded OpenCL C v6 NC4HW4 BN=32 Halo-LM + 1-Pass Norm Kernels ---- */
@@ -528,33 +663,61 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "        }\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "\n"
-"        const uint w_kb_base = (cb * n_kb + kb) * (9u * 128u);\n"
-"        uint tap = 0u;\n"
-"        for (uint ky = 0u; ky < 3u; ky++) {\n"
-"            for (uint kx = 0u; kx < 3u; kx++, tap++) {\n"
-"                const uint w_tap = w_kb_base + tap * 128u + ly * 4u;\n"
-"                half4 h0 = (half4)(0.0h), h1 = h0, h2 = h0, h3 = h0;\n"
-"                #pragma unroll\n"
-"                for (uint ki = 0u; ki < 4u; ki++) {\n"
-"                    const half4 x0 = smX[ki][ky + 0u][lx + kx];\n"
-"                    const half4 x1 = smX[ki][ky + 1u][lx + kx];\n"
-"                    const half4 x2 = smX[ki][ky + 2u][lx + kx];\n"
-"                    const half4 x3 = smX[ki][ky + 3u][lx + kx];\n"
-"                    const uint  wb = w_tap + ki * 32u;\n"
+"        const uint w_kb_base = (cb * n_kb + kb) * (9u * 128u) + ly * 4u;\n"
+"        for (uint kx = 0u; kx < 3u; kx++) {\n"
+"            const uint sx    = lx + kx;\n"
+"            const uint w_kx0 = w_kb_base + (0u * 3u + kx) * 128u;\n"
+"            const uint w_kx1 = w_kb_base + (1u * 3u + kx) * 128u;\n"
+"            const uint w_kx2 = w_kb_base + (2u * 3u + kx) * 128u;\n"
+"            half4 h0 = (half4)(0.0h), h1 = h0, h2 = h0, h3 = h0;\n"
+"            #pragma unroll\n"
+"            for (uint ki = 0u; ki < 4u; ki++) {\n"
+"                const uint kio = ki * 32u;\n"
+"                /* 6-load-for-4-output vertical sliding window (-50% LM traffic, +0 GPRs!) */\n"
+"                half4 r0 = smX[ki][0u][sx];\n"
+"                half4 r1 = smX[ki][1u][sx];\n"
+"                half4 r2 = smX[ki][2u][sx];\n"
+"                half4 r3 = smX[ki][3u][sx];\n"
+"                {\n"
+"                    const uint  wb = w_kx0 + kio;\n"
 "                    const half4 w0 = w_f16[wb + 0u];\n"
 "                    const half4 w1 = w_f16[wb + 1u];\n"
 "                    const half4 w2 = w_f16[wb + 2u];\n"
 "                    const half4 w3 = w_f16[wb + 3u];\n"
-"                    h0 = mad(w3, (half4)(x0.s3), mad(w2, (half4)(x0.s2), mad(w1, (half4)(x0.s1), mad(w0, (half4)(x0.s0), h0))));\n"
-"                    h1 = mad(w3, (half4)(x1.s3), mad(w2, (half4)(x1.s2), mad(w1, (half4)(x1.s1), mad(w0, (half4)(x1.s0), h1))));\n"
-"                    h2 = mad(w3, (half4)(x2.s3), mad(w2, (half4)(x2.s2), mad(w1, (half4)(x2.s1), mad(w0, (half4)(x2.s0), h2))));\n"
-"                    h3 = mad(w3, (half4)(x3.s3), mad(w2, (half4)(x3.s2), mad(w1, (half4)(x3.s1), mad(w0, (half4)(x3.s0), h3))));\n"
+"                    h0 = mad(w3, (half4)(r0.s3), mad(w2, (half4)(r0.s2), mad(w1, (half4)(r0.s1), mad(w0, (half4)(r0.s0), h0))));\n"
+"                    h1 = mad(w3, (half4)(r1.s3), mad(w2, (half4)(r1.s2), mad(w1, (half4)(r1.s1), mad(w0, (half4)(r1.s0), h1))));\n"
+"                    h2 = mad(w3, (half4)(r2.s3), mad(w2, (half4)(r2.s2), mad(w1, (half4)(r2.s1), mad(w0, (half4)(r2.s0), h2))));\n"
+"                    h3 = mad(w3, (half4)(r3.s3), mad(w2, (half4)(r3.s2), mad(w1, (half4)(r3.s1), mad(w0, (half4)(r3.s0), h3))));\n"
 "                }\n"
-"                a0 += convert_float4(h0);\n"
-"                a1 += convert_float4(h1);\n"
-"                a2 += convert_float4(h2);\n"
-"                a3 += convert_float4(h3);\n"
+"                r0 = smX[ki][4u][sx];\n"
+"                {\n"
+"                    const uint  wb = w_kx1 + kio;\n"
+"                    const half4 w0 = w_f16[wb + 0u];\n"
+"                    const half4 w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u];\n"
+"                    const half4 w3 = w_f16[wb + 3u];\n"
+"                    h0 = mad(w3, (half4)(r1.s3), mad(w2, (half4)(r1.s2), mad(w1, (half4)(r1.s1), mad(w0, (half4)(r1.s0), h0))));\n"
+"                    h1 = mad(w3, (half4)(r2.s3), mad(w2, (half4)(r2.s2), mad(w1, (half4)(r2.s1), mad(w0, (half4)(r2.s0), h1))));\n"
+"                    h2 = mad(w3, (half4)(r3.s3), mad(w2, (half4)(r3.s2), mad(w1, (half4)(r3.s1), mad(w0, (half4)(r3.s0), h2))));\n"
+"                    h3 = mad(w3, (half4)(r0.s3), mad(w2, (half4)(r0.s2), mad(w1, (half4)(r0.s1), mad(w0, (half4)(r0.s0), h3))));\n"
+"                }\n"
+"                r1 = smX[ki][5u][sx];\n"
+"                {\n"
+"                    const uint  wb = w_kx2 + kio;\n"
+"                    const half4 w0 = w_f16[wb + 0u];\n"
+"                    const half4 w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u];\n"
+"                    const half4 w3 = w_f16[wb + 3u];\n"
+"                    h0 = mad(w3, (half4)(r2.s3), mad(w2, (half4)(r2.s2), mad(w1, (half4)(r2.s1), mad(w0, (half4)(r2.s0), h0))));\n"
+"                    h1 = mad(w3, (half4)(r3.s3), mad(w2, (half4)(r3.s2), mad(w1, (half4)(r3.s1), mad(w0, (half4)(r3.s0), h1))));\n"
+"                    h2 = mad(w3, (half4)(r0.s3), mad(w2, (half4)(r0.s2), mad(w1, (half4)(r0.s1), mad(w0, (half4)(r0.s0), h2))));\n"
+"                    h3 = mad(w3, (half4)(r1.s3), mad(w2, (half4)(r1.s2), mad(w1, (half4)(r1.s1), mad(w0, (half4)(r1.s0), h3))));\n"
+"                }\n"
 "            }\n"
+"            a0 += convert_float4(h0);\n"
+"            a1 += convert_float4(h1);\n"
+"            a2 += convert_float4(h2);\n"
+"            a3 += convert_float4(h3);\n"
 "        }\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "    }\n"
@@ -573,6 +736,98 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "            if (oy0 + 2u < H) y4[base + 2u * W] = a2;\n"
 "            if (oy0 + 3u < H) y4[base + 3u * W] = a3;\n"
 "        }\n"
+"    }\n"
+"}\n"
+"\n"
+"/* W >= 32, C_out4 == 1 Direct 3x3 6-Load-for-4-Output Horizontal Window Reuse (conv_out):\n"
+" * Eliminates 87.5% idle fibers (ly=1..7) on 512x512 / 1024x1024 RGBA/RGB output convs!\n"
+" * local={16,4,1} = 1 full Adreno Q4_SG64 wave, 0 LM, 0 barriers, exact same w_f16 layout! */\n"
+"Q4_SG64 __kernel void k_vae_conv3x3_nc4hw4_win6_w32(\n"
+"    __global const half4  *x_f16,\n"
+"    __global const half4  *w_f16,\n"
+"    __global const float4 *bias4,\n"
+"    __global const float4 *res4,\n"
+"    __global float4       *y4,\n"
+"    const uint C_in4,\n"
+"    const uint C_out4,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const int  has_res)\n"
+"{\n"
+"    const uint ox0 = get_global_id(0) * 4u;\n"
+"    const uint oy  = get_global_id(1);\n"
+"    if (ox0 >= W || oy >= H || C_out4 == 0u) return;\n"
+"    const uint sp   = H * W;\n"
+"    const uint n_kb = (C_in4 + 3u) >> 2u;\n"
+"\n"
+"    float4 a0 = bias4[0], a1 = a0, a2 = a0, a3 = a0;\n"
+"    const int ix0 = (int)ox0 - 1;\n"
+"\n"
+"    for (uint kb = 0u; kb < n_kb; kb++) {\n"
+"        for (uint ky = 0u; ky < 3u; ky++) {\n"
+"            const int iy = (int)oy + (int)ky - 1;\n"
+"            if (iy < 0 || iy >= (int)H) continue;\n"
+"            const uint y_row     = (uint)iy * W;\n"
+"            const uint w_ky_base = (kb * 9u + ky * 3u) * 128u;\n"
+"            half4 h0 = (half4)(0.0h), h1 = h0, h2 = h0, h3 = h0;\n"
+"            #pragma unroll\n"
+"            for (uint ki = 0u; ki < 4u; ki++) {\n"
+"                const uint ci4 = kb * 4u + ki;\n"
+"                if (ci4 >= C_in4) break;\n"
+"                const uint rbase = ci4 * sp + y_row;\n"
+"                const half4 x0 = (ix0 + 0 >= 0 && ix0 + 0 < (int)W) ? x_f16[rbase + (uint)(ix0 + 0)] : (half4)(0.0h);\n"
+"                const half4 x1 = (ix0 + 1 >= 0 && ix0 + 1 < (int)W) ? x_f16[rbase + (uint)(ix0 + 1)] : (half4)(0.0h);\n"
+"                const half4 x2 = (ix0 + 2 >= 0 && ix0 + 2 < (int)W) ? x_f16[rbase + (uint)(ix0 + 2)] : (half4)(0.0h);\n"
+"                const half4 x3 = (ix0 + 3 >= 0 && ix0 + 3 < (int)W) ? x_f16[rbase + (uint)(ix0 + 3)] : (half4)(0.0h);\n"
+"                const half4 x4 = (ix0 + 4 >= 0 && ix0 + 4 < (int)W) ? x_f16[rbase + (uint)(ix0 + 4)] : (half4)(0.0h);\n"
+"                const half4 x5 = (ix0 + 5 >= 0 && ix0 + 5 < (int)W) ? x_f16[rbase + (uint)(ix0 + 5)] : (half4)(0.0h);\n"
+"                const uint kio = ki * 32u;\n"
+"                {\n"
+"                    const uint  wb = w_ky_base + 0u * 128u + kio;\n"
+"                    const half4 w0 = w_f16[wb + 0u], w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u], w3 = w_f16[wb + 3u];\n"
+"                    h0 = mad(w3, (half4)(x0.s3), mad(w2, (half4)(x0.s2), mad(w1, (half4)(x0.s1), mad(w0, (half4)(x0.s0), h0))));\n"
+"                    h1 = mad(w3, (half4)(x1.s3), mad(w2, (half4)(x1.s2), mad(w1, (half4)(x1.s1), mad(w0, (half4)(x1.s0), h1))));\n"
+"                    h2 = mad(w3, (half4)(x2.s3), mad(w2, (half4)(x2.s2), mad(w1, (half4)(x2.s1), mad(w0, (half4)(x2.s0), h2))));\n"
+"                    h3 = mad(w3, (half4)(x3.s3), mad(w2, (half4)(x3.s2), mad(w1, (half4)(x3.s1), mad(w0, (half4)(x3.s0), h3))));\n"
+"                }\n"
+"                {\n"
+"                    const uint  wb = w_ky_base + 1u * 128u + kio;\n"
+"                    const half4 w0 = w_f16[wb + 0u], w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u], w3 = w_f16[wb + 3u];\n"
+"                    h0 = mad(w3, (half4)(x1.s3), mad(w2, (half4)(x1.s2), mad(w1, (half4)(x1.s1), mad(w0, (half4)(x1.s0), h0))));\n"
+"                    h1 = mad(w3, (half4)(x2.s3), mad(w2, (half4)(x2.s2), mad(w1, (half4)(x2.s1), mad(w0, (half4)(x2.s0), h1))));\n"
+"                    h2 = mad(w3, (half4)(x3.s3), mad(w2, (half4)(x3.s2), mad(w1, (half4)(x3.s1), mad(w0, (half4)(x3.s0), h2))));\n"
+"                    h3 = mad(w3, (half4)(x4.s3), mad(w2, (half4)(x4.s2), mad(w1, (half4)(x4.s1), mad(w0, (half4)(x4.s0), h3))));\n"
+"                }\n"
+"                {\n"
+"                    const uint  wb = w_ky_base + 2u * 128u + kio;\n"
+"                    const half4 w0 = w_f16[wb + 0u], w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u], w3 = w_f16[wb + 3u];\n"
+"                    h0 = mad(w3, (half4)(x2.s3), mad(w2, (half4)(x2.s2), mad(w1, (half4)(x2.s1), mad(w0, (half4)(x2.s0), h0))));\n"
+"                    h1 = mad(w3, (half4)(x3.s3), mad(w2, (half4)(x3.s2), mad(w1, (half4)(x3.s1), mad(w0, (half4)(x3.s0), h1))));\n"
+"                    h2 = mad(w3, (half4)(x4.s3), mad(w2, (half4)(x4.s2), mad(w1, (half4)(x4.s1), mad(w0, (half4)(x4.s0), h2))));\n"
+"                    h3 = mad(w3, (half4)(x5.s3), mad(w2, (half4)(x5.s2), mad(w1, (half4)(x5.s1), mad(w0, (half4)(x5.s0), h3))));\n"
+"                }\n"
+"            }\n"
+"            a0 += convert_float4(h0);\n"
+"            a1 += convert_float4(h1);\n"
+"            a2 += convert_float4(h2);\n"
+"            a3 += convert_float4(h3);\n"
+"        }\n"
+"    }\n"
+"\n"
+"    const uint base = oy * W + ox0;\n"
+"    if (has_res) {\n"
+"        if (ox0 + 0u < W) y4[base + 0u] = a0 + res4[base + 0u];\n"
+"        if (ox0 + 1u < W) y4[base + 1u] = a1 + res4[base + 1u];\n"
+"        if (ox0 + 2u < W) y4[base + 2u] = a2 + res4[base + 2u];\n"
+"        if (ox0 + 3u < W) y4[base + 3u] = a3 + res4[base + 3u];\n"
+"    } else {\n"
+"        if (ox0 + 0u < W) y4[base + 0u] = a0;\n"
+"        if (ox0 + 1u < W) y4[base + 1u] = a1;\n"
+"        if (ox0 + 2u < W) y4[base + 2u] = a2;\n"
+"        if (ox0 + 3u < W) y4[base + 3u] = a3;\n"
 "    }\n"
 "}\n"
 "\n"
@@ -810,10 +1065,14 @@ typedef struct ocl_vae_ctx {
     ocl_kernel        k_gn32_apply;
     ocl_kernel        k_conv1x1;
     ocl_kernel        k_conv3x3;
+    ocl_kernel        k_conv3x3_w32_co1;
     ocl_kernel        k_up2x;
     ocl_kernel        k_qkv_row;
     ocl_kernel        k_mid_attn;
     ocl_kernel        k_out_nchw;
+    uint32_t          max_cu;
+    uint32_t          max_wg;
+    uint32_t          wave_sz;
     bool              cache_hit;
     bool              prof_on;
 } ocl_vae_ctx_t;
@@ -821,18 +1080,19 @@ typedef struct ocl_vae_ctx {
 static void ocl_ctx_destroy(ocl_vae_ctx_t *o) {
     if (!o) return;
     if (o->cl.dl) {
-        if (o->k_in_pack)    o->cl.ReleaseKernel(o->k_in_pack);
-        if (o->k_f32_to_f16) o->cl.ReleaseKernel(o->k_f32_to_f16);
-        if (o->k_wan_rms)    o->cl.ReleaseKernel(o->k_wan_rms);
-        if (o->k_gn32_part)  o->cl.ReleaseKernel(o->k_gn32_part);
-        if (o->k_gn32_merge) o->cl.ReleaseKernel(o->k_gn32_merge);
-        if (o->k_gn32_apply) o->cl.ReleaseKernel(o->k_gn32_apply);
-        if (o->k_conv1x1)    o->cl.ReleaseKernel(o->k_conv1x1);
-        if (o->k_conv3x3)    o->cl.ReleaseKernel(o->k_conv3x3);
-        if (o->k_up2x)       o->cl.ReleaseKernel(o->k_up2x);
-        if (o->k_qkv_row)    o->cl.ReleaseKernel(o->k_qkv_row);
-        if (o->k_mid_attn)   o->cl.ReleaseKernel(o->k_mid_attn);
-        if (o->k_out_nchw)   o->cl.ReleaseKernel(o->k_out_nchw);
+        if (o->k_in_pack)         o->cl.ReleaseKernel(o->k_in_pack);
+        if (o->k_f32_to_f16)      o->cl.ReleaseKernel(o->k_f32_to_f16);
+        if (o->k_wan_rms)         o->cl.ReleaseKernel(o->k_wan_rms);
+        if (o->k_gn32_part)       o->cl.ReleaseKernel(o->k_gn32_part);
+        if (o->k_gn32_merge)      o->cl.ReleaseKernel(o->k_gn32_merge);
+        if (o->k_gn32_apply)      o->cl.ReleaseKernel(o->k_gn32_apply);
+        if (o->k_conv1x1)         o->cl.ReleaseKernel(o->k_conv1x1);
+        if (o->k_conv3x3)         o->cl.ReleaseKernel(o->k_conv3x3);
+        if (o->k_conv3x3_w32_co1) o->cl.ReleaseKernel(o->k_conv3x3_w32_co1);
+        if (o->k_up2x)            o->cl.ReleaseKernel(o->k_up2x);
+        if (o->k_qkv_row)         o->cl.ReleaseKernel(o->k_qkv_row);
+        if (o->k_mid_attn)        o->cl.ReleaseKernel(o->k_mid_attn);
+        if (o->k_out_nchw)        o->cl.ReleaseKernel(o->k_out_nchw);
         if (o->prog)         o->cl.ReleaseProgram(o->prog);
         if (o->q)            o->cl.ReleaseCommandQueue(o->q);
         if (o->ctx)          o->cl.ReleaseContext(o->ctx);
@@ -1083,6 +1343,14 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
     const bool has_subgrp  = (has_cl2 && strstr(ext_buf, "cl_khr_subgroups") != NULL);
     const bool has_qperf   = (strstr(ext_buf, "cl_qcom_perf_hint") != NULL);
 
+    ocl_uint max_cu = 0u;
+    size_t   max_wg = 0u;
+    (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_COMPUTE_UNITS, sizeof(max_cu), &max_cu, NULL);
+    (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
+    o->max_cu  = (max_cu > 0u) ? max_cu : 12u;
+    o->max_wg  = (max_wg >= 64u && max_wg <= 4096u) ? (uint32_t)max_wg : 256u;
+    o->wave_sz = has_qcom_sg ? 64u : 32u;
+
     intptr_t props[8];
     int pi = 0;
     props[pi++] = OCL_CONTEXT_PLATFORM;
@@ -1162,9 +1430,10 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
     MK_K(k_gn32_part,  "k_flux2_gn32_part_nc4hw4");
     MK_K(k_gn32_merge, "k_flux2_gn32_merge_nc4hw4");
     MK_K(k_gn32_apply, "k_flux2_gn32_apply_nc4hw4");
-    MK_K(k_conv1x1,    "k_vae_conv1x1_nc4hw4");
-    MK_K(k_conv3x3,    "k_vae_conv3x3_nc4hw4");
-    MK_K(k_up2x,       "k_vae_upsample2x_nc4hw4");
+    MK_K(k_conv1x1,         "k_vae_conv1x1_nc4hw4");
+    MK_K(k_conv3x3,         "k_vae_conv3x3_nc4hw4");
+    MK_K(k_conv3x3_w32_co1, "k_vae_conv3x3_nc4hw4_win6_w32");
+    MK_K(k_up2x,            "k_vae_upsample2x_nc4hw4");
     MK_K(k_qkv_row,    "k_vae_qkv_nc4_to_row");
     MK_K(k_mid_attn,   "k_vae_mid_attn_nc4hw4");
     MK_K(k_out_nchw,   "k_vae_nc4hw4_to_nchw_out");
@@ -1680,8 +1949,10 @@ static bool ocl_enq_in_pack(ocl_vae_ctx_t *o, ocl_mem x_nchw, ocl_mem y_nc4_f16,
     ok = ok && (o->cl.SetKernelArg(o->k_in_pack, 2, sizeof(ocl_uint), &C4)        == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_in_pack, 3, sizeof(ocl_uint), &sp)        == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_in_pack, 4, sizeof(float),    &scale)     == OCL_SUCCESS);
-    size_t g[2] = { ((size_t)sp + 63u) & ~(size_t)63u, C4 };
-    size_t l[2] = { 64u, 1u };
+    size_t g0 = 0u, l0 = 0u;
+    q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp, &g0, &l0);
+    size_t g[2] = { g0, C4 };
+    size_t l[2] = { l0, 1u };
     ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_in_pack, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
     return ok;
 }
@@ -1691,7 +1962,8 @@ static bool ocl_enq_f32_to_f16(ocl_vae_ctx_t *o, ocl_mem x_f32, ocl_mem y_f16, u
     ok = ok && (o->cl.SetKernelArg(o->k_f32_to_f16, 0, sizeof(ocl_mem),  &x_f32) == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_f32_to_f16, 1, sizeof(ocl_mem),  &y_f16) == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_f32_to_f16, 2, sizeof(ocl_uint), &n4)    == OCL_SUCCESS);
-    size_t g = ((size_t)n4 + 63u) & ~(size_t)63u, l = 64u;
+    size_t g = 0u, l = 0u;
+    q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, n4, &g, &l);
     ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_f32_to_f16, 1u, NULL, &g, &l, 0u, NULL, NULL) == OCL_SUCCESS);
     return ok;
 }
@@ -1742,8 +2014,10 @@ static bool ocl_enq_flux2_gn32(q4_img_vae_ocl_cache_t *c, ocl_mem x_f32,
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 5, sizeof(ocl_uint), &C)           == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 6, sizeof(ocl_uint), &sp)          == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 7, sizeof(ocl_int),  &do_silu)     == OCL_SUCCESS);
-    size_t ga[2] = { ((size_t)sp + 63u) & ~(size_t)63u, C4 };
-    size_t la[2] = { 64u, 1u };
+    size_t ga0 = 0u, la0 = 0u;
+    q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp, &ga0, &la0);
+    size_t ga[2] = { ga0, C4 };
+    size_t la[2] = { la0, 1u };
     ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_gn32_apply, 2u, NULL, ga, la, 0u, NULL, NULL) == OCL_SUCCESS);
     return ok;
 }
@@ -1772,8 +2046,24 @@ static bool ocl_enq_conv(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *cw,
         size_t g[2] = { ((size_t)(sp + 63u) / 64u) * 16u, (size_t)n_cb * 8u };
         size_t l[2] = { 16u, 8u };
         ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_conv1x1, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
+    } else if (W >= 32u && co4 == 1u && o->k_conv3x3_w32_co1) {
+        /* W >= 32, C_out4 == 1 (conv_out): 6-load-4-out horizontal window, 0 idle fibers! */
+        ocl_kernel k3 = o->k_conv3x3_w32_co1;
+        ok = ok && (o->cl.SetKernelArg(k3, 0, sizeof(ocl_mem),  &x_f16)     == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 1, sizeof(ocl_mem),  &cw->w_f16) == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 3, sizeof(ocl_mem),  &res_arg)   == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 4, sizeof(ocl_mem),  &y_f32)     == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 5, sizeof(ocl_uint), &ci4)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 6, sizeof(ocl_uint), &co4)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 7, sizeof(ocl_uint), &H)         == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 8, sizeof(ocl_uint), &W)         == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 9, sizeof(ocl_int),  &has_res)   == OCL_SUCCESS);
+        size_t g[2] = { (((size_t)(W + 3u) / 4u) + 15u) & ~(size_t)15u, ((size_t)H + 3u) & ~(size_t)3u };
+        size_t l[2] = { 16u, 4u };
+        ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, k3, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
     } else {
-        /* Proven BN=32 (~28 GPRs) Halo-LM Direct 3x3 Conv */
+        /* Proven BN=32 (~28 GPRs) Halo-LM Direct 3x3 Conv w/ 6-load-4-out vertical reuse */
         ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 0, sizeof(ocl_mem),  &x_f16)     == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 1, sizeof(ocl_mem),  &cw->w_f16) == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
@@ -1852,8 +2142,10 @@ static bool ocl_run_mid_attn(q4_img_vae_ocl_cache_t *c,
         ok = ok && (o->cl.SetKernelArg(o->k_qkv_row, 1, sizeof(ocl_mem),  &qkv_row) == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_qkv_row, 2, sizeof(ocl_uint), &N_c4)    == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_qkv_row, 3, sizeof(ocl_uint), &S)       == OCL_SUCCESS);
-        size_t g[2] = { ((size_t)S + 63u) & ~(size_t)63u, N_c4 };
-        size_t l[2] = { 64u, 1u };
+        size_t g0 = 0u, l0 = 0u;
+        q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, S, &g0, &l0);
+        size_t g[2] = { g0, N_c4 };
+        size_t l[2] = { l0, 1u };
         ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_qkv_row, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
     }
     if (ok) {
@@ -1993,7 +2285,8 @@ static int wan_vae_decode_ocl_locked(q4_img_vae_ocl_cache_t *c,
                 ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 2, sizeof(ocl_uint), &sp3)      == OCL_SUCCESS);
                 ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 3, sizeof(ocl_uint), &out_ch)   == OCL_SUCCESS);
                 ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 4, sizeof(ocl_int),  &do_clamp) == OCL_SUCCESS);
-                size_t g = ((size_t)sp3 + 63u) & ~(size_t)63u, l = 64u;
+                size_t g = 0u, l = 0u;
+                q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp3, &g, &l);
                 ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_out_nchw, 1u, NULL, &g, &l, 0u, NULL, NULL) == OCL_SUCCESS);
             }
             if (ok) ok = (o->cl.Finish(o->q) == OCL_SUCCESS);
@@ -2285,7 +2578,8 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                 ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 2, sizeof(ocl_uint), &sp_out)   == OCL_SUCCESS);
                 ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 3, sizeof(ocl_uint), &out_ch)   == OCL_SUCCESS);
                 ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 4, sizeof(ocl_int),  &do_clamp) == OCL_SUCCESS);
-                size_t g = ((size_t)sp_out + 63u) & ~(size_t)63u, l = 64u;
+                size_t g = 0u, l = 0u;
+                q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp_out, &g, &l);
                 ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_out_nchw, 1u, NULL, &g, &l, 0u, NULL, NULL) == OCL_SUCCESS);
             }
             if (ok) ok = (o->cl.Finish(o->q) == OCL_SUCCESS);

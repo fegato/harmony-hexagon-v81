@@ -499,7 +499,7 @@ static __attribute__((noinline)) void img_attn_hmx_hd64_pv_batch_cb(void *arg) {
     }
 }
 
-/* DDR workspace for one B_q=64 x B_kv=64 FlashAttention / SageAttention pass (~144 KiB L2 DDR) */
+/* DDR workspace for one B_q=64 x B_kv=64 streaming fallback pass (0 scores[64][64] / s_f16 / p_f16!) */
 typedef struct {
     float    q_f32[64][128]  __attribute__((aligned(128))); /* 32 KiB */
     float    k_f32[64][128]  __attribute__((aligned(128))); /* 32 KiB */
@@ -508,23 +508,19 @@ typedef struct {
     uint16_t q_f16[64][128]  __attribute__((aligned(128))); /* 16 KiB */
     uint16_t k_f16[64][128]  __attribute__((aligned(128))); /* 16 KiB */
     uint16_t v_f16[64][128]  __attribute__((aligned(128))); /* 16 KiB */
-    uint16_t s_f16[64][64]   __attribute__((aligned(128))); /*  8 KiB */
-    uint16_t p_f16[64][64]   __attribute__((aligned(128))); /*  8 KiB */
     uint16_t o_f16[64][128]  __attribute__((aligned(128))); /* 16 KiB */
-    float    scores[64][64]  __attribute__((aligned(128))); /* 16 KiB */
     uint8_t  q_u8[64][128]   __attribute__((aligned(128))); /*  8 KiB (Sage Q U8) */
     int8_t   k_s8[64][128]   __attribute__((aligned(128))); /*  8 KiB (Sage K_c S8) */
     float    k_mean[128]     __attribute__((aligned(128))); /* 512 B  (Sage channel mean) */
     float    sc_k_eff[128]   __attribute__((aligned(128))); /* 512 B  (Sage U8xS8 scales) */
-    float    sq_i8[64][2];   /* 512 B */
     float    sk_i8[2][64]    __attribute__((aligned(128))); /* 512 B: contiguous [g][r] for HVX! */
-    float    sq[64];         /* 256 B */
-    float    sk[64];         /* 256 B */
-    float    sc_v[128];      /* 512 B */
-    float    m_state[64];    /* 256 B */
-    float    l_state[64];    /* 256 B */
-    float    alpha[64];      /* 256 B */
-    float    beta[64];       /* 256 B */
+    float    sq[64]          __attribute__((aligned(128))); /* 256 B  (Sage sq_i8 or FP16 sq*scale) */
+    float    sk[64]          __attribute__((aligned(128))); /* 256 B  (FP16 per-key scales) */
+    float    sc_v[128]       __attribute__((aligned(128))); /* 512 B */
+    float    m_state[64]     __attribute__((aligned(128))); /* 256 B */
+    float    l_state[64]     __attribute__((aligned(128))); /* 256 B */
+    float    alpha[64]       __attribute__((aligned(128))); /* 256 B */
+    float    beta[64]        __attribute__((aligned(128))); /* 256 B */
 } img_attn_ddr_ws_t;
 
 /* Pre-packed O(N_kv) SageAttention K block cache (10.5 KiB per 64 keys, 0 N x N!). */
@@ -673,108 +669,86 @@ static void img_attn_kv_pack_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 
 typedef struct {
+    q4_img_session_t  *sess;
     img_attn_ddr_ws_t *ws;
     const uint8_t     *s_crot;
-    const float       *sc_k_eff;
+    uint8_t           *p_crot;
+    const float       *sc_k_64;
     uint32_t           qb;
     uint32_t           qv;
     uint32_t           kb;
     uint32_t           kv;
     uint32_t           mode;
     int32_t            causal_offset;
-    float              scale;
     int                use_sage;
     const uint8_t     *kv_mask;
 } img_attn_sm_job_t;
 
-static void img_attn_sage_epi_worker(void *arg, uint32_t wid, uint32_t nw) {
+/* Direct-VTCM fused S->P vlut16 softmax worker for streaming fallback (0 DDR scores/s_f16/p_f16!) */
+static void img_attn_stream_sm_packp_worker(void *arg, uint32_t wid, uint32_t nw) {
     const img_attn_sm_job_t *j = (const img_attn_sm_job_t *)arg;
-    img_attn_ddr_ws_t *ws = j->ws;
-    const uint32_t n_quads = (j->qv + 3u) >> 2;
-    for (uint32_t q = wid; q < n_quads; q += nw) {
-        const uint32_t r0 = q * 4u;
-        const float *sx_ptrs[4] = {
-            &ws->sq[r0 + 0u], &ws->sq[r0 + 1u],
-            &ws->sq[r0 + 2u], &ws->sq[r0 + 3u]
-        };
-        float *yL[4] = { &ws->scores[r0 + 0u][0],  &ws->scores[r0 + 1u][0],
-                         &ws->scores[r0 + 2u][0],  &ws->scores[r0 + 3u][0] };
-        float *yR[4] = { &ws->scores[r0 + 0u][32], &ws->scores[r0 + 1u][32],
-                         &ws->scores[r0 + 2u][32], &ws->scores[r0 + 3u][32] };
-        q4_hmx_epi_u8s8_quad_half_f32_v81(j->s_crot + (size_t)q * 128u,         j->sc_k_eff,
-                                          sx_ptrs, yL, 1u);
-        q4_hmx_epi_u8s8_quad_half_f32_v81(j->s_crot + 4096u + (size_t)q * 128u, j->sc_k_eff + 32u,
-                                          sx_ptrs, yR, 1u);
-    }
-}
+    const uint32_t qpw = (16u + nw - 1u) / nw;
+    const uint32_t q0  = wid * qpw;
+    if (q0 >= 16u) return;
+    const uint32_t q1  = (q0 + qpw < 16u) ? (q0 + qpw) : 16u;
+    const uint32_t nq  = q1 - q0;
 
-static void img_attn_sm_worker(void *arg, uint32_t wid, uint32_t nw) {
-    const img_attn_sm_job_t *j = (const img_attn_sm_job_t *)arg;
     img_attn_ddr_ws_t *ws = j->ws;
-    for (uint32_t r = wid; r < j->qv; r += nw) {
-        uint32_t vc = j->kv;
-        if (j->mode == Q4_IMG_ATTN_CAUSAL) {
-            int64_t lim = (int64_t)(j->qb + r) + (int64_t)j->causal_offset - (int64_t)j->kb + 1;
-            if (lim <= 0) {
-                vc = 0u;
-            } else if ((uint64_t)lim < (uint64_t)vc) {
-                vc = (uint32_t)lim;
-            }
-        }
-        if (vc == 0u) {
-            ws->alpha[r] = 1.0f;
-            ws->beta[r]  = 0.0f;
-            memset(ws->p_f16[r], 0, 64u * sizeof(uint16_t));
-            continue;
-        }
-        if (!j->use_sage) {
-            q4_hvx_f16_unscale_64_v81(ws->scores[r], ws->s_f16[r], ws->sk,
-                                      ws->sq[r] * j->scale, 0u);
-        }
-        if (vc < 64u) {
-            for (uint32_t k = vc; k < 64u; k++) ws->scores[r][k] = -1.0e30f;
-        }
-        if (j->kv_mask) {
-            const uint8_t *km = j->kv_mask + j->kb;
-            for (uint32_t k = 0u; k < vc; k++) {
-                if (km[k] == 0u) ws->scores[r][k] = -1.0e30f;
-            }
-        }
-        float mb = q4_hvx_max64_f32_v81(ws->scores[r]);
-        float l_blk = 0.0f;
-        if (mb > -1.0e29f) {
-            l_blk = q4_hvx_exp_sub_max_64_to_f16_sum_v81(ws->scores[r], mb, ws->p_f16[r]);
-            if (vc < 64u) {
-                memset(&ws->p_f16[r][vc], 0, (size_t)(64u - vc) * sizeof(uint16_t));
-            }
-            if (j->kv_mask) {
-                const uint8_t *km = j->kv_mask + j->kb;
-                for (uint32_t k = 0u; k < vc; k++) {
-                    if (km[k] == 0u) ws->p_f16[r][k] = 0u;
+    const int partial_q_slice = (q1 * 4u > j->qv) ? 1 : 0;
+    int need_mask = (j->kv < 64u || j->kv_mask != NULL || partial_q_slice) ? 1 : 0;
+    if (!need_mask && j->mode == Q4_IMG_ATTN_CAUSAL) {
+        int64_t min_lim = (int64_t)(j->qb + q0 * 4u) + (int64_t)j->causal_offset - (int64_t)j->kb + 1;
+        if (min_lim < 64) need_mask = 1;
+    }
+
+    const uint32_t *mask_ptr = NULL;
+    if (need_mask) {
+        uint32_t *mbuf = (uint32_t *)q4_img_session_worker_scr(j->sess, wid);
+        const uint8_t *km = j->kv_mask ? (j->kv_mask + j->kb) : NULL;
+        for (uint32_t qi = 0u; qi < nq; qi++) {
+            const uint32_t r_base = (q0 + qi) * 4u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                const uint32_t r = r_base + i;
+                uint32_t *mrow = mbuf + (size_t)(qi * 4u + i) * 64u;
+                if (r >= j->qv) {
+                    memset(mrow, 0xFF, 64u * sizeof(uint32_t));
+                    continue;
+                }
+                uint32_t vc = j->kv;
+                if (j->mode == Q4_IMG_ATTN_CAUSAL) {
+                    int64_t lim = (int64_t)(j->qb + r) + (int64_t)j->causal_offset - (int64_t)j->kb + 1;
+                    if (lim <= 0) vc = 0u;
+                    else if ((uint64_t)lim < (uint64_t)vc) vc = (uint32_t)lim;
+                }
+                if (vc == 0u) {
+                    memset(mrow, 0xFF, 64u * sizeof(uint32_t));
+                } else if (!km) {
+                    memset(mrow, 0, (size_t)vc * sizeof(uint32_t));
+                    if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
+                } else {
+                    for (uint32_t k = 0u; k < vc; k++) mrow[k] = km[k] ? 0u : 0xFFFFFFFFu;
+                    if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
                 }
             }
-        } else {
-            memset(ws->p_f16[r], 0, 64u * sizeof(uint16_t));
-            ws->alpha[r] = 1.0f;
-            ws->beta[r]  = 0.0f;
-            continue;
         }
-        float mo = ws->m_state[r];
-        float mn, a, b;
-        if (mb > mo) {
-            mn = mb;
-            a  = (mo > -1.0e29f) ? expf(mo - mb) : 0.0f;
-            b  = 1.0f;
-        } else {
-            mn = mo;
-            a  = 1.0f;
-            b  = expf(mb - mo);
-        }
-        ws->m_state[r] = mn;
-        ws->l_state[r] = ws->l_state[r] * a + b * l_blk;
-        ws->alpha[r]   = a;
-        ws->beta[r]    = b;
+        mask_ptr = mbuf;
     }
+
+    q4_img_attn_sm_arg_t sma;
+    sma.s_crot         = j->s_crot;
+    sma.p_crot         = j->p_crot;
+    sma.sc_k_64        = j->sc_k_64;
+    sma.sq_64          = ws->sq;
+    sma.m_state        = ws->m_state;
+    sma.l_state        = ws->l_state;
+    sma.alpha          = ws->alpha;
+    sma.beta           = ws->beta;
+    sma.mask_bits_4x64 = mask_ptr;
+    sma.q0             = q0;
+    sma.n_quads        = nq;
+    sma.qv             = j->qv;
+    if (j->use_sage) q4_img_hvx_attn_sm4_packp_sage_v81(&sma);
+    else             q4_img_hvx_attn_sm4_packp_fp16_v81(&sma);
 }
 
 typedef struct {
@@ -2318,6 +2292,7 @@ static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t
                     q4_hmx_pack_act_64xK_u8_v81(&ws->q_u8[0][0], q_crot, 128u);
                 } else {
                     q4_hvx_f32_to_f16_perrow_128_v81(&ws->q_f32[0][0], &ws->q_f16[0][0], ws->sq, 64u);
+                    for (uint32_t r = 0u; r < 64u; r++) ws->sq[r] *= scale;
                     q4_hmx_pack_row_32xK_hf_v81(&ws->q_f16[0][0], q_crot, 128u);
                     if (n_halves > 1u) {
                         q4_hmx_pack_row_32xK_hf_v81(&ws->q_f16[32][0], q_crot + 8192u, 128u);
@@ -2382,37 +2357,22 @@ static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t
                     if (rc == Q4_OK) rc = q4_img_session_hmx_wait(sess);
                     if (rc != Q4_OK) break;
 
-                    /* 2c. Epilogue -> strict FP32 online softmax -> pack FP16 P */
+                    /* 2c. Direct-VTCM interleaved S->P paired vlut16 softmax (0 DDR scores/s_f16/p_f16!) */
                     img_attn_sm_job_t smj;
+                    smj.sess          = sess;
                     smj.ws            = ws;
                     smj.s_crot        = s_crot;
-                    smj.sc_k_eff      = cblk ? cblk->sc_k_eff : ws->sc_k_eff;
+                    smj.p_crot        = p_crot;
+                    smj.sc_k_64       = use_sage ? (cblk ? cblk->sc_k_eff : ws->sc_k_eff) : ws->sk;
                     smj.qb            = qb;
                     smj.qv            = qv;
                     smj.kb            = kb;
                     smj.kv            = kv;
                     smj.mode          = p->mode;
                     smj.causal_offset = p->causal_offset;
-                    smj.scale         = scale;
                     smj.use_sage      = use_sage;
                     smj.kv_mask       = kv_mask;
-                    if (use_sage) {
-                        q4_img_pool_dispatch(sess, img_attn_sage_epi_worker, &smj);
-                    } else {
-                        q4_hmx_unpack_out_32x64_hf_v81(s_crot, &ws->s_f16[0][0], 64u);
-                        if (n_halves > 1u) {
-                            q4_hmx_unpack_out_32x64_hf_v81(s_crot + 4096u, &ws->s_f16[32][0], 64u);
-                        }
-                    }
-                    q4_img_pool_dispatch(sess, img_attn_sm_worker, &smj);
-
-                    if (qv < 64u) {
-                        memset(ws->p_f16[qv], 0, (size_t)(64u - qv) * 64u * sizeof(uint16_t));
-                    }
-                    q4_hmx_pack_row_32xK_hf_v81(&ws->p_f16[0][0], p_crot, 64u);
-                    if (n_halves > 1u) {
-                        q4_hmx_pack_row_32xK_hf_v81(&ws->p_f16[32][0], p_crot + 4096u, 64u);
-                    }
+                    q4_img_pool_dispatch(sess, img_attn_stream_sm_packp_worker, &smj);
 
                     /* 2d. Pure-HMX FP16 P * V on Thread 9 */
                     rc = q4_img_session_hmx_submit(sess, img_attn_hmx_pv_cb, &ha);
