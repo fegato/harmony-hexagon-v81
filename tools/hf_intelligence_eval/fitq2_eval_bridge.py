@@ -345,7 +345,16 @@ class FITQ2Bridge:
 
     def check_pad_bits(self, code: str | int, words: np.ndarray, ring_vals: int = 256) -> int:
         cid = self.code_id(code) if isinstance(code, str) else int(code)
-        w = np.ascontiguousarray(words, dtype=np.uint32)
+        if not isinstance(ring_vals, int) or isinstance(ring_vals, bool) or ring_vals <= 0:
+            return -1
+        rw = int(self._lib.q4_bridge_fitq2_ring_words(cid, int(ring_vals)))
+        if rw == 0:
+            return -1
+        w = np.ascontiguousarray(words, dtype=np.uint32).reshape(-1)
+        if w.size < rw:
+            raise ValueError(
+                f"words buffer too short for {code!r}/{ring_vals}: got {w.size} u32 words, need >= {rw}"
+            )
         return int(
             self._lib.q4_bridge_fitq2_check_pad_bits(
                 cid,
@@ -363,7 +372,16 @@ class FITQ2Bridge:
         return_s8: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         cid = self.code_id(code) if isinstance(code, str) else int(code)
-        w = np.ascontiguousarray(words, dtype=np.uint32)
+        if not isinstance(ring_vals, int) or isinstance(ring_vals, bool) or ring_vals <= 0:
+            raise ValueError(f"Invalid ring_vals={ring_vals!r} (must be positive int)")
+        rw = int(self._lib.q4_bridge_fitq2_ring_words(cid, int(ring_vals)))
+        if rw == 0:
+            raise ValueError(f"Invalid ring_vals={ring_vals} for FITQ 2.0 code={code!r}")
+        w = np.ascontiguousarray(words, dtype=np.uint32).reshape(-1)
+        if w.size < rw:
+            raise ValueError(
+                f"words buffer too short for {code!r}/{ring_vals}: got {w.size} u32 words, need >= {rw}"
+            )
         q = np.empty(int(ring_vals), dtype=np.uint8)
         s8 = np.empty(int(ring_vals), dtype=np.int8) if return_s8 else None
         rc = self._lib.q4_bridge_fitq2_decode_ring(
@@ -393,12 +411,23 @@ class FITQ2Bridge:
         out_signs: np.ndarray | None = None,
     ) -> np.ndarray:
         cid = self.code_id(code) if isinstance(code, str) else int(code)
+        if (
+            not isinstance(n_rows, int) or isinstance(n_rows, bool) or n_rows <= 0
+            or not isinstance(n_cols, int) or isinstance(n_cols, bool) or n_cols <= 0
+        ):
+            raise ValueError(f"n_rows and n_cols must be positive ints, got ({n_rows!r}, {n_cols!r})")
         st = np.ascontiguousarray(streams, dtype=np.uint32)
         sr = np.ascontiguousarray(s_row, dtype=np.float32)
         if sr.shape != (n_rows,):
             raise ValueError(f"s_row shape {sr.shape} != ({n_rows},)")
-        in_s = np.ascontiguousarray(in_signs, dtype=np.uint32) if in_signs is not None else None
-        out_s = np.ascontiguousarray(out_signs, dtype=np.uint32) if out_signs is not None else None
+        in_s = np.ascontiguousarray(in_signs, dtype=np.uint32).reshape(-1) if in_signs is not None else None
+        out_s = np.ascontiguousarray(out_signs, dtype=np.uint32).reshape(-1) if out_signs is not None else None
+        req_in_words = (n_cols + 31) // 32
+        req_out_words = (n_rows + 31) // 32
+        if in_s is not None and in_s.size < req_in_words:
+            raise ValueError(f"in_signs too short: got {in_s.size} u32 words, need >= {req_in_words}")
+        if out_s is not None and out_s.size < req_out_words:
+            raise ValueError(f"out_signs too short: got {out_s.size} u32 words, need >= {req_out_words}")
         out = np.empty((n_rows, n_cols), dtype=np.float32)
         rc = self._lib.q4_bridge_fitq2_dequant_packed(
             cid,
@@ -429,6 +458,11 @@ class FITQ2Bridge:
         row_dim: int,
     ) -> np.ndarray:
         cid = self.code_id(code) if isinstance(code, str) else int(code)
+        if (
+            not isinstance(n_rows, int) or isinstance(n_rows, bool) or n_rows <= 0
+            or not isinstance(row_dim, int) or isinstance(row_dim, bool) or row_dim <= 0
+        ):
+            raise ValueError(f"n_rows and row_dim must be positive ints, got ({n_rows!r}, {row_dim!r})")
         st = np.ascontiguousarray(streams, dtype=np.uint32)
         sc = np.ascontiguousarray(scales_f16, dtype=np.float16).view(np.uint16)
         if sc.shape != (n_rows,):
@@ -460,10 +494,23 @@ class FITQ2Bridge:
         in_signs: np.ndarray | None = None,
         out_signs: np.ndarray | None = None,
     ) -> np.ndarray:
+        if (
+            not isinstance(n_rows, int) or isinstance(n_rows, bool) or n_rows <= 0
+            or not isinstance(n_cols, int) or isinstance(n_cols, bool) or n_cols <= 0
+        ):
+            raise ValueError(f"n_rows and n_cols must be positive ints, got ({n_rows!r}, {n_cols!r})")
         u8 = np.ascontiguousarray(u8_data, dtype=np.uint8)
         sr = np.ascontiguousarray(s_row, dtype=np.float32)
-        in_s = np.ascontiguousarray(in_signs, dtype=np.uint32) if in_signs is not None else None
-        out_s = np.ascontiguousarray(out_signs, dtype=np.uint32) if out_signs is not None else None
+        if sr.shape != (n_rows,):
+            raise ValueError(f"s_row shape {sr.shape} != ({n_rows},)")
+        in_s = np.ascontiguousarray(in_signs, dtype=np.uint32).reshape(-1) if in_signs is not None else None
+        out_s = np.ascontiguousarray(out_signs, dtype=np.uint32).reshape(-1) if out_signs is not None else None
+        req_in_words = (n_cols + 31) // 32
+        req_out_words = (n_rows + 31) // 32
+        if in_s is not None and in_s.size < req_in_words:
+            raise ValueError(f"in_signs too short: got {in_s.size} u32 words, need >= {req_in_words}")
+        if out_s is not None and out_s.size < req_out_words:
+            raise ValueError(f"out_signs too short: got {out_s.size} u32 words, need >= {req_out_words}")
         out = np.empty((n_rows, n_cols), dtype=np.float32)
         rc = self._lib.q4_bridge_fitq2_dequant_plain8(
             u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
@@ -497,7 +544,14 @@ class FITQ2Bridge:
         else:
             raise ValueError(f"quantize_a8 expects 1D or 2D array, got shape {x_arr.shape}")
         n_rows, n_cols = int(x2.shape[0]), int(x2.shape[1])
-        blk_arg = 0 if a8_block_size is None else int(a8_block_size)
+        if n_rows <= 0 or n_cols <= 0:
+            raise ValueError(f"quantize_a8 requires non-empty input, got shape {x2.shape}")
+        if a8_block_size is None:
+            blk_arg = 0
+        elif isinstance(a8_block_size, bool) or not isinstance(a8_block_size, int):
+            raise ValueError(f"Invalid a8_block_size={a8_block_size!r}")
+        else:
+            blk_arg = int(a8_block_size)
         if blk_arg == 0:
             b_a8 = n_cols
         else:
@@ -546,6 +600,17 @@ class FITQ2Bridge:
         a = np.ascontiguousarray(a_s8, dtype=np.int8).reshape(-1)
         sc = np.ascontiguousarray(a_scales, dtype=np.float32).reshape(-1)
         sa = np.ascontiguousarray(a_sums, dtype=np.int32).reshape(-1) if a_sums is not None else None
+        if q.size <= 0:
+            raise ValueError("q_u8 must be non-empty")
+        if a.size != q.size:
+            raise ValueError(f"a_s8 length {a.size} != q_u8 length {q.size}")
+        if not isinstance(b_a8, int) or isinstance(b_a8, bool) or b_a8 <= 0 or (q.size % b_a8) != 0:
+            raise ValueError(f"b_a8={b_a8!r} must be a positive divisor of q_u8 length {q.size}")
+        n_blocks = q.size // b_a8
+        if sc.size < n_blocks:
+            raise ValueError(f"a_scales too short: got {sc.size}, need >= {n_blocks}")
+        if sa is not None and sa.size < n_blocks:
+            raise ValueError(f"a_sums too short: got {sa.size}, need >= {n_blocks}")
         y_u = ctypes.c_float()
         y_s = ctypes.c_float()
         rc = self._lib.q4_bridge_fitq2_dot_row_factored_f32(
@@ -574,6 +639,11 @@ class FITQ2Bridge:
         qtype: int = 80,
         layout_mode: int = Q4_LAYOUT_HVX_FITQ2_32,
     ) -> np.ndarray:
+        if (
+            not isinstance(n_rows, int) or isinstance(n_rows, bool) or n_rows <= 0
+            or not isinstance(n_cols, int) or isinstance(n_cols, bool) or n_cols <= 0
+        ):
+            raise ValueError(f"n_rows and n_cols must be positive ints, got ({n_rows!r}, {n_cols!r})")
         raw = np.frombuffer(blob, dtype=np.uint8) if isinstance(blob, (bytes, bytearray)) else np.ascontiguousarray(blob, dtype=np.uint8)
         out = np.empty((n_rows, n_cols), dtype=np.float32)
         rc = self._lib.q4_bridge_dequant_matrix_bounded(
@@ -684,34 +754,45 @@ class FITQ2SafetensorsReader:
             )
 
         # Validate source_files if present
+        ckpt_resolved = self.ckpt_dir.resolve()
         source_files = meta.get("source_files") or {}
         if not isinstance(source_files, dict):
             raise FITQ2FormatError("meta.source_files must be an object")
         for sf_name, sf_rec in source_files.items():
             if (
                 not isinstance(sf_name, str)
+                or not isinstance(sf_rec, dict)
                 or sf_name in (".", "..", "fitq_manifest.json", "model.safetensors.index.json")
                 or sf_name.endswith((".safetensors", ".safetensors.index.json", ".fitq", ".fitq.shard"))
                 or not SOURCE_FILENAME_RE.match(sf_name)
             ):
-                raise FITQ2FormatError(f"Illegal meta.source_files entry name: {sf_name!r}")
+                raise FITQ2FormatError(f"Illegal meta.source_files entry: {sf_name!r}")
             sf_path = self.ckpt_dir / sf_name
-            if not sf_path.is_file():
-                raise FITQ2FormatError(f"Missing source file declared in manifest: {sf_name}")
+            if sf_path.resolve().parent != ckpt_resolved or not sf_path.is_file():
+                raise FITQ2FormatError(f"Missing or out-of-directory source file declared in manifest: {sf_name}")
             sf_data = sf_path.read_bytes()
             if len(sf_data) != int(sf_rec["bytes"]) or hashlib.sha256(sf_data).hexdigest() != sf_rec["sha256"]:
                 raise FITQ2FormatError(f"Integrity failure on meta.source_files[{sf_name!r}]")
 
-        # Validate shards & safetensors headers (256B data_offset, 16KiB shard size)
+        # Validate shards & safetensors headers (strict filename + dir confinement + 256B/16KiB align)
         shards = meta.get("shards")
         if not isinstance(shards, list) or not shards:
             raise FITQ2FormatError("meta.shards must be a non-empty list")
         self._shards: list[dict[str, Any]] = []
         for idx, sm in enumerate(shards):
+            if not isinstance(sm, dict):
+                raise FITQ2FormatError(f"meta.shards[{idx}] must be a JSON object")
             fname = sm.get("file")
-            if not isinstance(fname, str) or not fname.endswith(".safetensors"):
+            if (
+                not isinstance(fname, str)
+                or fname in (".", "..")
+                or not fname.endswith(".safetensors")
+                or not SOURCE_FILENAME_RE.match(fname)
+            ):
                 raise FITQ2FormatError(f"Invalid shard filename at index {idx}: {fname!r}")
             spath = self.ckpt_dir / fname
+            if spath.resolve().parent != ckpt_resolved:
+                raise FITQ2FormatError(f"Shard path escapes checkpoint directory at index {idx}: {fname!r}")
             if not spath.is_file():
                 raise FITQ2FormatError(f"Missing shard file: {spath}")
             data_off, st_hdr, fsize = parse_safetensors_header(spath)
@@ -730,8 +811,16 @@ class FITQ2SafetensorsReader:
                 "bytes": fsize,
             })
 
-        # Validate every tensor record strictly (reject legacy FITQ 1.0 codes unconditionally!)
+        # Validate every tensor record strictly (reject legacy FITQ 1.0 codes & bad shard indices!)
+        n_shards = len(self._shards)
         for tname, trec in tensors.items():
+            if not isinstance(trec, dict):
+                raise FITQ2FormatError(f"Tensor record {tname!r} must be a JSON object")
+            sidx = trec.get("shard")
+            if not isinstance(sidx, int) or isinstance(sidx, bool) or sidx < 0 or sidx >= n_shards:
+                raise FITQ2FormatError(f"Invalid shard index {sidx!r} for tensor {tname!r} (n_shards={n_shards})")
+            if not isinstance(trec.get("parts"), dict):
+                raise FITQ2FormatError(f"Tensor record {tname!r} missing valid parts map")
             kind = trec.get("kind")
             if kind not in VALID_V2_KINDS:
                 raise FITQ2FormatError(f"Unsupported storage kind {kind!r} for tensor {tname!r}")
@@ -761,7 +850,12 @@ class FITQ2SafetensorsReader:
 
     def _load_and_verify_parts(self, name: str) -> dict[str, tuple[dict[str, Any], bytes]]:
         trec = self.tensors[name]
-        shard = self._shards[int(trec["shard"])]
+        sidx = trec.get("shard")
+        if not isinstance(sidx, int) or isinstance(sidx, bool) or sidx < 0 or sidx >= len(self._shards):
+            raise FITQ2FormatError(
+                f"Invalid shard index {sidx!r} for tensor {name!r} (n_shards={len(self._shards)})"
+            )
+        shard = self._shards[sidx]
         parts_map: dict[str, str] = trec["parts"]
         out: dict[str, tuple[dict[str, Any], bytes]] = {}
         hasher = hashlib.sha256()
@@ -781,13 +875,24 @@ class FITQ2SafetensorsReader:
         return out
 
     def load_signs(self, sign_name: str) -> np.ndarray:
+        if sign_name not in self.tensors:
+            raise FITQ2FormatError(f"Sign tensor {sign_name!r} not found in manifest")
         trec = self.tensors[sign_name]
         if trec["kind"] != "signs":
             raise FITQ2FormatError(f"Expected signs tensor for {sign_name!r}, got {trec['kind']!r}")
+        n = trec.get("n")
+        if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+            raise FITQ2FormatError(f"Invalid signs length n={n!r} in {sign_name!r}")
         parts = self._load_and_verify_parts(sign_name)
+        if "bits" not in parts:
+            raise FITQ2FormatError(f"Missing 'bits' part in signs tensor {sign_name!r}")
         _, raw = parts["bits"]
+        expected_bytes = ((n + 31) // 32) * 4
+        if len(raw) != expected_bytes:
+            raise FITQ2FormatError(
+                f"Sign tensor {sign_name!r} byte length {len(raw)} != expected {expected_bytes} for n={n}"
+            )
         arr = np.frombuffer(raw, dtype="<u4").copy()
-        n = int(trec["n"])
         rem = n & 31
         if rem != 0 and arr.size > 0:
             high_mask = (~((1 << rem) - 1)) & 0xFFFFFFFF
@@ -802,19 +907,47 @@ class FITQ2SafetensorsReader:
         kind = trec["kind"]
         parts = self._load_and_verify_parts(name)
 
+        def _require_pos_2d_shape(rec: dict[str, Any]) -> tuple[int, int]:
+            sh = rec.get("shape")
+            if (
+                not isinstance(sh, list) or len(sh) != 2
+                or not isinstance(sh[0], int) or isinstance(sh[0], bool) or sh[0] <= 0
+                or not isinstance(sh[1], int) or isinstance(sh[1], bool) or sh[1] <= 0
+            ):
+                raise FITQ2FormatError(f"Invalid 2D shape {sh!r} for tensor {name!r}")
+            return sh[0], sh[1]
+
         if kind == "packed":
-            n_rows, n_cols = int(trec["shape"][0]), int(trec["shape"][1])
-            streams = np.frombuffer(parts["streams"][1], dtype="<u4")
-            s_row = np.frombuffer(parts["s_row"][1], dtype="<f4")
+            n_rows, n_cols = _require_pos_2d_shape(trec)
+            if "streams" not in parts or "s_row" not in parts:
+                raise FITQ2FormatError(f"Packed tensor {name!r} missing required streams/s_row parts")
+            raw_streams = parts["streams"][1]
+            raw_srow = parts["s_row"][1]
+            if (len(raw_streams) % 4) != 0:
+                raise FITQ2FormatError(f"Packed tensor {name!r} streams length {len(raw_streams)} not a u32 multiple")
+            if len(raw_srow) != n_rows * 4:
+                raise FITQ2FormatError(
+                    f"Packed tensor {name!r} s_row length {len(raw_srow)} != expected {n_rows * 4}"
+                )
+            streams = np.frombuffer(raw_streams, dtype="<u4")
+            s_row = np.frombuffer(raw_srow, dtype="<f4")
             rot_in = int(trec.get("rot_in", 1))
             rot_out = int(trec.get("rot_out", 1))
             sign_in_name = trec.get("sign_in")
             in_signs = self.load_signs(sign_in_name) if sign_in_name else None
-            out_signs = (
-                np.frombuffer(parts["out_signs"][1], dtype="<u4")
-                if "out_signs" in parts
-                else None
-            )
+            if in_signs is not None and in_signs.size < (n_cols + 31) // 32:
+                raise FITQ2FormatError(
+                    f"Packed tensor {name!r} in_signs too short: {in_signs.size} words for n_cols={n_cols}"
+                )
+            out_signs = None
+            if "out_signs" in parts:
+                raw_os = parts["out_signs"][1]
+                req_os_bytes = ((n_rows + 31) // 32) * 4
+                if len(raw_os) != req_os_bytes:
+                    raise FITQ2FormatError(
+                        f"Packed tensor {name!r} out_signs length {len(raw_os)} != expected {req_os_bytes}"
+                    )
+                out_signs = np.frombuffer(raw_os, dtype="<u4")
             return self.bridge.dequant_packed(
                 trec["code"],
                 streams,
@@ -830,18 +963,38 @@ class FITQ2SafetensorsReader:
             )
 
         if kind == "plain8":
-            n_rows, n_cols = int(trec["shape"][0]), int(trec["shape"][1])
-            u8 = np.frombuffer(parts["u8"][1], dtype=np.uint8)
-            s_row = np.frombuffer(parts["s_row"][1], dtype="<f4")
+            n_rows, n_cols = _require_pos_2d_shape(trec)
+            if "u8" not in parts or "s_row" not in parts:
+                raise FITQ2FormatError(f"Plain8 tensor {name!r} missing required u8/s_row parts")
+            raw_u8 = parts["u8"][1]
+            raw_srow = parts["s_row"][1]
+            if len(raw_u8) != n_rows * n_cols:
+                raise FITQ2FormatError(
+                    f"Plain8 tensor {name!r} u8 length {len(raw_u8)} != expected {n_rows * n_cols}"
+                )
+            if len(raw_srow) != n_rows * 4:
+                raise FITQ2FormatError(
+                    f"Plain8 tensor {name!r} s_row length {len(raw_srow)} != expected {n_rows * 4}"
+                )
+            u8 = np.frombuffer(raw_u8, dtype=np.uint8)
+            s_row = np.frombuffer(raw_srow, dtype="<f4")
             rot_in = int(trec.get("rot_in", 1))
             rot_out = int(trec.get("rot_out", 1))
             sign_in_name = trec.get("sign_in")
             in_signs = self.load_signs(sign_in_name) if sign_in_name else None
-            out_signs = (
-                np.frombuffer(parts["out_signs"][1], dtype="<u4")
-                if "out_signs" in parts
-                else None
-            )
+            if in_signs is not None and in_signs.size < (n_cols + 31) // 32:
+                raise FITQ2FormatError(
+                    f"Plain8 tensor {name!r} in_signs too short: {in_signs.size} words for n_cols={n_cols}"
+                )
+            out_signs = None
+            if "out_signs" in parts:
+                raw_os = parts["out_signs"][1]
+                req_os_bytes = ((n_rows + 31) // 32) * 4
+                if len(raw_os) != req_os_bytes:
+                    raise FITQ2FormatError(
+                        f"Plain8 tensor {name!r} out_signs length {len(raw_os)} != expected {req_os_bytes}"
+                    )
+                out_signs = np.frombuffer(raw_os, dtype="<u4")
             return self.bridge.dequant_plain8(
                 u8,
                 s_row,
@@ -854,9 +1007,21 @@ class FITQ2SafetensorsReader:
             )
 
         if kind == "packedrow":
-            n_rows, row_dim = int(trec["shape"][0]), int(trec["shape"][1])
-            streams = np.frombuffer(parts["streams"][1], dtype="<u4")
-            scales = np.frombuffer(parts["scale"][1], dtype="<f2")
+            n_rows, row_dim = _require_pos_2d_shape(trec)
+            if "streams" not in parts or "scale" not in parts:
+                raise FITQ2FormatError(f"Packedrow tensor {name!r} missing required streams/scale parts")
+            raw_streams = parts["streams"][1]
+            raw_scale = parts["scale"][1]
+            if (len(raw_streams) % 4) != 0:
+                raise FITQ2FormatError(
+                    f"Packedrow tensor {name!r} streams length {len(raw_streams)} not a u32 multiple"
+                )
+            if len(raw_scale) != n_rows * 2:
+                raise FITQ2FormatError(
+                    f"Packedrow tensor {name!r} scale length {len(raw_scale)} != expected {n_rows * 2}"
+                )
+            streams = np.frombuffer(raw_streams, dtype="<u4")
+            scales = np.frombuffer(raw_scale, dtype="<f2")
             return self.bridge.dequant_packedrow(
                 trec["code"],
                 streams,
@@ -867,19 +1032,46 @@ class FITQ2SafetensorsReader:
             )
 
         if kind == "int8row":
-            n_rows, row_dim = int(trec["shape"][0]), int(trec["shape"][1])
-            scales = np.frombuffer(parts["scale"][1], dtype="<f2").astype(np.float32)
-            u8 = np.frombuffer(parts["u8"][1], dtype=np.uint8).reshape(n_rows, row_dim)
+            n_rows, row_dim = _require_pos_2d_shape(trec)
+            if "scale" not in parts or "u8" not in parts:
+                raise FITQ2FormatError(f"int8row tensor {name!r} missing required scale/u8 parts")
+            raw_scale = parts["scale"][1]
+            raw_u8 = parts["u8"][1]
+            if len(raw_scale) != n_rows * 2:
+                raise FITQ2FormatError(
+                    f"int8row tensor {name!r} scale length {len(raw_scale)} != expected {n_rows * 2}"
+                )
+            if len(raw_u8) != n_rows * row_dim:
+                raise FITQ2FormatError(
+                    f"int8row tensor {name!r} u8 length {len(raw_u8)} != expected {n_rows * row_dim}"
+                )
+            scales = np.frombuffer(raw_scale, dtype="<f2").astype(np.float32)
+            u8 = np.frombuffer(raw_u8, dtype=np.uint8).reshape(n_rows, row_dim)
             return scales[:, None] * (u8.astype(np.int32) - 128).astype(np.float32)
 
         if kind == "exact":
             dtype_str = trec["dtype"]
             shape = tuple(int(x) for x in trec["shape"])
+            numel = 1
+            for dim in shape:
+                if dim <= 0:
+                    raise FITQ2FormatError(f"Invalid exact tensor shape {shape!r} for {name!r}")
+                numel *= dim
+            if "data" not in parts:
+                raise FITQ2FormatError(f"Exact tensor {name!r} missing 'data' part")
             raw = parts["data"][1]
             if dtype_str == "BF16":
+                if len(raw) != numel * 2:
+                    raise FITQ2FormatError(
+                        f"Exact BF16 tensor {name!r} length {len(raw)} != expected {numel * 2}"
+                    )
                 return _bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2")).reshape(shape).copy()
             if dtype_str in _SAFETENSORS_DTYPES:
-                np_dt, _ = _SAFETENSORS_DTYPES[dtype_str]
+                np_dt, itemsize = _SAFETENSORS_DTYPES[dtype_str]
+                if len(raw) != numel * itemsize:
+                    raise FITQ2FormatError(
+                        f"Exact {dtype_str} tensor {name!r} length {len(raw)} != expected {numel * itemsize}"
+                    )
                 arr = np.frombuffer(raw, dtype=np_dt).reshape(shape).copy()
                 if dtype_str == "BOOL":
                     raw_u8 = np.frombuffer(raw, dtype=np.uint8)

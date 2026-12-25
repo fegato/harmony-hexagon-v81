@@ -678,6 +678,154 @@ class TestFITQ2NumpyBridgeAndContainer(unittest.TestCase):
                 with self.assertRaises(f2b.FITQ2FormatError, msg=f"Expected refusal for {tag}"):
                     f2b.FITQ2SafetensorsReader(d_bad, bridge=br)  # type: ignore[arg-type]
 
+            # Security & index-bounds refusals: path traversal, non-dict shard entry,
+            # negative/boolean/OOB shard index, and truncated part byte lengths
+            for tag, mutator in (
+                ("shard_traversal", lambda m: m["meta"]["shards"][0].__setitem__("file", "../escape.safetensors")),
+                ("shard_abs_path", lambda m: m["meta"]["shards"][0].__setitem__("file", "/etc/model.safetensors")),
+                ("shard_non_dict", lambda m: m["meta"].__setitem__("shards", ["model.safetensors"])),
+                ("shard_idx_neg", lambda m: m["tensors"]["L0.k.weight"].__setitem__("shard", -1)),
+                ("shard_idx_bool", lambda m: m["tensors"]["L0.k.weight"].__setitem__("shard", True)),
+                ("shard_idx_oob", lambda m: m["tensors"]["L0.k.weight"].__setitem__("shard", 9)),
+            ):
+                m_bad = json.loads(json.dumps(base_m))
+                mutator(m_bad)
+                m_bad["meta"]["weights_sha256"] = f2b.compute_logical_weights_sha256(
+                    m_bad["meta"]["tensor_sha256"], m_bad["tensors"]
+                )
+                m_bad["meta"]["signature"] = "0" * 64
+                m_bad["meta"]["signature"] = hashlib.sha256(f2b.canonical_json_bytes(m_bad)).hexdigest()
+                d_bad = td_p / f"sec_{tag}"
+                d_bad.mkdir()
+                (d_bad / "model.safetensors").write_bytes((d_single / "model.safetensors").read_bytes())
+                (d_bad / "fitq_manifest.json").write_bytes(f2b.canonical_json_bytes(m_bad))
+                with self.assertRaises(f2b.FITQ2FormatError, msg=f"Expected FITQ2FormatError for {tag}"):
+                    f2b.FITQ2SafetensorsReader(d_bad, bridge=br)  # type: ignore[arg-type]
+
+            # Truncated s_row part inside a valid-signature manifest MUST raise FITQ2FormatError on dequant
+            d_trunc = td_p / "trunc_srow"
+            d_trunc.mkdir()
+            st_meta = {"format": "fitq", "version": "2.0", "tile_order": "input_major", "manifest": "fitq_manifest.json"}
+            short_sr = np.ones(4, dtype="<f4")  # only 16 bytes instead of 32*4=128 bytes
+            sm_tr = _write_aligned_safetensors(
+                d_trunc / "model.safetensors",
+                [
+                    ("L0.q.weight.q", "U8", [32, 16], np.zeros((32, 16), dtype=np.uint8).tobytes()),
+                    ("L0.q.weight.s_row", "F32", [4], short_sr.tobytes()),
+                ],
+                st_meta,
+            )
+            h_tr = hashlib.sha256(short_sr.tobytes() + bytes(32 * 16)).hexdigest()
+            trecs_tr = {
+                "L0.q.weight": {
+                    "kind": "plain8", "layer": 0,
+                    "parts": {"s_row": "L0.q.weight.s_row", "u8": "L0.q.weight.q"},
+                    "role": "attn", "rot_in": 1, "rot_out": 1, "shape": [32, 16], "sign_in": None, "shard": 0,
+                }
+            }
+            m_tr = {
+                "format": "FITQ",
+                "meta": {
+                    "a8_block_size": 128,
+                    "names": {"embedding": "emb", "experts": "exp", "head": "lm_head", "layers": "layers"},
+                    "partial": None,
+                    "shards": [sm_tr],
+                    "signature": "0" * 64,
+                    "snapshot": "2.0",
+                    "tensor_sha256": {"L0.q.weight": h_tr},
+                    "weights_sha256": f2b.compute_logical_weights_sha256({"L0.q.weight": h_tr}, trecs_tr),
+                },
+                "tensors": trecs_tr,
+                "tile_order": "input_major",
+                "version": 2,
+            }
+            m_tr["meta"]["signature"] = hashlib.sha256(f2b.canonical_json_bytes(m_tr)).hexdigest()
+            (d_trunc / "fitq_manifest.json").write_bytes(f2b.canonical_json_bytes(m_tr))
+            r_tr = f2b.FITQ2SafetensorsReader(d_trunc, bridge=br)  # type: ignore[arg-type]
+            with self.assertRaises(f2b.FITQ2FormatError):
+                r_tr.dequant_tensor("L0.q.weight")
+
+    def test_03_ctypes_buffer_bounds_guards_prevent_oob(self) -> None:
+        """Verify FITQ2Bridge rejects short/invalid buffers BEFORE invoking any C FFI symbol."""
+        class _StubLib:
+            def q4_bridge_fitq2_code_id_by_name(self, name: bytes) -> int:
+                s = name.decode("ascii")
+                return FITQ2_ALL_15_CODES.index(s) if s in FITQ2_ALL_15_CODES else -1
+
+            def q4_bridge_fitq2_ring_words(self, cid: int, ring_vals: int) -> int:
+                cname = FITQ2_ALL_15_CODES[cid]
+                sp = PY_FITQ2_SPEC[cname]
+                if ring_vals <= 0 or ring_vals > 256 or (ring_vals % 32) != 0:
+                    return 0
+                if sp["V"] == 16 and (ring_vals % 64) != 0:
+                    return 0
+                wc, wf = _py_ring_word_counts(cname, ring_vals)
+                return wc + wf
+
+            def __getattr__(self, item: str):
+                raise AssertionError(f"C symbol {item!r} must NOT be called on invalid/short buffers!")
+
+        br = object.__new__(f2b.FITQ2Bridge)
+        br._lib = _StubLib()  # type: ignore[assignment]
+
+        # check_pad_bits & decode_ring: short words buffer must raise ValueError; invalid ring_vals safe
+        self.assertEqual(br.check_pad_bits("fq0p5", np.zeros(1, dtype=np.uint32), 32), -1)
+        with self.assertRaises(ValueError):
+            br.check_pad_bits("fq0p5", np.zeros(3, dtype=np.uint32), 256)
+        with self.assertRaises(ValueError):
+            br.decode_ring("fq4", np.zeros(10, dtype=np.uint32), 256)
+        with self.assertRaises(ValueError):
+            br.decode_ring("fq0p5", np.zeros(4, dtype=np.uint32), 0)
+
+        # dequant_packed: non-positive dims, bad s_row, short in_signs / out_signs
+        with self.assertRaises(ValueError):
+            br.dequant_packed("fq0p5", np.zeros(4, dtype=np.uint32), np.ones(16, dtype=np.float32), 0.75, 0, 16)
+        with self.assertRaises(ValueError):
+            br.dequant_packed(
+                "fq0p5", np.zeros(16, dtype=np.uint32), np.ones(64, dtype=np.float32), 0.75, 64, 64,
+                in_signs=np.zeros(1, dtype=np.uint32),  # need 2 words for 64 cols
+            )
+        with self.assertRaises(ValueError):
+            br.dequant_packed(
+                "fq0p5", np.zeros(16, dtype=np.uint32), np.ones(64, dtype=np.float32), 0.75, 64, 64,
+                out_signs=np.zeros(1, dtype=np.uint32),  # need 2 words for 64 rows
+            )
+
+        # dequant_plain8: wrong s_row shape, non-positive dims, short in_signs / out_signs
+        with self.assertRaises(ValueError):
+            br.dequant_plain8(np.zeros((16, 16), dtype=np.uint8), np.ones(8, dtype=np.float32), 16, 16)
+        with self.assertRaises(ValueError):
+            br.dequant_plain8(
+                np.zeros((64, 64), dtype=np.uint8), np.ones(64, dtype=np.float32), 64, 64,
+                in_signs=np.zeros(1, dtype=np.uint32),
+            )
+        with self.assertRaises(ValueError):
+            br.dequant_plain8(
+                np.zeros((64, 64), dtype=np.uint8), np.ones(64, dtype=np.float32), 64, 64,
+                out_signs=np.zeros(1, dtype=np.uint32),
+            )
+
+        # quantize_a8: empty array refused
+        with self.assertRaises(ValueError):
+            br.quantize_a8(np.zeros((1, 0), dtype=np.float32))
+
+        # dot_row_factored: empty q, mismatched a, invalid b_a8, short scales/sums
+        q256 = np.zeros(256, dtype=np.uint8)
+        a256 = np.zeros(256, dtype=np.int8)
+        sc2 = np.ones(2, dtype=np.float32)
+        with self.assertRaises(ValueError):
+            br.dot_row_factored("fq4", np.zeros(0, dtype=np.uint8), np.zeros(0, dtype=np.int8), sc2, 0.1, 0.1, 128)
+        with self.assertRaises(ValueError):
+            br.dot_row_factored("fq4", q256, np.zeros(128, dtype=np.int8), sc2, 0.1, 0.1, 128)
+        with self.assertRaises(ValueError):
+            br.dot_row_factored("fq4", q256, a256, sc2, 0.1, 0.1, 0)
+        with self.assertRaises(ValueError):
+            br.dot_row_factored("fq4", q256, a256, sc2, 0.1, 0.1, 96)
+        with self.assertRaises(ValueError):
+            br.dot_row_factored("fq4", q256, a256, np.ones(1, dtype=np.float32), 0.1, 0.1, 128)
+        with self.assertRaises(ValueError):
+            br.dot_row_factored("fq4", q256, a256, sc2, 0.1, 0.1, 128, a_sums=np.zeros(1, dtype=np.int32))
+
 
 @unittest.skipUnless(HAS_NUMPY and HAS_MPL, "NumPy + Matplotlib required for 3-way charting tests")
 class TestV7ThreeWayChartPipeline(unittest.TestCase):
