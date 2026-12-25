@@ -1250,6 +1250,358 @@ static void test_fuzz_5000_iters(void) {
     SKV_CHECK(1, "Completed 5,000-iteration malformed/overflow/UTF-8 fuzz pass cleanly");
 }
 
+/* =========================================================================
+ * Test 10: Adversarial Regression Suite (All 6 P0/P1 Hardening Checks)
+ * ========================================================================= */
+
+static void test_audit_regressions_p0_p1(void) {
+    printf("--- [Test 10] Adversarial P0/P1 Regression Suite (6 Checks) ---\n");
+
+    /* Reg 1 [P0]: window_bytes < chunk_bytes (32 < 64 & 32 < 128) high-entropy ASCII (0 OOB) */
+    {
+        q4_skv_noise_cfg_t ncfg;
+        q4_skv_noise_cfg_default(&ncfg);
+        ncfg.window_bytes = 32u;
+        ncfg.chunk_bytes = 64u;
+        ncfg.entropy_thresh_bpb = 4.0f;
+        uint8_t hi_ascii[256];
+        uint64_t s = 0x123456789ABCDEF0ULL;
+        for (size_t i = 0u; i < sizeof(hi_ascii); ++i) {
+            hi_ascii[i] = (uint8_t)(33u + (rng_next(&s) % 93u)); /* Printable ASCII */
+        }
+        uint8_t mask[16];
+        q4_skv_noise_stats_t nst;
+        SKV_CHECK(q4_skv_noise_gate_scan(hi_ascii, 128u, &ncfg, mask, sizeof(mask), &nst) == 0,
+                  "Reg1: window_bytes=32 chunk_bytes=64 len=128 clean under ASan/UBSan");
+        ncfg.chunk_bytes = 128u;
+        SKV_CHECK(q4_skv_noise_gate_scan(hi_ascii, 256u, &ncfg, mask, sizeof(mask), &nst) == 0,
+                  "Reg1: window_bytes=32 chunk_bytes=128 len=256 clean under ASan/UBSan");
+    }
+
+    /* Reg 2 [P0]: >256-tok clean span active symbols + >64-tok evicted span symbols */
+    {
+        str_builder_t sb;
+        sb_init(&sb, 16384u);
+        for (int i = 0; i < 65; ++i) {
+            sb_append(&sb, "Standard paragraph sentence containing eight distinct lexical words.\n");
+        }
+        sb_append(&sb, "Final marker TAIL_MARKER_520_Z9 confirms full span indexing.\n");
+
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, sb.data, sb.len, NULL) == 0,
+                  "Reg2a: ingest ~540-tok single-span clean doc");
+        q4_skv_engine_stats_t st;
+        (void)q4_skv_get_stats(eng, &st);
+        SKV_CHECK(st.doc_tokens > 400u && st.num_spans == 1u,
+                  "Reg2a: doc > 400 tokens held in 1 contiguous span");
+        SKV_CHECK(q4_skv_active_contains_symbol(eng, "TAIL_MARKER_520_Z9", 18u),
+                  "Reg2a: symbol past token 256 present in active_sym_set");
+        q4_skv_spill_query_result_t qres;
+        SKV_CHECK(q4_skv_query_spill(eng, "TAIL_MARKER_520_Z9", 18u, &qres) == 0 &&
+                  qres.active_register_hits >= 1u && qres.route == Q4_SKV_ROUTE_FAST_O1,
+                  "Reg2a: query_spill finds symbol past token 256 in active register");
+        q4_skv_engine_destroy(eng);
+        sb_free(&sb);
+
+        /* Reg 2b: Evicted span > 64 tokens during apply_diff() indexes tail symbols */
+        q4_skv_config_t ecfg;
+        q4_skv_config_default(&ecfg);
+        ecfg.max_salient_tokens = 140u;
+        ecfg.sink_tokens = 16u;
+        ecfg.recent_tokens = 16u;
+        ecfg.max_spans = 2u;
+        ecfg.max_span_toks = 80u;
+        ecfg.max_merge_toks = 96u;
+        ecfg.diff_flank_bytes = 512u;
+
+        str_builder_t db;
+        sb_init(&db, 32768u);
+        sb_append(&db, "Header sink words initializing small budget eviction test.\n\n");
+        for (int i = 0; i < 60; ++i) {
+            sb_append(&db, "filler background routine word line padding text here now.\n");
+        }
+        /* Create a dense 75-token clause whose tail token (> 64 tokens in) is EVICT_TAIL_SYM_75 */
+        sb_append(&db, "\nPolicy block ALPHA_SPAN_01 must enforce rules ");
+        for (int k = 0; k < 66; ++k) sb_append(&db, "clause ");
+        sb_append(&db, "EVICT_TAIL_SYM_75 limit 99000 USD.\n\n");
+        for (int i = 0; i < 60; ++i) {
+            sb_append(&db, "filler background routine word line padding text here now.\n");
+        }
+        size_t edit_spot = db.len;
+        sb_append(&db, "Editable middle placeholder text awaiting high-priority update.\n\n");
+        for (int i = 0; i < 60; ++i) {
+            sb_append(&db, "filler background routine word line padding text here now.\n");
+        }
+        sb_append(&db, "Footer recent words closing small budget eviction test.\n");
+
+        q4_skv_engine_t *ee = q4_skv_engine_create(&ecfg);
+        SKV_CHECK(ee != NULL && q4_skv_ingest(ee, db.data, db.len, NULL) == 0,
+                  "Reg2b: initial ingest");
+        /* Inject a huge high-salience code+legal block via apply_diff to force eviction of ALPHA_SPAN_01 */
+        const char *big_patch =
+            "CRITICAL_OVERRIDE_999 must forbid 999999 USD unless assert(allow != deny && x >= 10): "
+            "return False; CRITICAL_B_888 must forbid 888888 EUR unless require(y <= 20): return True.\n";
+        q4_skv_diff_result_t dr;
+        SKV_CHECK(q4_skv_apply_diff(ee, edit_spot, edit_spot + 20u,
+                                    big_patch, strlen(big_patch), &dr) == 0,
+                  "Reg2b: apply_diff forces span eviction");
+        q4_skv_spill_query_result_t eqr;
+        SKV_CHECK(q4_skv_query_spill(ee, "EVICT_TAIL_SYM_75", 17u, &eqr) == 0,
+                  "Reg2b: query EVICT_TAIL_SYM_75");
+        bool active_or_caught = q4_skv_active_contains_symbol(ee, "EVICT_TAIL_SYM_75", 17u) ||
+                                (eqr.route == Q4_SKV_ROUTE_TARGETED_FETCH) ||
+                                (eqr.route == Q4_SKV_ROUTE_GLOBAL_ESCALATE);
+        SKV_CHECK(active_or_caught,
+                  "Reg2b: tail symbol past token 64 never silently dropped on eviction");
+        q4_skv_engine_destroy(ee);
+        sb_free(&db);
+    }
+
+    /* Reg 3 [P0]: BOF and EOF apply_diff() produce strictly disjoint, non-duplicated spans */
+    {
+        str_builder_t sb;
+        sb_init(&sb, 32768u);
+        sb_append(&sb, "HEADER_GATE_01: if balance >= 5000: return True\n");
+        for (int i = 0; i < 160; ++i) {
+            sb_append(&sb, "Routine background telemetry line verifying nominal cluster status cleanly.\n");
+        }
+        size_t eof_clause_off = sb.len;
+        sb_append(&sb, "FOOTER_GATE_99: if retries >= 3: return False\n");
+
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        cfg.max_salient_tokens = 256u;
+        cfg.sink_tokens = 32u;
+        cfg.recent_tokens = 32u;
+        cfg.max_spans = 6u;
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, sb.data, sb.len, NULL) == 0,
+                  "Reg3: BOF/EOF ingest");
+
+        /* Edit inside BOF header (within diff_flank_bytes of byte 0) */
+        const char *h_ge = strstr(sb.data, ">=");
+        SKV_CHECK(h_ge != NULL, "Reg3: find header >=");
+        size_t h_off = (size_t)(h_ge - sb.data);
+        q4_skv_diff_result_t dr;
+        SKV_CHECK(q4_skv_apply_diff(eng, h_off, h_off + 2u, ">", 1u, &dr) == 0,
+                  "Reg3: BOF apply_diff");
+
+        q4_skv_span_t spans[Q4_SKV_MAX_SPANS + 2u];
+        uint32_t nsp = 0u;
+        q4_skv_engine_stats_t st;
+        (void)q4_skv_get_spans(eng, spans, Q4_SKV_MAX_SPANS + 2u, &nsp);
+        (void)q4_skv_get_stats(eng, &st);
+        bool disjoint = true;
+        uint32_t sum_t = 0u;
+        for (uint32_t i = 0u; i < nsp; ++i) {
+            sum_t += (spans[i].tok_end - spans[i].tok_start);
+            if (i > 0u && (spans[i].tok_start < spans[i - 1u].tok_end ||
+                           spans[i].byte_start < spans[i - 1u].byte_end)) {
+                disjoint = false;
+            }
+        }
+        SKV_CHECK(disjoint && sum_t == st.active_tokens,
+                  "Reg3: BOF diff spans strictly disjoint & exact token sum");
+
+        char *atxt = (char *)malloc(32768u);
+        size_t alen = 0u;
+        SKV_CHECK(q4_skv_extract_active_text(eng, atxt, 32768u, &alen) == 0, "Reg3: extract active");
+        const char *first_hdr = strstr(atxt, "HEADER_GATE_01");
+        SKV_CHECK(first_hdr != NULL && strstr(first_hdr + 14u, "HEADER_GATE_01") == NULL,
+                  "Reg3: BOF header appears exactly once in active text (0 duplicates)");
+
+        /* Now edit inside EOF footer (shifted by -1 byte after '>=' -> '>') */
+        size_t f_base = eof_clause_off - 1u;
+        SKV_CHECK(q4_skv_apply_diff(eng, f_base + 27u, f_base + 29u, ">", 1u, &dr) == 0,
+                  "Reg3: EOF apply_diff");
+        (void)q4_skv_get_spans(eng, spans, Q4_SKV_MAX_SPANS + 2u, &nsp);
+        (void)q4_skv_get_stats(eng, &st);
+        disjoint = true;
+        sum_t = 0u;
+        for (uint32_t i = 0u; i < nsp; ++i) {
+            sum_t += (spans[i].tok_end - spans[i].tok_start);
+            if (i > 0u && (spans[i].tok_start < spans[i - 1u].tok_end ||
+                           spans[i].byte_start < spans[i - 1u].byte_end)) {
+                disjoint = false;
+            }
+        }
+        SKV_CHECK(disjoint && sum_t == st.active_tokens,
+                  "Reg3: EOF diff spans strictly disjoint & exact token sum");
+        SKV_CHECK(q4_skv_extract_active_text(eng, atxt, 32768u, &alen) == 0, "Reg3: extract EOF active");
+        const char *first_ftr = strstr(atxt, "FOOTER_GATE_99");
+        SKV_CHECK(first_ftr != NULL && strstr(first_ftr + 14u, "FOOTER_GATE_99") == NULL,
+                  "Reg3: EOF footer appears exactly once in active text (0 duplicates)");
+
+        free(atxt);
+        q4_skv_engine_destroy(eng);
+        sb_free(&sb);
+    }
+
+    /* Reg 4 [P0]: > max_spans + 2 clean islands separated by Base64 noise (0 silent drops!) */
+    {
+        str_builder_t sb;
+        sb_init(&sb, 32768u);
+        char b64_blk[512];
+        for (int i = 0; i < 10; ++i) {
+            char para[256];
+            snprintf(para, sizeof(para),
+                     "Paragraph %02d clean specification verifying key ISLAND_KEY_%02d_Q8 "
+                     "with explicit quota limit %d USD under local review policy.\n",
+                     i, i, 10000 + i * 777);
+            sb_append(&sb, para);
+            if (i < 9) {
+                fill_random_base64(b64_blk, sizeof(b64_blk), false, 0xAAAA0000ULL + (uint64_t)i);
+                sb_append_n(&sb, b64_blk, sizeof(b64_blk));
+                sb_append(&sb, "\n");
+            }
+        }
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        cfg.max_salient_tokens = 2048u;
+        cfg.max_spans = 4u; /* max_spans + 2 = 6 < 10 clean islands! */
+
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, sb.data, sb.len, NULL) == 0,
+                  "Reg4: ingest 10 noise-separated clean islands");
+        q4_skv_span_t spans[Q4_SKV_MAX_SPANS + 2u];
+        uint32_t nsp = 0u;
+        q4_skv_engine_stats_t st;
+        (void)q4_skv_get_spans(eng, spans, Q4_SKV_MAX_SPANS + 2u, &nsp);
+        (void)q4_skv_get_stats(eng, &st);
+        uint32_t sum_toks = 0u;
+        for (uint32_t i = 0u; i < nsp; ++i) sum_toks += (spans[i].tok_end - spans[i].tok_start);
+        SKV_CHECK(sum_toks == st.active_tokens,
+                  "Reg4: reported active_tokens matches exact sum of kept span tokens");
+        SKV_CHECK(st.spill_dir_count > 0u, "Reg4: dropped islands populated spill_dir & Bloom");
+
+        uint32_t silent_drops = 0u;
+        uint32_t saw_evicted_fetch = 0u;
+        for (int i = 0; i < 10; ++i) {
+            char key[32];
+            snprintf(key, sizeof(key), "ISLAND_KEY_%02d_Q8", i);
+            bool in_act = q4_skv_active_contains_symbol(eng, key, strlen(key));
+            q4_skv_spill_query_result_t qres;
+            (void)q4_skv_query_spill(eng, key, strlen(key), &qres);
+            if (!in_act) {
+                if (qres.route == Q4_SKV_ROUTE_TARGETED_FETCH ||
+                    qres.route == Q4_SKV_ROUTE_GLOBAL_ESCALATE) {
+                    saw_evicted_fetch++;
+                } else {
+                    silent_drops++;
+                }
+            }
+        }
+        SKV_CHECK(silent_drops == 0u && saw_evicted_fetch > 0u,
+                  "Reg4: 0 silent drops across all 10 noise-split islands (evicted -> TARGETED_FETCH)");
+        q4_skv_engine_destroy(eng);
+        sb_free(&sb);
+    }
+
+    /* Reg 5 [P1]: Exact prefix_reusable_tokens on mid-token edit & adjacent insertion */
+    {
+        str_builder_t sb;
+        sb_init(&sb, 32768u);
+        for (int i = 0; i < 120; ++i) {
+            sb_append(&sb, "routine background log entry confirming stable node state.\n");
+        }
+        size_t target_tok_start_byte = sb.len;
+        sb_append(&sb, "threshold_250000 ");
+        size_t adj_tok_start_byte = sb.len;
+        sb_append(&sb, "alpha beta\n");
+        for (int i = 0; i < 120; ++i) {
+            sb_append(&sb, "routine background log entry confirming stable node state.\n");
+        }
+
+        /* Count exact ground-truth token index of threshold_250000 and alpha */
+        uint32_t mut_tok_idx = 0u;
+        (void)q4_skv_tokenize_utf8(sb.data, target_tok_start_byte, NULL, 0u, &mut_tok_idx);
+        uint32_t alpha_tok_idx = 0u;
+        (void)q4_skv_tokenize_utf8(sb.data, adj_tok_start_byte, NULL, 0u, &alpha_tok_idx);
+
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, sb.data, sb.len, NULL) == 0,
+                  "Reg5: mid-token prefix ingest");
+
+        /* Mid-token edit: replace trailing "000" inside "threshold_250000" -> "999" */
+        q4_skv_diff_result_t dr;
+        SKV_CHECK(q4_skv_apply_diff(eng, target_tok_start_byte + 13u, target_tok_start_byte + 16u,
+                                    "999", 3u, &dr) == 0,
+                  "Reg5a: mid-token edit applied");
+        SKV_CHECK(dr.prefix_reusable_tokens == mut_tok_idx,
+                  "Reg5a: exact prefix_reusable_tokens == mutated_tok_idx (no +1 over-count!)");
+
+        /* Adjacent insertion directly after "alpha" (byte_end of "alpha") merging into "alphabeta" */
+        SKV_CHECK(q4_skv_apply_diff(eng, adj_tok_start_byte + 5u, adj_tok_start_byte + 5u,
+                                    "gamma", 5u, &dr) == 0,
+                  "Reg5b: adjacent word-char insertion applied");
+        SKV_CHECK(dr.prefix_reusable_tokens == alpha_tok_idx,
+                  "Reg5b: adjacent insertion invalidates merged token (exact prefix_reusable_tokens)");
+
+        q4_skv_engine_destroy(eng);
+        sb_free(&sb);
+    }
+
+    /* Reg 6 [P1]: snapshot_load clears stale prior doc & enforces target engine budget */
+    {
+        q4_skv_config_t cfg_std;
+        q4_skv_config_default(&cfg_std);
+        q4_skv_engine_t *e_src = q4_skv_engine_create(&cfg_std);
+        q4_skv_engine_t *e_dst = q4_skv_engine_create(&cfg_std);
+
+        str_builder_t doc_alpha, doc_omega;
+        sb_init(&doc_alpha, 8192u);
+        sb_init(&doc_omega, 8192u);
+        for (int i = 0; i < 40; ++i) {
+            sb_append(&doc_alpha, "Alpha document record ALPHA_ONLY_KEY_111 with policy data.\n");
+            sb_append(&doc_omega, "Omega prior document OMEGA_STALE_KEY_999 with old secrets.\n");
+        }
+        SKV_CHECK(q4_skv_ingest(e_src, doc_alpha.data, doc_alpha.len, NULL) == 0, "Reg6: ingest ALPHA");
+        SKV_CHECK(q4_skv_ingest(e_dst, doc_omega.data, doc_omega.len, NULL) == 0, "Reg6: ingest OMEGA");
+        SKV_CHECK(q4_skv_active_contains_symbol(e_dst, "OMEGA_STALE_KEY_999", 19u),
+                  "Reg6: OMEGA present before snapshot load");
+
+        size_t ssz = q4_skv_snapshot_size(e_src);
+        uint8_t *sbuf = (uint8_t *)malloc(ssz);
+        size_t sw = 0u;
+        SKV_CHECK(q4_skv_snapshot_save(e_src, sbuf, ssz, &sw) == 0 && sw == ssz, "Reg6: save ALPHA snap");
+        SKV_CHECK(q4_skv_snapshot_load(e_dst, sbuf, sw) == 0, "Reg6: load ALPHA snap into OMEGA engine");
+
+        q4_skv_engine_stats_t dst_st;
+        (void)q4_skv_get_stats(e_dst, &dst_st);
+        SKV_CHECK(!q4_skv_active_contains_symbol(e_dst, "OMEGA_STALE_KEY_999", 19u),
+                  "Reg6a: stale OMEGA symbol cleared after snapshot_load");
+        SKV_CHECK(dst_st.doc_bytes == 0u, "Reg6a: stale prior doc_buf length cleared to 0");
+
+        /* Reg 6b: Reject snapshot exceeding target engine's max_salient_tokens budget */
+        q4_skv_config_t cfg_small;
+        q4_skv_config_default(&cfg_small);
+        cfg_small.max_salient_tokens = 64u;
+        cfg_small.sink_tokens = 8u;
+        cfg_small.recent_tokens = 8u;
+        cfg_small.max_spans = 2u;
+        cfg_small.max_span_toks = 16u;
+        cfg_small.max_merge_toks = 24u;
+        q4_skv_engine_t *e_small = q4_skv_engine_create(&cfg_small);
+        SKV_CHECK(e_small != NULL && q4_skv_snapshot_load(e_small, sbuf, sw) == -1,
+                  "Reg6b: fail-closed reject snapshot exceeding target max_salient_tokens");
+        q4_skv_engine_stats_t sm_st;
+        (void)q4_skv_get_stats(e_small, &sm_st);
+        SKV_CHECK(sm_st.active_tokens == 0u && sm_st.num_spans == 0u,
+                  "Reg6b: rejected load left target engine state untouched");
+
+        free(sbuf);
+        q4_skv_engine_destroy(e_small);
+        q4_skv_engine_destroy(e_dst);
+        q4_skv_engine_destroy(e_src);
+        sb_free(&doc_omega);
+        sb_free(&doc_alpha);
+    }
+}
+
 int main(void) {
     printf("========================================================================\n");
     printf("Harmony V8 Clean-Room O(1) Salient-Hippocampus QSA KV Test Suite\n");
@@ -1264,6 +1616,7 @@ int main(void) {
     test_snapshot_fail_closed();
     test_tsan_concurrent_rw();
     test_fuzz_5000_iters();
+    test_audit_regressions_p0_p1();
 
     printf("========================================================================\n");
     printf("SUMMARY: passed=%d failed=%d\n", g_pass, g_fail);
