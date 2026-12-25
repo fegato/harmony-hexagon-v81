@@ -61,8 +61,10 @@ typedef enum q4_audio_model_kind_e {
     Q4_AUD_MODEL_QWEN3_ASR_06B      = 1, /* Qwen/Qwen3-ASR-0.6B (Apache-2.0) */
     Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS = 2, /* SILMA TTS v1 (Apache-2.0) + Vocos 24kHz (MIT) */
     Q4_AUD_MODEL_COHERE_ASR2        = 3, /* CohereLabs/cohere-transcribe-2.0[-nano] (Apache-2.0) */
-    Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC = 4  /* Audar-TTS-V1-Flash (AudarAI Open v1.0) + NeuCodec (Apache-2.0) */
+    Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC = 4, /* Audar-TTS-V1-Flash (AudarAI Open v1.0) + NeuCodec (Apache-2.0) */
+    Q4_AUD_MODEL_SUPERTONIC3        = 5  /* Supertone/supertonic-3 44.1 kHz 5-step Flow-Matching TTS (Open RAIL-M) */
 } q4_audio_model_kind_t;
+#define Q4_AUD_MODEL_SUPERTONIC3 Q4_AUD_MODEL_SUPERTONIC3
 
 typedef enum q4_audio_qtype_e {
     Q4_AUD_QT_F32      = 0, /* IEEE-754 float32 (4 B/elem) */
@@ -716,6 +718,8 @@ int  q4_tts_synthesize_pcm16_stream(q4_tts_ctx_t *ctx,
                                     void *user,
                                     q4_tts_stats_t *out_stats);
 const char *q4_tts_model_name(const q4_tts_ctx_t *ctx);
+uint32_t    q4_tts_get_model_kind(const q4_tts_ctx_t *ctx);
+uint32_t    q4_tts_get_sample_rate(const q4_tts_ctx_t *ctx);
 
 /* Thread-safe atomic barge-in abort (checked every LLM / ODE / codec step for <= 20 ms stop) */
 void q4_tts_request_abort(q4_tts_ctx_t *ctx);

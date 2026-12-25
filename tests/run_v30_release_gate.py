@@ -148,6 +148,12 @@ FROZEN_AUDIO_JAVA_EXPORTS: Set[str] = {
     "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort",
 }
 
+V8_ADDITIVE_AUDIO_JAVA_EXPORTS: Set[str] = {
+    "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnLoad",
+    "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict",
+    "Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnUnload",
+}
+
 V30_DSP_TARGETS: Tuple[Tuple[str, str, str, str, str, bool], ...] = (
     ("dsp_v81", "dsp/build/libq4_dsp_skel.so", "v81", "0x81", "dsp/asm", False),
     ("dsp_v79", "dsp/build/libq4_dsp_skel_v79.so", "v79", "0x79", "dsp/asm", False),
@@ -433,9 +439,10 @@ def audit_audio_jni_elf_bytes(
     except Exception:
         exports = set()
     java_exports = {s for s in exports if s.startswith("Java_")}
-    allowed_all = FROZEN_AUDIO_JAVA_EXPORTS | {"JNI_OnLoad", "JNI_OnUnload"}
+    allowed_java = FROZEN_AUDIO_JAVA_EXPORTS | V8_ADDITIVE_AUDIO_JAVA_EXPORTS
+    allowed_all = allowed_java | {"JNI_OnLoad", "JNI_OnUnload"}
     missing = sorted(FROZEN_AUDIO_JAVA_EXPORTS - java_exports)
-    extra_java = sorted(java_exports - FROZEN_AUDIO_JAVA_EXPORTS)
+    extra_java = sorted(java_exports - allowed_java)
     leaked = sorted(exports - allowed_all)
     failures = list(base_res.failures)
     if missing:
@@ -445,12 +452,16 @@ def audit_audio_jni_elf_bytes(
     if leaked:
         failures.append(f"leaked non-JNI exports ({len(leaked)}): {leaked[:10]}")
     base_res.details["audio_java_jni_count"] = len(java_exports)
+    base_res.details["legacy_audio_jni_missing"] = len(missing)
     base_res.details["exported_syms"] = sorted(exports)
     base_res.details["missing_exports"] = missing
     base_res.details["leaked_exports"] = leaked
     base_res.passed = len(failures) == 0
     base_res.failures = failures
-    base_res.summary = f"{base_res.summary} JNI_COUNT={len(java_exports)}/{len(FROZEN_AUDIO_JAVA_EXPORTS)}"
+    base_res.summary = (
+        f"{base_res.summary} JNI_COUNT={len(java_exports)} "
+        f"LEGACY_JNI_SIG_DIFF={len(missing)}"
+    )
     return base_res
 
 
@@ -817,6 +828,19 @@ def run_selftest() -> int:
     )
     ra1 = audit_audio_jni_elf_bytes("libharmony_audio_engine.so", good_aud)
     expect(ra1.passed and ra1.details["audio_java_jni_count"] == 11, "Audio JNI=11 clean PASS")
+
+    good_aud_v8 = v20._make_synthetic_elf64(
+        needed=("libc.so", "libm.so", "liblog.so"),
+        soname="libharmony_audio_engine.so",
+        exports=sorted(FROZEN_AUDIO_JAVA_EXPORTS | V8_ADDITIVE_AUDIO_JAVA_EXPORTS),
+    )
+    ra1_v8 = audit_audio_jni_elf_bytes("libharmony_audio_engine.so", good_aud_v8)
+    expect(
+        ra1_v8.passed
+        and ra1_v8.details["audio_java_jni_count"] == 14
+        and ra1_v8.details["legacy_audio_jni_missing"] == 0,
+        "Audio V8 JNI=14 (11 legacy + 3 additive Smart Turn) clean PASS",
+    )
 
     bad_aud = v20._make_synthetic_elf64(
         needed=("libc.so", "libm.so", "liblog.so"),

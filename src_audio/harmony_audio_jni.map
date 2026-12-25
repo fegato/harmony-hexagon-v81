@@ -12,6 +12,9 @@
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16;
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming;
     Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnLoad;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict;
+    Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnUnload;
   local:
     *;
 };

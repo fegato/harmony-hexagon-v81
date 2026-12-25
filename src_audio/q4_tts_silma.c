@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
+#include "q4_tts_supertonic3.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -68,8 +69,11 @@ struct q4_tts_ctx_s {
     q4_tts_cfg_t        cfg;
     q4_tts_vocab_t      vocab;
     q4_tts_audar_ctx_t *audar; /* non-NULL when model_kind == Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC */
+    q4_tts_st3_ctx_t   *st3;   /* non-NULL when model_kind == Q4_AUD_MODEL_SUPERTONIC3 */
     int                 n_threads;
     _Atomic bool        abort_requested;
+    _Atomic uint32_t    st3_last_chunks;
+    _Atomic bool        st3_last_aborted;
 };
 
 /* =========================================================================
@@ -689,10 +693,180 @@ static void fill_gaussian(float *dst, size_t n, uint64_t seed) {
  * 6. Public SILMA TTS + Vocos Open / Synthesize / Close API
  * ========================================================================= */
 
+static uint32_t tts_peek_q4au_model_kind(const char *path) {
+    if (!path || !path[0]) return 0u;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0u;
+    q4_audio_header_t hdr;
+    const size_t nr = fread(&hdr, 1u, sizeof(hdr), fp);
+    fclose(fp);
+    if (nr != sizeof(hdr)) return 0u;
+    if (hdr.magic[0] != Q4_AUD_MAGIC_0 || hdr.magic[1] != Q4_AUD_MAGIC_1 ||
+        hdr.magic[2] != Q4_AUD_MAGIC_2 || hdr.magic[3] != Q4_AUD_MAGIC_3 ||
+        hdr.version != Q4_AUD_FORMAT_VERSION) {
+        return 0u;
+    }
+    return hdr.model_kind;
+}
+
+static bool st3_utf8_has_arabic(const char *s) {
+    if (!s) return false;
+    const size_t len = strlen(s);
+    size_t pos = 0u;
+    while (pos < len) {
+        uint32_t cp = 0u;
+        size_t adv = utf8_next_char(s, len, pos, &cp);
+        if (adv == 0u) break;
+        pos += adv;
+        if ((cp >= 0x0600u && cp <= 0x06FFu) ||
+            (cp >= 0x0750u && cp <= 0x077Fu) ||
+            (cp >= 0xFB50u && cp <= 0xFDFFu) ||
+            (cp >= 0xFE70u && cp <= 0xFEFFu)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int st3_build_params_from_hint(const char *utf8_text,
+                                      const char *lang_hint_opt,
+                                      float speed,
+                                      uint32_t ode_steps,
+                                      uint32_t target_sample_rate,
+                                      char lang_buf[16],
+                                      char voice_buf[16],
+                                      q4_tts_st3_params_t *out_p) {
+    q4_tts_supertonic3_default_params(out_p);
+    snprintf(lang_buf, 16u, "%s", st3_utf8_has_arabic(utf8_text) ? "ar" : "na");
+    snprintf(voice_buf, 16u, "M1");
+    out_p->lang  = lang_buf;
+    out_p->voice = voice_buf;
+    out_p->steps = (ode_steps > 0u) ? ode_steps : Q4_ST3_DEFAULT_STEPS;
+    if (out_p->steps > Q4_ST3_MAX_STEPS) out_p->steps = Q4_ST3_MAX_STEPS;
+
+    if (isfinite(speed) && speed > 0.0f) {
+        float s = speed;
+        if (s < Q4_ST3_MIN_SPEED) s = Q4_ST3_MIN_SPEED;
+        if (s > Q4_ST3_MAX_SPEED) s = Q4_ST3_MAX_SPEED;
+        out_p->speed = s;
+    } else {
+        out_p->speed = Q4_ST3_DEFAULT_SPEED;
+    }
+    out_p->target_sample_rate = (target_sample_rate >= 8000u) ? target_sample_rate : 0u;
+
+    if (!lang_hint_opt || !lang_hint_opt[0]) return Q4_AUD_OK;
+
+    const char *p = lang_hint_opt;
+    bool first_tok = true;
+    while (*p) {
+        while (*p == ';' || *p == ',' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ';' && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        const size_t tlen = (size_t)(end - start);
+        if (tlen == 0u) continue;
+
+        const char *eq = (const char *)memchr(start, '=', tlen);
+        if (!eq && first_tok) {
+            char ltok[16];
+            const size_t cp_n = (tlen < sizeof(ltok) - 1u) ? tlen : (sizeof(ltok) - 1u);
+            for (size_t i = 0u; i < cp_n; i++) {
+                ltok[i] = (char)tolower((unsigned char)start[i]);
+            }
+            ltok[cp_n] = '\0';
+            if (strcmp(ltok, "auto") == 0) {
+                snprintf(lang_buf, 16u, "%s", st3_utf8_has_arabic(utf8_text) ? "ar" : "na");
+            } else if (strcmp(ltok, "ar-en") == 0 || strcmp(ltok, "en-ar") == 0) {
+                snprintf(lang_buf, 16u, "ar");
+            } else if (q4_tts_supertonic3_is_lang_supported(ltok)) {
+                snprintf(lang_buf, 16u, "%s", ltok);
+            } else {
+                return Q4_AUD_ERR_UNSUP;
+            }
+        } else if (eq) {
+            const size_t klen = (size_t)(eq - start);
+            const char *val   = eq + 1;
+            const size_t vlen = (size_t)(end - val);
+            if ((klen == 5u && strncmp(start, "voice", 5u) == 0) ||
+                (klen == 5u && strncmp(start, "style", 5u) == 0)) {
+                if (vlen > 0u && vlen < 16u) {
+                    memcpy(voice_buf, val, vlen);
+                    voice_buf[vlen] = '\0';
+                    out_p->voice = voice_buf;
+                }
+            } else if (klen == 4u && strncmp(start, "lang", 4u) == 0 && vlen > 0u && vlen < 16u) {
+                char ltok[16];
+                for (size_t i = 0u; i < vlen; i++) ltok[i] = (char)tolower((unsigned char)val[i]);
+                ltok[vlen] = '\0';
+                if (strcmp(ltok, "auto") == 0) {
+                    snprintf(lang_buf, 16u, "%s", st3_utf8_has_arabic(utf8_text) ? "ar" : "na");
+                } else if (q4_tts_supertonic3_is_lang_supported(ltok)) {
+                    snprintf(lang_buf, 16u, "%s", ltok);
+                } else {
+                    return Q4_AUD_ERR_UNSUP;
+                }
+            } else if (klen == 5u && strncmp(start, "steps", 5u) == 0 && ode_steps == 0u && vlen > 0u) {
+                unsigned long sv = strtoul(val, NULL, 10);
+                if (sv >= 1UL && sv <= (unsigned long)Q4_ST3_MAX_STEPS) {
+                    out_p->steps = (uint32_t)sv;
+                }
+            } else if (klen == 4u && strncmp(start, "seed", 4u) == 0 && vlen > 0u) {
+                out_p->seed = (uint64_t)strtoull(val, NULL, 10);
+            }
+        }
+        first_tok = false;
+    }
+    return Q4_AUD_OK;
+}
+
+typedef struct st3_stream_wrap_s {
+    q4_pcm_chunk_cb_t inner_cb;
+    void             *inner_user;
+    uint32_t          chunks;
+} st3_stream_wrap_t;
+
+static bool st3_stream_wrap_cb(const int16_t *pcm16,
+                               size_t n_samples,
+                               uint32_t sample_rate,
+                               bool is_final,
+                               void *user) {
+    st3_stream_wrap_t *w = (st3_stream_wrap_t *)user;
+    w->chunks++;
+    return w->inner_cb(pcm16, n_samples, sample_rate, is_final, w->inner_user);
+}
+
 int q4_tts_open(const char *q4aud_path, bool verify_sha256, int n_threads,
                 q4_tts_ctx_t **out_ctx, char *err_buf, size_t err_cap) {
     if (out_ctx) *out_ctx = NULL;
     if (!q4aud_path || !out_ctx) return Q4_AUD_ERR_ARG;
+
+    /* Fast auto-detect for Supertonic-3 (model_kind = 5) without double-hashing 102.6 MiB */
+    if (tts_peek_q4au_model_kind(q4aud_path) == (uint32_t)Q4_AUD_MODEL_SUPERTONIC3) {
+        q4_tts_st3_ctx_t *st3 = NULL;
+        const int nt = (n_threads > 0) ? n_threads : 4;
+        int src = q4_tts_supertonic3_open(q4aud_path, verify_sha256, nt, &st3, err_buf, err_cap);
+        if (src != Q4_AUD_OK) return src;
+        q4_tts_ctx_t *ctx = (q4_tts_ctx_t *)calloc(1u, sizeof(*ctx));
+        if (!ctx) {
+            q4_tts_supertonic3_close(st3);
+            return Q4_AUD_ERR_OOM;
+        }
+        q4_tts_st3_geom_t g;
+        memset(&g, 0, sizeof(g));
+        (void)q4_tts_supertonic3_get_geom(st3, &g);
+        ctx->model_kind        = (uint32_t)Q4_AUD_MODEL_SUPERTONIC3;
+        ctx->st3               = st3;
+        ctx->n_threads         = nt;
+        ctx->cfg.sample_rate   = g.sample_rate ? g.sample_rate : Q4_ST3_SAMPLE_RATE;
+        ctx->cfg.default_steps = Q4_ST3_DEFAULT_STEPS;
+        atomic_init(&ctx->abort_requested, false);
+        atomic_init(&ctx->st3_last_chunks, 0u);
+        atomic_init(&ctx->st3_last_aborted, false);
+        *out_ctx = ctx;
+        return Q4_AUD_OK;
+    }
 
     q4_audio_file_t *f = NULL;
     int rc = q4_aud_file_open(q4aud_path, verify_sha256, &f, err_buf, err_cap);
@@ -701,7 +875,8 @@ int q4_tts_open(const char *q4aud_path, bool verify_sha256, int n_threads,
         f->hdr.model_kind != (uint32_t)Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC) {
         q4_aud_file_close(f);
         if (err_buf && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "q4_tts_open: expected TTS model_kind=2 (SILMA) or 4 (Audar+NeuCodec)");
+            snprintf(err_buf, err_cap,
+                     "q4_tts_open: expected TTS model_kind=2 (SILMA), 4 (Audar+NeuCodec), or 5 (Supertonic-3)");
         }
         return Q4_AUD_ERR_FORMAT;
     }
@@ -779,7 +954,11 @@ int q4_tts_open(const char *q4aud_path, bool verify_sha256, int n_threads,
 
 void q4_tts_close(q4_tts_ctx_t *ctx) {
     if (!ctx) return;
-    if (ctx->audar) {
+    if (ctx->st3) {
+        q4_tts_supertonic3_close(ctx->st3);
+        ctx->st3  = NULL;
+        ctx->file = NULL;
+    } else if (ctx->audar) {
         q4_tts_audar_close(ctx->audar);
         ctx->audar = NULL;
         ctx->file  = NULL; /* closed by audar_close */
@@ -792,14 +971,26 @@ void q4_tts_close(q4_tts_ctx_t *ctx) {
 
 const char *q4_tts_model_name(const q4_tts_ctx_t *ctx) {
     if (!ctx) return "Audar-TTS-V1-Flash+NeuCodec-24kHz";
+    if (ctx->st3)   return q4_tts_supertonic3_model_name(ctx->st3);
     if (ctx->audar) return "Audar-TTS-V1-Flash+NeuCodec-24kHz";
     return "SILMA-TTS-v1+Vocos-24kHz";
+}
+
+uint32_t q4_tts_get_model_kind(const q4_tts_ctx_t *ctx) {
+    return ctx ? ctx->model_kind : (uint32_t)Q4_AUD_MODEL_UNKNOWN;
+}
+
+uint32_t q4_tts_get_sample_rate(const q4_tts_ctx_t *ctx) {
+    if (!ctx) return 24000u;
+    if (ctx->cfg.sample_rate > 0u) return ctx->cfg.sample_rate;
+    return ctx->st3 ? Q4_ST3_SAMPLE_RATE : 24000u;
 }
 
 void q4_tts_request_abort(q4_tts_ctx_t *ctx) {
     if (!ctx) return;
     atomic_store_explicit(&ctx->abort_requested, true, memory_order_release);
     if (ctx->audar) q4_tts_audar_request_abort(ctx->audar);
+    if (ctx->st3)   q4_tts_supertonic3_request_abort(ctx->st3);
 }
 
 void q4_tts_set_step_hook(q4_tts_ctx_t *ctx, q4_tts_step_hook_t hook, void *user) {
@@ -817,7 +1008,17 @@ bool q4_tts_get_last_stream_info(const q4_tts_ctx_t *ctx,
                                  uint32_t *out_total_codes,
                                  uint32_t *out_n_flushes,
                                  bool *out_aborted) {
-    if (!ctx || !ctx->audar) return false;
+    if (!ctx) return false;
+    if (ctx->st3) {
+        const uint32_t ch = atomic_load_explicit(&ctx->st3_last_chunks, memory_order_acquire);
+        const bool     ab = atomic_load_explicit(&ctx->st3_last_aborted, memory_order_acquire);
+        if (out_ttfa_codes)  *out_ttfa_codes  = (ch > 0u) ? 1u : 0u;
+        if (out_total_codes) *out_total_codes = ch;
+        if (out_n_flushes)   *out_n_flushes   = ch;
+        if (out_aborted)     *out_aborted     = ab;
+        return true;
+    }
+    if (!ctx->audar) return false;
     return q4_tts_audar_get_last_stream_info(ctx->audar, out_ttfa_codes,
                                              out_total_codes, out_n_flushes, out_aborted);
 }
@@ -989,6 +1190,18 @@ int q4_tts_synthesize_pcm16(q4_tts_ctx_t *ctx,
         return Q4_AUD_ERR_ARG;
     }
     atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
+    if (ctx->st3) {
+        char lang_buf[16], voice_buf[16];
+        q4_tts_st3_params_t p;
+        int prc = st3_build_params_from_hint(utf8_text, lang_hint_opt, speed, ode_steps,
+                                             target_sample_rate, lang_buf, voice_buf, &p);
+        if (prc != Q4_AUD_OK) return prc;
+        uint32_t local_sr = 0u;
+        int rc = q4_tts_supertonic3_synthesize_pcm16(ctx->st3, utf8_text, &p,
+                                                     out_pcm16, out_n_samples, &local_sr, out_stats);
+        if (rc == Q4_AUD_OK && out_sample_rate) *out_sample_rate = local_sr;
+        return rc;
+    }
     const uint64_t t0 = q4_aud_now_ns();
 
     float *pcm_f32 = NULL;
@@ -1066,6 +1279,25 @@ int q4_tts_synthesize_pcm16_stream(q4_tts_ctx_t *ctx,
     bool cancelled = false;
     int rc = Q4_AUD_OK;
 
+    if (ctx->st3) {
+        char lang_buf[16], voice_buf[16];
+        q4_tts_st3_params_t p;
+        int prc = st3_build_params_from_hint(utf8_text, lang_hint_opt, speed, ode_steps,
+                                             target_sample_rate, lang_buf, voice_buf, &p);
+        if (prc != Q4_AUD_OK) return prc;
+        atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
+        st3_stream_wrap_t wrap = { cb, user, 0u };
+        int src = q4_tts_supertonic3_synthesize_stream(ctx->st3, utf8_text, &p,
+                                                       st3_stream_wrap_cb, &wrap, out_stats);
+        atomic_store_explicit(&ctx->st3_last_chunks, wrap.chunks, memory_order_release);
+        if (src == Q4_AUD_ERR_ABORT) {
+            atomic_store_explicit(&ctx->st3_last_aborted, true, memory_order_release);
+            return Q4_AUD_OK; /* Match Audar & SILMA graceful barge-in abort contract */
+        }
+        atomic_store_explicit(&ctx->st3_last_aborted, false, memory_order_release);
+        return src;
+    }
+
     if (ctx->audar) {
         rc = q4_tts_audar_synthesize_stream(ctx->audar, utf8_text, lang_hint_opt, speed,
                                             ode_steps, use_midpoint, target_sample_rate,
@@ -1126,6 +1358,15 @@ int q4_tts_synthesize_to_wav(q4_tts_ctx_t *ctx,
         return Q4_AUD_ERR_ARG;
     }
     atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
+    if (ctx->st3) {
+        char lang_buf[16], voice_buf[16];
+        q4_tts_st3_params_t p;
+        int prc = st3_build_params_from_hint(utf8_text, lang_hint_opt, speed, ode_steps,
+                                             0u, lang_buf, voice_buf, &p);
+        if (prc != Q4_AUD_OK) return prc;
+        return q4_tts_supertonic3_synthesize_to_wav(ctx->st3, utf8_text, &p,
+                                                    out_wav_path, out_stats);
+    }
     const uint64_t t0 = q4_aud_now_ns();
 
     float *pcm = NULL;
@@ -1258,21 +1499,24 @@ int q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
     const char *i8mm       = "false";
     const char *svei8mm    = "false";
 #endif
-    const char *asr_model = q4_asr_model_name(eng ? eng->asr : NULL);
-    const char *tts_model = q4_tts_model_name(eng ? eng->tts : NULL);
+    const char    *asr_model = q4_asr_model_name(eng ? eng->asr : NULL);
+    const char    *tts_model = q4_tts_model_name(eng ? eng->tts : NULL);
+    const uint32_t tts_sr    = (eng && eng->tts) ? q4_tts_get_sample_rate(eng->tts) : 24000u;
     int n = snprintf(out_json, cap,
                      "{\"engine\":\"harmony-audio\",\"format\":\"Q4AU\",\"version\":%u,"
                      "\"native_loaded\":true,\"backend\":\"%s\",\"abi\":\"%s\","
                      "\"neon\":%s,\"sdot\":%s,\"i8mm\":%s,\"svei8mm\":%s,\"q5_0_4x4\":true,\"threads\":%d,"
                      "\"asr_ready\":%s,\"tts_ready\":%s,"
                      "\"full_duplex_vad\":true,\"sway_sampling\":true,\"jni_exports\":11,"
+                     "\"supertonic3\":true,\"smart_turn_v3\":true,\"eager_duplex\":true,\"default_steps_st3\":%u,"
                      "\"streaming_pcm_50hz\":true,\"async_tts_pipeline\":true,"
                      "\"streaming_asr\":true,\"timestamped_segments\":true,"
-                     "\"sample_rate_asr\":16000,\"sample_rate_tts\":24000,\"aec_matched_rate\":16000,"
+                     "\"sample_rate_asr\":16000,\"sample_rate_tts\":%u,\"aec_matched_rate\":16000,"
                      "\"asr_model\":\"%s\",\"tts_model\":\"%s\","
                      "\"languages\":[\"ar\",\"en\"],\"tashkeel\":true}",
                      Q4_AUD_FORMAT_VERSION, backend, abi, neon, sdot, i8mm, svei8mm, n_th,
-                     has_asr ? "true" : "false", has_tts ? "true" : "false", asr_model, tts_model);
+                     has_asr ? "true" : "false", has_tts ? "true" : "false",
+                     Q4_ST3_DEFAULT_STEPS, tts_sr, asr_model, tts_model);
     if (n > 0 && (size_t)n < cap) return Q4_AUD_OK;
     /* Graceful compact fallback if caller passed a tight legacy 512-byte buffer */
     n = snprintf(out_json, cap,
@@ -1281,11 +1525,11 @@ int q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
                  "\"neon\":%s,\"sdot\":%s,\"i8mm\":%s,\"threads\":%d,"
                  "\"asr_ready\":%s,\"tts_ready\":%s,"
                  "\"full_duplex_vad\":true,\"sway_sampling\":true,\"jni_exports\":11,"
-                 "\"sample_rate_asr\":16000,\"sample_rate_tts\":24000,\"aec_matched_rate\":16000,"
+                 "\"sample_rate_asr\":16000,\"sample_rate_tts\":%u,\"aec_matched_rate\":16000,"
                  "\"asr_model\":\"%s\",\"tts_model\":\"%s\","
                  "\"languages\":[\"ar\",\"en\"],\"tashkeel\":true}",
                  Q4_AUD_FORMAT_VERSION, backend, abi, neon, sdot, i8mm, n_th,
-                 has_asr ? "true" : "false", has_tts ? "true" : "false", asr_model, tts_model);
+                 has_asr ? "true" : "false", has_tts ? "true" : "false", tts_sr, asr_model, tts_model);
     return (n > 0 && (size_t)n < cap) ? Q4_AUD_OK : Q4_AUD_ERR_ARG;
 }
 
