@@ -20,6 +20,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_moe_lookahead.h"
 #include "thermal_guard.h"
 #include "../dsp/q4_smmu_quarantine.h"
 
@@ -391,6 +392,9 @@ struct q4_expert_cache {
     _Atomic uint64_t    stat_d05_o1_swaps;
     _Atomic uint64_t    stat_d05_copy_promotes;
     _Atomic uint64_t    stat_d05_seqlock_skips;
+
+    /* Cross-layer async MoE lookahead predictor (optional, non-owning) */
+    q4_moe_lookahead_t *lookahead;
 };
 
 /* ---- Generic intrusive doubly-linked list helpers ---- */
@@ -8231,4 +8235,289 @@ int q4_ecache_guard_kv_growth(q4_expert_cache_t *ec,
 
     if (out) *out = res;
     return 0;
+}
+
+/* ============================================================================
+ * Cross-Layer Async MoE Lookahead & Sub-Chunked Cold-Miss Bridge (MobiInfer#535/#496)
+ *   - Strictly additive, zero-impact when lookahead == NULL or all_experts_pinned.
+ *   - Unused speculative prefetches ONLY use dedicated staging slots (d05_stg) or
+ *     FREE probationary-tail slots (prefetched=1, cold_admit=1): NEVER evicts hot
+ *     Arabic/English/Code core experts in EC_SEG_PROT or EC_SEG_PINNED!
+ * ============================================================================ */
+
+void q4_ecache_bind_lookahead(struct q4_expert_cache *ec, q4_moe_lookahead_t *la) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    ec->lookahead = la;
+    pthread_mutex_unlock(&ec->mu);
+}
+
+void q4_ecache_get_layer_resident_mask(struct q4_expert_cache *ec,
+                                       uint32_t layer_id,
+                                       uint8_t out_mask256[256]) {
+    q4_ecache_d05_get_resident_mask(ec, layer_id, out_mask256);
+}
+
+int q4_ecache_get_expert_loc(const struct q4_expert_cache *ec,
+                             uint32_t layer_id,
+                             uint16_t expert_id,
+                             q4_ml_io_desc_t *out_desc) {
+    if (!ec || !out_desc || layer_id >= ec->num_layers || expert_id >= ec->experts_per_layer) {
+        return -1;
+    }
+    const uint32_t key = layer_id * ec->experts_per_layer + (uint32_t)expert_id;
+    if (key >= ec->num_experts_total || !ec->locs) return -1;
+    out_desc->layer_id    = (uint16_t)layer_id;
+    out_desc->expert_id   = expert_id;
+    out_desc->file_offset = ec->locs[key].file_offset;
+    out_desc->byte_len    = ec->locs[key].aligned_size;
+    return (out_desc->byte_len > 0u) ? 0 : -1;
+}
+
+int q4_ecache_get_fd(const struct q4_expert_cache *ec, bool *out_o_direct) {
+    if (!ec) {
+        if (out_o_direct) *out_o_direct = false;
+        return -1;
+    }
+    if (out_o_direct) *out_o_direct = ec->o_direct;
+    return ec->fd;
+}
+
+/* Enqueue predicted uncached cold experts into FREE probationary-tail T2/T1 slots ONLY
+ * (0 evictions of hot EC_SEG_PROT/EC_SEG_PINNED Arabic/Code experts!). */
+static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
+                                                const q4_ml_candidate_t *cands,
+                                                uint32_t n_cands) {
+    if (!ec || !cands || n_cands == 0u) return 0u;
+
+    /* Backpressure: never let speculative lookahead compete with queued demand misses */
+    pthread_mutex_lock(&ec->q_mu);
+    const size_t demand_qlen = ec->q_count;
+    pthread_mutex_unlock(&ec->q_mu);
+    if (demand_qlen > 0u) {
+        atomic_fetch_add_explicit(&ec->stat_prefetch_skipped_busy, 1ULL, memory_order_relaxed);
+        return 0u;
+    }
+
+    ec_io_task_t tasks[Q4_ML_TOP_K * 2u];
+    uint32_t n_tasks = 0u;
+    const bool want_ioctl = ec_need_dmabuf_sync(ec);
+
+    pthread_mutex_lock(&ec->mu);
+    for (uint32_t i = 0u; i < n_cands && n_tasks < (Q4_ML_TOP_K * 2u); i++) {
+        const uint32_t lid = (uint32_t)cands[i].layer_id;
+        const uint32_t eid = (uint32_t)cands[i].expert_id;
+        if (lid >= ec->num_layers || eid >= ec->experts_per_layer) continue;
+        const uint32_t key = lid * ec->experts_per_layer + eid;
+        if (key >= ec->num_experts_total || !ec->locs || ec->locs[key].aligned_size == 0u) continue;
+        if (ec->key_to_t1[key] != EC_INVALID_SLOT || ec->key_to_t2[key] != EC_INVALID_SLOT) {
+            continue;
+        }
+        bool in_stg = false;
+        for (uint32_t g = 0u; g < ec->d05_stg_count; g++) {
+            uint32_t sst = ec_stg_state(atomic_load_explicit(&ec->d05_stg[g].state_gen,
+                                                             memory_order_acquire));
+            if (sst != EC_STG_FREE && ec->d05_stg[g].expert_key == key) {
+                in_stg = true;
+                break;
+            }
+        }
+        if (in_stg) continue;
+        const uint32_t ci = ec->key_class[key];
+        if (ci >= ec->num_classes) continue;
+        bool placed = false;
+
+        /* Prefer FREE T2 slots at probationary tail (cold_admit=1, prefetched=1) */
+        for (uint32_t c = ci; c < ec->num_classes && !placed; c++) {
+            if (ec->t2_cls[c].free_list.count > 0u && ec_ensure_deferred_cap_locked(ec, 1u)) {
+                uint32_t tid = t2l_pop_front(ec->t2_slots, &ec->t2_cls[c].free_list);
+                ec_t2_slot_t *ts = &ec->t2_slots[tid];
+                const bool need_sync = want_ioctl && (ts->dmabuf_fd >= 0);
+                ts->expert_key        = key;
+                ts->in_flight         = 1u;
+                ts->prefetched        = 1u;
+                ts->cold_admit        = 1u;
+                ts->needs_dmabuf_sync = need_sync ? 1u : 2u;
+                ts->freq              = 0u;
+                ts->decay_score       = 0.0;
+                ts->seg               = EC_SEG_PROB;
+                t2l_push_back(ec->t2_slots, &ec->t2_cls[c].prob, tid);
+                ec->key_to_t2[key] = tid;
+                ec->t2_used++;
+                atomic_store_explicit(&ec->t2_ready[tid], 0u, memory_order_relaxed);
+                ec_deferred_slot_t *df = &ec->deferred_slots[ec->deferred_cnt++];
+                df->is_t2 = 1u; df->slot_id = tid; df->dmabuf_fd = ts->dmabuf_fd;
+
+                ec_io_task_t *tk = &tasks[n_tasks++];
+                memset(tk, 0, sizeof(*tk));
+                tk->kind              = EC_TASK_UFS_TO_T2;
+                tk->is_prefetch       = 1u;
+                tk->defer_dmabuf_sync = 1u;
+                tk->slot_id           = tid;
+                tk->t2_src_id         = EC_INVALID_SLOT;
+                tk->file_offset       = ec->locs[key].file_offset;
+                tk->read_bytes        = ec->locs[key].aligned_size;
+                tk->dst_ptr           = ts->host_ptr;
+                tk->dmabuf_fd         = ts->dmabuf_fd;
+                tk->dsp_vaddr         = ts->dsp_addr;
+                placed = true;
+            }
+        }
+        /* Fallback to FREE T1 slots at probationary tail (never evict live T1!) */
+        for (uint32_t c = ci; c < ec->num_classes && !placed; c++) {
+            if (ec->t1_cls[c].free_list.count > 0u && ec_ensure_deferred_cap_locked(ec, 1u)) {
+                uint32_t sid = t1l_pop_front(ec->t1_slots, &ec->t1_cls[c].free_list);
+                ec_slot_t *s = &ec->t1_slots[sid];
+                const bool need_sync = want_ioctl && (s->dmabuf_fd >= 0);
+                s->expert_key        = key;
+                s->in_flight         = 1u;
+                s->prefetched        = 1u;
+                s->cold_admit        = 1u;
+                s->needs_dmabuf_sync = need_sync ? 1u : 2u;
+                s->freq              = 0u;
+                s->decay_score       = 0.0;
+                s->seg               = EC_SEG_PROB;
+                t1l_push_back(ec->t1_slots, &ec->t1_cls[c].prob, sid);
+                ec->key_to_t1[key] = sid;
+                ec->t1_used++;
+                atomic_store_explicit(&ec->ready_words[sid], 0u, memory_order_relaxed);
+                ec_deferred_slot_t *df = &ec->deferred_slots[ec->deferred_cnt++];
+                df->is_t2 = 0u; df->slot_id = sid; df->dmabuf_fd = s->dmabuf_fd;
+
+                ec_io_task_t *tk = &tasks[n_tasks++];
+                memset(tk, 0, sizeof(*tk));
+                tk->kind              = EC_TASK_UFS_TO_T1;
+                tk->is_prefetch       = 1u;
+                tk->defer_dmabuf_sync = 1u;
+                tk->slot_id           = sid;
+                tk->t2_src_id         = EC_INVALID_SLOT;
+                tk->file_offset       = ec->locs[key].file_offset;
+                tk->read_bytes        = ec->locs[key].aligned_size;
+                tk->dst_ptr           = s->host_ptr;
+                tk->dmabuf_fd         = s->dmabuf_fd;
+                tk->dsp_vaddr         = s->dsp_addr;
+                placed = true;
+            }
+        }
+        if (!placed) {
+            atomic_fetch_add_explicit(&ec->stat_prefetch_skipped_busy, 1ULL, memory_order_relaxed);
+        }
+    }
+    pthread_mutex_unlock(&ec->mu);
+
+    if (n_tasks > 0u) {
+        if (n_tasks > 1u) qsort(tasks, n_tasks, sizeof(ec_io_task_t), cmp_task_prio);
+        atomic_fetch_add_explicit(&ec->prefetch_in_flight, n_tasks, memory_order_acq_rel);
+        if (ec_enqueue_prefetch_tasks(ec, tasks, n_tasks) != 0) {
+            atomic_fetch_sub_explicit(&ec->prefetch_in_flight, n_tasks, memory_order_acq_rel);
+            ec_rollback_prefetch_tasks(ec, tasks, n_tasks);
+            return 0u;
+        }
+        atomic_fetch_add_explicit(&ec->stat_prefetch_issued, (uint64_t)n_tasks, memory_order_relaxed);
+    }
+    return n_tasks;
+}
+
+uint32_t q4_ecache_dispatch_all_hit_lookahead(struct q4_expert_cache *ec,
+                                              uint32_t cur_layer,
+                                              uint32_t token_pos,
+                                              const uint16_t *cur_eids,
+                                              const float *cur_weights_opt,
+                                              uint32_t n_cur,
+                                              const float *h_l_opt,
+                                              const q4_ml_router_weights_t *l1_router_opt,
+                                              q4_ml_pred_result_t *out_pred) {
+    if (out_pred) memset(out_pred, 0, sizeof(*out_pred));
+    if (!ec || cur_layer >= ec->num_layers) return 0u;
+    if (atomic_load_explicit(&ec->all_pinned_atomic, memory_order_acquire) != 0u) return 0u;
+
+    pthread_mutex_lock(&ec->mu);
+    q4_moe_lookahead_t *la = ec->lookahead;
+    const uint32_t stg_cnt = ec->d05_stg_count;
+    pthread_mutex_unlock(&ec->mu);
+    if (!la) return 0u;
+
+    /* 1. Feed ground-truth Layer cur_layer routing into online Markov + momentum tables */
+    if (cur_eids && n_cur > 0u) {
+        q4_moe_lookahead_observe_layer(la, cur_layer, token_pos, cur_eids,
+                                       cur_weights_opt, n_cur, NULL);
+    }
+    if (cur_layer + 1u >= ec->num_layers) return 0u;
+
+    /* 2. Snapshot live resident masks for L+1 and L+2 so only cold misses are prefetched */
+    uint8_t mask_l1[256];
+    uint8_t mask_l2[256];
+    q4_ecache_d05_get_resident_mask(ec, cur_layer + 1u, mask_l1);
+    const uint8_t *mask_l2_ptr = NULL;
+    if (cur_layer + 2u < ec->num_layers) {
+        q4_ecache_d05_get_resident_mask(ec, cur_layer + 2u, mask_l2);
+        mask_l2_ptr = mask_l2;
+    }
+
+    q4_ml_pred_result_t pred;
+    uint32_t n_tot = q4_moe_lookahead_predict(la, cur_layer, token_pos,
+                                              cur_eids, cur_weights_opt, n_cur,
+                                              h_l_opt, l1_router_opt,
+                                              mask_l1, mask_l2_ptr, &pred);
+    if (out_pred) *out_pred = pred;
+    if (n_tot == 0u || pred.throttled) return 0u;
+
+    /* 3. Prefer non-evicting dedicated staging ring (d05_stg) when attached;
+     *    note q4_ecache_d05_enqueue() expires staging slots from other layers, so
+     *    route L+1 to d05_stg (and L+2 to free T2/T1 slots), or route L+2 directly
+     *    to d05_stg when L+1 is already 100% resident in RAM! */
+    uint32_t dispatched = 0u;
+    if (stg_cnt > 0u) {
+        if (pred.n_l1 > 0u) {
+            uint16_t eids_l1[Q4_ML_TOP_K];
+            for (uint32_t i = 0u; i < pred.n_l1; i++) eids_l1[i] = pred.l1_cands[i].expert_id;
+            dispatched += q4_ecache_d05_enqueue(ec, cur_layer + 1u, eids_l1, pred.n_l1);
+            if (pred.n_l2 > 0u && cur_layer + 2u < ec->num_layers) {
+                dispatched += ec_lookahead_enqueue_free_slots(ec, pred.l2_cands, pred.n_l2);
+            }
+        } else if (pred.n_l2 > 0u && cur_layer + 2u < ec->num_layers) {
+            uint16_t eids_l2[Q4_ML_TOP_K];
+            for (uint32_t i = 0u; i < pred.n_l2; i++) eids_l2[i] = pred.l2_cands[i].expert_id;
+            dispatched += q4_ecache_d05_enqueue(ec, cur_layer + 2u, eids_l2, pred.n_l2);
+        }
+        return dispatched;
+    }
+
+    q4_ml_candidate_t combined[Q4_ML_TOP_K * 2u];
+    uint32_t nc = 0u;
+    for (uint32_t i = 0u; i < pred.n_l1 && nc < (Q4_ML_TOP_K * 2u); i++) {
+        combined[nc++] = pred.l1_cands[i];
+    }
+    for (uint32_t i = 0u; i < pred.n_l2 && nc < (Q4_ML_TOP_K * 2u); i++) {
+        combined[nc++] = pred.l2_cands[i];
+    }
+    return ec_lookahead_enqueue_free_slots(ec, combined, nc);
+}
+
+int q4_ecache_read_cold_misses_subchunked(struct q4_expert_cache *ec,
+                                          q4_ml_streamer_t *streamer,
+                                          uint32_t layer_id,
+                                          const uint16_t *miss_eids,
+                                          uint32_t n_misses,
+                                          uint8_t *const *dst_ptrs,
+                                          const bool *is_dmabuf_opt,
+                                          q4_ml_wave_t *out_wave) {
+    if (!ec || !streamer || !miss_eids || !dst_ptrs || !out_wave ||
+        layer_id >= ec->num_layers || n_misses == 0u || n_misses > Q4_ML_MAX_WAVE_MISSES) {
+        return -1;
+    }
+    q4_ml_miss_req_t reqs[Q4_ML_MAX_WAVE_MISSES];
+    for (uint32_t i = 0u; i < n_misses; i++) {
+        q4_ml_io_desc_t desc;
+        if (q4_ecache_get_expert_loc(ec, layer_id, miss_eids[i], &desc) != 0 || !dst_ptrs[i]) {
+            return -1;
+        }
+        reqs[i].layer_id    = desc.layer_id;
+        reqs[i].expert_id   = desc.expert_id;
+        reqs[i].byte_len    = desc.byte_len;
+        reqs[i].file_offset = desc.file_offset;
+        reqs[i].dst_ptr     = dst_ptrs[i];
+        reqs[i].is_dmabuf   = is_dmabuf_opt ? is_dmabuf_opt[i] : false;
+    }
+    return q4_ml_streamer_submit_cold_wave(streamer, reqs, n_misses, out_wave);
 }

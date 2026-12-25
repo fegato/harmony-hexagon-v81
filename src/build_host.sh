@@ -157,6 +157,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/d05_prefetch.c"
     "${SCRIPT_DIR}/q4_8gb_stream.c"
     "${SCRIPT_DIR}/q4_8gb_ace_skip.c"
+    "${SCRIPT_DIR}/q4_moe_lookahead.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/q4_allotrope_kv.c"
