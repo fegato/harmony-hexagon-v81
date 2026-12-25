@@ -272,14 +272,21 @@ int q4_img_flux2k_v8_build_mrope_4d(uint32_t n_txt,
                                     uint32_t *out_n_tokens) {
     if (!cos_out || !sin_out || !out_n_tokens) return Q4_ERR_INVALID_ARG;
     if (img_hp == 0u || img_wp == 0u || (n_refs > 0u && !refs)) return Q4_ERR_INVALID_ARG;
+    if (!isfinite(theta)) return Q4_ERR_INVALID_ARG;
     if (theta <= 0.0f) theta = 2000.0f;
 
-    uint64_t total64 = (uint64_t)n_txt + (uint64_t)img_hp * (uint64_t)img_wp;
+    if (n_txt > max_tokens) return Q4_ERR_INVALID_ARG;
+    uint64_t total64 = (uint64_t)n_txt;
+    const uint64_t img_tok64 = (uint64_t)img_hp * (uint64_t)img_wp;
+    if (img_tok64 > (uint64_t)max_tokens - total64) return Q4_ERR_INVALID_ARG;
+    total64 += img_tok64;
     for (uint32_t r = 0u; r < n_refs; r++) {
         if (refs[r].h_patches == 0u || refs[r].w_patches == 0u) return Q4_ERR_INVALID_ARG;
-        total64 += (uint64_t)refs[r].h_patches * (uint64_t)refs[r].w_patches;
+        const uint64_t r_tok64 = (uint64_t)refs[r].h_patches * (uint64_t)refs[r].w_patches;
+        if (r_tok64 > (uint64_t)max_tokens - total64) return Q4_ERR_INVALID_ARG;
+        total64 += r_tok64;
     }
-    if (total64 == 0ULL || total64 > (uint64_t)max_tokens) return Q4_ERR_INVALID_ARG;
+    if (total64 == 0ULL) return Q4_ERR_INVALID_ARG;
 
     /* 4 axes x 32 dims = 128 head_dim => 16 complex pairs per axis (64 total) */
     double inv_freq[16];
@@ -379,15 +386,23 @@ int q4_img_flux2k_v8_verify_cv2_blob(const uint8_t *blob,
 
     const uint64_t n_units = (uint64_t)hdr.n_blk64 * (uint64_t)hdr.n_k_chunks;
 
-    /* Validate precomputed bias_hilo exponent shift invariants (0 <= p_sh <= 16) */
+    /* Validate precomputed bias_hilo exponent shift & ib invariants */
     if ((hdr.flags & Q4_HMX_CV2_FLAG_HAS_BIAS_HILO) != 0u) {
         for (uint64_t u = 0ULL; u < n_units; u++) {
             const uint8_t *bp = blob + hdr.bias_off + (size_t)(u * Q4_HMX_CV2_BIAS_HILO_BYTES);
             for (uint32_t half = 0u; half < 2u; half++) {
+                const uint8_t *hp = bp + (size_t)half * 512u;
                 for (uint32_t c = 0u; c < 32u; c++) {
-                    uint32_t exp_hi = 0u;
-                    memcpy(&exp_hi, bp + (size_t)half * 512u + (size_t)c * 4u, 4u);
+                    uint32_t exp_hi = 0u, ib_hi = 0u, exp_lo = 0u, ib_lo = 0u;
+                    memcpy(&exp_hi, hp + 0u   + (size_t)c * 4u, 4u);
+                    memcpy(&ib_hi,  hp + 128u + (size_t)c * 4u, 4u);
+                    memcpy(&exp_lo, hp + 256u + (size_t)c * 4u, 4u);
+                    memcpy(&ib_lo,  hp + 384u + (size_t)c * 4u, 4u);
                     if ((exp_hi & 0x3FFu) != 0u || (exp_hi >> 10) > 16u) {
+                        return Q4_ERR_INVALID_ARG;
+                    }
+                    uint32_t p_sh = 16u - (exp_hi >> 10);
+                    if (exp_lo != ((24u - p_sh) << 10) || ib_hi != ib_lo) {
                         return Q4_ERR_INVALID_ARG;
                     }
                 }
@@ -404,6 +419,32 @@ int q4_img_flux2k_v8_verify_cv2_blob(const uint8_t *blob,
                 memcpy(&sc_v, sp + (size_t)c * 4u, 4u);
                 if (!isfinite(sc_v)) return Q4_ERR_INVALID_ARG;
             }
+        }
+    }
+
+    /* Validate finite FP32 s_row in raw stats sidecar */
+    if ((hdr.flags & Q4_HMX_CV2_FLAG_HAS_RAW_STATS) != 0u) {
+        for (uint64_t u = 0ULL; u < n_units; u++) {
+            const uint8_t *stp = blob + hdr.stats_off + (size_t)(u * Q4_HMX_CV2_STATS_BYTES) + 512u;
+            for (uint32_t c = 0u; c < 64u; c++) {
+                float sr_v = 0.0f;
+                memcpy(&sr_v, stp + (size_t)c * 4u, 4u);
+                if (!isfinite(sr_v)) return Q4_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    /* Validate finite FP16/BF16 weights in companion SVD factors */
+    if ((hdr.flags & Q4_HMX_CV2_FLAG_HAS_SVD) != 0u && hdr.svd_rank > 0u) {
+        const size_t a_cnt = (size_t)hdr.n_rows * (size_t)hdr.svd_rank;
+        const size_t b_cnt = (size_t)hdr.svd_rank * (size_t)hdr.k_cols;
+        const uint8_t *ap = blob + hdr.svd_a_off;
+        const uint8_t *bp = blob + hdr.svd_b_off;
+        for (size_t i = 0u; i < a_cnt; i++) {
+            if (!isfinite(v8_read_svd_u16(ap + i * 2u, hdr.svd_qtype))) return Q4_ERR_INVALID_ARG;
+        }
+        for (size_t i = 0u; i < b_cnt; i++) {
+            if (!isfinite(v8_read_svd_u16(bp + i * 2u, hdr.svd_qtype))) return Q4_ERR_INVALID_ARG;
         }
     }
 

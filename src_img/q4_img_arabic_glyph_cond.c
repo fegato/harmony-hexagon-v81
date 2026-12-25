@@ -124,7 +124,7 @@ static const ar_form_entry_t k_ar_forms[] = {
     { 0x0646u, 2u, 13u, { 0xFEE5u, 0xFEE6u, 0xFEE7u, 0xFEE8u } }, /* NOON */
     { 0x0647u, 2u, 13u, { 0xFEE9u, 0xFEEAu, 0xFEEBu, 0xFEECu } }, /* HEH */
     { 0x0648u, 1u, 12u, { 0xFEEDu, 0xFEEEu, 0xFEEDu, 0xFEEEu } }, /* WAW */
-    { 0x0649u, 2u, 14u, { 0xFEEFu, 0xFEF0u, 0xFEEFu, 0xFEF0u } }, /* ALEF MAKSURA */
+    { 0x0649u, 1u, 14u, { 0xFEEFu, 0xFEF0u, 0xFEEFu, 0xFEF0u } }, /* ALEF MAKSURA (right-joining only) */
     { 0x064Au, 2u, 14u, { 0xFEF1u, 0xFEF2u, 0xFEF3u, 0xFEF4u } }, /* YEH */
     { 0x0671u, 1u,  9u, { 0xFB50u, 0xFB51u, 0xFB50u, 0xFB51u } }  /* ALEF WASLA */
 };
@@ -678,7 +678,9 @@ int q4_ar_glyph_render_canvas(const char *utf8_text,
 
     const uint32_t W = cfg->width;
     const uint32_t H = cfg->height;
-    if (W < 64u || H < 64u || (W & 15u) != 0u || (H & 15u) != 0u || W > 4096u || H > 4096u) {
+    if (W < 64u || H < 64u || (W & 15u) != 0u || (H & 15u) != 0u || W > 4096u || H > 4096u ||
+        cfg->font_scale > H || cfg->margin_px >= (W / 2u) || cfg->margin_px >= (H / 2u) ||
+        cfg->stroke_px > 64u) {
         return Q4_ERR_INVALID_ARG;
     }
 
@@ -712,8 +714,10 @@ int q4_ar_glyph_render_canvas(const char *utf8_text,
         const char *p = utf8_text;
         while (*p != '\0' && n_lines < MAX_LINES) {
             const char *nl = strchr(p, '\n');
+            size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+            while (llen > 0u && p[llen - 1u] == '\r') llen--;
             line_ptrs[n_lines] = p;
-            line_lens[n_lines] = nl ? (size_t)(nl - p) : strlen(p);
+            line_lens[n_lines] = llen;
             n_lines++;
             if (!nl) break;
             p = nl + 1;
@@ -769,19 +773,20 @@ int q4_ar_glyph_render_canvas(const char *utf8_text,
         if (cfg->style == Q4_AR_STYLE_KUFIC) r_px += 1;
         if (r_px < 1) r_px = 1;
 
-        const uint32_t line_step = (em_h * 14u) / 10u;
-        const uint32_t block_h   = line_step * n_lines;
-        const int      y_start   = (H > block_h) ? (int)((H - block_h) / 2u) : (int)margin;
+        const uint64_t line_step64 = ((uint64_t)em_h * 14ULL) / 10ULL;
+        const uint64_t block_h64   = line_step64 * (uint64_t)n_lines;
+        const int      y_start     = ((uint64_t)H > block_h64) ? (int)(((uint64_t)H - block_h64) / 2ULL) : (int)margin;
 
         for (uint32_t li = 0u; li < n_lines; li++) {
             const q4_ar_shaped_glyph_t *lg = all_g + (size_t)li * MAX_LINE_GLYPHS;
-            const int total_w_px = (int)((line_adv[li] * em_h) / 16u);
+            const uint64_t tw64 = ((uint64_t)line_adv[li] * (uint64_t)em_h) / 16ULL;
+            const int total_w_px = (tw64 > (uint64_t)(W * 4u)) ? (int)(W * 4u) : (int)tw64;
             int cur_x = ((int)W - total_w_px) / 2;
-            const int baseline_y = y_start + (int)(li * line_step) + (int)((em_h * 7u) / 10u);
+            const int baseline_y = y_start + (int)((uint64_t)li * line_step64) + (int)(((uint64_t)em_h * 7ULL) / 10ULL);
 
             for (size_t gi = 0u; gi < line_ng[li]; gi++) {
-                int gw_px = (int)((lg[gi].advance_px * em_h) / 16u);
-                if (gw_px < 4) gw_px = 4;
+                uint64_t gw64 = ((uint64_t)lg[gi].advance_px * (uint64_t)em_h) / 16ULL;
+                int gw_px = (gw64 < 4ULL) ? 4 : ((gw64 > (uint64_t)W) ? (int)W : (int)gw64);
                 ar_rasterize_glyph(mask, W, H, &lg[gi], cur_x, cur_x + gw_px,
                                    baseline_y, (int)em_h, r_px, cfg->style);
                 cur_x += gw_px;

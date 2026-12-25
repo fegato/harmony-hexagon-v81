@@ -178,6 +178,27 @@ class TestCroutonV2ABIAndMath(unittest.TestCase):
         with self.assertRaises(ValueError):
             cv2.verify_crouton_v2_blob(bytes(ovl))
 
+        # 6. Fail-closed corrupt exp_lo, blk_wgt_stride, wgt_bytes, sceff_bytes & SVD NaN
+        bad_elo = bytearray(b_s8)
+        struct.pack_into("<I", bad_elo, h_s8["bias_off"] + 256, 0x1234)
+        crc_new = zlib.crc32(memoryview(bad_elo)[cv2.Q4_HMX_CV2_HDR_BYTES:]) & 0xFFFFFFFF
+        struct.pack_into("<I", bad_elo, 88, crc_new)
+        with self.assertRaises(ValueError):
+            cv2.verify_crouton_v2_blob(bytes(bad_elo))
+
+        bad_str = bytearray(b_s8)
+        struct.pack_into("<I", bad_str, 92, 128)  # bad blk_wgt_stride
+        with self.assertRaises(ValueError):
+            cv2.verify_crouton_v2_blob(bytes(bad_str))
+
+        bad_svd = bytearray(b_w4_r32)
+        h_r32 = cv2.unpack_cv2_header(b_w4_r32)
+        struct.pack_into("<H", bad_svd, h_r32["svd_a_off"], 0x7E00)  # FP16 NaN
+        crc_svd = zlib.crc32(memoryview(bad_svd)[cv2.Q4_HMX_CV2_HDR_BYTES:]) & 0xFFFFFFFF
+        struct.pack_into("<I", bad_svd, 88, crc_svd)
+        with self.assertRaises(ValueError):
+            cv2.verify_crouton_v2_blob(bytes(bad_svd))
+
 
 @unittest.skipUnless(_HAS_F2V8, "pack_flux2_klein_v8 requires torch & safetensors")
 class TestFlux2KleinV8Packer(unittest.TestCase):
@@ -253,6 +274,63 @@ class TestFlux2KleinV8Packer(unittest.TestCase):
             mf = json.loads((out_dir / "flux2_klein_v8_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(mf["arabic_glyph_conditioning"]["ref_axis0_base"], 10)
             self.assertEqual(mf["arabic_glyph_conditioning"]["ref_axis0_stride"], 10)
+
+            # Verify embed_tokens in v8_universal_8gb is packed Q8_G64 (1.03125 B/elem) matching budget!
+            te_raw = te_path.read_bytes()
+            te_hdr = f2v8.pk.unpack_img_header(te_raw[:f2v8.pk.Q4_IMG_HEADER_BYTES])
+            embed_td = None
+            for i in range(te_hdr["tensor_count"]):
+                off = te_hdr["tensor_table_off"] + i * f2v8.pk.Q4_IMG_DESC_BYTES
+                td = f2v8.pk.unpack_img_tensor_desc(te_raw[off:off + f2v8.pk.Q4_IMG_DESC_BYTES])
+                if td["role_id"] == f2v8.pk.Q4_IMG_ROLE_TE_EMBED_TOKENS:
+                    embed_td = td
+            self.assertIsNotNone(embed_td)
+            assert embed_td is not None
+            self.assertEqual(embed_td["qtype"], f2v8.pk.Q4_QT_HVX_Q8_G64)
+            self.assertEqual(embed_td["byte_size"], 128 * (256 + (256 // 64) * 2))
+
+            # Verify v8_pro_16gb edge gating: single_transformer_blocks.0 stays W4_G64_SVD_R32 (swz=7),
+            # while transformer_blocks.0 and last single block (1) are S8_CHAINED (swz=6), and TE embed is BF16!
+            out_pro = root / "bundle_pro"
+            mf_pro = f2v8.pack_flux2_klein_v8_bundle(
+                dit_src=dit_src,
+                te_src=te_src,
+                vae_src=vae_src,
+                out_dir=out_pro,
+                profile="v8_pro_16gb",
+                te_max_layers=2,
+                svd_rank_override=32,
+            )
+            pro_dit_raw = Path(mf_pro["components"]["dit"]["path"]).read_bytes()
+            pro_hdr = f2v8.pk.unpack_img_header(pro_dit_raw[:f2v8.pk.Q4_IMG_HEADER_BYTES])
+            sgl0_swz = []
+            sgl1_swz = []
+            dbl0_swz = []
+            for i in range(pro_hdr["tensor_count"]):
+                off = pro_hdr["tensor_table_off"] + i * f2v8.pk.Q4_IMG_DESC_BYTES
+                td = f2v8.pk.unpack_img_tensor_desc(pro_dit_raw[off:off + f2v8.pk.Q4_IMG_DESC_BYTES])
+                if td["layout_mode"] != cv2.Q4_LAYOUT_HMX_CROTON_V2:
+                    continue
+                if td["role_id"] in (f2v8.pk.Q4_IMG_ROLE_SGL_LINEAR1, f2v8.pk.Q4_IMG_ROLE_SGL_LINEAR2):
+                    if td["block_id"] == 0:
+                        sgl0_swz.append(td["swizzle_id"])
+                    elif td["block_id"] == 1:
+                        sgl1_swz.append(td["swizzle_id"])
+                elif td["block_id"] == 0:
+                    dbl0_swz.append(td["swizzle_id"])
+            self.assertEqual(sgl0_swz, [cv2.Q4_SWZ_HMX_CROTON_V2_W4, cv2.Q4_SWZ_HMX_CROTON_V2_W4])
+            self.assertEqual(sgl1_swz, [cv2.Q4_SWZ_HMX_CROTON_V2_S8, cv2.Q4_SWZ_HMX_CROTON_V2_S8])
+            self.assertTrue(len(dbl0_swz) > 0 and all(s == cv2.Q4_SWZ_HMX_CROTON_V2_S8 for s in dbl0_swz))
+
+            pro_te_raw = Path(mf_pro["components"]["te"]["path"]).read_bytes()
+            pro_te_hdr = f2v8.pk.unpack_img_header(pro_te_raw[:f2v8.pk.Q4_IMG_HEADER_BYTES])
+            pro_embed_qt = None
+            for i in range(pro_te_hdr["tensor_count"]):
+                off = pro_te_hdr["tensor_table_off"] + i * f2v8.pk.Q4_IMG_DESC_BYTES
+                td = f2v8.pk.unpack_img_tensor_desc(pro_te_raw[off:off + f2v8.pk.Q4_IMG_DESC_BYTES])
+                if td["role_id"] == f2v8.pk.Q4_IMG_ROLE_TE_EMBED_TOKENS:
+                    pro_embed_qt = td["qtype"]
+            self.assertEqual(pro_embed_qt, f2v8.pk.Q4_QT_BF16)
 
 
 if __name__ == "__main__":

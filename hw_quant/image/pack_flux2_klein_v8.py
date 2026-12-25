@@ -474,7 +474,14 @@ def pack_flux2_klein_v8_dit(
                 pk.Q4_IMG_ROLE_DBL_IMG_QKV, pk.Q4_IMG_ROLE_DBL_IMG_PROJ,
                 pk.Q4_IMG_ROLE_DBL_TXT_QKV, pk.Q4_IMG_ROLE_DBL_TXT_PROJ,
             )
-            is_edge = (block_id == 0) or (role_id in (pk.Q4_IMG_ROLE_SGL_LINEAR1, pk.Q4_IMG_ROLE_SGL_LINEAR2) and block_id == n_single - 1)
+            is_dbl_role = role_id in (
+                pk.Q4_IMG_ROLE_DBL_IMG_QKV, pk.Q4_IMG_ROLE_DBL_IMG_PROJ,
+                pk.Q4_IMG_ROLE_DBL_IMG_MLP_UP, pk.Q4_IMG_ROLE_DBL_IMG_MLP_DOWN,
+                pk.Q4_IMG_ROLE_DBL_TXT_QKV, pk.Q4_IMG_ROLE_DBL_TXT_PROJ,
+                pk.Q4_IMG_ROLE_DBL_TXT_MLP_UP, pk.Q4_IMG_ROLE_DBL_TXT_MLP_DOWN,
+            )
+            is_sgl_role = role_id in (pk.Q4_IMG_ROLE_SGL_LINEAR1, pk.Q4_IMG_ROLE_SGL_LINEAR2)
+            is_edge = (is_dbl_role and block_id == 0) or (is_sgl_role and block_id == n_single - 1)
             chosen = spec["dit_edge_fmt"] if is_edge else (spec["dit_attn_fmt"] if is_attn else spec["dit_ffn_fmt"])
 
             if chosen == "S8_CHAINED":
@@ -532,12 +539,35 @@ def pack_flux2_klein_v8_dit(
     return rec
 
 
+def _pack_embed_tokens_q8_g64_rows(t: torch.Tensor) -> bytes:
+    """Pack `[vocab, H]` embed_tokens row-major in Q8_G64 (1.03125 B/elem) for O_DIRECT streaming:
+    each row stores `int8[H]` followed by `uint16[H/64]` non-FTZ biased FP16 scales."""
+    wf = t.float().cpu().numpy()
+    if wf.ndim != 2 or (wf.shape[1] % 64) != 0:
+        raise ValueError(f"Q8_G64 embed_tokens requires 2D [vocab, H%64==0], got {wf.shape}")
+    vocab, h = wf.shape
+    ng = h // 64
+    wg = wf.reshape(vocab, ng, 64)
+    amax = np.max(np.abs(wg), axis=-1)
+    s_u16, d_true = cv2._scales_to_nonftz_f16_np(amax / np.float32(127.0), cv2.Q4_CANONICAL_EXP_BIAS)
+    sa = cv2.audit_fp16_scales_nonftz(s_u16)
+    if sa["nan"] + sa["inf"] + sa["subnormal"] != 0:
+        raise ValueError(f"embed_tokens Q8_G64 non-FTZ audit failed: {sa}")
+    inv_d = np.where(d_true > 0.0, np.float32(1.0) / np.maximum(d_true, np.float32(1e-30)), np.float32(0.0))
+    q_i8 = np.rint(wg * inv_d[..., None]).clip(-127.0, 127.0).astype(np.int8).reshape(vocab, h)
+    # Row-interleaved [int8[H] || uint16[H/64]] so each O_DIRECT single-row pread is self-contained!
+    q_bytes = q_i8.view(np.uint8)
+    s_bytes = s_u16.view(np.uint8).reshape(vocab, ng * 2)
+    return np.ascontiguousarray(np.concatenate([q_bytes, s_bytes], axis=1)).tobytes()
+
+
 def pack_qwen3_27l_v8_te(
     src_dir: Path,
     out_path: Path,
     *,
     max_layers: int = 27,
     tap_layers: Tuple[int, int, int, int] = (9, 18, 27, 0),
+    embed_q8: bool = True,
 ) -> Dict[str, Any]:
     """Pack 27-layer truncated Qwen3-4B TE in W4_G64 Q4_HMX_CROTON_V2 + O_DIRECT embed_tokens."""
     arch = pk.ARCH_SPECS["qwen3_4b_te"]
@@ -560,13 +590,21 @@ def pack_qwen3_27l_v8_te(
             continue
         t = tensors[key]
         if role_id == pk.Q4_IMG_ROLE_TE_EMBED_TOKENS:
-            blob = pk.tensor_to_bf16_bytes(t)
             dims = (int(t.shape[0]), int(t.shape[1]), 0, 0)
-            entries.append((
-                role_id, -1, pk.Q4_QT_BF16, pk.Q4_LAYOUT_ROW_MAJOR, pk.Q4_SWZ_NONE, 0,
-                pk.Q4_IMG_TFLAG_BF16_PINNED | pk.Q4_IMG_TFLAG_O_DIRECT_ROW,
-                dims, 0, 0, (0, 0, 0, 0), blob,
-            ))
+            if embed_q8 and t.ndim == 2 and (int(t.shape[1]) % 64) == 0:
+                blob = _pack_embed_tokens_q8_g64_rows(t)
+                entries.append((
+                    role_id, -1, pk.Q4_QT_HVX_Q8_G64, pk.Q4_LAYOUT_ROW_MAJOR, pk.Q4_SWZ_NONE,
+                    cv2.Q4_CANONICAL_EXP_BIAS, pk.Q4_IMG_TFLAG_O_DIRECT_ROW,
+                    dims, 0, 0, (0, 0, 0, 0), blob,
+                ))
+            else:
+                blob = pk.tensor_to_bf16_bytes(t)
+                entries.append((
+                    role_id, -1, pk.Q4_QT_BF16, pk.Q4_LAYOUT_ROW_MAJOR, pk.Q4_SWZ_NONE, 0,
+                    pk.Q4_IMG_TFLAG_BF16_PINNED | pk.Q4_IMG_TFLAG_O_DIRECT_ROW,
+                    dims, 0, 0, (0, 0, 0, 0), blob,
+                ))
         elif block_id >= 0 and t.ndim == 2 and (int(t.shape[0]) % 64) == 0 and (int(t.shape[1]) % 256) == 0:
             wf = t.float().cpu().numpy()
             blob, cos_s, _ = cv2.pack_crouton_v2_w4_g64_svd(wf, svd_rank=0)
@@ -720,8 +758,9 @@ def pack_flux2_klein_v8_bundle(
     te_out = out_dir / "qwen3_4b_te27_v8_w4g64_cv2.q4img"
     vae_out = out_dir / "vae_flux2_v8_bf16.q4img"
 
+    spec = FLUX2K_V8_PROFILES[profile]
     dit_rec = pack_flux2_klein_v8_dit(dit_src, dit_out, profile=profile, svd_rank_override=svd_rank_override)
-    te_rec = pack_qwen3_27l_v8_te(te_src, te_out, max_layers=te_max_layers)
+    te_rec = pack_qwen3_27l_v8_te(te_src, te_out, max_layers=te_max_layers, embed_q8=bool(spec["te_embed_q8"]))
     vae_rec = pack_vae_v8(vae_src, vae_out, arch_name="vae_flux2")
 
     budget = compute_v8_memory_budget(profile)
@@ -780,13 +819,13 @@ def _make_mock_flux2_v8_sources(tmp: Path) -> Tuple[Path, Path, Path]:
         "single_stream_modulation.linear.weight": _bf16((3 * h, h)),
         "norm_out.linear.weight": _bf16((2 * h, h)),
         "proj_out.weight": _bf16((in_ch, h)),
-        "transformer_blocks.0.attn.to_qkv.weight": _bf16((3 * h, h)),
+        "transformer_blocks.0.img_attn.qkv.weight": _bf16((3 * h, h)),
         "transformer_blocks.0.attn.to_out.0.weight": _bf16((h, h)),
         "transformer_blocks.0.ff.linear_in.weight": _bf16((2 * mlp, h)),
         "transformer_blocks.0.ff.linear_out.weight": _bf16((h, mlp)),
         "transformer_blocks.0.attn.norm_q.weight": _bf16((hd,)),
         "transformer_blocks.0.attn.norm_k.weight": _bf16((hd,)),
-        "transformer_blocks.0.attn.add_qkv_proj.weight": _bf16((3 * h, h)),
+        "transformer_blocks.0.txt_attn.qkv.weight": _bf16((3 * h, h)),
         "transformer_blocks.0.attn.to_add_out.weight": _bf16((h, h)),
         "transformer_blocks.0.ff_context.linear_in.weight": _bf16((2 * mlp, h)),
         "transformer_blocks.0.ff_context.linear_out.weight": _bf16((h, mlp)),

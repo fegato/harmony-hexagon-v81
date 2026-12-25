@@ -188,6 +188,10 @@ int q4_img_cv2_select_plan(q4_img_cv2_vtcm_layout_t *L,
     };
 
     if (fmt == (uint32_t)Q4_HMX_CV2_FMT_S8_CHAINED) {
+        if (hdr_k_tile == 0u || (hdr_k_tile & 127u) != 0u ||
+            hdr_k_tile > 6144u || (K % hdr_k_tile) != 0u) {
+            return 0;
+        }
         const uint32_t kt = hdr_k_tile;
         const uint32_t n_kt_full = K / kt;
         const uint32_t n_kt_hi   = (n_kt_full <= Q4_IMG_GEMM_MAX_K_TILES)
@@ -210,6 +214,11 @@ int q4_img_cv2_select_plan(q4_img_cv2_vtcm_layout_t *L,
     }
 
     /* S8_G64 / W4_G64_CROT: choose largest resident M-tile, then largest k_tile in {1024,512,256} */
+    if (fmt != (uint32_t)Q4_HMX_CV2_FMT_S8_G64 &&
+        fmt != (uint32_t)Q4_HMX_CV2_FMT_W4_G64_CROT) {
+        return 0;
+    }
+    if ((K & 255u) != 0u) return 0;
     static const uint32_t kt_g64_cands[3] = { 1024u, 512u, 256u };
     for (int nmi = 0; nmi < 14; nmi++) {
         uint32_t nm = nm_cands[nmi];
@@ -1040,6 +1049,7 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
                                q4_img_cv2_stats_t *out_stats) {
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (!p || p->blob_va64 == 0ULL || (p->blob_va64 & 127ULL) != 0ULL ||
+        p->blob_bytes < Q4_HMX_CV2_HDR_BYTES ||
         p->x_va == 0ULL || p->y_va == 0ULL || p->m_tokens == 0u) {
         return Q4_ERR_INVALID_ARG;
     }
@@ -1081,6 +1091,7 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
     }
 
 #ifndef __hexagon__
+    (void)sess;
     int rc = cv2_gemm_ref_c(hdr, (const uint8_t *)(uintptr_t)p->blob_va64,
                             X, Y, bias_ddr, M, y_stride, accum, epi_mul);
     free(hdr);

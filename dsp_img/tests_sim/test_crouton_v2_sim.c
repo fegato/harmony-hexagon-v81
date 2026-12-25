@@ -966,7 +966,7 @@ static int test_g64_and_w4_svd_and_mt(q4_img_session_t *sess) {
            c1, e4, cyc_w4, ok_w4 ? "PASS" : "FAIL");
     if (!ok_w4) fails++;
 
-    /* 4c. Fail-closed header validation check */
+    /* 4c. Fail-closed header, truncated blob_bytes, blob_bytes=0 & select_plan div0 checks */
     q4_hmx_cv2_hdr_t bad_h;
     memcpy(&bad_h, blob_w4, sizeof(bad_h));
     bad_h.magic = 0xDEADBEEFu;
@@ -974,9 +974,28 @@ static int test_g64_and_w4_svd_and_mt(q4_img_session_t *sess) {
     memcpy(&bad_h, blob_w4, sizeof(bad_h));
     bad_h.wgt_bytes = 0xFFFFFFFFu;
     int bad_ovf = q4_hmx_cv2_validate_hdr(&bad_h, b_w4);
-    int ok_fc = (bad_rc != 0 && bad_ovf != 0);
-    printf("[CV2-4c] Fail-closed header checks (bad_magic=%d bad_ovf=%d) %s\n",
-           bad_rc, bad_ovf, ok_fc ? "PASS" : "FAIL");
+
+    uint8_t *tiny32 = (uint8_t *)memalign(128u, 32u);
+    memset(tiny32, 0, 32u);
+    q4_img_cv2_gemm_params_t cp_bad = cp;
+    cp_bad.blob_va64  = (uint64_t)(uintptr_t)tiny32;
+    cp_bad.blob_bytes = 32u;
+    int bad_trunc = q4_img_crouton_v2_gemm_run(sess, &cp_bad, NULL);
+    cp_bad.blob_bytes = 0u;
+    int bad_zero  = q4_img_crouton_v2_gemm_run(sess, &cp_bad, NULL);
+    free(tiny32);
+
+    q4_img_cv2_vtcm_layout_t L_bad;
+    int bad_kt0   = q4_img_cv2_select_plan(&L_bad, 0x40000000u, 4u * 1024u * 1024u,
+                                           Q4_HMX_CV2_FMT_S8_CHAINED, 64u, 512u, 0u);
+    int bad_ktmod = q4_img_cv2_select_plan(&L_bad, 0x40000000u, 4u * 1024u * 1024u,
+                                           Q4_HMX_CV2_FMT_S8_CHAINED, 64u, 512u, 384u);
+
+    int ok_fc = (bad_rc != 0 && bad_ovf != 0 &&
+                 bad_trunc == Q4_ERR_INVALID_ARG && bad_zero == Q4_ERR_INVALID_ARG &&
+                 bad_kt0 == 0 && bad_ktmod == 0);
+    printf("[CV2-4c] Fail-closed checks (magic=%d ovf=%d trunc32=%d zero=%d kt0=%d ktmod=%d) %s\n",
+           bad_rc, bad_ovf, bad_trunc, bad_zero, bad_kt0, bad_ktmod, ok_fc ? "PASS" : "FAIL");
     if (!ok_fc) fails++;
 
     free(blob_w4);

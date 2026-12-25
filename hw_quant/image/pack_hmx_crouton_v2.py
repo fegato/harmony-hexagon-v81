@@ -836,6 +836,22 @@ def verify_crouton_v2_blob(blob: bytes) -> Dict[str, Any]:
     if h["n_k_chunks"] != h["k_cols"] // h["k_tile"]:
         raise ValueError("Invalid Q4C2 n_k_chunks")
     n_units = h["n_blk64"] * h["n_k_chunks"]
+    if h["fmt"] == Q4_HMX_CV2_FMT_S8_CHAINED:
+        if (h["k_tile"] % 128) != 0 or h["k_tile"] > 6144 or h["group_size"] != 0:
+            raise ValueError("Invalid Q4C2 S8_CHAINED tiling/group_size")
+        exp_stride = 64 * h["k_tile"]
+    elif h["fmt"] == Q4_HMX_CV2_FMT_S8_G64:
+        if (h["k_cols"] % 256) != 0 or h["k_tile"] != 64 or h["group_size"] != 64:
+            raise ValueError("Invalid Q4C2 S8_G64 tiling/group_size")
+        exp_stride = Q4_HMX_CV2_CROT_64X64_BYTES
+    elif h["fmt"] == Q4_HMX_CV2_FMT_W4_G64_CROT:
+        if (h["k_cols"] % 256) != 0 or h["k_tile"] != 64 or h["group_size"] != 64:
+            raise ValueError("Invalid Q4C2 W4_G64_CROT tiling/group_size")
+        exp_stride = Q4_HMX_CV2_W4_64X64_BYTES
+    else:
+        raise ValueError(f"Unsupported Q4C2 fmt={h['fmt']}")
+    if h["blk_wgt_stride"] != exp_stride or h["wgt_bytes"] != n_units * exp_stride:
+        raise ValueError("Q4C2 blk_wgt_stride / wgt_bytes mismatch")
     if h["wgt_off"] < Q4_HMX_CV2_HDR_BYTES or (h["wgt_off"] % 128) != 0 or h["wgt_off"] + h["wgt_bytes"] > h["total_bytes"]:
         raise ValueError("Q4C2 weight section out of bounds")
     if (h["flags"] & Q4_HMX_CV2_FLAG_HAS_BIAS_HILO) != 0:
@@ -843,14 +859,43 @@ def verify_crouton_v2_blob(blob: bytes) -> Dict[str, Any]:
         if h["bias_off"] < Q4_HMX_CV2_HDR_BYTES or (h["bias_off"] % 256) != 0 or h["bias_bytes"] != exp_b or h["bias_off"] + exp_b > h["total_bytes"]:
             raise ValueError("Q4C2 bias_hilo bounds invalid")
         b_u32 = np.frombuffer(blob, dtype=np.uint32, offset=h["bias_off"], count=n_units * 256).reshape(n_units, 2, 128)
-        exp_hi = b_u32[:, :, :32]
+        exp_hi = b_u32[:, :, 0:32]
+        ib_hi = b_u32[:, :, 32:64]
+        exp_lo = b_u32[:, :, 64:96]
+        ib_lo = b_u32[:, :, 96:128]
         if np.any((exp_hi & 0x3FF) != 0) or np.any((exp_hi >> 10) > 16):
             raise ValueError("Q4C2 bias_hilo corrupt exp_hi")
+        p_sh = 16 - (exp_hi >> 10)
+        if np.any(exp_lo != ((24 - p_sh) << 10)) or np.any(ib_hi != ib_lo):
+            raise ValueError("Q4C2 bias_hilo corrupt exp_lo / ib")
+    elif h["bias_off"] != 0 or h["bias_bytes"] != 0:
+        raise ValueError("Q4C2 unexpected bias_off/bias_bytes")
+
+    if (h["flags"] & (Q4_HMX_CV2_FLAG_HAS_SC_EFF | Q4_HMX_CV2_FLAG_HAS_W4_COMPACT)) != 0:
+        exp_s = n_units * Q4_HMX_CV2_SCEFF_BYTES
+        if h["sceff_off"] < Q4_HMX_CV2_HDR_BYTES or (h["sceff_off"] % 128) != 0 or h["sceff_bytes"] != exp_s or h["sceff_off"] + exp_s > h["total_bytes"]:
+            raise ValueError("Q4C2 sceff / W4 meta bounds invalid")
+        if (h["flags"] & Q4_HMX_CV2_FLAG_HAS_SC_EFF) != 0:
+            sc_f = np.frombuffer(blob, dtype=np.float32, offset=h["sceff_off"], count=n_units * 64)
+            if not np.all(np.isfinite(sc_f)):
+                raise ValueError("Q4C2 non-finite sc_eff")
+    elif h["sceff_off"] != 0 or h["sceff_bytes"] != 0:
+        raise ValueError("Q4C2 unexpected sceff_off/sceff_bytes")
+
+    if (h["flags"] & Q4_HMX_CV2_FLAG_HAS_RAW_STATS) != 0:
+        exp_st = n_units * Q4_HMX_CV2_STATS_BYTES
+        if h["stats_off"] < Q4_HMX_CV2_HDR_BYTES or (h["stats_off"] % 128) != 0 or h["stats_bytes"] != exp_st or h["stats_off"] + exp_st > h["total_bytes"]:
+            raise ValueError("Q4C2 raw stats bounds invalid")
+        st_u8 = np.frombuffer(blob, dtype=np.uint8, offset=h["stats_off"], count=exp_st).reshape(n_units, Q4_HMX_CV2_STATS_BYTES)
+        sr_f = np.frombuffer(st_u8[:, 512:768].tobytes(), dtype=np.float32)
+        if not np.all(np.isfinite(sr_f)):
+            raise ValueError("Q4C2 non-finite raw stats s_row")
+    elif h["stats_off"] != 0 or h["stats_bytes"] != 0:
+        raise ValueError("Q4C2 unexpected stats_off/stats_bytes")
+
     if h["fmt"] == Q4_HMX_CV2_FMT_W4_G64_CROT:
         if (h["flags"] & Q4_HMX_CV2_FLAG_HAS_W4_COMPACT) == 0 or (h["flags"] & Q4_HMX_CV2_FLAG_HAS_SC_EFF) != 0:
             raise ValueError("Q4C2 W4_G64_CROT flag mismatch")
-        if h["sceff_off"] + n_units * Q4_HMX_CV2_W4_META_BYTES > h["total_bytes"]:
-            raise ValueError("Q4C2 W4 compact metadata out of bounds")
         meta = np.frombuffer(blob, dtype=np.uint16, offset=h["sceff_off"], count=n_units * 128).reshape(n_units, 128)
         sa = audit_fp16_scales_nonftz(meta[:, :64])
         if sa["nan"] + sa["inf"] + sa["subnormal"] != 0:
@@ -872,13 +917,27 @@ def verify_crouton_v2_blob(blob: bytes) -> Dict[str, Any]:
         spans.append((h["sceff_off"], h["sceff_off"] + h["sceff_bytes"]))
     if h["stats_bytes"] > 0:
         spans.append((h["stats_off"], h["stats_off"] + h["stats_bytes"]))
-    if h["svd_rank"] > 0:
+    if (h["flags"] & Q4_HMX_CV2_FLAG_HAS_SVD) != 0:
+        if h["svd_rank"] not in (32, 64, 128) or h["svd_qtype"] not in (Q4_QT_F16, Q4_QT_BF16):
+            raise ValueError("Q4C2 invalid SVD rank/qtype")
         a_b = h["n_rows"] * h["svd_rank"] * 2
         b_b = h["svd_rank"] * h["k_cols"] * 2
-        if h["svd_a_off"] + a_b > h["total_bytes"] or h["svd_b_off"] + b_b > h["total_bytes"]:
-            raise ValueError("Q4C2 SVD section out of bounds")
+        if h["svd_a_off"] < Q4_HMX_CV2_HDR_BYTES or (h["svd_a_off"] % 128) != 0 or h["svd_a_off"] + a_b > h["total_bytes"]:
+            raise ValueError("Q4C2 SVD A out of bounds")
+        if h["svd_b_off"] < Q4_HMX_CV2_HDR_BYTES or (h["svd_b_off"] % 128) != 0 or h["svd_b_off"] + b_b > h["total_bytes"]:
+            raise ValueError("Q4C2 SVD B out of bounds")
+        if h["svd_qtype"] == Q4_QT_BF16:
+            a_f = bf16_u16_to_f32(np.frombuffer(blob, dtype=np.uint16, offset=h["svd_a_off"], count=h["n_rows"] * h["svd_rank"]))
+            b_f = bf16_u16_to_f32(np.frombuffer(blob, dtype=np.uint16, offset=h["svd_b_off"], count=h["svd_rank"] * h["k_cols"]))
+        else:
+            a_f = np.frombuffer(blob, dtype=np.float16, offset=h["svd_a_off"], count=h["n_rows"] * h["svd_rank"]).astype(np.float32)
+            b_f = np.frombuffer(blob, dtype=np.float16, offset=h["svd_b_off"], count=h["svd_rank"] * h["k_cols"]).astype(np.float32)
+        if not (np.all(np.isfinite(a_f)) and np.all(np.isfinite(b_f))):
+            raise ValueError("Q4C2 non-finite SVD factor")
         spans.append((h["svd_a_off"], h["svd_a_off"] + a_b))
         spans.append((h["svd_b_off"], h["svd_b_off"] + b_b))
+    elif h["svd_rank"] != 0 or h["svd_qtype"] != 0 or h["svd_a_off"] != 0 or h["svd_b_off"] != 0:
+        raise ValueError("Q4C2 unexpected SVD metadata")
     spans.sort()
     for i in range(1, len(spans)):
         if spans[i][0] < spans[i - 1][1]:

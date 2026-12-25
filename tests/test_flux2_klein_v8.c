@@ -36,6 +36,9 @@
 #include "q4_hmx_crouton_v2.h"
 #include "q4_img_flux2k_v8.h"
 #include "q4_img_arabic_glyph_cond.h"
+#ifdef Q4_TEST_LINK_DSP_CV2
+#include "img_hmx_crouton_v2.h"
+#endif
 
 /* =========================================================================
  * Test Helpers & Deterministic PRNG
@@ -387,11 +390,21 @@ static void test_cv2_abi_and_gemm(void) {
         b_s8[200] ^= 0x80u;
 
         /* Adversarial corrupt exp_hi (> 16 << 10) with recomputed valid CRC32 -> must reject! */
+        uint32_t orig_exp_hi = 0u;
+        memcpy(&orig_exp_hi, b_s8 + h.bias_off, 4u);
         uint32_t bad_exp_hi = 17u << 10;
         memcpy(b_s8 + h.bias_off, &bad_exp_hi, 4u);
         h.crc32_payload = q4_img_flux2k_v8_crc32(b_s8 + Q4_HMX_CV2_HDR_BYTES, sz_s8 - Q4_HMX_CV2_HDR_BYTES);
         memcpy(b_s8, &h, sizeof(h));
         CHECK(q4_img_flux2k_v8_verify_cv2_blob(b_s8, sz_s8, NULL) != Q4_OK, "corrupt exp_hi rejected");
+        memcpy(b_s8 + h.bias_off, &orig_exp_hi, 4u);
+
+        /* Adversarial corrupt exp_lo with valid exp_hi & recomputed CRC32 -> must reject! */
+        uint32_t bad_exp_lo = 0x1234u;
+        memcpy(b_s8 + h.bias_off + 256u, &bad_exp_lo, 4u);
+        h.crc32_payload = q4_img_flux2k_v8_crc32(b_s8 + Q4_HMX_CV2_HDR_BYTES, sz_s8 - Q4_HMX_CV2_HDR_BYTES);
+        memcpy(b_s8, &h, sizeof(h));
+        CHECK(q4_img_flux2k_v8_verify_cv2_blob(b_s8, sz_s8, NULL) != Q4_OK, "corrupt exp_lo rejected");
 
         /* Adversarial missing-scale flags=0 S8 header -> must reject! */
         q4_hmx_cv2_hdr_t h_zero = h;
@@ -438,11 +451,21 @@ static void test_cv2_abi_and_gemm(void) {
         CHECK(cos_w4 >= 0.992, "W4_G64_CROT+SVD-r32 GEMM cos >= 0.992");
 
         /* Inject FP16 subnormal (0x0001) + recompute CRC32 -> non-FTZ audit must reject! */
+        uint16_t orig_s0 = 0u;
+        memcpy(&orig_s0, b_w4 + h.sceff_off, 2u);
         uint16_t sub = 0x0001u;
         memcpy(b_w4 + h.sceff_off, &sub, 2u);
         h.crc32_payload = q4_img_flux2k_v8_crc32(b_w4 + Q4_HMX_CV2_HDR_BYTES, sz_w4 - Q4_HMX_CV2_HDR_BYTES);
         memcpy(b_w4, &h, sizeof(h));
         CHECK(q4_img_flux2k_v8_verify_cv2_blob(b_w4, sz_w4, NULL) != Q4_OK, "non-FTZ subnormal rejected");
+        memcpy(b_w4 + h.sceff_off, &orig_s0, 2u);
+
+        /* Inject FP16 NaN (0x7E00) into SVD factor A + recompute CRC32 -> must reject! */
+        uint16_t f16_nan = 0x7E00u;
+        memcpy(b_w4 + h.svd_a_off, &f16_nan, 2u);
+        h.crc32_payload = q4_img_flux2k_v8_crc32(b_w4 + Q4_HMX_CV2_HDR_BYTES, sz_w4 - Q4_HMX_CV2_HDR_BYTES);
+        memcpy(b_w4, &h, sizeof(h));
+        CHECK(q4_img_flux2k_v8_verify_cv2_blob(b_w4, sz_w4, NULL) != Q4_OK, "SVD FP16 NaN rejected");
         free(b_w4);
     }
 
@@ -518,6 +541,23 @@ static void test_flux2_planner_trim_mrope(void) {
         CHECK(fabsf(so[ref0_idx * 64u + 0u] - (float)sin(10.0)) < 1e-5f, "ref0 axis0=10 sin");
         CHECK(fabsf(co[ref1_idx * 64u + 0u] - (float)cos(20.0)) < 1e-5f, "ref1 axis0=20 cos");
         CHECK(fabsf(so[ref1_idx * 64u + 0u] - (float)sin(20.0)) < 1e-5f, "ref1 axis0=20 sin");
+
+        /* Adversarial mRoPE regressions: theta=NAN/INF & uint64 ref token wraparound */
+        CHECK(q4_img_flux2k_v8_build_mrope_4d(1u, 1u, 1u, NULL, 0u, (float)NAN,
+                                              co, so, exp_tok, &n_tok) == Q4_ERR_INVALID_ARG,
+              "mRoPE rejects theta=NAN");
+        CHECK(q4_img_flux2k_v8_build_mrope_4d(1u, 1u, 1u, NULL, 0u, (float)INFINITY,
+                                              co, so, exp_tok, &n_tok) == Q4_ERR_INVALID_ARG,
+              "mRoPE rejects theta=INF");
+        q4_img_flux2k_ref_grid_t wrap_refs[4] = {
+            { 0x80000000u, 0x80000000u, 10u },
+            { 0x80000000u, 0x80000000u, 20u },
+            { 0x80000000u, 0x80000000u, 30u },
+            { 0x80000000u, 0x80000000u, 40u }
+        };
+        CHECK(q4_img_flux2k_v8_build_mrope_4d(0u, 1u, 1u, wrap_refs, 4u, 2000.0f,
+                                              co, so, exp_tok, &n_tok) == Q4_ERR_INVALID_ARG,
+              "mRoPE rejects uint64 token wraparound");
     }
     free(so);
     free(co);
@@ -663,15 +703,95 @@ static void test_arabic_glyph_conditioning(void) {
     CHECK(hb_called == 1 && canvas.ink_pixels == 256u * 256u, "ext HarfBuzz callback invoked");
     q4_ar_glyph_canvas_free(&canvas);
 
+    /* 3h. Adversarial regressions: CRLF zero tofu, U+0649 right-join-only, font_scale/margin bounds */
+    cfg.ext_shaper_cb = NULL;
+    cfg.ext_user_ctx  = NULL;
+    const char *crlf_ar = "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85\r\n\xD8\xB9\xD9\x8A\xD8\xAF"; /* سلام\r\nعيد */
+    CHECK(q4_ar_glyph_render_canvas(crlf_ar, &cfg, &canvas) == Q4_OK, "render CRLF Arabic");
+    CHECK(canvas.tofu_count == 0u, "CRLF line endings produce 0 tofu");
+    q4_ar_glyph_canvas_free(&canvas);
+
+    /* U+0649 (Alef Maksura) + U+0628 (Beh): 0x0649 is right-joining only -> NEVER joins left! */
+    const char *maksura_beh = "\xD9\x89\xD8\xA8"; /* ىب */
+    q4_ar_shaped_glyph_t mb_g[8];
+    size_t mb_n = 0u;
+    CHECK(q4_ar_glyph_shape_rtl(maksura_beh, strlen(maksura_beh), mb_g, 8u, &mb_n) == Q4_OK, "shape 0x0649+0x0628");
+    CHECK(mb_n == 2u, "2 glyphs for ىب");
+    if (mb_n == 2u) {
+        /* Visual RTL order: index 0 = Beh (left), index 1 = Alef Maksura (right) */
+        CHECK(mb_g[1].base_cp == 0x0649u && mb_g[1].form == (uint8_t)Q4_AR_FORM_ISOL &&
+              mb_g[1].joins_left == 0u && mb_g[1].shaped_cp == 0xFEEFu, "U+0649 does not join left");
+        CHECK(mb_g[0].base_cp == 0x0628u && mb_g[0].form == (uint8_t)Q4_AR_FORM_ISOL &&
+              mb_g[0].joins_right == 0u && mb_g[0].shaped_cp == 0xFE8Fu, "Beh after U+0649 is ISOL");
+    }
+
+    q4_ar_render_cfg_t bad_cfg = cfg;
+    bad_cfg.font_scale = 0x10000000u;
+    CHECK(q4_ar_glyph_render_canvas(crlf_ar, &bad_cfg, &canvas) == Q4_ERR_INVALID_ARG,
+          "reject unbounded font_scale");
+    bad_cfg = cfg;
+    bad_cfg.margin_px = 0x80000000u;
+    CHECK(q4_ar_glyph_render_canvas(crlf_ar, &bad_cfg, &canvas) == Q4_ERR_INVALID_ARG,
+          "reject unbounded margin_px");
+
     printf("[V8-3] Arabic glyph conditioning (512x512 render=%.2f ms < 15 ms, tofu=0, Lam-Alef+Tashkeel+RoPE+composite): OK\n",
            render_ms);
 }
+
+#ifdef Q4_TEST_LINK_DSP_CV2
+static void test_dsp_cv2_host_failclosed(void) {
+    /* Verify P0 truncated blob_bytes=32 / blob_bytes=0 & P1 select_plan hdr_k_tile=0 under ASan! */
+    uint8_t *tiny32 = (uint8_t *)calloc(1u, 32u);
+    float    x_buf[64] = { 0 };
+    float    y_buf[64] = { 0 };
+    CHECK(tiny32 != NULL, "tiny32 alloc");
+    if (tiny32) {
+        q4_img_cv2_gemm_params_t p;
+        memset(&p, 0, sizeof(p));
+        /* Align check: test both aligned 32B buffer (via aligned_alloc) & unaligned */
+        uint8_t *tiny128_al = (uint8_t *)aligned_alloc(128u, 128u);
+        uint8_t *small32    = (uint8_t *)malloc(32u);
+        if (tiny128_al && small32) {
+            memset(small32, 0, 32u);
+            p.blob_va64  = (uint64_t)(uintptr_t)tiny128_al;
+            p.blob_bytes = 32u;
+            p.x_va       = (uint64_t)(uintptr_t)x_buf;
+            p.y_va       = (uint64_t)(uintptr_t)y_buf;
+            p.m_tokens   = 1u;
+            CHECK(q4_img_crouton_v2_gemm_run(NULL, &p, NULL) == Q4_ERR_INVALID_ARG,
+                  "DSP gemm_run rejects blob_bytes=32 before memcpy");
+            p.blob_bytes = 0u;
+            CHECK(q4_img_crouton_v2_gemm_run(NULL, &p, NULL) == Q4_ERR_INVALID_ARG,
+                  "DSP gemm_run rejects blob_bytes=0");
+            p.blob_va64  = (uint64_t)(uintptr_t)small32;
+            p.blob_bytes = 32u;
+            CHECK(q4_img_crouton_v2_gemm_run(NULL, &p, NULL) == Q4_ERR_INVALID_ARG,
+                  "DSP gemm_run rejects 32B heap buf without ASan OOB");
+        }
+        free(small32);
+        free(tiny128_al);
+        free(tiny32);
+    }
+
+    q4_img_cv2_vtcm_layout_t L;
+    CHECK(q4_img_cv2_select_plan(&L, 0x40000000u, 4u * 1024u * 1024u,
+                                 Q4_HMX_CV2_FMT_S8_CHAINED, 64u, 512u, 0u) == 0,
+          "select_plan rejects hdr_k_tile=0 (no div-by-zero)");
+    CHECK(q4_img_cv2_select_plan(&L, 0x40000000u, 4u * 1024u * 1024u,
+                                 Q4_HMX_CV2_FMT_S8_CHAINED, 64u, 512u, 384u) == 0,
+          "select_plan rejects K % hdr_k_tile != 0");
+    printf("[V8-4] DSP img_hmx_crouton_v2 host ASan fail-closed (trunc32, blob_bytes=0, kt=0): OK\n");
+}
+#endif
 
 int main(void) {
     printf("=== Harmony V8 Q4_HMX_CROTON_V2 + FLUX.2-klein-4B + Arabic Glyph Host Test ===\n");
     test_cv2_abi_and_gemm();
     test_flux2_planner_trim_mrope();
     test_arabic_glyph_conditioning();
+#ifdef Q4_TEST_LINK_DSP_CV2
+    test_dsp_cv2_host_failclosed();
+#endif
     printf("=== SUMMARY: fails=%d (%s) ===\n", g_fails, g_fails == 0 ? "ALL_PASS" : "FAILED");
     return (g_fails == 0) ? 0 : 1;
 }
