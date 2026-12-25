@@ -4,7 +4,7 @@
  *
  * test_quran_tajweed.c - Comprehensive Standalone C11 Verification, Thread-Safety
  *                        (TSan), Sanitizer (ASan+LSan+UBSan), and Fuzzing Suite
- *                        for Harmony V8 Uthmani Quran Tajweed & Waqf Annotator
+ *                        for Harmony V8 Uthmani Quran Tajweed & Waqf Annotato
  *                        (include/q4_quran_tajweed.h / src/q4_quran_tajweed.c)
  *
  * Covers:
@@ -197,7 +197,9 @@ static void test_al_fatiha(void) {
     CHECK(a.word_count == 29u, "Fatiha exact 29 words (skipping all 7 ayah medallions)");
     CHECK(a.ayah_marker_count == 7u, "Fatiha 7 ayah medallions counted");
     CHECK(a.malformed_utf8_count == 0u, "Fatiha 0 malformed UTF-8");
-    CHECK(a.rule_histogram[Q4_TAJWEED_ALIF_WASLA] == 14u, "Fatiha exact 14 Alif Wasla");
+    CHECK(a.rule_histogram[Q4_TAJWEED_ALIF_WASLA] == 11u &&
+          a.rule_histogram[Q4_TAJWEED_ALIF_WASLA_IBTIDA] == 3u,
+          "Fatiha exact 14 Alif Wasla (11 Wasl + 3 ayah-initial Ibtida)");
     CHECK(a.rule_histogram[Q4_TAJWEED_DAGGER_ALIF] == 6u, "Fatiha exact 6 Dagger Alif");
 
     /* Exact byte slicing and 1-based word indices */
@@ -519,7 +521,7 @@ static void test_surah_abasa_and_iqlab(void) {
         }
     }
 
-    /* Regression: alquran.cloud / Tanzil staggered tanween (U+06ED/U+06E2) at EOF or
+    /* Regression: alquran.cloud / Tanzil staggered tanween (U+06ED/U+06E2) at EOF o
      * before Waqf Lazim ۘ MUST NEVER hallucinate Iqlab */
     {
         static const char *tanzil_non_iqlab[] = {
@@ -716,18 +718,234 @@ static void test_waqf_izhar_mutlaq_qalqalah_ra(void) {
             const char *c = q4_quran_tajweed_code((q4_tajweed_rule_type_t)rt);
             const char *ar = q4_quran_tajweed_name_ar((q4_tajweed_rule_type_t)rt);
             const char *en = q4_quran_tajweed_name_en((q4_tajweed_rule_type_t)rt);
-            if (!c || !*c || !ar || !*ar || !en || !*en || !is_valid_utf8(ar, strlen(ar))) {
+            q4_tajweed_mushaf_color_t mc = q4_quran_tajweed_mushaf_color((q4_tajweed_rule_type_t)rt);
+            if (!c || !*c || !ar || !*ar || !en || !*en || !is_valid_utf8(ar, strlen(ar)) ||
+                (int)mc < 0 || (int)mc >= (int)Q4_TAJWEED_COLOR_COUNT) {
+                meta_ok = false;
+            }
+        }
+        for (int mc = (int)Q4_TAJWEED_COLOR_EDGHAM; mc < (int)Q4_TAJWEED_COLOR_COUNT; mc++) {
+            const char *cc = q4_quran_tajweed_mushaf_color_key((q4_tajweed_mushaf_color_t)mc);
+            const char *hl = q4_quran_tajweed_mushaf_color_hex_light((q4_tajweed_mushaf_color_t)mc);
+            const char *hd = q4_quran_tajweed_mushaf_color_hex_dark((q4_tajweed_mushaf_color_t)mc);
+            const char *hs = q4_quran_tajweed_mushaf_color_hex_sepia((q4_tajweed_mushaf_color_t)mc);
+            if (!cc || !*cc || !hl || hl[0] != '#' || strlen(hl) != 7u ||
+                !hd || hd[0] != '#' || strlen(hd) != 7u ||
+                !hs || hs[0] != '#' || strlen(hs) != 7u) {
                 meta_ok = false;
             }
         }
         if (strcmp(q4_quran_waqf_code((q4_quran_waqf_type_t)-1), "none") != 0 ||
             strcmp(q4_quran_waqf_code((q4_quran_waqf_type_t)999), "none") != 0 ||
             strcmp(q4_quran_tajweed_code((q4_tajweed_rule_type_t)-1), "none") != 0 ||
-            strcmp(q4_quran_tajweed_code((q4_tajweed_rule_type_t)999), "none") != 0) {
+            strcmp(q4_quran_tajweed_code((q4_tajweed_rule_type_t)999), "none") != 0 ||
+            q4_quran_tajweed_mushaf_color((q4_tajweed_rule_type_t)-1) != Q4_TAJWEED_COLOR_NONE ||
+            q4_quran_tajweed_mushaf_color((q4_tajweed_rule_type_t)999) != Q4_TAJWEED_COLOR_NONE ||
+            strcmp(q4_quran_tajweed_mushaf_color_key((q4_tajweed_mushaf_color_t)999), "none") != 0) {
             meta_ok = false;
         }
-        CHECK(meta_ok, "All 7 Waqf + 26 Tajweed metadata tables non-empty, valid UTF-8, OOB-safe");
+        CHECK(meta_ok, "All 7 Waqf + 45 Tajweed + 8 Mushaf palette metadata tables non-empty, valid UTF-8, OOB-safe");
     }
+
+    q4_quran_analysis_free(&a);
+}
+
+/* =========================================================================
+ * Test 5B: V2 100.00% Scholar-Accurate Hafs Bug Fixes (BUG-01..08),
+ *          Missing Rule Families (MISS-09..17), 15th Sajdah (22:77),
+ *          Legacy KFGQPC Normalizer, and 8-Color Mushaf Tajweed Palette
+ * ========================================================================= */
+static void test_v2_bugfixes_and_complete_hafs(void) {
+    q4_quran_analysis_t a;
+    q4_quran_analysis_init(&a);
+
+    /* BUG-01: Muqatta'at الٓمٓ / الٓر / الٓمٓصٓ / الٓمٓر MUST emit ZERO Lam Shamsiyyah/Qamariyyah */
+    CHECK(q4_quran_analyze_uthmani_cstr("الٓمٓ ۝١ الٓر ۝١ الٓمٓصٓ ۝١ الٓمٓر ۝١", &a) == 0,
+          "BUG-01 Muqatta'at analyze rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_LAM_SHAMSIYYAH] == 0u &&
+          a.rule_histogram[Q4_TAJWEED_LAM_QAMARIYYAH] == 0u,
+          "BUG-01 Muqatta'at الٓمٓ/الٓر emit ZERO false Lam Shamsiyyah/Qamariyyah");
+    CHECK(a.rule_histogram[Q4_TAJWEED_MAD_LAZIM] >= 7u,
+          "BUG-01 Muqatta'at emit Mad Lazim Harfi (6 harakat)");
+
+    /* BUG-02: 17:7 لِيَسُۥٓـُٔوا۟ -> Mad Muttasil (4-5), ZERO Mad Lazim */
+    CHECK(q4_quran_analyze_uthmani_cstr("لِيَسُۥٓـُٔوا۟ وُجُوهَكُمْ", &a) == 0,
+          "BUG-02 17:7 لِيَسُۥٓـُٔوا۟ rc=0");
+    CHECK(has_rule_on_word(&a, 1u, Q4_TAJWEED_MAD_MUTTASIL, 4u, 5u) &&
+          a.rule_histogram[Q4_TAJWEED_MAD_LAZIM] == 0u,
+          "BUG-02 17:7 لِيَسُۥٓـُٔوا۟ -> Mad Muttasil (4-5), ZERO Mad Lazim");
+
+    /* BUG-03: All 4 Mad al-Farq occurrences (6:143, 6:144, 10:59, 27:59) */
+    CHECK(q4_quran_analyze_uthmani_cstr("قُلْ ءَآلذَّكَرَيْنِ حَرَّمَ قُلْ ءَآللَّهُ أَذِنَ", &a) == 0,
+          "BUG-03 Mad al-Farq rc=0");
+    CHECK(has_rule_on_word(&a, 2u, Q4_TAJWEED_MAD_LAZIM, 6u, 6u) &&
+          has_rule_on_word(&a, 2u, Q4_TAJWEED_LAM_SHAMSIYYAH, 0u, 0u),
+          "BUG-03/08 6:143 ءَآلذَّكَرَيْنِ -> Mad Lazim (6) + Lam Shamsiyyah");
+    CHECK(has_rule_on_word(&a, 5u, Q4_TAJWEED_MAD_LAZIM, 6u, 6u),
+          "BUG-03 10:59/27:59 ءَآللَّهُ -> Mad Lazim (6)");
+
+    /* BUG-04: Saktah (U+06DC) blocks cross-word Idgham (75:27 مَنْۜ رَاقٍ & 83:14 بَلْۜ رَانَ) */
+    CHECK(q4_quran_analyze_uthmani_cstr("وَقِيلَ مَنْۜ رَاقٍ ۝٢٧ كَلَّا ۖ بَلْۜ رَانَ عَلَىٰ قُلُوبِهِم", &a) == 0,
+          "BUG-04 Saktah 75:27 & 83:14 rc=0");
+    CHECK(a.waqf_histogram[Q4_WAQF_SAKTAH_SEEN] == 2u,
+          "BUG-04 Both Saktah U+06DC marks recorded");
+    CHECK(a.rule_histogram[Q4_TAJWEED_IDGHAM_NO_GHUNNAH] == 0u,
+          "BUG-04 75:27 مَنْۜ رَاقٍ -> Saktah blocks Idgham without Ghunnah");
+    CHECK(a.rule_histogram[Q4_TAJWEED_IDGHAM_MUTAQARIBAYN] == 0u,
+          "BUG-04 83:14 بَلْۜ رَانَ -> Saktah blocks Idgham Mutaqaribayn");
+
+    /* BUG-05: No contradictory dagger_alif on ٰٓ (Mad Munfasil/Muttasil) or before ٱ (Iltaqa al-Sakinayn) */
+    CHECK(q4_quran_analyze_uthmani_cstr("يَـٰٓأَيُّهَا ٱلنَّاسُ عَلَىٰ ٱللَّهِ", &a) == 0,
+          "BUG-05 dagger_alif conflict & Iltaqa al-Sakinayn rc=0");
+    CHECK(has_rule_on_word(&a, 1u, Q4_TAJWEED_MAD_MUNFASIL, 4u, 5u) &&
+          !has_rule_on_word(&a, 1u, Q4_TAJWEED_DAGGER_ALIF, 255u, 255u),
+          "BUG-05 يَـٰٓأَيُّهَا emits Mad Munfasil and ZERO contradictory dagger_alif");
+    CHECK(!has_rule_on_word(&a, 3u, Q4_TAJWEED_DAGGER_ALIF, 255u, 255u),
+          "BUG-05 عَلَىٰ ٱللَّهِ drops dagger_alif before Alif Wasla (Iltaqa al-Sakinayn)");
+
+    /* BUG-06: Waqf-aware Ra (103:1, 97:1, 2:20/67:1, 11:41 Imalah) */
+    CHECK(q4_quran_analyze_uthmani_cstr("وَٱلْعَصْرِ ۝١ لَيْلَةِ ٱلْقَدْرِ ۝١ قَدِيرٌ ۝١ مَجْر۪ىٰهَا ۝٤١", &a) == 0,
+          "BUG-06 Waqf-aware Ra & Imalah rc=0");
+    CHECK(has_rule_on_uthmani_token(&a, "وَٱلْعَصْرِ", Q4_TAJWEED_RA_TARQEEQ, 0u, 0u) &&
+          has_rule_on_uthmani_token(&a, "وَٱلْعَصْرِ", Q4_TAJWEED_RA_TAFKHEEM_WAQF, 0u, 0u),
+          "BUG-06 103:1 وَٱلْعَصْرِ -> Ra Tarqeeq (Wasl) + Ra Tafkheem Waqf");
+    CHECK(has_rule_on_uthmani_token(&a, "ٱلْقَدْرِ", Q4_TAJWEED_RA_TARQEEQ, 0u, 0u) &&
+          has_rule_on_uthmani_token(&a, "ٱلْقَدْرِ", Q4_TAJWEED_RA_TAFKHEEM_WAQF, 0u, 0u),
+          "BUG-06 97:1 ٱلْقَدْرِ -> Ra Tarqeeq (Wasl) + Ra Tafkheem Waqf");
+    CHECK(has_rule_on_uthmani_token(&a, "قَدِيرٌ", Q4_TAJWEED_RA_TAFKHEEM, 0u, 0u) &&
+          has_rule_on_uthmani_token(&a, "قَدِيرٌ", Q4_TAJWEED_RA_TARQEEQ_WAQF, 0u, 0u),
+          "BUG-06 2:20/67:1 قَدِيرٌ -> Ra Tafkheem (Wasl) + Ra Tarqeeq Waqf");
+    CHECK(has_rule_on_uthmani_token(&a, "مَجْر۪ىٰهَا", Q4_TAJWEED_IMALAH, 0u, 0u) &&
+          has_rule_on_uthmani_token(&a, "مَجْر۪ىٰهَا", Q4_TAJWEED_RA_TARQEEQ, 0u, 0u) &&
+          !has_rule_on_uthmani_token(&a, "مَجْر۪ىٰهَا", Q4_TAJWEED_RA_TAFKHEEM, 255u, 255u),
+          "BUG-06/MISS-14 11:41 مَجْر۪ىٰهَا -> Imalah + Ra Tarqeeq (ZERO Ra Tafkheem)");
+
+    /* BUG-07: U+06E8 Small High Noon in 21:88 نُۨجِى */
+    CHECK(q4_quran_analyze_uthmani_cstr("وَكَذَٰلِكَ نُۨجِى ٱلْمُؤْمِنِينَ", &a) == 0,
+          "BUG-07 21:88 نُۨجِى rc=0");
+    CHECK(has_rule_on_word(&a, 2u, Q4_TAJWEED_IKHFA_HAQIQI, 2u, 2u),
+          "BUG-07 21:88 نُۨجِى (U+06E8) -> Ikhfa Haqiqi (2 harakat)");
+
+    /* BUG-08: 2-proclitic وَبِٱل... + وَلِل / فَلِل / وَلَل Lam Shamsiyyah/Qamariyyah */
+    CHECK(q4_quran_analyze_uthmani_cstr("وَبِٱلنَّجْمِ وَبِٱلرَّسُولِ وَبِٱلزُّبُرِ وَلِلرِّجَالِ فَلِلذَّكَرِ وَلَلدَّارُ", &a) == 0,
+          "BUG-08 2-proclitic Lam Shamsiyyah rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_LAM_SHAMSIYYAH] == 6u,
+          "BUG-08 All 6 2-proclitic words emit Lam Shamsiyyah");
+
+    /* MISS-09: Idgham Mutajanisayn (incl. 11:42 ٱرْكَب مَّعَنَا & Naqis 27:22 أَحَطتُ) */
+    CHECK(q4_quran_analyze_uthmani_cstr(
+              "ٱرْكَب مَّعَنَا قَد تَّبَيَّنَ وَدَّت طَّآئِفَةٌ أُجِيبَت دَّعْوَتُكُمَا يَلْهَث ذَّٰلِكَ إِذ ظَّلَمُوٓا۟ أَحَطتُ", &a) == 0,
+          "MISS-09 Idgham Mutajanisayn rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_IDGHAM_MUTAJANISAYN] == 7u,
+          "MISS-09 All 7 Idgham Mutajanisayn forms (ب→م, د→ت, ت→ط, ت→د, ث→ذ, ذ→ظ, ط→ت Naqis) detected");
+
+    /* MISS-10: Idgham Mutaqaribayn (ل→ر & ق→ك) */
+    CHECK(q4_quran_analyze_uthmani_cstr("بَل رَّفَعَهُ قُل رَّبِّ أَلَمْ نَخْلُقكُّم", &a) == 0,
+          "MISS-10 Idgham Mutaqaribayn rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_IDGHAM_MUTAQARIBAYN] == 3u,
+          "MISS-10 All 3 Idgham Mutaqaribayn forms (بَل رَّفَعَهُ, قُل رَّبِّ, نَخْلُقكُّم) detected");
+
+    /* MISS-11: Idgham Mutamathilayn */
+    CHECK(q4_quran_analyze_uthmani_cstr("ٱضْرِب بِّعَصَاكَ وَقَد دَّخَلُوا۟ رَبِحَت تِّجَـٰرَتُهُمْ يُدْرِككُّمُ", &a) == 0,
+          "MISS-11 Idgham Mutamathilayn rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_IDGHAM_MUTAMATHILAYN] == 4u,
+          "MISS-11 All 4 Idgham Mutamathilayn pairs (ب+ب, د+د, ت+ت, ك+ك) detected");
+
+    /* MISS-12: Madd Arid lis-Sukun & Madd Leen (2-4-6 harakat) */
+    CHECK(q4_quran_analyze_uthmani_cstr("رَبِّ ٱلْعَـٰلَمِينَ ۝٢ لِإِيلَـٰفِ قُرَيْشٍ ۝١ مِنْ خَوْفٍۭ ۝٤", &a) == 0,
+          "MISS-12 Madd Arid & Madd Leen rc=0");
+    CHECK(has_rule_on_uthmani_token(&a, "ٱلْعَـٰلَمِينَ", Q4_TAJWEED_MAD_ARID_LIL_SUKUN, 2u, 6u),
+          "MISS-12 1:2 ٱلْعَـٰلَمِينَ -> Madd Arid lis-Sukun (2-6)");
+    CHECK(has_rule_on_uthmani_token(&a, "قُرَيْشٍ", Q4_TAJWEED_MAD_LEEN, 2u, 6u) &&
+          has_rule_on_uthmani_token(&a, "خَوْفٍۭ", Q4_TAJWEED_MAD_LEEN, 2u, 6u),
+          "MISS-12 106:1/4 قُرَيْشٍ & خَوْفٍۭ -> Madd Leen (2-6)");
+
+    /* MISS-13: Silent letters (U+06DF, U+06E0 7 Alifs, silent Waw ٱلصَّلَوٰةَ, صۜ/صۣ) */
+    CHECK(q4_quran_analyze_uthmani_cstr("كَفَرُوا۟ أَنَا۠ ٱلصَّلَوٰةَ وَيَبْصُۜطُ ٱلْمُصَۣيْطِرُونَ", &a) == 0,
+          "MISS-13 Silent Letters rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_SILENT_LETTER] == 5u,
+          "MISS-13 All 5 Silent Letter families (U+06DF, U+06E0, silent Waw, صۜ, صۣ) detected");
+
+    /* MISS-14: 3 Unique Hafs Signs (11:41 Imalah, 12:11 Ishmam, 41:44 Tasheel) */
+    CHECK(q4_quran_analyze_uthmani_cstr("مَجْر۪ىٰهَا ۝٤١ لَا تَأْمَ۫نَّا ۝١١ ءَا۬عْجَمِىٌّ", &a) == 0,
+          "MISS-14 3 Unique Hafs Signs rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_IMALAH] == 1u &&
+          a.rule_histogram[Q4_TAJWEED_ISHMAM] == 1u &&
+          a.rule_histogram[Q4_TAJWEED_TASHEEL] == 1u &&
+          a.rule_histogram[Q4_TAJWEED_MAD_BADAL] == 0u,
+          "MISS-14 Exact 1 Imalah, 1 Ishmam, 1 Tasheel, and ZERO false Mad Badal on 41:44");
+
+    /* MISS-15: Mid-word U+06E5/U+06E6/U+06E7 Small Letter Madd (3 Mad Tabii + 1 Mad Tamkeen on يُحْىِۦ) */
+    CHECK(q4_quran_analyze_uthmani_cstr("إِبْرَٰهِـۧمَ إِبْرَٰهِۦمَ دَاوُۥدَ يُحْىِۦ", &a) == 0,
+          "MISS-15 Mid-word small letter Madd rc=0");
+    CHECK(a.rule_histogram[Q4_TAJWEED_MAD_TABII] == 3u &&
+          a.rule_histogram[Q4_TAJWEED_MAD_TAMKEEN] == 1u,
+          "MISS-15 All 4 mid-word U+06E5/U+06E6/U+06E7 Madd carriers detected (3 Tabii + 1 Tamkeen)");
+
+    /* MISS-17: Madd Badal, Madd Iwad, Muqatta'at حي طهر (2h) + عٓ (4-6h) */
+    CHECK(q4_quran_analyze_uthmani_cstr("ءَامَنُوا۟ عَلِيمًا حَكِيمًا ۝١ طه ۝١ يسٓ ۝١ كٓهيعٓصٓ ۝١", &a) == 0,
+          "MISS-17 Badal / Iwad / Muqatta'at rc=0");
+    CHECK(has_rule_on_uthmani_token(&a, "ءَامَنُوا۟", Q4_TAJWEED_MAD_BADAL, 2u, 2u),
+          "MISS-17 ءَامَنُوا۟ -> Madd Badal (2)");
+    CHECK(has_rule_on_uthmani_token(&a, "حَكِيمًا", Q4_TAJWEED_MAD_IWAD, 2u, 2u),
+          "MISS-17 حَكِيمًا ۝١ -> Madd Iwad (2)");
+    CHECK(has_rule_on_uthmani_token(&a, "طه", Q4_TAJWEED_MAD_TABII, 2u, 2u),
+          "MISS-17 20:1 طه -> Muqatta'at حي طهر Madd Tabii (2)");
+    CHECK(has_rule_on_uthmani_token(&a, "كٓهيعٓصٓ", Q4_TAJWEED_MAD_LAZIM, 4u, 6u),
+          "MISS-17 19:1 كٓهيعٓصٓ -> Muqatta'at عٓ Madd Lazim (4-6)");
+
+    /* 15th Sajdah via U+06E9 (22:77) */
+    CHECK(q4_quran_analyze_uthmani_cstr("وَٱفْعَلُوا۟ ٱلْخَيْرَ لَعَلَّكُمْ تُفْلِحُونَ ۩ ۝٧٧", &a) == 0,
+          "15th Sajdah 22:77 analyze rc=0");
+    CHECK(a.sajdah_count == 1u &&
+          a.rule_histogram[Q4_TAJWEED_SAJDAH_TILAWAH] == 1u &&
+          a.word_count == 4u &&
+          a.words[3].has_sajdah &&
+          (a.words[3].mark_flags & Q4_QURAN_MARK_SAJDAH) != 0u,
+          "15th Sajdah 22:77 (U+06E9 ۩) detected on word 4 with sajdah_count=1");
+
+    /* Legacy KFGQPC Normalizer (U+0652 on ا/و/ي when U+06E1 is Sukun -> U+06DF, U+0657/065E/0656 -> open tanween, U+06CC -> U+064A) */
+    {
+        /* "ٱلۡحَمۡدُ" (U+06E1 Sukun) + "كَفَرُواْ" (U+0652 on Alif) + "فِی" (U+06CC Farsi Yeh) + "حَسِيرٗ" (U+0657) */
+        const char *legacy =
+            "\xD9\xB1\xD9\x84\xDB\xA1\xD8\xAD\xD9\x8E\xD9\x85\xDB\xA1\xD8\xAF\xD9\x8F "
+            "\xD9\x83\xD9\x8E\xD9\x81\xD9\x8E\xD8\xB1\xD9\x8F\xD9\x88\xD8\xA7\xD9\x92 "
+            "\xD9\x81\xD9\x90\xDB\x8C "
+            "\xD8\xAD\xD9\x8E\xD8\xB3\xD9\x90\xD9\x8A\xD8\xB1\xD9\x97";
+        char norm[256];
+        bool changed = false;
+        size_t nlen = q4_quran_normalize_legacy_kfgqpc(legacy, strlen(legacy), norm, sizeof(norm), &changed);
+        CHECK(nlen != (size_t)-1 && changed && nlen > 0u && is_valid_utf8(norm, nlen) &&
+              strstr(norm, "\xDB\x9F") != NULL && /* U+06DF */
+              strstr(norm, "\xD9\x8A") != NULL && /* U+064A */
+              strstr(norm, "\xE0\xA3\xB0") != NULL, /* U+08F0 open fathatan */
+              "Legacy KFGQPC normalizer rewrites U+0652->U+06DF, U+06CC->U+064A, U+0657->U+08F0");
+
+        CHECK(q4_quran_analyze_uthmani_cstr(legacy, &a) == 0 &&
+              a.legacy_kfgqpc_normalized &&
+              a.rule_histogram[Q4_TAJWEED_SILENT_LETTER] == 1u,
+              "q4_quran_analyze_uthmani auto-normalizes legacy KFGQPC & detects silent Alif");
+
+        /* Clean Tanzil Uthmani MUST set legacy_kfgqpc_normalized == false */
+        CHECK(q4_quran_analyze_uthmani_cstr("كَفَرُوا۟ فِى حَسِيرٌ", &a) == 0 &&
+              !a.legacy_kfgqpc_normalized,
+              "Clean Tanzil Uthmani keeps legacy_kfgqpc_normalized == false");
+    }
+
+    /* Clean-room 8-color Mushaf Tajweed palette mapping verification */
+    CHECK(q4_quran_tajweed_mushaf_color(Q4_TAJWEED_IDGHAM_NO_GHUNNAH) == Q4_TAJWEED_COLOR_EDGHAM &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_SILENT_LETTER) == Q4_TAJWEED_COLOR_EDGHAM &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_DAGGER_ALIF) == Q4_TAJWEED_COLOR_MAD_2 &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_MAD_ARID_LIL_SUKUN) == Q4_TAJWEED_COLOR_MAD_2_4_6 &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_MAD_MUTTASIL) == Q4_TAJWEED_COLOR_MAD_4_5 &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_MAD_LAZIM) == Q4_TAJWEED_COLOR_MAD_6 &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_IKHFA_HAQIQI) == Q4_TAJWEED_COLOR_EKHFA &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_IQLAB) == Q4_TAJWEED_COLOR_EKHFA &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_GHUNNAH_MUSHADDADAH) == Q4_TAJWEED_COLOR_EKHFA &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_QALQALAH_KUBRA) == Q4_TAJWEED_COLOR_QALQALA &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_RA_TAFKHEEM) == Q4_TAJWEED_COLOR_TAFKHIM &&
+          q4_quran_tajweed_mushaf_color(Q4_TAJWEED_LAM_JALALAH_TAFKHEEM) == Q4_TAJWEED_COLOR_TAFKHIM,
+          "Clean-room 8-color Mushaf Tajweed palette maps all 8 canonical color classes accurately");
 
     q4_quran_analysis_free(&a);
 }
@@ -1147,6 +1365,7 @@ int main(void) {
     test_surah_al_mulk();
     test_surah_abasa_and_iqlab();
     test_waqf_izhar_mutlaq_qalqalah_ra();
+    test_v2_bugfixes_and_complete_hafs();
     test_context_block_formatter();
     test_thread_safety();
     test_adversarial_and_fuzz();

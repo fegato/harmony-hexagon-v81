@@ -22,6 +22,7 @@
 #include "q4_runtime.h"
 #include "q4_v8_orchestrator.h"
 #include "q4_v8_endpoints.h"
+#include "q4_quran_verify.h"
 #include "adpf_hint.h"
 #include "agent_pool.h"
 #include "visual_cache.h"
@@ -5629,6 +5630,27 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                        "application/json; charset=utf-8",
                        eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
         q4_v8_ep_resp_free(&eresp);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/quran/verify") == 0) {
+        q4_v8_ep_resp_t eresp;
+        (void)q4_v8_ep_handle_quran_verify(srv->v8_ep, body, have_body, &eresp);
+        send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
+                       eresp.status_text ? eresp.status_text : "Internal Server Error",
+                       "application/json; charset=utf-8",
+                       eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
+        q4_v8_ep_resp_free(&eresp);
+    } else if (strcmp(path, "/v1/harmony/quran/lookup") == 0) {
+        if (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0) {
+            const char *ma = "{\"error\":{\"message\":\"Method not allowed\",\"type\":\"invalid_request_error\"}}";
+            send_http_resp(fd, 405, "Method Not Allowed", "application/json; charset=utf-8", ma, strlen(ma));
+        } else {
+            q4_v8_ep_resp_t eresp;
+            (void)q4_v8_ep_handle_quran_lookup(srv->v8_ep, query_str, body, have_body, &eresp);
+            send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
+                           eresp.status_text ? eresp.status_text : "Internal Server Error",
+                           "application/json; charset=utf-8",
+                           eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
+            q4_v8_ep_resp_free(&eresp);
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/notes/query") == 0) {
         q4_v8_ep_resp_t eresp;
         (void)q4_v8_ep_handle_notes_query(srv->v8_ep, body, have_body, &eresp);
@@ -5994,6 +6016,7 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
         q4_v8_ep_cfg_default(&epcfg);
         q4_v8_ep_cfg_apply_env(&epcfg);
         srv->v8_ep = q4_v8_endpoints_create(&epcfg);
+        q4_v8_endpoints_apply_quran_env(srv->v8_ep);
     }
     return srv;
 }

@@ -169,6 +169,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_mokv.c"
     "${SCRIPT_DIR}/q4_notes_mem.c"
     "${SCRIPT_DIR}/q4_quran_tajweed.c"
+    "${SCRIPT_DIR}/q4_quran_verify.c"
     "${SCRIPT_DIR}/q4_salient_kv.c"
     "${SCRIPT_DIR}/agent_pool.c"
     "${SCRIPT_DIR}/think_loop_breaker.c"
