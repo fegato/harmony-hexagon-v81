@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_engram_async.h"
+#include "q4_engram_hotpin.h"
 #include "q4_runtime.h"
 #include "thermal_guard.h"
 
@@ -879,35 +880,78 @@ static void ea_execute_slot(q4_engram_async_t *a, ea_slot_t *s, ea_worker_scratc
         atomic_fetch_add_explicit(&a->stat_rows_deduped, (uint64_t)n_deduped, memory_order_relaxed);
     }
 
-    /* 3. Probe engram_ufs.c cache first (0 UFS I/O on cache hits!) */
+    /* 3. Probe engram_ufs.c elastic 8-way PLE LRU cache first (0 UFS I/O on cache hits!) */
     ea_miss_item_t misses[EA_MAX_ROWS_PER_JOB];
     size_t n_misses = 0u;
     uint64_t local_hits = 0ULL;
-    uint8_t raw_tmp[512];
-    const bool can_probe = (a->cfg.use_engram_cache && rb > 0u && rb <= sizeof(raw_tmp));
+    const bool can_probe = (a->cfg.use_engram_cache && rb > 0u && rb <= 512u);
 
-    for (size_t u = 0u; u < n_unique; u++) {
-        const size_t idx = (size_t)uniq_idx[u];
-        const uint64_t r = rids[idx];
-        uint16_t sc = 0u;
-        if (can_probe && q4_engram_cache_probe_row(a->engram, r, raw_tmp, (uint32_t)sizeof(raw_tmp), &sc)) {
-            ea_dequant_one_row(raw_tmp, rb, sc, a->io.qtype, dim, a->io.global_scale,
-                               a->io.is_q4e2 ? a->io.lut16 : NULL,
-                               s->out_fp32 + idx * (size_t)dim);
-            local_hits++;
-        } else {
-            if (a->io.is_q4e2 && a->io.rows_per_page > 0u) {
-                const uint64_t rpp = (uint64_t)a->io.rows_per_page;
-                const uint64_t pg  = r / rpp;
-                misses[n_misses].page_idx = pg;
-                misses[n_misses].slot_idx = (uint32_t)(r - pg * rpp);
-                misses[n_misses].out_idx  = (uint32_t)idx;
-            } else {
-                misses[n_misses].page_idx = r;
-                misses[n_misses].slot_idx = 0u;
-                misses[n_misses].out_idx  = (uint32_t)idx;
+    if (can_probe && a->io.is_q4e2 && rb <= Q4_ENGRAM_P4K_I8_ROW_BYTES) {
+        /* Batched single-rdlock probe in 32-row stack chunks (4 KiB stack, 0 heap allocs!). */
+        uint64_t rid_chunk[32u];
+        uint8_t  raw_chunk[32u * Q4_ENGRAM_P4K_I8_ROW_BYTES];
+        uint16_t sc_chunk[32u];
+        uint8_t  hit_chunk[32u];
+
+        for (size_t u_off = 0u; u_off < n_unique; u_off += 32u) {
+            size_t cnt = n_unique - u_off;
+            if (cnt > 32u) cnt = 32u;
+            for (size_t k = 0u; k < cnt; k++) {
+                rid_chunk[k] = rids[uniq_idx[u_off + k]];
             }
-            n_misses++;
+            (void)q4_engram_cache_probe_batch_raw(
+                a->engram, rid_chunk, (uint32_t)cnt,
+                raw_chunk, rb, sc_chunk, hit_chunk);
+            for (size_t k = 0u; k < cnt; k++) {
+                const size_t idx = (size_t)uniq_idx[u_off + k];
+                const uint64_t r = rid_chunk[k];
+                if (hit_chunk[k]) {
+                    ea_dequant_one_row(raw_chunk + k * (size_t)rb, rb, sc_chunk[k],
+                                       a->io.qtype, dim, a->io.global_scale,
+                                       a->io.lut16,
+                                       s->out_fp32 + idx * (size_t)dim);
+                    local_hits++;
+                } else {
+                    if (a->io.rows_per_page > 0u) {
+                        const uint64_t rpp = (uint64_t)a->io.rows_per_page;
+                        const uint64_t pg  = r / rpp;
+                        misses[n_misses].page_idx = pg;
+                        misses[n_misses].slot_idx = (uint32_t)(r - pg * rpp);
+                        misses[n_misses].out_idx  = (uint32_t)idx;
+                    } else {
+                        misses[n_misses].page_idx = r;
+                        misses[n_misses].slot_idx = 0u;
+                        misses[n_misses].out_idx  = (uint32_t)idx;
+                    }
+                    n_misses++;
+                }
+            }
+        }
+    } else {
+        uint8_t raw_tmp[512];
+        for (size_t u = 0u; u < n_unique; u++) {
+            const size_t idx = (size_t)uniq_idx[u];
+            const uint64_t r = rids[idx];
+            uint16_t sc = 0u;
+            if (can_probe && q4_engram_cache_probe_row(a->engram, r, raw_tmp, (uint32_t)sizeof(raw_tmp), &sc)) {
+                ea_dequant_one_row(raw_tmp, rb, sc, a->io.qtype, dim, a->io.global_scale,
+                                   a->io.is_q4e2 ? a->io.lut16 : NULL,
+                                   s->out_fp32 + idx * (size_t)dim);
+                local_hits++;
+            } else {
+                if (a->io.is_q4e2 && a->io.rows_per_page > 0u) {
+                    const uint64_t rpp = (uint64_t)a->io.rows_per_page;
+                    const uint64_t pg  = r / rpp;
+                    misses[n_misses].page_idx = pg;
+                    misses[n_misses].slot_idx = (uint32_t)(r - pg * rpp);
+                    misses[n_misses].out_idx  = (uint32_t)idx;
+                } else {
+                    misses[n_misses].page_idx = r;
+                    misses[n_misses].slot_idx = 0u;
+                    misses[n_misses].out_idx  = (uint32_t)idx;
+                }
+                n_misses++;
+            }
         }
     }
 
