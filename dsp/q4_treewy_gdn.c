@@ -317,6 +317,18 @@ int q4_treewy_build_mfd_topo(uint32_t n_branches, uint32_t branch_depth, q4_tree
     return q4_treewy_build_topo(parent, k, out_topo);
 }
 
+int q4_treewy_build_linear_topo(uint32_t k, q4_treewy_topo_t *out_topo) {
+    if (!out_topo || k == 0u || k > Q4_TREEWY_MAX_K) {
+        return Q4_TREEWY_ERR_BAD_TREE;
+    }
+    uint8_t parent[Q4_TREEWY_MAX_K];
+    parent[0] = Q4_TREEWY_NO_PARENT;
+    for (uint32_t i = 1u; i < k; ++i) {
+        parent[i] = (uint8_t)(i - 1u);
+    }
+    return q4_treewy_build_topo(parent, k, out_topo);
+}
+
 int q4_treewy_extract_path(const q4_treewy_topo_t *topo,
                            uint8_t node_idx,
                            uint8_t out_path[Q4_TREEWY_MAX_K],

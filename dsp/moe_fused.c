@@ -4352,6 +4352,15 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     uint32_t w0_cnt        = base_wave_cap;
     if (n_misses > 0u) {
         if (!mb || (step_flags & Q4_STEP_FLAG_SYNC_ONLY_MISS)) {
+            if (mb && (step_flags & Q4_STEP_FLAG_SYNC_ONLY_MISS)) {
+                /* Record first cold (layer_id, expert_id) locally for synchronous callers
+                 * (e.g. Q4_OP_AUTONOMOUS_SPEC_WAVE) without bumping dsp_req_seq or waking Host. */
+                const moe_group_t *g0 = &groups[miss_list[0]];
+                mb->layer_id             = layer_id;
+                mb->n_misses             = w0_cnt;
+                mb->entries[0].layer_id  = (uint16_t)layer_id;
+                mb->entries[0].expert_id = g0->expert_id;
+            }
             q4_vtcm_preload_drain(ctx);
             return Q4_ERR_MISS_IO_FAIL;
         }

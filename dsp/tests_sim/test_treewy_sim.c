@@ -385,6 +385,486 @@ static void benchmark_treewy_vs_seq(void) {
 #endif
 }
 
+#ifdef Q4_TEST_TREEWY_LIVE_DELTANET
+#include "q4_dsp_internal.h"
+#include <stdlib.h>
+#ifdef __hexagon__
+#include "q4_vtcm_layout.h"
+
+struct q4_dsp_session {
+    q4_vtcm_arena_t vtcm;
+    q4_dma_ctx_t    dma;
+    uint32_t        n_workers;
+    int             hmx_avail;
+    uint32_t        flags;
+};
+
+const uint16_t q4_fnt_bmask_64[64] __attribute__((aligned(128))) = {
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
+    0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u
+};
+
+void q4_hmx_fill_bias_scale(uint32_t *dst_256b, uint16_t scale_fp16, uint16_t bias_fp16) {
+    uint32_t packed = ((uint32_t)bias_fp16 << 16) | (uint32_t)scale_fp16;
+    for (uint32_t c = 0u; c < 32u; c++) dst_256b[c] = packed;
+    for (uint32_t c = 32u; c < 64u; c++) dst_256b[c] = 0u;
+}
+void q4_hmx_fill_bias_per_ch(uint32_t *dst_256b, const uint16_t *scale_32, const uint16_t *bias_32) {
+    for (uint32_t c = 0u; c < 32u; c++) {
+        uint16_t s = scale_32 ? scale_32[c] : 0x3C00u;
+        uint16_t b = bias_32  ? bias_32[c]  : 0x0000u;
+        dst_256b[c] = ((uint32_t)b << 16) | (uint32_t)s;
+    }
+    for (uint32_t c = 32u; c < 64u; c++) dst_256b[c] = 0u;
+}
+void q4_dcache_invalidate(const void *p, size_t n) { (void)p; (void)n; }
+void q4_dcache_clean(const void *p, size_t n)      { (void)p; (void)n; }
+void q4_dcache_flush_inv(const void *p, size_t n)  { (void)p; (void)n; }
+void q4_dma_l2fetch_1d(const void *p, uint32_t n)  { (void)p; (void)n; }
+void q4_dma_l2fetch_2d(const void *p, uint32_t w, uint32_t h, uint32_t s) {
+    (void)p; (void)w; (void)h; (void)s;
+}
+int q4_dma_copy_async_1d(q4_dma_ctx_t *d, uint32_t s, void *dst, const void *src, uint32_t n, int sb) {
+    (void)d; (void)s; (void)sb;
+    memcpy(dst, src, n);
+    return Q4_OK;
+}
+int q4_dma_link_1d(q4_dma_ctx_t *d, uint32_t p, uint32_t n, void *dst, const void *src, uint32_t bytes, int sb) {
+    (void)p;
+    return q4_dma_copy_async_1d(d, n, dst, src, bytes, sb);
+}
+int q4_dma_copy_async_1d_va64(q4_dma_ctx_t *d, uint32_t s, void *dst, uint64_t src, uint32_t n, int sb) {
+    return q4_dma_copy_async_1d(d, s, dst, (const void *)(uintptr_t)src, n, sb);
+}
+int q4_dma_link_1d_va64(q4_dma_ctx_t *d, uint32_t p, uint32_t s, void *dst, uint64_t src, uint32_t n, int sb) {
+    (void)p;
+    return q4_dma_copy_async_1d(d, s, dst, (const void *)(uintptr_t)src, n, sb);
+}
+int q4_dma_store_async_1d_va64(q4_dma_ctx_t *d, uint32_t s, uint64_t dst, const void *src, uint32_t n, int sb) {
+    (void)d; (void)s; (void)sb;
+    memcpy((void *)(uintptr_t)dst, src, n);
+    return Q4_OK;
+}
+int q4_dma_copy_async_2d_va64(q4_dma_ctx_t *d, uint32_t s, void *dst, uint64_t src,
+                              uint32_t w, uint32_t h, uint32_t ss, uint32_t ds, int sb) {
+    (void)d; (void)s; (void)sb;
+    const uint8_t *sp = (const uint8_t *)(uintptr_t)src;
+    uint8_t *dp = (uint8_t *)dst;
+    for (uint32_t r = 0u; r < h; ++r) memcpy(dp + (size_t)r * ds, sp + (size_t)r * ss, w);
+    return Q4_OK;
+}
+uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot) { (void)d; (void)slot; return 0u; }
+uint32_t q4_dma_wait_all(q4_dma_ctx_t *d) { (void)d; return 0u; }
+void q4_pool_dispatch(q4_dsp_session_t *sess, q4_work_fn_t fn, void *arg) {
+    uint32_t nw = sess ? sess->n_workers : 1u;
+    if (nw == 0u) nw = 1u;
+    for (uint32_t w = 0u; w < nw; ++w) fn(arg, w, nw);
+}
+uint32_t q4_session_n_workers(const q4_dsp_session_t *s) { return s ? s->n_workers : 1u; }
+uint32_t q4_session_flags(const q4_dsp_session_t *s)     { return s ? s->flags : 0u; }
+uint64_t q4_session_watchdog_limit(const q4_dsp_session_t *s) { (void)s; return 0ULL; }
+q4_vtcm_arena_t *q4_session_vtcm(q4_dsp_session_t *s) { return s ? &s->vtcm : NULL; }
+q4_dma_ctx_t    *q4_session_dma(q4_dsp_session_t *s)  { return s ? &s->dma  : NULL; }
+int  q4_session_lock_hmx(q4_dsp_session_t *s) { return (s && s->hmx_avail) ? Q4_OK : Q4_ERR_HMX_LOCK; }
+void q4_session_unlock_hmx(q4_dsp_session_t *s) { (void)s; }
+int  q4_session_hmx_available(const q4_dsp_session_t *s) { return (s && s->hmx_avail) ? 1 : 0; }
+int  q4_session_hmx_submit(q4_dsp_session_t *s, q4_hmx_job_fn_t fn, void *arg) {
+    (void)s; (void)fn; (void)arg;
+    return Q4_ERR_HMX_LOCK;
+}
+int  q4_session_hmx_wait(q4_dsp_session_t *s) { (void)s; return Q4_OK; }
+int  q4_session_abort_requested(const q4_dsp_session_t *s) { (void)s; return 0; }
+void q4_session_set_diag_stage(q4_dsp_session_t *s, uint32_t st) { (void)s; (void)st; }
+#endif /* __hexagon__ */
+
+#define LIVE_NH 4u
+#define LIVE_TOK_STRIDE 8192u
+#define LIVE_O_STRIDE   (LIVE_NH * Q4_TREEWY_HEAD_DIM)
+
+static float g_live_s[LIVE_NH * Q4_TREEWY_STATE_FLOATS]      __attribute__((aligned(128)));
+static float g_live_s_snap[LIVE_NH * Q4_TREEWY_STATE_FLOATS] __attribute__((aligned(128)));
+static float g_live_h[Q4_TREEWY_MAX_K * LIVE_TOK_STRIDE]     __attribute__((aligned(128)));
+static float g_live_gexp[Q4_TREEWY_MAX_K * LIVE_NH];
+static float g_live_beta[Q4_TREEWY_MAX_K * LIVE_NH];
+static float g_live_o_tw[Q4_TREEWY_MAX_K * LIVE_O_STRIDE]    __attribute__((aligned(128)));
+static float g_live_o_seq[Q4_TREEWY_MAX_K * LIVE_O_STRIDE]   __attribute__((aligned(128)));
+
+static void tw_fill_live_deltanet_inputs(uint32_t k, uint32_t seed) {
+    g_rng_state = seed;
+    for (uint32_t i = 0u; i < LIVE_NH * Q4_TREEWY_STATE_FLOATS; ++i) {
+        g_live_s[i] = tw_rand_sym() * 0.22f;
+    }
+    memset(g_live_h, 0, sizeof(g_live_h));
+    for (uint32_t t = 0u; t < k; ++t) {
+        float *ht = g_live_h + (size_t)t * LIVE_TOK_STRIDE;
+        for (uint32_t qh = 0u; qh < LIVE_NH; ++qh) {
+            float *qt = ht + (size_t)qh * Q4_TREEWY_HEAD_DIM;
+            float *kt = ht + 2048u + (size_t)qh * Q4_TREEWY_HEAD_DIM;
+            double qn = 0.0, kn = 0.0;
+            for (uint32_t d = 0u; d < Q4_TREEWY_HEAD_DIM; ++d) {
+                qt[d] = tw_rand_sym();
+                kt[d] = tw_rand_sym();
+                qn += (double)qt[d] * (double)qt[d];
+                kn += (double)kt[d] * (double)kt[d];
+            }
+            const float iqn = 1.0f / (float)sqrt(qn + 1e-12);
+            const float ikn = 1.0f / (float)sqrt(kn + 1e-12);
+            for (uint32_t d = 0u; d < Q4_TREEWY_HEAD_DIM; ++d) {
+                qt[d] *= iqn;
+                kt[d] *= ikn;
+            }
+        }
+        for (uint32_t vh = 0u; vh < LIVE_NH; ++vh) {
+            float *vt = ht + 4096u + (size_t)vh * Q4_TREEWY_HEAD_DIM;
+            for (uint32_t d = 0u; d < Q4_TREEWY_HEAD_DIM; ++d) {
+                vt[d] = tw_rand_sym() * 0.75f;
+            }
+            float gl = -0.02f - 1.65f * ((float)(tw_rand_u32() >> 8) * (1.0f / 16777216.0f));
+            g_live_gexp[(size_t)t * LIVE_NH + vh] = expf(gl);
+            g_live_beta[(size_t)t * LIVE_NH + vh] = 0.05f + 0.90f * ((float)(tw_rand_u32() >> 8) * (1.0f / 16777216.0f));
+        }
+    }
+    memcpy(g_live_s_snap, g_live_s, sizeof(g_live_s));
+}
+
+static void run_live_deltanet_parity_case(const char *label,
+                                          const q4_treewy_topo_t *topo,
+                                          int grouped,
+                                          uint32_t seed) {
+    tw_fill_live_deltanet_inputs((uint32_t)topo->k, seed);
+    memset(g_live_o_tw, 0, sizeof(g_live_o_tw));
+    memset(g_live_o_seq, 0, sizeof(g_live_o_seq));
+
+    q4_deltanet_treewy_diag_t d_live, d_seq;
+    int rc_live = q4_deltanet_treewy_verify_heads_f32(
+        g_live_s, LIVE_NH, grouped, topo,
+        g_live_h, LIVE_TOK_STRIDE,
+        g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+        g_live_o_tw, LIVE_O_STRIDE,
+        &g_scratch, sizeof(g_scratch), 0, &d_live);
+    int rc_seq = q4_deltanet_treewy_verify_heads_f32(
+        g_live_s, LIVE_NH, grouped, topo,
+        g_live_h, LIVE_TOK_STRIDE,
+        g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+        g_live_o_seq, LIVE_O_STRIDE,
+        &g_scratch, sizeof(g_scratch), 1, &d_seq);
+
+    TW_CHECK(rc_live == 0 && rc_seq == 0, label);
+    TW_CHECK(d_live.heads_treewy == LIVE_NH && d_live.heads_fallback == 0u &&
+                 d_live.nonfinite_in == 0u && d_live.nonfinite_out == 0u &&
+                 d_live.scratch_reject == 0u,
+             "live deltanet_hmx dispatched all heads via TreeWY with 0 fallbacks");
+    TW_CHECK(d_seq.heads_treewy == 0u && d_seq.heads_fallback == LIVE_NH,
+             "use_ref=1 ran sequential deltanet_hmx baseline on all heads");
+    TW_CHECK(memcmp(g_live_s, g_live_s_snap, sizeof(g_live_s)) == 0,
+             "live deltanet_hmx TreeWY verify left S_heads bit-exact immutable");
+
+    double max_abs = 0.0, cos_sim = 0.0;
+    int all_fin = 0;
+    tw_compute_error_metrics(g_live_o_tw, g_live_o_seq,
+                             (uint32_t)topo->k * LIVE_O_STRIDE,
+                             &max_abs, &cos_sim, &all_fin);
+    printf("  [LIVE DN] %-24s K=%2u grp=%d | max=%.2e cos=%.9f | tw=%u fb=%u\n",
+           label, (unsigned int)topo->k, grouped, max_abs, cos_sim,
+           (unsigned int)d_live.heads_treewy, (unsigned int)d_live.heads_fallback);
+    TW_CHECK(all_fin == 1, "live deltanet_hmx outputs finite");
+    TW_CHECK(max_abs < 1.0e-4, "live deltanet_hmx vs seq max_abs < 1e-4");
+    TW_CHECK(cos_sim > 0.99999, "live deltanet_hmx vs seq cos > 0.99999");
+}
+
+static int tw_head_outputs_ieee_match(uint32_t k, uint32_t vh, double tol) {
+    for (uint32_t t = 0u; t < k; ++t) {
+        const float *a = g_live_o_tw  + (size_t)t * LIVE_O_STRIDE + (size_t)vh * Q4_TREEWY_HEAD_DIM;
+        const float *b = g_live_o_seq + (size_t)t * LIVE_O_STRIDE + (size_t)vh * Q4_TREEWY_HEAD_DIM;
+        for (uint32_t d = 0u; d < Q4_TREEWY_HEAD_DIM; ++d) {
+            int na = isnan(a[d]), nb = isnan(b[d]);
+            if (na || nb) {
+                if (na != nb) return 0;
+                continue;
+            }
+            int ia = isinf(a[d]), ib = isinf(b[d]);
+            if (ia || ib) {
+                if (ia != ib || ((a[d] < 0.0f) != (b[d] < 0.0f))) return 0;
+                continue;
+            }
+            if (fabs((double)a[d] - (double)b[d]) > tol) return 0;
+        }
+    }
+    return 1;
+}
+
+static void run_live_deltanet_suite(void) {
+    printf("  --- Live deltanet_hmx.c TreeWY End-to-End Parity & Fail-Closed Suite ---\n");
+    TW_CHECK(sizeof(q4_deltanet_treewy_diag_t) == 24u, "sizeof(q4_deltanet_treewy_diag_t) == 24");
+
+    q4_treewy_topo_t t_lin2, t_lin4, t_lin8, t_lin16, t_mfd, t_bin15, t_rag13;
+    TW_CHECK(q4_treewy_build_linear_topo(2u, &t_lin2) == Q4_TREEWY_OK, "linear K=2 topo OK");
+    TW_CHECK(q4_treewy_build_linear_topo(4u, &t_lin4) == Q4_TREEWY_OK, "linear K=4 topo OK");
+    TW_CHECK(q4_treewy_build_linear_topo(8u, &t_lin8) == Q4_TREEWY_OK, "linear K=8 topo OK");
+    TW_CHECK(q4_treewy_build_linear_topo(16u, &t_lin16) == Q4_TREEWY_OK, "linear K=16 topo OK");
+    TW_CHECK(q4_treewy_build_mfd_topo(3u, 5u, &t_mfd) == Q4_TREEWY_OK, "MFD 1+3x5 topo OK");
+    uint8_t p_bin15[15];
+    p_bin15[0] = Q4_TREEWY_NO_PARENT;
+    for (uint32_t i = 1u; i < 15u; ++i) p_bin15[i] = (uint8_t)((i - 1u) / 2u);
+    TW_CHECK(q4_treewy_build_topo(p_bin15, 15u, &t_bin15) == Q4_TREEWY_OK, "bin15 topo OK");
+    uint8_t p_rag13[13] = { Q4_TREEWY_NO_PARENT, 0u, 0u, 1u, 1u, 2u, 3u, 3u, 4u, 6u, 6u, 9u, 11u };
+    TW_CHECK(q4_treewy_build_topo(p_rag13, 13u, &t_rag13) == Q4_TREEWY_OK, "rag13 topo OK");
+
+    run_live_deltanet_parity_case("live-lin-K2",     &t_lin2,  1, 3001u);
+    run_live_deltanet_parity_case("live-lin-K4",     &t_lin4,  1, 3002u);
+    run_live_deltanet_parity_case("live-lin-K8",     &t_lin8,  0, 3003u);
+    run_live_deltanet_parity_case("live-lin-K16",    &t_lin16, 1, 3004u);
+    run_live_deltanet_parity_case("live-MFD-1+3x5",  &t_mfd,   1, 3005u);
+    run_live_deltanet_parity_case("live-bin-K15",    &t_bin15, 1, 3006u);
+    run_live_deltanet_parity_case("live-rag-K13",    &t_rag13, 0, 3007u);
+
+    /* Fail-closed A: NaN in g_exp (head 1) + Inf in beta (head 2) on 1+3x5 MFD tree */
+    tw_fill_live_deltanet_inputs(16u, 3101u);
+    g_live_gexp[3u * LIVE_NH + 1u] = NAN;
+    g_live_beta[7u * LIVE_NH + 2u] = INFINITY;
+    q4_deltanet_treewy_diag_t diag;
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_tw, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 0, &diag) == 0,
+             "fail-closed A live call OK");
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_seq, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 1, NULL) == 0,
+             "fail-closed A seq call OK");
+    TW_CHECK(diag.heads_treewy == 2u && diag.heads_fallback == 2u && diag.nonfinite_in == 2u,
+             "NaN g_exp & Inf beta failed closed on exact 2 affected heads");
+    TW_CHECK(memcmp(g_live_s, g_live_s_snap, sizeof(g_live_s)) == 0, "fail-closed A S_heads immutable");
+    for (uint32_t vh = 0u; vh < LIVE_NH; ++vh) {
+        TW_CHECK(tw_head_outputs_ieee_match(16u, vh, 1.0e-4), "fail-closed A exact IEEE parity");
+    }
+
+    /* Fail-closed B: NaN in v (head 0) + -Inf in q (QK head 1 -> grouped value heads 2 & 3) */
+    tw_fill_live_deltanet_inputs(16u, 3102u);
+    g_live_h[5u * LIVE_TOK_STRIDE + 4096u + 0u * 128u + 17u] = NAN;
+    g_live_h[9u * LIVE_TOK_STRIDE + 1u * 128u + 41u] = -INFINITY;
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_tw, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 0, &diag) == 0,
+             "fail-closed B live call OK");
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_seq, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 1, NULL) == 0,
+             "fail-closed B seq call OK");
+    TW_CHECK(diag.heads_treewy == 1u && diag.heads_fallback == 3u && diag.nonfinite_in == 3u,
+             "NaN v & -Inf grouped q failed closed on heads 0,2,3 (head 1 stayed TreeWY)");
+    for (uint32_t vh = 0u; vh < LIVE_NH; ++vh) {
+        TW_CHECK(tw_head_outputs_ieee_match(16u, vh, 1.0e-4), "fail-closed B exact IEEE parity");
+    }
+
+    /* Fail-closed C: Out-of-domain decay g_exp = 1.25f (head 0) and -0.05f (head 3) */
+    tw_fill_live_deltanet_inputs(16u, 3103u);
+    g_live_gexp[2u * LIVE_NH + 0u] = 1.25f;
+    g_live_gexp[11u * LIVE_NH + 3u] = -0.05f;
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_tw, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 0, &diag) == 0,
+             "fail-closed C live call OK");
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_seq, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 1, NULL) == 0,
+             "fail-closed C seq call OK");
+    TW_CHECK(diag.heads_treewy == 2u && diag.heads_fallback == 2u && diag.nonfinite_in == 2u,
+             "out-of-domain g_exp failed closed without silent [0,1] clamping");
+    for (uint32_t vh = 0u; vh < LIVE_NH; ++vh) {
+        TW_CHECK(tw_head_outputs_ieee_match(16u, vh, 1.0e-4), "fail-closed C exact parity");
+    }
+
+    /* Fail-closed D: NaN inside S0 state of head 2 (all inputs finite -> post-call catch!) */
+    tw_fill_live_deltanet_inputs(16u, 3104u);
+    g_live_s[2u * Q4_TREEWY_STATE_FLOATS + 33u * 128u + 7u] = NAN;
+    memcpy(g_live_s_snap, g_live_s, sizeof(g_live_s));
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_tw, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 0, &diag) == 0,
+             "fail-closed D live call OK");
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_seq, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 1, NULL) == 0,
+             "fail-closed D seq call OK");
+    TW_CHECK(diag.heads_treewy == 3u && diag.heads_fallback == 1u && diag.nonfinite_out == 1u,
+             "NaN inside S0 caught post-call and failed closed on head 2");
+    TW_CHECK(memcmp(g_live_s, g_live_s_snap, sizeof(g_live_s)) == 0, "fail-closed D S_heads immutable");
+    for (uint32_t vh = 0u; vh < LIVE_NH; ++vh) {
+        TW_CHECK(tw_head_outputs_ieee_match(16u, vh, 1.0e-4), "fail-closed D exact IEEE parity");
+    }
+
+    /* Fail-closed E: Unaligned (+16B) and undersized scratch -> sequential fallback, 0 corruption */
+    tw_fill_live_deltanet_inputs(16u, 3105u);
+    memset(g_unaligned_guard_buf, 0xA5, sizeof(g_unaligned_guard_buf));
+    q4_treewy_scratch_t *bad_sc = (q4_treewy_scratch_t *)(void *)(g_unaligned_guard_buf + 16u);
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_tw, LIVE_O_STRIDE, bad_sc, sizeof(g_scratch), 0, &diag) == 0,
+             "fail-closed E unaligned scratch OK");
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_seq, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch), 1, NULL) == 0,
+             "fail-closed E seq baseline OK");
+    TW_CHECK(diag.scratch_reject == LIVE_NH && diag.heads_fallback == LIVE_NH && diag.heads_treewy == 0u,
+             "unaligned scratch triggered exact fallback on all heads");
+    uint32_t bad_guard = 0u;
+    for (uint32_t bi = 0u; bi < 16u; ++bi) {
+        if (g_unaligned_guard_buf[bi] != 0xA5u) bad_guard++;
+    }
+    TW_CHECK(bad_guard == 0u, "unaligned scratch fallback left 0xA5 guard band 100% intact");
+    double emax = 0.0, ecos = 0.0;
+    int efin = 0;
+    tw_compute_error_metrics(g_live_o_tw, g_live_o_seq, 16u * LIVE_O_STRIDE, &emax, &ecos, &efin);
+    TW_CHECK(efin == 1 && emax < 1.0e-4 && ecos > 0.99999,
+             "unaligned scratch fallback matches sequential deltanet_hmx");
+
+    TW_CHECK(q4_deltanet_treewy_verify_heads_f32(
+                 g_live_s, LIVE_NH, 1, &t_mfd, g_live_h, LIVE_TOK_STRIDE,
+                 g_live_gexp, LIVE_NH, g_live_beta, LIVE_NH,
+                 g_live_o_tw, LIVE_O_STRIDE, &g_scratch, sizeof(g_scratch) - 128u, 0, &diag) == 0,
+             "fail-closed E undersized scratch OK");
+    TW_CHECK(diag.scratch_reject == LIVE_NH && diag.heads_fallback == LIVE_NH && diag.heads_treewy == 0u,
+             "undersized scratch triggered exact fallback on all heads");
+    tw_compute_error_metrics(g_live_o_tw, g_live_o_seq, 16u * LIVE_O_STRIDE, &emax, &ecos, &efin);
+    TW_CHECK(efin == 1 && emax < 1.0e-4 && ecos > 0.99999,
+             "undersized scratch fallback matches sequential deltanet_hmx");
+    printf("  [LIVE DN FAIL-CLOSED] NaN/Inf/Domain/S0-NaN/Unaligned/Undersized ALL PASS!\n");
+
+    /* Fail-closed F: max_batch_k & shadow.max_k bounds in full-layer API */
+    {
+        q4_engine_ctx_t *ec = (q4_engine_ctx_t *)calloc(1u, sizeof(q4_engine_ctx_t));
+        q4_state_desc_t st;
+        memset(&st, 0, sizeof(st));
+        st.gdn_s_vaddr    = (uint64_t)(uintptr_t)g_live_s;
+        st.gdn_conv_vaddr = (uint64_t)(uintptr_t)g_live_h;
+        TW_CHECK(ec != NULL, "alloc synthetic q4_engine_ctx_t OK");
+        if (ec) {
+            ec->state       = &st;
+            ec->gdn_slot[0] = 0;
+
+            /* max_batch_k = 8 MUST reject K = 16 BEFORE touching buf_tmp_a/b/c/qkvz! */
+            ec->max_batch_k = 8u;
+            TW_CHECK(q4_deltanet_layer_verify_treewy(ec, 0u, g_live_h, &t_mfd, 0u, g_live_o_tw, NULL)
+                         == Q4_ERR_INVALID_ARG,
+                     "verify_treewy K=16 fails closed when max_batch_k==8");
+            TW_CHECK(q4_deltanet_layer_forward(ec, 0u, g_live_h, 16u, Q4_STEP_FLAG_VERIFY_NOMUT,
+                                               g_live_o_tw, NULL) == Q4_ERR_INVALID_ARG,
+                     "deltanet_layer_forward K=16 fails closed when max_batch_k==8");
+
+            /* Active shadow: max_batch_k = 16, shadow.active = 1, shadow.max_k = 8 MUST reject! */
+            ec->max_batch_k   = 16u;
+            ec->shadow.active = 1;
+            ec->shadow.max_k  = 8u;
+            TW_CHECK(q4_deltanet_layer_verify_treewy(ec, 0u, g_live_h, &t_mfd, 0u, g_live_o_tw, NULL)
+                         == Q4_ERR_INVALID_ARG,
+                     "verify_treewy K=16 fails closed when shadow.active==1 && shadow.max_k==8");
+            TW_CHECK(q4_deltanet_layer_forward(ec, 0u, g_live_h, 16u, Q4_STEP_FLAG_VERIFY_NOMUT,
+                                               g_live_o_tw, NULL) == Q4_ERR_INVALID_ARG,
+                     "deltanet_layer_forward K=16 fails closed when shadow.active==1 && shadow.max_k==8");
+
+#ifndef __hexagon__
+            /* Inactive 8-row shadow under ASan: max_batch_k = 16, shadow.active = 0,
+             * shadow.max_k = 8 with exact 8-row heap shadow buffers -> MUST execute K=16 TreeWY
+             * cleanly with ZERO OOB write into shadow.gdn_qkv / gdn_kv_norm / gdn_gb! */
+            float *s_full  = (float *)calloc(32u * 128u * 128u, sizeof(float));
+            float *ch_full = (float *)calloc(3u * 8192u, sizeof(float));
+            float *buf_a   = (float *)calloc(16u * 8192u, sizeof(float));
+            float *buf_b   = (float *)calloc(16u * 8192u, sizeof(float));
+            float *buf_c   = (float *)calloc(16u * 4096u, sizeof(float));
+            float *buf_q   = (float *)calloc(16u * 12288u, sizeof(float));
+            float *buf_gb  = (float *)calloc(16u * 160u, sizeof(float));
+            float *x_in16  = (float *)calloc(16u * 2048u, sizeof(float));
+            float *y_out16 = (float *)calloc(16u * 2048u, sizeof(float));
+            float *sh_qkv  = (float *)calloc(8u * 8192u, sizeof(float));
+            float *sh_kvn  = (float *)calloc(8u * 6144u, sizeof(float));
+            float *sh_gb   = (float *)calloc(8u * 64u, sizeof(float));
+            uint16_t *wqkv = (uint16_t *)calloc(8192u * 2048u, sizeof(uint16_t));
+            uint16_t *wgt  = (uint16_t *)calloc(4096u * 2048u, sizeof(uint16_t));
+            uint16_t *wba  = (uint16_t *)calloc(64u * 2048u, sizeof(uint16_t));
+            float    *wa   = (float *)calloc(32u, sizeof(float));
+            float    *wdt  = (float *)calloc(32u, sizeof(float));
+            float    *wcv  = (float *)calloc(4u * 8192u, sizeof(float));
+            float    *wnrm = (float *)calloc(128u, sizeof(float));
+            uint32_t nw_host = q4_session_n_workers(NULL);
+            if (nw_host < 1u) nw_host = 1u;
+            float *wdq_buf = (float *)calloc((size_t)nw_host * 12288u, sizeof(float));
+            uint16_t *wout = (uint16_t *)calloc(2048u * 4096u, sizeof(uint16_t));
+            int alloc_ok = (s_full && ch_full && buf_a && buf_b && buf_c && buf_q && buf_gb &&
+                            x_in16 && y_out16 && sh_qkv && sh_kvn && sh_gb && wdq_buf &&
+                            wqkv && wgt && wba && wa && wdt && wcv && wnrm && wout);
+            TW_CHECK(alloc_ok == 1, "host ASan full-layer K=16 buffers allocated");
+            if (alloc_ok) {
+                for (uint32_t i = 0u; i < 16u * 2048u; ++i) x_in16[i] = 0.05f * (float)((i % 7u) + 1u);
+                for (uint32_t i = 0u; i < 128u; ++i) wnrm[i] = 1.0f;
+                for (uint32_t i = 0u; i < 32u; ++i) { wa[i] = -0.25f; wdt[i] = 0.0f; }
+                for (uint32_t c = 0u; c < 8192u; ++c) wcv[c * 4u + 3u] = 0.5f;
+                /* Non-zero FP16 1.0 (0x3C00) diagonal entries so projections produce live signal */
+                for (uint32_t r = 0u; r < 64u; ++r) {
+                    wqkv[(size_t)r * 2048u + r] = 0x3C00u;
+                    wgt[(size_t)r * 2048u + r]  = 0x3C00u;
+                    wout[(size_t)r * 4096u + r] = 0x3C00u;
+                }
+                st.gdn_s_vaddr       = (uint64_t)(uintptr_t)s_full;
+                st.gdn_conv_vaddr    = (uint64_t)(uintptr_t)ch_full;
+                st.gdn_state_dtype   = 0u;
+                ec->buf_tmp_a        = buf_a;
+                ec->buf_tmp_b        = buf_b;
+                ec->buf_tmp_c        = buf_c;
+                ec->buf_qkvz         = buf_q;
+                ec->buf_gdn_gb       = buf_gb;
+                ec->worker_dq        = wdq_buf;
+                ec->shadow.active    = 0;
+                ec->shadow.max_k     = 8u;
+                ec->shadow.gdn_qkv   = sh_qkv;
+                ec->shadow.gdn_kv_norm = sh_kvn;
+                ec->shadow.gdn_gb    = sh_gb;
+
+                ec->layer_t[0][Q4_TID_GDN_QKV]        = (q4_tensor_view_t){ .data = (const uint8_t *)wqkv, .n_rows = 8192u, .k_cols = 2048u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_GDN_GATE]       = (q4_tensor_view_t){ .data = (const uint8_t *)wgt,  .n_rows = 4096u, .k_cols = 2048u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_BETA_ALPHA] = (q4_tensor_view_t){ .data = (const uint8_t *)wba,  .n_rows = 64u,   .k_cols = 2048u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_A]          = (q4_tensor_view_t){ .data = (const uint8_t *)wa,   .n_rows = 32u,   .k_cols = 1u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_DT_BIAS]    = (q4_tensor_view_t){ .data = (const uint8_t *)wdt,  .n_rows = 32u,   .k_cols = 1u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_CONV1D]     = (q4_tensor_view_t){ .data = (const uint8_t *)wcv,  .n_rows = 8192u, .k_cols = 4u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_NORM]       = (q4_tensor_view_t){ .data = (const uint8_t *)wnrm, .n_rows = 128u,  .k_cols = 1u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_OUT]        = (q4_tensor_view_t){ .data = (const uint8_t *)wout, .n_rows = 2048u, .k_cols = 4096u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+
+                int fl_rc = q4_deltanet_layer_verify_treewy(ec, 0u, x_in16, &t_mfd, 0u, y_out16, NULL);
+                int fl_fin = 1;
+                for (uint32_t i = 0u; i < 16u * 2048u; ++i) {
+                    if (!isfinite(y_out16[i])) { fl_fin = 0; break; }
+                }
+                TW_CHECK(fl_rc == Q4_OK && fl_fin == 1,
+                         "full-layer K=16 MFD verify_treewy OK with 8-row inactive shadow (0 ASan OOB!)");
+                TW_CHECK(sh_qkv[0] == 0.0f && sh_kvn[0] == 0.0f && sh_gb[0] == 0.0f,
+                         "inactive 8-row shadow buffers left untouched when K=16 > shadow.max_k");
+            }
+            free(ec->buf_gdn_wy_scalar);
+            free(s_full); free(ch_full); free(buf_a); free(buf_b); free(buf_c); free(buf_q);
+            free(buf_gb); free(x_in16); free(y_out16); free(sh_qkv); free(sh_kvn); free(sh_gb); free(wdq_buf);
+            free(wqkv); free(wgt); free(wba); free(wa); free(wdt); free(wcv); free(wnrm); free(wout);
+#endif
+            free(ec);
+        }
+    }
+}
+#endif /* Q4_TEST_TREEWY_LIVE_DELTANET */
+
 int main(void) {
     printf("=== Harmony V8 TreeWY K<=16 GDN Parity & Cycle-Count Suite ===\n");
     TW_CHECK(sizeof(q4_treewy_topo_t) == 96u, "sizeof(q4_treewy_topo_t) == 96");
@@ -454,6 +934,11 @@ int main(void) {
 
     /* 8. Cycle-count benchmark vs naive per-branch replay */
     benchmark_treewy_vs_seq();
+
+#ifdef Q4_TEST_TREEWY_LIVE_DELTANET
+    /* 9. Live deltanet_hmx.c multi-head TreeWY parity & fail-closed suite */
+    run_live_deltanet_suite();
+#endif
 
     printf("TREEWY SIM SUMMARY: fails=%d pass=%d\n", g_fail, g_pass);
     return (g_fail == 0) ? 0 : 1;
