@@ -79,6 +79,9 @@ def simulate_sym_g32_sqnr(arr: np.ndarray, bits: int) -> Tuple[float, int]:
     if bits == 4:
         raw, sqnr = qio.encode_tensor(a, qio.QT_Q4_0_G32)
         return float(sqnr), len(raw)
+    if bits == 5:
+        raw, sqnr = qio.encode_tensor(a, qio.QT_Q5_0_G32)
+        return float(sqnr), len(raw)
     if bits == 8:
         raw, sqnr = qio.encode_tensor(a, qio.QT_Q8_0_G32)
         return float(sqnr), len(raw)

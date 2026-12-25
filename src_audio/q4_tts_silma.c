@@ -807,6 +807,11 @@ void q4_tts_set_step_hook(q4_tts_ctx_t *ctx, q4_tts_step_hook_t hook, void *user
     if (ctx->audar) q4_tts_audar_set_step_hook(ctx->audar, hook, user);
 }
 
+void q4_tts_set_stream_async(q4_tts_ctx_t *ctx, bool enable) {
+    if (!ctx) return;
+    if (ctx->audar) q4_tts_audar_set_stream_async(ctx->audar, enable);
+}
+
 bool q4_tts_get_last_stream_info(const q4_tts_ctx_t *ctx,
                                  uint32_t *out_ttfa_codes,
                                  uint32_t *out_total_codes,
@@ -1233,33 +1238,40 @@ int q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
 #if defined(__aarch64__)
     const unsigned long hc1 = getauxval(AT_HWCAP);
     const unsigned long hc2 = getauxval(AT_HWCAP2);
-    const bool has_sdot = ((hc1 & HWCAP_ASIMDDP) != 0UL);
-    const bool has_i8mm = ((hc2 & HWCAP2_I8MM)   != 0UL) && has_sdot;
-    const char *abi     = "arm64-v8a";
-    const char *backend = has_i8mm ? "arm64_i8mm_smmla" : (has_sdot ? "arm64_neon_sdot" : "arm64_neon");
-    const char *neon    = "true";
-    const char *sdot    = has_sdot ? "true" : "false";
-    const char *i8mm    = has_i8mm ? "true" : "false";
+    const bool has_sdot    = ((hc1 & HWCAP_ASIMDDP) != 0UL);
+    const bool has_i8mm    = ((hc2 & HWCAP2_I8MM)   != 0UL) && has_sdot;
+    const bool has_svei8mm = ((hc1 & (1UL << 22))   != 0UL) &&
+                             ((hc2 & (1UL << 9))    != 0UL) && has_i8mm;
+    const char *abi        = "arm64-v8a";
+    const char *backend    = has_svei8mm ? "arm64_svei8mm_smmla"
+                           : (has_i8mm ? "arm64_i8mm_smmla"
+                           : (has_sdot ? "arm64_neon_sdot" : "arm64_neon"));
+    const char *neon       = "true";
+    const char *sdot       = has_sdot ? "true" : "false";
+    const char *i8mm       = has_i8mm ? "true" : "false";
+    const char *svei8mm    = has_svei8mm ? "true" : "false";
 #else
-    const char *abi     = "host-cpu";
-    const char *backend = "host_cpu";
-    const char *neon    = "false";
-    const char *sdot    = "false";
-    const char *i8mm    = "false";
+    const char *abi        = "host-cpu";
+    const char *backend    = "host_cpu";
+    const char *neon       = "false";
+    const char *sdot       = "false";
+    const char *i8mm       = "false";
+    const char *svei8mm    = "false";
 #endif
     const char *asr_model = q4_asr_model_name(eng ? eng->asr : NULL);
     const char *tts_model = q4_tts_model_name(eng ? eng->tts : NULL);
     int n = snprintf(out_json, cap,
                      "{\"engine\":\"harmony-audio\",\"format\":\"Q4AU\",\"version\":%u,"
                      "\"native_loaded\":true,\"backend\":\"%s\",\"abi\":\"%s\","
-                     "\"neon\":%s,\"sdot\":%s,\"i8mm\":%s,\"threads\":%d,"
+                     "\"neon\":%s,\"sdot\":%s,\"i8mm\":%s,\"svei8mm\":%s,\"q5_0_4x4\":true,\"threads\":%d,"
                      "\"asr_ready\":%s,\"tts_ready\":%s,"
                      "\"full_duplex_vad\":true,\"sway_sampling\":true,\"jni_exports\":11,"
-                     "\"streaming_pcm_50hz\":true,\"timestamped_segments\":true,"
+                     "\"streaming_pcm_50hz\":true,\"async_tts_pipeline\":true,"
+                     "\"streaming_asr\":true,\"timestamped_segments\":true,"
                      "\"sample_rate_asr\":16000,\"sample_rate_tts\":24000,\"aec_matched_rate\":16000,"
                      "\"asr_model\":\"%s\",\"tts_model\":\"%s\","
                      "\"languages\":[\"ar\",\"en\"],\"tashkeel\":true}",
-                     Q4_AUD_FORMAT_VERSION, backend, abi, neon, sdot, i8mm, n_th,
+                     Q4_AUD_FORMAT_VERSION, backend, abi, neon, sdot, i8mm, svei8mm, n_th,
                      has_asr ? "true" : "false", has_tts ? "true" : "false", asr_model, tts_model);
     if (n > 0 && (size_t)n < cap) return Q4_AUD_OK;
     /* Graceful compact fallback if caller passed a tight legacy 512-byte buffer */

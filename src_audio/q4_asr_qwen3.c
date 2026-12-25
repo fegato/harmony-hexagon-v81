@@ -1236,6 +1236,167 @@ int q4_asr_transcribe_pcm16(q4_asr_ctx_t *ctx,
                                    lang_hint_opt, t0, out_res);
 }
 
+/* =========================================================================
+ * 5. Incremental Streaming ASR Session API (q4_asr_stream_*)
+ * ========================================================================= */
+
+struct q4_asr_stream_s {
+    q4_asr_ctx_t            *ctx;
+    q4_asr_cohere2_stream_t *coh2_stream;
+    q4_asr_stream_cfg_t      cfg;
+    char                     lang_hint_buf[64];
+    bool                     has_lang_hint;
+    /* Optional raw PCM16 buffer for non-16kHz EXACT mode or Qwen3-ASR fallback */
+    int16_t                 *pcm16_buf;
+    size_t                   pcm16_len;
+    size_t                   pcm16_cap;
+    size_t                   samples_fed;
+    bool                     finished;
+};
+
+void q4_asr_stream_cfg_default(q4_asr_stream_cfg_t *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->sample_rate   = 16000u;
+    cfg->mode          = Q4_ASR_STREAM_MODE_CHUNKED;
+    cfg->chunk_ms      = 1600u;
+    cfg->left_ctx_ms   = 320u;
+    cfg->right_ctx_ms  = 160u;
+    cfg->lang_hint_opt = NULL;
+}
+
+int q4_asr_stream_begin(q4_asr_ctx_t *ctx,
+                        const q4_asr_stream_cfg_t *cfg_opt,
+                        q4_asr_stream_t **out_stream) {
+    if (out_stream) *out_stream = NULL;
+    if (!ctx || !out_stream) return Q4_AUD_ERR_ARG;
+
+    q4_asr_stream_cfg_t cfg;
+    q4_asr_stream_cfg_default(&cfg);
+    if (cfg_opt) {
+        if (cfg_opt->sample_rate != 0u) {
+            if (cfg_opt->sample_rate < 4000u || cfg_opt->sample_rate > 192000u) return Q4_AUD_ERR_ARG;
+            cfg.sample_rate = cfg_opt->sample_rate;
+        }
+        if (cfg_opt->mode != Q4_ASR_STREAM_MODE_EXACT && cfg_opt->mode != Q4_ASR_STREAM_MODE_CHUNKED) {
+            return Q4_AUD_ERR_ARG;
+        }
+        cfg.mode = cfg_opt->mode;
+        if (cfg_opt->chunk_ms > 0u)     cfg.chunk_ms     = cfg_opt->chunk_ms;
+        if (cfg_opt->left_ctx_ms > 0u)  cfg.left_ctx_ms  = cfg_opt->left_ctx_ms;
+        if (cfg_opt->right_ctx_ms > 0u) cfg.right_ctx_ms = cfg_opt->right_ctx_ms;
+        cfg.lang_hint_opt = cfg_opt->lang_hint_opt;
+    }
+
+    q4_asr_stream_t *st = (q4_asr_stream_t *)calloc(1u, sizeof(*st));
+    if (!st) return Q4_AUD_ERR_OOM;
+    st->ctx = ctx;
+    st->cfg = cfg;
+    if (cfg.lang_hint_opt && cfg.lang_hint_opt[0]) {
+        snprintf(st->lang_hint_buf, sizeof(st->lang_hint_buf), "%s", cfg.lang_hint_opt);
+        st->has_lang_hint     = true;
+        st->cfg.lang_hint_opt = st->lang_hint_buf;
+    }
+
+    if (ctx->cohere2 && !(cfg.mode == Q4_ASR_STREAM_MODE_EXACT && cfg.sample_rate != 16000u)) {
+        int rc = q4_asr_cohere2_stream_begin(ctx->cohere2, &st->cfg, &st->coh2_stream);
+        if (rc != Q4_AUD_OK) {
+            free(st);
+            return rc;
+        }
+    }
+
+    *out_stream = st;
+    return Q4_AUD_OK;
+}
+
+int q4_asr_stream_feed_pcm16(q4_asr_stream_t *st,
+                             const int16_t *pcm16,
+                             size_t n_samples) {
+    if (!st || st->finished) return Q4_AUD_ERR_ARG;
+    if (n_samples == 0u) return Q4_AUD_OK;
+    if (!pcm16) return Q4_AUD_ERR_ARG;
+
+    st->samples_fed += n_samples;
+    if (st->coh2_stream) {
+        float *f32 = (float *)malloc(n_samples * sizeof(float));
+        if (!f32) return Q4_AUD_ERR_OOM;
+        const float scale = 1.0f / 32768.0f;
+        for (size_t i = 0u; i < n_samples; i++) f32[i] = (float)pcm16[i] * scale;
+
+        int rc = Q4_AUD_OK;
+        if (st->cfg.sample_rate != 16000u) {
+            float *rs = NULL;
+            size_t rn = 0u;
+            rc = q4_aud_resample_linear(f32, n_samples, st->cfg.sample_rate, 16000u, &rs, &rn);
+            free(f32);
+            if (rc != Q4_AUD_OK) return rc;
+            rc = q4_asr_cohere2_stream_feed_f32(st->coh2_stream, rs, rn);
+            free(rs);
+            return rc;
+        }
+        rc = q4_asr_cohere2_stream_feed_f32(st->coh2_stream, f32, n_samples);
+        free(f32);
+        return rc;
+    }
+
+    /* Buffered path for Qwen3-ASR or non-16kHz EXACT mode */
+    if (st->pcm16_len + n_samples > st->pcm16_cap) {
+        size_t ncap = (st->pcm16_cap > 0u) ? (st->pcm16_cap * 2u) : 16384u;
+        while (ncap < st->pcm16_len + n_samples) ncap *= 2u;
+        int16_t *nb = (int16_t *)realloc(st->pcm16_buf, ncap * sizeof(int16_t));
+        if (!nb) return Q4_AUD_ERR_OOM;
+        st->pcm16_buf = nb;
+        st->pcm16_cap = ncap;
+    }
+    memcpy(st->pcm16_buf + st->pcm16_len, pcm16, n_samples * sizeof(int16_t));
+    st->pcm16_len += n_samples;
+    return Q4_AUD_OK;
+}
+
+int q4_asr_stream_finish(q4_asr_stream_t *st,
+                         q4_asr_result_t *out_res,
+                         q4_asr_stream_stats_t *out_stats_opt) {
+    if (!st || !out_res || st->finished) return Q4_AUD_ERR_ARG;
+    st->finished = true;
+    memset(out_res, 0, sizeof(*out_res));
+    if (out_stats_opt) memset(out_stats_opt, 0, sizeof(*out_stats_opt));
+
+    if (st->coh2_stream) {
+        return q4_asr_cohere2_stream_finish(st->coh2_stream, out_res, out_stats_opt);
+    }
+
+    const uint64_t t0 = q4_aud_now_ns();
+    if (st->pcm16_len == 0u) {
+        out_res->text = (char *)calloc(1u, 1u);
+        if (!out_res->text) return Q4_AUD_ERR_OOM;
+        snprintf(out_res->language, sizeof(out_res->language), "%.15s",
+                 st->has_lang_hint ? st->lang_hint_buf : "auto");
+        if (out_stats_opt) {
+            out_stats_opt->samples_fed       = 0u;
+            out_stats_opt->finish_latency_ms = (double)(q4_aud_now_ns() - t0) * 1e-6;
+        }
+        return Q4_AUD_OK;
+    }
+
+    int rc = q4_asr_transcribe_pcm16(st->ctx, st->pcm16_buf, st->pcm16_len,
+                                     st->cfg.sample_rate,
+                                     st->has_lang_hint ? st->lang_hint_buf : NULL,
+                                     out_res);
+    if (out_stats_opt) {
+        out_stats_opt->samples_fed       = st->samples_fed;
+        out_stats_opt->finish_latency_ms = (double)(q4_aud_now_ns() - t0) * 1e-6;
+    }
+    return rc;
+}
+
+void q4_asr_stream_destroy(q4_asr_stream_t *st) {
+    if (!st) return;
+    if (st->coh2_stream) q4_asr_cohere2_stream_destroy(st->coh2_stream);
+    free(st->pcm16_buf);
+    free(st);
+}
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute pop
 #endif

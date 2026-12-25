@@ -1906,6 +1906,297 @@ int q4_aud_mel_cohere_128(const float *pcm_16k,
     return Q4_AUD_OK;
 }
 
+/* =========================================================================
+ * 4b. Incremental Streaming Cohere 128-bin Log-Mel Front-End
+ *     (0-ULP bit-identical to q4_aud_mel_cohere_128 across arbitrary feeds)
+ * ========================================================================= */
+
+struct q4_aud_mel_cohere_stream_s {
+    uint32_t       sample_rate;
+    uint32_t       n_fft;
+    uint32_t       win_length;
+    uint32_t       hop_length;
+    uint32_t       n_mel_bins;
+    uint32_t       n_bins;
+    float          preemphasis;
+    float         *win_full;
+    float         *fb;
+    uint32_t      *k_lo;
+    uint32_t      *k_hi;
+    float         *re;
+    float         *im;
+    float         *pwr;
+    aud_fft_plan_t plan;
+    bool           plan_ok;
+
+    /* Continuous pre-emphasis + compact sliding pe buffer */
+    float          prev_x;
+    bool           has_prev_x;
+    float         *pe_buf;
+    size_t         pe_len;
+    size_t         pe_cap;
+    size_t         pe_base_idx;
+    size_t         total_samples;
+
+    /* Raw unnormalized log-Mel frames [n_frames, n_mel_bins] */
+    float         *raw_mel;
+    uint32_t       n_frames;
+    uint32_t       cap_frames;
+    bool           finished;
+};
+
+static int cohere_mel_stream_compute_frame(q4_aud_mel_cohere_stream_t *ms, uint32_t t) {
+    if (t >= ms->cap_frames) {
+        uint32_t ncap = (ms->cap_frames > 0u) ? (ms->cap_frames * 2u) : 256u;
+        while (ncap <= t) {
+            if (ncap > UINT32_MAX / 2u) return Q4_AUD_ERR_OOM;
+            ncap *= 2u;
+        }
+        float *nb = (float *)realloc(ms->raw_mel, (size_t)ncap * ms->n_mel_bins * sizeof(float));
+        if (!nb) return Q4_AUD_ERR_OOM;
+        ms->raw_mel    = nb;
+        ms->cap_frames = ncap;
+    }
+
+    const int64_t half_fft = (int64_t)(ms->n_fft / 2u);
+    const int64_t start    = (int64_t)t * (int64_t)ms->hop_length - half_fft;
+    for (uint32_t k = 0u; k < ms->n_fft; k++) {
+        const int64_t idx = start + (int64_t)k;
+        float s = 0.0f;
+        if (idx >= (int64_t)ms->pe_base_idx && idx < (int64_t)ms->total_samples) {
+            const size_t rel = (size_t)(idx - (int64_t)ms->pe_base_idx);
+            if (rel < ms->pe_len) s = ms->pe_buf[rel];
+        }
+        ms->re[k] = s * ms->win_full[k];
+        ms->im[k] = 0.0f;
+    }
+
+    int rc = aud_fft_plan_exec(&ms->plan, ms->re, ms->im);
+    if (rc != Q4_AUD_OK) return rc;
+
+    for (uint32_t k = 0u; k < ms->n_bins; k++) {
+        ms->pwr[k] = ms->re[k] * ms->re[k] + ms->im[k] * ms->im[k];
+    }
+
+    const double log_guard = 5.9604644775390625e-8; /* exact 2^-24 */
+    float *dst_t = ms->raw_mel + (size_t)t * ms->n_mel_bins;
+    for (uint32_t m = 0u; m < ms->n_mel_bins; m++) {
+        const float *fb_m = ms->fb + (size_t)m * ms->n_bins;
+        const uint32_t lo = ms->k_lo[m];
+        const uint32_t hi = ms->k_hi[m];
+        double acc = 0.0;
+        for (uint32_t k = lo; k < hi; k++) acc += (double)fb_m[k] * (double)ms->pwr[k];
+        dst_t[m] = (float)log(acc + log_guard);
+    }
+    ms->n_frames = t + 1u;
+    return Q4_AUD_OK;
+}
+
+q4_aud_mel_cohere_stream_t *q4_aud_mel_cohere_stream_create(uint32_t sample_rate,
+                                                            uint32_t n_fft,
+                                                            uint32_t win_length,
+                                                            uint32_t hop_length,
+                                                            uint32_t n_mel_bins,
+                                                            float preemphasis,
+                                                            const float *fb_opt,
+                                                            const float *window_opt) {
+    if (sample_rate == 0u || n_fft < 16u || (n_fft & 1u) != 0u ||
+        hop_length == 0u || n_mel_bins == 0u || n_mel_bins > 4096u) {
+        return NULL;
+    }
+    if (win_length == 0u || win_length > n_fft) win_length = n_fft;
+
+    q4_aud_mel_cohere_stream_t *ms = (q4_aud_mel_cohere_stream_t *)calloc(1u, sizeof(*ms));
+    if (!ms) return NULL;
+    ms->sample_rate = sample_rate;
+    ms->n_fft       = n_fft;
+    ms->win_length  = win_length;
+    ms->hop_length  = hop_length;
+    ms->n_mel_bins  = n_mel_bins;
+    ms->n_bins      = n_fft / 2u + 1u;
+    ms->preemphasis = preemphasis;
+
+    ms->win_full = (float *)calloc(n_fft, sizeof(float));
+    ms->re       = (float *)malloc(n_fft * sizeof(float));
+    ms->im       = (float *)malloc(n_fft * sizeof(float));
+    ms->pwr      = (float *)malloc(ms->n_bins * sizeof(float));
+    ms->k_lo     = (uint32_t *)malloc(n_mel_bins * sizeof(uint32_t));
+    ms->k_hi     = (uint32_t *)malloc(n_mel_bins * sizeof(uint32_t));
+    if (fb_opt) {
+        ms->fb = (float *)malloc((size_t)n_mel_bins * ms->n_bins * sizeof(float));
+        if (ms->fb) memcpy(ms->fb, fb_opt, (size_t)n_mel_bins * ms->n_bins * sizeof(float));
+    } else {
+        ms->fb = build_mel_filterbank(sample_rate, n_fft, n_mel_bins,
+                                      0.0, (double)sample_rate * 0.5, true, true);
+    }
+    if (!ms->win_full || !ms->re || !ms->im || !ms->pwr || !ms->k_lo || !ms->k_hi || !ms->fb ||
+        aud_fft_plan_init(&ms->plan, n_fft, false) != Q4_AUD_OK) {
+        q4_aud_mel_cohere_stream_destroy(ms);
+        return NULL;
+    }
+    ms->plan_ok = true;
+
+    const uint32_t wpad = (n_fft - win_length) / 2u;
+    if (window_opt) {
+        memcpy(ms->win_full + wpad, window_opt, (size_t)win_length * sizeof(float));
+    } else {
+        const double denom = (win_length > 1u) ? (double)(win_length - 1u) : 1.0;
+        for (uint32_t i = 0u; i < win_length; i++) {
+            ms->win_full[wpad + i] = (float)(0.5 * (1.0 - cos(2.0 * M_PI * (double)i / denom)));
+        }
+    }
+
+    for (uint32_t m = 0u; m < n_mel_bins; m++) {
+        const float *fb_m = ms->fb + (size_t)m * ms->n_bins;
+        uint32_t lo = 0u, hi = ms->n_bins;
+        while (lo < ms->n_bins && fb_m[lo] == 0.0f) lo++;
+        while (hi > lo && fb_m[hi - 1u] == 0.0f) hi--;
+        ms->k_lo[m] = lo;
+        ms->k_hi[m] = hi;
+    }
+    return ms;
+}
+
+int q4_aud_mel_cohere_stream_feed_f32(q4_aud_mel_cohere_stream_t *ms,
+                                      const float *pcm_16k,
+                                      size_t n_samples,
+                                      uint32_t *out_total_frames) {
+    if (!ms || ms->finished) return Q4_AUD_ERR_ARG;
+    if (n_samples > 0u && !pcm_16k) return Q4_AUD_ERR_ARG;
+
+    if (n_samples > 0u) {
+        if (ms->pe_len + n_samples > ms->pe_cap) {
+            size_t ncap = (ms->pe_cap > 0u) ? (ms->pe_cap * 2u) : 4096u;
+            while (ncap < ms->pe_len + n_samples) ncap *= 2u;
+            float *nb = (float *)realloc(ms->pe_buf, ncap * sizeof(float));
+            if (!nb) return Q4_AUD_ERR_OOM;
+            ms->pe_buf = nb;
+            ms->pe_cap = ncap;
+        }
+        float *dst = ms->pe_buf + ms->pe_len;
+        const float pe = ms->preemphasis;
+        for (size_t i = 0u; i < n_samples; i++) {
+            const float x = isfinite(pcm_16k[i]) ? pcm_16k[i] : 0.0f;
+            if (!ms->has_prev_x) {
+                dst[i]         = x;
+                ms->prev_x     = x;
+                ms->has_prev_x = true;
+            } else {
+                dst[i]     = (pe > 0.0f) ? (x - pe * ms->prev_x) : x;
+                ms->prev_x = x;
+            }
+        }
+        ms->pe_len        += n_samples;
+        ms->total_samples += n_samples;
+    }
+
+    const size_t half_fft = (size_t)(ms->n_fft / 2u);
+    while (ms->total_samples >= (size_t)ms->n_frames * ms->hop_length + half_fft) {
+        int rc = cohere_mel_stream_compute_frame(ms, ms->n_frames);
+        if (rc != Q4_AUD_OK) return rc;
+    }
+
+    /* Compact sliding pre-emphasized buffer once past half_fft lookback */
+    const int64_t keep_from = (int64_t)ms->n_frames * (int64_t)ms->hop_length - (int64_t)half_fft;
+    if (keep_from > (int64_t)ms->pe_base_idx + 4096) {
+        size_t drop = (size_t)(keep_from - (int64_t)ms->pe_base_idx);
+        if (drop > ms->pe_len) drop = ms->pe_len;
+        const size_t rem = ms->pe_len - drop;
+        if (rem > 0u) memmove(ms->pe_buf, ms->pe_buf + drop, rem * sizeof(float));
+        ms->pe_len      = rem;
+        ms->pe_base_idx += drop;
+    }
+
+    if (out_total_frames) *out_total_frames = ms->n_frames;
+    return Q4_AUD_OK;
+}
+
+int q4_aud_mel_cohere_stream_finish(q4_aud_mel_cohere_stream_t *ms,
+                                    uint32_t *out_total_frames) {
+    if (!ms) return Q4_AUD_ERR_ARG;
+    if (ms->finished) {
+        if (out_total_frames) *out_total_frames = ms->n_frames;
+        return Q4_AUD_OK;
+    }
+    ms->finished = true;
+    if (ms->total_samples == 0u) {
+        if (out_total_frames) *out_total_frames = 0u;
+        return Q4_AUD_OK;
+    }
+    uint32_t target_frames = (uint32_t)(ms->total_samples / ms->hop_length);
+    if (target_frames == 0u) target_frames = 1u;
+    while (ms->n_frames < target_frames) {
+        int rc = cohere_mel_stream_compute_frame(ms, ms->n_frames);
+        if (rc != Q4_AUD_OK) return rc;
+    }
+    if (ms->n_frames > target_frames) ms->n_frames = target_frames;
+    if (out_total_frames) *out_total_frames = ms->n_frames;
+    return Q4_AUD_OK;
+}
+
+const float *q4_aud_mel_cohere_stream_raw_mel(const q4_aud_mel_cohere_stream_t *ms,
+                                              uint32_t *out_n_frames,
+                                              uint32_t *out_n_mels) {
+    if (!ms) {
+        if (out_n_frames) *out_n_frames = 0u;
+        if (out_n_mels)   *out_n_mels   = 0u;
+        return NULL;
+    }
+    if (out_n_frames) *out_n_frames = ms->n_frames;
+    if (out_n_mels)   *out_n_mels   = ms->n_mel_bins;
+    return ms->raw_mel;
+}
+
+int q4_aud_mel_cohere_stream_copy_norm_slice(const q4_aud_mel_cohere_stream_t *ms,
+                                             uint32_t start_frame,
+                                             uint32_t n_frames,
+                                             float *out_norm_tm) {
+    if (!ms || !out_norm_tm || n_frames == 0u) return Q4_AUD_ERR_ARG;
+    if (start_frame > ms->n_frames || n_frames > ms->n_frames - start_frame) return Q4_AUD_ERR_ARG;
+
+    const uint32_t T_all = ms->n_frames;
+    const uint32_t M     = ms->n_mel_bins;
+    if (T_all <= 1u) {
+        memset(out_norm_tm, 0, (size_t)n_frames * M * sizeof(float));
+        return Q4_AUD_OK;
+    }
+
+    const double eps    = 1e-5;
+    const double inv_t  = 1.0 / (double)T_all;
+    const double inv_t1 = 1.0 / (double)(T_all - 1u);
+    for (uint32_t m = 0u; m < M; m++) {
+        double sum = 0.0;
+        for (uint32_t t = 0u; t < T_all; t++) sum += (double)ms->raw_mel[(size_t)t * M + m];
+        const double mean = sum * inv_t;
+        double vsum = 0.0;
+        for (uint32_t t = 0u; t < T_all; t++) {
+            const double d = (double)ms->raw_mel[(size_t)t * M + m] - mean;
+            vsum += d * d;
+        }
+        const double inv_std = 1.0 / (sqrt(vsum * inv_t1) + eps);
+        for (uint32_t dt = 0u; dt < n_frames; dt++) {
+            const float raw_v = ms->raw_mel[(size_t)(start_frame + dt) * M + m];
+            out_norm_tm[(size_t)dt * M + m] = (float)(((double)raw_v - mean) * inv_std);
+        }
+    }
+    return Q4_AUD_OK;
+}
+
+void q4_aud_mel_cohere_stream_destroy(q4_aud_mel_cohere_stream_t *ms) {
+    if (!ms) return;
+    if (ms->plan_ok) aud_fft_plan_free(&ms->plan);
+    free(ms->win_full);
+    free(ms->fb);
+    free(ms->k_lo);
+    free(ms->k_hi);
+    free(ms->re);
+    free(ms->im);
+    free(ms->pwr);
+    free(ms->pe_buf);
+    free(ms->raw_mel);
+    free(ms);
+}
+
 int q4_aud_mel_vocos_100(const float *pcm_24k,
                          size_t n_samples,
                          uint32_t sample_rate,

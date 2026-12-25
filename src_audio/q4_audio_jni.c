@@ -24,6 +24,7 @@
 #include <jni.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -531,11 +532,31 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16(
     return jarr;
 }
 
+/* Automatic ART/JVM thread detach for async NeuCodec consumer pthread */
+static pthread_once_t g_jni_detach_once   = PTHREAD_ONCE_INIT;
+static pthread_key_t  g_jni_detach_key;
+static bool           g_jni_detach_key_ok = false;
+
+static void jni_thread_detach_dtor(void *arg) {
+    JavaVM *vm = (JavaVM *)arg;
+    if (vm) {
+        (void)(*vm)->DetachCurrentThread(vm);
+    }
+}
+
+static void jni_init_detach_key(void) {
+    if (pthread_key_create(&g_jni_detach_key, jni_thread_detach_dtor) == 0) {
+        g_jni_detach_key_ok = true;
+    }
+}
+
 typedef struct jni_pcm_stream_ctx_s {
-    JNIEnv   *env;
-    jobject   j_callback;
-    jmethodID mid_on_chunk;
-    bool      java_exception;
+    JavaVM       *vm;
+    JNIEnv       *caller_env;
+    pthread_t     caller_tid;
+    jobject       j_callback;   /* GlobalRef so safe from async consumer pthread */
+    jmethodID     mid_on_chunk;
+    _Atomic bool  java_exception;
 } jni_pcm_stream_ctx_t;
 
 static bool jni_pcm_chunk_trampoline(const int16_t *pcm16,
@@ -544,18 +565,45 @@ static bool jni_pcm_chunk_trampoline(const int16_t *pcm16,
                                      bool is_final,
                                      void *user) {
     jni_pcm_stream_ctx_t *jctx = (jni_pcm_stream_ctx_t *)user;
-    if (!jctx || !jctx->env || !jctx->j_callback || !jctx->mid_on_chunk || !pcm16 || n_samples == 0u) {
+    if (!jctx || !jctx->j_callback || !jctx->mid_on_chunk || !pcm16 || n_samples == 0u) {
         return false;
     }
     if (n_samples > (size_t)INT32_MAX) return false;
 
-    JNIEnv *env = jctx->env;
+    JNIEnv *env = NULL;
+    bool detach_after = false;
+    if (pthread_equal(pthread_self(), jctx->caller_tid)) {
+        env = jctx->caller_env;
+    } else if (jctx->vm) {
+        jint gst = (*jctx->vm)->GetEnv(jctx->vm, (void **)&env, JNI_VERSION_1_6);
+        if (gst == JNI_EDETACHED) {
+#if defined(__ANDROID__)
+            if ((*jctx->vm)->AttachCurrentThread(jctx->vm, &env, NULL) != JNI_OK || !env) {
+                return false;
+            }
+#else
+            if ((*jctx->vm)->AttachCurrentThread(jctx->vm, (void **)&env, NULL) != JNI_OK || !env) {
+                return false;
+            }
+#endif
+            if (g_jni_detach_key_ok) {
+                (void)pthread_setspecific(g_jni_detach_key, jctx->vm);
+            } else {
+                detach_after = true;
+            }
+        } else if (gst != JNI_OK || !env) {
+            return false;
+        }
+    }
+    if (!env) return false;
+
     jshortArray jarr = (*env)->NewShortArray(env, (jsize)n_samples);
     if (!jarr) {
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
-            jctx->java_exception = true;
+            atomic_store_explicit(&jctx->java_exception, true, memory_order_release);
         }
+        if (detach_after && jctx->vm) (void)(*jctx->vm)->DetachCurrentThread(jctx->vm);
         return false;
     }
     (*env)->SetShortArrayRegion(env, jarr, 0, (jsize)n_samples, (const jshort *)pcm16);
@@ -566,9 +614,11 @@ static bool jni_pcm_chunk_trampoline(const int16_t *pcm16,
     (*env)->DeleteLocalRef(env, jarr);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
-        jctx->java_exception = true;
+        atomic_store_explicit(&jctx->java_exception, true, memory_order_release);
+        if (detach_after && jctx->vm) (void)(*jctx->vm)->DetachCurrentThread(jctx->vm);
         return false;
     }
+    if (detach_after && jctx->vm) (void)(*jctx->vm)->DetachCurrentThread(jctx->vm);
     return (keep == JNI_TRUE);
 }
 
@@ -589,6 +639,8 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
     q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
     if (!eng->tts) return (jint)Q4_AUD_ERR_ARG;
 
+    pthread_once(&g_jni_detach_once, jni_init_detach_key);
+
     jclass cb_cls = (*env)->GetObjectClass(env, jCallback);
     if (!cb_cls) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
@@ -601,27 +653,44 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
         return (jint)Q4_AUD_ERR_ARG;
     }
 
+    JavaVM *vm = NULL;
+    if ((*env)->GetJavaVM(env, &vm) != JNI_OK) vm = NULL;
+    jobject g_cb = (*env)->NewGlobalRef(env, jCallback);
+    if (!g_cb) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return (jint)Q4_AUD_ERR_OOM;
+    }
+
     char *text = dup_jstr_opt(env, jText);
     char *lang = dup_jstr_opt(env, jLangHint);
-    if (!text) { free(lang); return (jint)Q4_AUD_ERR_ARG; }
+    if (!text) {
+        free(lang);
+        (*env)->DeleteGlobalRef(env, g_cb);
+        return (jint)Q4_AUD_ERR_ARG;
+    }
 
     const uint32_t steps    = (odeSteps > 0) ? (uint32_t)odeSteps : Q4_AUD_TTS_CONV_DEFAULT_STEPS;
     const bool     midpoint = (odeSteps > 0) ? (useMidpoint == JNI_TRUE) : false;
     const uint32_t out_sr   = (outSampleRate > 0) ? (uint32_t)outSampleRate : 0u;
 
     jni_pcm_stream_ctx_t jctx;
-    jctx.env            = env;
-    jctx.j_callback     = jCallback;
-    jctx.mid_on_chunk   = mid;
-    jctx.java_exception = false;
+    jctx.vm           = vm;
+    jctx.caller_env   = env;
+    jctx.caller_tid   = pthread_self();
+    jctx.j_callback   = g_cb;
+    jctx.mid_on_chunk = mid;
+    atomic_init(&jctx.java_exception, false);
 
     q4_tts_stats_t st;
     int rc = q4_tts_synthesize_pcm16_stream(eng->tts, text, lang, (float)speed,
                                             steps, midpoint, out_sr,
                                             jni_pcm_chunk_trampoline, &jctx, &st);
+    (*env)->DeleteGlobalRef(env, g_cb);
     free(text);
     free(lang);
-    if (jctx.java_exception) return (jint)Q4_AUD_ERR_INTERNAL;
+    if (atomic_load_explicit(&jctx.java_exception, memory_order_acquire)) {
+        return (jint)Q4_AUD_ERR_INTERNAL;
+    }
     return (jint)rc;
 }
 

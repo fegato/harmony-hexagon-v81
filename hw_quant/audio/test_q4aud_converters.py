@@ -98,6 +98,21 @@ class TestQ4AudConverters(unittest.TestCase):
             self.assertTrue(np.allclose(dq_q4.reshape(-1, shape[-1])[0], 0.0))
             self.assertGreater(sqnr_q4, 17.0)
 
+            # Q5_0_g32 & Q5_0_4x4 (0-ULP bit-identical dequantization, +6 dB over Q4_0, -35.3% DRAM vs Q8_0)
+            raw_q5, sqnr_q5 = qio.encode_tensor(arr, qio.QT_Q5_0_G32)
+            self.assertEqual(len(raw_q5), qio.expected_tensor_bytes(qio.QT_Q5_0_G32, shape))
+            dq_q5 = qio.decode_tensor(raw_q5, qio.QT_Q5_0_G32, shape)
+            self.assertEqual(dq_q5.shape, shape)
+            self.assertTrue(np.allclose(dq_q5.reshape(-1, shape[-1])[0], 0.0))
+            self.assertGreater(sqnr_q5, sqnr_q4 + 4.5)
+
+            raw_q5_4x4, sqnr_q5_4x4 = qio.encode_tensor(arr, qio.QT_Q5_0_4X4)
+            self.assertEqual(len(raw_q5_4x4), qio.expected_tensor_bytes(qio.QT_Q5_0_4X4, shape))
+            dq_q5_4x4 = qio.decode_tensor(raw_q5_4x4, qio.QT_Q5_0_4X4, shape)
+            self.assertEqual(dq_q5_4x4.shape, shape)
+            self.assertTrue(np.array_equal(dq_q5, dq_q5_4x4), "Q5_0_4x4 must be 0-ULP bit-identical to Q5_0_g32")
+            self.assertAlmostEqual(sqnr_q5, sqnr_q5_4x4, places=5)
+
             # F16 & BF16
             raw_f16, sqnr_f16 = qio.encode_tensor(arr, qio.QT_F16)
             dq_f16 = qio.decode_tensor(raw_f16, qio.QT_F16, shape)

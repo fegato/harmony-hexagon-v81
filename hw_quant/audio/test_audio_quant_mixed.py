@@ -282,6 +282,28 @@ class TestAudioMixedPrecisionQuant(unittest.TestCase):
             self.assertIsNotNone(m_safe)
             self.assertEqual(m_safe["quant_policy"]["boundary_layers"], 4)
 
+            # mixed_midffn_q5_4x4: middle LLM FFN in 88B Q5_0_4x4 (-22.2% M=1 BW, >= 40 dB mean SQNR!)
+            est_q54 = audar_conv.estimate_audar_tts_neucodec_bytes(quant_profile="mixed_midffn_q5_4x4")
+            self.assertEqual(est_q54["q5_2d_tensors"], 60)
+            self.assertEqual(est_q54["q4_2d_tensors"], 0)
+            self.assertGreaterEqual(est_q54["m1_bw_reduction_pct"], 21.5)
+            self.assertLessEqual(est_q54["m1_bw_reduction_pct"], 23.0)
+            self.assertEqual(est_q54["neucodec_mb"], est_q8["neucodec_mb"])
+
+            p_q54 = tmp / "audar8_midffn_q5_4x4.q4aud"
+            rep_q54 = audar_conv.convert_audar_and_neucodec_state_dicts(
+                llm_sd, codec_sd, p_q54, meta=meta, vocab_bytes=vocab_b, quant_profile="mixed_midffn_q5_4x4"
+            )
+            self.assertTrue(rep_q54["sqnr_gate_passed"])
+            self.assertGreater(rep_q54["mean_2d_sqnr_db"], rep_mid["mean_2d_sqnr_db"])
+            self.assertGreater(rep_q54["q5_2d_count"], 0)
+            _, _, _, sp_q54 = qio.read_and_verify_q4aud(p_q54, verify_sha256=True)
+            self.assertEqual(sp_q54["llm.L3.mlp.gate.w"].qtype, qio.QT_Q5_0_4X4)
+            self.assertEqual(sp_q54["llm.L3.mlp.up.w"].qtype, qio.QT_Q5_0_4X4)
+            self.assertEqual(sp_q54["llm.L3.mlp.down.w"].qtype, qio.QT_Q5_0_4X4)
+            self.assertEqual(sp_q54["llm.L0.mlp.gate.w"].qtype, qio.QT_Q8_0_G32)
+            self.assertEqual(sp_q54["llm.L3.attn.q.w"].qtype, qio.QT_Q8_0_G32)
+
             # Regression: nonexistent --sensitivity-json MUST fail closed with FileNotFoundError!
             missing_json = tmp / "does_not_exist_sens.json"
             with self.assertRaises(FileNotFoundError):

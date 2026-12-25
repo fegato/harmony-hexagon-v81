@@ -212,6 +212,8 @@ AUDAR_TTS_DEFAULT_META: Dict[str, Any] = {
 
 QTYPE_BY_NAME: Dict[str, int] = {
     "q4_0": qio.QT_Q4_0_G32,
+    "q5_0": qio.QT_Q5_0_G32,
+    "q5_0_4x4": qio.QT_Q5_0_4X4,
     "q8_0": qio.QT_Q8_0_G32,
     "f16": qio.QT_F16,
     "bf16": qio.QT_BF16,
@@ -228,6 +230,8 @@ AUDAR_QUANT_PROFILES: Tuple[str, ...] = (
     "mixed_midffn",
     "mixed_midffn_safe",
     "mixed_midffn_gateup",
+    "mixed_midffn_q5",
+    "mixed_midffn_q5_4x4",
     "mixed_sensitivity",
     "compact_q4",
 )
@@ -541,27 +545,38 @@ def select_audar_qtype(
             return qio.QT_Q8_0_G32
         return qio.QT_Q4_0_G32
 
-    if quant_profile in ("mixed_midffn", "mixed_midffn_safe", "mixed_midffn_gateup", "mixed_sensitivity"):
+    if quant_profile in (
+        "mixed_midffn",
+        "mixed_midffn_safe",
+        "mixed_midffn_gateup",
+        "mixed_midffn_q5",
+        "mixed_midffn_q5_4x4",
+        "mixed_sensitivity",
+    ):
         # Hard quality invariants: text_embed, ALL attention, boundary LLM layers, and ALL NeuCodec stay Q8_0!
         if canon_name == "llm.text_embed.w" or canon_name.startswith("codec."):
             return qio.QT_Q8_0_G32
         li, role = parse_audar_canon_llm_layer(canon_name)
         if li is None or not role.startswith("mlp."):
             return qio.QT_Q8_0_G32
+        target_low_qt = (
+            qio.QT_Q5_0_4X4 if quant_profile == "mixed_midffn_q5_4x4"
+            else (qio.QT_Q5_0_G32 if quant_profile == "mixed_midffn_q5" else qio.QT_Q4_0_G32)
+        )
         if q4_tensor_names is not None:
-            return qio.QT_Q4_0_G32 if canon_name in set(q4_tensor_names) else qio.QT_Q8_0_G32
+            return target_low_qt if canon_name in set(q4_tensor_names) else qio.QT_Q8_0_G32
         if q4_ffn_layers is not None:
             q4_set = set(int(x) for x in q4_ffn_layers)
             if quant_profile == "mixed_midffn_gateup" and role == "mlp.down.w":
                 return qio.QT_Q8_0_G32
-            return qio.QT_Q4_0_G32 if li in q4_set else qio.QT_Q8_0_G32
+            return target_low_qt if li in q4_set else qio.QT_Q8_0_G32
         b_k = 4 if quant_profile == "mixed_midffn_safe" else max(1, int(boundary_layers))
         n_l = max(1, int(llm_layers))
         in_mid = (li >= b_k) and (li < max(0, n_l - b_k))
         if quant_profile == "mixed_midffn_gateup":
-            return qio.QT_Q4_0_G32 if (in_mid and role in ("mlp.gate.w", "mlp.up.w")) else qio.QT_Q8_0_G32
-        if quant_profile in ("mixed_midffn", "mixed_midffn_safe"):
-            return qio.QT_Q4_0_G32 if (in_mid and role in ("mlp.gate.w", "mlp.up.w", "mlp.down.w")) else qio.QT_Q8_0_G32
+            return target_low_qt if (in_mid and role in ("mlp.gate.w", "mlp.up.w")) else qio.QT_Q8_0_G32
+        if quant_profile in ("mixed_midffn", "mixed_midffn_safe", "mixed_midffn_q5", "mixed_midffn_q5_4x4"):
+            return target_low_qt if (in_mid and role in ("mlp.gate.w", "mlp.up.w", "mlp.down.w")) else qio.QT_Q8_0_G32
         return qio.QT_Q8_0_G32
 
     # Default `q8_studio` (preserves explicit `--llm-qtype` / `--codec-qtype` CLI flags!)
@@ -752,10 +767,12 @@ def convert_audar_and_neucodec_state_dicts(
     # 6. Quantize, verify SQNR gate, & pack into Q4AU v1 (`model_kind = 4`)
     tensors_to_pack: List[Tuple[str, np.ndarray, int]] = []
     q8_2d_count = 0
+    q5_2d_count = 0
     q4_2d_count = 0
     m1_decode_bytes = 0
     m1_q8_baseline_bytes = 0
     q4_selected: List[str] = []
+    q5_selected: List[str] = []
     for ck in sorted(mapped.keys()):
         arr = mapped[ck]
         qt = select_audar_qtype(
@@ -773,6 +790,9 @@ def convert_audar_and_neucodec_state_dicts(
         if arr.ndim == 2 and ck != "codec.fsq_proj.w":
             if qt == qio.QT_Q8_0_G32:
                 q8_2d_count += 1
+            elif qt in (qio.QT_Q5_0_G32, qio.QT_Q5_0_4X4):
+                q5_2d_count += 1
+                q5_selected.append(ck)
             elif qt == qio.QT_Q4_0_G32:
                 q4_2d_count += 1
                 q4_selected.append(ck)
@@ -794,6 +814,7 @@ def convert_audar_and_neucodec_state_dicts(
             "quant_profile": quant_profile,
             "boundary_layers": eff_boundary_layers,
             "q8_2d_count": q8_2d_count,
+            "q5_2d_count": q5_2d_count,
             "q4_2d_count": q4_2d_count,
             "m1_decode_bytes": int(m1_decode_bytes),
             "m1_bw_reduction_pct": m1_bw_reduction_pct,
@@ -825,7 +846,14 @@ def convert_audar_and_neucodec_state_dicts(
         if t["sqnr_db"] is not None and len(t["shape"]) == 2
     ]
     mean_2d_sqnr = (sum(quant_sqnrs) / len(quant_sqnrs)) if quant_sqnrs else float("inf")
-    is_mixed_profile = quant_profile in ("mixed_midffn", "mixed_midffn_safe", "mixed_midffn_gateup", "mixed_sensitivity")
+    is_mixed_profile = quant_profile in (
+        "mixed_midffn",
+        "mixed_midffn_safe",
+        "mixed_midffn_gateup",
+        "mixed_midffn_q5",
+        "mixed_midffn_q5_4x4",
+        "mixed_sensitivity",
+    )
     gate_active = is_mixed_profile if enforce_sqnr_gate is None else bool(enforce_sqnr_gate)
     sqnr_gate_passed = (mean_2d_sqnr >= float(min_mean_sqnr_db))
     if gate_active and not sqnr_gate_passed:
@@ -841,7 +869,9 @@ def convert_audar_and_neucodec_state_dicts(
     rep["fsq_folded"] = True
     rep["quant_profile"] = quant_profile
     rep["q8_2d_count"] = q8_2d_count
+    rep["q5_2d_count"] = q5_2d_count
     rep["q4_2d_count"] = q4_2d_count
+    rep["q5_tensors"] = q5_selected
     rep["q4_tensors"] = q4_selected
     rep["m1_decode_bytes"] = int(m1_decode_bytes)
     rep["m1_q8_baseline_bytes"] = int(m1_q8_baseline_bytes)
@@ -1071,6 +1101,7 @@ def estimate_audar_tts_neucodec_bytes(
     m1_decode_b = 0
     m1_q8_baseline_b = 0
     q8_2d_tensors = 0
+    q5_2d_tensors = 0
     q4_2d_tensors = 0
     for name, shp in shapes:
         qt = select_audar_qtype(
@@ -1088,6 +1119,8 @@ def estimate_audar_tts_neucodec_bytes(
         if len(shp) == 2 and name != "codec.fsq_proj.w":
             if qt == qio.QT_Q8_0_G32:
                 q8_2d_tensors += 1
+            elif qt in (qio.QT_Q5_0_G32, qio.QT_Q5_0_4X4):
+                q5_2d_tensors += 1
             elif qt == qio.QT_Q4_0_G32:
                 q4_2d_tensors += 1
         if name == "llm.speech_head.w":
@@ -1114,6 +1147,7 @@ def estimate_audar_tts_neucodec_bytes(
         "prune_text_vocab": bool(prune_text_vocab),
         "n_tensors": len(shapes),
         "q8_2d_tensors": q8_2d_tensors,
+        "q5_2d_tensors": q5_2d_tensors,
         "q4_2d_tensors": q4_2d_tensors,
         "llm_mb": round(llm_b / 1e6, 2),
         "llm_speech_head_mb": round(speech_head_b / 1e6, 2),

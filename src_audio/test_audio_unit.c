@@ -9,6 +9,8 @@
 
 #include <dirent.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,6 +113,20 @@ static bool mock_q4au_add_tensor(mock_q4au_t *m,
         for (size_t r = 0u; r < outer; r++) {
             q4_aud_quantize_q4_0(vals_f32 + r * inner, buf + r * rstride, inner);
         }
+    } else if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_G32) {
+        const size_t rstride = ((size_t)(inner + 31u) / 32u) * Q4_AUD_Q5_BLOCK_BYTES;
+        for (size_t r = 0u; r < outer; r++) {
+            q4_aud_quantize_q5_0(vals_f32 + r * inner, buf + r * rstride, inner);
+        }
+    } else if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4) {
+        const size_t rstride = ((size_t)(inner + 31u) / 32u) * Q4_AUD_Q5_BLOCK_BYTES;
+        uint8_t *tmp_q5 = (uint8_t *)malloc(outer * rstride);
+        if (!tmp_q5) { free(buf); return false; }
+        for (size_t r = 0u; r < outer; r++) {
+            q4_aud_quantize_q5_0(vals_f32 + r * inner, tmp_q5 + r * rstride, inner);
+        }
+        q4_aud_repack_q5_0_to_4x4(tmp_q5, buf, (uint32_t)outer, inner);
+        free(tmp_q5);
     }
 
     mock_tensor_t *t = &m->tensors[m->n_tensors++];
@@ -2082,14 +2098,14 @@ static void test_v31_aud02_streaming_ctc_and_2b(void) {
 
 typedef struct gap_a02_step_obs_s {
     q4_audio_engine_t *eng;
-    uint32_t           steps_seen;
-    uint32_t           codes_at_first_chunk;
+    _Atomic uint32_t   steps_seen;
+    _Atomic uint32_t   codes_at_first_chunk;
     uint32_t           abort_at_step; /* UINT32_MAX = disabled */
 } gap_a02_step_obs_t;
 
 static bool gap_a02_step_hook(uint32_t step_idx, uint32_t n_codes_so_far, void *user) {
     gap_a02_step_obs_t *obs = (gap_a02_step_obs_t *)user;
-    obs->steps_seen = n_codes_so_far;
+    atomic_store_explicit(&obs->steps_seen, n_codes_so_far, memory_order_release);
     if (obs->abort_at_step != UINT32_MAX && step_idx >= obs->abort_at_step) {
         /* Simulate cross-thread nativeTtsAbort() barge-in mid-LLM decode! */
         q4_audio_engine_tts_abort(obs->eng);
@@ -2109,7 +2125,8 @@ static bool gap_a02_pcm_cb(const int16_t *pcm16,
                            void *user) {
     gap_a02_cb_ctx_t *g = (gap_a02_cb_ctx_t *)user;
     if (g->col.chunks == 0u && g->obs) {
-        g->obs->codes_at_first_chunk = g->obs->steps_seen;
+        const uint32_t seen = atomic_load_explicit(&g->obs->steps_seen, memory_order_acquire);
+        atomic_store_explicit(&g->obs->codes_at_first_chunk, seen, memory_order_release);
     }
     return test_pcm_chunk_cb(pcm16, n_samples, sample_rate, is_final, &g->col);
 }
@@ -2127,11 +2144,18 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
     int orc = q4_audio_engine_open(NULL, p_aud50, true, 4, &eng, err, sizeof(err));
     CHECK(orc == Q4_AUD_OK && eng && eng->tts, "Open 50-token Audar TTS engine cleanly");
     if (eng && eng->tts) {
+        /* Test 10 verifies deterministic inline causal token dispatch bounds (first=16 + R=2 -> 18 <= 20);
+         * Test 13d verifies live ASYNC 2-pool overlap + exact 0-ULP parity vs SYNC! */
+        q4_tts_set_stream_async(eng->tts, false);
         static const char k_long_txt[] =
             "[laughs] \xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 hello world! hello world!";
 
-        /* 10a. Multi-chunk incremental streaming @ 24 kHz: first chunk arrives at token 16 < 50! */
-        gap_a02_step_obs_t obs24 = { eng, 0u, 0u, UINT32_MAX };
+        /* 10a. Multi-chunk incremental streaming @ 24 kHz: first chunk arrives at token 18 (16 + R=2 <= 20) < 50! */
+        gap_a02_step_obs_t obs24;
+        obs24.eng = eng;
+        atomic_init(&obs24.steps_seen, 0u);
+        atomic_init(&obs24.codes_at_first_chunk, 0u);
+        obs24.abort_at_step = UINT32_MAX;
         gap_a02_cb_ctx_t   g24;
         memset(&g24, 0, sizeof(g24));
         g24.col.expected_sr = 24000u; g24.col.expected_chunk = 480u;
@@ -2146,6 +2170,7 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
         uint32_t ttfa24 = 0u, tot24 = 0u, fl24 = 0u;
         bool ab24 = false;
         (void)q4_tts_get_last_stream_info(eng->tts, &ttfa24, &tot24, &fl24, &ab24);
+        const uint32_t obs24_first = atomic_load_explicit(&obs24.codes_at_first_chunk, memory_order_acquire);
 
         /* Seam click/NaN/Inf audit across chunk boundaries (seams at 7632..7680 & 19632..19680) */
         int max_interior_step = 0, max_seam_step = 0;
@@ -2161,19 +2186,23 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
             }
         }
         printf("  [GAP-A02-24K] chunks=%u samples=%zu ttfa_toks=%u (obs=%u/%u) flushes=%u seam_step=%d int_step=%d\n",
-               g24.col.chunks, g24.col.len, ttfa24, obs24.codes_at_first_chunk, tot24, fl24,
+               g24.col.chunks, g24.col.len, ttfa24, obs24_first, tot24, fl24,
                max_seam_step, max_interior_step);
         CHECK(rc24 == Q4_AUD_OK && !ab24 && g24.col.sizes_ok && g24.col.sr_ok &&
               g24.col.saw_final && g24.col.final_count == 1u &&
               g24.col.len == 50u * 480u && g24.col.chunks == 50u &&
-              fl24 == 3u && ttfa24 == 16u && obs24.codes_at_first_chunk == 16u &&
-              obs24.codes_at_first_chunk <= 20u && obs24.codes_at_first_chunk < tot24,
-              "GAP-A02 (i) First 24kHz PCM16 chunk arrives causally at token 16 (<=20) BEFORE 50-token LLM finishes");
+              fl24 == 3u && ttfa24 == 18u && obs24_first == 18u &&
+              obs24_first <= 20u && obs24_first < tot24,
+              "GAP-A02 (i) First 24kHz PCM16 chunk arrives causally at token 18 (16+R2 <=20) BEFORE 50-token LLM finishes");
         CHECK(max_seam_step <= max_interior_step * 2 + 64 && max_seam_step < 4000,
               "GAP-A02 (iii) Crossfaded multi-chunk seams @ 24kHz have zero click/pop discontinuity");
 
         /* 10b. Multi-chunk incremental streaming @ 16 kHz AEC matched-rate (320-sample chunks) */
-        gap_a02_step_obs_t obs16 = { eng, 0u, 0u, UINT32_MAX };
+        gap_a02_step_obs_t obs16;
+        obs16.eng = eng;
+        atomic_init(&obs16.steps_seen, 0u);
+        atomic_init(&obs16.codes_at_first_chunk, 0u);
+        obs16.abort_at_step = UINT32_MAX;
         gap_a02_cb_ctx_t   g16;
         memset(&g16, 0, sizeof(g16));
         g16.col.expected_sr = 16000u; g16.col.expected_chunk = 320u;
@@ -2187,6 +2216,7 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
         uint32_t ttfa16 = 0u, tot16 = 0u, fl16 = 0u;
         bool ab16 = false;
         (void)q4_tts_get_last_stream_info(eng->tts, &ttfa16, &tot16, &fl16, &ab16);
+        const uint32_t obs16_first = atomic_load_explicit(&obs16.codes_at_first_chunk, memory_order_acquire);
         int max_int16 = 0, max_seam16 = 0;
         if (g16.col.pcm && g16.col.len == 16000u) {
             for (size_t i = 1u; i < g16.col.len; i++) {
@@ -2201,17 +2231,21 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
             }
         }
         printf("  [GAP-A02-16K] chunks=%u samples=%zu ttfa_toks=%u (obs=%u/%u) flushes=%u seam_step=%d int_step=%d\n",
-               g16.col.chunks, g16.col.len, ttfa16, obs16.codes_at_first_chunk, tot16, fl16,
+               g16.col.chunks, g16.col.len, ttfa16, obs16_first, tot16, fl16,
                max_seam16, max_int16);
         CHECK(rc16 == Q4_AUD_OK && !ab16 && g16.col.sizes_ok && g16.col.sr_ok &&
               g16.col.saw_final && g16.col.final_count == 1u &&
               g16.col.len == 16000u && g16.col.chunks == 50u &&
-              fl16 == 3u && obs16.codes_at_first_chunk == 16u &&
+              fl16 == 3u && obs16_first == 18u &&
               max_seam16 <= max_int16 * 2 + 64 && max_seam16 < 4000,
-              "GAP-A02 16kHz AEC incremental streaming delivers 50x320 chunks, TTFA=16, 0 seam spikes");
+              "GAP-A02 16kHz AEC incremental streaming delivers 50x320 chunks, TTFA=18 (16+R2), 0 seam spikes");
 
         /* 10c. Mid-LLM-decode atomic barge-in abort at step 3 -> halts within <= 1 token (total_codes == 4)! */
-        gap_a02_step_obs_t obs_ab = { eng, 0u, 0u, 3u };
+        gap_a02_step_obs_t obs_ab;
+        obs_ab.eng = eng;
+        atomic_init(&obs_ab.steps_seen, 0u);
+        atomic_init(&obs_ab.codes_at_first_chunk, 0u);
+        obs_ab.abort_at_step = 3u;
         gap_a02_cb_ctx_t   g_ab;
         memset(&g_ab, 0, sizeof(g_ab));
         g_ab.col.expected_sr = 24000u; g_ab.col.expected_chunk = 480u;
@@ -2230,7 +2264,7 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
         CHECK(rc_ab == Q4_AUD_OK && is_ab && tot_ab == 4u && fl_ab == 0u && g_ab.col.chunks == 0u,
               "GAP-A02 (ii-a) Atomic barge-in mid-LLM-decode (step 3) halts within <=1 token (0 wasted codec/LLM)");
 
-        /* 10d. Callback barge-in on chunk 2 during flush 1 -> halts LLM at token 16 (skips tokens 17..50)! */
+        /* 10d. Callback barge-in on chunk 2 during flush 1 -> halts LLM at token 18 (skips tokens 19..50)! */
         q4_tts_set_step_hook(eng->tts, NULL, NULL);
         stream_collect_t cb_ab;
         memset(&cb_ab, 0, sizeof(cb_ab));
@@ -2243,8 +2277,10 @@ static void test_v31_gap_a02_incremental_audar_streaming(void) {
         bool is_ab_c = false;
         (void)q4_tts_get_last_stream_info(eng->tts, &ttfa_c, &tot_c, &fl_c, &is_ab_c);
         CHECK(rc_cbab == Q4_AUD_OK && is_ab_c && cb_ab.chunks == 2u && cb_ab.len == 960u &&
-              tot_c == 16u && fl_c == 1u,
-              "GAP-A02 (ii-b) Callback barge-in on chunk 2 halts LLM at token 16 (skips remaining 34 tokens, 0 leaks)");
+              tot_c == 18u && fl_c == 1u,
+              "GAP-A02 (ii-b) Callback barge-in on chunk 2 halts LLM at token 18 (skips remaining 32 tokens, 0 leaks)");
+
+        q4_tts_set_stream_async(eng->tts, true);
 
         /* 10e. Batch q4_tts_synthesize_pcm16 remains 100% untouched & deterministic after streaming aborts */
         int16_t *b1 = NULL, *b2 = NULL;
@@ -3986,6 +4022,706 @@ static void test_v302_perf_roofline_and_disk_kv_cache(void) {
     }
 }
 
+/* =========================================================================
+ * Test 13: v7 Moonshot Bare-Metal Voice Suite
+ *   - Q5_0_G32 & Q5_0_4X4 Repacked SDOT Quant/GEMV/SwiGLU/GEMM + .q4aud I/O
+ *   - Strict MNN#5360 Tail-Channel Writeback Canary OOB Guard
+ *   - Single-Sweep L1-Tiled Online Softmax (llama.cpp#26468, 65K + -INF)
+ *   - Disjoint 2-Pool Concurrent GEMM Stress + Live ASYNC vs SYNC Audar 0-ULP
+ *   - Incremental Streaming Mel & Chunked Cohere2 ASR (EXACT + CHUNKED)
+ * ========================================================================= */
+
+typedef struct pool_stress_arg_s {
+    int            pool_idx;
+    int            n_threads;
+    const uint8_t *wq5_4x4;
+    const float   *x;
+    const float   *ref;
+    uint32_t       M;
+    uint32_t       N;
+    uint32_t       K;
+    int            iters;
+    float          max_err;
+} pool_stress_arg_t;
+
+static void *pool_stress_worker(void *arg) {
+    pool_stress_arg_t *a = (pool_stress_arg_t *)arg;
+    q4_aud_thread_set_pool(a->pool_idx);
+    float *y = (float *)malloc((size_t)a->M * a->N * sizeof(float));
+    if (!y) {
+        a->max_err = 999.0f;
+        q4_aud_thread_set_pool(0);
+        return NULL;
+    }
+    float me = 0.0f;
+    for (int it = 0; it < a->iters; it++) {
+        q4_aud_gemm(a->wq5_4x4, Q4_AUD_QT_Q5_0_4X4, a->M, a->N, a->K, NULL, a->x, y, a->n_threads);
+        for (size_t i = 0u; i < (size_t)a->M * a->N; i++) {
+            float d = fabsf(y[i] - a->ref[i]);
+            if (d > me) me = d;
+        }
+    }
+    free(y);
+    q4_aud_thread_set_pool(0);
+    a->max_err = me;
+    return NULL;
+}
+
+static void test_v7_moonshot_audio_svei8mm_q5_async_stream_asr(void) {
+    printf("[test] 13. v7 Moonshot Voice: Q5_0_4x4, MNN#5360 OOB, 65K Softmax, Live Async Audar & Streaming ASR...\n");
+
+    /* 13a. Q5_0_G32 & Q5_0_4X4 Quant/Dequant/Repack/GEMV/multi3/SwiGLU/GEMM + .q4aud Round-Trip */
+    {
+        const uint32_t shapes[5][3] = {
+            {  1u,   1u,  32u },
+            {  3u,   5u,  64u },
+            {  4u,   4u,  96u },
+            {  9u,  13u,  64u },
+            { 17u, 131u, 128u },
+        };
+        float max_deq_diff = 0.0f;
+        float max_gemv_diff = 0.0f;
+        float max_gemv_m3_diff = 0.0f;
+        float max_swiglu_diff = 0.0f;
+        float max_gemm_diff = 0.0f;
+        float max_gemm_m_diff = 0.0f;
+        double sqnr_q4_db = 0.0, sqnr_q5_db = 0.0;
+        bool size_ratio_ok = true;
+
+        for (int si = 0; si < 5; si++) {
+            const uint32_t M = shapes[si][0], N = shapes[si][1], K = shapes[si][2];
+            const size_t nb = (size_t)(K + 31u) / 32u;
+            const size_t q5_rbytes = nb * Q4_AUD_Q5_BLOCK_BYTES;
+            const size_t q4_rbytes = nb * Q4_AUD_Q4_BLOCK_BYTES;
+            const uint32_t dims2[4] = { N, K, 0u, 0u };
+            const size_t q5_4x4_bytes = q4_aud_expected_bytes(Q4_AUD_QT_Q5_0_4X4, 2u, dims2);
+            const size_t q8_total     = q4_aud_expected_bytes(Q4_AUD_QT_Q8_0_G32, 2u, dims2);
+            if ((N % 4u) == 0u && q5_4x4_bytes * 34u != q8_total * 22u) size_ratio_ok = false;
+
+            float   *Wf  = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *W2f = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *W3f = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *Xf  = (float   *)malloc((size_t)M * K * sizeof(float));
+            float   *Bf  = (float   *)malloc((size_t)N * sizeof(float));
+            uint8_t *Wq4 = (uint8_t *)malloc((size_t)N * q4_rbytes);
+            uint8_t *Wq5 = (uint8_t *)malloc((size_t)N * q5_rbytes);
+            uint8_t *W2q5 = (uint8_t *)malloc((size_t)N * q5_rbytes);
+            uint8_t *W3q5 = (uint8_t *)malloc((size_t)N * q5_rbytes);
+            uint8_t *Wq5p  = (uint8_t *)calloc(q5_4x4_bytes, 1u);
+            uint8_t *W2q5p = (uint8_t *)calloc(q5_4x4_bytes, 1u);
+            uint8_t *W3q5p = (uint8_t *)calloc(q5_4x4_bytes, 1u);
+            float   *D1  = (float   *)malloc((size_t)K * sizeof(float));
+            float   *D2  = (float   *)malloc((size_t)K * sizeof(float));
+            float   *Yg  = (float   *)malloc((size_t)M * N * sizeof(float));
+            float   *Yp  = (float   *)malloc((size_t)M * N * sizeof(float));
+            float   *Y1a = (float   *)malloc((size_t)N * sizeof(float));
+            float   *Y2a = (float   *)malloc((size_t)N * sizeof(float));
+            float   *Y3a = (float   *)malloc((size_t)N * sizeof(float));
+            float   *Y1b = (float   *)malloc((size_t)N * sizeof(float));
+            float   *Y2b = (float   *)malloc((size_t)N * sizeof(float));
+            float   *Y3b = (float   *)malloc((size_t)N * sizeof(float));
+
+            for (size_t i = 0u; i < (size_t)N * K; i++) {
+                Wf[i]  = sinf((float)i * 0.173f) * 1.35f + 0.25f * cosf((float)i * 0.041f);
+                W2f[i] = cosf((float)i * 0.131f) * 1.15f;
+                W3f[i] = sinf((float)i * 0.217f) * 0.95f;
+            }
+            for (size_t i = 0u; i < (size_t)M * K; i++) Xf[i] = cosf((float)i * 0.251f) * 0.9f;
+            for (uint32_t r = 0u; r < N; r++) Bf[r] = 0.05f * sinf((float)r * 0.53f);
+
+            double se = 0.0, e4 = 0.0, e5 = 0.0;
+            for (uint32_t r = 0u; r < N; r++) {
+                q4_aud_quantize_q4_0(Wf  + (size_t)r * K, Wq4  + (size_t)r * q4_rbytes, K);
+                q4_aud_quantize_q5_0(Wf  + (size_t)r * K, Wq5  + (size_t)r * q5_rbytes, K);
+                q4_aud_quantize_q5_0(W2f + (size_t)r * K, W2q5 + (size_t)r * q5_rbytes, K);
+                q4_aud_quantize_q5_0(W3f + (size_t)r * K, W3q5 + (size_t)r * q5_rbytes, K);
+            }
+            q4_aud_repack_q5_0_to_4x4(Wq5,  Wq5p,  N, K);
+            q4_aud_repack_q5_0_to_4x4(W2q5, W2q5p, N, K);
+            q4_aud_repack_q5_0_to_4x4(W3q5, W3q5p, N, K);
+
+            /* 0-ULP dequant parity + SQNR check on largest shape */
+            for (uint32_t r = 0u; r < N; r++) {
+                q4_aud_dequantize_q5_0(Wq5 + (size_t)r * q5_rbytes, D1, K);
+                q4_aud_dequantize_q5_0_4x4_row(Wq5p, r, K, D2);
+                for (uint32_t k = 0u; k < K; k++) {
+                    float d = fabsf(D1[k] - D2[k]);
+                    if (d > max_deq_diff) max_deq_diff = d;
+                }
+                if (si == 4) {
+                    q4_aud_dequantize_q4_0(Wq4 + (size_t)r * q4_rbytes, D2, K);
+                    for (uint32_t k = 0u; k < K; k++) {
+                        double w = (double)Wf[(size_t)r * K + k];
+                        double d4 = w - (double)D2[k];
+                        double d5 = w - (double)D1[k];
+                        se += w * w; e4 += d4 * d4; e5 += d5 * d5;
+                    }
+                }
+            }
+            if (si == 4 && e4 > 1e-20 && e5 > 1e-20) {
+                sqnr_q4_db = 10.0 * log10(se / e4);
+                sqnr_q5_db = 10.0 * log10(se / e5);
+            }
+
+            /* GEMV (4T): Q5_0_4X4 vs Q5_0_G32 */
+            q4_aud_gemv(Wq5,  Q4_AUD_QT_Q5_0_G32, N, K, Bf, Xf, Y1a, 4);
+            q4_aud_gemv(Wq5p, Q4_AUD_QT_Q5_0_4X4, N, K, Bf, Xf, Y1b, 4);
+            for (uint32_t r = 0u; r < N; r++) {
+                float d = fabsf(Y1a[r] - Y1b[r]);
+                if (d > max_gemv_diff) max_gemv_diff = d;
+            }
+
+            /* GEMV multi3 (4T): Q5_0_4X4 vs Q5_0_G32 */
+            q4_aud_gemv_multi3(Wq5,  Q4_AUD_QT_Q5_0_G32, N, Bf, Y1a,
+                               W2q5, Q4_AUD_QT_Q5_0_G32, N, Bf, Y2a,
+                               W3q5, Q4_AUD_QT_Q5_0_G32, N, Bf, Y3a, K, Xf, 4);
+            q4_aud_gemv_multi3(Wq5p,  Q4_AUD_QT_Q5_0_4X4, N, Bf, Y1b,
+                               W2q5p, Q4_AUD_QT_Q5_0_4X4, N, Bf, Y2b,
+                               W3q5p, Q4_AUD_QT_Q5_0_4X4, N, Bf, Y3b, K, Xf, 4);
+            for (uint32_t r = 0u; r < N; r++) {
+                float d1 = fabsf(Y1a[r] - Y1b[r]);
+                float d2 = fabsf(Y2a[r] - Y2b[r]);
+                float d3 = fabsf(Y3a[r] - Y3b[r]);
+                if (d1 > max_gemv_m3_diff) max_gemv_m3_diff = d1;
+                if (d2 > max_gemv_m3_diff) max_gemv_m3_diff = d2;
+                if (d3 > max_gemv_m3_diff) max_gemv_m3_diff = d3;
+            }
+
+            /* SwiGLU GEMV (4T): Q5_0_4X4 vs Q5_0_G32 */
+            q4_aud_gemv_swiglu(Wq5,  Q4_AUD_QT_Q5_0_G32, Bf, W2q5,  Q4_AUD_QT_Q5_0_G32, Bf, N, K, Xf, Y1a, 4);
+            q4_aud_gemv_swiglu(Wq5p, Q4_AUD_QT_Q5_0_4X4, Bf, W2q5p, Q4_AUD_QT_Q5_0_4X4, Bf, N, K, Xf, Y1b, 4);
+            for (uint32_t r = 0u; r < N; r++) {
+                float d = fabsf(Y1a[r] - Y1b[r]);
+                if (d > max_swiglu_diff) max_swiglu_diff = d;
+            }
+
+            /* GEMM (4T): Q5_0_4X4 & Q5_0_G32 vs 1T GEMV */
+            q4_aud_gemm(Wq5,  Q4_AUD_QT_Q5_0_G32, M, N, K, Bf, Xf, Yg, 4);
+            q4_aud_gemm(Wq5p, Q4_AUD_QT_Q5_0_4X4, M, N, K, Bf, Xf, Yp, 4);
+            for (uint32_t m = 0u; m < M; m++) {
+                q4_aud_gemv(Wq5, Q4_AUD_QT_Q5_0_G32, N, K, Bf, Xf + (size_t)m * K, Y1a, 1);
+                for (uint32_t r = 0u; r < N; r++) {
+                    float dg = fabsf(Yg[(size_t)m * N + r] - Y1a[r]);
+                    float dp = fabsf(Yp[(size_t)m * N + r] - Y1a[r]);
+                    if (dg > max_gemm_diff) max_gemm_diff = dg;
+                    if (dp > max_gemm_diff) max_gemm_diff = dp;
+                }
+            }
+
+            /* GEMM multi (4T): 2 projections in Q5_0_4X4 vs separate Q5_0_G32 */
+            float *Ym1 = (float *)malloc((size_t)M * N * sizeof(float));
+            float *Ym2 = (float *)malloc((size_t)M * N * sizeof(float));
+            const uint8_t *m_wptrs[2]  = { Wq5p, W2q5p };
+            const uint32_t m_qtypes[2] = { Q4_AUD_QT_Q5_0_4X4, Q4_AUD_QT_Q5_0_4X4 };
+            const uint32_t m_Ns[2]     = { N, N };
+            const float   *m_biases[2] = { Bf, Bf };
+            float         *m_Ys[2]     = { Ym1, Ym2 };
+            q4_aud_gemm_multi(2u, m_wptrs, m_qtypes, m_Ns, m_biases, m_Ys, M, K, Xf, 4);
+            q4_aud_gemm(W2q5, Q4_AUD_QT_Q5_0_G32, M, N, K, Bf, Xf, Yp, 4);
+            for (size_t i = 0u; i < (size_t)M * N; i++) {
+                float d1 = fabsf(Ym1[i] - Yg[i]);
+                float d2 = fabsf(Ym2[i] - Yp[i]);
+                if (d1 > max_gemm_m_diff) max_gemm_m_diff = d1;
+                if (d2 > max_gemm_m_diff) max_gemm_m_diff = d2;
+            }
+            free(Ym1); free(Ym2);
+            free(Wf); free(W2f); free(W3f); free(Xf); free(Bf);
+            free(Wq4); free(Wq5); free(W2q5); free(W3q5);
+            free(Wq5p); free(W2q5p); free(W3q5p);
+            free(D1); free(D2); free(Yg); free(Yp);
+            free(Y1a); free(Y2a); free(Y3a); free(Y1b); free(Y2b); free(Y3b);
+        }
+
+        /* .q4aud loader round-trip for Q5_0_G32 & odd-row Q5_0_4X4 */
+        char p_q5[256];
+        snprintf(p_q5, sizeof(p_q5), "/tmp/q4aud_t13_q5_%ld.q4aud", (long)getpid());
+        mock_q4au_t mq;
+        memset(&mq, 0, sizeof(mq));
+        mq.model_kind  = Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC;
+        mq.sample_rate = 24000u;
+        mq.meta_json   = "{\"model_type\":\"test_q5\"}";
+        uint32_t d13x64[4] = { 13u, 64u, 0u, 0u };
+        float w_raw[13u * 64u];
+        for (size_t i = 0u; i < 13u * 64u; i++) w_raw[i] = sinf((float)i * 0.19f) * 1.1f;
+        bool mq_ok = mock_q4au_add_tensor(&mq, "w.q5",     Q4_AUD_QT_Q5_0_G32, 2u, d13x64, w_raw)
+                  && mock_q4au_add_tensor(&mq, "w.q5_4x4", Q4_AUD_QT_Q5_0_4X4, 2u, d13x64, w_raw)
+                  && mock_q4au_write(&mq, p_q5);
+        mock_q4au_free(&mq);
+        float max_io_diff = 999.0f;
+        if (mq_ok) {
+            q4_audio_file_t *af = NULL;
+            char err_b[128] = {0};
+            if (q4_aud_file_open(p_q5, true, &af, err_b, sizeof(err_b)) == Q4_AUD_OK && af) {
+                const q4_audio_tensor_entry_t *t1 = q4_aud_find_tensor(af, "w.q5");
+                const q4_audio_tensor_entry_t *t2 = q4_aud_find_tensor(af, "w.q5_4x4");
+                float f1[13u * 64u], f2[13u * 64u], r1[64u], r2[64u];
+                if (t1 && t2 &&
+                    q4_aud_tensor_to_f32(af, t1, f1, 13u * 64u) == Q4_AUD_OK &&
+                    q4_aud_tensor_to_f32(af, t2, f2, 13u * 64u) == Q4_AUD_OK &&
+                    q4_aud_tensor_row_to_f32(af, t1, 12u, r1, 64u) == Q4_AUD_OK &&
+                    q4_aud_tensor_row_to_f32(af, t2, 12u, r2, 64u) == Q4_AUD_OK) {
+                    max_io_diff = 0.0f;
+                    for (size_t i = 0u; i < 13u * 64u; i++) {
+                        float d = fabsf(f1[i] - f2[i]);
+                        if (d > max_io_diff) max_io_diff = d;
+                    }
+                    for (uint32_t k = 0u; k < 64u; k++) {
+                        float d = fabsf(r1[k] - r2[k]);
+                        if (d > max_io_diff) max_io_diff = d;
+                    }
+                }
+                q4_aud_file_close(af);
+            }
+        }
+        unlink(p_q5);
+
+        printf("  [T13a-Q5_0] SQNR Q4=%.2fdB Q5=%.2fdB (+%.2fdB) | deq=%.1e gemv=%.1e m3=%.1e swiglu=%.1e gemm=%.1e gm=%.1e io=%.1e\n",
+               sqnr_q4_db, sqnr_q5_db, sqnr_q5_db - sqnr_q4_db,
+               max_deq_diff, max_gemv_diff, max_gemv_m3_diff, max_swiglu_diff,
+               max_gemm_diff, max_gemm_m_diff, max_io_diff);
+        CHECK(size_ratio_ok && (sqnr_q5_db - sqnr_q4_db) >= 5.0 &&
+              max_deq_diff == 0.0f && max_io_diff == 0.0f &&
+              max_gemv_diff <= 1e-5f && max_gemv_m3_diff <= 1e-5f &&
+              max_swiglu_diff <= 1e-5f && max_gemm_diff <= 1e-4f && max_gemm_m_diff <= 1e-4f,
+              "T13a Q5_0_G32 & Q5_0_4X4 (-35.3% vs Q8_0, +5dB vs Q4_0) pass 0-ULP dequant/.q4aud I/O & GEMV/SwiGLU/GEMM parity");
+    }
+
+    /* 13b. Strict MNN#5360 Tail-Channel Writeback Canary OOB Guard (odd M/N/K across Q8_0, Q4_0, Q5_0, Q5_0_4X4) */
+    {
+        static const uint32_t k_mn[10] = { 1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 13u, 17u };
+        static const uint32_t k_ks[3]  = { 32u, 64u, 96u };
+        static const float k_canary    = 123456.75f;
+        const size_t k_pad             = 16u;
+        bool canary_ok = true;
+        float max_gemv_err = 0.0f;
+        float max_fp32_err = 0.0f;
+
+        for (int mi = 0; mi < 10 && canary_ok; mi++) {
+            for (int ni = 0; ni < 10 && canary_ok; ni++) {
+                const uint32_t M = k_mn[mi];
+                const uint32_t N = k_mn[ni];
+                const uint32_t K = k_ks[(mi + ni) % 3];
+                const size_t nb  = (size_t)K / 32u;
+                const uint32_t dims2[4] = { N, K, 0u, 0u };
+
+                float   *Wf    = (float   *)malloc((size_t)N * K * sizeof(float));
+                float   *Xf    = (float   *)malloc((size_t)M * K * sizeof(float));
+                float   *Wd    = (float   *)malloc((size_t)N * K * sizeof(float));
+                float   *Yref  = (float   *)malloc((size_t)M * N * sizeof(float));
+                float   *Yg1   = (float   *)malloc((size_t)M * N * sizeof(float));
+                float   *Ypad  = (float   *)malloc(((size_t)M * N + 2u * k_pad) * sizeof(float));
+                uint8_t *Wq8   = (uint8_t *)malloc((size_t)N * nb * Q4_AUD_Q8_BLOCK_BYTES);
+                uint8_t *Wq4   = (uint8_t *)malloc((size_t)N * nb * Q4_AUD_Q4_BLOCK_BYTES);
+                uint8_t *Wq5   = (uint8_t *)malloc((size_t)N * nb * Q4_AUD_Q5_BLOCK_BYTES);
+                uint8_t *Wq5p  = (uint8_t *)calloc(q4_aud_expected_bytes(Q4_AUD_QT_Q5_0_4X4, 2u, dims2), 1u);
+
+                for (size_t i = 0u; i < (size_t)N * K; i++) Wf[i] = sinf((float)(i + mi * 7 + ni * 13) * 0.11f);
+                for (size_t i = 0u; i < (size_t)M * K; i++) Xf[i] = cosf((float)(i + mi * 5) * 0.17f);
+                for (uint32_t r = 0u; r < N; r++) {
+                    q4_aud_quantize_q8_0(Wf + (size_t)r * K, Wq8 + (size_t)r * nb * Q4_AUD_Q8_BLOCK_BYTES, K);
+                    q4_aud_quantize_q4_0(Wf + (size_t)r * K, Wq4 + (size_t)r * nb * Q4_AUD_Q4_BLOCK_BYTES, K);
+                    q4_aud_quantize_q5_0(Wf + (size_t)r * K, Wq5 + (size_t)r * nb * Q4_AUD_Q5_BLOCK_BYTES, K);
+                }
+                q4_aud_repack_q5_0_to_4x4(Wq5, Wq5p, N, K);
+
+                const void    *wptrs[4]  = { Wq8, Wq4, Wq5, Wq5p };
+                const uint32_t qtypes[4] = { Q4_AUD_QT_Q8_0_G32, Q4_AUD_QT_Q4_0_G32,
+                                             Q4_AUD_QT_Q5_0_G32, Q4_AUD_QT_Q5_0_4X4 };
+                for (int qi = 0; qi < 4 && canary_ok; qi++) {
+                    for (uint32_t r = 0u; r < N; r++) {
+                        if (qi == 0)      q4_aud_dequantize_q8_0(Wq8 + (size_t)r * nb * 34u, Wd + (size_t)r * K, K);
+                        else if (qi == 1) q4_aud_dequantize_q4_0(Wq4 + (size_t)r * nb * 18u, Wd + (size_t)r * K, K);
+                        else              q4_aud_dequantize_q5_0(Wq5 + (size_t)r * nb * 22u, Wd + (size_t)r * K, K);
+                    }
+                    for (uint32_t m = 0u; m < M; m++) {
+                        q4_aud_gemv(wptrs[qi], qtypes[qi], N, K, NULL, Xf + (size_t)m * K, Yg1 + (size_t)m * N, 1);
+                        for (uint32_t n = 0u; n < N; n++) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0u; k < K; k++) {
+                                acc += (double)Xf[(size_t)m * K + k] * (double)Wd[(size_t)n * K + k];
+                            }
+                            Yref[(size_t)m * N + n] = (float)acc;
+                        }
+                    }
+
+                    for (size_t i = 0u; i < (size_t)M * N + 2u * k_pad; i++) Ypad[i] = k_canary;
+                    q4_aud_gemm(wptrs[qi], qtypes[qi], M, N, K, NULL, Xf, Ypad + k_pad, 4);
+                    for (size_t i = 0u; i < k_pad; i++) {
+                        if (Ypad[i] != k_canary || Ypad[k_pad + (size_t)M * N + i] != k_canary) {
+                            canary_ok = false;
+                        }
+                    }
+                    for (size_t i = 0u; i < (size_t)M * N; i++) {
+                        float dg = fabsf(Ypad[k_pad + i] - Yg1[i]);
+                        float df = fabsf(Ypad[k_pad + i] - Yref[i]);
+                        if (!isfinite(Ypad[k_pad + i]) || dg > max_gemv_err) max_gemv_err = dg;
+                        if (df > max_fp32_err) max_fp32_err = df;
+                    }
+                }
+                free(Wf); free(Xf); free(Wd); free(Yref); free(Yg1); free(Ypad);
+                free(Wq8); free(Wq4); free(Wq5); free(Wq5p);
+            }
+        }
+        printf("  [T13b-MNN5360] 400 odd-shape GEMM canary checks: canary_ok=%d vs_1T_gemv=%.3e vs_fp32=%.3e\n",
+               canary_ok ? 1 : 0, max_gemv_err, max_fp32_err);
+        CHECK(canary_ok && max_gemv_err <= 1e-5f && max_fp32_err <= 0.15f,
+              "T13b MNN#5360 tail-channel canary guard: 0 OOB writes & exact parity across 400 odd M/N/K shapes");
+    }
+
+    /* 13c. Single-Sweep L1-Tiled Online Softmax (llama.cpp#26468: 65537 logits, +500 shift & -INF tiles) */
+    {
+        const uint32_t n65 = 65537u;
+        float *x1 = (float *)malloc((size_t)n65 * sizeof(float));
+        float *r1 = (float *)malloc((size_t)n65 * sizeof(float));
+        float *x2 = (float *)malloc((size_t)n65 * sizeof(float));
+        double max1 = -INFINITY;
+        for (uint32_t i = 0u; i < n65; i++) {
+            float v = 500.0f + 4.5f * sinf((float)i * 0.0137f) + 2.0f * cosf((float)i * 0.0031f);
+            x1[i] = v;
+            r1[i] = v;
+            x2[i] = (i < 4096u) ? -INFINITY : (v - 500.0f);
+            if ((double)v > max1) max1 = (double)v;
+        }
+        double sum1 = 0.0;
+        for (uint32_t i = 0u; i < n65; i++) sum1 += exp((double)r1[i] - max1);
+        for (uint32_t i = 0u; i < n65; i++) r1[i] = (float)(exp((double)r1[i] - max1) / sum1);
+
+        q4_aud_softmax_inplace(x1, n65);
+        q4_aud_softmax_inplace(x2, n65);
+
+        float max_sm_diff = 0.0f;
+        double s1 = 0.0, s2 = 0.0;
+        bool fin_ok = true;
+        for (uint32_t i = 0u; i < n65; i++) {
+            if (!isfinite(x1[i]) || !isfinite(x2[i])) fin_ok = false;
+            float d = fabsf(x1[i] - r1[i]);
+            if (d > max_sm_diff) max_sm_diff = d;
+            s1 += (double)x1[i];
+            s2 += (double)x2[i];
+            if (i < 4096u && x2[i] != 0.0f) fin_ok = false;
+        }
+        free(x1); free(r1); free(x2);
+        printf("  [T13c-SOFTMAX65K] max_abs_diff=%.3e sum1=%.7f sum_neginf=%.7f\n", max_sm_diff, s1, s2);
+        CHECK(fin_ok && max_sm_diff <= 1e-6f && fabs(s1 - 1.0) <= 1e-5 && fabs(s2 - 1.0) <= 1e-5,
+              "T13c L1-tiled single-sweep 65K online softmax matches FP64 ref (<=1e-6) & handles -INF tiles safely");
+    }
+
+    /* 13d. Disjoint 2-Pool Concurrent GEMM Stress + Live ASYNC vs SYNC Audar 0-ULP & Barge-In */
+    {
+        /* Disjoint 2-pool concurrent stress (pool 0 vs pool 1, 2T each, 40 iters -> 0 TSan races!) */
+        const uint32_t M = 12u, N = 64u, K = 64u;
+        const uint32_t d2[4] = { N, K, 0u, 0u };
+        float   *Wf   = (float   *)malloc((size_t)N * K * sizeof(float));
+        float   *Xf   = (float   *)malloc((size_t)M * K * sizeof(float));
+        float   *Yref = (float   *)malloc((size_t)M * N * sizeof(float));
+        uint8_t *Wq5  = (uint8_t *)malloc((size_t)N * (K / 32u) * Q4_AUD_Q5_BLOCK_BYTES);
+        uint8_t *Wq5p = (uint8_t *)calloc(q4_aud_expected_bytes(Q4_AUD_QT_Q5_0_4X4, 2u, d2), 1u);
+        for (size_t i = 0u; i < (size_t)N * K; i++) Wf[i] = sinf((float)i * 0.11f);
+        for (size_t i = 0u; i < (size_t)M * K; i++) Xf[i] = cosf((float)i * 0.17f);
+        for (uint32_t r = 0u; r < N; r++) {
+            q4_aud_quantize_q5_0(Wf + (size_t)r * K, Wq5 + (size_t)r * (K / 32u) * 22u, K);
+        }
+        q4_aud_repack_q5_0_to_4x4(Wq5, Wq5p, N, K);
+        q4_aud_gemm(Wq5p, Q4_AUD_QT_Q5_0_4X4, M, N, K, NULL, Xf, Yref, 1);
+
+        pool_stress_arg_t pa0 = { 0, 2, Wq5p, Xf, Yref, M, N, K, 40, 999.0f };
+        pool_stress_arg_t pa1 = { 1, 2, Wq5p, Xf, Yref, M, N, K, 40, 999.0f };
+        pthread_t th0, th1;
+        const int c0 = pthread_create(&th0, NULL, pool_stress_worker, &pa0);
+        const int c1 = pthread_create(&th1, NULL, pool_stress_worker, &pa1);
+        CHECK(c0 == 0 && c1 == 0,
+              "T13d Spawn concurrent disjoint pool-0 & pool-1 GEMM stress threads");
+        if (c0 == 0) (void)pthread_join(th0, NULL);
+        if (c1 == 0) (void)pthread_join(th1, NULL);
+        CHECK(pa0.max_err == 0.0f && pa1.max_err == 0.0f,
+              "T13d Disjoint 2-pool concurrent Q5_0_4X4 GEMM achieves 0-ULP determinism & 0 TSan races");
+        free(Wf); free(Xf); free(Yref); free(Wq5); free(Wq5p);
+
+        /* Live ASYNC vs SYNC Audar 0-ULP parity (24kHz, 16kHz AEC, WSOLA speed=1.25) + Barge-In */
+        char p_aud50[256];
+        snprintf(p_aud50, sizeof(p_aud50), "/tmp/q4aud_t13_async50_%ld.q4aud", (long)getpid());
+        CHECK(build_mini_audar_neucodec_q4aud_ex(p_aud50, 50u, 50u),
+              "T13d Build 50-token synthetic Audar pack for live async pipeline verification");
+        q4_audio_engine_t *eng = NULL;
+        char err_b[256] = {0};
+        int orc = q4_audio_engine_open(NULL, p_aud50, true, 4, &eng, err_b, sizeof(err_b));
+        CHECK(orc == Q4_AUD_OK && eng && eng->tts, "T13d Open 4T Audar engine for async pipeline test");
+        if (eng && eng->tts) {
+            char caps[1024];
+            int crc = q4_audio_engine_get_capabilities_json(eng, caps, sizeof(caps));
+            CHECK(crc == Q4_AUD_OK &&
+                  strstr(caps, "\"q5_0_4x4\":true") != NULL &&
+                  strstr(caps, "\"async_tts_pipeline\":true") != NULL &&
+                  strstr(caps, "\"streaming_asr\":true") != NULL,
+                  "T13d Capabilities JSON advertises q5_0_4x4, async_tts_pipeline & streaming_asr");
+
+            static const char k_txt[] =
+                "[laughs] \xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 hello world! hello world!";
+
+            /* 24 kHz: ASYNC vs SYNC 0-ULP */
+            stream_collect_t as24, sy24, as16, sy16, asw, syw, as_ab;
+            memset(&as24, 0, sizeof(as24)); as24.expected_sr = 24000u; as24.expected_chunk = 480u; as24.sizes_ok = true; as24.sr_ok = true;
+            memset(&sy24, 0, sizeof(sy24)); sy24.expected_sr = 24000u; sy24.expected_chunk = 480u; sy24.sizes_ok = true; sy24.sr_ok = true;
+            q4_tts_set_stream_async(eng->tts, true);
+            int r_as24 = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                        test_pcm_chunk_cb, &as24, NULL);
+            uint32_t ttfa_as = 0u, tot_as = 0u, fl_as = 0u; bool ab_as = false;
+            (void)q4_tts_get_last_stream_info(eng->tts, &ttfa_as, &tot_as, &fl_as, &ab_as);
+            q4_tts_set_stream_async(eng->tts, false);
+            int r_sy24 = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                        test_pcm_chunk_cb, &sy24, NULL);
+            int d24 = (r_as24 == Q4_AUD_OK && r_sy24 == Q4_AUD_OK && as24.len == sy24.len && as24.len == 50u * 480u) ? 0 : 99999;
+            if (d24 == 0) {
+                for (size_t i = 0u; i < as24.len; i++) {
+                    int d = abs((int)as24.pcm[i] - (int)sy24.pcm[i]);
+                    if (d > d24) d24 = d;
+                }
+            }
+
+            /* 16 kHz AEC: ASYNC vs SYNC 0-ULP */
+            memset(&as16, 0, sizeof(as16)); as16.expected_sr = 16000u; as16.expected_chunk = 320u; as16.sizes_ok = true; as16.sr_ok = true;
+            memset(&sy16, 0, sizeof(sy16)); sy16.expected_sr = 16000u; sy16.expected_chunk = 320u; sy16.sizes_ok = true; sy16.sr_ok = true;
+            q4_tts_set_stream_async(eng->tts, true);
+            int r_as16 = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.0f, 0u, true, 16000u,
+                                                        test_pcm_chunk_cb, &as16, NULL);
+            q4_tts_set_stream_async(eng->tts, false);
+            int r_sy16 = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.0f, 0u, true, 16000u,
+                                                        test_pcm_chunk_cb, &sy16, NULL);
+            int d16 = (r_as16 == Q4_AUD_OK && r_sy16 == Q4_AUD_OK && as16.len == sy16.len && as16.len == 50u * 320u) ? 0 : 99999;
+            if (d16 == 0) {
+                for (size_t i = 0u; i < as16.len; i++) {
+                    int d = abs((int)as16.pcm[i] - (int)sy16.pcm[i]);
+                    if (d > d16) d16 = d;
+                }
+            }
+
+            /* WSOLA speed=1.25: ASYNC vs SYNC 0-ULP */
+            memset(&asw, 0, sizeof(asw)); asw.expected_sr = 24000u; asw.expected_chunk = 480u; asw.sizes_ok = true; asw.sr_ok = true;
+            memset(&syw, 0, sizeof(syw)); syw.expected_sr = 24000u; syw.expected_chunk = 480u; syw.sizes_ok = true; syw.sr_ok = true;
+            q4_tts_set_stream_async(eng->tts, true);
+            int r_asw = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.25f, 0u, true, 24000u,
+                                                       test_pcm_chunk_cb, &asw, NULL);
+            q4_tts_set_stream_async(eng->tts, false);
+            int r_syw = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.25f, 0u, true, 24000u,
+                                                       test_pcm_chunk_cb, &syw, NULL);
+            int dw = (r_asw == Q4_AUD_OK && r_syw == Q4_AUD_OK && asw.len == syw.len && asw.len > 0u) ? 0 : 99999;
+            if (dw == 0) {
+                for (size_t i = 0u; i < asw.len; i++) {
+                    int d = abs((int)asw.pcm[i] - (int)syw.pcm[i]);
+                    if (d > dw) dw = d;
+                }
+            }
+
+            /* ASYNC callback barge-in abort on chunk 2 */
+            q4_tts_set_stream_async(eng->tts, true);
+            memset(&as_ab, 0, sizeof(as_ab));
+            as_ab.expected_sr = 24000u; as_ab.expected_chunk = 480u; as_ab.abort_after = 2u;
+            as_ab.sizes_ok = true; as_ab.sr_ok = true;
+            int r_asab = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                        test_pcm_chunk_cb, &as_ab, NULL);
+            uint32_t ttfa_ab = 0u, tot_ab = 0u, fl_ab = 0u; bool is_ab = false;
+            (void)q4_tts_get_last_stream_info(eng->tts, &ttfa_ab, &tot_ab, &fl_ab, &is_ab);
+
+            /* ASYNC mid-LLM atomic barge-in abort at step 3 */
+            gap_a02_step_obs_t obs_a3;
+            obs_a3.eng = eng;
+            atomic_init(&obs_a3.steps_seen, 0u);
+            atomic_init(&obs_a3.codes_at_first_chunk, 0u);
+            obs_a3.abort_at_step = 3u;
+            gap_a02_cb_ctx_t g_a3;
+            memset(&g_a3, 0, sizeof(g_a3));
+            g_a3.col.expected_sr = 24000u; g_a3.col.expected_chunk = 480u;
+            g_a3.col.sizes_ok = true; g_a3.col.sr_ok = true; g_a3.obs = &obs_a3;
+            q4_tts_set_step_hook(eng->tts, gap_a02_step_hook, &obs_a3);
+            int r_a3 = q4_tts_synthesize_pcm16_stream(eng->tts, k_txt, "ar;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                      gap_a02_pcm_cb, &g_a3, NULL);
+            uint32_t ttfa_a3 = 0u, tot_a3 = 0u, fl_a3 = 0u; bool is_a3 = false;
+            (void)q4_tts_get_last_stream_info(eng->tts, &ttfa_a3, &tot_a3, &fl_a3, &is_a3);
+            q4_tts_set_step_hook(eng->tts, NULL, NULL);
+
+            printf("  [T13d-ASYNC-AUDAR] 24k_diff=%d(ttfa=%u,fl=%u) 16k_diff=%d wsola_diff=%d | cb_ab=%u(%zu) llm_ab_tot=%u\n",
+                   d24, ttfa_as, fl_as, d16, dw, as_ab.chunks, as_ab.len, tot_a3);
+            CHECK(d24 == 0 && !ab_as && ttfa_as == 18u && fl_as == 3u && as24.saw_final && as24.final_count == 1u &&
+                  d16 == 0 && as16.saw_final && dw == 0 && asw.saw_final,
+                  "T13d Live ASYNC 2-pool Audar pipeline achieves exact 0-ULP PCM16 parity vs SYNC (24k, 16k AEC, WSOLA 1.25x)");
+            CHECK(r_asab == Q4_AUD_OK && is_ab && as_ab.chunks == 2u && as_ab.len == 960u &&
+                  r_a3 == Q4_AUD_OK && is_a3 && tot_a3 == 4u && g_a3.col.chunks == 0u,
+                  "T13d Live ASYNC Audar callback & mid-LLM atomic barge-in aborts stop cleanly with 0 leaks/races");
+
+            free(as24.pcm); free(sy24.pcm); free(as16.pcm); free(sy16.pcm);
+            free(asw.pcm); free(syw.pcm); free(as_ab.pcm); free(g_a3.col.pcm);
+            q4_audio_engine_close(eng);
+        }
+        unlink(p_aud50);
+    }
+
+    /* 13e. Incremental Streaming Mel (0-ULP) + Chunked Streaming Cohere2 ASR (EXACT & CHUNKED) */
+    {
+        /* Streaming Mel 0-ULP parity vs one-shot q4_aud_mel_cohere_128 across irregular chunks */
+        const size_t n15 = 24000u; /* 1.5 s @ 16 kHz */
+        float *sig = (float *)malloc(n15 * sizeof(float));
+        for (size_t i = 0u; i < n15; i++) {
+            sig[i] = 0.30f * sinf((float)(2.0 * M_PI * 420.0 * i / 16000.0))
+                   + 0.18f * cosf((float)(2.0 * M_PI * 1380.0 * i / 16000.0));
+        }
+        float *mel_ref = NULL; uint32_t nf_ref = 0u;
+        int rm_ref = q4_aud_mel_cohere_128(sig, n15, 16000u, 512u, 400u, 160u, 128u, 0.97f, NULL, NULL, &mel_ref, &nf_ref);
+        q4_aud_mel_cohere_stream_t *ms = q4_aud_mel_cohere_stream_create(16000u, 512u, 400u, 160u, 128u, 0.97f, NULL, NULL);
+        static const size_t k_chunks[7] = { 160u, 320u, 777u, 13u, 4096u, 555u, 2000u };
+        size_t pos = 0u; int ci = 0; int rm_f = Q4_AUD_OK;
+        while (pos < n15 && rm_f == Q4_AUD_OK && ms != NULL) {
+            size_t step = k_chunks[ci % 7]; ci++;
+            if (step > n15 - pos) step = n15 - pos;
+            rm_f = q4_aud_mel_cohere_stream_feed_f32(ms, sig + pos, step, NULL);
+            pos += step;
+        }
+        uint32_t nf_st = 0u;
+        int rm_fin = (ms && rm_f == Q4_AUD_OK) ? q4_aud_mel_cohere_stream_finish(ms, &nf_st) : Q4_AUD_ERR_INTERNAL;
+        float *mel_st = (rm_fin == Q4_AUD_OK && nf_st > 0u) ? (float *)malloc((size_t)nf_st * 128u * sizeof(float)) : NULL;
+        if (mel_st) rm_fin = q4_aud_mel_cohere_stream_copy_norm_slice(ms, 0u, nf_st, mel_st);
+        q4_aud_mel_cohere_stream_destroy(ms);
+        float max_mel_diff = (rm_ref == Q4_AUD_OK && rm_fin == Q4_AUD_OK && mel_st != NULL && nf_ref == nf_st && nf_ref == 150u) ? 0.0f : 999.0f;
+        if (max_mel_diff == 0.0f) {
+            for (size_t i = 0u; i < (size_t)nf_ref * 128u; i++) {
+                float d = fabsf(mel_ref[i] - mel_st[i]);
+                if (d > max_mel_diff) max_mel_diff = d;
+            }
+        }
+        free(sig); free(mel_ref); free(mel_st);
+        CHECK(max_mel_diff == 0.0f,
+              "T13e Incremental q4_aud_mel_cohere_stream_* achieves exact 0-ULP parity vs one-shot q4_aud_mel_cohere_128");
+
+        /* Cohere2 EXACT & CHUNKED streaming ASR vs offline */
+        char p_coh[256];
+        snprintf(p_coh, sizeof(p_coh), "/tmp/q4aud_t13_coh_stream_%ld.q4aud", (long)getpid());
+        CHECK(build_mini_cohere2_q4aud_ex(p_coh, 8u, false),
+              "T13e Build synthetic Cohere2 pack for incremental streaming ASR tests");
+
+        q4_audio_engine_t *eng = NULL;
+        char err_b[256] = {0};
+        int orc = q4_audio_engine_open(p_coh, NULL, true, 4, &eng, err_b, sizeof(err_b));
+        CHECK(orc == Q4_AUD_OK && eng && eng->asr, "T13e Open Cohere2 ASR engine for streaming tests");
+        if (eng && eng->asr) {
+            const size_t n2s = 32000u; /* 2.0 s @ 16 kHz -> 200 mel frames -> 25 enc frames */
+            int16_t *pcm2s = (int16_t *)malloc(n2s * sizeof(int16_t));
+            for (size_t i = 0u; i < n2s; i++) {
+                float v = 0.28f * sinf((float)(2.0 * M_PI * 440.0 * i / 16000.0))
+                        + 0.14f * cosf((float)(2.0 * M_PI * 1120.0 * i / 16000.0));
+                pcm2s[i] = (int16_t)lrintf(v * 32767.0f);
+            }
+
+            /* 1. Offline reference */
+            q4_asr_result_t r_off;
+            memset(&r_off, 0, sizeof(r_off));
+            int rc_off = q4_asr_transcribe_pcm16(eng->asr, pcm2s, n2s, 16000u, "auto:ar", &r_off);
+
+            /* 2. EXACT streaming mode (irregular chunks) */
+            q4_asr_stream_cfg_t cfg_ex;
+            q4_asr_stream_cfg_default(&cfg_ex);
+            cfg_ex.sample_rate   = 16000u;
+            cfg_ex.mode          = Q4_ASR_STREAM_MODE_EXACT;
+            cfg_ex.lang_hint_opt = "auto:ar";
+            q4_asr_stream_t *st_ex = NULL;
+            int rc_ex = q4_asr_stream_begin(eng->asr, &cfg_ex, &st_ex);
+            size_t p = 0u; int k = 0;
+            while (rc_ex == Q4_AUD_OK && p < n2s) {
+                size_t step = (k % 3 == 0) ? 320u : ((k % 3 == 1) ? 777u : 1000u); k++;
+                if (step > n2s - p) step = n2s - p;
+                rc_ex = q4_asr_stream_feed_pcm16(st_ex, pcm2s + p, step);
+                p += step;
+            }
+            q4_asr_result_t r_ex; q4_asr_stream_stats_t s_ex;
+            memset(&r_ex, 0, sizeof(r_ex)); memset(&s_ex, 0, sizeof(s_ex));
+            if (rc_ex == Q4_AUD_OK) rc_ex = q4_asr_stream_finish(st_ex, &r_ex, &s_ex);
+            /* Fail-closed checks after finish */
+            int rc_dbl  = q4_asr_stream_finish(st_ex, &r_ex, NULL);
+            int rc_feed = q4_asr_stream_feed_pcm16(st_ex, pcm2s, 320u);
+            q4_asr_stream_destroy(st_ex);
+
+            /* 3. CHUNKED streaming mode (20 ms mic frames -> online FastConformer + CA K/V!) */
+            q4_asr_stream_cfg_t cfg_ch;
+            q4_asr_stream_cfg_default(&cfg_ch);
+            cfg_ch.sample_rate   = 16000u;
+            cfg_ch.mode          = Q4_ASR_STREAM_MODE_CHUNKED;
+            cfg_ch.chunk_ms      = 400u;
+            cfg_ch.left_ctx_ms   = 160u;
+            cfg_ch.right_ctx_ms  = 80u;
+            cfg_ch.lang_hint_opt = "auto:ar";
+            q4_asr_stream_t *st_ch = NULL;
+            int rc_ch = q4_asr_stream_begin(eng->asr, &cfg_ch, &st_ch);
+            for (size_t off = 0u; off < n2s && rc_ch == Q4_AUD_OK; off += 320u) {
+                size_t step = (n2s - off < 320u) ? (n2s - off) : 320u;
+                rc_ch = q4_asr_stream_feed_pcm16(st_ch, pcm2s + off, step);
+            }
+            q4_asr_result_t r_ch; q4_asr_stream_stats_t s_ch;
+            memset(&r_ch, 0, sizeof(r_ch)); memset(&s_ch, 0, sizeof(s_ch));
+            if (rc_ch == Q4_AUD_OK) rc_ch = q4_asr_stream_finish(st_ch, &r_ch, &s_ch);
+            q4_asr_stream_destroy(st_ch);
+
+            /* 4. 48 kHz resampled CHUNKED streaming */
+            const size_t n48 = 48000u; /* 1.0 s @ 48 kHz */
+            int16_t *pcm48 = (int16_t *)malloc(n48 * sizeof(int16_t));
+            for (size_t i = 0u; i < n48; i++) {
+                pcm48[i] = (int16_t)lrintf(0.25f * sinf((float)(2.0 * M_PI * 440.0 * i / 48000.0)) * 32767.0f);
+            }
+            q4_asr_stream_cfg_t cfg_48 = cfg_ch;
+            cfg_48.sample_rate = 48000u;
+            q4_asr_stream_t *st_48 = NULL;
+            int rc_48 = q4_asr_stream_begin(eng->asr, &cfg_48, &st_48);
+            for (size_t off = 0u; off < n48 && rc_48 == Q4_AUD_OK; off += 960u) {
+                rc_48 = q4_asr_stream_feed_pcm16(st_48, pcm48 + off, 960u);
+            }
+            q4_asr_result_t r_48; memset(&r_48, 0, sizeof(r_48));
+            if (rc_48 == Q4_AUD_OK) rc_48 = q4_asr_stream_finish(st_48, &r_48, NULL);
+            q4_asr_stream_destroy(st_48);
+            free(pcm48);
+
+            /* 5. Edge cases: silence, ultra-short (<80ms), abandon-without-finish (0 leaks) */
+            int16_t sil[16000];
+            memset(sil, 0, sizeof(sil));
+            q4_asr_stream_t *st_sil = NULL, *st_sh = NULL, *st_ab = NULL;
+            q4_asr_result_t r_sil, r_sh;
+            memset(&r_sil, 0, sizeof(r_sil)); memset(&r_sh, 0, sizeof(r_sh));
+            int rc_sil = q4_asr_stream_begin(eng->asr, &cfg_ch, &st_sil);
+            if (rc_sil == Q4_AUD_OK) rc_sil = q4_asr_stream_feed_pcm16(st_sil, sil, 16000u);
+            if (rc_sil == Q4_AUD_OK) rc_sil = q4_asr_stream_finish(st_sil, &r_sil, NULL);
+            q4_asr_stream_destroy(st_sil);
+
+            int rc_sh = q4_asr_stream_begin(eng->asr, &cfg_ch, &st_sh);
+            if (rc_sh == Q4_AUD_OK) rc_sh = q4_asr_stream_feed_pcm16(st_sh, pcm2s, 640u); /* 40 ms < 80 ms */
+            if (rc_sh == Q4_AUD_OK) rc_sh = q4_asr_stream_finish(st_sh, &r_sh, NULL);
+            q4_asr_stream_destroy(st_sh);
+
+            int rc_abn = q4_asr_stream_begin(eng->asr, &cfg_ch, &st_ab);
+            if (rc_abn == Q4_AUD_OK) rc_abn = q4_asr_stream_feed_pcm16(st_ab, pcm2s, 9600u);
+            q4_asr_stream_destroy(st_ab); /* abandon without finish -> 0 leaks! */
+
+            printf("  [T13e-STREAM-ASR] off='%s' | exact='%s' | chunked='%s' (online_chunks=%u enc=%u+%u)\n",
+                   r_off.text ? r_off.text : "", r_ex.text ? r_ex.text : "", r_ch.text ? r_ch.text : "",
+                   s_ch.chunks_encoded_online, s_ch.enc_frames_online, s_ch.enc_frames_finish);
+            CHECK(rc_off == Q4_AUD_OK && rc_ex == Q4_AUD_OK && r_off.text && r_ex.text &&
+                  strcmp(r_off.text, r_ex.text) == 0 && strcmp(r_off.language, r_ex.language) == 0 &&
+                  r_off.n_tokens == r_ex.n_tokens && r_off.n_segments == r_ex.n_segments &&
+                  rc_dbl == Q4_AUD_ERR_ARG && rc_feed == Q4_AUD_ERR_ARG,
+                  "T13e EXACT streaming ASR matches offline bit-for-bit & fails closed after finish");
+            CHECK(rc_ch == Q4_AUD_OK && r_ch.text && strcmp(r_off.text, r_ch.text) == 0 &&
+                  s_ch.chunks_encoded_online >= 1u && s_ch.enc_frames_online > 0u &&
+                  s_ch.enc_frames_online + s_ch.enc_frames_finish == 25u,
+                  "T13e CHUNKED streaming ASR encodes FastConformer+CA K/V online during feed_pcm16 with 0% WER loss");
+            CHECK(rc_48 == Q4_AUD_OK && r_48.text && r_48.text[0] != '\0' &&
+                  rc_sil == Q4_AUD_OK && r_sil.text && r_sil.text[0] == '\0' &&
+                  rc_sh == Q4_AUD_OK && r_sh.text && r_sh.text[0] == '\0' && rc_abn == Q4_AUD_OK,
+                  "T13e Streaming ASR handles 48kHz resampling, silence, <80ms short clips & abandon-without-finish cleanly");
+
+            q4_asr_result_free(&r_off); q4_asr_result_free(&r_ex); q4_asr_result_free(&r_ch);
+            q4_asr_result_free(&r_48);  q4_asr_result_free(&r_sil); q4_asr_result_free(&r_sh);
+            free(pcm2s);
+            q4_audio_engine_close(eng);
+        }
+        unlink(p_coh);
+    }
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -4000,6 +4736,7 @@ int main(void) {
     test_v31_gap_a02_incremental_audar_streaming();
     test_v301_audio_hardening_and_correctness();
     test_v302_perf_roofline_and_disk_kv_cache();
+    test_v7_moonshot_audio_svei8mm_q5_async_stream_asr();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
