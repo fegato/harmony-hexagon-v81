@@ -405,7 +405,7 @@ class TestV7DFlash2Fitq2Bilingual(unittest.TestCase):
         (v1_dir / "weights.fitq").write_bytes(b"HX01")
         self.assertEqual(fq2.detect_fitq_container_version(v1_dir), "fitq1")
 
-        # 1b. Fail-closed checks: tampered signature & legacy t4 code refusal
+        # 1b. Fail-closed checks: tampered signature, tampered shard bytes, & legacy t4 code refusal
         tampered = self.tmp_dir / "fitq2_tampered"
         shutil.copytree(ckpt_dir, tampered)
         m_p = tampered / "fitq_manifest.json"
@@ -414,6 +414,16 @@ class TestV7DFlash2Fitq2Bilingual(unittest.TestCase):
         m_p.write_text(json.dumps(m_obj, sort_keys=True, separators=(",", ":")), encoding="ascii")
         with self.assertRaises(fq2.Fitq2ContainerError):
             fq2.Fitq2ContainerV2(tampered, verify_signature=True)
+
+        # Flip 1 byte inside a .safetensors shard without changing manifest -> must fail closed on shard SHA-256!
+        tampered_shard = self.tmp_dir / "fitq2_tampered_shard"
+        shutil.copytree(ckpt_dir, tampered_shard)
+        first_shard_p = tampered_shard / m_obj["meta"]["shards"][0]["file"]
+        sb = bytearray(first_shard_p.read_bytes())
+        sb[-1] ^= 0x01
+        first_shard_p.write_bytes(bytes(sb))
+        with self.assertRaises(fq2.Fitq2ContainerError):
+            fq2.Fitq2ContainerV2(tampered_shard, verify_signature=True)
 
         with self.assertRaises(fq2.Fitq2ContainerError):
             fq2.get_fq2_code("t4")
@@ -784,6 +794,18 @@ class TestV7DFlash2Fitq2Bilingual(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # Fail-closed guardrails: missing vocab_json or 0-Arabic fallback must raise loudly!
+        with self.assertRaises(ValueError):
+            p_gsq.build_arabic_pinned_hot_cold_split(vocab, hot_vocab_size=hot_vocab)
+        with self.assertRaises(FileNotFoundError):
+            p_gsq.build_arabic_pinned_hot_cold_split(
+                vocab, hot_vocab_size=hot_vocab, vocab_json=self.tmp_dir / "nonexistent_vocab.json"
+            )
+        with self.assertRaises(ValueError):
+            p_gsq.build_arabic_pinned_hot_cold_split(
+                vocab, hot_vocab_size=512, vocab_json=vocab_json_p, tokenizer_json=tok_json_p
+            )
+
         # Verify classifier finds 100% of Arabic + Bidi + 256 single-byte + control tokens
         cls_m = v6a.classify_arabic_bidi_vocab_json(vocab_json_p, tokenizer_json_path=tok_json_p, vocab_size=vocab)
         self.assertEqual(len(cls_m["byte_ids"]), 256)
@@ -978,6 +1000,106 @@ class TestV7DFlash2Fitq2Bilingual(unittest.TestCase):
         self.assertTrue(args.revive_dead_codebooks)
         self.assertEqual(args.codebook_qtype, "w4_g64")
         self.assertEqual(args.emit_rowmajor_cold_codebook, "cold.q4cb")
+
+    # -------------------------------------------------------------------------
+    # 7. Fused-3D Qwen4 MoE Experts (`mlp.experts`) Patching & Fail-Closed Guard
+    # -------------------------------------------------------------------------
+    def test_07_fused_3d_moe_experts_fitq2_patching_and_fail_closed(self) -> None:
+        torch.manual_seed(303)
+        rng = np.random.default_rng(303)
+        n_exp, h_dim, i_dim = 4, 32, 32
+        ckpt_dir = self.tmp_dir / "fitq2_fused3d_moe"
+
+        s_h = fq2.pack_sign_bits_u32(rng.choice([-1, 1], size=(h_dim,)))
+        records: List[Dict[str, Any]] = [
+            {
+                "name": "L0.in.h",
+                "record": {"kind": "signs", "layer": 0, "role": "signs", "shape": [h_dim], "block": 32, "n": h_dim},
+                "part_blobs": {"bits": ("L0.in.h.signs", "U32", s_h.shape, s_h.tobytes())},
+            },
+        ]
+        for e_id in range(n_exp):
+            code = "fq1p5" if (e_id % 2 == 0) else "fq3"
+            records.append(
+                _make_synthetic_packed_record(
+                    f"model.language_model.layers.0.mlp.experts.{e_id}.gate_up.weight",
+                    code_name=code, n_out=2 * i_dim, k_in=h_dim, layer=0, role="experts",
+                    rot_in=32, rot_out=1, sign_in_name="L0.in.h", rng=rng,
+                )
+            )
+            records.append(
+                _make_synthetic_packed_record(
+                    f"model.language_model.layers.0.mlp.experts.{e_id}.down.weight",
+                    code_name=code, n_out=h_dim, k_in=i_dim, layer=0, role="experts",
+                    rot_in=32, rot_out=16, sign_in_name="L0.in.h", rng=rng,
+                )
+            )
+        fq2.write_synthetic_fitq2_checkpoint(ckpt_dir, records, a8_block_size=128)
+
+        class _Fused3DMoEExperts(nn.Module):
+            """Mirrors transformers 5.x Qwen3_5MoeExperts fused-3D Parameter layout (initialized to 0)."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate_up_proj = nn.Parameter(torch.zeros(n_exp, 2 * i_dim, h_dim))
+                self.down_proj = nn.Parameter(torch.zeros(n_exp, h_dim, i_dim))
+                self.act_fn = F.silu
+
+        class _MoELayer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mlp = nn.Module()
+                self.mlp.experts = _Fused3DMoEExperts()
+
+        c2 = fq2.Fitq2ContainerV2(ckpt_dir)
+        layer = _MoELayer()
+        patched = fq2.apply_fitq2_layer(layer, 0, c2, activation="a8", a8_block_size=128, strict=True)
+        self.assertEqual(patched, 2 * n_exp)
+        self.assertIsInstance(layer.mlp.experts, fq2.Fitq2Fused3DMoEWrapper)
+
+        # Verify every expert executes through FITQ 2.0 rotated weights + block-128 A8 (non-zero & exact!)
+        x = torch.randn(2, 5, h_dim, dtype=torch.float32)
+        top_k_idx = torch.tensor(
+            [[[0, 1], [1, 2], [2, 3], [3, 0], [0, 2]], [[1, 3], [2, 0], [3, 1], [0, 3], [1, 2]]],
+            dtype=torch.long,
+        )
+        top_k_w = F.softmax(torch.randn(2, 5, 2), dim=-1)
+
+        y_a = layer.mlp.experts(x, top_k_idx, top_k_w)
+        y_b = layer.mlp.experts(x, top_k_w, top_k_idx)  # alternate arg order must match bit-exact!
+        self.assertEqual(tuple(y_a.shape), (2, 5, h_dim))
+        self.assertGreater(float(y_a.abs().max().item()), 1e-4)
+        self.assertEqual(float((y_a - y_b).abs().max().item()), 0.0)
+
+        # Exact manual per-expert Fitq2LinearWrapper reference check
+        y_ref = torch.zeros_like(x)
+        for b in range(2):
+            for s in range(5):
+                for k in range(2):
+                    e_id = int(top_k_idx[b, s, k].item())
+                    gu_w = fq2.Fitq2LinearWrapper(
+                        c2.read_rotated_linear(f"model.language_model.layers.0.mlp.experts.{e_id}.gate_up.weight"),
+                        activation="a8", a8_block_size=128,
+                    )
+                    dn_w = fq2.Fitq2LinearWrapper(
+                        c2.read_rotated_linear(f"model.language_model.layers.0.mlp.experts.{e_id}.down.weight"),
+                        activation="a8", a8_block_size=128,
+                    )
+                    gu = gu_w(x[b, s : s + 1])
+                    g, u = gu.chunk(2, dim=-1)
+                    y_ref[b, s] += top_k_w[b, s, k] * dn_w(F.silu(g) * u).squeeze(0)
+        self.assertLess(float((y_a - y_ref).abs().max().item()), 1e-5)
+
+        # Fail-closed check: empty layer missing fused experts must raise Fitq2ContainerError under strict=True!
+        empty_layer = nn.Module()
+        with self.assertRaises(fq2.Fitq2ContainerError):
+            fq2.apply_fitq2_layer(empty_layer, 0, c2, activation="a8", strict=True)
+
+        # Strict shape validation in read_rotated_linear: mismatching shape in manifest fails closed!
+        c2_bad = fq2.Fitq2ContainerV2(ckpt_dir)
+        c2_bad.tensors["model.language_model.layers.0.mlp.experts.0.gate_up.weight"]["shape"] = [32, 32]
+        with self.assertRaises(fq2.Fitq2ContainerError):
+            c2_bad.read_rotated_linear("model.language_model.layers.0.mlp.experts.0.gate_up.weight")
 
 
 if __name__ == "__main__":

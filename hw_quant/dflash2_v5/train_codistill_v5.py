@@ -1724,6 +1724,7 @@ def export_codistilled_q4d(
     codebook_qtype: str = "q8_0",
     emit_rowmajor_cold_codebook: Optional[Path] = None,
     vocab_json: Optional[Path] = None,
+    tokenizer_json: Optional[Path] = None,
     device: torch.device = torch.device("cpu"),
     amp_dtype: Optional[torch.dtype] = None,
     verify_readback: bool = True,
@@ -1740,6 +1741,11 @@ def export_codistilled_q4d(
     out_info: Dict[str, Any] = {}
 
     if out_w4q8_path is not None:
+        tok_j_eff = tokenizer_json
+        if tok_j_eff is None and vocab_json is not None:
+            cand_tj = Path(vocab_json).parent / "tokenizer.json"
+            if cand_tj.is_file():
+                tok_j_eff = cand_tj
         pack_kw: Dict[str, Any] = dict(
             method="w4",
             use_fwht_signs=use_fwht_signs,
@@ -1749,6 +1755,7 @@ def export_codistilled_q4d(
             codebook_qtype=codebook_qtype,
             emit_rowmajor_cold_codebook=(str(emit_rowmajor_cold_codebook) if emit_rowmajor_cold_codebook is not None else None),
             vocab_json=(str(vocab_json) if vocab_json is not None else None),
+            tokenizer_json=(str(tok_j_eff) if tok_j_eff is not None else None),
             device=device,
             verify_readback=verify_readback,
         )
@@ -3298,6 +3305,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     Path(tcfg.emit_rowmajor_cold_codebook) if tcfg.emit_rowmajor_cold_codebook else None
                 ),
                 vocab_json=(Path(tcfg.arabic_vocab_json) if tcfg.arabic_vocab_json else None),
+                tokenizer_json=(
+                    (Path(tcfg.arabic_vocab_json).parent / "tokenizer.json")
+                    if (tcfg.arabic_vocab_json and (Path(tcfg.arabic_vocab_json).parent / "tokenizer.json").is_file())
+                    else ((Path(args.model_dir) / "tokenizer.json") if (Path(args.model_dir) / "tokenizer.json").is_file() else None)
+                ),
                 device=drafter_dev,
                 amp_dtype=drafter_dt,
                 verify_readback=True,

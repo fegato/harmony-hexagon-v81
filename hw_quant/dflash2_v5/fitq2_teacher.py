@@ -648,15 +648,45 @@ class Fitq2ContainerV2:
 
         self.shards: List[_SafetensorsShardV2] = []
         for idx, sm in enumerate(shards_meta):
-            sfile = sm.get("file") if isinstance(sm, dict) else None
+            if not isinstance(sm, dict):
+                raise Fitq2ContainerError(f"meta.shards[{idx}] must be a JSON object")
+            sfile = sm.get("file")
+            sbytes = sm.get("bytes")
+            sdoff = sm.get("data_offset")
+            ssha = sm.get("sha256")
             if not isinstance(sfile, str) or not _SAFE_FILENAME_RE.fullmatch(sfile) or not sfile.endswith(".safetensors"):
                 raise Fitq2ContainerError(f"Illegal shard filename in meta.shards[{idx}]: {sfile!r}")
+            if not _is_strict_int(sbytes) or not _is_strict_int(sdoff):
+                raise Fitq2ContainerError(f"Invalid bytes/data_offset in meta.shards[{idx}]: {sm!r}")
+            if verify_signature and (not isinstance(ssha, str) or not _HEX64_RE.fullmatch(ssha)):
+                raise Fitq2ContainerError(f"Invalid sha256 in meta.shards[{idx}]: {ssha!r}")
             sp = (self.root / sfile).resolve()
             if sp.parent != self.root or not sp.is_file():
                 raise Fitq2ContainerError(f"Shard path escapes root or missing: {sfile!r}")
             sh_obj = _SafetensorsShardV2(sp)
+            if sh_obj.file_size != sbytes:
+                raise Fitq2ContainerError(
+                    f"Shard {sfile!r} byte size mismatch: disk={sh_obj.file_size} != manifest={sbytes}"
+                )
+            if sh_obj.data_offset != sdoff:
+                raise Fitq2ContainerError(
+                    f"Shard {sfile!r} data_offset mismatch: disk={sh_obj.data_offset} != manifest={sdoff}"
+                )
             if sh_obj.metadata.get("format") != "fitq" or sh_obj.metadata.get("tile_order") != FITQ2_TILE_ORDER:
                 raise Fitq2ContainerError(f"Shard {sfile!r} missing FITQ 2.0 __metadata__")
+            if verify_signature:
+                h = hashlib.sha256()
+                with sp.open("rb") as sf:
+                    while True:
+                        chunk = sf.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                got_ssha = h.hexdigest()
+                if got_ssha != ssha:
+                    raise Fitq2ContainerError(
+                        f"Shard {sfile!r} SHA-256 mismatch: disk={got_ssha} != manifest={ssha}"
+                    )
             self.shards.append(sh_obj)
 
         self.manifest = manifest
@@ -699,9 +729,22 @@ class Fitq2ContainerV2:
         n_out, k_in = shape
 
         if kind == "packed":
+            if n_out <= 0 or k_in <= 0 or (n_out % 16) != 0 or (k_in % 16) != 0:
+                raise Fitq2ContainerError(
+                    f"Packed tensor {tensor_name!r} shape={shape} must have positive dims divisible by 16"
+                )
             spec = get_fq2_code(rec["code"])
             streams = shard.read_numpy(parts["streams"])  # [K/16, N/16, W] u32
             s_row = shard.read_numpy(parts["s_row"]).astype(np.float32, copy=False)  # [N] f32
+            exp_streams_shape = (k_in // 16, n_out // 16, spec.W)
+            if tuple(streams.shape) != exp_streams_shape:
+                raise Fitq2ContainerError(
+                    f"Packed tensor {tensor_name!r} streams.shape={tuple(streams.shape)} != expected {exp_streams_shape}"
+                )
+            if tuple(s_row.shape) != (n_out,):
+                raise Fitq2ContainerError(
+                    f"Packed tensor {tensor_name!r} s_row.shape={tuple(s_row.shape)} != expected {(n_out,)}"
+                )
             if not np.all(np.isfinite(s_row)) or np.any(np.abs(s_row) < FP32_MIN_NORMAL):
                 raise Fitq2ContainerError(f"Non-finite or subnormal FP32 s_row on {tensor_name!r}")
             unit_f32 = np.float32(float(rec["unit"]))
@@ -715,12 +758,24 @@ class Fitq2ContainerV2:
             w_rot = ((q_mat.astype(np.float32) - np.float32(spec.centre)) * unit_f32) * s_row[:, None]
             rot_in = int(rec["rot_in"])
             rot_out = int(rec["rot_out"])
+            if not _is_pow2(rot_in) or (k_in % rot_in) != 0:
+                raise Fitq2ContainerError(f"Packed tensor {tensor_name!r} invalid rot_in={rot_in} for k_in={k_in}")
+            if not _is_pow2(rot_out) or (n_out % rot_out) != 0:
+                raise Fitq2ContainerError(f"Packed tensor {tensor_name!r} invalid rot_out={rot_out} for n_out={n_out}")
             in_s = self.read_sign_vector_f32(rec["sign_in"]) if rec.get("sign_in") is not None else None
+            if in_s is not None and tuple(in_s.shape) != (k_in,):
+                raise Fitq2ContainerError(
+                    f"Packed tensor {tensor_name!r} in_signs.shape={tuple(in_s.shape)} != expected {(k_in,)}"
+                )
             out_s = (
                 unpack_sign_bits_f32(shard.read_numpy(parts["out_signs"]), n_out)
                 if "out_signs" in parts
                 else None
             )
+            if out_s is not None and tuple(out_s.shape) != (n_out,):
+                raise Fitq2ContainerError(
+                    f"Packed tensor {tensor_name!r} out_signs.shape={tuple(out_s.shape)} != expected {(n_out,)}"
+                )
             return Fitq2RotatedWeight(
                 name=tensor_name,
                 kind=kind,
@@ -733,19 +788,43 @@ class Fitq2ContainerV2:
             )
 
         if kind == "plain8":
+            if n_out <= 0 or k_in <= 0 or (n_out % 16) != 0 or (k_in % 16) != 0:
+                raise Fitq2ContainerError(
+                    f"plain8 tensor {tensor_name!r} shape={shape} must have positive dims divisible by 16"
+                )
             u8 = shard.read_numpy(parts["u8"])  # [N, K] u8
             s_row = shard.read_numpy(parts["s_row"]).astype(np.float32, copy=False)
+            if tuple(u8.shape) != (n_out, k_in):
+                raise Fitq2ContainerError(
+                    f"plain8 tensor {tensor_name!r} u8.shape={tuple(u8.shape)} != expected {(n_out, k_in)}"
+                )
+            if tuple(s_row.shape) != (n_out,):
+                raise Fitq2ContainerError(
+                    f"plain8 tensor {tensor_name!r} s_row.shape={tuple(s_row.shape)} != expected {(n_out,)}"
+                )
             if not np.all(np.isfinite(s_row)) or np.any(np.abs(s_row) < FP32_MIN_NORMAL):
                 raise Fitq2ContainerError(f"Non-finite or subnormal FP32 s_row on {tensor_name!r}")
             w_rot = (u8.astype(np.int32) - 128).astype(np.float32) * s_row[:, None]
             rot_in = int(rec["rot_in"])
             rot_out = int(rec["rot_out"])
+            if not _is_pow2(rot_in) or (k_in % rot_in) != 0:
+                raise Fitq2ContainerError(f"plain8 tensor {tensor_name!r} invalid rot_in={rot_in} for k_in={k_in}")
+            if not _is_pow2(rot_out) or (n_out % rot_out) != 0:
+                raise Fitq2ContainerError(f"plain8 tensor {tensor_name!r} invalid rot_out={rot_out} for n_out={n_out}")
             in_s = self.read_sign_vector_f32(rec["sign_in"]) if rec.get("sign_in") is not None else None
+            if in_s is not None and tuple(in_s.shape) != (k_in,):
+                raise Fitq2ContainerError(
+                    f"plain8 tensor {tensor_name!r} in_signs.shape={tuple(in_s.shape)} != expected {(k_in,)}"
+                )
             out_s = (
                 unpack_sign_bits_f32(shard.read_numpy(parts["out_signs"]), n_out)
                 if "out_signs" in parts
                 else None
             )
+            if out_s is not None and tuple(out_s.shape) != (n_out,):
+                raise Fitq2ContainerError(
+                    f"plain8 tensor {tensor_name!r} out_signs.shape={tuple(out_s.shape)} != expected {(n_out,)}"
+                )
             return Fitq2RotatedWeight(
                 name=tensor_name,
                 kind=kind,
@@ -958,6 +1037,84 @@ def _canonical_submodule_keys(layer_idx: int, sub_path: str, layers_prefix: str)
     return aliases
 
 
+class Fitq2Fused3DMoEWrapper(nn.Module):
+    """Drop-in replacement for fused-3D-parameter MoE experts (`Qwen3_5MoeExperts` / `mlp.experts`).
+
+    Replaces BF16 3D `gate_up_proj [E, 2I, H]` & `down_proj [E, H, I]` parameters with per-expert
+    `Fitq2LinearWrapper` instances executing exact FITQ 2.0 rotated weights + normative block-128 `A8`
+    for every routed expert `0..E-1`. Supports both `(hidden_states, top_k_index, top_k_weights)`
+    and `(hidden_states, top_k_weights, top_k_index)` call conventions as well as 2D or 3D `hidden_states`.
+    """
+
+    def __init__(
+        self,
+        gate_up_wrappers: Sequence[Fitq2LinearWrapper],
+        down_wrappers: Sequence[Fitq2LinearWrapper],
+        *,
+        act_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    ) -> None:
+        super().__init__()
+        if len(gate_up_wrappers) != len(down_wrappers) or len(gate_up_wrappers) == 0:
+            raise Fitq2ContainerError(
+                f"Mismatched fused-3D MoE expert counts: gate_up={len(gate_up_wrappers)} down={len(down_wrappers)}"
+            )
+        self.num_experts = len(gate_up_wrappers)
+        self.gate_up_experts = nn.ModuleList(list(gate_up_wrappers))
+        self.down_experts = nn.ModuleList(list(down_wrappers))
+        self.act_fn = act_fn if act_fn is not None else F.silu
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        arg1: torch.Tensor,
+        arg2: torch.Tensor,
+    ) -> torch.Tensor:
+        if arg1.is_floating_point() and not arg2.is_floating_point():
+            top_k_weights, top_k_index = arg1, arg2
+        else:
+            top_k_index, top_k_weights = arg1, arg2
+
+        orig_shape = hidden_states.shape
+        x_flat = hidden_states.reshape(-1, orig_shape[-1])
+        idx_flat = top_k_index.reshape(x_flat.shape[0], -1)
+        w_flat = top_k_weights.reshape(x_flat.shape[0], -1)
+
+        out = torch.zeros_like(x_flat, dtype=torch.float32)
+        for e_id in range(self.num_experts):
+            tok_pos, slot_pos = torch.where(idx_flat == e_id)
+            if tok_pos.numel() == 0:
+                continue
+            x_e = x_flat.index_select(0, tok_pos)
+            gu = self.gate_up_experts[e_id](x_e)
+            g, u = gu.chunk(2, dim=-1)
+            h_mid = self.act_fn(g.float()) * u.float()
+            y_e = self.down_experts[e_id](h_mid.to(dtype=x_e.dtype)).float()
+            scale_e = w_flat[tok_pos, slot_pos].float().unsqueeze(-1)
+            out.index_add_(0, tok_pos, y_e * scale_e)
+
+        return out.to(dtype=hidden_states.dtype).reshape(orig_shape)
+
+
+def _find_expert_tensor_name(
+    layer_tensors: Mapping[str, Mapping[str, Any]],
+    layer_idx: int,
+    mod_path: str,
+    expert_id: int,
+    proj_aliases: Sequence[str],
+    layers_prefix: str,
+) -> Optional[str]:
+    for proj in proj_aliases:
+        sub_p = f"{mod_path}.{expert_id}.{proj}"
+        for cand in _canonical_submodule_keys(layer_idx, sub_p, layers_prefix):
+            if cand in layer_tensors:
+                return cand
+        suffix = f".{expert_id}.{proj}.weight"
+        for tn in layer_tensors:
+            if tn.endswith(suffix):
+                return tn
+    return None
+
+
 def apply_fitq2_layer(
     layer: nn.Module,
     layer_idx: int,
@@ -967,40 +1124,68 @@ def apply_fitq2_layer(
     a8_block_size: Optional[int] = None,
     device: Optional[torch.device] = None,
     dtype: torch.dtype = torch.float32,
+    strict: bool = True,
 ) -> int:
-    """Patch all matched `nn.Linear` submodules in `layer` with `Fitq2LinearWrapper` from `container`."""
+    """Patch all matched `nn.Linear` submodules AND fused-3D MoE `mlp.experts` in `layer` with `Fitq2LinearWrapper`.
+
+    When `strict=True` (default), fails closed with `Fitq2ContainerError` if any quantized linear
+    tensor in `container.layer_linear_tensors(layer_idx)` remains unpatched (preventing silent
+    BF16 fallback on Qwen4 256-expert fused-3D MoE layers!).
+    """
     layer_tensors = container.layer_linear_tensors(layer_idx)
     if not layer_tensors:
         return 0
     layers_prefix = str((container.meta.get("names") or {}).get("layers") or "model.language_model.layers")
     eff_a8_blk = container.a8_block_size if a8_block_size is None else a8_block_size
 
-    to_patch: List[Tuple[nn.Module, str, str, Optional[torch.Tensor]]] = []
+    matched_tensors: set[str] = set()
+    to_patch_linear: List[Tuple[nn.Module, str, str, Optional[torch.Tensor]]] = []
+    to_patch_fused_moe: List[Tuple[nn.Module, str, str, nn.Module, int]] = []
+
     for mod_path, mod in layer.named_modules():
-        if not isinstance(mod, nn.Linear) or not mod_path:
+        if not mod_path:
             continue
-        matched_tname: Optional[str] = None
-        for cand in _canonical_submodule_keys(layer_idx, mod_path, layers_prefix):
-            if cand in layer_tensors:
-                matched_tname = cand
-                break
-        if matched_tname is None:
-            # Fallback suffix match inside the exact layer's tensor table
-            suffix = f".{mod_path}.weight"
-            for tn in layer_tensors:
-                if tn.endswith(suffix):
-                    matched_tname = tn
+        if isinstance(mod, nn.Linear):
+            matched_tname: Optional[str] = None
+            for cand in _canonical_submodule_keys(layer_idx, mod_path, layers_prefix):
+                if cand in layer_tensors:
+                    matched_tname = cand
                     break
-        if matched_tname is None:
+            if matched_tname is None:
+                suffix = f".{mod_path}.weight"
+                for tn in layer_tensors:
+                    if tn.endswith(suffix):
+                        matched_tname = tn
+                        break
+            if matched_tname is None:
+                continue
+            parts = mod_path.split(".")
+            parent: nn.Module = layer
+            for pt in parts[:-1]:
+                parent = parent[int(pt)] if pt.isdigit() else getattr(parent, pt)
+            to_patch_linear.append((parent, parts[-1], matched_tname, mod.bias))
+            matched_tensors.add(matched_tname)
             continue
-        parts = mod_path.split(".")
-        parent: nn.Module = layer
-        for pt in parts[:-1]:
-            parent = parent[int(pt)] if pt.isdigit() else getattr(parent, pt)
-        to_patch.append((parent, parts[-1], matched_tname, mod.bias))
+
+        # Detect fused 3D-parameter MoE experts (e.g., Qwen3_5MoeExperts / mlp.experts with [E, 2I, H] & [E, H, I])
+        gu_p = getattr(mod, "gate_up_proj", None)
+        dn_p = getattr(mod, "down_proj", None)
+        if (
+            isinstance(gu_p, torch.Tensor)
+            and isinstance(dn_p, torch.Tensor)
+            and gu_p.ndim == 3
+            and dn_p.ndim == 3
+            and int(gu_p.shape[0]) == int(dn_p.shape[0])
+            and int(gu_p.shape[0]) > 0
+        ):
+            parts = mod_path.split(".")
+            parent_m: nn.Module = layer
+            for pt in parts[:-1]:
+                parent_m = parent_m[int(pt)] if pt.isdigit() else getattr(parent_m, pt)
+            to_patch_fused_moe.append((parent_m, parts[-1], mod_path, mod, int(gu_p.shape[0])))
 
     patched = 0
-    for parent, attr, tname, bias in to_patch:
+    for parent, attr, tname, bias in to_patch_linear:
         rot_spec = container.read_rotated_linear(tname)
         wrapper = Fitq2LinearWrapper(
             rot_spec,
@@ -1012,6 +1197,47 @@ def apply_fitq2_layer(
         )
         setattr(parent, attr, wrapper)
         patched += 1
+
+    for parent_m, attr_m, mod_path, orig_mod, n_experts in to_patch_fused_moe:
+        gu_wrappers: List[Fitq2LinearWrapper] = []
+        dn_wrappers: List[Fitq2LinearWrapper] = []
+        for e_id in range(n_experts):
+            gu_tn = _find_expert_tensor_name(
+                layer_tensors, layer_idx, mod_path, e_id, ("gate_up", "gate_up_proj"), layers_prefix
+            )
+            dn_tn = _find_expert_tensor_name(
+                layer_tensors, layer_idx, mod_path, e_id, ("down", "down_proj"), layers_prefix
+            )
+            if gu_tn is None or dn_tn is None:
+                raise Fitq2ContainerError(
+                    f"Fused-3D MoE module {mod_path!r} layer {layer_idx} missing FITQ 2.0 expert {e_id} "
+                    f"(gate_up={gu_tn!r}, down={dn_tn!r})"
+                )
+            gu_spec = container.read_rotated_linear(gu_tn)
+            dn_spec = container.read_rotated_linear(dn_tn)
+            gu_wrappers.append(
+                Fitq2LinearWrapper(
+                    gu_spec, activation=activation, a8_block_size=eff_a8_blk, device=device, dtype=dtype
+                )
+            )
+            dn_wrappers.append(
+                Fitq2LinearWrapper(
+                    dn_spec, activation=activation, a8_block_size=eff_a8_blk, device=device, dtype=dtype
+                )
+            )
+            matched_tensors.add(gu_tn)
+            matched_tensors.add(dn_tn)
+            patched += 2
+        act_fn = getattr(orig_mod, "act_fn", None)
+        setattr(parent_m, attr_m, Fitq2Fused3DMoEWrapper(gu_wrappers, dn_wrappers, act_fn=act_fn))
+
+    if strict:
+        unpatched = sorted(set(layer_tensors.keys()) - matched_tensors)
+        if unpatched:
+            raise Fitq2ContainerError(
+                f"Layer {layer_idx} left {len(unpatched)}/{len(layer_tensors)} FITQ 2.0 tensors unpatched "
+                f"(first 5: {unpatched[:5]})"
+            )
     return patched
 
 
@@ -1081,7 +1307,6 @@ class Fitq2OnlineCoResidentTeacher:
         self._ple_ctx: Any = None
         self._clear_a8_memo: Any = None
         self._free_cuda_mem: Any = None
-        self._fitq_eval_apply_v2: Any = None
 
         # Resident mode fields
         self._resident_model: Optional[nn.Module] = None

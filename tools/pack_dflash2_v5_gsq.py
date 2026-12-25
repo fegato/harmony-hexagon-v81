@@ -323,21 +323,24 @@ def build_arabic_pinned_hot_cold_split(
     ar_ids: List[int] = list(arabic_token_ids) if arabic_token_ids is not None else []
     bi_ids: List[int] = list(bidi_token_ids) if bidi_token_ids is not None else []
 
-    if vocab_json is not None and Path(vocab_json).is_file():
+    if vocab_json is not None:
+        vp = Path(vocab_json)
+        if not vp.is_file():
+            raise FileNotFoundError(f"Arabic-pinned hot/cold codebook split vocab_json not found: {vp}")
         import dflash2_v6b_align as v6a  # noqa: WPS433
 
         cls_m = v6a.classify_arabic_bidi_vocab_json(
-            vocab_json, tokenizer_json_path=tokenizer_json, vocab_size=v_full
+            vp, tokenizer_json_path=tokenizer_json, vocab_size=v_full
         )
         ctrl_ids = sorted(set(ctrl_ids) | set(cls_m["ctrl_ids"]))
         byte_ids = sorted(set(byte_ids) | set(cls_m["byte_ids"]))
         ar_ids = sorted(set(ar_ids) | set(cls_m["arabic_ids"]))
         bi_ids = sorted(set(bi_ids) | set(cls_m["bidi_only_ids"]))
-    elif not (ctrl_ids or byte_ids or ar_ids or bi_ids):
-        # Deterministic fallback when no vocab.json or explicit lists supplied: pin single-byte [0..255] + high ctrl
-        byte_ids = list(range(min(256, v_full)))
-        if v_full >= 248320:
-            ctrl_ids = list(range(248044, v_full))
+    elif not (ar_ids or bi_ids):
+        raise ValueError(
+            "Arabic-pinned hot/cold codebook split requires an existing --vocab-json or explicit "
+            "arabic_token_ids/bidi_token_ids (refusing silent 0-Arabic fallback)"
+        )
 
     def _valid(ids: Sequence[int]) -> List[int]:
         return sorted({int(t) for t in ids if 0 <= int(t) < v_full})
@@ -347,6 +350,11 @@ def build_arabic_pinned_hot_cold_split(
     ar_v = _valid(ar_ids)
     bi_v = _valid(bi_ids)
     ar_bidi_union = sorted(set(ar_v) | set(bi_v))
+    if not ar_bidi_union:
+        raise ValueError(
+            "Arabic-pinned hot/cold codebook split classified 0 Arabic/Bidi tokens "
+            "(check vocab_json or arabic_token_ids; refusing silent 0-Arabic split)"
+        )
 
     pinned: List[int] = []
     seen: set[int] = set()
