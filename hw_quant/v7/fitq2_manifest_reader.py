@@ -67,7 +67,9 @@ FITQ2_TOP_LEVEL_KEYS = frozenset({"format", "meta", "tensors", "tile_order", "ve
 FITQ2_REQUIRED_META_NAMES = frozenset({"embedding", "experts", "head", "layers"})
 FITQ2_FORBIDDEN_META_KEYS = frozenset({"sizes", "stats"})
 FITQ2_FORBIDDEN_V2_RECORD_KEYS = frozenset({"L", "kS", "V", "centre", "s_row_dtype"})
-FITQ2_COMMON_RECORD_KEYS = frozenset({"kind", "layer", "parts", "role", "shape", "shard"})
+FITQ2_REQUIRED_COMMON_KEYS = frozenset({"kind", "layer", "parts", "role", "shape"})
+FITQ2_OPTIONAL_COMMON_KEYS = frozenset({"shard"})
+FITQ2_COMMON_RECORD_KEYS = FITQ2_REQUIRED_COMMON_KEYS | FITQ2_OPTIONAL_COMMON_KEYS
 FITQ2_VALID_KINDS = frozenset({"packed", "plain8", "int8row", "packedrow", "exact", "signs"})
 FITQ2_RETIRED_KINDS = frozenset({"plain6", "int6row", "packed4row", "nvfp4", "mxfp8"})
 KNOWN_REQUIRED_FEATURES_V2: frozenset[str] = frozenset()
@@ -1063,16 +1065,26 @@ class Fitq2CheckpointReader:
                 raise Fitq2FormatError(f"Tensor {tname!r} uses retired storage kind {kind!r} (FORMAT.md §1.3)")
             if kind not in FITQ2_VALID_KINDS:
                 raise Fitq2FormatError(f"Tensor {tname!r} uses unknown storage kind {kind!r}")
-            expected_keys = FITQ2_COMMON_RECORD_KEYS | KIND_EXTRA_KEYS[kind]
-            if set(rec.keys()) != expected_keys:
+            req_keys = FITQ2_REQUIRED_COMMON_KEYS | KIND_EXTRA_KEYS[kind]
+            allowed_keys = FITQ2_COMMON_RECORD_KEYS | KIND_EXTRA_KEYS[kind]
+            rec_keys = set(rec.keys())
+            if not (req_keys <= rec_keys <= allowed_keys):
                 raise Fitq2FormatError(
-                    f"Tensor {tname!r} (kind={kind}) keys {sorted(rec.keys())} != exact v2 schema {sorted(expected_keys)}"
+                    f"Tensor {tname!r} (kind={kind}) keys {sorted(rec_keys)} != exact v2 schema "
+                    f"(required={sorted(req_keys)}, optional={sorted(FITQ2_OPTIONAL_COMMON_KEYS)})"
                 )
             if not _is_strict_int(rec["layer"]):
                 raise Fitq2FormatError(f"Tensor {tname!r} has non-int layer={rec['layer']!r}")
             if not isinstance(rec["role"], str) or not rec["role"]:
                 raise Fitq2FormatError(f"Tensor {tname!r} has invalid role={rec['role']!r}")
-            sh_idx = rec["shard"]
+            if "shard" in rec:
+                sh_idx = rec["shard"]
+            elif len(shard_objs) == 1:
+                sh_idx = 0
+            else:
+                raise Fitq2FormatError(
+                    f"Tensor {tname!r} omits optional 'shard' key in a multi-shard ({len(shard_objs)}) checkpoint"
+                )
             if not _is_strict_int(sh_idx) or not (0 <= sh_idx < len(shard_objs)):
                 raise Fitq2FormatError(f"Tensor {tname!r} has out-of-range shard={sh_idx!r}")
             shape = rec["shape"]
@@ -1105,7 +1117,7 @@ class Fitq2CheckpointReader:
         # Second pass: per-kind part dtype/shape checks + full SHA-256 & value validation
         for tname, rec in tensors.items():
             kind = rec["kind"]
-            shard = shard_objs[rec["shard"]]
+            shard = shard_objs[rec.get("shard", 0)]
             parts = rec["parts"]
             shape = rec["shape"]
 
@@ -1346,12 +1358,12 @@ class Fitq2CheckpointReader:
 
     def read_part_bytes(self, tensor_name: str, part_name: str) -> bytes:
         rec = self.tensors[tensor_name]
-        shard = self.shards[rec["shard"]]
+        shard = self.shards[rec.get("shard", 0)]
         return shard.read_bytes(rec["parts"][part_name])
 
     def read_part_numpy(self, tensor_name: str, part_name: str) -> np.ndarray:
         rec = self.tensors[tensor_name]
-        shard = self.shards[rec["shard"]]
+        shard = self.shards[rec.get("shard", 0)]
         return shard.read_numpy(rec["parts"][part_name])
 
     def read_packed_parts(

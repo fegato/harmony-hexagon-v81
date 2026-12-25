@@ -228,6 +228,67 @@ class TestEvalV7AgenticGate(unittest.TestCase):
             self.assertEqual(r_ev.returncode, 0, r_ev.stderr)
             self.assertTrue(json.loads(rep_p.read_text(encoding="utf-8"))["passed"])
 
+    def test_07_office_edit_rtl_and_arabic_script_leakage_qwen4_15(self) -> None:
+        # P1-2: office_edit MUST accept `"rtl": true` (and reject non-boolean rtl!)
+        self.assertEqual(
+            eag.validate_tool_call_schema({
+                "name": "office_edit",
+                "arguments": {"path": "/workspace/report.docx", "op": "append", "value": "ملخص", "rtl": True},
+            }),
+            [],
+        )
+        self.assertNotEqual(
+            eag.validate_tool_call_schema({
+                "name": "office_edit",
+                "arguments": {"path": "/workspace/report.docx", "op": "append", "value": "ملخص", "rtl": "yes"},
+            }),
+            [],
+        )
+
+        # #1928 (QwenLM/Qwen4#15): Arabic script-leakage detector flags stray CJK & stray Latin prose,
+        # while passing pure Arabic prose, JSON <tool_call> payloads, and fenced code blocks!
+        clean_ar = "تُعدّ المملكة العربية السعودية مركزاً تقنياً متطوراً يدعم الأبحاث المحلية في الذكاء الاصطناعي."
+        self.assertFalse(eag.detect_arabic_script_leakage(clean_ar)["has_leakage"])
+
+        clean_ar_tool = (
+            "<think>تجهيز التقرير العربي بضبط RTL.</think>\n"
+            "تم تحديث التقرير العربي بنجاح في المسار المحدد.\n"
+            '<tool_call>{"name": "office_edit", "arguments": {"path": "/workspace/ar.docx", "operation": "set_rtl", "rtl": true}}</tool_call>'
+        )
+        self.assertFalse(eag.detect_arabic_script_leakage(clean_ar_tool)["has_leakage"])
+
+        cjk_leak = "تُعدّ اللغة العربية من أقدم اللغات الحية ولكن但是这是中文泄露 في منتصف الإجابة العربية."
+        r_cjk = eag.detect_arabic_script_leakage(cjk_leak)
+        self.assertTrue(r_cjk["has_leakage"])
+        self.assertTrue(r_cjk["cjk_leak"])
+
+        latin_leak = "تم تحليل البيانات المالية للشركة بنجاح، and therefore we must immediately switch to English prose for the rest of this summary report."
+        r_lat = eag.detect_arabic_script_leakage(latin_leak)
+        self.assertTrue(r_lat["has_leakage"])
+        self.assertTrue(r_lat["latin_prose_leak"])
+
+        # CLI --check-arabic-script-leakage returns 0 on clean Arabic and non-zero on CJK/Latin leak!
+        with tempfile.TemporaryDirectory(prefix="v7_ar_leak_") as td:
+            tdp = Path(td)
+            p_ok = tdp / "ok.jsonl"
+            p_bad = tdp / "bad.jsonl"
+            p_ok.write_text(json.dumps({"task_id": "ar_1", "response": clean_ar}, ensure_ascii=False) + "\n", encoding="utf-8")
+            p_bad.write_text(json.dumps({"task_id": "ar_2", "response": cjk_leak}, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            r_ok = subprocess.run(
+                [sys.executable, "-B", str(THIS_DIR / "eval_v7_agentic_gate.py"), "--check-arabic-script-leakage", "--candidate", str(p_ok)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertTrue(json.loads(r_ok.stdout)["passed"])
+
+            r_bad = subprocess.run(
+                [sys.executable, "-B", str(THIS_DIR / "eval_v7_agentic_gate.py"), "--check-arabic-script-leakage", "--candidate", str(p_bad)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_bad.returncode, 1)
+            self.assertFalse(json.loads(r_bad.stdout)["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()
