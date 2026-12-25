@@ -33,6 +33,12 @@
 #ifndef HWCAP_ASIMDDP
 #define HWCAP_ASIMDDP (1UL << 20)
 #endif
+#ifndef HWCAP_SVE
+#define HWCAP_SVE (1UL << 22)
+#endif
+#ifndef HWCAP2_SVEI8MM
+#define HWCAP2_SVEI8MM (1UL << 9)
+#endif
 #ifndef HWCAP2_I8MM
 #define HWCAP2_I8MM (1UL << 13)
 #endif
@@ -45,17 +51,24 @@
 #endif
 
 #if defined(__aarch64__)
-/* Hand-scheduled ARM64 I8MM (SMMLA), DOTPROD (SDOT) & Crypto (SHA2) leaf kernels */
+/* Hand-scheduled ARM64 SVE-I8MM, I8MM (SMMLA), DOTPROD (SDOT) & Crypto (SHA2) leaf kernels */
 extern void  q4aud_blk32_smmla_8x8_aarch64(const int8_t *a_pack, const int8_t *b_pack, int32_t *c_i32);
 extern void  q4aud_blk32_sdot_8x8_aarch64(const int8_t *a_pack, const int8_t *b_pack, int32_t *c_i32);
 extern void  q4aud_gemm_smmla_8x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
                                              const int8_t *b_pk, const float *b_sc,
                                              uint32_t nb, float *acc_8x8);
+extern void  q4aud_gemm_smmla_4x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
+                                             const int8_t *b_pk, const float *b_sc,
+                                             uint32_t nb, float *acc_4x8);
+extern void  q4aud_gemm_svei8mm_4x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
+                                               const int8_t *b_pk, const float *b_sc,
+                                               uint32_t nb, float *acc_4x8);
 extern void  q4aud_gemm_sdot_8x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
                                             const int8_t *b_pk, const float *b_sc,
                                             uint32_t nb, float *acc_8x8);
 extern float q4aud_gemv_q8_0_sdot_aarch64(const uint8_t *w_row, const int8_t *xq, const float *xs, uint32_t nb);
 extern float q4aud_gemv_q4_0_sdot_aarch64(const uint8_t *w_row, const int8_t *xq, const float *xs, uint32_t nb);
+extern float q4aud_gemv_q5_0_sdot_aarch64(const uint8_t *w_row, const int8_t *xq, const float *xs, uint32_t nb);
 extern void  q4aud_gemv_q8_0_4row_sdot_aarch64(const uint8_t *w0, const uint8_t *w1,
                                                const uint8_t *w2, const uint8_t *w3,
                                                const int8_t *xq, const float *xs,
@@ -64,20 +77,29 @@ extern void  q4aud_gemv_q4_0_4row_sdot_aarch64(const uint8_t *w0, const uint8_t 
                                                const uint8_t *w2, const uint8_t *w3,
                                                const int8_t *xq, const float *xs,
                                                uint32_t nb, float out[4]);
+extern void  q4aud_gemv_q5_0_4row_sdot_aarch64(const uint8_t *w0, const uint8_t *w1,
+                                               const uint8_t *w2, const uint8_t *w3,
+                                               const int8_t *xq, const float *xs,
+                                               uint32_t nb, float out[4]);
+extern void  q4aud_gemv_q5_0_4x4_sdot_aarch64(const uint8_t *w_4x4, const int8_t *xq,
+                                              const float *xs, uint32_t nb, float out[4]);
 extern void  q4aud_sha256_blocks_aarch64(uint32_t state[8], const uint8_t *data,
                                          size_t n_blocks, const uint32_t k_tab[64]);
 
-static pthread_once_t g_hwcap_once = PTHREAD_ONCE_INIT;
-static bool           g_has_sdot   = false;
-static bool           g_has_i8mm   = false;
-static bool           g_has_sha2   = false;
+static pthread_once_t g_hwcap_once  = PTHREAD_ONCE_INIT;
+static bool           g_has_sdot    = false;
+static bool           g_has_i8mm    = false;
+static bool           g_has_svei8mm = false;
+static bool           g_has_sha2    = false;
 
 static void detect_arm64_hwcaps(void) {
     unsigned long hc1 = getauxval(AT_HWCAP);
     unsigned long hc2 = getauxval(AT_HWCAP2);
-    g_has_sdot = ((hc1 & HWCAP_ASIMDDP) != 0UL);
-    g_has_i8mm = ((hc2 & HWCAP2_I8MM)   != 0UL) && ((hc1 & HWCAP_ASIMDDP) != 0UL);
-    g_has_sha2 = ((hc1 & HWCAP_SHA2)    != 0UL);
+    g_has_sdot    = ((hc1 & HWCAP_ASIMDDP) != 0UL);
+    g_has_i8mm    = ((hc2 & HWCAP2_I8MM)   != 0UL) && g_has_sdot;
+    g_has_svei8mm = ((hc1 & HWCAP_SVE)     != 0UL) &&
+                    ((hc2 & HWCAP2_SVEI8MM) != 0UL) && g_has_i8mm;
+    g_has_sha2    = ((hc1 & HWCAP_SHA2)    != 0UL);
 }
 
 static inline bool aud_has_sdot(void) {
@@ -88,6 +110,11 @@ static inline bool aud_has_sdot(void) {
 static inline bool aud_has_i8mm(void) {
     pthread_once(&g_hwcap_once, detect_arm64_hwcaps);
     return g_has_i8mm;
+}
+
+static inline bool aud_has_svei8mm(void) {
+    pthread_once(&g_hwcap_once, detect_arm64_hwcaps);
+    return g_has_svei8mm;
 }
 
 static inline bool aud_has_sha2(void) {
@@ -404,6 +431,125 @@ void q4_aud_dequantize_q4_0(const uint8_t *src, float *dst, size_t n_elems) {
     }
 }
 
+void q4_aud_quantize_q5_0(const float *src, uint8_t *dst, size_t n_elems) {
+    const size_t nb = (n_elems + Q4_AUD_Q5_BLOCK_ELEMS - 1u) / Q4_AUD_Q5_BLOCK_ELEMS;
+    for (size_t b = 0u; b < nb; b++) {
+        const size_t base = b * Q4_AUD_Q5_BLOCK_ELEMS;
+        float amax = 0.0f;
+        float vmax = 0.0f;
+        for (size_t i = 0u; i < Q4_AUD_Q5_BLOCK_ELEMS; i++) {
+            float v = (base + i < n_elems) ? src[base + i] : 0.0f;
+            if (fabsf(v) > amax) { amax = fabsf(v); vmax = v; }
+        }
+        const float d = vmax / -16.0f;
+        const float inv_d = (fabsf(d) > 1e-30f) ? (1.0f / d) : 0.0f;
+        uint16_t dh = q4_aud_f32_to_fp16(d);
+        uint8_t *blk = dst + b * Q4_AUD_Q5_BLOCK_BYTES;
+        memcpy(blk, &dh, 2u);
+        uint8_t *qh = blk + 2u;
+        uint8_t *qs = blk + 6u;
+        uint32_t qh_bits = 0u;
+        for (size_t j = 0u; j < 16u; j++) {
+            float v0 = (base + j < n_elems) ? src[base + j] : 0.0f;
+            float v1 = (base + j + 16u < n_elems) ? src[base + j + 16u] : 0.0f;
+            int q0 = (int)lrintf(v0 * inv_d) + 16;
+            int q1 = (int)lrintf(v1 * inv_d) + 16;
+            if (q0 < 0) q0 = 0;
+            if (q0 > 31) q0 = 31;
+            if (q1 < 0) q1 = 0;
+            if (q1 > 31) q1 = 31;
+            qs[j] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+            if (q0 & 0x10) qh_bits |= (1u << j);
+            if (q1 & 0x10) qh_bits |= (1u << (j + 16u));
+        }
+        qh[0] = (uint8_t)(qh_bits & 0xFFu);
+        qh[1] = (uint8_t)((qh_bits >> 8) & 0xFFu);
+        qh[2] = (uint8_t)((qh_bits >> 16) & 0xFFu);
+        qh[3] = (uint8_t)((qh_bits >> 24) & 0xFFu);
+    }
+}
+
+void q4_aud_dequantize_q5_0(const uint8_t *src, float *dst, size_t n_elems) {
+    const size_t nb = (n_elems + Q4_AUD_Q5_BLOCK_ELEMS - 1u) / Q4_AUD_Q5_BLOCK_ELEMS;
+    for (size_t b = 0u; b < nb; b++) {
+        const uint8_t *blk = src + b * Q4_AUD_Q5_BLOCK_BYTES;
+        uint16_t dh = 0u;
+        memcpy(&dh, blk, 2u);
+        const float d = q4_aud_fp16_to_f32(dh);
+        const uint32_t qh_bits = ((uint32_t)blk[2]) |
+                                 ((uint32_t)blk[3] << 8) |
+                                 ((uint32_t)blk[4] << 16) |
+                                 ((uint32_t)blk[5] << 24);
+        const uint8_t *qs = blk + 6u;
+        const size_t base = b * Q4_AUD_Q5_BLOCK_ELEMS;
+        for (size_t j = 0u; j < 16u; j++) {
+            const int hi0 = (int)((qh_bits >> j) & 1u) << 4;
+            const int hi1 = (int)((qh_bits >> (j + 16u)) & 1u) << 4;
+            const int q0  = ((int)(qs[j] & 0x0Fu) | hi0) - 16;
+            const int q1  = ((int)(qs[j] >> 4)    | hi1) - 16;
+            if (base + j < n_elems)       dst[base + j]       = d * (float)q0;
+            if (base + j + 16u < n_elems) dst[base + j + 16u] = d * (float)q1;
+        }
+    }
+}
+
+void q4_aud_repack_q5_0_to_4x4(const uint8_t *src_q5_rows,
+                               uint8_t *dst_4x4,
+                               uint32_t N,
+                               uint32_t K) {
+    if (!src_q5_rows || !dst_4x4 || N == 0u || K == 0u) return;
+    const size_t nb      = ((size_t)K + Q4_AUD_Q5_BLOCK_ELEMS - 1u) / Q4_AUD_Q5_BLOCK_ELEMS;
+    const size_t rstride = nb * Q4_AUD_Q5_BLOCK_BYTES;
+    const size_t ngroups = ((size_t)N + 3u) >> 2;
+    for (size_t g = 0u; g < ngroups; g++) {
+        uint8_t *gdst = dst_4x4 + g * nb * Q4_AUD_Q5_4X4_BLOCK_BYTES;
+        for (size_t b = 0u; b < nb; b++) {
+            uint8_t *sblk = gdst + b * Q4_AUD_Q5_4X4_BLOCK_BYTES;
+            memset(sblk, 0, Q4_AUD_Q5_4X4_BLOCK_BYTES);
+            for (uint32_t r = 0u; r < 4u; r++) {
+                const uint32_t row = (uint32_t)(g * 4u + r);
+                if (row >= N) continue;
+                const uint8_t *src_blk = src_q5_rows + (size_t)row * rstride + b * Q4_AUD_Q5_BLOCK_BYTES;
+                memcpy(sblk + (size_t)r * 2u,        src_blk + 0u, 2u);  /* fp16 d[r] */
+                memcpy(sblk + 8u  + (size_t)r * 4u,  src_blk + 2u, 4u);  /* qh[r][0..3] */
+                memcpy(sblk + 24u + (size_t)r * 16u, src_blk + 6u, 16u); /* qs[r][0..15] */
+            }
+        }
+    }
+}
+
+void q4_aud_dequantize_q5_0_4x4_row(const uint8_t *src_4x4,
+                                    uint32_t row,
+                                    uint32_t K,
+                                    float *dst) {
+    if (!src_4x4 || !dst || K == 0u) return;
+    const size_t   nb   = ((size_t)K + Q4_AUD_Q5_BLOCK_ELEMS - 1u) / Q4_AUD_Q5_BLOCK_ELEMS;
+    const size_t   g    = (size_t)(row >> 2);
+    const uint32_t r    = row & 3u;
+    const uint8_t *gsrc = src_4x4 + g * nb * Q4_AUD_Q5_4X4_BLOCK_BYTES;
+    for (size_t b = 0u; b < nb; b++) {
+        const uint8_t *sblk = gsrc + b * Q4_AUD_Q5_4X4_BLOCK_BYTES;
+        uint16_t dh = 0u;
+        memcpy(&dh, sblk + (size_t)r * 2u, 2u);
+        const float d = q4_aud_fp16_to_f32(dh);
+        const uint8_t *qh = sblk + 8u + (size_t)r * 4u;
+        const uint32_t qh_bits = ((uint32_t)qh[0]) |
+                                 ((uint32_t)qh[1] << 8) |
+                                 ((uint32_t)qh[2] << 16) |
+                                 ((uint32_t)qh[3] << 24);
+        const uint8_t *qs = sblk + 24u + (size_t)r * 16u;
+        const size_t base = b * Q4_AUD_Q5_BLOCK_ELEMS;
+        for (size_t j = 0u; j < 16u; j++) {
+            const int hi0 = (int)((qh_bits >> j) & 1u) << 4;
+            const int hi1 = (int)((qh_bits >> (j + 16u)) & 1u) << 4;
+            const int q0  = ((int)(qs[j] & 0x0Fu) | hi0) - 16;
+            const int q1  = ((int)(qs[j] >> 4)    | hi1) - 16;
+            if (base + j < (size_t)K)       dst[base + j]       = d * (float)q0;
+            if (base + j + 16u < (size_t)K) dst[base + j + 16u] = d * (float)q1;
+        }
+    }
+}
+
 /* =========================================================================
  * 3. Safe Container Bounds Validation & Q4AU v1 mmap Loader
  * ========================================================================= */
@@ -436,6 +582,14 @@ static bool mul_size_checked(size_t a, size_t b, size_t *out) {
 #endif
 }
 
+static size_t q5_4x4_group_stride(uint32_t K) {
+    if (K == 0u) return 0u;
+    const uint64_t nblk = ((uint64_t)K + 31ULL) >> 5;
+    if (nblk > (uint64_t)SIZE_MAX) return 0u;
+    size_t out = 0u;
+    return mul_size_checked((size_t)nblk, (size_t)Q4_AUD_Q5_4X4_BLOCK_BYTES, &out) ? out : 0u;
+}
+
 static size_t row_byte_stride(uint32_t qtype, uint32_t K) {
     if (K == 0u) return 0u;
     size_t out = 0u;
@@ -455,6 +609,14 @@ static size_t row_byte_stride(uint32_t qtype, uint32_t K) {
             if (nblk > (uint64_t)SIZE_MAX) return 0u;
             return mul_size_checked((size_t)nblk, (size_t)Q4_AUD_Q4_BLOCK_BYTES, &out) ? out : 0u;
         }
+        case Q4_AUD_QT_Q5_0_G32: {
+            const uint64_t nblk = ((uint64_t)K + 31ULL) >> 5;
+            if (nblk > (uint64_t)SIZE_MAX) return 0u;
+            return mul_size_checked((size_t)nblk, (size_t)Q4_AUD_Q5_BLOCK_BYTES, &out) ? out : 0u;
+        }
+        case Q4_AUD_QT_Q5_0_4X4:
+            /* 4-row superblock stride (used via group index row >> 2) */
+            return q5_4x4_group_stride(K);
         default:
             return 0u;
     }
@@ -469,6 +631,14 @@ size_t q4_aud_expected_bytes(uint32_t qtype, uint32_t n_dims, const uint32_t dim
     }
     const uint32_t inner = dims[n_dims - 1u];
     if (inner == 0u) return 0u;
+    if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4) {
+        const size_t gstride = q5_4x4_group_stride(inner);
+        if (gstride == 0u || outer > SIZE_MAX - 3u) return 0u;
+        const size_t ngroups = (outer + 3u) >> 2;
+        size_t total = 0u;
+        if (!mul_size_checked(ngroups, gstride, &total)) return 0u;
+        return total;
+    }
     const size_t rbytes = row_byte_stride(qtype, inner);
     if (rbytes == 0u) return 0u;
     size_t total = 0u;
@@ -546,7 +716,7 @@ int q4_aud_validate_tensor_entry(const q4_audio_tensor_entry_t *te,
         set_err(err_buf, err_cap, "q4_aud_validate_tensor_entry: invalid arguments");
         return Q4_AUD_ERR_ARG;
     }
-    if (te->qtype > (uint32_t)Q4_AUD_QT_BF16 || te->n_dims == 0u || te->n_dims > 4u) {
+    if (te->qtype > (uint32_t)Q4_AUD_QT_Q5_0_4X4 || te->n_dims == 0u || te->n_dims > 4u) {
         set_err(err_buf, err_cap, "q4_aud_file_open: invalid tensor qtype or n_dims");
         return Q4_AUD_ERR_FORMAT;
     }
@@ -831,6 +1001,8 @@ static void dequant_row(const uint8_t *src, uint32_t qtype, uint32_t K, float *d
         q4_aud_dequantize_q8_0(src, dst, K);
     } else if (qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32) {
         q4_aud_dequantize_q4_0(src, dst, K);
+    } else if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_G32) {
+        q4_aud_dequantize_q5_0(src, dst, K);
     }
 }
 
@@ -850,6 +1022,12 @@ int q4_aud_tensor_to_f32(const q4_audio_file_t *f,
     if (!mul_size_checked(outer, (size_t)inner, &total_elems) || total_elems > max_elems) {
         return Q4_AUD_ERR_ARG;
     }
+    if (te->qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4) {
+        for (size_t r = 0u; r < outer; r++) {
+            q4_aud_dequantize_q5_0_4x4_row(data, (uint32_t)r, inner, out_f32 + r * inner);
+        }
+        return Q4_AUD_OK;
+    }
     const size_t rstride = row_byte_stride(te->qtype, inner);
     for (size_t r = 0u; r < outer; r++) {
         dequant_row(data + r * rstride, te->qtype, inner, out_f32 + r * inner);
@@ -866,6 +1044,10 @@ int q4_aud_tensor_row_to_f32(const q4_audio_file_t *f,
     if (row >= te->dims[0] || k_cols != te->dims[1]) return Q4_AUD_ERR_ARG;
     const uint8_t *data = q4_aud_tensor_data(f, te);
     if (!data) return Q4_AUD_ERR_FORMAT;
+    if (te->qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4) {
+        q4_aud_dequantize_q5_0_4x4_row(data, row, k_cols, out_row);
+        return Q4_AUD_OK;
+    }
     const size_t rstride = row_byte_stride(te->qtype, k_cols);
     dequant_row(data + (size_t)row * rstride, te->qtype, k_cols, out_row);
     return Q4_AUD_OK;
@@ -886,8 +1068,16 @@ typedef struct q8_act_vec_s {
 #define Q4_AUD_TPOOL_MAX_THREADS 8
 #define Q4_AUD_TPOOL_MAX_WORKERS (Q4_AUD_TPOOL_MAX_THREADS - 1)
 #define Q4_AUD_TPOOL_SPIN_ITERS  16000
+#define Q4_AUD_NUM_TPOOLS        2
 
 typedef void (*aud_tpool_fn_t)(void *ctx, int tid, int nt);
+
+struct aud_tpool_s;
+
+typedef struct aud_tpool_worker_arg_s {
+    struct aud_tpool_s *pool;
+    int                 wid;
+} aud_tpool_worker_arg_t;
 
 typedef struct aud_tpool_slot_s {
     _Alignas(64) _Atomic uint64_t gen;
@@ -895,39 +1085,56 @@ typedef struct aud_tpool_slot_s {
 } aud_tpool_slot_t;
 
 typedef struct aud_tpool_s {
-    pthread_mutex_t  dispatch_mu;
-    pthread_mutex_t  mu;
-    pthread_cond_t   cv_work;
-    pthread_t        workers[Q4_AUD_TPOOL_MAX_WORKERS];
-    int              worker_ids[Q4_AUD_TPOOL_MAX_WORKERS];
-    int              n_workers;
-    bool             atexit_registered;
-    bool             shutdown_done;
+    pthread_mutex_t        dispatch_mu;
+    pthread_mutex_t        mu;
+    pthread_cond_t         cv_work;
+    pthread_t              workers[Q4_AUD_TPOOL_MAX_WORKERS];
+    aud_tpool_worker_arg_t worker_args[Q4_AUD_TPOOL_MAX_WORKERS];
+    int                    n_workers;
+    bool                   shutdown_done;
 
-    aud_tpool_fn_t   fn;
-    void            *ctx;
-    int              cur_nt;
+    aud_tpool_fn_t         fn;
+    void                  *ctx;
+    int                    cur_nt;
 
-    aud_tpool_slot_t w_slot[Q4_AUD_TPOOL_MAX_WORKERS];
-    _Alignas(64) _Atomic int      done_workers;
-    _Alignas(64) _Atomic int      stop;
+    aud_tpool_slot_t       w_slot[Q4_AUD_TPOOL_MAX_WORKERS];
+    _Alignas(64) _Atomic int done_workers;
+    _Alignas(64) _Atomic int stop;
 
     /* Reusable GEMM scratch arena (owned under dispatch_mu, freed on close/shutdown) */
-    int8_t          *gemm_a_pack;
-    size_t           gemm_a_pack_cap;
-    float           *gemm_a_sc;
-    size_t           gemm_a_sc_cap;
-    int8_t          *gemm_b_pack[Q4_AUD_TPOOL_MAX_THREADS];
-    size_t           gemm_b_pack_cap[Q4_AUD_TPOOL_MAX_THREADS];
-    float           *gemm_b_sc[Q4_AUD_TPOOL_MAX_THREADS];
-    size_t           gemm_b_sc_cap[Q4_AUD_TPOOL_MAX_THREADS];
+    int8_t                *gemm_a_pack;
+    size_t                 gemm_a_pack_cap;
+    float                 *gemm_a_sc;
+    size_t                 gemm_a_sc_cap;
+    int8_t                *gemm_b_pack[Q4_AUD_TPOOL_MAX_THREADS];
+    size_t                 gemm_b_pack_cap[Q4_AUD_TPOOL_MAX_THREADS];
+    float                 *gemm_b_sc[Q4_AUD_TPOOL_MAX_THREADS];
+    size_t                 gemm_b_sc_cap[Q4_AUD_TPOOL_MAX_THREADS];
 } aud_tpool_t;
 
-static aud_tpool_t g_tpool = {
-    .dispatch_mu = PTHREAD_MUTEX_INITIALIZER,
-    .mu          = PTHREAD_MUTEX_INITIALIZER,
-    .cv_work     = PTHREAD_COND_INITIALIZER,
+static _Alignas(64) aud_tpool_t g_tpools[Q4_AUD_NUM_TPOOLS] = {
+    {
+        .dispatch_mu = PTHREAD_MUTEX_INITIALIZER,
+        .mu          = PTHREAD_MUTEX_INITIALIZER,
+        .cv_work     = PTHREAD_COND_INITIALIZER,
+    },
+    {
+        .dispatch_mu = PTHREAD_MUTEX_INITIALIZER,
+        .mu          = PTHREAD_MUTEX_INITIALIZER,
+        .cv_work     = PTHREAD_COND_INITIALIZER,
+    }
 };
+
+static pthread_once_t g_tpool_atexit_once = PTHREAD_ONCE_INIT;
+static _Thread_local int t_aud_pool_idx = 0;
+
+void q4_aud_thread_set_pool(int pool_id) {
+    t_aud_pool_idx = (pool_id == 1) ? 1 : 0;
+}
+
+static inline aud_tpool_t *aud_cur_tpool(void) {
+    return &g_tpools[t_aud_pool_idx & 1];
+}
 
 static inline void aud_cpu_relax(void) {
 #if defined(__aarch64__)
@@ -940,87 +1147,99 @@ static inline void aud_cpu_relax(void) {
 }
 
 static void *aud_tpool_worker_main(void *arg) {
-    const int wid = *(const int *)arg;
+    const aud_tpool_worker_arg_t *wa = (const aud_tpool_worker_arg_t *)arg;
+    aud_tpool_t *pool = wa->pool;
+    const int wid     = wa->wid;
     uint64_t seen_gen = 0ULL;
 
     for (;;) {
-        uint64_t cur_gen = atomic_load_explicit(&g_tpool.w_slot[wid].gen, memory_order_acquire);
+        uint64_t cur_gen = atomic_load_explicit(&pool->w_slot[wid].gen, memory_order_acquire);
         if (cur_gen == seen_gen) {
             for (int s = 0; s < Q4_AUD_TPOOL_SPIN_ITERS; s++) {
-                if (atomic_load_explicit(&g_tpool.stop, memory_order_acquire) != 0) return NULL;
-                cur_gen = atomic_load_explicit(&g_tpool.w_slot[wid].gen, memory_order_acquire);
+                if (atomic_load_explicit(&pool->stop, memory_order_acquire) != 0) return NULL;
+                cur_gen = atomic_load_explicit(&pool->w_slot[wid].gen, memory_order_acquire);
                 if (cur_gen != seen_gen) break;
                 aud_cpu_relax();
             }
         }
         if (cur_gen == seen_gen) {
-            pthread_mutex_lock(&g_tpool.mu);
-            atomic_store_explicit(&g_tpool.w_slot[wid].sleeping, 1, memory_order_relaxed);
+            pthread_mutex_lock(&pool->mu);
+            atomic_store_explicit(&pool->w_slot[wid].sleeping, 1, memory_order_relaxed);
             atomic_thread_fence(memory_order_seq_cst);
             for (;;) {
-                if (atomic_load_explicit(&g_tpool.stop, memory_order_acquire) != 0) {
-                    atomic_store_explicit(&g_tpool.w_slot[wid].sleeping, 0, memory_order_relaxed);
-                    pthread_mutex_unlock(&g_tpool.mu);
+                if (atomic_load_explicit(&pool->stop, memory_order_acquire) != 0) {
+                    atomic_store_explicit(&pool->w_slot[wid].sleeping, 0, memory_order_relaxed);
+                    pthread_mutex_unlock(&pool->mu);
                     return NULL;
                 }
-                cur_gen = atomic_load_explicit(&g_tpool.w_slot[wid].gen, memory_order_acquire);
+                cur_gen = atomic_load_explicit(&pool->w_slot[wid].gen, memory_order_acquire);
                 if (cur_gen != seen_gen) break;
-                pthread_cond_wait(&g_tpool.cv_work, &g_tpool.mu);
+                pthread_cond_wait(&pool->cv_work, &pool->mu);
             }
-            atomic_store_explicit(&g_tpool.w_slot[wid].sleeping, 0, memory_order_relaxed);
-            pthread_mutex_unlock(&g_tpool.mu);
+            atomic_store_explicit(&pool->w_slot[wid].sleeping, 0, memory_order_relaxed);
+            pthread_mutex_unlock(&pool->mu);
         }
-        if (atomic_load_explicit(&g_tpool.stop, memory_order_acquire) != 0) return NULL;
+        if (atomic_load_explicit(&pool->stop, memory_order_acquire) != 0) return NULL;
 
         seen_gen = cur_gen;
-        g_tpool.fn(g_tpool.ctx, wid + 1, g_tpool.cur_nt);
-        atomic_fetch_add_explicit(&g_tpool.done_workers, 1, memory_order_release);
+        pool->fn(pool->ctx, wid + 1, pool->cur_nt);
+        atomic_fetch_add_explicit(&pool->done_workers, 1, memory_order_release);
     }
 }
 
-static void aud_tpool_free_scratch_locked(void) {
-    free(g_tpool.gemm_a_pack);
-    free(g_tpool.gemm_a_sc);
-    g_tpool.gemm_a_pack     = NULL;
-    g_tpool.gemm_a_pack_cap = 0u;
-    g_tpool.gemm_a_sc       = NULL;
-    g_tpool.gemm_a_sc_cap   = 0u;
+static void aud_tpool_free_scratch_locked(aud_tpool_t *pool) {
+    free(pool->gemm_a_pack);
+    free(pool->gemm_a_sc);
+    pool->gemm_a_pack     = NULL;
+    pool->gemm_a_pack_cap = 0u;
+    pool->gemm_a_sc       = NULL;
+    pool->gemm_a_sc_cap   = 0u;
     for (int t = 0; t < Q4_AUD_TPOOL_MAX_THREADS; t++) {
-        free(g_tpool.gemm_b_pack[t]);
-        free(g_tpool.gemm_b_sc[t]);
-        g_tpool.gemm_b_pack[t]     = NULL;
-        g_tpool.gemm_b_pack_cap[t] = 0u;
-        g_tpool.gemm_b_sc[t]       = NULL;
-        g_tpool.gemm_b_sc_cap[t]   = 0u;
+        free(pool->gemm_b_pack[t]);
+        free(pool->gemm_b_sc[t]);
+        pool->gemm_b_pack[t]     = NULL;
+        pool->gemm_b_pack_cap[t] = 0u;
+        pool->gemm_b_sc[t]       = NULL;
+        pool->gemm_b_sc_cap[t]   = 0u;
     }
 }
 
 void q4_aud_scratch_release(void) {
-    pthread_mutex_lock(&g_tpool.dispatch_mu);
-    aud_tpool_free_scratch_locked();
-    pthread_mutex_unlock(&g_tpool.dispatch_mu);
+    for (int pi = 0; pi < Q4_AUD_NUM_TPOOLS; pi++) {
+        aud_tpool_t *pool = &g_tpools[pi];
+        pthread_mutex_lock(&pool->dispatch_mu);
+        aud_tpool_free_scratch_locked(pool);
+        pthread_mutex_unlock(&pool->dispatch_mu);
+    }
 }
 
 static void aud_tpool_shutdown(void) {
-    pthread_mutex_lock(&g_tpool.dispatch_mu);
-    if (g_tpool.shutdown_done) {
-        pthread_mutex_unlock(&g_tpool.dispatch_mu);
-        return;
-    }
-    g_tpool.shutdown_done = true;
-    const int nw = g_tpool.n_workers;
-    if (nw > 0) {
-        pthread_mutex_lock(&g_tpool.mu);
-        atomic_store_explicit(&g_tpool.stop, 1, memory_order_seq_cst);
-        pthread_cond_broadcast(&g_tpool.cv_work);
-        pthread_mutex_unlock(&g_tpool.mu);
-        for (int w = 0; w < nw; w++) {
-            pthread_join(g_tpool.workers[w], NULL);
+    for (int pi = 0; pi < Q4_AUD_NUM_TPOOLS; pi++) {
+        aud_tpool_t *pool = &g_tpools[pi];
+        pthread_mutex_lock(&pool->dispatch_mu);
+        if (pool->shutdown_done) {
+            pthread_mutex_unlock(&pool->dispatch_mu);
+            continue;
         }
-        g_tpool.n_workers = 0;
+        pool->shutdown_done = true;
+        const int nw = pool->n_workers;
+        if (nw > 0) {
+            pthread_mutex_lock(&pool->mu);
+            atomic_store_explicit(&pool->stop, 1, memory_order_seq_cst);
+            pthread_cond_broadcast(&pool->cv_work);
+            pthread_mutex_unlock(&pool->mu);
+            for (int w = 0; w < nw; w++) {
+                pthread_join(pool->workers[w], NULL);
+            }
+            pool->n_workers = 0;
+        }
+        aud_tpool_free_scratch_locked(pool);
+        pthread_mutex_unlock(&pool->dispatch_mu);
     }
-    aud_tpool_free_scratch_locked();
-    pthread_mutex_unlock(&g_tpool.dispatch_mu);
+}
+
+static void aud_tpool_register_atexit_once(void) {
+    (void)atexit(aud_tpool_shutdown);
 }
 
 __attribute__((destructor))
@@ -1028,72 +1247,69 @@ static void aud_tpool_dso_fini(void) {
     aud_tpool_shutdown();
 }
 
-static int aud_tpool_ensure_workers_locked(int nt) {
-    if (nt <= 1 || g_tpool.shutdown_done) return 1;
+static int aud_tpool_ensure_workers_locked(aud_tpool_t *pool, int nt) {
+    if (nt <= 1 || pool->shutdown_done) return 1;
     if (nt > Q4_AUD_TPOOL_MAX_THREADS) nt = Q4_AUD_TPOOL_MAX_THREADS;
     const int need_workers = nt - 1;
-    if (g_tpool.n_workers < need_workers) {
-        pthread_mutex_lock(&g_tpool.mu);
-        if (!g_tpool.atexit_registered) {
-            if (atexit(aud_tpool_shutdown) == 0) {
-                g_tpool.atexit_registered = true;
-            }
-        }
-        while (g_tpool.n_workers < need_workers) {
-            const int wid = g_tpool.n_workers;
-            g_tpool.worker_ids[wid] = wid;
-            atomic_store_explicit(&g_tpool.w_slot[wid].gen, 0ULL, memory_order_relaxed);
-            atomic_store_explicit(&g_tpool.w_slot[wid].sleeping, 0, memory_order_relaxed);
-            if (pthread_create(&g_tpool.workers[wid], NULL, aud_tpool_worker_main,
-                               &g_tpool.worker_ids[wid]) != 0) {
-                nt = g_tpool.n_workers + 1;
+    if (pool->n_workers < need_workers) {
+        pthread_once(&g_tpool_atexit_once, aud_tpool_register_atexit_once);
+        pthread_mutex_lock(&pool->mu);
+        while (pool->n_workers < need_workers) {
+            const int wid = pool->n_workers;
+            pool->worker_args[wid].pool = pool;
+            pool->worker_args[wid].wid  = wid;
+            atomic_store_explicit(&pool->w_slot[wid].gen, 0ULL, memory_order_relaxed);
+            atomic_store_explicit(&pool->w_slot[wid].sleeping, 0, memory_order_relaxed);
+            if (pthread_create(&pool->workers[wid], NULL, aud_tpool_worker_main,
+                               &pool->worker_args[wid]) != 0) {
+                nt = pool->n_workers + 1;
                 break;
             }
-            g_tpool.n_workers++;
+            pool->n_workers++;
         }
-        pthread_mutex_unlock(&g_tpool.mu);
+        pthread_mutex_unlock(&pool->mu);
     }
     return nt;
 }
 
-static void aud_tpool_run_locked(aud_tpool_fn_t fn, void *ctx, int nt) {
-    nt = aud_tpool_ensure_workers_locked(nt);
+static void aud_tpool_run_locked(aud_tpool_t *pool, aud_tpool_fn_t fn, void *ctx, int nt) {
+    nt = aud_tpool_ensure_workers_locked(pool, nt);
     if (nt <= 1) {
         fn(ctx, 0, 1);
         return;
     }
 
     const int active = nt - 1;
-    g_tpool.fn     = fn;
-    g_tpool.ctx    = ctx;
-    g_tpool.cur_nt = nt;
-    atomic_store_explicit(&g_tpool.done_workers, 0, memory_order_relaxed);
+    pool->fn     = fn;
+    pool->ctx    = ctx;
+    pool->cur_nt = nt;
+    atomic_store_explicit(&pool->done_workers, 0, memory_order_relaxed);
 
     for (int w = 0; w < active; w++) {
-        uint64_t next_gen = atomic_load_explicit(&g_tpool.w_slot[w].gen, memory_order_relaxed) + 1ULL;
-        atomic_store_explicit(&g_tpool.w_slot[w].gen, next_gen, memory_order_release);
+        uint64_t next_gen = atomic_load_explicit(&pool->w_slot[w].gen, memory_order_relaxed) + 1ULL;
+        atomic_store_explicit(&pool->w_slot[w].gen, next_gen, memory_order_release);
     }
     /* Single full Dekker fence across all active slots (replaces active x seq_cst RMWs!) */
     atomic_thread_fence(memory_order_seq_cst);
 
     bool need_wake = false;
     for (int w = 0; w < active; w++) {
-        if (atomic_load_explicit(&g_tpool.w_slot[w].sleeping, memory_order_acquire) != 0) {
+        if (atomic_load_explicit(&pool->w_slot[w].sleeping, memory_order_acquire) != 0) {
             need_wake = true;
             break;
         }
     }
     if (need_wake) {
-        pthread_mutex_lock(&g_tpool.mu);
-        pthread_cond_broadcast(&g_tpool.cv_work);
-        pthread_mutex_unlock(&g_tpool.mu);
+        pthread_mutex_lock(&pool->mu);
+        pthread_cond_broadcast(&pool->cv_work);
+        pthread_mutex_unlock(&pool->mu);
     }
 
     /* Main thread executes slice 0 immediately */
     fn(ctx, 0, nt);
 
     int spin = 0;
-    while (atomic_load_explicit(&g_tpool.done_workers, memory_order_acquire) < active) {
+    while (atomic_load_explicit(&pool->done_workers, memory_order_acquire) < active) {
         aud_cpu_relax();
         if (++spin > 8192) {
             sched_yield();
@@ -1109,19 +1325,20 @@ static void aud_tpool_run(aud_tpool_fn_t fn, void *ctx, int nt) {
     }
     if (nt > Q4_AUD_TPOOL_MAX_THREADS) nt = Q4_AUD_TPOOL_MAX_THREADS;
 
-    /* Contention-free 1T fallback if concurrent full-duplex threads collide */
-    if (pthread_mutex_trylock(&g_tpool.dispatch_mu) != 0) {
+    aud_tpool_t *pool = aud_cur_tpool();
+    /* Contention-free 1T fallback if concurrent threads share the same pool */
+    if (pthread_mutex_trylock(&pool->dispatch_mu) != 0) {
         fn(ctx, 0, 1);
         return;
     }
-    if (g_tpool.shutdown_done) {
-        pthread_mutex_unlock(&g_tpool.dispatch_mu);
+    if (pool->shutdown_done) {
+        pthread_mutex_unlock(&pool->dispatch_mu);
         fn(ctx, 0, 1);
         return;
     }
 
-    aud_tpool_run_locked(fn, ctx, nt);
-    pthread_mutex_unlock(&g_tpool.dispatch_mu);
+    aud_tpool_run_locked(pool, fn, ctx, nt);
+    pthread_mutex_unlock(&pool->dispatch_mu);
 }
 
 void q4_aud_parallel_for(q4_aud_par_fn_t fn, void *ctx, int n_threads) {
@@ -1296,6 +1513,129 @@ static inline float dot_q4_0_row(const uint8_t *w_row, const q8_act_vec_t *ax) {
     return acc;
 }
 
+static inline bool aud_is_quant_qtype(uint32_t qtype) {
+    return (qtype == (uint32_t)Q4_AUD_QT_Q8_0_G32 ||
+            qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32 ||
+            qtype == (uint32_t)Q4_AUD_QT_Q5_0_G32 ||
+            qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4);
+}
+
+static inline float dot_q5_0_row(const uint8_t *w_row, const q8_act_vec_t *ax) {
+    const size_t nb = ax->nb;
+#if defined(__aarch64__)
+    if (aud_has_sdot()) {
+        return q4aud_gemv_q5_0_sdot_aarch64(w_row, ax->qs, ax->scales, (uint32_t)nb);
+    }
+#endif
+    float acc = 0.0f;
+    for (size_t b = 0u; b < nb; b++) {
+        const uint8_t *blk = w_row + b * Q4_AUD_Q5_BLOCK_BYTES;
+        uint16_t dh = 0u;
+        memcpy(&dh, blk, 2u);
+        const float dw = aud_fp16_fast(dh);
+        const uint32_t qh_bits = ((uint32_t)blk[2]) |
+                                 ((uint32_t)blk[3] << 8) |
+                                 ((uint32_t)blk[4] << 16) |
+                                 ((uint32_t)blk[5] << 24);
+        const uint8_t *qs = blk + 6u;
+        const int8_t  *xq = ax->qs + b * 32u;
+        int32_t idot = 0;
+        for (int j = 0; j < 16; j++) {
+            const int hi0 = (int)((qh_bits >> j) & 1u) << 4;
+            const int hi1 = (int)((qh_bits >> (j + 16)) & 1u) << 4;
+            const int q0  = ((int)(qs[j] & 0x0Fu) | hi0) - 16;
+            const int q1  = ((int)(qs[j] >> 4)    | hi1) - 16;
+            idot += q0 * (int32_t)xq[j] + q1 * (int32_t)xq[j + 16];
+        }
+        acc += (dw * ax->scales[b]) * (float)idot;
+    }
+    return acc;
+}
+
+static inline void dot_q5_0_4row(const uint8_t *w0, const uint8_t *w1,
+                                 const uint8_t *w2, const uint8_t *w3,
+                                 const q8_act_vec_t *ax, float out[4]) {
+    const size_t nb = ax->nb;
+#if defined(__aarch64__)
+    if (aud_has_sdot()) {
+        q4aud_gemv_q5_0_4row_sdot_aarch64(w0, w1, w2, w3, ax->qs, ax->scales, (uint32_t)nb, out);
+        return;
+    }
+#endif
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (size_t b = 0u; b < nb; b++) {
+        const size_t off = b * Q4_AUD_Q5_BLOCK_BYTES;
+        const int8_t *xq = ax->qs + b * 32u;
+        const float   dx = ax->scales[b];
+        const uint8_t *ws[4] = { w0 + off, w1 + off, w2 + off, w3 + off };
+        float dws[4];
+        int32_t idots[4] = { 0, 0, 0, 0 };
+        for (int r = 0; r < 4; r++) {
+            uint16_t dh = 0u;
+            memcpy(&dh, ws[r], 2u);
+            dws[r] = aud_fp16_fast(dh);
+            const uint32_t qh_bits = ((uint32_t)ws[r][2]) |
+                                     ((uint32_t)ws[r][3] << 8) |
+                                     ((uint32_t)ws[r][4] << 16) |
+                                     ((uint32_t)ws[r][5] << 24);
+            const uint8_t *qs = ws[r] + 6u;
+            int32_t s = 0;
+            for (int j = 0; j < 16; j++) {
+                const int hi0 = (int)((qh_bits >> j) & 1u) << 4;
+                const int hi1 = (int)((qh_bits >> (j + 16)) & 1u) << 4;
+                const int q0  = ((int)(qs[j] & 0x0Fu) | hi0) - 16;
+                const int q1  = ((int)(qs[j] >> 4)    | hi1) - 16;
+                s += q0 * (int32_t)xq[j] + q1 * (int32_t)xq[j + 16];
+            }
+            idots[r] = s;
+        }
+        acc0 += (dws[0] * dx) * (float)idots[0];
+        acc1 += (dws[1] * dx) * (float)idots[1];
+        acc2 += (dws[2] * dx) * (float)idots[2];
+        acc3 += (dws[3] * dx) * (float)idots[3];
+    }
+    out[0] = acc0; out[1] = acc1; out[2] = acc2; out[3] = acc3;
+}
+
+static inline void dot_q5_0_4x4(const uint8_t *w_grp,
+                                const q8_act_vec_t *ax,
+                                float out[4]) {
+    const size_t nb = ax->nb;
+#if defined(__aarch64__)
+    if (aud_has_sdot()) {
+        q4aud_gemv_q5_0_4x4_sdot_aarch64(w_grp, ax->qs, ax->scales, (uint32_t)nb, out);
+        return;
+    }
+#endif
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (size_t b = 0u; b < nb; b++) {
+        const uint8_t *sblk = w_grp + b * Q4_AUD_Q5_4X4_BLOCK_BYTES;
+        const int8_t  *xq   = ax->qs + b * 32u;
+        const float    dx   = ax->scales[b];
+        for (int r = 0; r < 4; r++) {
+            uint16_t dh = 0u;
+            memcpy(&dh, sblk + (size_t)r * 2u, 2u);
+            const float dw = aud_fp16_fast(dh);
+            const uint8_t *qh = sblk + 8u + (size_t)r * 4u;
+            const uint32_t qh_bits = ((uint32_t)qh[0]) |
+                                     ((uint32_t)qh[1] << 8) |
+                                     ((uint32_t)qh[2] << 16) |
+                                     ((uint32_t)qh[3] << 24);
+            const uint8_t *qs = sblk + 24u + (size_t)r * 16u;
+            int32_t s = 0;
+            for (int j = 0; j < 16; j++) {
+                const int hi0 = (int)((qh_bits >> j) & 1u) << 4;
+                const int hi1 = (int)((qh_bits >> (j + 16)) & 1u) << 4;
+                const int q0  = ((int)(qs[j] & 0x0Fu) | hi0) - 16;
+                const int q1  = ((int)(qs[j] >> 4)    | hi1) - 16;
+                s += q0 * (int32_t)xq[j] + q1 * (int32_t)xq[j + 16];
+            }
+            acc[r] += (dw * dx) * (float)s;
+        }
+    }
+    out[0] = acc[0]; out[1] = acc[1]; out[2] = acc[2]; out[3] = acc[3];
+}
+
 static float dot_generic_row(const uint8_t *w_row, uint32_t qtype, uint32_t K,
                              const float *x, const q8_act_vec_t *ax) {
     if (qtype == (uint32_t)Q4_AUD_QT_F32) {
@@ -1313,6 +1653,8 @@ static float dot_generic_row(const uint8_t *w_row, uint32_t qtype, uint32_t K,
         return dot_q8_0_row(w_row, ax);
     } else if (qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32 && ax && ax->qs) {
         return dot_q4_0_row(w_row, ax);
+    } else if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_G32 && ax && ax->qs) {
+        return dot_q5_0_row(w_row, ax);
     } else if (qtype == (uint32_t)Q4_AUD_QT_F16) {
         double sum = 0.0;
         for (uint32_t k = 0u; k < K; k++) {
@@ -1331,6 +1673,17 @@ static float dot_generic_row(const uint8_t *w_row, uint32_t qtype, uint32_t K,
         return (float)sum;
     }
     return 0.0f;
+}
+
+static inline float dot_row_by_index(const uint8_t *w_data, uint32_t qtype, uint32_t row,
+                                     uint32_t K, size_t rstride,
+                                     const float *x, const q8_act_vec_t *ax) {
+    if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4 && ax && ax->qs) {
+        float out4[4];
+        dot_q5_0_4x4(w_data + (size_t)(row >> 2) * rstride, ax, out4);
+        return out4[row & 3u];
+    }
+    return dot_generic_row(w_data + (size_t)row * rstride, qtype, K, x, ax);
 }
 
 static inline void dot_q8_0_4row(const uint8_t *w0, const uint8_t *w1,
@@ -1496,6 +1849,50 @@ static inline void gemv_run_row_range(const uint8_t *w_data,
                                       float *y,
                                       uint32_t n0,
                                       uint32_t n1) {
+    if (ax && ax->qs && qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4) {
+        uint32_t n = n0;
+        while (n < n1) {
+            const uint32_t g   = n >> 2;
+            const uint32_t r0  = n & 3u;
+            const uint32_t cnt = (n1 - n < (4u - r0)) ? (n1 - n) : (4u - r0);
+            float out4[4];
+            dot_q5_0_4x4(w_data + (size_t)g * rs, ax, out4);
+            for (uint32_t i = 0u; i < cnt; i++) {
+                float v = out4[r0 + i];
+                if (bias_opt) v += bias_opt[n + i];
+                y[n + i] = v;
+            }
+            n += cnt;
+        }
+        return;
+    }
+
+    if (ax && ax->qs && qtype == (uint32_t)Q4_AUD_QT_Q5_0_G32) {
+        uint32_t n = n0;
+        for (; n + 4u <= n1; n += 4u) {
+            const uint8_t *base = w_data + (size_t)n * rs;
+            float out4[4];
+            dot_q5_0_4row(base, base + rs, base + 2u * rs, base + 3u * rs, ax, out4);
+            if (bias_opt) {
+                y[n + 0u] = out4[0] + bias_opt[n + 0u];
+                y[n + 1u] = out4[1] + bias_opt[n + 1u];
+                y[n + 2u] = out4[2] + bias_opt[n + 2u];
+                y[n + 3u] = out4[3] + bias_opt[n + 3u];
+            } else {
+                y[n + 0u] = out4[0];
+                y[n + 1u] = out4[1];
+                y[n + 2u] = out4[2];
+                y[n + 3u] = out4[3];
+            }
+        }
+        for (; n < n1; n++) {
+            float v = dot_q5_0_row(w_data + (size_t)n * rs, ax);
+            if (bias_opt) v += bias_opt[n];
+            y[n] = v;
+        }
+        return;
+    }
+
     if (ax && ax->qs && qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32) {
         uint32_t n = n0;
         for (; n + 4u <= n1; n += 4u) {
@@ -1617,7 +2014,7 @@ void q4_aud_gemv(const uint8_t *w_data,
     q8_act_vec_t ax = { NULL, NULL, 0u };
     const q8_act_vec_t *ax_ptr = NULL;
 
-    if (qtype == (uint32_t)Q4_AUD_QT_Q8_0_G32 || qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32) {
+    if (aud_is_quant_qtype(qtype)) {
         const size_t nb = ((size_t)K + 31u) / 32u;
         if (nb <= 256u) {
             ax.scales = stack_scales;
@@ -1729,9 +2126,9 @@ void q4_aud_gemv_multi3(const uint8_t *w0, uint32_t qt0, uint32_t N0, const floa
     if (tot_n == 0u) return;
 
     const bool need_q =
-        (N0 > 0u && (qt0 == (uint32_t)Q4_AUD_QT_Q8_0_G32 || qt0 == (uint32_t)Q4_AUD_QT_Q4_0_G32)) ||
-        (N1 > 0u && (qt1 == (uint32_t)Q4_AUD_QT_Q8_0_G32 || qt1 == (uint32_t)Q4_AUD_QT_Q4_0_G32)) ||
-        (N2 > 0u && (qt2 == (uint32_t)Q4_AUD_QT_Q8_0_G32 || qt2 == (uint32_t)Q4_AUD_QT_Q4_0_G32));
+        (N0 > 0u && aud_is_quant_qtype(qt0)) ||
+        (N1 > 0u && aud_is_quant_qtype(qt1)) ||
+        (N2 > 0u && aud_is_quant_qtype(qt2));
 
     float  stack_scales[256];
     int8_t stack_qs[256 * 32] __attribute__((aligned(16)));
@@ -1810,15 +2207,61 @@ typedef struct gemv_swiglu_ctx_s {
 } gemv_swiglu_ctx_t;
 
 static void gemv_swiglu_run_range(const gemv_swiglu_ctx_t *j, uint32_t n0, uint32_t n1) {
-    const bool fast_q8 = (j->ax && j->ax->qs &&
-                          j->qt_gate == (uint32_t)Q4_AUD_QT_Q8_0_G32 &&
-                          j->qt_up   == (uint32_t)Q4_AUD_QT_Q8_0_G32);
-    const bool fast_q4 = (j->ax && j->ax->qs &&
-                          j->qt_gate == (uint32_t)Q4_AUD_QT_Q4_0_G32 &&
-                          j->qt_up   == (uint32_t)Q4_AUD_QT_Q4_0_G32);
+    const bool fast_q8  = (j->ax && j->ax->qs &&
+                           j->qt_gate == (uint32_t)Q4_AUD_QT_Q8_0_G32 &&
+                           j->qt_up   == (uint32_t)Q4_AUD_QT_Q8_0_G32);
+    const bool fast_q4  = (j->ax && j->ax->qs &&
+                           j->qt_gate == (uint32_t)Q4_AUD_QT_Q4_0_G32 &&
+                           j->qt_up   == (uint32_t)Q4_AUD_QT_Q4_0_G32);
+    const bool fast_q5  = (j->ax && j->ax->qs &&
+                           j->qt_gate == (uint32_t)Q4_AUD_QT_Q5_0_G32 &&
+                           j->qt_up   == (uint32_t)Q4_AUD_QT_Q5_0_G32);
+    const bool fast_q54 = (j->ax && j->ax->qs &&
+                           j->qt_gate == (uint32_t)Q4_AUD_QT_Q5_0_4X4 &&
+                           j->qt_up   == (uint32_t)Q4_AUD_QT_Q5_0_4X4);
 
     uint32_t n = n0;
-    if (fast_q8 || fast_q4) {
+    if (fast_q54) {
+        const size_t rsg = j->rs_gate;
+        const size_t rsu = j->rs_up;
+        while (n < n1) {
+            const uint32_t g   = n >> 2;
+            const uint32_t r0  = n & 3u;
+            const uint32_t cnt = (n1 - n < (4u - r0)) ? (n1 - n) : (4u - r0);
+            float g4[4], u4[4];
+            dot_q5_0_4x4(j->w_gate + (size_t)g * rsg, j->ax, g4);
+            dot_q5_0_4x4(j->w_up   + (size_t)g * rsu, j->ax, u4);
+            if (r0 == 0u && cnt == 4u) {
+                if (j->b_gate) {
+                    g4[0] += j->b_gate[n + 0u]; g4[1] += j->b_gate[n + 1u];
+                    g4[2] += j->b_gate[n + 2u]; g4[3] += j->b_gate[n + 3u];
+                }
+                if (j->b_up) {
+                    u4[0] += j->b_up[n + 0u]; u4[1] += j->b_up[n + 1u];
+                    u4[2] += j->b_up[n + 2u]; u4[3] += j->b_up[n + 3u];
+                }
+#if defined(__aarch64__)
+                float32x4_t gv = vld1q_f32(g4);
+                float32x4_t uv = vld1q_f32(u4);
+                vst1q_f32(j->y_out + n, vmulq_f32(aud_silu_neon_4(gv), uv));
+#else
+                for (uint32_t i = 0u; i < 4u; i++) {
+                    j->y_out[n + i] = aud_silu_scalar(g4[i]) * u4[i];
+                }
+#endif
+            } else {
+                for (uint32_t i = 0u; i < cnt; i++) {
+                    float gv = g4[r0 + i] + (j->b_gate ? j->b_gate[n + i] : 0.0f);
+                    float uv = u4[r0 + i] + (j->b_up   ? j->b_up[n + i]   : 0.0f);
+                    j->y_out[n + i] = aud_silu_scalar(gv) * uv;
+                }
+            }
+            n += cnt;
+        }
+        return;
+    }
+
+    if (fast_q8 || fast_q4 || fast_q5) {
         const size_t rsg = j->rs_gate;
         const size_t rsu = j->rs_up;
         for (; n + 4u <= n1; n += 4u) {
@@ -1828,6 +2271,9 @@ static void gemv_swiglu_run_range(const gemv_swiglu_ctx_t *j, uint32_t n0, uint3
             if (fast_q8) {
                 dot_q8_0_4row(bg, bg + rsg, bg + 2u * rsg, bg + 3u * rsg, j->ax, g4);
                 dot_q8_0_4row(bu, bu + rsu, bu + 2u * rsu, bu + 3u * rsu, j->ax, u4);
+            } else if (fast_q5) {
+                dot_q5_0_4row(bg, bg + rsg, bg + 2u * rsg, bg + 3u * rsg, j->ax, g4);
+                dot_q5_0_4row(bu, bu + rsu, bu + 2u * rsu, bu + 3u * rsu, j->ax, u4);
             } else {
                 dot_q4_0_4row(bg, bg + rsg, bg + 2u * rsg, bg + 3u * rsg, j->ax, g4);
                 dot_q4_0_4row(bu, bu + rsu, bu + 2u * rsu, bu + 3u * rsu, j->ax, u4);
@@ -1852,8 +2298,8 @@ static void gemv_swiglu_run_range(const gemv_swiglu_ctx_t *j, uint32_t n0, uint3
         }
     }
     for (; n < n1; n++) {
-        float gv = dot_generic_row(j->w_gate + (size_t)n * j->rs_gate, j->qt_gate, j->K, j->x, j->ax);
-        float uv = dot_generic_row(j->w_up   + (size_t)n * j->rs_up,   j->qt_up,   j->K, j->x, j->ax);
+        float gv = dot_row_by_index(j->w_gate, j->qt_gate, n, j->K, j->rs_gate, j->x, j->ax);
+        float uv = dot_row_by_index(j->w_up,   j->qt_up,   n, j->K, j->rs_up,   j->x, j->ax);
         if (j->b_gate) gv += j->b_gate[n];
         if (j->b_up)   uv += j->b_up[n];
         j->y_out[n] = aud_silu_scalar(gv) * uv;
@@ -1887,9 +2333,7 @@ void q4_aud_gemv_swiglu(const uint8_t *w_gate, uint32_t qt_gate, const float *b_
                         uint32_t N, uint32_t K, const float *x, float *y_out, int n_threads) {
     if (!w_gate || !w_up || !x || !y_out || N == 0u || K == 0u) return;
 
-    const bool need_q =
-        (qt_gate == (uint32_t)Q4_AUD_QT_Q8_0_G32 || qt_gate == (uint32_t)Q4_AUD_QT_Q4_0_G32 ||
-         qt_up   == (uint32_t)Q4_AUD_QT_Q8_0_G32 || qt_up   == (uint32_t)Q4_AUD_QT_Q4_0_G32);
+    const bool need_q = (aud_is_quant_qtype(qt_gate) || aud_is_quant_qtype(qt_up));
 
     float  stack_scales[256];
     int8_t stack_qs[256 * 32] __attribute__((aligned(16)));
@@ -1955,15 +2399,17 @@ void q4_aud_gemv_swiglu(const uint8_t *w_gate, uint32_t qt_gate, const float *b_
  * ========================================================================= */
 
 typedef enum aud_pack_mode_e {
-    AUD_PACK_SCALAR = 0,
-    AUD_PACK_SDOT   = 1,
-    AUD_PACK_SMMLA  = 2
+    AUD_PACK_SCALAR  = 0,
+    AUD_PACK_SDOT    = 1,
+    AUD_PACK_SMMLA   = 2,
+    AUD_PACK_SVEI8MM = 3
 } aud_pack_mode_t;
 
 static inline aud_pack_mode_t aud_select_pack_mode(void) {
 #if defined(__aarch64__)
-    if (aud_has_i8mm()) return AUD_PACK_SMMLA;
-    if (aud_has_sdot()) return AUD_PACK_SDOT;
+    if (aud_has_svei8mm()) return AUD_PACK_SVEI8MM;
+    if (aud_has_i8mm())    return AUD_PACK_SMMLA;
+    if (aud_has_sdot())    return AUD_PACK_SDOT;
 #endif
     return AUD_PACK_SCALAR;
 }
@@ -1999,8 +2445,8 @@ static inline void pack_8x32_for_mode(const int8_t raw[8][32], int8_t out_pack[2
                                       aud_pack_mode_t mode) {
     (void)mode;
 #if defined(__aarch64__)
-    if (mode == AUD_PACK_SMMLA) { pack_8x32_smmla(raw, out_pack); return; }
-    if (mode == AUD_PACK_SDOT)  { pack_8x32_sdot(raw, out_pack);  return; }
+    if (mode == AUD_PACK_SVEI8MM || mode == AUD_PACK_SMMLA) { pack_8x32_smmla(raw, out_pack); return; }
+    if (mode == AUD_PACK_SDOT) { pack_8x32_sdot(raw, out_pack); return; }
 #endif
     memcpy(out_pack, raw, 256u);
 }
@@ -2011,7 +2457,7 @@ static inline void blk32_packed_8x8_dispatch(const int8_t *a_pk,
                                              int32_t c_i32[8][8]) {
     (void)mode;
 #if defined(__aarch64__)
-    if (mode == AUD_PACK_SMMLA) {
+    if (mode == AUD_PACK_SVEI8MM || mode == AUD_PACK_SMMLA) {
         q4aud_blk32_smmla_8x8_aarch64(a_pk, b_pk, &c_i32[0][0]);
         return;
     }
@@ -2114,10 +2560,9 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
                                   uint32_t nb0,
                                   int8_t *b_pack,
                                   float *b_sc) {
-    const uint32_t nc = (nb0 + 8u <= j->N) ? 8u : (j->N - nb0);
-    const bool is_q4 = (j->qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32);
-    const size_t blk_bytes = is_q4 ? Q4_AUD_Q4_BLOCK_BYTES : Q4_AUD_Q8_BLOCK_BYTES;
-    const size_t nb = j->nb;
+    const uint32_t nc     = (nb0 + 8u <= j->N) ? 8u : (j->N - nb0);
+    const uint32_t qt     = j->qtype;
+    const size_t   nb     = j->nb;
 
     int8_t  b_raw[8][32] __attribute__((aligned(16)));
     int32_t c_i32[8][8]  __attribute__((aligned(16)));
@@ -2131,11 +2576,47 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
     for (size_t b = 0u; b < nb; b++) {
         float *bs_dst = b_sc + b * 8u;
         for (uint32_t c = 0u; c < nc; c++) {
-            const uint8_t *blk = j->w_data + (size_t)(nb0 + c) * j->rstride + b * blk_bytes;
-            uint16_t dh = 0u;
-            memcpy(&dh, blk, 2u);
-            bs_dst[c] = aud_fp16_fast(dh);
-            if (is_q4) {
+            if (qt == (uint32_t)Q4_AUD_QT_Q5_0_4X4) {
+                const uint32_t row  = nb0 + c;
+                const size_t   g    = (size_t)(row >> 2);
+                const uint32_t r4   = row & 3u;
+                const uint8_t *sblk = j->w_data + g * j->rstride + b * Q4_AUD_Q5_4X4_BLOCK_BYTES;
+                uint16_t dh = 0u;
+                memcpy(&dh, sblk + (size_t)r4 * 2u, 2u);
+                bs_dst[c] = aud_fp16_fast(dh);
+                const uint8_t *qh = sblk + 8u + (size_t)r4 * 4u;
+                const uint32_t qh_bits = ((uint32_t)qh[0]) |
+                                         ((uint32_t)qh[1] << 8) |
+                                         ((uint32_t)qh[2] << 16) |
+                                         ((uint32_t)qh[3] << 24);
+                const uint8_t *qs = sblk + 24u + (size_t)r4 * 16u;
+                for (int k = 0; k < 16; k++) {
+                    const int hi0 = (int)((qh_bits >> k) & 1u) << 4;
+                    const int hi1 = (int)((qh_bits >> (k + 16)) & 1u) << 4;
+                    b_raw[c][k]      = (int8_t)(((int)(qs[k] & 0x0Fu) | hi0) - 16);
+                    b_raw[c][k + 16] = (int8_t)(((int)(qs[k] >> 4)    | hi1) - 16);
+                }
+            } else if (qt == (uint32_t)Q4_AUD_QT_Q5_0_G32) {
+                const uint8_t *blk = j->w_data + (size_t)(nb0 + c) * j->rstride + b * Q4_AUD_Q5_BLOCK_BYTES;
+                uint16_t dh = 0u;
+                memcpy(&dh, blk, 2u);
+                bs_dst[c] = aud_fp16_fast(dh);
+                const uint32_t qh_bits = ((uint32_t)blk[2]) |
+                                         ((uint32_t)blk[3] << 8) |
+                                         ((uint32_t)blk[4] << 16) |
+                                         ((uint32_t)blk[5] << 24);
+                const uint8_t *qs = blk + 6u;
+                for (int k = 0; k < 16; k++) {
+                    const int hi0 = (int)((qh_bits >> k) & 1u) << 4;
+                    const int hi1 = (int)((qh_bits >> (k + 16)) & 1u) << 4;
+                    b_raw[c][k]      = (int8_t)(((int)(qs[k] & 0x0Fu) | hi0) - 16);
+                    b_raw[c][k + 16] = (int8_t)(((int)(qs[k] >> 4)    | hi1) - 16);
+                }
+            } else if (qt == (uint32_t)Q4_AUD_QT_Q4_0_G32) {
+                const uint8_t *blk = j->w_data + (size_t)(nb0 + c) * j->rstride + b * Q4_AUD_Q4_BLOCK_BYTES;
+                uint16_t dh = 0u;
+                memcpy(&dh, blk, 2u);
+                bs_dst[c] = aud_fp16_fast(dh);
                 const uint8_t *qs = blk + 2u;
 #if defined(__aarch64__)
                 uint8x16_t raw = vld1q_u8(qs);
@@ -2150,6 +2631,10 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
                 }
 #endif
             } else {
+                const uint8_t *blk = j->w_data + (size_t)(nb0 + c) * j->rstride + b * Q4_AUD_Q8_BLOCK_BYTES;
+                uint16_t dh = 0u;
+                memcpy(&dh, blk, 2u);
+                bs_dst[c] = aud_fp16_fast(dh);
                 memcpy(b_raw[c], blk + 2u, 32u);
             }
         }
@@ -2170,9 +2655,20 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
         const float  *a_tile_sc = j->a_sc   + (size_t)mti * nb * 8u;
 
 #if defined(__aarch64__)
-        if (j->mode == AUD_PACK_SMMLA) {
-            q4aud_gemm_smmla_8x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
+        if (j->mode == AUD_PACK_SVEI8MM) {
+            q4aud_gemm_svei8mm_4x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
+                                              (uint32_t)nb, &acc[0][0]);
+            if (mc > 4u) {
+                q4aud_gemm_svei8mm_4x8_nb_aarch64(a_tile_pk + 32u, a_tile_sc + 4u, b_pack, b_sc,
+                                                  (uint32_t)nb, &acc[4][0]);
+            }
+        } else if (j->mode == AUD_PACK_SMMLA) {
+            q4aud_gemm_smmla_4x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
                                             (uint32_t)nb, &acc[0][0]);
+            if (mc > 4u) {
+                q4aud_gemm_smmla_4x8_nb_aarch64(a_tile_pk + 32u, a_tile_sc + 4u, b_pack, b_sc,
+                                                (uint32_t)nb, &acc[4][0]);
+            }
         } else if (j->mode == AUD_PACK_SDOT) {
             q4aud_gemm_sdot_8x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
                                            (uint32_t)nb, &acc[0][0]);
@@ -2265,39 +2761,40 @@ static void tiled_q_gemm_tpool_worker(void *arg, int tid, int nt) {
     }
 }
 
-static bool aud_tpool_ensure_gemm_scratch_locked(size_t need_a_pk,
+static bool aud_tpool_ensure_gemm_scratch_locked(aud_tpool_t *pool,
+                                                 size_t need_a_pk,
                                                  size_t need_a_sc,
                                                  size_t need_b_pk,
                                                  size_t need_b_sc,
                                                  int nt) {
-    if (need_a_pk > g_tpool.gemm_a_pack_cap) {
+    if (need_a_pk > pool->gemm_a_pack_cap) {
         int8_t *p = (int8_t *)aud_alloc_aligned64(need_a_pk);
         if (!p) return false;
-        free(g_tpool.gemm_a_pack);
-        g_tpool.gemm_a_pack     = p;
-        g_tpool.gemm_a_pack_cap = need_a_pk;
+        free(pool->gemm_a_pack);
+        pool->gemm_a_pack     = p;
+        pool->gemm_a_pack_cap = need_a_pk;
     }
-    if (need_a_sc > g_tpool.gemm_a_sc_cap) {
+    if (need_a_sc > pool->gemm_a_sc_cap) {
         float *p = (float *)aud_alloc_aligned64(need_a_sc);
         if (!p) return false;
-        free(g_tpool.gemm_a_sc);
-        g_tpool.gemm_a_sc     = p;
-        g_tpool.gemm_a_sc_cap = need_a_sc;
+        free(pool->gemm_a_sc);
+        pool->gemm_a_sc     = p;
+        pool->gemm_a_sc_cap = need_a_sc;
     }
     for (int t = 0; t < nt; t++) {
-        if (need_b_pk > g_tpool.gemm_b_pack_cap[t]) {
+        if (need_b_pk > pool->gemm_b_pack_cap[t]) {
             int8_t *p = (int8_t *)aud_alloc_aligned64(need_b_pk);
             if (!p) return false;
-            free(g_tpool.gemm_b_pack[t]);
-            g_tpool.gemm_b_pack[t]     = p;
-            g_tpool.gemm_b_pack_cap[t] = need_b_pk;
+            free(pool->gemm_b_pack[t]);
+            pool->gemm_b_pack[t]     = p;
+            pool->gemm_b_pack_cap[t] = need_b_pk;
         }
-        if (need_b_sc > g_tpool.gemm_b_sc_cap[t]) {
+        if (need_b_sc > pool->gemm_b_sc_cap[t]) {
             float *p = (float *)aud_alloc_aligned64(need_b_sc);
             if (!p) return false;
-            free(g_tpool.gemm_b_sc[t]);
-            g_tpool.gemm_b_sc[t]     = p;
-            g_tpool.gemm_b_sc_cap[t] = need_b_sc;
+            free(pool->gemm_b_sc[t]);
+            pool->gemm_b_sc[t]     = p;
+            pool->gemm_b_sc_cap[t] = need_b_sc;
         }
     }
     return true;
@@ -2338,23 +2835,24 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
     const size_t need_b_pk = nb * 256u;
     const size_t need_b_sc = nb * 8u * sizeof(float);
 
+    aud_tpool_t *pool = aud_cur_tpool();
     bool use_pool = false;
-    if (pthread_mutex_trylock(&g_tpool.dispatch_mu) == 0) {
-        if (!g_tpool.shutdown_done) {
-            int act_nt = (nt > 1) ? aud_tpool_ensure_workers_locked(nt) : 1;
-            if (aud_tpool_ensure_gemm_scratch_locked(need_a_pk, need_a_sc, need_b_pk, need_b_sc, act_nt)) {
+    if (pthread_mutex_trylock(&pool->dispatch_mu) == 0) {
+        if (!pool->shutdown_done) {
+            int act_nt = (nt > 1) ? aud_tpool_ensure_workers_locked(pool, nt) : 1;
+            if (aud_tpool_ensure_gemm_scratch_locked(pool, need_a_pk, need_a_sc, need_b_pk, need_b_sc, act_nt)) {
                 use_pool = true;
                 nt = act_nt;
             }
         }
-        if (!use_pool) pthread_mutex_unlock(&g_tpool.dispatch_mu);
+        if (!use_pool) pthread_mutex_unlock(&pool->dispatch_mu);
     }
 
     int8_t *a_pack = NULL;
     float  *a_sc   = NULL;
     if (use_pool) {
-        a_pack = g_tpool.gemm_a_pack;
-        a_sc   = g_tpool.gemm_a_sc;
+        a_pack = pool->gemm_a_pack;
+        a_sc   = pool->gemm_a_sc;
     } else {
         nt = 1;
         a_pack = (int8_t *)aud_alloc_aligned64(need_a_pk);
@@ -2374,7 +2872,7 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
         pack_a_ctx_t pctx = { X, m_start, m_len, K, nb, mt, mode, a_pack, a_sc };
         const int nt_pack = (use_pool && mt >= 8u && nt > 1) ? nt : 1;
         if (use_pool && nt_pack > 1) {
-            aud_tpool_run_locked(tiled_q_pack_a_worker, &pctx, nt_pack);
+            aud_tpool_run_locked(pool, tiled_q_pack_a_worker, &pctx, nt_pack);
         } else {
             tiled_q_pack_a_worker(&pctx, 0, 1);
         }
@@ -2399,14 +2897,14 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
             gctx.a_pack      = a_pack;
             gctx.a_sc        = a_sc;
             gctx.Y           = Ys[p];
-            gctx.b_pack_pool = use_pool ? g_tpool.gemm_b_pack : NULL;
-            gctx.b_sc_pool   = use_pool ? g_tpool.gemm_b_sc   : NULL;
+            gctx.b_pack_pool = use_pool ? pool->gemm_b_pack : NULL;
+            gctx.b_sc_pool   = use_pool ? pool->gemm_b_sc   : NULL;
             gctx.n_tiles     = n_tiles;
             gctx.chunk_tiles = (nt_p > 1 && n_tiles >= 32u) ? 4u : 0u;
             atomic_init(&gctx.next_tile, 0u);
 
             if (use_pool && nt_p > 1) {
-                aud_tpool_run_locked(tiled_q_gemm_tpool_worker, &gctx, nt_p);
+                aud_tpool_run_locked(pool, tiled_q_gemm_tpool_worker, &gctx, nt_p);
             } else {
                 tiled_q_gemm_tpool_worker(&gctx, 0, 1);
             }
@@ -2414,7 +2912,7 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
     }
 
     if (use_pool) {
-        pthread_mutex_unlock(&g_tpool.dispatch_mu);
+        pthread_mutex_unlock(&pool->dispatch_mu);
     } else {
         free(a_pack);
         free(a_sc);
@@ -2451,6 +2949,16 @@ void q4_aud_gemm_q8_0(const uint8_t *w_data, uint32_t M, uint32_t N, uint32_t K,
 void q4_aud_gemm_q4_0(const uint8_t *w_data, uint32_t M, uint32_t N, uint32_t K,
                       const float *bias_opt, const float *X, float *Y, int n_threads) {
     tiled_q_gemm_run(w_data, Q4_AUD_QT_Q4_0_G32, M, N, K, bias_opt, X, Y, n_threads);
+}
+
+void q4_aud_gemm_q5_0(const uint8_t *w_data, uint32_t M, uint32_t N, uint32_t K,
+                      const float *bias_opt, const float *X, float *Y, int n_threads) {
+    tiled_q_gemm_run(w_data, Q4_AUD_QT_Q5_0_G32, M, N, K, bias_opt, X, Y, n_threads);
+}
+
+void q4_aud_gemm_q5_0_4x4(const uint8_t *w_data, uint32_t M, uint32_t N, uint32_t K,
+                          const float *bias_opt, const float *X, float *Y, int n_threads) {
+    tiled_q_gemm_run(w_data, Q4_AUD_QT_Q5_0_4X4, M, N, K, bias_opt, X, Y, n_threads);
 }
 
 typedef struct gemm_ctx_s {
@@ -2599,6 +3107,14 @@ void q4_aud_gemm(const uint8_t *w_data,
         q4_aud_gemm_q4_0(w_data, M, N, K, bias_opt, X, Y, n_threads);
         return;
     }
+    if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_G32) {
+        q4_aud_gemm_q5_0(w_data, M, N, K, bias_opt, X, Y, n_threads);
+        return;
+    }
+    if (qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4) {
+        q4_aud_gemm_q5_0_4x4(w_data, M, N, K, bias_opt, X, Y, n_threads);
+        return;
+    }
     const size_t rstride = row_byte_stride(qtype, K);
     int nt = (n_threads > 1) ? n_threads : 1;
     if (nt > Q4_AUD_TPOOL_MAX_THREADS) nt = Q4_AUD_TPOOL_MAX_THREADS;
@@ -2640,7 +3156,7 @@ void q4_aud_gemm_multi(uint32_t n_proj,
 
     bool all_q = true;
     for (uint32_t p = 0u; p < n_proj; p++) {
-        if (qtypes[p] != (uint32_t)Q4_AUD_QT_Q8_0_G32 && qtypes[p] != (uint32_t)Q4_AUD_QT_Q4_0_G32) {
+        if (!aud_is_quant_qtype(qtypes[p])) {
             all_q = false;
             break;
         }
@@ -2967,6 +3483,104 @@ void q4_aud_silu_inplace(float *x, size_t n) {
 
 void q4_aud_softmax_inplace(float *x, uint32_t n) {
     if (!x || n == 0u) return;
+
+    /* L1-resident single-exp tiled online softmax (llama.cpp#26468) for large vocabs
+     * (e.g. 16K Cohere / 65K Audar speech_head): eliminates 1 full 256 KiB memory sweep! */
+    if (n > 2048u && n <= 262144u) {
+        enum { TILE_N = 1024u, MAX_TILES = 256u };
+        float  tile_m[MAX_TILES];
+        double tile_s[MAX_TILES];
+        const uint32_t n_tiles = (n + TILE_N - 1u) / TILE_N;
+        float global_mx = -INFINITY;
+        bool  has_finite = false;
+
+        for (uint32_t t = 0u; t < n_tiles; t++) {
+            const uint32_t off = t * TILE_N;
+            const uint32_t len = (off + TILE_N <= n) ? TILE_N : (n - off);
+            float *xt = x + off;
+
+#if defined(__aarch64__)
+            float32x4_t mxv = vdupq_n_f32(xt[0]);
+            uint32_t i = 0u;
+            for (; i + 4u <= len; i += 4u) {
+                mxv = vmaxq_f32(mxv, vld1q_f32(xt + i));
+            }
+            float mx = vmaxvq_f32(mxv);
+            for (; i < len; i++) if (xt[i] > mx) mx = xt[i];
+#else
+            float mx = xt[0];
+            for (uint32_t i = 1u; i < len; i++) if (xt[i] > mx) mx = xt[i];
+#endif
+            if (!isfinite(mx)) {
+                memset(xt, 0, (size_t)len * sizeof(float));
+                tile_m[t] = -INFINITY;
+                tile_s[t] = 0.0;
+                continue;
+            }
+            if (!has_finite || mx > global_mx) {
+                global_mx = mx;
+                has_finite = true;
+            }
+            tile_m[t] = mx;
+
+#if defined(__aarch64__)
+            const float32x4_t mvv = vdupq_n_f32(mx);
+            float32x4_t sv = vdupq_n_f32(0.0f);
+            i = 0u;
+            for (; i + 4u <= len; i += 4u) {
+                float32x4_t ev = aud_expf_neon_4(vsubq_f32(vld1q_f32(xt + i), mvv));
+                vst1q_f32(xt + i, ev);
+                sv = vaddq_f32(sv, ev);
+            }
+            double s = (double)vaddvq_f32(sv);
+            for (; i < len; i++) {
+                float e = expf(xt[i] - mx);
+                xt[i] = e;
+                s += (double)e;
+            }
+#else
+            double s = 0.0;
+            for (uint32_t i = 0u; i < len; i++) {
+                float e = expf(xt[i] - mx);
+                xt[i] = e;
+                s += (double)e;
+            }
+#endif
+            tile_s[t] = s;
+        }
+
+        if (!has_finite) return;
+
+        double total_s = 0.0;
+        double tile_corr[MAX_TILES];
+        for (uint32_t t = 0u; t < n_tiles; t++) {
+            if (tile_s[t] == 0.0 || !isfinite(tile_m[t])) {
+                tile_corr[t] = 0.0;
+            } else {
+                const double c = exp((double)tile_m[t] - (double)global_mx);
+                tile_corr[t] = c;
+                total_s += tile_s[t] * c;
+            }
+        }
+        const double inv_total = (total_s > 1e-30) ? (1.0 / total_s) : 0.0;
+
+        for (uint32_t t = 0u; t < n_tiles; t++) {
+            const uint32_t off = t * TILE_N;
+            const uint32_t len = (off + TILE_N <= n) ? TILE_N : (n - off);
+            float *xt = x + off;
+            const float mul_t = (float)(tile_corr[t] * inv_total);
+            uint32_t i = 0u;
+#if defined(__aarch64__)
+            const float32x4_t iv = vdupq_n_f32(mul_t);
+            for (; i + 4u <= len; i += 4u) {
+                vst1q_f32(xt + i, vmulq_f32(vld1q_f32(xt + i), iv));
+            }
+#endif
+            for (; i < len; i++) xt[i] *= mul_t;
+        }
+        return;
+    }
+
 #if defined(__aarch64__)
     float32x4_t mxv = vdupq_n_f32(x[0]);
     uint32_t i = 0u;

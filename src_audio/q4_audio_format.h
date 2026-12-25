@@ -69,7 +69,9 @@ typedef enum q4_audio_qtype_e {
     Q4_AUD_QT_F16      = 1, /* IEEE-754 float16 (2 B/elem) */
     Q4_AUD_QT_Q8_0_G32 = 2, /* 34 B/block: fp16 scale d + int8_t qs[32] */
     Q4_AUD_QT_Q4_0_G32 = 3, /* 18 B/block: fp16 scale d + uint8_t qs[16] (lo4=0..15, hi4=16..31, zp=8) */
-    Q4_AUD_QT_BF16     = 4  /* bfloat16 (2 B/elem) */
+    Q4_AUD_QT_BF16     = 4, /* bfloat16 (2 B/elem) */
+    Q4_AUD_QT_Q5_0_G32 = 5, /* 22 B/block: fp16 scale d + uint8_t qh[4] + uint8_t qs[16] (5-bit sym [-16..+15]) */
+    Q4_AUD_QT_Q5_0_4X4 = 6  /* 88 B/4-row x 32-elem superblock: fp16 d[4] + uint8_t qh[16] + uint8_t qs[64] */
 } q4_audio_qtype_t;
 
 /* Header flags bitmask */
@@ -122,10 +124,14 @@ _Static_assert(offsetof(q4_audio_tensor_entry_t, reserved) == 104u, "reserved at
 #endif
 
 /* Quantization block definitions (group size = 32) */
-#define Q4_AUD_Q8_BLOCK_ELEMS  32u
-#define Q4_AUD_Q8_BLOCK_BYTES  34u
-#define Q4_AUD_Q4_BLOCK_ELEMS  32u
-#define Q4_AUD_Q4_BLOCK_BYTES  18u
+#define Q4_AUD_Q8_BLOCK_ELEMS     32u
+#define Q4_AUD_Q8_BLOCK_BYTES     34u
+#define Q4_AUD_Q4_BLOCK_ELEMS     32u
+#define Q4_AUD_Q4_BLOCK_BYTES     18u
+#define Q4_AUD_Q5_BLOCK_ELEMS     32u
+#define Q4_AUD_Q5_BLOCK_BYTES     22u
+#define Q4_AUD_Q5_4X4_ROWS         4u
+#define Q4_AUD_Q5_4X4_BLOCK_BYTES 88u
 
 /* =========================================================================
  * 3. Loader, SHA-256, Quantization & NEON Math Primitives (q4_audio_loader.c)
@@ -196,6 +202,16 @@ void     q4_aud_quantize_q8_0(const float *src, uint8_t *dst, size_t n_elems);
 void     q4_aud_dequantize_q8_0(const uint8_t *src, float *dst, size_t n_elems);
 void     q4_aud_quantize_q4_0(const float *src, uint8_t *dst, size_t n_elems);
 void     q4_aud_dequantize_q4_0(const uint8_t *src, float *dst, size_t n_elems);
+void     q4_aud_quantize_q5_0(const float *src, uint8_t *dst, size_t n_elems);
+void     q4_aud_dequantize_q5_0(const uint8_t *src, float *dst, size_t n_elems);
+void     q4_aud_repack_q5_0_to_4x4(const uint8_t *src_q5_rows,
+                                   uint8_t *dst_4x4,
+                                   uint32_t N,
+                                   uint32_t K);
+void     q4_aud_dequantize_q5_0_4x4_row(const uint8_t *src_4x4,
+                                        uint32_t row,
+                                        uint32_t K,
+                                        float *dst);
 int      q4_aud_tensor_to_f32(const q4_audio_file_t *f,
                               const q4_audio_tensor_entry_t *te,
                               float *out_f32,
@@ -206,8 +222,9 @@ int      q4_aud_tensor_row_to_f32(const q4_audio_file_t *f,
                                   float *out_row,
                                   uint32_t k_cols);
 
-/* Reusable GEMM scratch release (0 MB idle audio RAM on close) & shared worker pool */
+/* Reusable GEMM scratch release (0 MB idle audio RAM on close) & disjoint worker pools */
 typedef void (*q4_aud_par_fn_t)(void *ctx, int tid, int nt);
+void     q4_aud_thread_set_pool(int pool_id); /* 0 = primary (LLM/ASR), 1 = disjoint secondary (NeuCodec) */
 void     q4_aud_parallel_for(q4_aud_par_fn_t fn, void *ctx, int n_threads);
 void     q4_aud_scratch_release(void);
 
@@ -247,6 +264,22 @@ void     q4_aud_gemm_q4_0(const uint8_t *w_data,
                           const float *X,
                           float *Y,
                           int n_threads);
+void     q4_aud_gemm_q5_0(const uint8_t *w_data,
+                          uint32_t M,
+                          uint32_t N,
+                          uint32_t K,
+                          const float *bias_opt,
+                          const float *X,
+                          float *Y,
+                          int n_threads);
+void     q4_aud_gemm_q5_0_4x4(const uint8_t *w_data,
+                              uint32_t M,
+                              uint32_t N,
+                              uint32_t K,
+                              const float *bias_opt,
+                              const float *X,
+                              float *Y,
+                              int n_threads);
 void     q4_aud_gemm(const uint8_t *w_data,
                      uint32_t qtype,
                      uint32_t M,
@@ -427,6 +460,31 @@ int  q4_aud_mel_cohere_128(const float *pcm_16k,
                            float **out_mel_tm,
                            uint32_t *out_n_frames);
 
+/* Incremental streaming Cohere 128-bin raw log-Mel front-end (0-ULP exact vs q4_aud_mel_cohere_128) */
+typedef struct q4_aud_mel_cohere_stream_s q4_aud_mel_cohere_stream_t;
+q4_aud_mel_cohere_stream_t *q4_aud_mel_cohere_stream_create(uint32_t sample_rate,
+                                                            uint32_t n_fft,
+                                                            uint32_t win_length,
+                                                            uint32_t hop_length,
+                                                            uint32_t n_mel_bins,
+                                                            float preemphasis,
+                                                            const float *fb_opt,
+                                                            const float *window_opt);
+int  q4_aud_mel_cohere_stream_feed_f32(q4_aud_mel_cohere_stream_t *ms,
+                                       const float *pcm_16k,
+                                       size_t n_samples,
+                                       uint32_t *out_total_frames);
+int  q4_aud_mel_cohere_stream_finish(q4_aud_mel_cohere_stream_t *ms,
+                                     uint32_t *out_total_frames);
+const float *q4_aud_mel_cohere_stream_raw_mel(const q4_aud_mel_cohere_stream_t *ms,
+                                              uint32_t *out_n_frames,
+                                              uint32_t *out_n_mels);
+int  q4_aud_mel_cohere_stream_copy_norm_slice(const q4_aud_mel_cohere_stream_t *ms,
+                                              uint32_t start_frame,
+                                              uint32_t n_frames,
+                                              float *out_norm_tm);
+void q4_aud_mel_cohere_stream_destroy(q4_aud_mel_cohere_stream_t *ms);
+
 /* 100-bin Vocos log-Mel spectrogram (24 kHz, n_fft=1024, hop=256, Slaney/log(clamp(x, 1e-7)))
  * Output shape: [n_mel_bins, n_frames] row-major. */
 int  q4_aud_mel_vocos_100(const float *pcm_24k,
@@ -551,6 +609,51 @@ int  q4_asr_build_vad_segments(const float *pcm,
                                q4_asr_segment_t **out_segments,
                                uint32_t *out_n_segments);
 
+/* Incremental Chunked Streaming ASR Session API (additive, zero JNI break):
+ *   - Q4_ASR_STREAM_MODE_EXACT:   computes STFT + log-Mel + running stats during speech;
+ *                                 runs single exact encoder pass on finish (0-ULP vs offline!).
+ *   - Q4_ASR_STREAM_MODE_CHUNKED: incrementally computes Mel + overlapped FastConformer
+ *                                 + Decoder Cross-Attention K/V chunks while the user speaks,
+ *                                 slashing post-VAD finish() latency to ~20-50 ms! */
+typedef enum q4_asr_stream_mode_e {
+    Q4_ASR_STREAM_MODE_EXACT   = 0,
+    Q4_ASR_STREAM_MODE_CHUNKED = 1
+} q4_asr_stream_mode_t;
+
+typedef struct q4_asr_stream_cfg_s {
+    uint32_t             sample_rate;   /* input PCM16 sample rate (0 => 16000 Hz) */
+    q4_asr_stream_mode_t mode;          /* CHUNKED (default) or EXACT */
+    uint32_t             chunk_ms;      /* CHUNKED core window in ms (default 1600 ms) */
+    uint32_t             left_ctx_ms;   /* CHUNKED left overlap context in ms (default 320 ms) */
+    uint32_t             right_ctx_ms;  /* CHUNKED right lookahead context in ms (default 160 ms) */
+    const char          *lang_hint_opt; /* optional language hint ("ar", "en", "auto", "auto:ar", ...) */
+} q4_asr_stream_cfg_t;
+
+typedef struct q4_asr_stream_stats_s {
+    size_t   samples_fed;
+    uint32_t mel_frames_computed;
+    uint32_t chunks_encoded_online;
+    uint32_t enc_frames_online;
+    uint32_t enc_frames_finish;
+    double   feed_compute_ms;
+    double   finish_latency_ms;
+} q4_asr_stream_stats_t;
+
+typedef struct q4_asr_stream_s         q4_asr_stream_t;
+typedef struct q4_asr_cohere2_stream_s q4_asr_cohere2_stream_t;
+
+void q4_asr_stream_cfg_default(q4_asr_stream_cfg_t *cfg);
+int  q4_asr_stream_begin(q4_asr_ctx_t *ctx,
+                         const q4_asr_stream_cfg_t *cfg_opt,
+                         q4_asr_stream_t **out_stream);
+int  q4_asr_stream_feed_pcm16(q4_asr_stream_t *st,
+                              const int16_t *pcm16,
+                              size_t n_samples);
+int  q4_asr_stream_finish(q4_asr_stream_t *st,
+                          q4_asr_result_t *out_res,
+                          q4_asr_stream_stats_t *out_stats_opt);
+void q4_asr_stream_destroy(q4_asr_stream_t *st);
+
 /* Internal Cohere Transcribe 2.0 (model_kind=3) dispatch hooks (q4_asr_cohere2.c) */
 int  q4_asr_cohere2_open_from_file(q4_audio_file_t *f, int n_threads,
                                    q4_asr_cohere2_ctx_t **out_ctx,
@@ -562,6 +665,16 @@ int  q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
                                    const char *lang_hint_opt,
                                    uint64_t t0_ns,
                                    q4_asr_result_t *out_res);
+int  q4_asr_cohere2_stream_begin(q4_asr_cohere2_ctx_t *ctx,
+                                 const q4_asr_stream_cfg_t *cfg_opt,
+                                 q4_asr_cohere2_stream_t **out_stream);
+int  q4_asr_cohere2_stream_feed_f32(q4_asr_cohere2_stream_t *st,
+                                    const float *pcm_16k,
+                                    size_t n_samples);
+int  q4_asr_cohere2_stream_finish(q4_asr_cohere2_stream_t *st,
+                                  q4_asr_result_t *out_res,
+                                  q4_asr_stream_stats_t *out_stats_opt);
+void q4_asr_cohere2_stream_destroy(q4_asr_cohere2_stream_t *st);
 const char *q4_asr_cohere2_model_name(const q4_asr_cohere2_ctx_t *ctx);
 bool q4_asr_cohere2_get_geom(const q4_asr_cohere2_ctx_t *ctx, q4_asr_cohere2_geom_t *out_geom);
 
@@ -612,6 +725,9 @@ void q4_tts_audar_request_abort(q4_tts_audar_ctx_t *ctx);
 typedef bool (*q4_tts_step_hook_t)(uint32_t step_idx, uint32_t n_codes_so_far, void *user);
 void q4_tts_set_step_hook(q4_tts_ctx_t *ctx, q4_tts_step_hook_t hook, void *user);
 void q4_tts_audar_set_step_hook(q4_tts_audar_ctx_t *ctx, q4_tts_step_hook_t hook, void *user);
+/* Toggle ASYNC (disjoint consumer pipeline, default when n_threads >= 2) vs SYNC (0-ULP parity fallback) */
+void q4_tts_set_stream_async(q4_tts_ctx_t *ctx, bool enable_async);
+void q4_tts_audar_set_stream_async(q4_tts_audar_ctx_t *ctx, bool enable_async);
 bool q4_tts_get_last_stream_info(const q4_tts_ctx_t *ctx,
                                  uint32_t *out_ttfa_codes,
                                  uint32_t *out_total_codes,

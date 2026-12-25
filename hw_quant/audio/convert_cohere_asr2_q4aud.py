@@ -142,6 +142,8 @@ COHERE_ASR2_2B_META: Dict[str, Any] = {
 
 QTYPE_BY_NAME: Dict[str, int] = {
     "q4_0": qio.QT_Q4_0_G32,
+    "q5_0": qio.QT_Q5_0_G32,
+    "q5_0_4x4": qio.QT_Q5_0_4X4,
     "q8_0": qio.QT_Q8_0_G32,
     "f16": qio.QT_F16,
     "bf16": qio.QT_BF16,

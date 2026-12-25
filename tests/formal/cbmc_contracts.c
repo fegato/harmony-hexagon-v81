@@ -720,8 +720,10 @@ static uint64_t formal_aud_row_stride_checked(uint32_t qtype, uint32_t k) {
         case Q4_AUD_QT_F32:      return (uint64_t)k << 2;
         case Q4_AUD_QT_F16:      return (uint64_t)k << 1;
         case Q4_AUD_QT_BF16:     return (uint64_t)k << 1;
-        case Q4_AUD_QT_Q8_0_G32: return (nblk << 5) + (nblk << 1); /* * 34 B */
-        case Q4_AUD_QT_Q4_0_G32: return (nblk << 4) + (nblk << 1); /* * 18 B */
+        case Q4_AUD_QT_Q8_0_G32: return (nblk << 5) + (nblk << 1);                /* * 34 B */
+        case Q4_AUD_QT_Q4_0_G32: return (nblk << 4) + (nblk << 1);                /* * 18 B */
+        case Q4_AUD_QT_Q5_0_G32: return (nblk << 4) + (nblk << 2) + (nblk << 1);  /* * 22 B */
+        case Q4_AUD_QT_Q5_0_4X4: return (nblk << 6) + (nblk << 4) + (nblk << 3);  /* * 88 B / 4-row grp */
         default:                 return 0ULL;
     }
 }
@@ -753,7 +755,7 @@ static void proof_q4_audio_header_step(uint64_t fsz,
     }
 
     /* C2: Real production src_audio/q4_audio_loader.c q4_aud_expected_bytes() */
-    if (qtype <= (uint32_t)Q4_AUD_QT_BF16 && d0 > 0u && d0 <= 16384u && d1 > 0u) {
+    if (qtype <= (uint32_t)Q4_AUD_QT_Q5_0_4X4 && d0 > 0u && d0 <= 16384u && d1 > 0u) {
         uint64_t rbytes = formal_aud_row_stride_checked(qtype, d1);
         FORMAL_ASSERT(rbytes > 0ULL, "Q4AU valid qtype & non-zero inner dim yield positive stride");
         /* Confirm production q4_aud_expected_bytes() matches 64-bit widened stride even at UINT32_MAX */
@@ -766,7 +768,9 @@ static void proof_q4_audio_header_step(uint64_t fsz,
             const uint32_t dims2[4] = { d0_small, d1, 0u, 0u };
             const size_t prod_bytes = q4_aud_expected_bytes(qtype, 2u, dims2);
             const uint32_t rb32 = (uint32_t)rbytes; /* <= 65536 */
-            const uint32_t total = mul_small4_u32(d0_small - 1u, rb32) + rb32;
+            const uint32_t mult = (qtype == (uint32_t)Q4_AUD_QT_Q5_0_4X4)
+                                ? ((d0_small + 3u) >> 2) : d0_small;
+            const uint32_t total = mul_small4_u32(mult - 1u, rb32) + rb32;
             FORMAL_ASSERT(prod_bytes == (size_t)total && total >= rb32 && total <= 1048576u,
                           "Production q4_aud_expected_bytes 2D matches exact checked byte count without wrap");
         }
@@ -1544,7 +1548,7 @@ void proof_real_q4aud_parser(void) {
     const int trc = q4_aud_validate_tensor_entry(&te, file_size, NULL, 0u);
     if (trc == Q4_AUD_OK) {
         uint64_t d_end = 0ULL;
-        FORMAL_ASSERT(te.qtype <= (uint32_t)Q4_AUD_QT_BF16 &&
+        FORMAL_ASSERT(te.qtype <= (uint32_t)Q4_AUD_QT_Q5_0_4X4 &&
                       te.n_dims >= 1u && te.n_dims <= 4u &&
                       te.dims[0] > 0u && te.byte_size > 0ULL &&
                       te.data_off >= (uint64_t)Q4_AUD_HEADER_BYTES &&
@@ -1553,15 +1557,21 @@ void proof_real_q4aud_parser(void) {
                       "Accepted Q4AU tensor entry payload strictly in bounds & positive");
     }
 
-    /* Explicit adversarial proofs: UINT32_MAX Q8/Q4 stride (zero 32-bit wrap!), 4D overflow, zero dims */
+    /* Explicit adversarial proofs: UINT32_MAX Q8/Q4/Q5 stride (zero 32-bit wrap!), 4D overflow, zero dims */
     {
         const uint32_t d_u32max[4] = { UINT32_MAX, 0u, 0u, 0u };
-        const size_t q8_max = q4_aud_expected_bytes(Q4_AUD_QT_Q8_0_G32, 1u, d_u32max);
-        const size_t q4_max = q4_aud_expected_bytes(Q4_AUD_QT_Q4_0_G32, 1u, d_u32max);
-        FORMAL_ASSERT((uint64_t)q8_max == 4563402752ULL,
+        const size_t q8_max  = q4_aud_expected_bytes(Q4_AUD_QT_Q8_0_G32, 1u, d_u32max);
+        const size_t q4_max  = q4_aud_expected_bytes(Q4_AUD_QT_Q4_0_G32, 1u, d_u32max);
+        const size_t q5_max  = q4_aud_expected_bytes(Q4_AUD_QT_Q5_0_G32, 1u, d_u32max);
+        const size_t q54_max = q4_aud_expected_bytes(Q4_AUD_QT_Q5_0_4X4, 1u, d_u32max);
+        FORMAL_ASSERT((uint64_t)q8_max  == 4563402752ULL,
                       "Real q4_aud_expected_bytes(Q8_0, UINT32_MAX) == 4,563,402,752 B (0 wrap)");
-        FORMAL_ASSERT((uint64_t)q4_max == 2415919104ULL,
+        FORMAL_ASSERT((uint64_t)q4_max  == 2415919104ULL,
                       "Real q4_aud_expected_bytes(Q4_0, UINT32_MAX) == 2,415,919,104 B (0 wrap)");
+        FORMAL_ASSERT((uint64_t)q5_max  == 2952790016ULL,
+                      "Real q4_aud_expected_bytes(Q5_0, UINT32_MAX) == 2,952,790,016 B (0 wrap)");
+        FORMAL_ASSERT((uint64_t)q54_max == 11811160064ULL,
+                      "Real q4_aud_expected_bytes(Q5_0_4X4, UINT32_MAX) == 11,811,160,064 B (0 wrap)");
 
         const uint32_t d_ovf[4]  = { 0x10000000u, 0x10000000u, 0x10000000u, 0x10000000u };
         const uint32_t d_zero[4] = { 16u, 0u, 16u, 16u };

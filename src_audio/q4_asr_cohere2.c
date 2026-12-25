@@ -132,6 +132,7 @@ typedef struct coh2_enc_layer_s {
     float                         *attn_o_b;
     float                         *attn_q_norm;
     float                         *attn_k_norm;
+    bool                           attn_q_scale_folded;
     const q4_audio_tensor_entry_t *conv_pw1_w;
     const uint8_t                 *conv_pw1_data;
     float                         *conv_pw1_b;
@@ -161,6 +162,7 @@ typedef struct coh2_dec_layer_s {
     const uint8_t                 *sa_v_data;
     float                         *sa_q_norm;
     float                         *sa_k_norm;
+    bool                           sa_q_scale_folded;
     const q4_audio_tensor_entry_t *sa_o_w;
     const uint8_t                 *sa_o_data;
     float                         *norm_ca;
@@ -172,6 +174,7 @@ typedef struct coh2_dec_layer_s {
     const uint8_t                 *ca_v_data;
     float                         *ca_q_norm;
     float                         *ca_k_norm;
+    bool                           ca_q_scale_folded;
     const q4_audio_tensor_entry_t *ca_o_w;
     const uint8_t                 *ca_o_data;
     float                         *norm_ffn;
@@ -456,48 +459,56 @@ static void coh2_detect_lang_tag(const char *utf8,
                                  const char *prompt_lang_opt,
                                  char out_lang[16]) {
     size_t n_ar = 0u, n_el = 0u, n_ko = 0u, n_ja = 0u, n_cjk = 0u, n_lat = 0u;
-    const uint8_t *p = (const uint8_t *)(utf8 ? utf8 : "");
-    while (*p) {
-        uint32_t cp = 0u;
-        if (*p < 0x80u) {
-            cp = *p++;
-        } else if ((*p & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
-            cp = (((uint32_t)(p[0] & 0x1Fu)) << 6) | (uint32_t)(p[1] & 0x3Fu);
-            p += 2;
-        } else if ((*p & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
-            cp = (((uint32_t)(p[0] & 0x0Fu)) << 12) |
-                 (((uint32_t)(p[1] & 0x3Fu)) << 6)  |
-                 (uint32_t)(p[2] & 0x3Fu);
-            p += 3;
-        } else if ((*p & 0xF8u) == 0xF0u &&
-                   (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
-            cp = (((uint32_t)(p[0] & 0x07u)) << 18) |
-                 (((uint32_t)(p[1] & 0x3Fu)) << 12) |
-                 (((uint32_t)(p[2] & 0x3Fu)) << 6)  |
-                 (uint32_t)(p[3] & 0x3Fu);
-            p += 4;
-        } else {
-            p++;
-            continue;
-        }
+    if (utf8 && utf8[0]) {
+        const size_t ulen = strlen(utf8);
+        const uint8_t *p = (const uint8_t *)utf8;
+        size_t i = 0u;
+        while (i < ulen) {
+            const uint8_t b0 = p[i];
+            uint32_t cp = 0u;
+            if (b0 < 0x80u) {
+                cp = b0;
+                i += 1u;
+            } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < ulen && (p[i + 1u] & 0xC0u) == 0x80u) {
+                cp = (((uint32_t)(b0 & 0x1Fu)) << 6) | (uint32_t)(p[i + 1u] & 0x3Fu);
+                i += 2u;
+            } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < ulen &&
+                       (p[i + 1u] & 0xC0u) == 0x80u && (p[i + 2u] & 0xC0u) == 0x80u) {
+                cp = (((uint32_t)(b0 & 0x0Fu)) << 12) |
+                     (((uint32_t)(p[i + 1u] & 0x3Fu)) << 6)  |
+                     (uint32_t)(p[i + 2u] & 0x3Fu);
+                i += 3u;
+            } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < ulen &&
+                       (p[i + 1u] & 0xC0u) == 0x80u && (p[i + 2u] & 0xC0u) == 0x80u &&
+                       (p[i + 3u] & 0xC0u) == 0x80u) {
+                cp = (((uint32_t)(b0 & 0x07u)) << 18) |
+                     (((uint32_t)(p[i + 1u] & 0x3Fu)) << 12) |
+                     (((uint32_t)(p[i + 2u] & 0x3Fu)) << 6)  |
+                     (uint32_t)(p[i + 3u] & 0x3Fu);
+                i += 4u;
+            } else {
+                i += 1u;
+                continue;
+            }
 
-        if ((cp >= 0x0600u && cp <= 0x06FFu) || (cp >= 0x0750u && cp <= 0x077Fu) ||
-            (cp >= 0x08A0u && cp <= 0x08FFu) || (cp >= 0xFB50u && cp <= 0xFDFFu) ||
-            (cp >= 0xFE70u && cp <= 0xFEFFu)) {
-            n_ar++;
-        } else if ((cp >= 0x0370u && cp <= 0x03FFu) || (cp >= 0x1F00u && cp <= 0x1FFFu)) {
-            n_el++;
-        } else if ((cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0x1100u && cp <= 0x11FFu) ||
-                   (cp >= 0x3130u && cp <= 0x318Fu)) {
-            n_ko++;
-        } else if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0xFF66u && cp <= 0xFF9Fu)) {
-            n_ja++;
-        } else if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu)) {
-            n_cjk++;
-        } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
-                   (cp >= 0x00C0u && cp <= 0x024Fu && cp != 0x00D7u && cp != 0x00F7u) ||
-                   (cp >= 0x1E00u && cp <= 0x1EFFu)) {
-            n_lat++;
+            if ((cp >= 0x0600u && cp <= 0x06FFu) || (cp >= 0x0750u && cp <= 0x077Fu) ||
+                (cp >= 0x08A0u && cp <= 0x08FFu) || (cp >= 0xFB50u && cp <= 0xFDFFu) ||
+                (cp >= 0xFE70u && cp <= 0xFEFFu)) {
+                n_ar++;
+            } else if ((cp >= 0x0370u && cp <= 0x03FFu) || (cp >= 0x1F00u && cp <= 0x1FFFu)) {
+                n_el++;
+            } else if ((cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0x1100u && cp <= 0x11FFu) ||
+                       (cp >= 0x3130u && cp <= 0x318Fu)) {
+                n_ko++;
+            } else if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0xFF66u && cp <= 0xFF9Fu)) {
+                n_ja++;
+            } else if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu)) {
+                n_cjk++;
+            } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+                       (cp >= 0x00C0u && cp <= 0x024Fu && cp != 0x00D7u && cp != 0x00F7u) ||
+                       (cp >= 0x1E00u && cp <= 0x1EFFu)) {
+                n_lat++;
+            }
         }
     }
 
@@ -607,6 +618,65 @@ static inline void coh2_axpy_f32(float *dst, const float *src, float a, uint32_t
 #else
     for (uint32_t d = 0u; d < n; d++) dst[d] += a * src[d];
 #endif
+}
+
+static inline void coh2_scale_inplace_f32(float *dst, size_t n, float scale) {
+#if defined(__aarch64__)
+    const float32x4_t sv = vdupq_n_f32(scale);
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        vst1q_f32(dst + i +  0u, vmulq_f32(vld1q_f32(dst + i +  0u), sv));
+        vst1q_f32(dst + i +  4u, vmulq_f32(vld1q_f32(dst + i +  4u), sv));
+        vst1q_f32(dst + i +  8u, vmulq_f32(vld1q_f32(dst + i +  8u), sv));
+        vst1q_f32(dst + i + 12u, vmulq_f32(vld1q_f32(dst + i + 12u), sv));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(dst + i, vmulq_f32(vld1q_f32(dst + i), sv));
+    }
+    for (; i < n; i++) dst[i] *= scale;
+#else
+    for (size_t i = 0u; i < n; i++) dst[i] *= scale;
+#endif
+}
+
+static inline uint32_t coh2_argmax_f32(const float *logits, uint32_t n) {
+    if (!logits || n == 0u) return 0u;
+    uint32_t best = 0u;
+    float best_v = logits[0];
+    uint32_t v = 1u;
+#if defined(__aarch64__)
+    if (n >= 8u) {
+        float32x4_t vmax_v = vld1q_f32(logits);
+        static const uint32_t k_init_idx[4] = { 0u, 1u, 2u, 3u };
+        uint32x4_t vidx_v = vld1q_u32(k_init_idx);
+        const uint32x4_t vstep = vdupq_n_u32(4u);
+        uint32x4_t vcur = vaddq_u32(vidx_v, vstep);
+        v = 4u;
+        for (; v + 4u <= n; v += 4u) {
+            const float32x4_t lv = vld1q_f32(logits + v);
+            const uint32x4_t gt = vcgtq_f32(lv, vmax_v);
+            vmax_v = vbslq_f32(gt, lv, vmax_v);
+            vidx_v = vbslq_u32(gt, vcur, vidx_v);
+            vcur   = vaddq_u32(vcur, vstep);
+        }
+        float    mv[4];
+        uint32_t iv[4];
+        vst1q_f32(mv, vmax_v);
+        vst1q_u32(iv, vidx_v);
+        best   = iv[0];
+        best_v = mv[0];
+        for (int lane = 1; lane < 4; lane++) {
+            if (mv[lane] > best_v || (mv[lane] == best_v && iv[lane] < best)) {
+                best_v = mv[lane];
+                best   = iv[lane];
+            }
+        }
+    }
+#endif
+    for (; v < n; v++) {
+        if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+    }
+    return best;
 }
 
 static inline void coh2_add_inplace_f32(float *dst, const float *src, size_t n) {
@@ -937,7 +1007,6 @@ typedef struct coh2_enc_mhsa_ctx_s {
     uint32_t     H;
     uint32_t     HD;
     size_t       td;
-    float        attn_scale;
 } coh2_enc_mhsa_ctx_t;
 
 static void coh2_enc_mhsa_worker(void *vctx, int tid, int nt) {
@@ -946,7 +1015,6 @@ static void coh2_enc_mhsa_worker(void *vctx, int tid, int nt) {
     const uint32_t T  = s->T;
     const uint32_t D  = s->D;
     const uint32_t HD = s->HD;
-    const float    sc = s->attn_scale;
 
     for (uint32_t h = (uint32_t)tid; h < s->H; h += (uint32_t)nt) {
         const uint32_t hoff = h * HD;
@@ -954,10 +1022,11 @@ static void coh2_enc_mhsa_worker(void *vctx, int tid, int nt) {
             const size_t q_off = (size_t)ti * D + hoff;
             if (q_off + HD > s->td) break;
             const float *qt = s->q_buf + q_off;
+            /* q_buf already has 1/sqrt(HD) folded into attn_q_norm (whisper.cpp#4244) */
             for (uint32_t tj = 0u; tj < T; tj++) {
                 const size_t k_off = (size_t)tj * D + hoff;
                 if (k_off + HD > s->td) { scores[tj] = 0.0f; continue; }
-                scores[tj] = coh2_dot_f32(qt, s->k_buf + k_off, HD) * sc;
+                scores[tj] = coh2_dot_f32(qt, s->k_buf + k_off, HD);
             }
             q4_aud_softmax_inplace(scores, T);
             float *dst = s->ctx_b + q_off;
@@ -1031,11 +1100,12 @@ static void coh2_dw1d_worker(void *vctx, int tid, int nt) {
     }
 }
 
-static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
-                            const float *mel_tm,
-                            uint32_t T_mel,
-                            float **out_enc,
-                            uint32_t *out_T) {
+static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
+                               const float *mel_tm,
+                               uint32_t T_mel,
+                               uint32_t enc_pos_offset,
+                               float **out_enc,
+                               uint32_t *out_T) {
     const coh2_cfg_t *c = &ctx->cfg;
     const coh2_cache_t *cc = &ctx->cache;
     if (!cc->ready || (c->enc_layers > 0u && (!cc->enc_layers || cc->n_enc_layers < c->enc_layers))) {
@@ -1127,13 +1197,14 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         }
 
         if (L->attn_q_norm) coh2_rmsnorm_per_head(q_buf, L->attn_q_norm, T, H, HD, eps);
+        if (!L->attn_q_scale_folded) coh2_scale_inplace_f32(q_buf, td, attn_scale);
         if (L->attn_k_norm) coh2_rmsnorm_per_head(k_buf, L->attn_k_norm, T, H, HD, eps);
 
-        q4_aud_apply_rope_neox(q_buf, T, 0u, H, HD, c->rope_theta);
-        q4_aud_apply_rope_neox(k_buf, T, 0u, H, HD, c->rope_theta);
+        q4_aud_apply_rope_neox(q_buf, T, enc_pos_offset, H, HD, c->rope_theta);
+        q4_aud_apply_rope_neox(k_buf, T, enc_pos_offset, H, HD, c->rope_theta);
 
         coh2_enc_mhsa_ctx_t mc = {
-            q_buf, k_buf, v_buf, ctx_b, scores_all, T, D, H, HD, td, attn_scale
+            q_buf, k_buf, v_buf, ctx_b, scores_all, T, D, H, HD, td
         };
         if (nt_mhsa > 1 && T >= 8u) {
             q4_aud_parallel_for(coh2_enc_mhsa_worker, &mc, nt_mhsa);
@@ -1259,13 +1330,6 @@ static void coh2_dec_ws_free(coh2_dec_ws_t *ws) {
     memset(ws, 0, sizeof(*ws));
 }
 
-static void coh2_dec_caches_free(coh2_dec_caches_t *dc) {
-    if (!dc) return;
-    free(dc->sa_k); free(dc->sa_v);
-    free(dc->ca_k); free(dc->ca_v);
-    memset(dc, 0, sizeof(*dc));
-}
-
 static void coh2_dec_gqa_attend(const float *q,
                                 const float *k_base,
                                 const float *v_base,
@@ -1274,7 +1338,6 @@ static void coh2_dec_gqa_attend(const float *q,
                                 uint32_t KVH,
                                 uint32_t HD,
                                 uint32_t kv_dim,
-                                float scale,
                                 float *scores,
                                 float *att) {
     if (seq_len == 0u || H == 0u || KVH == 0u || HD == 0u || (size_t)KVH * HD > (size_t)kv_dim) {
@@ -1297,10 +1360,11 @@ static void coh2_dec_gqa_attend(const float *q,
                     ap[gi] = att + (size_t)h * HD;
                     memset(ap[gi], 0, (size_t)HD * sizeof(float));
                 }
+                /* q already has 1/sqrt(HD) folded into q_norm (whisper.cpp#4244) */
                 for (uint32_t t = 0u; t < seq_len; t++) {
                     const float *kt = kh_base + (size_t)t * kv_dim;
                     for (uint32_t gi = 0u; gi < g_cnt; gi++) {
-                        scores[(size_t)gi * seq_len + t] = coh2_dot_f32(qp[gi], kt, HD) * scale;
+                        scores[(size_t)gi * seq_len + t] = coh2_dot_f32(qp[gi], kt, HD);
                     }
                 }
                 for (uint32_t gi = 0u; gi < g_cnt; gi++) {
@@ -1319,7 +1383,7 @@ static void coh2_dec_gqa_attend(const float *q,
             const uint32_t kvh = (uint32_t)(((uint64_t)hd * (uint64_t)KVH) / (uint64_t)H);
             const float *qh = q + (size_t)hd * HD;
             for (uint32_t t = 0u; t < seq_len; t++) {
-                scores[t] = coh2_dot_f32(qh, k_base + (size_t)t * kv_dim + (size_t)kvh * HD, HD) * scale;
+                scores[t] = coh2_dot_f32(qh, k_base + (size_t)t * kv_dim + (size_t)kvh * HD, HD);
             }
             q4_aud_softmax_inplace(scores, seq_len);
             float *dst = att + (size_t)hd * HD;
@@ -1386,6 +1450,7 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
                            D, xn, ctx->n_threads);
 
         if (L->sa_q_norm) coh2_rmsnorm_per_head(q, L->sa_q_norm, 1u, H, HD, eps);
+        if (!L->sa_q_scale_folded) coh2_scale_inplace_f32(q, Q_DIM, scale);
         if (L->sa_k_norm) coh2_rmsnorm_per_head(k, L->sa_k_norm, 1u, KV_SA, HD, eps);
 
         q4_aud_apply_rope_neox(q, 1u, pos, H, HD, c->rope_theta);
@@ -1396,7 +1461,7 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
         memcpy(lk_base + (size_t)pos * dc->sa_kv_dim, k, (size_t)dc->sa_kv_dim * sizeof(float));
         memcpy(lv_base + (size_t)pos * dc->sa_kv_dim, v, (size_t)dc->sa_kv_dim * sizeof(float));
 
-        coh2_dec_gqa_attend(q, lk_base, lv_base, pos + 1u, H, KV_SA, HD, dc->sa_kv_dim, scale, scores, att);
+        coh2_dec_gqa_attend(q, lk_base, lv_base, pos + 1u, H, KV_SA, HD, dc->sa_kv_dim, scores, att);
 
         rc = coh2_linear_cached(L->sa_o_w, L->sa_o_data, NULL, att, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
@@ -1408,10 +1473,11 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
         rc = coh2_linear_cached(L->ca_q_w, L->ca_q_data, NULL, xn, q, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         if (L->ca_q_norm) coh2_rmsnorm_per_head(q, L->ca_q_norm, 1u, H, HD, eps);
+        if (!L->ca_q_scale_folded) coh2_scale_inplace_f32(q, Q_DIM, scale);
 
         const float *ck_base = dc->ca_k + (size_t)l * dc->T_enc * dc->ca_kv_dim;
         const float *cv_base = dc->ca_v + (size_t)l * dc->T_enc * dc->ca_kv_dim;
-        coh2_dec_gqa_attend(q, ck_base, cv_base, dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim, scale, scores, att);
+        coh2_dec_gqa_attend(q, ck_base, cv_base, dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim, scores, att);
 
         rc = coh2_linear_cached(L->ca_o_w, L->ca_o_data, NULL, att, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
@@ -1846,6 +1912,221 @@ static int coh2_align_aux_ctc(const q4_asr_cohere2_ctx_t *ctx,
     return Q4_AUD_OK;
 }
 
+/* Project [T_slice, enc_dim] -> dec.bridge -> per-layer CA K (post k_norm) & V */
+static int coh2_compute_ca_kv_slice(const q4_asr_cohere2_ctx_t *ctx,
+                                    const float *enc_slice,
+                                    uint32_t T_slice,
+                                    float *ca_k_out, /* [dec_layers, T_slice, ca_kv_dim] */
+                                    float *ca_v_out) {
+    const coh2_cfg_t *c = &ctx->cfg;
+    const coh2_cache_t *cc = &ctx->cache;
+    if (!enc_slice || T_slice == 0u || !ca_k_out || !ca_v_out) return Q4_AUD_ERR_ARG;
+
+    float *enc_proj = (float *)malloc((size_t)T_slice * c->dec_dim * sizeof(float));
+    if (!enc_proj) return Q4_AUD_ERR_OOM;
+    int rc = coh2_linear_cached(cc->dec_bridge_w, cc->dec_bridge_data, NULL,
+                                enc_slice, enc_proj, T_slice, ctx->n_threads);
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+
+    for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
+        const coh2_dec_layer_t *L = &cc->dec_layers[l];
+        float *ck = ca_k_out + (size_t)l * T_slice * ca_kv_d;
+        float *cv = ca_v_out + (size_t)l * T_slice * ca_kv_d;
+        if (!L->ca_k_w || !L->ca_k_data || !L->ca_v_w || !L->ca_v_data ||
+            L->ca_k_w->n_dims < 2u || L->ca_v_w->n_dims < 2u) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
+        if (L->ca_k_w->dims[0] != ca_kv_d || L->ca_k_w->dims[1] != c->dec_dim ||
+            L->ca_v_w->dims[0] != ca_kv_d || L->ca_v_w->dims[1] != c->dec_dim) {
+            rc = Q4_AUD_ERR_FORMAT;
+            break;
+        }
+        {
+            const uint8_t *w_kv[2]  = { L->ca_k_data, L->ca_v_data };
+            const uint32_t qt_kv[2] = { L->ca_k_w->qtype, L->ca_v_w->qtype };
+            const uint32_t n_kv[2]  = { L->ca_k_w->dims[0], L->ca_v_w->dims[0] };
+            const float   *b_kv[2]  = { NULL, NULL };
+            float         *y_kv[2]  = { ck, cv };
+            q4_aud_gemm_multi(2u, w_kv, qt_kv, n_kv, b_kv, y_kv, T_slice, c->dec_dim, enc_proj, ctx->n_threads);
+        }
+        if (L->ca_k_norm) {
+            coh2_rmsnorm_per_head(ck, L->ca_k_norm, T_slice, c->dec_ca_kv_heads, c->dec_head_dim, c->rms_norm_eps);
+        }
+    }
+    free(enc_proj);
+    return rc;
+}
+
+/* Shared 4L/8L autoregressive decoder from precomputed Cross-Attention K/V caches */
+static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
+                                  const float *ca_k,      /* [dec_layers, T_enc, ca_kv_dim] */
+                                  const float *ca_v,      /* [dec_layers, T_enc, ca_kv_dim] */
+                                  uint32_t T_enc,
+                                  const float *enc_out_opt,
+                                  const float *pcm_opt,
+                                  size_t n_samples,
+                                  uint32_t chunk_offset_ms,
+                                  const char *lang_hint_opt,
+                                  char out_prompt_lang_opt[16],
+                                  char **out_text,
+                                  uint32_t *out_n_tokens,
+                                  q4_asr_segment_t **out_segs,
+                                  uint32_t *out_n_segs) {
+    *out_text     = NULL;
+    *out_n_tokens = 0u;
+    if (out_segs)   *out_segs   = NULL;
+    if (out_n_segs) *out_n_segs = 0u;
+
+    const coh2_cfg_t *c = &ctx->cfg;
+    const coh2_cache_t *cc = &ctx->cache;
+    const q4_audio_file_t *f = ctx->file;
+    const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
+    const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
+    if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+    if (lm_te->n_dims < 2u || lm_te->dims[0] != c->vocab_size || lm_te->dims[1] != c->dec_dim) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+
+    const uint32_t max_new = (c->max_length > 0u && c->max_length <= 4096u) ? c->max_length : 512u;
+    const uint32_t max_seq = 6u + max_new;
+    const uint32_t sa_kv_d = c->dec_kv_heads * c->dec_head_dim;
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+
+    coh2_dec_caches_t dc;
+    memset(&dc, 0, sizeof(dc));
+    dc.n_layers  = c->dec_layers;
+    dc.max_seq   = max_seq;
+    dc.sa_kv_dim = sa_kv_d;
+    dc.T_enc     = T_enc;
+    dc.ca_kv_dim = ca_kv_d;
+    dc.sa_k = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
+    dc.sa_v = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
+    dc.ca_k = (float *)(uintptr_t)ca_k; /* borrowed read-only during decode */
+    dc.ca_v = (float *)(uintptr_t)ca_v;
+    if (!dc.sa_k || !dc.sa_v) {
+        free(dc.sa_k); free(dc.sa_v);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    coh2_dec_ws_t dec_ws;
+    const uint32_t max_sc = (max_seq > T_enc) ? max_seq : T_enc;
+    if (!coh2_dec_ws_alloc(&dec_ws, c, max_sc)) {
+        free(dc.sa_k); free(dc.sa_v);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    float *h_cur   = (float *)malloc((size_t)c->dec_dim * sizeof(float));
+    float *h_norm  = (float *)malloc((size_t)c->dec_dim * sizeof(float));
+    float *logits  = (float *)malloc((size_t)c->vocab_size * sizeof(float));
+    uint32_t *gids = (uint32_t *)malloc((size_t)max_new * sizeof(uint32_t));
+    if (!h_cur || !h_norm || !logits || !gids) {
+        free(h_cur); free(h_norm); free(logits); free(gids);
+        coh2_dec_ws_free(&dec_ws);
+        free(dc.sa_k); free(dc.sa_v);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    const double chunk_sec = (double)n_samples / (double)c->sample_rate;
+    uint32_t prompt[6];
+    coh2_select_prompt_tokens(c, lang_hint_opt, chunk_sec, prompt, out_prompt_lang_opt);
+
+    int rc = Q4_AUD_OK;
+    uint32_t pos = 0u;
+    for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
+        rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_cur, c->dec_dim);
+        if (rc != Q4_AUD_OK) break;
+        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
+    }
+
+    uint32_t n_gen = 0u;
+    bool hit_nospeech = false;
+    for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
+        q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
+        q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
+                    NULL, h_norm, logits, ctx->n_threads);
+
+        const uint32_t best = coh2_argmax_f32(logits, c->vocab_size);
+        if (best == c->nospeech_id) {
+            hit_nospeech = true;
+            break;
+        }
+        if (best == c->eos_id) break;
+        gids[n_gen++] = best;
+        if (step + 1u >= max_new) break;
+
+        rc = q4_aud_tensor_row_to_f32(f, emb_te, best, h_cur, c->dec_dim);
+        if (rc != Q4_AUD_OK) break;
+        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
+    }
+
+    free(h_cur); free(h_norm); free(logits);
+    coh2_dec_ws_free(&dec_ws);
+    free(dc.sa_k); free(dc.sa_v);
+    if (rc != Q4_AUD_OK) { free(gids); return rc; }
+
+    if (hit_nospeech && n_gen == 0u) {
+        free(gids);
+        char *empty = (char *)calloc(1u, 1u);
+        if (!empty) return Q4_AUD_ERR_OOM;
+        *out_text     = empty;
+        *out_n_tokens = 0u;
+        return Q4_AUD_OK;
+    }
+
+    /* Detokenize SentencePiece UTF-8 pieces cleanly (skip control tokens, trim leading space) */
+    size_t cap = 64u;
+    for (uint32_t i = 0u; i < n_gen; i++) {
+        const uint32_t id = gids[i];
+        if (ctx->vocab.pieces && id < ctx->vocab.count && ctx->vocab.pieces[id]) {
+            cap += strlen(ctx->vocab.pieces[id]);
+        }
+    }
+    char *raw_txt = (char *)calloc(cap, 1u);
+    if (!raw_txt) { free(gids); return Q4_AUD_ERR_OOM; }
+    size_t tpos = 0u;
+    for (uint32_t i = 0u; i < n_gen; i++) {
+        const uint32_t id = gids[i];
+        if (ctx->vocab.pieces && id < ctx->vocab.count && ctx->vocab.pieces[id]) {
+            const char *pc = ctx->vocab.pieces[id];
+            if (coh2_is_special_piece(pc)) continue;
+            const size_t pl = strlen(pc);
+            if (tpos + pl < cap) { memcpy(raw_txt + tpos, pc, pl); tpos += pl; }
+        }
+    }
+    raw_txt[tpos] = '\0';
+
+    size_t s0 = 0u;
+    while (raw_txt[s0] == ' ') s0++;
+    size_t s1 = tpos;
+    while (s1 > s0 && raw_txt[s1 - 1u] == ' ') s1--;
+    const size_t flen = s1 - s0;
+    if (s0 > 0u) memmove(raw_txt, raw_txt + s0, flen);
+    raw_txt[flen] = '\0';
+
+    /* Monotonic Timestamp Alignment: optional aux_ctc Viterbi/Greedy -> VAD-energy fallback */
+    if (out_segs && out_n_segs && flen > 0u) {
+        const uint32_t chunk_dur_ms = (uint32_t)llround(chunk_sec * 1000.0);
+        q4_asr_segment_t *csegs = NULL;
+        uint32_t cn = 0u;
+        if (enc_out_opt && c->has_aux_ctc) {
+            (void)coh2_align_aux_ctc(ctx, enc_out_opt, T_enc, gids, n_gen,
+                                     chunk_dur_ms, chunk_offset_ms, &csegs, &cn);
+        }
+        if (cn == 0u && pcm_opt && n_samples > 0u) {
+            (void)q4_asr_build_vad_segments(pcm_opt, n_samples, c->sample_rate,
+                                            chunk_offset_ms, raw_txt, &csegs, &cn);
+        }
+        *out_segs   = csegs;
+        *out_n_segs = cn;
+    }
+
+    free(gids);
+    *out_text     = raw_txt;
+    *out_n_tokens = n_gen;
+    return Q4_AUD_OK;
+}
+
 static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
                                  const float *pcm_16k,
                                  size_t n_samples,
@@ -1861,10 +2142,8 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     if (out_segs)   *out_segs   = NULL;
     if (out_n_segs) *out_n_segs = 0u;
     const coh2_cfg_t *c = &ctx->cfg;
-    const q4_audio_file_t *f = ctx->file;
 
-    /* 0a. Ultra-short clip guard (< 80 ms = < 1280 samples @ 16 kHz = < 1 encoder frame):
-     *     short-circuit cleanly to avoid decoder hallucination on sub-frame clips. */
+    /* 0a. Ultra-short clip guard (< 80 ms = < 1280 samples @ 16 kHz = < 1 encoder frame) */
     size_t min_samples = (size_t)(((uint64_t)c->sample_rate * 80ULL) / 1000ULL);
     if (min_samples == 0u) min_samples = 1u;
     if (n_samples < min_samples) {
@@ -1909,7 +2188,7 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
         pcm_use = clean_owned;
     }
 
-    /* 1. 128-bin Cohere log-Mel spectrogram (preemph=0.97, n_fft=512, win=400, hop=160, z-score) */
+    /* 1. 128-bin Cohere log-Mel spectrogram */
     float *mel_tm = NULL;
     uint32_t T_mel = 0u;
     int rc = q4_aud_mel_cohere_128(pcm_use, n_samples, c->sample_rate,
@@ -1921,208 +2200,37 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     /* 2. FastConformer Encoder -> [T_enc, enc_dim] */
     float *enc_out = NULL;
     uint32_t T_enc = 0u;
-    rc = coh2_run_encoder(ctx, mel_tm, T_mel, &enc_out, &T_enc);
+    rc = coh2_run_encoder_ex(ctx, mel_tm, T_mel, 0u, &enc_out, &T_enc);
     free(mel_tm);
     if (rc != Q4_AUD_OK) { free(clean_owned); return rc; }
 
-    /* 3. Encoder bridge -> [T_enc, dec_dim] + one-time Cross-Attention K/V precompute.
-     *    Keep enc_out alive if optional aux_ctc.* head exists for frame-level alignment! */
-    const coh2_cache_t *cc = &ctx->cache;
-    float *enc_proj = (float *)malloc((size_t)T_enc * c->dec_dim * sizeof(float));
-    if (!enc_proj) { free(clean_owned); free(enc_out); return Q4_AUD_ERR_OOM; }
-    rc = coh2_linear_cached(cc->dec_bridge_w, cc->dec_bridge_data, NULL, enc_out, enc_proj, T_enc, ctx->n_threads);
+    /* 3. Encoder bridge + Cross-Attention K/V precompute */
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+    float *ca_k = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+    float *ca_v = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+    if (!ca_k || !ca_v) {
+        free(clean_owned); free(enc_out); free(ca_k); free(ca_v);
+        return Q4_AUD_ERR_OOM;
+    }
+    rc = coh2_compute_ca_kv_slice(ctx, enc_out, T_enc, ca_k, ca_v);
     if (!c->has_aux_ctc) {
         free(enc_out);
         enc_out = NULL;
     }
-    if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); free(enc_proj); return rc; }
-
-    const uint32_t max_new = (c->max_length > 0u && c->max_length <= 4096u) ? c->max_length : 512u;
-    const uint32_t max_seq = 6u + max_new;
-    const uint32_t sa_kv_d = c->dec_kv_heads * c->dec_head_dim;
-    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
-
-    coh2_dec_caches_t dc;
-    memset(&dc, 0, sizeof(dc));
-    dc.n_layers  = c->dec_layers;
-    dc.max_seq   = max_seq;
-    dc.sa_kv_dim = sa_kv_d;
-    dc.T_enc     = T_enc;
-    dc.ca_kv_dim = ca_kv_d;
-    dc.sa_k = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
-    dc.sa_v = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
-    dc.ca_k = (float *)malloc((size_t)dc.n_layers * T_enc * ca_kv_d * sizeof(float));
-    dc.ca_v = (float *)malloc((size_t)dc.n_layers * T_enc * ca_kv_d * sizeof(float));
-    if (!dc.sa_k || !dc.sa_v || !dc.ca_k || !dc.ca_v) {
-        free(clean_owned); free(enc_out); free(enc_proj); coh2_dec_caches_free(&dc);
-        return Q4_AUD_ERR_OOM;
+    if (rc != Q4_AUD_OK) {
+        free(clean_owned); free(enc_out); free(ca_k); free(ca_v);
+        return rc;
     }
 
-    for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
-        const coh2_dec_layer_t *L = &cc->dec_layers[l];
-        float *ck = dc.ca_k + (size_t)l * T_enc * ca_kv_d;
-        float *cv = dc.ca_v + (size_t)l * T_enc * ca_kv_d;
-        if (!L->ca_k_w || !L->ca_k_data || !L->ca_v_w || !L->ca_v_data ||
-            L->ca_k_w->n_dims < 2u || L->ca_v_w->n_dims < 2u) {
-            rc = Q4_AUD_ERR_NOTFOUND;
-            break;
-        }
-        if (L->ca_k_w->dims[0] != ca_kv_d || L->ca_k_w->dims[1] != c->dec_dim ||
-            L->ca_v_w->dims[0] != ca_kv_d || L->ca_v_w->dims[1] != c->dec_dim) {
-            rc = Q4_AUD_ERR_FORMAT;
-            break;
-        }
-        {
-            const uint8_t *w_kv[2]  = { L->ca_k_data, L->ca_v_data };
-            const uint32_t qt_kv[2] = { L->ca_k_w->qtype, L->ca_v_w->qtype };
-            const uint32_t n_kv[2]  = { L->ca_k_w->dims[0], L->ca_v_w->dims[0] };
-            const float   *b_kv[2]  = { NULL, NULL };
-            float         *y_kv[2]  = { ck, cv };
-            q4_aud_gemm_multi(2u, w_kv, qt_kv, n_kv, b_kv, y_kv, T_enc, c->dec_dim, enc_proj, ctx->n_threads);
-        }
-        if (L->ca_k_norm) {
-            coh2_rmsnorm_per_head(ck, L->ca_k_norm, T_enc, c->dec_ca_kv_heads, c->dec_head_dim, c->rms_norm_eps);
-        }
-    }
-    free(enc_proj);
-    if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc); return rc; }
-
-    /* 4. Autoregressive Decode with 6-Token Structured Prompt + <|nospeech|> Guard */
-    const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
-    const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
-    if (!emb_te || !lm_te || !cc->dec_lm_data) {
-        free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc);
-        return Q4_AUD_ERR_NOTFOUND;
-    }
-    if (lm_te->n_dims < 2u || lm_te->dims[0] != c->vocab_size || lm_te->dims[1] != c->dec_dim) {
-        free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc);
-        return Q4_AUD_ERR_FORMAT;
-    }
-
-    coh2_dec_ws_t dec_ws;
-    const uint32_t max_sc = (max_seq > T_enc) ? max_seq : T_enc;
-    if (!coh2_dec_ws_alloc(&dec_ws, c, max_sc)) {
-        free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc);
-        return Q4_AUD_ERR_OOM;
-    }
-
-    float *h_cur   = (float *)malloc((size_t)c->dec_dim * sizeof(float));
-    float *h_norm  = (float *)malloc((size_t)c->dec_dim * sizeof(float));
-    float *logits  = (float *)malloc((size_t)c->vocab_size * sizeof(float));
-    uint32_t *gids = (uint32_t *)malloc((size_t)max_new * sizeof(uint32_t));
-    if (!h_cur || !h_norm || !logits || !gids) {
-        free(clean_owned); free(enc_out); free(h_cur); free(h_norm); free(logits); free(gids);
-        coh2_dec_ws_free(&dec_ws);
-        coh2_dec_caches_free(&dc);
-        return Q4_AUD_ERR_OOM;
-    }
-
-    const double chunk_sec = (double)n_samples / (double)c->sample_rate;
-    uint32_t prompt[6];
-    coh2_select_prompt_tokens(c, lang_hint_opt, chunk_sec, prompt, out_prompt_lang_opt);
-
-    uint32_t pos = 0u;
-    for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
-        rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_cur, c->dec_dim);
-        if (rc != Q4_AUD_OK) break;
-        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
-    }
-
-    uint32_t n_gen = 0u;
-    bool hit_nospeech = false;
-    for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
-        q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
-        q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
-                    NULL, h_norm, logits, ctx->n_threads);
-
-        uint32_t best = 0u;
-        float best_v = logits[0];
-        for (uint32_t v = 1u; v < c->vocab_size; v++) {
-            if (logits[v] > best_v) { best_v = logits[v]; best = v; }
-        }
-        if (best == c->nospeech_id) {
-            hit_nospeech = true;
-            break;
-        }
-        if (best == c->eos_id) break;
-        gids[n_gen++] = best;
-        if (step + 1u >= max_new) break;
-
-        rc = q4_aud_tensor_row_to_f32(f, emb_te, best, h_cur, c->dec_dim);
-        if (rc != Q4_AUD_OK) break;
-        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
-    }
-
-    free(h_cur); free(h_norm); free(logits);
-    coh2_dec_ws_free(&dec_ws);
-    coh2_dec_caches_free(&dc);
-    if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); free(gids); return rc; }
-
-    if (hit_nospeech && n_gen == 0u) {
-        free(clean_owned);
-        free(enc_out);
-        free(gids);
-        char *empty = (char *)calloc(1u, 1u);
-        if (!empty) return Q4_AUD_ERR_OOM;
-        *out_text     = empty;
-        *out_n_tokens = 0u;
-        return Q4_AUD_OK;
-    }
-
-    /* Detokenize SentencePiece UTF-8 pieces cleanly (skip control tokens, trim leading space) */
-    size_t cap = 64u;
-    for (uint32_t i = 0u; i < n_gen; i++) {
-        const uint32_t id = gids[i];
-        if (ctx->vocab.pieces && id < ctx->vocab.count && ctx->vocab.pieces[id]) {
-            cap += strlen(ctx->vocab.pieces[id]);
-        }
-    }
-    char *raw_txt = (char *)calloc(cap, 1u);
-    if (!raw_txt) { free(clean_owned); free(enc_out); free(gids); return Q4_AUD_ERR_OOM; }
-    size_t tpos = 0u;
-    for (uint32_t i = 0u; i < n_gen; i++) {
-        const uint32_t id = gids[i];
-        if (ctx->vocab.pieces && id < ctx->vocab.count && ctx->vocab.pieces[id]) {
-            const char *pc = ctx->vocab.pieces[id];
-            if (coh2_is_special_piece(pc)) continue;
-            const size_t pl = strlen(pc);
-            if (tpos + pl < cap) { memcpy(raw_txt + tpos, pc, pl); tpos += pl; }
-        }
-    }
-    raw_txt[tpos] = '\0';
-
-    /* Trim leading/trailing ASCII whitespace from SentencePiece leading '▁' */
-    size_t s0 = 0u;
-    while (raw_txt[s0] == ' ') s0++;
-    size_t s1 = tpos;
-    while (s1 > s0 && raw_txt[s1 - 1u] == ' ') s1--;
-    const size_t flen = s1 - s0;
-    if (s0 > 0u) memmove(raw_txt, raw_txt + s0, flen);
-    raw_txt[flen] = '\0';
-
-    /* 5. Monotonic Timestamp Alignment: optional aux_ctc Viterbi/Greedy -> VAD-energy fallback */
-    if (out_segs && out_n_segs && flen > 0u) {
-        const uint32_t chunk_dur_ms = (uint32_t)llround(chunk_sec * 1000.0);
-        q4_asr_segment_t *csegs = NULL;
-        uint32_t cn = 0u;
-        if (enc_out && c->has_aux_ctc) {
-            (void)coh2_align_aux_ctc(ctx, enc_out, T_enc, gids, n_gen,
-                                     chunk_dur_ms, chunk_offset_ms, &csegs, &cn);
-        }
-        if (cn == 0u) {
-            (void)q4_asr_build_vad_segments(pcm_use, n_samples, c->sample_rate,
-                                            chunk_offset_ms, raw_txt, &csegs, &cn);
-        }
-        *out_segs   = csegs;
-        *out_n_segs = cn;
-    }
-
+    /* 4. Shared 4L/8L Decoder + Detokenizer + Alignment */
+    rc = coh2_decode_from_ca_kv(ctx, ca_k, ca_v, T_enc, enc_out, pcm_use, n_samples,
+                                chunk_offset_ms, lang_hint_opt, out_prompt_lang_opt,
+                                out_text, out_n_tokens, out_segs, out_n_segs);
     free(clean_owned);
     free(enc_out);
-    free(gids);
-    *out_text     = raw_txt;
-    *out_n_tokens = n_gen;
-    return Q4_AUD_OK;
+    free(ca_k);
+    free(ca_v);
+    return rc;
 }
 
 static size_t coh2_find_quiet_split(const float *pcm, size_t search_start, size_t search_end, uint32_t sr) {
@@ -2252,6 +2360,11 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
             coh2_resolve_lin(f, nw, nb, &L->attn_o_w, &L->attn_o_data, &L->attn_o_b);
             snprintf(nw, sizeof(nw), "enc.L%u.attn.q_norm", l); (void)coh2_load_vec_f32(f, nw, HD, &L->attn_q_norm);
             snprintf(nw, sizeof(nw), "enc.L%u.attn.k_norm", l); (void)coh2_load_vec_f32(f, nw, HD, &L->attn_k_norm);
+            if (L->attn_q_norm && HD > 0u) {
+                /* Fold 1/sqrt(HD) into per-head q_norm once at load time (whisper.cpp#4244) */
+                coh2_scale_inplace_f32(L->attn_q_norm, HD, 1.0f / sqrtf((float)HD));
+                L->attn_q_scale_folded = true;
+            }
 
             snprintf(nw, sizeof(nw), "enc.L%u.conv_pw1.w", l); snprintf(nb, sizeof(nb), "enc.L%u.conv_pw1.b", l);
             coh2_resolve_lin(f, nw, nb, &L->conv_pw1_w, &L->conv_pw1_data, &L->conv_pw1_b);
@@ -2305,6 +2418,10 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
             snprintf(nw, sizeof(nw), "dec.L%u.sa.v.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_v_w, &L->sa_v_data, NULL);
             snprintf(nw, sizeof(nw), "dec.L%u.sa.q_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->sa_q_norm);
             snprintf(nw, sizeof(nw), "dec.L%u.sa.k_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->sa_k_norm);
+            if (L->sa_q_norm && DHD > 0u) {
+                coh2_scale_inplace_f32(L->sa_q_norm, DHD, 1.0f / sqrtf((float)DHD));
+                L->sa_q_scale_folded = true;
+            }
             snprintf(nw, sizeof(nw), "dec.L%u.sa.o.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_o_w, &L->sa_o_data, NULL);
 
             snprintf(nw, sizeof(nw), "dec.L%u.norm_ca",    l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_ca);
@@ -2313,6 +2430,10 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
             snprintf(nw, sizeof(nw), "dec.L%u.ca.v.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_v_w, &L->ca_v_data, NULL);
             snprintf(nw, sizeof(nw), "dec.L%u.ca.q_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->ca_q_norm);
             snprintf(nw, sizeof(nw), "dec.L%u.ca.k_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->ca_k_norm);
+            if (L->ca_q_norm && DHD > 0u) {
+                coh2_scale_inplace_f32(L->ca_q_norm, DHD, 1.0f / sqrtf((float)DHD));
+                L->ca_q_scale_folded = true;
+            }
             snprintf(nw, sizeof(nw), "dec.L%u.ca.o.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_o_w, &L->ca_o_data, NULL);
 
             snprintf(nw, sizeof(nw), "dec.L%u.norm_ffn",   l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_ffn);
@@ -2767,6 +2888,406 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
     out_res->n_segments = n_all_segs;
     coh2_detect_lang_tag(acc, lang_hint_opt, prompt_lang_used, out_res->language);
     return Q4_AUD_OK;
+}
+
+/* =========================================================================
+ * 7. Incremental Chunked Streaming ASR Encoder Session
+ *    - Computes Mel + overlapped FastConformer + Decoder CA K/V while user speaks!
+ *    - EXACT mode: 0-ULP bit-identical vs offline q4_asr_cohere2_transcribe_f32.
+ *    - CHUNKED mode: online stride-aligned encoder + CA K/V -> ~20-50 ms post-VAD!
+ * ========================================================================= */
+
+struct q4_asr_cohere2_stream_s {
+    q4_asr_cohere2_ctx_t        *ctx;
+    q4_aud_mel_cohere_stream_t  *mel;
+    q4_asr_stream_mode_t         mode;
+    char                         lang_hint[64];
+    bool                         has_lang_hint;
+    uint32_t                     chunk_enc;
+    uint32_t                     left_enc;
+    uint32_t                     right_enc;
+    size_t                       max_clip_samples;
+
+    /* Buffered sanitized 16 kHz PCM for VAD timestamps & >35s auto-chunk fallback */
+    float                       *pcm_buf;
+    size_t                       pcm_len;
+    size_t                       pcm_cap;
+    float                        peak_abs;
+    double                       sum_sq;
+    bool                         exceeded_clip_cap;
+
+    /* Online precomputed per-layer Decoder Cross-Attention K/V caches (CHUNKED mode) */
+    float                      **ca_k_layers; /* [dec_layers][enc_cap * ca_kv_dim] */
+    float                      **ca_v_layers; /* [dec_layers][enc_cap * ca_kv_dim] */
+    float                       *enc_out_acc; /* optional [enc_cap * enc_dim] if has_aux_ctc */
+    uint32_t                     enc_emitted;
+    uint32_t                     enc_cap;
+
+    q4_asr_stream_stats_t        stats;
+    bool                         finished;
+};
+
+static int coh2_stream_append_enc_core(q4_asr_cohere2_stream_t *st,
+                                       const float *core_enc,
+                                       uint32_t core_T) {
+    if (core_T == 0u) return Q4_AUD_OK;
+    const coh2_cfg_t *c = &st->ctx->cfg;
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+
+    if (st->enc_emitted + core_T > st->enc_cap) {
+        uint32_t ncap = (st->enc_cap > 0u) ? (st->enc_cap * 2u) : 64u;
+        while (ncap < st->enc_emitted + core_T) {
+            if (ncap > UINT32_MAX / 2u) return Q4_AUD_ERR_OOM;
+            ncap *= 2u;
+        }
+        for (uint32_t l = 0u; l < c->dec_layers; l++) {
+            float *nk = (float *)realloc(st->ca_k_layers[l], (size_t)ncap * ca_kv_d * sizeof(float));
+            if (!nk) return Q4_AUD_ERR_OOM;
+            st->ca_k_layers[l] = nk;
+            float *nv = (float *)realloc(st->ca_v_layers[l], (size_t)ncap * ca_kv_d * sizeof(float));
+            if (!nv) return Q4_AUD_ERR_OOM;
+            st->ca_v_layers[l] = nv;
+        }
+        if (c->has_aux_ctc) {
+            float *ne = (float *)realloc(st->enc_out_acc, (size_t)ncap * c->enc_dim * sizeof(float));
+            if (!ne) return Q4_AUD_ERR_OOM;
+            st->enc_out_acc = ne;
+        }
+        st->enc_cap = ncap;
+    }
+
+    float *tmp_k = (float *)malloc((size_t)c->dec_layers * core_T * ca_kv_d * sizeof(float));
+    float *tmp_v = (float *)malloc((size_t)c->dec_layers * core_T * ca_kv_d * sizeof(float));
+    if (!tmp_k || !tmp_v) { free(tmp_k); free(tmp_v); return Q4_AUD_ERR_OOM; }
+
+    int rc = coh2_compute_ca_kv_slice(st->ctx, core_enc, core_T, tmp_k, tmp_v);
+    if (rc == Q4_AUD_OK) {
+        const size_t slice_floats = (size_t)core_T * ca_kv_d;
+        for (uint32_t l = 0u; l < c->dec_layers; l++) {
+            memcpy(st->ca_k_layers[l] + (size_t)st->enc_emitted * ca_kv_d,
+                   tmp_k + (size_t)l * slice_floats,
+                   slice_floats * sizeof(float));
+            memcpy(st->ca_v_layers[l] + (size_t)st->enc_emitted * ca_kv_d,
+                   tmp_v + (size_t)l * slice_floats,
+                   slice_floats * sizeof(float));
+        }
+        if (c->has_aux_ctc && st->enc_out_acc) {
+            memcpy(st->enc_out_acc + (size_t)st->enc_emitted * c->enc_dim,
+                   core_enc, (size_t)core_T * c->enc_dim * sizeof(float));
+        }
+        st->enc_emitted += core_T;
+    }
+    free(tmp_k);
+    free(tmp_v);
+    return rc;
+}
+
+static int coh2_stream_encode_window(q4_asr_cohere2_stream_t *st,
+                                     uint32_t core_target_enc,
+                                     bool is_final,
+                                     uint32_t *out_added_enc) {
+    *out_added_enc = 0u;
+    const coh2_cfg_t *c = &st->ctx->cfg;
+    const uint32_t S = c->subsampling_factor;
+    uint32_t mel_total = 0u, n_mels = 0u;
+    (void)q4_aud_mel_cohere_stream_raw_mel(st->mel, &mel_total, &n_mels);
+    if (mel_total == 0u) return Q4_AUD_OK;
+
+    const uint32_t win_e0    = (st->enc_emitted >= st->left_enc) ? (st->enc_emitted - st->left_enc) : 0u;
+    const uint32_t drop_left = st->enc_emitted - win_e0;
+    const uint32_t win_mel0  = win_e0 * S;
+    uint32_t win_mel_len     = 0u;
+
+    if (is_final) {
+        if (mel_total <= win_mel0) return Q4_AUD_OK;
+        win_mel_len = mel_total - win_mel0;
+    } else {
+        const uint32_t win_e1 = core_target_enc + st->right_enc;
+        const uint32_t need_mel = win_e1 * S;
+        if (mel_total < need_mel || win_e1 <= win_e0) return Q4_AUD_OK;
+        win_mel_len = need_mel - win_mel0;
+    }
+
+    float *norm_slice = (float *)malloc((size_t)win_mel_len * c->n_mel_bins * sizeof(float));
+    if (!norm_slice) return Q4_AUD_ERR_OOM;
+    int rc = q4_aud_mel_cohere_stream_copy_norm_slice(st->mel, win_mel0, win_mel_len, norm_slice);
+    if (rc != Q4_AUD_OK) { free(norm_slice); return rc; }
+
+    float *win_enc = NULL;
+    uint32_t win_T = 0u;
+    rc = coh2_run_encoder_ex(st->ctx, norm_slice, win_mel_len, win_e0, &win_enc, &win_T);
+    free(norm_slice);
+    if (rc != Q4_AUD_OK) return rc;
+
+    uint32_t add_T = 0u;
+    if (is_final) {
+        add_T = (win_T > drop_left) ? (win_T - drop_left) : 0u;
+    } else {
+        const uint32_t want_T = core_target_enc - st->enc_emitted;
+        if (win_T > drop_left) {
+            add_T = win_T - drop_left;
+            if (add_T > want_T) add_T = want_T;
+        }
+    }
+
+    if (add_T > 0u) {
+        rc = coh2_stream_append_enc_core(st, win_enc + (size_t)drop_left * c->enc_dim, add_T);
+    }
+    free(win_enc);
+    if (rc == Q4_AUD_OK) *out_added_enc = add_T;
+    return rc;
+}
+
+int q4_asr_cohere2_stream_begin(q4_asr_cohere2_ctx_t *ctx,
+                                const q4_asr_stream_cfg_t *cfg_opt,
+                                q4_asr_cohere2_stream_t **out_stream) {
+    if (out_stream) *out_stream = NULL;
+    if (!ctx || !out_stream) return Q4_AUD_ERR_ARG;
+
+    q4_asr_stream_cfg_t cfg;
+    q4_asr_stream_cfg_default(&cfg);
+    if (cfg_opt) {
+        if (cfg_opt->mode == Q4_ASR_STREAM_MODE_EXACT || cfg_opt->mode == Q4_ASR_STREAM_MODE_CHUNKED) {
+            cfg.mode = cfg_opt->mode;
+        }
+        if (cfg_opt->chunk_ms > 0u)     cfg.chunk_ms     = cfg_opt->chunk_ms;
+        if (cfg_opt->left_ctx_ms > 0u)  cfg.left_ctx_ms  = cfg_opt->left_ctx_ms;
+        if (cfg_opt->right_ctx_ms > 0u) cfg.right_ctx_ms = cfg_opt->right_ctx_ms;
+        cfg.lang_hint_opt = cfg_opt->lang_hint_opt;
+    }
+
+    const coh2_cfg_t *c = &ctx->cfg;
+    q4_asr_cohere2_stream_t *st = (q4_asr_cohere2_stream_t *)calloc(1u, sizeof(*st));
+    if (!st) return Q4_AUD_ERR_OOM;
+
+    st->ctx  = ctx;
+    st->mode = cfg.mode;
+    if (cfg.lang_hint_opt && cfg.lang_hint_opt[0]) {
+        snprintf(st->lang_hint, sizeof(st->lang_hint), "%s", cfg.lang_hint_opt);
+        st->has_lang_hint = true;
+    }
+
+    const uint32_t S = (c->subsampling_factor > 0u) ? c->subsampling_factor : 8u;
+    const double enc_frame_ms = 1000.0 * (double)c->hop_length * (double)S / (double)c->sample_rate;
+    const double ef_ms = (enc_frame_ms > 1.0) ? enc_frame_ms : 80.0;
+    st->chunk_enc = (uint32_t)llround((double)cfg.chunk_ms / ef_ms);
+    st->left_enc  = (uint32_t)llround((double)cfg.left_ctx_ms / ef_ms);
+    st->right_enc = (uint32_t)llround((double)cfg.right_ctx_ms / ef_ms);
+    if (st->chunk_enc == 0u) st->chunk_enc = 1u;
+    st->max_clip_samples = (size_t)llround((double)c->max_audio_clip_s * (double)c->sample_rate);
+
+    st->mel = q4_aud_mel_cohere_stream_create(c->sample_rate, c->n_fft, c->win_length,
+                                              c->hop_length, c->n_mel_bins, c->preemphasis,
+                                              ctx->fb, ctx->window);
+    if (!st->mel) {
+        q4_asr_cohere2_stream_destroy(st);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    if (st->mode == Q4_ASR_STREAM_MODE_CHUNKED && c->dec_layers > 0u) {
+        st->ca_k_layers = (float **)calloc(c->dec_layers, sizeof(float *));
+        st->ca_v_layers = (float **)calloc(c->dec_layers, sizeof(float *));
+        if (!st->ca_k_layers || !st->ca_v_layers) {
+            q4_asr_cohere2_stream_destroy(st);
+            return Q4_AUD_ERR_OOM;
+        }
+    }
+
+    *out_stream = st;
+    return Q4_AUD_OK;
+}
+
+int q4_asr_cohere2_stream_feed_f32(q4_asr_cohere2_stream_t *st,
+                                   const float *pcm_16k,
+                                   size_t n_samples) {
+    if (!st || st->finished) return Q4_AUD_ERR_ARG;
+    if (n_samples == 0u) return Q4_AUD_OK;
+    if (!pcm_16k) return Q4_AUD_ERR_ARG;
+
+    const uint64_t t0 = q4_aud_now_ns();
+    if (st->pcm_len + n_samples > st->pcm_cap) {
+        size_t ncap = (st->pcm_cap > 0u) ? (st->pcm_cap * 2u) : 16384u;
+        while (ncap < st->pcm_len + n_samples) ncap *= 2u;
+        float *nb = (float *)realloc(st->pcm_buf, ncap * sizeof(float));
+        if (!nb) return Q4_AUD_ERR_OOM;
+        st->pcm_buf = nb;
+        st->pcm_cap = ncap;
+    }
+
+    float *dst = st->pcm_buf + st->pcm_len;
+    for (size_t i = 0u; i < n_samples; i++) {
+        const float v = isfinite(pcm_16k[i]) ? pcm_16k[i] : 0.0f;
+        dst[i] = v;
+        const float av = fabsf(v);
+        if (av > st->peak_abs) st->peak_abs = av;
+        st->sum_sq += (double)v * (double)v;
+    }
+    st->pcm_len += n_samples;
+    st->stats.samples_fed = st->pcm_len;
+
+    if (st->max_clip_samples > 0u && st->pcm_len > st->max_clip_samples) {
+        st->exceeded_clip_cap = true;
+    }
+
+    uint32_t mel_total = 0u;
+    int rc = q4_aud_mel_cohere_stream_feed_f32(st->mel, dst, n_samples, &mel_total);
+    if (rc != Q4_AUD_OK) return rc;
+    st->stats.mel_frames_computed = mel_total;
+
+    if (st->mode == Q4_ASR_STREAM_MODE_CHUNKED && !st->exceeded_clip_cap) {
+        const uint32_t S = (st->ctx->cfg.subsampling_factor > 0u) ? st->ctx->cfg.subsampling_factor : 8u;
+        for (;;) {
+            const uint32_t target_enc = st->enc_emitted + st->chunk_enc;
+            const uint32_t need_mel   = (target_enc + st->right_enc) * S;
+            if (mel_total < need_mel) break;
+            uint32_t added = 0u;
+            rc = coh2_stream_encode_window(st, target_enc, false, &added);
+            if (rc != Q4_AUD_OK) return rc;
+            if (added == 0u) break;
+            st->stats.chunks_encoded_online++;
+            st->stats.enc_frames_online += added;
+        }
+    }
+
+    st->stats.feed_compute_ms += (double)(q4_aud_now_ns() - t0) * 1e-6;
+    return Q4_AUD_OK;
+}
+
+int q4_asr_cohere2_stream_finish(q4_asr_cohere2_stream_t *st,
+                                 q4_asr_result_t *out_res,
+                                 q4_asr_stream_stats_t *out_stats_opt) {
+    if (!st || !out_res || st->finished) return Q4_AUD_ERR_ARG;
+    st->finished = true;
+    memset(out_res, 0, sizeof(*out_res));
+    const uint64_t t_fin0 = q4_aud_now_ns();
+    const coh2_cfg_t *c = &st->ctx->cfg;
+    const char *lhint = st->has_lang_hint ? st->lang_hint : NULL;
+
+    /* > max_audio_clip_s (>35s): reuse offline quiet-point auto-chunker seamlessly */
+    if (st->exceeded_clip_cap && st->pcm_len > 0u) {
+        int rc = q4_asr_cohere2_transcribe_f32(st->ctx, st->pcm_buf, st->pcm_len, lhint, t_fin0, out_res);
+        st->stats.finish_latency_ms = (double)(q4_aud_now_ns() - t_fin0) * 1e-6;
+        if (out_stats_opt) *out_stats_opt = st->stats;
+        return rc;
+    }
+
+    uint32_t mel_total = 0u;
+    int rc = q4_aud_mel_cohere_stream_finish(st->mel, &mel_total);
+    if (rc != Q4_AUD_OK) return rc;
+    st->stats.mel_frames_computed = mel_total;
+
+    const double audio_sec = (c->sample_rate > 0u) ? ((double)st->pcm_len / (double)c->sample_rate) : 0.0;
+
+    /* Ultra-short (< 80 ms) & digital silence (-80 dBFS) guards matching offline exactly */
+    size_t min_samples = (size_t)(((uint64_t)c->sample_rate * 80ULL) / 1000ULL);
+    if (min_samples == 0u) min_samples = 1u;
+    const float rms = (st->pcm_len > 0u) ? (float)sqrt(st->sum_sq / (double)st->pcm_len) : 0.0f;
+    if (st->pcm_len < min_samples || st->peak_abs < 1e-4f || rms < 1e-4f || mel_total == 0u) {
+        char *empty = (char *)calloc(1u, 1u);
+        if (!empty) return Q4_AUD_ERR_OOM;
+        const double fin_ms = (double)(q4_aud_now_ns() - t_fin0) * 1e-6;
+        st->stats.finish_latency_ms = fin_ms;
+        out_res->text       = empty;
+        out_res->audio_sec  = audio_sec;
+        out_res->elapsed_ms = fin_ms;
+        out_res->rtf        = (audio_sec > 1e-6) ? ((fin_ms * 1e-3) / audio_sec) : 0.0;
+        out_res->n_tokens   = 0u;
+        coh2_detect_lang_tag("", lhint, NULL, out_res->language);
+        if (out_stats_opt) *out_stats_opt = st->stats;
+        return Q4_AUD_OK;
+    }
+
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+    float *ca_k_flat = NULL;
+    float *ca_v_flat = NULL;
+    float *enc_for_ctc = NULL;
+    uint32_t T_enc = 0u;
+
+    if (st->mode == Q4_ASR_STREAM_MODE_EXACT) {
+        /* 0-ULP bit-exact path: use already-computed incremental Mel -> 1 full encoder pass */
+        float *mel_norm = (float *)malloc((size_t)mel_total * c->n_mel_bins * sizeof(float));
+        if (!mel_norm) return Q4_AUD_ERR_OOM;
+        rc = q4_aud_mel_cohere_stream_copy_norm_slice(st->mel, 0u, mel_total, mel_norm);
+        if (rc != Q4_AUD_OK) { free(mel_norm); return rc; }
+
+        rc = coh2_run_encoder_ex(st->ctx, mel_norm, mel_total, 0u, &enc_for_ctc, &T_enc);
+        free(mel_norm);
+        if (rc != Q4_AUD_OK) return rc;
+        st->stats.enc_frames_finish = T_enc;
+
+        ca_k_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        ca_v_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        if (!ca_k_flat || !ca_v_flat) {
+            free(enc_for_ctc); free(ca_k_flat); free(ca_v_flat);
+            return Q4_AUD_ERR_OOM;
+        }
+        rc = coh2_compute_ca_kv_slice(st->ctx, enc_for_ctc, T_enc, ca_k_flat, ca_v_flat);
+        if (!c->has_aux_ctc) { free(enc_for_ctc); enc_for_ctc = NULL; }
+        if (rc != Q4_AUD_OK) { free(enc_for_ctc); free(ca_k_flat); free(ca_v_flat); return rc; }
+    } else {
+        /* CHUNKED mode: encode only the tiny remaining post-VAD tail window! */
+        uint32_t tail_added = 0u;
+        rc = coh2_stream_encode_window(st, 0u, true, &tail_added);
+        if (rc != Q4_AUD_OK) return rc;
+        st->stats.enc_frames_finish = tail_added;
+        T_enc = st->enc_emitted;
+        if (T_enc == 0u) return Q4_AUD_ERR_INTERNAL;
+
+        ca_k_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        ca_v_flat = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+        if (!ca_k_flat || !ca_v_flat) { free(ca_k_flat); free(ca_v_flat); return Q4_AUD_ERR_OOM; }
+        const size_t layer_floats = (size_t)T_enc * ca_kv_d;
+        for (uint32_t l = 0u; l < c->dec_layers; l++) {
+            memcpy(ca_k_flat + (size_t)l * layer_floats, st->ca_k_layers[l], layer_floats * sizeof(float));
+            memcpy(ca_v_flat + (size_t)l * layer_floats, st->ca_v_layers[l], layer_floats * sizeof(float));
+        }
+        enc_for_ctc = c->has_aux_ctc ? st->enc_out_acc : NULL;
+    }
+
+    char *text = NULL;
+    uint32_t n_tokens = 0u;
+    q4_asr_segment_t *segs = NULL;
+    uint32_t n_segs = 0u;
+    char prompt_lang[16] = {0};
+
+    rc = coh2_decode_from_ca_kv(st->ctx, ca_k_flat, ca_v_flat, T_enc, enc_for_ctc,
+                                st->pcm_buf, st->pcm_len, 0u, lhint, prompt_lang,
+                                &text, &n_tokens, &segs, &n_segs);
+    free(ca_k_flat);
+    free(ca_v_flat);
+    if (st->mode == Q4_ASR_STREAM_MODE_EXACT) free(enc_for_ctc);
+    if (rc != Q4_AUD_OK) return rc;
+
+    const double fin_ms = (double)(q4_aud_now_ns() - t_fin0) * 1e-6;
+    st->stats.finish_latency_ms = fin_ms;
+
+    out_res->text       = text;
+    out_res->audio_sec  = audio_sec;
+    out_res->elapsed_ms = fin_ms;
+    out_res->rtf        = (audio_sec > 1e-6) ? ((fin_ms * 1e-3) / audio_sec) : 0.0;
+    out_res->n_tokens   = n_tokens;
+    out_res->segments   = segs;
+    out_res->n_segments = n_segs;
+    coh2_detect_lang_tag(text, lhint, prompt_lang, out_res->language);
+
+    if (out_stats_opt) *out_stats_opt = st->stats;
+    return Q4_AUD_OK;
+}
+
+void q4_asr_cohere2_stream_destroy(q4_asr_cohere2_stream_t *st) {
+    if (!st) return;
+    if (st->mel) q4_aud_mel_cohere_stream_destroy(st->mel);
+    free(st->pcm_buf);
+    if (st->ca_k_layers) {
+        for (uint32_t l = 0u; l < st->ctx->cfg.dec_layers; l++) free(st->ca_k_layers[l]);
+        free(st->ca_k_layers);
+    }
+    if (st->ca_v_layers) {
+        for (uint32_t l = 0u; l < st->ctx->cfg.dec_layers; l++) free(st->ca_v_layers[l]);
+        free(st->ca_v_layers);
+    }
+    free(st->enc_out_acc);
+    free(st);
 }
 
 #if defined(__aarch64__) && defined(__clang__)

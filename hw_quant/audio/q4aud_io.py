@@ -53,6 +53,8 @@ QT_F16 = 1
 QT_Q8_0_G32 = 2
 QT_Q4_0_G32 = 3
 QT_BF16 = 4
+QT_Q5_0_G32 = 5
+QT_Q5_0_4X4 = 6
 
 QT_NAMES: Dict[int, str] = {
     QT_F32: "F32",
@@ -60,6 +62,8 @@ QT_NAMES: Dict[int, str] = {
     QT_Q8_0_G32: "Q8_0_g32",
     QT_Q4_0_G32: "Q4_0_g32",
     QT_BF16: "BF16",
+    QT_Q5_0_G32: "Q5_0_g32",
+    QT_Q5_0_4X4: "Q5_0_4x4",
 }
 
 FLAG_HAS_SHA256 = 1 << 0
@@ -71,6 +75,10 @@ Q8_BLOCK_ELEMS = 32
 Q8_BLOCK_BYTES = 34  # fp16 scale d (2 B) + int8 qs[32] (32 B)
 Q4_BLOCK_ELEMS = 32
 Q4_BLOCK_BYTES = 18  # fp16 scale d (2 B) + uint8 qs[16] (16 B, lo4=0..15, hi4=16..31, zp=8)
+Q5_BLOCK_ELEMS = 32
+Q5_BLOCK_BYTES = 22  # fp16 scale d (2 B) + uint8 qh[4] (4 B) + uint8 qs[16] (16 B, 5-bit sym [-16..+15])
+Q5_4X4_ROWS = 4
+Q5_4X4_BLOCK_BYTES = 88  # fp16 d[4] (8 B) + uint8 qh[16] (16 B) + uint8 qs[64] (64 B)
 
 HEADER_STRUCT = struct.Struct("<4s9I5Q32s16s")
 TENSOR_STRUCT = struct.Struct("<64s6I2Q24s")
@@ -93,6 +101,10 @@ def row_byte_stride(qtype: int, k_inner: int) -> int:
         return ((k_inner + 31) // 32) * Q8_BLOCK_BYTES
     if qtype == QT_Q4_0_G32:
         return ((k_inner + 31) // 32) * Q4_BLOCK_BYTES
+    if qtype == QT_Q5_0_G32:
+        return ((k_inner + 31) // 32) * Q5_BLOCK_BYTES
+    if qtype == QT_Q5_0_4X4:
+        return ((k_inner + 31) // 32) * Q5_4X4_BLOCK_BYTES
     raise ValueError(f"Unsupported qtype={qtype}")
 
 
@@ -104,6 +116,9 @@ def expected_tensor_bytes(qtype: int, shape: Sequence[int]) -> int:
         if int(d) <= 0:
             raise ValueError(f"Invalid shape {shape}")
         outer *= int(d)
+    if qtype == QT_Q5_0_4X4:
+        ngroups = (outer + Q5_4X4_ROWS - 1) // Q5_4X4_ROWS
+        return ngroups * row_byte_stride(qtype, int(shape[-1]))
     return outer * row_byte_stride(qtype, int(shape[-1]))
 
 
@@ -228,6 +243,119 @@ def dequantize_q4_0_rows(raw: bytes, shape: Sequence[int]) -> np.ndarray:
     return np.ascontiguousarray(vals, dtype=np.float32).reshape(tuple(shape))
 
 
+def quantize_q5_0_rows(arr_f32: np.ndarray) -> bytes:
+    """
+    Row-wise `Q5_0_g32` (`22 B/block`) matching `q4_aud_quantize_q5_0` in `src_audio/q4_audio_loader.c`:
+      - Per 32-elem block: `vmax = argmax_abs(v)`, `d = vmax / -16.0` stored as IEEE FP16.
+      - `q = clamp(round(v / d) + 16, 0, 31)` (signed 5-bit `[-16..+15]`).
+      - `qh[4]` stores 32 high bits in little-endian bit order; `qs[16]` packs lo4(0..15) | hi4(16..31).
+    """
+    a = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    k = int(a.shape[-1])
+    rows = a.reshape(-1, k)
+    n_rows = int(rows.shape[0])
+    nb = (k + 31) // 32
+    k_pad = nb * 32
+    if k_pad != k:
+        padded = np.zeros((n_rows, k_pad), dtype=np.float32)
+        padded[:, :k] = rows
+    else:
+        padded = rows
+    blk = padded.reshape(n_rows * nb, 32)
+    idx_max = np.argmax(np.abs(blk), axis=1)
+    vmax = blk[np.arange(n_rows * nb), idx_max]
+    d_clamped = np.clip(vmax / np.float32(-16.0), np.float32(-65504.0), np.float32(65504.0))
+    d_f16 = np.ascontiguousarray(d_clamped.astype("<f2"))
+    d_eff = d_f16.astype(np.float32)
+    nz = np.abs(d_eff) > np.float32(0.0)
+    inv_d = np.where(nz, np.float32(1.0) / np.where(nz, d_eff, np.float32(1.0)), np.float32(0.0))[:, None]
+    dh_u8 = d_f16.view(np.uint8).reshape(n_rows * nb, 2)
+    q = np.clip(np.rint(blk * inv_d) + np.float32(16.0), 0.0, 31.0).astype(np.uint8)
+    hi_bits = ((q >> np.uint8(4)) & np.uint8(1)).reshape(n_rows * nb, 4, 8)
+    qh_u8 = np.packbits(hi_bits, axis=2, bitorder="little").reshape(n_rows * nb, 4)
+    packed = (q[:, :16] & np.uint8(0x0F)) | ((q[:, 16:] & np.uint8(0x0F)) << np.uint8(4))
+    out = np.empty((n_rows * nb, Q5_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :2] = dh_u8
+    out[:, 2:6] = qh_u8
+    out[:, 6:] = packed
+    return out.tobytes()
+
+
+def dequantize_q5_0_rows(raw: bytes, shape: Sequence[int]) -> np.ndarray:
+    """Bit-exact inverse of `quantize_q5_0_rows` matching `q4_aud_dequantize_q5_0`."""
+    k = int(shape[-1])
+    outer = 1
+    for d in shape[:-1]:
+        outer *= int(d)
+    nb = (k + 31) // 32
+    expected = outer * nb * Q5_BLOCK_BYTES
+    if len(raw) < expected:
+        raise ValueError(f"Q5_0 buffer too short: {len(raw)} < {expected}")
+    u8 = np.frombuffer(raw[:expected], dtype=np.uint8).reshape(outer * nb, Q5_BLOCK_BYTES)
+    d = np.ascontiguousarray(u8[:, :2]).view("<f2").astype(np.float32)  # [N*nb, 1]
+    qh_bits = np.unpackbits(u8[:, 2:6], axis=1, bitorder="little").astype(np.int32)  # [N*nb, 32]
+    qs = u8[:, 6:]
+    lo = ((qs & np.uint8(0x0F)).astype(np.int32) | (qh_bits[:, :16] << 4)) - 16
+    hi = ((qs >> np.uint8(4)).astype(np.int32) | (qh_bits[:, 16:] << 4)) - 16
+    vals = np.empty((outer * nb, 32), dtype=np.float32)
+    vals[:, :16] = d * lo.astype(np.float32)
+    vals[:, 16:] = d * hi.astype(np.float32)
+    vals = vals.reshape(outer, nb * 32)[:, :k]
+    return np.ascontiguousarray(vals, dtype=np.float32).reshape(tuple(shape))
+
+
+def repack_q5_0_to_4x4(raw_q5: bytes, shape: Sequence[int]) -> bytes:
+    """Zero-overhead 4-row superblock repack matching `q4_aud_repack_q5_0_to_4x4` & ARM64 SDOT kernel."""
+    k = int(shape[-1])
+    outer = 1
+    for d in shape[:-1]:
+        outer *= int(d)
+    nb = (k + 31) // 32
+    exp_in = outer * nb * Q5_BLOCK_BYTES
+    if len(raw_q5) < exp_in:
+        raise ValueError(f"Q5_0 repack input too short: {len(raw_q5)} < {exp_in}")
+    ngroups = (outer + Q5_4X4_ROWS - 1) // Q5_4X4_ROWS
+    padded_rows = ngroups * Q5_4X4_ROWS
+    src = np.frombuffer(raw_q5[:exp_in], dtype=np.uint8).reshape(outer, nb, Q5_BLOCK_BYTES)
+    if padded_rows != outer:
+        buf = np.zeros((padded_rows, nb, Q5_BLOCK_BYTES), dtype=np.uint8)
+        buf[:outer] = src
+    else:
+        buf = src
+    # [ngroups, 4, nb, 22] -> [ngroups, nb, 4, 22]
+    grp = np.transpose(buf.reshape(ngroups, Q5_4X4_ROWS, nb, Q5_BLOCK_BYTES), (0, 2, 1, 3))
+    out = np.empty((ngroups, nb, Q5_4X4_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :, 0:8] = grp[:, :, :, 0:2].reshape(ngroups, nb, 8)
+    out[:, :, 8:24] = grp[:, :, :, 2:6].reshape(ngroups, nb, 16)
+    out[:, :, 24:88] = grp[:, :, :, 6:22].reshape(ngroups, nb, 64)
+    return out.tobytes()
+
+
+def quantize_q5_0_4x4(arr_f32: np.ndarray) -> bytes:
+    raw_q5 = quantize_q5_0_rows(arr_f32)
+    return repack_q5_0_to_4x4(raw_q5, arr_f32.shape)
+
+
+def dequantize_q5_0_4x4(raw: bytes, shape: Sequence[int]) -> np.ndarray:
+    """Bit-exact inverse of `quantize_q5_0_4x4` matching `q4_aud_dequantize_q5_0_4x4_row`."""
+    k = int(shape[-1])
+    outer = 1
+    for d in shape[:-1]:
+        outer *= int(d)
+    nb = (k + 31) // 32
+    ngroups = (outer + Q5_4X4_ROWS - 1) // Q5_4X4_ROWS
+    expected = ngroups * nb * Q5_4X4_BLOCK_BYTES
+    if len(raw) < expected:
+        raise ValueError(f"Q5_0_4x4 buffer too short: {len(raw)} < {expected}")
+    u8 = np.frombuffer(raw[:expected], dtype=np.uint8).reshape(ngroups, nb, Q5_4X4_BLOCK_BYTES)
+    d_part = u8[:, :, 0:8].reshape(ngroups, nb, Q5_4X4_ROWS, 2)
+    qh_part = u8[:, :, 8:24].reshape(ngroups, nb, Q5_4X4_ROWS, 4)
+    qs_part = u8[:, :, 24:88].reshape(ngroups, nb, Q5_4X4_ROWS, 16)
+    blk = np.concatenate([d_part, qh_part, qs_part], axis=3)  # [ngroups, nb, 4, 22]
+    row_major = np.transpose(blk, (0, 2, 1, 3)).reshape(ngroups * Q5_4X4_ROWS, nb, Q5_BLOCK_BYTES)[:outer]
+    return dequantize_q5_0_rows(np.ascontiguousarray(row_major).tobytes(), shape)
+
+
 def encode_tensor(arr: np.ndarray, qtype: int) -> Tuple[bytes, float]:
     """Encode a float32/float16/bf16 NumPy tensor to `qtype` bytes and compute SQNR (dB)."""
     a = np.ascontiguousarray(arr, dtype=np.float32)
@@ -252,6 +380,12 @@ def encode_tensor(arr: np.ndarray, qtype: int) -> Tuple[bytes, float]:
     elif qtype == QT_Q4_0_G32:
         raw = quantize_q4_0_rows(a)
         dq = dequantize_q4_0_rows(raw, a.shape)
+    elif qtype == QT_Q5_0_G32:
+        raw = quantize_q5_0_rows(a)
+        dq = dequantize_q5_0_rows(raw, a.shape)
+    elif qtype == QT_Q5_0_4X4:
+        raw = quantize_q5_0_4x4(a)
+        dq = dequantize_q5_0_4x4(raw, a.shape)
     else:
         raise ValueError(f"Unsupported qtype={qtype}")
     if not np.all(np.isfinite(dq)):
@@ -275,6 +409,10 @@ def decode_tensor(raw: bytes, qtype: int, shape: Sequence[int]) -> np.ndarray:
         return dequantize_q8_0_rows(raw, shape)
     if qtype == QT_Q4_0_G32:
         return dequantize_q4_0_rows(raw, shape)
+    if qtype == QT_Q5_0_G32:
+        return dequantize_q5_0_rows(raw, shape)
+    if qtype == QT_Q5_0_4X4:
+        return dequantize_q5_0_4x4(raw, shape)
     raise ValueError(f"Unsupported qtype={qtype}")
 
 
