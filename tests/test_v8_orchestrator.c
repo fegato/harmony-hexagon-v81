@@ -325,13 +325,32 @@ static void test_stage_b_effort_router(void) {
               "out-of-range effort enum fails upward to HIGH (never 'medium')");
     }
 
+    /* PR #207 audit Fix 2: server-default auto_effort + per-request force_disable_auto opt-out */
+    {
+        q4_v8_orch_cfg_t acfg;
+        q4_v8_orchestrator_get_config(orch, &acfg);
+        acfg.enable_auto_effort = true;
+        CHECK(q4_v8_orchestrator_set_config(orch, &acfg) == 0, "enable server-wide auto_effort");
+
+        q4_v8_effort_req_t er_optout;
+        memset(&er_optout, 0, sizeof(er_optout));
+        er_optout.user_prompt        = "\xD8\xA3\xD8\xAB\xD8\xA8\xD8\xAA\xD9\x87\xD8\xA7";
+        er_optout.explicit_effort    = Q4_EFFORT_LOW;
+        er_optout.force_disable_auto = true;
+        q4_v8_effort_decision_t dec_out;
+        CHECK(q4_v8_orchestrator_route_effort(orch, &er_optout, &dec_out) == 0 &&
+              !dec_out.was_auto_routed && dec_out.tier == Q4_EFFORT_LOW &&
+              strcmp(dec_out.tier_str, "low") == 0,
+              "force_disable_auto cleanly bypasses server-default auto_effort");
+    }
+
     q4_v8_orch_stats_t st;
     q4_v8_orchestrator_get_stats(orch, &st);
     CHECK(st.effort_auto_routed == 11ULL && st.effort_explicit_overrides == 5ULL &&
           st.effort_failed_upward >= 2ULL && st.effort_arabic_queries >= 5ULL &&
           (st.effort_tier_counts[0] + st.effort_tier_counts[1] +
            st.effort_tier_counts[2] + st.effort_tier_counts[3]) == 16ULL,
-          "Stage B telemetry counters accurately track auto/explicit/tier/fail-upward");
+          "Stage B telemetry counters accurately track auto/explicit/tier/fail-upward (opt-out uncounted)");
 
     q4_v8_orchestrator_destroy(orch);
 }
@@ -493,6 +512,57 @@ static void test_stage_c_radix_pld_and_status_json(void) {
           "cumulative radix/PLD telemetry preserved and PLD stays under 2 MiB ceiling");
 
     q4_v8_orchestrator_destroy(orch);
+
+    /* PR #207 audit Fix 1: clamp enable_radix/enable_pld & zero phantom counters when unbacked */
+    {
+        q4_v8_orch_cfg_t c_none;
+        q4_v8_orch_cfg_default(&c_none);
+        c_none.enable_radix_prefix = false;
+        c_none.enable_pld_turbo    = false;
+        q4_v8_orchestrator_t *o_none = q4_v8_orchestrator_create(&c_none);
+        CHECK(o_none != NULL, "create unbacked orchestrator (radix=false, pld=false)");
+        if (o_none) {
+            c_none.enable_radix_prefix = true;
+            c_none.enable_pld_turbo    = true;
+            CHECK(q4_v8_orchestrator_set_config(o_none, &c_none) == 0, "set_config on unbacked orchestrator");
+            q4_v8_orch_cfg_t got_c;
+            q4_v8_orchestrator_get_config(o_none, &got_c);
+            int32_t sample_toks[8] = { 10, 11, 12, 13, 14, 15, 16, 17 };
+            q4_spec_turbo_pld_match_t pm_none;
+            (void)q4_v8_orchestrator_pld_ingest(o_none, sample_toks, 8u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+            uint32_t nd_none = q4_v8_orchestrator_pld_draft(o_none, sample_toks, 4u, 4u, &pm_none);
+            q4_v8_orch_stats_t s_none;
+            q4_v8_orchestrator_get_stats(o_none, &s_none);
+            CHECK(!got_c.enable_radix_prefix && !got_c.enable_pld_turbo &&
+                  !s_none.radix_prefix_enabled && !s_none.pld_turbo_enabled &&
+                  nd_none == 0u && s_none.pld_ingested_tokens == 0ULL &&
+                  s_none.pld_draft_calls == 0ULL && s_none.pld_mem_bytes == 0u,
+                  "unbacked spec_turbo clamps radix/pld flags to false with 0 phantom PLD counters");
+            q4_v8_orchestrator_destroy(o_none);
+        }
+
+        q4_v8_orch_cfg_t c_no_pld;
+        q4_v8_orch_cfg_default(&c_no_pld);
+        c_no_pld.enable_radix_prefix = true;
+        c_no_pld.enable_pld_turbo    = false;
+        q4_v8_orchestrator_t *o_no_pld = q4_v8_orchestrator_create(&c_no_pld);
+        CHECK(o_no_pld != NULL, "create radix-only orchestrator (radix=true, pld=false)");
+        if (o_no_pld) {
+            c_no_pld.enable_pld_turbo = true;
+            CHECK(q4_v8_orchestrator_set_config(o_no_pld, &c_no_pld) == 0, "set_config on radix-only orchestrator");
+            int32_t sample_toks[8] = { 20, 21, 22, 23, 24, 25, 26, 27 };
+            q4_spec_turbo_pld_match_t pm_no;
+            (void)q4_v8_orchestrator_pld_ingest(o_no_pld, sample_toks, 8u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+            uint32_t nd_no = q4_v8_orchestrator_pld_draft(o_no_pld, sample_toks, 4u, 4u, &pm_no);
+            q4_v8_orch_stats_t s_no;
+            q4_v8_orchestrator_get_stats(o_no_pld, &s_no);
+            CHECK(s_no.radix_prefix_enabled && !s_no.pld_turbo_enabled &&
+                  nd_no == 0u && s_no.pld_ingested_tokens == 0ULL &&
+                  s_no.pld_draft_calls == 0ULL && s_no.pld_mem_bytes == 0u,
+                  "radix-only orchestrator clamps pld_turbo to false with 0 phantom PLD counters");
+            q4_v8_orchestrator_destroy(o_no_pld);
+        }
+    }
 }
 
 /* =========================================================================
@@ -923,6 +993,99 @@ static void test_live_http_server_wiring(void) {
               strstr(r_st, "\"medium\"") == NULL,
               "live GET /v1/harmony/v8-status reports exact reflex/effort/radix telemetry & zero 'medium'");
         free(r_st);
+    }
+
+    /* PR #207 audit Fix 2 (HTTP): X-Harmony-Auto-Effort: 0 opts out when server enable_auto_effort=true */
+    {
+        q4_v8_orch_cfg_t vcfg;
+        q4_v8_orchestrator_get_config(q4_http_v8_orchestrator(srv), &vcfg);
+        vcfg.enable_auto_effort = true;
+        CHECK(q4_http_v8_set_config(srv, &vcfg) == 0, "enable server-wide auto_effort via q4_http_v8_set_config");
+
+        q4_v8_orch_stats_t before_st;
+        q4_v8_orchestrator_get_stats(q4_http_v8_orchestrator(srv), &before_st);
+
+        const char *b =
+            "{\"stream\":false,\"max_tokens\":4,\"temperature\":0,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"\xD8\xA3\xD8\xAB\xD8\xA8\xD8\xAA\xD9\x87\xD8\xA7\"}]}";
+        char req_optout[1024];
+        snprintf(req_optout, sizeof(req_optout),
+                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nX-Harmony-Auto-Effort: 0\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 k_api_key, strlen(b), b);
+        char *r_opt = http_roundtrip(port, req_optout);
+        q4_v8_orch_stats_t after_opt;
+        q4_v8_orchestrator_get_stats(q4_http_v8_orchestrator(srv), &after_opt);
+        CHECK(r_opt && strstr(r_opt, "200 OK") != NULL &&
+              after_opt.effort_auto_routed == before_st.effort_auto_routed,
+              "X-Harmony-Auto-Effort: 0 opts out of server-default auto_effort");
+        free(r_opt);
+
+        char req_def[1024];
+        snprintf(req_def, sizeof(req_def),
+                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 k_api_key, strlen(b), b);
+        char *r_def = http_roundtrip(port, req_def);
+        q4_v8_orch_stats_t after_def;
+        q4_v8_orchestrator_get_stats(q4_http_v8_orchestrator(srv), &after_def);
+        CHECK(r_def && strstr(r_def, "200 OK") != NULL &&
+              after_def.effort_auto_routed == before_st.effort_auto_routed + 1ULL,
+              "server-default auto_effort routes when X-Harmony-Auto-Effort opt-out absent");
+        free(r_def);
+    }
+
+    /* PR #207 audit Fix 3 (HTTP): /api/trim (critical) & /v1/harmony/shrink clear stale radix tree */
+    {
+        q4_v8_orch_stats_t s_pre;
+        q4_v8_orchestrator_get_stats(q4_http_v8_orchestrator(srv), &s_pre);
+        CHECK(s_pre.radix_active_tokens > 0u, "radix tree populated before /api/trim critical");
+
+        const char *trim_b = "{\"level\":\"critical\"}";
+        char req_trim[512];
+        snprintf(req_trim, sizeof(req_trim),
+                 "POST /api/trim HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nContent-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 k_api_key, strlen(trim_b), trim_b);
+        char *r_trim = http_roundtrip(port, req_trim);
+        q4_v8_orch_stats_t s_after_trim;
+        q4_v8_orchestrator_get_stats(q4_http_v8_orchestrator(srv), &s_after_trim);
+        CHECK(r_trim && strstr(r_trim, "200 OK") != NULL &&
+              s_after_trim.radix_active_tokens == 0u && s_after_trim.radix_active_nodes <= 1u,
+              "POST /api/trim critical resets stale V8 radix prefix tree");
+        free(r_trim);
+
+        /* Re-populate radix tree, then verify POST /v1/harmony/shrink resets it */
+        const char *chat_b =
+            "{\"stream\":false,\"max_tokens\":4,\"temperature\":0,\"reasoning_effort\":\"off\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"}]}";
+        char req_pop[1024];
+        snprintf(req_pop, sizeof(req_pop),
+                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nContent-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 k_api_key, strlen(chat_b), chat_b);
+        char *r_pop = http_roundtrip(port, req_pop);
+        q4_v8_orch_stats_t s_repop;
+        q4_v8_orchestrator_get_stats(q4_http_v8_orchestrator(srv), &s_repop);
+        CHECK(r_pop && strstr(r_pop, "200 OK") != NULL && s_repop.radix_active_tokens > 0u,
+              "radix tree re-populated before /v1/harmony/shrink");
+        free(r_pop);
+
+        char req_sh[512];
+        snprintf(req_sh, sizeof(req_sh),
+                 "POST /v1/harmony/shrink HTTP/1.1\r\nHost: localhost\r\n"
+                 "Authorization: Bearer %s\r\nContent-Length: 0\r\n\r\n", k_api_key);
+        char *r_sh = http_roundtrip(port, req_sh);
+        q4_v8_orch_stats_t s_after_sh;
+        q4_v8_orchestrator_get_stats(q4_http_v8_orchestrator(srv), &s_after_sh);
+        CHECK(r_sh && strstr(r_sh, "200 OK") != NULL &&
+              s_after_sh.radix_active_tokens == 0u && s_after_sh.radix_active_nodes <= 1u,
+              "POST /v1/harmony/shrink resets stale V8 radix prefix tree");
+        free(r_sh);
     }
 
     q4_http_stop(srv);

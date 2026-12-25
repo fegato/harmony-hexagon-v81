@@ -121,6 +121,10 @@ struct q4_v8_orchestrator {
     pthread_rwlock_t cfg_rwlock;
     q4_v8_orch_cfg_t cfg;
 
+    /* Immutable backing flags captured once in create() (0 lock nesting with spec_mu) */
+    bool             has_radix_backing;
+    bool             has_pld_backing;
+
     pthread_mutex_t  spec_mu;
     q4_spec_turbo_t *spec_turbo;
 
@@ -400,7 +404,11 @@ q4_v8_orchestrator_t *q4_v8_orchestrator_create(const q4_v8_orch_cfg_t *cfg) {
             free(orch);
             return NULL;
         }
+        orch->has_radix_backing = (q4_spec_turbo_get_radix(orch->spec_turbo) != NULL);
+        orch->has_pld_backing   = (q4_spec_turbo_get_pld(orch->spec_turbo) != NULL);
     }
+    orch->cfg.enable_radix_prefix = orch->cfg.enable_radix_prefix && orch->has_radix_backing;
+    orch->cfg.enable_pld_turbo    = orch->cfg.enable_pld_turbo && orch->has_pld_backing;
 
     return orch;
 }
@@ -422,7 +430,9 @@ int q4_v8_orchestrator_set_config(q4_v8_orchestrator_t *orch,
     q4_v8_orch_cfg_t next = *cfg;
     v8_sanitize_cfg(&next);
     pthread_rwlock_wrlock(&orch->cfg_rwlock);
-    /* Preserve allocation-bound capacities of existing spec_turbo instance */
+    /* Preserve allocation-bound capacities & immutable backing flags of existing spec_turbo */
+    next.enable_radix_prefix     = next.enable_radix_prefix && orch->has_radix_backing;
+    next.enable_pld_turbo        = next.enable_pld_turbo && orch->has_pld_backing;
     next.radix_max_nodes         = orch->cfg.radix_max_nodes;
     next.radix_max_cached_tokens = orch->cfg.radix_max_cached_tokens;
     next.pld_ring_cap            = orch->cfg.pld_ring_cap;
@@ -746,8 +756,9 @@ static int v8_route_effort_core(const q4_effort_router_cfg_t *ecfg,
         return 0;
     }
 
-    /* 2. If auto-routing is not enabled for this request, preserve default tier. */
-    if (!req->auto_requested && !server_auto_default) {
+    /* 2. If auto-routing is disabled or inactive for this request, preserve default tier. */
+    const bool auto_active = !req->force_disable_auto && (req->auto_requested || server_auto_default);
+    if (!auto_active) {
         q4_effort_tier_t t = v8_sanitize_tier(req->explicit_effort);
         out->tier            = t;
         out->tier_str        = q4_effort_tier_to_str(t);
@@ -998,13 +1009,16 @@ int q4_v8_orchestrator_pld_ingest(q4_v8_orchestrator_t *orch,
     if (!enabled) return Q4_SPEC_TURBO_OK;
 
     int rc = Q4_SPEC_TURBO_OK;
+    bool did_ingest = false;
     pthread_mutex_lock(&orch->spec_mu);
-    if (orch->spec_turbo) {
+    q4_spec_turbo_pld_t *pld = orch->spec_turbo ? q4_spec_turbo_get_pld(orch->spec_turbo) : NULL;
+    if (pld) {
         rc = q4_spec_turbo_ingest_context(orch->spec_turbo, tokens, n_tokens, src_tag, doc_id);
+        did_ingest = (rc == Q4_SPEC_TURBO_OK);
     }
     pthread_mutex_unlock(&orch->spec_mu);
 
-    if (rc == Q4_SPEC_TURBO_OK) {
+    if (did_ingest) {
         atomic_fetch_add_explicit(&orch->pld_ingested_tokens, (uint64_t)n_tokens, memory_order_relaxed);
     }
     return rc;
@@ -1025,17 +1039,21 @@ uint32_t q4_v8_orchestrator_pld_draft(q4_v8_orchestrator_t *orch,
     if (!enabled) return 0u;
 
     uint32_t drafted = 0u;
+    bool had_pld = false;
     pthread_mutex_lock(&orch->spec_mu);
     q4_spec_turbo_pld_t *pld = orch->spec_turbo ? q4_spec_turbo_get_pld(orch->spec_turbo) : NULL;
     if (pld) {
+        had_pld = true;
         drafted = q4_spec_turbo_pld_draft(pld, query_tail, query_len, max_k, out_match);
     }
     pthread_mutex_unlock(&orch->spec_mu);
 
-    atomic_fetch_add_explicit(&orch->pld_draft_calls, 1ULL, memory_order_relaxed);
-    if (drafted > 0u) {
-        atomic_fetch_add_explicit(&orch->pld_draft_hits, 1ULL, memory_order_relaxed);
-        atomic_fetch_add_explicit(&orch->pld_draft_tokens, (uint64_t)drafted, memory_order_relaxed);
+    if (had_pld) {
+        atomic_fetch_add_explicit(&orch->pld_draft_calls, 1ULL, memory_order_relaxed);
+        if (drafted > 0u) {
+            atomic_fetch_add_explicit(&orch->pld_draft_hits, 1ULL, memory_order_relaxed);
+            atomic_fetch_add_explicit(&orch->pld_draft_tokens, (uint64_t)drafted, memory_order_relaxed);
+        }
     }
     return drafted;
 }

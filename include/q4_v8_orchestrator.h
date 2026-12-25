@@ -173,6 +173,7 @@ typedef struct q4_v8_effort_req {
     q4_effort_tier_t explicit_effort;          /* Used when has_explicit_override or auto inactive */
     bool             require_thinking_enabled; /* True when enable_thinking=true + effort="auto" */
     bool             auto_requested;           /* True on "reasoning_effort":"auto" or opt-in header */
+    bool             force_disable_auto;       /* True on per-request opt-out (e.g. X-Harmony-Auto-Effort: 0) */
 } q4_v8_effort_req_t;
 
 typedef struct q4_v8_effort_decision {

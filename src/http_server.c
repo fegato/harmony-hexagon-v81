@@ -2928,7 +2928,8 @@ static int32_t encode_http_chat_ex(q4_tokenizer_t *tok, const chat_req_t *req,
 typedef struct http_v8_hdr_opts {
     bool has_reflex_hdr;
     bool reflex_hdr_val;
-    bool auto_effort_hdr;
+    bool has_auto_effort_hdr;
+    bool auto_effort_hdr_val;
 } http_v8_hdr_opts_t;
 
 static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size_t blen,
@@ -3072,7 +3073,10 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             (req.has_enable_thinking && !req.enable_thinking);
         const bool want_auto_effort =
             req.effort_auto ||
-            (!explicit_user_override && v8_hdr && v8_hdr->auto_effort_hdr);
+            (!explicit_user_override && v8_hdr && v8_hdr->has_auto_effort_hdr && v8_hdr->auto_effort_hdr_val);
+        const bool disable_auto_effort =
+            (!req.effort_auto && !explicit_user_override &&
+             v8_hdr && v8_hdr->has_auto_effort_hdr && !v8_hdr->auto_effort_hdr_val);
         q4_v8_effort_req_t ereq;
         memset(&ereq, 0, sizeof(ereq));
         ereq.user_prompt              = user_txt;
@@ -3087,6 +3091,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         ereq.explicit_effort          = (q4_effort_tier_t)req.gp.think_effort;
         ereq.require_thinking_enabled = (req.has_enable_thinking && req.enable_thinking);
         ereq.auto_requested           = want_auto_effort;
+        ereq.force_disable_auto       = disable_auto_effort;
 
         q4_v8_effort_decision_t edec;
         if (q4_v8_orchestrator_route_effort(srv->v8_orch, &ereq, &edec) == 0) {
@@ -3748,7 +3753,8 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
                                   !atomic_load_explicit(&srv->suspended, memory_order_acquire));
     if (is_engine_fault) {
         atomic_store_explicit(&srv->engine_fault, true, memory_order_release);
-    } else if (srv->v8_orch && prompt_ids && cur_n_prompt > 0u && n_vis_spans == 0u) {
+    } else if (srv->v8_orch && prompt_ids && cur_n_prompt > 0u && n_vis_spans == 0u &&
+               !sc.peer_disconnected && fr != Q4_FINISH_ERROR && fr != Q4_FINISH_ABORT) {
         (void)q4_v8_orchestrator_radix_insert(srv->v8_orch, prompt_ids, NULL,
                                               cur_n_prompt, 0ULL, NULL);
     }
@@ -5005,7 +5011,11 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                 memcpy(av, v, vl);
                 av[vl] = '\0';
                 if (strcmp(av, "1") == 0 || strcasecmp(av, "true") == 0 || strcasecmp(av, "on") == 0) {
-                    v8_hdr.auto_effort_hdr = true;
+                    v8_hdr.has_auto_effort_hdr = true;
+                    v8_hdr.auto_effort_hdr_val = true;
+                } else if (strcmp(av, "0") == 0 || strcasecmp(av, "false") == 0 || strcasecmp(av, "off") == 0) {
+                    v8_hdr.has_auto_effort_hdr = true;
+                    v8_hdr.auto_effort_hdr_val = false;
                 }
             }
             if (!nl) break;
@@ -5283,6 +5293,9 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             q4_visual_cache_clear(srv->vis_cache);
             tr.bytes_reclaimed += tr.visual_cache_freed;
         }
+        if (srv->v8_orch && (trim_level == Q4_TRIM_CRITICAL || trim_level == Q4_TRIM_UI_HIDDEN)) {
+            q4_v8_orchestrator_reset_session(srv->v8_orch);
+        }
         tr.elapsed_ms = (double)(q4_now_ns() - t0_trim) * 1e-6;
         char tjson[512];
         int tn = snprintf(tjson, sizeof(tjson),
@@ -5359,6 +5372,9 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             er.visual_cache_freed = (uint64_t)vcs.bytes_used;
             q4_visual_cache_clear(srv->vis_cache);
             er.bytes_reclaimed += er.visual_cache_freed;
+        }
+        if (!is_reclaim && srv->v8_orch) {
+            q4_v8_orchestrator_reset_session(srv->v8_orch);
         }
         er.elapsed_ms = (double)(q4_now_ns() - t0_el) * 1e-6;
         char ejson[1024];
