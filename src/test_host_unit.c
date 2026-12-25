@@ -41,6 +41,7 @@
 #include "q4_8gb_ace_skip.h"
 #include "q4_spec_turbo.h"
 #include "q4_effort_router.h"
+#include "q4_moe_lookahead.h"
 #if defined(Q4_USE_DSP_HOST_REF)
 #include "q4_dsp_internal.h"
 #endif
@@ -36047,6 +36048,164 @@ static void test_v8_effort_router(void) {
           "v8 effort_router output feeds cleanly into q4_resolve_thinking_controls");
 }
 
+static void test_v7_moonshot_moe_lookahead(void) {
+    printf("--- Test: V7 Moonshot Cross-Layer Async MoE Lookahead & Sub-Chunked UFS Streaming ---\n");
+    /* 1. RAM budget (< 512 KiB) & mlc-llm#3649 exact top-k guard */
+    CHECK(q4_moe_lookahead_memory_bytes() < Q4_ML_PREDICTOR_RAM_CAP_B,
+          "q4_moe_lookahead_t fits strictly under 512 KiB across 40L");
+    {
+        float ext[64];
+        for (uint32_t i = 0u; i < 64u; i++) ext[i] = -FLT_MAX;
+        ext[9]  = NAN;
+        ext[44] = -INFINITY;
+        uint16_t top8[8];
+        CHECK(q4_moe_lookahead_router_exact_topk(ext, 64u, 8u, top8, NULL) == 8 &&
+              top8[0] < 64u && top8[7] < 64u,
+              "mlc-llm#3649 exact top-k never produces OOB/invalid expert IDs");
+    }
+
+    /* 2. Build tiny deterministic 4-layer x 16-expert (32 KiB/exp = 2 MiB) backing file */
+    const uint32_t n_layers  = 4u;
+    const uint32_t e_per_lay = 16u;
+    const uint32_t n_total   = n_layers * e_per_lay;
+    const uint32_t exp_sz    = 32u * 1024u;
+    char fpath[160];
+    snprintf(fpath, sizeof(fpath), "/tmp/test_host_moe_la_%ld.bin", (long)getpid());
+    int fdw = open(fpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fdw >= 0, "create temporary MoE lookahead test file");
+    if (fdw < 0) return;
+
+    uint8_t *ebuf = (uint8_t *)malloc((size_t)exp_sz);
+    q4_expert_loc_t locs[64];
+    CHECK(ebuf != NULL, "alloc temporary expert writer buffer");
+    if (!ebuf) { close(fdw); (void)unlink(fpath); return; }
+    for (uint32_t k = 0u; k < n_total; k++) {
+        for (uint32_t b = 0u; b < exp_sz; b++) {
+            ebuf[b] = (uint8_t)((k * 37u + (b >> 4) * 13u + (b & 15u)) & 0xFFu);
+        }
+        ssize_t wr = write(fdw, ebuf, (size_t)exp_sz);
+        CHECK(wr == (ssize_t)exp_sz, "write test expert record");
+        locs[k].file_offset  = (uint64_t)k * (uint64_t)exp_sz;
+        locs[k].byte_size    = exp_sz;
+        locs[k].aligned_size = exp_sz;
+    }
+    free(ebuf);
+    close(fdw);
+
+    /* 3. Create q4_expert_cache_t with T1 (16 slots) + T2 (16 slots) + bound lookahead */
+    void *t1_mem = NULL, *t2_mem = NULL, *stg_mem = NULL;
+    CHECK(posix_memalign(&t1_mem, 4096u, 16u * exp_sz) == 0 && t1_mem != NULL, "alloc T1 slab");
+    CHECK(posix_memalign(&t2_mem, 4096u, 16u * exp_sz) == 0 && t2_mem != NULL, "alloc T2 slab");
+    CHECK(posix_memalign(&stg_mem, 4096u, 6u * exp_sz) == 0 && stg_mem != NULL, "alloc staging slab");
+    if (!t1_mem || !t2_mem || !stg_mem) {
+        free(t1_mem); free(t2_mem); free(stg_mem); (void)unlink(fpath); return;
+    }
+
+    q4_rpc_chunk_desc_t t1_ch = { .host_ptr = (uint8_t *)t1_mem,  .dsp_addr = 0x10000000ULL,  .dmabuf_fd = -1, .region_id = 0u, .size_bytes = 16u * exp_sz };
+    q4_rpc_chunk_desc_t t2_ch = { .host_ptr = (uint8_t *)t2_mem,  .dsp_addr = 0x110000000ULL, .dmabuf_fd = -1, .region_id = 1u, .size_bytes = 16u * exp_sz };
+    q4_rpc_chunk_desc_t st_ch = { .host_ptr = (uint8_t *)stg_mem, .dsp_addr = 0x120000000ULL, .dmabuf_fd = -1, .region_id = 2u, .size_bytes = 6u * exp_sz };
+
+    q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, e_per_lay, locs, exp_sz, &t1_ch, 1u, 4, NULL);
+    CHECK(ec != NULL, "create ecache for lookahead bridge test");
+    if (ec) {
+        (void)q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+        CHECK(q4_ecache_attach_d05_staging(ec, &st_ch) >= 4u, "attach non-evicting staging ring");
+
+        q4_ml_pred_cfg_t pcfg;
+        q4_ml_pred_cfg_default(&pcfg);
+        pcfg.num_layers        = n_layers;
+        pcfg.experts_per_layer = e_per_lay;
+        pcfg.max_l1_prefetch   = 4u;
+        pcfg.max_l2_prefetch   = 2u;
+        q4_moe_lookahead_t *la = q4_moe_lookahead_create(&pcfg);
+        CHECK(la != NULL, "create lookahead predictor for ecache bridge");
+        q4_ecache_bind_lookahead(ec, la);
+
+        /* Train deterministic L0 -> L1 -> L2 Markov transitions, keeping cache cold */
+        const uint16_t l0_e[4] = { 0u, 1u, 2u, 3u };
+        const uint16_t l1_e[4] = { 4u, 5u, 6u, 7u };
+        const uint16_t l2_e[4] = { 8u, 9u, 10u, 11u };
+        for (uint32_t t = 0u; t < 4u; t++) {
+            q4_moe_lookahead_observe_layer(la, 0u, t, l0_e, NULL, 4u, NULL);
+            q4_moe_lookahead_observe_layer(la, 1u, t, l1_e, NULL, 4u, NULL);
+            q4_moe_lookahead_observe_layer(la, 2u, t, l2_e, NULL, 4u, NULL);
+        }
+
+        q4_ml_pred_result_t pr;
+        uint32_t disp = q4_ecache_dispatch_all_hit_lookahead(ec, 0u, 4u, l0_e, NULL, 4u, NULL, NULL, &pr);
+        CHECK(pr.n_l1 == 4u && pr.n_l2 == 2u && disp == 6u,
+              "ecache all_hit lookahead predicts L+1 (4) & L+2 (2) cold experts and dispatches async");
+        q4_ecache_drain_prefetch(ec);
+        /* Second all_hit deduplicates L+1 (already in d05_stg) & first 2 L+2 (in T2), prefetching remaining 2 L+2 */
+        q4_ml_pred_result_t pr2;
+        uint32_t disp2 = q4_ecache_dispatch_all_hit_lookahead(ec, 0u, 5u, l0_e, NULL, 4u, NULL, NULL, &pr2);
+        CHECK(pr2.n_l2 == 2u && disp2 == 2u,
+              "ecache all_hit deduplicates staged L+1 & prefetches remaining 2 cold L+2 experts");
+        q4_ecache_drain_prefetch(ec);
+        /* Third all_hit: all 4 L+1 staged & all 4 L+2 resident -> strictly 0 duplicate UFS reads! */
+        q4_ml_pred_result_t pr3;
+        uint32_t disp3 = q4_ecache_dispatch_all_hit_lookahead(ec, 0u, 6u, l0_e, NULL, 4u, NULL, NULL, &pr3);
+        CHECK(pr3.n_l2 == 0u && disp3 == 0u,
+              "ecache all_hit deduplicates already-staged L+1 & all-resident L+2 (0 dup UFS)");
+
+        /* Verify sub-chunked multi-stripe cold-miss bridge via q4_ecache_read_cold_misses_subchunked */
+        bool ec_odir = false;
+        int  ec_fd   = q4_ecache_get_fd(ec, &ec_odir);
+        CHECK(ec_fd >= 0, "q4_ecache_get_fd returns valid fd");
+
+        q4_ml_streamer_cfg_t scfg;
+        q4_ml_streamer_cfg_default(&scfg);
+        scfg.fd                     = ec_fd;
+        scfg.o_direct               = ec_odir;
+        scfg.num_workers            = 4u;
+        scfg.max_stripes_per_expert = 4u;
+        scfg.min_stripe_bytes       = 8u * 1024u;
+        scfg.num_staging_slots      = 4u;
+        scfg.staging_slot_bytes     = exp_sz;
+        q4_ml_streamer_t *streamer = q4_ml_streamer_create(&scfg);
+        CHECK(streamer != NULL, "create streamer bound to ecache fd");
+
+        if (streamer) {
+            uint8_t *dsts[4];
+            for (uint32_t i = 0u; i < 4u; i++) {
+                dsts[i] = NULL;
+                CHECK(posix_memalign((void **)&dsts[i], 4096u, exp_sz) == 0 && dsts[i] != NULL,
+                      "alloc 4 KiB-aligned cold miss dst");
+            }
+            const uint16_t cold_e[4] = { 1u, 5u, 9u, 13u }; /* Scattered -> 4x2 sub-chunked stripes */
+            const bool     dmab[4]   = { false, true, false, true };
+            q4_ml_wave_t wave;
+            CHECK(q4_ecache_read_cold_misses_subchunked(ec, streamer, 3u, cold_e, 4u, dsts, dmab, &wave) == 0,
+                  "q4_ecache_read_cold_misses_subchunked submits 4-miss wave");
+            CHECK(q4_ml_wave_wait_all(&wave) == 0 &&
+                  q4_ml_wave_poll_ready(&wave) == 0x0FULL &&
+                  q4_ml_wave_poll_errors(&wave) == 0ULL,
+                  "sub-chunked ecache bridge wave flips all 4 miss_ready_mask bits with 0 errors");
+            bool exact = true;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                uint32_t key = 3u * e_per_lay + (uint32_t)cold_e[i];
+                for (uint32_t b = 0u; b < exp_sz; b++) {
+                    uint8_t want = (uint8_t)((key * 37u + (b >> 4) * 13u + (b & 15u)) & 0xFFu);
+                    if (dsts[i][b] != want) { exact = false; break; }
+                }
+            }
+            CHECK(exact, "sub-chunked ecache bridge reads 100% bit-exact expert payloads");
+            q4_ml_wave_destroy(&wave);
+            for (uint32_t i = 0u; i < 4u; i++) free(dsts[i]);
+            q4_ml_streamer_destroy(streamer);
+        }
+
+        q4_ecache_bind_lookahead(ec, NULL);
+        q4_moe_lookahead_destroy(la);
+        q4_ecache_destroy(ec);
+    }
+
+    free(t1_mem);
+    free(t2_mem);
+    free(stg_mem);
+    (void)unlink(fpath);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -36155,6 +36314,7 @@ int main(void) {
     test_v302_vision_vit_hmx_perf();
     test_v7_phase_d_fitq2_host_loader();
     test_v8_effort_router();
+    test_v7_moonshot_moe_lookahead();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
