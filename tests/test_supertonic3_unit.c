@@ -597,7 +597,8 @@ static bool test_metadata_and_introspection(const char *f32_pack, const char *q8
     q4_tts_supertonic3_default_params(&dp);
     ST3_CHECK(strcmp(dp.voice, "M1") == 0, "default voice mismatch");
     ST3_CHECK(strcmp(dp.lang, "na") == 0, "default lang mismatch");
-    ST3_CHECK(dp.steps == Q4_ST3_DEFAULT_STEPS, "default steps mismatch");
+    ST3_CHECK(Q4_ST3_DEFAULT_STEPS == 5u && dp.steps == 5u,
+              "default steps must be 5 (Colab L4 sweet spot), got %u", dp.steps);
 
     q4_tts_supertonic3_close(ctx_f32);
     q4_tts_supertonic3_close(ctx_q8);
@@ -631,6 +632,43 @@ static bool test_normalizer_and_encoder(const char *f32_pack, const parity_fixtu
     ST3_CHECK(strstr(norm, "<ar>") == norm, "missing <ar> prefix");
     ST3_CHECK(strstr(norm, "\xD8\xA7\xD9\x94") != NULL, "Arabic U+0623 NFKD decomposition missing");
     ST3_CHECK(strstr(norm, "<breath>") != NULL, "lost <breath> tag in Arabic");
+
+    /* Colab L4 catch: Quranic Alif Wasla U+0671 (ٱ) & presentation forms U+FB50/U+FB51 fold -> U+0627 (ا) */
+    {
+        /* ٱلْحَمْدُ لِلَّهِ (U+0671 + ل + ْ + ح + َ + م + ْ + د + ُ + ' ' + ل + ِ + ل + َ + ّ + ه + ِ) */
+        const char *ar_wasla =
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F "
+            "\xD9\x84\xD9\x90\xD9\x84\xD9\x8E\xD9\x91\xD9\x87\xD9\x90";
+        /* الْحَمْدُ لِلَّهِ (plain Alif U+0627) */
+        const char *ar_plain =
+            "\xD8\xA7\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F "
+            "\xD9\x84\xD9\x90\xD9\x84\xD9\x8E\xD9\x91\xD9\x87\xD9\x90";
+        char norm_w[512], norm_p[512];
+        ST3_CHECK(q4_tts_supertonic3_normalize_text(ar_wasla, "ar", norm_w, sizeof(norm_w)) == Q4_AUD_OK,
+                  "Alif Wasla normalize failed");
+        ST3_CHECK(q4_tts_supertonic3_normalize_text(ar_plain, "ar", norm_p, sizeof(norm_p)) == Q4_AUD_OK,
+                  "plain Alif normalize failed");
+        ST3_CHECK(strstr(norm_w, "\xD9\xB1") == NULL, "U+0671 Alif Wasla leaked into normalized text: %s", norm_w);
+        ST3_CHECK(strstr(norm_w, "\xD8\xA7") != NULL, "folded U+0627 Alif missing from normalized text: %s", norm_w);
+        ST3_CHECK(strcmp(norm_w, norm_p) == 0,
+                  "U+0671 normalized output differs from U+0627 ('%s' != '%s')", norm_w, norm_p);
+
+        /* Presentation forms U+FB50 (ﭐ) and U+FB51 (ﭑ) NFKD->U+0671->U+0627 */
+        char norm_pf[128];
+        ST3_CHECK(q4_tts_supertonic3_normalize_text("\xEF\xAD\x90\xEF\xAD\x91", "ar", norm_pf, sizeof(norm_pf)) == Q4_AUD_OK,
+                  "U+FB50/FB51 normalize failed");
+        ST3_CHECK(strcmp(norm_pf, "<ar>\xD8\xA7\xD8\xA7.</ar>") == 0,
+                  "U+FB50/FB51 did not fold to U+0627: %s", norm_pf);
+
+        uint32_t ids_w[256], ids_p[256];
+        size_t nw = 0u, np = 0u;
+        ST3_CHECK(q4_tts_supertonic3_encode_text(ctx, ar_wasla, "ar", ids_w, 256u, &nw) == Q4_AUD_OK,
+                  "encode Alif Wasla failed");
+        ST3_CHECK(q4_tts_supertonic3_encode_text(ctx, ar_plain, "ar", ids_p, 256u, &np) == Q4_AUD_OK,
+                  "encode plain Alif failed");
+        ST3_CHECK(nw == np && nw > 0u && memcmp(ids_w, ids_p, nw * sizeof(uint32_t)) == 0,
+                  "U+0671 encoded IDs (%zu) != U+0627 encoded IDs (%zu)", nw, np);
+    }
 
     /* Invalid lang rejection */
     ST3_CHECK(q4_tts_supertonic3_normalize_text("Hello", "xx", norm, sizeof(norm)) == Q4_AUD_ERR_UNSUP,
@@ -1053,6 +1091,31 @@ static bool test_e2e_synthesis_and_wav(const char *q8_pack, const char *tmp_dir)
             q4_tts_supertonic3_close(ctx);
             ST3_CHECK(false, "JA max_len=120 chunking silence delta failed (rc=%d,%d n=%zu vs %zu)",
                       rc0, rc25, nj0, nj10);
+        }
+    }
+
+    /* Ultra Quality 8-step synthesis supported cleanly alongside 5-step default */
+    {
+        q4_tts_st3_params_t pu;
+        q4_tts_supertonic3_default_params(&pu);
+        ST3_CHECK(pu.steps == 5u, "default steps != 5");
+        pu.voice = "F1";
+        pu.lang  = "ar";
+        pu.steps = 8u;
+        pu.seed  = 424242ULL;
+        float *f8 = NULL;
+        size_t n8 = 0u;
+        uint32_t sr8 = 0u;
+        q4_tts_stats_t st8;
+        int rc8 = q4_tts_supertonic3_synthesize_f32(
+            ctx, "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F \xD9\x84\xD9\x90\xD9\x84\xD9\x8E\xD9\x91\xD9\x87\xD9\x90",
+            &pu, &f8, &n8, &sr8, &st8);
+        bool ok8 = (rc8 == Q4_AUD_OK && sr8 == 44100u && st8.n_steps == 8u &&
+                    pcm_f32_is_finite_and_active(f8, n8, NULL, NULL));
+        free(f8);
+        if (!ok8) {
+            q4_tts_supertonic3_close(ctx);
+            ST3_CHECK(false, "8-step Ultra Quality Arabic Alif Wasla synthesis failed (rc=%d steps=%u)", rc8, st8.n_steps);
         }
     }
 

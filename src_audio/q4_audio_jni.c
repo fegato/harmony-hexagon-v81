@@ -3,9 +3,9 @@
  * q4_audio_jni.c — Android 16 (API 35, 16 KB PT_LOAD) Full-Duplex Play JNI Bridge
  *                  for libharmony_audio_engine.so
  *
- * Exact 10 frozen JNI exports + 1 additive <=20ms barge-in abort export (11 total) for
- * com.harmony.qwen4.service.HarmonyAudioNative:
- *   1.  nativeOpen(asrModelPath, ttsModelPath, nThreads): Long
+ * Exact 11 frozen legacy JNI exports (`LEGACY_JNI_SIG_DIFF=0`) + 3 additive V8 Smart Turn v3
+ * exports (14 total) for com.harmony.qwen4.service.HarmonyAudioNative:
+ *   1.  nativeOpen(asrModelPath, ttsModelPath, nThreads): Long  [auto-detects Supertonic-3 kind=5, Audar=4, SILMA=2]
  *   2.  nativeClose(handle): Unit
  *   3.  nativeTranscribeWav(handle, wavPath, langHint): String (UTF-8 JSON)
  *   4.  nativeSynthesizeToWav(handle, text, langHint, outWavPath, speed): Int
@@ -16,10 +16,14 @@
  *   9.  nativeSynthesizePcm16(handle, text, langHint, speed, odeSteps, useMidpoint, outSampleRate): ShortArray?
  *   10. nativeSynthesizePcm16Streaming(handle, text, langHint, speed, odeSteps, useMidpoint, outSampleRate, callback): Int
  *   11. nativeTtsAbort(handle): Unit
+ *   12. nativeSmartTurnLoad(modelPath, nThreads): Long          [V8 additive Smart Turn v3 Q4ST]
+ *   13. nativeSmartTurnPredict(handle, pcm16, sampleRate, threshold): Float
+ *   14. nativeSmartTurnUnload(handle): Unit
  */
 
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
+#include "q4_eager_duplex.h"
 
 #include <jni.h>
 #include <math.h>
@@ -505,8 +509,12 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16(
     char *lang = dup_jstr_opt(env, jLangHint);
     if (!text) { free(lang); return NULL; }
 
-    /* When odeSteps <= 0, default strictly to 10-step conversational Euler Sway Sampling */
-    const uint32_t steps    = (odeSteps > 0) ? (uint32_t)odeSteps : Q4_AUD_TTS_CONV_DEFAULT_STEPS;
+    /* When odeSteps <= 0: Supertonic-3 uses proven 5-step default (0u), SILMA uses 10-step Sway */
+    const uint32_t default_steps =
+        (q4_tts_get_model_kind(eng->tts) == (uint32_t)Q4_AUD_MODEL_SUPERTONIC3)
+            ? 0u
+            : Q4_AUD_TTS_CONV_DEFAULT_STEPS;
+    const uint32_t steps    = (odeSteps > 0) ? (uint32_t)odeSteps : default_steps;
     const bool     midpoint = (odeSteps > 0) ? (useMidpoint == JNI_TRUE) : false;
     const uint32_t out_sr   = (outSampleRate > 0) ? (uint32_t)outSampleRate : 0u;
 
@@ -669,7 +677,11 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
         return (jint)Q4_AUD_ERR_ARG;
     }
 
-    const uint32_t steps    = (odeSteps > 0) ? (uint32_t)odeSteps : Q4_AUD_TTS_CONV_DEFAULT_STEPS;
+    const uint32_t default_steps =
+        (q4_tts_get_model_kind(eng->tts) == (uint32_t)Q4_AUD_MODEL_SUPERTONIC3)
+            ? 0u
+            : Q4_AUD_TTS_CONV_DEFAULT_STEPS;
+    const uint32_t steps    = (odeSteps > 0) ? (uint32_t)odeSteps : default_steps;
     const bool     midpoint = (odeSteps > 0) ? (useMidpoint == JNI_TRUE) : false;
     const uint32_t out_sr   = (outSampleRate > 0) ? (uint32_t)outSampleRate : 0u;
 
@@ -704,6 +716,100 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort(
     if (handle == 0) return;
     q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
     q4_audio_engine_tts_abort(eng);
+}
+
+/* =========================================================================
+ * Additive V8 Smart Turn v3 JNI Bindings (Q4ST v1, Pure C11, Zero ORT)
+ * ========================================================================= */
+
+JNIEXPORT jlong JNICALL
+Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnLoad(
+    JNIEnv *env,
+    jclass  clazz,
+    jstring jModelPath,
+    jint    nThreads) {
+    (void)clazz;
+    char *model_path = dup_jstr_opt(env, jModelPath);
+    if (!model_path) return (jlong)0;
+
+    q4_smart_turn_ctx_t *ctx = NULL;
+    char err[256] = {0};
+    const int nt = (nThreads > 0) ? (int)nThreads : 2;
+    int rc = q4_smart_turn_open(model_path, true, nt, &ctx, err, sizeof(err));
+    free(model_path);
+    if (rc != Q4_DUPLEX_OK || !ctx) {
+        AUD_LOGE("nativeSmartTurnLoad failed (rc=%d): %s", rc, err);
+        return (jlong)0;
+    }
+    AUD_LOGI("nativeSmartTurnLoad ok (threads=%d)", nt);
+    return (jlong)(intptr_t)ctx;
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict(
+    JNIEnv     *env,
+    jclass      clazz,
+    jlong       handle,
+    jshortArray jPcm16,
+    jint        sampleRate,
+    jfloat      threshold) {
+    (void)clazz;
+    if (!env || handle == 0 || !jPcm16) return (jfloat)-1.0f;
+    q4_smart_turn_ctx_t *ctx = (q4_smart_turn_ctx_t *)(intptr_t)handle;
+
+    const jsize n = (*env)->GetArrayLength(env, jPcm16);
+    if (n <= 0) return (jfloat)-1.0f;
+    jshort *elems = (*env)->GetShortArrayElements(env, jPcm16, NULL);
+    if (!elems) return (jfloat)-1.0f;
+
+    const uint32_t sr = (sampleRate >= 8000 && sampleRate <= 192000) ? (uint32_t)sampleRate : 16000u;
+    const float thresh = (isfinite((float)threshold) && (float)threshold > 0.0f && (float)threshold < 1.0f)
+                       ? (float)threshold
+                       : 0.50f;
+    q4_smart_turn_result_t res;
+    int rc = Q4_DUPLEX_OK;
+
+    if (sr == 16000u) {
+        rc = q4_smart_turn_score_pcm16(ctx, (const int16_t *)elems, (size_t)n, thresh, &res);
+    } else {
+        /* Smart Turn v3 scores at most the last 30 s (default 8 s); tail-slice to bound RAM */
+        const size_t max_in = (size_t)sr * 30u;
+        const size_t take   = ((size_t)n > max_in) ? max_in : (size_t)n;
+        const jshort *src   = elems + ((size_t)n - take);
+        float *f_in = (float *)malloc(take * sizeof(float));
+        if (!f_in) {
+            (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+            return (jfloat)-1.0f;
+        }
+        const float inv = 1.0f / 32768.0f;
+        for (size_t i = 0u; i < take; i++) f_in[i] = (float)src[i] * inv;
+        float *f_16k = NULL;
+        size_t n_16k = 0u;
+        int rrc = q4_aud_resample_linear(f_in, take, sr, 16000u, &f_16k, &n_16k);
+        free(f_in);
+        if (rrc != Q4_AUD_OK || !f_16k) {
+            free(f_16k);
+            (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+            return (jfloat)-1.0f;
+        }
+        rc = q4_smart_turn_score_f32(ctx, f_16k, n_16k, thresh, &res);
+        free(f_16k);
+    }
+    (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+    if (rc != Q4_DUPLEX_OK || !isfinite(res.eot_prob)) return (jfloat)-1.0f;
+    return (jfloat)res.eot_prob;
+}
+
+JNIEXPORT void JNICALL
+Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnUnload(
+    JNIEnv *env,
+    jclass  clazz,
+    jlong   handle) {
+    (void)env;
+    (void)clazz;
+    if (handle == 0) return;
+    q4_smart_turn_ctx_t *ctx = (q4_smart_turn_ctx_t *)(intptr_t)handle;
+    q4_smart_turn_close(ctx);
 }
 
 #if defined(__aarch64__) && defined(__clang__)

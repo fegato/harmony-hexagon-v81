@@ -2976,12 +2976,13 @@ int q4_tts_supertonic3_normalize_text(const char *utf8_in,
     }
     st3_canonical_order(&nfkd);
 
-    /* Pass 2: Emoji strip, symbol normalization, special strip, @ / e.g., / i.e., expansion */
+    /* Pass 2: Emoji strip, Alif Wasla fold, symbol normalization, special strip, @ expansion */
     st3_cp_vec_t raw = { NULL, 0u, 0u };
     for (size_t i = 0u; i < nfkd.len; i++) {
         uint32_t c = nfkd.data[i];
         if (st3_is_emoji(c) || st3_is_special_strip(c)) continue;
-        if (c == 0x2013u || c == 0x2011u || c == 0x2014u) c = '-';
+        if (c == 0x0671u) c = 0x0627u; /* Colab L4 fix: Supertonic-3 maps U+0671 (Alif Wasla) to -1 (OOV); fold -> U+0627 (Alif) */
+        else if (c == 0x2013u || c == 0x2011u || c == 0x2014u) c = '-';
         else if (c == '_' || c == '[' || c == ']' ||
                  c == '|' || c == '/' || c == '#' || c == 0x2192u || c == 0x2190u) c = ' ';
         else if (c == 0x201Cu || c == 0x201Du) c = '"';
@@ -5061,36 +5062,197 @@ int q4_tts_supertonic3_synthesize_to_wav(q4_tts_st3_ctx_t *ctx,
     return rc;
 }
 
+static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
+                                 const int16_t *pcm16,
+                                 size_t n_samp,
+                                 uint32_t sr,
+                                 size_t chunk_sz,
+                                 int16_t *pending,
+                                 size_t *pending_len,
+                                 bool flush_final,
+                                 q4_pcm_chunk_cb_t cb,
+                                 void *user,
+                                 size_t *total_emitted) {
+    size_t off = 0u;
+    if (*pending_len > 0u && n_samp > 0u) {
+        const size_t need = chunk_sz - *pending_len;
+        const size_t take = (n_samp < need) ? n_samp : need;
+        memcpy(pending + *pending_len, pcm16, take * sizeof(int16_t));
+        *pending_len += take;
+        off += take;
+        if (*pending_len == chunk_sz) {
+            if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+                return Q4_AUD_ERR_ABORT;
+            }
+            const bool is_final = flush_final && (off >= n_samp);
+            if (!cb(pending, chunk_sz, sr, is_final, user)) {
+                return Q4_AUD_ERR_ABORT;
+            }
+            *total_emitted += chunk_sz;
+            *pending_len = 0u;
+        }
+    }
+    while (off + chunk_sz <= n_samp) {
+        if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+            return Q4_AUD_ERR_ABORT;
+        }
+        const bool is_final = flush_final && (off + chunk_sz >= n_samp);
+        if (!cb(pcm16 + off, chunk_sz, sr, is_final, user)) {
+            return Q4_AUD_ERR_ABORT;
+        }
+        *total_emitted += chunk_sz;
+        off += chunk_sz;
+    }
+    if (off < n_samp) {
+        const size_t rem = n_samp - off;
+        memcpy(pending + *pending_len, pcm16 + off, rem * sizeof(int16_t));
+        *pending_len += rem;
+    }
+    if (flush_final && *pending_len > 0u) {
+        if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+            return Q4_AUD_ERR_ABORT;
+        }
+        if (!cb(pending, *pending_len, sr, true, user)) {
+            return Q4_AUD_ERR_ABORT;
+        }
+        *total_emitted += *pending_len;
+        *pending_len = 0u;
+    }
+    return Q4_AUD_OK;
+}
+
 int q4_tts_supertonic3_synthesize_stream(q4_tts_st3_ctx_t *ctx,
                                          const char *utf8_text,
                                          const q4_tts_st3_params_t *params_opt,
                                          q4_pcm_chunk_cb_t cb,
                                          void *user,
                                          q4_tts_stats_t *out_stats) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (!ctx || !utf8_text || !cb) return Q4_AUD_ERR_ARG;
-    int16_t *pcm16 = NULL;
-    size_t n_samp = 0u;
-    uint32_t sr = 0u;
-    int rc = q4_tts_supertonic3_synthesize_pcm16(ctx, utf8_text, params_opt, &pcm16, &n_samp, &sr, out_stats);
-    if (rc != Q4_AUD_OK) return rc;
 
-    /* Emit 50 Hz (20 ms) chunks with immediate barge-in abort check */
-    const size_t chunk = (sr >= 50u) ? (size_t)(sr / 50u) : 1u;
-    size_t off = 0u;
-    while (off < n_samp) {
+    q4_tts_st3_params_t p;
+    if (params_opt) p = *params_opt;
+    else q4_tts_supertonic3_default_params(&p);
+
+    const char *lang = (p.lang && p.lang[0]) ? p.lang : "na";
+    if (!q4_tts_supertonic3_is_lang_supported(lang)) return Q4_AUD_ERR_UNSUP;
+    if (!isfinite(p.speed)) return Q4_AUD_ERR_ARG;
+    const float speed = (p.speed > 0.0f) ? p.speed : ctx->default_speed;
+    if (speed < Q4_ST3_MIN_SPEED || speed > Q4_ST3_MAX_SPEED) return Q4_AUD_ERR_ARG;
+    if (!isfinite(p.silence_sec) || p.silence_sec > 10.0f) return Q4_AUD_ERR_ARG;
+    const float silence_sec = (p.silence_sec < 0.0f) ? Q4_ST3_DEFAULT_SILENCE_S : p.silence_sec;
+    const uint32_t steps = (p.steps > 0u) ? p.steps : ctx->default_steps;
+    if (steps == 0u || steps > Q4_ST3_MAX_STEPS) return Q4_AUD_ERR_ARG;
+    const st3_voice_t *voice = st3_select_voice(ctx, p.voice);
+    if (!voice) return Q4_AUD_ERR_NOTFOUND;
+    const uint32_t target_sr = (p.target_sample_rate > 0u) ? p.target_sample_rate : ctx->sample_rate;
+    if (target_sr < 8000u || target_sr > 192000u) return Q4_AUD_ERR_ARG;
+
+    st3_text_span_t chunks[ST3_MAX_TEXT_CHUNKS];
+    const size_t n_chunks = st3_split_text_chunks(utf8_text, lang, chunks, ST3_MAX_TEXT_CHUNKS);
+    const size_t chunk_sz = (target_sr >= 50u) ? (size_t)(target_sr / 50u) : 1u;
+
+    /* Single-chunk fast path: 0-ULP bit-identical to synthesize_pcm16 + 50 Hz emit */
+    if (n_chunks <= 1u) {
+        int16_t *pcm16 = NULL;
+        size_t n_samp = 0u;
+        uint32_t sr = 0u;
+        int rc = q4_tts_supertonic3_synthesize_pcm16(ctx, utf8_text, params_opt, &pcm16, &n_samp, &sr, out_stats);
+        if (rc != Q4_AUD_OK) return rc;
+        size_t off = 0u;
+        while (off < n_samp) {
+            if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+                rc = Q4_AUD_ERR_ABORT;
+                break;
+            }
+            const size_t take = (n_samp - off < chunk_sz) ? (n_samp - off) : chunk_sz;
+            const bool is_final = (off + take >= n_samp);
+            if (!cb(pcm16 + off, take, sr, is_final, user)) {
+                rc = Q4_AUD_ERR_ABORT;
+                break;
+            }
+            off += take;
+        }
+        free(pcm16);
+        return rc;
+    }
+
+    /* Multi-chunk low-TTFA streaming: synthesize & stream each text chunk incrementally,
+     * checking lock-free atomic barge-in abort every ODE step, vocoder layer & 20 ms PCM chunk. */
+    atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
+    const uint64_t t0_ns = st3_now_ns();
+    const uint64_t base_seed = (p.seed != 0ULL) ? p.seed : ST3_DEFAULT_SEED;
+    const size_t silence_samples = (size_t)llround((double)silence_sec * (double)target_sr);
+
+    int16_t *pending = (int16_t *)malloc(chunk_sz * sizeof(int16_t));
+    if (!pending) return Q4_AUD_ERR_OOM;
+    size_t pending_len = 0u;
+    size_t total_emitted = 0u;
+    uint32_t total_t_lat = 0u;
+    int rc = Q4_AUD_OK;
+
+    for (size_t ci = 0u; ci < n_chunks && rc == Q4_AUD_OK; ci++) {
         if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
             rc = Q4_AUD_ERR_ABORT;
             break;
         }
-        size_t take = (n_samp - off < chunk) ? (n_samp - off) : chunk;
-        bool is_final = (off + take >= n_samp);
-        if (!cb(pcm16 + off, take, sr, is_final, user)) {
-            rc = Q4_AUD_ERR_ABORT;
+        char *chunk_str = (char *)malloc(chunks[ci].len + 1u);
+        if (!chunk_str) { rc = Q4_AUD_ERR_OOM; break; }
+        memcpy(chunk_str, chunks[ci].ptr, chunks[ci].len);
+        chunk_str[chunks[ci].len] = '\0';
+
+        float *c_pcm = NULL;
+        size_t c_n = 0u;
+        uint32_t c_tlat = 0u;
+        const uint64_t c_seed = (ci == 0u) ? p.seed : (base_seed + (uint64_t)ci * 0x9E3779B97F4A7C15ULL);
+        rc = st3_synth_one_chunk_f32(ctx, chunk_str, lang, voice, speed, steps, c_seed,
+                                     &c_pcm, &c_n, &c_tlat);
+        free(chunk_str);
+        if (rc != Q4_AUD_OK) {
+            free(c_pcm);
             break;
         }
-        off += take;
+        total_t_lat += c_tlat;
+
+        float *f_emit = c_pcm;
+        size_t n_emit = c_n;
+        if (target_sr != ctx->sample_rate) {
+            rc = st3_resample_f32(c_pcm, c_n, ctx->sample_rate, target_sr, &f_emit, &n_emit);
+            free(c_pcm);
+            if (rc != Q4_AUD_OK) break;
+        }
+
+        if (ci > 0u && silence_samples > 0u) {
+            int16_t *zeros = (int16_t *)calloc(silence_samples, sizeof(int16_t));
+            if (!zeros) { free(f_emit); rc = Q4_AUD_ERR_OOM; break; }
+            rc = st3_stream_emit_pcm16(ctx, zeros, silence_samples, target_sr, chunk_sz,
+                                       pending, &pending_len, false, cb, user, &total_emitted);
+            free(zeros);
+            if (rc != Q4_AUD_OK) { free(f_emit); break; }
+        }
+
+        int16_t *pcm16 = (int16_t *)malloc(n_emit * sizeof(int16_t));
+        if (!pcm16) { free(f_emit); rc = Q4_AUD_ERR_OOM; break; }
+        for (size_t i = 0u; i < n_emit; i++) pcm16[i] = st3_f32_to_pcm16(f_emit[i]);
+        free(f_emit);
+
+        const bool is_last_text = (ci + 1u == n_chunks);
+        rc = st3_stream_emit_pcm16(ctx, pcm16, n_emit, target_sr, chunk_sz,
+                                   pending, &pending_len, is_last_text, cb, user, &total_emitted);
+        free(pcm16);
     }
-    free(pcm16);
+
+    free(pending);
+    if (out_stats) {
+        const double elapsed_ms = (double)(st3_now_ns() - t0_ns) * 1e-6;
+        const double audio_sec  = (double)total_emitted / (double)target_sr;
+        out_stats->audio_sec    = audio_sec;
+        out_stats->elapsed_ms   = elapsed_ms;
+        out_stats->rtf          = (audio_sec > 0.0) ? ((elapsed_ms * 1e-3) / audio_sec) : 0.0;
+        out_stats->n_frames     = total_t_lat * ctx->chunk_compress_factor;
+        out_stats->n_steps      = steps;
+        out_stats->sample_rate  = target_sr;
+    }
     return rc;
 }
 

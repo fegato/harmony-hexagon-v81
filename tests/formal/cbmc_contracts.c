@@ -1508,7 +1508,7 @@ void proof_real_q4aud_parser(void) {
         FORMAL_ASSERT(hdr.magic[0] == Q4_AUD_MAGIC_0 && hdr.magic[1] == Q4_AUD_MAGIC_1 &&
                       hdr.magic[2] == Q4_AUD_MAGIC_2 && hdr.magic[3] == Q4_AUD_MAGIC_3 &&
                       hdr.version == Q4_AUD_FORMAT_VERSION &&
-                      hdr.model_kind >= 1u && hdr.model_kind <= 4u &&
+                      hdr.model_kind >= 1u && hdr.model_kind <= 5u &&
                       hdr.n_tensors <= Q4_AUD_MAX_TENSORS &&
                       file_size >= (uint64_t)Q4_AUD_HEADER_BYTES,
                       "Accepted Q4AU header matches magic, version, kind, and n_tensors cap");
