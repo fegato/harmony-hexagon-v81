@@ -1810,15 +1810,24 @@ def _pack_with_base(
                         bg, gq, ri_g, ag, mg = _pack_one_matrix_from_reader(
                             reader, ed["gate_up"], slice_half=0, tile_inmajor=tile_inmajor
                         )
-                        bu, uq, _ri_u, au, _mu = _pack_one_matrix_from_reader(
+                        bu, uq, ri_u, au, mu = _pack_one_matrix_from_reader(
                             reader, ed["gate_up"], slice_half=1, tile_inmajor=tile_inmajor
                         )
                     else:
                         bg, gq, ri_g, ag, mg = _pack_one_matrix_from_reader(
                             reader, ed["gate"], tile_inmajor=tile_inmajor
                         )
-                        bu, uq, _ri_u, au, _mu = _pack_one_matrix_from_reader(
+                        bu, uq, ri_u, au, mu = _pack_one_matrix_from_reader(
                             reader, ed["up"], tile_inmajor=tile_inmajor
+                        )
+                    if ri_u != ri_g:
+                        raise Fitq2FormatError(
+                            f"Expert L{lid} E{eid} gate/up rot_in mismatch: gate={ri_g} != up={ri_u}"
+                        )
+                    if mg["rot_out"] != mu["rot_out"]:
+                        raise Fitq2FormatError(
+                            f"Expert L{lid} E{eid} gate/up rot_out mismatch (Morrowmake/fitq#53): "
+                            f"gate={mg['rot_out']} != up={mu['rot_out']}"
                         )
                     bd, dq, _ri_d, ad, md = _pack_one_matrix_from_reader(
                         reader, ed["down"], tile_inmajor=tile_inmajor
@@ -1835,7 +1844,11 @@ def _pack_with_base(
                     old_et = struct.unpack_from(_EDESC_FMT, new_eraw, idx * 128)
                     frank, fprob = old_et[30], old_et[33]
                     eflags = Q4_EFLAG_FWHT_GATE_UP | Q4_EFLAG_FWHT_DOWN
-                    if mg["has_in_signs"] or md["has_in_signs"] or md["has_out_signs"]:
+                    if (
+                        mg["has_in_signs"] or mg["has_out_signs"]
+                        or mu["has_in_signs"] or mu["has_out_signs"]
+                        or md["has_in_signs"] or md["has_out_signs"]
+                    ):
                         eflags |= Q4_EFLAG_FWHT_SIGNS
                     struct.pack_into(
                         _EDESC_FMT,
@@ -2186,15 +2199,24 @@ def _pack_standalone(
                     bg, gq, ri_g, ag, mg = _pack_one_matrix_from_reader(
                         reader, ed["gate_up"], slice_half=0, tile_inmajor=tile_inmajor
                     )
-                    bu, uq, _ri_u, au, _mu = _pack_one_matrix_from_reader(
+                    bu, uq, ri_u, au, mu = _pack_one_matrix_from_reader(
                         reader, ed["gate_up"], slice_half=1, tile_inmajor=tile_inmajor
                     )
                 else:
                     bg, gq, ri_g, ag, mg = _pack_one_matrix_from_reader(
                         reader, ed["gate"], tile_inmajor=tile_inmajor
                     )
-                    bu, uq, _ri_u, au, _mu = _pack_one_matrix_from_reader(
+                    bu, uq, ri_u, au, mu = _pack_one_matrix_from_reader(
                         reader, ed["up"], tile_inmajor=tile_inmajor
+                    )
+                if ri_u != ri_g:
+                    raise Fitq2FormatError(
+                        f"Expert L{lid} E{eid} gate/up rot_in mismatch: gate={ri_g} != up={ri_u}"
+                    )
+                if mg["rot_out"] != mu["rot_out"]:
+                    raise Fitq2FormatError(
+                        f"Expert L{lid} E{eid} gate/up rot_out mismatch (Morrowmake/fitq#53): "
+                        f"gate={mg['rot_out']} != up={mu['rot_out']}"
                     )
                 bd, dq, _ri_d, ad, md = _pack_one_matrix_from_reader(
                     reader, ed["down"], tile_inmajor=tile_inmajor
@@ -2209,7 +2231,11 @@ def _pack_standalone(
 
                 idx = li * n_experts + eid
                 eflags = Q4_EFLAG_FWHT_GATE_UP | Q4_EFLAG_FWHT_DOWN
-                if mg["has_in_signs"] or md["has_in_signs"] or md["has_out_signs"]:
+                if (
+                    mg["has_in_signs"] or mg["has_out_signs"]
+                    or mu["has_in_signs"] or mu["has_out_signs"]
+                    or md["has_in_signs"] or md["has_out_signs"]
+                ):
                     eflags |= Q4_EFLAG_FWHT_SIGNS
                 struct.pack_into(
                     _EDESC_FMT,
@@ -2470,6 +2496,7 @@ def _verify_ftq2_blob_at(
     banned: set[str],
     issues: List[str],
     expected_fwht_block_size: Optional[int] = None,
+    out_rot_meta: Optional[List[Tuple[int, int, int]]] = None,
 ) -> Optional[str]:
     cname = FITQ2_QT_TO_NAME.get(expected_qtype)
     if cname is None:
@@ -2482,13 +2509,20 @@ def _verify_ftq2_blob_at(
     if mh[0] != Q4_FITQ2_MAT_MAGIC or mh[1] != Q4_FITQ2_MAT_VERSION:
         issues.append(f"{label} bad FTQ2 magic/ver: {mh[0]:#x}/{mh[1]}")
         return cname
-    cid, flg, a8b, ri, _ro, nr, nc, _unit_f, centre_f, tw, toff, soff, ioff, ooff, tb, res = mh[2:]
+    cid, flg, a8b, ri, ro, nr, nc, _unit_f, centre_f, tw, toff, soff, ioff, ooff, tb, res = mh[2:]
     if expected_fwht_block_size is not None:
         exp_fbs = int(ri) if int(ri) > 1 else 0
         if int(expected_fwht_block_size) != exp_fbs:
             issues.append(
                 f"{label} td.fwht_block_size={expected_fwht_block_size} != FTQ2 rot_in-derived {exp_fbs} (rot_in={ri})"
             )
+    if ro == 0 or (ro & (ro - 1)) != 0 or (ro > 1 and (ro < 16 or (nr % ro) != 0)):
+        issues.append(f"{label} FTQ2 invalid rot_out={ro} for n_rows={nr}")
+    has_out_signs = bool(flg & Q4_FITQ2_FLAG_OUT_SIGNS)
+    if (ro > 1) != has_out_signs:
+        issues.append(f"{label} FTQ2 rot_out={ro} inconsistent with OUT_SIGNS flag={has_out_signs}")
+    if out_rot_meta is not None:
+        out_rot_meta.append((int(ri), int(ro), int(flg)))
     if Q4_QT_HVX_FITQ2_BASE + cid != expected_qtype:
         issues.append(f"{label} FTQ2 code_id={cid} != qtype={expected_qtype}")
     if (flg & Q4_FITQ2_FLAG_SROW_FP32) == 0:
@@ -2681,14 +2715,25 @@ def verify_fitq2_q4rm(
                 lid = i // n_experts
                 if lmode != Q4_LAYOUT_HVX_FITQ2_32:
                     issues.append(f"trunk expert {i} layout_mode={lmode} != Q4_LAYOUT_HVX_FITQ2_32 ({Q4_LAYOUT_HVX_FITQ2_32})")
+                rot_meta: List[Tuple[int, int, int]] = []
                 for m_off, m_b, m_q in ((go, gb, gq), (uo, ub, uq), (do, db, dq)):
                     cname = _verify_ftq2_blob_at(
-                        f, fo + m_off, m_b, m_q, f"expert {i}", banned, issues
+                        f, fo + m_off, m_b, m_q, f"expert {i}", banned, issues,
+                        out_rot_meta=rot_meta,
                     )
                     if cname is not None:
                         qtype_hist[cname] = qtype_hist.get(cname, 0) + 1
                         layer_codes.setdefault(lid, set()).add(cname)
                         ftq2_checked += 1
+                if len(rot_meta) == 3:
+                    (g_ri, g_ro, g_fl), (u_ri, u_ro, u_fl), (_d_ri, _d_ro, d_fl) = rot_meta
+                    if g_ri != u_ri:
+                        issues.append(f"expert {i} gate/up rot_in mismatch: {g_ri} != {u_ri}")
+                    if g_ro != u_ro:
+                        issues.append(f"expert {i} gate/up rot_out mismatch (fitq#53): {g_ro} != {u_ro}")
+                    any_signs = bool((g_fl | u_fl | d_fl) & (Q4_FITQ2_FLAG_IN_SIGNS | Q4_FITQ2_FLAG_OUT_SIGNS))
+                    if any_signs and (_eflags & Q4_EFLAG_FWHT_SIGNS) == 0:
+                        issues.append(f"expert {i} has FTQ2 in/out signs but eflags missing Q4_EFLAG_FWHT_SIGNS")
 
             if sample_crc and (i % stride == 0 or i == ecnt - 1):
                 if ecrc == 0:
