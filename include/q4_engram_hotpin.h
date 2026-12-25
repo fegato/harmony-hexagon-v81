@@ -173,9 +173,9 @@ typedef struct q4_ple_row_lru_stats {
     bool     using_mmap;
 } q4_ple_row_lru_stats_t;
 
-/* Scoped read-guard for read-only O(1) 8-way tag probing (~5 ns, 0 mutexes,
- * 100% TSan-safe against concurrent shrink_to_zero / regrow when readers do not
- * race with concurrent insert/promote). */
+/* Scoped read-guard for synchronized O(1) 8-way tag probing & dequant without
+ * per-call rwlock acquisition or LRU-nibble writes (100% TSan-safe and TOCTOU-free
+ * against concurrent lookup/insert/evict/shrink/regrow via set_stripes mutexes). */
 typedef struct q4_ple_row_lru_read_guard {
     const q4_ple_row_lru_t *lru;
     const uint64_t         *tags;
@@ -265,15 +265,19 @@ int64_t            q4_ple_row_lru_warm_seed_tokens(q4_ple_row_lru_t *lru,
                                                    const int32_t *token_stream,
                                                    size_t n_tokens);
 
-/* Read-only scoped guard (~5 ns O(1) 8-way tag probe without per-lookup mutexes). */
+/* Scoped read-guard (100% TSan-safe & TOCTOU-free O(1) 8-way read-only lookup). */
 bool               q4_ple_row_lru_read_begin(const q4_ple_row_lru_t *lru,
                                              q4_ple_row_lru_read_guard_t *guard);
 void               q4_ple_row_lru_read_end(q4_ple_row_lru_read_guard_t *guard);
+q4_hotpin_status_t q4_ple_row_lru_lookup_fp32_guarded(const q4_ple_row_lru_read_guard_t *guard,
+                                                      uint64_t row_id,
+                                                      float out_f32[Q4_ENGRAM_P4K_ROW_DIM]);
 q4_hotpin_status_t q4_ple_row_lru_probe_guarded(const q4_ple_row_lru_read_guard_t *guard,
                                                 uint64_t row_id,
                                                 size_t *out_slot_idx);
 q4_hotpin_status_t q4_ple_row_lru_dequant_slot_guarded(const q4_ple_row_lru_read_guard_t *guard,
                                                        size_t slot_idx,
+                                                       uint64_t expected_row_id,
                                                        float out_f32[Q4_ENGRAM_P4K_ROW_DIM]);
 
 /* Elastic 8 GB shrink-to-0B & regrow (16-shard rwlock + atomic shrink gate -> 0 TSan races).
@@ -376,7 +380,10 @@ q4_embed_hotpin_t *q4_embed_hotpin_open_file(const char *path,
                                              const q4_hotpin_priority_t *prio,
                                              int *out_err);
 
-/* Open directly from a Harmony .q4rm container header (reads embd_data_off / vocab / dim). */
+/* Open directly from a Harmony .q4rm container (validates header CRC32 and scans
+ * Q4_TID_TOKEN_EMBD tensor descriptor: supports 1-plane BF16/F16 and V7 2-plane
+ * INT8 Q4_QT_HVX_Q8_G64/Q4_QT_Q8_0 with FP16/BF16/FP32 scales + scale_exp_bias;
+ * fails closed with Q4_HOTPIN_ERR_FORMAT on unsupported qtypes or OOB descriptors). */
 q4_embed_hotpin_t *q4_embed_hotpin_open_q4rm(const char *q4rm_path,
                                              uint64_t budget_bytes,
                                              const q4_hotpin_priority_t *prio,

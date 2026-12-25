@@ -530,10 +530,19 @@ static bool test2_ple_lru_0ulp_and_capacity(void) {
             CHECK(q4_ple_row_lru_probe_guarded(&guard, rid, &slot_idx) == Q4_HOTPIN_HIT,
                   "probe_guarded miss on seeded row %llu", (unsigned long long)rid);
             float g_f32[Q4_ENGRAM_P4K_ROW_DIM];
-            CHECK(q4_ple_row_lru_dequant_slot_guarded(&guard, slot_idx, g_f32) == Q4_HOTPIN_HIT,
+            CHECK(q4_ple_row_lru_dequant_slot_guarded(&guard, slot_idx, rid, g_f32) == Q4_HOTPIN_HIT,
                   "dequant_slot_guarded failed");
             CHECK(memcmp(g_f32, ref_f32, sizeof(ref_f32)) == 0,
                   "0-ULP mismatch guarded %s row %llu", qnames[qi], (unsigned long long)rid);
+            /* Wrong expected_row_id on same slot must safely return MISS (anti-TOCTOU) */
+            CHECK(q4_ple_row_lru_dequant_slot_guarded(&guard, slot_idx, rid + 1ULL, g_f32) == Q4_HOTPIN_MISS,
+                  "dequant_slot_guarded accepted mismatched expected_row_id");
+            /* Combined lookup_fp32_guarded must also match 0-ULP */
+            float g2_f32[Q4_ENGRAM_P4K_ROW_DIM];
+            CHECK(q4_ple_row_lru_lookup_fp32_guarded(&guard, rid, g2_f32) == Q4_HOTPIN_HIT,
+                  "lookup_fp32_guarded miss on seeded row %llu", (unsigned long long)rid);
+            CHECK(memcmp(g2_f32, ref_f32, sizeof(ref_f32)) == 0,
+                  "0-ULP mismatch lookup_fp32_guarded %s row %llu", qnames[qi], (unsigned long long)rid);
         }
         q4_ple_row_lru_read_end(&guard);
 
@@ -853,8 +862,8 @@ static void *ple_tsan_reader_fn(void *arg) {
 
     while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
         uint64_t rid = xorshift64(&rng) % 512ULL;
-        uint32_t op  = (uint32_t)(xorshift64(&rng) & 7u);
-        if (op < 3u) {
+        uint32_t op  = (uint32_t)(xorshift64(&rng) % 10u);
+        if (op < 2u) {
             q4_hotpin_status_t st = q4_ple_row_lru_lookup_fp32(ctx->lru, rid, got_f32);
             if (st == Q4_HOTPIN_HIT) {
                 synth_q4e2_row_pattern(rid, Q4_ENGRAM_P4K_Q4_ROW_BYTES, raw, &sc);
@@ -865,7 +874,40 @@ static void *ple_tsan_reader_fn(void *arg) {
                     atomic_fetch_add(&ctx->hits_verified, 1ULL);
                 }
             }
-        } else if (op < 5u) {
+        } else if (op < 4u) {
+            /* Guarded probe + dequant_slot_guarded under concurrent lookup/insert/evict/shrink */
+            q4_ple_row_lru_read_guard_t g;
+            if (q4_ple_row_lru_read_begin(ctx->lru, &g)) {
+                size_t slot_idx = 0u;
+                if (q4_ple_row_lru_probe_guarded(&g, rid, &slot_idx) == Q4_HOTPIN_HIT) {
+                    if (q4_ple_row_lru_dequant_slot_guarded(&g, slot_idx, rid, got_f32) == Q4_HOTPIN_HIT) {
+                        synth_q4e2_row_pattern(rid, Q4_ENGRAM_P4K_Q4_ROW_BYTES, raw, &sc);
+                        (void)q4_hotpin_dequant_row(ctx->hdr.qtype, raw, sc, ctx->hdr.lut16, ref_f32);
+                        if (memcmp(got_f32, ref_f32, sizeof(ref_f32)) != 0) {
+                            atomic_fetch_add(&ctx->corrupt_count, 1ULL);
+                        } else {
+                            atomic_fetch_add(&ctx->hits_verified, 1ULL);
+                        }
+                    }
+                }
+                q4_ple_row_lru_read_end(&g);
+            }
+        } else if (op == 4u) {
+            /* Combined guarded lookup_fp32_guarded under concurrent lookup/insert/evict/shrink */
+            q4_ple_row_lru_read_guard_t g;
+            if (q4_ple_row_lru_read_begin(ctx->lru, &g)) {
+                if (q4_ple_row_lru_lookup_fp32_guarded(&g, rid, got_f32) == Q4_HOTPIN_HIT) {
+                    synth_q4e2_row_pattern(rid, Q4_ENGRAM_P4K_Q4_ROW_BYTES, raw, &sc);
+                    (void)q4_hotpin_dequant_row(ctx->hdr.qtype, raw, sc, ctx->hdr.lut16, ref_f32);
+                    if (memcmp(got_f32, ref_f32, sizeof(ref_f32)) != 0) {
+                        atomic_fetch_add(&ctx->corrupt_count, 1ULL);
+                    } else {
+                        atomic_fetch_add(&ctx->hits_verified, 1ULL);
+                    }
+                }
+                q4_ple_row_lru_read_end(&g);
+            }
+        } else if (op < 7u) {
             bool was_hit = false;
             int rc = q4_ple_row_lru_lookup_or_fetch_fp32(ctx->lru, rid, got_f32, &was_hit);
             if (rc == Q4_HOTPIN_OK) {
@@ -877,10 +919,10 @@ static void *ple_tsan_reader_fn(void *arg) {
                     atomic_fetch_add(&ctx->hits_verified, 1ULL);
                 }
             }
-        } else if (op == 5u) {
+        } else if (op == 7u) {
             synth_q4e2_row_pattern(rid, Q4_ENGRAM_P4K_Q4_ROW_BYTES, raw, &sc);
             (void)q4_ple_row_lru_insert_raw(ctx->lru, rid, raw, sc);
-        } else if (op == 6u) {
+        } else if (op == 8u) {
             uint16_t mask16 = 0u;
             uint64_t rids16[Q4_PLE_TOTAL_HEADS];
             int32_t t = (int32_t)(rid & 63u);
@@ -986,6 +1028,50 @@ static bool test4_ple_lru_shrink_and_tsan(void) {
     CHECK(corrupt == 0ULL && ops > 1000ULL && hits > 0ULL,
           "PLE 8-thread TSan stress failed: ops=%llu hits=%llu corrupt=%llu",
           (unsigned long long)ops, (unsigned long long)hits, (unsigned long long)corrupt);
+
+    /* High-contention 3-set (24-row) guarded-read vs rapid insert/evict TOCTOU stress
+     * directly reproducing the verifier-v8 #2362 P0 scenario (0 races, 0 corruptions). */
+    {
+        q4_ple_row_lru_cfg_t ccfg;
+        q4_ple_row_lru_cfg_default(&ccfg);
+        ccfg.use_mmap     = false;
+        ccfg.budget_bytes = 2200ULL; /* n_sets == 3, capacity_rows == 24 */
+        q4_ple_row_lru_t *clru = q4_ple_row_lru_create_empty(&hdr, &ccfg, &err);
+        CHECK(clru != NULL && err == Q4_HOTPIN_OK, "create 3-set contention LRU failed");
+        q4_ple_row_lru_stats_t cst;
+        q4_ple_row_lru_get_stats(clru, &cst);
+        CHECK(cst.n_sets == 3u && cst.capacity_rows == 24u,
+              "expected 3 sets / 24 rows, got %u / %u", cst.n_sets, cst.capacity_rows);
+
+        ple_tsan_ctx_t cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.lru = clru;
+        cctx.hdr = hdr;
+        atomic_init(&cctx.stop, false);
+        atomic_init(&cctx.ops_total, 0ULL);
+        atomic_init(&cctx.hits_verified, 0ULL);
+        atomic_init(&cctx.corrupt_count, 0ULL);
+
+        pthread_t creaders[4];
+        for (int t = 0; t < 4; t++) {
+            CHECK(pthread_create(&creaders[t], NULL, ple_tsan_reader_fn, &cctx) == 0,
+                  "contention pthread_create failed");
+        }
+        uint8_t raw[Q4_ENGRAM_P4K_Q4_ROW_BYTES];
+        uint16_t sc = 0u;
+        for (uint32_t it = 0u; it < 20000u; it++) {
+            uint64_t rid = (uint64_t)(it & 63u);
+            synth_q4e2_row_pattern(rid, Q4_ENGRAM_P4K_Q4_ROW_BYTES, raw, &sc);
+            (void)q4_ple_row_lru_insert_raw(clru, rid, raw, sc);
+        }
+        atomic_store_explicit(&cctx.stop, true, memory_order_release);
+        for (int t = 0; t < 4; t++) (void)pthread_join(creaders[t], NULL);
+        CHECK(atomic_load(&cctx.corrupt_count) == 0ULL && atomic_load(&cctx.hits_verified) > 0ULL,
+              "3-set contention guarded stress failed: hits=%llu corrupt=%llu",
+              (unsigned long long)atomic_load(&cctx.hits_verified),
+              (unsigned long long)atomic_load(&cctx.corrupt_count));
+        q4_ple_row_lru_destroy(clru);
+    }
 
     /* Also test calloc mode (use_mmap=false) shrink-to-0B + regrow */
     q4_ple_row_lru_destroy(lru);
@@ -1245,6 +1331,178 @@ static bool test5_embed_hotpin_0ulp_shrink_tsan(void) {
         q4_embed_hotpin_get_stats(eh, &mst);
         CHECK(mst.arabic_pinned_count == 1u, "arabic flag update mismatch: %u", mst.arabic_pinned_count);
         q4_embed_hotpin_destroy(eh);
+    }
+
+    /* 5e. Regression tests for Q4_TID_TOKEN_EMBD tensor_dir handling in q4_embed_hotpin_open_q4rm():
+     *     (a) V7 2-plane INT8 (Q4_QT_HVX_Q8_G64, n_planes=2, FP16 scales + scale_exp_bias=+7)
+     *     (b) 1-plane Q4_QT_F16 (exact 1.0f decode, NOT BF16 0.0078125f!)
+     *     (c) Unsupported Q4_QT_F32 -> fail closed with Q4_HOTPIN_ERR_FORMAT
+     *     (d) Corrupted scale (NaN FP16) -> fail closed with Q4_HOTPIN_ERR_FORMAT */
+    {
+        const uint32_t tv = 64u;
+        const uint32_t td_dim = 64u;
+        char v7_path[128];
+
+        /* (a) V7 2-plane INT8 (Q4_QT_HVX_Q8_G64, n_planes=2, FP16 scales in plane_off[1], bias=+7) */
+        snprintf(v7_path, sizeof(v7_path), "/tmp/test_q4rm_v7i8_%d.q4rm", (int)getpid());
+        {
+            q4_rm_header_t rm;
+            memset(&rm, 0, sizeof(rm));
+            rm.magic           = Q4_MAGIC_RM;
+            rm.version         = Q4_FORMAT_VERSION;
+            rm.header_bytes    = (uint32_t)sizeof(rm);
+            rm.vocab_size      = tv;
+            rm.hidden_size     = td_dim;
+            rm.tensor_dir_off  = 4096ULL;
+            rm.tensor_count    = 1ULL;
+            rm.embd_data_off   = 8192ULL;
+            const uint32_t p0_bytes = tv * td_dim;        /* 4096 B */
+            const uint32_t p1_off   = 4096u;
+            const uint32_t p1_bytes = tv * 2u;            /* 128 B FP16 scales */
+            rm.embd_data_bytes  = (uint64_t)p1_off + (uint64_t)p1_bytes;
+            rm.total_file_bytes = rm.embd_data_off + rm.embd_data_bytes;
+            rm.header_crc32     = q4_hotpin_crc32(&rm, sizeof(rm));
+
+            q4_tensor_desc_t desc;
+            memset(&desc, 0, sizeof(desc));
+            desc.file_offset    = rm.embd_data_off;
+            desc.byte_size      = rm.embd_data_bytes;
+            desc.dims[0]        = td_dim;
+            desc.dims[1]        = tv;
+            desc.plane_off[0]   = 0u;
+            desc.plane_size[0]  = p0_bytes;
+            desc.plane_off[1]   = p1_off;
+            desc.plane_size[1]  = p1_bytes;
+            desc.tensor_id      = Q4_TID_TOKEN_EMBD;
+            desc.layer_id       = Q4_LAYER_GLOBAL;
+            desc.qtype          = Q4_QT_HVX_Q8_G64;
+            desc.n_dims         = 2u;
+            desc.n_planes       = 2u;
+            desc.scale_dtype    = Q4_SCALE_FP16;
+            desc.scale_exp_bias = 7; /* stored scale = true_scale * 2^7 */
+
+            int fd = open(v7_path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+            CHECK(fd >= 0, "create v7 i8 q4rm failed");
+            CHECK(pwrite_all(fd, &rm, sizeof(rm), 0ULL) == 0, "write v7 rm hdr failed");
+            CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "write v7 td failed");
+
+            uint8_t p0[4096];
+            uint8_t p1[128];
+            for (uint32_t v = 0u; v < tv; v++) {
+                for (uint32_t d = 0u; d < td_dim; d++) {
+                    p0[v * td_dim + d] = (uint8_t)(int8_t)((int)((v + d) % 100u) - 50);
+                }
+                /* FP16 0x3C00 = 1.0 -> with scale_exp_bias=+7, effective scale = 1.0 * 2^-7 = 1/128 */
+                uint16_t sc_f16 = (v & 1u) ? 0x4000u /* 2.0 */ : 0x3C00u /* 1.0 */;
+                wr_u16_le(p1 + v * 2u, sc_f16);
+            }
+            CHECK(pwrite_all(fd, p0, sizeof(p0), rm.embd_data_off) == 0, "write v7 p0 failed");
+            CHECK(pwrite_all(fd, p1, sizeof(p1), rm.embd_data_off + p1_off) == 0, "write v7 p1 failed");
+            close(fd);
+
+            int v_err = 0;
+            q4_embed_hotpin_t *veh = q4_embed_hotpin_open_q4rm(v7_path, 65536ULL, NULL, true, &v_err);
+            CHECK(veh != NULL && v_err == Q4_HOTPIN_OK, "open V7 2-plane INT8 q4rm failed: err=%d", v_err);
+            q4_embed_hotpin_stats_t vst;
+            q4_embed_hotpin_get_stats(veh, &vst);
+            CHECK(vst.qtype == Q4_QT_HVX_Q8_G64 && vst.row_bytes == td_dim && vst.active_slots == tv,
+                  "V7 INT8 q4rm stats mismatch: qt=%u rb=%u act=%u",
+                  vst.qtype, vst.row_bytes, vst.active_slots);
+
+            float got[64];
+            for (uint32_t v = 0u; v < tv; v += 7u) {
+                CHECK(q4_embed_hotpin_lookup_fp32(veh, v, got, td_dim) == Q4_HOTPIN_HIT, "v7 lookup miss");
+                float expected_sc = ((v & 1u) ? 2.0f : 1.0f) * ldexpf(1.0f, -7);
+                for (uint32_t d = 0u; d < td_dim; d++) {
+                    float exp_v = (float)(int8_t)((int)((v + d) % 100u) - 50) * expected_sc;
+                    CHECK(float_bits(got[d]) == float_bits(exp_v),
+                          "V7 INT8 0-ULP mismatch v=%u d=%u got=%g exp=%g", v, d, got[d], exp_v);
+                }
+            }
+            /* Verify shrink_to_zero + regrow preserves backing_row_scales & 0-ULP values */
+            CHECK(q4_embed_hotpin_shrink_to_zero(veh) > 0ULL, "v7 shrink failed");
+            CHECK(q4_embed_hotpin_regrow(veh, 65536ULL) == Q4_HOTPIN_OK, "v7 regrow failed");
+            CHECK(q4_embed_hotpin_lookup_fp32(veh, 1u, got, td_dim) == Q4_HOTPIN_HIT, "v7 regrow miss");
+            float exp1 = (float)(int8_t)((int)(1u % 100u) - 50) * (2.0f * ldexpf(1.0f, -7));
+            CHECK(float_bits(got[0]) == float_bits(exp1), "v7 regrow 0-ULP mismatch");
+            q4_embed_hotpin_destroy(veh);
+
+            /* (d) Corrupt one FP16 scale to NaN (0x7E00) -> MUST fail closed with ERR_FORMAT */
+            fd = open(v7_path, O_RDWR);
+            CHECK(fd >= 0, "reopen v7 failed");
+            uint8_t nan_b[2] = { 0x00u, 0x7Eu };
+            CHECK(pwrite_all(fd, nan_b, 2u, rm.embd_data_off + p1_off) == 0, "corrupt scale failed");
+            close(fd);
+            veh = q4_embed_hotpin_open_q4rm(v7_path, 65536ULL, NULL, false, &v_err);
+            CHECK(veh == NULL && v_err == Q4_HOTPIN_ERR_FORMAT,
+                  "NaN FP16 scale in V7 q4rm must fail closed, got err=%d", v_err);
+        }
+        unlink(v7_path);
+
+        /* (b) 1-plane Q4_QT_F16 .q4rm (every elem 0x3C00 == 1.0f; MUST NOT mis-decode as BF16!) */
+        snprintf(v7_path, sizeof(v7_path), "/tmp/test_q4rm_f16_%d.q4rm", (int)getpid());
+        {
+            q4_rm_header_t rm;
+            memset(&rm, 0, sizeof(rm));
+            rm.magic            = Q4_MAGIC_RM;
+            rm.version          = Q4_FORMAT_VERSION;
+            rm.header_bytes     = (uint32_t)sizeof(rm);
+            rm.vocab_size       = tv;
+            rm.hidden_size      = td_dim;
+            rm.tensor_dir_off   = 4096ULL;
+            rm.tensor_count     = 1ULL;
+            rm.embd_data_off    = 8192ULL;
+            rm.embd_data_bytes  = (uint64_t)tv * (uint64_t)td_dim * 2ULL;
+            rm.total_file_bytes = rm.embd_data_off + rm.embd_data_bytes;
+            rm.header_crc32     = q4_hotpin_crc32(&rm, sizeof(rm));
+
+            q4_tensor_desc_t desc;
+            memset(&desc, 0, sizeof(desc));
+            desc.file_offset = rm.embd_data_off;
+            desc.byte_size   = rm.embd_data_bytes;
+            desc.dims[0]     = td_dim;
+            desc.dims[1]     = tv;
+            desc.tensor_id   = Q4_TID_TOKEN_EMBD;
+            desc.layer_id    = Q4_LAYER_GLOBAL;
+            desc.qtype       = Q4_QT_F16;
+            desc.n_dims      = 2u;
+            desc.n_planes    = 1u;
+
+            int fd = open(v7_path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+            CHECK(fd >= 0, "create f16 q4rm failed");
+            CHECK(pwrite_all(fd, &rm, sizeof(rm), 0ULL) == 0, "write f16 hdr failed");
+            CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "write f16 td failed");
+            uint8_t f16_row[128];
+            for (uint32_t d = 0u; d < td_dim; d++) wr_u16_le(f16_row + d * 2u, 0x3C00u); /* 1.0f */
+            for (uint32_t v = 0u; v < tv; v++) {
+                CHECK(pwrite_all(fd, f16_row, sizeof(f16_row),
+                                 rm.embd_data_off + (uint64_t)v * sizeof(f16_row)) == 0, "write f16 row failed");
+            }
+            close(fd);
+
+            int f_err = 0;
+            q4_embed_hotpin_t *feh = q4_embed_hotpin_open_q4rm(v7_path, 65536ULL, NULL, false, &f_err);
+            CHECK(feh != NULL && f_err == Q4_HOTPIN_OK, "open F16 q4rm failed: err=%d", f_err);
+            q4_embed_hotpin_stats_t fst;
+            q4_embed_hotpin_get_stats(feh, &fst);
+            CHECK(fst.qtype == Q4_QT_F16, "expected Q4_QT_F16, got %u", fst.qtype);
+            float got[64];
+            CHECK(q4_embed_hotpin_lookup_fp32(feh, 0u, got, td_dim) == Q4_HOTPIN_HIT, "f16 lookup miss");
+            CHECK(float_bits(got[0]) == float_bits(1.0f),
+                  "F16 q4rm mis-decoded: got=%g expected=1.0", got[0]);
+            q4_embed_hotpin_destroy(feh);
+
+            /* (c) Unsupported Q4_QT_F32 .q4rm MUST fail closed with Q4_HOTPIN_ERR_FORMAT */
+            desc.qtype = Q4_QT_F32;
+            fd = open(v7_path, O_RDWR);
+            CHECK(fd >= 0, "reopen f32 test failed");
+            CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "patch f32 td failed");
+            close(fd);
+            feh = q4_embed_hotpin_open_q4rm(v7_path, 65536ULL, NULL, false, &f_err);
+            CHECK(feh == NULL && f_err == Q4_HOTPIN_ERR_FORMAT,
+                  "unsupported Q4_QT_F32 q4rm must fail closed, got err=%d", f_err);
+        }
+        unlink(v7_path);
     }
 
     /* 5d. Synthetic .q4rm opener test + inline O(1) latency + 8-thread TSan stress */

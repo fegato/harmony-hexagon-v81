@@ -1349,7 +1349,9 @@ int64_t q4_ple_row_lru_warm_seed_tokens(q4_ple_row_lru_t *lru,
     return seeded;
 }
 
-/* Read-only scoped guard for ~5 ns O(1) 8-way tag probing */
+/* Scoped read-guard: 100% TSan-safe & TOCTOU-free O(1) 8-way read-only access
+ * synchronized via set_stripes[set & (Q4_PLE_LRU_STRIPES - 1u)].mu (no per-call
+ * rwlock acquisition and no LRU-nibble writes). */
 bool q4_ple_row_lru_read_begin(const q4_ple_row_lru_t *lru,
                                q4_ple_row_lru_read_guard_t *guard) {
     if (!guard) return false;
@@ -1388,40 +1390,104 @@ void q4_ple_row_lru_read_end(q4_ple_row_lru_read_guard_t *guard) {
     memset(guard, 0, sizeof(*guard));
 }
 
+q4_hotpin_status_t q4_ple_row_lru_lookup_fp32_guarded(const q4_ple_row_lru_read_guard_t *guard,
+                                                      uint64_t row_id,
+                                                      float out_f32[Q4_ENGRAM_P4K_ROW_DIM]) {
+    if (Q4_HP_UNLIKELY(!guard || !guard->locked || !guard->lru || !guard->tags ||
+                       guard->n_sets == 0u || !out_f32)) {
+        return Q4_HOTPIN_ERR_ARG;
+    }
+    if (Q4_HP_UNLIKELY(row_id >= guard->lru->hdr.n_rows_active || row_id > Q4_PLE_TAG_ID_MASK)) {
+        return Q4_HOTPIN_MISS;
+    }
+
+    const uint32_t set  = hp_fastrange32(hp_hash_u64(row_id), guard->n_sets);
+    const size_t   base = (size_t)set * Q4_PLE_LRU_WAYS;
+    q4_ple_row_lru_t *m = (q4_ple_row_lru_t *)guard->lru;
+    pthread_mutex_t *mu = &m->set_stripes[set & (Q4_PLE_LRU_STRIPES - 1u)].mu;
+
+    uint8_t raw_tmp[Q4_ENGRAM_P4K_I8_ROW_BYTES];
+    uint16_t sc = 0u;
+    bool hit = false;
+
+    pthread_mutex_lock(mu);
+    const uint64_t *t = guard->tags + base;
+    for (uint32_t w = 0u; w < Q4_PLE_LRU_WAYS; w++) {
+        const uint64_t tv = t[w];
+        if ((tv & Q4_PLE_TAG_VALID) && ((tv & Q4_PLE_TAG_ID_MASK) == row_id)) {
+            const size_t slot = base + (size_t)w;
+            memcpy(raw_tmp, guard->data + slot * (size_t)guard->row_bytes, guard->row_bytes);
+            sc = guard->scales[slot];
+            hit = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(mu);
+
+    if (!hit) return Q4_HOTPIN_MISS;
+    int rc = q4_hotpin_dequant_row(guard->lru->qtype, raw_tmp, sc, guard->lru->hdr.lut16, out_f32);
+    return (rc == Q4_HOTPIN_OK) ? Q4_HOTPIN_HIT : (q4_hotpin_status_t)rc;
+}
+
 q4_hotpin_status_t q4_ple_row_lru_probe_guarded(const q4_ple_row_lru_read_guard_t *guard,
                                                 uint64_t row_id,
                                                 size_t *out_slot_idx) {
-    if (Q4_HP_UNLIKELY(!guard || !guard->locked || !guard->tags || guard->n_sets == 0u)) {
+    if (Q4_HP_UNLIKELY(!guard || !guard->locked || !guard->lru || !guard->tags ||
+                       guard->n_sets == 0u)) {
         return Q4_HOTPIN_ERR_ARG;
     }
     if (Q4_HP_UNLIKELY(row_id > Q4_PLE_TAG_ID_MASK)) return Q4_HOTPIN_MISS;
 
     const uint32_t set  = hp_fastrange32(hp_hash_u64(row_id), guard->n_sets);
     const size_t   base = (size_t)set * Q4_PLE_LRU_WAYS;
-    const uint64_t *t   = guard->tags + base;
+    q4_ple_row_lru_t *m = (q4_ple_row_lru_t *)guard->lru;
+    pthread_mutex_t *mu = &m->set_stripes[set & (Q4_PLE_LRU_STRIPES - 1u)].mu;
+
+    q4_hotpin_status_t res = Q4_HOTPIN_MISS;
+    pthread_mutex_lock(mu);
+    const uint64_t *t = guard->tags + base;
     for (uint32_t w = 0u; w < Q4_PLE_LRU_WAYS; w++) {
         const uint64_t tv = t[w];
         if ((tv & Q4_PLE_TAG_VALID) && ((tv & Q4_PLE_TAG_ID_MASK) == row_id)) {
             if (out_slot_idx) *out_slot_idx = base + (size_t)w;
-            return Q4_HOTPIN_HIT;
+            res = Q4_HOTPIN_HIT;
+            break;
         }
     }
-    return Q4_HOTPIN_MISS;
+    pthread_mutex_unlock(mu);
+    return res;
 }
 
 q4_hotpin_status_t q4_ple_row_lru_dequant_slot_guarded(const q4_ple_row_lru_read_guard_t *guard,
                                                        size_t slot_idx,
+                                                       uint64_t expected_row_id,
                                                        float out_f32[Q4_ENGRAM_P4K_ROW_DIM]) {
-    if (Q4_HP_UNLIKELY(!guard || !guard->locked || !guard->lru || !out_f32)) {
+    if (Q4_HP_UNLIKELY(!guard || !guard->locked || !guard->lru || !guard->tags || !out_f32)) {
         return Q4_HOTPIN_ERR_ARG;
     }
     const size_t cap = (size_t)guard->n_sets * Q4_PLE_LRU_WAYS;
     if (Q4_HP_UNLIKELY(slot_idx >= cap)) return Q4_HOTPIN_ERR_ARG;
-    int rc = q4_hotpin_dequant_row(guard->lru->qtype,
-                                   guard->data + slot_idx * (size_t)guard->row_bytes,
-                                   guard->scales[slot_idx],
-                                   guard->lru->hdr.lut16,
-                                   out_f32);
+    if (Q4_HP_UNLIKELY(expected_row_id > Q4_PLE_TAG_ID_MASK)) return Q4_HOTPIN_MISS;
+
+    const uint32_t set  = (uint32_t)(slot_idx / Q4_PLE_LRU_WAYS);
+    q4_ple_row_lru_t *m = (q4_ple_row_lru_t *)guard->lru;
+    pthread_mutex_t *mu = &m->set_stripes[set & (Q4_PLE_LRU_STRIPES - 1u)].mu;
+
+    uint8_t raw_tmp[Q4_ENGRAM_P4K_I8_ROW_BYTES];
+    uint16_t sc = 0u;
+    bool valid_match = false;
+
+    pthread_mutex_lock(mu);
+    const uint64_t tv = guard->tags[slot_idx];
+    if ((tv & Q4_PLE_TAG_VALID) && ((tv & Q4_PLE_TAG_ID_MASK) == expected_row_id)) {
+        memcpy(raw_tmp, guard->data + slot_idx * (size_t)guard->row_bytes, guard->row_bytes);
+        sc = guard->scales[slot_idx];
+        valid_match = true;
+    }
+    pthread_mutex_unlock(mu);
+
+    if (!valid_match) return Q4_HOTPIN_MISS;
+    int rc = q4_hotpin_dequant_row(guard->lru->qtype, raw_tmp, sc, guard->lru->hdr.lut16, out_f32);
     return (rc == Q4_HOTPIN_OK) ? Q4_HOTPIN_HIT : (q4_hotpin_status_t)rc;
 }
 
@@ -2126,19 +2192,21 @@ q4_embed_hotpin_t *q4_embed_hotpin_open_file(const char *path,
             if (out_err) *out_err = Q4_HOTPIN_ERR_ARG;
             return NULL;
         }
-        eh->backing_row_scales = (float *)malloc((size_t)eh->vocab_size * sizeof(float));
+        const uint32_t nv = cfg ? cfg->vocab_size : eh->vocab_size;
+        eh->backing_row_scales = (float *)malloc((size_t)nv * sizeof(float));
         if (!eh->backing_row_scales) {
             q4_embed_hotpin_destroy(eh);
             if (out_err) *out_err = Q4_HOTPIN_ERR_OOM;
             return NULL;
         }
-        for (uint32_t v = 0u; v < eh->vocab_size; v++) {
-            if (!isfinite(row_scales_opt[v])) {
+        for (uint32_t v = 0u; v < nv; v++) {
+            float sc_v = row_scales_opt[v];
+            if (!isfinite(sc_v)) {
                 q4_embed_hotpin_destroy(eh);
                 if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
                 return NULL;
             }
-            eh->backing_row_scales[v] = row_scales_opt[v];
+            eh->backing_row_scales[v] = sc_v;
         }
     }
 
@@ -2183,11 +2251,20 @@ q4_embed_hotpin_t *q4_embed_hotpin_open_q4rm(const char *q4rm_path,
         if (out_err) *out_err = Q4_HOTPIN_ERR_IO;
         return NULL;
     }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(q4_rm_header_t)) {
+        close(fd);
+        if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+        return NULL;
+    }
+    const uint64_t file_bytes = (uint64_t)st.st_size;
+
     q4_rm_header_t rm;
     int rc = hp_pread_full(fd, &rm, sizeof(rm), 0ULL);
     hp_fadvise_dontneed(fd, 0ULL, sizeof(rm));
-    close(fd);
     if (rc != Q4_HOTPIN_OK) {
+        close(fd);
         if (out_err) *out_err = rc;
         return NULL;
     }
@@ -2196,8 +2273,8 @@ q4_embed_hotpin_t *q4_embed_hotpin_open_q4rm(const char *q4rm_path,
         rm.version != Q4_FORMAT_VERSION ||
         rm.header_bytes != sizeof(q4_rm_header_t) ||
         rm.vocab_size == 0u || rm.vocab_size > Q4_HOTPIN_MAX_VOCAB ||
-        rm.hidden_size == 0u || rm.hidden_size > Q4_HOTPIN_MAX_EMBD_DIM ||
-        rm.embd_data_off == 0ULL || rm.embd_data_bytes == 0ULL) {
+        rm.hidden_size == 0u || rm.hidden_size > Q4_HOTPIN_MAX_EMBD_DIM) {
+        close(fd);
         if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
         return NULL;
     }
@@ -2206,27 +2283,228 @@ q4_embed_hotpin_t *q4_embed_hotpin_open_q4rm(const char *q4rm_path,
         q4_rm_header_t tmp = rm;
         tmp.header_crc32 = 0u;
         if (q4_hotpin_crc32(&tmp, sizeof(tmp)) != rm.header_crc32) {
+            close(fd);
             if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
             return NULL;
         }
     }
 
-    const uint64_t bf16_row = (uint64_t)rm.hidden_size * 2ULL;
-    if (rm.embd_data_bytes < (uint64_t)rm.vocab_size * bf16_row) {
-        if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
-        return NULL;
+    /* Scan tensor_dir for Q4_TID_TOKEN_EMBD when tensor_count > 0 (mirroring
+     * q4_engram_attach_token_embd_desc in src/engram_ufs.c). */
+    bool has_td = false;
+    q4_tensor_desc_t embd_td;
+    memset(&embd_td, 0, sizeof(embd_td));
+
+    if (rm.tensor_count > 0ULL) {
+        if (rm.tensor_dir_off == 0ULL ||
+            rm.tensor_count > 65536ULL ||
+            rm.tensor_dir_off > file_bytes ||
+            rm.tensor_count > (file_bytes - rm.tensor_dir_off) / (uint64_t)sizeof(q4_tensor_desc_t)) {
+            close(fd);
+            if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+            return NULL;
+        }
+        q4_tensor_desc_t chunk[64];
+        uint64_t done = 0ULL;
+        while (done < rm.tensor_count) {
+            uint64_t take = rm.tensor_count - done;
+            if (take > 64ULL) take = 64ULL;
+            const uint64_t off = rm.tensor_dir_off + done * (uint64_t)sizeof(q4_tensor_desc_t);
+            const size_t bytes = (size_t)take * sizeof(q4_tensor_desc_t);
+            rc = hp_pread_full(fd, chunk, bytes, off);
+            hp_fadvise_dontneed(fd, off, (uint64_t)bytes);
+            if (rc != Q4_HOTPIN_OK) {
+                close(fd);
+                if (out_err) *out_err = rc;
+                return NULL;
+            }
+            for (uint64_t i = 0ULL; i < take; i++) {
+                if (chunk[i].tensor_id == Q4_TID_TOKEN_EMBD) {
+                    embd_td = chunk[i];
+                    has_td = true;
+                    if (chunk[i].layer_id == Q4_LAYER_GLOBAL) break;
+                }
+            }
+            if (has_td && embd_td.layer_id == Q4_LAYER_GLOBAL) break;
+            done += take;
+        }
     }
 
     q4_embed_hotpin_cfg_t cfg;
     q4_embed_hotpin_cfg_default(&cfg);
     cfg.vocab_size                 = rm.vocab_size;
     cfg.embd_dim                   = rm.hidden_size;
-    cfg.qtype                      = Q4_QT_BF16;
-    cfg.row_stride                 = (uint32_t)bf16_row;
     cfg.budget_bytes               = budget_bytes;
     cfg.retain_priority_for_regrow = retain_priority_for_regrow;
 
-    return q4_embed_hotpin_open_file(q4rm_path, rm.embd_data_off, NULL, &cfg, prio, out_err);
+    uint64_t data_off = 0ULL;
+    float *row_scales = NULL;
+
+    if (has_td) {
+        if (embd_td.n_dims >= 2u &&
+            ((embd_td.dims[0] != 0u && embd_td.dims[0] != rm.hidden_size) ||
+             (embd_td.dims[1] != 0u && embd_td.dims[1] != rm.vocab_size))) {
+            close(fd);
+            if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+            return NULL;
+        }
+
+        const uint64_t base_off = (embd_td.file_offset != 0ULL) ? embd_td.file_offset : rm.embd_data_off;
+        if (base_off == 0ULL || base_off >= file_bytes) {
+            close(fd);
+            if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+            return NULL;
+        }
+
+        const uint32_t qt = (uint32_t)embd_td.qtype;
+        if (embd_td.n_planes == 2u && (qt == Q4_QT_HVX_Q8_G64 || qt == Q4_QT_Q8_0)) {
+            /* V7 2-plane INT8 row layout: plane 0 = int8[V, D], plane 1 = per-row scales. */
+            const uint64_t p0_need = (uint64_t)rm.vocab_size * (uint64_t)rm.hidden_size;
+            if ((uint64_t)embd_td.plane_size[0] < p0_need) {
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+            if (embd_td.scale_dtype != Q4_SCALE_FP16 &&
+                embd_td.scale_dtype != Q4_SCALE_BF16 &&
+                embd_td.scale_dtype != Q4_SCALE_FP32) {
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+            const size_t sc_elem  = (embd_td.scale_dtype == Q4_SCALE_FP32) ? 4u : 2u;
+            const size_t sc_bytes = (size_t)rm.vocab_size * sc_elem;
+            if ((uint64_t)embd_td.plane_size[1] < (uint64_t)sc_bytes) {
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+            if (base_off > file_bytes - (uint64_t)embd_td.plane_off[0] ||
+                p0_need > file_bytes - (base_off + (uint64_t)embd_td.plane_off[0]) ||
+                base_off > file_bytes - (uint64_t)embd_td.plane_off[1] ||
+                (uint64_t)sc_bytes > file_bytes - (base_off + (uint64_t)embd_td.plane_off[1])) {
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+
+            const float exp_scale = (embd_td.scale_exp_bias != 0)
+                                  ? ldexpf(1.0f, -(int)embd_td.scale_exp_bias)
+                                  : 1.0f;
+            if (!isfinite(exp_scale) || exp_scale == 0.0f) {
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+
+            uint8_t *raw_sc = (uint8_t *)malloc(sc_bytes);
+            row_scales      = (float *)malloc((size_t)rm.vocab_size * sizeof(float));
+            if (!raw_sc || !row_scales) {
+                free(raw_sc);
+                free(row_scales);
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_OOM;
+                return NULL;
+            }
+
+            const uint64_t sc_off = base_off + (uint64_t)embd_td.plane_off[1];
+            rc = hp_pread_full(fd, raw_sc, sc_bytes, sc_off);
+            hp_fadvise_dontneed(fd, sc_off, (uint64_t)sc_bytes);
+            if (rc != Q4_HOTPIN_OK) {
+                free(raw_sc);
+                free(row_scales);
+                close(fd);
+                if (out_err) *out_err = rc;
+                return NULL;
+            }
+
+            bool ok_sc = true;
+            if (embd_td.scale_dtype == Q4_SCALE_FP32) {
+                for (uint32_t v = 0u; v < rm.vocab_size; v++) {
+                    float s = 0.0f;
+                    memcpy(&s, raw_sc + (size_t)v * 4u, 4u);
+                    float val = s * exp_scale;
+                    if (!isfinite(s) || !isfinite(val)) { ok_sc = false; break; }
+                    row_scales[v] = val;
+                }
+            } else if (embd_td.scale_dtype == Q4_SCALE_BF16) {
+                for (uint32_t v = 0u; v < rm.vocab_size; v++) {
+                    uint16_t b = hp_rd_u16_le(raw_sc + (size_t)v * 2u);
+                    if ((b & 0x7F80u) == 0x7F80u) { ok_sc = false; break; }
+                    float val = q4_hotpin_bf16_to_f32(b) * exp_scale;
+                    if (!isfinite(val)) { ok_sc = false; break; }
+                    row_scales[v] = val;
+                }
+            } else {
+                for (uint32_t v = 0u; v < rm.vocab_size; v++) {
+                    uint16_t h = hp_rd_u16_le(raw_sc + (size_t)v * 2u);
+                    if ((h & 0x7C00u) == 0x7C00u) { ok_sc = false; break; }
+                    float val = q4_hotpin_f16_to_f32(h) * exp_scale;
+                    if (!isfinite(val)) { ok_sc = false; break; }
+                    row_scales[v] = val;
+                }
+            }
+            free(raw_sc);
+            if (!ok_sc) {
+                free(row_scales);
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+
+            cfg.qtype      = qt;
+            cfg.row_stride = rm.hidden_size;
+            data_off       = base_off + (uint64_t)embd_td.plane_off[0];
+        } else if (embd_td.n_planes <= 1u && (qt == Q4_QT_BF16 || qt == Q4_QT_F16)) {
+            if (embd_td.scale_exp_bias != 0) {
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+            const uint32_t rb = rm.hidden_size * 2u;
+            const uint64_t need = (uint64_t)rm.vocab_size * (uint64_t)rb;
+            if (embd_td.byte_size != 0ULL && embd_td.byte_size < need) {
+                close(fd);
+                if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+                return NULL;
+            }
+            uint32_t stride = rb;
+            if (embd_td.byte_size >= need && (embd_td.byte_size % (uint64_t)rm.vocab_size) == 0ULL) {
+                uint64_t cand = embd_td.byte_size / (uint64_t)rm.vocab_size;
+                if (cand >= (uint64_t)rb && cand <= (uint64_t)rb + 4096ULL) {
+                    stride = (uint32_t)cand;
+                }
+            }
+            cfg.qtype      = qt;
+            cfg.row_stride = stride;
+            data_off       = base_off;
+        } else {
+            /* Fail closed on unsupported Q4_TID_TOKEN_EMBD qtypes (e.g. F32, FP8_E4M3)
+             * or invalid multi-plane / AoS configurations. */
+            close(fd);
+            if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+            return NULL;
+        }
+    } else {
+        /* Header-only fallback (rm.tensor_count == 0 or no Q4_TID_TOKEN_EMBD entry):
+         * requires packed BF16 embd_data_off / embd_data_bytes. */
+        const uint64_t bf16_row = (uint64_t)rm.hidden_size * 2ULL;
+        if (rm.embd_data_off == 0ULL ||
+            rm.embd_data_bytes < (uint64_t)rm.vocab_size * bf16_row) {
+            close(fd);
+            if (out_err) *out_err = Q4_HOTPIN_ERR_FORMAT;
+            return NULL;
+        }
+        cfg.qtype      = Q4_QT_BF16;
+        cfg.row_stride = (uint32_t)bf16_row;
+        data_off       = rm.embd_data_off;
+    }
+
+    close(fd);
+    q4_embed_hotpin_t *eh = q4_embed_hotpin_open_file(
+        q4rm_path, data_off, row_scales, &cfg, prio, out_err);
+    free(row_scales);
+    return eh;
 }
 
 q4_embed_hotpin_t *q4_embed_hotpin_create_empty(const q4_embed_hotpin_cfg_t *cfg, int *out_err) {
