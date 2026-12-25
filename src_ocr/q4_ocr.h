@@ -113,6 +113,121 @@ typedef enum q4_ocr_act {
 typedef struct q4_ocr_engine q4_ocr_engine_t;
 
 /* =========================================================================
+ * Q4OCR001 Binary Container ABI & Pure Header/Descriptor Validators
+ * ========================================================================= */
+
+#define Q4OCR_MAGIC_STR          "Q4OCR001"
+#define Q4OCR_VERSION_1          1u
+#define Q4OCR_FLAG_HAS_READER    (1u << 0)
+#define Q4OCR_FLAG_HAS_DBNET     (1u << 1)
+#define Q4OCR_FLAG_HAS_SHA256    (1u << 2)
+#define Q4OCR_SHA256_BYTES       32u
+
+#define Q4OCR_DTYPE_FP32         0u
+#define Q4OCR_DTYPE_Q8_ROW       1u
+
+#define Q4OCR_DB_CONV2D          1u
+#define Q4OCR_DB_CONV_TRANSPOSE  2u
+#define Q4OCR_DB_GAP             3u
+#define Q4OCR_DB_MUL_CH          4u
+#define Q4OCR_DB_ADD             5u
+#define Q4OCR_DB_RESIZE_NEAREST  6u
+#define Q4OCR_DB_CONCAT          7u
+
+typedef struct q4ocr_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint64_t total_file_bytes;
+
+    uint32_t line_height;
+    uint32_t max_width;
+    uint32_t pad_right;
+    uint32_t d_model;
+    uint32_t n_heads;
+    uint32_t n_layers;
+    uint32_t ffn_dim;
+    uint32_t n_classes;
+    uint32_t pos_kernel;
+    float    ln_eps;
+
+    uint32_t db_long_side;
+    float    db_threshold;
+    float    db_box_threshold;
+    float    db_unclip_ratio;
+    uint32_t db_min_size;
+    uint32_t db_max_candidates;
+    float    db_mean[3];
+    float    db_std[3];
+    uint32_t db_num_slots;
+    uint32_t db_output_slot;
+
+    uint64_t alphabet_offset;
+    uint32_t alphabet_bytes;
+    uint32_t alphabet_count;
+
+    uint64_t tensors_offset;
+    uint32_t tensor_count;
+    uint32_t reserved0;
+
+    uint64_t db_ops_offset;
+    uint32_t db_op_count;
+    uint32_t reserved1;
+
+    uint64_t payload_offset;
+    uint64_t payload_bytes;
+
+    char     model_version[32];
+    uint8_t  reserved2[40];
+} q4ocr_header_t;
+
+typedef struct q4ocr_tensor_desc {
+    char     name[64];
+    uint32_t dtype;
+    uint32_t ndim;
+    uint32_t shape[4];
+    uint64_t data_off;
+    uint64_t data_bytes;
+    uint64_t scale_off;
+    uint64_t scale_bytes;
+    uint32_t reserved[2];
+} q4ocr_tensor_desc_t;
+
+typedef struct q4ocr_db_op {
+    uint8_t  opcode;
+    uint8_t  act;
+    uint8_t  n_inputs;
+    uint8_t  scale;
+    uint16_t out_slot;
+    uint16_t groups;
+    uint16_t in_slots[4];
+    int32_t  w_idx;
+    int32_t  b_idx;
+    uint16_t kh;
+    uint16_t kw;
+    uint16_t sh;
+    uint16_t sw;
+    uint16_t pad_h;
+    uint16_t pad_w;
+    uint16_t in_c;
+    uint16_t out_c;
+    float    act_p0;
+    float    act_p1;
+    uint32_t free_mask;
+    uint32_t reserved[3];
+} q4ocr_db_op_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(q4ocr_header_t) == 256, "q4ocr_header_t must be 256 bytes");
+_Static_assert(sizeof(q4ocr_tensor_desc_t) == 128, "q4ocr_tensor_desc_t must be 128 bytes");
+_Static_assert(sizeof(q4ocr_db_op_t) == 64, "q4ocr_db_op_t must be 64 bytes");
+#endif
+
+int q4_ocr_validate_header(const q4ocr_header_t *hdr, uint64_t file_size);
+int q4_ocr_validate_tensor_desc(const q4ocr_tensor_desc_t *td, uint64_t body_end);
+int q4_ocr_validate_db_op(const q4ocr_db_op_t *op, uint32_t db_num_slots, uint32_t n_tensors);
+
+/* =========================================================================
  * Public Engine Lifecycle & Recognition API
  * ========================================================================= */
 

@@ -2165,6 +2165,52 @@ char          *q4_build_sibling_kv_spill_path(const char *model_path);
 #define Q4_STATE_CACHE_MIN_MB  64u
 #define Q4_STATE_CACHE_MAX_MB  16384u
 
+typedef struct q4_pc_hdr {
+    uint32_t magic;                 /* Q4_MAGIC_PREFIX_CACHE ("Q4PC") or Q4_MAGIC_STATE_V2 ("Q4ST") */
+    uint32_t version;               /* Q4_PREFIX_CACHE_VER or Q4_STATE_V2_VER */
+    uint32_t header_bytes;          /* 4096 */
+    uint32_t anchor_kind;           /* q4_pc_anchor_kind_t */
+    uint32_t n_tokens;
+    uint32_t kv_format;
+    uint32_t gdn_state_dtype;
+    uint32_t seq_len;
+    uint32_t mtp_seq_len;
+    uint32_t df_ctx_len;
+    uint32_t df_epoch;
+    uint32_t reserved0;
+    int32_t  ngram_window[3];       /* [t_{n-3}, t_{n-2}, t_{n-1}], -1 if OOB */
+    int32_t  reserved1;
+    uint64_t kv_bytes;
+    uint64_t gdn_s_bytes;
+    uint64_t gdn_conv_bytes;
+    uint64_t ple_conv_bytes;
+    uint64_t aux_bytes;
+    uint64_t created_ns;
+    uint8_t  model_fp_sha256[32];
+    uint8_t  prefix_sha256[32];
+    uint8_t  payload_sha256[32];    /* SHA-256 over 6 x 32B section SHA-256 digests */
+    uint32_t has_rng;               /* B11 (#134): 1 if rng_state[0..3] valid */
+    uint32_t rng_pad;
+    uint64_t rng_state[4];          /* B11 (#134): xoshiro256** sampler PRNG snapshot */
+    uint8_t  moe_top_k;             /* @248 (#379): 0 => legacy 8, else 1..16 */
+    uint8_t  moe_k_train;           /* @249 (#379): 0 => legacy 8, else 1..16 */
+    uint8_t  moe_norm_cal;          /* @250 (#379): Q4_MOE_CAL_OFF (0) | TOKEN_ALPHA (1) */
+    uint8_t  reserved[4096 - 251];
+} q4_pc_hdr_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(q4_pc_hdr_t) == 4096, "q4_pc_hdr_t must be 4096 bytes");
+_Static_assert(offsetof(q4_pc_hdr_t, moe_top_k) == 248, "q4_pc_hdr_t moe_top_k offset must be 248");
+_Static_assert(offsetof(q4_pc_hdr_t, moe_k_train) == 249, "q4_pc_hdr_t moe_k_train offset must be 249");
+_Static_assert(offsetof(q4_pc_hdr_t, moe_norm_cal) == 250, "q4_pc_hdr_t moe_norm_cal offset must be 250");
+#endif
+
+/* Overflow-safe .q4pc (v1) / .q4state (v2) header & 6-section bounds validator */
+bool q4_pc_validate_header(const q4_pc_hdr_t *h,
+                           uint64_t fsize,
+                           bool exact_match,
+                           bool *out_is_v2);
+
 typedef enum q4_pc_anchor_kind {
     Q4_PC_ANCHOR_EXACT      = 0,
     Q4_PC_ANCHOR_PRE_THINK  = 1, /* Interior anchor immediately before <think> */
