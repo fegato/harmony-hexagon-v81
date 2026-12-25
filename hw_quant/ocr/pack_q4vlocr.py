@@ -430,6 +430,17 @@ def decode_tok_table(raw: bytes | memoryview) -> list[bytes]:
     return [bytes(blob[int(offsets[i]) : int(offsets[i + 1])]) for i in range(count)]
 
 
+def _decode_gpt2_piece(piece: str, u2b: Mapping[str, int]) -> bytes:
+    out = bytearray()
+    for ch in piece:
+        b = u2b.get(ch)
+        if b is not None:
+            out.append(b)
+        else:
+            out.extend(ch.encode("utf-8"))
+    return bytes(out)
+
+
 def load_tok_pieces_from_vocab_json(vocab_json_path: Path, vocab_size: int) -> list[bytes]:
     """Load decoded byte pieces from a HuggingFace Qwen2/Qwen3.5 `vocab.json`."""
     raw_map: dict[str, int] = json.loads(Path(vocab_json_path).read_text(encoding="utf-8"))
@@ -437,14 +448,61 @@ def load_tok_pieces_from_vocab_json(vocab_json_path: Path, vocab_size: int) -> l
     pieces: list[bytes] = [b""] * vocab_size
     for piece, tid in raw_map.items():
         if isinstance(tid, int) and 0 <= tid < vocab_size:
-            out = bytearray()
-            for ch in piece:
-                b = u2b.get(ch)
-                if b is not None:
-                    out.append(b)
-                else:
-                    out.extend(ch.encode("utf-8"))
-            pieces[tid] = bytes(out)
+            pieces[tid] = _decode_gpt2_piece(piece, u2b)
+    return pieces
+
+
+def load_tok_pieces_from_hf_dir(model_dir: Path, vocab_size: int) -> list[bytes] | None:
+    """Load decoded byte pieces from `vocab.json` OR `tokenizer.json` + `added_tokens`."""
+    model_dir = Path(model_dir)
+    vocab_json = model_dir / "vocab.json"
+    tok_json = model_dir / "tokenizer.json"
+    added_json = model_dir / "added_tokens.json"
+    tok_cfg_json = model_dir / "tokenizer_config.json"
+
+    if not vocab_json.is_file() and not tok_json.is_file():
+        return None
+
+    u2b = _build_gpt2_u2b()
+    pieces: list[bytes] = [b""] * vocab_size
+
+    if vocab_json.is_file():
+        pieces = load_tok_pieces_from_vocab_json(vocab_json, vocab_size)
+    elif tok_json.is_file():
+        tj = json.loads(tok_json.read_text(encoding="utf-8"))
+        vocab_map = (tj.get("model") or {}).get("vocab")
+        if isinstance(vocab_map, dict):
+            for piece, tid in vocab_map.items():
+                if isinstance(tid, int) and 0 <= tid < vocab_size:
+                    pieces[tid] = _decode_gpt2_piece(str(piece), u2b)
+
+    # Overlay added_tokens from tokenizer.json, added_tokens.json, tokenizer_config.json
+    if tok_json.is_file():
+        tj = json.loads(tok_json.read_text(encoding="utf-8"))
+        for entry in tj.get("added_tokens") or []:
+            if isinstance(entry, dict):
+                tid = entry.get("id")
+                content = entry.get("content")
+                if isinstance(tid, int) and isinstance(content, str) and 0 <= tid < vocab_size:
+                    pieces[tid] = content.encode("utf-8")
+    if added_json.is_file():
+        amap = json.loads(added_json.read_text(encoding="utf-8"))
+        if isinstance(amap, dict):
+            for content, tid in amap.items():
+                if isinstance(tid, int) and 0 <= tid < vocab_size:
+                    pieces[tid] = str(content).encode("utf-8")
+    if tok_cfg_json.is_file():
+        tc = json.loads(tok_cfg_json.read_text(encoding="utf-8"))
+        dec = tc.get("added_tokens_decoder")
+        if isinstance(dec, dict):
+            for tid_s, entry in dec.items():
+                if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                    try:
+                        tid = int(tid_s)
+                    except ValueError:
+                        continue
+                    if 0 <= tid < vocab_size and not pieces[tid]:
+                        pieces[tid] = entry["content"].encode("utf-8")
     return pieces
 
 
@@ -1592,8 +1650,8 @@ def pack_hf_to_q4vlocr(
                 _add(llm_out, Q4_VLOCR_ROLE_LLM_GQA_K_NORM, l, Q4_VLOCR_QT_F32, _norm(f"{ap}k_norm.weight"), HD, 1, f"llm.L{l}.gqa_kn", dims=(HD,))
 
     tok_pieces: list[bytes] | None = None
-    if embed_tok_table and (model_dir / "vocab.json").is_file():
-        tok_pieces = load_tok_pieces_from_vocab_json(model_dir / "vocab.json", V)
+    if embed_tok_table:
+        tok_pieces = load_tok_pieces_from_hf_dir(model_dir, V)
 
     if arch_name is None:
         if cfg["model_family"] == Q4_VLOCR_FAMILY_NUQTA_ARABIC:

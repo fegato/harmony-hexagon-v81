@@ -328,11 +328,17 @@ typedef struct q4_vlocr_opts {
     bool     kv_fp16;              /* default true (compact FP16 KV cache) */
 } q4_vlocr_opts_t;
 
+#define Q4_VLOCR_IM_END_TOKEN_ID     248046
+#define Q4_VLOCR_MAX_STOP_TOKENS     8u
+
 typedef struct q4_vlocr_gen_opts {
     uint32_t max_new_tokens;       /* default 1024 */
     uint32_t rep_guard_max_period; /* max cycle period checked (default 32, 0 disables) */
     uint32_t rep_guard_min_repeats;/* stop after N consecutive repeats (default 4) */
     bool     stop_on_eos;          /* default true */
+    bool     stop_on_im_end;       /* default true (stops on Qwen3.5 <|im_end|> 248046) */
+    uint32_t n_stop_tokens;        /* optional extra stop token count (<= Q4_VLOCR_MAX_STOP_TOKENS) */
+    int32_t  stop_token_ids[Q4_VLOCR_MAX_STOP_TOKENS];
 } q4_vlocr_gen_opts_t;
 
 /* Streaming token callback: return 0 to continue, non-zero to abort generation cleanly. */

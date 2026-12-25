@@ -159,6 +159,25 @@ class TestPackQ4VLOCR(unittest.TestCase):
         for cp in ("\u0670", "\u0671", "\u06d6", "\u06d7", "\u06da", "\u06dd", "\u0651\u064e"):
             self.assertIn(cp, dec_str)
 
+        # Fallback loader when vocab.json is absent: tokenizer.json + added_tokens
+        with tempfile.TemporaryDirectory(prefix="q4vlocr_tok_") as td:
+            tdp = Path(td)
+            tok_json = {
+                "model": {"vocab": {"hello": 0, "\u0120world": 1}},
+                "added_tokens": [
+                    {"id": 2, "content": "<|im_end|>"},
+                    {"id": 3, "content": "\u0628\u0650\u0633\u0652\u0645\u0650"},
+                ],
+            }
+            (tdp / "tokenizer.json").write_text(json.dumps(tok_json), encoding="utf-8")
+            loaded = packer.load_tok_pieces_from_hf_dir(tdp, 4)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded[0], b"hello")
+            self.assertEqual(loaded[1], b" world")
+            self.assertEqual(loaded[2], b"<|im_end|>")
+            self.assertEqual(loaded[3].decode("utf-8"), "\u0628\u0650\u0633\u0652\u0645\u0650")
+
     def test_pack_ovisocr3_24l_nuqta_26l_and_c11_roundtrip(self) -> None:
         c_info = _find_vlocr_c_bin()
         with tempfile.TemporaryDirectory(prefix="q4vlocr_test_") as td:

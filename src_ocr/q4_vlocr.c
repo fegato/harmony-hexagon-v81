@@ -340,20 +340,22 @@ int q4_vlocr_validate_header(const q4_vlocr_header_t *hdr, uint64_t file_size) {
         if (hdr->pad[i] != 0u) return Q4_VLOCR_ERR_FORMAT;
     }
 
-    /* ViT geometry invariants */
+    /* ViT geometry invariants (with strict upper bounds & overflow guards) */
     if (hdr->vit_depth == 0u || hdr->vit_depth > Q4_VLOCR_MAX_VIT_LAYERS ||
-        hdr->vit_hidden_size == 0u || hdr->vit_num_heads == 0u ||
-        hdr->vit_head_dim == 0u || (hdr->vit_head_dim % 4u) != 0u ||
+        hdr->vit_hidden_size == 0u || hdr->vit_hidden_size > 8192u ||
+        hdr->vit_num_heads == 0u || hdr->vit_num_heads > 128u ||
+        hdr->vit_head_dim == 0u || hdr->vit_head_dim > 512u ||
+        (hdr->vit_head_dim % 4u) != 0u ||
         (uint64_t)hdr->vit_num_heads * (uint64_t)hdr->vit_head_dim != (uint64_t)hdr->vit_hidden_size ||
-        hdr->vit_intermediate_size == 0u ||
+        hdr->vit_intermediate_size == 0u || hdr->vit_intermediate_size > 32768u ||
         hdr->vit_in_channels != 3u ||
         hdr->vit_patch_size == 0u || hdr->vit_patch_size > 64u ||
         (hdr->vit_temporal_patch != 1u && hdr->vit_temporal_patch != 2u) ||
         hdr->vit_spatial_merge != 2u ||
         hdr->vit_pos_grid_size == 0u || hdr->vit_pos_grid_size > 512u ||
         (uint64_t)hdr->vit_pos_grid_size * (uint64_t)hdr->vit_pos_grid_size != (uint64_t)hdr->vit_num_pos_embed ||
-        hdr->vit_merger_hidden_size == 0u ||
-        hdr->vit_out_hidden_size == 0u ||
+        hdr->vit_merger_hidden_size == 0u || hdr->vit_merger_hidden_size > 32768u ||
+        hdr->vit_out_hidden_size == 0u || hdr->vit_out_hidden_size > 16384u ||
         hdr->vit_out_hidden_size != hdr->llm_hidden_size ||
         !vl_f32_isfinite(hdr->vit_norm_eps) || hdr->vit_norm_eps < 0.0f ||
         !vl_f32_isfinite(hdr->vit_rope_theta) || hdr->vit_rope_theta <= 1.0f) {
@@ -367,23 +369,46 @@ int q4_vlocr_validate_header(const q4_vlocr_header_t *hdr, uint64_t file_size) {
         }
     }
 
-    /* LLM geometry invariants */
+    /* LLM geometry invariants (strict upper bounds & checked uint64_t products) */
     if (hdr->llm_num_layers == 0u || hdr->llm_num_layers > Q4_VLOCR_MAX_LLM_LAYERS ||
         hdr->llm_hidden_size == 0u || hdr->llm_hidden_size > 16384u ||
-        hdr->llm_intermediate_size == 0u ||
-        hdr->vocab_size == 0u || hdr->pruned_vocab_size == 0u ||
+        hdr->llm_intermediate_size == 0u || hdr->llm_intermediate_size > 65536u ||
+        hdr->vocab_size == 0u || hdr->vocab_size > 1048576u ||
+        hdr->pruned_vocab_size == 0u ||
         hdr->pruned_vocab_size > hdr->vocab_size ||
-        hdr->gqa_q_heads == 0u || hdr->gqa_kv_heads == 0u ||
+        hdr->gqa_q_heads == 0u || hdr->gqa_q_heads > 128u ||
+        hdr->gqa_kv_heads == 0u || hdr->gqa_kv_heads > 128u ||
         (hdr->gqa_q_heads % hdr->gqa_kv_heads) != 0u ||
         hdr->gqa_head_dim < 4u || hdr->gqa_head_dim > 1024u ||
         hdr->rope_rot_dim < 2u || hdr->rope_rot_dim > hdr->gqa_head_dim ||
         (hdr->rope_rot_dim & 1u) != 0u ||
         !vl_f32_isfinite(hdr->llm_rope_theta) || hdr->llm_rope_theta <= 1.0f ||
         !vl_f32_isfinite(hdr->llm_rms_norm_eps) || hdr->llm_rms_norm_eps < 0.0f ||
-        hdr->gdn_k_heads == 0u || hdr->gdn_v_heads == 0u ||
-        hdr->gdn_k_dim == 0u || hdr->gdn_v_dim == 0u ||
+        hdr->gdn_k_heads == 0u || hdr->gdn_k_heads > 128u ||
+        hdr->gdn_v_heads == 0u || hdr->gdn_v_heads > 128u ||
+        hdr->gdn_k_dim == 0u || hdr->gdn_k_dim > 512u ||
+        hdr->gdn_v_dim == 0u || hdr->gdn_v_dim > 512u ||
         hdr->gdn_conv_kernel == 0u || hdr->gdn_conv_kernel > 16u) {
         return Q4_VLOCR_ERR_FORMAT;
+    }
+    {
+        const uint64_t gdn_qdim64 = (uint64_t)hdr->gdn_k_heads * (uint64_t)hdr->gdn_k_dim;
+        const uint64_t gdn_vdim64 = (uint64_t)hdr->gdn_v_heads * (uint64_t)hdr->gdn_v_dim;
+        const uint64_t c_ssm64    = 2ULL * gdn_qdim64 + gdn_vdim64;
+        const uint64_t smat64     = (uint64_t)hdr->gdn_v_heads * (uint64_t)hdr->gdn_k_dim * (uint64_t)hdr->gdn_v_dim;
+        const uint64_t hist64     = c_ssm64 * (uint64_t)(hdr->gdn_conv_kernel > 1u ? (hdr->gdn_conv_kernel - 1u) : 1u);
+        const uint64_t q_mult     = ((hdr->flags & Q4_VLOCR_FLAG_GQA_GATED) != 0u) ? 2ULL : 1ULL;
+        const uint64_t q_rows64   = (uint64_t)hdr->gqa_q_heads * (uint64_t)hdr->gqa_head_dim * q_mult;
+        const uint64_t kv_tok64   = (uint64_t)hdr->gqa_kv_heads * (uint64_t)hdr->gqa_head_dim;
+        if (gdn_qdim64 == 0ULL || gdn_qdim64 > 65536ULL ||
+            gdn_vdim64 == 0ULL || gdn_vdim64 > 65536ULL ||
+            c_ssm64 == 0ULL || c_ssm64 > 196608ULL ||
+            smat64 == 0ULL || smat64 > (64ULL * 1024ULL * 1024ULL) ||
+            hist64 > (64ULL * 1024ULL * 1024ULL) ||
+            q_rows64 == 0ULL || q_rows64 > 65536ULL ||
+            kv_tok64 == 0ULL || kv_tok64 > 65536ULL) {
+            return Q4_VLOCR_ERR_FORMAT;
+        }
     }
     const uint64_t mrope_sum = (uint64_t)hdr->mrope_section[0] +
                                (uint64_t)hdr->mrope_section[1] +
@@ -492,6 +517,10 @@ static inline float vl_softplus(float x) {
 static inline float vl_gelu_tanh(float z) {
     const float k = 0.7978845608028654f;
     return 0.5f * z * (1.0f + tanhf(k * z * (1.0f + 0.044715f * z * z)));
+}
+
+static inline float vl_gelu_erf(float z) {
+    return 0.5f * z * (1.0f + erff(z * 0.7071067811865475f));
 }
 
 static void vl_rmsnorm(const float *x, const float *w, float *y,
@@ -752,6 +781,12 @@ static float vl_dot_row_f32(uint32_t qtype, const uint8_t *w_base,
     }
 }
 
+enum {
+    VL_ACT_NONE      = 0u,
+    VL_ACT_GELU_TANH = 1u,
+    VL_ACT_GELU_ERF  = 2u
+};
+
 typedef struct vl_linear_job {
     const float   *X;       /* [M, K] */
     const uint8_t *W;       /* [N, K] quantized */
@@ -762,7 +797,7 @@ typedef struct vl_linear_job {
     uint32_t       N;
     uint32_t       K;
     bool           accum;
-    bool           do_gelu_tanh;
+    uint8_t        act_mode;
 } vl_linear_job_t;
 
 static void vl_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
@@ -775,7 +810,8 @@ static void vl_linear_worker(void *arg, uint32_t tid, uint32_t n_threads) {
         const float b = j->bias ? j->bias[n] : 0.0f;
         for (uint32_t m = 0u; m < j->M; m++) {
             float v = vl_dot_row_f32(j->qtype, j->W, n, j->N, j->K, j->X + (size_t)m * j->K) + b;
-            if (j->do_gelu_tanh) v = vl_gelu_tanh(v);
+            if (j->act_mode == VL_ACT_GELU_TANH) v = vl_gelu_tanh(v);
+            else if (j->act_mode == VL_ACT_GELU_ERF) v = vl_gelu_erf(v);
             float *dst = j->Y + (size_t)m * j->N + n;
             *dst = j->accum ? (*dst + v) : v;
         }
@@ -788,18 +824,18 @@ static void vl_linear_mt(q4_ocr_tpool_t *pool,
                          const float *bias_opt,
                          float *Y,
                          uint32_t M, uint32_t N, uint32_t K,
-                         bool accum, bool do_gelu_tanh) {
+                         bool accum, uint8_t act_mode) {
     vl_linear_job_t job;
-    job.X            = X;
-    job.W            = W;
-    job.bias         = bias_opt;
-    job.Y            = Y;
-    job.qtype        = qtype;
-    job.M            = M;
-    job.N            = N;
-    job.K            = K;
-    job.accum        = accum;
-    job.do_gelu_tanh = do_gelu_tanh;
+    job.X        = X;
+    job.W        = W;
+    job.bias     = bias_opt;
+    job.Y        = Y;
+    job.qtype    = qtype;
+    job.M        = M;
+    job.N        = N;
+    job.K        = K;
+    job.accum    = accum;
+    job.act_mode = act_mode;
 
     if (pool && N >= 16u && (uint64_t)M * (uint64_t)N * (uint64_t)K >= 32768ULL) {
         q4_ocr_tpool_run(pool, N, vl_linear_worker, &job);
@@ -1014,32 +1050,91 @@ static int vl_validate_vit_schema(const q4_vlocr_header_t *h,
     const q4_vlocr_tensor_desc_t *_td = vl_find_desc(dir, cnt, (role), (lid)); \
     if (!_td || _td->rows != (r) || _td->cols != (c)) return Q4_VLOCR_ERR_FORMAT; \
 } while (0)
+#define VL_REQ_V1D(role, lid, r) do { \
+    const q4_vlocr_tensor_desc_t *_td = vl_find_desc(dir, cnt, (role), (lid)); \
+    if (!_td || _td->rows != (r) || _td->cols != 1u || \
+        (_td->qtype != Q4_VLOCR_QT_F32 && _td->qtype != Q4_VLOCR_QT_F16)) \
+        return Q4_VLOCR_ERR_FORMAT; \
+} while (0)
 
     VL_REQ_V(Q4_VLOCR_ROLE_VIT_PATCH_W, -1, D, PK);
-    VL_REQ_V(Q4_VLOCR_ROLE_VIT_PATCH_B, -1, D, 1u);
+    VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_PATCH_B, -1, D);
     VL_REQ_V(Q4_VLOCR_ROLE_VIT_POS_W,   -1, h->vit_num_pos_embed, D);
     for (uint32_t l = 0u; l < h->vit_depth; l++) {
         const int32_t lid = (int32_t)l;
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_NORM1_W, lid, D, 1u);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_NORM1_B, lid, D, 1u);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_QKV_W,   lid, 3u * D, D);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_QKV_B,   lid, 3u * D, 1u);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_PROJ_W,  lid, D, D);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_PROJ_B,  lid, D, 1u);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_NORM2_W, lid, D, 1u);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_NORM2_B, lid, D, 1u);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_FC1_W,   lid, FFN, D);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_FC1_B,   lid, FFN, 1u);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_FC2_W,   lid, D, FFN);
-        VL_REQ_V(Q4_VLOCR_ROLE_VIT_FC2_B,   lid, D, 1u);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_NORM1_W, lid, D);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_NORM1_B, lid, D);
+        VL_REQ_V(Q4_VLOCR_ROLE_VIT_QKV_W,     lid, 3u * D, D);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_QKV_B,   lid, 3u * D);
+        VL_REQ_V(Q4_VLOCR_ROLE_VIT_PROJ_W,    lid, D, D);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_PROJ_B,  lid, D);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_NORM2_W, lid, D);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_NORM2_B, lid, D);
+        VL_REQ_V(Q4_VLOCR_ROLE_VIT_FC1_W,     lid, FFN, D);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_FC1_B,   lid, FFN);
+        VL_REQ_V(Q4_VLOCR_ROLE_VIT_FC2_W,     lid, D, FFN);
+        VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_FC2_B,   lid, D);
     }
-    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_NORM_W, -1, MN, 1u);
-    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_NORM_B, -1, MN, 1u);
-    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_FC1_W,  -1, MH, MI);
-    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_FC1_B,  -1, MH, 1u);
-    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_FC2_W,  -1, DO, MH);
-    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_FC2_B,  -1, DO, 1u);
+    VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_M_NORM_W, -1, MN);
+    VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_M_NORM_B, -1, MN);
+    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_FC1_W,    -1, MH, MI);
+    VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_M_FC1_B,  -1, MH);
+    VL_REQ_V(Q4_VLOCR_ROLE_VIT_M_FC2_W,    -1, DO, MH);
+    VL_REQ_V1D(Q4_VLOCR_ROLE_VIT_M_FC2_B,  -1, DO);
+#undef VL_REQ_V1D
 #undef VL_REQ_V
+    return Q4_VLOCR_OK;
+}
+
+static uint32_t vl_crc32_update(uint32_t crc_state, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t c = crc_state;
+    for (size_t i = 0u; i < len; i++) {
+        c ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            c = (c >> 1u) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
+        }
+    }
+    return c;
+}
+
+static int vl_verify_dir_crc32_mapped(const q4_vlocr_tensor_desc_t *dir,
+                                      uint32_t count,
+                                      const uint8_t *sec_base,
+                                      uint64_t sec_off) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const q4_vlocr_tensor_desc_t *td = &dir[i];
+        const uint8_t *ptr = sec_base + (size_t)(td->file_offset - sec_off);
+        const uint32_t calc = q4_vlocr_crc32(ptr, (size_t)td->byte_size);
+        if (calc != td->crc32) return Q4_VLOCR_ERR_INTEGRITY;
+    }
+    return Q4_VLOCR_OK;
+}
+
+static int vl_verify_dir_crc32_streaming(int fd,
+                                         const q4_vlocr_tensor_desc_t *dir,
+                                         uint32_t count) {
+    const size_t chunk_sz = 256u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(chunk_sz);
+    if (!buf) return Q4_VLOCR_ERR_OOM;
+    for (uint32_t i = 0u; i < count; i++) {
+        const q4_vlocr_tensor_desc_t *td = &dir[i];
+        uint32_t st = 0xFFFFFFFFu;
+        uint64_t done = 0ULL;
+        while (done < td->byte_size) {
+            const uint64_t rem = td->byte_size - done;
+            const size_t take = (rem < (uint64_t)chunk_sz) ? (size_t)rem : chunk_sz;
+            int rc = vl_pread_exact(fd, buf, take, td->file_offset + done);
+            if (rc != Q4_VLOCR_OK) { free(buf); return rc; }
+            st = vl_crc32_update(st, buf, take);
+            done += (uint64_t)take;
+        }
+        if ((st ^ 0xFFFFFFFFu) != td->crc32) {
+            free(buf);
+            return Q4_VLOCR_ERR_INTEGRITY;
+        }
+    }
+    free(buf);
     return Q4_VLOCR_OK;
 }
 
@@ -1067,6 +1162,8 @@ void q4_vlocr_gen_opts_default(q4_vlocr_gen_opts_t *gopts) {
     gopts->rep_guard_max_period  = 32u;
     gopts->rep_guard_min_repeats = 4u;
     gopts->stop_on_eos           = true;
+    gopts->stop_on_im_end        = true;
+    gopts->n_stop_tokens         = 0u;
 }
 
 int q4_vlocr_open(const char *q4vo_path,
@@ -1225,6 +1322,19 @@ int q4_vlocr_open(const char *q4vo_path,
     if (rc != Q4_VLOCR_OK) { q4_vlocr_close(eng); return rc; }
     eng->stats.llm_mapped_bytes = eng->hdr.llm_data_bytes;
     eng->stats.vit_mapped_bytes = 0ULL;
+
+    /* 7b. Optional per-tensor IEEE CRC32 check (fail-closed if requested) */
+    if (eng->opts.verify_tensor_crc32) {
+        if ((eng->hdr.flags & Q4_VLOCR_FLAG_HAS_TENSOR_CRC32) == 0u) {
+            q4_vlocr_close(eng);
+            return Q4_VLOCR_ERR_INTEGRITY;
+        }
+        rc = vl_verify_dir_crc32_mapped(eng->llm_dir, eng->hdr.llm_tensor_count,
+                                        eng->llm_map.data, eng->hdr.llm_data_off);
+        if (rc != Q4_VLOCR_OK) { q4_vlocr_close(eng); return rc; }
+        rc = vl_verify_dir_crc32_streaming(fd, eng->vit_dir, eng->hdr.vit_tensor_count);
+        if (rc != Q4_VLOCR_OK) { q4_vlocr_close(eng); return rc; }
+    }
 
     /* 8. Bind LLM global & per-layer weights driven strictly by gqa_layer_mask */
     const q4_vlocr_header_t *h = &eng->hdr;
@@ -1713,7 +1823,10 @@ static void vl_vit_flash_attn_worker(void *arg, uint32_t tid, uint32_t n_threads
 static bool vl_load_vit_vec(const uint8_t *vit_base, uint64_t vit_off,
                             const q4_vlocr_tensor_desc_t *td,
                             uint32_t len, float *dst) {
-    if (!td || td->rows != len || td->cols != 1u) return false;
+    if (!td || td->rows != len || td->cols != 1u ||
+        (td->qtype != Q4_VLOCR_QT_F32 && td->qtype != Q4_VLOCR_QT_F16)) {
+        return false;
+    }
     const uint8_t *src = vit_base + (size_t)(td->file_offset - vit_off);
     return vl_dequant_row(td->qtype, src, 0u, 1u, len, dst) == Q4_VLOCR_OK;
 }
@@ -1764,6 +1877,16 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
     rc = vl_mmap_section(eng->fd, h->vit_data_off, (size_t)h->vit_data_bytes, &vit_map);
     if (rc != Q4_VLOCR_OK) return rc;
     eng->stats.vit_mapped_bytes = h->vit_data_bytes;
+    if (eng->opts.verify_tensor_crc32) {
+        if ((h->flags & Q4_VLOCR_FLAG_HAS_TENSOR_CRC32) == 0u ||
+            vl_verify_dir_crc32_mapped(eng->vit_dir, h->vit_tensor_count,
+                                       vit_map.data, h->vit_data_off) != Q4_VLOCR_OK) {
+            vl_munmap_section(&vit_map);
+            eng->stats.vit_mapped_bytes = 0ULL;
+            eng->stats.vit_unmap_count += 1u;
+            return Q4_VLOCR_ERR_INTEGRITY;
+        }
+    }
 
     uint8_t  *res_rgb = (uint8_t *)malloc((size_t)rw * rh * 3u);
     float    *p_col   = (float *)malloc((size_t)N * K_still * sizeof(float));
@@ -1870,7 +1993,7 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
         goto done;
     }
     vl_linear_mt(eng->pool, p_col, Q4_VLOCR_QT_F32, (const uint8_t *)w_still,
-                 bias_b, x, N, D, K_still, false, false);
+                 bias_b, x, N, D, K_still, false, VL_ACT_NONE);
     free(p_col);   p_col   = NULL;
     free(w_still); w_still = NULL;
 
@@ -1966,7 +2089,7 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
         vl_layernorm_rows(x, nw_b, nb_b, hbuf, N, D, h->vit_norm_eps);
         vl_linear_mt(eng->pool, hbuf, qkvw->qtype,
                      vit_map.data + (size_t)(qkvw->file_offset - h->vit_data_off),
-                     bias_b, qkv, N, 3u * D, D, false, false);
+                     bias_b, qkv, N, 3u * D, D, false, VL_ACT_NONE);
 
         /* Apply 2D NeoX RoPE in-place to Q [0..D-1] and K [D..2D-1] */
         for (uint32_t t = 0u; t < N; t++) {
@@ -2001,7 +2124,7 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
         }
         vl_linear_mt(eng->pool, hbuf, prjw->qtype,
                      vit_map.data + (size_t)(prjw->file_offset - h->vit_data_off),
-                     bias_b, x, N, D, D, true, false);
+                     bias_b, x, N, D, D, true, VL_ACT_NONE);
 
         /* MLP: LayerNorm -> fc1 + gelu_pytorch_tanh -> fc2 + residual */
         if (!vl_load_vit_vec(vit_map.data, h->vit_data_off, n2w, D, nw_b) ||
@@ -2013,7 +2136,7 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
         vl_layernorm_rows(x, nw_b, nb_b, hbuf, N, D, h->vit_norm_eps);
         vl_linear_mt(eng->pool, hbuf, fc1w->qtype,
                      vit_map.data + (size_t)(fc1w->file_offset - h->vit_data_off),
-                     bias_b, ffn_buf, N, FFN, D, false, true);
+                     bias_b, ffn_buf, N, FFN, D, false, VL_ACT_GELU_TANH);
 
         if (!vl_load_vit_vec(vit_map.data, h->vit_data_off, fc2b, D, bias_b)) {
             rc = Q4_VLOCR_ERR_FORMAT;
@@ -2021,7 +2144,7 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
         }
         vl_linear_mt(eng->pool, ffn_buf, fc2w->qtype,
                      vit_map.data + (size_t)(fc2w->file_offset - h->vit_data_off),
-                     bias_b, x, N, D, FFN, true, false);
+                     bias_b, x, N, D, FFN, true, VL_ACT_NONE);
 
 #if defined(MADV_DONTNEED)
         /* Release completed ViT block pages immediately to minimize peak RSS */
@@ -2055,16 +2178,17 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
             goto done;
         }
         vl_layernorm_rows(x, nw_b, nb_b, hbuf, post_norm ? M : N, mn_dim, h->vit_norm_eps);
+        /* Qwen3.5-VL PatchMerger uses exact erf nn.GELU() */
         vl_linear_mt(eng->pool, hbuf, m1w->qtype,
                      vit_map.data + (size_t)(m1w->file_offset - h->vit_data_off),
-                     bias_b, m1, M, MH, MI, false, true);
+                     bias_b, m1, M, MH, MI, false, VL_ACT_GELU_ERF);
         if (!vl_load_vit_vec(vit_map.data, h->vit_data_off, m2b, DO, bias_b)) {
             rc = Q4_VLOCR_ERR_FORMAT;
             goto done;
         }
         vl_linear_mt(eng->pool, m1, m2w->qtype,
                      vit_map.data + (size_t)(m2w->file_offset - h->vit_data_off),
-                     bias_b, y_out, M, DO, MH, false, false);
+                     bias_b, y_out, M, DO, MH, false, VL_ACT_NONE);
     }
 
     out_emb->data      = y_out;
@@ -2331,10 +2455,10 @@ static int vl_llm_forward_one(q4_vlocr_engine_t *eng,
         vl_rmsnorm(eng->s_x, lw->attn_norm, eng->s_xnorm, H, eps, p1);
 
         if (!lw->is_gqa) {
-            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_qkv.qtype,   lw->gdn_qkv.data,   NULL, eng->s_qkv,   1u, C_ssm, H, false, false);
-            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_gate.qtype,  lw->gdn_gate.data,  NULL, eng->s_z,     1u, V_dim, H, false, false);
-            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_beta.qtype,  lw->gdn_beta.data,  NULL, eng->s_beta,  1u, HV,    H, false, false);
-            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_alpha.qtype, lw->gdn_alpha.data, NULL, eng->s_alpha, 1u, HV,    H, false, false);
+            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_qkv.qtype,   lw->gdn_qkv.data,   NULL, eng->s_qkv,   1u, C_ssm, H, false, VL_ACT_NONE);
+            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_gate.qtype,  lw->gdn_gate.data,  NULL, eng->s_z,     1u, V_dim, H, false, VL_ACT_NONE);
+            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_beta.qtype,  lw->gdn_beta.data,  NULL, eng->s_beta,  1u, HV,    H, false, VL_ACT_NONE);
+            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gdn_alpha.qtype, lw->gdn_alpha.data, NULL, eng->s_alpha, 1u, HV,    H, false, VL_ACT_NONE);
 
             vl_gdn_step_f32(ls->s_mat, ls->conv_hist,
                             eng->s_qkv, eng->s_z, eng->s_beta, eng->s_alpha,
@@ -2342,11 +2466,11 @@ static int vl_llm_forward_one(q4_vlocr_engine_t *eng,
                             eng->s_gdn_y, eng->s_gdn_h,
                             HK, HV, DK, DV, CK, eps, gdn_s, gdn_g);
 
-            vl_linear_mt(eng->pool, eng->s_gdn_y, lw->gdn_out.qtype, lw->gdn_out.data, NULL, eng->s_x, 1u, H, V_dim, true, false);
+            vl_linear_mt(eng->pool, eng->s_gdn_y, lw->gdn_out.qtype, lw->gdn_out.data, NULL, eng->s_x, 1u, H, V_dim, true, VL_ACT_NONE);
         } else {
-            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gqa_q.qtype, lw->gqa_q.data, NULL, eng->s_gqa_q, 1u, q_rows,   H, false, false);
-            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gqa_k.qtype, lw->gqa_k.data, NULL, eng->s_gqa_k, 1u, NKV * HD, H, false, false);
-            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gqa_v.qtype, lw->gqa_v.data, NULL, eng->s_gqa_v, 1u, NKV * HD, H, false, false);
+            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gqa_q.qtype, lw->gqa_q.data, NULL, eng->s_gqa_q, 1u, q_rows,   H, false, VL_ACT_NONE);
+            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gqa_k.qtype, lw->gqa_k.data, NULL, eng->s_gqa_k, 1u, NKV * HD, H, false, VL_ACT_NONE);
+            vl_linear_mt(eng->pool, eng->s_xnorm, lw->gqa_v.qtype, lw->gqa_v.data, NULL, eng->s_gqa_v, 1u, NKV * HD, H, false, VL_ACT_NONE);
 
             for (uint32_t qh = 0u; qh < NQ; qh++) {
                 float *qv = eng->s_gqa_q + (size_t)qh * q_stride;
@@ -2426,15 +2550,15 @@ static int vl_llm_forward_one(q4_vlocr_engine_t *eng,
                 }
             }
 
-            vl_linear_mt(eng->pool, eng->s_gqa_o, lw->gqa_o.qtype, lw->gqa_o.data, NULL, eng->s_x, 1u, H, NQ * HD, true, false);
+            vl_linear_mt(eng->pool, eng->s_gqa_o, lw->gqa_o.qtype, lw->gqa_o.data, NULL, eng->s_x, 1u, H, NQ * HD, true, VL_ACT_NONE);
         }
 
         /* Dense SwiGLU MLP */
         vl_rmsnorm(eng->s_x, lw->ffn_norm, eng->s_xnorm, H, eps, p1);
-        vl_linear_mt(eng->pool, eng->s_xnorm, lw->ffn_gate.qtype, lw->ffn_gate.data, NULL, eng->s_mlp_g, 1u, I, H, false, false);
-        vl_linear_mt(eng->pool, eng->s_xnorm, lw->ffn_up.qtype,   lw->ffn_up.data,   NULL, eng->s_mlp_u, 1u, I, H, false, false);
+        vl_linear_mt(eng->pool, eng->s_xnorm, lw->ffn_gate.qtype, lw->ffn_gate.data, NULL, eng->s_mlp_g, 1u, I, H, false, VL_ACT_NONE);
+        vl_linear_mt(eng->pool, eng->s_xnorm, lw->ffn_up.qtype,   lw->ffn_up.data,   NULL, eng->s_mlp_u, 1u, I, H, false, VL_ACT_NONE);
         for (uint32_t i = 0u; i < I; i++) eng->s_mlp_g[i] = vl_silu(eng->s_mlp_g[i]) * eng->s_mlp_u[i];
-        vl_linear_mt(eng->pool, eng->s_mlp_g, lw->ffn_down.qtype, lw->ffn_down.data, NULL, eng->s_x, 1u, H, I, true, false);
+        vl_linear_mt(eng->pool, eng->s_mlp_g, lw->ffn_down.qtype, lw->ffn_down.data, NULL, eng->s_x, 1u, H, I, true, VL_ACT_NONE);
     }
 
     eng->pos += 1u;
@@ -2442,7 +2566,7 @@ static int vl_llm_forward_one(q4_vlocr_engine_t *eng,
     if (compute_logits) {
         vl_rmsnorm(eng->s_x, eng->output_norm, eng->s_xnorm, H, eps, p1);
         vl_linear_mt(eng->pool, eng->s_xnorm, eng->lm_head.qtype, eng->lm_head.data,
-                     NULL, eng->s_logits, 1u, PV, H, false, false);
+                     NULL, eng->s_logits, 1u, PV, H, false, VL_ACT_NONE);
     }
     return Q4_VLOCR_OK;
 }
@@ -2455,12 +2579,20 @@ int q4_vlocr_prefill_multimodal(q4_vlocr_engine_t *eng,
                                 uint32_t n_suffix,
                                 float *out_logits_opt) {
     if (!eng || !vis_emb || !vis_emb->data || vis_emb->n_tokens == 0u ||
+        vis_emb->grid_y == 0u || vis_emb->grid_x == 0u ||
         vis_emb->out_dim != eng->hdr.llm_hidden_size ||
-        vis_emb->grid_y * vis_emb->grid_x != vis_emb->n_tokens) {
+        (uint64_t)vis_emb->grid_y * (uint64_t)vis_emb->grid_x != (uint64_t)vis_emb->n_tokens ||
+        (n_prefix > 0u && !prefix_tokens) ||
+        (n_suffix > 0u && !suffix_tokens)) {
         return Q4_VLOCR_ERR_ARG;
     }
-    const uint32_t total_tok = n_prefix + 1u + vis_emb->n_tokens + 1u + n_suffix;
-    if (eng->pos + total_tok > eng->max_ctx) return Q4_VLOCR_ERR_CTX;
+    const uint64_t total_tok64 = (uint64_t)n_prefix + 1ULL +
+                                 (uint64_t)vis_emb->n_tokens + 1ULL + (uint64_t)n_suffix;
+    if (total_tok64 > (uint64_t)eng->max_ctx ||
+        (uint64_t)eng->pos > (uint64_t)eng->max_ctx - total_tok64) {
+        return Q4_VLOCR_ERR_CTX;
+    }
+    const uint32_t total_tok = (uint32_t)total_tok64;
 
     const uint64_t t0 = q4_ocr_now_ns();
     int32_t p_cur = (int32_t)eng->pos + eng->mrope_delta;
@@ -2609,6 +2741,19 @@ static bool vl_sb_append(vl_strbuf_t *sb, const char *s, size_t n) {
     return true;
 }
 
+static bool vl_is_stop_token(const q4_vlocr_engine_t *eng,
+                             const q4_vlocr_gen_opts_t *go,
+                             int32_t tok_id) {
+    if (go->stop_on_eos && tok_id == eng->hdr.eos_token_id) return true;
+    if (go->stop_on_im_end && tok_id == Q4_VLOCR_IM_END_TOKEN_ID) return true;
+    const uint32_t n_extra = (go->n_stop_tokens <= Q4_VLOCR_MAX_STOP_TOKENS)
+                           ? go->n_stop_tokens : Q4_VLOCR_MAX_STOP_TOKENS;
+    for (uint32_t i = 0u; i < n_extra; i++) {
+        if (tok_id == go->stop_token_ids[i]) return true;
+    }
+    return false;
+}
+
 int q4_vlocr_recognize_rgba(q4_vlocr_engine_t *eng,
                             const uint8_t *rgba,
                             uint32_t width,
@@ -2622,7 +2767,11 @@ int q4_vlocr_recognize_rgba(q4_vlocr_engine_t *eng,
                             void *stream_user,
                             q4_vlocr_result_t *out_res) {
     if (out_res) memset(out_res, 0, sizeof(*out_res));
-    if (!eng || !rgba || !out_res) return Q4_VLOCR_ERR_ARG;
+    if (!eng || !rgba || !out_res ||
+        (n_prefix > 0u && !prefix_tokens_opt) ||
+        (n_suffix > 0u && !suffix_tokens_opt)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
 
     q4_vlocr_gen_opts_t go;
     if (gopts_opt) go = *gopts_opt;
@@ -2661,7 +2810,7 @@ int q4_vlocr_recognize_rgba(q4_vlocr_engine_t *eng,
         const uint32_t best_p = vl_argmax_f32(eng->s_logits, eng->hdr.pruned_vocab_size);
         const int32_t  tok_id = vl_map_out_token(eng, best_p);
 
-        if (go.stop_on_eos && tok_id == eng->hdr.eos_token_id) {
+        if (vl_is_stop_token(eng, &go, tok_id)) {
             eng->stats.stopped_by_eos = true;
             break;
         }
@@ -2898,6 +3047,31 @@ int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
     return Q4_VLOCR_OK;
 }
 
+typedef struct vl_tiled_stream_wrap {
+    q4_vlocr_stream_cb inner_cb;
+    void              *inner_user;
+    bool               emitted_prev_strip;
+    bool               need_sep;
+    bool               emitted_this_strip;
+} vl_tiled_stream_wrap_t;
+
+static int vl_tiled_stream_trampoline(int32_t token_id,
+                                      const char *utf8_piece,
+                                      size_t piece_len,
+                                      void *user) {
+    vl_tiled_stream_wrap_t *w = (vl_tiled_stream_wrap_t *)user;
+    if (!w || !w->inner_cb) return 0;
+    if (piece_len > 0u) {
+        if (w->need_sep && w->emitted_prev_strip) {
+            w->need_sep = false;
+            int sep_rc = w->inner_cb(-1, "\n", 1u, w->inner_user);
+            if (sep_rc != 0) return sep_rc;
+        }
+        w->emitted_this_strip = true;
+    }
+    return w->inner_cb(token_id, utf8_piece, piece_len, w->inner_user);
+}
+
 int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                                   const uint8_t *rgba,
                                   uint32_t width,
@@ -2912,7 +3086,11 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                                   void *stream_user,
                                   q4_vlocr_result_t *out_res) {
     if (out_res) memset(out_res, 0, sizeof(*out_res));
-    if (!eng || !rgba || !out_res) return Q4_VLOCR_ERR_ARG;
+    if (!eng || !rgba || !out_res ||
+        (n_prefix > 0u && !prefix_tokens_opt) ||
+        (n_suffix > 0u && !suffix_tokens_opt)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
 
     const uint32_t max_px = eng->opts.img_max_pixels ? eng->opts.img_max_pixels : eng->hdr.img_max_pixels;
     q4_vlocr_strip_t strips[32];
@@ -2941,18 +3119,30 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
     agg.state_alloc_bytes= eng->stats.state_alloc_bytes;
     agg.sha256_verified  = eng->stats.sha256_verified;
     bool all_eos = true;
+    vl_tiled_stream_wrap_t swrap;
+    swrap.inner_cb           = stream_cb;
+    swrap.inner_user         = stream_user;
+    swrap.emitted_prev_strip = false;
+    swrap.need_sep           = false;
+    swrap.emitted_this_strip = false;
 
     for (uint32_t s = 0u; s < n_strips; s++) {
         const uint32_t y0 = strips[s].y0;
         const uint32_t sh = strips[s].y1 - y0;
         /* Contiguous zero-copy RGBA pointer to horizontal band [y0 .. y1) */
         const uint8_t *strip_rgba = rgba + (size_t)y0 * (size_t)width * 4u;
+        swrap.need_sep           = (s > 0u);
+        swrap.emitted_this_strip = false;
 
         q4_vlocr_result_t sres;
         rc = q4_vlocr_recognize_rgba(eng, strip_rgba, width, sh,
                                      prefix_tokens_opt, n_prefix,
                                      suffix_tokens_opt, n_suffix,
-                                     gopts_opt, stream_cb, stream_user, &sres);
+                                     gopts_opt,
+                                     stream_cb ? vl_tiled_stream_trampoline : NULL,
+                                     stream_cb ? &swrap : NULL,
+                                     &sres);
+        if (swrap.emitted_this_strip) swrap.emitted_prev_strip = true;
         if (rc != Q4_VLOCR_OK) {
             q4_vlocr_result_free(&sres);
             free(stitched.data);
@@ -2975,10 +3165,23 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
             }
         }
         if (sres.n_tokens > 0u) {
-            if (n_all_toks + sres.n_tokens > cap_toks) {
-                uint32_t ncap = cap_toks ? (cap_toks * 2u) : 64u;
-                while (ncap < n_all_toks + sres.n_tokens) ncap *= 2u;
-                int32_t *nt = (int32_t *)realloc(all_toks, (size_t)ncap * sizeof(int32_t));
+            if (sres.n_tokens > UINT32_MAX - n_all_toks) {
+                q4_vlocr_result_free(&sres);
+                free(stitched.data);
+                free(all_toks);
+                return Q4_VLOCR_ERR_OOM;
+            }
+            const uint32_t need_toks = n_all_toks + sres.n_tokens;
+            if (need_toks > cap_toks) {
+                uint64_t ncap64 = cap_toks ? ((uint64_t)cap_toks * 2ULL) : 64ULL;
+                while (ncap64 < (uint64_t)need_toks) ncap64 *= 2ULL;
+                if (ncap64 > (uint64_t)(SIZE_MAX / sizeof(int32_t)) || ncap64 > (uint64_t)UINT32_MAX) {
+                    q4_vlocr_result_free(&sres);
+                    free(stitched.data);
+                    free(all_toks);
+                    return Q4_VLOCR_ERR_OOM;
+                }
+                int32_t *nt = (int32_t *)realloc(all_toks, (size_t)ncap64 * sizeof(int32_t));
                 if (!nt) {
                     q4_vlocr_result_free(&sres);
                     free(stitched.data);
@@ -2986,10 +3189,10 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                     return Q4_VLOCR_ERR_OOM;
                 }
                 all_toks = nt;
-                cap_toks = ncap;
+                cap_toks = (uint32_t)ncap64;
             }
             memcpy(all_toks + n_all_toks, sres.token_ids, (size_t)sres.n_tokens * sizeof(int32_t));
-            n_all_toks += sres.n_tokens;
+            n_all_toks = need_toks;
         }
 
         agg.vit_ms           += sres.stats.vit_ms;

@@ -1654,8 +1654,10 @@ static q4_vlocr_block_type_t vlocr_classify_type(const char *type_str, const cha
         if (n >= 7u && vlocr_ascii_ieq_n(type_str, "caption", 7u)) return Q4_VLOCR_BLK_CAPTION;
     }
     if (raw_text) {
+        const size_t rlen = strlen(raw_text);
         if (strstr(raw_text, "<table") != NULL || strstr(raw_text, "<TABLE") != NULL ||
-            strstr(raw_text, "|---") != NULL || strstr(raw_text, "| ---") != NULL) {
+            strstr(raw_text, "|---") != NULL || strstr(raw_text, "| ---") != NULL ||
+            (rlen >= 2u && raw_text[0] == '|' && raw_text[rlen - 1u] == '|')) {
             return Q4_VLOCR_BLK_TABLE;
         }
         if (strstr(raw_text, "$$") != NULL || strstr(raw_text, "\\[") != NULL) {
@@ -1666,17 +1668,23 @@ static q4_vlocr_block_type_t vlocr_classify_type(const char *type_str, const cha
     return Q4_VLOCR_BLK_TEXT;
 }
 
-static int vlocr_doc_push_block(q4_vlocr_doc_t *doc,
-                                uint32_t *cap,
-                                q4_vlocr_block_type_t type,
-                                const float bbox_norm[4],
-                                const char *raw_text) {
+static int vlocr_doc_push_block_ex(q4_vlocr_doc_t *doc,
+                                   uint32_t *cap,
+                                   q4_vlocr_block_type_t type,
+                                   const float bbox_norm[4],
+                                   const char *raw_text,
+                                   const char *pre_decoded_plain_opt) {
     if (!raw_text || !raw_text[0]) return Q4_OCR_OK;
     if (doc->n_blocks >= 16384u) return Q4_OCR_ERR_FORMAT;
 
     char *plain = NULL;
-    int prc = q4_vlocr_parse_table_to_text(raw_text, &plain);
-    if (prc != Q4_OCR_OK) return prc;
+    if (pre_decoded_plain_opt) {
+        plain = vlocr_strdup_trimmed(pre_decoded_plain_opt, strlen(pre_decoded_plain_opt));
+        if (!plain) return Q4_OCR_ERR_OOM;
+    } else {
+        int prc = q4_vlocr_parse_table_to_text(raw_text, &plain);
+        if (prc != Q4_OCR_OK) return prc;
+    }
     if (!plain || !plain[0]) {
         free(plain);
         return Q4_OCR_OK;
@@ -1719,6 +1727,14 @@ static int vlocr_doc_push_block(q4_vlocr_doc_t *doc,
     blk->raw_text     = raw_dup;
     blk->plain_text   = plain;
     return Q4_OCR_OK;
+}
+
+static int vlocr_doc_push_block(q4_vlocr_doc_t *doc,
+                                uint32_t *cap,
+                                q4_vlocr_block_type_t type,
+                                const float bbox_norm[4],
+                                const char *raw_text) {
+    return vlocr_doc_push_block_ex(doc, cap, type, bbox_norm, raw_text, NULL);
 }
 
 /* Minimal fail-closed JSON scanner helpers for OvisOCR3 / Nuqta structured output */
@@ -1949,24 +1965,33 @@ static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t
 
             if (strcmp(key, "bbox") == 0 || strcmp(key, "bbox_2d") == 0 ||
                 strcmp(key, "box") == 0 || strcmp(key, "box_2d") == 0) {
-                if (vlocr_parse_bbox4(s, len, &pos, bbox)) has_bbox = true;
-                else vlocr_json_skip_value(s, len, &pos);
+                const size_t vpos = pos;
+                if (vlocr_parse_bbox4(s, len, &pos, bbox)) {
+                    has_bbox = true;
+                } else {
+                    pos = vpos;
+                    vlocr_json_skip_value(s, len, &pos);
+                }
             } else if (strcmp(key, "text") == 0 || strcmp(key, "content") == 0 ||
                        strcmp(key, "markdown") == 0 || strcmp(key, "html") == 0) {
+                const size_t vpos = pos;
                 char *val = NULL;
                 if (vlocr_json_parse_string(s, len, &pos, &val)) {
                     free(text_val);
                     text_val = val;
                 } else {
+                    pos = vpos;
                     vlocr_json_skip_value(s, len, &pos);
                 }
             } else if (strcmp(key, "type") == 0 || strcmp(key, "category") == 0 ||
                        strcmp(key, "label") == 0) {
+                const size_t vpos = pos;
                 char *val = NULL;
                 if (vlocr_json_parse_string(s, len, &pos, &val)) {
                     free(type_val);
                     type_val = val;
                 } else {
+                    pos = vpos;
                     vlocr_json_skip_value(s, len, &pos);
                 }
             } else {
@@ -2043,47 +2068,96 @@ int q4_vlocr_parse_grounded_output(const char *vlm_output_utf8,
         if (inline_hits > 0u) return Q4_OCR_OK;
     }
 
-    /* Pass 3: Ungrounded Markdown / HTML Table / LaTeX fallback -> proportional [0,1000) layout */
+    /* Pass 3: Ungrounded Markdown / HTML Table / LaTeX fallback -> proportional [0,1000) layout
+     * Single-pass decode (zero double-decode!) with per-line block classification. */
     {
-        char *clean = NULL;
-        int trc = q4_vlocr_parse_table_to_text(vlm_output_utf8, &clean);
-        if (trc != Q4_OCR_OK) return trc;
-        if (!clean || !clean[0]) { free(clean); return Q4_OCR_OK; }
+        const bool is_html = (strstr(vlm_output_utf8, "<table") != NULL ||
+                              strstr(vlm_output_utf8, "<TABLE") != NULL ||
+                              strstr(vlm_output_utf8, "<tr") != NULL ||
+                              strstr(vlm_output_utf8, "<TR") != NULL ||
+                              strstr(vlm_output_utf8, "<td") != NULL ||
+                              strstr(vlm_output_utf8, "<TD") != NULL);
+        if (is_html) {
+            char *clean = NULL;
+            int trc = q4_vlocr_parse_table_to_text(vlm_output_utf8, &clean);
+            if (trc != Q4_OCR_OK) return trc;
+            if (!clean || !clean[0]) { free(clean); return Q4_OCR_OK; }
 
-        /* Count non-empty lines to synthesize even vertical [0, 1000) bands */
-        const size_t clen = strlen(clean);
-        uint32_t n_lines = 0u;
-        for (size_t p = 0u; p < clen; ) {
-            size_t nl = p;
-            while (nl < clen && clean[nl] != '\n') nl++;
-            if (nl > p) n_lines++;
-            p = (nl < clen) ? (nl + 1u) : clen;
-        }
-        if (n_lines == 0u) { free(clean); return Q4_OCR_OK; }
-
-        const q4_vlocr_block_type_t bt = vlocr_classify_type(NULL, vlm_output_utf8);
-        const float step_y = 920.0f / (float)n_lines;
-        uint32_t li = 0u;
-        for (size_t p = 0u; p < clen; ) {
-            size_t nl = p;
-            while (nl < clen && clean[nl] != '\n') nl++;
-            if (nl > p) {
-                char *seg = vlocr_strdup_trimmed(clean + p, nl - p);
-                if (!seg) { free(clean); q4_vlocr_doc_free(out_doc); return Q4_OCR_ERR_OOM; }
-                float box[4] = {
-                    40.0f,
-                    40.0f + (float)li * step_y,
-                    960.0f,
-                    40.0f + (float)(li + 1u) * step_y
-                };
-                int rc = vlocr_doc_push_block(out_doc, &cap, bt, box, seg);
-                free(seg);
-                if (rc != Q4_OCR_OK) { free(clean); q4_vlocr_doc_free(out_doc); return rc; }
-                li++;
+            const size_t clen = strlen(clean);
+            uint32_t n_lines = 0u;
+            for (size_t p = 0u; p < clen; ) {
+                size_t nl = p;
+                while (nl < clen && clean[nl] != '\n') nl++;
+                if (nl > p) n_lines++;
+                p = (nl < clen) ? (nl + 1u) : clen;
             }
-            p = (nl < clen) ? (nl + 1u) : clen;
+            if (n_lines == 0u) { free(clean); return Q4_OCR_OK; }
+
+            const float step_y = 920.0f / (float)n_lines;
+            uint32_t li = 0u;
+            for (size_t p = 0u; p < clen; ) {
+                size_t nl = p;
+                while (nl < clen && clean[nl] != '\n') nl++;
+                if (nl > p) {
+                    char *seg = vlocr_strdup_trimmed(clean + p, nl - p);
+                    if (!seg) { free(clean); q4_vlocr_doc_free(out_doc); return Q4_OCR_ERR_OOM; }
+                    float box[4] = {
+                        40.0f,
+                        40.0f + (float)li * step_y,
+                        960.0f,
+                        40.0f + (float)(li + 1u) * step_y
+                    };
+                    /* Pass pre-decoded seg directly so HTML cell text is NEVER double-decoded! */
+                    int rc = vlocr_doc_push_block_ex(out_doc, &cap, Q4_VLOCR_BLK_TABLE, box, seg, seg);
+                    free(seg);
+                    if (rc != Q4_OCR_OK) { free(clean); q4_vlocr_doc_free(out_doc); return rc; }
+                    li++;
+                }
+                p = (nl < clen) ? (nl + 1u) : clen;
+            }
+            free(clean);
+        } else {
+            /* Non-HTML Markdown / plain UTF-8: classify & decode each line ONCE! */
+            uint32_t n_lines = 0u;
+            for (size_t p = 0u; p < len; ) {
+                size_t nl = p;
+                while (nl < len && vlm_output_utf8[nl] != '\n') nl++;
+                size_t a = p, e = nl;
+                if (e > a && vlm_output_utf8[e - 1u] == '\r') e--;
+                while (a < e && vlocr_is_space((unsigned char)vlm_output_utf8[a])) a++;
+                while (e > a && vlocr_is_space((unsigned char)vlm_output_utf8[e - 1u])) e--;
+                if (a < e && !vlocr_is_md_table_sep_line(vlm_output_utf8 + a, e - a)) n_lines++;
+                p = (nl < len) ? (nl + 1u) : len;
+            }
+            if (n_lines == 0u) return Q4_OCR_OK;
+
+            const float step_y = 920.0f / (float)n_lines;
+            uint32_t li = 0u;
+            for (size_t p = 0u; p < len; ) {
+                size_t nl = p;
+                while (nl < len && vlm_output_utf8[nl] != '\n') nl++;
+                size_t a = p, e = nl;
+                if (e > a && vlm_output_utf8[e - 1u] == '\r') e--;
+                while (a < e && vlocr_is_space((unsigned char)vlm_output_utf8[a])) a++;
+                while (e > a && vlocr_is_space((unsigned char)vlm_output_utf8[e - 1u])) e--;
+                if (a < e && !vlocr_is_md_table_sep_line(vlm_output_utf8 + a, e - a)) {
+                    char *raw_line = vlocr_strdup_trimmed(vlm_output_utf8 + a, e - a);
+                    if (!raw_line) { q4_vlocr_doc_free(out_doc); return Q4_OCR_ERR_OOM; }
+                    const q4_vlocr_block_type_t bt = vlocr_classify_type(NULL, raw_line);
+                    float box[4] = {
+                        40.0f,
+                        40.0f + (float)li * step_y,
+                        960.0f,
+                        40.0f + (float)(li + 1u) * step_y
+                    };
+                    int rc = vlocr_doc_push_block(out_doc, &cap, bt, box, raw_line);
+                    free(raw_line);
+                    if (rc != Q4_OCR_OK) { q4_vlocr_doc_free(out_doc); return rc; }
+                    li++;
+                }
+                p = (nl < len) ? (nl + 1u) : len;
+            }
         }
-        free(clean);
     }
     return Q4_OCR_OK;
 }

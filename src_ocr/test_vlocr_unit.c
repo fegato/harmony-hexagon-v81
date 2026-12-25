@@ -543,6 +543,7 @@ typedef struct stream_acc {
     size_t   bytes;
     bool     all_valid_utf8;
     uint32_t cancel_after;
+    char     buf[4096];
 } stream_acc_t;
 
 static bool is_valid_utf8_buf(const uint8_t *s, size_t n) {
@@ -564,6 +565,10 @@ static int test_stream_cb(int32_t tok_id, const char *piece, size_t len, void *u
     (void)tok_id;
     stream_acc_t *acc = (stream_acc_t *)user;
     acc->calls++;
+    if (len > 0u && acc->bytes + len < sizeof(acc->buf)) {
+        memcpy(acc->buf + acc->bytes, piece, len);
+        acc->buf[acc->bytes + len] = '\0';
+    }
     acc->bytes += len;
     if (len > 0u && !is_valid_utf8_buf((const uint8_t *)piece, len)) {
         acc->all_valid_utf8 = false;
@@ -653,7 +658,7 @@ static void test_e2e_ovis_and_nuqta(void) {
         q4_vlocr_gen_opts_default(&go);
         go.max_new_tokens = 12u;
 
-        stream_acc_t acc1 = { 0u, 0u, true, 0u };
+        stream_acc_t acc1 = { 0u, 0u, true, 0u, {0} };
         q4_vlocr_result_t res1;
         CHECK(q4_vlocr_recognize_rgba(eng, rgba, img_w, img_h, prefix, 2u, suffix, 2u,
                                       &go, test_stream_cb, &acc1, &res1) == Q4_VLOCR_OK,
@@ -673,7 +678,7 @@ static void test_e2e_ovis_and_nuqta(void) {
               "deterministic greedy output across reset");
 
         /* Streaming caller cancel test */
-        stream_acc_t acc_c = { 0u, 0u, true, 2u };
+        stream_acc_t acc_c = { 0u, 0u, true, 2u, {0} };
         q4_vlocr_result_t res_c;
         CHECK(q4_vlocr_recognize_rgba(eng, rgba, img_w, img_h, prefix, 2u, suffix, 2u,
                                       &go, test_stream_cb, &acc_c, &res_c) == Q4_VLOCR_OK,
@@ -792,6 +797,173 @@ static void test_malformed_and_fuzz(void) {
         }
         CHECK(raw_rejected == 60, "60/60 raw malformed .q4vo mutations rejected fail-closed");
         CHECK(deep_safe == 60, "60/60 re-signed header structural fuzz iterations handled with 0 crash/leak");
+
+        /* Regression 1 (P0): Header u32 overflow in gdn_k_heads * gdn_k_dim MUST fail closed */
+        {
+            q4_vlocr_header_t bh;
+            memcpy(&bh, orig, sizeof(bh));
+            bh.gdn_k_heads = 0x40000000u;
+            bh.gdn_k_dim   = 2u;
+            bh.gdn_v_heads = 1u;
+            bh.gdn_v_dim   = 1u;
+            bh.header_crc32 = q4_vlocr_crc32(&bh, offsetof(q4_vlocr_header_t, header_crc32));
+            CHECK(q4_vlocr_validate_header(&bh, (uint64_t)fsz) == Q4_VLOCR_ERR_FORMAT,
+                  "P0 regression: header GDN u32 overflow rejected fail-closed");
+        }
+
+        /* Regression 3 (P1): opts.verify_tensor_crc32 rejects corrupted tensor CRC32 even if verify_sha256=false */
+        {
+            q4_vlocr_opts_t vopts;
+            q4_vlocr_opts_default(&vopts);
+            vopts.verify_sha256       = false;
+            vopts.verify_tensor_crc32 = true;
+            q4_vlocr_engine_t *eng = NULL;
+            CHECK(q4_vlocr_open(good_path, &vopts, &eng) == Q4_VLOCR_OK && eng != NULL,
+                  "valid .q4vo passes opts.verify_tensor_crc32=true");
+            if (eng) q4_vlocr_close(eng);
+
+            /* Corrupt 1st ViT descriptor crc32 & re-sign dir_crc32 + header_crc32 */
+            memcpy(mut, orig, fsz);
+            q4_vlocr_header_t mh;
+            memcpy(&mh, mut, sizeof(mh));
+            q4_vlocr_tensor_desc_t td0;
+            memcpy(&td0, mut + mh.vit_dir_off, sizeof(td0));
+            td0.crc32 ^= 0x12345678u;
+            memcpy(mut + mh.vit_dir_off, &td0, sizeof(td0));
+            mh.dir_crc32 = q4_vlocr_crc32(mut + mh.vit_dir_off, (size_t)(mh.vit_data_off - mh.vit_dir_off));
+            mh.header_crc32 = q4_vlocr_crc32(&mh, offsetof(q4_vlocr_header_t, header_crc32));
+            memcpy(mut, &mh, sizeof(mh));
+            FILE *bf = fopen(bad_path, "wb");
+            if (bf) { (void)fwrite(mut, 1u, fsz, bf); fclose(bf); }
+            eng = NULL;
+            CHECK(q4_vlocr_open(bad_path, &vopts, &eng) == Q4_VLOCR_ERR_INTEGRITY && eng == NULL,
+                  "P1 regression: corrupted ViT tensor CRC32 rejected when verify_tensor_crc32=true");
+
+            /* Corrupt 1st LLM descriptor crc32 & re-sign dir_crc32 + header_crc32 */
+            memcpy(mut, orig, fsz);
+            memcpy(&mh, mut, sizeof(mh));
+            memcpy(&td0, mut + mh.llm_dir_off, sizeof(td0));
+            td0.crc32 ^= 0x87654321u;
+            memcpy(mut + mh.llm_dir_off, &td0, sizeof(td0));
+            mh.dir_crc32 = q4_vlocr_crc32(mut + mh.vit_dir_off, (size_t)(mh.vit_data_off - mh.vit_dir_off));
+            mh.header_crc32 = q4_vlocr_crc32(&mh, offsetof(q4_vlocr_header_t, header_crc32));
+            memcpy(mut, &mh, sizeof(mh));
+            bf = fopen(bad_path, "wb");
+            if (bf) { (void)fwrite(mut, 1u, fsz, bf); fclose(bf); }
+            eng = NULL;
+            CHECK(q4_vlocr_open(bad_path, &vopts, &eng) == Q4_VLOCR_ERR_INTEGRITY && eng == NULL,
+                  "P1 regression: corrupted LLM tensor CRC32 rejected when verify_tensor_crc32=true");
+        }
+
+        /* Regression 4 (P1): 1D ViT bias with non-F32/F16 qtype (Q8_ROW, non-overlapping, valid SHA-256!) rejected fail-closed */
+        {
+            memcpy(mut, orig, fsz);
+            q4_vlocr_header_t mh;
+            memcpy(&mh, mut, sizeof(mh));
+            uint64_t vit_max_end = mh.vit_data_off;
+            for (uint32_t i = 0u; i < mh.vit_tensor_count; i++) {
+                q4_vlocr_tensor_desc_t td;
+                memcpy(&td, mut + mh.vit_dir_off + (size_t)i * sizeof(td), sizeof(td));
+                if (td.file_offset + td.byte_size > vit_max_end) {
+                    vit_max_end = td.file_offset + td.byte_size;
+                }
+            }
+            const uint64_t slack_off = (vit_max_end + 63ULL) & ~63ULL;
+            bool patched = false;
+            for (uint32_t i = 0u; i < mh.vit_tensor_count; i++) {
+                q4_vlocr_tensor_desc_t td;
+                const size_t off = (size_t)mh.vit_dir_off + (size_t)i * sizeof(td);
+                memcpy(&td, mut + off, sizeof(td));
+                if (td.role_id == Q4_VLOCR_ROLE_VIT_PATCH_B) {
+                    const uint64_t q8r_sz = q4_vlocr_tensor_expected_bytes(Q4_VLOCR_QT_Q8_ROW, td.rows, td.cols);
+                    if (slack_off + q8r_sz <= mh.vit_data_off + mh.vit_data_bytes) {
+                        td.qtype       = Q4_VLOCR_QT_Q8_ROW;
+                        td.file_offset = slack_off;
+                        td.byte_size   = q8r_sz;
+                        td.crc32       = q4_vlocr_crc32(mut + slack_off, (size_t)q8r_sz);
+                        memcpy(mut + off, &td, sizeof(td));
+                        patched = true;
+                    }
+                    break;
+                }
+            }
+            mh.dir_crc32 = q4_vlocr_crc32(mut + mh.vit_dir_off, (size_t)(mh.vit_data_off - mh.vit_dir_off));
+            q4_ocr_sha256(mut + mh.vit_data_off, (size_t)(mh.total_file_bytes - mh.vit_data_off), mh.payload_sha256);
+            mh.header_crc32 = q4_vlocr_crc32(&mh, offsetof(q4_vlocr_header_t, header_crc32));
+            memcpy(mut, &mh, sizeof(mh));
+            FILE *bf = fopen(bad_path, "wb");
+            if (bf) { (void)fwrite(mut, 1u, fsz, bf); fclose(bf); }
+            q4_vlocr_engine_t *eng = NULL;
+            CHECK(patched && q4_vlocr_open(bad_path, NULL, &eng) == Q4_VLOCR_ERR_FORMAT && eng == NULL,
+                  "P1 regression: signed non-overlapping 1D ViT bias with Q8_ROW qtype rejected fail-closed");
+        }
+
+        /* Regression 2 (P0): prefill_multimodal NULL deref + u32 total_tok / grid_y*grid_x wrap guards */
+        {
+            q4_vlocr_opts_t opts;
+            q4_vlocr_opts_default(&opts);
+            opts.max_context_len = 64u;
+            q4_vlocr_engine_t *eng = NULL;
+            CHECK(q4_vlocr_open(good_path, &opts, &eng) == Q4_VLOCR_OK && eng != NULL,
+                  "open good .q4vo for prefill_multimodal adversarial guards");
+            if (eng) {
+                q4_vlocr_header_t gh;
+                q4_vlocr_get_header(eng, &gh);
+                float dummy_vec[64];
+                memset(dummy_vec, 0, sizeof(dummy_vec));
+                q4_vlocr_vit_emb_t emb;
+                memset(&emb, 0, sizeof(emb));
+                emb.data     = dummy_vec;
+                emb.n_tokens = 1u;
+                emb.grid_t   = 1u;
+                emb.grid_y   = 1u;
+                emb.grid_x   = 1u;
+                emb.out_dim  = gh.llm_hidden_size;
+
+                const int32_t pref[1] = { 1 };
+                CHECK(q4_vlocr_prefill_multimodal(eng, NULL, 1u, &emb, NULL, 0u, NULL) == Q4_VLOCR_ERR_ARG,
+                      "P0 regression: NULL prefix_tokens with n_prefix=1 rejected");
+                CHECK(q4_vlocr_prefill_multimodal(eng, pref, 1u, &emb, NULL, 1u, NULL) == Q4_VLOCR_ERR_ARG,
+                      "P0 regression: NULL suffix_tokens with n_suffix=1 rejected");
+                CHECK(q4_vlocr_prefill_multimodal(eng, pref, 0xFFFFFFFDu, &emb, NULL, 0u, NULL) == Q4_VLOCR_ERR_CTX,
+                      "P0 regression: n_prefix u32 wrap rejected with ERR_CTX");
+                emb.grid_y = 0x10001u;
+                emb.grid_x = 0xFFFF0001u;
+                emb.n_tokens = 1u;
+                CHECK(q4_vlocr_prefill_multimodal(eng, NULL, 0u, &emb, NULL, 0u, NULL) == Q4_VLOCR_ERR_ARG,
+                      "P0 regression: grid_y * grid_x u32 wrap rejected with ERR_ARG");
+
+                uint8_t tiny_rgba[16u * 16u * 4u];
+                memset(tiny_rgba, 200, sizeof(tiny_rgba));
+                q4_vlocr_result_t rtmp;
+                CHECK(q4_vlocr_recognize_rgba(eng, tiny_rgba, 16u, 16u, NULL, 1u, NULL, 0u,
+                                              NULL, NULL, NULL, &rtmp) == Q4_VLOCR_ERR_ARG,
+                      "P0 regression: recognize_rgba rejects NULL prefix with n_prefix=1");
+                CHECK(q4_vlocr_recognize_tiled_rgba(eng, tiny_rgba, 16u, 16u, NULL, NULL, 0u,
+                                                    NULL, 1u, NULL, NULL, NULL, &rtmp) == Q4_VLOCR_ERR_ARG,
+                      "P0 regression: recognize_tiled_rgba rejects NULL suffix with n_suffix=1");
+
+                /* Regression 6a (P2): custom stop_token_ids[] terminates generation cleanly */
+                q4_vlocr_gen_opts_t go;
+                q4_vlocr_gen_opts_default(&go);
+                go.max_new_tokens = 4u;
+                q4_vlocr_result_t r1;
+                if (q4_vlocr_recognize_rgba(eng, tiny_rgba, 16u, 16u, pref, 1u, NULL, 0u,
+                                            &go, NULL, NULL, &r1) == Q4_VLOCR_OK && r1.n_tokens > 0u) {
+                    const int32_t first_tok = r1.token_ids[0];
+                    go.n_stop_tokens     = 1u;
+                    go.stop_token_ids[0] = first_tok;
+                    q4_vlocr_result_t r2;
+                    CHECK(q4_vlocr_recognize_rgba(eng, tiny_rgba, 16u, 16u, pref, 1u, NULL, 0u,
+                                                  &go, NULL, NULL, &r2) == Q4_VLOCR_OK &&
+                          r2.n_tokens == 0u && r2.stopped_by_eos,
+                          "P2 regression: custom stop_token_ids[] stops immediately with stopped_by_eos=true");
+                    q4_vlocr_result_free(&r2);
+                }
+                q4_vlocr_result_free(&r1);
+                q4_vlocr_close(eng);
+            }
+        }
         free(mut);
     }
     free(orig);
@@ -860,11 +1032,39 @@ static void test_bbox_table_pdf_bridge(void) {
           "inline [x1,y1,x2,y2] & [[x1,y1,x2,y2]] grounded lines parsed");
     q4_vlocr_doc_free(&doc);
 
-    /* 4c. Ungrounded Markdown pipe table + heading fallback */
+    /* 4c. Ungrounded Markdown pipe table + heading fallback (per-line block types!) */
     const char *md_tbl = "# \xD8\xAA\xD9\x82\xD8\xB1\xD9\x8A\xD8\xB1\n| **\xD8\xA7\xD9\x84\xD8\xB5\xD9\x86\xD9\x81** | \xD8\xA7\xD9\x84\xD8\xB3\xD8\xB9\xD8\xB1 |\n|---|---|\n| \xD9\x82\xD9\x84\xD9\x85 | 15 |\n";
-    CHECK(q4_vlocr_parse_grounded_output(md_tbl, 600u, 800u, &doc) == Q4_OCR_OK && doc.n_blocks == 3u,
-          "Markdown heading + pipe table parsed (separator row stripped)");
+    CHECK(q4_vlocr_parse_grounded_output(md_tbl, 600u, 800u, &doc) == Q4_OCR_OK && doc.n_blocks == 3u &&
+          doc.blocks[0].type == Q4_VLOCR_BLK_HEADING &&
+          doc.blocks[1].type == Q4_VLOCR_BLK_TABLE &&
+          doc.blocks[2].type == Q4_VLOCR_BLK_TABLE,
+          "Markdown heading + pipe table parsed with accurate per-line block types");
     q4_vlocr_doc_free(&doc);
+
+    /* 4c-reg5a (P1): Pass-3 HTML table MUST NOT double-decode cell contents or drop tabs */
+    {
+        const char *html_edge =
+            "<table><tr><td># Title</td><td>2**3**4</td></tr>"
+            "<tr><td>&lt;td&gt;X&lt;/td&gt;</td><td>---</td></tr></table>";
+        CHECK(q4_vlocr_parse_grounded_output(html_edge, 800u, 1000u, &doc) == Q4_OCR_OK &&
+              doc.n_blocks == 2u &&
+              strcmp(doc.blocks[0].plain_text, "# Title\t2**3**4") == 0 &&
+              strcmp(doc.blocks[1].plain_text, "<td>X</td>\t---") == 0,
+              "P1 regression: HTML table cell contents decoded ONCE with exact tabs preserved");
+        q4_vlocr_doc_free(&doc);
+    }
+
+    /* 4c-reg5b (P1): Malformed bbox in JSON recovers cleanly and preserves subsequent valid blocks */
+    {
+        const char *rec_json =
+            "[{\"bbox\":[10,20,\"bad\",40],\"text\":\"skip\"},"
+            "{\"bbox\":[50,60,300,120],\"text\":\"kept\"}]";
+        CHECK(q4_vlocr_parse_grounded_output(rec_json, 800u, 1000u, &doc) == Q4_OCR_OK &&
+              doc.n_blocks == 1u &&
+              strcmp(doc.blocks[0].plain_text, "kept") == 0,
+              "P1 regression: malformed JSON bbox recovers cleanly to parse next valid block");
+        q4_vlocr_doc_free(&doc);
+    }
 
     /* 4c-adv. Malformed / truncated JSON & huge float overflow never hang or crash */
     const char *bad_jsons[] = {
@@ -1090,14 +1290,19 @@ static void test_uthmani_quran_and_mushaf_tiling(void) {
                 const int32_t pref[1] = { 58 };
                 const int32_t suff[1] = { 1 };
                 q4_vlocr_result_t tres;
+                stream_acc_t sacc;
+                memset(&sacc, 0, sizeof(sacc));
+                sacc.all_valid_utf8 = true;
                 CHECK(q4_vlocr_recognize_tiled_rgba(eng, tall_rgba, tw, th, &so,
                                                     pref, 1u, suff, 1u, &go,
-                                                    NULL, NULL, &tres) == Q4_VLOCR_OK,
+                                                    test_stream_cb, &sacc, &tres) == Q4_VLOCR_OK,
                       "q4_vlocr_recognize_tiled_rgba succeeds across strips");
                 CHECK(tres.stats.n_strips == 2u &&
                       tres.stats.vit_mapped_bytes == 0ULL &&
-                      tres.stats.vit_unmap_count == 2u,
-                      "tiled Mushaf ran 2 strips with 0 B ViT resident after each strip!");
+                      tres.stats.vit_unmap_count == 2u &&
+                      sacc.all_valid_utf8 &&
+                      strcmp(sacc.buf, tres.text) == 0,
+                      "tiled Mushaf ran 2 strips, 0 B ViT resident, streamed text matches res.text with newline sep");
                 q4_vlocr_result_free(&tres);
                 free(tall_rgba);
             }
