@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Print real memory footprint (bytes) of a model server, for bench.py's memory watchdog.
 #   mem.sh CONTAINER [auto|unified|nvidia|metal|android]
 #

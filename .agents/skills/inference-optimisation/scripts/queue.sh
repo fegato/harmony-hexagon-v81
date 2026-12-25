@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Serialized accelerator queue: runs bench.py on each config in order, one job at a time.
 #   queue.sh ctl cand ctl                   # interleave controls around each candidate
 #   BENCH_FLAGS="--long 131072" queue.sh cand

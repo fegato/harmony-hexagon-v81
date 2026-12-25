@@ -706,8 +706,8 @@ static void img_prescale_worker(void *arg, uint32_t wid, uint32_t nw) {
     uint32_t i0 = wid * chunk;
     if (i0 >= j->n_elems) return;
     uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
-    uint32_t n  = i1 - i0;
 #ifdef __hexagon__
+    uint32_t n  = i1 - i0;
     if (!j->use_ref && (n & 31u) == 0u) {
         q4_hvx_vec_scale_copy_f32_v81(j->x_out + i0, j->x_in + i0, j->alpha, n);
         return;
@@ -4390,9 +4390,11 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
     const int use_fwht   = ((p->w.flags & Q4_IMG_TFLAG_FWHT64) != 0u) ? 1 : 0;
     const float epi_mul  = (prescale16 ? 16.0f : 1.0f) * extra_epilogue_mul;
     const float *bias_p  = (p->w.bias_va64 != 0ULL) ? (const float *)(uintptr_t)p->w.bias_va64 : NULL;
+#ifdef __hexagon__
     const int is_q8_row  = (p->w.qtype == Q4_QT_HVX_Q8_G64 &&
                             p->w.layout_mode == Q4_LAYOUT_ROW_MAJOR &&
                             p->w.scale_group == 0u) ? 1 : 0;
+#endif
 
     /* Validate optional fused SVDQuant low-rank companion branch */
     const int has_svd = ((p->w.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) != 0u &&

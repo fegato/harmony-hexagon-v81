@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* deltanet_hmx.c - Exact Gated DeltaNet (30 linear-attention layers, 32x128x128 state):
  *   - 8-thread parallel exact FP32 recurrent step (decode K=1 & verify K=2..8)
  *   - Chunk-parallel WY formulation (BT=32) for prefill (batch_k >= 16, USE_HMX)
@@ -548,7 +549,6 @@ static void dn_head_step_tree_f32(float *S, float *fork_s0, float *fork_s1,
             if (sp == 0u || f_node[sp - 1u] != tr->parent[t]) return;
             float *src_f = f_buf[sp - 1u];
             memcpy(S, src_f, 128u * 128u * sizeof(float));
-            cur_state_node = tr->parent[t];
             if (--f_rem[sp - 1u] == 0u) sp--;
         }
         const float *ht = h_norm + (size_t)t * tok_stride;
@@ -1191,6 +1191,7 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t h1 = (h0 + per < Q4_GDN_HEADS_V) ? (h0 + per) : Q4_GDN_HEADS_V;
     const size_t s_stride_w = (j->tree != NULL) ? (3u * 128u * 128u) : (128u * 128u);
     float *s_local = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * s_stride_w) : NULL;
+    if ((!in_place || j->tree != NULL) && !s_local) return;
 
     for (uint32_t vh = h0; vh < h1; vh++) {
         uint32_t qh = j->grouped ? (vh >> 1) : (vh & 15u);
@@ -2276,11 +2277,20 @@ static inline HVX_Vector dn_vsub_sf_hf_wqf32_mul_b_f16(HVX_Vector va_e_f32, HVX_
                                                        HVX_Vector b_hf, HVX_Vector v_neg1_hf,
                                                        HVX_Vector vb_e_f32, HVX_Vector vb_o_f32,
                                                        HVX_Vector vmin_hf, HVX_Vector vmax_hf) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 79)
+    /* v73/v75 fallback: V6_vmpy_sf_hf_acc_128B (Q6_Wsf_vmpyacc_WsfVhfVhf) requires Hexagon v79+. */
+    const HVX_VectorPair pb = Q6_Wqf32_vmpy_VhfVhf(b_hf, v_neg1_hf);
+    const HVX_Vector de     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(pb), va_e_f32));
+    const HVX_Vector do_    = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(pb), va_o_f32));
+    const HVX_Vector pe     = Q6_Vqf32_vmpy_VsfVsf(de, vb_e_f32);
+    const HVX_Vector po     = Q6_Vqf32_vmpy_VsfVsf(do_, vb_o_f32);
+#else
     /* Wave 2B-1 (llama.cpp#34660): Native v79+ Q6_Wsf_vmpyacc_WsfVhfVhf fused subtract! */
     const HVX_VectorPair diff = Q6_Wsf_vmpyacc_WsfVhfVhf(
         Q6_W_vcombine_VV(va_o_f32, va_e_f32), b_hf, v_neg1_hf);
     const HVX_Vector pe = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(diff), vb_e_f32);
     const HVX_Vector po = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(diff), vb_o_f32);
+#endif
     const HVX_Vector r  = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(po, pe));
     return Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(r, vmax_hf), vmin_hf);
 }

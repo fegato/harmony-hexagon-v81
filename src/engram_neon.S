@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * engram_neon.S - AArch64 NEON helpers for 0-RAM BF16 Engram/Embedding
  *                 conversion and fast 248K-vocab FP32 argmax.

@@ -338,26 +338,61 @@ void q4_aud_dequantize_q4_0(const uint8_t *src, float *dst, size_t n_elems) {
  * ========================================================================= */
 
 static bool mul_size_checked(size_t a, size_t b, size_t *out) {
-    if (a != 0u && b > SIZE_MAX / a) return false;
+    if (a == 0u || b == 0u) {
+        *out = 0u;
+        return true;
+    }
+    if (a == 1u) {
+        *out = b;
+        return true;
+    }
+    if (b == 1u) {
+        *out = a;
+        return true;
+    }
+#if SIZE_MAX > UINT32_MAX
+    if (a <= (size_t)UINT32_MAX && b <= (size_t)UINT32_MAX) {
+        *out = a * b;
+        return true;
+    }
+#endif
+#if defined(__GNUC__) || defined(__clang__) || defined(__CPROVER__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
+    if (b > SIZE_MAX / a) return false;
     *out = a * b;
     return true;
+#endif
 }
 
 static size_t row_byte_stride(uint32_t qtype, uint32_t K) {
+    if (K == 0u) return 0u;
+    size_t out = 0u;
     switch (qtype) {
-        case Q4_AUD_QT_F32:      return (size_t)K * 4u;
-        case Q4_AUD_QT_F16:      return (size_t)K * 2u;
-        case Q4_AUD_QT_BF16:     return (size_t)K * 2u;
-        case Q4_AUD_QT_Q8_0_G32: return ((size_t)(K + 31u) / 32u) * Q4_AUD_Q8_BLOCK_BYTES;
-        case Q4_AUD_QT_Q4_0_G32: return ((size_t)(K + 31u) / 32u) * Q4_AUD_Q4_BLOCK_BYTES;
-        default:                 return 0u;
+        case Q4_AUD_QT_F32:
+            return mul_size_checked((size_t)K, 4u, &out) ? out : 0u;
+        case Q4_AUD_QT_F16:
+        case Q4_AUD_QT_BF16:
+            return mul_size_checked((size_t)K, 2u, &out) ? out : 0u;
+        case Q4_AUD_QT_Q8_0_G32: {
+            const uint64_t nblk = ((uint64_t)K + 31ULL) >> 5;
+            if (nblk > (uint64_t)SIZE_MAX) return 0u;
+            return mul_size_checked((size_t)nblk, (size_t)Q4_AUD_Q8_BLOCK_BYTES, &out) ? out : 0u;
+        }
+        case Q4_AUD_QT_Q4_0_G32: {
+            const uint64_t nblk = ((uint64_t)K + 31ULL) >> 5;
+            if (nblk > (uint64_t)SIZE_MAX) return 0u;
+            return mul_size_checked((size_t)nblk, (size_t)Q4_AUD_Q4_BLOCK_BYTES, &out) ? out : 0u;
+        }
+        default:
+            return 0u;
     }
 }
 
 size_t q4_aud_expected_bytes(uint32_t qtype, uint32_t n_dims, const uint32_t dims[4]) {
     if (!dims || n_dims == 0u || n_dims > 4u) return 0u;
     size_t outer = 1u;
-    for (uint32_t i = 0u; i + 1u < n_dims; i++) {
+    for (uint32_t i = 0u; i < 3u && (i + 1u) < n_dims; i++) {
         if (dims[i] == 0u) return 0u;
         if (!mul_size_checked(outer, (size_t)dims[i], &outer)) return 0u;
     }
@@ -374,6 +409,86 @@ static void set_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap > 0u) {
         snprintf(buf, cap, "%s", msg ? msg : "unknown error");
     }
+}
+
+int q4_aud_validate_header(const q4_audio_header_t *hdr,
+                           uint64_t file_size,
+                           char *err_buf,
+                           size_t err_cap) {
+    if (!hdr) {
+        set_err(err_buf, err_cap, "q4_aud_validate_header: invalid arguments");
+        return Q4_AUD_ERR_ARG;
+    }
+    if (file_size < (uint64_t)Q4_AUD_HEADER_BYTES) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: file missing or smaller than 128 B header");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    if (hdr->magic[0] != Q4_AUD_MAGIC_0 || hdr->magic[1] != Q4_AUD_MAGIC_1 ||
+        hdr->magic[2] != Q4_AUD_MAGIC_2 || hdr->magic[3] != Q4_AUD_MAGIC_3) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: bad Q4AU magic");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    if (hdr->version != Q4_AUD_FORMAT_VERSION) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: unsupported Q4AU version");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    if (hdr->model_kind != (uint32_t)Q4_AUD_MODEL_QWEN3_ASR_06B &&
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS &&
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_COHERE_ASR2 &&
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: unknown model_kind");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    if (hdr->n_tensors > Q4_AUD_MAX_TENSORS) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: n_tensors exceeds safety cap");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    if (hdr->meta_json_len > Q4_AUD_MAX_META_BYTES ||
+        hdr->meta_json_off > file_size ||
+        hdr->meta_json_len > file_size - hdr->meta_json_off) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: meta_json out of bounds");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    if (hdr->vocab_len > Q4_AUD_MAX_VOCAB_BYTES ||
+        hdr->vocab_off > file_size ||
+        hdr->vocab_len > file_size - hdr->vocab_off) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: vocab blob out of bounds");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const uint64_t tbl_bytes = (uint64_t)hdr->n_tensors * (uint64_t)Q4_AUD_TENSOR_ENTRY_SIZE;
+    if (hdr->n_tensors > 0u) {
+        if (hdr->tensor_table_off < (uint64_t)Q4_AUD_HEADER_BYTES ||
+            hdr->tensor_table_off > file_size ||
+            tbl_bytes > file_size - hdr->tensor_table_off) {
+            set_err(err_buf, err_cap, "q4_aud_file_open: tensor table out of bounds");
+            return Q4_AUD_ERR_FORMAT;
+        }
+    }
+    return Q4_AUD_OK;
+}
+
+int q4_aud_validate_tensor_entry(const q4_audio_tensor_entry_t *te,
+                                 uint64_t file_size,
+                                 char *err_buf,
+                                 size_t err_cap) {
+    if (!te) {
+        set_err(err_buf, err_cap, "q4_aud_validate_tensor_entry: invalid arguments");
+        return Q4_AUD_ERR_ARG;
+    }
+    if (te->qtype > (uint32_t)Q4_AUD_QT_BF16 || te->n_dims == 0u || te->n_dims > 4u) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: invalid tensor qtype or n_dims");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const size_t exp_bytes = q4_aud_expected_bytes(te->qtype, te->n_dims, te->dims);
+    if (exp_bytes == 0u ||
+        te->byte_size < (uint64_t)exp_bytes ||
+        te->data_off < (uint64_t)Q4_AUD_HEADER_BYTES ||
+        te->data_off > file_size ||
+        te->byte_size > file_size - te->data_off) {
+        set_err(err_buf, err_cap, "q4_aud_file_open: tensor payload bounds/size mismatch");
+        return Q4_AUD_ERR_FORMAT;
+    }
+    return Q4_AUD_OK;
 }
 
 int q4_aud_file_open(const char *path,
@@ -423,33 +538,11 @@ int q4_aud_file_open(const char *path,
 
     q4_audio_header_t hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    if (hdr.magic[0] != Q4_AUD_MAGIC_0 || hdr.magic[1] != Q4_AUD_MAGIC_1 ||
-        hdr.magic[2] != Q4_AUD_MAGIC_2 || hdr.magic[3] != Q4_AUD_MAGIC_3) {
+    int hrc = q4_aud_validate_header(&hdr, (uint64_t)fsz, err_buf, err_cap);
+    if (hrc != Q4_AUD_OK) {
         if (is_mmap) munmap(base, fsz); else free(base);
         close(fd);
-        set_err(err_buf, err_cap, "q4_aud_file_open: bad Q4AU magic");
-        return Q4_AUD_ERR_FORMAT;
-    }
-    if (hdr.version != Q4_AUD_FORMAT_VERSION) {
-        if (is_mmap) munmap(base, fsz); else free(base);
-        close(fd);
-        set_err(err_buf, err_cap, "q4_aud_file_open: unsupported Q4AU version");
-        return Q4_AUD_ERR_FORMAT;
-    }
-    if (hdr.model_kind != (uint32_t)Q4_AUD_MODEL_QWEN3_ASR_06B &&
-        hdr.model_kind != (uint32_t)Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS &&
-        hdr.model_kind != (uint32_t)Q4_AUD_MODEL_COHERE_ASR2 &&
-        hdr.model_kind != (uint32_t)Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC) {
-        if (is_mmap) munmap(base, fsz); else free(base);
-        close(fd);
-        set_err(err_buf, err_cap, "q4_aud_file_open: unknown model_kind");
-        return Q4_AUD_ERR_FORMAT;
-    }
-    if (hdr.n_tensors > Q4_AUD_MAX_TENSORS) {
-        if (is_mmap) munmap(base, fsz); else free(base);
-        close(fd);
-        set_err(err_buf, err_cap, "q4_aud_file_open: n_tensors exceeds safety cap");
-        return Q4_AUD_ERR_FORMAT;
+        return hrc;
     }
 
     /* Mandatory fail-closed FIPS 180-4 SHA-256 verification over [128 .. file_size) */
@@ -478,34 +571,7 @@ int q4_aud_file_open(const char *path,
         sha_ok = true;
     }
 
-    /* Bounds-check metadata JSON, vocab blob, and tensor table */
-    if (hdr.meta_json_len > Q4_AUD_MAX_META_BYTES ||
-        hdr.meta_json_off > (uint64_t)fsz ||
-        hdr.meta_json_len > (uint64_t)fsz - hdr.meta_json_off) {
-        if (is_mmap) munmap(base, fsz); else free(base);
-        close(fd);
-        set_err(err_buf, err_cap, "q4_aud_file_open: meta_json out of bounds");
-        return Q4_AUD_ERR_FORMAT;
-    }
-    if (hdr.vocab_len > Q4_AUD_MAX_VOCAB_BYTES ||
-        hdr.vocab_off > (uint64_t)fsz ||
-        hdr.vocab_len > (uint64_t)fsz - hdr.vocab_off) {
-        if (is_mmap) munmap(base, fsz); else free(base);
-        close(fd);
-        set_err(err_buf, err_cap, "q4_aud_file_open: vocab blob out of bounds");
-        return Q4_AUD_ERR_FORMAT;
-    }
     const uint64_t tbl_bytes = (uint64_t)hdr.n_tensors * (uint64_t)Q4_AUD_TENSOR_ENTRY_SIZE;
-    if (hdr.n_tensors > 0u) {
-        if (hdr.tensor_table_off < (uint64_t)Q4_AUD_HEADER_BYTES ||
-            hdr.tensor_table_off > (uint64_t)fsz ||
-            tbl_bytes > (uint64_t)fsz - hdr.tensor_table_off) {
-            if (is_mmap) munmap(base, fsz); else free(base);
-            close(fd);
-            set_err(err_buf, err_cap, "q4_aud_file_open: tensor table out of bounds");
-            return Q4_AUD_ERR_FORMAT;
-        }
-    }
 
     q4_audio_file_t *f = (q4_audio_file_t *)calloc(1u, sizeof(*f));
     if (!f) {
@@ -554,20 +620,10 @@ int q4_aud_file_open(const char *path,
         for (uint32_t i = 0u; i < hdr.n_tensors; i++) {
             q4_audio_tensor_entry_t *te = &f->tensors[i];
             te->name[63] = '\0';
-            if (te->qtype > (uint32_t)Q4_AUD_QT_BF16 || te->n_dims == 0u || te->n_dims > 4u) {
+            int trc = q4_aud_validate_tensor_entry(te, (uint64_t)fsz, err_buf, err_cap);
+            if (trc != Q4_AUD_OK) {
                 q4_aud_file_close(f);
-                set_err(err_buf, err_cap, "q4_aud_file_open: invalid tensor qtype or n_dims");
-                return Q4_AUD_ERR_FORMAT;
-            }
-            const size_t exp_bytes = q4_aud_expected_bytes(te->qtype, te->n_dims, te->dims);
-            if (exp_bytes == 0u ||
-                te->byte_size < (uint64_t)exp_bytes ||
-                te->data_off < (uint64_t)Q4_AUD_HEADER_BYTES ||
-                te->data_off > (uint64_t)fsz ||
-                te->byte_size > (uint64_t)fsz - te->data_off) {
-                q4_aud_file_close(f);
-                set_err(err_buf, err_cap, "q4_aud_file_open: tensor payload bounds/size mismatch");
-                return Q4_AUD_ERR_FORMAT;
+                return trc;
             }
         }
     }
@@ -705,13 +761,18 @@ int q4_aud_tensor_to_f32(const q4_audio_file_t *f,
                          const q4_audio_tensor_entry_t *te,
                          float *out_f32,
                          size_t max_elems) {
-    if (!f || !te || !out_f32) return Q4_AUD_ERR_ARG;
+    if (!f || !te || !out_f32 || te->n_dims == 0u || te->n_dims > 4u) return Q4_AUD_ERR_ARG;
     const uint8_t *data = q4_aud_tensor_data(f, te);
     if (!data) return Q4_AUD_ERR_FORMAT;
     size_t outer = 1u;
-    for (uint32_t i = 0u; i + 1u < te->n_dims; i++) outer *= te->dims[i];
+    for (uint32_t i = 0u; i + 1u < te->n_dims; i++) {
+        if (!mul_size_checked(outer, (size_t)te->dims[i], &outer)) return Q4_AUD_ERR_ARG;
+    }
     const uint32_t inner = te->dims[te->n_dims - 1u];
-    if (outer * (size_t)inner > max_elems) return Q4_AUD_ERR_ARG;
+    size_t total_elems = 0u;
+    if (!mul_size_checked(outer, (size_t)inner, &total_elems) || total_elems > max_elems) {
+        return Q4_AUD_ERR_ARG;
+    }
     const size_t rstride = row_byte_stride(te->qtype, inner);
     for (size_t r = 0u; r < outer; r++) {
         dequant_row(data + r * rstride, te->qtype, inner, out_f32 + r * inner);

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* vtcm_mgr.c - Runtime-parameterized 8 MB VTCM arena manager (Hexagon v81).
  * Matches docs/HEXAGON_V81_HMX_NOTES.md Sec. 7:
  *   - 0..96 KiB permanent pinned section (IQ LUTs, HMX bias blocks, Benes tables, uDMA descs)

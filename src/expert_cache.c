@@ -5253,7 +5253,7 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
         }
     } else {
         /* Fallback: flat uint32_t[n_layers * n_experts] */
-        rewind(f);
+        if (fseek(f, 0, SEEK_SET) != 0) { free(freqs); fclose(f); return -1; }
         uint32_t *tmp32 = (uint32_t *)malloc((size_t)n_total * sizeof(uint32_t));
         if (!tmp32 || fread(tmp32, sizeof(uint32_t), n_total, f) != n_total) {
             free(tmp32); free(freqs); fclose(f); return -1;
@@ -7117,7 +7117,6 @@ bool q4_ecache_d05_poll(q4_expert_cache_t *ec) {
     /* 2. Check pf_seq (DSP -> Host D0.5 lookahead trigger for target_layer = L+1) */
     uint64_t pseq = __atomic_load_n(&mb->pf_seq, __ATOMIC_ACQUIRE);
     if (pseq == ec->d05_last_pf_seq) return did_work;
-    did_work = true;
 
     uint32_t tlay    = __atomic_load_n(&mb->target_layer, __ATOMIC_RELAXED);
     uint32_t bk      = __atomic_load_n(&mb->batch_k, __ATOMIC_RELAXED);

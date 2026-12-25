@@ -70,7 +70,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 HW_QUANT_DIR = REPO_ROOT / "hw_quant"
 HW_QUANT_V4_DIR = HW_QUANT_DIR / "v4"
 HW_QUANT_V5_DIR = HW_QUANT_DIR / "v5"
-for _p in (str(HW_QUANT_DIR), str(HW_QUANT_V4_DIR), str(HW_QUANT_V5_DIR)):
+HW_QUANT_DF2_DIR = HW_QUANT_DIR / "dflash2_v5"
+for _p in (str(HW_QUANT_DIR), str(HW_QUANT_V4_DIR), str(HW_QUANT_V5_DIR), str(HW_QUANT_DF2_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -82,6 +83,16 @@ assert struct.calcsize(_TDESC_FMT) == 128
 
 FP16_MIN_NORMAL = math.ldexp(1.0, -14)  # 6.103515625e-5 (0x0400)
 FP16_MAX_NORMAL = 65504.0
+
+# Exact Q8_0 row-major cold codebook sidecar ("Q4CB" v1) constants (include/q4_format.h parity)
+Q4_QT_Q8_0 = 11
+Q4_CB_COLD_MAGIC = 0x42433451  # "Q4CB" LE
+Q4_CB_COLD_VERSION = 1
+Q4_CB_Q8_0_BLOCK_ELEMS = 32
+Q4_CB_Q8_0_BLOCK_BYTES = 34    # 2B IEEE FP16 scale + 32B int8 -> 272 B/row for rank=256
+Q4_CB_DEFAULT_HOT_VOCAB = 65536
+_Q4CB_HDR_FMT = "<16I15Q64s32s3816s"
+assert struct.calcsize(_Q4CB_HDR_FMT) == 4096
 
 # Exact Harmony V5 / Wave-12 FTQ1-t4 ABI constants (1:1 with include/q4_format.h & export_ac_dense_sidecars.py)
 Q4_QT_HVX_FITQ_T4 = 63
@@ -182,6 +193,483 @@ def quantize_codebook_q8_nonftz(
     q_np, s_u16, d_final = scales_f32_to_nonftz_u16(d_q, q, is_signed_q8=True, exp_bias=exp_bias)
     dq = (torch.from_numpy(q_np.astype(np.float32)).to(w_cb.device).reshape(N, G, 64) * d_final).reshape(N, K)
     return q_np, s_u16, dq
+
+
+def quantize_codebook_w4_nonftz(
+    w_cb: torch.Tensor, exp_bias: int = cq.CANONICAL_EXP_BIAS
+) -> Tuple[np.ndarray, np.ndarray, torch.Tensor]:
+    """Quantize a `[V, R]` CandidateSelector codebook to `W4_G64` (`HVX_TILE32`, no FWHT, 0 subnormals).
+
+    Cuts resident DFlash2 codebook RAM from `125.04 MiB` (`Q8_G64`) to `64.41 MiB` (`-60.63 MiB`,
+    `0` UFS IOPS) while remaining 100% compatible with `q4_dequant_row_ref` (`Q4_QT_HVX_W4_G64`).
+    """
+    N, K = w_cb.shape
+    assert N % 32 == 0 and K % 256 == 0, f"W4_G64 codebook requires N%32==0 & K%256==0, got {(N, K)}"
+    wf = w_cb.detach().float()
+    q_np_raw, s_u16_raw, _ = cq.quantize_rtn(wf, "W4", scale_shifted=True)
+    inv_sh = math.ldexp(1.0, -int(exp_bias))
+    d_true_t = (
+        torch.from_numpy(s_u16_raw.view(np.float16).astype(np.float32)).to(wf.device) * inv_sh
+    )
+    q_t = torch.from_numpy(q_np_raw).to(wf.device).reshape(N, K // 64, 64)
+    q_np, s_u16, d_final = scales_f32_to_nonftz_u16(
+        d_true_t, q_t, is_signed_q8=False, exp_bias=exp_bias
+    )
+    dq = (
+        (2.0 * torch.from_numpy(q_np.astype(np.float32)).to(wf.device).reshape(N, K // 64, 64) - 15.0)
+        * d_final
+    ).reshape(N, K)
+    return q_np, s_u16, dq
+
+
+def quantize_pack_rowmajor_q8_0(
+    w_rows: torch.Tensor,
+) -> Tuple[bytes, np.ndarray, Dict[str, Any]]:
+    """Quantize and pack `[N_rows, R]` into flat row-major GGML `Q8_0` (`34 B / 32-elem block`, `272 B/row` for `R=256`).
+
+    Bit-exact 1:1 with `dsp/q4_dequant_ref.c:548-552` (`scale_exp_bias=0`, 0 FP16 subnormals/NaN/Inf).
+    Returns `(raw_bytes, dequant_f32 [N_rows, R], scale_audit)`.
+    """
+    if w_rows.ndim != 2:
+        raise ValueError(f"Expected 2D matrix for row-major Q8_0, got {tuple(w_rows.shape)}")
+    n_rows, rank = int(w_rows.shape[0]), int(w_rows.shape[1])
+    if rank % Q4_CB_Q8_0_BLOCK_ELEMS != 0:
+        raise ValueError(f"Row-major Q8_0 requires rank % 32 == 0, got rank={rank}")
+    n_blocks = rank // Q4_CB_Q8_0_BLOCK_ELEMS
+
+    w_np = np.ascontiguousarray(w_rows.detach().cpu().float().numpy(), dtype=np.float32)
+    if not np.all(np.isfinite(w_np)):
+        raise ValueError("Non-finite weights encountered in row-major Q8_0 codebook packing")
+    wb = w_np.reshape(n_rows, n_blocks, Q4_CB_Q8_0_BLOCK_ELEMS)
+    amax = np.max(np.abs(wb), axis=-1, keepdims=True)
+    d_raw = amax / np.float32(127.0)
+    if (float(d_raw.max()) if d_raw.size else 0.0) >= FP16_MAX_NORMAL:
+        raise OverflowError("FP16 scale overflow in row-major Q8_0 codebook packing")
+
+    # Strict non-FTZ zero-subnormal FP16 scale flush
+    sub_mask = (d_raw > 0.0) & (d_raw < FP16_MIN_NORMAL)
+    d_clean = np.where(sub_mask, np.float32(0.0), d_raw).astype("<f2")
+    s_u16 = d_clean.view("<u2").reshape(n_rows, n_blocks)
+    sub_bits = ((s_u16 & 0x7C00) == 0) & ((s_u16 & 0x03FF) != 0)
+    if np.any(sub_bits):
+        s_u16[sub_bits] = 0
+    zero_mask = (s_u16 & 0x7FFF) == 0
+
+    d_f32 = s_u16.view("<f2").astype(np.float32)[..., None]
+    inv_d = np.where(d_f32 > 0.0, 1.0 / np.where(d_f32 > 0.0, d_f32, 1.0), 0.0).astype(np.float32)
+    q_i8 = np.clip(np.rint(wb * inv_d), -127.0, 127.0).astype(np.int8)
+    q_i8[zero_mask] = 0
+
+    # Pack exact 34-byte blocks: [2B <f2 d][32B int8 q[0..31]] -> 272 B/row for R=256
+    d_bytes = s_u16.view(np.uint8).reshape(n_rows, n_blocks, 2)
+    q_bytes = q_i8.view(np.uint8).reshape(n_rows, n_blocks, Q4_CB_Q8_0_BLOCK_ELEMS)
+    packed = np.concatenate([d_bytes, q_bytes], axis=-1)
+    assert packed.shape == (n_rows, n_blocks, Q4_CB_Q8_0_BLOCK_BYTES)
+    dq = (q_i8.astype(np.float32) * d_f32).reshape(n_rows, rank)
+    sa = cq.audit_fp16_scales(s_u16, label="cold_codebook_q8_0", fail_closed=True, exp_bias=0)
+    if sa["subnormal"] != 0 or sa["overflow"] != 0:
+        raise RuntimeError(f"Row-major Q8_0 scale hygiene failure: {sa}")
+    return packed.tobytes(), dq, sa
+
+
+def dequant_rowmajor_q8_0_rows(
+    blob: bytes | memoryview,
+    row_indices: Sequence[int],
+    rank: int,
+) -> np.ndarray:
+    """Decode arbitrary row indices directly from a row-major `Q8_0` (`272 B/row` for `R=256`) buffer."""
+    if rank % Q4_CB_Q8_0_BLOCK_ELEMS != 0:
+        raise ValueError(f"rank={rank} must be divisible by 32")
+    n_blocks = rank // Q4_CB_Q8_0_BLOCK_ELEMS
+    row_bytes = n_blocks * Q4_CB_Q8_0_BLOCK_BYTES
+    mv = memoryview(blob)
+    out = np.empty((len(row_indices), rank), dtype=np.float32)
+    for out_i, r_idx in enumerate(row_indices):
+        off = int(r_idx) * row_bytes
+        if off < 0 or off + row_bytes > len(mv):
+            raise IndexError(f"Cold codebook row {r_idx} out of range for buffer len {len(mv)}")
+        blk = np.frombuffer(mv[off : off + row_bytes], dtype=np.uint8).reshape(n_blocks, Q4_CB_Q8_0_BLOCK_BYTES)
+        d = np.ascontiguousarray(blk[:, :2]).view("<f2").astype(np.float32)  # [nb, 1]
+        q = blk[:, 2:].view(np.int8).astype(np.float32)                     # [nb, 32]
+        out[out_i] = (q * d).reshape(rank)
+    return out
+
+
+def build_arabic_pinned_hot_cold_split(
+    vocab_size: int,
+    *,
+    hot_vocab_size: int = Q4_CB_DEFAULT_HOT_VOCAB,
+    vocab_json: Optional[Path] = None,
+    tokenizer_json: Optional[Path] = None,
+    arabic_token_ids: Optional[Sequence[int]] = None,
+    bidi_token_ids: Optional[Sequence[int]] = None,
+    byte_token_ids: Optional[Sequence[int]] = None,
+    ctrl_token_ids: Optional[Sequence[int]] = None,
+    priority_order: Optional[Sequence[int]] = None,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Build deterministic bijective `hot_vocab_size` Arabic-pinned permutation for 8 GB hot/cold codebooks.
+
+    Guarantees 100% of control tokens, single-byte tokens (`256`), 5-block Arabic tokens (`8,826`),
+    and Arabic Bidi/ZWNJ tokens (`+3`, total `8,829` Arabic+Bidi on Qwen4) reside inside hot RAM
+    `[0 .. hot_vocab_size)` with **0 cold Arabic/Bidi/byte tokens**!
+    """
+    v_full = int(vocab_size)
+    hot_n = int(hot_vocab_size)
+    if hot_n <= 0 or hot_n > v_full or (hot_n % 32) != 0:
+        raise ValueError(f"hot_vocab_size={hot_n} must be a positive multiple of 32 and <= vocab_size={v_full}")
+
+    ctrl_ids: List[int] = list(ctrl_token_ids) if ctrl_token_ids is not None else []
+    byte_ids: List[int] = list(byte_token_ids) if byte_token_ids is not None else []
+    ar_ids: List[int] = list(arabic_token_ids) if arabic_token_ids is not None else []
+    bi_ids: List[int] = list(bidi_token_ids) if bidi_token_ids is not None else []
+
+    if vocab_json is not None:
+        vp = Path(vocab_json)
+        if not vp.is_file():
+            raise FileNotFoundError(f"Arabic-pinned hot/cold codebook split vocab_json not found: {vp}")
+        import dflash2_v6b_align as v6a  # noqa: WPS433
+
+        cls_m = v6a.classify_arabic_bidi_vocab_json(
+            vp, tokenizer_json_path=tokenizer_json, vocab_size=v_full
+        )
+        ctrl_ids = sorted(set(ctrl_ids) | set(cls_m["ctrl_ids"]))
+        byte_ids = sorted(set(byte_ids) | set(cls_m["byte_ids"]))
+        ar_ids = sorted(set(ar_ids) | set(cls_m["arabic_ids"]))
+        bi_ids = sorted(set(bi_ids) | set(cls_m["bidi_only_ids"]))
+    elif not (ar_ids or bi_ids):
+        raise ValueError(
+            "Arabic-pinned hot/cold codebook split requires an existing --vocab-json or explicit "
+            "arabic_token_ids/bidi_token_ids (refusing silent 0-Arabic fallback)"
+        )
+
+    def _valid(ids: Sequence[int]) -> List[int]:
+        return sorted({int(t) for t in ids if 0 <= int(t) < v_full})
+
+    ctrl_v = _valid(ctrl_ids)
+    byte_v = _valid(byte_ids)
+    ar_v = _valid(ar_ids)
+    bi_v = _valid(bi_ids)
+    ar_bidi_union = sorted(set(ar_v) | set(bi_v))
+    if not ar_bidi_union:
+        raise ValueError(
+            "Arabic-pinned hot/cold codebook split classified 0 Arabic/Bidi tokens "
+            "(check vocab_json or arabic_token_ids; refusing silent 0-Arabic split)"
+        )
+
+    pinned: List[int] = []
+    seen: set[int] = set()
+    for grp in (ctrl_v, byte_v, ar_v, bi_v):
+        for tid in grp:
+            if tid not in seen:
+                seen.add(tid)
+                pinned.append(tid)
+    if len(pinned) > hot_n:
+        raise ValueError(
+            f"Pinned mandatory tokens ({len(pinned)}) exceed hot_vocab_size ({hot_n}); increase --hot-vocab-size"
+        )
+
+    new_to_old_list = list(pinned)
+    if priority_order is not None:
+        for tid in priority_order:
+            t_int = int(tid)
+            if 0 <= t_int < v_full and t_int not in seen:
+                seen.add(t_int)
+                new_to_old_list.append(t_int)
+    for tid in range(v_full):
+        if tid not in seen:
+            seen.add(tid)
+            new_to_old_list.append(tid)
+
+    assert len(new_to_old_list) == v_full
+    new_to_old = np.asarray(new_to_old_list, dtype=np.uint32)
+    old_to_new = np.empty(v_full, dtype=np.uint32)
+    old_to_new[new_to_old] = np.arange(v_full, dtype=np.uint32)
+
+    ar_cold = int(sum(1 for t in ar_v if int(old_to_new[t]) >= hot_n))
+    bi_cold = int(sum(1 for t in bi_v if int(old_to_new[t]) >= hot_n))
+    byte_cold = int(sum(1 for t in byte_v if int(old_to_new[t]) >= hot_n))
+    ctrl_cold = int(sum(1 for t in ctrl_v if int(old_to_new[t]) >= hot_n))
+    if ar_cold != 0 or bi_cold != 0 or byte_cold != 0 or ctrl_cold != 0:
+        raise RuntimeError(
+            f"Hot/cold codebook pinning invariant violated: ar_cold={ar_cold} bi_cold={bi_cold} "
+            f"byte_cold={byte_cold} ctrl_cold={ctrl_cold}"
+        )
+
+    audit = {
+        "vocab_size": v_full,
+        "hot_vocab_size": hot_n,
+        "cold_vocab_size": v_full - hot_n,
+        "pinned_total": len(pinned),
+        "ctrl_pinned": len(ctrl_v),
+        "byte_pinned": len(byte_v),
+        "arabic_pinned": len(ar_v),
+        "bidi_only_pinned": len(bi_v),
+        "arabic_bidi_pinned": len(ar_bidi_union),
+        "arabic_cold_count": ar_cold,
+        "bidi_cold_count": bi_cold,
+        "byte_cold_count": byte_cold,
+        "ctrl_cold_count": ctrl_cold,
+        "bijection_ok": True,
+    }
+    return new_to_old, old_to_new, audit
+
+
+def emit_rowmajor_cold_codebook_sidecar(
+    pred_cb: torch.Tensor,
+    succ_cb: torch.Tensor,
+    sidecar_path: str | Path,
+    *,
+    hot_vocab_size: int = Q4_CB_DEFAULT_HOT_VOCAB,
+    hot_codebook_qtype: str = "q8_g64",
+    vocab_json: Optional[Path] = None,
+    tokenizer_json: Optional[Path] = None,
+    arabic_token_ids: Optional[Sequence[int]] = None,
+    bidi_token_ids: Optional[Sequence[int]] = None,
+    byte_token_ids: Optional[Sequence[int]] = None,
+    ctrl_token_ids: Optional[Sequence[int]] = None,
+    priority_order: Optional[Sequence[int]] = None,
+    source_sha256: Optional[bytes] = None,
+    verify_readback: bool = True,
+) -> Dict[str, Any]:
+    """Emit 8 GB `64K` Arabic-pinned hot codebooks (`TILE32`) + `272 B/row` row-major `Q8_0` cold sidecar (`Q4CB` v1).
+
+    Eliminates the `46.5x` `TILE32` read-amplification trap (`V7_AUDIT_04` P0-4) on 8 GB UFS 3.1 devices:
+      - `hot_pred` & `hot_succ` (`64K` rows incl. all `8,829` Arabic+Bidi + `256` byte tokens) stay resident
+        in RAM (`~33.0 MiB` `Q8_G64` or `~17.0 MiB` `W4_G64`, saving `-92 to -108 MiB` vs `125.04 MiB`!).
+      - `cold_pred` & `cold_succ` (`vocab - hot` rows) are packed flat row-major `Q8_0` (`272 B/row` for
+        rank `256`), enabling direct single-4K `O_DIRECT` page reads per cold miss!
+    """
+    if hot_codebook_qtype not in ("q8_g64", "w4_g64"):
+        raise ValueError(f"Unsupported hot_codebook_qtype={hot_codebook_qtype!r}; expected 'q8_g64' or 'w4_g64'")
+    if pred_cb.shape != succ_cb.shape or pred_cb.ndim != 2:
+        raise ValueError(f"Codebook shape mismatch: pred={tuple(pred_cb.shape)} succ={tuple(succ_cb.shape)}")
+    v_full, rank = int(pred_cb.shape[0]), int(pred_cb.shape[1])
+    if rank % 256 != 0:
+        raise ValueError(f"Codebook rank={rank} must be a multiple of 256")
+    eff_hot_n = min(int(hot_vocab_size), v_full)
+    if eff_hot_n % 32 != 0:
+        raise ValueError(f"hot_vocab_size={eff_hot_n} must be a multiple of 32")
+
+    new_to_old, old_to_new, pin_audit = build_arabic_pinned_hot_cold_split(
+        v_full,
+        hot_vocab_size=eff_hot_n,
+        vocab_json=vocab_json,
+        tokenizer_json=tokenizer_json,
+        arabic_token_ids=arabic_token_ids,
+        bidi_token_ids=bidi_token_ids,
+        byte_token_ids=byte_token_ids,
+        ctrl_token_ids=ctrl_token_ids,
+        priority_order=priority_order,
+    )
+    hot_idx_t = torch.from_numpy(new_to_old[:eff_hot_n].astype(np.int64))
+    cold_idx_t = torch.from_numpy(new_to_old[eff_hot_n:].astype(np.int64))
+    cold_n = v_full - eff_hot_n
+
+    pred_cpu = pred_cb.detach().cpu().float()
+    succ_cpu = succ_cb.detach().cpu().float()
+
+    hot_fmt = "W4" if hot_codebook_qtype == "w4_g64" else "Q8"
+    hot_qt_id = cq.FMT_HVX_W4_G64 if hot_fmt == "W4" else cq.FMT_HVX_Q8_G64
+    q_fn = quantize_codebook_w4_nonftz if hot_fmt == "W4" else quantize_codebook_q8_nonftz
+
+    hp_q, hp_s, hp_dq = q_fn(pred_cpu[hot_idx_t], exp_bias=cq.CANONICAL_EXP_BIAS)
+    hs_q, hs_s, hs_dq = q_fn(succ_cpu[hot_idx_t], exp_bias=cq.CANONICAL_EXP_BIAS)
+    hot_pred_blob = cq.pack_matrix(hot_fmt, hp_q, hp_s)
+    hot_succ_blob = cq.pack_matrix(hot_fmt, hs_q, hs_s)
+
+    cold_row_bytes = (rank // Q4_CB_Q8_0_BLOCK_ELEMS) * Q4_CB_Q8_0_BLOCK_BYTES
+    if cold_n > 0:
+        cold_pred_blob, cp_dq, cp_sa = quantize_pack_rowmajor_q8_0(pred_cpu[cold_idx_t])
+        cold_succ_blob, cs_dq, cs_sa = quantize_pack_rowmajor_q8_0(succ_cpu[cold_idx_t])
+    else:
+        cold_pred_blob, cp_dq, cp_sa = b"", np.zeros((0, rank), dtype=np.float32), {}
+        cold_succ_blob, cs_dq, cs_sa = b"", np.zeros((0, rank), dtype=np.float32), {}
+
+    old_to_new_bytes = old_to_new.astype("<u4").tobytes()
+    new_to_old_bytes = new_to_old.astype("<u4").tobytes()
+
+    out_p = Path(sidecar_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    src_sha = source_sha256 if (source_sha256 is not None and len(source_sha256) == 32) else (b"\x00" * 32)
+
+    full_q8_bytes = 2 * (v_full // 32) * 33 * rank
+    hot_cb_bytes = len(hot_pred_blob) + len(hot_succ_blob)
+    cold_cb_bytes = len(cold_pred_blob) + len(cold_succ_blob)
+    meta_dict: Dict[str, Any] = {
+        "format": "Q4CB_v1",
+        "vocab_size": v_full,
+        "hot_vocab_size": eff_hot_n,
+        "cold_vocab_size": cold_n,
+        "selector_rank": rank,
+        "hot_qtype": hot_codebook_qtype,
+        "hot_qtype_id": hot_qt_id,
+        "hot_layout": "Q4_LAYOUT_HVX_TILE32",
+        "hot_ram_bytes": hot_cb_bytes,
+        "hot_ram_mib": round(hot_cb_bytes / (1024.0 ** 2), 3),
+        "ram_saved_vs_full_q8_mib": round((full_q8_bytes - hot_cb_bytes) / (1024.0 ** 2), 3),
+        "cold_qtype": "Q8_0",
+        "cold_qtype_id": Q4_QT_Q8_0,
+        "cold_layout": "Q4_LAYOUT_ROW_MAJOR",
+        "cold_row_bytes": cold_row_bytes,
+        "cold_ufs_bytes": cold_cb_bytes,
+        "cold_ufs_mib": round(cold_cb_bytes / (1024.0 ** 2), 3),
+        "pin_audit": pin_audit,
+        "cold_pred_scale_audit": cp_sa,
+        "cold_succ_scale_audit": cs_sa,
+    }
+    meta_bytes = json.dumps(meta_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+    with out_p.open("wb") as f:
+        f.write(b"\x00" * cq.Q4_ALIGN_PAGE)
+        o2n_off, o2n_nb = cq.write_aligned(f, old_to_new_bytes, cq.Q4_ALIGN_PAGE)
+        n2o_off, n2o_nb = cq.write_aligned(f, new_to_old_bytes, cq.Q4_ALIGN_PAGE)
+        hp_off, hp_nb = cq.write_aligned(f, hot_pred_blob, cq.Q4_ALIGN_PAGE)
+        hs_off, hs_nb = cq.write_aligned(f, hot_succ_blob, cq.Q4_ALIGN_PAGE)
+        cp_off, cp_nb = cq.write_aligned(f, cold_pred_blob, cq.Q4_ALIGN_PAGE)
+        cs_off, cs_nb = cq.write_aligned(f, cold_succ_blob, cq.Q4_ALIGN_PAGE)
+        mt_off, mt_nb = cq.write_aligned(f, meta_bytes, cq.Q4_ALIGN_PAGE)
+        end_pos = cq.align_up(f.tell(), cq.Q4_ALIGN_PAGE)
+        if end_pos > f.tell():
+            f.write(b"\x00" * (end_pos - f.tell()))
+        total_bytes = end_pos
+
+        qprof = f"Q4CB-V1-HOT_{hot_fmt}-COLD_Q8_0".encode("utf-8").ljust(64, b"\x00")[:64]
+
+        def _pack_cb_hdr(hcrc: int) -> bytes:
+            return struct.pack(
+                _Q4CB_HDR_FMT,
+                Q4_CB_COLD_MAGIC, Q4_CB_COLD_VERSION, 4096, hcrc,
+                v_full, eff_hot_n, cold_n, rank,
+                hot_qt_id, cq.LAYOUT_HVX_TILE32, cq.CANONICAL_EXP_BIAS,
+                Q4_QT_Q8_0, cq.LAYOUT_ROW_MAJOR, cold_row_bytes,
+                int(pin_audit["arabic_bidi_pinned"]), int(pin_audit["byte_pinned"]),
+                total_bytes,
+                o2n_off, len(old_to_new_bytes),
+                n2o_off, len(new_to_old_bytes),
+                hp_off, len(hot_pred_blob),
+                hs_off, len(hot_succ_blob),
+                cp_off, len(cold_pred_blob),
+                cs_off, len(cold_succ_blob),
+                mt_off, len(meta_bytes),
+                qprof, src_sha, b"\x00" * 3816,
+            )
+
+        hdr = _pack_cb_hdr(cq.crc32_u32(_pack_cb_hdr(0)))
+        assert len(hdr) == 4096
+        f.seek(0)
+        f.write(hdr)
+
+    sha_hex = cq.sha256_file(str(out_p)).hex()
+    meta_dict["path"] = str(out_p)
+    meta_dict["total_bytes"] = total_bytes
+    meta_dict["sha256"] = sha_hex
+    meta_dict["offsets"] = {
+        "old_to_new": [o2n_off, o2n_nb],
+        "new_to_old": [n2o_off, n2o_nb],
+        "hot_pred": [hp_off, hp_nb],
+        "hot_succ": [hs_off, hs_nb],
+        "cold_pred": [cp_off, cp_nb],
+        "cold_succ": [cs_off, cs_nb],
+        "meta": [mt_off, mt_nb],
+    }
+
+    if verify_readback:
+        meta_dict["readback_verification"] = verify_cold_codebook_sidecar(
+            out_p,
+            expected_hot_pred_dq=hp_dq[: min(64, eff_hot_n)].cpu().numpy(),
+            expected_hot_succ_dq=hs_dq[: min(64, eff_hot_n)].cpu().numpy(),
+            expected_cold_pred_dq=cp_dq[: min(64, cold_n)] if cold_n > 0 else None,
+            expected_cold_succ_dq=cs_dq[: min(64, cold_n)] if cold_n > 0 else None,
+        )
+
+    Path(str(out_p) + ".json").write_text(json.dumps(meta_dict, indent=2) + "\n", encoding="utf-8")
+    Path(str(out_p) + ".sha256").write_text(f"{sha_hex}  {out_p.name}\n", encoding="utf-8")
+    return meta_dict
+
+
+def verify_cold_codebook_sidecar(
+    sidecar_path: str | Path,
+    *,
+    expected_hot_pred_dq: Optional[np.ndarray] = None,
+    expected_hot_succ_dq: Optional[np.ndarray] = None,
+    expected_cold_pred_dq: Optional[np.ndarray] = None,
+    expected_cold_succ_dq: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Read back and strictly verify a `Q4CB` v1 hot/cold row-major `Q8_0` codebook sidecar."""
+    p = Path(sidecar_path)
+    fsize = p.stat().st_size
+    with p.open("rb") as f:
+        hdr = f.read(4096)
+        assert len(hdr) == 4096
+        vals = struct.unpack(_Q4CB_HDR_FMT, hdr)
+        (
+            magic, ver, hbytes, hcrc,
+            v_full, hot_n, cold_n, rank,
+            hot_qt, hot_lay, hot_eb,
+            cold_qt, cold_lay, cold_rb,
+            ar_pin_cnt, byte_pin_cnt,
+            tot_b,
+            o2n_off, o2n_len, n2o_off, n2o_len,
+            hp_off, hp_len, hs_off, hs_len,
+            cp_off, cp_len, cs_off, cs_len,
+            mt_off, mt_len,
+            _qprof, _sha, _pad,
+        ) = vals
+        assert magic == Q4_CB_COLD_MAGIC and ver == Q4_CB_COLD_VERSION and hbytes == 4096
+        assert tot_b == fsize and hot_n + cold_n == v_full and (hot_n % 32) == 0
+        assert cold_qt == Q4_QT_Q8_0 and cold_lay == cq.LAYOUT_ROW_MAJOR
+        assert cold_rb == (rank // Q4_CB_Q8_0_BLOCK_ELEMS) * Q4_CB_Q8_0_BLOCK_BYTES
+        # Verify header CRC32 (field index 3 -> bytes 12..16)
+        calc_crc = cq.crc32_u32(hdr[:12] + b"\x00\x00\x00\x00" + hdr[16:])
+        assert calc_crc == hcrc, f"Q4CB header CRC mismatch: calc=0x{calc_crc:08x} stored=0x{hcrc:08x}"
+
+        # Verify bijection of old_to_new / new_to_old
+        f.seek(o2n_off)
+        o2n = np.frombuffer(f.read(o2n_len), dtype="<u4")
+        f.seek(n2o_off)
+        n2o = np.frombuffer(f.read(n2o_len), dtype="<u4")
+        assert o2n.shape == (v_full,) and n2o.shape == (v_full,)
+        assert np.array_equal(o2n[n2o], np.arange(v_full, dtype=np.uint32)), "Permutation bijection check failed"
+        assert np.array_equal(n2o[o2n], np.arange(v_full, dtype=np.uint32)), "Inverse bijection check failed"
+
+        hot_fmt = "W4" if hot_qt == cq.FMT_HVX_W4_G64 else "Q8"
+        tile_b = (17 if hot_fmt == "W4" else 33) * rank
+        assert hp_len == (hot_n // 32) * tile_b and hs_len == (hot_n // 32) * tile_b
+        assert cp_len == cold_n * cold_rb and cs_len == cold_n * cold_rb
+
+        max_hot_err = 0.0
+        for exp_arr, off in ((expected_hot_pred_dq, hp_off), (expected_hot_succ_dq, hs_off)):
+            if exp_arr is not None and exp_arr.shape[0] > 0:
+                n_chk = int(exp_arr.shape[0])
+                n_tiles = (n_chk + 31) // 32
+                f.seek(off)
+                raw = f.read(n_tiles * tile_b)
+                deq = cq.dequant_matrix_py(hot_fmt, raw, n_tiles * 32, rank, exp_bias=hot_eb)[:n_chk]
+                max_hot_err = max(max_hot_err, float(np.max(np.abs(deq - exp_arr))))
+        assert max_hot_err == 0.0, f"Hot codebook readback mismatch: {max_hot_err}"
+
+        max_cold_err = 0.0
+        for exp_arr, off in ((expected_cold_pred_dq, cp_off), (expected_cold_succ_dq, cs_off)):
+            if exp_arr is not None and exp_arr.shape[0] > 0:
+                n_chk = int(exp_arr.shape[0])
+                f.seek(off)
+                raw = f.read(n_chk * cold_rb)
+                deq = dequant_rowmajor_q8_0_rows(raw, list(range(n_chk)), rank)
+                max_cold_err = max(max_cold_err, float(np.max(np.abs(deq - exp_arr))))
+        assert max_cold_err == 0.0, f"Cold row-major Q8_0 readback mismatch: {max_cold_err}"
+
+    return {
+        "status": "PASS",
+        "header_crc_ok": True,
+        "bijection_ok": True,
+        "hot_vocab_size": hot_n,
+        "cold_vocab_size": cold_n,
+        "cold_row_bytes": cold_rb,
+        "arabic_pinned_count": ar_pin_cnt,
+        "byte_pinned_count": byte_pin_cnt,
+        "max_hot_abs_err": max_hot_err,
+        "max_cold_abs_err": max_cold_err,
+    }
 
 
 # =============================================================================
@@ -599,16 +1087,30 @@ def pack_dflash2_v5_q4d(
     selector_wise_ft_info: Optional[Dict[str, Any]] = None,
     fitq_repo: Optional[Path] = None,
     fitq_beam: int = 8,
+    codebook_qtype: str = "q8_0",
+    emit_rowmajor_cold_codebook: Optional[str] = None,
+    hot_vocab_size: int = Q4_CB_DEFAULT_HOT_VOCAB,
+    hot_codebook_qtype: str = "q8_g64",
+    vocab_json: Optional[str | Path] = None,
+    tokenizer_json: Optional[str | Path] = None,
+    arabic_token_ids: Optional[Sequence[int]] = None,
+    bidi_token_ids: Optional[Sequence[int]] = None,
+    byte_token_ids: Optional[Sequence[int]] = None,
+    ctrl_token_ids: Optional[Sequence[int]] = None,
     device: torch.device = torch.device("cpu"),
     verify_readback: bool = True,
 ) -> Dict[str, Any]:
     """
     Pack an 81-tensor DFlash2 state dict into a spec-exact `Q4DF v1` `.q4d` binary
-    using exact `cq.pack_matrix` (`W3_G64`/`W4_G64` `HVX_TILE32` + `Q8_G64` codebooks + `F32`)
+    using exact `cq.pack_matrix` (`W3_G64`/`W4_G64` `HVX_TILE32` + `Q8_G64`/`W4_G64` codebooks + `F32`)
     and optional opt-in `method='fitq_t4'` (`20` zero-DSP-edit HMX mats as `FTQ1-t4` + `26` `W4_G64`).
     """
     t0 = time.perf_counter()
     assert method in ("gsq_w3", "gptq_w3", "w4", "fitq_t4"), f"Unsupported method: {method}"
+    if codebook_qtype not in ("q8_0", "q8_g64", "w4_g64"):
+        raise ValueError(f"Unsupported codebook_qtype={codebook_qtype!r}; expected 'q8_0', 'q8_g64', or 'w4_g64'")
+    cb_fmt = "W4" if codebook_qtype == "w4_g64" else "Q8"
+    cb_qtype_id = cq.FMT_HVX_W4_G64 if cb_fmt == "W4" else cq.FMT_HVX_Q8_G64
     bb_fmt = "W4" if method in ("w4", "fitq_t4") else "W3"
     bb_bits = 4 if method in ("w4", "fitq_t4") else 3
     min_k_align = 256 if bb_fmt == "W4" else 512
@@ -647,6 +1149,9 @@ def pack_dflash2_v5_q4d(
         "format": "Q4DF_v1",
         "method": method,
         "backbone_fmt": "FTQ1_T4+W4" if method == "fitq_t4" else bb_fmt,
+        "codebook_qtype": codebook_qtype,
+        "codebook_fmt": cb_fmt,
+        "codebook_qtype_id": cb_qtype_id,
         "fitq_t4_hmx20_enabled": (method == "fitq_t4"),
         "fitq_t4_backend": fitq_enc.backend if fitq_enc is not None else None,
         "gsq_steps": gsq_steps if method == "gsq_w3" else 0,
@@ -722,13 +1227,16 @@ def pack_dflash2_v5_q4d(
             is_quant_cb = is_cb and t.ndim == 2 and pt_shape[0] % 32 == 0 and pt_shape[1] % 256 == 0
 
             if is_quant_bb or is_quant_cb:
-                fmt = "Q8" if is_cb else bb_fmt
+                fmt = cb_fmt if is_cb else bb_fmt
                 fwht = 0 if is_cb else 64
                 W = t.detach().float().to(device)
                 extra_stat: Dict[str, Any] = {}
 
                 if is_cb:
-                    q_np, s_u16, dq_rot = quantize_codebook_q8_nonftz(W, exp_bias=cq.CANONICAL_EXP_BIAS)
+                    if cb_fmt == "W4":
+                        q_np, s_u16, dq_rot = quantize_codebook_w4_nonftz(W, exp_bias=cq.CANONICAL_EXP_BIAS)
+                    else:
+                        q_np, s_u16, dq_rot = quantize_codebook_q8_nonftz(W, exp_bias=cq.CANONICAL_EXP_BIAS)
                     Wr = W
                     tflags = cq.TFLAG_PAGE_ALIGNED | cq.TFLAG_ODIRECT_STREAM
                     seed_used = 0
@@ -884,8 +1392,10 @@ def pack_dflash2_v5_q4d(
             f.write(d)
 
         mname = model_name.encode("utf-8").ljust(128, b"\x00")[:128]
-        qprof = f"Q4-RM11-HVX-DF2-V5-{method.upper()}-B7".encode("utf-8").ljust(64, b"\x00")[:64]
-        cb_row_bytes = (cfg.selector_rank // 64) * 66 if cfg.selector_rank % 64 == 0 else cfg.selector_rank * 4
+        qprof_cb = "-CBW4" if cb_fmt == "W4" else ""
+        qprof = f"Q4-RM11-HVX-DF2-V5-{method.upper()}{qprof_cb}-B7".encode("utf-8").ljust(64, b"\x00")[:64]
+        cb_blk_bytes = 34 if cb_fmt == "W4" else 66
+        cb_row_bytes = (cfg.selector_rank // 64) * cb_blk_bytes if cfg.selector_rank % 64 == 0 else cfg.selector_rank * 4
 
         def _pack_df(hcrc: int) -> bytes:
             return struct.pack(
@@ -909,7 +1419,7 @@ def pack_dflash2_v5_q4d(
                 transformer_data_off, transformer_data_bytes,
                 cb_pred_off, cb_pred_bytes,
                 cb_succ_off, cb_succ_bytes,
-                cq.FMT_HVX_Q8_G64, cb_row_bytes,
+                cb_qtype_id, cb_row_bytes,
                 meta_off, meta_len,
                 # Provenance + ScaleAuditStats @ 504 + pad
                 mname, qprof, src_sha,
@@ -935,13 +1445,35 @@ def pack_dflash2_v5_q4d(
     if verify_readback:
         manifest["readback_verification"] = verify_q4d_readback(str(out_p), manifest, verify_refs=verify_refs)
 
+    if emit_rowmajor_cold_codebook:
+        cold_out_p = (
+            Path(str(out_p) + ".cb_cold.q4cb")
+            if str(emit_rowmajor_cold_codebook) == "AUTO"
+            else Path(emit_rowmajor_cold_codebook)
+        )
+        manifest["cold_codebook_sidecar"] = emit_rowmajor_cold_codebook_sidecar(
+            hf_state_dict[cb_pred_k],
+            hf_state_dict[cb_succ_k],
+            cold_out_p,
+            hot_vocab_size=hot_vocab_size,
+            hot_codebook_qtype=hot_codebook_qtype,
+            vocab_json=Path(vocab_json) if vocab_json else None,
+            tokenizer_json=Path(tokenizer_json) if tokenizer_json else None,
+            arabic_token_ids=arabic_token_ids,
+            bidi_token_ids=bidi_token_ids,
+            byte_token_ids=byte_token_ids,
+            ctrl_token_ids=ctrl_token_ids,
+            source_sha256=src_sha,
+            verify_readback=verify_readback,
+        )
+
     Path(str(out_p) + ".json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     Path(str(out_p) + ".sha256").write_text(f"{out_sha}  {out_p.name}\n", encoding="utf-8")
 
     sa_tot = manifest["scale_audit"]
     ftq_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if t.get("fmt") == "FTQ1_T4"]
-    bb_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if t.get("fmt") == bb_fmt]
-    q8_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if t.get("fmt") == "Q8"]
+    bb_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if t.get("fmt") == bb_fmt and "codebook" not in t["name"]]
+    cb_sqnr = [t["sqnr_db"] for t in manifest["tensors"] if "codebook" in t["name"] and "sqnr_db" in t]
     ftq_line = (
         f"  FTQ1_T4 ({len(ftq_sqnr)} HMX mats): min={min(ftq_sqnr):.3f} dB, "
         f"mean={sum(ftq_sqnr)/len(ftq_sqnr):.3f} dB, max={max(ftq_sqnr):.3f} dB\n"
@@ -952,11 +1484,15 @@ def pack_dflash2_v5_q4d(
         f"mean={sum(bb_sqnr)/len(bb_sqnr):.3f} dB, max={max(bb_sqnr):.3f} dB\n"
         if bb_sqnr else ""
     )
+    cb_line = (
+        f"  CB-{cb_fmt} ({len(cb_sqnr)} mats): min={min(cb_sqnr):.3f} dB, "
+        f"mean={sum(cb_sqnr)/len(cb_sqnr):.3f} dB\n"
+        if cb_sqnr else ""
+    )
     print(
         f"[DFlash2-V5-{method.upper()}] Packed 81 tensors -> {out_p} "
         f"({total_file_bytes:,} B / {manifest['total_mib']:.2f} MiB in {manifest['elapsed_sec']}s)\n"
-        f"{ftq_line}{bb_line}"
-        f"  Q8 ({len(q8_sqnr)} mats): min={min(q8_sqnr):.3f} dB, mean={sum(q8_sqnr)/len(q8_sqnr):.3f} dB\n"
+        f"{ftq_line}{bb_line}{cb_line}"
         f"  ScaleAudit: total={sa_tot['total']:,}, nan={sa_tot['nan']}, inf={sa_tot['inf']}, "
         f"ovf={sa_tot['overflow']}, sub={sa_tot['subnormal']}, zero={sa_tot['zero']}\n"
         f"  SHA-256: {out_sha}",
@@ -1009,6 +1545,11 @@ def verify_q4d_readback(
         tdir_off = int(fields[46])
         tdir_cnt = int(fields[47])
         assert tdir_cnt == 81 and len(manifest["tensors"]) == 81
+        hdr_cb_qtype = int(fields[54])
+        if "codebook_qtype_id" in manifest:
+            assert hdr_cb_qtype == int(manifest["codebook_qtype_id"]), (
+                f"Header codebook_qtype={hdr_cb_qtype} != manifest {manifest['codebook_qtype_id']}"
+            )
 
         f.seek(tdir_off)
         traw = f.read(tdir_cnt * 128)
@@ -1305,6 +1846,18 @@ def main() -> int:
     ap.add_argument("--fitq-repo", default="/content/fitq-ac", help="Path to fitq repo (for quantized lm_head & fast CUDA pmsplit t4)")
     ap.add_argument("--fitq-model-dir", default=None, help="Path to AlphaCentauri fitq model dir (optional)")
     ap.add_argument("--method", default="gsq_w3", choices=("gsq_w3", "gptq_w3", "w4", "fitq_t4"))
+    ap.add_argument("--codebook-qtype", default="q8_0", choices=("q8_0", "q8_g64", "w4_g64"),
+                    help="Resident codebook qtype in .q4d: 'q8_0'/'q8_g64' (default, bit-exact) or 'w4_g64' (-60.6 MiB RAM, 0 UFS IOPS)")
+    ap.add_argument("--emit-rowmajor-cold-codebook", nargs="?", const="AUTO", default=None,
+                    help="Emit 8 GB 64K Arabic-pinned hot + 272 B/row row-major Q8_0 cold codebook sidecar (optional output path, default: <out>.cb_cold.q4cb)")
+    ap.add_argument("--hot-vocab-size", type=int, default=Q4_CB_DEFAULT_HOT_VOCAB,
+                    help="Hot RAM-resident codebook vocabulary size for --emit-rowmajor-cold-codebook (multiple of 32, default: 65536)")
+    ap.add_argument("--hot-codebook-qtype", default="q8_g64", choices=("q8_g64", "w4_g64"),
+                    help="Hot codebook qtype inside the Q4CB sidecar: 'q8_g64' (~33 MiB) or 'w4_g64' (~17 MiB)")
+    ap.add_argument("--vocab-json", default=None,
+                    help="Path to target vocab.json for exact 8,829 Arabic+Bidi + 256 byte pinning (defaults to <model-dir>/vocab.json if present)")
+    ap.add_argument("--tokenizer-json", default=None,
+                    help="Optional path to target tokenizer.json for added control token pinning")
     ap.add_argument("--fitq-t4-hmx20", action="store_true",
                     help="Opt-in alias for --method fitq_t4 (20 HMX mats FTQ1-t4; down_proj/fc stay W4_G64)")
     ap.add_argument("--fitq-beam", type=int, default=8,
@@ -1388,6 +1941,17 @@ def main() -> int:
     elif method in ("gsq_w3", "gptq_w3"):
         print("[pack-v5] WARNING: --taps not provided; using identity Gram fallback for W3", flush=True)
 
+    vocab_json_p = args.vocab_json
+    if not vocab_json_p and args.model_dir:
+        cand_v = Path(args.model_dir) / "vocab.json"
+        if cand_v.is_file():
+            vocab_json_p = str(cand_v)
+    tok_json_p = args.tokenizer_json
+    if not tok_json_p and args.model_dir:
+        cand_t = Path(args.model_dir) / "tokenizer.json"
+        if cand_t.is_file():
+            tok_json_p = str(cand_t)
+
     pack_dflash2_v5_q4d(
         raw_sd,
         cfg,
@@ -1402,6 +1966,12 @@ def main() -> int:
         selector_wise_ft_info=sel_info,
         fitq_repo=Path(args.fitq_repo) if args.fitq_repo else None,
         fitq_beam=args.fitq_beam,
+        codebook_qtype=args.codebook_qtype,
+        emit_rowmajor_cold_codebook=args.emit_rowmajor_cold_codebook,
+        hot_vocab_size=args.hot_vocab_size,
+        hot_codebook_qtype=args.hot_codebook_qtype,
+        vocab_json=vocab_json_p,
+        tokenizer_json=tok_json_p,
         device=dev,
         verify_readback=args.verify_readback,
     )

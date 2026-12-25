@@ -348,12 +348,61 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument(
+        "--v7-lm-eval",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Optional Harmony V7 (FITQ 2.0) eval_qwen4_lm_eval.py JSON receipt(s) for 3-way BF16 vs V6-B vs V7 chart",
+    )
+    ap.add_argument(
+        "--v6b-kld",
+        type=Path,
+        default=None,
+        help="Optional Harmony V6-B KLD JSON receipt (defaults to bilingual_kl_parity_gate inside intelligence_benchmark_v300.json)",
+    )
+    ap.add_argument(
+        "--v7-kld",
+        type=Path,
+        default=None,
+        help="Optional Harmony V7 (FITQ 2.0) KLD JSON receipt for 3-way KLD & Top-1 chart",
+    )
+    ap.add_argument(
+        "--v7-label",
+        default="Harmony V7 (FITQ 2.0 + Q4E2)",
+        help="Legend label for Harmony V7 series when generating 3-way charts",
+    )
+    ap.add_argument(
+        "--summary-json",
+        type=Path,
+        default=None,
+        help="Optional output path for verified 3-way comparison summary JSON",
+    )
     args = ap.parse_args()
 
     configure_style()
-    master = json.loads((args.eval_dir / "intelligence_benchmark_v300.json").read_text(encoding="utf-8"))
+    master_path = args.eval_dir / "intelligence_benchmark_v300.json"
+    master = json.loads(master_path.read_text(encoding="utf-8"))
     make_chart_03_llm_benchmarks(master, args.out_dir)
     make_chart_04_multimodal_suite(master, args.out_dir)
+
+    if args.v7_lm_eval or args.v7_kld:
+        import sys
+
+        this_dir = str(Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        from generate_v7_comparison_charts import run_v7_comparison
+
+        run_v7_comparison(
+            out_dir=args.out_dir,
+            v300_master=master_path,
+            v7_lm_eval=args.v7_lm_eval,
+            v6b_kld=args.v6b_kld,
+            v7_kld=args.v7_kld,
+            v7_label=args.v7_label,
+            summary_json=args.summary_json,
+        )
 
 
 if __name__ == "__main__":

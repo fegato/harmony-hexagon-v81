@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Standalone exact GGML quantization / dequantization + FP32 GEMM reference library.
  * Used by pack_qwen4.c (bit-exact round-trip verification), pack_dflash2.py, and extract_golden.py.
  */

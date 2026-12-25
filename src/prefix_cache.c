@@ -16,7 +16,9 @@
  *     check, and bounded LRU eviction on disk.
  */
 #define _GNU_SOURCE
+#if !defined(__CPROVER__) && !defined(_FILE_OFFSET_BITS)
 #define _FILE_OFFSET_BITS 64
+#endif
 #include "q4_runtime.h"
 
 #include <dirent.h>
@@ -41,44 +43,6 @@
 #endif
 
 #define PC_V2_IO_CHUNK (1024u * 1024u) /* 1 MiB 4 KiB-aligned O_DIRECT streaming scratch */
-
-typedef struct q4_pc_hdr {
-    uint32_t magic;                 /* Q4_MAGIC_PREFIX_CACHE ("Q4PC") */
-    uint32_t version;               /* Q4_PREFIX_CACHE_VER */
-    uint32_t header_bytes;          /* 4096 */
-    uint32_t anchor_kind;           /* q4_pc_anchor_kind_t */
-    uint32_t n_tokens;
-    uint32_t kv_format;
-    uint32_t gdn_state_dtype;
-    uint32_t seq_len;
-    uint32_t mtp_seq_len;
-    uint32_t df_ctx_len;
-    uint32_t df_epoch;
-    uint32_t reserved0;
-    int32_t  ngram_window[3];       /* [t_{n-3}, t_{n-2}, t_{n-1}], -1 if OOB */
-    int32_t  reserved1;
-    uint64_t kv_bytes;
-    uint64_t gdn_s_bytes;
-    uint64_t gdn_conv_bytes;
-    uint64_t ple_conv_bytes;
-    uint64_t aux_bytes;
-    uint64_t created_ns;
-    uint8_t  model_fp_sha256[32];
-    uint8_t  prefix_sha256[32];
-    uint8_t  payload_sha256[32];    /* SHA-256 over 6 x 32B section SHA-256 digests */
-    uint32_t has_rng;               /* B11 (#134): 1 if rng_state[0..3] valid */
-    uint32_t rng_pad;
-    uint64_t rng_state[4];          /* B11 (#134): xoshiro256** sampler PRNG snapshot */
-    uint8_t  moe_top_k;             /* @248 (#379): 0 => legacy 8, else 1..16 */
-    uint8_t  moe_k_train;           /* @249 (#379): 0 => legacy 8, else 1..16 */
-    uint8_t  moe_norm_cal;          /* @250 (#379): Q4_MOE_CAL_OFF (0) | TOKEN_ALPHA (1) */
-    uint8_t  reserved[4096 - 251];
-} q4_pc_hdr_t;
-
-_Static_assert(sizeof(q4_pc_hdr_t) == 4096, "q4_pc_hdr_t must be 4096 bytes");
-_Static_assert(offsetof(q4_pc_hdr_t, moe_top_k) == 248, "q4_pc_hdr_t moe_top_k offset must be 248");
-_Static_assert(offsetof(q4_pc_hdr_t, moe_k_train) == 249, "q4_pc_hdr_t moe_k_train offset must be 249");
-_Static_assert(offsetof(q4_pc_hdr_t, moe_norm_cal) == 250, "q4_pc_hdr_t moe_norm_cal offset must be 250");
 
 typedef struct pc_index_entry {
     char     path[640];
@@ -196,6 +160,18 @@ static inline bool pc_hdr_magic_ok(const q4_pc_hdr_t *h, bool *out_is_v2) {
     return false;
 }
 
+bool q4_pc_validate_header(const q4_pc_hdr_t *h,
+                           uint64_t fsize,
+                           bool exact_match,
+                           bool *out_is_v2) {
+    if (out_is_v2) *out_is_v2 = false;
+    bool is_v2 = false;
+    if (!pc_hdr_magic_ok(h, &is_v2)) return false;
+    if (!pc_hdr_sizes_fit_file(h, fsize, exact_match, is_v2)) return false;
+    if (out_is_v2) *out_is_v2 = is_v2;
+    return true;
+}
+
 const char *q4_pc_anchor_kind_to_str(uint8_t kind) {
     if (kind == (uint8_t)Q4_PC_ANCHOR_PRE_THINK)  return "prethink";
     if (kind == (uint8_t)Q4_PC_ANCHOR_SYSTEM)     return "system";
@@ -269,11 +245,15 @@ bool q4_gdn_state_q8_should_compact(q4_gdn_state_q8_mode_t mode, uint32_t multi_
 
 size_t q4_gdn_state_q8_0_packed_bytes(size_t n_floats) {
     if (n_floats == 0u) return 0u;
-    const size_t n_blocks = (n_floats - 1u) / (size_t)Q4_GDN_Q8_BLOCK_ELEMS + 1u;
+    const size_t n_blocks = ((n_floats - 1u) >> 6) + 1u; /* Q4_GDN_Q8_BLOCK_ELEMS == 64 */
     if (n_blocks > (SIZE_MAX - (size_t)Q4_GDN_Q8_HDR_BYTES) / (size_t)Q4_GDN_Q8_BLOCK_BYTES) {
         return 0u;
     }
-    return (size_t)Q4_GDN_Q8_HDR_BYTES + n_blocks * (size_t)Q4_GDN_Q8_BLOCK_BYTES;
+    /* Q4_GDN_Q8_BLOCK_BYTES == 68 == 64 + 4 (shift-add avoids 64b mul & verifies linearly in CBMC) */
+    _Static_assert(Q4_GDN_Q8_BLOCK_ELEMS == 64u, "Q4_GDN_Q8_BLOCK_ELEMS must be 64");
+    _Static_assert(Q4_GDN_Q8_BLOCK_BYTES == 68u, "Q4_GDN_Q8_BLOCK_BYTES must be 68");
+    const size_t body_bytes = (n_blocks << 6) + (n_blocks << 2);
+    return (size_t)Q4_GDN_Q8_HDR_BYTES + body_bytes;
 }
 
 int q4_gdn_state_q8_0_peek_n_floats(const uint8_t *src, size_t src_bytes, size_t *out_n_floats) {
@@ -1056,11 +1036,30 @@ void q4_prefix_mix_dense_overlay_fp(uint8_t base_fp_in[256],
     memcpy(base_fp_in + 148, overlay_sha256, 32u);
 }
 
-static bool pc_hdr_matches_moe(const q4_pc_hdr_t *h, const q4_prefix_cache_t *pc) {
+static bool pc_hdr_matches_moe_vals(const q4_pc_hdr_t *h,
+                                    uint8_t moe_top_k,
+                                    uint8_t moe_k_train,
+                                    uint8_t moe_norm_cal) {
     uint8_t hr = h->moe_top_k ? h->moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
     uint8_t hk = h->moe_k_train ? h->moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
     uint8_t hc = h->moe_norm_cal;
-    return (hr == pc->moe_top_k && hk == pc->moe_k_train && hc == pc->moe_norm_cal);
+    return (hr == moe_top_k && hk == moe_k_train && hc == moe_norm_cal);
+}
+
+static bool pc_hdr_matches_moe(const q4_pc_hdr_t *h, const q4_prefix_cache_t *pc) {
+    return pc_hdr_matches_moe_vals(h, pc->moe_top_k, pc->moe_k_train, pc->moe_norm_cal);
+}
+
+static uint32_t pc_find_disk_entry_locked(const q4_prefix_cache_t *pc,
+                                          uint32_t n_tokens,
+                                          const uint8_t prefix_sha256[32]) {
+    for (uint32_t i = 0u; i < pc->n_entries; i++) {
+        if (pc->entries[i].n_tokens == n_tokens &&
+            memcmp(pc->entries[i].prefix_sha256, prefix_sha256, 32u) == 0) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
 }
 
 static bool pc_ram_entry_matches_ctx(const pc_ram_entry_t *re, const q4_prefix_cache_t *pc) {
@@ -1590,15 +1589,13 @@ static q4_prefix_cache_t *pc_open_common(const char *dir_path,
             q4_pc_hdr_t h;
             bool hdr_v2 = false;
             bool ok = (read_all_fd(fd, &h, sizeof(h)) == 0) &&
-                      pc_hdr_magic_ok(&h, &hdr_v2) &&
+                      q4_pc_validate_header(&h, (uint64_t)st.st_size, true, &hdr_v2) &&
                       (hdr_v2 == state_v2_mode) &&
                       h.n_tokens > 0 &&
                       memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
                       pc_hdr_matches_moe(&h, pc);
             close(fd);
             if (!ok) continue;
-
-            if (!pc_hdr_sizes_fit_file(&h, (uint64_t)st.st_size, true, hdr_v2)) continue;
 
             pc_index_entry_t ie;
             memset(&ie, 0, sizeof(ie));
@@ -2308,8 +2305,15 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         return 0;
     }
 
-    const uint32_t match_len = disk_match_len;
-    const uint8_t *match_hash = disk_match_hash;
+    const uint32_t match_len       = disk_match_len;
+    const uint8_t *match_hash      = disk_match_hash;
+    const bool     state_v2_mode   = pc->state_v2_mode;
+    const uint32_t snap_ram_slots  = pc->ram_max_slots;
+    const uint8_t  snap_moe_top_k  = pc->moe_top_k;
+    const uint8_t  snap_moe_ktrain = pc->moe_k_train;
+    const uint8_t  snap_moe_cal    = pc->moe_norm_cal;
+    uint8_t        snap_model_fp[32];
+    memcpy(snap_model_fp, pc->model_fp, 32u);
 
     q4_pc_hdr_t h;
     int32_t *stored_toks = NULL;
@@ -2317,12 +2321,25 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
     memset(&tmp, 0, sizeof(tmp));
     bool data_ok = false;
 
-    if (pc->state_v2_mode) {
+    if (state_v2_mode) {
+        int init_fd = -1;
+        bool init_odirect = false;
+#if O_DIRECT != 0
+        init_fd = open(match_path, O_RDONLY | O_DIRECT);
+        if (init_fd >= 0) init_odirect = true;
+#endif
+        if (init_fd < 0) {
+            init_fd = open(match_path, O_RDONLY);
+            init_odirect = false;
+        }
+        pthread_mutex_unlock(&pc->mu);
+        if (init_fd < 0) return 0;
+
         void *raw_stage = NULL;
         size_t align = q4_page_align_bytes();
         if (align < Q4_STATE_V2_ALIGN) align = Q4_STATE_V2_ALIGN;
         if (posix_memalign(&raw_stage, align, PC_V2_IO_CHUNK) != 0 || !raw_stage) {
-            pthread_mutex_unlock(&pc->mu);
+            close(init_fd);
             return 0;
         }
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -2331,13 +2348,11 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
             r.fd  = -1;
             r.buf = (uint8_t *)raw_stage;
             r.cap = PC_V2_IO_CHUNK;
-#if O_DIRECT != 0
             if (attempt == 0) {
-                r.fd = open(match_path, O_RDONLY | O_DIRECT);
-                if (r.fd >= 0) r.used_odirect = true;
-            }
-#endif
-            if (r.fd < 0) {
+                r.fd           = init_fd;
+                r.used_odirect = init_odirect;
+                init_fd        = -1;
+            } else {
                 r.fd = open(match_path, O_RDONLY);
                 r.used_odirect = false;
                 if (r.fd < 0) break;
@@ -2356,12 +2371,12 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                 if (retry_buf && attempt == 0) continue;
                 break;
             }
-            bool hdr_ok = pc_hdr_magic_ok(&h, &hdr_v2) && hdr_v2 &&
+            bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)vst.st_size, false, &hdr_v2) &&
+                          hdr_v2 &&
                           h.n_tokens == match_len &&
-                          pc_hdr_sizes_fit_file(&h, (uint64_t)vst.st_size, false, true) &&
-                          memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
+                          memcmp(h.model_fp_sha256, snap_model_fp, 32) == 0 &&
                           memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
-                          pc_hdr_matches_moe(&h, pc);
+                          pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal);
             if (!hdr_ok) {
                 close(r.fd);
                 break;
@@ -2407,20 +2422,20 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         free(raw_stage);
     } else {
         int fd = open(match_path, O_RDONLY);
+        pthread_mutex_unlock(&pc->mu);
         if (fd < 0) {
-            pthread_mutex_unlock(&pc->mu);
             return 0;
         }
         /* v2.0 BS-S1: Zero-copy mmap(MAP_PRIVATE) + MADV_SEQUENTIAL visitor read for v1 .q4pc
          * when not promoting into RAM LRU (eliminates ~80-150 MiB malloc + double copy!). */
-        if (visit_fn != NULL && pc->ram_max_slots == 0u) {
+        if (visit_fn != NULL && snap_ram_slots == 0u) {
             struct stat mst;
             if (fstat(fd, &mst) == 0 && S_ISREG(mst.st_mode) &&
                 mst.st_size >= (off_t)sizeof(q4_pc_hdr_t)) {
                 size_t map_sz = (size_t)mst.st_size;
                 void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_PRIVATE, fd, 0);
-                close(fd);
                 if (mapped != MAP_FAILED) {
+                    close(fd);
 #ifdef MADV_SEQUENTIAL
                     (void)madvise(mapped, map_sz, MADV_SEQUENTIAL);
 #endif
@@ -2428,12 +2443,12 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                     memcpy(&h, base, sizeof(h));
                     bool hdr_v2 = false;
                     uint64_t tok_bytes = (uint64_t)h.n_tokens * sizeof(int32_t);
-                    bool hdr_ok = pc_hdr_magic_ok(&h, &hdr_v2) && !hdr_v2 &&
+                    bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)map_sz, true, &hdr_v2) &&
+                                  !hdr_v2 &&
                                   h.n_tokens == match_len &&
-                                  pc_hdr_sizes_fit_file(&h, (uint64_t)map_sz, true, false) &&
-                                  memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
+                                  memcmp(h.model_fp_sha256, snap_model_fp, 32) == 0 &&
                                   memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
-                                  pc_hdr_matches_moe(&h, pc);
+                                  pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal);
                     if (hdr_ok) {
                         const int32_t *mtoks = (const int32_t *)(base + sizeof(h));
                         if (memcmp(mtoks, tokens, (size_t)tok_bytes) == 0) {
@@ -2456,17 +2471,20 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                             if (h.gdn_s_bytes)    { view.gdn_s_data    = (uint8_t *)(uintptr_t)(base + off); view.gdn_s_bytes    = h.gdn_s_bytes;    off += h.gdn_s_bytes; }
                             if (h.gdn_conv_bytes) { view.gdn_conv_data = (uint8_t *)(uintptr_t)(base + off); view.gdn_conv_bytes = h.gdn_conv_bytes; off += h.gdn_conv_bytes; }
                             if (h.ple_conv_bytes) { view.ple_conv_data = (uint8_t *)(uintptr_t)(base + off); view.ple_conv_bytes = h.ple_conv_bytes; off += h.ple_conv_bytes; }
-                            if (h.aux_bytes)      { view.aux_data      = (uint8_t *)(uintptr_t)(base + off); view.aux_bytes      = h.aux_bytes;      off += h.aux_bytes; }
+                            if (h.aux_bytes)      { view.aux_data      = (uint8_t *)(uintptr_t)(base + off); view.aux_bytes      = h.aux_bytes; }
                             uint8_t got_dig[32];
                             compute_payload_digest(mtoks, h.n_tokens, &view, got_dig);
                             if (memcmp(got_dig, h.payload_sha256, 32) == 0) {
                                 int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
                                 (void)munmap(mapped, map_sz);
                                 if (vrc != 0) {
-                                    pthread_mutex_unlock(&pc->mu);
                                     return 0;
                                 }
-                                pc->entries[match_idx].last_used_ns = pc_next_ts_locked(pc);
+                                pthread_mutex_lock(&pc->mu);
+                                uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
+                                if (cur_idx != UINT32_MAX) {
+                                    pc->entries[cur_idx].last_used_ns = pc_next_ts_locked(pc);
+                                }
                                 pc->stat_hits++;
                                 if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
                                 if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
@@ -2480,35 +2498,27 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                         }
                     }
                     (void)munmap(mapped, map_sz);
-                    pthread_mutex_unlock(&pc->mu);
                     return 0;
                 }
-                /* mmap failed -> reopen and fall through to portable read() path */
-                fd = open(match_path, O_RDONLY);
-                if (fd < 0) {
-                    pthread_mutex_unlock(&pc->mu);
-                    return 0;
-                }
+                /* mmap failed -> fall through with already-open fd to portable read() path */
             }
         }
         struct stat bst;
         if (fstat(fd, &bst) != 0 || !S_ISREG(bst.st_mode) ||
             bst.st_size < (off_t)sizeof(q4_pc_hdr_t)) {
             close(fd);
-            pthread_mutex_unlock(&pc->mu);
             return 0;
         }
         bool hdr_v2 = false;
         bool hdr_ok = (read_all_fd(fd, &h, sizeof(h)) == 0) &&
-                      pc_hdr_magic_ok(&h, &hdr_v2) && !hdr_v2 &&
+                      q4_pc_validate_header(&h, (uint64_t)bst.st_size, false, &hdr_v2) &&
+                      !hdr_v2 &&
                       h.n_tokens == match_len &&
-                      pc_hdr_sizes_fit_file(&h, (uint64_t)bst.st_size, false, false) &&
-                      memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
+                      memcmp(h.model_fp_sha256, snap_model_fp, 32) == 0 &&
                       memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
-                      pc_hdr_matches_moe(&h, pc);
+                      pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal);
         if (!hdr_ok) {
             close(fd);
-            pthread_mutex_unlock(&pc->mu);
             return 0;
         }
         /* Byte-exact token array verification (immune to hash collisions!) */
@@ -2518,7 +2528,6 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
             memcmp(stored_toks, tokens, (size_t)h.n_tokens * sizeof(int32_t)) != 0) {
             free(stored_toks);
             close(fd);
-            pthread_mutex_unlock(&pc->mu);
             return 0;
         }
 
@@ -2558,7 +2567,6 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
 
     if (!data_ok) {
         q4_prefix_state_free(&tmp);
-        pthread_mutex_unlock(&pc->mu);
         return 0;
     }
 
@@ -2566,12 +2574,15 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         int vrc = visit_fn(visit_user, &tmp, h.n_tokens, (uint8_t)h.anchor_kind, false);
         if (vrc != 0) {
             q4_prefix_state_free(&tmp);
-            pthread_mutex_unlock(&pc->mu);
             return 0;
         }
+        pthread_mutex_lock(&pc->mu);
         uint64_t now_hit = pc_next_ts_locked(pc);
-        pc->entries[match_idx].last_used_ns = now_hit;
-        if (pc->ram_max_slots > 0u) {
+        uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
+        if (cur_idx != UINT32_MAX) {
+            pc->entries[cur_idx].last_used_ns = now_hit;
+        }
+        if (pc->ram_max_slots > 0u && pc_hdr_matches_moe(&h, pc)) {
             /* Zero-copy move promotion into RAM LRU after visitor finishes! */
             ram_put_common_locked(pc, tokens, h.n_tokens, h.prefix_sha256,
                                   (uint8_t)h.anchor_kind, NULL, &tmp, now_hit);
@@ -2589,9 +2600,13 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         return 1;
     }
 
+    pthread_mutex_lock(&pc->mu);
     uint64_t now_hit = pc_next_ts_locked(pc);
-    pc->entries[match_idx].last_used_ns = now_hit;
-    if (pc->ram_max_slots > 0u) {
+    uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
+    if (cur_idx != UINT32_MAX) {
+        pc->entries[cur_idx].last_used_ns = now_hit;
+    }
+    if (pc->ram_max_slots > 0u && pc_hdr_matches_moe(&h, pc)) {
         ram_put_common_locked(pc, tokens, h.n_tokens, h.prefix_sha256,
                               (uint8_t)h.anchor_kind, &tmp, NULL, now_hit);
     }
@@ -2851,24 +2866,9 @@ int q4_state_file_read_verified(const char *path,
         }
 
         bool is_v2 = false;
-        bool hdr_ok = pc_hdr_magic_ok(&h, &is_v2) && is_v2;
+        bool hdr_ok = q4_pc_validate_header(&h, fsize, false, &is_v2) && is_v2;
         if (hdr_ok && model_fp_sha256) {
             if (memcmp(h.model_fp_sha256, model_fp_sha256, 32u) != 0) hdr_ok = false;
-        }
-        if (hdr_ok && h.n_tokens > 2097152u) hdr_ok = false;
-
-        /* Overflow-safe bounds check against actual file size BEFORE allocating! */
-        if (hdr_ok) {
-            const uint64_t tok_b = (uint64_t)h.n_tokens * sizeof(int32_t);
-            const uint64_t s[6]  = {
-                tok_b, h.kv_bytes, h.gdn_s_bytes,
-                h.gdn_conv_bytes, h.ple_conv_bytes, h.aux_bytes
-            };
-            uint64_t need = (uint64_t)sizeof(q4_pc_hdr_t);
-            for (int i = 0; i < 6; i++) {
-                if (s[i] > fsize || need > fsize - s[i]) { hdr_ok = false; break; }
-                need += s[i];
-            }
         }
         if (!hdr_ok) {
             close(r.fd);
@@ -4475,7 +4475,7 @@ int q4_lsc_compact(q4_lsc_t *lsc,
         return -1;
     }
 
-    const uint32_t tail_n = (keep_tail_tokens < cur_n) ? keep_tail_tokens : cur_n;
+    const uint32_t tail_n = cur_active ? ((keep_tail_tokens < cur_n) ? keep_tail_tokens : cur_n) : 0u;
     const uint32_t sys_n  = pinned_sys_tokens ? n_sys_tokens : 0u;
     const uint32_t sum_n  = summary_tokens ? n_summary_tokens : 0u;
     const uint64_t new_n  = (uint64_t)sys_n + (uint64_t)sum_n + (uint64_t)tail_n;
@@ -4491,17 +4491,19 @@ int q4_lsc_compact(q4_lsc_t *lsc,
         pthread_mutex_unlock(&lsc->mu);
         return -1;
     }
-    uint64_t off = 0ULL;
-    if (sys_n > 0u) {
-        memcpy(merged + off, pinned_sys_tokens, (size_t)sys_n * sizeof(int32_t));
-        off += sys_n;
-    }
-    if (sum_n > 0u) {
-        memcpy(merged + off, summary_tokens, (size_t)sum_n * sizeof(int32_t));
-        off += sum_n;
-    }
-    if (tail_n > 0u) {
-        memcpy(merged + off, cur_active + (cur_n - tail_n), (size_t)tail_n * sizeof(int32_t));
+    if (merged) {
+        uint64_t off = 0ULL;
+        if (sys_n > 0u) {
+            memcpy(merged + off, pinned_sys_tokens, (size_t)sys_n * sizeof(int32_t));
+            off += sys_n;
+        }
+        if (sum_n > 0u) {
+            memcpy(merged + off, summary_tokens, (size_t)sum_n * sizeof(int32_t));
+            off += sum_n;
+        }
+        if (tail_n > 0u && cur_active) {
+            memcpy(merged + off, cur_active + (cur_n - tail_n), (size_t)tail_n * sizeof(int32_t));
+        }
     }
     free(cur_active);
 

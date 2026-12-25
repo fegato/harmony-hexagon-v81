@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* test_kernels_sim.c - Offline Hexagon v81 simulator parity & A/B pcycle suite
  * verifying ALL Stage 1-3 hand-scheduled VLIW .S kernels vs exact scalar C reference.
  */

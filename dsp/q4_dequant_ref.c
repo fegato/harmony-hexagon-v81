@@ -11,6 +11,7 @@
 
 #include "q4_dsp_internal.h"
 #include "../hw_quant/v4/fitq_ref.h"
+#include "../hw_quant/v4/fitq2_ref.h"
 #include <string.h>
 #include <math.h>
 
@@ -100,6 +101,9 @@ size_t q4_trellis32_tile_bytes(uint16_t qtype) {
     }
     if (qtype >= Q4_QT_HVX_FITQ_T2 && qtype <= Q4_QT_HVX_FITQ_T4) {
         return (size_t)fitq_tile_words((int)(qtype - Q4_QT_HVX_FITQ_T2)) * 128u;
+    }
+    if (q4_qtype_is_fitq2(qtype)) {
+        return (size_t)q4_fitq2_tile32_bytes(qtype);
     }
     return 0u;
 }
@@ -427,6 +431,109 @@ int q4_dequant_row_ref(uint16_t qtype, uint8_t layout_mode, uint32_t qmode,
             fitq_decode_tile32_lane(bt + (size_t)kt * nw * 32u, lane, (int)hdr.code_id, tile_u8, NULL);
             for (uint32_t c = 0u; c < 16u; ++c) {
                 out[kt * 16u + c] = (float)(256 * (int32_t)tile_u8[r * 16u + c] - hdr.c256) * sc;
+            }
+        }
+        return Q4_OK;
+    }
+    if (layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+        q4_fitq2_mat_hdr_t hdr;
+        memcpy(&hdr, base, sizeof(hdr));
+        if (hdr.magic != Q4_FITQ2_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
+        if (hdr.version != Q4_FITQ2_MAT_VERSION) return Q4_ERR_INVALID_ARG;
+        if ((hdr.flags & Q4_FITQ2_FLAG_SROW_FP32) == 0u) return Q4_ERR_INVALID_ARG;
+        if (!q4_qtype_is_fitq2_any(qtype)) return Q4_ERR_UNSUPPORTED_QT;
+        if ((uint16_t)(Q4_QT_HVX_FITQ2_FQ0P5 + hdr.code_id) != qtype) return Q4_ERR_UNSUPPORTED_QT;
+        const uint32_t expect_nw = q4_fitq2_tile_words(qtype);
+        if (expect_nw == 0u || hdr.tile_words != expect_nw) return Q4_ERR_INVALID_ARG;
+        const float expect_centre = fitq2_code_centre((int)hdr.code_id);
+        if (!isfinite(hdr.unit_f32) || hdr.unit_f32 <= 0.0f || hdr.centre_f32 != expect_centre) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if (hdr.a8_block_size != 0u &&
+            (hdr.a8_block_size < 16u || (hdr.a8_block_size & (hdr.a8_block_size - 1u)) != 0u)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if (hdr.n_rows == 0u || (hdr.n_rows & 15u) != 0u ||
+            hdr.n_cols == 0u || (hdr.n_cols & 15u) != 0u ||
+            row_idx >= hdr.n_rows || n_cols != hdr.n_cols ||
+            hdr.tiles_off < 128u || (hdr.tiles_off & 127u) != 0u ||
+            hdr.srow_off < 128u || (hdr.srow_off & 127u) != 0u) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if ((hdr.rot_in > 1u && ((hdr.rot_in & (hdr.rot_in - 1u)) != 0u || (hdr.n_cols % hdr.rot_in) != 0u)) ||
+            (hdr.rot_out > 1u && ((hdr.rot_out & (hdr.rot_out - 1u)) != 0u || (hdr.n_rows % hdr.rot_out) != 0u))) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if ((hdr.flags & Q4_FITQ2_FLAG_IN_SIGNS) != 0u &&
+            (hdr.insign_off < 128u || (hdr.insign_off & 127u) != 0u)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if ((hdr.flags & Q4_FITQ2_FLAG_OUT_SIGNS) != 0u &&
+            (hdr.outsign_off < 128u || (hdr.outsign_off & 127u) != 0u)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        const uint64_t r_bands    = ((uint64_t)hdr.n_rows + 511ULL) >> 9;
+        const uint64_t n_kt64     = (uint64_t)hdr.n_cols >> 4;
+        const uint64_t tile_bytes = (hdr.code_id == FITQ2_CODE_PLAIN8)
+            ? ((uint64_t)hdr.n_rows * (uint64_t)hdr.n_cols)
+            : (r_bands * n_kt64 * (uint64_t)expect_nw * 128ULL);
+        const uint64_t srow_bytes = (uint64_t)hdr.n_rows * 4ULL;
+        const uint64_t in_bytes   = (((uint64_t)hdr.n_cols + 31ULL) >> 5) * 4ULL;
+        const uint64_t out_bytes  = (((uint64_t)hdr.n_rows + 31ULL) >> 5) * 4ULL;
+        if (tile_bytes > (uint64_t)SIZE_MAX || (uint64_t)hdr.tiles_off > (uint64_t)SIZE_MAX - tile_bytes ||
+            srow_bytes > (uint64_t)SIZE_MAX || (uint64_t)hdr.srow_off > (uint64_t)SIZE_MAX - srow_bytes) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if (hdr.total_bytes != 0u) {
+            const uint64_t cap = (uint64_t)hdr.total_bytes;
+            if (cap < 128ULL ||
+                (uint64_t)hdr.tiles_off > cap || tile_bytes > cap - (uint64_t)hdr.tiles_off ||
+                (uint64_t)hdr.srow_off > cap  || srow_bytes > cap - (uint64_t)hdr.srow_off) {
+                return Q4_ERR_INVALID_ARG;
+            }
+            if ((hdr.flags & Q4_FITQ2_FLAG_IN_SIGNS) != 0u &&
+                ((uint64_t)hdr.insign_off > cap || in_bytes > cap - (uint64_t)hdr.insign_off)) {
+                return Q4_ERR_INVALID_ARG;
+            }
+            if ((hdr.flags & Q4_FITQ2_FLAG_OUT_SIGNS) != 0u &&
+                ((uint64_t)hdr.outsign_off > cap || out_bytes > cap - (uint64_t)hdr.outsign_off)) {
+                return Q4_ERR_INVALID_ARG;
+            }
+        }
+        const float sr = rd_f32(base + hdr.srow_off + (size_t)row_idx * 4u);
+        if (!isfinite(sr)) return Q4_ERR_INVALID_ARG;
+        if (hdr.code_id == FITQ2_CODE_PLAIN8) {
+            const uint8_t *row_u8 = base + hdr.tiles_off + (size_t)row_idx * n_cols;
+            for (uint32_t c = 0u; c < n_cols; ++c) {
+                out[c] = sr * (float)((int32_t)row_u8[c] - 128);
+            }
+            return Q4_OK;
+        }
+        const uint32_t band        = row_idx >> 9;
+        const uint32_t lane        = (row_idx >> 4) & 31u;
+        const uint32_t r           = row_idx & 15u;
+        const uint32_t n_kt        = n_cols >> 4;
+        const uint32_t r_bands_u32 = (uint32_t)r_bands;
+        const uint8_t *tiles_bytes = base + hdr.tiles_off;
+        const int in_major         = (hdr.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u;
+        const fitq2_code_t *code   = fitq2_code_by_id((int)hdr.code_id);
+        if (!code) return Q4_ERR_UNSUPPORTED_QT;
+        uint32_t tile_w[FITQ2_MAX_TILE_WORDS];
+        uint8_t tile_u8[256];
+        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+            const size_t st_idx = in_major
+                ? ((size_t)kt * r_bands_u32 + band)
+                : ((size_t)band * n_kt + kt);
+            const uint8_t *st_bytes = tiles_bytes + st_idx * (size_t)expect_nw * 128u;
+            for (uint32_t w = 0u; w < expect_nw; ++w) {
+                tile_w[w] = rd_u32(st_bytes + ((size_t)w * 32u + lane) * 4u);
+            }
+            if (fitq2_decode_ring_s8(code, tile_w, 256u, tile_u8, NULL) != FITQ2_OK) {
+                return Q4_ERR_INVALID_ARG;
+            }
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                out[kt * 16u + c] = fitq2_dequant_f32(tile_u8[r * 16u + c],
+                                                      hdr.centre_f32, hdr.unit_f32, sr);
             }
         }
         return Q4_OK;

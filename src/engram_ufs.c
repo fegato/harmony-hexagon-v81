@@ -639,6 +639,7 @@ struct q4_engram_ctx {
     _Atomic uint64_t   stat_cache_hits;
     _Atomic uint64_t   stat_cache_misses;
     _Atomic uint64_t   stat_inline_fast_jobs;
+    q4_demand_priority_gate_t demand_gate; /* Non-spinning atomic + condvar demand-priority gate */
 };
 
 static inline uint64_t eng_hash_u64(uint64_t x) {
@@ -904,7 +905,15 @@ static void *engram_worker_main(void *p) {
         if (!job && ctx->stop) break;
         if (!job) continue;
 
+        const bool is_demand_job = (job->max_workers == 0u);
+        if (is_demand_job) {
+            q4_demand_gate_enter(&ctx->demand_gate);
+        }
+
         for (;;) {
+            if (!is_demand_job && q4_demand_gate_prefetch_should_yield(&ctx->demand_gate)) {
+                (void)q4_demand_gate_wait_if_demand(&ctx->demand_gate, 5u);
+            }
             size_t uidx = atomic_fetch_add_explicit(&job->next_idx, 1, memory_order_relaxed);
             if (uidx >= job->n_work) break;
 
@@ -1246,6 +1255,9 @@ static void *engram_worker_main(void *p) {
                 pthread_mutex_unlock(&ctx->mu);
             }
         }
+        if (is_demand_job) {
+            q4_demand_gate_exit(&ctx->demand_gate);
+        }
         pthread_mutex_lock(&ctx->mu);
         if (job->in_flight > 0u) job->in_flight--;
         if (job->done && job->in_flight == 0u) {
@@ -1379,6 +1391,7 @@ q4_engram_ctx_t *q4_engram_open(const char *engram_path, int num_threads) {
     pthread_mutex_init(&ctx->mu, NULL);
     pthread_mutex_init(&ctx->cache_mu, NULL);
     pthread_mutex_init(&ctx->embd_mu, NULL);
+    q4_demand_gate_init(&ctx->demand_gate);
     for (uint32_t s = 0; s < Q4_ENG_CLK_STRIPES; s++) {
         pthread_mutex_init(&ctx->clk_stripes[s], NULL);
     }
@@ -1704,6 +1717,7 @@ void q4_engram_close(q4_engram_ctx_t *ctx) {
     ctx->stop = true;
     pthread_cond_broadcast(&ctx->cv_work);
     pthread_mutex_unlock(&ctx->mu);
+    q4_demand_gate_wake_all(&ctx->demand_gate);
     for (int t = 0; t < ctx->num_threads; t++) {
         if (ctx->threads[t]) pthread_join(ctx->threads[t], NULL);
         free(ctx->scratch[t]);
@@ -1733,6 +1747,7 @@ void q4_engram_close(q4_engram_ctx_t *ctx) {
     pthread_mutex_destroy(&ctx->mu);
     pthread_cond_destroy(&ctx->cv_work);
     pthread_cond_destroy(&ctx->cv_done);
+    q4_demand_gate_destroy(&ctx->demand_gate);
     if (ctx->fd >= 0) close(ctx->fd);
     if (ctx->embd_fd >= 0) close(ctx->embd_fd);
     free(ctx);
@@ -2525,8 +2540,10 @@ int q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
         }
         const uint8_t *slice = NULL;
         uint64_t rb = 0;
+        q4_demand_gate_enter(&ctx->demand_gate);
         ssize_t r = pread_aligned(ctx->embd_fd, ctx->embd_o_direct, off,
                                   ctx->embd_row_bytes, sb, sb_sz, &slice, &rb);
+        q4_demand_gate_exit(&ctx->demand_gate);
         if (r >= 0) {
             if (out_raw) memcpy(out_raw, slice, ctx->embd_row_bytes);
             if (out_fp32) {
@@ -2586,7 +2603,13 @@ int q4_engram_read_token_embd_bf16(q4_engram_ctx_t *ctx,
     }
     const size_t total_el = n_tok * (size_t)ctx->embd_dim;
     float stack_buf[Q4_HIDDEN_SIZE];
-    float *tmp = (total_el <= Q4_HIDDEN_SIZE) ? stack_buf : (float *)malloc(total_el * sizeof(float));
+    float *tmp;
+    if (total_el <= Q4_HIDDEN_SIZE) {
+        memset(stack_buf, 0, total_el * sizeof(float));
+        tmp = stack_buf;
+    } else {
+        tmp = (float *)calloc(total_el, sizeof(float));
+    }
     if (!tmp) return -1;
     int rc = q4_engram_read_token_embd(ctx, token_ids, n_tok, tmp, NULL);
     if (rc == 0) {
@@ -2646,4 +2669,14 @@ void q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out) {
 void q4_engram_reset_turn_stats(q4_engram_ctx_t *ctx) {
     if (!ctx) return;
     atomic_store_explicit(&ctx->stat_wait_ns, 0, memory_order_relaxed);
+}
+
+void q4_engram_get_demand_gate_stats(const q4_engram_ctx_t *ctx,
+                                     q4_demand_gate_stats_t *out) {
+    if (!out) return;
+    if (!ctx) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    q4_demand_gate_get_stats(&ctx->demand_gate, out);
 }

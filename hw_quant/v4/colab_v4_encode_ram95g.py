@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """encode_v4_fitq_ram95g.py — Canonical Apache-2.0 40L (+ blk.40 MTP) + lm_head
 V4_fitq_ram95g encoder using upstream Morrowmake/fitq (hx_pmfast32 + hx_pmsplit).
 

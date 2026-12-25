@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Verify real full-Gram GPTQ + FWHT-64 gain vs RTN on REAL Qwen4-35B-A3B tensors
 using precomputed 2.44M-token BF16 Gram matrices (gostar77/qwen4-35b-a3b-hessians).
 Downloads only ~19 MB total:

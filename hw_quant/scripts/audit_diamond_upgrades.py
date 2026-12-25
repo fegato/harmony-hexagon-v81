@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Audit Diamond v2/v3 upgrades on REAL Qwen4-35B-A3B weights:
   1. 0-ULP exhaustive proof of mid-riser FP16 magic-bias formulas (0x5401/-65h, 0x5801/-129h, 0x5C01/-257h, 0x4800/-9h)
   2. Real FP16 ScaleAuditStats: unshifted (v1) vs 2^b scale-shifted (v2) subnormal & underflow counts

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Parse llama.cpp GGUF imatrix (imatrix_unsloth.gguf_file) to extract:
   - Per-expert real routing call counts across all 40 x 256 = 10,240 experts
   - Routing skew / Lorenz curve / RAM expert-cache hit-rate ceiling vs cache size!

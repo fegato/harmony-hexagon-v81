@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Offline packer for RadixArk/Qwen4-35B-A3B-Dflash2 -> dflash2_q8.q4d / dflash2_q4.q4d.
 
 Strictly conforms to include/q4_format.h v1.0 (q4_dflash2_header_t 4,096 B + q4_tensor_desc_t 128 B):

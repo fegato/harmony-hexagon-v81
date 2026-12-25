@@ -9,14 +9,16 @@ Constructs a deterministic, 100%-lossless draft-vocabulary permutation and runti
   - **Why naive BPE-ID prefix (`[0..60K)`) fails:** `8,718 / 8,826` (`98.78%`) of Qwen4's
     Arabic tokens live in `[131,072 .. 246,801]`, collapsing naive `<60K` Arabic coverage to
     `~35%`.
-  - **Partition 1 — Mandatory Core (`11,158` pinned tokens at `[0 .. 11,158)`):**
+  - **Partition 1 — Mandatory Core (`11,161` pinned tokens at `[0 .. 11,161)`):**
       * All `276` control/reserved tokens (`[248,044 .. 248,319]`, incl. ChatML, tool tags,
         `<think>`, `<|MASK|>=248077`)
       * All `256` single-byte BPE tokens (`[0 .. 255]`)
-      * **100.0% of all `8,826` Arabic tokens** (Unicode Arabic blocks `0600-06FF`,
-        `0750-077F`, `08A0-08FF`, `FB50-FDFF`, `FE70-FEFF`)
+      * **100.0% of all `8,829` Arabic + BiDi/ZWNJ tokens** (`8,826` across 5 Unicode Arabic
+        script blocks `0600-06FF`, `0750-077F`, `08A0-08FF`, `FB50-FDFF`, `FE70-FEFF` + `3`
+        BiDi/ZWNJ tokens `{51766, 75557, 86288}` matching `q4_8gb_cp_is_arabic_bidi()` in
+        `src/q4_8gb_stream.c` so `bidi_cold_misses == 0` fail-closed on 8 GB phones!)
       * `1,800` core JSON / digits / Android CUA tool keys
-  - **Partition 2 — Max-Regret Stratified Fill (`48,842` for `M_static = 60,000`):**
+  - **Partition 2 — Max-Regret Stratified Fill (`48,839` for `M_static = 60,000`):**
       * Ranks remaining tokens by:
           S(v) = sum_d (lambda_d * p_d(v)^0.85) + 0.35 * max_d(lambda_d * p_d(v))
       * Places `V_static = P1 U P2` contiguously in `[0 .. M_static)` (`M_static % 32 == 0`
@@ -131,7 +133,7 @@ _U2B = _gpt2_unicode_to_bytes()
 
 
 def is_arabic_char(ch: str) -> bool:
-    """Return True if `ch` lies in any Unicode Arabic script block."""
+    """Return True if `ch` lies in any of the 5 Unicode Arabic script blocks."""
     cp = ord(ch)
     return (
         (0x0600 <= cp <= 0x06FF)
@@ -140,6 +142,29 @@ def is_arabic_char(ch: str) -> bool:
         or (0xFB50 <= cp <= 0xFDFF)
         or (0xFE70 <= cp <= 0xFEFF)
     )
+
+
+def is_arabic_bidi_char(ch: str) -> bool:
+    """Return True if `ch` is an Arabic BiDi / ZWNJ / isolate control codepoint.
+
+    Exact 1:1 parity with `q4_8gb_cp_is_arabic_bidi()` in `src/q4_8gb_stream.c`:
+      U+061C (ALM), U+200C..U+200F (ZWNJ/ZWJ/LRM/RLM),
+      U+202A..U+202E (LRE/RLE/PDF/LRO/RLO), U+2066..U+2069 (LRI/RLI/FSI/PDI).
+    On real Qwen4-35B-A3B `vocab.json`, this pins the exact +3 tokens {51766, 75557, 86288}
+    alongside the 8,826 5-block Arabic tokens (8,829 total, `bidi_cold_misses == 0`).
+    """
+    cp = ord(ch)
+    return (
+        cp == 0x061C
+        or (0x200C <= cp <= 0x200F)
+        or (0x202A <= cp <= 0x202E)
+        or (0x2066 <= cp <= 0x2069)
+    )
+
+
+def is_arabic_or_bidi_char(ch: str) -> bool:
+    """Return True if `ch` is either a 5-block Arabic script char or an Arabic BiDi/ZWNJ char."""
+    return is_arabic_char(ch) or is_arabic_bidi_char(ch)
 
 
 def load_vocab_metadata(
@@ -161,12 +186,36 @@ def load_vocab_metadata(
             added_ids.add(tid)
             id_to_raw.setdefault(tid, str(entry.get("content", "")))
 
-    v_full = max(int(vocab_size), base_bpe_size, (max(added_ids) + 1) if added_ids else 0)
-    ctrl_ids = sorted(set(range(base_bpe_size, v_full)) | added_ids)
+    # Also detect trailing contiguous special/control/PAD tokens embedded directly inside vocab.json
+    # (e.g. full 248,320-entry Qwen4 vocab.json where IDs 248044..248319 include <|endoftext|>..[PAD248319]).
+    embedded_ctrl: set[int] = set()
+    if id_to_raw:
+        t = max(id_to_raw.keys())
+        while t >= 0:
+            raw_tok = id_to_raw.get(t, "")
+            if (
+                (raw_tok.startswith("<|") and raw_tok.endswith("|>"))
+                or (raw_tok.startswith("[PAD") and raw_tok.endswith("]"))
+                or raw_tok in (
+                    "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+                    "<think>", "</think>", "<tts_pad>", "<tts_text_bos>", "<tts_text_eod>",
+                    "<tts_text_bos_single>",
+                )
+            ):
+                embedded_ctrl.add(t)
+                t -= 1
+            else:
+                break
+    if embedded_ctrl:
+        base_bpe_size = min(base_bpe_size, min(embedded_ctrl))
+
+    v_full = max(int(vocab_size), (max(id_to_raw.keys()) + 1) if id_to_raw else 0, (max(added_ids) + 1) if added_ids else 0)
+    ctrl_ids = sorted(set(range(base_bpe_size, v_full)) | added_ids | embedded_ctrl)
     ctrl_set = set(ctrl_ids)
 
     byte_ids: list[int] = []
-    arabic_ids: list[int] = []
+    arabic_script_ids: list[int] = []
+    arabic_bidi_ids: list[int] = []
     id_to_dec: list[str] = [""] * v_full
     is_ascii = np.zeros(v_full, dtype=bool)
     is_latin_sym = np.zeros(v_full, dtype=bool)
@@ -186,20 +235,30 @@ def load_vocab_metadata(
         except KeyError:
             dec = raw_s
         id_to_dec[tid] = dec
-        if any(is_arabic_char(ch) for ch in dec):
-            arabic_ids.append(tid)
+        has_ar = any(is_arabic_char(ch) for ch in dec)
+        has_bidi = any(is_arabic_bidi_char(ch) for ch in dec)
+        if has_ar:
+            arabic_script_ids.append(tid)
+        if has_bidi:
+            arabic_bidi_ids.append(tid)
+        if has_ar or has_bidi:
+            continue
         elif dec.isascii():
             is_ascii[tid] = True
             is_latin_sym[tid] = True
         elif dec and all(ord(ch) < 0x2800 for ch in dec):
             is_latin_sym[tid] = True
 
+    arabic_ids = sorted(set(arabic_script_ids) | set(arabic_bidi_ids))
+
     return {
         "vocab_size": v_full,
         "base_bpe_size": base_bpe_size,
         "ctrl_ids": ctrl_ids,
         "byte_ids": sorted(byte_ids),
-        "arabic_ids": sorted(arabic_ids),
+        "arabic_ids": arabic_ids,
+        "arabic_script_ids": sorted(arabic_script_ids),
+        "arabic_bidi_ids": sorted(arabic_bidi_ids),
         "id_to_dec": id_to_dec,
         "is_ascii": is_ascii,
         "is_latin_sym": is_latin_sym,
@@ -220,7 +279,9 @@ def select_p1_mandatory_core(
     ctrl_set = set(ctrl_ids)
     byte_ids = [t for t in meta["byte_ids"] if t not in ctrl_set]
     byte_set = set(byte_ids)
-    arabic_ids = [t for t in meta["arabic_ids"] if t not in ctrl_set and t not in byte_set]
+    # Include both 5-block Arabic script tokens AND BiDi/ZWNJ tokens (8,826 + 3 = 8,829 on Qwen4)
+    raw_ar_union = sorted(set(meta["arabic_ids"]) | set(meta.get("arabic_bidi_ids", ())))
+    arabic_ids = [t for t in raw_ar_union if t not in ctrl_set and t not in byte_set]
     fixed_set = ctrl_set | byte_set | set(arabic_ids)
 
     id_to_dec: Sequence[str] = meta["id_to_dec"]
@@ -388,6 +449,23 @@ def build_stratified_frspec_permutation(
     if not np.array_equal(new_to_old[old_to_new], np.arange(v_full, dtype=np.uint32)):
         raise AssertionError("new_to_old[old_to_new] != identity!")
 
+    # Strict Arabic + BiDi/ZWNJ fail-closed pinning invariant (matches q4_8gb_frspec_verify_arabic_tokenizer!)
+    all_ar_ids = sorted(set(meta["arabic_ids"]) | set(meta.get("arabic_bidi_ids", ())))
+    bidi_ids = list(meta.get("arabic_bidi_ids", ()))
+    if not bidi_ids and "id_to_dec" in meta:
+        ctrl_s = set(meta["ctrl_ids"])
+        bidi_ids = [
+            tid for tid, dec in enumerate(meta["id_to_dec"])
+            if tid not in ctrl_s and any(is_arabic_bidi_char(ch) for ch in dec)
+        ]
+    arabic_cold_misses = sum(1 for tid in all_ar_ids if int(old_to_new[tid]) >= m_static)
+    bidi_cold_misses = sum(1 for tid in bidi_ids if int(old_to_new[tid]) >= m_static)
+    if arabic_cold_misses != 0 or bidi_cold_misses != 0:
+        raise AssertionError(
+            f"Fail-closed 8 GB Arabic/BiDi pinning violation: "
+            f"arabic_cold_misses={arabic_cold_misses}, bidi_cold_misses={bidi_cold_misses}"
+        )
+
     p3_max = v_eff - m_static
     # Exact RAM & per-step DDR accounting (Rule #2)
     saved_rows_static = v_full - m_static
@@ -409,16 +487,21 @@ def build_stratified_frspec_permutation(
             "ctrl": len(p1["ctrl"]),
             "byte": len(p1["byte"]),
             "arabic": len(p1["arabic"]),
+            "arabic_script": len(meta.get("arabic_script_ids", p1["arabic"])),
+            "arabic_bidi": len(bidi_ids),
             "cua_json_digits": len(p1["cua_json_digits"]),
             "total": len(p1_ids),
         },
         "p2_count": len(p2_ids),
         "tail_count": len(tail_ids),
         "arabic_in_static_pct": 100.0 * (
-            sum(1 for tid in meta["arabic_ids"] if int(old_to_new[tid]) < m_static)
-            / max(1, len(meta["arabic_ids"]))
+            sum(1 for tid in all_ar_ids if int(old_to_new[tid]) < m_static)
+            / max(1, len(all_ar_ids))
         ),
-        "arabic_ge_131072_count": sum(1 for tid in meta["arabic_ids"] if tid >= 131_072),
+        "arabic_cold_misses": arabic_cold_misses,
+        "arabic_bidi_pinned": len(bidi_ids) - bidi_cold_misses,
+        "bidi_cold_misses": bidi_cold_misses,
+        "arabic_ge_131072_count": sum(1 for tid in all_ar_ids if tid >= 131_072),
         "new_to_old": new_to_old,
         "old_to_new": old_to_new,
         "scores": scores,
@@ -757,7 +840,7 @@ def _sample_android_cua_prompts() -> list[tuple[str, str]]:
         comp = (
             f"<think>Target element '{items[2]}' is index 2 with resource_id '{pkg}:id/item_2' "
             f"and bounds [48, 500, 1068, 630]. Center is x=558, y=565.</think>\n"
-            "<|tool_call|>\n"
+            "<tool_call>\n"
             + json.dumps(
                 {
                     "name": "android_cua_action",
@@ -773,7 +856,7 @@ def _sample_android_cua_prompts() -> list[tuple[str, str]]:
                     },
                 }
             )
-            + "\n<|/tool_call|><|im_end|>"
+            + "\n</tool_call><|im_end|>"
         )
         out.append((prompt, comp))
     return out
@@ -890,6 +973,9 @@ def main(argv: list[str] | None = None) -> int:
         "p2_count": plan["p2_count"],
         "tail_count": plan["tail_count"],
         "arabic_in_static_pct": round(plan["arabic_in_static_pct"], 4),
+        "arabic_cold_misses": plan["arabic_cold_misses"],
+        "arabic_bidi_pinned": plan["arabic_bidi_pinned"],
+        "bidi_cold_misses": plan["bidi_cold_misses"],
         "arabic_ge_131072_count": plan["arabic_ge_131072_count"],
         "memory_accounting": plan["memory_accounting"],
         "heldout_coverage": heldout_report,

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Independent repacker & tokenizer parity verifier for qwen4-rm11-npu.
 
 Verifies:

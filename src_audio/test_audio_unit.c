@@ -3202,6 +3202,49 @@ static void test_v301_audio_hardening_and_correctness(void) {
         CHECK(sil_ab_ok,  "#118 SILMA clears abort flag on pcm16/wav entry (0-ULP clean output, no white-noise latch)");
         CHECK(sil_oov_ok, "#118 SILMA skips OOV emojis/symbols cleanly instead of hashing to random vocab IDs");
     }
+
+    /* 11k. #136 E-3 fuzz regression: reject crafted meta_json with extreme vocab_size / hop > n_fft */
+    {
+        char p_bad[256];
+        snprintf(p_bad, sizeof(p_bad), "/tmp/q4aud_t11_baddim_%ld.q4aud", (long)getpid());
+        char err[256] = {0};
+        bool all_rejected = true;
+        const uint32_t kinds[4] = {
+            Q4_AUD_MODEL_QWEN3_ASR_06B,
+            Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS,
+            Q4_AUD_MODEL_COHERE_ASR2,
+            Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC
+        };
+        for (int k = 0; k < 4; k++) {
+            mock_q4au_t m;
+            memset(&m, 0, sizeof(m));
+            m.model_kind  = kinds[k];
+            m.sample_rate = 16000u;
+            m.n_mel_bins  = 128u;
+            m.n_fft       = 16u;
+            m.hop_length  = 65536u;
+            m.meta_json   = "{\"vocab_size\":4294967295,\"llm_vocab_size\":4294967295,"
+                            "\"llm_layers\":999999,\"codec_n_fft\":16,\"codec_hop\":65536}";
+            m.vocab_utf8  = "a\nb\n";
+            uint32_t d1[4] = { 4u, 0u, 0u, 0u };
+            (void)mock_q4au_add_const(&m, "dummy.w", Q4_AUD_QT_F32, 1u, d1, 0.0f, 0.1f);
+            bool wr = mock_q4au_write(&m, p_bad);
+            mock_q4au_free(&m);
+            if (!wr) { all_rejected = false; break; }
+            if (kinds[k] == Q4_AUD_MODEL_QWEN3_ASR_06B || kinds[k] == Q4_AUD_MODEL_COHERE_ASR2) {
+                q4_asr_ctx_t *a = NULL;
+                int rc = q4_asr_open(p_bad, true, 1, &a, err, sizeof(err));
+                if (rc == Q4_AUD_OK || a != NULL) { q4_asr_close(a); all_rejected = false; }
+            } else {
+                q4_tts_ctx_t *t = NULL;
+                int rc = q4_tts_open(p_bad, true, 1, &t, err, sizeof(err));
+                if (rc == Q4_AUD_OK || t != NULL) { q4_tts_close(t); all_rejected = false; }
+            }
+        }
+        unlink(p_bad);
+        CHECK(all_rejected,
+              "#136 ASR/TTS openers fail closed on extreme meta_json vocab_size/llm_layers/hop>n_fft (0 OOM)");
+    }
 }
 
 int main(void) {
