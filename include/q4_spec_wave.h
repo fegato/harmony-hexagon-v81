@@ -455,6 +455,145 @@ static inline void q4_wave_dspark_cfg_default(q4_wave_dspark_cfg_t *cfg, bool is
     cfg->reserved[1] = 0u;
 }
 
+/* =========================================================================
+ * 5. Additive V8 TreeWY-MFD-Footprint Extensions (Zero Breaking ABI Changes)
+ *
+ * Implements:
+ *   - 2D (M branches x depth d, K = 1 + M*d <= 16) Expert-Activation Footprint
+ *     scheduler E_union(M, d) (arXiv:2612.32635).
+ *   - Exact 48 KiB L0 Hot-Token-to-Expert LUT (binary-identical to
+ *     q4_8gb_l0_lut_t without <pthread.h> dependency on DSP!) for 0-FLOP
+ *     cold-miss branch pruning on 8 GB UFS-streaming phones.
+ *   - Exact 0.000% TVD multi-branch tree verification (Greedy, Exact Tree
+ *     Rejection Sampling, and Exact Coupled Gumbel-Max) producing a winning
+ *     root-to-node path directly consumable by TreeWY rank-L commit!
+ * ========================================================================= */
+
+#define Q4_WAVE_TREE_MAX_BRANCHES       4u           /* M in [1..4]; MFD default M=3, d=5 -> K=16 */
+#define Q4_WAVE_MFD_DEFAULT_BRANCHES    3u
+#define Q4_WAVE_MFD_DEFAULT_DEPTH       5u
+#define Q4_WAVE_TREE_NO_PARENT          0xFFu
+
+/* Exact 48 KiB L0 LUT layout (4096 * 12 B = 49,152 B, Knuth hash parity with q4_8gb_stream.h) */
+#define Q4_WAVE_L0_LUT_ENTRIES          4096u
+#define Q4_WAVE_L0_LUT_TOP_K            8u
+#define Q4_WAVE_L0_LUT_EMPTY_TAG        0xFFFFFFFFu
+#define Q4_WAVE_L0_LUT_BYTES            49152u
+
+typedef struct q4_wave_l0_lut_entry_s {
+    uint32_t tag_token_id;                         /* @0  Exact token ID, or 0xFFFFFFFFu if empty */
+    uint8_t  top8_experts[Q4_WAVE_L0_LUT_TOP_K];   /* @4  Layer-0 top-8 routed expert IDs (0..255) */
+} q4_wave_l0_lut_entry_t;
+
+Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_l0_lut_entry_t) == 12u,
+                      "q4_wave_l0_lut_entry_t must be exact 12 bytes");
+
+typedef struct q4_wave_l0_lut_s {
+    q4_wave_l0_lut_entry_t entries[Q4_WAVE_L0_LUT_ENTRIES];
+} q4_wave_l0_lut_t;
+
+Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_l0_lut_t) == Q4_WAVE_L0_LUT_BYTES,
+                      "q4_wave_l0_lut_t must be exact 48 KiB (49,152 B)");
+
+/* Output of 2D (M, d) Expert-Activation Footprint scheduler & 48 KiB L0 LUT pruner */
+typedef struct q4_wave_tree_plan_s {
+    uint32_t chosen_m;                                  /* Active branch count M in [0..4] */
+    uint32_t chosen_depth;                              /* Max kept depth d in [0..15] */
+    uint32_t chosen_k;                                  /* Total verify nodes K in [1..16] */
+    uint32_t pruned_nodes;                              /* Draft nodes pruned by 2D/L0-LUT gate */
+    uint32_t pruned_branches;                           /* Entire branches dropped due to cold UFS cost */
+    uint32_t lut_hits;                                  /* 0-FLOP L0 LUT hits across evaluated tokens */
+    uint32_t lut_misses;                                /* L0 LUT misses across evaluated tokens */
+    uint32_t est_l0_cold_experts;                       /* Exact unique cold Layer-0 experts in kept tree */
+    uint32_t kept_lens[Q4_WAVE_TREE_MAX_BRANCHES];      /* Surviving depth per branch (0..15) */
+    int32_t  tokens[Q4_SPEC_WAVE_MAX_K];                /* Packed tree node token IDs [0..chosen_k-1] */
+    uint8_t  parent[Q4_SPEC_WAVE_MAX_K];                /* Parent-indexed tree (parent[0]=0xFF, parent[i]<i) */
+    uint8_t  branch_id[Q4_SPEC_WAVE_MAX_K];             /* Branch index (0xFF for root anchor) */
+    float    est_e_union;                               /* 2D unique routed experts/layer E_union(M, d) */
+    float    expected_al;                               /* Expected accepted tokens E[AL(tree)] */
+    float    est_step_ms;                               /* Modeled DDR + UFS + draft latency (ms) */
+    float    est_tok_per_ms;                            /* Modeled E[AL(tree)] / T_step */
+} q4_wave_tree_plan_t;
+
+/* Output of exact 0.000% TVD multi-branch tree verification */
+typedef struct q4_wave_tree_verify_out_s {
+    uint32_t accept_len;                                /* Committed tree path length [1..K] */
+    uint32_t n_accepted_drafts;                         /* accept_len - 1 (0..K-1) */
+    uint32_t emitted_len;                               /* Emitted tokens [1..K] (accepted + bonus/resamp) */
+    uint32_t winning_branch;                            /* Winning branch_id (0xFF if root-only) */
+    uint8_t  accept_path[Q4_SPEC_WAVE_MAX_K];           /* Exact root-to-node path for TreeWY commit */
+    int32_t  emitted_tokens[Q4_SPEC_WAVE_MAX_K];        /* Exact emitted token sequence (0.000% TVD) */
+} q4_wave_tree_verify_out_t;
+
+/* 0-FLOP 48 KiB L0 Hot-Token-to-Expert LUT helpers (exact parity with q4_8gb_stream.h) */
+static inline uint32_t q4_wave_l0_lut_slot(uint32_t token_id) {
+    return (uint32_t)((token_id * 2654435761u) >> 20u) & (Q4_WAVE_L0_LUT_ENTRIES - 1u);
+}
+
+void q4_wave_l0_lut_init(q4_wave_l0_lut_t *lut);
+void q4_wave_l0_lut_update(q4_wave_l0_lut_t *lut,
+                           uint32_t token_id,
+                           const uint8_t *experts,
+                           uint32_t n_experts);
+bool q4_wave_l0_lut_lookup(const q4_wave_l0_lut_t *lut,
+                           uint32_t token_id,
+                           uint8_t out_top8[Q4_WAVE_L0_LUT_TOP_K]);
+
+/* 2D Expert-Activation Footprint E_union(M, d) (unique routed experts/layer on Qwen4-35B-A3B).
+ * Satisfies E_union(1, d) == u_1d(1 + d) identically and captures sibling divergence for M >= 2. */
+float q4_wave_sm8850_unique_experts_2d(uint32_t m_branches, uint32_t branch_depth);
+
+/* Score candidate (M branches x depth d, K = 1 + M*d <= max_k <= 16) tree topologies using
+ * 2D expert-activation footprint E_union(M, d) + BigMoMo DDR/UFS cost model.
+ * `branch_confs` has shape [n_branches][Q4_SPEC_WAVE_MAX_DRAFT]; row m gives per-depth
+ * acceptance confidences along branch m (depth-0 entries capture branch root probabilities). */
+int q4_wave_schedule_tree_2d(const q4_wave_dspark_cfg_t *cfg,
+                             uint32_t n_branches,
+                             const uint32_t *branch_lens,
+                             const float (*branch_confs)[Q4_SPEC_WAVE_MAX_DRAFT],
+                             uint32_t recent_cold_misses,
+                             q4_wave_tree_plan_t *out_plan);
+
+/* 0-FLOP 48 KiB L0 LUT cold-miss branch pruner + compact parent-indexed K <= 16 tree packer:
+ *   - Looks up each candidate token in `l0_lut` (0 FLOPs) and counts exact unique cold Layer-0
+ *     experts against `l0_hot_expert_bitmap[4]` (256-bit mask, bit e=1 iff expert e is hot).
+ *   - On 8 GB UFS-streaming devices, losslessly prunes low-probability / cold-UFS-heavy branch
+ *     tails or entire sibling branches whenever pruning increases modeled E[AL] / T_step.
+ *   - Outputs compact parent-indexed tree (`out_plan->tokens`, `out_plan->parent`, `out_plan->chosen_k`)
+ *     ready for TreeWY GDN verification and exact 0.000% TVD tree sampling. */
+int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
+                              const q4_wave_l0_lut_t *l0_lut,
+                              const uint64_t l0_hot_expert_bitmap[4],
+                              int32_t anchor_token_id,
+                              uint32_t n_branches,
+                              const uint32_t *branch_lens,
+                              const int32_t (*branch_tokens)[Q4_SPEC_WAVE_MAX_DRAFT],
+                              const float (*branch_confs)[Q4_SPEC_WAVE_MAX_DRAFT],
+                              uint32_t recent_cold_misses,
+                              q4_wave_tree_plan_t *out_plan);
+
+/* Exact 0.000% TVD multi-branch tree verification for ANY parent-indexed K <= 16 tree:
+ *   - `Q4_WAVE_SAMPLE_GREEDY`:         exact argmax tree walk
+ *   - `Q4_WAVE_SAMPLE_REJECTION`:      exact sequential residual tree rejection sampling
+ *                                      (p_res <- norm(max(0, p_res - q_child)), 0.000% TVD!)
+ *   - `Q4_WAVE_SAMPLE_COUPLED_GUMBEL`: exact per-depth Coupled Gumbel-Max / Exponential-Race
+ *                                      walk (0.000% TVD, 0 draft-q RAM required!)
+ * `target_probs` has shape [k, vocab] (row stride `vocab`); `draft_q_probs` is optional [k, vocab]
+ * (row i is draft distribution that proposed `tree_tokens[i]`; may be NULL).
+ * `work_p_res` is caller-owned [vocab] scratch (required when sample_mode == REJECTION, else NULL). */
+int q4_wave_verify_tree_exact(uint32_t sample_mode,
+                              const uint8_t *parent,
+                              const int32_t *tree_tokens,
+                              const uint8_t *branch_id,
+                              uint32_t k,
+                              const float *target_probs,
+                              const float *draft_q_probs,
+                              uint32_t vocab,
+                              uint64_t step_seed,
+                              q4_xoshiro128ss_t *rng,
+                              float *work_p_res,
+                              q4_wave_tree_verify_out_t *out_res);
+
 #ifdef __cplusplus
 }
 #endif
