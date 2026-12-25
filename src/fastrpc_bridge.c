@@ -12888,7 +12888,6 @@ int q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
             uint8_t *dk = kbuf + p; p += (size_t)msl * (size_t)kb;
             uint8_t *dv = kbuf + p; p += (size_t)msl * (size_t)vb;
             uint8_t *ds = (sb > 0ULL) ? (kbuf + p) : NULL;
-            if (sb > 0ULL) p += (size_t)msl * (size_t)sb;
             if (kvp_export_layer_planar(env, Q4_QSA_LAYERS, msl, rc, kb, vb, sb,
                                         mk, mv, (sb > 0ULL) ? ms : NULL,
                                         dk, dv, ds) != 0) {
@@ -13122,7 +13121,6 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
             const uint8_t *sk = state->kv_data + p; p += (size_t)msl * (size_t)kb;
             const uint8_t *sv = state->kv_data + p; p += (size_t)msl * (size_t)vb;
             const uint8_t *ss = (sb > 0ULL) ? (state->kv_data + p) : NULL;
-            if (sb > 0ULL) p += (size_t)msl * (size_t)sb;
             if (kvp_import_layer_planar(env, Q4_QSA_LAYERS, msl, rc, kb, vb, sb,
                                         sk, sv, ss,
                                         mk, mv, (sb > 0ULL) ? ms : NULL) != 0) {
@@ -17107,7 +17105,6 @@ static int tp_live_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, floa
             q4_engram_read_token_embd(eng->engram, c->tokens + tok_off, k_len, emb_tmp, NULL) != 0) {
             return -1;
         }
-        has_emb = true;
     }
 
     if (eng->vis_active && eng->vis_emb_rows) {
@@ -20801,7 +20798,7 @@ int q4_frspec_load_q4vp(const char *path, q4_frspec_vocab_t *out) {
     long fsz_l = ftell(f);
     if (fsz_l < (long)sizeof(q4vp_file_hdr_t)) { fclose(f); return -1; }
     const uint64_t fsz = (uint64_t)fsz_l;
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
 
     q4vp_file_hdr_t h;
     if (fread(&h, 1, sizeof(h), f) != sizeof(h)) { fclose(f); return -1; }

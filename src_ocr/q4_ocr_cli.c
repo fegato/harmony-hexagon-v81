@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
         if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
         long fsz = ftell(fp);
         if (fsz <= 0 || fsz > (long)(128L * 1024L * 1024L)) { fclose(fp); return 1; }
-        rewind(fp);
+        if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return 1; }
         file_bytes = (uint8_t *)malloc((size_t)fsz);
         if (!file_bytes) { fclose(fp); return 1; }
         file_len = fread(file_bytes, 1u, (size_t)fsz, fp);

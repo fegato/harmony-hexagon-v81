@@ -1592,7 +1592,6 @@ static void *srv_conn_thread(void *arg) {
             if (clen > chunk_cap) {
                 free(chunk_buf);
                 chunk_buf = NULL;
-                chunk_cap = 0;
                 size_t want_cap = (clen + Q4_ALIGN_4K - 1u) & ~((size_t)Q4_ALIGN_4K - 1u);
                 if (want_cap == 0) want_cap = Q4_ALIGN_4K;
                 if (posix_memalign((void **)&chunk_buf, Q4_ALIGN_4K, want_cap) != 0) {

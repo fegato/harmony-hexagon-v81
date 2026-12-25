@@ -3732,7 +3732,6 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
                 }
             }
             (void)q4_agent_pool_release_turn(srv->agent_pool, slot_id, keep_hot);
-            turn_held = false;
         }
         if (srv->eng) q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_end_work(srv->adpf);

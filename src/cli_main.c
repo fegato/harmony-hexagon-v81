@@ -191,7 +191,7 @@ static char *read_entire_file(const char *path) {
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     if (sz < 0) { fclose(f); return NULL; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
     char *buf = (char *)malloc((size_t)sz + 1);
     if (!buf) { fclose(f); return NULL; }
     size_t got = fread(buf, 1, (size_t)sz, f);
@@ -2230,7 +2230,7 @@ int main(int argc, char **argv) {
                     }
                     if (!vis_fail && !pred_match) {
                         q4_engine_ple_prefetch_clear(eng);
-                        free(pids); pids = NULL; np = 0;
+                        free(pids); pids = NULL;
                         np = q4_tok_encode_chat_ex(tk, msgs, nm, &eopts, &pids);
                     }
                 }
