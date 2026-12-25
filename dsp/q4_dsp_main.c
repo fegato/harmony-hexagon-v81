@@ -1240,6 +1240,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                               Q4_DSP_CAP_Q4PC_SLOT | Q4_DSP_CAP_M1_M3_HMX_VERIFY |
                               Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK |
                               Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK |
+                              Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D |
                               Q4_DSP_CAP_DF2_GRAMMAR_MASK |
                               Q4_DSP_CAP_ASTRA_TREE_K8 |
                               Q4_DSP_CAP_HC_FFN_PREFETCH |
@@ -1668,7 +1669,8 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 const uint64_t qmask_pa = s->engine.rm_hdr ? s->engine.rm_hdr->qsa_layer_mask : Q4_QSA_LAYER_MASK_DEF;
                 const int is_qsa_pa = (l < n_lay && q4_layer_is_qsa(qmask_pa, l)) ? 1 : 0;
                 const int is_mr_pa  = (cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) ? 1 : 0;
-                const uint32_t max_sk_pa = (is_dense_batched && (!is_qsa_pa || !is_mr_pa))
+                const uint32_t max_sk_pa = (is_dense_batched &&
+                                            (!is_qsa_pa || !is_mr_pa || cmd->pos_3d_vaddr != 0ULL))
                                          ? Q4_TWO_PASS_MAX_STOK : s->engine.max_batch_k;
                 if (sk > 0u && sk <= max_sk_pa && l < n_lay) {
                     if (!is_dense_batched && l == 0u && cmd->arg[0]) {

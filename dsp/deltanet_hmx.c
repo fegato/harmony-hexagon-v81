@@ -2325,6 +2325,73 @@ static inline HVX_Vector dn_exp_neg_f32(HVX_Vector x) {
     return Q6_V_vmux_QVV(qok, dn_vmul_f32(p, ebits), v_zero);
 }
 
+/* Degree-6 HVX FP32 exp(x) for x <= 0 (max abs err < 3e-7 on [-87.3, 0], exact 0 for x <= -87.3f). */
+static inline HVX_Vector dn_exp_neg_f32_deg6(HVX_Vector x) {
+    const HVX_Vector v_lo    = dn_vsplat_f32(-87.3f);
+    const HVX_Vector v_zero  = Q6_V_vzero();
+    const HVX_VectorPred qok = Q6_Q_vcmp_gt_VsfVsf(x, v_lo);
+    const HVX_Vector xc      = dn_vclamp_f32(x, v_lo, v_zero);
+    const HVX_Vector z       = dn_vmul_f32(xc, dn_vsplat_f32(1.4426950408889634f));
+    const HVX_Vector v_mag   = Q6_V_vsplat_R(0x4B400000); /* 12582912.0f */
+    const HVX_Vector r       = dn_vadd_f32(z, v_mag);
+    const HVX_Vector ki      = Q6_Vw_vsub_VwVw(r, v_mag);
+    const HVX_Vector kf      = dn_vsub_f32(r, v_mag);
+    const HVX_Vector f       = dn_vmul_f32(dn_vsub_f32(z, kf), dn_vsplat_f32(0.6931471805599453f));
+    HVX_Vector p             = dn_vadd_f32(dn_vmul_f32(f, dn_vsplat_f32(0.0013888889f)), dn_vsplat_f32(0.0083333338f));
+    p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.041666668f));
+    p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.16666667f));
+    p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.5f));
+    p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
+    p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
+    const HVX_Vector ki_c    = Q6_Vw_vmax_VwVw(ki, Q6_V_vsplat_R(-126));
+    const HVX_Vector ebits   = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(ki_c, Q6_V_vsplat_R(127)), 23);
+    return Q6_V_vmux_QVV(qok, dn_vmul_f32(p, ebits), v_zero);
+}
+
+/* Overflow-free HVX FP32 softplus(x) = relu(x) + log1p(exp(-|x|)) (deg-8 Chebyshev minimax). */
+static inline HVX_Vector dn_softplus_f32_hvx(HVX_Vector x) {
+    const HVX_Vector v_sign  = Q6_V_vsplat_R((int32_t)0x80000000u);
+    const HVX_Vector v_zero  = Q6_V_vzero();
+    const HVX_Vector neg_ax  = Q6_V_vor_VV(x, v_sign); /* -|x| <= 0 */
+    const HVX_Vector rx      = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x, v_zero), x, v_zero);
+    const HVX_Vector u       = dn_exp_neg_f32_deg6(neg_ax); /* u in [0, 1] */
+    HVX_Vector p = dn_vadd_f32(dn_vmul_f32(u, dn_vsplat_f32( 0.0073592081f)), dn_vsplat_f32(-0.0377273485f));
+    p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32( 0.0910542905f));
+    p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32(-0.1469612122f));
+    p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32( 0.1956101059f));
+    p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32(-0.2494988889f));
+    p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32( 0.3333109617f));
+    p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32(-0.4999998212f));
+    p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32( 1.0f));
+    return dn_vadd_f32(rx, dn_vmul_f32(u, p));
+}
+
+/* Branch-free, loop-free 1-vector (32 heads) GDN gate_log = a * softplus(at + dt).
+ * noinline prevents Clang from hoisting qf32 temps across caller loop branches (#34016). */
+static __attribute__((noinline)) void dn_hvx_gate_log_vec32(
+    float * restrict gl_dst, const float * restrict at,
+    const float * restrict dt, const float * restrict a) {
+    const HVX_Vector v_at = *(const HVX_Vector *)at;
+    const HVX_Vector v_dt = *(const HVX_Vector *)dt;
+    const HVX_Vector v_a  = *(const HVX_Vector *)a;
+    const HVX_Vector sp   = dn_softplus_f32_hvx(dn_vadd_f32(v_at, v_dt));
+    *(HVX_Vector *)gl_dst = dn_vmul_f32(v_a, sp);
+}
+
+/* Branch-free, loop-free 1-vector (32 heads) GDN gate_log + g_exp = exp(gate_log) (a <= 0).
+ * noinline prevents Clang from hoisting qf32 temps across caller loop branches (#34016). */
+static __attribute__((noinline)) void dn_hvx_gate_log_exp_vec32(
+    float * restrict gl_dst, float * restrict ge_dst,
+    const float * restrict at, const float * restrict dt, const float * restrict a) {
+    const HVX_Vector v_at = *(const HVX_Vector *)at;
+    const HVX_Vector v_dt = *(const HVX_Vector *)dt;
+    const HVX_Vector v_a  = *(const HVX_Vector *)a;
+    const HVX_Vector sp   = dn_softplus_f32_hvx(dn_vadd_f32(v_at, v_dt));
+    const HVX_Vector gl   = dn_vmul_f32(v_a, sp);
+    *(HVX_Vector *)gl_dst = gl;
+    *(HVX_Vector *)ge_dst = dn_exp_neg_f32_deg6(gl);
+}
+
 static inline HVX_Vector dn_prefix_scan_f32(HVX_Vector v, HVX_Vector carry_in) {
     const HVX_Vector zero = Q6_V_vzero();
     v = dn_vadd_f32(v, Q6_V_vlalign_VVR(v, zero,  4));
@@ -3631,7 +3698,7 @@ int q4_deltanet_hmx_pp_run(q4_engine_ctx_t *ctx, float *layer_s_f32,
  *   - Fused Phase-5 gated RMSNorm + sigmoid(pre_aux_4160) -> o_gated_out directly
  *     (kills o_buf DDR + dn_gnorm_worker + 100% o_gated_out == pre_qkv alias-safe!)
  * ========================================================================= */
-typedef struct __attribute__((aligned(64))) {
+typedef struct __attribute__((aligned(128))) {
     dn_wy_pp_job_t  pp;          /* Embedded base job (reuses dn_wy_pp_submit_hmx / wait / bar!) */
     const float    *pre_qkv;     /* [batch_k, 8192] FP32 (NULL when pre_qkv_f16 != NULL) */
     const uint16_t *pre_qkv_f16; /* Wave 3C-2 (G-IN): [batch_k, qkv_stride_h] FP16 */
@@ -3663,8 +3730,8 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t         h_is_f16;
     const uint32_t *wout_sign_mask;
     float           w_max_l2_a[16];
-    float           ssm_a[32];
-    float           ssm_dt[32];
+    float           ssm_a[32]    __attribute__((aligned(128)));
+    float           ssm_dt[32]   __attribute__((aligned(128)));
     float           ssm_nw[128]  __attribute__((aligned(128)));
     float           eps;
     int             np1;
@@ -3983,6 +4050,11 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float *at = bt + 32u;
         float *gl_dst   = sj->gate_log_wr + (size_t)t * 32u;
         float *b_dst    = sj->beta_wr     + (size_t)t * 32u;
+#ifdef __hexagon__
+        if ((((uintptr_t)at | (uintptr_t)gl_dst | (uintptr_t)sj->ssm_dt | (uintptr_t)sj->ssm_a) & 127u) == 0u) {
+            dn_hvx_gate_log_vec32(gl_dst, at, sj->ssm_dt, sj->ssm_a);
+        } else
+#endif
         for (uint32_t vh = 0u; vh < 32u; vh++) {
             gl_dst[vh] = sj->ssm_a[vh] * dn_softplus(at[vh] + sj->ssm_dt[vh]);
         }
@@ -4996,21 +5068,36 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     }
     if (prof) prof->gdn_proj_pcycles += q4_read_pcycles() - c0;
 
-    /* 2. Decay gate & step size (rows [0:32] beta, rows [32:64] alpha!) */
-    float ssm_a_v[32], ssm_dt_v[32];
+    /* 2. Decay gate & step size (rows [0:32] beta, rows [32:64] alpha!)
+     * Store 128B-aligned ssm_a/ssm_dt in dead ctx->buf_hc_u (0 stack vector spills on HVX!). */
+    float ssm_a_stk[32], ssm_dt_stk[32];
+    const int has_hcu_a = (ctx->buf_hc_u != NULL && ((uintptr_t)ctx->buf_hc_u & 127u) == 0u);
+    float *ssm_a_v  = has_hcu_a ? (ctx->buf_hc_u +  0u) : ssm_a_stk;
+    float *ssm_dt_v = has_hcu_a ? (ctx->buf_hc_u + 32u) : ssm_dt_stk;
     q4_tensor_load_f32(w_a,  ssm_a_v,  32u);
     q4_tensor_load_f32(w_dt, ssm_dt_v, 32u);
+    int all_a_nonpos = 1;
     for (uint32_t vh = 0u; vh < 32u; vh++) {
         if (!a_neg) ssm_a_v[vh] = -expf(ssm_a_v[vh]);
+        if (!(ssm_a_v[vh] <= 0.0f)) all_a_nonpos = 0;
     }
+    (void)all_a_nonpos;
     for (uint32_t t = 0u; t < batch_k; t++) {
         const float *bt = ba_buf + (size_t)t * 64u;
         const float *at = bt + 32u;
-        float *b_dst = beta_v + (size_t)t * 32u;
+        float *gl_dst   = gate_log + (size_t)t * 32u;
+        float *ge_dst   = g_exp    + (size_t)t * 32u;
+        float *b_dst    = beta_v   + (size_t)t * 32u;
+#ifdef __hexagon__
+        if (!use_ref && all_a_nonpos && has_hcu_a &&
+            (((uintptr_t)at | (uintptr_t)gl_dst | (uintptr_t)ge_dst) & 127u) == 0u) {
+            dn_hvx_gate_log_exp_vec32(gl_dst, ge_dst, at, ctx->buf_hc_u + 32u, ctx->buf_hc_u);
+        } else
+#endif
         for (uint32_t vh = 0u; vh < 32u; vh++) {
             float gl = ssm_a_v[vh] * dn_softplus(at[vh] + ssm_dt_v[vh]);
-            gate_log[(size_t)t * 32u + vh] = gl;
-            g_exp[(size_t)t * 32u + vh]    = expf(gl);
+            gl_dst[vh] = gl;
+            ge_dst[vh] = expf(gl);
         }
 #ifdef __hexagon__
         if (!use_ref && ((uintptr_t)bt & 127u) == 0u && ((uintptr_t)b_dst & 127u) == 0u) {
