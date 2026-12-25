@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 colab_quantize_qwen4_hvx.py (v2.0) — Self-Contained Google Colab A100 HIGHMEM Quantizer
 & Unified .q4rm / .q4d / .q4p v1 Assembler for Q4-RM11-HVX (Hexagon v81, SM8850).

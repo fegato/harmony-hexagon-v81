@@ -5,7 +5,7 @@ This document specifies Harmony's bidirectional **Universal Model Context Protoc
 
 1. **Inference Engine (`harmony-hexagon-v81`, *this repo*):** Prefix-cache-stable tool declarations (`mcp__<handle>__<tool>`), token-exact `Q4V1` `448×256` (`112`-token) screen perception, and bare-metal `Waraqa v1` Arabic OCR (`< 30 MB` RAM).
 2. **Android 16 Mobile Client (`harmony-android`):** Bidirectional MCP node acting simultaneously as the on-device **`@me` local `/mcp` server** and a universal **remote MCP client** (`@pc`, `@mac`, `@server`, `@<any>`).
-3. **Desktop / Server Companion (`midhatn/harmony_mcp` `v1.1.0` LIVE):** Pure-Go (`CGO_ENABLED=0`) cross-platform Windows/macOS/Linux companion server (`5/5` OS/arch, `72/72` Windows / `43` Linux `-race` PASS), Set-of-Mark GUI controller, pure-Go VP8L WebP encoder, and embedded `stdio` MCP Hub.
+3. **Desktop / Server Companion (`midhatn/harmony_mcp` `v1.2.0` LIVE):** Pure-Go (`CGO_ENABLED=0`) cross-platform Windows/macOS/Linux companion server (`5/5` OS/arch SLSA attested, `0` races), Set-of-Mark GUI controller, pure-Go VP8L WebP encoder, and embedded `stdio` MCP Hub.
 
 ---
 
@@ -53,7 +53,7 @@ mcp__<handle>__<tool>
 ### 2.2 Token-Exact `Q4V1` `448×256` (`112`-Token) Perception & `Waraqa` OCR
 
 - **`Q4V1` 27-Layer `Q8_0` ViT (`src/vision_enc.c`):** Harmony's native vision tower operates on `32×32` merged visual patches. A `1920×1080` desktop capture resized cleanly to **`448×256`** maps to an exact **`14 × 8 = 112` visual tokens** (`target_tokens=112`), eliminating aspect-distortion padding waste while keeping multimodal screen turns fast and low-latency.
-- **Co-Resident `Waraqa` Arabic OCR (`src_ocr/`):** When a captured desktop window or zoomed ROI contains dense Arabic or bilingual document text, `libharmony_ocr_engine.so` (`302 KB`, ARM64 `SMMLA`/`SDOT`, `< 30 MB` RAM, pure-C11 searchable PDF 1.4) extracts exact text (`0.00%` CER on verified Arabic book pages) **without unloading `Qwen4` from Hexagon NPU memory**, feeding clean grounded text directly into the active reasoning context.
+- **Co-Resident `Waraqa` Arabic OCR (`src_ocr/`):** When a captured desktop window or zoomed ROI contains dense Arabic or bilingual document text, `libharmony_ocr_engine.so` (`315 KB`, ARM64 `SMMLA`/`SDOT`, `< 30 MB` RAM, pure-C11 searchable PDF 1.4) extracts exact text (`0.00%` CER on verified Arabic book pages) **without unloading `Qwen4` from Hexagon NPU memory**, feeding clean grounded text directly into the active reasoning context.
 
 ---
 

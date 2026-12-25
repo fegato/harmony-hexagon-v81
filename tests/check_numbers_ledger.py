@@ -57,6 +57,7 @@ ALLOWED_CATEGORIES: Set[str] = {
     "llm_prefill",
     "llm_decode",
     "llm_startup",
+    "vision",
     "voice_asr",
     "voice_tts",
     "image_gen",
@@ -453,7 +454,8 @@ def run_self_test() -> int:
             "- DFlash2 K=8 + W2 decode: **40.1 tok/s** zero-miss, **33.9 tok/s** wall\n"
             "- Preload ioctls coalesced: 8,135 -> 82\n"
             "- Audio pack size: 294,189,952 B\n"
-            "- M=1 decode range: 15.5\u201316.1 tok/s\n",
+            "- M=1 decode range: 15.5\u201316.1 tok/s\n"
+            "- Vision ViT DSP: 873.15 ms\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -511,11 +513,25 @@ def run_self_test() -> int:
                     "source_doc": "docs/SCORECARD.md",
                     "verbatim_token": "15.5\u201316.1 tok/s",
                 },
+                {
+                    "id": "vision_vit_dsp_ms",
+                    "category": "vision",
+                    "status": "verified_live_silicon",
+                    "verified_date": "2026-12-25",
+                    "hw_target": "SM8850",
+                    "model_pack": "qwen4_vision_q8.q4v",
+                    "metric": "vision_vit_dsp_ms",
+                    "value": 873.15,
+                    "unit": "ms",
+                    "condition": "Vision ViT NPU HTP",
+                    "source_doc": "docs/SCORECARD.md",
+                    "verbatim_token": "873.15 ms",
+                },
             ],
         }
         good_ledger.write_text(json.dumps(good_data, indent=2) + "\n", encoding="utf-8", newline="\n")
         r_ok = audit_numbers_ledger(good_ledger, root)
-        expect(r_ok.passed and r_ok.verified_count == 4, f"clean ledger failed: {r_ok}")
+        expect(r_ok.passed and r_ok.verified_count == 5, f"clean ledger failed: {r_ok}")
 
         # 2. Missing required field -> FAIL
         bad_missing = dict(good_data, entries=[{k: v for k, v in good_data["entries"][0].items() if k != "condition"}])

@@ -32,7 +32,16 @@ FUZZ_TARGET="all"
 CONTINUE_ON_ERROR=0
 KEEP_BUILD_DIR=0
 LIBFUZZER_RUNS=0
-CC="${CC:-gcc}"
+CC="${CC:-}"
+if [[ -z "${CC}" ]]; then
+    if command -v gcc >/dev/null 2>&1; then
+        CC="gcc"
+    elif command -v clang >/dev/null 2>&1; then
+        CC="clang"
+    else
+        CC="gcc"
+    fi
+fi
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 while [[ $# -gt 0 ]]; do
@@ -417,6 +426,23 @@ if suite_enabled "fuzz"; then
     build_reflex_objs
     build_audio_objs
 
+    # Compile DSP host-ref objects (including spec_dfly2.c for direct q4_dfly2_load fuzzing)
+    DSP_OBJ_DIR="${BUILD_DIR}/obj_dsp"
+    DSP_FUZZ_SRCS=(
+        "${ROOT_DIR}/dsp/q4_fitq_ops.c"
+        "${ROOT_DIR}/dsp/q4_matmul.c"
+        "${ROOT_DIR}/dsp/q4_engine.c"
+        "${ROOT_DIR}/dsp/deltanet_hmx.c"
+        "${ROOT_DIR}/dsp/qsa_attn.c"
+        "${ROOT_DIR}/dsp/moe_fused.c"
+        "${ROOT_DIR}/dsp/spec_draft.c"
+        "${ROOT_DIR}/dsp/spec_dfly2.c"
+        "${ROOT_DIR}/dsp/vision_vit.c"
+    )
+    DSP_FUZZ_CFLAGS="${SAN_FLAGS} -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function -I${ROOT_DIR}/dsp -I${ROOT_DIR}/include"
+    echo "[asan-gate] Compiling dsp/ host-ref objects (${#DSP_FUZZ_SRCS[@]} TUs)..."
+    compile_parallel "${DSP_OBJ_DIR}" "${DSP_FUZZ_CFLAGS}" "${DSP_FUZZ_SRCS[@]}"
+
     # Compile bounded FITQ32 dequant bridge for Target 0 fuzzing
     # shellcheck disable=SC2086
     "${CC}" ${SAN_FLAGS} -Wall -Wextra -Werror -Wno-unknown-pragmas -DQ4_HOST_REF \
@@ -432,15 +458,26 @@ if suite_enabled "fuzz"; then
         if [[ "$(basename "${s}")" == "http_server.c" ]]; then continue; fi
         FUZZ_LINK_OBJS+=("${HOST_OBJ_DIR}/$(basename "${s}").o")
     done
+    for s in "${DSP_FUZZ_SRCS[@]}"; do
+        FUZZ_LINK_OBJS+=("${DSP_OBJ_DIR}/$(basename "${s}").o")
+    done
     FUZZ_LINK_OBJS+=("${BUILD_DIR}/q4_dequant_bridge.c.o")
-    FUZZ_LINK_OBJS+=("${IMG_OBJ_DIR}/q4_img_loader.c.o" "${IMG_OBJ_DIR}/q4_img_math.c.o" "${IMG_OBJ_DIR}/q4_img_fastrpc.c.o")
+    FUZZ_LINK_OBJS+=(
+        "${IMG_OBJ_DIR}/q4_img_loader.c.o"
+        "${IMG_OBJ_DIR}/q4_img_math.c.o"
+        "${IMG_OBJ_DIR}/q4_img_scheduler.c.o"
+        "${IMG_OBJ_DIR}/q4_img_vae.c.o"
+        "${IMG_OBJ_DIR}/q4_img_fastrpc.c.o"
+    )
     for s in "${OCR_CORE_SRCS[@]}"; do
         FUZZ_LINK_OBJS+=("${OCR_OBJ_DIR}/$(basename "${s}").o")
     done
     for s in "${REFLEX_CORE_SRCS[@]}"; do
         FUZZ_LINK_OBJS+=("${REFLEX_OBJ_DIR}/$(basename "${s}").o")
     done
-    FUZZ_LINK_OBJS+=("${AUDIO_OBJ_DIR}/q4_audio_loader.c.o" "${AUDIO_OBJ_DIR}/q4_audio_vad.c.o")
+    for s in "${AUDIO_CORE_SRCS[@]}"; do
+        FUZZ_LINK_OBJS+=("${AUDIO_OBJ_DIR}/$(basename "${s}").o")
+    done
 
     FUZZ_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Wno-unused-function -DHARMONY_FUZZ_STANDALONE \
         -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img \
@@ -460,9 +497,9 @@ if suite_enabled "fuzz"; then
 
     if [[ ${BUILD_RC} -eq 0 ]]; then
         if [[ "${CONTINUE_ON_ERROR}" == "1" && "${FUZZ_TARGET}" == "all" ]]; then
-            # Run each of the 7 targets separately so a crash in one target does
-            # not mask findings in the remaining 6 targets during triage!
-            for tid in 0 1 2 3 4 5 6; do
+            # Run each of the 10 targets separately so a crash in one target does
+            # not mask findings in the remaining targets during triage!
+            for tid in 0 1 2 3 4 5 6 7 8 9; do
                 "${BUILD_DIR}/fuzz_containers_and_http_asan" --target "${tid}" --iters "${FUZZ_ITERS}" \
                     > "${BUILD_DIR}/fuzz_t${tid}.log" 2>&1
                 TRC=$?
@@ -470,9 +507,9 @@ if suite_enabled "fuzz"; then
                     grep -E "FUZZ PASS|FUZZ SUMMARY" "${BUILD_DIR}/fuzz_t${tid}.log" || true
                     SUMMARY="$(grep -E "FUZZ PASS" "${BUILD_DIR}/fuzz_t${tid}.log" | head -n 1)"
                 else
-                    grep -E "FUZZ PASS|FUZZ SUMMARY|\[FAIL\]|ERROR:|SUMMARY:|runtime error:|#[0-5] " \
-                        "${BUILD_DIR}/fuzz_t${tid}.log" | head -n 25 || true
-                    SUMMARY="$(grep -E "ERROR:|runtime error:|\[FAIL\]" "${BUILD_DIR}/fuzz_t${tid}.log" | head -n 2 | tr '\n' ' ')"
+                    grep -E "FUZZ PASS|FUZZ SUMMARY|\[FAIL\]|AddressSanitizer|LeakSanitizer|SUMMARY:|runtime error:|#[0-5] " \
+                        "${BUILD_DIR}/fuzz_t${tid}.log" | head -n 30 || true
+                    SUMMARY="$(grep -E "AddressSanitizer|LeakSanitizer|runtime error:|\[FAIL\]" "${BUILD_DIR}/fuzz_t${tid}.log" | head -n 2 | tr '\n' ' ')"
                 fi
                 record_result "fuzz_target_${tid}" "${TRC}" "${SUMMARY}"
             done
@@ -480,9 +517,9 @@ if suite_enabled "fuzz"; then
             "${BUILD_DIR}/fuzz_containers_and_http_asan" --target "${FUZZ_TARGET}" --iters "${FUZZ_ITERS}" \
                 > "${BUILD_DIR}/fuzz.log" 2>&1
             RUN_RC=$?
-            grep -E "FUZZ PASS|FUZZ SUMMARY|\[FAIL\]|ERROR:|SUMMARY:|runtime error:|#[0-5] " \
-                "${BUILD_DIR}/fuzz.log" | head -n 40 || true
-            SUMMARY="$(grep -E "FUZZ SUMMARY|ERROR:|runtime error:|\[FAIL\]" "${BUILD_DIR}/fuzz.log" | head -n 3 | tr '\n' ' ')"
+            grep -E "FUZZ PASS|FUZZ SUMMARY|\[FAIL\]|AddressSanitizer|LeakSanitizer|SUMMARY:|runtime error:|#[0-5] " \
+                "${BUILD_DIR}/fuzz.log" | head -n 45 || true
+            SUMMARY="$(grep -E "FUZZ SUMMARY|AddressSanitizer|LeakSanitizer|runtime error:|\[FAIL\]" "${BUILD_DIR}/fuzz.log" | head -n 3 | tr '\n' ' ')"
             record_result "fuzz_containers_and_http" "${RUN_RC}" "${SUMMARY}"
         fi
     else
@@ -505,22 +542,26 @@ if suite_enabled "fuzz"; then
                     -I"${ROOT_DIR}/include" ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM -c "${s}" -o "${obj}"
                 LF_OBJS+=("${obj}")
             done
+            for s in "${DSP_FUZZ_SRCS[@]}"; do
+                obj="${LF_DIR}/dsp_$(basename "${s}").o"
+                # shellcheck disable=SC2086
+                clang ${LF_SAN} -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function \
+                    -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/include" -c "${s}" -o "${obj}"
+                LF_OBJS+=("${obj}")
+            done
             # shellcheck disable=SC2086
             clang ${LF_SAN} -Wall -Wextra -Wno-unknown-pragmas -DQ4_HOST_REF \
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" \
                 -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
                 -c "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c" -o "${LF_DIR}/q4_dequant_bridge.c.o"
             LF_OBJS+=("${LF_DIR}/q4_dequant_bridge.c.o")
-            # shellcheck disable=SC2086
-            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
-                -c "${ROOT_DIR}/src_img/q4_img_loader.c" -o "${LF_DIR}/q4_img_loader.c.o"
-            # shellcheck disable=SC2086
-            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
-                -c "${ROOT_DIR}/src_img/q4_img_math.c" -o "${LF_DIR}/q4_img_math.c.o"
-            # shellcheck disable=SC2086
-            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
-                -c "${ROOT_DIR}/src_img/q4_img_fastrpc.c" -o "${LF_DIR}/q4_img_fastrpc.c.o"
-            LF_OBJS+=("${LF_DIR}/q4_img_loader.c.o" "${LF_DIR}/q4_img_math.c.o" "${LF_DIR}/q4_img_fastrpc.c.o")
+            for s in q4_img_loader.c q4_img_math.c q4_img_scheduler.c q4_img_vae.c q4_img_fastrpc.c; do
+                obj="${LF_DIR}/${s}.o"
+                # shellcheck disable=SC2086
+                clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
+                    -c "${ROOT_DIR}/src_img/${s}" -o "${obj}"
+                LF_OBJS+=("${obj}")
+            done
             for s in "${OCR_CORE_SRCS[@]}"; do
                 obj="${LF_DIR}/ocr_$(basename "${s}").o"
                 # shellcheck disable=SC2086
@@ -534,13 +575,12 @@ if suite_enabled "fuzz"; then
                 clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_reflex" -c "${s}" -o "${obj}"
                 LF_OBJS+=("${obj}")
             done
-            # shellcheck disable=SC2086
-            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_audio" \
-                -c "${ROOT_DIR}/src_audio/q4_audio_loader.c" -o "${LF_DIR}/q4_audio_loader.c.o"
-            # shellcheck disable=SC2086
-            clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_audio" \
-                -c "${ROOT_DIR}/src_audio/q4_audio_vad.c" -o "${LF_DIR}/q4_audio_vad.c.o"
-            LF_OBJS+=("${LF_DIR}/q4_audio_loader.c.o" "${LF_DIR}/q4_audio_vad.c.o")
+            for s in "${AUDIO_CORE_SRCS[@]}"; do
+                obj="${LF_DIR}/audio_$(basename "${s}").o"
+                # shellcheck disable=SC2086
+                clang ${LF_SAN} -Wall -Wextra -I"${ROOT_DIR}/src_audio" -c "${s}" -o "${obj}"
+                LF_OBJS+=("${obj}")
+            done
 
             # shellcheck disable=SC2086
             clang -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined \

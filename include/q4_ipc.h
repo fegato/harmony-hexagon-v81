@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * q4_ipc.h — Zero-Copy Shared-Memory IPC ABI (v1) between ARM64 Host & Hexagon v81 cDSP
  *

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Pre-build real held-out multi-domain eval corpus + exact BF16 PLE/Engram embeddings
 locally from models\\packed\\engram_bf16.q4e (saves 40.96 GB HF download on workstation!)."""
 import json, os, struct, sys, time

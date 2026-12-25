@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """colab_v35_probes.py — Fast Real-Tensor Probes for Harmony v3.5 (Colab A100-SXM4-80GB & Local).
 
 Implements all three Rule #1 real-data feasibility gates requested in #245:

@@ -1667,9 +1667,16 @@ static void ocr_q8_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
     const bool     is_1x1 = (j->kH == 1u && j->kW == 1u && j->sh == 1u && j->sw == 1u && j->ph == 0u && j->pw == 0u);
 
     /* Stack-allocated L1D-resident micro-buffers (ZERO malloc for all Waraqa/DBNet K <= 1152!) */
+    if (K == 0u || (uint64_t)j->C_in * (uint64_t)j->kH * (uint64_t)j->kW != (uint64_t)K) return;
     float  row_stack[1280u];
     int8_t q8_stack[8u * 1280u];
-    float *row_buf = (K <= 1280u) ? row_stack : (float *)malloc((size_t)K * sizeof(float));
+    float *row_buf;
+    if (K <= 1280u) {
+        memset(row_stack, 0, (size_t)K * sizeof(float));
+        row_buf = row_stack;
+    } else {
+        row_buf = (float *)calloc((size_t)K, sizeof(float));
+    }
     int8_t *q8_8   = (K <= 1280u) ? q8_stack  : (int8_t *)malloc((size_t)8u * K);
     if (!row_buf || !q8_8) {
         atomic_store_explicit(j->err, Q4_OCR_ERR_OOM, memory_order_relaxed);

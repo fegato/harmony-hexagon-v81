@@ -954,7 +954,9 @@ int q4_img_ocr_reader_run(q4_img_session_t *sess, const q4_img_ocr_reader_params
     float *stem_bA = (float *)(scr_base + off_a); off_a += fm_bytes;
     float *stem_bB = (float *)(scr_base + off_a); off_a += fm_bytes;
 
+#ifdef __hexagon__
     float  *stem0_w_t    = (float *)(scr_base + off_a);
+#endif
     off_a += ocr_align128((size_t)9u * ((sc[0] + 31u) & ~31u) * sizeof(float));
     int8_t *stem_w_nhwc[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
     for (uint32_t i = 1u; i < 8u; i++) {
@@ -985,12 +987,8 @@ int q4_img_ocr_reader_run(q4_img_session_t *sess, const q4_img_ocr_reader_params
         proj_in = ink_all;
     } else {
         /* Pre-transpose stem.0 FP32 [c0, 9] -> [9, align32(c0)] & stem.1..7 Q8 -> NHWC padded ONCE */
-        const int use_hmx_stem =
 #ifdef __hexagon__
-            (!use_ref && q4_img_session_hmx_available(sess)) ? 1 : 0;
-#else
-            0;
-#endif
+        const int use_hmx_stem = (!use_ref && q4_img_session_hmx_available(sess)) ? 1 : 0;
         if (use_hmx_stem) {
             const float   *w0 = (const float *)(uintptr_t)p->stem_w_va[0];
             const uint32_t c0_pad = (sc[0] + 31u) & ~31u;
@@ -1010,6 +1008,7 @@ int q4_img_ocr_reader_run(q4_img_session_t *sess, const q4_img_ocr_reader_params
                 q4_img_pool_dispatch(sess, ocr_perm_w_worker, &pwj);
             }
         }
+#endif
 
         /* Prepare 128B-aligned bias for stem.0 if needed */
         float b0_pad[64] __attribute__((aligned(128)));

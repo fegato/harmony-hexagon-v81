@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Local verification of intelligence-first profiles (W4_max, A_iq, A_cons, B_safe, B_turbo),
 exact SM8850 3-tier silicon projections (#25), and spec-exact v1 dflash2_hvx_w4q8.q4d export."""
 import json, os, sys

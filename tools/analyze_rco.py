@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Exact byte-level size audit for all 4 ISTA-DASLab Qwen4-35B-A3B GSQ-RCO GGUF builds."""
 import json
 import os

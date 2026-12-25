@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Hand-scheduled Hexagon v81 HVX 128B VLIW read-bandwidth & scalar-bandwidth kernels
 // Correct Hexagon 64-bit l2fetch(Rs, Rtt) layout (from hvx_internal.h):
 //   Rtt = HEXAGON_V64_CREATE_H(dir, stride, width, height)

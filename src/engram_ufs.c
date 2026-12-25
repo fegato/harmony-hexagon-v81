@@ -2603,7 +2603,13 @@ int q4_engram_read_token_embd_bf16(q4_engram_ctx_t *ctx,
     }
     const size_t total_el = n_tok * (size_t)ctx->embd_dim;
     float stack_buf[Q4_HIDDEN_SIZE];
-    float *tmp = (total_el <= Q4_HIDDEN_SIZE) ? stack_buf : (float *)malloc(total_el * sizeof(float));
+    float *tmp;
+    if (total_el <= Q4_HIDDEN_SIZE) {
+        memset(stack_buf, 0, total_el * sizeof(float));
+        tmp = stack_buf;
+    } else {
+        tmp = (float *)calloc(total_el, sizeof(float));
+    }
     if (!tmp) return -1;
     int rc = q4_engram_read_token_embd(ctx, token_ids, n_tok, tmp, NULL);
     if (rc == 0) {

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * validate_q4_container.c - Strict C11 ABI & binary container validator for .q4rm, .q4d, .q4p
  * Verifies exact sizeof/offsetof against include/q4_format.h (v1.0 rev #31), IEEE CRC32,

@@ -22,6 +22,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_fastrpc_va_ledger.h"
 #include "q4_agent_pool.h"
 #include "agent_pool.h"
 #include "adpf_hint.h"
@@ -23206,12 +23207,43 @@ static void test_v210_1413_zram_df2_rollback_vk_audit(void) {
         }
     }
 
-    /* 3. Adreno 840 Vulkan SPIR-V 8-bit unpack/pack audit & <4 GFLOP per-submit TDR cap */
+    /* 3. Adreno 840 Vulkan SPIR-V 8-bit unpack/pack audit & <64 GFLOP per-submit TDR cap */
     {
         uint32_t mods_checked = 0u, bad_ops = 99u;
         int spv_rc = q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(&mods_checked, &bad_ops);
         CHECK(spv_rc == 0 && mods_checked == 62u && bad_ops == 0u,
               "#1413-3 ALL 62 Vulkan SPIR-V 1.6 modules (15 FITQ + 47 Pass-B) pass zero unpack8/pack32/i8vec4 audit");
+
+        /* Synthetic SPIR-V regression check: GLSL.std.450 54/55/63/64 (8-bit pack/unpack) MUST fail,
+         * while 58/62 (16-bit PackHalf2x16/UnpackHalf2x16) MUST pass! */
+        const uint32_t bad_ext_ops[4]  = { 54u, 55u, 63u, 64u };
+        const uint32_t safe_ext_ops[2] = { 58u, 62u };
+        bool synth_bad_ok  = true;
+        bool synth_safe_ok = true;
+        for (uint32_t bi = 0u; bi < 4u; bi++) {
+            const uint32_t spv[17] = {
+                0x07230203u, 0x00010600u, 0u, 8u, 0u,
+                (6u << 16) | 11u, 1u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u,
+                (6u << 16) | 12u, 2u, 3u, 1u, bad_ext_ops[bi], 4u
+            };
+            uint32_t nb = 0u;
+            if (q4_tier2_gpu_vk_audit_spirv_module_no_8bit_pack(spv, sizeof(spv), &nb) != -4 || nb != 1u) {
+                synth_bad_ok = false;
+            }
+        }
+        for (uint32_t si = 0u; si < 2u; si++) {
+            const uint32_t spv[17] = {
+                0x07230203u, 0x00010600u, 0u, 8u, 0u,
+                (6u << 16) | 11u, 1u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u,
+                (6u << 16) | 12u, 2u, 3u, 1u, safe_ext_ops[si], 4u
+            };
+            uint32_t nb = 99u;
+            if (q4_tier2_gpu_vk_audit_spirv_module_no_8bit_pack(spv, sizeof(spv), &nb) != 0 || nb != 0u) {
+                synth_safe_ok = false;
+            }
+        }
+        CHECK(synth_bad_ok && synth_safe_ok,
+              "R-3 SPIR-V auditor rejects GLSL.std.450 54/55/63/64 (incl. UnpackUnorm4x8=64) & allows FP16 58/62");
 
         const uint32_t max_cols_512  = q4_tier2_gpu_vk_pb_max_submit_cols(512u);
         const double   gflop_512     = q4_tier2_gpu_vk_pb_gflop_for_cols(max_cols_512, 512u);
@@ -32687,6 +32719,244 @@ static void test_v302_8gb_ufs_stream_adaptive_k(void) {
     }
 }
 
+/* ---- Test: Multi-SoC FastRPC VA Ledger (v73/v75/v79/v81/v85) & 5-Tier Anti-Belady VMEM ---- */
+static void test_v302_multisoc_va_ledger(void) {
+    /* 1. Multi-SoC arch helpers & skel selection (preserves #1316 fail-closed NPU gate!) */
+    CHECK(q4_arch_is_v73(73u) && q4_arch_is_v73(0x73u) && q4_arch_is_v73(0x8073u) &&
+          !q4_arch_is_v73(0x8075u) && !q4_arch_is_v73(0x8079u) && !q4_arch_is_v73(0u),
+          "v302 q4_arch_is_v73 identifies 73/0x73/0x8073 cleanly");
+    CHECK(q4_arch_is_v75(75u) && q4_arch_is_v75(0x75u) && q4_arch_is_v75(0x8075u) &&
+          !q4_arch_is_v75(0x8073u) && !q4_arch_is_v75(0x8079u) && !q4_arch_is_v75(0u),
+          "v302 q4_arch_is_v75 identifies 75/0x75/0x8075 cleanly");
+    {
+        char sdir[160];
+        snprintf(sdir, sizeof(sdir), "/tmp/q4_v302_skel_%d", (int)getpid());
+        rm_dir_flat(sdir);
+        mkdir(sdir, 0755);
+        char p73[256], p75[256];
+        snprintf(p73, sizeof(p73), "%s/libq4_dsp_skel_v73.so", sdir);
+        snprintf(p75, sizeof(p75), "%s/libq4_dsp_skel_v75.so", sdir);
+        FILE *f73 = fopen(p73, "wb"); if (f73) fclose(f73);
+        FILE *f75 = fopen(p75, "wb"); if (f75) fclose(f75);
+        CHECK(strcmp(q4_arch_select_skel_name(0x8073u, 4u, sdir), "libq4_dsp_skel_v73.so") == 0 &&
+              strcmp(q4_arch_select_skel_name(0x8075u, 4u, sdir), "libq4_dsp_skel_v75.so") == 0 &&
+              strcmp(q4_arch_select_skel_name(0x8081u, 8u, sdir), "libq4_dsp_skel.so") == 0,
+              "v302 q4_arch_select_skel_name selects v73/v75 skels when present without altering v81");
+        rm_dir_flat(sdir);
+    }
+
+    /* 2. +473 MiB / +384 MiB static slab recovery (31 x 128 MiB = 3,968 MiB vs 512M / 499.28M slabs) */
+    q4_va_slab_packing_t pk128, pk512;
+    CHECK(q4_va_slab_packing_analyze(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_128M, Q4_FASTRPC_HW_MAX_SLOTS, &pk128) &&
+          q4_va_slab_packing_analyze(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_512M, Q4_FASTRPC_HW_MAX_SLOTS, &pk512) &&
+          pk128.packed_slabs == 31u && pk128.usable_bytes == Q4_VA_MIB(3968) && pk128.stranded_bytes == 0ULL &&
+          pk512.packed_slabs == 7u  && pk512.usable_bytes == Q4_VA_MIB(3584) &&
+          q4_va_slab_recovery_bytes(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_128M, Q4_VA_SLAB_512M, 64u) == Q4_VA_MIB(384),
+          "v302 128 MiB static slabs pack 31 x 128 = 3,968 MiB (+384 MiB vs 512 MiB slabs)");
+    {
+        uint64_t rec499 = q4_va_slab_recovery_bytes(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_128M,
+                                                    Q4_VA32_LEGACY_499M_SLAB_BYTES, 64u);
+        double rec499_mb = (double)rec499 / (1024.0 * 1024.0);
+        CHECK(rec499_mb >= 472.9 && rec499_mb <= 473.5,
+              "v302 128 MiB static slabs recover +473 MiB over legacy 7 x 499.28 MiB slabs");
+    }
+
+    /* 3. Zero probe-to-OOM admission & permanent poison latch across v73/v75/v79/v81/v85 */
+    q4_fastrpc_va_ledger_t l73, l81;
+    q4_va_deny_reason_t deny = Q4_VA_ALLOW;
+    CHECK(q4_va_ledger_init(&l73, 0x8073u, 4u, true, 0ULL) &&
+          !l73.runtime_ext40_enabled && l73.va32_budget_bytes == Q4_VA_MIB(3968) &&
+          !q4_va_ledger_can_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_512M, false, 1, &deny) &&
+          deny == Q4_VA_DENY_SLAB_TOO_LARGE &&
+          !q4_va_ledger_can_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_128M, true, 2, &deny) &&
+          deny == Q4_VA_DENY_EXT40_UNSUPPORTED,
+          "v302 v73 ledger refuses >128 MiB expert slabs and ext40 BEFORE fastrpc_mmap");
+    for (uint32_t i = 0u; i < 31u; i++) {
+        CHECK(q4_va_ledger_record_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_128M,
+                                      false, (int32_t)(10u + i), 0x08000000ULL * (i + 1u), &deny),
+              "v302 v73 slab i within 31 x 128 MiB ceiling admitted");
+    }
+    CHECK(!q4_va_ledger_record_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_128M,
+                                   false, 99, 0xF8000000ULL, &deny) &&
+          deny == Q4_VA_DENY_VA32_OVERFLOW && l73.va32_used_bytes == Q4_VA_MIB(3968),
+          "v302 v73 32nd 128 MiB slab refused BEFORE fastrpc_mmap (zero over-commit)");
+    q4_va_ledger_mark_poisoned(&l73, (int32_t)0x80000600u);
+    CHECK(q4_va_ledger_record_unmap(&l73, 10, 0ULL) &&
+          !q4_va_ledger_can_map(&l73, Q4_RGN_IO_SCRATCH, 4096ULL, false, 100, &deny) &&
+          deny == Q4_VA_DENY_SESSION_POISONED,
+          "v302 poisoned FastRPC session permanently refuses all subsequent maps even after unmap");
+
+    CHECK(q4_va_ledger_init(&l81, 0x8081u, 8u, true, Q4_VA_MIB(8500)) &&
+          l81.runtime_ext40_enabled &&
+          l81.va32_budget_bytes == Q4_VA_MIB(3520) &&
+          q4_va_ledger_record_map(&l81, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_512M, true, 1, 0x0100000000ULL, &deny) &&
+          l81.va40_used_bytes == Q4_VA_SLAB_512M && l81.va32_used_bytes == 0ULL,
+          "v302 v81 ledger preserves 3,520 MiB T1 + 40-bit dma40 T2 accounting");
+
+    /* 4. 5-Tier O(1) MRU Anti-Belady VMEM eviction breaks W=24 / C=18 Belady thrash */
+    q4_vmem_policy_t vp;
+    CHECK(q4_vmem_policy_init(&vp, 18ULL * Q4_VA_SLAB_128M, 1u, UINT32_MAX),
+          "v302 init 5-tier anti-Belady VMEM policy");
+    uint64_t post_hits = 0ULL;
+    for (uint32_t sw = 0u; sw < 5u; sw++) {
+        for (uint32_t k = 0u; k < 24u; k++) {
+            uint64_t key = 100ULL + (uint64_t)k;
+            bool hit = q4_vmem_policy_touch(&vp, key);
+            if (!hit) {
+                (void)q4_vmem_policy_admit(&vp, key, Q4_VA_SLAB_128M, 0u, NULL, 0u, NULL);
+            }
+            if (sw >= 1u && hit) post_hits++;
+        }
+    }
+    CHECK(post_hits == 4ULL * 18ULL && vp.mapped_bytes == 18ULL * Q4_VA_SLAB_128M,
+          "v302 5-tier MRU anti-Belady achieves exact 72/96 (75.00% = C/W) post-fill hits on W=24 C=18 cyclic sweep (vs 0% LRU)");
+
+    /* 5. #1912 regressions: atomic non-destructive admit (pinned overflow & max_evicted bound),
+     *    release/unpin monotonic-tick invariant, and >1024-distinct-key zero-tombstone churn. */
+    {
+        q4_vmem_policy_t vp_at;
+        CHECK(q4_vmem_policy_init(&vp_at, Q4_VA_MIB(256), 1u, 3u) &&
+              q4_vmem_policy_insert(&vp_at, 1ULL, Q4_VA_MIB(128), Q4_VMEM_FLAG_PINNED) &&
+              q4_vmem_policy_insert(&vp_at, 2ULL, Q4_VA_MIB(128), 0u),
+              "v302 #1912 init atomic admit fixture");
+        uint64_t evk[2] = { 0, 0 };
+        uint32_t nev = 99u;
+        CHECK(!q4_vmem_policy_admit(&vp_at, 3ULL, Q4_VA_MIB(200), 0u, evk, 2u, &nev) &&
+              nev == 0u && vp_at.evictions == 0ULL &&
+              q4_vmem_policy_contains(&vp_at, 2ULL, NULL, NULL),
+              "v302 #1912 admit fails atomically with 0 evictions when pinned_bytes + size > cap");
+        CHECK(q4_vmem_policy_set_pinned(&vp_at, 1ULL, false) &&
+              !q4_vmem_policy_admit(&vp_at, 4ULL, Q4_VA_MIB(256), 0u, evk, 1u, &nev) &&
+              nev == 0u && vp_at.evictions == 0ULL &&
+              q4_vmem_policy_admit(&vp_at, 4ULL, Q4_VA_MIB(256), 0u, evk, 2u, &nev) &&
+              nev == 2u,
+              "v302 #1912 admit bounds evictions by max_evicted without leaking unreturned keys");
+
+        q4_vmem_policy_t vp_ht;
+        CHECK(q4_vmem_policy_init(&vp_ht, Q4_VA_MIB(1024), 1u, 3u), "v302 #1912 init churn fixture");
+        for (uint64_t i = 0ULL; i < 1500ULL; i++) {
+            uint64_t k = 50000ULL + i;
+            if (!q4_vmem_policy_touch(&vp_ht, k)) {
+                (void)q4_vmem_policy_admit(&vp_ht, k, Q4_VA_SLAB_128M, 0u, NULL, 0u, NULL);
+            }
+        }
+        uint32_t empty_b = 0u;
+        for (uint32_t b = 0u; b < Q4_VMEM_HASH_BUCKETS; b++) {
+            if (vp_ht.ht_vals[b] == 0xFFFFu) empty_b++;
+        }
+        CHECK(empty_b == Q4_VMEM_HASH_BUCKETS - vp_ht.active_entries && vp_ht.active_entries == 8u,
+              "v302 #1912 1,500-distinct-key churn leaves 0 tombstones in backward-shift hash table");
+    }
+}
+
+static uint32_t e3_png_crc32(const uint8_t *buf, size_t len) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        c ^= buf[i];
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static size_t e3_png_chunk(uint8_t *dst, const char type[4], const uint8_t *payload, uint32_t len) {
+    dst[0] = (uint8_t)(len >> 24); dst[1] = (uint8_t)(len >> 16);
+    dst[2] = (uint8_t)(len >> 8);  dst[3] = (uint8_t)(len & 0xFFu);
+    memcpy(dst + 4u, type, 4u);
+    if (len > 0u && payload) memcpy(dst + 8u, payload, len);
+    uint32_t crc = e3_png_crc32(dst + 4u, 4u + (size_t)len);
+    dst[8u + len + 0u] = (uint8_t)(crc >> 24); dst[8u + len + 1u] = (uint8_t)(crc >> 16);
+    dst[8u + len + 2u] = (uint8_t)(crc >> 8);  dst[8u + len + 3u] = (uint8_t)(crc & 0xFFu);
+    return 12u + (size_t)len;
+}
+
+static void test_v302_e3_fuzz_regressions(void) {
+    printf("[test] E-3 fuzz regressions (0-byte IDAT PNG, .q4ve uint64 wrap)...\n");
+
+    /* 1. src/vision_enc.c decode_png(): 0-byte IDAT chunk MUST NOT trigger memcpy(NULL, ..., 0) UB */
+    {
+        static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+        uint8_t ihdr[13] = { 0,0,0,2, 0,0,0,2, 8, 2, 0, 0, 0 }; /* 2x2 8-bit RGB */
+        uint8_t raw[14];
+        memset(raw, 0, sizeof(raw));
+        raw[1] = 0x11u; raw[2] = 0x22u; raw[3] = 0x33u;
+        raw[4] = 0x44u; raw[5] = 0x55u; raw[6] = 0x66u;
+        raw[8] = 0x77u; raw[9] = 0x88u; raw[10] = 0x99u;
+        raw[11] = 0xAAu; raw[12] = 0xBBu; raw[13] = 0xCCu;
+        uint8_t zbuf[25];
+        zbuf[0] = 0x78u; zbuf[1] = 0x01u; zbuf[2] = 0x01u;
+        zbuf[3] = 14u; zbuf[4] = 0u; zbuf[5] = (uint8_t)~14u; zbuf[6] = 0xFFu;
+        memcpy(zbuf + 7u, raw, 14u);
+        uint32_t s1 = 1u, s2 = 0u;
+        for (size_t i = 0u; i < 14u; i++) { s1 = (s1 + raw[i]) % 65521u; s2 = (s2 + s1) % 65521u; }
+        uint32_t adl = (s2 << 16) | s1;
+        zbuf[21] = (uint8_t)(adl >> 24); zbuf[22] = (uint8_t)(adl >> 16);
+        zbuf[23] = (uint8_t)(adl >> 8);  zbuf[24] = (uint8_t)(adl & 0xFFu);
+
+        uint8_t png[256];
+        size_t p = 0u;
+        memcpy(png + p, sig, 8u); p += 8u;
+        p += e3_png_chunk(png + p, "IHDR", ihdr, 13u);
+        p += e3_png_chunk(png + p, "IDAT", NULL, 0u);  /* Leading 0-byte IDAT (RFC 2083 valid!) */
+        p += e3_png_chunk(png + p, "IDAT", zbuf, 25u);
+        p += e3_png_chunk(png + p, "IEND", NULL, 0u);
+
+        q4_vis_image_t img;
+        memset(&img, 0, sizeof(img));
+        int rc_ok = q4_vis_decode_mem(png, p, &img);
+        bool px_ok = (rc_ok == 0 && img.w == 2u && img.h == 2u && img.rgb != NULL &&
+                      img.rgb[0] == 0x11u && img.rgb[1] == 0x22u && img.rgb[2] == 0x33u &&
+                      img.rgb[9] == 0xAAu && img.rgb[10] == 0xBBu && img.rgb[11] == 0xCCu);
+        q4_vis_image_free(&img);
+
+        size_t p2 = 0u;
+        memcpy(png + p2, sig, 8u); p2 += 8u;
+        p2 += e3_png_chunk(png + p2, "IHDR", ihdr, 13u);
+        p2 += e3_png_chunk(png + p2, "IDAT", NULL, 0u);
+        p2 += e3_png_chunk(png + p2, "IEND", NULL, 0u);
+        memset(&img, 0, sizeof(img));
+        int rc_empty = q4_vis_decode_mem(png, p2, &img);
+        q4_vis_image_free(&img);
+        CHECK(px_ok && rc_empty != 0,
+              "#136 decode_png handles leading 0-byte IDAT cleanly & rejects 0-byte-only IDAT (0 UBSan)");
+    }
+
+    /* 2. src/vision_enc.c q4_vis_load_q4ve(): uint64 wraparound (0x80000000*0x80000000*4 == 0) rejected */
+    {
+        char ve_path[160];
+        snprintf(ve_path, sizeof(ve_path), "/tmp/q4_e3_wrap_%ld.q4ve", (long)getpid());
+        q4_vis_emb_hdr_t vh;
+        memset(&vh, 0, sizeof(vh));
+        vh.magic      = Q4_VIS_EMB_MAGIC;
+        vh.version    = Q4_VIS_VERSION;
+        vh.dtype      = Q4_VDT_F32;
+        vh.n_tokens   = 0x80000000u;
+        vh.out_dim    = 0x80000000u;
+        vh.data_bytes = 0ULL;
+        FILE *fp = fopen(ve_path, "wb");
+        bool wrote = (fp != NULL && fwrite(&vh, 1u, sizeof(vh), fp) == sizeof(vh));
+        if (fp) fclose(fp);
+
+        q4_vis_emb_t ve;
+        memset(&ve, 0, sizeof(ve));
+        int rc_wrap = wrote ? q4_vis_load_q4ve(ve_path, &ve) : 0;
+        if (rc_wrap == 0) q4_vis_emb_free(&ve);
+
+        vh.dtype      = Q4_VDT_F16;
+        vh.n_tokens   = 0x04000001u;
+        vh.out_dim    = 1u;
+        vh.data_bytes = (uint64_t)vh.n_tokens * 2ULL;
+        fp = fopen(ve_path, "wb");
+        bool wrote2 = (fp != NULL && fwrite(&vh, 1u, sizeof(vh), fp) == sizeof(vh));
+        if (fp) fclose(fp);
+        int rc_f16_big = wrote2 ? q4_vis_load_q4ve(ve_path, &ve) : 0;
+        if (rc_f16_big == 0) q4_vis_emb_free(&ve);
+        (void)unlink(ve_path);
+
+        CHECK(wrote && wrote2 && rc_wrap != 0 && rc_f16_big != 0,
+              "#136 q4_vis_load_q4ve rejects uint64 n_tokens*out_dim*elem_sz wraparound & >256MiB F16 unpack");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -32780,6 +33050,8 @@ int main(void) {
     test_v323_1718_eg_b10_b11();
     test_v324_1744_eg_b5_dfly2();
     test_v325_1752_dfly2_mb_embd_fetch();
+    test_v302_e3_fuzz_regressions();
+    test_v302_multisoc_va_ledger();
     test_v302_8gb_ufs_stream_adaptive_k();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&

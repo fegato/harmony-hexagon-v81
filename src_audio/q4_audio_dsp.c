@@ -871,7 +871,7 @@ static void aud_streamer_pump(aud_pcm16_50hz_streamer_t *st,
         const size_t want   = (rem >= st->chunk_samples) ? st->chunk_samples : rem;
         const size_t last_i = st->emitted + want - 1u;
 
-        size_t need_in = st->total_in;
+        size_t need_in;
         if (st->mode == 0) {
             need_in = last_i + 1u;
         } else if (st->mode == 1) {
@@ -1296,7 +1296,7 @@ int q4_aud_inc_streamer_push(q4_aud_inc_streamer_t *st,
 
     /* Compact sliding input buffer to keep RAM strictly O(1) across long utterances */
     if (!st->cancelled && !is_final && st->in_len > 0u) {
-        size_t keep_from = st->in_base_idx;
+        size_t keep_from;
         if (st->mode == 0) {
             keep_from = st->emitted;
         } else if (st->mode == 1) {

@@ -128,9 +128,9 @@ static void vid_rope3d_hd64_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t t0    = wid * chunk;
     if (t0 >= j->n_tok) return;
     const uint32_t t1    = (t0 + chunk < j->n_tok) ? (t0 + chunk) : j->n_tok;
-    const uint32_t nt    = t1 - t0;
 
 #ifdef __hexagon__
+    const uint32_t nt    = t1 - t0;
     if (!j->use_ref) {
         float       *x_ptr = j->x       + (size_t)t0 * j->n_heads * 64u;
         const float *c_ptr = j->cos_tab + (size_t)t0 * 32u;
@@ -197,10 +197,10 @@ static void vid_qknorm_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t r0    = wid * chunk;
     if (r0 >= j->n_rows) return;
     const uint32_t r1    = (r0 + chunk < j->n_rows) ? (r0 + chunk) : j->n_rows;
-    const uint32_t nr    = r1 - r0;
     const uint32_t D     = j->row_dim;
 
 #ifdef __hexagon__
+    const uint32_t nr    = r1 - r0;
     if (!j->use_ref && D == 64u) {
         q4_img_hvx_qk_rmsnorm_hd64_f32_v81(j->x + (size_t)r0 * 64u, j->w, nr, j->eps, j->plus_one);
         return;
@@ -253,8 +253,8 @@ static void vid_vadd_worker(void *arg, uint32_t wid, uint32_t nw) {
     const size_t i0    = (size_t)wid * chunk;
     if (i0 >= j->n_elems) return;
     const size_t i1    = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
-    const size_t n     = i1 - i0;
 #ifdef __hexagon__
+    const size_t n     = i1 - i0;
     if (!j->use_ref && (n & 31u) == 0u &&
         ((((uintptr_t)(j->acc + i0) | (uintptr_t)(j->add + i0)) & 127u) == 0u)) {
         q4_hvx_vec_add_f32_v81(j->acc + i0, j->acc + i0, j->add + i0, (uint32_t)n);

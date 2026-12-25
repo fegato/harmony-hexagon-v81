@@ -1,19 +1,19 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Reproducing Harmony Engine `v3.0.0` End-to-End
+# Reproducing Harmony Engine `v3.0.1` End-to-End
 
-This guide provides **complete, zero-ambiguity, copy-paste commands** for any external developer or auditor to rebuild and verify every single artifact in **Harmony Engine `v3.0.0`** from scratch:
+This guide provides **complete, zero-ambiguity, copy-paste commands** for any external developer or auditor to rebuild and verify every single artifact in **Harmony Engine `v3.0.1`** (`9c08938`, resolving all `57` audited issues `#83`–`#139`) from scratch:
 
 1. All **5 Hexagon DSP skeletons** (`v81` live-silicon verified, `v79`/`v85` compiled, `check_asm` & `hexagon-sim` verified)
-2. All **5 Play-compliant ARM64 JNI `.so` libraries** (`16 KB PT_LOAD`, `0` vendor `DT_NEEDED`, `0` `RUNPATH`) + **5 standalone ARM64 CLIs**
-3. All **verification gates** (C11 unit suites, ASan+LSan+UBSan, `12,000`-input fuzzing, `CBMC 6.6.0` + Clang Static Analyzer, `hw_quant/` Python suites, benchmark ledger, and 4-repo cross-truth verification)
+2. All **5 Play-compliant ARM64 JNI `.so` libraries** (`16 KB PT_LOAD`, `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, baseline `armv8-a` + runtime `AT_HWCAP`/`AT_HWCAP2`, `0` vendor `DT_NEEDED`, `0` `RUNPATH`) + **5 standalone ARM64 CLIs**
+3. All **verification gates** (`2,194` C11 unit tests, ASan+LSan+UBSan, `14,000`-input fuzzing across `T0..T6`, `CBMC 6.6.0` + Clang `21.1.8` Static Analyzer `82/82` TUs, `hw_quant/` Python suites, benchmark ledger, and 4-repo cross-truth verification)
 4. All **`.q4*` weight containers** from official upstream Hugging Face checkpoints via `hw_quant/` and `tools/`
-5. All **live Snapdragon `SM8850` silicon benchmarks**
+5. All **live Snapdragon `SM8850` silicon benchmarks**, including the **`P0-4` (`v3.0.0` vs `v3.0.1`) idle `A→B→B→A` speed-parity protocol**
 
 > **4-Repo Ecosystem Source of Truth:**
-> - **Engine *(this repo)*:** [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) (`v3.0.0`, Apache-2.0)
-> - **Android Client:** [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) (`v3.0.0`, Apache-2.0)
-> - **Desktop Companion:** [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) (`v1.1.0`, MIT)
-> - **Model Hub:** [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) (`v3.0.0`, Apache-2.0 / MIT / AudarAI Open License v1.0)
+> - **Engine *(this repo)*:** [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) ([`v3.0.1`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v3.0.1), commit `9c08938`, Apache-2.0)
+> - **Android Client:** [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) ([`v3.0.1`](https://github.com/midhatn/harmony-android/releases/tag/v3.0.1), `versionCode = 17`, Apache-2.0)
+> - **Desktop Companion:** [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) ([`v1.2.0`](https://github.com/midhatn/harmony_mcp/releases/tag/v1.2.0), MIT)
+> - **Model Hub:** [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) (`v3.0.0` model packs, Apache-2.0 / MIT / AudarAI Open License v1.0)
 
 ---
 
@@ -123,7 +123,7 @@ python3 -B tests/check_asm.py --self-test
 python3 -B tests/run_v30_release_gate.py --fuzz-iters 2000 --run-golden-unit
 ```
 
-### 3.2 Native Host C11 Unit Suites, ASan+LSan+UBSan & `12,000`-Input Parser Fuzzing
+### 3.2 Native Host C11 Unit Suites, ASan+LSan+UBSan & `14,000`-Input Parser Fuzzing
 
 ```bash
 # All 5 host C11 CPU unit suites + portable DSP golden reference
@@ -148,24 +148,26 @@ bash tests/run_static_analysis_gate.sh --no-docker
 bash tests/run_static_analysis_gate.sh
 ```
 
-Expected pass criteria: `10/10` CBMC harnesses `VERIFICATION SUCCESSFUL` (`18,284` properties, `0` failed), `3,524,285` Clang sanitizer assertions (`0` failed), `62/62` C11 TUs (`0` compile errors / `0` critical bugs).
+Expected pass criteria: `10/10` CBMC harnesses `VERIFICATION SUCCESSFUL` (`18,284` properties, `0` failed), `3,904,092` Clang sanitizer assertions (`0` failed), `7/7` modules / `82/82` C11 TUs (`0` compile errors / `0` HIGH findings with `STRICT_HIGH_BUGS=1` and `security.ArrayBound`).
 
 ### 3.4 Benchmark Ledger, Repetition Guard & 4-Repo Cryptographic Truth Verification
 
 ```bash
-# Machine-verified benchmark ledger (93/93 entries)
+# Machine-verified benchmark ledger (validates schema + verbatim doc parity)
+python3 -B tests/check_numbers_ledger.py --self-test
 python3 -B tests/check_numbers_ledger.py
 
 # EN/AR repetition-loop guard self-test
 python3 -B tests/repetition_loop_guard.py --self-test
 
-# 4-Repo cryptographic SHA-256, license & release parity check (live HTTPS — zero local paths needed!)
+# 4-Repo cryptographic SHA-256, license, release & live URL parity check (zero local paths needed!)
 python3 -B tests/verify_cross_repo_truth.py --self-test
-python3 -B tests/verify_cross_repo_truth.py --live
+python3 -B tests/verify_cross_repo_truth.py --live --check-urls
 
 # Verify keyless Sigstore OIDC provenance on downloaded GitHub Release binaries
+# (all 15 compiled ELF artifacts are SLSA-attested; waraqa_v1_q8.q4ocr is verified against its pinned SHA-256)
 sha256sum -c --strict SHA256SUMS.txt
-gh attestation verify <downloaded-binary> --owner midhatn
+gh attestation verify <downloaded-compiled-elf> --owner midhatn
 ```
 
 ---
@@ -257,3 +259,61 @@ export LD_LIBRARY_PATH="/vendor/lib64:/data/local/tmp/q4"
 ```
 
 > **Benchmark Hygiene:** Always confirm `0%` competing CPU/GPU/NPU load, stock clocks (`2,112 MHz` Hexagon on `SM8850`), battery temp `< 39 °C`, and full `MemAvailable` reclaim between runs before recording A/B numbers (see [`CONTRIBUTING.md`](CONTRIBUTING.md) §5 and [`docs/SCORECARD.md`](docs/SCORECARD.md)).
+
+### 5.1 Reproducing `P0-4` (`v3.0.0` vs `v3.0.1` / `v3.0.2`) Idle `SM8850` `A→B→B→A` Speed-Parity Verification
+
+To verify that security/hardening releases (`-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, baseline `armv8-a` + runtime `AT_HWCAP`/`AT_HWCAP2`, DSP lock/cache hardening) introduce **`<= 2%` speed regression**, stage both releases side-by-side in `/data/local/tmp/ab_v300_v301/{v300,v301}/` on an idle, thermally cool `SM8850` device and execute **mirrored `A (v3.0.0) → B (v3.0.1) → B (v3.0.1) → A (v3.0.0)`** legs with a `>= 15 s` cooldown and full `MemAvailable` reclaim between legs:
+
+```bash
+# Run each workload in mirrored A -> B -> B -> A order (set BIN_DIR to v300 or v301 per leg):
+export ADSP_LIBRARY_PATH="${BIN_DIR};/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp"
+export LD_LIBRARY_PATH="/vendor/lib64:${BIN_DIR}"
+
+# 1. LLM P=2000 Prefill + Matched-RAM Solo Decode (--ram-budget-mb 8500 matches preloaded expert count)
+"${BIN_DIR}/q4-npu" \
+  --model Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm \
+  --lm-head-w2 lm_head_2bit_fwht128_v6b.q4sc \
+  --engram engram_page4k_q4.q4e2 \
+  --tokenizer tokenizer.q4t \
+  --tier2-mode dma40 --ram-budget-mb 8500 --kv-fmt auto --spec off \
+  --bench --bench-prefill 2000 --bench-decode 32
+
+# 2. LLM DFlash2 K=8 128t Code Decode (V6-B AC + DFlash2 + W2 LM-head)
+"${BIN_DIR}/q4-npu" \
+  --model Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm \
+  --lm-head-w2 lm_head_2bit_fwht128_v6b.q4sc \
+  --engram engram_page4k_q4.q4e2 \
+  --dflash2 dflash2_harmony_v6b_ac_swift_w4q8.q4d \
+  --tokenizer tokenizer.q4t \
+  --tier2-mode dma40 --kv-fmt auto --spec dflash2 --think off --greedy --max-tokens 128 \
+  --prompt "Write a lock-free single-producer single-consumer ring buffer in C11."
+
+# 3. Vision ViT NPU HTP (standalone Q4V1 27L ViT on arabic_page.png; 0 MB LLM RAM, no --model needed)
+"${BIN_DIR}/q4-npu" \
+  --vision qwen4_vision_q8.q4v --image arabic_page.png \
+  --vision-backend npu --vision-dump-emb /data/local/tmp/vis_emb.q4ve
+
+# 4. Waraqa Turath H=96 OCR (2-line CPU & 30-line Hexagon HMX DSP)
+"${BIN_DIR}/q4-ocr" --model waraqa_turath_h96_q8.q4ocr --image arabic_page.png --threads 4 --runs 3 --json
+"${BIN_DIR}/q4-ocr" --model waraqa_turath_h96_q8.q4ocr --image arabic_30lines_page.png \
+  --dsp --dsp-lib-dir "${BIN_DIR}" --threads 4 --runs 3 --json
+
+# 5. Tier-0 Reflex (Qwen3.5-0.8B ARM64 CPU, 0% NPU):
+#    - Exact CLI parity (v3.0.0=63t vs v3.0.1=13t with default loop-guard):
+"${BIN_DIR}/q4-reflex" --model qwen35_0.8b_reflex_v1.q4rf \
+  --tokens 1,2,3,4 --max-tokens 64 --temp 0 --seed 42 --threads 4 --json
+#    - Matched 63-token decode parity on v3.0.1 (omit both flags on v3.0.0):
+#      add `--no-loop-guard --ignore-eos` on v3.0.1 legs.
+
+# 6. Voice ASR (Cohere Nano EN & AR) & TTS (shipped HF Audar Q8_0 EN & AR MSA, 6T CPU, 15-25s cooldown/leg)
+#    (Note: P0-4 v3.0.0 vs v3.0.1 regression legs in SCORECARD.md §4H exercised the local opt-in
+#    `--llm-qtype q4_0` CLI test pack `audar_tts_v1_flash_neucodec_q4q8.q4aud` per NG-AUDIO-AUDAR-Q4.)
+"${BIN_DIR}/q4-audio" --asr cohere_transcribe_2_nano_q4q8.q4aud --wav audar_en_m1.wav --threads 6
+"${BIN_DIR}/q4-audio" --asr cohere_transcribe_2_nano_q4q8.q4aud --wav audar_ar_msa_f1.wav --threads 6
+"${BIN_DIR}/q4-audio" --tts audar_tts_v1_flash_neucodec_q8.q4aud --lang "en;voice=demo_male_1" \
+  --text "Hello from Snapdragon." --out /data/local/tmp/tts_en.wav --threads 6
+"${BIN_DIR}/q4-audio" --tts audar_tts_v1_flash_neucodec_q8.q4aud --lang "ar;voice=demo_female_1" \
+  --text "مرحبا بكم في اختبار الصوت العربي." --out /data/local/tmp/tts_ar.wav --threads 6
+```
+
+Recorded `v3.0.0` vs `v3.0.1` A→B→B→A results are published in [`docs/SCORECARD.md`](docs/SCORECARD.md) §4H and machine-verified in [`docs/benchmarks/numbers.json`](docs/benchmarks/numbers.json).

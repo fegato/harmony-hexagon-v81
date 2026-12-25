@@ -3151,7 +3151,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     }
     uint64_t tp0 = q4_now_ns();
     double   prompt_s = 0.0;
-    uint64_t td0 = tp0;
+    uint64_t td0;
     uint32_t n_gen = 0;
     uint64_t spec_steps = 0, spec_proposed = 0, spec_accepted = 0;
     uint64_t dspark_steps = 0, dspark_k_sum = 0, dspark_trimmed = 0, dspark_trimmed_toks = 0;
@@ -5262,7 +5262,6 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 cleanup:
     if (bonus_eng_job >= 0 && q4_engine_engram(eng)) {
         (void)q4_engram_wait(q4_engine_engram(eng), bonus_eng_job);
-        bonus_eng_job = -1;
     }
     free(bonus_ple_buf);
     q4_engine_ple_prefetch_clear(eng);

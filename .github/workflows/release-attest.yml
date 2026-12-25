@@ -55,14 +55,14 @@ jobs:
           echo "Resolved verified release tag: ${TAG}"
 
       - name: Checkout exact tagged source commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ steps.resolve.outputs.tag }}
           fetch-depth: 1
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -138,6 +138,11 @@ jobs:
             fi
             cp -f "${rel}" "dist/bin/$(basename "${rel}")"
           done
+
+          # Verify stripped .so <-> .so.dbg Build-ID & DWARF line-table parity and emit
+          # deterministic Play Console arm64-v8a native debug symbols archive.
+          python3 -B scripts/package_native_debug_symbols.py \
+            --out "dist/bin/harmony-native-debug-symbols-arm64-v8a.zip"
 
           # Generate canonical SHA256SUMS.txt OUTSIDE dist/bin/ so SHA256SUMS.txt is
           # never passed as an attestation subject.
@@ -251,6 +256,6 @@ jobs:
           PYEOF
 
       - name: Generate keyless Sigstore OIDC build provenance attestations (CI-built binaries ONLY)
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/bin/*

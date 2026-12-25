@@ -214,6 +214,7 @@ static char *coh2_decode_spm_piece(const char *src, size_t len) {
 
 static int coh2_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, coh2_vocab_t *out) {
     memset(out, 0, sizeof(*out));
+    if (vocab_size > 1048576u) return Q4_AUD_ERR_FORMAT;
     if (!buf || len == 0u || vocab_size == 0u) return Q4_AUD_OK;
 
     out->pieces = (char **)calloc(vocab_size, sizeof(char *));
@@ -1118,7 +1119,6 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
     if (base[0] == '\0' || strcmp(base, "auto") == 0) {
         if (chunk_sec >= 4.0) {
             lang_id = c->unklang_id;
-            resolved_lang = "auto";
         } else {
             lang_id = c->en_id;
             resolved_lang = "en";
@@ -1126,7 +1126,6 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
     } else if (strncmp(base, "auto:", 5u) == 0) {
         if (chunk_sec >= 4.0) {
             lang_id = c->unklang_id;
-            resolved_lang = "auto";
         } else {
             const char *fb = base + 5;
             if (coh2_lookup_lang(c, fb, &lang_id)) {
@@ -1150,7 +1149,6 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
             resolved_lang = "en";
         } else {
             lang_id = c->unklang_id;
-            resolved_lang = "auto";
         }
     }
 
@@ -1981,6 +1979,16 @@ int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
         }
         free(ctx);
         return Q4_AUD_ERR_NOTFOUND;
+    }
+
+    if (c->vocab_size > 1048576u || c->enc_layers > 256u || c->dec_layers > 256u ||
+        c->n_fft < 2u || c->n_fft > 65536u || c->n_mel_bins == 0u || c->n_mel_bins > 4096u ||
+        c->win_length > 65536u || c->hop_length == 0u || c->hop_length > 65536u) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "q4_asr_cohere2_open: invalid model dimensions");
+        }
+        free(ctx);
+        return Q4_AUD_ERR_FORMAT;
     }
 
     /* Optional baked featurizer filterbank & Hann window */

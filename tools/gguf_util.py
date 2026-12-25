@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Shared fast GGUF v3 reader and ctypes wrapper for tools/libggml_ref.dll."""
 from __future__ import annotations
 
