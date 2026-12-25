@@ -230,19 +230,42 @@ typedef enum q4_qtype_e {
     Q4_QT_ENGRAM_P4K_Q4_LLOYD = 71, /* 62 rows/4K: u4[128] Lloyd-Max + norm-restored fp16 scale (10.57 GB) */
     Q4_QT_ENGRAM_P4K_Q4_SYM   = 72, /* 62 rows/4K: u4[128] mid-riser (2q-15) + norm-restored fp16 scale */
 
+    /* Harmony Quant v7 — FITQ 2.0.0 unified 15-code zero-LUT trellis ladder + plain8
+     * (Morrowmake/fitq@v2.0.0, Apache-2.0 / CC-BY-4.0; 16x16 tiles, unconditional FP32 s_row,
+     * block-128 dynamic A8. Contiguous non-colliding IDs 80..95: code_id = qt - 80).
+     * Stored in self-contained FTQ2 matrix blobs with Q4_LAYOUT_HVX_FITQ2_32 (10). */
+    Q4_QT_HVX_FITQ2_FQ0P5     = 80, /* V16_LIN,  V=16, L=32, kS_c=8,  f=0, W=4  (16 B/tile,  512 B/T32)  */
+    Q4_QT_HVX_FITQ2_FQ0P75    = 81, /* V16_TERN, V=16, L=32, kS_c=12, f=0, W=6  (24 B/tile,  768 B/T32)  */
+    Q4_QT_HVX_FITQ2_FQ1       = 82, /* U4_V8,    V=8,  L=32, kS_c=8,  f=0, W=8  (32 B/tile,  1024 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ1P25    = 83, /* Q2,       V=8,  L=32, kS_c=10, f=0, W=10 (40 B/tile,  1280 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ1P5     = 84, /* Q2,       V=8,  L=32, kS_c=12, f=0, W=12 (48 B/tile,  1536 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ1P75    = 85, /* Q2,       V=4,  L=32, kS_c=7,  f=0, W=14 (56 B/tile,  1792 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ2       = 86, /* Q3,       V=4,  L=32, kS_c=8,  f=0, W=16 (64 B/tile,  2048 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ2P5     = 87, /* Q3,       V=4,  L=32, kS_c=10, f=0, W=20 (80 B/tile,  2560 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ3       = 88, /* Q2+1f,    V=4,  L=32, kS_c=8,  f=1, W=24 (96 B/tile,  3072 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ3P5     = 89, /* Q2+2f,    V=4,  L=24, kS_c=6,  f=2, W=28 (112 B/tile, 3584 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ4       = 90, /* Q3+2f,    V=4,  L=32, kS_c=8,  f=2, W=32 (128 B/tile, 4096 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ4P5     = 91, /* Q3+2f,    V=4,  L=32, kS_c=10, f=2, W=36 (144 B/tile, 4608 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ5       = 92, /* Q3+3f,    V=4,  L=32, kS_c=8,  f=3, W=40 (160 B/tile, 5120 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ5P5     = 93, /* Q3+4f,    V=4,  L=24, kS_c=6,  f=4, W=44 (176 B/tile, 5632 B/T32) */
+    Q4_QT_HVX_FITQ2_FQ6       = 94, /* Q4+4f,    V=4,  L=32, kS_c=8,  f=4, W=48 (192 B/tile, 6144 B/T32) */
+    Q4_QT_HVX_FITQ2_PLAIN8    = 95, /* plain8,   raw u8[N,K] (q = u - 128) + unconditional FP32 s_row    */
+
     Q4_QT_NONE               = 0xFFFF
 } q4_qtype_t;
 
 /* Orthogonal memory layout mode (stored as uint8_t) */
 typedef enum q4_layout_mode_e {
-    Q4_LAYOUT_GGML_RAW      = 0, /* Verbatim GGML AoS block stream */
-    Q4_LAYOUT_HVX_PLANAR    = 1, /* 128B-aligned SoA planar arrays (lossless for GGML; native for HVX_*) */
-    Q4_LAYOUT_HMX_CROTON    = 2, /* Pre-swizzled 2KB spatial-major HMX 32x32 croton tiles */
-    Q4_LAYOUT_ROW_MAJOR     = 3, /* Flat row-major dense floats [dims[1], dims[0]] */
-    Q4_LAYOUT_HVX_SWIZZLED  = 4, /* Offline register-bijected HVX/HMX pre-interleaved layout (see swizzle_id) */
-    Q4_LAYOUT_HVX_TILE32    = 5, /* Self-contained 32-row, 128B-chunked planar tiles [q_lo|(q_hi)|fp16 d] */
-    Q4_LAYOUT_HVX_TRELLIS32 = 6, /* 32-row lane-transposed 64-stream planar trellis tile [lo4|(hi_bits)|d[32]] */
-    Q4_LAYOUT_HVX_FITQ32    = 7  /* FITQ 1.0 FTQ1 128B header + 512x16 lane-transposed u32[W][32] super-tiles */
+    Q4_LAYOUT_GGML_RAW      = 0,  /* Verbatim GGML AoS block stream */
+    Q4_LAYOUT_HVX_PLANAR    = 1,  /* 128B-aligned SoA planar arrays (lossless for GGML; native for HVX_*) */
+    Q4_LAYOUT_HMX_CROTON    = 2,  /* Pre-swizzled 2KB spatial-major HMX 32x32 croton tiles */
+    Q4_LAYOUT_ROW_MAJOR     = 3,  /* Flat row-major dense floats [dims[1], dims[0]] */
+    Q4_LAYOUT_HVX_SWIZZLED  = 4,  /* Offline register-bijected HVX/HMX pre-interleaved layout (see swizzle_id) */
+    Q4_LAYOUT_HVX_TILE32    = 5,  /* Self-contained 32-row, 128B-chunked planar tiles [q_lo|(q_hi)|fp16 d] */
+    Q4_LAYOUT_HVX_TRELLIS32 = 6,  /* 32-row lane-transposed 64-stream planar trellis tile [lo4|(hi_bits)|d[32]] */
+    Q4_LAYOUT_HVX_FITQ32    = 7,  /* FITQ 1.0 FTQ1 128B header + 512x16 lane-transposed u32[W][32] super-tiles */
+    /* IDs 8 (Q4_LAYOUT_HVX_P12) and 9 (Q4_LAYOUT_HVX_TILE128_W2) reserved by DSP internal headers */
+    Q4_LAYOUT_HVX_FITQ2_32  = 10  /* FITQ 2.0 FTQ2 128B header + 512x16 lane-transposed u32[W][32] + FP32 s_row */
 } q4_layout_mode_t;
 
 /* Self-contained 128B header at offset 0 of each Q4_LAYOUT_HVX_FITQ32 matrix blob.
@@ -270,6 +293,42 @@ typedef struct q4_fitq_mat_hdr_s {
     uint8_t  reserved[84]; /* Zero-initialized (44 + 84 = 128 B exact) */
 } q4_fitq_mat_hdr_t;
 _Static_assert(sizeof(q4_fitq_mat_hdr_t) == 128, "q4_fitq_mat_hdr_t must be 128 bytes");
+
+/* Self-contained 128B header at offset 0 of each Q4_LAYOUT_HVX_FITQ2_32 matrix blob.
+ * Distinct magic ("FTQ2") and layout mode (10) keep FITQ 1.0 (FTQ1 / layout 7) 100% untouched.
+ * All non-zero section offsets are relative to header offset 0, >= 128, and 128B-aligned.
+ * Default super-tile stream (TILE_INMAJOR=0) is u32[r_bands][n_cols/16][W][32] LE, where
+ * r_bands = (n_rows + 511) >> 9 (trailing lanes zero-padded if n_rows % 512 != 0).
+ * For code_id == 15 (plain8), tiles_off points to flat row-major uint8_t[n_rows][n_cols]. */
+#define Q4_FITQ2_MAT_MAGIC         0x32515446u /* "FTQ2" little-endian */
+#define Q4_FITQ2_MAT_VERSION       2u
+#define Q4_FITQ2_FLAG_IN_SIGNS     (1u << 0)   /* LSB-first uint32_t in_signs[ceil(n_cols/32)] at insign_off */
+#define Q4_FITQ2_FLAG_OUT_SIGNS    (1u << 1)   /* LSB-first uint32_t out_signs[ceil(n_rows/32)] at outsign_off */
+#define Q4_FITQ2_FLAG_SROW_FP32    (1u << 2)   /* Mandatory: s_row at srow_off is unconditional IEEE FP32[n_rows] */
+#define Q4_FITQ2_FLAG_TILE_INMAJOR (1u << 3)   /* Super-tiles ordered [n_kt][r_bands][W][32] instead of [r_bands][n_kt][W][32] */
+#define Q4_FITQ2_FLAG_SIGNED_I8    (1u << 4)   /* Informational: code requires q^0x80 for s8xs8 (fq5/fq5p5/fq6/plain8) */
+
+typedef struct q4_fitq2_mat_hdr_s {
+    uint32_t magic;         /* @0   Q4_FITQ2_MAT_MAGIC ("FTQ2") */
+    uint16_t version;       /* @4   Q4_FITQ2_MAT_VERSION (2) */
+    uint16_t code_id;       /* @6   0=fq0p5 .. 14=fq6, 15=plain8 (matches qt - Q4_QT_HVX_FITQ2_FQ0P5) */
+    uint16_t flags;         /* @8   Q4_FITQ2_FLAG_* (Q4_FITQ2_FLAG_SROW_FP32 mandatory) */
+    uint16_t a8_block_size; /* @10  Normative dynamic A8 block size: 128 default (0 = whole-token / A16) */
+    uint16_t rot_in;        /* @12  Input Hadamard block size (1 = none, else pow2 dividing n_cols) */
+    uint16_t rot_out;       /* @14  Output Hadamard block size (1 = none, else pow2 dividing n_rows) */
+    uint32_t n_rows;        /* @16  Matrix rows N (positive multiple of 16) */
+    uint32_t n_cols;        /* @20  Matrix cols K (positive multiple of 16) */
+    float    unit_f32;      /* @24  Exact stored FP32 unit from fitq_manifest.json (1.0f for plain8) */
+    float    centre_f32;    /* @28  Exact code mathematical centre (128.0f for plain8) */
+    uint32_t tile_words;    /* @32  W u32 words per 16x16 tile (4..48; 64 for plain8) */
+    uint32_t tiles_off;     /* @36  128B-aligned offset to FITQ2_TILE32 stream (or u8[N,K] for plain8) */
+    uint32_t srow_off;      /* @40  128B-aligned offset to float s_row_f32[n_rows] (4 * n_rows B) */
+    uint32_t insign_off;    /* @44  128B-aligned offset to in_signs bitmask (0 if absent) */
+    uint32_t outsign_off;   /* @48  128B-aligned offset to out_signs bitmask (0 if absent) */
+    uint32_t total_bytes;   /* @52  Total 128B-aligned blob byte size (0 = unspecified, else strict check) */
+    uint8_t  reserved[72];  /* @56..127 Zero-initialized (56 + 72 = 128 B exact) */
+} q4_fitq2_mat_hdr_t;
+Q4_FMT_STATIC_ASSERT(sizeof(q4_fitq2_mat_hdr_t) == 128, "q4_fitq2_mat_hdr_t must be 128 bytes");
 
 /* Offline register-bijection swizzle IDs (stored as uint8_t swizzle_id; 0 = none) */
 typedef enum q4_swizzle_id_e {
@@ -1122,6 +1181,47 @@ static inline uint32_t q4_qtype_is_fnt_i8(uint16_t qt) {
 
 static inline uint32_t q4_qtype_is_engram_page4k(uint16_t qt) {
     return (qt >= Q4_QT_ENGRAM_P4K_I8 && qt <= Q4_QT_ENGRAM_P4K_Q4_SYM) ? 1u : 0u;
+}
+
+static inline uint32_t q4_qtype_is_fitq2(uint16_t qt) {
+    return (qt >= Q4_QT_HVX_FITQ2_FQ0P5 && qt <= Q4_QT_HVX_FITQ2_FQ6) ? 1u : 0u;
+}
+
+static inline uint32_t q4_qtype_is_fitq2_any(uint16_t qt) {
+    return (qt >= Q4_QT_HVX_FITQ2_FQ0P5 && qt <= Q4_QT_HVX_FITQ2_PLAIN8) ? 1u : 0u;
+}
+
+/* FITQ 2.0 16x16 tile word count W (u32 words/tile; 64 for plain8; 0 if non-FITQ2). */
+static inline uint32_t q4_fitq2_tile_words(uint16_t qt) {
+    switch (qt) {
+        case Q4_QT_HVX_FITQ2_FQ0P5:  return 4u;
+        case Q4_QT_HVX_FITQ2_FQ0P75: return 6u;
+        case Q4_QT_HVX_FITQ2_FQ1:    return 8u;
+        case Q4_QT_HVX_FITQ2_FQ1P25: return 10u;
+        case Q4_QT_HVX_FITQ2_FQ1P5:  return 12u;
+        case Q4_QT_HVX_FITQ2_FQ1P75: return 14u;
+        case Q4_QT_HVX_FITQ2_FQ2:    return 16u;
+        case Q4_QT_HVX_FITQ2_FQ2P5:  return 20u;
+        case Q4_QT_HVX_FITQ2_FQ3:    return 24u;
+        case Q4_QT_HVX_FITQ2_FQ3P5:  return 28u;
+        case Q4_QT_HVX_FITQ2_FQ4:    return 32u;
+        case Q4_QT_HVX_FITQ2_FQ4P5:  return 36u;
+        case Q4_QT_HVX_FITQ2_FQ5:    return 40u;
+        case Q4_QT_HVX_FITQ2_FQ5P5:  return 44u;
+        case Q4_QT_HVX_FITQ2_FQ6:    return 48u;
+        case Q4_QT_HVX_FITQ2_PLAIN8: return 64u;
+        default:                     return 0u;
+    }
+}
+
+/* FITQ 2.0 single 16x16 tile byte size (4 * W: 16..192 B for fq0p5..fq6; 256 B for plain8). */
+static inline uint32_t q4_fitq2_tile_bytes(uint16_t qt) {
+    return q4_fitq2_tile_words(qt) * 4u;
+}
+
+/* FITQ 2.0 Harmony HVX-lockstep TILE32 (512x16 super-tile) byte size (128 * W: 512..6144 B). */
+static inline uint32_t q4_fitq2_tile32_bytes(uint16_t qt) {
+    return q4_fitq2_tile_words(qt) * 128u;
 }
 
 /* Raw unpadded byte count for n_elems elements (requires n_elems % block_elems == 0) */
