@@ -7,10 +7,10 @@ This file is the **single source of truth** for all contributors — human engin
 
 ## 1. Read Order Before Editing
 1. `AGENTS.md` (this file — non-negotiable rules and commands)
-2. `HANDOFF.md` (current verified `v3.0.0` checkpoint and open priorities)
+2. `HANDOFF.md` (current verified `v3.0.1` checkpoint and open priorities)
 3. `REPRODUCE.md` (end-to-end Docker, host, gate, and model-packing reproduction steps)
 4. `TRUST.md` (mechanically verified gates, `EG-B12` CBMC proofs, and TCB boundaries)
-5. `ROADMAP.md` (completed milestones and post-`v3.0.0` scope decisions)
+5. `ROADMAP.md` (completed milestones and post-`v3.0.1` scope decisions)
 6. `BUGS_AND_SILICON_ERRATA.md` (verified Hexagon `v85`/`v81`/`v79` ISA/silicon/Android 16 traps — do not reintroduce fixed bugs)
 7. `docs/NO_GO_GRAVEYARD.md` (measured negative results — do not retry without new empirical evidence)
 8. `CONTRIBUTING.md` (branching, claim-before-edit, review, license, and privacy protocol)
@@ -26,7 +26,7 @@ Toolchain container: `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` (Android 
   for arch in v81 v79;     do HEXAGON_ARCH=$arch bash dsp_img/build_img_dsp.sh all; done
   # Required on all 5 ELFs: exact e_flags (0x81/0x79/0x85), 0 DT_NEEDED, 0/0/0/0/0 hazards, allocframe <= 4096 B
   ```
-- **Hexagon static assembly, spill & errata audit (`v3.0.0` mandatory bar):**
+- **Hexagon static assembly, spill & errata audit (`v3.0.x` mandatory bar):**
   ```bash
   python3 -B tests/check_asm.py --self-test
   python3 -B tests/check_asm.py --docker --strict-needed --strict-qf32-phi --max-frame-bytes 4096 \
@@ -53,14 +53,14 @@ Toolchain container: `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` (Android 
   bash src_audio/build_audio.sh cpu && ./src_audio/build/test_audio_unit
   bash src_reflex/build_reflex_host.sh cpu && ./src_reflex/build/test_reflex_unit
   ```
-- **Full `v3.0.0` certification gate, ASan/UBSan/Fuzz, `EG-B12` CBMC + Static Analysis, Ledger & 4-Repo Truth:**
+- **Full `v3.0.x` certification gate, ASan/UBSan/Fuzz, `EG-B12` CBMC + Static Analysis, Ledger & 4-Repo Truth:**
   ```bash
   python3 -B tests/run_v30_release_gate.py --fuzz-iters 2000 --run-golden-unit
   bash tests/run_asan_ubsan_gate.sh --suites all --fuzz-iters 2000
   bash tests/run_static_analysis_gate.sh
   python3 -B tests/check_numbers_ledger.py
   python3 -B tests/repetition_loop_guard.py --self-test
-  python3 -B tests/verify_cross_repo_truth.py --live
+  python3 -B tests/verify_cross_repo_truth.py --live --check-urls
   ```
 - **On-device Android runtime environment (ADB, unrooted `SM8850`):**
   ```sh

@@ -92,7 +92,7 @@ Power-user capabilities incompatible with Google Play Store policies are **physi
 | **Zero-Dev-Options Default** | Enabled by default (`100%` of Play features) | Identical Zero-Dev-Options default out of the box |
 | **Storage Access** | SAF + app-private storage (`0` `MANAGE_EXTERNAL_STORAGE`) | Optional opt-in `MANAGE_EXTERNAL_STORAGE` for zero-copy `/sdcard` & Termux model sharing |
 | **Advanced Mode Visibility Gate** | **Non-existent in binary** | Hidden by default; unlocked **only** when Android `Settings.Global.DEVELOPMENT_SETTINGS_ENABLED == 1` and explicitly enabled by the user |
-| **Unit Test & Lint Parity** | `533/533` `testPlayDebugUnitTest` + `lintVitalPlayRelease` PASS | `539/539` `testSideloadDebugUnitTest` PASS |
+| **Unit Test & Lint Parity** | `617/617` `testPlayDebugUnitTest` + `lintVitalPlayRelease` PASS | `623/623` `testSideloadDebugUnitTest` PASS |
 
 Because isolation is enforced by Gradle source sets rather than a runtime `if` flag inside shared code, Google Play static scanners and end users can independently verify that restricted sideload permissions and code paths do not exist in the Play `.aab`.
 
@@ -104,9 +104,9 @@ All three Harmony repositories publish cryptographic **SLSA Build Provenance Att
 
 | Repository | Release Attestation Workflow | Attested Release Subjects | Manifest Integrity Gate |
 | :--- | :--- | :--- | :--- |
-| **1. `harmony-hexagon-v81`** *(this repo)* | [`.github/workflows/release-attest.yml`](../.github/workflows/release-attest.yml) | `libharmony_{engine,image_engine,ocr_engine,reflex_engine,audio_engine}.so`, `libq4_dsp_skel{,_v79,_v85}.so`, `libq4_img_skel{,_v79}.so`, `q4-{npu,img,ocr,reflex,audio}`, `SHA256SUMS.txt` | Strict fail-closed verification of every release asset against `SHA256SUMS.txt` (`0` mismatches, `0` unlisted assets) before attestation |
-| **2. `harmony-android`** | `.github/workflows/release-attest.yml` | Signed/release `.apk` / `.aab` artifacts, `ENGINE_VERSION.json`, `SHA256SUMS.txt` | Strict fail-closed `SHA256SUMS.txt` verification + `ENGINE_VERSION.json` exact SHA-256 pinning to attested Engine `v3.0.0` binaries |
-| **3. `midhatn/harmony_mcp`** | `.github/workflows/release-attest.yml` | Pure-Go `CGO_ENABLED=0` `v1.1.0` Windows/macOS/Linux `harmony-mcp` archives & `checksums.txt` | Built cleanly & verified against `checksums.txt` before Sigstore OIDC attestation via `actions/attest-build-provenance@v2` |
+| **1. `harmony-hexagon-v81`** *(this repo)* | [`.github/workflows/release-attest.yml`](../.github/workflows/release-attest.yml) | `libharmony_{engine,image_engine,ocr_engine,reflex_engine,audio_engine}.so`, `libq4_dsp_skel{,_v79,_v85}.so`, `libq4_img_skel{,_v79}.so`, `q4-{npu,img,ocr,reflex,audio}`, `SHA256SUMS.txt` | Strict fail-closed verification of all `15` source-built ELFs + pinned `waraqa_v1_q8.q4ocr` against `SHA256SUMS.txt` (`0` mismatches, `0` unlisted assets) before attesting the `15` compiled ELFs |
+| **2. `harmony-android`** | `.github/workflows/release-attest.yml` | Signed/release `.apk` / `.aab` artifacts, `ENGINE_VERSION.json`, `SHA256SUMS.txt` | Strict fail-closed `SHA256SUMS.txt` verification + `ENGINE_VERSION.json` exact SHA-256 pinning to attested Engine `v3.0.1` (`9c08938`) binaries |
+| **3. `midhatn/harmony_mcp`** | `.github/workflows/release-attest.yml` | Pure-Go `CGO_ENABLED=0` `v1.2.0` Windows/macOS/Linux `harmony-mcp` archives & `checksums.txt` | Built cleanly & verified against `checksums.txt` before Sigstore OIDC attestation via `actions/attest-build-provenance@v2` |
 
 ### End-to-End Local Artifact Verification
 
