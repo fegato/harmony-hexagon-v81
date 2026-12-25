@@ -484,6 +484,61 @@ static void run_core_verification_checks(const q4_quran_db_t *db, const char *la
               res.surah == 1u && res.ayah_start == 1u &&
               res.diff_count == 1u && res.diffs[0].kind == Q4_QURAN_DIFF_LETTER,
               "Farsi Yeh U+06CC in 1:1 caught as Q4_QURAN_DIFF_LETTER (never silent EXACT_MATCH)");
+
+        /* 9d. Round-2 [P0-1]: >512 words with fabricated tail MUST fail closed (rc=-2, NEVER EXACT_MATCH!) */
+        {
+            const char *w1 = "ٱللَّهُ ";
+            size_t w1l = strlen(w1);
+            const char *fab = "ذهب محمد إلى المدرسة صباحا مع أصدقائه وكتب رسالة طويلة";
+            size_t fl = strlen(fab);
+            char *over512 = (char *)malloc(520u * w1l + fl + 1u);
+            CHECK(over512 != NULL, "alloc >512 word fail-closed input");
+            if (over512) {
+                for (size_t i = 0u; i < 520u; i++) memcpy(over512 + i * w1l, w1, w1l);
+                memcpy(over512 + 520u * w1l, fab, fl + 1u);
+                CHECK(q4_quran_verify_text(db, over512, 520u * w1l + fl, 0u, &res) == -2 &&
+                      res.verdict == Q4_QURAN_VERIFY_NOT_QURAN && !res.verified,
+                      "Round-2 [P0-1]: >512 words fails closed (rc=-2, NOT_QURAN, verified=false)");
+                free(over512);
+            }
+        }
+
+        /* 9e. Round-2 [P0-2]: Partial sub-ayah 2:255 prefix ending with Waqf `نَوْمٌ ۚ` preserves Waqf & roundtrips EXACT_MATCH */
+        {
+            const char *pfx12 =
+                "ٱللَّهُ لَآ إِلَٰهَ إِلَّا هُوَ ٱلْحَىُّ ٱلْقَيُّومُ ۚ "
+                "لَا تَأْخُذُهُۥ سِنَةٌ وَلَا نَوْمٌ ۚ";
+            CHECK(q4_quran_verify_text(db, pfx12, strlen(pfx12), 0u, &res) == 0 &&
+                  res.verdict == Q4_QURAN_VERIFY_EXACT_MATCH &&
+                  res.canonical_text != NULL &&
+                  strstr(res.canonical_text, "نَوْمٌ ۚ") != NULL,
+                  "Round-2 [P0-2]: Partial 12-word 2:255 preserves trailing Waqf ۚ");
+            if (res.canonical_text) {
+                char *rt_copy = strdup(res.canonical_text);
+                CHECK(rt_copy != NULL &&
+                      q4_quran_verify_text(db, rt_copy, strlen(rt_copy), 0u, &res) == 0 &&
+                      res.verdict == Q4_QURAN_VERIFY_EXACT_MATCH && res.diff_count == 0u,
+                      "Round-2 [P0-2]: Partial 12-word canonical_text roundtrips as EXACT_MATCH (0 diffs)");
+                free(rt_copy);
+            }
+        }
+
+        /* 9f. Round-2 [P1-5]: Canonical Unicode CCC Tatweel `يَـُٔودُهُۥ` (U+0640+U+064F+U+0654) in 2:255 -> EXACT_MATCH */
+        {
+            const char *kursi_ccc =
+                "ٱللَّهُ لَآ إِلَٰهَ إِلَّا هُوَ ٱلْحَىُّ ٱلْقَيُّومُ ۚ "
+                "لَا تَأْخُذُهُۥ سِنَةٌ وَلَا نَوْمٌ ۚ "
+                "لَّهُۥ مَا فِى ٱلسَّمَٰوَٰتِ وَمَا فِى ٱلْأَرْضِ ۗ "
+                "مَن ذَا ٱلَّذِى يَشْفَعُ عِندَهُۥٓ إِلَّا بِإِذْنِهِۦ ۚ "
+                "يَعْلَمُ مَا بَيْنَ أَيْدِيهِمْ وَمَا خَلْفَهُمْ ۖ "
+                "وَلَا يُحِيطُونَ بِشَىْءٍ مِّنْ عِلْمِهِۦٓ إِلَّا بِمَا شَآءَ ۚ "
+                "وَسِعَ كُرْسِيُّهُ ٱلسَّمَٰوَٰتِ وَٱلْأَرْضَ ۖ "
+                "وَلَا \xD9\x8A\xD9\x8E\xD9\x80\xD9\x8F\xD9\x94\xD9\x88\xD8\xAF\xD9\x8F\xD9\x87\xD9\x8F\xDB\xA5 حِفْظُهُمَا ۚ "
+                "وَهُوَ ٱلْعَلِىُّ ٱلْعَظِيمُ";
+            CHECK(q4_quran_verify_text(db, kursi_ccc, strlen(kursi_ccc), 0u, &res) == 0 &&
+                  res.verdict == Q4_QURAN_VERIFY_EXACT_MATCH && res.diff_count == 0u,
+                  "Round-2 [P1-5]: Canonical CCC Tatweel يَـُٔودُهُۥ in 2:255 -> EXACT_MATCH (0 diffs)");
+        }
     }
 
     q4_quran_verify_result_free(&res);
@@ -582,6 +637,67 @@ int main(void) {
                           r.ayah_start == 5u && r.ayah_end == 1u,
                           "Cross-surah 113:5 + 114:1 returns exact surah=113, surah_end=114, ayah_start=5, ayah_end=1");
                 }
+            }
+
+            /* Round-2 [P0-2]: Cross-ayah partial 2:255 tail + 2:256 head preserves ALL 4 Waqfs & roundtrips EXACT_MATCH */
+            {
+                const char *cross_part =
+                    "وَسِعَ كُرْسِيُّهُ ٱلسَّمَٰوَٰتِ وَٱلْأَرْضَ ۖ "
+                    "وَلَا يَـُٔودُهُۥ حِفْظُهُمَا ۚ وَهُوَ ٱلْعَلِىُّ ٱلْعَظِيمُ "
+                    "لَآ إِكْرَاهَ فِى ٱلدِّينِ ۖ قَد تَّبَيَّنَ ٱلرُّشْدُ مِنَ ٱلْغَىِّ ۚ";
+                CHECK(q4_quran_verify_text(db, cross_part, strlen(cross_part), 0u, &r) == 0 &&
+                      r.verdict == Q4_QURAN_VERIFY_EXACT_MATCH &&
+                      r.surah == 2u && r.ayah_start == 255u && r.ayah_end == 256u &&
+                      r.canonical_text != NULL,
+                      "Round-2 [P0-2]: Cross-ayah partial 2:255+2:256 matches EXACT_MATCH");
+                if (r.canonical_text) {
+                    char *rt2 = strdup(r.canonical_text);
+                    CHECK(rt2 != NULL &&
+                          q4_quran_verify_text(db, rt2, strlen(rt2), 0u, &r) == 0 &&
+                          r.verdict == Q4_QURAN_VERIFY_EXACT_MATCH && r.diff_count == 0u,
+                          "Round-2 [P0-2]: Cross-ayah partial canonical_text preserves all 4 Waqfs & roundtrips 0 diffs");
+                    free(rt2);
+                }
+            }
+
+            /* Round-2 [P1-3]: Disjoint 2:255 + 112:1 MUST NOT bleed into 2:256! */
+            {
+                q4_quran_ayah_view_t v255, v112;
+                if (q4_quran_db_lookup_ayah(db, 2u, 255u, &v255) == 0 &&
+                    q4_quran_db_lookup_ayah(db, 112u, 1u, &v112) == 0) {
+                    char dbuf[1024];
+                    int dn = snprintf(dbuf, sizeof(dbuf), "%.*s %.*s",
+                                      (int)v255.text_len, v255.text,
+                                      (int)v112.text_len, v112.text);
+                    CHECK(dn > 0 && q4_quran_verify_text(db, dbuf, (size_t)dn, 0u, &r) == 0 &&
+                          r.verdict == Q4_QURAN_VERIFY_MISMATCH_WITH_DIFF &&
+                          r.surah == 2u && r.ayah_start == 255u && r.ayah_end == 255u &&
+                          r.diff_count == 4u && r.diffs[0].kind == Q4_QURAN_DIFF_EXTRA_WORD,
+                          "Round-2 [P1-3]: Disjoint 2:255 + 112:1 stays strictly 2:255 (ZERO bleed into 2:256!)");
+                }
+            }
+
+            /* Round-2 [P1-4]: All 16 previously-conflated unique ayahs (incl. 23:9 vs 70:34) resolve EXACT_MATCH! */
+            {
+                static const struct { uint16_t s, a; } k_uniq16[] = {
+                    {2u, 162u}, {3u, 88u}, {3u, 182u}, {8u, 51u},
+                    {11u, 110u}, {41u, 45u}, {15u, 5u}, {23u, 43u},
+                    {16u, 55u}, {30u, 34u}, {17u, 48u}, {25u, 9u},
+                    {23u, 9u}, {70u, 34u}, {79u, 33u}, {80u, 32u}
+                };
+                bool all16_ok = true;
+                for (size_t k = 0u; k < sizeof(k_uniq16) / sizeof(k_uniq16[0]); k++) {
+                    q4_quran_ayah_view_t av;
+                    if (q4_quran_db_lookup_ayah(db, k_uniq16[k].s, k_uniq16[k].a, &av) != 0 ||
+                        q4_quran_verify_text(db, av.text, av.text_len, 0u, &r) != 0 ||
+                        r.verdict != Q4_QURAN_VERIFY_EXACT_MATCH ||
+                        r.surah != k_uniq16[k].s || r.ayah_start != k_uniq16[k].a) {
+                        fprintf(stderr, "  uniq16 fail %u:%u -> verdict=%d %u:%u\n",
+                                k_uniq16[k].s, k_uniq16[k].a, (int)r.verdict, r.surah, r.ayah_start);
+                        all16_ok = false;
+                    }
+                }
+                CHECK(all16_ok, "Round-2 [P1-4]: All 16 unique canonical ayahs (incl. 23:9 vs 70:34) resolve EXACT_MATCH");
             }
             q4_quran_verify_result_free(&r);
 

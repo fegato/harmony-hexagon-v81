@@ -4,7 +4,7 @@
  *
  * test_quran_tajweed.c - Comprehensive Standalone C11 Verification, Thread-Safety
  *                        (TSan), Sanitizer (ASan+LSan+UBSan), and Fuzzing Suite
- *                        for Harmony V8 Uthmani Quran Tajweed & Waqf Annotato
+ *                        for Harmony V8 Uthmani Quran Tajweed & Waqf Annotator
  *                        (include/q4_quran_tajweed.h / src/q4_quran_tajweed.c)
  *
  * Covers:
@@ -521,7 +521,7 @@ static void test_surah_abasa_and_iqlab(void) {
         }
     }
 
-    /* Regression: alquran.cloud / Tanzil staggered tanween (U+06ED/U+06E2) at EOF o
+    /* Regression: alquran.cloud / Tanzil staggered tanween (U+06ED/U+06E2) at EOF or
      * before Waqf Lazim ۘ MUST NEVER hallucinate Iqlab */
     {
         static const char *tanzil_non_iqlab[] = {
@@ -946,6 +946,77 @@ static void test_v2_bugfixes_and_complete_hafs(void) {
           q4_quran_tajweed_mushaf_color(Q4_TAJWEED_RA_TAFKHEEM) == Q4_TAJWEED_COLOR_TAFKHIM &&
           q4_quran_tajweed_mushaf_color(Q4_TAJWEED_LAM_JALALAH_TAFKHEEM) == Q4_TAJWEED_COLOR_TAFKHIM,
           "Clean-room 8-color Mushaf Tajweed palette maps all 8 canonical color classes accurately");
+
+    /* Round-2 Issue #212 ([PR201-3/4/5]) regression guards:
+     *   a) Canonical Unicode CCC Tatweel Hamza `سِىٓـَٔتْ` (67:27: U+0640 + U+064E + U+0654)
+     *   b) Waqf Mamnu' `ۙ` before Lafz al-Jalalah (`بِهِ ۙ ٱللَّهُ`) preserves Tarqeeq
+     *   c) Ayah-end `۝` blocks cross-ayah Idgham (`111:3 لَهَبٍ ۝٣ وَٱمْرَأَتُهُۥ`)
+     *   d) 65,536-letter word saturates uint16_t grapheme_count (never wraps to 0!)
+     *   e) Post-Q4_QURAN_TRUNC_WORDS marks do NOT mutate word 8,192 or emit after_word=0 */
+    {
+        /* 5B.a Canonical CCC Tatweel `سِىٓـَٔتْ` */
+        const char *ccc_tatweel =
+            "\xD8\xB3\xD9\x90\xD9\x89\xD9\x93\xD9\x80\xD9\x8E\xD9\x94\xD8\xAA\xD9\x92";
+        CHECK(q4_quran_analyze_uthmani_cstr(ccc_tatweel, &a) == 0 &&
+              a.rule_histogram[Q4_TAJWEED_MAD_MUTTASIL] == 1u &&
+              a.rule_histogram[Q4_TAJWEED_MAD_LAZIM] == 0u,
+              "Issue #212: Canonical CCC Tatweel سِىٓـَٔتْ -> Mad Muttasil (0 false Mad Lazim)");
+
+        /* 5B.b Waqf Mamnu' ۙ before Lafz al-Jalalah */
+        CHECK(q4_quran_analyze_uthmani_cstr("بِهِ ۙ ٱللَّهُ", &a) == 0 &&
+              a.rule_histogram[Q4_TAJWEED_LAM_JALALAH_TARQEEQ] == 1u &&
+              a.rule_histogram[Q4_TAJWEED_LAM_JALALAH_TAFKHEEM] == 0u,
+              "Issue #212: Waqf Mamnu' (ۙ) before ٱللَّهُ preserves Lam al-Jalalah Tarqeeq");
+
+        /* 5B.c Ayah-end ۝ blocks cross-ayah Idgham */
+        CHECK(q4_quran_analyze_uthmani_cstr("لَهَبٍ ۝٣ وَٱمْرَأَتُهُۥ", &a) == 0 &&
+              a.rule_histogram[Q4_TAJWEED_IDGHAM_GHUNNAH] == 0u,
+              "Issue #212: Ayah-end ۝٣ blocks cross-ayah Idgham Ghunnah");
+
+        /* 5B.d 65,536-letter word saturates grapheme_count (never wraps to 0) */
+        {
+            const size_t n_alef = 65536u;
+            char *huge = (char *)malloc(n_alef * 2u + 1u);
+            CHECK(huge != NULL, "alloc 65,536-letter word");
+            if (huge) {
+                for (size_t i = 0u; i < n_alef; i++) {
+                    huge[i * 2u]     = '\xD8';
+                    huge[i * 2u + 1] = '\xA7'; /* ا */
+                }
+                huge[n_alef * 2u] = '\0';
+                CHECK(q4_quran_analyze_uthmani(huge, n_alef * 2u, &a) == 0 &&
+                      a.word_count == 1u &&
+                      a.words[0].grapheme_count == UINT16_MAX,
+                      "Issue #212: 65,536-letter word saturates uint16_t grapheme_count (not dropped)");
+                free(huge);
+            }
+        }
+
+        /* 5B.e Post-Q4_QURAN_TRUNC_WORDS marks never mutate word 8,192 or push after_word=0 */
+        {
+            const char *wunit = "مَا ";
+            size_t ulen = strlen(wunit);
+            const char *tail = "وَيَبْصُۜطُ ۝١ ۩";
+            size_t tlen = strlen(tail);
+            size_t reps = Q4_QURAN_MAX_WORDS + 4u;
+            char *over = (char *)malloc(reps * ulen + tlen + 1u);
+            CHECK(over != NULL, "alloc 8,196-word trunc guard");
+            if (over) {
+                for (size_t i = 0u; i < reps; i++) memcpy(over + i * ulen, wunit, ulen);
+                memcpy(over + reps * ulen, tail, tlen + 1u);
+                CHECK(q4_quran_analyze_uthmani(over, reps * ulen + tlen, &a) == 0 &&
+                      a.word_count == Q4_QURAN_MAX_WORDS &&
+                      (a.truncated_flags & Q4_QURAN_TRUNC_WORDS) != 0u &&
+                      !a.words[Q4_QURAN_MAX_WORDS - 1u].followed_by_ayah_end &&
+                      !a.words[Q4_QURAN_MAX_WORDS - 1u].has_sajdah &&
+                      a.sajdah_count == 0u &&
+                      a.ayah_marker_count == 0u &&
+                      a.waqf_count == 0u,
+                      "Issue #212: Post-TRUNC_WORDS marks do not mutate word 8,192 or emit after_word=0");
+                free(over);
+            }
+        }
+    }
 
     q4_quran_analysis_free(&a);
 }

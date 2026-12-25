@@ -544,6 +544,25 @@ static char qv_map_base_skel(uint32_t cp) {
     }
 }
 
+/* Helper: scan all contiguous combining marks after U+0640 Tatweel for Hamza Above/Below
+ * (handles BOTH U+0640+U+0654+vowel and Unicode canonical CCC order U+0640+vowel+U+0654). */
+static bool qv_tatweel_has_hamza_mark(const char *s, size_t len, size_t after_pos) {
+    size_t p = after_pos;
+    while (p < len) {
+        uint32_t ncp = 0u;
+        bool nok = false;
+        size_t nadv = qv_utf8_decode(s, len, p, &ncp, &nok);
+        if (nadv == 0u || !nok) break;
+        if (ncp == 0x0654u || ncp == 0x0655u) return true;
+        if (ncp == 0x2060u || qv_is_mark(ncp)) {
+            p += nadv;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
 /* Build both Uthmani (`sk_uth`) and Imla'ei (`sk_iml`) 1-byte-per-letter skeletons. */
 static void qv_build_skeletons(const char *tok, size_t tok_len,
                                char sk_uth[QV_SKEL_CAP], uint8_t *out_uth_len,
@@ -551,6 +570,7 @@ static void qv_build_skeletons(const char *tok, size_t tok_len,
     uint8_t ul = 0u;
     uint8_t il = 0u;
     uint32_t last_base_cp = 0u;
+    bool last_base_had_vowel = false;
     size_t pos = 0u;
 
     while (pos < tok_len) {
@@ -562,29 +582,32 @@ static void qv_build_skeletons(const char *tok, size_t tok_len,
         if (!ok) continue;
 
         if (cp == 0x0640u) {
-            /* Tatweel `ـٔ` / `ـٕ` carries Hamza */
-            uint32_t ncp = 0u;
-            bool nok = false;
-            if (pos < tok_len) {
-                (void)qv_utf8_decode(tok, tok_len, pos, &ncp, &nok);
-                if (nok && (ncp == 0x0654u || ncp == 0x0655u)) {
-                    if (ul + 1u < QV_SKEL_CAP) sk_uth[ul++] = 'Q';
-                    if (il + 1u < QV_SKEL_CAP) sk_iml[il++] = 'Q';
-                    last_base_cp = 0x0621u;
-                }
+            /* Tatweel `ـٔ` / `ـٕ` / canonical-CCC `ـَٔ` / `ـُٔ` / `ـِٔ` carries Hamza */
+            if (qv_tatweel_has_hamza_mark(tok, tok_len, pos)) {
+                if (ul + 1u < QV_SKEL_CAP) sk_uth[ul++] = 'Q';
+                if (il + 1u < QV_SKEL_CAP) sk_iml[il++] = 'Q';
+                last_base_cp = 0x0621u;
+                last_base_had_vowel = false;
             }
             continue;
         }
         if (cp == 0x0670u) {
-            /* Dagger Alif expansion in Imla'ei skeleton! */
-            if (last_base_cp == 0x0648u && il > 0u && sk_iml[il - 1u] == 'w') {
-                /* Silent Waw seat (`ٱلصَّلَوٰةَ` -> `AlSlAh`, `ٱلْحَيَوٰةَ` -> `AlHyAh`) */
+            /* Dagger Alif expansion in Imla'ei skeleton:
+             * Only rewrite silent UNVOWELED Waw seat (`ٱلصَّلَوٰةَ` -> `AlSlAh`);
+             * preserve voweled Waw (`صَلَوَٰتِهِمْ` 23:9 -> `SlwAthm` vs `صَلَاتِهِمْ` 70:34 -> `SlAthm`)! */
+            if (last_base_cp == 0x0648u && !last_base_had_vowel && il > 0u && sk_iml[il - 1u] == 'w') {
                 sk_iml[il - 1u] = 'A';
             } else if (last_base_cp == 0x0649u) {
                 /* Word-final `عَلَىٰ`/`مُوسَىٰ` keeps `y` in Imla'ei; skip extra A */
             } else {
                 if (il + 1u < QV_SKEL_CAP) sk_iml[il++] = 'A';
             }
+            continue;
+        }
+        if (cp == 0x064Eu || cp == 0x064Fu || cp == 0x0650u ||
+            cp == 0x064Bu || cp == 0x064Cu || cp == 0x064Du ||
+            cp == 0x0651u || cp == 0x08F0u || cp == 0x08F1u || cp == 0x08F2u) {
+            last_base_had_vowel = true;
             continue;
         }
         if (qv_is_arabic_base(cp)) {
@@ -602,6 +625,7 @@ static void qv_build_skeletons(const char *tok, size_t tok_len,
                     if (il + 1u < QV_SKEL_CAP) sk_iml[il++] = m;
                 }
                 last_base_cp = cp;
+                last_base_had_vowel = false;
             }
         }
     }
@@ -690,17 +714,12 @@ static size_t qv_parse_norm_graphemes(const char *s, size_t len, qv_norm_g_t out
         if (!ok || cp == 0x2060u) continue;
 
         if (cp == 0x0640u) {
-            /* Ignore decorative Tatweel `ـٰ`, preserve Tatweel Hamza seat `ـٔ`/`ـٕ` */
-            uint32_t ncp = 0u;
-            bool nok = false;
-            if (pos < len) {
-                (void)qv_utf8_decode(s, len, pos, &ncp, &nok);
-                if (nok && (ncp == 0x0654u || ncp == 0x0655u)) {
-                    if (n < QV_MAX_GRAPHEMES) {
-                        out[n].base_cp = 0x0621u;
-                        out[n].marks = 0u;
-                        n++;
-                    }
+            /* Ignore decorative Tatweel `ـٰ`, preserve Tatweel Hamza seat `ـٔ`/`ـٕ`/`ـَٔ`/`ـُٔ`/`ـِٔ` */
+            if (qv_tatweel_has_hamza_mark(s, len, pos)) {
+                if (n < QV_MAX_GRAPHEMES) {
+                    out[n].base_cp = 0x0621u;
+                    out[n].marks = 0u;
+                    n++;
                 }
             }
             continue;
@@ -801,6 +820,7 @@ typedef struct qv_word_rec {
     uint32_t ayah_idx;
     uint16_t word_in_ayah; /* 1-based */
     uint16_t tok_len;
+    uint16_t tok_len_with_trailing; /* includes attached/standalone trailing Waqf/Sajdah bytes */
     uint32_t tok_off;      /* offset in raw_payload */
     uint32_t trailing_waqf;
     uint32_t h_uth;
@@ -890,19 +910,23 @@ static bool qv_hidx_add(qv_hash_index_t *idx, uint32_t hash, uint32_t word_pos) 
     return true;
 }
 
-/* Tokenize a UTF-8 string into words (skipping verse medallions/digits/standalone Waqf) */
+/* Tokenize a UTF-8 string into words (skipping verse medallions/digits/standalone Waqf).
+ * Sets `*out_truncated = true` if input contains more than `max_out` lexical words. */
 typedef struct qv_tok_span {
     size_t   byte_start;
     size_t   byte_end;
+    size_t   byte_end_with_trailing;
     uint32_t trailing_waqf;
     bool     trailing_sajdah;
 } qv_tok_span_t;
 
 static size_t qv_tokenize_spans(const char *s, size_t len,
-                                qv_tok_span_t *out, size_t max_out) {
+                                qv_tok_span_t *out, size_t max_out,
+                                bool *out_truncated) {
     size_t count = 0u;
     size_t pos = 0u;
     bool in_w = false;
+    bool truncated = false;
     size_t ws = 0u, we = 0u;
 
     while (pos < len) {
@@ -915,9 +939,12 @@ static size_t qv_tokenize_spans(const char *s, size_t len,
                 if (count < max_out) {
                     out[count].byte_start = ws;
                     out[count].byte_end = we;
+                    out[count].byte_end_with_trailing = we;
                     out[count].trailing_waqf = 0u;
                     out[count].trailing_sajdah = false;
                     count++;
+                } else {
+                    truncated = true;
                 }
                 in_w = false;
             }
@@ -934,13 +961,17 @@ static size_t qv_tokenize_spans(const char *s, size_t len,
                 if (count < max_out) {
                     out[count].byte_start = ws;
                     out[count].byte_end = we;
+                    out[count].byte_end_with_trailing = pos + adv;
                     out[count].trailing_waqf = 0u;
                     out[count].trailing_sajdah = true;
                     count++;
+                } else {
+                    truncated = true;
                 }
                 in_w = false;
-            } else if (count > 0u) {
+            } else if (count > 0u && !truncated) {
                 out[count - 1u].trailing_sajdah = true;
+                out[count - 1u].byte_end_with_trailing = pos + adv;
             }
             pos += adv;
             continue;
@@ -950,9 +981,12 @@ static size_t qv_tokenize_spans(const char *s, size_t len,
                 if (count < max_out) {
                     out[count].byte_start = ws;
                     out[count].byte_end = we;
+                    out[count].byte_end_with_trailing = we;
                     out[count].trailing_waqf = 0u;
                     out[count].trailing_sajdah = false;
                     count++;
+                } else {
+                    truncated = true;
                 }
                 in_w = false;
             }
@@ -979,13 +1013,17 @@ static size_t qv_tokenize_spans(const char *s, size_t len,
                 if (count < max_out) {
                     out[count].byte_start = ws;
                     out[count].byte_end = we;
+                    out[count].byte_end_with_trailing = pos + adv;
                     out[count].trailing_waqf = cp;
                     out[count].trailing_sajdah = false;
                     count++;
+                } else {
+                    truncated = true;
                 }
                 in_w = false;
-            } else if (count > 0u && out[count - 1u].trailing_waqf == 0u) {
+            } else if (count > 0u && !truncated && out[count - 1u].trailing_waqf == 0u) {
                 out[count - 1u].trailing_waqf = cp;
+                out[count - 1u].byte_end_with_trailing = pos + adv;
             }
             pos += adv;
             continue;
@@ -1005,21 +1043,30 @@ static size_t qv_tokenize_spans(const char *s, size_t len,
             if (count < max_out) {
                 out[count].byte_start = ws;
                 out[count].byte_end = we;
+                out[count].byte_end_with_trailing = we;
                 out[count].trailing_waqf = 0u;
                 out[count].trailing_sajdah = false;
                 count++;
+            } else {
+                truncated = true;
             }
             in_w = false;
         }
         pos += adv;
     }
-    if (in_w && count < max_out) {
-        out[count].byte_start = ws;
-        out[count].byte_end = we;
-        out[count].trailing_waqf = 0u;
-        out[count].trailing_sajdah = false;
-        count++;
+    if (in_w) {
+        if (count < max_out) {
+            out[count].byte_start = ws;
+            out[count].byte_end = we;
+            out[count].byte_end_with_trailing = we;
+            out[count].trailing_waqf = 0u;
+            out[count].trailing_sajdah = false;
+            count++;
+        } else {
+            truncated = true;
+        }
     }
+    if (out_truncated) *out_truncated = truncated;
     return count;
 }
 
@@ -1176,7 +1223,7 @@ q4_quran_db_t *q4_quran_db_open_memory(const uint8_t *pack_bytes, size_t pack_le
         ay->first_word_idx = db->word_count;
 
         const char *txt = (const char *)(db->raw_payload + ay->text_off);
-        size_t nt = qv_tokenize_spans(txt, tlen, tmp_toks, 256u);
+        size_t nt = qv_tokenize_spans(txt, tlen, tmp_toks, 256u, NULL);
         ay->word_count = (uint16_t)nt;
 
         if ((size_t)db->word_count + nt > word_cap) {
@@ -1189,13 +1236,16 @@ q4_quran_db_t *q4_quran_db_open_memory(const uint8_t *pack_bytes, size_t pack_le
         }
         for (size_t w = 0u; w < nt; w++) {
             qv_word_rec_t *wr = &db->words[db->word_count++];
-            size_t wl = tmp_toks[w].byte_end - tmp_toks[w].byte_start;
-            wr->ayah_idx      = i;
-            wr->word_in_ayah  = (uint16_t)(w + 1u);
-            wr->tok_off         = ay->text_off + (uint32_t)tmp_toks[w].byte_start;
-            wr->tok_len         = (uint16_t)((wl > 65535u) ? 65535u : wl);
-            wr->trailing_waqf   = tmp_toks[w].trailing_waqf;
-            wr->trailing_sajdah = tmp_toks[w].trailing_sajdah;
+            size_t wl  = tmp_toks[w].byte_end - tmp_toks[w].byte_start;
+            size_t wlt = (tmp_toks[w].byte_end_with_trailing >= tmp_toks[w].byte_start)
+                ? (tmp_toks[w].byte_end_with_trailing - tmp_toks[w].byte_start) : wl;
+            wr->ayah_idx              = i;
+            wr->word_in_ayah          = (uint16_t)(w + 1u);
+            wr->tok_off               = ay->text_off + (uint32_t)tmp_toks[w].byte_start;
+            wr->tok_len               = (uint16_t)((wl > 65535u) ? 65535u : wl);
+            wr->tok_len_with_trailing = (uint16_t)((wlt > 65535u) ? 65535u : wlt);
+            wr->trailing_waqf         = tmp_toks[w].trailing_waqf;
+            wr->trailing_sajdah       = tmp_toks[w].trailing_sajdah;
             qv_build_skeletons(txt + tmp_toks[w].byte_start, wl,
                                wr->sk_uth, &wr->uth_len,
                                wr->sk_iml, &wr->iml_len);
@@ -1340,7 +1390,7 @@ int q4_quran_db_search(const q4_quran_db_t *db,
     if (query_len == 0u) return 0;
 
     qv_tok_span_t qtoks[32];
-    size_t nq = qv_tokenize_spans(query_utf8, query_len, qtoks, 32u);
+    size_t nq = qv_tokenize_spans(query_utf8, query_len, qtoks, 32u, NULL);
     if (nq == 0u) return 0;
 
     char q_uth[32][QV_SKEL_CAP];
@@ -1491,16 +1541,28 @@ static uint32_t qv_word_skel_dist(const qv_qword_t *q, const qv_word_rec_t *c, u
         return 0u;
     }
 
+    /* Fast O(1) length-difference lower-bound cutoff: skips expensive Levenshtein
+     * when even |lenA - lenB| already proves severe substitution (ed * 2 > ml). */
+    uint32_t ml_ui = (q->uth_len > c->iml_len) ? (uint32_t)q->uth_len : (uint32_t)c->iml_len;
+    uint32_t du_lb  = (q->uth_len > c->uth_len) ? (uint32_t)(q->uth_len - c->uth_len) : (uint32_t)(c->uth_len - q->uth_len);
+    uint32_t di_lb  = (q->iml_len > c->iml_len) ? (uint32_t)(q->iml_len - c->iml_len) : (uint32_t)(c->iml_len - q->iml_len);
+    uint32_t dui_lb = (q->uth_len > c->iml_len) ? (uint32_t)(q->uth_len - c->iml_len) : (uint32_t)(c->iml_len - q->uth_len);
+    if (du_lb * 2u > (ml_u ? ml_u : 1u) &&
+        di_lb * 2u > (ml_i ? ml_i : 1u) &&
+        dui_lb * 2u > (ml_ui ? ml_ui : 1u)) {
+        *out_max_len = ml_u ? ml_u : 1u;
+        return *out_max_len;
+    }
+
     uint32_t d1 = qv_levenshtein(q->sk_uth, q->uth_len, c->sk_uth, c->uth_len);
     uint32_t best_d = d1;
     uint32_t best_ml = ml_u;
 
     uint32_t d2 = qv_levenshtein(q->sk_iml, q->iml_len, c->sk_iml, c->iml_len);
-    if (d2 * best_ml < best_d * ml_i) { best_d = d2; best_ml = ml_i; }
+    if (d2 * best_ml < best_d * (ml_i ? ml_i : 1u)) { best_d = d2; best_ml = ml_i; }
 
     uint32_t d3 = qv_levenshtein(q->sk_uth, q->uth_len, c->sk_iml, c->iml_len);
-    uint32_t ml_ui = (q->uth_len > c->iml_len) ? (uint32_t)q->uth_len : (uint32_t)c->iml_len;
-    if (d3 * best_ml < best_d * ml_ui) { best_d = d3; best_ml = ml_ui; }
+    if (d3 * best_ml < best_d * (ml_ui ? ml_ui : 1u)) { best_d = d3; best_ml = ml_ui; }
 
     *out_max_len = best_ml ? best_ml : 1u;
     return best_d;
@@ -1556,61 +1618,66 @@ static bool qv_align_window(const q4_quran_db_t *db,
     if (win_e <= win_s || M == 0u || M > 512u) return false;
     size_t N = (size_t)(win_e - win_s);
     if (N == 0u || N > 640u) return false;
-    size_t cols = N + 1u;
     size_t rows = M + 1u;
-    size_t total_cells = rows * cols;
-    if (total_cells > 513u * 641u) return false;
 
-    float   *dp = (float *)calloc(total_cells, sizeof(float));
-    uint8_t *bt = (uint8_t *)calloc(total_cells, sizeof(uint8_t)); /* 1=diag, 2=up(extra q), 3=left(missing c) */
-    if (!dp || !bt) {
-        free(dp);
-        free(bt);
+    /* 2-row L1-hot stack DP (5 KiB) + fixed-stride 2D backtrack table (zero non-linear indexing!) */
+    float dp_prev[641];
+    float dp_curr[641];
+    uint8_t (*bt)[641] = (uint8_t (*)[641])calloc(rows, sizeof(*bt)); /* 1=diag, 2=up(extra q), 3=left(missing c) */
+    if (!bt) {
         return false;
     }
 
     const float gap_cost = 0.95f;
+    const float dp_inf   = 1.0e9f;
     for (size_t j = 0u; j <= N; j++) {
-        dp[j] = 0.0f; /* Free leading skip in canonical window */
-        bt[j] = 0u;
-    }
-    for (size_t i = 1u; i <= M; i++) {
-        dp[i * cols] = (float)i * gap_cost;
-        bt[i * cols] = 2u;
+        dp_prev[j] = 0.0f; /* Free leading skip in canonical window */
+        bt[0][j] = 0u;
     }
 
+    /* True diagonal banding: bounds work to O(M * band) even on 512-word DoS inputs!
+     * Window width N = M + slack (slack <= 24); band covers full slack + +/- 16 edits. */
+    size_t slack = (N > M) ? (N - M) : 0u;
+    size_t band  = (M <= 32u) ? N : (slack + 16u);
+    if (band > N) band = N;
+
     for (size_t i = 1u; i <= M; i++) {
-        for (size_t j = 1u; j <= N; j++) {
+        for (size_t j = 0u; j <= N; j++) dp_curr[j] = dp_inf;
+        dp_curr[0] = (float)i * gap_cost;
+        bt[i][0]   = 2u;
+
+        size_t j_lo = (i > 16u) ? (i - 16u) : 1u;
+        size_t j_hi = i + band;
+        if (j_hi > N) j_hi = N;
+        if (j_lo > j_hi) j_lo = j_hi;
+        for (size_t j = j_lo; j <= j_hi; j++) {
             uint32_t ml = 1u;
             uint32_t ed = qv_word_skel_dist(&q[i - 1u], &db->words[win_s + (uint32_t)(j - 1u)], &ml);
-            float sub_c = (float)ed / (float)ml;
-            if (sub_c > 1.0f) sub_c = 1.0f;
+            /* Severe unrelated-word substitution penalty (gap_cost < 1.45 < 2*gap_cost):
+             * - Mid-verse single corrupted word (e.g. Task 1.3 Word 43): 1.45 < 1.90 (still aligns 1-for-1!)
+             * - Unrelated trailing/leading words (e.g. 2:255 + disjoint 112:1): 0.95 < 1.45 (extra_word, 0 bleed!) */
+            float sub_c = (ed * 2u > ml) ? 1.45f : ((float)ed / (float)ml);
 
-            float c_diag = dp[(i - 1u) * cols + (j - 1u)] + sub_c;
-            float c_up   = dp[(i - 1u) * cols + j] + gap_cost;
-            float c_left = dp[i * cols + (j - 1u)] + gap_cost;
+            float c_diag = dp_prev[j - 1u] + sub_c;
+            float c_up   = dp_prev[j] + gap_cost;
+            float c_left = dp_curr[j - 1u] + gap_cost;
 
             float best = c_diag;
             uint8_t dir = 1u;
             if (c_up < best)   { best = c_up;   dir = 2u; }
             if (c_left < best) { best = c_left; dir = 3u; }
-            dp[i * cols + j] = best;
-            bt[i * cols + j] = dir;
+            dp_curr[j] = best;
+            bt[i][j]   = dir;
         }
+        memcpy(dp_prev, dp_curr, (N + 1u) * sizeof(float));
     }
 
     /* Best ending column j in [1..N] (free trailing skip in canonical window) */
     size_t best_j = 1u;
-    size_t last_row_off = M * cols;
-    if (last_row_off + N >= total_cells) {
-        free(dp);
-        free(bt);
-        return false;
-    }
-    float best_cost = dp[last_row_off + 1u];
+    float best_cost = dp_prev[1u];
     for (size_t j = 2u; j <= N; j++) {
-        if (dp[last_row_off + j] < best_cost) {
-            best_cost = dp[last_row_off + j];
+        if (dp_prev[j] < best_cost) {
+            best_cost = dp_prev[j];
             best_j = j;
         }
     }
@@ -1619,13 +1686,13 @@ static bool qv_align_window(const q4_quran_db_t *db,
     typedef struct { uint8_t op; uint32_t qi; uint32_t ci; } qv_step_t;
     size_t max_steps = M + N + 2u;
     qv_step_t *steps = (qv_step_t *)malloc(max_steps * sizeof(qv_step_t));
-    if (!steps) { free(dp); free(bt); return false; }
+    if (!steps) { free(bt); return false; }
 
     size_t nsteps = 0u;
     size_t ci = M;
     size_t cj = best_j;
     while (ci > 0u && nsteps < max_steps) {
-        uint8_t dir = bt[ci * cols + cj];
+        uint8_t dir = bt[ci][cj];
         if (dir == 1u && cj > 0u) {
             steps[nsteps].op = 1u;
             steps[nsteps].qi = (uint32_t)(ci - 1u);
@@ -1652,7 +1719,7 @@ static bool qv_align_window(const q4_quran_db_t *db,
     uint32_t c_start = win_s + (uint32_t)cj;
     uint32_t c_end   = win_s + (uint32_t)best_j;
     if (c_end <= c_start || nsteps == 0u) {
-        free(steps); free(dp); free(bt);
+        free(steps); free(bt);
         return false;
     }
 
@@ -1767,7 +1834,6 @@ static bool qv_align_window(const q4_quran_db_t *db,
     if (out_diff_count) *out_diff_count = ndiffs;
 
     free(steps);
-    free(dp);
     free(bt);
     return true;
 }
@@ -1789,59 +1855,54 @@ static char *qv_build_canonical_span_text(const q4_quran_db_t *db,
                                           size_t *out_len) {
     const qv_word_rec_t *wf = &db->words[c_start];
     const qv_word_rec_t *wl = &db->words[c_end - 1u];
-    const qv_ayah_rec_t *as = &db->ayahs[wf->ayah_idx];
-    const qv_ayah_rec_t *ae = &db->ayahs[wl->ayah_idx];
 
-    /* If aligned span covers full ayah(s), return verbatim ayah strings (preserving all Waqf/Sajdah!) */
-    if (wf->word_in_ayah == 1u && wl->word_in_ayah == ae->word_count) {
-        size_t total = 0u;
-        for (uint32_t ai = wf->ayah_idx; ai <= wl->ayah_idx; ai++) {
-            if (ai > wf->ayah_idx) total += 1u;
-            total += db->ayahs[ai].text_len;
-        }
-        char *buf = (char *)malloc(total + 1u);
-        if (!buf) return NULL;
-        size_t pos = 0u;
-        for (uint32_t ai = wf->ayah_idx; ai <= wl->ayah_idx; ai++) {
-            if (ai > wf->ayah_idx) buf[pos++] = ' ';
-            memcpy(buf + pos, db->raw_payload + db->ayahs[ai].text_off, db->ayahs[ai].text_len);
-            pos += db->ayahs[ai].text_len;
-        }
-        buf[pos] = '\0';
-        *out_len = pos;
-        return buf;
-    }
-
-    /* Partial sub-ayah span inside same ayah: exact contiguous verbatim UTF-8 slice */
-    if (wf->ayah_idx == wl->ayah_idx) {
-        size_t b0 = wf->tok_off;
-        size_t b1 = (size_t)wl->tok_off + (size_t)wl->tok_len;
-        size_t n = (b1 > b0) ? (b1 - b0) : 0u;
-        char *buf = (char *)malloc(n + 1u);
-        if (!buf) return NULL;
-        if (n > 0u) memcpy(buf, db->raw_payload + b0, n);
-        buf[n] = '\0';
-        *out_len = n;
-        return buf;
-    }
-
-    /* Cross-ayah partial span: concatenate canonical tokens with spaces */
+    /* Unified verbatim per-ayah slicer: preserves ALL interior and trailing Waqf
+     * (U+06D6..U+06DC) and Sajdah (U+06E9) marks across full-ayah, partial sub-ayah,
+     * and cross-ayah partial spans so every canonical_text roundtrips as EXACT_MATCH! */
     size_t total = 0u;
-    for (uint32_t wi = c_start; wi < c_end; wi++) {
-        if (wi > c_start) total += 1u;
-        total += db->words[wi].tok_len;
+    for (uint32_t ai = wf->ayah_idx; ai <= wl->ayah_idx; ai++) {
+        const qv_ayah_rec_t *ay = &db->ayahs[ai];
+        uint32_t w0 = (ai == wf->ayah_idx) ? c_start : ay->first_word_idx;
+        uint32_t w1 = (ai == wl->ayah_idx) ? (c_end - 1u) : (ay->first_word_idx + ay->word_count - 1u);
+        size_t s0, s1;
+        if (w0 == ay->first_word_idx && w1 == ay->first_word_idx + ay->word_count - 1u) {
+            s0 = ay->text_off;
+            s1 = (size_t)ay->text_off + (size_t)ay->text_len;
+        } else {
+            s0 = db->words[w0].tok_off;
+            s1 = (size_t)db->words[w1].tok_off + (size_t)db->words[w1].tok_len_with_trailing;
+            size_t ay_end = (size_t)ay->text_off + (size_t)ay->text_len;
+            if (s1 > ay_end) s1 = ay_end;
+        }
+        if (ai > wf->ayah_idx) total += 1u;
+        if (s1 > s0) total += (s1 - s0);
     }
+
     char *buf = (char *)malloc(total + 1u);
     if (!buf) return NULL;
     size_t pos = 0u;
-    for (uint32_t wi = c_start; wi < c_end; wi++) {
-        if (wi > c_start) buf[pos++] = ' ';
-        memcpy(buf + pos, db->raw_payload + db->words[wi].tok_off, db->words[wi].tok_len);
-        pos += db->words[wi].tok_len;
+    for (uint32_t ai = wf->ayah_idx; ai <= wl->ayah_idx; ai++) {
+        const qv_ayah_rec_t *ay = &db->ayahs[ai];
+        uint32_t w0 = (ai == wf->ayah_idx) ? c_start : ay->first_word_idx;
+        uint32_t w1 = (ai == wl->ayah_idx) ? (c_end - 1u) : (ay->first_word_idx + ay->word_count - 1u);
+        size_t s0, s1;
+        if (w0 == ay->first_word_idx && w1 == ay->first_word_idx + ay->word_count - 1u) {
+            s0 = ay->text_off;
+            s1 = (size_t)ay->text_off + (size_t)ay->text_len;
+        } else {
+            s0 = db->words[w0].tok_off;
+            s1 = (size_t)db->words[w1].tok_off + (size_t)db->words[w1].tok_len_with_trailing;
+            size_t ay_end = (size_t)ay->text_off + (size_t)ay->text_len;
+            if (s1 > ay_end) s1 = ay_end;
+        }
+        if (ai > wf->ayah_idx) buf[pos++] = ' ';
+        if (s1 > s0) {
+            memcpy(buf + pos, db->raw_payload + s0, s1 - s0);
+            pos += (s1 - s0);
+        }
     }
     buf[pos] = '\0';
     *out_len = pos;
-    (void)as;
     return buf;
 }
 
@@ -1861,7 +1922,15 @@ int q4_quran_verify_text(const q4_quran_db_t *db,
 
     qv_tok_span_t *spans = (qv_tok_span_t *)malloc(QV_MAX_QUERY_WORDS * sizeof(qv_tok_span_t));
     if (!spans) return -1;
-    size_t M = qv_tokenize_spans(utf8_text, utf8_len, spans, QV_MAX_QUERY_WORDS);
+    bool truncated = false;
+    size_t M = qv_tokenize_spans(utf8_text, utf8_len, spans, QV_MAX_QUERY_WORDS, &truncated);
+    if (truncated) {
+        /* Fail closed: never silently drop words >512 and certify a fabricated tail as EXACT_MATCH! */
+        free(spans);
+        out->verdict  = Q4_QURAN_VERIFY_NOT_QURAN;
+        out->verified = false;
+        return -2;
+    }
     if (M == 0u) {
         free(spans);
         return 0;
@@ -2069,13 +2138,37 @@ int q4_quran_verify_text(const q4_quran_db_t *db,
         }
     }
     if (close_cands > 1u) {
-        out->verdict         = Q4_QURAN_VERIFY_AMBIGUOUS;
-        out->verified        = false;
-        out->base_similarity = best.base_sim;
-        out->matched_words   = best.matched_words;
-        out->candidate_count = close_cands;
-        free(q);
-        return 0;
+        /* Exact-match disambiguation: when multiple verses share identical base-letter
+         * skeletons (e.g. differing only in Waqf/harakah like 2:162 vs 3:88 or 11:110 vs 41:45),
+         * check exact canonical diffs across tied candidates. If EXACTLY 1 candidate has 0 diffs
+         * while all others have >= 1 diff, resolve uniquely; genuine duplicates (0 diffs on >=2)
+         * still fail closed as AMBIGUOUS! */
+        uint32_t exact_hits = 0u;
+        size_t   exact_k    = 0u;
+        q4_quran_word_diff_t tmp_d[2];
+        for (size_t k = 0u; k < nevals; k++) {
+            if (evals[k].score + 0.015f < best.score) continue;
+            qv_align_eval_t chk_ev;
+            size_t chk_nd = 0u;
+            uint32_t cws = (evals[k].canon_start > 2u) ? (evals[k].canon_start - 2u) : 0u;
+            uint32_t cwe = (evals[k].canon_end + 2u <= db->word_count) ? (evals[k].canon_end + 2u) : db->word_count;
+            if (qv_align_window(db, q, M, cws, cwe, flags, &chk_ev, tmp_d, 2u, &chk_nd) &&
+                chk_nd == 0u) {
+                exact_hits++;
+                exact_k = k;
+            }
+        }
+        if (exact_hits == 1u) {
+            best = evals[exact_k];
+        } else {
+            out->verdict         = Q4_QURAN_VERIFY_AMBIGUOUS;
+            out->verified        = false;
+            out->base_similarity = best.base_sim;
+            out->matched_words   = best.matched_words;
+            out->candidate_count = (exact_hits > 1u) ? exact_hits : close_cands;
+            free(q);
+            return 0;
+        }
     }
 
     /* Final pass on winning span to emit exact per-word/harakah/waqf diffs */

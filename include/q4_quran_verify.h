@@ -191,7 +191,9 @@ void q4_quran_verify_result_init(q4_quran_verify_result_t *res);
 void q4_quran_verify_result_free(q4_quran_verify_result_t *res);
 
 /* Align and verify observed Arabic/OCR/LLM text against canonical Hafs Uthmani.
- * Returns 0 on success (inspect out->verdict), -1 on invalid args or OOM. */
+ * Returns 0 on success (inspect out->verdict), -1 on invalid args or OOM,
+ * or -2 fail-closed if input exceeds the 512-word verification limit
+ * (in which case out->verdict == Q4_QURAN_VERIFY_NOT_QURAN, out->verified == false). */
 int q4_quran_verify_text(const q4_quran_db_t *db,
                          const char *utf8_text,
                          size_t utf8_len,

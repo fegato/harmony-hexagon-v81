@@ -980,6 +980,48 @@ static void test_quran_verify_and_lookup_endpoints(void) {
               resp.http_status == 400,
               "GET /v1/harmony/quran/lookup with empty query returns 400");
         q4_v8_ep_resp_free(&resp);
+
+        /* Round-2 [P1-6]: Malformed query params & out-of-range ayah_end fail closed! */
+        CHECK(q4_v8_ep_handle_quran_lookup(ep, "surah=2&ayah=255&ayah_end=bad", NULL, 0u, &resp) == 0 &&
+              resp.http_status == 400,
+              "GET /v1/harmony/quran/lookup?surah=2&ayah=255&ayah_end=bad returns 400");
+        q4_v8_ep_resp_free(&resp);
+
+        CHECK(q4_v8_ep_handle_quran_lookup(ep, "q=وسع&top_k=bad", NULL, 0u, &resp) == 0 &&
+              resp.http_status == 400,
+              "GET /v1/harmony/quran/lookup?q=...&top_k=bad returns 400");
+        q4_v8_ep_resp_free(&resp);
+
+        CHECK(q4_v8_ep_handle_quran_lookup(ep, "surah=abc&q=وسع", NULL, 0u, &resp) == 0 &&
+              resp.http_status == 400,
+              "GET /v1/harmony/quran/lookup?surah=abc&q=... returns 400");
+        q4_v8_ep_resp_free(&resp);
+
+        CHECK(q4_v8_ep_handle_quran_lookup(ep, "ref=1:1-15", NULL, 0u, &resp) == 0 &&
+              resp.http_status == 404,
+              "GET /v1/harmony/quran/lookup?ref=1:1-15 (out-of-range ayah_end) returns 404 (never lies)");
+        q4_v8_ep_resp_free(&resp);
+
+        /* Round-2 [P0-1]: POST /v1/harmony/quran/verify >512 words returns 413 too_many_words */
+        {
+            const char *wu = "ٱللَّهُ ";
+            size_t wul = strlen(wu);
+            size_t bcap = 520u * wul + 32u;
+            char *bigreq = (char *)malloc(bcap);
+            CHECK(bigreq != NULL, "alloc >512 word HTTP verify request");
+            if (bigreq) {
+                size_t p = 0u;
+                memcpy(bigreq + p, "{\"text\":\"", 9u); p += 9u;
+                for (size_t i = 0u; i < 520u; i++) { memcpy(bigreq + p, wu, wul); p += wul; }
+                memcpy(bigreq + p, "\"}", 3u); p += 2u;
+                CHECK(q4_v8_ep_handle_quran_verify(ep, bigreq, p, &resp) == 0 &&
+                      resp.http_status == 413 &&
+                      strstr(resp.body, "too_many_words") != NULL,
+                      "POST /v1/harmony/quran/verify >512 words fails closed with HTTP 413 too_many_words");
+                q4_v8_ep_resp_free(&resp);
+                free(bigreq);
+            }
+        }
     }
 
     /* 3B.8 v8-status reflects quran_db_ready=true + verify/lookup counters */

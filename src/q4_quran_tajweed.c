@@ -1135,13 +1135,15 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
             if (!qt_finalize_word(a, details, &cur_w, &cur_d, &in_word, &word_in_line)) {
                 return -1;
             }
-            a->sajdah_count++;
-            if (a->word_count > 0u) {
-                a->words[a->word_count - 1u].has_sajdah = true;
-                a->words[a->word_count - 1u].mark_flags |= Q4_QURAN_MARK_SAJDAH;
-                details->items[details->count - 1u].has_sajdah_mark = true;
-                details->items[details->count - 1u].sajdah_byte_start = pos;
-                details->items[details->count - 1u].sajdah_byte_end = pos + adv;
+            if ((a->truncated_flags & Q4_QURAN_TRUNC_WORDS) == 0u) {
+                a->sajdah_count++;
+                if (a->word_count > 0u) {
+                    a->words[a->word_count - 1u].has_sajdah = true;
+                    a->words[a->word_count - 1u].mark_flags |= Q4_QURAN_MARK_SAJDAH;
+                    details->items[details->count - 1u].has_sajdah_mark = true;
+                    details->items[details->count - 1u].sajdah_byte_start = pos;
+                    details->items[details->count - 1u].sajdah_byte_end = pos + adv;
+                }
             }
             pos += adv;
             continue;
@@ -1152,12 +1154,14 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
             if (!qt_finalize_word(a, details, &cur_w, &cur_d, &in_word, &word_in_line)) {
                 return -1;
             }
-            if (cp == CP_END_OF_AYAH || cp == CP_ORNATE_LPAREN) {
-                a->ayah_marker_count++;
-            }
-            if (a->word_count > 0u) {
-                a->words[a->word_count - 1u].followed_by_ayah_end = true;
-                details->items[details->count - 1u].ends_with_stop_boundary = true;
+            if ((a->truncated_flags & Q4_QURAN_TRUNC_WORDS) == 0u) {
+                if (cp == CP_END_OF_AYAH || cp == CP_ORNATE_LPAREN) {
+                    a->ayah_marker_count++;
+                }
+                if (a->word_count > 0u) {
+                    a->words[a->word_count - 1u].followed_by_ayah_end = true;
+                    details->items[details->count - 1u].ends_with_stop_boundary = true;
+                }
             }
             pos += adv;
             continue;
@@ -1177,9 +1181,6 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
                     }
                 }
                 if (is_midword_seen) {
-                    uint32_t widx = (a->word_count < Q4_QURAN_MAX_WORDS)
-                        ? (uint32_t)(a->word_count + 1u)
-                        : 0u;
                     qt_append_utf8_clamped(cur_w.uthmani, &cur_w.uthmani_len,
                                            Q4_QURAN_WORD_UTHMANI_CAP, text + pos, adv);
                     cur_w.byte_end = pos + adv;
@@ -1188,8 +1189,12 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
                         cur_d.graphemes[cur_d.n_graphemes - 1u].marks |= GM_MIDWORD_HIGH_SEEN;
                         cur_d.graphemes[cur_d.n_graphemes - 1u].byte_end = pos + adv;
                     }
-                    if (!qt_push_waqf(a, wtype, cp, widx, line_index, pos, true, &muanaqah_open_pair)) {
-                        return -1;
+                    if (a->word_count < Q4_QURAN_MAX_WORDS &&
+                        (a->truncated_flags & Q4_QURAN_TRUNC_WORDS) == 0u) {
+                        uint32_t widx = (uint32_t)(a->word_count + 1u);
+                        if (!qt_push_waqf(a, wtype, cp, widx, line_index, pos, true, &muanaqah_open_pair)) {
+                            return -1;
+                        }
                     }
                     pos += adv;
                     continue;
@@ -1211,16 +1216,24 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
             }
         }
 
-        /* Tatweel carrier: `ـٔ` / `ـٕ` starts a Hamza grapheme; `ـٰ` attaches to prev letter */
+        /* Tatweel carrier: `ـٔ` / `ـٕ` / canonical-CCC `ـَٔ` / `ـُٔ` / `ـِٔ` starts a Hamza grapheme */
         if (cp == CP_TATWEEL) {
-            uint32_t ncp = 0u;
-            bool nok = false;
             bool next_is_hamza_mark = false;
-            if (pos + adv < len) {
-                (void)qt_utf8_decode(text, len, pos + adv, &ncp, &nok);
-                if (nok && (ncp == CP_HAMZA_ABOVE || ncp == CP_HAMZA_BELOW)) {
+            size_t look = pos + adv;
+            while (look < len) {
+                uint32_t ncp = 0u;
+                bool nok = false;
+                size_t nadv = qt_utf8_decode(text, len, look, &ncp, &nok);
+                if (nadv == 0u || !nok) break;
+                if (ncp == CP_HAMZA_ABOVE || ncp == CP_HAMZA_BELOW) {
                     next_is_hamza_mark = true;
+                    break;
                 }
+                if (ncp == CP_WORD_JOINER || qt_is_combining_or_uthmani_mark(ncp)) {
+                    look += nadv;
+                    continue;
+                }
+                break;
             }
             if (in_word) {
                 qt_append_utf8_clamped(cur_w.uthmani, &cur_w.uthmani_len,
@@ -1231,7 +1244,7 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
                     size_t enc_n = qt_utf8_encode(CP_HAMZA, enc);
                     qt_append_utf8_clamped(cur_w.base, &cur_w.base_len,
                                            Q4_QURAN_WORD_BASE_CAP, enc, enc_n);
-                    cur_w.grapheme_count++;
+                    if (cur_w.grapheme_count < UINT16_MAX) cur_w.grapheme_count++;
                     if (cur_d.n_graphemes < Q4_MAX_WORD_GRAPHEMES) {
                         qt_grapheme_t *g = &cur_d.graphemes[cur_d.n_graphemes++];
                         g->base_cp = CP_HAMZA;
@@ -1257,7 +1270,7 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
                 qt_append_utf8_clamped(cur_w.uthmani, &cur_w.uthmani_len,
                                        Q4_QURAN_WORD_UTHMANI_CAP, text + pos, adv);
                 cur_w.byte_end = pos + adv;
-                cur_w.harakat_count++;
+                if (cur_w.harakat_count < UINT16_MAX) cur_w.harakat_count++;
                 cur_w.mark_flags |= qt_word_mark_flag_for_cp(cp, prev_base, legacy_kfgqpc);
                 if ((mbit & (GM_ANY_SHORT_VOWEL | GM_ANY_TANWEEN | GM_SHADDA |
                              GM_SUKUN | GM_DAGGER_ALIF | GM_ANY_IQLAB_MEEM |
@@ -1290,7 +1303,7 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
             qt_append_utf8_clamped(cur_w.base, &cur_w.base_len,
                                    Q4_QURAN_WORD_BASE_CAP, text + pos, adv);
             cur_w.byte_end = pos + adv;
-            cur_w.grapheme_count++;
+            if (cur_w.grapheme_count < UINT16_MAX) cur_w.grapheme_count++;
             if (cp == CP_ALIF_WASLA) {
                 cur_w.mark_flags |= Q4_QURAN_MARK_ALIF_WASLA;
             } else if (cp == CP_ALEF_MADDA) {
@@ -1318,7 +1331,7 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
     if (!qt_finalize_word(a, details, &cur_w, &cur_d, &in_word, &word_in_line)) {
         return -1;
     }
-    if (a->word_count > 0u) {
+    if (a->word_count > 0u && (a->truncated_flags & Q4_QURAN_TRUNC_WORDS) == 0u) {
         details->items[details->count - 1u].ends_with_stop_boundary = true;
     }
     a->line_count = (a->word_count > 0u || a->waqf_count > 0u) ? line_index : 0u;
@@ -1363,8 +1376,9 @@ static const qt_grapheme_t *qt_next_conditioning_grapheme(
         return &wd->graphemes[next_gi];
     }
 
-    /* Cross-word lookup: blocked by Waqf Lazim (ۘ) AND Mandatory Saktah (ۜ) */
-    if (a->words[wi].trailing_waqf == Q4_WAQF_LAZIM ||
+    /* Cross-word lookup: blocked by Ayah End (۝), Waqf Lazim (ۘ), AND Mandatory Saktah (ۜ) */
+    if (a->words[wi].followed_by_ayah_end ||
+        a->words[wi].trailing_waqf == Q4_WAQF_LAZIM ||
         a->words[wi].trailing_waqf == Q4_WAQF_SAKTAH_SEEN) {
         return NULL;
     }
@@ -1511,7 +1525,8 @@ static bool qt_jalalah_is_tarqeeq(const q4_quran_analysis_t *a,
     }
 
     if (wi == 0u || details->items[wi - 1u].ends_with_stop_boundary ||
-        a->words[wi - 1u].trailing_waqf != Q4_WAQF_NONE ||
+        (a->words[wi - 1u].trailing_waqf != Q4_WAQF_NONE &&
+         a->words[wi - 1u].trailing_waqf != Q4_WAQF_MAMNU) ||
         a->words[wi - 1u].followed_by_ayah_end) {
         return false;
     }
@@ -1754,7 +1769,8 @@ static int qt_run_tajweed_rules(q4_quran_analysis_t *a, const qt_detail_vec_t *d
             bool is_tarq = qt_jalalah_is_tarqeeq(a, details, wi, jalalah_prefix_idx, &ctx_cp);
             bool cross = (jalalah_prefix_idx < 0 && wi > 0u &&
                           !details->items[wi - 1u].ends_with_stop_boundary &&
-                          a->words[wi - 1u].trailing_waqf == Q4_WAQF_NONE);
+                          (a->words[wi - 1u].trailing_waqf == Q4_WAQF_NONE ||
+                           a->words[wi - 1u].trailing_waqf == Q4_WAQF_MAMNU));
             const qt_grapheme_t *lg = &wd->graphemes[jalalah_lam_idx];
             if (!qt_push_rule(a,
                               is_tarq ? Q4_TAJWEED_LAM_JALALAH_TARQEEQ

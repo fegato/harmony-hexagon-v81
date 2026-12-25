@@ -2390,7 +2390,7 @@ int q4_v8_endpoints_parse_quran_cli_arg(int argc, char **argv, const char **out_
 static int ep_resp_quran_not_configured(q4_v8_ep_resp_t *out) {
     return ep_resp_err(out, 503, "Service Unavailable", "service_unavailable",
                        "quran_db_not_configured",
-                       "Canonical Quran DB not configured (pass --quran-db <path> or set HARMONY_QURAN_DB)");
+                       "Canonical Quran DB not configured (set HARMONY_QURAN_DB or load via q4_v8_endpoints_set_quran_db)");
 }
 
 static int ep_query_param_str(const char *qs, const char *key, char *out, size_t out_cap) {
@@ -2539,6 +2539,11 @@ int q4_v8_ep_handle_quran_verify(q4_v8_endpoints_t *ep,
     pthread_rwlock_unlock(&ep->quran_rwlock);
     free(text);
 
+    if (vrc == -2) {
+        q4_quran_verify_result_free(&vr);
+        return ep_resp_err(out, 413, "Payload Too Large", "invalid_request_error",
+                           "too_many_words", "Input exceeds 512-word canonical Quran verification limit");
+    }
     if (vrc != 0) {
         q4_quran_verify_result_free(&vr);
         return ep_resp_err(out, 500, "Internal Server Error", "server_error",
@@ -2675,8 +2680,10 @@ int q4_v8_ep_handle_quran_lookup(q4_v8_endpoints_t *ep,
                 if (!search_q) { free(k); parse_err = true; break; }
             } else if (strcmp(k, "top_k") == 0) {
                 uint64_t tk = 0ULL;
-                if (!ep_jparse_u64(&c, &tk)) { free(k); parse_err = true; break; }
-                if (tk >= 1ULL && tk <= 20ULL) top_k = (size_t)tk;
+                if (!ep_jparse_u64(&c, &tk) || tk == 0ULL || tk > 20ULL) {
+                    free(k); parse_err = true; break;
+                }
+                top_k = (size_t)tk;
             } else {
                 if (!ep_jskip_val(&c, 1)) { free(k); parse_err = true; break; }
             }
@@ -2709,19 +2716,33 @@ int q4_v8_ep_handle_quran_lookup(q4_v8_endpoints_t *ep,
         char refbuf[64];
         char qbuf[512];
         uint64_t qs_s = 0ULL, qs_a = 0ULL, qs_e = 0ULL, qs_tk = 0ULL;
-        if (ep_query_param_u64(query_str, "top_k", &qs_tk) == 1 && qs_tk >= 1ULL && qs_tk <= 20ULL) {
-            top_k = (size_t)qs_tk;
+        int tk_rc = ep_query_param_u64(query_str, "top_k", &qs_tk);
+        if (tk_rc < 0 || (tk_rc == 1 && (qs_tk == 0ULL || qs_tk > 20ULL))) {
+            return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
+                               "invalid_top_k", "Query param \"top_k\" must be an integer in 1..20");
         }
+        if (tk_rc == 1) top_k = (size_t)qs_tk;
+
+        int s_rc = ep_query_param_u64(query_str, "surah", &qs_s);
+        int a_rc = ep_query_param_u64(query_str, "ayah", &qs_a);
+        int e_rc = ep_query_param_u64(query_str, "ayah_end", &qs_e);
+        if (s_rc < 0 || a_rc < 0 || e_rc < 0) {
+            return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
+                               "invalid_ref", "Query params surah/ayah/ayah_end must be positive integers");
+        }
+        if ((s_rc == 1 && a_rc == 0) || (a_rc == 1 && s_rc == 0) || (e_rc == 1 && (s_rc == 0 || a_rc == 0))) {
+            return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
+                               "invalid_ref", "Numeric lookup requires both surah and ayah query parameters");
+        }
+
         if (ep_query_param_str(query_str, "ref", refbuf, sizeof(refbuf)) == 1) {
             if (!ep_parse_quran_ref(refbuf, &surah, &ayah_s, &ayah_e)) {
                 return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
                                    "invalid_ref", "Query param \"ref\" must be S:A or S:A1-A2");
             }
             have_ref = true;
-        } else if (ep_query_param_u64(query_str, "surah", &qs_s) == 1 &&
-                   ep_query_param_u64(query_str, "ayah", &qs_a) == 1) {
-            int has_e = ep_query_param_u64(query_str, "ayah_end", &qs_e);
-            if (has_e != 1) qs_e = qs_a;
+        } else if (s_rc == 1 && a_rc == 1) {
+            if (e_rc == 0) qs_e = qs_a;
             if (qs_s == 0ULL || qs_s > 114ULL || qs_a == 0ULL || qs_a > 286ULL ||
                 qs_e < qs_a || qs_e > 286ULL || (qs_e - qs_a) >= 20ULL) {
                 return ep_resp_err(out, 400, "Bad Request", "invalid_request_error",
@@ -2758,12 +2779,13 @@ int q4_v8_ep_handle_quran_lookup(q4_v8_endpoints_t *ep,
         q4_quran_surah_meta_t sm;
         memset(&sm, 0, sizeof(sm));
         bool has_sm = (q4_quran_db_get_surah(ep->quran_db, surah, &sm) == 0);
-        q4_quran_ayah_view_t first_v;
-        if (q4_quran_db_lookup_ayah(ep->quran_db, surah, ayah_s, &first_v) != 0) {
+        q4_quran_ayah_view_t first_v, last_v;
+        if (q4_quran_db_lookup_ayah(ep->quran_db, surah, ayah_s, &first_v) != 0 ||
+            q4_quran_db_lookup_ayah(ep->quran_db, surah, ayah_e, &last_v) != 0) {
             pthread_rwlock_unlock(&ep->quran_rwlock);
             free(search_q);
             return ep_resp_err(out, 404, "Not Found", "not_found_error",
-                               "ayah_not_found", "Requested surah:ayah not found in canonical pack");
+                               "ayah_not_found", "Requested surah:ayah range not found in canonical pack");
         }
 
         char hdr[320];
@@ -2817,10 +2839,11 @@ int q4_v8_ep_handle_quran_lookup(q4_v8_endpoints_t *ep,
         char hm[64];
         int mn = snprintf(hm, sizeof(hm), ",\"hit_count\":%zu,\"hits\":[", nh);
         if (mn > 0 && (size_t)mn < sizeof(hm)) ep_sbuf_append(&b, hm, (size_t)mn);
+        size_t emitted_hits = 0u;
         for (size_t i = 0u; i < nh && !b.oom; i++) {
             q4_quran_ayah_view_t av;
             if (q4_quran_db_lookup_ayah(ep->quran_db, hits[i].surah, hits[i].ayah, &av) != 0) continue;
-            if (i > 0u) ep_sbuf_append(&b, ",", 1u);
+            if (emitted_hits > 0u) ep_sbuf_append(&b, ",", 1u);
             double sc = isfinite(hits[i].score) ? (double)hits[i].score : 0.0;
             char item[192];
             int in = snprintf(item, sizeof(item),
@@ -2832,6 +2855,7 @@ int q4_v8_ep_handle_quran_lookup(q4_v8_endpoints_t *ep,
             if (in > 0 && (size_t)in < sizeof(item)) ep_sbuf_append(&b, item, (size_t)in);
             ep_sbuf_json_utf8(&b, av.text, av.text_len);
             ep_sbuf_append(&b, "}", 1u);
+            emitted_hits++;
         }
         ep_sbuf_puts(&b, "]}");
         pthread_rwlock_unlock(&ep->quran_rwlock);
