@@ -64,6 +64,8 @@ DEFAULT_DEEPCONF_TAU_HIGH = -0.35
 DEFAULT_DEEPCONF_WINDOW = 32
 DEFAULT_THERMAL_CAP_C = 72.0
 DEFAULT_SANDBOX_TIMEOUT_S = 3.0
+DEFAULT_COMPILE_TIMEOUT_S = 20.0
+DEFAULT_COMPILE_MEM_LIMIT_MB = 1536
 DEFAULT_SANDBOX_MAX_OUTPUT_BYTES = 256 * 1024
 DEFAULT_BASE_SEED = 2026
 
@@ -662,8 +664,13 @@ class LocalSandboxVerifier:
         python_exe: str | None = None,
         c_compiler: str | None = None,
         allow_unisolated_c11: bool = False,
+        compile_timeout_s: float | None = None,
     ) -> None:
         self.timeout_s = max(0.2, float(timeout_s))
+        self.compile_timeout_s = max(
+            self.timeout_s,
+            DEFAULT_COMPILE_TIMEOUT_S if compile_timeout_s is None else float(compile_timeout_s),
+        )
         self.mem_limit_mb = max(64, int(mem_limit_mb))
         self.max_feedback_tokens = max_feedback_tokens
         self.max_output_bytes = max(4096, int(max_output_bytes))
@@ -686,7 +693,7 @@ class LocalSandboxVerifier:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
+                timeout=5.0,
             )
             self._unshare_works = (probe.returncode == 0)
         except Exception:
@@ -730,18 +737,28 @@ class LocalSandboxVerifier:
             env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         return env
 
-    def _make_preexec(self, *, restrict_nproc: bool = True) -> Callable[[], None] | None:
+    def _make_preexec(
+        self,
+        *,
+        restrict_nproc: bool = True,
+        timeout_s: float | None = None,
+        mem_limit_mb: int | None = None,
+        nofile_limit: int = 64,
+        fsize_limit_bytes: int = 4 * 1024 * 1024,
+    ) -> Callable[[], None] | None:
         if _posix_resource is None or os.name != "posix":
             return None
-        cpu_s = max(1, int(math.ceil(self.timeout_s)))
-        mem_b = self.mem_limit_mb * 1024 * 1024
+        eff_timeout = self.timeout_s if timeout_s is None else max(0.2, float(timeout_s))
+        eff_mem_mb = self.mem_limit_mb if mem_limit_mb is None else max(64, int(mem_limit_mb))
+        cpu_s = max(1, int(math.ceil(eff_timeout)))
+        mem_b = eff_mem_mb * 1024 * 1024
 
         def _apply_limits() -> None:
             os.setsid()
             limits: list[tuple[str, tuple[int, int]]] = [
                 ("RLIMIT_CPU", (cpu_s, cpu_s + 1)),
-                ("RLIMIT_FSIZE", (4 * 1024 * 1024, 4 * 1024 * 1024)),
-                ("RLIMIT_NOFILE", (64, 64)),
+                ("RLIMIT_FSIZE", (fsize_limit_bytes, fsize_limit_bytes)),
+                ("RLIMIT_NOFILE", (nofile_limit, nofile_limit)),
             ]
             if restrict_nproc:
                 limits.append(("RLIMIT_NPROC", (64, 64)))
@@ -759,7 +776,11 @@ class LocalSandboxVerifier:
             rlim_as = getattr(_posix_resource, "RLIMIT_AS", None)
             if rlim_as is not None:
                 try:
-                    _posix_resource.setrlimit(rlim_as, (mem_b, mem_b))
+                    cur_soft, cur_hard = _posix_resource.getrlimit(rlim_as)
+                    new_soft = min(mem_b, cur_hard) if cur_hard != _posix_resource.RLIM_INFINITY else mem_b
+                    new_hard = min(mem_b, cur_hard) if cur_hard != _posix_resource.RLIM_INFINITY else mem_b
+                    if new_soft > 0 and new_hard >= new_soft:
+                        _posix_resource.setrlimit(rlim_as, (new_soft, new_hard))
                 except (OSError, ValueError):
                     pass
 
@@ -772,10 +793,21 @@ class LocalSandboxVerifier:
         *,
         stdin_data: bytes | None = None,
         restrict_nproc: bool = True,
+        timeout_s: float | None = None,
+        mem_limit_mb: int | None = None,
+        nofile_limit: int = 64,
+        fsize_limit_bytes: int = 4 * 1024 * 1024,
     ) -> tuple[int, bool, float, str, str]:
         """Run subprocess with bounded stdout/stderr buffering and process-group timeout kill."""
         t0 = time.perf_counter()
-        preexec = self._make_preexec(restrict_nproc=restrict_nproc)
+        eff_timeout = self.timeout_s if timeout_s is None else max(0.2, float(timeout_s))
+        preexec = self._make_preexec(
+            restrict_nproc=restrict_nproc,
+            timeout_s=eff_timeout,
+            mem_limit_mb=mem_limit_mb,
+            nofile_limit=nofile_limit,
+            fsize_limit_bytes=fsize_limit_bytes,
+        )
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -828,7 +860,7 @@ class LocalSandboxVerifier:
 
         timed_out = False
         try:
-            rc = proc.wait(timeout=self.timeout_s)
+            rc = proc.wait(timeout=eff_timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             if os.name == "posix":
@@ -960,15 +992,28 @@ class LocalSandboxVerifier:
             fh.write(code.rstrip() + "\n")
 
         t0 = time.perf_counter()
+        # Separate host C11 compiler budget from the tight untrusted runtime timeout
+        # so cold toolchain loads (e.g. LLVM libLLVM+libclang-cpp on ephemeral cloud
+        # disks) do not SIGKILL compilation while untrusted execution keeps strict caps.
+        compile_kwargs: dict[str, Any] = {
+            "restrict_nproc": False,
+            "timeout_s": self.compile_timeout_s,
+            "mem_limit_mb": max(self.mem_limit_mb, DEFAULT_COMPILE_MEM_LIMIT_MB),
+            "nofile_limit": 256,
+            "fsize_limit_bytes": 32 * 1024 * 1024,
+        }
         # Step 1: Compile candidate alone to inspect ELF sections for .init_array/.ctors
         rc, timed_out, _, c_out, c_err = self._run_cmd(
             [self.c_compiler, "-std=c11", "-O1", "-Wall", "-c", cand_only_path, "-o", cand_only_obj],
             cwd=tmpdir,
-            restrict_nproc=False,
+            **compile_kwargs,
         )
         if rc != 0 or timed_out:
             wall = time.perf_counter() - t0
-            raw_fb = f"CompileError (rc={rc}):\n{c_err.strip() or c_out.strip()}"
+            if timed_out:
+                raw_fb = f"CompileTimeoutExpired: C11 compiler exceeded {self.compile_timeout_s:.1f}s limit."
+            else:
+                raw_fb = f"CompileError (rc={rc}):\n{c_err.strip() or c_out.strip()}"
             return SandboxResult(
                 passed=False,
                 language="c",
@@ -1049,10 +1094,13 @@ class LocalSandboxVerifier:
             [self.c_compiler, "-std=c11", "-O1", "-Wall", "-c", main_path, "-o", main_obj],
             [self.c_compiler, "-std=c11", "-O1", tests_obj, main_obj, "-o", bin_path, "-lm"],
         ):
-            rc, timed_out, _, c_out, c_err = self._run_cmd(cc_cmd, cwd=tmpdir, restrict_nproc=False)
+            rc, timed_out, _, c_out, c_err = self._run_cmd(cc_cmd, cwd=tmpdir, **compile_kwargs)
             if rc != 0 or timed_out:
                 wall = time.perf_counter() - t0
-                raw_fb = f"CompileError (rc={rc}):\n{c_err.strip() or c_out.strip()}"
+                if timed_out:
+                    raw_fb = f"CompileTimeoutExpired: C11 compiler exceeded {self.compile_timeout_s:.1f}s limit."
+                else:
+                    raw_fb = f"CompileError (rc={rc}):\n{c_err.strip() or c_out.strip()}"
                 return SandboxResult(
                     passed=False,
                     language="c",

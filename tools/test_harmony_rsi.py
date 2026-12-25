@@ -354,13 +354,17 @@ class TestHarmonyRSI(unittest.TestCase):
         self.assertLess(res_to.wall_s, 2.5)
 
         # Verify stripped environment isolates arbitrary caller env vars
+        sb_env = hrsi.LocalSandboxVerifier(timeout_s=3.0)
         os.environ["HARMONY_TEST_CANARY_SECRET"] = "must_not_leak"
         try:
-            res_env = sb.verify(
+            res_env = sb_env.verify(
                 "import os\nassert 'HARMONY_TEST_CANARY_SECRET' not in os.environ\n",
                 language="python",
             )
-            self.assertTrue(res_env.passed, msg=res_env.stderr)
+            self.assertTrue(
+                res_env.passed,
+                msg=f"rc={res_env.exit_code} timed_out={res_env.timed_out} fb={res_env.feedback_summary!r} stderr={res_env.stderr!r}",
+            )
         finally:
             os.environ.pop("HARMONY_TEST_CANARY_SECRET", None)
 
@@ -479,7 +483,7 @@ class TestHarmonyRSI(unittest.TestCase):
             )
             self.assertFalse(r_c_bypass.passed)
 
-            # C11 direct _exit(0) inside answer() MUST also fail
+            # C11 direct _exit(0) inside answer() MUST also fail (not via compile timeout)
             r_c_exit = sb.verify(
                 "#include <unistd.h>\n"
                 "int answer(void) { _exit(0); return 0; }\n",
@@ -487,15 +491,52 @@ class TestHarmonyRSI(unittest.TestCase):
                 "#include <assert.h>\nint main(void) { assert(answer() == 42); return 0; }\n",
             )
             self.assertFalse(r_c_exit.passed)
+            self.assertFalse(
+                r_c_exit.timed_out,
+                msg=f"C11 _exit(0) check timed out instead of rejecting bypass: {r_c_exit.feedback_summary!r}",
+            )
 
             # Valid C11 passes when OS isolation is available (Linux/WSL unshare/bwrap)
             if os.name == "posix" and (sb._bwrap or sb._can_use_unshare()):
+                self.assertIn("SandboxIntegrityError", r_c_exit.feedback_summary)
                 r_c_ok = sb.verify(
                     "int answer(void) { return 42; }\n",
                     "c",
                     "#include <assert.h>\nint main(void) { assert(answer() == 42); return 0; }\n",
                 )
-                self.assertTrue(r_c_ok.passed, msg=r_c_ok.stderr)
+                self.assertTrue(
+                    r_c_ok.passed,
+                    msg=(
+                        f"rc={r_c_ok.exit_code} timed_out={r_c_ok.timed_out} "
+                        f"wall={r_c_ok.wall_s}s fb={r_c_ok.feedback_summary!r} "
+                        f"stderr={r_c_ok.stderr!r}"
+                    ),
+                )
+
+                # Compiler budget must stay decoupled from tight runtime timeout_s,
+                # while untrusted C11 binary execution still enforces timeout_s strictly.
+                sb_c_tight = hrsi.LocalSandboxVerifier(timeout_s=0.4)
+                r_c_fast = sb_c_tight.verify(
+                    "int answer(void) { return 42; }\n",
+                    "c",
+                    "#include <assert.h>\nint main(void) { assert(answer() == 42); return 0; }\n",
+                )
+                self.assertTrue(
+                    r_c_fast.passed,
+                    msg=(
+                        f"Tight runtime timeout_s=0.4 should not kill C11 compiler: "
+                        f"rc={r_c_fast.exit_code} timed_out={r_c_fast.timed_out} "
+                        f"fb={r_c_fast.feedback_summary!r} stderr={r_c_fast.stderr!r}"
+                    ),
+                )
+                r_c_loop = sb_c_tight.verify(
+                    "int answer(void) { volatile int x = 0; while (1) { x++; } return x; }\n",
+                    "c",
+                    "#include <assert.h>\nint main(void) { assert(answer() == 42); return 0; }\n",
+                )
+                self.assertFalse(r_c_loop.passed)
+                self.assertTrue(r_c_loop.timed_out, msg=r_c_loop.feedback_summary)
+                self.assertIn("TimeoutExpired: C11 binary exceeded", r_c_loop.feedback_summary)
 
         # 6. max_rollouts=1 must NOT falsely claim early_stopped=True
         with _MockHarmonyServer() as srv:
