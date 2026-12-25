@@ -638,7 +638,7 @@ size_t q4_sam_indexed_len(const q4_sam_t *s) {
 
 bool q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_t min_repeats) {
     if (!gen_toks || min_repeats < 2u) return false;
-    for (size_t pat = 4u; pat <= 32u; pat++) {
+    for (size_t pat = 4u; pat <= 64u; pat++) {
         size_t need = pat * (size_t)min_repeats;
         if (n_gen < need) break;
         const int32_t *tail = gen_toks + (n_gen - pat);
@@ -651,6 +651,32 @@ bool q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_t min
             }
         }
         if (match) return true;
+    }
+    return false;
+}
+
+bool q4_post_think_loop_triggered(const int32_t *post_toks, size_t n_post, uint32_t min_repeats) {
+    if (!post_toks || min_repeats < 2u) return false;
+    if (q4_loop_guard_triggered(post_toks, n_post, min_repeats)) return true;
+    /* BUG-7 (QwenLM/Qwen4#34): Non-overlapping 32-gram stagnation (>= 4 total hits inside
+     * trailing 512 post-think tokens) catches alternating paragraph loops where 1 token varies. */
+    const size_t gram = 32u;
+    if (n_post < 4u * gram) return false;
+    const size_t win_start = (n_post > 512u) ? (n_post - 512u) : 0u;
+    const int32_t *tail    = post_toks + (n_post - gram);
+    const size_t limit     = n_post - 2u * gram;
+    uint32_t prior_hits    = 0u;
+    size_t j = win_start;
+    while (j <= limit) {
+        if (post_toks[j] == tail[0] &&
+            post_toks[j + gram - 1u] == tail[gram - 1u] &&
+            memcmp(post_toks + j, tail, gram * sizeof(int32_t)) == 0) {
+            prior_hits++;
+            if (prior_hits >= 3u) return true; /* >= 4 total non-overlapping occurrences */
+            j += gram;
+        } else {
+            j++;
+        }
     }
     return false;
 }
@@ -2428,15 +2454,36 @@ bool q4_think_loop_escape_triggered(const int32_t *think_toks, size_t n_think) {
     return false;
 }
 
-int q4_tree_extract_winning_path_ex(const q4_spec_tree_t *tree,
-                                    const int32_t *target_argmax,
-                                    uint32_t max_draft_accept,
-                                    bool in_think,
-                                    bool think_eos_ban,
-                                    int32_t think_close_id,
-                                    q4_tree_is_stop_fn is_stop_fn,
-                                    void *is_stop_user,
-                                    q4_tree_win_path_t *out) {
+static bool spec_id_in_list(int32_t tid, const int32_t *ids, size_t n_ids) {
+    if (!ids || tid < 0) return false;
+    for (size_t i = 0u; i < n_ids; i++) {
+        if (ids[i] >= 0 && ids[i] == tid) return true;
+    }
+    return false;
+}
+
+static bool spec_is_think_banned_tok(const q4_tokenizer_t *tok,
+                                     int32_t tid,
+                                     bool ignore_eos,
+                                     int32_t tool_open_id,
+                                     int32_t tool_close_id) {
+    if (!ignore_eos && tok && q4_tok_is_stop(tok, tid)) return true;
+    if (tool_open_id >= 0 && tid == tool_open_id) return true;
+    if (tool_close_id >= 0 && tid == tool_close_id) return true;
+    return false;
+}
+
+int q4_tree_extract_winning_path_ex2(const q4_spec_tree_t *tree,
+                                     const int32_t *target_argmax,
+                                     uint32_t max_draft_accept,
+                                     bool in_think,
+                                     bool think_eos_ban,
+                                     int32_t think_close_id,
+                                     const int32_t *think_ban_ids,
+                                     size_t n_think_ban,
+                                     q4_tree_is_stop_fn is_stop_fn,
+                                     void *is_stop_user,
+                                     q4_tree_win_path_t *out) {
     if (!tree || !target_argmax || !out || !q4_tree_validate_general(tree)) return -1;
     memset(out, 0, sizeof(*out));
     out->win_path[0] = 0u;
@@ -2447,8 +2494,9 @@ int q4_tree_extract_winning_path_ex(const q4_spec_tree_t *tree,
     uint32_t curr = 0u;
     while (out->n_accepted < max_draft_accept) {
         int32_t pred = target_argmax[curr];
-        if (cur_in_think && think_eos_ban && is_stop_fn && is_stop_fn(is_stop_user, pred) &&
-            think_close_id >= 0) {
+        if (cur_in_think && think_eos_ban && think_close_id >= 0 &&
+            ((is_stop_fn && is_stop_fn(is_stop_user, pred)) ||
+             spec_id_in_list(pred, think_ban_ids, n_think_ban))) {
             pred = think_close_id;
         }
         uint32_t matched = Q4_TREE_MAX_NODES;
@@ -2476,12 +2524,27 @@ int q4_tree_extract_winning_path_ex(const q4_spec_tree_t *tree,
         curr = matched;
     }
     int32_t bonus = target_argmax[curr];
-    if (cur_in_think && think_eos_ban && is_stop_fn && is_stop_fn(is_stop_user, bonus) &&
-        think_close_id >= 0) {
+    if (cur_in_think && think_eos_ban && think_close_id >= 0 &&
+        ((is_stop_fn && is_stop_fn(is_stop_user, bonus)) ||
+         spec_id_in_list(bonus, think_ban_ids, n_think_ban))) {
         bonus = think_close_id;
     }
     out->next_tok = bonus;
     return 0;
+}
+
+int q4_tree_extract_winning_path_ex(const q4_spec_tree_t *tree,
+                                    const int32_t *target_argmax,
+                                    uint32_t max_draft_accept,
+                                    bool in_think,
+                                    bool think_eos_ban,
+                                    int32_t think_close_id,
+                                    q4_tree_is_stop_fn is_stop_fn,
+                                    void *is_stop_user,
+                                    q4_tree_win_path_t *out) {
+    return q4_tree_extract_winning_path_ex2(tree, target_argmax, max_draft_accept,
+                                            in_think, think_eos_ban, think_close_id,
+                                            NULL, 0u, is_stop_fn, is_stop_user, out);
 }
 
 int q4_tree_extract_winning_path(const q4_spec_tree_t *tree,
@@ -3022,6 +3085,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
     q4_think_stream_t tstream;
     q4_think_stream_init(&tstream, tok, gp.think_effort);
+    q4_think_stream_set_auto_close_on_tool(&tstream, gp.think_eos_ban);
 
     q4_turn_timings_t tm;
     memset(&tm, 0, sizeof(tm));
@@ -3190,6 +3254,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_pred_carry_init(&pred_carry);
     q4_sys_info_t init_sys;
     q4_read_sys_info(&init_sys);
+    /* Harmony V7 8 GB AL-Gated Adaptive K in {8, 4, 2, 1} UFS-spill controller
+     * (strictly NO-OP / K=8 unchanged on 16 GB full-resident runs!) */
+    q4_8gb_adapt_k_cfg_t adapt_8gb_cfg;
+    q4_8gb_adapt_k_cfg_default(&adapt_8gb_cfg);
+    adapt_8gb_cfg.ram_budget_mb    = q4_engine_ram_budget_mb(eng);
+    adapt_8gb_cfg.mem_total_mb     = init_sys.mem_total_mb;
+    adapt_8gb_cfg.has_expert_spill = q4_engine_is_ufs_spill_mode(eng);
+    adapt_8gb_cfg.full_resident    = !adapt_8gb_cfg.has_expert_spill;
+    q4_8gb_adapt_k_t adapt_8gb;
+    q4_8gb_adapt_k_init(&adapt_8gb, &adapt_8gb_cfg);
     /* v2.1 W4B-2: Opt-in zero-allocation JSON / CUA Action-FSM grammar sampler (default OFF = 0 overhead!) */
     q4_grammar_fsm_t *fsm = (gp.grammar_mode != Q4_GRAMMAR_OFF && tok)
                           ? q4_grammar_fsm_create(tok, gp.grammar_mode, gp.think_effort != Q4_THINK_OFF)
@@ -3554,13 +3628,21 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_sample_params_t draft_sample;
     q4_spec_make_draft_sample(&gp.sample, gp.draft_temp_scale, gp.draft_temp_scale_set, &draft_sample);
 
-    /* #1693: Initialize thinking-control state BEFORE Token 0 so think_eos_ban & soft landing apply uniformly */
+    /* #1693 + BUG-5 (QwenLM/Qwen4#26 Shape T): Initialize thinking-control state BEFORE Token 0
+     * so think_eos_ban (blocking EOS AND real special token 248058/248059 inside <think>) &
+     * soft landing apply uniformly across prefill, K=1, linear verify, and tree verify. */
     uint32_t think_toks = 0u;
     bool in_think = (gp.think_effort != Q4_THINK_OFF);
+    uint32_t post_think_start_gen = 0u;
+    bool post_think_started = !in_think;
     bool last_think_sent_end = false;
     int32_t think_close_id = tok ? q4_tok_special_id(tok, "</think>") : -1;
     if (think_close_id < 0) think_close_id = (int32_t)Q4_TOK_THINK_CLOSE;
-    int32_t think_eos_ids[4];
+    int32_t tool_open_id  = tok ? q4_tok_special_id(tok, "<tool_call>")  : -1;
+    int32_t tool_close_id = tok ? q4_tok_special_id(tok, "</tool_call>") : -1;
+    if (tool_open_id  < 0 && vocab > Q4_TOK_TOOL_CALL_START) tool_open_id  = (int32_t)Q4_TOK_TOOL_CALL_START;
+    if (tool_close_id < 0 && vocab > Q4_TOK_TOOL_CALL_END)   tool_close_id = (int32_t)Q4_TOK_TOOL_CALL_END;
+    int32_t think_eos_ids[8];
     size_t n_think_eos = 0u;
     {
         const int32_t cand_eos[5] = {
@@ -3578,7 +3660,19 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             for (size_t ei = 0u; ei < n_think_eos; ei++) {
                 if (think_eos_ids[ei] == id) { dup = true; break; }
             }
-            if (!dup && n_think_eos < 4u) think_eos_ids[n_think_eos++] = id;
+            if (!dup && n_think_eos < 6u) think_eos_ids[n_think_eos++] = id;
+        }
+        /* BUG-5 (QwenLM/Qwen4#26 Shape T): ban special control tokens 248058/248059 inside <think>
+         * (prose "<tool_call>" uses regular BPE tokens and is unaffected). */
+        const int32_t cand_tool[2] = { tool_open_id, tool_close_id };
+        for (size_t ti = 0u; ti < 2u; ti++) {
+            int32_t id = cand_tool[ti];
+            if (id < 0 || (uint32_t)id >= vocab) continue;
+            bool dup = false;
+            for (size_t ei = 0u; ei < n_think_eos; ei++) {
+                if (think_eos_ids[ei] == id) { dup = true; break; }
+            }
+            if (!dup && n_think_eos < 8u) think_eos_ids[n_think_eos++] = id;
         }
     }
 
@@ -3586,7 +3680,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     int32_t cur_tok = 0;
     if (prefill_got_inline_tok) {
         cur_tok = prefill_inline_tok;
-        if (in_think && gp.think_eos_ban && !gp.ignore_eos && q4_tok_is_stop(tok, cur_tok) &&
+        if (in_think && gp.think_eos_ban &&
+            spec_is_think_banned_tok(tok, cur_tok, gp.ignore_eos, tool_open_id, tool_close_id) &&
             think_close_id >= 0 && (uint32_t)think_close_id < vocab) {
             cur_tok = think_close_id;
         }
@@ -3648,7 +3743,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         n_gen++; \
         size_t _dlen = 0; \
         int _kind = q4_think_stream_push(&tstream, tok, _tid, delta_buf, sizeof(delta_buf), &_dlen); \
-        if (_tid == think_close_id || _kind == 2) { in_think = false; last_think_sent_end = false; } \
+        if (_tid == think_close_id || _kind == 2) { \
+            in_think = false; last_think_sent_end = false; \
+            if (!post_think_started) { \
+                post_think_started = true; \
+                post_think_start_gen = (_tid == think_close_id) ? n_gen : (n_gen - 1u); \
+            } \
+        } \
         else if (_kind == 1) { think_toks++; if (_dlen > 0u) last_think_sent_end = spec_text_ends_sentence(delta_buf, _dlen); } \
         (void)q4_tlb_push_token(&tlb, _tid, _kind); \
         if (gp.num_stop_strs > 0 && _kind == 2 && _dlen > 0) { \
@@ -3697,6 +3798,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             q4_loop_guard_triggered(hist + n_prompt, n_gen, gp.loop_guard)) { \
             reason = Q4_FINISH_STOP; finished = true; break; \
         } \
+        if (gp.post_think_loop_guard >= 2u && !in_think && post_think_started && \
+            n_gen > post_think_start_gen && \
+            q4_post_think_loop_triggered(hist + n_prompt + post_think_start_gen, \
+                                         n_gen - post_think_start_gen, \
+                                         gp.post_think_loop_guard)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
         if (n_gen >= (uint32_t)gp.max_tokens) { \
             reason = Q4_FINISH_LENGTH; finished = true; break; \
         } \
@@ -3723,12 +3831,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         /* Select mode and draft length for this step */
         uint32_t dn = 0;
         double cur_hit_pct = 0.0;
-        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram || gp.draft_adaptive) &&
+        double adapt_8gb_hit_pct = -1.0; /* < 0.0 = no telemetry; 0.0 = genuine 100% UFS miss */
+        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram ||
+             gp.draft_adaptive || adapt_8gb.ufs_spill_active) &&
             q4_engine_ecache(eng)) {
             q4_expert_cache_stats_t ecs;
             q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
             if (ecs.turn_lookups > 0) {
-                cur_hit_pct = (ecs.turn_hit_rate_pct > 0.0) ? ecs.turn_hit_rate_pct : 1e-6;
+                cur_hit_pct       = (ecs.turn_hit_rate_pct > 0.0) ? ecs.turn_hit_rate_pct : 1e-6;
+                adapt_8gb_hit_pct = ecs.turn_hit_rate_pct;
             }
             /* #1630 EG-A8 (unsloth#24543): Track recent per-step delta MoE cache hit rate for
              * --spec auto Disk-Spill Stand-Down (0 change when --spec dflash2 forced or >=70%). */
@@ -3901,6 +4012,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 moe_budget.budget_trims++;
             }
         }
+        /* Harmony V7 8 GB AL-Gated Adaptive K in {8, 4, 2, 1} UFS-spill guard
+         * (active ONLY in UFS-spill / <= 8 GB budget mode; 100% untouched on 16 GB full-resident!) */
+        if (adapt_8gb.ufs_spill_active && dn > 0u && gp.draft_n == 0 &&
+            (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
+            dn = q4_8gb_adapt_k_cap_draft_n(&adapt_8gb, adapt_8gb_hit_pct, dn);
+        }
 
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
             pf_df2_valid     = false;
@@ -3925,6 +4042,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (gp.draft_adaptive) {
                 q4_hazard_k_guard_record(&hazard_guard, q4_hazard_k_occ_bucket(cur_hit_pct), 0u, 0u, k1_ms);
             }
+            if (adapt_8gb.ufs_spill_active &&
+                (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_DFLY2 || gp.spec_mode == Q4_SPEC_AUTO)) {
+                q4_8gb_adapt_k_observe_ar_step(&adapt_8gb, adapt_8gb_hit_pct);
+            }
             if (gp.spec_mode == Q4_SPEC_AUTO) {
                 if (hw->has_dflash2 && !scost.df_disabled &&
                     !(hw->has_dfly2 && pos >= Q4_DFLY2_AUTO_CROSSOVER_POS)) {
@@ -3946,7 +4067,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 cur_tok = gp.forced_post_think_ids[forced_pt_idx++];
             } else if (used_k1_inline) {
                 cur_tok = k1_inline_tok;
-                if (in_think && gp.think_eos_ban && !gp.ignore_eos && q4_tok_is_stop(tok, cur_tok) &&
+                if (in_think && gp.think_eos_ban &&
+                    spec_is_think_banned_tok(tok, cur_tok, gp.ignore_eos, tool_open_id, tool_close_id) &&
                     think_close_id >= 0 && (uint32_t)think_close_id < vocab) {
                     cur_tok = think_close_id;
                 }
@@ -4608,7 +4730,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             spec_steps++;
             if (used_fb_inline) {
                 cur_tok = fb_inline_tok;
-                if (in_think && gp.think_eos_ban && !gp.ignore_eos && q4_tok_is_stop(tok, cur_tok) &&
+                if (in_think && gp.think_eos_ban &&
+                    spec_is_think_banned_tok(tok, cur_tok, gp.ignore_eos, tool_open_id, tool_close_id) &&
                     think_close_id >= 0 && (uint32_t)think_close_id < vocab) {
                     cur_tok = think_close_id;
                 }
@@ -4723,12 +4846,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                                gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
                                                                (void *)tok, &tree_win);
             } else {
-                tw_rc = q4_tree_extract_winning_path_ex(&step_tree, ver_greedy_toks, rem,
-                                                        in_think, gp.think_eos_ban,
-                                                        (think_close_id >= 0 && (uint32_t)think_close_id < vocab)
-                                                            ? think_close_id : -1,
-                                                        gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
-                                                        (void *)tok, &tree_win);
+                const int32_t tree_tool_bans[2] = { tool_open_id, tool_close_id };
+                tw_rc = q4_tree_extract_winning_path_ex2(&step_tree, ver_greedy_toks, rem,
+                                                         in_think, gp.think_eos_ban,
+                                                         (think_close_id >= 0 && (uint32_t)think_close_id < vocab)
+                                                             ? think_close_id : -1,
+                                                         tree_tool_bans, 2u,
+                                                         gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
+                                                         (void *)tok, &tree_win);
             }
             if (tw_rc != 0) {
                 reason = Q4_FINISH_ERROR; break;
@@ -4749,7 +4874,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             for (uint32_t d = 0; d < actual_dn; d++) {
                 if (ver_greedy_inline) {
                     int32_t targ = ver_greedy_toks[d];
-                    if (ver_in_think && gp.think_eos_ban && !gp.ignore_eos && q4_tok_is_stop(tok, targ) &&
+                    if (ver_in_think && gp.think_eos_ban &&
+                        spec_is_think_banned_tok(tok, targ, gp.ignore_eos, tool_open_id, tool_close_id) &&
                         think_close_id >= 0 && (uint32_t)think_close_id < vocab) {
                         targ = think_close_id;
                     }
@@ -4847,7 +4973,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 /* All `actual_dn` draft tokens accepted -> sample bonus token from slot `actual_dn`! */
                 if (ver_greedy_inline) {
                     next_tok = ver_greedy_toks[actual_dn];
-                    if (ver_in_think && gp.think_eos_ban && !gp.ignore_eos && q4_tok_is_stop(tok, next_tok) &&
+                    if (ver_in_think && gp.think_eos_ban &&
+                        spec_is_think_banned_tok(tok, next_tok, gp.ignore_eos, tool_open_id, tool_close_id) &&
                         think_close_id >= 0 && (uint32_t)think_close_id < vocab) {
                         next_tok = think_close_id;
                     }
@@ -4975,12 +5102,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         q4_spec_mode_t nmode = Q4_SPEC_OFF;
                         uint32_t nd = 0u;
                         double next_hit_pct = cur_hit_pct;
-                        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || gp.draft_adaptive) &&
+                        double next_adapt_hit_pct = adapt_8gb_hit_pct;
+                        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec ||
+                             gp.draft_adaptive || adapt_8gb.ufs_spill_active) &&
                             q4_engine_ecache(eng)) {
                             q4_expert_cache_stats_t necs;
                             q4_ecache_get_stats(q4_engine_ecache(eng), &necs);
                             if (necs.turn_lookups > 0) {
-                                next_hit_pct = (necs.turn_hit_rate_pct > 0.0) ? necs.turn_hit_rate_pct : 1e-6;
+                                next_hit_pct       = (necs.turn_hit_rate_pct > 0.0) ? necs.turn_hit_rate_pct : 1e-6;
+                                next_adapt_hit_pct = necs.turn_hit_rate_pct;
                             }
                         }
                         uint32_t max_ctx = q4_engine_max_context(eng);
@@ -5031,6 +5161,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                             }
                             if (use_dspark && nd > 0u) {
                                 nd = q4_adapt_spec_cap_draft_n(&adapt_ctrl, nd);
+                            }
+                            if (adapt_8gb.ufs_spill_active && nd > 0u && gp.draft_n == 0) {
+                                q4_8gb_adapt_k_t tmp_adapt_8gb = adapt_8gb;
+                                if (!used_ngram && !used_tier0 &&
+                                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
+                                    (void)q4_8gb_adapt_k_observe_step(&tmp_adapt_8gb, actual_dn, accepted, adapt_8gb_hit_pct);
+                                }
+                                nd = q4_8gb_adapt_k_cap_draft_n(&tmp_adapt_8gb, next_adapt_hit_pct, nd);
                             }
                             /* Check whether SAM will skip DFlash2 on the next step */
                             if (nd > 0u && gp.ngram_first && greedy) {
@@ -5186,6 +5324,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 }
                 if (cur_mode == Q4_SPEC_DFLASH2) {
                     q4_sam_ev_gate_record_df2(&sam_ev_gate, accepted, step_draft_ms + step_ver_ms);
+                }
+                if (adapt_8gb.ufs_spill_active &&
+                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
+                    (void)q4_8gb_adapt_k_observe_step(&adapt_8gb, actual_dn, accepted, adapt_8gb_hit_pct);
                 }
                 if (gp.spec_mode == Q4_SPEC_AUTO) {
                     q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);
