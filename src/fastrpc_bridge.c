@@ -54,6 +54,7 @@
 #endif
 #if defined(__ANDROID__)
 #include <malloc.h>
+#include <sys/system_properties.h>
 #endif
 
 #if defined(__linux__) && defined(__has_include)
@@ -441,19 +442,21 @@ static double read_thermal_c(void) {
     return best;
 }
 
-int q4_parse_meminfo_buf(const char *buf,
-                         double *out_mem_total_mb,
-                         double *out_mem_avail_mb,
-                         double *out_swap_total_mb,
-                         double *out_cached_mb) {
+int q4_parse_meminfo_buf_ex(const char *buf,
+                            double *out_mem_total_mb,
+                            double *out_mem_avail_mb,
+                            double *out_swap_total_mb,
+                            double *out_swap_free_mb,
+                            double *out_cached_mb) {
     if (out_mem_total_mb)  *out_mem_total_mb  = 0.0;
     if (out_mem_avail_mb)  *out_mem_avail_mb  = 0.0;
     if (out_swap_total_mb) *out_swap_total_mb = 0.0;
+    if (out_swap_free_mb)  *out_swap_free_mb  = 0.0;
     if (out_cached_mb)     *out_cached_mb     = 0.0;
     if (!buf) return -1;
 
     int matched = 0;
-    bool got_mt = false, got_ma = false, got_st = false, got_ca = false;
+    bool got_mt = false, got_ma = false, got_st = false, got_sf = false, got_ca = false;
     const char *p = buf;
     while (*p) {
         const char *nl = strchr(p, '\n');
@@ -466,6 +469,8 @@ int q4_parse_meminfo_buf(const char *buf,
             dst = out_mem_avail_mb; klen = 13u; got_ma = true; matched++;
         } else if (!got_st && llen > 10u && strncmp(p, "SwapTotal:", 10u) == 0) {
             dst = out_swap_total_mb; klen = 10u; got_st = true; matched++;
+        } else if (!got_sf && out_swap_free_mb != NULL && llen > 9u && strncmp(p, "SwapFree:", 9u) == 0) {
+            dst = out_swap_free_mb; klen = 9u; got_sf = true; matched++;
         } else if (!got_ca && llen > 7u && strncmp(p, "Cached:", 7u) == 0) {
             dst = out_cached_mb; klen = 7u; got_ca = true; matched++;
         }
@@ -477,11 +482,24 @@ int q4_parse_meminfo_buf(const char *buf,
                 *dst = strtod(q, NULL) / 1024.0;
             }
         }
-        if (got_mt && got_ma && got_st && got_ca) break;
+        if (got_mt && got_ma && got_st && got_ca && (out_swap_free_mb == NULL || got_sf)) break;
         if (!nl) break;
         p = nl + 1;
     }
     return matched;
+}
+
+int q4_parse_meminfo_buf(const char *buf,
+                         double *out_mem_total_mb,
+                         double *out_mem_avail_mb,
+                         double *out_swap_total_mb,
+                         double *out_cached_mb) {
+    return q4_parse_meminfo_buf_ex(buf,
+                                   out_mem_total_mb,
+                                   out_mem_avail_mb,
+                                   out_swap_total_mb,
+                                   NULL,
+                                   out_cached_mb);
 }
 
 void q4_read_sys_info(q4_sys_info_t *out) {
@@ -494,13 +512,230 @@ void q4_read_sys_info(q4_sys_info_t *out) {
         size_t nr = fread(mbuf, 1u, sizeof(mbuf) - 1u, mf);
         fclose(mf);
         mbuf[nr] = '\0';
-        (void)q4_parse_meminfo_buf(mbuf,
-                                   &out->mem_total_mb,
-                                   &out->mem_avail_mb,
-                                   &out->swap_total_mb,
-                                   &out->page_cache_mb);
+        (void)q4_parse_meminfo_buf_ex(mbuf,
+                                      &out->mem_total_mb,
+                                      &out->mem_avail_mb,
+                                      &out->swap_total_mb,
+                                      &out->swap_free_mb,
+                                      &out->page_cache_mb);
     }
     out->thermal_c = read_thermal_c();
+}
+
+/* ---- P0-1: Proactive MemAvailable + SwapFree Watchdog & Xiaomi/HyperOS Churn Guard ---- */
+static bool q4_ascii_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    const size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool q4_oem_is_xiaomi_hyperos(const char *manufacturer,
+                              const char *brand,
+                              const char *miui_ver) {
+    if (miui_ver && miui_ver[0] != '\0') return true;
+    if (q4_ascii_contains_ci(manufacturer, "xiaomi") ||
+        q4_ascii_contains_ci(manufacturer, "redmi") ||
+        q4_ascii_contains_ci(manufacturer, "poco") ||
+        q4_ascii_contains_ci(manufacturer, "blackshark")) {
+        return true;
+    }
+    if (q4_ascii_contains_ci(brand, "xiaomi") ||
+        q4_ascii_contains_ci(brand, "redmi") ||
+        q4_ascii_contains_ci(brand, "poco") ||
+        q4_ascii_contains_ci(brand, "blackshark")) {
+        return true;
+    }
+    return false;
+}
+
+bool q4_oem_detect_no_regrow_churn(void) {
+    const char *env = getenv("HARMONY_ELASTIC_NO_REGROW_CHURN");
+    if (env && env[0]) {
+        if (strcmp(env, "1") == 0 || strcasecmp(env, "true") == 0 ||
+            strcasecmp(env, "on") == 0 || strcasecmp(env, "yes") == 0) {
+            return true;
+        }
+        if (strcmp(env, "0") == 0 || strcasecmp(env, "false") == 0 ||
+            strcasecmp(env, "off") == 0 || strcasecmp(env, "no") == 0) {
+            return false;
+        }
+    }
+#if defined(__ANDROID__)
+    char mfr[PROP_VALUE_MAX];
+    char brd[PROP_VALUE_MAX];
+    char miui[PROP_VALUE_MAX];
+    memset(mfr, 0, sizeof(mfr));
+    memset(brd, 0, sizeof(brd));
+    memset(miui, 0, sizeof(miui));
+    (void)__system_property_get("ro.product.manufacturer", mfr);
+    (void)__system_property_get("ro.product.brand", brd);
+    (void)__system_property_get("ro.miui.ui.version.name", miui);
+    return q4_oem_is_xiaomi_hyperos(mfr, brd, miui);
+#else
+    return false;
+#endif
+}
+
+void q4_mem_pressure_guard_init(q4_mem_pressure_guard_t *g, bool no_regrow_churn) {
+    if (!g) return;
+    memset(g, 0, sizeof(*g));
+    g->low_avail_mb       = Q4_MEM_PRESSURE_LOW_AVAIL_MB;
+    g->crit_avail_mb      = Q4_MEM_PRESSURE_CRIT_AVAIL_MB;
+    g->emerg_avail_mb     = Q4_MEM_PRESSURE_EMERG_AVAIL_MB;
+    g->rebound_avail_mb   = Q4_MEM_PRESSURE_REBOUND_AVAIL_MB;
+    g->swap_min_total_mb  = Q4_MEM_PRESSURE_SWAP_MIN_TOTAL_MB;
+    g->swap_low_free_mb   = Q4_MEM_PRESSURE_SWAP_LOW_FREE_MB;
+    g->swap_crit_free_mb  = Q4_MEM_PRESSURE_SWAP_CRIT_FREE_MB;
+    g->swap_emerg_free_mb = Q4_MEM_PRESSURE_SWAP_EMERG_FREE_MB;
+    g->swap_rebound_mb    = Q4_MEM_PRESSURE_SWAP_REBOUND_MB;
+    g->regrow_cooldown_ms = Q4_MEM_PRESSURE_COOLDOWN_MS;
+    g->no_regrow_churn    = no_regrow_churn;
+    g->sticky_floor_active = false;
+    g->last_level          = Q4_MEM_PRESSURE_NONE;
+}
+
+q4_mem_pressure_level_t q4_mem_pressure_eval(const q4_mem_pressure_guard_t *g,
+                                             double mem_avail_mb,
+                                             double swap_total_mb,
+                                             double swap_free_mb) {
+    const double low_a   = (g && g->low_avail_mb > 0.0)       ? g->low_avail_mb       : Q4_MEM_PRESSURE_LOW_AVAIL_MB;
+    const double crit_a  = (g && g->crit_avail_mb > 0.0)      ? g->crit_avail_mb      : Q4_MEM_PRESSURE_CRIT_AVAIL_MB;
+    const double emerg_a = (g && g->emerg_avail_mb > 0.0)     ? g->emerg_avail_mb     : Q4_MEM_PRESSURE_EMERG_AVAIL_MB;
+    const double sw_min  = (g && g->swap_min_total_mb > 0.0)  ? g->swap_min_total_mb  : Q4_MEM_PRESSURE_SWAP_MIN_TOTAL_MB;
+    const double sw_low  = (g && g->swap_low_free_mb > 0.0)   ? g->swap_low_free_mb   : Q4_MEM_PRESSURE_SWAP_LOW_FREE_MB;
+    const double sw_crit = (g && g->swap_crit_free_mb > 0.0)  ? g->swap_crit_free_mb  : Q4_MEM_PRESSURE_SWAP_CRIT_FREE_MB;
+    const double sw_emrg = (g && g->swap_emerg_free_mb > 0.0) ? g->swap_emerg_free_mb : Q4_MEM_PRESSURE_SWAP_EMERG_FREE_MB;
+
+    q4_mem_pressure_level_t lvl = Q4_MEM_PRESSURE_NONE;
+    if (mem_avail_mb >= 0.0) {
+        if (mem_avail_mb < emerg_a)      lvl = Q4_MEM_PRESSURE_EMERGENCY;
+        else if (mem_avail_mb < crit_a)  lvl = Q4_MEM_PRESSURE_CRITICAL;
+        else if (mem_avail_mb < low_a)   lvl = Q4_MEM_PRESSURE_LOW;
+    }
+    /* Only evaluate SwapFree ZRAM exhaustion when the device actually has >= 512 MiB ZRAM/swap */
+    if (swap_total_mb >= sw_min && swap_free_mb >= 0.0) {
+        q4_mem_pressure_level_t slvl = Q4_MEM_PRESSURE_NONE;
+        if (swap_free_mb < sw_emrg)      slvl = Q4_MEM_PRESSURE_EMERGENCY;
+        else if (swap_free_mb < sw_crit) slvl = Q4_MEM_PRESSURE_CRITICAL;
+        else if (swap_free_mb < sw_low)  slvl = Q4_MEM_PRESSURE_LOW;
+        if (slvl > lvl) lvl = slvl;
+    }
+    return lvl;
+}
+
+void q4_mem_pressure_record_shrink(q4_mem_pressure_guard_t *g,
+                                   q4_mem_pressure_level_t level,
+                                   uint64_t now_ns) {
+    if (!g) return;
+    g->last_level     = level;
+    g->last_shrink_ns = now_ns;
+    g->shrink_events++;
+    if (g->no_regrow_churn) {
+        g->sticky_floor_active = true;
+    }
+}
+
+bool q4_mem_pressure_can_regrow(q4_mem_pressure_guard_t *g,
+                                double mem_avail_mb,
+                                double swap_total_mb,
+                                double swap_free_mb,
+                                uint64_t now_ns) {
+    if (!g) return true;
+    if (g->no_regrow_churn && g->sticky_floor_active) {
+        g->regrow_blocked_events++;
+        return false;
+    }
+    if (g->last_shrink_ns > 0ULL && now_ns >= g->last_shrink_ns) {
+        const uint64_t elapsed_ms = (now_ns - g->last_shrink_ns) / 1000000ULL;
+        if (elapsed_ms < (uint64_t)g->regrow_cooldown_ms) {
+            g->regrow_blocked_events++;
+            return false;
+        }
+    }
+    const double reb_a  = (g->rebound_avail_mb > 0.0)  ? g->rebound_avail_mb  : Q4_MEM_PRESSURE_REBOUND_AVAIL_MB;
+    const double sw_min = (g->swap_min_total_mb > 0.0) ? g->swap_min_total_mb : Q4_MEM_PRESSURE_SWAP_MIN_TOTAL_MB;
+    const double reb_sw = (g->swap_rebound_mb > 0.0)   ? g->swap_rebound_mb   : Q4_MEM_PRESSURE_SWAP_REBOUND_MB;
+    if (mem_avail_mb < reb_a) {
+        g->regrow_blocked_events++;
+        return false;
+    }
+    if (swap_total_mb >= sw_min && swap_free_mb < reb_sw) {
+        g->regrow_blocked_events++;
+        return false;
+    }
+    return true;
+}
+
+/* ---- P0-2: Adaptive Low-RAM Fixed-Floor Sizing (16 GB flagship 100% untouched!) ---- */
+static uint32_t q4_classify_low_ram_tier_gb(uint32_t ram_budget_mb,
+                                            uint64_t effective_budget_b,
+                                            double mem_total_mb) {
+    if (ram_budget_mb > 0u) {
+        if (ram_budget_mb <= Q4_LOW_RAM_8GB_BUDGET_MB)  return 8u;
+        if (ram_budget_mb <= Q4_LOW_RAM_12GB_BUDGET_MB) return 12u;
+        return 16u;
+    }
+    if (effective_budget_b > 0ULL) {
+        const uint64_t eff_mb = effective_budget_b >> 20;
+        if (eff_mb <= (uint64_t)Q4_LOW_RAM_8GB_BUDGET_MB)  return 8u;
+        if (eff_mb <= (uint64_t)Q4_LOW_RAM_12GB_BUDGET_MB) return 12u;
+    }
+    if (mem_total_mb > 0.0) {
+        if (mem_total_mb < 9216.0)  return 8u;
+        if (mem_total_mb < 13312.0) return 12u;
+    }
+    return 16u;
+}
+
+uint64_t q4_resolve_tier1_staging_bytes(uint32_t ram_budget_mb,
+                                        uint64_t effective_budget_b,
+                                        double mem_total_mb) {
+    const uint32_t tier = q4_classify_low_ram_tier_gb(ram_budget_mb, effective_budget_b, mem_total_mb);
+    if (tier == 8u)  return Q4_TIER1_STAGING_BYTES_8GB;
+    if (tier == 12u) return Q4_TIER1_STAGING_BYTES_12GB;
+    return Q4_TIER1_STAGING_BYTES_16GB;
+}
+
+uint64_t q4_resolve_t2_chunk_max_bytes(uint32_t ram_budget_mb,
+                                       uint64_t effective_budget_b,
+                                       double mem_total_mb) {
+    const uint32_t tier = q4_classify_low_ram_tier_gb(ram_budget_mb, effective_budget_b, mem_total_mb);
+    if (tier == 8u)  return Q4_T2_CHUNK_MAX_8GB_BYTES;
+    if (tier == 12u) return Q4_T2_CHUNK_MAX_12GB_BYTES;
+    return Q4_T2_CHUNK_MAX_16GB_BYTES;
+}
+
+uint32_t q4_resolve_engram_cache_mb(uint32_t requested_mb,
+                                    bool explicit_flag,
+                                    uint32_t ram_budget_mb,
+                                    uint64_t effective_budget_b,
+                                    double mem_total_mb) {
+    if (explicit_flag || requested_mb == 0u) return requested_mb;
+    const uint32_t tier = q4_classify_low_ram_tier_gb(ram_budget_mb, effective_budget_b, mem_total_mb);
+    if (tier == 8u)  return (requested_mb < 8u)  ? requested_mb : 8u;
+    if (tier == 12u) return (requested_mb < 16u) ? requested_mb : 16u;
+    return requested_mb;
+}
+
+uint32_t q4_resolve_kv_resident_toks(uint32_t requested_toks,
+                                     bool explicit_flag,
+                                     uint32_t ram_budget_mb,
+                                     uint64_t effective_budget_b,
+                                     double mem_total_mb) {
+    const uint32_t base = (requested_toks > 0u) ? requested_toks : 16384u;
+    if (explicit_flag) return base;
+    const uint32_t tier = q4_classify_low_ram_tier_gb(ram_budget_mb, effective_budget_b, mem_total_mb);
+    if (tier == 8u)  return (base < 4096u) ? base : 4096u;
+    if (tier == 12u) return (base < 8192u) ? base : 8192u;
+    return base;
 }
 
 bool q4_arm64_has_i8mm(void) {
@@ -6710,6 +6945,7 @@ struct q4_engine {
     bool                t2_chunk_is_rpcmem[Q4_MAX_MEM_REGIONS];
     bool                t2_chunk_dsp_mapped[Q4_MAX_MEM_REGIONS];
     bool                t2_chunk_va_mapped[Q4_MAX_MEM_REGIONS];
+    bool                t2_chunk_quarantined[Q4_MAX_MEM_REGIONS];
     uint32_t            n_t2_chunks;
     bool                t2_is_rpcmem;
     bool                prefill_gpu_ready; /* Wave-10 V5: Adreno 840 OpenCL FITQ32 prefill bound */
@@ -6787,9 +7023,12 @@ struct q4_engine {
     q4_lmhead_w2_sidecar_t  lm_head_w2;
     uint64_t                lm_head_w2_voff;
     bool                    has_lm_head_w2;
-    /* #1541 V2.2-2: elastic RAM arena shrink/reclaim state */
+    /* #1541 V2.2-2 + P0-1/P0-2: elastic RAM arena shrink/reclaim & proactive pressure guard */
     _Atomic bool            elastic_shrunk;
     uint32_t                saved_engram_cache_mb;
+    double                  sys_mem_total_mb;
+    uint64_t                tier1_staging_bytes;
+    q4_mem_pressure_guard_t pressure_guard;
     q4_kv_paging_host_ctx_t kv_mb_ctx;
     uint8_t                *idx_ext40_ptr;
     int32_t                 idx_ext40_fd;
@@ -8572,17 +8811,29 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         /* 2g. Resident KV slab:
          *   - max_context <= 16,384: 100% untouched flat KV slab (qsa_k_idx_pending = 0ULL).
          *   - max_context > 16,384 (32K..1M): Wave-9 Pillar 1 paged partition inside the EXACT SAME
-         *     <=137.50 MiB (K8V4) / <=181.50 MiB (INT8) slab (Hot Ring + Shared Gather Arena + 4KVP desc). */
+         *     <=137.50 MiB (K8V4) / <=181.50 MiB (INT8) slab (Hot Ring + Shared Gather Arena + 4KVP desc).
+         *   - P0-2: Adaptive Tier-1 staging (96 MiB on 16 GB, 32 MiB on 12 GB, 24 MiB on 8 GB). */
+        const uint64_t tier1_staging_b = q4_resolve_tier1_staging_bytes(
+            eng->cfg.ram_budget_mb, total_budget_b, eng->sys_mem_total_mb);
+        eng->tier1_staging_bytes = tier1_staging_b;
+
         int skv = -1; size_t kv_b = 0;
         if (eng->cfg.max_context > 16384u) {
             uint32_t ring_toks   = 14336u;
             uint32_t gather_blks = 4096u;
+            if (tier1_staging_b <= Q4_TIER1_STAGING_BYTES_8GB) {
+                ring_toks   = 4096u;
+                gather_blks = 1024u;
+            } else if (tier1_staging_b <= Q4_TIER1_STAGING_BYTES_12GB) {
+                ring_toks   = 8192u;
+                gather_blks = 2048u;
+            }
             while (ring_toks >= 1024u) {
                 kv_b = q4_layout_kv_slab_paged(NULL, 0ULL, eng->cfg.max_context,
                                                ring_toks, gather_blks,
                                                eng->cfg.kv_format, eng->has_mtp_mapped,
                                                0u, NULL, NULL);
-                if (t1_used + kv_b + Q4_TIER1_STAGING_BYTES + (24ULL << 20) <= t1_cap) {
+                if (t1_used + kv_b + tier1_staging_b + (24ULL << 20) <= t1_cap) {
                     skv = alloc_t1_slab(eng, Q4_RGN_KV_CACHE, kv_b, 0ULL,
                                         RPCMEM_DEFAULT_FLAGS, 0u, &t1_used, t1_cap, &tot_alloc);
                     if (skv >= 0) break;
@@ -8621,7 +8872,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
             res_ctx = (res_ctx + 63u) & ~63u;
             while (res_ctx >= 256u) {
                 kv_b = layout_kv_slab(NULL, 0ULL, res_ctx, eng->cfg.kv_format, eng->has_mtp_mapped);
-                if (t1_used + kv_b + Q4_TIER1_STAGING_BYTES + (24ULL << 20) <= t1_cap) {
+                if (t1_used + kv_b + tier1_staging_b + (24ULL << 20) <= t1_cap) {
                     skv = alloc_t1_slab(eng, Q4_RGN_KV_CACHE, kv_b, 0ULL,
                                         RPCMEM_DEFAULT_FLAGS, 0u, &t1_used, t1_cap, &tot_alloc);
                     if (skv >= 0) break;
@@ -8668,8 +8919,9 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
             if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_ctrl_fd, true);
         }
 
-        /* 2i. Dedicated unpinnable 96 MiB Tier-1 ping-pong staging ring (Q4_RGN_TIER1_STAGING) */
-        int stg = alloc_t1_slab(eng, Q4_RGN_TIER1_STAGING, (size_t)Q4_TIER1_STAGING_BYTES, 0ULL,
+        /* 2i. Dedicated unpinnable Tier-1 ping-pong staging ring (Q4_RGN_TIER1_STAGING:
+         *     96 MiB on 16 GB flagship, 32 MiB on 12 GB, 24 MiB on 8 GB!) */
+        int stg = alloc_t1_slab(eng, Q4_RGN_TIER1_STAGING, (size_t)tier1_staging_b, 0ULL,
                                 RPCMEM_DEFAULT_FLAGS, 0u, &t1_used, t1_cap, &tot_alloc);
         if (stg >= 0) {
             eng->t1_staging_chunk.host_ptr   = eng->slabs[stg].host_ptr;
@@ -8965,6 +9217,10 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
 #else
     const uint32_t q4_t2_rpc_flags = RPCMEM_DEFAULT_FLAGS;
 #endif
+    /* P0-1/P0-2: Adaptive T2 chunk max granularity (512 MiB 16 GB, 256 MiB 12 GB, 128 MiB 8 GB)
+     * guarantees K >= 2..4+ shrinkable growth slabs on low-RAM tiers with 0% change on 16 GB! */
+    const uint64_t t2_chunk_max_b = q4_resolve_t2_chunk_max_bytes(
+        eng->cfg.ram_budget_mb, total_budget_b, eng->sys_mem_total_mb);
     uint32_t t2_heap_cnt = 0u, t2_dma40_cnt = 0u, t2_ion_cnt = 0u;
     if (eng->cfg.tier2_mode == Q4_T2_TRIO) {
         /* #196: allocate cached rpcmem DMA-BUF slabs (unmapped from DSP VA, up to 5.0 GiB
@@ -8974,6 +9230,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         uint64_t trio_used = 0ULL;
         for (int sz_i = 0; sz_i < 4; sz_i++) {
             uint64_t csz = trio_sizes[sz_i];
+            if (csz > t2_chunk_max_b) continue;
             while (tot_alloc + csz <= total_budget_b &&
                    trio_used + csz <= trio_ion_cap &&
                    eng->n_t2_chunks < 12u && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
@@ -9007,6 +9264,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         bool try_wb_delayed = eng->cfg.dma40_wb;
         for (int sz_i = 0; sz_i < 4; sz_i++) {
             uint64_t csz = ext_sizes[sz_i];
+            if (csz > t2_chunk_max_b) continue;
             while (tot_alloc + csz <= total_budget_b && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
                 void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, q4_t2_rpc_flags, (size_t)csz);
                 if (!p) break;
@@ -9157,6 +9415,7 @@ dma40_fallback:
         const uint64_t t2_sizes[3] = { 256ULL << 20, 128ULL << 20, 64ULL << 20 };
         for (int sz_i = 0; sz_i < 3; sz_i++) {
             uint64_t csz = t2_sizes[sz_i];
+            if (csz > t2_chunk_max_b) continue;
             while (tot_alloc + csz <= total_budget_b && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
                 void *p = NULL;
                 if (posix_memalign(&p, 2u * 1024u * 1024u, (size_t)csz) != 0 || !p) {
@@ -9519,6 +9778,7 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
                          &va_cnt, &mm_cnt, &errs);
     }
     for (uint32_t i = 0; i < eng->n_t2_chunks; i++) {
+        if (!eng->t2_chunks[i].host_ptr) continue;
         char lbl[32];
         snprintf(lbl, sizeof(lbl), "t2_chunk[%u]", i);
         dsp_unmap_one_fd(eng, lbl, eng->t2_chunks[i].dmabuf_fd,
@@ -9646,6 +9906,7 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
         eng->t2_chunk_is_rpcmem[i]    = false;
         eng->t2_chunk_dsp_mapped[i]   = false;
         eng->t2_chunk_va_mapped[i]    = false;
+        eng->t2_chunk_quarantined[i]  = false;
     }
     eng->n_t2_chunks = 0u;
     eng->n_t1_chunks = 0u;
@@ -9806,7 +10067,248 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
     if (out_clean_close) *out_clean_close = dsp_clean_close;
     if (out_unmap_errs)  *out_unmap_errs  = errs;
 }
+
+/* ---- P0-1: Real DMA-BUF Chunk-Paged Elastic Shrink/Regrow Callbacks (Android DSP) ---- */
+static void eng_sub_u64_clamped(uint64_t *val, uint64_t delta) {
+    if (!val) return;
+    *val = (*val > delta) ? (*val - delta) : 0ULL;
+}
+
+static int eng_t2_chunk_unmap_and_free(void *user,
+                                       uint32_t chunk_idx,
+                                       const q4_rpc_chunk_desc_t *chunk,
+                                       bool is_ext40,
+                                       int32_t *out_unmap_rc) {
+    (void)is_ext40;
+    if (out_unmap_rc) *out_unmap_rc = 0;
+    q4_engine_t *eng = (q4_engine_t *)user;
+    if (!eng || !chunk || chunk_idx >= eng->n_t2_chunks) return -1;
+    if (!eng->t2_chunk_is_rpcmem[chunk_idx] || !eng->t2_chunks[chunk_idx].host_ptr) {
+        return 0;
+    }
+
+    void *host_p    = eng->t2_chunks[chunk_idx].host_ptr;
+    int fd          = eng->t2_chunks[chunk_idx].dmabuf_fd;
+    size_t slab_sz  = eng->t2_chunks[chunk_idx].size_bytes;
+    uint32_t rgn_id = eng->t2_chunks[chunk_idx].region_id;
+
+    /* 1. Unregister slab metadata from DSP before releasing VA / SMMU mapping */
+    if (eng->dsp_open && eng->ring && rgn_id < eng->n_slabs && rgn_id < Q4_MAX_MEM_REGIONS) {
+        (void)q4_dsp_unregister_slab(eng->dsp_h, rgn_id);
+        eng->ring->regions[rgn_id].flags      = 0u;
+        eng->ring->regions[rgn_id].dsp_vaddr  = 0ULL;
+        eng->ring->regions[rgn_id].host_vaddr = 0ULL;
+        eng->ring->regions[rgn_id].dmabuf_fd  = -1;
+        q4_arm64_dsb_osh();
+    }
+
+    /* 2. Release DSP 40-bit VA (HAP_MEM_UNMAP) FIRST; quarantine & abort free on ANY error! */
+    if (eng->t2_chunk_va_mapped[chunk_idx]) {
+        if (!eng->dsp_open || fd < 0) {
+            if (out_unmap_rc) *out_unmap_rc = -1;
+            eng->t2_chunk_quarantined[chunk_idx] = true;
+            return -1;
+        }
+        int32_t urc = 0;
+        int rpc_rc = q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+        if (rpc_rc != 0 || urc != 0) {
+            if (out_unmap_rc) *out_unmap_rc = (urc != 0) ? urc : rpc_rc;
+            eng->t2_chunk_quarantined[chunk_idx] = true;
+            return -1;
+        }
+        eng->t2_chunk_va_mapped[chunk_idx] = false;
+    }
+
+    /* 3. Release FastRPC SMMU mapping; quarantine & abort rpcmem_free on ANY error! */
+    if (eng->t2_chunk_dsp_mapped[chunk_idx]) {
+        if (fd < 0 || !host_p) {
+            if (out_unmap_rc) *out_unmap_rc = -1;
+            eng->t2_chunk_quarantined[chunk_idx] = true;
+            return -1;
+        }
+        int fmrc = fastrpc_munmap(CDSP_DOMAIN_ID, fd, host_p, slab_sz);
+        if (fmrc != 0) {
+            if (out_unmap_rc) *out_unmap_rc = fmrc;
+            eng->t2_chunk_quarantined[chunk_idx] = true;
+            return -1;
+        }
+        eng->t2_chunk_dsp_mapped[chunk_idx] = false;
+    }
+
+    /* 4. SMMU refcount is now guaranteed 0: return physical DMA-BUF pages to Linux kernel! */
+    rpcmem_free(host_p);
+    eng->t2_chunks[chunk_idx].host_ptr   = NULL;
+    eng->t2_chunks[chunk_idx].dsp_addr   = 0ULL;
+    eng->t2_chunks[chunk_idx].dmabuf_fd  = -1;
+    eng->t2_chunk_quarantined[chunk_idx] = false;
+
+    eng_sub_u64_clamped(&eng->hw.t2_ecache_bytes, (uint64_t)slab_sz);
+    eng_sub_u64_clamped(&eng->hw.ecache_bytes, (uint64_t)slab_sz);
+    eng_sub_u64_clamped(&eng->hw.dma_buf_t2_bytes, (uint64_t)slab_sz);
+    eng_sub_u64_clamped(&eng->hw.dma_buf_total_bytes, (uint64_t)slab_sz);
+    eng_sub_u64_clamped(&eng->hw.rpcmem_total_bytes, (uint64_t)slab_sz);
+    eng_sub_u64_clamped(&eng->tot_alloc_bytes, (uint64_t)slab_sz);
+    return 0;
+}
+
+static int eng_t2_chunk_reclaim_quarantined(void *user,
+                                            int32_t fd,
+                                            uint64_t dsp_va,
+                                            uint64_t len,
+                                            uint8_t is_ext40) {
+    (void)dsp_va;
+    (void)len;
+    q4_engine_t *eng = (q4_engine_t *)user;
+    if (!eng || fd < 0) return -1;
+
+    for (uint32_t i = 0u; i < eng->n_t2_chunks; i++) {
+        if (eng->t2_chunks[i].host_ptr != NULL && eng->t2_chunks[i].dmabuf_fd == fd) {
+            int32_t urc = 0;
+            q4_rpc_chunk_desc_t snap = eng->t2_chunks[i];
+            return eng_t2_chunk_unmap_and_free(eng, i, &snap, is_ext40 != 0u, &urc);
+        }
+    }
+    if (eng->dsp_open) {
+        int32_t urc = 0;
+        int rpc_rc = q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+        return (rpc_rc == 0 && urc == 0) ? 0 : -1;
+    }
+    return -1;
+}
+
+static int eng_t2_chunk_alloc_and_map(void *user,
+                                      uint32_t chunk_idx,
+                                      size_t size_bytes,
+                                      uint32_t region_id,
+                                      bool want_ext40,
+                                      q4_rpc_chunk_desc_t *out_chunk) {
+    q4_engine_t *eng = (q4_engine_t *)user;
+    if (!eng || !out_chunk || chunk_idx >= eng->n_t2_chunks || size_bytes == 0u) return -1;
+    if (eng->t2_chunk_quarantined[chunk_idx] || eng->t2_chunks[chunk_idx].host_ptr != NULL) {
+        return -1;
+    }
+    if (want_ext40 && !eng->dsp_open) return -1;
+
+    const size_t alloc_sz = (eng->t2_chunks[chunk_idx].size_bytes >= size_bytes)
+                          ? eng->t2_chunks[chunk_idx].size_bytes
+                          : size_bytes;
+
+    /* ZERO probe-to-OOM: check live /proc/meminfo MemAvailable + SwapFree BEFORE rpcmem_alloc2! */
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    const double need_mb = (double)alloc_sz / 1048576.0;
+    if (si.mem_total_mb > 0.0) {
+        if (si.mem_avail_mb < need_mb + Q4_MEM_PRESSURE_LOW_AVAIL_MB) {
+            return -ENOMEM;
+        }
+        if (si.swap_total_mb >= Q4_MEM_PRESSURE_SWAP_MIN_TOTAL_MB &&
+            si.swap_free_mb < Q4_MEM_PRESSURE_SWAP_LOW_FREE_MB) {
+            return -ENOMEM;
+        }
+    }
+
+#ifdef RPCMEM_FLAG_CACHED
+    const uint32_t rpc_flags = RPCMEM_FLAG_CACHED;
 #else
+    const uint32_t rpc_flags = RPCMEM_DEFAULT_FLAGS;
+#endif
+    void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, rpc_flags, alloc_sz);
+    if (!p) return -ENOMEM;
+    int fd = rpcmem_to_fd(p);
+    if (fd < 0) {
+        rpcmem_free(p);
+        return -1;
+    }
+
+    uint64_t dva = 0ULL;
+    bool dsp_mapped = false;
+    bool va_mapped  = false;
+    if (want_ext40) {
+#ifndef FASTRPC_MAP_FD_EXTENDED
+#  define FASTRPC_MAP_FD_EXTENDED 17
+#endif
+#ifndef FASTRPC_MAP_FD_DELAYED_EXTENDED
+#  define FASTRPC_MAP_FD_DELAYED_EXTENDED 18
+#endif
+        int mflags = FASTRPC_MAP_FD_EXTENDED;
+        if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, alloc_sz, mflags) != 0) {
+            mflags = FASTRPC_MAP_FD_DELAYED_EXTENDED;
+            if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, alloc_sz, mflags) != 0) {
+                rpcmem_free(p);
+                return -1;
+            }
+        }
+        dsp_mapped = true;
+        int32_t dmrc = -1;
+        uint64 dpa = 0ULL;
+        uint64 dva_raw = 0ULL;
+        if (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva_raw, &dpa) != 0 ||
+            dmrc != 0 || !q4_va_is_ext40(dva_raw)) {
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, alloc_sz);
+            rpcmem_free(p);
+            return -1;
+        }
+        dva       = dva_raw;
+        va_mapped = true;
+        if (eng->ring && region_id < eng->n_slabs && region_id < Q4_MAX_MEM_REGIONS) {
+            q4_mem_region_t *mr = &eng->ring->regions[region_id];
+            memset(mr, 0, sizeof(*mr));
+            mr->host_vaddr = (uint64_t)(uintptr_t)p;
+            mr->dsp_vaddr  = dva;
+            mr->size_bytes = (uint64_t)alloc_sz;
+            mr->dmabuf_fd  = fd;
+            mr->region_id  = region_id;
+            mr->kind       = Q4_RGN_EXPERT_CACHE;
+            mr->flags      = Q4_RGN_FLAG_VALID | Q4_RGN_FLAG_EXT_VA40;
+            q4_arm64_dsb_osh();
+            (void)q4_dsp_register_slab(eng->dsp_h, region_id, dva, (uint64_t)alloc_sz, mr->flags);
+        }
+    }
+
+    eng->t2_chunks[chunk_idx].host_ptr   = (uint8_t *)p;
+    eng->t2_chunks[chunk_idx].dsp_addr   = dva;
+    eng->t2_chunks[chunk_idx].dmabuf_fd  = fd;
+    eng->t2_chunks[chunk_idx].region_id  = region_id;
+    eng->t2_chunks[chunk_idx].size_bytes = alloc_sz;
+    eng->t2_chunk_is_rpcmem[chunk_idx]   = true;
+    eng->t2_chunk_dsp_mapped[chunk_idx]  = dsp_mapped;
+    eng->t2_chunk_va_mapped[chunk_idx]   = va_mapped;
+    eng->t2_chunk_quarantined[chunk_idx] = false;
+
+    eng->hw.t2_ecache_bytes     += (uint64_t)alloc_sz;
+    eng->hw.ecache_bytes        += (uint64_t)alloc_sz;
+    eng->hw.dma_buf_t2_bytes    += (uint64_t)alloc_sz;
+    eng->hw.dma_buf_total_bytes += (uint64_t)alloc_sz;
+    eng->hw.rpcmem_total_bytes  += (uint64_t)alloc_sz;
+    eng->tot_alloc_bytes        += (uint64_t)alloc_sz;
+
+    memset(out_chunk, 0, sizeof(*out_chunk));
+    out_chunk->host_ptr   = (uint8_t *)p;
+    out_chunk->dsp_addr   = dva;
+    out_chunk->dmabuf_fd  = fd;
+    out_chunk->region_id  = region_id;
+    out_chunk->size_bytes = size_bytes;
+    return 0;
+}
+
+static bool eng_dsp_is_quiescent(q4_engine_t *eng) {
+    if (!eng || !eng->dsp_ring_active || !eng->ring) return true;
+    bool busy = false;
+    if (eng->ring_sync_init) {
+        pthread_mutex_lock(&eng->ring_mu);
+        busy = (eng->ring_active_waiters > 0u);
+        pthread_mutex_unlock(&eng->ring_mu);
+    }
+    if (busy) return false;
+    const uint64_t ch = __atomic_load_n(&eng->ring->cmd_head, __ATOMIC_ACQUIRE);
+    const uint64_t ph = __atomic_load_n(&eng->ring->cpl_head, __ATOMIC_ACQUIRE);
+    return ch == ph;
+}
+#else
+static bool eng_dsp_is_quiescent(q4_engine_t *eng) {
+    (void)eng;
+    return true;
+}
 static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
                            q4_cpl_t *out_cpl, uint64_t timeout_ms) {
     if (!eng || !eng->ring || !cmd) return Q4_ERR_INVALID_ARG;
@@ -10155,6 +10657,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 
     q4_sys_info_t sys;
     q4_read_sys_info(&sys);
+    eng->sys_mem_total_mb = sys.mem_total_mb;
     if (!q4_k_super_is_valid(eng->cfg.k_super)) {
         eng->cfg.k_super = q4_two_pass_resolve_default_k_super(sys.mem_total_mb);
         local.k_super    = eng->cfg.k_super;
@@ -10163,6 +10666,24 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         local.ram_budget_mb,
         (uint64_t)(sys.mem_total_mb * 1024.0 * 1024.0),
         (uint64_t)(sys.mem_avail_mb * 1024.0 * 1024.0));
+    /* P0-1/P0-2: Initialize proactive MemAvailable+SwapFree pressure & HyperOS churn guard
+     * and resolve adaptive low-RAM fixed-floor sizing (16 GB flagship 100% untouched!). */
+    {
+        const bool no_churn = local.elastic_no_regrow_churn_explicit
+                            ? local.elastic_no_regrow_churn
+                            : q4_oem_detect_no_regrow_churn();
+        q4_mem_pressure_guard_init(&eng->pressure_guard, no_churn);
+        local.engram_cache_mb = q4_resolve_engram_cache_mb(
+            local.engram_cache_mb, local.engram_cache_mb_explicit,
+            local.ram_budget_mb, budget_b, sys.mem_total_mb);
+        local.kv_resident_toks = q4_resolve_kv_resident_toks(
+            local.kv_resident_toks, local.kv_resident_toks_explicit,
+            local.ram_budget_mb, budget_b, sys.mem_total_mb);
+        eng->tier1_staging_bytes = q4_resolve_tier1_staging_bytes(
+            local.ram_budget_mb, budget_b, sys.mem_total_mb);
+        eng->cfg.engram_cache_mb  = local.engram_cache_mb;
+        eng->cfg.kv_resident_toks = local.kv_resident_toks;
+    }
 
     if (local.model_path && local.model_path[0]) {
         if (load_rm_metadata(eng, local.model_path) != 0) {
@@ -10442,10 +10963,14 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->hw.kv_format           = local.kv_format;
     eng->hw.kv_bytes            = estimate_kv_bytes(local.max_context, local.kv_resident_toks,
                                                     local.kv_format, eng->hw.has_mtp);
-    /* Lazy paged KV cache (0 RAM / 0 disk allocated until seq_len grows; supports 1M ctx!) */
+    /* Lazy paged KV cache (0 RAM / 0 disk allocated until seq_len grows; supports 1M ctx!)
+     * P0-2: Enable unlink_on_open so crashes / SIGKILL / LMKD leave 0 B orphaned disk files. */
     eng->kv_spill = q4_kv_create(Q4_QSA_LAYERS + (eng->hw.has_mtp ? 1u : 0u),
                                  local.max_context, local.kv_resident_toks,
                                  local.kv_format, local.kv_spill_file);
+    if (eng->kv_spill) {
+        q4_kv_set_unlink_on_open(eng->kv_spill, true);
+    }
     eng->hw.state_bytes         = 64ULL * 1024ULL * 1024ULL;
     eng->hw.vtcm_bytes          = 8u * 1024u * 1024u;
     eng->hw.dsp_va_limit_mb     = (uint32_t)(Q4_SM8850_DSP_VA_LIMIT >> 20);
@@ -10616,14 +11141,14 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     }
                     const size_t stg_stride = (size_t)q4_align_up_u64(max_exp_al, 4096u);
                     const size_t stg_bytes  = (size_t)Q4_D05_STAGING_SLOTS * stg_stride;
-                    q4_rpc_chunk_desc_t *clast = &t2_attach[eng->n_t2_chunks - 1u];
-                    if (q4_va_is_ext40(clast->dsp_addr) && clast->size_bytes >= stg_bytes + (4u << 20)) {
-                        const size_t keep_b = (clast->size_bytes - stg_bytes) & ~((size_t)4095u);
-                        d05_stg_desc            = *clast;
-                        d05_stg_desc.host_ptr   = clast->host_ptr + keep_b;
-                        d05_stg_desc.dsp_addr   = clast->dsp_addr + (uint64_t)keep_b;
-                        d05_stg_desc.size_bytes = clast->size_bytes - keep_b;
-                        clast->size_bytes       = keep_b;
+                    q4_rpc_chunk_desc_t *cbase = &t2_attach[0];
+                    if (q4_va_is_ext40(cbase->dsp_addr) && cbase->size_bytes >= stg_bytes + (4u << 20)) {
+                        const size_t keep_b = (cbase->size_bytes - stg_bytes) & ~((size_t)4095u);
+                        d05_stg_desc            = *cbase;
+                        d05_stg_desc.host_ptr   = cbase->host_ptr + keep_b;
+                        d05_stg_desc.dsp_addr   = cbase->dsp_addr + (uint64_t)keep_b;
+                        d05_stg_desc.size_bytes = cbase->size_bytes - keep_b;
+                        cbase->size_bytes       = keep_b;
                         carved_d05_stg          = true;
                     }
                 }
@@ -10631,6 +11156,18 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 if (carved_d05_stg && q4_ecache_attach_d05_staging(eng->ecache, &d05_stg_desc) > 0u) {
                     eng->d05_pred = q4_d05_predictor_create(eng->hw.n_layers);
                 }
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+                if (eng->t2_is_rpcmem && eng->n_t2_chunks > 0u) {
+                    q4_ecache_chunk_ops_t cops;
+                    memset(&cops, 0, sizeof(cops));
+                    cops.user                 = eng;
+                    cops.unmap_and_free_chunk = eng_t2_chunk_unmap_and_free;
+                    cops.reclaim_quarantined  = eng_t2_chunk_reclaim_quarantined;
+                    cops.alloc_and_map_chunk  = eng_t2_chunk_alloc_and_map;
+                    q4_ecache_set_chunk_ops(eng->ecache, &cops);
+                    q4_ecache_set_base_chunks(eng->ecache, 1u);
+                }
+#endif
             }
             if (eng->ecache) {
                 q4_ecache_set_tier2_mode(eng->ecache, eng->cfg.tier2_mode);
@@ -11311,8 +11848,194 @@ int q4_engine_kv_stream_hint_layer(q4_engine_t *eng,
                                          n_kv_tokens, r4_blk_ids, n_r4_blocks);
 }
 
-/* #1541 V2.2-2: ~10 ms Elastic RAM Arena Shrink & Reclaim (madvise MADV_DONTNEED) */
-int q4_engine_elastic_shrink(q4_engine_t *eng, q4_elastic_result_t *out) {
+/* P0-2: Safely unmap & free idle ephemeral TWO_PASS arena on elastic shrink (0 B when chunked!).
+ * Subsequent prefill turns automatically fall back to chunked because q4_engine_supports_two_pass()
+ * gates on eng->two_pass_arena.base_ptr != NULL. Never frees a slab whose DSP unmap failed! */
+static uint64_t eng_release_ephemeral_two_pass_arena(q4_engine_t *eng) {
+    if (!eng) return 0ULL;
+    uint64_t freed = 0ULL;
+
+    /* Detach Vulkan Pass-B GPU handles importing two_pass_arena / tp_ygpu / T2 chunks FIRST */
+    if (eng->tp_gpu_vk) {
+        if (eng->ecache) q4_ecache_set_gpu_iocoherent(eng->ecache, false);
+        q4_tier2_gpu_destroy(eng->tp_gpu_vk);
+        eng->tp_gpu_vk           = NULL;
+        eng->tp_gpu_pass_b_ready = false;
+    }
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->tp_ygpu_ptr) {
+        if (eng->tp_ygpu_aliases_dense_io) {
+            eng->tp_ygpu_ptr              = NULL;
+            eng->tp_ygpu_va               = 0ULL;
+            eng->tp_ygpu_fd               = -1;
+            eng->tp_ygpu_byte_off         = 0u;
+            eng->tp_ygpu_bytes            = 0u;
+            eng->tp_ygpu_va_mapped        = false;
+            eng->tp_ygpu_dsp_mapped       = false;
+            eng->tp_ygpu_aliases_dense_io = false;
+        } else {
+            uint32_t errs = 0u;
+            dsp_unmap_one_fd(eng, "elastic_tp_ygpu", eng->tp_ygpu_fd,
+                             eng->tp_ygpu_ptr, eng->tp_ygpu_bytes,
+                             &eng->tp_ygpu_va_mapped, &eng->tp_ygpu_dsp_mapped,
+                             NULL, NULL, &errs);
+            if (errs == 0u) {
+                const uint64_t b = (uint64_t)eng->tp_ygpu_bytes;
+                if (eng->tp_ygpu_is_rpcmem) {
+                    rpcmem_free(eng->tp_ygpu_ptr);
+                    eng_sub_u64_clamped(&eng->hw.dma_buf_t1_bytes, b);
+                    eng_sub_u64_clamped(&eng->hw.dma_buf_total_bytes, b);
+                } else {
+                    free(eng->tp_ygpu_ptr);
+                }
+                eng_sub_u64_clamped(&eng->t1_used_bytes, b);
+                eng_sub_u64_clamped(&eng->tot_alloc_bytes, b);
+                eng_sub_u64_clamped(&eng->hw.rpcmem_total_bytes, b);
+                freed += b;
+                eng->tp_ygpu_ptr        = NULL;
+                eng->tp_ygpu_va         = 0ULL;
+                eng->tp_ygpu_fd         = -1;
+                eng->tp_ygpu_byte_off   = 0u;
+                eng->tp_ygpu_bytes      = 0u;
+                eng->tp_ygpu_is_rpcmem  = false;
+            }
+        }
+    }
+    if (eng->tp_df_taps_ptr) {
+        uint32_t errs = 0u;
+        dsp_unmap_one_fd(eng, "elastic_tp_df_taps", eng->tp_df_taps_fd,
+                         eng->tp_df_taps_ptr, eng->tp_df_taps_bytes,
+                         &eng->tp_df_taps_va_mapped, &eng->tp_df_taps_dsp_mapped,
+                         NULL, NULL, &errs);
+        if (errs == 0u) {
+            const uint64_t b = (uint64_t)eng->tp_df_taps_bytes;
+            if (eng->tp_df_taps_is_rpcmem) {
+                rpcmem_free(eng->tp_df_taps_ptr);
+                eng_sub_u64_clamped(&eng->hw.dma_buf_t1_bytes, b);
+                eng_sub_u64_clamped(&eng->hw.dma_buf_total_bytes, b);
+            } else {
+                free(eng->tp_df_taps_ptr);
+            }
+            eng_sub_u64_clamped(&eng->t1_used_bytes, b);
+            eng_sub_u64_clamped(&eng->tot_alloc_bytes, b);
+            eng_sub_u64_clamped(&eng->hw.rpcmem_total_bytes, b);
+            freed += b;
+            eng->tp_df_taps_ptr       = NULL;
+            eng->tp_df_taps_va        = 0ULL;
+            eng->tp_df_taps_fd        = -1;
+            eng->tp_df_taps_bytes     = 0u;
+            eng->tp_df_taps_is_rpcmem = false;
+        }
+    }
+    if (eng->two_pass_arena.ctrl_base_ptr) {
+        uint32_t errs = 0u;
+        const uint64_t b = (uint64_t)eng->two_pass_arena.layout.ctrl_total_bytes;
+        dsp_unmap_one_fd(eng, "elastic_tp_ctrl", eng->two_pass_arena.ctrl_dmabuf_fd,
+                         eng->two_pass_arena.ctrl_base_ptr, (size_t)b,
+                         &eng->two_pass_arena.ctrl_va_mapped, &eng->two_pass_arena.ctrl_dsp_mapped,
+                         NULL, NULL, &errs);
+        if (errs == 0u) {
+            if (eng->two_pass_arena.ctrl_is_rpcmem) {
+                rpcmem_free(eng->two_pass_arena.ctrl_base_ptr);
+                eng_sub_u64_clamped(&eng->hw.dma_buf_t1_bytes, b);
+                eng_sub_u64_clamped(&eng->hw.dma_buf_total_bytes, b);
+            } else {
+                free(eng->two_pass_arena.ctrl_base_ptr);
+            }
+            eng_sub_u64_clamped(&eng->t1_used_bytes, b);
+            eng_sub_u64_clamped(&eng->tot_alloc_bytes, b);
+            eng_sub_u64_clamped(&eng->hw.rpcmem_total_bytes, b);
+            freed += b;
+            eng->two_pass_arena.ctrl_base_ptr  = NULL;
+            eng->two_pass_arena.ctrl_dsp_vaddr = 0ULL;
+            eng->two_pass_arena.ctrl_dmabuf_fd = -1;
+            eng->two_pass_arena.ctrl_is_rpcmem = false;
+        }
+    }
+    if (eng->two_pass_arena.base_ptr) {
+        uint32_t errs = 0u;
+        const uint64_t b = (uint64_t)eng->two_pass_arena.layout.total_bytes;
+        dsp_unmap_one_fd(eng, "elastic_tp_data", eng->two_pass_arena.dmabuf_fd,
+                         eng->two_pass_arena.base_ptr, (size_t)b,
+                         &eng->two_pass_arena.va_mapped, &eng->two_pass_arena.dsp_mapped,
+                         NULL, NULL, &errs);
+        if (errs == 0u) {
+            if (eng->two_pass_arena.is_rpcmem) {
+                rpcmem_free(eng->two_pass_arena.base_ptr);
+                eng_sub_u64_clamped(&eng->hw.dma_buf_t1_bytes, b);
+                eng_sub_u64_clamped(&eng->hw.dma_buf_total_bytes, b);
+            } else {
+                free(eng->two_pass_arena.base_ptr);
+            }
+            eng_sub_u64_clamped(&eng->t1_used_bytes, b);
+            eng_sub_u64_clamped(&eng->tot_alloc_bytes, b);
+            eng_sub_u64_clamped(&eng->hw.rpcmem_total_bytes, b);
+            freed += b;
+            /* Preserve ctrl_base_ptr only if its unmap failed above; otherwise clear full struct */
+            uint8_t *keep_ctrl     = eng->two_pass_arena.ctrl_base_ptr;
+            uint64_t keep_ctrl_va  = eng->two_pass_arena.ctrl_dsp_vaddr;
+            int      keep_ctrl_fd  = eng->two_pass_arena.ctrl_dmabuf_fd;
+            bool     keep_ctrl_rpc = eng->two_pass_arena.ctrl_is_rpcmem;
+            bool     keep_ctrl_dm  = eng->two_pass_arena.ctrl_dsp_mapped;
+            bool     keep_ctrl_vm  = eng->two_pass_arena.ctrl_va_mapped;
+            size_t   keep_ctrl_sz  = eng->two_pass_arena.layout.ctrl_total_bytes;
+            memset(&eng->two_pass_arena, 0, sizeof(eng->two_pass_arena));
+            eng->two_pass_arena.dmabuf_fd       = -1;
+            eng->two_pass_arena.ctrl_base_ptr   = keep_ctrl;
+            eng->two_pass_arena.ctrl_dsp_vaddr  = keep_ctrl_va;
+            eng->two_pass_arena.ctrl_dmabuf_fd  = keep_ctrl ? keep_ctrl_fd : -1;
+            eng->two_pass_arena.ctrl_is_rpcmem  = keep_ctrl_rpc;
+            eng->two_pass_arena.ctrl_dsp_mapped = keep_ctrl_dm;
+            eng->two_pass_arena.ctrl_va_mapped  = keep_ctrl_vm;
+            eng->two_pass_arena.layout.ctrl_total_bytes = keep_ctrl ? keep_ctrl_sz : 0u;
+            eng->two_pass_stats.two_pass_dma_buf_mib = 0.0;
+        }
+    }
+#else
+    if (eng->tp_ygpu_ptr) {
+        if (!eng->tp_ygpu_aliases_dense_io) {
+            freed += (uint64_t)eng->tp_ygpu_bytes;
+            free(eng->tp_ygpu_ptr);
+        }
+        eng->tp_ygpu_ptr              = NULL;
+        eng->tp_ygpu_va               = 0ULL;
+        eng->tp_ygpu_fd               = -1;
+        eng->tp_ygpu_byte_off         = 0u;
+        eng->tp_ygpu_bytes            = 0u;
+        eng->tp_ygpu_is_rpcmem        = false;
+        eng->tp_ygpu_dsp_mapped       = false;
+        eng->tp_ygpu_va_mapped        = false;
+        eng->tp_ygpu_aliases_dense_io = false;
+    }
+    if (eng->tp_df_taps_ptr) {
+        freed += (uint64_t)eng->tp_df_taps_bytes;
+        free(eng->tp_df_taps_ptr);
+        eng->tp_df_taps_ptr        = NULL;
+        eng->tp_df_taps_va         = 0ULL;
+        eng->tp_df_taps_fd         = -1;
+        eng->tp_df_taps_bytes      = 0u;
+        eng->tp_df_taps_is_rpcmem  = false;
+        eng->tp_df_taps_dsp_mapped = false;
+        eng->tp_df_taps_va_mapped  = false;
+    }
+    if (eng->two_pass_arena.base_ptr || eng->two_pass_arena.ctrl_base_ptr) {
+        if (eng->two_pass_arena.base_ptr)      freed += (uint64_t)eng->two_pass_arena.layout.total_bytes;
+        if (eng->two_pass_arena.ctrl_base_ptr) freed += (uint64_t)eng->two_pass_arena.layout.ctrl_total_bytes;
+        q4_two_pass_arena_free_host(&eng->two_pass_arena);
+        eng->two_pass_arena.dmabuf_fd      = -1;
+        eng->two_pass_arena.ctrl_dmabuf_fd = -1;
+        eng->two_pass_stats.two_pass_dma_buf_mib = 0.0;
+    }
+#endif
+    return freed;
+}
+
+/* #1541 V2.2-2 + P0-1/P0-2: Real Chunk-Paged DMA-BUF & MADV_DONTNEED Elastic Shrink/Reclaim */
+int q4_engine_elastic_shrink_ex(q4_engine_t *eng,
+                                uint64_t target_reclaim_bytes,
+                                uint32_t min_base_chunks,
+                                q4_elastic_result_t *out) {
     q4_elastic_result_t res;
     memset(&res, 0, sizeof(res));
     const uint64_t t0 = q4_now_ns();
@@ -11338,30 +12061,75 @@ int q4_engine_elastic_shrink(q4_engine_t *eng, q4_elastic_result_t *out) {
     res.engram_cache_freed   = tr.engram_cache_freed;
     res.prefix_slots_evicted = tr.prefix_slots_evicted;
 
-    /* 2. MADV_DONTNEED anonymous host-RAM Tier-2 warm expert slabs (immutable weights untouched!) */
-    if (eng->ecache) {
-        res.t2_madvise_bytes = q4_ecache_elastic_shrink(eng->ecache, &res.t2_slots_evicted);
+    /* 2. Check DSP quiescence BEFORE unmapping ANY DMA-BUF slabs (two_pass_arena or T2 chunks) */
+    const bool dsp_idle = eng_dsp_is_quiescent(eng);
+    if (dsp_idle) {
+        if (eng->ecache) {
+            /* Detach any Vulkan/OpenCL imported T2 DMA-BUF handles before unmap/free */
+            q4_ecache_detach_gpu(eng->ecache);
+            if (min_base_chunks == 0u) {
+                /* Emergency full-T2 collapse: cancel D0.5 staging carved from chunk 0 first */
+                q4_ecache_d05_cancel_all(eng->ecache);
+                q4_ecache_d05_bind_mailbox(eng->ecache, NULL, NULL);
+                eng->d05_active          = false;
+                eng->d05_zeroshot_active = false;
+            }
+        }
+        /* P0-2: Release idle ephemeral TWO_PASS arena (safe fallback to chunked prefill!) */
+        res.two_pass_dmabuf_freed = eng_release_ephemeral_two_pass_arena(eng);
     }
 
-    /* 3. Spill dirty KV pages & MADV_DONTNEED released KV-spill RAM slots + scratch */
+    /* 3. Reclaim Tier-2 warm slabs: BOTH chunk-paged DMA-BUF (HAP_MEM_UNMAP + rpcmem_free)
+     *    AND anonymous host-RAM slabs (MADV_DONTNEED). Immutable Tier-1 weights untouched! */
+    if (eng->ecache) {
+        if (dsp_idle) {
+            q4_ecache_elastic_dmabuf_result_t dres;
+            (void)q4_ecache_elastic_shrink_dmabuf(eng->ecache, target_reclaim_bytes, min_base_chunks, &dres);
+            res.t2_dmabuf_reclaimed_bytes = dres.dmabuf_bytes_reclaimed;
+            res.t2_madvise_bytes          = dres.madvise_bytes_reclaimed;
+            res.t2_slots_evicted          = dres.slots_evicted;
+            res.t2_chunks_shrunk          = dres.chunks_shrunk;
+            res.t2_chunks_quarantined     = q4_ecache_smmu_quarantine_count(eng->ecache);
+            res.t2_chunks_active          = dres.chunks_active;
+        } else {
+            res.t2_chunks_quarantined = q4_ecache_smmu_quarantine_count(eng->ecache);
+            res.t2_chunks_active      = q4_ecache_active_t2_chunks(eng->ecache);
+        }
+    }
+
+    /* 4. Spill dirty KV pages & MADV_DONTNEED released KV-spill RAM slots + scratch */
     if (eng->kv_spill) {
         res.kv_spill_madvise_bytes = q4_kv_elastic_shrink(eng->kv_spill);
     }
 
-    /* 4. Return freed heap arenas back to OS cleanly */
+    /* 5. Return freed heap arenas back to OS cleanly */
     q4_purge_allocator_memory();
 
+    /* 6. Record pressure event & latch Xiaomi/HyperOS sticky floor when no_regrow_churn is active */
+    q4_mem_pressure_level_t rec_lvl = (min_base_chunks == 0u)
+                                    ? Q4_MEM_PRESSURE_EMERGENCY
+                                    : Q4_MEM_PRESSURE_CRITICAL;
+    q4_mem_pressure_record_shrink(&eng->pressure_guard, rec_lvl, q4_now_ns());
+
     eng->elastic_shrunk = true;
-    res.shrunk = true;
+    res.shrunk          = true;
+    res.pressure_level  = (int)rec_lvl;
     res.bytes_reclaimed = res.prefix_ram_freed + res.kv_streamer_freed +
                           res.engram_cache_freed + res.t2_madvise_bytes +
+                          res.t2_dmabuf_reclaimed_bytes + res.two_pass_dmabuf_freed +
                           res.kv_spill_madvise_bytes;
-    res.elapsed_ms = (double)(q4_now_ns() - t0) * 1e-6;
+    res.elapsed_ms      = (double)(q4_now_ns() - t0) * 1e-6;
     if (out) *out = res;
     return 0;
 }
 
-int q4_engine_elastic_reclaim(q4_engine_t *eng, q4_elastic_result_t *out) {
+int q4_engine_elastic_shrink(q4_engine_t *eng, q4_elastic_result_t *out) {
+    return q4_engine_elastic_shrink_ex(eng, 0ULL, 1u, out);
+}
+
+int q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
+                                 bool force_override_churn_guard,
+                                 q4_elastic_result_t *out) {
     q4_elastic_result_t res;
     memset(&res, 0, sizeof(res));
     const uint64_t t0 = q4_now_ns();
@@ -11369,7 +12137,35 @@ int q4_engine_elastic_reclaim(q4_engine_t *eng, q4_elastic_result_t *out) {
         if (out) *out = res;
         return -1;
     }
-    if (eng->ecache)   q4_ecache_elastic_reclaim(eng->ecache);
+
+    /* P0-1: Xiaomi/HyperOS no-regrow-churn sticky floor guard — prevents OOM/LMKD sawtooth kill! */
+    if (!force_override_churn_guard &&
+        eng->pressure_guard.no_regrow_churn &&
+        eng->pressure_guard.sticky_floor_active) {
+        eng->pressure_guard.regrow_blocked_events++;
+        res.shrunk                     = eng->elastic_shrunk;
+        res.regrow_blocked_churn_guard = true;
+        res.pressure_level             = (int)eng->pressure_guard.last_level;
+        if (eng->ecache) {
+            res.t2_chunks_active      = q4_ecache_active_t2_chunks(eng->ecache);
+            res.t2_chunks_quarantined = q4_ecache_smmu_quarantine_count(eng->ecache);
+        }
+        res.elapsed_ms = (double)(q4_now_ns() - t0) * 1e-6;
+        if (out) *out = res;
+        return 0;
+    }
+    if (force_override_churn_guard) {
+        eng->pressure_guard.sticky_floor_active = false;
+    }
+
+    if (eng->ecache) {
+        q4_ecache_elastic_dmabuf_result_t dres;
+        (void)q4_ecache_elastic_regrow_dmabuf(eng->ecache, 0u, &dres);
+        res.t2_chunks_regrown     = dres.chunks_regrown;
+        res.t2_chunks_active      = dres.chunks_active;
+        res.t2_chunks_quarantined = q4_ecache_smmu_quarantine_count(eng->ecache);
+        q4_ecache_elastic_reclaim(eng->ecache);
+    }
     if (eng->kv_spill) q4_kv_elastic_reclaim(eng->kv_spill);
     if (eng->engram && eng->saved_engram_cache_mb > 0u) {
         (void)q4_engram_set_cache_mb(eng->engram, eng->saved_engram_cache_mb);
@@ -11377,7 +12173,78 @@ int q4_engine_elastic_reclaim(q4_engine_t *eng, q4_elastic_result_t *out) {
     }
     eng->elastic_shrunk = false;
     res.shrunk          = false;
+    res.pressure_level  = (int)Q4_MEM_PRESSURE_NONE;
     res.elapsed_ms      = (double)(q4_now_ns() - t0) * 1e-6;
+    if (out) *out = res;
+    return 0;
+}
+
+int q4_engine_elastic_reclaim(q4_engine_t *eng, q4_elastic_result_t *out) {
+    return q4_engine_elastic_reclaim_ex(eng, false, out);
+}
+
+int q4_engine_check_memory_pressure(q4_engine_t *eng, q4_elastic_result_t *out) {
+    q4_elastic_result_t res;
+    memset(&res, 0, sizeof(res));
+    if (!eng) {
+        if (out) *out = res;
+        return -1;
+    }
+    const uint64_t now_ns = q4_now_ns();
+    eng->pressure_guard.last_poll_ns = now_ns;
+
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    if (si.mem_total_mb <= 0.0) {
+        res.shrunk = eng->elastic_shrunk;
+        if (out) *out = res;
+        return 0;
+    }
+
+    const q4_mem_pressure_level_t lvl = q4_mem_pressure_eval(
+        &eng->pressure_guard, si.mem_avail_mb, si.swap_total_mb, si.swap_free_mb);
+    eng->pressure_guard.last_level = lvl;
+
+    if (lvl >= Q4_MEM_PRESSURE_LOW) {
+        uint32_t min_base = 1u;
+        uint64_t target_b = 0ULL;
+        if (lvl == Q4_MEM_PRESSURE_EMERGENCY) {
+            min_base = 0u;
+        } else if (lvl == Q4_MEM_PRESSURE_LOW) {
+            const uint32_t act = eng->ecache ? q4_ecache_active_t2_chunks(eng->ecache) : 0u;
+            min_base = (act > 2u) ? (act / 2u) : 1u;
+            target_b = 256ULL << 20;
+        }
+        int rc = q4_engine_elastic_shrink_ex(eng, target_b, min_base, &res);
+        res.pressure_level = (int)lvl;
+        if (out) *out = res;
+        return rc;
+    }
+
+    if (eng->elastic_shrunk) {
+        if (q4_mem_pressure_can_regrow(&eng->pressure_guard,
+                                       si.mem_avail_mb, si.swap_total_mb, si.swap_free_mb,
+                                       now_ns)) {
+            return q4_engine_elastic_reclaim_ex(eng, false, out);
+        }
+        res.shrunk                     = true;
+        res.regrow_blocked_churn_guard = (eng->pressure_guard.no_regrow_churn &&
+                                          eng->pressure_guard.sticky_floor_active);
+        res.pressure_level             = (int)lvl;
+        if (eng->ecache) {
+            res.t2_chunks_active      = q4_ecache_active_t2_chunks(eng->ecache);
+            res.t2_chunks_quarantined = q4_ecache_smmu_quarantine_count(eng->ecache);
+        }
+        if (out) *out = res;
+        return 0;
+    }
+
+    res.shrunk         = false;
+    res.pressure_level = (int)lvl;
+    if (eng->ecache) {
+        res.t2_chunks_active      = q4_ecache_active_t2_chunks(eng->ecache);
+        res.t2_chunks_quarantined = q4_ecache_smmu_quarantine_count(eng->ecache);
+    }
     if (out) *out = res;
     return 0;
 }

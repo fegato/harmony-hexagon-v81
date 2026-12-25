@@ -46,6 +46,7 @@ typedef struct q4_kv_streamer_config {
     uint32_t    n_workers;       /* Background mt_pread threads (1..4, default 2) */
     uint32_t    stage_cap_tokens;/* Per-slot staging cap (default 2048 for O(1) sparse, or full ctx) */
     bool        use_o_direct;    /* Use O_DIRECT on backing file ONLY into private host bounce bufs */
+    bool        unlink_on_open;  /* P0-2: Unlink backing file immediately after open (0 B crash orphans) */
 } q4_kv_streamer_config_t;
 
 typedef struct q4_kv_streamer_stats {
@@ -67,6 +68,7 @@ typedef struct q4_kv_streamer_stats {
     uint64_t trims_performed;
     uint64_t trim_bytes_reclaimed;
     bool     o_direct_bounce_active;
+    bool     unlinked_on_open;         /* P0-2: true iff backing file was unlinked on open */
 } q4_kv_streamer_stats_t;
 
 void q4_kv_streamer_config_default(q4_kv_streamer_config_t *cfg);
