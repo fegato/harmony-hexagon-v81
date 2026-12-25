@@ -1818,6 +1818,71 @@ static void test_mushaf_tiler_and_anchored_stitcher(void) {
             q4_vlocr_close(ceng);
         }
         (void)remove(cpath);
+
+        /* 6f-5a: Detached smaller-font top Basmalah (20px + 6px floating Shadda) above
+         *        14x55px vocalized lines -> MUST NOT be deleted or cropped off Strip 0! */
+        const uint32_t bw = 1200u, bh = 2400u;
+        uint8_t *bpage = (uint8_t *)malloc((size_t)bw * (size_t)bh * 4u);
+        CHECK(bpage != NULL, "6f-5a: alloc 1200x2400 detached top-Basmalah Mushaf page");
+        if (bpage) {
+            fill_rgba_rect(bpage, bw, bh, 0u, 0u, bw, bh, 248u, 246u, 240u);
+            /* Top 20px Basmalah at y=[140..160) with ~65% Arabic word-block fill + 6px Shadda at [128..134) */
+            for (uint32_t x = 320u; x < 880u; x += 64u) {
+                const uint32_t wx1 = (x + 42u < 880u) ? (x + 42u) : 880u;
+                fill_rgba_rect(bpage, bw, bh, x, 140u, wx1, 160u, 22u, 22u, 24u);
+                fill_rgba_rect(bpage, bw, bh, x + 8u, 128u, x + 26u, 134u, 26u, 26u, 28u);
+            }
+            /* 14x55px vocalized Quran lines at y = 240 + i*145 */
+            for (uint32_t i = 0u; i < 14u; i++) {
+                const uint32_t y0 = 240u + i * 145u;
+                for (uint32_t x = 160u; x < 1040u; x += 64u) {
+                    const uint32_t wx1 = (x + 42u < 1040u) ? (x + 42u) : 1040u;
+                    fill_rgba_rect(bpage, bw, bh, x, y0, wx1, y0 + 55u, 22u, 22u, 24u);
+                }
+            }
+            q4_vlocr_line_band_t blines[64];
+            uint32_t bnl = 0u, bsat = 0u;
+            CHECK(q4_vlocr_detect_mushaf_lines(bpage, bw, bh, blines, 64u,
+                                               &bnl, &bsat, NULL, NULL) == Q4_VLOCR_OK &&
+                  bnl == 15u && bsat == 1u &&
+                  blines[0].y0 <= 129u && blines[0].y1 >= 159u,
+                  "6f-5a: detached 20px top Basmalah + its 6px diacritic preserved as Line 0 (15/15 lines!)");
+            q4_vlocr_mushaf_plan_t bp;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(bpage, bw, bh, 1048576u, 786432u, NULL, &bp) == Q4_VLOCR_OK &&
+                  bp.n_lines == 15u && bp.triggered_tiling && bp.n_strips == 4u &&
+                  bp.strips[0].src_box.y0 <= 128u,
+                  "6f-5a: Strip 0 encloses 100% of detached top Basmalah [128..160) (ZERO lost!)");
+            q4_vlocr_mushaf_plan_free(&bp);
+            free(bpage);
+        }
+
+        /* 6f-5b: Single-pass 6-line 1600x2400 page with 5x55px centered lines [450..1150]
+         *        + 1 detached 20px wider bottom verse [160..1440] at y=[1800..1820) (~65% word fill) */
+        const uint32_t ow = 1600u, oh = 2400u;
+        uint8_t *opage = (uint8_t *)malloc((size_t)ow * (size_t)oh * 4u);
+        CHECK(opage != NULL, "6f-5b: alloc 1600x2400 detached wide-bottom-verse page");
+        if (opage) {
+            fill_rgba_rect(opage, ow, oh, 0u, 0u, ow, oh, 248u, 246u, 240u);
+            for (uint32_t i = 0u; i < 5u; i++) {
+                const uint32_t y0 = 180u + i * 310u;
+                for (uint32_t x = 450u; x < 1150u; x += 64u) {
+                    const uint32_t wx1 = (x + 42u < 1150u) ? (x + 42u) : 1150u;
+                    fill_rgba_rect(opage, ow, oh, x, y0, wx1, y0 + 55u, 22u, 22u, 24u);
+                }
+            }
+            /* Detached 20px wider bottom verse spanning [160..1440] at y=[1800..1820) */
+            for (uint32_t x = 160u; x < 1440u; x += 64u) {
+                const uint32_t wx1 = (x + 42u < 1440u) ? (x + 42u) : 1440u;
+                fill_rgba_rect(opage, ow, oh, x, 1800u, wx1, 1820u, 22u, 22u, 24u);
+            }
+            q4_vlocr_mushaf_plan_t op;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(opage, ow, oh, 1048576u, 786432u, NULL, &op) == Q4_VLOCR_OK &&
+                  op.n_lines == 6u && !op.triggered_tiling && op.n_strips == 1u &&
+                  op.strips[0].src_box.x0 <= 160u && op.strips[0].src_box.x1 >= 1440u,
+                  "6f-5b: detached 20px wide bottom verse preserved (n_lines=6, x=[160..1440], 0px clipped!)");
+            q4_vlocr_mushaf_plan_free(&op);
+            free(opage);
+        }
     }
 }
 

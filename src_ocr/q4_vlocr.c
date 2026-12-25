@@ -3906,6 +3906,7 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
     const size_t p18_idx = (size_t)((double)(n_nz - 1u) * 0.18);
     float thr = nz_vals[p18_idx] * 0.55f;
     if (thr < 0.0045f) thr = 0.0045f;
+    if (thr > 0.1200f) thr = 0.1200f;
     free(nz_vals);
 
     typedef struct vl_raw_band {
@@ -4034,6 +4035,47 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
     if (n_parents > 0u) {
         const uint32_t max_reach = ((uint32_t)(med_h_init * 0.95f) > 12u)
                                  ? (uint32_t)(med_h_init * 0.95f) : 12u;
+        const uint32_t min_detached_h = ((uint32_t)(med_h_init * 0.20f) > 8u)
+                                      ? (uint32_t)(med_h_init * 0.20f) : 8u;
+
+        /* Pass A (order-independent): Promote detached substantial smaller-font Quran lines
+         * (e.g. 20px Basmalah / Surah title / short verse separated by > max_reach from
+         * taller vocalized lines) back to independent parent lines so they are NEVER deleted
+         * AND any floating Harakat attached to them can merge cleanly in Pass B! */
+        bool promote[256];
+        memset(promote, 0, sizeof(promote));
+        for (uint32_t i = 0u; i < n_raw; i++) {
+            if (!raw[i].alive || !raw[i].is_sat) continue;
+            const uint32_t bh = raw[i].orig_y1 - raw[i].orig_y0;
+            if (bh < min_detached_h) continue;
+            int prev_p = -1;
+            for (int p = (int)i - 1; p >= 0; p--) {
+                if (raw[p].alive && !raw[p].is_sat) { prev_p = p; break; }
+            }
+            int next_p = -1;
+            for (uint32_t p = i + 1u; p < n_raw; p++) {
+                if (raw[p].alive && !raw[p].is_sat) { next_p = (int)p; break; }
+            }
+            const uint32_t gap_prev = (prev_p >= 0)
+                                    ? ((raw[i].orig_y0 >= raw[prev_p].orig_y1)
+                                       ? (raw[i].orig_y0 - raw[prev_p].orig_y1) : 0u)
+                                    : UINT32_MAX;
+            const uint32_t gap_next = (next_p >= 0)
+                                    ? ((raw[next_p].orig_y0 >= raw[i].orig_y1)
+                                       ? (raw[next_p].orig_y0 - raw[i].orig_y1) : 0u)
+                                    : UINT32_MAX;
+            const uint32_t best_gap = (gap_prev < gap_next) ? gap_prev : gap_next;
+            if (best_gap > max_reach) {
+                promote[i] = true;
+            }
+        }
+        for (uint32_t i = 0u; i < n_raw; i++) {
+            if (promote[i]) raw[i].is_sat = false;
+        }
+
+        /* Pass B: Merge genuine nearby floating diacritic satellites into their nearest
+         * parent line (measuring gaps strictly against unmutated original parent bounds
+         * so stacked Waqf + Shadda/Fatha satellites never invert!). */
         for (uint32_t i = 0u; i < n_raw; i++) {
             if (!raw[i].alive || !raw[i].is_sat) continue;
             int prev_p = -1;
@@ -4044,8 +4086,6 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
             for (uint32_t p = i + 1u; p < n_raw; p++) {
                 if (raw[p].alive && !raw[p].is_sat) { next_p = (int)p; break; }
             }
-            /* Measure gaps strictly against unmutated original parent bounds so stacked
-             * diacritics (e.g. Waqf above Shadda/Fatha above parent line) never invert! */
             const uint32_t gap_prev = (prev_p >= 0)
                                     ? ((raw[i].orig_y0 >= raw[prev_p].orig_y1)
                                        ? (raw[i].orig_y0 - raw[prev_p].orig_y1) : 0u)
