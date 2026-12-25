@@ -1345,6 +1345,7 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
     const uint32_t KV_SA  = c->dec_kv_heads;
     const uint32_t KV_CA  = c->dec_ca_kv_heads;
     const uint32_t HD     = c->dec_head_dim;
+    const uint32_t Q_DIM  = H * HD;
     const uint32_t FFN    = c->dec_ffn_dim;
     const float    eps    = c->rms_norm_eps;
     const float    scale  = 1.0f / sqrtf((float)HD);
@@ -1372,7 +1373,7 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
             rc = Q4_AUD_ERR_NOTFOUND;
             break;
         }
-        if (L->sa_q_w->dims[0] != D || L->sa_q_w->dims[1] != D ||
+        if (L->sa_q_w->dims[0] != Q_DIM || L->sa_q_w->dims[1] != D ||
             L->sa_k_w->dims[0] != dc->sa_kv_dim || L->sa_k_w->dims[1] != D ||
             L->sa_v_w->dims[0] != dc->sa_kv_dim || L->sa_v_w->dims[1] != D) {
             rc = Q4_AUD_ERR_FORMAT;
