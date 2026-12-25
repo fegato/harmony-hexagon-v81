@@ -32197,6 +32197,20 @@ static void test_v302_8gb_ufs_stream_adaptive_k(void) {
         CHECK(k_rec == 8u && c8.step_ups >= 3ULL,
               "8GB-AdaptK: live saturated step recovery climbs K=1 -> K=2 -> K=4 -> K=8 cleanly");
 
+        /* Warm 99% cache hit -> sudden genuine 0.0% hit (100% Belady UFS thrash) must NOT be ignored;
+         * negative sentinel (-1.0) preserves existing ema_miss_rate cleanly. */
+        q4_8gb_adapt_k_t c_thrash;
+        q4_8gb_adapt_k_init(&c_thrash, &cfg8);
+        for (int i = 0; i < 6; i++) (void)q4_8gb_adapt_k_observe_al(&c_thrash, 2.1, 99.0);
+        const double warm_miss = c_thrash.ema_miss_rate;
+        (void)q4_8gb_adapt_k_observe_al(&c_thrash, 2.1, -1.0);
+        const bool sentinel_kept = (fabs(c_thrash.ema_miss_rate - warm_miss) < 1e-12 &&
+                                    q4_8gb_adapt_k_choose_k(&c_thrash) == 8u);
+        uint32_t k_thrash = 8u;
+        for (int i = 0; i < 12; i++) k_thrash = q4_8gb_adapt_k_observe_al(&c_thrash, 2.1, 0.0);
+        CHECK(sentinel_kept && c_thrash.ema_miss_rate > 0.90 && k_thrash == 1u,
+              "8GB-AdaptK: genuine 0.0% hit rate (100% UFS thrash) exits warm K=8 -> K=1 while -1.0 is no-telemetry sentinel");
+
         q4_engine_config_t ec16, ec8;
         q4_engine_config_default(&ec16); ec16.cpu_ref_mode = true; ec16.ram_budget_mb = 0u;
         q4_engine_config_default(&ec8);  ec8.cpu_ref_mode  = true; ec8.ram_budget_mb  = 2800u;
@@ -32324,15 +32338,33 @@ static void test_v302_8gb_ufs_stream_adaptive_k(void) {
                   q4_8gb_plan_preadv_runs(ovl,      2u, 0u, true, bad_ord, bad_runs, 2u) < 0,
                   "8GB-preadv: fails closed on misaligned offset/len, uint64 overflow, and overlapping spans");
 
-            /* Malformed caller-supplied sorted_order OOB & mismatched total_bytes must fail closed */
+            /* Malformed caller-supplied sorted_order OOB, mismatched total_bytes, oversized req,
+             * empty run plan for n_reqs > 0, and DMA-BUF per-request fallback must all behave safely */
             uint32_t oob_ord[1] = { 99u };
             q4_8gb_preadv_run_t bad_run_oob = { 0ULL, rec_sz, 0u, 1u, false };
             q4_8gb_preadv_run_t bad_run_sz  = { 0ULL, rec_sz + 4096u, 0u, 1u, false };
             uint32_t valid_ord0[1] = { 0u };
+            q4_8gb_io_req_t bad_huge = { 0ULL, Q4_8GB_MAX_RUN_BYTES_CAP + 4096u, 0u, dsts[0], false };
             CHECK(rfd >= 0 &&
+                  q4_8gb_plan_preadv_runs(&bad_huge, 1u, 0u, true, bad_ord, bad_runs, 2u) < 0 &&
+                  q4_8gb_exec_preadv_runs(rfd, false, reqs, 5u, order, runs, 0u, NULL) < 0 &&
                   q4_8gb_exec_preadv_runs(rfd, false, reqs, 5u, oob_ord, &bad_run_oob, 1u, NULL) < 0 &&
                   q4_8gb_exec_preadv_runs(rfd, false, reqs, 5u, valid_ord0, &bad_run_sz, 1u, NULL) < 0,
-                  "8GB-preadv: exec fails closed on OOB sorted_order index or mismatched run total_bytes");
+                  "8GB-preadv: fails closed on >4 MiB req, n_runs==0 with n_reqs>0, OOB sorted_order, or mismatched run total_bytes");
+
+            /* Per-request fallback with is_dmabuf=true under o_direct=true must bounce (never raw O_DIRECT) */
+            q4_8gb_io_req_t fb_reqs[2] = {
+                { (uint64_t)total_sz - 4096ULL, 4096u, 0u, dsts[0], true },
+                { (uint64_t)total_sz,           4096u, 1u, dsts[1], true } /* Past EOF -> forces per-req fallback */
+            };
+            memset(dsts[0], 0, 4096u);
+            uint32_t fb_ord[2] = { 0u, 1u };
+            q4_8gb_preadv_run_t fb_run = { (uint64_t)total_sz - 4096ULL, 8192u, 0u, 2u, true };
+            q4_8gb_preadv_stats_t fb_st;
+            int fb_rc = q4_8gb_exec_preadv_runs(rfd, true, fb_reqs, 2u, fb_ord, &fb_run, 1u, &fb_st);
+            CHECK(fb_rc < 0 && fb_st.fallback_singles == 1u && fb_st.efault_bounces == 1u &&
+                  memcmp(dsts[0], golden + ((size_t)total_sz - 4096u), 4096u) == 0,
+                  "8GB-preadv: per-request fallback bounces valid DMA-BUF req & fails closed on EOF req");
 
             if (rfd >= 0) close(rfd);
             for (int i = 0; i < 5; i++) free(dsts[i]);
@@ -32564,15 +32596,19 @@ static void test_v302_8gb_ufs_stream_adaptive_k(void) {
                   audit.saved_vs_full_w6_bytes == (uint64_t)(V - V_EFF) * 1600ULL,
                   "8GB-ArabicHot: 100% of all 8,829 Arabic+Bidi (8,826 5-block + 349 Tashkeel + 3 Bidi) + 256 byte tokens pinned in 64K hot lm_head (saves 278.91 MiB!)");
 
-            uint32_t cands[68], hot_r[68], hot_p[68], cold_r[68];
+            uint32_t cands[71], hot_r[71], hot_p[71], cold_r[71];
             for (uint32_t i = 0u; i < 61u; i++) cands[i] = ar_ids[69u + i * 100u];
             cands[61] = bidi3[0]; cands[62] = bidi3[1]; cands[63] = bidi3[2];
             for (uint32_t i = 0u; i < 4u; i++) cands[64u + i] = n2o[M_STAT + 100u + i];
+            cands[68] = V; cands[69] = V + 77u; cands[70] = UINT32_MAX; /* OOB -> must be dropped! */
             uint32_t n_hot = 0u, n_cold = 0u;
-            q4_8gb_lmhead_split_candidates(&vp, cands, 68u, hot_r, hot_p, &n_hot, cold_r, &n_cold);
-            CHECK(n_hot == 64u && n_cold == 4u && hot_p[0] < M_STAT &&
-                  o2n[cold_r[0]] >= M_STAT,
-                  "8GB-ArabicHot: W2 shortlist partitioner routes 64/64 Arabic+Bidi to hot RAM (0% UFS spill) & 4 tail IDs to cold UFS");
+            q4_8gb_lmhead_split_candidates(&vp, cands, 71u, hot_r, hot_p, &n_hot, cold_r, &n_cold);
+            bool all_hot_in_bounds = (n_hot == 64u && n_cold == 4u);
+            for (uint32_t i = 0u; i < n_hot && all_hot_in_bounds; i++) {
+                if (hot_r[i] >= V || hot_p[i] >= M_STAT) all_hot_in_bounds = false;
+            }
+            CHECK(all_hot_in_bounds && o2n[cold_r[0]] >= M_STAT,
+                  "8GB-ArabicHot: W2 shortlist partitioner routes 64/64 Arabic+Bidi to hot RAM, 4 tail to cold, & drops OOB >= vocab_size");
 
             const uint32_t bad_ar_raw  = ar_ids[500u];
             const uint32_t bad_ar_perm = o2n[bad_ar_raw];

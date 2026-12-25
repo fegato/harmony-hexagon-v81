@@ -123,23 +123,28 @@ double   q4_8gb_ufs_amp_ratio(uint32_t k, double al, double temp_corr);
 /* Select current verify K in {8, 4, 2, 1} (returns 8 unconditionally when !ufs_spill_active). */
 uint32_t q4_8gb_adapt_k_choose_k(const q4_8gb_adapt_k_t *c);
 
-/* Clamp requested draft_n (= K - 1) to active adaptive ceiling; returns 0 when K == 1. */
+/* Clamp requested draft_n (= K - 1) to active adaptive ceiling; returns 0 when K == 1.
+ * Pass cache_hit_pct in [0.0 .. 100.0] when live ecache lookups exist (0.0 == 100% UFS miss),
+ * or cache_hit_pct < 0.0 (e.g. -1.0) when no cache telemetry is available. */
 uint32_t q4_8gb_adapt_k_cap_draft_n(q4_8gb_adapt_k_t *c,
                                     double cache_hit_pct,
                                     uint32_t req_draft_n);
 
-/* Update controller directly from measured Acceptance Length (AL >= 1.0) & cache_hit_pct. */
+/* Update controller directly from measured Acceptance Length (AL >= 1.0) & cache_hit_pct
+ * ([0.0 .. 100.0], or < 0.0 if telemetry unavailable). */
 uint32_t q4_8gb_adapt_k_observe_al(q4_8gb_adapt_k_t *c,
                                    double observed_al,
                                    double cache_hit_pct);
 
-/* Update controller from a live speculative verify step (actual_dn in 1..7, accepted <= actual_dn). */
+/* Update controller from a live speculative verify step (actual_dn in 1..7, accepted <= actual_dn).
+ * Pass cache_hit_pct in [0.0 .. 100.0], or < 0.0 if telemetry unavailable. */
 uint32_t q4_8gb_adapt_k_observe_step(q4_8gb_adapt_k_t *c,
                                      uint32_t actual_dn,
                                      uint32_t accepted,
                                      double cache_hit_pct);
 
-/* Record a K=1 pure-AR step so periodic K=2 re-probe can detect prompt-regime recovery. */
+/* Record a K=1 pure-AR step so periodic K=2 re-probe can detect prompt-regime recovery.
+ * Pass cache_hit_pct in [0.0 .. 100.0], or < 0.0 if telemetry unavailable. */
 void     q4_8gb_adapt_k_observe_ar_step(q4_8gb_adapt_k_t *c, double cache_hit_pct);
 
 /* =========================================================================

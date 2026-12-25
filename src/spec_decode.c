@@ -3733,13 +3733,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         /* Select mode and draft length for this step */
         uint32_t dn = 0;
         double cur_hit_pct = 0.0;
+        double adapt_8gb_hit_pct = -1.0; /* < 0.0 = no telemetry; 0.0 = genuine 100% UFS miss */
         if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram ||
              gp.draft_adaptive || adapt_8gb.ufs_spill_active) &&
             q4_engine_ecache(eng)) {
             q4_expert_cache_stats_t ecs;
             q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
             if (ecs.turn_lookups > 0) {
-                cur_hit_pct = (ecs.turn_hit_rate_pct > 0.0) ? ecs.turn_hit_rate_pct : 1e-6;
+                cur_hit_pct       = (ecs.turn_hit_rate_pct > 0.0) ? ecs.turn_hit_rate_pct : 1e-6;
+                adapt_8gb_hit_pct = ecs.turn_hit_rate_pct;
             }
             /* #1630 EG-A8 (unsloth#24543): Track recent per-step delta MoE cache hit rate for
              * --spec auto Disk-Spill Stand-Down (0 change when --spec dflash2 forced or >=70%). */
@@ -3916,7 +3918,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
          * (active ONLY in UFS-spill / <= 8 GB budget mode; 100% untouched on 16 GB full-resident!) */
         if (adapt_8gb.ufs_spill_active && dn > 0u && gp.draft_n == 0 &&
             (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
-            dn = q4_8gb_adapt_k_cap_draft_n(&adapt_8gb, cur_hit_pct, dn);
+            dn = q4_8gb_adapt_k_cap_draft_n(&adapt_8gb, adapt_8gb_hit_pct, dn);
         }
 
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
@@ -3944,7 +3946,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             }
             if (adapt_8gb.ufs_spill_active &&
                 (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_DFLY2 || gp.spec_mode == Q4_SPEC_AUTO)) {
-                q4_8gb_adapt_k_observe_ar_step(&adapt_8gb, cur_hit_pct);
+                q4_8gb_adapt_k_observe_ar_step(&adapt_8gb, adapt_8gb_hit_pct);
             }
             if (gp.spec_mode == Q4_SPEC_AUTO) {
                 if (hw->has_dflash2 && !scost.df_disabled &&
@@ -4996,12 +4998,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         q4_spec_mode_t nmode = Q4_SPEC_OFF;
                         uint32_t nd = 0u;
                         double next_hit_pct = cur_hit_pct;
-                        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || gp.draft_adaptive) &&
+                        double next_adapt_hit_pct = adapt_8gb_hit_pct;
+                        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec ||
+                             gp.draft_adaptive || adapt_8gb.ufs_spill_active) &&
                             q4_engine_ecache(eng)) {
                             q4_expert_cache_stats_t necs;
                             q4_ecache_get_stats(q4_engine_ecache(eng), &necs);
                             if (necs.turn_lookups > 0) {
-                                next_hit_pct = (necs.turn_hit_rate_pct > 0.0) ? necs.turn_hit_rate_pct : 1e-6;
+                                next_hit_pct       = (necs.turn_hit_rate_pct > 0.0) ? necs.turn_hit_rate_pct : 1e-6;
+                                next_adapt_hit_pct = necs.turn_hit_rate_pct;
                             }
                         }
                         uint32_t max_ctx = q4_engine_max_context(eng);
@@ -5057,9 +5062,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 q4_8gb_adapt_k_t tmp_adapt_8gb = adapt_8gb;
                                 if (!used_ngram && !used_tier0 &&
                                     (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
-                                    (void)q4_8gb_adapt_k_observe_step(&tmp_adapt_8gb, actual_dn, accepted, cur_hit_pct);
+                                    (void)q4_8gb_adapt_k_observe_step(&tmp_adapt_8gb, actual_dn, accepted, adapt_8gb_hit_pct);
                                 }
-                                nd = q4_8gb_adapt_k_cap_draft_n(&tmp_adapt_8gb, next_hit_pct, nd);
+                                nd = q4_8gb_adapt_k_cap_draft_n(&tmp_adapt_8gb, next_adapt_hit_pct, nd);
                             }
                             /* Check whether SAM will skip DFlash2 on the next step */
                             if (nd > 0u && gp.ngram_first && greedy) {
@@ -5218,7 +5223,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 }
                 if (adapt_8gb.ufs_spill_active &&
                     (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
-                    (void)q4_8gb_adapt_k_observe_step(&adapt_8gb, actual_dn, accepted, cur_hit_pct);
+                    (void)q4_8gb_adapt_k_observe_step(&adapt_8gb, actual_dn, accepted, adapt_8gb_hit_pct);
                 }
                 if (gp.spec_mode == Q4_SPEC_AUTO) {
                     q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);

@@ -127,7 +127,8 @@ static void adapt_k_count_cycle(q4_8gb_adapt_k_t *c, uint32_t k) {
 }
 
 static void adapt_k_update_miss(q4_8gb_adapt_k_t *c, double cache_hit_pct) {
-    if (!isfinite(cache_hit_pct) || cache_hit_pct <= 0.0) return;
+    /* < 0.0 (or non-finite) is the "no telemetry" sentinel; 0.0 is a genuine 100% UFS miss! */
+    if (!isfinite(cache_hit_pct) || cache_hit_pct < 0.0) return;
     double h = cache_hit_pct * 0.01;
     if (h < 0.0) h = 0.0;
     if (h > 1.0) h = 1.0;
@@ -352,7 +353,10 @@ int q4_8gb_plan_preadv_runs(const q4_8gb_io_req_t *reqs,
 
     /* Validate all requests fail-closed & initialize index order */
     for (uint32_t i = 0u; i < n_reqs; i++) {
-        if (!reqs[i].dst_ptr || reqs[i].byte_len == 0u) return -1;
+        if (!reqs[i].dst_ptr || reqs[i].byte_len == 0u ||
+            reqs[i].byte_len > Q4_8GB_MAX_RUN_BYTES_CAP) {
+            return -1;
+        }
         if (reqs[i].file_offset > (uint64_t)INT64_MAX - (uint64_t)reqs[i].byte_len) return -1;
         if (require_4k_align && !q4_8gb_io_req_is_4k_aligned(&reqs[i])) return -1;
         out_sorted_order[i] = i;
@@ -418,15 +422,22 @@ int q4_8gb_plan_preadv_runs(const q4_8gb_io_req_t *reqs,
     return (int)n_runs;
 }
 
-static ssize_t pread_exact_loop(int fd, uint8_t *dst, size_t len, uint64_t off, bool o_direct) {
+static ssize_t pread_exact_loop(int fd, uint8_t *dst, size_t len, uint64_t off,
+                                bool o_direct, int *out_errno) {
+    if (out_errno) *out_errno = 0;
     size_t done = 0u;
     while (done < len) {
         ssize_t r = pread(fd, dst + done, len - done, (off_t)(off + (uint64_t)done));
         if (r < 0) {
-            if (errno == EINTR) continue;
+            int e = errno;
+            if (e == EINTR) continue;
+            if (out_errno) *out_errno = e;
             return -1;
         }
-        if (r == 0) return -1;
+        if (r == 0) {
+            if (out_errno) *out_errno = EIO;
+            return -1;
+        }
         done += (size_t)r;
     }
     if (!o_direct && done > 0u) {
@@ -488,17 +499,10 @@ static int preadv_exact_run(int fd,
     return (done == want) ? 0 : -1;
 }
 
-static int bounce_read_run(int fd,
-                           bool o_direct,
-                           const q4_8gb_io_req_t *reqs,
-                           const uint32_t *sorted_order,
-                           const q4_8gb_preadv_run_t *run,
-                           uint8_t **io_bounce,
-                           size_t *io_bounce_cap) {
-    size_t need = ((size_t)run->total_bytes + (size_t)(Q4_8GB_ODIRECT_ALIGN - 1u))
+static int ensure_aligned_bounce(uint8_t **io_bounce, size_t *io_bounce_cap, size_t min_bytes) {
+    size_t need = (min_bytes + (size_t)(Q4_8GB_ODIRECT_ALIGN - 1u))
                 & ~(size_t)(Q4_8GB_ODIRECT_ALIGN - 1u);
     if (need < Q4_8GB_ODIRECT_ALIGN) need = Q4_8GB_ODIRECT_ALIGN;
-
     if (!(*io_bounce) || *io_bounce_cap < need) {
         size_t palign = q4_page_align_bytes();
         if (palign < Q4_8GB_ODIRECT_ALIGN) palign = Q4_8GB_ODIRECT_ALIGN;
@@ -508,9 +512,41 @@ static int bounce_read_run(int fd,
         *io_bounce     = (uint8_t *)nb;
         *io_bounce_cap = need;
     }
+    return 0;
+}
+
+static int bounce_read_single(int fd,
+                              bool o_direct,
+                              const q4_8gb_io_req_t *rq,
+                              uint8_t **io_bounce,
+                              size_t *io_bounce_cap) {
+    if (!rq || !rq->dst_ptr || rq->byte_len == 0u ||
+        rq->byte_len > Q4_8GB_MAX_RUN_BYTES_CAP) {
+        return -1;
+    }
+    if (ensure_aligned_bounce(io_bounce, io_bounce_cap, (size_t)rq->byte_len) != 0) {
+        return -1;
+    }
+    ssize_t r = pread_exact_loop(fd, *io_bounce, (size_t)rq->byte_len,
+                                 rq->file_offset, o_direct, NULL);
+    if (r != (ssize_t)rq->byte_len) return -1;
+    memcpy(rq->dst_ptr, *io_bounce, (size_t)rq->byte_len);
+    return 0;
+}
+
+static int bounce_read_run(int fd,
+                           bool o_direct,
+                           const q4_8gb_io_req_t *reqs,
+                           const uint32_t *sorted_order,
+                           const q4_8gb_preadv_run_t *run,
+                           uint8_t **io_bounce,
+                           size_t *io_bounce_cap) {
+    if (ensure_aligned_bounce(io_bounce, io_bounce_cap, (size_t)run->total_bytes) != 0) {
+        return -1;
+    }
 
     ssize_t r = pread_exact_loop(fd, *io_bounce, (size_t)run->total_bytes,
-                                 run->file_offset, o_direct);
+                                 run->file_offset, o_direct, NULL);
     if (r != (ssize_t)run->total_bytes) return -1;
 
     size_t off = 0u;
@@ -538,11 +574,11 @@ int q4_8gb_exec_preadv_runs(int fd,
     memset(&st, 0, sizeof(st));
     st.total_reqs = n_reqs;
     st.total_runs = n_runs;
-    if (n_reqs == 0u || n_runs == 0u) {
+    if (n_reqs == 0u) {
         if (out_stats) *out_stats = st;
         return 0;
     }
-    if (fd < 0 || !reqs || !sorted_order || !runs) {
+    if (n_runs == 0u || fd < 0 || !reqs || !sorted_order || !runs) {
         if (out_stats) *out_stats = st;
         return -1;
     }
@@ -606,17 +642,34 @@ int q4_8gb_exec_preadv_runs(int fd,
         }
 
         if (!run_ok) {
-            /* Per-request fallback to isolate failures cleanly */
+            /* Per-request fallback to isolate failures cleanly (NG-ODIR-DMABUF safe!) */
             bool all_singles_ok = true;
             for (uint32_t k = 0u; k < run->count; k++) {
                 const q4_8gb_io_req_t *rq = &reqs[sorted_order[run->first_sorted + k]];
-                ssize_t got = pread_exact_loop(fd, rq->dst_ptr, (size_t)rq->byte_len,
-                                               rq->file_offset, o_direct);
-                if (got != (ssize_t)rq->byte_len) {
+                bool single_ok = false;
+                if (o_direct && rq->is_dmabuf) {
+                    if (bounce_read_single(fd, o_direct, rq, &bounce, &bounce_cap) == 0) {
+                        single_ok = true;
+                        st.efault_bounces++;
+                    }
+                } else {
+                    int pe = 0;
+                    ssize_t got = pread_exact_loop(fd, rq->dst_ptr, (size_t)rq->byte_len,
+                                                   rq->file_offset, o_direct, &pe);
+                    if (got == (ssize_t)rq->byte_len) {
+                        single_ok = true;
+                    } else if (o_direct && (pe == EFAULT || pe == EINVAL)) {
+                        if (bounce_read_single(fd, o_direct, rq, &bounce, &bounce_cap) == 0) {
+                            single_ok = true;
+                            st.efault_bounces++;
+                        }
+                    }
+                }
+                if (!single_ok) {
                     all_singles_ok = false;
                 } else {
                     st.fallback_singles++;
-                    st.bytes_read += (uint64_t)got;
+                    st.bytes_read += (uint64_t)rq->byte_len;
                 }
             }
             if (!all_singles_ok) rc = -1;
@@ -1210,7 +1263,9 @@ void q4_8gb_lmhead_split_candidates(const struct q4_frspec_vocab *vp,
         const bool has_perm = (vp && vp->old_to_new && vp->vocab_size > 0u && vp->m_static > 0u);
         for (uint32_t i = 0u; i < n_cands; i++) {
             const uint32_t raw = cand_raw_ids[i];
-            if (has_perm && raw < vp->vocab_size) {
+            if (has_perm) {
+                /* Drop OOB raw token IDs fail-closed rather than emitting into hot array */
+                if (raw >= vp->vocab_size) continue;
                 const uint32_t pid = vp->old_to_new[raw];
                 if (pid < vp->m_static) {
                     if (out_hot_raw_ids)  out_hot_raw_ids[nh]  = raw;
