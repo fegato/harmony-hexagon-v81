@@ -269,6 +269,26 @@ static bool ocr_parse_cli_u32(const char *s, uint32_t lo, uint32_t hi, uint32_t 
     return true;
 }
 
+static bool ocr_parse_cli_wxh(const char *s, uint32_t lo, uint32_t hi,
+                              uint32_t *out_w, uint32_t *out_h) {
+    if (!s || !s[0] || !out_w || !out_h) return false;
+    const char *sep = strchr(s, 'x');
+    if (!sep) sep = strchr(s, 'X');
+    if (!sep || sep == s || sep[1] == '\0') return false;
+    const size_t wlen = (size_t)(sep - s);
+    if (wlen >= 16u) return false;
+    char wbuf[16];
+    memcpy(wbuf, s, wlen);
+    wbuf[wlen] = '\0';
+    uint32_t w = 0u, h = 0u;
+    if (!ocr_parse_cli_u32(wbuf, lo, hi, &w) || !ocr_parse_cli_u32(sep + 1, lo, hi, &h)) {
+        return false;
+    }
+    *out_w = w;
+    *out_h = h;
+    return true;
+}
+
 int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg) {
     if (!out_cfg) return Q4_OCR_ERR_ARG;
     memset(out_cfg, 0, sizeof(*out_cfg));
@@ -285,6 +305,15 @@ int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg) {
     out_cfg->charlm_beam_width = Q4_OCR_CHARLM6_DEFAULT_BEAM;
     out_cfg->charlm_top_k      = Q4_OCR_CHARLM6_DEFAULT_TOPK;
     out_cfg->charlm_always     = false;
+    out_cfg->tile_mushaf       = false;
+    out_cfg->auto_tile         = true;
+    out_cfg->max_tokens        = 1024u;
+    out_cfg->verify_crc32      = false;
+    out_cfg->bench_mode        = false;
+    out_cfg->rgba_width        = 0u;
+    out_cfg->rgba_height       = 0u;
+    out_cfg->max_pixels        = 0u;
+    out_cfg->max_ctx           = 0u;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -341,6 +370,41 @@ int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg) {
             }
         } else if (strcmp(a, "--charlm-topk") == 0 && i + 1 < argc) {
             if (!ocr_parse_cli_u32(argv[++i], 1u, Q4_OCR_CHARLM6_MAX_TOPK, &out_cfg->charlm_top_k)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--tile-mushaf") == 0) {
+            out_cfg->tile_mushaf = true;
+        } else if (strcmp(a, "--auto-tile") == 0) {
+            out_cfg->auto_tile = true;
+        } else if (strcmp(a, "--no-auto-tile") == 0) {
+            out_cfg->auto_tile = false;
+        } else if (strcmp(a, "--max-tokens") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_u32(argv[++i], 1u, 32768u, &out_cfg->max_tokens)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--verify-crc32") == 0) {
+            out_cfg->verify_crc32 = true;
+        } else if (strcmp(a, "--bench") == 0) {
+            out_cfg->bench_mode = true;
+        } else if (strcmp(a, "--rgba-size") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_wxh(argv[++i], 1u, 8192u,
+                                   &out_cfg->rgba_width, &out_cfg->rgba_height)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--width") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_u32(argv[++i], 1u, 8192u, &out_cfg->rgba_width)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--height") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_u32(argv[++i], 1u, 8192u, &out_cfg->rgba_height)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--max-pixels") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_u32(argv[++i], 64u, 33554432u, &out_cfg->max_pixels)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--max-ctx") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_u32(argv[++i], 16u, 32768u, &out_cfg->max_ctx)) {
                 return Q4_OCR_ERR_ARG;
             }
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {

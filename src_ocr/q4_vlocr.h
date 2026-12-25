@@ -560,6 +560,48 @@ int  q4_vlocr_export_searchable_pdf(const char *vlm_output_utf8,
                                     int img_h,
                                     const char *out_pdf_path);
 
+/* =========================================================================
+ * 4. CLI & JNI Live Auto-Dispatch, Mushaf Auto-Tiling & Structured JSON API
+ * ========================================================================= */
+
+typedef enum q4_vlocr_container_kind {
+    Q4_VLOCR_CONTAINER_UNKNOWN = 0,
+    Q4_VLOCR_CONTAINER_WARAQA  = 1, /* Legacy Waraqa "Q4OCR001" (.q4ocr) */
+    Q4_VLOCR_CONTAINER_VLOCR   = 2  /* Q4VLOCR v1 "Q4VO" (.q4vlocr / .q4vo) */
+} q4_vlocr_container_kind_t;
+
+/* Auto-detect Q4VO vs Q4OCR001 container magic from memory or file path */
+q4_vlocr_container_kind_t q4_vlocr_probe_magic_mem(const uint8_t *buf, size_t len);
+int  q4_vlocr_probe_file_magic(const char *path, q4_vlocr_container_kind_t *out_kind);
+
+/* Checked uint64_t RGBA buffer validation (enforces w > 0, h > 0, w * h * 4 == buf_len) */
+bool q4_vlocr_validate_rgba_dims(int64_t width,
+                                 int64_t height,
+                                 int64_t buf_len,
+                                 uint32_t max_dim,
+                                 uint64_t *out_bytes_opt);
+
+/* Automatic Mushaf tall-page strip-tiling heuristic (height > 1.35 * width) */
+bool q4_vlocr_should_auto_tile(uint32_t width, uint32_t height);
+void q4_vlocr_strip_opts_for_page(const q4_vlocr_header_t *hdr_opt,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  bool force_tile,
+                                  uint32_t max_strips_opt,
+                                  q4_vlocr_strip_opts_t *out_sopts);
+
+/* Telemetry & model family helpers */
+uint64_t    q4_vlocr_process_rss_bytes(void);
+const char *q4_vlocr_family_name(uint32_t model_family);
+
+/* Structured UTF-8 JSON serializers (NFC-safe Uthmani preservation + Waraqa lines compat) */
+char *q4_vlocr_format_result_json(const q4_vlocr_engine_t *eng_opt,
+                                  const q4_vlocr_result_t *res,
+                                  uint32_t page_w,
+                                  uint32_t page_h,
+                                  double elapsed_ms);
+char *q4_vlocr_format_capabilities_json(const q4_vlocr_engine_t *eng_opt);
+
 #ifdef __cplusplus
 }
 #endif
