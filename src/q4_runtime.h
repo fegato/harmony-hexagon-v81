@@ -2101,6 +2101,7 @@ typedef struct q4_kv_stats {
 } q4_kv_stats_t;
 
 /* Wave-9 Pillar 1: host context for Q4_MB_FLAG_KV_EVICT / Q4_MB_FLAG_KV_FETCH mailbox service */
+struct q4_stridekv;
 typedef struct q4_kv_paging_host_ctx {
     q4_kv_cache_t *kv;
     uint8_t       *kv_slab_host;
@@ -2122,6 +2123,7 @@ typedef struct q4_kv_paging_host_ctx {
     size_t         desc_off;
     size_t         slab_bytes;
     void         (*sync_cb)(int32_t fd, bool is_write);
+    struct q4_stridekv *stridekv; /* Optional StrideKV cold working-set cache & evict hook (NULL=off) */
 } q4_kv_paging_host_ctx_t;
 
 void           q4_rope_sincos_f64(uint32_t pos, uint32_t pair_idx, uint32_t rotary_dim,
