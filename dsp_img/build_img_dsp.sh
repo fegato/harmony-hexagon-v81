@@ -127,6 +127,7 @@ C_SRCS=(
     "${DSP_DIR}/vtcm_mgr.c"
     "${DSP_DIR}/dma_engine.c"
     "${SCRIPT_DIR}/img_gemm.c"
+    "${SCRIPT_DIR}/img_hmx_crouton_v2.c"
     "${SCRIPT_DIR}/img_attn.c"
     "${SCRIPT_DIR}/img_s3_block.c"
     "${SCRIPT_DIR}/img_ocr_reader.c"
