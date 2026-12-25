@@ -1121,7 +1121,9 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--ram-budget-mb") == 0) { NEED_ARG(); ecfg.ram_budget_mb = (uint32_t)atoi(argv[++i]); }
         else if (strcmp(a, "--max-context") == 0) { NEED_ARG(); ecfg.max_context = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (strcmp(a, "--kv-resident-toks") == 0 || strcmp(a, "--kv-resident") == 0) {
-            NEED_ARG(); ecfg.kv_resident_toks = (uint32_t)strtoul(argv[++i], NULL, 10);
+            NEED_ARG();
+            ecfg.kv_resident_toks = (uint32_t)strtoul(argv[++i], NULL, 10);
+            ecfg.kv_resident_toks_explicit = true;
         }
         else if (strcmp(a, "--kv-spill-file") == 0) { NEED_ARG(); ecfg.kv_spill_file = argv[++i]; }
         else if (strcmp(a, "--info") == 0) { mode_info = true; }
@@ -1143,7 +1145,9 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--io-threads") == 0) { NEED_ARG(); ecfg.io_threads = atoi(argv[++i]); }
         else if (strcmp(a, "--engram-threads") == 0) { NEED_ARG(); ecfg.engram_threads = atoi(argv[++i]); }
         else if (strcmp(a, "--engram-cache-mb") == 0 || strcmp(a, "--ple-cache-mb") == 0) {
-            NEED_ARG(); ecfg.engram_cache_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+            NEED_ARG();
+            ecfg.engram_cache_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+            ecfg.engram_cache_mb_explicit = true;
         }
         else if (strcmp(a, "--prefill-cold-admit") == 0) {
             NEED_ARG();

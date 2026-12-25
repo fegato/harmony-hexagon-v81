@@ -187,6 +187,7 @@ ASM_SRCS=(
     "${SCRIPT_DIR}/asm/hmx_gemm_v81.S"
     "${SCRIPT_DIR}/asm/hvx_elem_v81.S"
     "${SCRIPT_DIR}/asm/hvx_fitq_v81.S"
+    "${SCRIPT_DIR}/asm/hvx_fitq2_v81.S"
     "${SCRIPT_DIR}/asm/hvx_lmhead_w2_v81.S"
 )
 
@@ -226,7 +227,7 @@ echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking $(basename "${SK
 
 echo "[5/5] Auditing ELF e_flags, NEEDED libs, UND allowlist, inner-loop spills, calls & Tools 21.0.04 errata..."
 python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" "${HEXAGON_ARCH}" "${ELF_EFLAG}" \
-    "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" "${OBJ_DIR}/hvx_fitq_v81.o" "${OBJ_DIR}/hvx_lmhead_w2_v81.o" <<'PYEOF'
+    "${OBJ_DIR}/hvx_dequant_iq.o" "${OBJ_DIR}/hmx_gemm_v81.o" "${OBJ_DIR}/hvx_elem_v81.o" "${OBJ_DIR}/hvx_fitq_v81.o" "${OBJ_DIR}/hvx_fitq2_v81.o" "${OBJ_DIR}/hvx_lmhead_w2_v81.o" <<'PYEOF'
 import re, subprocess, sys
 
 objdump, readelf, skel_so, report_path, arch_name, elf_eflag, *objs = sys.argv[1:]
@@ -448,6 +449,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_kernels_sim.c" ]]; 
         "${SCRIPT_DIR}/asm/hmx_gemm_v81.S" \
         "${SCRIPT_DIR}/asm/hvx_elem_v81.S" \
         "${SCRIPT_DIR}/asm/hvx_fitq_v81.S" \
+        "${SCRIPT_DIR}/asm/hvx_fitq2_v81.S" \
         "${SCRIPT_DIR}/asm/hvx_lmhead_w2_v81.S" \
         -lhexagon -lm -o "${SIM_ELF}"
     SIM_OUT="$("${SIM}" "${SIM_MFLAG}" "${SIM_ELF}" 2>&1)"
@@ -474,6 +476,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_s
         "${OBJ_DIR}/hmx_gemm_v81.o"
         "${OBJ_DIR}/hvx_elem_v81.o"
         "${OBJ_DIR}/hvx_fitq_v81.o"
+        "${OBJ_DIR}/hvx_fitq2_v81.o"
         "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
     )
     "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 \

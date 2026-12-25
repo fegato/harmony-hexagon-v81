@@ -33,9 +33,12 @@
 #include "sampler_neon.h"
 #include "q4_kv_snapshot.h"
 #include "q4_kv_streamer.h"
+#include "q4_allotrope_kv.h"
+#include "q4_mokv.h"
 #include "q4_stridekv.h"
 #include "thermal_guard.h"
 #include "q4_prewake.h"
+#include "q4_8gb_ace_skip.h"
 #if defined(Q4_USE_DSP_HOST_REF)
 #include "q4_dsp_internal.h"
 #endif
@@ -6108,7 +6111,10 @@ static void test_v47_video_and_tools(void) {
               q4_resolve_thinking_controls(true, false, true, Q4_THINK_LOW, Q4_THINK_HIGH, &ef) != 0 &&
               q4_resolve_thinking_controls(true, false, true, Q4_THINK_HIGH, Q4_THINK_HIGH, &ef) != 0 &&
               q4_resolve_thinking_controls(true, false, true, Q4_THINK_XHIGH, Q4_THINK_HIGH, &ef) != 0 &&
-              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_LOW, &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_OFF, &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_LOW, &ef) == 0 && ef == Q4_THINK_LOW &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_HIGH, &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_XHIGH, &ef) == 0 && ef == Q4_THINK_XHIGH &&
               q4_resolve_thinking_controls(true, true, true, Q4_THINK_OFF, Q4_THINK_HIGH, &ef) != 0 &&
               q4_resolve_thinking_controls(true, true, true, Q4_THINK_LOW, Q4_THINK_HIGH, &ef) == 0 && ef == Q4_THINK_LOW &&
               q4_resolve_thinking_controls(true, true, true, Q4_THINK_HIGH, Q4_THINK_LOW, &ef) == 0 && ef == Q4_THINK_HIGH &&
@@ -26259,6 +26265,7 @@ static void test_v300_1541_kv_elastic_lmhead_w2(void) {
             free(blob);
         }
         q4_expert_loc_t locs[16];
+        memset(locs, 0, sizeof(locs));
         for (uint32_t i = 0u; i < 16u; i++) {
             locs[i].file_offset = (uint64_t)i * exp_sz;
             locs[i].byte_size   = exp_sz;
@@ -31977,6 +31984,1171 @@ static void test_v325_1752_dfly2_mb_embd_fetch(void) {
     free(ref_f32);
 }
 
+typedef struct v302_sse_cap {
+    uint32_t open_count;
+    uint32_t close_count;
+    uint32_t done_count;
+    uint32_t open_idx[8];
+    uint32_t close_idx[8];
+    uint32_t close_before_second_open;
+    char     per_call_json[4][1024];
+    size_t   per_call_len[4];
+} v302_sse_cap_t;
+
+static void v302_sse_evt_cb(void *user, const q4_tool_evt_t *ev) {
+    v302_sse_cap_t *c = (v302_sse_cap_t *)user;
+    if (ev->kind == Q4_TEVT_CALL_OPEN) {
+        if (c->open_count < 8u) c->open_idx[c->open_count] = ev->call_index;
+        c->open_count++;
+    } else if (ev->kind == Q4_TEVT_CALL_CLOSE) {
+        if (c->close_count < 8u) c->close_idx[c->close_count] = ev->call_index;
+        if (c->open_count == 1u) c->close_before_second_open++;
+        c->close_count++;
+    } else if (ev->kind == Q4_TEVT_CALL_DONE) {
+        c->done_count++;
+    }
+    if ((ev->kind == Q4_TEVT_CALL_OPEN || ev->kind == Q4_TEVT_ARGS_DELTA) &&
+        ev->call_index < 4u && ev->text && ev->text_len > 0u) {
+        size_t cur = c->per_call_len[ev->call_index];
+        size_t cap = sizeof(c->per_call_json[0]) - 1u;
+        size_t cp = (cur + ev->text_len <= cap) ? ev->text_len : (cap - cur);
+        if (cp > 0u) {
+            memcpy(c->per_call_json[ev->call_index] + cur, ev->text, cp);
+            cur += cp;
+            c->per_call_json[ev->call_index][cur] = '\0';
+            c->per_call_len[ev->call_index] = cur;
+        }
+    }
+}
+
+static bool v302_tree_stop_cb(void *user, int32_t tid) {
+    (void)user;
+    return tid == (int32_t)Q4_TOK_IM_END;
+}
+
+static void test_v302_qwen4_ecosystem_bugs(void) {
+    printf("[test] v302 Qwen4 / Agent-Venus Ecosystem Bug Fixes (BUG-1, BUG-2, BUG-3, BUG-5, BUG-7)\n");
+
+    /* ---- BUG-1 [P0]: Agent-Venus-35BA3B (enable_thinking=true, effort=None) preserves default_ef ---- */
+    {
+        q4_think_effort_t ef = Q4_THINK_OFF;
+        CHECK(q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_XHIGH, &ef) == 0 && ef == Q4_THINK_XHIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_HIGH,  &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_LOW,   &ef) == 0 && ef == Q4_THINK_LOW &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_OFF,   &ef) == 0 && ef == Q4_THINK_HIGH,
+              "BUG-1 q4_resolve_thinking_controls preserves xhigh/high/low default_ef when (enable_thinking=true, effort=None)");
+
+        q4_http_config_t hc_venus;
+        memset(&hc_venus, 0, sizeof(hc_venus));
+        hc_venus.host          = "127.0.0.1";
+        hc_venus.default_think = Q4_THINK_XHIGH;
+        hc_venus.default_spec  = Q4_SPEC_OFF;
+        const char *j_en = "{\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"solve\"}]}";
+        q4_http_chat_controls_t ctrl;
+        CHECK(q4_http_parse_chat_controls(j_en, strlen(j_en), &hc_venus, &ctrl) == 0 &&
+              !ctrl.parse_error && ctrl.think_effort == Q4_THINK_XHIGH,
+              "BUG-1 HTTP enable_thinking=true with --think xhigh preserves Q4_THINK_XHIGH (Agent-Venus-35BA3B)");
+
+        q4_tokenizer_t *tok = q4_tok_create_dummy(Q4_VOCAB_SIZE);
+        if (tok) {
+            q4_chat_msg_ex_t m[1];
+            memset(m, 0, sizeof(m));
+            m[0].role = "user"; m[0].content = "hi";
+            q4_chat_encode_opts_t eo;
+            q4_chat_encode_opts_default(&eo);
+            eo.reasoning_effort     = Q4_THINK_XHIGH;
+            eo.has_enable_thinking  = true;
+            eo.enable_thinking      = true;
+            eo.has_reasoning_effort = false;
+            int32_t *ids = NULL;
+            int32_t n = q4_tok_encode_chat_ex(tok, m, 1u, &eo, &ids);
+            char dec[512] = {0};
+            if (n > 0 && ids) (void)q4_tok_decode(tok, ids, (size_t)n, false, dec, sizeof(dec));
+            CHECK(n > 0 && strstr(dec, "Reasoning effort is set to xhigh.") != NULL,
+                  "BUG-1 q4_tok_encode_chat_ex renders 'Reasoning effort is set to xhigh.' when (enable_thinking=true, default=xhigh)");
+            free(ids);
+            q4_tok_free(tok);
+        }
+    }
+
+    const char *gw_sc =
+        "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}}}}}";
+    const char *wf_sc =
+        "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}}}}}";
+    q4_tool_def_t gw_def = { gw_sc, "get_weather" };
+    q4_tool_def_t wf_def = { wf_sc, "write_file" };
+
+    /* ---- BUG-2 [P1]: HF Qwen4 PR #197 text mode + tag header + live nested 248058 close ---- */
+    {
+        /* 2a. Literal prose <tool_call> without <function=...> does NOT halt normal_text or set incomplete */
+        const char *prose1 = "Wrap calls in <tool_call> tags. More text follows cleanly!";
+        char *norm1 = NULL;
+        q4_tool_call_item_t *c1 = NULL;
+        size_t nc1 = 0u;
+        CHECK(q4_tool_detector_parse_full(&gw_def, 1u, prose1, strlen(prose1), &norm1, &c1, &nc1) == 0 &&
+              nc1 == 0u && norm1 && strcmp(norm1, prose1) == 0,
+              "BUG-2a parse_full preserves literal prose <tool_call> and trailing text intact");
+        free(norm1);
+        q4_tool_calls_free(c1, nc1);
+
+        /* 2a chunked 1-byte at a time + EOF right after <tool_call> */
+        q4_tool_detector_cfg_t tcfg;
+        q4_tool_detector_cfg_default(&tcfg);
+        tcfg.tools = &gw_def; tcfg.n_tools = 1u;
+        tcfg.token_id_anchored = false; tcfg.stream_args = false;
+        q4_tool_detector_t *d2a = q4_tool_detector_create(&tcfg);
+        for (size_t i = 0u; prose1[i]; i++) q4_tool_detector_push_text(d2a, &prose1[i], 1u);
+        q4_tool_detector_finish(d2a, false);
+        bool ok_2a_stream = (!q4_tool_detector_incomplete(d2a) &&
+                             q4_tool_detector_call_count(d2a) == 0u &&
+                             strcmp(q4_tool_detector_normal_text(d2a, NULL), prose1) == 0);
+        q4_tool_detector_destroy(d2a);
+
+        const char *prose_eof = "Trailing <tool_call>";
+        q4_tool_detector_t *d2a_eof = q4_tool_detector_create(&tcfg);
+        q4_tool_detector_push_text(d2a_eof, prose_eof, strlen(prose_eof));
+        q4_tool_detector_finish(d2a_eof, false);
+        bool ok_2a_eof = (!q4_tool_detector_incomplete(d2a_eof) &&
+                          q4_tool_detector_call_count(d2a_eof) == 0u &&
+                          strcmp(q4_tool_detector_normal_text(d2a_eof, NULL), prose_eof) == 0);
+        q4_tool_detector_destroy(d2a_eof);
+
+        /* Real truncated tool call in text mode STILL marks incomplete=true without leaking XML */
+        const char *trunc_real = "Wait <tool_call>\n<function=get_weather>\n<parameter=city>\nPar";
+        q4_tool_detector_t *d2a_tr = q4_tool_detector_create(&tcfg);
+        q4_tool_detector_push_text(d2a_tr, trunc_real, strlen(trunc_real));
+        q4_tool_detector_finish(d2a_tr, false);
+        bool ok_2a_tr = (q4_tool_detector_incomplete(d2a_tr) &&
+                         q4_tool_detector_call_count(d2a_tr) == 0u &&
+                         strcmp(q4_tool_detector_normal_text(d2a_tr, NULL), "Wait ") == 0);
+        q4_tool_detector_destroy(d2a_tr);
+        CHECK(ok_2a_stream && ok_2a_eof && ok_2a_tr,
+              "BUG-2a 1-byte chunked prose <tool_call>, trailing <tool_call> EOF, and real truncated-call incomplete guard");
+
+        /* 2b. Unclosed prose <tool_call> before a real tool call does NOT capture across & drop real call */
+        const char *b2_prose =
+            "Use <tool_call> syntax to invoke tools.\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        char *n2b = NULL;
+        q4_tool_call_item_t *c2b = NULL;
+        size_t nc2b = 0u;
+        int rc2b = q4_tool_detector_parse_full(&gw_def, 1u, b2_prose, strlen(b2_prose), &n2b, &c2b, &nc2b);
+        bool ok_2b1 = (rc2b == 0 && nc2b == 1u &&
+                       n2b && strcmp(n2b, "Use <tool_call> syntax to invoke tools.\n") == 0 &&
+                       strcmp(c2b[0].name, "get_weather") == 0 &&
+                       strcmp(c2b[0].arguments_json, "{\"city\": \"Tokyo\"}") == 0);
+        free(n2b);
+        q4_tool_calls_free(c2b, nc2b);
+
+        /* 2b variant 2: unclosed prose <tool_call>\n<function=demo>\n<parameter=x>\n1\n before real call */
+        const char *b2_unclosed =
+            "Draft:\n<tool_call>\n<function=demo>\n<parameter=x>\n1\n\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nOsaka\n</parameter>\n</function>\n</tool_call>";
+        q4_tool_detector_t *d2b = q4_tool_detector_create(&tcfg);
+        q4_tool_detector_push_text(d2b, b2_unclosed, strlen(b2_unclosed));
+        q4_tool_detector_finish(d2b, false);
+        bool ok_2b2 = (!q4_tool_detector_incomplete(d2b) &&
+                       q4_tool_detector_call_count(d2b) == 1u &&
+                       strcmp(q4_tool_detector_call(d2b, 0u)->name, "get_weather") == 0 &&
+                       strcmp(q4_tool_detector_call(d2b, 0u)->arguments_json, "{\"city\": \"Osaka\"}") == 0);
+        q4_tool_detector_destroy(d2b);
+        CHECK(ok_2b1 && ok_2b2,
+              "BUG-2b unclosed prose <tool_call> before real tool call recovers real call without cross-capture");
+
+        /* 2c. Reject embedded '\n' and '>' inside unclosed <function=...> / <parameter=...> names */
+        const char *bad_fn_nl = "<tool_call>\n<function=get_weather\nextra>\n</function>\n</tool_call>";
+        const char *bad_fn_gt = "<tool_call>\n<function=get_weather> bad>\n</function>\n</tool_call>";
+        const char *bad_pm_nl = "<tool_call>\n<function=get_weather>\n<parameter=city\nline2>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        const char *bad_pm_gt = "<tool_call>\n<function=get_weather>\n<parameter=city> extra>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        char *nb = NULL; q4_tool_call_item_t *cb_it = NULL; size_t ncb = 0u;
+        bool ok_2c = true;
+        if (q4_tool_detector_parse_full(NULL, 0u, bad_fn_nl, strlen(bad_fn_nl), &nb, &cb_it, &ncb) != 0 || ncb != 0u) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb); nb = NULL; cb_it = NULL; ncb = 0u;
+        if (q4_tool_detector_parse_full(NULL, 0u, bad_fn_gt, strlen(bad_fn_gt), &nb, &cb_it, &ncb) != 0 || ncb != 0u) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb); nb = NULL; cb_it = NULL; ncb = 0u;
+        /* Malformed parameter header must NOT accept "city\nline2" or "city> extra" as keys */
+        if (q4_tool_detector_parse_full(&gw_def, 1u, bad_pm_nl, strlen(bad_pm_nl), &nb, &cb_it, &ncb) != 0 ||
+            (ncb == 1u && strcmp(cb_it[0].arguments_json, "{}") != 0)) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb); nb = NULL; cb_it = NULL; ncb = 0u;
+        if (q4_tool_detector_parse_full(&gw_def, 1u, bad_pm_gt, strlen(bad_pm_gt), &nb, &cb_it, &ncb) != 0 ||
+            (ncb == 1u && strcmp(cb_it[0].arguments_json, "{}") != 0)) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb);
+
+        /* Also verify live streaming FSM_EXPECT_FUNC / FSM_EXPECT_PARAM rejects embedded '\n' and '>' */
+        q4_tool_detector_cfg_t sc2c;
+        q4_tool_detector_cfg_default(&sc2c);
+        sc2c.token_id_anchored = true; sc2c.stream_args = true;
+        q4_tool_detector_t *ds2c = q4_tool_detector_create(&sc2c);
+        (void)q4_tool_detector_push_token(ds2c, sc2c.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *s_bad_fn = "\n<function=foo\nbar>\n</function>\n";
+        (void)q4_tool_detector_push_token(ds2c, 10, 2, s_bad_fn, strlen(s_bad_fn));
+        (void)q4_tool_detector_push_token(ds2c, sc2c.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(ds2c, false);
+        if (q4_tool_detector_call_count(ds2c) != 0u) ok_2c = false;
+        q4_tool_detector_destroy(ds2c);
+        CHECK(ok_2c, "BUG-2c rejects embedded '\\n' and '>' inside unclosed <function=...> and <parameter=...> names");
+
+        /* 2d. Live token-ID second 248058 while cur_call_opened && !cur_call_buffered emits Q4_TEVT_CALL_CLOSE & valid JSON */
+        q4_tool_detector_cfg_t sc2d;
+        q4_tool_detector_cfg_default(&sc2d);
+        sc2d.tools = &wf_def; sc2d.n_tools = 1u;
+        sc2d.token_id_anchored = true; sc2d.stream_args = true;
+        v302_sse_cap_t cap2d; memset(&cap2d, 0, sizeof(cap2d));
+        sc2d.on_evt = v302_sse_evt_cb; sc2d.on_evt_user = &cap2d;
+        q4_tool_detector_t *d2d = q4_tool_detector_create(&sc2d);
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_b1 = "\n<function=write_file>\n<parameter=path>\na.txt";
+        for (size_t i = 0u; ab_b1[i]; i++) (void)q4_tool_detector_push_token(d2d, 10, 2, &ab_b1[i], 1u);
+        /* Nested 248058 re-open while call 0 is mid-string -> must close call 0 JSON + emit Q4_TEVT_CALL_CLOSE */
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_b2 = "\n<function=write_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n";
+        for (size_t i = 0u; ab_b2[i]; i++) (void)q4_tool_detector_push_token(d2d, 10, 2, &ab_b2[i], 1u);
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(d2d, false);
+        bool ok_2d_str = (cap2d.open_count == 2u && cap2d.close_count == 1u &&
+                          cap2d.close_idx[0] == 0u && cap2d.close_before_second_open == 1u &&
+                          cap2d.done_count == 1u && q4_tool_detector_call_count(d2d) == 1u &&
+                          strcmp(cap2d.per_call_json[0], "{\"path\": \"a.txt\"}") == 0 &&
+                          strcmp(cap2d.per_call_json[1], "{\"path\": \"b.txt\"}") == 0);
+        q4_tool_detector_destroy(d2d);
+
+        /* Also test nested 248058 mid-FSM_BUF_TYPED_VAL closes cleanly as {"days": null} */
+        sc2d.tools = &gw_def;
+        memset(&cap2d, 0, sizeof(cap2d));
+        d2d = q4_tool_detector_create(&sc2d);
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_t1 = "\n<function=get_weather>\n<parameter=days>\n4";
+        (void)q4_tool_detector_push_token(d2d, 10, 2, ab_t1, strlen(ab_t1));
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_t2 = "\n<function=get_weather>\n<parameter=city>\nCairo\n</parameter>\n</function>\n";
+        (void)q4_tool_detector_push_token(d2d, 10, 2, ab_t2, strlen(ab_t2));
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(d2d, false);
+        bool ok_2d_typ = (cap2d.open_count == 2u && cap2d.close_count == 1u &&
+                          cap2d.close_idx[0] == 0u &&
+                          strcmp(cap2d.per_call_json[0], "{\"days\": null}") == 0 &&
+                          strcmp(cap2d.per_call_json[1], "{\"city\": \"Cairo\"}") == 0);
+        q4_tool_detector_destroy(d2d);
+        CHECK(ok_2d_str && ok_2d_typ,
+              "BUG-2d nested 248058 emits closing JSON delta + Q4_TEVT_CALL_CLOSE before re-opening (string & typed)");
+    }
+
+    /* ---- BUG-3 [P1]: vllm#73537 embedded </parameter> / </function> / <tool_call> in string args ---- */
+    {
+        struct {
+            const char *label;
+            const char *xml;
+            const char *expected_json;
+        } cases[5] = {
+            {
+                "3A full nested tool_call inside content",
+                "<tool_call>\n<function=write_file>\n<parameter=path>\ndoc.md\n</parameter>\n"
+                "<parameter=content>\nExample:\n<tool_call>\n<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\nEnd.\n</parameter>\n"
+                "</function>\n</tool_call>",
+                "{\"path\": \"doc.md\", \"content\": \"Example:\\n<tool_call>\\n<function=get_weather>\\n"
+                "<parameter=city>\\nTokyo\\n</parameter>\\n</function>\\n</tool_call>\\nEnd.\"}"
+            },
+            {
+                "3B embedded function block followed by next param",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\nDemo:\n<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>\n</function>\nAfter.\n</parameter>\n"
+                "<parameter=mode>\noverwrite\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"Demo:\\n<function=get_weather>\\n<parameter=city>\\nTokyo\\n"
+                "</parameter>\\n</function>\\nAfter.\", \"mode\": \"overwrite\"}"
+            },
+            {
+                "3C embedded multi-param function block followed by next param",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\n<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n"
+                "</function>\n</parameter>\n<parameter=mode>\nstrict\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"<function=get_weather>\\n<parameter=city>\\nTokyo\\n</parameter>\\n"
+                "<parameter=days>\\n3\\n</parameter>\\n</function>\", \"mode\": \"strict\"}"
+            },
+            {
+                "3D bare closing </parameter></function></tool_call> inside string",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\nClose with:\n"
+                "</parameter>\n</function>\n</tool_call>\nTail text.\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"Close with:\\n</parameter>\\n</function>\\n</tool_call>\\nTail text.\"}"
+            },
+            {
+                "3E unbalanced <function=demo> inside string does not swallow next param",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\nTag:\n<function=demo>\nhere\n</parameter>\n"
+                "<parameter=mode>\nfast\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"Tag:\\n<function=demo>\\nhere\", \"mode\": \"fast\"}"
+            }
+        };
+
+        bool all_bug3_ok = true;
+        for (size_t ci = 0u; ci < 5u; ci++) {
+            /* Mode 1: Non-streaming text parse_full */
+            char *nm = NULL; q4_tool_call_item_t *it = NULL; size_t ni = 0u;
+            bool m1 = (q4_tool_detector_parse_full(&wf_def, 1u, cases[ci].xml, strlen(cases[ci].xml),
+                                                   &nm, &it, &ni) == 0 &&
+                       ni == 1u && strcmp(it[0].name, "write_file") == 0 &&
+                       strcmp(it[0].arguments_json, cases[ci].expected_json) == 0);
+            free(nm); q4_tool_calls_free(it, ni);
+
+            /* Mode 2: Live token-ID 1-byte streaming (stream_args=true) */
+            q4_tool_detector_cfg_t sc;
+            q4_tool_detector_cfg_default(&sc);
+            sc.tools = &wf_def; sc.n_tools = 1u;
+            sc.token_id_anchored = true; sc.stream_args = true;
+            v302_sse_cap_t cap3; memset(&cap3, 0, sizeof(cap3));
+            sc.on_evt = v302_sse_evt_cb; sc.on_evt_user = &cap3;
+            q4_tool_detector_t *ds = q4_tool_detector_create(&sc);
+            const char *body = cases[ci].xml + 11u;
+            size_t blen = strlen(cases[ci].xml) - 11u - 12u;
+            (void)q4_tool_detector_push_token(ds, sc.tok_tool_open, 2, "<tool_call>", 11u);
+            for (size_t off = 0u; off < blen; off++) {
+                (void)q4_tool_detector_push_token(ds, 100, 2, body + off, 1u);
+            }
+            (void)q4_tool_detector_push_token(ds, sc.tok_tool_close, 2, "</tool_call>", 12u);
+            q4_tool_detector_finish(ds, false);
+            bool m2 = (q4_tool_detector_call_count(ds) == 1u &&
+                       strcmp(q4_tool_detector_call(ds, 0u)->arguments_json, cases[ci].expected_json) == 0 &&
+                       strcmp(cap3.per_call_json[0], cases[ci].expected_json) == 0);
+            q4_tool_detector_destroy(ds);
+
+            /* Mode 3: Live token-ID single-chunk buffered (stream_args=false) */
+            sc.stream_args = false; sc.on_evt = NULL; sc.on_evt_user = NULL;
+            q4_tool_detector_t *db = q4_tool_detector_create(&sc);
+            (void)q4_tool_detector_push_token(db, sc.tok_tool_open, 2, "<tool_call>", 11u);
+            (void)q4_tool_detector_push_token(db, 100, 2, body, blen);
+            (void)q4_tool_detector_push_token(db, sc.tok_tool_close, 2, "</tool_call>", 12u);
+            q4_tool_detector_finish(db, false);
+            bool m3 = (q4_tool_detector_call_count(db) == 1u &&
+                       strcmp(q4_tool_detector_call(db, 0u)->arguments_json, cases[ci].expected_json) == 0);
+            q4_tool_detector_destroy(db);
+
+            if (!m1 || !m2 || !m3) {
+                fprintf(stderr, "  [BUG-3 FAIL] %s: text=%d stream1B=%d tokBuf=%d\n",
+                        cases[ci].label, (int)m1, (int)m2, (int)m3);
+                all_bug3_ok = false;
+            }
+        }
+        CHECK(all_bug3_ok,
+              "BUG-3 (vllm#73537) embedded </parameter>/</function>/<tool_call> & unbalanced <function=> match bit-for-bit across text, 1B-stream & buffered modes");
+    }
+
+    /* ---- BUG-5 [P1]: QwenLM/Qwen4#26 Shape T (real 248058 inside <think>) ---- */
+    {
+        q4_tokenizer_t *tok = q4_tok_create_dummy(Q4_VOCAB_SIZE);
+        CHECK(tok != NULL, "BUG-5 created full-vocab tokenizer");
+        if (tok) {
+            /* 5a. Prose "<tool_call>" with allow_special=false uses regular BPE bytes, never 248058 */
+            int32_t prose_ids[32], spec_ids[8];
+            int32_t np = q4_tok_encode(tok, "<tool_call>", 11u, false, prose_ids, 32);
+            int32_t ns = q4_tok_encode(tok, "<tool_call>", 11u, true,  spec_ids,  8);
+            bool prose_has_248058 = false;
+            for (int32_t i = 0; i < np; i++) {
+                if (prose_ids[i] == (int32_t)Q4_TOK_TOOL_CALL_START) prose_has_248058 = true;
+            }
+            CHECK(np > 1 && !prose_has_248058 && ns == 1 && spec_ids[0] == (int32_t)Q4_TOK_TOOL_CALL_START,
+                  "BUG-5 prose '<tool_call>' encodes as ordinary tokens (never 248058); special encodes as 248058");
+
+            /* 5b. Tree greedy verify rewrites 248058 inside <think> to </think>, allows 248058 outside <think> */
+            q4_spec_tree_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.k_nodes = 3u;
+            tr.tokens[0] = 65;                           tr.parent_idx[0] = 0xFFu; tr.depth[0] = 0u; tr.slot_idx[0] = 0xFFu;
+            tr.tokens[1] = (int32_t)Q4_TOK_THINK_CLOSE;  tr.parent_idx[1] = 0u;    tr.depth[1] = 1u; tr.slot_idx[1] = 0u;
+            tr.tokens[2] = (int32_t)Q4_TOK_TOOL_CALL_START; tr.parent_idx[2] = 1u; tr.depth[2] = 2u; tr.slot_idx[2] = 1u;
+            const int32_t targ[3] = {
+                (int32_t)Q4_TOK_TOOL_CALL_START, /* inside <think> -> rewritten to </think> -> matches node 1! */
+                (int32_t)Q4_TOK_TOOL_CALL_START, /* now OUTSIDE <think> -> preserved -> matches node 2! */
+                70                               /* bonus token after <tool_call> */
+            };
+            const int32_t tool_bans[2] = { (int32_t)Q4_TOK_TOOL_CALL_START, (int32_t)Q4_TOK_TOOL_CALL_END };
+            q4_tree_win_path_t wp;
+            int wrc = q4_tree_extract_winning_path_ex2(&tr, targ, 2u, true, true,
+                                                       (int32_t)Q4_TOK_THINK_CLOSE,
+                                                       tool_bans, 2u,
+                                                       v302_tree_stop_cb, NULL, &wp);
+            CHECK(wrc == 0 && wp.n_accepted == 2u &&
+                  wp.accepted_toks[0] == (int32_t)Q4_TOK_THINK_CLOSE &&
+                  wp.accepted_toks[1] == (int32_t)Q4_TOK_TOOL_CALL_START &&
+                  wp.next_tok == 70,
+                  "BUG-5 q4_tree_extract_winning_path_ex2 rewrites 248058-></think> inside <think> and preserves 248058 after </think>");
+
+            /* 5c. q4_think_stream auto_close_think_on_tool=true recovers Shape T cleanly without breaking prose */
+            q4_think_stream_t ts;
+            q4_think_stream_init(&ts, tok, Q4_THINK_HIGH);
+            q4_think_stream_set_auto_close_on_tool(&ts, true);
+            q4_tool_detector_cfg_t dcfg;
+            q4_tool_detector_cfg_default(&dcfg);
+            dcfg.tools = &gw_def; dcfg.n_tools = 1u;
+            dcfg.token_id_anchored = true; dcfg.stream_args = true;
+            q4_tool_detector_t *det = q4_tool_detector_create(&dcfg);
+
+            char r_acc[256] = {0}; size_t r_len = 0u;
+            const char *think_prose = "Note <tool_call> syntax. ";
+            for (size_t i = 0u; think_prose[i]; i++) {
+                char ob[32]; size_t ol = 0u;
+                int k = q4_think_stream_push(&ts, tok, (int32_t)(uint8_t)think_prose[i], ob, sizeof(ob), &ol);
+                if (k == 1 && ol > 0u) { memcpy(r_acc + r_len, ob, ol); r_len += ol; r_acc[r_len] = '\0'; }
+                (void)q4_tool_detector_push_token(det, (int32_t)(uint8_t)think_prose[i], k, ob, ol);
+            }
+            bool still_thinking_after_prose = ts.in_think;
+
+            /* Now model emits Shape T real special token 248058 WITHOUT prior </think> */
+            char ob[64]; size_t ol = 0u;
+            int k_open = q4_think_stream_push(&ts, tok, (int32_t)Q4_TOK_TOOL_CALL_START, ob, sizeof(ob), &ol);
+            (void)q4_tool_detector_push_token(det, (int32_t)Q4_TOK_TOOL_CALL_START, k_open, ob, ol);
+            const char *tbody = "\n<function=get_weather>\n<parameter=city>\nRiyadh\n</parameter>\n</function>\n";
+            for (size_t i = 0u; tbody[i]; i++) {
+                int k = q4_think_stream_push(&ts, tok, (int32_t)(uint8_t)tbody[i], ob, sizeof(ob), &ol);
+                if (k == 1 && ol > 0u && r_len + ol < sizeof(r_acc) - 1u) {
+                    memcpy(r_acc + r_len, ob, ol); r_len += ol; r_acc[r_len] = '\0';
+                }
+                (void)q4_tool_detector_push_token(det, (int32_t)(uint8_t)tbody[i], k, ob, ol);
+            }
+            int k_close = q4_think_stream_push(&ts, tok, (int32_t)Q4_TOK_TOOL_CALL_END, ob, sizeof(ob), &ol);
+            (void)q4_tool_detector_push_token(det, (int32_t)Q4_TOK_TOOL_CALL_END, k_close, ob, ol);
+            q4_tool_detector_finish(det, false);
+
+            CHECK(still_thinking_after_prose && !ts.in_think && ts.seen_close &&
+                  k_open == 2 && k_close == 2 &&
+                  strcmp(r_acc, think_prose) == 0 && strstr(r_acc, "<function=") == NULL &&
+                  q4_tool_detector_call_count(det) == 1u &&
+                  strcmp(q4_tool_detector_call(det, 0u)->name, "get_weather") == 0 &&
+                  strcmp(q4_tool_detector_call(det, 0u)->arguments_json, "{\"city\": \"Riyadh\"}") == 0,
+                  "BUG-5 Shape T: prose <tool_call> stays in reasoning while real 248058 auto-closes <think> & parses tool_calls cleanly");
+            q4_tool_detector_destroy(det);
+            q4_tok_free(tok);
+        }
+    }
+
+    /* ---- BUG-7 [P2]: QwenLM/Qwen4#34 post-think loop guard (4..64 + 32-gram) & cross-turn tool dedup ---- */
+    {
+        /* 7a. Default gp.loop_guard == 0 and gp.post_think_loop_guard == 0 preserved */
+        q4_gen_params_t gp;
+        q4_gen_params_default(&gp);
+        CHECK(gp.loop_guard == 0u && gp.post_think_loop_guard == 0u &&
+              Q4_POST_THINK_LOOP_GUARD_RECOMMENDED == 8u,
+              "BUG-7 default loop_guard=0 and post_think_loop_guard=0 preserved");
+
+        /* 7b. Extended 4..64 period loop guard catches 48-token repeating post-think sentence */
+        int32_t s48[48 * 4];
+        for (int r = 0; r < 4; r++) {
+            for (int k = 0; k < 48; k++) s48[r * 48 + k] = 1000 + k;
+        }
+        CHECK(!q4_loop_guard_triggered(s48, 48u * 3u, 4u) &&
+              q4_loop_guard_triggered(s48, 48u * 4u, 4u) &&
+              q4_post_think_loop_triggered(s48, 48u * 4u, 4u),
+              "BUG-7 loop_guard & post_think_loop_triggered catch 48-token repeating sentence loops");
+
+        /* 7c. Non-overlapping 32-gram >= 4 stagnation catches slightly-mutated paragraph loops without false-positive on 3x */
+        int32_t stag[260];
+        size_t slen = 0u;
+        for (int rep = 0; rep < 4; rep++) {
+            for (int k = 0; k < 32; k++) stag[slen++] = 500 + k;
+            if (rep < 3) {
+                stag[slen++] = 9000 + rep; /* varying separator token defeats exact periodic match */
+                stag[slen++] = 9100 + rep;
+            }
+        }
+        CHECK(!q4_post_think_loop_triggered(stag, 102u, 8u) &&
+              q4_post_think_loop_triggered(stag, slen, 8u),
+              "BUG-7 q4_post_think_loop_triggered catches 4x 32-gram stagnation with varying separators (0 false positive at 3x)");
+
+        /* 7d. Cross-turn duplicate tool call detection (QwenLM/Qwen4#34 / HF Disc #167) */
+        q4_tool_call_msg_t prev_tc[1] = {
+            { "call_prev_1", "get_weather", "{\"city\":\"Tokyo\",\"days\":3}" }
+        };
+        q4_chat_msg_ex_t hist_msgs[3];
+        memset(hist_msgs, 0, sizeof(hist_msgs));
+        hist_msgs[0].role = "user"; hist_msgs[0].content = "Weather?";
+        hist_msgs[1].role = "assistant"; hist_msgs[1].tool_calls = prev_tc; hist_msgs[1].n_tool_calls = 1u;
+        hist_msgs[2].role = "tool"; hist_msgs[2].tool_call_id = "call_prev_1"; hist_msgs[2].content = "21C";
+
+        q4_tool_detector_cfg_t xcfg;
+        q4_tool_detector_cfg_default(&xcfg);
+        xcfg.tools = &gw_def; xcfg.n_tools = 1u;
+        xcfg.token_id_anchored = true; xcfg.stream_args = true;
+        v302_sse_cap_t xcap; memset(&xcap, 0, sizeof(xcap));
+        xcfg.on_evt = v302_sse_evt_cb; xcfg.on_evt_user = &xcap;
+        q4_tool_detector_t *xd = q4_tool_detector_create(&xcfg);
+        int seeded = q4_tool_detector_seed_history(xd, hist_msgs, 3u, 4u);
+        /* Re-issuing identical call with reordered keys in live SSE streaming mode -> suppressed with 0 OPEN leak! */
+        const char *echo_body = "\n<function=get_weather>\n<parameter=days>\n3\n</parameter>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n";
+        bool k_o = q4_tool_detector_push_token(xd, xcfg.tok_tool_open, 2, "<tool_call>", 11u);
+        bool k_b = q4_tool_detector_push_token(xd, 10, 2, echo_body, strlen(echo_body));
+        bool k_c = q4_tool_detector_push_token(xd, xcfg.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(xd, false);
+        bool ok_cross_dup = (seeded == 1 && q4_tool_detector_prior_sig_count(xd) == 1u &&
+                             k_o && k_b && !k_c &&
+                             xcap.open_count == 0u &&
+                             q4_tool_detector_call_count(xd) == 0u &&
+                             q4_tool_detector_dup_suppressed_count(xd) == 1u &&
+                             q4_tool_detector_stopped_dup_loop(xd));
+        q4_tool_detector_destroy(xd);
+
+        /* Distinct args in new turn (city=Paris) -> allowed cleanly with 0 false positives! */
+        memset(&xcap, 0, sizeof(xcap));
+        xd = q4_tool_detector_create(&xcfg);
+        (void)q4_tool_detector_seed_history(xd, hist_msgs, 3u, 4u);
+        const char *new_body = "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n";
+        bool ok_new = q4_tool_detector_push_token(xd, xcfg.tok_tool_open, 2, "<tool_call>", 11u) &&
+                      q4_tool_detector_push_token(xd, 10, 2, new_body, strlen(new_body)) &&
+                      q4_tool_detector_push_token(xd, xcfg.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(xd, false);
+        bool ok_cross_distinct = (ok_new && !q4_tool_detector_stopped_dup_loop(xd) &&
+                                  q4_tool_detector_call_count(xd) == 1u &&
+                                  xcap.open_count == 1u && xcap.done_count == 1u);
+        q4_tool_detector_destroy(xd);
+
+        /* Cross-turn period-2 cycle [A, B] in prior turn + [A, B] in current turn with max_cross_turn_duplicates=3 */
+        xcfg.token_id_anchored = false; xcfg.stream_args = false;
+        xcfg.on_evt = NULL; xcfg.on_evt_user = NULL;
+        xcfg.max_cross_turn_duplicates = 3u;
+        xd = q4_tool_detector_create(&xcfg);
+        (void)q4_tool_detector_seed_prior_call(xd, "get_weather", "{\"city\":\"Tokyo\"}");
+        (void)q4_tool_detector_seed_prior_call(xd, "get_weather", "{\"city\":\"Paris\"}");
+        const char *ca = "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        const char *cb = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        q4_tool_detector_push_text(xd, ca, strlen(ca));
+        bool after_a = (!q4_tool_detector_stopped_dup_loop(xd) && q4_tool_detector_call_count(xd) == 1u);
+        q4_tool_detector_push_text(xd, cb, strlen(cb));
+        q4_tool_detector_finish(xd, false);
+        bool ok_cross_cyc = (after_a && q4_tool_detector_stopped_dup_loop(xd) &&
+                             q4_tool_detector_call_count(xd) == 1u &&
+                             q4_tool_detector_dup_suppressed_count(xd) == 1u);
+        q4_tool_detector_destroy(xd);
+
+        CHECK(ok_cross_dup && ok_cross_distinct && ok_cross_cyc,
+              "BUG-7 cross-turn tool dedup suppresses reordered echoes with 0 SSE leak, passes distinct calls & catches cross-turn [A,B,A,B]");
+    }
+}
+
+typedef struct t302_mock_dmabuf_ctx {
+    q4_exp_cache_hdr_t *sh_hdr;
+    uint32_t           *sh_lookup;
+    q4_exp_slot_t      *sh_slots;
+    uint32_t            n_experts_total;
+    uint32_t            n_sh_slots;
+    void               *chunk_ptrs[8];
+    int32_t             chunk_fds[8];
+    uint64_t            chunk_vas[8];
+    uint32_t            unmap_order[16];
+    uint32_t            unmap_calls;
+    uint32_t            free_calls;
+    uint32_t            reclaim_calls;
+    uint32_t            alloc_calls;
+    uint32_t            alloc_ok_calls;
+    uint32_t            max_alloc_ok;      /* 0 = unlimited; >0 caps successful allocs for partial-regrow test */
+    size_t              last_unmap_size;
+    uint64_t            last_reclaim_va;
+    uint64_t            last_reclaim_len;
+    bool                drain_order_ok;
+    bool                fail_next_unmap;
+    bool                fail_reclaim_quarantine;
+    int32_t             next_fd;
+    uint64_t            next_va;
+} t302_mock_dmabuf_ctx_t;
+
+static int t302_mock_unmap_and_free(void *user,
+                                    uint32_t chunk_idx,
+                                    const q4_rpc_chunk_desc_t *chunk,
+                                    bool is_ext40,
+                                    int32_t *out_unmap_rc) {
+    (void)is_ext40;
+    t302_mock_dmabuf_ctx_t *m = (t302_mock_dmabuf_ctx_t *)user;
+    if (out_unmap_rc) *out_unmap_rc = 0;
+    if (!m || !chunk || chunk_idx >= 8u) return -1;
+
+    if (m->unmap_calls < 16u) {
+        m->unmap_order[m->unmap_calls] = chunk_idx;
+    }
+    m->unmap_calls++;
+    m->last_unmap_size = chunk->size_bytes;
+
+    /* Strict drain-before-free invariant: NO shared slot or lookup may reference this chunk VA! */
+    const uint64_t va_lo = chunk->dsp_addr;
+    const uint64_t va_hi = chunk->dsp_addr + (uint64_t)chunk->size_bytes;
+    if (m->sh_slots) {
+        for (uint32_t s = 0u; s < m->n_sh_slots; s++) {
+            const q4_exp_slot_t *sl = &m->sh_slots[s];
+            if (sl->dsp_vaddr >= va_lo && sl->dsp_vaddr < va_hi) {
+                m->drain_order_ok = false;
+            }
+        }
+    }
+    if (m->sh_lookup && m->sh_slots) {
+        for (uint32_t k = 0u; k < m->n_experts_total; k++) {
+            uint32_t sid = m->sh_lookup[k];
+            if (sid != Q4_SLOT_INVALID && sid < m->n_sh_slots) {
+                const q4_exp_slot_t *sl = &m->sh_slots[sid];
+                if ((sl->state != Q4_SLOT_READY && sl->state != Q4_SLOT_PINNED) ||
+                    (sl->dsp_vaddr >= va_lo && sl->dsp_vaddr < va_hi)) {
+                    m->drain_order_ok = false;
+                }
+            }
+        }
+    }
+
+    if (m->fail_next_unmap) {
+        m->fail_next_unmap = false;
+        if (out_unmap_rc) *out_unmap_rc = -7;
+        /* SMMU quarantine contract: MUST NOT free chunk_ptrs[chunk_idx] when unmap fails! */
+        return -7;
+    }
+
+    if (m->chunk_ptrs[chunk_idx]) {
+        free(m->chunk_ptrs[chunk_idx]);
+        m->chunk_ptrs[chunk_idx] = NULL;
+        m->chunk_fds[chunk_idx]  = -1;
+        m->chunk_vas[chunk_idx]  = 0ULL;
+        m->free_calls++;
+    }
+    return 0;
+}
+
+static int t302_mock_reclaim_quarantined(void *user,
+                                         int32_t fd,
+                                         uint64_t dsp_va,
+                                         uint64_t len,
+                                         uint8_t is_ext40) {
+    (void)is_ext40;
+    t302_mock_dmabuf_ctx_t *m = (t302_mock_dmabuf_ctx_t *)user;
+    if (!m) return -1;
+    m->reclaim_calls++;
+    m->last_reclaim_va  = dsp_va;
+    m->last_reclaim_len = len;
+    if (m->fail_reclaim_quarantine) return -11;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        if (m->chunk_ptrs[i] && m->chunk_fds[i] == fd) {
+            free(m->chunk_ptrs[i]);
+            m->chunk_ptrs[i] = NULL;
+            m->chunk_fds[i]  = -1;
+            m->chunk_vas[i]  = 0ULL;
+            m->free_calls++;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int t302_mock_alloc_and_map(void *user,
+                                   uint32_t chunk_idx,
+                                   size_t size_bytes,
+                                   uint32_t region_id,
+                                   bool want_ext40,
+                                   q4_rpc_chunk_desc_t *out_chunk) {
+    t302_mock_dmabuf_ctx_t *m = (t302_mock_dmabuf_ctx_t *)user;
+    if (!m || !out_chunk || chunk_idx >= 8u || m->chunk_ptrs[chunk_idx] != NULL) return -1;
+    m->alloc_calls++;
+    if (m->max_alloc_ok > 0u && m->alloc_ok_calls >= m->max_alloc_ok) {
+        return -ENOMEM;
+    }
+    void *p = NULL;
+    if (posix_memalign(&p, 4096u, size_bytes) != 0 || !p) return -ENOMEM;
+    memset(p, 0, size_bytes);
+    m->chunk_ptrs[chunk_idx] = p;
+    m->chunk_fds[chunk_idx]  = m->next_fd++;
+    m->chunk_vas[chunk_idx]  = want_ext40 ? m->next_va : 0ULL;
+    if (want_ext40) m->next_va += 0x100000ULL;
+    m->alloc_ok_calls++;
+
+    memset(out_chunk, 0, sizeof(*out_chunk));
+    out_chunk->host_ptr   = (uint8_t *)p;
+    out_chunk->dsp_addr   = m->chunk_vas[chunk_idx];
+    out_chunk->dmabuf_fd  = m->chunk_fds[chunk_idx];
+    out_chunk->region_id  = region_id;
+    out_chunk->size_bytes = size_bytes;
+    return 0;
+}
+
+static void test_v302_p0_dmabuf_elastic_and_low_ram(void) {
+    printf("[test] v3.0.2 P0-1/P0-2 (DMA-BUF Chunk-Paged Elastic Shrink, SMMU Quarantine, /proc/meminfo Guard, HyperOS Churn, Adaptive Low-RAM & unlink_on_open)\n");
+    const unsigned pid = (unsigned)getpid();
+
+    /* ---- 1. P0-1: Chunk-paged DMA-BUF shrink/regrow, LIFO order, drain-before-free & SMMU quarantine ---- */
+    {
+        char mp[256];
+        snprintf(mp, sizeof(mp), "/tmp/q4_v302_p01_ec_%u.bin", pid);
+        const uint32_t n_layers = 2u, n_exp = 16u, n_tot = n_layers * n_exp;
+        const uint32_t exp_sz = 16384u;
+        const size_t file_sz = (size_t)n_tot * exp_sz;
+        uint8_t *blob = (uint8_t *)malloc(file_sz);
+        CHECK(blob != NULL, "#v302-p01 alloc synthetic expert model file");
+        if (blob) {
+            for (uint32_t e = 0u; e < n_tot; e++) {
+                memset(blob + (size_t)e * exp_sz, (int)((e * 7u + 13u) & 0xFFu), exp_sz);
+            }
+            FILE *mf = fopen(mp, "wb");
+            bool wok = (mf != NULL && fwrite(blob, 1u, file_sz, mf) == file_sz);
+            if (mf) fclose(mf);
+            CHECK(wok, "#v302-p01 write synthetic 32-expert binary file");
+            free(blob);
+        }
+
+        q4_expert_loc_t locs[32];
+        for (uint32_t i = 0u; i < n_tot; i++) {
+            locs[i].file_offset  = (uint64_t)i * exp_sz;
+            locs[i].byte_size    = exp_sz;
+            locs[i].aligned_size = exp_sz;
+        }
+
+        void *t1m = NULL;
+        CHECK(posix_memalign(&t1m, 4096u, 64u * 1024u) == 0 && t1m != NULL,
+              "#v302-p01 alloc 64 KiB T1 chunk (4 slots)");
+
+        t302_mock_dmabuf_ctx_t mctx;
+        memset(&mctx, 0, sizeof(mctx));
+        mctx.n_experts_total = n_tot;
+        mctx.drain_order_ok  = true;
+        mctx.next_fd         = 200;
+        mctx.next_va         = 0x200000000ULL;
+
+        q4_rpc_chunk_desc_t t2c[4];
+        bool t2_alloc_ok = true;
+        for (uint32_t c = 0u; c < 4u; c++) {
+            void *p = NULL;
+            if (posix_memalign(&p, 4096u, 128u * 1024u) != 0 || !p) {
+                t2_alloc_ok = false;
+                break;
+            }
+            memset(p, 0, 128u * 1024u);
+            mctx.chunk_ptrs[c] = p;
+            mctx.chunk_fds[c]  = 100 + (int32_t)c;
+            mctx.chunk_vas[c]  = 0x100000000ULL + (uint64_t)c * 0x100000ULL;
+            t2c[c].host_ptr    = (uint8_t *)p;
+            t2c[c].dsp_addr    = mctx.chunk_vas[c];
+            t2c[c].dmabuf_fd   = mctx.chunk_fds[c];
+            t2c[c].region_id   = 10u + c;
+            t2c[c].size_bytes  = 128u * 1024u;
+        }
+        CHECK(t2_alloc_ok, "#v302-p01 alloc 4 x 128 KiB mock ext40 DMA-BUF T2 chunks");
+
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1m, 0x3000000ULL, 50, 0u, 64u * 1024u };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 2, NULL);
+        if (ec && t2_alloc_ok) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            uint32_t t2_added = q4_ecache_attach_tier2(ec, t2c, 4u);
+            const uint32_t sh_cnt = q4_ecache_shared_slot_count(ec);
+
+            q4_exp_cache_hdr_t *sh_hdr = NULL;
+            uint32_t *sh_lkp = (uint32_t *)malloc((size_t)n_tot * sizeof(uint32_t));
+            q4_exp_slot_t *sh_sl = NULL;
+            void *sh_hdr_p = NULL, *sh_sl_p = NULL;
+            if (posix_memalign(&sh_hdr_p, 128u, sizeof(*sh_hdr)) == 0 && sh_hdr_p) {
+                memset(sh_hdr_p, 0, sizeof(*sh_hdr));
+                sh_hdr = (q4_exp_cache_hdr_t *)sh_hdr_p;
+            }
+            if (posix_memalign(&sh_sl_p, 128u, (size_t)sh_cnt * sizeof(q4_exp_slot_t)) == 0 && sh_sl_p) {
+                memset(sh_sl_p, 0, (size_t)sh_cnt * sizeof(q4_exp_slot_t));
+                sh_sl = (q4_exp_slot_t *)sh_sl_p;
+            }
+            CHECK(t2_added == 32u && sh_cnt == 36u && sh_hdr && sh_lkp && sh_sl,
+                  "#v302-p01 attach 4 DMA-BUF ext40 chunks (32 T2 + 4 T1 = 36 shared slots)");
+
+            if (sh_hdr && sh_lkp && sh_sl) {
+                q4_ecache_bind_shared_table(ec, sh_hdr, sh_lkp, sh_sl);
+                mctx.sh_hdr     = sh_hdr;
+                mctx.sh_lookup  = sh_lkp;
+                mctx.sh_slots   = sh_sl;
+                mctx.n_sh_slots = sh_cnt;
+
+                q4_ecache_chunk_ops_t cops;
+                memset(&cops, 0, sizeof(cops));
+                cops.user                 = &mctx;
+                cops.unmap_and_free_chunk = t302_mock_unmap_and_free;
+                cops.reclaim_quarantined  = t302_mock_reclaim_quarantined;
+                cops.alloc_and_map_chunk  = t302_mock_alloc_and_map;
+                q4_ecache_set_chunk_ops(ec, &cops);
+                q4_ecache_set_base_chunks(ec, 1u);
+
+                int pre = q4_ecache_preload_all_if_fits(ec);
+                CHECK(pre == (int)n_tot && q4_ecache_is_all_pinned(ec) &&
+                      q4_ecache_active_t2_chunks(ec) == 4u,
+                      "#v302-p01 full-fit preload pins all 32 experts across T1 + 4 DMA-BUF T2 chunks");
+
+                /* Shrink tail growth chunks [3, 2, 1] keeping base chunk 0! */
+                q4_ecache_elastic_dmabuf_result_t dres;
+                uint64_t rec_b = q4_ecache_elastic_shrink_dmabuf(ec, 0ULL, 1u, &dres);
+                CHECK(rec_b == 3ULL * 128ULL * 1024ULL &&
+                      dres.dmabuf_bytes_reclaimed == 3ULL * 128ULL * 1024ULL &&
+                      dres.chunks_shrunk == 3u &&
+                      dres.chunks_active == 1u &&
+                      q4_ecache_active_t2_chunks(ec) == 1u &&
+                      !q4_ecache_is_all_pinned(ec) &&
+                      mctx.unmap_calls == 3u && mctx.free_calls == 3u &&
+                      mctx.unmap_order[0] == 3u && mctx.unmap_order[1] == 2u && mctx.unmap_order[2] == 1u &&
+                      mctx.drain_order_ok,
+                      "#v302-p01 LIFO tail-chunk DMA-BUF shrink reclaims 384 KiB (not 0 B!) with bit-exact drain-before-free");
+
+                /* Post-shrink demand miss for evicted expert (layer 1, eid 15 -> key 31) still loads bit-exact! */
+                uint16_t miss_e[1] = { 15u };
+                q4_expert_dispatch_entry_t de[1];
+                int prc = q4_ecache_prepare_layer(ec, 1u, miss_e, 1u, de);
+                int wrc = (prc == 0) ? q4_ecache_wait_layer(ec, de, 1u) : -1;
+                const uint8_t exp_byte = (uint8_t)((31u * 7u + 13u) & 0xFFu);
+                bool load_ok = (prc == 0 && wrc == 0 && de[0].host_ptr != NULL &&
+                                de[0].host_ptr[0] == exp_byte &&
+                                de[0].host_ptr[exp_sz - 1u] == exp_byte);
+                if (prc == 0) q4_ecache_release_layer(ec, de, 1u);
+                CHECK(load_ok,
+                      "#v302-p01 post-shrink demand miss reloads evicted expert bit-exact via remaining T1/base T2");
+
+                /* Busy-slot protection: active DSP ref_count > 0 MUST block unmap of chunk 0 */
+                sh_sl[4u].ref_count = 1u; /* Slot 4 = first T2 slot in chunk 0 */
+                q4_ecache_elastic_dmabuf_result_t dres_busy;
+                uint64_t busy_b = q4_ecache_elastic_shrink_dmabuf(ec, 0ULL, 0u, &dres_busy);
+                CHECK(busy_b == 0ULL && dres_busy.chunks_shrunk == 0u &&
+                      dres_busy.chunks_skipped_busy == 1u &&
+                      q4_ecache_active_t2_chunks(ec) == 1u &&
+                      mctx.unmap_calls == 3u,
+                      "#v302-p01 active DSP ref_count>0 skips busy chunk (0 dangling DSP pointers!)");
+                sh_sl[4u].ref_count = 0u;
+
+                /* Failed HAP_MEM_UNMAP -> SMMU quarantine (rpcmem_free skipped!), then deterministic recovery */
+                mctx.fail_next_unmap = true;
+                mctx.fail_reclaim_quarantine = true;
+                q4_ecache_elastic_dmabuf_result_t dres_q;
+                uint64_t q_b = q4_ecache_elastic_shrink_dmabuf(ec, 0ULL, 0u, &dres_q);
+                CHECK(q_b == 0ULL && dres_q.chunks_quarantined == 1u &&
+                      dres_q.chunks_shrunk == 0u &&
+                      q4_ecache_smmu_quarantine_count(ec) == 1u &&
+                      q4_ecache_active_t2_chunks(ec) == 0u &&
+                      mctx.chunk_ptrs[0] != NULL && mctx.free_calls == 3u,
+                      "#v302-p01 failed HAP_MEM_UNMAP quarantines chunk 0 & skips rpcmem_free (zero SMMU poisoning)");
+
+                /* Regrow blocked while chunk 0 remains quarantined; elastic_reclaim MUST keep elastic_shrunk=true! */
+                q4_ecache_elastic_dmabuf_result_t dres_blk;
+                (void)q4_ecache_elastic_regrow_dmabuf(ec, 0u, &dres_blk);
+                q4_ecache_elastic_reclaim(ec);
+                CHECK(dres_blk.chunks_regrown == 0u &&
+                      q4_ecache_smmu_quarantine_count(ec) == 1u &&
+                      q4_ecache_is_elastic_shrunk(ec),
+                      "#v302-p01 regrow/reclaim refuses to clear elastic_shrunk while SMMU quarantine is active");
+
+                /* Partial regrow (headroom caps after 2 of 4 chunks): MUST keep elastic_shrunk=true! */
+                mctx.fail_reclaim_quarantine = false;
+                mctx.max_alloc_ok            = mctx.alloc_ok_calls + 2u;
+                const uint32_t alloc_before_part = mctx.alloc_calls;
+                q4_ecache_elastic_reclaim(ec);
+                CHECK(q4_ecache_smmu_quarantine_count(ec) == 0u &&
+                      q4_ecache_active_t2_chunks(ec) == 2u &&
+                      q4_ecache_is_elastic_shrunk(ec) &&
+                      (mctx.alloc_calls - alloc_before_part) == 3u,
+                      "#v302-p01 partial regrow (2/4 chunks) keeps elastic_shrunk=true with 0 duplicate regrow pass");
+
+                /* Complete remaining 2 chunks -> elastic_shrunk clears to false & full-fit preload restored! */
+                mctx.max_alloc_ok = 0u;
+                q4_ecache_elastic_dmabuf_result_t dres_rg;
+                uint64_t rg_b = q4_ecache_elastic_regrow_dmabuf(ec, 0u, &dres_rg);
+                int pre2 = q4_ecache_preload_all_if_fits(ec);
+                q4_expert_cache_stats_t st_rg;
+                q4_ecache_get_stats(ec, &st_rg);
+                CHECK(rg_b == 2ULL * 128ULL * 1024ULL &&
+                      dres_rg.chunks_regrown == 2u &&
+                      dres_rg.chunks_active == 4u &&
+                      q4_ecache_smmu_quarantine_count(ec) == 0u &&
+                      q4_ecache_active_t2_chunks(ec) == 4u &&
+                      !q4_ecache_is_elastic_shrunk(ec) &&
+                      q4_ecache_can_fit_all(ec) && pre2 >= 24 &&
+                      q4_ecache_is_all_pinned(ec) &&
+                      (st_rg.used_slots + st_rg.t2_used_slots) == n_tot,
+                      "#v302-p01 remaining regrow completes 4/4 DMA-BUF chunks, clears elastic_shrunk & restores full-fit");
+            }
+            q4_ecache_destroy(ec);
+            free(sh_hdr); free(sh_lkp); free(sh_sl);
+        } else if (ec) {
+            q4_ecache_destroy(ec);
+        }
+        for (uint32_t c = 0u; c < 4u; c++) free(mctx.chunk_ptrs[c]);
+
+        /* ---- 1b. P0-1: Carved base chunk (d05_stg tail-carved) full backing VA span on emergency shrink ---- */
+        {
+            t302_mock_dmabuf_ctx_t cctx;
+            memset(&cctx, 0, sizeof(cctx));
+            cctx.n_experts_total = n_tot;
+            cctx.drain_order_ok  = true;
+            cctx.next_fd         = 350;
+            cctx.next_va         = 0x300000000ULL;
+
+            void *bp = NULL;
+            const size_t full_b = 128u * 1024u;
+            const size_t keep_b =  96u * 1024u;
+            const size_t stg_b  =  32u * 1024u;
+            bool bp_ok = (posix_memalign(&bp, 4096u, full_b) == 0 && bp != NULL);
+            if (bp_ok) memset(bp, 0, full_b);
+            cctx.chunk_ptrs[0] = bp;
+            cctx.chunk_fds[0]  = 310;
+            cctx.chunk_vas[0]  = 0x180000000ULL;
+
+            q4_rpc_chunk_desc_t t2_base = {
+                (uint8_t *)bp, cctx.chunk_vas[0], cctx.chunk_fds[0], 20u, keep_b
+            };
+            q4_rpc_chunk_desc_t d05_stg = {
+                (uint8_t *)bp + keep_b, cctx.chunk_vas[0] + (uint64_t)keep_b,
+                cctx.chunk_fds[0], 20u, stg_b
+            };
+
+            q4_expert_cache_t *ec_c = bp_ok
+                ? q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 2, NULL)
+                : NULL;
+            if (ec_c) {
+                q4_ecache_set_tier2_mode(ec_c, Q4_T2_DMA40);
+                uint32_t added_c = q4_ecache_attach_tier2(ec_c, &t2_base, 1u);
+                uint32_t stg_n   = q4_ecache_attach_d05_staging(ec_c, &d05_stg);
+                q4_ecache_set_t2_chunk_backing_size(ec_c, 0u, full_b);
+
+                q4_ecache_chunk_ops_t cops_c;
+                memset(&cops_c, 0, sizeof(cops_c));
+                cops_c.user                 = &cctx;
+                cops_c.unmap_and_free_chunk = t302_mock_unmap_and_free;
+                cops_c.reclaim_quarantined  = t302_mock_reclaim_quarantined;
+                cops_c.alloc_and_map_chunk  = t302_mock_alloc_and_map;
+                q4_ecache_set_chunk_ops(ec_c, &cops_c);
+                q4_ecache_set_base_chunks(ec_c, 1u);
+
+                /* Emergency min_base_chunks==0 shrink with unmap failure -> MUST quarantine FULL 128 KiB span! */
+                cctx.fail_next_unmap         = true;
+                cctx.fail_reclaim_quarantine = true;
+                q4_ecache_elastic_dmabuf_result_t dq;
+                (void)q4_ecache_elastic_shrink_dmabuf(ec_c, 0ULL, 0u, &dq);
+                /* Trigger quarantine retry to observe exact quarantined (va, len) */
+                (void)q4_ecache_elastic_regrow_dmabuf(ec_c, 0u, NULL);
+                const bool q_full_span_ok = (added_c == 6u && stg_n == 2u &&
+                                             dq.chunks_quarantined == 1u &&
+                                             cctx.last_unmap_size == full_b &&
+                                             cctx.last_reclaim_va == cctx.chunk_vas[0] &&
+                                             cctx.last_reclaim_len == (uint64_t)full_b &&
+                                             q4_ecache_smmu_quarantine_count(ec_c) == 1u &&
+                                             q4_ecache_is_elastic_shrunk(ec_c));
+
+                /* Recover quarantine, regrow full 128 KiB, then clean emergency shrink MUST account full 128 KiB! */
+                cctx.fail_reclaim_quarantine = false;
+                q4_ecache_elastic_dmabuf_result_t drg, dsh;
+                uint64_t rg_full = q4_ecache_elastic_regrow_dmabuf(ec_c, 0u, &drg);
+                uint64_t sh_full = q4_ecache_elastic_shrink_dmabuf(ec_c, 0ULL, 0u, &dsh);
+                /* Also test explicit regrow-failure quarantine helper (q4_ecache_quarantine_t2_chunk) */
+                cctx.fail_reclaim_quarantine = true;
+                q4_ecache_quarantine_t2_chunk(ec_c, 0u, 399, 0x390000000ULL, full_b, -19, true);
+                const bool ext_q_set = (q4_ecache_smmu_quarantine_count(ec_c) == 1u &&
+                                        q4_ecache_is_elastic_shrunk(ec_c));
+                cctx.fail_reclaim_quarantine = false;
+                q4_ecache_elastic_dmabuf_result_t drg2;
+                (void)q4_ecache_elastic_regrow_dmabuf(ec_c, 0u, &drg2);
+                const bool ext_q_clr = (drg2.chunks_quarantine_recovered == 1u &&
+                                        q4_ecache_smmu_quarantine_count(ec_c) == 0u &&
+                                        drg2.chunks_active == 1u &&
+                                        !q4_ecache_is_elastic_shrunk(ec_c));
+                CHECK(q_full_span_ok && ext_q_set && ext_q_clr &&
+                      rg_full == (uint64_t)full_b && drg.chunks_regrown == 1u &&
+                      sh_full == (uint64_t)full_b && dsh.dmabuf_bytes_reclaimed == (uint64_t)full_b &&
+                      cctx.last_unmap_size == full_b &&
+                      q4_ecache_smmu_quarantine_count(ec_c) == 0u,
+                      "#v302-p01 carved base chunk (keep_b+d05_stg) quarantines, regrows & accounts full 128 KiB backing VA");
+                q4_ecache_destroy(ec_c);
+            } else {
+                CHECK(false, "#v302-p01 carved base chunk fixture alloc");
+            }
+            free(cctx.chunk_ptrs[0]);
+        }
+        free(t1m);
+        (void)unlink(mp);
+    }
+
+    /* ---- 2. P0-1: /proc/meminfo (MemAvailable + SwapFree) parsing & proactive watermark ladder ---- */
+    {
+        const char *mi_txt =
+            "MemTotal:        8000000 kB\n"
+            "MemFree:          512000 kB\n"
+            "MemAvailable:    1024000 kB\n"
+            "Cached:           768000 kB\n"
+            "SwapCached:       262144 kB\n"
+            "SwapTotal:       4194304 kB\n"
+            "SwapFree:          49152 kB\n";
+        double mt = 0.0, ma = 0.0, st = 0.0, sf = 0.0, ca = 0.0;
+        int m5 = q4_parse_meminfo_buf_ex(mi_txt, &mt, &ma, &st, &sf, &ca);
+        CHECK(m5 == 5 &&
+              fabs(mt - (8000000.0 / 1024.0)) < 0.05 &&
+              fabs(ma - 1000.0) < 0.05 &&
+              fabs(st - 4096.0) < 0.05 &&
+              fabs(sf - 48.0)   < 0.05 &&
+              fabs(ca - 750.0)  < 0.05 &&
+              q4_parse_meminfo_buf_ex(NULL, &mt, &ma, &st, &sf, &ca) == -1 && sf == 0.0,
+              "#v302-p01 q4_parse_meminfo_buf_ex extracts exact SwapFree + ignores SwapCached safely");
+
+        q4_mem_pressure_guard_t g;
+        q4_mem_pressure_guard_init(&g, false);
+        CHECK(q4_mem_pressure_eval(&g, 2000.0, 4096.0, 1024.0) == Q4_MEM_PRESSURE_NONE &&
+              q4_mem_pressure_eval(&g, 1100.0, 4096.0, 1024.0) == Q4_MEM_PRESSURE_LOW &&
+              q4_mem_pressure_eval(&g,  800.0, 4096.0, 1024.0) == Q4_MEM_PRESSURE_CRITICAL &&
+              q4_mem_pressure_eval(&g,  400.0, 4096.0, 1024.0) == Q4_MEM_PRESSURE_EMERGENCY &&
+              /* ZRAM SwapFree exhaustion escalates even if MemAvailable looks comfortable */
+              q4_mem_pressure_eval(&g, 2500.0, 4096.0,  100.0) == Q4_MEM_PRESSURE_LOW &&
+              q4_mem_pressure_eval(&g, 2500.0, 4096.0,   48.0) == Q4_MEM_PRESSURE_CRITICAL &&
+              q4_mem_pressure_eval(&g, 2500.0, 4096.0,   16.0) == Q4_MEM_PRESSURE_EMERGENCY &&
+              /* Swapless Linux container (SwapTotal=0, SwapFree=0) MUST NOT false-trigger! */
+              q4_mem_pressure_eval(&g, 2500.0,    0.0,    0.0) == Q4_MEM_PRESSURE_NONE,
+              "#v302-p01 proactive MemAvailable + ZRAM SwapFree watermark ladder (0 false triggers on swapless host)");
+    }
+
+    /* ---- 3. P0-1: Xiaomi/HyperOS no-regrow-churn guard, cooldown hysteresis & ephemeral TWO_PASS release ---- */
+    {
+        CHECK(q4_oem_is_xiaomi_hyperos("Xiaomi", "Xiaomi", "") &&
+              q4_oem_is_xiaomi_hyperos("Xiaomi", "Redmi", "") &&
+              q4_oem_is_xiaomi_hyperos("XIAOMI", "POCO", "") &&
+              q4_oem_is_xiaomi_hyperos("blackshark", "mobius", "") &&
+              q4_oem_is_xiaomi_hyperos("Generic", "Generic", "OS2.0.101.0") &&
+              !q4_oem_is_xiaomi_hyperos("Google", "google", "") &&
+              !q4_oem_is_xiaomi_hyperos("samsung", "samsung", "") &&
+              !q4_oem_is_xiaomi_hyperos("OnePlus", "OnePlus", "") &&
+              !q4_oem_is_xiaomi_hyperos("nubia", "REDMAGIC", ""),
+              "#v302-p01 q4_oem_is_xiaomi_hyperos detects Xiaomi/Redmi/POCO/BlackShark/HyperOS accurately");
+
+        /* Non-HyperOS cooldown (30 s) + rebound hysteresis (>=1800 MiB avail & >=256 MiB SwapFree) */
+        q4_mem_pressure_guard_t g_std;
+        q4_mem_pressure_guard_init(&g_std, false);
+        const uint64_t t0 = 100000000000ULL;
+        q4_mem_pressure_record_shrink(&g_std, Q4_MEM_PRESSURE_CRITICAL, t0);
+        CHECK(!g_std.sticky_floor_active &&
+              !q4_mem_pressure_can_regrow(&g_std, 3000.0, 4096.0, 1024.0, t0 + 10000000000ULL) &&
+              !q4_mem_pressure_can_regrow(&g_std, 1500.0, 4096.0, 1024.0, t0 + 35000000000ULL) &&
+              !q4_mem_pressure_can_regrow(&g_std, 2200.0, 4096.0,  128.0, t0 + 35000000000ULL) &&
+               q4_mem_pressure_can_regrow(&g_std, 2200.0, 4096.0,  512.0, t0 + 35000000000ULL),
+              "#v302-p01 non-HyperOS guard enforces 30 s cooldown + 1800 MiB / 256 MiB SwapFree rebound hysteresis");
+
+        /* HyperOS sticky floor blocks regrow indefinitely once pressure triggers */
+        q4_mem_pressure_guard_t g_mi;
+        q4_mem_pressure_guard_init(&g_mi, true);
+        q4_mem_pressure_record_shrink(&g_mi, Q4_MEM_PRESSURE_LOW, t0);
+        CHECK(g_mi.sticky_floor_active &&
+              !q4_mem_pressure_can_regrow(&g_mi, 6000.0, 4096.0, 4096.0, t0 + 120000000000ULL) &&
+              g_mi.regrow_blocked_events == 1ULL,
+              "#v302-p01 HyperOS no_regrow_churn latches sticky floor & blocks sawtooth regrow churn");
+
+        /* Engine E2E: HyperOS sticky floor + ephemeral TWO_PASS arena release on shrink */
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode                    = true;
+        ecfg.prefill_mode                    = Q4_PREFILL_TWO_PASS;
+        ecfg.k_super                         = Q4_TWO_PASS_KSUPER_512;
+        ecfg.elastic_no_regrow_churn         = true;
+        ecfg.elastic_no_regrow_churn_explicit = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL && q4_engine_supports_two_pass(eng),
+              "#v302-p01 open cpu-ref engine with TWO_PASS arena + HyperOS churn guard");
+        if (eng) {
+            q4_elastic_result_t er_s, er_r, er_ov;
+            CHECK(q4_engine_elastic_shrink(eng, &er_s) == 0 &&
+                  er_s.shrunk &&
+                  er_s.two_pass_dmabuf_freed > (40ULL << 20) &&
+                  !q4_engine_supports_two_pass(eng),
+                  "#v302-p02 elastic shrink frees >40 MiB ephemeral TWO_PASS arena & falls back to chunked cleanly");
+            CHECK(q4_engine_elastic_reclaim(eng, &er_r) == 0 &&
+                  er_r.regrow_blocked_churn_guard && er_r.shrunk &&
+                  q4_engine_is_elastic_shrunk(eng),
+                  "#v302-p01 HyperOS sticky floor blocks engine elastic_reclaim churn");
+            CHECK(q4_engine_elastic_reclaim_ex(eng, true, &er_ov) == 0 &&
+                  !er_ov.regrow_blocked_churn_guard && !er_ov.shrunk &&
+                  !q4_engine_is_elastic_shrunk(eng),
+                  "#v302-p01 explicit force_override_churn_guard clears sticky floor cleanly");
+            q4_engine_close(eng);
+        }
+    }
+
+    /* ---- 4. P0-2: Adaptive low-RAM fixed-floor sizing (ZERO 16 GB flagship regression!) ---- */
+    {
+        /* 16 GB flagship (auto & explicit) MUST stay 100% unchanged */
+        CHECK(q4_resolve_tier1_staging_bytes(0u, 9000ULL << 20, 15400.0) == (96ULL << 20) &&
+              q4_resolve_tier1_staging_bytes(8500u, 8500ULL << 20, 15400.0) == (96ULL << 20) &&
+              q4_resolve_t2_chunk_max_bytes(0u, 9000ULL << 20, 15400.0) == (512ULL << 20) &&
+              q4_resolve_engram_cache_mb(64u, false, 0u, 9000ULL << 20, 15400.0) == 64u &&
+              q4_resolve_kv_resident_toks(16384u, false, 0u, 9000ULL << 20, 15400.0) == 16384u,
+              "#v302-p02 16 GB flagship tier retains exact 96 MiB staging / 512 MiB T2 / 64 MiB Engram / 16384 KV (0 regression!)");
+
+        /* 12 GB tier (--ram-budget-mb <= 6500 or 12 GB physical RAM) */
+        CHECK(q4_resolve_tier1_staging_bytes(6500u, 6500ULL << 20, 11520.0) == (32ULL << 20) &&
+              q4_resolve_tier1_staging_bytes(0u, 7000ULL << 20, 11520.0) == (32ULL << 20) &&
+              q4_resolve_t2_chunk_max_bytes(6000u, 6000ULL << 20, 11520.0) == (256ULL << 20) &&
+              q4_resolve_engram_cache_mb(64u, false, 6000u, 6000ULL << 20, 11520.0) == 16u &&
+              q4_resolve_kv_resident_toks(16384u, false, 6000u, 6000ULL << 20, 11520.0) == 8192u,
+              "#v302-p02 12 GB tier slims staging 96->32 MiB (-64 MiB), T2 chunk <=256 MiB, Engram 64->16 MiB, KV 16384->8192");
+
+        /* 8 GB tier (--ram-budget-mb <= 4200 or 8 GB physical RAM) + explicit override preservation */
+        CHECK(q4_resolve_tier1_staging_bytes(3500u, 3500ULL << 20, 7600.0) == (24ULL << 20) &&
+              q4_resolve_tier1_staging_bytes(4200u, 4200ULL << 20, 7600.0) == (24ULL << 20) &&
+              q4_resolve_tier1_staging_bytes(0u, 3800ULL << 20, 7600.0) == (24ULL << 20) &&
+              q4_resolve_t2_chunk_max_bytes(3500u, 3500ULL << 20, 7600.0) == (128ULL << 20) &&
+              q4_resolve_engram_cache_mb(64u, false, 3500u, 3500ULL << 20, 7600.0) == 8u &&
+              q4_resolve_kv_resident_toks(16384u, false, 3500u, 3500ULL << 20, 7600.0) == 4096u &&
+              q4_resolve_engram_cache_mb(32u, true,  3500u, 3500ULL << 20, 7600.0) == 32u &&
+              q4_resolve_engram_cache_mb(0u,  false, 3500u, 3500ULL << 20, 7600.0) == 0u &&
+              q4_resolve_kv_resident_toks(16384u, true, 3500u, 3500ULL << 20, 7600.0) == 16384u,
+              "#v302-p02 8 GB tier slims staging 96->24 MiB (-72 MiB), T2 chunk <=128 MiB, Engram 64->8 MiB, KV 16384->4096 & honors overrides");
+    }
+
+    /* ---- 5. P0-2: unlink_on_open KV-spill & KV-streamer crash-orphan hygiene (0 B disk orphans!) ---- */
+    {
+        char kvp[256];
+        snprintf(kvp, sizeof(kvp), "/tmp/q4_v302_p02_kv_unlink_%u.spill", pid);
+        (void)unlink(kvp);
+        q4_kv_cache_t *kv = q4_kv_create(2u, 1024u, 128u, Q4_KV_FMT_K8V4_G64, kvp);
+        CHECK(kv != NULL, "#v302-p02 create q4_kv_cache_t for unlink_on_open test");
+        if (kv) {
+            q4_kv_set_unlink_on_open(kv, true);
+            const uint32_t tb = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64);
+            uint8_t *tok_in = (uint8_t *)malloc(tb);
+            /* Write 320 tokens (5 pages > 4 shared max_ram_slots) to force spill file open + unlink! */
+            for (uint32_t p = 0u; p < 320u; p++) {
+                memset(tok_in, (int)((p * 13u + 5u) & 0xFFu), tb);
+                (void)q4_kv_put_token(kv, 0u, p, tok_in);
+            }
+            q4_kv_stats_t kvs;
+            q4_kv_get_stats(kv, &kvs);
+            const bool unlinked_while_open = (access(kvp, F_OK) != 0);
+            uint32_t blks[2] = { 0u, 16u }; /* spilled pos 0..3 and pos 64..67 */
+            uint8_t *got = (uint8_t *)calloc(8u, tb);
+            int grc = q4_kv_gather_blocks(kv, 0u, blks, 2u, got);
+            CHECK(kvs.spills > 0ULL && kvs.unlinked_on_open && q4_kv_is_unlinked_on_open(kv) &&
+                  unlinked_while_open && grc == 0 &&
+                  got[0] == 5u && got[(size_t)4u * tb] == (uint8_t)((64u * 13u + 5u) & 0xFFu),
+                  "#v302-p02 q4_kv_set_unlink_on_open unlinks spill path on open (0 B SIGKILL orphan) & reloads bit-exact");
+            free(got); free(tok_in);
+            q4_kv_destroy(kv);
+            CHECK(access(kvp, F_OK) != 0, "#v302-p02 0 B kv_spill file remains after destroy");
+        }
+
+        char stp[256];
+        snprintf(stp, sizeof(stp), "/tmp/q4_v302_p02_kvs_unlink_%u.bin", pid);
+        (void)unlink(stp);
+        q4_kv_streamer_config_t scfg;
+        q4_kv_streamer_config_default(&scfg);
+        scfg.backing_path = stp;
+        scfg.max_ctx      = 4096u;
+        q4_kv_streamer_t *ks = q4_kv_streamer_create(&scfg);
+        CHECK(ks != NULL && scfg.unlink_on_open, "#v302-p02 q4_kv_streamer_config_default enables unlink_on_open");
+        if (ks) {
+            const uint32_t tb = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64);
+            const uint32_t blk8_b = Q4_KV_STREAMER_BLOCK_TOKENS * tb;
+            uint8_t *blk = (uint8_t *)malloc(blk8_b);
+            memset(blk, 0x5Au, blk8_b);
+            int wrc = q4_kv_streamer_write_block(ks, 0u, 0u, blk, 8u);
+            q4_kv_streamer_stats_t ssts;
+            q4_kv_streamer_get_stats(ks, &ssts);
+            const bool unlinked_while_open = (access(stp, F_OK) != 0);
+            uint32_t r4[2] = { 0u, 1u };
+            (void)q4_kv_streamer_prefetch_async(ks, 0u, r4, 2u);
+            const uint8_t *out_b = NULL; size_t out_sz = 0u;
+            int arc = q4_kv_streamer_await_slot(ks, 0u, &out_b, &out_sz, NULL, NULL);
+            CHECK(wrc == 0 && ssts.unlinked_on_open && unlinked_while_open &&
+                  arc == 0 && out_b != NULL && out_sz >= blk8_b &&
+                  out_b[0] == 0x5Au && out_b[blk8_b - 1u] == 0x5Au,
+                  "#v302-p02 q4_kv_streamer unlink_on_open leaves 0 B disk path while open & reads bit-exact");
+            free(blk);
+            q4_kv_streamer_destroy(ks);
+            CHECK(access(stp, F_OK) != 0, "#v302-p02 0 B kv_streamer file remains after destroy");
+        }
+    }
+}
+
 typedef struct t302_demand_race_ctx {
     q4_demand_priority_gate_t *gate;
     _Atomic bool               stop;
@@ -33067,6 +34239,311 @@ static void test_v7_stridekv_qsa_paging(void) {
     q4_stridekv_destroy(skv);
 }
 
+static void test_v7_allotrope_mixed_kv(void) {
+    /* 1. Exact 10L QSA format strides, precision DAG, and 8/12/16 GB single-budget tiers */
+    {
+        CHECK(q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_K8V4_G64, 2u, 256u) == 800u &&
+              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_INT8_SYM, 2u, 256u) == 1056u &&
+              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_FP16, 2u, 256u) == 2048u &&
+              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_K4V4_G64, 2u, 256u) == 544u &&
+              q4_allotrope_dag_can_convert(Q4_ALLO_FMT_FP16, Q4_ALLO_FMT_K8V4_G64) &&
+              !q4_allotrope_dag_can_convert(Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16),
+              "#V7-ALLO-1 10L QSA strides (800/1056/2048/544 B/tok/L) & monotonic DAG");
+
+        q4_allotrope_budget_plan_t p4k, p8k, p16k;
+        const uint64_t b4  = (uint64_t)(36.3 * 1048576.0);
+        const uint64_t b8  = (uint64_t)(70.0 * 1048576.0);
+        const uint64_t b16 = (uint64_t)(137.5 * 1048576.0);
+        CHECK(q4_allotrope_plan_budget(b4, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 10u, 0ULL, 4096u, &p4k) == 0 &&
+              p4k.total_bytes <= b4 && p4k.max_logical_tokens >= 4096u &&
+              q4_allotrope_plan_budget(b8, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 20u, 0ULL, 4096u, &p8k) == 0 &&
+              p8k.total_bytes <= b8 && p8k.max_logical_tokens >= 8192u &&
+              q4_allotrope_plan_budget(b16, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 36u, 0ULL, 4096u, &p16k) == 0 &&
+              p16k.total_bytes <= b16 && p16k.max_logical_tokens >= 16384u,
+              "#V7-ALLO-2 8/12/16 GB tiers (36.3/70.0/137.5 MiB) fit 4K/8K/16K + bounded FP16 sidecar");
+
+        uint64_t pgs[2] = { 128000ULL, 327680ULL };
+        uint64_t waste = 0ULL;
+        uint64_t s_star = q4_allotrope_select_slab_size(b16, pgs, 2u, 4096ULL, &waste);
+        CHECK(s_star >= 327680ULL && (s_star % 4096ULL) == 0ULL && (double)waste < 0.05 * (double)b16,
+              "#V7-ALLO-3 Allotrope Eq.(2)-(3) slab selector bounds total waste <5%");
+    }
+
+    /* 2. Sink pinning, observe_attn hot-page retention, Cascade LSE Merge, DFlash2 rollback & CRC32 snapshot */
+    {
+        q4_allotrope_config_t cfg;
+        q4_allotrope_config_default(&cfg);
+        cfg.n_layers                      = 2u;
+        cfg.page_tokens                   = 16u;
+        cfg.max_seqs                      = 2u;
+        cfg.backing_fmt                   = Q4_ALLO_FMT_K8V4_G64;
+        cfg.native_fmt                    = Q4_ALLO_FMT_FP16;
+        cfg.num_native_slots              = 5u; /* 1 sink + 1 recent + 1 attn-hot + 1 runway + 1 spare */
+        cfg.budget_bytes                  = 0ULL;
+        cfg.max_logical_pages             = 24u;
+        cfg.policy.sink_pages_per_seq     = 1u;
+        cfg.policy.recent_tokens_per_seq  = 16u; /* 1 recent page */
+        cfg.policy.attn_hot_pages_per_seq = 1u;  /* 1 attention-hot page */
+        cfg.policy.spec_runway_slots      = 1u;
+
+        q4_allotrope_kv_t *kv = q4_allotrope_kv_create(&cfg);
+        CHECK(kv != NULL, "#V7-ALLO-4a create zero-malloc Allotrope mixed-KV pool");
+        if (kv) {
+            uint32_t s0 = 0u, s1 = 0u;
+            CHECK(q4_allotrope_kv_seq_alloc(kv, &s0) == 0 && q4_allotrope_kv_seq_alloc(kv, &s1) == 0,
+                  "#V7-ALLO-4b alloc 2 seqs");
+
+            float k_in[512], v_in[512];
+            for (uint32_t pos = 0u; pos < 64u; pos++) {
+                for (uint32_t i = 0u; i < 512u; i++) {
+                    k_in[i] = sinf((float)(pos * 13u + i) * 0.031f) * 2.0f;
+                    v_in[i] = cosf((float)(pos * 17u + i) * 0.027f) * 1.5f;
+                }
+                for (uint32_t l = 0u; l < 2u; l++) {
+                    (void)q4_allotrope_kv_write_token(kv, s0, l, pos, k_in, v_in);
+                }
+            }
+            /* Mark page 1 as attention-hot (page 2 stays cold -> demoted on rebalance!) */
+            float scores[4] = { 0.9f, 0.85f, 0.05f, 0.4f };
+            CHECK(q4_allotrope_kv_observe_attn(kv, s0, scores, 4u) == 0, "#V7-ALLO-4c observe_attn");
+            (void)q4_allotrope_kv_policy_rebalance(kv);
+
+            const int32_t *stbl = q4_allotrope_kv_native_slot_table(kv, NULL);
+            uint32_t b_sink = q4_allotrope_kv_seq_block_id(kv, s0, 0u);
+            uint32_t b_hot  = q4_allotrope_kv_seq_block_id(kv, s0, 1u);
+            uint32_t b_cold = q4_allotrope_kv_seq_block_id(kv, s0, 2u);
+            uint32_t b_tip  = q4_allotrope_kv_seq_block_id(kv, s0, 3u);
+            CHECK(stbl[b_sink] >= 0 && stbl[b_hot] >= 0 &&
+                  stbl[b_cold] == Q4_ALLOTROPE_INVALID_SLOT && stbl[b_tip] >= 0,
+                  "#V7-ALLO-4d sink + attn-hot + tip retained in FP16 while cold page demoted O(1)");
+
+            /* Cascade LSE Merge GQA attention across mixed FP16 + K8V4 pages */
+            float q_f32[16 * 256], out_allo[16 * 256];
+            for (uint32_t i = 0u; i < 16u * 256u; i++) q_f32[i] = sinf((float)i * 0.017f) * 0.4f;
+            q4_allotrope_attn_stats_t astats;
+            CHECK(q4_allotrope_kv_attend_gqa(kv, s0, 0u, q_f32, NULL, 0u, 16u, 0.0625f, out_allo, &astats) == 0 &&
+                  astats.total_tokens == 64u && astats.native_tokens == 48u && astats.backing_tokens == 16u &&
+                  isfinite(out_allo[0]) && isfinite(out_allo[16 * 256 - 1]),
+                  "#V7-ALLO-4e Composable Mixed-Attention Cascade LSE Merge covers 48 FP16 + 16 K8V4 toks");
+
+            /* DFlash2 speculative rollback 0-byte-diff snapshot parity + fail-closed CRC32 */
+            size_t ssz = q4_allotrope_kv_snapshot_size(kv, s0, true);
+            uint8_t *buf_a = (uint8_t *)malloc(ssz);
+            uint8_t *buf_b = (uint8_t *)malloc(ssz);
+            size_t wa = 0u, wb = 0u;
+            CHECK(buf_a && buf_b &&
+                  q4_allotrope_kv_snapshot_save(kv, s0, true, buf_a, ssz, &wa) == 0 &&
+                  q4_allotrope_kv_begin_spec(kv, s0) == 0,
+                  "#V7-ALLO-4f pre-spec snapshot & begin_spec");
+            for (uint32_t pos = 64u; pos < 72u; pos++) {
+                (void)q4_allotrope_kv_write_token(kv, s0, 0u, pos, k_in, v_in);
+                (void)q4_allotrope_kv_write_token(kv, s0, 1u, pos, k_in, v_in);
+            }
+            CHECK(q4_allotrope_kv_rollback_spec(kv, s0) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s0) == 64u &&
+                  q4_allotrope_kv_snapshot_save(kv, s0, true, buf_b, ssz, &wb) == 0 &&
+                  wa == wb && memcmp(buf_a, buf_b, wa) == 0,
+                  "#V7-ALLO-4g DFlash2 K=8 speculative rollback is 0-byte-diff exact");
+
+            CHECK(q4_allotrope_kv_snapshot_load(kv, s1, buf_a, wa) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s1) == 64u,
+                  "#V7-ALLO-4h Q4AL CRC32 snapshot load into s1 succeeds");
+            buf_a[wa - 1u] ^= 0x80u;
+            CHECK(q4_allotrope_kv_snapshot_load(kv, s1, buf_a, wa) == -1 &&
+                  q4_allotrope_kv_seq_len(kv, s1) == 64u,
+                  "#V7-ALLO-4i corrupt Q4AL snapshot rejected fail-closed");
+
+            /* Rewind + Q8/K4V4 backing-only smoke */
+            CHECK(q4_allotrope_kv_rewind(kv, s1, 20u) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s1) == 20u &&
+                  q4_allotrope_kv_seq_page_count(kv, s1) == 2u,
+                  "#V7-ALLO-4j rewind frees trailing pages cleanly");
+
+            /* Regression: speculative write_token & remap_token MUST reject committed prefix < spec_base_seq_len */
+            CHECK(q4_allotrope_kv_begin_spec(kv, s0) == 0 &&
+                  q4_allotrope_kv_write_token(kv, s0, 0u, 0u, k_in, v_in) == -1 &&
+                  q4_allotrope_kv_remap_token(kv, s0, 0u, 1u) == -1 &&
+                  q4_allotrope_kv_rollback_spec(kv, s0) == 0,
+                  "#V7-ALLO-4k spec write_token/remap_token fail closed on committed prefix");
+
+            free(buf_a);
+            free(buf_b);
+            q4_allotrope_kv_destroy(kv);
+        }
+
+        /* Regression: strict single-budget invariant (max_seqs=16, 36 MiB & tight budget) */
+        q4_allotrope_config_default(&cfg);
+        cfg.max_seqs     = 16u;
+        cfg.budget_bytes = 36ULL * 1024ULL * 1024ULL;
+        q4_allotrope_kv_t *kv_b = q4_allotrope_kv_create(&cfg);
+        if (kv_b) {
+            q4_allotrope_stats_t st;
+            q4_allotrope_budget_plan_t pl;
+            q4_allotrope_kv_get_stats(kv_b, &st);
+            q4_allotrope_kv_get_plan(kv_b, &pl);
+            CHECK(st.arena_bytes <= pl.total_bytes && pl.total_bytes <= cfg.budget_bytes,
+                  "#V7-ALLO-4l strict arena_bytes <= plan.total_bytes <= budget_bytes at max_seqs=16");
+            q4_allotrope_kv_destroy(kv_b);
+        } else {
+            CHECK(false, "#V7-ALLO-4l create max_seqs=16 36 MiB pool");
+        }
+    }
+}
+
+/* ---- V7 8 GB Cold-Miss-Only ACE + Watch-Your-Norms Eq. 4 token_alpha ---- */
+static void test_v7_8gb_cold_miss_ace_skip(void) {
+    q4_ace_cfg_t cfg;
+    q4_ace_cfg_default(&cfg);
+    cfg.default_score_thresh = 0.08f;
+
+    q4_ace_ctx_t ctx;
+    CHECK(q4_ace_ctx_init_uniform(&ctx, &cfg) == Q4_ACE_OK,
+          "v7 ace_skip: uniform init ok");
+
+    /* 1. Exact 20 KiB Q4AC serialize/load round-trip + fail-closed corruption */
+    uint8_t *blob = (uint8_t *)malloc(Q4_ACE_FILE_BYTES);
+    CHECK(blob != NULL, "v7 ace_skip: alloc Q4AC buffer");
+    if (blob) {
+        CHECK(q4_ace_ctx_serialize_buf(&ctx, blob, Q4_ACE_FILE_BYTES) == Q4_ACE_OK,
+              "v7 ace_skip: serialize Q4AC 20,736 B");
+        q4_ace_ctx_t loaded;
+        CHECK(q4_ace_ctx_load_buf(&loaded, blob, Q4_ACE_FILE_BYTES, NULL) == Q4_ACE_OK,
+              "v7 ace_skip: load valid Q4AC");
+        blob[Q4_ACE_HEADER_BYTES + 16u] ^= 0x01u;
+        CHECK(q4_ace_ctx_load_buf(&loaded, blob, Q4_ACE_FILE_BYTES, NULL) == Q4_ACE_ERR_BAD_MAGIC,
+              "v7 ace_skip: reject corrupted payload CRC32");
+        free(blob);
+    }
+
+    /* 2. Cold-miss-only skipping + RAM-hit & top-4 protection + Eq. 4 token_alpha */
+    const uint16_t eids[8]  = { 3u, 11u, 19u, 27u, 45u, 88u, 144u, 220u };
+    const float    probs[8] = { 0.36f, 0.22f, 0.14f, 0.10f, 0.06f, 0.05f, 0.04f, 0.03f };
+    const bool     all_hot[8] = { true, true, true, true, true, true, true, true };
+    const bool     mix[8]     = { true, true, false, false, true, false, false, false };
+    q4_ace_decision_t dec;
+
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, probs, all_hot, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_NONE, &dec) == Q4_ACE_OK &&
+          dec.n_skipped == 0u && dec.token_alpha == 1.0f,
+          "v7 ace_skip: 100% RAM-cached eval skips 0 experts");
+
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, probs, mix, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_NONE, &dec) == Q4_ACE_OK &&
+          (dec.keep_mask & 0x1Fu) == 0x1Fu && dec.n_skipped == 3u &&
+          dec.ufs_bytes_saved == 3ULL * Q4_ACE_DEFAULT_COLD_EXPERT_BYTES &&
+          fabsf(dec.token_alpha - 0.88f) <= 1.0e-5f,
+          "v7 ace_skip: skips only uncached ranks 5..7, keeps top-4 + RAM-hit slot 4, exact Eq. 4 alpha=0.88");
+
+    /* 3. High-entropy / Arabic protection disables skipping */
+    const float flat_p[8] = { 0.16f, 0.15f, 0.14f, 0.13f, 0.12f, 0.11f, 0.10f, 0.09f };
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, flat_p, mix, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_NONE, &dec) == Q4_ACE_OK &&
+          dec.n_skipped == 0u && dec.guard_reason == Q4_ACE_GUARD_HIGH_ENTROPY,
+          "v7 ace_skip: high-entropy guard disables skipping");
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, probs, mix, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_ARABIC_PROTECT, &dec) == Q4_ACE_OK &&
+          dec.n_skipped == 0u && dec.guard_reason == Q4_ACE_GUARD_ARABIC_PROTECTED,
+          "v7 ace_skip: Arabic protection flag disables skipping");
+
+    q4_ace_stats_t st;
+    q4_ace_get_stats(&ctx, &st);
+    CHECK(st.total_evals == 4ULL && st.cold_skipped == 3ULL &&
+          st.entropy_guard_overrides == 2ULL &&
+          st.ufs_bytes_saved == 3ULL * Q4_ACE_DEFAULT_COLD_EXPERT_BYTES,
+          "v7 ace_skip: telemetry counters match exact eval history");
+}
+
+static void test_v7_yoroxi_mokv(void) {
+    /* Verify YRNKV002 v2 codec, 10L QSA K8V4_G64 reserve bank, partial RoPE +1M,
+     * Arabic+EN content filter/Jaccard, MMR+Hysteresis router, and 8/12/16 GB budgets. */
+    const uint32_t qsa_lids[10] = { 3u, 7u, 11u, 15u, 19u, 23u, 27u, 31u, 35u, 39u };
+    uint8_t mid[32];
+    char mhex[65];
+    CHECK(q4_mokv_compute_model_identify("qwen4", "Qwen4-35B-A3B", "h2_d256",
+                                         qsa_lids, 10u, Q4_MOKV_QT_INT4_G32, mid, mhex) == 0 &&
+          strlen(mhex) == 64u,
+          "V7 MoKV: model_identify SHA-256 deterministic");
+
+    q4_mokv_tier_budget_t b8, b12;
+    q4_mokv_tier_budget_for_ram(Q4_MOKV_TIER_8GB, &b8);
+    q4_mokv_tier_budget_for_ram(Q4_MOKV_TIER_12GB, &b12);
+    CHECK(b8.bank_k8v4_bytes == 4096000ULL && b12.bank_k8v4_bytes == 8192000ULL && b8.lazy_alloc,
+          "V7 MoKV: 8 GB (3.91 MiB) & 12 GB (7.81 MiB) 10L QSA K8V4_G64 budgets");
+
+    q4_mokv_bank_config_t bcfg;
+    q4_mokv_bank_config_default(&bcfg, Q4_MOKV_TIER_8GB);
+    q4_mokv_bank_t *bank = q4_mokv_bank_create(&bcfg);
+    q4_mokv_bank_stats_t bst;
+    q4_mokv_bank_get_stats(bank, &bst);
+    CHECK(bank != NULL && bst.alloc_ram_bytes == 0ULL,
+          "V7 MoKV: lazy 8 GB reserve bank allocates 0 B until mount");
+
+    /* YRNKV002 serialize -> deserialize -> mount -> readback -> elastic trim */
+    q4_mokv_snapshot_t sp;
+    memset(&sp, 0, sizeof(sp));
+    memcpy(sp.model_identify, mid, 32u);
+    sp.quant_format = Q4_MOKV_QT_INT4_G32;
+    sp.seq_len      = 4u;
+    sp.n_layers     = 1u;
+    sp.layers       = (q4_mokv_layer_kv_t *)calloc(1u, sizeof(q4_mokv_layer_kv_t));
+    sp.layers[0].layer_id = 3u;
+    sp.layers[0].n_heads  = 2u;
+    sp.layers[0].seq_len  = 4u;
+    sp.layers[0].head_dim = 256u;
+    sp.layers[0].k = (float *)calloc(2u * 4u * 256u, sizeof(float));
+    sp.layers[0].v = (float *)calloc(2u * 4u * 256u, sizeof(float));
+    for (uint32_t i = 0u; i < 2u * 4u * 256u; i++) {
+        sp.layers[0].k[i] = 0.25f * sinf((float)i * 0.05f);
+        sp.layers[0].v[i] = 0.50f * cosf((float)i * 0.03f);
+    }
+    uint8_t *raw = NULL;
+    size_t rlen = 0u;
+    q4_mokv_snapshot_t dec;
+    const q4_mokv_snapshot_t *arr[1] = { &dec };
+    CHECK(q4_mokv_serialize(&sp, &raw, &rlen) == 0 &&
+          q4_mokv_deserialize(raw, rlen, mid, &dec) == 0 &&
+          q4_mokv_bank_mount(bank, arr, 1u, 1000000, 4) == 0,
+          "V7 MoKV: YRNKV002 roundtrip + 1M-pos RoPE-shifted K8V4_G64 bank mount");
+    q4_mokv_bank_get_stats(bank, &bst);
+    CHECK(bst.mounted_toks == 4u && bst.reserve_epoch == 1ULL &&
+          q4_mokv_bank_trim(bank) == 4096000ULL,
+          "V7 MoKV: mounted_toks=4, reserve_epoch=1, elastic trim reclaims exact 4,096,000 B");
+    free(raw);
+    q4_mokv_snapshot_free(&dec);
+    q4_mokv_snapshot_free(&sp);
+    q4_mokv_bank_destroy(bank);
+
+    /* Arabic content filter + router MMR gate */
+    const char *ar_ok = "\xd8\xa7\xd9\x84\xd8\xb0\xd9\x83\xd8\xa7\xd8\xa1";
+    const char *ar_sw = "\xd9\x81\xd9\x8a";
+    CHECK(q4_mokv_is_content_token(ar_ok, strlen(ar_ok)) &&
+          !q4_mokv_is_content_token(ar_sw, strlen(ar_sw)),
+          "V7 MoKV: Arabic 5-block content-token filter works (upstream bug fixed)");
+
+    q4_mokv_router_config_t rcfg;
+    q4_mokv_router_config_default(&rcfg);
+    rcfg.content_token_filter = false;
+    q4_mokv_router_t *rt = q4_mokv_router_create(&rcfg, NULL, NULL);
+    const int32_t t_v1[6] = { 10, 11, 12, 13, 14, 100 };
+    const int32_t t_v2[6] = { 10, 11, 12, 13, 14, 200 };
+    (void)q4_mokv_router_add_expert(rt, "mem_v1", t_v1, 6u, NULL, 0u, 0u, 1.0, "default", "s");
+    (void)q4_mokv_router_add_expert(rt, "mem_v2", t_v2, 6u, NULL, 0u, 0u, 2.0, "default", "s");
+    for (int i = 0; i < 6; i++) {
+        char id[32];
+        snprintf(id, sizeof(id), "bg_%d", i);
+        int32_t bt[6] = { 40 + i * 10, 41 + i * 10, 42 + i * 10, 43 + i * 10, 44 + i * 10, 45 + i * 10 };
+        (void)q4_mokv_router_add_expert(rt, id, bt, 6u, NULL, 0u, 0u, 1.0, "default", "b");
+    }
+    q4_mokv_route_decision_t rdec;
+    const int32_t q[5] = { 10, 11, 12, 13, 14 };
+    CHECK(q4_mokv_router_route(rt, q, 5u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, false, &rdec) == 0 &&
+          !rdec.abstained && rdec.n_selected == 1u &&
+          strcmp(rdec.selected_ids[0], "mem_v2") == 0,
+          "V7 MoKV: router MMR + time_bonus selects mem_v2 and blocks stale mem_v1");
+    q4_mokv_route_decision_free(&rdec);
+    q4_mokv_router_destroy(rt);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -33163,6 +34640,11 @@ int main(void) {
     test_v302_e3_fuzz_regressions();
     test_v302_multisoc_va_ledger();
     test_v302_8gb_ufs_stream_adaptive_k();
+    test_v302_p0_dmabuf_elastic_and_low_ram();
+    test_v302_qwen4_ecosystem_bugs();
+    test_v7_yoroxi_mokv();
+    test_v7_8gb_cold_miss_ace_skip();
+    test_v7_allotrope_mixed_kv();
     test_v7_stridekv_qsa_paging();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
