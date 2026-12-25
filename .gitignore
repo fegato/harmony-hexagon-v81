@@ -23,11 +23,14 @@
 
 # Build outputs & compiled binaries
 build/
+dist/
 dsp/build/
 dsp_img/build/
 src/build/
 src_img/build/
 src_ocr/build/
+src_audio/build/
+src_reflex/build/
 probe/build/
 bench_scaling/build/
 bench_scaling/tmp/
@@ -37,6 +40,8 @@ q4-npu
 q4-img
 q4-ocr
 *.so
+*.dbg
+*.sym
 *.o
 *.a
 *.d

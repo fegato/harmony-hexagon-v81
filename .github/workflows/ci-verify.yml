@@ -43,6 +43,7 @@ jobs:
           python3 -B tests/run_v30_release_gate.py --selftest
           python3 -B tests/run_v20_release_gate.py --selftest
           python3 -B tests/check_asm.py --self-test
+          python3 -B scripts/package_native_debug_symbols.py --selftest
           python3 -B tools/q4_fastpush.py --selftest
           python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
 

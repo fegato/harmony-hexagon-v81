@@ -110,7 +110,10 @@ case "${MODE}" in
     android-jni)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         SDK="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+        LLVM_BIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        CC="${LLVM_BIN}/aarch64-linux-android${ANDROID_API}-clang"
+        LLVM_OBJCOPY="${LLVM_BIN}/llvm-objcopy"
+        LLVM_STRIP="${LLVM_BIN}/llvm-strip"
         RPC_INC=("-I${SDK}/incs" "-I${SDK}/incs/stddef" "-I${SDK}/ipc/fastrpc/incs")
         OBJ_DIR="${BUILD_DIR}/obj_android_jni"
         [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
@@ -124,9 +127,12 @@ case "${MODE}" in
             STUB_DEF=(-DQ4_OCR_HAVE_DSP_STUB)
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_ocr_jni.map"
-        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
-        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 "${DEBUG_FLAGS[@]}" -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
+        DBG_OUT="${SYM_DIR}/libharmony_ocr_engine.so.dbg"
         echo "[build_ocr] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_ocr_engine.so, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/harmony_ocr_jni.c"; do
@@ -140,16 +146,22 @@ case "${MODE}" in
             "${CC}" "${STUB_CFLAGS[@]}" -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
             OBJS+=("${OBJ_DIR}/q4_img_dsp_stub.c.o")
         fi
-        "${CC}" -shared -fPIC -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+        mkdir -p "${SYM_DIR}"
+        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
             -Wl,-z,max-page-size=16384 \
+            -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_ocr_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
             -Wl,--exclude-libs,ALL \
             "${OBJS[@]}" -lc -lm -ldl -llog \
             -o "${BUILD_DIR}/libharmony_ocr_engine.so.tmp.$$"
-        "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
-            "${BUILD_DIR}/libharmony_ocr_engine.so.tmp.$$" || true
+        "${LLVM_OBJCOPY}" --only-keep-debug \
+            "${BUILD_DIR}/libharmony_ocr_engine.so.tmp.$$" \
+            "${DBG_OUT}.tmp.$$"
+        mv -f "${DBG_OUT}.tmp.$$" "${DBG_OUT}"
+        "${LLVM_STRIP}" --strip-unneeded \
+            "${BUILD_DIR}/libharmony_ocr_engine.so.tmp.$$"
         mv -f "${BUILD_DIR}/libharmony_ocr_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_ocr_engine.so"
-        ls -lh "${BUILD_DIR}/libharmony_ocr_engine.so"
+        ls -lh "${BUILD_DIR}/libharmony_ocr_engine.so" "${DBG_OUT}"
         ;;
 esac
