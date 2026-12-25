@@ -81,6 +81,7 @@ extern "C" {
 #define Q4_SPEC_TURBO_RADIX_BLOCK_TOKS     64u
 #define Q4_SPEC_TURBO_RADIX_DEF_MAX_NODES  4096u
 #define Q4_SPEC_TURBO_RADIX_DEF_MAX_TOKS   131072u
+#define Q4_SPEC_TURBO_RADIX_MAX_TOKS       (4u * 1024u * 1024u) /* 4M token hard upper bound */
 
 /* Status codes */
 #define Q4_SPEC_TURBO_OK                   0

@@ -222,6 +222,30 @@ static void test_pld_suffix_automaton(void) {
     CHECK(drafted_sum == (uint64_t)N_Q * 16ULL && avg_us < 50.0,
           "PLD O(1) 64K-ring draft latency strictly < 50 us with 100% hit consistency");
 
+    /* 1e. Regression: PLD 2-way rolling-hash live tail preservation with >128 2-gram collisions
+     *     (covers both SRC_PROMPT and SRC_GEN when identical n-gram lands at epoch_pos!) */
+    for (int src_case = 0; src_case < 2; src_case++) {
+        q4_spec_turbo_src_tag_t tag = (src_case == 0) ? Q4_SPEC_TURBO_SRC_PROMPT : Q4_SPEC_TURBO_SRC_GEN;
+        q4_spec_turbo_pld_reset(pld);
+        const int32_t gram6[6] = { 81001, 81002, 81003, 81004, 81005, 81006 };
+        const int32_t cont8[8] = { 91001, 91002, 91003, 91004, 91005, 91006, 91007, 91008 };
+        (void)q4_spec_turbo_pld_ingest(pld, gram6, 6u, tag, 0u);
+        (void)q4_spec_turbo_pld_ingest(pld, cont8, 8u, tag, 0u);
+        /* Exhaust ST_PLD_MAX_2G_SCAN (128) with 200 unrelated occurrences of trailing 2-gram (81005, 81006) */
+        for (int c = 0; c < 200; c++) {
+            int32_t noise[3] = { 60000 + c, 81005, 81006 };
+            (void)q4_spec_turbo_pld_ingest(pld, noise, 3u, Q4_SPEC_TURBO_SRC_GEN, 0u);
+        }
+        /* Push identical 6-gram at live tail -> must NOT wipe out earlier occurrence in way[1]! */
+        (void)q4_spec_turbo_pld_ingest(pld, gram6, 6u, tag, 0u);
+        n_d = q4_spec_turbo_pld_draft(pld, NULL, 0u, 8u, &m);
+        CHECK(n_d == 8u && m.match_len == 6u &&
+              memcmp(m.tokens, cont8, 8u * sizeof(int32_t)) == 0,
+              src_case == 0
+                  ? "PLD 2-way preserves prior SRC_PROMPT match at live tail past >128 2-gram collisions"
+                  : "PLD 2-way preserves prior SRC_GEN match at live tail past >128 2-gram collisions");
+    }
+
     q4_spec_turbo_pld_destroy(pld);
 }
 
@@ -353,6 +377,59 @@ static void test_grammar_tool_auto_drafter(void) {
         CHECK(strcmp(dec, "eather>\n<parameter=city>\n") == 0,
               "XML mode prefix 'get_w' auto-drafts 'eather>\\n<parameter=city>\\n'");
         q4_spec_turbo_grammar_destroy(gx);
+    }
+
+    /* 2d. Regression: Schema overwrite allowed at cap 64 + deep JSON nesting (> 32) tracking */
+    {
+        q4_spec_turbo_gram_cfg_t cap_cfg;
+        q4_spec_turbo_gram_cfg_default(&cap_cfg);
+        cap_cfg.mode            = Q4_SPEC_TURBO_GRAM_JSON_TOOL;
+        cap_cfg.encode_fn       = mock_tok_encode;
+        cap_cfg.decode_fn       = mock_tok_decode;
+        cap_cfg.load_harmony_34 = false;
+        q4_spec_turbo_grammar_t *gc = q4_spec_turbo_grammar_create(&cap_cfg);
+        CHECK(gc != NULL, "Grammar cap-64 regression instance created");
+        if (gc) {
+            q4_spec_turbo_param_spec_t p_old = { "old_k", Q4_SPEC_TURBO_PTYPE_STRING, true };
+            q4_spec_turbo_param_spec_t p_new = { "new_k", Q4_SPEC_TURBO_PTYPE_STRING, true };
+            bool fill_ok = true;
+            for (uint32_t i = 0u; i < Q4_SPEC_TURBO_MAX_SCHEMAS; i++) {
+                char nm[32];
+                snprintf(nm, sizeof(nm), "tool_%u", i);
+                q4_spec_turbo_schema_desc_t d = { nm, &p_old, 1u };
+                if (q4_spec_turbo_grammar_register_schema(gc, &d) != Q4_SPEC_TURBO_OK) {
+                    fill_ok = false;
+                    break;
+                }
+            }
+            q4_spec_turbo_schema_desc_t d_extra  = { "tool_64_overflow", &p_old, 1u };
+            q4_spec_turbo_schema_desc_t d_update = { "tool_0", &p_new, 1u };
+            CHECK(fill_ok && q4_spec_turbo_grammar_schema_count(gc) == Q4_SPEC_TURBO_MAX_SCHEMAS &&
+                  q4_spec_turbo_grammar_register_schema(gc, &d_extra) == Q4_SPEC_TURBO_ERR_FULL &&
+                  q4_spec_turbo_grammar_register_schema(gc, &d_update) == Q4_SPEC_TURBO_OK &&
+                  q4_spec_turbo_grammar_schema_count(gc) == Q4_SPEC_TURBO_MAX_SCHEMAS,
+                  "Schema overwrite of existing 'tool_0' succeeds at cap 64 while 65th distinct rejects");
+
+            /* Deep JSON nesting (> 32) inside argument value must not prematurely exit depth */
+            q4_spec_turbo_param_spec_t p_obj = { "payload", Q4_SPEC_TURBO_PTYPE_OBJECT, true };
+            q4_spec_turbo_schema_desc_t d_deep = { "tool_1", &p_obj, 1u };
+            (void)q4_spec_turbo_grammar_register_schema(gc, &d_deep);
+            q4_spec_turbo_grammar_feed_token(gc, Q4_SPEC_TURBO_TOK_TOOL_OPEN);
+            const char *hdr = "{\"name\": \"tool_1\", \"arguments\": {\"payload\": ";
+            q4_spec_turbo_grammar_feed_bytes(gc, hdr, strlen(hdr));
+            for (int d = 0; d < 40; d++) q4_spec_turbo_grammar_feed_bytes(gc, "{", 1u);
+            /* Closing only 10 of 40 nested braces must NOT trigger tool-close auto-draft! */
+            for (int d = 0; d < 10; d++) q4_spec_turbo_grammar_feed_bytes(gc, "}", 1u);
+            uint32_t n_mid = q4_spec_turbo_grammar_draft(gc, 32u, dtoks, dpar, ddep, &n_br);
+            CHECK(n_mid == 0u, "Deep JSON (>32 nesting): closing 10/40 braces stays inside value (no premature draft)");
+            /* Closing remaining 30 nested braces completes payload -> now auto-drafts `}}</tool_call>`! */
+            for (int d = 0; d < 30; d++) q4_spec_turbo_grammar_feed_bytes(gc, "}", 1u);
+            uint32_t n_end = q4_spec_turbo_grammar_draft(gc, 32u, dtoks, dpar, ddep, &n_br);
+            CHECK(n_end == 3u && dtoks[0] == 1000 + '}' && dtoks[1] == 1000 + '}' &&
+                  dtoks[2] == Q4_SPEC_TURBO_TOK_TOOL_CLOSE,
+                  "Deep JSON (>32 nesting): closing exact 40th brace transitions cleanly to closing draft");
+            q4_spec_turbo_grammar_destroy(gc);
+        }
     }
 }
 
@@ -669,6 +746,27 @@ static void test_exact_zero_loss_verification(void) {
                                          Q4_SPEC_TURBO_VERIFY_STOCHASTIC, 1.0f, 0.0f, &r, &res) == Q4_SPEC_TURBO_OK &&
               res.emitted_tokens[0] >= 0 && res.emitted_tokens[0] < 4,
               "All-NaN/Inf logits fail-safe returns valid in-bounds token without UB");
+
+        /* Regression: zero-prob token 0 is NEVER emitted even when all positive-mass tokens
+         * are proposed as point-mass siblings (rounding rem_mass guard) */
+        const float p_no0[4] = { 0.0f, 0.0f, 0.5f, 0.5f };
+        float rows_no0[3u * 4u];
+        for (uint32_t k = 0u; k < 3u; k++) memcpy(rows_no0 + k * 4u, p_no0, sizeof(p_no0));
+        q4_spec_turbo_draft_t d_no0;
+        memset(&d_no0, 0, sizeof(d_no0));
+        d_no0.n_draft = 2u; d_no0.is_tree = true;
+        d_no0.tokens[0] = 2; d_no0.parent[0] = -1; d_no0.depth[0] = 1u;
+        d_no0.tokens[1] = 3; d_no0.parent[1] = -1; d_no0.depth[1] = 1u;
+        bool emitted_zero_prob = false;
+        for (int iter = 0; iter < 5000; iter++) {
+            (void)q4_spec_turbo_verify_exact(NULL, &d_no0, rows_no0, NULL, 4u, true,
+                                             Q4_SPEC_TURBO_VERIFY_STOCHASTIC, 1.0f, 0.0f, &r, &res);
+            if (res.emitted_tokens[0] != 2 && res.emitted_tokens[0] != 3) {
+                emitted_zero_prob = true;
+                break;
+            }
+        }
+        CHECK(!emitted_zero_prob, "Stochastic residual never emits zero-prob token 0 across 5,000 draws");
     }
 }
 
@@ -950,6 +1048,18 @@ static void test_radix_prefix_tree(void) {
     CHECK(fuzz_ok && rs.active_nodes == 1u && rs.active_tokens == 0u &&
           rs.free_blocks == rs.total_blocks && rs.ht_used == 0u,
           "5,000-op randomized Radix fuzz passes with 0 false hits & 100% block/HT conservation");
+
+    /* 5e. Regression: Fail-closed on overflowing max_cached_tokens (UINT32_MAX - 10) */
+    {
+        q4_spec_turbo_radix_cfg_t bad_rcfg;
+        q4_spec_turbo_radix_cfg_default(&bad_rcfg);
+        bad_rcfg.max_cached_tokens = UINT32_MAX - 10u;
+        CHECK(q4_spec_turbo_radix_create(&bad_rcfg) == NULL,
+              "Radix create fails closed on UINT32_MAX-10 max_cached_tokens (0 uint32 wrap)");
+        bad_rcfg.max_cached_tokens = Q4_SPEC_TURBO_RADIX_MAX_TOKS + 1u;
+        CHECK(q4_spec_turbo_radix_create(&bad_rcfg) == NULL,
+              "Radix create fails closed above Q4_SPEC_TURBO_RADIX_MAX_TOKS");
+    }
 
     free(seqA); free(kvA); free(seqB); free(kvB); free(got);
     q4_spec_turbo_radix_destroy(rt);

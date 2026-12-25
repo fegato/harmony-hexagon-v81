@@ -397,26 +397,36 @@ int q4_spec_turbo_pld_push_one(q4_spec_turbo_pld_t *pld,
             st_pld_ng_bucket_t *bk = &pld->ng_table[bkt];
 
             if (bk->way[0].sig == sig) {
-                bk->way[0].pos_1b = pos_1b;
-                if (is_corpus) {
-                    bk->way[1].sig    = sig;
-                    bk->way[1].pos_1b = pos_1b;
+                /* Never store identical pos_1b in both ways; preserve prior occurrence in way[1]
+                 * so live tail queries (exclude_pos_1b == pos_1b) still hit the earlier match. */
+                if (bk->way[0].pos_1b != pos_1b && pld_pos_alive(pld, bk->way[0].pos_1b)) {
+                    bool way0_is_corpus =
+                        (pld->src_tags[pld_ring_idx(pld, bk->way[0].pos_1b)] != (uint8_t)Q4_SPEC_TURBO_SRC_GEN);
+                    bool way1_is_live_corpus_same =
+                        (bk->way[1].sig == sig &&
+                         bk->way[1].pos_1b != pos_1b &&
+                         pld_pos_alive(pld, bk->way[1].pos_1b) &&
+                         pld->src_tags[pld_ring_idx(pld, bk->way[1].pos_1b)] != (uint8_t)Q4_SPEC_TURBO_SRC_GEN);
+                    if (way0_is_corpus || !way1_is_live_corpus_same || !pld->cfg.prefer_corpus) {
+                        bk->way[1] = bk->way[0];
+                    }
                 }
+                bk->way[0].pos_1b = pos_1b;
             } else {
-                if (bk->way[0].sig != 0u && pld_pos_alive(pld, bk->way[0].pos_1b)) {
-                    /* Preserve previous slot in way[1] unless way[1] is a live corpus match
-                     * for the same incoming sig. */
-                    if (!(bk->way[1].sig == sig && pld_pos_alive(pld, bk->way[1].pos_1b))) {
+                if (bk->way[0].sig != 0u &&
+                    bk->way[0].pos_1b != pos_1b &&
+                    pld_pos_alive(pld, bk->way[0].pos_1b)) {
+                    /* Preserve way[1] only if it already holds a distinct live occurrence for sig. */
+                    if (!(bk->way[1].sig == sig &&
+                          bk->way[1].pos_1b != pos_1b &&
+                          pld_pos_alive(pld, bk->way[1].pos_1b))) {
                         bk->way[1] = bk->way[0];
                     }
                 }
                 bk->way[0].sig    = sig;
                 bk->way[0].pos_1b = pos_1b;
-                if (is_corpus && bk->way[1].sig == 0u) {
-                    bk->way[1].sig    = sig;
-                    bk->way[1].pos_1b = pos_1b;
-                }
             }
+            (void)is_corpus;
         }
     }
 
@@ -777,6 +787,7 @@ struct q4_spec_turbo_grammar {
     int                      active_schema;        /* -1 if unresolved */
     uint32_t                 seen_params_mask;
     uint32_t                 json_depth;
+    uint32_t                 json_overflow_depth; /* Extra nesting past Q4_SPEC_TURBO_MAX_JSON_DEPTH */
     uint8_t                  json_stack[Q4_SPEC_TURBO_MAX_JSON_DEPTH]; /* '{' or '[' */
     bool                     in_str;
     bool                     str_escape;
@@ -901,9 +912,10 @@ void q4_spec_turbo_grammar_reset(q4_spec_turbo_grammar_t *g) {
     g->phase            = GTOOL_OUTSIDE;
     g->in_tool_call     = false;
     g->active_schema    = -1;
-    g->seen_params_mask = 0u;
-    g->json_depth       = 0u;
-    g->in_str           = false;
+    g->seen_params_mask    = 0u;
+    g->json_depth          = 0u;
+    g->json_overflow_depth = 0u;
+    g->in_str              = false;
     g->str_escape       = false;
     g->prefix_len       = 0u;
     g->cur_key_len      = 0u;
@@ -938,12 +950,11 @@ static void gram_fmt_param_entry(char *dst, size_t cap,
 int q4_spec_turbo_grammar_register_schema(q4_spec_turbo_grammar_t *g,
                                           const q4_spec_turbo_schema_desc_t *desc) {
     if (!g || !desc || !desc->name || !desc->name[0]) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
-    if (g->n_schemas >= Q4_SPEC_TURBO_MAX_SCHEMAS) return Q4_SPEC_TURBO_ERR_FULL;
 
     size_t nlen = strlen(desc->name);
     if (nlen >= Q4_SPEC_TURBO_MAX_NAME_LEN) nlen = Q4_SPEC_TURBO_MAX_NAME_LEN - 1u;
 
-    /* Overwrite if duplicate name registered */
+    /* Overwrite in-place if duplicate name already registered (allowed even at cap 64) */
     uint32_t slot = g->n_schemas;
     for (uint32_t i = 0u; i < g->n_schemas; i++) {
         if (g->schemas[i].name_len == (uint32_t)nlen &&
@@ -951,6 +962,9 @@ int q4_spec_turbo_grammar_register_schema(q4_spec_turbo_grammar_t *g,
             slot = i;
             break;
         }
+    }
+    if (slot == g->n_schemas && g->n_schemas >= Q4_SPEC_TURBO_MAX_SCHEMAS) {
+        return Q4_SPEC_TURBO_ERR_FULL;
     }
 
     st_gram_schema_t *sc = &g->schemas[slot];
@@ -1097,11 +1111,12 @@ static void gram_feed_byte_json_tool(q4_spec_turbo_grammar_t *g, char c) {
         case GTOOL_AFTER_NAME: {
             gram_push_prefix_char(g, c);
             if (c == '{') {
-                g->phase      = GTOOL_ARGS_KEY;
-                g->json_depth = 1u;
-                g->json_stack[0] = '{';
-                g->prefix_len = 0u;
-                g->prefix_buf[0] = '\0';
+                g->phase               = GTOOL_ARGS_KEY;
+                g->json_depth          = 1u;
+                g->json_overflow_depth = 0u;
+                g->json_stack[0]       = '{';
+                g->prefix_len          = 0u;
+                g->prefix_buf[0]       = '\0';
             }
             break;
         }
@@ -1162,16 +1177,20 @@ static void gram_feed_byte_json_tool(q4_spec_turbo_grammar_t *g, char c) {
             } else if (c == '{' || c == '[') {
                 if (g->json_depth < Q4_SPEC_TURBO_MAX_JSON_DEPTH) {
                     g->json_stack[g->json_depth++] = (uint8_t)c;
+                } else {
+                    g->json_overflow_depth++;
                 }
             } else if (c == '}' || c == ']') {
-                if (g->json_depth > 1u) {
+                if (g->json_overflow_depth > 0u) {
+                    g->json_overflow_depth--;
+                } else if (g->json_depth > 1u) {
                     g->json_depth--;
                     if (g->json_depth == 1u) g->phase = GTOOL_ARGS_AFTER;
                 } else if (g->json_depth == 1u && c == '}') {
                     g->json_depth = 0u;
                     g->phase = GTOOL_CLOSING;
                 }
-            } else if (c == ',' && g->json_depth == 1u) {
+            } else if (c == ',' && g->json_depth == 1u && g->json_overflow_depth == 0u) {
                 g->phase = GTOOL_ARGS_KEY;
             }
             break;
@@ -1255,11 +1274,12 @@ static void gram_feed_byte_xml(q4_spec_turbo_grammar_t *g, char c) {
 static void gram_feed_byte_json_obj(q4_spec_turbo_grammar_t *g, char c) {
     if (g->phase == GTOOL_OUTSIDE) {
         if (c == '{') {
-            g->phase         = GTOOL_ARGS_KEY;
-            g->json_depth    = 1u;
-            g->json_stack[0] = '{';
-            g->in_str        = false;
-            g->str_escape    = false;
+            g->phase               = GTOOL_ARGS_KEY;
+            g->json_depth          = 1u;
+            g->json_overflow_depth = 0u;
+            g->json_stack[0]       = '{';
+            g->in_str              = false;
+            g->str_escape          = false;
         }
         return;
     }
@@ -1271,8 +1291,12 @@ static void gram_feed_byte_json_obj(q4_spec_turbo_grammar_t *g, char c) {
                 g->cur_key_len = 0u;
                 g->cur_key[0]  = '\0';
             } else if (c == '}') {
-                if (g->json_depth > 0u) g->json_depth--;
-                g->phase = (g->json_depth == 0u) ? GTOOL_OUTSIDE : GTOOL_ARGS_AFTER;
+                if (g->json_overflow_depth > 0u) {
+                    g->json_overflow_depth--;
+                } else {
+                    if (g->json_depth > 0u) g->json_depth--;
+                    g->phase = (g->json_depth == 0u) ? GTOOL_OUTSIDE : GTOOL_ARGS_AFTER;
+                }
             }
         } else {
             if (g->str_escape) g->str_escape = false;
@@ -1296,37 +1320,51 @@ static void gram_feed_byte_json_obj(q4_spec_turbo_grammar_t *g, char c) {
             else if (c == '\\') g->str_escape = true;
             else if (c == '"') {
                 g->in_str = false;
-                g->phase  = GTOOL_ARGS_AFTER;
+                if (g->json_overflow_depth == 0u) g->phase = GTOOL_ARGS_AFTER;
             }
         } else if (c == '"') {
             g->in_str = true;
         } else if (c == '{') {
-            if (g->json_depth < Q4_SPEC_TURBO_MAX_JSON_DEPTH) {
+            if (g->json_depth < Q4_SPEC_TURBO_MAX_JSON_DEPTH && g->json_overflow_depth == 0u) {
                 g->json_stack[g->json_depth++] = '{';
+                g->phase = GTOOL_ARGS_KEY;
+            } else {
+                g->json_overflow_depth++;
             }
-            g->phase = GTOOL_ARGS_KEY;
         } else if (c == '[') {
-            if (g->json_depth < Q4_SPEC_TURBO_MAX_JSON_DEPTH) {
+            if (g->json_depth < Q4_SPEC_TURBO_MAX_JSON_DEPTH && g->json_overflow_depth == 0u) {
                 g->json_stack[g->json_depth++] = '[';
+            } else {
+                g->json_overflow_depth++;
             }
         } else if (c == '}' || c == ']') {
-            if (g->json_depth > 0u) g->json_depth--;
-            g->phase = (g->json_depth == 0u) ? GTOOL_OUTSIDE : GTOOL_ARGS_AFTER;
+            if (g->json_overflow_depth > 0u) {
+                g->json_overflow_depth--;
+            } else {
+                if (g->json_depth > 0u) g->json_depth--;
+                g->phase = (g->json_depth == 0u) ? GTOOL_OUTSIDE : GTOOL_ARGS_AFTER;
+            }
         } else if (c == ',') {
-            if (g->json_depth > 0u && g->json_stack[g->json_depth - 1u] == '{') {
+            if (g->json_overflow_depth == 0u &&
+                g->json_depth > 0u && g->json_stack[g->json_depth - 1u] == '{') {
                 g->phase = GTOOL_ARGS_KEY;
             }
         }
     } else if (g->phase == GTOOL_ARGS_AFTER) {
         if (c == ',') {
-            if (g->json_depth > 0u && g->json_stack[g->json_depth - 1u] == '{') {
+            if (g->json_overflow_depth == 0u &&
+                g->json_depth > 0u && g->json_stack[g->json_depth - 1u] == '{') {
                 g->phase = GTOOL_ARGS_KEY;
             } else {
                 g->phase = GTOOL_ARGS_VAL;
             }
         } else if (c == '}' || c == ']') {
-            if (g->json_depth > 0u) g->json_depth--;
-            if (g->json_depth == 0u) g->phase = GTOOL_OUTSIDE;
+            if (g->json_overflow_depth > 0u) {
+                g->json_overflow_depth--;
+            } else {
+                if (g->json_depth > 0u) g->json_depth--;
+                if (g->json_depth == 0u) g->phase = GTOOL_OUTSIDE;
+            }
         }
     }
 }
@@ -1752,9 +1790,10 @@ int q4_spec_turbo_build_astra_tree(const int32_t *cand_ids,
     /* Reserve up to 2..4 fork slots when slots have strong runner-up probabilities */
     uint32_t wanted_forks = 0u;
     for (uint32_t s = 0u; s < n_slots && s < 6u; s++) {
-        float p1 = cand_probs[s * top_c + 0u];
+        const size_t row_off = (size_t)s * (size_t)top_c;
+        float p1 = cand_probs[row_off + 0u];
         if (top_c >= 2u && isfinite(p1) && p1 < 0.72f) {
-            float p2 = cand_probs[s * top_c + 1u];
+            float p2 = cand_probs[row_off + 1u];
             if (isfinite(p2) && p2 >= 0.18f) wanted_forks++;
         }
     }
@@ -1766,8 +1805,9 @@ int q4_spec_turbo_build_astra_tree(const int32_t *cand_ids,
     uint32_t n_nodes = 0u;
     int8_t spine_idx[Q4_SPEC_TURBO_K_DYN_MAX];
     for (uint32_t s = 0u; s < spine_len && n_nodes < max_nodes; s++) {
-        int32_t tok = cand_ids[s * top_c + 0u];
-        float   pr  = cand_probs[s * top_c + 0u];
+        const size_t row_off = (size_t)s * (size_t)top_c;
+        int32_t tok = cand_ids[row_off + 0u];
+        float   pr  = cand_probs[row_off + 0u];
         if (!isfinite(pr) || pr <= 0.0f) pr = 1e-4f;
         if (pr > 1.0f) pr = 1.0f;
 
@@ -1782,12 +1822,13 @@ int q4_spec_turbo_build_astra_tree(const int32_t *cand_ids,
     /* 2. Greedily attach highest-reach runner-up branches (ancestor-closed BFS/DFS valid) */
     double cum_reach = 1.0;
     for (uint32_t s = 0u; s < spine_len && n_nodes < max_nodes; s++) {
+        const size_t row_off = (size_t)s * (size_t)top_c;
         int8_t par = (s == 0u) ? (int8_t)-1 : spine_idx[s - 1u];
         for (uint32_t c = 1u; c < max_branch && n_nodes < max_nodes; c++) {
-            float pr = cand_probs[s * top_c + c];
+            float pr = cand_probs[row_off + (size_t)c];
             if (!isfinite(pr) || pr < 0.15f) continue;
             if (cum_reach * (double)pr < 0.08) continue;
-            int32_t tok = cand_ids[s * top_c + c];
+            int32_t tok = cand_ids[row_off + (size_t)c];
             /* Avoid duplicate sibling tokens under same parent */
             bool dup = false;
             for (uint32_t j = 0u; j < n_nodes; j++) {
@@ -1801,7 +1842,7 @@ int q4_spec_turbo_build_astra_tree(const int32_t *cand_ids,
             out->draft_probs[n_nodes] = pr;
             n_nodes++;
         }
-        float p1 = cand_probs[s * top_c + 0u];
+        float p1 = cand_probs[row_off + 0u];
         if (isfinite(p1) && p1 > 0.0f && p1 <= 1.0f) cum_reach *= (double)p1;
     }
 
@@ -1922,7 +1963,7 @@ static int32_t st_sample_from_row(const float *row, uint32_t vocab,
     }
     double target_u = q4_spec_turbo_rng_next_f64(rng);
     double cum = 0.0;
-    int32_t last_pos = 0;
+    int32_t last_pos = -1;
     for (uint32_t i = 0u; i < vocab; i++) {
         double p = st_prob_at(row, i, inputs_are_probs, max_l, inv_t, z);
         if (p > 0.0) {
@@ -1931,7 +1972,7 @@ static int32_t st_sample_from_row(const float *row, uint32_t vocab,
             if (target_u < cum) return (int32_t)i;
         }
     }
-    return last_pos;
+    return (last_pos >= 0) ? last_pos : st_row_argmax(row, vocab);
 }
 
 /* Exact Leviathan/Chen single-step rejection sampler in FP64 (0 heap allocations!) */
@@ -2009,7 +2050,7 @@ bool q4_spec_turbo_reject_sample_exact(const float *p_target_probs,
 
     double target_u = q4_spec_turbo_rng_next_f64(rng) * z_res;
     double cum = 0.0;
-    int32_t last_pos = 0;
+    int32_t last_pos = -1;
     for (uint32_t i = 0u; i < vocab; i++) {
         float pv = p_target_probs[i];
         double pi = (isfinite(pv) && pv > 0.0f) ? ((double)pv / p_sum) : 0.0;
@@ -2030,7 +2071,7 @@ bool q4_spec_turbo_reject_sample_exact(const float *p_target_probs,
             }
         }
     }
-    *out_tok = last_pos;
+    *out_tok = (last_pos >= 0) ? last_pos : st_sample_from_row(p_target_probs, vocab, true, 1.0f, rng);
     return false;
 }
 
@@ -2209,7 +2250,7 @@ static void radix_free_node(q4_spec_turbo_radix_t *rt, uint32_t id) {
 
 static uint32_t radix_blocks_needed(uint32_t n_toks) {
     if (n_toks == 0u) return 0u;
-    return (n_toks + Q4_SPEC_TURBO_RADIX_BLOCK_TOKS - 1u) / Q4_SPEC_TURBO_RADIX_BLOCK_TOKS;
+    return ((n_toks - 1u) / Q4_SPEC_TURBO_RADIX_BLOCK_TOKS) + 1u;
 }
 
 static uint32_t radix_build_blk_chain(q4_spec_turbo_radix_t *rt,
@@ -2302,12 +2343,22 @@ q4_spec_turbo_radix_t *q4_spec_turbo_radix_create(const q4_spec_turbo_radix_cfg_
 
     if (cfg.max_nodes < 16u) cfg.max_nodes = 16u;
     if (cfg.max_nodes > 65536u) cfg.max_nodes = 65536u;
+    if (cfg.max_cached_tokens > Q4_SPEC_TURBO_RADIX_MAX_TOKS) {
+        /* Fail closed on absurd/overflowing token cache budget */
+        return NULL;
+    }
     if (cfg.max_cached_tokens < Q4_SPEC_TURBO_RADIX_BLOCK_TOKS) {
         cfg.max_cached_tokens = Q4_SPEC_TURBO_RADIX_BLOCK_TOKS;
     }
 
-    /* Provision enough blocks for max_cached_tokens PLUS up to 2 partial blocks per node */
-    uint32_t total_blocks = radix_blocks_needed(cfg.max_cached_tokens) + 2u * cfg.max_nodes;
+    /* Provision enough blocks for max_cached_tokens PLUS up to 2 partial blocks per node (overflow-safe) */
+    uint64_t total_blocks64 = (uint64_t)radix_blocks_needed(cfg.max_cached_tokens)
+                            + 2ULL * (uint64_t)cfg.max_nodes;
+    if (total_blocks64 > (uint64_t)UINT32_MAX ||
+        total_blocks64 > (uint64_t)(SIZE_MAX / 2u) / (uint64_t)sizeof(st_radix_blk_t)) {
+        return NULL;
+    }
+    uint32_t total_blocks = (uint32_t)total_blocks64;
     uint32_t ht_cap       = st_next_pow2_u32(cfg.max_nodes * 2u);
     if (ht_cap < 32u) ht_cap = 32u;
 
@@ -2541,7 +2592,8 @@ static bool radix_ensure_resources(q4_spec_turbo_radix_t *rt,
                                    uint32_t need_tokens,
                                    uint32_t need_blocks) {
     while ((rt->max_nodes - rt->active_nodes) < need_nodes ||
-           (rt->active_tokens + need_tokens) > rt->max_cached_tokens ||
+           rt->active_tokens > rt->max_cached_tokens ||
+           need_tokens > (rt->max_cached_tokens - rt->active_tokens) ||
            rt->free_blocks < need_blocks) {
         if (radix_evict_one_leaf(rt) == 0u) {
             return false;
@@ -3105,7 +3157,7 @@ static bool st_verify_children_stochastic(const q4_spec_turbo_draft_t *draft,
         }
         double target_u = q4_spec_turbo_rng_next_f64(rng) * rem_mass;
         double cum = 0.0;
-        int32_t last_pos = 0;
+        int32_t last_pos = -1;
         for (uint32_t i = 0u; i < vocab; i++) {
             bool is_rej = false;
             for (uint32_t r = 0u; r < n_rej; r++) {
@@ -3124,7 +3176,9 @@ static bool st_verify_children_stochastic(const q4_spec_turbo_draft_t *draft,
             }
         }
         *out_accepted_child = -1;
-        *out_corr_tok       = last_pos;
+        *out_corr_tok       = (last_pos >= 0)
+                            ? last_pos
+                            : st_sample_from_row(target_row, vocab, inputs_are_probs, temperature, rng);
         return false;
     }
 
@@ -3178,7 +3232,7 @@ static bool st_verify_children_stochastic(const q4_spec_turbo_draft_t *draft,
         }
         double target_u = q4_spec_turbo_rng_next_f64(rng) * z_res;
         double cum = 0.0;
-        int32_t last_pos = 0;
+        int32_t last_pos = -1;
         for (uint32_t i = 0u; i < vocab; i++) {
             double pi = st_prob_at(target_row, i, false, max_l, inv_t, z);
             float qv  = q_row[i];
@@ -3194,7 +3248,9 @@ static bool st_verify_children_stochastic(const q4_spec_turbo_draft_t *draft,
             }
         }
         *out_accepted_child = -1;
-        *out_corr_tok       = last_pos;
+        *out_corr_tok       = (last_pos >= 0)
+                            ? last_pos
+                            : st_sample_from_row(target_row, vocab, false, temperature, rng);
         return false;
     }
 
@@ -3263,7 +3319,7 @@ static bool st_verify_children_stochastic(const q4_spec_turbo_draft_t *draft,
     /* Sample correction token from final residual p_cur */
     double target_u = q4_spec_turbo_rng_next_f64(rng);
     double cum = 0.0;
-    int32_t last_pos = 0;
+    int32_t last_pos = -1;
     for (uint32_t i = 0u; i < vocab; i++) {
         if (p_cur[i] > 0.0) {
             last_pos = (int32_t)i;
@@ -3276,7 +3332,9 @@ static bool st_verify_children_stochastic(const q4_spec_turbo_draft_t *draft,
     }
     if (owned_p) free(p_cur);
     *out_accepted_child = -1;
-    *out_corr_tok       = last_pos;
+    *out_corr_tok       = (last_pos >= 0)
+                        ? last_pos
+                        : st_sample_from_row(target_row, vocab, inputs_are_probs, temperature, rng);
     return false;
 }
 

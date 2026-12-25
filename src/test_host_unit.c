@@ -35951,6 +35951,31 @@ static void test_v7_moonshot_spec_turbo(void) {
           rm.matched_tokens == 49u,
           "spec_turbo: Radix tree guarantees 0 false hits on 1-token mismatch");
 
+    /* 6. Adversarial audit regressions: PLD 2-way tail preservation + Radix overflow fail-closed */
+    {
+        q4_spec_turbo_pld_t *pld = q4_spec_turbo_get_pld(st);
+        q4_spec_turbo_pld_reset(pld);
+        const int32_t g6[6] = { 88001, 88002, 88003, 88004, 88005, 88006 };
+        const int32_t c8[8] = { 98001, 98002, 98003, 98004, 98005, 98006, 98007, 98008 };
+        (void)q4_spec_turbo_pld_ingest(pld, g6, 6u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+        (void)q4_spec_turbo_pld_ingest(pld, c8, 8u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+        for (int ci = 0; ci < 200; ci++) {
+            int32_t ns[3] = { 70000 + ci, 88005, 88006 };
+            (void)q4_spec_turbo_pld_ingest(pld, ns, 3u, Q4_SPEC_TURBO_SRC_GEN, 0u);
+        }
+        (void)q4_spec_turbo_pld_ingest(pld, g6, 6u, Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+        q4_spec_turbo_pld_match_t pm;
+        uint32_t got_n = q4_spec_turbo_pld_draft(pld, NULL, 0u, 8u, &pm);
+        CHECK(got_n == 8u && pm.match_len == 6u && memcmp(pm.tokens, c8, sizeof(c8)) == 0,
+              "spec_turbo: PLD 2-way preserves prior prompt match at live tail past >128 2-gram hits");
+
+        q4_spec_turbo_radix_cfg_t bad_rc;
+        q4_spec_turbo_radix_cfg_default(&bad_rc);
+        bad_rc.max_cached_tokens = UINT32_MAX - 10u;
+        CHECK(q4_spec_turbo_radix_create(&bad_rc) == NULL,
+              "spec_turbo: Radix create fails closed on UINT32_MAX-10 overflow");
+    }
+
     q4_spec_turbo_destroy(st);
 }
 
