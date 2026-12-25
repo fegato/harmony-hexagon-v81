@@ -369,11 +369,8 @@ def preserve_uthmani_nfc(text: str) -> str:
     i = 0
     n = len(text)
     while i < n:
-        ch = text[i]
-        out.append(ch)
-        i += 1
-        # Gather trailing combining marks (General Category Mn) and sort by Unicode CCC
-        if i < n and unicodedata.combining(text[i]) > 0:
+        # Gather any contiguous run of combining marks (including leading marks) and sort by Unicode CCC
+        if unicodedata.combining(text[i]) > 0:
             marks: list[str] = []
             while i < n and unicodedata.combining(text[i]) > 0:
                 marks.append(text[i])
@@ -381,6 +378,9 @@ def preserve_uthmani_nfc(text: str) -> str:
             # Stable sort by Canonical Combining Class (preserves exact Uthmani marks without NFC collapse!)
             marks.sort(key=unicodedata.combining)
             out.extend(marks)
+        else:
+            out.append(text[i])
+            i += 1
     return "".join(out)
 
 
@@ -553,10 +553,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     import build_stratified_frspec_vocab as frv  # noqa: E402
 
     vocab_map = _extract_vocab_map(args.vocab_json, args.tokenizer_json)
-    meta = frv.load_vocab_metadata(args.vocab_json, tokenizer_json_path=args.tokenizer_json)
+    inferred_v = max(len(vocab_map), (max(vocab_map.values()) + 1) if vocab_map else 0)
+    v_full = frv.QWEN4_VOCAB_FULL if inferred_v >= 200_000 else max(1, inferred_v)
+    meta = frv.load_vocab_metadata(args.vocab_json, tokenizer_json_path=args.tokenizer_json, vocab_size=v_full)
+    m_stat = min(int(args.m_static), int(meta["vocab_size"]))
+    v_eff = max(min(65_536, int(meta["vocab_size"])), m_stat)
     p1 = frv.select_p1_mandatory_core(meta)
-    plan = frv.build_stratified_frspec_permutation(meta, m_static=args.m_static, v_eff=max(65_536, args.m_static))
-    static_ids = [int(x) for x in plan["new_to_old"][: args.m_static]]
+    plan = frv.build_stratified_frspec_permutation(meta, m_static=m_stat, v_eff=v_eff)
+    static_ids = [int(x) for x in plan["new_to_old"][:m_stat]]
     report = audit_frspec_uthmani_pinning(
         vocab_map,
         p1["all"],

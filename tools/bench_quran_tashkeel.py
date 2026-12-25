@@ -148,15 +148,16 @@ def preserve_uthmani_canonical(text: str) -> str:
     i = 0
     n = len(text)
     while i < n:
-        out.append(text[i])
-        i += 1
-        if i < n and unicodedata.combining(text[i]) > 0:
+        if unicodedata.combining(text[i]) > 0:
             marks: list[str] = []
             while i < n and unicodedata.combining(text[i]) > 0:
                 marks.append(text[i])
                 i += 1
             marks.sort(key=unicodedata.combining)
             out.extend(marks)
+        else:
+            out.append(text[i])
+            i += 1
     return "".join(out)
 
 
@@ -310,6 +311,8 @@ def score_uthmani_ocr(reference: str, hypothesis: str) -> dict[str, Any]:
 
     for ri, hi in aligned:
         if ri is not None and ref_g[ri][0] == " ":
+            if hi is not None and hyp_g[hi][0] != " ":
+                fp_marks += len(set(hyp_g[hi][1]))
             continue
         if ri is not None and hi is not None and ref_base_relax[ri] == hyp_base_relax[hi]:
             rm = set(ref_g[ri][1])
@@ -324,10 +327,12 @@ def score_uthmani_ocr(reference: str, hypothesis: str) -> dict[str, Any]:
             fn_marks += len(rm - hm)
         elif ri is not None:
             rm = set(ref_g[ri][1])
+            hm = set(hyp_g[hi][1]) if (hi is not None and hyp_g[hi][0] != " ") else set()
             letter_slots_ref += 1
-            if rm:
+            if rm or hm:
                 letter_slots_diac_err += 1
                 fn_marks += len(rm)
+                fp_marks += len(hm)
             else:
                 letter_slots_exact_diac += 1
         elif hi is not None and hyp_g[hi][0] != " ":
@@ -462,13 +467,25 @@ def smart_resize_32(w: int, h: int, max_pixels: int, min_pixels: int = 65_536) -
     rw = max(32, int(round(w / 32.0)) * 32)
     rh = max(32, int(round(h / 32.0)) * 32)
     if rw * rh > max_pixels:
-        beta = math.sqrt((w * h) / float(max_pixels))
-        rw = max(32, int(math.floor(w / beta / 32.0)) * 32)
-        rh = max(32, int(math.floor(h / beta / 32.0)) * 32)
+        beta = math.sqrt((rw * rh) / float(max(1024, max_pixels)))
+        rw = max(32, int(math.floor(rw / beta / 32.0)) * 32)
+        rh = max(32, int(math.floor(rh / beta / 32.0)) * 32)
     elif rw * rh < min_pixels:
         beta = math.sqrt(float(min_pixels) / max(1.0, float(w * h)))
         rw = max(32, int(math.ceil(w * beta / 32.0)) * 32)
         rh = max(32, int(math.ceil(h * beta / 32.0)) * 32)
+    # Enforce hard upper bound rw * rh <= max_pixels even for extreme aspect ratios (e.g. 50000x10)
+    if max_pixels >= 1024 and rw * rh > max_pixels:
+        beta = math.sqrt((rw * rh) / float(max_pixels))
+        rw = max(32, int(math.floor(rw / beta / 32.0)) * 32)
+        rh = max(32, int(math.floor(rh / beta / 32.0)) * 32)
+        while rw * rh > max_pixels and (rw > 32 or rh > 32):
+            if rw >= rh and rw > 32:
+                rw = max(32, min(rw - 32, (max_pixels // rh // 32) * 32))
+            elif rh > 32:
+                rh = max(32, min(rh - 32, (max_pixels // rw // 32) * 32))
+            else:
+                break
     return rw, rh
 
 
@@ -507,6 +524,8 @@ class MushafStripTiler:
     def _detect_bright_page_crop(rgb: np.ndarray) -> tuple[tuple[int, int, int, int], bool]:
         """Detect bright Mushaf page inside dark smartphone camera background (if present)."""
         h, w = rgb.shape[:2]
+        if h < 16 or w < 16:
+            return (0, 0, w, h), False
         gray = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
         border = np.concatenate([gray[:12, :].ravel(), gray[-12:, :].ravel(), gray[:, :12].ravel(), gray[:, -12:].ravel()])
         center = gray[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
@@ -532,6 +551,8 @@ class MushafStripTiler:
     def _estimate_skew_angle(gray_u8: np.ndarray, max_deg: float = 7.0) -> float:
         """Estimate page tilt via horizontal ink-projection variance maximization (pure PIL+NumPy)."""
         h, w = gray_u8.shape
+        if h < 16 or w < 16:
+            return 0.0
         # Work on inner 78% region to avoid outer ornamental borders & table edges
         ix0, ix1 = int(w * 0.11), int(w * 0.89)
         iy0, iy1 = int(h * 0.11), int(h * 0.89)
@@ -586,6 +607,8 @@ class MushafStripTiler:
         """Detect vertical `(y0, y1)` spans of Arabic Mushaf text lines using horizontal ink valleys."""
         rgb = np.asarray(pil_rgb, dtype=np.float32)
         h, w = rgb.shape[:2]
+        if h < 16 or w < 16:
+            return [(0, max(1, h))]
         gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
 
         # Inspect inner 80% width to ignore decorative left/right Mushaf border frames
@@ -663,15 +686,18 @@ class MushafStripTiler:
         # Step 3: Gentle illumination normalization (ONLY when uneven lighting / phone photo detected!)
         arr_w = np.asarray(work, dtype=np.float32)
         gray_w = 0.299 * arr_w[:, :, 0] + 0.587 * arr_w[:, :, 1] + 0.114 * arr_w[:, :, 2]
-        # Measure background illumination unevenness across 4 quadrants
+        # Measure background illumination unevenness across 4 quadrants (safe on tiny <2px images)
         hh, ww = gray_w.shape
-        quad_p90 = [
-            float(np.percentile(gray_w[: hh // 2, : ww // 2], 90)),
-            float(np.percentile(gray_w[: hh // 2, ww // 2 :], 90)),
-            float(np.percentile(gray_w[hh // 2 :, : ww // 2], 90)),
-            float(np.percentile(gray_w[hh // 2 :, ww // 2 :], 90)),
-        ]
-        illum_span = max(quad_p90) - min(quad_p90)
+        if hh >= 2 and ww >= 2:
+            quad_p90 = [
+                float(np.percentile(gray_w[: hh // 2, : ww // 2], 90)),
+                float(np.percentile(gray_w[: hh // 2, ww // 2 :], 90)),
+                float(np.percentile(gray_w[hh // 2 :, : ww // 2], 90)),
+                float(np.percentile(gray_w[hh // 2 :, ww // 2 :], 90)),
+            ]
+            illum_span = max(quad_p90) - min(quad_p90)
+        else:
+            illum_span = 0.0
         illum_applied = False
         if self.enable_illumination_norm and (was_cropped or abs(skew_deg) >= 0.4 or illum_span > 16.0):
             work = self._normalize_illumination_diacritic_safe(work)
@@ -877,10 +903,12 @@ def _best_word_overlap(
             if end_sim < 0.60:
                 continue
 
-            tail_s = " ".join(s for s in a_sk[i_start:] if s)
-            head_s = " ".join(s for s in b_sk[:wh] if s)
-            if not tail_s or not head_s:
+            tail_real = [s for s in a_sk[i_start:] if s]
+            head_real = [s for s in b_sk[:wh] if s]
+            if len(tail_real) < min_words or len(head_real) < min_words:
                 continue
+            tail_s = " ".join(tail_real)
+            head_s = " ".join(head_real)
             sim = 1.0 - (_levenshtein_distance(list(tail_s), list(head_s)) / max(len(tail_s), len(head_s)))
             if sim >= min_sim:
                 # Score rewards high similarity + longer genuine overlap while respecting exact anchors

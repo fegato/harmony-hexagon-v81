@@ -183,13 +183,20 @@ def is_arabic_ext_utf8_cont_bytes(bs: bytes) -> bool:
 
 
 def load_vocab_metadata(
-    vocab_json_path: Path,
+    vocab_json_path: Path | None,
     *,
     tokenizer_json_path: Path | None = None,
     vocab_size: int = QWEN4_VOCAB_FULL,
 ) -> dict[str, Any]:
-    """Load `vocab.json` (and optional `tokenizer.json`) and classify every token ID."""
-    vocab_raw: dict[str, int] = json.loads(vocab_json_path.read_text(encoding="utf-8"))
+    """Load `vocab.json` and/or `tokenizer.json` and classify every token ID."""
+    vocab_raw: dict[str, int] = {}
+    if vocab_json_path is not None:
+        vocab_raw = json.loads(vocab_json_path.read_text(encoding="utf-8"))
+    elif tokenizer_json_path is not None and tokenizer_json_path.is_file():
+        tok_j_init = json.loads(tokenizer_json_path.read_text(encoding="utf-8"))
+        vocab_raw = dict(tok_j_init.get("model", {}).get("vocab", {}))
+    else:
+        raise ValueError("Provide vocab_json_path or an existing tokenizer_json_path")
     id_to_raw: dict[int, str] = {int(v): str(k) for k, v in vocab_raw.items()}
     base_bpe_size = (max(id_to_raw.keys()) + 1) if id_to_raw else 0
 

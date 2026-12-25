@@ -24,10 +24,12 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import math
 import py_compile
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -293,6 +295,39 @@ class TestRepoHygiene(unittest.TestCase):
             self.assertIn("SPDX-License-Identifier: Apache-2.0", txt[:300], f"Missing SPDX in {p}")
             self.assertIsNone(leak_re.search(txt), f"Local path/IP leak detected in {p}")
             py_compile.compile(str(p), doraise=True)
+
+    def test_audit_regressions_edge_cases(self) -> None:
+        # 1. Leading combining marks MUST be canonicalized by CCC without NFC collapse
+        self.assertEqual(uvg.preserve_uthmani_nfc("\u0651\u064e"), "\u064e\u0651")
+        self.assertEqual(bqt.preserve_uthmani_canonical("\u0651\u064e"), "\u064e\u0651")
+        self.assertIn("\u0653", uvg.preserve_uthmani_nfc("لَا\u0653"))
+        # 2. Substituted base letter with invented diacritics MUST count fp_marks and DER > 0
+        m_sub = bqt.score_uthmani_ocr("ب", "ت\u064b\u0651")
+        self.assertEqual(m_sub["fp_marks"], 2)
+        self.assertEqual(m_sub["der"], 1.0)
+        self.assertEqual(m_sub["harakat_precision"], 0.0)
+        # 3. smart_resize_32 MUST honor max_pixels on extreme aspect ratios
+        rw, rh = bqt.smart_resize_32(50_000, 10, 786_432)
+        self.assertLessEqual(rw * rh, 786_432)
+        self.assertEqual(rw % 32, 0)
+        self.assertEqual(rh % 32, 0)
+        # 4. MushafStripTiler MUST handle tiny 1x1 images cleanly without IndexError
+        res_tiny = bqt.MushafStripTiler().preprocess(Image.new("RGB", (1, 1), (255, 255, 255)))
+        self.assertEqual(len(res_tiny.strips), 1)
+        # 5. Digit-padded 1-word boundary MUST NOT falsely stitch & drop real Arabic words
+        stitched = bqt.stitch_strip_transcriptions(["بِسْمِ ٱللَّهِ ١ ٢", "١ ٢ ٱللَّهِ ٱلرَّحْمَٰنِ"])
+        self.assertEqual(stitched.count("ٱللَّهِ"), 2)
+        # 6. CLI --tokenizer-json without --vocab-json MUST NOT crash
+        with tempfile.TemporaryDirectory() as td:
+            tok_p = Path(td) / "tokenizer.json"
+            tok_p.write_text(
+                json.dumps({"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": [{"id": 2, "content": "<|im_end|>"}]}),
+                encoding="utf-8",
+            )
+            meta = frv.load_vocab_metadata(None, tokenizer_json_path=tok_p, vocab_size=3)
+            self.assertEqual(meta["vocab_size"], 3)
+            self.assertIn(2, meta["ctrl_ids"])
+            self.assertEqual(uvg.main(["--tokenizer-json", str(tok_p), "--m-static", "3"]), 0)
 
 
 if __name__ == "__main__":
