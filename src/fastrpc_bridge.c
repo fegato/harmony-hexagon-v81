@@ -28,6 +28,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_fastrpc_va_ledger.h"
 #include "agent_pool.h"
 #include "sam_spec.h"
 #include "thermal_guard.h"
@@ -2955,6 +2956,18 @@ bool q4_arch_is_supported_npu(uint32_t arch_ver) {
     return (lo == 0x79u || lo >= 0x81u);
 }
 
+bool q4_arch_is_v73(uint32_t arch_ver) {
+    if (arch_ver == 0u) return false;
+    if (arch_ver < 100u) return (arch_ver == 73u);
+    return ((arch_ver & 0xFFu) == 0x73u);
+}
+
+bool q4_arch_is_v75(uint32_t arch_ver) {
+    if (arch_ver == 0u) return false;
+    if (arch_ver < 100u) return (arch_ver == 75u);
+    return ((arch_ver & 0xFFu) == 0x75u);
+}
+
 bool q4_arch_is_v79(uint32_t arch_ver, uint32_t hvx_128b_units) {
     if (arch_ver == 0u) return (hvx_128b_units == 6u);
     if (arch_ver < 100u) return (arch_ver == 79u);
@@ -3001,7 +3014,15 @@ static bool skel_available_for_dir(const char *skel_name, const char *dsp_lib_di
 
 const char *q4_arch_select_skel_name(uint32_t arch_ver, uint32_t hvx_128b_units,
                                      const char *dsp_lib_dir) {
-    if (q4_arch_is_v79(arch_ver, hvx_128b_units)) {
+    if (q4_arch_is_v73(arch_ver)) {
+        if (skel_available_for_dir("libq4_dsp_skel_v73.so", dsp_lib_dir)) {
+            return "libq4_dsp_skel_v73.so";
+        }
+    } else if (q4_arch_is_v75(arch_ver)) {
+        if (skel_available_for_dir("libq4_dsp_skel_v75.so", dsp_lib_dir)) {
+            return "libq4_dsp_skel_v75.so";
+        }
+    } else if (q4_arch_is_v79(arch_ver, hvx_128b_units)) {
         if (skel_available_for_dir("libq4_dsp_skel_v79.so", dsp_lib_dir)) {
             return "libq4_dsp_skel_v79.so";
         }
@@ -6772,6 +6793,7 @@ struct q4_engine {
     uint64_t            t1_used_bytes;
     uint64_t            t1_cap_bytes;
     uint64_t            tot_alloc_bytes;
+    q4_fastrpc_va_ledger_t va_ledger;
     bool                has_df_mapped;
     bool                has_mtp_mapped;
     /* Wave-9 Pillar 1: Paged 1M QSA KV slab context + lazy 40-bit EXT_VA40 indexer (v81 only) */
@@ -7925,6 +7947,23 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
                          uint64_t *io_t1_used, uint64_t t1_cap, uint64_t *io_tot) {
     if (eng->n_slabs >= Q4_MAX_MEM_REGIONS) return -1;
     size_b = (size_t)q4_align_up_u64((uint64_t)(size_b ? size_b : 4096u), 4096ULL);
+    if (eng->va_ledger.initialized) {
+        q4_va_deny_reason_t deny = Q4_VA_ALLOW;
+        if (!q4_va_ledger_can_map(&eng->va_ledger, kind, (uint64_t)size_b, false, -1, &deny)) {
+            eng->va_ledger.map_refused_count++;
+            eng->va_ledger.last_deny_reason = deny;
+            if (eng->cfg.verbose) {
+                fprintf(stderr,
+                        "[q4-npu] alloc_t1_slab(kind=%u, sz=%.1f MiB): VA ledger refused (%s; "
+                        "va32_used=%.1f/%.1f MiB, slots=%u/%u)\n",
+                        kind, (double)size_b / 1048576.0, q4_va_ledger_deny_str(deny),
+                        (double)eng->va_ledger.va32_used_bytes / 1048576.0,
+                        (double)eng->va_ledger.va32_budget_bytes / 1048576.0,
+                        eng->va_ledger.active_slots_total, eng->va_ledger.max_tracked_slots);
+            }
+            return -1;
+        }
+    }
     if (*io_t1_used + size_b > t1_cap) {
         if (eng->cfg.verbose) {
             fprintf(stderr,
@@ -7947,8 +7986,11 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
     int fd = rpcmem_to_fd(p);
     int fmrc = fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, size_b, FASTRPC_MAP_FD);
     if (fmrc != 0) {
+        if (eng->va_ledger.initialized) {
+            q4_va_ledger_mark_poisoned(&eng->va_ledger, fmrc);
+        }
         if (eng->cfg.verbose) {
-            fprintf(stderr, "[q4-npu] alloc_t1_slab(kind=%u, sz=%.1f MiB, fd=%d): fastrpc_mmap rc=0x%x\n",
+            fprintf(stderr, "[q4-npu] alloc_t1_slab(kind=%u, sz=%.1f MiB, fd=%d): fastrpc_mmap rc=0x%x (session poisoned)\n",
                     kind, (double)size_b / 1048576.0, fd, (unsigned)fmrc);
         }
         rpcmem_free(p);
@@ -7996,6 +8038,9 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
         eng->ring->n_regions = eng->n_slabs;
     }
     (void)q4_dsp_register_slab(eng->dsp_h, idx, dva, size_b, sl->flags);
+    if (eng->va_ledger.initialized) {
+        (void)q4_va_ledger_record_map(&eng->va_ledger, kind, (uint64_t)size_b, false, fd, dva, NULL);
+    }
     *io_t1_used += size_b;
     *io_tot     += size_b;
     return (int)idx;
@@ -8007,8 +8052,9 @@ static int cmp_seg_span(const void *a, const void *b) {
     return (x->off < y->off) ? -1 : (x->off > y->off ? 1 : 0);
 }
 
-/* Load a weight segment into Tier-1 DSP VA; automatically splits >512 MiB segments
- * along exact tensor boundaries if single fastrpc_mmap is rejected by SMMU! */
+/* Load a weight segment into Tier-1 DSP VA; deterministically pre-splits along exact
+ * tensor boundaries on arch < 79 (<=128 MiB slabs, zero probe-to-OOM session poisoning!)
+ * and falls back to <=512 MiB splits on arch >= 79 if a monolithic slab is rejected. */
 static int load_segment_into_t1(q4_engine_t *eng, const char *path, uint32_t kind,
                                 uint64_t seg_off, uint64_t seg_bytes,
                                 const q4_tensor_desc_t *tdir, uint64_t tcnt,
@@ -8017,18 +8063,27 @@ static int load_segment_into_t1(q4_engine_t *eng, const char *path, uint32_t kin
     const bool need_guard = (kind == Q4_RGN_DENSE_TRUNK || kind == Q4_RGN_MTP_DENSE);
     uint64_t alloc_bytes = need_guard ? q4_align_up_u64(seg_bytes + 128ULL, 4096ULL)
                                       : q4_align_up_u64(seg_bytes, 4096ULL);
-    int si = alloc_t1_slab(eng, kind, (size_t)alloc_bytes, seg_off,
-                           RPCMEM_DEFAULT_FLAGS, Q4_RGN_FLAG_READONLY,
-                           io_t1_used, t1_cap, io_tot);
-    if (si >= 0) {
-        if (eng->slabs[si].size_bytes > (size_t)seg_bytes) {
-            memset(eng->slabs[si].host_ptr + seg_bytes, 0,
-                   eng->slabs[si].size_bytes - (size_t)seg_bytes);
+    const uint64_t split_slab_cap = eng->va_ledger.initialized
+                                  ? eng->va_ledger.policy.t1_max_single_slab_bytes
+                                  : Q4_MAX_SINGLE_SLAB_B;
+    const bool pre_split = eng->va_ledger.initialized &&
+                           eng->va_ledger.policy.strict_pre_split_segments &&
+                           tdir != NULL && tcnt > 0ULL && alloc_bytes > split_slab_cap;
+    if (!pre_split) {
+        int si = alloc_t1_slab(eng, kind, (size_t)alloc_bytes, seg_off,
+                               RPCMEM_DEFAULT_FLAGS, Q4_RGN_FLAG_READONLY,
+                               io_t1_used, t1_cap, io_tot);
+        if (si >= 0) {
+            if (eng->slabs[si].size_bytes > (size_t)seg_bytes) {
+                memset(eng->slabs[si].host_ptr + seg_bytes, 0,
+                       eng->slabs[si].size_bytes - (size_t)seg_bytes);
+            }
+            return load_file_slice_clean(path, seg_off, eng->slabs[si].host_ptr,
+                                         (size_t)seg_bytes, eng->slabs[si].dmabuf_fd);
         }
-        return load_file_slice_clean(path, seg_off, eng->slabs[si].host_ptr,
-                                     (size_t)seg_bytes, eng->slabs[si].dmabuf_fd);
+        if (eng->va_ledger.initialized && eng->va_ledger.poisoned) return -1;
     }
-    if (!tdir || tcnt == 0ULL || seg_bytes <= Q4_MAX_SINGLE_SLAB_B) return -1;
+    if (!tdir || tcnt == 0ULL || seg_bytes <= split_slab_cap) return -1;
 
     /* Split on sorted tensor boundaries inside [seg_off, seg_off + seg_bytes] */
     seg_span_t *sp = (seg_span_t *)malloc((size_t)tcnt * sizeof(seg_span_t));
@@ -8054,7 +8109,7 @@ static int load_segment_into_t1(q4_engine_t *eng, const char *path, uint32_t kin
             uint64_t cand = (sp[cur].end > be) ? sp[cur].end : be;
             uint64_t cand_alloc = need_guard ? q4_align_up_u64((cand - b0) + 128ULL, 4096ULL)
                                              : q4_align_up_u64(cand - b0, 4096ULL);
-            if (cand_alloc > Q4_MAX_SINGLE_SLAB_B) break;
+            if (cand_alloc > split_slab_cap) break;
             be = cand;
             cur++;
         }
@@ -8334,6 +8389,11 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
     }
 #endif
 
+    /* Deterministic arch-aware FastRPC VA ledger (zero probe-to-OOM / session poison guard) */
+    (void)q4_va_ledger_init(&eng->va_ledger, eng->hw.arch_ver,
+                            eng->hw.hvx_128b_units ? eng->hw.hvx_128b_units : probed_hvx,
+                            probed_ext_map != 0, total_budget_b);
+
     /* 1. Uncached 64 KiB persistent IPC ring + HAP_mmap_get 32-bit DSP VA */
     void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, 65536u);
     if (!rp) return -1;
@@ -8355,6 +8415,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
 
     rc = fastrpc_mmap(CDSP_DOMAIN_ID, eng->ring_fd, rp, 0, 65536u, FASTRPC_MAP_FD);
     if (rc != 0) {
+        if (eng->va_ledger.initialized) q4_va_ledger_mark_poisoned(&eng->va_ledger, rc);
         if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] fastrpc_mmap(ring) rc=0x%x\n", rc);
         return -1;
     }
@@ -8368,8 +8429,14 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
     }
     eng->ring_dsp_va   = r_dva;
     eng->ring_va_mapped = true;
+    if (eng->va_ledger.initialized) {
+        (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_IPC_RING, 65536ULL,
+                                      false, eng->ring_fd, r_dva, NULL);
+    }
 
-    uint64_t t1_cap = (total_budget_b < Q4_TIER1_VA_BUDGET_MAX) ? total_budget_b : Q4_TIER1_VA_BUDGET_MAX;
+    uint64_t t1_cap = eng->va_ledger.initialized
+                    ? eng->va_ledger.va32_budget_bytes
+                    : ((total_budget_b < Q4_TIER1_VA_BUDGET_MAX) ? total_budget_b : Q4_TIER1_VA_BUDGET_MAX);
     uint64_t t1_used = 65536u, tot_alloc = 65536u;
 
     /* 2. Resident model slabs inside Tier-1 3.50 GiB DSP VA */
@@ -8852,13 +8919,15 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         }
     }
 
-    /* 3. Fill remaining Tier-1 3.50 GiB DSP VA with hot expert cache slabs
-     *    (leave 4 MiB for slot table; #402 attached Vision reuses t1_staging_chunk for 32-bit vis_io
+    /* 3. Fill remaining Tier-1 DSP VA with hot expert cache slabs using arch-aware granularity
+     *    (128 MiB static slabs on v73/v75 recovering +473 MiB; 256/128/64 MiB on v79/v81/v85;
+     *    leave 4 MiB for slot table; #402 attached Vision reuses t1_staging_chunk for 32-bit vis_io
      *    and maps .q4v in 40-bit extended VA, needing 0 extra 32-bit VA and only 1 spare region slot!) */
-    const uint64_t sizes[3] = { 256ULL << 20, 128ULL << 20, 64ULL << 20 };
+    uint64_t sizes[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    const uint32_t n_sizes = q4_va_ledger_t1_slab_schedule(&eng->va_ledger, sizes);
     const uint64_t reserve_tail = 4ULL << 20;
     const uint32_t t1_rgn_limit = Q4_MAX_MEM_REGIONS - 2u;
-    for (int sz_i = 0; sz_i < 3; sz_i++) {
+    for (uint32_t sz_i = 0u; sz_i < n_sizes; sz_i++) {
         uint64_t csz = sizes[sz_i];
         while (t1_used + csz + reserve_tail <= t1_cap &&
                eng->n_slabs < t1_rgn_limit &&
@@ -9000,7 +9069,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
             fprintf(stderr, "[q4-npu] WARN: trio ION rpcmem alloc returned 0 slabs; using heap fallback\n");
         }
     }
-    if (eng->cfg.tier2_mode == Q4_T2_DMA40) {
+    if (eng->cfg.tier2_mode == Q4_T2_DMA40 &&
+        (!eng->va_ledger.initialized || eng->va_ledger.runtime_ext40_enabled)) {
         const uint64_t ext_sizes[4] = { 512ULL << 20, 256ULL << 20, 128ULL << 20, 64ULL << 20 };
         bool wb_ring_bound = false;
         uint64_t wb_seq = 0ULL;
@@ -9008,6 +9078,10 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         for (int sz_i = 0; sz_i < 4; sz_i++) {
             uint64_t csz = ext_sizes[sz_i];
             while (tot_alloc + csz <= total_budget_b && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
+                if (eng->va_ledger.initialized &&
+                    !q4_va_ledger_can_map(&eng->va_ledger, Q4_RGN_EXPERT_CACHE, csz, true, -1, NULL)) {
+                    break;
+                }
                 void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, q4_t2_rpc_flags, (size_t)csz);
                 if (!p) break;
                 int fd = rpcmem_to_fd(p);
@@ -9138,6 +9212,10 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 eng->t2_chunk_is_rpcmem[idx]  = true;
                 eng->t2_chunk_dsp_mapped[idx] = true;
                 eng->t2_chunk_va_mapped[idx]  = true;
+                if (eng->va_ledger.initialized) {
+                    (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_EXPERT_CACHE, csz,
+                                                  true, fd, dva, NULL);
+                }
                 eng->hw.t2_ecache_bytes += csz;
                 tot_alloc += csz;
                 t2_dma40_cnt++;
@@ -9221,7 +9299,9 @@ dma40_fallback:
         eng->hw.dma_buf_t2_bytes    = db_t2;
         eng->hw.dma_buf_total_bytes = db_t1 + db_t2;
     }
-    eng->hw.dsp_va_limit_mb    = (uint32_t)(Q4_SM8850_DSP_VA_LIMIT >> 20);
+    eng->hw.dsp_va_limit_mb    = (uint32_t)((eng->va_ledger.initialized
+                                             ? eng->va_ledger.policy.va32_hard_ceiling_bytes
+                                             : Q4_SM8850_DSP_VA_LIMIT) >> 20);
 
     q4_arch_format_backend(eng->hw.arch_ver, is_v79, eng->hw.backend, sizeof(eng->hw.backend));
     eng->use_dsp = true;
@@ -9495,8 +9575,11 @@ static void dsp_unmap_one_fd(q4_engine_t *eng, const char *label, int fd,
                 fprintf(stderr,
                         "[q4-npu] WARN: fastrpc_munmap(%s fd=%d sz=%.1f MiB) rc=0x%x\n",
                         label, fd, (double)size_bytes / 1048576.0, (unsigned)fmrc);
-            } else if (io_mm_cnt) {
-                (*io_mm_cnt)++;
+            } else {
+                if (io_mm_cnt) (*io_mm_cnt)++;
+                if (eng->va_ledger.initialized) {
+                    (void)q4_va_ledger_record_unmap(&eng->va_ledger, fd, 0ULL);
+                }
             }
         }
         *io_dsp_mapped = false;

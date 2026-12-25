@@ -22,6 +22,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_fastrpc_va_ledger.h"
 #include "q4_agent_pool.h"
 #include "agent_pool.h"
 #include "adpf_hint.h"
@@ -31944,6 +31945,99 @@ static void test_v325_1752_dfly2_mb_embd_fetch(void) {
     free(ref_f32);
 }
 
+/* ---- Test: Multi-SoC FastRPC VA Ledger (v73/v75/v79/v81/v85) & 5-Tier Anti-Belady VMEM ---- */
+static void test_v302_multisoc_va_ledger(void) {
+    /* 1. Multi-SoC arch helpers & skel selection (preserves #1316 fail-closed NPU gate!) */
+    CHECK(q4_arch_is_v73(73u) && q4_arch_is_v73(0x73u) && q4_arch_is_v73(0x8073u) &&
+          !q4_arch_is_v73(0x8075u) && !q4_arch_is_v73(0x8079u) && !q4_arch_is_v73(0u),
+          "v302 q4_arch_is_v73 identifies 73/0x73/0x8073 cleanly");
+    CHECK(q4_arch_is_v75(75u) && q4_arch_is_v75(0x75u) && q4_arch_is_v75(0x8075u) &&
+          !q4_arch_is_v75(0x8073u) && !q4_arch_is_v75(0x8079u) && !q4_arch_is_v75(0u),
+          "v302 q4_arch_is_v75 identifies 75/0x75/0x8075 cleanly");
+    {
+        char sdir[160];
+        snprintf(sdir, sizeof(sdir), "/tmp/q4_v302_skel_%d", (int)getpid());
+        rm_dir_flat(sdir);
+        mkdir(sdir, 0755);
+        char p73[256], p75[256];
+        snprintf(p73, sizeof(p73), "%s/libq4_dsp_skel_v73.so", sdir);
+        snprintf(p75, sizeof(p75), "%s/libq4_dsp_skel_v75.so", sdir);
+        FILE *f73 = fopen(p73, "wb"); if (f73) fclose(f73);
+        FILE *f75 = fopen(p75, "wb"); if (f75) fclose(f75);
+        CHECK(strcmp(q4_arch_select_skel_name(0x8073u, 4u, sdir), "libq4_dsp_skel_v73.so") == 0 &&
+              strcmp(q4_arch_select_skel_name(0x8075u, 4u, sdir), "libq4_dsp_skel_v75.so") == 0 &&
+              strcmp(q4_arch_select_skel_name(0x8081u, 8u, sdir), "libq4_dsp_skel.so") == 0,
+              "v302 q4_arch_select_skel_name selects v73/v75 skels when present without altering v81");
+        rm_dir_flat(sdir);
+    }
+
+    /* 2. +473 MiB / +384 MiB static slab recovery (31 x 128 MiB = 3,968 MiB vs 512M / 499.28M slabs) */
+    q4_va_slab_packing_t pk128, pk512;
+    CHECK(q4_va_slab_packing_analyze(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_128M, Q4_FASTRPC_HW_MAX_SLOTS, &pk128) &&
+          q4_va_slab_packing_analyze(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_512M, Q4_FASTRPC_HW_MAX_SLOTS, &pk512) &&
+          pk128.packed_slabs == 31u && pk128.usable_bytes == Q4_VA_MIB(3968) && pk128.stranded_bytes == 0ULL &&
+          pk512.packed_slabs == 7u  && pk512.usable_bytes == Q4_VA_MIB(3584) &&
+          q4_va_slab_recovery_bytes(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_128M, Q4_VA_SLAB_512M, 64u) == Q4_VA_MIB(384),
+          "v302 128 MiB static slabs pack 31 x 128 = 3,968 MiB (+384 MiB vs 512 MiB slabs)");
+    {
+        uint64_t rec499 = q4_va_slab_recovery_bytes(Q4_VA32_CEILING_V73_V75, Q4_VA_SLAB_128M,
+                                                    Q4_VA32_LEGACY_499M_SLAB_BYTES, 64u);
+        double rec499_mb = (double)rec499 / (1024.0 * 1024.0);
+        CHECK(rec499_mb >= 472.9 && rec499_mb <= 473.5,
+              "v302 128 MiB static slabs recover +473 MiB over legacy 7 x 499.28 MiB slabs");
+    }
+
+    /* 3. Zero probe-to-OOM admission & permanent poison latch across v73/v75/v79/v81/v85 */
+    q4_fastrpc_va_ledger_t l73, l81;
+    q4_va_deny_reason_t deny = Q4_VA_ALLOW;
+    CHECK(q4_va_ledger_init(&l73, 0x8073u, 4u, true, 0ULL) &&
+          !l73.runtime_ext40_enabled && l73.va32_budget_bytes == Q4_VA_MIB(3968) &&
+          !q4_va_ledger_can_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_512M, false, 1, &deny) &&
+          deny == Q4_VA_DENY_SLAB_TOO_LARGE &&
+          !q4_va_ledger_can_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_128M, true, 2, &deny) &&
+          deny == Q4_VA_DENY_EXT40_UNSUPPORTED,
+          "v302 v73 ledger refuses >128 MiB expert slabs and ext40 BEFORE fastrpc_mmap");
+    for (uint32_t i = 0u; i < 31u; i++) {
+        CHECK(q4_va_ledger_record_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_128M,
+                                      false, (int32_t)(10u + i), 0x08000000ULL * (i + 1u), &deny),
+              "v302 v73 slab i within 31 x 128 MiB ceiling admitted");
+    }
+    CHECK(!q4_va_ledger_record_map(&l73, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_128M,
+                                   false, 99, 0xF8000000ULL, &deny) &&
+          deny == Q4_VA_DENY_VA32_OVERFLOW && l73.va32_used_bytes == Q4_VA_MIB(3968),
+          "v302 v73 32nd 128 MiB slab refused BEFORE fastrpc_mmap (zero over-commit)");
+    q4_va_ledger_mark_poisoned(&l73, (int32_t)0x80000600u);
+    CHECK(q4_va_ledger_record_unmap(&l73, 10, 0ULL) &&
+          !q4_va_ledger_can_map(&l73, Q4_RGN_IO_SCRATCH, 4096ULL, false, 100, &deny) &&
+          deny == Q4_VA_DENY_SESSION_POISONED,
+          "v302 poisoned FastRPC session permanently refuses all subsequent maps even after unmap");
+
+    CHECK(q4_va_ledger_init(&l81, 0x8081u, 8u, true, Q4_VA_MIB(8500)) &&
+          l81.runtime_ext40_enabled &&
+          l81.va32_budget_bytes == Q4_VA_MIB(3520) &&
+          q4_va_ledger_record_map(&l81, Q4_RGN_EXPERT_CACHE, Q4_VA_SLAB_512M, true, 1, 0x0100000000ULL, &deny) &&
+          l81.va40_used_bytes == Q4_VA_SLAB_512M && l81.va32_used_bytes == 0ULL,
+          "v302 v81 ledger preserves 3,520 MiB T1 + 40-bit dma40 T2 accounting");
+
+    /* 4. 5-Tier O(1) MRU Anti-Belady VMEM eviction breaks W=24 / C=18 Belady thrash */
+    q4_vmem_policy_t vp;
+    CHECK(q4_vmem_policy_init(&vp, 18ULL * Q4_VA_SLAB_128M, 1u, UINT32_MAX),
+          "v302 init 5-tier anti-Belady VMEM policy");
+    uint64_t post_hits = 0ULL;
+    for (uint32_t sw = 0u; sw < 5u; sw++) {
+        for (uint32_t k = 0u; k < 24u; k++) {
+            uint64_t key = 100ULL + (uint64_t)k;
+            bool hit = q4_vmem_policy_touch(&vp, key);
+            if (!hit) {
+                (void)q4_vmem_policy_admit(&vp, key, Q4_VA_SLAB_128M, 0u, NULL, 0u, NULL);
+            }
+            if (sw >= 1u && hit) post_hits++;
+        }
+    }
+    CHECK(post_hits == 4ULL * 18ULL && vp.mapped_bytes == 18ULL * Q4_VA_SLAB_128M,
+          "v302 5-tier MRU anti-Belady achieves exact 72/96 (75.00% = C/W) post-fill hits on W=24 C=18 cyclic sweep (vs 0% LRU)");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -32037,6 +32131,7 @@ int main(void) {
     test_v323_1718_eg_b10_b11();
     test_v324_1744_eg_b5_dfly2();
     test_v325_1752_dfly2_mb_embd_fetch();
+    test_v302_multisoc_va_ledger();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
