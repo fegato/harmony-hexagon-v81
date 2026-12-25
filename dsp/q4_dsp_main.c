@@ -103,14 +103,16 @@ struct q4_dsp_session {
     uint32_t         dcvs_latency_voted; /* 1 when client holds active DCVS_v3 latency=2 us vote */
     int              initialized;
 
-    /* D1: Auto 2.0s idle CDSP/DCVS/HVX/HMX/DDR deep-sleep manager & futex lock */
+    /* D1: Auto 2.0s idle CDSP/DCVS/CENG/HMX-clock/DDR sleep manager & futex lock */
     q4_dcvs_mgr_t    dcvs;
-    _Atomic uint32_t pwr_lock          __attribute__((aligned(64)));
+    _Atomic uint32_t pwr_lock            __attribute__((aligned(64)));
+    _Atomic uint32_t dcvs_sleeping       __attribute__((aligned(64)));
     qurt_thread_t    idle_watch_tid;
     uint8_t         *idle_watch_stack;
     int              idle_watch_started;
-    _Atomic uint32_t idle_watch_stop   __attribute__((aligned(64)));
-    _Atomic uint32_t idle_watch_seq    __attribute__((aligned(64)));
+    _Atomic uint32_t idle_watch_stop     __attribute__((aligned(64)));
+    _Atomic uint32_t idle_watch_seq      __attribute__((aligned(64)));
+    _Atomic uint32_t idle_watch_in_timer __attribute__((aligned(64)));
 
     q4_vtcm_arena_t  vtcm;
     q4_dma_ctx_t     dma;
@@ -214,14 +216,20 @@ static inline void q4_session_sync_dcvs_mirrors_locked(q4_dsp_session_t *s) {
     s->power_rc           = s->dcvs.last_power_rc;
     s->dcvs_corner        = s->dcvs.dcvs_corner;
     s->dcvs_latency_voted = s->dcvs.dcvs_latency_voted;
+    atomic_store_explicit(&s->dcvs_sleeping,
+                          (s->dcvs.state == Q4_DCVS_STATE_DEEP_SLEEP) ? 1u : 0u,
+                          memory_order_release);
 }
 
-/* D1 (llama.cpp#35557 / #35320): Platform HAP/QuRT power callbacks for q4_dcvs_mgr_t.
- *   Active:  DCVS_v3(MAX, LPM_LEVEL1, latency=2us unless NO_DCVS_LATENCY, ddr_perf=1)
- *            + CENG_bus(MAX, HAP_CLK_PERF_HIGH) + HVX(TRUE) + HMX_v2(EXP_MAX, PERF_HIGH)
- *   Release: Quiesce worker HVX + HMX locks -> HMX_v2(power_up=FALSE) -> HVX(FALSE)
- *            -> CENG_bus(DISABLE) -> DCVS_v3(DISABLE, POWER_SAVER, LPM_ENABLE_ALL, ddr_perf=0)
- *            -> sleep_latency(65535 us). Keeps VTCM intact (0 VTCM corruption).
+/* D1 (SM8850 silicon-verified): Platform HAP/QuRT power callbacks for q4_dcvs_mgr_t.
+ *   Session open:  HVX(TRUE) + HMX_v2(power_up=TRUE, EXP_MAX, PERF_HIGH) — kept attached
+ *                  across idle sleep while HAP_compute_res/VTCM is open; powered OFF ONLY
+ *                  in q4_dcvs_shutdown() AFTER q4_vtcm_release()!
+ *   Active turbo:  DCVS_v3(MAX, LPM_LEVEL1, latency=2us unless NO_DCVS_LATENCY, ddr_perf=1)
+ *                  + CENG_bus(MAX, HAP_CLK_PERF_HIGH) + HMX_v2(set_power=FALSE, EXP_MAX, PERF_HIGH)
+ *   Idle sleep:    Quiesce worker HVX + HMX locks -> HMX_v2(set_power=FALSE, pick_default=TRUE, MIN)
+ *                  -> CENG_bus(DISABLE) -> DCVS_v3(DISABLE, POWER_SAVER, LPM_ENABLE_ALL, ddr_perf=0)
+ *                  -> sleep_latency(65535 us). Preserves 100% VTCM/HMX state (0 cos=-nan!).
  *   NEVER call HAP_power_set_mips_bw without MIPS (drops core 2,112 -> 1,824 MHz per #25!). */
 static int32_t q4_dcvs_cb_quiesce_workers(void *ctx) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)ctx;
@@ -398,6 +406,28 @@ static int32_t q4_dcvs_cb_set_hmx_power(void *ctx, int power_up) {
     return rc;
 }
 
+static int32_t q4_dcvs_cb_set_hmx_clock(void *ctx, int turbo) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)ctx;
+    HAP_power_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.type             = HAP_power_set_HMX_v2;
+    req.hmx_v2.set_power = FALSE; /* Keep HMX power safely attached to active HAP_compute_res/VTCM! */
+    req.hmx_v2.set_clock = TRUE;
+    if (turbo) {
+        req.hmx_v2.pick_default  = FALSE;
+        req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+        req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+        req.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        req.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
+    } else {
+        req.hmx_v2.pick_default  = TRUE; /* tracks Q6 core corner; target_corner must be 0 */
+        req.hmx_v2.target_corner = (HAP_dcvs_exp_voltage_corner_t)0;
+        req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MIN;
+        req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+    }
+    return (int32_t)HAP_power_set(s->pwr_ctx, &req);
+}
+
 static const q4_dcvs_ops_t k_q4_dcvs_hap_ops = {
     .quiesce_workers     = q4_dcvs_cb_quiesce_workers,
     .resume_workers      = q4_dcvs_cb_resume_workers,
@@ -408,6 +438,7 @@ static const q4_dcvs_ops_t k_q4_dcvs_hap_ops = {
     .set_ceng_release    = q4_dcvs_cb_set_ceng_release,
     .set_hvx_power       = q4_dcvs_cb_set_hvx_power,
     .set_hmx_power       = q4_dcvs_cb_set_hmx_power,
+    .set_hmx_clock       = q4_dcvs_cb_set_hmx_clock,
 };
 
 static int q4_session_cmd_needs_active_power(const q4_cmd_t *cmd) {
@@ -477,15 +508,18 @@ static void q4_idle_watch_entry(void *arg) {
             /* Cap each countdown sleep step to 100 ms so q4_dsp_close() joins promptly
              * regardless of idle_timeout_ms; DEEP_SLEEP / active use Q4_DCVS_POLL_PARK (0 wakeups). */
             if (sleep_us > 100000ULL) sleep_us = 100000ULL;
+            atomic_store_explicit(&s->idle_watch_in_timer, 1u, memory_order_release);
             qurt_sleep((qurt_timer_duration_t)sleep_us);
+            atomic_store_explicit(&s->idle_watch_in_timer, 0u, memory_order_release);
         }
     }
 }
 
 static void q4_idle_watch_start(q4_dsp_session_t *s) {
     if (!s || s->idle_watch_started) return;
-    atomic_store_explicit(&s->idle_watch_stop, 0u, memory_order_relaxed);
-    atomic_store_explicit(&s->idle_watch_seq,  0u, memory_order_relaxed);
+    atomic_store_explicit(&s->idle_watch_stop,     0u, memory_order_relaxed);
+    atomic_store_explicit(&s->idle_watch_seq,      0u, memory_order_relaxed);
+    atomic_store_explicit(&s->idle_watch_in_timer, 0u, memory_order_relaxed);
     s->idle_watch_stack = (uint8_t *)memalign(16u, Q4_IDLE_WATCH_STACK_BYTES);
     if (!s->idle_watch_stack) return;
     qurt_thread_attr_t ta;
@@ -506,6 +540,13 @@ static void q4_idle_watch_stop(q4_dsp_session_t *s) {
     if (!s || !s->idle_watch_started) return;
     q4_futex_lock(&s->pwr_lock);
     atomic_store_explicit(&s->idle_watch_stop, 1u, memory_order_seq_cst);
+    /* If the watcher happened to be inside deferrable qurt_sleep() when explicit
+     * Q4_OP_SET_POWER_MODE(0) enabled LPM_ENABLE_ALL, lift LPM briefly so join completes <=100 ms. */
+    if (atomic_load_explicit(&s->idle_watch_in_timer, memory_order_acquire) != 0u &&
+        s->dcvs.state == Q4_DCVS_STATE_DEEP_SLEEP) {
+        (void)q4_dcvs_reacquire_active(&s->dcvs, HAP_perf_get_time_us());
+        q4_session_sync_dcvs_mirrors_locked(s);
+    }
     q4_idle_watch_nudge_locked(s);
     q4_futex_unlock(&s->pwr_lock);
     int st = 0;
@@ -797,7 +838,10 @@ void q4_session_unlock_hmx(q4_dsp_session_t *s) {
     }
 }
 
-static uint32_t q4_get_clk_mhz(const q4_dsp_session_t *s) {
+static uint32_t q4_get_clk_mhz(q4_dsp_session_t *s) {
+    if (!s || atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) != 0u) {
+        return 0u;
+    }
     HAP_power_response_t resp;
     memset(&resp, 0, sizeof(resp));
     resp.type = HAP_power_get_clk_Freq;
@@ -2489,12 +2533,9 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 q4_dcvs_set_idle_timeout_ms(&s->dcvs, (uint32_t)cmd->arg[3], now_us);
                 q4_idle_watch_nudge_locked(s);
             }
+            (void)q4_dcvs_set_power_mode(&s->dcvs, cmd->power_mode, now_us);
             if (cmd->power_mode == Q4_POWER_MODE_TURBO) {
-                (void)q4_dcvs_reacquire_active(&s->dcvs, now_us);
                 q4_idle_watch_nudge_locked(s);
-            } else {
-                const int is_explicit = (cmd->power_mode == Q4_POWER_MODE_RELEASE_IDLE) ? 1 : 0;
-                (void)q4_dcvs_enter_deep_sleep(&s->dcvs, now_us, is_explicit);
             }
             q4_session_sync_dcvs_mirrors_locked(s);
             const uint32_t is_active     = (s->dcvs.state == Q4_DCVS_STATE_ACTIVE) ? 1u : 0u;
@@ -2760,11 +2801,13 @@ int q4_dsp_open(const char *uri, remote_handle64 *h) {
     memset(s, 0, sizeof(*s));
 
     s->pwr_ctx = (void *)s;
-    atomic_store_explicit(&s->pwr_lock,        0u, memory_order_relaxed);
-    atomic_store_explicit(&s->pool_hvx_held,   0u, memory_order_relaxed);
-    atomic_store_explicit(&s->pool_sleep_req,  0u, memory_order_relaxed);
-    atomic_store_explicit(&s->idle_watch_stop, 0u, memory_order_relaxed);
-    atomic_store_explicit(&s->idle_watch_seq,  0u, memory_order_relaxed);
+    atomic_store_explicit(&s->pwr_lock,            0u, memory_order_relaxed);
+    atomic_store_explicit(&s->dcvs_sleeping,       0u, memory_order_relaxed);
+    atomic_store_explicit(&s->pool_hvx_held,       0u, memory_order_relaxed);
+    atomic_store_explicit(&s->pool_sleep_req,      0u, memory_order_relaxed);
+    atomic_store_explicit(&s->idle_watch_stop,     0u, memory_order_relaxed);
+    atomic_store_explicit(&s->idle_watch_seq,      0u, memory_order_relaxed);
+    atomic_store_explicit(&s->idle_watch_in_timer, 0u, memory_order_relaxed);
     (void)q4_dcvs_init(&s->dcvs, &k_q4_dcvs_hap_ops, s, 0u,
                        Q4_DCVS_DEFAULT_IDLE_TIMEOUT_MS, HAP_perf_get_time_us());
     q4_session_sync_dcvs_mirrors_locked(s);
@@ -2798,7 +2841,9 @@ int q4_dsp_open(const char *uri, remote_handle64 *h) {
         }
     }
 
-    q4_idle_watch_start(s);
+    /* Do NOT start q4_idle_watch here: host model loading takes 2.5-6.0 s before
+     * q4_dsp_init_session() completes; arming the idle watcher at the end of
+     * q4_dsp_init_session() prevents premature deep-sleep before the first op! */
 
     *h = (remote_handle64)(uintptr_t)s;
     return AEE_SUCCESS;
@@ -2935,6 +2980,9 @@ int q4_dsp_init_session(
     }
     *active_workers = s->n_workers;
     q4_session_power_end_active(s);
+    /* Arm auto-idle watcher ONLY after q4_dsp_init_session() completes (with fresh
+     * last_activity_us from q4_session_power_end_active above). */
+    q4_idle_watch_start(s);
     return AEE_SUCCESS;
 }
 
@@ -2942,6 +2990,7 @@ int q4_dsp_shutdown_session(remote_handle64 h) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_EBADPARM;
     q4_wait_ring_exit(s);
+    q4_idle_watch_stop(s);
     if (s->ring) {
         __atomic_store_n(&s->ring->dsp_state, (uint32_t)Q4_DSP_SHUTDOWN, __ATOMIC_RELEASE);
         q4_dcache_clean(&s->ring->cmd_tail, Q4_IPC_CACHELINE);
@@ -3247,6 +3296,14 @@ int q4_dsp_run_ring_loop(
         uint64_t head = __atomic_load_n(&r->cmd_head, __ATOMIC_ACQUIRE);
 
         if (tail == head) {
+            /* NEVER spin or call deferrable qurt_sleep(100u) inside a FastRPC call while
+             * CDSP is in DEEP_SLEEP (HAP_DCVS_LPM_ENABLE_ALL): per QuRT qurt_thread.h,
+             * deferrable timers stall across power collapse -> host 5s timeout (rc=-13)
+             * and SM8850 10s FastRPC PD kill (0x8000040d). Exit cleanly so host parks
+             * on pthread_cond_wait with 0 open FastRPC calls! */
+            if (atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) != 0u) {
+                break;
+            }
             if ((++idle_spins & 0xFFu) == 0u) {
                 uint64_t now_us = HAP_perf_get_time_us();
                 if ((now_us - loop_t0_us) >= slice_us || (now_us - last_act_us) >= idle_exit_us) {
@@ -3265,6 +3322,9 @@ int q4_dsp_run_ring_loop(
                 if (pwr_active) {
                     q4_session_power_end_active(s);
                     pwr_active = 0;
+                }
+                if (atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) != 0u) {
+                    break;
                 }
                 qurt_sleep(100u);
                 uint64_t now_us = HAP_perf_get_time_us();
@@ -3332,6 +3392,12 @@ int q4_dsp_run_ring_loop(
         if ((cmd_local.flags & Q4_STEP_FLAG_REF_C_KERNELS) != 0u || commit_was_ref) break;
         if ((cmd_t1_us - cmd_t0_us) >= slow_cmd_us) break;
         if ((cmd_t1_us - loop_t0_us) >= slice_us) break;
+        /* D1: Exit FastRPC ring slice immediately after entering or remaining in DEEP_SLEEP
+         * (e.g. Q4_OP_SET_POWER_MODE(0/2) or non-active command while asleep) so zero RPCs
+         * stay open during power collapse and next command wakes CDSP via fresh FastRPC! */
+        if (atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) != 0u) break;
+        if (cmd_local.opcode == Q4_OP_SET_POWER_MODE &&
+            cmd_local.power_mode != Q4_POWER_MODE_TURBO) break;
     }
 
     if (hvx_locked) (void)qurt_hvx_unlock();

@@ -3,18 +3,23 @@
 /*
  * q4_dcvs.h — Deterministic CDSP Idle-Sleep & DCVS/HVX/HMX/DDR Vote Manager
  *
- * Implements llama.cpp#35557 / #35320 CDSP deep-sleep release semantics:
- *   - Releases ALL CDSP power locks after configurable idle timeout (default 2000 ms)
- *     or explicit Voice/Audio turn-taking release_idle RPC hook (Q4_OP_SET_POWER_MODE):
+ * Implements SM8850-verified CDSP idle-sleep release semantics:
+ *   - Releases active CDSP clock/bus/DDR/latency locks after configurable idle timeout
+ *     (default 2000 ms, armed only after q4_dsp_init_session() completes) or explicit
+ *     Voice/Audio turn-taking release_idle RPC hook (Q4_OP_SET_POWER_MODE):
  *       1. Quiesce async HMX queue & verify hmx_lock_depth == 0
  *       2. Release persistent HVX worker locks (zero overhead on active decode)
- *       3. Power off HMX (HAP_power_set_HMX_v2 power_up=FALSE / legacy fallback)
- *       4. Power off HVX (HAP_power_set_HVX power_up=FALSE)
- *       5. Clear CENG bus vote (HAP_DCVS_VCORNER_DISABLE)
- *       6. Release DCVS_v3 (VCORNER_DISABLE, POWER_SAVER_MODE, sleep_disable=0,
+ *       3. Lower HMX clock floor (HAP_power_set_HMX_v2 set_power=FALSE, set_clock=TRUE,
+ *          pick_default=TRUE, min=MIN, max=MAX) while keeping HVX & HMX power safely
+ *          attached to our active HAP_compute_res VTCM context! (SM8850 hardware rule:
+ *          calling HAP_power_set_HMX_v2(power_up=FALSE) / HAP_power_set_HVX(FALSE) while
+ *          HAP_compute_res/VTCM remains acquired corrupts HMX/VTCM -> permanent cos=-nan!)
+ *       4. Clear CENG bus vote (HAP_DCVS_VCORNER_DISABLE)
+ *       5. Release DCVS_v3 (VCORNER_DISABLE, POWER_SAVER_MODE, LPM_ENABLE_ALL,
  *          DDR perf mode=0, protected bus corners=0)
- *       7. Release sticky sleep latency vote (65535 us)
- *   - Keeps VTCM allocation intact across deep sleep (0 VTCM corruption).
+ *       6. Release sticky sleep latency vote (65535 us)
+ *   - Keeps VTCM + HVX/HMX power attachment intact across deep sleep (0 VTCM/HMX corruption)
+ *     and releases HVX/HMX power ONLY on q4_dcvs_shutdown() after q4_vtcm_release().
  *   - Automatically re-acquires full turbo votes in exact reverse order on the
  *     next inference command before locking HVX/HMX (0 leaked votes, idempotent).
  *
@@ -71,7 +76,15 @@ typedef enum q4_dcvs_poll_action_e {
     Q4_DCVS_POLL_ENTER_SLEEP = 2  /* Idle timeout elapsed while active & idle -> release now */
 } q4_dcvs_poll_action_t;
 
-/* Platform callbacks (real HAP/QuRT on Hexagon cDSP; deterministic mock in host unit tests). */
+/* Platform callbacks (real HAP/QuRT on Hexagon cDSP; deterministic mock in host unit tests).
+ *
+ * SM8850 hardware safety invariant:
+ *   - set_hvx_power / set_hmx_power attach/detach session-lifetime HVX & HMX power votes:
+ *     called ONCE on q4_dcvs_init() (power_up=1) and ONCE on q4_dcvs_shutdown() (power_up=0,
+ *     strictly AFTER q4_vtcm_release() releases HAP_compute_res). NEVER called with power_up=0
+ *     during idle deep sleep while HAP_compute_res / VTCM remains active!
+ *   - set_hmx_clock adjusts HMX clock floor cleanly across idle sleep <-> wake
+ *     (HAP_power_set_HMX_v2 set_power=FALSE, set_clock=TRUE) with 0 VTCM/HMX corruption. */
 typedef struct q4_dcvs_ops_s {
     int32_t (*quiesce_workers)(void *ctx);
     void    (*resume_workers)(void *ctx);
@@ -82,6 +95,7 @@ typedef struct q4_dcvs_ops_s {
     int32_t (*set_ceng_release)(void *ctx);
     int32_t (*set_hvx_power)(void *ctx, int power_up);
     int32_t (*set_hmx_power)(void *ctx, int power_up);
+    int32_t (*set_hmx_clock)(void *ctx, int turbo);
 } q4_dcvs_ops_t;
 
 typedef struct q4_dcvs_mgr_s {
@@ -92,13 +106,18 @@ typedef struct q4_dcvs_mgr_s {
     uint32_t        dcvs_corner;
     int32_t         last_power_rc;
 
-    /* Exact per-resource vote flags (0 or 1; sum == 0 strictly whenever sleeping or shut down) */
+    /* Active sleep-releasable turbo vote flags (5 total w/ latency; sum == 0 strictly in
+     * DEEP_SLEEP and UNINIT; verified by q4_dcvs_vote_balance()). */
     uint8_t         dcvs_active;
     uint8_t         ceng_voted;
+    uint8_t         hmx_clock_voted;
+    uint8_t         workers_active;
+    uint8_t         dcvs_latency_voted;
+    /* Session-lifetime HVX/HMX power attachment flags (1 while open & HAP_compute_res active;
+     * released to 0 ONLY in q4_dcvs_shutdown() after q4_vtcm_release()). */
     uint8_t         hvx_power_on;
     uint8_t         hmx_power_on;
-    uint8_t         dcvs_latency_voted;
-    uint8_t         pad[3];
+    uint8_t         pad[1];
 
     /* Active command refcount & idle timer bookkeeping (all accessed under caller's pwr_lock) */
     uint32_t        active_cmds;
@@ -147,6 +166,7 @@ static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
         m->ceng_voted = 1u;
     }
 
+    /* Session-lifetime HVX & HMX power attachment: acquire ONCE on init, NEVER re-toggle on wake. */
     if (!m->hvx_power_on) {
         if (m->ops.set_hvx_power) {
             (void)m->ops.set_hvx_power(m->ops_ctx, 1);
@@ -158,11 +178,20 @@ static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
         if (m->ops.set_hmx_power) {
             (void)m->ops.set_hmx_power(m->ops_ctx, 1);
         }
-        m->hmx_power_on = 1u;
+        m->hmx_power_on    = 1u;
+        m->hmx_clock_voted = 1u;
+    } else if (!m->hmx_clock_voted) {
+        if (m->ops.set_hmx_clock) {
+            (void)m->ops.set_hmx_clock(m->ops_ctx, 1);
+        }
+        m->hmx_clock_voted = 1u;
     }
 
-    if (m->ops.resume_workers) {
-        m->ops.resume_workers(m->ops_ctx);
+    if (!m->workers_active) {
+        if (m->ops.resume_workers) {
+            m->ops.resume_workers(m->ops_ctx);
+        }
+        m->workers_active = 1u;
     }
 
     m->state         = Q4_DCVS_STATE_ACTIVE;
@@ -173,20 +202,16 @@ static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
 static inline int32_t q4_dcvs_apply_release_votes(q4_dcvs_mgr_t *m) {
     int32_t rc = 0;
 
-    /* Exact reverse release order (llama.cpp#35557):
-     *   HMX off -> HVX off -> CENG DISABLE -> DCVS_v3 DISABLE + LPM_ENABLE_ALL -> latency reset */
-    if (m->hmx_power_on) {
-        if (m->ops.set_hmx_power) {
-            (void)m->ops.set_hmx_power(m->ops_ctx, 0);
-        }
-        m->hmx_power_on = 0u;
-    }
+    /* Exact SM8850-safe reverse release order (keeps HVX & HMX power attached to active VTCM):
+     *   workers quiesced -> HMX clock pick_default/MIN -> CENG DISABLE -> DCVS_v3 DISABLE +
+     *   LPM_ENABLE_ALL + DDR perf=0 -> latency reset (65535 us). */
+    m->workers_active = 0u;
 
-    if (m->hvx_power_on) {
-        if (m->ops.set_hvx_power) {
-            (void)m->ops.set_hvx_power(m->ops_ctx, 0);
+    if (m->hmx_clock_voted) {
+        if (m->ops.set_hmx_clock) {
+            (void)m->ops.set_hmx_clock(m->ops_ctx, 0);
         }
-        m->hvx_power_on = 0u;
+        m->hmx_clock_voted = 0u;
     }
 
     if (m->ceng_voted) {
@@ -337,6 +362,25 @@ static inline int32_t q4_dcvs_reacquire_active(q4_dcvs_mgr_t *m, uint64_t now_us
     return rc;
 }
 
+/* Handle Q4_OP_SET_POWER_MODE transitions cleanly (0=DEEP_SLEEP, 1=TURBO, 2=RELEASE_IDLE).
+ * Caller must drop ring-loop active_cmds/HVX lock before calling for sleep modes (0/2). */
+static inline int32_t q4_dcvs_set_power_mode(q4_dcvs_mgr_t *m,
+                                             uint32_t power_mode,
+                                             uint64_t now_us) {
+    if (!m || m->state == Q4_DCVS_STATE_UNINIT) return -1;
+    if (power_mode == Q4_POWER_MODE_TURBO) {
+        return q4_dcvs_reacquire_active(m, now_us);
+    }
+    const int is_explicit = (power_mode == Q4_POWER_MODE_RELEASE_IDLE) ? 1 : 0;
+    return q4_dcvs_enter_deep_sleep(m, now_us, is_explicit);
+}
+
+/* Returns 1 when CDSP is in DEEP_SLEEP and q4_dsp_run_ring_loop MUST exit immediately
+ * instead of spinning or calling deferrable qurt_sleep() under LPM_ENABLE_ALL. */
+static inline int q4_dcvs_should_exit_ring_loop(const q4_dcvs_mgr_t *m) {
+    return (!m || m->state == Q4_DCVS_STATE_DEEP_SLEEP) ? 1 : 0;
+}
+
 /* Evaluate what the idle watcher thread should do at time now_us (caller holds pwr_lock). */
 static inline q4_dcvs_poll_action_t q4_dcvs_poll_check(const q4_dcvs_mgr_t *m,
                                                        uint64_t now_us,
@@ -360,24 +404,48 @@ static inline q4_dcvs_poll_action_t q4_dcvs_poll_check(const q4_dcvs_mgr_t *m,
     return Q4_DCVS_POLL_SLEEP_US;
 }
 
-/* Release all held power votes prior to HAP_power_destroy() on session close (0 leaked votes). */
+/* Release all held power votes prior to HAP_power_destroy() on session close (0 leaked votes).
+ * MUST be called strictly AFTER q4_vtcm_release() releases HAP_compute_res on cDSP! */
 static inline void q4_dcvs_shutdown(q4_dcvs_mgr_t *m) {
     if (!m || m->state == Q4_DCVS_STATE_UNINIT) return;
     if (m->state == Q4_DCVS_STATE_ACTIVE) {
         (void)q4_dcvs_apply_release_votes(m);
     }
+    if (m->hmx_power_on) {
+        if (m->ops.set_hmx_power) {
+            (void)m->ops.set_hmx_power(m->ops_ctx, 0);
+        }
+        m->hmx_power_on = 0u;
+    }
+    if (m->hvx_power_on) {
+        if (m->ops.set_hvx_power) {
+            (void)m->ops.set_hvx_power(m->ops_ctx, 0);
+        }
+        m->hvx_power_on = 0u;
+    }
     m->state       = Q4_DCVS_STATE_UNINIT;
     m->active_cmds = 0u;
 }
 
-/* Exact count of currently held power votes (strictly 0 in DEEP_SLEEP / UNINIT). */
+/* Exact count of currently held active/sleep-releasable votes (strictly 0 in DEEP_SLEEP / UNINIT). */
 static inline uint32_t q4_dcvs_vote_balance(const q4_dcvs_mgr_t *m) {
     if (!m) return 0u;
     return (uint32_t)m->dcvs_active +
            (uint32_t)m->ceng_voted +
-           (uint32_t)m->hvx_power_on +
-           (uint32_t)m->hmx_power_on +
+           (uint32_t)m->hmx_clock_voted +
+           (uint32_t)m->workers_active +
            (uint32_t)m->dcvs_latency_voted;
+}
+
+/* Exact count of session-lifetime HVX/HMX power attachments (2 while open, strictly 0 after shutdown). */
+static inline uint32_t q4_dcvs_session_power_balance(const q4_dcvs_mgr_t *m) {
+    if (!m) return 0u;
+    return (uint32_t)m->hvx_power_on + (uint32_t)m->hmx_power_on;
+}
+
+/* Exact total power votes across active + session-lifetime (strictly 0 after q4_dcvs_shutdown). */
+static inline uint32_t q4_dcvs_total_vote_balance(const q4_dcvs_mgr_t *m) {
+    return q4_dcvs_vote_balance(m) + q4_dcvs_session_power_balance(m);
 }
 
 #ifdef __cplusplus
