@@ -1612,15 +1612,36 @@ int q4_vlocr_smart_resize(uint32_t w, uint32_t h, uint32_t align,
     if (rh < a) rh = a;
 
     if (max_pixels > 0u && rw * rh > (double)max_pixels) {
-        const double beta = sqrt(((double)w * (double)h) / (double)max_pixels);
+        const double area = (rw * rh > (double)w * (double)h) ? (rw * rh) : ((double)w * (double)h);
+        const double beta = sqrt(area / (double)max_pixels);
         rw = floor((double)w / beta / a) * a;
         rh = floor((double)h / beta / a) * a;
         if (rw < a) rw = a;
         if (rh < a) rh = a;
+        while (rw * rh > (double)max_pixels && (rw > a || rh > a)) {
+            if (rw >= rh && rw > a) {
+                const double cand = floor((double)max_pixels / rh / a) * a;
+                rw = (cand < rw - a) ? cand : (rw - a);
+                if (rw < a) rw = a;
+            } else if (rh > a) {
+                const double cand = floor((double)max_pixels / rw / a) * a;
+                rh = (cand < rh - a) ? cand : (rh - a);
+                if (rh < a) rh = a;
+            } else {
+                break;
+            }
+        }
     } else if (min_pixels > 0u && rw * rh < (double)min_pixels) {
         const double beta = sqrt((double)min_pixels / ((double)w * (double)h));
         rw = ceil((double)w * beta / a) * a;
         rh = ceil((double)h * beta / a) * a;
+        if (max_pixels > 0u && rw * rh > (double)max_pixels) {
+            const double beta2 = sqrt((rw * rh) / (double)max_pixels);
+            rw = floor(rw / beta2 / a) * a;
+            rh = floor(rh / beta2 / a) * a;
+            if (rw < a) rw = a;
+            if (rh < a) rh = a;
+        }
     }
     if (rw > (double)Q4_VLOCR_MAX_IMG_DIM || rh > (double)Q4_VLOCR_MAX_IMG_DIM) {
         return Q4_VLOCR_ERR_FORMAT;
@@ -1668,42 +1689,54 @@ static int vl_rgba_to_resized_rgb(const uint8_t *rgba, uint32_t sw, uint32_t sh,
         return Q4_VLOCR_OK;
     }
 
-    /* Separable Keys bicubic resize (horizontal then vertical) */
+    /* Separable Keys bicubic resize (horizontal then vertical, row-major cache-friendly) */
     float *tmp = (float *)malloc((size_t)sh * (size_t)dw * 3u * sizeof(float));
-    if (!tmp) { free(src_rgb); return Q4_VLOCR_ERR_OOM; }
+    int   *hx_idx = (int *)malloc((size_t)dw * 4u * sizeof(int));
+    float *hx_w   = (float *)malloc((size_t)dw * 4u * sizeof(float));
+    if (!tmp || !hx_idx || !hx_w) {
+        free(src_rgb); free(tmp); free(hx_idx); free(hx_w);
+        return Q4_VLOCR_ERR_OOM;
+    }
     const float sx = (float)sw / (float)dw;
     const float sy = (float)sh / (float)dh;
 
     for (uint32_t x = 0u; x < dw; x++) {
         const float cx = ((float)x + 0.5f) * sx - 0.5f;
         const int ix = (int)floorf(cx);
-        float w4[4];
         float wsum = 0.0f;
-        int idx4[4];
         for (int k = 0; k < 4; k++) {
             int p = ix - 1 + k;
             if (p < 0) p = 0;
             if (p >= (int)sw) p = (int)sw - 1;
-            idx4[k] = p;
-            w4[k] = vl_keys_cubic(cx - (float)(ix - 1 + k));
-            wsum += w4[k];
+            hx_idx[(size_t)x * 4u + (size_t)k] = p;
+            const float wk = vl_keys_cubic(cx - (float)(ix - 1 + k));
+            hx_w[(size_t)x * 4u + (size_t)k] = wk;
+            wsum += wk;
         }
         const float inv_w = (wsum != 0.0f) ? (1.0f / wsum) : 1.0f;
-        for (int k = 0; k < 4; k++) w4[k] *= inv_w;
+        for (int k = 0; k < 4; k++) hx_w[(size_t)x * 4u + (size_t)k] *= inv_w;
+    }
 
-        for (uint32_t y = 0u; y < sh; y++) {
-            const uint8_t *sr = src_rgb + (size_t)y * sw * 3u;
-            float *dr = tmp + ((size_t)y * dw + x) * 3u;
+    for (uint32_t y = 0u; y < sh; y++) {
+        const uint8_t *sr = src_rgb + (size_t)y * sw * 3u;
+        float *dr_row = tmp + (size_t)y * dw * 3u;
+        for (uint32_t x = 0u; x < dw; x++) {
+            const int   *i4 = hx_idx + (size_t)x * 4u;
+            const float *w4 = hx_w   + (size_t)x * 4u;
             float r = 0.0f, g = 0.0f, b = 0.0f;
             for (int k = 0; k < 4; k++) {
-                const uint8_t *sp = sr + (size_t)idx4[k] * 3u;
+                const uint8_t *sp = sr + (size_t)i4[k] * 3u;
                 r += w4[k] * (float)sp[0];
                 g += w4[k] * (float)sp[1];
                 b += w4[k] * (float)sp[2];
             }
-            dr[0] = r; dr[1] = g; dr[2] = b;
+            dr_row[(size_t)x * 3u + 0u] = r;
+            dr_row[(size_t)x * 3u + 1u] = g;
+            dr_row[(size_t)x * 3u + 2u] = b;
         }
     }
+    free(hx_idx);
+    free(hx_w);
     free(src_rgb);
 
     for (uint32_t y = 0u; y < dh; y++) {
@@ -2912,31 +2945,1611 @@ void q4_vlocr_result_free(q4_vlocr_result_t *res) {
 }
 
 /* =========================================================================
- * 9. High-Res Mushaf Vertical Strip-Tiling & Uthmani Unicode Accounting
+ * 9. Full C11 MushafStripTiler, Anchored Uthmani Overlap Stitcher & Accounting
  * ========================================================================= */
 
 void q4_vlocr_strip_opts_default(q4_vlocr_strip_opts_t *sopts) {
     if (!sopts) return;
     memset(sopts, 0, sizeof(*sopts));
-    sopts->max_strip_height = 0u;  /* auto from max_pixels / width */
-    sopts->overlap_px       = 0u;  /* auto */
-    sopts->valley_search_px = 48u;
-    sopts->max_strips       = 8u;
+    sopts->max_strip_height    = 0u;     /* 0 => auto Mushaf line-aware tiler */
+    sopts->overlap_px          = 0u;     /* auto (manual-height fallback) */
+    sopts->valley_search_px    = 48u;
+    sopts->max_strips          = 8u;
+    sopts->lines_per_strip     = 5u;     /* overlapping 5-line Mushaf strips */
+    sopts->overlap_lines       = 1u;     /* 1-line overlap for anchored stitching */
+    sopts->min_lines_to_tile   = 9u;     /* <= 8 lines single-pass if diacritic >= 24px */
+    sopts->min_diacritic_px    = 24.0f;  /* single-pass minimum diacritic height */
+    sopts->target_diacritic_px = 32.0f;  /* strip target (>= 30px stacked Harakat!) */
+    sopts->max_deskew_deg      = 5.0f;   /* +/-5 deg small-angle deskew */
+    sopts->flags               = 0u;
+}
+
+void q4_vlocr_stitch_opts_default(q4_vlocr_stitch_opts_t *opts) {
+    if (!opts) return;
+    memset(opts, 0, sizeof(*opts));
+    opts->max_overlap_lines = 3u;
+    opts->max_overlap_words = 34u;
+    opts->min_overlap_words = 3u;
+    opts->min_line_sim      = 0.62f;
+    opts->min_word_sim      = 0.78f;
+}
+
+/* -------------------------------------------------------------------------
+ * 9.1 Image Luminance, Histogram Percentiles & Resize Helpers
+ * ------------------------------------------------------------------------- */
+
+static inline bool vl_check_rgba_dims_ok(uint32_t w, uint32_t h) {
+    return (w > 0u && h > 0u && w <= Q4_VLOCR_MAX_IMG_DIM && h <= Q4_VLOCR_MAX_IMG_DIM &&
+            (uint64_t)w * (uint64_t)h <= (uint64_t)Q4_VLOCR_MAX_DECODED_PIXELS);
+}
+
+static inline void vl_rgba_to_rgb_white(const uint8_t *p, uint8_t *r, uint8_t *g, uint8_t *b) {
+    const uint32_t a = p[3];
+    if (a == 255u) {
+        *r = p[0];
+        *g = p[1];
+        *b = p[2];
+    } else {
+        const uint32_t inv = 255u - a;
+        *r = (uint8_t)((p[0] * a + 255u * inv + 127u) / 255u);
+        *g = (uint8_t)((p[1] * a + 255u * inv + 127u) / 255u);
+        *b = (uint8_t)((p[2] * a + 255u * inv + 127u) / 255u);
+    }
+}
+
+static inline uint8_t vl_rgba_luma_u8(const uint8_t *p) {
+    uint8_t r = 0u, g = 0u, b = 0u;
+    vl_rgba_to_rgb_white(p, &r, &g, &b);
+    return (uint8_t)((77u * (uint32_t)r + 150u * (uint32_t)g + 29u * (uint32_t)b) >> 8u);
+}
+
+static float vl_hist_percentile(const uint32_t hist[256], uint64_t total, double pct) {
+    if (total == 0ULL) return 0.0f;
+    if (pct <= 0.0) {
+        for (uint32_t v = 0u; v < 256u; v++) {
+            if (hist[v] > 0u) return (float)v;
+        }
+        return 0.0f;
+    }
+    if (pct >= 100.0) {
+        for (int v = 255; v >= 0; v--) {
+            if (hist[v] > 0u) return (float)v;
+        }
+        return 255.0f;
+    }
+    const double rank = (pct / 100.0) * (double)(total - 1ULL);
+    const uint64_t lo_idx = (uint64_t)floor(rank);
+    const uint64_t hi_idx = (lo_idx + 1ULL < total) ? (lo_idx + 1ULL) : (total - 1ULL);
+    const double frac = rank - (double)lo_idx;
+    uint64_t acc = 0ULL;
+    uint32_t v_lo = 0u, v_hi = 0u;
+    bool got_lo = false;
+    for (uint32_t v = 0u; v < 256u; v++) {
+        acc += (uint64_t)hist[v];
+        if (!got_lo && acc > lo_idx) {
+            v_lo = v;
+            got_lo = true;
+        }
+        if (acc > hi_idx) {
+            v_hi = v;
+            break;
+        }
+    }
+    return (float)((double)v_lo + ((double)v_hi - (double)v_lo) * frac);
+}
+
+static int vl_cmp_f32(const void *a, const void *b) {
+    const float fa = *(const float *)a;
+    const float fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static float vl_median_f32_inplace(float *vals, size_t n) {
+    if (!vals || n == 0u) return 0.0f;
+    qsort(vals, n, sizeof(float), vl_cmp_f32);
+    if ((n & 1u) != 0u) return vals[n / 2u];
+    return 0.5f * (vals[n / 2u - 1u] + vals[n / 2u]);
 }
 
 static uint32_t vl_row_ink_count(const uint8_t *rgba, uint32_t width, uint32_t y) {
     const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
     uint32_t ink = 0u;
     for (uint32_t x = 0u; x < width; x++) {
-        const uint32_t a = row[x * 4u + 3u];
-        const uint32_t inv = 255u - a;
-        const uint32_t r = (row[x * 4u + 0u] * a + 255u * inv + 127u) / 255u;
-        const uint32_t g = (row[x * 4u + 1u] * a + 255u * inv + 127u) / 255u;
-        const uint32_t b = (row[x * 4u + 2u] * a + 255u * inv + 127u) / 255u;
-        const uint32_t luma = (77u * r + 150u * g + 29u * b) >> 8u;
-        if (luma < 185u) ink++;
+        if (vl_rgba_luma_u8(row + (size_t)x * 4u) < 185u) ink++;
     }
     return ink;
+}
+
+static uint32_t vl_row_ink_count_bg(const uint8_t *rgba, uint32_t width, uint32_t y,
+                                    uint32_t x0, uint32_t x1, uint32_t bg_u8) {
+    const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
+    const uint32_t thr = (bg_u8 > 28u) ? (bg_u8 - 28u) : 0u;
+    uint32_t ink = 0u;
+    for (uint32_t x = x0; x < x1; x++) {
+        if ((uint32_t)vl_rgba_luma_u8(row + (size_t)x * 4u) < thr) ink++;
+    }
+    return ink;
+}
+
+static float vl_compute_illum_span_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (!rgba || w < 4u || h < 4u) return 0.0f;
+    uint32_t qhist[4][256];
+    uint64_t qcnt[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    uint32_t h3hist[3][256];
+    uint64_t h3cnt[3] = { 0ULL, 0ULL, 0ULL };
+    memset(qhist, 0, sizeof(qhist));
+    memset(h3hist, 0, sizeof(h3hist));
+
+    const uint32_t hy = h / 2u;
+    const uint32_t hx = w / 2u;
+    const uint32_t t1 = w / 3u;
+    const uint32_t t2 = (w * 2u) / 3u;
+    const uint32_t step_y = (h > 512u) ? (h / 256u) : 1u;
+    const uint32_t step_x = (w > 512u) ? (w / 256u) : 1u;
+
+    for (uint32_t y = 0u; y < h; y += step_y) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)w * 4u;
+        const uint32_t qy = (y >= hy) ? 2u : 0u;
+        for (uint32_t x = 0u; x < w; x += step_x) {
+            const uint8_t g = vl_rgba_luma_u8(row + (size_t)x * 4u);
+            const uint32_t qi = qy + ((x >= hx) ? 1u : 0u);
+            qhist[qi][g]++;
+            qcnt[qi]++;
+            const uint32_t hi = (x < t1) ? 0u : ((x < t2) ? 1u : 2u);
+            h3hist[hi][g]++;
+            h3cnt[hi]++;
+        }
+    }
+
+    float qmin = 255.0f, qmax = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        const float p90 = vl_hist_percentile(qhist[i], qcnt[i], 90.0);
+        if (p90 < qmin) qmin = p90;
+        if (p90 > qmax) qmax = p90;
+    }
+    float hmin = 255.0f, hmax = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        const float p90 = vl_hist_percentile(h3hist[i], h3cnt[i], 90.0);
+        if (p90 < hmin) hmin = p90;
+        if (p90 > hmax) hmax = p90;
+    }
+    const float qspan = qmax - qmin;
+    const float hspan = hmax - hmin;
+    return (qspan > hspan) ? qspan : hspan;
+}
+
+static int vl_resize_rgba_bicubic(const uint8_t *src_rgba, uint32_t sw, uint32_t sh,
+                                  uint8_t *dst_rgba, uint32_t dw, uint32_t dh) {
+    const size_t dnpix = (size_t)dw * (size_t)dh;
+    uint8_t *tmp_rgb = (uint8_t *)malloc(dnpix * 3u);
+    if (!tmp_rgb) return Q4_VLOCR_ERR_OOM;
+    int rc = vl_rgba_to_resized_rgb(src_rgba, sw, sh, tmp_rgb, dw, dh);
+    if (rc != Q4_VLOCR_OK) {
+        free(tmp_rgb);
+        return rc;
+    }
+    for (size_t i = 0u; i < dnpix; i++) {
+        dst_rgba[i * 4u + 0u] = tmp_rgb[i * 3u + 0u];
+        dst_rgba[i * 4u + 1u] = tmp_rgb[i * 3u + 1u];
+        dst_rgba[i * 4u + 2u] = tmp_rgb[i * 3u + 2u];
+        dst_rgba[i * 4u + 3u] = 255u;
+    }
+    free(tmp_rgb);
+    return Q4_VLOCR_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * 9.2 Stage 1: Auto Foreground Page Crop (Dark Desk / Smartphone Borders)
+ * ------------------------------------------------------------------------- */
+
+int q4_vlocr_detect_page_crop(const uint8_t *rgba,
+                              uint32_t width,
+                              uint32_t height,
+                              q4_vlocr_rect_t *out_box,
+                              bool *out_was_cropped) {
+    if (out_was_cropped) *out_was_cropped = false;
+    if (out_box) {
+        out_box->x0 = 0u; out_box->y0 = 0u;
+        out_box->x1 = width; out_box->y1 = height;
+    }
+    if (!rgba || !out_box || !vl_check_rgba_dims_ok(width, height)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
+    if (width < 32u || height < 32u) {
+        return Q4_VLOCR_OK;
+    }
+
+    uint32_t b_hist[256];
+    uint32_t c_hist[256];
+    memset(b_hist, 0, sizeof(b_hist));
+    memset(c_hist, 0, sizeof(c_hist));
+    uint64_t b_cnt = 0ULL, c_cnt = 0ULL;
+
+    const uint32_t bh = (height / 8u < 12u) ? (height / 8u) : 12u;
+    const uint32_t bw = (width  / 8u < 12u) ? (width  / 8u) : 12u;
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
+        if (y < bh || y >= height - bh) {
+            for (uint32_t x = 0u; x < width; x++) {
+                b_hist[vl_rgba_luma_u8(row + (size_t)x * 4u)]++;
+                b_cnt++;
+            }
+        } else {
+            for (uint32_t x = 0u; x < bw; x++) {
+                b_hist[vl_rgba_luma_u8(row + (size_t)x * 4u)]++;
+                b_cnt++;
+            }
+            for (uint32_t x = width - bw; x < width; x++) {
+                b_hist[vl_rgba_luma_u8(row + (size_t)x * 4u)]++;
+                b_cnt++;
+            }
+        }
+    }
+
+    const uint32_t cy0 = height / 4u, cy1 = (3u * height) / 4u;
+    const uint32_t cx0 = width  / 4u, cx1 = (3u * width)  / 4u;
+    for (uint32_t y = cy0; y < cy1; y++) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = cx0; x < cx1; x++) {
+            c_hist[vl_rgba_luma_u8(row + (size_t)x * 4u)]++;
+            c_cnt++;
+        }
+    }
+
+    const float med_border = vl_hist_percentile(b_hist, b_cnt, 50.0);
+    const float med_center = vl_hist_percentile(c_hist, c_cnt, 50.0);
+    /* Only trigger foreground page crop when border is clearly darker than page paper */
+    if (med_center - med_border < 45.0f) {
+        return Q4_VLOCR_OK;
+    }
+
+    const uint8_t thresh = (uint8_t)vl_clamp_u8((int)lrintf(0.5f * (med_center + med_border)));
+    uint32_t *col_bright = (uint32_t *)calloc(width, sizeof(uint32_t));
+    if (!col_bright) return Q4_VLOCR_ERR_OOM;
+
+    uint32_t ys0 = height, ys1 = 0u;
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
+        uint32_t rb = 0u;
+        for (uint32_t x = 0u; x < width; x++) {
+            if (vl_rgba_luma_u8(row + (size_t)x * 4u) > thresh) {
+                rb++;
+                col_bright[x]++;
+            }
+        }
+        if ((uint64_t)rb * 100ULL > (uint64_t)width * 35ULL) {
+            if (ys0 == height) ys0 = y;
+            ys1 = y;
+        }
+    }
+
+    uint32_t xs0 = width, xs1 = 0u;
+    for (uint32_t x = 0u; x < width; x++) {
+        if ((uint64_t)col_bright[x] * 100ULL > (uint64_t)height * 35ULL) {
+            if (xs0 == width) xs0 = x;
+            xs1 = x;
+        }
+    }
+    free(col_bright);
+
+    if (ys0 >= height || xs0 >= width) return Q4_VLOCR_OK;
+    const uint32_t cw = xs1 - xs0 + 1u;
+    const uint32_t ch = ys1 - ys0 + 1u;
+    if ((uint64_t)ch * 10ULL < (uint64_t)height * 4ULL ||
+        (uint64_t)cw * 10ULL < (uint64_t)width  * 4ULL) {
+        return Q4_VLOCR_OK;
+    }
+
+    /* Safety cushion so outer margin letters & ornamental page corners are NEVER clipped */
+    const uint32_t pad_x = (width  / 100u > 6u) ? (width  / 100u) : 6u;
+    const uint32_t pad_y = (height / 100u > 6u) ? (height / 100u) : 6u;
+    const uint32_t x0 = (xs0 > pad_x) ? (xs0 - pad_x) : 0u;
+    const uint32_t y0 = (ys0 > pad_y) ? (ys0 - pad_y) : 0u;
+    const uint32_t x1 = (xs1 + 1u + pad_x < width)  ? (xs1 + 1u + pad_x) : width;
+    const uint32_t y1 = (ys1 + 1u + pad_y < height) ? (ys1 + 1u + pad_y) : height;
+
+    if (x0 <= 2u && y0 <= 2u && x1 + 2u >= width && y1 + 2u >= height) {
+        return Q4_VLOCR_OK;
+    }
+
+    out_box->x0 = x0;
+    out_box->y0 = y0;
+    out_box->x1 = x1;
+    out_box->y1 = y1;
+    if (out_was_cropped) *out_was_cropped = true;
+    return Q4_VLOCR_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * 9.3 Stage 2: Small-Angle Deskew (+/-5 deg) via Projection-Profile Variance
+ * ------------------------------------------------------------------------- */
+
+static double vl_score_skew_points(const float *pts_x, const float *pts_y, size_t n_pts,
+                                   float cx, float cy, uint32_t sh, uint32_t pad_r,
+                                   float deg, float *proj) {
+    memset(proj, 0, (size_t)sh * sizeof(float));
+    const float rad = deg * (3.14159265358979323846f / 180.0f);
+    const float c = cosf(rad);
+    const float s = sinf(rad);
+
+    for (size_t i = 0u; i < n_pts; i++) {
+        const float dx = pts_x[i] - cx;
+        const float dy = pts_y[i] - cy;
+        const float yr = cy + dy * c - dx * s;
+        const int r0 = (int)floorf(yr);
+        const float frac = yr - (float)r0;
+        if (r0 >= 0 && r0 < (int)sh) {
+            proj[r0] += (1.0f - frac);
+        }
+        if (r0 + 1 >= 0 && r0 + 1 < (int)sh) {
+            proj[r0 + 1] += frac;
+        }
+    }
+
+    const uint32_t r_lo = (pad_r < sh / 3u) ? pad_r : (sh / 4u);
+    const uint32_t r_hi = (sh > r_lo) ? (sh - r_lo) : sh;
+    if (r_hi <= r_lo + 2u) return 0.0;
+    const uint32_t n = r_hi - r_lo;
+
+    double mean = 0.0;
+    for (uint32_t r = r_lo; r < r_hi; r++) mean += (double)proj[r];
+    mean /= (double)n;
+
+    double var = 0.0;
+    double grad = 0.0;
+    for (uint32_t r = r_lo; r < r_hi; r++) {
+        const double d = (double)proj[r] - mean;
+        var += d * d;
+        if (r + 1u < r_hi) {
+            const double df = (double)proj[r + 1u] - (double)proj[r];
+            grad += df * df;
+        }
+    }
+    var  /= (double)n;
+    grad /= (double)(n - 1u);
+    return var + 0.5 * grad;
+}
+
+int q4_vlocr_estimate_skew_deg(const uint8_t *rgba,
+                               uint32_t width,
+                               uint32_t height,
+                               float max_deg,
+                               float *out_deg) {
+    if (out_deg) *out_deg = 0.0f;
+    if (!rgba || !out_deg || !vl_check_rgba_dims_ok(width, height)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
+    if (width < 64u || height < 64u) {
+        return Q4_VLOCR_OK;
+    }
+
+    if (!vl_f32_isfinite(max_deg) || max_deg <= 0.0f) max_deg = 5.0f;
+    if (max_deg < 0.5f) max_deg = 0.5f;
+    if (max_deg > 15.0f) max_deg = 15.0f;
+
+    /* Work strictly on inner 78% region to avoid outer ornamental borders & table edges */
+    const uint32_t ix0 = (width  * 11u) / 100u;
+    const uint32_t ix1 = width - ix0;
+    const uint32_t iy0 = (height * 11u) / 100u;
+    const uint32_t iy1 = height - iy0;
+    if (ix1 <= ix0 + 16u || iy1 <= iy0 + 16u) return Q4_VLOCR_OK;
+
+    const uint32_t sub_w = ix1 - ix0;
+    const uint32_t sub_h = iy1 - iy0;
+    float scale = 320.0f / (float)sub_w;
+    if (scale > 1.0f) scale = 1.0f;
+    if ((float)sub_h * scale > 480.0f) scale = 480.0f / (float)sub_h;
+    uint32_t sw = (uint32_t)lrintf((float)sub_w * scale);
+    uint32_t sh = (uint32_t)lrintf((float)sub_h * scale);
+    if (sw < 32u) sw = 32u;
+    if (sh < 32u) sh = 32u;
+
+    const size_t snpix = (size_t)sw * (size_t)sh;
+    uint8_t *small_g = (uint8_t *)malloc(snpix);
+    if (!small_g) return Q4_VLOCR_ERR_OOM;
+
+    uint32_t ghist[256];
+    memset(ghist, 0, sizeof(ghist));
+    const float sx = (float)sub_w / (float)sw;
+    const float sy = (float)sub_h / (float)sh;
+
+    for (uint32_t y = 0u; y < sh; y++) {
+        const float fy = (float)iy0 + ((float)y + 0.5f) * sy - 0.5f;
+        int y0 = (int)floorf(fy);
+        int y1 = y0 + 1;
+        const float wy = fy - (float)y0;
+        if (y0 < 0) y0 = 0;
+        if (y1 >= (int)height) y1 = (int)height - 1;
+        const uint8_t *r0 = rgba + (size_t)y0 * (size_t)width * 4u;
+        const uint8_t *r1 = rgba + (size_t)y1 * (size_t)width * 4u;
+        for (uint32_t x = 0u; x < sw; x++) {
+            const float fx = (float)ix0 + ((float)x + 0.5f) * sx - 0.5f;
+            int x0 = (int)floorf(fx);
+            int x1 = x0 + 1;
+            const float wx = fx - (float)x0;
+            if (x0 < 0) x0 = 0;
+            if (x1 >= (int)width) x1 = (int)width - 1;
+            const float g00 = (float)vl_rgba_luma_u8(r0 + (size_t)x0 * 4u);
+            const float g01 = (float)vl_rgba_luma_u8(r0 + (size_t)x1 * 4u);
+            const float g10 = (float)vl_rgba_luma_u8(r1 + (size_t)x0 * 4u);
+            const float g11 = (float)vl_rgba_luma_u8(r1 + (size_t)x1 * 4u);
+            const float gv = (g00 * (1.0f - wx) + g01 * wx) * (1.0f - wy) +
+                             (g10 * (1.0f - wx) + g11 * wx) * wy;
+            const uint8_t gu = vl_clamp_u8((int)lrintf(gv));
+            small_g[(size_t)y * sw + x] = gu;
+            ghist[gu]++;
+        }
+    }
+
+    const float bg = vl_hist_percentile(ghist, (uint64_t)snpix, 88.0);
+    uint32_t ihist[256];
+    memset(ihist, 0, sizeof(ihist));
+    uint8_t max_ink = 0u;
+    for (size_t i = 0u; i < snpix; i++) {
+        const float d = bg - (float)small_g[i];
+        const uint8_t iv = (d > 0.0f) ? vl_clamp_u8((int)lrintf(d)) : 0u;
+        small_g[i] = iv;
+        ihist[iv]++;
+        if (iv > max_ink) max_ink = iv;
+    }
+    if (max_ink <= 18u) {
+        free(small_g);
+        return Q4_VLOCR_OK;
+    }
+    /* Cap cut at 0.55 * max_ink so dense uniform-black Mushaf calligraphy (>18% coverage)
+     * never has p82(ink) == max_ink and drops all ink strokes! */
+    float cut = vl_hist_percentile(ihist, (uint64_t)snpix, 82.0);
+    if (cut > 0.55f * (float)max_ink) cut = 0.55f * (float)max_ink;
+    if (cut < 18.0f) cut = 18.0f;
+
+    size_t n_pts = 0u;
+    for (size_t i = 0u; i < snpix; i++) {
+        if ((float)small_g[i] > cut) n_pts++;
+    }
+    if (n_pts < 32u) {
+        free(small_g);
+        return Q4_VLOCR_OK;
+    }
+
+    float *pts_x = (float *)malloc(n_pts * sizeof(float));
+    float *pts_y = (float *)malloc(n_pts * sizeof(float));
+    float *proj  = (float *)malloc((size_t)sh * sizeof(float));
+    if (!pts_x || !pts_y || !proj) {
+        free(small_g); free(pts_x); free(pts_y); free(proj);
+        return Q4_VLOCR_ERR_OOM;
+    }
+
+    size_t pi = 0u;
+    for (uint32_t y = 0u; y < sh; y++) {
+        for (uint32_t x = 0u; x < sw; x++) {
+            if ((float)small_g[(size_t)y * sw + x] > cut) {
+                pts_x[pi] = (float)x;
+                pts_y[pi] = (float)y;
+                pi++;
+            }
+        }
+    }
+    free(small_g);
+
+    const float cx = 0.5f * (float)(sw - 1u);
+    const float cy = 0.5f * (float)(sh - 1u);
+    const float max_rad = max_deg * (3.14159265358979323846f / 180.0f);
+    const uint32_t pad_r = (uint32_t)ceilf(0.5f * (float)sw * sinf(max_rad)) + 2u;
+
+    const double score_zero = vl_score_skew_points(pts_x, pts_y, n_pts, cx, cy, sh, pad_r, 0.0f, proj);
+    float best_coarse = 0.0f;
+    double best_score = score_zero;
+
+    /* Coarse sweep: 0.5 deg steps across [-max_deg, +max_deg] */
+    const int n_coarse_half = (int)floorf(max_deg * 2.0f + 0.001f);
+    for (int k = -n_coarse_half; k <= n_coarse_half; k++) {
+        const float deg = (float)k * 0.5f;
+        const double sc = vl_score_skew_points(pts_x, pts_y, n_pts, cx, cy, sh, pad_r, deg, proj);
+        if (sc > best_score) {
+            best_score  = sc;
+            best_coarse = deg;
+        }
+    }
+
+    /* Fine sweep: 0.1 deg steps around best_coarse */
+    float best_fine = best_coarse;
+    for (int k = -5; k <= 5; k++) {
+        const float deg = best_coarse + (float)k * 0.1f;
+        if (deg < -max_deg - 1e-4f || deg > max_deg + 1e-4f) continue;
+        const double sc = vl_score_skew_points(pts_x, pts_y, n_pts, cx, cy, sh, pad_r, deg, proj);
+        if (sc > best_score) {
+            best_score = sc;
+            best_fine  = deg;
+        }
+    }
+
+    free(pts_x);
+    free(pts_y);
+    free(proj);
+
+    /* Ignore sub-0.35 deg jitter or insignificant gain on clean upright scans */
+    if (fabsf(best_fine) < 0.35f || best_score <= score_zero * 1.03) {
+        *out_deg = 0.0f;
+    } else {
+        *out_deg = floorf(best_fine * 100.0f + ((best_fine >= 0.0f) ? 0.5f : -0.5f)) / 100.0f;
+    }
+    return Q4_VLOCR_OK;
+}
+
+static void vl_rotate_rgba_deskew(const uint8_t *src, uint32_t w, uint32_t h,
+                                  float deg, uint8_t *dst) {
+    /* Fill exposed corners with 85th-percentile paper RGB so no black wedges appear */
+    uint32_t rh[256], gh[256], bh[256];
+    memset(rh, 0, sizeof(rh));
+    memset(gh, 0, sizeof(gh));
+    memset(bh, 0, sizeof(bh));
+    const uint32_t sy = (h > 512u) ? (h / 256u) : 1u;
+    const uint32_t sx = (w > 512u) ? (w / 256u) : 1u;
+    uint64_t cnt = 0ULL;
+    for (uint32_t y = 0u; y < h; y += sy) {
+        const uint8_t *row = src + (size_t)y * (size_t)w * 4u;
+        for (uint32_t x = 0u; x < w; x += sx) {
+            uint8_t r = 0u, g = 0u, b = 0u;
+            vl_rgba_to_rgb_white(row + (size_t)x * 4u, &r, &g, &b);
+            rh[r]++; gh[g]++; bh[b]++;
+            cnt++;
+        }
+    }
+    const uint8_t fill_r = vl_clamp_u8((int)lrintf(vl_hist_percentile(rh, cnt, 85.0)));
+    const uint8_t fill_g = vl_clamp_u8((int)lrintf(vl_hist_percentile(gh, cnt, 85.0)));
+    const uint8_t fill_b = vl_clamp_u8((int)lrintf(vl_hist_percentile(bh, cnt, 85.0)));
+
+    const float rad = deg * (3.14159265358979323846f / 180.0f);
+    const float c = cosf(rad);
+    const float s = sinf(rad);
+    const float cx = 0.5f * (float)(w - 1u);
+    const float cy = 0.5f * (float)(h - 1u);
+
+    for (uint32_t yd = 0u; yd < h; yd++) {
+        const float dy = (float)yd - cy;
+        uint8_t *drow = dst + (size_t)yd * (size_t)w * 4u;
+        for (uint32_t xd = 0u; xd < w; xd++) {
+            const float dx = (float)xd - cx;
+            const float xs = cx + dx * c - dy * s;
+            const float ys = cy + dx * s + dy * c;
+            const int x0 = (int)floorf(xs);
+            const int y0 = (int)floorf(ys);
+            if (x0 < 0 || y0 < 0 || x0 + 1 >= (int)w || y0 + 1 >= (int)h) {
+                drow[xd * 4u + 0u] = fill_r;
+                drow[xd * 4u + 1u] = fill_g;
+                drow[xd * 4u + 2u] = fill_b;
+                drow[xd * 4u + 3u] = 255u;
+                continue;
+            }
+            const float wx = xs - (float)x0;
+            const float wy = ys - (float)y0;
+            const float w00 = (1.0f - wx) * (1.0f - wy);
+            const float w01 = wx * (1.0f - wy);
+            const float w10 = (1.0f - wx) * wy;
+            const float w11 = wx * wy;
+            const uint8_t *p00 = src + ((size_t)y0 * w + (size_t)x0) * 4u;
+            const uint8_t *p01 = p00 + 4u;
+            const uint8_t *p10 = src + ((size_t)(y0 + 1) * w + (size_t)x0) * 4u;
+            const uint8_t *p11 = p10 + 4u;
+            uint8_t r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11;
+            vl_rgba_to_rgb_white(p00, &r00, &g00, &b00);
+            vl_rgba_to_rgb_white(p01, &r01, &g01, &b01);
+            vl_rgba_to_rgb_white(p10, &r10, &g10, &b10);
+            vl_rgba_to_rgb_white(p11, &r11, &g11, &b11);
+            drow[xd * 4u + 0u] = vl_clamp_u8((int)lrintf(w00 * r00 + w01 * r01 + w10 * r10 + w11 * r11));
+            drow[xd * 4u + 1u] = vl_clamp_u8((int)lrintf(w00 * g00 + w01 * g01 + w10 * g10 + w11 * g11));
+            drow[xd * 4u + 2u] = vl_clamp_u8((int)lrintf(w00 * b00 + w01 * b01 + w10 * b10 + w11 * b11));
+            drow[xd * 4u + 3u] = 255u;
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * 9.4 Stage 3: Adaptive Illumination Normalization (Diacritic-Safe!)
+ * ------------------------------------------------------------------------- */
+
+int q4_vlocr_normalize_illumination_rgba(const uint8_t *rgba,
+                                         uint32_t width,
+                                         uint32_t height,
+                                         uint8_t *out_rgba) {
+    if (!rgba || !out_rgba || !vl_check_rgba_dims_ok(width, height)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
+    if (width < 16u || height < 16u) {
+        const size_t npix = (size_t)width * (size_t)height;
+        for (size_t i = 0u; i < npix; i++) {
+            uint8_t r = 0u, g = 0u, b = 0u;
+            vl_rgba_to_rgb_white(rgba + i * 4u, &r, &g, &b);
+            out_rgba[i * 4u + 0u] = r;
+            out_rgba[i * 4u + 1u] = g;
+            out_rgba[i * 4u + 2u] = b;
+            out_rgba[i * 4u + 3u] = 255u;
+        }
+        return Q4_VLOCR_OK;
+    }
+
+    uint32_t sw = width / 16u;
+    uint32_t sh = height / 16u;
+    if (sw < 16u) sw = 16u;
+    if (sw > 96u) sw = 96u;
+    if (sh < 16u) sh = 16u;
+    if (sh > 96u) sh = 96u;
+
+    const size_t snpix = (size_t)sw * (size_t)sh;
+    float *bg_a = (float *)calloc(snpix * 3u, sizeof(float));
+    float *bg_b = (float *)calloc(snpix * 3u, sizeof(float));
+    uint32_t *cnt = (uint32_t *)calloc(snpix, sizeof(uint32_t));
+    if (!bg_a || !bg_b || !cnt) {
+        free(bg_a); free(bg_b); free(cnt);
+        return Q4_VLOCR_ERR_OOM;
+    }
+
+    /* Area-average RGB downscale onto coarse background grid */
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint32_t dy = (uint32_t)(((uint64_t)y * (uint64_t)sh) / (uint64_t)height);
+        const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = 0u; x < width; x++) {
+            const uint32_t dx = (uint32_t)(((uint64_t)x * (uint64_t)sw) / (uint64_t)width);
+            uint8_t r = 0u, g = 0u, b = 0u;
+            vl_rgba_to_rgb_white(row + (size_t)x * 4u, &r, &g, &b);
+            const size_t di = (size_t)dy * sw + dx;
+            bg_a[di * 3u + 0u] += (float)r;
+            bg_a[di * 3u + 1u] += (float)g;
+            bg_a[di * 3u + 2u] += (float)b;
+            cnt[di]++;
+        }
+    }
+    for (size_t i = 0u; i < snpix; i++) {
+        if (cnt[i] > 0u) {
+            const float inv = 1.0f / (float)cnt[i];
+            bg_a[i * 3u + 0u] *= inv;
+            bg_a[i * 3u + 1u] *= inv;
+            bg_a[i * 3u + 2u] *= inv;
+        }
+    }
+    free(cnt);
+
+    /* 3-pass separable box filter (smooth Gaussian-equivalent local background estimate) */
+    uint32_t rad = ((sw < sh) ? sw : sh) / 10u;
+    if (rad < 2u) rad = 2u;
+    if (rad > 5u) rad = 5u;
+    const float win_inv = 1.0f / (float)(2u * rad + 1u);
+
+    for (int pass = 0; pass < 3; pass++) {
+        /* Horizontal pass: bg_a -> bg_b */
+        for (uint32_t y = 0u; y < sh; y++) {
+            for (uint32_t x = 0u; x < sw; x++) {
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                for (int k = -(int)rad; k <= (int)rad; k++) {
+                    int px = (int)x + k;
+                    if (px < 0) px = 0;
+                    if (px >= (int)sw) px = (int)sw - 1;
+                    const float *sp = bg_a + ((size_t)y * sw + (size_t)px) * 3u;
+                    sr += sp[0]; sg += sp[1]; sb += sp[2];
+                }
+                float *dp = bg_b + ((size_t)y * sw + x) * 3u;
+                dp[0] = sr * win_inv;
+                dp[1] = sg * win_inv;
+                dp[2] = sb * win_inv;
+            }
+        }
+        /* Vertical pass: bg_b -> bg_a */
+        for (uint32_t y = 0u; y < sh; y++) {
+            for (uint32_t x = 0u; x < sw; x++) {
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                for (int k = -(int)rad; k <= (int)rad; k++) {
+                    int py = (int)y + k;
+                    if (py < 0) py = 0;
+                    if (py >= (int)sh) py = (int)sh - 1;
+                    const float *sp = bg_b + ((size_t)py * sw + x) * 3u;
+                    sr += sp[0]; sg += sp[1]; sb += sp[2];
+                }
+                float *dp = bg_a + ((size_t)y * sw + x) * 3u;
+                dp[0] = sr * win_inv;
+                dp[1] = sg * win_inv;
+                dp[2] = sb * win_inv;
+            }
+        }
+    }
+    free(bg_b);
+
+    /* Precomputed gentle contrast lift LUT for dark ink (< 210), zero binarization! */
+    uint8_t ink_lut[256];
+    for (int v = 0; v < 256; v++) {
+        if (v < 210) {
+            const float lifted = 210.0f * powf((float)v / 210.0f, 1.08f);
+            ink_lut[v] = vl_clamp_u8((int)lrintf(lifted));
+        } else {
+            ink_lut[v] = (uint8_t)v;
+        }
+    }
+
+    /* Bilinearly upsample smooth background field and divide safely */
+    const float sx = (float)sw / (float)width;
+    const float sy = (float)sh / (float)height;
+    for (uint32_t y = 0u; y < height; y++) {
+        const float fy = ((float)y + 0.5f) * sy - 0.5f;
+        int y0 = (int)floorf(fy);
+        int y1 = y0 + 1;
+        const float wy = fy - (float)y0;
+        if (y0 < 0) y0 = 0;
+        if (y0 >= (int)sh) y0 = (int)sh - 1;
+        if (y1 < 0) y1 = 0;
+        if (y1 >= (int)sh) y1 = (int)sh - 1;
+
+        const uint8_t *srow = rgba + (size_t)y * (size_t)width * 4u;
+        uint8_t       *drow = out_rgba + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = 0u; x < width; x++) {
+            const float fx = ((float)x + 0.5f) * sx - 0.5f;
+            int x0 = (int)floorf(fx);
+            int x1 = x0 + 1;
+            const float wx = fx - (float)x0;
+            if (x0 < 0) x0 = 0;
+            if (x0 >= (int)sw) x0 = (int)sw - 1;
+            if (x1 < 0) x1 = 0;
+            if (x1 >= (int)sw) x1 = (int)sw - 1;
+
+            const float w00 = (1.0f - wx) * (1.0f - wy);
+            const float w01 = wx * (1.0f - wy);
+            const float w10 = (1.0f - wx) * wy;
+            const float w11 = wx * wy;
+            const float *p00 = bg_a + ((size_t)y0 * sw + (size_t)x0) * 3u;
+            const float *p01 = bg_a + ((size_t)y0 * sw + (size_t)x1) * 3u;
+            const float *p10 = bg_a + ((size_t)y1 * sw + (size_t)x0) * 3u;
+            const float *p11 = bg_a + ((size_t)y1 * sw + (size_t)x1) * 3u;
+
+            float bgr = w00 * p00[0] + w01 * p01[0] + w10 * p10[0] + w11 * p11[0];
+            float bgg = w00 * p00[1] + w01 * p01[1] + w10 * p10[1] + w11 * p11[1];
+            float bgb = w00 * p00[2] + w01 * p01[2] + w10 * p10[2] + w11 * p11[2];
+            if (bgr < 45.0f) bgr = 45.0f;
+            if (bgg < 45.0f) bgg = 45.0f;
+            if (bgb < 45.0f) bgb = 45.0f;
+
+            uint8_t r = 0u, g = 0u, b = 0u;
+            vl_rgba_to_rgb_white(srow + (size_t)x * 4u, &r, &g, &b);
+            const uint8_t nr = vl_clamp_u8((int)lrintf(((float)r / bgr) * 246.0f));
+            const uint8_t ng = vl_clamp_u8((int)lrintf(((float)g / bgg) * 246.0f));
+            const uint8_t nb = vl_clamp_u8((int)lrintf(((float)b / bgb) * 246.0f));
+            drow[x * 4u + 0u] = ink_lut[nr];
+            drow[x * 4u + 1u] = ink_lut[ng];
+            drow[x * 4u + 2u] = ink_lut[nb];
+            drow[x * 4u + 3u] = 255u;
+        }
+    }
+
+    free(bg_a);
+    return Q4_VLOCR_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * 9.5 Stage 4 & 5: Line Detection + Diacritic-Merge Guard + Tight X Crop
+ * ------------------------------------------------------------------------- */
+
+static void vl_compute_tight_x_band(const uint8_t *rgba, uint32_t w, uint32_t h,
+                                    uint32_t y0, uint32_t y1, uint32_t bg_u8,
+                                    uint32_t *out_x0, uint32_t *out_x1) {
+    *out_x0 = 0u;
+    *out_x1 = w;
+    if (!rgba || w < 48u || y1 <= y0 || y1 > h) return;
+
+    float *col_dens = (float *)calloc(w, sizeof(float));
+    if (!col_dens) return;
+
+    const uint32_t sh = y1 - y0;
+    const uint32_t thr = (bg_u8 > 28u) ? (bg_u8 - 28u) : 0u;
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)w * 4u;
+        for (uint32_t x = 0u; x < w; x++) {
+            if ((uint32_t)vl_rgba_luma_u8(row + (size_t)x * 4u) < thr) {
+                col_dens[x] += 1.0f;
+            }
+        }
+    }
+    const float inv_sh = 1.0f / (float)sh;
+    for (uint32_t x = 0u; x < w; x++) col_dens[x] *= inv_sh;
+
+    /* Suppress thin outer vertical ornamental Mushaf border frames (<= max(8, w/80) px wide) */
+    const uint32_t edge_lim = (w * 12u) / 100u;
+    const uint32_t max_frame_w = (w / 80u > 8u) ? (w / 80u) : 8u;
+    for (uint32_t x = 0u; x < w; ) {
+        if (col_dens[x] > 0.78f) {
+            uint32_t xe = x + 1u;
+            while (xe < w && col_dens[xe] > 0.78f) xe++;
+            if ((xe - x) <= max_frame_w && (xe <= edge_lim || x >= w - edge_lim)) {
+                for (uint32_t k = x; k < xe; k++) col_dens[k] = 0.0f;
+            }
+            x = xe;
+        } else {
+            x++;
+        }
+    }
+
+    const float min_col_d = (sh >= 100u) ? 0.01f : (0.5f * inv_sh);
+    uint32_t min_x = w, max_x = 0u;
+    for (uint32_t x = 0u; x < w; x++) {
+        if (col_dens[x] >= min_col_d) {
+            if (min_x == w) min_x = x;
+            max_x = x;
+        }
+    }
+    free(col_dens);
+
+    if (min_x >= w || max_x < min_x) return;
+    /* 2% horizontal safety margin (min 8 px) so outer Arabic letters & Maddah are NEVER clipped */
+    const uint32_t pad_x = (w / 50u > 8u) ? (w / 50u) : 8u;
+    const uint32_t cx0 = (min_x > pad_x) ? (min_x - pad_x) : 0u;
+    const uint32_t cx1 = (max_x + 1u + pad_x < w) ? (max_x + 1u + pad_x) : w;
+    const uint32_t min_cw = (w / 4u > 32u) ? (w / 4u) : 32u;
+    if (cx1 > cx0 && (cx1 - cx0) >= min_cw) {
+        *out_x0 = cx0;
+        *out_x1 = cx1;
+    }
+}
+
+int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 q4_vlocr_line_band_t *out_lines,
+                                 uint32_t max_lines,
+                                 uint32_t *out_n_lines,
+                                 uint32_t *out_satellites_merged,
+                                 float *out_median_height,
+                                 float *out_median_pitch) {
+    if (out_n_lines) *out_n_lines = 0u;
+    if (out_satellites_merged) *out_satellites_merged = 0u;
+    if (out_median_height) *out_median_height = 0.0f;
+    if (out_median_pitch) *out_median_pitch = 0.0f;
+    if (!rgba || !out_lines || max_lines == 0u || !out_n_lines ||
+        !vl_check_rgba_dims_ok(width, height)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
+
+    if (width < 16u || height < 16u) {
+        out_lines[0].y0 = 0u; out_lines[0].y1 = height;
+        out_lines[0].x0 = 0u; out_lines[0].x1 = width;
+        out_lines[0].merged_satellites = 0u;
+        *out_n_lines = 1u;
+        if (out_median_height) *out_median_height = (float)height;
+        if (out_median_pitch)  *out_median_pitch  = (float)height;
+        return Q4_VLOCR_OK;
+    }
+
+    const uint32_t ix0 = width / 10u;
+    const uint32_t ix1 = (width > ix0 * 2u) ? (width - ix0) : width;
+    const uint32_t iw  = ix1 - ix0;
+
+    /* 88th-percentile paper background on inner 80% width */
+    uint32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    uint64_t hcnt = 0ULL;
+    const uint32_t step_y = (height > 1024u) ? 2u : 1u;
+    const uint32_t step_x = (iw > 1024u) ? 2u : 1u;
+    for (uint32_t y = 0u; y < height; y += step_y) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = ix0; x < ix1; x += step_x) {
+            hist[vl_rgba_luma_u8(row + (size_t)x * 4u)]++;
+            hcnt++;
+        }
+    }
+    const uint32_t bg_u8 = (uint32_t)vl_clamp_u8((int)lrintf(vl_hist_percentile(hist, hcnt, 88.0)));
+    const uint32_t ink_thr = (bg_u8 > 28u) ? (bg_u8 - 28u) : 0u;
+
+    float *row_dens = (float *)calloc(height, sizeof(float));
+    float *smooth   = (float *)calloc(height, sizeof(float));
+    float *nz_vals  = (float *)malloc((size_t)height * sizeof(float));
+    if (!row_dens || !smooth || !nz_vals) {
+        free(row_dens); free(smooth); free(nz_vals);
+        return Q4_VLOCR_ERR_OOM;
+    }
+
+    const float inv_iw = 1.0f / (float)iw;
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)width * 4u;
+        uint32_t ic = 0u;
+        for (uint32_t x = ix0; x < ix1; x++) {
+            if ((uint32_t)vl_rgba_luma_u8(row + (size_t)x * 4u) < ink_thr) ic++;
+        }
+        row_dens[y] = (float)ic * inv_iw;
+    }
+
+    /* Suppress thin horizontal decorative border rules (<= max(8, h/80) px) without harming thick text bands */
+    const uint32_t max_rule_h = (height / 80u > 8u) ? (height / 80u) : 8u;
+    for (uint32_t y = 0u; y < height; ) {
+        if (row_dens[y] > 0.85f) {
+            uint32_t ye = y + 1u;
+            while (ye < height && row_dens[ye] > 0.85f) ye++;
+            if ((ye - y) <= max_rule_h) {
+                for (uint32_t k = y; k < ye; k++) row_dens[k] = 0.0f;
+            }
+            y = ye;
+        } else {
+            y++;
+        }
+    }
+
+    /* Light vertical smoothing (scaled with page height; small enough not to bridge real line valleys) */
+    uint32_t r_sm = height / 600u;
+    if (r_sm < 1u) r_sm = 1u;
+    if (r_sm > 2u) r_sm = 2u;
+    size_t n_nz = 0u;
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint32_t lo = (y > r_sm) ? (y - r_sm) : 0u;
+        const uint32_t hi = (y + r_sm + 1u < height) ? (y + r_sm + 1u) : height;
+        float acc = 0.0f;
+        for (uint32_t k = lo; k < hi; k++) acc += row_dens[k];
+        const float sv = acc / (float)(hi - lo);
+        smooth[y] = sv;
+        if (sv > 0.003f) nz_vals[n_nz++] = sv;
+    }
+    free(row_dens);
+
+    if (n_nz == 0u) {
+        free(smooth); free(nz_vals);
+        out_lines[0].y0 = 0u; out_lines[0].y1 = height;
+        out_lines[0].x0 = 0u; out_lines[0].x1 = width;
+        out_lines[0].merged_satellites = 0u;
+        *out_n_lines = 1u;
+        if (out_median_height) *out_median_height = (float)height;
+        if (out_median_pitch)  *out_median_pitch  = (float)height;
+        return Q4_VLOCR_OK;
+    }
+
+    qsort(nz_vals, n_nz, sizeof(float), vl_cmp_f32);
+    const size_t p18_idx = (size_t)((double)(n_nz - 1u) * 0.18);
+    float thr = nz_vals[p18_idx] * 0.55f;
+    if (thr < 0.0045f) thr = 0.0045f;
+    free(nz_vals);
+
+    typedef struct vl_raw_band {
+        uint32_t y0;
+        uint32_t y1;
+        uint32_t merged_sat;
+        bool     alive;
+        bool     is_sat;
+    } vl_raw_band_t;
+
+    const uint32_t k_max_raw = 256u;
+    vl_raw_band_t *raw = (vl_raw_band_t *)calloc(k_max_raw, sizeof(vl_raw_band_t));
+    if (!raw) {
+        free(smooth);
+        return Q4_VLOCR_ERR_OOM;
+    }
+
+    const uint32_t min_raw_h = (height / 500u > 2u) ? (height / 500u) : 2u;
+    uint32_t n_raw = 0u;
+    bool in_b = false;
+    uint32_t b_start = 0u;
+    for (uint32_t y = 0u; y < height; y++) {
+        if (smooth[y] >= thr && !in_b) {
+            in_b = true;
+            b_start = y;
+        } else if (smooth[y] < thr && in_b) {
+            in_b = false;
+            if (y - b_start >= min_raw_h && n_raw < k_max_raw) {
+                raw[n_raw].y0    = b_start;
+                raw[n_raw].y1    = y;
+                raw[n_raw].alive = true;
+                n_raw++;
+            }
+        }
+    }
+    if (in_b && height - b_start >= min_raw_h && n_raw < k_max_raw) {
+        raw[n_raw].y0    = b_start;
+        raw[n_raw].y1    = height;
+        raw[n_raw].alive = true;
+        n_raw++;
+    }
+    free(smooth);
+
+    if (n_raw == 0u) {
+        free(raw);
+        out_lines[0].y0 = 0u; out_lines[0].y1 = height;
+        out_lines[0].x0 = 0u; out_lines[0].x1 = width;
+        out_lines[0].merged_satellites = 0u;
+        *out_n_lines = 1u;
+        if (out_median_height) *out_median_height = (float)height;
+        if (out_median_pitch)  *out_median_pitch  = (float)height;
+        return Q4_VLOCR_OK;
+    }
+
+    /* Filter thin outer-frame border slivers in extreme top/bottom 3% margin when interior bands exist */
+    const uint32_t top_m = (height * 3u) / 100u;
+    const uint32_t bot_m = height - top_m;
+    const uint32_t max_sliver = (height / 50u > 8u) ? (height / 50u) : 8u;
+    uint32_t n_interior = 0u;
+    for (uint32_t i = 0u; i < n_raw; i++) {
+        const uint32_t bh = raw[i].y1 - raw[i].y0;
+        if (!((raw[i].y1 <= top_m || raw[i].y0 >= bot_m) && bh <= max_sliver)) {
+            n_interior++;
+        }
+    }
+    if (n_interior > 0u) {
+        for (uint32_t i = 0u; i < n_raw; i++) {
+            const uint32_t bh = raw[i].y1 - raw[i].y0;
+            if ((raw[i].y1 <= top_m || raw[i].y0 >= bot_m) && bh <= max_sliver) {
+                raw[i].alive = false;
+            }
+        }
+    }
+
+    /* Estimate physical median_line_height from substantive bands (>= 0.35 * max_band_height)
+     * so floating Tashkeel/Shadda/Dagger-Alif/Waqf satellite rows never bias the median! */
+    uint32_t max_bh = 0u;
+    for (uint32_t i = 0u; i < n_raw; i++) {
+        if (!raw[i].alive) continue;
+        const uint32_t bh = raw[i].y1 - raw[i].y0;
+        if (bh > max_bh) max_bh = bh;
+    }
+    float heights_tmp[256];
+    size_t n_sub = 0u;
+    const uint32_t sub_floor = ((uint32_t)((float)max_bh * 0.35f) > 4u)
+                             ? (uint32_t)((float)max_bh * 0.35f) : 4u;
+    for (uint32_t i = 0u; i < n_raw; i++) {
+        if (!raw[i].alive) continue;
+        const uint32_t bh = raw[i].y1 - raw[i].y0;
+        if (bh >= sub_floor) heights_tmp[n_sub++] = (float)bh;
+    }
+    if (n_sub == 0u) {
+        for (uint32_t i = 0u; i < n_raw; i++) {
+            if (raw[i].alive) heights_tmp[n_sub++] = (float)(raw[i].y1 - raw[i].y0);
+        }
+    }
+    const float med_h_init = vl_median_f32_inplace(heights_tmp, n_sub);
+
+    /* Physical Line-Height Diacritic-Merge Guard:
+     * Mark every tiny satellite band (height < 0.45 * median_line_height) and merge it
+     * into its closest parent Arabic text line so strip cuts NEVER slice across Harakat/Waqf! */
+    uint32_t n_parents = 0u;
+    for (uint32_t i = 0u; i < n_raw; i++) {
+        if (!raw[i].alive) continue;
+        const float bh = (float)(raw[i].y1 - raw[i].y0);
+        if (bh < 0.45f * med_h_init) {
+            raw[i].is_sat = true;
+        } else {
+            raw[i].is_sat = false;
+            n_parents++;
+        }
+    }
+
+    uint32_t total_sat_merged = 0u;
+    if (n_parents > 0u) {
+        const uint32_t max_reach = ((uint32_t)(med_h_init * 0.95f) > 12u)
+                                 ? (uint32_t)(med_h_init * 0.95f) : 12u;
+        for (uint32_t i = 0u; i < n_raw; i++) {
+            if (!raw[i].alive || !raw[i].is_sat) continue;
+            int prev_p = -1;
+            for (int p = (int)i - 1; p >= 0; p--) {
+                if (raw[p].alive && !raw[p].is_sat) { prev_p = p; break; }
+            }
+            int next_p = -1;
+            for (uint32_t p = i + 1u; p < n_raw; p++) {
+                if (raw[p].alive && !raw[p].is_sat) { next_p = (int)p; break; }
+            }
+            const uint32_t gap_prev = (prev_p >= 0 && raw[i].y0 >= raw[prev_p].y1)
+                                    ? (raw[i].y0 - raw[prev_p].y1) : UINT32_MAX;
+            const uint32_t gap_next = (next_p >= 0 && raw[next_p].y0 >= raw[i].y1)
+                                    ? (raw[next_p].y0 - raw[i].y1) : UINT32_MAX;
+            const uint32_t best_gap = (gap_prev < gap_next) ? gap_prev : gap_next;
+            if (best_gap <= max_reach) {
+                if (gap_prev <= gap_next && prev_p >= 0) {
+                    if (raw[i].y1 > raw[prev_p].y1) raw[prev_p].y1 = raw[i].y1;
+                    raw[prev_p].merged_sat++;
+                } else if (next_p >= 0) {
+                    if (raw[i].y0 < raw[next_p].y0) raw[next_p].y0 = raw[i].y0;
+                    raw[next_p].merged_sat++;
+                }
+                total_sat_merged++;
+            }
+            raw[i].alive = false;
+        }
+    }
+
+    /* Compact surviving lines & fuse any tiny residual intra-line micro-gaps */
+    uint32_t n_final = 0u;
+    const uint32_t micro_gap = ((uint32_t)(med_h_init * 0.12f) > 3u)
+                             ? (uint32_t)(med_h_init * 0.12f) : 3u;
+    const uint32_t max_fused_h = (uint32_t)(med_h_init * 1.85f) + 4u;
+    for (uint32_t i = 0u; i < n_raw; i++) {
+        if (!raw[i].alive) continue;
+        if (n_final > 0u) {
+            vl_raw_band_t *prev = &raw[n_final - 1u];
+            if (raw[i].y0 <= prev->y1 + micro_gap && (raw[i].y1 - prev->y0) <= max_fused_h) {
+                if (raw[i].y1 > prev->y1) prev->y1 = raw[i].y1;
+                prev->merged_sat += raw[i].merged_sat;
+                continue;
+            }
+        }
+        raw[n_final++] = raw[i];
+    }
+
+    if (n_final == 0u) {
+        free(raw);
+        out_lines[0].y0 = 0u; out_lines[0].y1 = height;
+        out_lines[0].x0 = 0u; out_lines[0].x1 = width;
+        out_lines[0].merged_satellites = 0u;
+        *out_n_lines = 1u;
+        if (out_median_height) *out_median_height = (float)height;
+        if (out_median_pitch)  *out_median_pitch  = (float)height;
+        return Q4_VLOCR_OK;
+    }
+
+    /* Compute final median height & median inter-line pitch */
+    float final_h[256];
+    float pitches[256];
+    for (uint32_t i = 0u; i < n_final; i++) {
+        final_h[i] = (float)(raw[i].y1 - raw[i].y0);
+    }
+    const float med_h = vl_median_f32_inplace(final_h, n_final);
+    float med_pitch = (float)height / (float)n_final;
+    if (n_final >= 2u) {
+        for (uint32_t i = 0u; i + 1u < n_final; i++) {
+            const float c0 = 0.5f * (float)(raw[i].y0 + raw[i].y1);
+            const float c1 = 0.5f * (float)(raw[i + 1u].y0 + raw[i + 1u].y1);
+            pitches[i] = (c1 > c0) ? (c1 - c0) : 1.0f;
+        }
+        med_pitch = vl_median_f32_inplace(pitches, n_final - 1u);
+    }
+
+    const uint32_t emit_n = (n_final < max_lines) ? n_final : max_lines;
+    for (uint32_t i = 0u; i < emit_n; i++) {
+        out_lines[i].y0                = raw[i].y0;
+        out_lines[i].y1                = raw[i].y1;
+        out_lines[i].merged_satellites = raw[i].merged_sat;
+        vl_compute_tight_x_band(rgba, width, height, raw[i].y0, raw[i].y1, bg_u8,
+                                &out_lines[i].x0, &out_lines[i].x1);
+    }
+
+    free(raw);
+    *out_n_lines = emit_n;
+    if (out_satellites_merged) *out_satellites_merged = total_sat_merged;
+    if (out_median_height)     *out_median_height     = med_h;
+    if (out_median_pitch)      *out_median_pitch      = med_pitch;
+    return Q4_VLOCR_OK;
+}
+
+static uint32_t vl_pick_valley_row(const uint8_t *rgba, uint32_t width, uint32_t bg_u8,
+                                   uint32_t v_lo, uint32_t v_hi, uint32_t pref_y,
+                                   uint32_t *out_ink) {
+    const uint32_t ix0 = width / 10u;
+    const uint32_t ix1 = (width > ix0 * 2u) ? (width - ix0) : width;
+    if (v_lo >= v_hi) {
+        const uint32_t ink = vl_row_ink_count_bg(rgba, width, v_lo, ix0, ix1, bg_u8);
+        if (out_ink) *out_ink = ink;
+        return v_lo;
+    }
+    uint32_t best_y   = pref_y;
+    uint32_t best_ink = UINT32_MAX;
+    for (uint32_t y = v_lo; y <= v_hi; y++) {
+        const uint32_t ink = vl_row_ink_count_bg(rgba, width, y, ix0, ix1, bg_u8);
+        const uint32_t d_cur  = (y >= pref_y) ? (y - pref_y) : (pref_y - y);
+        const uint32_t d_best = (best_y >= pref_y) ? (best_y - pref_y) : (pref_y - best_y);
+        if (ink < best_ink || (ink == best_ink && d_cur < d_best)) {
+            best_ink = ink;
+            best_y   = y;
+        }
+    }
+    if (best_ink == UINT32_MAX) best_ink = 0u;
+    if (out_ink) *out_ink = best_ink;
+    return best_y;
+}
+
+static uint32_t vl_estimate_bg_u8(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    uint32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    uint64_t cnt = 0ULL;
+    const uint32_t sy = (h > 512u) ? (h / 256u) : 1u;
+    const uint32_t sx = (w > 512u) ? (w / 256u) : 1u;
+    for (uint32_t y = 0u; y < h; y += sy) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)w * 4u;
+        for (uint32_t x = 0u; x < w; x += sx) {
+            hist[vl_rgba_luma_u8(row + (size_t)x * 4u)]++;
+            cnt++;
+        }
+    }
+    return (uint32_t)vl_clamp_u8((int)lrintf(vl_hist_percentile(hist, cnt, 88.0)));
+}
+
+/* -------------------------------------------------------------------------
+ * 9.6 Stage 6: End-to-End MushafStripTiler Preprocessor & Strip Planner
+ * ------------------------------------------------------------------------- */
+
+void q4_vlocr_mushaf_plan_free(q4_vlocr_mushaf_plan_t *plan) {
+    if (!plan) return;
+    if (plan->strips) {
+        for (uint32_t i = 0u; i < plan->n_strips; i++) {
+            free(plan->strips[i].rgba);
+        }
+        free(plan->strips);
+    }
+    free(plan->lines);
+    free(plan->cleaned_rgba);
+    memset(plan, 0, sizeof(*plan));
+}
+
+static int vl_plan_mushaf_strips_on_cleaned(const uint8_t *rgba,
+                                            uint32_t w,
+                                            uint32_t h,
+                                            uint32_t full_max_px,
+                                            uint32_t strip_max_px,
+                                            const q4_vlocr_strip_opts_t *so,
+                                            const q4_vlocr_line_band_t *lines,
+                                            uint32_t n_lines,
+                                            float med_pitch,
+                                            q4_vlocr_strip_t *out_strips,
+                                            uint32_t cap_strips,
+                                            uint32_t *out_n_strips,
+                                            float *out_proj_full_diac,
+                                            bool *out_triggered_tile) {
+    const uint32_t eff_full_px  = (full_max_px  > 0u) ? full_max_px  : 1048576u;
+    const uint32_t eff_strip_px = (strip_max_px > 0u) ? strip_max_px : ((eff_full_px >= 786432u) ? 786432u : eff_full_px);
+    const uint32_t bg_u8 = vl_estimate_bg_u8(rgba, w, h);
+
+    uint32_t full_rw = w, full_rh = h;
+    if (q4_vlocr_smart_resize(w, h, 32u, 65536u, eff_full_px, &full_rw, &full_rh) != Q4_VLOCR_OK) {
+        full_rw = w; full_rh = h;
+    }
+    const float scale_full = (float)full_rh / (float)((h > 0u) ? h : 1u);
+    const float proj_line_full = med_pitch * scale_full;
+    const float proj_diac_full = proj_line_full * 0.32f;
+    if (out_proj_full_diac) *out_proj_full_diac = proj_diac_full;
+
+    const uint32_t min_lines_tile = (so->min_lines_to_tile > 0u) ? so->min_lines_to_tile : 9u;
+    float min_diac_px = (vl_f32_isfinite(so->min_diacritic_px) && so->min_diacritic_px > 0.0f)
+                      ? so->min_diacritic_px : 24.0f;
+    if (min_diac_px < 8.0f) min_diac_px = 8.0f;
+    if (min_diac_px > 128.0f) min_diac_px = 128.0f;
+    uint32_t lps = (so->lines_per_strip >= 2u) ? so->lines_per_strip : 5u;
+    uint32_t ov_lines = (so->overlap_lines == Q4_VLOCR_OVERLAP_NONE) ? 0u
+                      : ((so->overlap_lines > 0u) ? so->overlap_lines : 1u);
+    if (ov_lines >= lps) ov_lines = lps - 1u;
+
+    const bool force_tile = ((so->flags & Q4_VLOCR_TILER_FORCE_TILE) != 0u);
+    bool need_tile = force_tile || (n_lines >= min_lines_tile) || (proj_diac_full < min_diac_px);
+    if (n_lines < lps + 1u && !force_tile) need_tile = false;
+    if (cap_strips <= 1u || n_lines <= 1u) need_tile = false;
+    if (out_triggered_tile) *out_triggered_tile = need_tile;
+
+    const bool do_tight_x = ((so->flags & Q4_VLOCR_TILER_NO_TIGHT_X_CROP) == 0u);
+    float target_diac = (vl_f32_isfinite(so->target_diacritic_px) && so->target_diacritic_px > 0.0f)
+                      ? so->target_diacritic_px : 32.0f;
+    if (target_diac < 12.0f) target_diac = 12.0f;
+    if (target_diac > 128.0f) target_diac = 128.0f;
+    const float target_line_h = target_diac / 0.32f;
+
+    if (!need_tile) {
+        uint32_t sx0 = 0u, sx1 = w;
+        if (do_tight_x) vl_compute_tight_x_band(rgba, w, h, 0u, h, bg_u8, &sx0, &sx1);
+        const uint32_t cw = sx1 - sx0;
+        uint32_t rw = cw, rh = h;
+        if (q4_vlocr_smart_resize(cw, h, 32u, 65536u, eff_full_px, &rw, &rh) != Q4_VLOCR_OK) {
+            rw = cw; rh = h;
+        }
+        const float sc = (float)rh / (float)((h > 0u) ? h : 1u);
+        memset(&out_strips[0], 0, sizeof(out_strips[0]));
+        out_strips[0].x0               = sx0;
+        out_strips[0].x1               = sx1;
+        out_strips[0].y0               = 0u;
+        out_strips[0].y1               = h;
+        out_strips[0].valley_ink       = 0u;
+        out_strips[0].line_start       = 0u;
+        out_strips[0].line_end         = n_lines;
+        out_strips[0].est_diacritic_px = med_pitch * sc * 0.32f;
+        *out_n_strips = 1u;
+        return Q4_VLOCR_OK;
+    }
+
+    /* If a wide page at 5 lines/strip would drop below 30px diacritics under strip_max_px,
+     * adapt lines_per_strip down (4 or 3) when cap_strips allows so min_diacritic_px >= 30px! */
+    if (eff_strip_px >= 262144u && lps > 3u) {
+        uint32_t gx0 = 0u, gx1 = w;
+        if (do_tight_x) vl_compute_tight_x_band(rgba, w, h, 0u, h, bg_u8, &gx0, &gx1);
+        const uint32_t cw_est = (gx1 > gx0) ? (gx1 - gx0) : w;
+        while (lps > 3u) {
+            const uint32_t est_ch = (uint32_t)lrintf(med_pitch * ((float)lps + 0.4f));
+            const uint32_t ch_cl = (est_ch < h) ? ((est_ch > 32u) ? est_ch : 32u) : h;
+            const float ds = (target_line_h / ((med_pitch > 1.0f) ? med_pitch : 1.0f));
+            const float sc_up = (ds > 1.0f) ? ds : 1.0f;
+            uint32_t tw = (uint32_t)lrintf((float)cw_est * sc_up);
+            uint32_t th = (uint32_t)lrintf((float)ch_cl  * sc_up);
+            if (tw > Q4_VLOCR_MAX_IMG_DIM) tw = Q4_VLOCR_MAX_IMG_DIM;
+            if (th > Q4_VLOCR_MAX_IMG_DIM) th = Q4_VLOCR_MAX_IMG_DIM;
+            uint32_t rw = tw, rh = th;
+            (void)q4_vlocr_smart_resize(tw, th, 32u, 65536u, eff_strip_px, &rw, &rh);
+            const float est_diac = med_pitch * ((float)rh / (float)ch_cl) * 0.32f;
+            if (est_diac >= 30.0f) break;
+            const uint32_t next_lps = lps - 1u;
+            const uint32_t next_ov  = (ov_lines < next_lps) ? ov_lines : (next_lps - 1u);
+            const uint32_t next_step = (next_lps > next_ov) ? (next_lps - next_ov) : 1u;
+            const uint32_t est_cnt = (n_lines + next_step - 1u) / next_step;
+            if (est_cnt > cap_strips) break;
+            lps = next_lps;
+            ov_lines = next_ov;
+        }
+    }
+
+    const uint32_t step = (lps > ov_lines) ? (lps - ov_lines) : 1u;
+    uint32_t n_out = 0u;
+    uint32_t li = 0u;
+    while (li < n_lines && n_out < cap_strips) {
+        uint32_t lj = li + lps;
+        if (lj > n_lines || n_out + 1u == cap_strips) lj = n_lines;
+
+        uint32_t sy0 = 0u;
+        if (li == 0u) {
+            /* Trim excess blank top margin only when it exceeds 0.65 * med_pitch,
+             * preserving >= 0.45 * med_pitch headroom above line 0 for tall Waqf / headers! */
+            const uint32_t pad_top = (uint32_t)lrintf(med_pitch * 0.45f);
+            if (lines[0].y0 > (uint32_t)lrintf(med_pitch * 0.65f)) {
+                sy0 = (lines[0].y0 > pad_top) ? (lines[0].y0 - pad_top) : 0u;
+            }
+        } else {
+            const uint32_t v_lo = lines[li - 1u].y1;
+            const uint32_t v_hi = (lines[li].y0 > 0u) ? (lines[li].y0 - 1u) : 0u;
+            if (v_lo <= v_hi) {
+                const uint32_t gap = v_hi - v_lo;
+                /* Bias slightly upward into valley to give extra headroom to tall Waqf marks */
+                const uint32_t pref = v_lo + (uint32_t)lrintf((float)gap * 0.35f);
+                sy0 = vl_pick_valley_row(rgba, w, bg_u8, v_lo, v_hi, pref, NULL);
+            } else {
+                sy0 = lines[li].y0;
+            }
+        }
+
+        uint32_t sy1 = h;
+        uint32_t v_ink = 0u;
+        if (lj >= n_lines) {
+            const uint32_t pad_bot = (uint32_t)lrintf(med_pitch * 0.45f);
+            const uint32_t bot_gap = (h > lines[n_lines - 1u].y1) ? (h - lines[n_lines - 1u].y1) : 0u;
+            if (bot_gap > (uint32_t)lrintf(med_pitch * 0.65f)) {
+                sy1 = (lines[n_lines - 1u].y1 + pad_bot < h) ? (lines[n_lines - 1u].y1 + pad_bot) : h;
+            }
+        } else {
+            const uint32_t v_lo = lines[lj - 1u].y1;
+            const uint32_t v_hi = (lines[lj].y0 > 0u) ? (lines[lj].y0 - 1u) : 0u;
+            if (v_lo <= v_hi) {
+                const uint32_t gap = v_hi - v_lo;
+                /* Bias slightly downward into valley to protect deep Kasra & descenders */
+                const uint32_t pref = v_lo + (uint32_t)lrintf((float)gap * 0.65f);
+                sy1 = vl_pick_valley_row(rgba, w, bg_u8, v_lo, v_hi, pref, &v_ink);
+                if (sy1 < h) sy1 += 1u;
+            } else {
+                sy1 = lines[lj - 1u].y1;
+                v_ink = vl_row_ink_count_bg(rgba, w, (sy1 > 0u) ? (sy1 - 1u) : 0u,
+                                            w / 10u, w - w / 10u, bg_u8);
+            }
+        }
+
+        if (sy1 <= sy0) sy1 = (sy0 + 32u <= h) ? (sy0 + 32u) : h;
+        uint32_t sx0 = 0u, sx1 = w;
+        if (do_tight_x) vl_compute_tight_x_band(rgba, w, h, sy0, sy1, bg_u8, &sx0, &sx1);
+
+        const uint32_t cw = sx1 - sx0;
+        const uint32_t ch = sy1 - sy0;
+        const float ds = target_line_h / ((med_pitch > 1.0f) ? med_pitch : 1.0f);
+        const float sc_up = (ds > 1.0f) ? ds : 1.0f;
+        uint32_t tw = (uint32_t)lrintf((float)cw * sc_up);
+        uint32_t th = (uint32_t)lrintf((float)ch * sc_up);
+        if (tw < 32u) tw = 32u;
+        if (th < 32u) th = 32u;
+        if (tw > Q4_VLOCR_MAX_IMG_DIM) tw = Q4_VLOCR_MAX_IMG_DIM;
+        if (th > Q4_VLOCR_MAX_IMG_DIM) th = Q4_VLOCR_MAX_IMG_DIM;
+        uint32_t rw = cw, rh = ch;
+        if (eff_strip_px >= 65536u &&
+            q4_vlocr_smart_resize(tw, th, 32u, 65536u, eff_strip_px, &rw, &rh) != Q4_VLOCR_OK) {
+            rw = cw; rh = ch;
+        }
+        const float est_diac = med_pitch * ((float)rh / (float)((ch > 0u) ? ch : 1u)) * 0.32f;
+
+        memset(&out_strips[n_out], 0, sizeof(out_strips[n_out]));
+        out_strips[n_out].x0               = sx0;
+        out_strips[n_out].x1               = sx1;
+        out_strips[n_out].y0               = sy0;
+        out_strips[n_out].y1               = sy1;
+        out_strips[n_out].valley_ink       = v_ink;
+        out_strips[n_out].line_start       = li;
+        out_strips[n_out].line_end         = lj;
+        out_strips[n_out].est_diacritic_px = est_diac;
+        n_out++;
+
+        if (lj >= n_lines) break;
+        li += step;
+    }
+
+    *out_n_strips = n_out;
+    return Q4_VLOCR_OK;
+}
+
+int q4_vlocr_mushaf_preprocess_rgba(const uint8_t *rgba,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t full_max_pixels,
+                                    uint32_t strip_max_pixels,
+                                    const q4_vlocr_strip_opts_t *sopts_opt,
+                                    q4_vlocr_mushaf_plan_t *out_plan) {
+    if (out_plan) memset(out_plan, 0, sizeof(*out_plan));
+    if (!rgba || !out_plan || !vl_check_rgba_dims_ok(width, height)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
+
+    q4_vlocr_strip_opts_t so;
+    if (sopts_opt) so = *sopts_opt;
+    else q4_vlocr_strip_opts_default(&so);
+
+    /* Step 1: Auto Foreground Page Crop (strip dark desk / camera borders) */
+    q4_vlocr_rect_t crop_box = { 0u, 0u, width, height };
+    bool was_cropped = false;
+    if ((so.flags & Q4_VLOCR_TILER_NO_PAGE_CROP) == 0u) {
+        int rc = q4_vlocr_detect_page_crop(rgba, width, height, &crop_box, &was_cropped);
+        if (rc != Q4_VLOCR_OK) return rc;
+    }
+    const uint32_t work_w = crop_box.x1 - crop_box.x0;
+    const uint32_t work_h = crop_box.y1 - crop_box.y0;
+    uint8_t *work = (uint8_t *)malloc((size_t)work_w * (size_t)work_h * 4u);
+    if (!work) return Q4_VLOCR_ERR_OOM;
+
+    for (uint32_t y = 0u; y < work_h; y++) {
+        const uint8_t *src_row = rgba + ((size_t)(crop_box.y0 + y) * (size_t)width + crop_box.x0) * 4u;
+        memcpy(work + (size_t)y * (size_t)work_w * 4u, src_row, (size_t)work_w * 4u);
+    }
+
+    /* Step 2: Small-Angle Deskew (+/-5 deg) */
+    float skew_deg = 0.0f;
+    if ((so.flags & Q4_VLOCR_TILER_NO_DESKEW) == 0u) {
+        const float max_d = (so.max_deskew_deg > 0.0f) ? so.max_deskew_deg : 5.0f;
+        int rc = q4_vlocr_estimate_skew_deg(work, work_w, work_h, max_d, &skew_deg);
+        if (rc != Q4_VLOCR_OK) { free(work); return rc; }
+        if (fabsf(skew_deg) >= 0.35f) {
+            uint8_t *rot = (uint8_t *)malloc((size_t)work_w * (size_t)work_h * 4u);
+            if (!rot) { free(work); return Q4_VLOCR_ERR_OOM; }
+            vl_rotate_rgba_deskew(work, work_w, work_h, skew_deg, rot);
+            free(work);
+            work = rot;
+        }
+    }
+
+    /* Step 3: Adaptive Illumination Normalization (when uneven lighting / camera photo detected) */
+    const float span_before = vl_compute_illum_span_rgba(work, work_w, work_h);
+    float span_after = span_before;
+    bool illum_applied = false;
+    if ((so.flags & Q4_VLOCR_TILER_NO_ILLUM_NORM) == 0u &&
+        (was_cropped || fabsf(skew_deg) >= 0.35f || span_before > 16.0f ||
+         (so.flags & Q4_VLOCR_TILER_FORCE_ILLUM_NORM) != 0u)) {
+        int rc = q4_vlocr_normalize_illumination_rgba(work, work_w, work_h, work);
+        if (rc != Q4_VLOCR_OK) { free(work); return rc; }
+        illum_applied = true;
+        span_after = vl_compute_illum_span_rgba(work, work_w, work_h);
+    }
+
+    /* Step 4: Detect Arabic text lines with Physical Line-Height Diacritic-Merge Guard */
+    const uint32_t k_max_lines = 128u;
+    q4_vlocr_line_band_t *lines = (q4_vlocr_line_band_t *)calloc(k_max_lines, sizeof(*lines));
+    if (!lines) { free(work); return Q4_VLOCR_ERR_OOM; }
+
+    uint32_t n_lines = 0u, sat_merged = 0u;
+    float med_h = 0.0f, med_pitch = 0.0f;
+    int rc = q4_vlocr_detect_mushaf_lines(work, work_w, work_h, lines, k_max_lines,
+                                         &n_lines, &sat_merged, &med_h, &med_pitch);
+    if (rc != Q4_VLOCR_OK) { free(lines); free(work); return rc; }
+
+    /* Step 5: Plan single-pass vs overlapping 5-line Mushaf strips with tight [min_x, max_x] */
+    uint32_t cap_strips = (so.max_strips > 0u) ? so.max_strips : 8u;
+    if (cap_strips > 32u) cap_strips = 32u;
+    q4_vlocr_strip_t planned[32];
+    uint32_t n_strips = 0u;
+    float proj_full_diac = 0.0f;
+    bool triggered_tile = false;
+    const uint32_t eff_full_px  = (full_max_pixels  > 0u) ? full_max_pixels  : 1048576u;
+    const uint32_t eff_strip_px = (strip_max_pixels > 0u) ? strip_max_pixels : ((eff_full_px >= 786432u) ? 786432u : eff_full_px);
+
+    rc = vl_plan_mushaf_strips_on_cleaned(work, work_w, work_h, eff_full_px, eff_strip_px, &so,
+                                          lines, n_lines, med_pitch, planned, cap_strips,
+                                          &n_strips, &proj_full_diac, &triggered_tile);
+    if (rc != Q4_VLOCR_OK || n_strips == 0u) {
+        free(lines); free(work);
+        return (rc != Q4_VLOCR_OK) ? rc : Q4_VLOCR_ERR_FORMAT;
+    }
+
+    /* Step 6: Materialize tightly-cropped, diacritic-resolution-preserving RGBA strips */
+    q4_vlocr_mushaf_strip_img_t *simgs = (q4_vlocr_mushaf_strip_img_t *)calloc(n_strips, sizeof(*simgs));
+    if (!simgs) { free(lines); free(work); return Q4_VLOCR_ERR_OOM; }
+
+    float target_diac = (vl_f32_isfinite(so.target_diacritic_px) && so.target_diacritic_px > 0.0f)
+                      ? so.target_diacritic_px : 32.0f;
+    if (target_diac < 12.0f) target_diac = 12.0f;
+    if (target_diac > 128.0f) target_diac = 128.0f;
+    const float target_line_h = target_diac / 0.32f;
+
+    for (uint32_t s = 0u; s < n_strips; s++) {
+        const uint32_t sx0 = planned[s].x0;
+        const uint32_t sx1 = planned[s].x1;
+        const uint32_t sy0 = planned[s].y0;
+        const uint32_t sy1 = planned[s].y1;
+        const uint32_t cw  = sx1 - sx0;
+        const uint32_t ch  = sy1 - sy0;
+
+        uint8_t *crop_buf = (uint8_t *)malloc((size_t)cw * (size_t)ch * 4u);
+        if (!crop_buf) {
+            for (uint32_t k = 0u; k < s; k++) free(simgs[k].rgba);
+            free(simgs); free(lines); free(work);
+            return Q4_VLOCR_ERR_OOM;
+        }
+        for (uint32_t y = 0u; y < ch; y++) {
+            const uint8_t *sr = work + ((size_t)(sy0 + y) * (size_t)work_w + sx0) * 4u;
+            memcpy(crop_buf + (size_t)y * (size_t)cw * 4u, sr, (size_t)cw * 4u);
+        }
+
+        uint8_t *final_buf = crop_buf;
+        uint32_t fw = cw, fh = ch;
+        const uint32_t px_budget = triggered_tile ? eff_strip_px : eff_full_px;
+        if (px_budget >= 65536u && cw >= 32u && ch >= 32u) {
+            uint32_t tw = cw, th = ch;
+            if (triggered_tile) {
+                float ds = target_line_h / ((med_pitch > 1.0f) ? med_pitch : 1.0f);
+                if (ds > 4.0f) ds = 4.0f;
+                if (ds > 1.0f) {
+                    tw = (uint32_t)lrintf((float)cw * ds);
+                    th = (uint32_t)lrintf((float)ch * ds);
+                    if (tw > Q4_VLOCR_MAX_IMG_DIM) tw = Q4_VLOCR_MAX_IMG_DIM;
+                    if (th > Q4_VLOCR_MAX_IMG_DIM) th = Q4_VLOCR_MAX_IMG_DIM;
+                }
+            }
+            uint32_t rw = cw, rh = ch;
+            if (q4_vlocr_smart_resize(tw, th, 32u, 65536u, px_budget, &rw, &rh) == Q4_VLOCR_OK &&
+                (rw != cw || rh != ch)) {
+                uint8_t *resz = (uint8_t *)malloc((size_t)rw * (size_t)rh * 4u);
+                if (!resz) {
+                    free(crop_buf);
+                    for (uint32_t k = 0u; k < s; k++) free(simgs[k].rgba);
+                    free(simgs); free(lines); free(work);
+                    return Q4_VLOCR_ERR_OOM;
+                }
+                int rrc = vl_resize_rgba_bicubic(crop_buf, cw, ch, resz, rw, rh);
+                free(crop_buf);
+                if (rrc != Q4_VLOCR_OK) {
+                    free(resz);
+                    for (uint32_t k = 0u; k < s; k++) free(simgs[k].rgba);
+                    free(simgs); free(lines); free(work);
+                    return rrc;
+                }
+                final_buf = resz;
+                fw = rw; fh = rh;
+            }
+        }
+
+        const float sc = (float)fh / (float)((ch > 0u) ? ch : 1u);
+        simgs[s].rgba             = final_buf;
+        simgs[s].width            = fw;
+        simgs[s].height           = fh;
+        simgs[s].src_box.x0       = sx0;
+        simgs[s].src_box.y0       = sy0;
+        simgs[s].src_box.x1       = sx1;
+        simgs[s].src_box.y1       = sy1;
+        simgs[s].line_start       = planned[s].line_start;
+        simgs[s].line_end         = planned[s].line_end;
+        simgs[s].valley_ink       = planned[s].valley_ink;
+        simgs[s].est_line_px      = med_pitch * sc;
+        simgs[s].est_diacritic_px = med_pitch * sc * 0.32f;
+    }
+
+    out_plan->cleaned_rgba               = work;
+    out_plan->cleaned_w                  = work_w;
+    out_plan->cleaned_h                  = work_h;
+    out_plan->page_crop_box              = crop_box;
+    out_plan->was_page_cropped           = was_cropped;
+    out_plan->skew_angle_deg             = skew_deg;
+    out_plan->illum_normalized           = illum_applied;
+    out_plan->illum_span_before          = span_before;
+    out_plan->illum_span_after           = span_after;
+    out_plan->lines                      = lines;
+    out_plan->n_lines                    = n_lines;
+    out_plan->satellites_merged          = sat_merged;
+    out_plan->median_line_height_px      = med_h;
+    out_plan->median_line_pitch_px       = med_pitch;
+    out_plan->projected_full_diacritic_px = proj_full_diac;
+    out_plan->triggered_tiling           = triggered_tile;
+    out_plan->strips                     = simgs;
+    out_plan->n_strips                   = n_strips;
+    return Q4_VLOCR_OK;
 }
 
 int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
@@ -2948,8 +4561,7 @@ int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
                                   uint32_t max_out_strips,
                                   uint32_t *out_n_strips) {
     if (out_n_strips) *out_n_strips = 0u;
-    if (width == 0u || height == 0u || width > Q4_VLOCR_MAX_IMG_DIM ||
-        height > Q4_VLOCR_MAX_IMG_DIM || !out_strips || max_out_strips == 0u || !out_n_strips) {
+    if (!vl_check_rgba_dims_ok(width, height) || !out_strips || max_out_strips == 0u || !out_n_strips) {
         return Q4_VLOCR_ERR_ARG;
     }
 
@@ -2961,12 +4573,29 @@ int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
     if (cap_strips > 32u) cap_strips = 32u;
     if (cap_strips > max_out_strips) cap_strips = max_out_strips;
 
-    /* Compute max strip height keeping vertical downscale <= ~1.25x so tiny stacked
-     * Tashkeel (Shadda+Fatha+Dagger-Alif) and Waqf marks keep full ViT patch detail! */
+    /* Use full physical line-height Mushaf strip planner when RGBA pixels are provided
+     * on real-sized pages (>= 128x128) and caller did not pin manual max_strip_height. */
+    if (rgba_opt != NULL && width >= 128u && height >= 128u && so.max_strip_height == 0u) {
+        q4_vlocr_line_band_t lines[128];
+        uint32_t n_lines = 0u;
+        float med_h = 0.0f, med_pitch = 0.0f;
+        int rc = q4_vlocr_detect_mushaf_lines(rgba_opt, width, height, lines, 128u,
+                                              &n_lines, NULL, &med_h, &med_pitch);
+        if (rc == Q4_VLOCR_OK && n_lines >= 2u) {
+            const uint32_t full_px  = (max_pixels > 0u) ? max_pixels : 1048576u;
+            const uint32_t strip_px = (full_px >= 786432u) ? 786432u : full_px;
+            return vl_plan_mushaf_strips_on_cleaned(rgba_opt, width, height, full_px, strip_px,
+                                                    &so, lines, n_lines, med_pitch,
+                                                    out_strips, cap_strips, out_n_strips,
+                                                    NULL, NULL);
+        }
+    }
+
+    /* Fallback geometry / manual max_strip_height valley-snapping planner */
     uint32_t max_sh = so.max_strip_height;
     if (max_sh == 0u) {
         const uint64_t eff_max_px = (max_pixels > 0u) ? (uint64_t)max_pixels : 1048576ULL;
-        const uint64_t budget_px  = (eff_max_px * 156ULL) / 100ULL; /* (1.25)^2 ~= 1.56 */
+        const uint64_t budget_px  = (eff_max_px * 156ULL) / 100ULL;
         uint64_t h_allow = budget_px / (uint64_t)width;
         if (h_allow < 64ULL) h_allow = 64ULL;
         if (h_allow > (uint64_t)Q4_VLOCR_MAX_IMG_DIM) h_allow = Q4_VLOCR_MAX_IMG_DIM;
@@ -2975,6 +4604,9 @@ int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
     if (max_sh < 8u) max_sh = 8u;
 
     if (height <= max_sh || cap_strips <= 1u) {
+        memset(&out_strips[0], 0, sizeof(out_strips[0]));
+        out_strips[0].x0         = 0u;
+        out_strips[0].x1         = width;
         out_strips[0].y0         = 0u;
         out_strips[0].y1         = height;
         out_strips[0].valley_ink = 0u;
@@ -2998,7 +4630,6 @@ int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
     const uint32_t max_search = (height / n_strips) / 3u;
     if (search > max_search) search = max_search;
 
-    /* Find optimal low-ink whitespace valleys between strips */
     uint32_t cuts[33];
     uint32_t inks[33];
     cuts[0] = 0u;
@@ -3039,6 +4670,9 @@ int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
         const uint32_t y0 = (k == 0u) ? 0u : ((cuts[k] > half_ov) ? (cuts[k] - half_ov) : 0u);
         const uint32_t y1 = (k + 1u == n_strips) ? height
                           : ((cuts[k + 1u] + half_ov < height) ? (cuts[k + 1u] + half_ov) : height);
+        memset(&out_strips[k], 0, sizeof(out_strips[k]));
+        out_strips[k].x0         = 0u;
+        out_strips[k].x1         = width;
         out_strips[k].y0         = y0;
         out_strips[k].y1         = (y1 > y0) ? y1 : height;
         out_strips[k].valley_ink = inks[k + 1u];
@@ -3047,29 +4681,786 @@ int q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
     return Q4_VLOCR_OK;
 }
 
-typedef struct vl_tiled_stream_wrap {
-    q4_vlocr_stream_cb inner_cb;
-    void              *inner_user;
-    bool               emitted_prev_strip;
-    bool               need_sep;
-    bool               emitted_this_strip;
-} vl_tiled_stream_wrap_t;
+/* -------------------------------------------------------------------------
+ * 9.7 Pure-C11 Anchored Arabic Uthmani Overlap Stitcher
+ *     (Line-level + Variable-width +/-3 word suffix-prefix alignment!)
+ * ------------------------------------------------------------------------- */
 
-static int vl_tiled_stream_trampoline(int32_t token_id,
-                                      const char *utf8_piece,
-                                      size_t piece_len,
-                                      void *user) {
-    vl_tiled_stream_wrap_t *w = (vl_tiled_stream_wrap_t *)user;
-    if (!w || !w->inner_cb) return 0;
-    if (piece_len > 0u) {
-        if (w->need_sep && w->emitted_prev_strip) {
-            w->need_sep = false;
-            int sep_rc = w->inner_cb(-1, "\n", 1u, w->inner_user);
-            if (sep_rc != 0) return sep_rc;
-        }
-        w->emitted_this_strip = true;
+static size_t vl_utf8_decode_strict(const uint8_t *s, size_t len, size_t pos, uint32_t *out_cp) {
+    if (!s || pos >= len) {
+        *out_cp = 0xFFFDu;
+        return 0u;
     }
-    return w->inner_cb(token_id, utf8_piece, piece_len, w->inner_user);
+    const size_t rem = len - pos;
+    const uint8_t b0 = s[pos];
+    if (b0 < 0x80u) {
+        *out_cp = b0;
+        return 1u;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && rem >= 2u) {
+        const uint8_t b1 = s[pos + 1u];
+        if ((b1 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x1Fu)) << 6u) | (uint32_t)(b1 & 0x3Fu);
+            if (cp >= 0x80u) { *out_cp = cp; return 2u; }
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && rem >= 3u) {
+        const uint8_t b1 = s[pos + 1u];
+        const uint8_t b2 = s[pos + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x0Fu)) << 12u) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 6u)  |
+                                (uint32_t)(b2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) { *out_cp = cp; return 3u; }
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && rem >= 4u) {
+        const uint8_t b1 = s[pos + 1u];
+        const uint8_t b2 = s[pos + 2u];
+        const uint8_t b3 = s[pos + 3u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x07u)) << 18u) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 12u) |
+                                (((uint32_t)(b2 & 0x3Fu)) << 6u)  |
+                                (uint32_t)(b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) { *out_cp = cp; return 4u; }
+        }
+    }
+    *out_cp = 0xFFFDu;
+    return 1u;
+}
+
+static inline bool vl_cp_is_harakat_mark(uint32_t cp) {
+    return (cp >= 0x064Bu && cp <= 0x065Fu) ||
+           (cp == 0x0670u) ||
+           (cp >= 0x06DFu && cp <= 0x06E8u) ||
+           (cp >= 0x06EAu && cp <= 0x06EDu) ||
+           (cp >= 0x08F0u && cp <= 0x08F2u) ||
+           (cp >= 0x0610u && cp <= 0x061Au);
+}
+
+static inline bool vl_cp_is_waqf_mark(uint32_t cp) {
+    return (cp >= 0x06D6u && cp <= 0x06DCu);
+}
+
+static inline bool vl_cp_is_arabic_base(uint32_t cp) {
+    if (cp == 0x0640u || vl_cp_is_harakat_mark(cp) || vl_cp_is_waqf_mark(cp)) return false;
+    return (cp >= 0x0621u && cp <= 0x063Au) ||
+           (cp >= 0x0641u && cp <= 0x064Au) ||
+           (cp == 0x0671u) ||
+           (cp >= 0x0672u && cp <= 0x06D3u) ||
+           (cp >= 0x0870u && cp <= 0x088Eu);
+}
+
+static inline uint32_t vl_cp_relax_arabic_base(uint32_t cp) {
+    switch (cp) {
+        case 0x0671u: /* ٱ */
+        case 0x0623u: /* أ */
+        case 0x0625u: /* إ */
+        case 0x0622u: /* آ */
+            return 0x0627u; /* ا */
+        case 0x0649u: /* ى */
+        case 0x06CCu: /* ی */
+        case 0x0626u: /* ئ */
+            return 0x064Au; /* ي */
+        case 0x06A9u: /* ک */
+            return 0x0643u; /* ك */
+        case 0x0629u: /* ة */
+            return 0x0647u; /* ه */
+        case 0x0624u: /* ؤ */
+            return 0x0648u; /* و */
+        default:
+            return cp;
+    }
+}
+
+static inline bool vl_is_ascii_ws(uint8_t c) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f');
+}
+
+typedef struct vl_cp_vec {
+    uint32_t *data;
+    size_t    len;
+    size_t    cap;
+} vl_cp_vec_t;
+
+static bool vl_cp_vec_push(vl_cp_vec_t *v, uint32_t cp) {
+    if (v->len >= 2048u) return true; /* bounded DP length cap */
+    if (v->len >= v->cap) {
+        const size_t ncap = v->cap ? (v->cap * 2u) : 64u;
+        uint32_t *nd = (uint32_t *)realloc(v->data, ncap * sizeof(uint32_t));
+        if (!nd) return false;
+        v->data = nd;
+        v->cap  = ncap;
+    }
+    v->data[v->len++] = cp;
+    return true;
+}
+
+/* Extract normalized base-letter skeleton for line/word similarity comparison.
+ * NEVER mutates emitted UTF-8 text — used strictly for alignment scoring! */
+static bool vl_extract_skeleton(const char *s, size_t len, bool keep_spaces, vl_cp_vec_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!s || len == 0u) return true;
+    const uint8_t *p = (const uint8_t *)s;
+
+    bool has_arabic = false;
+    bool has_alpha  = false;
+    for (size_t i = 0u; i < len; ) {
+        uint32_t cp = 0u;
+        i += vl_utf8_decode_strict(p, len, i, &cp);
+        if (vl_cp_is_arabic_base(cp)) { has_arabic = true; break; }
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+            (cp >= 0x00C0u && cp <= 0x02AFu) || (cp >= 0x0400u && cp <= 0x04FFu)) {
+            has_alpha = true;
+        }
+    }
+
+    if (!has_arabic && !has_alpha) {
+        /* Pure digits / ayah rosette / punctuation (e.g. "٤٣", "۝١", "604") -> empty skeleton */
+        return true;
+    }
+
+    bool pending_sp = false;
+    for (size_t i = 0u; i < len; ) {
+        uint32_t cp = 0u;
+        i += vl_utf8_decode_strict(p, len, i, &cp);
+        if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n' || cp == 0x00A0u) {
+            if (keep_spaces && out->len > 0u) pending_sp = true;
+            continue;
+        }
+        if (has_arabic) {
+            if (vl_cp_is_arabic_base(cp)) {
+                if (pending_sp && !vl_cp_vec_push(out, ' ')) { free(out->data); out->data = NULL; return false; }
+                pending_sp = false;
+                if (!vl_cp_vec_push(out, vl_cp_relax_arabic_base(cp))) {
+                    free(out->data); out->data = NULL; return false;
+                }
+            }
+        } else {
+            /* Non-Arabic text fallback: preserve case-folded alphanumerics so "t12" != "t99" */
+            if (cp >= 'A' && cp <= 'Z') cp = cp - 'A' + 'a';
+            if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9') ||
+                (cp >= 0x00C0u && cp <= 0x02AFu) || (cp >= 0x0400u && cp <= 0x04FFu)) {
+                if (pending_sp && !vl_cp_vec_push(out, ' ')) { free(out->data); out->data = NULL; return false; }
+                pending_sp = false;
+                if (!vl_cp_vec_push(out, cp)) {
+                    free(out->data); out->data = NULL; return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static float vl_cp_levenshtein_sim(const uint32_t *a, size_t la,
+                                   const uint32_t *b, size_t lb) {
+    if (la == 0u || lb == 0u) return 0.0f;
+    if (la == lb && memcmp(a, b, la * sizeof(uint32_t)) == 0) return 1.0f;
+    if (la > 2048u) la = 2048u;
+    if (lb > 2048u) lb = 2048u;
+    if (la < lb) {
+        const uint32_t *ta = a; a = b; b = ta;
+        const size_t tl = la; la = lb; lb = tl;
+    }
+
+    uint32_t stack_buf[512];
+    uint32_t *prev = NULL, *curr = NULL, *heap_buf = NULL;
+    if (2u * (lb + 1u) <= 512u) {
+        prev = stack_buf;
+        curr = stack_buf + (lb + 1u);
+    } else {
+        heap_buf = (uint32_t *)malloc(2u * (lb + 1u) * sizeof(uint32_t));
+        if (!heap_buf) return 0.0f;
+        prev = heap_buf;
+        curr = heap_buf + (lb + 1u);
+    }
+
+    for (size_t j = 0u; j <= lb; j++) prev[j] = (uint32_t)j;
+    for (size_t i = 1u; i <= la; i++) {
+        curr[0] = (uint32_t)i;
+        const uint32_t ai = a[i - 1u];
+        for (size_t j = 1u; j <= lb; j++) {
+            const uint32_t cost = (ai == b[j - 1u]) ? 0u : 1u;
+            uint32_t m = prev[j] + 1u;
+            const uint32_t ins = curr[j - 1u] + 1u;
+            const uint32_t sub = prev[j - 1u] + cost;
+            if (ins < m) m = ins;
+            if (sub < m) m = sub;
+            curr[j] = m;
+        }
+        uint32_t *tmp = prev; prev = curr; curr = tmp;
+    }
+    const uint32_t dist = prev[lb];
+    free(heap_buf);
+    const size_t denom = (la > lb) ? la : lb;
+    return 1.0f - (float)dist / (float)denom;
+}
+
+static float vl_line_similarity(const char *a, size_t la, const char *b, size_t lb) {
+    vl_cp_vec_t sa, sb;
+    if (!vl_extract_skeleton(a, la, true, &sa)) return 0.0f;
+    if (!vl_extract_skeleton(b, lb, true, &sb)) { free(sa.data); return 0.0f; }
+    const float sim = vl_cp_levenshtein_sim(sa.data, sa.len, sb.data, sb.len);
+    free(sa.data);
+    free(sb.data);
+    return sim;
+}
+
+typedef struct vl_richness {
+    uint32_t marks;
+    uint32_t special_uthmani;
+    uint32_t base_letters;
+} vl_richness_t;
+
+static vl_richness_t vl_score_span_richness(const char *s, size_t len) {
+    vl_richness_t r = { 0u, 0u, 0u };
+    if (!s || len == 0u) return r;
+    const uint8_t *p = (const uint8_t *)s;
+    for (size_t i = 0u; i < len; ) {
+        uint32_t cp = 0u;
+        i += vl_utf8_decode_strict(p, len, i, &cp);
+        if (vl_cp_is_harakat_mark(cp) || vl_cp_is_waqf_mark(cp)) {
+            r.marks++;
+            if (cp == 0x0670u || cp == 0x06E5u || cp == 0x06E6u || vl_cp_is_waqf_mark(cp)) {
+                r.special_uthmani++;
+            }
+        } else if (vl_cp_is_arabic_base(cp)) {
+            r.base_letters++;
+            if (cp == 0x0671u) r.special_uthmani++;
+        } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
+            r.base_letters++;
+        }
+    }
+    return r;
+}
+
+static bool vl_prefer_new_richness(vl_richness_t old_r, vl_richness_t new_r, bool prefer_new_on_tie) {
+    if (new_r.marks != old_r.marks) return new_r.marks > old_r.marks;
+    if (new_r.special_uthmani != old_r.special_uthmani) return new_r.special_uthmani > old_r.special_uthmani;
+    if (new_r.base_letters != old_r.base_letters) return new_r.base_letters > old_r.base_letters;
+    return prefer_new_on_tie;
+}
+
+static void vl_strip_code_fence_slice(const char *s, const char **out_p, size_t *out_len) {
+    *out_p = "";
+    *out_len = 0u;
+    if (!s) return;
+    size_t len = strlen(s);
+    size_t lo = 0u, hi = len;
+    while (lo < hi && vl_is_ascii_ws((uint8_t)s[lo])) lo++;
+    while (hi > lo && vl_is_ascii_ws((uint8_t)s[hi - 1u])) hi--;
+    if (hi - lo >= 3u && s[lo] == '`' && s[lo + 1u] == '`' && s[lo + 2u] == '`') {
+        size_t p = lo + 3u;
+        while (p < hi && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z'))) p++;
+        while (p < hi && (s[p] == ' ' || s[p] == '\t')) p++;
+        if (p < hi && s[p] == '\r') p++;
+        if (p < hi && s[p] == '\n') p++;
+        lo = p;
+        while (lo < hi && vl_is_ascii_ws((uint8_t)s[lo])) lo++;
+    }
+    if (hi - lo >= 3u && s[hi - 3u] == '`' && s[hi - 2u] == '`' && s[hi - 1u] == '`') {
+        hi -= 3u;
+        while (hi > lo && vl_is_ascii_ws((uint8_t)s[hi - 1u])) hi--;
+    }
+    *out_p = s + lo;
+    *out_len = hi - lo;
+}
+
+typedef struct vl_line_list {
+    char  **items;
+    size_t *lens;
+    size_t  len;
+    size_t  cap;
+} vl_line_list_t;
+
+static void vl_line_list_free(vl_line_list_t *ll) {
+    if (!ll) return;
+    for (size_t i = 0u; i < ll->len; i++) free(ll->items[i]);
+    free(ll->items);
+    free(ll->lens);
+    memset(ll, 0, sizeof(*ll));
+}
+
+static bool vl_line_list_push_copy(vl_line_list_t *ll, const char *s, size_t len) {
+    if (ll->len >= ll->cap) {
+        const size_t ncap = ll->cap ? (ll->cap * 2u) : 16u;
+        char **ni = (char **)realloc(ll->items, ncap * sizeof(char *));
+        if (!ni) return false;
+        ll->items = ni;
+        size_t *nl = (size_t *)realloc(ll->lens, ncap * sizeof(size_t));
+        if (!nl) return false;
+        ll->lens = nl;
+        ll->cap  = ncap;
+    }
+    char *cp = (char *)malloc(len + 1u);
+    if (!cp) return false;
+    if (len > 0u) memcpy(cp, s, len);
+    cp[len] = '\0';
+    ll->items[ll->len] = cp;
+    ll->lens[ll->len]  = len;
+    ll->len++;
+    return true;
+}
+
+static bool vl_split_trimmed_lines(const char *s, size_t len, vl_line_list_t *out) {
+    memset(out, 0, sizeof(*out));
+    size_t i = 0u;
+    while (i < len) {
+        size_t e = i;
+        while (e < len && s[e] != '\n' && s[e] != '\r') e++;
+        size_t lo = i, hi = e;
+        while (lo < hi && vl_is_ascii_ws((uint8_t)s[lo])) lo++;
+        while (hi > lo && vl_is_ascii_ws((uint8_t)s[hi - 1u])) hi--;
+        if (hi > lo) {
+            if (!vl_line_list_push_copy(out, s + lo, hi - lo)) {
+                vl_line_list_free(out);
+                return false;
+            }
+        }
+        i = e;
+        if (i < len && s[i] == '\r') i++;
+        if (i < len && s[i] == '\n') i++;
+    }
+    return true;
+}
+
+typedef struct vl_word_ref {
+    const char *ptr;
+    size_t      len;
+    size_t      line_idx;
+    vl_cp_vec_t skel;
+} vl_word_ref_t;
+
+typedef struct vl_word_vec {
+    vl_word_ref_t *items;
+    size_t         len;
+    size_t         cap;
+} vl_word_vec_t;
+
+static void vl_word_vec_free(vl_word_vec_t *wv) {
+    if (!wv) return;
+    for (size_t i = 0u; i < wv->len; i++) free(wv->items[i].skel.data);
+    free(wv->items);
+    memset(wv, 0, sizeof(*wv));
+}
+
+static bool vl_flatten_lines_to_words(const vl_line_list_t *ll, vl_word_vec_t *out) {
+    memset(out, 0, sizeof(*out));
+    for (size_t li = 0u; li < ll->len; li++) {
+        const char *s = ll->items[li];
+        const size_t n = ll->lens[li];
+        size_t i = 0u;
+        while (i < n) {
+            while (i < n && vl_is_ascii_ws((uint8_t)s[i])) i++;
+            if (i >= n) break;
+            const size_t st = i;
+            while (i < n && !vl_is_ascii_ws((uint8_t)s[i])) i++;
+            if (out->len >= out->cap) {
+                const size_t ncap = out->cap ? (out->cap * 2u) : 64u;
+                vl_word_ref_t *ni = (vl_word_ref_t *)realloc(out->items, ncap * sizeof(*ni));
+                if (!ni) { vl_word_vec_free(out); return false; }
+                out->items = ni;
+                out->cap   = ncap;
+            }
+            vl_word_ref_t *wr = &out->items[out->len];
+            wr->ptr      = s + st;
+            wr->len      = i - st;
+            wr->line_idx = li;
+            if (!vl_extract_skeleton(wr->ptr, wr->len, false, &wr->skel)) {
+                vl_word_vec_free(out);
+                return false;
+            }
+            out->len++;
+        }
+    }
+    return true;
+}
+
+static bool vl_join_word_skels(const vl_word_vec_t *wv, size_t lo, size_t hi,
+                               vl_cp_vec_t *out, size_t *out_real_words) {
+    memset(out, 0, sizeof(*out));
+    size_t rw = 0u;
+    for (size_t i = lo; i < hi; i++) {
+        const vl_cp_vec_t *sk = &wv->items[i].skel;
+        if (sk->len == 0u) continue;
+        if (rw > 0u && !vl_cp_vec_push(out, ' ')) { free(out->data); out->data = NULL; return false; }
+        for (size_t k = 0u; k < sk->len; k++) {
+            if (!vl_cp_vec_push(out, sk->data[k])) { free(out->data); out->data = NULL; return false; }
+        }
+        rw++;
+    }
+    *out_real_words = rw;
+    return true;
+}
+
+static void vl_find_best_word_overlap(const vl_word_vec_t *acc,
+                                      const vl_word_vec_t *nxt,
+                                      uint32_t max_words,
+                                      uint32_t min_words,
+                                      float min_sim,
+                                      size_t *out_wt,
+                                      size_t *out_wh) {
+    *out_wt = 0u;
+    *out_wh = 0u;
+    const size_t na = acc->len;
+    const size_t nb = nxt->len;
+    if (na < min_words || nb < min_words) return;
+
+    size_t b_start = 0u;
+    const size_t b_scan = (nb < 3u) ? nb : 3u;
+    while (b_start < b_scan && nxt->items[b_start].skel.len == 0u) b_start++;
+    if (b_start >= nb) return;
+
+    size_t a_end = na - 1u;
+    const size_t a_lo_scan = (na > 3u) ? (na - 3u) : 0u;
+    while (a_end > a_lo_scan && acc->items[a_end].skel.len == 0u) a_end--;
+    if (acc->items[a_end].skel.len == 0u) return;
+    const bool acc_has_trailing_rosette = (a_end + 1u < na);
+
+    float best_score = -1.0f;
+    size_t best_wt = 0u, best_wh = 0u;
+    const size_t lim_a = (na < (size_t)max_words) ? na : (size_t)max_words;
+
+    for (size_t wt = (size_t)min_words; wt <= lim_a; wt++) {
+        const size_t i_start = na - wt;
+        const vl_cp_vec_t *a_st = &acc->items[i_start].skel;
+        if (a_st->len == 0u) continue;
+        const float start_sim = vl_cp_levenshtein_sim(
+            a_st->data, a_st->len,
+            nxt->items[b_start].skel.data, nxt->items[b_start].skel.len);
+        if (start_sim < 0.60f) continue;
+
+        const size_t lo_wh = (wt > (size_t)min_words + 3u) ? (wt - 3u) : (size_t)min_words;
+        size_t hi_wh = wt + 4u;
+        if (hi_wh > (size_t)max_words + 4u) hi_wh = (size_t)max_words + 4u;
+        if (hi_wh > nb) hi_wh = nb;
+
+        vl_cp_vec_t tail_s;
+        size_t tail_real = 0u;
+        if (!vl_join_word_skels(acc, i_start, na, &tail_s, &tail_real)) return;
+        if (tail_real < (size_t)min_words) { free(tail_s.data); continue; }
+
+        for (size_t wh = lo_wh; wh <= hi_wh; wh++) {
+            /* Do not consume a trailing numeric ayah rosette in nxt unless acc also had one */
+            if (!acc_has_trailing_rosette && nxt->items[wh - 1u].skel.len == 0u) continue;
+
+            size_t j_end = wh - 1u;
+            while (j_end > b_start && nxt->items[j_end].skel.len == 0u) j_end--;
+            if (nxt->items[j_end].skel.len == 0u) continue;
+
+            const float end_sim = vl_cp_levenshtein_sim(
+                acc->items[a_end].skel.data, acc->items[a_end].skel.len,
+                nxt->items[j_end].skel.data, nxt->items[j_end].skel.len);
+            if (end_sim < 0.60f) continue;
+
+            vl_cp_vec_t head_s;
+            size_t head_real = 0u;
+            if (!vl_join_word_skels(nxt, 0u, wh, &head_s, &head_real)) {
+                free(tail_s.data);
+                return;
+            }
+            if (head_real < (size_t)min_words) { free(head_s.data); continue; }
+
+            const float sim = vl_cp_levenshtein_sim(tail_s.data, tail_s.len, head_s.data, head_s.len);
+            free(head_s.data);
+            if (sim >= min_sim) {
+                const size_t min_w = (wt < wh) ? wt : wh;
+                float score = sim * 100.0f + (float)min_w * 0.25f + 5.0f * (start_sim + end_sim);
+                if (acc_has_trailing_rosette && nxt->items[wh - 1u].skel.len == 0u) {
+                    score += 0.05f;
+                }
+                if (score > best_score) {
+                    best_score = score;
+                    best_wt = wt;
+                    best_wh = wh;
+                }
+            }
+        }
+        free(tail_s.data);
+    }
+
+    *out_wt = best_wt;
+    *out_wh = best_wh;
+}
+
+static bool vl_append_word_range(vl_strbuf_t *sb, const vl_word_vec_t *wv, size_t lo, size_t hi) {
+    for (size_t i = lo; i < hi; i++) {
+        if (sb->len > 0u && !vl_sb_append(sb, " ", 1u)) return false;
+        if (!vl_sb_append(sb, wv->items[i].ptr, wv->items[i].len)) return false;
+    }
+    return true;
+}
+
+static vl_richness_t vl_score_word_range_richness(const vl_word_vec_t *wv, size_t lo, size_t hi) {
+    vl_richness_t tot = { 0u, 0u, 0u };
+    for (size_t i = lo; i < hi; i++) {
+        const vl_richness_t r = vl_score_span_richness(wv->items[i].ptr, wv->items[i].len);
+        tot.marks           += r.marks;
+        tot.special_uthmani += r.special_uthmani;
+        tot.base_letters    += r.base_letters;
+    }
+    return tot;
+}
+
+int q4_vlocr_stitch_strip_texts(const char *const *strip_texts,
+                                uint32_t n_strips,
+                                const q4_vlocr_stitch_opts_t *opts_opt,
+                                char **out_utf8) {
+    if (out_utf8) *out_utf8 = NULL;
+    if (!out_utf8 || (n_strips > 0u && !strip_texts)) return Q4_VLOCR_ERR_ARG;
+
+    q4_vlocr_stitch_opts_t opt;
+    if (opts_opt) opt = *opts_opt;
+    else q4_vlocr_stitch_opts_default(&opt);
+    if (opt.max_overlap_lines == 0u) opt.max_overlap_lines = 3u;
+    if (opt.max_overlap_lines > 16u) opt.max_overlap_lines = 16u;
+    if (opt.max_overlap_words == 0u) opt.max_overlap_words = 34u;
+    if (opt.max_overlap_words > 128u) opt.max_overlap_words = 128u;
+    if (opt.min_overlap_words == 0u) opt.min_overlap_words = 3u;
+    if (opt.min_overlap_words > opt.max_overlap_words) opt.min_overlap_words = opt.max_overlap_words;
+    if (!vl_f32_isfinite(opt.min_line_sim) || opt.min_line_sim <= 0.0f) opt.min_line_sim = 0.62f;
+    if (opt.min_line_sim < 0.10f) opt.min_line_sim = 0.10f;
+    if (opt.min_line_sim > 1.00f) opt.min_line_sim = 1.00f;
+    if (!vl_f32_isfinite(opt.min_word_sim) || opt.min_word_sim <= 0.0f) opt.min_word_sim = 0.78f;
+    if (opt.min_word_sim < 0.10f) opt.min_word_sim = 0.10f;
+    if (opt.min_word_sim > 1.00f) opt.min_word_sim = 1.00f;
+
+    vl_line_list_t acc = { NULL, NULL, 0u, 0u };
+    bool have_first = false;
+
+    for (uint32_t s = 0u; s < n_strips; s++) {
+        const char *cp = NULL;
+        size_t clen = 0u;
+        vl_strip_code_fence_slice(strip_texts[s], &cp, &clen);
+        if (clen == 0u) continue;
+
+        vl_line_list_t nxt = { NULL, NULL, 0u, 0u };
+        if (!vl_split_trimmed_lines(cp, clen, &nxt)) {
+            vl_line_list_free(&acc);
+            return Q4_VLOCR_ERR_OOM;
+        }
+        if (nxt.len == 0u) {
+            vl_line_list_free(&nxt);
+            continue;
+        }
+
+        if (!have_first) {
+            acc = nxt;
+            have_first = true;
+            continue;
+        }
+
+        /* Ignore standalone page-number-only footer strips (e.g. "٤٣" or "604") */
+        if (nxt.len == 1u) {
+            vl_cp_vec_t fsk;
+            if (!vl_extract_skeleton(nxt.items[0], nxt.lens[0], true, &fsk)) {
+                vl_line_list_free(&nxt);
+                vl_line_list_free(&acc);
+                return Q4_VLOCR_ERR_OOM;
+            }
+            const bool is_empty_skel = (fsk.len == 0u);
+            free(fsk.data);
+            if (is_empty_skel) {
+                vl_line_list_free(&nxt);
+                continue;
+            }
+        }
+
+        /* Tier 1: Line-level suffix-prefix overlap alignment */
+        size_t best_k = 0u;
+        if (acc.len >= 1u && nxt.len >= 1u) {
+            const bool both_single = (acc.len == 1u && nxt.len == 1u);
+            const float eff_min_sim = both_single
+                                    ? ((opt.min_line_sim > 0.78f) ? opt.min_line_sim : 0.78f)
+                                    : opt.min_line_sim;
+            size_t max_k = opt.max_overlap_lines;
+            if (max_k > acc.len) max_k = acc.len;
+            if (max_k > nxt.len) max_k = nxt.len;
+            float best_sim = 0.0f;
+
+            for (size_t k = 1u; k <= max_k; k++) {
+                bool all_ok = true;
+                float sum_sim = 0.0f;
+                for (size_t idx = 0u; idx < k; idx++) {
+                    const size_t ai = acc.len - k + idx;
+                    const float sim = vl_line_similarity(acc.items[ai], acc.lens[ai],
+                                                         nxt.items[idx], nxt.lens[idx]);
+                    if (sim < eff_min_sim * 0.85f) { all_ok = false; break; }
+                    sum_sim += sim;
+                }
+                if (!all_ok) continue;
+                const float avg_sim = sum_sim / (float)k;
+                if (avg_sim >= eff_min_sim &&
+                    (avg_sim > best_sim + 1e-4f ||
+                     (fabsf(avg_sim - best_sim) <= 1e-4f && k > best_k))) {
+                    best_sim = avg_sim;
+                    best_k = k;
+                }
+            }
+        }
+
+        if (best_k > 0u) {
+            for (size_t idx = 0u; idx < best_k; idx++) {
+                const size_t ai = acc.len - best_k + idx;
+                const vl_richness_t ro = vl_score_span_richness(acc.items[ai], acc.lens[ai]);
+                const vl_richness_t rn = vl_score_span_richness(nxt.items[idx], nxt.lens[idx]);
+                /* Higher-confidence interior strip tie-break: first half favors acc interior,
+                 * second half favors nxt interior; richer Uthmani diacritics ALWAYS win! */
+                const bool prefer_new_tie = (best_k >= 2u) && (idx >= best_k / 2u);
+                if (vl_prefer_new_richness(ro, rn, prefer_new_tie)) {
+                    const size_t nlen = nxt.lens[idx];
+                    char *dup = (char *)malloc(nlen + 1u);
+                    if (!dup) {
+                        vl_line_list_free(&nxt);
+                        vl_line_list_free(&acc);
+                        return Q4_VLOCR_ERR_OOM;
+                    }
+                    memcpy(dup, nxt.items[idx], nlen + 1u);
+                    free(acc.items[ai]);
+                    acc.items[ai] = dup;
+                    acc.lens[ai]  = nlen;
+                }
+            }
+            for (size_t idx = best_k; idx < nxt.len; idx++) {
+                if (!vl_line_list_push_copy(&acc, nxt.items[idx], nxt.lens[idx])) {
+                    vl_line_list_free(&nxt);
+                    vl_line_list_free(&acc);
+                    return Q4_VLOCR_ERR_OOM;
+                }
+            }
+            vl_line_list_free(&nxt);
+            continue;
+        }
+
+        /* Tier 2: Anchored variable-width (+/-3) word-sequence suffix-prefix overlap */
+        vl_word_vec_t acc_w = { NULL, 0u, 0u };
+        vl_word_vec_t nxt_w = { NULL, 0u, 0u };
+        if (!vl_flatten_lines_to_words(&acc, &acc_w) ||
+            !vl_flatten_lines_to_words(&nxt, &nxt_w)) {
+            vl_word_vec_free(&acc_w);
+            vl_word_vec_free(&nxt_w);
+            vl_line_list_free(&nxt);
+            vl_line_list_free(&acc);
+            return Q4_VLOCR_ERR_OOM;
+        }
+
+        size_t wt = 0u, wh = 0u;
+        vl_find_best_word_overlap(&acc_w, &nxt_w, opt.max_overlap_words,
+                                  opt.min_overlap_words, opt.min_word_sim, &wt, &wh);
+        if (wt > 0u && wh > 0u && wt <= acc_w.len && wh <= nxt_w.len &&
+            acc_w.items != NULL && nxt_w.items != NULL) {
+            const size_t a_ov_start = acc_w.len - wt;
+            const size_t cut_line   = acc_w.items[a_ov_start].line_idx;
+            const size_t nxt_cut_ln = nxt_w.items[wh - 1u].line_idx;
+
+            const vl_richness_t ro = vl_score_word_range_richness(&acc_w, a_ov_start, acc_w.len);
+            const vl_richness_t rn = vl_score_word_range_richness(&nxt_w, 0u, wh);
+            const bool use_new_ov  = vl_prefer_new_richness(ro, rn, true);
+
+            /* Build merged bridge line preserving all earlier acc lines & later nxt lines */
+            vl_strbuf_t bridge = { NULL, 0u, 0u };
+            bool ok = true;
+            size_t line_first_w = a_ov_start;
+            while (line_first_w > 0u && acc_w.items[line_first_w - 1u].line_idx == cut_line) {
+                line_first_w--;
+            }
+            ok = ok && vl_append_word_range(&bridge, &acc_w, line_first_w, a_ov_start);
+            if (use_new_ov) {
+                ok = ok && vl_append_word_range(&bridge, &nxt_w, 0u, wh);
+                /* Preserve trailing ayah rosette from acc if nxt omitted it */
+                if (acc_w.items[acc_w.len - 1u].skel.len == 0u &&
+                    nxt_w.items[wh - 1u].skel.len != 0u) {
+                    ok = ok && vl_append_word_range(&bridge, &acc_w, acc_w.len - 1u, acc_w.len);
+                }
+            } else {
+                ok = ok && vl_append_word_range(&bridge, &acc_w, a_ov_start, acc_w.len);
+            }
+            size_t nxt_line_end_w = wh;
+            while (nxt_line_end_w < nxt_w.len && nxt_w.items[nxt_line_end_w].line_idx == nxt_cut_ln) {
+                nxt_line_end_w++;
+            }
+            ok = ok && vl_append_word_range(&bridge, &nxt_w, wh, nxt_line_end_w);
+
+            if (!ok || !bridge.data) {
+                free(bridge.data);
+                vl_word_vec_free(&acc_w);
+                vl_word_vec_free(&nxt_w);
+                vl_line_list_free(&nxt);
+                vl_line_list_free(&acc);
+                return Q4_VLOCR_ERR_OOM;
+            }
+
+            /* Truncate acc at cut_line, insert bridge, append remaining nxt lines */
+            for (size_t li = cut_line; li < acc.len; li++) free(acc.items[li]);
+            acc.len = cut_line;
+            bool push_ok = vl_line_list_push_copy(&acc, bridge.data, bridge.len);
+            free(bridge.data);
+            for (size_t li = nxt_cut_ln + 1u; li < nxt.len && push_ok; li++) {
+                push_ok = vl_line_list_push_copy(&acc, nxt.items[li], nxt.lens[li]);
+            }
+            vl_word_vec_free(&acc_w);
+            vl_word_vec_free(&nxt_w);
+            vl_line_list_free(&nxt);
+            if (!push_ok) {
+                vl_line_list_free(&acc);
+                return Q4_VLOCR_ERR_OOM;
+            }
+            continue;
+        }
+
+        vl_word_vec_free(&acc_w);
+        vl_word_vec_free(&nxt_w);
+
+        /* No genuine overlap found -> append nxt lines cleanly */
+        for (size_t li = 0u; li < nxt.len; li++) {
+            if (!vl_line_list_push_copy(&acc, nxt.items[li], nxt.lens[li])) {
+                vl_line_list_free(&nxt);
+                vl_line_list_free(&acc);
+                return Q4_VLOCR_ERR_OOM;
+            }
+        }
+        vl_line_list_free(&nxt);
+    }
+
+    vl_strbuf_t out = { NULL, 0u, 0u };
+    for (size_t i = 0u; i < acc.len; i++) {
+        if (i > 0u && !vl_sb_append(&out, "\n", 1u)) {
+            free(out.data);
+            vl_line_list_free(&acc);
+            return Q4_VLOCR_ERR_OOM;
+        }
+        if (!vl_sb_append(&out, acc.items[i], acc.lens[i])) {
+            free(out.data);
+            vl_line_list_free(&acc);
+            return Q4_VLOCR_ERR_OOM;
+        }
+    }
+    vl_line_list_free(&acc);
+
+    if (!out.data) {
+        out.data = (char *)calloc(1u, 1u);
+        if (!out.data) return Q4_VLOCR_ERR_OOM;
+    }
+    *out_utf8 = out.data;
+    return Q4_VLOCR_OK;
+}
+
+static bool vl_emit_utf8_stream_chunks(const char *utf8, size_t len,
+                                       q4_vlocr_stream_cb cb, void *user) {
+    if (!cb || !utf8 || len == 0u) return false;
+    const uint8_t *p = (const uint8_t *)utf8;
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t take = len - pos;
+        if (take > 256u) {
+            take = vl_utf8_complete_prefix(p + pos, 256u);
+            if (take == 0u) take = len - pos;
+        }
+        if (cb(-1, (const char *)(p + pos), take, user) != 0) {
+            return true; /* canceled */
+        }
+        pos += take;
+    }
+    return false;
 }
 
 int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
@@ -3087,88 +5478,112 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                                   q4_vlocr_result_t *out_res) {
     if (out_res) memset(out_res, 0, sizeof(*out_res));
     if (!eng || !rgba || !out_res ||
+        !vl_check_rgba_dims_ok(width, height) ||
         (n_prefix > 0u && !prefix_tokens_opt) ||
         (n_suffix > 0u && !suffix_tokens_opt)) {
         return Q4_VLOCR_ERR_ARG;
     }
 
-    const uint32_t max_px = eng->opts.img_max_pixels ? eng->opts.img_max_pixels : eng->hdr.img_max_pixels;
-    q4_vlocr_strip_t strips[32];
-    uint32_t n_strips = 0u;
-    int rc = q4_vlocr_plan_vertical_strips(rgba, width, height, max_px, sopts_opt,
-                                           strips, 32u, &n_strips);
-    if (rc != Q4_VLOCR_OK) return rc;
+    q4_vlocr_strip_opts_t so;
+    if (sopts_opt) so = *sopts_opt;
+    else q4_vlocr_strip_opts_default(&so);
 
-    if (n_strips <= 1u) {
-        return q4_vlocr_recognize_rgba(eng, rgba, width, height,
-                                       prefix_tokens_opt, n_prefix,
-                                       suffix_tokens_opt, n_suffix,
-                                       gopts_opt, stream_cb, stream_user, out_res);
+    const uint32_t full_max_px  = eng->opts.img_max_pixels ? eng->opts.img_max_pixels
+                                : (eng->hdr.img_max_pixels ? eng->hdr.img_max_pixels : 1048576u);
+    const uint32_t strip_max_px = (full_max_px >= 786432u) ? 786432u : full_max_px;
+    const bool use_mushaf_pre   = (width >= 128u && height >= 128u && so.max_strip_height == 0u);
+
+    q4_vlocr_mushaf_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    q4_vlocr_strip_t fallback_strips[32];
+    uint32_t n_strips = 0u;
+    int rc = Q4_VLOCR_OK;
+
+    if (use_mushaf_pre) {
+        rc = q4_vlocr_mushaf_preprocess_rgba(rgba, width, height, full_max_px, strip_max_px,
+                                             &so, &plan);
+        if (rc != Q4_VLOCR_OK) return rc;
+        n_strips = plan.n_strips;
+        if (n_strips <= 1u) {
+            rc = q4_vlocr_recognize_rgba(eng, plan.strips[0].rgba,
+                                         plan.strips[0].width, plan.strips[0].height,
+                                         prefix_tokens_opt, n_prefix,
+                                         suffix_tokens_opt, n_suffix,
+                                         gopts_opt, stream_cb, stream_user, out_res);
+            q4_vlocr_mushaf_plan_free(&plan);
+            return rc;
+        }
+    } else {
+        rc = q4_vlocr_plan_vertical_strips(rgba, width, height, full_max_px, &so,
+                                           fallback_strips, 32u, &n_strips);
+        if (rc != Q4_VLOCR_OK) return rc;
+        if (n_strips <= 1u) {
+            return q4_vlocr_recognize_rgba(eng, rgba, width, height,
+                                           prefix_tokens_opt, n_prefix,
+                                           suffix_tokens_opt, n_suffix,
+                                           gopts_opt, stream_cb, stream_user, out_res);
+        }
     }
 
-    vl_strbuf_t stitched = { NULL, 0u, 0u };
+    char **strip_texts = (char **)calloc(n_strips, sizeof(char *));
+    if (!strip_texts) {
+        q4_vlocr_mushaf_plan_free(&plan);
+        return Q4_VLOCR_ERR_OOM;
+    }
+
     int32_t *all_toks = NULL;
     uint32_t n_all_toks = 0u;
     uint32_t cap_toks = 0u;
     q4_vlocr_stats_t agg;
     memset(&agg, 0, sizeof(agg));
-    agg.load_ms          = eng->stats.load_ms;
-    agg.gdn_layers       = eng->stats.gdn_layers;
-    agg.gqa_layers       = eng->stats.gqa_layers;
-    agg.llm_mapped_bytes = eng->stats.llm_mapped_bytes;
-    agg.state_alloc_bytes= eng->stats.state_alloc_bytes;
-    agg.sha256_verified  = eng->stats.sha256_verified;
+    agg.load_ms           = eng->stats.load_ms;
+    agg.gdn_layers        = eng->stats.gdn_layers;
+    agg.gqa_layers        = eng->stats.gqa_layers;
+    agg.llm_mapped_bytes  = eng->stats.llm_mapped_bytes;
+    agg.state_alloc_bytes = eng->stats.state_alloc_bytes;
+    agg.sha256_verified   = eng->stats.sha256_verified;
     bool all_eos = true;
-    vl_tiled_stream_wrap_t swrap;
-    swrap.inner_cb           = stream_cb;
-    swrap.inner_user         = stream_user;
-    swrap.emitted_prev_strip = false;
-    swrap.need_sep           = false;
-    swrap.emitted_this_strip = false;
+    uint32_t ran_strips = 0u;
 
     for (uint32_t s = 0u; s < n_strips; s++) {
-        const uint32_t y0 = strips[s].y0;
-        const uint32_t sh = strips[s].y1 - y0;
-        /* Contiguous zero-copy RGBA pointer to horizontal band [y0 .. y1) */
-        const uint8_t *strip_rgba = rgba + (size_t)y0 * (size_t)width * 4u;
-        swrap.need_sep           = (s > 0u);
-        swrap.emitted_this_strip = false;
+        const uint8_t *strip_rgba = NULL;
+        uint32_t sw = 0u, sh = 0u;
+        if (use_mushaf_pre) {
+            strip_rgba = plan.strips[s].rgba;
+            sw         = plan.strips[s].width;
+            sh         = plan.strips[s].height;
+        } else {
+            const uint32_t y0 = fallback_strips[s].y0;
+            sh = fallback_strips[s].y1 - y0;
+            sw = width;
+            strip_rgba = rgba + (size_t)y0 * (size_t)width * 4u;
+        }
 
         q4_vlocr_result_t sres;
-        rc = q4_vlocr_recognize_rgba(eng, strip_rgba, width, sh,
+        rc = q4_vlocr_recognize_rgba(eng, strip_rgba, sw, sh,
                                      prefix_tokens_opt, n_prefix,
                                      suffix_tokens_opt, n_suffix,
-                                     gopts_opt,
-                                     stream_cb ? vl_tiled_stream_trampoline : NULL,
-                                     stream_cb ? &swrap : NULL,
-                                     &sres);
-        if (swrap.emitted_this_strip) swrap.emitted_prev_strip = true;
+                                     gopts_opt, NULL, NULL, &sres);
         if (rc != Q4_VLOCR_OK) {
             q4_vlocr_result_free(&sres);
-            free(stitched.data);
+            for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
+            free(strip_texts);
             free(all_toks);
+            q4_vlocr_mushaf_plan_free(&plan);
             return rc;
         }
 
-        if (sres.text && sres.text[0]) {
-            if (stitched.len > 0u && !vl_sb_append(&stitched, "\n", 1u)) {
-                q4_vlocr_result_free(&sres);
-                free(stitched.data);
-                free(all_toks);
-                return Q4_VLOCR_ERR_OOM;
-            }
-            if (!vl_sb_append(&stitched, sres.text, strlen(sres.text))) {
-                q4_vlocr_result_free(&sres);
-                free(stitched.data);
-                free(all_toks);
-                return Q4_VLOCR_ERR_OOM;
-            }
-        }
+        strip_texts[ran_strips] = sres.text;
+        sres.text = NULL;
+        ran_strips++;
+
         if (sres.n_tokens > 0u) {
             if (sres.n_tokens > UINT32_MAX - n_all_toks) {
                 q4_vlocr_result_free(&sres);
-                free(stitched.data);
+                for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
+                free(strip_texts);
                 free(all_toks);
+                q4_vlocr_mushaf_plan_free(&plan);
                 return Q4_VLOCR_ERR_OOM;
             }
             const uint32_t need_toks = n_all_toks + sres.n_tokens;
@@ -3177,15 +5592,19 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                 while (ncap64 < (uint64_t)need_toks) ncap64 *= 2ULL;
                 if (ncap64 > (uint64_t)(SIZE_MAX / sizeof(int32_t)) || ncap64 > (uint64_t)UINT32_MAX) {
                     q4_vlocr_result_free(&sres);
-                    free(stitched.data);
+                    for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
+                    free(strip_texts);
                     free(all_toks);
+                    q4_vlocr_mushaf_plan_free(&plan);
                     return Q4_VLOCR_ERR_OOM;
                 }
                 int32_t *nt = (int32_t *)realloc(all_toks, (size_t)ncap64 * sizeof(int32_t));
                 if (!nt) {
                     q4_vlocr_result_free(&sres);
-                    free(stitched.data);
+                    for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
+                    free(strip_texts);
                     free(all_toks);
+                    q4_vlocr_mushaf_plan_free(&plan);
                     return Q4_VLOCR_ERR_OOM;
                 }
                 all_toks = nt;
@@ -3203,7 +5622,7 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
         agg.generated_tokens += sres.stats.generated_tokens;
         agg.vit_mapped_bytes  = sres.stats.vit_mapped_bytes;
         agg.vit_unmap_count   = sres.stats.vit_unmap_count;
-        agg.n_strips          = s + 1u;
+        agg.n_strips          = ran_strips;
         if (!sres.stopped_by_eos) all_eos = false;
         if (sres.stopped_by_rep_guard) agg.stopped_by_rep_guard = true;
         const bool canceled = sres.stopped_by_cancel;
@@ -3214,14 +5633,51 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
             break;
         }
     }
-    agg.stopped_by_eos = all_eos && !agg.stopped_by_cancel && !agg.stopped_by_rep_guard;
 
-    if (!stitched.data) {
-        stitched.data = (char *)calloc(1u, 1u);
-        if (!stitched.data) { free(all_toks); return Q4_VLOCR_ERR_OOM; }
+    q4_vlocr_mushaf_plan_free(&plan);
+
+    /* Stitch overlapping strip outputs with anchored Uthmani deduplication (ZERO dup lines!) */
+    char *final_text = NULL;
+    if ((so.flags & Q4_VLOCR_TILER_NO_STITCH) != 0u) {
+        vl_strbuf_t raw_join = { NULL, 0u, 0u };
+        for (uint32_t k = 0u; k < ran_strips; k++) {
+            if (strip_texts[k] && strip_texts[k][0]) {
+                if (raw_join.len > 0u && !vl_sb_append(&raw_join, "\n", 1u)) {
+                    free(raw_join.data); rc = Q4_VLOCR_ERR_OOM; break;
+                }
+                if (!vl_sb_append(&raw_join, strip_texts[k], strlen(strip_texts[k]))) {
+                    free(raw_join.data); rc = Q4_VLOCR_ERR_OOM; break;
+                }
+            }
+        }
+        if (rc == Q4_VLOCR_OK) {
+            final_text = raw_join.data ? raw_join.data : (char *)calloc(1u, 1u);
+            if (!final_text) rc = Q4_VLOCR_ERR_OOM;
+        }
+    } else {
+        rc = q4_vlocr_stitch_strip_texts((const char *const *)strip_texts, ran_strips, NULL, &final_text);
     }
+
+    for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
+    free(strip_texts);
+
+    if (rc != Q4_VLOCR_OK) {
+        free(all_toks);
+        free(final_text);
+        return rc;
+    }
+
+    /* Emit deduplicated valid-UTF-8 stitched text cleanly to streaming callback */
+    if (stream_cb && final_text && final_text[0]) {
+        if (vl_emit_utf8_stream_chunks(final_text, strlen(final_text), stream_cb, stream_user)) {
+            agg.stopped_by_cancel = true;
+            all_eos = false;
+        }
+    }
+
+    agg.stopped_by_eos = all_eos && !agg.stopped_by_cancel && !agg.stopped_by_rep_guard;
     eng->stats = agg;
-    out_res->text                 = stitched.data;
+    out_res->text                 = final_text;
     out_res->token_ids            = all_toks;
     out_res->n_tokens             = n_all_toks;
     out_res->stopped_by_eos       = agg.stopped_by_eos;
@@ -3365,6 +5821,14 @@ void q4_vlocr_strip_opts_for_page(const q4_vlocr_header_t *hdr_opt,
         out_sopts->max_strips = (max_strips_opt > 32u) ? 32u : max_strips_opt;
     }
     if (width == 0u || height == 0u) return;
+
+    /* For real Mushaf / document pages (>= 128x128), leave max_strip_height = 0 so the
+     * full C11 MushafStripTiler (crop + deskew + illum norm + diacritic-merge line
+     * bands + tight X crop + anchored overlap stitching) runs automatically! */
+    if (width >= 128u && height >= 128u) {
+        if (force_tile) out_sopts->flags |= Q4_VLOCR_TILER_FORCE_TILE;
+        return;
+    }
 
     const uint32_t patch = (hdr_opt && hdr_opt->vit_patch_size > 0u) ? hdr_opt->vit_patch_size : 16u;
     const uint32_t merge = (hdr_opt && hdr_opt->vit_spatial_merge > 0u) ? hdr_opt->vit_spatial_merge : 2u;
@@ -3666,7 +6130,8 @@ char *q4_vlocr_format_capabilities_json(const q4_vlocr_engine_t *eng_opt) {
     ok = ok && vl_sb_append_str(&sb,
         "{\"engine\":\"q4vlocr\",\"version\":1,\"container_magic\":\"Q4VO\","
         "\"legacy_magic\":\"Q4OCR001\",\"auto_dispatch\":true,\"lazy_vit_unmap\":true,"
-        "\"mushaf_strip_tiling\":true,\"auto_tile_aspect_ratio\":1.35,"
+        "\"mushaf_strip_tiling\":true,\"mushaf_anchored_stitcher\":true,"
+        "\"mushaf_deskew_illum_crop\":true,\"auto_tile_aspect_ratio\":1.35,"
         "\"uthmani_nfc_preserve\":true,\"searchable_pdf_export\":true,"
         "\"verify_sha256\":true,\"verify_tensor_crc32\":true,\"cpu_backend\":");
     ok = ok && vl_sb_append_json_str(&sb, cpu_be ? cpu_be : "cpu_scalar");

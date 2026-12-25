@@ -458,20 +458,98 @@ int  q4_vlocr_recognize_rgba(q4_vlocr_engine_t *eng,
                              q4_vlocr_result_t *out_res);
 void q4_vlocr_result_free(q4_vlocr_result_t *res);
 
-/* High-res vertical strip-tiling for tall/dense 15-line Quran Mushaf pages
- * (preserves tiny stacked Shadda/Fatha/Dagger-Alif/Waqf marks at full patch DPI!) */
+/* High-res Mushaf strip-tiling, preprocessing & anchored overlap stitching for
+ * dense 15-line Quran Mushaf pages and smartphone camera photos
+ * (preserves tiny stacked Shadda/Fatha/Dagger-Alif/Waqf marks at >= 30 px!). */
+#define Q4_VLOCR_TILER_NO_PAGE_CROP      (1u << 0) /* disable dark desk/border auto-crop */
+#define Q4_VLOCR_TILER_NO_DESKEW         (1u << 1) /* disable +/-5 deg projection deskew */
+#define Q4_VLOCR_TILER_NO_ILLUM_NORM     (1u << 2) /* disable spine-shadow illumination norm */
+#define Q4_VLOCR_TILER_NO_TIGHT_X_CROP   (1u << 3) /* disable per-strip tight [min_x, max_x] crop */
+#define Q4_VLOCR_TILER_FORCE_TILE        (1u << 4) /* force strip tiling even for <= 8 lines */
+#define Q4_VLOCR_TILER_NO_STITCH         (1u << 5) /* disable overlap deduplication (debug only) */
+#define Q4_VLOCR_TILER_FORCE_ILLUM_NORM  (1u << 6) /* always run illumination normalization */
+#define Q4_VLOCR_OVERLAP_NONE            0xFFFFFFFFu /* explicit 0 overlapping lines */
+
 typedef struct q4_vlocr_strip_opts {
-    uint32_t max_strip_height; /* 0 => auto from max_pixels/width (downscale <= 1.25x) */
-    uint32_t overlap_px;       /* 0 => auto (clamp(height/24, 16, 96)) */
-    uint32_t valley_search_px; /* 0 => auto (48 px) */
-    uint32_t max_strips;       /* 0 => default 8 (hard cap 32) */
+    uint32_t max_strip_height;    /* 0 => auto Mushaf line-aware tiler; >0 => manual height cap */
+    uint32_t overlap_px;          /* 0 => auto (manual-height fallback) */
+    uint32_t valley_search_px;    /* 0 => auto (48 px, manual-height fallback) */
+    uint32_t max_strips;          /* 0 => default 8 (hard cap 32) */
+    uint32_t lines_per_strip;     /* 0 => default 5 lines per strip */
+    uint32_t overlap_lines;       /* 0 => default 1 overlapping line; Q4_VLOCR_OVERLAP_NONE => 0 */
+    uint32_t min_lines_to_tile;   /* 0 => default 9 (<= 8 lines single-pass if diacritic >= 24px) */
+    float    min_diacritic_px;    /* <= 0 => default 24.0f (single-pass diacritic height gate) */
+    float    target_diacritic_px; /* <= 0 => default 32.0f (tiled strip diacritic target >= 30px) */
+    float    max_deskew_deg;      /* <= 0 => default 5.0f (+/-5 deg small-angle deskew) */
+    uint32_t flags;               /* Q4_VLOCR_TILER_* bitmask (0 => full Mushaf pipeline ON) */
 } q4_vlocr_strip_opts_t;
 
 typedef struct q4_vlocr_strip {
-    uint32_t y0;               /* inclusive top row in original page pixels */
-    uint32_t y1;               /* exclusive bottom row in original page pixels */
-    uint32_t valley_ink;       /* dark ink pixel count at bottom cut boundary */
+    uint32_t y0;                  /* inclusive top row in page pixels */
+    uint32_t y1;                  /* exclusive bottom row in page pixels */
+    uint32_t valley_ink;          /* dark ink pixel count at bottom cut boundary */
+    uint32_t x0;                  /* inclusive left col (tight horizontal crop) */
+    uint32_t x1;                  /* exclusive right col (tight horizontal crop) */
+    uint32_t line_start;          /* inclusive detected line index (0 if fallback) */
+    uint32_t line_end;            /* exclusive detected line index (0 if fallback) */
+    float    est_diacritic_px;    /* estimated stacked diacritic height after ViT resize */
 } q4_vlocr_strip_t;
+
+typedef struct q4_vlocr_rect {
+    uint32_t x0;                  /* inclusive left */
+    uint32_t y0;                  /* inclusive top */
+    uint32_t x1;                  /* exclusive right */
+    uint32_t y1;                  /* exclusive bottom */
+} q4_vlocr_rect_t;
+
+typedef struct q4_vlocr_line_band {
+    uint32_t y0;                  /* inclusive top row (includes merged above-line marks) */
+    uint32_t y1;                  /* exclusive bottom row (includes merged below-line marks) */
+    uint32_t x0;                  /* inclusive tight left text column */
+    uint32_t x1;                  /* exclusive tight right text column */
+    uint32_t merged_satellites;   /* diacritic-only satellite rows merged into this line */
+} q4_vlocr_line_band_t;
+
+typedef struct q4_vlocr_mushaf_strip_img {
+    uint8_t        *rgba;             /* heap RGBA buffer ready for ViT encode */
+    uint32_t        width;
+    uint32_t        height;
+    q4_vlocr_rect_t src_box;          /* [x0, y0, x1, y1) inside cleaned_rgba */
+    uint32_t        line_start;
+    uint32_t        line_end;
+    uint32_t        valley_ink;
+    float           est_line_px;      /* estimated line pitch in ViT pixels */
+    float           est_diacritic_px; /* estimated stacked diacritic height in ViT pixels */
+} q4_vlocr_mushaf_strip_img_t;
+
+typedef struct q4_vlocr_mushaf_plan {
+    uint8_t                     *cleaned_rgba; /* cropped + deskewed + illum-normalized page */
+    uint32_t                     cleaned_w;
+    uint32_t                     cleaned_h;
+    q4_vlocr_rect_t              page_crop_box;
+    bool                         was_page_cropped;
+    float                        skew_angle_deg;
+    bool                         illum_normalized;
+    float                        illum_span_before;
+    float                        illum_span_after;
+    q4_vlocr_line_band_t        *lines;
+    uint32_t                     n_lines;
+    uint32_t                     satellites_merged;
+    float                        median_line_height_px;
+    float                        median_line_pitch_px;
+    float                        projected_full_diacritic_px;
+    bool                         triggered_tiling;
+    q4_vlocr_mushaf_strip_img_t *strips;
+    uint32_t                     n_strips;
+} q4_vlocr_mushaf_plan_t;
+
+typedef struct q4_vlocr_stitch_opts {
+    uint32_t max_overlap_lines;   /* 0 => default 3 */
+    uint32_t max_overlap_words;   /* 0 => default 34 */
+    uint32_t min_overlap_words;   /* 0 => default 3 */
+    float    min_line_sim;        /* <= 0 => default 0.62f */
+    float    min_word_sim;        /* <= 0 => default 0.78f */
+} q4_vlocr_stitch_opts_t;
 
 typedef struct q4_vlocr_uthmani_counts {
     uint32_t base_arabic;      /* U+0621..U+064A, U+0671 (Alif Wasla) */
@@ -483,6 +561,49 @@ typedef struct q4_vlocr_uthmani_counts {
 } q4_vlocr_uthmani_counts_t;
 
 void q4_vlocr_strip_opts_default(q4_vlocr_strip_opts_t *sopts);
+void q4_vlocr_stitch_opts_default(q4_vlocr_stitch_opts_t *opts);
+
+/* Pure-C11 anchored overlap stitcher (normalized Arabic base-letter skeleton
+ * suffix-prefix alignment keeping full Uthmani diacritics from higher-confidence
+ * interior strip without duplicating or dropping boundary lines). Caller frees *out_utf8. */
+int  q4_vlocr_stitch_strip_texts(const char *const *strip_texts,
+                                 uint32_t n_strips,
+                                 const q4_vlocr_stitch_opts_t *opts_opt,
+                                 char **out_utf8);
+
+/* Composable MushafStripTiler C11 preprocessing & layout stages */
+int  q4_vlocr_detect_page_crop(const uint8_t *rgba,
+                               uint32_t width,
+                               uint32_t height,
+                               q4_vlocr_rect_t *out_box,
+                               bool *out_was_cropped);
+int  q4_vlocr_estimate_skew_deg(const uint8_t *rgba,
+                                uint32_t width,
+                                uint32_t height,
+                                float max_deg,
+                                float *out_deg);
+int  q4_vlocr_normalize_illumination_rgba(const uint8_t *rgba,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint8_t *out_rgba);
+int  q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  q4_vlocr_line_band_t *out_lines,
+                                  uint32_t max_lines,
+                                  uint32_t *out_n_lines,
+                                  uint32_t *out_satellites_merged,
+                                  float *out_median_height,
+                                  float *out_median_pitch);
+int  q4_vlocr_mushaf_preprocess_rgba(const uint8_t *rgba,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     uint32_t full_max_pixels,
+                                     uint32_t strip_max_pixels,
+                                     const q4_vlocr_strip_opts_t *sopts_opt,
+                                     q4_vlocr_mushaf_plan_t *out_plan);
+void q4_vlocr_mushaf_plan_free(q4_vlocr_mushaf_plan_t *plan);
+
 int  q4_vlocr_plan_vertical_strips(const uint8_t *rgba_opt,
                                    uint32_t width,
                                    uint32_t height,

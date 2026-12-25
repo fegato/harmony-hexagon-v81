@@ -278,10 +278,10 @@ static void test_malformed_and_fuzz(void) {
     const long fsz_l = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     const size_t fsz = (fsz_l > 0) ? (size_t)fsz_l : 0u;
-    uint8_t *orig = (uint8_t *)malloc(fsz);
+    uint8_t *orig = (fsz >= sizeof(q4_vlocr_header_t)) ? (uint8_t *)malloc(fsz) : NULL;
     CHECK(orig != NULL && fread(orig, 1u, fsz, fp) == fsz, "buffer golden .q4vo");
     fclose(fp);
-    if (!orig) { (void)remove(good_path); return; }
+    if (!orig || fsz < sizeof(q4_vlocr_header_t)) { free(orig); (void)remove(good_path); return; }
 
     /* O_NOFOLLOW symlink rejection */
     (void)remove(sym_path);
@@ -938,6 +938,619 @@ static int run_eval_q4vo_cli(const char *q4vo_path) {
     return 0;
 }
 
+/* =========================================================================
+ * Test 6: Full C11 MushafStripTiler (Page Crop, Spine Shadow Norm, +/-2.5 deg
+ *         Deskew, Diacritic-Merge Guard, Tight X Crop, Single-Pass Gate) +
+ *         Anchored Arabic Uthmani Overlap Stitcher + Adversarial Fail-Closed
+ * ========================================================================= */
+
+static uint32_t count_substr_occurrences(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0u;
+    const size_t nlen = strlen(needle);
+    uint32_t cnt = 0u;
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {
+        cnt++;
+        p += nlen;
+    }
+    return cnt;
+}
+
+static uint32_t count_nonempty_lines(const char *s) {
+    if (!s || !s[0]) return 0u;
+    uint32_t n = 0u;
+    const char *p = s;
+    while (*p) {
+        while (*p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        const char *st = p;
+        while (*p && *p != '\r' && *p != '\n') p++;
+        if (p > st) n++;
+    }
+    return n;
+}
+
+static void fill_rgba_rect(uint8_t *rgba, uint32_t w, uint32_t h,
+                           uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                           uint8_t r, uint8_t g, uint8_t b) {
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (uint32_t y = y0; y < y1; y++) {
+        uint8_t *row = rgba + (size_t)y * (size_t)w * 4u;
+        for (uint32_t x = x0; x < x1; x++) {
+            row[x * 4u + 0u] = r;
+            row[x * 4u + 1u] = g;
+            row[x * 4u + 2u] = b;
+            row[x * 4u + 3u] = 255u;
+        }
+    }
+}
+
+/* Rotate an upright synthetic RGBA page clockwise by tilt_deg (creating a tilted photo) */
+static void tilt_synthetic_page(const uint8_t *src, uint32_t w, uint32_t h,
+                                float tilt_deg, uint8_t fill_r, uint8_t fill_g, uint8_t fill_b,
+                                uint8_t *dst) {
+    const float rad = tilt_deg * (3.14159265358979323846f / 180.0f);
+    const float c = cosf(rad);
+    const float s = sinf(rad);
+    const float cx = 0.5f * (float)(w - 1u);
+    const float cy = 0.5f * (float)(h - 1u);
+    for (uint32_t y = 0u; y < h; y++) {
+        const float dy = (float)y - cy;
+        uint8_t *drow = dst + (size_t)y * (size_t)w * 4u;
+        for (uint32_t x = 0u; x < w; x++) {
+            const float dx = (float)x - cx;
+            /* Forward tilt of +tilt_deg: inverse sample rotates by -tilt_deg */
+            const float xs = cx + dx * c + dy * s;
+            const float ys = cy - dx * s + dy * c;
+            const int ix = (int)lrintf(xs);
+            const int iy = (int)lrintf(ys);
+            if (ix < 0 || iy < 0 || ix >= (int)w || iy >= (int)h) {
+                drow[x * 4u + 0u] = fill_r;
+                drow[x * 4u + 1u] = fill_g;
+                drow[x * 4u + 2u] = fill_b;
+                drow[x * 4u + 3u] = 255u;
+            } else {
+                const uint8_t *sp = src + ((size_t)iy * w + (size_t)ix) * 4u;
+                drow[x * 4u + 0u] = sp[0];
+                drow[x * 4u + 1u] = sp[1];
+                drow[x * 4u + 2u] = sp[2];
+                drow[x * 4u + 3u] = 255u;
+            }
+        }
+    }
+}
+
+static void test_mushaf_tiler_and_anchored_stitcher(void) {
+    printf("[vlocr-test] 6. Full C11 MushafStripTiler (Crop/Shadow/Deskew/Diacritic-Merge/Tight-X) & Anchored Stitcher...\n");
+
+    /* ---------------------------------------------------------------------
+     * 6a. 15-Line Madinah Mushaf + 30 Floating Diacritic Satellite Rows
+     *     + Ornamental Frame Rules -> 0 Sliced Diacritics & Tight X Crop!
+     * --------------------------------------------------------------------- */
+    {
+        const uint32_t mw = 1200u, mh = 2400u;
+        uint8_t *page = (uint8_t *)malloc((size_t)mw * (size_t)mh * 4u);
+        CHECK(page != NULL, "6a: alloc 1200x2400 15-line Mushaf page with diacritic satellites");
+        if (page) {
+            fill_rgba_rect(page, mw, mh, 0u, 0u, mw, mh, 248u, 245u, 238u);
+
+            /* Thin 4px ornamental Mushaf border box (should be ignored by line & tight-X detectors!) */
+            fill_rgba_rect(page, mw, mh, 60u, 24u, 1140u, 28u, 45u, 40u, 35u);
+            fill_rgba_rect(page, mw, mh, 60u, 2372u, 1140u, 2376u, 45u, 40u, 35u);
+            fill_rgba_rect(page, mw, mh, 60u, 24u, 64u, 2376u, 45u, 40u, 35u);
+            fill_rgba_rect(page, mw, mh, 1136u, 24u, 1140u, 2376u, 45u, 40u, 35u);
+
+            uint32_t sat_top_y0[15], sat_bot_y1[15];
+            for (uint32_t i = 0u; i < 15u; i++) {
+                const uint32_t body_y0 = 96u + i * 150u;
+                const uint32_t body_y1 = body_y0 + 56u;
+                /* Floating top Tashkeel / Shadda / Dagger Alif / Waqf satellite (12px < 0.45*56px) */
+                const uint32_t st_y0 = body_y0 - 20u;
+                const uint32_t st_y1 = body_y0 - 8u;
+                /* Floating bottom Kasra / Tanween satellite (10px < 0.45*56px) */
+                const uint32_t sb_y0 = body_y1 + 7u;
+                const uint32_t sb_y1 = body_y1 + 17u;
+                sat_top_y0[i] = st_y0;
+                sat_bot_y1[i] = sb_y1;
+
+                /* Word blocks spanning [180 .. 1020) */
+                for (uint32_t x = 180u; x < 1020u; x += 64u) {
+                    const uint32_t wx1 = (x + 48u < 1020u) ? (x + 48u) : 1020u;
+                    fill_rgba_rect(page, mw, mh, x, body_y0, wx1, body_y1, 22u, 22u, 24u);
+                    /* Floating above-line diacritic marks (Waqf/Shadda/Dagger-Alif) */
+                    fill_rgba_rect(page, mw, mh, x + 8u, st_y0, x + 28u, st_y1, 25u, 25u, 28u);
+                    /* Floating below-line Kasra marks */
+                    fill_rgba_rect(page, mw, mh, x + 16u, sb_y0, x + 34u, sb_y1, 25u, 25u, 28u);
+                }
+            }
+
+            q4_vlocr_line_band_t lines[64];
+            uint32_t n_lines = 0u, sat_merged = 0u;
+            float med_h = 0.0f, med_pitch = 0.0f;
+            CHECK(q4_vlocr_detect_mushaf_lines(page, mw, mh, lines, 64u,
+                                               &n_lines, &sat_merged, &med_h, &med_pitch) == Q4_VLOCR_OK,
+                  "6a: detect_mushaf_lines succeeds on 15-line + 30-satellite Mushaf");
+            CHECK(n_lines == 15u, "6a: exact 15 Arabic lines detected (NOT 45!)");
+            CHECK(sat_merged == 30u, "6a: all 30 floating diacritic satellite rows merged into parent lines");
+            bool all_sats_enclosed = (n_lines == 15u);
+            for (uint32_t i = 0u; i < 15u && all_sats_enclosed; i++) {
+                if (lines[i].y0 > sat_top_y0[i] + 1u || lines[i].y1 + 1u < sat_bot_y1[i]) {
+                    all_sats_enclosed = false;
+                }
+            }
+            CHECK(all_sats_enclosed, "6a: every parent line band strictly encloses its above & below diacritics");
+
+            q4_vlocr_mushaf_plan_t plan;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(page, mw, mh, 1048576u, 786432u, NULL, &plan) == Q4_VLOCR_OK,
+                  "6a: mushaf_preprocess_rgba succeeds on 15-line Mushaf");
+            CHECK(plan.triggered_tiling && plan.n_strips == 4u && plan.n_lines == 15u,
+                  "6a: 15-line Mushaf automatically tiles into 4 overlapping 5-line strips");
+
+            bool zero_sliced_diac = true;
+            bool all_diac_ge_30 = true;
+            bool tight_x_trimmed = true;
+            for (uint32_t s = 0u; s < plan.n_strips; s++) {
+                const q4_vlocr_mushaf_strip_img_t *st = &plan.strips[s];
+                if (st->est_diacritic_px < 30.0f) all_diac_ge_30 = false;
+                /* Tight horizontal crop must strip decorative side frames without clipping x=180..1020 */
+                if (st->src_box.x0 < 120u || st->src_box.x0 > 180u ||
+                    st->src_box.x1 < 1020u || st->src_box.x1 > 1080u) {
+                    tight_x_trimmed = false;
+                }
+                if (s + 1u < plan.n_strips && st->valley_ink != 0u) zero_sliced_diac = false;
+                /* Verify strip cut y0/y1 NEVER intersects any of the 15 lines or 30 diacritic satellites! */
+                for (uint32_t i = 0u; i < 15u; i++) {
+                    if (st->src_box.y0 > sat_top_y0[i] && st->src_box.y0 < sat_bot_y1[i]) {
+                        zero_sliced_diac = false;
+                    }
+                    if (st->src_box.y1 > sat_top_y0[i] && st->src_box.y1 < sat_bot_y1[i]) {
+                        zero_sliced_diac = false;
+                    }
+                }
+            }
+            CHECK(zero_sliced_diac, "6a: ZERO sliced lines or diacritic satellites across all 4 strips!");
+            CHECK(all_diac_ge_30, "6a: every strip preserves min_diacritic_px >= 30 px!");
+            CHECK(tight_x_trimmed, "6a: per-strip tight horizontal [min_x, max_x] trims margins without clipping text!");
+            q4_vlocr_mushaf_plan_free(&plan);
+            free(page);
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 6b. Automatic Single-Pass vs Tiled Gate:
+     *     - <= 8 lines with projected_diacritic_px >= 24.0 -> single-pass
+     *     - 10 lines -> tiled (min_diacritic_px >= 30 px)
+     *     - 8 small/dense lines with projected_diacritic_px < 24.0 -> tiled
+     * --------------------------------------------------------------------- */
+    {
+        /* 7-line sparse page (1200x1400, pitch=175px -> proj_diac >= 40px) => single-pass! */
+        const uint32_t sw = 1200u, sh = 1400u;
+        uint8_t *sparse = (uint8_t *)malloc((size_t)sw * (size_t)sh * 4u);
+        CHECK(sparse != NULL, "6b: alloc 7-line sparse Mushaf page");
+        if (sparse) {
+            fill_rgba_rect(sparse, sw, sh, 0u, 0u, sw, sh, 248u, 248u, 245u);
+            for (uint32_t i = 0u; i < 7u; i++) {
+                const uint32_t y0 = 110u + i * 175u;
+                fill_rgba_rect(sparse, sw, sh, 160u, y0, 1040u, y0 + 62u, 20u, 20u, 20u);
+            }
+            q4_vlocr_mushaf_plan_t splan;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(sparse, sw, sh, 1048576u, 786432u, NULL, &splan) == Q4_VLOCR_OK,
+                  "6b: preprocess 7-line sparse page succeeds");
+            CHECK(splan.n_lines == 7u && splan.projected_full_diacritic_px >= 24.0f &&
+                  !splan.triggered_tiling && splan.n_strips == 1u,
+                  "6b: <= 8-line page with projected_diacritic_px >= 24.0 stays single-pass");
+            q4_vlocr_mushaf_plan_free(&splan);
+            free(sparse);
+        }
+
+        /* 8-line dense-small page (1600x2400, tight pitch 105px -> proj_diac ~= 17px < 24px) => auto-tiles! */
+        const uint32_t dw = 1600u, dh = 2400u;
+        uint8_t *lowdpi = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
+        CHECK(lowdpi != NULL, "6b: alloc 8-line small-pitch page (proj_diac < 24px)");
+        if (lowdpi) {
+            fill_rgba_rect(lowdpi, dw, dh, 0u, 0u, dw, dh, 248u, 248u, 245u);
+            for (uint32_t i = 0u; i < 8u; i++) {
+                const uint32_t y0 = 300u + i * 105u;
+                fill_rgba_rect(lowdpi, dw, dh, 220u, y0, 1380u, y0 + 46u, 20u, 20u, 20u);
+            }
+            q4_vlocr_mushaf_plan_t dplan;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(lowdpi, dw, dh, 1048576u, 786432u, NULL, &dplan) == Q4_VLOCR_OK,
+                  "6b: preprocess 8-line small-pitch page succeeds");
+            CHECK(dplan.n_lines == 8u && dplan.projected_full_diacritic_px < 24.0f &&
+                  dplan.triggered_tiling && dplan.n_strips >= 2u &&
+                  dplan.strips[0].est_diacritic_px >= 30.0f,
+                  "6b: 8-line page with projected_diacritic_px < 24.0 auto-tiles to >= 30px diacritics");
+            q4_vlocr_mushaf_plan_free(&dplan);
+            free(lowdpi);
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 6c. Dark Desk Auto-Crop + Book-Spine Shadow Norm + +/-2.5 deg Deskew
+     *     + Full Combined Smartphone Mushaf Photo End-to-End Recovery!
+     * --------------------------------------------------------------------- */
+    {
+        /* 6c-1: Dark wooden desk border crop (never clips outer margin text!) */
+        const uint32_t pw = 1000u, ph = 1400u;
+        uint8_t *photo = (uint8_t *)malloc((size_t)pw * (size_t)ph * 4u);
+        CHECK(photo != NULL, "6c-1: alloc dark-desk photo");
+        if (photo) {
+            fill_rgba_rect(photo, pw, ph, 0u, 0u, pw, ph, 32u, 26u, 20u); /* dark wood desk */
+            fill_rgba_rect(photo, pw, ph, 110u, 130u, 890u, 1270u, 238u, 233u, 222u); /* bright page */
+            /* Outer-margin text starting only 22px inside page edge */
+            for (uint32_t i = 0u; i < 10u; i++) {
+                const uint32_t y0 = 160u + i * 104u;
+                fill_rgba_rect(photo, pw, ph, 132u, y0, 868u, y0 + 44u, 24u, 24u, 24u);
+            }
+            q4_vlocr_rect_t cbox;
+            bool cropped = false;
+            CHECK(q4_vlocr_detect_page_crop(photo, pw, ph, &cbox, &cropped) == Q4_VLOCR_OK && cropped,
+                  "6c-1: dark desk border triggers auto foreground page crop");
+            CHECK(cbox.x0 >= 80u && cbox.x0 <= 132u && cbox.x1 >= 868u && cbox.x1 <= 920u &&
+                  cbox.y0 >= 95u && cbox.y0 <= 160u && cbox.y1 >= 1140u && cbox.y1 <= 1305u,
+                  "6c-1: desk border stripped while preserving 100% of outer margin letters");
+            free(photo);
+        }
+
+        /* 6c-2: Book-spine shadow + directional lamp gradient normalization */
+        const uint32_t iw = 640u, ih = 960u;
+        uint8_t *shadow = (uint8_t *)malloc((size_t)iw * (size_t)ih * 4u);
+        uint8_t *normed = (uint8_t *)malloc((size_t)iw * (size_t)ih * 4u);
+        CHECK(shadow != NULL && normed != NULL, "6c-2: alloc spine-shadow page");
+        if (shadow && normed) {
+            for (uint32_t y = 0u; y < ih; y++) {
+                uint8_t *row = shadow + (size_t)y * iw * 4u;
+                for (uint32_t x = 0u; x < iw; x++) {
+                    /* Strong book-spine shadow on left (105) brightening to lamp on right (246) */
+                    const float t = (float)x / (float)(iw - 1u);
+                    const uint8_t bgv = (uint8_t)(105.0f + 141.0f * t);
+                    row[x * 4u + 0u] = bgv;
+                    row[x * 4u + 1u] = (uint8_t)(bgv > 4u ? bgv - 3u : bgv);
+                    row[x * 4u + 2u] = (uint8_t)(bgv > 10u ? bgv - 8u : bgv);
+                    row[x * 4u + 3u] = 255u;
+                }
+            }
+            /* Add delicate 3px dark Harakat strokes on BOTH shadowed spine (x=80) & bright side (x=540) */
+            fill_rgba_rect(shadow, iw, ih, 80u,  300u, 110u, 303u, 14u, 14u, 14u);
+            fill_rgba_rect(shadow, iw, ih, 540u, 300u, 570u, 303u, 22u, 22u, 22u);
+
+            const uint8_t left_paper_before  = shadow[(400u * iw + 40u) * 4u];
+            const uint8_t right_paper_before = shadow[(400u * iw + 600u) * 4u];
+            CHECK((int)right_paper_before - (int)left_paper_before > 100,
+                  "6c-2: synthetic spine shadow spans > 100 gray levels before normalization");
+
+            CHECK(q4_vlocr_normalize_illumination_rgba(shadow, iw, ih, normed) == Q4_VLOCR_OK,
+                  "6c-2: normalize_illumination_rgba succeeds");
+            const uint8_t left_paper_after  = normed[(400u * iw + 40u) * 4u];
+            const uint8_t right_paper_after = normed[(400u * iw + 600u) * 4u];
+            const uint8_t left_ink_after    = normed[(301u * iw + 95u) * 4u];
+            const uint8_t right_ink_after   = normed[(301u * iw + 555u) * 4u];
+            CHECK(abs((int)right_paper_after - (int)left_paper_after) < 18 &&
+                  left_paper_after >= 225u && right_paper_after >= 225u,
+                  "6c-2: book-spine shadow flattened to uniform warm-white paper (< 18 gray span)");
+            CHECK(left_ink_after < 80u && right_ink_after < 80u,
+                  "6c-2: delicate 3px Harakat strokes preserved sharply on BOTH shadowed & bright sides");
+            free(shadow);
+            free(normed);
+        }
+
+        /* 6c-3: +2.5 deg & -2.5 deg skew estimation + combined tilted/bordered/shadowed 15-line recovery! */
+        const uint32_t kw = 960u, kh = 1600u;
+        uint8_t *upright = (uint8_t *)malloc((size_t)kw * (size_t)kh * 4u);
+        uint8_t *tilted  = (uint8_t *)malloc((size_t)kw * (size_t)kh * 4u);
+        CHECK(upright != NULL && tilted != NULL, "6c-3: alloc 960x1600 deskew test page");
+        if (upright && tilted) {
+            fill_rgba_rect(upright, kw, kh, 0u, 0u, kw, kh, 245u, 242u, 236u);
+            for (uint32_t i = 0u; i < 15u; i++) {
+                const uint32_t y0 = 110u + i * 94u;
+                for (uint32_t x = 140u; x < 820u; x += 56u) {
+                    const uint32_t x1 = (x + 42u < 820u) ? (x + 42u) : 820u;
+                    fill_rgba_rect(upright, kw, kh, x, y0, x1, y0 + 36u, 22u, 22u, 22u);
+                    /* Floating 7px diacritic satellite above line */
+                    fill_rgba_rect(upright, kw, kh, x + 8u, y0 - 13u, x + 24u, y0 - 6u, 26u, 26u, 26u);
+                }
+            }
+
+            float deg0 = 99.0f, deg_pos = 0.0f, deg_neg = 0.0f;
+            CHECK(q4_vlocr_estimate_skew_deg(upright, kw, kh, 5.0f, &deg0) == Q4_VLOCR_OK &&
+                  fabsf(deg0) < 0.01f,
+                  "6c-3: upright scan estimates exact 0.0 deg (no spurious rotation)");
+
+            tilt_synthetic_page(upright, kw, kh, 2.5f, 245u, 242u, 236u, tilted);
+            CHECK(q4_vlocr_estimate_skew_deg(tilted, kw, kh, 5.0f, &deg_pos) == Q4_VLOCR_OK &&
+                  fabsf(deg_pos - 2.5f) <= 0.35f,
+                  "6c-3: +2.5 deg tilted Mushaf photo recovered within +/-0.35 deg");
+
+            tilt_synthetic_page(upright, kw, kh, -2.5f, 245u, 242u, 236u, tilted);
+            CHECK(q4_vlocr_estimate_skew_deg(tilted, kw, kh, 5.0f, &deg_neg) == Q4_VLOCR_OK &&
+                  fabsf(deg_neg - (-2.5f)) <= 0.35f,
+                  "6c-3: -2.5 deg tilted Mushaf photo recovered within +/-0.35 deg");
+
+            /* Combined smartphone torture test: dark desk + +2.5 deg tilt + spine shadow + 15 lines! */
+            const uint32_t fw = 1120u, fh = 1800u;
+            uint8_t *phone = (uint8_t *)malloc((size_t)fw * (size_t)fh * 4u);
+            if (phone) {
+                tilt_synthetic_page(upright, kw, kh, 2.5f, 245u, 242u, 236u, tilted);
+                fill_rgba_rect(phone, fw, fh, 0u, 0u, fw, fh, 28u, 24u, 20u); /* dark desk */
+                for (uint32_t y = 0u; y < kh; y++) {
+                    const uint8_t *sr = tilted + (size_t)y * kw * 4u;
+                    uint8_t *dr = phone + ((size_t)(y + 100u) * fw + 80u) * 4u;
+                    for (uint32_t x = 0u; x < kw; x++) {
+                        /* Apply strong left-spine shadow darkening factor 0.55..1.0 */
+                        const float shad = 0.55f + 0.45f * ((float)x / (float)(kw - 1u));
+                        dr[x * 4u + 0u] = (uint8_t)((float)sr[x * 4u + 0u] * shad);
+                        dr[x * 4u + 1u] = (uint8_t)((float)sr[x * 4u + 1u] * shad);
+                        dr[x * 4u + 2u] = (uint8_t)((float)sr[x * 4u + 2u] * shad);
+                        dr[x * 4u + 3u] = 255u;
+                    }
+                }
+                q4_vlocr_mushaf_plan_t pplan;
+                CHECK(q4_vlocr_mushaf_preprocess_rgba(phone, fw, fh, 1048576u, 786432u, NULL, &pplan) == Q4_VLOCR_OK,
+                      "6c-3: combined smartphone Mushaf preprocess succeeds");
+                CHECK(pplan.was_page_cropped &&
+                      fabsf(pplan.skew_angle_deg - 2.5f) <= 0.45f &&
+                      pplan.illum_normalized &&
+                      pplan.illum_span_after < pplan.illum_span_before * 0.45f &&
+                      pplan.n_lines == 15u &&
+                      pplan.triggered_tiling &&
+                      pplan.n_strips == 4u &&
+                      pplan.strips[0].est_diacritic_px >= 30.0f,
+                      "6c-3: combined dark-desk + 2.5deg tilt + spine-shadow recovers 15 lines & 4 strips >= 30px!");
+                q4_vlocr_mushaf_plan_free(&pplan);
+                free(phone);
+            }
+            free(upright);
+            free(tilted);
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 6d. Pure-C11 Anchored Arabic Uthmani Overlap Stitching Tests
+     *     (0 duplicated lines, 0 dropped words, keeps full Uthmani diacritics!)
+     * --------------------------------------------------------------------- */
+    {
+        /* 15 distinct authentic Uthmani Quran lines (Surah Al-Fatiha + Al-Baqarah 2:1-7) */
+        static const char *const L[15] = {
+            "\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 \xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x92\xD9\x85\xD9\x8E\xD9\xB0\xD9\x86\xD9\x90 \xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x90\xD9\x8A\xD9\x85\xD9\x90 \xDB\x9D\xD9\xA1",
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F \xD9\x84\xD9\x90\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 \xD8\xB1\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90 \xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E \xDB\x9D\xD9\xA2",
+            "\xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x92\xD9\x85\xD9\x8E\xD9\xB0\xD9\x86\xD9\x90 \xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x90\xD9\x8A\xD9\x85\xD9\x90 \xDB\x9D\xD9\xA3",
+            "\xD9\x85\xD9\x8E\xD9\xB0\xD9\x84\xD9\x90\xD9\x83\xD9\x90 \xD9\x8A\xD9\x8E\xD9\x88\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD8\xAF\xD9\x91\xD9\x90\xD9\x8A\xD9\x86\xD9\x90 \xDB\x9D\xD9\xA4",
+            "\xD8\xA5\xD9\x90\xD9\x8A\xD9\x91\xD9\x8E\xD8\xA7\xD9\x83\xD9\x8E \xD9\x86\xD9\x8E\xD8\xB9\xD9\x92\xD8\xA8\xD9\x8F\xD8\xAF\xD9\x8F \xD9\x88\xD9\x8E\xD8\xA5\xD9\x90\xD9\x8A\xD9\x91\xD9\x8E\xD8\xA7\xD9\x83\xD9\x8E \xD9\x86\xD9\x8E\xD8\xB3\xD9\x92\xD8\xAA\xD9\x8E\xD8\xB9\xD9\x90\xD9\x8A\xD9\x86\xD9\x8F \xDB\x9D\xD9\xA5",
+            "\xD9\xB1\xD9\x87\xD9\x92\xD8\xAF\xD9\x90\xD9\x86\xD9\x8E\xD8\xA7 \xD9\xB1\xD9\x84\xD8\xB5\xD9\x91\xD9\x90\xD8\xB1\xD9\x8E\xD9\xB0\xD8\xB7\xD9\x8E \xD9\xB1\xD9\x84\xD9\x92\xD9\x85\xD9\x8F\xD8\xB3\xD9\x92\xD8\xAA\xD9\x8E\xD9\x82\xD9\x90\xD9\x8A\xD9\x85\xD9\x8E \xDB\x9D\xD9\xA6",
+            "\xD8\xB5\xD9\x90\xD8\xB1\xD9\x8E\xD9\xB0\xD8\xB7\xD9\x8E \xD9\xB1\xD9\x84\xD9\x91\xD9\x8E\xD8\xB0\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E \xD8\xA3\xD9\x8E\xD9\x86\xD9\x92\xD8\xB9\xD9\x8E\xD9\x85\xD9\x92\xD8\xAA\xD9\x8E \xD8\xB9\xD9\x8E\xD9\x84\xD9\x8E\xD9\x8A\xD9\x92\xD9\x87\xD9\x90\xD9\x85\xD9\x92",
+            "\xD8\xBA\xD9\x8E\xD9\x8A\xD9\x92\xD8\xB1\xD9\x90 \xD9\xB1\xD9\x84\xD9\x92\xD9\x85\xD9\x8E\xD8\xBA\xD9\x92\xD8\xB6\xD9\x8F\xD9\x88\xD8\xA8\xD9\x90 \xD8\xB9\xD9\x8E\xD9\x84\xD9\x8E\xD9\x8A\xD9\x92\xD9\x87\xD9\x90\xD9\x85\xD9\x92 \xD9\x88\xD9\x8E\xD9\x84\xD9\x8E\xD8\xA7 \xD9\xB1\xD9\x84\xD8\xB6\xD9\x91\xD9\x8E\xD8\xA7\xD9\x93\xD9\x84\xD9\x91\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E \xDB\x9D\xD9\xA7",
+            "\xD8\xB0\xD9\x8E\xD9\xB0\xD9\x84\xD9\x90\xD9\x83\xD9\x8E \xD9\xB1\xD9\x84\xD9\x92\xD9\x83\xD9\x90\xD8\xAA\xD9\x8E\xD9\xB0\xD8\xA8\xD9\x8F \xD9\x84\xD9\x8E\xD8\xA7 \xD8\xB1\xD9\x8E\xD9\x8A\xD9\x92\xD8\xA8\xD9\x8E\xDB\x9B \xD9\x81\xD9\x90\xD9\x8A\xD9\x87\xD9\x90\xDB\x9B \xD9\x87\xD9\x8F\xD8\xAF\xD9\x8B\xD9\x89 \xD9\x84\xD9\x91\xD9\x90\xD9\x84\xD9\x92\xD9\x85\xD9\x8F\xD8\xAA\xD9\x91\xD9\x8E\xD9\x82\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E \xDB\x9D\xD9\xA2",
+            "\xD9\xB1\xD9\x84\xD9\x91\xD9\x8E\xD8\xB0\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E \xD9\x8A\xD9\x8F\xD8\xA4\xD9\x92\xD9\x85\xD9\x90\xD9\x86\xD9\x8F\xD9\x88\xD9\x86\xD9\x8E \xD8\xA8\xD9\x90\xD9\xB1\xD9\x84\xD9\x92\xD8\xBA\xD9\x8E\xD9\x8A\xD9\x92\xD8\xA8\xD9\x90 \xD9\x88\xD9\x8E\xD9\x8A\xD9\x8F\xD9\x82\xD9\x90\xD9\x8A\xD9\x85\xD9\x8F\xD9\x88\xD9\x86\xD9\x8E \xD9\xB1\xD9\x84\xD8\xB5\xD9\x91\xD9\x8E\xD9\x84\xD9\x8E\xD9\x88\xD9\xB0\xD8\xA9\xD9\x8E",
+            "\xD9\x88\xD9\x8E\xD9\x85\xD9\x90\xD9\x85\xD9\x91\xD9\x8E\xD8\xA7 \xD8\xB1\xD9\x8E\xD8\xB2\xD9\x8E\xD9\x82\xD9\x92\xD9\x86\xD9\x8E\xD9\xB0\xD9\x87\xD9\x8F\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8F\xD9\x86\xD9\x81\xD9\x90\xD9\x82\xD9\x8F\xD9\x88\xD9\x86\xD9\x8E \xDB\x9D\xD9\xA3",
+            "\xD9\x88\xD9\x8E\xD9\xB1\xD9\x84\xD9\x91\xD9\x8E\xD8\xB0\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E \xD9\x8A\xD9\x8F\xD8\xA4\xD9\x92\xD9\x85\xD9\x90\xD9\x86\xD9\x8F\xD9\x88\xD9\x86\xD9\x8E \xD8\xA8\xD9\x90\xD9\x85\xD9\x8E\xD8\xA7\xD9\x93 \xD8\xA3\xD9\x8F\xD9\x86\xD8\xB2\xD9\x90\xD9\x84\xD9\x8E \xD8\xA5\xD9\x90\xD9\x84\xD9\x8E\xD9\x8A\xD9\x92\xD9\x83\xD9\x8E",
+            "\xD9\x88\xD9\x8E\xD9\x85\xD9\x8E\xD8\xA7\xD9\x93 \xD8\xA3\xD9\x8F\xD9\x86\xD8\xB2\xD9\x90\xD9\x84\xD9\x8E \xD9\x85\xD9\x90\xD9\x86 \xD9\x82\xD9\x8E\xD8\xA8\xD9\x92\xD9\x84\xD9\x90\xD9\x83\xD9\x8E \xD9\x88\xD9\x8E\xD8\xA8\xD9\x90\xD9\xB1\xD9\x84\xD9\x92\xD8\xA1\xD9\x8E\xD8\xA7\xD8\xAE\xD9\x90\xD8\xB1\xD9\x8E\xD8\xA9\xD9\x90 \xD9\x87\xD9\x8F\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8F\xD9\x88\xD9\x82\xD9\x90\xD9\x86\xD9\x8F\xD9\x88\xD9\x86\xD9\x8E \xDB\x9D\xD9\xA4",
+            "\xD8\xA3\xD9\x8F\xD9\x88\xD9\x84\xD9\x8E\xD9\xB0\xD9\x93\xD8\xA6\xD9\x90\xD9\x83\xD9\x8E \xD8\xB9\xD9\x8E\xD9\x84\xD9\x8E\xD9\x89\xD9\xB0 \xD9\x87\xD9\x8F\xD8\xAF\xD9\x8B\xD9\x89 \xD9\x85\xD9\x91\xD9\x90\xD9\x86 \xD8\xB1\xD9\x91\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90\xD9\x87\xD9\x90\xD9\x85\xD9\x92\xDB\x96",
+            "\xD9\x88\xD9\x8E\xD8\xA3\xD9\x8F\xD9\x88\xD9\x84\xD9\x8E\xD9\xB0\xD9\x93\xD8\xA6\xD9\x90\xD9\x83\xD9\x8E \xD9\x87\xD9\x8F\xD9\x85\xD9\x8F \xD9\xB1\xD9\x84\xD9\x92\xD9\x85\xD9\x8F\xD9\x81\xD9\x92\xD9\x84\xD9\x90\xD8\xAD\xD9\x8F\xD9\x88\xD9\x86\xD9\x8E \xDB\x9D\xD9\xA5"
+        };
+        /* Intentionally diacritic-degraded boundary copies (simulating edge-cropped Harakat loss) */
+        const char *L4_degraded = "\xD8\xA7\xD9\x8A\xD8\xA7\xD9\x83 \xD9\x86\xD8\xB9\xD8\xA8\xD8\xAF \xD9\x88\xD8\xA7\xD9\x8A\xD8\xA7\xD9\x83 \xD9\x86\xD8\xB3\xD8\xAA\xD8\xB9\xD9\x8A\xD9\x86 \xDB\x9D\xD9\xA5";
+        const char *L8_degraded = "\xD8\xB0\xD9\x84\xD9\x83 \xD8\xA7\xD9\x84\xD9\x83\xD8\xAA\xD8\xA8 \xD9\x84\xD8\xA7 \xD8\xB1\xD9\x8A\xD8\xA8 \xD9\x81\xD9\x8A\xD9\x87 \xD9\x87\xD8\xAF\xD9\x89 \xD9\x84\xD9\x84\xD9\x85\xD8\xAA\xD9\x82\xD9\x8A\xD9\x86 \xDB\x9D\xD9\xA2";
+
+        char s0[1024], s1[1024], s2[1024], s3[1024], expected[4096];
+        snprintf(s0, sizeof(s0), "```arabic\n%s\n%s\n%s\n%s\n%s\n```", L[0], L[1], L[2], L[3], L4_degraded);
+        snprintf(s1, sizeof(s1), "%s\n%s\n%s\n%s\n%s", L[4], L[5], L[6], L[7], L[8]);
+        snprintf(s2, sizeof(s2), "%s\n%s\n%s\n%s\n%s", L8_degraded, L[9], L[10], L[11], L[12]);
+        snprintf(s3, sizeof(s3), "%s\n%s\n%s", L[12], L[13], L[14]);
+        const char *footer = "\xD9\xA4\xD9\xA3"; /* standalone Arabic page number "٤٣" */
+
+        expected[0] = '\0';
+        size_t epos = 0u;
+        for (int i = 0; i < 15; i++) {
+            epos += (size_t)snprintf(expected + epos, sizeof(expected) - epos,
+                                     "%s%s", (i > 0) ? "\n" : "", L[i]);
+        }
+
+        const char *strips_6[6] = { s0, NULL, s1, s2, s3, footer };
+        char *stitched = NULL;
+        CHECK(q4_vlocr_stitch_strip_texts(strips_6, 6u, NULL, &stitched) == Q4_VLOCR_OK && stitched != NULL,
+              "6d-1: stitch 4 overlapping 5-line strips + NULL + page-number footer");
+        if (stitched) {
+            CHECK(count_nonempty_lines(stitched) == 15u,
+                  "6d-1: exact 15 stitched lines (0 duplicated boundary lines, 0 dropped lines!)");
+            CHECK(strcmp(stitched, expected) == 0,
+                  "6d-1: 100% byte-for-byte canonical Uthmani match (degraded edge lines upgraded from interior!)");
+            free(stitched);
+        }
+
+        /* 6d-2: Continuous single-paragraph VLM output with +/-1 ayah-rosette drift & anchored word overlap */
+        char p0[1024], p1[1024];
+        /* p0 omits nothing; p1 overlaps L[1]+L[2] with L[1]'s ayah rosette omitted and richer diacritics on L[2] */
+        const char *L2_degraded = "\xD8\xA7\xD9\x84\xD8\xB1\xD8\xAD\xD9\x85\xD9\x86 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xAD\xD9\x8A\xD9\x85 \xDB\x9D\xD9\xA3";
+        snprintf(p0, sizeof(p0), "%s %s %s", L[0], L[1], L2_degraded);
+        snprintf(p1, sizeof(p1),
+                 "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F "
+                 "\xD9\x84\xD9\x90\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+                 "\xD8\xB1\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90 "
+                 "\xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E "
+                 "%s %s %s",
+                 L[2], L[3], L[4]);
+        const char *pstrips[2] = { p0, p1 };
+        char *pstitched = NULL;
+        CHECK(q4_vlocr_stitch_strip_texts(pstrips, 2u, NULL, &pstitched) == Q4_VLOCR_OK && pstitched != NULL,
+              "6d-2: continuous-paragraph anchored word-overlap stitch succeeds");
+        if (pstitched) {
+            CHECK(count_substr_occurrences(pstitched, "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F") == 1u &&
+                  count_substr_occurrences(pstitched, "\xD9\x85\xD9\x8E\xD9\xB0\xD9\x84\xD9\x90\xD9\x83\xD9\x90") == 1u &&
+                  count_substr_occurrences(pstitched, "\xDB\x9D\xD9\xA3") == 1u &&
+                  strstr(pstitched, L[2]) != NULL &&
+                  strstr(pstitched, L[0]) != NULL &&
+                  strstr(pstitched, L[4]) != NULL,
+                  "6d-2: 0 duplicated words, 0 dropped words, ayah rosette ۝٣ exact x1, full Uthmani diacritics kept!");
+            free(pstitched);
+        }
+
+        /* 6d-3: Ayah rosette cut off at bottom edge of strip 0 must be preserved from strip 1 */
+        const char *r0 = "\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+                         "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F \xD9\x84\xD9\x90\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+                         "\xD8\xB1\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90 \xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E";
+        const char *r1 = "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F \xD9\x84\xD9\x90\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+                         "\xD8\xB1\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90 \xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E "
+                         "\xDB\x9D\xD9\xA2 \xD9\x85\xD9\x8E\xD9\xB0\xD9\x84\xD9\x90\xD9\x83\xD9\x90 \xD9\x8A\xD9\x8E\xD9\x88\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD8\xAF\xD9\x91\xD9\x90\xD9\x8A\xD9\x86\xD9\x90";
+        const char *rstrips[2] = { r0, r1 };
+        char *rstitched = NULL;
+        CHECK(q4_vlocr_stitch_strip_texts(rstrips, 2u, NULL, &rstitched) == Q4_VLOCR_OK && rstitched != NULL,
+              "6d-3: edge-clipped ayah rosette stitch succeeds");
+        if (rstitched) {
+            CHECK(count_substr_occurrences(rstitched, "\xDB\x9D\xD9\xA2") == 1u &&
+                  count_substr_occurrences(rstitched, "\xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E") == 1u,
+                  "6d-3: edge-clipped ayah rosette ۝٢ preserved cleanly with 0 duplicated words");
+            free(rstitched);
+        }
+
+        /* 6d-4: Live end-to-end q4_vlocr_recognize_tiled_rgba on 160x320 15-line Mushaf page
+         *       (exercises full >= 128x128 C11 MushafStripTiler + anchored stitcher live!) */
+        char mpath[128];
+        snprintf(mpath, sizeof(mpath), "/tmp/test_vlocr_mushaf_e2e_%ld.q4vo", (long)getpid());
+        CHECK(write_synthetic_q4vo_ex(mpath, 26u, Q4_VLOCR_NUQTA_08B_GQA_MASK,
+                                      Q4_VLOCR_QT_W4_G64, true, true, 9042u) == 0,
+              "6d-4: write 26L Uthmani Nuqta .q4vo for live Mushaf pipeline test");
+        q4_vlocr_opts_t vopts;
+        q4_vlocr_opts_default(&vopts);
+        vopts.num_threads         = 2u;
+        vopts.max_context_len     = 128u;
+        vopts.override_min_pixels = true;
+        vopts.img_min_pixels      = 64u;
+        vopts.img_max_pixels      = 512u;
+        q4_vlocr_engine_t *meng = NULL;
+        CHECK(q4_vlocr_open(mpath, &vopts, &meng) == Q4_VLOCR_OK && meng != NULL,
+              "6d-4: open 26L Uthmani Nuqta engine");
+        if (meng) {
+            const uint32_t ew = 160u, eh = 320u;
+            uint8_t *epage = (uint8_t *)malloc((size_t)ew * (size_t)eh * 4u);
+            if (epage) {
+                fill_rgba_rect(epage, ew, eh, 0u, 0u, ew, eh, 246u, 244u, 238u);
+                for (uint32_t i = 0u; i < 12u; i++) {
+                    const uint32_t y0 = 16u + i * 24u;
+                    fill_rgba_rect(epage, ew, eh, 24u, y0, 136u, y0 + 12u, 22u, 22u, 22u);
+                }
+                q4_vlocr_gen_opts_t go;
+                q4_vlocr_gen_opts_default(&go);
+                go.max_new_tokens = 4u;
+                q4_vlocr_result_t eres;
+                stream_acc_t eacc;
+                memset(&eacc, 0, sizeof(eacc));
+                eacc.all_valid_utf8 = true;
+                CHECK(q4_vlocr_recognize_tiled_rgba(meng, epage, ew, eh, NULL,
+                                                    NULL, 0u, NULL, 0u, &go,
+                                                    test_stream_cb, &eacc, &eres) == Q4_VLOCR_OK,
+                      "6d-4: live recognize_tiled_rgba runs full >=128x128 Mushaf pipeline");
+                CHECK(eres.stats.n_strips >= 2u &&
+                      eres.stats.vit_mapped_bytes == 0ULL &&
+                      eres.stats.vit_unmap_count == eres.stats.n_strips &&
+                      eacc.all_valid_utf8 &&
+                      strcmp(eacc.buf, eres.text) == 0,
+                      "6d-4: live Mushaf pipeline tiled >=2 strips, 0B ViT resident, streamed UTF-8 == res.text");
+                q4_vlocr_result_free(&eres);
+                free(epage);
+            }
+            q4_vlocr_close(meng);
+        }
+        (void)remove(mpath);
+    }
+
+    /* ---------------------------------------------------------------------
+     * 6e. Adversarial Corrupt UTF-8, Huge Strings, Tiny & Huge Image Fail-Closed
+     * --------------------------------------------------------------------- */
+    {
+        /* Corrupt UTF-8 sequences: truncated multibyte, overlong 2B, UTF-16 surrogate, >U+10FFFF */
+        static const char bad_utf8_1[] = { (char)0xC0, (char)0xAF, (char)0xED, (char)0xA0, (char)0x80, (char)0xF4, (char)0x90, (char)0x80, (char)0x80, (char)0xE0, '\0' };
+        static const char bad_utf8_2[] = { (char)0xFF, (char)0xFE, (char)0x80, 'a', 'b', 'c', (char)0xD8, '\0' };
+        const char *bad_arr[3] = { bad_utf8_1, bad_utf8_2, "" };
+        char *bout = NULL;
+        CHECK(q4_vlocr_stitch_strip_texts(bad_arr, 3u, NULL, &bout) == Q4_VLOCR_OK && bout != NULL,
+              "6e: stitcher handles corrupt/overlong/surrogate/truncated UTF-8 safely without OOB");
+        free(bout);
+
+        /* NULL & empty stitcher fail-closed checks */
+        CHECK(q4_vlocr_stitch_strip_texts(NULL, 1u, NULL, &bout) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_stitch_strip_texts(bad_arr, 1u, NULL, NULL) == Q4_VLOCR_ERR_ARG,
+              "6e: stitcher rejects NULL args fail-closed");
+        CHECK(q4_vlocr_stitch_strip_texts(NULL, 0u, NULL, &bout) == Q4_VLOCR_OK &&
+              bout != NULL && bout[0] == '\0',
+              "6e: stitcher returns empty string for 0 strips");
+        free(bout);
+
+        /* Oversized > 4096-byte Arabic strip stress test (exercises bounded 2048-cp DP cap) */
+        const size_t big_sz = 5000u;
+        char *big_a = (char *)malloc(big_sz + 1u);
+        char *big_b = (char *)malloc(big_sz + 1u);
+        if (big_a && big_b) {
+            size_t pos = 0u;
+            while (pos + 8u < big_sz) {
+                memcpy(big_a + pos, "\xD8\xA8\xD9\x90\xD8\xB3 ", 7u);
+                pos += 7u;
+            }
+            big_a[pos] = '\0';
+            memcpy(big_b, big_a, pos + 1u);
+            const char *big_arr[2] = { big_a, big_b };
+            char *big_out = NULL;
+            CHECK(q4_vlocr_stitch_strip_texts(big_arr, 2u, NULL, &big_out) == Q4_VLOCR_OK && big_out != NULL,
+                  "6e: oversized >4KB Arabic strips stitch safely within bounded DP memory");
+            free(big_out);
+        }
+        free(big_a);
+        free(big_b);
+
+        /* Fail-closed invalid / huge image dims (> 8192 or > 32M pixels) & NULL pointers */
+        uint8_t dummy_px[64];
+        memset(dummy_px, 240, sizeof(dummy_px));
+        q4_vlocr_rect_t rect;
+        bool cropped = false;
+        float deg = 0.0f;
+        q4_vlocr_line_band_t lband[4];
+        uint32_t nl = 0u;
+        q4_vlocr_mushaf_plan_t plan;
+
+        CHECK(q4_vlocr_detect_page_crop(NULL, 100u, 100u, &rect, &cropped) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_detect_page_crop(dummy_px, 0u, 100u, &rect, &cropped) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_detect_page_crop(dummy_px, 8193u, 100u, &rect, &cropped) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_detect_page_crop(dummy_px, 8192u, 8192u, &rect, &cropped) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_estimate_skew_deg(dummy_px, 8192u, 8192u, 5.0f, &deg) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_normalize_illumination_rgba(dummy_px, 0u, 10u, dummy_px) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_detect_mushaf_lines(dummy_px, 8192u, 8192u, lband, 4u, &nl, NULL, NULL, NULL) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_mushaf_preprocess_rgba(NULL, 100u, 100u, 0u, 0u, NULL, &plan) == Q4_VLOCR_ERR_ARG &&
+              q4_vlocr_mushaf_preprocess_rgba(dummy_px, 8192u, 8192u, 0u, 0u, NULL, &plan) == Q4_VLOCR_ERR_ARG,
+              "6e: all Mushaf APIs reject NULL, zero, >8192 dim, and >32M pixel huge images fail-closed");
+
+        /* Tiny & degenerate valid images: 1x1, 7x7, all-black, all-white, all-transparent */
+        const uint32_t tiny_dims[4][2] = { { 1u, 1u }, { 7u, 7u }, { 1u, 64u }, { 64u, 1u } };
+        for (int ti = 0; ti < 4; ti++) {
+            const uint32_t tw = tiny_dims[ti][0], th = tiny_dims[ti][1];
+            uint8_t *tbuf = (uint8_t *)calloc((size_t)tw * (size_t)th, 4u);
+            if (tbuf) {
+                CHECK(q4_vlocr_mushaf_preprocess_rgba(tbuf, tw, th, 1048576u, 786432u, NULL, &plan) == Q4_VLOCR_OK &&
+                      plan.n_strips == 1u && plan.strips[0].rgba != NULL,
+                      "6e: tiny/1px-wide/all-transparent degenerate image handled safely");
+                q4_vlocr_mushaf_plan_free(&plan);
+                free(tbuf);
+            }
+        }
+        /* All-black and all-white 128x128 pages */
+        uint8_t *uni = (uint8_t *)malloc(128u * 128u * 4u);
+        if (uni) {
+            memset(uni, 0, 128u * 128u * 4u);
+            for (size_t i = 0u; i < 128u * 128u; i++) uni[i * 4u + 3u] = 255u;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(uni, 128u, 128u, 1048576u, 786432u, NULL, &plan) == Q4_VLOCR_OK &&
+                  plan.n_strips == 1u && !plan.was_page_cropped,
+                  "6e: all-black 128x128 page handled cleanly with 0 crash/div-by-zero");
+            q4_vlocr_mushaf_plan_free(&plan);
+
+            memset(uni, 255, 128u * 128u * 4u);
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(uni, 128u, 128u, 1048576u, 786432u, NULL, &plan) == Q4_VLOCR_OK &&
+                  plan.n_strips == 1u && !plan.was_page_cropped && fabsf(plan.skew_angle_deg) < 0.01f,
+                  "6e: all-white 128x128 page handled cleanly with 0 skew & 1 strip");
+            q4_vlocr_mushaf_plan_free(&plan);
+            free(uni);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--eval-q4vo") == 0) {
         return run_eval_q4vo_cli(argv[2]);
@@ -948,6 +1561,7 @@ int main(int argc, char **argv) {
     test_malformed_and_fuzz();
     test_bbox_table_pdf_bridge();
     test_uthmani_quran_and_mushaf_tiling();
+    test_mushaf_tiler_and_anchored_stitcher();
     printf("VLOCR RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
