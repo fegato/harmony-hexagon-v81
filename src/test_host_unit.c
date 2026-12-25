@@ -35167,6 +35167,33 @@ static void test_v302_silicon_multimodal_twopass_and_adaptive_k(void) {
         for (int i = 0; i < 12; i++) k_ar_mid = q4_8gb_adapt_k_observe_al(&c_ar_al, 2.23, 39.8);
         CHECK(k_ar_step == 1u && k_ar_mid == 2u,
               "v302-adapt-k: low-AL Arabic Prose still steps down cleanly (AL=1.45->K=1, AL=2.23->K=2; preserves +53% win)");
+
+        /* 2E (#2080 CODE2800 regression): When adapt_8gb.ufs_spill_active is true on DFlash2/DFly2,
+         * legacy 12 GB q4_moe_spec_budget_max_k() MUST NOT clamp CODE2800 (cur_hit_pct=9.0%, AL=3.37)
+         * to K=2 before q4_8gb_adapt_k_cap_draft_n() governs dn cleanly! */
+        q4_moe_spec_budget_t mb12;
+        q4_moe_spec_budget_init(&mb12, true);
+        /* Seed realistic cold-miss unique experts/layer (> Q4_MOE_SPEC_U_MAX_12GB_DEF=19.0 at K=3,4)
+         * as observed live on SM8850 CODE2800 (triggers legacy max_b=2 -> dn=1 clamp if not bypassed). */
+        for (int s = 0; s < 8; s++) {
+            q4_moe_spec_budget_record(&mb12, 4u, 24.0, 40.0);
+            q4_moe_spec_budget_record(&mb12, 3u, 20.5, 32.0);
+        }
+        const uint32_t legacy_max_k    = q4_moe_spec_budget_max_k(&mb12, 9.0, 15234.8, false);
+        const q4_spec_mode_t code_mode = Q4_SPEC_DFLASH2;
+        const bool use_8gb_adapt_k     = (c_code.ufs_spill_active &&
+                                          (code_mode == Q4_SPEC_DFLASH2 || code_mode == Q4_SPEC_DFLY2));
+        uint32_t dn_code = 3u; /* default DFlash2 K=4 */
+        if (dn_code > 0u && !use_8gb_adapt_k) {
+            if (legacy_max_k <= 1u) dn_code = 0u;
+            else if (dn_code > legacy_max_k - 1u) dn_code = legacy_max_k - 1u;
+        }
+        if (use_8gb_adapt_k && dn_code > 0u) {
+            dn_code = q4_8gb_adapt_k_cap_draft_n(&c_code, 9.0, dn_code);
+        }
+        uint32_t dn_ar = q4_8gb_adapt_k_cap_draft_n(&c_ar_step, 30.3, 3u);
+        CHECK(legacy_max_k == 2u && dn_code == 3u && dn_ar == 0u,
+              "v302-adapt-k: #2080 bypasses legacy moe_budget K=2 clamp under 8GB UFS-spill (CODE2800 stays K=4, AR2800 steps to K=1)");
     }
 }
 

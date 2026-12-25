@@ -3846,13 +3846,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         uint32_t dn = 0;
         double cur_hit_pct = 0.0;
         double adapt_8gb_hit_pct = -1.0; /* < 0.0 = no telemetry; 0.0 = genuine 100% UFS miss */
-        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram ||
-             gp.draft_adaptive || adapt_8gb.ufs_spill_active) &&
+        const bool want_legacy_hit_pct = (gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec ||
+                                          may_ngram || gp.draft_adaptive);
+        if ((want_legacy_hit_pct || adapt_8gb.ufs_spill_active) &&
             q4_engine_ecache(eng)) {
             q4_expert_cache_stats_t ecs;
             q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
             if (ecs.turn_lookups > 0) {
-                cur_hit_pct       = (ecs.turn_hit_rate_pct > 0.0) ? ecs.turn_hit_rate_pct : 1e-6;
+                if (want_legacy_hit_pct) {
+                    cur_hit_pct = (ecs.turn_hit_rate_pct > 0.0) ? ecs.turn_hit_rate_pct : 1e-6;
+                }
                 adapt_8gb_hit_pct = ecs.turn_hit_rate_pct;
             }
             /* #1630 EG-A8 (unsloth#24543): Track recent per-step delta MoE cache hit rate for
@@ -4013,8 +4016,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (dn >= trem) dn = (trem > 1u) ? (trem - 1u) : 0u;
         }
         /* v2.0 M6: Lossless pre-verify MoE-Spec expert-union budget cap (only in auto/adaptive
-         * budget mode when live cache telemetry is present; never overrides explicit --draft-n). */
-        if (dn > 0u && gp.draft_n == 0 && cur_hit_pct > 0.0) {
+         * budget mode when live cache telemetry is present; never overrides explicit --draft-n
+         * or the dedicated 8 GB AL-gated UFS-spill adaptive-K controller below). */
+        const bool use_8gb_adapt_k = (adapt_8gb.ufs_spill_active &&
+                                      (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2));
+        if (dn > 0u && gp.draft_n == 0 && cur_hit_pct > 0.0 && !use_8gb_adapt_k) {
             const bool allow_k12 = (cur_mode == Q4_SPEC_NGRAM);
             uint32_t max_b = q4_moe_spec_budget_max_k(&moe_budget, cur_hit_pct,
                                                       init_sys.mem_total_mb, allow_k12);

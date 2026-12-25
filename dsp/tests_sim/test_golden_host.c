@@ -21904,13 +21904,17 @@ static int run_v7_dsp_multimodal_opt_unit(void) {
 typedef struct {
     int      fail_quiesce;
     uint32_t log_n;
-    uint32_t log[64]; /* 1=DCVS_ON, 2=CENG_ON, 3=HVX_ON, 4=HMX_ON, 5=RESUME,
-                       * 11=QUIESCE, 12=HMX_OFF, 13=HVX_OFF, 14=CENG_OFF, 15=DCVS_OFF, 16=LAT_RST */
+    uint32_t log[64]; /* 1=DCVS_ON, 2=CENG_ON, 3=HVX_PWR_ON, 4=HMX_PWR_ON, 5=RESUME, 6=HMX_CLK_ON,
+                       * 11=QUIESCE, 12=HMX_PWR_OFF, 13=HVX_PWR_OFF, 14=CENG_OFF, 15=DCVS_OFF,
+                       * 16=LAT_RST, 17=HMX_CLK_IDLE */
     int      hvx_votes;
     int      hmx_votes;
+    int      hmx_clk_turbo;
     int      ceng_votes;
     int      dcvs_votes;
     int      lat_votes;
+    uint32_t hvx_pwr_off_calls;
+    uint32_t hmx_pwr_off_calls;
     uint32_t last_lat_reset_us;
 } u_dcvs_mock_t;
 
@@ -21963,12 +21967,21 @@ static int32_t u_dcvs_hvx(void *ctx, int up) {
     u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
     u_dcvs_rec(k, up ? 3u : 13u);
     k->hvx_votes += up ? 1 : -1;
+    if (!up) k->hvx_pwr_off_calls++;
     return 0;
 }
 static int32_t u_dcvs_hmx(void *ctx, int up) {
     u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
     u_dcvs_rec(k, up ? 4u : 12u);
     k->hmx_votes += up ? 1 : -1;
+    if (up) k->hmx_clk_turbo = 1;
+    else { k->hmx_clk_turbo = 0; k->hmx_pwr_off_calls++; }
+    return 0;
+}
+static int32_t u_dcvs_hmx_clk(void *ctx, int turbo) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, turbo ? 6u : 17u);
+    k->hmx_clk_turbo = turbo ? 1 : 0;
     return 0;
 }
 
@@ -21976,7 +21989,8 @@ static int run_v302_cdsp_sleep_gdn_unit(void) {
     printf("\n=== [UNIT-V302] D1 CDSP Auto 2.0s Idle Deep-Sleep (q4_dcvs) + K5 GDN Precision ===\n");
     int fails = 0;
 
-    /* 1. Exact acquire/release ordering, 2.0s auto-idle timer, idempotency, race & vote balance */
+    /* 1. SM8850-safe acquire/release ordering (HVX/HMX power stays attached across sleep!),
+     *    Q4_OP_SET_POWER_MODE 0->1->2->1 transitions, 2.0s timer, idempotency & 1000x stress */
     {
         u_dcvs_mock_t mk;
         memset(&mk, 0, sizeof(mk));
@@ -21990,16 +22004,19 @@ static int run_v302_cdsp_sleep_gdn_unit(void) {
             .set_ceng_release    = u_dcvs_ceng_off,
             .set_hvx_power       = u_dcvs_hvx,
             .set_hmx_power       = u_dcvs_hmx,
+            .set_hmx_clock       = u_dcvs_hmx_clk,
         };
         q4_dcvs_mgr_t mgr;
         int ok = 1;
 
-        /* Init at t=1000us with default 2000 ms timeout -> exact order [1,2,3,4,5], balance==5 */
+        /* Init at t=1000us with default 2000 ms timeout -> exact order [1,2,3,4,5], balance==5, total==7 */
         if (q4_dcvs_init(&mgr, &ops, &mk, 0u, Q4_DCVS_DEFAULT_IDLE_TIMEOUT_MS, 1000ULL) != 0) ok = 0;
         if (mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
+            q4_dcvs_session_power_balance(&mgr) != 2u || q4_dcvs_total_vote_balance(&mgr) != 7u ||
+            q4_dcvs_should_exit_ring_loop(&mgr) != 0 ||
             mgr.dcvs_corner != Q4_DCVS_CORNER_MAX || mk.log_n != 5u ||
             mk.log[0] != 1u || mk.log[1] != 2u || mk.log[2] != 3u ||
-            mk.log[3] != 4u || mk.log[4] != 5u) ok = 0;
+            mk.log[3] != 4u || mk.log[4] != 5u || mk.hmx_clk_turbo != 1) ok = 0;
 
         /* Poll before 2.0s elapsed -> SLEEP_US clamped <= 250ms; at >= 2.0s -> ENTER_SLEEP */
         uint64_t slp = 0ULL;
@@ -22009,30 +22026,36 @@ static int run_v302_cdsp_sleep_gdn_unit(void) {
             slp != 50000ULL) ok = 0;
         if (q4_dcvs_poll_check(&mgr, 2001000ULL, &slp) != Q4_DCVS_POLL_ENTER_SLEEP) ok = 0;
 
-        /* Active inference blocks sleep safely */
+        /* Active inference blocks both auto-sleep and explicit Q4_OP_SET_POWER_MODE(0/2) safely */
         if (q4_dcvs_begin_active(&mgr, 2001000ULL) != 0 || mgr.active_cmds != 1u) ok = 0;
         if (q4_dcvs_poll_check(&mgr, 5000000ULL, &slp) != Q4_DCVS_POLL_PARK) ok = 0;
         if (q4_dcvs_enter_deep_sleep(&mgr, 5000000ULL, 0) != 1 ||
-            mgr.state != Q4_DCVS_STATE_ACTIVE || mgr.aborted_sleeps != 1u) ok = 0;
+            q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_DEEP_SLEEP, 5000000ULL) != 1 ||
+            q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_RELEASE_IDLE, 5000000ULL) != 1 ||
+            mgr.state != Q4_DCVS_STATE_ACTIVE || mgr.aborted_sleeps != 3u) ok = 0;
         if (q4_dcvs_end_active(&mgr, 5000000ULL) != 1 || mgr.active_cmds != 0u) ok = 0;
 
         /* Quiesce failure aborts sleep safely & resumes workers without releasing power */
         mk.fail_quiesce = 1;
         if (q4_dcvs_enter_deep_sleep(&mgr, 7000000ULL, 0) != 1 ||
             mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
-            mgr.aborted_sleeps != 2u) ok = 0;
+            mgr.aborted_sleeps != 4u) ok = 0;
         mk.fail_quiesce = 0;
 
-        /* Full deep-sleep release: exact order [11(QUIESCE),12(HMX_OFF),13(HVX_OFF),14(CENG_OFF),15(DCVS_OFF),16(LAT_RST)] */
+        /* SM8850-safe deep-sleep release: exact order [11(QUIESCE),17(HMX_CLK_IDLE),14(CENG_OFF),15(DCVS_OFF),16(LAT_RST)]
+         * STRICTLY preserves HVX & HMX session power (hvx_votes==1, hmx_votes==1, 0 power-off calls!) */
         mk.log_n = 0u;
         if (q4_dcvs_enter_deep_sleep(&mgr, 7000000ULL, 0) != 0 ||
             mgr.state != Q4_DCVS_STATE_DEEP_SLEEP || q4_dcvs_vote_balance(&mgr) != 0u ||
+            q4_dcvs_session_power_balance(&mgr) != 2u ||
+            q4_dcvs_should_exit_ring_loop(&mgr) != 1 ||
             mgr.dcvs_corner != Q4_DCVS_CORNER_DISABLE ||
-            mk.hvx_votes != 0 || mk.hmx_votes != 0 || mk.ceng_votes != 0 ||
-            mk.dcvs_votes != 0 || mk.lat_votes != 0 ||
+            mk.hvx_votes != 1 || mk.hmx_votes != 1 || mk.hmx_clk_turbo != 0 ||
+            mk.hvx_pwr_off_calls != 0u || mk.hmx_pwr_off_calls != 0u ||
+            mk.ceng_votes != 0 || mk.dcvs_votes != 0 || mk.lat_votes != 0 ||
             mk.last_lat_reset_us != Q4_DCVS_SLEEP_LATENCY_DEFAULT_US ||
-            mk.log_n != 6u || mk.log[0] != 11u || mk.log[1] != 12u || mk.log[2] != 13u ||
-            mk.log[3] != 14u || mk.log[4] != 15u || mk.log[5] != 16u) ok = 0;
+            mk.log_n != 5u || mk.log[0] != 11u || mk.log[1] != 17u ||
+            mk.log[2] != 14u || mk.log[3] != 15u || mk.log[4] != 16u) ok = 0;
 
         /* Watcher parks indefinitely while in DEEP_SLEEP (0 timer wakeups!) */
         if (q4_dcvs_poll_check(&mgr, 99000000ULL, &slp) != Q4_DCVS_POLL_PARK) ok = 0;
@@ -22042,35 +22065,55 @@ static int run_v302_cdsp_sleep_gdn_unit(void) {
         if (q4_dcvs_enter_deep_sleep(&mgr, 99000000ULL, 1) != 0 || mk.log_n != 0u ||
             mgr.explicit_releases != 1u || mgr.deep_sleep_entries != 1u) ok = 0;
 
-        /* Automatic lock-safe re-acquire on next inference command */
+        /* Automatic lock-safe re-acquire on next inference command:
+         * [1(DCVS_ON), 2(CENG_ON), 6(HMX_CLK_ON), 5(RESUME)] — 0 duplicate HVX/HMX power-up calls! */
         mk.log_n = 0u;
         if (q4_dcvs_begin_active(&mgr, 100000000ULL) != 0 ||
             mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
-            mgr.deep_sleep_wakeups != 1u || mk.log_n != 5u ||
-            mk.log[0] != 1u || mk.log[1] != 2u || mk.log[2] != 3u ||
-            mk.log[3] != 4u || mk.log[4] != 5u) ok = 0;
+            q4_dcvs_should_exit_ring_loop(&mgr) != 0 ||
+            mgr.deep_sleep_wakeups != 1u || mk.log_n != 4u ||
+            mk.log[0] != 1u || mk.log[1] != 2u || mk.log[2] != 6u || mk.log[3] != 5u ||
+            mk.hvx_votes != 1 || mk.hmx_votes != 1 || mk.hmx_clk_turbo != 1) ok = 0;
         (void)q4_dcvs_end_active(&mgr, 100001000ULL);
 
+        /* Q4_OP_SET_POWER_MODE explicit transition cycle: 0 (DEEP_SLEEP) -> 1 (TURBO) -> 2 (RELEASE_IDLE) -> 1 (TURBO) */
+        if (q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_DEEP_SLEEP, 100002000ULL) != 0 ||
+            mgr.state != Q4_DCVS_STATE_DEEP_SLEEP || q4_dcvs_vote_balance(&mgr) != 0u ||
+            q4_dcvs_should_exit_ring_loop(&mgr) != 1 || mk.hmx_clk_turbo != 0 ||
+            mk.hvx_votes != 1 || mk.hmx_votes != 1) ok = 0;
+        if (q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_TURBO, 100003000ULL) != 0 ||
+            mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
+            q4_dcvs_should_exit_ring_loop(&mgr) != 0 || mk.hmx_clk_turbo != 1) ok = 0;
+        if (q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_RELEASE_IDLE, 100004000ULL) != 0 ||
+            mgr.state != Q4_DCVS_STATE_DEEP_SLEEP || q4_dcvs_vote_balance(&mgr) != 0u ||
+            q4_dcvs_should_exit_ring_loop(&mgr) != 1 || mgr.explicit_releases != 2u) ok = 0;
+        if (q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_TURBO, 100005000ULL) != 0 ||
+            mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
+            q4_dcvs_should_exit_ring_loop(&mgr) != 0 || mk.hmx_clk_turbo != 1) ok = 0;
+
         /* NO_DCVS_LATENCY flag opt-out releases sticky latency vote immediately */
-        if (q4_dcvs_set_session_flags(&mgr, Q4_DSP_SFLAG_NO_DCVS_LATENCY, 100002000ULL) != 0 ||
+        if (q4_dcvs_set_session_flags(&mgr, Q4_DSP_SFLAG_NO_DCVS_LATENCY, 100006000ULL) != 0 ||
             mgr.dcvs_latency_voted != 0u || mk.lat_votes != 0 ||
             q4_dcvs_vote_balance(&mgr) != 4u) ok = 0;
 
-        /* 1,000 enter/wake stress cycles -> strictly 0 leaked votes */
+        /* 1,000 enter/wake stress cycles -> strictly 0 leaked votes & 0 HVX/HMX power-offs during session */
         for (uint32_t it = 0u; it < 1000u; it++) {
             uint64_t ts = 200000000ULL + (uint64_t)it * 3000000ULL;
             if (q4_dcvs_enter_deep_sleep(&mgr, ts, (it & 1u) ? 1 : 0) != 0) { ok = 0; break; }
             if (q4_dcvs_vote_balance(&mgr) != 0u ||
-                mk.hvx_votes != 0 || mk.hmx_votes != 0 || mk.ceng_votes != 0 || mk.dcvs_votes != 0) {
+                mk.hvx_votes != 1 || mk.hmx_votes != 1 || mk.hmx_clk_turbo != 0 ||
+                mk.ceng_votes != 0 || mk.dcvs_votes != 0) {
                 ok = 0; break;
             }
             if (q4_dcvs_begin_active(&mgr, ts + 50000ULL) != 0) { ok = 0; break; }
             if (q4_dcvs_vote_balance(&mgr) != 4u ||
-                mk.hvx_votes != 1 || mk.hmx_votes != 1 || mk.ceng_votes != 1 || mk.dcvs_votes != 1) {
+                mk.hvx_votes != 1 || mk.hmx_votes != 1 || mk.hmx_clk_turbo != 1 ||
+                mk.ceng_votes != 1 || mk.dcvs_votes != 1) {
                 ok = 0; break;
             }
             (void)q4_dcvs_end_active(&mgr, ts + 60000ULL);
         }
+        if (mk.hvx_pwr_off_calls != 0u || mk.hmx_pwr_off_calls != 0u) ok = 0;
 
         /* Dynamic idle timeout = 0 disables auto watcher; >MAX clamps cleanly */
         q4_dcvs_set_idle_timeout_ms(&mgr, 0u, 9000000000ULL);
@@ -22078,15 +22121,29 @@ static int run_v302_cdsp_sleep_gdn_unit(void) {
         q4_dcvs_set_idle_timeout_ms(&mgr, 99999999u, 9000000000ULL);
         if (mgr.idle_timeout_ms != Q4_DCVS_MAX_IDLE_TIMEOUT_MS) ok = 0;
 
-        /* Shutdown while ACTIVE releases ALL votes cleanly (0 leaks) */
+        /* Shutdown while ACTIVE (post-VTCM-release) releases ALL active + session HVX/HMX votes cleanly */
         q4_dcvs_shutdown(&mgr);
         if (mgr.state != Q4_DCVS_STATE_UNINIT || q4_dcvs_vote_balance(&mgr) != 0u ||
-            mk.hvx_votes != 0 || mk.hmx_votes != 0 || mk.ceng_votes != 0 ||
-            mk.dcvs_votes != 0 || mk.lat_votes != 0) ok = 0;
+            q4_dcvs_session_power_balance(&mgr) != 0u || q4_dcvs_total_vote_balance(&mgr) != 0u ||
+            mk.hvx_votes != 0 || mk.hmx_votes != 0 || mk.hmx_clk_turbo != 0 ||
+            mk.hvx_pwr_off_calls != 1u || mk.hmx_pwr_off_calls != 1u ||
+            mk.ceng_votes != 0 || mk.dcvs_votes != 0 || mk.lat_votes != 0) ok = 0;
 
-        printf("  [%s] D1 q4_dcvs auto-2s idle deep-sleep + 1000x stress (entries=%u wakes=%u leaks=%u)\n",
+        /* Shutdown while ALREADY in DEEP_SLEEP still releases session-lifetime HVX/HMX power cleanly */
+        u_dcvs_mock_t mk2;
+        memset(&mk2, 0, sizeof(mk2));
+        q4_dcvs_mgr_t mgr2;
+        if (q4_dcvs_init(&mgr2, &ops, &mk2, 0u, 2000u, 0ULL) != 0 ||
+            q4_dcvs_set_power_mode(&mgr2, Q4_POWER_MODE_DEEP_SLEEP, 1000ULL) != 0 ||
+            q4_dcvs_vote_balance(&mgr2) != 0u || q4_dcvs_session_power_balance(&mgr2) != 2u) ok = 0;
+        q4_dcvs_shutdown(&mgr2);
+        if (mgr2.state != Q4_DCVS_STATE_UNINIT || q4_dcvs_total_vote_balance(&mgr2) != 0u ||
+            mk2.hvx_votes != 0 || mk2.hmx_votes != 0 ||
+            mk2.hvx_pwr_off_calls != 1u || mk2.hmx_pwr_off_calls != 1u) ok = 0;
+
+        printf("  [%s] D1 q4_dcvs SM8850-safe sleep + power_mode 0->1->2->1 + 1000x stress (entries=%u wakes=%u leaks=%u)\n",
                ok ? "PASS" : "FAIL", mgr.deep_sleep_entries, mgr.deep_sleep_wakeups,
-               q4_dcvs_vote_balance(&mgr));
+               q4_dcvs_total_vote_balance(&mgr));
         if (!ok) fails++;
     }
 
