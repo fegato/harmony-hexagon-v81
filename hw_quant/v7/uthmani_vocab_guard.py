@@ -154,7 +154,10 @@ def _extract_vocab_map(vocab_json_path: Path | None, tokenizer_json_path: Path |
         return {str(k): int(v) for k, v in raw.items()}
     if tokenizer_json_path is not None and tokenizer_json_path.is_file():
         tj = json.loads(tokenizer_json_path.read_text(encoding="utf-8"))
-        vmap = tj.get("model", {}).get("vocab", {})
+        model_obj = tj.get("model") if isinstance(tj, Mapping) else None
+        vmap = model_obj.get("vocab") if isinstance(model_obj, Mapping) else None
+        if not isinstance(vmap, Mapping) or not vmap:
+            raise ValueError(f"tokenizer.json lacks a dict model.vocab mapping: {tokenizer_json_path}")
         return {str(k): int(v) for k, v in vmap.items()}
     raise FileNotFoundError("Provide either vocab_json_path or tokenizer_json_path")
 

@@ -328,6 +328,20 @@ class TestRepoHygiene(unittest.TestCase):
             self.assertEqual(meta["vocab_size"], 3)
             self.assertIn(2, meta["ctrl_ids"])
             self.assertEqual(uvg.main(["--tokenizer-json", str(tok_p), "--m-static", "3"]), 0)
+            # 7. Non-dict "model" metadata JSON MUST raise ValueError (not AttributeError)
+            bad_tok = Path(td) / "meta_tokenizer.json"
+            bad_tok.write_text(json.dumps({"model": "gpt2"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                uvg._extract_vocab_map(None, bad_tok)
+            with self.assertRaises(ValueError):
+                frv.load_vocab_metadata(None, tokenizer_json_path=bad_tok)
+        # 8. score_quran_comprehension MUST preserve Uthmani Maddah (U+0653) and Hamza above (U+0654) without NFC collapse
+        c_madd = bqt.score_quran_comprehension("كلمة لَا\u0653 فيها مد لازم", [{"id": "madd_mark", "any_of": ["\u0653"]}])
+        self.assertEqual(c_madd["score_pct"], 100.0)
+        self.assertTrue(c_madd["items"][0]["matched"])
+        c_hamza = bqt.score_quran_comprehension("ا\u0654", [{"id": "hamza_above", "any_of": ["\u0654"]}])
+        self.assertEqual(c_hamza["score_pct"], 100.0)
+        self.assertTrue(c_hamza["items"][0]["matched"])
 
 
 if __name__ == "__main__":

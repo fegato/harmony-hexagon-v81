@@ -194,7 +194,11 @@ def load_vocab_metadata(
         vocab_raw = json.loads(vocab_json_path.read_text(encoding="utf-8"))
     elif tokenizer_json_path is not None and tokenizer_json_path.is_file():
         tok_j_init = json.loads(tokenizer_json_path.read_text(encoding="utf-8"))
-        vocab_raw = dict(tok_j_init.get("model", {}).get("vocab", {}))
+        model_obj = tok_j_init.get("model") if isinstance(tok_j_init, dict) else None
+        vmap_obj = model_obj.get("vocab") if isinstance(model_obj, dict) else None
+        if not isinstance(vmap_obj, dict) or not vmap_obj:
+            raise ValueError(f"tokenizer.json lacks a dict model.vocab mapping: {tokenizer_json_path}")
+        vocab_raw = dict(vmap_obj)
     else:
         raise ValueError("Provide vocab_json_path or an existing tokenizer_json_path")
     id_to_raw: dict[int, str] = {int(v): str(k) for k, v in vocab_raw.items()}

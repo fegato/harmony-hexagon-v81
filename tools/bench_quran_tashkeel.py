@@ -357,14 +357,14 @@ def score_uthmani_ocr(reference: str, hypothesis: str) -> dict[str, Any]:
         rec = (exact_match / r_cnt) if r_cnt > 0 else None
         return {"ref": r_cnt, "hyp": h_cnt, "matched": exact_match, "recall": rec, "bounded_match": matched}
 
-    ref_nfc = unicodedata.normalize("NFC", ref_clean)
-    hyp_nfc = unicodedata.normalize("NFC", hyp_clean)
+    ref_canon = preserve_uthmani_canonical(ref_clean)
+    hyp_canon = preserve_uthmani_canonical(hyp_clean)
     uthmani_features = {
-        "dagger_alef_0670": _feature_stats(ref_nfc, hyp_nfc, [DAGGER_ALEF]),
-        "alef_wasla_0671": _feature_stats(ref_nfc, hyp_nfc, [ALEF_WASLA]),
-        "shadda_0651": _feature_stats(ref_nfc, hyp_nfc, [SHADDA]),
-        "small_waw_yeh_06e5_06e6": _feature_stats(ref_nfc, hyp_nfc, list(SMALL_HIGH_SILAH_SET)),
-        "waqf_marks_06d6_06dc": _feature_stats(ref_nfc, hyp_nfc, list(WAQF_MARKS_SET)),
+        "dagger_alef_0670": _feature_stats(ref_canon, hyp_canon, [DAGGER_ALEF]),
+        "alef_wasla_0671": _feature_stats(ref_canon, hyp_canon, [ALEF_WASLA]),
+        "shadda_0651": _feature_stats(ref_canon, hyp_canon, [SHADDA]),
+        "small_waw_yeh_06e5_06e6": _feature_stats(ref_canon, hyp_canon, list(SMALL_HIGH_SILAH_SET)),
+        "waqf_marks_06d6_06dc": _feature_stats(ref_canon, hyp_canon, list(WAQF_MARKS_SET)),
     }
 
     return {
@@ -398,7 +398,7 @@ def score_quran_comprehension(
     Checks normalized text (both diacritic-preserved AND diacritic-folded copies) so valid
     answers in Arabic or English receive exact transparent credit.
     """
-    raw = unicodedata.normalize("NFC", answer_text or "")
+    raw = preserve_uthmani_canonical(answer_text or "")
     folded = "".join(c for c in raw if not is_diacritic_or_combining(c) and c != TATWEEL)
     folded = folded.translate(_RELAXED_BASE_TRANS).lower()
     raw_low = raw.lower()
@@ -412,7 +412,7 @@ def score_quran_comprehension(
         cands = [str(x) for x in item.get("any_of", [])]
         hit = None
         for cand in cands:
-            c_raw = unicodedata.normalize("NFC", cand).lower()
+            c_raw = preserve_uthmani_canonical(cand).lower()
             c_fold = "".join(c for c in c_raw if not is_diacritic_or_combining(c) and c != TATWEEL).translate(_RELAXED_BASE_TRANS)
             if c_raw in raw_low or (c_fold and c_fold in folded):
                 hit = cand
