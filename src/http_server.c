@@ -20,6 +20,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_v8_orchestrator.h"
 #include "adpf_hint.h"
 #include "agent_pool.h"
 #include "visual_cache.h"
@@ -519,7 +520,10 @@ typedef struct chat_req {
     bool                  has_enable_thinking;
     bool                  enable_thinking;
     bool                  has_effort;
+    bool                  effort_auto;
     q4_think_effort_t     effort;
+    bool                  has_reflex_override;
+    bool                  reflex_override_val;
     bool                  preserve_thinking;
     q4_tool_def_t        *tools;
     size_t                n_tools;
@@ -1303,8 +1307,14 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                     char *v = j_parse_string(&c);
                     if (v) {
                         q4_think_effort_t ef;
-                        if (q4_think_from_str(v, &ef)) { r->effort = ef; r->has_effort = true; }
-                        else req_set_err(r, "Invalid reasoning_effort in chat_template_kwargs");
+                        if (strcasecmp(v, "auto") == 0) {
+                            r->effort_auto = true;
+                            r->has_effort  = false;
+                        } else if (q4_think_from_str(v, &ef)) {
+                            r->effort      = ef;
+                            r->has_effort  = true;
+                            r->effort_auto = false;
+                        } else req_set_err(r, "Invalid reasoning_effort in chat_template_kwargs");
                         free(v);
                     } else j_skip_value(&c, 2);
                 } else if (strcmp(ck, "thinking_budget") == 0 || strcmp(ck, "max_think_tokens") == 0) {
@@ -1415,9 +1425,21 @@ static bool parse_chat_req_ex(const char *body, size_t len,
             char *v = j_parse_string(&c);
             if (v) {
                 q4_think_effort_t ef;
-                if (q4_think_from_str(v, &ef)) { r->effort = ef; r->has_effort = true; }
-                else req_set_err(r, "Invalid reasoning_effort (use none|off|low|medium|high|xhigh)");
+                if (strcasecmp(v, "auto") == 0) {
+                    r->effort_auto = true;
+                    r->has_effort  = false;
+                } else if (q4_think_from_str(v, &ef)) {
+                    r->effort      = ef;
+                    r->has_effort  = true;
+                    r->effort_auto = false;
+                } else req_set_err(r, "Invalid reasoning_effort (use none|off|low|medium|high|xhigh|auto)");
                 free(v);
+            } else j_skip_value(&c, 1);
+        } else if (strcmp(key, "harmony_reflex_fastpath") == 0) {
+            bool b = false;
+            if (j_parse_bool(&c, &b)) {
+                r->has_reflex_override = true;
+                r->reflex_override_val = b;
             } else j_skip_value(&c, 1);
         } else if (strcmp(key, "spec_mode") == 0 || strcmp(key, "spec") == 0) {
             char *v = j_parse_string(&c);
@@ -1576,8 +1598,14 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                     char *rv = j_parse_string(&c);
                     if (rv) {
                         q4_think_effort_t ef;
-                        if (q4_think_from_str(rv, &ef)) { r->effort = ef; r->has_effort = true; }
-                        else req_set_err(r, "Invalid reasoning.effort");
+                        if (strcasecmp(rv, "auto") == 0) {
+                            r->effort_auto = true;
+                            r->has_effort  = false;
+                        } else if (q4_think_from_str(rv, &ef)) {
+                            r->effort      = ef;
+                            r->has_effort  = true;
+                            r->effort_auto = false;
+                        } else req_set_err(r, "Invalid reasoning.effort");
                         free(rv);
                     } else j_skip_value(&c, 2);
                 } else {
@@ -1675,13 +1703,21 @@ static bool parse_chat_req_ex(const char *body, size_t len,
     }
 
     /* Exact 15-entry THINKING_MAPPING (fixes F7: HTTP 400 on conflict, (true, unset)->high!) */
-    q4_think_effort_t eff_think = hcfg->default_think;
-    if (q4_resolve_thinking_controls(r->has_enable_thinking, r->enable_thinking,
-                                     r->has_effort, r->effort,
-                                     hcfg->default_think, &eff_think) != 0) {
-        req_set_err(r, "Conflicting enable_thinking and reasoning_effort parameters");
+    if (r->effort_auto) {
+        if (r->has_enable_thinking && !r->enable_thinking) {
+            req_set_err(r, "Conflicting enable_thinking and reasoning_effort parameters");
+        } else {
+            r->gp.think_effort = hcfg->default_think;
+        }
     } else {
-        r->gp.think_effort = eff_think;
+        q4_think_effort_t eff_think = hcfg->default_think;
+        if (q4_resolve_thinking_controls(r->has_enable_thinking, r->enable_thinking,
+                                         r->has_effort, r->effort,
+                                         hcfg->default_think, &eff_think) != 0) {
+            req_set_err(r, "Conflicting enable_thinking and reasoning_effort parameters");
+        } else {
+            r->gp.think_effort = eff_think;
+        }
     }
 
     /* BS-A2 (#616): Default 100% lossless SAM suffix DFlash2-skip ON when DFlash2 is active
@@ -1704,6 +1740,59 @@ static bool parse_chat_req_ex(const char *body, size_t len,
         }
     }
     free(sys_prepend);
+    if (r->effort_auto && !r->img_error && r->n_msgs > 0u) {
+        /* Resolve "reasoning_effort":"auto" statelessly via #190 fail-upward EN+AR router
+         * so both q4_http_parse_chat_controls() and live requests see native off|low|high|xhigh. */
+        const owned_msg_t *last_u = NULL;
+        uint32_t prior_user_turns = 0u;
+        bool has_tool_turn = false;
+        size_t prior_bytes = 0u;
+        for (size_t i = 0u; i < r->n_msgs; i++) {
+            const char *rl = r->msgs[i].role ? r->msgs[i].role : "";
+            if (strcmp(rl, "user") == 0) {
+                if (last_u) prior_user_turns++;
+                last_u = &r->msgs[i];
+            } else if (strcmp(rl, "tool") == 0) {
+                has_tool_turn = true;
+            }
+            if (r->msgs[i].content) prior_bytes += strlen(r->msgs[i].content);
+        }
+        sbuf_t ut = {0};
+        const char *up = NULL;
+        size_t uplen = 0u;
+        if (last_u) {
+            if (last_u->content && last_u->content[0]) {
+                up    = last_u->content;
+                uplen = strlen(up);
+            } else if (last_u->n_parts > 0u) {
+                for (size_t j = 0u; j < last_u->n_parts; j++) {
+                    if (last_u->parts[j].kind == Q4_PART_TEXT && last_u->parts[j].text_or_uri) {
+                        if (ut.len > 0u) sbuf_append(&ut, "\n", 1u);
+                        sbuf_puts(&ut, last_u->parts[j].text_or_uri);
+                    }
+                }
+                up    = ut.data;
+                uplen = ut.len;
+            }
+        }
+        q4_v8_effort_req_t ereq;
+        memset(&ereq, 0, sizeof(ereq));
+        ereq.user_prompt              = up;
+        ereq.user_prompt_len          = uplen;
+        ereq.n_tools                  = (uint32_t)r->n_tools;
+        ereq.n_images                 = (uint32_t)r->n_images;
+        ereq.n_videos                 = (uint32_t)r->n_videos;
+        ereq.context_tokens           = (uint32_t)(prior_bytes / 4u);
+        ereq.turn_index               = prior_user_turns;
+        ereq.is_agent_loop_step       = has_tool_turn;
+        ereq.require_thinking_enabled = (r->has_enable_thinking && r->enable_thinking);
+        ereq.auto_requested           = true;
+        q4_v8_effort_decision_t edec;
+        if (q4_v8_route_effort_stateless(NULL, &ereq, &edec) == 0) {
+            r->gp.think_effort = (q4_think_effort_t)edec.tier;
+        }
+        sbuf_free(&ut);
+    }
     if (r->top_logprobs > 0u && !r->want_logprobs) {
         req_set_err(r, "top_logprobs requires logprobs=true");
     }
@@ -1775,7 +1864,7 @@ static int http_format_cors_hdrs(char *out, size_t cap, bool include_methods) {
         return snprintf(out, cap,
                         "Access-Control-Allow-Origin: %s\r\n"
                         "Vary: Origin\r\n"
-                        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority\r\n"
+                        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority, X-Harmony-V8-Reflex, X-Harmony-Auto-Effort\r\n"
                         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
                         g_tls_cors_origin);
     }
@@ -1874,8 +1963,9 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
 struct q4_http_server {
     q4_engine_t       *eng;
     q4_adpf_hint_t    *adpf;       /* BS-A1: optional Android 16 ADPF CPU+GPU session (non-owning) */
-    q4_agent_pool_t   *agent_pool; /* #1431: multi-slot Q4State pool & P0-preempting scheduler */
-    q4_visual_cache_t *vis_cache;  /* #1469: bounded content-hashed LRU Q4V1 embedding cache */
+    q4_agent_pool_t      *agent_pool; /* #1431: multi-slot Q4State pool & P0-preempting scheduler */
+    q4_visual_cache_t    *vis_cache;  /* #1469: bounded content-hashed LRU Q4V1 embedding cache */
+    q4_v8_orchestrator_t *v8_orch;    /* Harmony V8 live fast-path & effort/radix orchestrator */
     q4_http_config_t cfg;
     char             host_copy[128];
     char             model_copy[128];
@@ -2835,9 +2925,17 @@ static int32_t encode_http_chat_ex(q4_tokenizer_t *tok, const chat_req_t *req,
     return np;
 }
 
+typedef struct http_v8_hdr_opts {
+    bool has_reflex_hdr;
+    bool reflex_hdr_val;
+    bool has_auto_effort_hdr;
+    bool auto_effort_hdr_val;
+} http_v8_hdr_opts_t;
+
 static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size_t blen,
                            http_api_proto_t proto,
-                           const char *agent_id_hdr, bool has_agent_hdr, q4_agent_prio_t agent_prio) {
+                           const char *agent_id_hdr, bool has_agent_hdr, q4_agent_prio_t agent_prio,
+                           const http_v8_hdr_opts_t *v8_hdr) {
     if (atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
         send_http_503_suspended(srv, fd);
         return;
@@ -2853,18 +2951,161 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         return;
     }
 
+    if (req.img_error) {
+        send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", req.img_err_msg);
+        chat_req_free(&req);
+        return;
+    }
+
+    /* Harmony V8 Orchestrator: Stage A (Tier-0 Reflex <1ms, 0 NPU cycles) & Stage B (Auto Effort) */
+    if (srv->v8_orch) {
+        const owned_msg_t *last_u = NULL;
+        uint32_t n_user_msgs = 0u;
+        bool has_sys_override = false;
+        bool has_tool_turn = false;
+        size_t prior_bytes = 0u;
+        for (size_t i = 0u; i < req.n_msgs; i++) {
+            const char *rl = req.msgs[i].role ? req.msgs[i].role : "";
+            if (strcmp(rl, "user") == 0) {
+                n_user_msgs++;
+                last_u = &req.msgs[i];
+            } else if (strcmp(rl, "system") == 0 || strcmp(rl, "developer") == 0) {
+                has_sys_override = true;
+            } else if (strcmp(rl, "tool") == 0) {
+                has_tool_turn = true;
+            }
+            if (req.msgs[i].content) prior_bytes += strlen(req.msgs[i].content);
+        }
+
+        sbuf_t user_txt_buf = {0};
+        const char *user_txt = NULL;
+        size_t user_txt_len = 0u;
+        if (last_u) {
+            if (last_u->content && last_u->content[0]) {
+                user_txt     = last_u->content;
+                user_txt_len = strlen(user_txt);
+            } else if (last_u->n_parts > 0u) {
+                for (size_t j = 0u; j < last_u->n_parts; j++) {
+                    if (last_u->parts[j].kind == Q4_PART_TEXT && last_u->parts[j].text_or_uri) {
+                        if (user_txt_buf.len > 0u) sbuf_append(&user_txt_buf, "\n", 1u);
+                        sbuf_puts(&user_txt_buf, last_u->parts[j].text_or_uri);
+                    }
+                }
+                user_txt     = user_txt_buf.data;
+                user_txt_len = user_txt_buf.len;
+            }
+        }
+
+        /* Stage A: Fail-closed Tier-0 Bilingual Reflex Bypass (0 NPU cycles!) */
+        if (proto == PROTO_OPENAI_CHAT) {
+            q4_v8_reflex_req_t rreq;
+            memset(&rreq, 0, sizeof(rreq));
+            rreq.user_prompt            = user_txt;
+            rreq.user_prompt_len        = user_txt_len;
+            rreq.n_messages             = (uint32_t)req.n_msgs;
+            rreq.n_user_messages        = n_user_msgs;
+            rreq.n_content_parts        = (req.n_msgs == 1u && last_u) ? (uint32_t)last_u->n_parts : 0u;
+            rreq.n_tools                = (uint32_t)req.n_tools +
+                                          ((last_u && (last_u->n_tool_calls > 0u || last_u->tool_call_id)) ? 1u : 0u);
+            rreq.n_images               = (uint32_t)req.n_images;
+            rreq.n_videos               = (uint32_t)req.n_videos;
+            rreq.has_system_override    = has_sys_override;
+            rreq.has_grammar_constraint = (req.gp.grammar_mode != Q4_GRAMMAR_OFF);
+            rreq.want_logprobs          = req.want_logprobs;
+            if (req.has_reflex_override) {
+                rreq.force_enable_for_req  = req.reflex_override_val;
+                rreq.force_disable_for_req = !req.reflex_override_val;
+            } else if (v8_hdr && v8_hdr->has_reflex_hdr) {
+                rreq.force_enable_for_req  = v8_hdr->reflex_hdr_val;
+                rreq.force_disable_for_req = !v8_hdr->reflex_hdr_val;
+            }
+
+            q4_v8_reflex_decision_t rdec;
+            if (q4_v8_orchestrator_try_reflex(srv->v8_orch, &rreq, &rdec)) {
+                uint64_t rseq = atomic_fetch_add_explicit(&srv->req_seq, 1ULL, memory_order_relaxed) + 1ULL;
+                char rcid[48];
+                snprintf(rcid, sizeof(rcid), "chatcmpl-q4-%llu", (unsigned long long)rseq);
+                const long rcreated = (long)time(NULL);
+                if (req.stream) {
+                    char sse_buf[4096];
+                    int sbn = q4_v8_format_reflex_completion_sse(
+                        rcid, rcreated, srv->model_copy, &rdec,
+                        req.stream_include_usage, sse_buf, sizeof(sse_buf));
+                    if (sbn > 0) {
+                        char cors[512];
+                        cors[0] = '\0';
+                        (void)http_format_cors_hdrs(cors, sizeof(cors), false);
+                        char shdr[1024];
+                        int shn = snprintf(shdr, sizeof(shdr),
+                                           "HTTP/1.1 200 OK\r\n"
+                                           "Content-Type: text/event-stream; charset=utf-8\r\n"
+                                           "Cache-Control: no-cache\r\n"
+                                           "X-Accel-Buffering: no\r\n"
+                                           "%s"
+                                           "Connection: close\r\n\r\n",
+                                           cors);
+                        if (shn > 0 && (size_t)shn < sizeof(shdr) &&
+                            send_all(fd, shdr, (size_t)shn)) {
+                            (void)send_all(fd, sse_buf, (size_t)sbn);
+                        }
+                        sbuf_free(&user_txt_buf);
+                        chat_req_free(&req);
+                        return;
+                    }
+                } else {
+                    char jbuf[4096];
+                    int jn = q4_v8_format_reflex_completion_json(
+                        rcid, rcreated, srv->model_copy, &rdec, jbuf, sizeof(jbuf));
+                    if (jn > 0) {
+                        send_http_resp(fd, 200, "OK", "application/json; charset=utf-8",
+                                       jbuf, (size_t)jn);
+                        sbuf_free(&user_txt_buf);
+                        chat_req_free(&req);
+                        return;
+                    }
+                }
+            }
+        }
+
+        /* Stage B: Automatic `reasoning_effort: "auto"` Fail-Upward Bilingual Router (#190) */
+        const bool explicit_user_override =
+            (req.has_effort && !req.effort_auto) ||
+            (req.has_enable_thinking && !req.enable_thinking);
+        const bool want_auto_effort =
+            req.effort_auto ||
+            (!explicit_user_override && v8_hdr && v8_hdr->has_auto_effort_hdr && v8_hdr->auto_effort_hdr_val);
+        const bool disable_auto_effort =
+            (!req.effort_auto && !explicit_user_override &&
+             v8_hdr && v8_hdr->has_auto_effort_hdr && !v8_hdr->auto_effort_hdr_val);
+        q4_v8_effort_req_t ereq;
+        memset(&ereq, 0, sizeof(ereq));
+        ereq.user_prompt              = user_txt;
+        ereq.user_prompt_len          = user_txt_len;
+        ereq.n_tools                  = (uint32_t)req.n_tools;
+        ereq.n_images                 = (uint32_t)req.n_images;
+        ereq.n_videos                 = (uint32_t)req.n_videos;
+        ereq.context_tokens           = (uint32_t)(prior_bytes / 4u);
+        ereq.turn_index               = (n_user_msgs > 0u) ? (n_user_msgs - 1u) : 0u;
+        ereq.is_agent_loop_step       = has_tool_turn;
+        ereq.has_explicit_override    = explicit_user_override;
+        ereq.explicit_effort          = (q4_effort_tier_t)req.gp.think_effort;
+        ereq.require_thinking_enabled = (req.has_enable_thinking && req.enable_thinking);
+        ereq.auto_requested           = want_auto_effort;
+        ereq.force_disable_auto       = disable_auto_effort;
+
+        q4_v8_effort_decision_t edec;
+        if (q4_v8_orchestrator_route_effort(srv->v8_orch, &ereq, &edec) == 0) {
+            req.gp.think_effort = (q4_think_effort_t)edec.tier;
+        }
+        sbuf_free(&user_txt_buf);
+    }
+
     uint32_t slot_id = Q4_AGENT_SLOT_INVALID;
     const bool have_slot = (srv->agent_pool != NULL) &&
         (q4_agent_pool_register_or_get(srv->agent_pool,
                                        has_agent_hdr ? agent_id_hdr : "default",
                                        agent_prio, &slot_id) == Q4_AGENT_OK);
     bool turn_held = false;
-
-    if (req.img_error) {
-        send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", req.img_err_msg);
-        chat_req_free(&req);
-        return;
-    }
 
     /* Step 3 BEFORE media harvest (processing_qwen4.py:657): stably reorder role=="tool" runs */
     reorder_owned_tool_msgs(req.msgs, req.n_msgs);
@@ -3217,6 +3458,14 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         return;
     }
 
+    if (srv->v8_orch && prompt_ids && n_prompt > 0 && n_vis_spans == 0u) {
+        /* Stage C (#183): Zero-loss Radix Prefix lookup & bounded PLD+ context ingest (text-only) */
+        (void)q4_v8_orchestrator_radix_match(srv->v8_orch, prompt_ids, (uint32_t)n_prompt,
+                                             NULL, 0u, NULL);
+        (void)q4_v8_orchestrator_pld_ingest(srv->v8_orch, prompt_ids, (size_t)n_prompt,
+                                            Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+    }
+
     if (!gen_locked) {
         q4_http_cancel_prewarm(srv);
         if (have_slot) {
@@ -3504,6 +3753,10 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
                                   !atomic_load_explicit(&srv->suspended, memory_order_acquire));
     if (is_engine_fault) {
         atomic_store_explicit(&srv->engine_fault, true, memory_order_release);
+    } else if (srv->v8_orch && prompt_ids && cur_n_prompt > 0u && n_vis_spans == 0u &&
+               !sc.peer_disconnected && fr != Q4_FINISH_ERROR && fr != Q4_FINISH_ABORT) {
+        (void)q4_v8_orchestrator_radix_insert(srv->v8_orch, prompt_ids, NULL,
+                                              cur_n_prompt, 0ULL, NULL);
     }
 
     if (is_engine_fault && sc.ok) {
@@ -4699,11 +4952,13 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         g_tls_cors_origin = NULL; free(buf); close(fd); return;
     }
 
-    /* #1431: Parse optional X-Harmony-Agent-Id & X-Harmony-Priority headers before body reallocs */
+    /* #1431 + V8: Parse optional X-Harmony-Agent-Id, X-Harmony-Priority, X-Harmony-V8-Reflex, X-Harmony-Auto-Effort */
     char agent_id_hdr[Q4_AGENT_ID_MAX];
     agent_id_hdr[0] = '\0';
     bool has_agent_hdr = false;
     q4_agent_prio_t agent_prio = Q4_AGENT_PRIO_P0_USER_VOICE; /* default P0: 100% backward-compatible */
+    http_v8_hdr_opts_t v8_hdr;
+    memset(&v8_hdr, 0, sizeof(v8_hdr));
     {
         const char *h = buf;
         while (h < hdr_end) {
@@ -4729,6 +4984,39 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                 memcpy(pv, v, vl);
                 pv[vl] = '\0';
                 agent_prio = q4_agent_parse_prio(pv, Q4_AGENT_PRIO_P0_USER_VOICE);
+            } else if ((llen >= 20u && strncasecmp(h, "X-Harmony-V8-Reflex:", 20) == 0) ||
+                       (llen >= 26u && strncasecmp(h, "X-Harmony-Reflex-Fastpath:", 26) == 0)) {
+                const char *v = h + ((strncasecmp(h, "X-Harmony-V8-Reflex:", 20) == 0) ? 20 : 26);
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                char rv[16];
+                size_t vl = (size_t)(line_end - v);
+                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+                if (vl >= sizeof(rv)) vl = sizeof(rv) - 1u;
+                memcpy(rv, v, vl);
+                rv[vl] = '\0';
+                if (strcmp(rv, "1") == 0 || strcasecmp(rv, "true") == 0 || strcasecmp(rv, "on") == 0) {
+                    v8_hdr.has_reflex_hdr = true;
+                    v8_hdr.reflex_hdr_val = true;
+                } else if (strcmp(rv, "0") == 0 || strcasecmp(rv, "false") == 0 || strcasecmp(rv, "off") == 0) {
+                    v8_hdr.has_reflex_hdr = true;
+                    v8_hdr.reflex_hdr_val = false;
+                }
+            } else if (llen >= 22u && strncasecmp(h, "X-Harmony-Auto-Effort:", 22) == 0) {
+                const char *v = h + 22;
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                char av[16];
+                size_t vl = (size_t)(line_end - v);
+                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+                if (vl >= sizeof(av)) vl = sizeof(av) - 1u;
+                memcpy(av, v, vl);
+                av[vl] = '\0';
+                if (strcmp(av, "1") == 0 || strcasecmp(av, "true") == 0 || strcasecmp(av, "on") == 0) {
+                    v8_hdr.has_auto_effort_hdr = true;
+                    v8_hdr.auto_effort_hdr_val = true;
+                } else if (strcmp(av, "0") == 0 || strcasecmp(av, "false") == 0 || strcasecmp(av, "off") == 0) {
+                    v8_hdr.has_auto_effort_hdr = true;
+                    v8_hdr.auto_effort_hdr_val = false;
+                }
             }
             if (!nl) break;
             h = nl + 2u;
@@ -5005,6 +5293,9 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             q4_visual_cache_clear(srv->vis_cache);
             tr.bytes_reclaimed += tr.visual_cache_freed;
         }
+        if (srv->v8_orch && (trim_level == Q4_TRIM_CRITICAL || trim_level == Q4_TRIM_UI_HIDDEN)) {
+            q4_v8_orchestrator_reset_session(srv->v8_orch);
+        }
         tr.elapsed_ms = (double)(q4_now_ns() - t0_trim) * 1e-6;
         char tjson[512];
         int tn = snprintf(tjson, sizeof(tjson),
@@ -5082,6 +5373,9 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             q4_visual_cache_clear(srv->vis_cache);
             er.bytes_reclaimed += er.visual_cache_freed;
         }
+        if (!is_reclaim && srv->v8_orch) {
+            q4_v8_orchestrator_reset_session(srv->v8_orch);
+        }
         er.elapsed_ms = (double)(q4_now_ns() - t0_el) * 1e-6;
         char ejson[1024];
         int en = snprintf(ejson, sizeof(ejson),
@@ -5118,6 +5412,15 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                           er.elapsed_ms);
         send_http_resp(fd, (erc == 0) ? 200 : 500, (erc == 0) ? "OK" : "Internal Server Error",
                        "application/json", ejson, (en > 0) ? (size_t)en : 0u);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/harmony/v8-status") == 0) {
+        char v8json[4096];
+        int vn = q4_v8_orchestrator_format_status_json(srv->v8_orch, v8json, sizeof(v8json));
+        if (vn > 0) {
+            send_http_resp(fd, 200, "OK", "application/json", v8json, (size_t)vn);
+        } else {
+            const char *fb = "{\"status\":\"ok\",\"version\":\"v8\"}";
+            send_http_resp(fd, 200, "OK", "application/json", fb, strlen(fb));
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/v1/agents") == 0) {
         char ajson[8192];
         int an = q4_agent_pool_format_json(srv->agent_pool, ajson, sizeof(ajson));
@@ -5173,7 +5476,7 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         atomic_fetch_add_explicit(&srv->active_requests, 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&srv->total_requests, 1ULL, memory_order_relaxed);
         http_touch_activity(srv);
-        handle_chat_ex(srv, fd, body, have_body, proto, agent_id_hdr, has_agent_hdr, agent_prio);
+        handle_chat_ex(srv, fd, body, have_body, proto, agent_id_hdr, has_agent_hdr, agent_prio, &v8_hdr);
         http_touch_activity(srv);
         atomic_fetch_sub_explicit(&srv->active_requests, 1u, memory_order_relaxed);
         if (srv->cfg.idle_power_ms > 0u) http_wake_select(srv);
@@ -5400,6 +5703,12 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
         }
     }
     srv->vis_cache = q4_visual_cache_create(Q4_VIS_CACHE_DEFAULT_ENTRIES, Q4_VIS_CACHE_DEFAULT_BYTES);
+    {
+        q4_v8_orch_cfg_t v8cfg;
+        q4_v8_orch_cfg_default(&v8cfg);
+        q4_v8_orch_cfg_apply_env(&v8cfg);
+        srv->v8_orch = q4_v8_orchestrator_create(&v8cfg);
+    }
     return srv;
 }
 
@@ -5429,6 +5738,15 @@ struct q4_agent_pool *q4_http_agent_pool(q4_http_server_t *srv) {
 
 struct q4_visual_cache *q4_http_visual_cache(q4_http_server_t *srv) {
     return srv ? srv->vis_cache : NULL;
+}
+
+q4_v8_orchestrator_t *q4_http_v8_orchestrator(q4_http_server_t *srv) {
+    return srv ? srv->v8_orch : NULL;
+}
+
+int q4_http_v8_set_config(q4_http_server_t *srv, const q4_v8_orch_cfg_t *cfg) {
+    if (!srv || !srv->v8_orch || !cfg) return -1;
+    return q4_v8_orchestrator_set_config(srv->v8_orch, cfg);
 }
 
 int q4_http_serve_blocking(q4_http_server_t *srv) {
@@ -5673,6 +5991,7 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
         q4_agent_pool_attach_dsp(srv->agent_pool, new_eng);
     }
     if (srv->vis_cache) q4_visual_cache_clear(srv->vis_cache);
+    if (srv->v8_orch) q4_v8_orchestrator_reset_session(srv->v8_orch);
     http_wake_select(srv);
     return 0;
 }
@@ -5875,6 +6194,8 @@ void q4_http_destroy(q4_http_server_t *srv) {
     if (srv->listen_fd >= 0) close(srv->listen_fd);
     if (srv->wake_pipe[0] >= 0) close(srv->wake_pipe[0]);
     if (srv->wake_pipe[1] >= 0) close(srv->wake_pipe[1]);
+    q4_v8_orchestrator_destroy(srv->v8_orch);
+    srv->v8_orch = NULL;
     q4_visual_cache_destroy(srv->vis_cache);
     srv->vis_cache = NULL;
     q4_agent_pool_destroy(srv->agent_pool);
