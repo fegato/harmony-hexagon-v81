@@ -124,11 +124,9 @@ void q4_apply_rep_penalty(float *logits, size_t vocab,
     /* Deduplicate small repetition window without heap allocations */
     int32_t seen_stack[256];
     int32_t *seen = seen_stack;
-    size_t cap = 256;
-    if (n_recent > cap) {
+    if (n_recent > 256u) {
         seen = (int32_t *)malloc(n_recent * sizeof(int32_t));
         if (!seen) return;
-        cap = n_recent;
     }
     size_t n_seen = 0;
     for (size_t i = 0; i < n_recent; i++) {

@@ -729,15 +729,17 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
             }
         } else if (memcmp(tp, "IDAT", 4) == 0) {
             if (idat_len + clen > Q4_VIS_MAX_FILE_BYTES) { free(idat); return -1; }
-            if (idat_len + clen > idat_cap) {
-                size_t nc = idat_cap ? idat_cap * 2u : 4096u;
-                while (nc < idat_len + clen) nc *= 2u;
-                uint8_t *ni = (uint8_t *)realloc(idat, nc);
-                if (!ni) { free(idat); return -1; }
-                idat = ni; idat_cap = nc;
+            if (clen > 0u) {
+                if (idat_len + clen > idat_cap) {
+                    size_t nc = idat_cap ? idat_cap * 2u : 4096u;
+                    while (nc < idat_len + clen) nc *= 2u;
+                    uint8_t *ni = (uint8_t *)realloc(idat, nc);
+                    if (!ni) { free(idat); return -1; }
+                    idat = ni; idat_cap = nc;
+                }
+                memcpy(idat + idat_len, buf + pos, clen);
+                idat_len += clen;
             }
-            memcpy(idat + idat_len, buf + pos, clen);
-            idat_len += clen;
         } else if (memcmp(tp, "IEND", 4) == 0) {
             break;
         }
@@ -1874,7 +1876,7 @@ int q4_vis_decode_file(const char *path, q4_vis_image_t *out) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long sz = ftell(f);
     if (sz <= 0 || (uint64_t)sz > Q4_VIS_MAX_FILE_BYTES) { fclose(f); return -1; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
     uint8_t *buf = (uint8_t *)malloc((size_t)sz);
     if (!buf) { fclose(f); return -1; }
     if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { vis_fadvise_dontneed(fileno(f)); free(buf); fclose(f); return -1; }

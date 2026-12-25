@@ -1061,7 +1061,6 @@ int q4_tts_synthesize_pcm16_stream(q4_tts_ctx_t *ctx,
         if (rc == Q4_AUD_ERR_ABORT || aborted) {
             cancelled = true;
             final_sr  = (target_sample_rate >= 4000u) ? target_sample_rate : sr;
-            rc = Q4_AUD_OK;
         } else if (rc != Q4_AUD_OK) {
             return rc;
         } else {

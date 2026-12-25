@@ -136,7 +136,9 @@ typedef struct {
 
 static void s3_rmsnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
     const s3_rmsnorm_job_t *j = (const s3_rmsnorm_job_t *)arg;
+#ifdef __hexagon__
     const float inv_d = 1.0f / (float)j->d;
+#endif
     for (uint32_t r = wid; r < j->n_rows; r += nw) {
         float       *dr = j->dst + (size_t)r * j->d;
         const float *sr = j->src + (size_t)r * j->d;
@@ -198,8 +200,8 @@ static void s3_vec_add_worker(void *arg, uint32_t wid, uint32_t nw) {
     uint32_t i0 = wid * chunk;
     if (i0 >= j->n_elems) return;
     uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
-    uint32_t n  = i1 - i0;
 #ifdef __hexagon__
+    uint32_t n  = i1 - i0;
     if (!j->use_ref && (n & 31u) == 0u &&
         (((uintptr_t)(j->acc + i0) | (uintptr_t)(j->add + i0)) & 127u) == 0u) {
         q4_hvx_vec_add_f32_v81(j->acc + i0, j->acc + i0, j->add + i0, n);
@@ -224,8 +226,8 @@ static void s3_qk_norm_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t h0  = wid * hpw;
     if (h0 >= j->n_heads) return;
     const uint32_t h1  = (h0 + hpw < j->n_heads) ? (h0 + hpw) : j->n_heads;
-    const uint32_t cnt = h1 - h0;
 #ifdef __hexagon__
+    const uint32_t cnt = h1 - h0;
     if (!j->use_ref) {
         q4_img_hvx_qk_rmsnorm_hd128_f32_v81(j->x + (size_t)h0 * 128u, j->w,
                                             cnt, j->eps, j->plus_one);
@@ -256,7 +258,9 @@ typedef struct {
 
 static void s3_rmsnorm_res_worker(void *arg, uint32_t wid, uint32_t nw) {
     const s3_rmsnorm_res_job_t *j = (const s3_rmsnorm_res_job_t *)arg;
+#ifdef __hexagon__
     const float inv_d = 1.0f / (float)j->d;
+#endif
     for (uint32_t r = wid; r < j->n_rows; r += nw) {
         float       *xr = j->x_inout + (size_t)r * j->d;
         const float *yr = j->y_in    + (size_t)r * j->d;
@@ -389,7 +393,7 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
     const uint8_t *kv_mask     = (const uint8_t *)(uintptr_t)p->kv_mask_va;
     float         *x_work      = NULL;
     float         *x_work_heap = NULL;
-    size_t         phase_b_off = phase_base;
+    size_t         phase_b_off;
     int            rc          = Q4_OK;
 
     const int fuse_swiglu = ((p->w_w3.qtype == Q4_IMG_QT_FP8_E4M3 ||

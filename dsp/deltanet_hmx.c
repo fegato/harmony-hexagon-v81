@@ -548,7 +548,6 @@ static void dn_head_step_tree_f32(float *S, float *fork_s0, float *fork_s1,
             if (sp == 0u || f_node[sp - 1u] != tr->parent[t]) return;
             float *src_f = f_buf[sp - 1u];
             memcpy(S, src_f, 128u * 128u * sizeof(float));
-            cur_state_node = tr->parent[t];
             if (--f_rem[sp - 1u] == 0u) sp--;
         }
         const float *ht = h_norm + (size_t)t * tok_stride;
@@ -1191,6 +1190,7 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t h1 = (h0 + per < Q4_GDN_HEADS_V) ? (h0 + per) : Q4_GDN_HEADS_V;
     const size_t s_stride_w = (j->tree != NULL) ? (3u * 128u * 128u) : (128u * 128u);
     float *s_local = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * s_stride_w) : NULL;
+    if ((!in_place || j->tree != NULL) && !s_local) return;
 
     for (uint32_t vh = h0; vh < h1; vh++) {
         uint32_t qh = j->grouped ? (vh >> 1) : (vh & 15u);
